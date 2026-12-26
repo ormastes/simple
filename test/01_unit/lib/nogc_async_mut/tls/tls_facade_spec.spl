@@ -15,6 +15,7 @@ use std.nogc_async_mut.tls.record.{build_tls_record_hex, build_alert_hex, record
 use std.nogc_async_mut.tls.handshake.{build_handshake_message_hex, handshake_type_name}
 use std.nogc_async_mut.tls.cipher.{get_cipher_name, is_cipher_suite_secure, has_forward_secrecy, is_aead_cipher, get_cipher_key_size}
 use std.nogc_async_mut.tls.utilities.{i64_to_hex_byte, hex_len, u16_be_hex, u24_be_hex, hex_slice}
+use std.nogc_async_mut.tls.utilities.{constant_time_compare as same_bytes}
 use std.nogc_async_mut.tls.validation.{matches_hostname, constant_time_compare}
 
 
@@ -69,3 +70,26 @@ describe "nogc_async_mut TLS facades":
         expect(matches_hostname("*.example.com", "example.com")).to_equal(false)
         expect(constant_time_compare("same", "same")).to_equal(true)
         expect(constant_time_compare("same", "diff")).to_equal(false)
+
+describe "the host name of a certificate":
+    it "has no wildcard for a whole top-level domain":
+        expect(matches_hostname("*.com", "example.com")).to_equal(false)
+
+    it "never matches an address":
+        for pair in [["*.2.3.4", "1.2.3.4"], ["1.2.3.4", "1.2.3.4"], ["*.0.1", "127.0.1"], ["::1", "::1"], ["*.0x1.0x1", "1.0x1.0x1"]]:
+            expect(matches_hostname(pair[0], pair[1])).to_equal(false)
+
+    it "is compared without case, with one label for the star":
+        expect(matches_hostname("*.Example.com", "API.example.com")).to_equal(true)
+        expect(matches_hostname("localhost", "localhost")).to_equal(true)
+        expect(matches_hostname("3.example.com", "3.example.com")).to_equal(true)
+        for pair in [["*.example.com", "a.b.example.com"], ["*..com", "a..com"], ["a*.example.com", "ab.example.com"], ["*.com.", "foo.com."], ["", ""]]:
+            expect(matches_hostname(pair[0], pair[1])).to_equal(false)
+
+describe "the comparison of a Finished message":
+    it "is right for every single difference and for other lengths":
+        # The older TLS 1.2 server compares lists of numbers with it.
+        expect(same_bytes([1, 2, 255], [1, 2, 255])).to_equal(true)
+        for other in 0..255:
+            expect(same_bytes([1, other], [1, 255])).to_equal(false)
+        expect(same_bytes([1, 2], [1, 2, 3])).to_equal(false)

@@ -7,6 +7,7 @@ use std.io.quic.quic_cert_verify.{
     quic_extract_ed25519_seed, quic_verify_peer_cert_chain,
     quic_build_ed25519_cert_fixture, quic_parse_ed25519_x509_der
 }
+use std.common.crypto.ed25519.{ed25519_pubkey, pure_ed25519_sign}
 use std.io.quic.quic_crypto.{QuicEncryptionLevel, crypto_buffer_append_checked, derive_initial_secrets}
 use std.io.quic.quic_packet.{QuicPacketType, protect_quic_long_packet}
 use std.io.quic.quic_connection.{QuicConnection, QuicConnectionState, QuicAction}
@@ -81,6 +82,40 @@ fn _clone_bytes(src: [u8]) -> [u8]:
         out.push(src[i])
         i = i + 1
     out
+
+fn _with_key_algorithm(der: [u8], last_oid_byte: u8, signer_seed: [u8]) -> [u8]:
+    """The certificate with its key labelled 1.3.101.x, signed anew: 0x70 is
+    Ed25519 (nothing changes), 0x6e X25519. The key bytes stay."""
+    var tbs: [u8] = []
+    match quic_parse_ed25519_x509_der(der):
+        case Ok(cert): tbs = _clone_bytes(cert.tbs_raw)
+        case Err(msg): expect(msg).to_equal("a certificate that parses")
+    # tbs, then the outer algorithm (7 bytes) and the signature (3 + 64).
+    val tbs_at = der.len() - 74 - tbs.len()
+    # The second 1.3.101.112 in tbs is that of the key.
+    var seen = 0
+    for i in 0..tbs.len() - 2:
+        if tbs[i].to_i64() == 0x2b and tbs[i + 1].to_i64() == 0x65 and tbs[i + 2].to_i64() == 0x70:
+            seen = seen + 1
+            if seen == 2:
+                tbs[i + 2] = last_oid_byte
+    expect(seen).to_equal(2)
+    val signature = pure_ed25519_sign(signer_seed, ed25519_pubkey(signer_seed), tbs)
+    var out: [u8] = []
+    for i in 0..tbs_at:
+        out.push(der[i])
+    for i in 0..tbs.len():
+        out.push(tbs[i])
+    for i in 0..10:
+        out.push(der[der.len() - 74 + i])
+    for i in 0..64:
+        out.push(signature[i])
+    out
+
+fn _chain_verdict(chain: [[u8]], anchor: [u8]) -> text:
+    match quic_verify_peer_cert_chain(chain, [anchor], "localhost", _now()):
+        case Rejected(reason): reason
+        case Verified(_): "verified"
 
 fn _neg_handshake_fixture(fx: [[u8]]) -> (QuicTls13Config, QuicTls13Config):
     val cid: [u8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
@@ -480,3 +515,41 @@ describe "QUIC TLS 1.3 full wire handshake":
                 arm_19 = false
 
         expect(arm_19).to_be(true)
+
+    it "refuses the bytes of a key whose algorithm is not Ed25519, as leaf, issuer and anchor":
+        val fx = quic_build_ed25519_cert_fixture(_ca_seed(), _leaf_seed(), "localhost", _nb(), _na())
+        # The helper alone breaks nothing.
+        val same_leaf = _with_key_algorithm(fx[0], 0x70u8, _ca_seed())
+        val same_ca = _with_key_algorithm(fx[1], 0x70u8, _ca_seed())
+        expect(_chain_verdict([same_leaf], same_ca)).to_equal("verified")
+        expect(_chain_verdict([same_leaf, same_ca], same_ca)).to_equal("verified")
+        # The same 32 bytes and a valid signature, but the key says X25519.
+        val x_leaf = _with_key_algorithm(fx[0], 0x6eu8, _ca_seed())
+        val x_ca = _with_key_algorithm(fx[1], 0x6eu8, _ca_seed())
+        expect(_chain_verdict([x_leaf], fx[1])).to_equal("chain[0]: cert: SPKI algorithm must be Ed25519")
+        expect(_chain_verdict([fx[0], x_ca], fx[1])).to_equal("chain[1]: cert: SPKI algorithm must be Ed25519")
+        expect(_chain_verdict([fx[0]], x_ca)).to_equal("no valid trust anchor signed the chain")
+
+    it "refuses a CertificateVerify whose scheme does not fit the key":
+        val fx = quic_build_ed25519_cert_fixture(_ca_seed(), _leaf_seed(), "localhost", _nb(), _na())
+        val (c_cfg, s_cfg) = _neg_handshake_fixture(fx)
+        # A valid Ed25519 signature under the name of another scheme.
+        val schemes: [[u8]] = [[0x04u8, 0x03u8], [0x08u8, 0x04u8], [0x08u8, 0x08u8]]
+        for scheme in schemes:
+            # A client that refused one stays failed: a new handshake for each.
+            val (cm_0, cs) = quic_tls13_client_start(c_cfg)
+            var sm = cm_0
+            match quic_tls13_server_new(s_cfg):
+                case Ok(s): sm = s
+                case Err(_): expect(false).to_be(true)
+            val ch = cs.outbound[0].raw_msg
+            val (_sm_1, ss) = quic_tls13_on_handshake_msg(sm, QuicEncryptionLevel.Initial, 1, _body_of(ch), ch)
+            val (cm_1, _) = quic_tls13_on_handshake_msg(cm_0, QuicEncryptionLevel.Initial, 2, _body_of(ss.outbound[0].raw_msg), ss.outbound[0].raw_msg)
+            val (cm_2, _) = quic_tls13_on_handshake_msg(cm_1, QuicEncryptionLevel.Handshake, 8, _body_of(ss.outbound[1].raw_msg), ss.outbound[1].raw_msg)
+            val (cm_3, _) = quic_tls13_on_handshake_msg(cm_2, QuicEncryptionLevel.Handshake, 11, _body_of(ss.outbound[2].raw_msg), ss.outbound[2].raw_msg)
+            var cv = _clone_bytes(ss.outbound[3].raw_msg)
+            cv[4] = scheme[0]
+            cv[5] = scheme[1]
+            val (_cm_4, step) = quic_tls13_on_handshake_msg(cm_3, QuicEncryptionLevel.Handshake, 15, _body_of(cv), cv)
+            expect(step.error).to_contain("CertificateVerify must be 64-byte Ed25519")
+            expect(step.install_app_keys).to_be(false)

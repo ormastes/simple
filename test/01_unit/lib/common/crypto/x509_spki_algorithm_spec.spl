@@ -1,0 +1,76 @@
+# std.common.crypto.x509 reads RSA keys only: the bytes of a key count only
+# under the algorithm rsaEncryption.
+
+use std.spec
+use std.common.crypto.x509.{x509_parse_der, x509_parse_spki, X509DerParseResult}
+
+# RSAPublicKey: modulus 35, exponent 3; as BIT STRING.
+val RSA_KEY: [u8] = [0x03u8, 0x09u8, 0x00u8, 0x30u8, 0x06u8, 0x02u8, 0x01u8, 0x23u8, 0x02u8, 0x01u8, 0x03u8]
+val RSA_ENCRYPTION: [u8] = [0x30u8, 0x0du8, 0x06u8, 0x09u8, 0x2au8, 0x86u8, 0x48u8, 0x86u8, 0xf7u8, 0x0du8, 0x01u8, 0x01u8, 0x01u8, 0x05u8, 0x00u8]
+val X25519: [u8] = [0x30u8, 0x05u8, 0x06u8, 0x03u8, 0x2bu8, 0x65u8, 0x6eu8]
+val NO_ALGORITHM: [u8] = [0x30u8, 0x02u8, 0x05u8, 0x00u8]
+
+fn verdict(algorithm: [u8]) -> text:
+    var spki: [u8] = [0x30u8, (algorithm.len() + RSA_KEY.len()).to_u8()]
+    for i in 0..algorithm.len():
+        spki.push(algorithm[i])
+    for i in 0..RSA_KEY.len():
+        spki.push(RSA_KEY[i])
+    val parsed = x509_parse_spki(spki)
+    if val X509DerParseResult.Err(msg) = parsed:
+        return msg
+    if val X509DerParseResult.Ok(cert) = parsed:
+        return "modulus {cert.public_key.modulus[0]} under {cert.public_key.algorithm_oid}"
+    "no result"
+
+describe "the algorithm of a public key":
+    it "is rsaEncryption for an RSA key":
+        expect(verdict(RSA_ENCRYPTION)).to_equal("modulus 35 under 1.2.840.113549.1.1.1")
+
+    it "is refused when it names another kind of key":
+        expect(verdict(X25519)).to_contain("not an RSA key")
+
+    it "is refused when it is missing":
+        expect(verdict(NO_ALGORITHM)).to_contain("spki oid")
+
+    it "is refused when its length is not in the shortest form":
+        val long: [u8] = [0x30u8, 0x81u8, 0x0du8, 0x06u8, 0x09u8, 0x2au8, 0x86u8, 0x48u8, 0x86u8, 0xf7u8, 0x0du8, 0x01u8, 0x01u8, 0x01u8, 0x05u8, 0x00u8]
+        expect(verdict(long)).to_contain("shortest form")
+
+fn joined(tag: i64, parts: [[u8]]) -> [u8]:
+    var body: [u8] = []
+    for part in parts:
+        for i in 0..part.len():
+            body.push(part[i])
+    var out: [u8] = [tag.to_u8(), body.len().to_u8()]
+    if body.len() > 127:
+        out = [tag.to_u8(), 0x81u8, body.len().to_u8()]
+    for i in 0..body.len():
+        out.push(body[i])
+    out
+
+# A certificate with the RSA key above; nobody checks its signature here.
+fn certificate_verdict(times: [u8], outer: [u8], signature: [u8]) -> text:
+    val empty: [u8] = [0x30u8, 0x00u8]
+    val serial: [u8] = [0x02u8, 0x01u8, 0x05u8]
+    val signed = joined(0x30, [serial, RSA_ENCRYPTION, empty, times, empty, joined(0x30, [RSA_ENCRYPTION, RSA_KEY])])
+    val parsed = x509_parse_der(joined(0x30, [signed, outer, signature]))
+    if val X509DerParseResult.Err(msg) = parsed:
+        return msg
+    if val X509DerParseResult.Ok(cert) = parsed:
+        return "modulus {cert.public_key.modulus[0]}"
+    "no result"
+
+val TIMES: [u8] = [0x30u8, 0x06u8, 0x17u8, 0x01u8, 0x31u8, 0x17u8, 0x01u8, 0x32u8]
+val SIGNATURE: [u8] = [0x03u8, 0x02u8, 0x00u8, 0x07u8]
+
+describe "an RSA certificate":
+    it "parses when all its parts are there":
+        expect(certificate_verdict(TIMES, RSA_ENCRYPTION, SIGNATURE)).to_equal("modulus 35")
+
+    it "is refused without validity or signature":
+        expect(certificate_verdict([0x30u8, 0x00u8], RSA_ENCRYPTION, SIGNATURE)).to_contain("validity")
+        expect(certificate_verdict(TIMES, RSA_ENCRYPTION, [0x03u8, 0x01u8, 0x00u8])).to_contain("signatureValue")
+
+    it "is refused when its two signature algorithms differ":
+        expect(certificate_verdict(TIMES, X25519, SIGNATURE)).to_contain("signature algorithms differ")

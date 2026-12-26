@@ -1,0 +1,54 @@
+# Does a dNSName of a certificate name the host that was asked for? The one
+# rule for every certificate check of the library (RFC 6125 6.4, RFC 9525 6.3).
+#
+# Limit: "*.co.uk" is not known to be a public suffix. The list of those
+# (std.common.web.public_suffix) belongs to the browser unit, above this one.
+
+# "" for a name with a byte that no host name has.
+fn _dns_lower(name: text) -> text:
+    for i in 0..name.byte_len():
+        val code = name.byte_at(i) as i64
+        if code < 33 or code > 126:
+            return ""
+    name.lower()
+
+# The last label of a DNS name is never a number, that of an IPv4 address
+# always is, also in short and hexadecimal forms: 127.1, 0x7f.0x1.
+fn _is_address(host: text) -> bool:
+    if host.contains(":"):
+        return true
+    val labels = host.split(".")
+    val last = labels[labels.len() - 1]
+    if last.starts_with("0x"):
+        return true
+    for i in 0..last.byte_len():
+        val code = last.byte_at(i) as i64
+        if code < 48 or code > 57:
+            return false
+    true
+
+@allow(primitive_api)  # reason: RFC 6125 dNSName match helper takes text names and returns bool across TLS/QUIC callers
+pub fn certificate_names_host(dns_name: text, asked: text) -> bool:
+    """Without case. A star stands for exactly the whole first label, over at
+    least two more: "*.example.com". An IP address matches no dNSName."""
+    var host = _dns_lower(asked)
+    if host.ends_with(".") and host.byte_len() > 1:
+        host = host.substring(0, host.byte_len() - 1)
+    val name = _dns_lower(dns_name)
+    if host == "" or name == "" or _is_address(host):
+        return false
+    val labels = host.split(".")
+    val wanted = name.split(".")
+    if labels.len() != wanted.len():
+        return false
+    for i in 0..wanted.len():
+        if labels[i] == "" or wanted[i] == "":
+            return false
+        if i == 0 and wanted[i] == "*":
+            if wanted.len() < 3:
+                return false
+        elif wanted[i].contains("*") or wanted[i] != labels[i]:
+            return false
+    true
+
+export certificate_names_host

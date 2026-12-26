@@ -105,6 +105,9 @@ fn _xt_read_tlv(data: [u8], off: u64) -> _XtTlv:
         value_off = off + 5
     else:
         return _XtTlv.Err(msg: "InvalidDer: unsupported length form {first}")
+    # DER has one form for a length: the shortest.
+    if (first & 0x80) != 0 and (length < 128 or data[off + 2] == 0x00):
+        return _XtTlv.Err(msg: "InvalidDer: length not in the shortest form")
     if value_off + length > data.len():
         return _XtTlv.Err(msg: "InvalidDer: value extends past buffer")
     _XtTlv.Ok(r: _XtTlvOk(
@@ -125,12 +128,15 @@ fn _xt_expect(data: [u8], off: u64, want: u8, label: text) -> _XtTlv:
 # OID + string + time helpers
 # ============================================================================
 
-# Decode OID content bytes -> arc array.
+# Decode OID content bytes -> arc array. [] when the bytes are no OID or an arc
+# does not fit: a cut-off arc would read as another OID.
 fn _xt_oid_arcs(raw: [u8]) -> [i64]:
     var arcs: [i64] = []
     if raw.len() == 0:
         return arcs
     val first = raw[0].to_i64()
+    if first >= 120 or raw[raw.len() - 1].to_i64() >= 0x80:
+        return []
     arcs.push(first / 40)
     arcs.push(first % 40)
     var i: u64 = 1
@@ -138,6 +144,8 @@ fn _xt_oid_arcs(raw: [u8]) -> [i64]:
         var acc: i64 = 0
         while i < raw.len():
             val bv = raw[i].to_i64()
+            if acc >= 0x80000000000000 or (acc == 0 and bv == 0x80):
+                return []
             acc = (acc << 7) | (bv & 0x7F)
             i = i + 1
             if (bv & 0x80) == 0:
@@ -176,19 +184,36 @@ fn _xt_days_from_civil(y: i64, m: i64, d: i64) -> i64:
     val doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
     era * 146097 + doe - 719468
 
-# Parse a DER UTCTime (0x17) or GeneralizedTime (0x18) value -> Unix seconds.
-fn _xt_parse_time(tag: u8, v: [u8]) -> i64:
-    var year: i64 = 0
-    var base: u64 = 0
+fn _xt_year(tag: u8, v: [u8]) -> i64:
     if tag == 0x18:
-        # GeneralizedTime: YYYYMMDDHHMMSSZ
-        year = _xt_2d(v, 0) * 100 + _xt_2d(v, 2)
-        base = 4
-    else:
-        # UTCTime: YYMMDDHHMMSSZ — pivot at 50 per RFC 5280.
-        val yy = _xt_2d(v, 0)
-        year = if yy < 50: 2000 + yy else: 1900 + yy
-        base = 2
+        return _xt_2d(v, 0) * 100 + _xt_2d(v, 2)
+    # UTCTime: 50 to 99 are 1950 to 1999 (RFC 5280 4.1.2.5.1).
+    val short = _xt_2d(v, 0)
+    if short < 50: 2000 + short else: 1900 + short
+
+# YYMMDDHHMMSSZ under UTCTime, YYYYMMDDHHMMSSZ under GeneralizedTime.
+fn _xt_is_time(tag: u8, v: [u8]) -> bool:
+    val digits: u64 = if tag == 0x17: 12 else: 14
+    if (tag != 0x17 and tag != 0x18) or v.len() != digits + 1 or v[digits] != 0x5a:
+        return false
+    var i: u64 = 0
+    while i < digits:
+        if _xt_digit(v[i]) < 0 or _xt_digit(v[i]) > 9:
+            return false
+        i = i + 1
+    val year = _xt_year(tag, v)
+    val month = _xt_2d(v, digits - 10)
+    val day = _xt_2d(v, digits - 8)
+    if month < 1 or month > 12:
+        return false
+    val next = if month == 12: _xt_days_from_civil(year + 1, 1, 1) else: _xt_days_from_civil(year, month + 1, 1)
+    day >= 1 and day <= next - _xt_days_from_civil(year, month, 1) and _xt_2d(v, digits - 6) < 24 and _xt_2d(v, digits - 4) < 60 and _xt_2d(v, digits - 2) < 60
+
+# Parse a DER UTCTime (0x17) or GeneralizedTime (0x18) value -> Unix seconds.
+# Only after _xt_is_time.
+fn _xt_parse_time(tag: u8, v: [u8]) -> i64:
+    val year = _xt_year(tag, v)
+    val base: u64 = if tag == 0x18: 4 else: 2
     val mon = _xt_2d(v, base)
     val day = _xt_2d(v, base + 2)
     val hh = _xt_2d(v, base + 4)
@@ -244,36 +269,60 @@ fn _xt_dn_cn(dn: [u8]) -> text:
 #                          extnValue OCTET STRING }
 # ============================================================================
 
-fn _xt_parse_extensions(extseq: [u8]) -> [X509Extension]:
+fn _xt_same(a: [u8], b: [u8]) -> bool:
+    if a.len() != b.len():
+        return false
+    var i: u64 = 0
+    while i < a.len():
+        if a[i] != b[i]:
+            return false
+        i = i + 1
+    true
+
+# Whole or not at all: a list that ends early would hide what follows.
+fn _xt_parse_extensions(extseq: [u8]) -> Result<[X509Extension], text>:
     var out: [X509Extension] = []
+    var seen: [[u8]] = []
     var off: u64 = 0
     while off < extseq.len():
-        val ext_r = _xt_read_tlv(extseq, off)
+        val ext_r = _xt_expect(extseq, off, 0x30, "Extension")
+        if val _XtTlv.Err(msg) = ext_r:
+            return Err(msg)
         if val _XtTlv.Ok(ext) = ext_r:
             val body = ext.value
             var oid: [i64] = []
             var critical = false
-            var value: [u8] = []
+            var value_off: u64 = 0
             val oid_r = _xt_expect(body, 0, 0x06, "ext OID")
+            if val _XtTlv.Err(msg) = oid_r:
+                return Err(msg)
             if val _XtTlv.Ok(oid_tlv) = oid_r:
                 oid = _xt_oid_arcs(oid_tlv.value)
-                val nxt_r = _xt_read_tlv(body, oid_tlv.next_off)
-                if val _XtTlv.Ok(nxt) = nxt_r:
-                    if nxt.tag == 0x01:
-                        # critical BOOLEAN present
-                        if nxt.value.len() > 0 and nxt.value[0u64] != 0x00:
-                            critical = true
-                        val ov_r = _xt_read_tlv(body, nxt.next_off)
-                        if val _XtTlv.Ok(ov) = ov_r:
-                            value = ov.value
-                    else:
-                        # OCTET STRING directly
-                        value = nxt.value
-            out.push(X509Extension(oid: oid, critical: critical, value: value))
+                if oid.len() == 0:
+                    return Err("InvalidDer: ext OID")
+                for other in seen:
+                    if _xt_same(other, oid_tlv.value):
+                        return Err("InvalidDer: extension twice")
+                seen.push(oid_tlv.value)
+                value_off = oid_tlv.next_off
+            val flag_r = _xt_read_tlv(body, value_off)
+            if val _XtTlv.Ok(flag) = flag_r:
+                if flag.tag == 0x01:
+                    if flag.value.len() != 1:
+                        return Err("InvalidDer: ext critical BOOLEAN")
+                    if flag.value[0u64] != 0x00 and flag.value[0u64] != 0xFF:
+                        return Err("InvalidDer: ext critical BOOLEAN")
+                    critical = flag.value[0u64] == 0xFF
+                    value_off = flag.next_off
+            val value_r = _xt_expect(body, value_off, 0x04, "extnValue")
+            if val _XtTlv.Err(msg) = value_r:
+                return Err(msg)
+            if val _XtTlv.Ok(content) = value_r:
+                if content.next_off != body.len():
+                    return Err("InvalidDer: bytes after extnValue")
+                out.push(X509Extension(oid: oid, critical: critical, value: content.value))
             off = ext.next_off
-        else:
-            break
-    out
+    Ok(out)
 
 # ============================================================================
 # SubjectPublicKeyInfo parser (algorithm-agnostic).
@@ -313,11 +362,15 @@ fn _xt_parse_spki(spki_seq_value: [u8]) -> _XtSpki:
 # Full certificate parser
 # ============================================================================
 
+# Critical extensions stay in the list with their flag; the caller refuses the
+# ones it does not know (RFC 5280 4.2).
 fn x509_parse_der(der: [u8]) -> X509ParseResult:
     val cert_r = _xt_expect(der, 0, 0x30, "Certificate SEQUENCE")
     if val _XtTlv.Err(msg) = cert_r:
         return X509ParseResult.Err(reason: msg)
     if val _XtTlv.Ok(cert_tlv) = cert_r:
+        if cert_tlv.next_off != der.len():
+            return X509ParseResult.Err(reason: "InvalidDer: bytes after the certificate")
         val cert_val = cert_tlv.value
 
         val tbs_r = _xt_expect(cert_val, 0, 0x30, "TBSCertificate SEQUENCE")
@@ -352,11 +405,15 @@ fn x509_parse_der(der: [u8]) -> X509ParseResult:
             if val _XtTlv.Err(msg) = sa_r:
                 return X509ParseResult.Err(reason: msg)
             var sig_alg_oid: [i64] = []
+            var sig_alg: [u8] = []
             if val _XtTlv.Ok(sa_tlv) = sa_r:
+                sig_alg = sa_tlv.value
                 val oid_r = _xt_expect(sa_tlv.value, 0, 0x06, "sig alg OID")
                 if val _XtTlv.Ok(oid_tlv) = oid_r:
                     sig_alg_oid = _xt_oid_arcs(oid_tlv.value)
                 pos = sa_tlv.next_off
+            if sig_alg_oid.len() == 0:
+                return X509ParseResult.Err(reason: "InvalidDer: signature AlgId without OID")
 
             # issuer Name SEQUENCE — store full TLV (tag+len+value)
             val iss_r = _xt_expect(tbs, pos, 0x30, "issuer")
@@ -373,14 +430,21 @@ fn x509_parse_der(der: [u8]) -> X509ParseResult:
                 return X509ParseResult.Err(reason: msg)
             var not_before: i64 = 0
             var not_after: i64 = 0
+            var times = 0
             if val _XtTlv.Ok(val_tlv) = val_r:
                 val nb_r = _xt_read_tlv(val_tlv.value, 0)
                 if val _XtTlv.Ok(nb_tlv) = nb_r:
-                    not_before = _xt_parse_time(nb_tlv.tag, nb_tlv.value)
+                    if _xt_is_time(nb_tlv.tag, nb_tlv.value):
+                        not_before = _xt_parse_time(nb_tlv.tag, nb_tlv.value)
+                        times = times + 1
                     val na_r = _xt_read_tlv(val_tlv.value, nb_tlv.next_off)
                     if val _XtTlv.Ok(na_tlv) = na_r:
-                        not_after = _xt_parse_time(na_tlv.tag, na_tlv.value)
+                        if _xt_is_time(na_tlv.tag, na_tlv.value) and na_tlv.next_off == val_tlv.value.len():
+                            not_after = _xt_parse_time(na_tlv.tag, na_tlv.value)
+                            times = times + 1
                 pos = val_tlv.next_off
+            if times != 2:
+                return X509ParseResult.Err(reason: "InvalidDer: validity")
 
             # subject Name SEQUENCE — store full TLV (tag+len+value)
             val subj_r = _xt_expect(tbs, pos, 0x30, "subject")
@@ -399,30 +463,57 @@ fn x509_parse_der(der: [u8]) -> X509ParseResult:
             if val _XtTlv.Ok(spki_seq) = spki_r:
                 spki = _xt_parse_spki(spki_seq.value)
                 pos = spki_seq.next_off
+            # Key bytes never leave here without the algorithm they belong to;
+            # who uses spki_key compares spki_alg_oid first.
+            if spki.alg_oid.len() == 0 or spki.key.len() == 0:
+                return X509ParseResult.Err(reason: "InvalidDer: subjectPublicKeyInfo without algorithm or key")
 
             # Optional fields after SPKI: [1] issuerUID, [2] subjectUID,
             # [3] EXPLICIT extensions (tag 0xA3).
             var extensions: [X509Extension] = []
             var scan: u64 = pos
+            var last_tag: u8 = 0x80
             while scan < tbs.len():
                 val opt_r = _xt_read_tlv(tbs, scan)
+                if val _XtTlv.Err(msg) = opt_r:
+                    return X509ParseResult.Err(reason: msg)
                 if val _XtTlv.Ok(opt) = opt_r:
+                    # Versions 2 and 3 are written as 1 and 2.
+                    if version > 2 or version < 1 or (opt.tag == 0xA3 and version != 2):
+                        return X509ParseResult.Err(reason: "InvalidDer: a field its version does not have")
                     if opt.tag == 0xA3:
+                        if opt.next_off != tbs.len():
+                            return X509ParseResult.Err(reason: "InvalidDer: extensions must be last")
                         val es_r = _xt_expect(opt.value, 0, 0x30, "extensions SEQUENCE")
+                        if val _XtTlv.Err(msg) = es_r:
+                            return X509ParseResult.Err(reason: msg)
                         if val _XtTlv.Ok(es) = es_r:
-                            extensions = _xt_parse_extensions(es.value)
+                            if es.next_off != opt.value.len():
+                                return X509ParseResult.Err(reason: "InvalidDer: bytes after extensions")
+                            match _xt_parse_extensions(es.value):
+                                case Err(msg): return X509ParseResult.Err(reason: msg)
+                                case Ok(found): extensions = found
+                    elif opt.tag != 0x81 and opt.tag != 0x82:
+                        return X509ParseResult.Err(reason: "InvalidDer: unknown field after the key")
+                    elif opt.tag <= last_tag:
+                        return X509ParseResult.Err(reason: "InvalidDer: unique identifier twice or out of place")
+                    last_tag = opt.tag
                     scan = opt.next_off
-                else:
-                    break
 
             # signatureAlgorithm + signatureValue follow TBS in cert_val.
             var sig_bytes: [u8] = []
             val osa_r = _xt_expect(cert_val, tbs_tlv.next_off, 0x30, "outer sigAlg")
             if val _XtTlv.Ok(osa_tlv) = osa_r:
+                # Only the inner one is signed (RFC 5280 4.1.1.2).
+                if not _xt_same(osa_tlv.value, sig_alg):
+                    return X509ParseResult.Err(reason: "InvalidDer: signature algorithms differ")
                 val sv_r = _xt_expect(cert_val, osa_tlv.next_off, 0x03, "signatureValue")
                 if val _XtTlv.Ok(sv_tlv) = sv_r:
-                    if sv_tlv.value.len() > 1:
+                    # The first byte counts unused bits, of which a signature has none.
+                    if sv_tlv.value.len() > 1 and sv_tlv.value[0u64] == 0x00 and sv_tlv.next_off == cert_val.len():
                         sig_bytes = _xt_slice(sv_tlv.value, 1, sv_tlv.value.len() - 1)
+            if sig_bytes.len() == 0:
+                return X509ParseResult.Err(reason: "InvalidDer: signatureValue")
 
             return X509ParseResult.Ok(cert: X509Cert(
                 version: version,
@@ -511,5 +602,37 @@ fn x509_cert_issuer_cn(cert: X509Cert) -> text:
     """Common Name (OID 2.5.4.3) from the issuer DN, or nil."""
     _xt_dn_cn(cert.issuer)
 
+fn x509_cert_dns_names(cert: X509Cert) -> Result<[text], text>:
+    """The dNSName entries of subjectAltName, in lower case; the CN is no host
+    name. Err when the list is not whole or holds what is no host name."""
+    var names: [text] = []
+    for extension in cert.extensions:
+        val oid = extension.oid
+        if oid.len() == 4 and oid[0] == 2 and oid[1] == 5 and oid[2] == 29 and oid[3] == 17:
+            val list_r = _xt_expect(extension.value, 0, 0x30, "subjectAltName")
+            if val _XtTlv.Err(_) = list_r:
+                return Err("InvalidDer: subjectAltName")
+            if val _XtTlv.Ok(list) = list_r:
+                if list.next_off != extension.value.len():
+                    return Err("InvalidDer: subjectAltName")
+                var off: u64 = 0
+                while off < list.value.len():
+                    val entry_r = _xt_read_tlv(list.value, off)
+                    if val _XtTlv.Err(_) = entry_r:
+                        return Err("InvalidDer: subjectAltName")
+                    if val _XtTlv.Ok(entry) = entry_r:
+                        if entry.tag == 0x82:
+                            if entry.value.len() == 0:
+                                return Err("InvalidDer: subjectAltName with an empty name")
+                            var k: u64 = 0
+                            while k < entry.value.len():
+                                val code = entry.value[k].to_i64()
+                                if code < 33 or code > 126:
+                                    return Err("InvalidDer: subjectAltName with a byte no host name has")
+                                k = k + 1
+                            names.push(_xt_bytes_to_text(entry.value).lower())
+                        off = entry.next_off
+    Ok(names)
+
 export X509Cert, X509Extension, X509ParseResult
-export x509_parse_der, x509_parse_pem, x509_cert_cn, x509_cert_issuer_cn
+export x509_parse_der, x509_parse_pem, x509_cert_cn, x509_cert_issuer_cn, x509_cert_dns_names

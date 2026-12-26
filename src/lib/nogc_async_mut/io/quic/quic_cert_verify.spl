@@ -8,6 +8,7 @@
 # Zero C FFI, zero extern declarations, zero imports from src/os/tls13/*.
 
 use std.common.crypto.ed25519.{ed25519_pubkey, pure_ed25519_sign, pure_ed25519_verify}
+use std.common.cert.dns_name.{certificate_names_host}
 use std.common.string_core.{text_to_bytes}
 
 # Single-field numeric newtype (RFC 5280 validity comparisons; Unix seconds).
@@ -23,6 +24,9 @@ class QuicParsedCert:
     not_before_unix: i64
     not_after_unix: i64
     is_ca: bool
+    path_len: i64     # basicConstraints: CAs allowed below this one; -1 no limit
+    key_usage: i64    # first byte of keyUsage; -1 when the certificate has none
+    server_auth: bool # false when extKeyUsage is there without id-kp-serverAuth
     dns_names: [text]
     sig_bytes: [u8]
 
@@ -240,22 +244,10 @@ fn _qcert_ascii_char(code: i64) -> text:
         return ""
     tbl[code - 32]
 
-fn _qcert_lower_ascii_text(s: text) -> text:
-    val bytes = text_to_bytes(s)
-    var out = ""
-    var i: i64 = 0
-    while i < bytes.len():
-        val b = (bytes[i] as i64) & 0xff
-        if not _qcert_is_dns_byte(b):
-            return ""
-        val lb = if b >= 65 and b <= 90: b + 32 else: b
-        out = out + _qcert_ascii_char(lb)
-        i = i + 1
-    out
-
 # X.509 Extensions (BasicConstraints & SAN dNSName)
 
-fn _qcert_parse_basic_constraints(data: [u8], val_start: i64, val_end: i64) -> Result<bool, text>:
+fn _qcert_parse_basic_constraints(data: [u8], val_start: i64, val_end: i64) -> Result<i64, text>:
+    """-2: no CA, -1: a CA without limit, else the CA's path length."""
     val seq_r = _qcert_read_tlv(data, val_start, val_end)
     match seq_r:
         case Err(e): return Err(e)
@@ -263,7 +255,7 @@ fn _qcert_parse_basic_constraints(data: [u8], val_start: i64, val_end: i64) -> R
             if seq.tag != 0x30 or seq.end_pos != val_end:
                 return Err("cert: invalid basicConstraints SEQUENCE")
             if seq.val_len == 0:
-                return Ok(false)
+                return Ok(-2)
             val first_r = _qcert_read_tlv(data, seq.val_start, seq.end_pos)
             match first_r:
                 case Err(e): return Err(e)
@@ -273,11 +265,53 @@ fn _qcert_parse_basic_constraints(data: [u8], val_start: i64, val_end: i64) -> R
                             return Err("cert: invalid basicConstraints BOOL")
                         val bv = (data[first.val_start] as i64) & 0xff
                         if bv == 0xff:
-                            return Ok(true)
-                        if bv == 0x00:
-                            return Ok(false)
+                            if first.end_pos == seq.end_pos:
+                                return Ok(-1)
+                            match _qcert_read_tlv(data, first.end_pos, seq.end_pos):
+                                case Err(e): return Err(e)
+                                case Ok(depth):
+                                    val n = (data[depth.end_pos - 1] as i64) & 0xff
+                                    if depth.tag != 0x02 or depth.val_len != 1 or n > 127 or depth.end_pos != seq.end_pos:
+                                        return Err("cert: invalid pathLenConstraint")
+                                    return Ok(n)
+                        if bv == 0x00 and first.end_pos == seq.end_pos:
+                            return Ok(-2)
                         return Err("cert: non-DER basicConstraints BOOL")
-                    return Ok(false)
+                    return Err("cert: invalid basicConstraints")
+
+fn _qcert_parse_key_usage(data: [u8], val_start: i64, val_end: i64) -> Result<i64, text>:
+    match _qcert_read_tlv(data, val_start, val_end):
+        case Err(e): return Err(e)
+        case Ok(bits):
+            if bits.tag != 0x03 or bits.val_len < 2 or bits.val_len > 3 or bits.end_pos != val_end:
+                return Err("cert: invalid keyUsage")
+            # The first byte counts the unused bits of the last, which are zero.
+            val unused = (data[bits.val_start] as i64) & 0xff
+            val last = (data[bits.end_pos - 1] as i64) & 0xff
+            if unused > 7 or (last & ((1 << unused) - 1)) != 0:
+                return Err("cert: invalid keyUsage")
+            return Ok((data[bits.val_start + 1] as i64) & 0xff)
+
+# Only serverAuth itself: anyExtendedKeyUsage does not make a server.
+fn _qcert_parse_server_auth(data: [u8], val_start: i64, val_end: i64) -> Result<bool, text>:
+    val server_auth: [u8] = [0x2bu8, 0x06u8, 0x01u8, 0x05u8, 0x05u8, 0x07u8, 0x03u8, 0x01u8]
+    var found = false
+    match _qcert_read_tlv(data, val_start, val_end):
+        case Err(e): return Err(e)
+        case Ok(seq):
+            if seq.tag != 0x30 or seq.end_pos != val_end:
+                return Err("cert: invalid extKeyUsage")
+            var pos = seq.val_start
+            while pos < seq.end_pos:
+                match _qcert_read_tlv(data, pos, seq.end_pos):
+                    case Err(e): return Err(e)
+                    case Ok(purpose):
+                        if purpose.tag != 0x06:
+                            return Err("cert: invalid extKeyUsage")
+                        if _qcert_bytes_eq(_qcert_slice(data, purpose.val_start, purpose.val_len), server_auth):
+                            found = true
+                        pos = purpose.end_pos
+    Ok(found)
 
 fn _qcert_parse_san_dns(data: [u8], val_start: i64, val_end: i64) -> Result<[text], text>:
     var names: [text] = []
@@ -452,8 +486,13 @@ fn quic_parse_ed25519_x509_der(der: [u8]) -> Result<QuicParsedCert, text>:
     pos = cur.end_pos
 
     # Optional uniqueIDs + [3] extensions
-    var is_ca = false
+    var ca_depth: i64 = -2
+    var key_usage: i64 = -1
+    var server_auth = true
+    var seen: [[u8]] = []
     var dns_names: [text] = []
+    val ku_oid: [u8] = [0x55u8, 0x1du8, 0x0fu8]
+    val eku_oid: [u8] = [0x55u8, 0x1du8, 0x25u8]
     val bc_oid: [u8] = [0x55u8, 0x1du8, 0x13u8]
     val san_oid: [u8] = [0x55u8, 0x1du8, 0x11u8]
     while pos < lim:
@@ -463,6 +502,8 @@ fn quic_parse_ed25519_x509_der(der: [u8]) -> Result<QuicParsedCert, text>:
                 if opt.tag == 0x81 or opt.tag == 0x82:
                     pos = opt.end_pos
                 elif opt.tag == 0xa3:
+                    if opt.end_pos != lim:
+                        return Err("cert: extensions must be last")
                     val exts_seq_r = _qcert_read_tlv(der, opt.val_start, opt.end_pos)
                     match exts_seq_r:
                         case Err(e): return Err(e)
@@ -483,6 +524,10 @@ fn quic_parse_ed25519_x509_der(der: [u8]) -> Result<QuicParsedCert, text>:
                                         if x_oid.tag != 0x06:
                                             return Err("cert: invalid extnID")
                                         val oid_b = _qcert_slice(der, x_oid.val_start, x_oid.val_len)
+                                        for other in seen:
+                                            if _qcert_bytes_eq(other, oid_b):
+                                                return Err("cert: extension twice")
+                                        seen.push(oid_b)
                                         var xpos = x_oid.end_pos
                                         var x_next = outer
                                         match _qcert_read_tlv(der, xpos, ext.end_pos):
@@ -504,7 +549,15 @@ fn quic_parse_ed25519_x509_der(der: [u8]) -> Result<QuicParsedCert, text>:
                                             return Err("cert: invalid extnValue OCTET STRING")
                                         if _qcert_bytes_eq(oid_b, bc_oid):
                                             match _qcert_parse_basic_constraints(der, x_next.val_start, x_next.end_pos):
-                                                case Ok(ca_flag): is_ca = ca_flag
+                                                case Ok(depth): ca_depth = depth
+                                                case Err(e): return Err(e)
+                                        elif _qcert_bytes_eq(oid_b, ku_oid):
+                                            match _qcert_parse_key_usage(der, x_next.val_start, x_next.end_pos):
+                                                case Ok(bits): key_usage = bits
+                                                case Err(e): return Err(e)
+                                        elif _qcert_bytes_eq(oid_b, eku_oid):
+                                            match _qcert_parse_server_auth(der, x_next.val_start, x_next.end_pos):
+                                                case Ok(allowed): server_auth = allowed
                                                 case Err(e): return Err(e)
                                         elif _qcert_bytes_eq(oid_b, san_oid):
                                             match _qcert_parse_san_dns(der, x_next.val_start, x_next.end_pos):
@@ -524,66 +577,36 @@ fn quic_parse_ed25519_x509_der(der: [u8]) -> Result<QuicParsedCert, text>:
     Ok(QuicParsedCert(
         tbs_raw: tbs_raw, issuer_raw: issuer_raw, subject_raw: subject_raw,
         spki_ed25519_pub: pub_bytes, not_before_unix: not_before,
-        not_after_unix: not_after, is_ca: is_ca, dns_names: dns_names, sig_bytes: sig_bytes
+        not_after_unix: not_after, is_ca: ca_depth != -2,
+        path_len: ca_depth, key_usage: key_usage, server_auth: server_auth, dns_names: dns_names, sig_bytes: sig_bytes
     ))
 
 # RFC 6125 Hostname Matching (SAN dNSName only, no CN fallback)
 
-fn _qcert_valid_suffix(s: [u8]) -> bool:
-    if s.len() < 3 or (s[0] as i64) == 46 or (s[s.len() - 1] as i64) == 46:
-        return false
-    var has_dot = false
-    var prev_dot = false
-    var i: i64 = 0
-    while i < s.len():
-        val b = (s[i] as i64) & 0xff
-        if b == 42: return false
-        if b == 46:
-            if prev_dot: return false
-            has_dot = true
-            prev_dot = true
-        else:
-            prev_dot = false
-        i = i + 1
-    has_dot
-
-fn _qcert_dns_match_one(pattern: text, host: text) -> bool:
-    val pb = text_to_bytes(pattern)
-    val hb = text_to_bytes(host)
-    if pb.len() > 2 and (pb[0] as i64) == 42 and (pb[1] as i64) == 46:
-        val suffix = _qcert_slice(pb, 2, pb.len() - 2)
-        if not _qcert_valid_suffix(suffix) or hb.len() <= suffix.len() + 1:
-            return false
-        if (hb[0] as i64) == 46 or (hb[hb.len() - 1] as i64) == 46:
-            return false
-        val label_len = hb.len() - suffix.len() - 1
-        if (hb[label_len] as i64) != 46:
-            return false
-        if not _qcert_bytes_eq(_qcert_slice(hb, label_len + 1, suffix.len()), suffix):
-            return false
-        var li: i64 = 0
-        while li < label_len:
-            if (hb[li] as i64) == 46: return false
-            li = li + 1
-        return true
-    var si: i64 = 0
-    while si < pb.len():
-        if (pb[si] as i64) == 42: return false
-        si = si + 1
-    _qcert_bytes_eq(pb, hb)
-
 fn _qcert_matches_san(dns_names: [text], expected_host: text) -> bool:
-    val host = _qcert_lower_ascii_text(expected_host)
-    if host.len() == 0:
-        return false
     var i: i64 = 0
     while i < dns_names.len():
-        if _qcert_dns_match_one(dns_names[i], host):
+        if certificate_names_host(dns_names[i], expected_host):
             return true
         i = i + 1
     false
 
 # Chain Verification
+
+fn _qcert_may_sign(cert: QuicParsedCert) -> bool:
+    """keyCertSign, bit 5 of keyUsage, where the certificate lists its usage."""
+    cert.key_usage < 0 or (cert.key_usage & 0x04) != 0
+
+fn _qcert_depth_ok(issuer: QuicParsedCert, chain: [QuicParsedCert], count: i64) -> bool:
+    """RFC 5280 4.2.1.9: the CAs among the first <count> of the chain, without
+    self-issued ones, fit the path length of <issuer> above them."""
+    var below: i64 = 0
+    var i: i64 = 1
+    while i < count:
+        if not _qcert_bytes_eq(chain[i].issuer_raw, chain[i].subject_raw):
+            below = below + 1
+        i = i + 1
+    issuer.path_len < 0 or below <= issuer.path_len
 
 pub fn quic_verify_peer_cert_chain(
     chain: [[u8]],
@@ -615,6 +638,11 @@ pub fn quic_verify_peer_cert_chain(
 
     if not _qcert_matches_san(parsed_chain[0].dns_names, expected_host):
         return QuicCertVerifyOutcome.Rejected(reason: "hostname does not match SAN dNSName")
+    # digitalSignature, bit 0: the leaf's key signs CertificateVerify.
+    if parsed_chain[0].key_usage >= 0 and (parsed_chain[0].key_usage & 0x80) == 0:
+        return QuicCertVerifyOutcome.Rejected(reason: "leaf key must not sign a handshake")
+    if not parsed_chain[0].server_auth:
+        return QuicCertVerifyOutcome.Rejected(reason: "leaf certificate is not for a server")
 
     var idx: i64 = 0
     while idx < parsed_chain.len() - 1:
@@ -622,6 +650,10 @@ pub fn quic_verify_peer_cert_chain(
         val issuer = parsed_chain[idx + 1]
         if not issuer.is_ca:
             return QuicCertVerifyOutcome.Rejected(reason: "intermediate issuer missing CA:TRUE")
+        if not _qcert_may_sign(issuer):
+            return QuicCertVerifyOutcome.Rejected(reason: "intermediate issuer must not sign certificates")
+        if not _qcert_depth_ok(issuer, parsed_chain, idx + 1):
+            return QuicCertVerifyOutcome.Rejected(reason: "path length of an issuer exceeded")
         if not _qcert_bytes_eq(child.issuer_raw, issuer.subject_raw):
             return QuicCertVerifyOutcome.Rejected(reason: "issuer/subject mismatch in chain")
         if not pure_ed25519_verify(issuer.spki_ed25519_pub, child.tbs_raw, child.sig_bytes):
@@ -636,7 +668,8 @@ pub fn quic_verify_peer_cert_chain(
                 pass
             case Ok(anchor):
                 val time_ok = now.seconds >= anchor.not_before_unix and now.seconds <= anchor.not_after_unix
-                if time_ok and anchor.is_ca and _qcert_bytes_eq(top.issuer_raw, anchor.subject_raw):
+                val right_ok = anchor.is_ca and _qcert_may_sign(anchor) and _qcert_depth_ok(anchor, parsed_chain, parsed_chain.len())
+                if time_ok and right_ok and _qcert_bytes_eq(top.issuer_raw, anchor.subject_raw):
                     if pure_ed25519_verify(anchor.spki_ed25519_pub, top.tbs_raw, top.sig_bytes):
                         return QuicCertVerifyOutcome.Verified(leaf_ed25519_pub: parsed_chain[0].spki_ed25519_pub)
         ai = ai + 1
