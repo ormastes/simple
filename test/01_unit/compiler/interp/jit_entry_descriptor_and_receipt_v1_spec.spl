@@ -730,6 +730,156 @@ describe "ExecutableObjectContractV1 W2 pre-entry validation":
         )
         expect(jit_executable_object_validate_v1(non_exec_entry, ["sse4.2"]).is_err()).to_equal(true)
 
+    it "rejects misaligned entry section offset, invalid relocations, missing entry section, and duplicate section names":
+        val base = sample_relocatable_object()
+
+        val misaligned_entry_sec = ExecutableObjectContractV1(
+            payload_sha256: base.payload_sha256,
+            payload_byte_len: 200,
+            entry: base.entry,
+            sections: [
+                ObjectSectionSpanV1(name: ".text", offset: 8, size: 128, executable: true),
+                ObjectSectionSpanV1(name: ".rodata", offset: 136, size: 64, executable: false)
+            ],
+            relocations: base.relocations,
+            unresolved_strong_symbols: base.unresolved_strong_symbols,
+            required_cpu_features: base.required_cpu_features
+        )
+        val misalign_res = jit_executable_object_validate_v1(misaligned_entry_sec, ["sse4.2"])
+        expect(misalign_res.is_err()).to_equal(true)
+        expect(misalign_res.unwrap_err()).to_contain("aligned")
+
+        val zero_width_reloc = ExecutableObjectContractV1(
+            payload_sha256: base.payload_sha256,
+            payload_byte_len: base.payload_byte_len,
+            entry: base.entry,
+            sections: base.sections,
+            relocations: [
+                RelocationRecordV1(
+                    section_name: ".text",
+                    offset: 32,
+                    width: 0,
+                    kind: "R_X86_64_PC32",
+                    target_symbol: "_simple_const_table"
+                )
+            ],
+            unresolved_strong_symbols: base.unresolved_strong_symbols,
+            required_cpu_features: base.required_cpu_features
+        )
+        val zero_width_res = jit_executable_object_validate_v1(zero_width_reloc, ["sse4.2"])
+        expect(zero_width_res.is_err()).to_equal(true)
+        expect(zero_width_res.unwrap_err()).to_contain("width")
+
+        val neg_width_reloc = ExecutableObjectContractV1(
+            payload_sha256: base.payload_sha256,
+            payload_byte_len: base.payload_byte_len,
+            entry: base.entry,
+            sections: base.sections,
+            relocations: [
+                RelocationRecordV1(
+                    section_name: ".text",
+                    offset: 32,
+                    width: -4,
+                    kind: "R_X86_64_PC32",
+                    target_symbol: "_simple_const_table"
+                )
+            ],
+            unresolved_strong_symbols: base.unresolved_strong_symbols,
+            required_cpu_features: base.required_cpu_features
+        )
+        val neg_width_res = jit_executable_object_validate_v1(neg_width_reloc, ["sse4.2"])
+        expect(neg_width_res.is_err()).to_equal(true)
+        expect(neg_width_res.unwrap_err()).to_contain("width")
+
+        val blank_kind_reloc = ExecutableObjectContractV1(
+            payload_sha256: base.payload_sha256,
+            payload_byte_len: base.payload_byte_len,
+            entry: base.entry,
+            sections: base.sections,
+            relocations: [
+                RelocationRecordV1(
+                    section_name: ".text",
+                    offset: 32,
+                    width: 4,
+                    kind: "   ",
+                    target_symbol: "_simple_const_table"
+                )
+            ],
+            unresolved_strong_symbols: base.unresolved_strong_symbols,
+            required_cpu_features: base.required_cpu_features
+        )
+        val blank_kind_res = jit_executable_object_validate_v1(blank_kind_reloc, ["sse4.2"])
+        expect(blank_kind_res.is_err()).to_equal(true)
+        expect(blank_kind_res.unwrap_err()).to_contain("kind")
+
+        val blank_sym_reloc = ExecutableObjectContractV1(
+            payload_sha256: base.payload_sha256,
+            payload_byte_len: base.payload_byte_len,
+            entry: base.entry,
+            sections: base.sections,
+            relocations: [
+                RelocationRecordV1(
+                    section_name: ".text",
+                    offset: 32,
+                    width: 4,
+                    kind: "R_X86_64_PC32",
+                    target_symbol: ""
+                )
+            ],
+            unresolved_strong_symbols: base.unresolved_strong_symbols,
+            required_cpu_features: base.required_cpu_features
+        )
+        val blank_sym_res = jit_executable_object_validate_v1(blank_sym_reloc, ["sse4.2"])
+        expect(blank_sym_res.is_err()).to_equal(true)
+        expect(blank_sym_res.unwrap_err()).to_contain("target_symbol")
+
+        val missing_entry_sec = ExecutableObjectContractV1(
+            payload_sha256: base.payload_sha256,
+            payload_byte_len: 64,
+            entry: base.entry,
+            sections: [
+                ObjectSectionSpanV1(name: ".rodata", offset: 0, size: 64, executable: false)
+            ],
+            relocations: [],
+            unresolved_strong_symbols: base.unresolved_strong_symbols,
+            required_cpu_features: base.required_cpu_features
+        )
+        val missing_entry_res = jit_executable_object_validate_v1(missing_entry_sec, ["sse4.2"])
+        expect(missing_entry_res.is_err()).to_equal(true)
+        expect(missing_entry_res.unwrap_err()).to_contain("missing entry section")
+
+        val dup_exact_sec = ExecutableObjectContractV1(
+            payload_sha256: base.payload_sha256,
+            payload_byte_len: 256,
+            entry: base.entry,
+            sections: [
+                ObjectSectionSpanV1(name: ".text", offset: 0, size: 128, executable: true),
+                ObjectSectionSpanV1(name: ".text", offset: 128, size: 128, executable: true)
+            ],
+            relocations: [],
+            unresolved_strong_symbols: base.unresolved_strong_symbols,
+            required_cpu_features: base.required_cpu_features
+        )
+        val dup_exact_res = jit_executable_object_validate_v1(dup_exact_sec, ["sse4.2"])
+        expect(dup_exact_res.is_err()).to_equal(true)
+        expect(dup_exact_res.unwrap_err()).to_contain("duplicate section name")
+
+        val dup_trimmed_sec = ExecutableObjectContractV1(
+            payload_sha256: base.payload_sha256,
+            payload_byte_len: 256,
+            entry: base.entry,
+            sections: [
+                ObjectSectionSpanV1(name: ".text", offset: 0, size: 128, executable: true),
+                ObjectSectionSpanV1(name: " .text ", offset: 128, size: 128, executable: true)
+            ],
+            relocations: [],
+            unresolved_strong_symbols: base.unresolved_strong_symbols,
+            required_cpu_features: base.required_cpu_features
+        )
+        val dup_trimmed_res = jit_executable_object_validate_v1(dup_trimmed_sec, ["sse4.2"])
+        expect(dup_trimmed_res.is_err()).to_equal(true)
+        expect(dup_trimmed_res.unwrap_err()).to_contain("duplicate section name")
+
 describe "InterpreterPackageRetainedLoadV1 fail-closed contracts":
     it "retains section bytes and sha256 digest via sha256_u8_hex":
         val payload: [u8] = [0x41u8, 0x42u8, 0x43u8]
