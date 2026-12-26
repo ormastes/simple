@@ -137,8 +137,14 @@ fn _short_digest(hex_digest: text) -> text:
         return hex_digest.substring(0, 16)
     hex_digest
 
-pub fn script_lib_compute_digest_v1(modules: [PackedLibModuleInput], abi_version: text, target_triple: text) -> text:
-    """Compute a deterministic SHA-256 digest over sorted member modules, ABI, and target."""
+pub fn script_lib_compute_digest_v1(
+    modules: [PackedLibModuleInput],
+    abi_version: text,
+    target_triple: text,
+    dep_digest: text = "",
+    producer_digest: text = ""
+) -> text:
+    """Compute a deterministic SHA-256 digest over sorted member modules, ABI, target, and optional dep/producer digests."""
     var rows: [text] = []
     var i = 0
     while i < modules.len():
@@ -146,7 +152,11 @@ pub fn script_lib_compute_digest_v1(modules: [PackedLibModuleInput], abi_version
         rows.push(m.module_name + "=" + m.module_sha256)
         i = i + 1
     rows.sort()
-    val payload = "abi=" + abi_version + ";triple=" + target_triple + ";" + rows.join(";")
+    val base = "abi=" + abi_version + ";triple=" + target_triple + ";" + rows.join(";")
+    val payload = if dep_digest != "" or producer_digest != "":
+        base + ";dep=" + dep_digest + ";producer=" + producer_digest
+    else:
+        base
     sha256_text(payload)
 
 fn _sh_quote(s: text) -> text:
@@ -187,13 +197,52 @@ pub fn script_lib_default_link_dynlib_cb(lib_id: text, entries: [PackedLibModCac
 fn _sdn_quote(s: text) -> text:
     val escaped_bs = s.replace("\\", "\\\\")
     val escaped_q = escaped_bs.replace("\"", "\\\"")
-    "\"" + escaped_q + "\""
+    val escaped_cr = escaped_q.replace("\r", "\\r")
+    val escaped_lf = escaped_cr.replace("\n", "\\n")
+    val escaped_tab = escaped_lf.replace("\t", "\\t")
+    "\"" + escaped_tab + "\""
 
 fn _sdn_unquote(raw: text) -> text:
     val t = raw.trim()
-    if t.byte_len() >= 2 and t.starts_with("\"") and t.ends_with("\""):
-        val inner = t.substring(1, t.byte_len() - 1)
-        return inner.replace("\\\"", "\"").replace("\\\\", "\\")
+    val n = t.byte_len()
+    if n >= 2 and t.starts_with("\"") and t.ends_with("\""):
+        val inner = t.substring(1, n - 1)
+        if not inner.contains("\\"):
+            return inner
+        val m = inner.byte_len()
+        var parts: [text] = []
+        var seg_start: i64 = 0
+        var i: i64 = 0
+        while i < m:
+            if inner.byte_at(i) == 92 and i + 1 < m:
+                val nb = inner.byte_at(i + 1)
+                var repl = ""
+                var matched = true
+                if nb == 92:
+                    repl = "\\"
+                elif nb == 34:
+                    repl = "\""
+                elif nb == 114:
+                    repl = "\r"
+                elif nb == 110:
+                    repl = "\n"
+                elif nb == 116:
+                    repl = "\t"
+                else:
+                    matched = false
+                if matched:
+                    if i > seg_start:
+                        parts.push(inner.substring(seg_start, i))
+                    parts.push(repl)
+                    i = i + 2
+                    seg_start = i
+                else:
+                    i = i + 1
+            else:
+                i = i + 1
+        if seg_start < m:
+            parts.push(inner.substring(seg_start, m))
+        return parts.join("")
     t
 
 fn _render_lib_meta_sdn(
@@ -529,7 +578,7 @@ pub fn script_lib_pack_lsm_v1(
     if not prep.ok:
         return _build_fail(prep.status, prep.reason, "smf", "", "", "", modules.len() as i64, prep.reused, prep.rebuilt)
 
-    val digest = script_lib_compute_digest_v1(prep.modules, abi, triple)
+    val digest = script_lib_compute_digest_v1(prep.modules, abi, triple, dep_digest, producer_digest)
     val out_path = _resolve_lsm_out_path(policy.cache_dir, lib_id, digest, out_path_or_dir)
     val meta_path = out_path + ".meta.sdn"
     dir_create_all(_parent_dir(out_path))
@@ -600,7 +649,7 @@ pub fn script_lib_pack_dynlib_v1(
     producer_digest: text = ""
 ) -> PackedLibBuildResult:
     """Link all cached modules into ONE grouped native shared library + .meta.sdn."""
-    if target_kind == "hostile_web_page":
+    if target_kind.trim() == "hostile_web_page":
         return _build_fail("refused", "hostile_web_page_forbids_os_dynlib", "dynlib", "", "", "", 0, 0, 0)
     if lib_id == "":
         return _build_fail("refused", "empty_lib_id", "dynlib", "", "", "", 0, 0, 0)
@@ -613,7 +662,7 @@ pub fn script_lib_pack_dynlib_v1(
     if not prep.ok:
         return _build_fail(prep.status, prep.reason, "dynlib", "", "", "", modules.len() as i64, prep.reused, prep.rebuilt)
 
-    val digest = script_lib_compute_digest_v1(prep.modules, abi, triple)
+    val digest = script_lib_compute_digest_v1(prep.modules, abi, triple, dep_digest, producer_digest)
     val out_path = _resolve_dynlib_out_path(policy.cache_dir, lib_id, digest, out_path_or_dir)
     val meta_path = out_path + ".meta.sdn"
     dir_create_all(_parent_dir(out_path))
@@ -660,20 +709,22 @@ pub fn script_lib_pack_v1(
     producer_digest: text = ""
 ) -> PackedLibBuildResult:
     """Switchable packed library builder selecting `.lsm` (`smf`) vs grouped native `dynlib`."""
-    val fmt = if policy.artifact_format == "auto" or policy.artifact_format == "":
-        if target_kind == "hostile_web_page":
-            "smf"
+    val norm_kind = target_kind.trim()
+    val norm_policy_fmt = policy.artifact_format.trim()
+    val fmt = if norm_policy_fmt == "auto" or norm_policy_fmt == "":
+        if norm_kind == "hostile_web_page":
+            "jir_smf"
         elif policy.pack_libraries:
             "smf"
         else:
             "dynlib"
     else:
-        policy.artifact_format
+        norm_policy_fmt
 
-    if target_kind == "hostile_web_page" and fmt == "dynlib":
+    if norm_kind == "hostile_web_page" and fmt == "dynlib":
         return _build_fail("refused", "hostile_web_page_forbids_os_dynlib", fmt, "", "", "", 0, 0, 0)
     if fmt == "dynlib":
-        return script_lib_pack_dynlib_v1(policy, lib_id, modules, out_path_or_dir, abi_version, target_triple, compile_cb, link_cb, target_kind, dep_digest, producer_digest)
+        return script_lib_pack_dynlib_v1(policy, lib_id, modules, out_path_or_dir, abi_version, target_triple, compile_cb, link_cb, norm_kind, dep_digest, producer_digest)
     if fmt == "smf" or fmt == "lsm" or fmt == "jir_smf":
         return script_lib_pack_lsm_v1(policy, lib_id, modules, out_path_or_dir, abi_version, target_triple, compile_cb, dep_digest, producer_digest)
     _build_fail("refused", "unsupported_format:" + fmt, fmt, "", "", "", 0, 0, 0)

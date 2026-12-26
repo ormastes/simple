@@ -134,20 +134,31 @@ fn _target_kind_from_text(target_kind: text) -> ScriptCompileTargetKind:
         return ScriptCompileTargetKind.HostileWebPage
     ScriptCompileTargetKind.TrustedLeafScript
 
+fn _is_supported_format_text(raw: text) -> bool:
+    val norm = raw.trim()
+    norm == "" or norm == "auto" or norm == "smf" or norm == "lsm" or norm == "jir_smf" or norm == "dynlib"
+
+fn _is_unsupported_resolved_format(resolved: text) -> bool:
+    resolved.starts_with("unsupported_format:")
+
 fn _artifact_format_from_text(raw: text) -> ScriptArtifactFormat:
     val norm = raw.trim()
+    if norm == "" or norm == "auto":
+        return ScriptArtifactFormat.Auto
     if norm == "smf" or norm == "lsm" or norm == "jir_smf":
         return ScriptArtifactFormat.Smf
     if norm == "dynlib":
         return ScriptArtifactFormat.Dynlib
-    ScriptArtifactFormat.Auto
+    # Fail closed on unrecognized non-empty formats instead of mapping to Auto.
+    ScriptArtifactFormat.Smf
 
 fn _requested_format_text(policy: ScriptCachePolicy, requested_format: text) -> text:
-    if requested_format != "": requested_format else: policy.artifact_format
+    val req = requested_format.trim()
+    if req != "": req else: policy.artifact_format.trim()
 
 fn _policy_to_compile_config(policy: ScriptCachePolicy, requested_format: text) -> ScriptCompileConfig:
     val raw = _requested_format_text(policy, requested_format)
-    val hostile_fmt = if policy.web_hostile_format != "": policy.web_hostile_format else: "jir_smf"
+    val hostile_fmt = if policy.web_hostile_format.trim() != "": policy.web_hostile_format.trim() else: "jir_smf"
     ScriptCompileConfig(
         artifact_format: _artifact_format_from_text(raw),
         pack_libraries: policy.pack_libraries,
@@ -161,11 +172,13 @@ fn _policy_to_compile_config(policy: ScriptCachePolicy, requested_format: text) 
 
 pub fn script_cache_resolve_format_v1(policy: ScriptCachePolicy, target_kind: text, requested_format: text = "") -> text:
     """Resolve effective artifact format via canonical `script_compile_resolve_format` (hostile web pages always `jir_smf`)."""
-    val raw = _requested_format_text(policy, requested_format)
+    val raw = _requested_format_text(policy, requested_format).trim()
+    if not _is_supported_format_text(raw):
+        return "unsupported_format:" + raw
     val os_name = host_os()
     val is_simpleos = os_name == "simpleos"
-    val kind = _target_kind_from_text(target_kind)
-    val cfg = _policy_to_compile_config(policy, requested_format)
+    val kind = _target_kind_from_text(target_kind.trim())
+    val cfg = _policy_to_compile_config(policy, raw)
     val resolved = script_compile_resolve_format(cfg, kind, os_name, is_simpleos)
     if kind == ScriptCompileTargetKind.HostileWebPage:
         return "jir_smf"
@@ -176,7 +189,7 @@ pub fn script_cache_resolve_format_v1(policy: ScriptCachePolicy, target_kind: te
     resolved
 
 fn _is_hostile_dynlib_refused(target_kind: text, resolved_format: text, requested_format: text = "") -> bool:
-    target_kind == "hostile_web_page" and (resolved_format == "dynlib" or requested_format == "dynlib")
+    target_kind.trim() == "hostile_web_page" and (resolved_format.trim() == "dynlib" or requested_format.trim() == "dynlib")
 
 pub fn script_cache_sanitize_key(raw: text) -> text:
     """Sanitize a cache key or module identifier into a flat safe filename stem."""
@@ -302,13 +315,52 @@ pub fn script_cache_sha256_file_v1(path: text) -> text:
 fn _sdn_quote(s: text) -> text:
     val escaped_bs = s.replace("\\", "\\\\")
     val escaped_q = escaped_bs.replace("\"", "\\\"")
-    "\"" + escaped_q + "\""
+    val escaped_cr = escaped_q.replace("\r", "\\r")
+    val escaped_lf = escaped_cr.replace("\n", "\\n")
+    val escaped_tab = escaped_lf.replace("\t", "\\t")
+    "\"" + escaped_tab + "\""
 
 fn _sdn_unquote(raw: text) -> text:
     val t = raw.trim()
-    if t.byte_len() >= 2 and t.starts_with("\"") and t.ends_with("\""):
-        val inner = t.substring(1, t.byte_len() - 1)
-        return inner.replace("\\\"", "\"").replace("\\\\", "\\")
+    val n = t.byte_len()
+    if n >= 2 and t.starts_with("\"") and t.ends_with("\""):
+        val inner = t.substring(1, n - 1)
+        if not inner.contains("\\"):
+            return inner
+        val m = inner.byte_len()
+        var parts: [text] = []
+        var seg_start: i64 = 0
+        var i: i64 = 0
+        while i < m:
+            if inner.byte_at(i) == 92 and i + 1 < m:
+                val nb = inner.byte_at(i + 1)
+                var repl = ""
+                var matched = true
+                if nb == 92:
+                    repl = "\\"
+                elif nb == 34:
+                    repl = "\""
+                elif nb == 114:
+                    repl = "\r"
+                elif nb == 110:
+                    repl = "\n"
+                elif nb == 116:
+                    repl = "\t"
+                else:
+                    matched = false
+                if matched:
+                    if i > seg_start:
+                        parts.push(inner.substring(seg_start, i))
+                    parts.push(repl)
+                    i = i + 2
+                    seg_start = i
+                else:
+                    i = i + 1
+            else:
+                i = i + 1
+        if seg_start < m:
+            parts.push(inner.substring(seg_start, m))
+        return parts.join("")
     t
 
 fn _split_first_colon(line: text) -> (bool, text, text):
@@ -415,6 +467,10 @@ pub fn script_cache_record_run_v1(
         return ScriptCacheRunDecision(key: key, observed_runs: 0, eligible: false, reason: "invalid_spec")
     val requested = _requested_format_text(policy, "")
     val resolved = script_cache_resolve_format_v1(policy, target_kind, "")
+    if _is_unsupported_resolved_format(resolved):
+        return ScriptCacheRunDecision(
+            key: key, observed_runs: 0, eligible: false,
+            reason: resolved)
     if _is_hostile_dynlib_refused(target_kind, resolved, requested):
         return ScriptCacheRunDecision(
             key: key, observed_runs: 0, eligible: false,
@@ -453,13 +509,18 @@ pub fn script_cache_lookup_v1(
     policy: ScriptCachePolicy,
     spec: ScriptCacheArtifactSpec,
     expected_payload_sha256: text = "",
-    expected_producer_digest: text = ""
+    expected_producer_digest: text = "",
+    strict_payload_hash: bool = false
 ) -> ScriptCacheLookupResult:
     """Verify artifact exists, passes magic header check, matches .meta.sdn identity, and matches payload SHA-256."""
     val requested = _requested_format_text(policy, spec.format)
     val resolved = script_cache_resolve_format_v1(policy, spec.target_kind, spec.format)
     val art_path = script_cache_artifact_path(policy, spec)
     val meta_path = script_cache_meta_path(art_path)
+    if _is_unsupported_resolved_format(resolved):
+        return ScriptCacheLookupResult(
+            hit: false, reason: resolved,
+            artifact_path: art_path, meta_path: meta_path, resolved_format: resolved)
     if _is_hostile_dynlib_refused(spec.target_kind, resolved, requested):
         return ScriptCacheLookupResult(
             hit: false, reason: "hostile_web_page_forbids_os_dynlib",
@@ -497,6 +558,10 @@ pub fn script_cache_lookup_v1(
     if expected_producer_digest != "" and m_producer != expected_producer_digest:
         return ScriptCacheLookupResult(
             hit: false, reason: "meta_mismatch",
+            artifact_path: art_path, meta_path: meta_path, resolved_format: resolved)
+    if strict_payload_hash and m_payload_sha == "":
+        return ScriptCacheLookupResult(
+            hit: false, reason: "missing_payload_digest",
             artifact_path: art_path, meta_path: meta_path, resolved_format: resolved)
     if m_payload_sha != "" or expected_payload_sha256 != "":
         val actual_payload_sha = script_cache_sha256_file_v1(art_path)
@@ -632,6 +697,8 @@ pub fn script_cache_publish_artifact_v1(
 ) -> ScriptCacheBgDispatchResult:
     """Validate magic on `staged_bytes`, write temp, record payload SHA-256 in .meta.sdn, then atomically rename."""
     val t = _dispatch_target(policy, spec)
+    if _is_unsupported_resolved_format(t.resolved):
+        return _dispatch_result("refused", t.resolved, 0, t, 0)
     if _is_hostile_dynlib_refused(spec.target_kind, t.resolved, t.requested):
         return _dispatch_result("refused", "hostile_web_page_forbids_os_dynlib", 0, t, 0)
     if spec.key == "" or policy.cache_dir == "":
@@ -655,6 +722,9 @@ pub fn script_cache_promote_staged_v1(
 ) -> ScriptCacheBgDispatchResult:
     """Verify staged temp artifact + payload SHA-256 and atomically publish .meta.sdn + final artifact only on rc=0."""
     val t = _dispatch_target(policy, spec)
+    if _is_unsupported_resolved_format(t.resolved):
+        file_delete(staged_tmp_path)
+        return _dispatch_result("refused", t.resolved, 0, t, 0)
     if _is_hostile_dynlib_refused(spec.target_kind, t.resolved, t.requested):
         file_delete(staged_tmp_path)
         return _dispatch_result("refused", "hostile_web_page_forbids_os_dynlib", 0, t, 0)
@@ -713,6 +783,8 @@ pub fn script_cache_enqueue_bg_v1(
 ) -> ScriptCacheBgDispatchResult:
     """Gate, deduplicate, cap workers, and asynchronously dispatch background compilation."""
     val t = _dispatch_target(policy, spec)
+    if _is_unsupported_resolved_format(t.resolved):
+        return _dispatch_result("refused", t.resolved, 0, t, 0)
     if _is_hostile_dynlib_refused(spec.target_kind, t.resolved, t.requested):
         return _dispatch_result("refused", "hostile_web_page_forbids_os_dynlib", 0, t, 0)
     if spec.key == "" or policy.cache_dir == "":
@@ -758,8 +830,9 @@ pub fn script_cache_enqueue_bg_v1(
         "; (" + build_cmd + ") && " + magic_check +
         " && PAYLOAD_SHA=$( (sha256sum \"$TMP_OUT\" 2>/dev/null || shasum -a 256 \"$TMP_OUT\" 2>/dev/null || sha256 -q \"$TMP_OUT\" 2>/dev/null) | head -n1 | cut -d' ' -f1 | tr -d '\\r\\n\\t ' )" +
         " && [ \"${#PAYLOAD_SHA}\" -eq 64 ]" +
+        " && case \"$PAYLOAD_SHA\" in *[!0123456789abcdef]*) false ;; *) true ;; esac" +
         " && printf '%s  payload_sha256: \"%s\"\\n' " + _sh_quote(meta_text) + " \"$PAYLOAD_SHA\" > \"$META_TMP\" && mv -f \"$META_TMP\" \"$META_PATH\"" +
-        " && mv -f \"$TMP_OUT\" \"$ART_PATH\" && rm -f \"$LOCK_PATH\""
+        " && (mv -f \"$TMP_OUT\" \"$ART_PATH\" || { rm -f \"$META_PATH\"; exit 1; }) && rm -f \"$LOCK_PATH\""
 
     val pid = process_spawn_async("sh", ["-c", shell_cmd])
     if pid <= 0:
