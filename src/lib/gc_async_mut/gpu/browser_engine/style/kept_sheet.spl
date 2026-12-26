@@ -1,0 +1,439 @@
+# The kept form of a large style sheet.
+#
+# A window of the desktop is a small page under a theme sheet of 176 KB. For each
+# picture the renderer read that sheet again and copied it about thirty times. A
+# kernel heap gives nothing of that back. Here the sheet is read once: the page is
+# parsed with an empty style element, and what the sheet yields is kept.
+#
+# - KeptSheet holds what depends on the text of the sheet alone.
+# - KeptPageRules holds what also depends on the page: the variables of the root
+#   element, the viewport, the media preferences, and which tags, ids and classes
+#   the page has (rules that cannot match are left out before the cascade).
+#
+# Both are found by comparing the whole of what they depend on, never by a length
+# or a digest, so no page can get the rules of another one. A page that is not of
+# the plain form (see web_sheet_split) takes the ordinary path.
+
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core_types.{Rules, RuleBuckets}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core_selectors.{
+    SelectionCssRule, selection_css_rules_set_from_html, selection_css_rules_now, selection_css_rules_use
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core_rule_index.{build_rule_buckets}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core_css_rules.{
+    css_root_attrs, extract_css_vw, filter_rules_for_dom, simple_web_current_media_preferences
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core.{simple_web_prune_unmatched_rule_css_vars}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{
+    HNode, HtmlGeneratedRule, html_generated_rules, html_source_fits
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation_values.{web_find_from}
+use std.gc_async_mut.gpu.browser_engine.style_block_parse.{extract_keyframes, KeyframeRegistry}
+
+# A smaller sheet costs less than the look at the page. A desktop theme has 172 KB.
+val KEPT_SHEET_MIN_BYTES: i32 = 16384
+val KEPT_SHEET_MAX_BYTES: i32 = 262144
+val KEPT_SHEETS: i32 = 4
+val KEPT_PAGE_RULES: i32 = 32
+# Pages choose their sheets and names, so the page rules are bounded in bytes too,
+# all of them together. Counted by _rules_bytes; one that is larger is not kept. This bounds
+# what is kept: a kernel heap that frees nothing also pays for what was dropped.
+val KEPT_PAGE_RULES_BYTES: i64 = 33554432
+
+# One style sheet and what is read from it alone.
+# reason: a serial number and the sheet as text
+# @allow(primitive_api)
+pub class KeptSheet:
+    number: i64
+    css: text
+    generated: [HtmlGeneratedRule]
+    keyframes: KeyframeRegistry
+    selection: [SelectionCssRule]
+
+# The rules of one kind of page: a sheet, read for a window, a root element and names.
+# reason: the values that a set of rules depends on, compared as they are
+# @allow(primitive_api)
+pub class KeptPageRules:
+    sheet: i64
+    viewport_w: i32
+    viewport_h: i32
+    media: text
+    root_attrs: text
+    names: text
+    bytes: i64
+    rules: Rules
+    filtered: Rules
+    buckets: RuleBuckets
+
+var _kept_sheets: [KeptSheet] = []
+var _kept_page_rules: [KeptPageRules] = []
+var _kept_sheet_last_number: i64 = 0
+# Sheets that are not whole, so that a page with one is not checked for every picture.
+var _refused_css: [text] = []
+var _kept_sheet_reads: i64 = 0
+var _kept_sheet_checks: i64 = 0
+var _kept_page_rule_reads: i64 = 0
+
+# A page and its sheet. `page` is the page with an empty style element in the place
+# of the sheet, so whoever asks the page for "<style" gets the same answer.
+# `found` is false for a page that has to take the ordinary path; the other fields
+# then mean nothing.
+# reason: the page as text and a plain answer
+# @allow(primitive_api)
+pub class WebSheetSplit:
+    found: bool
+    root_attrs: text
+    page: text
+    sheet: KeptSheet
+
+fn _no_sheet() -> KeptSheet:
+    KeptSheet(number: 0, css: "", generated: [], keyframes: KeyframeRegistry.new(), selection: [])
+
+fn _no_split() -> WebSheetSplit:
+    WebSheetSplit(found: false, root_attrs: "", page: "", sheet: _no_sheet())
+
+fn _has(part: text, word: text) -> bool:
+    web_find_from(part, word, 0) >= 0
+
+# What stands around the sheet must hold nothing that the readers of a style sheet
+# look for in the whole document, and nothing that hides or moves the sheet.
+fn _plain_part(lower: text) -> bool:
+    not (_has(lower, "<style") or _has(lower, "</style") or _has(lower, "template") or
+        _has(lower, "@keyframes") or _has(lower, "/*") or _has(lower, "*/") or
+        _has(lower, ":before") or _has(lower, ":after") or _has(lower, "::selection"))
+
+fn _plain_head(lower: text) -> bool:
+    if (not _plain_part(lower) or not _has(lower, "<html") or _has(lower, "<!--") or _has(lower, "<script") or
+        _has(lower, "<textarea") or _has(lower, "<body") or _has(lower, "<noscript") or
+        _has(lower, "<xmp") or _has(lower, "<iframe") or _has(lower, "<noembed") or
+        _has(lower, "<noframes") or _has(lower, "<plaintext")):
+        return false
+    val title = web_find_from(lower, "<title", 0)
+    if title < 0:
+        return lower.ends_with(">")
+    # The sheet stands right behind the only title, so it is not a part of one.
+    val title_end = web_find_from(lower, "</title>", title)
+    title_end >= 0 and title_end + 8 == lower.byte_len() and web_find_from(lower, "<title", title + 6) < 0
+
+fn _ascii_lower_byte(b: i64) -> i64:
+    if b >= 65 and b <= 90: b + 32 else: b
+
+fn _starts_word_ci_at(s: text, n: i32, pos: i32, word: text) -> bool:
+    val wlen = word.byte_len() as i32
+    if pos + wlen > n:
+        return false
+    var j: i32 = 0
+    while j < wlen:  # cpu-lane-loop-ok: fixed short ASCII literal (<= 10 bytes)
+        if _ascii_lower_byte(s.byte_at(pos + j) as i64) != (word.byte_at(j) as i64):
+            return false
+        j = j + 1
+    true
+
+fn _has_word_ci(s: text, start: i32, end: i32, word: text) -> bool:
+    val wlen = word.byte_len() as i32
+    val last = end - wlen
+    if wlen == 0 or start > last:
+        return false
+    val first = word.byte_at(0) as i64
+    var i: i32 = start
+    while i <= last:  # cpu-lane-loop-ok: tail after last `{`
+        if _ascii_lower_byte(s.byte_at(i) as i64) == first and _starts_word_ci_at(s, end, i, word):
+            return true
+        i = i + 1
+    false
+
+fn _ends_with_close_brace(css: text, n: i32) -> bool:
+    var i: i32 = n - 1
+    while i >= 0:  # cpu-lane-loop-ok: trailing whitespace only
+        val b = css.byte_at(i) as i64
+        if b == 125:
+            return true
+        if b >= 128:
+            return css.trim().ends_with("}")
+        if b != 32 and b != 9 and b != 10 and b != 13 and b != 11 and b != 12:
+            return false
+        i = i - 1
+    false
+
+fn _has_selection_rule(css: text) -> bool:
+    val n = css.byte_len() as i32
+    var pos = web_find_from(css, "::", 0)
+    while pos >= 0:  # cpu-lane-loop-ok: jumps between `::` occurrences
+        if _starts_word_ci_at(css, n, pos, "::selection"):
+            return true
+        pos = web_find_from(css, "::", pos + 2)
+    false
+
+# Whether a sheet ends where its text ends. The readers of the ordinary path look at
+# the whole document: an open block, or a last `:before` without a block, would go on
+# into the page, and a tag in the sheet would be taken for one of the page.
+fn _whole_css(css: text) -> bool:
+    val n = css.byte_len() as i32
+    if not _ends_with_close_brace(css, n):
+        return false
+    var lt = web_find_from(css, "<", 0)
+    while lt >= 0:  # cpu-lane-loop-ok: jumps between `<` occurrences
+        if (_starts_word_ci_at(css, n, lt, "</style") or _starts_word_ci_at(css, n, lt, "<style") or
+            _starts_word_ci_at(css, n, lt, "<html") or _starts_word_ci_at(css, n, lt, "<template") or
+            _starts_word_ci_at(css, n, lt, "</template")):
+            return false
+        lt = web_find_from(css, "<", lt + 1)
+    # Some readers take the comments out first and some do not, so a brace in
+    # a comment ends a block for one of them only.
+    var pos: i32 = 0
+    while true:  # cpu-lane-loop-ok: jumps between `/* ... */` comments
+        val c_open = web_find_from(css, "/*", pos)
+        if c_open < 0:
+            break
+        val c_close = web_find_from(css, "*/", c_open + 2)
+        if c_close < 0:
+            return false
+        val b_open = web_find_from(css, "{", c_open + 2)
+        if b_open >= 0 and b_open < c_close:
+            return false
+        val b_close = web_find_from(css, "}", c_open + 2)
+        if b_close >= 0 and b_close < c_close:
+            return false
+        pos = c_close + 2
+    # Comments contain no braces now, so `{` and `}` can be merged directly.
+    var depth = 0
+    var last_open: i32 = 0
+    var next_open = web_find_from(css, "{", 0)
+    var next_close = web_find_from(css, "}", 0)
+    while next_open >= 0 or next_close >= 0:  # cpu-lane-loop-ok: jumps between `{` and `}`
+        if next_open >= 0 and (next_close < 0 or next_open < next_close):
+            depth = depth + 1
+            last_open = next_open
+            next_open = web_find_from(css, "{", next_open + 1)
+        else:
+            depth = depth - 1
+            if depth < 0:
+                return false
+            next_close = web_find_from(css, "}", next_close + 1)
+    depth == 0 and not _has_word_ci(css, last_open, n, ":before") and not _has_word_ci(css, last_open, n, ":after")
+
+# reason: `html` is the page text that every entry of the renderer takes
+# @allow(primitive_api)
+pub fn web_sheet_split(html: text) -> WebSheetSplit:
+    """The page and its one large style sheet, when the page has the plain form.
+
+    The plain form: one lower-case `<style>` element in front of the body, with a
+    sheet that is whole, and no other place that a style reader would look at.
+    web_render_full_html writes such pages. A new sheet is read here.
+    """
+    val size = html.byte_len() as i32
+    if size < KEPT_SHEET_MIN_BYTES or not html_source_fits(html):
+        return _no_split()
+    val open = web_find_from(html, "<style>", 0)
+    if open < 0:
+        return _no_split()
+    val css_start = open + 7
+    val css_end = web_find_from(html, "</style>", css_start)
+    if css_end < 0 or css_end - css_start < KEPT_SHEET_MIN_BYTES or css_end - css_start > KEPT_SHEET_MAX_BYTES:
+        return _no_split()
+    val head = html.substring(0, open)
+    if not _plain_head(head.lower()):
+        return _no_split()
+    val rest_start = css_end + 8
+    if size - rest_start > 4096 and not _plain_part(html.substring(rest_start, rest_start + 4096).lower()):
+        return _no_split()
+    val rest = html.substring(rest_start, size)
+    if not _plain_part(rest.lower()):
+        return _no_split()
+    var at = _kept_sheet_at(html, css_start, css_end)
+    if at < 0:
+        for refused in _refused_css:  # cpu-lane-loop-ok: at most KEPT_SHEETS
+            if _same_css(html, css_start, css_end, refused):
+                return _no_split()
+        val css = html.substring(css_start, css_end)
+        _kept_sheet_checks = _kept_sheet_checks + 1
+        if not _whole_css(css):
+            if (_refused_css.len() as i32) >= KEPT_SHEETS:
+                _refused_css = []
+            _refused_css.push(css)
+            return _no_split()
+        _keep_sheet(css)
+        at = (_kept_sheets.len() as i32) - 1
+    WebSheetSplit(
+        found: true, root_attrs: css_root_attrs(html), page: [head, "<style></style>", rest].join(""),
+        sheet: _kept_sheets[at])
+
+# Probe the tail first (appended rules differ there), then verify the full sheet in place.
+# A cut-out would be one more copy of the sheet.
+fn _same_css(html: text, css_start: i32, css_end: i32, css: text) -> bool:
+    val n = css.byte_len() as i32
+    if n != css_end - css_start:
+        return false
+    if n == 0:
+        return true
+    val tail = if n > 64: n - 64 else: 0
+    var i: i32 = n - 1
+    while i >= tail:  # cpu-lane-loop-ok: at most 64 bytes
+        if html.byte_at(css_start + i) != css.byte_at(i):
+            return false
+        i = i - 1
+    if tail == 0:
+        return true
+    val mid = n / 2
+    if html.byte_at(css_start + mid) != css.byte_at(mid):
+        return false
+    if html.byte_at(css_start) != css.byte_at(0):
+        return false
+    web_find_from(html, css, css_start) == css_start
+
+fn _kept_sheet_at(html: text, css_start: i32, css_end: i32) -> i32:
+    var i: i32 = 0
+    while i < (_kept_sheets.len() as i32):  # cpu-lane-loop-ok: at most KEPT_SHEETS
+        if _same_css(html, css_start, css_end, _kept_sheets[i].css):
+            return i
+        i = i + 1
+    -1
+
+fn _keep_sheet(css: text):
+    var selection: [SelectionCssRule] = []
+    if _has_selection_rule(css):
+        val before = selection_css_rules_now()
+        selection_css_rules_set_from_html("<style>" + css + "</style>")
+        selection = selection_css_rules_now()
+        selection_css_rules_use(before)
+    if (_kept_sheets.len() as i32) >= KEPT_SHEETS:
+        _drop_oldest_sheet()
+    _kept_sheet_last_number = _kept_sheet_last_number + 1
+    _kept_sheet_reads = _kept_sheet_reads + 1
+    _kept_sheets.push(KeptSheet(
+        number: _kept_sheet_last_number, css: css, generated: html_generated_rules(css),
+        keyframes: extract_keyframes(css), selection: selection))
+
+fn _drop_oldest_sheet():
+    val gone = _kept_sheets[0].number
+    var sheets: [KeptSheet] = []
+    for sheet in _kept_sheets:  # cpu-lane-loop-ok: at most KEPT_SHEETS
+        if sheet.number != gone:
+            sheets.push(sheet)
+    _kept_sheets = sheets
+    var pages: [KeptPageRules] = []
+    for page in _kept_page_rules:  # cpu-lane-loop-ok: at most KEPT_PAGE_RULES
+        if page.sheet != gone:
+            pages.push(page)
+    _kept_page_rules = pages
+
+# Every tag, id and class text of the page once, in the order of the page, each
+# with its length in front, so no name can pass for two others.
+fn _names_of(nodes: [HNode]) -> text:
+    var seen: Dict<text, bool> = {}
+    var parts: [text] = []
+    for nd in nodes:  # cpu-lane-loop-ok: once over the page
+        for name in ["t{nd.tag}", "i{nd.id_attr}", "c{nd.class_attr}"]:
+            if not seen.has(name):
+                seen[name] = true
+                parts.push("{name.byte_len()}:{name}")
+    parts.join("")
+
+# The memory of a set of rules: 64 bytes for every text and every list besides the
+# letters. With `parsed`, that of the buckets too: a ParsedSel has 15 fields, eight of
+# them lists, and up to a list of texts for every few letters of its selector.
+fn _rules_bytes(rules: Rules, parsed: bool) -> i64:
+    var total: i64 = 0
+    var r = 0
+    while r < rules.group_parts.len():  # cpu-lane-loop-ok: once over the rules of ONE new set
+        total = total + 256 + rules.decls[r].byte_len() + rules.important_decls[r].byte_len()
+        for group in rules.group_parts[r]:
+            total = total + 192
+            for part in group:
+                val letters = part.byte_len()
+                total = total + 72 + letters
+                if parsed:
+                    total = total + 1024 + 128 * letters
+        r = r + 1
+    total
+
+# reason: `html` is the page text and the viewport is in px, as extract_css_vw takes them
+# @allow(primitive_api)
+pub fn web_selection_rules_set(html: text):
+    """selection_css_rules_set_from_html, from the kept sheet when there is one."""
+    val split = web_sheet_split(html)
+    if split.found:
+        selection_css_rules_use(split.sheet.selection)
+    else:
+        selection_css_rules_set_from_html(html)
+
+pub fn web_no_page_rules() -> KeptPageRules:
+    """The set that stands for "read the rules in the ordinary way"."""
+    val none = Rules(group_parts: [], group_specificities: [], decls: [], important_decls: [])
+    KeptPageRules(
+        sheet: 0, viewport_w: 0, viewport_h: 0, media: "", root_attrs: "", names: "", bytes: 0,
+        rules: none, filtered: none, buckets: build_rule_buckets(none, false))
+
+# reason: `html` is the page text and the viewport is in px, as extract_css_vw takes them
+# @allow(primitive_api)
+pub fn web_kept_page_rules(html: text, split: WebSheetSplit, nodes: [HNode], viewport_w: i32, viewport_h: i32) -> KeptPageRules:
+    """The rules of a page with a kept sheet: the kept ones, or read and kept."""
+    val media = simple_web_current_media_preferences()
+    val names = _names_of(nodes)
+    for kept in _kept_page_rules:  # cpu-lane-loop-ok: at most KEPT_PAGE_RULES
+        if (kept.sheet == split.sheet.number and kept.viewport_w == viewport_w and kept.viewport_h == viewport_h and
+            kept.media == media and kept.root_attrs == split.root_attrs and kept.names == names):
+            return kept
+    # With its own small cache: a page that only has another name, one that the sheet
+    # does not mention, comes here and reads nothing again.
+    val rules = extract_css_vw(simple_web_prune_unmatched_rule_css_vars(html, nodes), viewport_w, false, viewport_h)
+    val filtered = filter_rules_for_dom(rules, nodes)
+    val bytes = _rules_bytes(rules, false) + _rules_bytes(filtered, true) + names.byte_len() + split.root_attrs.byte_len()
+    val found = KeptPageRules(
+        sheet: split.sheet.number, viewport_w: viewport_w, viewport_h: viewport_h, media: media,
+        root_attrs: split.root_attrs, names: names, bytes: bytes, rules: rules, filtered: filtered,
+        buckets: build_rule_buckets(filtered, false))
+    _kept_page_rule_reads = _kept_page_rule_reads + 1
+    if bytes <= KEPT_PAGE_RULES_BYTES:
+        _keep_page_rules(found)
+    found
+
+fn _keep_page_rules(newest: KeptPageRules):
+    var sizes: [i64] = []
+    for page in _kept_page_rules:  # cpu-lane-loop-ok: at most KEPT_PAGE_RULES
+        sizes.push(page.bytes)
+    val first = _first_that_stays(sizes, newest.bytes)
+    var pages: [KeptPageRules] = []
+    var i: i32 = first
+    while i < (_kept_page_rules.len() as i32):  # cpu-lane-loop-ok: at most KEPT_PAGE_RULES
+        pages.push(_kept_page_rules[i])
+        i = i + 1
+    pages.push(newest)
+    _kept_page_rules = pages
+
+# Which of the kept sets, oldest first, is the first that stays beside a new one of
+# `newest` bytes: the youngest stay, up to both limits.
+fn _first_that_stays(sizes: [i64], newest: i64) -> i32:
+    val count = sizes.len() as i32
+    var first: i32 = count
+    var room: i64 = KEPT_PAGE_RULES_BYTES - newest
+    while first > 0 and count - first < KEPT_PAGE_RULES - 1:  # cpu-lane-loop-ok: at most KEPT_PAGE_RULES
+        if sizes[first - 1] > room:
+            break
+        first = first - 1
+        room = room - sizes[first]
+    first
+
+pub fn web_kept_sheets_drop():
+    """Forget every kept sheet. For the owner of the theme, when the theme changes:
+    an old sheet is never used for a new page, but it is held until then."""
+    _kept_sheets = []
+    _kept_page_rules = []
+    _refused_css = []
+
+# reason: a count for tests
+# @allow(primitive_api)
+pub fn web_kept_sheet_bytes() -> i64:
+    """The counted memory of all kept page rules."""
+    var total: i64 = 0
+    for page in _kept_page_rules:  # cpu-lane-loop-ok: at most KEPT_PAGE_RULES
+        total = total + page.bytes
+    total
+
+# reason: counters for tests and traces
+# @allow(primitive_api)
+pub fn web_kept_sheet_counts() -> [i64]:
+    """[sheets kept, page rules kept, sheets read, page rules read, new sheets checked]"""
+    [_kept_sheets.len() as i64, _kept_page_rules.len() as i64, _kept_sheet_reads, _kept_page_rule_reads, _kept_sheet_checks]
+
+export KeptSheet, KeptPageRules, WebSheetSplit, web_sheet_split, web_selection_rules_set, web_no_page_rules
+export web_kept_page_rules, web_kept_sheets_drop, web_kept_sheet_counts, web_kept_sheet_bytes
