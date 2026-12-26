@@ -73,6 +73,16 @@ fn _x_slice(data: [u8], start: u64, length: u64) -> [u8]:
         i = i + 1
     out
 
+fn _x_same(a: [u8], b: [u8]) -> bool:
+    if a.len() != b.len():
+        return false
+    var i: u64 = 0
+    while i < a.len():
+        if a[i] != b[i]:
+            return false
+        i = i + 1
+    true
+
 # Strip leading 0x00 padding from DER INTEGER value bytes.
 fn _x_strip_padding(bytes: [u8]) -> [u8]:
     var start: u64 = 0
@@ -81,10 +91,13 @@ fn _x_strip_padding(bytes: [u8]) -> [u8]:
     _x_slice(bytes, start, bytes.len() - start)
 
 # Decode OID subidentifiers from raw BER content bytes -> dot-notation text.
+# "" when the bytes are no OID or a part does not fit.
 fn _x_oid_to_text(raw: [u8]) -> text:
     if raw.len() == 0:
         return ""
     val first = raw[0].to_i64()
+    if first >= 120 or raw[raw.len() - 1].to_i64() >= 0x80:
+        return ""
     val arc0 = first / 40
     val arc1 = first % 40
     var s = "{arc0}.{arc1}"
@@ -93,6 +106,8 @@ fn _x_oid_to_text(raw: [u8]) -> text:
         var acc: i64 = 0
         while i < raw.len():
             val bv = raw[i].to_i64()
+            if acc >= 0x80000000000000 or (acc == 0 and bv == 0x80):
+                return ""
             acc = (acc << 7) | (bv & 0x7F)
             i = i + 1
             if (bv & 0x80) == 0:
@@ -137,6 +152,9 @@ fn _x_read_tlv(data: [u8], off: u64) -> X509TlvResult:
         value_off = off + 5
     else:
         return X509TlvResult.Err(msg: "tlv: unsupported length form {first}")
+    # DER has one form for a length: the shortest.
+    if (first & 0x80) != 0 and (length < 128 or data[off + 2] == 0x00):
+        return X509TlvResult.Err(msg: "tlv: length not in the shortest form")
     if value_off + length > data.len():
         return X509TlvResult.Err(msg: "tlv: value extends past buffer")
     val value_bytes = _x_slice(data, value_off, length)
@@ -184,9 +202,14 @@ fn _x_parse_spki(spki_bytes: [u8]) -> X509DerParseResult:
         if val X509TlvResult.Ok(alg_tlv) = alg_r:
             # Step 3: OID inside AlgorithmIdentifier
             val oid_r = _x_expect_tag(alg_tlv.value, 0, 0x06, "spki oid")
+            if val X509TlvResult.Err(msg) = oid_r:
+                return X509DerParseResult.Err(msg: msg)
             var oid_text = ""
             if val X509TlvResult.Ok(oid_tlv) = oid_r:
                 oid_text = _x_oid_to_text(oid_tlv.value)
+            # The bytes below are a key only under this algorithm.
+            if oid_text != "1.2.840.113549.1.1.1":
+                return X509DerParseResult.Err(msg: "spki: algorithm {oid_text} is not an RSA key")
 
             # Step 4: BITSTRING (at alg_tlv.next_off within oseq)
             val bs_r = _x_expect_tag(oseq, alg_tlv.next_off, 0x03, "spki bitstring")
@@ -256,6 +279,10 @@ fn _x_parse_spki(spki_bytes: [u8]) -> X509DerParseResult:
 # }
 # ============================================================================
 
+# A second parser under the name of the one in std.cert.x509_typed. No wrapper
+# over that one: X509Certificate holds the raw validity bytes and the whole key
+# block, which X509Cert does not keep. RSA keys only, no extensions.
+@deprecated("Use x509_parse_der of std.cert.x509_typed instead")
 fn x509_parse_der(der: [u8]) -> X509DerParseResult:
     # Outer Certificate SEQUENCE
     val cert_r = _x_expect_tag(der, 0, 0x30, "Certificate SEQUENCE")
@@ -297,7 +324,9 @@ fn x509_parse_der(der: [u8]) -> X509DerParseResult:
             if val X509TlvResult.Err(msg) = sa_r:
                 return X509DerParseResult.Err(msg: msg)
             var sig_alg_oid = ""
+            var sig_alg: [u8] = []
             if val X509TlvResult.Ok(sa_tlv) = sa_r:
+                sig_alg = sa_tlv.value
                 val oid_r = _x_expect_tag(sa_tlv.value, 0, 0x06, "sig alg OID")
                 if val X509TlvResult.Ok(oid_tlv) = oid_r:
                     sig_alg_oid = _x_oid_to_text(oid_tlv.value)
@@ -326,6 +355,8 @@ fn x509_parse_der(der: [u8]) -> X509DerParseResult:
                     if val X509TlvResult.Ok(na_tlv) = na_r:
                         not_after = na_tlv.value
                 pos = val_tlv.next_off
+            if not_before.len() == 0 or not_after.len() == 0:
+                return X509DerParseResult.Err(msg: "x509: validity")
 
             # subject Name SEQUENCE
             val subj_r = _x_expect_tag(tbs, pos, 0x30, "subject")
@@ -365,11 +396,16 @@ fn x509_parse_der(der: [u8]) -> X509DerParseResult:
             var sig_bytes: [u8] = []
             val osa_r = _x_expect_tag(cert_val, outer_after_tbs, 0x30, "outer sigAlg")
             if val X509TlvResult.Ok(osa_tlv) = osa_r:
+                # Only the inner one is signed (RFC 5280 4.1.1.2).
+                if not _x_same(osa_tlv.value, sig_alg):
+                    return X509DerParseResult.Err(msg: "x509: signature algorithms differ")
                 # signatureValue BITSTRING
                 val sv_r = _x_expect_tag(cert_val, osa_tlv.next_off, 0x03, "signatureValue")
                 if val X509TlvResult.Ok(sv_tlv) = sv_r:
                     if sv_tlv.value.len() > 1:
                         sig_bytes = _x_slice(sv_tlv.value, 1, sv_tlv.value.len() - 1)
+            if sig_alg_oid == "" or sig_bytes.len() == 0:
+                return X509DerParseResult.Err(msg: "x509: signatureValue or its algorithm")
 
             return X509DerParseResult.Ok(cert: X509Certificate(
                 version: version,

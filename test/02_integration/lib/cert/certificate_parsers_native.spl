@@ -1,0 +1,395 @@
+# Native-lane check of the certificate parsers and the QUIC readers: they read
+# bytes from strangers, and specs run on the interpreter only. The certificates
+# are those of test/01_unit/lib/common/cert/certificate_fields_spec.spl.
+# Every case prints ok or WRONG; exit 0 when every case holds.
+#
+#   simple native-build --release --runtime-bundle core-c-bootstrap \
+#     --source src/lib --entry-closure --entry <this file> -o <program>
+#
+# std.common.crypto.x509 is not here: its x509_parse_der has the name of the
+# one in x509_typed, and nothing calls it.
+
+use std.common.crypto.ed25519.{ed25519_pubkey, pure_ed25519_sign}
+use std.cert.x509_typed.{x509_parse_der, x509_cert_dns_names, X509ParseResult}
+use std.io.quic.quic_cert_verify.{QuicUnixTime, QuicCertVerifyOutcome, quic_parse_ed25519_x509_der, quic_verify_peer_cert_chain, quic_build_ed25519_cert_fixture}
+use std.io.quic.quic_crypto.{QuicEncryptionLevel, parse_tls_handshake_header, extract_raw_handshake_messages}
+use std.io.quic.quic_packet.{QuicHeaderResult, QuicVarintResult, parse_quic_header, quic_varint_decode, quic_varint_encode}
+use std.io.quic.quic_tls13.{QuicTls13Config, QuicTls13FlightChunk, QuicTls13Machine, quic_tls13_client_start, quic_tls13_server_new, quic_tls13_on_handshake_msg}
+
+fn equals(label: text, got: text, want: text) -> i64:
+    if got == want:
+        print "ok    {label}"
+        return 0
+    print "WRONG {label}: got '{got}', want '{want}'"
+    1
+
+fn contains_part(label: text, got: text, part: text) -> i64:
+    if got.contains(part):
+        print "ok    {label}"
+        return 0
+    print "WRONG {label}: got '{got}', want '...{part}...'"
+    1
+
+fn der(tag: i64, parts: [[u8]]) -> [u8]:
+    var size = 0
+    for k in 0..parts.len():
+        size = size + parts[k].len()
+    var out: [u8] = [tag.to_u8()]
+    if size < 128:
+        out.push(size.to_u8())
+    else:
+        out.push(0x82u8)
+        out.push((size / 256).to_u8())
+        out.push((size % 256).to_u8())
+        if size < 256:
+            # DER: the shortest form
+            out = [tag.to_u8(), 0x81u8, size.to_u8()]
+    for k in 0..parts.len():
+        val part = parts[k]
+        for i in 0..part.len():
+            out.push(part[i])
+    out
+
+fn ascii(s: text) -> [u8]:
+    var out: [u8] = []
+    for i in 0..s.byte_len():
+        out.push((s.byte_at(i) as i64).to_u8())
+    out
+
+fn seed(fill: i64) -> [u8]:
+    var out: [u8] = []
+    for i in 0..32:
+        out.push((fill + i).to_u8())
+    out
+
+fn ed25519_algorithm() -> [u8]:
+    [0x30u8, 0x05u8, 0x06u8, 0x03u8, 0x2bu8, 0x65u8, 0x70u8]
+
+fn name(cn: [u8]) -> [u8]:
+    der(0x30, [der(0x31, [der(0x30, [[0x06u8, 0x03u8, 0x55u8, 0x04u8, 0x03u8], der(0x14, [cn])])])])
+
+# Extension 2.5.29.<last>
+fn extension(last: i64, critical: bool, content: [u8]) -> [u8]:
+    val oid: [u8] = [0x06u8, 0x03u8, 0x55u8, 0x1du8, last.to_u8()]
+    if critical:
+        return der(0x30, [oid, [0x01u8, 0x01u8, 0xffu8], der(0x04, [content])])
+    der(0x30, [oid, der(0x04, [content])])
+
+fn ca_mark() -> [u8]:
+    extension(0x13, true, [0x30u8, 0x03u8, 0x01u8, 0x01u8, 0xffu8])
+
+fn ca_mark_with_path(length: i64) -> [u8]:
+    extension(0x13, true, [0x30u8, 0x06u8, 0x01u8, 0x01u8, 0xffu8, 0x02u8, 0x01u8, length.to_u8()])
+
+fn no_ca() -> [u8]:
+    extension(0x13, true, [0x30u8, 0x00u8])
+
+fn host(dns: text) -> [u8]:
+    extension(0x11, false, der(0x30, [der(0x82, [ascii(dns)])]))
+
+fn key_usage(unused: i64, bits: i64) -> [u8]:
+    extension(0x0f, true, [0x03u8, 0x02u8, unused.to_u8(), bits.to_u8()])
+
+# id-kp-serverAuth is 1, id-kp-clientAuth 2
+fn extended_usage(purpose: i64) -> [u8]:
+    extension(0x25, false, der(0x30, [[0x06u8, 0x08u8, 0x2bu8, 0x06u8, 0x01u8, 0x05u8, 0x05u8, 0x07u8, 0x03u8, purpose.to_u8()]]))
+
+# `tail` follows the key inside the signed part, `outer` is the unsigned
+# algorithm next to the signature.
+fn certificate_of(issuer: [u8], subject: [u8], key: i64, signer: i64, tail: [u8], outer: [u8]) -> [u8]:
+    val version: [u8] = [0xa0u8, 0x03u8, 0x02u8, 0x01u8, 0x02u8, 0x02u8, 0x01u8, 0x05u8]
+    val validity = der(0x30, [der(0x18, [ascii("20240101000000Z")]), der(0x18, [ascii("20300101000000Z")])])
+    val public_key = der(0x30, [ed25519_algorithm(), der(0x03, [[0x00u8], ed25519_pubkey(seed(key))])])
+    val signed = der(0x30, [version, ed25519_algorithm(), issuer, validity, subject, public_key, tail])
+    val signature = pure_ed25519_sign(seed(signer), ed25519_pubkey(seed(signer)), signed)
+    der(0x30, [signed, outer, der(0x03, [[0x00u8], signature])])
+
+fn certificate(issuer: [u8], subject: [u8], key: i64, signer: i64, extensions: [[u8]]) -> [u8]:
+    certificate_of(issuer, subject, key, signer, der(0xa3, [der(0x30, extensions)]), ed25519_algorithm())
+
+# Keys: 1 root, 40 intermediate, 80 leaf.
+fn root_with(extensions: [[u8]]) -> [u8]:
+    certificate(name(ascii("root")), name(ascii("root")), 1, 1, extensions)
+
+fn root() -> [u8]:
+    root_with([ca_mark()])
+
+fn leaf_with(extensions: [[u8]]) -> [u8]:
+    certificate(name(ascii("root")), name(ascii("leaf")), 80, 1, extensions)
+
+fn below(issuer: [u8]) -> [u8]:
+    certificate(issuer, name(ascii("leaf")), 80, 40, [host("a.example")])
+
+fn verdict_for(chain: [[u8]], anchor: [u8], dns: text) -> text:
+    match quic_verify_peer_cert_chain(chain, [anchor], dns, QuicUnixTime(seconds: 1735689600)):
+        case Rejected(reason): reason
+        case Verified(_): "verified"
+
+fn verdict(chain: [[u8]], anchor: [u8]) -> text:
+    verdict_for(chain, anchor, "a.example")
+
+fn typed(cert: [u8]) -> text:
+    match x509_parse_der(cert):
+        case X509ParseResult.Ok(found):
+            var out = "extensions {found.extensions.len()}, hosts"
+            match x509_cert_dns_names(found):
+                case Ok(names):
+                    for k in 0..names.len():
+                        out = out + " {names[k]}"
+                case Err(reason): return reason
+            return out
+        case X509ParseResult.Err(reason): return reason
+    "no result"
+
+fn quic_parses(cert: [u8]) -> bool:
+    match quic_parse_ed25519_x509_der(cert):
+        case Ok(_): true
+        case Err(_): false
+
+fn joined(first: [u8], second: [u8]) -> [u8]:
+    var out: [u8] = []
+    for i in 0..first.len():
+        out.push(first[i])
+    for i in 0..second.len():
+        out.push(second[i])
+    out
+
+fn part_of(source: [u8], start: i64, end: i64) -> [u8]:
+    var out: [u8] = []
+    for i in start..end:
+        out.push(source[i])
+    out
+
+fn with_byte(source: [u8], at: i64, value: i64) -> [u8]:
+    var out: [u8] = []
+    for i in 0..source.len():
+        out.push(if i == at: value.to_u8() else: source[i])
+    out
+
+fn field_cases() -> i64:
+    var bad = 0
+    val good = leaf_with([no_ca(), host("a.example"), key_usage(7, 0x80), extended_usage(1)])
+    bad = bad + equals("chain: leaf under root", verdict([good], root()), "verified")
+    bad = bad + equals("typed: extensions and host", typed(good), "extensions 4, hosts a.example")
+    bad = bad + equals("chain: another host", verdict_for([good], root(), "b.example"), "hostname does not match SAN dNSName")
+    val address = leaf_with([host("*.2.3.4")])
+    bad = bad + equals("chain: address under a wildcard", verdict_for([address], root(), "1.2.3.4"), "hostname does not match SAN dNSName")
+    val star = leaf_with([host("*.A.example")])
+    bad = bad + equals("chain: wildcard and case", verdict_for([star], root(), "B.a.example"), "verified")
+    val no_name = leaf_with([extension(0x11, false, der(0x30, [der(0x82, [[0x61u8, 0x00u8, 0x62u8]])]))])
+    bad = bad + contains_part("typed: zero byte in a host name", typed(no_name), "subjectAltName")
+    bad = bad + contains_part("chain: rights with unused bits set", verdict([leaf_with([host("a.example"), key_usage(7, 0xc0)])], root()), "invalid keyUsage")
+    val middle_name = name(ascii("middle"))
+    val middle = certificate(name(ascii("root")), middle_name, 40, 1, [ca_mark(), key_usage(2, 0x04)])
+    bad = bad + equals("chain: with an intermediate", verdict([below(middle_name), middle], root()), "verified")
+
+    val marked = name(ca_mark())
+    val false_ca = certificate(name(ascii("root")), marked, 40, 1, [no_ca()])
+    bad = bad + equals("chain: CA mark in the subject", verdict([below(marked), false_ca], root()), "intermediate issuer missing CA:TRUE")
+    val false_host = certificate(name(ascii("root")), name(host("a.example")), 80, 1, [no_ca()])
+    bad = bad + equals("chain: host in the subject", verdict([false_host], root()), "hostname does not match SAN dNSName")
+    bad = bad + equals("typed: host in the subject", typed(false_host), "extensions 1, hosts")
+
+    val twice = leaf_with([host("b.example"), host("a.example")])
+    bad = bad + contains_part("chain: extension twice", verdict([twice], root()), "extension twice")
+    bad = bad + contains_part("typed: extension twice", typed(twice), "extension twice")
+    val list = der(0xa3, [der(0x30, [host("a.example")])])
+    val lists = certificate_of(name(ascii("root")), name(ascii("leaf")), 80, 1, joined(list, list), ed25519_algorithm())
+    bad = bad + contains_part("chain: extension list twice", verdict([lists], root()), "extensions must be last")
+    bad = bad + contains_part("typed: extension list twice", typed(lists), "extensions must be last")
+    val differ = certificate_of(name(ascii("root")), name(ascii("leaf")), 80, 1, list, [0x30u8, 0x05u8, 0x06u8, 0x03u8, 0x2bu8, 0x65u8, 0x71u8])
+    bad = bad + contains_part("chain: algorithms differ", verdict([differ], root()), "signatureAlgorithm must be Ed25519")
+    bad = bad + contains_part("typed: algorithms differ", typed(differ), "signature algorithms differ")
+
+    val wide: [u8] = [0x06u8, 0x0cu8, 0x55u8, 0x1du8, 0x82u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x11u8]
+    val wide_leaf = leaf_with([der(0x30, [wide, der(0x04, [der(0x30, [der(0x82, [ascii("a.example")])])])])])
+    bad = bad + contains_part("typed: OID arc beyond 64 bits", typed(wide_leaf), "InvalidDer")
+    bad = bad + equals("chain: OID arc beyond 64 bits", verdict([wide_leaf], root()), "hostname does not match SAN dNSName")
+    val plain = host("a.example")
+    val long = joined([plain[0], 0x82u8, 0x00u8, plain[1]], part_of(plain, 2, plain.len()))
+    val long_leaf = leaf_with([long])
+    bad = bad + contains_part("typed: length with leading zero", typed(long_leaf), "shortest form")
+    bad = bad + contains_part("chain: length with leading zero", verdict([long_leaf], root()), "non-minimal")
+
+    val short_ca = certificate(name(ascii("root")), middle_name, 40, 1, [ca_mark_with_path(0)])
+    bad = bad + equals("chain: path length kept", verdict([below(middle_name), short_ca], root_with([ca_mark_with_path(1)])), "verified")
+    bad = bad + equals("chain: path length exceeded", verdict([below(middle_name), short_ca], root_with([ca_mark_with_path(0)])), "no valid trust anchor signed the chain")
+    val no_sign = certificate(name(ascii("root")), middle_name, 40, 1, [ca_mark(), key_usage(7, 0x80)])
+    bad = bad + contains_part("chain: CA without the right to sign", verdict([below(middle_name), no_sign], root()), "must not sign certificates")
+    bad = bad + equals("chain: leaf without the right to sign", verdict([leaf_with([host("a.example"), key_usage(2, 0x04)])], root()), "leaf key must not sign a handshake")
+    bad = bad + equals("chain: leaf only for clients", verdict([leaf_with([host("a.example"), extended_usage(2)])], root()), "leaf certificate is not for a server")
+    bad
+
+fn damage_cases() -> i64:
+    var bad = 0
+    val leaf = leaf_with([no_ca(), host("a.example"), key_usage(7, 0x80)])
+    var accepted = 0
+    for at in 0..leaf.len():
+        val cut = part_of(leaf, 0, at)
+        if quic_parses(cut) or not typed(cut).starts_with("InvalidDer"):
+            accepted = accepted + 1
+    bad = bad + equals("cut after each of {leaf.len()} bytes: accepted", "{accepted}", "0")
+    bad = bad + contains_part("one byte too many", typed(joined(leaf, [0x00u8])), "InvalidDer")
+    var answers = 0
+    val values: [i64] = [0x00, 0x7f, 0x80, 0x84, 0xff]
+    for at in 0..leaf.len():
+        for k in 0..values.len():
+            val damaged = with_byte(leaf, at, values[k])
+            val parsed = quic_parses(damaged)
+            if typed(damaged) != "no result":
+                answers = answers + 1
+    bad = bad + equals("damage in every byte: answers", "{answers}", "{leaf.len() * 5}")
+    # A certificate with one changed bit is never trusted.
+    val anchor = root()
+    var trusted = 0
+    for at in 0..leaf.len():
+        if verdict([with_byte(leaf, at, leaf[at].to_i64() ^ 1)], anchor) == "verified":
+            trusted = trusted + 1
+    bad = bad + equals("one changed bit in every byte: trusted", "{trusted}", "0")
+    bad
+
+fn header(wire: [u8]) -> text:
+    match parse_quic_header(wire):
+        case QuicHeaderResult.Ok(h):
+            "version {h.version} ids {h.dest_conn_id.len()} {h.src_conn_id.len()} number {h.packet_number} payload {h.payload_offset}"
+        case QuicHeaderResult.Err(reason): reason
+
+fn varint(wire: [u8]) -> text:
+    match quic_varint_decode(wire, 0):
+        case QuicVarintResult.Ok(v): "{v.value} in {v.consumed}"
+        case QuicVarintResult.Err(reason): reason
+
+# The high bytes matter: a byte shifted in 8 bits is lost.
+fn header_cases() -> i64:
+    var bad = 0
+    bad = bad + equals("header: empty", header([]), "empty packet")
+    bad = bad + contains_part("header: short form", header([0x40u8]), "short header requires")
+    bad = bad + equals("header: fixed bit", header([0x80u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8]), "QUIC fixed bit not set")
+    bad = bad + equals("header: connection id too long", header([0xc0u8, 0u8, 0u8, 0u8, 1u8, 21u8]), "connection id exceeds RFC limit")
+    bad = bad + equals("header: connection id cut", header([0xc0u8, 0u8, 0u8, 0u8, 1u8, 2u8, 7u8]), "connection id truncated")
+    val initial: [u8] = [0xc1u8, 0xffu8, 0x01u8, 0x02u8, 0x1du8, 1u8, 170u8, 1u8, 187u8, 0u8, 2u8, 0x12u8, 0x34u8]
+    bad = bad + equals("header: version and number", header(initial), "version 4278256157 ids 1 1 number 4660 payload 13")
+    var accepted = 0
+    for at in 0..initial.len():
+        if header(part_of(initial, 0, at)).starts_with("version"):
+            accepted = accepted + 1
+    bad = bad + equals("header: cut after each byte: accepted", "{accepted}", "0")
+    val token: [u8] = [0xc0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0u8]
+    bad = bad + equals("header: token of 2^62 bytes", header(token), "initial token truncated")
+    bad = bad + equals("varint: 1 byte", varint([0x25u8]), "37 in 1")
+    bad = bad + equals("varint: 2 bytes", varint([0x7bu8, 0xbdu8]), "15293 in 2")
+    bad = bad + equals("varint: 4 bytes", varint([0x9du8, 0x7fu8, 0x3eu8, 0x7du8]), "494878333 in 4")
+    bad = bad + equals("varint: 8 bytes", varint([0xc2u8, 0x19u8, 0x7cu8, 0x5eu8, 0xffu8, 0x14u8, 0xe8u8, 0x8cu8]), "151288809941952652 in 8")
+    bad = bad + contains_part("varint: 8 bytes cut", varint([0xc2u8, 0x19u8, 0x7cu8]), "truncated")
+    bad = bad + equals("varint: written and read", varint(quic_varint_encode(151288809941952652)), "151288809941952652 in 8")
+    val (kind, size, after) = parse_tls_handshake_header([0x0bu8, 0x01u8, 0x02u8, 0x03u8], 0)
+    bad = bad + equals("TLS message: type and length", "{kind} {size} {after}", "11 66051 4")
+    val huge = extract_raw_handshake_messages([0x0bu8, 0xffu8, 0xffu8, 0xffu8, 0x00u8], 0)
+    bad = bad + contains_part("TLS message: longer than the limit", huge.error, "invalid TLS handshake header")
+    # Not a case: shows whether this compiler needs the conversion.
+    val high: [u8] = [0x01u8, 0x02u8]
+    val unconverted = (high[0] << 8) | high[1]
+    print "note  a byte shifted without conversion gives {unconverted}, right is 258"
+    bad
+
+class Flight:
+    client: QuicTls13Machine
+    messages: [QuicTls13FlightChunk]
+    error: text
+
+fn config(server: bool, chain: [[u8]], key: [u8], anchors: [[u8]]) -> QuicTls13Config:
+    val cid: [u8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+    var server_name = "localhost"
+    if server:
+        server_name = ""
+    QuicTls13Config(
+        is_server: server, server_name: server_name, alpn: "h3",
+        cert_chain: chain, private_key_der_or_seed: key, trust_anchors: anchors,
+        now: QuicUnixTime(seconds: 1735689600), local_cid: cid, expected_peer_cid: cid,
+        max_idle_timeout_ms: 30000, initial_max_data: 1048576,
+        initial_max_stream_data: 262144, initial_max_streams_bidi: 100,
+        initial_max_streams_uni: 100, require_client_cert: false
+    )
+
+fn body_of(raw: [u8]) -> [u8]:
+    part_of(raw, 4, raw.len())
+
+fn level_of(index: i64) -> QuicEncryptionLevel:
+    if index == 0:
+        return QuicEncryptionLevel.Initial
+    QuicEncryptionLevel.Handshake
+
+# ServerHello, EncryptedExtensions, Certificate, CertificateVerify, Finished
+fn kind_of(index: i64) -> i64:
+    val kinds: [i64] = [2, 8, 11, 15, 20]
+    kinds[index]
+
+# A new client that has read the first `count` messages of a new server.
+fn client_after(count: i64) -> Flight:
+    val made = quic_build_ed25519_cert_fixture(seed(1), seed(40), "localhost", QuicUnixTime(seconds: 1704067200), QuicUnixTime(seconds: 1893456000))
+    val (started, hello) = quic_tls13_client_start(config(false, [], [], [made[1]]))
+    var server = started
+    match quic_tls13_server_new(config(true, [made[0]], seed(40), [])):
+        case Ok(s): server = s
+        case Err(reason): return Flight(client: started, messages: [], error: reason)
+    val raw = hello.outbound[0].raw_msg
+    val (_served, answer) = quic_tls13_on_handshake_msg(server, QuicEncryptionLevel.Initial, 1, body_of(raw), raw)
+    var client = started
+    for i in 0..count:
+        val message = answer.outbound[i].raw_msg
+        val (next, step) = quic_tls13_on_handshake_msg(client, level_of(i), kind_of(i), body_of(message), message)
+        client = next
+        if step.error != "":
+            return Flight(client: client, messages: answer.outbound, error: step.error)
+    Flight(client: client, messages: answer.outbound, error: answer.error)
+
+# What the client says to message `index` after `change` (-1: the last byte, -2 the one before).
+fn changed(index: i64, change: i64) -> text:
+    val flight = client_after(index)
+    if flight.error != "":
+        return "before it: {flight.error}"
+    val raw = flight.messages[index].raw_msg
+    val at = if change < 0: raw.len() + change else: change
+    val wire = with_byte(raw, at, raw[at].to_i64() ^ 1)
+    val (_next, step) = quic_tls13_on_handshake_msg(flight.client, level_of(index), kind_of(index), body_of(wire), wire)
+    if step.install_app_keys:
+        return "keys installed"
+    step.error
+
+fn handshake_cases() -> i64:
+    var bad = 0
+    val whole = client_after(4)
+    bad = bad + equals("handshake: up to CertificateVerify", whole.error, "")
+    if whole.error != "" or whole.messages.len() != 5:
+        return bad + equals("handshake: messages of the server", "{whole.messages.len()}", "5")
+    val last = whole.messages[4].raw_msg
+    val (_done, finish) = quic_tls13_on_handshake_msg(whole.client, QuicEncryptionLevel.Handshake, 20, body_of(last), last)
+    bad = bad + equals("handshake: Finished", "{finish.error}, keys {finish.install_app_keys}", ", keys true")
+    bad = bad + contains_part("handshake: Certificate changed", changed(2, -3), "peer certificate rejected")
+    bad = bad + contains_part("handshake: other signature scheme", changed(3, 5), "must be 64-byte Ed25519")
+    bad = bad + contains_part("handshake: signature changed", changed(3, -1), "signature invalid")
+    bad = bad + contains_part("handshake: Finished changed", changed(4, -1), "Finished verify_data mismatch")
+    for index in 0..5:
+        var accepted = 0
+        for eighth in 0..8:
+            val flight = client_after(index)
+            val raw = flight.messages[index].raw_msg
+            # From only the header up to one byte too few.
+            val end = if eighth == 7: raw.len() - 1 else: 4 + (raw.len() - 4) * eighth / 8
+            val wire = part_of(raw, 0, end)
+            val (_next, step) = quic_tls13_on_handshake_msg(flight.client, level_of(index), kind_of(index), body_of(wire), wire)
+            if flight.error != "" or step.error == "" or step.install_app_keys:
+                accepted = accepted + 1
+        bad = bad + equals("handshake: message {kind_of(index)} cut in 8 places: accepted", "{accepted}", "0")
+    bad
+
+fn main() -> i64:
+    var bad = field_cases()
+    bad = bad + header_cases()
+    bad = bad + damage_cases()
+    bad = bad + handshake_cases()
+    if bad == 0:
+        print "certificate parsers: all passed"
+        return 0
+    print "certificate parsers: {bad} WRONG"
+    1

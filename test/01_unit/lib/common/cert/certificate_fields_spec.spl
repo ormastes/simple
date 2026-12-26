@@ -1,0 +1,326 @@
+# Both certificate parsers of the library take a field from its place in the
+# structure (RFC 5280 4.1), never from a search for its bytes: the owner of a
+# certificate chooses the bytes of its subject. The certificates here are built
+# and signed by this spec, right except for the one point each case names.
+
+use std.spec
+use std.common.crypto.ed25519.{ed25519_pubkey, pure_ed25519_sign}
+use std.cert.x509_typed.{x509_parse_der, x509_cert_dns_names, X509ParseResult}
+use std.io.quic.quic_cert_verify.{QuicUnixTime, QuicCertVerifyOutcome, quic_parse_ed25519_x509_der, quic_verify_peer_cert_chain}
+
+fn der(tag: i64, parts: [[u8]]) -> [u8]:
+    var size = 0
+    for part in parts:
+        size = size + part.len()
+    var out: [u8] = [tag.to_u8()]
+    if size < 128:
+        out.push(size.to_u8())
+    else:
+        out.push(0x82u8)
+        out.push((size / 256).to_u8())
+        out.push((size % 256).to_u8())
+        if size < 256:
+            # DER: the shortest form
+            out = [tag.to_u8(), 0x81u8, size.to_u8()]
+    for part in parts:
+        for i in 0..part.len():
+            out.push(part[i])
+    out
+
+fn ascii(s: text) -> [u8]:
+    var out: [u8] = []
+    for i in 0..s.byte_len():
+        out.push((s.byte_at(i) as i64).to_u8())
+    out
+
+fn seed(fill: i64) -> [u8]:
+    var out: [u8] = []
+    for i in 0..32:
+        out.push((fill + i).to_u8())
+    out
+
+fn ed25519_algorithm() -> [u8]:
+    [0x30u8, 0x05u8, 0x06u8, 0x03u8, 0x2bu8, 0x65u8, 0x70u8]
+
+fn name(cn: [u8]) -> [u8]:
+    der(0x30, [der(0x31, [der(0x30, [[0x06u8, 0x03u8, 0x55u8, 0x04u8, 0x03u8], der(0x14, [cn])])])])
+
+# Extension 2.5.29.<last>
+fn extension(last: i64, critical: bool, content: [u8]) -> [u8]:
+    val oid: [u8] = [0x06u8, 0x03u8, 0x55u8, 0x1du8, last.to_u8()]
+    if critical:
+        return der(0x30, [oid, [0x01u8, 0x01u8, 0xffu8], der(0x04, [content])])
+    der(0x30, [oid, der(0x04, [content])])
+
+fn ca_mark() -> [u8]:
+    extension(0x13, true, [0x30u8, 0x03u8, 0x01u8, 0x01u8, 0xffu8])
+
+fn ca_mark_with_path(length: i64) -> [u8]:
+    extension(0x13, true, [0x30u8, 0x06u8, 0x01u8, 0x01u8, 0xffu8, 0x02u8, 0x01u8, length.to_u8()])
+
+fn no_ca() -> [u8]:
+    extension(0x13, true, [0x30u8, 0x00u8])
+
+fn host(dns: text) -> [u8]:
+    extension(0x11, false, der(0x30, [der(0x82, [ascii(dns)])]))
+
+fn key_usage(unused: i64, bits: i64) -> [u8]:
+    extension(0x0f, true, [0x03u8, 0x02u8, unused.to_u8(), bits.to_u8()])
+
+# id-kp-serverAuth is 1, id-kp-clientAuth 2
+fn extended_usage(purpose: i64) -> [u8]:
+    extension(0x25, false, der(0x30, [[0x06u8, 0x08u8, 0x2bu8, 0x06u8, 0x01u8, 0x05u8, 0x05u8, 0x07u8, 0x03u8, purpose.to_u8()]]))
+
+# `tail` follows the key inside the signed part, `outer` is the unsigned
+# algorithm next to the signature.
+fn certificate_of(issuer: [u8], subject: [u8], key: i64, signer: i64, tail: [u8], outer: [u8]) -> [u8]:
+    val version: [u8] = [0xa0u8, 0x03u8, 0x02u8, 0x01u8, 0x02u8, 0x02u8, 0x01u8, 0x05u8]
+    val validity = der(0x30, [der(0x18, [ascii("20240101000000Z")]), der(0x18, [ascii("20300101000000Z")])])
+    val public_key = der(0x30, [ed25519_algorithm(), der(0x03, [[0x00u8], ed25519_pubkey(seed(key))])])
+    val signed = der(0x30, [version, ed25519_algorithm(), issuer, validity, subject, public_key, tail])
+    val signature = pure_ed25519_sign(seed(signer), ed25519_pubkey(seed(signer)), signed)
+    der(0x30, [signed, outer, der(0x03, [[0x00u8], signature])])
+
+fn certificate(issuer: [u8], subject: [u8], key: i64, signer: i64, extensions: [[u8]]) -> [u8]:
+    certificate_of(issuer, subject, key, signer, der(0xa3, [der(0x30, extensions)]), ed25519_algorithm())
+
+# Keys: 1 root, 40 intermediate, 80 leaf.
+fn root_with(extensions: [[u8]]) -> [u8]:
+    certificate(name(ascii("root")), name(ascii("root")), 1, 1, extensions)
+
+fn root() -> [u8]:
+    root_with([ca_mark()])
+
+fn leaf_with(extensions: [[u8]]) -> [u8]:
+    certificate(name(ascii("root")), name(ascii("leaf")), 80, 1, extensions)
+
+fn below(issuer: [u8]) -> [u8]:
+    certificate(issuer, name(ascii("leaf")), 80, 40, [host("a.example")])
+
+fn verdict_for(chain: [[u8]], anchor: [u8], dns: text) -> text:
+    match quic_verify_peer_cert_chain(chain, [anchor], dns, QuicUnixTime(seconds: 1735689600)):
+        case Rejected(reason): reason
+        case Verified(_): "verified"
+
+fn verdict(chain: [[u8]], anchor: [u8]) -> text:
+    verdict_for(chain, anchor, "a.example")
+
+fn typed(cert: [u8]) -> text:
+    val parsed = x509_parse_der(cert)
+    if val X509ParseResult.Err(reason) = parsed:
+        return reason
+    if val X509ParseResult.Ok(found) = parsed:
+        var out = "extensions {found.extensions.len()}, hosts"
+        match x509_cert_dns_names(found):
+            case Ok(names):
+                for dns in names:
+                    out = out + " {dns}"
+            case Err(reason): out = reason
+        return out
+    "no result"
+
+fn quic_parses(cert: [u8]) -> bool:
+    match quic_parse_ed25519_x509_der(cert):
+        case Ok(_): true
+        case Err(_): false
+
+# The first `before` in the certificate, exchanged for `after` of the same size;
+# its signature no longer fits, which only the chain check looks at.
+fn replaced(cert: [u8], before: [u8], after: [u8]) -> [u8]:
+    var at = -1
+    for i in 0..cert.len() - before.len() + 1:
+        var same = at < 0
+        for k in 0..before.len():
+            if same and cert[i + k] != before[k]:
+                same = false
+        if same:
+            at = i
+    expect(at >= 0).to_equal(true)
+    var out: [u8] = []
+    for i in 0..cert.len():
+        out.push(if i >= at and i < at + after.len(): after[i - at] else: cert[i])
+    out
+
+fn version_with(number: u8) -> [u8]:
+    [0xa0u8, 0x03u8, 0x02u8, 0x01u8, number]
+
+# What follows the key instead of extensions.
+fn with_tail(parts: [[u8]]) -> [u8]:
+    var tail: [u8] = []
+    for part in parts:
+        for i in 0..part.len():
+            tail.push(part[i])
+    certificate_of(name(ascii("root")), name(ascii("leaf")), 80, 1, tail, ed25519_algorithm())
+
+describe "the fields of a certificate":
+    it "are found where they belong":
+        val leaf = leaf_with([no_ca(), host("a.example"), key_usage(7, 0x80), extended_usage(1)])
+        expect(verdict([leaf], root())).to_equal("verified")
+        expect(typed(leaf)).to_equal("extensions 4, hosts a.example")
+        val middle = certificate(name(ascii("root")), name(ascii("middle")), 40, 1, [ca_mark(), key_usage(2, 0x04)])
+        expect(verdict([below(name(ascii("middle"))), middle], root())).to_equal("verified")
+
+    it "do not include a CA mark in the subject":
+        for basic in [[no_ca()], [host("b.example")]]:
+            val subject = name(ca_mark())
+            val middle = certificate(name(ascii("root")), subject, 40, 1, basic)
+            expect(verdict([below(subject), middle], root())).to_equal("intermediate issuer missing CA:TRUE")
+            expect(typed(middle)).to_start_with("extensions 1,")
+
+    it "do not include a host name in the subject":
+        for subject in [name(host("a.example")), name(ascii("a.example"))]:
+            val leaf = certificate(name(ascii("root")), subject, 80, 1, [no_ca()])
+            expect(verdict([leaf], root())).to_equal("hostname does not match SAN dNSName")
+            expect(typed(leaf)).to_equal("extensions 1, hosts")
+
+describe "a certificate is refused":
+    it "when an extension is there twice":
+        for twice in [[host("b.example"), host("a.example")], [host("a.example"), no_ca(), ca_mark()]]:
+            val leaf = leaf_with(twice)
+            expect(verdict([leaf], root())).to_contain("extension twice")
+            expect(typed(leaf)).to_contain("extension twice")
+
+    it "when its list of extensions is there twice or is not the end":
+        val list = der(0xa3, [der(0x30, [host("a.example")])])
+        for tail in [der(0xa3, [der(0x30, [no_ca()])]), [0x81u8, 0x02u8, 0x00u8, 0x01u8]]:
+            var both = [list[0]]
+            for i in 1..list.len():
+                both.push(list[i])
+            for i in 0..tail.len():
+                both.push(tail[i])
+            val leaf = certificate_of(name(ascii("root")), name(ascii("leaf")), 80, 1, both, ed25519_algorithm())
+            expect(verdict([leaf], root())).to_contain("extensions must be last")
+            expect(typed(leaf)).to_contain("extensions must be last")
+
+    it "when its two signature algorithms differ":
+        val tail = der(0xa3, [der(0x30, [host("a.example")])])
+        val others: [[u8]] = [
+            [0x30u8, 0x05u8, 0x06u8, 0x03u8, 0x2bu8, 0x65u8, 0x71u8],
+            [0x30u8, 0x07u8, 0x06u8, 0x03u8, 0x2bu8, 0x65u8, 0x70u8, 0x05u8, 0x00u8]]
+        for other in others:
+            val leaf = certificate_of(name(ascii("root")), name(ascii("leaf")), 80, 1, tail, other)
+            expect(verdict([leaf], root())).to_contain("signatureAlgorithm must be Ed25519")
+            expect(typed(leaf)).to_contain("signature algorithms differ")
+
+    it "when bytes follow it or its parts are cut":
+        val leaf = leaf_with([host("a.example")])
+        var longer = [leaf[0]]
+        for i in 1..leaf.len():
+            longer.push(leaf[i])
+        longer.push(0x00u8)
+        expect(typed(longer)).to_start_with("InvalidDer")
+        # An extension whose value is no OCTET STRING.
+        val broken = leaf_with([der(0x30, [[0x06u8, 0x03u8, 0x55u8, 0x1du8, 0x11u8], [0x05u8, 0x00u8]])])
+        expect(typed(broken)).to_start_with("InvalidDer")
+
+    it "when an object identifier does not fit":
+        # 2.5.29.(2^64 + 17): the last arc is 17 again in 64 bits.
+        val wide: [u8] = [0x06u8, 0x0cu8, 0x55u8, 0x1du8, 0x82u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x11u8]
+        val leaf = leaf_with([der(0x30, [wide, der(0x04, [der(0x30, [der(0x82, [ascii("a.example")])])])])])
+        expect(typed(leaf)).to_start_with("InvalidDer")
+        expect(verdict([leaf], root())).to_equal("hostname does not match SAN dNSName")
+
+    it "when a length is not in its shortest form":
+        val plain = host("a.example")
+        val size = plain[1]
+        val forms: [[u8]] = [[0x81u8, size], [0x82u8, 0x00u8, size], [0x83u8, 0x00u8, 0x00u8, size]]
+        for form in forms:
+            var long: [u8] = [plain[0]]
+            for i in 0..form.len():
+                long.push(form[i])
+            for i in 2..plain.len():
+                long.push(plain[i])
+            val leaf = leaf_with([long])
+            expect(typed(leaf)).to_contain("shortest form")
+            expect(verdict([leaf], root())).to_contain("non-minimal")
+
+    it "when it is cut anywhere, and damage in any byte gets an answer":
+        val leaf = leaf_with([no_ca(), host("a.example"), key_usage(7, 0x80)])
+        expect(quic_parses(leaf)).to_equal(true)
+        var cut: [u8] = []
+        for at in 0..leaf.len():
+            # Both parsers answer; an index error would end this case.
+            if quic_parses(cut) or not typed(cut).starts_with("InvalidDer"):
+                expect("accepted {at} of {leaf.len()} bytes").to_equal("refused")
+            cut.push(leaf[at])
+        var answers = 0
+        for at in 0..leaf.len():
+            for value in [0x00u8, 0x7fu8, 0x80u8, 0x84u8, 0xffu8]:
+                var damaged: [u8] = []
+                for i in 0..leaf.len():
+                    damaged.push(if i == at: value else: leaf[i])
+                val parsed = quic_parses(damaged)
+                if typed(damaged) != "no result":
+                    answers = answers + 1
+        expect(answers).to_equal(leaf.len() * 5)
+
+    it "when its subjectAltName is not whole or holds no host name":
+        val dns = der(0x82, [ascii("a.example")])
+        val contents: [[u8]] = [
+            der(0x31, [dns]),
+            der(0x30, [dns, [0x82u8, 0x05u8, 0x61u8]]),
+            der(0x30, [der(0x82, [[0x61u8, 0x00u8, 0x62u8]])]),
+            der(0x30, [der(0x82, [[0x61u8, 0xc3u8, 0xa9u8]])]),
+            der(0x30, [dns, [0x82u8, 0x00u8]])]
+        for content in contents:
+            val leaf = leaf_with([extension(0x11, false, content)])
+            expect(typed(leaf)).to_contain("subjectAltName")
+            expect(verdict([leaf], root())).to_start_with("chain[0]")
+        val list = der(0x30, [dns])
+        var longer: [u8] = []
+        for i in 0..list.len():
+            longer.push(list[i])
+        longer.push(0x05u8)
+        longer.push(0x00u8)
+        expect(typed(leaf_with([extension(0x11, false, longer)]))).to_contain("subjectAltName")
+
+    it "when a flag, a signature or a day is not one DER knows":
+        val leaf = leaf_with([no_ca(), host("a.example")])
+        expect(typed(leaf)).to_equal("extensions 2, hosts a.example")
+        expect(typed(replaced(leaf, [0x1du8, 0x13u8, 0x01u8, 0x01u8, 0xffu8], [0x1du8, 0x13u8, 0x01u8, 0x01u8, 0x01u8]))).to_contain("critical")
+        # The signature is the last 64 bytes, behind the count of unused bits.
+        var unused: [u8] = []
+        for i in 0..leaf.len():
+            unused.push(if i == leaf.len() - 65: 1u8 else: leaf[i])
+        expect(typed(unused)).to_contain("signatureValue")
+        expect(typed(replaced(leaf, ascii("20240101"), ascii("20240229")))).to_equal("extensions 2, hosts a.example")
+        expect(typed(replaced(leaf, ascii("20240101"), ascii("20230229")))).to_contain("validity")
+        expect(typed(replaced(leaf, ascii("20240101"), ascii("20240431")))).to_contain("validity")
+
+    it "when its version does not allow a field or a unique identifier is out of place":
+        val leaf = leaf_with([host("a.example")])
+        for other in [0x00u8, 0x01u8, 0x03u8]:
+            expect(typed(replaced(leaf, version_with(0x02u8), version_with(other)))).to_contain("version")
+        val issuer_id: [u8] = [0x81u8, 0x02u8, 0x00u8, 0x01u8]
+        val subject_id: [u8] = [0x82u8, 0x02u8, 0x00u8, 0x01u8]
+        expect(typed(with_tail([issuer_id, subject_id]))).to_equal("extensions 0, hosts")
+        expect(typed(with_tail([subject_id, issuer_id]))).to_contain("unique identifier")
+        expect(typed(with_tail([issuer_id, issuer_id]))).to_contain("unique identifier")
+
+describe "a host that is an address":
+    it "matches no dNSName":
+        for names in [["*.2.3.4"], ["1.2.3.4"]]:
+            expect(verdict_for([leaf_with([host(names[0])])], root(), "1.2.3.4")).to_equal("hostname does not match SAN dNSName")
+
+describe "a CA":
+    it "signs only as deep as its path length allows":
+        val middle_name = name(ascii("middle"))
+        val middle = certificate(name(ascii("root")), middle_name, 40, 1, [ca_mark_with_path(0)])
+        expect(verdict([below(middle_name), middle], root())).to_equal("verified")
+        expect(verdict([below(middle_name), middle], root_with([ca_mark_with_path(1)]))).to_equal("verified")
+        expect(verdict([below(middle_name), middle], root_with([ca_mark_with_path(0)]))).to_equal("no valid trust anchor signed the chain")
+
+    it "needs the right to sign certificates when it lists its rights":
+        val middle_name = name(ascii("middle"))
+        val middle = certificate(name(ascii("root")), middle_name, 40, 1, [ca_mark(), key_usage(7, 0x80)])
+        expect(verdict([below(middle_name), middle], root())).to_contain("must not sign certificates")
+
+describe "a server":
+    it "needs the rights of a server when its certificate lists them":
+        expect(verdict([leaf_with([host("a.example"), key_usage(2, 0x04)])], root())).to_equal("leaf key must not sign a handshake")
+        expect(verdict([leaf_with([host("a.example"), extended_usage(2)])], root())).to_equal("leaf certificate is not for a server")
+
+    it "has a list of rights in the only form DER knows":
+        # Bits behind the last used one are zero, and there are at most seven.
+        for usage in [key_usage(8, 0x80), key_usage(7, 0xc0)]:
+            expect(verdict([leaf_with([host("a.example"), usage])], root())).to_contain("invalid keyUsage")
