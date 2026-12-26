@@ -1,0 +1,112 @@
+# Lightweight themed WebRenderRequest builder for ui.web server push frames.
+#
+# Mirrors os.compositor.simple_web_window_renderer.simple_web_content_render_request_with_active_theme
+# without importing the SimpleOS compositor, Engine2D, GPU backends, or kernel modules.
+
+use common.ui.web_render_api.{WEB_RENDER_TARGET_SIMPLE_WEB, WebRenderRequest}
+use common.ui.generated.aetheric_dark_theme_snapshot.{aetheric_dark_theme_render_snapshot}
+use common.ui.generated.fluid_light_theme_snapshot.{fluid_light_theme_render_snapshot}
+use common.ui.theme_render_snapshot.{ThemeRenderSnapshot}
+use nogc_sync_mut.ui.theme_package.{default_theme_id, resolve_theme_alias, theme_package_render_snapshot}
+use common.ui.wm_chrome_theme.{
+    active_wm_theme_id,
+    active_theme_composed_css,
+    active_theme_solid_fallback_rgba,
+    active_theme_text_rgba
+}
+
+fn _active_or_default_theme_id() -> text:
+    val active_theme_id = active_wm_theme_id()
+    if active_theme_id != "":
+        return active_theme_id
+    default_theme_id()
+
+fn _canonical_theme_id(theme: text) -> text:
+    val requested = if theme == "": _active_or_default_theme_id() else: theme
+    val aliased = resolve_theme_alias(requested)
+    if (aliased == "light" or aliased == "glass_light" or aliased == "fluid" or
+        aliased == "liquid" or aliased == "fluid_light"):
+        return "fluid_light"
+    if (aliased == "dark" or aliased == "obsidian_dark" or aliased == "glass_dark" or
+        aliased == "glass_obsidian_dark" or aliased == "glass_obsidian_light" or
+        aliased == "aetheric_dark"):
+        return "aetheric_dark"
+    aliased
+
+fn _embedded_theme_snapshot(canonical_theme: text) -> ThemeRenderSnapshot?:
+    if canonical_theme == "fluid_light":
+        return Some(fluid_light_theme_render_snapshot())
+    if canonical_theme == "aetheric_dark":
+        return Some(aetheric_dark_theme_render_snapshot())
+    None
+
+fn _theme_hex_digit(value: i64) -> text:
+    "0123456789ABCDEF".char_at(value)
+
+fn _theme_rgb_css(value: u32) -> text:
+    val v = value.to_i64()
+    val r = (v >> 16) & 0xFF
+    val g = (v >> 8) & 0xFF
+    val b = v & 0xFF
+    "#{_theme_hex_digit(r >> 4)}{_theme_hex_digit(r & 0xF)}{_theme_hex_digit(g >> 4)}{_theme_hex_digit(g & 0xF)}{_theme_hex_digit(b >> 4)}{_theme_hex_digit(b & 0xF)}"
+
+fn _theme_css_has_core_tokens(css: text) -> bool:
+    css.contains("--app-surface") and css.contains("--ui-fg")
+
+fn _theme_snapshot_has_package_tokens(snapshot: ThemeRenderSnapshot) -> bool:
+    (snapshot.family_id != "" and
+        snapshot.source_manifest_sha256 != "" and
+        snapshot.material_sha256 != "" and
+        _theme_css_has_core_tokens(snapshot.composed_css))
+
+fn _resolved_snapshot(pkg_snapshot: ThemeRenderSnapshot, canonical_theme: text) -> ThemeRenderSnapshot?:
+    if _theme_snapshot_has_package_tokens(pkg_snapshot):
+        return Some(pkg_snapshot)
+    _embedded_theme_snapshot(canonical_theme)
+
+fn _theme_solid_fallback_rgba(theme: text) -> u32:
+    val canonical_theme = _canonical_theme_id(theme)
+    val installed = active_theme_solid_fallback_rgba(canonical_theme)
+    if installed != 0u32:
+        return installed
+    val pkg_snapshot = theme_package_render_snapshot(canonical_theme)
+    if val Some(snap) = _resolved_snapshot(pkg_snapshot, canonical_theme):
+        return snap.material.solid_fallback_rgba
+    0u32
+
+fn _theme_text_rgba(theme: text) -> u32:
+    val canonical_theme = _canonical_theme_id(theme)
+    val installed = active_theme_text_rgba(canonical_theme)
+    if installed != 0u32:
+        return installed
+    val pkg_snapshot = theme_package_render_snapshot(canonical_theme)
+    if val Some(snap) = _resolved_snapshot(pkg_snapshot, canonical_theme):
+        return snap.material.text_rgba
+    0u32
+
+fn _resolved_theme_package_css(theme: text) -> text:
+    val canonical_theme = _canonical_theme_id(theme)
+    val installed_css = active_theme_composed_css(canonical_theme)
+    if _theme_css_has_core_tokens(installed_css):
+        return installed_css
+    val pkg_snapshot = theme_package_render_snapshot(canonical_theme)
+    if val Some(snap) = _resolved_snapshot(pkg_snapshot, canonical_theme):
+        return snap.composed_css
+    ""
+
+fn _wm_root_data_attrs(theme_id: text) -> text:
+    val attr_theme = if theme_id == "" or theme_id == "light" or theme_id == "dark":
+        _canonical_theme_id(theme_id)
+    else:
+        theme_id
+    "data-wm-theme=\"{attr_theme}\" data-wm-motion=\"standard\" data-wm-animation-style=\"spring\" data-wm-transparency=\"standard\" data-wm-energy=\"standard\" data-wm-feedback=\"standard\" data-wm-contrast=\"comfortable\" data-wm-density=\"comfortable\" data-wm-wallpaper=\"aurora\" data-wm-backdrop-motion=\"ambient\" data-wm-backdrop-intensity=\"balanced\" data-wm-dock-magnification=\"standard\" data-wm-dock-visibility=\"shown\" data-wm-surface-depth=\"layered\" data-wm-traffic-side=\"left\" data-wm-chrome-verbosity=\"full\" data-wm-window-transition=\"mac\" data-wm-accent=\"theme\" data-wm-focus-mode=\"off\" data-wm-quiet-mode=\"off\" data-wm-icon-mask=\"circle\" data-wm-corner-radius=\"round\""
+
+pub fn web_content_render_request_with_active_theme(title: text, body_html: text) -> WebRenderRequest:
+    val theme = _active_or_default_theme_id()
+    val structural_css = ".wm-app-container { min-height: 100vh; } .wm-app-titlebar { height: 24px; } .wm-app-content { min-height: calc(100vh - 24px); }"
+    val css = _resolved_theme_package_css(theme) + "\n" + structural_css
+    val app_css = css + "body { margin: 0; overflow: hidden; background: var(--app-surface); color: var(--ui-fg); } #app { min-height: 100vh; padding: 0; } .wm-app-content { min-height: 100vh; color: var(--ui-fg); }"
+    val solid_css = _theme_rgb_css(_theme_solid_fallback_rgba(theme))
+    val text_css = _theme_rgb_css(_theme_text_rgba(theme))
+    val app_body = "<div id='wm-app-content' class='wm-app-content widget-panel' data-wm-theme-material-mode='engine2d-cpu-composited-material-v1' data-wm-theme-fallback='solid-material' data-wm-theme-bg='{solid_css}' data-wm-theme-fg='{text_css}'>" + body_html + "</div>"
+    WebRenderRequest.html(WEB_RENDER_TARGET_SIMPLE_WEB, title, app_body, app_css, "", 0, 0).with_root_attrs(_wm_root_data_attrs(theme))

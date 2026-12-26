@@ -1,0 +1,106 @@
+# @req REQ-SSPEC-LIB
+# @cover src/lib/common/ui/patch_wire.spl 60%
+# @cover src/lib/common/ui/snapshot_wire.spl 80%
+"""Verifies UI patch and snapshot wire codecs handle present and missing optional fields."""
+
+use std.spec
+use common.ui.patch.{UIPatch, PatchKind}
+use common.ui.patch_wire.{PatchEnvelope, encode_patch, decode_patch, encode_envelope, decode_envelope}
+use common.ui.access.{UiAccessSnapshot, UI_ACCESS_PROTOCOL_VERSION}
+use common.ui.snapshot_wire.{encode_snapshot, decode_snapshot}
+use common.ui.widget.{WidgetNode}
+
+describe "UI patch and snapshot wire option guards":
+    it "encodes and decodes PatchEnvelope with present and absent numeric fields":
+        val env = PatchEnvelope(
+            session_id: "sess-1",
+            snapshot_revision: 42u64,
+            from_sequence: 10,
+            to_sequence: 15,
+            patches: []
+        )
+        val encoded = encode_envelope(env)
+        val decoded = decode_envelope(encoded).unwrap()
+        expect(decoded.session_id).to_equal("sess-1")
+        expect(decoded.snapshot_revision).to_equal(42u64)
+        expect(decoded.from_sequence).to_equal(10)
+        expect(decoded.to_sequence).to_equal(15)
+
+        val sparse = decode_envelope("{\"session_id\":\"s2\"}").unwrap()
+        expect(sparse.session_id).to_equal("s2")
+        expect(sparse.snapshot_revision).to_equal(0u64)
+        expect(sparse.from_sequence).to_equal(0)
+        expect(sparse.to_sequence).to_equal(0)
+
+    it "encodes InsertChild with None and Some(WidgetNode)":
+        val without_node = UIPatch(
+            kind: PatchKind.InsertChild,
+            target_id: "w1",
+            parent_id: "root",
+            prop_key: "",
+            prop_value: "",
+            node: None
+        )
+        expect(encode_patch(without_node)).to_contain("\"node\":null")
+
+        val with_node = UIPatch(
+            kind: PatchKind.InsertChild,
+            target_id: "w2",
+            parent_id: "root",
+            prop_key: "",
+            prop_value: "",
+            node: Some(WidgetNode.new("w2", "label"))
+        )
+        expect(encode_patch(with_node)).to_contain("\"canonical_id\":\"w2\"")
+
+    it "decodes UIPatch variants with present and missing optional fields":
+        val prop_patch = UIPatch(
+            kind: PatchKind.UpdateProp,
+            target_id: "surf#btn1",
+            parent_id: "",
+            prop_key: "text",
+            prop_value: "Save",
+            node: None
+        )
+        val decoded_prop = decode_patch(encode_patch(prop_patch)).unwrap()
+        expect(decoded_prop.target_id).to_equal("surf#btn1")
+        expect(decoded_prop.prop_key).to_equal("text")
+        expect(decoded_prop.prop_value).to_equal("Save")
+
+        val sparse_update = decode_patch(r"""{"op":"update_prop"}""").unwrap()
+        expect(sparse_update.target_id).to_equal("")
+        expect(sparse_update.prop_key).to_equal("")
+        expect(sparse_update.prop_value).to_equal("")
+
+        val sparse_vis = decode_patch(r"""{"op":"update_visibility"}""").unwrap()
+        expect(sparse_vis.target_id).to_equal("")
+        expect(sparse_vis.prop_value).to_equal("true")
+
+        val sparse_insert = decode_patch(r"""{"op":"insert_child"}""").unwrap()
+        expect(sparse_insert.target_id).to_equal("")
+        expect(sparse_insert.parent_id).to_equal("")
+
+    it "encodes and decodes UiAccessSnapshot with present and absent optional fields":
+        val snap = UiAccessSnapshot(
+            protocol_version: UI_ACCESS_PROTOCOL_VERSION,
+            snapshot_revision: 7u64,
+            mode: "NORMAL",
+            active_surface: "main",
+            surfaces: [],
+            nodes: [],
+            recent_events: []
+        )
+        val encoded = encode_snapshot(snap, 9u64)
+        val decoded = decode_snapshot(encoded).unwrap()
+        expect(decoded.revision).to_equal(9u64)
+        expect(decoded.snapshot.protocol_version).to_equal(UI_ACCESS_PROTOCOL_VERSION)
+        expect(decoded.snapshot.mode).to_equal("NORMAL")
+        expect(decoded.snapshot.active_surface).to_equal("main")
+
+        val minimal = decode_snapshot("{\"mode\":\"COMMAND\"}").unwrap()
+        expect(minimal.revision).to_equal(0u64)
+        expect(minimal.snapshot.protocol_version).to_equal(UI_ACCESS_PROTOCOL_VERSION)
+        expect(minimal.snapshot.mode).to_equal("COMMAND")
+        expect(minimal.snapshot.active_surface).to_equal("")
+
+        expect(decode_snapshot("{}").is_err()).to_equal(true)
