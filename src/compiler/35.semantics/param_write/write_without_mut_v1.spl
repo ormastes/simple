@@ -80,11 +80,22 @@ class ParamWriteCensusV1:
         for id in module.functions.keys():
             val f = module.functions[id]
             val key = pw_symbol_key(module, id)
-            val types = f.params.map(\p: pw_type(module, p.type_))
+            var types: [PwType] = []
+            var has_non_scalar = false
+            for p in f.params:
+                val pt = pw_type(module, p.type_)
+                if pt.tag != "scalar":
+                    has_non_scalar = true
+                types.push(pt)
             # Most functions take only scalars; they can neither write nor hand on.
-            if not f.is_mutable and types.filter(\t: t.tag != "scalar").len() == 0: continue
-            self.functions[key] = PwFunction(label: pw_label(key, f), params: f.params.map(\p: p.name),
-                mutable: f.params.map(\p: p.is_mutable or (f.is_mutable and p.name == "self")))
+            if not f.is_mutable and not has_non_scalar: continue
+            var param_names: [text] = []
+            var param_mutables: [bool] = []
+            for p in f.params:
+                param_names.push(p.name)
+                param_mutables.push(p.is_mutable or (f.is_mutable and p.name == "self"))
+            self.functions[key] = PwFunction(label: pw_label(key, f), params: param_names,
+                mutable: param_mutables)
             if not f.is_extern:
                 var walk = PwWalk(module: module, function: key, live: {}, types: {}, sites: [], source: source, lines: [])
                 var index = 0
@@ -188,10 +199,17 @@ class ParamWriteCensusV1:
             open = rest
         var keys = rows.keys()
         keys.sort()
-        keys.map(\k: rows[k])
+        var out: [text] = []
+        for k in keys:
+            out.push(rows[k])
+        out
 
     fn only_scalars(t: PwType) -> bool:
-        self.fields.keys().filter(\k: k.starts_with("{t.name}.")).all(\k: self.fields[k].tag == "scalar")
+        val prefix = "{t.name}."
+        for k in self.fields.keys():
+            if k.starts_with(prefix) and self.fields[k].tag != "scalar":
+                return false
+        true
 
     fn shown_today(site: PwSite, form: text, through: text) -> text:
         """What the four lanes (native and interpreter of both compilers) do with this write, as measured on
@@ -249,7 +267,11 @@ fn pw_type(module: HirModule, t: HirType) -> PwType:
         case HirTypeKind.Array(e, _): PwType(tag: "list", name: "", inner: [pw_type(module, e)])
         case HirTypeKind.Slice(e): PwType(tag: "list", name: "", inner: [pw_type(module, e)])
         case HirTypeKind.Dict(_, v): PwType(tag: "dict", name: "", inner: [pw_type(module, v)])
-        case HirTypeKind.Tuple(es): PwType(tag: "tuple", name: "", inner: es.map(\e: pw_type(module, e)))
+        case HirTypeKind.Tuple(es):
+            var inner: [PwType] = []
+            for e in es:
+                inner.push(pw_type(module, e))
+            PwType(tag: "tuple", name: "", inner: inner)
         # `p!` and a value proven present are the same place as `p`.
         case HirTypeKind.Optional(i): pw_type(module, i)
         case HirTypeKind.Named(s, _): PwType(tag: "named", name: pw_symbol_key(module, s), inner: [])

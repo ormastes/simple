@@ -1,0 +1,334 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/enum_constructor_payload.spl
+"""
+# MIR lowering: enum payload `[Struct]` / `[Enum]` array HOF does not emit rt_value_as_int_wide
+
+When an enum variant payload is `[StructType]` (e.g. `case Kind.Tuple(es):`
+with `Tuple(es: [Box])` or `Tuple([Box])`), lowering `es.map(\e: f(e))`,
+`es.filter(\e: ...)`, `es.any(\e: ...)`, or `es.all(\e: ...)` must recognize
+that elements of `es` are struct/class/enum pointers rather than tagged
+integers, and must NOT emit `rt_value_as_int_wide` (which shifts pointers
+right by 3 -> SIGSEGV on dereference).
+"""
+
+# @tag: unit, compiler, mir, enum, array, hof
+
+use std.spec
+use compiler.common.config.Logger
+use compiler.common.driver_core_types.{SourceFile, driver_core_compile_options_default}
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_types.{HirModule}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_codec.{hir_module_encode}
+use compiler.mir.mir.*
+use compiler.mir.hir_declaration_summary_v1.{MirHirDeclarationRepositoryV1, mir_hir_project_module_in_owned_scope_v1, mir_hir_declaration_repository_digest_v1, mir_hir_declaration_repository_valid_v1}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.driver.cache.hir_owned_artifact_cache_v1.{hir_owned_artifact_context_v1}
+use std.common.crypto.sha256.{sha256_text}
+use std.nogc_sync_mut.sffi.transient.{transient_scope_begin, transient_scope_pause, transient_scope_end, transient_promote}
+
+struct EnumArrayHofLowered:
+    fatal: [text]
+    rt_calls: [text]
+    host_fields: [i64]
+    lifted_fields: [i64]
+
+fn lower_enum_array_hof(src: text, target_fn_substr: text) -> EnumArrayHofLowered:
+    val file = "testdata/fixture_enum_payload_array_hof.spl"
+    val parsed = parse_full_frontend(src, file, "fixture_enum_payload_array_hof", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(file)
+    val hir = hir_lowering.lower_module(parsed)
+    var lowering = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    val mir = lowering.lower_module(hir)
+    var fatal: [text] = []
+    for e in hir_lowering.errors:
+        fatal = fatal.push("hir: " + e.message)
+    for e in lowering.errors:
+        if e.fatal:
+            fatal = fatal.push("mir: " + e.message)
+    var rt_calls: [text] = []
+    var host_fields: [i64] = []
+    var lifted_fields: [i64] = []
+    for function in mir.functions.values():
+        val is_lifted = function.name.contains("__lambda_lift_")
+        if not function.name.contains(target_fn_substr) and not is_lifted:
+            continue
+        for block in function.blocks:
+            for inst in block.instructions:
+                match inst.kind:
+                    case MirInstKind.Call(_, callee, _):
+                        match callee.kind:
+                            case MirOperandKind.Const(cv, _):
+                                match cv:
+                                    case MirConstValue.Str(callee_name):
+                                        if callee_name.starts_with("rt_"):
+                                            rt_calls = rt_calls.push(callee_name)
+                                    case _: ()
+                            case _: ()
+                    case MirInstKind.GetField(_, _, field_index):
+                        if is_lifted:
+                            lifted_fields = lifted_fields.push(field_index)
+                        else:
+                            host_fields = host_fields.push(field_index)
+                    case _: ()
+    print "target={target_fn_substr} rt_calls={rt_calls} host_fields={host_fields} lifted_fields={lifted_fields} fatal={fatal}"
+    EnumArrayHofLowered(fatal: fatal, rt_calls: rt_calls, host_fields: host_fields, lifted_fields: lifted_fields)
+
+describe "enum payload array HOF lowering":
+    it "named-field struct-array payload map does not emit rt_value_as_int_wide":
+        val src = """
+struct Box:
+    a: i64
+    b: i64
+
+enum Kind:
+    Scalar
+    Tuple(es: [Box])
+
+fn eat(x: Box) -> i64:
+    x.b
+
+fn go_named_map(k: Kind) -> [i64]:
+    match k:
+        case Kind.Tuple(es): es.map(\e: eat(e))
+        case _: []
+"""
+        val low = lower_enum_array_hof(src, "go_named_map")
+        expect(low.fatal.len()).to_equal(0)
+        expect(low.rt_calls.contains("rt_value_as_int_wide")).to_equal(false)
+
+    it "positional struct-array payload map does not emit rt_value_as_int_wide":
+        val src = """
+struct Box:
+    a: i64
+    b: i64
+
+enum Kind:
+    Scalar
+    Tuple([Box])
+
+fn eat(x: Box) -> i64:
+    x.b
+
+fn go_pos_map(k: Kind) -> [i64]:
+    match k:
+        case Kind.Tuple(es): es.map(\e: eat(e))
+        case _: []
+"""
+        val low = lower_enum_array_hof(src, "go_pos_map")
+        expect(low.fatal.len()).to_equal(0)
+        expect(low.rt_calls.contains("rt_value_as_int_wide")).to_equal(false)
+
+    it "struct-array payload through struct field match (t.kind) map does not emit rt_value_as_int_wide":
+        val src = """
+struct Box:
+    kind: Kind
+    tag: i64
+
+enum Kind:
+    Scalar
+    Tuple(elements: [Box])
+
+fn pw_box(b: Box) -> i64:
+    match b.kind:
+        case Kind.Scalar: b.tag
+        case Kind.Tuple(es):
+            val ys = es.map(\e: pw_box(e))
+            ys.len()
+"""
+        val low = lower_enum_array_hof(src, "pw_box")
+        expect(low.fatal.len()).to_equal(0)
+        expect(low.rt_calls.contains("rt_value_as_int_wide")).to_equal(false)
+
+    it "struct-array payload filter and any do not emit rt_value_as_int_wide":
+        val src = """
+struct Box:
+    a: i64
+    b: i64
+
+enum Kind:
+    Scalar
+    Tuple(es: [Box])
+
+fn go_filter_any(k: Kind) -> bool:
+    match k:
+        case Kind.Tuple(es):
+            val kept = es.filter(\e: e.b > 0)
+            kept.any(\e: e.b == 2)
+        case _: false
+"""
+        val low = lower_enum_array_hof(src, "go_filter_any")
+        expect(low.fatal.len()).to_equal(0)
+        expect(low.rt_calls.contains("rt_value_as_int_wide")).to_equal(false)
+        expect(low.lifted_fields).to_equal([1, 1])
+
+    it "enum-array payload map and filter do not emit rt_value_as_int_wide":
+        val src = """
+enum Color:
+    Red
+    Blue
+
+enum Kind:
+    Scalar
+    Tuple(cs: [Color])
+
+fn score(c: Color) -> i64:
+    match c:
+        case Color.Red: 1
+        case Color.Blue: 2
+
+fn go_enum_elem(k: Kind) -> [i64]:
+    match k:
+        case Kind.Tuple(cs):
+            val kept = cs.filter(\c: score(c) > 0)
+            kept.map(\c: score(c))
+        case _: []
+"""
+        val low = lower_enum_array_hof(src, "go_enum_elem")
+        expect(low.fatal.len()).to_equal(0)
+        expect(low.rt_calls.contains("rt_value_as_int_wide")).to_equal(false)
+
+    it "multi-slot enum payload struct-array map does not emit rt_value_as_int_wide":
+        val src = """
+struct Box:
+    a: i64
+    b: i64
+
+enum Kind:
+    Scalar
+    Pair(label: text, es: [Box])
+
+fn eat(x: Box) -> i64:
+    x.b
+
+fn go_multi_map(k: Kind) -> [i64]:
+    match k:
+        case Kind.Pair(_, es): es.map(\e: eat(e))
+        case _: []
+"""
+        val low = lower_enum_array_hof(src, "go_multi_map")
+        expect(low.fatal.len()).to_equal(0)
+        expect(low.rt_calls.contains("rt_value_as_int_wide")).to_equal(false)
+
+    it "cross-module declaration_repository enum payload [Struct] map does not emit rt_value_as_int_wide":
+        val log = Logger(level: 0)
+        val owner_src = "pub struct Box:\n" +
+            "    kind: Kind\n" +
+            "    tag: i64\n\n" +
+            "pub enum Kind:\n" +
+            "    Scalar\n" +
+            "    Tuple(elements: [Box])\n"
+        val main_src = "use cross.owner.*\n\n" +
+            "fn pw_box(b: Box) -> i64:\n" +
+            "    match b.kind:\n" +
+            "        case Kind.Scalar: b.tag\n" +
+            "        case Kind.Tuple(es):\n" +
+            "            val ys = es.map(\\e: pw_box(e))\n" +
+            "            ys.len()\n"
+        val prov_ast = parse_full_frontend(owner_src, "cross/owner.spl", "cross.owner", log)
+        val cons_ast = parse_full_frontend(main_src, "cross/main.spl", "cross.main", log)
+        var modules: Dict<text, ParserModule> = {}
+        modules["cross.owner"] = prov_ast
+        modules["cross.main"] = cons_ast
+        val sources = [
+            SourceFile(path: "cross/owner.spl", content: owner_src, module_name: "cross.owner"),
+            SourceFile(path: "cross/main.spl", content: main_src, module_name: "cross.main")
+        ]
+        val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+        var prov_hl = hirlowering_for_module("cross.owner", surfaces)
+        var cons_hl = hirlowering_for_module("cross.main", surfaces)
+        val prov_hir = prov_hl.lower_module(prov_ast)
+        val cons_hir = cons_hl.lower_module(cons_ast)
+        val context = hir_owned_artifact_context_v1()
+        val body = hir_module_encode(prov_hir)
+        val body_digest = sha256_text(body)
+        val diag_id = sha256_text("MIR-enum-hof-spec-v1\n" + body)
+        expect(transient_scope_begin()).to_equal(true)
+        val projected = mir_hir_project_module_in_owned_scope_v1(context, prov_hir, diag_id, body_digest, body_digest)
+        val paused = transient_scope_pause()
+        val owned = if paused: transient_promote(projected) else: false
+        val ended = transient_scope_end()
+        expect(paused and owned and ended).to_equal(true)
+        var repo = MirHirDeclarationRepositoryV1(artifact_context: context,
+            final_repository_authority: diag_id, ordered_modules: [prov_hir.name],
+            modules: {prov_hir.name: projected.unwrap()}, authority: "")
+        repo.authority = mir_hir_declaration_repository_digest_v1(repo)
+        expect(mir_hir_declaration_repository_valid_v1(repo)).to_equal(true)
+        var ml = MirLowering.new_for_target(cons_hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+        ml.declaration_repository = Some(repo)
+        ml.prescan_module_declarations_v1(repo.modules[prov_hir.name])
+        val mir_cons = ml.lower_module(cons_hir, [cons_hir])
+        var rt_calls: [text] = []
+        var fatal: [text] = []
+        for e in ml.errors:
+            if e.fatal:
+                fatal = fatal.push("mir: " + e.message)
+        for function in mir_cons.functions.values():
+            if not function.name.contains("pw_box"):
+                continue
+            for block in function.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, callee, _):
+                            match callee.kind:
+                                case MirOperandKind.Const(cv, _):
+                                    match cv:
+                                        case MirConstValue.Str(callee_name):
+                                            if callee_name.starts_with("rt_"):
+                                                rt_calls = rt_calls.push(callee_name)
+                                        case _: ()
+                                case _: ()
+                        case _: ()
+        print "target=cross_decl_repo rt_calls={rt_calls} fatal={fatal}"
+        expect(fatal.len()).to_equal(0)
+        expect(rt_calls.contains("rt_value_as_int_wide")).to_equal(false)
+
+    it "chained map-to-struct then filter/all on enum payload does not emit rt_value_as_int_wide":
+        val src = """
+struct Box:
+    a: i64
+    b: i64
+
+struct Out:
+    tag: text
+    score: i64
+
+enum Kind:
+    Scalar
+    Tuple(es: [Box])
+
+fn to_out(x: Box) -> Out:
+    Out(tag: "ok", score: x.b)
+
+fn go_chain(k: Kind) -> bool:
+    match k:
+        case Kind.Tuple(es):
+            val outs = es.map(\e: to_out(e))
+            val non_zero = outs.filter(\o: o.score > 0)
+            non_zero.all(\o: o.score < 10)
+        case _: false
+"""
+        val low = lower_enum_array_hof(src, "go_chain")
+        expect(low.fatal.len()).to_equal(0)
+        expect(low.rt_calls.contains("rt_value_as_int_wide")).to_equal(false)
+        expect(low.lifted_fields).to_equal([1, 1])
+
+    it "negative control: integer-array enum payload still unboxes i64 via rt_value_as_int_wide":
+        val src = """
+enum Kind:
+    Empty
+    Ints(xs: [i64])
+
+fn go_ints(k: Kind) -> [i64]:
+    match k:
+        case Kind.Ints(xs): xs.map(\x: x + 1)
+        case _: []
+"""
+        val low = lower_enum_array_hof(src, "go_ints")
+        expect(low.fatal.len()).to_equal(0)
+        expect(low.rt_calls.contains("rt_value_as_int_wide")).to_equal(true)

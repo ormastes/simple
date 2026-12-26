@@ -899,7 +899,21 @@ impl MirLowering:
                 ()
             case _:
                 self.runtime_elem_value_type[local_id] = self.lower_type(element)
-        val elem_owner = self.optional_payload_struct_name(element)
+        var elem_owner = self.optional_payload_struct_name(element)
+        if elem_owner == "":
+            match element.kind:
+                case HirTypeKind.Named(elem_sym, _):
+                    val optional_elem: HirSymbol? = self.symbols.get_symbol_raw(elem_sym.id)
+                    if val present_elem = optional_elem:
+                        val elem_info: HirSymbol = present_elem
+                        if elem_info.kind == SymbolKind.Struct:
+                            self.provider_layout_demand_v1(elem_info.name)
+                            elem_owner = self.struct_value_provenance_key(elem_info)
+                        elif elem_info.kind == SymbolKind.Class:
+                            self.provider_layout_demand_v1(elem_info.name)
+                            val cls_key = mir_class_identity_raw(self.symbols, elem_sym.id)
+                            elem_owner = if cls_key != "": cls_key else: elem_info.name
+                case _: ()
         if elem_owner != "":
             self.array_element_struct_syms[local_id] = elem_owner
 
@@ -1023,13 +1037,21 @@ impl MirLowering:
                             val record_type = HirType(kind: HirTypeKind.Named(record_sym, record_args), span: Span.empty())
                             return self.decode_declared_enum_payload_slot(value_local, record_type)
             case HirTypeKind.Array(elem_ty, _):
+                val arr_type = HirType(kind: HirTypeKind.Array(elem_ty, None), span: Span.empty())
                 if not self.runtime_array_locals.contains(value_local.id):
-                    val arr_type = HirType(kind: HirTypeKind.Array(elem_ty, None), span: Span.empty())
                     return self.decode_declared_enum_payload_slot(value_local, arr_type)
+                if not self.array_element_struct_syms.has(value_local.id):
+                    self.note_enum_array_element_metadata_v1(value_local.id, elem_ty)
+                if self.find_local_hir_type(value_local.id).is_none():
+                    self.remember_local_hir_type(value_local.id, arr_type, 0, 0)
             case HirTypeKind.Slice(elem_ty):
+                val slice_type = HirType(kind: HirTypeKind.Slice(elem_ty), span: Span.empty())
                 if not self.runtime_array_locals.contains(value_local.id):
-                    val slice_type = HirType(kind: HirTypeKind.Slice(elem_ty), span: Span.empty())
                     return self.decode_declared_enum_payload_slot(value_local, slice_type)
+                if not self.array_element_struct_syms.has(value_local.id):
+                    self.note_enum_array_element_metadata_v1(value_local.id, elem_ty)
+                if self.find_local_hir_type(value_local.id).is_none():
+                    self.remember_local_hir_type(value_local.id, slice_type, 0, 0)
             case HirTypeKind.Dict(k_ty, v_ty):
                 if not self.runtime_dict_locals.contains(value_local.id):
                     val dict_type = HirType(kind: HirTypeKind.Dict(k_ty, v_ty), span: Span.empty())
