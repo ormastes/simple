@@ -24,6 +24,9 @@ audit:
   path: "/var/log/ftpd-audit.log"
 tls:
   allow_cleartext: false
+  required: false
+  cert_path: ""
+  key_path: ""
 ```
 
 - Outside Linux the server refuses to start: it cannot tell there whether it runs as
@@ -32,9 +35,18 @@ tls:
   the program the capability `cap_net_bind_service`, or redirect the port.
 - Accounts are read at the start only: after a change restart the server. A
   password needs 12 characters or more and must not contain the account name.
-- The connection is not encrypted, so plain FTP is not for open networks: who can
-  read or change the traffic has the password and the files. Addresses other than loopback need
-  `tls.allow_cleartext: true`; `AUTH TLS` is refused until TLS is built.
+- Explicit FTPS is supported on the server via `AUTH TLS` -> `PBSZ 0` -> `PROT P`:
+  - Configure `tls.cert_path` and `tls.key_path` (both required together) to
+    advertise `AUTH TLS`, `PBSZ`, and `PROT` in `FEAT` and enable negotiation
+    (`AUTH TLS` -> `234 Proceed with negotiation`, `PBSZ 0` -> `200 PBSZ=0`).
+  - Set `tls.required: true` (requires both `tls.cert_path` and `tls.key_path`)
+    to allow non-loopback binds without `tls.allow_cleartext` and enforce TLS:
+    cleartext `USER`, `PASS`, and `PROT C` are refused with `534`, and
+    unprotected data connections are refused with `522`.
+  - Without `tls.required: true` and without `tls.allow_cleartext: true`, the
+    server listens on loopback addresses only. Plain FTP does not encrypt
+    passwords or files; client-side explicit FTPS in `src/app/ftp` is planned
+    next.
 - The accounts file must have mode 0600. `state_dir` and the audit file must be
   writable, else every login is refused.
 - Only accounts with the role `ftp` may log in (`ftpd account` sets it). Without
@@ -108,7 +120,9 @@ tls:
   connection. A gap remains: the client's second close can arrive later than that
   (after packet loss), and FTP without TLS has no proof of the end of a file.
   The way out is on the client's side: after an upload ask for the size with
-  `SIZE` or `MLST` and compare it with the local file.
+  `SIZE` or `MLST` and compare it with the local file. Over an explicit FTPS
+  data connection (`PROT P`), `STOR` confirms completion via TLS `close_notify`
+  (`TlsRead.CleanEnd`), closing the plain-FTP truncation ambiguity.
 - `ABOR`, a reset or a lost data connection never publish an upload. `RNFR` and
   `RNTO` onto an existing file replace it in one step on Linux.
 - A resumed upload (`REST` then `STOR`) and `APPE` change the file in place: when
