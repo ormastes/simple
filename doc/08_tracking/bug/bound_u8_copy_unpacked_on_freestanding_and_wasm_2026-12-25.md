@@ -28,7 +28,13 @@ length 0, also one that is nil at run time, gives a new empty packed list instea
 
 The choice rests on this: on release `4c7b648b53d` the only x86_64 freestanding runtime with list functions is
 `examples/09_embedded/simple_os/arch/x86_64/boot/baremetal_stubs.c`, and it defines `rt_array_clone` and `rt_byte_array_new_len`.
-A runtime without them would get stubs that answer nil.
+A runtime without them would get stubs that answer 0 where stubs are allowed
+(`freestanding_missing_runtime_function_becomes_stub_2026-12-26`).
+
+No other target may be enabled before its runtime has a real `rt_array_clone`.
+Read in `examples/09_embedded/simple_os/arch/*/boot/baremetal_stubs.c`:
+arm32 and 32-bit x86 have only a stub that stops the kernel, riscv64 and
+riscv32 no definition, and arm64 copies slot by slot.
 
 By reading: arm64, aarch64, riscv64 and arm32 copy whole words only and would read past the end of a packed list; riscv32, 32-bit
 x86 and wasm have no copy function; `src/runtime` has no list functions for wasm. `x86_64-unknown-simpleos` programs link another
