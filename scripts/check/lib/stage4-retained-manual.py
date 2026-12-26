@@ -32,16 +32,20 @@ ARGV_LAUNCHER = ('import os,sys\nfrom pathlib import Path\n'
                  'args=Path(sys.argv[1]).read_bytes().split(b"\\0");assert args.pop()==b""\n'
                  'os.execv(args[0],args)\n').encode()
 DEFAULT_RETAINED_MACOS_DEPLOYMENT_TARGET = '26.5'
-MACOS_DEPLOYMENT_TARGET_RE = re.compile(r'^[1-9][0-9]*\.[0-9]+(?:\.[0-9]+)?$')
+MACOS_DEPLOYMENT_TARGET_RE = re.compile(r'^[0-9]{1,2}(?:\.[0-9]{1,2}){0,2}$')
 
 
 def parse_macos_deployment_target(raw):
+    need('\n' not in raw and '\r' not in raw and '\0' not in raw,
+         'invalid MACOSX_DEPLOYMENT_TARGET: '+repr(raw))
     value = raw.strip()
     need(MACOS_DEPLOYMENT_TARGET_RE.fullmatch(value) is not None,
          'invalid MACOSX_DEPLOYMENT_TARGET: '+raw)
     parts = [int(part) for part in value.split('.')]
-    need(10 <= parts[0] <= 65535 and all(part <= 255 for part in parts[1:]),
+    need(11 <= parts[0] <= 99 and all(0 <= part <= 99 for part in parts[1:]),
          'out-of-range MACOSX_DEPLOYMENT_TARGET: '+raw)
+    if len(parts) == 1:
+        return f'{parts[0]}.0'
     return value
 
 
@@ -56,8 +60,9 @@ def retained_macos_deployment_target(config=None, receipt=None, use_env=False):
     26.5 because the retained arm64 Stage 4 capsule's 39 core-C objects and
     static runtime archives were compiled on macOS 26.5 without an older minos.
     """
+    if receipt is not None and 'macos_deployment_target' in receipt:
+        return parse_macos_deployment_target(receipt['macos_deployment_target'])
     candidates = (
-        receipt.get('macos_deployment_target', '') if receipt else '',
         os.environ.get('MACOSX_DEPLOYMENT_TARGET', '') if use_env else '',
         config.get('macos_deployment_target', '') if config else '',
     )

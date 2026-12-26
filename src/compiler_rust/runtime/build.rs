@@ -289,52 +289,63 @@ mod declaration_tests {
 
     #[test]
     fn macos_deployment_target_defaults_to_11_0_and_validates_format() {
-        assert_eq!(macos_deployment_target_or_default(None), "11.0");
-        assert_eq!(macos_deployment_target_or_default(Some("")), "11.0");
-        assert_eq!(macos_deployment_target_or_default(Some("  \t\n ")), "11.0");
-        assert_eq!(macos_deployment_target_or_default(Some("15.0")), "15.0");
-        assert_eq!(macos_deployment_target_or_default(Some(" 15.0 ")), "15.0");
-        assert_eq!(macos_deployment_target_or_default(Some("15.4.1")), "15.4.1");
-        assert_eq!(macos_deployment_target_or_default(Some("26.5")), "26.5");
-        assert_eq!(macos_deployment_target_or_default(Some("15")), "11.0");
-        assert_eq!(macos_deployment_target_or_default(Some("15.0.1.2")), "11.0");
-        assert_eq!(macos_deployment_target_or_default(Some("9.0")), "11.0");
-        assert_eq!(macos_deployment_target_or_default(Some("15.256")), "11.0");
-        assert_eq!(macos_deployment_target_or_default(Some("-fobjc-arc")), "11.0");
+        assert_eq!(resolve_macos_deployment_target(None).unwrap(), "11.0");
+        assert_eq!(resolve_macos_deployment_target(Some("")).unwrap(), "11.0");
+        assert_eq!(resolve_macos_deployment_target(Some("  \t\n ")).unwrap(), "11.0");
+        assert_eq!(resolve_macos_deployment_target(Some("15")).unwrap(), "15.0");
+        assert_eq!(resolve_macos_deployment_target(Some("15.0")).unwrap(), "15.0");
+        assert_eq!(resolve_macos_deployment_target(Some(" 15.0 ")).unwrap(), "15.0");
+        assert_eq!(resolve_macos_deployment_target(Some("15.4.1")).unwrap(), "15.4.1");
+        assert_eq!(resolve_macos_deployment_target(Some("26.5")).unwrap(), "26.5");
+        for bad in ["10.15", "9.0", "100.0", "15.100", "15.0.1.2", "-fobjc-arc", "15.0\n", "15.0\r", "15.0\0"] {
+            let err = resolve_macos_deployment_target(Some(bad)).unwrap_err();
+            assert!(
+                err.contains("MACOSX_DEPLOYMENT_TARGET"),
+                "expected error naming MACOSX_DEPLOYMENT_TARGET for {bad:?}, got {err:?}"
+            );
+        }
+        assert!(resolve_macos_deployment_target(Some("15.0\n")).unwrap_err().contains("\\n"));
     }
 }
 
 const DEFAULT_MACOS_DEPLOYMENT_TARGET: &str = "11.0";
 
-fn macos_deployment_target_or_default(raw: Option<&str>) -> String {
-    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return DEFAULT_MACOS_DEPLOYMENT_TARGET.to_string();
+fn resolve_macos_deployment_target(raw: Option<&str>) -> Result<String, String> {
+    let Some(raw_value) = raw else {
+        return Ok(DEFAULT_MACOS_DEPLOYMENT_TARGET.to_string());
     };
-    if is_valid_macos_deployment_target(trimmed) {
-        trimmed.to_string()
+    let trimmed = raw_value.trim();
+    if trimmed.is_empty() {
+        return Ok(DEFAULT_MACOS_DEPLOYMENT_TARGET.to_string());
+    }
+    if raw_value.contains('\n') || raw_value.contains('\r') || raw_value.contains('\0') {
+        return Err(format!("invalid MACOSX_DEPLOYMENT_TARGET: {raw_value:?}"));
+    }
+    let parts = parse_macos_deployment_target_parts(trimmed)
+        .ok_or_else(|| format!("invalid MACOSX_DEPLOYMENT_TARGET: {trimmed}"))?;
+    if !trimmed.contains('.') {
+        Ok(format!("{}.0", parts.0))
     } else {
-        DEFAULT_MACOS_DEPLOYMENT_TARGET.to_string()
+        Ok(trimmed.to_string())
     }
 }
 
-fn is_valid_macos_deployment_target(version: &str) -> bool {
+fn parse_macos_deployment_target_parts(version: &str) -> Option<(u8, u8, u8)> {
     let parts: Vec<&str> = version.split('.').collect();
-    if !matches!(parts.len(), 2 | 3) {
-        return false;
+    if !matches!(parts.len(), 1..=3) {
+        return None;
     }
-    if !parts
-        .iter()
-        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
-    {
-        return false;
+    let mut numbers = [0u8; 3];
+    for (idx, part) in parts.iter().enumerate() {
+        if part.is_empty() || part.len() > 2 || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        numbers[idx] = part.parse::<u8>().ok()?;
     }
-    let Ok(major) = parts[0].parse::<u16>() else {
-        return false;
-    };
-    if major < 10 {
-        return false;
+    if numbers[0] < 11 {
+        return None;
     }
-    parts[1..].iter().all(|part| part.parse::<u8>().is_ok())
+    Some((numbers[0], numbers[1], numbers[2]))
 }
 
 fn canonical_runtime_symbol_declaration(
@@ -683,9 +694,14 @@ fn compile_c_runtime_sources() {
                 .expect("xcrun returned a non-UTF-8 compiler path");
             let apple_clang = apple_clang.trim();
             assert!(!apple_clang.is_empty(), "xcrun returned an empty compiler path");
-            let deployment_target = macos_deployment_target_or_default(
-                env::var("MACOSX_DEPLOYMENT_TARGET").ok().as_deref(),
-            );
+            let deployment_target = match env::var("MACOSX_DEPLOYMENT_TARGET") {
+                Ok(value) => resolve_macos_deployment_target(Some(&value)),
+                Err(env::VarError::NotPresent) => resolve_macos_deployment_target(None),
+                Err(env::VarError::NotUnicode(value)) => {
+                    Err(format!("invalid MACOSX_DEPLOYMENT_TARGET: {value:?}"))
+                }
+            }
+            .unwrap_or_else(|err| panic!("{err}"));
             let mut objc = cc::Build::new();
             objc.opt_level(2).warnings(false).cargo_metadata(false);
             objc.compiler(apple_clang);

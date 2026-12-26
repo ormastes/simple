@@ -214,6 +214,32 @@ class ReceiptContract(unittest.TestCase):
         with patch.object(e.subprocess, 'run'):
             with self.assertRaisesRegex(ValueError, 'smoke verdict'): e.verify_candidate(c, self.cli, self.root)
 
+    def test_macos_deployment_target_matches_compiler_grammar(self):
+        spec = importlib.util.spec_from_file_location(
+            'stage4_retained_manual', ROOT / 'scripts/check/lib/stage4-retained-manual.py'
+        )
+        manual = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(manual)
+        self.assertEqual(manual.parse_macos_deployment_target('15'), '15.0')
+        self.assertEqual(manual.parse_macos_deployment_target('15.0'), '15.0')
+        self.assertEqual(manual.parse_macos_deployment_target('15.2.1'), '15.2.1')
+        self.assertEqual(manual.parse_macos_deployment_target(' 26.5 '), '26.5')
+        for bad in ('10.15', '100.0', '15.100', '15.0\n', '15.0\r', '15.0\0', 'abc', '15.0.1.2'):
+            with self.assertRaisesRegex(ValueError, 'MACOSX_DEPLOYMENT_TARGET'):
+                manual.parse_macos_deployment_target(bad)
+        with self.assertRaisesRegex(ValueError, 'MACOSX_DEPLOYMENT_TARGET'):
+            manual.retained_macos_deployment_target(
+                config={'macos_deployment_target': '15.0'},
+                receipt={'macos_deployment_target': ''},
+            )
+        self.assertEqual(
+            manual.retained_macos_deployment_target(
+                config={'macos_deployment_target': '15.0'},
+                receipt={},
+            ),
+            '15.0',
+        )
+
 
 if __name__ == '__main__':
     unittest.main()
