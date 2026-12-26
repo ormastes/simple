@@ -8738,9 +8738,10 @@ impl MirLowering:
             has_base_mir_type = true
         val gpu_raw_pointer = raw_pointer_base and self.current_gpu_lowering_caps.uses_raw_buffer_params
         # Runtime-array bounds are emitted after resolving the element type.
-        # A typed `[u8]` read must preserve `rt_bytes_u8_at`'s checked contract
-        # (including zero for an invalid index), whereas the generic MIR
-        # bounds intrinsic traps before the byte owner can apply that policy.
+        # Decision 36, step 2 (Option A): typed `[u8]` reads also emit the
+        # generic MIR bounds intrinsic (allowing `-len..-1` wrapping and
+        # trapping `< -len`, `>= len`, and unsigned `>= 2^63`), while direct
+        # `extern fn rt_bytes_u8_at` callers keep their legacy 0-on-OOB contract.
         # Raw GPU pointers keep their target-specific index normalization.
         if gpu_raw_pointer and self.current_gpu_lowering_caps.prefers_u32_indexing:
             index_local = self.gpu_u32_local(index_local)
@@ -8979,7 +8980,7 @@ impl MirLowering:
             return self.lower_any_runtime_index_get(base_local, index_local)
         val by_getter = (runtime_array or (mir_expr_env_get("SIMPLE_BOOTSTRAP") ?? "") == "1") and not is_tuple_base
         # A tuple has no length header; its arity was checked above.
-        if not gpu_raw_pointer and not typed_u8_runtime_read and not (is_tuple_base and self.tuple_index_literal(index) >= 0):
+        if not gpu_raw_pointer and not (is_tuple_base and self.tuple_index_literal(index) >= 0):
             self.emit_bounds_check_for_index(base.type_, base_local, index_local, by_getter)
         # Bug (native_pushed_tuple_into_empty_literal_list_unboxed_2026-08-02,
         # gap (a) follow-up, part 2): a tuple's physical storage is a raw
@@ -9004,10 +9005,12 @@ impl MirLowering:
             # APIs and tagged word slots from ordinary array construction.
             # `rt_array_get` returns those representations differently, so
             # feeding its result to decode_runtime_value(U8) corrupts packed
-            # values (`0x80 >> 3`). The checked byte accessor normalizes both
-            # layouts to one raw octet, preserves negative indexing and the
-            # legacy out-of-bounds-zero behavior, and remains O(1),
-            # allocation-free, and one direct runtime dispatch.
+            # values (`0x80 >> 3`). The generic MIR bounds check emitted above
+            # enforces fatal out-of-bounds traps (`-len..-1` wrapping; `< -len`,
+            # `>= len`, and unsigned `>= 2^63` trap), and `rt_bytes_u8_at`
+            # normalizes both layouts to one raw octet, O(1), allocation-free,
+            # and one direct runtime dispatch (direct `extern fn` callers keep
+            # the legacy 0-on-OOB contract).
             # Checked word getters also normalize boxed and packed layouts.
             # Their result is raw bits, so it must bypass tagged-value decode.
             if typed_f64_runtime_read:
@@ -9530,6 +9533,18 @@ impl MirLowering:
         ), call_origin: MirCallOrigin.Runtime)
         var b = self.builder
         val decoded = b.emit_call_value(fn_op, [mir_operand_copy(operand_local)], MirType.i64())
+        self.builder = b
+        decoded
+
+    me emit_runtime_any_int_cast_checked(operand_local: LocalId, target_code: i64) -> LocalId:
+        """Cast a tagged RuntimeValue word to an exact-width integer via `rt_any_cast_int_checked`."""
+        val fn_op = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_any_cast_int_checked"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64(), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        var b = self.builder
+        val target_local = b.emit_const_int(target_code)
+        val decoded = b.emit_call_value(fn_op, [mir_operand_copy(operand_local), mir_operand_copy(target_local)], MirType.i64())
         self.builder = b
         decoded
 
@@ -10435,9 +10450,11 @@ impl MirLowering:
         #   `T(x)`    -- a value parse (`i64("42")` is 42, lenient).
         var target_is_float = false
         var target_name = ""
+        var target_int_code: i64 = 64
         match target.kind:
             case HirTypeKind.Int(int_bits, int_signed):
                 target_name = if int_signed: "i{int_bits}" else: "u{int_bits}"
+                target_int_code = if int_signed: int_bits else: -int_bits
             case HirTypeKind.Float(float_bits):
                 target_is_float = true
                 target_name = "f{float_bits}"
@@ -10506,7 +10523,7 @@ impl MirLowering:
                 var b_nil_ok = self.builder
                 b_nil_ok.switch_to_block(nil_ok_block)
                 self.builder = b_nil_ok
-            val decoded_int = self.emit_runtime_any_int_decode(operand_local, int_helper)
+            val decoded_int = if conversion_call: self.emit_runtime_any_int_decode(operand_local, "rt_any_to_int") else: self.emit_runtime_any_int_cast_checked(operand_local, target_int_code)
             if _sffi_enum_discriminant<MirTypeKind>(mir_target.kind) == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.I64):
                 return decoded_int
             var b_int_narrow = self.builder
