@@ -8,6 +8,31 @@ use std.nogc_sync_mut.io.ssh_serial.{SshSerialExecResult, ssh_serial_run, ssh_se
 use std.nogc_sync_mut.mcp_sdk.core.shell.{find_simple_binary}
 use std.nogc_sync_mut.io.serial_sffi.{SerialPort, serial_open, serial_close, serial_write, serial_read}
 
+val SERIAL_MAX_DEVICE_BYTES: i64 = 256
+val SERIAL_MAX_BAUD: i64 = 4000000
+val SERIAL_MAX_READ_BYTES: i64 = 65536
+val SERIAL_MAX_WRITE_BYTES: i64 = 65536
+
+fn serial_device_valid(device: text) -> bool:
+    val n = device.byte_len()
+    if n == 0 or n > SERIAL_MAX_DEVICE_BYTES:
+        return false
+    var i = 0
+    while i < n:
+        val b = device.byte_at(i).to_i64()
+        if b < 32 or b == 127:
+            return false
+        i = i + 1
+    true
+
+fn serial_baud_valid(baud: i64) -> bool:
+    baud > 0 and baud <= SERIAL_MAX_BAUD
+
+fn serial_validate_read_bytes(max_bytes: i64) -> Result<i64, text>:
+    if max_bytes <= 0 or max_bytes > SERIAL_MAX_READ_BYTES:
+        return Err("Invalid max_bytes: must be between 1 and " + SERIAL_MAX_READ_BYTES.to_string())
+    Ok(max_bytes)
+
 fn get_arg(args: text, key: text) -> text:
     extract_field(args, key)
 
@@ -27,13 +52,17 @@ fn handle_ssh_serial_connect(a: text) -> text:
 
     if device == "":
         return "Missing required argument: device"
+    if not serial_device_valid(device):
+        return "Invalid device path"
+    if not serial_baud_valid(baud):
+        return "Invalid baud rate"
     if user == "":
         return "Missing required argument: user"
 
     var result = LB()
-    result = result + jp("device", js(escape_json(device)))
-    result = result + "," + jp("baud", str(baud))
-    result = result + "," + jp("user", js(escape_json(user)))
+    result = result + jp("device", js(device))
+    result = result + "," + jp("baud", baud.to_string())
+    result = result + "," + jp("user", js(user))
     result = result + "," + jp("is_valid", "true")
     result = result + "," + jp("note", js("Session ready. Call ssh_serial_exec to run commands."))
     result = result + RB()
@@ -48,6 +77,10 @@ fn handle_ssh_serial_exec(a: text) -> text:
 
     if device == "":
         return "Missing required argument: device"
+    if not serial_device_valid(device):
+        return "Invalid device path"
+    if not serial_baud_valid(baud):
+        return "Invalid baud rate"
     if user == "":
         return "Missing required argument: user"
     if cmd == "":
@@ -61,9 +94,9 @@ fn handle_ssh_serial_exec(a: text) -> text:
         exec_result = ssh_serial_run(device, baud, user, cmd)
 
     var result = LB()
-    result = result + jp("exit_code", str(exec_result.exit_code))
-    result = result + "," + jp("stdout", js(escape_json(exec_result.stdout)))
-    result = result + "," + jp("stderr", js(escape_json(exec_result.stderr)))
+    result = result + jp("exit_code", exec_result.exit_code.to_string())
+    result = result + "," + jp("stdout", js(exec_result.stdout))
+    result = result + "," + jp("stderr", js(exec_result.stderr))
     result = result + RB()
     result
 
@@ -73,15 +106,19 @@ fn handle_serial_open(a: text) -> text:
 
     if device == "":
         return "Missing required argument: device"
+    if not serial_device_valid(device):
+        return "Invalid device path"
+    if not serial_baud_valid(baud):
+        return "Invalid baud rate"
 
     val port = serial_open(device, baud)
     if not port.is_valid:
-        return "Failed to open serial port: " + device + " at " + str(baud) + " baud"
+        return "Failed to open serial port: " + device + " at " + baud.to_string() + " baud"
 
     var result = LB()
-    result = result + jp("handle", str(port.handle))
-    result = result + "," + jp("device", js(escape_json(port.device)))
-    result = result + "," + jp("baud", str(port.baud))
+    result = result + jp("handle", port.handle.to_string())
+    result = result + "," + jp("device", js(port.device))
+    result = result + "," + jp("baud", port.baud.to_string())
     result = result + "," + jp("is_valid", "true")
     result = result + RB()
     result
@@ -90,16 +127,18 @@ fn handle_serial_write(a: text) -> text:
     val handle = get_arg_int(a, "handle", 0)
     val data   = get_arg(a, "data")
 
-    if handle == 0:
+    if handle <= 0:
         return "Missing or invalid argument: handle"
     if data == "":
         return "Missing required argument: data"
+    if data.byte_len() > SERIAL_MAX_WRITE_BYTES:
+        return "Invalid data: exceeds " + SERIAL_MAX_WRITE_BYTES.to_string() + " byte limit"
 
     val port = serial_open_from_handle(handle)
     val bytes_written = serial_write(port, data)
 
     var result = LB()
-    result = result + jp("bytes_written", str(bytes_written))
+    result = result + jp("bytes_written", bytes_written.to_string())
     result = result + RB()
     result
 
@@ -107,15 +146,18 @@ fn handle_serial_read(a: text) -> text:
     val handle    = get_arg_int(a, "handle", 0)
     val max_bytes = get_arg_int(a, "max_bytes", 1024)
 
-    if handle == 0:
+    if handle <= 0:
         return "Missing or invalid argument: handle"
+    val bounded = match serial_validate_read_bytes(max_bytes):
+        Ok(value): value
+        Err(reason): return reason
 
     val port = serial_open_from_handle(handle)
-    val data = serial_read(port, max_bytes)
+    val data = serial_read(port, bounded)
 
     var result = LB()
-    result = result + jp("data", js(escape_json(data)))
-    result = result + "," + jp("bytes_read", str(data.len()))
+    result = result + jp("data", js(data))
+    result = result + "," + jp("bytes_read", data.byte_len().to_string())
     result = result + RB()
     result
 

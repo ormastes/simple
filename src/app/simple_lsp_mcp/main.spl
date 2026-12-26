@@ -13,10 +13,11 @@
 # native_handler_owner_binding_spec E1034; absolute keeps the lazy shape)
 use .json_helpers.{Q, LB, RB, SB_L, SB_R, jp, js, jo1, jo2, extract_field, jsonrpc_result, jsonrpc_error, lsp_query_path, query_visibility_path, saml_cli_path, read_stdin_message, write_stdout_message, lsp_framing_error, lsp_transport_write_failed, lsp_reset_transport_state, lsp_transport_promote}
 use .protocol.{make_init_response, make_tools_list, lsp_protocol_promote}
-use app.protocol.mcp_request_envelope.{mcp_parse_request_envelope_v1}
+use app.protocol.mcp_request_envelope.{McpRequestEnvelopeV1, mcp_parse_request_envelope_v1}
 use std.common.json.tokenizer.{json_tokenizer_table}
 use std.cli.log_modes.{parse_log_options, log_options_help, render_progress}
 use app.io.minimal_runtime_ops.{env_get, get_args, report_error, file_exists, file_read_text}
+use app.io.minimal_runtime_ops.{file_size, file_is_regular_no_follow}
 use std.nogc_sync_mut.sffi.transient.{transient_scope_begin, transient_scope_pause, transient_scope_end, transient_promote}
 
 val SERVER_NAME = "simple-lsp-mcp"
@@ -94,6 +95,10 @@ fn _lsp_colon_byte_offset(line: text) -> i64:
 fn _lsp_read_manifest_generation(path: text) -> Result<text, text>:
     if not file_exists(path):
         return Err("pack_manifest.sdn missing at " + path)
+    if not file_is_regular_no_follow(path):
+        return Err("pack_manifest.sdn must be a regular non-symlink file at " + path)
+    if file_size(path) > _LSP_MAX_PACK_MANIFEST_BYTES:
+        return Err("pack_manifest.sdn exceeds size limit at " + path)
     val content = file_read_text(path)
     if content.trim() == "":
         return Err("pack_manifest.sdn unreadable or empty at " + path)
@@ -313,6 +318,9 @@ fn dispatch_logging_set_level(id: text, msg: text) -> text:
 
 pub fn lsp_handle_message(msg: text) -> text:
     val envelope = mcp_parse_request_envelope_v1(msg)
+    lsp_handle_message_with_envelope(msg, envelope)
+
+fn lsp_handle_message_with_envelope(msg: text, envelope: McpRequestEnvelopeV1) -> text:
     if not envelope.valid:
         val reason = if envelope.error_code == -32700: "Parse error" else: "Invalid Request"
         return jsonrpc_error(envelope.request_id_raw, envelope.error_code, reason)
@@ -392,7 +400,7 @@ fn _lsp_serve_one_iteration(request_scope_enabled: bool) -> bool:
         return false
     val envelope = mcp_parse_request_envelope_v1(msg)
     val promote_view = envelope.valid and envelope.has_id and envelope.method == "tools/call"
-    val response = lsp_handle_message(msg)
+    val response = lsp_handle_message_with_envelope(msg, envelope)
     if response.byte_len() > 0:
         write_stdout_message(response)
         if lsp_transport_write_failed():
