@@ -2,9 +2,9 @@
 
 This document captures the complete remaining work on `ormastes/simple` `release/1.0.0` (external CI, queued PRs, bug/TODO backlog, SimpleOS ports, and pending owner decisions) so work can resume cleanly on a **different host** (Windows, Linux, or macOS).
 
-Anchor commits at handover write time:
-- `ormastes/simple` `origin/release/1.0.0`: `9dbd2253e387e5605e67b072bae69abd00f761f1` (PR #21191 merged)
-- `ormastes/simple-os` `origin/main` (read-only port source): `5aaacf44` (PR #342 merged)
+Anchor commits at handover sync time:
+- `ormastes/simple` `origin/release/1.0.0`: `24d99a56015ef8e257100ff1a453fd999638c2ea` (PR #21230 merged)
+- `ormastes/simple-os` `origin/main` (read-only port source): `55d93876d1cfaa64823483b24fb0fd0b02fb5a20` (PR #343 merged)
 
 ---
 
@@ -93,17 +93,20 @@ gh pr list -R ormastes/simple --base release/1.0.0 --state open --json number,ti
 
 | Item | Branch / PR | Scope & Notes |
 | --- | --- | --- |
-| **CI unblock (2 lines)** | `work/fix-stale-private-import-baseline` (landing) | Removes 2 stale lines on `release/1.0.0` in `scripts/check/private_import_baseline.txt` (`src/lib/nogc_sync_mut/sffi/fs.spl\|fd_close` from PR `#21178`, `src/os/kernel/ipc/process_queue.spl\|process_queue_close` from `64ccce54db04e`). Unblocks `push-private-import-baseline` for ALL PRs. |
-| **Bugfix B1** | PR `#21173` (`work/bugfix-b1-app-scv-spec-vp`) | Fixes `agent_dashboard_poll_calls_missing_update_from_event_2026-12-24` + cuts 4,630-shard bug DB readonly load from 9.24 GB to 1.70 GB (`workaround_annotation_spec_needs_more_than_4gb_2026-12-25`). |
-| **Bugfix B3** | PR `#21182` (`work/bugfix-b3-hir-surface-typecheck-vp`) | 3 P1/P2 HIR/typecheck/MIR bugs (`untyped_parameter_beside_default_not_tagged_from_surface_2026-12-24`, `u64_list_plus_list_of_other_type_accepted_2026-12-24`, `typed_fn_pointer_call_passes_raw_word_to_untyped_parameter_2026-12-24`). Hit only the 2-line stale `push-private-import-baseline` failure — rebase after CI-unblock PR merges. |
-| **Bugfix B4** | `work/bugfix-b4-dash-e2d-exists-vp` (opening PR) | Fixes `engine2d_damaged_redraw_draws_translucent_image_twice_2026-12-24` + `exists_check_on_plain_number_is_false_for_three_2026-12-25` -> `verification_pending`. (`dashboard_cli_refuses_fourteen_documented_subcommands_2026-12-24` left `open` pending owner decision.) |
-| **SimpleOS `#270`** | PR `#21188` (`work/simpleos-port-270-release`, rebased `6ba4e32e031eb`) | Remaining 4 files from `#270` (`x86_64/boot/baremetal_stubs.c`, `spawn_binary_kernel_abi_spec.spl`, `program_bounds_spec.spl`, `program_bounds.c`). Redundant `arm64/boot/baremetal_stubs.c` hunk dropped because `38c4d7a3fff64` already landed it. |
-| **SimpleOS `#340`** | PR `#21189` (`work/simpleos-port-340-release`) | Swap acts for kernel page table only. |
-| **SimpleOS `#341`** | PR `#21193` (`work/simpleos-port-341-release`) | Update capability and task records in place (10 files, 137/137 specs). |
-| **Queued: SimpleOS `#265`** | Not yet started | Upstream commit `35ec7cc4` (9 files overlapping `#270`). Port right after PR `#21188` merges. |
-| **Queued: Bug DB full load** | Not yet started | `bug_database_full_load_needs_over_6_gb_2026-12-25` (P2). Reuse B1's sidecar-index helper in `load_bug_database_checked` right after PR `#21173` merges; verify `< 6 GB`, move `open` -> `verification_pending`, reseal. |
+| **CI unblock (2 lines)** | **MERGED** PR `#21202` | Removes 2 stale lines on `release/1.0.0` in `scripts/check/private_import_baseline.txt`. |
+| **Bugfix B1** | **MERGED** PR `#21173` | Fixes `agent_dashboard_poll_calls_missing_update_from_event_2026-12-24` + cuts 4,630-shard bug DB readonly load from 9.24 GB to 1.70 GB (`workaround_annotation_spec_needs_more_than_4gb_2026-12-25`). |
+| **Bugfix B3** | **MERGED** PR `#21182` | 3 P1/P2 HIR/typecheck/MIR bugs (`untyped_parameter_beside_default_not_tagged_from_surface_2026-12-24`, `u64_list_plus_list_of_other_type_accepted_2026-12-24`, `typed_fn_pointer_call_passes_raw_word_to_untyped_parameter_2026-12-24`). |
+| **Bugfix B4** | **MERGED** + follow-up PR `#21226` | `engine2d_damaged_redraw_draws_translucent_image_twice_2026-12-24` (`draw_ir_adv_spec.spl` 72/72) + `exists_check_on_plain_number_is_false_for_three_2026-12-25` (`verification_pending`). Follow-up PR `#21226` added `not expr.implicit_option_binding` guard in MIR (`exists_on_plain_scalar_prevention_spec.spl` 4/4) and folded non-optional primitive scalars in Rust seed `lower_condition`/`lower_exists_check` (`cargo check` exit 0). (`dashboard_cli_refuses_fourteen_documented_subcommands_2026-12-24` left `open` pending owner decision.) |
+| **SimpleOS `#270`** | **MERGED** PR `#21188` | Remaining 4 files from `#270` (`x86_64/boot/baremetal_stubs.c`, `spawn_binary_kernel_abi_spec.spl`, `program_bounds_spec.spl`, `program_bounds.c`). |
+| **SimpleOS `#340`** | **MERGED** PR `#21189` | Swap acts for kernel page table only. |
+| **SimpleOS `#341`** | **MERGED** PR `#21193` | Update capability and task records in place (10 files, 137/137 specs). |
+| **Wave 1 core bootstrap** | **MERGED** PR `#21180` | Wave 1 core parallel bootstrap fixes (L2-L6). Follow-up PR `#21228` (`work/rel100-boot-w1-hotfix-20261226`) open from separate session. |
+| **Bug DB full load** | **MERGED** PR `#21224` (`f672f653506`) | Fixes `bug_database_full_load_needs_over_6_gb_2026-12-25` (`open` -> `verification_pending`) via copy-on-first-write `_snapshot_bug_baseline` + per-id `_bug_shard_db_for_id` (4,630-shard `load_bug_database_checked`: `LOADED_OK` in `16.3s`, `2,296.3 MB` peak RSS on Windows seed `6dcf65e28bf3`), plus repairs live 6-col `bug_closure` header in `simpleos_ended_jobs_and_orphans_leave_things_behind_2026-12-25.sdn` (from `#21210`). Also `#21216` (`BugDatabase.all_bugs()` O(N)) landed/closed. |
+| **SimpleOS `#265`** | **MERGED** PR `#21230` (`24d99a56015`) | Reconciled all 29 files of `35ec7cc4`: all kernel code, arm64 `baremetal_stubs.c`, and `vmm_shared_mmap_spec.spl` refused-range test already present/superseded (`vmm_shared_mmap_spec` 46/46, `execve_spec` 8/8); ported remaining 2 doc/evidence files. Skipped `arm64_open_truncate_spec.spl` (missing `scripts/check/check-arm64-kernel-pages.shs`). |
+| **P0 Ownership Flow** | **MERGED** PR `#21209` | Recorded 2026-12-26 receipts and marked `ownership_flow_transfer_refinement_verification_2026-11-07` `blocked` on Lean 4.30. |
 
-Other open PRs on `release/1.0.0` at handover time (`#21180`, `#21190`, `#21199`, `#21200`) belong to separate sessions.
+Also merged from concurrent sessions: `#21190`, `#21192`, `#21194`–`#21201`, `#21203` (this doc), `#21204`, `#21205`, `#21208`, `#21210`, `#21211`, `#21221`, `#21223`.
+Only open PR on `release/1.0.0` at sync time: `#21228` (`work/rel100-boot-w1-hotfix-20261226`, separate session).
 
 ---
 
@@ -148,7 +151,7 @@ User pre-approved: **ship `sdk-1.0.0-rc.2` without `smf-run`, no extra approval 
   gh run view 51900718570 -R ormastes/simple --json status,conclusion,updatedAt,jobs
   ```
 - Phase 3-4 climb with `publish=true` or patching protected `scripts/bootstrap/phase-ladder-resume.shs` requires owner approval (Section 6).
-- Once a rebuilt Stage 4 compiler artifact is produced, use it to re-run and close the `622` `verification_pending` bug shards (including `stage2_run_whole_compiler_closure_hir_rss_over_10g_2026-12-13` and all Windows/MIR/HIR/SimpleOS fixes).
+- Once a rebuilt Stage 4 compiler artifact is produced, use it to re-run and close the `592` `verification_pending` bug shards (including `stage2_run_whole_compiler_closure_hir_rss_over_10g_2026-12-13` and all Windows/MIR/HIR/SimpleOS fixes).
 
 ### 4.3 Safe CI Queue-Drain Script (Cancel Only Zombies & Superseded Pushes)
 If GitHub Actions accumulates stale queued runs, cancel ONLY zombie `pull_request` runs (closed/merged PR heads) and superseded `release/1.0.0` `push` runs (`rid > 50000000000`), strictly preserving open PR heads, `51886239397`, `51900718570`, all `workflow_dispatch` runs, and the latest `release/1.0.0` HEAD:
@@ -185,25 +188,23 @@ PY
 ## 5. Non-CI Remaining Work (Complete Inventory)
 
 ### 5.1 SimpleOS Forward-Port Queue (`ormastes/simple-os` -> `ormastes/simple`)
-- Check for any PRs newer than `#342` (`5aaacf44`):
+- Check for any PRs newer than `#343` (`55d93876`):
   ```sh
   git -C /path/to/simple-os fetch origin main
-  git -C /path/to/simple-os log --oneline 5aaacf44..origin/main
+  git -C /path/to/simple-os log --oneline 55d93876..origin/main
   ```
-- Ready to port (if not yet merged from Section 3): **`#265`** (`35ec7cc4`).
-- Already ported: `#276`, `#282` (`a32fe9747fe17`, `d5646b408c703`).
-- Deferred (blocked on deferred commit `564aed44`): `#227`, `#251`, **`#342`** (`5aaacf44`).
+- Already ported / reconciled: `#265` (PR `#21230`), `#270` (PR `#21188`), `#276`, `#282`, `#340` (PR `#21189`), `#341` (PR `#21193`).
+- Deferred (blocked on deferred commit `564aed44`): `#227`, `#251`, **`#342`** (`5aaacf44`), **`#343`** (`55d93876` — `compositor/engine2d_wm_frame_executor.spl` requires `564aed44`, `f0822151`, and `183fdecf`).
 
 ### 5.2 Bug & TODO Database (`doc/08_tracking/bug/db/*.sdn`, `4,630` shards)
-Live counts at `9dbd2253e387e`:
-- `closed`: **3,142**
-- `open`: **763** (`P0`: **2**, `P1`: **238**, `P2`: **329**, `P3`: **193**, `P4`: **1**)
-- `verification_pending`: **622**
-- `fixed`: **63**, `blocked`: **22**, `in_progress`: **12**, other states: **6**
+Live counts at `24d99a56015` (before this docs PR):
+- `closed`: **3,186**
+- `open`: **746** (`P0`: **1**, `P1`: **229**, `P2`: **322**, `P3`: **193**, `P4`: **1**)
+- `verification_pending`: **592**
+- `fixed`: **63**, `blocked`: **25**, `in_progress`: **12**, other states: **6**
 
-#### Remaining P0 Bugs (2)
-1. `ownership_flow_transfer_refinement_verification_2026-11-07` — Ownership-flow model-to-Simple refinement verification remains open.
-2. `seed_llvm_imported_return_type_lost_2026-12-25` — Seed LLVM drops the result type of an imported function (`f64`, `f32`, `u64`).
+#### Remaining Open P0 Bug (1)
+1. `seed_llvm_imported_return_type_lost_2026-12-25` — Seed LLVM drops the result type of an imported function (`f64`, `f32`, `u64`). (`ownership_flow_transfer_refinement_verification_2026-11-07` moved to `blocked` on Lean 4.30 in PR `#21209`.)
 
 #### Notable Blocked / External-Owner Bugs (Do NOT force-fix on `ormastes/simple`)
 - `windows_p4_scv_admission_compiler_import_rss_2026_11_30` (P2) — honest receipt landed in `#21119`; `REQ-SCV-ADMITTED-MEMO-006` intentionally preserves scoped reclamation; closure-RSS half duplicates `stage2_run_whole_compiler_closure_hir_rss_over_10g_2026-12-13` (already `verification_pending`).
@@ -269,8 +270,8 @@ PY
 ## 7. Recommended First-Hour Checklist on the New Host
 
 1. Clone repos, configure `gh` auth, unset `GITHUB_TOKEN`/`GH_TOKEN`, set `MUST_CHECK_PUSH_BUDGET_S=3600`, deploy native `simple` via `sh scripts/release/deploy-gh-rc-local.shs`.
-2. Check Section 3 open PRs — merge any green ones, rebase `#21182` (or any PR that hit `push-private-import-baseline`) if needed, and finish `#265` + `bug_database_full_load_needs_over_6_gb_2026-12-25` if still unmerged.
+2. Check Section 3 / open PRs (`#21228` from separate session).
 3. Check `platform-wide-tools-rc.yml` run `51886239397` -> execute Section 4.1 to ship `sdk-1.0.0-rc.2`.
 4. Check `phase-ladder.yml` run `51900718570` -> follow up on Phase 3-4 / owner decisions.
-5. Check `ormastes/simple-os` `main` past `5aaacf44` for `#343+`.
-6. Triage the **2 P0** open bugs (`ownership_flow_transfer_refinement_verification_2026-11-07`, `seed_llvm_imported_return_type_lost_2026-12-25`), then batch high-priority `P1` compiler/runtime fixes and Stage-4 `verification_pending` closures.
+5. Check `ormastes/simple-os` `main` past `55d93876` for `#344+`.
+6. Triage the **1 remaining open P0** bug (`seed_llvm_imported_return_type_lost_2026-12-25`), then batch high-priority `P1` compiler/SDK fixes from `essential_compiler_sdk_bug_todo_closure_carbon_plan_2026-12-26.md` and Stage-4 `verification_pending` closures (`592` shards).
