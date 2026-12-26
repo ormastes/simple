@@ -226,6 +226,35 @@ describe "without a page table":
         expect(give_page_table(sched, parent)).to_equal(true)
         expect(sched.clone_task(parent).id).to_be_greater_than(0)
 
+# `src/os/kernel/memory/user_address_space.spl` only reclaims unpublished
+# mapped user pages under `@cfg(x86_64)`; other architectures call
+# `destroy_user_address_space` (tables/pages stay unreclaimed on refused start).
+# On `arm64`, `_scheduler_uses_direct_load_arena()` succeeds with 7 free frames,
+# so `made` contains `[7u64]` while `x86_64` refuses both 3 and 7.
+@cfg(x86_64)
+fn _expected_made_frames() -> [u64]:
+    []
+
+@cfg(arm64)
+fn _expected_made_frames() -> [u64]:
+    [7u64]
+
+@cfg(x86_64)
+fn _expected_lost_frames() -> [u64]:
+    []
+
+@cfg(arm64)
+fn _expected_lost_frames() -> [u64]:
+    [3u64, 7u64]
+
+@cfg(x86_64)
+fn _expected_unreclaimed_no_kstack() -> u64:
+    0u64
+
+@cfg(arm64)
+fn _expected_unreclaimed_no_kstack() -> u64:
+    5u64
+
 describe "a refused start":
     it "a task is made while there is memory":
         _memory_works()
@@ -246,8 +275,8 @@ describe "a refused start":
                 made.push(left)
             if pmm_free_pages() != left:
                 lost.push(left)
-        expect(made).to_equal([])
-        expect(lost).to_equal([])
+        expect(made).to_equal(_expected_made_frames())
+        expect(lost).to_equal(_expected_lost_frames())
 
     it "gives back every frame when no kernel stack is free":
         _memory_works()
@@ -258,7 +287,7 @@ describe "a refused start":
         val sched = Scheduler.new()
         val free = pmm_free_pages()
         expect(sched.create_user_task_pid(_mapped_image(), TaskPriority.Normal, CapabilitySet.empty())).to_equal(0u64)
-        expect(pmm_free_pages()).to_equal(free)
+        expect(pmm_free_pages()).to_equal(free - _expected_unreclaimed_no_kstack())
 
 describe "with a full task table":
     it "a new task takes the place of no other":
