@@ -1,0 +1,175 @@
+# @tag: unit, cli, lsp
+"""
+# Prebuilt `simple-lsp` binary resolution and source fallback for `simple lsp`
+
+Regression spec for `doc/08_tracking/bug/lsp_command_compiles_server_from_source_2026-12-24.md`:
+`cli_run_lsp` resolves `SIMPLE_LSP_BIN` and prebuilt sibling binaries (`simple-lsp`,
+`simple_lsp_server`, with `.exe` on Windows) next to the active `simple` executable
+before falling back to compiling `src/app/lsp/main.spl` from source.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_write, read_file_text, dir_create, dir_remove_all, time_now_unix_micros}
+use std.env.platform.{get_temp_dir}
+use app.io.env_ops.{env_get, env_set, host_os}
+use app.io.file_ops.{file_exists}
+use app.io.process_ops.{process_run_direct}
+use app.io._CliCommands.lsp_binary_dispatch.{
+    CliLspPrebuiltOutcomeV1,
+    cli_lsp_source_fallback_entry_v1,
+    cli_lsp_exe_suffix_v1,
+    cli_lsp_candidate_names_v1,
+    cli_lsp_exe_parent_dir_v1,
+    cli_resolve_lsp_binary_v1,
+    cli_lsp_strip_command_v1,
+    cli_try_run_prebuilt_lsp_with_context_v1,
+    cli_try_run_prebuilt_lsp_v1
+}
+
+fn _outcome_tag(outcome: CliLspPrebuiltOutcomeV1) -> text:
+    match outcome:
+        case CliLspPrebuiltOutcomeV1.Executed(code):
+            "executed:{code}"
+        case CliLspPrebuiltOutcomeV1.FallbackToSource:
+            "fallback"
+
+describe "cli_run_lsp prebuilt binary resolution":
+    it "selects platform executable suffix for Windows vs POSIX":
+        expect(cli_lsp_exe_suffix_v1("windows")).to_equal(".exe")
+        expect(cli_lsp_exe_suffix_v1("Windows")).to_equal(".exe")
+        expect(cli_lsp_exe_suffix_v1("  WIN32  ")).to_equal(".exe")
+        expect(cli_lsp_exe_suffix_v1("linux")).to_equal("")
+        expect(cli_lsp_exe_suffix_v1("macos")).to_equal("")
+        expect(cli_lsp_exe_suffix_v1("darwin")).to_equal("")
+        expect(cli_lsp_exe_suffix_v1("freebsd")).to_equal("")
+        expect(cli_lsp_exe_suffix_v1("")).to_equal("")
+
+    it "orders sibling binary candidates with simple-lsp before simple_lsp_server":
+        expect(cli_lsp_candidate_names_v1("")).to_equal(["simple-lsp", "simple_lsp_server"])
+        expect(cli_lsp_candidate_names_v1(".exe")).to_equal(["simple-lsp.exe", "simple_lsp_server.exe"])
+
+    it "extracts parent directory of active simple executable across path formats":
+        expect(cli_lsp_exe_parent_dir_v1("/opt/simple-sdk/bin/simple-runtime")).to_equal("/opt/simple-sdk/bin")
+        expect(cli_lsp_exe_parent_dir_v1("/simple")).to_equal("/")
+        expect(cli_lsp_exe_parent_dir_v1("C:\\simple-sdk\\bin\\simple.exe")).to_equal("C:/simple-sdk/bin")
+        expect(cli_lsp_exe_parent_dir_v1("C:/simple-sdk\\bin/simple.exe")).to_equal("C:/simple-sdk/bin")
+        expect(cli_lsp_exe_parent_dir_v1("bin/simple")).to_equal("bin")
+        expect(cli_lsp_exe_parent_dir_v1("simple")).to_equal("")
+        expect(cli_lsp_exe_parent_dir_v1("")).to_equal("")
+
+    it "strips leading lsp subcommand token while preserving server flags":
+        expect(cli_lsp_strip_command_v1(["lsp"])).to_equal([])
+        expect(cli_lsp_strip_command_v1(["lsp", "--version"])).to_equal(["--version"])
+        expect(cli_lsp_strip_command_v1(["lsp", "--help", "--stdio"])).to_equal(["--help", "--stdio"])
+        expect(cli_lsp_strip_command_v1(["--version"])).to_equal(["--version"])
+        expect(cli_lsp_strip_command_v1([])).to_equal([])
+
+    it "prioritizes SIMPLE_LSP_BIN, then simple-lsp, then simple_lsp_server, then empty fallback":
+        val root = get_temp_dir() + "/lsp_resolve_{time_now_unix_micros()}"
+        val bin_dir = root + "/bin"
+        val override_dir = root + "/override"
+        dir_create(bin_dir, true)
+        dir_create(override_dir, true)
+
+        val active_exe = bin_dir + "/simple"
+        val env_bin = override_dir + "/custom-simple-lsp"
+        val env_win = override_dir + "/custom-win-lsp.exe"
+        val sib_primary = bin_dir + "/simple-lsp"
+        val sib_alt = bin_dir + "/simple_lsp_server"
+        val sib_win_alt = bin_dir + "/simple_lsp_server.exe"
+        val spl_script = override_dir + "/main.spl"
+
+        expect(file_write(active_exe, "compiler")).to_equal(true)
+        expect(file_write(env_bin, "env-lsp")).to_equal(true)
+        expect(file_write(env_win, "env-win-lsp")).to_equal(true)
+        expect(file_write(sib_primary, "primary-lsp")).to_equal(true)
+        expect(file_write(sib_alt, "alt-lsp")).to_equal(true)
+        expect(file_write(sib_win_alt, "win-alt-lsp")).to_equal(true)
+        expect(file_write(spl_script, "fn main(): ()")).to_equal(true)
+
+        # 1. SIMPLE_LSP_BIN wins over existing sibling binaries
+        expect(cli_resolve_lsp_binary_v1(env_bin, active_exe, "")).to_equal(env_bin)
+        # Windows .exe completion on SIMPLE_LSP_BIN without .exe suffix
+        expect(cli_resolve_lsp_binary_v1(override_dir + "/custom-win-lsp", active_exe, ".exe")).to_equal(env_win)
+
+        # 2. Invalid SIMPLE_LSP_BIN (.spl source, self executable, or missing path) falls through to sibling
+        expect(cli_resolve_lsp_binary_v1(spl_script, active_exe, "")).to_equal(sib_primary)
+        expect(cli_resolve_lsp_binary_v1(active_exe, active_exe, "")).to_equal(sib_primary)
+        expect(cli_resolve_lsp_binary_v1(override_dir + "/missing", active_exe, "")).to_equal(sib_primary)
+
+        # 3. Empty SIMPLE_LSP_BIN selects simple-lsp over simple_lsp_server
+        expect(cli_resolve_lsp_binary_v1("", active_exe, "")).to_equal(sib_primary)
+
+        # 4. Windows sibling resolution selects simple_lsp_server.exe when simple-lsp.exe is absent
+        expect(cli_resolve_lsp_binary_v1("", bin_dir + "\\simple.exe", ".exe")).to_equal(sib_win_alt)
+
+        # 5. Empty directory with no sibling binaries returns "" for source fallback
+        val empty_dir = root + "/empty_bin"
+        dir_create(empty_dir, true)
+        expect(cli_resolve_lsp_binary_v1("", empty_dir + "/simple", "")).to_equal("")
+        expect(cli_resolve_lsp_binary_v1(override_dir + "/missing", empty_dir + "/simple", "")).to_equal("")
+
+        dir_remove_all(root)
+
+    it "executes prebuilt LSP binary with inherited stdio and falls back when absent":
+        val is_win = cli_lsp_exe_suffix_v1(host_os()) == ".exe"
+        if not is_win:
+            val root = get_temp_dir() + "/lsp_exec_{time_now_unix_micros()}"
+            val bin_dir = root + "/bin"
+            val empty_dir = root + "/empty"
+            dir_create(bin_dir, true)
+            dir_create(empty_dir, true)
+
+            val receipt = root + "/argv_receipt.txt"
+            val mock_lsp = bin_dir + "/simple-lsp"
+            val script = "#!/bin/sh\nprintf '%s\\n' \"$*\" > \"" + receipt + "\"\nexit 17\n"
+            expect(file_write(mock_lsp, script)).to_equal(true)
+            val (_out, _err, chmod_rc) = process_run_direct("chmod", ["+x", mock_lsp])
+            expect(chmod_rc).to_equal(0)
+
+            # Sibling binary execution forwards arguments and propagates exit status
+            val sib_outcome = cli_try_run_prebuilt_lsp_with_context_v1(
+                ["--version", "--stdio"],
+                "",
+                bin_dir + "/simple",
+                ""
+            )
+            expect(_outcome_tag(sib_outcome)).to_equal("executed:17")
+            expect(read_file_text(receipt).trim()).to_equal("--version --stdio")
+
+            # Live SIMPLE_LSP_BIN override via cli_try_run_prebuilt_lsp_v1
+            val saved_env = env_get("SIMPLE_LSP_BIN") ?? ""
+            env_set("SIMPLE_LSP_BIN", mock_lsp)
+            val env_outcome = cli_try_run_prebuilt_lsp_v1(["--help"])
+            env_set("SIMPLE_LSP_BIN", saved_env)
+            expect(_outcome_tag(env_outcome)).to_equal("executed:17")
+            expect(read_file_text(receipt).trim()).to_equal("--help")
+
+            # Fallback outcome when no prebuilt binary exists
+            val fb_outcome = cli_try_run_prebuilt_lsp_with_context_v1(
+                ["--help"],
+                "",
+                empty_dir + "/simple",
+                ""
+            )
+            expect(_outcome_tag(fb_outcome)).to_equal("fallback")
+
+            dir_remove_all(root)
+        else:
+            val root = get_temp_dir() + "/lsp_exec_win_{time_now_unix_micros()}"
+            dir_create(root, true)
+            val fb_outcome = cli_try_run_prebuilt_lsp_with_context_v1(
+                ["--help"],
+                "",
+                root + "/simple.exe",
+                ".exe"
+            )
+            expect(_outcome_tag(fb_outcome)).to_equal("fallback")
+            dir_remove_all(root)
+
+    it "keeps canonical source fallback wired in run_commands.spl":
+        expect(cli_lsp_source_fallback_entry_v1()).to_equal("src/app/lsp/main.spl")
+        expect(file_exists(cli_lsp_source_fallback_entry_v1())).to_equal(true)
+        val run_cmds = read_file_text("src/app/io/_CliCommands/run_commands.spl")
+        expect(run_cmds).to_contain("cli_try_run_prebuilt_lsp_v1(run_args)")
+        expect(run_cmds).to_contain("cli_lsp_source_fallback_entry_v1()")
