@@ -1394,6 +1394,9 @@ impl HirLowering:
                                 if val static_sym = self.symbols.lookup_static_method_raw(receiver_symbol.id, method):
                                     if val fn_sym_ty = self.symbols.get_symbol_type_raw(static_sym.id):
                                         return self.infer_generic_callable_return_from_args(fn_sym_ty, names, args, static_sym)
+                                if sym_rec.kind == SymbolKind.Enum:
+                                    if val variant_enum_ty = self.instantiated_generic_enum_variant_type(receiver_symbol, method, args, receiver.span):
+                                        return Some(variant_enum_ty)
                             receiver_type = sym_rec.type_
                 if receiver_type == None:
                     val bound_rec = self.binding_kind_type(receiver.kind, receiver.span)
@@ -1446,6 +1449,58 @@ impl HirLowering:
                 return self.plain_method_return_type(self.constructed_receiver_owner_raw(receiver.kind), method)
             case _: ()
         None
+
+    fn instantiated_generic_enum_variant_type(owner: SymbolId, variant_name: text, args: [HirCallArg], span: Span) -> HirType?:
+        """Infer the concrete Named type of a generic enum variant constructor
+        (`Hold.Full(3)` -> `Hold<i64>`) from its declared variant payload slots
+        and call arguments (generic_enum_match_on_untyped_constructor_result_refused_2026-12-24)."""
+        val key = "{owner.id}:{variant_name}"
+        if not self.declared_pattern_enum_slots.contains_key(key):
+            return None
+        val slots: HirDeclaredPatternEnumSlots = self.declared_pattern_enum_slots[key]
+        val names: [text] = slots.type_parameters
+        if names.len() == 0:
+            return None
+        var bindings: Dict<text, HirType> = {}
+        if slots.is_struct:
+            if args.len() != slots.field_types.len():
+                return None
+            var ai = 0
+            while ai < args.len():
+                val arg_t: HirCallArg = args[ai]
+                var field_idx = -1
+                if arg_t.has_name and arg_t.name != "":
+                    var fi = 0
+                    while fi < slots.field_names.len():
+                        if slots.field_names[fi] == arg_t.name:
+                            field_idx = fi
+                            break
+                        fi = fi + 1
+                else:
+                    field_idx = ai
+                if field_idx < 0 or field_idx >= slots.field_types.len():
+                    return None
+                val actual_arg_ty = self.hir_arg_inferred_type_for_static_call(arg_t.value)
+                bindings = self.hir_infer_type_param_bindings(slots.field_types[field_idx], actual_arg_ty, names, bindings)
+                ai = ai + 1
+        else:
+            if args.len() != slots.tuple_types.len():
+                return None
+            var ai = 0
+            while ai < args.len():
+                val arg_t: HirCallArg = args[ai]
+                val actual_arg_ty = self.hir_arg_inferred_type_for_static_call(arg_t.value)
+                bindings = self.hir_infer_type_param_bindings(slots.tuple_types[ai], actual_arg_ty, names, bindings)
+                ai = ai + 1
+        var actuals: [HirType] = []
+        for tp_name in names:
+            if not bindings.has(tp_name):
+                return None
+            val bound_ty = bindings[tp_name]
+            if not declared_pattern_slot_type_is_resolved(bound_ty):
+                return None
+            actuals = actuals.push(bound_ty)
+        Some(HirType(kind: HirTypeKind.Named(slots.declaring_owner, actuals), span: span))
 
     fn class_method_return_type_raw(raw_owner_symbol_id: i64, method: text) -> HirType?:
         # Same key order as owner_type_param_names_raw: module-qualified first.
@@ -2939,8 +2994,18 @@ impl HirLowering:
 
             case ExprKind.Lambda(params, body):
                 val lam_params_t: [LambdaParam] = params
-                val lambda_return_type = self.staged_lambda_integer_return_type
+                var lambda_return_type = self.staged_lambda_integer_return_type
                 self.staged_lambda_integer_return_type = None
+                var own_return_type: HirType? = None
+                if e.explicit_call_types.len() > 0:
+                    val lowered_own_ret = self.lower_type(e.explicit_call_types[0])
+                    val own_ret_known = match lowered_own_ret.kind:
+                        case HirTypeKind.Error | HirTypeKind.Infer(_, _): false
+                        case _: true
+                    if own_ret_known:
+                        own_return_type = Some(lowered_own_ret)
+                        if lambda_return_type.is_none():
+                            lambda_return_type = own_return_type
                 # The closure may escape its enclosing unsafe block, so an
                 # outer type_erasure grant cannot authorize its stored types.
                 val enclosing_any_unsafe_depth = self.written_any_unsafe_depth
@@ -3006,6 +3071,25 @@ impl HirLowering:
                 self.symbols.pop_scope()
                 self.written_any_unsafe_depth = enclosing_any_unsafe_depth
                 self.lambda_literal_count = self.lambda_literal_count + 1
+                if val declared_own_ret = own_return_type:
+                    var own_param_types: [HirType] = []
+                    var all_own_params_resolved = true
+                    for hp in hir_params:
+                        val hp_t: HirParam = hp
+                        val param_resolved = match hp_t.type_.kind:
+                            case HirTypeKind.Infer(_, _) | HirTypeKind.Error: false
+                            case _: true
+                        if not param_resolved:
+                            all_own_params_resolved = false
+                            break
+                        own_param_types = own_param_types.push(hp_t.type_)
+                    if all_own_params_resolved:
+                        return HirExpr(
+                            kind: HirExprKind.Lambda(hir_params, hir_body, []),
+                            has_type_: true,
+                            type_: HirType(kind: HirTypeKind.Function(own_param_types, declared_own_ret, []), span: e.span),
+                            span: e.span
+                        )
                 HirExprKind.Lambda(hir_params, hir_body, [])
 
             case ExprKind.Return(value):

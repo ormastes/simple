@@ -1,7 +1,8 @@
 # Integer literals in a float array returned by a lambda with its own return type are not floats
 
-**Status:** OPEN (P2)
+**Status:** FIXED (P2, 2026-12-26)
 **Found:** 2026-12-24, review 74 round 2 and the float array work (decision 26)
+**Fixed:** 2026-12-26, `rel100-lane-c25` — preserved explicit `-> ReturnType` on `EXPR_LAMBDA` in `parse_fn_lambda_after_kw_typed` (`primary_expr.spl`), bridged it through `convert_nodes.spl` (`Expr.explicit_call_types`), and consumed it in HIR lowering (`expression_core.spl`) so both tail-expression and block-return lambdas convert integer literals in `[f64]`/`[f32]` slots to float literals and carry their declared `Function` signature into MIR. Verified on HIR, HIR interpreter (`float_array_int_literal_lambda_own_return_repro_spec.spl`, 4/4 PASS), and LLVM native execution (`float_array_int_literal_lambda_own_return_native_spec.spl`, 1/1 PASS — all forms output `108` without out-of-bounds).
 
 ## What is wrong
 
