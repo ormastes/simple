@@ -1952,9 +1952,16 @@ impl MirLowering:
                             case HirTypeKind.Result(_, _): ()
                             case _:
                                 match operand.kind:
-                                    # `xs.first() ?? r`: the element, not a Result to open.
-                                    case HirExprKind.MethodCall(_, _, _, _): ()
-                                    case _: self.error_fatal("the default of `??` on a Result is the plain value, not another Result; use match", Some(right.span))
+                                    # `xs.first() ?? r` / `d.get(k) ?? r`: the element, not a Result to open.
+                                    case HirExprKind.MethodCall(recv, _, _, _):
+                                        if array_accessor_name_v1(operand) != "":
+                                            if val recv_ty = self.method_call_receiver_declared_type_v1(recv):
+                                                match recv_ty.kind:
+                                                    case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _):
+                                                        return None
+                                                    case _: ()
+                                    case _: ()
+                                self.error_fatal("the default of `??` on a Result is the plain value, not another Result; use match", Some(right.span))
                                 return None
                 case _: ()
         ok_type
@@ -10118,6 +10125,26 @@ impl MirLowering:
         if mir_target.kind == MirTypeKind.Bool and not operand_is_enum:
             if val truth = self.cast_truth_v1(operand_local):
                 return truth
+        # `x as text` on a non-string scalar (e.g. `ns.last() as text`): render
+        # it as text instead of emitting an inttoptr cast into Opaque("str").
+        # Bug: native_cast_of_optional_read_other_kinds_wrong_2026-12-24
+        if target.kind == HirTypeKind.Str and not operand_is_enum and not (self.local_is_str(operand_local) or self.local_hir_type_is_str(operand_local)):
+            val rendered_op = self.coerce_concat_operand(operand_local)
+            var did_render = false
+            match rendered_op.kind:
+                case MirOperandKind.Copy(rendered_local) | MirOperandKind.Move(rendered_local):
+                    did_render = rendered_local.id != operand_local.id
+                case _: ()
+            if did_render:
+                val render_cstr_op = MirOperand(kind: MirOperandKind.Const(
+                    MirConstValue.Str("rt_interp_cstr"),
+                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: mir_target, is_variadic: false)))
+                ), call_origin: MirCallOrigin.Runtime)
+                var b_text_cast = self.builder
+                val text_cast_res = b_text_cast.emit_call(render_cstr_op, [rendered_op], mir_target)
+                self.builder = b_text_cast
+                if val text_cast_local = text_cast_res:
+                    return text_cast_local
         var cast_builder = self.builder
         val result = cast_builder.emit_cast(mir_operand_copy(operand_local), mir_target)
         self.builder = cast_builder
@@ -13169,6 +13196,18 @@ impl MirLowering:
                                 case _: ()
                         case _: ()
                 var nc_inner_opt = self.option_inner_hir_type_for_local(left, left_local)
+                # `head(a) ?? d` where `head<T>(xs: [T]) -> T?` was called on `[i64?]`:
+                # `??` opens one level and yields the inner `i64?` handle (decision 38).
+                # Bug: native_generic_result_of_optional_element_coalesce_is_address_2026-12-24
+                var coalesce_nested_optional: HirType? = None
+                if not coalesce_keep_optional_handle and coalesce_optional_fallback == None and coalesce_annotation_admits_optional:
+                    if val nc_nested = nc_inner_opt:
+                        match nc_nested.kind:
+                            case HirTypeKind.Optional(_):
+                                coalesce_nested_optional = Some(nc_nested)
+                                result_type = MirType.i64()
+                                coalesce_missing_type = true
+                            case _: ()
                 val coalesce_of_any = self.option_payload_is_any_v1(nc_inner_opt)
                 if coalesce_of_any:
                     result_type = MirType.i64()
@@ -13410,6 +13449,9 @@ impl MirLowering:
                         self.builder = bt_left
                     elif coalesce_of_any:
                         self.mark_runtime_value_local(left_value.id)
+                    elif coalesce_nested_optional != None:
+                        # Outer Option already unwrapped above; keep the inner Option handle intact.
+                        ()
                     elif coalesce_erased_type_param != None:
                         # Erased `T? ?? other` inside a generic body: the Some payload
                         # is already a tagged RuntimeValue (`T` ABI), so keep it tagged
@@ -13419,7 +13461,12 @@ impl MirLowering:
                         # An object or function is stored as its address: decoded as an integer it lost three bits.
                         # Bug: native_dict_get_coalesce_of_present_class_crashes_2026-12-25
                         if not self.payload_is_stored_address_v1(nc_inner_opt):
-                            left_value = self.decode_runtime_value(left_local, result_type)
+                            # Text from an unmarked Option handle (e.g. `id(o) ?? "none"` for `o: text?`):
+                            # pass the unwrapped `left_value`, not the outer Option box.
+                            # Raw `TAG_HEAP` text from `d[k]` passes through `rt_unwrap_or_self` unchanged.
+                            # Bug: native_generic_optional_argument_untyped_2026-12-24
+                            val decode_src = if self.mir_type_is_str(result_type): left_value else: left_local
+                            left_value = self.decode_runtime_value(decode_src, result_type)
                     elif not self.current_fn_is_class_erased_container_method_v1() and self.local_is_erased_type_param_option_v1(left_local) and result_type.kind != MirTypeKind.Bool:
                         left_value = self.decode_runtime_value(left_value, result_type)
                     else:
@@ -13542,6 +13589,17 @@ impl MirLowering:
                         elif coalesce_of_any:
                             if coalesce_optional_fallback == None:
                                 right_value = self.box_runtime_value(right_local)
+                        elif val nested_opt = coalesce_nested_optional:
+                            if not self.option_value_locals.contains(right_value.id):
+                                var nested_scalar = false
+                                match nested_opt.kind:
+                                    case HirTypeKind.Optional(nested_inner):
+                                        nested_scalar = hir_type_is_plain_scalar(nested_inner)
+                                    case _: ()
+                                if nested_scalar:
+                                    right_value = self.emit_option_handle_with_disc(right_value, nested_opt, 0)
+                                else:
+                                    right_value = self.ensure_option_handle(right_value, nested_opt)
                         elif coalesce_erased_type_param != None:
                             right_value = self.box_runtime_value(right_local)
                         else:
@@ -13594,6 +13652,10 @@ impl MirLowering:
                         if coalesce_keep_optional_handle:
                             self.option_value_locals[result_local.id] = true
                             self.mark_runtime_value_local(result_local.id)
+                elif val nested_opt = coalesce_nested_optional:
+                    self.remember_local_hir_type(result_local.id, nested_opt, 0, 0)
+                    self.option_value_locals[result_local.id] = true
+                    self.mark_runtime_value_local(result_local.id)
                 elif right_terminated:
                     # Only the unwrapped value reaches the merge. Preserve its
                     # enum owner without consulting the terminating expression.
