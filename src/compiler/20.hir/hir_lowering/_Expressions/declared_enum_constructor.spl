@@ -1,7 +1,7 @@
 use compiler.common.diagnostics.span.{Span}
 use compiler.hir.hir_types.*
 use compiler.hir.hir_definitions.*
-use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.types.{HirLowering, hir_float_slot_literal_v1}
 use compiler.hir.hir_lowering._Expressions.expression_support.{_hir_expr_symbol_or_invalid}
 
 impl HirLowering:
@@ -55,8 +55,12 @@ impl HirLowering:
         if val declared_slots = self.declared_pattern_enum_slots.get("{owner}:{variant}"):
             val slot_types = if declared_slots.is_struct: declared_slots.field_types else: declared_slots.tuple_types
             if slot_types.len() == values.len():
+                var slotted_values: [HirExpr] = []
                 for at in 0..values.len():
-                    self.validate_contextual_integer_slot(values[at], slot_types[at])
+                    val slotted = hir_float_slot_literal_v1(values[at], slot_types[at], self)
+                    self.validate_contextual_integer_slot(slotted, slot_types[at])
+                    slotted_values.push(slotted)
+                values = slotted_values
         if variant == "Ok" or variant == "Err" or variant == "Some":
             for v in values:
                 if self.is_placeholder_callback(v):
@@ -84,3 +88,59 @@ impl HirLowering:
         val declared = HirType(kind: HirTypeKind.Named(SymbolId(id: owner), []), span: span)
         Some(HirExpr(kind: HirExprKind.EnumLit(declared, variant, None),
             has_type_: true, type_: declared, span: span))
+
+    me float_slot_enum_args_v1(receiver: HirExpr, variant: text, args: [HirCallArg]) -> [HirCallArg]:
+        """Convert integer values/literals into declared float payload slots
+        when an enum variant constructor falls through to MethodCall (e.g.
+        reordered named struct-variant arguments or generic enum owners)."""
+        if args.len() == 0:
+            return args
+        val owner = _hir_expr_symbol_or_invalid(receiver.kind)
+        if not owner.is_valid():
+            return args
+        val is_enum = if val decl = self.symbols.get_symbol_raw(owner.id):
+            match decl.kind:
+                case SymbolKind.Enum: true
+                case _: false
+        else:
+            false
+        if not is_enum:
+            return args
+        val key = "{owner.id}:{variant}"
+        if not self.declared_pattern_enum_slots.contains_key(key):
+            return args
+        val slots = self.declared_pattern_enum_slots[key]
+        var named_fields: [text] = []
+        for raw_arg in args:
+            val arg: HirCallArg = raw_arg
+            if arg.has_name and arg.name != "" and not named_fields.contains(arg.name):
+                named_fields.push(arg.name)
+        var slotted: [HirCallArg] = []
+        var positional = 0
+        for raw_arg in args:
+            val arg: HirCallArg = raw_arg
+            var matched_slot: HirType? = None
+            if arg.has_name and arg.name != "" and slots.is_struct:
+                var fi = 0
+                while fi < slots.field_names.len() and fi < slots.field_types.len():
+                    if slots.field_names[fi] == arg.name:
+                        matched_slot = Some(slots.field_types[fi])
+                        break
+                    fi = fi + 1
+            elif slots.is_struct:
+                while positional < slots.field_names.len() and named_fields.contains(slots.field_names[positional]):
+                    positional = positional + 1
+                if positional < slots.field_types.len():
+                    matched_slot = Some(slots.field_types[positional])
+                    positional = positional + 1
+            else:
+                if positional < slots.tuple_types.len():
+                    matched_slot = Some(slots.tuple_types[positional])
+                    positional = positional + 1
+            if val slot_ty = matched_slot:
+                val converted = hir_float_slot_literal_v1(arg.value, slot_ty, self)
+                self.validate_contextual_integer_slot(converted, slot_ty)
+                slotted.push(HirCallArg(has_name: arg.has_name, name: arg.name, value: converted, span: arg.span))
+            else:
+                slotted.push(arg)
+        slotted

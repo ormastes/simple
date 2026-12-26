@@ -12,7 +12,7 @@ use compiler.frontend.parser_types.*
 use compiler.frontend.parser_types_expr.*
 use compiler.common.diagnostics.span.{Span}
 use compiler.common.assurance.unsafe_capabilities.{UnsafeCapability, unsafe_capability_set_contains, unknown_unsafe_capability_names, valid_unsafe_capability_names_help}
-use compiler.hir.hir_lowering.types.{HirLowering, hir_float_slot_literal_v1, hir_float_element_literal_v1}
+use compiler.hir.hir_lowering.types.{HirLowering, hir_float_array_slot_v1, hir_float_slot_literal_v1, hir_float_element_literal_v1}
 use compiler.hir.hir_lowering._Expressions.expression_support.{hir_expr_kind_disc, is_tuple_positional_field, parse_tuple_field_index, primitive_cast_type_kind, _hir_expr_symbol_or_invalid}
 use compiler.hir.hir_lowering.type_equality.{hir_types_equal}
 use compiler.hir.hir_lowering._Expressions.unit_cast_target.{unit_cast_symbol_is_unit, unit_cast_symbol_is_unit_owned}
@@ -731,7 +731,16 @@ impl HirLowering:
             case _: return args
         if args.len() != at + 1:
             return args
-        val element = self.binding_receiver_element_type(recv.kind, span)
+        var element = self.binding_receiver_element_type(recv.kind, span)
+        val elem_unknown_initial = match element.kind:
+            case HirTypeKind.Error | HirTypeKind.Infer(_, _): true
+            case _: false
+        if elem_unknown_initial:
+            match self.written_value_type(recv).kind:
+                case HirTypeKind.Array(el, _) | HirTypeKind.Slice(el):
+                    if hir_float_array_slot_v1(el):
+                        element = el
+                case _: ()
         val slot = if method_name == "extend":
             HirType(kind: HirTypeKind.Array(element, None), span: span)
         else:
@@ -2012,6 +2021,7 @@ impl HirLowering:
                         ))
                     if val enum_constructor = self.declared_enum_constructor_expr(mc_enum_owner, method_name_t, hir_args, e.span):
                         return enum_constructor
+                    hir_args = self.float_slot_enum_args_v1(mc_lowered_receiver, method_name_t, hir_args)
                     # Module-qualified call written in method-call syntax
                     # (`provider.answer()` reached via `import provider` --
                     # the parser emits ExprKind.MethodCall for ANY
@@ -2994,6 +3004,7 @@ impl HirLowering:
                     ))
                 if val enum_constructor = self.declared_enum_constructor_expr(fallback_enum_owner, method_name_t, hir_args, e.span):
                     return enum_constructor
+                hir_args = self.float_slot_enum_args_v1(lowered_method_receiver, method_name_t, hir_args)
                 val fb_arity_sym_id = self.resolve_method_call_arity_symbol_id(fallback_resolution, lowered_method_receiver, method_name_t)
                 hir_args = self.check_call_arity_by_symbol_id(fb_arity_sym_id, hir_args, e.span, true)
                 self.check_builtin_method_placeholder_args(lowered_method_receiver, method_name_t, fb_arity_sym_id, hir_args, e.span)

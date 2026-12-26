@@ -1,5 +1,6 @@
 use compiler.hir.hir_types.*
 use compiler.hir.hir_definitions.*
+use compiler.hir.hir_operators.{hir_i64_to_f32_exact_f64_v1}
 use compiler.hir.hir_exists_places_v1.{exists_result_typed_v1}
 use compiler.hir.presence_tested_symbols_v1.{hir_is_join_v1}
 use compiler.hir.hir_reference_origins_v1.{HirReferenceOriginSinkV1}
@@ -916,6 +917,9 @@ class HirLowering:
     # What an unannotated local holds when its symbol has no type (`[1]`,
     # `P(x: 1)`): only the captured-write check reads it, codegen does not.
     written_value_types: Dict<i64, HirType> = {}
+    # Declared non-receiver parameter types for methods of generic impl blocks
+    # (kept HIR-only so MIR generic-template symbol types stay unchanged).
+    generic_impl_method_params_v1: Dict<i64, [HirType]> = {}
     # A directly annotated lambda consumes this before lowering its body.
     staged_lambda_integer_return_type: HirType? = None
     # The next binding opens the option of `a.pop()`, `a.first()` or `a.last()`
@@ -1220,7 +1224,8 @@ fn hirlowering_new_with_diagnostics(errors: [LoweringError], diagnostic_messages
         enum_payload_slot_rows: {},
         enum_declared_variants: {},
         imported_const_inferred_ids: [],
-        imported_const_inferred_types: []
+        imported_const_inferred_types: [],
+        generic_impl_method_params_v1: {}
     )
 
 fn hirlowering_new() -> HirLowering:
@@ -1405,9 +1410,10 @@ fn hir_int_valued_v1(item: HirExpr, owner: HirLowering) -> bool:
 
 pub fn hir_float_element_literal_v1(item: HirExpr, element: HirType, lowering: HirLowering? = None) -> HirExpr:
     match element.kind:
-        case HirTypeKind.Float(_):
+        case HirTypeKind.Float(bits):
             if val int_value = hir_contextual_integer_literal_value(item.kind):
-                return HirExpr(kind: HirExprKind.FloatLit(int_value.to_f64(), None), has_type_: true, type_: element, span: item.span)
+                val float_value: f64 = if bits == 32: hir_i64_to_f32_exact_f64_v1(int_value) else: int_value.to_f64()
+                return HirExpr(kind: HirExprKind.FloatLit(float_value, None), has_type_: true, type_: element, span: item.span)
             # An integer value (owner 2026-11-13: int -> float is allowed in
             # every slot): converted once, here, by a cast to the slot's type.
             if val owner = lowering:
