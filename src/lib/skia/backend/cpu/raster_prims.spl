@@ -437,13 +437,30 @@ fn _collect_edges(path: SkPath) -> [_Edge]:
 # Sub-scanlines per pixel row; each samples the path at y = row + (k + 0.5) / N.
 val _AA_SUBROWS: i64 = 4
 
+# Crossings and coverage are whole numbers, 1/65536 px, so that a fill does not
+# allocate per pixel or per row.
+val _AA_UNIT: i64 = 65536
+val _AA_FULL: i64 = 262144  # _AA_SUBROWS * _AA_UNIT: a pixel fully inside
+
+val _KEY_X: i64 = 16777216  # 2^24: supports up to 16.7M edges and width up to 8,388,607 px without i64 overflow
+
+# `v` held to 0..hi; not-a-number counts as 0.
+fn _held_f64(v: f64, hi: f64) -> f64:
+    if not (v > 0.0):
+        return 0.0
+    if v > hi: hi else: v
+
 fn fill_path_aa(bitmap: Bitmap, path: SkPath, color: SkColor4f):
     """Anti-aliased path fill. Each pixel row is sampled on _AA_SUBROWS
     sub-scanlines at fractional y; on each, the crossings are sorted, the
     winding (nonzero) or parity (even-odd) rule selects the inside spans,
-    and their exact horizontal overlap with every pixel column accumulates
+    and their horizontal overlap with every pixel column accumulates
     into a coverage row. Each touched pixel is blended ONCE with its
-    coverage clamped to 1."""
+    coverage clamped to 1.
+
+    An edge costs time only in the rows it crosses, and the crossings of one
+    line n * log(n) steps, so the time follows the size of the shape's outline
+    and of its area whatever order the edges come in."""
     if path.segments.len() == 0:
         return
     val edges = _collect_edges(path)
@@ -458,109 +475,200 @@ fn fill_path_aa(bitmap: Bitmap, path: SkPath, color: SkColor4f):
         if edges[ei].y_bot > y_hi:
             y_hi = edges[ei].y_bot
         ei = ei + 1
-    val row0 = _max_i64(_floor_i64(y_lo), 0)
-    val row1 = _min_i64(_ceil_i64(y_hi), bitmap.height)
-    val even_odd = path.fill_type == SkPathFillType.EvenOdd or path.fill_type == SkPathFillType.InverseEvenOdd
     val w = bitmap.width
-    val weight = 1.0 / (_AA_SUBROWS as f64)
-    val opaque = color.a >= 1.0
-    val sr = _clamp_u8(color.r * 255.0)
-    val sg = _clamp_u8(color.g * 255.0)
-    val sb = _clamp_u8(color.b * 255.0)
-    val sa = _clamp_u8(color.a * 255.0)
-    var cov: [f64] = []
+    if w <= 0 or bitmap.height <= 0 or w > 8388607 or edges.len() >= _KEY_X:
+        return
+    val w_px: f64 = w as f64
+    # Clamped before the conversion: a coordinate may exceed what i64 holds.
+    val row0 = _floor_i64(_held_f64(y_lo, bitmap.height as f64))
+    val row1 = _ceil_i64(_held_f64(y_hi, bitmap.height as f64))
+    val even_odd = path.fill_type == SkPathFillType.EvenOdd or path.fill_type == SkPathFillType.InverseEvenOdd
+    val cr: f64 = _held_f64(color.r, 1.0)
+    val cg: f64 = _held_f64(color.g, 1.0)
+    val cb: f64 = _held_f64(color.b, 1.0)
+    val ca: f64 = _held_f64(color.a, 1.0)
+    val opaque = ca >= 1.0
+    val sr = _clamp_u8(cr * 255.0)
+    val sg = _clamp_u8(cg * 255.0)
+    val sb = _clamp_u8(cb * 255.0)
+    val sa = _clamp_u8(ca * 255.0)
+    var cov: [i64] = []
     var ci: i64 = 0
     while ci <= w:
-        cov.push(0.0)
+        cov.push(0)
         ci = ci + 1
-    var py = row0
+    # Columns between the two ends of a span: +1 unit where they start, -1 where
+    # they stop, summed up along the row. So a wide span costs its ends only.
+    var inner: [i64] = []
+    for _column in cov:
+        inner.push(0)
+    # Work lists with room for every edge, made once per path. `active`: the
+    # edges on the current row, left to right as far as known. `keys`: the
+    # crossings of one line, x * _KEY_X + edge, so that one number is sorted.
+    var active: [i64] = []
+    var keys: [i64] = []
+    var merged: [i64] = []
+    # The edges that start in each row, as linked lists; -1 ends a list.
+    var next_edge: [i64] = []
+    var row_first: [i64] = []
+    var ri: i64 = row0
+    while ri < row1:
+        row_first.push(-1)
+        ri = ri + 1
+    var k: i64 = 0
+    while k < edges.len():
+        active.push(0)
+        keys.push(0)
+        merged.push(0)
+        next_edge.push(-1)
+        val first_row: i64 = _floor_i64(_held_f64(edges[k].y_top, bitmap.height as f64))
+        if first_row >= row0 and first_row < row1:
+            next_edge[k] = row_first[first_row - row0]
+            row_first[first_row - row0] = k
+        k = k + 1
+    var active_n: i64 = 0
+    var py: i64 = row0
     while py < row1:
-        val top = py as f64
-        var active: [i64] = []
-        var k = 0
-        while k < edges.len():
-            if edges[k].y_top < top + 1.0 and edges[k].y_bot > top:
-                active.push(k)
-            k = k + 1
-        if active.len() > 0:
-            var min_col: i64 = w
-            var max_col: i64 = -1
-            var sub = 0
-            while sub < _AA_SUBROWS:
-                val y = top + ((sub as f64) + 0.5) * weight
-                var xs: [f64] = []
-                var dirs: [i64] = []
-                for ai in active:
-                    val e = edges[ai]
-                    if e.y_top <= y and y < e.y_bot:
-                        val x = e.x_top + e.dx_per_y * (y - e.y_top)
-                        # insertion keeps the crossings sorted by x
-                        var pos = xs.len()
-                        xs.push(x)
-                        dirs.push(e.dir)
-                        while pos > 0:
-                            val prev_x: f64 = xs[pos - 1]
-                            if prev_x <= x:
-                                break
-                            xs[pos] = prev_x
-                            dirs[pos] = dirs[pos - 1]
-                            pos = pos - 1
-                        xs[pos] = x
-                        dirs[pos] = e.dir
-                var winding = 0 as i64
-                var xi = 0
-                while xi + 1 < xs.len():
-                    winding = winding + dirs[xi]
-                    val inside = if even_odd: (winding % 2) != 0 else: winding != 0
-                    if inside:
-                        # exact horizontal overlap of [xa, xb) with each column
-                        var xa: f64 = xs[xi]
-                        var xb: f64 = xs[xi + 1]
-                        if xa < 0.0:
-                            xa = 0.0
-                        if xb > (w as f64):
-                            xb = w as f64
-                        if xa < xb:
-                            val pa = _floor_i64(xa)
-                            val pb = _floor_i64(xb)
-                            if pa < min_col:
-                                min_col = pa
-                            val eff_pb = if pb >= w: w - 1 else: pb
-                            if eff_pb > max_col:
-                                max_col = eff_pb
-                            if pa == pb:
-                                val prev_pa: f64 = cov[pa]
-                                val next_pa: f64 = prev_pa + (xb - xa) * weight
-                                cov[pa] = next_pa
+        val top: f64 = py as f64
+        var kept: i64 = 0
+        var ai: i64 = 0
+        while ai < active_n:
+            if edges[active[ai]].y_bot > top:
+                active[kept] = active[ai]
+                kept = kept + 1
+            ai = ai + 1
+        active_n = kept
+        var starting: i64 = row_first[py - row0]
+        while starting >= 0:
+            if edges[starting].y_bot > top:
+                active[active_n] = starting
+                active_n = active_n + 1
+            starting = next_edge[starting]
+        var min_col: i64 = w
+        var max_col: i64 = -1
+        var sub: i64 = 0
+        while sub < _AA_SUBROWS and active_n > 0:
+            val y: f64 = top + ((sub as f64) + 0.5) / (_AA_SUBROWS as f64)
+            # The crossings go to the front of `keys`, the edges that do not
+            # reach this line to the front of `active`.
+            var xs_n: i64 = 0
+            var waiting: i64 = 0
+            ai = 0
+            while ai < active_n:
+                val id: i64 = active[ai]
+                val e = edges[id]
+                ai = ai + 1
+                if e.y_top <= y and y < e.y_bot:
+                    val x_px: f64 = _held_f64(e.x_top + e.dx_per_y * (y - e.y_top), w_px)
+                    val x: i64 = (x_px * 65536.0 + 0.5) as i64
+                    keys[xs_n] = x * _KEY_X + id
+                    xs_n = xs_n + 1
+                else:
+                    active[waiting] = id
+                    waiting = waiting + 1
+            # Mostly in order from the line above: insertion. Too many moves:
+            # the rest is done by merging, whose steps are bounded.
+            var moves: i64 = 0
+            val moves_max: i64 = xs_n * 8 + 64
+            var si: i64 = 1
+            while si < xs_n and moves <= moves_max:
+                val key: i64 = keys[si]
+                var pos: i64 = si
+                while pos > 0 and keys[pos - 1] > key:
+                    keys[pos] = keys[pos - 1]
+                    pos = pos - 1
+                keys[pos] = key
+                moves = moves + si - pos
+                si = si + 1
+            if si < xs_n:
+                var run: i64 = 1
+                while run < xs_n:
+                    var from: i64 = 0
+                    while from < xs_n:
+                        val mid: i64 = if from + run < xs_n: from + run else: xs_n
+                        val end: i64 = if mid + run < xs_n: mid + run else: xs_n
+                        var li: i64 = from
+                        var hi: i64 = mid
+                        var oi: i64 = from
+                        while oi < end:
+                            if li < mid and (hi >= end or keys[li] <= keys[hi]):
+                                merged[oi] = keys[li]
+                                li = li + 1
                             else:
-                                val prev_pa: f64 = cov[pa]
-                                val next_pa: f64 = prev_pa + ((pa as f64) + 1.0 - xa) * weight
-                                cov[pa] = next_pa
-                                var p: i64 = pa + 1
-                                while p < pb:
-                                    val prev_cov: f64 = cov[p]
-                                    val next_cov: f64 = prev_cov + (1.0 * weight)
-                                    cov[p] = next_cov
-                                    p = p + 1
-                                val prev_pb: f64 = cov[pb]
-                                val next_pb: f64 = prev_pb + (xb - (pb as f64)) * weight
-                                cov[pb] = next_pb
-                    xi = xi + 1
-                sub = sub + 1
-            if min_col <= max_col:
-                var px = if min_col < 0: 0 else: min_col
-                val px_end = if max_col >= w: w - 1 else: max_col
-                val row_base = py * w
-                while px <= px_end:
-                    val c: f64 = cov[px]
-                    if c > 0.0:
-                        if opaque and c >= 1.0:
-                            bitmap.set_pixel(px, py, color)
-                        else:
-                            val clamped_c: f64 = if c > 1.0: 1.0 else: c
-                            bitmap.blend_pixel(px, py, color, clamped_c)
-                        cov[px] = 0.0
-                    px = px + 1
+                                merged[oi] = keys[hi]
+                                hi = hi + 1
+                            oi = oi + 1
+                        from = end
+                    var ci2: i64 = 0
+                    while ci2 < xs_n:
+                        keys[ci2] = merged[ci2]
+                        ci2 = ci2 + 1
+                    run = run * 2
+            var back: i64 = 0
+            while back < xs_n:
+                active[waiting + back] = keys[back] % _KEY_X
+                back = back + 1
+            var winding: i64 = 0
+            var xi: i64 = 0
+            while xi + 1 < xs_n:
+                winding = winding + edges[keys[xi] % _KEY_X].dir
+                val inside = if even_odd: (winding % 2) != 0 else: winding != 0
+                val xa: i64 = keys[xi] / _KEY_X
+                val xb: i64 = keys[xi + 1] / _KEY_X
+                if inside and xa < xb:
+                    # overlap of [xa, xb) with each column; both lie in 0..w
+                    val pa: i64 = xa / _AA_UNIT
+                    val pb: i64 = xb / _AA_UNIT
+                    if pa < min_col:
+                        min_col = pa
+                    if pb > max_col:
+                        max_col = pb
+                    if pa == pb:
+                        cov[pa] += (xb - xa)
+                    else:
+                        cov[pa] += ((pa + 1) * _AA_UNIT - xa)
+                        inner[pa + 1] += _AA_UNIT
+                        inner[pb] -= _AA_UNIT
+                        cov[pb] += (xb - pb * _AA_UNIT)
+                xi = xi + 1
+            sub = sub + 1
+        if max_col >= w:
+            max_col = w - 1
+        var px: i64 = min_col
+        var idx: i64 = (py * w + min_col) * 4
+        var covered: i64 = 0
+        while px <= max_col:
+            covered = covered + inner[px]
+            inner[px] = 0
+            val c: i64 = cov[px] + covered
+            if c > 0:
+                if opaque and c >= _AA_FULL:
+                    bitmap.pixels[idx] = sr
+                    bitmap.pixels[idx + 1] = sg
+                    bitmap.pixels[idx + 2] = sb
+                    bitmap.pixels[idx + 3] = sa
+                else:
+                    # Bitmap.blend_pixel, without a call per channel
+                    val share: f64 = if c >= _AA_FULL: 1.0 else: (c as f64) / 262144.0
+                    val eff_a: f64 = ca * share
+                    val ia: f64 = 1.0 - eff_a
+                    val nr: f64 = (cr * eff_a + (bitmap.pixels[idx] as f64) / 255.0 * ia) * 255.0
+                    val ng: f64 = (cg * eff_a + (bitmap.pixels[idx + 1] as f64) / 255.0 * ia) * 255.0
+                    val nb: f64 = (cb * eff_a + (bitmap.pixels[idx + 2] as f64) / 255.0 * ia) * 255.0
+                    val na: f64 = (eff_a + (bitmap.pixels[idx + 3] as f64) / 255.0 * ia) * 255.0
+                    val out_r: f64 = _held_f64(nr, 255.0)
+                    bitmap.pixels[idx] = out_r as u8
+                    val out_g: f64 = _held_f64(ng, 255.0)
+                    bitmap.pixels[idx + 1] = out_g as u8
+                    val out_b: f64 = _held_f64(nb, 255.0)
+                    bitmap.pixels[idx + 2] = out_b as u8
+                    val out_a: f64 = _held_f64(na, 255.0)
+                    bitmap.pixels[idx + 3] = out_a as u8
+                cov[px] = 0
+            px = px + 1
+            idx = idx + 4
+        cov[w] = 0
+        inner[w] = 0
         py = py + 1
 
 # ============================================================================

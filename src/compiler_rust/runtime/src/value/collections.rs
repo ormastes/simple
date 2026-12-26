@@ -2301,6 +2301,43 @@ pub extern "C" fn rt_bytes_u8_at(array: RuntimeValue, index: i64) -> i64 {
     }
 }
 
+/// Decision 36 checked `[u8]` element read: `-len..-1` counts from the end,
+/// while `index < -len`, `index >= len`, empty arrays, or invalid handles trap
+/// via `report_index_oob` with the original un-normalized index.
+#[no_mangle]
+pub extern "C" fn rt_array_u8_index_checked(array: RuntimeValue, index: i64) -> i64 {
+    let arr = as_typed_ptr_packed!(array, HeapObjectType::Array, RuntimeArray, {
+        report_index_oob(index, 0)
+    });
+    unsafe {
+        let len = (*arr).len as i64;
+        if len <= 0 || (*arr).data.is_null() {
+            report_index_oob(index, len);
+        }
+        let idx = normalize_index(index, len);
+        if idx < 0 || idx >= len {
+            report_index_oob(index, len);
+        }
+        if (*arr).is_byte_packed() {
+            return *((*arr).data as *const u8).add(idx as usize) as i64;
+        }
+        if (*arr).is_u64_packed() {
+            return (*((*arr).data as *const u64).add(idx as usize) & 0xFF) as i64;
+        }
+        let value = (*arr).as_slice()[idx as usize];
+        if let Some(u) = value.as_heap_u64() {
+            return (u & 0xFF) as i64;
+        }
+        if let Some(i) = value.as_heap_i64() {
+            return i & 0xFF;
+        }
+        if value.is_int() {
+            return value.as_int() & 0xFF;
+        }
+        (value.to_raw() as i64) & 0xFF
+    }
+}
+
 /// Read a u32 element from a `[u32]`-style runtime array without generic index dispatch.
 #[no_mangle]
 pub extern "C" fn rt_typed_words_u32_at(array: RuntimeValue, index: i64) -> i64 {

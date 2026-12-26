@@ -1,0 +1,72 @@
+# @cover src/compiler_rust/compiler/src/interpreter_helpers_option_result.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: Option and Result methods reject non-callable arguments and run held named functions
+
+Covers held function variables (`val f = inc`) on `Option` and `Result` methods
+(`map`, `map_err`, `and_then`, `or_else`, `unwrap_or_else`, `filter`) and verifies
+that passing a non-callable value raises a clear error instead of returning `nil`.
+Bug: seed_interpreter_map_with_named_function_gives_nil_2026-12-25
+"""
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{process_run, file_write, file_delete, dir_create_all}
+
+fn run_interp_program(path: text, code: text) -> (text, text, i64):
+    dir_create_all("build")
+    file_write(path, code)
+    val res = process_run("env", ["SIMPLE_EXECUTION_MODE=interpreter", simple_binary(), "run", "--no-session-daemon", path])
+    file_delete(path)
+    res
+
+describe "Option and Result callable argument prevention":
+    it "runs a held named function on Option and Result methods":
+        val lb = "{"
+        val rb = "}"
+        val src = "fn inc(a: i64) -> i64: a + 1\n" +
+            "fn length(e: text) -> i64: e.len()\n" +
+            "fn twice(a: i64) -> Result<i64, text>: Ok(a * 2)\n" +
+            "fn half(a: i64) -> i64?: Some(a / 2)\n" +
+            "fn big(a: i64) -> bool: a > 3\n" +
+            "fn nine() -> i64: 9\n" +
+            "fn some_nine() -> i64?: Some(9)\n" +
+            "fn retry(e: text) -> Result<i64, text>: Ok(9)\n" +
+            "fn get(a: i64) -> Result<i64, text>:\n" +
+            "    if a == 0: Err(\"zero\") else: Ok(a)\n" +
+            "fn opt(a: i64) -> i64?:\n" +
+            "    if a == 0: None else: Some(a)\n" +
+            "fn main():\n" +
+            "    val f_inc = inc\n" +
+            "    val f_len = length\n" +
+            "    val f_twice = twice\n" +
+            "    val f_half = half\n" +
+            "    val f_big = big\n" +
+            "    val f_nine = nine\n" +
+            "    val f_some_nine = some_nine\n" +
+            "    val f_retry = retry\n" +
+            "    print \"" + lb + "get(4).map(f_inc).unwrap()" + rb + " " + lb + "opt(4).map(f_inc).unwrap()" + rb + " " + lb + "get(0).map_err(f_len).unwrap_err()" + rb + "\"\n" +
+            "    print \"" + lb + "get(4).and_then(f_twice).unwrap()" + rb + " " + lb + "opt(16).and_then(f_half).unwrap()" + rb + "\"\n" +
+            "    print \"" + lb + "get(0).unwrap_or_else(f_len)" + rb + " " + lb + "opt(0).unwrap_or_else(f_nine)" + rb + "\"\n" +
+            "    print \"" + lb + "get(0).or_else(f_retry).unwrap()" + rb + " " + lb + "opt(0).or_else(f_some_nine).unwrap()" + rb + "\"\n" +
+            "    print \"" + lb + "opt(4).filter(f_big) ?? -1" + rb + " " + lb + "opt(2).filter(f_big) ?? -1" + rb + "\"\n"
+        val (out, err, exit_code) = run_interp_program("build/_seed_opt_res_held_fn.spl", src)
+        expect(exit_code).to_equal(0)
+        expect(out.trim()).to_equal("5 5 4\n8 8\n4 9\n9 9\n4 -1")
+
+    it "fails loudly instead of returning nil when given a non-callable":
+        val cases = [
+            "fn main():\n    val r: Result<i64, text> = Ok(4)\n    print r.map(42)\n",
+            "fn main():\n    val o: i64? = Some(4)\n    print o.map(42)\n",
+            "fn main():\n    val r: Result<i64, text> = Err(\"no\")\n    print r.map_err(42)\n",
+            "fn main():\n    val o: i64? = Some(4)\n    print o.filter(42)\n",
+            "fn main():\n    val o: i64? = None\n    print o.or_else(42)\n",
+            "fn main():\n    val o: i64? = None\n    print o.unwrap_or_else(42)\n",
+            "fn main():\n    val r: Result<i64, text> = Err(\"no\")\n    print r.or_else(42)\n",
+            "fn main():\n    val r: Result<i64, text> = Err(\"no\")\n    print r.unwrap_or_else(42)\n"
+        ]
+        var idx = 0
+        for code in cases:
+            val (out, err, exit_code) = run_interp_program("build/_seed_opt_res_bad_" + idx.to_string() + ".spl", code)
+            expect(exit_code).to_be_greater_than(0)
+            expect(err).to_contain("expected lambda or function argument")
+            idx = idx + 1

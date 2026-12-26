@@ -1,0 +1,50 @@
+# @cover src/compiler_rust/compiler/src/interpreter_method/mod.rs
+# @req REQ-SSPEC-UNIT
+"""
+# A call through the name of a module runs the function of that module
+
+The seed interpreter looked `one.bump(1)` up by the bare name `bump`, so it ran
+the `bump` of the module loaded last, or the program's own, without a message.
+Bug: interp_module_call_takes_same_named_function_of_another_module_2026-12-25
+"""
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{process_run, file_delete, file_read}
+
+val FIXTURES = "test/fixtures/compiler/module_call_same_name"
+
+fn output(mode: text, name: text) -> text:
+    val (out, err, code) = process_run("env", ["SIMPLE_EXECUTION_MODE={mode}", "SIMPLE_JIT_STRICT=1", "SIMPLE_JIT_STRICT_ALL=1", simple_binary(), "run", "{FIXTURES}/{name}.spl"])
+    if code != 0: "exit {code}: {err}" else: out.trim()
+
+fn native_output(name: text) -> text:
+    val program = "build/module_call_{name}_probe"
+    val (built, build_err, build_code) = process_run("env", ["SIMPLE_NATIVE_BUILD_RUST=1", "SIMPLE_BOOTSTRAP=1", simple_binary(), "native-build", "--entry-closure", "--entry", "{FIXTURES}/{name}.spl", "--output", program])
+    if build_code != 0:
+        return "build exit {build_code}: {built} {build_err}"
+    val (out, err, code) = process_run(program, [])
+    file_delete(program)
+    if code != 0: "exit {code}: {err}" else: out.trim()
+
+describe "module.f() when another module has an f too":
+    it "calls the function of the named module in the interpreter":
+        expect(output("interpreter", "main")).to_equal(file_read("{FIXTURES}/main.txt").trim())
+
+    it "calls the function of the named module in the JIT":
+        expect(output("jit", "main")).to_equal(file_read("{FIXTURES}/main.txt").trim())
+
+    it "calls the function of the named module in a native program":
+        expect(native_output("main")).to_equal(file_read("{FIXTURES}/main.txt").trim())
+
+    it "reads the function of the named module as a value in the interpreter":
+        expect(output("interpreter", "value")).to_equal("one 1 | two 1")
+
+    it "follows a re-export and chooses among the overloads of the module, in the interpreter and the JIT":
+        val answer = file_read("{FIXTURES}/overloads.txt").trim()
+        expect(output("interpreter", "overloads")).to_equal(answer)
+        expect(output("jit", "overloads")).to_equal(answer)
+
+    # The JIT and native code ignore the names and lose the default:
+    # seed_jit_module_call_ignores_argument_names_and_defaults_2026-12-25.
+    it "takes named arguments and defaults of the function of the named module in the interpreter":
+        expect(output("interpreter", "arguments")).to_equal(file_read("{FIXTURES}/arguments.txt").trim())

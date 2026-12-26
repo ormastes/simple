@@ -7,7 +7,7 @@
 use std.io_runtime.{file_exists, file_read, file_delete, file_copy, dir_create_all, dir_remove_all}
 use std.nogc_sync_mut.io.dir_ops.{is_dir, dir_list, dir_is_real_no_follow}
 use std.nogc_sync_mut.io.file_ops.{
-    file_atomic_write,
+    file_atomic_write_text_durable,
     file_is_regular_no_follow,
     file_read_under_root_bytes,
     file_write_bytes_under_root,
@@ -110,9 +110,12 @@ fn _read_pointer_file(store_root: text) -> StorePointer:
     val csum = if kv.contains_key("checksum"): kv["checksum"] else: ""
     StorePointer(generation: gen_id, previous: prev_id, checksum: csum)
 
+fn _durable_write_text(path: text, content: text) -> bool:
+    file_atomic_write_text_durable(path, content).is_ok()
+
 fn _write_pointer_file(store_root: text, ptr: StorePointer) -> Result<(), text>:
     val body = "generation: {ptr.generation}\nprevious: {ptr.previous}\nchecksum: {ptr.checksum}\n"
-    if not file_atomic_write(store_root + "/active.pointer", body):
+    if not _durable_write_text(store_root + "/active.pointer", body):
         return Err("Failed to atomically write active.pointer")
     Ok(())
 
@@ -223,7 +226,7 @@ fn _stage_and_write_generation(store_root: text, gen_id: text, files: [StoreFile
             dir_remove_all(stage_dir)
             return Err("Failed to write staged store file: {f.path}")
 
-    if not file_atomic_write(stage_dir + "/.gen_manifest.sdn", manifest_body):
+    if not _durable_write_text(stage_dir + "/.gen_manifest.sdn", manifest_body):
         dir_remove_all(stage_dir)
         return Err("Failed to write staged generation manifest")
 
@@ -252,7 +255,7 @@ fn _stage_and_write_generation(store_root: text, gen_id: text, files: [StoreFile
             dir_remove_all(stage_dir)
             return Err("Failed to materialize generation file: {f.path}")
 
-    if not file_atomic_write(gen_dir + "/.gen_manifest.sdn", manifest_body):
+    if not _durable_write_text(gen_dir + "/.gen_manifest.sdn", manifest_body):
         dir_remove_all(gen_dir)
         dir_remove_all(stage_dir)
         return Err("Failed to write generation manifest")
@@ -365,7 +368,7 @@ pub fn commit_generation(store_root: text, gen_id: text, files: [StoreFileSpec],
 
     # Phase 1: Write pending journal before mutating generation or active pointer
     val journal_pending = "state: pending\ntarget_gen: {gen_id}\ntarget_checksum: {target_digest}\nprevious_gen: {ptr.generation}\nprevious_checksum: {ptr.checksum}\n"
-    if not file_atomic_write(store_root + "/store.journal", journal_pending):
+    if not _durable_write_text(store_root + "/store.journal", journal_pending):
         lock.release()
         return Err("Failed to write pending store journal")
 
@@ -387,7 +390,7 @@ pub fn commit_generation(store_root: text, gen_id: text, files: [StoreFileSpec],
 
     # Phase 4: Mark journal committed
     val journal_done = "state: committed\ntarget_gen: {gen_id}\ntarget_checksum: {target_digest}\nprevious_gen: {next_prev}\nprevious_checksum: {ptr.checksum}\n"
-    if not file_atomic_write(store_root + "/store.journal", journal_done):
+    if not _durable_write_text(store_root + "/store.journal", journal_done):
         lock.release()
         return Err("Failed to finalize store journal")
 
@@ -436,7 +439,7 @@ pub fn recover_journal(store_root: text, timeout_secs: i64) -> Result<StoreRecov
         match _verify_generation_dir(target_dir, target_csum):
             case Ok(_):
                 val done = "state: committed\ntarget_gen: {target_gen}\ntarget_checksum: {target_csum}\nprevious_gen: {prev_gen}\nprevious_checksum: {prev_csum}\n"
-                if not file_atomic_write(jpath, done):
+                if not _durable_write_text(jpath, done):
                     lock.release()
                     return Err("Failed to finalize recovered store journal")
                 lock.release()
@@ -458,7 +461,9 @@ pub fn recover_journal(store_root: text, timeout_secs: i64) -> Result<StoreRecov
                 if is_dir(target_dir):
                     dir_remove_all(target_dir)
                 val done = "state: committed\ntarget_gen: {prev_gen}\ntarget_checksum: {prev_csum}\nprevious_gen: \nprevious_checksum: \n"
-                file_atomic_write(jpath, done)
+                if not _durable_write_text(jpath, done):
+                    lock.release()
+                    return Err("Failed to finalize rolled-back store journal")
                 lock.release()
                 return Ok(StoreRecoveryOutcome.RolledBack(generation: prev_gen))
 
@@ -475,7 +480,7 @@ pub fn recover_journal(store_root: text, timeout_secs: i64) -> Result<StoreRecov
                 lock.release()
                 return Err("Recovery failed: previous generation corrupt: {verr}")
     val done = "state: committed\ntarget_gen: {prev_gen}\ntarget_checksum: {prev_csum}\nprevious_gen: \nprevious_checksum: \n"
-    if not file_atomic_write(jpath, done):
+    if not _durable_write_text(jpath, done):
         lock.release()
         return Err("Failed to mark rolled-back journal committed")
     lock.release()
@@ -509,7 +514,7 @@ pub fn acquire_lease(store_root: text, lease_id: text, gen_id: text, owner: text
         case Err(err):
             lock.release()
             return Err(err)
-    val ok = file_atomic_write(lpath, body)
+    val ok = _durable_write_text(lpath, body)
     lock.release()
     if not ok:
         return Err("Failed to write lease file for '{lease_id}'")
@@ -535,7 +540,7 @@ pub fn renew_lease(store_root: text, lease_id: text, gen_id: text, owner: text,
         case Err(err):
             lock.release()
             return Err(err)
-    val ok = file_atomic_write(lpath, body)
+    val ok = _durable_write_text(lpath, body)
     lock.release()
     if not ok:
         return Err("Failed to renew lease file for '{lease_id}'")

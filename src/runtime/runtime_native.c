@@ -15112,6 +15112,34 @@ int64_t rt_bytes_u8_at(SplArray* a, int64_t idx) {
     return rt_core_as_int(((int64_t*)array->data)[idx]) & 0xff;
 }
 
+/* Decision 36 checked [u8] element read: -len..-1 counts from the end,
+ * while idx < -len or idx >= len traps with the canonical bounds diagnostic
+ * (reporting the original un-normalized index). Legacy rt_bytes_u8_at stays
+ * unchanged for C/FFI callers that rely on returning 0 out of range. */
+int64_t rt_array_u8_index_checked(SplArray* a, int64_t idx) {
+    RtCoreArray* array = rt_core_array_ptr_hot(a);
+    int64_t len = array ? array->len : 0;
+    int64_t resolved = idx;
+    if (resolved < 0) {
+        if (len <= 0 || resolved < -len) {
+            rt_bounds_panic_private(idx, len);
+            return 0; /* unreachable */
+        }
+        resolved = len + resolved;
+    }
+    if (!array || resolved < 0 || resolved >= len || !array->data) {
+        rt_bounds_panic_private(idx, len);
+        return 0; /* unreachable */
+    }
+    if (array->flags & RT_CORE_ARRAY_FLAG_BYTES) {
+        return (int64_t)((uint8_t*)array->data)[resolved];
+    }
+    if (array->flags & RT_CORE_ARRAY_FLAG_U64_PACKED) {
+        return ((const int64_t*)array->data)[resolved] & 0xff;
+    }
+    return rt_value_as_u64(((const int64_t*)array->data)[resolved]) & 0xff;
+}
+
 /* Little-endian load of `width` bytes at `idx` (negative idx counts from the
  * end); 0 when out of range. */
 static int64_t rt_bytes_le_at(SplArray* a, int64_t idx, int width) {
@@ -15526,6 +15554,43 @@ int64_t rt_tuple_get(int64_t tuple, int64_t idx) {
     if (array->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) return spl_core_slot_value(array, idx);
     return ((int64_t*)array->data)[idx];
 }
+
+#if defined(SIMPLE_CORE_C_STANDALONE)
+/* Core-C standalone fail-closed owners for the native compile bridge tuple ABI
+ * ((bool, text)). Paired with rt_cli_run_file / rt_cli_run_tests above so the
+ * core-C lane links cleanly without colliding with the Rust seed's handlers. */
+static int64_t rt_compile_to_native_unavailable_tuple(const char* name) {
+    static const char prefix[] = "simple: ";
+    static const char suffix[] = " requires hosted compiler support";
+    char buf[128];
+    size_t n = strlen(prefix);
+    size_t name_len = name ? strlen(name) : 0;
+    size_t suf_len = strlen(suffix);
+    if (n + name_len + suf_len >= sizeof(buf)) {
+        name = "rt_compile_to_native";
+        name_len = strlen(name);
+    }
+    memcpy(buf, prefix, n);
+    memcpy(buf + n, name, name_len);
+    memcpy(buf + n + name_len, suffix, suf_len);
+    size_t total = n + name_len + suf_len;
+    int64_t pair = rt_tuple_new(2);
+    if (pair == rt_core_nil()) return pair;
+    rt_tuple_set(pair, 0, rt_value_bool(0));
+    rt_tuple_set(pair, 1, rt_string_new((const uint8_t*)buf, (uint64_t)total));
+    return pair;
+}
+
+int64_t rt_compile_to_native(int64_t source_path, int64_t output_path) {
+    (void)source_path; (void)output_path;
+    return rt_compile_to_native_unavailable_tuple("rt_compile_to_native");
+}
+
+int64_t rt_compile_to_native_with_opt(int64_t source_path, int64_t output_path, int64_t opt_level) {
+    (void)source_path; (void)output_path; (void)opt_level;
+    return rt_compile_to_native_unavailable_tuple("rt_compile_to_native_with_opt");
+}
+#endif
 
 int64_t rt_tuple_len(int64_t tuple) {
     /* Used by system_env_core.env_vars_nilable as a runtime-vs-native tuple

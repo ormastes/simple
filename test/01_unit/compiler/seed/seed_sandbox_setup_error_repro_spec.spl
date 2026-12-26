@@ -1,0 +1,70 @@
+# Reproducer spec for seed_continues_unrestricted_after_sandbox_setup_error_2026-12-24
+#
+# Verifies that the Rust seed driver fails closed when `apply_sandbox` returns
+# an error instead of printing a warning and continuing unrestricted, and that
+# the compiled driver integration tests cover `-c`, file execution, and the
+# unsandboxed control path. When `SIMPLE_SEED_BIN` is set to a built seed binary,
+# also runs the live `--network-allow example.com` reproducer against it.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, file_exists, env_set}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.env.variables.{env_get}
+
+fn _sandbox_block(src: text) -> text:
+    val start = src.index_of("if let Some(sandbox_config) = parse_sandbox_config(&args)")
+    if start < 0:
+        return ""
+    val tail = src.slice(start, src.len())
+    val end = tail.index_of("filter_internal_flags(&args)")
+    if end < 0:
+        return tail
+    tail.slice(0, end)
+
+describe "Seed sandbox setup error fail-closed reproducer":
+    it "fails closed with error and exit(1) instead of warning and continuing":
+        val main_rs = file_read("src/compiler_rust/driver/src/main.rs")
+        val block = _sandbox_block(main_rs)
+        expect(block != "").to_equal(true)
+        expect(block).to_contain("if let Err(e) = apply_sandbox(&sandbox_config)")
+        expect(block).to_contain("eprintln!(\"error: {}\", e);")
+        expect(block).to_contain("Refusing to run without requested sandboxing.")
+        expect(block).to_contain("std::process::exit(1);")
+        expect(block.contains("Continuing without full sandboxing")).to_equal(false)
+        expect(block.contains("eprintln!(\"warning:")).to_equal(false)
+
+    it "keeps sandbox setup error formatting and restriction flags in cli/sandbox.rs":
+        val sandbox_rs = file_read("src/compiler_rust/driver/src/cli/sandbox.rs")
+        expect(sandbox_rs).to_contain("pub fn apply_sandbox")
+        expect(sandbox_rs).to_contain("Failed to apply sandbox:")
+        expect(sandbox_rs).to_contain("--network-allow")
+        expect(sandbox_rs).to_contain("--sandbox")
+
+    it "retains the compiled Rust driver integration test covering fail-closed execution":
+        val test_path = "src/compiler_rust/driver/tests/sandbox_fail_closed_tests.rs"
+        expect(file_exists(test_path)).to_equal(true)
+        val test_rs = file_read(test_path)
+        expect(test_rs).to_contain("fn sandbox_setup_error_fails_closed_for_dash_c()")
+        expect(test_rs).to_contain("fn sandbox_setup_error_fails_closed_for_file_execution()")
+        expect(test_rs).to_contain("fn no_sandbox_option_runs_program_normally()")
+
+    it "exits non-zero without running code when SIMPLE_SEED_BIN is given":
+        val seed_bin = env_get("SIMPLE_SEED_BIN") ?? ""
+        if seed_bin != "":
+            expect(file_exists(seed_bin)).to_equal(true)
+            val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+            env_set("SIMPLE_RUST_SEED_WARNING", "0")
+            val (out, err, code) = process_run_bounded(
+                seed_bin,
+                ["-c", "print \"PROGRAM_RAN\"", "--network-allow", "example.com"],
+                30000,
+                65536
+            )
+            env_set("SIMPLE_RUST_SEED_WARNING", prev_warn)
+            expect(code != 0).to_equal(true)
+            expect(out.contains("PROGRAM_RAN")).to_equal(false)
+            expect(err).to_contain("error: Failed to apply sandbox:")
+            expect(err.contains("Continuing without full sandboxing")).to_equal(false)
+        else:
+            val main_rs = file_read("src/compiler_rust/driver/src/main.rs")
+            expect(main_rs.contains("Continuing without full sandboxing")).to_equal(false)

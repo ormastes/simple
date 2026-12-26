@@ -1,6 +1,6 @@
 # StarFive DTB policy RV64 freestanding object emission is unavailable
 
-Status: VERIFICATION_PENDING (2026-12-24, vpclean-l2). Emit and link pass with an admitted Stage 2; missing: the board run; see blk_vpl2_starfive_board.
+Status: BLOCKED (2026-12-26, sq-V5-compiler-linker-ci). Emit and link pass with an admitted Stage 2; missing physical StarFive JH7110 board (blk_vpl2_starfive_board).
 
 The Rust bootstrap seed can emit and execute the exported policy as a hosted
 x86-64 shared object, and the mixed C/Simple harness passes all six production

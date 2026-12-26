@@ -1,0 +1,144 @@
+"""
+## Purpose and audience
+Purpose: Pin that a kept gradient image is the image the evaluator gives, that
+any input that changes the picture misses, and that the store stays bounded.
+Audience: Engine2D and browser-engine maintainers.
+
+An unchanged page evaluated all its gradients again on every frame.
+doc/08_tracking/bug/gradients_evaluated_again_every_frame_2026-12-23.md
+"""
+# @cover src/lib/gc_async_mut/gpu/engine2d/gradient_image_cache.spl
+use std.spec.{describe, it, expect}
+use std.gc_async_mut.gpu.engine2d.backend_emu.{radial_gradient_pixels, linear_gradient_pixels}
+use std.gc_async_mut.gpu.engine2d.gradient_image_cache.{gradient_layer_image, gradient_image_find, gradient_image_keep, gradient_image_cache_limit_set, gradient_image_cache_stats}
+use std.nogc_sync_mut.sffi.host_heap.{heap_array_capacity_bytes, heap_arrays_owned_by_value}
+
+fn gi_colors() -> [u32]:
+    [0xFF2060C0u32, 0x80FFE0A0u32, 0x00102030u32]
+
+fn gi_stops() -> [i32]:
+    [0, 400, 1000]
+
+# Elements that differ, -1 for another length or an empty image.
+fn gi_differs(a: [u32], b: [u32]) -> i64:
+    if a.len() != b.len() or a.len() == 0:
+        return -1
+    var n: i64 = 0
+    var i: i64 = 0
+    while i < a.len():
+        if a[i] != b[i]:
+            n = n + 1
+        i = i + 1
+    n
+
+fn gi_distinct(a: [u32]) -> bool:
+    a.len() > 0 and a[0] != a[a.len() / 2]
+
+fn gi_radial(x: i32, y: i32, w: i32, h: i32, colors: [u32], stops: [i32]) -> [u32]:
+    val ox: i64 = (x as i64) * 1024
+    val oy: i64 = (y as i64) * 1024
+    gradient_layer_image(true, x, y, w, h, ox + 40000, oy + 30000, 90000, 70000, colors, stops)
+
+fn gi_linear(x: i32, y: i32, w: i32, h: i32, dx: i64) -> [u32]:
+    val ox: i64 = (x as i64) * 1024
+    val oy: i64 = (y as i64) * 1024
+    gradient_layer_image(false, x, y, w, h, ox + 1000, oy + 2000, ox + 90000 + dx, oy + 60000, gi_colors(), gi_stops())
+
+describe "gradient image cache":
+    it "gives the evaluator's radial pixels on a miss, a hit and after a move":
+        gradient_image_cache_limit_set(1000000)
+        val want = radial_gradient_pixels(10, 20, 100, 80, 50240, 50480, 90000, 70000, gi_colors(), gi_stops())
+        expect(gi_distinct(want)).to_equal(true)
+        expect(gi_differs(gi_radial(10, 20, 100, 80, gi_colors(), gi_stops()), want)).to_equal(0)
+        expect(gi_differs(gi_radial(10, 20, 100, 80, gi_colors(), gi_stops()), want)).to_equal(0)
+        val moved = radial_gradient_pixels(710, 333, 100, 80, 767040, 370992, 90000, 70000, gi_colors(), gi_stops())
+        expect(gi_differs(gi_radial(710, 333, 100, 80, gi_colors(), gi_stops()), moved)).to_equal(0)
+        val s = gradient_image_cache_stats()
+        expect(s[0]).to_equal(1)
+        expect(s[1]).to_equal(8000)
+        expect(s[2]).to_equal(2)
+        expect(s[3]).to_equal(1)
+
+    it "gives the evaluator's linear pixels on a miss, a hit and after a move":
+        gradient_image_cache_limit_set(1000000)
+        val want = linear_gradient_pixels(5, 7, 90, 70, 6120, 9168, 95120, 67168, gi_colors(), gi_stops())
+        expect(gi_distinct(want)).to_equal(true)
+        expect(gi_differs(gi_linear(5, 7, 90, 70, 0), want)).to_equal(0)
+        expect(gi_differs(gi_linear(5, 7, 90, 70, 0), want)).to_equal(0)
+        val moved = linear_gradient_pixels(1200, 800, 90, 70, 1229800, 821200, 1318800, 879200, gi_colors(), gi_stops())
+        expect(gi_differs(gi_linear(1200, 800, 90, 70, 0), moved)).to_equal(0)
+        expect(gradient_image_cache_stats()[2]).to_equal(2)
+
+    it "misses when any input changes":
+        gradient_image_cache_limit_set(1000000)
+        gi_radial(0, 0, 100, 80, gi_colors(), gi_stops())
+        gi_radial(0, 0, 80, 100, gi_colors(), gi_stops())
+        gi_radial(0, 0, 100, 81, gi_colors(), gi_stops())
+        gi_radial(0, 0, 100, 80, [0xFF2060C1u32, 0x80FFE0A0u32, 0x00102030u32], gi_stops())
+        gi_radial(0, 0, 100, 80, gi_colors(), [0, 401, 1000])
+        gi_radial(0, 0, 100, 80, [0xFF2060C0u32, 0x80FFE0A0u32], [0, 1000])
+        gradient_layer_image(true, 0, 0, 100, 80, 40000, 30000, 90000, 70001, gi_colors(), gi_stops())
+        gradient_layer_image(true, 0, 0, 100, 80, 40001, 30000, 90000, 70000, gi_colors(), gi_stops())
+        gradient_layer_image(false, 0, 0, 100, 80, 40000, 30000, 90000, 70000, gi_colors(), gi_stops())
+        gi_linear(0, 0, 100, 80, 0)
+        gi_linear(0, 0, 100, 80, 1)
+        val s = gradient_image_cache_stats()
+        expect(s[2]).to_equal(0)
+        expect(s[3]).to_equal(11)
+        expect(s[0]).to_equal(11)
+
+    it "drops the oldest image first and stays below its limit":
+        gradient_image_cache_limit_set(20000)
+        gi_radial(0, 0, 100, 80, gi_colors(), gi_stops())
+        gi_radial(0, 0, 100, 81, gi_colors(), gi_stops())
+        gi_radial(0, 0, 100, 82, gi_colors(), gi_stops())
+        var s = gradient_image_cache_stats()
+        expect(s[0]).to_equal(2)
+        expect(s[1]).to_equal(16300)
+        gi_radial(0, 0, 100, 81, gi_colors(), gi_stops())
+        s = gradient_image_cache_stats()
+        expect(s[2]).to_equal(1)
+        gi_radial(0, 0, 100, 80, gi_colors(), gi_stops())
+        s = gradient_image_cache_stats()
+        expect(s[3]).to_equal(4)
+
+    it "keeps neither small tiles nor images above the limit, and evaluates them right":
+        gradient_image_cache_limit_set(5000)
+        val small = radial_gradient_pixels(0, 0, 15, 15, 40000, 30000, 90000, 70000, gi_colors(), gi_stops())
+        expect(gi_differs(gi_radial(0, 0, 15, 15, gi_colors(), gi_stops()), small)).to_equal(0)
+        val large = radial_gradient_pixels(0, 0, 100, 80, 40000, 30000, 90000, 70000, gi_colors(), gi_stops())
+        expect(gi_differs(gi_radial(0, 0, 100, 80, gi_colors(), gi_stops()), large)).to_equal(0)
+        val s = gradient_image_cache_stats()
+        expect(s[0]).to_equal(0)
+        expect(s[1]).to_equal(0)
+        expect(gradient_layer_image(true, 0, 0, 0, 80, 0, 0, 10, 10, gi_colors(), gi_stops()).len()).to_equal(0)
+
+    it "keeps a caller's own image under the caller's key":
+        gradient_image_cache_limit_set(1000000)
+        expect(gradient_image_find("C|a").len()).to_equal(0)
+        gradient_image_keep("C|a", [0xFF112233u32; 5000])
+        val kept = gradient_image_find("C|a")
+        expect(kept.len()).to_equal(5000)
+        expect(kept[4999]).to_equal(0xFF112233u32)
+        expect(gradient_image_find("C|b").len()).to_equal(0)
+
+    it "a repaint copies nothing and a dropped image is given back":
+        gradient_image_cache_limit_set(20000)
+        gi_radial(0, 0, 100, 80, gi_colors(), gi_stops())
+        val before = heap_array_capacity_bytes()
+        var i: i32 = 0
+        while i < 10:
+            gi_radial(i, 0, 100, 80, gi_colors(), gi_stops())
+            i = i + 1
+        val again = heap_array_capacity_bytes() - before
+        i = 0
+        while i < 10:
+            gradient_layer_image(true, 0, 0, 100, 80, 40000 + (i as i64), 30000, 90001, 70000, gi_colors(), gi_stops())
+            i = i + 1
+        val churn = heap_array_capacity_bytes() - before - again
+        print("gradient images: ten repaints={again} ten new ones={churn}")
+        # One image is 64,000 bytes and the store holds two of them.
+        expect(again).to_be_less_than(64000)
+        expect(churn).to_be_less_than(400000)
+        if not heap_arrays_owned_by_value():
+            expect(churn).to_be_greater_than(60000)

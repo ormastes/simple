@@ -405,9 +405,13 @@ impl WmBridge:
         # (the client forwards every raw mouseup) must not end as a content
         # mouse_up. The bridge is rebuilt per frame and the session is shared by
         # every connection, so the press origin lives on the connection's lane.
+        # Non-left presses outside the taskbar are ignored by the chrome
+        # dispatcher (`command.kind == "ignored"`), so check whether the pointer
+        # actually sits in a window's content area before classifying the press.
         val press_origin = held_origin
+        val down_in_content = normalized_kind == "down" and (command.kind == "window_focus" or command.kind == "ignored") and shared_wm_route_content_pointer(scene, chrome.content_area, x, y, 1000).routed
         if normalized_kind == "down":
-            self.pointer_lane.press_origin = if command.kind == "window_focus": "content" else: "chrome"
+            self.pointer_lane.press_origin = if down_in_content: "content" else: "chrome"
         elif normalized_kind == "up":
             self.pointer_lane.press_origin = ""
         val release_origin = if press_origin == "": "none" else: press_origin
@@ -418,16 +422,18 @@ impl WmBridge:
     fn deliver_host_wm_content_pointer(self, scene: SharedWmScene, content_area: SharedWmRect, x: i32, y: i32, button: text, kind: text, command_kind: text, delta_x: i32, delta_y: i32) -> text:
         """Route a pointer event into the content of the window under it.
 
-        A button-down reaches content only when the chrome dispatcher treated
-        it as a body click (`window_focus`); titlebar/button/edge hits and the
-        taskbar / command lane stay chrome-only. Hover and wheel go to the
-        window under the pointer without changing focus. Surfaces embedded in
-        the web client's DOM (SimpleWeb / Legacy) already receive content input
-        through `handle_input` (input_event frames), so they are skipped here
-        to avoid delivering the same click twice. Electron/Tauri surfaces are
-        host-native windows that receive OS input directly; skipped too."""
+        A button-down reaches content when the chrome dispatcher either treated
+        it as a body click (`window_focus`) or ignored it as a non-left press
+        (`ignored`); titlebar/button/edge hits and the taskbar / command lane
+        stay chrome-only (and are also rejected by `shared_wm_route_content_pointer`).
+        Hover and wheel go to the window under the pointer without changing
+        focus. Surfaces embedded in the web client's DOM (SimpleWeb / Legacy)
+        already receive content input through `handle_input` (input_event
+        frames), so they are skipped here to avoid delivering the same click
+        twice. Electron/Tauri surfaces are host-native windows that receive OS
+        input directly; skipped too."""
         val none = "content=none"
-        if kind == "down" and command_kind != "window_focus":
+        if kind == "down" and command_kind != "window_focus" and command_kind != "ignored":
             return none
         if kind != "down" and kind != "up" and kind != "move" and kind != "wheel":
             return none

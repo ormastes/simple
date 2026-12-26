@@ -952,6 +952,11 @@ pub(crate) fn evaluate_method_call(
             classes.contains_key(module_name),
             receiver_is_enum,
         ) {
+            if let Some(result) = crate::interpreter::interpreter_call::call_module_function(
+                module_name, method, args, env, functions, classes, enums, impl_methods,
+            )? {
+                return Ok(result);
+            }
             if let Some(func) = functions.get(method).cloned() {
                 // A bare-name call spelled `m.f()`: same visibility rule.
                 crate::interpreter::interpreter_call::gate_private_call(&func.name, &func)?;

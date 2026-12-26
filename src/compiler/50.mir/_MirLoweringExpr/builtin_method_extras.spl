@@ -22,6 +22,7 @@ use compiler.mir._MirLoweringExpr.expr_dispatch.*
 use compiler.mir._MirLoweringExpr.switch_operators_calls.*
 use compiler.mir._MirLoweringExpr.method_calls_literals.*
 use compiler.hir.hir_types.{SymbolKind}
+use compiler.common.dependency.visibility.{Visibility}
 use compiler.mir._MirLowering.provider_metadata.{mir_class_identity_raw}
 use compiler.mir._MirLowering.module_lowering.*
 use compiler.mir._MirLowering.returned_struct_free_v1.*
@@ -2095,6 +2096,52 @@ impl MirLowering:
                 return Some(known)
         self.option_map_value_hir_type(local, span)
 
+    me try_lower_result_named_mapper_v1(mapper_expr: HirExpr, mapper_sym: SymbolId, mapper_name: text, receiver_local: LocalId, source_hir: HirType, source_mir: MirType, source_owner: text) -> LocalId?:
+        var mapper_callable = false
+        if self.lambda_bindings.has(mapper_sym.id):
+            match self.lambda_bindings[mapper_sym.id].kind:
+                case Lambda(bound_params, _, _):
+                    mapper_callable = bound_params.len() == 1
+                case _: ()
+        elif self.is_known_top_level_function(mapper_name, mapper_sym):
+            if self.module_fn_params.has(mapper_sym.id):
+                mapper_callable = self.module_fn_params[mapper_sym.id].len() == 1
+            elif val mapper_info = self.symbols.get_symbol_raw(mapper_sym.id):
+                if val mapper_ty = mapper_info.type_:
+                    match mapper_ty.kind:
+                        case HirTypeKind.Function(fn_params, _, _):
+                            mapper_callable = fn_params.len() == 1
+                        case _: ()
+        else:
+            val fn_local = self.find_local(mapper_sym.id)
+            if fn_local.id >= 0:
+                if val fn_local_ty = self.find_local_hir_type(fn_local.id):
+                    match fn_local_ty.kind:
+                        case HirTypeKind.Function(fn_params, _, _):
+                            mapper_callable = fn_params.len() == 1
+                        case _: ()
+        if not mapper_callable:
+            return None
+        val active_payload = self.builtin_result_payload(receiver_local, source_hir, source_mir, source_owner)
+        val arg_hir = self.find_local_hir_type(active_payload.id) ?? source_hir
+        val saved_ids = self.local_symbol_ids
+        val saved_values = self.local_symbol_values
+        val saved_index_slots = self.local_symbol_index_slots
+        var mapper_syms = self.symbols
+        val synth_param_sym = mapper_syms.define_with_binding("__result_map_arg_{active_payload.id}", SymbolKind.Variable, Some(arg_hir), mapper_expr.span, Visibility.Private, false, None, false)
+        self.symbols = mapper_syms
+        self.bind_local(synth_param_sym.id, active_payload)
+        val synth_arg = HirExpr(kind: HirExprKind.Var(synth_param_sym), has_type_: true, type_: arg_hir, span: mapper_expr.span)
+        val called = self.lower_call(mapper_expr, [HirCallArg(has_name: false, name: "", value: synth_arg, span: mapper_expr.span)])
+        self.local_symbol_ids = saved_ids
+        self.local_symbol_values = saved_values
+        self.local_symbol_index_slots = saved_index_slots
+        if self.journal_provider_type_relocations:
+            var relocation_journal = self.provider_type_relocation_journal
+            relocation_journal.push(synth_param_sym.id)
+            self.provider_type_relocation_journal = relocation_journal
+        Some(called)
+
     me lower_result_combinator(receiver: HirExpr, method: text, args: [HirCallArg], result_type: HirType, prelowered: LocalId, has_prelowered: bool) -> LocalId:
         """Result.map / map_err / ok / err, plus unwrap / unwrap_or / unwrap_err on
         a receiver whose Result type is only known from its lowered local (a
@@ -2179,22 +2226,41 @@ impl MirLowering:
             self.remember_local_hir_type(result_local.id, option_type, 2, 0)
             return result_local
 
-        # map / map_err: the mapper must be a one-parameter lambda literal so
-        # it can be inlined with the payload's real type.
+        # map / map_err: accept a one-parameter lambda literal, a local 1-arg
+        # lambda/fn binding, or a named 1-arg top-level function.
         var mapped: LocalId = receiver_local
         var mapper_ok = false
+        var named_mapper_sym: SymbolId = SymbolId(id: -1)
         match args[0].value.kind:
             case Lambda(mapper_params, mapper_body, _):
                 if mapper_params.len() == 1:
                     val active_payload = self.builtin_result_payload(receiver_local, source_hir, source_mir, source_owner)
                     mapped = self.lower_inline_lambda_with_locals(mapper_params, mapper_body, [active_payload])
                     mapper_ok = true
+            case Var(mapper_sym):
+                var mapper_name = ""
+                if val present_mapper = self.symbols.get_symbol_raw(mapper_sym.id):
+                    mapper_name = present_mapper.name
+                if val called = self.try_lower_result_named_mapper_v1(args[0].value, mapper_sym, mapper_name, receiver_local, source_hir, source_mir, source_owner):
+                    mapped = called
+                    named_mapper_sym = mapper_sym
+                    mapper_ok = true
+            case NamedVar(mapper_sym, mapper_name):
+                if val called = self.try_lower_result_named_mapper_v1(args[0].value, mapper_sym, mapper_name, receiver_local, source_hir, source_mir, source_owner):
+                    mapped = called
+                    named_mapper_sym = mapper_sym
+                    mapper_ok = true
             case _: ()
         if not mapper_ok:
-            mapped = self.builtin_extra_fail_closed("unsupported in stage2: Result.{method}(f) with a mapper that is not a one-parameter lambda literal; pass `\\x: ...` or use match", Some(receiver.span))
+            mapped = self.builtin_extra_fail_closed("unsupported in stage2: Result.{method}(f) with a mapper that is not a one-parameter lambda literal or named function; pass `\\x: ...`, a 1-arg function, or use match", Some(receiver.span))
         var mapped_hir_opt: HirType? = None
         if mapper_ok:
             mapped_hir_opt = self.builtin_result_mapper_hir_type(mapped, receiver.span)
+            if mapped_hir_opt == None and named_mapper_sym.id >= 0 and self.find_local_hir_type(mapped.id) == None:
+                if val declared_ret = self.resolved_call_hir_return_type(named_mapper_sym):
+                    if self.builtin_result_payload_mir(declared_ret) != None:
+                        self.remember_local_hir_type(mapped.id, declared_ret, 0, 0)
+                        mapped_hir_opt = self.builtin_result_mapper_hir_type(mapped, receiver.span)
             if mapped_hir_opt != None:
                 if self.builtin_result_payload_mir(mapped_hir_opt ?? HirType(kind: HirTypeKind.Error, span: receiver.span)) == None:
                     mapped_hir_opt = None

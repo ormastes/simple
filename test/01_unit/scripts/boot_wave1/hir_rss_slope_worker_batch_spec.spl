@@ -1,0 +1,80 @@
+"""
+## Purpose and audience
+Unit test for `hir_phase_rss_slope_retained_bodies_2026-11-19`.
+Exercises `test/05_perf/compiler/hir/hir_rss_slope_budget.shs` in both
+`--selftest` and `--worker-batch-log` modes using synthetic 20-module worker
+batch logs (passing slope, failing slope, mixed workers, and short batch).
+"""
+
+use std.spec.*
+use std.spec.step
+use std.io_runtime.{process_run, file_write}
+use std.nogc_sync_mut.io.process_ops.{resolve_shell_argv, is_posix_shell_argv}
+
+fn run_sh(cmd: text) -> (text, text, i64):
+    val (sh_bin, sh_args) = resolve_shell_argv(cmd)
+    process_run(sh_bin, sh_args)
+
+fn make_batch_log(slope: i64, modules: i64, procs: i64) -> text:
+    var out = ""
+    var s = 1
+    while s <= procs:
+        var d = 0
+        while d < 2:
+            out = out + "[BOOTSTRAP-PHASE] +{s * 1000 + d}ms phase1:load_sources:seeded inputs={modules} rss_kib=600000 peak_kib=600000 retained_objs=0\n"
+            d = d + 1
+        var i = 1
+        while i <= modules:
+            var t = 0
+            while t < 2:
+                val rss = 800000 + i * slope
+                out = out + "[BOOTSTRAP-PHASE] +{s * 1000 + i + t}ms phase3:hir:file:start /src/m{i}.spl module=m{i} rss_kib={rss} peak_kib=0 retained_objs=0\n"
+                t = t + 1
+            i = i + 1
+        s = s + 1
+    out
+
+describe "HIR RSS slope worker-batch scoring":
+    it "passes selftest covering snapshot, phase-log, and 20-module worker-batch modes":
+        val (sh_bin, _args) = resolve_shell_argv("true")
+        expect(is_posix_shell_argv(sh_bin)).to_equal(true)
+        step("Run hir_rss_slope_budget.shs --selftest")
+        val (out, _err, code) = run_sh("sh test/05_perf/compiler/hir/hir_rss_slope_budget.shs --selftest")
+        expect(code).to_equal(0)
+        expect(out).to_contain("selftest PASS — 28 fixture(s)")
+
+    it "scores synthetic 20-module worker-batch logs (pass, fail, mixed, short)":
+        val (tmp_out, _tmp_err, tmp_rc) = run_sh("mktemp -d")
+        expect(tmp_rc).to_equal(0)
+        val tmp = tmp_out.trim()
+        val pass_log = tmp + "/pass.log"
+        val fail_log = tmp + "/fail.log"
+        val mixed_log = tmp + "/mixed.log"
+        val short_log = tmp + "/short.log"
+        expect(file_write(pass_log, make_batch_log(1200, 20, 3))).to_equal(true)
+        expect(file_write(fail_log, make_batch_log(1950, 20, 2))).to_equal(true)
+        expect(file_write(mixed_log, make_batch_log(2100, 20, 1) + make_batch_log(100, 20, 1))).to_equal(true)
+        expect(file_write(short_log, make_batch_log(100, 19, 2))).to_equal(true)
+
+        step("Verify passing 20-module worker batch log (1200 KiB/module <= 1600)")
+        val (p_out, _p_err, p_rc) = run_sh("sh test/05_perf/compiler/hir/hir_rss_slope_budget.shs --worker-batch-log " + pass_log + " 1600 20")
+        expect(p_rc).to_equal(0)
+        expect(p_out).to_contain("PASS — 3 worker batch(es) checked, steepest HIR RSS slope 1200 KiB/module (20 modules,")
+
+        step("Verify failing 20-module worker batch log (1950 KiB/module > 1600)")
+        val (f_out, _f_err, f_rc) = run_sh("sh test/05_perf/compiler/hir/hir_rss_slope_budget.shs --worker-batch-log " + fail_log + " 1600 20")
+        expect(f_rc).to_equal(1)
+        expect(f_out).to_contain("FAIL — 2 worker batch(es) checked, steepest HIR RSS slope 1950 KiB/module (20 modules,")
+
+        step("Verify mixed 20-module worker batch log still fails on steepest worker (2100 KiB/module)")
+        val (m_out, _m_err, m_rc) = run_sh("sh test/05_perf/compiler/hir/hir_rss_slope_budget.shs --worker-batch-log " + mixed_log + " 1600 20")
+        expect(m_rc).to_equal(1)
+        expect(m_out).to_contain("FAIL — 2 worker batch(es) checked, steepest HIR RSS slope 2100 KiB/module (20 modules,")
+
+        step("Verify short 19-module worker batch log returns exit 2 ERROR")
+        val (s_out, _s_err, s_rc) = run_sh("sh test/05_perf/compiler/hir/hir_rss_slope_budget.shs --worker-batch-log " + short_log + " 1600 20")
+        expect(s_rc).to_equal(2)
+        expect(s_out).to_contain("ERROR — nothing was checked (no worker batch with >= 20")
+
+        val (_rm_out, _rm_err, rm_rc) = run_sh("rm -rf " + tmp)
+        expect(rm_rc).to_equal(0)

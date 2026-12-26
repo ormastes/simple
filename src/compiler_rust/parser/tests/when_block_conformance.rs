@@ -326,3 +326,159 @@ fn cfg_arch_pass_rejects_empty_and_handles_non_top_level_and_eof() {
     assert!(sel_exp.balanced && sel_exp.diagnostics.is_empty(), "{sel_exp:?}");
     assert!(!sel_exp.source.contains("only_arm") && sel_exp.source.contains("kept"));
 }
+
+/// Regression test for `seed_cfg_condition_without_architecture_ignored_2026-12-24`:
+/// every non-architecture `@cfg` condition on `fn`, every `@cfg` (arch included)
+/// on `struct`/`class`/`enum`, spaced single-quoted `@cfg(os = 'x')`, and unknown
+/// words in `@cfg` and `@when` must be evaluated (or fail closed), never ignored.
+#[test]
+fn seed_cfg_nonarch_types_spacing_and_unknown_words() {
+    use simple_parser::ast::Node;
+
+    // 1. baremetal on functions
+    let baremetal_src = "@cfg(baremetal)\nfn part() -> i64: 1\n@cfg(not(baremetal))\nfn part() -> i64: 2\n";
+    let linux_bm = select_branches(baremetal_src, "linux", "aarch64");
+    assert!(linux_bm.balanced && linux_bm.diagnostics.is_empty(), "{linux_bm:?}");
+    assert!(linux_bm.source.contains("2") && !linux_bm.source.contains("1"));
+    let parsed_linux_bm = Parser::new_for_target(baremetal_src, "linux", "aarch64").parse().unwrap();
+    assert_eq!(parsed_linux_bm.items.len(), 1);
+    let none_bm = select_branches(baremetal_src, "none", "riscv64");
+    assert!(none_bm.balanced && none_bm.diagnostics.is_empty(), "{none_bm:?}");
+    assert!(none_bm.source.contains("1") && !none_bm.source.contains("2"));
+    let parsed_none_bm = Parser::new_for_target(baremetal_src, "none", "riscv64").parse().unwrap();
+    assert_eq!(parsed_none_bm.items.len(), 1);
+
+    // 2. linux on functions
+    let linux_src = "@cfg(linux)\nfn part() -> i64: 10\n@cfg(not(linux))\nfn part() -> i64: 20\n";
+    let on_linux = select_branches(linux_src, "linux", "aarch64");
+    assert!(on_linux.balanced && on_linux.diagnostics.is_empty(), "{on_linux:?}");
+    assert!(on_linux.source.contains("10") && !on_linux.source.contains("20"));
+    let on_win = select_branches(linux_src, "windows", "x86_64");
+    assert!(on_win.balanced && on_win.diagnostics.is_empty(), "{on_win:?}");
+    assert!(on_win.source.contains("20") && !on_win.source.contains("10"));
+
+    // 3. feature=x on functions (with SIMPLE_FEATURES unset and set)
+    {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = std::env::var("SIMPLE_FEATURES").ok();
+        let feature_src = "@cfg(feature=x)\nfn part() -> i64: 100\n@cfg(not(feature=x))\nfn part() -> i64: 200\n";
+
+        std::env::remove_var("SIMPLE_FEATURES");
+        let off = select_branches(feature_src, "linux", "x86_64");
+        assert!(off.balanced && off.diagnostics.is_empty(), "{off:?}");
+        assert!(off.source.contains("200") && !off.source.contains("100"));
+        assert_eq!(Parser::new_for_target(feature_src, "linux", "x86_64").parse().unwrap().items.len(), 1);
+
+        std::env::set_var("SIMPLE_FEATURES", "other, x");
+        let on = select_branches(feature_src, "linux", "x86_64");
+        assert!(on.balanced && on.diagnostics.is_empty(), "{on:?}");
+        assert!(on.source.contains("100") && !on.source.contains("200"));
+        assert_eq!(Parser::new_for_target(feature_src, "linux", "x86_64").parse().unwrap().items.len(), 1);
+
+        match saved {
+            Some(v) => std::env::set_var("SIMPLE_FEATURES", v),
+            None => std::env::remove_var("SIMPLE_FEATURES"),
+        }
+    }
+
+    // 4. unknown word in @cfg on a function fails closed
+    for src in [
+        "@cfg(no_such_word)\nfn part() -> i64: 1\n@cfg(not(no_such_word))\nfn part() -> i64: 2\n",
+        "@cfg(not(no_such_word))\nfn part() -> i64: 1\n",
+    ] {
+        let sel = select_branches(src, "linux", "x86_64");
+        assert!(!sel.balanced && sel.diagnostics.iter().any(|d| d.contains("no_such_word")), "{sel:?}");
+        let err = Parser::new_for_target(src, "linux", "x86_64").parse().unwrap_err().to_string();
+        assert!(err.contains("no_such_word"), "{err}");
+    }
+
+    // 5. @cfg on struct, class, and enum (architectures included)
+    let enum_src = "\
+@cfg(riscv64)
+enum Kind:
+    Riscv
+@cfg(not(riscv64))
+enum Kind:
+    Other
+";
+    let enum_arm = Parser::new_for_target(enum_src, "linux", "aarch64").parse().unwrap();
+    assert_eq!(enum_arm.items.len(), 1);
+    match &enum_arm.items[0] {
+        Node::Enum(e) => assert_eq!(e.variants.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(), vec!["Other"]),
+        other => panic!("expected enum, got {other:?}"),
+    }
+    let enum_rv = Parser::new_for_target(enum_src, "linux", "riscv64").parse().unwrap();
+    assert_eq!(enum_rv.items.len(), 1);
+    match &enum_rv.items[0] {
+        Node::Enum(e) => assert_eq!(e.variants.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(), vec!["Riscv"]),
+        other => panic!("expected enum, got {other:?}"),
+    }
+
+    let struct_src = "\
+@cfg(x86_64)
+struct Shape:
+    x: i64
+@cfg(not(x86_64))
+struct Shape:
+    y: i64
+";
+    let struct_x86 = Parser::new_for_target(struct_src, "linux", "x86_64").parse().unwrap();
+    assert_eq!(struct_x86.items.len(), 1);
+    match &struct_x86.items[0] {
+        Node::Struct(s) => assert_eq!(s.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), vec!["x"]),
+        other => panic!("expected struct, got {other:?}"),
+    }
+    let struct_arm = Parser::new_for_target(struct_src, "linux", "aarch64").parse().unwrap();
+    assert_eq!(struct_arm.items.len(), 1);
+    match &struct_arm.items[0] {
+        Node::Struct(s) => assert_eq!(s.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), vec!["y"]),
+        other => panic!("expected struct, got {other:?}"),
+    }
+
+    let class_src = "\
+@cfg(linux)
+class Holder:
+    linux_field: i64
+@cfg(not(linux))
+class Holder:
+    other_field: i64
+";
+    let class_linux = Parser::new_for_target(class_src, "linux", "x86_64").parse().unwrap();
+    assert_eq!(class_linux.items.len(), 1);
+    match &class_linux.items[0] {
+        Node::Class(c) => assert_eq!(c.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), vec!["linux_field"]),
+        other => panic!("expected class, got {other:?}"),
+    }
+    let class_win = Parser::new_for_target(class_src, "windows", "x86_64").parse().unwrap();
+    assert_eq!(class_win.items.len(), 1);
+    match &class_win.items[0] {
+        Node::Class(c) => assert_eq!(c.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), vec!["other_field"]),
+        other => panic!("expected class, got {other:?}"),
+    }
+
+    // 6. spaces and single quotes in @cfg(os = 'x')
+    let spaced_ok = "@cfg(os = 'linux')\nfn part() -> i64: 7\n@cfg(not(os = 'linux'))\nfn part() -> i64: 8\n";
+    let spaced_linux = select_branches(spaced_ok, "linux", "x86_64");
+    assert!(spaced_linux.balanced && spaced_linux.diagnostics.is_empty(), "{spaced_linux:?}");
+    assert!(spaced_linux.source.contains("7") && !spaced_linux.source.contains("8"));
+    let spaced_win = select_branches(spaced_ok, "windows", "x86_64");
+    assert!(spaced_win.balanced && spaced_win.diagnostics.is_empty(), "{spaced_win:?}");
+    assert!(spaced_win.source.contains("8") && !spaced_win.source.contains("7"));
+    let spaced_unknown = "@cfg(os = 'x')\nfn part() -> i64: 9\n";
+    let spaced_err = select_branches(spaced_unknown, "linux", "x86_64");
+    assert!(!spaced_err.balanced && spaced_err.diagnostics.iter().any(|d| d.contains("unsupported cfg OS `x`")), "{spaced_err:?}");
+    let spaced_parse_err = Parser::new_for_target(spaced_unknown, "linux", "x86_64").parse().unwrap_err().to_string();
+    assert!(spaced_parse_err.contains("unsupported cfg OS `x`"), "{spaced_parse_err}");
+
+    // 7. unknown word in @when fails closed (error, not warning + false)
+    for src in [
+        "@when(bogus_word):\nfn a() -> i64: 1\n@else:\nfn a() -> i64: 2\n@end\n",
+        "@when(not(bogus_word)):\nfn a() -> i64: 1\n@end\n",
+        "@when(true or bogus_word):\nfn a() -> i64: 1\n@end\n",
+    ] {
+        let sel = select_branches(src, "linux", "x86_64");
+        assert!(!sel.balanced && sel.diagnostics.iter().any(|d| d.contains("bogus_word")), "{sel:?}");
+        let err = Parser::new_for_target(src, "linux", "x86_64").parse().unwrap_err().to_string();
+        assert!(err.contains("bogus_word"), "{err}");
+    }
+}

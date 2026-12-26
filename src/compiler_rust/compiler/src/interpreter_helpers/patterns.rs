@@ -2053,6 +2053,14 @@ fn handle_method_call_with_self_update_inner(
                 let live = env
                     .live_owned_global(obj_name)
                     .flatten()
+                    .or_else(|| {
+                        if env.scope().is_none() {
+                            let owner = current_exec_owner();
+                            crate::interpreter::owned_global(&owner, obj_name)
+                        } else {
+                            None
+                        }
+                    })
                     .or_else(|| MODULE_GLOBALS.with(|cell| cell.borrow().get(obj_name).cloned()));
                 if let Some(v @ Value::Array(_)) = live {
                     env.insert(obj_name.clone(), v);

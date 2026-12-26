@@ -186,6 +186,47 @@ impl Lowerer {
             )
     }
 
+    /// Bind named arguments, fill omitted default arguments, and check
+    /// positional arity for a call resolved through a module namespace
+    /// (`ns.f(...)` / `alias.f(...)`), matching `lower_call` for direct calls.
+    /// Returns the lowered argument list and whether it is known to be in
+    /// declared parameter slot order.
+    fn bind_module_call_args(
+        &mut self,
+        callee: &str,
+        args: &[ast::Argument],
+        mut args_hir: Vec<HirExpr>,
+        ctx: &mut FunctionContext,
+    ) -> LowerResult<(Vec<HirExpr>, bool)> {
+        let has_named = args.iter().any(|a| a.name.is_some());
+        let has_spread = args.iter().any(|a| matches!(a.value, Expr::Spread(_)));
+        let Some(params) = self.fn_param_defaults.get(callee).cloned() else {
+            return Ok((args_hir, !has_named));
+        };
+        if !has_named {
+            let names = self.fn_param_names.get(callee).cloned();
+            let is_variadic = names.as_ref().is_some_and(Vec::is_empty) && !params.is_empty();
+            if !has_spread && !is_variadic {
+                self.fill_omitted_default_args(callee, &params, &mut args_hir, ctx)?;
+            }
+            if let Some(names) = names.as_deref() {
+                Self::check_positional_call_arity(callee, names, Some(&params), args_hir.len(), has_spread)?;
+            }
+            return Ok((args_hir, !is_variadic));
+        }
+        let Some(names) = self.fn_param_names.get(callee).cloned() else {
+            return Err(LowerError::Unsupported(format!(
+                "call to `{callee}` uses named arguments but its parameter names are unknown here; \
+                 pass the arguments positionally"
+            )));
+        };
+        if names.is_empty() {
+            return Ok((args_hir, false));
+        }
+        args_hir = self.bind_named_call_args(callee, &names, &params, args, args_hir, ctx)?;
+        Ok((args_hir, true))
+    }
+
     /// `f(a.pop())` into a parameter of the plain type `T`: refused, also for a
     /// full array (decision 21, amendment 1). The text is the one of the
     /// self-hosted MIR (`call_arg_optional_into_non_optional_message`). A join
@@ -2256,8 +2297,11 @@ impl Lowerer {
                     if let Some(row) = self.method_param_borrowed.get(&qualified).cloned() {
                         self.method_param_borrowed.entry(target.clone()).or_insert(row);
                     }
-                    let mut args_hir = self.lower_call_args(args, ctx)?;
-                    if args.iter().all(|a| a.name.is_none() && !matches!(a.value, Expr::Spread(_)))
+                    let lowered_args = self.lower_call_args(args, ctx)?;
+                    let (mut args_hir, args_in_slot_order) =
+                        self.bind_module_call_args(&target, args, lowered_args, ctx)?;
+                    if args_in_slot_order
+                        && !args.iter().any(|a| matches!(a.value, Expr::Spread(_)))
                         && args_hir.iter().any(|a| self.arg_needs_presence_narrowing(a, ctx))
                     {
                         if self.method_param_type_names.contains_key(&qualified) {
@@ -2309,8 +2353,11 @@ impl Lowerer {
                 // doc/08_tracking/bug/jit_module_namespace_member_access_unresolved_2026-11-13.md
                 if let Some(target) = self.resolve_flatten_namespace_callable(recv_name, method) {
                     self.gate_private_namespace_ref(recv_name, method);
-                    let mut args_hir = self.lower_call_args(args, ctx)?;
-                    if args.iter().all(|a| a.name.is_none() && !matches!(a.value, Expr::Spread(_)))
+                    let lowered_args = self.lower_call_args(args, ctx)?;
+                    let (mut args_hir, args_in_slot_order) =
+                        self.bind_module_call_args(&target, args, lowered_args, ctx)?;
+                    if args_in_slot_order
+                        && !args.iter().any(|a| matches!(a.value, Expr::Spread(_)))
                         && args_hir.iter().any(|a| self.arg_needs_presence_narrowing(a, ctx))
                     {
                         let bare_fallback = (!self.own_declared_function_names.contains(method)
@@ -4801,6 +4848,21 @@ impl Lowerer {
                 },
                 "join" => Some(TypeId::STRING),
                 "slice" | "filter" => Some(receiver.ty),
+                // `concat` returns a new dynamic-length array of the same
+                // element type (strip any fixed size since the length grows).
+                // Without this entry the result was untyped, so a chained
+                // `x.concat(x).concat(x)` or `val p = x.concat(x); p.concat(x)`
+                // lost its array type and MIR sent the second `concat` to the
+                // text function, returning nil (len -1).
+                // Bug: seed_jit_second_concat_on_a_list_gives_no_list_2026-12-25.
+                "concat" if hir_args.len() == 1 => match self.module.types.get(receiver.ty) {
+                    Some(HirType::Array { size: None, .. }) => Some(receiver.ty),
+                    Some(HirType::Array { element, size: Some(_) }) => {
+                        let element = *element;
+                        Some(self.module.types.register(HirType::Array { element, size: None }))
+                    }
+                    _ => None,
+                },
                 "map" => hir_args.first().map(|callback| {
                     let element = match self.module.types.get(callback.ty) {
                         Some(HirType::Function { ret, .. }) => *ret,

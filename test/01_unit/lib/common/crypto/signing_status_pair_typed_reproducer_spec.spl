@@ -1,0 +1,77 @@
+# @cover src/lib/common/crypto/signature_sffi.spl
+# Reproducer for signing_status_pair_untyped_native_2026-12-24:
+# fixed-key Ed25519 and ECDSA P-256 / JWT ES256 signing through the typed
+# `(i64, [u8])` descriptor wrappers, plus damaged-key refusal across all four
+# runtime-backed signing functions.
+
+use std.spec.*
+use std.common.crypto.signature_sffi.{
+    ed25519_sign_pkcs8_checked,
+    ed25519_verify_native_checked,
+    ecdsa_p256_sign_checked,
+    ecdsa_p256_verify,
+    rsa_sha256_sign_checked,
+    rsa_sha512_sign_checked
+}
+use std.common.jwt.sign.{jwt_sign_es256, jwt_verify_signature_es256}
+
+fn _hex_nibble_val(b: i64) -> i64:
+    if b >= 48 and b <= 57: return b - 48
+    if b >= 97 and b <= 102: return b - 87
+    if b >= 65 and b <= 70: return b - 55
+    return -1
+
+fn _hex_to_u8(s: text) -> [u8]:
+    var out: [u8] = []
+    var i: i64 = 0
+    while i + 1 < s.len():
+        out.push(((_hex_nibble_val(s.byte_at(i)) * 16) + _hex_nibble_val(s.byte_at(i + 1))) as u8)
+        i = i + 2
+    out
+
+# RFC 8032 §7.1 TEST 1 PKCS#8 v1 DER private key + 32-byte public key + signature.
+val _ED_PKCS8_HEX = "302e020100300506032b6570042204209d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+val _ED_PUB_HEX = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+val _ED_SIG_HEX = "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+
+# RFC 6979 P-256 test key (PKCS#8 v1 DER + SPKI DER).
+val _P256_PKCS8_HEX = "308187020100301306072a8648ce3d020106082a8648ce3d030107046d306b0201010420c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721a1440342000460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299"
+val _P256_SPKI_HEX = "3059301306072a8648ce3d020106082a8648ce3d0301070342000460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299"
+
+val _BAD_PKCS8: [u8] = [0x30u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8]
+
+describe "signing_status_pair_untyped_native reproducer":
+    it "produces exact RFC 8032 TEST 1 bytes for Ed25519 PKCS#8 signing":
+        val pkcs8 = _hex_to_u8(_ED_PKCS8_HEX)
+        val pubkey = _hex_to_u8(_ED_PUB_HEX)
+        val expected_sig = _hex_to_u8(_ED_SIG_HEX)
+        val msg: [u8] = []
+        val res = ed25519_sign_pkcs8_checked(pkcs8, msg)
+        expect(res.is_ok()).to_equal(true)
+        val sig = res.unwrap()
+        expect(sig).to_equal(expected_sig)
+        expect(ed25519_verify_native_checked(pubkey, msg, sig).unwrap()).to_equal(true)
+
+    it "signs and verifies ECDSA P-256 and JWT ES256 with fixed key":
+        val pkcs8 = _hex_to_u8(_P256_PKCS8_HEX)
+        val spki = _hex_to_u8(_P256_SPKI_HEX)
+        val msg: [u8] = [0x73u8, 0x61u8, 0x6du8, 0x70u8, 0x6cu8, 0x65u8]
+        val sig_res = ecdsa_p256_sign_checked(pkcs8, msg)
+        expect(sig_res.is_ok()).to_equal(true)
+        val sig = sig_res.unwrap()
+        expect(sig.len()).to_equal(64)
+        expect(ecdsa_p256_verify(spki, msg, sig).unwrap()).to_equal(true)
+        val payload = "{\"sub\":\"w1\"}"
+        val jwt_res = jwt_sign_es256(payload, pkcs8)
+        expect(jwt_res.is_ok()).to_equal(true)
+        val verified = jwt_verify_signature_es256(jwt_res.unwrap(), spki)
+        expect(verified.is_ok()).to_equal(true)
+        expect(verified.unwrap()).to_equal(payload)
+
+    it "rejects damaged PKCS#8 keys with Err across all four checked signers and JWT ES256":
+        val msg: [u8] = [0x61u8, 0x62u8, 0x63u8]
+        expect(ed25519_sign_pkcs8_checked(_BAD_PKCS8, msg).is_err()).to_equal(true)
+        expect(ecdsa_p256_sign_checked(_BAD_PKCS8, msg).is_err()).to_equal(true)
+        expect(rsa_sha256_sign_checked(_BAD_PKCS8, msg).is_err()).to_equal(true)
+        expect(rsa_sha512_sign_checked(_BAD_PKCS8, msg).is_err()).to_equal(true)
+        expect(jwt_sign_es256("{\"sub\":\"w1\"}", _BAD_PKCS8).is_err()).to_equal(true)

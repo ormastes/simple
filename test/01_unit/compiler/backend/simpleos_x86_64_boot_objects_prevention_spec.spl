@@ -1,0 +1,58 @@
+# @tag:unix
+"""
+## Purpose and audience
+Prevention check for simpleos_x86_64_link_leaves_out_boot_files_2026-12-24:
+verifies SIMPLEOS_X86_64_BOOT_ASM and SIMPLEOS_X86_64_BOOT_C include all 12
+real boot files (keeping auto_stubs.c separate), compiles all 12 with clang
+for x86_64-unknown-none-elf, and checks that all 7 regression symbols are
+defined as strong T symbols in the compiled objects.
+Needs `sh`, `clang`, and `llvm-nm` (or `nm`).
+"""
+# @cover src/compiler/70.backend/backend/simpleos_native_linkers.spl
+# bug: doc/08_tracking/bug/db/simpleos_x86_64_link_leaves_out_boot_files_2026-12-24.sdn
+
+use std.spec
+use std.spec.step
+use std.nogc_sync_mut.io_runtime.{file_read}
+use std.nogc_sync_mut.io.process_ops.{shell}
+
+val WORK = "build/x86_64_boot_objects_prevention_spec"
+val BOOT_DIR = "examples/09_embedded/simple_os/arch/x86_64/boot"
+
+describe "SimpleOS x86_64 boot objects":
+    it "lists all 12 real boot files in simpleos_native_linkers.spl and keeps auto_stubs.c separate":
+        step("given simpleos_native_linkers.spl when inspected then SIMPLEOS_X86_64_BOOT_ASM and BOOT_C hold all 12 real boot files")
+        val src = file_read("src/compiler/70.backend/backend/simpleos_native_linkers.spl")
+        for name in ["crt0.s", "context_switch.s", "enter_user_first.s", "syscall_entry.s", "ap_trampoline.s",
+                     "baremetal_stubs.c", "baremetal_boot_stdout.c", "runtime_service_owners.c",
+                     "freestanding_value_registry.c", "type_stubs.c", "primitives.c", "rt_extras.c"]:
+            expect(src.contains("\"" + name + "\"")).to_equal(true)
+        expect(src.contains("auto_stubs.o stays out of this list")).to_equal(true)
+
+    it "compiles all 12 boot files and defines strong T bodies for the 7 regression symbols":
+        step("given the 12 x86_64 boot files when compiled with clang then all 7 regression symbols are strong T symbols")
+        val asm_files = ["crt0.s", "context_switch.s", "enter_user_first.s", "syscall_entry.s", "ap_trampoline.s"]
+        val c_files = ["baremetal_stubs.c", "baremetal_boot_stdout.c", "runtime_service_owners.c",
+                       "freestanding_value_registry.c", "type_stubs.c", "primitives.c", "rt_extras.c"]
+        val mkdir_res = shell("rm -rf {WORK} && mkdir -p {WORK}")
+        expect(mkdir_res.exit_code).to_equal(0)
+        for name in asm_files:
+            val res = shell("clang --target=x86_64-unknown-none-elf -c {BOOT_DIR}/{name} -o {WORK}/{name}.o")
+            expect(res.exit_code).to_equal(0)
+        for name in c_files:
+            val res = shell("clang --target=x86_64-unknown-none-elf -ffreestanding -fno-builtin -fno-stack-protector -mno-red-zone -mcmodel=kernel -I {BOOT_DIR} -c {BOOT_DIR}/{name} -o {WORK}/{name}.o")
+            expect(res.exit_code).to_equal(0)
+        val checks: [[text]] = [
+            ["context_switch.s.o", "rt_x86_64_context_switch"],
+            ["enter_user_first.s.o", "rt_x86_enter_user_first"],
+            ["syscall_entry.s.o", "kernel_syscall_entry_asm"],
+            ["primitives.c.o", "rt_text_find"],
+            ["primitives.c.o", "ptr_add"],
+            ["rt_extras.c.o", "rt_slice_text_bytes"],
+            ["baremetal_boot_stdout.c.o", "rt_stdout_write"]
+        ]
+        for row in checks:
+            val obj = row[0]
+            val sym = row[1]
+            val nm_res = shell("nm {WORK}/{obj} | awk '$2 == \"T\" && $3 == \"{sym}\" {{ print $3, $2 }}'")
+            expect(nm_res.stdout.trim()).to_equal(sym + " T")

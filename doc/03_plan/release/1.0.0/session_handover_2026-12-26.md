@@ -1,0 +1,277 @@
+# Release 1.0.0 Session Handover (2026-12-26)
+
+This document captures the complete remaining work on `ormastes/simple` `release/1.0.0` (external CI, queued PRs, bug/TODO backlog, SimpleOS ports, and pending owner decisions) so work can resume cleanly on a **different host** (Windows, Linux, or macOS).
+
+Anchor commits at handover sync time:
+- `ormastes/simple` `origin/release/1.0.0`: `24d99a56015ef8e257100ff1a453fd999638c2ea` (PR #21230 merged)
+- `ormastes/simple-os` `origin/main` (read-only port source): `55d93876d1cfaa64823483b24fb0fd0b02fb5a20` (PR #343 merged)
+
+---
+
+## 1. New-Host Bootstrap & Mandatory Rules
+
+### Repositories & Auth
+```sh
+git clone -b release/1.0.0 https://github.com/ormastes/simple.git
+git clone -b main https://github.com/ormastes/simple-os.git   # read-only source for forward-ports
+git clone -b main https://github.com/ormastes/simply.git
+gh auth login
+```
+
+Always clear env token overrides when using `gh` keyring auth:
+```sh
+# bash
+unset GITHUB_TOKEN GH_TOKEN
+export MUST_CHECK_PUSH_BUDGET_S=3600
+```
+```powershell
+# PowerShell 5.1
+$env:GITHUB_TOKEN = $null
+$env:GH_TOKEN = $null
+$env:MUST_CHECK_PUSH_BUDGET_S = "3600"
+```
+
+### Mandatory Host-Wide Simple Build Policy
+- **Default build mode**: `file -> obj` via `simple_build_runner` only.
+- **Forbidden** unless diagnosing a phased-only bug with explicit `SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1`: `--build-mode=phased`, `--compile-mode=shard`, `--parse-sharding`, `SIMPLE_FILE_WORKERS=0`, `SIMPLE_HIR_SHARDING=1`, `SIMPLE_MIR_SHARDING=1`, `SIMPLE_PARSE_SHARDING`, `SIMPLE_BOOTSTRAP=1`.
+- **Toolchain**: Clang only.
+- **Native compiler install (do NOT rebuild from Rust seed unnecessarily)**:
+  ```sh
+  sh scripts/release/deploy-gh-rc-local.shs
+  ```
+
+### Working Conventions & Ratchets
+- Never commit directly to `release/1.0.0`; always use a dedicated git worktree and branch.
+- **Never** use bare `git stash`, `--no-verify`, or draft PRs for ready work.
+- **Never** put `@` characters in commit messages or PR bodies on `ormastes/simple`.
+- **Never** touch `scripts/bootstrap/*`, `.spipe/spipe`, or draft PRs `#20690`, `#20880`, `#20884` without explicit owner approval.
+- After editing any sharded `.sdn` file under `doc/08_tracking/bug/db/` or `doc/08_tracking/todo/`, reseal and remove the stale `.csm` sidecar:
+  ```sh
+  sh scripts/check/reseal-sdn-crc32.shs <path/to/file.sdn>
+  git rm -f <stale .csm if tracked>
+  ```
+- Frozen-legacy updates (for example `src/os/` or `examples/09_embedded/simple_os/`) require an authorized commit trailer such as `Allow-Frozen-Legacy-Update: simple-os` or `Allow-Frozen-Legacy-Update: simple-os-examples`.
+- Fast pre-push ratchet checks:
+  ```sh
+  sh scripts/check/check-sdn-crc32-sealed.shs --no-selftest --presence HEAD^..HEAD
+  sh scripts/check/check-bug-close-evidence.shs HEAD^..HEAD
+  sh scripts/check/check-bug-db-table-shape.shs
+  sh scripts/check/check-text-len-unit-mix.shs --changed origin/release/1.0.0..HEAD
+  sh scripts/check/check-raw-sffi-unsafe-ratchet.shs --base origin/release/1.0.0 --rev HEAD
+  sh scripts/check/check-primitive-api-added.shs --changed origin/release/1.0.0..HEAD
+  sh scripts/check/check-nil-outside-unsafe-added.shs --changed origin/release/1.0.0..HEAD
+  sh scripts/check/check-continuity-proven-setters.shs --changed origin/release/1.0.0..HEAD
+  sh scripts/check/check-frozen-migrated-sources.shs --range HEAD^..HEAD
+  ```
+- Fast local unit-spec runner recipe on Linux / WSL tmpfs (keep `TMPDIR` on tmpfs if host `/tmp` is read-only):
+  ```sh
+  export TMPDIR=/dev/shm/simple_tmp
+  mkdir -p "$TMPDIR"
+  timeout 90 bin/simple test <spec_path.spl>
+  ```
+
+---
+
+## 2. Completed Milestones (Through 2026-12-26)
+
+- **87+ PRs merged onto `release/1.0.0`** across SimpleOS forward-ports, bugfixes, and CI speedups (all verified ancestors of `origin/release/1.0.0`, remote branches cleaned up).
+- **CI speedup landed (`#21107`, `2874d2ead8659`)**: eliminated duplicate 80-selftest + 4 product-check runs in `.github/workflows/required-gates.yml`, overlapped `tier=job` with `Fast push-tier`, and added `release/**` `cancel-in-progress` to `repo-hygiene.yml` and `pure-simple-shs-cleanroom-gate.yml` (keeping `main` non-cancelling). End-to-end PR merge times dropped to **~8m32s - 9m35s**.
+- **All actionable strictly-Windows-only open bugs fixed -> `verification_pending`**:
+  - `#21089` (`windows_stage2_tests_exceed_hosted_job_limit_2026-12-23`, P1, Stage 2 cache restore/save in `windows-build.yml`)
+  - `#21119` (`TODO 1267` non-ASCII Windows UTF-8 package root, `wm_scene_registry_names_unknown_field_2026-12-26`, `wm_theme_bootstrap_contract_spec_red_10_of_12_2026-12-25`, honest receipt for `windows_p4_scv_admission_compiler_import_rss_2026_11_30`)
+  - `#21124` (`bootstrap_stage2_seed_parent_retention_oom_2026-10-22`, P3, streaming `.o` + bounded worker cache + TLS cache clear)
+  - `#21142` (`directx_resident_report_cannot_qualify_2026-12-25`, `seed_rust_build_not_reproducible_2026-11-02`, `rss_static_ceiling_52gib_request_2026-11-14`)
+
+---
+
+## 3. In-Flight Wave at Handover Time
+
+Check live state first with:
+```sh
+gh pr list -R ormastes/simple --base release/1.0.0 --state open --json number,title,headRefName,headRefOid,mergeStateStatus,statusCheckRollup
+```
+
+| Item | Branch / PR | Scope & Notes |
+| --- | --- | --- |
+| **CI unblock (2 lines)** | **MERGED** PR `#21202` | Removes 2 stale lines on `release/1.0.0` in `scripts/check/private_import_baseline.txt`. |
+| **Bugfix B1** | **MERGED** PR `#21173` | Fixes `agent_dashboard_poll_calls_missing_update_from_event_2026-12-24` + cuts 4,630-shard bug DB readonly load from 9.24 GB to 1.70 GB (`workaround_annotation_spec_needs_more_than_4gb_2026-12-25`). |
+| **Bugfix B3** | **MERGED** PR `#21182` | 3 P1/P2 HIR/typecheck/MIR bugs (`untyped_parameter_beside_default_not_tagged_from_surface_2026-12-24`, `u64_list_plus_list_of_other_type_accepted_2026-12-24`, `typed_fn_pointer_call_passes_raw_word_to_untyped_parameter_2026-12-24`). |
+| **Bugfix B4** | **MERGED** + follow-up PR `#21226` | `engine2d_damaged_redraw_draws_translucent_image_twice_2026-12-24` (`draw_ir_adv_spec.spl` 72/72) + `exists_check_on_plain_number_is_false_for_three_2026-12-25` (`verification_pending`). Follow-up PR `#21226` added `not expr.implicit_option_binding` guard in MIR (`exists_on_plain_scalar_prevention_spec.spl` 4/4) and folded non-optional primitive scalars in Rust seed `lower_condition`/`lower_exists_check` (`cargo check` exit 0). (`dashboard_cli_refuses_fourteen_documented_subcommands_2026-12-24` left `open` pending owner decision.) |
+| **SimpleOS `#270`** | **MERGED** PR `#21188` | Remaining 4 files from `#270` (`x86_64/boot/baremetal_stubs.c`, `spawn_binary_kernel_abi_spec.spl`, `program_bounds_spec.spl`, `program_bounds.c`). |
+| **SimpleOS `#340`** | **MERGED** PR `#21189` | Swap acts for kernel page table only. |
+| **SimpleOS `#341`** | **MERGED** PR `#21193` | Update capability and task records in place (10 files, 137/137 specs). |
+| **Wave 1 core bootstrap** | **MERGED** PR `#21180` | Wave 1 core parallel bootstrap fixes (L2-L6). Follow-up PR `#21228` (`work/rel100-boot-w1-hotfix-20261226`) open from separate session. |
+| **Bug DB full load** | **MERGED** PR `#21224` (`f672f653506`) | Fixes `bug_database_full_load_needs_over_6_gb_2026-12-25` (`open` -> `verification_pending`) via copy-on-first-write `_snapshot_bug_baseline` + per-id `_bug_shard_db_for_id` (4,630-shard `load_bug_database_checked`: `LOADED_OK` in `16.3s`, `2,296.3 MB` peak RSS on Windows seed `6dcf65e28bf3`), plus repairs live 6-col `bug_closure` header in `simpleos_ended_jobs_and_orphans_leave_things_behind_2026-12-25.sdn` (from `#21210`). Also `#21216` (`BugDatabase.all_bugs()` O(N)) landed/closed. |
+| **SimpleOS `#265`** | **MERGED** PR `#21230` (`24d99a56015`) | Reconciled all 29 files of `35ec7cc4`: all kernel code, arm64 `baremetal_stubs.c`, and `vmm_shared_mmap_spec.spl` refused-range test already present/superseded (`vmm_shared_mmap_spec` 46/46, `execve_spec` 8/8); ported remaining 2 doc/evidence files. Skipped `arm64_open_truncate_spec.spl` (missing `scripts/check/check-arm64-kernel-pages.shs`). |
+| **P0 Ownership Flow** | **MERGED** PR `#21209` | Recorded 2026-12-26 receipts and marked `ownership_flow_transfer_refinement_verification_2026-11-07` `blocked` on Lean 4.30. |
+
+Also merged from concurrent sessions: `#21190`, `#21192`, `#21194`–`#21201`, `#21203` (this doc), `#21204`, `#21205`, `#21208`, `#21210`, `#21211`, `#21221`, `#21223`.
+Only open PR on `release/1.0.0` at sync time: `#21228` (`work/rel100-boot-w1-hotfix-20261226`, separate session).
+
+---
+
+## 4. External CI — Full Remaining Queue & Runbooks
+
+### 4.1 SDK `sdk-1.0.0-rc.2` Release (`TODO 1596`, `sdk_downloads_point_at_deleted_release_no_published_release_2026-12-21`)
+User pre-approved: **ship `sdk-1.0.0-rc.2` without `smf-run`, no extra approval step needed**.
+
+1. Check `platform-wide-tools-rc.yml` run **`51886239397`** (queued since `2026-12-26T03:33:42Z`):
+   ```sh
+   gh run view 51886239397 -R ormastes/simple --json status,conclusion,createdAt,updatedAt,jobs
+   ```
+2. Once `51886239397` succeeds, check for any existing `sdk-release.yml` run FIRST (avoid duplicate dispatch):
+   ```sh
+   gh run list -R ormastes/simple --workflow sdk-release.yml -L 3
+   ```
+3. Run dry-run (`publish=false`), then publish (`publish=true`, `advance_index=true`) targeting `sdk-1.0.0-rc.2` at commit `4c7b648b53d18a2c19e631a76b28204191ebf08c`:
+   ```sh
+   gh workflow run sdk-release.yml -R ormastes/simple --ref release/1.0.0 \
+     -f release_tag=sdk-1.0.0-rc.2 \
+     -f commit=4c7b648b53d18a2c19e631a76b28204191ebf08c \
+     -f publish=false \
+     -f advance_index=false
+   # After green dry-run:
+   gh workflow run sdk-release.yml -R ormastes/simple --ref release/1.0.0 \
+     -f release_tag=sdk-1.0.0-rc.2 \
+     -f commit=4c7b648b53d18a2c19e631a76b28204191ebf08c \
+     -f publish=true \
+     -f advance_index=true
+   ```
+4. Trigger `ormastes/simply` index/ecosystem workflows and verify locally:
+   ```sh
+   gh workflow run daily-update.yml -R ormastes/simply
+   gh workflow run spm-ecosystem-check.yml -R ormastes/simply
+   spm sdk list --channel=rc
+   ```
+5. Update `TODO 1596` and `sdk_downloads_point_at_deleted_release_no_published_release_2026-12-21` with the verified release receipts and reseal.
+
+### 4.2 Windows Phase Ladder & Stage 4 Rebuilds
+- Active run: `phase-ladder.yml` run **`51900718570`** (`windows-x86_64`, `fresh=false`, `publish=false`, `in_progress` since `2026-12-26T05:06:28Z`).
+  ```sh
+  gh run view 51900718570 -R ormastes/simple --json status,conclusion,updatedAt,jobs
+  ```
+- Phase 3-4 climb with `publish=true` or patching protected `scripts/bootstrap/phase-ladder-resume.shs` requires owner approval (Section 6).
+- Once a rebuilt Stage 4 compiler artifact is produced, use it to re-run and close the `592` `verification_pending` bug shards (including `stage2_run_whole_compiler_closure_hir_rss_over_10g_2026-12-13` and all Windows/MIR/HIR/SimpleOS fixes).
+
+### 4.3 Safe CI Queue-Drain Script (Cancel Only Zombies & Superseded Pushes)
+If GitHub Actions accumulates stale queued runs, cancel ONLY zombie `pull_request` runs (closed/merged PR heads) and superseded `release/1.0.0` `push` runs (`rid > 50000000000`), strictly preserving open PR heads, `51886239397`, `51900718570`, all `workflow_dispatch` runs, and the latest `release/1.0.0` HEAD:
+```sh
+python3 - <<'PY'
+import json, subprocess
+
+PROTECTED = {51886239397, 51900718570}
+
+def gh(*args):
+    return subprocess.check_output(["gh", *args], text=True)
+
+open_prs = json.loads(gh("pr", "list", "-R", "ormastes/simple", "--base", "release/1.0.0", "--state", "open", "--json", "headRefOid"))
+open_shas = {p["headRefOid"] for p in open_prs}
+latest_rel = gh("api", "repos/ormastes/simple/git/ref/heads/release/1.0.0", "--jq", ".object.sha").strip()
+
+runs = json.loads(gh("run", "list", "-R", "ormastes/simple", "--status", "queued", "-L", "200",
+                     "--json", "databaseId,event,headBranch,headSha,workflowName"))
+for r in runs:
+    rid = r["databaseId"]
+    if rid <= 50000000000 or rid in PROTECTED or r["event"] == "workflow_dispatch":
+        continue
+    if r["event"] == "pull_request" and r["headSha"] not in open_shas:
+        print("CANCEL zombie PR run:", rid, r["workflowName"], r["headSha"][:10])
+        subprocess.run(["gh", "run", "cancel", str(rid), "-R", "ormastes/simple"])
+    elif r["event"] == "push" and r["headBranch"] == "release/1.0.0" and r["headSha"] != latest_rel:
+        print("CANCEL superseded release push:", rid, r["workflowName"], r["headSha"][:10])
+        subprocess.run(["gh", "run", "cancel", str(rid), "-R", "ormastes/simple"])
+PY
+```
+
+---
+
+## 5. Non-CI Remaining Work (Complete Inventory)
+
+### 5.1 SimpleOS Forward-Port Queue (`ormastes/simple-os` -> `ormastes/simple`)
+- Check for any PRs newer than `#343` (`55d93876`):
+  ```sh
+  git -C /path/to/simple-os fetch origin main
+  git -C /path/to/simple-os log --oneline 55d93876..origin/main
+  ```
+- Already ported / reconciled: `#265` (PR `#21230`), `#270` (PR `#21188`), `#276`, `#282`, `#340` (PR `#21189`), `#341` (PR `#21193`).
+- Deferred (blocked on deferred commit `564aed44`): `#227`, `#251`, **`#342`** (`5aaacf44`), **`#343`** (`55d93876` — `compositor/engine2d_wm_frame_executor.spl` requires `564aed44`, `f0822151`, and `183fdecf`).
+
+### 5.2 Bug & TODO Database (`doc/08_tracking/bug/db/*.sdn`, `4,630` shards)
+Live counts at `24d99a56015` (before this docs PR):
+- `closed`: **3,186**
+- `open`: **746** (`P0`: **1**, `P1`: **229**, `P2`: **322**, `P3`: **193**, `P4`: **1**)
+- `verification_pending`: **592**
+- `fixed`: **63**, `blocked`: **25**, `in_progress`: **12**, other states: **6**
+
+#### Remaining Open P0 Bug (1)
+1. `seed_llvm_imported_return_type_lost_2026-12-25` — Seed LLVM drops the result type of an imported function (`f64`, `f32`, `u64`). (`ownership_flow_transfer_refinement_verification_2026-11-07` moved to `blocked` on Lean 4.30 in PR `#21209`.)
+
+#### Notable Blocked / External-Owner Bugs (Do NOT force-fix on `ormastes/simple`)
+- `windows_p4_scv_admission_compiler_import_rss_2026_11_30` (P2) — honest receipt landed in `#21119`; `REQ-SCV-ADMITTED-MEMO-006` intentionally preserves scoped reclamation; closure-RSS half duplicates `stage2_run_whole_compiler_closure_hir_rss_over_10g_2026-12-13` (already `verification_pending`).
+- `freebsd_qemu_check_windows_host_prereq_2026-12-24` (P3) — host-blocked on missing `rsync` on Windows + no offline admitted FreeBSD qcow2 media.
+- `dashboard_cli_refuses_fourteen_documented_subcommands_2026-12-24` — blocked on owner decision (dashboard migrated to `ormastes/simple-ide`).
+- `caret_gateway_question_mark_passes_parser_error_2026-12-25` — frozen `phase1_frozen` owner (`ormastes/simple-caret-suite`).
+
+#### Live Bug DB Audit Script (Works on Any Host)
+```sh
+python3 - <<'PY'
+import csv, collections, subprocess
+
+files = [f for f in subprocess.check_output(
+    ["git", "ls-tree", "-r", "--name-only", "origin/release/1.0.0", "doc/08_tracking/bug/db/"],
+    text=True).splitlines() if f.endswith(".sdn")]
+p = subprocess.Popen(["git", "cat-file", "--batch"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+out, _ = p.communicate("".join(f"origin/release/1.0.0:{f}\n" for f in files).encode())
+st_cnt, sev_cnt, idx = collections.Counter(), collections.Counter(), 0
+for f in files:
+    nl = out.index(b"\n", idx)
+    size = int(out[idx:nl].split()[2])
+    body = out[nl+1:nl+1+size].decode("utf-8", "replace")
+    idx = nl + 1 + size + 1
+    lines = [ln for ln in body.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+    for i, ln in enumerate(lines):
+        if "|" in ln and "status" in ln and "id" in ln and i + 1 < len(lines):
+            cols = [c.strip() for c in ln.split("|")[1].split(",")]
+            row = next(csv.reader([lines[i+1].strip()], skipinitialspace=True))
+            d = dict(zip(cols, row))
+            st_cnt[d.get("status", "unknown")] += 1
+            if d.get("status") == "open":
+                sev_cnt[d.get("severity", "?")] += 1
+            break
+print("STATUS:", st_cnt.most_common())
+print("OPEN_BY_SEV:", sorted(sev_cnt.items()))
+PY
+```
+
+### 5.3 Closing `verification_pending` Shards After CI/Stage 4 Rebuilds
+1. Run the shard's reproducer + prevention specs against the rebuilt Stage 4 / CI artifact.
+2. Confirm both reproducer and prevention specs exist on disk (enforced by `check-bug-close-evidence.shs`).
+3. Transition `status` from `verification_pending` -> `closed`, record the verified receipt commit/run ID, run `sh scripts/check/reseal-sdn-crc32.shs <shard.sdn>`, remove any stale `.csm`, and land in batches.
+
+---
+
+## 6. Pending Owner Decisions (Do NOT Act Without Explicit Approval)
+
+| # | Decision Item | Status / Constraint |
+| --- | --- | --- |
+| 1 | `typed_queue_memory_bytes` per typed-queue task | Needs numeric budget decision |
+| 2 | Phase-ladder `publish=true` OR patching protected `scripts/bootstrap/phase-ladder-resume.shs` to honor `inputs.commit` | Protected script + release publish gate |
+| 3 | Protected `scripts/bootstrap/resolve-bootstrap-compiler.shs` | Protected P3/P4 bootstrap script |
+| 4 | Draft PRs `#20690`, `#20880`, `#20884` | Leave untouched |
+| 5 | `dashboard_cli_refuses_fourteen_documented_subcommands_2026-12-24` | Repair compatibility copy here vs remove (`ormastes/simple-ide` owns dashboard) |
+| 6 | `config/bootstrap/windows-msvc.sdn` deadlock | Owner bootstrap-config decision |
+| 7 | Forward-port CI fixes (`#21107`, baseline cleanup) from `release/1.0.0` to `main` | Branch policy decision |
+| 8 | `git gc` / repack on primary repo | Repo maintenance decision |
+| 9 | WSL `ubuntu-p2` rootfs `emergency_ro` fsck (`TODO 986`) | Note: `/tmp` is read-only on old Windows host; workaround is `TMPDIR=/dev/shm/...` |
+| 10 | Windows `TODO 1579` (OD-4) | Needs owner disposition |
+
+---
+
+## 7. Recommended First-Hour Checklist on the New Host
+
+1. Clone repos, configure `gh` auth, unset `GITHUB_TOKEN`/`GH_TOKEN`, set `MUST_CHECK_PUSH_BUDGET_S=3600`, deploy native `simple` via `sh scripts/release/deploy-gh-rc-local.shs`.
+2. Check Section 3 / open PRs (`#21228` from separate session).
+3. Check `platform-wide-tools-rc.yml` run `51886239397` -> execute Section 4.1 to ship `sdk-1.0.0-rc.2`.
+4. Check `phase-ladder.yml` run `51900718570` -> follow up on Phase 3-4 / owner decisions.
+5. Check `ormastes/simple-os` `main` past `55d93876` for `#344+`.
+6. Triage the **1 remaining open P0** bug (`seed_llvm_imported_return_type_lost_2026-12-25`), then batch high-priority `P1` compiler/SDK fixes from `essential_compiler_sdk_bug_todo_closure_carbon_plan_2026-12-26.md` and Stage-4 `verification_pending` closures (`592` shards).

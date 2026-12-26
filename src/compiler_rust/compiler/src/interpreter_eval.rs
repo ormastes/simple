@@ -810,13 +810,14 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
             ModuleItems::Borrowed(items) => items.to_vec(),
         };
         crate::hir::lower::module_lowering::qualify_flattened_classes_for_interpreter(&mut owned, &collisions);
-        crate::interpreter::enable_owner_qualified_classes(owned.iter().filter_map(|item| match item {
-            Node::Const(marker) => crate::interpreter::decode_module_namespace_marker(&marker.name),
-            _ => None,
-        }));
+        crate::interpreter::enable_owner_qualified_classes();
         ModuleItems::Owned(owned)
     };
     let items = module_items.as_slice();
+    crate::interpreter::record_module_namespaces(items.iter().filter_map(|item| match item {
+        Node::Const(marker) => crate::interpreter::decode_module_namespace_marker(&marker.name),
+        _ => None,
+    }));
     if let Some(message) = crate::impl_duplicate_check::find_duplicate_impl_method(items) {
         return Err(CompileError::semantic(message));
     }

@@ -1203,6 +1203,7 @@ pub use value::{
     rt_byte_array_new_len,
     rt_bytes_u32_le_at,
     rt_bytes_u64_le_at,
+    rt_array_u8_index_checked,
     rt_bytes_u8_at,
     rt_bytes_u8_set,
     rt_typed_words_u32_set,

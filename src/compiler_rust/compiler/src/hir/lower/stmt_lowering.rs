@@ -1053,15 +1053,54 @@ pub(crate) fn accessor_binding<'a>(node: &'a Node, tail: &[Node]) -> Option<Acce
 }
 
 /// A place that can be read twice: a name, its fields, an index by a name or
-/// a literal.
+/// a literal, or a slice of such a place with plain bounds.
 fn is_plain_place(expr: &Expr) -> bool {
     match expr {
         Expr::Identifier(_) => true,
         Expr::FieldAccess { receiver, .. } => is_plain_place(receiver),
         Expr::Index { receiver, index } => {
-            is_plain_place(receiver) && (matches!(index.as_ref(), Expr::Integer(_)) || is_plain_place(index))
+            is_plain_place(receiver)
+                && (matches!(index.as_ref(), Expr::Integer(_))
+                    || is_plain_place(index)
+                    || is_plain_range(index))
+        }
+        Expr::Slice {
+            receiver,
+            start,
+            end,
+            step,
+        } => {
+            is_plain_place(receiver)
+                && start.as_deref().map_or(true, is_plain_bound)
+                && end.as_deref().map_or(true, is_plain_bound)
+                && step.as_deref().map_or(true, is_plain_bound)
         }
         _ => false,
+    }
+}
+
+fn is_plain_range(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Range { start, end, .. }
+            if start.as_deref().map_or(true, is_plain_bound)
+                && end.as_deref().map_or(true, is_plain_bound)
+    )
+}
+
+fn is_plain_bound(expr: &Expr) -> bool {
+    match expr {
+        Expr::Integer(_) => true,
+        Expr::Unary {
+            op: ast::UnaryOp::Neg,
+            operand,
+        } => is_plain_bound(operand),
+        Expr::Binary { op, left, right } => {
+            matches!(op, ast::BinOp::Add | ast::BinOp::Sub | ast::BinOp::Mul)
+                && is_plain_bound(left)
+                && is_plain_bound(right)
+        }
+        other => is_plain_place(other),
     }
 }
 
@@ -4093,6 +4132,12 @@ impl Lowerer {
                 ctx.add_local("$with_resource".to_string(), resource_ty, Mutability::Immutable);
 
                 // Call __enter__
+                let enter_ret_ty = self.method_return_type_marking_guess(resource_ty, "__enter__");
+                let enter_ty = if enter_ret_ty != TypeId::VOID {
+                    enter_ret_ty
+                } else {
+                    resource_ty
+                };
                 let enter_call = HirExpr {
                     kind: HirExprKind::MethodCall {
                         receiver: Box::new(HirExpr {
@@ -4104,7 +4149,7 @@ impl Lowerer {
                         dispatch: DispatchMode::Dynamic,
                         generic_args: vec![],
                     },
-                    ty: resource_ty, // __enter__ returns self or similar type
+                    ty: enter_ty,
                 };
 
                 let mut stmts = vec![HirStmt::Let {
@@ -4116,10 +4161,10 @@ impl Lowerer {
                 // Optional binding: with resource as name
                 if let Some(name) = &with_stmt.name {
                     let name_idx = ctx.locals.len();
-                    ctx.add_local(name.clone(), resource_ty, Mutability::Immutable);
+                    ctx.add_local(name.clone(), enter_ty, Mutability::Immutable);
                     stmts.push(HirStmt::Let {
                         local_index: name_idx,
-                        ty: resource_ty,
+                        ty: enter_ty,
                         value: Some(enter_call),
                     });
                 } else {

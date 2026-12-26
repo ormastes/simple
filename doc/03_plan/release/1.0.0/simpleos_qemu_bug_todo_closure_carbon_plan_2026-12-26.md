@@ -20,36 +20,48 @@
 | SeaBIOS | Available | `/home/yoon/.local/simpleos-tools/root/usr/share/seabios` |
 | Physical boards (KV260, StarFive VF2, UP2, Cosmos+, Arduino UNO Q) | Unavailable | Hardware-only items stay honestly `blocked` with explicit hardware blockers |
 
-## Live Inventory Snapshot (at baseline)
+## Live Inventory Snapshot (Final Post-Campaign vs. Baseline)
 
-- **In-scope Bugs:** `131` total — `53` `open`, `78` `verification_pending` (`17` already `closed` upstream in `ormastes/simple-os`)
-- **In-scope TODOs:** `34` total — `28` `open`, `3` `verification_pending`, `3` `blocked` (hardware)
+| Tracker | Baseline | Final (`release/1.0.0`) | Delta |
+|---|---|---|---|
+| **In-scope Bugs (`131`)** | `53 open`, `78 verification_pending`, `0 blocked`, `0 closed` | **`0 open`**, **`75 closed`**, **`36 verification_pending`**, **`20 blocked`** | `-53 open`, `+75 closed`, `-42 VP`, `+20 blocked` |
+| **In-scope TODOs (`34`)** | `28 open`, `3 verification_pending`, `3 blocked`, `0 closed` | **`0 open`**, **`1 closed`**, **`5 verification_pending`**, **`28 blocked`** | `-28 open`, `+1 closed`, `+2 VP`, `+25 blocked` |
 
-## Excluded Items (Non-SimpleOS / Non-QEMU / Other-OS Host)
+> Note: `closed` bugs include `17` already fixed upstream in `ormastes/simple-os` and verified/closed locally with CU-015 + Tracking v2 §9 evidence; `1` TODO (`1402`) closed after O6 PR `#21167` closed its linked bug and verified `test_fw.spl` 1336/1336 PASS.
 
-- **Excluded Bugs (4):** `freebsd_qemu_check_windows_host_prereq_2026-12-24` (Windows host prereq), `gui_web_2d_retained_metal_simd_wm_perf_evidence_gap_2026-07-06` (macOS Metal), `macos_vulkan_2d_vector_font_empty_batch_native_fault_2026-07-26` (macOS Vulkan), `wm_metal_glass_multi_receipt_opacity_2026-07-27` (macOS Metal).
-- **Excluded TODOs (15):** `1578`, `1579`, `1583`, `1604`, `1605`, `1606` (CUDA/Windows/UI theme), `474`, `481`–`486`, `491` (Linux container/Podman/Docker), `870` (non-Linux web renderer perf).
+## Execution Waves & Parallel Lanes (Final Ledger)
 
-## Execution Waves & Parallel Lanes
+| Wave | Phase | Lane | PR | Scope | Status |
+|---|---|---|---|---|---|
+| 0 | Plan | `C0` | `#21161` | Baseline sync, upstream mirror, Carbon plan PR | done |
+| 1 | Open-Drain | `O1-boot-arm-x86` | `#21179` | `examples/09_embedded/simple_os/arch/**` open bugs (8/8: 7 closed, 1 VP) | done |
+| 1 | Open-Drain | `O2-kernel-mm-sched-ipc` | `#21170` | `src/os/kernel/**` memory/sched/loader/IPC/syscall/IDT open bugs (14/14: 5 closed, 2 VP, 7 blocked) | done |
+| 1 | Open-Drain | `O3-drivers-fs-services` | `#21171` | `src/os/drivers/**`, `src/os/kernel/fs/**`, `src/os/services/**`, `src/os/smf/**` open bugs (9/9: 6 closed, 0 VP, 3 blocked) | done |
+| 1 | Open-Drain | `O4-apps-crypto-wm-lib` | `#21183` | `src/os/apps/**`, `src/os/tls13/**`, `src/os/port/**`, `src/lib/**`, compositor spec open bugs (8/8: 4 closed, 1 VP, 3 blocked) | done |
+| 1 | Open-Drain | `O5-compiler-specs-toolchain` | `#21178` | `src/compiler/**`, `src/app/**`, `test/**` open bugs (7/7: 3 closed, 0 VP, 4 blocked; fixed `sffi_fd_close` collision) | done |
+| 1 | Open-Drain | `O6-qemu-ci-fw-fpga` | `#21167` | `scripts/**`, `examples/09_embedded/fpga_riscv/**`, CI/doc open bugs (7/7: 1 closed, 5 VP, 1 blocked; `test_fw.spl` 1336/1336 PASS) | done |
+| 2 | Open-Drain | `W2-todo-sync` | final W5 PR | Folded into single-writer `todo_db.sdn` consolidation in Wave 5 | done |
+| 3 | VP-Close | `V1-boot-x86` | `#21192` | x86_64/x86_32 boot/runtime/desktop/network VP bugs (10/10: 9 closed, 1 VP) | done |
+| 3 | VP-Close | `V2-boot-arm-riscv` | `#21197` | ARM64/ARM32/RISC-V64/StarFive boot/runtime VP bugs (11/11: 10 closed, 1 VP; live QEMU ARM32 23/23, ARM64 37/37, RV64 OpenSBI 35/35) | done |
+| 3 | VP-Close | `V3-kernel-sec-ipc-mm` | `#21200` | Kernel/security/IPC/VMM/scheduler/loader VP bugs (21/21: 15 closed, 6 VP) | done |
+| 3 | VP-Close | `V4a-drivers-fs-nvme` | `#21190` | Drivers/FS/NVMe VP bugs (9/9: 5 closed, 4 VP) | done |
+| 3 | VP-Close | `V4b-apps-tls-compositor` | `#21196` | Apps/TLS/SSHD/compositor/userlib VP bugs (8/8: 6 closed, 1 already closed, 1 VP) | done |
+| 3 | VP-Close | `V5-compiler-linker-ci` | `#21208` | Compiler/backend/linker/CLI/CI/lib/HW VP bugs (22/22: 3 closed, 2 blocked HW, 17 VP) | done |
+| 3 | VP-Close | `V6-qemu-todo-verify` | final W5 PR | Live QEMU & host verification of 27 TODOs on `thor` (`/tmp/sq-receipts/V6-qemu-todo-verify.json`) | done |
+| 4 | Residual | `W4-quickwins` | `#21201` | Added 8 remaining weak `rt_jit_*` stubs (`todo:585`, 22/22 PASS); verified `todo:1190` live (245s PASS), `todo:1444`, `todo:1260`, `syscall_shim_fd_owner_spec` 7/7 PASS | done |
+| 5 | Closeout | `W5-final-sync` | `work/rel100-sq-final-todo-plan-20261226` | Closed `simpleos_ended_jobs_and_orphans_leave_things_behind_2026-12-25`, annotated `simpleos_x86_64_system_call_uses_kernel_heap_for_good_2026-12-24`, consolidated all 34 TODOs (`0 open`), updated this ledger | done |
 
-| Wave | Phase | Lane | Scope | Status |
-|---|---|---|---|---|
-| 0 | Plan | `C0` | Baseline sync, upstream mirror, Carbon plan PR | in_progress |
-| 1 | Open-Drain | `O1-boot-arm-x86` | `examples/09_embedded/simple_os/arch/**` open bugs | pending |
-| 1 | Open-Drain | `O2-kernel-mm-sched-ipc` | `src/os/kernel/**` memory/sched/loader/IPC/syscall/IDT open bugs | pending |
-| 1 | Open-Drain | `O3-drivers-fs-services` | `src/os/drivers/**`, `src/os/kernel/fs/**`, `src/os/services/**`, `src/os/smf/**` open bugs | pending |
-| 1 | Open-Drain | `O4-apps-crypto-wm-lib` | `src/os/apps/**`, `src/os/tls13/**`, `src/os/port/**`, `src/lib/**`, compositor spec open bugs | pending |
-| 1 | Open-Drain | `O5-compiler-specs-toolchain` | `src/compiler/**`, `src/app/**`, `test/**` open bugs | pending |
-| 1 | Open-Drain | `O6-qemu-ci-fw-fpga` | `scripts/**`, `examples/09_embedded/fpga_riscv/**`, CI/doc open bugs | pending |
-| 2 | Open-Drain | `W2-todo-sync` | Single-writer `todo_db.sdn` open -> closed/VP/blocked drain | pending |
-| 3 | VP-Close | `V1-boot-x86` | x86_64/x86_32 boot/runtime/desktop/network VP bugs (QEMU+OVMF) | pending |
-| 3 | VP-Close | `V2-boot-arm-riscv` | ARM64/ARM32/RISC-V64/StarFive boot/runtime VP bugs (QEMU+AAVMF+OpenSBI) | pending |
-| 3 | VP-Close | `V3-kernel-sec-ipc-mm` | Kernel/security/IPC/VMM/scheduler/loader VP bugs | pending |
-| 3 | VP-Close | `V4-drivers-fs-apps-tls` | Drivers/FS/apps/TLS/SSHD/compositor/userlib VP bugs | pending |
-| 3 | VP-Close | `V5-compiler-linker-ci` | Compiler/backend/linker/CLI/CI/lib VP bugs | pending |
-| 3 | VP-Close | `V6-qemu-todo-verify` | Live QEMU & host verification of all VP/open-moved TODOs | pending |
-| 4 | Residual | `W4-residual` | Follow-up fixes for any failing VP checks | pending |
-| 5 | Closeout | `W5-final-sync` | Single-writer `todo_db.sdn` closure, all gates, final Carbon plan ledger | pending |
+## Remaining External Blockers (Summary)
+
+### Held `verification_pending` Bugs (`36`) & TODOs (`5`: `585`, `1215`, `1246`, `1367`, `1397`)
+- **Admitted Stage-3/Stage-4 pure-Simple compiler & bootstrap receipts absent on `thor`** (`bin/local/simple` is Rust seed v1.0.0-rc.1 without `--features llvm`): `llvm_import_path_mangling_os_prefix_mismatch`, `native_tuple_spill_clobber_across_call`, `self_hosted_simpleos_target_native_build_crash`, `simpleos_ci_stage2_matrix_refused_whole_program`, `simpleos_stage3_native_ast_mode_cache_segfault`, `simpleos_toolchain_deployment_desktop_boot_blockers`, `sosix_qemu_matrix_remaining_owners`, `sosix_stage2_blocked_by_runtime_wide_int_merge`, `starfive_check_deployed_simple_segv`, `seed_free_fn_byte_len_hijacks_text_byte_len_stage2_scv_cold_init`, `nvme_gen_spec_exceeds_runner_budget_after_rescoring`, `todo:585` (22/22 C stubs ready), `todo:1215` (RV64 OpenSBI 2/2 live PASS on seed), `todo:1246`, `todo:1367`, `todo:1397`.
+- **Off-`thor` X11/Xvfb/Vulkan ICD/QMP/SSH/board evidence**: `hosted_wm_glyph_oracle_uncalibratable`, `hosted_wm_runtime_dso_unadmitted_security_evidence`, `simpleos_direct_lfb_blend_span_qemu_gate`, `simpleos_qemu_wm_retained_perf_capture`, `simpleos_wm_lane_not_board_runnable`, `simpleos_x64_ssh_live_banner_exchange_timeout`, `vulkan_icd_virtio_and_gpu_probe_report_no_real_device_enumeration`, `wm_glass_qemu_evidence_contract_p1`, `freestanding_text_local_recompare_flips_material_admission`, `sfnt_fvar_option_match_nil_baremetal`, `simpleos_simple_web_decode_string_fault_storm`, `nvme_rv32_firmware_build_timeout`.
+- **Upstream/source follow-up fixes remaining**: `simpleos_x86_64_system_call_uses_kernel_heap_for_good` (upstream PR `#341` `be5c904e` + QEMU measurement; `syscall_shim_fd_owner_spec` 7/7 PASS), `simpleos_x86_64_self_hosted_kernel_link_refused` (`rt_string_free` in `baremetal_stubs.c:1562`), `simpleos_fat32_dir_entry_layout_collision` (seed DirEntry collision), `simpleos_x86_64_nvme_start_depends_on_heap_layout`, `simpleos_x86_64_mmap_call_maps_into_kernel_table`, `simpleos_x86_64_fault_of_unwaited_program_stops_kernel`, `simpleos_x86_32_userlib_syscall_missing`, `simpleos_descriptor_ignores_access_mode`, `simpleos_open_ignores_truncate`, `simpleos_dma_clear_stays_in_cache_arm64_riscv`, `starfive_clock_runs_at_wrong_rate`, `shim_init_keepalive_function_ptr_cast_breaks_interpreter`, `aes_gcm_encrypt_length_unchecked_and_rewound_hardening`.
+
+### `blocked` Bugs (`20`) & TODOs (`28`)
+- **Missing physical hardware** (`KV260`, `StarFive VF2/JH7110`, `UP Squared`, `Cosmos+/OpenSSD`, `Arduino UNO Q`): bugs `kv260_rv32_fabric_uart_not_routed_golden_is_sim`, `rv32_exec_core_no_external_debug_ports`, `starfive_dtb_policy_rv64_object_link`, `up_squared_kernel_has_no_clock`; TODOs `184`, `185`, `1194`, `1197`, `1198`.
+- **Missing `qemu-img` / FreeBSD QEMU `--full` / cross-platform lanes**: TODOs `319`, `735`, `794`, `961`.
+- **Missing compiler/kernel/runtime features & remaining migrations**: bugs `arm64_mount_table_shows_old_data`, `bound_u8_copy_unpacked_on_freestanding_and_wasm`, `host_compositor_entry_spec_eleven_failures`, `native_module_initializers_sorted_by_name`, `refused_spawn_ignored_by_remaining_callers`, `secrets_outside_the_reserved_tree`, `simpleos_in_kernel_vfs_over_ipc_gets_efault`, `simpleos_riscv64_user_mode_parts_missing`, `simpleos_ssp_codegen_feature_lag`, `simpleos_user_task_without_page_table_can_fork`, `simpleos_x86_64_fork_shares_page_tables_uncounted`, `simpleos_x86_64_hardware_interrupts_not_delivered`, `simpleos_x86_64_ring3_loader_installs_no_exit_token`, `smf_object_image_library_not_loadable_by_dynsmf`, `theme_snapshot_catalog_review_hard_stop`, `unit_spec_hangs_42_excluded`; TODOs `187`, `188`, `191`, `302`, `895`, `1159`, `1160`, `1162`, `1190`, `1243`, `1244`, `1260`, `1276`, `1339`, `1363`, `1444`, `1458`, `1467`, `1471`.
 
 ## Mandatory Rules & Closure Gates
 

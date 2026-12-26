@@ -1,0 +1,75 @@
+# Prevention spec for native_file_worker_refuses_mcdc_streaming_2026-12-24
+# Ensures MC/DC-off file workers keep streaming, explicit caller streaming requests
+# still fail closed with E-DRV-STREAM-MCDC (-4), and implicit low-memory requests
+# still fall back cleanly to ordinary surfaces (0).
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.env.{env_snapshot, env_restore}
+use app.io.env_ops.{env_set}
+use compiler.common.driver_core_types.{CompileMode, driver_core_compile_options_default}
+use compiler.driver.driver_types.{CompileContext}
+use compiler.driver.driver_phase_gates.{driver_streaming_surface_route}
+use compiler.driver.driver_streaming_surface_policy.{driver_streaming_surface_rejection}
+
+fn make_aot_ctx(mcdc_mode: text, low_memory: bool) -> CompileContext:
+    var opts = driver_core_compile_options_default()
+    opts.mode = CompileMode.Aot
+    opts.cli_mode_text = "aot"
+    opts.low_memory = low_memory
+    CompileContext(
+        options: opts,
+        sources: [],
+        config: {
+            "compiler_source_entry": "src/app/cli/main.spl",
+            "mcdc_mode": mcdc_mode
+        }
+    )
+
+describe "native_file_worker_refuses_mcdc_streaming prevention":
+    it "keeps streaming enabled for file worker when mcdc_mode=off":
+        val saved = env_snapshot()
+        env_set("SIMPLE_FILE_WORKER_UNIT", "1")
+        env_set("SIMPLE_STAGE3_STREAMING_SURFACES", "")
+        env_set("SIMPLE_BOOTSTRAP_STAGE4", "")
+        env_set("SIMPLE_STAGE4_STREAMING_SURFACES", "")
+
+        val route = driver_streaming_surface_route(make_aot_ctx("off", false))
+        env_restore(saved)
+
+        expect(route).to_equal(1)
+
+    it "still fails closed for explicit Stage3 streaming request when mcdc_mode=on":
+        val saved = env_snapshot()
+        env_set("SIMPLE_FILE_WORKER_UNIT", "1")
+        env_set("SIMPLE_STAGE3_STREAMING_SURFACES", "1")
+        env_set("SIMPLE_BOOTSTRAP_STAGE4", "")
+        env_set("SIMPLE_STAGE4_STREAMING_SURFACES", "")
+
+        val route = driver_streaming_surface_route(make_aot_ctx("on", false))
+        env_restore(saved)
+
+        expect(route).to_equal(-4)
+        expect(driver_streaming_surface_rejection(route)).to_start_with("E-DRV-STREAM-MCDC:")
+
+    it "still fails closed for explicit legacy Stage4 streaming request when mcdc_mode=on":
+        val saved = env_snapshot()
+        env_set("SIMPLE_FILE_WORKER_UNIT", "1")
+        env_set("SIMPLE_STAGE3_STREAMING_SURFACES", "")
+        env_set("SIMPLE_BOOTSTRAP_STAGE4", "1")
+        env_set("SIMPLE_STAGE4_STREAMING_SURFACES", "1")
+
+        val route = driver_streaming_surface_route(make_aot_ctx("on", false))
+        env_restore(saved)
+
+        expect(route).to_equal(-4)
+
+    it "falls back to ordinary surfaces for implicit low-memory request when mcdc_mode=on":
+        val saved = env_snapshot()
+        env_set("SIMPLE_FILE_WORKER_UNIT", "")
+        env_set("SIMPLE_STAGE3_STREAMING_SURFACES", "")
+        env_set("SIMPLE_BOOTSTRAP_STAGE4", "")
+        env_set("SIMPLE_STAGE4_STREAMING_SURFACES", "")
+
+        val route = driver_streaming_surface_route(make_aot_ctx("on", true))
+        env_restore(saved)
+
+        expect(route).to_equal(0)

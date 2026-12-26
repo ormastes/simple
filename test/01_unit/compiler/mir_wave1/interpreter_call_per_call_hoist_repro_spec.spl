@@ -1,0 +1,55 @@
+# Bug: doc/08_tracking/bug/db/release_stage2_per_call_rss_slope_2026-12-14.sdn
+# Reproducer: repeated scalar calls, defaulted params, and nested narrow-int
+# returns must keep exact semantics after call_hir_function hoisting and guards.
+#
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn run_interp(src: text) -> text:
+    val module = parse_full_frontend(src, "call_hoist_repro.spl", "call_hoist_repro", Logger(level: 0))
+    var lowering = HirLowering.with_filename("call_hoist_repro.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(_): "other"
+        case Err(e): "err:" + e.message
+
+describe "Interpreter call_hir_function hot-path hoisting (reproducer)":
+    it "preserves call_32000-style scalar accumulation and default params":
+        val src = """
+fn inc(x: i64) -> i64:
+    x + 1
+
+fn add_def(a: i64, b: i64 = 3) -> i64:
+    a + b
+
+fn main() -> i64:
+    var s = 0
+    var i = 0
+    while i < 500:
+        s = s + inc(i)
+        i = i + 1
+    s + add_def(10)
+"""
+        expect(run_interp(src)).to_equal("int:125263")
+
+    it "preserves nested narrow-int return checks beneath plain callers":
+        val src = """
+fn byte_val(x: i64) -> u8:
+    x
+
+fn plain_wrapper(x: i64) -> i64:
+    byte_val(x)
+
+fn main() -> i64:
+    plain_wrapper(7)
+"""
+        expect(run_interp(src)).to_equal("int:7")

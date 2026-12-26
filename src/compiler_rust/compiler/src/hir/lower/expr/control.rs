@@ -5896,6 +5896,37 @@ impl Lowerer {
         // A bare `.?` test: emit the presence predicate directly.
         if let Expr::ExistsCheck(inner) = expr {
             let inner_hir = self.lower_expr(inner, ctx)?;
+            if matches!(
+                inner_hir.ty,
+                TypeId::I8
+                    | TypeId::I16
+                    | TypeId::I32
+                    | TypeId::I64
+                    | TypeId::U8
+                    | TypeId::U16
+                    | TypeId::U32
+                    | TypeId::U64
+                    | TypeId::F32
+                    | TypeId::F64
+                    | TypeId::BOOL
+                    | TypeId::CHAR
+            ) {
+                // A statically non-optional primitive scalar is always present
+                // (including raw 3 == RT_NIL). Evaluate inner for side effects.
+                let subject_idx = ctx.locals.len();
+                ctx.add_local("$exists_plain_scalar".to_string(), inner_hir.ty, Mutability::Immutable);
+                return Ok(HirExpr {
+                    kind: HirExprKind::LetIn {
+                        local_idx: subject_idx,
+                        value: Box::new(inner_hir),
+                        body: Box::new(HirExpr {
+                            kind: HirExprKind::Bool(true),
+                            ty: TypeId::BOOL,
+                        }),
+                    },
+                    ty: TypeId::BOOL,
+                });
+            }
             return Ok(HirExpr {
                 kind: HirExprKind::BuiltinCall {
                     // `rt_is_present`, NOT `rt_is_some`: `.?` is absent for an
@@ -6171,6 +6202,23 @@ impl Lowerer {
     pub(super) fn lower_exists_check(&mut self, expr: &Expr, ctx: &mut FunctionContext) -> LowerResult<HirExpr> {
         let expr_hir = self.lower_expr(expr, ctx)?;
         let subject_ty = expr_hir.ty;
+        if matches!(
+            subject_ty,
+            TypeId::I8
+                | TypeId::I16
+                | TypeId::I32
+                | TypeId::I64
+                | TypeId::U8
+                | TypeId::U16
+                | TypeId::U32
+                | TypeId::U64
+                | TypeId::F32
+                | TypeId::F64
+                | TypeId::BOOL
+                | TypeId::CHAR
+        ) {
+            return Ok(expr_hir);
+        }
 
         // Result type is the Option/Result payload when the subject carries a
         // declared enum type. Struct-typed optionals often use the "raw

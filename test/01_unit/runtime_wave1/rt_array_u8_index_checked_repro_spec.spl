@@ -1,0 +1,39 @@
+# @cover src/runtime/runtime_native.c
+# @cover src/runtime/runtime.h
+# @cover src/runtime/test/rt_array_u8_index_checked_selfcheck.c
+# Reproducer for native_u8_array_oob_read_returns_zero_2026-12-23 (C runtime half, Decision 36).
+# Proves rt_array_u8_index_checked traps on < -len and >= len while wrapping -len..-1,
+# and legacy rt_bytes_u8_at keeps returning 0 out of range for C/FFI callers.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{shell, file_exists}
+use std.nogc_sync_mut.platform.{is_linux}
+
+fn _pick_cc() -> text:
+    for candidate in ["clang", "clang-23", "cc"]:
+        val r = shell("command -v {candidate} 2>/dev/null || true")
+        val path = r.stdout.trim()
+        if path != "":
+            return path
+    ""
+
+describe "Decision 36 rt_array_u8_index_checked repro":
+    it "compiles and passes the standalone C selfcheck against core-C runtime sources":
+        if is_linux():
+            val cc = _pick_cc()
+            expect(cc != "").to_equal(true)
+            expect(file_exists("src/runtime/test/rt_array_u8_index_checked_selfcheck.c")).to_equal(true)
+            val cmd = (
+                "d=$(mktemp -d) && " +
+                "'" + cc + "' -std=gnu11 -O1 -ffunction-sections -fdata-sections " +
+                "-DSIMPLE_CORE_C_STANDALONE=1 -Isrc/runtime " +
+                "src/runtime/test/rt_array_u8_index_checked_selfcheck.c " +
+                "src/runtime/runtime_native.c " +
+                "src/runtime/runtime_legacy_core.c " +
+                "src/runtime/runtime_core_intrinsics.c " +
+                "-Wl,--gc-sections -lm -lpthread -ldl -o $d/check 2>&1 && " +
+                "$d/check 2>&1; rc=$?; rm -rf $d; exit $rc"
+            )
+            val res = shell(cmd)
+            expect(res.exit_code).to_equal(0)
+            expect(res.stdout).to_contain("PASS rt_array_u8_index_checked_selfcheck")

@@ -1,6 +1,8 @@
 # OpenType gvar table: variable font glyph delta application and packed-delta decoders
 
-use std.skia.entity.path.{SkPath, SkPathVerb, sk_path_new}
+use std.skia.entity.enums.{SkPathFillType}
+use std.skia.entity.geometry.{SkPoint}
+use std.skia.entity.path.{SkPath, SkPathSegment, SkPathVerb, sk_segment_move, sk_segment_line, sk_segment_quad, sk_segment_cubic, sk_segment_close}
 use std.skia.feature.glyph.ot_parser.{OtFont, OtTable, find_table, read_u16_be, read_u32_be, read_f2dot14}
 
 # ===== gvar (variable font glyph deltas) =====
@@ -33,19 +35,20 @@ fn parse_gvar(font: OtFont) -> Option<GvarTable>:
         None:
             return None
     val base = tbl.offset as i64
-    val blob = font.blob
+    # Read through `font.blob`: compiled `val blob = font.blob` copies the whole
+    # font file, and nothing frees that copy.
     # gvar header: majorVersion(u16), minorVersion(u16), axisCount(u16),
     #   sharedTupleCount(u16), sharedTuplesOffset(u32), glyphCount(u16),
     #   flags(u16), glyphVariationDataArrayOffset(u32)
     # total header = 20 bytes
-    if base + 19 >= blob.len() as i64:
+    if base + 19 >= font.blob.len() as i64:
         return None
-    val axis_count = read_u16_be(blob, base + 4) as u32
-    val shared_tuple_count = read_u16_be(blob, base + 6) as u32
-    val shared_tuples_off = read_u32_be(blob, base + 8)
-    val glyph_count = read_u16_be(blob, base + 12) as u32
-    val flags = read_u16_be(blob, base + 14) as u16
-    val gvar_data_array_off = read_u32_be(blob, base + 16)
+    val axis_count = read_u16_be(font.blob, base + 4) as u32
+    val shared_tuple_count = read_u16_be(font.blob, base + 6) as u32
+    val shared_tuples_off = read_u32_be(font.blob, base + 8)
+    val glyph_count = read_u16_be(font.blob, base + 12) as u32
+    val flags = read_u16_be(font.blob, base + 14) as u16
+    val gvar_data_array_off = read_u32_be(font.blob, base + 16)
     # Offsets array starts at base + 20
     # flags bit 0: 0 = u16 offsets (×2), 1 = u32 offsets
     val use_long_offsets = (flags & 1) != 0
@@ -56,16 +59,16 @@ fn parse_gvar(font: OtFont) -> Option<GvarTable>:
     while i < offset_count:
         if use_long_offsets:
             val off = offsets_base + i * 4
-            if off + 3 >= blob.len() as i64:
+            if off + 3 >= font.blob.len() as i64:
                 offsets.append(0)
             else:
-                offsets.append(read_u32_be(blob, off))
+                offsets.append(read_u32_be(font.blob, off))
         else:
             val off = offsets_base + i * 2
-            if off + 1 >= blob.len() as i64:
+            if off + 1 >= font.blob.len() as i64:
                 offsets.append(0)
             else:
-                val raw = read_u16_be(blob, off)
+                val raw = read_u16_be(font.blob, off)
                 offsets.append(raw * 2)
         i = i + 1
     Some(GvarTable(
@@ -77,7 +80,7 @@ fn parse_gvar(font: OtFont) -> Option<GvarTable>:
         glyph_variation_data_array_offset: gvar_data_array_off,
         glyph_variation_data_offsets: offsets,
         table_offset: base as u32,
-        blob: blob
+        blob: font.blob
     ))
 
 # apply_glyph_deltas — apply variable-font deltas using the blob GvarTable was
@@ -132,7 +135,7 @@ fn _apply_glyph_deltas_blob(blob: [u8], outline: SkPath, gvar: GvarTable, glyph_
         delta_y.append(flat[n_points + fi])
         fi = fi + 1
     # Rebuild path applying accumulated deltas
-    var new_path = sk_path_new()
+    var new_segments: [SkPathSegment] = []
     var point_idx: i64 = 0
     var si2: i64 = 0
     while si2 < n_segs:
@@ -140,22 +143,19 @@ fn _apply_glyph_deltas_blob(blob: [u8], outline: SkPath, gvar: GvarTable, glyph_
         if seg.verb == SkPathVerb.Move:
             val nx = orig_xs[point_idx] + delta_x[point_idx]
             val ny = orig_ys[point_idx] + delta_y[point_idx]
-            val np = new_path.move_to(nx, ny)
-            new_path = np
+            new_segments.push(sk_segment_move(SkPoint(x: nx, y: ny)))
             point_idx = point_idx + 1
         else if seg.verb == SkPathVerb.Line:
             val nx = orig_xs[point_idx] + delta_x[point_idx]
             val ny = orig_ys[point_idx] + delta_y[point_idx]
-            val np = new_path.line_to(nx, ny)
-            new_path = np
+            new_segments.push(sk_segment_line(SkPoint(x: nx, y: ny)))
             point_idx = point_idx + 1
         else if seg.verb == SkPathVerb.Quad:
             val nx1 = orig_xs[point_idx] + delta_x[point_idx]
             val ny1 = orig_ys[point_idx] + delta_y[point_idx]
             val nx2 = orig_xs[point_idx + 1] + delta_x[point_idx + 1]
             val ny2 = orig_ys[point_idx + 1] + delta_y[point_idx + 1]
-            val np = new_path.quad_to(nx1, ny1, nx2, ny2)
-            new_path = np
+            new_segments.push(sk_segment_quad(SkPoint(x: nx1, y: ny1), SkPoint(x: nx2, y: ny2)))
             point_idx = point_idx + 2
         else if seg.verb == SkPathVerb.Cubic:
             val nx1 = orig_xs[point_idx] + delta_x[point_idx]
@@ -164,16 +164,14 @@ fn _apply_glyph_deltas_blob(blob: [u8], outline: SkPath, gvar: GvarTable, glyph_
             val ny2 = orig_ys[point_idx + 1] + delta_y[point_idx + 1]
             val nx3 = orig_xs[point_idx + 2] + delta_x[point_idx + 2]
             val ny3 = orig_ys[point_idx + 2] + delta_y[point_idx + 2]
-            val np = new_path.cubic_to(nx1, ny1, nx2, ny2, nx3, ny3)
-            new_path = np
+            new_segments.push(sk_segment_cubic(SkPoint(x: nx1, y: ny1), SkPoint(x: nx2, y: ny2), SkPoint(x: nx3, y: ny3)))
             point_idx = point_idx + 3
         else if seg.verb == SkPathVerb.Close:
-            val np = new_path.close()
-            new_path = np
+            new_segments.push(sk_segment_close())
         else:
             pass_do_nothing
         si2 = si2 + 1
-    new_path
+    SkPath(fill_type: SkPathFillType.Winding, segments: new_segments)
 
 # ===== gvar packed-delta decoders (per OpenType spec 'gvar' table) =====
 

@@ -2231,6 +2231,43 @@ impl RenderBackend for DirectXBackend:
         self.damage_mirror_valid = false
         self._note_damage_full()
 
+    # One changed rect, read back from the device, into the kept host mirror.
+    me _write_damage_patch(patch: [u32], rx: i64, ry: i64, rw: i64, rh: i64):
+        val w64 = self.w.to_i64()
+        val h64 = self.h.to_i64()
+        if w64 <= 0 or h64 <= 0 or rw <= 0 or rh <= 0:
+            return
+        if self.damage_mirror.len().to_i64() < w64 * h64:
+            return
+        if patch.len().to_i64() < rw * rh:
+            return
+        val x0 = if rx < 0: 0 else: rx
+        val y0 = if ry < 0: 0 else: ry
+        val x1 = if rx + rw > w64: w64 else: rx + rw
+        val y1 = if ry + rh > h64: h64 else: ry + rh
+        val cw = x1 - x0
+        val ch = y1 - y0
+        if cw <= 0 or ch <= 0:
+            return
+        val src_x0 = x0 - rx
+        val src_y0 = y0 - ry
+        # Compiled: write through the field. A local bound from it is a copy,
+        # and the rows written there never reached the mirror.
+        var row: i64 = 0
+        if not heap_arrays_owned_by_value():
+            while row < ch:
+                self.damage_mirror.write_span(patch, (y0 + row) * w64 + x0, (src_y0 + row) * rw + src_x0, cw)
+                row = row + 1
+            return
+        # Interpreter: a span write into a field copies the whole array, so
+        # take the mirror, write, put it back.
+        var mir = self.damage_mirror
+        self.damage_mirror = []
+        while row < ch:
+            mir.write_span(patch, (y0 + row) * w64 + x0, (src_y0 + row) * rw + src_x0, cw)
+            row = row + 1
+        self.damage_mirror = mir
+
     # @allow(primitive_api): damage-driven sub-rect readback into a persistent host mirror
     me read_pixels_damaged(max_rects: i32) -> [u32]:
         if not self.initialized or self.w <= 0 or self.h <= 0:
@@ -2277,15 +2314,7 @@ impl RenderBackend for DirectXBackend:
                         patch_ok = false
                         break
                     total_bytes = total_bytes + (rw * rh * 4)
-                    var mir = self.damage_mirror
-                    if heap_arrays_owned_by_value():
-                        self.damage_mirror = []
-                    var row: i64 = 0
-                    while row < rh:
-                        mir.write_span(patch, (ry + row) * self.w.to_i64() + rx, row * rw, rw)
-                        row = row + 1
-                    if heap_arrays_owned_by_value():
-                        self.damage_mirror = mir
+                    self._write_damage_patch(patch, rx, ry, rw, rh)
                 r_idx = r_idx + 4
             if patch_ok:
                 self.present_readback_bytes = total_bytes
