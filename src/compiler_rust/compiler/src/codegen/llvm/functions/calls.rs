@@ -2386,16 +2386,34 @@ impl LlvmBackend {
             }
 
             if matches!(method, "min" | "max") && args.len() >= 2 {
+                let is_unsigned = matches!(
+                    vreg_types.get(&args[0]).copied(),
+                    Some(
+                        crate::hir::TypeId::U8
+                            | crate::hir::TypeId::U16
+                            | crate::hir::TypeId::U32
+                            | crate::hir::TypeId::U64
+                    )
+                ) || matches!(
+                    vreg_types.get(&args[1]).copied(),
+                    Some(
+                        crate::hir::TypeId::U8
+                            | crate::hir::TypeId::U16
+                            | crate::hir::TypeId::U32
+                            | crate::hir::TypeId::U64
+                    )
+                );
                 let lhs = self.get_vreg(&args[0], vreg_map)?;
                 let rhs = self.get_vreg(&args[1], vreg_map)?;
                 let lhs = self.coerce_value_to_type(lhs, Some(i64_type.into()), builder)?;
                 let rhs = self.coerce_value_to_type(rhs, Some(i64_type.into()), builder)?;
                 let lhs = lhs.into_int_value();
                 let rhs = rhs.into_int_value();
-                let pred = if method == "min" {
-                    inkwell::IntPredicate::SLE
-                } else {
-                    inkwell::IntPredicate::SGE
+                let pred = match (method, is_unsigned) {
+                    ("min", true) => inkwell::IntPredicate::ULE,
+                    ("min", false) => inkwell::IntPredicate::SLE,
+                    (_, true) => inkwell::IntPredicate::UGE,
+                    (_, false) => inkwell::IntPredicate::SGE,
                 };
                 let cmp = builder
                     .build_int_compare(pred, lhs, rhs, "call_int_minmax_cmp")

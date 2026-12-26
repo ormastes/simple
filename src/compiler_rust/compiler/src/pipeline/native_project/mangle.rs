@@ -451,7 +451,11 @@ pub(crate) fn result_types_by_callee(
     mir: &crate::mir::MirModule,
     result_types: Vec<Option<crate::hir::TypeId>>,
 ) -> std::collections::HashMap<String, crate::hir::TypeId> {
-    debug_assert_eq!(direct_callees(mir).count(), result_types.len());
+    let count = direct_callees(mir).count();
+    debug_assert_eq!(count, result_types.len());
+    if count != result_types.len() {
+        return std::collections::HashMap::new();
+    }
     direct_callees(mir)
         .zip(result_types)
         .filter_map(|(name, ty)| Some((name.to_string(), ty?)))
