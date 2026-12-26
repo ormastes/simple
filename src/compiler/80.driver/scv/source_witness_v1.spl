@@ -3,8 +3,10 @@
 use std.common.crypto.sha256.{sha256_text}
 use compiler.driver.scv.snapshot_v2.{ScvSnapshotV2, scv_snapshot_path_valid_v2,
     scv_snapshot_scope_complete_v2, scv_snapshot_file_index_v2,
-    scv_snapshot_sorted_v2, scv_snapshot_in_scope_v2, scv_snapshot_valid_v2}
-use compiler.driver.scv.compile_source_inventory_core.{compile_source_inventory_digest_valid_v1}
+    scv_snapshot_sorted_v2, scv_snapshot_in_scope_v2, scv_snapshot_valid_v2,
+    scv_snapshot_identity_v2}
+use compiler.driver.scv.compile_source_inventory_core.{compile_source_inventory_digest_valid_v1,
+    compile_source_inventory_identity_cmp_v1}
 use compiler.driver.scv.store.{scv_content_id_for_u8}
 
 pub struct DirectoryWitnessV1:
@@ -177,6 +179,77 @@ fn scv_snapshot_id_valid_v1(snapshot_id: text) -> bool:
     snapshot_id.starts_with(prefix) and
         compile_source_inventory_digest_valid_v1(snapshot_id.substring(prefix.byte_len()))
 
+fn scv_snapshot_structure_valid_v2(snapshot: ScvSnapshotV2) -> bool:
+    if snapshot.schema != 2 or snapshot.path_policy != "logical-exact-case-sensitive-v1":
+        return false
+    if not scv_snapshot_id_valid_v1(snapshot.snapshot_id):
+        return false
+    if (snapshot.namespace != "declared-source-files-v2" and
+            snapshot.namespace != "compile-inventory-v1"):
+        return false
+    if (snapshot.capture_generation < 0 or snapshot.acknowledged_generation < 0 or
+            snapshot.capture_generation < snapshot.acknowledged_generation):
+        return false
+    if snapshot.source_coverage != "complete" and snapshot.source_coverage != "unknown":
+        return false
+    if snapshot.source_coverage == "complete" and snapshot.complete_scopes.len() == 0:
+        return false
+    var previous_scope = ""
+    for scope in snapshot.complete_scopes:
+        if not scv_snapshot_path_valid_v2(scope):
+            return false
+        if previous_scope != "":
+            if compile_source_inventory_identity_cmp_v1(previous_scope, scope) >= 0:
+                return false
+            if scope.starts_with(previous_scope + "/"):
+                return false
+        previous_scope = scope
+    for scope in snapshot.complete_scopes:
+        for other in snapshot.complete_scopes:
+            if other.starts_with(scope + "/"):
+                return false
+    var previous_capability = ""
+    for capability in snapshot.unsupported_inputs:
+        if not scv_snapshot_path_valid_v2(capability):
+            return false
+        if (previous_capability != "" and
+                compile_source_inventory_identity_cmp_v1(previous_capability, capability) > 0):
+            return false
+        previous_capability = capability
+    if scv_snapshot_identity_v2(snapshot) != snapshot.snapshot_id:
+        return false
+    var previous_path = ""
+    var paths: [text] = []
+    for file in snapshot.files:
+        if not scv_snapshot_path_valid_v2(file.path):
+            return false
+        if file.kind != "regular" or file.mode != "materialized-bytes-v1":
+            return false
+        if (previous_path != "" and
+                compile_source_inventory_identity_cmp_v1(previous_path, file.path) >= 0):
+            return false
+        previous_path = file.path
+        paths = paths.push(file.path)
+    for path in paths:
+        var prefix = ""
+        val parts = path.split("/")
+        var part_index = 0
+        while part_index + 1 < parts.len():
+            prefix = if prefix == "": parts[part_index] else: prefix + "/" + parts[part_index]
+            var low = 0
+            var high = paths.len()
+            while low < high:
+                val middle = low + (high - low) / 2
+                val order = compile_source_inventory_identity_cmp_v1(paths[middle], prefix)
+                if order == 0:
+                    return false
+                if order < 0:
+                    low = middle + 1
+                else:
+                    high = middle
+            part_index = part_index + 1
+    true
+
 pub fn scv_pin_and_verify_snapshot_v1(snapshot: ScvSnapshotV2, owner_instance: text,
         trust_domain: text, generation: text) -> Result<PinnedSnapshotHandleV1, text>:
     if owner_instance.trim() == "":
@@ -185,17 +258,15 @@ pub fn scv_pin_and_verify_snapshot_v1(snapshot: ScvSnapshotV2, owner_instance: t
         return Err("pin-trust-domain-invalid")
     if generation.trim() == "":
         return Err("pin-generation-invalid")
-    if not scv_snapshot_valid_v2(snapshot):
+    if not scv_snapshot_structure_valid_v2(snapshot):
         return Err("pin-snapshot-invalid")
-    if not scv_snapshot_id_valid_v1(snapshot.snapshot_id):
-        return Err("pin-snapshot-id-invalid")
     var verified_refs: [VerifiedSourceRefV1] = []
     var initial_bytes_hashed: i64 = 0
     for file in snapshot.files:
         if not scv_content_digest_valid_v1(file.content_id):
-            return Err("pin-file-digest-invalid")
+            return Err("pin-snapshot-invalid")
         if scv_content_id_for_u8(file.bytes) != file.content_id:
-            return Err("pin-object-corrupt")
+            return Err("pin-snapshot-invalid")
         val byte_len: i64 = file.bytes.len()
         initial_bytes_hashed = initial_bytes_hashed + byte_len
         verified_refs = verified_refs.push(VerifiedSourceRefV1(
@@ -232,9 +303,14 @@ pub fn scv_verified_ref_may_skip_hash_v1(source_ref: VerifiedSourceRefV1,
         return false
     if source_ref.generation != expected_generation:
         return false
+    if (source_ref.namespace.trim() == "" or source_ref.path_policy.trim() == "" or
+            source_ref.path.trim() == "" or source_ref.kind.trim() == ""):
+        return false
     if not scv_snapshot_id_valid_v1(source_ref.snapshot_id):
         return false
     if not scv_content_digest_valid_v1(source_ref.content_digest):
+        return false
+    if source_ref.object_id != source_ref.content_digest:
         return false
     if source_ref.byte_len < 0:
         return false
@@ -304,6 +380,7 @@ pub fn scv_pinned_lookup_v1(handle: PinnedSnapshotHandleV1, path: text,
         if (source_ref.snapshot_id != handle.snapshot.snapshot_id or
                 source_ref.namespace != handle.snapshot.namespace or
                 source_ref.path_policy != handle.snapshot.path_policy or
+                source_ref.object_id != file.content_id or
                 source_ref.content_digest != file.content_id or
                 source_ref.byte_len != file.bytes.len() or
                 source_ref.kind != file.kind):

@@ -328,6 +328,33 @@ fn try_object_binop_method(
                 self_ctx,
             ));
         }
+    } else if let Value::ClassInstance(instance) = left {
+        let class_name = instance.class();
+        let method = classes
+            .get(class_name)
+            .and_then(|cd| cd.methods.iter().find(|m| m.name == method_name).cloned())
+            .map(Arc::new)
+            .or_else(|| {
+                impl_methods
+                    .get(class_name)
+                    .and_then(|ms| ms.iter().find(|m| m.name == method_name).cloned())
+            });
+        if let Some(method) = method {
+            let mut self_fields = HashMap::new();
+            self_fields.insert("self".to_string(), left.clone());
+            let self_fields = Arc::new(self_fields);
+            let self_ctx = Some((class_name, &self_fields));
+            return Some(super::super::interpreter_call::exec_function_with_values_and_self(
+                &method,
+                std::slice::from_ref(right),
+                env,
+                functions,
+                classes,
+                enums,
+                impl_methods,
+                self_ctx,
+            ));
+        }
     }
     None
 }
@@ -1410,6 +1437,17 @@ pub(super) fn eval_op_expr(
                         impl_methods,
                     ) {
                         result
+                    } else if let Some(result) = try_object_binop_method(
+                        "__eq__",
+                        &left_val,
+                        &right_val,
+                        env,
+                        functions,
+                        classes,
+                        enums,
+                        impl_methods,
+                    ) {
+                        result.map(|v| Value::Bool(!v.truthy()))
                     } else {
                         // See BinOp::Eq above: also bridge Some(payload) vs payload.
                         Ok(Value::Bool(!left_val.nullable_eq(&right_val)))

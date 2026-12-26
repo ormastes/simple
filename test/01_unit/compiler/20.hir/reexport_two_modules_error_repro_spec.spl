@@ -1,0 +1,83 @@
+# Purpose and audience: compiler engineers verifying re-export collision refusal (Decision 31).
+# @cover src/compiler/20.hir/hir_lowering/_Items/module_import_resolution.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# Reproducer: a name re-exported from two modules is refused as an HIR error
+
+Covers `one_name_reexported_from_two_modules_is_only_a_warning_2026-12-24` across all four forms:
+1. `mid`: `export use vlib.{shown as seen}` + `export use two.{shown as seen}`; `main`: `use mid.{seen}`
+2. `mid`: `export use vlib.{shown as seen}` + `export use two.{shown as seen}`; `main`: `use mid.*`
+3. `mid`: `export use vlib.{shown}` + `export use two.{shown}`; `main`: `use mid.{shown}` and `use mid.*`
+4. `mid1`: `export use vlib.{shown}`, `mid2`: `export use two.{shown}`; `main`: `use mid1.*; use mid2.*`
+"""
+
+# @tag:unit
+# @tag:compiler
+# @tag:hir
+# @tag:imports
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{ModuleSurfaceBuilder}
+
+val VLIB = "pub var shown: i64 = 70\n"
+val TWO = "pub var shown: i64 = 28\n"
+
+fn lower_target(modules: [(text, text)], target_mod: text) -> [text]:
+    val log = Logger(level: 0)
+    var builder = ModuleSurfaceBuilder.new()
+    var target_src = ""
+    var target_path = ""
+    var i = 0
+    while i < modules.len():
+        val (mod_name, src) = modules[i]
+        val path = "src/" + mod_name.replace(".", "/") + ".spl"
+        val sf = SourceFile(path: path, content: src, module_name: mod_name)
+        val parsed = parse_full_frontend(src, path, mod_name, log)
+        expect(builder.add_parsed_canonical(parsed, sf, i, path).is_ok()).to_equal(true)
+        if mod_name == target_mod:
+            target_src = src
+            target_path = path
+        i = i + 1
+    var lowering = hirlowering_for_module(target_mod, builder.finish().unwrap())
+    val _ = lowering.lower_module(parse_full_frontend(target_src, target_path, target_mod, log))
+    var errs: [text] = []
+    for e in lowering.errors:
+        errs = errs.push(e.message)
+    errs
+
+describe "Re-exporting one name from two modules is an HIR error":
+    it "refuses renamed re-exports from two modules on both the facade and named importer":
+        val mid = "export use vlib.\{shown as seen\}\nexport use two.\{shown as seen\}\n"
+        val main = "use mid.\{seen\}\n\nfn probe() -> i64:\n    seen\n"
+        val mods = [("vlib", VLIB), ("two", TWO), ("mid", mid), ("main", main)]
+        val mid_errs = lower_target(mods, "mid").join("\n")
+        val main_errs = lower_target(mods, "main").join("\n")
+        expect(mid_errs).to_contain("[E-HIR-IMPORT-NAME-001]")
+        expect(main_errs).to_contain("[E-HIR-IMPORT-NAME-001]")
+
+    it "refuses renamed re-exports from two modules through a glob import":
+        val mid = "export use vlib.\{shown as seen\}\nexport use two.\{shown as seen\}\n"
+        val main = "use mid.*\n\nfn probe() -> i64:\n    seen\n"
+        val mods = [("vlib", VLIB), ("two", TWO), ("mid", mid), ("main", main)]
+        expect(lower_target(mods, "main").join("\n")).to_contain("[E-HIR-IMPORT-NAME-002]")
+
+    it "refuses unrenamed re-exports from two modules through both named and glob imports":
+        val mid = "export use vlib.\{shown\}\nexport use two.\{shown\}\n"
+        val main_named = "use mid.\{shown\}\n\nfn probe() -> i64:\n    shown\n"
+        val main_glob = "use mid.*\n\nfn probe() -> i64:\n    shown\n"
+        expect(lower_target([("vlib", VLIB), ("two", TWO), ("mid", mid), ("main", main_named)], "main").join("\n")).to_contain("[E-HIR-IMPORT-NAME-001]")
+        expect(lower_target([("vlib", VLIB), ("two", TWO), ("mid", mid), ("main", main_glob)], "main").join("\n")).to_contain("[E-HIR-IMPORT-NAME-002]")
+
+    it "refuses two facades each re-exporting a different module through glob imports":
+        val mid1 = "export use vlib.\{shown\}\n"
+        val mid2 = "export use two.\{shown\}\n"
+        val main = "use mid1.*\nuse mid2.*\n\nfn probe() -> i64:\n    shown\n"
+        val mods = [("vlib", VLIB), ("two", TWO), ("mid1", mid1), ("mid2", mid2), ("main", main)]
+        expect(lower_target(mods, "mid1").len()).to_equal(0)
+        expect(lower_target(mods, "mid2").len()).to_equal(0)
+        expect(lower_target(mods, "main").join("\n")).to_contain("[E-HIR-IMPORT-NAME-002]")

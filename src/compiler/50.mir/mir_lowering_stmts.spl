@@ -232,7 +232,7 @@ impl MirLowering:
 # std.alloc.sffi only exists in the seed lib tree; the stage4 strict lane
 # cannot resolve it — declare the runtime extern directly.
 @unsafe(reason: "raw tagged HIR statement discriminant ABI", capabilities: [ffi])
-extern fn rt_enum_discriminant(value: HirStmtKind) -> i64
+extern fn rt_enum_discriminant<T>(value: T) -> i64
 @unsafe(reason: "raw nullable tagged HIR statement payload ABI", capabilities: [ffi])
 extern fn rt_enum_payload(value: HirStmtKind) -> HirExpr?
 # Raw element read for [mir-let-slot-probe] below. `rt_array_get` is a registered
@@ -2132,6 +2132,10 @@ impl MirLowering:
                             case _:
                                 false
                         self.share_lambda_binding_v1(symbol_value_id, let_init, let_type)
+                        if not is_lambda_bind and self.lambda_bindings.has(symbol_value_id):
+                            val alias_source = self.assigned_symbol_v1(let_init)
+                            if alias_source >= 0 and self.find_local(alias_source).id < 0:
+                                return
                         if is_lambda_bind and self.lambda_var_never_read_v1(symbol_value_id):
                             return
                         if is_lambda_bind:
@@ -2153,6 +2157,18 @@ impl MirLowering:
                             if not calls_value:
                                 self.lambda_capture_snapshot[symbol_value_id] = self.snapshot_lambda_capture(let_init)
                             val resolved_lambda_type: HirType? = self.resolve_lambda_binding_hir_type_v1(let_init, self.lambda_variable_type_v1(symbol_value_id, let_type))
+                            # Skip eager lifting of an untyped non-reassigned,
+                            # non-recursive lambda binding with the fallback
+                            # `(i64, ...) -> i64` ABI: direct calls inline it
+                            # from `lambda_bindings`, typed slots re-lift it
+                            # with their declared signature, and untyped value
+                            # reads are rejected by `untyped_lambda_read_v1`.
+                            # Eager lifting emitted a dead `__lambda_lift_*`
+                            # whose `f64`/`f32` return violated its `i64`
+                            # signature and failed Cranelift's verifier
+                            # (bug native_returned_closure_param_untyped_2026-12-24).
+                            if not calls_value and resolved_lambda_type == None and (not self.outside_function_body or self.lambda_words_are_no_integers_v1(let_init, true)):
+                                return
                             val lambda_operand: MirOperand? = self.lower_lambda_value_for_type(let_init, resolved_lambda_type, self_symbol_id: if calls_itself: symbol_value_id else: -1)
                             if calls_itself and lambda_operand == None:
                                 # There is no inline copy to fall back on, and

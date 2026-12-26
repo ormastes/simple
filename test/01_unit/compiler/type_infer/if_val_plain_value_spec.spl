@@ -2,11 +2,12 @@
 # @cover src/compiler/30.types/type_infer/inference_expr.spl
 # @req REQ-SSPEC-COMPILER
 """
-# `if val x = e` needs an optional value (SPL-PAT-001, warning stage)
+# `if val x = e` needs an optional value (SPL-PAT-001, error stage)
 
 On a plain value the test is always true: the `else` branch never runs and a
 `while val` never ends. The reader wanted `val x = e`, or a value of type `T?`.
-A type that is not known is never reported.
+A type that is not known, or an optional value narrowed by a guard, is never
+reported.
 """
 
 # @tag:unit
@@ -30,12 +31,11 @@ fn receipt(source: text) -> HirTypecheckReceiptV1:
     collect_module_fn_value_receipt_v1("if_val_plain", module)
 
 fn found(source: text) -> text:
-    """The type named in each warning of a default build, in order."""
+    """The type named in each error of a default build, in order."""
     val result = receipt(source)
-    expect(result.errors.len()).to_equal(0)
     var types: [text] = []
-    for message in result.warnings:
-        if message.contains("warning[SPL-PAT-001]"):
+    for message in result.errors:
+        if message.contains("error[SPL-PAT-001]"):
             types = types.push(message.split("found '")[1].split("'")[0])
     types.join(" ")
 
@@ -55,20 +55,26 @@ describe "`if val` and `while val` on a value that is never absent":
         expect(found(source)).to_equal("i64 i64 i64")
         val first = decls.split("\n").len()
         var lines: [text] = []
-        for message in receipt(source).warnings:
+        for message in receipt(source).errors:
             for offset in [2, 4, 6]:
-                if message.contains("SPL-PAT-001") and message.contains("{first + offset}:"):
+                if message.contains("error[SPL-PAT-001]") and message.contains("{first + offset}:"):
                     lines = lines.push("{offset}")
         expect(lines.join(" ")).to_equal("2 4 6")
 
-    it "does not stop a default build":
-        expect(receipt("fn probe(n: i64) -> i64:\n    if val v = n:\n        return v\n    2\n").errors.len()).to_equal(0)
+    it "stops a default build with error[SPL-PAT-001]":
+        val res = receipt("fn probe(n: i64) -> i64:\n    if val v = n:\n        return v\n    2\n")
+        expect(res.errors.len()).to_equal(1)
+        expect(res.errors[0]).to_contain("error[SPL-PAT-001]")
 
 describe "what is not reported":
     it "is an optional value":
         for value in ["o", "p.maybe", "opt()", "d.get(1)"]:
             expect(value + ": " + found("fn probe(o: i64?, p: P, d: Dict<i64, i64>) -> i64:\n    if val v = {value}:\n        return v\n    2\n")).to_equal(value + ": ")
         expect(found("fn probe(o: text?) -> i64:\n    while val v = o:\n        return 1\n    2\n")).to_equal("")
+
+    it "is an optional value narrowed by an earlier presence check":
+        expect(found("fn probe(o: i64?) -> i64:\n    if o.is_some():\n        if val x = o:\n            return x\n    0\n")).to_equal("")
+        expect(found("fn probe(o: i64?) -> i64:\n    if o.is_none():\n        return 0\n    if val x = o:\n        return x\n    0\n")).to_equal("")
 
     it "is a value whose type is open":
         expect(found("fn probe<T>(o: T) -> i64:\n    if val v = o:\n        return 1\n    2\n")).to_equal("")

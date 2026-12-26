@@ -1,8 +1,13 @@
 # A bounded semantic read-set check, never a full artifact admission receipt.
 # The caller chooses a trusted concrete provider; request data cannot supply one.
-use std.common.crypto.sha256.{sha256_u8_hex}
-use compiler.driver.scv.snapshot_v2.{ScvSnapshotV2, scv_snapshot_valid_v2, scv_snapshot_file_index_v2}
-use compiler.driver.scv.source_witness_v1.{ScvSourceWitnessV1, VerificationReceiptV1, scv_verify_source_witnesses_v1}
+use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
+use compiler.driver.scv.compile_source_inventory_core.{compile_source_inventory_digest_valid_v1}
+use compiler.driver.scv.snapshot_v2.{ScvSnapshotV2, scv_snapshot_valid_v2,
+    scv_snapshot_file_index_v2, scv_snapshot_path_valid_v2, scv_snapshot_identity_v2}
+use compiler.driver.scv.source_witness_v1.{ScvSourceWitnessV1, VerificationReceiptV1,
+    PinnedSnapshotHandleV1, ScvLookupStatsV1,
+    scv_verify_source_witnesses_v1, scv_pinned_lookup_v1,
+    scv_snapshot_directory_v2, scv_source_witness_canonical_v1}
 use compiler.common.cache_contract.physical_tld_v1.{three_payload_contract_digest_valid_v1}
 use compiler.common.cache_contract.semantic_query_read_manifest_v1.{
     SemanticCoverageV1, SemanticQueryReadManifestV1,
@@ -160,3 +165,178 @@ pub fn scv_semantic_validation_v1<P: ScvSemanticValidationProviderV1>(
     if result.status == ScvSemanticValidationStatusV1.Verified and result.checked_reads != request.recorded_manifest.ordered_reads.len():
         return scv_semantic_outcome_v1(request, ScvSemanticValidationStatusV1.Unavailable, "semantic-provider-coverage-incomplete", 0)
     result
+
+pub struct ScvSemanticPinnedValidationOutcomeV1:
+    result: ScvSemanticValidationResultV1
+    stats: ScvLookupStatsV1
+
+fn _scv_empty_lookup_stats_v1(strict_rehash: bool) -> ScvLookupStatsV1:
+    ScvLookupStatsV1(
+        source_bytes_read: 0,
+        source_bytes_hashed: 0,
+        digest_refs_reused: 0,
+        strict_rehash_checked: strict_rehash)
+
+pub fn scv_semantic_request_reason_pinned_v1(request: ScvSemanticValidationRequestV1,
+        pinned: PinnedSnapshotHandleV1, strict_rehash: bool) -> Result<ScvLookupStatsV1, text>:
+    if not pinned.pin_active:
+        return Err("source-pin-inactive")
+    if not scv_semantic_request_bounded_v1(request):
+        return Err("semantic-request-bounds")
+    if (request.requested_snapshot.schema != 2 or
+            request.requested_snapshot.path_policy != "logical-exact-case-sensitive-v1" or
+            scv_snapshot_identity_v2(request.requested_snapshot) != request.requested_snapshot.snapshot_id):
+        return Err("source-snapshot-invalid")
+    if (pinned.snapshot.schema != 2 or
+            pinned.snapshot.path_policy != "logical-exact-case-sensitive-v1" or
+            scv_snapshot_identity_v2(pinned.snapshot) != pinned.snapshot.snapshot_id):
+        return Err("source-snapshot-invalid")
+    if pinned.snapshot.snapshot_id != request.requested_snapshot.snapshot_id:
+        return Err("source-pin-snapshot-mismatch")
+    if (pinned.snapshot.namespace != request.requested_snapshot.namespace or
+            pinned.snapshot.path_policy != request.requested_snapshot.path_policy or
+            pinned.snapshot.source_coverage != request.requested_snapshot.source_coverage):
+        return Err("source-pin-snapshot-mismatch")
+    if (pinned.snapshot.source_coverage != "complete" or
+            request.requested_snapshot.source_coverage != "complete"):
+        return Err("source-coverage-incomplete")
+    if (pinned.snapshot.unsupported_inputs.len() > 0 or
+            request.requested_snapshot.unsupported_inputs.len() > 0):
+        return Err("source-inputs-unsupported")
+    for digest in [request.action_digest, request.source_content_digest,
+            request.recorded_manifest_digest, request.semantic_generation_digest,
+            request.semantic_profile_digest]:
+        if not three_payload_contract_digest_valid_v1(digest):
+            return Err("semantic-subject-invalid")
+    val source_lookup_res = scv_pinned_lookup_v1(pinned, request.source_path, strict_rehash)
+    if val Err(reason) = source_lookup_res:
+        return Err(reason)
+    val source_lookup = source_lookup_res.unwrap()
+    if source_lookup.source_ref.is_none() or not source_lookup.witness.present:
+        return Err("semantic-source-path-unavailable")
+    val source_ref = source_lookup.source_ref.unwrap()
+    if (source_ref.kind != "regular" or
+            source_ref.content_digest != "sha256_" + request.source_content_digest):
+        return Err("semantic-source-bytes-mismatch")
+    if request.source_witnesses.len() == 0:
+        return Err("source-witness-changed-or-unavailable")
+    var total_read = source_lookup.stats.source_bytes_read
+    var total_hashed = source_lookup.stats.source_bytes_hashed
+    var total_reused = source_lookup.stats.digest_refs_reused
+    var seen_paths: [text] = [request.source_path]
+    var seen_witnesses: [ScvSourceWitnessV1] = [source_lookup.witness]
+    var canonical: [text] = []
+    val snap_prefix = "scv-snapshot-v2-sha256-"
+    for witness in request.source_witnesses:
+        if (not witness.snapshot_id.starts_with(snap_prefix) or
+                not compile_source_inventory_digest_valid_v1(witness.snapshot_id.substring(snap_prefix.byte_len()))):
+            return Err("source-witness-changed-or-unavailable")
+        if (witness.namespace != pinned.snapshot.namespace or
+                witness.path_policy != pinned.snapshot.path_policy):
+            return Err("source-witness-changed-or-unavailable")
+        if not scv_snapshot_path_valid_v2(witness.path):
+            return Err("source-witness-changed-or-unavailable")
+        if witness.query_kind == "exact-file-v1":
+            if witness.coverage != (if witness.present: "observed" else: "complete"):
+                return Err("source-witness-changed-or-unavailable")
+            var cached_idx: i64 = -1
+            var si: i64 = 0
+            while si < seen_paths.len():
+                if seen_paths[si] == witness.path:
+                    cached_idx = si
+                    break
+                si = si + 1
+            val current = if cached_idx >= 0:
+                seen_witnesses[cached_idx]
+            else:
+                val w_res = scv_pinned_lookup_v1(pinned, witness.path, strict_rehash)
+                if val Err(w_reason) = w_res:
+                    if w_reason == "pinned-object-corrupt":
+                        return Err(w_reason)
+                    return Err("source-witness-changed-or-unavailable")
+                val w_ok = w_res.unwrap()
+                total_read = total_read + w_ok.stats.source_bytes_read
+                total_hashed = total_hashed + w_ok.stats.source_bytes_hashed
+                total_reused = total_reused + w_ok.stats.digest_refs_reused
+                seen_paths = seen_paths.push(witness.path)
+                seen_witnesses = seen_witnesses.push(w_ok.witness)
+                w_ok.witness
+            if (current.present != witness.present or
+                    current.observation_digest != witness.observation_digest):
+                return Err("source-witness-changed-or-unavailable")
+        elif witness.query_kind == "recursive-directory-v1":
+            if witness.coverage != "complete" or not witness.present:
+                return Err("source-witness-changed-or-unavailable")
+            val dir_res = scv_snapshot_directory_v2(pinned.snapshot, witness.path)
+            if val Err(_) = dir_res:
+                return Err("source-witness-changed-or-unavailable")
+            if dir_res.unwrap().membership_digest != witness.observation_digest:
+                return Err("source-witness-changed-or-unavailable")
+        else:
+            return Err("source-witness-changed-or-unavailable")
+        canonical = canonical.push(scv_source_witness_canonical_v1(witness))
+    val manifest_witness_digest = "sha256_" + sha256_text("simple/scv-source-read-set/v1\n" + canonical.join("\n"))
+    val verifier = "scv-source-witness-verifier-v1"
+    val receipt_id = "scv-source-receipt-v1-sha256-" + sha256_text(
+        "simple/scv-source-receipt/v1|{pinned.snapshot.snapshot_id}|{request.action_digest}|{manifest_witness_digest}|{verifier}")
+    val supplied = request.source_receipt
+    if (supplied.schema != 1 or
+            supplied.requested_snapshot_id != pinned.snapshot.snapshot_id or
+            supplied.action_digest != request.action_digest or
+            supplied.source_witness_digest != manifest_witness_digest or
+            supplied.verifier != verifier or
+            supplied.receipt_id != receipt_id or
+            not supplied.source_only or
+            supplied.unsupported_inputs.len() > 0):
+        return Err("source-receipt-mismatch")
+    val manifest = request.recorded_manifest
+    if not semantic_query_read_manifest_valid_v1(manifest):
+        return Err("semantic-manifest-invalid")
+    if manifest.ordered_reads.len() == 0:
+        return Err("semantic-empty-read-coverage-unproven")
+    if manifest.consumer.semantic_profile_digest != request.semantic_profile_digest:
+        return Err("semantic-profile-mismatch")
+    for read in manifest.ordered_reads:
+        if read.completeness != SemanticCoverageV1.Complete:
+            return Err("semantic-read-coverage-incomplete")
+        if (not semantic_query_kind_known_v1(read.producer.kind) or
+                not semantic_query_kind_known_v1(read.consumer.kind)):
+            return Err("semantic-read-kind-unsupported")
+        if read.producer.semantic_profile_digest != request.semantic_profile_digest:
+            return Err("semantic-producer-profile-unsupported")
+    if sha256_u8_hex(semantic_query_read_manifest_encode_v1(manifest)) != request.recorded_manifest_digest:
+        return Err("semantic-manifest-digest-mismatch")
+    Ok(ScvLookupStatsV1(
+        source_bytes_read: total_read,
+        source_bytes_hashed: total_hashed,
+        digest_refs_reused: total_reused,
+        strict_rehash_checked: strict_rehash))
+
+pub fn scv_semantic_validation_pinned_v1<P: ScvSemanticValidationProviderV1>(
+        request: ScvSemanticValidationRequestV1,
+        pinned: PinnedSnapshotHandleV1,
+        strict_rehash: bool,
+        provider: P) -> ScvSemanticPinnedValidationOutcomeV1:
+    val stats_res = scv_semantic_request_reason_pinned_v1(request, pinned, strict_rehash)
+    if val Err(reason) = stats_res:
+        return ScvSemanticPinnedValidationOutcomeV1(
+            result: scv_semantic_outcome_v1(request, ScvSemanticValidationStatusV1.Unavailable, reason, 0),
+            stats: _scv_empty_lookup_stats_v1(strict_rehash))
+    val stats = stats_res.unwrap()
+    val result = provider.validate_recorded_reads(request)
+    if (result.requested_snapshot_id != request.requested_snapshot.snapshot_id or
+            result.action_digest != request.action_digest or
+            result.recorded_manifest_digest != request.recorded_manifest_digest or
+            result.semantic_generation_digest != request.semantic_generation_digest or
+            result.semantic_profile_digest != request.semantic_profile_digest or
+            result.full_artifact_authorized or result.checked_reads < 0 or
+            result.checked_reads > request.recorded_manifest.ordered_reads.len()):
+        return ScvSemanticPinnedValidationOutcomeV1(
+            result: scv_semantic_outcome_v1(request, ScvSemanticValidationStatusV1.Unavailable, "semantic-provider-subject-mismatch", 0),
+            stats: stats)
+    if (result.status == ScvSemanticValidationStatusV1.Verified and
+            result.checked_reads != request.recorded_manifest.ordered_reads.len()):
+        return ScvSemanticPinnedValidationOutcomeV1(
+            result: scv_semantic_outcome_v1(request, ScvSemanticValidationStatusV1.Unavailable, "semantic-provider-coverage-incomplete", 0),
+            stats: stats)
+    ScvSemanticPinnedValidationOutcomeV1(result: result, stats: stats)

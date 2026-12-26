@@ -23,7 +23,7 @@ use nogc_sync_mut.db.db_query.{query_fts_match}
 use nogc_sync_mut.database.pure_sql._PureDatabase.row_value_helpers.{
     PureSearchAlgorithm, PureSearchResult, build_search_cache_key,
     _find_idx, _same_text_list, _row_search_text, _text_tokens, _search_score, _push_ranked_result,
-    _row_out, _rows_out, _results_out
+    _row_out, _rows_out, _results_out, _pdb_v2_decimal_length
 }
 use nogc_sync_mut.database.pure_sql._PureDatabase.cell_values.*
 use nogc_sync_mut.database.pure_sql._PureDatabase.table_store.*
@@ -370,10 +370,16 @@ class _PureImagePut:
 # lock held; `in_use` as for _wal_append.
 fn _image_put(path: text, image: text, before: text, in_use: bool) -> _PureImagePut:
     val wal_path = path + ".wal"
+    val next_wal_path = path + ".wal.next"
+    val stage_path = path + ".fold-stage"
     val renamed = file_atomic_write_text_durable(path, image).is_ok()
     val durable = renamed and dir_sync(_parent_dir(path))
     if durable and file_exists(wal_path) and (in_use or _wal_put_aside(path, before)):
         file_delete(wal_path)
+    if durable and file_exists(next_wal_path):
+        file_delete(next_wal_path)
+    if durable and file_exists(stage_path):
+        file_delete(stage_path)
     # Of what was written, not of what a second read may give.
     _PureImagePut(renamed: renamed, durable: durable, identity: if renamed: _identity_of(image) else: "",
         sha256: if renamed: sha256_text(image) else: before, wal_bytes: _file_bytes(wal_path))
@@ -637,7 +643,31 @@ class PureDatabase:
         self._wal_has_log_writer = false
         self._wal_bytes = _file_bytes(wal_path)
         if self._wal_bytes == 0:
+            return self._replay_next_wal_if_current()
+        val problem = self._replay_wal_file(wal_path, self._wal_bytes, false)
+        if problem != "":
+            return problem
+        if not self._wal_in_use:
+            return self._replay_next_wal_if_current()
+        ""
+
+    # Recovers a carry-over delta WAL left by a piecewise fold switch cut short
+    # after renaming the new image into place and before moving `.wal.next` over
+    # `.wal`. Only a `.wal.next` whose header matches the current image is read.
+    me _replay_next_wal_if_current() -> text:
+        val next_path = self._path + ".wal.next"
+        val next_bytes = _file_bytes(next_path)
+        if next_bytes == 0:
             return ""
+        if _wal_image_named(next_path) != self._image_sha256:
+            return ""
+        val problem = self._replay_wal_file(next_path, next_bytes, true)
+        if problem != "":
+            return problem
+        self._needs_image = true
+        ""
+
+    me _replay_wal_file(wal_path: text, wal_size: i64, is_next_wal: bool) -> text:
         val torn = _wal_torn_at(wal_path)
         if torn == _WAL_UNREADABLE:
             return _wal_unreadable(wal_path)
@@ -649,11 +679,11 @@ class PureDatabase:
                 if content == "":
                     return _wal_refused(wal_path, _wal_line_without_text(wal_path))
         else:
-            content = _file_text(wal_path, self._wal_bytes) ?? ""
+            content = _file_text(wal_path, wal_size) ?? ""
         if torn < 0 and content == "":
             # Not valid text as a whole: the tail may stop inside a character.
             val bytes = file_read_bytes(wal_path)
-            if bytes.len() != self._wal_bytes:
+            if bytes.len() != wal_size:
                 return _wal_unreadable(wal_path)
             var end = bytes.len()
             while end > 0 and bytes[end - 1] != 10: end = end - 1
@@ -673,7 +703,7 @@ class PureDatabase:
         if complete == 0 and torn != _WAL_ZEROED:
             # Not even the header was finished, so no transaction was.
             self._needs_image = true
-            self._dropped = _wal_dropped(wal_path, 1, 0, self._wal_bytes, torn >= 0)
+            self._dropped = _wal_dropped(wal_path, 1, 0, wal_size, torn >= 0)
             eprint(self._dropped)
             return ""
         val header = _wal_header_state(lines[0], self._image_sha256)
@@ -691,7 +721,7 @@ class PureDatabase:
             self._needs_image = false
             return ""
         self._wal_in_use = true
-        self._wal_old_header = lines[0].split("|").len() == 2
+        self._wal_old_header = if is_next_wal: false else: lines[0].split("|").len() == 2
         if torn == _WAL_ZEROED:
             return _wal_refused(wal_path, _wal_last_line(wal_path))
         if tail != "":
@@ -702,8 +732,8 @@ class PureDatabase:
             if not (tail.ends_with("|") and before_end.split("|").len() == 4) and _wal_frame_ops(before_end).is_some():
                 return _wal_refused(wal_path, complete + 1)
             self._needs_image = true
-        if dropped < self._wal_bytes:
-            self._dropped = _wal_dropped(wal_path, complete + 1, dropped, self._wal_bytes, torn >= 0)
+        if dropped < wal_size:
+            self._dropped = _wal_dropped(wal_path, complete + 1, dropped, wal_size, torn >= 0)
             eprint(self._dropped)
         for i in 1..complete:
             if val Some(ops) = _wal_frame_ops(lines[i]):

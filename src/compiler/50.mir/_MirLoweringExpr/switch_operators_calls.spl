@@ -12644,6 +12644,10 @@ impl MirLowering:
                 # Nor has one that leaves through `return` or `?`.
                 val boxes_f64 = runtime_any_abi or self_symbol_id >= 0 or lambda_body_leaves_v1(body)
                 var capture_syms: [i64] = []
+                var capture_source_locals: [LocalId] = []
+                var capture_inline_owners: [i64] = []
+                var inline_lambda_syms: [i64] = []
+                var inline_lambda_seen: Dict<i64, bool> = {}
                 var ci = 0
                 while ci < free_syms.len():
                     val fsid = free_syms[ci]
@@ -12657,6 +12661,8 @@ impl MirLowering:
                             case MirTypeKind.F64:
                                 if not boxes_f64: return None
                                 capture_syms = capture_syms.push(fsid)
+                                capture_source_locals = capture_source_locals.push(capture_live)
+                                capture_inline_owners = capture_inline_owners.push(-1)
                             case MirTypeKind.F32:
                                 # No Float32 boxing/environment decoder has
                                 # been admitted for this closure protocol.
@@ -12664,11 +12670,75 @@ impl MirLowering:
                             case MirTypeKind.U64:
                                 if runtime_any_abi: return None
                                 capture_syms = capture_syms.push(fsid)
+                                capture_source_locals = capture_source_locals.push(capture_live)
+                                capture_inline_owners = capture_inline_owners.push(-1)
                             case _:
                                 capture_syms = capture_syms.push(fsid)
+                                capture_source_locals = capture_source_locals.push(capture_live)
+                                capture_inline_owners = capture_inline_owners.push(-1)
+                    elif self.lambda_bindings.has(fsid):
+                        if not inline_lambda_seen.has(fsid):
+                            inline_lambda_seen[fsid] = true
+                            inline_lambda_syms = inline_lambda_syms.push(fsid)
                     elif not self.global_symbol_ids.has(fsid):
                         return None
                     ci = ci + 1
+                # An unlifted `val g = \x: ...` (or alias `val h = g`) has no
+                # outer local; propagate its HIR lambda into `lw` and capture
+                # its transitive free variables (preferring its bind-time
+                # snapshot locals) so calls/uses inside the lifted body inline
+                # or re-lift cleanly without needing a fallback-ABI lift.
+                var il_i = 0
+                while il_i < inline_lambda_syms.len():
+                    val il_sid = inline_lambda_syms[il_i]
+                    val il_expr: HirExpr = self.lambda_bindings[il_sid]
+                    match il_expr.kind:
+                        case Lambda(il_params, il_body, _):
+                            var il_param_syms: [i64] = []
+                            var il_pi = 0
+                            while il_pi < il_params.len():
+                                il_param_syms = il_param_syms.push(mir_expr_symbol_id_value(il_params[il_pi].symbol))
+                                il_pi = il_pi + 1
+                            if self.lambda_body_captures(il_body, il_param_syms) and not self.lambda_capture_scan_supported(il_body):
+                                return None
+                            val il_free = self.collect_free_var_syms(il_body, il_param_syms, [])
+                            val has_il_snap = self.lambda_capture_snapshot.has(il_sid)
+                            var il_ci = 0
+                            while il_ci < il_free.len():
+                                val il_fsid = il_free[il_ci]
+                                if il_fsid == self_symbol_id:
+                                    il_ci = il_ci + 1
+                                    continue
+                                var il_src_local = LocalId(id: -1)
+                                if has_il_snap:
+                                    val il_snap: Dict<i64, LocalId> = self.lambda_capture_snapshot[il_sid]
+                                    if il_snap.has(il_fsid):
+                                        il_src_local = il_snap[il_fsid]
+                                if il_src_local.id < 0:
+                                    il_src_local = self.lambda_binding_local(il_fsid)
+                                if il_src_local.id >= 0:
+                                    val il_ty = self.lookup_local_type(il_src_local)
+                                    match il_ty.kind:
+                                        case MirTypeKind.F64:
+                                            if not boxes_f64: return None
+                                        case MirTypeKind.F32:
+                                            return None
+                                        case MirTypeKind.U64:
+                                            if runtime_any_abi: return None
+                                        case _: ()
+                                    capture_syms = capture_syms.push(il_fsid)
+                                    capture_source_locals = capture_source_locals.push(il_src_local)
+                                    capture_inline_owners = capture_inline_owners.push(il_sid)
+                                elif self.lambda_bindings.has(il_fsid):
+                                    if not inline_lambda_seen.has(il_fsid):
+                                        inline_lambda_seen[il_fsid] = true
+                                        inline_lambda_syms = inline_lambda_syms.push(il_fsid)
+                                elif not self.global_symbol_ids.has(il_fsid):
+                                    return None
+                                il_ci = il_ci + 1
+                        case _:
+                            return None
+                    il_i = il_i + 1
                 val arity = params.len()
                 # Untyped callbacks retain their established word ABI. A
                 # declaration-owned function slot supplies the complete typed
@@ -12734,6 +12804,12 @@ impl MirLowering:
                 var lw = MirLowering.new_for_target(self.symbols, self.target_context)
                 lw.mir_tag_probe_active_function = gen_name
                 lw.lambda_scope_body = [HirBlock(stmts: [], has: true, value: body, span: lam.span)]
+                var il_init_i = 0
+                while il_init_i < inline_lambda_syms.len():
+                    val il_init_sid = inline_lambda_syms[il_init_i]
+                    lw.lambda_bindings[il_init_sid] = self.lambda_bindings[il_init_sid]
+                    lw.lambda_capture_snapshot[il_init_sid] = {}
+                    il_init_i = il_init_i + 1
                 lw.outside_function_body = self.outside_function_body
                 # A lambda nested in this lift is lowered by `lw`, whose
                 # free_returned_structs stays false: carry the RC opt-in.
@@ -13082,7 +13158,8 @@ impl MirLowering:
                             return None
                         var loaded_local = loaded.unwrap()
                         val capture_sid = capture_syms[cap_i]
-                        val source_local = self.lambda_binding_local(capture_sid)
+                        val source_local = capture_source_locals[cap_i]
+                        val capture_owner = capture_inline_owners[cap_i]
                         if boxes_f64 and self.lookup_local_type(source_local).kind == MirTypeKind.F64:
                             lw.mark_runtime_value_local(loaded_local.id)
                             loaded_local = lw.decode_runtime_value(loaded_local, MirType.f64())
@@ -13090,7 +13167,12 @@ impl MirLowering:
                             var capture_builder = lw.builder
                             loaded_local = capture_builder.emit_cast(mir_operand_copy(loaded_local), MirType.bool())
                             lw.builder = capture_builder
-                        lw.bind_local(capture_sid, loaded_local)
+                        if capture_owner >= 0:
+                            var owner_snap: Dict<i64, LocalId> = lw.lambda_capture_snapshot[capture_owner]
+                            owner_snap[capture_sid] = loaded_local
+                            lw.lambda_capture_snapshot[capture_owner] = owner_snap
+                        else:
+                            lw.bind_local(capture_sid, loaded_local)
                         if self.option_value_locals.contains(source_local.id):
                             lw.option_value_locals[loaded_local.id] = true
                         if val capture_hir = self.find_local_hir_type(source_local.id):
@@ -13122,7 +13204,12 @@ impl MirLowering:
                                     var fp_builder = lw.builder
                                     val fp_local = fp_builder.emit_cast(mir_operand_copy(loaded_local), capture_mir_type)
                                     lw.builder = fp_builder
-                                    lw.bind_local(capture_sid, fp_local)
+                                    if capture_owner >= 0:
+                                        var owner_fp_snap: Dict<i64, LocalId> = lw.lambda_capture_snapshot[capture_owner]
+                                        owner_fp_snap[capture_sid] = fp_local
+                                        lw.lambda_capture_snapshot[capture_owner] = owner_fp_snap
+                                    else:
+                                        lw.bind_local(capture_sid, fp_local)
                             case _: ()
                         if self.runtime_dict_locals.contains(source_local.id):
                             lw.runtime_dict_locals[loaded_local.id] = true
@@ -13393,9 +13480,9 @@ impl MirLowering:
                     ), call_origin: MirCallOrigin.Runtime)
                     # A presence-bit int word is captured as the Option handle
                     # its bit describes: the lifted body has no bit to read.
-                    var capture_value = self.presence_optional_value_handle(self.lambda_binding_local(capture_syms[set_i]))
+                    var capture_value = self.presence_optional_value_handle(capture_source_locals[set_i])
                     # A `var` record: `r.s = x` after this must not show in the closure.
-                    if self.symbol_is_reassignable(capture_syms[set_i]) and self.struct_value_syms.contains(capture_value.id):
+                    if capture_inline_owners[set_i] < 0 and self.symbol_is_reassignable(capture_syms[set_i]) and self.struct_value_syms.contains(capture_value.id):
                         if val own_record = self.maybe_copy_struct_value(capture_value, Some(self.struct_value_syms[capture_value.id]), true):
                             capture_value = own_record
                     if boxes_f64 and self.lookup_local_type(capture_value).kind == MirTypeKind.F64:

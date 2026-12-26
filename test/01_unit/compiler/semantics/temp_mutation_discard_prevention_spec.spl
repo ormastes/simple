@@ -1,0 +1,81 @@
+# @cover src/compiler/35.semantics/must_use_discard.spl
+# @cover src/compiler/80.driver/hir_typecheck_consumer_v1.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Temporary-mutation discard precision: shared lists/classes/chains silent, owned temps reported
+
+Prevention spec for `change_to_a_temporary_is_lost_without_message_2026-12-26`.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.{HirModule}
+use compiler.common.config.{Logger}
+use compiler.common.must_use_policy.{MUST_USE_CODE_TEMP_MUTATION}
+use compiler.semantics.must_use_discard.{must_use_discard_scan}
+
+val PRELUDE = """
+struct S:
+    n: i64
+    xs: [i64]
+    me add(k: i64):
+        self.n = self.n + k
+    fn read_n() -> i64:
+        self.n
+
+class C:
+    n: i64
+    xs: [i64]
+    me inc():
+        self.n = self.n + 1
+
+fn f() -> [i64]:
+    [1, 2]
+
+fn s() -> S:
+    S(n: 1, xs: [1])
+
+fn c() -> C:
+    C(n: 1, xs: [1])
+"""
+
+fn scan(body: text) -> [text]:
+    val src = PRELUDE + "\nfn caller():\n" + body
+    val parsed = parse_full_frontend(src, "tm.spl", "tm", Logger(level: 0))
+    var lowering = HirLowering.with_filename("tm.spl")
+    val hir = lowering.lower_module(parsed)
+    var out: [text] = []
+    for f in must_use_discard_scan({"tm": hir}, []):
+        out = out.push(f.code + ":" + f.function + ":" + f.callee)
+    out
+
+describe "change_to_a_temporary_is_lost_without_message_2026-12-26 prevention":
+    it "reports owned-temporary collection mutations (literal, slice, new-list builtin, chain)":
+        expect(scan("    [1, 2].push(3)\n")).to_equal(["{MUST_USE_CODE_TEMP_MUTATION}:caller:push"])
+        expect(scan("    var v = [1, 2, 3]\n    v[0..2].push(5)\n")).to_equal(["{MUST_USE_CODE_TEMP_MUTATION}:caller:push"])
+        expect(scan("    var v = [1, 2, 3]\n    v.filter(\\x: x > 1).push(5)\n")).to_equal(["{MUST_USE_CODE_TEMP_MUTATION}:caller:push"])
+        expect(scan("    [1].push(2).push(3)\n")).to_equal(["{MUST_USE_CODE_TEMP_MUTATION}:caller:push"])
+
+    it "reports me methods on a struct copy or struct constructor temporary":
+        expect(scan("    s().add(2)\n")).to_equal(["{MUST_USE_CODE_TEMP_MUTATION}:caller:add"])
+        expect(scan("    S(n: 1, xs: [1]).add(2)\n")).to_equal(["{MUST_USE_CODE_TEMP_MUTATION}:caller:add"])
+
+    it "stays silent on shared lists (call result and list field of a struct copy)":
+        expect(scan("    f().push(1)\n").len()).to_equal(0)
+        expect(scan("    s().xs.push(2)\n").len()).to_equal(0)
+
+    it "allows class objects and fields of class objects":
+        expect(scan("    c().inc()\n").len()).to_equal(0)
+        expect(scan("    C(n: 1, xs: [1]).inc()\n").len()).to_equal(0)
+        expect(scan("    c().xs.push(2)\n").len()).to_equal(0)
+
+    it "allows mutating chains rooted at a variable (a.push(2).push(3))":
+        expect(scan("    var a = [1]\n    a.push(2).push(3)\n").len()).to_equal(0)
+
+    it "allows used results, explicit discards, and non-me struct methods":
+        expect(scan("    val r = [1].push(2)\n").len()).to_equal(0)
+        expect(scan("    _ = [1].push(2)\n").len()).to_equal(0)
+        expect(scan("    val _ = s().add(2)\n").len()).to_equal(0)
+        expect(scan("    s().read_n()\n").len()).to_equal(0)

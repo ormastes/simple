@@ -1,0 +1,83 @@
+# Purpose and audience: compiler engineers verifying re-export collision edge cases and valid facades.
+# @cover src/compiler/20.hir/hir_lowering/_Items/module_import_resolution.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# Prevention: valid re-export facades remain accepted while ambiguous re-export routes fail closed
+
+Verifies:
+- two facades re-exporting the SAME defining module (`vlib.shown`) stay accepted
+- ambiguous glob-reexport facade (`export use vlib.*; export use two.*`) fails on named import
+- explicit disambiguation beside an ambiguous glob facade is accepted
+- unused ambiguous re-export under `use mid.*` does not spuriously fail
+- own declaration in importer overrides ambiguous facade re-export without spurious error
+- facade declaring its own `shown` beside `export use vlib.{shown as seen}` stays clean
+"""
+
+# @tag:unit
+# @tag:compiler
+# @tag:hir
+# @tag:imports
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{ModuleSurfaceBuilder}
+
+val VLIB = "pub var shown: i64 = 70\n"
+val TWO = "pub var shown: i64 = 28\n"
+
+fn lower_target(modules: [(text, text)], target_mod: text) -> [text]:
+    val log = Logger(level: 0)
+    var builder = ModuleSurfaceBuilder.new()
+    var target_src = ""
+    var target_path = ""
+    var i = 0
+    while i < modules.len():
+        val (mod_name, src) = modules[i]
+        val path = "src/" + mod_name.replace(".", "/") + ".spl"
+        val sf = SourceFile(path: path, content: src, module_name: mod_name)
+        val parsed = parse_full_frontend(src, path, mod_name, log)
+        expect(builder.add_parsed_canonical(parsed, sf, i, path).is_ok()).to_equal(true)
+        if mod_name == target_mod:
+            target_src = src
+            target_path = path
+        i = i + 1
+    var lowering = hirlowering_for_module(target_mod, builder.finish().unwrap())
+    val _ = lowering.lower_module(parse_full_frontend(target_src, target_path, target_mod, log))
+    var errs: [text] = []
+    for e in lowering.errors:
+        errs = errs.push(e.message)
+    errs
+
+describe "Re-export collision prevention and valid facade shapes":
+    it "accepts two routes reaching the same underlying definition":
+        val f1 = "export use vlib.\{shown as seen\}\n"
+        val f2 = "export use f1.\{seen\}\nexport use vlib.\{shown as seen\}\n"
+        val main_named = "use f2.\{seen\}\n\nfn probe() -> i64:\n    seen\n"
+        val main_glob = "use f1.*\nuse f2.*\n\nfn probe() -> i64:\n    seen\n"
+        expect(lower_target([("vlib", VLIB), ("f1", f1), ("f2", f2), ("main", main_named)], "f2").len()).to_equal(0)
+        expect(lower_target([("vlib", VLIB), ("f1", f1), ("f2", f2), ("main", main_named)], "main").len()).to_equal(0)
+        expect(lower_target([("vlib", VLIB), ("f1", f1), ("f2", f2), ("main", main_glob)], "main").len()).to_equal(0)
+
+    it "refuses named import from a facade with two conflicting glob re-exports":
+        val mid = "export use vlib.*\nexport use two.*\n"
+        val main = "use mid.\{shown\}\n\nfn probe() -> i64:\n    shown\n"
+        expect(lower_target([("vlib", VLIB), ("two", TWO), ("mid", mid), ("main", main)], "main").join("\n")).to_contain("[E-HIR-IMPORT-NAME-001]")
+
+    it "accepts explicit disambiguation, unused glob import, and own declaration override":
+        val mid = "export use vlib.\{shown as seen\}\nexport use two.\{shown as seen\}\n"
+        val disambig = "use mid.*\nuse vlib.\{shown as seen\}\n\nfn probe() -> i64:\n    seen\n"
+        val unused = "use mid.*\n\nfn probe() -> i64:\n    1\n"
+        val own_override = "use mid.\{seen\}\n\nval seen: i64 = 99\n\nfn probe() -> i64:\n    seen\n"
+        expect(lower_target([("vlib", VLIB), ("two", TWO), ("mid", mid), ("main", disambig)], "main").len()).to_equal(0)
+        expect(lower_target([("vlib", VLIB), ("two", TWO), ("mid", mid), ("main", unused)], "main").len()).to_equal(0)
+        expect(lower_target([("vlib", VLIB), ("two", TWO), ("mid", mid), ("main", own_override)], "main").len()).to_equal(0)
+
+    it "keeps valid renamed re-export beside facade's own declaration of the original name":
+        val mid = "export use vlib.\{shown as seen\}\npub var shown: i64 = 400\n"
+        val main = "use mid.\{seen, shown\}\n\nfn probe() -> i64:\n    seen + shown\n"
+        expect(lower_target([("vlib", VLIB), ("mid", mid), ("main", main)], "mid").len()).to_equal(0)
+        expect(lower_target([("vlib", VLIB), ("mid", mid), ("main", main)], "main").len()).to_equal(0)

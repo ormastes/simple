@@ -1,67 +1,82 @@
-# Replan of the web/GUI and four-theme handovers, 2026-12-25
+# Replan of the web/GUI and four-theme handovers, 2026-12-25 (updated 2026-12-26)
 
-Covers `doc/03_plan/ui/web_gui_handover_2026-12-25.md` and `doc/08_tracking/handover/theme_four_config_handover_2026-12-25.md`, on a
-new Linux x86_64 host. Every point was checked against `release/1.0.0` first. The handovers stay the reference for each lane's details.
+Covers `doc/03_plan/ui/web_gui_handover_2026-12-25.md` and `doc/08_tracking/handover/theme_four_config_handover_2026-12-25.md` on the
+Linux `x86_64` host (AMD Ryzen AI MAX+ 395, 61 GiB usable RAM, RADV Vulkan), checked against `origin/release/1.0.0` through `2026-12-26`.
+The handovers stay the reference for each lane's commit details; `doc/03_plan/ui/web_gui_theme_carbon_plan_2026-12-26.md` is the
+companion Carbon wave/lane execution plan.
 
-## The unlanded work is not on GitHub
+## The unlanded Windows worktrees are still not on GitHub
 
-None of the 28 branches named in the web handover is on a remote of simple, simple-browser or simple-os. 71 commits named in the two
-handovers are not in a clone after a fetch of all branches, and GitHub does not know the 22 of them it was asked for. By the handovers they are on the old Windows
-host.
-Until someone with that host does the following, these lanes cannot go on:
+None of the 28 `work/*` branches named in the web handover is on a remote of `simple`, `simple-browser` or `simple-os`, and the 71
+theme/renderer commits named across the two handovers are still only on the old Windows host (`C:/dev/wt-*`, `handover-20261225`, and
+`C:/dev/keep`). Until that host pushes or transfers them (tracked under blocked retrieval items `todo:1604`..`1606`), those branches
+cannot be rebased or reviewed here:
 
-1. Push the `work/*` branches of the `C:/dev/wt-*` worktrees, for all three repositories.
-2. Copy the `handover-20261225` folder to the new host. Its `private` folder must not be pushed or described in public.
+1. Push the `work/*` branches from `C:/dev/wt-*` across `simple`, `simple-browser` and `simple-os` (`todo:1604`).
+2. Copy `handover-20261225` (git bundle, WIP patches, score sheets, forward-port ledger) and `C:/dev/keep` notes to this host out-of-band;
+   never push or describe `handover-20261225/private` or corpus archives in public (`todo:1605`).
+3. Record owner answers on theme visual sign-off, fullscreen host WM test timing, `private/` publication, and the Top-100 corpus manifest,
+   and close `web_wm_entry_native_build_fails_2026-12-25` once an admitted Phase-4 Linux compiler RC is published (`todo:1606`).
 
-Do not write these lanes again from the descriptions; most are large and partly tested.
+Do not rewrite those lanes from handover prose; most are large and partially verified.
 
-## Done on this host
+## Done on `release/1.0.0` (2026-12-25 to 2026-12-26)
 
-| Point | Result |
+| Point | Merged PR / SHA & Result |
 |---|---|
-| Window manager page cannot connect | Fixed in #20672. The entry function was private, as the handover says. The login and page length points were already fixed by #20631. A second cause was new: the page opened two WebSockets against a server that serves one connection at a time. |
-| Content-Length counts characters | One place was left, the `/ui/*` JSON answers: #20664 |
-| `css_liquid_theme_e2e_spec` red (4 issues in the aqua shape file) | Fixed in #20670 |
-| `web_wm_modern_shell` red, no fault record | Recorded in #20670. 699 single checks fail, not 61. The four new themes have no rules for the launcher, dock, HUD and quality surfaces. |
-| Stack overflow through `_SIMPLE_STACK_SET` | Confirmed by reading, recorded in #20670. The fix needs a Windows host. |
-| `check-text-len-unit-mix.shs`, three points | Two were real and are fixed in #20675: imports with an empty path segment, and CRLF. The empty file after a failed `git show` causes no wrong result and saves repeated git calls; it stays. |
-| simple-browser `subresource-pump-end` | Does not occur on main `00b7629`: `browser_shell_page_interaction` 4 of 4, `browser_navigation_bookmark` 11 of 11, `browser_subresource_pump` 8 of 8. The likely cause was an older compiler that let `break` inside a `match` value return nil. Check the old branch against this before landing it. |
+| `/ui/*` JSON `Content-Length` counts characters | Merged in **#20664** (`b047448b57`). Follow-up `/ui/resume` non-ASCII UTF-8 corruption (`ui_web_auth_json_field_breaks_non_ascii_text_2026-12-25`, filed in #20670) fixed and closed at `a6b2a1e156`. |
+| `css_liquid_theme_e2e_spec` red (4 issues in `aqua/shape.css`) | Merged in **#20670** (`1c5ca7d4dc`); `theme_aqua_family_shape_css_validation_issues_2026_12_22` closed. |
+| Web WM page connection, guide links, clipboard status | Merged in **#20672** (`dadd523a1f`: public `run_web_with_access_store`, single-WS connect proof); 7 dead links in `simpleos_web_wm.md` fixed in **#20959** (`0ee06f3a6a`); `wm.js` `Copied` notice gated on `writeText` success in **#21074** (`1e36575320`). |
+| `check-text-len-unit-mix.shs` empty-segment and CRLF imports | Merged in **#20675** (`064c5ff23a`). Empty cache file after failed `git show` kept intentionally. |
+| Replan & shared-server / native-build fault records | Merged in **#20680** (`a497dee5e3`). |
+| Shared WM server single-connection bottleneck & FD leak (`shared_wm_server_answers_one_connection_at_a_time_2026-12-25`) | Merged and closed in **#20987** (`540982c89d`). `_wm_serve_loop` multiplexes `accept_timeout` with active `UiWsConnection` sockets (`io_tcp_probe_peer`) and closes finished HTTP/WS descriptors (`ui_web_shared_wm_multiconn_spec` 5/5). |
+| Native build of `backend_entry_web.spl` (`web_wm_entry_native_build_fails_2026-12-25`) | Merged in **#21009** (`39dbacb779`). Fixed `E-OPTION-ARG` in `patch_wire.spl` and `snapshot_wire.spl`, decoupled `server.spl` from `os.compositor.*` (`779 -> 321` modules, removing ~245 GPU/CUDA/kernel externs), and replaced `rt_ws_mask_bytes` with pure-Simple XOR masking in `async_ws.spl`. Builds a 3.9 MB native binary in 6.4 s (live E2E PASS); status is `verification` pending a published Phase-4 self-hosted Linux compiler RC. |
+| Owned-process child inherits `_SIMPLE_STACK_SET` (`windows_owned_process_child_inherits_stack_marker_2026-12-25`) | Fixed and closed on Windows in **#20995** (`168adea8d7` / `8078b27dc7`), plus POSIX/Linux/Darwin parity merged in **#21094** (`605735b659`: strips `_SIMPLE_STACK_SET` across sync bounded, async V2/V3, pinned `fexecve`, Darwin `posix_spawn`, and Linux group broker; 4/4 + 17/17 C selfchecks PASS). |
+| Four-theme WM shell surfaces unstyled (`wm_page_shell_unstyled_under_package_sheet_2026-12-25`) | Merged and closed in **#21137** (`15a896dbfb`): structural adapter layout/token CSS (`src/app/ui.web/html_css_wm_adapter.spl`) covering all 615 legacy-only WM classes with theme package variables only (0 hardcoded paint literals), hardened `wm_theme_quality_report` package-sheet parser, and `web_wm_modern_shell_spec.spl` + `web_theme_css_authority_spec.spl` reconciliation (8/8 specs, 45/45 PASS). |
+| Hosted WM timing & SimpleOS theme-switch heap prerequisites | Merged in **#21004** (`01ec75f881`, retained WM frame-timing extraction) and **#21076** (`484d656262`, drop kept style sheets on theme change, port of `simple-os#337`). |
+| `simple-browser` `subresource-pump-end` | Green on `simple-browser` `main` `00b7629` (`browser_shell_page_interaction` 4/4, `browser_navigation_bookmark` 11/11, `browser_subresource_pump` 8/8). Diff `76617a4537d` against `main` once pushed before landing or retiring it. |
 
-A pull request number says where the change is, not that it is merged; see the pull request.
+## Ready on Linux right now
 
-## Can start now
+All three local items from 2026-12-25 (shared WM server multiplexing, `backend_entry_web.spl` native build, and four-theme WM shell
+adapter styling) plus POSIX/Linux/Darwin `_SIMPLE_STACK_SET` parity have landed. Immediately actionable work before the Windows bundle arrives:
 
-1. **Shared server:** serve several connections and close finished ones (`shared_wm_server_answers_one_connection_at_a_time_2026-12-25`).
-   It touches `server.spl`, as `work/ui-session-single-owner-20261223` does. Look at that branch first if it has arrived.
-2. **Native build** of the web window manager entry (`web_wm_entry_native_build_fails_2026-12-25`); needs a self-hosted compiler.
-3. **Styling of the window manager's own surfaces** under the four themes. It needs a look by the owner, like the themes themselves.
+1. Close `web_wm_entry_native_build_fails_2026-12-25` from `verification` to `closed` as soon as an admitted Phase-4 self-hosted Linux
+   compiler (`wt-rel100-bootstrap` or published Phase-4 GH RC) compiles `src/app/ui/backend_entry_web.spl` (`todo:1606`).
+2. Retrieve the Windows branches/bundle and record owner decisions (`todo:1604`..`1606`), then execute Waves 2–5 of
+   `doc/03_plan/ui/web_gui_theme_carbon_plan_2026-12-26.md`.
 
 ## Order once the branches arrive
 
-1. Web: session isolation, window restore, painter, UI single owner, UI changelog, observers, CPU text, then the rest.
-2. Theme: solve the two animation engines conflict first, then caret, renderer, glass, layout, host window
-   manager. Caret must be in before the renderer lands.
-3. By the files the handovers name, the theme renderer meets the painter in `browser_engine/` and the CPU text lane in
-   `draw_ir_adv.spl`. Land one, then rebase the other.
-4. `e321d344f8e` also makes the entry function public. Expect a one-line conflict with #20672; keep the `@allow` line.
+1. **Web (Waves 2–3):** session isolation (`b90283caa0c`), window restore (`822124d909c`), single web painter (`5c1042c0fac` /
+   `45c352508ff`), UI single owner (`e321d344f8e`), UI keyed changelog (`dbe6e514b5c`), JS object/array methods (`a682bb91721`), DOM
+   observers (`8a9da1a7fd9`), CPU 2D text (`d381b771c19`), SimpleOS release functions, then the post-fixes queue.
+2. **Theme (Wave 4):** resolve the two-animation-engines conflict (release WAAPI script animations vs CSS transitions and multi-animation
+   lists), land Caret (`8e02bbcfa5a6a`) **before** the renderer, then renderer (`dc62f4e756155` + 5 fixes as clean commits on release
+   tip), glass + clip atomic pair (`e3dbcb64c577f` + `e29187dcdb895`), layout (`bfd6d9b02ab0e`..`63d25cf76d61f`), and desktop/SimpleOS WM.
+3. **Cross-lane file serialization:**
+   - `work/ui-session-single-owner-20261223` (`e321d344f8e`) touches `src/app/ui.web/server.spl`; rebase onto `#20672` (`@allow` on
+     `run_web_with_access_store`), `#20987` (`_wm_serve_loop` multiplexing), and `#21009` (`shared_wm_route.spl` /
+     `web_content_render.spl` decoupling).
+   - Theme renderer and Web single painter meet in `src/lib/gc_async_mut/gpu/browser_engine/`; Theme renderer and CPU 2D text meet in
+     `src/lib/gc_async_mut/gpu/engine2d/draw_ir_adv.spl`. Land one lane first, then rebase the other and re-check the knockout and clip
+     traps.
 
 ## Target branches
 
-simple: `release/1.0.0`. simple-browser and simple-os: `main`, as the ownership policy and the handover say. simple-os has no
-`release/1.0.0`. The one in simple-browser is from 2026-12-20: 63 commits behind `main` and one ahead. One
-exception: the theme work may change `src/os`, `examples/09_embedded/simple_os` and `src/app/browser` in simple, with the
-`Allow-Frozen-Legacy-Update` trailer and a forward port.
+- `ormastes/simple`: `release/1.0.0` (`src/lib/**`, `src/app/ui.web/**`, `src/app/ui/**`, `src/runtime/**`).
+- `ormastes/simple-browser`: `main` (`src/app/browser/**`).
+- `ormastes/simple-os`: `main` (`src/os/**`, `examples/09_embedded/simple_os/**`).
+- Theme exception: `src/os`, `examples/09_embedded/simple_os` and `src/app/browser` in `simple` may be updated with
+  `Allow-Frozen-Legacy-Update: <repo>` and a matching forward port (25/93 changes ported before handover, plus `simple-os#337` in #21076).
 
-## Decisions for the owner
+## Test binary and Linux host caps
 
-The questions at the end of both handovers are all still open. The first ones that hold up work: how the final theme look is judged, when
-the window manager tests may cover the whole screen, and how the item in the `private` folder is to be published.
-
-## Test binary
-
-A seed built from the release tip in its own worktree works:
+Build a single tip seed from `release/1.0.0` in a clean worktree and compare base and head with that same seed:
 
     cd src/compiler_rust && cargo build --profile bootstrap -p simple-driver
     SIMPLE_LIB=src SIMPLE_TIMEOUT_SECONDS=1200 <seed> test <spec>
 
-At `39e25c2827`, 14 of the 63 specs that use the web UI code failed before any change. Compare base and head with one seed.
+This host has `61 GiB` usable Linux RAM (`8 GiB` swap) and hardware RADV Vulkan (Radeon 8060S). Cap parallel work at `4–6` light/medium
+worktrees, at most `1–2` heavy native builds (`20–25 GB`, e.g. Caret/Renderer/Glass), and run the full desktop host WM build (`~48 GB`)
+strictly solo per `doc/03_plan/ui/web_gui_theme_carbon_plan_2026-12-26.md`.

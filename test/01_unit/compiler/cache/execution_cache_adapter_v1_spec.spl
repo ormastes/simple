@@ -1,0 +1,537 @@
+"""
+# Execution Cache Cross-Directory Adapter v1 Specification
+
+Covers real tempdir tests for:
+- T03: Warm /work/a/report.spl -> publish L2 + candidate index -> copy to /tmp/b/report.spl
+       -> delete workspace A & L1 -> fresh probe in B with no_compile_guard=true hits L2
+       with parser_calls==0, lowering_calls==0, codegen_calls==0, rebound_display_path==/tmp/b/report.spl
+- T04: Add sibling shadow b/util.spl -> negative probe invalidates semantic/executable
+       (reusable_parse==true, reusable_executable==false)
+- T06: Pinned SCV hit reports source_bytes_hashed==0; released/inactive pin fails closed
+- T10: ExecutionCacheModeV1.Off bypasses cache; ExecutionCacheModeV1.ReadOnly performs zero writes
+       (L1 directory stays absent/empty) and refuses publish
+- T12: Corrupt L2 payload blob fails closed (never returns hit==true)
+"""
+
+use std.spec.*
+use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
+use std.common.text_bytes.{text_to_utf8_bytes}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.io_runtime.{file_exists, file_write_exact, dir_create_all, getpid, time_now_unix_micros}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all, dir_list}
+use compiler.common.cache_contract.file_ast_v1.{FileAstNodeV1, FileAstV1}
+use compiler.frontend.cache_artifact.file_ast_origin_rebind_v1.{SourceOriginMapV1}
+use compiler.driver.cache.cas_store.{cas_open, cas_blob_path}
+use compiler.driver.cache.tier_router.tier_router.{TierRouter}
+use compiler.driver.cache.candidate_index_v1.{CandidateKeyV1, ResolutionProbeV1}
+use compiler.driver.scv.snapshot_v2.{scv_snapshot_file_v2, scv_snapshot_freeze_v2}
+use compiler.driver.scv.source_witness_v1.{
+    scv_pin_and_verify_snapshot_v1, scv_release_pin_v1
+}
+use compiler.driver.cache.execution_cache_adapter_v1.{
+    ExecutionCacheModeV1, ExecutionCacheProbeReceiptV1,
+    ExecutionCachePublishRequestV1, ExecutionCachePublishResultV1,
+    ExecutionCacheProbeRequestV1,
+    execution_cache_candidate_index_path_v1,
+    execution_cache_publish_l2_v1, execution_cache_probe_v1
+}
+
+fn _temp_base(tag: text) -> text:
+    val base = "{get_temp_dir().replace("\\", "/")}/k4_exec_cache_{tag}_{getpid()}_{time_now_unix_micros()}"
+    dir_create_all(base)
+    base
+
+fn _sample_source() -> text:
+    "fn main():\n    util_value()\n"
+
+fn _sample_ast(source_bytes: [u8]) -> FileAstV1:
+    FileAstV1(
+        source_blob_digest: sha256_u8_hex(source_bytes),
+        grammar_digest: "grammar-k4-v1",
+        compiler_owner_digest: "compiler-k4-v1",
+        string_table: ["main", "util_value"],
+        nodes: [FileAstNodeV1(kind: 1, flags: 0, source_start: 0, source_end: source_bytes.len(), first_child: 1, child_count: 0, payload_index: 0)],
+        payload_tables: [],
+        root_node: 0,
+        public_summary_digest: "pub-k4-v1",
+        semantic_read_set_digest: "sem-k4-v1"
+    )
+
+fn _sample_key(source_hex: text) -> CandidateKeyV1:
+    CandidateKeyV1(
+        source_digest: source_hex,
+        language: "simple",
+        parser_profile: "default-v1",
+        entry_role: "script",
+        trust_domain: "machine_local",
+        artifact_kind: "jit_object"
+    )
+
+fn _sample_probes(std_util_digest: text) -> [ResolutionProbeV1]:
+    [
+        ResolutionProbeV1(
+            root_role: "workspace",
+            module_name: "util",
+            resolved: false,
+            content_digest: ""
+        ),
+        ResolutionProbeV1(
+            root_role: "stdlib",
+            module_name: "util",
+            resolved: true,
+            content_digest: std_util_digest
+        )
+    ]
+
+fn _sample_visible(std_util_digest: text) -> Dict<text, text>:
+    var vis: Dict<text, text> = {}
+    vis["stdlib:util"] = std_util_digest
+    vis
+
+fn _publish_baseline(base: text, tag: text) -> (TierRouter, text, text, text, [u8], ExecutionCachePublishResultV1):
+    val ws_a = "{base}/work/a"
+    val l1_a = "{ws_a}/.simple/build-cache"
+    val l2 = "{base}/user-l2"
+    dir_create_all(ws_a)
+    cas_open(l1_a)
+    cas_open(l2)
+    val src = _sample_source()
+    val src_bytes = text_to_utf8_bytes(src)
+    expect(file_write_exact("{ws_a}/report.spl", src)).to_equal(true)
+    val src_hex = sha256_u8_hex(src_bytes)
+    val std_util_d = sha256_text("fn util_value(): 42")
+    val tr_a = TierRouter(workspace_root: ws_a, l1_root: l1_a, l2_root: l2, memo: {})
+    val pub_res = execution_cache_publish_l2_v1(ExecutionCachePublishRequestV1(
+        mode: ExecutionCacheModeV1.ReadWrite,
+        router: tr_a,
+        key: _sample_key(src_hex),
+        probes: _sample_probes(std_util_d),
+        dependency_digests: [std_util_d],
+        specialization_key: "jit-arg-i64",
+        payload: "compiled-payload-{tag}",
+        producer_digest: "producer-k4-v1",
+        allowed_roots: ["workspace", "stdlib"]
+    ))
+    (tr_a, ws_a, l2, std_util_d, src_bytes, pub_res)
+
+describe "execution_cache_adapter_v1":
+    it "T03: hits L2 across deleted workspace A and L1 with zero compile calls and rebound display path":
+        val base = _temp_base("t03")
+        val (tr_a, ws_a, l2, std_util_d, src_bytes, pub_res) = _publish_baseline(base, "t03")
+        expect(pub_res.published).to_equal(true)
+        expect(pub_res.wrote_cache).to_equal(true)
+        expect(file_exists(execution_cache_candidate_index_path_v1(l2))).to_equal(true)
+
+        val ws_b = "{base}/tmp/b"
+        val l1_b = "{ws_b}/.simple/build-cache"
+        dir_create_all(ws_b)
+        val src = _sample_source()
+        expect(file_write_exact("{ws_b}/report.spl", src)).to_equal(true)
+
+        # Delete workspace A and its L1 cache completely.
+        expect(dir_remove_all(ws_a)).to_equal(true)
+        expect(file_exists("{ws_a}/report.spl")).to_equal(false)
+        expect(file_exists(tr_a.l1_root)).to_equal(false)
+
+        val src_hex = sha256_u8_hex(src_bytes)
+        val tr_b = TierRouter(workspace_root: ws_b, l1_root: l1_b, l2_root: l2, memo: {})
+        val probe = execution_cache_probe_v1(ExecutionCacheProbeRequestV1(
+            mode: ExecutionCacheModeV1.ReadWrite,
+            router: tr_b,
+            key: _sample_key(src_hex),
+            expected_producer_digest: "producer-k4-v1",
+            allowed_roots: ["workspace", "stdlib"],
+            visible_modules: _sample_visible(std_util_d),
+            expected_dependency_digests: [std_util_d],
+            specialization_key: "jit-arg-i64",
+            diagnostic_origin: "/tmp/b/report.spl",
+            no_compile_guard: true,
+            pinned_snapshot: None,
+            pinned_source_path: "",
+            source_bytes: Some(src_bytes),
+            file_ast: Some(_sample_ast(src_bytes)),
+            origin_map: Some(SourceOriginMapV1(
+                virtual_origin: "pkg://demo/report.spl",
+                logical_package_id: "demo",
+                logical_module_name: "report",
+                current_display_path: "/tmp/b/report.spl",
+                current_working_dir: "/tmp/b"
+            ))
+        ))
+        expect(probe.hit).to_equal(true)
+        expect(probe.tier).to_equal("l2")
+        expect(probe.source_authority).to_equal("disk_bytes")
+        expect(probe.source_bytes_hashed).to_equal(src_bytes.len())
+        expect(probe.parser_calls).to_equal(0)
+        expect(probe.lowering_calls).to_equal(0)
+        expect(probe.codegen_calls).to_equal(0)
+        expect(probe.reusable_parse).to_equal(true)
+        expect(probe.reusable_semantic).to_equal(true)
+        expect(probe.reusable_executable).to_equal(true)
+        expect(probe.rebound_display_path).to_equal("/tmp/b/report.spl")
+        expect(probe.wrote_cache).to_equal(true)
+        expect(probe.artifact_digest).to_equal(pub_res.artifact_digest)
+        expect(probe.payload_bytes).to_equal("compiled-payload-t03".byte_len())
+
+        # Second probe hits backfilled L1 with wrote_cache == false.
+        val probe2 = execution_cache_probe_v1(ExecutionCacheProbeRequestV1(
+            mode: ExecutionCacheModeV1.ReadWrite,
+            router: tr_b,
+            key: _sample_key(src_hex),
+            expected_producer_digest: "producer-k4-v1",
+            allowed_roots: ["workspace", "stdlib"],
+            visible_modules: _sample_visible(std_util_d),
+            expected_dependency_digests: [std_util_d],
+            specialization_key: "jit-arg-i64",
+            diagnostic_origin: "/tmp/b/report.spl",
+            no_compile_guard: true,
+            pinned_snapshot: None,
+            pinned_source_path: "",
+            source_bytes: Some(src_bytes),
+            file_ast: None,
+            origin_map: None
+        ))
+        expect(probe2.hit).to_equal(true)
+        expect(probe2.tier).to_equal("l1")
+        expect(probe2.wrote_cache).to_equal(false)
+
+        dir_remove_all(base)
+
+    it "T04: invalidates semantic and executable when sibling shadow b/util.spl appears":
+        val base = _temp_base("t04")
+        val (_tr_a, ws_a, l2, std_util_d, src_bytes, pub_res) = _publish_baseline(base, "t04")
+        expect(pub_res.published).to_equal(true)
+        dir_remove_all(ws_a)
+
+        val ws_b = "{base}/tmp/b"
+        dir_create_all(ws_b)
+        val shadow_src = "fn util_value(): 999\n"
+        expect(file_write_exact("{ws_b}/util.spl", shadow_src)).to_equal(true)
+        val shadow_d = sha256_text(shadow_src)
+
+        var vis_shadow = _sample_visible(std_util_d)
+        vis_shadow["workspace:util"] = shadow_d
+
+        val tr_b = TierRouter(workspace_root: ws_b, l1_root: "{ws_b}/.simple/build-cache", l2_root: l2, memo: {})
+        val probe = execution_cache_probe_v1(ExecutionCacheProbeRequestV1(
+            mode: ExecutionCacheModeV1.ReadWrite,
+            router: tr_b,
+            key: _sample_key(sha256_u8_hex(src_bytes)),
+            expected_producer_digest: "producer-k4-v1",
+            allowed_roots: ["workspace", "stdlib"],
+            visible_modules: vis_shadow,
+            expected_dependency_digests: [std_util_d, shadow_d],
+            specialization_key: "jit-arg-i64",
+            diagnostic_origin: "/tmp/b/report.spl",
+            no_compile_guard: true,
+            pinned_snapshot: None,
+            pinned_source_path: "",
+            source_bytes: Some(src_bytes),
+            file_ast: None,
+            origin_map: None
+        ))
+        expect(probe.hit).to_equal(false)
+        expect(probe.reusable_parse).to_equal(true)
+        expect(probe.reusable_semantic).to_equal(false)
+        expect(probe.reusable_executable).to_equal(false)
+        expect(probe.miss_reason).to_contain("no-compile-guard:")
+        expect(probe.miss_reason).to_contain("probe-mismatch:")
+        expect(probe.wrote_cache).to_equal(false)
+
+        dir_remove_all(base)
+
+    it "T06: pinned SCV hit reports source_bytes_hashed == 0 and released pin fails closed":
+        val base = _temp_base("t06")
+        val (_tr_a, ws_a, l2, std_util_d, src_bytes, pub_res) = _publish_baseline(base, "t06")
+        expect(pub_res.published).to_equal(true)
+        dir_remove_all(ws_a)
+
+        val frozen = scv_snapshot_file_v2("report.spl", src_bytes)
+        val snap = match scv_snapshot_freeze_v2(
+            "declared-source-files-v2", [frozen], ["report.spl"], 1, 1, "complete", []
+        ):
+            case Ok(s): s
+            case Err(e):
+                expect(e).to_equal("unexpected-freeze-error")
+                dir_remove_all(base)
+                return
+        val handle = match scv_pin_and_verify_snapshot_v1(snap, "owner-k4", "machine_local", "gen-1"):
+            case Ok(h): h
+            case Err(e):
+                expect(e).to_equal("unexpected-pin-error")
+                dir_remove_all(base)
+                return
+
+        val tr_b = TierRouter(workspace_root: "{base}/b", l1_root: "{base}/b/.simple/build-cache", l2_root: l2, memo: {})
+        val hit = execution_cache_probe_v1(ExecutionCacheProbeRequestV1(
+            mode: ExecutionCacheModeV1.ReadOnly,
+            router: tr_b,
+            key: _sample_key(sha256_u8_hex(src_bytes)),
+            expected_producer_digest: "producer-k4-v1",
+            allowed_roots: ["workspace", "stdlib"],
+            visible_modules: _sample_visible(std_util_d),
+            expected_dependency_digests: [std_util_d],
+            specialization_key: "jit-arg-i64",
+            diagnostic_origin: "/tmp/b/report.spl",
+            no_compile_guard: true,
+            pinned_snapshot: Some(handle),
+            pinned_source_path: "report.spl",
+            source_bytes: None,
+            file_ast: Some(_sample_ast(src_bytes)),
+            origin_map: Some(SourceOriginMapV1(
+                virtual_origin: "pkg://demo/report.spl",
+                logical_package_id: "demo",
+                logical_module_name: "report",
+                current_display_path: "/tmp/b/report.spl",
+                current_working_dir: "/tmp/b"
+            ))
+        ))
+        expect(hit.hit).to_equal(true)
+        expect(hit.tier).to_equal("l2")
+        expect(hit.source_authority).to_equal("pinned_scv")
+        expect(hit.source_bytes_hashed).to_equal(0)
+        expect(hit.rebound_display_path).to_equal("/tmp/b/report.spl")
+        expect(hit.wrote_cache).to_equal(false)
+
+        # Failed AST rebind on pinned SCV hit reports reusable_parse/semantic == false.
+        val bad_ast = FileAstV1(
+            source_blob_digest: sha256_u8_hex(text_to_utf8_bytes("fn other(): 0\n")),
+            grammar_digest: "grammar-k4-v1",
+            compiler_owner_digest: "compiler-k4-v1",
+            string_table: [],
+            nodes: [FileAstNodeV1(kind: 1, flags: 0, source_start: 0, source_end: 5, first_child: 1, child_count: 0, payload_index: 0)],
+            payload_tables: [],
+            root_node: 0,
+            public_summary_digest: "pub-k4-v1",
+            semantic_read_set_digest: "sem-k4-v1"
+        )
+        val bad_rebind = execution_cache_probe_v1(ExecutionCacheProbeRequestV1(
+            mode: ExecutionCacheModeV1.ReadOnly,
+            router: tr_b,
+            key: _sample_key(sha256_u8_hex(src_bytes)),
+            expected_producer_digest: "producer-k4-v1",
+            allowed_roots: ["workspace", "stdlib"],
+            visible_modules: _sample_visible(std_util_d),
+            expected_dependency_digests: [std_util_d],
+            specialization_key: "jit-arg-i64",
+            diagnostic_origin: "/tmp/b/report.spl",
+            no_compile_guard: true,
+            pinned_snapshot: Some(handle),
+            pinned_source_path: "report.spl",
+            source_bytes: None,
+            file_ast: Some(bad_ast),
+            origin_map: Some(SourceOriginMapV1(
+                virtual_origin: "pkg://demo/report.spl",
+                logical_package_id: "demo",
+                logical_module_name: "report",
+                current_display_path: "/tmp/b/report.spl",
+                current_working_dir: "/tmp/b"
+            ))
+        ))
+        expect(bad_rebind.hit).to_equal(false)
+        expect(bad_rebind.reusable_parse).to_equal(false)
+        expect(bad_rebind.reusable_semantic).to_equal(false)
+        expect(bad_rebind.reusable_executable).to_equal(false)
+        expect(bad_rebind.source_bytes_hashed).to_equal(0)
+        expect(bad_rebind.miss_reason).to_contain("origin-rebind-failed:")
+
+        # Missing origin_map on supplied file_ast also reports reusable_parse/semantic == false.
+        val missing_origin = execution_cache_probe_v1(ExecutionCacheProbeRequestV1(
+            mode: ExecutionCacheModeV1.ReadOnly,
+            router: tr_b,
+            key: _sample_key(sha256_u8_hex(src_bytes)),
+            expected_producer_digest: "producer-k4-v1",
+            allowed_roots: ["workspace", "stdlib"],
+            visible_modules: _sample_visible(std_util_d),
+            expected_dependency_digests: [std_util_d],
+            specialization_key: "jit-arg-i64",
+            diagnostic_origin: "/tmp/b/report.spl",
+            no_compile_guard: true,
+            pinned_snapshot: Some(handle),
+            pinned_source_path: "report.spl",
+            source_bytes: None,
+            file_ast: Some(_sample_ast(src_bytes)),
+            origin_map: None
+        ))
+        expect(missing_origin.hit).to_equal(false)
+        expect(missing_origin.reusable_parse).to_equal(false)
+        expect(missing_origin.reusable_semantic).to_equal(false)
+        expect(missing_origin.reusable_executable).to_equal(false)
+        expect(missing_origin.miss_reason).to_contain("origin-map-missing")
+
+        val released = scv_release_pin_v1(handle)
+        val fail_closed = execution_cache_probe_v1(ExecutionCacheProbeRequestV1(
+            mode: ExecutionCacheModeV1.ReadOnly,
+            router: tr_b,
+            key: _sample_key(sha256_u8_hex(src_bytes)),
+            expected_producer_digest: "producer-k4-v1",
+            allowed_roots: ["workspace", "stdlib"],
+            visible_modules: _sample_visible(std_util_d),
+            expected_dependency_digests: [std_util_d],
+            specialization_key: "jit-arg-i64",
+            diagnostic_origin: "/tmp/b/report.spl",
+            no_compile_guard: true,
+            pinned_snapshot: Some(released),
+            pinned_source_path: "report.spl",
+            source_bytes: None,
+            file_ast: None,
+            origin_map: None
+        ))
+        expect(fail_closed.hit).to_equal(false)
+        expect(fail_closed.source_authority).to_equal("pinned_scv_invalid")
+        expect(fail_closed.miss_reason).to_contain("lookup-pin-inactive")
+
+        dir_remove_all(base)
+
+    it "T10: Off bypasses cache and ReadOnly performs zero writes and keeps L1 empty":
+        val base = _temp_base("t10")
+        val (_tr_a, ws_a, l2, std_util_d, src_bytes, pub_res) = _publish_baseline(base, "t10")
+        expect(pub_res.published).to_equal(true)
+        dir_remove_all(ws_a)
+
+        val ws_ro = "{base}/ro"
+        val l1_ro = "{ws_ro}/.simple/build-cache"
+        dir_create_all(ws_ro)
+        val tr_ro = TierRouter(workspace_root: ws_ro, l1_root: l1_ro, l2_root: l2, memo: {})
+        val src_hex = sha256_u8_hex(src_bytes)
+
+        # Publish refused in ReadOnly and Off.
+        val ro_pub = execution_cache_publish_l2_v1(ExecutionCachePublishRequestV1(
+            mode: ExecutionCacheModeV1.ReadOnly,
+            router: tr_ro,
+            key: _sample_key(src_hex),
+            probes: _sample_probes(std_util_d),
+            dependency_digests: [std_util_d],
+            specialization_key: "jit-arg-i64",
+            payload: "should-not-write",
+            producer_digest: "producer-k4-v1",
+            allowed_roots: ["workspace", "stdlib"]
+        ))
+        expect(ro_pub.published).to_equal(false)
+        expect(ro_pub.wrote_cache).to_equal(false)
+        expect(ro_pub.error_reason).to_equal("cache-write-disabled-by-mode")
+
+        val off_pub = execution_cache_publish_l2_v1(ExecutionCachePublishRequestV1(
+            mode: ExecutionCacheModeV1.Off,
+            router: tr_ro,
+            key: _sample_key(src_hex),
+            probes: _sample_probes(std_util_d),
+            dependency_digests: [std_util_d],
+            specialization_key: "jit-arg-i64",
+            payload: "should-not-write-off",
+            producer_digest: "producer-k4-v1",
+            allowed_roots: ["workspace", "stdlib"]
+        ))
+        expect(off_pub.published).to_equal(false)
+        expect(off_pub.wrote_cache).to_equal(false)
+        expect(off_pub.error_reason).to_equal("cache-write-disabled-by-mode")
+
+        # Off probe never hits or writes.
+        val off_probe = execution_cache_probe_v1(ExecutionCacheProbeRequestV1(
+            mode: ExecutionCacheModeV1.Off,
+            router: tr_ro,
+            key: _sample_key(src_hex),
+            expected_producer_digest: "producer-k4-v1",
+            allowed_roots: ["workspace", "stdlib"],
+            visible_modules: _sample_visible(std_util_d),
+            expected_dependency_digests: [std_util_d],
+            specialization_key: "jit-arg-i64",
+            diagnostic_origin: "/tmp/ro/report.spl",
+            no_compile_guard: true,
+            pinned_snapshot: None,
+            pinned_source_path: "",
+            source_bytes: Some(src_bytes),
+            file_ast: None,
+            origin_map: None
+        ))
+        expect(off_probe.hit).to_equal(false)
+        expect(off_probe.tier).to_equal("off")
+        expect(off_probe.wrote_cache).to_equal(false)
+        expect(file_exists(l1_ro)).to_equal(false)
+
+        # ReadOnly probe hits L2 directly without creating/populating L1.
+        val ro_probe = execution_cache_probe_v1(ExecutionCacheProbeRequestV1(
+            mode: ExecutionCacheModeV1.ReadOnly,
+            router: tr_ro,
+            key: _sample_key(src_hex),
+            expected_producer_digest: "producer-k4-v1",
+            allowed_roots: ["workspace", "stdlib"],
+            visible_modules: _sample_visible(std_util_d),
+            expected_dependency_digests: [std_util_d],
+            specialization_key: "jit-arg-i64",
+            diagnostic_origin: "/tmp/ro/report.spl",
+            no_compile_guard: true,
+            pinned_snapshot: None,
+            pinned_source_path: "",
+            source_bytes: Some(src_bytes),
+            file_ast: None,
+            origin_map: None
+        ))
+        expect(ro_probe.hit).to_equal(true)
+        expect(ro_probe.tier).to_equal("l2")
+        expect(ro_probe.wrote_cache).to_equal(false)
+        expect(file_exists(l1_ro)).to_equal(false)
+
+        # Even if an empty L1 directory exists, ReadOnly keeps it completely empty.
+        dir_create_all(l1_ro)
+        val ro_probe2 = execution_cache_probe_v1(ExecutionCacheProbeRequestV1(
+            mode: ExecutionCacheModeV1.ReadOnly,
+            router: tr_ro,
+            key: _sample_key(src_hex),
+            expected_producer_digest: "producer-k4-v1",
+            allowed_roots: ["workspace", "stdlib"],
+            visible_modules: _sample_visible(std_util_d),
+            expected_dependency_digests: [std_util_d],
+            specialization_key: "jit-arg-i64",
+            diagnostic_origin: "/tmp/ro/report.spl",
+            no_compile_guard: true,
+            pinned_snapshot: None,
+            pinned_source_path: "",
+            source_bytes: Some(src_bytes),
+            file_ast: None,
+            origin_map: None
+        ))
+        expect(ro_probe2.hit).to_equal(true)
+        expect(ro_probe2.wrote_cache).to_equal(false)
+        expect(dir_list(l1_ro).len()).to_equal(0)
+
+        dir_remove_all(base)
+
+    it "T12: corrupt L2 payload blob fails closed and never returns hit == true":
+        val base = _temp_base("t12")
+        val (_tr_a, ws_a, l2, std_util_d, src_bytes, pub_res) = _publish_baseline(base, "t12")
+        expect(pub_res.published).to_equal(true)
+        dir_remove_all(ws_a)
+
+        val blob_path = cas_blob_path(l2, pub_res.payload_sha256)
+        expect(file_exists(blob_path)).to_equal(true)
+        expect(file_write_exact(blob_path, "CORRUPTED-L2-BYTES")).to_equal(true)
+
+        val tr_b = TierRouter(workspace_root: "{base}/b", l1_root: "{base}/b/.simple/build-cache", l2_root: l2, memo: {})
+        val probe = execution_cache_probe_v1(ExecutionCacheProbeRequestV1(
+            mode: ExecutionCacheModeV1.ReadOnly,
+            router: tr_b,
+            key: _sample_key(sha256_u8_hex(src_bytes)),
+            expected_producer_digest: "producer-k4-v1",
+            allowed_roots: ["workspace", "stdlib"],
+            visible_modules: _sample_visible(std_util_d),
+            expected_dependency_digests: [std_util_d],
+            specialization_key: "jit-arg-i64",
+            diagnostic_origin: "/tmp/b/report.spl",
+            no_compile_guard: true,
+            pinned_snapshot: None,
+            pinned_source_path: "",
+            source_bytes: Some(src_bytes),
+            file_ast: None,
+            origin_map: None
+        ))
+        expect(probe.hit).to_equal(false)
+        expect(probe.reusable_parse).to_equal(false)
+        expect(probe.reusable_semantic).to_equal(false)
+        expect(probe.reusable_executable).to_equal(false)
+        expect(probe.miss_reason).to_contain("payload-blob-corrupt")
+        expect(probe.wrote_cache).to_equal(false)
+        expect(file_exists("{base}/b/.simple/build-cache")).to_equal(false)
+        expect(file_exists("{l2}/quarantine")).to_equal(false)
+
+        dir_remove_all(base)

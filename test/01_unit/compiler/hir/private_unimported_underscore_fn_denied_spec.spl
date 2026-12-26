@@ -1,0 +1,140 @@
+# Purpose and audience: executable repro and prevention evidence for
+# self-hosted compiler engineers that calling an unimported `_`-prefixed
+# private function of another module (inside a closure or directly) is refused
+# as `unresolved name` in default HIR lowering mode.
+# Bug: private_function_of_unimported_name_callable_2026-12-24
+#
+# Harness note: run WITHOUT SIMPLE_BOOTSTRAP=1.
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.nogc_sync_mut.io_runtime.{env_set_process}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.common.config.{Logger}
+use compiler.hir.hir_lowering.module_surface.{ModuleSurfacesByName}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.driver_core_types.{SourceFile}
+use test.helpers.module_surface_owner_fixture.{module_surfaces_from_test_modules}
+
+val LIB1_SRC =
+    "fn _only_lib(x: i64) -> i64:\n    x * 100\n" +
+    "pub fn open_api(x: i64) -> i64:\n    _only_lib(x)\n" +
+    "pub fn _pub_helper(x: i64) -> i64:\n    x + 1\n"
+
+val LIB1_EXPORTED_SRC =
+    "fn _exported_lib(x: i64) -> i64:\n    x * 10\n" +
+    "export _exported_lib\n"
+
+fn lower_errors_two(
+    provider_name: text,
+    provider_path: text,
+    provider_src: text,
+    consumer_name: text,
+    consumer_path: text,
+    consumer_src: text
+) -> text:
+    val log = Logger(level: 0)
+    val provider = parse_full_frontend(provider_src, provider_name, provider_name, log)
+    val consumer = parse_full_frontend(consumer_src, consumer_name, consumer_name, log)
+    var modules: Dict<text, ParserModule> = {}
+    modules[provider_name] = provider
+    modules[consumer_name] = consumer
+    var surfaces = ModuleSurfacesByName.empty()
+    match module_surfaces_from_test_modules(modules, [
+            SourceFile(path: provider_path, content: provider_src, module_name: provider_name),
+            SourceFile(path: consumer_path, content: consumer_src, module_name: consumer_name)
+        ]):
+        case Ok(value): surfaces = value
+        case Err(_): expect(false).to_equal(true)
+    env_set_process("SIMPLE_STRICT_PRIVATE_IMPORTS", "")
+    var lowering = hirlowering_for_module(consumer_name, surfaces)
+    lowering.lower_module(consumer)
+    var joined = ""
+    for err in lowering.errors:
+        if joined != "":
+            joined = joined + "\n"
+        joined = joined + err.message
+    joined
+
+describe "unimported _-prefixed private function cannot be called":
+    it "refuses calling _only_lib inside a closure after selective cross-dir import":
+        step("given app/main.spl selectively imports open_api from app/sub/lib1.spl and calls _only_lib(7) inside a closure then HIR refuses with unresolved name")
+        val consumer =
+            "use app.sub.lib1.\{open_api\}\n" +
+            "fn run_fn(f: fn() -> i64) -> i64:\n    f()\n" +
+            "fn main() -> i64:\n    val r = run_fn(\\: _only_lib(7))\n    open_api(1) + r\n"
+        val errs = lower_errors_two(
+            "app.sub.lib1", "app/sub/lib1.spl", LIB1_SRC,
+            "app.main", "app/main.spl", consumer)
+        expect(errs).to_contain("unresolved name: _only_lib")
+
+    it "refuses calling _only_lib directly after selective cross-dir import":
+        step("given app/main.spl selectively imports open_api from app/sub/lib1.spl and calls _only_lib(7) directly then HIR refuses with unresolved name")
+        val consumer =
+            "use app.sub.lib1.\{open_api\}\n" +
+            "fn main() -> i64:\n    open_api(1) + _only_lib(7)\n"
+        val errs = lower_errors_two(
+            "app.sub.lib1", "app/sub/lib1.spl", LIB1_SRC,
+            "app.main", "app/main.spl", consumer)
+        expect(errs).to_contain("unresolved name: _only_lib")
+
+    it "refuses calling _only_lib inside a closure after selective same-dir import":
+        step("given app/main.spl selectively imports open_api from sibling app/lib1.spl and calls _only_lib(7) inside a closure then HIR refuses with unresolved name")
+        val consumer =
+            "use app.lib1.\{open_api\}\n" +
+            "fn run_fn(f: fn() -> i64) -> i64:\n    f()\n" +
+            "fn main() -> i64:\n    val r = run_fn(\\: _only_lib(7))\n    open_api(1) + r\n"
+        val errs = lower_errors_two(
+            "app.lib1", "app/lib1.spl", LIB1_SRC,
+            "app.main", "app/main.spl", consumer)
+        expect(errs).to_contain("unresolved name: _only_lib")
+
+    it "refuses calling _only_lib directly after selective same-dir import":
+        step("given app/main.spl selectively imports open_api from sibling app/lib1.spl and calls _only_lib(7) directly then HIR refuses with unresolved name")
+        val consumer =
+            "use app.lib1.\{open_api\}\n" +
+            "fn main() -> i64:\n    open_api(1) + _only_lib(7)\n"
+        val errs = lower_errors_two(
+            "app.lib1", "app/lib1.spl", LIB1_SRC,
+            "app.main", "app/main.spl", consumer)
+        expect(errs).to_contain("unresolved name: _only_lib")
+
+    it "refuses calling _only_lib with no import of lib1 at all across directories":
+        step("given app/main.spl has no import of app/sub/lib1.spl and calls _only_lib(7) then HIR refuses with unresolved name")
+        val consumer =
+            "fn main() -> i64:\n    _only_lib(7)\n"
+        val errs = lower_errors_two(
+            "app.sub.lib1", "app/sub/lib1.spl", LIB1_SRC,
+            "app.main", "app/main.spl", consumer)
+        expect(errs).to_contain("unresolved name: _only_lib")
+
+    it "allows calling imported public functions and explicitly exported _-functions":
+        step("given selective import of open_api and _pub_helper or export _exported_lib then HIR succeeds")
+        val c1 =
+            "use app.sub.lib1.\{open_api, _pub_helper\}\n" +
+            "fn main() -> i64:\n    open_api(1) + _pub_helper(2)\n"
+        expect(lower_errors_two(
+            "app.sub.lib1", "app/sub/lib1.spl", LIB1_SRC,
+            "app.main", "app/main.spl", c1)).to_equal("")
+        val c2 =
+            "use app.sub.lib1.\{_exported_lib\}\n" +
+            "fn main() -> i64:\n    _exported_lib(7)\n"
+        expect(lower_errors_two(
+            "app.sub.lib1", "app/sub/lib1.spl", LIB1_EXPORTED_SRC,
+            "app.main", "app/main.spl", c2)).to_equal("")
+
+    it "preserves test/** white-box access and pure unimported same-dir sibling compatibility":
+        step("given a test/** importer or a pure unimported same-dir sibling then HIR preserves existing compatibility")
+        val c_test =
+            "use app.sub.lib1.\{open_api\}\n" +
+            "fn main() -> i64:\n    open_api(1) + _only_lib(7)\n"
+        expect(lower_errors_two(
+            "app.sub.lib1", "app/sub/lib1.spl", LIB1_SRC,
+            "app.main_spec", "test/01_unit/app/main_spec.spl", c_test)).to_equal("")
+        val c_sib =
+            "fn main() -> i64:\n    _only_lib(7)\n"
+        expect(lower_errors_two(
+            "app.lib1", "app/lib1.spl", LIB1_SRC,
+            "app.main", "app/main.spl", c_sib)).to_equal("")

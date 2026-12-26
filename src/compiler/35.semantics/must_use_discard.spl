@@ -22,7 +22,7 @@
 
 use compiler.hir.hir_types.*
 use compiler.hir.hir_definitions.*
-use compiler.common.must_use_policy.{MUST_USE_CODE_RESULT, MUST_USE_CODE_MARKED}
+use compiler.common.must_use_policy.{MUST_USE_CODE_RESULT, MUST_USE_CODE_MARKED, MUST_USE_CODE_TEMP_MUTATION}
 
 pub struct MustUseFinding:
     code: text
@@ -39,12 +39,115 @@ struct MustUseScope:
     result_like: Dict<text, bool>
     marked: [text]
     imported: [text]
+    struct_names: Dict<text, bool>
+    class_names: Dict<text, bool>
+    struct_sym_ids: Dict<i64, text>
+    struct_me_keys: Dict<text, bool>
+    struct_returning_fns: Dict<text, text>
+    symbols: SymbolTable
 
 fn must_use_is_result_like(t: HirType) -> bool:
     match t.kind:
         case HirTypeKind.Result(_, _): true
         case HirTypeKind.Optional(_): true
         case _: false
+
+fn must_use_is_mutating_collection_method(m: text) -> bool:
+    match m:
+        case "push" | "pop" | "insert" | "remove" | "clear" | "set" | "sort" | "sort_by" | "reverse" | "extend" | "append" | "prepend" | "fill" | "fill_span" | "write_span" | "delete" | "splice" | "drain" | "truncate" | "resize" | "swap":
+            true
+        case _:
+            false
+
+fn must_use_is_new_list_builtin_method(m: text) -> bool:
+    match m:
+        case "slice" | "map" | "filter" | "flat_map" | "flatmap" | "filter_map" | "take" | "drop" | "skip" | "take_while" | "skip_while" | "drop_while" | "concat" | "merge" | "zip" | "flatten" | "unique" | "uniq" | "distinct" | "compact" | "copy" | "clone" | "reversed" | "sorted" | "sort_desc" | "enumerate" | "chunk" | "chunks" | "keys" | "values" | "items" | "chars" | "split" | "split_lines" | "lines":
+            true
+        case _:
+            false
+
+fn must_use_named_type_name(t: HirType, symbols: SymbolTable, struct_sym_ids: Dict<i64, text>) -> text:
+    match t.kind:
+        case HirTypeKind.Named(sym, _):
+            if struct_sym_ids.contains_key(sym.id):
+                return struct_sym_ids[sym.id]
+            if val s = symbols.get_symbol_raw(sym.id):
+                return s.name
+            ""
+        case _: ""
+
+fn must_use_expr_is_known_class(e: HirExpr, scope: MustUseScope) -> bool:
+    if e.has_type_:
+        val tname = must_use_named_type_name(e.type_, scope.symbols, scope.struct_sym_ids)
+        if tname != "" and scope.class_names.contains_key(tname):
+            return true
+    match e.kind:
+        case HirExprKind.StructLit(ty, _):
+            val tname = must_use_named_type_name(ty, scope.symbols, scope.struct_sym_ids)
+            return tname != "" and scope.class_names.contains_key(tname)
+        case HirExprKind.Call(callee, _, _):
+            match callee.kind:
+                case HirExprKind.NamedVar(_, n):
+                    return scope.class_names.contains_key(n)
+                case _: ()
+        case _: ()
+    false
+
+# Classify a receiver expression when it is CERTAINLY its own temporary value
+# whose mutation is dropped if the statement result is unused:
+# - "owned_collection": collection literal, comprehension, slice, built-in
+#   new-list method (on a non-class receiver), or a mutating chain on one.
+# - "struct:<Name>": struct literal, struct constructor call, or call to a
+#   function declared to return struct <Name> (never a class object).
+# - "": variable/place, field access (`s().xs`), function returning a list
+#   (`f()`), class object, or anything uncertain ("when in doubt, none").
+fn must_use_temp_receiver_kind(e: HirExpr, scope: MustUseScope) -> text:
+    match e.kind:
+        case HirExprKind.ArrayLit(_, _) | HirExprKind.ArrayRepeat(_, _, _) | HirExprKind.DictLit(_, _, _) | HirExprKind.SetLit(_, _) | HirExprKind.Comprehension(_, _, _):
+            return "owned_collection"
+        case HirExprKind.Index(_, idx):
+            match idx.kind:
+                case HirExprKind.Range(_, _, _, _):
+                    return "owned_collection"
+                case _:
+                    return ""
+        case HirExprKind.StructLit(ty, _):
+            val sname = must_use_named_type_name(ty, scope.symbols, scope.struct_sym_ids)
+            if sname != "" and scope.struct_names.contains_key(sname) and not scope.class_names.contains_key(sname):
+                return "struct:" + sname
+            return ""
+        case HirExprKind.Call(callee, _, _):
+            match callee.kind:
+                case HirExprKind.NamedVar(_, raw_name):
+                    if scope.class_names.contains_key(raw_name):
+                        return ""
+                    if scope.struct_names.contains_key(raw_name):
+                        return "struct:" + raw_name
+                case _: ()
+            val cname = must_use_callee_name(callee, scope)
+            if cname != "":
+                if scope.class_names.contains_key(cname):
+                    return ""
+                if scope.struct_names.contains_key(cname):
+                    return "struct:" + cname
+                if scope.struct_returning_fns.contains_key(cname):
+                    return "struct:" + scope.struct_returning_fns[cname]
+            return ""
+        case HirExprKind.MethodCall(inner, m, _, res):
+            if e.bracket_slice:
+                return "owned_collection"
+            val inner_kind = must_use_temp_receiver_kind(inner, scope)
+            if inner_kind == "owned_collection" and must_use_is_mutating_collection_method(m):
+                return "owned_collection"
+            if must_use_is_new_list_builtin_method(m):
+                val is_user_method = match res:
+                    case MethodResolution.InstanceMethod(_, _) | MethodResolution.TraitMethod(_, _) | MethodResolution.StaticMethod(_, _): true
+                    case _: false
+                if not is_user_method and not must_use_expr_is_known_class(inner, scope):
+                    return "owned_collection"
+            return ""
+        case _:
+            return ""
 
 # Name of a callee resolved inside this module; "" when unresolved.
 fn must_use_callee_name(callee: HirExpr, scope: MustUseScope) -> text:
@@ -108,9 +211,17 @@ fn must_use_classify(e: HirExpr, scope: MustUseScope) -> [MustUseFinding]:
             if scope.result_like.contains_key(name):
                 return [MustUseFinding(code: MUST_USE_CODE_RESULT, function: scope.owner, callee: name)]
             []
-        case HirExprKind.MethodCall(_, method, _, _):
+        case HirExprKind.MethodCall(receiver, method, _, _):
             if scope.marked.contains(method):
                 return [MustUseFinding(code: MUST_USE_CODE_MARKED, function: scope.owner, callee: method)]
+            val recv_kind = must_use_temp_receiver_kind(receiver, scope)
+            if recv_kind == "owned_collection":
+                if must_use_is_mutating_collection_method(method):
+                    return [MustUseFinding(code: MUST_USE_CODE_TEMP_MUTATION, function: scope.owner, callee: method)]
+            elif recv_kind.starts_with("struct:"):
+                val sname = recv_kind[7:]
+                if scope.struct_me_keys.contains_key("{sname}::{method}"):
+                    return [MustUseFinding(code: MUST_USE_CODE_TEMP_MUTATION, function: scope.owner, callee: method)]
             []
         case HirExprKind.If(_, then_, else_):
             must_use_extend(must_use_nested(then_, scope), must_use_opt_block(else_, scope))
@@ -191,6 +302,22 @@ fn must_use_find_module(modules: Dict<text, HirModule>, path: text) -> text:
         return suffix
     ""
 
+fn must_use_collect_struct_me_methods(module: HirModule, struct_names: Dict<text, bool>, class_names: Dict<text, bool>, struct_sym_ids: Dict<i64, text>, struct_me_keys: Dict<text, bool>) -> Dict<text, bool>:
+    var out = struct_me_keys
+    var mutable_fn_ids: Dict<i64, bool> = {}
+    for func in module.functions.values():
+        if func.is_mutable:
+            mutable_fn_ids[func.symbol.id] = true
+    for im in module.impls:
+        val tname = must_use_named_type_name(im.type_, module.symbols, struct_sym_ids)
+        if tname == "" or not struct_names.contains_key(tname) or class_names.contains_key(tname):
+            continue
+        for mname in im.methods.keys():
+            val msym: SymbolId = im.methods[mname]
+            if mutable_fn_ids.contains_key(msym.id):
+                out["{tname}::{mname}"] = true
+    out
+
 # Scans every function body in `modules` (impl/class methods are merged into
 # `module.functions`). `marked` is the caller-supplied `@must_use` name set;
 # functions carrying the `@must_use` attribute (FunctionAttr.is_must_use) join
@@ -214,6 +341,19 @@ pub fn must_use_discard_scan_module(modules: Dict<text, HirModule>, key: text, m
     var names: Dict<i64, text> = {}
     var result_like: Dict<text, bool> = {}
     var local_marked: [text] = []
+    var struct_names: Dict<text, bool> = {}
+    var class_names: Dict<text, bool> = {}
+    var struct_sym_ids: Dict<i64, text> = {}
+    var struct_me_keys: Dict<text, bool> = {}
+    var struct_returning_fns: Dict<text, text> = {}
+    for st in module.structs.values():
+        struct_names[st.name] = true
+        struct_sym_ids[st.symbol.id] = st.name
+    for ist in module.imported_layouts.values():
+        struct_names[ist.name] = true
+        struct_sym_ids[ist.symbol.id] = ist.name
+    for cl in module.classes.values():
+        class_names[cl.name] = true
     for m_name in marked:
         local_marked.push(m_name)
     for func in module.functions.values():
@@ -222,16 +362,40 @@ pub fn must_use_discard_scan_module(modules: Dict<text, HirModule>, key: text, m
             local_marked.push(func.name)
         if must_use_is_result_like(func.return_type):
             result_like[func.name] = true
+        val ret_sname = must_use_named_type_name(func.return_type, module.symbols, struct_sym_ids)
+        if ret_sname != "" and struct_names.contains_key(ret_sname) and not class_names.contains_key(ret_sname):
+            struct_returning_fns[func.name] = ret_sname
+    struct_me_keys = must_use_collect_struct_me_methods(module, struct_names, class_names, struct_sym_ids, struct_me_keys)
     var imported: [text] = []
     for imp in module.imports:
         val target_key = must_use_find_module(modules, imp.module_path)
         if target_key == "" or target_key == key:
             continue
         val target: HirModule = modules[target_key]
+        var target_struct_names: Dict<text, bool> = {}
+        var target_class_names: Dict<text, bool> = {}
+        var target_struct_sym_ids: Dict<i64, text> = {}
+        for tst in target.structs.values():
+            target_struct_names[tst.name] = true
+            target_struct_sym_ids[tst.symbol.id] = tst.name
+        for tcl in target.classes.values():
+            target_class_names[tcl.name] = true
         for item in imp.items:
             var local = item.name
             if val alias = item.alias:
                 local = alias
+            if target_struct_names.contains_key(item.name) and not target_class_names.contains_key(item.name):
+                struct_names[local] = true
+                struct_me_keys = must_use_collect_struct_me_methods(target, target_struct_names, target_class_names, target_struct_sym_ids, struct_me_keys)
+                if local != item.name:
+                    var alias_keys: [text] = []
+                    for mk in struct_me_keys.keys():
+                        if mk.starts_with(item.name + "::"):
+                            alias_keys.push(local + "::" + mk[item.name.len() + 2:])
+                    for ak in alias_keys:
+                        struct_me_keys[ak] = true
+            if target_class_names.contains_key(item.name):
+                class_names[local] = true
             if names.values().contains(local):
                 continue
             for tf in target.functions.values():
@@ -244,7 +408,25 @@ pub fn must_use_discard_scan_module(modules: Dict<text, HirModule>, key: text, m
                 elif must_use_is_result_like(tf.return_type):
                     imported.push(local)
                     result_like[local] = true
+                val tret_sname = must_use_named_type_name(tf.return_type, target.symbols, target_struct_sym_ids)
+                if tret_sname != "" and target_struct_names.contains_key(tret_sname) and not target_class_names.contains_key(tret_sname):
+                    imported.push(local)
+                    struct_names[tret_sname] = true
+                    struct_returning_fns[local] = tret_sname
+                    struct_me_keys = must_use_collect_struct_me_methods(target, target_struct_names, target_class_names, target_struct_sym_ids, struct_me_keys)
     for func in module.functions.values():
-        val scope = MustUseScope(owner: func.name, names: names, result_like: result_like, marked: local_marked, imported: imported)
+        val scope = MustUseScope(
+            owner: func.name,
+            names: names,
+            result_like: result_like,
+            marked: local_marked,
+            imported: imported,
+            struct_names: struct_names,
+            class_names: class_names,
+            struct_sym_ids: struct_sym_ids,
+            struct_me_keys: struct_me_keys,
+            struct_returning_fns: struct_returning_fns,
+            symbols: module.symbols
+        )
         out = must_use_extend(out, must_use_block(func.body, scope))
     out

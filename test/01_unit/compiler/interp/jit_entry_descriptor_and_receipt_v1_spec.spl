@@ -4,12 +4,17 @@
 
 use std.spec.{describe, it, expect, step}
 use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
+use std.nogc_sync_mut.io.env_ops.{cwd}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_write_bytes_under_root}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
 use compiler.interp.execution.jit_cache_witness_v1.{
     JitEngineKindV1, JitIrProofKindV1, JitAdmissionStatusV1,
     EntryDescriptorV1, JitPersistentArtifactWitnessV2,
+    ObjectSectionSpanV1, RelocationRecordV1, ExecutableObjectContractV1,
     ExecutionFailurePhaseV1, ExecutionCacheReceiptV1,
     jit_entry_descriptor_validate_v1,
     jit_persistent_witness_admit_v2,
+    jit_executable_object_validate_v1,
     execution_failure_phase_name_v1,
     execution_cache_receipt_validate_v1,
     execution_cache_receipt_render_sdn_v1
@@ -42,6 +47,7 @@ fn sample_entry() -> EntryDescriptorV1:
         section_offset: 16,
         bounded_extent: 64,
         section_size: 128,
+        alignment: 16,
         signature_digest: "sig-sha256-1111",
         calling_convention: "sysv64",
         invocation_abi: "simple_v1",
@@ -80,6 +86,7 @@ fn sample_hit_receipt() -> ExecutionCacheReceiptV1:
         parser_calls: 0,
         lowering_calls: 0,
         codegen_calls: 0,
+        init_calls: 0,
         entry_calls: 1,
         entry_returned: true,
         fallback: false,
@@ -129,7 +136,7 @@ describe "EntryDescriptorV1 validation":
         val zero_ok = EntryDescriptorV1(
             entry_role: base.entry_role, symbol_name: base.symbol_name,
             section_name: base.section_name, section_offset: 0,
-            bounded_extent: 64, section_size: 64,
+            bounded_extent: 64, section_size: 64, alignment: 16,
             signature_digest: base.signature_digest,
             calling_convention: base.calling_convention,
             invocation_abi: base.invocation_abi,
@@ -143,7 +150,7 @@ describe "EntryDescriptorV1 validation":
         val zero_unproven = EntryDescriptorV1(
             entry_role: base.entry_role, symbol_name: base.symbol_name,
             section_name: base.section_name, section_offset: 0,
-            bounded_extent: 16, section_size: 64,
+            bounded_extent: 16, section_size: 64, alignment: 16,
             signature_digest: base.signature_digest,
             calling_convention: base.calling_convention,
             invocation_abi: base.invocation_abi,
@@ -156,6 +163,7 @@ describe "EntryDescriptorV1 validation":
             entry_role: " ", symbol_name: base.symbol_name,
             section_name: base.section_name, section_offset: base.section_offset,
             bounded_extent: base.bounded_extent, section_size: base.section_size,
+            alignment: base.alignment,
             signature_digest: base.signature_digest,
             calling_convention: base.calling_convention,
             invocation_abi: base.invocation_abi,
@@ -168,6 +176,7 @@ describe "EntryDescriptorV1 validation":
             entry_role: base.entry_role, symbol_name: "",
             section_name: base.section_name, section_offset: base.section_offset,
             bounded_extent: base.bounded_extent, section_size: base.section_size,
+            alignment: base.alignment,
             signature_digest: base.signature_digest,
             calling_convention: base.calling_convention,
             invocation_abi: base.invocation_abi,
@@ -180,6 +189,7 @@ describe "EntryDescriptorV1 validation":
             entry_role: base.entry_role, symbol_name: base.symbol_name,
             section_name: "", section_offset: base.section_offset,
             bounded_extent: base.bounded_extent, section_size: base.section_size,
+            alignment: base.alignment,
             signature_digest: base.signature_digest,
             calling_convention: base.calling_convention,
             invocation_abi: base.invocation_abi,
@@ -192,6 +202,7 @@ describe "EntryDescriptorV1 validation":
             entry_role: base.entry_role, symbol_name: base.symbol_name,
             section_name: base.section_name, section_offset: base.section_offset,
             bounded_extent: base.bounded_extent, section_size: base.section_size,
+            alignment: base.alignment,
             signature_digest: "",
             calling_convention: base.calling_convention,
             invocation_abi: base.invocation_abi,
@@ -204,6 +215,7 @@ describe "EntryDescriptorV1 validation":
             entry_role: base.entry_role, symbol_name: base.symbol_name,
             section_name: base.section_name, section_offset: base.section_offset,
             bounded_extent: base.bounded_extent, section_size: base.section_size,
+            alignment: base.alignment,
             signature_digest: base.signature_digest,
             calling_convention: "",
             invocation_abi: base.invocation_abi,
@@ -216,6 +228,7 @@ describe "EntryDescriptorV1 validation":
             entry_role: base.entry_role, symbol_name: base.symbol_name,
             section_name: base.section_name, section_offset: base.section_offset,
             bounded_extent: base.bounded_extent, section_size: base.section_size,
+            alignment: base.alignment,
             signature_digest: base.signature_digest,
             calling_convention: base.calling_convention,
             invocation_abi: "",
@@ -229,7 +242,7 @@ describe "EntryDescriptorV1 validation":
         val neg_off = EntryDescriptorV1(
             entry_role: base.entry_role, symbol_name: base.symbol_name,
             section_name: base.section_name, section_offset: -1,
-            bounded_extent: 16, section_size: 64,
+            bounded_extent: 16, section_size: 64, alignment: 1,
             signature_digest: base.signature_digest,
             calling_convention: base.calling_convention,
             invocation_abi: base.invocation_abi,
@@ -241,7 +254,7 @@ describe "EntryDescriptorV1 validation":
         val zero_ext = EntryDescriptorV1(
             entry_role: base.entry_role, symbol_name: base.symbol_name,
             section_name: base.section_name, section_offset: 8,
-            bounded_extent: 0, section_size: 64,
+            bounded_extent: 0, section_size: 64, alignment: 8,
             signature_digest: base.signature_digest,
             calling_convention: base.calling_convention,
             invocation_abi: base.invocation_abi,
@@ -253,7 +266,7 @@ describe "EntryDescriptorV1 validation":
         val zero_size = EntryDescriptorV1(
             entry_role: base.entry_role, symbol_name: base.symbol_name,
             section_name: base.section_name, section_offset: 8,
-            bounded_extent: 8, section_size: 0,
+            bounded_extent: 8, section_size: 0, alignment: 8,
             signature_digest: base.signature_digest,
             calling_convention: base.calling_convention,
             invocation_abi: base.invocation_abi,
@@ -265,7 +278,7 @@ describe "EntryDescriptorV1 validation":
         val off_gt_size = EntryDescriptorV1(
             entry_role: base.entry_role, symbol_name: base.symbol_name,
             section_name: base.section_name, section_offset: 200,
-            bounded_extent: 8, section_size: 128,
+            bounded_extent: 8, section_size: 128, alignment: 8,
             signature_digest: base.signature_digest,
             calling_convention: base.calling_convention,
             invocation_abi: base.invocation_abi,
@@ -277,7 +290,7 @@ describe "EntryDescriptorV1 validation":
         val overflow_ext = EntryDescriptorV1(
             entry_role: base.entry_role, symbol_name: base.symbol_name,
             section_name: base.section_name, section_offset: 16,
-            bounded_extent: 9223372036854775807, section_size: 128,
+            bounded_extent: 9223372036854775807, section_size: 128, alignment: 16,
             signature_digest: base.signature_digest,
             calling_convention: base.calling_convention,
             invocation_abi: base.invocation_abi,
@@ -285,6 +298,69 @@ describe "EntryDescriptorV1 validation":
             offset_zero_proven: false
         )
         expect(jit_entry_descriptor_validate_v1(overflow_ext).is_err()).to_equal(true)
+
+    it "validates alignment power-of-two, offset alignment, and non-blank init_symbols":
+        val base = sample_entry()
+
+        val zero_align = EntryDescriptorV1(
+            entry_role: base.entry_role, symbol_name: base.symbol_name,
+            section_name: base.section_name, section_offset: 16,
+            bounded_extent: 64, section_size: 128, alignment: 0,
+            signature_digest: base.signature_digest,
+            calling_convention: base.calling_convention,
+            invocation_abi: base.invocation_abi,
+            init_symbols: base.init_symbols,
+            offset_zero_proven: false
+        )
+        expect(jit_entry_descriptor_validate_v1(zero_align).is_err()).to_equal(true)
+
+        val neg_align = EntryDescriptorV1(
+            entry_role: base.entry_role, symbol_name: base.symbol_name,
+            section_name: base.section_name, section_offset: 16,
+            bounded_extent: 64, section_size: 128, alignment: -4,
+            signature_digest: base.signature_digest,
+            calling_convention: base.calling_convention,
+            invocation_abi: base.invocation_abi,
+            init_symbols: base.init_symbols,
+            offset_zero_proven: false
+        )
+        expect(jit_entry_descriptor_validate_v1(neg_align).is_err()).to_equal(true)
+
+        val non_pow2 = EntryDescriptorV1(
+            entry_role: base.entry_role, symbol_name: base.symbol_name,
+            section_name: base.section_name, section_offset: 12,
+            bounded_extent: 64, section_size: 128, alignment: 6,
+            signature_digest: base.signature_digest,
+            calling_convention: base.calling_convention,
+            invocation_abi: base.invocation_abi,
+            init_symbols: base.init_symbols,
+            offset_zero_proven: false
+        )
+        expect(jit_entry_descriptor_validate_v1(non_pow2).is_err()).to_equal(true)
+
+        val misaligned = EntryDescriptorV1(
+            entry_role: base.entry_role, symbol_name: base.symbol_name,
+            section_name: base.section_name, section_offset: 12,
+            bounded_extent: 64, section_size: 128, alignment: 8,
+            signature_digest: base.signature_digest,
+            calling_convention: base.calling_convention,
+            invocation_abi: base.invocation_abi,
+            init_symbols: base.init_symbols,
+            offset_zero_proven: false
+        )
+        expect(jit_entry_descriptor_validate_v1(misaligned).is_err()).to_equal(true)
+
+        val blank_init = EntryDescriptorV1(
+            entry_role: base.entry_role, symbol_name: base.symbol_name,
+            section_name: base.section_name, section_offset: 16,
+            bounded_extent: 64, section_size: 128, alignment: 16,
+            signature_digest: base.signature_digest,
+            calling_convention: base.calling_convention,
+            invocation_abi: base.invocation_abi,
+            init_symbols: ["_init_a", "   "],
+            offset_zero_proven: false
+        )
+        expect(jit_entry_descriptor_validate_v1(blank_init).is_err()).to_equal(true)
 
 describe "JitPersistentArtifactWitnessV2 admission":
     it "admits exact match when proof, entry, host cpu features, and payload hash verify":
@@ -362,6 +438,7 @@ describe "JitPersistentArtifactWitnessV2 admission":
             entry_role: w.entry.entry_role, symbol_name: w.entry.symbol_name,
             section_name: w.entry.section_name, section_offset: w.entry.section_offset,
             bounded_extent: w.entry.bounded_extent, section_size: w.entry.section_size,
+            alignment: w.entry.alignment,
             signature_digest: w.entry.signature_digest,
             calling_convention: w.entry.calling_convention,
             invocation_abi: w.entry.invocation_abi,
@@ -379,6 +456,28 @@ describe "JitPersistentArtifactWitnessV2 admission":
         )
         expect(jit_persistent_witness_admit_v2(w, bad_entry_w, w.cpu_features, DIGEST_C).is_err()).to_equal(true)
 
+        val bad_entry_align = EntryDescriptorV1(
+            entry_role: w.entry.entry_role, symbol_name: w.entry.symbol_name,
+            section_name: w.entry.section_name, section_offset: w.entry.section_offset,
+            bounded_extent: w.entry.bounded_extent, section_size: w.entry.section_size,
+            alignment: 8,
+            signature_digest: w.entry.signature_digest,
+            calling_convention: w.entry.calling_convention,
+            invocation_abi: w.entry.invocation_abi,
+            init_symbols: w.entry.init_symbols,
+            offset_zero_proven: w.entry.offset_zero_proven
+        )
+        val bad_entry_align_w = JitPersistentArtifactWitnessV2(
+            action_digest: w.action_digest, mir_identity: w.mir_identity,
+            function_id: w.function_id, specialization_key: w.specialization_key,
+            dependency_digest: w.dependency_digest, provider_build: w.provider_build,
+            target_triple: w.target_triple, abi_hash: w.abi_hash,
+            cpu_features: w.cpu_features, guard_schema: w.guard_schema,
+            payload_sha256: w.payload_sha256, opt_tier: w.opt_tier,
+            proof_kind: w.proof_kind, entry: bad_entry_align
+        )
+        expect(jit_persistent_witness_admit_v2(w, bad_entry_align_w, w.cpu_features, DIGEST_C).is_err()).to_equal(true)
+
         val missing_cpu = ["sse4.2"]
         expect(jit_persistent_witness_admit_v2(w, w, missing_cpu, DIGEST_C).is_err()).to_equal(true)
 
@@ -390,27 +489,57 @@ describe "ExecutionCacheReceiptV1 validation and SDN rendering":
         val r = sample_hit_receipt()
         expect(execution_cache_receipt_validate_v1(r, true).is_ok()).to_equal(true)
         val sdn = execution_cache_receipt_render_sdn_v1(r)
-        expect(sdn).to_contain("execution_cache_receipt |requested, actual, artifact, tier, source_authority, source_bytes_hashed, dependency_replay, payload_verified, parser_calls, lowering_calls, codegen_calls, entry_calls, entry_returned, fallback, failure_phase|")
+        expect(sdn).to_contain("execution_cache_receipt |requested, actual, artifact, tier, source_authority, source_bytes_hashed, dependency_replay, payload_verified, parser_calls, lowering_calls, codegen_calls, init_calls, entry_calls, entry_returned, fallback, failure_phase|")
         expect(sdn).to_contain("\"none\"")
         expect(sdn).to_contain("\"cache/fn_add.jit\"")
 
-    it "rejects negative counters, post-entry fallback, dishonest hits, and no_compile_guard violations":
+    it "rejects negative counters, init_calls/post-entry/none fallback, dishonest hits, and no_compile_guard violations":
         val neg_bytes = ExecutionCacheReceiptV1(
             requested: "jit", actual: "jit", artifact: "a", tier: "fast_jit",
             source_authority: "pinned", source_bytes_hashed: -1,
             dependency_replay: "fresh", payload_verified: true,
             parser_calls: 0, lowering_calls: 0, codegen_calls: 0,
-            entry_calls: 1, entry_returned: true, fallback: false,
+            init_calls: 0, entry_calls: 1, entry_returned: true, fallback: false,
             failure_phase: ExecutionFailurePhaseV1.None
         )
         expect(execution_cache_receipt_validate_v1(neg_bytes, false).is_err()).to_equal(true)
+
+        val neg_init = ExecutionCacheReceiptV1(
+            requested: "jit", actual: "jit", artifact: "a", tier: "fast_jit",
+            source_authority: "pinned", source_bytes_hashed: 10,
+            dependency_replay: "fresh", payload_verified: true,
+            parser_calls: 0, lowering_calls: 0, codegen_calls: 0,
+            init_calls: -1, entry_calls: 1, entry_returned: true, fallback: false,
+            failure_phase: ExecutionFailurePhaseV1.None
+        )
+        expect(execution_cache_receipt_validate_v1(neg_init, false).is_err()).to_equal(true)
+
+        val init_then_fb = ExecutionCacheReceiptV1(
+            requested: "jit", actual: "interpreter", artifact: "a", tier: "fast_jit",
+            source_authority: "pinned", source_bytes_hashed: 10,
+            dependency_replay: "fresh", payload_verified: true,
+            parser_calls: 0, lowering_calls: 0, codegen_calls: 0,
+            init_calls: 1, entry_calls: 0, entry_returned: false, fallback: true,
+            failure_phase: ExecutionFailurePhaseV1.PreEntry
+        )
+        expect(execution_cache_receipt_validate_v1(init_then_fb, false).is_err()).to_equal(true)
+
+        val none_phase_fb = ExecutionCacheReceiptV1(
+            requested: "jit", actual: "interpreter", artifact: "a", tier: "fast_jit",
+            source_authority: "pinned", source_bytes_hashed: 10,
+            dependency_replay: "fresh", payload_verified: false,
+            parser_calls: 0, lowering_calls: 0, codegen_calls: 0,
+            init_calls: 0, entry_calls: 0, entry_returned: false, fallback: true,
+            failure_phase: ExecutionFailurePhaseV1.None
+        )
+        expect(execution_cache_receipt_validate_v1(none_phase_fb, false).is_err()).to_equal(true)
 
         val post_entry_fb = ExecutionCacheReceiptV1(
             requested: "jit", actual: "interpreter", artifact: "a", tier: "fast_jit",
             source_authority: "pinned", source_bytes_hashed: 10,
             dependency_replay: "fresh", payload_verified: true,
             parser_calls: 0, lowering_calls: 0, codegen_calls: 0,
-            entry_calls: 0, entry_returned: false, fallback: true,
+            init_calls: 0, entry_calls: 0, entry_returned: false, fallback: true,
             failure_phase: ExecutionFailurePhaseV1.PostEntry
         )
         expect(execution_cache_receipt_validate_v1(post_entry_fb, false).is_err()).to_equal(true)
@@ -420,7 +549,7 @@ describe "ExecutionCacheReceiptV1 validation and SDN rendering":
             source_authority: "pinned", source_bytes_hashed: 10,
             dependency_replay: "fresh", payload_verified: true,
             parser_calls: 0, lowering_calls: 0, codegen_calls: 0,
-            entry_calls: 1, entry_returned: false, fallback: true,
+            init_calls: 0, entry_calls: 1, entry_returned: false, fallback: true,
             failure_phase: ExecutionFailurePhaseV1.PreEntry
         )
         expect(execution_cache_receipt_validate_v1(entered_then_fb, false).is_err()).to_equal(true)
@@ -430,7 +559,7 @@ describe "ExecutionCacheReceiptV1 validation and SDN rendering":
             source_authority: "pinned", source_bytes_hashed: 10,
             dependency_replay: "fresh", payload_verified: false,
             parser_calls: 0, lowering_calls: 0, codegen_calls: 0,
-            entry_calls: 0, entry_returned: false, fallback: true,
+            init_calls: 0, entry_calls: 0, entry_returned: false, fallback: true,
             failure_phase: ExecutionFailurePhaseV1.PreEntry
         )
         expect(execution_cache_receipt_validate_v1(pre_entry_fb, true).is_ok()).to_equal(true)
@@ -442,7 +571,7 @@ describe "ExecutionCacheReceiptV1 validation and SDN rendering":
             source_authority: "pinned", source_bytes_hashed: 10,
             dependency_replay: "fresh", payload_verified: false,
             parser_calls: 0, lowering_calls: 0, codegen_calls: 0,
-            entry_calls: 1, entry_returned: true, fallback: false,
+            init_calls: 0, entry_calls: 1, entry_returned: true, fallback: false,
             failure_phase: ExecutionFailurePhaseV1.None
         )
         expect(execution_cache_receipt_validate_v1(unverified_hit, false).is_err()).to_equal(true)
@@ -452,7 +581,7 @@ describe "ExecutionCacheReceiptV1 validation and SDN rendering":
             source_authority: "pinned", source_bytes_hashed: 10,
             dependency_replay: "fresh", payload_verified: true,
             parser_calls: 0, lowering_calls: 0, codegen_calls: 1,
-            entry_calls: 1, entry_returned: true, fallback: false,
+            init_calls: 0, entry_calls: 1, entry_returned: true, fallback: false,
             failure_phase: ExecutionFailurePhaseV1.None
         )
         expect(execution_cache_receipt_validate_v1(codegen_hit, false).is_err()).to_equal(true)
@@ -462,7 +591,7 @@ describe "ExecutionCacheReceiptV1 validation and SDN rendering":
             source_authority: "pinned", source_bytes_hashed: 10,
             dependency_replay: "fresh", payload_verified: true,
             parser_calls: 0, lowering_calls: 0, codegen_calls: 0,
-            entry_calls: 0, entry_returned: false, fallback: false,
+            init_calls: 0, entry_calls: 0, entry_returned: false, fallback: false,
             failure_phase: ExecutionFailurePhaseV1.None
         )
         expect(execution_cache_receipt_validate_v1(zero_entry_hit, false).is_err()).to_equal(true)
@@ -472,11 +601,134 @@ describe "ExecutionCacheReceiptV1 validation and SDN rendering":
             source_authority: "pinned", source_bytes_hashed: 10,
             dependency_replay: "fresh", payload_verified: false,
             parser_calls: 1, lowering_calls: 0, codegen_calls: 0,
-            entry_calls: 0, entry_returned: false, fallback: true,
+            init_calls: 0, entry_calls: 0, entry_returned: false, fallback: true,
             failure_phase: ExecutionFailurePhaseV1.PreEntry
         )
         expect(execution_cache_receipt_validate_v1(guarded_parse, true).is_err()).to_equal(true)
         expect(execution_cache_receipt_validate_v1(guarded_parse, false).is_ok()).to_equal(true)
+
+fn sample_relocatable_object() -> ExecutableObjectContractV1:
+    ExecutableObjectContractV1(
+        payload_sha256: DIGEST_C,
+        payload_byte_len: 192,
+        entry: sample_entry(),
+        sections: [
+            ObjectSectionSpanV1(name: ".text", offset: 0, size: 128, executable: true),
+            ObjectSectionSpanV1(name: ".rodata", offset: 128, size: 64, executable: false)
+        ],
+        relocations: [
+            RelocationRecordV1(
+                section_name: ".text",
+                offset: 32,
+                width: 4,
+                kind: "R_X86_64_PC32",
+                target_symbol: "_simple_const_table"
+            )
+        ],
+        unresolved_strong_symbols: [],
+        required_cpu_features: ["sse4.2"]
+    )
+
+describe "ExecutableObjectContractV1 W2 pre-entry validation":
+    it "accepts a valid relocatable integer function object":
+        val obj = sample_relocatable_object()
+        val res = jit_executable_object_validate_v1(obj, ["sse4.2", "avx2"])
+        expect(res.is_ok()).to_equal(true)
+        expect(res.unwrap()).to_equal(DIGEST_C)
+
+    it "rejects invalid payload_sha256, section overlap, out-of-bounds reloc, unresolved strong symbol, and cpu mismatch":
+        val base = sample_relocatable_object()
+
+        val bad_sha = ExecutableObjectContractV1(
+            payload_sha256: "ABCDEF",
+            payload_byte_len: base.payload_byte_len,
+            entry: base.entry,
+            sections: base.sections,
+            relocations: base.relocations,
+            unresolved_strong_symbols: base.unresolved_strong_symbols,
+            required_cpu_features: base.required_cpu_features
+        )
+        expect(jit_executable_object_validate_v1(bad_sha, ["sse4.2"]).is_err()).to_equal(true)
+
+        val overlap = ExecutableObjectContractV1(
+            payload_sha256: base.payload_sha256,
+            payload_byte_len: base.payload_byte_len,
+            entry: base.entry,
+            sections: [
+                ObjectSectionSpanV1(name: ".text", offset: 0, size: 128, executable: true),
+                ObjectSectionSpanV1(name: ".rodata", offset: 96, size: 64, executable: false)
+            ],
+            relocations: base.relocations,
+            unresolved_strong_symbols: base.unresolved_strong_symbols,
+            required_cpu_features: base.required_cpu_features
+        )
+        expect(jit_executable_object_validate_v1(overlap, ["sse4.2"]).is_err()).to_equal(true)
+
+        val oob_reloc = ExecutableObjectContractV1(
+            payload_sha256: base.payload_sha256,
+            payload_byte_len: base.payload_byte_len,
+            entry: base.entry,
+            sections: base.sections,
+            relocations: [
+                RelocationRecordV1(
+                    section_name: ".text",
+                    offset: 126,
+                    width: 4,
+                    kind: "R_X86_64_PC32",
+                    target_symbol: "_simple_const_table"
+                )
+            ],
+            unresolved_strong_symbols: base.unresolved_strong_symbols,
+            required_cpu_features: base.required_cpu_features
+        )
+        expect(jit_executable_object_validate_v1(oob_reloc, ["sse4.2"]).is_err()).to_equal(true)
+
+        val overflow_reloc = ExecutableObjectContractV1(
+            payload_sha256: base.payload_sha256,
+            payload_byte_len: base.payload_byte_len,
+            entry: base.entry,
+            sections: base.sections,
+            relocations: [
+                RelocationRecordV1(
+                    section_name: ".text",
+                    offset: 16,
+                    width: 9223372036854775807,
+                    kind: "R_X86_64_64",
+                    target_symbol: "_simple_const_table"
+                )
+            ],
+            unresolved_strong_symbols: base.unresolved_strong_symbols,
+            required_cpu_features: base.required_cpu_features
+        )
+        expect(jit_executable_object_validate_v1(overflow_reloc, ["sse4.2"]).is_err()).to_equal(true)
+
+        val unresolved = ExecutableObjectContractV1(
+            payload_sha256: base.payload_sha256,
+            payload_byte_len: base.payload_byte_len,
+            entry: base.entry,
+            sections: base.sections,
+            relocations: base.relocations,
+            unresolved_strong_symbols: ["_missing_helper"],
+            required_cpu_features: base.required_cpu_features
+        )
+        expect(jit_executable_object_validate_v1(unresolved, ["sse4.2"]).is_err()).to_equal(true)
+
+        val cpu_mismatch = jit_executable_object_validate_v1(base, ["avx512f"])
+        expect(cpu_mismatch.is_err()).to_equal(true)
+
+        val non_exec_entry = ExecutableObjectContractV1(
+            payload_sha256: base.payload_sha256,
+            payload_byte_len: base.payload_byte_len,
+            entry: base.entry,
+            sections: [
+                ObjectSectionSpanV1(name: ".text", offset: 0, size: 128, executable: false),
+                ObjectSectionSpanV1(name: ".rodata", offset: 128, size: 64, executable: false)
+            ],
+            relocations: base.relocations,
+            unresolved_strong_symbols: base.unresolved_strong_symbols,
+            required_cpu_features: base.required_cpu_features
+        )
+        expect(jit_executable_object_validate_v1(non_exec_entry, ["sse4.2"]).is_err()).to_equal(true)
 
 describe "InterpreterPackageRetainedLoadV1 fail-closed contracts":
     it "retains section bytes and sha256 digest via sha256_u8_hex":
@@ -524,3 +776,86 @@ describe "InterpreterPackageRetainedLoadV1 fail-closed contracts":
         val e5 = interpreter_load_package_retained_v1(route_ok, snap, res, "nonexistent-cas", ["bytecode"])
         expect(e5.is_err()).to_equal(true)
         expect(e5.unwrap_err().code).to_equal("IL1004")
+
+        val e_dup = interpreter_load_package_retained_v1(route_ok, snap, res, "nonexistent-cas", ["bytecode", "bytecode"])
+        expect(e_dup.is_err()).to_equal(true)
+        expect(e_dup.unwrap_err().code).to_equal("IL1006")
+
+    it "roundtrips real pinned archive bytes, sha256 digests, and closes handle":
+        val root = secure_temp_dir(cwd(), "jitcache-k3-retained-").unwrap()
+        val bytecode_bytes: [u8] = [0x41u8, 0x42u8, 0x43u8, 0x44u8]
+        val metadata_bytes: [u8] = [0x6du8, 0x65u8, 0x74u8, 0x61u8]
+        var archive_bytes: [u8] = []
+        for b in bytecode_bytes:
+            archive_bytes.push(b)
+        for b in metadata_bytes:
+            archive_bytes.push(b)
+        val wrote = file_write_bytes_under_root(root, "archive.bin", archive_bytes)
+        expect(wrote).to_equal(true)
+
+        val bc_sha = sha256_u8_hex(bytecode_bytes)
+        val meta_sha = sha256_u8_hex(metadata_bytes)
+        val archive_sha = sha256_u8_hex(archive_bytes)
+        val unsigned = PackageArchiveReceiptV1(
+            package_key: "pkg.sample",
+            action_key: DIGEST_A,
+            archive_digest: archive_sha,
+            normalized_metadata_digest: DIGEST_A,
+            producer_identity: "producer-1",
+            producer_digest: DIGEST_A,
+            variant_digest: DIGEST_B,
+            dependency_interface_digests: [],
+            members: [
+                PackageArchiveMemberReceiptV1(
+                    name: "bytecode",
+                    offset: 0u64,
+                    extent: 4u64,
+                    payload_digest: bc_sha
+                ),
+                PackageArchiveMemberReceiptV1(
+                    name: "metadata",
+                    offset: 4u64,
+                    extent: 4u64,
+                    payload_digest: meta_sha
+                )
+            ],
+            receipt_digest: ""
+        )
+        val receipt = PackageArchiveReceiptV1(
+            package_key: unsigned.package_key,
+            action_key: unsigned.action_key,
+            archive_digest: unsigned.archive_digest,
+            normalized_metadata_digest: unsigned.normalized_metadata_digest,
+            producer_identity: unsigned.producer_identity,
+            producer_digest: unsigned.producer_digest,
+            variant_digest: unsigned.variant_digest,
+            dependency_interface_digests: unsigned.dependency_interface_digests,
+            members: unsigned.members,
+            receipt_digest: sha256_text(package_archive_receipt_canonical_fields_v1(unsigned))
+        )
+        val adm = PackageArchiveAdmissionV1(
+            "pkg.sample", ["pkg.sample.mod"], [], "archive.bin",
+            PackageArchiveLoadV1(true, "ok", false, "archive.bin", Some(receipt))
+        )
+        val route = PackageIndexRouteV1(true, "ok", [], [], [], [adm])
+        val snap = ImportSnapshotIdentityV1("rev-1", DIGEST_A, DIGEST_B)
+        val res = PackageCommandResolutionV1(DIGEST_A, "gen-1", DIGEST_B)
+
+        val loaded_res = interpreter_load_package_retained_v1(
+            route, snap, res, root, ["bytecode", "metadata"])
+        expect(loaded_res.is_ok()).to_equal(true)
+        if loaded_res.is_ok():
+            val loaded = loaded_res.unwrap()
+            expect(loaded.sections).to_equal(["bytecode", "metadata"])
+            expect(loaded.retained_sections.len()).to_equal(2)
+            expect(loaded.retained_sections[0].name).to_equal("bytecode")
+            expect(loaded.retained_sections[0].bytes).to_equal(bytecode_bytes)
+            expect(loaded.retained_sections[0].sha256).to_equal(bc_sha)
+            expect(loaded.retained_sections[1].name).to_equal("metadata")
+            expect(loaded.retained_sections[1].bytes).to_equal(metadata_bytes)
+            expect(loaded.retained_sections[1].sha256).to_equal(meta_sha)
+            expect(loaded.receipt).to_contain("archive={archive_sha}")
+            expect(loaded.receipt).to_contain("receipt={receipt.receipt_digest}")
+            expect(loaded.receipt).to_contain("package=pkg.sample")
+        # Successful removal on Windows also confirms the pinned archive handle is closed.
+        expect(dir_remove_all(root)).to_equal(true)

@@ -1,0 +1,161 @@
+# Carbon Parallel Web/GUI & Four-Theme Execution Plan (2026-12-26)
+
+- **Target Branches:** `ormastes/simple` `release/1.0.0`, `ormastes/simple-browser` `main`, `ormastes/simple-os` `main` (frozen `src/os/**`, `examples/09_embedded/simple_os/**`, and `src/app/browser/**` backports in `simple` require `Allow-Frozen-Legacy-Update: <repo>` + forward port)
+- **Baseline SHA:** `636ff8bbbd` (includes `#21137` / `15a896dbfb`)
+- **Upstream References:** `doc/03_plan/ui/web_gui_handover_2026-12-25.md`, `doc/08_tracking/handover/theme_four_config_handover_2026-12-25.md`, `doc/03_plan/ui/web_gui_theme_replan_2026-12-25.md`
+- **Linux Host Profile:** AMD Ryzen AI MAX+ 395 (`16C / 32T`), `61 GiB` usable Linux RAM (`~57 GiB` idle available; `~64 GiB` UMA assigned to Radeon 8060S Strix Halo iGPU), `8 GiB` swap, `1.7 TB` NVMe free, hardware RADV Vulkan GPU
+- **Execution Policy:** Disposable per-lane worktrees off target tip; real source fixes first; same-seed base-vs-head spec evidence; `build-carbon-libs.shs --check-versions` fail-closed pack discipline; Tracking v2 §9 + `check-bug-close-evidence.shs` (`2` distinct existing `_spec.spl` paths); single-writer `todo_db.sdn` consolidation (`todo_receipts_<lane>.json` in parallel lanes); independent exact-SHA Fable/Carbon diff review before every `--match-head-commit` merge.
+
+---
+
+## Wave & Lane Matrix
+
+| Lane | Wave | Repo / Target | Scope | Primary Tracking / Branch Ref | Memory Tier | Status |
+|---|---|---|---|---|---|---|
+| `W0-A` | 0 | `simple` `release/1.0.0` | `/ui/*` JSON byte `Content-Length`, `/ui/resume` UTF-8 JSON reader, `check-text-len-unit-mix.shs` empty-segment & CRLF imports | PRs `#20664` (`b047448b57`), `#20675` (`064c5ff23a`), `a6b2a1e156` (`ui_web_auth_json_field_breaks_non_ascii_text_2026-12-25` closed) | Light | `done` |
+| `W0-B` | 0 | `simple` `release/1.0.0` | Aqua `shape.css` validation fix + 3 UI bug records | PR `#20670` (`1c5ca7d4dc`; `theme_aqua_family_shape_css_validation_issues_2026_12_22` closed) | Light | `done` |
+| `W0-C` | 0 | `simple` `release/1.0.0` | Web WM page connect proof, `simpleos_web_wm.md` 7 dead links, `wm.js` `Copied` guard, replan & server bug records | PRs `#20672` (`dadd523a1f`), `#20680` (`a497dee5e3`), `#20959` (`0ee06f3a6a`), `#21074` (`1e36575320`) | Light | `done` |
+| `W0-D` | 0 | `simple` `release/1.0.0` | Shared WM server multi-connection multiplexing + HTTP/WS FD close | PR `#20987` (`540982c89d`; `shared_wm_server_answers_one_connection_at_a_time_2026-12-25` closed) | Light | `done` |
+| `W0-E` | 0 | `simple` `release/1.0.0` | `backend_entry_web.spl` native build (`patch_wire`/`snapshot_wire` `E-OPTION-ARG`, `server.spl` `779 -> 321` module decoupling, pure-Simple `async_ws_mask_bytes`, 3.9 MB native binary E2E) | PR `#21009` (`39dbacb779`; `web_wm_entry_native_build_fails_2026-12-25` -> `verification`) | Medium | `done (P4 verify queued)` |
+| `W0-F` | 0 | `simple` `release/1.0.0` | Strip `_SIMPLE_STACK_SET` in owned-process child spawns across Windows + POSIX/Linux/Darwin/group-broker | PRs `#20995` (`168adea8d7` / `8078b27dc7`; `windows_owned_process_child_inherits_stack_marker_2026-12-25` closed) & `#21094` (`605735b659`) | Light | `done` |
+| `W0-G` | 0 | `simple` `release/1.0.0` | 4-theme WM structural adapter CSS + `wm_theme_quality_report` + `web_wm_modern_shell_spec.spl` reconciliation | PR `#21137` (`15a896dbfb`; `wm_page_shell_unstyled_under_package_sheet_2026-12-25` closed) | Light | `done` |
+| `W0-H` | 0 | `simple` `release/1.0.0` | Hosted WM retained frame-timing samples + desktop/SimpleOS theme-switch kept-sheet drop | PRs `#21004` (`01ec75f881`), `#21076` (`484d656262`, port of `simple-os#337`) | Light | `done` |
+| `W1-A` | 1 | 3 repos | Push 26 valid unlanded `work/*` branches from Windows host `C:/dev/wt-*` and verify remote refs | `todo:1604` (`blocked` on old Windows host push) | Light | `blocked` |
+| `W1-B` | 1 | Out-of-band | Transfer `handover-20261225` (71-commit bundle, WIP patches, score sheets, forward ports) & `C:/dev/keep` notes; keep `private/` and corpus archives out of git/PRs | `todo:1605` (`blocked` on host artifact copy) | Light | `blocked` |
+| `W1-C` | 1 | `simple` `release/1.0.0` | Owner decisions (4-theme look + white switch knob `7b104ec79f8ce`, `private/` publication, fullscreen WM window, SimpleOS knobs + CUDA/oneAPI allowlist `2f3cfdb3d6a58`, Top-100 manifest, block-end release `5664bed61c3`) + Phase-4 RC closure of `web_wm_entry_native_build_fails_2026-12-25` + Fable re-check of remaining 27/30 Opus web/GUI PRs | `todo:1606` (`blocked` on owner answers / Phase-4 RC) | Light | `blocked` |
+| `W2-1` | 2 | `simple` `release/1.0.0` | JS runtime cross-session clone isolation; run 12 failing specs on base + finish 171-spec head/base run + Fable review | `work/js-runtime-clone-isolation-20261224` (`b90283caa0c`) | Medium | `gated on W1-A` |
+| `W2-2` | 2 | `simple` `release/1.0.0` | Window restore, snap & drag faults; rebase over `#20672`/`#20987`/`#21137`, live browser restore/peek/close check + Fable review | `work/wm-restore-faults-20261224` (`822124d909c`) | Light | `gated on W1-A` |
+| `W2-3` | 2 | `simple` `release/1.0.0` | Single owner thread per UI session; rebase `server.spl` onto `#20672` (`@allow`) + `#20987` + `#21009`, resolve `fb81df6cd34` `FIX FIRST`, run real TLS & native binary | `work/ui-session-single-owner-20261223` (`e321d344f8e`) | Medium | `gated on W1-A` |
+| `W2-4` | 2 | `simple` `release/1.0.0` | Keyed widget-ID UI changelog diff; audit `session.spl:821` `surfaces.update_tree` outline sync & replaced-root false `move` + 37-spec parity | `work/ui-changelog-keyed-diff-20261224` (`dbe6e514b5c`) | Light | `gated on W1-A` |
+| `W2-5` | 2 | `simple` `release/1.0.0` | JS plain-object keys & array methods; finish 103-spec sweep (triage 6 non-clean specs starting with `js_string_code_unit_engine_spec` 12/13) + final report | `work/js-plain-object-array-methods-20261223` (`a682bb91721`) | Medium | `gated on W1-A` |
+| `W2-6` | 2 | `simple-browser` `main` | Subresource pump empty-queue end; diff against `main` `00b7629` (already 4/4, 11/11, 8/8 green) on commit & parent; land only if live delta remains | `work/subresource-pump-end-20261225` (`76617a4537d`) | Light | `gated on W1-A` |
+| `W3-1` | 3 | `simple` + `simple-os` | Single web painter: mark incomplete frames across all 4 consumers (replace `pixels.len()` checks), drop `web_render_api.spl` dead code, fix `text_painter.spl` quoted font list, classify pixel deltas | `work/web-renderer-single-painter-20261223` (`5c1042c0fac` / `45c352508ff`) | Medium | `gated on W1-A` |
+| `W3-2` | 3 | `simple` `release/1.0.0` | CPU 2D text style step 1: fix 2 broken spec helper calls, confirm `draw_ir_adv.spl:3579` non-text style-copy leak fix, repair 1/5 failing mixed rect+text memory case | `work/cpu-2d-text-style-20261225` (`d381b771c19`) | Medium | `gated on W1-A` |
+| `W3-3` | 3 | `simple` `release/1.0.0` | DOM Mutation & Intersection Observers: verify all 4 blocker fixes and resolve Promise-mediated self-triggering callback hang (>2400 s) | `work/dom-mutation-intersection-observer-20261222` (`8a9da1a7fd9`) | Medium | `gated on W2-1` |
+| `W3-4` | 3 | `simple-os` `main` | SimpleOS kernel release functions: reconcile with `main` `rt_free`, guard shared payload-1 enums, add `SIMPLEOS_HEAP_CHECK`, link-map proof, wide `rt_option_release_local`, fresh `rt_string_replace`, `>= 40` QEMU repaints `<= 110 MB` | `work/kernel-release-functions-20261224` (`acbdf090` / `7dcc4710` vs `473d20ef`) | Medium (QEMU) | `gated on W1-A` |
+| `W4-1` | 4 | `simple` `release/1.0.0` | Two-animation-engines merge: preserve release WAAPI script animations (`element.animate`, `document.timeline`) and theme multi-animation lists + CSS transitions across 7 `browser_engine`/`web` files | `work/rel100-theme-anim-merge-20261226` (from `W1-B` bundle) | Medium | `gated on W1-B, W3-1` |
+| `W4-2` | 4 | `simple` `release/1.0.0` | Caret prerequisite build & spec verification (**must land before `W4-3`**) | Caret `8e02bbcfa5a6a` -> clean release branch | Heavy (`~23–28 GiB`) | `gated on W1-B` |
+| `W4-3` | 4 | `simple` `release/1.0.0` | Theme renderer core + 5 raster/placeholder/opacity/glass-shadow fixes as new commits on release tip (enforce `draw_ir_adv.spl` knockout & single-side clip rules; CPU + RADV Vulkan + Electron 42.5.0 parity) | `dc62f4e756155` + `357ecdd`/`1209599`/`5f9375a`/`026a442`/`dff7d1b` | Heavy (`~25–30 GiB`) | `gated on W4-1, W4-2, W3-2` |
+| `W4-4` | 4 | `simple` `release/1.0.0` | Glass & clip atomic pair (never split; 21/21 clip examples, drop duplicate `knockout_post` free, keep `helpers/plain_colour_box.spl`) | `e3dbcb64c577f` + `e29187dcdb895` | Heavy (`~20–25 GiB`) | `gated on W4-3` |
+| `W4-5` | 4 | `simple` `release/1.0.0` | Layout & next-round polish (70 Electron layout comparisons, fonts, colour tables `engine.spl`, light layers, radius, hover; `>= 90` `THEME_SCORE_SHEET` floor) | `bfd6d9b02ab0e`..`63d25cf76d61f` + `272fbe6`..`25a84db` | Heavy (`~20–25 GiB`) | `gated on W4-4` |
+| `W4-6` | 4 | `simple` + `simple-os` | Desktop host WM (RADV Vulkan + CPU-only, owner-scheduled `f11`/`page`) + SimpleOS QEMU OVMF WM (<= 3 approved boots, forward port remaining 68/93 frozen changes) | `6bd25bf714e3b`..`a14ff3df00f0c` + `4f4efef7ebcb5` | **Extreme Solo (`~48 GiB`)** | `gated on W4-5, W3-4, W1-C` |
+| `W5-1` | 5 | 3 repos | Drain post-fixes web backlog (`W3-Post` 13 branches) + Top-100 hash-manifested site corpus rendering/CSS/JS/DOM/memory qualification | `work/cpu-2d-font-plan-*` .. `work/wm-frame-pixels-*` | Medium/Heavy | `gated on W3, W4, W1-C` |
+| `W5-2` | 5 | `simple` `release/1.0.0` | Complete Fable re-check of remaining 27/30 Opus-reviewed PRs + Phase-4 native binary verification sweep (`web_wm_entry_native_build_fails_2026-12-25` -> `closed`) | `work/rel100-web-fable-reaudit-20261226` | Light/Medium | `parallel / post-P4` |
+| `W5-3` | 5 | `simple` `release/1.0.0` | Single-writer `todo_db.sdn` closure consolidation (`todo:1604`..`1606` + wave receipts), reseal, and final tracking gate verification | `work/rel100-web-theme-todo-close-20261226` | Light | `final wave` |
+
+---
+
+## Wave Details & Serialization Traps
+
+### Wave 1 — Blocked Retrieval & Owner Decisions (`todo:1604`..`1606`)
+- **`todo:1604` (`W1-A`):** Push the unlanded `work/*` branches from `C:/dev/wt-*` across `simple`, `simple-browser`, and `simple-os`. **Do not land** `work/ui-option-nil-readers-20261224` (no defect) or `work/ui-changelog-adapter-bugs-20261224` (superseded by `W2-4`).
+- **`todo:1605` (`W1-B`):** Copy `handover-20261225` and `C:/dev/keep` notes to Linux NVMe storage outside git. **Do not land** the 7 excluded theme SHAs (`0a590e063100c`, `e95255979bc8a`, `265533d6df455`, `99348d8388581`, `cdef7e448a783`, `afdd5dbac67d5`, `fd18b1c575881`), and hold `d9d43e81c16cc` / `008ddd4bd2d4b` until their own examples pass.
+- **`todo:1606` (`W1-C`):** Owner sign-off items: (1) Step 2 4-theme look + `liquid_dark` white switch knob `7b104ec79f8ce` (edits restricted to `tools/theme-four-config/tokens.js` and `defaults.tpl.css` followed by generator pipeline + native snapshot regen + `verify_snapshots.js`); (2) `private/` folder publication method; (3) time window for fullscreen `f11`/`page` WM tests; (4) SimpleOS pointer/clock/release-click/partial-redraw + 16 CUDA/oneAPI `designed_c_only_allowlist` (`2f3cfdb3d6a58`); (5) Top-100 corpus site list and native block-end release experiment (`5664bed61c3`); plus Phase-4 RC closure of `web_wm_entry_native_build_fails_2026-12-25` and remaining 27/30 Opus PR Fable re-checks.
+
+### Waves 2–3 — Post-Fixes Backlog Queue (`W3-Post`, drained in `W5-1`)
+Once `W2-1`..`W2-6` and `W3-1`..`W3-4` land, drain the 13 dependent handover branches in dependency order:
+1. **CPU 2D text follow-ups (after `W3-2` & `W4-3`):** `work/cpu-2d-font-plan-20261224` (`14a02cc7bed`) -> `work/cpu-2d-glyph-patch-20261224` (`0cc7f3ae93f`).
+2. **Browser session & DOM identity (after `W2-1`):** `work/browser-user-scroll-20261224` (`21ca3fba872` + `simple-browser` `7b78d3a`) -> `work/dom-moved-element-identity-20261223` (`b2be58f035c`, resolving `browser_session_runtime.spl` conflicts).
+3. **Browser paint, images & corpus (after `W3-1` & `W4-3`):** `work/browser-image-budget-20261224` (`0602eeac8c0`) -> `work/browser-render-defects-20261222` (`3b273a0d867`, drop duplicate isolation/image commits) -> `work/web-paint-affine-20261223` (`4903efd4457` / `95d1653edc7`, drop `#20550` animation duplicates) -> `work/corpus-capture-hardening-20261224` (`b4b785c4fab`).
+4. **WM desktop features & frame memory (after `W2-2`):** `work/wm-arrange-module-20261224` (`8811cacfaa5`) -> `work/wm-arrange-wiring-20261224` (`d1610b90a9c` / `7c8c14c6bb2`) -> `work/wm-switcher-20261224` (`ac76ca7b1ea`) -> `work/wm-frame-memory-20261224` (`7bd910176eb`) -> `simple-os` `work/wm-frame-pixels-20261224` (`3f596bfe124`, check if `simple-os` `main` already covers `desktop/shell.spl`).
+5. **Tooling & owner-gated experiment:** `work/carbon-selftest-fixture-20261224` (`8d18036480e`); `work/block-end-release-experiment-20261224` (`5664bed61c3`, hold until `todo:1606` decision).
+
+### Wave 4 — Mandatory Merge Invariants (`W4-1`..`W4-4`)
+- **Two-animation-engines merge (`W4-1`):** Keep both release WAAPI script animations and theme CSS transitions / multi-animation lists across `style/animation.spl`, `simple_web_html_layout_renderer.spl`, `simple_web_html_layout_renderer_compose_support.spl`, `browser_session_runtime.spl`, `browser_session.spl`, `script/layout_readback.spl`, and `style_block_parse.spl`. Target table skips both script and transition entries; end-event keys remain distinct; `animation_layout_required` covers `__simple_waapi_` entries; script animations apply after CSS animations in list order.
+- **Painter & clip traps (`W4-3`, `W4-4`):**
+  1. In `src/lib/gc_async_mut/gpu/engine2d/draw_ir_adv.spl`, restore `eng.draw_image(kx, ky, kw, kh, engine2d_draw_ir_shadow_knockout_pixels(` (git's clean merge silently drops `eng.draw_image(...)` for `val shaped = ...`).
+  2. Clip helpers and all clip callers must come from the same side to prevent picture double-free or leak.
+  3. Land `e3dbcb64c577f` (glass) and `e29187dcdb895` (clip) strictly together, remove glass's duplicate `knockout_post` free, keep glass's `helpers/plain_colour_box.spl`, and never introduce a parameter named `skip` (rejected by the Rust seed parser).
+
+---
+
+## Carbon Library Pack Touch Map & Version Gate Discipline
+
+Current baseline versions in `config/build/carbon_lib_packs.sdn` (`schema: "simple.carbon-lib-packs/v1"` at `636ff8bbbd`):
+
+| Pack | Current Semver / ABI | Root | Touched Files & Lanes | Pack DAG Blast Radius |
+|---|---|---|---|---|
+| `simple_common` | `3.53.0` (`3.53`) | `src/lib/common` | `ui/{patch_wire,snapshot_wire,web_render_api}.spl`, `ui/generated/*_theme_snapshot.spl`, `color/css.spl`, `gpu/engine2d/**`, `render_scene/**`, `js/**` (`W0-B`, `W0-E`, `W3-1`, `W4-3`..`W4-5`) | **Root of all 15 other packs** (`nogc_*`, `gc_*`, `compiler_*`). Public `iface_digest` change requires semver/ABI bump and triggers full `REBUILD_AND_RELINK`; private body-only edit keeps `iface_digest` (`RELINK_ONLY`). |
+| `simple_nogc_sync_mut` | `1.173.0` (`1.173`) | `src/lib/nogc_sync_mut` | `ui/session.spl`, UI surface/tree changelog & single-owner session modules, `js/**` (`W2-3`, `W2-4`) | Depended on by `compiler_front` -> `compiler_hir` -> `compiler_mir` -> `compiler_codegen`/`compiler_interp` -> `compiler_driver`. Bump semver/ABI on any exported signature/struct change. |
+| `simple_gc_async_mut` | `3.56.0` (`3.56`) | `src/lib/gc_async_mut` | `gpu/browser_engine/**` (`animation.spl`, `simple_web_html_layout_renderer*.spl`, `style_block_parse.spl`, `script/layout_readback.spl`, `text_painter.spl`), `gpu/engine2d/draw_ir_{adv,box_effects}.spl`, `web/browser_session*.spl`, `js/**`, `gpu/browser_js_host.spl` (`W2-1`, `W2-5`, `W3-1`..`W3-3`, `W4-1`..`W4-5`, `W5-1`) | **Leaf library pack** (no `compiler_*` dependency). Public interface edits still require `simple_gc_async_mut` semver + `abi_minor` bump, without invalidating `compiler_*` packs. |
+| *(Secondary mirrors)* | `simple_gc_sync_mut` `1.23.0`, `simple_nogc_async_mut` `1.145.0` | `src/lib/gc_sync_mut`, `src/lib/nogc_async_mut` | `gc_sync_mut/{web,js}/**`, `nogc_async_mut/js/**` if touched by `W2-1` / `W2-5` / `W3-3` | Leaf (`simple_gc_sync_mut`) or `simple_nogc_sync_mut` + `compiler_*` (`simple_nogc_async_mut`). |
+| *(Outside pack roots)* | N/A | `src/app/**`, `src/lib/js/**`, `src/os/**`, `src/runtime/**` | `src/app/ui.web/**`, `src/app/ui/**`, `src/app/wm_compare/**`, `src/os/**`, `src/runtime/**` (`W0-A`, `W0-C`, `W0-D`, `W0-F`, `W0-G`, `W0-H`, `W2-2`, `W3-4`, `W4-6`) | Zero `carbon_lib_packs.sdn` bump unless a `src/lib/<pack_root>/**` public surface also changes. |
+
+### Mandatory Pack Check & Moving-`release/1.0.0` Reseal Procedure
+
+`scripts/build/build-carbon-libs.shs --check-versions` fails closed (PR `#20593`). Every lane touching `src/lib/**` or `src/compiler/**` must:
+
+1. Run `sh scripts/build/build-carbon-libs.shs --plan --base origin/release/1.0.0` to classify each pack (`UP_TO_DATE`, `RELINK_ONLY`, or `VERSION_BUMP_REQUIRED`).
+2. **Moving-`release/1.0.0` reseal trap:** `config/build/carbon_lib_packs.sdn` conflicts on nearly every `origin/release/1.0.0` advance. On rebase/merge, **always take `origin/release/1.0.0`'s `carbon_lib_packs.sdn` table first**, increment only the lane's `VERSION_BUMP_REQUIRED` pack(s) (`+1` `abi_minor` and minor `semver`, or `+1` `abi_major` on breaking removal), delete the superseded `config/build/carbon_lib_packs.xxh3_*.csm` sidecar, and reseal:
+   ```sh
+   rm -f config/build/carbon_lib_packs.xxh3_*.csm
+   sh scripts/check/reseal-sdn-crc32.shs config/build/carbon_lib_packs.sdn
+   sh scripts/check/check-sdn-crc32-sealed.shs --range origin/release/1.0.0..HEAD
+   sh scripts/build/build-carbon-libs.shs --check-versions --base origin/release/1.0.0
+   ```
+
+---
+
+## Linux Host Resource & Concurrency Caps (`61 GiB` Usable RAM Guardrails)
+
+On the Ryzen AI MAX+ 395 (`16C / 32T`), `~64 GiB` of physical RAM is carved out to the Radeon 8060S iGPU, leaving **`61 GiB` usable Linux RAM (`~57 GiB` available idle) and `8 GiB` swap**. Uncapped parallel builds or `/dev/shm` writes will trigger kernel OOM. Every `simple`, `cargo`, `rustc`, `clang`, `lld`, and `qemu` invocation must run inside a bounded cgroup scope with `TMPDIR` on NVMe (`1.7 TB` free, never `/dev/shm`):
+
+| Workload Tier | Typical Lanes | Max Parallelism | Preflight `MemAvailable` Floor | Mandatory `systemd-run --user --scope` Cap |
+|---|---|---|---|---|
+| **Tier 1 — Light** | Docs, CSS/JS, tracking shards, single interpreted specs (`W0-*`, `W1-*`, `W2-2`, `W2-4`, `W2-6`, `W5-2`, `W5-3`) | `4–6` worktrees | `>= 16 GiB` | `-p MemoryMax=6G -p MemorySwapMax=0 timeout 1200` |
+| **Tier 2 — Medium** | `103–171` spec sweeps, tip Rust seed build, `backend_entry_web` 321-module native build (`~3.9 GB`), SimpleOS QEMU (`W2-1`, `W2-3`, `W2-5`, `W3-1`..`W3-4`) | `2–3` jobs (0 if Tier 4 active; `<= 1` alongside one Tier 3 build) | `>= 25 GiB` | `-p MemoryMax=12G -p MemorySwapMax=0 timeout 2700` |
+| **Tier 3 — Heavy Native** | `W4-2` Caret (`>22.8 GB`), `W4-3` Theme Renderer (`~25 GB`), `W4-4` Glass/Raster (`>16 GB`), `W4-5` Layout (`~20–25 GB`) | **`1` recommended** alongside `<= 2` Tier 1 lanes; **`2` absolute max** only with `0` other jobs running | `>= 36 GiB` (for 1) / `>= 52 GiB` (for 2) | `-p MemoryMax=32G -p MemorySwapMax=2G timeout 5400` (`--threads=8`) |
+| **Tier 4 — Extreme Solo** | `W4-6` full desktop host WM native build (`~48 GB` peak; Windows needed 48 GB cap / 72 GB free) or any Stage 3/4 compiler build | **Strictly `1` SOLO** (quiesce all other worktrees, MCP test daemons, and background runners) | `>= 54 GiB` | `-p MemoryMax=52G -p MemorySwapMax=4G timeout 7200` (`--threads=8`, reuse warm `W4-3`/`W4-5` object cache) |
+
+Hardware Vulkan note: unlike the old host (`llvmpipe` only), this Linux host has a live RADV Vulkan device (Radeon 8060S), so `W4-3` and `W4-6` must record **both** `llvmpipe` determinism and real RADV hardware Vulkan execution receipts (plus CPU-only mode for Step 5).
+
+---
+
+## Mandatory Acceptance, Closure & Landing Gates
+
+### 1. Pre-Push Blocking Gate Suite (All 18 `push_blocking=true` Gates in `config/check/must_check_gates.sdn`)
+Every PR across Waves 1–5 must pass `sh scripts/check/check-push-must-pass.shs` covering all 18 blocking push gates:
+1. `push-stage2-parent-runtime-inheritance` (`check-stage2-parent-runtime-inheritance.shs`)
+2. `push-stage2-parent-runtime-launcher` (`check-stage2-parent-runtime-launcher.shs`)
+3. `push-conflict-tree` (`check-no-conflict-tree-push.shs {range}`)
+4. `push-tree-size` (`check-tree-size-push.shs --push-tip {range}`)
+5. `push-conflict-markers` (`check-no-conflict-markers-push.shs {range}`)
+6. `push-sdn-seal-presence` (`check-sdn-crc32-sealed.shs --no-selftest --presence`)
+7. `push-sdn-row-shape` (`check-sdn-row-shape.shs --range`)
+8. `push-no-monomorphization` (`check-no-monomorphization.shs --rev`)
+9. `push-lib-common-no-os-import` (`check-lib-common-no-os-import.shs --rev`)
+10. `push-runtime-api-regression` (`check-runtime-api-regression-push.shs --scan-only {range}`)
+11. `push-private-import-baseline` (`check-private-import-baseline.shs`)
+12. `push-bug-close-evidence` (`check-bug-close-evidence.shs {range}`)
+13. `push-text-encoding` (`check-text-encoding-push.shs {range}`)
+14. `push-primitive-api-added` (`check-primitive-api-added.shs --changed {range}`)
+15. `push-nil-outside-unsafe-added` (`check-nil-outside-unsafe-added.shs --changed {range}`)
+16. `push-continuity-proven-setters` (`check-continuity-proven-setters.shs --changed {range}`)
+17. `push-text-len-unit-mix` (`check-text-len-unit-mix.shs --changed {range}`)
+18. `push-frozen-migrated-sources` (`check-frozen-migrated-sources.shs --range {range}`)
+
+Plus local UI/stdlib ratchets before opening a PR:
+- `sh scripts/build/build-carbon-libs.shs --check-versions --base origin/release/1.0.0`
+- `sh scripts/check/check-render-single-owner.shs` (enforces no duplicate CSS color parser or `source-over` blend outside `common/color/css.spl` and `common/gpu/engine2d/scalar_oracle.spl`)
+- `sh scripts/check/check-nil-option-reader-mix.shs --rev HEAD --base origin/release/1.0.0`
+- `sh scripts/check/check-package-sibling-import-ratchet.shs --rev HEAD --base origin/release/1.0.0`
+- `sh scripts/audit/direct-env-runtime-guard.shs --working` and `sh scripts/audit/compiler-sync-io-audit.shs --check`
+- `test "$(find doc/06_spec -name '*_spec.spl' | wc -l)" -eq 0`
+
+### 2. Tracking v2 §9 Bug Closure & Single-Writer `todo_db.sdn` Gates
+- **Bug closure:** Move a bug to `closed` only after real source fixes and passing execution receipts: `bug_classification` (`confidence=reviewed`, `root_owner_ref`, `review_ref`), `bug_acceptance`, `bug_acceptance_receipts` (`result=pass`, `executed_count > 0`, `source_sha`, `artifact_digest`, accurate `environment_id`), `bug_disposition=fixed`, and `close_evidence reproducer=<p1>_spec.spl prevention=<p2>_spec.spl` in `bug_investigation_logs` naming `2` distinct existing repo-relative `_spec.spl` files.
+- **Verification commands:**
+  ```sh
+  sh scripts/check/bug-db-shard.shs check
+  sh scripts/check/check-bug-status-consistency.shs
+  sh scripts/check/check-bug-records-not-truncated.shs origin/release/1.0.0 HEAD
+  sh scripts/check/check-bug-close-evidence.shs origin/release/1.0.0..HEAD
+  sh scripts/check/check-sdn-crc32-sealed.shs --range origin/release/1.0.0..HEAD
+  sh scripts/check/check-tracking-doc-registration.shs
+  ```
+- **Single-writer TODO rule:** Parallel lanes emit `todo_receipts_<lane>.json` only; `doc/08_tracking/todo/todo_db.sdn` is edited and resealed exclusively in dedicated single-writer tracking commits (`W1` registration / `W5-3` closure), verified with `check-todo-db-ids.shs`, `check-tracking-db-unique-ids.shs`, `check-open-bug-todos.shs`, and `check-todo-seal-sidecar-count.shs --rev HEAD` (strictly `1` `.xxh3_*.csm` sidecar).
+
+### 3. Test Evidence & Independent Exact-SHA Review Protocol
+- Compare base and head using the **same** tip seed binary; for compiled native spec binaries, parse `Results:` summary lines rather than exit code `0` alone.
+- Run an independent Fable/Carbon diff review on the **exact** PR head SHA (`gh pr diff <n>`): zero `P0`/`P1` findings, no regressions, no weakened auth/origin/rate-limit/gate checks, and `wm.js` restricted to raw event forwarding and animation.
+- No draft PRs, no force-push, no `--no-verify`, and never merge red checks. Land on the owning repo tip with `--match-head-commit <sha>`, then delete the remote branch and disposable worktree.
