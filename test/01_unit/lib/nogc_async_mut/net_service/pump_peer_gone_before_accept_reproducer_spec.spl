@@ -1,0 +1,95 @@
+# Reproducer for net_service_peer_gone_before_accept_is_not_reported_2026-12-25:
+# When a peer resets before accept(), getpeername() returns ENOTCONN (no peer
+# address). ServicePump._adopt must not silently close the descriptor without an
+# audit entry or without notifying a parent session.
+# @req: REQ-NET-SERVICE-BASE-001 — shared service pump and policy layer.
+
+use std.spec.*
+use std.common.contracts.execution.simpleos_server_v1.{server_lifecycle_v1_new, server_lifecycle_default_quota}
+use std.io_runtime.{file_delete, list_dir}
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use std.nogc_async_mut.io.tcp_backend.{tcp_backend_bind}
+use std.nogc_async_mut.net_service.audit.{svc_audit_open}
+use std.nogc_async_mut.net_service.limits.{svc_limits_default}
+use std.nogc_async_mut.net_service.pump.{ServicePump}
+use std.nogc_async_mut.net_service.pump_types.{SvcChildEvent, SvcChildPhase, SvcSession}
+use std.nogc_sync_mut.time_prim.{time_now_unix_micros}
+
+var _child_events: [text] = []
+
+fn _phase_name(phase: SvcChildPhase) -> text:
+    match phase:
+        case SvcChildPhase.Listening: "listening"
+        case SvcChildPhase.Opened: "opened"
+        case SvcChildPhase.Closed: "closed"
+        case SvcChildPhase.Failed: "failed"
+        case SvcChildPhase.Refused: "refused"
+
+fn _make_session(slot: i64) -> SvcSession:
+    SvcSession(
+        on_open: \peer, now: [],
+        on_bytes: \data, now: [],
+        on_sent: \bytes, queued, now: [],
+        on_deadline: \why, now: [],
+        on_child: \event, now:
+            _child_events.push("{_phase_name(event.phase)}|{event.listener_id}|{event.kind}|{event.peer_addr}|{event.error}")
+            [],
+        on_password: \job, answer, now: [],
+        on_close: \reason, now: (),
+        pending_frame_bytes: \: 0
+    )
+
+fn _open_pump(audit_path: text) -> ServicePump:
+    expect(svc_audit_open(audit_path, false).is_ok()).to_equal(true)
+    var pump = ServicePump.new("repro-accept", svc_limits_default(),
+        server_lifecycle_v1_new("repro-accept", server_lifecycle_default_quota()), _make_session)
+    expect(pump.listen("127.0.0.1:0", 0).is_ok()).to_equal(true)
+    pump
+
+fn _fd_count() -> i64:
+    list_dir("/proc/self/fd").len()
+
+describe "reproducer: peer gone before accept is reported and audited":
+    it "audits peer_gone_before_accept and closes the fd on a service listener":
+        _child_events.clear()
+        val audit_path = "/tmp/net_svc_peer_gone_repro1_{time_now_unix_micros()}.log"
+        var pump = _open_pump(audit_path)
+        val fds_before = _fd_count()
+        # A bound, unconnected socket has no peer address (getpeername -> ENOTCONN),
+        # matching a descriptor accepted after the peer already sent RST.
+        val dead_fd = tcp_backend_bind("127.0.0.1:0")
+        expect(dead_fd >= 0).to_equal(true)
+        val now = pump.now_ms()
+        pump._adopt(dead_fd, 1, 0, 0, now)
+        pump._perform(now)
+
+        expect(pump.core.active).to_equal(0)
+        expect(_fd_count()).to_equal(fds_before)
+        val audit_text = file_read(audit_path)
+        expect(audit_text).to_contain("action=accept")
+        expect(audit_text).to_contain("outcome=denied")
+        expect(audit_text).to_contain("reason=peer_gone_before_accept")
+        pump.driver.close()
+        file_delete(audit_path)
+
+    it "audits and notifies the parent session when a child listener sees a peer gone before accept":
+        _child_events.clear()
+        val audit_path = "/tmp/net_svc_peer_gone_repro2_{time_now_unix_micros()}.log"
+        var pump = _open_pump(audit_path)
+        val now = pump.now_ms()
+        val parent_id = pump.core.accepted(1, 0, 0, "127.0.0.1:41000", "127.0.0.1:21", now)
+        expect(parent_id > 0).to_equal(true)
+        val fds_before = _fd_count()
+        val dead_fd = tcp_backend_bind("127.0.0.1:0")
+        expect(dead_fd >= 0).to_equal(true)
+        pump._adopt(dead_fd, 7, parent_id, 42, now)
+        pump._perform(now)
+
+        expect(_fd_count()).to_equal(fds_before)
+        expect(_child_events.len()).to_equal(1)
+        expect(_child_events[0]).to_equal("refused|7|42||peer_gone_before_accept")
+        val audit_text = file_read(audit_path)
+        expect(audit_text).to_contain("action=accept")
+        expect(audit_text).to_contain("reason=peer_gone_before_accept")
+        pump.driver.close()
+        file_delete(audit_path)

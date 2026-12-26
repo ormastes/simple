@@ -131,12 +131,13 @@ Precedence: `@source_mode(...)` in the file header, then `--source-mode`, then
 examples are compiled mode. None of this is enforced in default builds yet
 (the arm rule lands with plan stage S1); see the design doc §3.2, §6 and §12.
 
-**One definition per signature.** Two top-level functions of one module with
-the same name and the same parameter types are a mistake: the interpreter would
-call one of them, a native build the other. The self-hosted compiler warns and
-names both places (`file:line`); with `SIMPLE_DUPLICATE_FUNCTION_CHECK=error` it
-refuses the module. `@when` / `@cfg` variants, a forward declaration and an
-`extern fn` beside a definition are fine.
+**One function per name.** A module has one top-level function per name,
+whatever the parameters: there are no overloads. Use a default parameter, a
+second name or a generic instead. The self-hosted compiler warns about a second
+one and names both places (`file:line`), because a native build would run one
+of them for every call; with `SIMPLE_DUPLICATE_FUNCTION_CHECK=error` it refuses
+the module. The seed still picks one by the argument types. `@when` / `@cfg`
+variants, a forward declaration and an `extern fn` beside a definition are fine.
 
 ---
 
@@ -997,6 +998,24 @@ is never equal to either literal. See the next section. The other side must
 be a bool: `x.? == 3`, `x.? == name` (`name: text`) and
 `expect(x.?).to_equal(3)` are E1003 too, because `.?` on a `T?` passes the
 Optional through.
+
+**A match arm is different.** An operator compares two values of one type; a
+pattern asks "is it present and this". So a literal, a range or a variant of `T`
+is a valid arm on a `T?`: it takes the present, equal value and never nil.
+`case nil` and `case None` take the empty value and `_` the rest. When `T` has
+its own `None` variant, a bare `case None` takes the empty value and also a
+present `Own.None`; `case Own.None` takes only the variant; `case Some(x)` never
+takes a present `Own.None`.
+`match xs.last().?`, `xs.first().?` and `d.get(k).?` take the type of the list or
+the dictionary. Over a list of `T?` the subject stays `T?`, as in
+`val v = xs.last().?`: an absent element and an empty list are the same there.
+
+```text
+match color:                  # color: Color?
+    case Red: "red"
+    case nil: "no color"
+    case _: "another color"
+```
 
 ### Existence Check (`.?`) — Returns `T?`
 

@@ -1,0 +1,91 @@
+# @cover src/compiler/20.hir/hir_lowering/_Items/module_import_registration.spl
+# @cover src/compiler/20.hir/hir_lowering/_Items/module_import_resolution.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Explicit import of a missing name never silently falls back to a glob
+
+Reproducer for `explicit_import_of_missing_name_falls_back_to_glob_2026-12-24`:
+`use lib.a.*` beside `use lib.bare.{pick}` (where `lib.bare` has no `pick`)
+used to emit only a warning and bind `pick` to `lib.a.pick`, in both orders.
+Decision 31 makes this an error and leaves the missing explicit name unbound
+from the glob.
+"""
+
+use std.spec.{describe, it, expect, step}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{ModuleSurfaceBuilder}
+use compiler.hir.hir_types.{HirSymbol}
+
+val LIB_A = """
+pub struct Box:
+    a: i64
+
+pub enum Kind:
+    A1
+
+pub fn pick() -> i64:
+    1
+
+pub val LIMIT: i64 = 1
+"""
+
+val LIB_BARE = """
+pub fn other() -> i64:
+    9
+"""
+
+fn lower_import_case(main_src: text) -> (text, [text], [text]):
+    val log = Logger(level: 0)
+    val texts = [LIB_A, LIB_BARE, main_src]
+    val mods = ["lib.a", "lib.bare", "app.main"]
+    var builder = ModuleSurfaceBuilder.new()
+    var i = 0
+    while i < texts.len():
+        val path = "src/" + mods[i].replace(".", "/") + ".spl"
+        val source = SourceFile(path: path, content: texts[i], module_name: mods[i])
+        val parsed = parse_full_frontend(texts[i], path, mods[i], log)
+        expect(builder.add_parsed_canonical(parsed, source, i, path).is_ok()).to_equal(true)
+        i = i + 1
+    var lowering = hirlowering_for_module("app.main", builder.finish().unwrap())
+    val _ = lowering.lower_module(parse_full_frontend(main_src, "src/app/main.spl", "app.main", log))
+    var owners = ""
+    for name in ["Box", "Kind", "pick", "LIMIT"]:
+        val id = lowering.import_binding_or_invalid(name)
+        if id.is_valid():
+            val sym: HirSymbol = lowering.symbols.symbols[id.id]
+            owners = owners + (sym.defining_module ?? "?") + " "
+        else:
+            owners = owners + "unbound "
+    var errs: [text] = []
+    for e in lowering.errors:
+        errs.push(e.message)
+    var warns: [text] = []
+    for w in lowering.warnings:
+        warns.push(w.message)
+    (owners, errs, warns)
+
+describe "Explicit missing import beside a glob (reproducer)":
+    it "refuses glob fallback for a missing function in both import orders":
+        step("Check glob-before-explicit and explicit-before-glob with missing pick")
+        val body = "\nfn probe() -> i64:\n    pick()\n"
+        for src in ["use lib.a.*\nuse lib.bare.\{pick\}\n" + body, "use lib.bare.\{pick\}\nuse lib.a.*\n" + body]:
+            val (owners, errs, _) = lower_import_case(src)
+            expect(owners).to_equal("lib.a lib.a unbound lib.a ")
+            val joined = errs.join("\n")
+            expect(joined).to_contain("[E-HIR-IMPORT-NAME-004] `lib.bare.pick` does not exist; explicit import of `pick` cannot fall back to glob `lib.a`")
+            expect(joined).to_contain("unresolved name: pick")
+
+    it "refuses glob fallback for missing type, enum, and constant in both import orders":
+        step("Check missing Box, Kind, and LIMIT beside lib.a.* in both orders")
+        val body = "\nfn probe(b: Box, k: Kind) -> i64:\n    LIMIT\n"
+        for src in ["use lib.a.*\nuse lib.bare.\{Box, Kind, LIMIT\}\n" + body, "use lib.bare.\{Box, Kind, LIMIT\}\nuse lib.a.*\n" + body]:
+            val (owners, errs, _) = lower_import_case(src)
+            expect(owners).to_equal("unbound unbound lib.a unbound ")
+            val joined = errs.join("\n")
+            expect(joined).to_contain("[E-HIR-IMPORT-NAME-004] `lib.bare.Box` does not exist; explicit import of `Box` cannot fall back to glob `lib.a`")
+            expect(joined).to_contain("[E-HIR-IMPORT-NAME-004] `lib.bare.Kind` does not exist; explicit import of `Kind` cannot fall back to glob `lib.a`")
+            expect(joined).to_contain("[E-HIR-IMPORT-NAME-004] `lib.bare.LIMIT` does not exist; explicit import of `LIMIT` cannot fall back to glob `lib.a`")

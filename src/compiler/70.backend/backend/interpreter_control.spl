@@ -22,7 +22,7 @@ use compiler.backend.backend_types.*
 use compiler.backend.env.{EvalContext, ResolvedBinding}
 use compiler.backend.interpreter.{InterpreterBackendImpl, hir_block_needs_scope, interp_enum_discriminant_raw, interp_hir_expr_block_discriminant, interp_hir_expr_unsigned, interp_hir_expr_unsigned_ctx, interp_int_to_f64, interp_trace_enabled, interp_u64_to_text, resolve_sym_name}
 use compiler.backend.interpreter_binop.{interp_mixed_order, interp_repeat_text, interp_u64_order}
-use compiler.backend.interpreter_optional.{interp_is_accessor_call, interp_is_option, interp_open_accessor, interp_open_number, interp_open_operand, interp_open_scalar, interp_read_accessor, interp_read_option, interp_absent, interp_hir_type_name}
+use compiler.backend.interpreter_optional.{interp_is_accessor_call, interp_is_option, interp_open_accessor, interp_open_number, interp_open_operand, interp_open_scalar, interp_read_accessor, interp_read_option, interp_absent, interp_hir_type_name, enum_pattern_takes_present_v1}
 use compiler.hir.presence_tested_symbols_v1.{hir_option_method_name_v1}
 use compiler.backend.interpreter_places.{interp_string_segments, interp_receiver_is_temporary, interp_changed_base, interp_opened_base, interp_with_base, interp_receiver_write_back_enter, interp_receiver_write_back_exit, interp_hir_expr_with_kind, interp_end_element_base, interp_is_last_call}
 use compiler.backend.interpreter_place_args.{interp_pure_or_lit_arg}
@@ -1420,6 +1420,7 @@ impl InterpreterBackendImpl:
         match pattern.kind:
             case HirPatternKind.Wildcard: Ok(true)
             case HirPatternKind.Literal(lit):
+                if lit.kind == HirExprKind.NilLit: return Ok(interp_absent(value))
                 val lv = self.eval_expr(lit, ctx)?
                 Ok(self.values_equal(value, lv))
             case HirPatternKind.Binding(symbol, _):
@@ -1445,13 +1446,16 @@ impl InterpreterBackendImpl:
     fn eval_match(scrutinee: HirExpr, arms: [HirMatchArm], ctx: EvalContext, span: Span, discard: bool) -> Result<Value, BackendError>:
         """`discard`: the match's value is discarded (a statement-level match),
         so each arm body runs with discard_tail (eval_discarded_expr)."""
-        val sv = self.eval_expr(scrutinee, ctx)?
+        # A written `x.?` as the subject is the value or nil, as in `val v = x.?`.
+        val sv = match scrutinee.kind:
+            case HirExprKind.ExistsCheck(_): self.eval_let_init(-1, scrutinee.type_, scrutinee, false, ctx)?
+            case _: self.eval_expr(scrutinee, ctx)?
         val sv_not_absent = not interp_absent(sv)
         for arm in arms:
             val arm_t: HirMatchArm = arm
             val enum_mismatch = match arm_t.pattern.kind:
                 case HirPatternKind.Enum(pat_type, variant, _payload):
-                    if self.enum_pattern_head_matches(variant, sv):
+                    if enum_pattern_takes_present_v1(pat_type, variant) or self.enum_pattern_head_matches(variant, sv):
                         false
                     elif variant == "Some":
                         val pat_name = interp_hir_type_name(pat_type, ctx)
@@ -2413,6 +2417,17 @@ impl InterpreterBackendImpl:
             if method_name == "is_none": return Ok(backend_value_bool_v1(absent))
             if absent: return Err(BackendError.runtime_error("unwrap of None", Some(span)))
             return Ok(recv)
+        if a.len() == 1 and (method_name == "expect" or method_name == "unwrap_or") and interp_receiver_statically_optional(receiver, ctx):
+            match recv:
+                case Value.Nil:
+                    if method_name == "unwrap_or":
+                        return Ok(a[0])
+                    val expect_msg = match a[0]:
+                        case Value.String(ms): ms
+                        case _: "expect of None"
+                    return Err(BackendError.runtime_error(expect_msg, Some(span)))
+                case _:
+                    return Ok(recv)
         # A user type's method the frontend left Unresolved (e.g. an imported
         # type's instance method): call `Type::method` with the receiver first.
         var with_self: [Value] = [recv]
