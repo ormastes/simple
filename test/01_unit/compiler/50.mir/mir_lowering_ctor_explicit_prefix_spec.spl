@@ -1,0 +1,154 @@
+"""
+Regression spec: `mir_lowering_for_target` must explicitly initialize every
+`MirLowering` field up through `target_context` in exact declaration order
+with zero omissions.
+
+Pre-2026-12-24 bootstrap producers (such as `rc85`, built before the fix for
+`ctor_omitted_field_takes_other_argument_class_2026-12-24`) pair struct
+constructor arguments positionally in `prescan_expr_for_struct_types`. Any
+omitted or reordered field before a nested-struct field
+(`current_gpu_lowering_caps`, `symbol_write_ledger`, `target_context`) shifts
+`struct_field_type_name["MirLowering"]` onto a scalar field (such as
+`canonical_type_symbols_epoch: i64`), causing non-`me` `fn` methods on
+`MirLowering` to SIGSEGV inside `copy_struct_value_recursive`.
+"""
+use std.spec.{describe, it, expect}
+
+extern fn rt_file_read_text(path: text) -> text?
+
+val TYPES_PATH = "src/compiler/50.mir/mir_lowering_types.spl"
+val MODULE_LOWERING_PATH = "src/compiler/50.mir/_MirLowering/module_lowering.spl"
+
+fn _read_file(path: text) -> text:
+    rt_file_read_text(path) ?? ""
+
+fn _is_ident_char(ch: text) -> bool:
+    ch == "_" or (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or (ch >= "0" and ch <= "9")
+
+fn _extract_field_name(trimmed: text) -> text:
+    val colon = trimmed.index_of(":") ?? -1
+    if colon <= 0:
+        return ""
+    val candidate = trimmed.substring(0, colon)
+    var i = 0
+    while i < candidate.len():
+        val ch = candidate.substring(i, i + 1)
+        if not _is_ident_char(ch):
+            return ""
+        i = i + 1
+    candidate
+
+fn parse_struct_fields_through(src: text, struct_header: text, stop_field: text) -> [text]:
+    var fields: [text] = []
+    var in_struct = false
+    for line in src.split("\n"):
+        if not in_struct:
+            if line.starts_with(struct_header):
+                in_struct = true
+            continue
+        val trimmed = line.trim()
+        if trimmed == "" or trimmed.starts_with("#") or trimmed.starts_with("\"\"\""):
+            continue
+        if not line.starts_with("    "):
+            break
+        if line.starts_with("        "):
+            continue
+        val name = _extract_field_name(trimmed)
+        if name != "":
+            fields.push(name)
+            if name == stop_field:
+                break
+    fields
+
+fn parse_ctor_fields(src: text, fn_header: text, ctor_open: text) -> [text]:
+    var fields: [text] = []
+    var in_fn = false
+    var in_ctor = false
+    for line in src.split("\n"):
+        if not in_fn:
+            if line.starts_with(fn_header):
+                in_fn = true
+            continue
+        val trimmed = line.trim()
+        if not in_ctor:
+            if trimmed == ctor_open:
+                in_ctor = true
+            continue
+        if trimmed == ")":
+            break
+        if trimmed == "" or trimmed.starts_with("#"):
+            continue
+        val name = _extract_field_name(trimmed)
+        if name != "":
+            fields.push(name)
+    fields
+
+fn first_prefix_mismatch(expected: [text], actual: [text]) -> text:
+    if actual.len() < expected.len():
+        return "actual_len={actual.len()} < expected_len={expected.len()}"
+    var i = 0
+    while i < expected.len():
+        if actual[i] != expected[i]:
+            return "index={i} expected={expected[i]} actual={actual[i]}"
+        i = i + 1
+    ""
+
+fn index_of_name(names: [text], target: text) -> i64:
+    var i = 0
+    while i < names.len():
+        if names[i] == target:
+            return i
+        i = i + 1
+    -1
+
+describe "mir_lowering_for_target explicit MirLowering field prefix":
+
+    it "supplies every MirLowering field up through target_context in exact declaration order":
+        val types_src = _read_file(TYPES_PATH)
+        val lowering_src = _read_file(MODULE_LOWERING_PATH)
+        expect(types_src.len() > 0).to_equal(true)
+        expect(lowering_src.len() > 0).to_equal(true)
+
+        val decl_prefix = parse_struct_fields_through(types_src, "struct MirLowering:", "target_context")
+        val ctor_fields = parse_ctor_fields(lowering_src, "pub fn mir_lowering_for_target(", "MirLowering(")
+
+        expect(decl_prefix.len() > 100).to_equal(true)
+        expect(decl_prefix[decl_prefix.len() - 1]).to_equal("target_context")
+        expect(first_prefix_mismatch(decl_prefix, ctor_fields)).to_equal("")
+
+    it "keeps nested-struct fields and previously omitted defaults at their exact declared indices":
+        val types_src = _read_file(TYPES_PATH)
+        val lowering_src = _read_file(MODULE_LOWERING_PATH)
+        val decl_prefix = parse_struct_fields_through(types_src, "struct MirLowering:", "target_context")
+        val ctor_fields = parse_ctor_fields(lowering_src, "pub fn mir_lowering_for_target(", "MirLowering(")
+
+        val critical_fields = [
+            "struct_type_param_names",
+            "struct_field_over_type_param",
+            "trait_impl_provider_index_builds",
+            "trait_impl_provider_relocations",
+            "native_trait_concrete_option_locals",
+            "current_gpu_lowering_caps",
+            "current_rti_consumer_params",
+            "canonical_type_symbol_names",
+            "canonical_type_reverse_scan_rows",
+            "canonical_type_symbols_epoch",
+            "canonical_type_symbols_promoted_epoch",
+            "symbol_write_ledger",
+            "target_context"
+        ]
+        for field_name in critical_fields:
+            val decl_idx = index_of_name(decl_prefix, field_name)
+            val ctor_idx = index_of_name(ctor_fields, field_name)
+            expect(decl_idx >= 0).to_equal(true)
+            expect(ctor_idx).to_equal(decl_idx)
+
+    it "detects an omitted or swapped prefix field in synthetic source":
+        val synth_decl = "struct MirLowering:\n    a: i64\n    b: i64 = 0\n    target_context: MirTargetContext\n"
+        val synth_omitted = "pub fn mir_lowering_for_target():\n    MirLowering(\n        a: 1,\n        target_context: tc\n    )\n"
+        val synth_swapped = "pub fn mir_lowering_for_target():\n    MirLowering(\n        b: 0,\n        a: 1,\n        target_context: tc\n    )\n"
+        val expected = parse_struct_fields_through(synth_decl, "struct MirLowering:", "target_context")
+        val omitted_actual = parse_ctor_fields(synth_omitted, "pub fn mir_lowering_for_target(", "MirLowering(")
+        val swapped_actual = parse_ctor_fields(synth_swapped, "pub fn mir_lowering_for_target(", "MirLowering(")
+        expect(first_prefix_mismatch(expected, omitted_actual)).to_contain("actual_len=2 < expected_len=3")
+        expect(first_prefix_mismatch(expected, swapped_actual)).to_equal("index=0 expected=a actual=b")
