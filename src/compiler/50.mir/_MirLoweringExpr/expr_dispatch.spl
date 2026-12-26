@@ -2017,6 +2017,12 @@ impl MirLowering:
                                         if enum_payload_types_alias_compatible(left_inner, right_inner, self.symbols):
                                             return Some(HirType(kind: HirTypeKind.Optional(left_inner), span: expr.span))
                                     case _: ()
+                            if hir_is_some_call_v1(inner_right):
+                                match inner_right.kind:
+                                    case HirExprKind.Call(_, some_args, _):
+                                        if some_args.len() == 1 and self.null_coalesce_some_container_matches_v1(left_inner, some_args[0].value):
+                                            return Some(HirType(kind: HirTypeKind.Optional(left_inner), span: expr.span))
+                                    case _: ()
                         case _: ()
             case _: ()
         None
@@ -2117,6 +2123,8 @@ impl MirLowering:
                 match expr.kind:
                     case HirExprKind.CharLit(_): return true
                     case _: ()
+            case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _):
+                return self.null_coalesce_some_container_matches_v1(expected, expr)
             case HirTypeKind.Optional(inner):
                 if expr.kind == HirExprKind.NilLit or self.enum_payload_is_builtin_none(expr):
                     return true
@@ -5149,6 +5157,13 @@ impl MirLowering:
         self.builder = b_dget
         if val get_local = get_res:
             if raw_probe and dict_value_hir_type != None:
+                if val probe_value_hir_type = dict_value_hir_type:
+                    val probe_value_type: HirType = probe_value_hir_type
+                    # Declared-optional dict elements (`Dict<K, V?>`) are already
+                    # Option values: normalize directly through optional_slot_value_v1
+                    # instead of wrapping them in Optional(Optional(V)).
+                    if self.is_optional_type_v1(probe_value_type):
+                        return self.optional_slot_value_v1(get_local, probe_value_type)
                 # `d[k] ?? x`: hand the consumer the UNDECODED word. Its
                 # present branch is the single decode (decode_runtime_value
                 # on a runtime-value local), and its rt_is_some test sees the
@@ -9418,7 +9433,10 @@ impl MirLowering:
         val base: HirExpr = _sffi_hir_expr_payload_req(payload, 0)
         if base == None:
             return false
-        if val base_type = self.enum_match_expr_type(base):
+        var base_type_opt = self.enum_match_expr_type(base)
+        if base_type_opt == None:
+            base_type_opt = self.method_call_receiver_declared_type_v1(base)
+        if val base_type = base_type_opt:
             return match base_type.kind:
                 case HirTypeKind.Dict(_, _): true
                 case _: false

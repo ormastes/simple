@@ -18,23 +18,37 @@ use compiler.mir._MirLowering.module_lowering.*
 use test.helpers.native_program_run.{native_program_output}
 
 val ADV_SRC = """
+class BoxMap:
+    m: Dict<text, i64>
+    fn has_missing() -> bool:
+        self.m["missing"] == nil
+
 fn main() -> i64:
     val d: Dict<text, i64> = {"a": 1}
     val eq_n = d["missing"] == nil
     val ex = d["missing"].?
-    if eq_n and ex == nil:
+    val bm = BoxMap(m: {"a": 1})
+    if eq_n and ex == nil and bm.has_missing():
         return 0
     1
 """
 
 val VALUE_EQ_SRC = """
+class BoxMap:
+    m: Dict<text, i64>
+    fn missing_is_nil() -> bool:
+        self.m["missing"] == nil
+    fn present_is_nil() -> bool:
+        self.m["a"] == nil
+
 fn main():
     val d: Dict<text, i64> = {"a": 1, "z": 0}
-    print "{d["a"] == 1} {d["z"] == 0} {d["m"] == 0} {d["m"] ?? 42}"
+    val bm = BoxMap(m: {"a": 1})
+    print "{d["a"] == 1} {d["z"] == 0} {d["m"] == 0} {d["m"] ?? 42} {bm.missing_is_nil()} {bm.present_is_nil()}"
 """
 
 describe "direct dict index presence warning and value-eq preservation (prevention)":
-    it "emits W-DICT-INDEX-PRESENCE advisory for direct d[k] == nil and d[k].?":
+    it "emits W-DICT-INDEX-PRESENCE advisory for direct d[k] == nil, d[k].?, and self.m[k] == nil":
         val ast = parse_full_frontend(ADV_SRC, "dict_idx_adv.spl", "dict_idx_adv", Logger(level: 0))
         var hir_lowering = HirLowering.with_filename("dict_idx_adv.spl")
         val hir = hir_lowering.lower_module(ast)
@@ -44,10 +58,10 @@ describe "direct dict index presence warning and value-eq preservation (preventi
         for adv in mir_lowering.mir_advisories:
             if adv.message.contains("W-DICT-INDEX-PRESENCE"):
                 count = count + 1
-        expect(count >= 2).to_equal(true)
+        expect(count >= 3).to_equal(true)
 
     if host_os() != "linux":
         skip("keeps plain dict index value comparisons and ?? working", "the link line uses Linux linker flags")
     else:
         it "keeps plain dict index value comparisons and ?? working":
-            expect(native_program_output(VALUE_EQ_SRC, "dict_index_presence_value_eq")).to_equal("true true true 42\n")
+            expect(native_program_output(VALUE_EQ_SRC, "dict_index_presence_value_eq")).to_equal("true true true 42 true false\n")
