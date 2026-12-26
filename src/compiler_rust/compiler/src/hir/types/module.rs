@@ -174,6 +174,7 @@ pub enum HirGlobalFieldInit {
 /// crash 2026-06-10).
 #[derive(Debug, Clone)]
 pub struct HirGlobalStructInit {
+    pub struct_name: Option<String>,
     pub fields: Vec<HirGlobalFieldInit>,
 }
 

@@ -480,14 +480,10 @@ impl<'a> MirLowerer<'a> {
                     let push_copy_let =
                         self.block_array_release && self.array_move_sites.push_copy_lets.contains(local_index);
                     let is_array_ty = |ty: TypeId| self.type_registry.is_some_and(|tr| tr.get_array_element(ty).is_some());
-                    let is_pushed_place =
-                        push_copy_let && super::array_move::pushed_array_place(val, &is_array_ty).is_some();
+                    let is_pushed_place = push_copy_let
+                        && (super::array_move::pushed_array_place(val, &is_array_ty).is_some()
+                            || super::array_move::pushed_chain_head(val, &is_array_ty).is_some());
                     let stmt_temp_base = self.stmt_temp_regs.len();
-                    let push_chain_head = push_copy_let
-                        .then(|| super::array_move::pushed_chain_head(val, &is_array_ty))
-                        .flatten()
-                        .map(|head| head as *const HirExpr as usize);
-                    self.push_chain_copy_head = push_chain_head;
                     let raw_vreg = if is_u8_array_declared {
                         match &val.kind {
                             HirExprKind::ArrayRepeat { value, count } => {
@@ -505,9 +501,6 @@ impl<'a> MirLowerer<'a> {
                     } else {
                         self.lower_expr_for_slot(effective_declared_ty, val)?
                     };
-                    // The chain's private copy was made iff `lower_push_receiver`
-                    // took the head.
-                    let push_chain_copied = push_chain_head.is_some() && self.push_chain_copy_head.take().is_none();
                     // `val y: f64 = 3` — the literal is a float constant.
                     let vreg = self.float_slot_from_int_literal(effective_declared_ty, val, raw_vreg)?;
                     let local_idx = *local_index;
@@ -612,7 +605,6 @@ impl<'a> MirLowerer<'a> {
                         _ => false,
                     };
                     let fresh_array_vreg = (is_array_place_alias
-                        || push_chain_copied
                         || fresh_call_result
                         || matches!(val.kind, HirExprKind::Array(_) | HirExprKind::ArrayRepeat { .. }))
                     .then_some(vreg);
@@ -2031,18 +2023,7 @@ impl<'a> MirLowerer<'a> {
                 }
                 let stmt_temp_base = self.stmt_temp_regs.len();
                 let ret_reg = if let Some(v) = value {
-                    let is_array_ty =
-                        |ty: TypeId| self.type_registry.is_some_and(|tr| tr.get_array_element(ty).is_some());
-                    let is_scalar_array =
-                        self.release_array_elem(v.ty).is_some_and(|(_, is_value)| !is_value);
-                    let saved_push_chain = self.push_chain_copy_head.take();
-                    if self.block_array_release && is_scalar_array {
-                        self.push_chain_copy_head = super::array_move::pushed_chain_head(v, &is_array_ty)
-                            .map(|head| head as *const HirExpr as usize);
-                    }
-                    let reg = self.lower_expr(v);
-                    self.push_chain_copy_head = saved_push_chain;
-                    let reg = reg?;
+                    let reg = self.lower_expr(v)?;
                     // `fn give() -> i64?: return 7` returns into a tagged-value
                     // slot; returning the raw word 7 made `7 & 7 == 7` an
                     // invalid tag, printed as `<value:0x7>` by rt_to_string and
@@ -2174,21 +2155,7 @@ impl<'a> MirLowerer<'a> {
                             };
 
                         if let Some(target) = typed_push_target {
-                            let is_array_ty =
-                                |ty: TypeId| self.type_registry.is_some_and(|tr| tr.get_array_element(ty).is_some());
-                            let is_scalar_array =
-                                self.release_array_elem(expr.ty).is_some_and(|(_, is_value)| !is_value);
-                            let saved_push_chain = self.push_chain_copy_head.take();
-                            let push_chain_head = (self.block_array_release && is_scalar_array)
-                                .then(|| super::array_move::pushed_chain_head(expr, &is_array_ty))
-                                .flatten()
-                                .map(|head| head as *const HirExpr as usize);
-                            self.push_chain_copy_head = push_chain_head;
-                            let receiver_reg = self.lower_push_receiver(receiver);
-                            let push_chain_copied =
-                                push_chain_head.is_some() && self.push_chain_copy_head.is_none();
-                            self.push_chain_copy_head = saved_push_chain;
-                            let receiver_reg = receiver_reg?;
+                            let receiver_reg = self.lower_expr(receiver)?;
                             let value_reg = self.lower_expr(&args[0])?;
                             // An `ANY` element is a TAGGED word; the typed byte
                             // push stores its low byte (JIT inflate:
@@ -2297,61 +2264,13 @@ impl<'a> MirLowerer<'a> {
                             let result = self.box_scalar_for_tagged_slot(ret_ty, expr.ty, receiver_reg)?;
                             let result = self.unbox_scalar_for_raw_slot(ret_ty, expr.ty, result)?;
                             self.release_stmt_temp_structs_from(stmt_temp_base)?;
-                            // If this was a discarded scalar push-chain copy in a
-                            // void or primitive-scalar-returning context (never an
-                            // array/`Any` tail), free the throwaway buffer now.
-                            if push_chain_copied
-                                && (ret_ty == TypeId::VOID || Self::is_pure_primitive_scalar(ret_ty))
-                                && self.release_array_elem(expr.ty).is_some_and(|(_, is_value)| !is_value)
-                            {
-                                self.with_func(|func, current_block| {
-                                    let block = func.block_mut(current_block).unwrap();
-                                    block.instructions.push(MirInst::Call {
-                                        dest: None,
-                                        target: CallTarget::from_name("rt_array_free"),
-                                        args: vec![receiver_reg],
-                                    });
-                                })?;
-                                self.last_expr_value = None;
-                            } else {
-                                self.last_expr_value = Some(result);
-                            }
+                            self.last_expr_value = Some(result);
                             return Ok(());
                         }
                     }
                 }
 
-                let is_array_ty =
-                    |ty: TypeId| self.type_registry.is_some_and(|tr| tr.get_array_element(ty).is_some());
-                let is_scalar_array =
-                    self.release_array_elem(expr.ty).is_some_and(|(_, is_value)| !is_value);
-                let saved_push_chain = self.push_chain_copy_head.take();
-                let push_chain_head = (self.block_array_release && is_scalar_array)
-                    .then(|| super::array_move::pushed_chain_head(expr, &is_array_ty))
-                    .flatten()
-                    .map(|head| head as *const HirExpr as usize);
-                self.push_chain_copy_head = push_chain_head;
-                let vreg = self.lower_expr(expr);
-                let push_chain_copied = push_chain_head.is_some() && self.push_chain_copy_head.is_none();
-                self.push_chain_copy_head = saved_push_chain;
-                let vreg = vreg?;
-                let ret_ty = self.expr_stmt_tail_ty()?;
-                if push_chain_copied
-                    && (ret_ty == TypeId::VOID || Self::is_pure_primitive_scalar(ret_ty))
-                    && is_scalar_array
-                {
-                    self.with_func(|func, current_block| {
-                        let block = func.block_mut(current_block).unwrap();
-                        block.instructions.push(MirInst::Call {
-                            dest: None,
-                            target: CallTarget::from_name("rt_array_free"),
-                            args: vec![vreg],
-                        });
-                    })?;
-                    self.release_stmt_temp_structs_from(stmt_temp_base)?;
-                    self.last_expr_value = None;
-                    return Ok(());
-                }
+                let vreg = self.lower_expr(expr)?;
                 // Returned-struct release (a): a non-tail call statement to a
                 // fresh-struct callee drops the only reference to the block.
                 // The value is gone, so nothing may read it as a block or

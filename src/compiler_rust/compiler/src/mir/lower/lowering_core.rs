@@ -441,11 +441,6 @@ pub struct MirLowerer<'a> {
     /// their argument (`array_move::fresh_text_lambda_borrowed_params`).
     pub(super) fresh_text_lambda_borrowed: HashMap<usize, Vec<bool>>,
     pub(super) fresh_text_receiver: Option<(usize, Option<(crate::mir::VReg, BlockId)>)>,
-    /// Todo 898 (a): the innermost `p.push(a)` node of the chain a
-    /// `push_copy_lets` binding is about to lower
-    /// (`array_move::pushed_chain_head`). `lower_push_receiver` takes it when
-    /// it emits the private copy, so the `Let` knows the copy was made.
-    pub(super) push_chain_copy_head: Option<usize>,
     /// Todo 611: the last `MethodCallStatic` lowered by the final static arms
     /// of `lower_method_call_expr_with_generics`: (func_name, result). A lent
     /// object receiver (`check_object_lend`) must come out exactly there.
@@ -829,7 +824,6 @@ impl<'a> MirLowerer<'a> {
             fresh_text_lambdas: HashSet::new(),
             slice_lambda_candidates: HashSet::new(),
             fresh_text_lambda_borrowed: HashMap::new(),
-            push_chain_copy_head: None,
             last_plain_method: None,
             last_method_result: None,
             struct_init_raw_fields: HashMap::new(),
@@ -970,7 +964,6 @@ impl<'a> MirLowerer<'a> {
             fresh_text_lambdas: HashSet::new(),
             slice_lambda_candidates: HashSet::new(),
             fresh_text_lambda_borrowed: HashMap::new(),
-            push_chain_copy_head: None,
             last_plain_method: None,
             last_method_result: None,
             struct_init_raw_fields: HashMap::new(),

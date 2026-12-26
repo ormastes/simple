@@ -1291,13 +1291,54 @@ impl LlvmBackend {
         let mut sorted_structs: Vec<_> = module_ir.global_init_structs.iter().collect();
         sorted_structs.sort_by_key(|(name, _)| (*name).clone());
         if !sorted_structs.is_empty() {
+            let mut first_vtable_by_struct: std::collections::HashMap<&str, &str> =
+                std::collections::HashMap::new();
+            for (_, struct_name, symbol, _, _) in &module_ir.vtable_impls {
+                first_vtable_by_struct
+                    .entry(struct_name.as_str())
+                    .or_insert(symbol.as_str());
+            }
+            let module_tests_struct_types = m.get_function("rt_struct_check_type").is_some()
+                || m.get_function("rt_struct_alloc_typed").is_some();
             let alloc = get_rt("rt_alloc", 1);
             for (global_name, init) in sorted_structs {
-                let size = (init.fields.len().max(1) * 8) as u64;
-                let struct_pi = call_i64(alloc, &[i64_type.const_int(size, false)], "init_struct")?;
+                let vtable_symbol = init
+                    .struct_name
+                    .as_deref()
+                    .and_then(|n| first_vtable_by_struct.get(n).copied());
+                let header_bytes: u64 = if vtable_symbol.is_some() { 8 } else { 0 };
+                let size = ((init.fields.len() * 8) as u64 + header_bytes).max(8);
+                let struct_pi = if let (Some(name), true) = (init.struct_name.as_deref(), module_tests_struct_types) {
+                    let alloc_typed = get_rt("rt_struct_alloc_typed", 2);
+                    let tid = i64_type.const_int(crate::codegen::shared::struct_runtime_type_id(name) as u64, false);
+                    let cs = builder
+                        .build_call(
+                            alloc_typed,
+                            &[i64_type.const_int(size, false).into(), tid.into()],
+                            "init_struct_typed",
+                        )
+                        .map_err(|e| crate::error::factory::llvm_build_failed("init_struct_typed", &e))?;
+                    match cs.try_as_basic_value().basic() {
+                        Some(v) => self.ptr_result_to_word(v, &builder)?.into_int_value(),
+                        None => i64_type.const_int(0, false),
+                    }
+                } else {
+                    call_i64(alloc, &[i64_type.const_int(size, false)], "init_struct")?
+                };
                 let struct_ptr = builder
                     .build_int_to_ptr(struct_pi, ptr_type, "struct_ptr")
                     .map_err(|e| crate::error::factory::llvm_build_failed("struct inttoptr", &e))?;
+                if let Some(symbol) = vtable_symbol {
+                    let vtable = m.get_global(symbol).unwrap_or_else(|| {
+                        let array_type = ptr_type.array_type(1);
+                        let global = m.add_global(array_type, None, symbol);
+                        global.set_linkage(inkwell::module::Linkage::External);
+                        global
+                    });
+                    builder
+                        .build_store(struct_ptr, vtable.as_pointer_value())
+                        .map_err(|e| crate::error::factory::llvm_build_failed("struct store vtable", &e))?;
+                }
                 for (idx, field) in init.fields.iter().enumerate() {
                     let field_val = match field {
                         crate::hir::HirGlobalFieldInit::Value(v) => i64_type.const_int(*v as u64, true),
@@ -1317,7 +1358,7 @@ impl LlvmBackend {
                             .build_gep(
                                 ctx.i8_type(),
                                 struct_ptr,
-                                &[ctx.i32_type().const_int((idx * 8) as u64, false)],
+                                &[ctx.i32_type().const_int(header_bytes + (idx * 8) as u64, false)],
                                 "field_slot",
                             )
                             .map_err(|e| crate::error::factory::llvm_build_failed("struct gep", &e))?
@@ -1326,7 +1367,10 @@ impl LlvmBackend {
                         .build_store(slot, field_val)
                         .map_err(|e| crate::error::factory::llvm_build_failed("struct store", &e))?;
                 }
-                store_to_global(global_name, struct_pi)?;
+                let tagged_struct = builder
+                    .build_or(struct_pi, i64_type.const_int(1, false), "struct_tagged")
+                    .map_err(|e| crate::error::factory::llvm_build_failed("or struct tag", &e))?;
+                store_to_global(global_name, tagged_struct)?;
             }
         }
 
@@ -2667,6 +2711,7 @@ mod module_init_layout_tests {
         mir.global_init_structs.insert(
             "G_STRUCT".to_string(),
             HirGlobalStructInit {
+                struct_name: None,
                 fields: vec![
                     HirGlobalFieldInit::Value(11),
                     HirGlobalFieldInit::Value(22),

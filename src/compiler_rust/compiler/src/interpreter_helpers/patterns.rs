@@ -261,6 +261,36 @@ pub(crate) const ARRAY_MUTATING_METHODS: &[&str] = &[
     "set",
 ];
 
+/// Array mutating methods whose expression value is the receiver list itself
+/// (so chaining `a.push(2).push(3)` applies the second call to `a`).
+fn array_mutator_returns_receiver(method: &str) -> bool {
+    matches!(method, "push" | "append" | "insert" | "extend" | "clear")
+}
+
+/// If `expr` is a chain of one or more receiver-returning array mutators
+/// rooted at a side-effect-free place (`a` or `r.items`), return that root
+/// place. Chains rooted at temporaries (`source(a).push(2).push(3)`) return
+/// `None` so they keep mutating the temporary copy.
+pub(crate) fn chained_array_mutator_place(expr: &Expr) -> Option<&Expr> {
+    let mut cur = expr;
+    let mut peeled = false;
+    while let Expr::MethodCall { receiver, method, .. } = cur {
+        if !array_mutator_returns_receiver(method.as_str()) {
+            break;
+        }
+        peeled = true;
+        cur = receiver.as_ref();
+    }
+    if !peeled {
+        return None;
+    }
+    let mut base = cur;
+    while let Expr::FieldAccess { receiver, .. } = base {
+        base = receiver.as_ref();
+    }
+    matches!(base, Expr::Identifier(_)).then_some(cur)
+}
+
 /// The span mutators take their own operand lists (`write_span` four,
 /// `fill_span` three) and have dedicated paths everywhere below; the generic
 /// item/idx/second plumbing must never see them.
@@ -1473,6 +1503,31 @@ fn handle_method_call_with_self_update_inner(
             // caller's actual scope rather than a throwaway clone.
             if let Some((ref obj_name, ref new_self)) = inner_update {
                 env.insert(obj_name.clone(), new_self.clone());
+            }
+
+            // Receiver-returning array mutator chain (`a.push(2).push(3)`,
+            // `r.items.push(2).push(3)`): the inner mutator already mutated the
+            // root place and returned it, so apply the outer mutator directly
+            // to that same place instead of a throwaway clone.
+            if ARRAY_MUTATING_METHODS.contains(&method.as_str())
+                && matches!(inner_result, Value::Array(_) | Value::ByteArray(_))
+            {
+                if let Some(place_base) = chained_array_mutator_place(receiver) {
+                    let rewritten = Expr::MethodCall {
+                        receiver: Box::new(place_base.clone()),
+                        method: method.clone(),
+                        args: args.clone(),
+                        generic_args: generic_args.clone(),
+                    };
+                    return handle_method_call_with_self_update(
+                        &rewritten,
+                        env,
+                        functions,
+                        classes,
+                        enums,
+                        impl_methods,
+                    );
+                }
             }
 
             // Object receiver whose class defines `method`: dispatch through

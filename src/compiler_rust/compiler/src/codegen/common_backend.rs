@@ -4274,19 +4274,43 @@ impl<M: Module> CodegenBackend<M> {
             }
         }
 
-        // Struct-literal globals: rt_alloc(n*8) + sequential field stores.
-        // Field representation matches compile_struct_init: ints/bools raw,
-        // nil tagged 3, strings rt_string_new handles, arrays rt_array_new
-        // handles; the struct value itself is the registered raw allocation pointer.
+        // Struct-literal globals: allocate with the same vtable header,
+        // optional typed allocation, and TAG_HEAP (| 1) ABI as
+        // `compile_struct_init` so `AggregateCopy` duplicates the block and
+        // trait-bearing structs keep fields shifted past the vtable word.
         let mut sorted_structs: Vec<_> = init_structs.iter().collect();
         sorted_structs.sort_by_key(|(name, _)| (*name).clone());
         for (global_name, init) in &sorted_structs {
             trace_module_init!(format!("struct:{global_name}"));
-            let alloc_ref = self.module.declare_func_in_func(alloc_id.unwrap(), builder.func);
-            let size = (init.fields.len().max(1) * 8) as i64;
+            let vtable_data_id = init
+                .struct_name
+                .as_deref()
+                .and_then(|name| self.vtable_data_ids.get(name).copied());
+            let header_bytes: i64 = if vtable_data_id.is_some() { 8 } else { 0 };
+            let size = ((init.fields.len() * 8) as i64 + header_bytes).max(8);
             let size_val = builder.ins().iconst(types::I64, size);
-            let call_inst = builder.ins().call(alloc_ref, &[size_val]);
-            let struct_ptr = builder.inst_results(call_inst)[0];
+            let struct_ptr = if let (false, Some(name), Some(&typed_alloc_id)) = (
+                self.target.is_baremetal(),
+                init.struct_name.as_deref(),
+                self.runtime_funcs.get("rt_struct_alloc_typed"),
+            ) {
+                let typed_alloc_ref = self.module.declare_func_in_func(typed_alloc_id, builder.func);
+                let type_id_val = builder
+                    .ins()
+                    .iconst(types::I64, crate::codegen::shared::struct_runtime_type_id(name));
+                let call_inst = builder.ins().call(typed_alloc_ref, &[size_val, type_id_val]);
+                builder.inst_results(call_inst)[0]
+            } else {
+                let alloc_ref = self.module.declare_func_in_func(alloc_id.unwrap(), builder.func);
+                let call_inst = builder.ins().call(alloc_ref, &[size_val]);
+                builder.inst_results(call_inst)[0]
+            };
+
+            if let Some(vtable_id) = vtable_data_id {
+                let vtable_global = self.module.declare_data_in_func(vtable_id, builder.func);
+                let vtable_ptr = builder.ins().global_value(types::I64, vtable_global);
+                builder.ins().store(MemFlags::new(), vtable_ptr, struct_ptr, 0);
+            }
 
             for (idx, field) in init.fields.iter().enumerate() {
                 let field_val = match field {
@@ -4332,13 +4356,16 @@ impl<M: Module> CodegenBackend<M> {
                 };
                 builder
                     .ins()
-                    .store(MemFlags::new(), field_val, struct_ptr, (idx * 8) as i32);
+                    .store(MemFlags::new(), field_val, struct_ptr, header_bytes as i32 + (idx * 8) as i32);
             }
+
+            let heap_tag = builder.ins().iconst(types::I64, 1);
+            let tagged_struct_ptr = builder.ins().bor(struct_ptr, heap_tag);
 
             if let Some(&gid) = self.global_ids.get(global_name.as_str()) {
                 let global_ref = self.module.declare_data_in_func(gid, builder.func);
                 let global_addr = builder.ins().global_value(types::I64, global_ref);
-                builder.ins().store(MemFlags::new(), struct_ptr, global_addr, 0);
+                builder.ins().store(MemFlags::new(), tagged_struct_ptr, global_addr, 0);
             } else {
                 let mangled = match &self.module_prefix {
                     Some(prefix) => format!("{}__{}", prefix, global_name),
@@ -4347,7 +4374,7 @@ impl<M: Module> CodegenBackend<M> {
                 if let Some(&gid) = self.global_ids.get(mangled.as_str()) {
                     let global_ref = self.module.declare_data_in_func(gid, builder.func);
                     let global_addr = builder.ins().global_value(types::I64, global_ref);
-                    builder.ins().store(MemFlags::new(), struct_ptr, global_addr, 0);
+                    builder.ins().store(MemFlags::new(), tagged_struct_ptr, global_addr, 0);
                 }
             }
         }

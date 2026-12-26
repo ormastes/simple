@@ -567,7 +567,13 @@ fn record_struct_literal_init(
         };
         inits.push(init);
     }
-    map.insert(name.to_string(), HirGlobalStructInit { fields: inits });
+    map.insert(
+        name.to_string(),
+        HirGlobalStructInit {
+            struct_name: Some(ty_name.clone()),
+            fields: inits,
+        },
+    );
 }
 
 fn record_function_init(
