@@ -1,0 +1,131 @@
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/expression_components.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Native match over optional-returning collection reads (`last`, `first`, `pop`, `get`)
+
+On `xs: [text]`, `match xs.last():` with `case "b"`, `case None`, `case _`
+previously failed with `enum match: unsupported arm pattern` because
+`declared_match_subject_type` only recognized `ExistsCheck` (`xs.last().?`) and
+not the direct builtin optional read.
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val MATCH_OPTIONAL_READ_SRC =
+    "fn check_last(xs: [text]) -> text:\n" +
+    "    match xs.last():\n" +
+    "        case \"b\": \"bee\"\n" +
+    "        case None: \"none\"\n" +
+    "        case _: \"other\"\n" +
+    "fn check_first(xs: [text]) -> text:\n" +
+    "    match xs.first():\n" +
+    "        case \"b\": \"bee\"\n" +
+    "        case None: \"none\"\n" +
+    "        case _: \"other\"\n" +
+    "fn check_pop_no_none(xs: [text]) -> text:\n" +
+    "    var ys = xs\n" +
+    "    match ys.pop():\n" +
+    "        case \"b\": \"bee\"\n" +
+    "        case _: \"other\"\n" +
+    "fn check_pop_with_none(xs: [text]) -> text:\n" +
+    "    var ys = xs\n" +
+    "    match ys.pop():\n" +
+    "        case \"b\": \"bee\"\n" +
+    "        case None: \"none\"\n" +
+    "        case _: \"other\"\n" +
+    "fn check_get(d: Dict<text, text>, k: text) -> text:\n" +
+    "    match d.get(k):\n" +
+    "        case \"b\": \"bee\"\n" +
+    "        case None: \"none\"\n" +
+    "        case _: \"other\"\n" +
+    "fn check_int_last(xs: [i64]) -> text:\n" +
+    "    match xs.last():\n" +
+    "        case 0: \"zero\"\n" +
+    "        case 3: \"three\"\n" +
+    "        case -1: \"neg\"\n" +
+    "        case None: \"none\"\n" +
+    "        case _: \"other\"\n" +
+    "fn main():\n" +
+    "    val a: [text] = [\"b\", \"a\"]\n" +
+    "    val b: [text] = [\"a\", \"b\"]\n" +
+    "    val e: [text] = []\n" +
+    "    var d: Dict<text, text> = {}\n" +
+    "    d[\"hit\"] = \"b\"\n" +
+    "    d[\"miss\"] = \"a\"\n" +
+    "    val n0: [i64] = [0]\n" +
+    "    val n3: [i64] = [3]\n" +
+    "    val nn: [i64] = [-1]\n" +
+    "    val n9: [i64] = [9]\n" +
+    "    val ne: [i64] = []\n" +
+    "    print \"\{check_last(a)} \{check_last(b)} \{check_last(e)}\"\n" +
+    "    print \"\{check_first(a)} \{check_first(b)} \{check_first(e)}\"\n" +
+    "    print \"\{check_pop_no_none(a)} \{check_pop_no_none(b)} \{check_pop_no_none(e)}\"\n" +
+    "    print \"\{check_pop_with_none(a)} \{check_pop_with_none(b)} \{check_pop_with_none(e)}\"\n" +
+    "    print \"\{check_get(d, \"hit\")} \{check_get(d, \"miss\")} \{check_get(d, \"absent\")}\"\n" +
+    "    print \"\{check_int_last(n0)} \{check_int_last(n3)} \{check_int_last(nn)} \{check_int_last(n9)} \{check_int_last(ne)}\"\n"
+
+val PROBE_LAST_SRC =
+    "fn pick() -> text:\n" +
+    "    var xs: [text] = [\"b\", \"a\"]\n" +
+    "    val r = match xs.last():\n" +
+    "        case \"b\": \"bee\"\n" +
+    "        case None: \"none\"\n" +
+    "        case _: \"other\"\n" +
+    "    var ys: [text] = [\"a\", \"b\"]\n" +
+    "    val q = match ys.pop():\n" +
+    "        case \"b\": \"bee\"\n" +
+    "        case _: \"other\"\n" +
+    "    var es: [text] = []\n" +
+    "    val e = match es.last():\n" +
+    "        case \"b\": \"bee\"\n" +
+    "        case None: \"none\"\n" +
+    "        case _: \"other\"\n" +
+    "    \"\{r} \{q} \{e}\"\n" +
+    "fn main():\n" +
+    "    print pick()\n"
+
+val PROBE_OPT_SRC =
+    "fn pick(p: text?) -> text:\n" +
+    "    match p:\n" +
+    "        case \"b\": \"bee\"\n" +
+    "        case None: \"none\"\n" +
+    "        case _: \"other\"\n" +
+    "fn main():\n" +
+    "    print \"\{pick(\"b\")} \{pick(\"a\")} \{pick(\"\")} \{pick(None)}\"\n"
+
+val PROBE_OMIT_SRC =
+    "struct S:\n" +
+    "    b: i64\n" +
+    "    v: i64?\n" +
+    "fn pick() -> text:\n" +
+    "    val t = S(b: 2)\n" +
+    "    \"\{t.v ?? 40}\"\n" +
+    "fn main():\n" +
+    "    print pick()\n"
+
+describe "native match over optional-returning builtin reads":
+    if host_os() != "linux":
+        it "skipped off linux (uses Linux link flags in native_program_run)":
+            skip("linux only")
+    else:
+        it "matches last(), first(), pop(), and get() with literal, None, and wildcard arms":
+            val expected =
+                "other bee none\n" +
+                "bee other none\n" +
+                "other bee other\n" +
+                "other bee none\n" +
+                "bee other none\n" +
+                "zero three neg other none\n"
+            expect(native_program_output(MATCH_OPTIONAL_READ_SRC, "match_opt_read_all")).to_equal(expected)
+
+        it "matches the exact probe for last() and pop()":
+            expect(native_program_output(PROBE_LAST_SRC, "match_opt_read_probe_last")).to_equal("other bee none\n")
+
+        it "keeps declared text? parameter match working":
+            expect(native_program_output(PROBE_OPT_SRC, "match_opt_read_probe_opt")).to_equal("bee other other none\n")
+
+        it "keeps omitted optional struct field working natively":
+            expect(native_program_output(PROBE_OMIT_SRC, "match_opt_read_probe_omit")).to_equal("40\n")
