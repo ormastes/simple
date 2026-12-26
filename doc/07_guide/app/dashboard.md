@@ -7,7 +7,7 @@ Dashboard). Both dispatch to `src/app/llm_dashboard/main.spl` through
 For the `llm_dashboard` web login and Peer Base Pack bootstrap flow, including
 `SIMPLE_LLM_DASHBOARD_ADMIN_USER`, `SIMPLE_LLM_DASHBOARD_ADMIN_PASSWORD`, and
 `.build/llm_dashboard/auth` session storage, see
-[llm_dashboard_web_login.md](llm_dashboard_web_login.md).
+[llm_dashboard_web_login.md](llm/llm_dashboard_web_login.md).
 
 ---
 
