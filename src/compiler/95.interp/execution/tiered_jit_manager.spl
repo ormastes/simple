@@ -9,7 +9,11 @@ use compiler.interp.execution.jit_cache_witness_v1.{
     JitGenerationIdV1, JitGenerationCapV1,
     JitEngineKindV1, JitIrProofKindV1, JitAdmissionStatusV1,
     JitCacheWitnessV1, JitGenerationLedgerV1,
+    EntryDescriptorV1, ExecutableObjectContractV1, JitPersistentArtifactWitnessV2,
+    ExecutionFailurePhaseV1, ExecutionCacheReceiptV1,
     jit_witness_matches_v1, jit_admit_promotion_v1,
+    jit_persistent_witness_admit_v2, jit_executable_object_validate_v1,
+    execution_cache_receipt_validate_v1,
     jit_ledger_advance_v1, jit_ledger_retire_v1
 }
 use compiler.mir_opt.pattern.rules_clib_parity.{clib_parity_rule_table}
@@ -146,6 +150,44 @@ fn _tiered_jit_default_ledger(max_live: i64) -> JitGenerationLedgerV1:
         total_created: JitGenerationCapV1(value: 0)
     )
 
+fn _persistent_failure_key_v1(action_digest: text, provider_build_id: text) -> text:
+    "{action_digest}:{provider_build_id}"
+
+fn _text_lists_match_v1(left: [text], right: [text]) -> bool:
+    if left.len() != right.len():
+        return false
+    var i = 0
+    while i < left.len():
+        if left[i] != right[i]:
+            return false
+        i = i + 1
+    true
+
+fn _entry_matches_contract_v1(left: EntryDescriptorV1, right: EntryDescriptorV1) -> bool:
+    if left.entry_role != right.entry_role:
+        return false
+    if left.symbol_name != right.symbol_name:
+        return false
+    if left.section_name != right.section_name:
+        return false
+    if left.section_offset != right.section_offset:
+        return false
+    if left.bounded_extent != right.bounded_extent:
+        return false
+    if left.section_size != right.section_size:
+        return false
+    if left.alignment != right.alignment:
+        return false
+    if left.signature_digest != right.signature_digest:
+        return false
+    if left.calling_convention != right.calling_convention:
+        return false
+    if left.invocation_abi != right.invocation_abi:
+        return false
+    if left.offset_zero_proven != right.offset_zero_proven:
+        return false
+    _text_lists_match_v1(left.init_symbols, right.init_symbols)
+
 class TieredJitManager:
     config: TieredJitConfig
     profiles: Dict<text, FunctionProfile>
@@ -157,6 +199,8 @@ class TieredJitManager:
     profile_slots: Dict<text, i64>
     hotspot_service: HotspotService
     cache_witnesses: Dict<text, JitCacheWitnessV1>
+    persistent_failures: Dict<text, text>
+    persistent_failure_providers: Dict<text, text>
     generation_ledger: JitGenerationLedgerV1
     witness_build_id: text
     witness_target_triple: text
@@ -186,6 +230,8 @@ class TieredJitManager:
             profile_slots: {},
             hotspot_service: jit_hotspot_shared_service_create(config),
             cache_witnesses: {},
+            persistent_failures: {},
+            persistent_failure_providers: {},
             generation_ledger: _tiered_jit_default_ledger(_TJ_DEFAULT_MAX_LIVE_GENERATIONS),
             witness_build_id: _TJ_DEFAULT_WITNESS_BUILD_ID,
             witness_target_triple: _TJ_DEFAULT_WITNESS_TARGET_TRIPLE,
@@ -241,6 +287,138 @@ class TieredJitManager:
 
     fn admit_promotion(requested: JitEngineKindV1, proof: JitIrProofKindV1) -> JitAdmissionStatusV1:
         jit_admit_promotion_v1(requested, proof, self.generation_ledger)
+
+    fn admit_profile_promotion_v1(name: text, requested: JitEngineKindV1) -> JitAdmissionStatusV1:
+        var proof = JitIrProofKindV1.None
+        if self.profiles.has(name):
+            val p = self.profiles[name]
+            proof = if p.typed_mir:
+                JitIrProofKindV1.TypedMirVerified
+            else:
+                JitIrProofKindV1.AdvisoryProfileOnly
+        jit_admit_promotion_v1(requested, proof, self.generation_ledger)
+
+    me retire_generation_v1(gen_id: i64, active_frames: i64) -> Result<JitGenerationLedgerV1, text>:
+        if gen_id <= 0:
+            return Err("E-JIT-GENERATION-INVALID: gen_id must be positive")
+        if gen_id > self.generation_ledger.active_generation.value:
+            return Err("E-JIT-GENERATION-UNKNOWN: gen_id {gen_id} exceeds active generation {self.generation_ledger.active_generation.value}")
+        if active_frames < 0:
+            return Err("E-JIT-GENERATION-INVALID: active_frames must be non-negative")
+        if active_frames > 0:
+            return Err("E-JIT-GENERATION-ACTIVE: cannot retire generation {gen_id} while {active_frames} active frame(s) remain")
+        if self.generation_ledger.live_count.value <= 0:
+            return Err("E-JIT-GENERATION-EMPTY: no live JIT generations to retire")
+        self.generation_ledger = jit_ledger_retire_v1(self.generation_ledger)
+        Ok(self.generation_ledger)
+
+    fn persistent_failure_for_v1(action_digest: text, provider_build_id: text) -> text?:
+        val key = _persistent_failure_key_v1(action_digest, provider_build_id)
+        if self.persistent_failures.has(key):
+            Some(self.persistent_failures[key])
+        else:
+            None
+
+    me clear_persistent_failures_for_provider_v1(provider_build_id: text):
+        var to_remove: [text] = []
+        for k in self.persistent_failure_providers.keys():
+            if self.persistent_failure_providers[k] == provider_build_id:
+                to_remove.push(k)
+        for k in to_remove:
+            self.persistent_failures.remove(k)
+            self.persistent_failure_providers.remove(k)
+
+    me _record_persistent_failure_v1(
+        expected_witness: JitPersistentArtifactWitnessV2,
+        name: text,
+        reason: text,
+        no_compile_guard: bool
+    ) -> Result<ExecutionCacheReceiptV1, text>:
+        val fb_receipt = ExecutionCacheReceiptV1(
+            requested: "jit",
+            actual: "interpreter",
+            artifact: name,
+            tier: "interpreter",
+            source_authority: "persistent_cache_probe",
+            source_bytes_hashed: 0,
+            dependency_replay: "rejected",
+            payload_verified: false,
+            parser_calls: 0,
+            lowering_calls: 0,
+            codegen_calls: 0,
+            init_calls: 0,
+            entry_calls: 0,
+            entry_returned: false,
+            fallback: true,
+            failure_phase: ExecutionFailurePhaseV1.PreEntry
+        )
+        val fb_check = execution_cache_receipt_validate_v1(fb_receipt, no_compile_guard)
+        val msg = if fb_check.is_err():
+            "E-JIT-PERSISTENT-PRE-ENTRY: {reason} ({fb_check.unwrap_err()})"
+        elif no_compile_guard:
+            "E-JIT-PERSISTENT-PRE-ENTRY: {reason} (no_compile_guard)"
+        else:
+            "E-JIT-PERSISTENT-PRE-ENTRY: {reason}"
+        val key = _persistent_failure_key_v1(expected_witness.action_digest, expected_witness.provider_build)
+        self.persistent_failures[key] = msg
+        self.persistent_failure_providers[key] = expected_witness.provider_build
+        Err(msg)
+
+    me probe_persistent_candidate_v1(
+        name: text,
+        expected_witness: JitPersistentArtifactWitnessV2,
+        cached_witness: JitPersistentArtifactWitnessV2,
+        obj_contract: ExecutableObjectContractV1,
+        host_cpu_features: [text],
+        no_compile_guard: bool
+    ) -> Result<ExecutionCacheReceiptV1, text>:
+        if name.trim() == "":
+            return self._record_persistent_failure_v1(expected_witness, name, "empty function name", no_compile_guard)
+        val witness_res = jit_persistent_witness_admit_v2(
+            expected_witness, cached_witness, host_cpu_features, obj_contract.payload_sha256
+        )
+        if witness_res.is_err():
+            return self._record_persistent_failure_v1(expected_witness, name, witness_res.unwrap_err(), no_compile_guard)
+        val obj_res = jit_executable_object_validate_v1(obj_contract, host_cpu_features)
+        if obj_res.is_err():
+            return self._record_persistent_failure_v1(expected_witness, name, obj_res.unwrap_err(), no_compile_guard)
+        if not _entry_matches_contract_v1(cached_witness.entry, obj_contract.entry):
+            return self._record_persistent_failure_v1(
+                expected_witness, name,
+                "rejected_witness_mismatch: object contract entry descriptor mismatch",
+                no_compile_guard
+            )
+        val tier_name = match cached_witness.opt_tier:
+            case JitEngineKindV1.Interpreter: "interpreter"
+            case JitEngineKindV1.ExecIr: "exec_ir"
+            case JitEngineKindV1.FastJit: "fast_jit"
+            case JitEngineKindV1.OptimizedJit: "optimized_jit"
+            case JitEngineKindV1.Aot: "aot"
+        val receipt = ExecutionCacheReceiptV1(
+            requested: "jit",
+            actual: "jit",
+            artifact: "{cached_witness.function_id}@{cached_witness.payload_sha256}",
+            tier: tier_name,
+            source_authority: "persistent_witness_v2",
+            source_bytes_hashed: obj_contract.payload_byte_len,
+            dependency_replay: "matched",
+            payload_verified: true,
+            parser_calls: 0,
+            lowering_calls: 0,
+            codegen_calls: 0,
+            init_calls: 0,
+            entry_calls: 1,
+            entry_returned: true,
+            fallback: false,
+            failure_phase: ExecutionFailurePhaseV1.None
+        )
+        val checked = execution_cache_receipt_validate_v1(receipt, no_compile_guard)
+        if checked.is_err():
+            return self._record_persistent_failure_v1(expected_witness, name, checked.unwrap_err(), no_compile_guard)
+        val key = _persistent_failure_key_v1(expected_witness.action_digest, expected_witness.provider_build)
+        self.persistent_failures.remove(key)
+        self.persistent_failure_providers.remove(key)
+        checked
 
     me set_max_live_generations(max_live: i64):
         self.generation_ledger = JitGenerationLedgerV1(
@@ -843,6 +1021,8 @@ class TieredJitManager:
         self.profile_keys = {}
         self.profile_slots = {}
         self.cache_witnesses = {}
+        self.persistent_failures = {}
+        self.persistent_failure_providers = {}
         self.generation_ledger = _tiered_jit_default_ledger(self.generation_ledger.max_live_generations.value)
         self.witness_invalidations = 0
         self.hotspot_service = jit_hotspot_shared_service_create(self.config)
