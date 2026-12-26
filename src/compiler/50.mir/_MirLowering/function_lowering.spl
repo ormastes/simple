@@ -1713,6 +1713,19 @@ impl MirLowering:
                                 returned_tail_local = self.decode_runtime_value(returned_tail_local, tail_decode_type)
                         if tail_plain_expected.kind == HirTypeKind.Char:
                             returned_tail_local = self.coerce_local_to_char_v1(returned_tail_local, fn_.span)
+                    case HirTypeKind.Named(ret_type_sym, _):
+                        # Value structs returned from a place/alias-yielding tail
+                        # (module var, field, match arm, unwrap) must hand the
+                        # caller a fresh copy, not the holder's storage.
+                        # Classes (reference) and units/newtypes (Decision
+                        # 2026-12-25: stay uncopied) are excluded.
+                        if fn_.body.has and mir_expr_kind_may_alias_place(fn_.body.value.kind):
+                            if val ret_sym = self.symbols.get_symbol_raw(ret_type_sym.id):
+                                if ret_sym.kind == SymbolKind.Struct:
+                                    val ret_layout = self.struct_value_layout_key(ret_sym)
+                                    if ret_layout != "" and not custom_primitive_bound_or_key_v1(self.symbols, self.symbol_id_value(ret_type_sym), ret_layout):
+                                        if val copied_ret = self.maybe_copy_struct_value(returned_tail_local, Some(ret_layout), true):
+                                            returned_tail_local = copied_ret
                     case _:
                         ()
                 # WP-E: the function's own tail value moves the resource out
