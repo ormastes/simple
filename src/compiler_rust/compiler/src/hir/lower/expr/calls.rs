@@ -3387,7 +3387,15 @@ impl Lowerer {
             // interpreter_call/mod.rs; both are fenced now, and this name is
             // listed in `PRELUDE_UNSHADOWABLE`.)
             // doc/08_tracking/bug/prelude_builtins_rebindable_by_transitive_import_2026-08-10.md
-            "exit" => Ok(Some(self.lower_builtin_call("rt_exit", args, TypeId::NIL, ctx)?)),
+            //
+            // Exception: when the current module itself declares `extern fn exit`
+            // (e.g. `core_process.spl` / `core_string.spl`), keep the direct call
+            // to `exit` so `rt_exit` calls libc `exit` instead of recursing into
+            // itself and overflowing the stack.
+            // Bug: seed_built_simple_core_rt_exit_calls_itself_2026-12-25
+            "exit" if !(self.local_globals.contains("exit") && self.extern_fn_names.contains("exit")) => {
+                Ok(Some(self.lower_builtin_call("rt_exit", args, TypeId::NIL, ctx)?))
+            }
             // Option/Result constructors (needed for stdlib)
             "Some" | "Ok" => {
                 // Wrap value in Some/Ok variant - return ANY since it's a generic wrapper

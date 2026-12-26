@@ -65,6 +65,66 @@ fn has_defined_local_function<M: Module>(ctx: &InstrContext<'_, M>, name: &str) 
     linkage_is_defined_local(Some(crate::codegen::xlate_view::func_decl_linkage_params(&*ctx.module, func_id).0))
 }
 
+/// Pure predicate for [`has_imported_user_function`]: `true` when
+/// `func_name` resolves to an imported user-defined function rather than an
+/// unmangled runtime/extern symbol.
+fn is_imported_user_function_target(
+    func_name: &str,
+    use_map: &std::collections::HashMap<String, String>,
+    import_map: &std::collections::HashMap<String, String>,
+    fn_arities: &std::collections::HashMap<String, usize>,
+    has_runtime_symbol: impl Fn(&str) -> bool,
+) -> bool {
+    let is_mangled_user_target = |candidate: &str| -> bool {
+        let base = strip_call_module_prefix(candidate);
+        if candidate == base || candidate.starts_with("__") {
+            return false;
+        }
+        let sanitized = if candidate.contains('.') {
+            std::borrow::Cow::Owned(candidate.replace('.', "_dot_"))
+        } else {
+            std::borrow::Cow::Borrowed(candidate)
+        };
+        fn_arities.contains_key(sanitized.as_ref())
+            || (!base.starts_with("rt_") && !has_runtime_symbol(candidate))
+    };
+
+    let resolved = use_map
+        .get(func_name)
+        .or_else(|| import_map.get(func_name))
+        .map(|s| s.as_str())
+        .or_else(|| {
+            let dot_pos = func_name.rfind('.')?;
+            let type_name = &func_name[..dot_pos];
+            let method = &func_name[dot_pos + 1..];
+            let dunder = format!("{type_name}__{method}");
+            use_map
+                .get(&dunder)
+                .or_else(|| import_map.get(&dunder))
+                .or_else(|| {
+                    let lower = format!("{}_{}", type_name.to_lowercase(), method);
+                    use_map.get(&lower).or_else(|| import_map.get(&lower))
+                })
+                .or_else(|| use_map.get(method).or_else(|| import_map.get(method)))
+                .map(|s| s.as_str())
+        });
+
+    if let Some(target) = resolved {
+        return target != func_name && is_mangled_user_target(target);
+    }
+    is_mangled_user_target(func_name)
+}
+
+/// Returns `true` when `func_name` resolves to an imported user-defined
+/// function (via `use_map`/`import_map` or an already-mangled cross-module
+/// symbol registered in `fn_arities`) rather than a runtime/extern symbol.
+/// Bug: imported_function_loses_to_seed_name_list_2026-12-25
+fn has_imported_user_function<M: Module>(ctx: &InstrContext<'_, M>, func_name: &str) -> bool {
+    is_imported_user_function_target(func_name, ctx.use_map, ctx.import_map, ctx.fn_arities, |name| {
+        ctx.runtime_funcs.contains_key(name)
+    })
+}
+
 fn compile_user_function_call<M: Module>(
     ctx: &mut InstrContext<'_, M>,
     builder: &mut FunctionBuilder,
@@ -243,6 +303,40 @@ mod tests {
         }
         // Names with no alias are unaffected either way.
         assert_eq!(sffi_alias_target_shadowed("freeze", false), None);
+    }
+
+    #[test]
+    fn imported_user_function_wins_over_builtin_and_runtime_tables() {
+        let mut use_map = std::collections::HashMap::new();
+        let mut import_map = std::collections::HashMap::new();
+        let mut fn_arities = std::collections::HashMap::new();
+        use_map.insert("parse_int".to_string(), "std__common__x__length__parse_int".to_string());
+        fn_arities.insert("std__common__x__length__parse_int".to_string(), 1);
+        import_map.insert("len".to_string(), "my_mod__len".to_string());
+        fn_arities.insert("my_mod__len".to_string(), 1);
+        import_map.insert("println".to_string(), "my_mod__println".to_string());
+        fn_arities.insert("my_mod__println".to_string(), 1);
+        use_map.insert("rt_string_len".to_string(), "my_mod__rt_string_len".to_string());
+        fn_arities.insert("my_mod__rt_string_len".to_string(), 1);
+        // Extern runtime declarations stay unmangled (`name -> name`) or have no fn_arities row.
+        import_map.insert("rt_file_read_text".to_string(), "rt_file_read_text".to_string());
+        use_map.insert("sffi_env_get_i64".to_string(), "rt_env_get_i64".to_string());
+
+        let is_rt = |name: &str| matches!(name, "rt_file_read_text" | "rt_env_get_i64" | "rt_string_len");
+        let check = |name: &str| super::is_imported_user_function_target(name, &use_map, &import_map, &fn_arities, is_rt);
+
+        assert!(check("parse_int"));
+        assert!(check("common.parse_int"));
+        assert!(check("std__common__x__length__parse_int"));
+        assert!(check("len"));
+        assert!(check("println"));
+        assert!(check("rt_string_len"));
+
+        assert!(!check("rt_file_read_text"));
+        assert!(!check("compiler__driver__rt_file_read_text"));
+        assert!(!check("sffi_env_get_i64"));
+        assert!(!check("to_string"));
+        assert!(!check("__module_init_foo"));
     }
 
     #[test]
@@ -4864,8 +4958,12 @@ pub fn compile_call<M: Module>(
     // 3-argument call (path_ptr, path_len, array) against the 4-argument C ABI
     // `rt_file_write_bytes(path_ptr, path_len, data_ptr, data_len)`, so the
     // length came from a stale register and the file got garbage bytes.
+    let has_local_fn = has_defined_local_function(ctx, func_name_raw);
+    let has_imported_fn = !has_local_fn && has_imported_user_function(ctx, func_name_raw);
+    let user_fn_shadows_builtin = (has_local_fn || has_imported_fn)
+        && !crate::interpreter::PRELUDE_UNSHADOWABLE.contains(&func_name_for_sffi);
     let sffi_name: &str =
-        sffi_alias_target_shadowed(func_name_for_sffi, has_defined_local_function(ctx, func_name_raw))
+        sffi_alias_target_shadowed(func_name_for_sffi, has_local_fn || has_imported_fn)
             .unwrap_or(func_name_for_sffi);
     // Use raw name for user-function lookups (func_ids, use_map, import_map)
     // but mapped SFFI name for runtime_funcs and builtin I/O checks
@@ -5139,19 +5237,30 @@ pub fn compile_call<M: Module>(
     }
 
     // Check if this is a built-in I/O function (print, println, etc.)
-    // Use sffi_name for builtin/runtime checks since these match on short names
-    if let Some(result) = compile_builtin_io_call(ctx, builder, sffi_name, args, dest)? {
+    // Use sffi_name for builtin/runtime checks since these match on short names.
+    // A locally defined or explicitly imported user function wins over the
+    // builtin/runtime dispatch tables (except PRELUDE_UNSHADOWABLE names).
+    // Bug: imported_function_loses_to_seed_name_list_2026-12-25
+    if let Some(result) = if user_fn_shadows_builtin {
+        None
+    } else {
+        compile_builtin_io_call(ctx, builder, sffi_name, args, dest)?
+    } {
         if let Some(d) = dest {
             ctx.vreg_values.insert(*d, result);
         }
-    } else if has_defined_local_function(ctx, func_name) {
+    } else if has_local_fn {
         // Compiler-owned intrinsics above remain authoritative because MIR
         // does not yet carry call origin. For the ordinary SFFI path, a
         // source-defined body owns its name and ABI; empty extern declarations
         // remain imports and continue through the runtime path below.
         let callee_id = *ctx.func_ids.get(func_name).expect("has_defined_local_function checked func_ids");
         compile_user_function_call(ctx, builder, dest, func_name, args, callee_id)?;
-    } else if let Some(&runtime_id) = ctx.runtime_funcs.get(sffi_name) {
+    } else if let Some(&runtime_id) = if user_fn_shadows_builtin {
+        None
+    } else {
+        ctx.runtime_funcs.get(sffi_name)
+    } {
         // Runtime imports need SFFI-specific tagging and text expansion.
         if !is_profiler_function(sffi_name) {
             emit_profiler_call(ctx, builder, sffi_name)?;

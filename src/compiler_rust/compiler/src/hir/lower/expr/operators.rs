@@ -833,6 +833,10 @@ impl Lowerer {
         // payload form). Mirrors the existing `not x.?` fix in `lower_unary`.
         if matches!(op, ast::BinOp::And | ast::BinOp::Or) {
             Self::coerce_exists_value_to_bool_in_place(&mut lowered);
+            if let HirExprKind::Binary { left, right, .. } = &lowered.kind {
+                self.reject_optional_bool_condition(left.ty, "an operand of `and`/`or`")?;
+                self.reject_optional_bool_condition(right.ty, "an operand of `and`/`or`")?;
+            }
         }
         Ok(lowered)
     }
@@ -855,6 +859,9 @@ impl Lowerer {
         } else {
             Box::new(self.lower_expr(operand, ctx)?)
         };
+        if matches!(op, ast::UnaryOp::Not) {
+            self.reject_optional_bool_condition(operand_hir.ty, "an operand of `not`")?;
+        }
         // A `&mut T` parameter is lowered as a `T`, so `*p` is `p`.
         if matches!(op, ast::UnaryOp::Deref)
             && matches!(operand_hir.kind, HirExprKind::Local(i) if ctx.locals[i].borrowed_mut)

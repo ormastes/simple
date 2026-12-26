@@ -5871,6 +5871,27 @@ impl Lowerer {
     ///
     /// `and`/`or`/`not` recurse so that `if a.? and b.?:` keeps both operands in
     /// condition position.
+    /// Reject a `bool?` / `Option<bool>` used directly as a condition or as an
+    /// operand of `and`/`or`/`not` (Decision 9, `E-OPTION-BOOL-COND`).
+    /// Bug: optional_bool_condition_is_presence_when_compiled_2026-12-23
+    pub(super) fn reject_optional_bool_condition(&self, ty: TypeId, context: &str) -> LowerResult<()> {
+        let is_bool_ty = |t: TypeId| t == TypeId::BOOL || matches!(self.module.types.get(t), Some(HirType::Bool));
+        let is_opt_bool = self.module.types.optional_inner(ty).is_some_and(is_bool_ty)
+            || matches!(
+                self.module.types.get(ty),
+                Some(HirType::Enum { name, .. })
+                    if name == "Option" && self.result_like_payload_type(ty).is_some_and(is_bool_ty)
+            );
+        if is_opt_bool {
+            return Err(LowerError::Unsupported(format!(
+                "{} E-OPTION-BOOL-COND: a `bool?` cannot be {context}: \
+                 write `x ?? false` for its value, `if val v = x` to bind it, or `x.?` for presence",
+                crate::hir::LOWERING_TYPE_ERROR_TAG,
+            )));
+        }
+        Ok(())
+    }
+
     pub(crate) fn lower_condition(&mut self, expr: &Expr, ctx: &mut FunctionContext) -> LowerResult<HirExpr> {
         // A bare `.?` test: emit the presence predicate directly.
         if let Expr::ExistsCheck(inner) = expr {
@@ -5907,6 +5928,7 @@ impl Lowerer {
             Self::coerce_exists_value_to_bool_in_place(&mut lowered);
             return Ok(lowered);
         }
+        self.reject_optional_bool_condition(lowered.ty, "a condition")?;
 
         // ROOT FIX (JIT branches on the raw slot word, 2026-08-17).
         //
