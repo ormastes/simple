@@ -55,6 +55,12 @@ struct AdviceRule {
     /// Module that declared the advice (`private_call_caller()` then), its
     /// caller for the private-fn rule when the pinned definition runs.
     origin_caller: Arc<str>,
+    /// True for top-level module `on pc{...}` declarations (which remain active
+    /// when called from other modules that did not import the advice fn).
+    /// False for block-scoped declarations inside functions/specs.
+    module_level: bool,
+    /// Raw rendered pointcut text for deduplicating module-level rules.
+    predicate_text: String,
 }
 
 thread_local! {
@@ -65,7 +71,13 @@ thread_local! {
     static IN_ADVICE: RefCell<bool> = const { RefCell::new(false) };
 }
 
-/// Register an `on pc{...} use <advice> <kind> priority <n>` declaration.
+/// Clear all registered AOP advice rules and reset the re-entrancy guard.
+pub(crate) fn clear_advice() {
+    ADVICE.with(|cell| cell.borrow_mut().clear());
+    IN_ADVICE.with(|cell| *cell.borrow_mut() = false);
+}
+
+/// Register a block-scoped `on pc{...} use <advice> <kind> priority <n>` declaration.
 ///
 /// The advice name is resolved eagerly against `functions` so a typo is a hard
 /// error HERE, at the declaration. That is what lets the join point treat a
@@ -74,6 +86,26 @@ thread_local! {
 pub(crate) fn register_advice(
     decl: &AopAdvice,
     functions: &HashMap<String, Arc<FunctionDef>>,
+) -> Result<(), CompileError> {
+    register_advice_inner(decl, functions, false)
+}
+
+/// Register a module-level `on pc{...} use <advice> <kind> priority <n>` declaration.
+///
+/// Unlike block-scoped advice, a module-level rule applies across all modules
+/// in the program and executes its pinned `declared` function directly even
+/// when the calling module did not import the advice function by name.
+pub(crate) fn register_module_advice(
+    decl: &AopAdvice,
+    functions: &HashMap<String, Arc<FunctionDef>>,
+) -> Result<(), CompileError> {
+    register_advice_inner(decl, functions, true)
+}
+
+fn register_advice_inner(
+    decl: &AopAdvice,
+    functions: &HashMap<String, Arc<FunctionDef>>,
+    module_level: bool,
 ) -> Result<(), CompileError> {
     let Some(declared) = functions.get(&decl.interceptor).cloned() else {
         return Err(CompileError::semantic_with_context(
@@ -94,18 +126,35 @@ pub(crate) fn register_advice(
                 .with_help("supported selectors here are execution(...), attr(...), within(...) combined with & | !"),
         )
     })?;
+    let origin_in_test = crate::interpreter::interpreter_module::closure_created_in_test();
+    let origin_caller = crate::interpreter::interpreter_module::private_call_caller();
+    let priority = decl.priority.unwrap_or(0);
     ADVICE.with(|cell| {
         let mut rules = cell.borrow_mut();
+        if module_level
+            && rules.iter().any(|r| {
+                r.module_level
+                    && r.origin_caller == origin_caller
+                    && r.advice == decl.interceptor
+                    && r.advice_type == decl.advice_type
+                    && r.predicate_text == text
+                    && r.priority == priority
+            })
+        {
+            return;
+        }
         let order = rules.len();
         rules.push(AdviceRule {
             predicate,
             advice: decl.interceptor.clone(),
             advice_type: decl.advice_type,
-            priority: decl.priority.unwrap_or(0),
+            priority,
             order,
             declared,
-            origin_in_test: crate::interpreter::interpreter_module::closure_created_in_test(),
-            origin_caller: crate::interpreter::interpreter_module::private_call_caller(),
+            origin_in_test,
+            origin_caller,
+            module_level,
+            predicate_text: text,
         });
     });
     Ok(())
@@ -173,7 +222,7 @@ fn function_signature(func: &FunctionDef) -> String {
 /// `func`, highest priority first. `before` runs highest-priority-first;
 /// `after_*` runs highest-priority-LAST (aop_spec.spl Behaviors), so the
 /// caller reverses for the after kinds.
-fn matching_advice(func: &FunctionDef, kind: AdviceType) -> Vec<(String, Arc<FunctionDef>, bool, Arc<str>)> {
+fn matching_advice(func: &FunctionDef, kind: AdviceType) -> Vec<(String, Arc<FunctionDef>, bool, Arc<str>, bool)> {
     let signature = function_signature(func);
     let attrs = function_attrs(func);
     let ctx = MatchContext::new()
@@ -190,7 +239,15 @@ fn matching_advice(func: &FunctionDef, kind: AdviceType) -> Vec<(String, Arc<Fun
         matched.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.order.cmp(&b.order)));
         matched
             .into_iter()
-            .map(|r| (r.advice.clone(), Arc::clone(&r.declared), r.origin_in_test, Arc::clone(&r.origin_caller)))
+            .map(|r| {
+                (
+                    r.advice.clone(),
+                    Arc::clone(&r.declared),
+                    r.origin_in_test,
+                    Arc::clone(&r.origin_caller),
+                    r.module_level,
+                )
+            })
             .collect()
     })
 }
@@ -199,7 +256,30 @@ fn is_err_result(value: &Value) -> bool {
     matches!(value, Value::Enum { enum_name, variant, .. } if &**enum_name == "Result" && &**variant == "Err")
 }
 
+fn returns_result(func: &FunctionDef) -> bool {
+    match func.return_type.as_ref() {
+        Some(simple_parser::ast::Type::Generic { name, .. }) => name == "Result",
+        Some(simple_parser::ast::Type::Simple(name)) => name == "Result",
+        None => true,
+        Some(_) => false,
+    }
+}
+
+fn err_payload_text(value: &Value) -> String {
+    match value {
+        Value::Enum {
+            payload: Some(inner), ..
+        } => inner.to_display_string(),
+        other => other.to_display_string(),
+    }
+}
+
 /// Run every `before` advice matching `func`.
+///
+/// If a `before` advice returns `Result::Err(_)`, remaining advice rules and
+/// the target function are skipped: `Result`-returning targets return that
+/// `Err` directly; targets declared with a non-`Result` return type fail with
+/// a denial error.
 pub(crate) fn run_before(
     func: &FunctionDef,
     env: &mut Env,
@@ -207,7 +287,7 @@ pub(crate) fn run_before(
     classes: &mut HashMap<String, Arc<ClassDef>>,
     enums: &Enums,
     impl_methods: &ImplMethods,
-) -> Result<(), CompileError> {
+) -> Result<Option<Value>, CompileError> {
     run_kind(
         AdviceType::Before,
         false,
@@ -235,7 +315,8 @@ pub(crate) fn run_after(
     } else {
         AdviceType::AfterSuccess
     };
-    run_kind(kind, true, func, env, functions, classes, enums, impl_methods)
+    let _ = run_kind(kind, true, func, env, functions, classes, enums, impl_methods)?;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)] // reason: mirrors the interpreter's function-execution entrypoints
@@ -248,37 +329,78 @@ fn run_kind(
     classes: &mut HashMap<String, Arc<ClassDef>>,
     enums: &Enums,
     impl_methods: &ImplMethods,
-) -> Result<(), CompileError> {
+) -> Result<Option<Value>, CompileError> {
     if IN_ADVICE.with(|c| *c.borrow()) {
-        return Ok(());
+        return Ok(None);
     }
     let mut names = matching_advice(func, kind);
     if names.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     if reverse {
         names.reverse();
     }
-    for (name, declared, declared_in_test, declared_caller) in names {
-        // The rule outlived the scope its advice was declared in — the
-        // registry is process-wide but `on ...` is a scoped statement, and a
-        // nested advice function is gone once its block ends. `register_advice`
-        // already rejected an undefined name, so this can only be an
-        // out-of-scope rule: skip it rather than failing an unrelated call.
-        let Some(advice_fn) = functions.get(&name).cloned() else {
-            continue;
+    for (name, declared, declared_in_test, declared_caller, module_level) in names {
+        let advice_fn = if module_level {
+            // Module-level rules run the exact advice definition they bound,
+            // even when another module did not import that function or shadows
+            // the same bare name.
+            Arc::clone(&declared)
+        } else {
+            // The rule outlived the scope its advice was declared in — the
+            // registry is process-wide but `on ...` is a scoped statement, and a
+            // nested advice function is gone once its block ends. `register_advice`
+            // already rejected an undefined name, so this can only be an
+            // out-of-scope rule: skip it rather than failing an unrelated call.
+            let Some(found) = functions.get(&name).cloned() else {
+                continue;
+            };
+            found
         };
         // A same-named fn other than the declared one gets no test origin.
         let pinned = Arc::ptr_eq(&declared, &advice_fn);
         let origin_in_test = declared_in_test && pinned;
         let origin_caller = pinned.then_some(declared_caller);
+        let use_owned_call =
+            module_level && super::function_exec::function_module_owner(&advice_fn).is_some();
         IN_ADVICE.with(|c| *c.borrow_mut() = true);
-        let outcome =
-            exec_advice_in_join_point_scope(&advice_fn, origin_in_test, origin_caller, env, functions, classes, enums, impl_methods);
+        let outcome = if use_owned_call {
+            super::function_exec::exec_function_with_values(
+                &advice_fn,
+                &[],
+                env,
+                functions,
+                classes,
+                enums,
+                impl_methods,
+            )
+        } else {
+            exec_advice_in_join_point_scope(
+                &advice_fn,
+                origin_in_test,
+                origin_caller,
+                env,
+                functions,
+                classes,
+                enums,
+                impl_methods,
+            )
+        };
         IN_ADVICE.with(|c| *c.borrow_mut() = false);
-        outcome?;
+        let advice_value = outcome?;
+        if kind == AdviceType::Before && is_err_result(&advice_value) {
+            if returns_result(func) {
+                return Ok(Some(advice_value));
+            }
+            return Err(CompileError::semantic(format!(
+                "advice `{}` denied `{}`: {}",
+                name,
+                func.name,
+                err_payload_text(&advice_value)
+            )));
+        }
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Execute a zero-argument advice body against the join point's scope and write
@@ -306,14 +428,14 @@ fn exec_advice_in_join_point_scope(
     classes: &mut HashMap<String, Arc<ClassDef>>,
     enums: &Enums,
     impl_methods: &ImplMethods,
-) -> Result<(), CompileError> {
+) -> Result<Value, CompileError> {
     let mut advice_env = env.clone();
     // The clone carries the join point's closure stamp; an owner-less advice
     // body reads its origin from this env (execute_function_body), so give it
     // the declaration's own. An owned advice fn ignores the stamp.
     advice_env.set_closure_in_test(origin_in_test);
     advice_env.set_closure_caller(origin_caller);
-    super::function_exec::execute_function_body(
+    let value = super::function_exec::execute_function_body(
         advice_fn,
         HashMap::new(),
         &mut advice_env,
@@ -337,7 +459,7 @@ fn exec_advice_in_join_point_scope(
             }
         }
     }
-    Ok(())
+    Ok(value)
 }
 
 /// Lexical scope for advice declared inside a block.

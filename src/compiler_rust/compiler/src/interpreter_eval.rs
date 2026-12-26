@@ -2642,7 +2642,7 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
             // so the call path can run it. Previously listed in the no-op arm
             // below, which is why no advice ever executed.
             Node::AopAdvice(advice) => {
-                super::interpreter_call::aop_runtime::register_advice(advice, &functions)?;
+                super::interpreter_call::aop_runtime::register_module_advice(advice, &functions)?;
             }
             Node::MultiUse(_)
             | Node::CommonUseStmt(_)
