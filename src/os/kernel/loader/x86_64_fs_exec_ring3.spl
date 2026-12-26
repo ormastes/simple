@@ -71,6 +71,18 @@ extern fn rt_user_heap_init_returning(base: u64, size: u64)
 # rax is clobbered by the intervening serial_println calls, so read it explicitly.
 @unsafe(reason: "reads process-global ring-3 handoff state", capabilities: [ffi, raw_ptr])
 extern fn rt_x86_ring3_exit_rc() -> i64
+@unsafe(reason: "installs serialized boot-owner exec token for ring-3 exit authentication; contract: 1 means installed, 0 means rejected or already active", capabilities: [ffi, raw_ptr])
+extern fn rt_x86_exec_token_install(task_id: u64, generation: u64, expected_cr3: u64) -> i64
+@unsafe(reason: "cancels serialized boot-owner exec token on incomplete handoff; contract: 1 means cancelled", capabilities: [ffi, raw_ptr])
+extern fn rt_x86_exec_token_cancel(task_id: u64, generation: u64, expected_cr3: u64) -> i64
+@unsafe(reason: "writes exactly eight bytes to the acquired native kernel slot; contract: 0 means the operation failed", capabilities: [ffi, raw_ptr])
+extern fn rt_x86_exec_token_take_result_v2(task_id: u64, generation: u64, expected_cr3: u64, out_rc: i64) -> i64
+@unsafe(reason: "acquire the bounded serialized boot-owner output slot; contract: 0 means the operation failed", capabilities: [ffi, raw_ptr])
+extern fn rt_x86_exec_token_result_slot_acquire_v2() -> u64
+@unsafe(reason: "release only the exact acquired native output slot; contract: 0 means the operation failed", capabilities: [ffi, raw_ptr])
+extern fn rt_x86_exec_token_result_slot_release_v2(slot: u64) -> i64
+@unsafe(reason: "read the initialized eight-byte kernel result slot without tagged integer conversion", capabilities: [ffi, raw_ptr])
+extern fn rt_volatile_read_u64(addr: u64) -> u64
 @unsafe(reason: "reads the stack pointer of the caller", capabilities: [ffi])
 extern fn rt_x86_on_syscall_stack() -> i64
 
@@ -627,11 +639,32 @@ fn _x86_64_fs_exec_enter_ring3(binary_path: text, blob: u64, hdr_len: u64, file_
     if fs_exec_task.id == 0u64:
         destroy_loaded_user_address_space(space)
         return -1
+    val output = unsafe(capabilities: [ffi, raw_ptr]):
+        rt_x86_exec_token_result_slot_acquire_v2()
+    if output == 0u64:
+        serial_println("[spawn] FAIL exec token result slot busy")
+        g_shim_scheduler.exit_task_by_id(fs_exec_task, -16)
+        release_task_devices(fs_exec_task)
+        g_shim_scheduler.finish_adopted_user_task_v1(fs_exec_task, prev_task, -16)
+        destroy_loaded_user_address_space(space)
+        return -16
     # Bring-up only: this launcher has no authenticated grants to hand over, so
     # its program gets every file permission. Authenticated launches never come
     # here; they bind the recipe grants (fs_exec_child_shim.spl).
     shim_file_authorize_bootstrap_caller_v1()
     serial_println("[spawn] bring-up program gets the full file record")
+    # Bracket ring-3 entry with a loader-owned exec token so bare-exec exit(2)
+    # completes and resumes cleanly even when no caller installed one. If a
+    # caller already installed a token (e.g. user_range_probe_entry.spl), leave
+    # that token and its pending result untouched and release our unused slot.
+    val token_gen: u64 = if space.id != 0u64: space.id else: 1u64
+    val own_token = rt_x86_exec_token_install(fs_exec_task.id, token_gen, space.phys_root) == 1
+    if not own_token:
+        val released_unused = unsafe(capabilities: [ffi, raw_ptr]):
+            rt_x86_exec_token_result_slot_release_v2(output)
+        if released_unused != 1:
+            serial_println("[spawn] FAIL exec token unused slot release")
+        serial_println("[spawn] reusing caller-installed exec token")
     serial_println("[spawn] entering user cs=0x2b rip=0x{entry} rsp=0x{user_rsp_u}")
     x86_64_enter_user_task(ctx, space.phys_root)
 
@@ -641,7 +674,22 @@ fn _x86_64_fs_exec_enter_ring3(binary_path: text, blob: u64, hdr_len: u64, file_
     # program's exit status up to the sshd accept loop, which then accepts the
     # next connection/command in the same boot.
     #
-    val exit_rc = rt_x86_ring3_exit_rc()
+    var exit_rc: i64 = rt_x86_ring3_exit_rc()
+    if own_token:
+        val taken = unsafe(capabilities: [ffi, raw_ptr]):
+            rt_x86_exec_token_take_result_v2(fs_exec_task.id, token_gen, space.phys_root, output as i64)
+        if taken == 1:
+            val bits = unsafe(capabilities: [ffi, raw_ptr]):
+                rt_volatile_read_u64(output)
+            exit_rc = bits as i64
+        else:
+            val _cancelled = rt_x86_exec_token_cancel(fs_exec_task.id, token_gen, space.phys_root)
+            serial_println("[spawn] FAIL exec token result missing")
+            exit_rc = -1
+        val released = unsafe(capabilities: [ffi, raw_ptr]):
+            rt_x86_exec_token_result_slot_release_v2(output)
+        if released != 1:
+            serial_println("[spawn] FAIL exec token result slot release")
     shim_file_revoke_task_v1(fs_exec_task)
     # It ends here first, so that its devices go before it is collected.
     g_shim_scheduler.exit_task_by_id(fs_exec_task, exit_rc.to_i32())
