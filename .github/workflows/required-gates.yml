@@ -461,13 +461,25 @@ jobs:
           if [ "$GITHUB_EVENT_NAME" = pull_request ] && [ -n "$BASE_SHA" ] && ! git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
             git fetch --no-tags --no-recurse-submodules --quiet --depth=1 --filter=blob:none origin "$BASE_SHA"
           fi
+          # Cache the base's manifest once so later steps avoid duplicating
+          # selftests already listed in tier `job` (added 2026-12-26).
+          _jt_base=${BASE_SHA:-$QUEUE_BASE_SHA}
+          if [ -n "$_jt_base" ] && [ ! -s "$RUNNER_TEMP/release-promotion-admitted" ]; then
+            git cat-file -e "$_jt_base^{commit}" 2>/dev/null ||
+              git fetch --no-tags --no-recurse-submodules --quiet --depth=1 --filter=blob:none origin "$_jt_base"
+          else
+            _jt_base=$(git rev-parse HEAD)
+          fi
+          git show "$_jt_base:config/check/must_check_gates.sdn" > "$RUNNER_TEMP/job-tier-list" 2>/dev/null || : > "$RUNNER_TEMP/job-tier-list"
           case "$GITHUB_EVENT_NAME" in
             pull_request) sh scripts/check/trace-enforce-gate.shs --github-event ;;
             merge_group)
               sh scripts/check/release-promotion-admission.shs --selftest
               sh scripts/check/trace-enforce-gate.shs --github-event --hydrate-merge-group ;;
           esac
-          sh scripts/check/trace-enforce-gate.shs --selftest
+          if ! grep -Eq '^[[:space:]]*job-trace-enforce-selftest,[[:space:]]*job,' "$RUNNER_TEMP/job-tier-list"; then
+            sh scripts/check/trace-enforce-gate.shs --selftest
+          fi
           if [ -n "$_trace_base" ] && ! git diff --quiet "$_trace_base" HEAD -- \
             .github/workflows/required-gates.yml .github/workflows/whole-test-lanes.yml \
             scripts/check/fetch-queue-pilot-intake.cjs scripts/check/fetch-whole-test-actions-handoff.cjs \
@@ -534,7 +546,9 @@ jobs:
           BASE_SHA: ${{ steps.pr_base.outputs.sha }}
           QUEUE_BASE_SHA: ${{ github.event.merge_group.base_sha }}
         run: |
-          timeout 60 sh scripts/check/check-guide-links-and-fences.shs --selftest
+          if ! grep -Eq '^[[:space:]]*job-guide-links-selftest,[[:space:]]*job,' "$RUNNER_TEMP/job-tier-list"; then
+            timeout 60 sh scripts/check/check-guide-links-and-fences.shs --selftest
+          fi
           timeout 60 sh scripts/check/check-guide-links-and-fences.shs --github-event
 
       - name: Check language reference example inventory and diff selector
@@ -543,45 +557,36 @@ jobs:
           BASE_SHA: ${{ steps.pr_base.outputs.sha }}
           QUEUE_BASE_SHA: ${{ github.event.merge_group.base_sha }}
         run: |
-          timeout 30 sh scripts/check/select-language-reference-examples.shs --selftest
-          timeout 30 sh scripts/check/select-language-reference-examples.shs --check-all
+          if ! grep -Eq '^[[:space:]]*job-language-reference-selftest,[[:space:]]*job,' "$RUNNER_TEMP/job-tier-list"; then
+            timeout 30 sh scripts/check/select-language-reference-examples.shs --selftest
+          fi
+          if ! grep -Eq '^[[:space:]]*job-language-reference-inventory,[[:space:]]*job,' "$RUNNER_TEMP/job-tier-list"; then
+            timeout 30 sh scripts/check/select-language-reference-examples.shs --check-all
+          fi
           timeout 30 sh scripts/check/select-language-reference-examples.shs --github-event
 
-      - name: Replay trusted-tier routing controls on fixture trees
-        if: ${{ !cancelled() }}
+      - name: Materialize SimpleOS acceptance matrix inputs
         shell: sh
         run: |
-          # Regression controls for the trusted tier above, wired 2026-12-23
-          # (guard-wiring ratchet, lane gw-e) after a 2026-12-21 lane land left
-          # both unwired. Each builds its own small committed fixture repos and
-          # was run by hand green on 2026-12-23:
-          #   merge-group-trusted-tier-test.shs replays the "Run the trusted
-          #     merge-group gate tier" route extracted from THIS workflow on
-          #     small trees: rejects a moved/annotated/tag-named base, a
-          #     checkout that is not the exact event candidate, and a shallow
-          #     boundary that hides range history.
-          #   pr-trusted-candidate-tier-test.shs pins the trusted PR candidate
-          #     to the exact synthetic merge (parent set, staged index, frozen
-          #     migrated sources) and keeps the fetch-depth-2 regression
-          #     controls for the merge-base the tier above relies on.
-          # They read this workflow and the tier scripts they fixture, so any
-          # edit that breaks the contract fails here. Both are host-portable
-          # (git + awk + python3 only, ~seconds).
-          sh scripts/check/tests/merge-group-trusted-tier-test.shs
-          sh scripts/check/tests/pr-trusted-candidate-tier-test.shs
-
-      - name: Exercise sealed database sync against isolated repositories
-        shell: sh
-        run: |
-          timeout 30 sh test/01_unit/scripts/seal_committed_inventory_test.shs
-          timeout 30 sh test/01_unit/scripts/seal_hash_verdict_test.shs
-          timeout 30 sh test/01_unit/scripts/release_merge_seal_tree_test.shs
-          timeout 90 sh test/01_unit/scripts/merge_tree_size_base_test.shs
-          timeout 30 sh test/01_unit/scripts/gh_pr_sdn_inventory_test.shs
-          timeout 30 sh test/01_unit/scripts/gh_pr_sdn_sync_seals_test.shs
-          timeout 30 sh test/01_unit/scripts/gh_pr_sdn_race_test.shs
-          timeout 30 sh test/01_unit/scripts/todo_seal_sidecar_count_test.shs
-          timeout 60 sh test/01_unit/scripts/gh_pr_sdn_reseal_test.shs
+          # The acceptance matrix (run by job-simpleos-acceptance-failures in
+          # tier `job`, or by the legacy fallback step below) hashes every spec
+          # the SimpleOS case registry names (70 files across 39 test dirs).
+          # Materialize exactly those files from HEAD, blobs fetched in one
+          # batch, instead of widening the cone (~1.7k files).
+          _reg_files=$(grep -o 'test/[^|]*\.spl' scripts/check/simpleos-nonbootstrap-case-registry.shs | sort -u)
+          _reg_pf=$(mktemp -d "$RUNNER_TEMP/case-registry.XXXXXX")
+          git ls-tree HEAD -- $_reg_files | awk '$2 == "blob" { print $3 }' | sort -u > "$_reg_pf/want"
+          git cat-file --batch-all-objects --unordered --batch-check='%(objectname)' | sort -u > "$_reg_pf/have"
+          comm -23 "$_reg_pf/want" "$_reg_pf/have" > "$_reg_pf/missing"
+          if [ -s "$_reg_pf/missing" ]; then
+            git -c fetch.negotiationAlgorithm=noop fetch origin --no-tags --no-write-fetch-head \
+                --recurse-submodules=no --filter=blob:none --quiet --stdin < "$_reg_pf/missing"
+          fi
+          for _f in $_reg_files; do
+            mkdir -p "$(dirname "$_f")"
+            git cat-file blob "HEAD:$_f" > "$_f"
+          done
+          rm -rf "$_reg_pf"
 
       - name: Verify seals in the release merge tree
         if: >-
@@ -692,154 +697,142 @@ jobs:
           fi
           sh "$_guard" --merge-result "$BASE_SHA" "$_merge"
 
-      # Only the gate's diagnostic and control-flow fixtures run here.
-      # The full native compiler probe needs a separately built compiler.
-      - name: Check native extern guard behavior with small fixtures
-        shell: sh
-        run: timeout 30 sh scripts/check/check-native-extern-fabrication.shs --selftest
-
-      - name: Verify browser manifest pins and ledger without running browser cases
-        shell: sh
-        run: timeout 30 sh scripts/check/check-simple-web-browser-conformance-contract.shs
-
-      - name: Check core library purity against the existing baseline
-        shell: sh
-        run: timeout 30 sh scripts/check/check-core-lib-purity.shs
-
-      - name: Verify NVMe boot wrapper coverage with simulated QEMU
-        shell: sh
-        run: |
-          set -eu
-          timeout 30 sh scripts/check/check-nvme-baremetal-wrapper-coverage.shs --self-test
-          timeout 30 sh scripts/check/check-nvme-baremetal-wrapper-coverage.shs --strict
-
-      - name: Verify Codex resume ownership with isolated fake processes
-        shell: sh
-        run: timeout 30 sh scripts/check/codex-run-guard-test.shs
-
-      - name: Verify GUI widget coverage and reject incomplete inventories
-        shell: sh
-        env:
-          REPORT_PATH: build/gui_widget_rendering_fixture_coverage/report.md
-        run: |
-          timeout 30 sh scripts/check/check-gui-widget-rendering-fixture-coverage.shs
-          timeout 30 sh test/01_unit/scripts/gui_widget_inventory_test.shs
-
-      - name: Verify guarded child cleanup after parent death
-        shell: sh
-        run: timeout 60 sh scripts/check/check-process-parent-death-c.shs
-
-      - name: Verify Engine2D SIMD C kernels
-        shell: sh
-        env:
-          ENGINE2D_ROW_SCHEDULING_SKIP_PERF: '1'
-        run: timeout 60 sh scripts/check/check-engine2d-simd-c-kernels.shs
-
-      - name: Verify bootstrap compiler timeout overrides
-        shell: sh
-        run: timeout 45 sh scripts/check/check-bootstrap-timeout-env-overridable.shs
-
-      - name: Verify host ROCm provider against the mock library
-        shell: sh
-        run: timeout 30 sh scripts/check/check-runtime-rocm-provider.shs
-
-      - name: Check bug record preservation and evidence digests
-        shell: sh
-        run: |
-          # The acceptance matrix hashes every spec the SimpleOS case registry
-          # names (70 files across 39 test dirs). Materialize exactly those
-          # files from HEAD, blobs fetched in one batch, instead of widening
-          # the cone (~1.7k files) or letting the matrix fail on absent inputs.
-          _reg_files=$(grep -o 'test/[^|]*\.spl' scripts/check/simpleos-nonbootstrap-case-registry.shs | sort -u)
-          _reg_pf=$(mktemp -d "$RUNNER_TEMP/case-registry.XXXXXX")
-          git ls-tree HEAD -- $_reg_files | awk '$2 == "blob" { print $3 }' | sort -u > "$_reg_pf/want"
-          git cat-file --batch-all-objects --unordered --batch-check='%(objectname)' | sort -u > "$_reg_pf/have"
-          comm -23 "$_reg_pf/want" "$_reg_pf/have" > "$_reg_pf/missing"
-          if [ -s "$_reg_pf/missing" ]; then
-            git -c fetch.negotiationAlgorithm=noop fetch origin --no-tags --no-write-fetch-head \
-                --recurse-submodules=no --filter=blob:none --quiet --stdin < "$_reg_pf/missing"
-          fi
-          for _f in $_reg_files; do
-            mkdir -p "$(dirname "$_f")"
-            git cat-file blob "HEAD:$_f" > "$_f"
-          done
-          rm -rf "$_reg_pf"
-          timeout 30 sh test/01_unit/scripts/bug_record_inventory_test.shs
-          timeout 60 sh test/01_unit/scripts/sosix_evidence_failures_test.shs
-          timeout 180 sh test/01_unit/scripts/simpleos_acceptance_failures_test.shs --with-matrix
-          timeout 30 sh test/01_unit/scripts/host_digest_exit_test.shs
-
-      - name: Verify bootstrap receipt refusal and Stage 2 candidate checks
-        shell: sh
-        timeout-minutes: 3
-        run: |
-          sh scripts/check/check-bootstrap-reason-receipt-guard.shs
-          sh scripts/check/check-bootstrap-stage2-sanity-gate.shs
-          sh scripts/check/check-bootstrap-native-build-timeout-contract.shs
-          sh test/01_unit/scripts/bootstrap_stage2_hir_vector_test.shs
-          sh test/01_unit/scripts/bootstrap_cold_stage3_receipt_test.shs
-
-      - name: Verify scan coverage and incomplete inventory handling
-        shell: sh
-        run: |
-          timeout 60 sh scripts/check/check-scan-guard-vacuity.shs
-          timeout 60 sh test/01_unit/scripts/fpga_freshness_test.shs
-          timeout 60 sh test/01_unit/scripts/simpleos_matrix_inventory_test.shs
-          timeout 60 sh test/01_unit/scripts/spec_layout_inventory_test.shs
-          timeout 60 sh test/01_unit/scripts/tool_lookup_test.shs
-          timeout 60 sh test/01_unit/scripts/wm_provider_freshness_test.shs
-          timeout 60 sh test/01_unit/scripts/wm_manifest_inventory_test.shs
-          timeout 60 sh test/01_unit/scripts/evidence_failure_test.shs
-          timeout 60 sh test/01_unit/scripts/todo_db_ids_test.shs
-          timeout 30 sh scripts/check/check-open-bug-todos.shs --selftest
-          timeout 60 sh test/01_unit/scripts/rtl_inventory_test.shs
-          timeout 60 sh test/01_unit/scripts/nand_inventory_test.shs
-          timeout 60 sh test/01_unit/scripts/rv32_nand_link_test.shs
-          timeout 60 sh test/01_unit/scripts/renderdoc_inventory_test.shs scripts/check/check-renderdoc-capture-inventory.shs
-          timeout 60 sh test/01_unit/scripts/freebsd_hash_inventory_test.shs
-          timeout 60 sh test/01_unit/scripts/fpga_manifest_inventory_test.shs
-          timeout 60 sh test/01_unit/scripts/render_inventory_test.shs scripts/check/check-render-evidence-inventory.shs
-          timeout 60 sh test/01_unit/scripts/mci_inventory_test.shs
-          timeout 60 sh test/01_unit/scripts/gui_artifact_inventory_test.shs
-          timeout 60 sh test/01_unit/scripts/gtk_inventory_test.shs
-          timeout 60 sh test/01_unit/scripts/bootstrap_portability_scan_test.shs
-          timeout 60 sh test/01_unit/scripts/div_geometry_scan_test.shs
-          timeout 60 sh test/01_unit/scripts/web_size_scan_test.shs
-          timeout 60 sh test/fixtures/check/api_seed_inventories.shs
-          timeout 60 sh test/fixtures/check/caret_plan_inventory.shs
-          timeout 60 sh test/fixtures/check/extern_inventory.shs
-          timeout 60 sh test/fixtures/check/jit_observer_bridges.shs
-          timeout 60 sh test/fixtures/check/llm_public_inventory.shs
-          timeout 60 sh test/fixtures/check/native_cache_inventory.shs
-          timeout 60 sh test/fixtures/check/portability_inventory.shs
-          timeout 60 sh test/fixtures/check/bodyless_block_parity.shs
-          timeout 60 sh test/fixtures/check/sffi_io_owners.shs
-          timeout 60 sh test/fixtures/check/sffi_cache_owners.shs
-          timeout 60 sh test/fixtures/check/sffi_clock_owners.shs
-          timeout 60 sh test/fixtures/check/sffi_child_verdicts.shs
-          timeout 60 sh test/fixtures/check/sffi_revision_inventory.shs
-
-      # The rows of tier `job`: checks that run with the PR's own scripts, so a
-      # checker the PR breaks is seen here and not on the release line. The list
-      # is the base's: a PR cannot drop a row for itself. It can still weaken
-      # the script of a row; what must not be weakened is in the local tier.
-      - name: Run the job tier as listed by the base
+      # Fallback only for bases that predate tier `job` in
+      # config/check/must_check_gates.sdn (before 2026-12-26). On current bases,
+      # every check below runs via `run-gate-tier.shs --tier job` (overlapped
+      # with `Fast push-tier` below) or as a `tier=local` row; running them both
+      # here and there added ~136s of pure duplication. Keep this fallback
+      # fail-closed and parallelized across 8 workers.
+      - name: Run legacy selftests in parallel when base lacks tier job
         shell: sh
         env:
           BASE_SHA: ${{ steps.pr_base.outputs.sha }}
-          QUEUE_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
         run: |
-          _list=${BASE_SHA:-$QUEUE_BASE_SHA}
-          [ -n "$_list" ] && [ ! -s "$RUNNER_TEMP/release-promotion-admitted" ] || _list=$(git rev-parse HEAD)
-          git cat-file -e "$_list^{commit}" 2>/dev/null ||
-            git fetch --no-tags --no-recurse-submodules --quiet --depth=1 --filter=blob:none origin "$_list"
-          git show "$_list:config/check/must_check_gates.sdn" > "$RUNNER_TEMP/job-tier-list"
-          if grep -q '^ *job-[^,]*, job,' "$RUNNER_TEMP/job-tier-list"; then
-            sh scripts/check/run-gate-tier.shs --tier job --ref HEAD --base "$_list" --range "$_list..HEAD" \
-              --manifest-rev "$_list" --jobs 8 --budget 240
-          else
-            echo "job tier: NOTE - $_list lists no row of this tier, nothing run"
+          set +e
+          if [ -s "$RUNNER_TEMP/job-tier-list" ] && grep -q '^ *job-[^,]*, job,' "$RUNNER_TEMP/job-tier-list"; then
+            echo "legacy selftests: skipped (base manifest lists tier job; executed by run-gate-tier.shs --tier job)"
+            exit 0
           fi
+          p_work=$(mktemp -d "$RUNNER_TEMP/legacy-selftests.XXXXXX")
+          p_active="$p_work/active"; : > "$p_active"
+          p_fail=0
+          p_jobs=8
+          p_reap() {
+            while :; do
+              _n=0; _buf=""; _reaped=0
+              while IFS=" " read -r _pid _name; do
+                [ -n "$_pid" ] || continue
+                if kill -0 "$_pid" 2>/dev/null; then
+                  _buf="$_buf$_pid $_name
+          "
+                  _n=$((_n + 1))
+                else
+                  wait "$_pid"; _rc=$?
+                  _reaped=1
+                  if [ "$_rc" -ne 0 ]; then
+                    echo "=== FAIL legacy selftest: $_name (exit $_rc) ==="
+                    cat "$p_work/$_name.log" 2>/dev/null || true
+                    p_fail=1
+                  fi
+                fi
+              done < "$p_active"
+              [ "$_reaped" -eq 0 ] || printf '%s' "$_buf" > "$p_active"
+              [ "$_n" -lt "$1" ] && break
+              sleep 0.05 2>/dev/null || sleep 1
+            done
+          }
+          p_run_t() {
+            _t=$1; _name=$2; shift 2
+            p_reap "$p_jobs"
+            timeout "$_t" "$@" </dev/null >"$p_work/$_name.log" 2>&1 &
+            echo "$! $_name" >> "$p_active"
+          }
+          # Longest first so workers finish together.
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            case "$BASE_REF" in
+              release/*|release_phase3)
+                p_run_t 180 release-base-revalidate sh scripts/check/release-base-revalidate.shs --selftest ;;
+            esac
+          fi
+          p_run_t 180 simpleos-acceptance-failures sh test/01_unit/scripts/simpleos_acceptance_failures_test.shs --with-matrix
+          p_run_t 90 merge-tree-size-base sh test/01_unit/scripts/merge_tree_size_base_test.shs
+          p_run_t 60 gh-pr-sdn-reseal sh test/01_unit/scripts/gh_pr_sdn_reseal_test.shs
+          p_run_t 60 release-seal-race sh test/01_unit/scripts/release_seal_race_test.shs
+          p_run_t 60 release-seals-range sh scripts/check/release-seals-range.shs --selftest
+          p_run_t 60 merge-group-trusted-tier sh scripts/check/tests/merge-group-trusted-tier-test.shs
+          p_run_t 60 pr-trusted-candidate-tier sh scripts/check/tests/pr-trusted-candidate-tier-test.shs
+          p_run_t 30 seal-committed-inventory sh test/01_unit/scripts/seal_committed_inventory_test.shs
+          p_run_t 30 seal-hash-verdict sh test/01_unit/scripts/seal_hash_verdict_test.shs
+          p_run_t 30 release-merge-seal-tree sh test/01_unit/scripts/release_merge_seal_tree_test.shs
+          p_run_t 30 gh-pr-sdn-inventory sh test/01_unit/scripts/gh_pr_sdn_inventory_test.shs
+          p_run_t 30 gh-pr-sdn-sync-seals sh test/01_unit/scripts/gh_pr_sdn_sync_seals_test.shs
+          p_run_t 30 gh-pr-sdn-race sh test/01_unit/scripts/gh_pr_sdn_race_test.shs
+          p_run_t 30 todo-seal-sidecar-count sh test/01_unit/scripts/todo_seal_sidecar_count_test.shs
+          p_run_t 30 native-extern-fabrication sh scripts/check/check-native-extern-fabrication.shs --selftest
+          p_run_t 30 browser-conformance sh scripts/check/check-simple-web-browser-conformance-contract.shs
+          p_run_t 30 core-lib-purity sh scripts/check/check-core-lib-purity.shs
+          p_run_t 30 nvme-wrapper-selftest sh scripts/check/check-nvme-baremetal-wrapper-coverage.shs --self-test
+          p_run_t 30 nvme-wrapper-strict sh scripts/check/check-nvme-baremetal-wrapper-coverage.shs --strict
+          p_run_t 30 codex-run-guard sh scripts/check/codex-run-guard-test.shs
+          p_run_t 30 gui-widget-coverage env REPORT_PATH=build/gui_widget_rendering_fixture_coverage/report.md sh scripts/check/check-gui-widget-rendering-fixture-coverage.shs
+          p_run_t 30 gui-widget-inventory sh test/01_unit/scripts/gui_widget_inventory_test.shs
+          p_run_t 60 process-parent-death sh scripts/check/check-process-parent-death-c.shs
+          p_run_t 60 engine2d-simd-c-kernels env ENGINE2D_ROW_SCHEDULING_SKIP_PERF=1 sh scripts/check/check-engine2d-simd-c-kernels.shs
+          p_run_t 45 bootstrap-timeout-env sh scripts/check/check-bootstrap-timeout-env-overridable.shs
+          p_run_t 30 runtime-rocm-provider sh scripts/check/check-runtime-rocm-provider.shs
+          p_run_t 30 bug-record-inventory sh test/01_unit/scripts/bug_record_inventory_test.shs
+          p_run_t 60 sosix-evidence-failures sh test/01_unit/scripts/sosix_evidence_failures_test.shs
+          p_run_t 30 host-digest-exit sh test/01_unit/scripts/host_digest_exit_test.shs
+          p_run_t 60 bootstrap-reason-receipt sh scripts/check/check-bootstrap-reason-receipt-guard.shs
+          p_run_t 60 bootstrap-stage2-sanity sh scripts/check/check-bootstrap-stage2-sanity-gate.shs
+          p_run_t 60 bootstrap-native-timeout sh scripts/check/check-bootstrap-native-build-timeout-contract.shs
+          p_run_t 60 bootstrap-stage2-hir-vector sh test/01_unit/scripts/bootstrap_stage2_hir_vector_test.shs
+          p_run_t 60 bootstrap-cold-stage3-receipt sh test/01_unit/scripts/bootstrap_cold_stage3_receipt_test.shs
+          p_run_t 60 scan-guard-vacuity sh scripts/check/check-scan-guard-vacuity.shs
+          p_run_t 60 fpga-freshness sh test/01_unit/scripts/fpga_freshness_test.shs
+          p_run_t 60 simpleos-matrix-inventory sh test/01_unit/scripts/simpleos_matrix_inventory_test.shs
+          p_run_t 60 spec-layout-inventory sh test/01_unit/scripts/spec_layout_inventory_test.shs
+          p_run_t 60 tool-lookup sh test/01_unit/scripts/tool_lookup_test.shs
+          p_run_t 60 wm-provider-freshness sh test/01_unit/scripts/wm_provider_freshness_test.shs
+          p_run_t 60 wm-manifest-inventory sh test/01_unit/scripts/wm_manifest_inventory_test.shs
+          p_run_t 60 evidence-failure sh test/01_unit/scripts/evidence_failure_test.shs
+          p_run_t 60 todo-db-ids sh test/01_unit/scripts/todo_db_ids_test.shs
+          p_run_t 30 open-bug-todos-selftest sh scripts/check/check-open-bug-todos.shs --selftest
+          p_run_t 60 rtl-inventory sh test/01_unit/scripts/rtl_inventory_test.shs
+          p_run_t 60 nand-inventory sh test/01_unit/scripts/nand_inventory_test.shs
+          p_run_t 60 rv32-nand-link sh test/01_unit/scripts/rv32_nand_link_test.shs
+          p_run_t 60 renderdoc-inventory sh test/01_unit/scripts/renderdoc_inventory_test.shs scripts/check/check-renderdoc-capture-inventory.shs
+          p_run_t 60 freebsd-hash-inventory sh test/01_unit/scripts/freebsd_hash_inventory_test.shs
+          p_run_t 60 fpga-manifest-inventory sh test/01_unit/scripts/fpga_manifest_inventory_test.shs
+          p_run_t 60 render-inventory sh test/01_unit/scripts/render_inventory_test.shs scripts/check/check-render-evidence-inventory.shs
+          p_run_t 60 mci-inventory sh test/01_unit/scripts/mci_inventory_test.shs
+          p_run_t 60 gui-artifact-inventory sh test/01_unit/scripts/gui_artifact_inventory_test.shs
+          p_run_t 60 gtk-inventory sh test/01_unit/scripts/gtk_inventory_test.shs
+          p_run_t 60 bootstrap-portability-scan sh test/01_unit/scripts/bootstrap_portability_scan_test.shs
+          p_run_t 60 div-geometry-scan sh test/01_unit/scripts/div_geometry_scan_test.shs
+          p_run_t 60 web-size-scan sh test/01_unit/scripts/web_size_scan_test.shs
+          p_run_t 60 api-seed-inventories sh test/fixtures/check/api_seed_inventories.shs
+          p_run_t 60 caret-plan-inventory sh test/fixtures/check/caret_plan_inventory.shs
+          p_run_t 60 extern-inventory sh test/fixtures/check/extern_inventory.shs
+          p_run_t 60 jit-observer-bridges sh test/fixtures/check/jit_observer_bridges.shs
+          p_run_t 60 llm-public-inventory sh test/fixtures/check/llm_public_inventory.shs
+          p_run_t 60 native-cache-inventory sh test/fixtures/check/native_cache_inventory.shs
+          p_run_t 60 portability-inventory sh test/fixtures/check/portability_inventory.shs
+          p_run_t 60 bodyless-block-parity sh test/fixtures/check/bodyless_block_parity.shs
+          p_run_t 60 sffi-io-owners sh test/fixtures/check/sffi_io_owners.shs
+          p_run_t 60 sffi-cache-owners sh test/fixtures/check/sffi_cache_owners.shs
+          p_run_t 60 sffi-clock-owners sh test/fixtures/check/sffi_clock_owners.shs
+          p_run_t 60 sffi-child-verdicts sh test/fixtures/check/sffi_child_verdicts.shs
+          p_run_t 60 sffi-revision-inventory sh test/fixtures/check/sffi_revision_inventory.shs
+          p_reap 1
+          rm -rf "$p_work"
+          if [ "$p_fail" -ne 0 ]; then
+            echo "legacy selftests: FAIL — one or more selftests failed"
+            exit 1
+          fi
+          echo "legacy selftests: PASS"
 
       - name: Fast push-tier and contract gates on the PR range
         shell: sh
@@ -895,11 +888,36 @@ jobs:
           _unified_pid=""
           _perm_pid=""
           _pid_frozen=""
+          _pid_job_tier=""
+          _pid_llvm_nm=""
+          _pid_capsule=""
+          _pid_copy_closure=""
+          _pid_land_range=""
+
+          _jt_has() {
+            [ -s "$RUNNER_TEMP/job-tier-list" ] &&
+              grep -Eq "^[[:space:]]*$1,[[:space:]]*job," "$RUNNER_TEMP/job-tier-list"
+          }
+
+          # Overlap tier `job` (PR's own selftest/fixture scripts, listed by
+          # base) with tier `local` below. All .git fetches already finished in
+          # pr-range-exact-fetch.shs above.
+          if [ -s "$RUNNER_TEMP/job-tier-list" ] && grep -q '^ *job-[^,]*, job,' "$RUNNER_TEMP/job-tier-list"; then
+            _jt_list=${BASE_SHA:-$QUEUE_BASE_SHA}
+            [ -n "$_jt_list" ] && [ ! -s "$RUNNER_TEMP/release-promotion-admitted" ] || _jt_list=$(git rev-parse HEAD)
+            (
+              sh scripts/check/run-gate-tier.shs --tier job --ref HEAD --base "$_jt_list" --range "$_jt_list..HEAD" \
+                --manifest-rev "$_jt_list" --jobs 8 --budget 240
+            ) >"$RUNNER_TEMP/fg-job-tier.log" 2>&1 </dev/null &
+            _pid_job_tier=$!
+          fi
 
           if [ "$_promoted" -eq 0 ] && [ -n "$BASE_SHA" ] && [ -n "$HEAD_SHA" ]; then
             (
               set -e
-              sh scripts/check/check-protected-bootstrap-user-permission.shs --selftest
+              if ! _jt_has job-protected-bootstrap-permission-selftest; then
+                sh scripts/check/check-protected-bootstrap-user-permission.shs --selftest
+              fi
               _perm_script="scripts/check/check-protected-bootstrap-user-permission.shs"
               if git cat-file -e "$BASE_SHA:scripts/check/check-protected-bootstrap-user-permission.shs" 2>/dev/null; then
                 git show "$BASE_SHA:scripts/check/check-protected-bootstrap-user-permission.shs" > "$RUNNER_TEMP/check-protected-bootstrap-user-permission.base.shs"
@@ -909,7 +927,7 @@ jobs:
                 --base "$BASE_SHA" --head "$HEAD_SHA" --require-permission
             ) >"$RUNNER_TEMP/fg-bootstrap-perm.log" 2>&1 </dev/null &
             _perm_pid=$!
-          elif [ "$_promoted" -eq 0 ]; then
+          elif [ "$_promoted" -eq 0 ] && ! _jt_has job-protected-bootstrap-permission-selftest; then
             (
               sh scripts/check/check-protected-bootstrap-user-permission.shs --selftest
             ) >"$RUNNER_TEMP/fg-bootstrap-perm.log" 2>&1 </dev/null &
@@ -919,7 +937,9 @@ jobs:
           if [ "$_promoted" -eq 0 ] && [ -n "$BASE_SHA" ] && [ -n "$HEAD_SHA" ]; then
             (
               set -e
-              sh scripts/check/check-frozen-migrated-sources.shs --selftest
+              if ! _jt_has job-frozen-migrated-sources-selftest; then
+                sh scripts/check/check-frozen-migrated-sources.shs --selftest
+              fi
               _frozen_script="scripts/check/check-frozen-migrated-sources.shs"
               _frozen_manifest="config/check/frozen_migrated_sources.sdn"
               if git cat-file -e "$BASE_SHA:scripts/check/check-frozen-migrated-sources.shs" 2>/dev/null; then
@@ -934,35 +954,44 @@ jobs:
                 --range "$_candidate_range"
             ) >"$RUNNER_TEMP/fg-frozen-migrated.log" 2>&1 </dev/null &
             _pid_frozen=$!
-          elif [ "$_promoted" -eq 0 ]; then
+          elif [ "$_promoted" -eq 0 ] && ! _jt_has job-frozen-migrated-sources-selftest; then
             (
               sh scripts/check/check-frozen-migrated-sources.shs --selftest
             ) >"$RUNNER_TEMP/fg-frozen-migrated.log" 2>&1 </dev/null &
             _pid_frozen=$!
           fi
 
-          (
-            sh scripts/check/check-llvm-nm-resolve-selftest.shs &&
-            sh test/fixtures/check/runtime_link_inputs.shs &&
-            sh test/fixtures/check/partial_guard_inventory.shs &&
-            sh test/fixtures/check/runtime_inventory.shs
-          ) >"$RUNNER_TEMP/fg-llvm-nm.log" 2>&1 </dev/null &
-          _pid_llvm_nm=$!
+          if ! _jt_has job-llvm-nm-resolve || ! _jt_has job-runtime-link-inputs || ! _jt_has job-partial-guard-inventory || ! _jt_has job-runtime-inventory; then
+            (
+              set -e
+              _jt_has job-llvm-nm-resolve || sh scripts/check/check-llvm-nm-resolve-selftest.shs
+              _jt_has job-runtime-link-inputs || sh test/fixtures/check/runtime_link_inputs.shs
+              _jt_has job-partial-guard-inventory || sh test/fixtures/check/partial_guard_inventory.shs
+              _jt_has job-runtime-inventory || sh test/fixtures/check/runtime_inventory.shs
+            ) >"$RUNNER_TEMP/fg-llvm-nm.log" 2>&1 </dev/null &
+            _pid_llvm_nm=$!
+          fi
 
-          (
-            sh scripts/check/check-pure-provider-runtime-capsule.shs --selftest
-          ) >"$RUNNER_TEMP/fg-capsule.log" 2>&1 </dev/null &
-          _pid_capsule=$!
+          if ! _jt_has job-pure-provider-capsule-selftest; then
+            (
+              sh scripts/check/check-pure-provider-runtime-capsule.shs --selftest
+            ) >"$RUNNER_TEMP/fg-capsule.log" 2>&1 </dev/null &
+            _pid_capsule=$!
+          fi
 
-          (
-            sh scripts/check/check-bootstrap-sandbox-copy-closure.shs
-          ) >"$RUNNER_TEMP/fg-copy-closure.log" 2>&1 </dev/null &
-          _pid_copy_closure=$!
+          if ! _jt_has job-bootstrap-sandbox-copy-closure; then
+            (
+              sh scripts/check/check-bootstrap-sandbox-copy-closure.shs
+            ) >"$RUNNER_TEMP/fg-copy-closure.log" 2>&1 </dev/null &
+            _pid_copy_closure=$!
+          fi
 
-          (
-            sh scripts/check/check-land-target-range.shs
-          ) >"$RUNNER_TEMP/fg-land-range.log" 2>&1 </dev/null &
-          _pid_land_range=$!
+          if ! _jt_has job-land-target-range; then
+            (
+              sh scripts/check/check-land-target-range.shs
+            ) >"$RUNNER_TEMP/fg-land-range.log" 2>&1 </dev/null &
+            _pid_land_range=$!
+          fi
 
           _run_unified=0
           if [ "$_promoted" -eq 1 ]; then
@@ -1126,6 +1155,7 @@ jobs:
             fi
           }
 
+          wait_bg "$_pid_job_tier" "Job tier (base-listed PR-script selftests)" "$RUNNER_TEMP/fg-job-tier.log"
           wait_bg "$_pid_llvm_nm" "LLVM nm resolver self-test" "$RUNNER_TEMP/fg-llvm-nm.log"
           wait_bg "$_pid_capsule" "Pure provider runtime capsule admission contract controls" "$RUNNER_TEMP/fg-capsule.log"
           wait_bg "$_pid_copy_closure" "Bootstrap sandbox copy-list closure gate" "$RUNNER_TEMP/fg-copy-closure.log"
@@ -1142,17 +1172,6 @@ jobs:
             echo "fast-gates: one or more background contract gates failed"
             exit 1
           fi
-
-      - name: Exercise concurrent release seal updates
-        shell: sh
-        run: |
-          timeout 60 sh test/01_unit/scripts/release_seal_race_test.shs
-          timeout 60 sh scripts/check/release-seals-range.shs --selftest
-
-      - name: Selftest the release base revalidator
-        if: github.event_name == 'pull_request' && (startsWith(github.base_ref, 'release/') || github.base_ref == 'release_phase3')
-        shell: sh
-        run: timeout 180 sh scripts/check/release-base-revalidate.shs --selftest
 
       # A verdict never vouches for a merge result that was not checked. The
       # gates above judged merge(event base, head). When the release tip is
