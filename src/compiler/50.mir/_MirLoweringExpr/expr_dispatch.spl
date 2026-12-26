@@ -2,7 +2,7 @@ use lazy compiler.common.data.collection_site_alt_v1.{site_alt_i64_bool_has_v1}
 use compiler.mir._MirLoweringExpr.array_accessor_plain_v1.*
 use compiler.hir.presence_tested_symbols_v1.{hir_is_list_accessor_v1, hir_operator_reads_value_v1, hir_option_method_name_v1}
 use compiler.mir.mir_instruction_support.{MirCallOrigin}
-use compiler.hir.custom_primitive_symbol_v1.{custom_primitive_tag_of_bound_symbol_v1, custom_primitive_key_of_symbol_v1, custom_primitive_layout_v1}
+use compiler.hir.custom_primitive_symbol_v1.{custom_primitive_tag_of_bound_symbol_v1, custom_primitive_key_of_symbol_v1, custom_primitive_layout_v1, custom_primitive_bound_or_key_v1}
 use compiler.frontend.core.unit_constraint.{unit_mark_method_v1, unit_constraint_find, unit_constraint_min_text, unit_constraint_max_text, unit_constraint_predicate, unit_constraint_violation_message, unit_radix_bound_bits}
 use std.common.text.{parse_i64}
 # Explicit payload owners survive import-surface projection.
@@ -8551,6 +8551,25 @@ impl MirLowering:
                             if val result_hir = self.find_local_hir_type(result.id):
                                 if val narrowed_result = self.option_payload_for_plain_sink(result, result_hir):
                                     result = narrowed_result
+                match found_return.kind:
+                    case HirTypeKind.Named(ret_type_sym, _):
+                        # Mirror function_lowering.spl's implicit tail-return
+                        # copy: explicit `return` of a value struct from a
+                        # place/alias-yielding expression must return a fresh
+                        # copy, not the holder's storage. Classes (reference),
+                        # units/newtypes (Decision 2026-12-25), @no_gc(strict),
+                        # and move/short transfers stay uncopied.
+                        if not self.nogc_strict and mir_expr_kind_may_alias_place(rv.kind):
+                            val ret_moves = self.ownership_assignment_requires_move(result, rv.kind, rv.span)
+                            val ret_is_short = self.ownership_assignment_is_short(result)
+                            if not ret_moves and not ret_is_short:
+                                if val ret_sym = self.symbols.get_symbol_raw(ret_type_sym.id):
+                                    if ret_sym.kind == SymbolKind.Struct:
+                                        val ret_layout = self.struct_value_layout_key(ret_sym)
+                                        if ret_layout != "" and not custom_primitive_bound_or_key_v1(self.symbols, mir_expr_symbol_id_value(ret_type_sym), ret_layout):
+                                            if val copied_ret = self.maybe_copy_struct_value(result, Some(ret_layout), true):
+                                                result = copied_ret
+                    case _: ()
             br = self.builder
             # WP-E: an explicit `return expr` is a real control-flow exit --
             # drop every still-owned resource local except `result` itself,
