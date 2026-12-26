@@ -2123,21 +2123,20 @@ impl MirLowering:
         if not mapper_callable:
             return None
         val active_payload = self.builtin_result_payload(receiver_local, source_hir, source_mir, source_owner)
+        val arg_hir = self.find_local_hir_type(active_payload.id) ?? source_hir
         val saved_ids = self.local_symbol_ids
         val saved_values = self.local_symbol_values
         val saved_index_slots = self.local_symbol_index_slots
         var mapper_syms = self.symbols
-        val synth_param_sym = mapper_syms.define("__result_map_arg_{active_payload.id}", SymbolKind.Variable, Some(source_hir), mapper_expr.span, Visibility.Private, false, None)
+        val synth_param_sym = mapper_syms.define_with_binding("__result_map_arg_{active_payload.id}", SymbolKind.Variable, Some(arg_hir), mapper_expr.span, Visibility.Private, false, None, false)
         self.symbols = mapper_syms
         self.bind_local(synth_param_sym.id, active_payload)
-        val synth_arg = HirExpr(kind: HirExprKind.Var(synth_param_sym), has_type_: true, type_: source_hir, span: mapper_expr.span)
+        val synth_arg = HirExpr(kind: HirExprKind.Var(synth_param_sym), has_type_: true, type_: arg_hir, span: mapper_expr.span)
         val called = self.lower_call(mapper_expr, [HirCallArg(has_name: false, name: "", value: synth_arg, span: mapper_expr.span)])
         self.local_symbol_ids = saved_ids
         self.local_symbol_values = saved_values
         self.local_symbol_index_slots = saved_index_slots
-        var cleanup_syms = self.symbols
-        cleanup_syms.retract_symbol_rows_v1([synth_param_sym.id])
-        self.symbols = cleanup_syms
+        self.provider_type_relocation_journal.push(synth_param_sym.id)
         Some(called)
 
     me lower_result_combinator(receiver: HirExpr, method: text, args: [HirCallArg], result_type: HirType, prelowered: LocalId, has_prelowered: bool) -> LocalId:
@@ -2254,11 +2253,11 @@ impl MirLowering:
         var mapped_hir_opt: HirType? = None
         if mapper_ok:
             mapped_hir_opt = self.builtin_result_mapper_hir_type(mapped, receiver.span)
-            if mapped_hir_opt == None and named_mapper_sym.id >= 0:
+            if mapped_hir_opt == None and named_mapper_sym.id >= 0 and self.find_local_hir_type(mapped.id) == None:
                 if val declared_ret = self.resolved_call_hir_return_type(named_mapper_sym):
                     if self.builtin_result_payload_mir(declared_ret) != None:
                         self.remember_local_hir_type(mapped.id, declared_ret, 0, 0)
-                        mapped_hir_opt = Some(declared_ret)
+                        mapped_hir_opt = self.builtin_result_mapper_hir_type(mapped, receiver.span)
             if mapped_hir_opt != None:
                 if self.builtin_result_payload_mir(mapped_hir_opt ?? HirType(kind: HirTypeKind.Error, span: receiver.span)) == None:
                     mapped_hir_opt = None

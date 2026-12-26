@@ -107,7 +107,7 @@ static void expect_oob_trap(SplArray* array, int64_t idx, int64_t len, const cha
 }
 
 static void check_storage(SplArray* arr, const char* label) {
-    const uint8_t want[4] = { 10, 20, 30, 250 };
+    const uint8_t want[4] = { 10, 24, 30, 248 };
     for (int64_t i = 0; i < 4; i++) {
         CHECK(rt_array_u8_index_checked(arr, i) == want[i],
               "%s: idx %lld expected %u", label, (long long)i, (unsigned)want[i]);
@@ -121,7 +121,7 @@ static void check_storage(SplArray* arr, const char* label) {
 }
 
 int main(void) {
-    const uint8_t vals[4] = { 10, 20, 30, 250 };
+    const uint8_t vals[4] = { 10, 24, 30, 248 };
 
     /* 1. Packed BYTES [u8] */
     SplArray* bytes = rt_byte_array_new(4);
@@ -131,7 +131,7 @@ int main(void) {
 
     /* 2. Legacy rt_bytes_u8_at stays unchanged */
     CHECK(rt_bytes_u8_at(bytes, 0) == 10, "legacy pos 0");
-    CHECK(rt_bytes_u8_at(bytes, -1) == 250, "legacy neg -1");
+    CHECK(rt_bytes_u8_at(bytes, -1) == 248, "legacy neg -1");
     CHECK(rt_bytes_u8_at(bytes, -4) == 10, "legacy neg -4");
     CHECK(rt_bytes_u8_at(bytes, -5) == 0, "legacy oob -5 returns 0");
     CHECK(rt_bytes_u8_at(bytes, 4) == 0, "legacy oob 4 returns 0");

@@ -5485,3 +5485,57 @@ fn object_unscoped_answers_the_creation_owner() {
         rt_free(free_block);
     }
 }
+
+#[test]
+fn rt_array_u8_index_checked_packed_and_tagged_parity() {
+    let vals: [i64; 5] = [0, 8, 24, 30, 248];
+
+    // 1. Packed BYTES [u8]
+    let bytes = super::rt_byte_array_new(vals.len() as u64);
+    for &v in &vals {
+        assert!(super::rt_typed_bytes_u8_push(bytes, v));
+    }
+    for (i, &want) in vals.iter().enumerate() {
+        assert_eq!(super::rt_array_u8_index_checked(bytes, i as i64), want);
+        assert_eq!(
+            super::rt_array_u8_index_checked(bytes, i as i64 - vals.len() as i64),
+            want
+        );
+    }
+
+    // 2. Word-backed U64_PACKED (includes multiples of 8: 0, 8, 24, 248)
+    let words = super::rt_array_new_with_cap_u64(vals.len() as i64);
+    for &v in &vals {
+        assert!(super::rt_typed_words_u64_push(words, v));
+    }
+    for (i, &want) in vals.iter().enumerate() {
+        assert_eq!(super::rt_array_u8_index_checked(words, i as i64), want);
+        assert_eq!(
+            super::rt_array_u8_index_checked(words, i as i64 - vals.len() as i64),
+            want
+        );
+    }
+
+    // 3. Tagged array (inline ints + negative wrap)
+    let tagged = super::rt_array_new(vals.len() as u64);
+    for &v in &vals {
+        assert!(super::rt_array_push(tagged, RuntimeValue::from_int(v)));
+    }
+    for (i, &want) in vals.iter().enumerate() {
+        assert_eq!(super::rt_array_u8_index_checked(tagged, i as i64), want);
+        assert_eq!(
+            super::rt_array_u8_index_checked(tagged, i as i64 - vals.len() as i64),
+            want
+        );
+    }
+
+    // 4. Tagged array with boxed HeapInt (wide u64 / i64)
+    let heap_arr = super::rt_array_new(2);
+    let big_u = (1u64 << 62) | 0xF8;
+    let big_i = -(1i64 << 62) + 24;
+    assert!(super::rt_array_push(heap_arr, RuntimeValue::from_u64(big_u)));
+    assert!(super::rt_array_push(heap_arr, RuntimeValue::from_int(big_i)));
+    assert_eq!(super::rt_array_u8_index_checked(heap_arr, 0), (big_u & 0xFF) as i64);
+    assert_eq!(super::rt_array_u8_index_checked(heap_arr, 1), big_i & 0xFF);
+    assert_eq!(super::rt_array_u8_index_checked(heap_arr, -1), big_i & 0xFF);
+}

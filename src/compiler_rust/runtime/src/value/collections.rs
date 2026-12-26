@@ -2311,7 +2311,7 @@ pub extern "C" fn rt_array_u8_index_checked(array: RuntimeValue, index: i64) -> 
     });
     unsafe {
         let len = (*arr).len as i64;
-        if len <= 0 {
+        if len <= 0 || (*arr).data.is_null() {
             report_index_oob(index, len);
         }
         let idx = normalize_index(index, len);
@@ -2321,7 +2321,16 @@ pub extern "C" fn rt_array_u8_index_checked(array: RuntimeValue, index: i64) -> 
         if (*arr).is_byte_packed() {
             return *((*arr).data as *const u8).add(idx as usize) as i64;
         }
+        if (*arr).is_u64_packed() {
+            return (*((*arr).data as *const u64).add(idx as usize) & 0xFF) as i64;
+        }
         let value = (*arr).as_slice()[idx as usize];
+        if let Some(u) = value.as_heap_u64() {
+            return (u & 0xFF) as i64;
+        }
+        if let Some(i) = value.as_heap_i64() {
+            return i & 0xFF;
+        }
         if value.is_int() {
             return value.as_int() & 0xFF;
         }
