@@ -62,7 +62,7 @@ use compiler.common.dependency.visibility.{Visibility}
 use compiler.blocks.value.BlockValue
 use compiler.mir.mir_instructions.{MirPlace}
 use compiler.mir.mir_instruction_support.{MirUnaryOp}
-use compiler.mir.mir_lowering_types.{MirLowering, MirError, mir_type_map_without}
+use compiler.mir.mir_lowering_types.{MirLowering, MirError, mir_type_map_without, i64_map_without}
 use compiler.backend.gpu_intrinsics.{is_gpu_intrinsic}
 use compiler.mir.mir_types.{MirType}
 use compiler.mir.mir_types.{LocalId}  # explicit: a glob is not an import-origin for surface projection
@@ -1982,7 +1982,7 @@ impl MirLowering:
             case HirTypeKind.Optional(_):
                 # The word is the payload's own Option handle or nil: presence
                 # is that Option's, not the variant tag's.
-                self.presence_word_locals.remove(projected.id)
+                self.presence_word_locals = i64_map_without(self.presence_word_locals, projected.id)
                 self.remember_local_hir_type(projected.id, ok_type, 0, 0)
             case _: ()
         projected
@@ -13841,15 +13841,20 @@ impl MirLowering:
                                 right_value = self.box_runtime_value(right_local)
                         elif val nested_opt = coalesce_nested_optional:
                             if not self.option_value_locals.contains(right_value.id):
-                                var nested_scalar = false
-                                match nested_opt.kind:
-                                    case HirTypeKind.Optional(nested_inner):
-                                        nested_scalar = hir_type_is_plain_scalar(nested_inner)
-                                    case _: ()
-                                if nested_scalar:
-                                    right_value = self.emit_option_handle_with_disc(right_value, nested_opt, 0)
-                                else:
+                                if self.nil_locals.contains(right_value.id) or self.option_none_locals.contains(right_value.id) or self.enum_payload_is_builtin_none(right):
+                                    right_value = self.emit_option_handle_with_disc(right_value, nested_opt, 1)
+                                elif self.local_declared_hir_type_is_optional(right_value.id) or self.presence_word_bit(right_value.id) >= 0:
                                     right_value = self.ensure_option_handle(right_value, nested_opt)
+                                else:
+                                    var nested_scalar = false
+                                    match nested_opt.kind:
+                                        case HirTypeKind.Optional(nested_inner):
+                                            nested_scalar = hir_type_is_plain_scalar(nested_inner)
+                                        case _: ()
+                                    if nested_scalar:
+                                        right_value = self.emit_option_handle_with_disc(right_value, nested_opt, 0)
+                                    else:
+                                        right_value = self.ensure_option_handle(right_value, nested_opt)
                         elif coalesce_erased_type_param != None:
                             right_value = self.box_runtime_value(right_local)
                         else:
