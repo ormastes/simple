@@ -443,10 +443,10 @@ fn test_any_cast_int_text_is_code_point() {
 
 #[test]
 fn test_any_cast_and_unbox_float_checked_and_char_to_string() {
-    assert_eq!(super::rt_any_cast_float_checked(RuntimeValue::from_int(7), 64), 7.0);
-    assert_eq!(super::rt_any_cast_float_checked(RuntimeValue::from_float(2.5), 64), 2.5);
-    assert_eq!(super::rt_any_cast_float_checked(RuntimeValue::from_bool(true), 64), 1.0);
-    assert_eq!(super::rt_any_cast_float_checked(RuntimeValue::from_bool(false), 64), 0.0);
+    assert_eq!(super::rt_any_cast_float_checked(RuntimeValue::from_int(7), 64).as_float(), 7.0);
+    assert_eq!(super::rt_any_cast_float_checked(RuntimeValue::from_float(2.5), 64).as_float(), 2.5);
+    assert_eq!(super::rt_any_cast_float_checked(RuntimeValue::from_bool(true), 64).as_float(), 1.0);
+    assert_eq!(super::rt_any_cast_float_checked(RuntimeValue::from_bool(false), 64).as_float(), 0.0);
     assert_eq!(super::rt_any_cast_float_checked(RuntimeValue::from_u64(42), 32).as_float(), 42.0);
     assert_eq!(super::rt_any_cast_float_checked(RuntimeValue::from_int(7), -64).as_float(), 7.0);
     assert_eq!(super::rt_any_cast_float_checked(RuntimeValue::from_float(3.25), -64).as_float(), 3.25);
