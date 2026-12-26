@@ -403,6 +403,67 @@ impl MirLowering:
         val untyped = self.lower_untyped_enum_payload_expression(untyped_owner, given)
         Some(self.decode_scalar_call_arm_v1(untyped, [], None, true))
 
+    fn enum_payload_is_option_some_expr_v1(expression: HirExpr) -> bool:
+        """True when `expression` constructs builtin `Option.Some(x)` (bare
+        `Some(x)` not shadowed by a local, qualified `Option.Some(x)`, or
+        `EnumLit(Option, "Some", [x])`)."""
+        if not self.enum_variant_index.contains("Option"):
+            return false
+        match expression.kind:
+            case HirExprKind.Call(callee, args, _):
+                if args.len() != 1: return false
+                match callee.kind:
+                    case HirExprKind.NamedVar(some_symbol, some_name):
+                        return some_name == "Some" and self.find_local(some_symbol.id).id < 0
+                    case HirExprKind.Var(some_symbol):
+                        if val sym = self.symbols.get_symbol_raw(some_symbol.id):
+                            return sym.name == "Some" and self.find_local(some_symbol.id).id < 0
+                        return false
+                    case _: return false
+            case HirExprKind.MethodCall(receiver, method, args, _):
+                if method != "Some" or args.len() != 1: return false
+                match receiver.kind:
+                    case HirExprKind.NamedVar(opt_symbol, opt_name):
+                        return opt_name == "Option" and self.find_local(opt_symbol.id).id < 0
+                    case HirExprKind.Var(opt_symbol):
+                        if val sym = self.symbols.get_symbol_raw(opt_symbol.id):
+                            return sym.name == "Option" and self.find_local(opt_symbol.id).id < 0
+                        return false
+                    case _: return false
+            case HirExprKind.EnumLit(enum_ty, variant, Some(HirEnumPayload.Tuple(values))):
+                if variant != "Some" or values.len() != 1: return false
+                match enum_ty.kind:
+                    case HirTypeKind.Named(opt_sym, _):
+                        return self.symbols.symbol_name_scalar_raw(opt_sym.id) == "Option"
+                    case _: return false
+            case _: false
+
+    fn enum_payload_needs_contextual_inner_v1(expected: HirType, expression: HirExpr) -> bool:
+        """True when `expression` is a contextual literal (or nested `Some(...)`)
+        that needs `expected` pushed down during enum payload lowering."""
+        match expected.kind:
+            case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_):
+                match expression.kind:
+                    case HirExprKind.ArrayLit(_, _): return true
+                    case _: return false
+            case HirTypeKind.Dict(_, _):
+                match expression.kind:
+                    case HirExprKind.DictLit(_, _, _): return true
+                    case _: return false
+            case HirTypeKind.Char:
+                match expression.kind:
+                    case HirExprKind.CharLit(_): return true
+                    case HirExprKind.StringLit(s_ch, None):
+                        return mir_single_scalar_code_point(s_ch).is_some()
+                    case _: return false
+            case HirTypeKind.Optional(nested_inner):
+                if self.enum_payload_is_builtin_none(expression):
+                    return false
+                if self.enum_payload_is_option_some_expr_v1(expression):
+                    return true
+                return self.enum_payload_needs_contextual_inner_v1(nested_inner, expression)
+            case _: false
+
     me lower_declared_enum_payload_expression(expected: HirType, expression: HirExpr) -> LocalId:
         # Context is passed down this literal tree only. Every child is lowered
         # once and checked before the container acquires its declared metadata.
@@ -421,6 +482,15 @@ impl MirLowering:
                             if val cp_ep = mir_single_scalar_code_point(s_ep):
                                 return self.emit_char_const_v1(cp_ep)
                         case _: ()
+                if not self.hir_type_mentions_type_param(opt_inner, self.symbols):
+                    if self.enum_payload_is_option_some_expr_v1(expression):
+                        val prev_expected_enum = self.expected_enum_construct_hir_type
+                        self.expected_enum_construct_hir_type = Some(expected)
+                        val lowered_some = self.lower_expr(expression)
+                        self.expected_enum_construct_hir_type = prev_expected_enum
+                        return lowered_some
+                    if self.enum_payload_needs_contextual_inner_v1(opt_inner, expression):
+                        return self.lower_declared_enum_payload_expression(opt_inner, expression)
             case HirTypeKind.Array(element, size):
                 match expression.kind:
                     case HirExprKind.ArrayLit(elements, _):
@@ -431,6 +501,14 @@ impl MirLowering:
                         # HIR stores a synthesized default element type on an
                         # unannotated empty array; it is not an ascription.
                         # Casts and typed variables stay on the ordinary path.
+                        val local = self.lower_array_lit(elements, Some(element))
+                        if not self.fatal_errors_since_v1(errors_before):
+                            self.remember_local_hir_type(local.id, expected, 0, 0)
+                        return local
+                    case _: ()
+            case HirTypeKind.Slice(element):
+                match expression.kind:
+                    case HirExprKind.ArrayLit(elements, _):
                         val local = self.lower_array_lit(elements, Some(element))
                         if not self.fatal_errors_since_v1(errors_before):
                             self.remember_local_hir_type(local.id, expected, 0, 0)
@@ -593,6 +671,8 @@ impl MirLowering:
                 if enum_payload_hir_mir_alias_compatible(expected, actual_mir, self.symbols, self.canonical_type_symbols): return true
                 match optional_inner.kind:
                     case HirTypeKind.Str: return self.local_is_str(local)
+                    case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _):
+                        return enum_payload_hir_mir_alias_compatible(optional_inner, actual_mir, self.symbols, self.canonical_type_symbols)
                     case HirTypeKind.Named(optional_owner, _):
                         val optional_kind = enum_payload_nominal_kind(optional_owner, self.symbols)
                         if optional_kind == 1 or optional_kind == 2 or optional_kind == 3:
@@ -603,13 +683,13 @@ impl MirLowering:
 
     fn enum_payload_present_fills_optional(expected: HirType, actual: HirType) -> bool:
         # A present `T` fills a `T?` slot as its plain-nullable word. Only
-        # heap-handle payloads qualify (text, class/struct/enum): a raw scalar
-        # word may equal the nil sentinel.
+        # heap-handle payloads qualify (text, array/slice, dict, class/struct/enum):
+        # a raw scalar word may equal the nil sentinel.
         match expected.kind:
             case HirTypeKind.Optional(inner):
                 if not enum_payload_types_alias_compatible(inner, actual, self.symbols): return false
                 match inner.kind:
-                    case HirTypeKind.Str: return true
+                    case HirTypeKind.Str | HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _): return true
                     case HirTypeKind.Named(inner_owner, _):
                         val inner_kind = enum_payload_nominal_kind(inner_owner, self.symbols)
                         return inner_kind == 1 or inner_kind == 2 or inner_kind == 3
