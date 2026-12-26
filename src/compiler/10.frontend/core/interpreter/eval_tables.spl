@@ -14,12 +14,13 @@
 
 # Explicit owners for names the seed resolved through its flat namespace;
 # the pure-Simple HIR resolves per module and reported them as unresolved.
-use compiler.core.ast.{arm_get_pattern, decl_get_name, decl_get_param_types, decl_get_ret_type, expr_get}
+use compiler.core.ast.{arm_get_pattern, decl_get_is_pub, decl_get_name, decl_get_param_types, decl_get_ret_type, expr_get}
 use compiler.core.ast_expr.{EXPR_CALL, EXPR_FIELD_ACCESS, EXPR_IDENT}
 use compiler.core.interpreter.eval_state.{eval_warnings}
 use compiler.common.diagnostics.interpreter_policy_ids.{interpreter_policy_tag}
 use compiler.core.cfg_platform.{cfg_detect_os, cfg_detect_arch, cfg_detect_cpu, cfg_eval_key_value}
 use compiler.core.ast.{module_get_path}
+use std.io_runtime.{env_get_opt}
 use compiler.core.ast_types.{CoreExpr, CoreStmt, CoreDecl}
 use compiler.core.interpreter.hashmap.{HM_SIZE, hm_hash_text, hm_make_global_buckets}
 
@@ -52,6 +53,11 @@ var fib_source_names: [text] = []
 var fib_owners: [text] = []
 var fib_buckets: [i64] = []
 var fib_nexts: [i64] = []
+# How the binding came: 0 an item import, 1 a star import, 2 a star import of a
+# name that other star imports give too (their owners: fib_star_others).
+var fib_star: [i64] = []
+var fib_star_others: Dict<text, [text]> = {}
+var _star_import_reported: [text] = []
 # Bindings whose local name differs from the source name (`use m.{A as B}`).
 # Zero means no local name can alias a class, so a struct-table miss needs no
 # import-route probe (struct_resolve_for_caller hot path).
@@ -521,6 +527,9 @@ pub fn func_import_binding_reset():
     fib_owners = []
     fib_buckets = hm_make_global_buckets()
     fib_nexts = []
+    fib_star = []
+    fib_star_others = {}
+    _star_import_reported = []
     fib_alias_count = 0
     fib_class_alias_count = 0
     fib_class_alias_buckets = []
@@ -644,6 +653,7 @@ pub fn func_import_binding_register(caller: text, name: text, owner: text):
         if fib_callers[idx] == caller and fib_names[idx] == local_name:
             fib_source_names[idx] = source_name
             fib_owners[idx] = owner
+            fib_star[idx] = 0
             if source_name != local_name:
                 _fib_note_alias(local_name)
             return
@@ -653,22 +663,27 @@ pub fn func_import_binding_register(caller: text, name: text, owner: text):
     fib_names.push(local_name)
     fib_source_names.push(source_name)
     fib_owners.push(owner)
+    fib_star.push(0)
     fib_nexts.push(fib_buckets[bucket])
     fib_buckets[bucket] = new_idx
     if source_name != local_name:
         _fib_note_alias(local_name)
 
-pub fn func_import_binding_route(caller: text, name: text) -> (text, text):
+fn _fib_index(caller: text, name: text) -> i64:
     if fib_names.len() == 0 or fib_buckets.len() == 0:
-        return ("", "")
+        return -1
     val bucket = _hm_pair_bucket(caller, name)
     var idx = fib_buckets[bucket]
     while idx != -1:
         _eval_table_chain_probes = _eval_table_chain_probes + 1
         if fib_callers[idx] == caller and fib_names[idx] == name:
-            return (fib_owners[idx], fib_source_names[idx])
+            return idx
         idx = fib_nexts[idx]
-    ("", "")
+    -1
+
+pub fn func_import_binding_route(caller: text, name: text) -> (text, text):
+    val idx = _fib_index(caller, name)
+    if idx < 0: ("", "") else: (fib_owners[idx], fib_source_names[idx])
 
 pub fn func_import_binding_lookup(caller: text, name: text) -> text:
     func_import_binding_route(caller, name).0
@@ -699,6 +714,81 @@ fn func_resolve_for_caller_depth(caller: text, name: text, depth: i64) -> i64:
 
 pub fn func_resolve_for_caller(caller: text, name: text) -> i64:
     func_resolve_for_caller_depth(caller, name, 0)
+
+# A star import keeps the first owner of a name and notes every later one: an
+# item import still replaces the binding, and only a USE of the name reports.
+pub fn func_star_import_register(caller: text, exported: text, owner: text):
+    # `source:local` is bound under its local name.
+    val name = func_import_binding_names(exported).1
+    val idx = _fib_index(caller, name)
+    if idx < 0:
+        func_import_binding_register(caller, exported, owner)
+        fib_star[_fib_index(caller, name)] = 1
+        return
+    if fib_star[idx] == 0 or fib_owners[idx] == owner:
+        return
+    val key = caller + "|" + name
+    var others: [text] = []
+    if fib_star_others.has(key): others = fib_star_others[key]
+    if not others.contains(owner):
+        others.push(owner)
+        fib_star_others[key] = others
+    fib_star[idx] = 2
+
+pub val FUNC_LOOKUP_STAR_IMPORT_AMBIGUOUS: i64 = -4
+
+fn _star_import_pick(caller: text, name: text, chosen: i64, is_class: bool) -> (i64, text):
+    """What `name` means where star imports gave it to `caller`: the declaration,
+    and the message if two of them differ. One definition by two routes is no
+    conflict, and a `pub` function wins over one without it."""
+    if fib_star_others.len() == 0 or chosen < 0:
+        return (chosen, "")
+    val idx = _fib_index(caller, name)
+    if idx < 0 or fib_star[idx] != 2 or decl_owner_file_get(chosen) == caller:
+        return (chosen, "")
+    var best = chosen
+    var message = ""
+    for other in fib_star_others[caller + "|" + name]:
+        val did = if is_class: _struct_resolve_owned_depth(other, name, 0) else: func_resolve_for_caller_depth(other, name, 0)
+        if did < 0 or did == best:
+            continue
+        val is_pub = decl_get_is_pub(did)
+        val best_is_pub = decl_get_is_pub(best)
+        # A build takes every type for public, so `pub` decides for functions only.
+        if is_class or is_pub == best_is_pub:
+            val kind = if is_class: "name" else: "call to"
+            message = "ambiguous {kind} `{name}`: two glob imports give it: `{decl_owner_file_get(best)}` and `{decl_owner_file_get(did)}`; name the one meant in `use m.\{{name}\}`"
+        elif is_pub:
+            best = did
+            message = ""
+    (best, message)
+
+# Names of star imports this run has reported, each once per file.
+@allow(primitive_api) # reason: a count for tests and the build log
+pub fn star_import_reports() -> i64: _star_import_reported.len()
+
+fn _star_import_warn(caller: text, name: text, message: text):
+    val key = caller + "|" + name
+    if message == "" or _star_import_reported.contains(key):
+        return
+    _star_import_reported.push(key)
+    val line = "[W-HIR-IMPORT-NAME-002] {caller}: {message}"
+    eval_warnings.push(line)
+    eprint(line)
+
+# The function `name` means in a call or as a value; where two star imports give
+# different ones a warning (the first is taken), and with
+# SIMPLE_DUPLICATE_FUNCTION_CHECK=error FUNC_LOOKUP_STAR_IMPORT_AMBIGUOUS.
+@allow(primitive_api) # reason: core-interpreter dense decl_id arena index
+pub fn func_star_import_pick(caller: text, name: text, chosen: i64) -> i64:
+    val picked = _star_import_pick(caller, name, chosen, false)
+    if picked.1 != "" and (env_get_opt("SIMPLE_DUPLICATE_FUNCTION_CHECK") ?? "") == "error":
+        return FUNC_LOOKUP_STAR_IMPORT_AMBIGUOUS
+    _star_import_warn(caller, name, picked.1)
+    picked.0
+
+pub fn func_star_import_message(caller: text, name: text) -> text:
+    _star_import_pick(caller, name, func_resolve_for_caller(caller, name), false).1
 
 # Bare CALL `name(args)` from `caller` that both declares `name` and
 # selectively imports another module's `name` (`use alpha.{same_name}` beside
@@ -1296,7 +1386,9 @@ pub fn struct_resolve_for_caller(caller: text, name: text) -> i64:
         if srm_names[memo] == name and srm_callers[memo] == caller:
             return srm_vals[memo]
         memo = srm_nexts[memo]
-    var resolved = _struct_resolve_owned_depth(caller, name, 0)
+    val class_pick = _star_import_pick(caller, name, _struct_resolve_owned_depth(caller, name, 0), true)
+    var resolved = class_pick.0
+    _star_import_warn(caller, name, class_pick.1)
     if resolved < 0 and flat >= 0:
         _st_warn_unrouted(caller, name)
         resolved = flat

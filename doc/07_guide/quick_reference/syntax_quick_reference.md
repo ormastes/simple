@@ -139,6 +139,16 @@ of them for every call; with `SIMPLE_DUPLICATE_FUNCTION_CHECK=error` it refuses
 the module. The seed still picks one by the argument types. `@when` / `@cfg`
 variants, a forward declaration and an `extern fn` beside a definition are fine.
 
+**One name from two star imports.** When `use a.*` and `use b.*` both define a
+name, the file may import both, but has to say which one it means as soon as it
+uses the name: `use b.{pick}`. The self-hosted compiler refuses unfrozen uses
+with `E-HIR-IMPORT-NAME-002` (and warns with `W-HIR-IMPORT-NAME-002` on frozen
+legacy paths). The core interpreter and `simple lint` (`star_import_ambiguity`)
+warn with `W-HIR-IMPORT-NAME-002`, and `SIMPLE_DUPLICATE_FUNCTION_CHECK=error`
+refuses the call in the core interpreter. The seed refuses such a call. An own
+definition or a named import decides, `pub` wins over a name without it, and
+one definition by two routes is fine.
+
 ---
 
 ## Ownership Capabilities (`iso`/`mut`)
