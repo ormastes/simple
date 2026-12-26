@@ -1,0 +1,227 @@
+# @cover src/compiler/50.mir/mir_verify_levels.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/array_accessor_plain_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/function_lowering.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: W-ANY-TO-FLOAT advisory and extended native/HIR float guards
+
+Prevention spec for `native_any_implicit_float_conversion_2026-12-25`:
+- `W-ANY-TO-FLOAT` is registered in `mir_lowering_advisory_ids()` and respects
+  `SIMPLE_MIR_VERIFY_LEVELS` (`warning` / `error` / `off`).
+- Every implicit `any -> f64/f32` place emits `W-ANY-TO-FLOAT` during MIR lowering.
+- Explicit `v as f64` / `v as f32` and statically typed floats/integers emit zero
+  `W-ANY-TO-FLOAT` advisories.
+- Extended forms (compound `+=`, enum payload, `[v; 2]` repeat, tuple return &
+  reassignment, struct tuple field, module global) stop on text/bool/nil (and
+  integer in `[f64]` repeat) with exit 70 in native LLVM and HIR interpreter.
+"""
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.env.variables.{env_set}
+use std.io_runtime.{host_os, host_arch, env_get_nullable}
+use compiler.common.config.{Logger}
+use compiler.common.mir_target_context.{mir_target_context_from}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir.mir_lowering_types.{mir_error_is_fatal}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_verify_levels.{mir_lowering_advisory_ids, mir_verify_rule_level_from_spec}
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.backend.interpreter_run_abi.{interpreter_program_exit_status}
+use test.fixtures.compiler.array_accessor_absent.native_program.{aa_build_runtime, aa_run}
+
+fn collect_any_float_advisories(source: text) -> [text]:
+    val ast = parse_full_frontend(source, "adv.spl", "adv", Logger(level: 0))
+    var hl = HirLowering.with_filename("adv.spl")
+    val hir = hl.lower_module(ast)
+    var ml = MirLowering.new_for_target(hir.symbols, mir_target_context_from("", host_arch(), host_os(), "llvm", -1))
+    ml.prescan_module_struct_names({"adv": hir}, "adv")
+    val _ = ml.lower_module(hir)
+    var out: [text] = []
+    for adv in ml.mir_advisories:
+        if adv.message.starts_with("W-ANY-TO-FLOAT:"):
+            out.push(adv.message)
+    out
+
+fn collect_fatal_any_float_errors(source: text) -> [text]:
+    val prev = env_get_nullable("SIMPLE_MIR_VERIFY_LEVELS") ?? ""
+    env_set("SIMPLE_MIR_VERIFY_LEVELS", "W-ANY-TO-FLOAT=error")
+    val ast = parse_full_frontend(source, "adv_err.spl", "adv_err", Logger(level: 0))
+    var hl = HirLowering.with_filename("adv_err.spl")
+    val hir = hl.lower_module(ast)
+    var ml = MirLowering.new_for_target(hir.symbols, mir_target_context_from("", host_arch(), host_os(), "llvm", -1))
+    ml.prescan_module_struct_names({"adv_err": hir}, "adv_err")
+    val _ = ml.lower_module(hir)
+    env_set("SIMPLE_MIR_VERIFY_LEVELS", prev)
+    var out: [text] = []
+    for err in ml.errors:
+        if mir_error_is_fatal(err) and err.message.starts_with("W-ANY-TO-FLOAT:"):
+            out.push(err.message)
+    out
+
+val EXT_DECLS = """
+struct Wrap:
+    pair: (f64, i64)
+
+enum Shape:
+    Dot(f64)
+
+var global_f: f64 = 1.0
+
+fn ret_tuple(v: any) -> (f64, i64):
+    (v, 1)
+
+fn pick(kind: i64) -> any:
+    if kind == 0: return 3.5
+    if kind == 1: return 7
+    if kind == 2: return "q"
+    if kind == 3: return true
+    nil
+"""
+
+fn run_interp(source: text) -> text:
+    var lowering = HirLowering.with_filename("any_float_prev.spl")
+    val hir = lowering.lower_module(parse_full_frontend(source + "\nfn main() -> text: all()\n", "any_float_prev.spl", "any_float_prev", Logger(level: 0)))
+    if lowering.errors.len() > 0: return "hir: " + lowering.errors[0].message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "non-string"
+        case Err(e):
+            match interpreter_program_exit_status(e):
+                case Some(code): "exit {code}"
+                case None: "err: " + e.message
+
+describe "Prevention: W-ANY-TO-FLOAT advisory and extended float places":
+    it "registers W-ANY-TO-FLOAT in mir_lowering_advisory_ids and respects level overrides":
+        step("Check registry membership and level resolution")
+        expect(mir_lowering_advisory_ids().contains("W-ANY-TO-FLOAT")).to_equal(true)
+        expect(mir_verify_rule_level_from_spec("W-ANY-TO-FLOAT", "")).to_equal("warning")
+        expect(mir_verify_rule_level_from_spec("W-ANY-TO-FLOAT", "W-ANY-TO-FLOAT=error")).to_equal("error")
+        expect(mir_verify_rule_level_from_spec("W-ANY-TO-FLOAT", "W-ANY-TO-FLOAT=off")).to_equal("off")
+
+    it "warns on every implicit any->f64/f32 place and stays silent on explicit casts and typed values":
+        step("Verify warnings fire on all 9 implicit places")
+        val warn_cases = [
+            "fn take(x: f64) -> f64: x\nfn f(v: any) -> f64: take(v)\n",
+            "fn f(v: any) -> f64: v\n",
+            "fn f(v: any) -> f64:\n    val x: f64 = v\n    x\n",
+            "fn f(v: any) -> f64:\n    var x: f64 = 1.0\n    x = v\n    x\n",
+            "struct S:\n    x: f64\nfn f(v: any) -> f64: S(x: v).x\n",
+            "struct S:\n    x: f64\nfn f(v: any) -> f64:\n    var s = S(x: 1.0)\n    s.x = v\n    s.x\n",
+            "fn f(v: any) -> f64:\n    val d: Dict<text, f64> = \{\"k\": v\}\n    d[\"k\"]\n",
+            "fn f(v: any) -> [f64]:\n    val xs: [f64] = [v, 1.5]\n    xs\n",
+            "fn f(ys: list) -> [f64]:\n    val xs: [f64] = [1.5]\n    xs + ys\n",
+            "fn f(v: any) -> f64:\n    val t: (f64, i64) = (v, 1)\n    t.0\n",
+            "fn f(v: any) -> f32:\n    val x: f32 = v\n    x\n"
+        ]
+        var missing: [text] = []
+        for src in warn_cases:
+            val advs = collect_any_float_advisories(src)
+            if advs.len() == 0:
+                missing.push(src)
+        expect(missing.join(" || ")).to_equal("")
+
+        step("Verify explicit casts and typed floats/ints emit zero W-ANY-TO-FLOAT advisories")
+        val clean_src = """
+fn take(x: f64) -> f64: x
+fn f(v: any, n: i64, d: f64) -> f64:
+    val a: f64 = v as f64
+    val b: f32 = v as f32
+    val c: f64 = d
+    val e: f64 = n
+    val xs: [f64] = [d, 1.5]
+    val ys: [f64] = [2.5]
+    val zs = xs + ys
+    val t: (f64, i64) = (d, n)
+    take(a) + (b as f64) + c + e + zs[0] + t.0
+"""
+        expect(collect_any_float_advisories(clean_src).len()).to_equal(0)
+
+        step("Verify SIMPLE_MIR_VERIFY_LEVELS=W-ANY-TO-FLOAT=error promotes implicit place to fatal error")
+        expect(collect_fatal_any_float_errors("fn f(v: any) -> f64: v\n").len()).to_be_greater_than(0)
+        expect(collect_fatal_any_float_errors(clean_src).len()).to_equal(0)
+
+    it "enforces extended float forms in HIR interpreter":
+        step("Verify working extended forms in HIR interpreter")
+        val work_src = EXT_DECLS + """
+fn all() -> text:
+    val f = pick(0)
+    val n = pick(1)
+    var y: f64 = 0.5
+    y += f
+    var y2: f64 = 0.5
+    y2 += n
+    val w = Wrap(pair: (f, 1))
+    val rt = ret_tuple(f)
+    var tt: (f64, i64) = (0.5, 0)
+    tt = (f, 2)
+    val rep: [f64] = [f; 2]
+    global_f = f
+    var ev = 0.0
+    match Shape.Dot(f):
+        case Shape.Dot(x): ev = x
+    "«y»|«y2»|«w.pair.0»|«rt.0»|«tt.0»|«rep»|«global_f»|«ev»"
+""".replace("«", "\{").replace("»", "\}")
+        expect(run_interp(work_src)).to_equal("4.0|7.5|3.5|3.5|3.5|[3.5, 3.5]|3.5|3.5")
+        val stop_src = EXT_DECLS + "\nfn all() -> text:\n    val v = pick(2)\n    var y: f64 = 0.5\n    y += v\n    \"bad\"\n"
+        expect(run_interp(stop_src)).to_equal("exit 70")
+
+    if host_os() != "linux":
+        skip("native LLVM", "the link line uses Linux linker flags")
+    else:
+        it "enforces extended float forms in native LLVM":
+            step("Build C runtime once")
+            expect(aa_build_runtime("any_float_prev")).to_equal("")
+            step("Verify working extended forms in native LLVM")
+            val work_src = EXT_DECLS + """
+fn all() -> text:
+    val f = pick(0)
+    val n = pick(1)
+    var y: f64 = 0.5
+    y += f
+    var y2: f64 = 0.5
+    y2 += n
+    val w = Wrap(pair: (f, 1))
+    val rt = ret_tuple(f)
+    var tt: (f64, i64) = (0.5, 0)
+    tt = (f, 2)
+    val rep: [f64] = [f; 2]
+    global_f = f
+    var ev = 0.0
+    match Shape.Dot(f):
+        case Shape.Dot(x): ev = x
+    "«y»|«y2»|«w.pair.0»|«rt.0»|«tt.0»|«rep»|«global_f»|«ev»"
+fn main(): print all()
+""".replace("«", "\{").replace("»", "\}")
+            expect(aa_run(work_src).trim()).to_equal("4.0|7.5|3.5|3.5|3.5|[3.5, 3.5]|3.5|3.5")
+            step("Verify extended stop forms in native LLVM")
+            val ext_stops = [
+                ("scalar", 2, "var y: f64 = 0.5\n    y += v"),
+                ("scalar", 3, "val w = Wrap(pair: (v, 1))"),
+                ("scalar", 2, "val rt = ret_tuple(v)"),
+                ("scalar", 4, "var tt: (f64, i64) = (0.5, 0)\n    tt = (v, 2)"),
+                ("scalar", 2, "global_f = v"),
+                ("scalar", 3, "val s = Shape.Dot(v)"),
+                ("list", 1, "val rep: [f64] = [v; 2]"),
+                ("list", 2, "val rep: [f64] = [v; 2]")
+            ]
+            var failures: [text] = []
+            for item in ext_stops:
+                val (tag, kind, body) = item
+                val src = EXT_DECLS + "\nfn main():\n    val v = pick(" + kind.to_text() + ")\n    " + body + "\n    print \"bad\"\n"
+                val got = aa_run(src)
+                val want = if tag == "list": "only a float can be stored" else: "do not convert to f"
+                if not (got.starts_with("exit 70 after: ") and got.contains(want)):
+                    failures.push("{tag} k={kind} {body} -> {got}")
+            expect(failures.join("; ")).to_equal("")

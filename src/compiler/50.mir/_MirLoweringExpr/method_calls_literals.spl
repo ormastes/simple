@@ -3149,6 +3149,39 @@ impl MirLowering:
                 case _: false
         false
 
+    fn array_local_float_name_v1(list: LocalId, fallback_element: HirType? = None) -> text:
+        """Return 'f64' or 'f32' when `list` is a float array/slice, else ''."""
+        if val raw_type = self.find_local_hir_type(list.id):
+            var list_type = raw_type
+            match list_type.kind:
+                case HirTypeKind.Ref(inner, _): list_type = inner
+                case _: ()
+            match list_type.kind:
+                case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
+                    match element.kind:
+                        case HirTypeKind.Float(bits): return if bits == 32: "f32" else: "f64"
+                        case _: ()
+                case _: ()
+        if val mir_ty = self.local_mir_type_of(list):
+            val effective = self.borrowed_runtime_array_inner_mir_type(mir_ty) ?? mir_ty
+            match effective.kind:
+                case MirTypeKind.Array(elem, _) | MirTypeKind.Slice(elem):
+                    match elem.kind:
+                        case MirTypeKind.F32: return "f32"
+                        case MirTypeKind.F64: return "f64"
+                        case _: ()
+                case _: ()
+        if val noted = self.noted_runtime_elem_type(list):
+            match noted.kind:
+                case MirTypeKind.F32: return "f32"
+                case MirTypeKind.F64: return "f64"
+                case _: ()
+        if val elem_hir = fallback_element:
+            match elem_hir.kind:
+                case HirTypeKind.Float(bits): return if bits == 32: "f32" else: "f64"
+                case _: ()
+        ""
+
     me lower_unresolved_array_concat_v1(concat_left: LocalId, concat_right: LocalId, authority: LocalId? = None, resolved_element: HirType? = None) -> LocalId:
         """Allocate a fresh concatenation; never write back either input handle."""
         # Result element/array MIR type: prefer whichever
@@ -3205,6 +3238,11 @@ impl MirLowering:
         # static `declare ptr @rt_array_concat(ptr, ptr)`
         # in llvm_lib_translate.spl), so array_result_type
         # (-> ptr) is correct for params too.
+        val left_float_name = self.array_local_float_name_v1(metadata_source, resolved_element)
+        val right_float_name = self.array_local_float_name_v1(concat_right, None)
+        val check_float_concat = left_float_name != "" and right_float_name == ""
+        if check_float_concat and self.local_list_holds_any_v1(concat_right):
+            self.warn_any_to_float_v1(left_float_name)
         val array_cat_func = MirOperand(kind: MirOperandKind.Const(
             MirConstValue.Str("rt_array_concat"),
             MirType(kind: MirTypeKind.FuncPtr(MirSignature(
@@ -3219,6 +3257,19 @@ impl MirLowering:
             # tagged. rt_array_concat gives an empty list for one of each; the
             # copy keeps the form of the left list and the append converts.
             array_cat_res = self.lower_u64_array_join_v1(concat_left, concat_right, array_result_type)
+        elif check_float_concat and self.packed_f64_lane_target_v1():
+            val checked_cat_func = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_array_concat_checked"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+                    params: [array_result_type, array_result_type, MirType.i64()],
+                    return_type: array_result_type,
+                    is_variadic: false
+                )))
+            ), call_origin: MirCallOrigin.Runtime)
+            var b_array_cat = self.builder
+            val floats_flag = b_array_cat.emit_const_int(1)
+            array_cat_res = b_array_cat.emit_call(checked_cat_func, [mir_operand_copy(concat_left), mir_operand_copy(concat_right), mir_operand_copy(floats_flag)], array_result_type)
+            self.builder = b_array_cat
         else:
             var b_array_cat = self.builder
             array_cat_res = b_array_cat.emit_call(array_cat_func, [mir_operand_copy(concat_left), mir_operand_copy(concat_right)], array_result_type)
@@ -9454,12 +9505,12 @@ impl MirLowering:
             )))
         ), call_origin: self.provider_callable_call_origin_v1(symbol)))
 
-    me lower_payload_element_v1(expected: HirType, element: HirExpr, mismatch: text) -> LocalId:
+    me lower_payload_element_v1(expected: HirType, element: HirExpr, mismatch: text, float_only: bool = false) -> LocalId:
         """An element of a container literal in an enum or constructor slot, as
         `expected`. A trait slot takes the trait object of a record; every other
         slot takes only its own type. The caller stops when an error was added."""
         if self.native_trait_value_type(expected):
-            return self.option_payload_for_slot_v1(element, self.lower_expr(element), expected)
+            return self.option_payload_for_slot_v1(element, self.lower_expr(element), expected, float_only)
         val errors_before = self.errors.len()
         val local = self.lower_declared_enum_payload_expression(expected, element)
         if self.fatal_errors_since_v1(errors_before):
@@ -9467,7 +9518,7 @@ impl MirLowering:
         if not self.enum_payload_local_compatible(expected, element, local):
             self.error_fatal(mismatch, Some(element.span))
             return local
-        self.adapt_declared_enum_payload(expected, local)
+        self.adapt_declared_enum_payload(expected, local, float_only)
 
     me exprs_are_integers_v1(elements: [HirExpr]) -> bool:
         for element in elements:
@@ -9583,7 +9634,7 @@ impl MirLowering:
             var local: LocalId = 0
             var trait_elem_owned = false
             if val expected = element_context:
-                local = self.lower_payload_element_v1(expected, elem, "enum payload array element type mismatch")
+                local = self.lower_payload_element_v1(expected, elem, "enum payload array element type mismatch", true)
             elif slot_element.?:
                 val slot_elem_check: HirType = slot_element.unwrap()
                 if slot_elem_check.kind == HirTypeKind.Char:
@@ -9609,7 +9660,8 @@ impl MirLowering:
                         else:
                             local = self.lower_expr(elem)
                             val before_slot = local
-                            local = self.option_payload_for_slot_v1(elem, local, slot_elem_check)
+                            local = self.option_payload_for_slot_v1(elem, local, slot_elem_check, true)
+                            local = self.f32_slot_local_v1(local, slot_elem_check)
                             if self.native_trait_value_type(slot_elem_check) and local.id != before_slot.id and (mir_expr_kind_is_place(elem.kind) or self.rsf_fresh_ctor_layout_key_v1(elem) != "" or self.rsf_object_literal_symbol_v1(elem) >= 0):
                                 trait_elem_owned = true
             elif elements_are_plain and array_accessor_name_v1(elem) != "":
@@ -10004,8 +10056,13 @@ impl MirLowering:
                 if self.fatal_errors_since_v1(errors_before):
                     return self.builder.emit_const_int(0)
                 if val slot = slot_value:
-                    if self.native_trait_value_type(slot):
+                    val slot_is_float = match slot.kind:
+                        case HirTypeKind.Float(_): true
+                        case _: false
+                    if self.native_trait_value_type(slot) or slot_is_float:
                         value_local = self.option_payload_for_slot_v1(value_expr, value_local, slot)
+                        if slot_is_float:
+                            value_local = self.f32_slot_local_v1(value_local, slot)
                 if first_entry:
                     if not value_context.?:
                         value_type = self.local_mir_type_of(value_local) ?? value_type
@@ -10090,7 +10147,13 @@ impl MirLowering:
             # from its values it was one of f64, and `d.get(k)` read the tagged word as the number.
             # Bug: native_dict_of_bare_floats_get_reads_bits_2026-12-25
             if val declared_value = slot_value:
-                if self.is_scalar_optional_type(declared_value): resolved_val_hir = slot_value
+                val slot_is_float_dict = match declared_value.kind:
+                    case HirTypeKind.Float(_): true
+                    case _: false
+                if self.is_scalar_optional_type(declared_value) or slot_is_float_dict:
+                    resolved_val_hir = slot_value
+                    if slot_is_float_dict:
+                        self.runtime_elem_value_type[typed.id] = self.lower_type(declared_value)
             if val dk = resolved_key_hir:
                 if val dv = resolved_val_hir:
                     self.remember_local_hir_type(typed.id,
@@ -10399,8 +10462,13 @@ impl MirLowering:
         # Lower and coerce operands to the RuntimeValue array ABI.
         var value_local = self.lower_expr(value)
         if val slot = slot_element:
-            if self.native_trait_value_type(slot):
-                value_local = self.option_payload_for_slot_v1(value, value_local, slot)
+            val repeat_is_float = match slot.kind:
+                case HirTypeKind.Float(_): true
+                case _: false
+            if self.native_trait_value_type(slot) or repeat_is_float:
+                value_local = self.option_payload_for_slot_v1(value, value_local, slot, repeat_is_float)
+                if repeat_is_float:
+                    value_local = self.f32_slot_local_v1(value_local, slot)
                 elem_type = self.lower_type(slot)
         val count_local = self.lower_expr(count)
         var cb = self.builder
@@ -12096,10 +12164,18 @@ impl MirLowering:
                 elif self.native_trait_value_type(slot_type):
                     val lowered_elem = self.lower_expr_for_slot(elem, slot_type)
                     self.coerce_native_trait_assignment(lowered_elem, elem.kind, slot_type, elem.span)
-                elif self.native_trait_tuple_has_slot(slot_type):
+                elif self.tuple_needs_slot_types_v1(slot_type):
                     self.lower_expr_for_slot(elem, slot_type)
                 else:
-                    self.presence_optional_value_handle(self.lower_expr(elem))
+                    val tuple_slot_is_float = match slot_type.kind:
+                        case HirTypeKind.Float(_): true
+                        case _: false
+                    if tuple_slot_is_float:
+                        val lowered_elem = self.lower_expr_for_slot(elem, slot_type)
+                        val decoded_elem = self.option_payload_for_slot_v1(elem, lowered_elem, slot_type)
+                        self.f32_slot_local_v1(decoded_elem, slot_type)
+                    else:
+                        self.presence_optional_value_handle(self.lower_expr(elem))
             else:
                 self.presence_optional_value_handle(self.lower_expr(elem))
             slot_elem_idx = slot_elem_idx + 1

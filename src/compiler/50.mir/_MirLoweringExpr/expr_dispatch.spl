@@ -4593,6 +4593,68 @@ impl MirLowering:
         b_go.switch_to_block(go_block)
         self.builder = b_go
 
+    me warn_any_to_float_v1(target_name: text, span: Span? = None):
+        """W-ANY-TO-FLOAT (Fable 2026-12-25): a value of static type `any`
+        enters an f64 or f32 place without an explicit `as` cast."""
+        self.advisory("W-ANY-TO-FLOAT", "value of type `any` enters a {target_name} place; write `v as {target_name}` to convert or type the value as `{target_name}` (an integer behind `any` will stop after bootstrap) (fn {self.mir_tag_probe_active_function}, module {self.current_module_id})", span)
+
+    me emit_any_float_place_decode_v1(word: LocalId, name: text) -> LocalId:
+        """Decode a tagged `any` word entering a declared f64/f32 place
+        (Fable 2026-12-25 Step 1): a float unboxes directly (zero allocation),
+        an integer widens to f64 until the post-bootstrap error step, and text,
+        bool, nil, or any other non-numeric value stops with exit 70 and the
+        same message as the HIR interpreter (`interp_float_place`)."""
+        val is_float = self.emit_rt_value_tag_pred_cond("rt_value_is_float", word)
+        var b = self.builder
+        val float_block = b.new_block(Some("any_float_place_float"))
+        val non_float_block = b.new_block(Some("any_float_place_non_float"))
+        val merge_block = b.new_block(Some("any_float_place_merge"))
+        val result = b.new_temp(MirType.f64())
+        b.terminate_if(mir_operand_copy(is_float), float_block, non_float_block)
+        self.builder = b
+
+        var b_float = self.builder
+        b_float.switch_to_block(float_block)
+        self.builder = b_float
+        val unboxed_float = self.emit_rt_value_as_float(word)
+        var b_float_end = self.builder
+        b_float_end.emit_copy(result, unboxed_float)
+        b_float_end.terminate_goto(merge_block)
+        self.builder = b_float_end
+
+        var b_non_float = self.builder
+        b_non_float.switch_to_block(non_float_block)
+        self.builder = b_non_float
+        val is_int = self.word_is_integer_v1(word)
+        var b_int_branch = self.builder
+        val int_block = b_int_branch.new_block(Some("any_float_place_int"))
+        val stop_block = b_int_branch.new_block(Some("any_float_place_stop"))
+        b_int_branch.terminate_if(mir_operand_copy(is_int), int_block, stop_block)
+        self.builder = b_int_branch
+
+        var b_int = self.builder
+        b_int.switch_to_block(int_block)
+        self.builder = b_int
+        val decoded_int = self.emit_runtime_any_int_decode(word, "rt_value_as_u64")
+        var b_int_cast = self.builder
+        val int_as_f64 = b_int_cast.emit_cast(mir_operand_copy(decoded_int), MirType.f64())
+        b_int_cast.emit_copy(result, int_as_f64)
+        b_int_cast.terminate_goto(merge_block)
+        self.builder = b_int_cast
+
+        var b_stop = self.builder
+        b_stop.switch_to_block(stop_block)
+        self.builder = b_stop
+        val msg = "Runtime error: {name} value: text, bool and nil do not convert to {name}. Write the value as a float."
+        if self.packed_f64_lane_target_v1():
+            self.emit_report_and_exit_v1(msg)
+        self.emit_runtime_panic_unreachable(msg)
+
+        var b_merge = self.builder
+        b_merge.switch_to_block(merge_block)
+        self.builder = b_merge
+        result
+
     me emit_report_and_exit_v1(report: text):
         """Write `report` to standard error and end with exit code 70."""
         val bytes_type = MirType(kind: MirTypeKind.Ptr(MirType(kind: MirTypeKind.U8), false))
