@@ -125,7 +125,7 @@ pub(crate) mod place;
 pub(crate) mod numeric_array;
 mod node_exec;
 pub(crate) use node_exec::{
-    coerce_to_declared_field_init_of, coerce_to_declared_field_of, coerce_to_declared_float, coerce_to_declared_type, coerce_let_value, coerce_to_declared_unsigned, has_coercible_slot_type, should_record_declared_slot_type, exec_assignment, lazy_assign_target,
+    coerce_to_declared_field_init_of, coerce_to_declared_field_of, coerce_to_declared_float, coerce_to_declared_type, coerce_to_named_list_element, coerce_let_value, coerce_to_declared_unsigned, has_coercible_slot_type, should_record_declared_slot_type, exec_assignment, lazy_assign_target,
     bind_block_enum_statics, block_enum_def_in_scope, block_enum_frame, block_enum_static_frame, block_enum_static_frame_named,
     block_enum_uninitialized, block_enum_uninitialized_error, block_enum_uninitialized_named, block_enum_visible,
     check_pattern_uninitialized_block_enum, exec_block_enum_decl, is_enum_static, BLOCK_ENUMS, block_enum_static,
@@ -175,7 +175,6 @@ pub(crate) use bitfield_runtime::{instantiate_bitfield, register_bitfield, updat
 // Helper functions (method dispatch, array/dict ops, pattern binding, slicing)
 #[path = "../interpreter_helpers/mod.rs"]
 mod interpreter_helpers;
-pub(crate) use interpreter_helpers::patterns::ARRAY_MUTATING_METHODS;
 pub(crate) use interpreter_helpers::{
     bind_pattern, bind_pattern_value, comprehension_for_each, control_to_value, create_range_object,
     create_range_object_opt, create_range_object_step, eval_arg, eval_arg_int, eval_arg_usize, eval_array_all,
@@ -199,7 +198,7 @@ pub(crate) use interpreter_call::{
 };
 pub use interpreter_call::{clear_bdd_state, clear_class_instantiation_state, get_blocked_test_count, get_ignored_tests, get_test_results, record_external_test_result};
 use interpreter_call::{
-    bind_args, bind_args_with_injected, evaluate_call, exec_function, exec_function_with_bound_args,
+    bind_args, bind_args_with_injected, evaluate_call, exec_function,
     exec_function_with_captured_env, exec_function_with_values, exec_lambda, instantiate_class, instantiate_class_with_def, BDD_AFTER_ALL,
     BDD_AFTER_EACH, BDD_BEFORE_EACH, BDD_CONTEXT_DEFS, BDD_COUNTS, BDD_INDENT, BDD_LAZY_VALUES, BDD_SHARED_EXAMPLES,
 };

@@ -34,11 +34,13 @@ use compiler.frontend.core._AstExpr.nodes.{
 }
 use compiler.core.ast_stmt.{STMT_FOR, STMT_ASSIGN, STMT_EXPR, stmt_get_tag, stmt_get_expr, stmt_get_body, stmt_set_expr, stmt_set_tag, stmt_count}
 use compiler.core.tokens.{TOK_PLUS}
+use compiler.core.types.{span_col, span_line}
 use compiler.blocks.sugar_registry.{
     apply_sugar_rules_ast, has_ast_rewrite_rules, ast_rewrite_rule_generation
 }
 
 use compiler.frontend.desugar.sum_owner_scan.{SumOwnerScan}
+use std.io_runtime.{env_get_opt}
 
 var _collection_desugar_rewrites: i64 = 0
 
@@ -51,6 +53,41 @@ fn sum_owner_scan() -> SumOwnerScan:
         scan.module()
         _sum_owner_scan = Some(scan)
     _sum_owner_scan.unwrap()
+
+pub fn list_sum_copy_warnings() -> [text]:
+    """One line for each sum of the file that copies a list in every round of a loop."""
+    var lines: [text] = []
+    if _sum_owner_scan.is_some():
+        val scan = _sum_owner_scan.unwrap()
+        for i in 0..scan.copies.len():
+            val name = scan.copied_names[i]
+            lines.push("warning[W-LIST-SUM-COPY]: line {span_line(expr_get_span(scan.copies[i]))}, col {span_col(expr_get_span(scan.copies[i]))}: this sum copies the list `{name}` in every round of the loop; if nobody else uses the old list, `{name}.push(..)` avoids that")
+    lines
+
+# W-LIST-SUM-COPY lines of this run with their file, printed or not. `run` parses
+# every module but the entry twice; a place counts once.
+var _list_sum_copies: Dict<text, bool> = {}
+
+fn list_sum_copy_cap() -> i64:
+    val wanted = (env_get_opt("SIMPLE_MIR_VERIFY_WARNING_CAP") ?? "").trim().to_int() ?? 0
+    if wanted > 0: wanted else: 10
+
+pub fn list_sum_copy_warnings_printed(path: text, lines: [text]) -> [text]:
+    """Count the lines of one file; those that the run still prints, with the file."""
+    var printed: [text] = []
+    for line in lines:
+        val place = "{path}: {line}"
+        if _list_sum_copies.contains_key(place): continue
+        _list_sum_copies[place] = true
+        if _list_sum_copies.len() <= list_sum_copy_cap(): printed.push(place)
+    printed
+
+pub fn list_sum_copy_warnings_rest() -> text:
+    """After the last module: the line for those not printed, or ""; the next run counts from 0."""
+    val rest = _list_sum_copies.len() - list_sum_copy_cap()
+    _list_sum_copies = {}
+    if rest <= 0: return ""
+    "[W-LIST-SUM-COPY] {rest} more not printed; SIMPLE_MIR_VERIFY_WARNING_CAP=<n> raises the limit"
 
 fn collection_desugar_rewrite_count() -> i64:
     _collection_desugar_rewrites

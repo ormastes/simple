@@ -19,7 +19,7 @@
 #   - Server push (PUSH_PROMISE)
 #   - Priority / weighted scheduling
 #
-# Worker drains decoded requests via take_decoded_requests() and feeds
+# Worker takes decoded requests via take_decoded_requests() and feeds
 # responses back via queue_h2_response(stream_id, resp).
 
 use std.http.h2.h2_frame.{
@@ -30,17 +30,23 @@ use std.http.h2.h2_frame.{
     H2_SETTINGS_MAX_CONCURRENT_STREAMS, H2_SETTINGS_INITIAL_WINDOW_SIZE,
     H2_SETTINGS_MAX_FRAME_SIZE,
     H2_ERR_NO_ERROR, H2_ERR_PROTOCOL_ERROR, H2_ERR_INTERNAL_ERROR,
-    H2_ERR_COMPRESSION_ERROR, H2_ERR_STREAM_CLOSED
+    H2_ERR_COMPRESSION_ERROR, H2_ERR_STREAM_CLOSED, H2_ERR_REFUSED_STREAM,
+    H2_ERR_FLOW_CONTROL_ERROR, H2_ERR_FRAME_SIZE_ERROR, H2_ERR_ENHANCE_YOUR_CALM
 }
 use std.http.h2.h2_parser.{h2_parse_frame_bounded, H2BoundedParseResult}
 use std.http.h2.h2_writer.{h2_write_frame}
 use std.http.h2.h2_preface.{h2_validate_preface, H2_CONNECTION_PREFACE_LEN}
 use std.common.hpack.encoder.{HpackHeader, HpackDecoderState, hpack_decoder_new}
-use std.common.hpack.decoder.{hpack_decode}
+use std.common.hpack.decoder.{hpack_decode_bounded}
+use std.common.net.http_core.{MAX_BODY_SIZE, request_path_form}
+use std.common.net.h2_idle_frames.{H2IdleFrames}
 use std.http_server.h2_request_headers.{H2_MAX_HEADER_LIST_BYTES, h2_validate_request_headers}
+use std.http_server.client_share.{ClientShare, takes_too_slowly}
 use std.http_server.h2_stream.{H2Stream, H2StreamState}
-use std.http_server.response.{refuse_unfinal_status}
-use std.http_server.types.{HttpRequestData, HttpResponseData}
+use std.http_server.response.{build_error, refuse_unfinal_status}
+use std.http_server.send_queue.{FileRest, SEND_PIECE_BYTES}
+use std.nogc_async_mut.io.file_ops.{file_stat}
+use std.http_server.types.{HttpRequestData, HttpResponseData, ServerConfig}
 
 use std.common.string_core.{text_to_bytes}
 # ============================================================================
@@ -54,6 +60,62 @@ val DEFAULT_CONNECTION_WINDOW: i64 = 65535
 val H2_MAX_RECV_BUFFER: i64 = 1048576
 val H2_MAX_HEADER_BLOCK_BYTES: i64 = 65536
 val H2_HPACK_TABLE_BYTES: i64 = 4096
+# CONTINUATION frames for one header block; four full ones hold the largest.
+val H2_MAX_CONTINUATIONS: i64 = 64
+# Frames that cost the client nothing, see H2IdleFrames.
+val H2_MAX_IDLE_FRAMES: i64 = 1000
+# Requests that the client resets before they are answered, in the period of H2IdleFrames.
+val H2_MAX_RESETS: i64 = 500
+val H2_MAX_WINDOW: i64 = 2147483647
+# No answer is started while more than this waits in memory for the client. It
+# limits the start only; of a file, one piece is in memory.
+val H2_MAX_HELD_ANSWER_BYTES: i64 = 8388608
+# One answer in memory, and all that a connection holds with it: answers of
+# async handlers come when they are ready. A file has no such limit.
+val H2_MAX_ANSWER_BYTES: i64 = 33554432
+# What waits on all connections of a worker. Beyond it the answer is 503.
+val H2_MAX_WORKER_HELD_BYTES: i64 = 268435456
+# A smaller answer on an HTTP/1.1 connection is not counted.
+val H1_COUNTED_FROM_BYTES: i64 = 16384
+# One send of a connection. The rest follows when the socket has taken it.
+val H2_SEND_BYTES: i64 = 1048576
+
+class H2HeldAnswers:
+    """The answer bytes that all connections of a worker hold, HTTP/1.1 too."""
+    share: ClientShare
+    by_connection: Dict<i64, i64>
+    # Answers refused for the limit, and connections closed because the client
+    # did not take what waited for it.
+    refused: i64
+    stalled: i64
+    # Answers above H2_MAX_ANSWER_BYTES, and when a line about them was printed
+    too_large: i64
+    logged_at: i64
+
+    static fn none(trusted_proxies: [text]) -> H2HeldAnswers:
+        H2HeldAnswers(share: ClientShare.of(H2_MAX_WORKER_HELD_BYTES, trusted_proxies), by_connection: {}, refused: 0, stalled: 0, too_large: 0, logged_at: 0)
+
+    fn connection_limit() -> i64:
+        """A connection that holds this much gets no new answer."""
+        if self.share.is_scarce(): SEND_PIECE_BYTES else: H2_MAX_HELD_ANSWER_BYTES
+
+    me note_too_large(size: i64, now: i64):
+        """Counts it, and prints a line once in ten seconds at most."""
+        self.too_large = self.too_large + 1
+        if now - self.logged_at >= 10000:
+            self.logged_at = now
+            print "[SimpleServer] a handler gave {size} bytes, more than {H2_MAX_ANSWER_BYTES}: 500 ({self.too_large} since the start)"
+
+    me hold(fd: i64, peer_addr: text, count: i64):
+        """The connection holds `count` bytes now."""
+        var before = 0
+        if self.by_connection.contains_key(fd):
+            before = self.by_connection[fd]
+            self.by_connection.remove(fd)
+        if count > 0:
+            self.by_connection[fd] = count
+        if count != before:
+            self.share.change(peer_addr, count - before)
 
 # ============================================================================
 # H2Connection
@@ -73,6 +135,8 @@ class H2Connection:
     peer_addr: text
     created_at: i64
     last_activity: i64
+    # The last part of a request that came or of an answer that went.
+    progress_at: i64
 
     # Receive buffer — bytes accumulate across on_data_received calls
     recv_buf: [u8]
@@ -81,11 +145,25 @@ class H2Connection:
     preface_validated: bool
     settings_sent: bool
     goaway_sent: bool
+    # GOAWAY came from the client: it still takes the answers it asked for.
+    peer_leaves: bool
     last_stream_id: i64
     next_server_stream_id: i64
     # RFC 9113 section 6.10: while nonzero, the next frame MUST be a
     # CONTINUATION on this exact stream until END_HEADERS closes the envelope.
     pending_continuation_stream_id: i64
+    continuations: i64
+    # The stream refused or reset last: what is still on its way for it is
+    # ignored, not answered again.
+    quiet_stream_id: i64
+    idle: H2IdleFrames
+    resets: H2IdleFrames
+    # The worker waits for bytes of the client.
+    reading: bool
+
+    # Body bytes of one request, and of all that are not answered yet
+    max_body: i64
+    max_connection_body: i64
 
     # Negotiated settings (peer values)
     peer_max_concurrent_streams: i64
@@ -101,7 +179,7 @@ class H2Connection:
     send_window: i64
     recv_window: i64
 
-    # Active streams
+    # Streams that are open or whose request is not answered yet
     streams: Dict<i64, H2Stream>
 
     # Outbound frame buffer — worker drains this after each on_data_received
@@ -111,8 +189,19 @@ class H2Connection:
     # shared across peers or recreated between streams.
     hpack_decoder: HpackDecoderState
 
-    # Decoded requests waiting for worker to drain via take_decoded_requests()
+    # Decoded requests waiting for worker to take via take_decoded_requests()
     pending_requests: [(i64, HttpRequestData)]
+
+    # Since when an answer waits for the client, when it last took a part, and
+    # how much it took since. Whether the send under way has a part.
+    waiting_since: i64
+    sends_answer: bool
+    taken_at: i64
+    taken_bytes: i64
+    # Since when the higher rate is asked of the client, 0: it is not; and
+    # taken_bytes at that time
+    hurried_since: i64
+    hurried_from: i64
 
     pub(package) static fn new(fd: i64, peer_addr: text, now: i64) -> H2Connection:
         """Create a new H2 connection after ALPN negotiation selects h2.
@@ -129,13 +218,22 @@ class H2Connection:
             peer_addr: peer_addr,
             created_at: now,
             last_activity: now,
+            progress_at: now,
             recv_buf: [],
             preface_validated: false,
             settings_sent: false,
             goaway_sent: false,
+            peer_leaves: false,
             last_stream_id: 0,
             next_server_stream_id: 2,
             pending_continuation_stream_id: 0,
+            continuations: 0,
+            quiet_stream_id: 0,
+            idle: H2IdleFrames.of(H2_MAX_IDLE_FRAMES, now),
+            resets: H2IdleFrames.of(H2_MAX_RESETS, now),
+            reading: false,
+            max_body: MAX_BODY_SIZE as i64,
+            max_connection_body: 2 * (MAX_BODY_SIZE as i64),
             peer_max_concurrent_streams: DEFAULT_MAX_CONCURRENT_STREAMS,
             peer_initial_window_size: DEFAULT_INITIAL_WINDOW_SIZE,
             peer_max_frame_size: DEFAULT_MAX_FRAME_SIZE,
@@ -147,7 +245,13 @@ class H2Connection:
             streams: {},
             pending_writes: [],
             hpack_decoder: hpack_decoder_new(H2_HPACK_TABLE_BYTES),
-            pending_requests: []
+            pending_requests: [],
+            waiting_since: 0,
+            sends_answer: false,
+            taken_at: 0,
+            taken_bytes: 0,
+            hurried_since: 0,
+            hurried_from: 0
         )
         # Server MUST send its SETTINGS as connection preface (RFC 9113 §3.4).
         conn.queue_server_settings()
@@ -156,6 +260,13 @@ class H2Connection:
     # ========================================================================
     # Public interface — called by Worker
     # ========================================================================
+
+    pub(package) me limit_bodies(config: ServerConfig):
+        """Refuse a request whose body exceeds client_max_body_size as it arrives."""
+        val limit = config.client_max_body_size
+        self.max_body = limit
+        if self.max_connection_body < 2 * limit:
+            self.max_connection_body = 2 * limit
 
     pub(package) me h2_on_data_received(data: [u8], now: i64) -> bool:
         self.last_activity = now
@@ -172,10 +283,7 @@ class H2Connection:
             self.recv_buf = []
             self.queue_goaway(self.last_stream_id, H2_ERR_PROTOCOL_ERROR)
             return false
-        var i = 0
-        while i < data.len():
-            self.recv_buf.push(data[i])
-            i = i + 1
+        self.recv_buf = self.recv_buf + data
         if not self.preface_validated:
             if self.recv_buf.len() < H2_CONNECTION_PREFACE_LEN:
                 return true
@@ -197,24 +305,73 @@ class H2Connection:
         self.pending_writes = []
         return out
 
-    pub(package) me is_goaway_sent() -> bool:
-        """True if GOAWAY has been sent (connection is shutting down)."""
-        self.goaway_sent
+    pub(package) me is_finished() -> bool:
+        """True when GOAWAY is sent, or when the client leaves and waits for no answer."""
+        self.goaway_sent or (self.peer_leaves and self.streams.len() == 0)
 
     pub(package) me is_idle_timeout(now: i64, timeout_ms: i64) -> bool:
-        """Check if connection has exceeded idle timeout."""
-        (now - self.last_activity) > timeout_ms
+        """No request and no answer moved for `timeout_ms`. PING, SETTINGS and a
+        WINDOW_UPDATE that lets nothing go out do not count."""
+        (now - self.progress_at) > timeout_ms
 
-    pub(package) me take_decoded_requests() -> [(i64, HttpRequestData)]:
-        """Drain and return all decoded H2 requests ready for processing.
+    @allow(primitive_api)  # reason: package-internal epoch ms, as is_idle_timeout
+    pub(package) fn is_stalled(now: i64, timeout_ms: i64) -> bool:
+        """An answer waits and the client takes nothing for `timeout_ms`, or too
+        little. Bytes count here when they are queued; SendQueue has the same
+        rule for what the socket takes of them."""
+        if timeout_ms <= 0 or self.held_answer_bytes() == 0:
+            return false
+        now - self.taken_at > timeout_ms or now - self.waiting_since > 2 * timeout_ms + self.taken_bytes
+
+    @allow(primitive_api)  # reason: package-internal epoch ms, as is_idle_timeout
+    pub(package) me is_slow_and_large(now: i64, timeout_ms: i64, applies: bool) -> bool:
+        """10000 bytes a second are asked of a client that holds much of a scarce
+        limit, counted from the first call with `applies`."""
+        if timeout_ms <= 0 or not applies or self.held_answer_bytes() == 0:
+            self.hurried_since = 0
+            return false
+        if self.hurried_since == 0:
+            self.hurried_since = now
+            self.hurried_from = self.taken_bytes
+        takes_too_slowly(now - self.hurried_since, self.taken_bytes - self.hurried_from, timeout_ms)
+
+    @allow(primitive_api)  # reason: package-internal epoch ms, as h2_on_data_received
+    pub(package) me on_sent(now: i64):
+        """The socket has taken all that was handed to it."""
+        self.last_activity = now
+        if self.sends_answer:
+            self.taken_at = now
+            self.progress_at = now
+            self.sends_answer = false
+
+    @allow(primitive_api)  # reason: package-internal byte count
+    pub(package) fn held_answer_bytes() -> i64:
+        """Bytes in memory for answers that wait for the client."""
+        var held = 0
+        for sid in self.streams.keys():
+            held = held + self.streams[sid].answer.len()
+        held
+
+    @allow(primitive_api)  # reason: package-internal state question, as is_finished
+    pub(package) fn takes_request(max_held: i64) -> bool:
+        """A decoded request waits, and there is room for its answer."""
+        self.pending_requests.len() > 0 and self.held_answer_bytes() < max_held
+
+    @allow(primitive_api)  # reason: package-internal count and stream ids
+    pub(package) me take_decoded_requests(limit: i64 = DEFAULT_MAX_CONCURRENT_STREAMS) -> [(i64, HttpRequestData)]:
+        """Take the first decoded H2 requests, `limit` at most.
 
         Each entry is (stream_id, request). Worker should call
         queue_h2_response(stream_id, response) for each entry after
         routing through the middleware/handler pipeline.
         """
-        val out = self.pending_requests
-        self.pending_requests = []
-        return out
+        if self.pending_requests.len() <= limit:
+            val out = self.pending_requests
+            self.pending_requests = []
+            return out
+        val first = self.pending_requests.slice(0, limit)
+        self.pending_requests = self.pending_requests.slice(limit, self.pending_requests.len())
+        first
 
     me _queue_bytes(src: [u8]):
         var i = 0
@@ -222,8 +379,37 @@ class H2Connection:
             self.pending_writes.push(src[i])
             i = i + 1
 
+    me _queue_frame(kind: i64, flags: i64, stream_id: i64, bytes: [u8], start: i64, end: i64):
+        """Queue one frame with bytes[start..end) as its payload."""
+        val length = end - start
+        for value in [length >> 16, length >> 8, length, kind, flags, (stream_id >> 24) & 127, stream_id >> 16, stream_id >> 8, stream_id]:
+            self.pending_writes.push(value & 255)
+        var i = start
+        while i < end:
+            self.pending_writes.push(bytes[i])
+            i = i + 1
+
     pub(package) me queue_h2_response(stream_id: i64, answer: HttpResponseData):
-        val resp = refuse_unfinal_status(answer, false)
+        """Queue the response as far as the windows of the client take it; the
+        rest follows with WINDOW_UPDATE. A stream that was reset meanwhile gets
+        none."""
+        if not self.streams.contains_key(stream_id):
+            return
+        var stream = self.streams[stream_id]
+        self.streams.remove(stream_id)
+        self.idle.restart()
+        self.progress_at = self.last_activity
+        var resp = refuse_unfinal_status(answer, false)
+        # A file is read piece by piece, as the client takes it.
+        var file = FileRest.none()
+        var piece: [u8] = []
+        if resp.body_file.len() > 0:
+            file = FileRest(path: resp.body_file, offset: resp.body_offset, left: resp.body_length, modified: file_stat(resp.body_file))
+            if val first = file.next_piece():
+                piece = first
+            else:
+                file = FileRest.none()
+                resp = build_error(500, "file changed while it was read")
         # Build HPACK-encoded header block inline
         var hpack: [u8] = []
         val st = resp.status
@@ -234,72 +420,86 @@ class H2Connection:
         if st == 500: hpack.push(142)
         if st != 200 and st != 204 and st != 304 and st != 404 and st != 500:
             hpack.push(72)
-            val ss_bytes = text_to_bytes("{st}")
-            hpack.push(ss_bytes.len())
-            var si = 0
-            while si < ss_bytes.len():
-                hpack.push(ss_bytes[si])
-                si = si + 1
-        var hi = 0
-        while hi < resp.headers.len():
-            val pair = resp.headers[hi]
-            val hn_bytes = text_to_bytes(pair.0)
-            val hv_bytes = text_to_bytes(pair.1)
-            hpack.push(0)
-            hpack.push(hn_bytes.len())
-            var ni = 0
-            while ni < hn_bytes.len():
-                hpack.push(hn_bytes[ni])
-                ni = ni + 1
-            hpack.push(hv_bytes.len())
-            var vi = 0
-            while vi < hv_bytes.len():
-                hpack.push(hv_bytes[vi])
-                vi = vi + 1
-            hi = hi + 1
+            _append_hpack_string(hpack, "{st}")
+        for pair in resp.headers:
+            # RFC 9113 8.2: names in lower case, nothing about the connection.
+            val name = pair.0.lower()
+            if name != "connection" and name != "keep-alive" and name != "transfer-encoding" and name != "upgrade" and name != "proxy-connection":
+                hpack.push(0)
+                _append_hpack_string(hpack, name)
+                _append_hpack_string(hpack, pair.1)
 
         # Build body bytes
-        var body_bytes: [u8] = []
+        var body_bytes = piece
         if resp.body_bytes.len() > 0:
             body_bytes = resp.body_bytes
         elif resp.body.len() > 0:
             body_bytes = text_to_bytes(resp.body)
 
-        # Write HEADERS frame: type=1, flags=END_HEADERS(4) [+END_STREAM(1) if no body]
-        var hflags = 4
+        # Every frame has at most DEFAULT_MAX_FRAME_SIZE bytes, which each peer
+        # must take. The header block: HEADERS (1), then CONTINUATION (9).
+        var kind = 1
+        var flags = 0
         if body_bytes.len() == 0:
-            hflags = 5
-        val hlen = hpack.len()
-        self.pending_writes.push((hlen >> 16) & 255)
-        self.pending_writes.push((hlen >> 8) & 255)
-        self.pending_writes.push(hlen & 255)
-        self.pending_writes.push(1)
-        self.pending_writes.push(hflags)
-        self.pending_writes.push((stream_id >> 24) & 127)
-        self.pending_writes.push((stream_id >> 16) & 255)
-        self.pending_writes.push((stream_id >> 8) & 255)
-        self.pending_writes.push(stream_id & 255)
-        var qi = 0
-        while qi < hpack.len():
-            self.pending_writes.push(hpack[qi])
-            qi = qi + 1
+            flags = H2_FLAG_END_STREAM
+        var at = 0
+        while hpack.len() - at > DEFAULT_MAX_FRAME_SIZE:
+            self._queue_frame(kind, flags, stream_id, hpack, at, at + DEFAULT_MAX_FRAME_SIZE)
+            at = at + DEFAULT_MAX_FRAME_SIZE
+            kind = 9
+            flags = 0
+        self._queue_frame(kind, flags | H2_FLAG_END_HEADERS, stream_id, hpack, at, hpack.len())
 
-        # Write DATA frame if body present: type=0, flags=END_STREAM(1)
         if body_bytes.len() > 0:
-            val dlen = body_bytes.len()
-            self.pending_writes.push((dlen >> 16) & 255)
-            self.pending_writes.push((dlen >> 8) & 255)
-            self.pending_writes.push(dlen & 255)
-            self.pending_writes.push(0)
-            self.pending_writes.push(1)
-            self.pending_writes.push((stream_id >> 24) & 127)
-            self.pending_writes.push((stream_id >> 16) & 255)
-            self.pending_writes.push((stream_id >> 8) & 255)
-            self.pending_writes.push(stream_id & 255)
-            var di = 0
-            while di < body_bytes.len():
-                self.pending_writes.push(body_bytes[di])
-                di = di + 1
+            stream.recv_data = []
+            stream.recv_data_bytes = 0
+            if self.held_answer_bytes() == 0:
+                self.waiting_since = self.last_activity
+                self.taken_at = self.last_activity
+                self.taken_bytes = 0
+                self.hurried_since = 0
+            stream.answer = body_bytes
+            stream.file = file
+            self.streams[stream_id] = stream
+            self.send_answers()
+
+    pub(package) me send_answers():
+        """Queue what the windows of the client take, H2_SEND_BYTES at most, and
+        forget the streams that are finished."""
+        for sid in self.streams.keys():
+            if self.send_window <= 0 or self.pending_writes.len() >= H2_SEND_BYTES:
+                return
+            if self.streams[sid].answer.len() > 0:
+                var stream = self.streams[sid]
+                self.streams.remove(sid)
+                var sent = 0
+                while stream.answer_at < stream.answer.len() and self.send_window > 0 and stream.send_window > 0 and self.pending_writes.len() < H2_SEND_BYTES:
+                    var count = stream.answer.len() - stream.answer_at
+                    for limit in [DEFAULT_MAX_FRAME_SIZE, self.send_window, stream.send_window]:
+                        if count > limit:
+                            count = limit
+                    val end = stream.answer_at + count
+                    val flags = if end == stream.answer.len() and stream.file.left == 0: H2_FLAG_END_STREAM else: 0
+                    self._queue_frame(0, flags, sid, stream.answer, stream.answer_at, end)
+                    stream.answer_at = end
+                    stream.send_window = stream.send_window - count
+                    self.send_window = self.send_window - count
+                    sent = sent + count
+                    if end == stream.answer.len() and stream.file.left > 0:
+                        var file = stream.file
+                        stream.answer = file.next_piece() ?? []
+                        stream.answer_at = 0
+                        stream.file = file
+                        if stream.answer.len() == 0:
+                            self.queue_rst_stream(sid, H2_ERR_INTERNAL_ERROR)
+                self.idle.sent(sent)
+                if sent > 0:
+                    self.sends_answer = true
+                    self.progress_at = self.last_activity
+                    self.taken_bytes = self.taken_bytes + sent
+                    self.taken_at = self.last_activity
+                if stream.answer_at < stream.answer.len():
+                    self.streams[sid] = stream
 
     # ========================================================================
     # Frame consumption loop
@@ -337,6 +537,10 @@ class H2Connection:
                         offset = self.recv_buf.len()
                     else:
                         offset = offset + consumed
+                        self.idle.count(self.last_activity)
+                        if self._too_many_idle_frames():
+                            keep_going = false
+                            parsing = false
                 case Incomplete(required_bytes):
                     # Retain only the unconsumed suffix. Admission already
                     # bounded both the declared frame size and aggregate input.
@@ -345,10 +549,11 @@ class H2Connection:
                         keep_going = false
                         offset = self.recv_buf.len()
                     parsing = false
-                case Rejected(_):
+                case Rejected(reason):
                     # Malformed frames are terminal connection errors. Discard
                     # attacker-controlled residue before worker cancellation.
-                    self.queue_goaway(self.last_stream_id, H2_ERR_PROTOCOL_ERROR)
+                    val code = if reason == "frame length violates RFC 9113": H2_ERR_FRAME_SIZE_ERROR else: H2_ERR_PROTOCOL_ERROR
+                    self.queue_goaway(self.last_stream_id, code)
                     keep_going = false
                     parsing = false
                     offset = self.recv_buf.len()
@@ -365,11 +570,23 @@ class H2Connection:
     # Frame dispatch
     # ========================================================================
 
+    me _too_many_idle_frames() -> bool:
+        if self.goaway_sent or not self.idle.too_many():
+            return false
+        self.queue_goaway(self.last_stream_id, H2_ERR_ENHANCE_YOUR_CALM)
+        true
+
     me dispatch_frame(frame: H2Frame) -> bool:
         """Route a parsed frame to the appropriate handler.
 
-        Returns true to continue, false to close.
+        Returns true to continue, false to close. Every frame is counted as
+        idle; those that open or continue a request, carry a part of its body
+        or give back answer bytes are taken back by their handlers.
         """
+        self.idle.count(self.last_activity)
+        self._handle_frame(frame) and not self._too_many_idle_frames()
+
+    me _handle_frame(frame: H2Frame) -> bool:
         # Header-block fragments are a connection-wide serialization envelope,
         # not merely per-stream state. No frame of any other type may be
         # interleaved before END_HEADERS (RFC 9113 sections 4.3 and 6.10).
@@ -397,8 +614,8 @@ class H2Connection:
                 return true
 
             H2Frame.Goaway(gf):
-                # Peer is shutting down — stop accepting new streams
-                return false
+                self.peer_leaves = true
+                return true
 
             H2Frame.Headers(hf):
                 self.handle_headers(hf)
@@ -435,9 +652,12 @@ class H2Connection:
                     self.streams.remove(cf.stream_id)
                     if cf.header_block.len() > H2_MAX_HEADER_BLOCK_BYTES - cs.recv_header_bytes:
                         self.queue_goaway(self.last_stream_id, H2_ERR_COMPRESSION_ERROR)
-                        cs.close()
-                        cs.request_dispatched = true
-                        self.streams[cf.stream_id] = cs
+                        return false
+                    self.idle.take_back()
+                    self.progress_at = self.last_activity
+                    self.continuations = self.continuations + 1
+                    if self.continuations > H2_MAX_CONTINUATIONS:
+                        self.queue_goaway(self.last_stream_id, H2_ERR_ENHANCE_YOUR_CALM)
                         return false
                     cs.on_headers(cf.header_block, cf.flags)
                     self.streams[cf.stream_id] = cs
@@ -470,13 +690,25 @@ class H2Connection:
             if s.identifier == H2_SETTINGS_MAX_CONCURRENT_STREAMS:
                 self.peer_max_concurrent_streams = s.value
             elif s.identifier == H2_SETTINGS_INITIAL_WINDOW_SIZE:
+                val delta = s.value - self.peer_initial_window_size
                 self.peer_initial_window_size = s.value
+                var too_large = s.value > H2_MAX_WINDOW
+                for sid in self.streams.keys():
+                    var stream = self.streams[sid]
+                    self.streams.remove(sid)
+                    stream.adjust_send_window(delta)
+                    too_large = too_large or stream.send_window > H2_MAX_WINDOW
+                    self.streams[sid] = stream
+                if too_large:
+                    self.queue_goaway(self.last_stream_id, H2_ERR_FLOW_CONTROL_ERROR)
+                    return
             elif s.identifier == H2_SETTINGS_MAX_FRAME_SIZE:
                 self.peer_max_frame_size = s.value
             idx = idx + 1
 
         # ACK the peer's SETTINGS
         self.queue_settings_ack()
+        self.send_answers()
 
     me queue_server_settings():
         """Queue our initial SETTINGS frame (server connection preface)."""
@@ -529,15 +761,24 @@ class H2Connection:
 
     me handle_window_update(wf: H2WindowUpdateFrame):
         """Process a WINDOW_UPDATE frame (connection or stream level)."""
+        if self.idle.gives_back(wf.stream_id, wf.increment):
+            self.idle.take_back()
         if wf.stream_id == 0:
             # Connection-level window update
             self.send_window = self.send_window + wf.increment
+            if self.send_window > H2_MAX_WINDOW:
+                self.queue_goaway(self.last_stream_id, H2_ERR_FLOW_CONTROL_ERROR)
+                return
         else:
             if self.streams.contains_key(wf.stream_id):
                 var s = self.streams[wf.stream_id]
                 self.streams.remove(wf.stream_id)
                 s.adjust_send_window(wf.increment)
+                if s.send_window > H2_MAX_WINDOW:
+                    self._refuse_stream(wf.stream_id, H2_ERR_FLOW_CONTROL_ERROR)
+                    return
                 self.streams[wf.stream_id] = s
+        self.send_answers()
 
     # ========================================================================
     # HEADERS handling
@@ -550,73 +791,88 @@ class H2Connection:
         in pending_requests for the worker once END_STREAM has come as well.
         """
         val sid = hf.stream_id
-        val known = self.streams.contains_key(sid)
-        if sid % 2 == 0 or (not known and sid <= self.last_stream_id):
+        if sid % 2 == 0:
             self.queue_goaway(self.last_stream_id, H2_ERR_PROTOCOL_ERROR)
             return
-        var stream = H2Stream.new(sid, self.local_initial_window_size)
-        if known:
-            self._refuse_ended_stream(sid)
+        var stream = H2Stream.new(sid, self.peer_initial_window_size)
+        if self.streams.contains_key(sid) and not self.streams[sid].recv_end_stream:
             stream = self.streams[sid]
+        elif sid <= self.last_stream_id:
+            # The stream has ended, or a later one was opened first.
+            self._refuse_stream(sid, H2_ERR_STREAM_CLOSED)
+            stream.close()
         else:
             self.last_stream_id = sid
+            if self.streams.len() >= self.local_max_concurrent_streams:
+                self._refuse_stream(sid, H2_ERR_REFUSED_STREAM)
+                stream.close()
         if hf.header_block.len() > H2_MAX_HEADER_BLOCK_BYTES - stream.recv_header_bytes:
             self.queue_goaway(self.last_stream_id, H2_ERR_COMPRESSION_ERROR)
             return
         self.streams.remove(sid)
+        if stream.state != H2StreamState.Closed:
+            self.idle.take_back()
+            self.progress_at = self.last_activity
         stream.on_headers(hf.header_block, hf.flags)
         self.streams[sid] = stream
+        self.continuations = 0
         if (hf.flags & H2_FLAG_END_HEADERS) == 0:
             self.pending_continuation_stream_id = sid
         else:
             self._take_header_block(sid)
 
-    me _refuse_ended_stream(sid: i64) -> bool:
-        """True when the peer may send no more on this stream. Answers once
-        with RST_STREAM; what is already on its way after that is ignored."""
-        var stream = self.streams[sid]
-        if stream.state == H2StreamState.Closed:
-            return true
-        if not stream.recv_end_stream:
-            return false
-        self.queue_rst_stream(sid, H2_ERR_STREAM_CLOSED)
+    me _refuse_stream(sid: i64, error_code: i64):
+        """Forget the stream and its request. Answers once with RST_STREAM; what is already on
+        its way after that is ignored."""
+        self._forget_stream(sid)
+        if self.quiet_stream_id != sid:
+            self.queue_rst_stream(sid, error_code)
+            self.quiet_stream_id = sid
+
+    me _forget_stream(sid: i64):
         self.streams.remove(sid)
-        stream.close()
-        self.streams[sid] = stream
-        return true
+        self.pending_requests = self.pending_requests.filter(\request: request.0 != sid)
 
     me _take_header_block(sid: i64):
         """Decode a finished header block, whatever became of its stream: the
         HPACK table belongs to the connection and follows the order of arrival
         (RFC 9113 4.3). Then serve the request if it is complete."""
         var stream = self.streams[sid]
-        val block = stream.combined_header_block()
         self.streams.remove(sid)
-        stream.recv_header_blocks = []
-        match hpack_decode(block, self.hpack_decoder):
+        # The entry of a refused stream was only there for its block.
+        val refused = stream.state == H2StreamState.Closed
+        val limit = if refused: 0 else: H2_MAX_HEADER_LIST_BYTES - stream.header_list_bytes
+        match hpack_decode_bounded(stream.combined_header_block(), self.hpack_decoder, limit):
             Err(_):
                 self.queue_goaway(self.last_stream_id, H2_ERR_COMPRESSION_ERROR)
-                stream.close()
-            Ok(pair):
-                self.hpack_decoder = pair.1
-                if stream.state != H2StreamState.Closed and not stream.add_headers(pair.0, H2_MAX_HEADER_LIST_BYTES):
-                    self.queue_rst_stream(sid, H2_ERR_PROTOCOL_ERROR)
-                    stream.close()
-        if stream.state != H2StreamState.Closed and stream.is_request_complete() and not stream.request_dispatched:
-            self._decode_and_buffer_request(sid, stream)
-            stream.request_dispatched = true
-        self.streams[sid] = stream
+            Ok(decoded):
+                self.hpack_decoder = decoded.1
+                stream.recv_header_blocks = []
+                if not refused:
+                    if decoded.2:
+                        stream.add_headers(decoded.0)
+                        self._keep_stream(sid, stream)
+                    else:
+                        self._refuse_stream(sid, H2_ERR_PROTOCOL_ERROR)
+
+    me _keep_stream(sid: i64, stream: H2Stream):
+        """Keep a stream until it is answered; hand its request on if it is
+        complete now."""
+        if not stream.is_request_complete() or self._decode_and_buffer_request(sid, stream):
+            self.streams[sid] = stream
+        else:
+            self._refuse_stream(sid, H2_ERR_PROTOCOL_ERROR)
 
     me _decode_and_buffer_request(sid: i64, stream: H2Stream) -> bool:
         """Build an HttpRequestData from the decoded headers and the body.
 
         Extracts pseudo-headers (:method, :path, :authority) and regular
-        headers, then buffers the result in pending_requests.
+        headers, then buffers the result in pending_requests. False when the
+        headers are no request.
         """
         val decoded_headers = stream.headers
         val validation = h2_validate_request_headers(decoded_headers)
         if not validation.valid:
-            self.queue_rst_stream(sid, H2_ERR_PROTOCOL_ERROR)
             return false
 
         # Extract pseudo-headers and regular headers
@@ -635,10 +891,10 @@ class H2Connection:
                 # Split path on first '?' into path + query
                 val qpos = _find_char(entry.value, 63)  # 63 = '?'
                 if qpos >= 0:
-                    path = _slice_text(entry.value, 0, qpos)
+                    path = request_path_form(_slice_text(entry.value, 0, qpos))
                     query = _slice_text(entry.value, qpos + 1, entry.value.len())
                 else:
-                    path = entry.value
+                    path = request_path_form(entry.value)
             elif entry.name == ":authority":
                 authority = entry.value
             elif entry.name == ":scheme":
@@ -697,35 +953,43 @@ class H2Connection:
                 self.queue_window_update(0, increment)
                 self.recv_window = self.recv_window + increment
 
-        if not self.streams.contains_key(sid):
-            # DATA on unknown stream — connection error
-            self.queue_rst_stream(sid, H2_ERR_PROTOCOL_ERROR)
+        if sid > self.last_stream_id:
+            self.queue_goaway(self.last_stream_id, H2_ERR_PROTOCOL_ERROR)
             return
-
-        if self._refuse_ended_stream(sid):
+        if not self.streams.contains_key(sid) or self.streams[sid].recv_end_stream:
+            self._refuse_stream(sid, H2_ERR_STREAM_CLOSED)
             return
+        var held = data_len
+        for id in self.streams.keys():
+            held = held + self.streams[id].recv_data_bytes
         var s = self.streams[sid]
+        if held > self.max_connection_body or s.recv_data_bytes + data_len > self.max_body:
+            self._refuse_stream(sid, H2_ERR_ENHANCE_YOUR_CALM)
+            return
         self.streams.remove(sid)
         s.on_data(df.data, df.flags)
-
-        # If DATA completed the request (END_STREAM after prior END_HEADERS),
-        # decode headers + body and buffer in pending_requests.
-        if s.is_request_complete() and not s.request_dispatched:
-            self._decode_and_buffer_request(sid, s)
-            s.request_dispatched = true
-        self.streams[sid] = s
+        if data_len > 0 or s.recv_end_stream:
+            self.idle.take_back()
+            self.progress_at = self.last_activity
+        # A frame is smaller than half a window, so the window never runs out.
+        s.adjust_recv_window(0 - data_len)
+        if not s.recv_end_stream and s.recv_window < DEFAULT_CONNECTION_WINDOW / 2:
+            self.queue_window_update(sid, DEFAULT_CONNECTION_WINDOW - s.recv_window)
+            s.adjust_recv_window(DEFAULT_CONNECTION_WINDOW - s.recv_window)
+        self._keep_stream(sid, s)
 
     # ========================================================================
     # RST_STREAM handling
     # ========================================================================
 
     me handle_rst_stream(rf: H2RstStreamFrame):
-        """Process a RST_STREAM — close the stream."""
+        """Process a RST_STREAM — forget the stream and its request."""
         if self.streams.contains_key(rf.stream_id):
-            var s = self.streams[rf.stream_id]
-            self.streams.remove(rf.stream_id)
-            s.close()
-            self.streams[rf.stream_id] = s
+            self.resets.count(self.last_activity)
+            if self.resets.too_many():
+                self.queue_goaway(self.last_stream_id, H2_ERR_ENHANCE_YOUR_CALM)
+        self._forget_stream(rf.stream_id)
+        self.quiet_stream_id = rf.stream_id
 
     # ========================================================================
     # Outbound frame helpers
@@ -773,6 +1037,21 @@ fn _slice_from(buf: [u8], start: i64) -> [u8]:
         out.push(buf[i])
         i = i + 1
     return out
+
+fn _append_hpack_string(mut dst: [u8], value: text):
+    """Append a string as RFC 7541 5.2 has it, without Huffman coding."""
+    val bytes = text_to_bytes(value)
+    var rest = bytes.len()
+    if rest < 127:
+        dst.push(rest)
+    else:
+        dst.push(127)
+        rest = rest - 127
+        while rest >= 128:
+            dst.push(rest % 128 + 128)
+            rest = rest / 128
+        dst.push(rest)
+    _append_to(dst, bytes)
 
 fn _append_to(mut dst: [u8], src: [u8]):
     """Append all bytes from src onto dst."""

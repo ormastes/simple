@@ -3,8 +3,10 @@
 # Wraps the common/cert X.509 library for TLS certificate loading,
 # chain building, and private key parsing.
 
-use std.cert.pem.{base64_decode, PEM_CERT_BEGIN, PEM_CERT_END}
+use std.cert.pem.{PEM_CERT_BEGIN, PEM_CERT_END}
+use std.base_encoding.base64.{base64_decode_bytes_strict}
 use std.cert.x509_typed.{x509_parse_pem, X509ParseResult, X509Cert, x509_cert_cn, x509_cert_issuer_cn}
+use std.nogc_sync_mut.io.tls_common_hooks.{tls_hook_bytes_to_text}
 
 use std.io_runtime.{read_file_text}
 @unsafe(reason: "raw wall-clock microsecond provider; negative i64 sentinel is failure", capabilities: [ffi])
@@ -21,9 +23,10 @@ class TlsCertificate:
     issuer_cn: text
 
     static fn from_pem(pem_text: text) -> Result<TlsCertificate, text>:
-        val der = decode_pem_block(pem_text, PEM_CERT_BEGIN, PEM_CERT_END)
-        if der.len() == 0:
-            return Err("failed to decode PEM certificate")
+        val der_bytes = match decode_pem_block_bytes(pem_text, PEM_CERT_BEGIN, PEM_CERT_END):
+            Ok(bytes): bytes
+            Err(reason): return Err("failed to decode PEM certificate: {reason}")
+        val der = tls_hook_bytes_to_text(der_bytes)
         val parse_result = x509_parse_pem(pem_text)
         if val X509ParseResult.Ok(cert) = parse_result:
             return Ok(TlsCertificate(
@@ -62,17 +65,13 @@ class TlsCertificateChain:
         var certs: [TlsCertificate] = []
         var remaining = pem_text
         while remaining.contains(PEM_CERT_BEGIN):
-            val start = remaining.index_of(PEM_CERT_BEGIN)
-            val end = remaining.index_of(PEM_CERT_END)
-            if end < 0:
-                break
-            val block_end = end + PEM_CERT_END.byte_len()
-            val block = remaining.substring(start, block_end)
-            val cert_result = TlsCertificate.from_pem(block)
+            # Takes the first block; one that is cut off or turned round is an error.
+            val cert_result = TlsCertificate.from_pem(remaining)
             match cert_result:
                 Ok(cert): certs = certs + [cert]
                 Err(e): return Err(e)
-            remaining = remaining.substring(block_end, remaining.byte_len())
+            val next = remaining.index_of(PEM_CERT_END) + PEM_CERT_END.byte_len()
+            remaining = remaining.substring(next, remaining.byte_len())
         if certs.len() == 0:
             return Err("no certificates found in PEM data")
         Ok(TlsCertificateChain(certs: certs))
@@ -100,19 +99,19 @@ class TlsPrivateKey:
 
     static fn from_pem(pem_text: text) -> Result<TlsPrivateKey, text>:
         if pem_text.contains(PEM_RSA_KEY_BEGIN):
-            val der = decode_pem_block(pem_text, PEM_RSA_KEY_BEGIN, PEM_RSA_KEY_END)
-            if der.len() == 0:
-                return Err("failed to decode RSA private key")
-            return Ok(TlsPrivateKey(raw_der: der, key_type: "rsa"))
+            val der_bytes = match decode_pem_block_bytes(pem_text, PEM_RSA_KEY_BEGIN, PEM_RSA_KEY_END):
+                Ok(bytes): bytes
+                Err(reason): return Err("failed to decode RSA private key: {reason}")
+            return Ok(TlsPrivateKey(raw_der: tls_hook_bytes_to_text(der_bytes), key_type: "rsa"))
         if pem_text.contains(PEM_EC_KEY_BEGIN):
-            val der = decode_pem_block(pem_text, PEM_EC_KEY_BEGIN, PEM_EC_KEY_END)
-            if der.len() == 0:
-                return Err("failed to decode EC private key")
-            return Ok(TlsPrivateKey(raw_der: der, key_type: "ec"))
-        val der = decode_pem_block(pem_text, PEM_KEY_BEGIN, PEM_KEY_END)
-        if der.len() == 0:
-            return Err("failed to decode private key")
-        Ok(TlsPrivateKey(raw_der: der, key_type: "pkcs8"))
+            val der_bytes = match decode_pem_block_bytes(pem_text, PEM_EC_KEY_BEGIN, PEM_EC_KEY_END):
+                Ok(bytes): bytes
+                Err(reason): return Err("failed to decode EC private key: {reason}")
+            return Ok(TlsPrivateKey(raw_der: tls_hook_bytes_to_text(der_bytes), key_type: "ec"))
+        val der_bytes = match decode_pem_block_bytes(pem_text, PEM_KEY_BEGIN, PEM_KEY_END):
+            Ok(bytes): bytes
+            Err(reason): return Err("failed to decode private key: {reason}")
+        Ok(TlsPrivateKey(raw_der: tls_hook_bytes_to_text(der_bytes), key_type: "pkcs8"))
 
     static fn from_pem_file(path: text) -> Result<TlsPrivateKey, text>:
         val content = read_file_text(path)
@@ -136,16 +135,26 @@ fn tls_certificate_oid_is_ed25519(oid: [i64]) -> bool:
 # nogc_async_mut.tls.certificate (compatibility facades over this module).
 # Deleting them breaks those facades' `export use ... {...}` lists.
 
-fn decode_pem_block(pem: text, begin_marker: text, end_marker: text) -> text:
+fn decode_pem_block_bytes(pem: text, begin_marker: text, end_marker: text) -> Result<[u8], text>:
+    """Bytes of the first block, or the reason why there is none.
+    White space in the body is skipped (RFC 7468 2); all else must be base64."""
     val start = pem.index_of(begin_marker)
     if start < 0:
-        return ""
-    val after_header = start + begin_marker.byte_len()
+        return Err("no begin marker")
     val end = pem.index_of(end_marker)
     if end < 0:
-        return ""
-    val b64 = pem.substring(after_header, end).replace("\n", "").replace("\r", "").replace(" ", "")
-    base64_decode(b64)
+        return Err("no end marker")
+    if end < start:
+        return Err("end marker before the begin marker")
+    val b64 = pem.substring(start + begin_marker.byte_len(), end).replace("\n", "").replace("\r", "").replace(" ", "").replace("\t", "")
+    if b64 == "":
+        return Err("empty body")
+    base64_decode_bytes_strict(b64)
+
+fn decode_pem_block(pem: text, begin_marker: text, end_marker: text) -> text:
+    match decode_pem_block_bytes(pem, begin_marker, end_marker):
+        Ok(der_bytes): tls_hook_bytes_to_text(der_bytes)
+        Err(_): ""
 
 fn extract_cn(dn: text) -> text:
     if dn == nil:

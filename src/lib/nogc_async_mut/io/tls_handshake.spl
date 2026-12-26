@@ -8,7 +8,6 @@ Flow: ClientHello -> ServerHello + Certificate + ServerHelloDone
       -> ChangeCipherSpec + Finished
 """
 
-use std.tls.utilities.{len}
 
 
 use std.io.types.{IoError, IoErrorKind}
@@ -27,7 +26,9 @@ use std.tls.types.{
     CIPHER_TLS_RSA_WITH_AES_128_GCM_SHA256,
     ALERT_DESC_UNEXPECTED_MESSAGE,
     ALERT_DESC_HANDSHAKE_FAILURE,
-    ALERT_DESC_DECODE_ERROR
+    ALERT_DESC_BAD_RECORD_MAC,
+    ALERT_DESC_DECODE_ERROR,
+    ALERT_DESC_INTERNAL_ERROR
 }
 use std.tls.record.{parse_tls_record}
 use std.tls.handshake.{parse_handshake_message, compute_verify_data}
@@ -49,9 +50,7 @@ use std.nogc_async_mut.io.tls_common.{
     encode_u8,
     encode_u16_be,
     encode_u24_be,
-    tls_rsa_decrypt,
-    tls_aes_gcm_encrypt,
-    tls_aes_gcm_decrypt
+    tls_rsa_decrypt
 }
 use std.tls.ech.{
     detect_ech_extension, EchDecision, ech_server_decide,
@@ -60,12 +59,13 @@ use std.tls.ech.{
 use std.nogc_async_mut.io.tls_io.{
     read_tls_record,
     send_all,
+    send_all_bytes,
     send_fatal_alert,
     build_handshake_wire,
-    build_record_wire,
-    build_gcm_nonce,
-    build_aead_aad
+    build_record_wire
 }
+use std.nogc_async_mut.io.tls12_gcm_record.{tls12_gcm_open_handshake, tls12_gcm_seal_handshake}
+use std.common.string_core.{text_to_bytes}
 use std.common.contracts.execution.simpleos_server_protocol_capabilities.{simpleos_http_select_alpn}
 
 # ============================================================================
@@ -73,9 +73,32 @@ use std.common.contracts.execution.simpleos_server_protocol_capabilities.{simple
 # ============================================================================
 
 val PRE_MASTER_SECRET_LEN: i64 = 48
+val VERIFY_DATA_LEN: i64 = 12
+val EXTENSION_TYPE_RENEGOTIATION_INFO: i64 = 65281          # 0xFF01 (RFC 5746)
+val CIPHER_TLS_EMPTY_RENEGOTIATION_INFO_SCSV: i64 = 255     # 0x00FF (RFC 5746)
+
+# One client may take this long for all its messages together.
+pub val TLS_HANDSHAKE_TIMEOUT_MS: i64 = 10000
+
+# reason: the deadline is a plain number of milliseconds like every timeout of IoDriver
+# @allow(primitive_api)
+pub fn server_handshake(fd: i64, config: TlsConfig, timeout_ms: i64) -> Result<TlsHandshakeState, IoError>:
+    """`perform_server_handshake` with one deadline for all of it.
+
+    The handshake waits on a driver of its own: on a shared one it would take
+    the completions of other connections and lose them. The timer ends every
+    wait on that driver, however often the client sends a byte.
+    """
+    # ponytail: the caller waits for one client, at most `timeout_ms`; a
+    # handshake that gives control back between messages would remove that.
+    val driver = IoDriver.new()
+    val _deadline = driver.submit_timeout(timeout_ms)
+    val result = perform_server_handshake(driver, fd, config)
+    driver.close()
+    result
 
 fn perform_server_handshake(driver: IoDriver, fd: i64, config: TlsConfig) -> Result<TlsHandshakeState, IoError>:
-    """Full TLS 1.2 server-side handshake."""
+    """Full TLS 1.2 server-side handshake. Nobody else may use `driver` meanwhile."""
     # --- 1. Receive ClientHello record ---
     val ch_record = read_tls_record(driver, fd)
     if ch_record.is_none():
@@ -134,6 +157,17 @@ fn perform_server_handshake(driver: IoDriver, fd: i64, config: TlsConfig) -> Res
         case EchDecision.NotPresent:
             pass_dn
 
+    # --- Secure renegotiation indication (RFC 5746 §3.6) ---
+    # This server never renegotiates, so an empty renegotiation_info extension
+    # in ServerHello is required whenever the client signals support via either
+    # TLS_EMPTY_RENEGOTIATION_INFO_SCSV (0x00FF) or extension 0xFF01 with empty
+    # renegotiated_connection ([0]). A non-empty 0xFF01 on an initial handshake
+    # must abort with handshake_failure.
+    val reneg_status = check_renegotiation_info(ch_cipher_suites, ch_extensions)
+    if reneg_status < 0:
+        send_fatal_alert(driver, fd, ALERT_DESC_HANDSHAKE_FAILURE)
+        return Err(IoError(kind: IoErrorKind.InvalidData, message: "invalid renegotiation_info extension"))
+
     # --- ALPN negotiation (RFC 7301) ---
     # Empty when the client offered no ALPN extension, or offered only
     # protocols this server cannot serve.
@@ -149,7 +183,9 @@ fn perform_server_handshake(driver: IoDriver, fd: i64, config: TlsConfig) -> Res
     val server_random = generate_random(32)
 
     # --- 4. Build and send ServerHello ---
-    val sh_body = build_server_hello_bytes(TLS_VERSION_1_2, server_random, selected_cipher, negotiated_alpn)
+    val sh_body = build_server_hello_bytes_with_reneg(
+        TLS_VERSION_1_2, server_random, selected_cipher, negotiated_alpn, reneg_status > 0
+    )
     val sh_hs = build_handshake_wire(HANDSHAKE_TYPE_SERVER_HELLO, sh_body)
     all_handshake_bytes = concat_bytes(all_handshake_bytes, wire_to_bytes(sh_hs))
 
@@ -187,6 +223,10 @@ fn perform_server_handshake(driver: IoDriver, fd: i64, config: TlsConfig) -> Res
     if cke_parsed == nil:
         return Err(IoError(kind: IoErrorKind.InvalidData, message: "invalid ClientKeyExchange record"))
 
+    if cke_parsed[0] != CONTENT_TYPE_HANDSHAKE:
+        send_fatal_alert(driver, fd, ALERT_DESC_UNEXPECTED_MESSAGE)
+        return Err(IoError(kind: IoErrorKind.InvalidData, message: "expected ClientKeyExchange record"))
+
     val cke_payload = cke_parsed[2]
     val cke_hs = parse_handshake_message(cke_payload)
     if cke_hs == nil:
@@ -206,7 +246,7 @@ fn perform_server_handshake(driver: IoDriver, fd: i64, config: TlsConfig) -> Res
     val encrypted_pms_wire = extract_encrypted_pms(cke_data)
     val substitute_pms = generate_random(PRE_MASTER_SECRET_LEN)
     val pms_wire = tls_rsa_decrypt(encrypted_pms_wire, config.private_key.raw_der)
-    val pre_master_secret = usable_pre_master_secret(wire_to_bytes(pms_wire), substitute_pms)
+    val pre_master_secret = usable_pre_master_secret(wire_to_bytes(pms_wire), substitute_pms, ch_version)
 
     # --- 8. Compute master secret and derive keys ---
     val master_secret = compute_master_secret(pre_master_secret, ch_random, server_random)
@@ -236,6 +276,11 @@ fn perform_server_handshake(driver: IoDriver, fd: i64, config: TlsConfig) -> Res
     if ccs_type != CONTENT_TYPE_CHANGE_CIPHER_SPEC:
         send_fatal_alert(driver, fd, ALERT_DESC_UNEXPECTED_MESSAGE)
         return Err(IoError(kind: IoErrorKind.InvalidData, message: "expected ChangeCipherSpec"))
+    # One byte, always 1 (RFC 5246, 7.1).
+    val ccs_body = ccs_parsed[2]
+    if ccs_body.len() != 1 or byte_at(ccs_body, 0) != 1:
+        send_fatal_alert(driver, fd, ALERT_DESC_DECODE_ERROR)
+        return Err(IoError(kind: IoErrorKind.InvalidData, message: "invalid ChangeCipherSpec"))
 
     # --- 10. Receive client Finished (encrypted) ---
     val fin_record_wire = read_tls_record(driver, fd)
@@ -243,34 +288,36 @@ fn perform_server_handshake(driver: IoDriver, fd: i64, config: TlsConfig) -> Res
         return Err(IoError(kind: IoErrorKind.ConnectionReset, message: "no client Finished received"))
 
     val fin_bytes = wire_to_bytes(fin_record_wire ?? "")
-    val fin_parsed = parse_tls_record(fin_bytes)
-    if fin_parsed == nil:
-        return Err(IoError(kind: IoErrorKind.InvalidData, message: "invalid Finished record"))
+    if fin_bytes[0] != CONTENT_TYPE_HANDSHAKE:
+        send_fatal_alert(driver, fd, ALERT_DESC_UNEXPECTED_MESSAGE)
+        return Err(IoError(kind: IoErrorKind.InvalidData, message: "expected Finished record"))
 
-    val fin_ct = fin_parsed[2]
-
-    # Decrypt client Finished with client write key, seq=0
-    val client_fin_nonce = build_gcm_nonce(session_keys.client_write_iv, 0)
-    val fin_payload_wire = bytes_to_wire(fin_ct)
-    val fin_record_len = len(fin_ct)
-    val fin_aad = build_aead_aad(0, CONTENT_TYPE_HANDSHAKE, TLS_VERSION_1_2, fin_record_len)
-    val fin_plaintext = tls_aes_gcm_decrypt(
-        session_keys.client_write_key,
-        client_fin_nonce,
-        fin_payload_wire,
-        fin_aad
-    )
-    if fin_plaintext == nil:
-        send_fatal_alert(driver, fd, ALERT_DESC_DECODE_ERROR)
+    # The first record under the new keys, number 0 (RFC 5246, 6.1; RFC 5288, 3).
+    var fin_record: [u8] = []
+    for value in fin_bytes:
+        fin_record.push(value.to_u8())
+    val fin_plaintext = tls12_gcm_open_handshake(fin_record, session_keys.client_write_key, session_keys.client_write_iv, 0)
+    if fin_plaintext.is_none():
+        send_fatal_alert(driver, fd, ALERT_DESC_BAD_RECORD_MAC)
         return Err(IoError(kind: IoErrorKind.InvalidData, message: "failed to decrypt client Finished"))
 
-    val fin_plaintext_bytes = wire_to_bytes(fin_plaintext)
+    var fin_plaintext_bytes: [i64] = []
+    for byte in fin_plaintext ?? []:
+        fin_plaintext_bytes.push(byte.to_i64())
     val fin_hs = parse_handshake_message(fin_plaintext_bytes)
     if fin_hs == nil:
         send_fatal_alert(driver, fd, ALERT_DESC_DECODE_ERROR)
         return Err(IoError(kind: IoErrorKind.InvalidData, message: "invalid Finished handshake"))
 
+    if fin_hs[0] != HANDSHAKE_TYPE_FINISHED:
+        send_fatal_alert(driver, fd, ALERT_DESC_UNEXPECTED_MESSAGE)
+        return Err(IoError(kind: IoErrorKind.InvalidData, message: "expected Finished"))
+
     val client_verify_data = fin_hs[2]
+    # 4 bytes of header and the verify data, nothing after it (RFC 5246, 7.4.9).
+    if client_verify_data.len() != VERIFY_DATA_LEN or fin_plaintext_bytes.len() != 4 + VERIFY_DATA_LEN:
+        send_fatal_alert(driver, fd, ALERT_DESC_DECODE_ERROR)
+        return Err(IoError(kind: IoErrorKind.InvalidData, message: "wrong length of Finished"))
 
     # Verify client Finished
     val handshake_hash = sha256(all_handshake_bytes)
@@ -292,21 +339,11 @@ fn perform_server_handshake(driver: IoDriver, fd: i64, config: TlsConfig) -> Res
     val server_hs_hash = sha256(all_handshake_bytes)
     val server_verify = compute_verify_data(master_secret, "server finished", server_hs_hash)
     val server_fin_hs = build_handshake_wire(HANDSHAKE_TYPE_FINISHED, bytes_to_wire(server_verify))
-    val server_fin_plaintext = server_fin_hs
-
-    val server_fin_nonce = build_gcm_nonce(session_keys.server_write_iv, 0)
-    val server_fin_pt_bytes = wire_to_bytes(server_fin_plaintext)
-    val server_fin_aad = build_aead_aad(0, CONTENT_TYPE_HANDSHAKE, TLS_VERSION_1_2, len(server_fin_pt_bytes))
-    val server_fin_ciphertext = tls_aes_gcm_encrypt(
-        session_keys.server_write_key,
-        server_fin_nonce,
-        server_fin_plaintext,
-        server_fin_aad
-    )
-
-    val server_fin_ct_len = len(wire_to_bytes(server_fin_ciphertext))
-    val server_fin_record = encode_u8(CONTENT_TYPE_HANDSHAKE) + encode_u16_be(TLS_VERSION_1_2) + encode_u16_be(server_fin_ct_len) + server_fin_ciphertext
-    val sfin_sent = send_all(driver, fd, server_fin_record)
+    val server_fin_record = tls12_gcm_seal_handshake(text_to_bytes(server_fin_hs), session_keys.server_write_key, session_keys.server_write_iv, 0)
+    if server_fin_record.len() == 0:
+        send_fatal_alert(driver, fd, ALERT_DESC_INTERNAL_ERROR)
+        return Err(IoError(kind: IoErrorKind.Other, message: "server Finished could not be sealed"))
+    val sfin_sent = send_all_bytes(driver, fd, server_fin_record)
     if not sfin_sent:
         return Err(IoError(kind: IoErrorKind.BrokenPipe, message: "failed to send server Finished"))
 
@@ -327,9 +364,9 @@ fn perform_server_handshake(driver: IoDriver, fd: i64, config: TlsConfig) -> Res
 # Handshake Helpers
 # ============================================================================
 
-fn parse_client_hello_payload(data: [i64]) -> [i64]?:
+fn parse_client_hello_payload(data: [i64]) -> (i64, [i64], [i64], [i64], [i64])?:
     """Parse ClientHello body into (version, random, session_id, cipher_suites, extensions)."""
-    val data_len = len(data)
+    val data_len = data.len()
     if data_len < 38:
         return None
 
@@ -369,11 +406,11 @@ fn parse_client_hello_payload(data: [i64]) -> [i64]?:
 fn negotiate_cipher(client_ciphers: [i64]) -> i64:
     """Select the best cipher suite the server supports from the client's list."""
     val server_ciphers = [CIPHER_TLS_RSA_WITH_AES_128_GCM_SHA256]
-    val server_count = len(server_ciphers)
+    val server_count = server_ciphers.len()
     var si = 0
     while si < server_count:
         val server_cipher = server_ciphers[si]
-        val client_count = len(client_ciphers)
+        val client_count = client_ciphers.len()
         var ci = 0
         while ci < client_count:
             if client_ciphers[ci] == server_cipher:
@@ -383,21 +420,25 @@ fn negotiate_cipher(client_ciphers: [i64]) -> i64:
     -1
 
 fn build_server_hello_bytes(version: i64, random: [i64], cipher_suite: i64, alpn: text) -> text:
+    """Construct the ServerHello body as wire bytes (without renegotiation_info)."""
+    build_server_hello_bytes_with_reneg(version, random, cipher_suite, alpn, false)
+
+fn build_server_hello_bytes_with_reneg(version: i64, random: [i64], cipher_suite: i64, alpn: text, send_reneg_info: bool) -> text:
     """Construct the ServerHello body as wire bytes.
 
     Format: version(2) + random(32) + session_id_len(1) + cipher_suite(2) +
             compression(1) [+ extensions]
 
-    When `alpn` is non-empty the selected protocol is echoed back in an ALPN
-    extension (RFC 7301 §3.1) — without that echo a client never considers
-    ALPN negotiated and keeps speaking HTTP/1.1.
+    Emits ALPN (RFC 7301 §3.1) when `alpn` is non-empty and empty
+    renegotiation_info (RFC 5746 §3.6, `ff 01 00 01 00`) when `send_reneg_info`
+    is true, combined under a single extensions length prefix.
     """
     var result = encode_u16_be(version)
     result = result + bytes_to_wire(random)
     result = result + encode_u8(0)
     result = result + encode_u16_be(cipher_suite)
     result = result + encode_u8(0)
-    result + build_alpn_extension_block(alpn)
+    result + build_server_hello_extensions(alpn, send_reneg_info)
 
 fn build_certificate_body(chain: TlsCertificateChain) -> text:
     """Build the Certificate handshake body.
@@ -410,23 +451,24 @@ fn build_certificate_body(chain: TlsCertificateChain) -> text:
     while i < count:
         val cert = chain.certs[i]
         val der = cert.raw_der
-        val der_len = len(wire_to_bytes(der))
+        val der_len = wire_to_bytes(der).len()
         certs_wire = certs_wire + encode_u24_be(der_len) + der
         i = i + 1
 
-    val total_len = len(wire_to_bytes(certs_wire))
+    val total_len = wire_to_bytes(certs_wire).len()
     encode_u24_be(total_len) + certs_wire
 
-fn usable_pre_master_secret(decrypted: [i64], substitute: [i64]) -> [i64]:
+fn usable_pre_master_secret(decrypted: [i64], substitute: [i64], hello_version: i64) -> [i64]:
     """The decrypted pre-master secret, or the random substitute if it is unusable.
 
     Decryption answers "" when it fails and also when this build has no RSA
     decryption. Keys made from "" are known to everybody. An alert at this
     point would tell a client whether its padding was right (Bleichenbacher),
     so the handshake goes on with random keys and fails at the client's
-    Finished message (RFC 5246, 7.4.7.1).
+    Finished message (RFC 5246, 7.4.7.1). The same for a secret that does not
+    begin with the version of the ClientHello.
     """
-    if decrypted.len() == PRE_MASTER_SECRET_LEN and decrypted[0] == 3 and decrypted[1] == 3:
+    if decrypted.len() == PRE_MASTER_SECRET_LEN and decrypted[0] * 256 + decrypted[1] == hello_version:
         return decrypted
     substitute
 
@@ -435,7 +477,7 @@ fn extract_encrypted_pms(cke_data: [i64]) -> text:
 
     For RSA key exchange, the format is: length(2) + encrypted_pms.
     """
-    val data_len = len(cke_data)
+    val data_len = cke_data.len()
     if data_len < 2:
         return ""
     val pms_len = (byte_at(cke_data, 0) * 256) + byte_at(cke_data, 1)
@@ -455,7 +497,7 @@ fn find_alpn_extension_data(extensions: [i64]) -> [i64]:
     Returns:
         The ALPN extension's data field, or [] when absent or malformed.
     """
-    val ext_len = len(extensions)
+    val ext_len = extensions.len()
     if ext_len < 4:
         return []
 
@@ -491,10 +533,83 @@ fn negotiate_alpn(extensions: [i64]) -> text:
         Negotiated protocol name, or "" when ALPN is not negotiated.
     """
     val ext_data = find_alpn_extension_data(extensions)
-    if len(ext_data) == 0:
+    if ext_data.len() == 0:
         return ""
 
     simpleos_http_select_alpn(parse_alpn_extension(ext_data))
+
+fn check_renegotiation_info(cipher_suites: [i64], extensions: [i64]) -> i64:
+    """Inspect ClientHello cipher suites and extensions for RFC 5746 support.
+
+    Returns:
+      1  if the client offered TLS_EMPTY_RENEGOTIATION_INFO_SCSV (0x00FF) or an
+         empty renegotiation_info extension (0xFF01 with body [0x00])
+      0  if neither was offered (legacy client)
+     -1  if a renegotiation_info extension (0xFF01) was present with a non-empty
+         or malformed body on an initial handshake, or if the lengths of the
+         extensions block do not fit (must abort with handshake_failure)
+    """
+    var has_scsv = false
+    var ci = 0
+    while ci < cipher_suites.len():
+        if cipher_suites[ci] == CIPHER_TLS_EMPTY_RENEGOTIATION_INFO_SCSV:
+            has_scsv = true
+            break
+        ci = ci + 1
+
+    var has_valid_ext = false
+    val end = extensions.len()
+    if end > 0:
+        # RFC 5246 7.4.1.2: the block fills the rest of the message exactly.
+        if end < 2 or 2 + (byte_at(extensions, 0) * 256) + byte_at(extensions, 1) != end:
+            return -1
+        var pos = 2
+        while pos < end:
+            if pos + 4 > end:
+                return -1
+            val ext_type = (byte_at(extensions, pos) * 256) + byte_at(extensions, pos + 1)
+            val ext_data_len = (byte_at(extensions, pos + 2) * 256) + byte_at(extensions, pos + 3)
+            pos = pos + 4
+            if ext_data_len > end - pos:
+                return -1
+            if ext_type == EXTENSION_TYPE_RENEGOTIATION_INFO:
+                if ext_data_len != 1 or byte_at(extensions, pos) != 0:
+                    return -1
+                has_valid_ext = true
+            pos = pos + ext_data_len
+
+    if has_valid_ext or has_scsv:
+        return 1
+    0
+
+fn build_server_hello_extensions(alpn: text, send_reneg_info: bool) -> text:
+    """Build the combined ServerHello extensions block (RFC 5246 §7.4.1.3).
+
+    Includes ALPN (0x0010) when `alpn` is non-empty and empty
+    renegotiation_info (0xFF01, length 1, body 0x00) when `send_reneg_info` is
+    true. Returns "" when no extensions are included.
+    """
+    var ext_wire = ""
+    var ext_total_len: i64 = 0
+
+    val name_len = alpn.byte_len()
+    if name_len > 0:
+        var alpn_ext = encode_u16_be(EXTENSION_TYPE_ALPN)
+        alpn_ext = alpn_ext + encode_u16_be(name_len + 3)
+        alpn_ext = alpn_ext + encode_u16_be(name_len + 1)
+        alpn_ext = alpn_ext + encode_u8(name_len)
+        alpn_ext = alpn_ext + alpn
+        ext_wire = ext_wire + alpn_ext
+        ext_total_len = ext_total_len + name_len + 7
+
+    if send_reneg_info:
+        val reneg_ext = encode_u16_be(EXTENSION_TYPE_RENEGOTIATION_INFO) + encode_u16_be(1) + encode_u8(0)
+        ext_wire = ext_wire + reneg_ext
+        ext_total_len = ext_total_len + 5
+
+    if ext_total_len == 0:
+        return ""
+    encode_u16_be(ext_total_len) + ext_wire
 
 fn build_alpn_extension_block(protocol: text) -> text:
     """Build the ServerHello extensions block carrying the selected protocol.
@@ -511,7 +626,7 @@ fn build_alpn_extension_block(protocol: text) -> text:
     # `len` on wire text is the byte count directly; wire_to_bytes() is NOT
     # usable here — it returns [] on both engines (see the bug note in
     # doc/08_tracking/bug/wire_to_bytes_returns_empty_2026-07-28.md).
-    val name_len = len(protocol)
+    val name_len = protocol.byte_len()
     if name_len == 0:
         return ""
 
@@ -544,7 +659,7 @@ fn parse_alpn_extension(ext_data: [i64]) -> text:
     Returns:
         First protocol name, or "" if not found.
     """
-    val data_len = len(ext_data)
+    val data_len = ext_data.len()
     if data_len < 4:
         return ""
 

@@ -156,6 +156,21 @@ pub(crate) fn refresh_stale_module_global_receiver(env: &mut Env, name: &str) {
     }
 }
 
+/// True when `arg` can be a function or lambda that a builtin method then runs.
+fn may_hold_callable(arg: &Expr, env: &Env) -> bool {
+    match arg {
+        // A function's own name need not be in the frame.
+        Expr::Identifier(name) => env.get(name).map_or(true, |value| {
+            matches!(
+                value,
+                Value::Lambda { .. } | Value::BlockClosure { .. } | Value::Function { .. } | Value::NativeFunction(_)
+            )
+        }),
+        Expr::FieldAccess { .. } | Expr::Index { .. } => true,
+        _ => false,
+    }
+}
+
 fn write_back_identifier_receiver(env: &mut Env, name: &str, value: Value) {
     let owned_binding = if env.is_local(name) {
         None
@@ -333,6 +348,16 @@ pub(super) fn eval_call_expr(
             if let Some(root_name) = receiver_root_identifier(receiver) {
                 refresh_stale_module_global_receiver(env, root_name);
             }
+            // `xs.map(f)` runs `f` without the publish step of a call. A lambda
+            // literal publishes when it is created, but a named function or a
+            // stored lambda would read the globals from before this frame's
+            // last writes.
+            if env.nonlocal_overlay_len() != 0
+                && !crate::interpreter::interpreter_helpers::patterns::ARRAY_MUTATING_METHODS.contains(&method.as_str())
+                && args.iter().any(|arg| may_hold_callable(&arg.value, env))
+            {
+                crate::interpreter::interpreter_call::publish_before_block_clone(env);
+            }
             if let Some(presence) = crate::interpreter::interpreter_method::try_declared_optional_presence(
                 receiver,
                 method,
@@ -446,6 +471,23 @@ pub(super) fn eval_call_expr(
                 field,
             } = receiver.as_ref()
             {
+                // `obj.floats.concat(ys)` must see the declared element type, which
+                // the temporary binding below does not have.
+                if method == "concat"
+                    && crate::interpreter::numeric_array::static_kind(receiver, env, functions, classes)
+                        .is_some_and(|kind| kind.float_element().is_some())
+                {
+                    return Ok(Some(evaluate_method_call(
+                        receiver,
+                        method,
+                        args,
+                        env,
+                        functions,
+                        classes,
+                        enums,
+                        impl_methods,
+                    )?));
+                }
                 // Handle nested field access like self.instructions.push()
                 // where self.instructions needs to be updated after a mutating method call
                 if let Expr::Identifier(var_name) = outer_receiver.as_ref() {

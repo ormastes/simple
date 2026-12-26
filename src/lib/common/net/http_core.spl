@@ -241,6 +241,7 @@ fn hex_chunk_size(s: text) -> i32:
     value
 
 use std.common.types.{Count, ByteSize}
+use std.common.char_from_code_pure.{char_from_code}
 
 # _crlf_from finds the next "\r\n" at or after `from`.
 # It copies nothing: a caller looks for one line end after another.
@@ -350,7 +351,8 @@ fn decode_chunked_bounded(encoded: text, max_body: i32) -> (text, text):
 #   - Null byte injection (raw or %00)
 #
 # This is a defence-in-depth guard.  Callers should also normalise paths
-# before serving files from disk.
+# before serving files from disk.  The check for the path of a request is
+# request_path_refusal below.
 fn _decode_traversal_escapes(lower: text) -> text:
     # Decode only the escapes relevant to traversal so encoded forms like
     # "..%2f", "%2e%2e/", ".%2e\" are checked in their effective shape.
@@ -400,6 +402,67 @@ fn path_is_safe(path: text) -> bool:
         return false
 
     return true
+
+fn _escaped_byte(after_percent: text) -> i64:
+    """The byte that the two hex digits after a "%" name, or -1."""
+    if after_percent.byte_len() < 2:
+        return -1
+    var value = 0
+    for index in 0..2:
+        val digit = after_percent.byte_at(index).to_i64()
+        if digit >= 48 and digit <= 57:
+            value = value * 16 + digit - 48
+        elif (digit >= 65 and digit <= 70) or (digit >= 97 and digit <= 102):
+            value = value * 16 + digit % 32 + 9
+        else:
+            return -1
+    value
+
+fn request_path_form(path: text) -> text:
+    """The normal form of a request path (without its query), RFC 3986 6.2.2: an
+    escaped letter, digit, "-", ".", "_" or "~" is written plainly, the hex digits
+    of the other escapes are upper case. "%2F" stays apart from "/".
+
+    A parser calls it before anybody sees the path. Later stages must not change
+    the path, or a check before them has seen another one. A path with a broken
+    escape stays as it is; request_path_refusal refuses it."""
+    if not path.contains("%"):
+        return path
+    val parts = path.split("%")
+    var form = parts[0]
+    for index in 1..parts.len():
+        val part = parts[index]
+        val code = _escaped_byte(part)
+        if code < 0:
+            return path
+        val plain = (code >= 48 and code <= 57) or (code >= 65 and code <= 90) or (code >= 97 and code <= 122) or code == 45 or code == 46 or code == 95 or code == 126
+        val written = if plain: char_from_code(code) else: "%" + part.slice(0, 2).to_upper()
+        form = form + written + part.slice(2, part.byte_len())
+    form
+
+fn request_path_refusal(path: text) -> text:
+    """Empty for a path that means the same to every reader, else the error to answer.
+
+    Refused are "." and ".." and empty segments (a slash at the end is fine), also
+    when they are escaped, have a ";" part or stand beside an escaped slash; a
+    backslash, "#", NUL and a broken escape."""
+    if path == "*":
+        return ""
+    val refusal = "400 Bad Request: unsafe path"
+    if not path.starts_with("/") or path.contains("\\") or path.contains("#") or not path_is_safe(path):
+        return refusal
+    if not path.contains("/.") and not path.contains("%") and not path.contains(";"):
+        return ""
+    val escapes = path.split("%")
+    for index in 1..escapes.len():
+        if _escaped_byte(escapes[index]) < 0:
+            return refusal
+    val segments = request_path_form(path).replace("%2F", "/").replace("%5C", "/").split("/")
+    for index in 1..segments.len():
+        val name = segments[index].split(";")[0]
+        if name == "." or name == ".." or (name == "" and (segments[index] != "" or index < segments.len() - 1)):
+            return refusal
+    ""
 
 # ============================================================================
 # Request limits and structured parse errors (canonical home; formerly
@@ -765,6 +828,7 @@ fn request_authority_error(headers: [(text, text)], version: text, target: text)
 
 export MAX_REQUEST_LINE, MAX_HEADER_COUNT, MAX_HEADER_LINE, MAX_BODY_SIZE
 export content_length_from_text, decimal_length, body_decision, path_is_safe
+export request_path_form, request_path_refusal
 export header_field_line_decision, ResponseBodyFraming, response_body_framing_decision
 export header_field_name_is_token, http_authority_valid, request_authority_error
 export hex_chunk_size, decode_chunked_bounded, chunked_body_end_scan

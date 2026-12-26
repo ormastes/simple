@@ -364,13 +364,73 @@ fn array_ndim(arr: &[Value]) -> i64 {
 /// method kernel.  Packed `[u8]` is deliberately widened only at this
 /// polymorphic boundary; callers that can retain byte semantics repack the
 /// result afterwards.
-fn generic_array_values(value: &Value) -> Option<Vec<Value>> {
+pub(crate) fn generic_array_values(value: &Value) -> Option<Vec<Value>> {
     match value {
         Value::Array(values) | Value::FrozenArray(values) => Some(values.to_vec()),
         Value::ByteArray(bytes) | Value::FrozenByteArray(bytes) => Some(Value::byte_array_values(bytes)),
         Value::FixedSizeArray { data, .. } => Some(data.clone()),
         _ => None,
     }
+}
+
+fn not_an_array_argument() -> CompileError {
+    CompileError::semantic_with_context(
+        "concat/extend/merge expects array argument",
+        ErrorContext::new()
+            .with_code(codes::TYPE_MISMATCH)
+            .with_help("concat/extend/merge expects an array argument"),
+    )
+}
+
+pub(crate) fn check_integer_items(items: &[Value]) -> Result<(), CompileError> {
+    match items.iter().find(|item| !matches!(item, Value::Int(_) | Value::UInt { .. })) {
+        None => Ok(()),
+        Some(wrong) => Err(CompileError::semantic_with_context(
+            format!("a list of integers takes only integers, got {}", wrong.type_name()),
+            ErrorContext::new().with_code(codes::TYPE_MISMATCH),
+        )),
+    }
+}
+
+/// `extend` on a packed `[u8]`. Packed bytes are appended in place; an integer
+/// that is no `u8` gives the boxed elements to store instead, as `push` does.
+/// Anything that is no integer is a type error, as in compiled code.
+pub(crate) fn byte_array_extend(bytes: &mut Vec<u8>, other: &Value) -> Result<Option<Vec<Value>>, CompileError> {
+    if let Value::ByteArray(more) | Value::FrozenByteArray(more) = other {
+        bytes.extend_from_slice(more);
+        return Ok(None);
+    }
+    let items = generic_array_values(other).ok_or_else(not_an_array_argument)?;
+    check_integer_items(&items)?;
+    let packed: Option<Vec<u8>> = items
+        .iter()
+        .map(|item| match item {
+            Value::UInt { value, width: 8 } => u8::try_from(*value).ok(),
+            _ => None,
+        })
+        .collect();
+    if let Some(packed) = packed {
+        bytes.extend(packed);
+        return Ok(None);
+    }
+    let mut values = Value::byte_array_values(bytes);
+    values.extend(items);
+    Ok(Some(values))
+}
+
+/// `concat` on a list of floats: another element is a runtime type error, never
+/// a mixed list. An integer is not converted, as in compiled code.
+pub(crate) fn float_array_concat(arr: &[Value], other: &Value) -> Result<Value, CompileError> {
+    let items = generic_array_values(other).ok_or_else(not_an_array_argument)?;
+    if let Some(wrong) = items.iter().find(|item| !matches!(item, Value::Float(_) | Value::Float32(_))) {
+        return Err(CompileError::semantic_with_context(
+            format!("a list of floats takes only floats (an integer is not converted), got {}", wrong.type_name()),
+            ErrorContext::new().with_code(codes::TYPE_MISMATCH),
+        ));
+    }
+    let mut joined = arr.to_vec();
+    joined.extend(items);
+    Ok(Value::array(joined))
 }
 
 /// Search in index order without reversing or widening the receiver.
@@ -636,13 +696,7 @@ pub fn handle_array_methods(
                 new_arr.extend(other_arr);
                 Value::array(new_arr)
             } else {
-                let ctx = ErrorContext::new()
-                    .with_code(codes::TYPE_MISMATCH)
-                    .with_help("concat/extend/merge expects an array argument");
-                return Err(CompileError::semantic_with_context(
-                    "concat/extend/merge expects array argument",
-                    ctx,
-                ));
+                return Err(not_an_array_argument());
             }
         }
         "insert" => {
@@ -816,6 +870,20 @@ pub fn handle_array_methods(
             // ordering) or a bool (true = a before b). Stable merge sort so a
             // comparator error propagates instead of panicking.
             let func = eval_arg(args, 0, Value::Nil, env, functions, classes, enums, impl_methods)?;
+            // A call drops surplus arguments, so a key function with fewer than
+            // two parameters would silently produce a wrong order.
+            let param_count = match &func {
+                Value::Lambda { params, .. } => Some(params.len()),
+                Value::Function { def, .. } => Some(def.params.len()),
+                _ => None,
+            };
+            if let Some(n) = param_count {
+                if n < 2 {
+                    return Err(CompileError::semantic(
+                        "sort_by takes a comparison with two parameters, such as `\\x, y: x - y`; for a key function use sort_by_key of std.nogc_sync_mut.collection_helpers".to_string(),
+                    ));
+                }
+            }
             let mut items = arr.to_vec();
             let mut width = 1;
             while width < items.len() {
@@ -1506,6 +1574,12 @@ pub fn handle_byte_array_methods(
             };
             item == needle
         })));
+    }
+    if method == "extend" {
+        let other = eval_arg(args, 0, Value::array(vec![]), env, functions, classes, enums, impl_methods)?;
+        let mut joined = bytes.to_vec();
+        let widened = byte_array_extend(&mut joined, &other)?;
+        return Ok(Some(widened.map_or_else(|| Value::byte_array(joined), Value::array)));
     }
     // `write_span` validates and yields the COUNT; the receiver write-back is
     // the caller's (`evaluate_method_call_with_self_update` tail / the place and

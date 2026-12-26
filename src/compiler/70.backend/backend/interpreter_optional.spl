@@ -14,10 +14,11 @@ use compiler.hir.hir_definitions.{hir_narrow_int_code}
 use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
 use compiler.hir.presence_tested_symbols_v1.{hir_optional_use_symbols_v1}
 use compiler.common.diagnostics.span.{Span}
+use compiler.core.unit_constraint.{unit_mark_method_v1, unit_constraint_predicate, unit_constraint_eval, unit_constraint_violation_message}
 use compiler.backend.backend_types.*
-use compiler.backend.env.{EvalContext}
-use compiler.backend.interpreter.{InterpreterBackendImpl, interp_hir_expr_unsigned_ctx, interp_int_to_f64, resolve_sym_name}
-use compiler.backend.interpreter_calls.{interp_symbol_type_identity, interp_value_type_identity, interp_copyout_pin_candidate, interp_guest_enum_identity, interp_call_publish_vals, interp_publish_wanted, interp_no_plan, interp_may_need_narrowing, interp_narrow_init, interp_narrow_to_slot}
+use compiler.backend.env.{EvalContext, env_is_float}
+use compiler.backend.interpreter.{InterpreterBackendImpl, interp_hir_expr_unsigned_ctx, interp_int_to_f64, interp_is_uninit_marker_init, resolve_sym_name}
+use compiler.backend.interpreter_calls.{interp_find_method, interp_symbol_type_identity, interp_value_type_identity, interp_copyout_pin_candidate, interp_guest_enum_identity, interp_call_publish_vals, interp_publish_wanted, interp_no_plan, interp_float_place, interp_may_need_narrowing, interp_narrow_init, interp_narrow_to_slot}
 
 # `f` as an integer of width code `code` (0: 64 bits). A narrow type saturates
 # at its bounds and takes 0 for NaN, compared before the conversion so a native
@@ -90,11 +91,18 @@ fn interp_open_present(v: Value, span: Span) -> Result<Value, BackendError>:
                 return Err(BackendError.runtime_error("unwrap of None", Some(span)))
             Ok(interp_present_inner(v))
 
+fn enum_pattern_takes_present_v1(pattern_type: HirType, variant: text) -> bool:
+    """`Some(..)` that names its `T?`: a present value stands there without a Some."""
+    if variant != "Some": return false
+    match pattern_type.kind:
+        case HirTypeKind.Optional(_): true
+        case _: false
+
 fn interp_absent(v: Value) -> bool:
     """True for nil and None."""
     match v:
         case Value.Nil: true
-        case Value.Option(inner): not inner.?
+        case Value.Option(inner): inner.is_none()
         case _: false
 
 fn interp_exists_absent(v: Value) -> bool:
@@ -175,16 +183,27 @@ fn interp_type_keeps_option(t: HirType) -> bool:
         case HirTypeKind.Optional(_) | HirTypeKind.Any: true
         case _: false
 
+@allow(primitive_api)  # reason: internal cross-module HIR interpreter type check
+pub fn interp_type_is_any(t: HirType) -> bool:
+    match t.kind:
+        case HirTypeKind.Any: true
+        case HirTypeKind.Optional(inner): interp_type_is_any(inner)
+        case _: false
+
 fn interp_is_accessor_call(e: HirExpr) -> bool:
     match e.kind:
-        case HirExprKind.MethodCall(_, method, args, _): args.len() == 0 and (method == "pop" or method == "first" or method == "last")
+        case HirExprKind.MethodCall(_, method, args, _): args.len() == 0 and ["pop", "first", "last", "min", "max"].contains(method)
+        case _: false
+
+fn interp_is_get_call(e: HirExpr) -> bool:
+    match e.kind:
+        case HirExprKind.MethodCall(_, method, args, _): args.len() == 1 and method == "get"
         case _: false
 
 fn interp_is_array_accessor(e: HirExpr, ctx: EvalContext) -> bool:
-    """Whether the option just evaluated from `e` is that of `a.pop()`, `a.first()`
-    or `a.last()` on an array."""
-    if not interp_is_accessor_call(e): return false
-    ctx.env.take_array_accessor() != ""
+    """Whether the option just evaluated from `e` is that of `a.pop()`, `a.first()`,
+    `a.last()`, `a.min()` or `a.max()` on an array."""
+    interp_is_accessor_call(e) and ctx.env.take_array_accessor() != ""
 
 fn interp_open_element(e: HirExpr, v: Value) -> Result<Value, BackendError>:
     if interp_absent(v):
@@ -210,20 +229,53 @@ fn interp_is_plain_slot(t: HirType, ctx: EvalContext) -> bool:
                 false
         case _: false
 
-fn interp_open_into(v: Value, slot: HirType, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
-    """An option that reaches a place declared with a plain type opens there, as in
-    native code (decision 34, until such a program is refused)."""
-    if not interp_is_option(v) or not interp_is_plain_slot(slot, ctx):
+pub fn interp_open_into(v: Value, slot: HirType, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
+    """An option (or bare nil for a non-float plain type) that reaches a place
+    declared with a plain type opens there, as in native code (decision 34,
+    until such a program is refused). A bare nil reaching a float place is left
+    for `interp_float_place` so it emits the compiled float refusal."""
+    if not interp_is_option(v):
+        if not interp_absent(v) or env_is_float(slot):
+            return Ok(v)
+    if not interp_is_plain_slot(slot, ctx):
+        return Ok(v)
+    interp_open_number(v, span)
+
+fn interp_open_operand(v: Value, span: Span) -> Result<Value, BackendError>:
+    """The payload of a `T?` operand; an absent one stops the program."""
+    if not interp_is_option(v):
         return Ok(v)
     if interp_absent(v):
         return Err(BackendError.runtime_error("unwrap called on None", Some(span)))
     Ok(interp_present_inner(v))
+
+fn interp_open_number(v: Value, span: Span) -> Result<Value, BackendError>:
+    """The payload of a `T?` where a value is needed; nil and None stop."""
+    if interp_absent(v):
+        return Err(BackendError.runtime_error("unwrap called on None", Some(span)))
+    Ok(interp_present_inner(v))
+
+fn interp_open_scalar(v: Value) -> Value:
+    """`Some(3)` as 3, for a method of the number; anything else as it is."""
+    match interp_present_inner(v):
+        case Value.Int(_) | Value.Float(_) | Value.Bool(_): interp_present_inner(v)
+        case _: v
 
 fn interp_open_accessor(e: HirExpr, v: Value, ctx: EvalContext) -> Result<Value, BackendError>:
     """The element for a direct array accessor call in a place of type T
     (decision 21); any other value as it is."""
     if not interp_is_option(v) or not interp_is_accessor_call(e): return Ok(v)
     if ctx.env.take_array_accessor() != "": interp_open_element(e, v) else: Ok(v)
+
+fn interp_open_cast_option(e: HirExpr, v: Value, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
+    """Open direct container reads (`pop`/`first`/`last` and 1-arg `get`) for
+    checked cast targets (`Int`/`Float`/`Bool`), stopping when absent."""
+    val opened = interp_open_accessor(e, v, ctx)?
+    if interp_is_option(opened) and interp_is_get_call(e):
+        if interp_absent(opened):
+            return Err(BackendError.runtime_error("unwrap of None", Some(span)))
+        return Ok(interp_present_inner(opened))
+    Ok(opened)
 
 fn interp_goes_to_optional_place(symbol_id: i64, ctx: EvalContext) -> bool:
     """Whether the module uses the variable as an optional: the marking that MIR
@@ -335,8 +387,7 @@ fn interp_enum_struct_fields_in_module(mod_: HirModule, type_name: text, variant
                         case _: ()
     out
 
-# The declared slot types of `variant`; empty when its enum is not found.
-fn interp_enum_payload_types(identity: text, variant: text, ctx: EvalContext) -> [HirType]:
+fn interp_declared_variant(identity: text, variant: text, ctx: EvalContext) -> HirVariant?:
     val parts = identity.split("\u001f")
     var module_ = ctx.module
     if parts.len() > 1 and parts[1] != hir_symbol_owner_module(ctx.module.name):
@@ -347,16 +398,16 @@ fn interp_enum_payload_types(identity: text, variant: text, ctx: EvalContext) ->
         if e.name == parts[0]:
             for v_ in e.variants:
                 val v: HirVariant = v_
-                if v.name == variant:
-                    match v.kind:
-                        case HirVariantKind.Tuple(types): return types
-                        case HirVariantKind.Struct(fields):
-                            var types: [HirType] = []
-                            for f_ in fields:
-                                val f: HirField = f_
-                                types.push(f.type_)
-                            return types
-                        case _: ()
+                if v.name == variant: return Some(v)
+    None
+
+# The declared slot types of `variant`; empty when its enum is not found.
+fn interp_enum_payload_types(identity: text, variant: text, ctx: EvalContext) -> [HirType]:
+    if val v = interp_declared_variant(identity, variant, ctx):
+        match v.kind:
+            case HirVariantKind.Tuple(types): return types
+            case HirVariantKind.Struct(fields): return fields.map(\f: f.type_)
+            case _: ()
     []
 
 fn interp_enum_struct_variant_field_names(pat_type: HirType, val_type_identity: text, variant: text, ctx: EvalContext) -> [text]:
@@ -388,6 +439,11 @@ fn interp_enum_struct_variant_field_names(pat_type: HirType, val_type_identity: 
         val mf = interp_enum_struct_fields_in_module(mod_item, type_name, variant)
         if mf.len() > 0: return mf
     []
+
+fn hir_type_is_unsigned_v1(type_: HirType) -> bool:
+    match type_.kind:
+        case HirTypeKind.Int(_, signed): not signed
+        case _: false
 
 impl InterpreterBackendImpl:
     fn construct_wrapper(name: text, args: [Value]) -> Value?:
@@ -430,7 +486,7 @@ impl InterpreterBackendImpl:
     fn eval_let_init(symbol_id: i64, let_type: HirType, init: HirExpr, declared_slot: bool, ctx: EvalContext) -> Result<Value, BackendError>:
         """A binding `val v = e.?` (the `if val v = e` / `?.` desugar) holds
         the payload or nil; elsewhere `.?` is the presence bool. A declared
-        bool binder keeps presence unless `e` itself is `bool?` (MIR rule,
+        bool binder keeps presence, for every payload (MIR rule,
         mir_lowering_stmts.spl). An `if val`/`while val` binder is never a
         declared slot: its Bool type is the payload type of a `bool?` base,
         which often carries no recorded type (a local, a call result)."""
@@ -440,13 +496,6 @@ impl InterpreterBackendImpl:
                 match let_type.kind:
                     case HirTypeKind.Bool:
                         payload_mode = init.implicit_option_binding or not declared_slot
-                        if not payload_mode and base.has_type_:
-                            match base.type_.kind:
-                                case HirTypeKind.Optional(inner_t):
-                                    match inner_t.kind:
-                                        case HirTypeKind.Bool: payload_mode = true
-                                        case _: ()
-                                case _: ()
                     case _: ()
                 if payload_mode:
                     val bv = self.eval_expr(base, ctx)?
@@ -458,7 +507,9 @@ impl InterpreterBackendImpl:
                     return Ok(interp_present_inner(bv))
             case HirExprKind.MethodCall(_, _, _, _):
                 if init.implicit_option_binding:
-                    val found = self.eval_expr(init, ctx)?
+                    var call = init
+                    call.implicit_option_binding = false
+                    val found = self.eval_expr(call, ctx)?
                     if interp_absent(found) and interp_is_accessor_call(init) and interp_goes_to_optional_place(symbol_id, ctx):
                         ctx.env.take_array_accessor()
                         return Ok(found)
@@ -613,7 +664,10 @@ impl InterpreterBackendImpl:
                 ctx.env.enter_module(ctx.module.name)
                 val evaluated = self.eval_expr(dfield.default, ctx)
                 ctx.env.leave_module()
-                val dvalue = evaluated?
+                var raw_default = evaluated?
+                if (interp_is_option(raw_default) or interp_absent(raw_default)) and not interp_is_uninit_marker_init(dfield.default):
+                    raw_default = interp_open_into(raw_default, dfield.type_, ctx, dfield.default.span)?
+                val dvalue = interp_float_place(raw_default, dfield.type_)?
                 res[dfield.name] = if narrow: interp_narrow_init(dfield.default, dvalue, dfield.type_) else: dvalue
         Ok(res)
 
@@ -625,13 +679,22 @@ impl InterpreterBackendImpl:
             val fname: text = f[0]
             val fexpr: HirExpr = f[1]
             var slot_type: HirType? = None
+            var decl_type: HirType? = None
+            var place: HirType? = None
             for df_ in decl_fields:
                 val df: HirField = df_
                 if df.name == fname:
+                    decl_type = Some(df.type_)
+                    match df.type_.kind:
+                        case HirTypeKind.Float(_): place = Some(df.type_)
+                        case _: ()
                     if self.check_narrow_slot(fexpr, df.type_, ctx)?:
                         slot_type = Some(df.type_)
                     break
-            val fvalue = self.eval_expr(fexpr, ctx)?
+            var fvalue = self.eval_expr(fexpr, ctx)?
+            if (interp_is_option(fvalue) or interp_absent(fvalue)) and decl_type.is_some():
+                fvalue = interp_open_into(fvalue, decl_type.unwrap(), ctx, fexpr.span)?
+            if place.is_some() and not fvalue.is_float(): fvalue = interp_float_place(fvalue, place.unwrap())?
             out[fname] = if slot_type.is_some(): interp_narrow_init(fexpr, fvalue, slot_type.unwrap()) else: fvalue
         val filled = self.fill_struct_lit_defaults(interp_hir_type_identity(type_, ctx), out, ctx)?
         Ok(backend_value_struct_v1(interp_hir_type_identity(type_, ctx), filled))
@@ -651,12 +714,21 @@ impl InterpreterBackendImpl:
                 case HirEnumPayload.Tuple(exprs):
                     var values: [Value] = []
                     var may_be_wide = false
+                    var may_miss_float = false
                     val payload_exprs: [HirExpr] = exprs
                     for e in payload_exprs:
                         val e_t: HirExpr = e
                         val payload_value = self.eval_expr(e_t, ctx)?
                         if interp_may_need_narrowing(e_t, payload_value):
                             may_be_wide = true
+                        match payload_value:
+                            case Value.Int(_): may_miss_float = true
+                            case Value.String(_) | Value.Bool(_) | Value.Nil:
+                                # Before the next one is evaluated.
+                                if self.names_float(variant, ctx):
+                                    val slots = interp_enum_payload_types(type_identity, variant, ctx)
+                                    if values.len() < slots.len(): interp_float_place(payload_value, slots[values.len()])?
+                            case _: ()
                         values.push(payload_value)
                     if values.len() == 1 and ((option_owner and variant == "Some") or
                             (result_owner and (variant == "Ok" or variant == "Err"))):
@@ -666,11 +738,11 @@ impl InterpreterBackendImpl:
                     if option_owner and variant == "None" and values.len() == 0:
                         val none_v: Value? = None
                         return Ok(backend_value_option_v1(none_v))
-                    if may_be_wide:
+                    if may_be_wide or (may_miss_float and self.names_float(variant, ctx)):
                         val slots = interp_enum_payload_types(type_identity, variant, ctx)
                         if slots.len() == values.len():
                             for at in 0..slots.len():
-                                values[at] = interp_narrow_init(payload_exprs[at], values[at], slots[at])
+                                values[at] = interp_narrow_init(payload_exprs[at], interp_float_place(values[at], slots[at])?, slots[at])
                     val ep: EnumPayloadValue = EnumPayloadValue.Tuple(values)
                     val ep_opt: EnumPayloadValue? = Some(ep)
                     return Ok(Value.Enum(type_identity, variant, ep_opt))
@@ -693,16 +765,199 @@ impl InterpreterBackendImpl:
         val no_payload: EnumPayloadValue? = None
         Ok(Value.Enum(type_identity, variant, no_payload))
 
+    fn unit_cast_operand_v1(v: Value, target: HirType, ctx: EvalContext) -> Value:
+        """`d as i64` of a `unit`/`newtype` value reads its field, as `d.value`
+        does (decision 48); any other value stays as it is."""
+        match target.kind:
+            case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Str: ()
+            case _: return v
+        if self.unit_field_type_of_value_v1(v, ctx).is_some(): self.unit_word_v1(v) else: v
+
+    fn unit_field_type_v1(type_identity: text, ctx: EvalContext) -> HirType?:
+        """Type of the field of a struct declared as a `unit` or `newtype`,
+        else None."""
+        val fields = self.resolve_decl_fields_for_type(type_identity, ctx)
+        if fields.len() == 1 and fields[0].name == "value" and self.method_of_type_v1(type_identity, unit_mark_method_v1(), ctx).is_some():
+            return Some(fields[0].type_)
+        None
+
+    fn unit_own_operator_v1(identity: text, op: HirBinOp, right: Value, ctx: EvalContext) -> bool:
+        """Whether the type declares `op` for an operand of the kind of `right`."""
+        if val own = self.method_of_type_v1(identity, self.binop_method_name_v1(op), ctx):
+            val method: HirFunction = own.0
+            if method.params.len() == 0:
+                return false
+            val wanted: HirParam = method.params[method.params.len() - 1]
+            return match wanted.type_.kind:
+                case HirTypeKind.Named(_, _):
+                    interp_hir_type_identity(wanted.type_, self.module_context(own.1, ctx)) == interp_value_type_identity(right, ctx)
+                case HirTypeKind.Int(_, _): right.is_int()
+                case HirTypeKind.Float(_): right.is_float()
+                case _: false
+        false
+
+    fn eval_unit_binop_v1(op: HirBinOp, left: Value, right: Value, left_unsigned: bool, right_unsigned: bool, ctx: EvalContext, span: Span) -> Result<Value, BackendError>?:
+        """`left op right` with a `unit` or `newtype` value on a side: works on
+        the fields and gives what the unit operator matrix (30.types/units/
+        unit_ops.spl) says; the twin of lower_unit_binop_v1 (50.mir). None: no
+        unit, or an operator that units do not have."""
+        val is_order = match op:
+            case HirBinOp.Lt | HirBinOp.LtEq | HirBinOp.Gt | HirBinOp.GtEq: true
+            case _: false
+        val is_sum = op == HirBinOp.Add or op == HirBinOp.Sub
+        val is_product = op == HirBinOp.Mul or op == HirBinOp.Div
+        if not is_order and not is_sum and not is_product:
+            return None
+        val left_field = self.unit_field_type_of_value_v1(left, ctx)
+        val right_field = self.unit_field_type_of_value_v1(right, ctx)
+        if left_field.is_none() and right_field.is_none():
+            return None
+        val left_identity = if left_field.is_some(): interp_value_type_identity(left, ctx) else: ""
+        val right_identity = if right_field.is_some(): interp_value_type_identity(right, ctx) else: ""
+        var admitted = is_product and left_identity != "" and right_identity != ""
+        var result_identity = ""
+        if left_identity != "" and self.unit_own_operator_v1(left_identity, op, right, ctx):
+            return self.eval_binop_dunder(op, left, right, ctx)
+        if left_identity == right_identity:
+            # A unit that declares `<` alone has no `<=` to fall back on.
+            admitted = not is_order or not (self.method_of_type_v1(left_identity, "__lt__", ctx).is_some() or self.method_of_type_v1(left_identity, "__gt__", ctx).is_some())
+            if is_sum:
+                result_identity = left_identity
+        elif left_identity == "" or right_identity == "":
+            val factor = if left_identity == "": left else: right
+            val field_is_float = match (left_field ?? right_field.unwrap()).kind:
+                case HirTypeKind.Float(_): true
+                case _: false
+            val factor_fits = match factor:
+                case Value.Int(_): true
+                case Value.Float(_): field_is_float
+                case _: false
+            admitted = factor_fits and (op == HirBinOp.Mul or (op == HirBinOp.Div and left_identity != ""))
+            result_identity = if left_identity != "": left_identity else: right_identity
+        if not admitted:
+            return Some(self.eval_binop(op, left, right, span, left_unsigned, right_unsigned))
+        val left_word = self.unit_word_v1(left)
+        val right_word = self.unit_word_v1(right)
+        if op == HirBinOp.Div:
+            match (left_word, right_word):
+                case (Value.Int(l), Value.Int(r)):
+                    if r != 0 and l % r != 0:
+                        return Some(Err(BackendError.runtime_error("SPL-UNIT-002: integer unit division is inexact (remainder is not zero); use an exact ratio", Some(span))))
+                case _: ()
+        if left_identity != "" and right_identity != "" and is_product:
+            # `unit Speed = Meter / Second` declares `Meter::__div__Second`.
+            val derived = (if op == HirBinOp.Mul: "__mul__" else: "__div__") + right_identity.split("\u001f")[0]
+            val derived_args: [Value] = [left, right]
+            if val quantity = self.call_method_by_key("{left_identity}::{derived}", derived_args, ctx):
+                return Some(quantity)
+        val value_result = self.eval_binop_values(op, left_word, right_word,
+            if val l_type = left_field: hir_type_is_unsigned_v1(l_type) else: left_unsigned,
+            if val r_type = right_field: hir_type_is_unsigned_v1(r_type) else: right_unsigned, ctx, span)
+        if result_identity == "" or value_result.is_err():
+            return Some(value_result)
+        if val result_field = self.unit_field_type_v1(result_identity, ctx):
+            val payload_result = self.eval_cast_value(value_result.unwrap(), result_field, span)
+            if payload_result.is_err():
+                return Some(payload_result)
+            return Some(self.unit_value_v1(payload_result.unwrap(), result_field, result_identity.split("\u001f")[0], result_identity, span))
+        Some(value_result)
+
+    fn method_of_type_v1(identity: text, method: text, ctx: EvalContext) -> (HirFunction, HirModule)?:
+        """The method `call_method_by_key` calls, and its module; None when no
+        module has it."""
+        val key = "{identity}::{method}"
+        if ctx.env.has_same_named_types and key.contains("\u001f"):
+            if not ctx.env.owned_methods_ready:
+                self.index_owned_methods(ctx)
+            if val owned = ctx.env.owned_methods.get(key):
+                return Some((owned, ctx.env.owned_method_module[key]))
+            return None
+        if val own = ctx.method_by_key.get(key):
+            return Some((own, ctx.module))
+        if not ctx.has_method_index:
+            if val indexed = self.ensure_module_index(ctx.module, ctx).method_by_key.get(key):
+                return Some((indexed, ctx.module))
+            if val found = interp_find_method(ctx.module, key):
+                return Some((found, ctx.module))
+        if ctx.has_provider_method_index:
+            if val provided = ctx.provider_method_by_key.get(key):
+                if val provider = ctx.provider_method_owner.get(key):
+                    return Some((provided, provider))
+            return None
+        if ctx.has_fn_owner:
+            for provider_ in ctx.fn_owner.values():
+                val provider: HirModule = provider_
+                if val provided = self.ensure_module_index(provider, ctx).method_by_key.get(key):
+                    return Some((provided, provider))
+        None
+
+    fn unit_field_type_of_value_v1(v: Value, ctx: EvalContext) -> HirType?:
+        match v:
+            case Value.Struct(identity, _): self.unit_field_type_v1(identity, ctx)
+            case _: None
+
+    fn unit_word_v1(v: Value) -> Value:
+        """The field of a unit value; any other value stays as it is."""
+        match v:
+            case Value.Struct(_, fields):
+                val present_fields: Dict<text, Value> = fields
+                present_fields.get("value") ?? v
+            case _: v
+
+    fn eval_cast_to_unit_v1(inner: HirExpr, field_type: HirType, target: HirType, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
+        """`v as Port` builds the record from `v as i64` and checks its range."""
+        val payload = self.eval_cast(inner, field_type, ctx, span)?
+        self.unit_value_v1(payload, field_type, interp_hir_type_name(target, ctx), interp_hir_type_identity(target, ctx), span)
+
+    fn unit_value_v1(payload: Value, field_type: HirType, unit_name: text, identity: text, span: Span) -> Result<Value, BackendError>:
+        """The unit value whose field is `payload`, after its range check."""
+        val predicate = unit_constraint_predicate(unit_name)
+        if predicate != "":
+            val number = match payload:
+                case Value.Int(n): interp_int_to_f64(n, hir_type_is_unsigned_v1(field_type))
+                case Value.Float(f): f
+                case _: 0.0
+            val written = match payload:
+                case Value.Int(n): "{n}"
+                case _: "{number}"
+            if unit_constraint_eval(predicate, number) != 1:
+                return Err(BackendError.runtime_error(unit_constraint_violation_message(unit_name, written, predicate), Some(span)))
+        Ok(backend_value_struct_v1(identity, {"value": payload}))
+
     fn eval_cast(inner: HirExpr, target: HirType, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
-        val written = self.eval_expr(inner, ctx)?
+        match target.kind:
+            case HirTypeKind.Named(unit_symbol, _):
+                if val declared = ctx.module.symbols.get_symbol_raw(unit_symbol.id):
+                    if declared.kind == SymbolKind.Struct:
+                        if val field_type = self.unit_field_type_v1(interp_hir_type_identity(target, ctx), ctx):
+                            return self.eval_cast_to_unit_v1(inner, field_type, target, ctx, span)
+            case _: ()
+        val operand = self.eval_expr(inner, ctx)?
+        val written = self.unit_cast_operand_v1(operand, target, ctx)
+        var is_unsigned = interp_hir_expr_unsigned_ctx(inner, ctx)
+        match operand:
+            case Value.Struct(identity, _):
+                if val field_type = self.unit_field_type_v1(identity, ctx):
+                    is_unsigned = hir_type_is_unsigned_v1(field_type)
+            case _: ()
+        # Lowering leaves a call without a type.
+        if not is_unsigned:
+            match operand:
+                case Value.Int(bits):
+                    if bits < 0: is_unsigned = self.call_is_unsigned(inner, ctx)
+                case _: ()
         val v = match target.kind:
-            case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool: interp_open_accessor(inner, written, ctx)?
+            case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool: interp_open_cast_option(inner, written, ctx, span)?
             case _: written
+        self.eval_cast_written(v, is_unsigned, target, span)
+
+    fn eval_cast_written(v: Value, is_unsigned: bool, target: HirType, span: Span) -> Result<Value, BackendError>:
+        """`v` cast to `target`; `is_unsigned` when `v` is an unsigned integer."""
         match target.kind:
             case HirTypeKind.Float(bits):
                 match v:
                     case Value.Int(n):
-                        if interp_hir_expr_unsigned_ctx(inner, ctx):
+                        if is_unsigned:
                             if bits == 32:
                                 if n < 0:
                                     # Fold low bit as sticky so rounding once to f32 avoids double rounding via f64.
@@ -781,17 +1036,25 @@ impl InterpreterBackendImpl:
             case _: false
 
     fn enum_pattern_binds(pat_type: HirType, variant: text, payload: HirPatternPayload?, value: Value, ctx: EvalContext, span: Span) -> Result<bool, BackendError>:
-        if not self.enum_pattern_head_matches(variant, value):
+        val present_pattern = enum_pattern_takes_present_v1(pat_type, variant)
+        val pat_name = if variant == "Some": interp_hir_type_name(pat_type, ctx) else: ""
+        val bare_some = variant == "Some" and (pat_name == "" or pat_name == "Option") and match value:
+            case Value.Nil | Value.Option(_) | Value.Result(_, _): false
+            case Value.Enum(_t, vn, _): vn != "Some" and vn != "None"
+            case _: true
+        if not present_pattern and not self.enum_pattern_head_matches(variant, value) and not bare_some:
             return Ok(false)
         if not payload.?:
             match value:
                 case Value.Option(inner):
-                    if variant == "None": return Ok(not inner.?)
+                    if variant == "None": return Ok(inner.is_none())
                 case Value.Nil:
                     return Ok(variant == "None")
                 case Value.Enum(_t, _vname, _vp):
                     return Ok(true)
-                case _: ()
+                case _:
+                    if bare_some:
+                        return Ok(true)
         var sub: [HirPattern] = []
         if val pp = payload:
             match pp:
@@ -803,10 +1066,13 @@ impl InterpreterBackendImpl:
                     for f in struct_fields:
                         val fp: HirPattern = f[1]
                         sub.push(fp)
+        if present_pattern:
+            if interp_absent(value): return Ok(false)
+            return self.payload_binds(sub, [interp_present_inner(value)], ctx, span)
         match value:
             case Value.Option(inner):
                 if variant == "None":
-                    return Ok(not inner.?)
+                    return Ok(inner.is_none())
                 if variant == "Some":
                     if val x = inner:
                         return self.payload_binds(sub, [x], ctx, span)
@@ -823,6 +1089,10 @@ impl InterpreterBackendImpl:
                 Ok(variant == "None")
             case Value.Enum(val_type_identity, vname, vpayload):
                 if vname != variant:
+                    if bare_some:
+                        if sub.len() == 1:
+                            return self.payload_binds(sub, [value], ctx, span)
+                        return Ok(sub.len() == 0)
                     return Ok(false)
                 var vals: [Value] = []
                 if val vp = vpayload:
@@ -856,7 +1126,12 @@ impl InterpreterBackendImpl:
                 if sub.len() == 0:
                     return Ok(true)
                 self.payload_binds(sub, vals, ctx, span)
-            case _: Ok(false)
+            case _:
+                if bare_some:
+                    if sub.len() == 1:
+                        return self.payload_binds(sub, [value], ctx, span)
+                    return Ok(sub.len() == 0)
+                Ok(false)
 
     fn struct_pattern_binds(fields: [(text, HirPattern)], value: Value, ctx: EvalContext, span: Span) -> Result<bool, BackendError>:
         for f in fields:
@@ -900,6 +1175,10 @@ impl InterpreterBackendImpl:
                 arg_values.push(self.eval_expr(arg_t.value, ctx)?)
                 if interp_copyout_pin_candidate(arg_t.value):
                     tm_pargs = self.copyout_pin_arg_at(tm_pargs, args, tm_i, ctx)
+            if tm_i + 1 < args.len():
+                match arg_values[arg_values.len() - 1]:
+                    case Value.String(_) | Value.Bool(_) | Value.Nil: self.stop_at_receiver_arg(receiver, recv, method_name, args, tm_i, arg_values[arg_values.len() - 1], ctx)?
+                    case _: ()
             tm_i = tm_i + 1
         val tm_args: [HirCallArg] = if tm_pargs.len() > 0: tm_pargs else: args
         val tm_kept = self.xfer_release(tm_xfer, ctx)

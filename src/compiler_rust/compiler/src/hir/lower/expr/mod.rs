@@ -852,7 +852,10 @@ impl Lowerer {
             }
             Expr::Binary { op, left, right } => self.lower_binary(op, left, right, ctx),
             Expr::Unary { op, operand } => self.lower_unary(op, operand, ctx),
-            Expr::Call { callee, args } => self.lower_call(callee, args, ctx),
+            Expr::Call { callee, args } => {
+                let call = self.lower_call(callee, args, ctx)?;
+                Ok(self.write_back_borrowed_args(call, ctx))
+            }
             Expr::FieldAccess { receiver, field } => self.lower_field_access(receiver, field, ctx),
             Expr::TupleIndex { receiver, index } => self.lower_tuple_index(receiver, *index, ctx),
             Expr::Index { receiver, index } => self.lower_index(receiver, index, ctx),
@@ -900,7 +903,8 @@ impl Lowerer {
                 if let Some(lowered) = self.lower_trait_field_method_call(receiver, method, args, ctx)? {
                     return Ok(lowered);
                 }
-                self.lower_method_call_with_generics(receiver, method, args, generic_args, ctx)
+                let call = self.lower_method_call_with_generics(receiver, method, args, generic_args, ctx)?;
+                Ok(self.write_back_borrowed_args(call, ctx))
             }
             Expr::StructInit { name, fields, spread } => self.lower_struct_init(name, fields, spread.as_deref(), ctx),
             // Simple Math: Grid and Tensor literals (#1920-#1929)
@@ -2248,6 +2252,9 @@ impl Lowerer {
                     // while the same call in one module passed 3.0.
                     if let Some(params) = self.module.imported_method_param_types.get(&qualified).cloned() {
                         self.module.imported_method_param_types.entry(target.clone()).or_insert(params);
+                    }
+                    if let Some(row) = self.method_param_borrowed.get(&qualified).cloned() {
+                        self.method_param_borrowed.entry(target.clone()).or_insert(row);
                     }
                     let mut args_hir = self.lower_call_args(args, ctx)?;
                     if args.iter().all(|a| a.name.is_none() && !matches!(a.value, Expr::Spread(_)))
@@ -3743,26 +3750,6 @@ impl Lowerer {
             Some(HirType::Array { element, .. }) => Some(*element),
             _ => None,
         };
-        if self.enforce_val_array_immutability
-            && element_ty.is_some()
-            && crate::interpreter::ARRAY_MUTATING_METHODS.contains(&method)
-            && !self.body_diagnostic_file().replace('\\', "/").contains("src/compiler/")
-        {
-            if let HirExprKind::Local(local_idx) = receiver.kind {
-                if ctx.immutable_val_locals.contains(&local_idx) {
-                    let var_name = ctx
-                        .locals
-                        .get(local_idx)
-                        .map(|l| l.name.as_str())
-                        .unwrap_or("<val>");
-                    self.locate_in_function(Err(LowerError::Unsupported(format!(
-                        "{}: cannot call mutating method '{method}' on immutable array '{var_name}'",
-                        crate::hir::lower::error::LOWERING_TYPE_ERROR_TAG
-                    ))))?;
-                    return Ok(None);
-                }
-            }
-        }
         // Array membership aliases share contextual numeric conversion,
         // boolean result typing and backend dispatch. Leave dictionaries,
         // user methods and other arities to their own resolution paths.
@@ -3889,6 +3876,22 @@ impl Lowerer {
         {
             if let Some(element) = element_ty {
                 self.reject_u8_array_push_element(element, &hir_args[0], method)?;
+            }
+        }
+
+        // `[1, 2].concat("ab")`: an argument whose type is known to be a scalar
+        // or text joins nothing. An unknown one is checked when it runs.
+        if element_ty.is_some() && method == "concat" && hir_args.len() == 1 {
+            let scalar = matches!(
+                self.module.types.get(hir_args[0].ty),
+                Some(HirType::Bool | HirType::Char | HirType::Int { .. } | HirType::Float { .. } | HirType::String)
+            );
+            if scalar && !self.suffix_guessed_return_types.contains(&hir_args[0].ty) {
+                self.locate_in_function(Err(LowerError::Unsupported(format!(
+                    "{}: concat expects an array argument, got {}",
+                    crate::hir::lower::error::LOWERING_TYPE_ERROR_TAG,
+                    self.get_type_name(hir_args[0].ty)
+                ))))?;
             }
         }
 

@@ -33,6 +33,7 @@ use compiler.driver.scv.compile_source_inventory.{
 }
 use compiler.driver.driver_build.package_stdlib_authority_v1.{
     package_stdlib_root_v1, package_stdlib_visibility_reads_v1, PACKAGE_STDLIB_INVENTORY_NAME_V1}
+use compiler.driver.driver_build.incremental.{native_build_tool_content_sha256_v1, native_build_tool_digest_table_v1}
 use compiler.driver.driver_entry_closure_core.{driver_package_stdlib_choose_v1, driver_package_stdlib_prepare_v1}
 use app.cli.native_build_collection_profile_digest.{native_build_warm_collection_profile_digest}
 use app.cli.collection_planner_options.{collection_planner_options, collection_planner_fingerprint}
@@ -40,7 +41,8 @@ use app.startup.launch_metadata.{launch_metadata_for_native_build,
     launch_metadata_sidecar_path, render_launch_metadata_sidecar}
 use compiler.common.structural_contracts.frontend_offload_switch.{frontend_offload_rows}
 use compiler.driver.cache.cache_root.{machine_cache_root}
-use compiler.driver.cache.native_build_environment_identity.{native_build_link_environment_digest_v1,
+use std.nogc_sync_mut.platform.host.{path_sep}
+use compiler.driver.cache.native_build_environment_identity.{native_build_path_list_v1, native_build_link_environment_digest_v1,
     native_build_module_environment_snapshot_fingerprint_v1, native_build_unlisted_environment_digest_v1}
 use std.env.variables.{env_list_checked}
 use compiler.driver.driver_log_helpers.{native_build_coordinator_span_start_v1,
@@ -644,7 +646,11 @@ fn _warm_frontend_identity(
         case Err(_): pass
     for row in _warm_frontend_offload_rows():
         rows.push(row)
-    (_warm_digest_text(rows.join("\n")), profile_identity[1])
+    # With its length, so that a line break in a value moves nothing to the next row.
+    var framed: [text] = []
+    for row in rows:
+        framed.push("{row.len()}:{row}")
+    (_warm_digest_text(framed.join("\n")), profile_identity[1])
 
 # The same env keys and the same `FRONTEND_OFFLOAD_GPU_PARSE_AVAILABLE` the
 # driver applies, so the receipt names the decision the build actually made.
@@ -707,7 +713,6 @@ var _warm_rt_walk_memo_max_mtime_v1: i64 = 0
 var _warm_rt_walk_memo_ref_s_v1: i64 = 0
 var _warm_tool_digest_memo_key_v1: text = ""
 var _warm_tool_digest_memo_val_v1: text = ""
-var _warm_link_input_memo_v1: Dict<text, text> = {}
 
 pub fn native_build_warm_receipt_cache_reset_v1():
     if transient_array_scope_state_v1() == 0 and not transient_session_heap_live_v1():
@@ -727,7 +732,6 @@ pub fn native_build_warm_receipt_cache_reset_v1():
         _warm_rt_walk_memo_ref_s_v1 = 0
         _warm_tool_digest_memo_key_v1 = ""
         _warm_tool_digest_memo_val_v1 = ""
-        _warm_link_input_memo_v1 = {}
 
 fn _warm_open_snapshot_reader_raw(
     snapshot_root: text, generation_key: text, expected_inventory_digest: text
@@ -873,45 +877,12 @@ fn _warm_copy_verified_atomic(source: text, destination: text, digest: text) -> 
     val _removed = file_delete(tmp)
     false
 
-fn _warm_settled_link_input_sha256_v1(path: text, abs_path: text, now_s: i64) -> (text, i64):
-    if (env_get("SIMPLE_WARM_LINK_INPUT_STAT_MEMO") ?? "") != "0" and file_is_regular_no_follow(path):
-        val sz = file_size_raw(path)
-        val mt = file_modified_time(path)
-        if sz >= 65536 and mt > 0 and now_s > 0 and (now_s - mt) >= _WARM_RT_SRC_WIN_RACY_MARGIN_S_V2:
-            val norm_path = _warm_norm_match_path(abs_path)
-            val mem_key = "{norm_path}|{sz}|{mt}"
-            if _warm_link_input_memo_v1.contains_key(mem_key):
-                val cached = _warm_link_input_memo_v1[mem_key]
-                if _warm_valid_digest(cached):
-                    return (cached, 0)
-            val stat_dir = machine_cache_root() + "/warm-link-input-stat-v1"
-            val stat_key = _warm_digest_text(norm_path)
-            val stat_file = if _warm_valid_digest(stat_key) and machine_cache_root() != "": "{stat_dir}/in-{stat_key}.v1" else: ""
-            if stat_file != "" and file_is_regular_no_follow(stat_file):
-                val seal = (file_read_nullable(stat_file + ".sha256") ?? "").trim()
-                val body = file_read_nullable(stat_file) ?? ""
-                if _warm_valid_digest(seal) and body != "" and _warm_digest_text(body) == seal:
-                    val lines = body.replace("\r\n", "\n").split("\n")
-                    if lines.len() >= 5 and lines[0] == "simple-warm-link-input-stat-v1" and lines[1] == norm_path:
-                        val c_sz = lines[2].to_int() ?? -1
-                        val c_mt = lines[3].to_int() ?? -1
-                        val c_dig = lines[4]
-                        if c_sz == sz and c_mt == mt and _warm_valid_digest(c_dig):
-                            if transient_array_scope_state_v1() == 0 and not transient_session_heap_live_v1():
-                                _warm_link_input_memo_v1[mem_key] = c_dig
-                            return (c_dig, 0)
-            val computed = _warm_file_sha256_fast_v1(path)
-            if _warm_valid_digest(computed):
-                if transient_array_scope_state_v1() == 0 and not transient_session_heap_live_v1():
-                    _warm_link_input_memo_v1[mem_key] = computed
-                if stat_file != "" and dir_create_all(stat_dir):
-                    val payload = "simple-warm-link-input-stat-v1\n{norm_path}\n{sz}\n{mt}\n{computed}\n"
-                    val disk_seal = _warm_digest_text(payload)
-                    if _warm_valid_digest(disk_seal):
-                        val _w1 = file_atomic_write(stat_file, payload)
-                        val _w2 = file_atomic_write(stat_file + ".sha256", disk_seal)
-            return (computed, 1)
-    (_warm_file_sha256_fast_v1(path), 1)
+# The content digest of a runtime archive, plugin or library. A large one that is
+# unchanged costs a stat: the shared memo compares device, inode, size and the
+# times of change in nanoseconds. Interpreted code hashes in full.
+fn _warm_link_input_sha256_v1(path: text) -> text:
+    val digest = if file_size_raw(path) >= 65536: native_build_tool_content_sha256_v1(path) else: ""
+    if _warm_valid_digest(digest): digest else: _warm_file_sha256_fast_v1(path)
 
 fn _warm_rows_for_paths_with_settled_v1(object_paths: [text], runtime_paths: [text]) -> ([text], i64):
     var settled_set: {text: bool} = {}
@@ -931,21 +902,14 @@ fn _warm_rows_for_paths_with_settled_v1(object_paths: [text], runtime_paths: [te
             return ([], 0)
         normalized.push(path)
     normalized = _warm_sort_text(normalized)
-    val now_s = time_now_unix_micros() / 1000000
     var rows: [text] = []
     var disk_hashes: i64 = 0
     var previous = ""
     for path in normalized:
         if path == previous:
             continue
-        var digest = ""
-        if settled_set.contains_key(path):
-            val (sdig, hashed) = _warm_settled_link_input_sha256_v1(path, path, now_s)
-            digest = sdig
-            disk_hashes = disk_hashes + hashed
-        else:
-            digest = _warm_file_sha256_fast_v1(path)
-            disk_hashes = disk_hashes + 1
+        val digest = if settled_set.contains_key(path): _warm_link_input_sha256_v1(path) else: _warm_file_sha256_fast_v1(path)
+        disk_hashes = disk_hashes + 1
         if not _warm_valid_digest(digest):
             return ([], disk_hashes)
         rows.push(path + "\t" + digest)
@@ -1436,6 +1400,10 @@ fn _warm_rt_walk_disk_store_v3(
         val _l1 = file_atomic_write(local_path, disk_body)
         val _l2 = file_atomic_write(local_path + ".sha256", disk_seal)
 
+@allow(primitive_api)  # reason: OS name and AOT-native boolean gate for exact-stat memo policy
+pub fn native_build_warm_rt_use_exact_stat_v1(os_name: text, is_aot_native: bool) -> bool:
+    os_name != "windows" and is_aot_native
+
 fn _warm_runtime_source_identity_with_counters(
     args: [text], reader: WarmGenerationSnapshotReaderV1,
     counters: NativeBuildWarmReadCountersV1
@@ -1476,7 +1444,11 @@ fn _warm_runtime_source_identity_with_counters(
                     _warm_runtime_identity_memo_val_v1 = rt_id
                 return (rt_id, next_counters)
     val walk_memo_key = norm_root + "|" + _warm_scv_binding()
-    val walk_hit = _warm_rt_walk_memo_try_v1(walk_memo_key)
+    # The walk memo knows size and whole-second mtime only, so a file replaced
+    # with both unchanged stays unseen. A compiled program off Windows lists the
+    # files and takes the memo below, which also holds inode and ctime.
+    val exact_stat = native_build_warm_rt_use_exact_stat_v1(host_os(), process_runtime_is_aot_native_v1())
+    val walk_hit = if exact_stat: "" else: _warm_rt_walk_memo_try_v1(walk_memo_key)
     if walk_hit != "":
         scv_admission_telemetry_record_generation_reuse_hit_v1(1)
         return (walk_hit, next_counters)
@@ -1486,7 +1458,7 @@ fn _warm_runtime_source_identity_with_counters(
     val shared_walk_dir = if mcache != "": "{mcache}/warm-rt-walk-v3" else: ""
     val shared_walk_path = if _warm_valid_digest(norm_root_hash) and shared_walk_dir != "": "{shared_walk_dir}/rt-walk-{norm_root_hash}.v3" else: ""
     val local_walk_path = if _warm_valid_digest(norm_root_hash) and warm_root != "": "{warm_root}/rt-walk-{norm_root_hash}.v3" else: ""
-    if (env_get("SIMPLE_WARM_RT_WALK_DISK_MEMO") ?? "") != "0":
+    if not exact_stat and (env_get("SIMPLE_WARM_RT_WALK_DISK_MEMO") ?? "") != "0":
         val disk_shared_hit = _warm_rt_walk_disk_try_one_v3(shared_walk_path, norm_root, walk_memo_key)
         if disk_shared_hit != "":
             scv_admission_telemetry_record_generation_reuse_hit_v1(1)
@@ -1541,7 +1513,7 @@ fn _warm_runtime_source_identity_with_counters(
                 shared_walk_dir, shared_walk_path, warm_root, local_walk_path,
                 root, walk_memo_key, hit_dig, pending, sorted_paths, ref_s)
             return (hit_dig, next_counters)
-    elif process_runtime_is_aot_native_v1():
+    elif exact_stat:
         val stat_buf = unsafe(capabilities: [ffi, raw_ptr]):
             rt_alloc(DESCRIPTOR_STAT_BYTES_V1)
         if stat_buf != 0:
@@ -1549,10 +1521,6 @@ fn _warm_runtime_source_identity_with_counters(
             unsafe(capabilities: [ffi, raw_ptr]): rt_free(stat_buf)
             cur_stat_rows = srows
             if _warm_valid_digest(hit_dig):
-                _warm_rt_walk_memo_store_from_walk_v1(walk_memo_key, hit_dig, pending, sorted_paths, ref_s)
-                _warm_rt_walk_disk_store_v3(
-                    shared_walk_dir, shared_walk_path, warm_root, local_walk_path,
-                    root, walk_memo_key, hit_dig, pending, sorted_paths, ref_s)
                 return (hit_dig, next_counters)
     var rows: [text] = []
     for path in sorted_paths:
@@ -1599,6 +1567,8 @@ fn _warm_runtime_source_identity_with_counters(
             if shared_stat_path != "" and shared_stat_dir != "" and dir_create_all(shared_stat_dir):
                 val _sw1 = file_atomic_write(shared_stat_path, disk_body)
                 val _sw2 = file_atomic_write(shared_stat_path + ".sha256", disk_seal)
+    if exact_stat:
+        return (tree_digest, next_counters)
     _warm_rt_walk_memo_store_from_walk_v1(walk_memo_key, tree_digest, pending, sorted_paths, ref_s)
     _warm_rt_walk_disk_store_v3(
         shared_walk_dir, shared_walk_path, warm_root, local_walk_path,
@@ -1692,16 +1662,14 @@ fn _warm_link_identity_v1(args: [text], sources: text) -> text:
             paths.push(value)
     # Library directories, and the prebuilt packs with their `.lib.sdn` files.
     val packs = (env_get("SIMPLE_CARBON_LIBS_DIR") ?? "").trim()
-    var dirs = (env_get("SIMPLE_LINK_LIBRARY_PATHS") ?? "").split(":")
+    var dirs = native_build_path_list_v1(env_get("SIMPLE_LINK_LIBRARY_PATHS") ?? "", path_sep())
     dirs.push(if packs != "": packs else: "build/carbon_libs")
     for dir in dirs:
-        if dir.trim() != "" and dir_exists(dir.trim()):
-            for path in _warm_link_dir_files_v1(dir.trim()):
+        if dir_exists(dir):
+            for path in _warm_link_dir_files_v1(dir):
                 paths.push(path)
-    val separator = if host_os() == "windows": ";" else: ":"
-    for provider in (env_get("SIMPLE_LINK_OBJECTS") ?? "").split(separator):
-        if provider.trim() != "":
-            paths.push(provider.trim())
+    for provider in native_build_path_list_v1(env_get("SIMPLE_LINK_OBJECTS") ?? "", path_sep()):
+        paths.push(provider)
     val output = _warm_output_path(args)
     for arg in args:
         val at = arg.index_of("=")
@@ -1978,9 +1946,11 @@ pub(package) fn native_build_warm_receipt_prepare_selected_v1(
     if runtime_source_identity == "" or (env_get("SIMPLE_SCV_SOURCE_DRIFTED") ?? "") == "1":
         return (_warm_empty_state(), None)
     val (binary_digest, selected) = _warm_measure_compiler_with_memo_v1(simple_bin)
+    native_build_tool_digest_table_v1(true)
     val link_identity = _warm_link_identity_v1(args, runtime_source_identity)
     val identity = _warm_frontend_identity(
         args, binary_digest, environment_variant_policy_identity, index_binding, runtime_source_identity, link_identity)
+    native_build_tool_digest_table_v1(false)
     val key = identity[0]
     if key == "":
         return (_warm_empty_state(), selected)

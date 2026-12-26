@@ -76,7 +76,12 @@ pub struct Parser<'a> {
     /// `val`/`var`/`let` names). Used only to decide whether a call-position
     /// `[T]` deprecation would sit on a call that lowering rejects (E1003).
     pub(crate) bound_value_names: Vec<String>,
-    /// Unbalanced `@when`/`@elif`/`@else`/`@end` directives: `parse()` fails
+    /// A parameter, local or pattern named `skip` is in scope, so a bare `skip`
+    /// is that name and not the statement. Restored by `in_name_scope`.
+    pub(crate) skip_is_name: bool,
+    /// `skip_is_name` before the innermost `if`, for its `elif` and `else` arms.
+    pub(crate) skip_is_name_outside_if: bool,
+    /// Malformed `@when`/`@elif`/`@else`/`@end`/`@cfg` directives: `parse()` fails
     /// closed with this message instead of compiling both branches (the same
     /// contract as the text-level strip path in the compiler crate).
     pub(crate) cond_structural_error: Option<String>,
@@ -155,6 +160,12 @@ pub struct Parser<'a> {
     /// delimiter to close the cell rather than consuming it as a continuing
     /// BitOr operand. See `grid_literal_remains_contextual`.
     pub(crate) grid_row_depth: u32,
+    /// Set when `parse_and` / `parse_or` constructs an unparenthesized
+    /// `BinOp::And` / `BinOp::Or` expression, and cleared when a grouping
+    /// parenthesis `(expr)` closes around it. Used by
+    /// `parse_optional_let_pattern` to allow `(a and b)` while refusing
+    /// top-level `if val x = a and b`.
+    pub(crate) unparenthesized_logic_op: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -179,7 +190,7 @@ impl<'a> Parser<'a> {
         let cond_diagnostics = std::mem::take(&mut lexer.cond_diagnostics);
         let cond_structural_error = (!lexer.cond_balanced).then(|| {
             format!(
-                "unbalanced conditional compilation directives: {}",
+                "invalid conditional compilation: {}",
                 cond_diagnostics.join("; ")
             )
         });
@@ -204,6 +215,8 @@ impl<'a> Parser<'a> {
             current_scope: "module".to_string(),
             error_hints: Vec::new(),
             bound_value_names: Vec::new(),
+            skip_is_name: false,
+            skip_is_name_outside_if: false,
             cond_structural_error: None,
             pattern_indent_count: 0,
             match_arm_depth: 0,
@@ -223,19 +236,10 @@ impl<'a> Parser<'a> {
             next_args_higher_order: false,
             parse_recursion_depth: 0,
             grid_row_depth: 0,
+            unparenthesized_logic_op: false,
         };
 
         parser.cond_structural_error = cond_structural_error;
-        for message in cond_diagnostics {
-            parser.error_hints.push(ErrorHint {
-                level: crate::error_recovery::ErrorHintLevel::Warning,
-                message: format!("conditional compilation: {message}"),
-                span: Span::new(0, 0, 1, 1),
-                suggestion: None,
-                help: None,
-            });
-        }
-
         // Check for common mistakes in the initial token
         // (since it was loaded via lexer.next_token() bypassing advance())
         let next = parser.lexer.next_token();
@@ -307,6 +311,8 @@ impl<'a> Parser<'a> {
             current_scope: "module".to_string(),
             error_hints: Vec::new(),
             bound_value_names: Vec::new(),
+            skip_is_name: false,
+            skip_is_name_outside_if: false,
             cond_structural_error: None,
             pattern_indent_count: 0,
             match_arm_depth: 0,
@@ -326,6 +332,7 @@ impl<'a> Parser<'a> {
             next_args_higher_order: false,
             parse_recursion_depth: 0,
             grid_row_depth: 0,
+            unparenthesized_logic_op: false,
         }
     }
 
@@ -625,6 +632,35 @@ impl<'a> Parser<'a> {
                 | TokenKind::Admit
         ) && (self.peek_is(&TokenKind::Assign) || self.peek_is(&TokenKind::Dot)))
             || (matches!(&self.current.kind, TokenKind::Use) && self.peek_is(&TokenKind::Assign));
+        // `skip` alone and `skip:` are the statement. An operator after it means a
+        // variable: `skip + 1`, `skip += 1`, `skip < n`.
+        let is_skip_operand = matches!(&self.current.kind, TokenKind::Skip)
+            && matches!(
+                self.peek_next().kind,
+                TokenKind::Plus
+                    | TokenKind::Minus
+                    | TokenKind::Star
+                    | TokenKind::Slash
+                    | TokenKind::Percent
+                    | TokenKind::PlusAssign
+                    | TokenKind::MinusAssign
+                    | TokenKind::StarAssign
+                    | TokenKind::SlashAssign
+                    | TokenKind::PercentAssign
+                    | TokenKind::Eq
+                    | TokenKind::NotEq
+                    | TokenKind::Lt
+                    | TokenKind::Gt
+                    | TokenKind::LtEq
+                    | TokenKind::GtEq
+                    | TokenKind::And
+                    | TokenKind::Or
+                    | TokenKind::As
+                    | TokenKind::DoubleQuestion
+            );
+        // With a binding named `skip` in scope only `skip:` is the statement.
+        let is_skip_operand =
+            is_skip_operand || (self.skip_is_name && self.check(&TokenKind::Skip) && !self.peek_is(&TokenKind::Colon));
         // `common` keyword: only treat as `common use` when followed by `use`.
         // Otherwise it's used as a variable name (e.g., `common.push(x)`).
         let is_common_use = matches!(&self.current.kind, TokenKind::Common) && self.peek_is(&TokenKind::Use);
@@ -998,14 +1034,14 @@ impl<'a> Parser<'a> {
             TokenKind::Forbid | TokenKind::Allow => self.parse_arch_rule().map(Node::ArchitectureRule),
             TokenKind::Mock if is_mock_decl => self.parse_mock_decl().map(Node::MockDecl),
             TokenKind::Mock => self.parse_expression_or_assignment(),
-            TokenKind::If => self.parse_if(),
-            TokenKind::IfSuspend => self.parse_if_suspend(),
+            TokenKind::If => self.in_if_scope(Self::parse_if),
+            TokenKind::IfSuspend => self.in_if_scope(Self::parse_if_suspend),
             TokenKind::Match if is_match_stmt => self.parse_match_stmt(),
             TokenKind::MatchSuspend => self.parse_match_suspend(),
             TokenKind::Label(_) => self.parse_labeled_loop(),
-            TokenKind::For => self.parse_for_with_label(None),
+            TokenKind::For => self.in_name_scope(|p| p.parse_for_with_label(None)),
             TokenKind::ForSuspend => self.parse_for_suspend(),
-            TokenKind::While => self.parse_while_with_label(None),
+            TokenKind::While => self.in_name_scope(|p| p.parse_while_with_label(None)),
             TokenKind::WhileSuspend => self.parse_while_suspend(),
             TokenKind::Loop => self.parse_loop_with_label(None),
             TokenKind::Return if is_return_as_ident => self.parse_expression_or_assignment(),
@@ -1015,7 +1051,7 @@ impl<'a> Parser<'a> {
             TokenKind::Break => self.parse_break(),
             TokenKind::Continue => self.parse_continue(),
             TokenKind::Pass => self.parse_pass(),
-            TokenKind::Skip if soft_kw_stmt_as_ident => self.parse_expression_or_assignment(),
+            TokenKind::Skip if soft_kw_stmt_as_ident || is_skip_operand => self.parse_expression_or_assignment(),
             TokenKind::Skip => self.parse_skip(),
             TokenKind::Defer => self.parse_defer(),
             TokenKind::Errdefer => self.parse_errdefer(),
@@ -1553,6 +1589,32 @@ impl<'a> Parser<'a> {
     /// Parse block body (assumes INDENT has already been consumed).
     /// Used when we need to manually handle what comes before the block body.
     pub(crate) fn parse_block_body(&mut self) -> Result<Block, ParseError> {
+        self.in_name_scope(Self::parse_block_body_inner)
+    }
+
+    /// Run `parse` and forget the bindings it made (see `skip_is_name`).
+    pub(crate) fn in_name_scope<T>(&mut self, parse: impl FnOnce(&mut Self) -> T) -> T {
+        let saved = self.skip_is_name;
+        let result = parse(self);
+        self.skip_is_name = saved;
+        result
+    }
+
+    /// `in_name_scope` for a whole `if`, whose arms do not see each other's names.
+    pub(crate) fn in_if_scope<T>(&mut self, parse: impl FnOnce(&mut Self) -> T) -> T {
+        let saved = std::mem::replace(&mut self.skip_is_name_outside_if, self.skip_is_name);
+        let result = self.in_name_scope(parse);
+        self.skip_is_name_outside_if = saved;
+        result
+    }
+
+    /// Consume the `elif` or `else` that starts the next arm of an `if`.
+    pub(crate) fn next_if_arm(&mut self) {
+        self.skip_is_name = self.skip_is_name_outside_if;
+        self.advance();
+    }
+
+    fn parse_block_body_inner(&mut self) -> Result<Block, ParseError> {
         self.debug_enter("parse_block_body");
         let start_span = self.current.span;
 

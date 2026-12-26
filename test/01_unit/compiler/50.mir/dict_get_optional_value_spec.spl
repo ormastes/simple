@@ -1,0 +1,90 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Native `Dict<K, i64?>.get(k)` normalizes bare tagged values like `d[k]`
+
+Reproducer for `native_dict_get_optional_value_reads_tagged_2026-12-23`:
+`d: Dict<text, i64?> = {"a": 3, "b": Some(4), "c": None}` must print `3 4 9 3`,
+not `24 4 9 3` (the tagged integer word `3 << 3`).
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{file_read, host_os}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use test.helpers.native_program_run.{native_program_output}
+
+describe "Dict<text, i64?>.get optional value normalization":
+    it "emits canonical option normalization on Dict<text, i64?>.get":
+        val src = file_read("test/fixtures/repro/bugclose_o1/dict_get_optional_value.spl")
+        val ast = parse_full_frontend(src, "dict_get_opt_mir.spl", "dict_get_opt_mir", Logger(level: 0))
+        var hir_lowering = HirLowering.with_filename("dict_get_opt_mir.spl")
+        val hir = hir_lowering.lower_module(ast)
+        var mir_lowering = MirLowering.new(hir.symbols)
+        val mir = mir_lowering.lower_module(hir)
+        expect(mir_lowering.errors.len()).to_equal(0)
+        var enum_id_calls = 0
+        var unbox_calls = 0
+        for func in mir.functions.values():
+            if not (func.name == "main" or func.name.ends_with(".main")):
+                continue
+            for block in func.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, callee, _):
+                            match callee.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(sym_name), _):
+                                    if sym_name == "rt_enum_id":
+                                        enum_id_calls = enum_id_calls + 1
+                                    elif sym_name == "rt_value_as_int_wide":
+                                        unbox_calls = unbox_calls + 1
+                                case _: ()
+                        case _: ()
+        # All 3 d.get(...) reads plus d["a"] normalize bare tagged ints vs Option handles.
+        expect(enum_id_calls).to_equal(4)
+        expect(unbox_calls).to_equal(4)
+
+    if host_os() != "linux":
+        skip("runs dict_get_optional_value.spl natively with output 3 4 9 3", "the link line uses Linux linker flags")
+    else:
+        it "runs dict_get_optional_value.spl natively with output 3 4 9 3":
+            val src = file_read("test/fixtures/repro/bugclose_o1/dict_get_optional_value.spl")
+            expect(native_program_output(src, "dict_get_opt_repro")).to_equal("3 4 9 3\n")
+
+# Bug: native_dict_of_bare_floats_get_reads_bits_2026-12-25
+val NUMBERS = "test/fixtures/repro/rel100_c21f/dict_bare_optional_values.spl"
+val HANDLES = "test/fixtures/repro/rel100_c21f/dict_optional_handles.spl"
+
+fn interpreted(path: text) -> text:
+    var lowering = HirLowering.with_filename("values.spl")
+    val hir = lowering.lower_module(parse_full_frontend(file_read(path), "values.spl", "values", Logger(level: 0)))
+    if lowering.errors.len() > 0: return lowering.errors[0].message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(wrong))): "wrong rows: {wrong}"
+        case Ok(_): "no number"
+        case Err(e): e.message
+
+describe "d.get(k) of a Dict<K, T?>":
+    it "is the stored number or bool in the HIR interpreter, also from bare values":
+        expect(interpreted(NUMBERS)).to_equal("wrong rows: 0")
+
+    it "is the stored text, record, object, list or enum in the HIR interpreter":
+        expect(interpreted(HANDLES)).to_equal("wrong rows: 0")
+
+    if host_os() != "linux":
+        skip("compiled", "the link line uses Linux linker flags")
+    else:
+        it "is the stored number or bool, compiled, also from bare values":
+            expect(native_program_output(file_read(NUMBERS), "dict_bare_optional_values")).to_equal("wrong rows: 0\n")
+
+        it "is the stored text, record, object, list or enum, compiled":
+            expect(native_program_output(file_read(HANDLES), "dict_optional_handles")).to_equal("wrong rows: 0\n")

@@ -16,8 +16,10 @@ use app.ui.tui_web.html.{generate_tui_html_page}
 use app.ui.tui_web.screen_to_html.{screen_to_html}
 use app.ui.web.ws_handler.{extract_ws_key, compute_ws_accept, send_ws_text}
 use app.ui.web.async_ws.{read_ws_frame}
+use app.ui.web.tls_serve_loop.{ConnStream}
+use app.ui.web.web_access.{ui_web_bound_origins, ui_web_origin_refusal, ui_web_no_body}
 use app.ui.test_api.handler.{handle_test_request}
-use app.ui.test_api.mount.{test_api_matches, dispatch_and_format}
+use app.ui.test_api.mount.{test_api_matches, test_api_open_refusal, test_api_refused_response, dispatch_and_format}
 use std.io_runtime.{file_exists, read_file}
 use std.common.net.http_core.{MAX_BODY_SIZE, body_decision}
 
@@ -98,11 +100,11 @@ class TuiWebServer:
     fn start():
         """Start the HTTP+WebSocket server."""
         print "Starting TUI Web Proxy on port {self.port}..."
-        print "Open http://localhost:{self.port} in your browser"
+        print "Open http://127.0.0.1:{self.port} in your browser"
         print "Press Ctrl+C to stop"
         print ""
 
-        match TcpListener.bind("0.0.0.0:{self.port}"):
+        match TcpListener.bind("127.0.0.1:{self.port}"):
             Err(e):
                 print "Error: Failed to bind to port {self.port}: {e}"
                 return
@@ -115,12 +117,14 @@ class TuiWebServer:
             match listener.accept():
                 Ok(stream):
                     self.handle_connection(stream)
+                    val closed = stream.close()
                 Err(e):
                     print "Accept error: {e}"
 
     me handle_connection(stream: TcpStream):
         """Handle a single HTTP connection. Routes to HTML page, API, WS, or test API."""
-        match stream.read_line_bounded(8192):
+        stream.limit_client_time()
+        match stream.read_line_until(8192, stream.read_deadline_us):
             Err(e):
                 print "Error reading request: {e}"
             Ok(request_line):
@@ -139,7 +143,7 @@ class TuiWebServer:
                 var is_ws = false
                 var fields: [(text, text)] = []
                 loop:
-                    match stream.read_line_bounded(8192):
+                    match stream.read_line_until(8192, stream.read_deadline_us):
                         Ok(header_line):
                             if header_line.trim() == "":
                                 break
@@ -150,7 +154,14 @@ class TuiWebServer:
                             if colon > 0:
                                 fields.push((header_line.slice(0, colon), header_line.slice(colon + 1, header_line.byte_len()).trim()))
                         Err(_):
-                            break
+                            stream.write_text(http_response(400, "text/plain", "Bad Request"))
+                            return
+
+                # Before every route and the WebSocket: only the own address, and no foreign page.
+                val foreign = ui_web_origin_refusal(headers, ui_web_bound_origins("http", "127.0.0.1", self.port.to_i64(), ""))
+                if foreign != "":
+                    stream.write_text(test_api_refused_response(foreign))
+                    return
 
                 val framing = body_decision(fields, MAX_BODY_SIZE, false)
                 if framing.0 != "":
@@ -166,7 +177,8 @@ class TuiWebServer:
                         Ok(data):
                             body = data
                         Err(_):
-                            pass_dn
+                            stream.write_text(ui_web_no_body())
+                            return
 
                 # WebSocket upgrade
                 if is_ws:
@@ -178,25 +190,29 @@ class TuiWebServer:
                     val tui_html = self.backend.current_html
                     val page = generate_tui_html_page(tui_html, self.port)
                     val response = http_response(200, "text/html", page)
-                    stream.write_all(response)
+                    stream.write_text(response)
                 elif path == "/api/state":
                     val state_json = _state_to_json(self.session.current_state())
                     val response = http_response(200, "application/json", state_json)
-                    stream.write_all(response)
+                    stream.write_text(response)
                 elif path == "/api/widgets":
                     val widgets_json = _widgets_to_json(self.session.current_state())
                     val response = http_response(200, "application/json", widgets_json)
-                    stream.write_all(response)
+                    stream.write_text(response)
                 elif test_api_matches(path):
+                    val refusal = test_api_open_refusal(headers, "127.0.0.1")
+                    if refusal != "":
+                        stream.write_text(test_api_refused_response(refusal))
+                        return
                     # Delegate to shared test API mount (dedups route + encoder).
                     val inject_fn = \event:
                         self.backend.push_event(event)
                         self.session.dispatch(event)
                         self._render_current_state()
-                    stream.write_all(dispatch_and_format(path, method, body, self.session, inject_fn))
+                    stream.write_text(dispatch_and_format(path, method, body, self.session, inject_fn))
                 else:
                     val response = http_response(404, "text/plain", "Not Found")
-                    stream.write_all(response)
+                    stream.write_text(response)
 
     me check_file_changes():
         """Check if the .ui.sdn file has changed and reload if so."""
@@ -227,15 +243,16 @@ class TuiWebServer:
         response = "{response}Connection: Upgrade\r\n"
         response = "{response}Sec-WebSocket-Accept: {accept}\r\n"
         response = "{response}\r\n"
-        stream.write_all(response)
+        stream.write_text(response)
 
         # Send initial TUI HTML render via WebSocket
         val tui_html = self.backend.current_html
         val escaped = escape_json_string(tui_html)
         val msg = "{\"type\": \"render\", \"html\": \"{escaped}\"}"
-        send_ws_text(stream, msg)
+        send_ws_text(ConnStream.from_tcp(stream), msg)
 
         # Read loop for incoming WebSocket messages (events from browser)
+        stream.wait_for_messages()
         loop:
             match read_ws_frame(stream):
                 Some(frame_data):
@@ -250,7 +267,7 @@ class TuiWebServer:
                         val updated_html = self.backend.current_html
                         val esc = escape_json_string(updated_html)
                         val update_msg = "{\"type\": \"render\", \"html\": \"{esc}\"}"
-                        send_ws_text(stream, update_msg)
+                        send_ws_text(ConnStream.from_tcp(stream), update_msg)
                 None:
                     break
 
@@ -279,8 +296,7 @@ fn http_response(status: i32, content_type: text, body: text) -> text:
     var response = "HTTP/1.1 {status} {status_text}\r\n"
     response = "{response}Content-Type: {content_type}\r\n"
     response = "{response}X-UI-Protocol-Version: 1\r\n"
-    response = "{response}Content-Length: {body.len()}\r\n"
-    response = "{response}Access-Control-Allow-Origin: *\r\n"
+    response = "{response}Content-Length: {body.byte_len()}\r\n"
     response = "{response}Connection: close\r\n"
     response = "{response}\r\n"
     response = "{response}{body}"

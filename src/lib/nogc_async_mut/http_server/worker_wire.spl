@@ -6,10 +6,12 @@
 use std.io.net_backend.{NetBackendCapabilities, net_backend_static_file_route}
 use std.http_server.types.{HttpResponseData}
 use std.http_server.response.{build_error}
+use std.http_server.range.{find_header}
+use std.http_server.send_queue.{SEND_PIECE_BYTES}
 use std.nogc_sync_mut.io_runtime.{file_read_bytes_at}
 use std.nogc_async_mut.io.tls_common.{TlsSessionKeys}
 use std.nogc_async_mut.io.tls12_gcm_record.{
-    tls12_gcm_open_record, tls12_gcm_seal_record,
+    tls12_gcm_open_record, tls12_gcm_seal_alert, tls12_gcm_seal_record,
     build_gcm_explicit_nonce_hex, build_aead_aad_hex
 }
 
@@ -41,10 +43,23 @@ pub(package) fn worker_static_file_fallback_response(resp: HttpResponseData) -> 
     Reads exactly the bytes the headers announce. A file that has shrunk since
     is a 500: a short body would desynchronise a kept-alive connection.
     """
+    _static_file_response(resp, resp.body_length)
+
+pub(package) fn worker_static_file_start_response(resp: HttpResponseData) -> HttpResponseData:
+    """The response with the first piece of its file, or all of a small one.
+
+    Only a head that announces the length may go before the whole file is read.
+    """
+    if resp.body_length > SEND_PIECE_BYTES and (find_header(resp.headers, "Content-Length") ?? "") == "{resp.body_length}":
+        return _static_file_response(resp, SEND_PIECE_BYTES)
+    _static_file_response(resp, resp.body_length)
+
+fn _static_file_response(resp: HttpResponseData, length: i64) -> HttpResponseData:
+    """The response with the first `length` bytes of its file as the body."""
     var content: [u8] = []
-    if val read = file_read_bytes_at(resp.body_file, resp.body_offset, resp.body_length):
+    if val read = file_read_bytes_at(resp.body_file, resp.body_offset, length):
         content = read
-    if content.len() != resp.body_length:
+    if content.len() != length:
         return build_error(500, "file changed while it was read")
     HttpResponseData(
         status: resp.status,
@@ -86,9 +101,15 @@ pub(package) fn tls_encrypt_record(plaintext: [u8], session: TlsSessionState) ->
     """
     tls12_gcm_seal_record(plaintext, session.keys.server_write_key, session.keys.server_write_iv, session.server_seq)
 
+@allow(primitive_api)  # reason: RFC 5246 alert level and description wire octets matching tls_encrypt_record
+pub(package) fn tls_seal_alert_record(level: u8, description: u8, session: TlsSessionState) -> [u8]:
+    """Seal a TLS 1.2 AES-128-GCM alert record using the server write keys."""
+    tls12_gcm_seal_alert([level, description], session.keys.server_write_key, session.keys.server_write_iv, session.server_seq)
+
 # Strict same-package surface consumed by worker_owner and its extension.
 export TlsSessionState
 export is_dynamic_handler, worker_static_file_route
 export worker_static_file_fallback_response, worker_sendfile_open_path_for_pending
-export tls_decrypt_record, tls_encrypt_record
+export worker_static_file_start_response
+export tls_decrypt_record, tls_encrypt_record, tls_seal_alert_record
 export build_gcm_explicit_nonce_hex, build_aead_aad_hex

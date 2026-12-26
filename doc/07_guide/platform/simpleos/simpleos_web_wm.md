@@ -17,13 +17,13 @@ Current runtime identity:
 
 The standard entry is:
 
-- [examples/06_io/ui/web_wm.spl](../../../examples/06_io/ui/web_wm.spl)
+- [examples/06_io/ui/web_wm.spl](../../../../examples/06_io/ui/web_wm.spl)
 
 That entry routes into:
 
-- [src/app/ui.web/server.spl](../../../src/app/ui.web/server.spl)
-- [src/app/ui.web/html.spl](../../../src/app/ui.web/html.spl)
-- [src/app/ui.web/ws_handler.spl](../../../src/app/ui.web/ws_handler.spl)
+- [src/app/ui.web/server.spl](../../../../src/app/ui.web/server.spl)
+- [src/app/ui.web/html.spl](../../../../src/app/ui.web/html.spl)
+- [src/app/ui.web/ws_handler.spl](../../../../src/app/ui.web/ws_handler.spl)
 
 ---
 
@@ -38,7 +38,7 @@ The HTML shell embeds:
 
 - theme CSS from `generate_css(theme)`
 - the WM implementation from `src/app/ui.web/wm.js`
-- a generated boot script from `generate_wm_js(ws_port)`
+- a generated boot script from `generate_wm_js()`
 
 The server upgrades `/ws` to a WebSocket and pushes WM messages such as
 `openWindow` into the browser.
@@ -49,24 +49,17 @@ The server upgrades `/ws` to a WebSocket and pushes WM messages such as
 
 The WM is expected to render on the first page load from a clean server start.
 
-The current boot script explicitly handles two failure modes:
-
-- the page script running after `DOMContentLoaded` has already fired
-- a socket stuck in `CONNECTING` without ever reaching `OPEN`
-
-`generate_wm_js()` now:
-
-- boots immediately when `document.readyState` is already past `loading`
-- adds an `onerror` path
-- adds a connect timeout for sockets stuck in `readyState === 0`
-- schedules reconnects without opening duplicate live sockets
+The boot script only creates the `SimpleWindowManager`, also when the page has
+already loaded. `wm.js` logs in, opens the WebSocket and reconnects. The server
+answers one connection at a time, so the page must not open a second WebSocket:
+no other request of the page is answered while one is open.
 
 Expected runtime truth for a healthy first load:
 
 - title `SimpleOS Web WM`
 - 4 windows visible
 - 4 taskbar items visible
-- console contains `WM WebSocket connected`
+- `simpleWM.ws.readyState` is `1` in the browser console
 
 ---
 
@@ -87,7 +80,7 @@ Theme flow:
    `<style>` blocks and resolves CSS variables before pixel rendering
 
 For the full theme/token architecture, see
-[stitch_simple_os_theme.md](../theme/stitch_simple_os_theme.md).
+[stitch_simple_os_theme.md](../../ui/stitch_simple_os_theme.md).
 
 ---
 
@@ -99,10 +92,11 @@ The practical runtime path today is source execution:
 src/compiler_rust/target/bootstrap/simple examples/06_io/ui/web_wm.spl
 ```
 
-Then open:
+Then open the URL that the start prints. It logs one browser in and works once;
+after each login the server prints the next one:
 
 ```text
-http://localhost:3333/
+http://127.0.0.1:3333/#login=<secret>
 ```
 
 ### Current compile-path caveat
@@ -130,12 +124,12 @@ This is still a compiler/import-resolution issue, not a missing function in
 Use this when checking the live browser runtime:
 
 1. Start the server from a clean process.
-2. Open `http://localhost:3333/`.
+2. Open the URL that the start prints (`http://127.0.0.1:3333/#login=...`).
 3. Confirm the title is `SimpleOS Web WM`.
 4. Confirm the desktop shows 4 windows.
 5. Confirm the taskbar shows 4 entries.
 6. Confirm taskbar click/focus/minimize/restore behavior.
-7. Check the browser console for `WM WebSocket connected`.
+7. Check that `simpleWM.ws.readyState` is `1` in the browser console.
 
 Expected non-fatal noise:
 
@@ -145,6 +139,6 @@ Expected non-fatal noise:
 
 ## Related Tooling
 
-- [tooling/wm_compare.md](../tooling/wm_compare.md)
-- [tooling/wm_ui_snapshot.md](../tooling/wm_ui_snapshot.md)
+- [wm_compare.md](../../app/ui/wm_compare.md)
+- [wm_ui_snapshot.md](../../app/ui/wm_ui_snapshot.md)
 - [platform/simpleos_dev_guide.md](simpleos_dev_guide.md)

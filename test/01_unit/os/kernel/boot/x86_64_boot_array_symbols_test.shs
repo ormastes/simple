@@ -1,0 +1,36 @@
+#!/bin/sh
+# Lists the array and dict functions that the compiler may call and that no C file of
+# the x86_64 boot directory defines, or that only stop the machine there (S1..S5).
+# --called DIR... only lists the functions that the .spl files there may call.
+set -u
+# A name that is only compared (name == "rt_array_x") is not a call.
+called() {
+    grep -rhE '["@]rt_(array|dict)_' "$@" --include='*.spl' |
+        sed -E 's/[=!]= *"[^"]*"//g; s/"[^"]*" *[=!]=//g' |
+        grep -oE '["@]rt_(array|dict)_[a-z0-9_]+' | tr -d '"@' | sort -u
+}
+if [ "${1:-}" = --called ]; then
+    shift
+    called "$@"
+    exit
+fi
+cd "$(dirname "$0")/../../../../.." || exit 2
+boot=examples/09_embedded/simple_os/arch/x86_64/boot
+work=$(mktemp -d) || exit 2
+trap 'rm -rf "$work"' EXIT
+objects=0
+for file in "$boot"/*.c; do
+    # A file that needs headers of its own is not compiled; its functions count as missing.
+    clang --target=x86_64-unknown-none-elf -ffreestanding -w -Isrc/runtime -I"$boot" \
+        -c "$file" -o "$work/$objects.o" 2>/dev/null && objects=$((objects + 1))
+done
+[ "$objects" -gt 15 ] || { echo "ERROR only $objects boot files compile"; exit 2; }
+llvm-nm --defined-only "$work"/*.o | awk 'NF == 3 && $2 ~ /[TWtw]/ {print $3}' | sort -u > "$work/defined"
+# The Rust seed calls the two text accessors for a list of texts (mir/lower), and it
+# builds kernels too; the self-hosted compiler only compares their names.
+{ called src/compiler/50.mir src/compiler/70.backend; echo rt_array_get_text; echo rt_array_set_text; } |
+    sort -u > "$work/called"
+[ "$(wc -l < "$work/called")" -gt 30 ] || { echo "ERROR no runtime names found"; exit 2; }
+comm -23 "$work/called" "$work/defined" | sed 's/^/missing /'
+sed -nE 's/^S[0-9]\((rt_(array|dict)_[a-z0-9_]+)\).*/\1/p' "$boot"/*.c | sort -u |
+    comm -12 - "$work/called" | sed 's/^/stops /'

@@ -1,0 +1,211 @@
+# WebSocket clients of the worker. As worker_connection_extensions.spl, this
+# module extends the one Worker and declares no state of its own.
+
+use std.nogc_async_mut.http_server.worker.{send_last_bytes}
+use std.nogc_async_mut.http_server.worker_connection_extensions
+use std.http.ws.ws_frame.{WS_CLOSE_NO_STATUS, WS_CLOSE_GOING_AWAY, WS_CLOSE_POLICY_VIOLATION, WS_CLOSE_INTERNAL_ERROR}
+use std.http.ws.ws_messages.{WsEvent}
+use std.http_server.response.{build_error}
+use std.http_server.types.{HttpRequestData}
+use std.http_server.worker_owner.{Worker, OP_RECV}
+use std.http_server.ws_endpoint.{
+    WsConnection, WsEndpoint, WsHandshake, WsMessage, WsPeer, ws_handshake,
+    WS_PING_AFTER_MS, WS_PONG_WITHIN_MS, WS_CLOSE_WITHIN_MS, WS_MAX_DISCARDED_BYTES
+}
+use std.common.net.tls_application_record_stream_v1.{TLS_MAX_FRAGMENT_LENGTH_V1}
+
+impl Worker:
+    me open_websocket(fd: i64, endpoint: WsEndpoint, request: HttpRequestData, now: i64):
+        """Answer the handshake. The connection leaves `connections` with the 101
+        and still counts for max_connections."""
+        var http = self.connections[fd]
+        val answer = if self.draining: WsHandshake.Refused(build_error(503, "The server stops")) else: ws_handshake(request, endpoint, http.parser.has_pending_data())
+        match answer:
+            WsHandshake.Refused(response):
+                http.mark_force_close()
+                self.connections[fd] = http
+                self.send_response(fd, self._bounded_answer(0, request.peer_addr, response), now)
+                self._count_h1_answer(fd)
+            WsHandshake.Open(head):
+                self.ws_outbox.last_id = self.ws_outbox.last_id + 1
+                val peer = WsPeer(id: self.ws_outbox.last_id, peer_addr: request.peer_addr, fd: fd, outbox: self.ws_outbox, waiting: [], waiting_bytes: 0, in_socket: 0,
+                    received: 0, is_ready: false, closing: false, gone: false)
+                self.connections.remove(fd)
+                self.ws_connections[fd] = WsConnection.new(peer, endpoint, now)
+                self._send_bytes(fd, head.bytes(), false, now)
+                self._receive_websocket(fd)
+                val opened = endpoint.opened
+                self._ws_result(peer, opened(peer))
+                self.send_websockets(now)
+
+    me _ws_result(peer: WsPeer, result: Result<(), text>):
+        if val Err(reason) = result:
+            print "[SimpleServer] WebSocket client {peer.id}: {reason}"
+            peer.close(WS_CLOSE_INTERNAL_ERROR)
+
+    me _receive_websocket(fd: i64):
+        val op = self.driver.submit_recv_raw(fd, 8192)
+        self.op_to_fd[op] = fd
+        self.op_type[op] = OP_RECV
+
+    me receive_websocket(fd: i64, bytes: [u8], now: i64):
+        var conn = self.ws_connections[fd]
+        var peer = conn.peer
+        conn.heard_at = now
+        conn.pinged_at = 0
+        if peer.closing:
+            conn.discarded = conn.discarded + bytes.len()
+            if conn.discarded > WS_MAX_DISCARDED_BYTES:
+                self.close_websocket(fd)
+                self.send_websockets(now)
+                return
+        val events = conn.reader.take(bytes)
+        # A ping inside a message does not give the message more time.
+        var has_ended = events.len() > 0 and conn.reader.opcode == 0
+        for event in events:
+            match event:
+                WsEvent.Text(_): has_ended = true
+                WsEvent.Binary(_): has_ended = true
+                _: pass_dn
+        if has_ended or not conn.reader.is_inside_message():
+            conn.unfinished_since = 0
+            conn.unfinished_bytes = 0
+        if conn.reader.is_inside_message():
+            if conn.unfinished_since == 0:
+                conn.unfinished_since = now
+            conn.unfinished_bytes = conn.unfinished_bytes + bytes.len()
+        self.ws_connections[fd] = conn
+
+        val grown = conn.reader.held_bytes() - peer.received
+        if grown > 0 and not peer.closing and not peer.has_room_for(grown):
+            peer.outbox.held.refused = peer.outbox.held.refused + 1
+            peer.close(1013)
+        peer.received = conn.reader.held_bytes()
+        peer.count_held()
+
+        for event in events:
+            self._ws_event(fd, peer, conn.endpoint, event)
+            # What this callback sent goes out before the next one runs.
+            self.send_websockets(now)
+        self.send_websockets(now)
+        if not peer.gone:
+            self._receive_websocket(fd)
+
+    me _ws_event(fd: i64, client: WsPeer, endpoint: WsEndpoint, event: WsEvent):
+        var peer = client
+        if peer.gone:
+            return
+        match event:
+            WsEvent.Closed(code):
+                # The answer to our Close, or a Close that gets its code back.
+                peer.close(code)
+                var conn = self.ws_connections[fd]
+                conn.finished = true
+                self.ws_connections[fd] = conn
+                if not peer.is_ready:
+                    peer.is_ready = true
+                    self.ws_outbox.ready.push(peer)
+            WsEvent.Bad(code): peer.close(code)
+            _:
+                if not peer.is_open():
+                    return
+                val message = endpoint.message
+                match event:
+                    WsEvent.Text(value): self._ws_result(peer, message(peer, WsMessage.Text(value)))
+                    WsEvent.Binary(value): self._ws_result(peer, message(peer, WsMessage.Binary(value)))
+                    WsEvent.Ping(payload): peer.answer_ping(payload)
+                    _: pass_dn
+
+    me send_websockets(now: i64):
+        """Send what the callbacks gave to any client. A `closed` callback may give
+        more, so until nothing is ready."""
+        while self.ws_outbox.ready.len() > 0:
+            val ready = self.ws_outbox.ready
+            self.ws_outbox.ready = []
+            for entry in ready:
+                var peer = entry
+                peer.is_ready = false
+                if not peer.gone:
+                    self._send_websocket(peer, now)
+
+    me _send_websocket(client: WsPeer, now: i64):
+        """Offer all that waits when the socket has taken what it was offered before."""
+        var peer = client
+        var conn = self.ws_connections[peer.fd]
+        if peer.closing and conn.closing_since == 0:
+            conn.closing_since = now
+            self.ws_connections[peer.fd] = conn
+        if self.send_queues.contains_key(peer.fd):
+            return
+        if peer.waiting.len() > 0:
+            for piece in peer.take_waiting():
+                if not peer.gone:
+                    self._send_bytes(peer.fd, piece, false, now)
+        elif conn.finished:
+            self.close_websocket(peer.fd)
+
+    me websocket_sent(fd: i64, now: i64):
+        """All bytes that the socket was offered are gone."""
+        var peer = self.ws_connections[fd].peer
+        peer.in_socket = 0
+        peer.count_held()
+        self._send_websocket(peer, now)
+        self.send_websockets(now)
+
+    me close_websocket(fd: i64):
+        """Close the socket, and tell the endpoint."""
+        if not self.ws_connections.contains_key(fd):
+            return
+        val conn = self.ws_connections[fd]
+        var peer = conn.peer
+        self.ws_connections.remove(fd)
+        peer.gone = true
+        peer.waiting = []
+        peer.waiting_bytes = 0
+        self.ws_outbox.held.hold(fd, peer.peer_addr, 0)
+        self.close_socket(fd)
+        val closed = conn.endpoint.closed
+        closed(peer)
+
+    me close_all_websockets():
+        """The server stops: 1001 to every client whose socket takes it at once."""
+        for fd in self.ws_connections.keys():
+            var peer = self.ws_connections[fd].peer
+            peer.close(WS_CLOSE_GOING_AWAY)
+            # Behind a part of a frame it would be read as the rest of that frame.
+            if not self.send_queues.contains_key(fd):
+                for piece in peer.take_waiting():
+                    val last = if self.tls_sessions.contains_key(fd): self._seal_records(fd, piece, TLS_MAX_FRAGMENT_LENGTH_V1) else: piece
+                    send_last_bytes(self.last_driver, fd, last)
+            self.close_websocket(fd)
+        self.ws_outbox.ready = []
+
+    me sweep_websockets(now: i64):
+        """Once a second: the time limits, then the ticks of the endpoints."""
+        var close_within = WS_CLOSE_WITHIN_MS
+        if self.draining and self.config.drain_timeout_ms / 2 < close_within:
+            close_within = self.config.drain_timeout_ms / 2
+        for fd in self.ws_connections.keys():
+            if self.ws_connections.contains_key(fd):
+                var conn = self.ws_connections[fd]
+                var peer = conn.peer
+                if self.draining:
+                    peer.close(WS_CLOSE_GOING_AWAY)
+                if conn.closing_since > 0:
+                    if now - conn.closing_since >= close_within:
+                        self.close_websocket(fd)
+                elif conn.pinged_at > 0 and now - conn.pinged_at >= WS_PONG_WITHIN_MS:
+                    self.close_websocket(fd)
+                elif self.config.read_timeout_ms > 0 and conn.unfinished_since > 0 and now - conn.unfinished_since > self.config.read_timeout_ms + conn.unfinished_bytes:
+                    # As for a request body: 1 ms more for each byte.
+                    peer.close(WS_CLOSE_POLICY_VIOLATION)
+                elif conn.pinged_at == 0 and now - conn.heard_at >= WS_PING_AFTER_MS:
+                    conn.pinged_at = now
+                    self.ws_connections[fd] = conn
+                    peer.send_ping()
+        self.send_websockets(now)
+        for name in self.handler_registry.websockets.keys():
+            val tick = self.handler_registry.websockets[name].tick
+            if val Err(reason) = tick():
+                print "[SimpleServer] WebSocket endpoint {name}: {reason}"
+            self.send_websockets(now)

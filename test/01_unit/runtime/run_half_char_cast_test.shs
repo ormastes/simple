@@ -1,0 +1,25 @@
+#!/bin/sh
+# Probe for c_runtime_half_character_cast_gives_first_byte_2026-12-25.
+# Last stdout line: PASS / FAIL / ERROR. Exit 0 / 1 / 2.
+set -u
+root=$(cd "$(dirname "$0")/../../.." && pwd) || exit 2
+cc=${CC:-clang}
+command -v "$cc" >/dev/null 2>&1 || { echo "ERROR - nothing was checked (no compiler: $cc)"; exit 2; }
+out=$(mktemp -d "${TMPDIR:-/tmp}/rt-half-char-cast.XXXXXX") || exit 2
+trap 'rm -rf "$out"' EXIT
+rt="$root/src/runtime"
+flags="-std=gnu11 -D_GNU_SOURCE -O1 -w -ffunction-sections -fdata-sections -I$rt -Wl,--gc-sections"
+sources="-DSIMPLE_CORE_C_STANDALONE $rt/runtime_process.c $rt/runtime_fork.c $rt/runtime_process_tree.c $rt/runtime_process_owned.c $rt/runtime_native.c $rt/runtime_legacy_core.c $rt/runtime_memtrack.c $rt/runtime_simd_utf8.c $rt/runtime_db.c"
+# shellcheck disable=SC2086
+if ! "$cc" $flags "$root/test/01_unit/runtime/runtime_half_char_cast_test.c" $sources -lm -lpthread -ldl -o "$out/probe" >"$out/log" 2>&1; then
+    grep -E 'error|undefined' "$out/log" | head -10
+    echo "ERROR - nothing was checked (build failed)"
+    exit 2
+fi
+timeout 60 "$out/probe" >"$out/txt"
+cat "$out/txt"
+case $(tail -1 "$out/txt") in
+    ok) echo "PASS - rt_any_cast_int_checked rejects ill-formed UTF-8 and decodes 1..4-byte scalars" ;;
+    bad) echo "FAIL - rt_any_cast_int_checked accepted ill-formed UTF-8 or misdecoded scalar"; exit 1 ;;
+    *) echo "ERROR - nothing was checked (probe did not finish)"; exit 2 ;;
+esac

@@ -5,7 +5,7 @@
  * registers on a 32-bit target, as it would with the real runtime. */
 #include "slot_harness.c"
 
-#if defined(__arm__) || (defined(__riscv) && __riscv_xlen == 32)
+#if defined(BARE32)
 static size_t strlen(const char *s){ size_t n = 0; while (s[n]) n++; return n; }
 #endif
 

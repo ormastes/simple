@@ -27,6 +27,10 @@ fails (`Runtime source directory not found`). That was a test artifact: the
 compiler was run from outside its package. It finds `src/runtime` by walking up
 from the executable.
 
+**Windows (2026-12-25):** the rc.84 Windows compiler fails `native-build` of a program that
+imports `std` with `visibility-manifest-source-binding-invalid`. rc.84 has neither fix. No
+Windows compiler with #20539 and #20560 has been tested yet, so Windows is not verified.
+
 ## Causes
 
 - The import resolver looked for `src/lib` only in the project's SCV snapshot.
@@ -86,20 +90,28 @@ the inventory covers. Files elsewhere under the package root (`examples/`, or a
 project below a root such as `$HOME`) are user sources: only the user's own
 command line or imports reach them.
 
+Such an import is answered by the package even when the project has a file of
+that name (`src/json.spl` for a packaged `use json.*`). Only a declared
+composition overlay (`--source <..>/compositions/<overlay>`) replaces a module
+for packaged importers, and the hidden MC/DC probe import counts as packaged.
+Modules are still bound by name, so a project that imports its own `json` while a
+packaged module imports `json` is refused (`PACKAGE_MODULE_NAME_CONFLICT`).
+
 The inventory detects corruption, partial upgrades and stray edits. It does not
 prove authenticity: whoever can write to the package can also rewrite the
 inventory. That rests on the `.spk` checksum verified at install.
 
-Limit: 21 stdlib modules import `compiler.*` themselves. The 10 that need only
+Limit: 17 stdlib modules import `compiler.*` themselves. The 10 that need only
 `compiler.common` work (`std.spec`, the diagnostics formatters, the structural
-parse providers, the RISC-V ISA database). These 11 need layers that are not
+parse providers, the RISC-V ISA database). These 7 need layers that are not
 admitted, so a native build that reaches one is refused:
-- `compiler.core` (`src/compiler/10.frontend/core`): `failsafe` (sync and async),
-  `nogc_async_mut/mcp/session`, `nogc_async_mut/debug/coordinator`
 - `compiler.mdsoc`: `security/aspects/{deny,auth,audit,validation}_advice`
 - `compiler.backend`: `script_cache/packed_lib_builder`
 - `compiler.loader`: `gc_async_mut/processing/processing_sdn_selection`
 - `compiler.mir_opt`: `compiler/mir_opt/optimizer_manifest`
+
+Three more reach such layers through `export use`: `compiler/mir_opt/__init__`,
+`compiler/mir_opt/optimization_passes`, `gc_async_mut/gpu/browser_simple_parser_host`.
 
 ## Workaround
 

@@ -232,8 +232,10 @@ pub(crate) fn is_bdd_matcher_name(method: &str) -> bool {
             | "to_be_less_than"
             | "to_be_greater_than_or_equal"
             | "to_be_gte"
+            | "to_be_at_least"
             | "to_be_less_than_or_equal"
             | "to_be_lte"
+            | "to_be_at_most"
             | "to_start_with"
             | "to_end_with"
             | "to_not_equal"
@@ -398,7 +400,7 @@ pub(crate) fn eval_bdd_matcher_on_values(
             }
             ok
         }
-        "to_be_greater_than_or_equal" | "to_be_gte" => {
+        "to_be_greater_than_or_equal" | "to_be_gte" | "to_be_at_least" => {
             let expected = arg0.cloned().unwrap_or(Value::Int(0));
             let ok = numeric_ordering(recv_val, &expected).is_some_and(|ordering| ordering.is_gt() || ordering.is_eq());
             if !ok {
@@ -410,7 +412,7 @@ pub(crate) fn eval_bdd_matcher_on_values(
             }
             ok
         }
-        "to_be_less_than_or_equal" | "to_be_lte" => {
+        "to_be_less_than_or_equal" | "to_be_lte" | "to_be_at_most" => {
             let expected = arg0.cloned().unwrap_or(Value::Int(0));
             let ok = numeric_ordering(recv_val, &expected).is_some_and(|ordering| ordering.is_lt() || ordering.is_eq());
             if !ok {
@@ -1255,6 +1257,14 @@ pub(crate) fn evaluate_method_call(
             }
         }
         Value::Array(arr) => {
+            if method == "concat"
+                && args.len() == 1
+                && crate::interpreter::numeric_array::static_kind(receiver, env, functions, classes)
+                    .is_some_and(|kind| kind.float_element().is_some())
+            {
+                let other = evaluate_expr(&args[0].value, env, functions, classes, enums, impl_methods)?;
+                return collections::float_array_concat(arr, &other);
+            }
             if matches!((method, args.len()), ("insert" | "set", 2) | ("extend", 1)) {
                 if let Some(element) = crate::interpreter::numeric_array::static_kind(receiver, env, functions, classes)
                     .and_then(|kind| kind.float_element())

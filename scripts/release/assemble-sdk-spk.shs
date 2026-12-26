@@ -526,6 +526,15 @@ assemble_sdk() {
     cp "$_spm" "$_pkg/bin/spm${_exe}"
     chmod +x "$_pkg/bin/spm${_exe}"
   fi
+  # Windows has no libunwind.dll: ship the copy that the compiler package (or the
+  # tools build) put next to its binary.
+  if [ "$_platform" = windows-x86_64 ]; then
+    for _bin in "$_pkg/bin"/*.exe; do
+      sh "$SCRIPT_DIR/../bootstrap/lib/place-libunwind.shs" "$_bin" "$(dirname "$_compiler")" \
+        ${_tools_dir:+"$_tools_dir/bin" "$_tools_dir"} || \
+        fail_refuse "missing capability cap_compiler: ${_bin##*/} needs libunwind.dll, and none is beside the compiler or the tools"
+    done
+  fi
 
   # Copy runtime libraries into lib/ (from --lib-dir, --tools-dir/lib, --compiler-dir/lib, --source-root/lib)
   _copied_lib=0
@@ -878,7 +887,22 @@ EOF
   mkdir -p "$_st_tmp/lib_status/backends"; printf 'backend_c=failed\n' > "$_st_tmp/lib_status/backends/STATUS"
   st_assemble "runtime lib/ directory is empty" "$_st_tmp/tools" --lib-dir "$_st_tmp/lib_status"
 
-  echo "PASS — assemble-sdk-spk selftest (valid SDK passed; lib/ from backends archive; missing required tools, lib/, build_runner/SCV and seed binary/phase rejected)"
+  # 8. A Windows compiler that imports libunwind.dll ships with it or is refused.
+  mkdir -p "$_st_tmp/win" "$_st_tmp/tools_win" "$_st_tmp/inspect_win"
+  printf 'MZ\000libunwind.dll\000' > "$_st_tmp/win/simple.exe"
+  for _req in simple_lint simple_doc_coverage; do cp "$_st_tmp/tools/$_req" "$_st_tmp/tools_win/$_req.exe"; done
+  st_assemble_win() {
+    st_assemble "$1" "$_st_tmp/tools_win" --lib-dir "$_st_tmp/lib" --platform windows-x86_64 \
+      --probe-mode metadata --compiler "$_st_tmp/win/simple.exe"
+  }
+  st_assemble_win "simple.exe needs libunwind.dll"
+  printf 'dll\n' > "$_st_tmp/win/libunwind.dll"
+  st_assemble_win ""
+  tar -xzf "$_st_tmp/out_st/simple-sdk-1.0.0-rc.77-windows-x86_64.spk" -C "$_st_tmp/inspect_win"
+  cmp -s "$_st_tmp/win/libunwind.dll" "$_st_tmp/inspect_win/simple-sdk-1.0.0-rc.77-windows-x86_64/bin/libunwind.dll" || {
+    echo "SELFTEST FAIL: libunwind.dll was not packaged next to simple.exe" >&2; exit 1; }
+
+  echo "PASS — assemble-sdk-spk selftest (valid SDK passed; lib/ from backends archive; Windows libunwind.dll packaged or refused; missing required tools, lib/, build_runner/SCV and seed binary/phase rejected)"
 }
 
 VERSION=""

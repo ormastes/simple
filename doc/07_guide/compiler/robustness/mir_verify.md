@@ -91,6 +91,18 @@ fn second(items) -> i64:           # `items: [Rec]` has no warning
     items[0].b
 ```
 
+`W-JOIN-UNTYPED-WORD` names an integer word of unknown type beside a float in an
+`if` or `match` without a declared type. It is converted as an integer, which is
+wrong if the word is something else, so declare the type of the place. The robust
+and critical profiles refuse it. Beside `nil` the same word is a warning, because a
+present 3 is the word of nil there. Beside a float, the other profiles follow when a build of the
+compiler, the library and the applications reports none.
+
+```simple
+val v = if c: xs.map(\x: x + 1)[0] else: 0.5         # warning
+val v: f64 = if c: xs.map(\x: x + 1)[0] else: 0.5    # fine
+```
+
 `W-ARRAY-MIXED-LITERAL` counts array literals without a declared type whose
 elements are of different kinds. A later release refuses them (decision 37):
 
@@ -103,6 +115,46 @@ Until then such a literal is a `list`, as in the interpreter. Not mixed: `nil`
 beside a value, an integer beside a float, integers of two widths, and two
 different records. A literal compared with a `list` (`d == [1, "x"]`) is a `list`
 too. The same cap and level switch apply.
+
+### `W-PARAM-WRITE-NO-MUT`: a write through a parameter without `mut`
+
+Printed after HIR, not by the MIR verifier, but under the same limit. One line per
+form, parameter, function, called function and place:
+`src/a.spl: [W-PARAM-WRITE-NO-MUT] (push) parameter `xs` of `f` is changed without `mut`: ... (line 12, col 5)`.
+Forms: `element`, `field`, `compound` (also `p += v` on a list or dictionary itself), `push`, `push_result`, `method`, `me_call`,
+`pass_mut` (handed to a `mut` parameter) and `pass_on` (handed to a parameter without
+`mut` that the called function writes). It fails no build. The rule is in
+`doc/05_design/compiler/memory/when_a_list_or_record_is_copied.md`.
+
+A run prints the first 10 lines over all modules, then how many are left out;
+`SIMPLE_MIR_VERIFY_WARNING_CAP=<n>` raises that. For a count use `SIMPLE_HIR_CACHE=0`
+and one worker: a worker knows only the functions of its own modules, and a module
+loaded as an interface has no bodies to look at. Not reported: class objects, own
+values (`var own = p`, loop and `if val` names, `p.unwrap()`), lambdas, writes after
+`p = ...` at the outermost level, and what is not known: a field whose type is a type
+parameter, a method the compiler did not resolve, a function value, a part of a
+tuple (`p.0.push(1)`).
+
+The line also says what the lanes do today. For a record parameter `mut` can change
+the program: a changed field (`p.n = v`) reaches the caller in no lane without it,
+while a push into a list inside the record (`p.items.push(v)`) does so in every lane.
+For `clear`, `reverse`, `insert`, `fill` and `sort_by` on such a list it depends on the lane.
+
+### `W-LIST-SUM-COPY`: a sum that copies a list in every round of a loop
+
+Printed while a file is parsed, under the same limit, never an error; a place counts once
+in a run, also where `run` parses a module twice:
+`warning[W-LIST-SUM-COPY]: line 6, col 13: this sum copies the list `b` in every round of the loop; ...`.
+`b = b + [v]` and `b += [v]` make a new list when somebody else may hold the old one,
+for example because the loop hands `b` to a function. If nobody keeps the old list,
+write `b.push(v)`.
+
+Only for a name that is known to be a list: by its declaration (`var b: [i64] = ..`,
+`var b = [1]`, a parameter `b: [i64]`) or because `[..]` is added to it. Not reported:
+`b = b + other` where `b` came from a call, a field or an element without a written type
+(the parser has no types); a sum outside a loop in a function that a loop calls; a sum of
+which only the first round copies; `b = b + other`, even with a written type, in a file
+that has neither `+ [..]` nor `+=` anywhere (the file is not looked at); a file that comes from the parse cache.
 
 ## Level switch
 

@@ -1,0 +1,199 @@
+# @req REQ-SSPEC-APP
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.tcp.{TcpStream}
+use app.ui.web.server.{WebServer, _make_wm_session, _wm_handle_connection, _wm_read_remaining_body}
+use app.ui.web.async_server.{AsyncWebServer}
+use app.ui.web.tls_serve_loop.{TlsWebServer, ConnStream}
+use app.ui.web.web_access.{UiWebAccess, ui_web_host_option, ui_web_bound_origins}
+use app.ui.web.session_token.{SessionToken}
+use std.nogc_sync_mut.ui_test.http.{ui_token_header}
+use ui_web_login_fixture.{LOGIN_UI_FILE, LOGIN_PORT, login_env, request_text, ws_request, exchange, cookie_of, json_text}
+
+val ORIGIN = "Origin: http://127.0.0.1:18999\r\n"
+
+fn grant_body(start_url: text) -> text:
+    "{\"capability_grant\":\"" + start_url.split("#login=")[1] + "\"}"
+
+fn header_block(lines: [text]) -> text:
+    lines.join("\n") + "\n"
+
+fn access_for(host: text, origins: text, test_api: bool) -> UiWebAccess:
+    login_env()
+    UiWebAccess.create("http", host, 18999, origins, test_api).unwrap()
+
+# The whole way of a browser through one server.
+fn walk(access: UiWebAccess, serve: fn(TcpStream)) -> text:
+    val login = exchange(request_text("POST", "/ui/login", ORIGIN, grant_body(access.start_url())), serve)
+    val cookie = cookie_of(login)
+    if cookie == "": return "no cookie: " + login
+    if not login.contains("HttpOnly; SameSite=Strict"): return "weak cookie"
+    val page = exchange(request_text("GET", "/", "Cookie: {cookie}\r\n", ""), serve)
+    if not page.starts_with("HTTP/1.1 200"): return "no page: " + page
+    if page.contains(cookie.split("=")[1]): return "the page carries the cookie"
+    val renewed = exchange(request_text("POST", "/ui/login", "{ORIGIN}Cookie: {cookie}\r\n", "{}"), serve)
+    val token = json_text(renewed, "token")
+    if token == "": return "no token: " + renewed
+    val state = exchange(request_text("GET", "/api/state", "{ORIGIN}Authorization: Bearer {token}\r\n", ""), serve)
+    if not state.starts_with("HTTP/1.1 200"): return "no state: " + state
+    "ok"
+
+fn open_websocket(access: UiWebAccess, serve: fn(TcpStream)) -> text:
+    val login = exchange(request_text("POST", "/ui/login", ORIGIN, grant_body(access.start_url())), serve)
+    # as encodeURIComponent does it
+    val encoded = json_text(login, "token").replace("%", "%25").replace(":", "%3A").replace("/", "%2F")
+    val answer = exchange(ws_request("{ORIGIN}Sec-WebSocket-Protocol: simple-ui, bearer.{encoded}\r\n"), serve)
+    if not answer.starts_with("HTTP/1.1 101"): return "refused: {answer.slice(0, 60)}"
+    # A browser closes the connection without it.
+    if not answer.contains("Sec-WebSocket-Protocol: simple-ui"): return "no protocol: {answer.slice(0, 200)}"
+    val parts = answer.split("\r\n\r\n")
+    if parts.len() < 2 or parts[1] == "": return "no first frame"
+    "ok"
+
+describe "ui.web login":
+    it "leads from the start URL to page, token and state on every server":
+        login_env()
+        val plain = WebServer.new(LOGIN_UI_FILE, LOGIN_PORT, false).unwrap()
+        expect(walk(plain.access, \far: plain.handle_connection(far))).to_equal("ok")
+        val pushing = AsyncWebServer.new(LOGIN_UI_FILE, LOGIN_PORT).unwrap()
+        expect(walk(pushing.access, \far: pushing.handle_connection(far))).to_equal("ok")
+        val access = access_for("127.0.0.1", "", false)
+        val tls = TlsWebServer.new(LOGIN_UI_FILE, LOGIN_PORT, "", access).unwrap()
+        expect(walk(access, \far: tls.handle_connection(ConnStream.from_tcp(far)))).to_equal("ok")
+
+    it "opens the WebSocket with the token of the session":
+        login_env()
+        val server = WebServer.new(LOGIN_UI_FILE, LOGIN_PORT, false).unwrap()
+        expect(open_websocket(server.access, \far: server.handle_connection(far))).to_equal("ok")
+        val concurrent = AsyncWebServer.new(LOGIN_UI_FILE, LOGIN_PORT).unwrap()
+        expect(open_websocket(concurrent.access, \far: concurrent.handle_connection(far))).to_equal("ok")
+
+    it "sends the first frame of both window manager servers":
+        login_env()
+        val server = WebServer.new(LOGIN_UI_FILE, LOGIN_PORT, true).unwrap()
+        expect(open_websocket(server.access, \far: server.handle_connection(far))).to_equal("ok")
+        val access = access_for("127.0.0.1", "", false)
+        val session = _make_wm_session().unwrap()
+        expect(open_websocket(access, \far: _wm_handle_connection(far, session, access))).to_equal("ok")
+
+    it "reads a login body that arrives after the head":
+        val answer = exchange("bc", \far:
+            far.write_text(_wm_read_remaining_body(far, "Content-Length: 3\n", "a") ?? "none")
+        )
+        expect(answer).to_equal("abc")
+
+    it "takes a login secret once and prints a new one":
+        val access = access_for("127.0.0.1", "", false)
+        val headers = header_block(["Host: 127.0.0.1:18999", "Origin: http://127.0.0.1:18999"])
+        val first = access.start_url()
+        expect(first).to_start_with("http://127.0.0.1:18999/#login=")
+        expect(access.login(headers, grant_body(first), 1000u64).0).to_equal(200)
+        expect(access.login(headers, grant_body(first), 1000u64).1).to_contain("forbidden_login_grant")
+        expect(access.start_url() != first).to_equal(true)
+        expect(access.login(headers, grant_body(access.start_url()), 1000u64).0).to_equal(200)
+
+    it "does not let requests without a grant use up the login attempts":
+        val access = access_for("127.0.0.1", "", false)
+        val headers = header_block(["Host: 127.0.0.1:18999", "Origin: http://127.0.0.1:18999"])
+        for _ in 0..30:
+            expect(access.login(headers, "{}", 1000u64).0).to_equal(403)
+        expect(access.login(headers, grant_body(access.start_url()), 1000u64).0).to_equal(200)
+
+    it "limits wrong grants and always takes the right one":
+        val access = access_for("127.0.0.1", "", false)
+        val headers = header_block(["Host: 127.0.0.1:18999", "Origin: http://127.0.0.1:18999"])
+        for _ in 0..20:
+            expect(access.login(headers, "{\"capability_grant\":\"x\"}", 1000u64).0).to_equal(403)
+        expect(access.login(headers, "{\"capability_grant\":\"x\"}", 1000u64).0).to_equal(429)
+        expect(access.login(headers, grant_body(access.start_url()), 1000u64).0).to_equal(200)
+
+    it "does not count a login as a wrong grant":
+        val access = access_for("127.0.0.1", "", false)
+        val headers = header_block(["Host: 127.0.0.1:18999", "Origin: http://127.0.0.1:18999"])
+        for _ in 0..25:
+            expect(access.login(headers, grant_body(access.start_url()), 1000u64).0).to_equal(200)
+        expect(access.login(headers, "{\"capability_grant\":\"x\"}", 1000u64).0).to_equal(403)
+
+    it "gives the secret to one of two servers that share the login":
+        login_env()
+        val access = access_for("127.0.0.1", "", false)
+        val one = TlsWebServer.new(LOGIN_UI_FILE, LOGIN_PORT, "", access).unwrap()
+        val two = TlsWebServer.new(LOGIN_UI_FILE, LOGIN_PORT, "", access).unwrap()
+        val login = request_text("POST", "/ui/login", ORIGIN, grant_body(access.start_url()))
+        expect(exchange(login, \far: one.handle_connection(ConnStream.from_tcp(far)))).to_start_with("HTTP/1.1 200")
+        expect(exchange(login, \far: two.handle_connection(ConnStream.from_tcp(far)))).to_contain("forbidden_login_grant")
+
+    it "takes no token of an earlier start with the same secret and port":
+        val before = access_for("127.0.0.1", "", true)
+        val token = SessionToken.issue(before.grant_id, before.start_origin, 60000u64, before.secret).unwrap()
+        val bearer = header_block(["Host: 127.0.0.1:18999", "Authorization: Bearer {token.serialize()}"])
+        val now = token.expires_at_ms - 1000u64
+        expect(before.has_bearer(bearer, now)).to_equal(true)
+        expect(access_for("127.0.0.1", "", true).has_bearer(bearer, now)).to_equal(false)
+        login_env()
+        val restarted = WebServer.new(LOGIN_UI_FILE, LOGIN_PORT, false).unwrap()
+        val state = request_text("GET", "/api/state", "{ORIGIN}Authorization: Bearer {token.serialize()}\r\n", "")
+        expect(exchange(state, \far: restarted.handle_connection(far))).to_start_with("HTTP/1.1 403")
+        val upgrade = ws_request("{ORIGIN}Authorization: Bearer {token.serialize()}\r\n")
+        expect(exchange(upgrade, \far: restarted.handle_connection(far))).to_start_with("HTTP/1.1 403")
+
+    it "refuses a repeated Host and a cookie of another server":
+        val access = access_for("127.0.0.1", "", false)
+        expect(access.refusal(header_block(["Host: 127.0.0.1:18999", "Host: 127.0.0.1:18999"]))).to_equal("forbidden_host")
+        expect(access.refusal(header_block(["Host: localhost:18999"]))).to_equal("")
+        val other = access_for("127.0.0.1", "", false)
+        expect(access.has_session(header_block(["Cookie: a=b; {access.cookie_name}={access.cookie_value}"]))).to_equal(true)
+        expect(access.has_session(header_block(["Cookie: {other.cookie_name}={other.cookie_value}"]))).to_equal(false)
+
+describe "ui.web --host":
+    it "listens on loopback unless it is told otherwise":
+        expect(ui_web_host_option(["ui", "web", "a.ui.sdn"]).unwrap()).to_equal("127.0.0.1")
+        expect(ui_web_host_option(["--host", "192.0.2.10"]).unwrap()).to_equal("192.0.2.10")
+        expect(ui_web_host_option(["--host=localhost"]).unwrap()).to_equal("127.0.0.1")
+        expect(ui_web_host_option(["--host"]).is_err()).to_equal(true)
+        expect(ui_web_host_option(["--host", "--tls"]).is_err()).to_equal(true)
+        expect(ui_web_host_option(["--host", "a/b"]).is_err()).to_equal(true)
+        expect(access_for("127.0.0.1", "", false).bind_address).to_equal("127.0.0.1:18999")
+
+    it "answers only the address it was given":
+        val access = access_for("192.0.2.10", "", false)
+        expect(access.loopback).to_equal(false)
+        expect(access.refusal(header_block(["Host: 192.0.2.10:18999"]))).to_equal("")
+        expect(access.refusal(header_block(["Host: 127.0.0.1:18999"]))).to_equal("forbidden_host")
+
+    it "needs named origins to listen on every address":
+        login_env()
+        expect(UiWebAccess.create("http", "0.0.0.0", 18999, "", false).is_err()).to_equal(true)
+        val named = access_for("0.0.0.0", "https://ui.example", false)
+        expect(named.start_url()).to_start_with("https://ui.example/#login=")
+        expect(named.refusal(header_block(["Host: ui.example"]))).to_equal("")
+        expect(ui_web_bound_origins("https", "192.0.2.10", 443, "")).to_equal(["https://192.0.2.10"])
+
+describe "ui.web --test-api":
+    fn api(headers: [text], access: UiWebAccess, now: u64) -> text:
+        access.test_api_refusal(header_block(headers), now)
+
+    it "is off by default, also with a session":
+        val access = access_for("127.0.0.1", "", false)
+        expect(api(["Host: 127.0.0.1:18999"], access, 1000u64)).to_equal("test_api_disabled")
+
+    it "needs the session bearer and no Origin":
+        val access = access_for("127.0.0.1", "", true)
+        val token = SessionToken.issue(access.grant_id, access.start_origin, 60000u64, access.secret).unwrap()
+        val bearer = "Authorization: Bearer {token.serialize()}"
+        val now = token.expires_at_ms - 1000u64
+        expect(api(["Host: 127.0.0.1:18999"], access, now)).to_equal("missing_or_invalid_bearer")
+        expect(api(["Host: 127.0.0.1:18999", bearer], access, now)).to_equal("")
+        expect(api(["Host: 127.0.0.1:18999", bearer], access, token.expires_at_ms + 1u64)).to_equal("missing_or_invalid_bearer")
+        expect(api(["Host: 127.0.0.1:18999", bearer, "Origin: http://127.0.0.1:18999"], access, now)).to_equal("forbidden_origin")
+        val far = access_for("192.0.2.10", "", true)
+        expect(api(["Host: 192.0.2.10:18999"], far, now)).to_equal("missing_or_invalid_bearer")
+
+    it "is not mounted on a server that was started without it":
+        login_env()
+        val server = AsyncWebServer.new(LOGIN_UI_FILE, LOGIN_PORT).unwrap()
+        expect(exchange(request_text("GET", "/api/test/state", "", ""), \far: server.handle_connection(far))).to_contain("test_api_disabled")
+
+    it "is called by clients with the printed token":
+        expect(ui_token_header("")).to_equal("")
+        expect(ui_token_header(" abc.def\n")).to_equal("Authorization: Bearer abc.def")
+        expect(ui_token_header("abc\r\nHost: example.org")).to_equal("")

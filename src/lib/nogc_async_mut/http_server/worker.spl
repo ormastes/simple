@@ -5,10 +5,32 @@
 # admission, exactly-once completion/cancellation, and the connection close
 # path that tears a socket down only after its pending async job is revoked.
 use std.nogc_async_mut.http_server.worker_connection_extensions
-use std.nogc_async_mut.io.tcp_backend.{tcp_backend_close}
+use std.nogc_async_mut.http_server.worker_websocket
+use std.nogc_async_mut.io.driver.{IoDriver}
+use std.common.net.tls_application_record_stream_v1.{tls_application_record_sequence_can_advance_v1}
+use std.http_server.h2_async_dispatch.{H2AsyncDispatch, RunningAsyncJobs}
+use std.http_server.response.{build_error}
 use std.http_server.types.{HttpRequestData, HttpResponseData, LocationConfig}
+use std.http_server.worker_wire.{tls_seal_alert_record}
+use std.tls.types.{ALERT_DESC_CLOSE_NOTIFY, ALERT_LEVEL_WARNING}
 export use std.nogc_async_mut.http_server.worker_owner.{Worker, WorkerResourceSnapshot}
 export use std.http_server.worker_wire.{build_gcm_explicit_nonce_hex, build_aead_aad_hex}
+
+# The last bytes of a connection, on a driver that nothing else uses: no
+# completion of another connection is taken. What the socket does not take at
+# once is lost; the worker does not wait for it.
+fn send_last_bytes(own_driver: IoDriver, fd: i64, data: [u8]):
+    var driver = own_driver
+    var sent = 0
+    while sent < data.len():
+        val _op = driver.submit_send_span(fd, data, sent, data.len() - sent)
+        if driver.poll_count(1, 0) == 0:
+            break
+        val taken = driver.poll_result(0)
+        if taken <= 0:
+            break
+        sent = sent + taken
+    driver.cancel_fd(fd)
 
 impl Worker:
     # ========================================================================
@@ -68,8 +90,18 @@ impl Worker:
         The completion signal on the inbox channel is scalar (job_id only),
         so the response payload crosses through this store; the delivering
         loop claims it with the job identity that announced it.
+        Park before the signal: an answer parked after it is never claimed.
         """
         self.async_response_by_job[job_id] = response
+
+    me _start_async_job(job_id: i64, location: LocationConfig, request: HttpRequestData) -> bool:
+        if not self.async_running.start(job_id, request):
+            return false
+        val accepted = self.handler_registry.submit_async(
+            location.handler_type, job_id, self.async_inbox.id(), request, location)
+        if not accepted:
+            self.async_running.end(job_id)
+        accepted
 
     pub(package) me submit_async_location(fd: i64, location: LocationConfig,
                                           request: HttpRequestData, now: i64):
@@ -86,13 +118,41 @@ impl Worker:
             return
         self.async_job_seq = self.async_job_seq + 1
         val job_id = self.async_job_seq
-        val inbox_id = self.async_inbox.id()
-        val accepted = self.handler_registry.submit_async(
-            location.handler_type, job_id, inbox_id, request, location)
+        val accepted = self._start_async_job(job_id, location, request)
         if not accepted:
             self.send_error(fd, 503, "Async handler service unavailable", now)
             return
-        self.submit_async_handler(fd, job_id, inbox_id)
+        self.submit_async_handler(fd, job_id, self.async_inbox.id())
+
+    @allow(primitive_api)  # reason: package-internal Worker H2 socket fd and stream_id matching H1 sibling methods
+    pub(package) me submit_h2_async_location(fd: i64, stream_id: i64,
+                                             location: LocationConfig,
+                                             request: HttpRequestData) -> bool:
+        """Hand a matched HTTP/2 async location to the typed job registry.
+
+        Binds (fd, stream_id) in h2_async_dispatch so multiplexed streams
+        deliver their answers independently. Rejects duplicate stream
+        submissions, too many jobs of the connection and
+        submitter refusal cleanly.
+        """
+        self.async_job_seq = self.async_job_seq + 1
+        val job_id = self.async_job_seq
+        if not self.h2_async_dispatch.register(job_id, fd, stream_id, request):
+            return false
+        val accepted = self._start_async_job(job_id, location, request)
+        if not accepted:
+            self.h2_async_dispatch.remove(job_id)
+            self.async_response_by_job.remove(job_id)
+            return false
+        true
+
+    @allow(primitive_api)  # reason: package-internal Worker H2 socket fd matching cancel_async_handler
+    pub(package) me cancel_h2_async_handlers(fd: i64) -> i64:
+        """Revoke all pending HTTP/2 async handler jobs for a closing fd."""
+        val removed = self.h2_async_dispatch.remove_connection(fd)
+        for entry in removed:
+            self.async_response_by_job.remove(entry.job_id)
+        removed.len()
 
     pub(package) me deliver_async_completion(job_id: i64, now: i64):
         """Deliver a completion signal announced on the worker inbox.
@@ -101,15 +161,28 @@ impl Worker:
         and their stale signals are dropped. A completed job without a
         parked response fails closed on the still-open connection.
         """
+        self.async_running.end(job_id)
+        # Taken out first: the answer of a job whose client is gone is dropped.
+        val parked = self.async_response_by_job.contains_key(job_id)
+        val response = if parked:
+            self.async_response_by_job[job_id]
+        else:
+            build_error(503, "Async handler service unavailable")
+        self.async_response_by_job.remove(job_id)
+        if self.h2_async_dispatch.contains(job_id):
+            val entry_opt = self.h2_async_dispatch.remove(job_id)
+            if val entry = entry_opt:
+                self.deliver_h2_async_response(entry.connection_id, entry.stream_id, entry.request, response, now)
+            return
         if not self.async_fd_by_job.contains_key(job_id):
             return
         val fd = self.async_fd_by_job[job_id]
         if not self.complete_async_handler(fd, job_id):
             return
-        if self.async_response_by_job.contains_key(job_id):
-            val response = self.async_response_by_job[job_id]
-            self.async_response_by_job.remove(job_id)
-            self.send_response(fd, response, now)
+        if parked and self.connections.contains_key(fd):
+            # 0: nothing is read while the job runs, so no other answer waits.
+            self.send_response(fd, self._bounded_answer(0, self.connections[fd].peer_addr, response), now)
+            self._count_h1_answer(fd)
         else:
             self.send_error(fd, 503, "Async handler service unavailable", now)
 
@@ -117,25 +190,50 @@ impl Worker:
     # Connection Lifecycle
     # ========================================================================
 
-    pub(package) me close_connection(fd: i64):
-        """Close a connection and remove from tracking (including TLS state).
+    @allow(primitive_api)  # reason: package-internal Worker TLS fd and RFC 5246 alert level/description octets matching close_connection
+    pub(package) me send_tls_alert_and_drop_session(fd: i64, level: u8, description: u8):
+        """Send one sealed TLS 1.2 alert (RFC 5246 7.2) and
+        drop the session so no second alert can follow on close."""
+        if fd < 0 or not self.tls_sessions.contains_key(fd) or self.send_queues.contains_key(fd):
+            return
+        var session = self.tls_sessions[fd]
+        self.tls_sessions.remove(fd)
+        if not tls_application_record_sequence_can_advance_v1(session.server_seq):
+            return
+        val alert = tls_seal_alert_record(level, description, session)
+        if alert.len() == 0:
+            return
+        send_last_bytes(self.last_driver, fd, alert)
 
-        An observed close routes through exactly-once async cancellation:
-        any pending async handler job is revoked first, then the driver
-        drops the fd's in-flight operations before the socket close.
-        """
+    pub(package) me close_connection(fd: i64):
+        """Close an HTTP/1.1 connection and remove it from tracking."""
         if not self.connections.contains_key(fd):
             return
+        self.close_socket(fd)
+        self._count_h1_answer(fd)
+        self.connections.remove(fd)
+
+    me close_socket(fd: i64):
+        """The end of every connection, whatever it speaks: its socket, and all
+        that the worker keeps by the number of the socket, which the next client
+        gets again. The caller removes its own entry and the bytes it counted.
+
+        An observed close routes through exactly-once async cancellation:
+        any pending async handler job is revoked first, then any clean TLS
+        session sends a sealed close_notify (RFC 5246 7.2.1), and the driver
+        drops the fd's in-flight operations before the socket close.
+        """
         self.cancel_async_handler(fd)
+        self.send_tls_alert_and_drop_session(fd, ALERT_LEVEL_WARNING.to_u8(), ALERT_DESC_CLOSE_NOTIFY.to_u8())
         self.driver.cancel_fd(fd)
         self.release_fd_operations(fd)
-        tcp_backend_close(fd)
-        self.connections.remove(fd)
+        self.close_client(fd)
         if self.active_count > 0:
             self.active_count = self.active_count - 1
 
     pub(package) me close_all_connections():
         """Close all active connections during shutdown."""
+        self.close_all_websockets()
         # Snapshot and close open sendfile handles before connection teardown;
         # close_connection then only owns the socket and cancellation maps.
         val open_file_clients = self.sendfile_open_files.keys()
@@ -159,10 +257,13 @@ impl Worker:
         self.op_type = {}
         self.sendfile_pending = {}
         self.sendfile_open_files = {}
+        self.send_queues = {}
         self.tls_sessions = {}
         self.tls_rx_streams = {}
         self.async_job_by_fd = {}
+        self.async_running = RunningAsyncJobs.none(self.config.trusted_proxies)
         self.async_channel_by_fd = {}
         self.async_fd_by_job = {}
         self.async_response_by_job = {}
+        self.h2_async_dispatch = H2AsyncDispatch.create()
         self.active_count = 0

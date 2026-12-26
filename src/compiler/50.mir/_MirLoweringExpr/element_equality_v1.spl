@@ -37,13 +37,19 @@ fn hir_optional_inner_v1(type_: HirType) -> HirType:
 impl MirLowering:
     me element_needs_typed_eq_v1(element: HirType) -> bool:
         """The runtime equality of two array slots is wrong for `element`."""
+        self.element_needs_typed_eq_in_v1(element, [])
+
+    me element_needs_typed_eq_in_v1(element: HirType, visiting: [text]) -> bool:
+        """The same, inside the payload of the enums `visiting`."""
         match element.kind:
             case HirTypeKind.Tuple(members): members.len() > 0
-            case HirTypeKind.Array(inner, _) | HirTypeKind.Slice(inner): self.element_needs_typed_eq_v1(inner)
-            case HirTypeKind.Optional(inner): self.element_needs_typed_eq_v1(inner)
+            case HirTypeKind.Array(inner, _) | HirTypeKind.Slice(inner): self.element_needs_typed_eq_in_v1(inner, visiting)
+            case HirTypeKind.Optional(inner): self.element_needs_typed_eq_in_v1(inner, visiting)
             case HirTypeKind.Dict(_, _): true
-            case HirTypeKind.Named(_, _): self.enum_eq_slot_needs_structural_v1(element, [])
+            case HirTypeKind.Result(ok, err): self.enum_eq_slot_needs_structural_v1(ok, visiting) or self.enum_eq_slot_needs_structural_v1(err, visiting)
+            case HirTypeKind.Named(_, _): self.enum_eq_slot_needs_structural_v1(element, visiting)
             case _: false
+
     me common_element_type_v1(left: HirExpr, left_local: LocalId, right: HirExpr, right_local: LocalId) -> HirType?:
         """The element type that both arrays are known to have."""
         if val element = self.builtin_array_elem_hir_type(left, left_local):
@@ -444,6 +450,59 @@ impl MirLowering:
         val result = if negate: b.emit_unary(MirUnaryOp.Not, mir_operand_copy(equal), MirType.bool()) else: equal
         self.builder = b
         result
+
+    me result_eq_type_v1(expression: HirExpr, local: LocalId) -> HirType?:
+        """The type of `expression` when it is a `Result`."""
+        val compared = self.nil_compare_operand_hir_type(expression, local)
+        val scrutinee = self.enum_match_expr_type(expression)
+        if val compared_type = compared:
+            match compared_type.kind:
+                case HirTypeKind.Result(_, _): return Some(compared_type)
+                case _: ()
+        if val scrutinee_type = scrutinee:
+            match scrutinee_type.kind:
+                case HirTypeKind.Result(_, _): return Some(scrutinee_type)
+                case _: ()
+        None
+
+    me lower_result_eq_v1(left: LocalId, right: LocalId, ok: HirType, err: HirType, negate: bool) -> LocalId:
+        """`==` / `!=` of two `Result<ok, err>`: the same variant with equal contents."""
+        val signature = MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        val variant_fn = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_enum_discriminant"), signature), call_origin: MirCallOrigin.Runtime)
+        val payload_fn = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_enum_payload"), signature), call_origin: MirCallOrigin.Runtime)
+        var b = self.builder
+        val result_slot = b.emit_entry_alloc(MirType.bool())
+        val left_variant = b.emit_call_value(variant_fn, [mir_operand_copy(left)], MirType.i64())
+        val right_variant = b.emit_call_value(variant_fn, [mir_operand_copy(right)], MirType.i64())
+        val same_variant = b.emit_binop(MirBinOp.Eq, mir_operand_copy(left_variant), mir_operand_copy(right_variant), MirType.bool())
+        b.emit_store(mir_operand_copy(result_slot), mir_operand_copy(same_variant))
+        val contents = b.new_block(Some("result_eq_contents"))
+        val ok_block = b.new_block(Some("result_eq_ok"))
+        val err_block = b.new_block(Some("result_eq_err"))
+        val done = b.new_block(Some("result_eq_done"))
+        b.terminate_if(mir_operand_copy(same_variant), contents, done)
+        b.switch_to_block(contents)
+        val left_payload = b.emit_call_value(payload_fn, [mir_operand_copy(left)], MirType.i64())
+        val right_payload = b.emit_call_value(payload_fn, [mir_operand_copy(right)], MirType.i64())
+        val zero = b.emit_const_int(0)
+        val is_ok = b.emit_binop(MirBinOp.Eq, mir_operand_copy(left_variant), mir_operand_copy(zero), MirType.bool())
+        b.terminate_if(mir_operand_copy(is_ok), ok_block, err_block)
+        b.switch_to_block(ok_block)
+        self.builder = b
+        val ok_equal = self.enum_eq_slot_compare_v1(left_payload, right_payload, ok, false)
+        b = self.builder
+        b.emit_store(mir_operand_copy(result_slot), mir_operand_copy(ok_equal))
+        b.terminate_goto(done)
+        b.switch_to_block(err_block)
+        self.builder = b
+        val err_equal = self.enum_eq_slot_compare_v1(left_payload, right_payload, err, false)
+        b = self.builder
+        b.emit_store(mir_operand_copy(result_slot), mir_operand_copy(err_equal))
+        b.terminate_goto(done)
+        b.switch_to_block(done)
+        val result = b.emit_load(mir_operand_copy(result_slot), MirType.bool())
+        self.builder = b
+        self.negated_v1(result, negate)
 
     me optional_inner_eq_type_v1(expression: HirExpr, local: LocalId) -> HirType?:
         """Element type inside a proven Optional operand (handles `Some(x)`,

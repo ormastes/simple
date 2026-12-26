@@ -81,6 +81,29 @@ pub(crate) enum LiteralRange {
     Float(f64, f64),
 }
 
+/// What a `&mut T` (or `mut T`) parameter borrows, as its function declares it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum BorrowedParam {
+    /// A type parameter of the function.
+    Generic,
+    List,
+    /// A type with this name: struct, class, enum, number, ...
+    Named(String),
+    Other,
+}
+
+/// The `&mut` parameters of a native project.
+#[derive(Debug, Default)]
+pub(crate) struct BorrowedParams {
+    /// By the mangled name of the function; only functions that have one. A call
+    /// through a module's name (`m.f(x)`) finds its row only here.
+    pub functions: HashMap<String, Vec<Option<BorrowedParam>>>,
+    /// Is a type a value struct? Without the names that are a struct in one
+    /// module and a class in another. The caller of `f(p: &mut Pair)` need not
+    /// import `Pair`.
+    pub value_kinds: HashMap<String, bool>,
+}
+
 pub struct Lowerer {
     pub(super) module: HirModule,
     pub(super) globals: HashMap<String, TypeId>,
@@ -313,6 +336,11 @@ pub struct Lowerer {
     /// a literal non-bool argument at a `bool` parameter is rejected at
     /// lowering so the JIT lane cannot re-tag it into a corrupt value.
     pub(super) fn_param_bool: HashMap<String, Vec<bool>>,
+    /// Which parameters of a function are `&mut`.
+    pub(super) fn_param_borrowed: HashMap<String, Vec<Option<BorrowedParam>>>,
+    /// The same for `Owner.method`, without `self`. Empty when two owners of
+    /// one name disagree.
+    pub(super) method_param_borrowed: HashMap<String, Vec<Option<BorrowedParam>>>,
     /// Per-parameter declared simple type name (`Kind` or `Kind?` -> "Kind"),
     /// parallel to `fn_param_names`. Lets the enum-slot admission check
     /// (`reject_callable_for_enum_slot`) see a callee whose HIR value type is
@@ -361,6 +389,8 @@ pub struct Lowerer {
     /// their call results become ANY and field access on them fails. Resolved
     /// into `method_return_types` in Pass 0.5c (additive: upgrade-only).
     pub(super) global_fn_return_types: Option<std::sync::Arc<HashMap<String, Type>>>,
+    /// Native project: the `&mut` parameters of all its modules.
+    pub(super) project_borrowed_params: Option<std::sync::Arc<BorrowedParams>>,
     pub(super) global_method_param_defaults: Option<std::sync::Arc<std::collections::HashMap<String, Vec<Option<simple_parser::ast::Expr>>>>>,
     /// Module-qualified source call (`variables.env_get`) to its exact native
     /// owner. Native-project builds populate this before expression lowering
@@ -458,11 +488,6 @@ pub struct Lowerer {
     /// When true, unknown types resolve to ANY instead of erroring.
     /// This allows compilation to proceed even when imports can't be fully resolved.
     pub(super) lenient_types: bool,
-    /// Reject mutating array methods (`.push()` / `.append()`) on `val` local
-    /// array bindings (TODO #1002). Enabled on all HIR/JIT/single-file compile
-    /// lanes; disabled only in `native_project` multi-file bootstrap where
-    /// legacy `src/compiler` files still mutate `val arr = []` bindings.
-    pub(super) enforce_val_array_immutability: bool,
     /// Names that `lenient_types` lowered to `HirExprKind::Global` because they
     /// resolved to nothing. Each becomes a `GlobalLoad` and, if no other module
     /// defines it, an undeclared symbol that only fails at LINK time with no
@@ -765,6 +790,8 @@ impl Lowerer {
             fn_param_names: HashMap::new(),
             imported_fn_param_names: HashMap::new(),
             fn_param_bool: HashMap::new(),
+            fn_param_borrowed: HashMap::new(),
+            method_param_borrowed: HashMap::new(),
             fn_param_type_names: HashMap::new(),
             fn_param_optional_slots: HashMap::new(),
             fn_param_trait_slots: HashMap::new(),
@@ -776,11 +803,11 @@ impl Lowerer {
             method_param_array_elems: HashMap::new(),
             static_method_names: HashSet::new(),
             global_fn_return_types: None,
+            project_borrowed_params: None,
             global_method_param_defaults: None,
             qualified_import_functions: None,
             inherited_default_symbols: None,
             lenient_types: false,
-            enforce_val_array_immutability: true,
             lenient_globals: LenientGlobalCollector::new(),
             extern_fn_names: HashSet::new(),
             imported_function_names: HashSet::new(),
@@ -919,6 +946,8 @@ impl Lowerer {
             fn_param_names: HashMap::new(),
             imported_fn_param_names: HashMap::new(),
             fn_param_bool: HashMap::new(),
+            fn_param_borrowed: HashMap::new(),
+            method_param_borrowed: HashMap::new(),
             fn_param_type_names: HashMap::new(),
             fn_param_optional_slots: HashMap::new(),
             fn_param_trait_slots: HashMap::new(),
@@ -930,11 +959,11 @@ impl Lowerer {
             method_param_array_elems: HashMap::new(),
             static_method_names: HashSet::new(),
             global_fn_return_types: None,
+            project_borrowed_params: None,
             global_method_param_defaults: None,
             qualified_import_functions: None,
             inherited_default_symbols: None,
             lenient_types: false,
-            enforce_val_array_immutability: true,
             lenient_globals: LenientGlobalCollector::new(),
             extern_fn_names: HashSet::new(),
             imported_function_names: HashSet::new(),
@@ -1096,6 +1125,8 @@ impl Lowerer {
             fn_param_names: HashMap::new(),
             imported_fn_param_names: HashMap::new(),
             fn_param_bool: HashMap::new(),
+            fn_param_borrowed: HashMap::new(),
+            method_param_borrowed: HashMap::new(),
             fn_param_type_names: HashMap::new(),
             fn_param_optional_slots: HashMap::new(),
             fn_param_trait_slots: HashMap::new(),
@@ -1107,11 +1138,11 @@ impl Lowerer {
             method_param_array_elems: HashMap::new(),
             static_method_names: HashSet::new(),
             global_fn_return_types: None,
+            project_borrowed_params: None,
             global_method_param_defaults: None,
             qualified_import_functions: None,
             inherited_default_symbols: None,
             lenient_types: false,
-            enforce_val_array_immutability: true,
             lenient_globals: LenientGlobalCollector::new(),
             extern_fn_names: HashSet::new(),
             imported_function_names: HashSet::new(),
@@ -1172,10 +1203,6 @@ impl Lowerer {
     /// This allows compilation to proceed even when imports can't be fully resolved.
     pub fn set_lenient_types(&mut self, lenient: bool) {
         self.lenient_types = lenient;
-    }
-
-    pub fn set_enforce_val_array_immutability(&mut self, enforce: bool) {
-        self.enforce_val_array_immutability = enforce;
     }
 
     /// Make an untyped value at a typed use an error instead of a warning
@@ -1243,6 +1270,10 @@ impl Lowerer {
 
     pub fn set_global_fn_return_types(&mut self, defs: std::sync::Arc<HashMap<String, Type>>) {
         self.global_fn_return_types = Some(defs);
+    }
+
+    pub(crate) fn set_project_borrowed_params(&mut self, params: std::sync::Arc<BorrowedParams>) {
+        self.project_borrowed_params = Some(params);
     }
 
     pub(crate) fn set_qualified_import_functions(&mut self, functions: QualifiedImportFunctions) {

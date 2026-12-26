@@ -5,25 +5,28 @@
 
 # close_connection and cancel_async_handler live in worker.spl.
 use std.nogc_async_mut.http_server.worker
+use std.nogc_async_mut.http_server.worker_websocket
 use std.common.types.{Timestamp}
+use std.nogc_async_mut.io.time_ops.{current_time_ms}
 use std.nogc_async_mut.io.tcp_backend.{
-    tcp_backend_close,
     tcp_backend_peer_addr,
     tcp_backend_set_nodelay,
     tcp_backend_set_nonblocking
 }
 
 use std.http_server.types.{
-    ConnectionAction, default_response_data
+    ConnectionAction, HttpRequestData, HttpResponseData, PhaseResult, default_response_data
 }
-use std.http_server.response.{build_not_found, response_for_method, with_default_security_headers}
-use std.http_server.h2_connection.{H2Connection}
+use std.http_server.compression.{compress_response}
+use std.http_server.error.{HttpServerError}
+use std.http_server.response.{build_error, build_not_found, build_phase_response, response_for_method, with_default_security_headers}
+use std.http_server.h2_connection.{H2Connection, H1_COUNTED_FROM_BYTES, H2_MAX_ANSWER_BYTES}
+use std.http_server.send_queue.{SendQueue}
 use std.http.h2.h2_preface.{h2_validate_preface, H2_CONNECTION_PREFACE_LEN}
 use std.http_server.worker_wire.{
     TlsSessionState,
     is_dynamic_handler,
     worker_static_file_route,
-    worker_static_file_fallback_response,
     worker_sendfile_open_path_for_pending,
     tls_decrypt_record,
     tls_encrypt_record
@@ -38,6 +41,13 @@ use std.http_server.worker_owner.{
     Worker, WorkerResourceSnapshot, OP_RECV, OP_SEND, OP_SENDFILE, OP_OPEN_SENDFILE,
     OP_CLOSE_SENDFILE
 }
+use std.tls.types.{
+    ALERT_DESC_BAD_RECORD_MAC,
+    ALERT_LEVEL_FATAL
+}
+
+# Answers of one HTTP/2 connection before the others have their turn.
+val H2_ANSWERS_PER_TURN: i64 = 8
 
 impl Worker:
     pub(package) me handle_completion(op_id: i64, result: i64, completion_index: i64, now: i64):
@@ -64,23 +74,19 @@ impl Worker:
                 if open_file.?:
                     self.driver.submit_close(open_file)
                     self.sendfile_open_files.remove(fd)
-            if is_h2:
-                self.close_h2_connection(fd)
-            else:
-                self.close_connection(fd)
+            self.close_wire_connection(fd)
             return
 
         if typ == OP_RECV:
             if result == 0:
-                if is_h2:
-                    self.close_h2_connection(fd)
-                else:
-                    self.close_connection(fd)
+                self.close_wire_connection(fd)
             else:
                 # Never poll_data: it is "" when one byte is not UTF-8.
                 self.handle_recv(fd, self.driver.poll_recv_bytes(completion_index), now)
 
         elif typ == OP_SEND:
+            if not self._finish_send(fd, result, now):
+                return
             # Check if there's a pending sendfile for this fd
             val file_path = worker_sendfile_open_path_for_pending(self.sendfile_pending, fd)
             if file_path.len() > 0:
@@ -90,8 +96,7 @@ impl Worker:
             else:
                 if not is_h2 and self.h1_evidence_reported_at.value == 0:
                     self.h1_evidence_reported_at = Timestamp(value: if now > 0: now else: 1)
-                    if val status = self.status:
-                        status.send(if self.tls_sessions.contains_key(fd): "protocol:https-h1" else: "protocol:http-h1")
+                    self.report(if self.tls_sessions.contains_key(fd): "protocol:https-h1" else: "protocol:http-h1")
                 self.handle_send_complete(fd, now)
 
         elif typ == OP_OPEN_SENDFILE:
@@ -99,21 +104,22 @@ impl Worker:
             # .get() returns a corrupt payload under native codegen.
             if not self.sendfile_pending.contains_key(fd):
                 self.driver.submit_close(result)
-                if is_h2:
-                    self.close_h2_connection(fd)
-                else:
-                    self.close_connection(fd)
+                self.close_wire_connection(fd)
                 return
             val pending = self.sendfile_pending[fd]
             val offset = pending.1
             val length = pending.2
-            self.sendfile_pending.remove(fd)
             self.sendfile_open_files[fd] = result
             val sf_op = self.driver.submit_sendfile(fd, result, offset, length)
             self.op_to_fd[sf_op] = fd
             self.op_type[sf_op] = OP_SENDFILE
 
         elif typ == OP_SENDFILE:
+            # A part of the body cannot be followed by the next response.
+            if self.sendfile_pending.contains_key(fd) and self.sendfile_pending[fd].2 != result:
+                self.close_connection(fd)
+                return
+            self.sendfile_pending.remove(fd)
             val open_file = self.sendfile_open_files.get(fd)
             if open_file.?:
                 self.sendfile_open_files.remove(fd)
@@ -126,8 +132,7 @@ impl Worker:
         elif typ == OP_CLOSE_SENDFILE:
             if not is_h2 and self.h1_evidence_reported_at.value == 0:
                 self.h1_evidence_reported_at = Timestamp(value: if now > 0: now else: 1)
-                if val status = self.status:
-                    status.send("protocol:http-h1")
+                self.report("protocol:http-h1")
             self.handle_send_complete(fd, now)
 
     pub(package) me handle_recv(fd: i64, raw_bytes: [u8], now: i64):
@@ -138,6 +143,9 @@ impl Worker:
         and the plaintext is fed to the connection parser. Partial records are
         held in the accumulator until the next recv completes them.
         """
+        if self.ws_connections.contains_key(fd) and not self.tls_sessions.contains_key(fd):
+            self.receive_websocket(fd, raw_bytes, now)
+            return
         # H2 connections are routed separately — feed raw bytes to avoid UTF-8 corruption
         # NOTE: contains_key presence test, not .get() — Dict<K, class> .get()
         # returns a corrupt payload under native codegen.
@@ -155,26 +163,11 @@ impl Worker:
         if h2c_ok:
             self.connections.remove(fd)
             val peer = tcp_backend_peer_addr(fd) ?? "unknown"
+            # The first bytes may carry requests as well: handle them like all others.
             var h2conn = H2Connection.new(fd, peer, now)
-            # Send server SETTINGS (empty = use defaults)
-            var server_settings: [u8] = [0, 0, 0, 4, 0, 0, 0, 0, 0]
-            val ss_op = self.driver.submit_send_bytes(fd, server_settings)
-            self.op_to_fd[ss_op] = fd
-            self.op_type[ss_op] = OP_SEND
-            h2conn.settings_sent = true
-            # Process initial bytes (preface + client SETTINGS)
-            h2conn.h2_on_data_received(raw_bytes, now)
-            h2conn.consume_frames()
-            # Flush pending writes (SETTINGS ACK from consume_frames)
-            val out = h2conn.take_pending_writes()
-            if out.len() > 0:
-                val out_op = self.driver.submit_send_bytes(fd, out)
-                self.op_to_fd[out_op] = fd
-                self.op_type[out_op] = OP_SEND
+            h2conn.limit_bodies(self.config)
             self.h2_connections[fd] = h2conn
-            val recv_op = self.driver.submit_recv_raw(fd, 8192)
-            self.op_to_fd[recv_op] = fd
-            self.op_type[recv_op] = OP_RECV
+            self.handle_h2_recv(fd, raw_bytes, now)
             return
 
         # TLS application data decryption path. Complete records are consumed
@@ -200,6 +193,8 @@ impl Worker:
             var ingest = stream.ingest(raw_bytes)
             if (ingest.is_malformed() or ingest.is_overflow() or
                 ingest.is_sequence_exhausted() or ingest.is_proposal_pending()):
+                val alert_desc: u8 = if ingest.is_overflow(): 22u8 else: ALERT_DESC_BAD_RECORD_MAC.to_u8()
+                self.send_tls_alert_and_drop_session(fd, ALERT_LEVEL_FATAL.to_u8(), alert_desc)
                 self.close_wire_connection(fd)
                 return
             var plaintext_all: [u8] = []
@@ -224,6 +219,7 @@ impl Worker:
             if malformed:
                 if ingest.requires_commit():
                     stream.reject_authentication(ingest.proposal_token())
+                self.send_tls_alert_and_drop_session(fd, ALERT_LEVEL_FATAL.to_u8(), ALERT_DESC_BAD_RECORD_MAC.to_u8())
                 self.close_wire_connection(fd)
                 return
 
@@ -254,6 +250,9 @@ impl Worker:
                 return
             if self.h2_connections.contains_key(fd):
                 self.handle_h2_recv(fd, plaintext_all, now)
+                return
+            if self.ws_connections.contains_key(fd):
+                self.receive_websocket(fd, plaintext_all, now)
                 return
             # Feed decrypted plaintext into the connection parser
             # NOTE: contains_key + index read, not .get() — Dict<K, class> .get()
@@ -320,8 +319,17 @@ impl Worker:
 
     pub(package) me handle_send_complete(fd: i64, now: i64):
         """Handle write completion on a connection."""
+        if self.ws_connections.contains_key(fd):
+            self.websocket_sent(fd, now)
+            return
         # NOTE: contains_key + index read, not .get() — Dict<K, class> .get()
         # returns a corrupt payload under native codegen.
+        if self.h2_connections.contains_key(fd):
+            var conn = self.h2_connections[fd]
+            self.h2_connections.remove(fd)
+            conn.on_sent(now)
+            self._answer_h2(fd, conn, now)
+            return
         if not self.connections.contains_key(fd):
             return
 
@@ -354,39 +362,111 @@ impl Worker:
             ConnectionAction.Error(status, msg):
                 self.send_error(fd, status, msg, now)
 
-    pub(package) me submit_tls_send_bytes(fd: i64, bytes: [u8]) -> bool:
-        """Encrypt and submit bounded TLS records, committing seq per success."""
-        self._submit_tls_records(fd, bytes, TLS_MAX_FRAGMENT_LENGTH_V1)
+    me _send_bytes(fd: i64, bytes: [u8], close_after: bool, now: i64):
+        """Send `bytes` after all that waits on this connection.
 
-    me _submit_tls_records(fd: i64, bytes: [u8], record_limit: i64) -> bool:
-        """`submit_tls_send_bytes` with at most `record_limit` bytes in a record."""
+        Over TLS the queue keeps the sealed records: what a full socket did
+        not take is sent as it is, never sealed again.
+        """
+        var wire = bytes
+        if self.tls_sessions.contains_key(fd):
+            wire = self._seal_records(fd, bytes, TLS_MAX_FRAGMENT_LENGTH_V1)
+            if wire.len() == 0:
+                self.close_wire_connection(fd)
+                return
+        if self.send_queues.contains_key(fd):
+            var waiting = self.send_queues[fd]
+            if waiting.file.left > 0:
+                # A response with a file is alone on its connection.
+                self.close_wire_connection(fd)
+                return
+            self.send_queues.remove(fd)
+            waiting.add(wire)
+            waiting.close_after = waiting.close_after or close_after
+            self.send_queues[fd] = waiting
+            return
+        var queue = SendQueue.of(wire, now)
+        queue.close_after = close_after
+        self.send_queues[fd] = queue
+        self._submit_queued(fd)
+
+    # The only send in flight on this connection: a second one could go out
+    # between two parts of the first.
+    me _submit_queued(fd: i64):
+        val queue = self.send_queues[fd]
+        val op = self.driver.submit_send_span(fd, queue.buffers[0], queue.sent, queue.next_length())
+        self.op_to_fd[op] = fd
+        self.op_type[op] = OP_SEND
+
+    me _finish_send(fd: i64, count: i64, now: i64) -> bool:
+        """Goes on after a send that took `count` bytes. True: nothing is left."""
+        if not self.send_queues.contains_key(fd):
+            return false
+        var queue = self.send_queues[fd]
+        self.send_queues.remove(fd)
+        if not queue.took(count, now):
+            self.close_wire_connection(fd)
+            return false
+        if not queue.is_done():
+            self.send_queues[fd] = queue
+            self._submit_queued(fd)
+            return false
+        self._count_h1_answer(fd)
+        if queue.close_after:
+            self.close_wire_connection(fd)
+            return false
+        true
+
+    me _count_h1_answer(fd: i64):
+        """Counts what waits on an HTTP/1.1 connection, or nothing any more. Small
+        answers are left out: max_connections bounds them."""
+        if not self.connections.contains_key(fd):
+            return
+        var held = 0
+        if self.send_queues.contains_key(fd):
+            held = self.send_queues[fd].held_bytes()
+        if held < H1_COUNTED_FROM_BYTES:
+            held = 0
+        if held > 0 or self.h2_held.by_connection.contains_key(fd):
+            self.h2_held.hold(fd, self.connections[fd].peer_addr, held)
+
+    me _h1_takes_too_slowly(fd: i64, now: i64, timeout_ms: i64) -> bool:
+        var peer_addr = ""
+        if self.ws_connections.contains_key(fd):
+            peer_addr = self.ws_connections[fd].peer.peer_addr
+        elif self.connections.contains_key(fd) and self.h2_held.by_connection.contains_key(fd):
+            peer_addr = self.connections[fd].peer_addr
+        else:
+            return false
+        var queue = self.send_queues[fd]
+        val slow = queue.is_slow(now, timeout_ms, self.h2_held.share.is_scarce_and_large(peer_addr))
+        self.send_queues[fd] = queue
+        slow
+
+    me _seal_records(fd: i64, bytes: [u8], record_limit: i64) -> [u8]:
+        """`bytes` in TLS records of at most `record_limit` bytes, in one block.
+
+        The sequence number counts every record. Nothing: they cannot be sealed.
+        """
         if record_limit < 1 or record_limit > TLS_MAX_FRAGMENT_LENGTH_V1:
-            return false
-        if not self.tls_sessions.contains_key(fd):
-            return false
+            return []
         var session = self.tls_sessions[fd]
         var encrypted: [u8] = []
         var offset = 0
         while offset < bytes.len():
             if not tls_application_record_sequence_can_advance_v1(session.server_seq):
-                self.close_wire_connection(fd)
-                return false
+                return []
             val remaining = bytes.len() - offset
             val chunk_len = if remaining > record_limit: record_limit else: remaining
-            val chunk = bytes.slice(offset, offset + chunk_len)
-            val record = tls_encrypt_record(chunk, session)
+            val record = tls_encrypt_record(bytes.slice(offset, offset + chunk_len), session)
             if record.len() == 0:
-                self.close_wire_connection(fd)
-                return false
+                return []
             for b in record:
                 encrypted.push(b)
             session.server_seq = session.server_seq + 1
             offset = offset + chunk_len
         self.tls_sessions[fd] = session
-        val op = self.driver.submit_send_bytes(fd, encrypted)
-        self.op_to_fd[op] = fd
-        self.op_type[op] = OP_SEND
-        true
+        encrypted
 
     # ========================================================================
     # Request Processing
@@ -414,12 +494,15 @@ impl Worker:
             self.driver.submit_close(open_file)
         self.sendfile_pending.remove(fd)
         self.sendfile_open_files.remove(fd)
+        self.send_queues.remove(fd)
         self.tls_sessions.remove(fd)
         self.tls_rx_streams.remove(fd)
 
     pub(package) me close_wire_connection(fd: i64):
         """Close the active protocol owner without leaking TLS/H2 state."""
-        if self.h2_connections.contains_key(fd):
+        if self.ws_connections.contains_key(fd):
+            self.close_websocket(fd)
+        elif self.h2_connections.contains_key(fd):
             self.close_h2_connection(fd)
         else:
             self.close_connection(fd)
@@ -461,7 +544,7 @@ impl Worker:
         SETTINGS, and starts reading.
         """
         if self.active_count >= self.config.max_connections:
-            tcp_backend_close(fd)
+            self.close_client(fd)
             return
 
         tcp_backend_set_nonblocking(fd, true)
@@ -469,6 +552,7 @@ impl Worker:
 
         val peer = tcp_backend_peer_addr(fd) ?? "unknown"
         var h2conn = H2Connection.new(fd, peer, now)
+        h2conn.limit_bodies(self.config)
 
         # Publish ownership before sending so encryption failure can reclaim
         # the H2 transport through the same close path.
@@ -476,15 +560,21 @@ impl Worker:
         self.h2_connections[fd] = h2conn
         self.active_count = self.active_count + 1
         if initial_bytes.len() > 0:
-            if self.tls_sessions.contains_key(fd):
-                if not self.submit_tls_send_bytes(fd, initial_bytes):
-                    return
-            else:
-                val send_op = self.driver.submit_send_bytes(fd, initial_bytes)
-                self.op_to_fd[send_op] = fd
-                self.op_type[send_op] = OP_SEND
+            self._send_bytes(fd, initial_bytes, false, now)
+        else:
+            self._receive_h2(fd)
 
-        # Start reading client preface + frames
+    # Reading goes on when all of it is sent (handle_send_complete): a client
+    # that only asks cannot pile up answers.
+    me _receive_h2(fd: i64):
+        """Read client preface + frames, unless a read is already under way: the
+        answer of an async handler is sent while the worker reads."""
+        var conn = self.h2_connections[fd]
+        if conn.reading:
+            return
+        self.h2_connections.remove(fd)
+        conn.reading = true
+        self.h2_connections[fd] = conn
         val recv_op = self.driver.submit_recv_raw(fd, 8192)
         self.op_to_fd[recv_op] = fd
         self.op_type[recv_op] = OP_RECV
@@ -502,64 +592,125 @@ impl Worker:
         # every receive and turn linear frame assembly quadratic.
         var conn = self.h2_connections[fd]
         self.h2_connections.remove(fd)
+        conn.reading = false
         conn.h2_on_data_received(data, now)
-        val keep_going = conn.consume_frames()
+        conn.consume_frames()
+        self._answer_h2(fd, conn, now)
 
-        # Process fully decoded H2 requests through the pipeline
-        val decoded = conn.take_decoded_requests()
-        for pair in decoded:
-            val stream_id = pair.0
-            val request = pair.1
-            var resp = build_not_found()
-            val route_result = self.router.route(request)
-            match route_result:
-                Ok((location, params)):
-                    resp = self.inline_static_handler(location, request)
-                Err(e):
-                    resp = build_not_found()
-            if resp.body_file.len() > 0:
-                resp = worker_static_file_fallback_response(resp)
-            conn.queue_h2_response(stream_id, with_default_security_headers(response_for_method(resp, request.method), self.config.tls_enabled))
+    me _answer_h2(fd: i64, owned: H2Connection, now: i64):
+        """Answer the next decoded requests of an unpublished H2 connection, send
+        what is ready, and publish it again. What is left follows when all of
+        that is sent (handle_send_complete), so other connections have their turn.
+        A connection that ends still gets the answers that its window takes."""
+        var conn = owned
+        if self.send_queues.contains_key(fd):
+            self.h2_connections[fd] = conn
+            return
+        var answered = 0
+        while answered < H2_ANSWERS_PER_TURN and conn.takes_request(self.h2_held.connection_limit()):
+            for pair in conn.take_decoded_requests(1):
+                val request = pair.1
+                if val resp = self._h2_answer_for(fd, pair.0, request, conn.held_answer_bytes()):
+                    conn.queue_h2_response(pair.0, with_default_security_headers(response_for_method(resp, request.method), self.config.tls_enabled))
+                    self.h2_held.hold(fd, conn.peer_addr, conn.held_answer_bytes())
+                    answered = answered + 1
+                self.pipeline.run_log_phase(request, self.config)
+        conn.send_answers()
 
         # Drain any pending outbound frames (SETTINGS ACK, PING echo, responses)
         val out_bytes = conn.take_pending_writes()
+        self.h2_held.hold(fd, conn.peer_addr, conn.held_answer_bytes())
         self.h2_connections[fd] = conn
 
         if out_bytes.len() > 0:
-            if self.tls_sessions.contains_key(fd):
-                if not self.submit_tls_send_bytes(fd, out_bytes):
-                    return
-            else:
-                val send_op = self.driver.submit_send_bytes(fd, out_bytes)
-                self.op_to_fd[send_op] = fd
-                self.op_type[send_op] = OP_SEND
-
-        if keep_going and not conn.is_goaway_sent():
-            # Continue reading
-            val recv_op = self.driver.submit_recv_raw(fd, 8192)
-            self.op_to_fd[recv_op] = fd
-            self.op_type[recv_op] = OP_RECV
-        else:
+            self._send_bytes(fd, out_bytes, false, now)
+        elif conn.is_finished():
             self.close_h2_connection(fd)
+        else:
+            self._receive_h2(fd)
+
+    me _h2_answer_for(fd: i64, stream_id: i64, request: HttpRequestData, held: i64) -> HttpResponseData?:
+        """The answer of the phases or of the handler. None: an async handler
+        has taken the request and answers later."""
+        # Without room for one byte the handler is not started.
+        if not self.h2_held.share.admits(request.peer_addr, 1):
+            return Some(self._refuse_answer())
+        match self.pipeline.run_all_phases(request, self.config):
+            PhaseResult.Respond(status, reason, headers, body):
+                return Some(compress_response(request, build_phase_response(status, reason, headers, body)))
+            PhaseResult.Error(status, msg):
+                return Some(compress_response(request, build_error(status, msg)))
+            _:
+                pass_dn
+        match self.router.route(request):
+            Ok((location, params)):
+                if is_dynamic_handler(location.handler_type) and self.handler_registry.has_async(location.handler_type):
+                    if self.submit_h2_async_location(fd, stream_id, location, request):
+                        return None
+                    return Some(build_error(503, "Async handler service unavailable"))
+                val resp = if is_dynamic_handler(location.handler_type):
+                    self.execute_handler_with_remote_security_context(location, request)
+                else:
+                    self.inline_static_handler(location, request)
+                Some(compress_response(request, self._bounded_answer(held, request.peer_addr, resp)))
+            Err(e):
+                match e:
+                    HttpServerError.ParseError(msg):
+                        Some(build_error(400, msg))
+                    _:
+                        Some(build_not_found())
+
+    me _bounded_answer(held: i64, peer_addr: text, response: HttpResponseData) -> HttpResponseData:
+        """The answer of a handler, or an error in place of one that is too large
+        by itself or with what the connection and its client hold. The size
+        counts before compression."""
+        var size = response.body.byte_len()
+        if response.body == "":
+            size = response.body_bytes.len()
+        if size > H2_MAX_ANSWER_BYTES:
+            self.h2_held.note_too_large(size, current_time_ms())
+            return build_error(500, "The answer is too large")
+        if held + size > H2_MAX_ANSWER_BYTES or not self.h2_held.share.admits(peer_addr, size):
+            return self._refuse_answer()
+        response
+
+    me _refuse_answer() -> HttpResponseData:
+        """Too many answers wait for clients that do not take them."""
+        self.h2_held.refused = self.h2_held.refused + 1
+        build_error(503, "Too many answers wait")
+
+    @allow(primitive_api)  # reason: package-internal Worker H2 socket fd, stream_id, and epoch-ms matching handle_h2_recv
+    pub(package) me deliver_h2_async_response(fd: i64, stream_id: i64,
+                                              request: HttpRequestData,
+                                              response: HttpResponseData,
+                                              now: i64):
+        """Queue and flush a completed async handler response on its HTTP/2 stream."""
+        if not self.h2_connections.contains_key(fd):
+            return
+        var conn = self.h2_connections[fd]
+        val resp = compress_response(request, self._bounded_answer(conn.held_answer_bytes(), request.peer_addr, response))
+        self.h2_connections.remove(fd)
+        conn.last_activity = now
+        conn.queue_h2_response(stream_id, with_default_security_headers(response_for_method(resp, request.method), self.config.tls_enabled))
+        self.h2_held.hold(fd, conn.peer_addr, conn.held_answer_bytes())
+        self._answer_h2(fd, conn, now)
 
     pub(package) me close_h2_connection(fd: i64):
         """Close an H2 connection and clean up tracking state."""
         if not self.h2_connections.contains_key(fd):
             return
-        self.cancel_async_handler(fd)
-        self.driver.cancel_fd(fd)
-        self.release_fd_operations(fd)
-        tcp_backend_close(fd)
+        self.cancel_h2_async_handlers(fd)
+        self.close_socket(fd)
+        self.h2_held.hold(fd, self.h2_connections[fd].peer_addr, 0)
         self.h2_connections.remove(fd)
-        if self.active_count > 0:
-            self.active_count = self.active_count - 1
 
     pub fn resource_snapshot() -> WorkerResourceSnapshot:
         """Return bounded read-only ownership counts after cancellation/close."""
         WorkerResourceSnapshot(
             active_count: self.active_count,
-            active_connections: self.connections.len() + self.h2_connections.len(),
+            active_connections: self.connections.len() + self.h2_connections.len() + self.ws_connections.len(),
             h2_connections: self.h2_connections.len(),
+            ws_connections: self.ws_connections.len(),
             pending_operations: self.op_to_fd.len(),
             pending_sendfiles: self.sendfile_pending.len(),
             open_sendfiles: self.sendfile_open_files.len(),

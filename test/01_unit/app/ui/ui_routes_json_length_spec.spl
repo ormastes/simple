@@ -1,0 +1,80 @@
+# Purpose and audience: ui.web maintainers; the length that /ui/* JSON answers announce.
+# @req REQ-SSPEC-APP
+
+# Content-Length counts bytes. /ui/resume echoes the session_id of the request, so
+# its answer holds wide characters when an authorized client sent some. A length counted in
+# characters is too small, and the client cuts the end off the JSON.
+# Every request here goes over a loopback socket through a server's handle_connection.
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.io.tcp.{TcpStream}
+use app.ui.web.server.{WebServer}
+use app.ui.web.async_server.{AsyncWebServer}
+use app.ui.web.tls_serve_loop.{TlsWebServer, ConnStream}
+use app.ui.web.web_access.{UiWebAccess}
+use ui_web_login_fixture.{LOGIN_UI_FILE, LOGIN_PORT, login_env, request_text, exchange, json_text}
+
+val ORIGIN = "Origin: http://127.0.0.1:18999\r\n"
+
+fn login_token(access: UiWebAccess, serve: fn(TcpStream)) -> text:
+    val grant = access.start_url().split("#login=")[1]
+    val login = exchange(request_text("POST", "/ui/login", ORIGIN, "{\"capability_grant\":\"" + grant + "\"}"), serve)
+    json_text(login, "token")
+
+fn resume(token: text, session_id: text, serve: fn(TcpStream)) -> text:
+    val body = "{\"session_id\": \"" + session_id + "\", \"snapshot_revision\": 7, \"last_sequence\": 9}"
+    exchange(request_text("POST", "/ui/resume", "{ORIGIN}Authorization: Bearer {token}\r\n", body), serve)
+
+fn body_of(answer: text) -> text:
+    val head_end = answer.index_of("\r\n\r\n")
+    if head_end < 0: return ""
+    answer.slice(head_end + 4, answer.byte_len())
+
+fn announced_length(answer: text) -> text:
+    for line in answer.split("\r\n"):
+        if line.starts_with("Content-Length: "):
+            return line.slice(16, line.byte_len())
+    "no Content-Length"
+
+# What the answer echoes for the id is not checked here, only that its length is right.
+fn expect_byte_length(answer: text):
+    val body = body_of(answer)
+    expect(answer).to_start_with("HTTP/1.1 200")
+    expect(body).to_end_with("\"last_sequence\": 9}")
+    expect(announced_length(answer)).to_equal("{body.byte_len()}")
+
+fn expect_wide_byte_length(answer: text):
+    # Without a wide character in the body, the two counts would agree.
+    expect(body_of(answer).byte_len()).to_be_greater_than(body_of(answer).len())
+    expect_byte_length(answer)
+
+describe "length of a /ui/resume answer":
+    it "is the byte count of an ASCII session id":
+        login_env()
+        val server = AsyncWebServer.new(LOGIN_UI_FILE, LOGIN_PORT).unwrap()
+        val token = login_token(server.access, \far: server.handle_connection(far))
+        expect_byte_length(resume(token, "abc", \far: server.handle_connection(far)))
+
+    it "is the byte count of a session id with wider characters":
+        login_env()
+        val server = AsyncWebServer.new(LOGIN_UI_FILE, LOGIN_PORT).unwrap()
+        val token = login_token(server.access, \far: server.handle_connection(far))
+        for session_id in ["\u{E9}", "\u{D55C}\u{AE00}", "\u{1F600}"]:
+            step("Resume with a session id of {session_id.byte_len()} bytes")
+            expect_wide_byte_length(resume(token, session_id, \far: server.handle_connection(far)))
+
+    it "is the byte count from the handler of the TLS server":
+        # Over plain TCP: the handler and the answer are those of the TLS server.
+        login_env()
+        val access = UiWebAccess.create("http", "127.0.0.1", LOGIN_PORT, "", false).unwrap()
+        val server = TlsWebServer.new(LOGIN_UI_FILE, LOGIN_PORT, "", access).unwrap()
+        val token = login_token(access, \far: server.handle_connection(ConnStream.from_tcp(far)))
+        val answer = resume(token, "\u{D55C}\u{AE00}", \far: server.handle_connection(ConnStream.from_tcp(far)))
+        expect_wide_byte_length(answer)
+
+    it "is the byte count from the plain server, which builds its own answer":
+        login_env()
+        val server = WebServer.new(LOGIN_UI_FILE, LOGIN_PORT, false).unwrap()
+        val token = login_token(server.access, \far: server.handle_connection(far))
+        val answer = resume(token, "\u{D55C}\u{AE00}", \far: server.handle_connection(far))
+        expect_wide_byte_length(answer)

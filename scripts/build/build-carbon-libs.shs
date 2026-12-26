@@ -15,6 +15,7 @@
 #   FAIL — ...  (exit 1)
 #   ERROR — ... (exit 2; 129/130/143 when HUP/INT/TERM ended the run)
 set -u
+exec 3>&1
 export LC_ALL=C
 _script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 . "$_script_dir/../lib/host.shs"
@@ -66,13 +67,18 @@ require_digest_row() {
 
 interrupted_verdict() {
     # Args: 128+signal
-    printf 'ERROR — interrupted by a signal; nothing was verified\n'
+    # Write to fd 3 (original stdout) so a signal while a helper has redirected
+    # stdout to a temp file still prints the verdict to the caller, never the file.
+    printf 'ERROR — interrupted by a signal; nothing was verified\n' >&3
     exit "$1"
 }
 
 sha256_of_stdin() {
     _sh_d=$(mktempdir) || return 1
-    cat > "$_sh_d/in"
+    if ! cat > "$_sh_d/in"; then
+        rm -rf "$_sh_d"
+        return 1
+    fi
     _sh_hex=$(host_sha256_file "$_sh_d/in")
     _sh_rc=$?
     rm -rf "$_sh_d"
@@ -409,25 +415,29 @@ _hash_file_list_layers() {
     _h_base="$1"
     _h_list="$2"
     _h_tmp="$3"
-    _fcnt=$(awk 'END {print NR+0}' "$_h_list")
-    : > "$_h_tmp/exports.raw"
+    _fcnt=$(awk 'END {print NR+0}' "$_h_list") || return 1
+    : > "$_h_tmp/exports.raw" || return 1
     if [ "$_fcnt" -eq 0 ]; then
-        _ssha=$(printf 'simple/prebuilt-pack-src/v1' | sha256_of_stdin)
-        _isha=$(printf 'simple/prebuilt-pack-iface/v1' | sha256_of_stdin)
-        _spsha=$(printf 'simple/prebuilt-pack-spec/v1' | sha256_of_stdin)
+        _ssha=$(printf 'simple/prebuilt-pack-src/v1' | sha256_of_stdin) || return 1
+        _isha=$(printf 'simple/prebuilt-pack-iface/v1' | sha256_of_stdin) || return 1
+        _spsha=$(printf 'simple/prebuilt-pack-spec/v1' | sha256_of_stdin) || return 1
         printf '0\t%s\t%s\t%s\n' "$_ssha" "$_isha" "$_spsha"
         return 0
     fi
 
-    [ -n "$_EMPTY_IFACE_SHA" ] || _EMPTY_IFACE_SHA=$(printf 'simple/prebuilt-iface/v1' | sha256_of_stdin)
-    [ -n "$_EMPTY_SPEC_SHA" ] || _EMPTY_SPEC_SHA=$(printf 'simple/prebuilt-spec-facts/v1' | sha256_of_stdin)
+    if [ -z "$_EMPTY_IFACE_SHA" ]; then
+        _EMPTY_IFACE_SHA=$(printf 'simple/prebuilt-iface/v1' | sha256_of_stdin) || return 1
+    fi
+    if [ -z "$_EMPTY_SPEC_SHA" ]; then
+        _EMPTY_SPEC_SHA=$(printf 'simple/prebuilt-spec-facts/v1' | sha256_of_stdin) || return 1
+    fi
 
     rm -rf "$_h_tmp/lfiles"
-    mkdir -p "$_h_tmp/lfiles"
-    : > "$_h_tmp/src_shas.tsv"
-    : > "$_h_tmp/layer_meta.tsv"
-    : > "$_h_tmp/layer_list.txt"
-    : > "$_h_tmp/layer_shas.tsv"
+    mkdir -p "$_h_tmp/lfiles" || return 1
+    : > "$_h_tmp/src_shas.tsv" || return 1
+    : > "$_h_tmp/layer_meta.tsv" || return 1
+    : > "$_h_tmp/layer_list.txt" || return 1
+    : > "$_h_tmp/layer_shas.tsv" || return 1
 
     batch_sha256_rel "$_h_base" "$_h_list" > "$_h_tmp/src_shas.tsv" || return 1
 
@@ -509,6 +519,7 @@ _hash_file_list_layers() {
                 in_ord_fn = 0; ord_indent = -1
                 in_spec_blk = 0; spec_indent = -1
                 in_layout_blk = 0; layout_indent = -1
+                in_sig_cont = 0; sig_indent = -1; sig_is_gi = 0; sig_keep_iface = 0; sig_keep_spec = 0
                 pending_spec = 0; pending_effect = 0
                 iface_cnt = 0; spec_cnt = 0
                 iface_buf = "simple/prebuilt-iface/v1"
@@ -521,6 +532,19 @@ _hash_file_list_layers() {
                     if (t == "") continue
                     ind = lindent(clean)
 
+                    if (in_sig_cont) {
+                        if (ind > sig_indent || t ~ /^\)/) {
+                            if (sig_keep_iface) add_iface("fn-sig-cont:" t)
+                            if (sig_keep_spec) add_spec("spec-fn-sig-cont:" t)
+                            if (t ~ /:$/) {
+                                in_sig_cont = 0
+                                if (sig_is_gi) { in_spec_blk = 1; spec_indent = sig_indent }
+                                else { in_ord_fn = 1; ord_indent = sig_indent }
+                            }
+                            continue
+                        }
+                        in_sig_cont = 0
+                    }
                     if (in_spec_blk) {
                         if (ind > spec_indent) {
                             add_spec("spec-body:" t)
@@ -543,8 +567,11 @@ _hash_file_list_layers() {
                                 if (is_gi) {
                                     add_spec("spec-member-fn:" t)
                                     if (t ~ /:$/) { in_spec_blk = 1; spec_indent = ind }
+                                    else { in_sig_cont = 1; sig_indent = ind; sig_is_gi = 1; sig_keep_iface = 1; sig_keep_spec = 1 }
                                 } else if (t ~ /:$/) {
                                     in_ord_fn = 1; ord_indent = ind
+                                } else {
+                                    in_sig_cont = 1; sig_indent = ind; sig_is_gi = 0; sig_keep_iface = 1; sig_keep_spec = 0
                                 }
                             } else {
                                 add_iface("layout:" t)
@@ -584,6 +611,9 @@ _hash_file_list_layers() {
                         if (t ~ /:$/) {
                             if (is_spec) { in_spec_blk = 1; spec_indent = ind }
                             else { in_ord_fn = 1; ord_indent = ind }
+                        } else {
+                            in_sig_cont = 1; sig_indent = ind; sig_is_gi = is_spec
+                            sig_keep_iface = keep_iface; sig_keep_spec = (is_spec || pending_effect)
                         }
                         pending_spec = 0; pending_effect = 0
                         continue
@@ -680,9 +710,9 @@ _hash_file_list_layers() {
         }
     ' || return 1
 
-    _ssha=$(sha256_of_file "$_h_tmp/pack_raw_serial") || _ssha=""
-    _isha=$(sha256_of_file "$_h_tmp/pack_iface_serial") || _isha=""
-    _spsha=$(sha256_of_file "$_h_tmp/pack_spec_serial") || _spsha=""
+    _ssha=$(sha256_of_file "$_h_tmp/pack_raw_serial") || return 1
+    _isha=$(sha256_of_file "$_h_tmp/pack_iface_serial") || return 1
+    _spsha=$(sha256_of_file "$_h_tmp/pack_spec_serial") || return 1
     printf '%s\t%s\t%s\t%s\n' "$_fcnt" "$_ssha" "$_isha" "$_spsha"
 }
 
@@ -692,7 +722,10 @@ compute_pack_digests_fs() {
     _base_dir="$2"
     _tmp="$3"
     _pack_opt="${4:-}"
-    if [ -n "$_pack_opt" ] && [ -f "$_base_dir/$CONFIG_REL" ]; then
+    # With a base ref both sides are hashed here in the shell: the base side has
+    # no Simple program to ask, and two ways that differ would call every
+    # unchanged pack changed.
+    if [ -z "$BASE_REF" ] && [ -n "$_pack_opt" ] && [ -f "$_base_dir/$CONFIG_REL" ]; then
         probe_sidecar_runner
         if [ "$_SIDECAR_MODE" != "none" ]; then
             _sc_out=$(run_sidecar_main --pack "$_pack_opt" --packs-config "$_base_dir/$CONFIG_REL" --root "$_base_dir" --digests-only --exports-out "$_tmp/exports.raw" 2>/dev/null)
@@ -702,19 +735,25 @@ compute_pack_digests_fs() {
             fi
         fi
     fi
-    : > "$_tmp/files"
+    : > "$_tmp/files" || return 1
+    _roots_exist=0
     _saved_ifs=$IFS
     IFS='+'
     for _r in $_roots; do
         [ -n "$_r" ] || continue
         if [ -d "$_base_dir/$_r" ]; then
-            (cd "$_base_dir" && find "$_r" -type f -name '*.spl' 2>/dev/null) >> "$_tmp/files"
+            _roots_exist=1
+            (cd "$_base_dir" && find "$_r" -type f -name '*.spl' 2>/dev/null) >> "$_tmp/files" || { IFS=$_saved_ifs; return 1; }
         elif [ -f "$_base_dir/$_r" ]; then
-            printf '%s\n' "$_r" >> "$_tmp/files"
+            _roots_exist=1
+            printf '%s\n' "$_r" >> "$_tmp/files" || { IFS=$_saved_ifs; return 1; }
         fi
     done
     IFS=$_saved_ifs
-    sort -u "$_tmp/files" > "$_tmp/files.sorted"
+    sort -u "$_tmp/files" > "$_tmp/files.sorted" || return 1
+    if [ "$_roots_exist" -eq 1 ] && [ ! -s "$_tmp/files.sorted" ]; then
+        return 1
+    fi
     _hash_file_list_layers "$_base_dir" "$_tmp/files.sorted" "$_tmp"
 }
 
@@ -724,41 +763,52 @@ compute_pack_digests_git() {
     _ref="$2"
     _roots="$3"
     _tmp="$4"
-    : > "$_tmp/gfiles"
+    : > "$_tmp/gfiles" || return 1
+    : > "$_tmp/gfiles.raw" || return 1
+    _groots_exist=0
     _saved_ifs=$IFS
     IFS='+'
     set --
     for _r in $_roots; do
         [ -n "$_r" ] || continue
         if git -C "$_repo" cat-file -e "$_ref:$_r" 2>/dev/null; then
+            _groots_exist=1
             set -- "$@" "$_r"
-            git -C "$_repo" ls-tree -r --name-only "$_ref" -- "$_r" 2>/dev/null | grep '\.spl$' >> "$_tmp/gfiles" || true
+            git -C "$_repo" ls-tree -r --name-only "$_ref" -- "$_r" > "$_tmp/gfiles.raw" 2>/dev/null || { IFS=$_saved_ifs; return 1; }
+            awk '/\.spl$/' "$_tmp/gfiles.raw" >> "$_tmp/gfiles" || { IFS=$_saved_ifs; return 1; }
         fi
     done
     IFS=$_saved_ifs
-    sort -u "$_tmp/gfiles" > "$_tmp/gfiles.sorted"
+    sort -u "$_tmp/gfiles" > "$_tmp/gfiles.sorted" || return 1
+    if [ "$_groots_exist" -eq 1 ] && [ ! -s "$_tmp/gfiles.sorted" ]; then
+        return 1
+    fi
     rm -rf "$_tmp/gtree"
-    mkdir -p "$_tmp/gtree"
+    mkdir -p "$_tmp/gtree" || return 1
     if [ "$#" -gt 0 ] && [ -s "$_tmp/gfiles.sorted" ] && command -v tar >/dev/null 2>&1; then
         git -C "$_repo" -c core.autocrlf=false archive --format=tar "$_ref" -- "$@" 2>/dev/null | (cd "$_tmp/gtree" && tar -xf - 2>/dev/null) || true
     fi
-    : > "$_tmp/gfiles.present"
+    : > "$_tmp/gfiles.present" || return 1
     while IFS= read -r _rel; do
         [ -n "$_rel" ] || continue
         if [ -f "$_tmp/gtree/$_rel" ] && [ ! -L "$_tmp/gtree/$_rel" ]; then
-            printf '%s\n' "$_rel" >> "$_tmp/gfiles.present"
+            printf '%s\n' "$_rel" >> "$_tmp/gfiles.present" || return 1
         else
             rm -f "$_tmp/gtree/$_rel"
             _gdir="${_tmp}/gtree/${_rel%/*}"
             [ "$_gdir" = "${_tmp}/gtree/${_rel}" ] && _gdir="$_tmp/gtree"
-            mkdir -p "$_gdir"
+            mkdir -p "$_gdir" || return 1
             if git -C "$_repo" show "$_ref:$_rel" > "$_tmp/gtree/$_rel" 2>/dev/null; then
-                printf '%s\n' "$_rel" >> "$_tmp/gfiles.present"
+                printf '%s\n' "$_rel" >> "$_tmp/gfiles.present" || return 1
             else
                 rm -f "$_tmp/gtree/$_rel"
+                return 1
             fi
         fi
     done < "$_tmp/gfiles.sorted"
+    if [ "$_groots_exist" -eq 1 ] && [ ! -s "$_tmp/gfiles.present" ]; then
+        return 1
+    fi
     _hash_file_list_layers "$_tmp/gtree" "$_tmp/gfiles.present" "$_tmp"
 }
 
@@ -909,17 +959,28 @@ compute_plan_table() {
                 _prev_compat="${_psc_tr}|${_psc_tier}|${_psc_sem}|${_psc_prof}|${_psc_comp}|${_psc_rt}"
             fi
         elif [ "$_base_cfg_ok" -eq 1 ]; then
-            _brow=$(awk -F'\t' -v p="$_p" '$1==p{print $0; exit}' "$_w/base_raw.tsv") ||
+            _brow=$(awk -F'\t' -v p="$_p" '
+                $1 == p {
+                    if (NF != 8) { bad = 1; exit 3 }
+                    print $0
+                    exit 0
+                }
+                END { if (bad) exit 3 }
+            ' "$_w/base_raw.tsv") ||
                 error_verdict "cannot read the base row of $_p"
             if [ -n "$_brow" ]; then
-                _prev_sv=$(printf '%s\n' "$_brow" | awk -F'\t' '{print $4}')
-                _prev_amaj=$(printf '%s\n' "$_brow" | awk -F'\t' '{print $5}')
-                _broots=$(printf '%s\n' "$_brow" | awk -F'\t' '{print $7}')
+                _b_p=""; _b_d=""; _b_k=""; _prev_sv=""; _prev_amaj=""; _b_amin=""; _broots=""; _b_deps=""; _b_extra=""
+                IFS="$(printf '\t')" read -r _b_p _b_d _b_k _prev_sv _prev_amaj _b_amin _broots _b_deps _b_extra <<EOF
+$_brow
+EOF
+                if [ "$_b_p" != "$_p" ] || [ -z "$_prev_sv" ] || [ -z "$_prev_amaj" ] || [ -z "$_broots" ] || [ -z "$_b_deps" ] || [ -n "$_b_extra" ]; then
+                    error_verdict "cannot read the base row of $_p"
+                fi
                 _bdig=$(compute_pack_digests_git "$ROOT" "$_base_commit" "$_broots" "$_w")
                 require_digest_row "$?" "$_bdig" "base $_p"
-                _prev_src=$(printf '%s\n' "$_bdig" | awk -F'\t' '{print $2}')
-                _prev_iface=$(printf '%s\n' "$_bdig" | awk -F'\t' '{print $3}')
-                _prev_spec=$(printf '%s\n' "$_bdig" | awk -F'\t' '{print $4}')
+                IFS="$(printf '\t')" read -r _b_fc _prev_src _prev_iface _prev_spec <<EOF
+$_bdig
+EOF
             fi
         elif [ -f "$_sc" ]; then
             _prev_src=$(sidecar_field "$_sc" "source_sha256")
@@ -1647,23 +1708,40 @@ EOF
 
     # Fail-closed verdicts: each fixture breaks the run at a fixed point and must
     # end in the ERROR of its own guard (rc 2, or 143 after TERM), never in PASS.
-    printf '#!/bin/sh\nkill -TERM "$(cat "%s/gate.pid")"\nexit 1\n' "$_t" > "$_t/sc_interrupted"
-    printf '#!/bin/sh\necho truncated\n' > "$_t/sc_child-digest"
-    # shellcheck disable=SC2016 # expanded by the fixture sidecar
-    printf '#!/bin/sh\n%s\nmkdir -p "$_w/gfiles"\nexit 1\n' \
-        'for _a in "$@"; do _w=${_a%/exports.raw}; done' > "$_t/sc_child-base-digest"
-    # No sidecar for the empty plan: an awk in front of the real one empties the
-    # plan table just before its rows are counted.
-    mkdir -p "$_t/empty_bin"
+    _st_cases=0
+    _st_cases=$((_st_cases + 1))
+    # An awk in front of the real one breaks the run: at the file count of the
+    # first digest, or, for the empty plan, just before the plan rows are counted.
+    for _fc in interrupted child-digest child-base-digest; do
+        mkdir -p "$_t/bin_$_fc"
+        # shellcheck disable=SC2016 # expanded by the fixture awk
+        case "$_fc" in
+            interrupted) _fc_do='kill -TERM "$(cat "${0%/*}/../gate.pid")"; exit 1' ;;
+            child-digest) _fc_do='echo truncated; exit 0' ;;
+            child-base-digest) _fc_do='for _a in "$@"; do :; done; mkdir -p "${_a%/files.sorted}/gfiles"' ;;
+        esac
+        cat > "$_t/bin_$_fc/awk" <<EOF
+#!/bin/sh
+case "\$*" in *'NR+0'*/files.sorted) $_fc_do ;; esac
+exec "$(command -v awk)" "\$@"
+EOF
+        chmod +x "$_t/bin_$_fc/awk"
+    done
+    mkdir -p "$_t/empty_bin" "$_t/base_awk_bin"
     cat > "$_t/empty_bin/awk" <<EOF
 #!/bin/sh
 case "\$*" in *'NR+0'*/plan.tsv) for _a in "\$@"; do :; done; : > "\$_a" ;; esac
 exec "$(command -v awk)" "\$@"
 EOF
-    chmod +x "$_t"/sc_* "$_t/empty_bin/awk"
+    cat > "$_t/base_awk_bin/awk" <<EOF
+#!/bin/sh
+case "\$*" in *'NF != 8'*base_raw.tsv*) exit 1 ;; esac
+exec "$(command -v awk)" "\$@"
+EOF
+    chmod +x "$_t/empty_bin/awk" "$_t/base_awk_bin/awk"
     _fc_bad=""
-    for _fc in interrupted empty-pack-count child-digest child-base-digest; do
-        _fc_path=$PATH
+    for _fc in interrupted empty-pack-count child-digest child-base-digest base-row-awk; do
+        _fc_path="$_t/bin_$_fc:$PATH"
         case "$_fc" in
             interrupted) _fc_want="143:ERROR — interrupted by a signal; nothing was verified" ;;
             empty-pack-count)
@@ -1674,10 +1752,14 @@ EOF
                 # An unbumped interface change must not pass as a cold build.
                 printf 'pub fn base_id(x: i64) -> i64: x\n' > "$_r/src/lib/common/mod.spl"
                 _fc_want="2:ERROR — cannot compute base simple_common digests; nothing was verified" ;;
+            base-row-awk)
+                printf 'pub fn base_id(x: i64) -> i64: x\n' > "$_r/src/lib/common/mod.spl"
+                _fc_path="$_t/base_awk_bin:$PATH"
+                _fc_want="2:ERROR — cannot read the base row of simple_common" ;;
         esac
         # shellcheck disable=SC2016 # expanded by the child shell
         _fc_out=$(PATH="$_fc_path" sh -c 'echo $$ > "$1"; shift; exec sh "$@"' _ "$_t/gate.pid" "$0" \
-            --check-versions --root "$_r" --base HEAD --sidecar-bin "$_t/sc_$_fc" 2>/dev/null)
+            --check-versions --root "$_r" --base HEAD 2>/dev/null)
         _fc_got="$?:$(printf '%s\n' "$_fc_out" | tail -n 1)"
         [ "$_fc_got" = "$_fc_want" ] || _fc_bad="$_fc_bad [$_fc: got $_fc_got, want $_fc_want]"
         case "$_fc_out" in *"PASS — "*) _fc_bad="$_fc_bad [$_fc printed PASS]" ;; esac
@@ -1696,18 +1778,21 @@ EOF
     if check_pack_version_floors "$_t/advance.tsv" "$_t/floor.tsv" >/dev/null; then fail_verdict "selftest stable to prerelease rollback passed"; fi
 
     # 1. Cold build (synthetic archive fixture mode) -> 3 rebuilt
+    _st_cases=$((_st_cases + 1))
     _o1=$(SIMPLE_CARBON_ALLOW_SYNTHETIC_ARCHIVE=1 sh "$0" --build --root "$_r" --out-dir "$_t/out" 2>&1)
     _rc1=$?
     [ "$_rc1" -eq 0 ] || fail_verdict "selftest(1) cold build failed: $_o1"
     printf '%s\n' "$_o1" | grep -q 'rebuilt=3 reused=0 relink_only=0' || fail_verdict "selftest(1) unexpected counts: $_o1"
 
     # 2. Warm unchanged build -> 3 reused, 0 rebuilt
+    _st_cases=$((_st_cases + 1))
     _o2=$(SIMPLE_CARBON_ALLOW_SYNTHETIC_ARCHIVE=1 sh "$0" --build --root "$_r" --out-dir "$_t/out" 2>&1)
     _rc2=$?
     [ "$_rc2" -eq 0 ] || fail_verdict "selftest(2) warm build failed: $_o2"
     printf '%s\n' "$_o2" | grep -q 'rebuilt=0 reused=3 relink_only=0' || fail_verdict "selftest(2) unexpected counts: $_o2"
 
     # 3. Body-only edit in nogc_sync_mut -> rebuild ONLY nogc_sync_mut, reuse common, relink-only app!
+    _st_cases=$((_st_cases + 1))
     printf 'pub fn helper(x: i64) -> i64:\n    x + 2\n' > "$_r/src/lib/nogc_sync_mut/sync.spl"
     _o3=$(SIMPLE_CARBON_ALLOW_SYNTHETIC_ARCHIVE=1 sh "$0" --build --root "$_r" --out-dir "$_t/out" 2>&1)
     _rc3=$?
@@ -1720,12 +1805,14 @@ EOF
     [ "$_vrc3" -eq 0 ] || fail_verdict "selftest(3b) body edit --check-versions should PASS: $_v3"
 
     # 4. Public interface edit WITHOUT version bump -> MUST FAIL --check-versions
+    _st_cases=$((_st_cases + 1))
     printf 'pub fn helper(x: i64, y: i64) -> i64:\n    x + y\n' > "$_r/src/lib/nogc_sync_mut/sync.spl"
     _v4=$(sh "$0" --check-versions --root "$_r" --base HEAD 2>&1)
     _vrc4=$?
     [ "$_vrc4" -eq 1 ] || fail_verdict "selftest(4) unbumped iface change MUST fail (got rc=$_vrc4): $_v4"
 
     # 5. Bump semver to 1.0.1 in carbon_lib_packs.sdn -> PASS and consumer marked REBUILD_AND_RELINK
+    _st_cases=$((_st_cases + 1))
     sed 's/simple_nogc_sync_mut, nogc, library, 1.0.0,/simple_nogc_sync_mut, nogc, library, 1.0.1,/' "$_r/config/build/carbon_lib_packs.sdn" > "$_r/config/build/carbon_lib_packs.sdn.new"
     mv "$_r/config/build/carbon_lib_packs.sdn.new" "$_r/config/build/carbon_lib_packs.sdn"
     _v5=$(sh "$0" --check-versions --root "$_r" --base HEAD 2>&1)
@@ -1735,6 +1822,7 @@ EOF
 
     # 5b. TERM during --check-versions ends it without a PASS. The awk in front of
     # the real one sends the signal as soon as the plan is counted.
+    _st_cases=$((_st_cases + 1))
     _awk=$(command -v awk)
     mkdir -p "$_t/term_bin"
     cat > "$_t/term_bin/awk" <<EOF
@@ -1749,12 +1837,14 @@ EOF
     case "$_vt" in *PASS*) fail_verdict "selftest(5b) TERM during --check-versions printed PASS: $_vt" ;; esac
 
     # 5c. Without --base there is nothing to compare: ERROR, not PASS
+    _st_cases=$((_st_cases + 1))
     _v5c=$(sh "$0" --check-versions --root "$_r" 2>&1)
     _vrc5c=$?
     [ "$_vrc5c" -eq 2 ] || fail_verdict "selftest(5c) --check-versions without --base must be ERROR rc=2 (got rc=$_vrc5c): $_v5c"
     case "$_v5c" in *PASS*) fail_verdict "selftest(5c) --check-versions without --base printed PASS: $_v5c" ;; esac
 
     # 6. Planted cycle detection -> MUST FAIL
+    _st_cases=$((_st_cases + 1))
     sed 's/simple_common, common, library, 1.0.0, 1, 0, src\/lib\/common, none/simple_common, common, library, 1.0.0, 1, 0, src\/lib\/common, simple_nogc_sync_mut/' "$_r/config/build/carbon_lib_packs.sdn" > "$_r/config/build/carbon_lib_packs.sdn.cyc"
     mv "$_r/config/build/carbon_lib_packs.sdn.cyc" "$_r/config/build/carbon_lib_packs.sdn"
     _v6=$(sh "$0" --check-versions --root "$_r" --base HEAD 2>&1)
@@ -1762,6 +1852,7 @@ EOF
     [ "$_vrc6" -eq 1 ] || fail_verdict "selftest(6) planted cycle MUST fail (got rc=$_vrc6): $_v6"
 
     # 7. --shared dry-run plan on 6 compiler packs + simple_rt_core
+    _st_cases=$((_st_cases + 1))
     _sr="$_t/shared_repo"
     mkdir -p "$_sr/config/build" "$_sr/src/lib/common" "$_sr/src/lib/nogc_sync_mut" \
         "$_sr/src/compiler/00.common" "$_sr/src/compiler/20.hir" "$_sr/src/compiler/50.mir" \
@@ -1800,6 +1891,7 @@ EOF
     printf '%s\n' "$_sd" | grep -q 'compiler_driver' || fail_verdict "selftest(7) missing compiler_driver: $_sd"
 
     # 8. --shared cold build emits 6 compiler DSOs + simple_rt_core + pack_manifest.sdn + sidecars
+    _st_cases=$((_st_cases + 1))
     _sb1=$(SIMPLE_CARBON_ALLOW_SYNTHETIC_ARCHIVE=1 sh "$0" --build --shared --root "$_sr" --out-dir "$_t/shared_out" 2>&1)
     _sb1_rc=$?
     [ "$_sb1_rc" -eq 0 ] || fail_verdict "selftest(8) shared cold build failed: $_sb1"
@@ -1820,6 +1912,7 @@ EOF
 
     # 9. --shared warm unchanged build -> rebuilt=0 reused=7 and preserves generation_id;
     #    body-only edit in compiler_codegen -> rebuilt=1 reused=6 (0 downstream relinks) and rotates generation_id!
+    _st_cases=$((_st_cases + 1))
     _sb2=$(SIMPLE_CARBON_ALLOW_SYNTHETIC_ARCHIVE=1 sh "$0" --build --shared --root "$_sr" --out-dir "$_t/shared_out" 2>&1)
     _sb2_rc=$?
     [ "$_sb2_rc" -eq 0 ] || fail_verdict "selftest(9a) shared warm build failed: $_sb2"
@@ -1836,6 +1929,7 @@ EOF
     [ -n "$_gen3" ] && [ "$_gen3" != "$_gen1" ] || fail_verdict "selftest(9b) generation_id did not rotate after compiler_codegen body edit"
 
     # 10. --shared --lib refusal + macOS/Windows triple dry-run naming
+    _st_cases=$((_st_cases + 1))
     _slib_err=$(sh "$0" --build --shared --lib compiler_codegen --root "$_sr" --out-dir "$_t/shared_out" 2>&1)
     _slib_rc=$?
     [ "$_slib_rc" -eq 2 ] || fail_verdict "selftest(10a) --shared --lib must fail with rc=2 (got $_slib_rc): $_slib_err"
@@ -1851,7 +1945,121 @@ EOF
     printf '%s\n' "$_swin" | grep -q 'compiler_codegen-v1.dll' || fail_verdict "selftest(10c) missing Windows DLL name: $_swin"
     printf '%s\n' "$_swin" | grep -q 'compiler_codegen-1.0.0-x86_64-pc-windows-msvc-generic.lib' || fail_verdict "selftest(10c) missing Windows .lib import_lib: $_swin"
 
-    pass_verdict "all 13 carbon lib pack selftests passed (fail-closed verdicts + static 1..6 with TERM and no --base + shared dry-run, cold, warm/body-edit, --lib refusal & 3-OS naming)"
+    # 11. Multi-line method signature body edit must NOT trigger VERSION_BUMP_REQUIRED,
+    #     while a parameter change in a multi-line signature MUST still trigger VERSION_BUMP_REQUIRED.
+    _st_cases=$((_st_cases + 1))
+    _ml="$_t/multiline-repo"
+    mkdir -p "$_ml/config/build" "$_ml/src/lib/common"
+    git -C "$_ml" init -q
+    git -C "$_ml" config user.name "selftest"
+    git -C "$_ml" config user.email "selftest@invalid"
+    cat > "$_ml/config/build/carbon_lib_packs.sdn" <<'EOF'
+schema: "simple.carbon-lib-packs/v1"
+
+lib_packs |pack, domain, kind, semver, abi_major, abi_minor, roots, deps|
+    simple_common, common, library, 1.0.0, 1, 0, src/lib/common, none
+EOF
+    cat > "$_ml/src/lib/common/ml.spl" <<'EOF'
+pub struct Boxed:
+    v: i64
+
+impl Boxed:
+    pub fn compute(
+        a: i64,
+        b: i64
+    ) -> i64:
+        val sum = a + b
+        sum
+EOF
+    git -C "$_ml" add -A
+    git -C "$_ml" commit -q -m "add multiline method"
+    cat > "$_ml/src/lib/common/ml.spl" <<'EOF'
+pub struct Boxed:
+    v: i64
+
+impl Boxed:
+    pub fn compute(
+        a: i64,
+        b: i64
+    ) -> i64:
+        val sum = a + b + 1
+        sum * 2
+EOF
+    _ml_body=$(sh "$0" --check-versions --root "$_ml" --base HEAD 2>&1)
+    _ml_body_rc=$?
+    [ "$_ml_body_rc" -eq 0 ] || fail_verdict "selftest(11a) multiline method body edit wrongly asked for version bump: $_ml_body"
+    printf '%s\n' "$_ml_body" | grep -q 'body-changed-relink-consumers' || fail_verdict "selftest(11a) expected body-changed-relink-consumers: $_ml_body"
+    cat > "$_ml/src/lib/common/ml.spl" <<'EOF'
+pub struct Boxed:
+    v: i64
+
+impl Boxed:
+    pub fn compute(
+        a: i64,
+        b: i64,
+        c: i64
+    ) -> i64:
+        val sum = a + b + c
+        sum
+EOF
+    if _ml_sig=$(sh "$0" --check-versions --root "$_ml" --base HEAD 2>&1); then
+        fail_verdict "selftest(11b) multiline method signature edit failed to trigger VERSION_BUMP_REQUIRED: $_ml_sig"
+    fi
+    printf '%s\n' "$_ml_sig" | grep -q 'VERSION_BUMP_REQUIRED' || fail_verdict "selftest(11b) expected VERSION_BUMP_REQUIRED: $_ml_sig"
+
+    # 12. A Simple program that hashes otherwise must not turn unchanged packs red.
+    _st_cases=$((_st_cases + 1))
+    git -C "$_ml" checkout -q -- src
+    mkdir -p "$_ml/src/app/build/std_archive"
+    : > "$_ml/src/app/build/std_archive/sidecar_main.spl"
+    cat > "$_t/other_simple" <<'EOF'
+#!/bin/sh
+_o=0000000000000000000000000000000000000000000000000000000000000000
+case "$*" in *--help*) echo "usage: sidecar_main" ;; *) printf '1\t%s\t%s\t%s\n' "$_o" "$_o" "$_o" ;; esac
+EOF
+    chmod +x "$_t/other_simple"
+    _two=$(SIMPLE_BIN="$_t/other_simple" sh "$0" --check-versions --root "$_ml" --base HEAD 2>&1) ||
+        fail_verdict "selftest(12) head and base were hashed in two ways: $_two"
+
+    # 13. The Simple program and the shell give one digest row for one small pack.
+    _twin="Simple/shell digest comparison NOT run: no Simple program"
+    ROOT=$(CDPATH= cd -- "$_script_dir/../.." && pwd -P)
+    [ -n "$SIMPLE_BIN" ] || SIMPLE_BIN="$ROOT/bin/simple"
+    probe_sidecar_runner
+    if [ "$_SIDECAR_MODE" != "none" ]; then
+        _st_cases=$((_st_cases + 1))
+        cat >> "$_ml/src/lib/common/ml.spl" <<'EOF'
+
+impl Boxed:
+    fn generic<T>(
+        a: T
+    ) -> T:
+        a
+
+fn private_one(
+    a: i64
+) -> i64:
+    a
+
+@effect(io)
+fn with_effect(
+    a: i64
+) -> i64:
+    a
+
+trait Shape:
+    fn area(self) -> i64
+    fn sides(self) -> i64
+EOF
+        _by_shell=$(compute_pack_digests_fs src/lib/common "$_ml" "$_t") || fail_verdict "selftest(13) shell digest failed"
+        _by_simple=$(run_sidecar_main --pack simple_common --packs-config "$_ml/$CONFIG_REL" --root "$_ml" \
+            --digests-only --exports-out "$_t/exports.simple" 2>/dev/null)
+        [ "$_by_shell" = "$_by_simple" ] ||
+            fail_verdict "selftest(13) digests differ: shell $_by_shell, Simple program $_by_simple"
+        _twin="Simple/shell digest comparison run"
+    fi
+
+    pass_verdict "all $_st_cases carbon lib pack selftests passed (fail-closed verdicts + static 1..6 with TERM and no --base + shared dry-run, cold, warm/body-edit, --lib refusal, 3-OS naming & multiline method signatures); $_twin"
 }
 
 while [ $# -gt 0 ]; do

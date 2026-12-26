@@ -2,6 +2,9 @@
 tree's C runtime, run it, and return what it printed. No installed compiler is
 involved, so a lowering fix can be checked natively before the next bootstrap.
 
+The lowering emits the frees of a real AOT LLVM build, and with glibc freed memory
+is overwritten, so a free that comes too early shows as wrong output.
+
 The link line uses Linux linker flags: callers skip on other hosts."""
 
 use std.io_runtime.{file_write, dir_create_all, cwd_process, process_run_timeout}
@@ -16,8 +19,17 @@ use compiler.mir.mir.*
 use compiler.mir.mir_lowering.{MirLowering}
 use compiler.mir._MirLowering.module_lowering.*
 use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.common.driver_core_types.{CompileOptions, CompileMode}
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
 use compiler.backend.backend.backend_types.{CodegenTarget}
 use compiler.backend.llvm_capability.{find_clang_portable}
+
+pub fn native_program_options() -> CompileOptions:
+    """The options of `simple native-build --backend llvm`."""
+    var options = CompileOptions.default()
+    options.mode = CompileMode.Aot
+    options.backend = "llvm"
+    options
 
 pub fn native_program_output(source: text, name: text) -> text:
     """What the program prints, or the first error (not a warning) with the step that gave it."""
@@ -40,6 +52,10 @@ pub fn native_program_build(source: text, name: text) -> text:
         if error.message.starts_with("[W-"): continue
         return "hir: " + error.message
     var mir_lowering = MirLowering.new(hir.symbols)
+    mir_lowering.use_release_passes(driver_mir_release_passes(native_program_options()))
+    var closure: Dict<text, HirModule> = {}
+    closure[name] = hir
+    mir_lowering.prescan_module_struct_names(closure, name)
     val mir = mir_lowering.lower_module(hir)
     for error in mir_lowering.errors:
         if error.message.contains("(warning under profile"): continue
@@ -77,10 +93,10 @@ fn native_ir_build(irs: [text], name: text) -> text:
         val at = init_calls.split(";").len()
         init_declarations = init_declarations + "void init{at}(void) __asm__(\"{init}\");\n"
         init_calls = init_calls + "init{at}(); "
-    val shim = "#include <stdlib.h>\nlong long __simple_main(void);\n" + init_declarations + "long long __simple_intrinsic_bounds_check(long long i, long long n) \{ (void)i; (void)n; exit(97); \}\nstatic long long run_case;\nlong long native_program_case(void) \{ return run_case; \}\nint main(int argc, char **argv) \{ run_case = argc > 1 ? atoll(argv[1]) : 0; " + init_calls + "return (int)__simple_main(); \}\n"
+    val shim = "#include <stdlib.h>\n#ifdef __GLIBC__\n#include <malloc.h>\n#endif\nlong long __simple_main(void);\n" + init_declarations + "long long __simple_intrinsic_bounds_check(long long i, long long n) \{ (void)i; (void)n; exit(97); \}\nstatic long long run_case;\nlong long native_program_case(void) \{ return run_case; \}\nint main(int argc, char **argv) \{\n#ifdef __GLIBC__\nmallopt(M_PERTURB, 165);\n#endif\nrun_case = argc > 1 ? atoll(argv[1]) : 0; " + init_calls + "return (int)__simple_main(); \}\n"
     if not file_write(dir + "/shim.c", shim):
         return "cannot write to " + dir
-    var args = ["-D_GNU_SOURCE", "-DSIMPLE_RUNTIME_MEMORY_OWNER=1", "-I" + root + "/src/runtime", "-O1", "-w",
+    var args = ["-D_GNU_SOURCE", "-DSIMPLE_CORE_C_STANDALONE=1", "-DSIMPLE_RUNTIME_MEMORY_OWNER=1", "-I" + root + "/src/runtime", "-O1", "-w",
         "-ffunction-sections", "-fdata-sections", dir + "/shim.c"]
     for index in 0..irs.len():
         val path = dir + "/main" + index.to_text() + ".ll"

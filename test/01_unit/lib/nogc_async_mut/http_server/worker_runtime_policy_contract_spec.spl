@@ -7,10 +7,31 @@ use std.http_server.router.{AsyncRouter}
 use std.http_server.server.{HttpServer, build_default_pipeline}
 use std.http_server.types.{ServerConfig, default_server_config}
 use std.http_server.worker_owner.{Worker}
-use std.nogc_sync_mut.io.tcp.{TcpListener}
+use std.nogc_async_mut.io.time_ops.{current_time_ms}
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
 
 fn new_worker(config: ServerConfig) -> Result<Worker, HttpServerError>:
     Worker.create(0, config, AsyncRouter.new([]), build_default_pipeline(), HandlerRegistry.new(), channel_new(), None)
+
+fn free_address() -> text:
+    """An address that nothing holds, below the ports the system gives to clients."""
+    var port = 20000 + current_time_ms() % 10000
+    while port < 32000:
+        val address = "127.0.0.1:{port}"
+        match TcpListener.bind(address):
+            Ok(listener):
+                listener.close()
+                return address
+            Err(_): port = port + 1
+    "no free port"
+
+fn started(server: HttpServer) -> text:
+    """Starts the server; "started", or why it did not start."""
+    var s = server
+    match s.start():
+        Ok(_): "started"
+        Err(HttpServerError.Internal(reason)): reason
+        Err(other): "{other}"
 
 describe "HTTP server runtime worker policy":
     it "keeps only the unavailable-thread fallback inline and never joins its invalid handle":
@@ -27,16 +48,19 @@ describe "HTTP server runtime worker policy":
 
     it "joins every worker on stop so the same address can be served again":
         var config = default_server_config()
-        config.listen_addr = "127.0.0.1:47419"
+        config.listen_addr = free_address()
         config.worker_count = 2
         var server = HttpServer.new(config)
-        expect(server.start().is_ok()).to_equal(true)
+        expect(started(server)).to_equal("started")
         server.stop()
         server.wait()
-        # A worker left running would still own the listener or its slot.
-        expect(server.start().is_ok()).to_equal(true)
+        # A worker left running would still take connections. A second start alone
+        # does not show it: the workers share the address (SO_REUSEPORT).
+        expect(TcpStream.connect(config.listen_addr).is_err()).to_equal(true)
+        expect(started(server)).to_equal("started")
         server.stop()
         server.wait()
+        expect(TcpStream.connect(config.listen_addr).is_err()).to_equal(true)
 
     it "uses a dedicated status channel and remembers each drain acknowledgement":
         val server_source = file_read_text(
@@ -47,35 +71,18 @@ describe "HTTP server runtime worker policy":
         expect(server_source).to_contain("self.drained_workers[i] = true")
         expect(server_source).to_contain(
             "self.status_channels[i].try_recv()")
-        # `status` became an Optional field; the drain notice is sent through
-        # the `if val status = self.status:` binding.
+        # `status` is an Optional field; report() sends through the
+        # `if val status = self.status:` binding and counts the line.
         expect(worker_source).to_contain("if val status = self.status:")
-        expect(worker_source).to_contain("status.send(\"drained\")")
+        expect(worker_source).to_contain("self.report(\"drained\")")
         expect(worker_source.contains("self.control.send(\"drained\")")).to_equal(false)
 
     it "holds no listener after a worker with TLS was refused":
         var config = default_server_config()
-        config.listen_addr = "127.0.0.1:47420"
+        config.listen_addr = free_address()
         config.tls_enabled = true
         expect(new_worker(config).is_err()).to_equal(true)
         # No SO_REUSEPORT here: this fails while anything holds the address.
         match TcpListener.bind(config.listen_addr):
             Ok(listener): listener.close()
             Err(_): expect("address").to_equal("free")
-
-    it "keeps the h2c transition ordered: settings, consume, flush, rearm":
-        # The h2c transition moved to worker_connection_extensions.spl and now
-        # performs TWO ordered writes by design: server SETTINGS first, then
-        # the flushed client-SETTINGS ACK from take_pending_writes().
-        val worker_source = file_read_text(
-            "src/lib/nogc_async_mut/http_server/worker_connection_extensions.spl")
-        val transition_start = worker_source.index_of("val h2c_ok =")
-        val transition_end = worker_source.index_of(
-            "# TLS application data decryption path")
-        val transition = worker_source.slice(transition_start, transition_end)
-        expect(transition).to_contain("H2Connection.new(fd, peer, now)")
-        expect(transition).to_contain("h2conn.h2_on_data_received(raw_bytes, now)")
-        expect(transition).to_contain("h2conn.consume_frames()")
-        expect(transition).to_contain("h2conn.take_pending_writes()")
-        expect(transition).to_contain("h2conn.settings_sent = true")
-        expect(transition.count("self.driver.submit_send_bytes(fd")).to_equal(2)

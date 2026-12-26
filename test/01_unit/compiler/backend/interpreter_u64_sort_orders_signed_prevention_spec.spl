@@ -1,0 +1,100 @@
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# @cover src/compiler/70.backend/backend/interpreter_places.spl
+# Bug: interp_u64_sort_orders_signed_2026-12-24
+# @req: REQ-SSPEC-UNIT
+"""
+Prevention coverage for `interp_u64_sort_orders_signed_2026-12-24`:
+- Merge-sort path (> 16 elements) on `[u64]` with boundary values
+- `min()` / `max()` on `[u64]` and scalar `u64.min()` / `u64.max()`
+- `[u64]` in function parameters, struct fields, slices, and copies
+- `sort_by` on `[u64]` with typed comparator
+- Signed `[i64]` sort / min / max preservation
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.{BackendResult, Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn run_u64_sort_prev(src: text) -> text:
+    val module = parse_full_frontend(src, "u64_sort_prev.spl", "u64_sort_prev", Logger(level: 0))
+    var lowering = HirLowering.with_filename("u64_sort_prev.spl")
+    val hir = lowering.lower_module(module)
+    if lowering.errors.len() > 0:
+        return "hir:" + lowering.errors[0].message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): "str:" + s
+        case Ok(_): "other"
+        case Err(e): "err:" + e.message
+
+describe "Prevention: HIR interpreter unsigned ordering across sort, merge-sort, min/max, and containers":
+    it "orders >16 [u64] elements via the merge-sort branch without signed inversion":
+        val src = """fn main() -> text:
+    var xs: [u64] = [
+        18446744073709551615, 10, 9223372036854775808, 0,
+        18446744073709551614, 9223372036854775807, 1, 5,
+        10000000000000000000, 2, 9223372036854775809, 9223372036854775806,
+        3, 4, 15000000000000000000, 6, 7, 8, 9, 12000000000000000000
+    ]
+    xs.sort()
+    val first_ok = xs[0] == 0u64 and xs[1] == 1u64 and xs[10] == 10u64 and xs[11] == 9223372036854775806u64
+    val mid_ok = xs[12] == 9223372036854775807u64 and xs[13] == 9223372036854775808u64 and xs[14] == 9223372036854775809u64
+    val last_ok = xs[18] == 18446744073709551614u64 and xs[19] == 18446744073709551615u64
+    if first_ok and mid_ok and last_ok:
+        "ok:" + xs[0].to_text() + ".." + xs[13].to_text() + ".." + xs[19].to_text()
+    else:
+        "bad:" + "{xs}"
+"""
+        expect(run_u64_sort_prev(src)).to_equal("str:ok:0..9223372036854775808..18446744073709551615")
+
+    it "computes unsigned min() and max() on [u64] and scalar u64 values while keeping signed i64 intact":
+        val src = """fn main() -> text:
+    val us: [u64] = [18446744073709551615, 5, 9223372036854775808, 9223372036854775807]
+    val umin = us.min()
+    val umax = us.max()
+    val a: u64 = 18446744073709551615
+    val b: u64 = 5
+    val smin = a.min(b)
+    val smax = a.max(b)
+    val is_: [i64] = [5, -1, -9223372036854775808, 10]
+    val imin = is_.min()
+    val imax = is_.max()
+    "{umin},{umax}|{smin},{smax}|{imin},{imax}"
+"""
+        expect(run_u64_sort_prev(src)).to_equal("str:5,18446744073709551615|5,18446744073709551615|-9223372036854775808,10")
+
+    it "sorts [u64] in function parameters, struct fields, slices, and copies":
+        val src = """struct Holder:
+    xs: [u64]
+
+fn sort_param(xs: [u64]) -> text:
+    "{xs.sorted()}"
+
+fn main() -> text:
+    val p = sort_param([18446744073709551615u64, 9223372036854775808u64, 1u64])
+    var h = Holder(xs: [18446744073709551615, 0, 9223372036854775808])
+    h.xs.sort()
+    val base: [u64] = [18446744073709551615, 9223372036854775808, 2, 1]
+    val sliced = base.slice(0, 3).sorted()
+    p + "|" + "{h.xs}" + "|" + "{sliced}"
+"""
+        expect(run_u64_sort_prev(src)).to_equal("str:[1, 9223372036854775808, 18446744073709551615]|[0, 9223372036854775808, 18446744073709551615]|[2, 9223372036854775808, 18446744073709551615]")
+
+    it "handles empty, single-element, and sort_by on [u64]":
+        val src = """fn u64_lt(a: u64, b: u64) -> bool:
+    a < b
+
+fn main() -> text:
+    var empty: [u64] = []
+    empty.sort()
+    var one: [u64] = [18446744073709551615]
+    one.sort()
+    var by: [u64] = [18446744073709551615, 1, 9223372036854775808, 0]
+    by.sort_by(u64_lt)
+    "{empty}|{one}|{by}"
+"""
+        expect(run_u64_sort_prev(src)).to_equal("str:[]|[18446744073709551615]|[0, 1, 9223372036854775808, 18446744073709551615]")

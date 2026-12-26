@@ -1,0 +1,85 @@
+"""A stream of an AsyncTlsListener waits on a driver of its own.
+
+It used to get the driver of the listener, and a read or write takes the next
+completion there without asking whose it is: a timer or another stream on that
+driver ended the read, and its owner never got the result.
+
+Row: async_tls_streams_share_the_driver_of_the_listener_2026-12-26."""
+
+use std.spec
+use std.nogc_async_mut.io.driver.{IoDriver}
+use std.nogc_async_mut.io.tls.{AsyncTlsListener, AsyncTlsStream, stream_after_handshake}
+use std.nogc_async_mut.io.tls12_gcm_record.{tls12_gcm_seal_record}
+use std.nogc_async_mut.io.tls_common.{TlsConfig, TlsHandshakeState, TlsSessionKeys}
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+use std.tls.certificate.{TlsCertificateChain, TlsPrivateKey}
+
+val CLIENT_KEY = "client-key-16-by"
+val SERVER_KEY = "server-key-16-by"
+val CLIENT_SALT = "csal"
+val SERVER_SALT = "ssal"
+val DATA: [u8] = [137, 80, 0, 255]
+
+fn finished() -> TlsHandshakeState:
+    TlsHandshakeState(client_random: [], server_random: [], cipher_suite: 156, master_secret: [], handshake_messages: "",
+        session_keys: Some(TlsSessionKeys(client_write_key: CLIENT_KEY, server_write_key: SERVER_KEY, client_write_iv: CLIENT_SALT,
+            server_write_iv: SERVER_SALT, client_write_mac_key: "", server_write_mac_key: "")),
+        client_seq: 1, server_seq: 1, alpn: "")
+
+fn with_stream(check: fn(IoDriver, AsyncTlsStream, TcpStream)):
+    """Runs `check` with the driver of a listener, one of its streams whose
+    handshake is done, and the peer of the stream."""
+    val driver = IoDriver.new()
+    val config = TlsConfig.server(TlsCertificateChain(certs: []), TlsPrivateKey(raw_der: "", key_type: "rsa"))
+    val listener = AsyncTlsListener.bind(driver, "127.0.0.1:0", config).unwrap()
+    val sockets = TcpListener.bind("127.0.0.1:0").unwrap()
+    val peer = TcpStream.connect(sockets.local_addr().unwrap()).unwrap()
+    val accepted = sockets.accept().unwrap()
+    val _limited = peer.set_read_timeout(2000)
+    check(driver, listener._stream_of(accepted.fd, finished()).unwrap(), peer)
+    peer.close()
+    sockets.close()
+    listener.close()
+    driver.close()
+
+fn owner_gets(driver: IoDriver, operation: i64):
+    expect(driver.poll_count(8, 1000)).to_equal(1)
+    expect(driver.poll_id(0)).to_equal(operation)
+
+describe "a stream beside other operations on the driver of its listener":
+    it "reads, and the owner of a timer gets its result":
+        with_stream(\driver, stream, peer:
+            val timer = driver.submit_timeout(0)
+            val _sent = peer.write_all(tls12_gcm_seal_record(DATA, CLIENT_KEY, CLIENT_SALT, 1))
+            expect(stream.read_bytes(100).unwrap()).to_equal(DATA)
+            owner_gets(driver, timer)
+        )
+
+    it "writes and closes, and the owner of a timer gets its result":
+        with_stream(\driver, stream, peer:
+            val timer = driver.submit_timeout(0)
+            expect(stream.write_bytes(DATA).unwrap()).to_equal(4)
+            expect(stream.close().is_ok()).to_equal(true)
+            owner_gets(driver, timer)
+        )
+
+    it "leaves the others alone when it closes, and closes once":
+        with_stream(\driver, stream, peer:
+            expect(stream.close().is_ok()).to_equal(true)
+            expect(stream.close().is_ok()).to_equal(true)
+            val timer = driver.submit_timeout(0)
+            owner_gets(driver, timer)
+        )
+
+    it "closes the driver also when the handshake gave no keys":
+        val sockets = TcpListener.bind("127.0.0.1:0").unwrap()
+        val peer = TcpStream.connect(sockets.local_addr().unwrap()).unwrap()
+        val driver = IoDriver.new()
+        val _timer = driver.submit_timeout(0)
+        var state = finished()
+        state.session_keys = None
+        expect(stream_after_handshake(driver, sockets.accept().unwrap().fd, state).is_err()).to_equal(true)
+        # A closed driver gives nothing any more.
+        expect(driver.poll_count(8, 100)).to_equal(0)
+        peer.close()
+        sockets.close()

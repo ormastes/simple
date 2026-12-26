@@ -502,7 +502,7 @@ impl HirLowering:
         inside a positional payload)."""
         match p.kind:
             case PatternKind.Binding(name, mutable):
-                return not mutable and self.bare_name_may_be_unit_variant(name)
+                return not mutable and (name == "None" or self.bare_name_may_be_unit_variant(name))
             case PatternKind.Or(alternatives):
                 for alt in alternatives:
                     if self.pattern_names_unit_variant(alt):
@@ -775,6 +775,14 @@ impl HirLowering:
                     else:
                         return None
                 return Some(HirType(kind: HirTypeKind.Tuple(slot_types), span: subject.span))
+            case HirExprKind.ExistsCheck(read):
+                # `match xs.last().?`: the builtin read declares no type, and untyped
+                # `case 3` took the empty value, whose word is 3.
+                val element: HirType = self.binding_optional_read_element(read.kind, subject.span)
+                match element.kind:
+                    case HirTypeKind.Error: ()
+                    case HirTypeKind.Optional(_): return Some(element)
+                    case _: return Some(HirType(kind: HirTypeKind.Optional(element), span: subject.span))
             case _: ()
         # A call / method call / `expr?` / unsafe-block subject carries its
         # declared type through the same transport `val` bindings use. Without
@@ -801,7 +809,63 @@ impl HirLowering:
             context = self.prepare_source_union_pattern_v1(subject_type)
         self.lower_match_pattern_with_union_v1(p, subject_type, context)
 
+    fn plain_pattern_inner_type_v1(p: Pattern, subject_type: HirType?) -> HirType?:
+        """T when `p` is a literal, a range or a variant of T and the subject is a
+        `T?`. Such an arm takes the present value, like `case Some(p)`."""
+        val subject = subject_type ?? return None
+        val inner: HirType = match subject.kind:
+            case HirTypeKind.Optional(payload): payload
+            case _: return None
+        match inner.kind:
+            case HirTypeKind.Optional(_) | HirTypeKind.Any | HirTypeKind.Infer(_, _) | HirTypeKind.Error: return None
+            case _: ()
+        val plain = match p.kind:
+            case PatternKind.Literal(_): not self.pattern_is_nil_literal(p)
+            case PatternKind.Range(_, _, _): true
+            case PatternKind.Enum(enum_name, variant, _):
+                enum_name != "Option" and (enum_name != "" or (variant != "Some" and variant != "None"))
+            case PatternKind.Binding(name, mutable):
+                match inner.kind:
+                    case HirTypeKind.Named(owner, _):
+                        # A bare `None` is the empty value, also when T has a variant of that name.
+                        not mutable and name != "None" and (self.enum_unit_pattern_names.contains_key("{owner.id}:{name}") or
+                            self.declared_pattern_enum_slots.contains_key("{owner.id}:{name}"))
+                    case _: false
+            case _: false
+        if plain: Some(inner) else: None
+
+    me present_pattern_v1(inner: HirPattern, optional_type: HirType?, span: Span) -> HirPattern:
+        """`Some(inner)` that names its `T?`: the interpreter holds a present value of
+        a `T?` without a Some around it and needs the type to know that."""
+        val wrapped = self.wrapper_pattern("Some", inner, span)
+        match (wrapped.kind, optional_type):
+            case (HirPatternKind.Enum(_, wrapper, payload), Some(subject)):
+                HirPattern(kind: HirPatternKind.Enum(subject, wrapper, payload), has_type_: true, type_: subject, span: span)
+            case _: wrapped
+
+    fn arms_take_present_value_v1(arms: [MatchArm], subject_type: HirType?) -> HirType?:
+        """T when every arm over a `T?` subject is a plain pattern of T, so that no
+        arm takes the empty value (`if e == nil: return` stands before the match)."""
+        var present: HirType? = None
+        for arm in arms:
+            val typed_arm: MatchArm = arm
+            val alternatives = match typed_arm.pattern.kind:
+                case PatternKind.Or(patterns): patterns
+                case _: [typed_arm.pattern]
+            for alternative in alternatives:
+                present = self.plain_pattern_inner_type_v1(alternative, subject_type)
+                if present.is_none(): return None
+        present
+
     me lower_match_pattern_with_union_v1(p: Pattern, subject_type: HirType?, context: SourceUnionPatternContextV1?) -> HirPattern:
+        if val present_type = self.plain_pattern_inner_type_v1(p, subject_type):
+            return self.present_pattern_v1(self.lower_match_pattern(p, Some(present_type)), subject_type, p.span)
+        if val optional_subject = subject_type:
+            match (optional_subject.kind, p.kind):
+                case (HirTypeKind.Optional(_), PatternKind.Binding(const_name, false)) if const_name != "None":
+                    if val constant = self.lower_scalar_const_pattern(const_name, p.span):
+                        return self.present_pattern_v1(constant, subject_type, p.span)
+                case _: ()
         # A bare name is a variant only when the subject's enum owns it.
         # Unrelated enums, mutable bindings and unknown names remain bindings.
         match p.kind:
@@ -852,6 +916,14 @@ impl HirLowering:
                     # Capitalized names only (bare_name_may_be_unit_variant). A
                     # name two enums share identifies no enum on an untyped
                     # subject: it binds, as on release, with a warning.
+                    # Built-in `Option.None` is not registered in
+                    # `enum_unit_pattern_names`; an untyped subject (such as
+                    # the inner payload of a nested optional `T??`) must still
+                    # lower `case None:` as a unit variant rather than a
+                    # catch-all binding (bug
+                    # case_none_first_over_payload_of_nested_optional_binds_all_2026-12-24).
+                    if subject_unknown and name == "None":
+                        return HirPattern(kind: HirPatternKind.Enum(HirType(kind: HirTypeKind.Error, span: p.span), "None", None), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: p.span), span: p.span)
                     if subject_unknown and self.bare_name_may_be_unit_variant(name):
                         if self.enum_unit_pattern_names.contains_key("**:{name}"):
                             self.warn_bare_variant(name, "over an untyped subject is a unit variant of several visible enums; it binds as a catch-all -- annotate the subject or qualify the variant")
@@ -1050,6 +1122,8 @@ impl HirLowering:
 
             case Binding(name, mutable):
                 if not mutable:
+                    if name == "None":
+                        return HirPattern(kind: HirPatternKind.Enum(HirType(kind: HirTypeKind.Error, span: p.span), "None", None), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: p.span), span: p.span)
                     if val constant = self.lower_scalar_const_pattern(name, p.span):
                         return constant
                 val symbol = self.symbols.define(name, SymbolKind.Variable, nil, p.span, Visibility.Private, mutable, nil)

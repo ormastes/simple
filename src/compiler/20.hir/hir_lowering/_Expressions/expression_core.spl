@@ -1,7 +1,7 @@
 # Explicit payload owners survive import-surface projection.
 use compiler.hir.hir_types.{SymbolId, HirType, HirTypeKind}
 use compiler.common.layout_attributes.{layoutattr_default_}
-use compiler.hir.hir_definitions.{HirExpr, HirExprKind, hir_narrow_int_code, hir_type_is_u64, hir_type_is_signed_int, hir_is_plain_int_literal}
+use compiler.hir.hir_definitions.{HirExpr, HirExprKind, hir_narrow_int_code, hir_type_is_u64, hir_is_plain_int_literal, hir_mixed_sign_div, HIR_MIXED_SIGN_DIV_MESSAGE}
 use compiler.hir.hir_operators.{HirBinOp, HirUnaryOp}
 use compiler.hir.bracket_local_capture.{bracket_predicate_captures, bracket_presence_comparison, bracket_default_kind, bracket_comparison_types, bracket_negated_literal_kind}
 # HIR lowering - Core expression dispatch.
@@ -20,6 +20,7 @@ use compiler.hir.hir_lowering._Expressions.type_test_operand.{binary_is_type_ope
 use compiler.hir.hir_lowering._Expressions.source_union_pattern_v1.*
 use compiler.hir.hir_lowering._Expressions.declared_enum_constructor.*
 use compiler.hir.hir_lowering._Expressions.accessor_forwarding.*
+use compiler.hir.hir_lowering.float_list_literal_v1.*
 use compiler.hir.hir_lowering._Expressions.collection_factory_types.{collection_factory_type_concrete}
 use compiler.hir.hir_lowering.pattern_enum_substitution.{substitute_declared_pattern_type, declared_pattern_slot_type_is_concrete, declared_pattern_slot_type_is_resolved}
 use compiler.hir.hir_lowering.type_equality.{hir_types_equal}
@@ -452,6 +453,8 @@ impl HirLowering:
         pure_err01_untyped_local_of_optional_call_not_rejected_2026-11-13).
         An `if val`/`while val` binder (bind_optional_payload) binds the
         payload and is never marked."""
+        self.if_val_scope = if bind_optional_payload: self.symbols.current_scope.id else: -1
+        if bind_optional_payload: self.name_if_val_shadow_v1(symbol_id)
         if has_annotation or bind_optional_payload or sym_type.is_some():
             return
         match init.kind:
@@ -734,8 +737,20 @@ impl HirLowering:
         val added: HirExpr = if method_name == "extend":
             hir_float_slot_literal_v1(args[at].value, slot, self)
         else:
-            hir_float_element_literal_v1(args[at].value, element, self)
+            self.accessor_slot_v1(hir_float_element_literal_v1(args[at].value, element, self), element)
         self.validate_contextual_integer_slot(added, slot)
+        val elem_unknown = match element.kind:
+            case HirTypeKind.Error | HirTypeKind.Infer(_, _): true
+            case _: false
+        if elem_unknown:
+            match self.written_value_type(recv).kind:
+                case HirTypeKind.Array(el, _) | HirTypeKind.Slice(el):
+                    val written_slot = if method_name == "extend":
+                        HirType(kind: HirTypeKind.Array(el, None), span: span)
+                    else:
+                        el
+                    val _ = self.refuse_placeholder_callback_slot(added, written_slot, "the element")
+                case _: ()
         var slotted: [HirCallArg] = []
         for i in 0..args.len():
             val arg: HirCallArg = args[i]
@@ -1395,19 +1410,57 @@ impl HirLowering:
                 case _: ()
         -1
 
-    me lower_hir_if_chain_arms(arms: [IfArm]) -> [HirIfArm]:
+    me name_if_val_shadow_v1(symbol_id: i64):
+        """The interpreter finds a variable by name, and the `else` of
+        `if val x` runs while the absent `x` is still in its innermost scope.
+        A binding that hides an outer `x` is therefore stored as `x~`, one
+        nested in it as `x~~`; source code can write neither."""
+        val name = self.symbols.symbol_name_scalar_raw(symbol_id)
+        val block_scope = self.symbols.current_scope
+        self.leave_if_val_scope_v1()
+        val hidden = self.symbols.lookup_or_invalid(name)
+        self.symbols.current_scope = block_scope
+        if not hidden.is_valid() or hidden.id == symbol_id: return
+        val hidden_name = self.symbols.symbol_name_scalar_raw(hidden.id)
+        val base = if hidden_name.ends_with("~"): hidden_name else: name
+        self.symbols.rename_symbol(SymbolId(id: symbol_id), base + "~")
+
+    me take_if_val_scope_v1() -> bool:
+        """True for the `if` of an `if val x = e`: the parser writes it as the
+        block `val x = e; if x != nil: .. else: ..`."""
+        val bound = self.if_val_scope >= 0 and self.if_val_scope == self.symbols.current_scope.id
+        self.if_val_scope = -1
+        bound
+
+    me lower_if_condition_v1(cond: Expr, binds: bool) -> HirExpr:
+        """With `binds` the condition is the `x != nil` of an `if val`: `x` holds
+        the payload, and a payload that is `None` itself is still a hit."""
+        var lowered = self.lower_hir_expr(cond)
+        lowered.implicit_option_binding = binds
+        self.check_char_condition(lowered)
+        lowered
+
+    me leave_if_val_scope_v1():
+        """After the first arm `x` is not bound: an `elif` or `else` sees the
+        names around the block. The caller puts the scope back."""
+        match self.symbols.scopes[self.symbols.current_scope.id].parent:
+            case Some(outer): self.symbols.current_scope = outer
+            case None: ()
+
+    me lower_hir_if_chain_arms(arms: [IfArm], binds: bool) -> [HirIfArm]:
+        """With `binds` the arms after the first one, and what the caller lowers
+        next, are outside the scope of the `if val` name."""
         # Iterate through a typed parameter so native lowering reads the
         # runtime array elements rather than indexing the enum binder.
         var hir_arms: [HirIfArm] = []
         for arm_value in arms:
             val arm: IfArm = arm_value
-            val arm_hir_cond = self.lower_hir_expr(arm.cond)
-            self.check_char_condition(arm_hir_cond)
             hir_arms = hir_arms.push(HirIfArm(
-                cond: arm_hir_cond,
+                cond: self.lower_if_condition_v1(arm.cond, binds and hir_arms.is_empty()),
                 then_: self.lower_hir_block(arm.then_),
                 span: arm.span
             ))
+            if binds and hir_arms.len() == 1: self.leave_if_val_scope_v1()
         hir_arms
 
     me lower_hir_expr(e: Expr) -> HirExpr:
@@ -1876,12 +1929,16 @@ impl HirLowering:
                     if cfg_when_chain_is_marker(if_arms_t):
                         val marker_else: Block? = else_
                         return self.lower_cfg_when_chain(if_arms_t, marker_else, e.span)
-                    val hir_arms = self.lower_hir_if_chain_arms(if_arms_t)
+                    val block_scope = self.symbols.current_scope
+                    val hir_arms = self.lower_hir_if_chain_arms(if_arms_t, self.take_if_val_scope_v1())
                     # ANY-transport: else_ is Block? (composite option); rebind
                     # before the if-val destructure (p2_add cycle-65/66 class).
                     val else_opt: Block? = else_
                     if val else_block_src = else_opt:
-                        return self.literal_arms_expr_v1(HirExprKind.IfChain(hir_arms, self.lower_hir_block(else_block_src)), e.span)
+                        val chain_else = self.lower_hir_block(else_block_src)
+                        self.symbols.current_scope = block_scope
+                        return self.literal_arms_expr_v1(self.accessor_arms_v1(HirExprKind.IfChain(hir_arms, chain_else), e.span), e.span)
+                    self.symbols.current_scope = block_scope
                     return HirExpr(kind: HirExprKind.IfChain(hir_arms, None), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: e.span), span: e.span)
                 case _:
                     pass
@@ -1893,12 +1950,16 @@ impl HirLowering:
                     if cfg_when_chain_is_marker([single_arm]):
                         val single_else: Block? = else_
                         return self.lower_cfg_when_chain([single_arm], single_else, e.span)
-                    val hir_cond = self.lower_hir_expr(cond)
-                    self.check_char_condition(hir_cond)
+                    val binds = self.take_if_val_scope_v1()
+                    val hir_cond = self.lower_if_condition_v1(cond, binds)
                     val hir_then = self.lower_hir_block(then_)
                     val else_opt: Block? = else_
                     if val else_block_src = else_opt:
-                        return self.literal_arms_expr_v1(HirExprKind.If(hir_cond, hir_then, self.lower_hir_block(else_block_src)), e.span)
+                        val block_scope = self.symbols.current_scope
+                        if binds: self.leave_if_val_scope_v1()
+                        val hir_else = self.lower_hir_block(else_block_src)
+                        self.symbols.current_scope = block_scope
+                        return self.literal_arms_expr_v1(self.accessor_arms_v1(HirExprKind.If(hir_cond, hir_then, hir_else), e.span), e.span)
                     return HirExpr(
                         kind: HirExprKind.If(hir_cond, hir_then, None),
                         has_type_: false,
@@ -2065,7 +2126,7 @@ impl HirLowering:
                 HirExprKind.BoolLit(value)
 
             case ExprKind.ArrayLit(elements):
-                val hir_elements = self.lower_expr_list(elements)
+                val hir_elements: [HirExpr] = self.float_list_elements_v1(self.lower_expr_list(elements), e.span)
                 if not hir_elements.is_empty():
                     val homogeneous_element_type = self.homogeneous_typed_array_element_type(hir_elements, e.span)
                     match homogeneous_element_type.kind:
@@ -2173,7 +2234,7 @@ impl HirLowering:
                         # `use m.{x as y}`: y names m's variable; x may be
                         # another variable of this module.
                         if found_def.kind == SymbolKind.Const or found_def.kind == SymbolKind.Variable:
-                            display_name = ident_name_t
+                            display_name = if found_def.name.ends_with("~"): found_def.name else: ident_name_t
                             # A `use` inside a function names a variable that
                             # the module scope may name otherwise.
                             val owner = found_def.defining_module ?? ""
@@ -2245,24 +2306,28 @@ impl HirLowering:
                         if val base_type = index_base_type:
                             match base_type.kind:
                                 case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
+                                    val _ = self.refuse_placeholder_callback(lowered_index, "the index")
                                     if index_is_range:
+                                        # `xs[a..b]` is a list of the same elements.
                                         return HirExpr(
                                             kind: HirExprKind.Index(lowered_base, lowered_index),
-                                            has_type_: false,
-                                            type_: HirType(kind: HirTypeKind.Unit, span: e.span),
+                                            has_type_: true,
+                                            type_: HirType(kind: HirTypeKind.Array(element, None), span: e.span),
                                             span: e.span)
                                     return HirExpr(
                                         kind: HirExprKind.Index(lowered_base, lowered_index),
                                         has_type_: true,
                                         type_: element,
                                         span: e.span)
-                                case HirTypeKind.Dict(_, value):
+                                case HirTypeKind.Dict(key_type, value):
+                                    val _ = self.refuse_placeholder_callback_slot(lowered_index, key_type, "the dictionary key")
                                     return HirExpr(
                                         kind: HirExprKind.Index(lowered_base, lowered_index),
                                         has_type_: true,
                                         type_: value,
                                         span: e.span)
                                 case HirTypeKind.Tuple(tuple_elements):
+                                    val _ = self.refuse_placeholder_callback(lowered_index, "the index")
                                     # `t[0]` on a tuple: only a literal slot
                                     # names one element type; a runtime index
                                     # over a mixed tuple stays untyped.
@@ -2275,6 +2340,21 @@ impl HirLowering:
                                                     type_: tuple_elements[tuple_slot],
                                                     span: e.span)
                                         case _: ()
+                                case HirTypeKind.Str:
+                                    val _ = self.refuse_placeholder_callback(lowered_index, "the index")
+                                case _: ()
+                        else:
+                            var inferred_base = self.binding_kind_type(lowered_base.kind, e.span)
+                            val base_unknown = match inferred_base.kind:
+                                case HirTypeKind.Error | HirTypeKind.Infer(_, _): true
+                                case _: false
+                            if base_unknown:
+                                inferred_base = self.written_value_type(lowered_base)
+                            match inferred_base.kind:
+                                case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Tuple(_) | HirTypeKind.Str:
+                                    val _ = self.refuse_placeholder_callback(lowered_index, "the index")
+                                case HirTypeKind.Dict(key_type, _):
+                                    val _ = self.refuse_placeholder_callback_slot(lowered_index, key_type, "the dictionary key")
                                 case _: ()
                         HirExprKind.Index(lowered_base, lowered_index)
 
@@ -2333,8 +2413,8 @@ impl HirLowering:
                 val cast_operand = self.lower_hir_expr(operand)
                 val cast_target = self.lower_type(target_type)
                 # `raw as Unit` for a declared `unit Name: T as sfx`: a unit is
-                # lowered to the one-field record `Name { value: T }`, so the cast
-                # is that record's construction, the same value `Name(raw)` builds.
+                # the one-field record `Name { value: T }`, so the cast is that
+                # record's construction, the same value `Name(raw)` builds.
                 # Bug: unit_from_primitive_construction_unsupported_runtime_2026-11-15.
                 match target_type.kind:
                     case TypeKind.Named(_, unit_args):
@@ -2357,8 +2437,9 @@ impl HirLowering:
                                     case _: false
                                 if same_unit:
                                     return cast_operand
-                            val unit_fields: [(text, HirExpr)] = [("value", cast_operand)]
-                            return HirExpr(kind: HirExprKind.StructLit(cast_target, unit_fields),
+                            # The consumers build the record from `raw as T`: an operand
+                            # of unknown type can be that unit already.
+                            return HirExpr(kind: HirExprKind.Cast(cast_operand, cast_target),
                                 has_type_: true, type_: cast_target, span: e.span)
                     case _: ()
                 # `T? as <number or bool>` outside `unsafe` is a type error, never a
@@ -2521,10 +2602,6 @@ impl HirLowering:
                             val order_left_type: HirType = self.binding_source_type(lowered_left)
                             val order_right_type: HirType = self.binding_source_type(lowered_right)
                             if hir_type_is_u64(order_left_type) or hir_type_is_u64(order_right_type):
-                                # `/` and `%` of a signed value and a u64 have no
-                                # result that is right for a negative value: the
-                                # seed reads the signed side as a u64 (-10 / 5 is
-                                # 3689348814741910321). Refused until one side is cast.
                                 val is_div_mod = match hir_op:
                                     case HirBinOp.Div | HirBinOp.Mod: true
                                     case _: false
@@ -2532,11 +2609,8 @@ impl HirLowering:
                                 # inferred types too): inference does not run on every path. The
                                 # semantic check runs it only when lowering is clean, and callers
                                 # that lower to MIR directly never reach the typecheck gate.
-                                if is_div_mod:
-                                    val signed_left = hir_type_is_signed_int(order_left_type) and not hir_is_plain_int_literal(lowered_left.kind)
-                                    val signed_right = hir_type_is_signed_int(order_right_type) and not hir_is_plain_int_literal(lowered_right.kind)
-                                    if signed_left or signed_right:
-                                        self.error("E-HIR-MIXED-SIGN-DIV: `/` and `%` between a signed integer and a u64 have no sound result for a negative value; cast one side (`len() as u64`, or `y as i64`)", e.span)
+                                if is_div_mod and hir_mixed_sign_div(lowered_left.kind, order_left_type, lowered_right.kind, order_right_type):
+                                    self.error(HIR_MIXED_SIGN_DIV_MESSAGE, e.span)
                                 # A plain literal beside a u64 is a u64.
                                 order_left = self.int_typed_operand_v1(lowered_left, if hir_is_plain_int_literal(lowered_left.kind): order_right_type else: order_left_type)
                                 order_right = self.int_typed_operand_v1(lowered_right, if hir_is_plain_int_literal(lowered_right.kind): order_left_type else: order_right_type)
@@ -2654,8 +2728,12 @@ impl HirLowering:
                 # The scrutinee is lowered FIRST and OUTSIDE every arm scope:
                 # it is evaluated before any pattern matches, so it must never
                 # see an arm's pattern bindings.
-                val hir_scrutinee = self.lower_hir_expr(scrutinee)
-                val match_subject_type = self.declared_match_subject_type(hir_scrutinee)
+                var hir_scrutinee = self.lower_hir_expr(scrutinee)
+                var match_subject_type = self.declared_match_subject_type(hir_scrutinee)
+                # No arm for the empty value: match the value itself. An empty one stops there.
+                if val present_type = self.arms_take_present_value_v1(arms, match_subject_type):
+                    hir_scrutinee = HirExpr(kind: HirExprKind.Unwrap(hir_scrutinee), has_type_: true, type_: present_type, span: hir_scrutinee.span)
+                    match_subject_type = Some(present_type)
                 # One invocation-owned description, shared by all arm/Or
                 # binders. Recursive matches prepare their own local value.
                 val union_pattern_context = self.prepare_source_union_match_v1(match_subject_type, arms)
@@ -2709,11 +2787,18 @@ impl HirLowering:
                 # on text or on a tuple into nested tests. That alone does not
                 # repair a literal arm beside a u64 in such a match: the value
                 # is still signed on both lanes (open, see the row).
-                val literal_arms: [HirMatchArm] = match self.u64_literal_arms_kind_v1(HirExprKind.MatchCase(hir_scrutinee, hir_arms), e.span):
+                val literal_arms: [HirMatchArm] = match self.u64_literal_arms_kind_v1(self.accessor_arms_v1(HirExprKind.MatchCase(hir_scrutinee, hir_arms), e.span), e.span):
                     case HirExprKind.MatchCase(_, typed_arms): typed_arms
                     case _: hir_arms
                 # An integer arm beside a float arm is converted (decision 26).
-                self.build_match_expr(hir_scrutinee, self.float_join_match_arms_v1(literal_arms, e.span), scrutinee.span)
+                val joined_arms: [HirMatchArm] = self.float_join_match_arms_v1(literal_arms, e.span)
+                val read_scrutinee: HirExpr = self.matched_accessor_v1(hir_scrutinee, hir_arms, e.span)
+                val match_kind = self.build_match_expr(read_scrutinee, joined_arms, scrutinee.span)
+                val optional_join: HirType = self.optional_join_type_v1(self.join_arm_blocks_v1(HirExprKind.MatchCase(hir_scrutinee, joined_arms)), e.span)
+                match optional_join.kind:
+                    case HirTypeKind.Error: ()
+                    case _: return self.typed_join_expr_v1(match_kind, optional_join, e.span)
+                match_kind
 
             case ExprKind.Lambda(params, body):
                 val lam_params_t: [LambdaParam] = params
@@ -2770,12 +2855,15 @@ impl HirLowering:
                     lam_param_i = lam_param_i + 1
                 # Only this lambda's own annotation may constrain its result.
                 val enclosing_return_type = self.contextual_integer_return_type
+                val enclosing_declared_return_type = self.declared_return_type
                 self.contextual_integer_return_type = lambda_return_type
+                self.declared_return_type = lambda_return_type
                 var hir_body = self.lower_hir_expr(body)
                 if val declared = lambda_return_type:
                     hir_body = hir_float_slot_literal_v1(hir_body, declared, self)
                     self.validate_contextual_integer_slot(hir_body, declared)
                 self.contextual_integer_return_type = enclosing_return_type
+                self.declared_return_type = enclosing_declared_return_type
                 self.closure_first_symbol_id = enclosing_first_symbol_id
                 self.strict_closure_first_symbol_id = enclosing_strict_first_symbol_id
                 self.symbols.pop_scope()

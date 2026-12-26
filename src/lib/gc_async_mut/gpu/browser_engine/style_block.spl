@@ -41,6 +41,7 @@ use std.gc_async_mut.gpu.browser_engine.style_block_resolve.{
 use std.gc_async_mut.gpu.browser_engine.style_property_id.{
     declaration_from_name_value, apply_declarations, property_id_from_name,
     PROPERTY_ID_UNKNOWN}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation_values.{web_find_from}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_style.{
     computed_style_hot_from, renderer_default_style}
 
@@ -497,14 +498,13 @@ pub fn process_style_blocks_result(root: BeDomNode, html: text) -> BeDomNode:
 # =========================================================================
 
 pub fn sb_find(s: text, target: text, start: i64) -> i64:
-    var i = start
-    val tlen = target.byte_len()
-    val slen = s.byte_len()
-    while i + tlen <= slen:
-        if s.slice(i, i + tlen) == target:
-            return i
-        i = i + 1
-    999999999
+    # One native search. Cutting a text at every byte to compare it kept 1.7 MB per
+    # drawn frame in the SimpleOS desktop, whose kernel heap has no collector.
+    if target == "":
+        # web_find_from answers `start` also past the end of the text.
+        return if start <= s.byte_len(): start else: 999999999
+    val found = web_find_from(s, target, start as i32)
+    if found < 0: 999999999 else: found as i64
 
 pub fn sb_split_char(s: text, delimiter: text) -> [text]:
     # char_at() is character-indexed while slice()/len() are byte-indexed
@@ -513,16 +513,17 @@ pub fn sb_split_char(s: text, delimiter: text) -> [text]:
     # non-ASCII input. Byte-slicing per character also cost an O(i) walk
     # per call under char_at() (it decodes from the string start each
     # time), turning this whole selector-splitting pass quadratic; using
-    # slice(i, i+1) for detection plus one bulk slice(seg_start, idx) per
+    # byte_at(i) for detection plus one bulk slice(seg_start, idx) per
     # segment (instead of a StringBuilder filled one byte at a time) makes
-    # both the correctness and the asymptotic cost right.
+    # both the correctness and the asymptotic cost right. A slice(i, i+1) per
+    # byte would leave a text behind for each of them.
+    val wanted = if delimiter.byte_len() == 1: delimiter.byte_at(0) as i64 else: -1
     var parts: [text] = []
     var seg_start = 0
     var idx = 0
     val len = s.byte_len()
-    while idx < len and parts.len() < 256:
-        val ch = s.slice(idx, idx + 1)
-        if ch == delimiter:
+    while idx < len:
+        if s.byte_at(idx) as i64 == wanted:
             parts.push(s.slice(seg_start, idx))
             seg_start = idx + 1
         idx = idx + 1
@@ -537,13 +538,13 @@ pub fn sb_split_selector_list(s: text) -> [text]:
     var idx = 0
     var paren_depth = 0
     val len = s.byte_len()
-    while idx < len and parts.len() < 256:
-        val ch = s.slice(idx, idx + 1)
-        if ch == "(":
+    while idx < len:
+        val ch = s.byte_at(idx) as i64
+        if ch == 40:  # (
             paren_depth = paren_depth + 1
-        elif ch == ")" and paren_depth > 0:
+        elif ch == 41 and paren_depth > 0:  # )
             paren_depth = paren_depth - 1
-        elif ch == "," and paren_depth == 0:
+        elif ch == 44 and paren_depth == 0:
             parts.push(s.slice(seg_start, idx))
             seg_start = idx + 1
         idx = idx + 1
@@ -558,8 +559,8 @@ pub fn sb_split_ws(s: text) -> [text]:
     var idx = 0
     val len = s.byte_len()
     while idx < len:
-        val ch = s.slice(idx, idx + 1)
-        if ch == " " or ch == "\t" or ch == "\n" or ch == "\r":
+        val ch = s.byte_at(idx) as i64
+        if ch == 32 or ch == 9 or ch == 10 or ch == 13:
             if idx > seg_start:
                 parts.push(s.slice(seg_start, idx))
             seg_start = idx + 1
@@ -573,12 +574,12 @@ pub fn sb_skip_ws_comments(s: text, start: i64) -> i64:
     var pos = start
     val slen = s.byte_len()
     while pos < slen:
-        val ch = s.slice(pos, pos + 1)
-        if ch == " " or ch == "\t" or ch == "\n" or ch == "\r":
+        val ch = s.byte_at(pos) as i64
+        if ch == 32 or ch == 9 or ch == 10 or ch == 13:
             pos = pos + 1
             continue
         # CSS comment: /* ... */
-        if pos + 1 < slen and s.slice(pos, pos + 2) == "/*":
+        if ch == 47 and pos + 1 < slen and s.byte_at(pos + 1) as i64 == 42:
             val end = sb_find(s, "*/", pos + 2)
             if end < 999999999:
                 pos = end + 2
@@ -624,21 +625,19 @@ pub fn sb_parse_int(s: text) -> i32:
     result
 
 pub fn find_matching_brace(text_val: text, open: i32) -> i32:
-    # See sb_split_char above: char_at()'s character-indexing mismatches
-    # slice()/len()'s byte-indexing, so brace matching through non-ASCII
-    # CSS content (e.g. content: "café") would silently stop early.
+    # Byte offsets throughout, from brace to brace; no text is cut on the way.
     var depth = 0
-    var pos = open
-    val len = text_val.byte_len()
-    while pos < len:
-        val ch = text_val.slice(pos, pos + 1)
-        if ch == "{":
+    var next_open = web_find_from(text_val, "{", open)
+    var next_close = web_find_from(text_val, "}", open)
+    while next_close >= 0:
+        if next_open >= 0 and next_open < next_close:
             depth = depth + 1
-        elif ch == "}":
+            next_open = web_find_from(text_val, "{", next_open + 1)
+        else:
             depth = depth - 1
             if depth == 0:
-                return pos
-        pos = pos + 1
+                return next_close
+            next_close = web_find_from(text_val, "}", next_close + 1)
     999999999
 
 # Byte index of the `)` that closes the `(` at `open`, or 999999999.
@@ -647,10 +646,10 @@ pub fn sb_find_matching_paren(s: text, open: i64) -> i64:
     var idx = open
     val len = s.byte_len()
     while idx < len:
-        val ch = s.slice(idx, idx + 1)
-        if ch == "(":
+        val ch = s.byte_at(idx) as i64
+        if ch == 40:  # (
             depth = depth + 1
-        elif ch == ")":
+        elif ch == 41:  # )
             depth = depth - 1
             if depth == 0:
                 return idx

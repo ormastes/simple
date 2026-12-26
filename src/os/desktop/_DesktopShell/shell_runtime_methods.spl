@@ -183,7 +183,8 @@ impl DesktopShell:
                 baremetal_input_ingress_legacy_ready(input_handle)
             val hardware_event_ready = backend_event_ready or legacy_ps2_ready
             if not hardware_event_ready and not queued_input_active:
-                if remote_bootstrap_polls_left > 0 or remote_event_polls_left > 0 or program_provider_has_programs():
+                # remote_dirty: the last program is gone, but its window is still on the screen.
+                if remote_bootstrap_polls_left > 0 or remote_event_polls_left > 0 or program_provider_has_programs() or remote_dirty:
                     val poll_now_us = boot_monotonic_now_us()
                     var poll_due = false
                     if poll_now_us > 0:
@@ -379,7 +380,8 @@ impl DesktopShell:
                         0x0E: 8u32
                         0x0F: 9u32
                         0x1C: 13u32
-                        _: ascii_code_for_key(key_name)
+                        # a key with a name of its own (an arrow, F1) has the library's code
+                        _: if key_name.len() == 1: ascii_code_for_key(key_name) else: ps2_set1_to_canon(remote_key_scancode.to_i64()).to_u32()
                     self.wm.send_input_to_owner(
                         remote_key_window_id.to_u64(),
                         WmInputEvent.key_down(
@@ -534,20 +536,32 @@ impl DesktopShell:
                             surface.content_handle
                         )
                         if registry_index >= 0:
-                            var session = UISession.new(
-                                compositor.gui_content_trees[registry_index]
-                            )
+                            val win_id_i64 = surface.id as i64
                             val focused_id = compositor.gui_content_focused_ids[registry_index]
-                            if focused_id != "":
-                                session.dispatch(UIEvent.FocusEvent(
-                                    focused_id, "focus"
-                                ))
-                            touched_gui_engines = true
-                            frames.push(gui_engines.render_selected(
-                                session, surface.id.to_text(), "", 0, 0,
-                                content_w, content_h, scene_revision,
-                                surface.content_revision, [], "cpu"
-                            ).frame)
+                            # Every change of the tree raises the revision; the
+                            # focused widget stands in the slot of the HTML.
+                            val drawn_from = KeptContentInputs(
+                                window_id: win_id_i64, theme: active_wm_theme_id(), title: surface.title, html: focused_id,
+                                width: content_w, height: content_h, scroll_y: 0, revision: surface.content_revision)
+                            val kept_idx = self.kept_content.index_for(drawn_from)
+                            if kept_idx >= 0:
+                                frames.push(self.kept_content.frame_at(kept_idx, scene_revision))
+                            else:
+                                var session = UISession.new(
+                                    compositor.gui_content_trees[registry_index]
+                                )
+                                if focused_id != "":
+                                    session.dispatch(UIEvent.FocusEvent(
+                                        focused_id, "focus"
+                                    ))
+                                touched_gui_engines = true
+                                val drawn_frame = gui_engines.render_selected(
+                                    session, surface.id.to_text(), "", 0, 0,
+                                    content_w, content_h, scene_revision,
+                                    surface.content_revision, [], "cpu"
+                                ).frame
+                                frames.push(drawn_frame)
+                                self.kept_content.keep(drawn_from, drawn_frame)
                     elif surface.content_kind == WM_CONTENT_KIND_WEB_DOCUMENT:
                         val installed_theme_id = active_wm_theme_id()
                         val content_theme_id = if installed_theme_id != "":
@@ -557,34 +571,25 @@ impl DesktopShell:
                         val render_h = content_paint_full_height(
                             content_h, surface.scroll_y
                         )
-                        var cache_index = -1
-                        var cache_scan = 0
-                        while cache_scan < self.baremetal_web_cache_ids.len():
-                            if self.baremetal_web_cache_ids[cache_scan] == surface.id as i64:
-                                cache_index = cache_scan
-                            cache_scan = cache_scan + 1
-                        var cache = if cache_index >= 0:
-                            self.baremetal_web_caches[cache_index]
+                        val win_id_i64 = surface.id as i64
+                        val drawn_from = KeptContentInputs(
+                            window_id: win_id_i64, theme: content_theme_id, title: surface.title, html: surface.content_html,
+                            width: content_w, height: render_h, scroll_y: surface.scroll_y, revision: surface.content_revision)
+                        val kept_idx = self.kept_content.index_for(drawn_from)
+                        if kept_idx >= 0:
+                            frames.push(self.kept_content.frame_at(kept_idx, scene_revision))
                         else:
-                            WebRenderPixelArtifactCache.create(content_w, render_h, "software")
-                        if cache.width != content_w or cache.height != render_h:
-                            if cache.pixel_cache.last_pixels.len() > 0:
-                                heap_release_sole_u32_array(cache.pixel_cache.last_pixels)
-                            cache = WebRenderPixelArtifactCache.create(content_w, render_h, "software")
-                        val content_revision = simple_web_content_revision_with_theme(
-                            content_theme_id, surface.title, surface.content_html,
-                            content_w, content_h, surface.scroll_y
-                        )
-                        frames.push(simple_web_content_frame_cached(
-                            cache, "{surface.id}", scene_revision, content_revision,
-                            content_theme_id, surface.title, surface.content_html,
-                            content_w, content_h, surface.scroll_y
-                        ))
-                        if cache_index >= 0:
-                            self.baremetal_web_caches[cache_index] = cache
-                        else:
-                            self.baremetal_web_cache_ids.push(surface.id as i64)
-                            self.baremetal_web_caches.push(cache)
+                            val content_revision = simple_web_content_revision_with_theme(
+                                content_theme_id, surface.title, surface.content_html,
+                                content_w, content_h, surface.scroll_y
+                            )
+                            val built_frame = simple_web_content_frame(
+                                "{surface.id}", scene_revision, content_revision,
+                                content_theme_id, surface.title, surface.content_html,
+                                content_w, content_h, surface.scroll_y
+                            )
+                            frames.push(built_frame)
+                            self.kept_content.keep(drawn_from, built_frame)
                     elif surface.content_kind == WM_CONTENT_KIND_PIXEL_SURFACE:
                         val length = pixel_content_store_length(
                             self.compositor.pixel_content_registry_addr,
@@ -683,20 +688,6 @@ impl DesktopShell:
             tray: tray
         )
 
-    me _evict_baremetal_web_cache(window_id: i64):
-        """Release and drop retained baremetal web pixel cache entries on window close."""
-        var kept_ids: [i64] = []
-        var kept_caches: [WebRenderPixelArtifactCache] = []
-        var i: i64 = 0
-        while i < self.baremetal_web_cache_ids.len():
-            val cid = self.baremetal_web_cache_ids[i]
-            val cache = self.baremetal_web_caches[i]
-            if cid == window_id:
-                if cache.pixel_cache.last_pixels.len() > 0:
-                    heap_release_sole_u32_array(cache.pixel_cache.last_pixels)
-            else:
-                kept_ids.push(cid)
-                kept_caches.push(cache)
-            i = i + 1
-        self.baremetal_web_cache_ids = kept_ids
-        self.baremetal_web_caches = kept_caches
+    me _evict_content_frame(window_id: i64):
+        """Give back and drop the kept content picture of a closed window."""
+        self.kept_content.drop_window(window_id)

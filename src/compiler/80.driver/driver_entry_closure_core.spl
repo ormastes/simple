@@ -3,7 +3,7 @@
 use std.nogc_async_mut.sosix.environment.{sosix_env_get_nullable}
 use std.io_runtime.{file_read_nullable, file_read_result, dir_exists, env_get_opt}
 use compiler.common.driver_source_file.{SourceFile, source_file_coverage_identity}
-use compiler.common.module_path_naming.{module_logical_name_from_path, module_canonical_fold_name,
+use compiler.common.module_path_naming.{module_logical_name_from_path, module_canonical_fold_name, module_canonical_name_from_physical_v1,
     module_numbered_compiler_candidates_v1}
 use compiler.common.source_root_resolution.{SourceRootResolutionV1,
     source_root_numbered_candidate_v1, source_root_numbered_match_v1,
@@ -679,7 +679,7 @@ fn _driver_module_name_collision_advice_v1(first: text, second: text, module_nam
     # Two files are one module either by accident (rename) or because a composition
     # overlay and the file it replaces both entered the closure (nothing to rename).
     for path in [first, second]:
-        if driver_module_owner_filename_v1(module_name, path) == module_name:
+        if _driver_overlay_stands_for_v1(module_name, path):
             val replaced = if path == first: second else: first
             return "'{path}' is a composition overlay selected by source root '" +
                 _driver_module_source_root_v1(path, module_name) + "' and replaces '{replaced}' of source root '" +
@@ -916,7 +916,7 @@ fn _driver_module_aliases_with_closure(
         # Fold numeric tier aliases only after the physical source has been
         # proven to belong to the repository root. External `dot.1` / `dot.2`
         # sources keep distinct names matching LLVM's requested entry name.
-        val canonical = if repository_source: _driver_canonical_module_name(physical) else: physical
+        val canonical = if repository_source: module_canonical_name_from_physical_v1(physical) else: physical
         var names: [text] = []
         # A composition overlay keeps its `compositions.<overlay>.*` name here:
         # whether it IS the module it stands in for depends on the ordered
@@ -926,6 +926,9 @@ fn _driver_module_aliases_with_closure(
         names = _driver_push_unique_module_name(names, physical)
         if repository_source:
             names = _driver_push_unique_module_name(names, _driver_canonical_module_name(module_name))
+            # The doubled spelling of a repeated tier (`compiler.blocks.blocks.x`)
+            # stays importable.
+            names = _driver_push_unique_module_name(names, _driver_canonical_module_name(physical))
         # `src/std -> lib`: a file actually walked THROUGH the symlink derives a
         # `std.*` spelling, and both twins must then exist so sibling lookup can
         # cross them. CONDITIONAL on this file really having a `std.` spelling
@@ -2077,6 +2080,40 @@ fn _driver_dotted_application_candidates_v1(module_path: text) -> [text]:
     candidates
 
 
+# Directory a packaged importer resolves from, "" for every other importer. The
+# MC/DC probe owner is imported by the compiler, not by the file that names it,
+# so with a package it always is a packaged import.
+fn _driver_packaged_importer_v1(module_path: text, entry_dir: text) -> text:
+    val prefix = _driver_packaged_prefix_v1()
+    if prefix == "": return ""
+    if module_path == "std.nogc_sync_mut.mcdc.static_probe" or
+            module_path == "std.nogc_sync_mut.mcdc.dynamic_probe":
+        return prefix + "src/lib"
+    val importer = _driver_canonical_source_path(entry_dir)
+    if (importer + "/").starts_with(prefix + "src/"): importer else: ""
+
+# Modules are bound by name. When `owner` already has the name a packaged and a
+# project importer spell alike, one of them would silently get the other's file.
+# "" or the refusal, for `importer_dir` importing `spelled` as `file`.
+pub fn driver_packaged_name_conflict_v1(spelled: text, importer_dir: text, file: text, owner: text) -> text:
+    val prefix = _driver_packaged_prefix_v1()
+    if prefix == "" or owner == "": return ""
+    # Physical keys: a relative or `..` spelling still is the package's file.
+    val file_key = _driver_physical_source_key(file)
+    val owner_key = _driver_physical_source_key(owner)
+    val package_src = _driver_physical_source_key(prefix + "src") + "/"
+    if owner_key == file_key or owner_key.starts_with(package_src) == file_key.starts_with(package_src): return ""
+    "PACKAGE_MODULE_NAME_CONFLICT: import '{spelled}' in '{importer_dir}' is '{file}', but '{owner}' is already imported by that name; the installed library and the project both have it, rename the project file"
+
+# The declared roots that may answer an importer. For a packaged module only a
+# composition overlay may: a project file of the same name is an accident.
+fn _driver_importer_source_roots_v1(module_path: text, source_roots: [text], entry_dir: text) -> [text]:
+    if _driver_packaged_importer_v1(module_path, entry_dir) == "": return source_roots
+    var overlays: [text] = []
+    for root in source_roots:
+        if _driver_composition_root_name_v1(root) != "": overlays.push(root)
+    overlays
+
 # A packaged module sees only `<package>/src/`, the tree the package authority
 # judges. Nothing beside it answers: not `<package>/compiler/..`, not a file a
 # relative import climbs to, not the working directory.
@@ -2096,11 +2133,9 @@ fn _driver_resolve_packaged_import_v1(module_path: text, importer: text, source_
 
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _driver_resolve_entry_import_exact", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 fn _driver_resolve_entry_import_exact(module_path: text, entry_dir: text) -> text:
-    val package_prefix = _driver_packaged_prefix_v1()
-    if package_prefix != "":
-        val importer = _driver_canonical_source_path(entry_dir)
-        if (importer + "/").starts_with(package_prefix + "src/"):
-            return _driver_resolve_packaged_import_v1(module_path, importer, package_prefix + "src/")
+    val packaged_importer = _driver_packaged_importer_v1(module_path, entry_dir)
+    if packaged_importer != "":
+        return _driver_resolve_packaged_import_v1(module_path, packaged_importer, _driver_packaged_prefix_v1() + "src/")
 
     val relative = _driver_resolve_relative_entry_import(module_path, entry_dir)
     if relative != "":
@@ -2298,12 +2333,13 @@ pub fn _driver_resolve_source_root_entry_import_from_v1(module_path: text, sourc
             _g_resolved_source_root_import_cache[cache_key] = encoded
     selected
 
-fn _driver_resolve_source_root_entry_import_scratch_v1(module_path: text, source_roots: [text], entry_dir: text) -> SourceRootResolutionV1:
+fn _driver_resolve_source_root_entry_import_scratch_v1(module_path: text, declared_roots: [text], entry_dir: text) -> SourceRootResolutionV1:
     # Match native-build's ordered explicit-root contract before probing the
     # checkout. A composition overlay is authoritative for the module it owns;
     # re-resolving that name in src/ silently restores an excluded provider.
     # Relative imports remain owned by their importing file, not overlays.
     if module_path.starts_with("."): return SourceRootResolutionV1.Missing
+    val source_roots = _driver_importer_source_roots_v1(module_path, declared_roots, entry_dir)
     var probe = module_path
     while probe != "":
         val segments = probe.split(".")
@@ -2522,13 +2558,21 @@ pub fn driver_module_owner_filename_v1(module_name: text, path: text) -> text:
     """What HIR stamps as `defining_module` on the module's declarations.
 
     A path everywhere, because it folds to the module's own name -- except for
-    a selected composition overlay, whose path folds to `compositions.<x>.M`
-    while the module (and every importer's symbol) is M. There the name itself
-    is the owner; its surface still carries the source path."""
-    if not path.contains("compositions"): return path
+    a selected composition overlay (`compositions.<x>.M`) and for a file below
+    a linked directory (`src/app/t32_cli` -> `examples/...`), whose module and
+    every importer's symbol are named after the real directory. There the name
+    itself is the owner; its surface still carries the source path."""
+    val lexical = _driver_canonical_module_name(_driver_module_name_from_path(path))
+    if lexical == module_name: return path
+    if _driver_overlay_stands_for_v1(module_name, path): return module_name
+    val (physical, repository_source) = _driver_physical_module_identity(path, "")
+    if repository_source and _driver_canonical_module_name(physical) == module_name: module_name else: path
+
+fn _driver_overlay_stands_for_v1(module_name: text, path: text) -> bool:
+    if not path.contains("compositions"): return false
     val overlay = driver_composition_overlay_module_name_v1(
         _driver_canonical_module_name(_driver_module_name_from_path(path)))
-    if overlay != "" and overlay == module_name: module_name else: path
+    overlay != "" and overlay == module_name
 
 pub fn driver_closure_file_from_selection_v1(
     selected: SourceRootResolutionV1, module_path: text, importer_dir: text

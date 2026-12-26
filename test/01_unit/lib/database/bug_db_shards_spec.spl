@@ -241,6 +241,35 @@ describe "Bug database per-bug shards":
         val loaded = load_bug_database(path).unwrap()
         expect(status_of(loaded, "shard_b")).to_equal("{BugStatus.Closed}")
 
+    it "keeps the rows of both tables when a shard carries one table twice":
+        val root = shards_workspace()
+        val path = seed_legacy(root)
+        expect(dir_create_all(root + "/db")).to_equal(true)
+        val header = "bug_fix_claims |bug_id, state, session_id, claimed_at, heartbeat_at, prev_status, note|\n"
+        val first = "    shard_a, fixing, s1, 2026-11-05T00:00:00Z, 2026-11-05T00:00:00Z, open, \"\"\n"
+        val second = "    shard_a, released, s1, 2026-11-06T00:00:00Z, 2026-11-06T00:00:00Z, open, \"\"\n"
+        expect(file_create_exclusive(root + "/db/shard_a.sdn", header + first + "\n" + header + second)).to_equal(true)
+        val loaded = load_bug_database_checked(path).unwrap()
+        val claims: SdnTable = loaded.db.tables["bug_fix_claims"]
+        expect(claims.rows.len()).to_equal(2)
+        expect(claims.rows[0].get("state") ?? "").to_equal("fixing")
+        expect(claims.rows[1].get("state") ?? "").to_equal("released")
+
+    it "refuses a shard whose second table of one name has other columns":
+        val root = shards_workspace()
+        val path = seed_legacy(root)
+        expect(dir_create_all(root + "/db")).to_equal(true)
+        val body = "bug_scope |bug_id, a|\n    shard_a, 1\n\nbug_scope |bug_id, b|\n    shard_a, 2\n"
+        expect(file_create_exclusive(root + "/db/shard_a.sdn", body)).to_equal(true)
+        # The message names the file and the table, not a seal that is fine.
+        match load_bug_database_checked(path):
+            case Ok(_): expect("loaded").to_equal("refused")
+            case Err(e):
+                expect(e).to_contain("shard_a.sdn")
+                expect(e).to_contain("bug_scope")
+                expect(e).to_contain("different columns")
+                expect(e.contains("seal")).to_equal(false)
+
     it "maps single-shard paths to their parent db dir without doubling db/db":
         expect(bug_shard_dir("doc/08_tracking/bug/db/foo.sdn")).to_equal("doc/08_tracking/bug/db")
         expect(bug_shard_dir("doc/08_tracking/bug/bug_db.sdn")).to_equal("doc/08_tracking/bug/db")

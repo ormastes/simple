@@ -1,0 +1,77 @@
+# Purpose and audience: a walk through a table of ssod must leave nothing for each
+# row, or every login pays for all that are held when its event ends.
+# @req REQ-SSOD-HARDENING-COST
+#
+# Counts the objects that each walk makes for an account with 64 rows, alone in the
+# table and beside others up to 4,096. The two counts must be equal. A control makes
+# one text for each row and must be seen. Native only: the seed counts otherwise.
+use std.common.contracts.security.authority_v1.{AuthenticatedSessionV1, DeviceId, PrincipalId, RealmId, SessionId}
+use std.nogc_sync_mut.security.ssod.ssod_tables_v1.{RefreshFamilyRecordV1, SsodBrowserTableV1, SsodCodeRowV1, SsodCodeTableV1, SsodFamilyTableV1, SsodSessionTableV1}
+use std.nogc_sync_mut.sffi.host_heap.{heap_registry_count}
+
+val _OWN: i64 = 64
+val _ALL: i64 = 4096
+val _LATER: i64 = 1800000000
+
+class _Tables:
+    sessions: SsodSessionTableV1
+    families: SsodFamilyTableV1
+    codes: SsodCodeTableV1
+    browsers: SsodBrowserTableV1
+
+fn _fill(mut t: _Tables, from: i64, until: i64) -> bool:
+    var kept = true
+    for n in from..until:
+        val who = if n < _OWN: "alice" else: "user{n}"
+        kept = kept and t.sessions.put("sess-{n}-x", AuthenticatedSessionV1(session_id: SessionId(value: "sess-{n}-x"), realm: RealmId(value: "corp"),
+            principal: PrincipalId(value: who), device_id: DeviceId(value: "dev"), session_generation: 1, policy_revision: 1,
+            expires_at_ms: _LATER + n, revoked: false, assurance: "test"))
+        kept = kept and t.families.put("fam-{n}", RefreshFamilyRecordV1(family_id: "fam-{n}", client_id: "cli", principal_id: who,
+            session_id: "sess-{n}-x", current_token: "t", shared_part: "s", revoked: false, generation: 1, scope: "openid"))
+        kept = kept and t.codes.put("code-{n}", SsodCodeRowV1(number: n, expires_at_sec: _LATER, used: false, principal_id: who, client_id: "cli",
+            redirect_uri: "http://127.0.0.1:1/cb", nonce: "n", code_challenge: "c", session_id: "", scope: "openid"))
+        kept = kept and t.browsers.put("cookie-{n}", who, _LATER + n)
+    kept
+
+val _WALKS = ["crowd", "of_principal", "ended", "of_session", "open_codes", "drop_unused_of", "codes drop_ended", "drop_of", "make_room", "browsers drop_ended", "control"]
+
+# The objects that one walk makes, -1 for a wrong answer.
+fn _objects(mut t: _Tables, walk: text) -> i64:
+    var right = true
+    val before = heap_registry_count()
+    if walk == "crowd": right = t.sessions.crowd("alice").count == _OWN
+    elif walk == "of_principal": right = t.sessions.of_principal("alice").len() == 64
+    elif walk == "ended": right = t.sessions.ended(1).len() == 0
+    elif walk == "of_session": right = t.families.of_session("sess-1-x").len() == 1
+    elif walk == "open_codes": right = t.codes.open_codes("other", "alice").of_principal == _OWN
+    elif walk == "drop_unused_of": t.codes.drop_unused_of("nobody")
+    elif walk == "codes drop_ended": t.codes.drop_ended(1, 1)
+    elif walk == "drop_of": t.browsers.drop_of("nobody")
+    elif walk == "make_room": right = not t.browsers.make_room("alice", 65)
+    elif walk == "browsers drop_ended": t.browsers.drop_ended(1)
+    elif walk == "control": right = t.sessions.keys().len() >= 64
+    val made = heap_registry_count() - before
+    if right: made else: -1
+
+fn _count(mut t: _Tables) -> [i64]:
+    var made: [i64] = []
+    for walk in _WALKS:
+        # The first time may make what stays.
+        val _first = _objects(t, walk)
+        made.push(_objects(t, walk))
+    made
+
+fn main() -> i64:
+    var t = _Tables(sessions: SsodSessionTableV1.new(_ALL), families: SsodFamilyTableV1.new(_ALL), codes: SsodCodeTableV1.new(_ALL), browsers: SsodBrowserTableV1.new(_ALL))
+    var wrong = if _fill(t, 0, _OWN): 0 else: 1
+    val alone = _count(t)
+    if not _fill(t, _OWN, _ALL): wrong = wrong + 1
+    val beside = _count(t)
+    for at in 0.._WALKS.len():
+        val grows = beside[at] != alone[at]
+        val bad = alone[at] < 0 or beside[at] < 0 or grows != (_WALKS[at] == "control")
+        if bad: wrong = wrong + 1
+        val mark = if bad: " FAIL" else: ""
+        print "{_WALKS[at]}: {alone[at]} objects at {_OWN} rows, {beside[at]} at {_ALL}{mark}"
+    print "table walks: {_WALKS.len()} checked, {wrong} wrong"
+    if wrong == 0: 0 else: 1

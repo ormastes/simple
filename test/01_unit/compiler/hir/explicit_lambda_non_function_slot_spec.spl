@@ -1,0 +1,113 @@
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/call_arity.spl
+# @req REQ-SSPEC-UNIT
+# Bug explicit_lambda_for_non_function_parameter_accepted_native_2026-12-24:
+# passing an explicit lambda (`\x: ...` / `fn(...): ...`) or a function-valued
+# local to a place whose known type is not a function previously compiled
+# natively and used the function address as a number, text, index, or record.
+
+use std.spec.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.common.config.{Logger}
+
+val DECLS = """fn dbl(x: i64) -> i64: x * 2
+fn show(s: text) -> text: s
+fn take_opt_int(x: i64?) -> i64:
+    x ?? 0
+struct P:
+    n: i64
+class C:
+    n: i64
+    fn plus(k: i64) -> i64: self.n + k
+"""
+
+fn errors_of(name: text, body: text) -> text:
+    val parsed = parse_full_frontend(DECLS + body, name + ".spl", name, Logger(level: 0))
+    var lowering = HirLowering.with_filename(name + ".spl")
+    val _ = lowering.lower_module(parsed)
+    var msgs: [text] = []
+    for e in lowering.errors:
+        if not e.message.starts_with("[W-"):
+            msgs.push(e.message)
+    msgs.join("\n")
+
+fn main_errors(name: text, lines: [text]) -> text:
+    errors_of(name, "fn main():\n    " + lines.join("\n    ") + "\n")
+
+val LAMBDA_CODE = "E-HIR-LAMBDA-001"
+val PLACEHOLDER_CODE = "E-HIR-PLACEHOLDER-002"
+
+describe "explicit lambda and function values in non-function slots":
+    it "rejects an explicit backslash or fn lambda passed to a non-function parameter":
+        val got_bs = main_errors("el_bs_param", ["print dbl(\\x: x + 1)"])
+        expect(got_bs).to_contain(LAMBDA_CODE)
+        expect(got_bs).to_contain("parameter `x` of `dbl` (`i64`)")
+
+        val got_fn = main_errors("el_fn_param", ["print dbl(fn(x: i64): x + 1)"])
+        expect(got_fn).to_contain(LAMBDA_CODE)
+        expect(got_fn).to_contain("parameter `x` of `dbl` (`i64`)")
+
+        val got_opt = main_errors("el_opt_int", ["print take_opt_int(\\x: x + 1)"])
+        expect(got_opt).to_contain(LAMBDA_CODE)
+        expect(got_opt).to_contain("`i64?`")
+
+    it "rejects a function-valued local passed to a non-function parameter or method":
+        val got_local = main_errors("el_local_param", ["val f = \\x: x + 1", "print dbl(f)"])
+        expect(got_local).to_contain(LAMBDA_CODE)
+        expect(got_local).to_contain("parameter `x` of `dbl` (`i64`)")
+
+        val got_typed = main_errors("el_typed_local", ["val f: fn(i64) -> i64 = \\x: x + 1", "print dbl(f)"])
+        expect(got_typed).to_contain(LAMBDA_CODE)
+        expect(got_typed).to_contain("parameter `x` of `dbl` (`i64`)")
+
+        val got_method = main_errors("el_method_param", ["val c = C(n: 4)", "print c.plus(\\x: x + 1)"])
+        expect(got_method).to_contain(LAMBDA_CODE)
+        expect(got_method).to_contain("parameter `k` of `plus` (`i64`)")
+
+    it "rejects an explicit lambda in fields, declared types, and binary operands":
+        val got_field = main_errors("el_field_named", ["val p = P(n: \\x: x + 1)", "print p.n"])
+        expect(got_field).to_contain(LAMBDA_CODE)
+        expect(got_field).to_contain("field `n` (`i64`)")
+
+        val got_pos = main_errors("el_field_pos", ["val p = P(\\x: x + 1)", "print p.n"])
+        expect(got_pos).to_contain(LAMBDA_CODE)
+        expect(got_pos).to_contain("field `n` (`i64`)")
+
+        val got_val = main_errors("el_val_type", ["val r: i64 = \\x: x + 1", "print r"])
+        expect(got_val).to_contain(LAMBDA_CODE)
+        expect(got_val).to_contain("the declared type (`i64`)")
+
+        val got_var = main_errors("el_var_type", ["var r: text = \\x: x + 1", "print r"])
+        expect(got_var).to_contain(LAMBDA_CODE)
+        expect(got_var).to_contain("the declared type (`text`)")
+
+        val got_op = main_errors("el_operand", ["val f = \\x: x + 1", "val r = f + 1", "print r"])
+        expect(got_op).to_contain(LAMBDA_CODE)
+        expect(got_op).to_contain("operand")
+
+    it "rejects function values in assignments, returns, array indices, and array push":
+        val got_assign_inferred = main_errors("el_assign_inf", ["val f = \\x: x + 1", "var n = 0", "n = f", "print n"])
+        expect(got_assign_inferred).to_contain(LAMBDA_CODE)
+
+        val got_assign_annot = main_errors("el_assign_ann", ["val f = \\x: x + 1", "var n: i64 = 0", "n = f", "print n"])
+        expect(got_assign_annot).to_contain(LAMBDA_CODE)
+
+        val got_return = errors_of("el_return", "fn bad() -> i64:\n    val f = \\x: x + 1\n    return f\n")
+        expect(got_return).to_contain(LAMBDA_CODE)
+
+        val got_tail = errors_of("el_tail", "fn bad() -> i64:\n    val f = \\x: x + 1\n    f\n")
+        expect(got_tail).to_contain(LAMBDA_CODE)
+
+        val got_index = main_errors("el_index", ["val f = \\x: x + 1", "val xs: [i64] = [1, 2]", "print xs[f]"])
+        expect(got_index).to_contain(LAMBDA_CODE)
+        expect(got_index).to_contain("index")
+
+        val got_push = main_errors("el_push", ["val f = \\x: x + 1", "var xs: [i64] = [1, 2]", "xs.push(f)"])
+        expect(got_push).to_contain(LAMBDA_CODE)
+
+    it "also rejects placeholder callback locals in assignment, return, index, and push":
+        expect(main_errors("ph_assign", ["val f = _1 + 1", "var n = 0", "n = f", "print n"])).to_contain(PLACEHOLDER_CODE)
+        expect(errors_of("ph_return", "fn bad() -> i64:\n    val f = _1 + 1\n    return f\n")).to_contain(PLACEHOLDER_CODE)
+        expect(main_errors("ph_index", ["val f = _1 + 1", "val xs: [i64] = [1, 2]", "print xs[f]"])).to_contain(PLACEHOLDER_CODE)
+        expect(main_errors("ph_push", ["val f = _1 + 1", "var xs: [i64] = [1, 2]", "xs.push(f)"])).to_contain(PLACEHOLDER_CODE)

@@ -4,7 +4,7 @@
 use std.common.net.http_core.{decimal_length}
 use std.nogc_sync_mut.io.tcp.{TcpStream}
 use std.nogc_sync_mut.http_server.types.{HttpRequest, HttpMethod, HttpStatus, http_method_to_text}
-use std.nogc_sync_mut.http_server.router.{path_is_safe}
+use std.nogc_sync_mut.http_server.router.{request_path_refusal}
 
 class ReverseProxyRoute:
     prefix: text
@@ -71,7 +71,7 @@ fn reverse_proxy_route_with_request_limits(prefix: text, upstream_addr: text, co
     )
 
 fn reverse_proxy_prefix_matches(route: ReverseProxyRoute, req: HttpRequest) -> bool:
-    path_is_safe(req.path) and req.path.starts_with(route.prefix)
+    request_path_refusal(req.path) == "" and req.path.starts_with(route.prefix)
 
 fn reverse_proxy_method_supported(method: HttpMethod) -> bool:
     match method:
@@ -254,7 +254,10 @@ fn reverse_proxy_response_header_allowed(line: text, route: ReverseProxyRoute, h
         return false
     true
 
+# Nothing reaches the client before all of it is checked, so that a refusal can
+# still be answered with a status.
 fn reverse_proxy_write_response_headers(client: TcpStream, upstream: TcpStream, route: ReverseProxyRoute) -> HttpStatus:
+    var head = ""
     match upstream.read_line():
         Err(_):
             return HttpStatus.BadGateway
@@ -266,11 +269,7 @@ fn reverse_proxy_write_response_headers(client: TcpStream, upstream: TcpStream, 
                 return HttpStatus.BadGateway
             if not reverse_proxy_status_line_valid(trimmed_status):
                 return HttpStatus.BadGateway
-            match client.write_text("{trimmed_status}\r\n"):
-                Err(_):
-                    return HttpStatus.BadGateway
-                Ok(_):
-                    pass_dn
+            head = "{trimmed_status}\r\n"
 
     var header_count: i64 = 0
     var content_length: i64 = -1
@@ -294,13 +293,9 @@ fn reverse_proxy_write_response_headers(client: TcpStream, upstream: TcpStream, 
                         return HttpStatus.BadGateway
                     content_length = declared
                 if name != "" and not reverse_proxy_drop_response_header(name):
-                    match client.write_text("{trimmed}\r\n"):
-                        Err(_):
-                            return HttpStatus.BadGateway
-                        Ok(_):
-                            pass_dn
+                    head = "{head}{trimmed}\r\n"
 
-    match client.write_text("Connection: close\r\n\r\n"):
+    match client.write_text("{head}Connection: close\r\n\r\n"):
         Err(_):
             return HttpStatus.BadGateway
         Ok(_):

@@ -20,7 +20,8 @@ use app.cli.native_build_warm_receipt.{
     native_build_warm_output_complete, native_build_warm_receipt_finish,
     native_build_warm_receipt_finish_with_counters_v1,
     native_build_warm_receipt_prepare,
-    native_build_warm_receipt_prepare_with_snapshot_v1
+    native_build_warm_receipt_prepare_with_snapshot_v1,
+    native_build_warm_rt_use_exact_stat_v1
 }
 use compiler.driver.driver_build.native_file_worker_incremental_v1.{FileWorkerIncRowV1,
     file_worker_inc_manifest_encode_v2}
@@ -90,6 +91,13 @@ describe "native-build exact final-artifact receipt":
 
         expect(native_build_warm_output_complete(complete, 4)).to_equal(false)
         expect(native_build_warm_output_complete("[hir-cache] disabled reason=off\n", 1)).to_equal(false)
+
+    it "uses exact inode+ctime stat memo off Windows in AOT native builds only":
+        expect(native_build_warm_rt_use_exact_stat_v1("linux", true)).to_equal(true)
+        expect(native_build_warm_rt_use_exact_stat_v1("macos", true)).to_equal(true)
+        expect(native_build_warm_rt_use_exact_stat_v1("freebsd", true)).to_equal(true)
+        expect(native_build_warm_rt_use_exact_stat_v1("windows", true)).to_equal(false)
+        expect(native_build_warm_rt_use_exact_stat_v1("linux", false)).to_equal(false)
 
     it "restores an exact artifact and rejects changed source missing or corrupt cache state":
         val root = "build/test_tmp/native-warm-receipt-" + getpid().to_text()
@@ -388,11 +396,10 @@ describe "native-build exact final-artifact receipt":
     it "invalidates corrupt stale or incomplete authority and retains no source bodies":
         val receipt = file_read("src/app/cli/native_build_warm_receipt.spl").replace("\r\n", "\n")
         expect(receipt).to_contain("_warm_digest_text(payload) != checksum")
-        expect(receipt).to_contain("file_hash_sha256_or_shell(path) != digest")
+        # That a changed source and a corrupt artifact are refused is run above, in "restores an exact artifact".
         expect(receipt).to_contain("if not promoted:\n        val _invalidated = file_delete(state.receipt_path)")
         expect(receipt).to_contain("worker_ok and output_ok")
         expect(receipt).to_contain("_warm_copy_verified_atomic")
-        expect(receipt).to_contain("file_hash_sha256_or_shell(tmp) != digest")
         expect(receipt).to_contain("var rows: [text] = []")
         expect(receipt.contains("file_read(source_path)")).to_equal(false)
 
@@ -541,7 +548,8 @@ describe "native-build exact final-artifact receipt":
             "SIMPLE_SCV_COMMIT_ID", "SIMPLE_SCV_TREE_ID", "SIMPLE_SCV_INVENTORY_DIGEST",
             "SIMPLE_SCV_SOURCE_INVENTORY_DIGEST", "SIMPLE_SCV_INVENTORY_GENERATION", "SIMPLE_SCV_SOURCE_DRIFTED",
             "SIMPLE_LINK_LIBRARY_PATHS", "SIMPLE_CARBON_LIBS_DIR", "SIMPLE_CARBON_PREBUILT_PACKS",
-            "SIMPLE_EXECUTION_MODE", "SIMPLE_EVIDENCE_RUN_ID", "SIMPLE_BINARY"]
+            "SIMPLE_EXECUTION_MODE", "SIMPLE_EVIDENCE_RUN_ID", "SIMPLE_BINARY",
+            "SIMPLE_FRONTEND_CACHE_DIR", "SIMPLE_HIR_CACHE_DIR"]
         var saved: [text] = []
         for name in names: saved.push(env_get(name) ?? "")
         val root = "build/test_tmp/native-warm-unlisted-" + getpid().to_text()
@@ -552,7 +560,8 @@ describe "native-build exact final-artifact receipt":
         for pair in [["SIMPLE_FRONTEND_CACHE", "1"], ["SIMPLE_HIR_CACHE", "1"], ["SIMPLE_CACHE", root + "/machine-cache"],
                 ["SIMPLE_PROJECT_ROOT", root + "/project"], ["SIMPLE_PACKAGE_INDEX_REBUILD_PENDING", "0"],
                 ["SIMPLE_LINK_LIBRARY_PATHS", ""], ["SIMPLE_CARBON_LIBS_DIR", ""], ["SIMPLE_CARBON_PREBUILT_PACKS", ""],
-                ["SIMPLE_EXECUTION_MODE", ""], ["SIMPLE_EVIDENCE_RUN_ID", ""], ["SIMPLE_BINARY", root + "/simple"]]:
+                ["SIMPLE_EXECUTION_MODE", ""], ["SIMPLE_EVIDENCE_RUN_ID", ""], ["SIMPLE_BINARY", root + "/simple"],
+                ["SIMPLE_FRONTEND_CACHE_DIR", ""], ["SIMPLE_HIR_CACHE_DIR", ""]]:
             expect(env_set(pair[0], pair[1])).to_equal(true)
         val args = ["--entry-closure", "--source", root, "--entry", root + "/main.spl",
             "--cache-dir", root + "/cache", "--output", root + "/out"]
@@ -585,6 +594,29 @@ describe "native-build exact final-artifact receipt":
             expect(after.eligible).to_equal(true)
             expect(after.key).to_not_equal(before.key)
             expect(env_set(pair[0], "")).to_equal(true)
+
+        step("a large library replaced with the same size and time of change gives another key")
+        val big = root + "/libs/big.a"
+        expect(env_set("SIMPLE_LINK_LIBRARY_PATHS", root + "/libs")).to_equal(true)
+        var big_keys: [text] = []
+        for letter in ["a", "b"]:
+            expect(file_write(big, letter.repeat(70000))).to_equal(true)
+            val (_touch_out, _touch_err, touched) = process_run("touch", ["-t", "202001010000", big])
+            expect(touched).to_equal(0)
+            big_keys.push(native_build_warm_receipt_prepare(args, root + "/simple", "", Some(authority)).key)
+        expect(big_keys[0].len()).to_equal(64)
+        expect(big_keys[1]).to_not_equal(big_keys[0])
+        expect(env_set("SIMPLE_LINK_LIBRARY_PATHS", "")).to_equal(true)
+
+        step("a line break in a value does not move text from one setting to the next")
+        var break_keys: [text] = []
+        for pair in [["x\nhir_dir=y", "z"], ["x", "y\nhir_dir=z"]]:
+            expect(env_set("SIMPLE_FRONTEND_CACHE_DIR", pair[0])).to_equal(true)
+            expect(env_set("SIMPLE_HIR_CACHE_DIR", pair[1])).to_equal(true)
+            break_keys.push(native_build_warm_receipt_prepare(args, root + "/simple", "", Some(authority)).key)
+        expect(break_keys[0].len()).to_equal(64)
+        expect(break_keys[1]).to_not_equal(break_keys[0])
+        for name in ["SIMPLE_FRONTEND_CACHE_DIR", "SIMPLE_HIR_CACHE_DIR"]: expect(env_set(name, "")).to_equal(true)
 
         step("what the coordinator sets between the early check and the worker request, and the name of a run, keep the key")
         for pair in [["SIMPLE_EXECUTION_MODE", "jit"], ["SIMPLE_PACKAGE_INDEX_REBUILD_PENDING", ""],

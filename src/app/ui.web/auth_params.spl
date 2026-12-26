@@ -3,6 +3,8 @@
 use std.io_runtime.{env_get}
 use app.ui.web.login_grant_contract.{ui_web_login_grant_status, ui_web_static_script_security_headers}
 use std.common.types.{Count}
+use std.common.json.parser.{JsonParseLimits}
+use std.common.json.value.{JsonValue, json_parse_value_strict_bounded, json_value_get}
 use common.net.http_core.{content_length_from_text, body_decision, contains_backslash, path_is_safe, http_limits_default, check_header_count}
 
 
@@ -194,11 +196,12 @@ fn ui_web_json_security_headers(content_type: text) -> text:
 fn ui_web_html_security_headers(content_type: text) -> text:
     if content_type != "text/html":
         return ""
-    var html_headers = "X-Content-Type-Options: nosniff\r\n"
+    var html_headers = "Cache-Control: no-store\r\nPragma: no-cache\r\nExpires: 0\r\nX-Content-Type-Options: nosniff\r\n"
     html_headers = "{html_headers}X-Frame-Options: DENY\r\n"
     html_headers = "{html_headers}Referrer-Policy: no-referrer\r\n"
-    html_headers = "{html_headers}Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=()\r\n"
-    html_headers = "{html_headers}Content-Security-Policy: default-src 'self'; connect-src 'self' ws: wss:; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\n"
+    html_headers = "{html_headers}Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=(), serial=(), bluetooth=(), clipboard-read=(), clipboard-write=(self), display-capture=(), screen-wake-lock=(), xr-spatial-tracking=()\r\n"
+    html_headers = "{html_headers}X-DNS-Prefetch-Control: off\r\nX-Permitted-Cross-Domain-Policies: none\r\nOrigin-Agent-Cluster: ?1\r\nCross-Origin-Embedder-Policy: require-corp\r\n"
+    html_headers = "{html_headers}Content-Security-Policy: default-src 'self'; connect-src 'self' ws: wss:; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\n"
     return html_headers
 
 fn ui_web_request_id(headers: text, fallback: text) -> text:
@@ -236,66 +239,23 @@ fn ui_web_login_rate_decision(window_start_ms: u64, attempt_count: i64, now_ms: 
     return (true, window_start_ms, attempt_count + 1)
 
 fn ui_web_auth_json_field(json: text, field: text) -> text:
-    """Bounded JSON field extraction for unauth/login and resume auth paths.
-    Supports simple string, number, boolean, and null scalar values. Nested
-    objects/arrays remain handled by route-specific non-auth parsers."""
-    if json.len() > UI_WEB_MAX_AUTH_JSON_BYTES:
-        return ""
-    val key = "\"{field}\""
-    val key_pos = json.find(key)
-    if key_pos < 0:
-        return ""
-    var pos = key_pos + key.byte_len()
-    val json_len = json.byte_len()
-    while pos < json_len and _ui_web_is_json_space(json.slice(pos, pos + 1)):
-        pos = pos + 1
-    if pos >= json_len or json.slice(pos, pos + 1) != ":":
-        return ""
-    pos = pos + 1
-    while pos < json_len and _ui_web_is_json_space(json.slice(pos, pos + 1)):
-        pos = pos + 1
-    if pos >= json_len:
-        return ""
-    if json.slice(pos, pos + 1) == "\"":
-        return _ui_web_json_string_value(json, pos + 1)
-    val start = pos
-    while pos < json_len:
-        val ch = json.slice(pos, pos + 1)
-        if ch == "," or ch == "}" or ch == "]" or _ui_web_is_json_space(ch):
-            return json.slice(start, pos).trim()
-        pos = pos + 1
-    return json.slice(start, json_len).trim()
-
-fn _ui_web_json_string_value(json: text, start: i64) -> text:
-    var out = ""
-    var pos = start
-    val json_len = json.byte_len()
-    while pos < json_len:
-        val ch = json.slice(pos, pos + 1)
-        if ch == "\"":
-            return out
-        if ch == "\\":
-            if pos + 1 >= json_len:
+    """Member `field` of a login, resume or frame body, as text.
+    The body must be one complete JSON object of at most
+    UI_WEB_MAX_AUTH_JSON_BYTES with every name once; anything else, a missing
+    member, null, a list and an object all answer ""."""
+    val limits = JsonParseLimits(max_source_bytes: UI_WEB_MAX_AUTH_JSON_BYTES, max_tokens: 1024, max_depth: 16)
+    match json_parse_value_strict_bounded(json, limits):
+        case Err(_): ""
+        case Ok(body):
+            val member = json_value_get(body, field)
+            if member.is_none():
                 return ""
-            val escaped = json.slice(pos + 1, pos + 2)
-            if escaped == "\"" or escaped == "\\" or escaped == "/":
-                out = "{out}{escaped}"
-            elif escaped == "n":
-                out = "{out}\n"
-            elif escaped == "r":
-                out = "{out}\r"
-            elif escaped == "t":
-                out = "{out}\t"
-            else:
-                out = "{out}{escaped}"
-            pos = pos + 2
-        else:
-            out = "{out}{ch}"
-            pos = pos + 1
-    return ""
-
-fn _ui_web_is_json_space(ch: text) -> bool:
-    return ch == " " or ch == "\n" or ch == "\r" or ch == "\t"
+            match member.unwrap():
+                case JsonValue.Str(v): v
+                case JsonValue.Int(v): "{v}"
+                case JsonValue.Float(v): "{v}"
+                case JsonValue.Bool(v): if v: "true" else: "false"
+                case _: ""
 
 fn ui_web_percent_decode_query_component(value: text) -> text:
     var out = value

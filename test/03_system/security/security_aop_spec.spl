@@ -58,7 +58,7 @@ use std.security.audit_log.{
 
 # Imports: input sanitization
 use std.security.sanitize.{
-    sanitize_html, sanitize_attribute, sanitize_url, sanitize_path,
+    sanitize_html, sanitize_attribute, sanitize_url, sanitize_path, sanitize_url_path,
     sanitize_identifier, is_path_traversal, validate_content_type,
     strip_html_tags, truncate
 }
@@ -69,7 +69,7 @@ use common.ui.capability_policy.{
     CapabilityPolicy, check_capability, require_capability, grant, deny,
     capability_name, parse_capability, contains_cap
 }
-use common.ui.capability_config.{parse_capability_config}
+use common.ui.capability_policy.{parse_capability_config}
 
 # Imports: HTTP middleware configs
 use std.http_server.security_headers.{
@@ -83,7 +83,7 @@ use std.http_server.types.{Phase, PhaseResult}
 
 # Imports: MDSOC weaving
 use compiler.mdsoc.weaving.join_point_kind.{JoinPointKind}
-use compiler.mdsoc.weaving.join_point.{JoinPoint, JoinPointContext}
+use compiler.mdsoc.weaving.join_point.{MirJoinPoint, JoinPointContext}
 use compiler.mdsoc.weaving.weaving_config.{WeavingConfig, weavingconfig_disabled}
 
 # Imports: MDSOC security dimension integration
@@ -348,7 +348,8 @@ describe "AC-3: HTTP Security Middleware":
 
         it "build_hsts_value omits includeSubDomains when disabled":
             val hsts = build_hsts_value(3600, false)
-            expect(hsts).to_equal("max-age=3600")
+            # A shorter max-age is raised to the one-year minimum.
+            expect(hsts).to_equal("max-age=31536000")
 
         it "SecurityHeadersConfig relaxed disables HSTS":
             val config = SecurityHeadersConfig.relaxed()
@@ -633,8 +634,8 @@ describe "AC-7: IPC Message Validation":
             expect(result.is_err()).to_equal(true)
 
     context "valid input acceptance":
-        it "sanitize_path accepts clean path":
-            val result = sanitize_path("/api/v1/data")
+        it "sanitize_url_path accepts clean path":
+            val result = sanitize_url_path("/api/v1/data")
             expect(result.is_err()).to_equal(false)
 
         it "sanitize_identifier accepts valid identifier":
@@ -1244,63 +1245,63 @@ describe "Security Dimension Integration (compiler.mdsoc.security)":
     context "check_security_dependency":
         it "allows audit depending on crypto (higher on lower)":
             val result = check_security_dependency("std.security.audit", "std.security.crypto")
-            val has_error = result.?
+            val has_error = result.is_some()
             expect(has_error).to_equal(false)
 
         it "allows auth depending on enforcement":
             val result = check_security_dependency("std.security.auth", "std.security.enforcement")
-            val has_error = result.?
+            val has_error = result.is_some()
             expect(has_error).to_equal(false)
 
         it "allows audit depending on auth":
             val result = check_security_dependency("std.security.audit", "std.security.auth")
-            val has_error = result.?
+            val has_error = result.is_some()
             expect(has_error).to_equal(false)
 
         it "allows audit depending on validation":
             val result = check_security_dependency("std.security.audit", "std.security.validation")
-            val has_error = result.?
+            val has_error = result.is_some()
             expect(has_error).to_equal(false)
 
         it "allows same-layer dependency (crypto on crypto)":
             val result = check_security_dependency("std.security.crypto", "std.security.crypto")
-            val has_error = result.?
+            val has_error = result.is_some()
             expect(has_error).to_equal(false)
 
         it "blocks crypto depending on audit (lower on higher)":
             val result = check_security_dependency("std.security.crypto", "std.security.audit")
-            val has_error = result.?
+            val has_error = result.is_some()
             expect(has_error).to_equal(true)
 
         it "blocks enforcement depending on auth":
             val result = check_security_dependency("std.security.enforcement", "std.security.auth")
-            val has_error = result.?
+            val has_error = result.is_some()
             expect(has_error).to_equal(true)
 
         it "blocks crypto depending on validation":
             val result = check_security_dependency("std.security.crypto", "std.security.validation")
-            val has_error = result.?
+            val has_error = result.is_some()
             expect(has_error).to_equal(true)
 
         it "allows unregistered modules without constraint":
             val result = check_security_dependency("std.http.server", "std.security.crypto")
-            val has_error = result.?
+            val has_error = result.is_some()
             expect(has_error).to_equal(false)
 
     context "detect_security_gate":
         it "returns join point when cap= attribute present":
             val jp = detect_security_gate("read_file", "std.io", ["cap=FileSystemRead", "resource=/data"])
-            val is_present = jp.?
+            val is_present = jp.is_some()
             expect(is_present).to_equal(true)
 
         it "returns nil when no cap= attribute":
             val jp = detect_security_gate("compute", "std.math", ["pure"])
-            val is_present = jp.?
+            val is_present = jp.is_some()
             expect(is_present).to_equal(false)
 
         it "returns nil for empty attributes":
             val jp = detect_security_gate("noop", "app", [])
-            val is_present = jp.?
+            val is_present = jp.is_some()
             expect(is_present).to_equal(false)
 
     context "is_security_gate":
@@ -1313,7 +1314,7 @@ describe "Security Dimension Integration (compiler.mdsoc.security)":
                 attributes: [],
                 effects: []
             )
-            val jp = JoinPoint(kind: kind, block_id: 0, instruction_index: 0, context: ctx)
+            val jp = MirJoinPoint(kind: kind, block_id: 0, instruction_index: 0, context: ctx)
             expect(is_security_gate(jp)).to_equal(true)
 
         it "returns false for Execution join point":
@@ -1325,7 +1326,7 @@ describe "Security Dimension Integration (compiler.mdsoc.security)":
                 attributes: [],
                 effects: []
             )
-            val jp = JoinPoint(kind: kind, block_id: 0, instruction_index: 0, context: ctx)
+            val jp = MirJoinPoint(kind: kind, block_id: 0, instruction_index: 0, context: ctx)
             expect(is_security_gate(jp)).to_equal(false)
 
         it "returns false for Error join point":
@@ -1337,7 +1338,7 @@ describe "Security Dimension Integration (compiler.mdsoc.security)":
                 attributes: [],
                 effects: []
             )
-            val jp = JoinPoint(kind: kind, block_id: 0, instruction_index: 0, context: ctx)
+            val jp = MirJoinPoint(kind: kind, block_id: 0, instruction_index: 0, context: ctx)
             expect(is_security_gate(jp)).to_equal(false)
 
     context "negative — layer dependency violations produce error messages":

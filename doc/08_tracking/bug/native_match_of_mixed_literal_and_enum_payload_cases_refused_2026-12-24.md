@@ -1,6 +1,6 @@
 # Native: one match with literal cases and enum payload cases is refused
 
-**Status:** OPEN (P3, refused loudly)
+**Status:** FIXED (P3, 2026-12-25, lane-c11)
 **Date:** 2026-12-24
 
 ```

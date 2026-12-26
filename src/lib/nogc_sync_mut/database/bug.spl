@@ -1,7 +1,7 @@
 # Bug Database - Domain-specific extension of SdnDatabase
 #
-# ⚠️ IMPORTANT: This is the ONLY way to update bug_db.sdn
-# ⚠️ Do NOT edit doc/08_tracking/bug/bug_db.sdn manually
+# IMPORTANT: doc/08_tracking/bug/bug_db.sdn is frozen. save() writes the changed
+# bugs to their shards doc/08_tracking/bug/db/<id>.sdn; never add a row by hand.
 # ⚠️ All bug database operations MUST go through this module
 #
 # Provides high-level bug management with validation and statistics.
@@ -16,7 +16,8 @@
 
 use nogc_sync_mut.database.core.{
     SdnDatabase, SdnTable, SdnRow, StringInterner, sdn_row_keep_opaque_tail,
-    split_sdn_row, parse_sdn_table, sdn_section_has_table_header, interner_from_sdn
+    split_sdn_row, parse_sdn_table, sdn_section_has_table_header, interner_from_sdn,
+    sdn_put_loaded_table, sdn_table_conflict
 }
 use std.io_runtime.{dir_list_or_empty, is_dir, dir_create_all}
 use nogc_sync_mut.database.query
@@ -234,8 +235,8 @@ fn _bug_load_sdn_checked(path: text, retain: bool) -> SdnDatabase?:
             if table.name == "strings":
                 db.interner = interner_from_sdn(table)
             else:
-                table.rebuild_index()
-                db.tables[table.name] = table
+                if not sdn_put_loaded_table(db, table):
+                    return None
     val reloc_section = "bug_investigation_logs |bug_id, line_num, content|\n" + relocated_logs.join("\n")
     if val Some(reloc_table) = parse_sdn_table(reloc_section):
         if db.tables.contains_key("bug_investigation_logs"):
@@ -269,7 +270,11 @@ pub fn load_bug_database_checked(path: text) -> Result<BugDatabase, text>:
     val db_opt = _bug_load_sdn_checked(path, single_shard)
     var db = match db_opt:
         case Some(value): value
-        case None: return Err("cannot load {path} (missing, empty, corrupt or stale #sdn-crc32 seal)")
+        case None:
+            val conflict = if file_exists(path): sdn_table_conflict(path) else: ""
+            if conflict != "":
+                return Err("cannot load {path}: {conflict}")
+            return Err("cannot load {path} (missing, empty, corrupt or stale #sdn-crc32 seal)")
     merge_bug_database_shards_checked(db, path)
 
 pub fn merge_bug_database_shards_checked(mut db: SdnDatabase, path: text) -> Result<BugDatabase, text>:
@@ -526,7 +531,11 @@ fn _bug_merge_shards(mut db: SdnDatabase, shard_dir: text) -> Result<Dict<text, 
         val shard_opt = _bug_load_sdn_checked(bug_shard_path(shard_dir, id), true)
         val shard = match shard_opt:
             case Some(value): value
-            case None: return Err("bug shard {name}: unreadable, corrupt or stale #sdn-crc32 seal")
+            case None:
+                val conflict = sdn_table_conflict(bug_shard_path(shard_dir, id))
+                if conflict != "":
+                    return Err("bug shard {name}: {conflict}")
+                return Err("bug shard {name}: unreadable, corrupt or stale #sdn-crc32 seal")
         observed[id] = _BugShardSnapshot(sdn: shard._published_snapshot, wal: shard._snapshot_wal)
         for (tname, t) in shard.tables:
             val typed: SdnTable = t

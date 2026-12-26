@@ -5,7 +5,7 @@ use std.fs_driver.fat32_consts.{
 }
 use std.fs_driver.types.{DirEntry, Inode}
 use std.fs_driver.fat32_dirent.{Fat32DirRecord, fat32_next_record, FAT32_ENTRY_BYTES}
-use std.fs_driver.fat32_parsers.{_parse_short_name, _lower_text}
+use std.fs_driver.fat32_parsers.{_parse_short_name, _lower_text, _same_name}
 
 fn _fat32_dir_entry(record: Fat32DirRecord) -> DirEntry:
     DirEntry(
@@ -21,26 +21,8 @@ impl Fat32Core:
         self._dcache_valid = false
 
     me fn free_chain(start_cluster: u32) -> Result<bool, text>:
-        var current = start_cluster
-        var max_iter: u32 = 1000000
-        while current >= 2 and current < (self.total_clusters + 2) and max_iter > 0:
-            val next_result = self.read_fat_entry(current)
-            if next_result.is_err():
-                return match next_result:
-                    Ok(_): Err("failed to read FAT entry")
-                    Err(err): Err(err)
-            val next = match next_result:
-                Ok(value): value
-                Err(err): return Err(err)
-            val free_result = self.write_fat_entry(current, FAT32_FREE)
-            if free_result.is_err():
-                return match free_result:
-                    Ok(_): Err("failed to free FAT entry")
-                    Err(err): Err(err)
-            if next >= FAT32_EOC or next < 2:
-                break
-            current = next
-            max_iter = max_iter - 1
+        for cluster in self.follow_chain(start_cluster)?:
+            self.write_fat_entry(cluster, FAT32_FREE)?
         Ok(true)
 
     me fn truncate_chain(first_cluster: u32, keep_bytes: u64) -> Result<u32, text>:
@@ -73,7 +55,7 @@ impl Fat32Core:
             val next = match next_result:
                 Ok(value): value
                 Err(err): return Err(err)
-            if next >= FAT32_EOC or next < 2:
+            if next >= FAT32_EOC:
                 val ext = self.alloc_cluster()
                 if ext.is_err():
                     return match ext:
@@ -82,48 +64,44 @@ impl Fat32Core:
                 val ext_cluster = match ext:
                     Ok(value): value
                     Err(err): return Err(err)
+                self._order_writes()?
                 val link = self.write_fat_entry(current, ext_cluster)
                 if link.is_err():
                     return match link:
                         Ok(_): Err("failed to link FAT32 cluster")
                         Err(err): Err(err)
                 current = ext_cluster
+            elif next < 2 or next >= self.total_clusters + 2:
+                return Err("FAT32 cluster chain is damaged")
             else:
                 current = next
             kept = kept + 1u64
-        val tail_result = self.read_fat_entry(current)
-        if tail_result.is_err():
-            return match tail_result:
-                Ok(_): Err("failed to read FAT entry")
-                Err(err): Err(err)
-        val tail = match tail_result:
-            Ok(value): value
-            Err(err): return Err(err)
-        if tail >= 2 and tail < FAT32_EOC:
-            val freed_tail = self.free_chain(tail)
-            if freed_tail.is_err():
-                return match freed_tail:
-                    Ok(_): Err("failed to free FAT chain")
-                    Err(err): Err(err)
-        val mark_eoc = self.write_fat_entry(current, FAT32_EOC)
-        if mark_eoc.is_err():
-            return match mark_eoc:
-                Ok(_): Err("failed to mark FAT chain end")
-                Err(err): Err(err)
+        # The chain ends before its rest is free. Else another file can get a
+        # cluster that is still in this chain.
+        val tail = self.read_fat_entry(current)?
+        if tail < FAT32_EOC:
+            val rest = self.follow_chain(tail)?
+            self.write_fat_entry(current, FAT32_EOC)?
+            self._order_writes()?
+            for cluster in rest:
+                self.write_fat_entry(cluster, FAT32_FREE)?
         self._chain_valid = false
         Ok(first_cluster)
 
     # --- Directory images ---
 
     me fn _read_dir_image(chain: [u32]) -> Result<[u8], text>:
-        """All bytes of a directory. FAT32 limits a directory to 65536 entries."""
+        """A copy of all bytes of a directory: later writes do not change it, and
+        a change of it does not reach the cluster cache. FAT32 limits a directory
+        to 65536 entries."""
         val cluster_bytes = (self.bytes_per_sector * self.sectors_per_cluster).to_i64()
         if chain.len() == 0:
             return Err("FAT32 directory has no clusters")
         if chain.len() * cluster_bytes > FAT32_MAX_DIRECTORY_BYTES and chain.len() > 1:
             return Err("FAT32 directory is larger than the format allows")
         if chain.len() == 1:
-            return self.read_cluster(chain[0])
+            val only = self.read_cluster(chain[0])?
+            return Ok(only.slice(0, only.len()))
         var image: [u8] = _fat32_packed_buffer(chain.len() * cluster_bytes)
         for cluster in chain:
             val data = self.read_cluster(cluster)?
@@ -158,6 +136,8 @@ impl Fat32Core:
             val lba = self.cluster_to_sector(cluster) + (first / sector_bytes).to_u64()
             val written = self._device_write_sector(lba, sector)
             if written.is_err() or not written.unwrap():
+                # It can be written after all, so an old copy must not answer.
+                self._drop_cluster_cache()
                 return Err("failed to write directory sector")
             if self._cluster_cache_lookup(cluster).len() > 0:
                 self._cluster_cache_put(cluster, data)
@@ -168,19 +148,20 @@ impl Fat32Core:
         A device without flush gives no promise about its write order."""
         if not self.durable_flush_supported:
             return Ok(())
-        val flushed = self._device_flush()?
-        if not flushed:
+        val flushed = self._device_flush()
+        if flushed.is_err():
+            return Err("failed to flush the disk: " + flushed.unwrap_err())
+        if not flushed.unwrap():
             return Err("FAT32 device rejected durable flush")
         Ok(())
 
     me fn _find_record(dir_cluster: u32, name: text) -> Result<Fat32DirRecord, text>:
         """The entry with this long or short name. `at_end` means there is none."""
-        val target = _lower_text(name)
         val chain = self.follow_chain(dir_cluster)?
         val image = self._read_dir_image(chain)?
         var record = fat32_next_record(image, 0)
         while not record.at_end:
-            if _lower_text(record.name) == target or _lower_text(record.short_name) == target:
+            if _same_name(record.name, name) or _same_name(record.short_name, name):
                 return Ok(record)
             record = fat32_next_record(image, record.entry_offset + FAT32_ENTRY_BYTES)
         Ok(record)
@@ -204,9 +185,8 @@ impl Fat32Core:
 
     me fn find_entry_in_dir(dir_cluster: u32, target_name: text) -> Result<DirEntry, text>:
         val entries = self.read_dir_entries(dir_cluster)?
-        val lower_target = _lower_text(target_name)
         for entry in entries:
-            if _lower_text(entry.name) == lower_target:
+            if _same_name(entry.name, target_name):
                 return Ok(entry)
         val record = self._find_record(dir_cluster, target_name)?
         if record.at_end:

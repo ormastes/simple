@@ -1343,21 +1343,6 @@ pub(crate) fn exec_ufcs_function_with_values(
     Ok((result, publish))
 }
 
-#[allow(clippy::too_many_arguments)] // reason: mirrors the other function execution entrypoints
-pub(crate) fn exec_function_with_bound_args(
-    func: &FunctionDef,
-    bound_args: HashMap<String, Value>,
-    outer_env: &mut Env,
-    functions: &mut HashMap<String, Arc<FunctionDef>>,
-    classes: &mut HashMap<String, Arc<ClassDef>>,
-    enums: &Enums,
-    impl_methods: &ImplMethods,
-) -> Result<Value, CompileError> {
-    with_effect_check!(func, {
-        exec_function_with_bound_args_inner(func, bound_args, outer_env, functions, classes, enums, impl_methods, None)
-    })
-}
-
 /// Like `exec_function_with_values`, but also writes mutated `mut`
 /// container-typed parameters (Array/Dict/Object/Tuple) back to the caller's
 /// bindings — the same write-back `exec_function_inner` performs for the
@@ -2022,8 +2007,27 @@ impl Drop for ParamFrameGuard {
     }
 }
 
-/// Open a frame when the body binds a value-type struct parameter (or is a
-/// `me` method on a value-type struct). `None` -- no thread-local touched --
+/// A list, dictionary or tuple, the values `write_back_mutable_arguments`
+/// carries to the caller whole.
+fn is_plain_container(value: &Value) -> bool {
+    matches!(
+        value,
+        Value::Array(_) | Value::ByteArray(_) | Value::Dict(_) | Value::Tuple(_)
+    )
+}
+
+fn is_exclusive_capability(ty: Option<&Type>) -> bool {
+    matches!(
+        ty,
+        Some(Type::Capability {
+            capability: simple_parser::ast::ReferenceCapability::Exclusive,
+            ..
+        })
+    )
+}
+
+/// Open a frame when the body binds a value-type struct or a container
+/// parameter (or is a `me` method on a value-type struct). `None` -- no thread-local touched --
 /// for every other call.
 fn open_param_replacement_frame(
     func: &FunctionDef,
@@ -2041,7 +2045,18 @@ fn open_param_replacement_frame(
         if (p.name == METHOD_SELF && method_receiver_bound) || p.ty.as_ref().is_some_and(is_non_writeback_scalar_type) {
             continue;
         }
-        if !local_env.get(p.name.as_str()).is_some_and(|v| is_value_type_struct(v, classes)) {
+        let Some(value) = local_env.get(p.name.as_str()) else {
+            continue;
+        };
+        if is_plain_container(value) {
+            // A write into the container reaches the caller today, a new value
+            // for the name never does; only `mut` replaces the caller's.
+            if !p.mutability.is_mutable() && !is_exclusive_capability(p.ty.as_ref()) {
+                roots.push((p.name.clone(), false));
+            }
+            continue;
+        }
+        if !is_value_type_struct(value, classes) {
             continue;
         }
         let writes_back = p.mutability.is_mutable()
@@ -2076,11 +2091,22 @@ fn close_param_replacement_frame(guard: ParamFrameGuard, local_env: &mut Env, ok
         frames.pop()
     });
     drop(guard);
-    let Some(frame) = frame else {
+    let Some(mut frame) = frame else {
         return;
     };
     if frame.kept.is_empty() || !ok {
         return;
+    }
+    // `p: &mut T` or `f(&mut x)`: `write_back_borrow_arguments` gives the
+    // caller's place the final value, so a replaced field stays, and so does a
+    // new value for the name itself (`p = ..`).
+    // Asked here, not at entry, because only a body that replaced something
+    // needs the answer.
+    for (name, writes_back) in frame.roots.iter_mut().filter(|(_, wb)| !*wb) {
+        if !local_env.contains_key(&crate::interpreter::place::borrow_param_marker(name)) {
+            continue;
+        }
+        *writes_back = true;
     }
     let mut forwards: Vec<(String, Vec<String>, Value, bool)> = Vec::new();
     let mut relinks: Vec<(String, Vec<String>, Value)> = Vec::new();
@@ -2364,7 +2390,7 @@ fn note_param_replacement(root_name: &str, target: &simple_parser::ast::Expr, en
     let Some(old) = value_at_path(env.get(root_name), &path) else {
         return;
     };
-    if !matches!(old, Value::Array(_) | Value::Dict(_) | Value::ByteArray(_) | Value::Object { .. }) {
+    if !is_plain_container(old) && !matches!(old, Value::Object { .. }) {
         return;
     }
     if new.is_some_and(|new| same_handle(old, new)) {
@@ -3246,6 +3272,23 @@ pub(crate) fn write_back_borrow_arguments(
             continue;
         };
         let new_val = peel_borrow_mut(callee_val);
+        // A field replaced behind the borrow is replaced in this caller too:
+        // if it holds the struct by value, its own caller must keep the old one.
+        if let Some((root, steps)) = field_receiver_path(place_expr) {
+            let prefix: Option<Vec<String>> = steps
+                .into_iter()
+                .map(|step| match step {
+                    FieldStep::Field(name) => Some(name),
+                    FieldStep::Index(_) => None,
+                })
+                .collect();
+            if let Some(prefix) = prefix {
+                let forwards = take_param_forwards(Some(local_env), &param.name);
+                if !forwards.is_empty() {
+                    note_forwarded_replacements(outer_env, &root, &prefix, forwards);
+                }
+            }
+        }
         // The place the `&mut` expression resolved when it was evaluated.
         if is_ref_mut(arg) {
             if let Some(Value::BorrowMut(borrow)) =

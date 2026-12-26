@@ -13,6 +13,8 @@ extern fn rt_stderr_write(message: text)
 extern fn rt_exit(code: i64) -> i64
 @unsafe(reason: "convert a packed slot to tagged storage when concatenating representations", capabilities: [ffi])
 extern fn array_box_slot(array: i64, index: i64) -> i64
+@unsafe(reason: "tell integer boxes from other tagged values; contract: 0 means no numeric box", capabilities: [ffi])
+extern fn numeric_box_kind(value: i64) -> i64
 @unsafe(reason: "read full-width integer boxes from a tagged array", capabilities: [ffi])
 extern fn rt_value_as_u64(value: i64) -> i64
 @unsafe(reason: "validate a RuntimeValue before changing packed float storage", capabilities: [ffi])
@@ -254,6 +256,11 @@ fn _sffi_core_array_ops_array_box_slot(array: i64, index: i64) -> i64:
         array_box_slot(array, index)
 
 @always_inline
+fn _sffi_core_array_ops_numeric_box_kind(value: i64) -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        numeric_box_kind(value)
+
+@always_inline
 fn _sffi_core_array_ops_rt_value_as_u64(value: i64) -> i64:
     unsafe(capabilities: [ffi, raw_ptr]):
         rt_value_as_u64(value)
@@ -305,6 +312,14 @@ fn typed_word_decode(array: i64, value: i64) -> i64:
     if (value & 7) == 1:
         return _sffi_core_array_ops_rt_value_as_u64(value)
     return val_as_int(value)
+
+# A typed word write (`[i64]`/`[u64]`/`[u32]`) that receives a byte-packed
+# `[u8]` array has no 8-byte slot to write into. Match the hosted C and Rust
+# runtimes (`rt_typed_words_byte_write_trap` -> `PANIC: ...`, exit 1) instead
+# of silently returning 0 and losing the store.
+pub fn rt_typed_words_byte_write_trap():
+    _sffi_core_array_ops_rt_stderr_write("PANIC: typed word write: a [u8] array cannot be written through a word-typed array parameter ([i64]/[u64]/[u32])\n")
+    val _ = _sffi_core_array_ops_rt_exit(1)
 
 # =====================================================================# Tier 1: Mechanical, no extra dependencies
 # =====================================================================
@@ -470,6 +485,22 @@ pub fn rt_array_concat(a: i64, b: i64) -> i64:
             i = i + 1
     _sffi_core_array_ops_set_array_len(result, total)
     return result
+
+# `a.concat(b)` where `b` may be no array, or the result is a list of floats.
+# Same messages and exit status as the C and Rust runtimes.
+pub fn rt_array_concat_checked(a: i64, b: i64, floats: i64) -> i64:
+    if _sffi_core_array_ops_array_is_valid(a) < 1 or _sffi_core_array_ops_array_is_valid(b) < 1:
+        _sffi_core_array_ops_rt_stderr_write("Runtime error: array concat expects an array argument.\n")
+        val _ = _sffi_core_array_ops_rt_exit(70)
+    val right_flags = _sffi_core_array_ops_array_flags(b)
+    if (floats != 0 or (_sffi_core_array_ops_array_flags(a) & 128) != 0) and (right_flags & 128) == 0:
+        var i = 0
+        while i < _sffi_core_array_ops_array_len_value(b):
+            val value = _sffi_core_array_ops_array_box_slot(b, i)
+            if (right_flags & 24) != 0 or ((value & 7) != 2 and _sffi_core_array_ops_numeric_box_kind(value) != 0x464C5431):
+                unsafe(capabilities: [ffi]): rt_typed_f64_store_type_trap()
+            i = i + 1
+    rt_array_concat(a, b)
 
 fn array_ops_new_like(array: i64, capacity: i64) -> i64:
     val flags = _sffi_core_array_ops_array_flags(array)
@@ -659,17 +690,20 @@ pub fn rt_typed_bytes_u8_push(array: i64, value: i64) -> i8:
 pub fn rt_typed_words_u32_at(array: i64, idx: i64) -> i64:
     if _sffi_core_array_ops_array_is_valid(array) < 1:
         return 0
+    val len = _sffi_core_array_ops_array_len_value(array)
+    val actual_idx = if idx < 0: len + idx else: idx
+    if actual_idx < 0 or actual_idx >= len:
+        return 0
+    val items = _sffi_core_array_ops_array_items(array)
     if (_sffi_core_array_ops_array_flags(array) & 8) != 0:
-        return 0
-    val actual_idx = if idx < 0: _sffi_core_array_ops_array_len_value(array) + idx else: idx
-    if actual_idx < 0 or actual_idx >= _sffi_core_array_ops_array_len_value(array):
-        return 0
-    return typed_word_decode(array, _sffi_core_array_ops_load_i64(_sffi_core_array_ops_array_items(array), actual_idx * 8)) & 0xffffffff
+        return _sffi_core_array_ops_load_u8(items, actual_idx) & 255
+    return typed_word_decode(array, _sffi_core_array_ops_load_i64(items, actual_idx * 8)) & 0xffffffff
 
 pub fn rt_typed_words_u32_unchecked(array: i64, idx: i64) -> i64:
+    val items = _sffi_core_array_ops_array_items(array)
     if (_sffi_core_array_ops_array_flags(array) & 8) != 0:
-        return 0
-    return typed_word_decode(array, _sffi_core_array_ops_load_i64(_sffi_core_array_ops_array_items(array), idx * 8)) & 0xffffffff
+        return _sffi_core_array_ops_load_u8(items, idx) & 255
+    return typed_word_decode(array, _sffi_core_array_ops_load_i64(items, idx * 8)) & 0xffffffff
 
 pub fn rt_typed_words_u32_data_at(items: i64, idx: i64) -> i64:
     return val_as_int(_sffi_core_array_ops_load_i64(items, idx * 8)) & 0xffffffff
@@ -678,6 +712,7 @@ pub fn rt_typed_words_u32_push(array: i64, value: i64) -> i8:
     if _sffi_core_array_ops_array_is_valid(array) < 1:
         return 0
     if (_sffi_core_array_ops_array_flags(array) & 8) != 0:
+        rt_typed_words_byte_write_trap()
         return 0
     return _sffi_core_array_ops_rt_array_push(array, typed_word_encode(array, value & 0xffffffff))
 
@@ -685,6 +720,7 @@ pub fn rt_typed_words_u32_push_known_at(array: i64, idx: i64, value: i64) -> i8:
     if _sffi_core_array_ops_array_is_valid(array) < 1:
         return 0
     if (_sffi_core_array_ops_array_flags(array) & 8) != 0:
+        rt_typed_words_byte_write_trap()
         return 0
     val actual_idx = idx
     if actual_idx < 0 or actual_idx >= _sffi_core_array_ops_array_cap(array):
@@ -698,6 +734,7 @@ pub fn rt_typed_words_u32_push_known_data_at(array: i64, items: i64, idx: i64, v
     if _sffi_core_array_ops_array_is_valid(array) < 1:
         return 0
     if (_sffi_core_array_ops_array_flags(array) & 8) != 0:
+        rt_typed_words_byte_write_trap()
         return 0
     val actual_idx = idx
     if actual_idx < 0 or actual_idx >= _sffi_core_array_ops_array_cap(array):
@@ -774,6 +811,7 @@ pub fn rt_typed_words_u32_store_known_data_at(array: i64, items: i64, idx: i64, 
     if _sffi_core_array_ops_array_is_valid(array) < 1:
         return 0
     if (_sffi_core_array_ops_array_flags(array) & 8) != 0:
+        rt_typed_words_byte_write_trap()
         return 0
     return rt_typed_words_u32_push_known_data_at(array, items, idx, value)
 
@@ -781,6 +819,7 @@ pub fn rt_typed_words_u32_set(array: i64, idx: i64, value: i64) -> i8:
     if _sffi_core_array_ops_array_is_valid(array) < 1:
         return 0
     if (_sffi_core_array_ops_array_flags(array) & 8) != 0:
+        rt_typed_words_byte_write_trap()
         return 0
     val actual_idx = if idx < 0: _sffi_core_array_ops_array_len_value(array) + idx else: idx
     if actual_idx < 0 or actual_idx >= _sffi_core_array_ops_array_len_value(array):
@@ -791,17 +830,20 @@ pub fn rt_typed_words_u32_set(array: i64, idx: i64, value: i64) -> i8:
 pub fn rt_typed_words_u64_at(array: i64, idx: i64) -> i64:
     if _sffi_core_array_ops_array_is_valid(array) < 1:
         return 0
+    val len = _sffi_core_array_ops_array_len_value(array)
+    val actual_idx = if idx < 0: len + idx else: idx
+    if actual_idx < 0 or actual_idx >= len:
+        return 0
+    val items = _sffi_core_array_ops_array_items(array)
     if (_sffi_core_array_ops_array_flags(array) & 8) != 0:
-        return 0
-    val actual_idx = if idx < 0: _sffi_core_array_ops_array_len_value(array) + idx else: idx
-    if actual_idx < 0 or actual_idx >= _sffi_core_array_ops_array_len_value(array):
-        return 0
-    return typed_word_decode(array, _sffi_core_array_ops_load_i64(_sffi_core_array_ops_array_items(array), actual_idx * 8))
+        return _sffi_core_array_ops_load_u8(items, actual_idx) & 255
+    return typed_word_decode(array, _sffi_core_array_ops_load_i64(items, actual_idx * 8))
 
 pub fn rt_typed_words_u64_unchecked(array: i64, idx: i64) -> i64:
+    val items = _sffi_core_array_ops_array_items(array)
     if (_sffi_core_array_ops_array_flags(array) & 8) != 0:
-        return 0
-    return typed_word_decode(array, _sffi_core_array_ops_load_i64(_sffi_core_array_ops_array_items(array), idx * 8))
+        return _sffi_core_array_ops_load_u8(items, idx) & 255
+    return typed_word_decode(array, _sffi_core_array_ops_load_i64(items, idx * 8))
 
 pub fn rt_typed_words_u64_data_at(items: i64, idx: i64) -> i64:
     return val_as_int(_sffi_core_array_ops_load_i64(items, idx * 8))
@@ -809,11 +851,12 @@ pub fn rt_typed_words_u64_data_at(items: i64, idx: i64) -> i64:
 pub fn rt_typed_words_u64_data_at_checked(array: i64, items: i64, idx: i64) -> i64:
     if _sffi_core_array_ops_array_is_valid(array) < 1:
         return 0
+    val len = _sffi_core_array_ops_array_len_value(array)
+    val actual_idx = if idx < 0: len + idx else: idx
+    if actual_idx < 0 or actual_idx >= len:
+        return 0
     if (_sffi_core_array_ops_array_flags(array) & 8) != 0:
-        return 0
-    val actual_idx = if idx < 0: _sffi_core_array_ops_array_len_value(array) + idx else: idx
-    if actual_idx < 0 or actual_idx >= _sffi_core_array_ops_array_len_value(array):
-        return 0
+        return _sffi_core_array_ops_load_u8(items, actual_idx) & 255
     return typed_word_decode(array, _sffi_core_array_ops_load_i64(items, actual_idx * 8))
 
 pub fn rt_typed_words_u64_raw_data_at(items: i64, idx: i64) -> i64:
@@ -1008,6 +1051,7 @@ pub fn rt_typed_words_u64_push(array: i64, value: i64) -> i8:
     if _sffi_core_array_ops_array_is_valid(array) < 1:
         return 0
     if (_sffi_core_array_ops_array_flags(array) & 8) != 0:
+        rt_typed_words_byte_write_trap()
         return 0
     return _sffi_core_array_ops_rt_array_push(array, typed_word_encode(array, value))
 
@@ -1015,6 +1059,7 @@ pub fn rt_typed_words_u64_push_known_at(array: i64, idx: i64, value: i64) -> i8:
     if _sffi_core_array_ops_array_is_valid(array) < 1:
         return 0
     if (_sffi_core_array_ops_array_flags(array) & 8) != 0:
+        rt_typed_words_byte_write_trap()
         return 0
     val actual_idx = idx
     if actual_idx < 0 or actual_idx >= _sffi_core_array_ops_array_cap(array):
@@ -1028,6 +1073,7 @@ pub fn rt_typed_words_u64_push_known_data_at(array: i64, items: i64, idx: i64, v
     if _sffi_core_array_ops_array_is_valid(array) < 1:
         return 0
     if (_sffi_core_array_ops_array_flags(array) & 8) != 0:
+        rt_typed_words_byte_write_trap()
         return 0
     val actual_idx = idx
     if actual_idx < 0 or actual_idx >= _sffi_core_array_ops_array_cap(array):
@@ -1041,6 +1087,7 @@ pub fn rt_typed_words_u64_store_known_data_at(array: i64, items: i64, idx: i64, 
     if _sffi_core_array_ops_array_is_valid(array) < 1:
         return 0
     if (_sffi_core_array_ops_array_flags(array) & 8) != 0:
+        rt_typed_words_byte_write_trap()
         return 0
     return rt_typed_words_u64_push_known_data_at(array, items, idx, value)
 
@@ -1048,6 +1095,7 @@ pub fn rt_typed_words_u64_set(array: i64, idx: i64, value: i64) -> i8:
     if _sffi_core_array_ops_array_is_valid(array) < 1:
         return 0
     if (_sffi_core_array_ops_array_flags(array) & 8) != 0:
+        rt_typed_words_byte_write_trap()
         return 0
     val actual_idx = if idx < 0: _sffi_core_array_ops_array_len_value(array) + idx else: idx
     if actual_idx < 0 or actual_idx >= _sffi_core_array_ops_array_len_value(array):
@@ -1055,26 +1103,44 @@ pub fn rt_typed_words_u64_set(array: i64, idx: i64, value: i64) -> i8:
     _sffi_core_array_ops_store_i64(_sffi_core_array_ops_array_items(array), actual_idx * 8, typed_word_encode(array, value))
     return 1
 
-pub fn rt_array_extend_i64(dst: i64, src: i64, count: i64) -> i8:
-    if count <= 0:
+# The first `count` elements of `src` must be integers to go into a packed list
+# of integers. Same message and exit status as the C and Rust runtimes.
+fn array_ops_check_integer_source(src: i64, count: i64):
+    val flags = _sffi_core_array_ops_array_flags(src)
+    var refused = (flags & 128) != 0
+    if (flags & 152) == 0:
+        var i = 0
+        while i < count and not refused:
+            val value = _sffi_core_array_ops_array_box_slot(src, i)
+            val kind = _sffi_core_array_ops_numeric_box_kind(value)
+            refused = val_is_int(value) == 0 and kind != 0x494E5431 and kind != 0x55494E54
+            i = i + 1
+    if refused:
+        _sffi_core_array_ops_rt_stderr_write("Runtime error: array extend: a list of integers takes only integers. Refusing to copy.\n")
+        val _ = _sffi_core_array_ops_rt_exit(70)
+
+# A negative count, which `xs.extend(ys)` passes, means all of `src`.
+pub fn rt_array_extend_i64(dst: i64, src: i64, requested: i64) -> i8:
+    if requested == 0:
         return 1
     if _sffi_core_array_ops_array_is_valid(dst) < 1 or _sffi_core_array_ops_array_is_valid(src) < 1:
         return 0
-    # This ABI copies word slots; byte spans use the generic array operations.
-    if (_sffi_core_array_ops_array_flags(dst) & 8) != 0 or (_sffi_core_array_ops_array_flags(src) & 8) != 0:
-        return 0
     val src_len = _sffi_core_array_ops_array_len_value(src)
+    val count = if requested < 0: src_len else: requested
+    if count == 0:
+        return 1
     if count > src_len:
         return 0
     val dst_len = _sffi_core_array_ops_array_len_value(dst)
     if dst_len > ARRAY_WORD_LIMIT - count:
         return 0
-    val dst_flags = _sffi_core_array_ops_array_flags(dst)
-    val src_flags = _sffi_core_array_ops_array_flags(src)
-    val dst_float = (dst_flags & 128) != 0
-    val src_float = (src_flags & 128) != 0
+    # 8 = bytes, 16 = raw words, 128 = raw doubles (always with 16).
+    val dst_layout = _sffi_core_array_ops_array_flags(dst) & 152
+    val src_layout = _sffi_core_array_ops_array_flags(src) & 152
+    val dst_float = (dst_layout & 128) != 0
+    val src_float = (src_layout & 128) != 0
     if dst_float and not src_float:
-        if (src_flags & 16) != 0:
+        if src_layout != 0:
             unsafe(capabilities: [ffi]): rt_typed_f64_store_type_trap()
         val items = _sffi_core_array_ops_array_items(src)
         var i = 0
@@ -1082,23 +1148,34 @@ pub fn rt_array_extend_i64(dst: i64, src: i64, count: i64) -> i8:
             val slot = _sffi_core_array_ops_array_load_value(src, items, i)
             val _ = _sffi_core_array_ops_array_prepare_store_value(dst, slot)
             i = i + 1
-    if src_float and not dst_float and (dst_flags & 16) != 0:
+    if src_float and dst_layout == 16:
         _sffi_core_array_ops_rt_stderr_write("Runtime error: array extend: a packed [f64] array cannot be copied into a [u64] array (a float is not converted). Refusing to copy.\n")
         val _ = _sffi_core_array_ops_rt_exit(70)
+    val dst_integers = dst_layout == 8 or dst_layout == 16
+    if dst_integers and dst_layout != src_layout:
+        array_ops_check_integer_source(src, count)
     val needed = dst_len + count
     if _sffi_core_array_ops_array_reserve(dst, needed) < 1:
         return 0
     # Resolve both pointers after reserve: self-extension may move the backing.
     val dst_items = _sffi_core_array_ops_array_items(dst)
     val src_items = _sffi_core_array_ops_array_items(src)
-    if dst_float == src_float:
-        _sffi_core_array_ops_memcpy(dst_items + dst_len * 8, src_items, count * 8)
+    if dst_layout == src_layout:
+        val width = _sffi_core_array_ops_array_element_size(dst)
+        _sffi_core_array_ops_memcpy(dst_items + dst_len * width, src_items, count * width)
     else:
         var i = 0
         while i < count:
             val value = _sffi_core_array_ops_array_box_slot(src, i)
-            val slot = _sffi_core_array_ops_array_prepare_store_value(dst, value)
-            _sffi_core_array_ops_store_i64(dst_items, (dst_len + i) * 8, slot)
+            if dst_integers:
+                val word = _sffi_core_array_ops_rt_value_as_u64(value)
+                if dst_layout == 8:
+                    _sffi_core_array_ops_store_u8(dst_items, dst_len + i, word & 255)
+                else:
+                    _sffi_core_array_ops_store_i64(dst_items, (dst_len + i) * 8, word)
+            else:
+                val slot = _sffi_core_array_ops_array_prepare_store_value(dst, value)
+                _sffi_core_array_ops_store_i64(dst_items, (dst_len + i) * 8, slot)
             i = i + 1
     _sffi_core_array_ops_set_array_len(dst, needed)
     return 1

@@ -13,6 +13,7 @@
 #   - Server push (PUSH_PROMISE)
 
 use std.common.hpack.encoder.{HpackHeader}
+use std.http_server.send_queue.{FileRest}
 use std.http.h2.h2_frame.{
     H2_FLAG_END_STREAM, H2_FLAG_END_HEADERS,
     H2_SETTINGS_INITIAL_WINDOW_SIZE
@@ -48,13 +49,16 @@ class H2Stream:
     headers: [HpackHeader]
     header_list_bytes: i64
     recv_data: [[u8]]
+    recv_data_bytes: i64
+    # The body of the answer, and how much of it is sent.
+    answer: [u8]
+    answer_at: i64
+    # What follows it when the answer is a large file.
+    file: FileRest
     recv_end_headers: bool
     recv_end_stream: bool
     send_window: i64
     recv_window: i64
-    # Set to true once _decode_and_buffer_request has run so that stray
-    # DATA/HEADERS frames on a completed stream do not re-trigger decode.
-    request_dispatched: bool
 
     static fn new(stream_id: i64, initial_window: i64) -> H2Stream:
         """Create a new stream in Idle state.
@@ -71,11 +75,14 @@ class H2Stream:
             headers: [],
             header_list_bytes: 0,
             recv_data: [],
+            recv_data_bytes: 0,
+            answer: [],
+            answer_at: 0,
+            file: FileRest.none(),
             recv_end_headers: false,
             recv_end_stream: false,
             send_window: initial_window,
-            recv_window: 65535,
-            request_dispatched: false
+            recv_window: 65535
         )
 
     me on_headers(header_block: [u8], flags: i64):
@@ -113,7 +120,9 @@ class H2Stream:
             data: Application data bytes
             flags: Frame flags (END_STREAM)
         """
-        self.recv_data.push(data)
+        if data.len() > 0:
+            self.recv_data.push(data)
+            self.recv_data_bytes = self.recv_data_bytes + data.len()
         if (flags & H2_FLAG_END_STREAM) != 0:
             self.recv_end_stream = true
             match self.state:
@@ -126,15 +135,11 @@ class H2Stream:
         """True when we have received END_HEADERS and END_STREAM."""
         self.recv_end_headers and self.recv_end_stream
 
-    me add_headers(fields: [HpackHeader], limit: i64) -> bool:
-        """Keep decoded header fields; false, and none kept, above the limit."""
+    me add_headers(fields: [HpackHeader]):
+        """Keep decoded header fields."""
         for field in fields:
             self.header_list_bytes = self.header_list_bytes + field.name.byte_len() + field.value.byte_len() + 32
-            if self.header_list_bytes > limit:
-                self.headers = []
-                return false
             self.headers.push(field)
-        true
 
     me close():
         """Transition stream to Closed."""

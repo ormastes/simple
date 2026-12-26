@@ -34,7 +34,9 @@ fn sanitize_url(input: text) -> Result<text, text>:
     """
     Validates URL schemes via allowlist — only http, https, /, # are accepted.
     Rejects javascript:, data:, vbscript:, blob:, ftp:, gopher:, file:, and
-    any other scheme not explicitly permitted.
+    any other scheme not explicitly permitted. "//host" names another host
+    without a scheme and is refused too. "Safe" is about the scheme, not the
+    site: for a redirect target use sanitize_url_path.
 
     sdoctest:
         expect(sanitize_url("https://example.com").is_ok()).to_equal(true)
@@ -48,6 +50,13 @@ fn sanitize_url(input: text) -> Result<text, text>:
 
     if trimmed == "":
         return Err("empty URL")
+
+    if has_control_character(trimmed):
+        return Err("control character in URL")
+
+    # A browser reads "/\host" like "//host".
+    if trimmed.starts_with("//") or trimmed.starts_with("/\\"):
+        return Err("a URL with a host needs a scheme")
 
     val lower = trimmed.lower()
 
@@ -107,34 +116,17 @@ fn validate_content_type(header: text, expected: text) -> bool:
 fn is_path_traversal(path: text) -> bool:
     """
     Detects path traversal patterns including encoded variants.
-    Normalizes to lowercase before checking encoded variants to catch mixed-case
-    encodings like %2E%2e.
 
     sdoctest:
         expect(is_path_traversal("../etc/passwd")).to_equal(true)
         expect(is_path_traversal("safe/file.txt")).to_equal(false)
     """
-    # Direct traversal patterns
-    if path.contains(".."):
+    # Escaped once or twice, in any mix: "..", ".%2e", "%2E%2e", "%252e."
+    if path.lower().replace("%252e", ".").replace("%2e", ".").contains(".."):
         return true
 
-    # Null byte injection (check before lower() to catch raw \0)
-    if path.contains("\0"):
-        return true
-
-    val lower = path.lower()
-
-    # URL-encoded traversal — normalize to lowercase first to catch mixed-case
-    # variants like %2E%2e, %2e%2E, etc.
-    if lower.contains("%2e%2e"):
-        return true
-
-    # Double URL-encoded
-    if lower.contains("%252e%252e"):
-        return true
-
-    # Null byte percent-encoded
-    if lower.contains("%00"):
+    # Null byte injection
+    if path.contains("\0") or path.contains("%00"):
         return true
 
     # Backslash traversal (Windows)
@@ -143,30 +135,54 @@ fn is_path_traversal(path: text) -> bool:
 
     false
 
-## Sanitize a file path — reject traversal, absolute paths, null bytes.
+## A file path below a directory that the program chose: join the result to
+## that directory yourself. An absolute path, a drive letter, "..", a null byte
+## or more than 4096 bytes is an error.
 fn sanitize_path(input: text) -> Result<text, text>:
     if input == "":
         return Err("empty path")
 
-    # Reject absolute paths — they allow escaping the intended root entirely.
     if input.starts_with("/") or input.starts_with("\\"):
         return Err("absolute path not allowed")
 
-    # Reject Windows drive-letter absolute paths (e.g. C:\, C:/)
-    if input.byte_len() >= 3:
-        val drive = input.char_at(0)
-        val colon = input.char_at(1)
-        val sep   = input.char_at(2)
-        if colon == ':' and (sep == '\\' or sep == '/'):
-            if (drive >= 'a' and drive <= 'z') or (drive >= 'A' and drive <= 'Z'):
-                return Err("absolute path not allowed")
+    # "C:\x", "C:/x" and "C:x"
+    if input.byte_len() >= 2 and input.byte_at(1) == 58:
+        val drive = input.lower().byte_at(0)
+        if drive >= 97 and drive <= 122:
+            return Err("absolute path not allowed")
 
+    checked_path(input)
+
+## The path of a request: one "/" first (a second one would name a host), no
+## backslash and no control character. The result is not a file path. It is the
+## input, still escaped: decode it once only. "%255c" and a dot that is escaped
+## three times pass, and a second decoding would turn them into "\" and "..".
+pub fn sanitize_url_path(input: text) -> Result<text, text>:
+    if not input.starts_with("/") or input.starts_with("//") or input.lower().starts_with("/%2f"):
+        return Err("a URL path starts with one slash")
+
+    if input.contains("\\") or input.lower().contains("%5c"):
+        return Err("backslash in URL path")
+
+    if has_control_character(input):
+        return Err("control character in URL path")
+
+    checked_path(input)
+
+# Browsers drop a tab or a line break, which joins the slashes around it.
+fn has_control_character(input: text) -> bool:
+    for index in 0..input.byte_len():
+        val byte = input.byte_at(index)
+        if byte < 32 or byte == 127:
+            return true
+    false
+
+fn checked_path(input: text) -> Result<text, text>:
     if is_path_traversal(input):
         return Err("path traversal detected")
 
-    # Reject overly long paths
     if input.byte_len() > 4096:
-        return Err("path too long: {input.len()} > 4096")
+        return Err("path too long: {input.byte_len()} > 4096")
 
     Ok(input)
 

@@ -186,6 +186,8 @@ jobs:
 
       # The same rule is set for the repository, for commands that take
       # attributes from a tree. The comparison holds without either setting.
+      # Maintenance after a fetch runs in the background and could prune the
+      # worktree that a gate is just creating, so it is off in this checkout.
       - name: Compare the checked-out files with their committed blobs
         shell: sh
         run: |
@@ -194,6 +196,7 @@ jobs:
           rm -rf "$t"
           mkdir -p "$t" .git/info
           printf '%s\n' '* -text -eol -ident -filter -working-tree-encoding -export-ignore -export-subst' > .git/info/attributes
+          git config --local maintenance.auto false
           git -c core.quotePath=false ls-files -t --stage > "$t/entries" ||
             { echo "ERROR — nothing was checked (cannot list the index)"; exit 2; }
           awk -v want="$t/want" '
@@ -620,7 +623,9 @@ jobs:
           if [ -n "$_bug_changes" ]; then
             sh scripts/check/check-bug-records-not-truncated.shs "$_base" "$_merge"
           fi
-          # Even a merge with no SDN changes can inherit a stale seal.
+          # Judge the sealed files this merge changes against its base. Drift that
+          # is already on the base is a NOTE: it would stop every open PR for a
+          # fault none of them made. release-seals.yml fails for it instead.
           _seal=$(mktemp -d "$RUNNER_TEMP/merge-seals.XXXXXX")
           trap 'rm -rf "$_seal"' EXIT
           git show "$_base:scripts/check/check-sdn-crc32-sealed.shs" > "$_seal/check-sdn-crc32-sealed.shs"
@@ -636,15 +641,22 @@ jobs:
             git -c fetch.negotiationAlgorithm=noop fetch origin --no-tags --no-write-fetch-head \
               --recurse-submodules=no --filter=blob:none --quiet --stdin < "$_seal/missing"
           fi
-          sh "$_seal/check-sdn-crc32-sealed.shs" --root "$PWD" --rev "$_merge"
+          sh "$_seal/check-sdn-crc32-sealed.shs" --root "$PWD" --range "$_base..$_merge"
           git show "$_merge:doc/08_tracking/todo/todo_db.sdn" > "$_seal/todo_db.sdn"
           sh scripts/check/check-todo-db-ids.shs "$_seal/todo_db.sdn"
           # Independent fail-closed count gate: concurrent reseals that merge
           # (including owner bypass) leave duplicate .csm sidecars or an
           # unsealed tip under doc/08_tracking/todo/. Pin the script at _base
-          # so a PR cannot weaken its own gate.
-          git show "$_base:scripts/check/check-todo-seal-sidecar-count.shs" > "$_seal/check-todo-seal-sidecar-count.shs"
-          sh "$_seal/check-todo-seal-sidecar-count.shs" --rev "$_merge"
+          # so a PR cannot weaken its own gate. Only for a merge that changes the
+          # database or a seal beside it: a second seal already on the base must
+          # not stop every PR (release-seals.yml fails for that one).
+          _todo_changes=$(git diff --no-renames --name-only "$_base" "$_merge" -- ':(top)doc/08_tracking/todo/todo_db.sdn' ':(top,glob)doc/08_tracking/todo/**/*.csm')
+          if [ -n "$_todo_changes" ]; then
+            git show "$_base:scripts/check/check-todo-seal-sidecar-count.shs" > "$_seal/check-todo-seal-sidecar-count.shs"
+            sh "$_seal/check-todo-seal-sidecar-count.shs" --rev "$_merge"
+          else
+            echo "NOTE: todo seal count not applicable, the merge changes neither todo_db.sdn nor a seal beside it"
+          fi
 
       # The range gates compare each commit with its closest parent, so a PR
       # whose own head lost files merges to a tree equal to that head and
@@ -806,6 +818,28 @@ jobs:
           timeout 60 sh test/fixtures/check/sffi_clock_owners.shs
           timeout 60 sh test/fixtures/check/sffi_child_verdicts.shs
           timeout 60 sh test/fixtures/check/sffi_revision_inventory.shs
+
+      # The rows of tier `job`: checks that run with the PR's own scripts, so a
+      # checker the PR breaks is seen here and not on the release line. The list
+      # is the base's: a PR cannot drop a row for itself. It can still weaken
+      # the script of a row; what must not be weakened is in the local tier.
+      - name: Run the job tier as listed by the base
+        shell: sh
+        env:
+          BASE_SHA: ${{ steps.pr_base.outputs.sha }}
+          QUEUE_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+        run: |
+          _list=${BASE_SHA:-$QUEUE_BASE_SHA}
+          [ -n "$_list" ] && [ ! -s "$RUNNER_TEMP/release-promotion-admitted" ] || _list=$(git rev-parse HEAD)
+          git cat-file -e "$_list^{commit}" 2>/dev/null ||
+            git fetch --no-tags --no-recurse-submodules --quiet --depth=1 --filter=blob:none origin "$_list"
+          git show "$_list:config/check/must_check_gates.sdn" > "$RUNNER_TEMP/job-tier-list"
+          if grep -q '^ *job-[^,]*, job,' "$RUNNER_TEMP/job-tier-list"; then
+            sh scripts/check/run-gate-tier.shs --tier job --ref HEAD --base "$_list" --range "$_list..HEAD" \
+              --manifest-rev "$_list" --jobs 8 --budget 240
+          else
+            echo "job tier: NOTE - $_list lists no row of this tier, nothing run"
+          fi
 
       - name: Fast push-tier and contract gates on the PR range
         shell: sh

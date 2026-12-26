@@ -963,6 +963,7 @@ fn native_project_extra_provider_resolves_symbol_and_suppresses_stub() {
         data_exports: std::sync::Arc::new(std::collections::HashSet::new()),
         fn_arities: std::sync::Arc::new(std::collections::HashMap::new()),
         fn_return_types: std::sync::Arc::new(std::collections::HashMap::new()),
+        borrowed_params: Default::default(),
         method_param_defaults: std::sync::Arc::new(std::collections::HashMap::new()),
         struct_field_defaults: std::sync::Arc::new(std::collections::HashMap::new()),
         populate_global_struct_defs: false,
@@ -6904,6 +6905,52 @@ fn test_global_enum_payload_keeps_nested_enum_owner() {
 }
 
 #[test]
+fn test_llvm_mangle_keeps_result_types_of_imported_callees() {
+    use crate::hir::TypeId;
+    use crate::mir::{CallTarget, MirInst, VReg};
+    let mut mir = crate::mir::MirModule::new();
+    let mut func = crate::mir::MirFunction::new("main".to_string(), TypeId::VOID, simple_parser::Visibility::Private);
+    for (dest, name) in [(0, "unknown"), (1, "widen"), (2, "wide")] {
+        func.blocks[0].instructions.push(MirInst::ConstInt { dest: VReg(9), value: 1 });
+        func.blocks[0].instructions.push(MirInst::Call {
+            dest: Some(VReg(dest)),
+            target: CallTarget::Pure(name.to_string()),
+            args: vec![],
+        });
+    }
+    func.blocks[0].terminator = crate::mir::Terminator::Return(None);
+    mir.functions.push(func);
+    let source_types = std::collections::HashMap::from([
+        ("widen".to_string(), TypeId::F64),
+        ("wide".to_string(), TypeId::U64),
+        ("not_called".to_string(), TypeId::F32),
+    ]);
+    let use_map = std::collections::HashMap::from([
+        ("widen".to_string(), "conv__widen".to_string()),
+        ("wide".to_string(), "conv__wide".to_string()),
+    ]);
+
+    let result_types = super::mangle::callee_result_types(&mir, &source_types);
+    super::mangle::mangle_mir(
+        &mut mir,
+        "app__entry",
+        true,
+        &std::collections::HashMap::new(),
+        &std::collections::HashSet::new(),
+        &use_map,
+        &std::collections::HashMap::new(),
+    );
+
+    assert_eq!(
+        super::mangle::result_types_by_callee(&mir, result_types),
+        std::collections::HashMap::from([
+            ("conv__widen".to_string(), TypeId::F64),
+            ("conv__wide".to_string(), TypeId::U64),
+        ])
+    );
+}
+
+#[test]
 fn test_llvm_mangle_renames_imported_global_declarations_with_uses() {
     let mut mir = crate::mir::MirModule::new();
     mir.globals
@@ -7403,6 +7450,7 @@ int main(void) { app_call(); return 0; }
         data_exports: std::sync::Arc::new(std::collections::HashSet::new()),
         fn_arities: std::sync::Arc::new(std::collections::HashMap::new()),
         fn_return_types: std::sync::Arc::new(std::collections::HashMap::new()),
+        borrowed_params: Default::default(),
         method_param_defaults: std::sync::Arc::new(std::collections::HashMap::new()),
         struct_field_defaults: std::sync::Arc::new(std::collections::HashMap::new()),
         populate_global_struct_defs: false,
@@ -7524,6 +7572,7 @@ void __module_init_security_registry(void) {
         data_exports: std::sync::Arc::new(std::collections::HashSet::new()),
         fn_arities: std::sync::Arc::new(std::collections::HashMap::new()),
         fn_return_types: std::sync::Arc::new(std::collections::HashMap::new()),
+        borrowed_params: Default::default(),
         method_param_defaults: std::sync::Arc::new(std::collections::HashMap::new()),
         struct_field_defaults: std::sync::Arc::new(std::collections::HashMap::new()),
         populate_global_struct_defs: false,
@@ -7837,6 +7886,7 @@ int main(int argc, char** argv) {
         data_exports: std::sync::Arc::new(std::collections::HashSet::new()),
         fn_arities: std::sync::Arc::new(std::collections::HashMap::new()),
         fn_return_types: std::sync::Arc::new(std::collections::HashMap::new()),
+        borrowed_params: Default::default(),
         method_param_defaults: std::sync::Arc::new(std::collections::HashMap::new()),
         struct_field_defaults: std::sync::Arc::new(std::collections::HashMap::new()),
         populate_global_struct_defs: false,
@@ -7981,6 +8031,7 @@ int main(void) {
         data_exports: std::sync::Arc::new(std::collections::HashSet::new()),
         fn_arities: std::sync::Arc::new(std::collections::HashMap::new()),
         fn_return_types: std::sync::Arc::new(std::collections::HashMap::new()),
+        borrowed_params: Default::default(),
         method_param_defaults: std::sync::Arc::new(std::collections::HashMap::new()),
         struct_field_defaults: std::sync::Arc::new(std::collections::HashMap::new()),
         populate_global_struct_defs: false,
@@ -8060,6 +8111,7 @@ int main(void) {
         data_exports: std::sync::Arc::new(std::collections::HashSet::new()),
         fn_arities: std::sync::Arc::new(std::collections::HashMap::new()),
         fn_return_types: std::sync::Arc::new(std::collections::HashMap::new()),
+        borrowed_params: Default::default(),
         method_param_defaults: std::sync::Arc::new(std::collections::HashMap::new()),
         struct_field_defaults: std::sync::Arc::new(std::collections::HashMap::new()),
         populate_global_struct_defs: false,
@@ -8133,6 +8185,7 @@ int main(void) { return (int)run_check(); }
         data_exports: std::sync::Arc::new(std::collections::HashSet::new()),
         fn_arities: std::sync::Arc::new(std::collections::HashMap::new()),
         fn_return_types: std::sync::Arc::new(std::collections::HashMap::new()),
+        borrowed_params: Default::default(),
         method_param_defaults: std::sync::Arc::new(std::collections::HashMap::new()),
         struct_field_defaults: std::sync::Arc::new(std::collections::HashMap::new()),
         populate_global_struct_defs: false,
@@ -8923,6 +8976,7 @@ fn test_freestanding_weak_boot_alias_uses_strong_simple_suffix_match() {
         data_exports: std::sync::Arc::new(std::collections::HashSet::new()),
         fn_arities: std::sync::Arc::new(std::collections::HashMap::new()),
         fn_return_types: std::sync::Arc::new(std::collections::HashMap::new()),
+        borrowed_params: Default::default(),
         method_param_defaults: std::sync::Arc::new(std::collections::HashMap::new()),
         struct_field_defaults: std::sync::Arc::new(std::collections::HashMap::new()),
         populate_global_struct_defs: false,
@@ -9852,6 +9906,7 @@ fn empty_import_map_result() -> imports::ImportMapResult {
         data_literals: std::collections::HashMap::new(),
         fn_arities: std::collections::HashMap::new(),
         fn_return_types: std::collections::HashMap::new(),
+        borrowed_params: Default::default(),
         method_param_defaults: std::collections::HashMap::new(),
         interface_param_defaults: std::collections::HashMap::new(),
         interface_decls: Vec::new(),
@@ -10121,6 +10176,7 @@ fn test_linker_fails_closed_on_undefined_runtime_symbol() {
         data_exports: std::sync::Arc::new(std::collections::HashSet::new()),
         fn_arities: std::sync::Arc::new(std::collections::HashMap::new()),
         fn_return_types: std::sync::Arc::new(std::collections::HashMap::new()),
+        borrowed_params: Default::default(),
         method_param_defaults: std::sync::Arc::new(std::collections::HashMap::new()),
         struct_field_defaults: std::sync::Arc::new(std::collections::HashMap::new()),
         populate_global_struct_defs: false,

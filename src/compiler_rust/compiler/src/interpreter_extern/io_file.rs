@@ -271,10 +271,63 @@ fn secs_since_epoch(t: std::io::Result<std::time::SystemTime>) -> i64 {
 ///
 /// Mode encoding (must match `FileMode` lowering in `file.spl` and the
 /// native `rt_io_file_open`): `0` ReadOnly, `1` WriteOnly, `2` ReadWrite,
-/// `3` Append.
+/// `3` Append, `4` ReadWriteExistingNoFollow, `5` ReadOnlyExistingNoFollow.
 pub fn rt_io_file_open(args: &[Value]) -> Result<Value, CompileError> {
     let path = extract_path(args, 0)?;
     let mode = extract_i64(args, 1, "rt_io_file_open")?;
+    if mode == 4 || mode == 5 {
+        if path.is_empty() || path.ends_with('/') || path.ends_with('\\') {
+            return Ok(Value::Int(-1));
+        }
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            let Ok(c_path) = CString::new(path.as_bytes()) else {
+                return Ok(Value::Int(-1));
+            };
+            let access = if mode == 4 { libc::O_RDWR } else { libc::O_RDONLY };
+            let fd = unsafe {
+                libc::open(
+                    c_path.as_ptr(),
+                    access | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                return Ok(Value::Int(-1));
+            }
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe { libc::fstat(fd, &mut st) } != 0 || (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+                unsafe { libc::close(fd) };
+                return Ok(Value::Int(-1));
+            }
+            return Ok(Value::Int(fd as i64));
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+            use std::os::windows::io::IntoRawHandle;
+            let mut opts = OpenOptions::new();
+            opts.read(true);
+            if mode == 4 {
+                opts.write(true);
+            }
+            opts.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+            let Ok(file) = opts.open(&path) else {
+                return Ok(Value::Int(-1));
+            };
+            let Ok(meta) = file.metadata() else {
+                return Ok(Value::Int(-1));
+            };
+            if !meta.is_file() || (meta.file_attributes() & 0x0000_0400) != 0 {
+                return Ok(Value::Int(-1));
+            }
+            return Ok(Value::Int(file.into_raw_handle() as i64));
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            return Ok(Value::Int(-1));
+        }
+    }
     let mut opts = OpenOptions::new();
     match mode {
         0 => {

@@ -1,0 +1,184 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @cover src/compiler/50.mir/_MirLowering/function_lowering.spl
+# @tag:unit
+# @tag:compiler
+# @tag:mir
+"""
+# MIR lowering: `.?` as a match arm, if-branch, or bool struct field value
+
+Bug: doc/08_tracking/bug/db/dotq_match_arm_value_compiled_reads_true_2026-12-24.sdn.
+Previously:
+1. Explicit `x.?` over `Named` (struct/class/enum) recorded the payload type `T`
+   instead of `Optional(T)`, so `val m = match a: case _: a.?` dropped absence
+   provenance and `if m:` branched on the non-zero raw `RT_NIL` word (`3` -> true).
+2. `match`/`if`/`elif` in a declared `bool` place (undeclared: E-OPT-BOOL-JOIN) mixing `.?` with a `bool` arm (such as
+   `case Wrap.Opt(inner): inner.?` / `case Wrap.Other: false` or
+   `if c: a.? else: false`) left the join slot as an untyped `i64` holding raw
+   `RT_NIL` (`3` -> true).
+3. Scalar `.?` arms (`i64?`/`bool?`/`f64?`) copied their block-local presence
+   word across the merge without promoting it to a canonical Option handle,
+   losing the presence bit (so `Some(3)` matched `RT_NIL` -> false) and wrapping
+   `bool?`/`f64?` `None` statically as `Some(3)`.
+4. Declared `bool` struct fields and `bool` bindings did not thread `Some(Bool)`
+   into `match`/`if` initialisers or handle explicit `bool?.?`.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+
+fn lower_mir_module(src: text) -> MirModule:
+    val file = "app/dotq_fixture.spl"
+    val parsed = parse_full_frontend(src, file, "app.dotq_fixture", Logger(level: 0))
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.dotq_fixture"] = parsed
+    val sources = [SourceFile(path: file, content: src, module_name: "app.dotq_fixture")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hir_lowering = hirlowering_for_module("app.dotq_fixture", surfaces)
+    val hir = hir_lowering.lower_module(parsed)
+    var lowering = MirLowering.new(hir.symbols)
+    lowering.lower_module(hir, [])
+
+fn fn_callees(src: text, fn_name: text) -> [text]:
+    val mir = lower_mir_module(src)
+    var callees: [text] = []
+    for function in mir.functions.values():
+        if function.name == fn_name or function.name.ends_with("." + fn_name):
+            for block in function.blocks:
+                for instruction in block.instructions:
+                    match instruction.kind:
+                        case MirInstKind.Call(_, callee, _):
+                            match callee.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                    callees = callees.push(name)
+                                case _: ()
+                        case _: ()
+    callees
+
+fn fn_int_consts(src: text, fn_name: text) -> [i64]:
+    val mir = lower_mir_module(src)
+    var values: [i64] = []
+    for function in mir.functions.values():
+        if function.name == fn_name or function.name.ends_with("." + fn_name):
+            for block in function.blocks:
+                for instruction in block.instructions:
+                    match instruction.kind:
+                        case MirInstKind.Const(_, value, _):
+                            match value:
+                                case MirConstValue.Int(v): values = values.push(v)
+                                case _: ()
+                        case _: ()
+    values
+
+fn fn_has_float_const(src: text, fn_name: text) -> bool:
+    val mir = lower_mir_module(src)
+    for function in mir.functions.values():
+        if function.name == fn_name or function.name.ends_with("." + fn_name):
+            for block in function.blocks:
+                for instruction in block.instructions:
+                    match instruction.kind:
+                        case MirInstKind.Const(_, value, _):
+                            match value:
+                                case MirConstValue.Float(_): return true
+                                case _: ()
+                        case _: ()
+    false
+
+fn has_str(items: [text], wanted: text) -> bool:
+    for item in items:
+        if item == wanted:
+            return true
+    false
+
+fn has_i64(items: [i64], wanted: i64) -> bool:
+    for item in items:
+        if item == wanted:
+            return true
+    false
+
+fn count_str(items: [text], wanted: text) -> i64:
+    var total = 0
+    for item in items:
+        if item == wanted:
+            total = total + 1
+    total
+
+describe "MIR lowering of .? in match arms":
+    it "promotes i64? match-arm .? to canonical Option handle and tests presence + payload in condition":
+        val src = "fn check_i64(a: i64?) -> i64:\n    val m = match a:\n        case _: a.?\n    if m: 1 else: 0\n"
+        val callees = fn_callees(src, "check_i64")
+        expect(has_str(callees, "rt_enum_new")).to_equal(true)
+        expect(has_str(callees, "rt_is_none")).to_equal(true)
+        expect(has_str(callees, "rt_unwrap_or_self")).to_equal(true)
+
+    it "keeps Optional(Item) for struct? match-arm .? so condition tests presence via rt_is_some":
+        val src = "struct Item:\n    n: i64\n\nfn check_item(a: Item?) -> i64:\n    val m = match a:\n        case _: a.?\n    if m: 1 else: 0\n"
+        val callees = fn_callees(src, "check_item")
+        expect(has_str(callees, "rt_enum_new")).to_equal(true)
+        expect(has_str(callees, "rt_is_some")).to_equal(true)
+
+    it "keeps Optional(Color) for enum? match-arm .? so condition tests presence via rt_is_some":
+        val src = "enum Color:\n    Red\n    Blue\n\nfn check_color(a: Color?) -> i64:\n    val m = match a:\n        case _: a.?\n    if m: 1 else: 0\n"
+        val callees = fn_callees(src, "check_color")
+        expect(has_str(callees, "rt_enum_new")).to_equal(true)
+        expect(has_str(callees, "rt_is_some")).to_equal(true)
+
+    it "lowers mixed .? / false enum match arms directly as bool without raw RT_NIL 3":
+        val src = "struct Item:\n    n: i64\n\nenum Wrap:\n    Opt(v: Item?)\n    Other\n\nfn check_wrap(w: Wrap) -> i64:\n    val m: bool = match w:\n        case Wrap.Opt(inner): inner.?\n        case Wrap.Other: false\n    if m: 1 else: 0\n"
+        val callees = fn_callees(src, "check_wrap")
+        val consts = fn_int_consts(src, "check_wrap")
+        expect(has_str(callees, "rt_is_present")).to_equal(true)
+        expect(has_i64(consts, 3)).to_equal(false)
+
+describe "MIR lowering of .? in if-expression branches and bool slots":
+    it "lowers mixed if c: a.? else: false as bool without leaking RT_NIL 3":
+        val src = "fn check_ifm(c: bool, a: i64?) -> i64:\n    val m: bool = if c: a.? else: false\n    if m: 1 else: 0\n"
+        val callees = fn_callees(src, "check_ifm")
+        val consts = fn_int_consts(src, "check_ifm")
+        expect(has_str(callees, "rt_is_some")).to_equal(true)
+        expect(has_i64(consts, 3)).to_equal(false)
+
+    it "lowers elif chain mixing .? with bool arms as bool without leaking RT_NIL 3":
+        val src = "fn check_elifm(c1: bool, c2: bool, a: i64?, b: i64?) -> i64:\n    val m: bool = if c1: a.? elif c2: b.? else: false\n    if m: 1 else: 0\n"
+        val callees = fn_callees(src, "check_elifm")
+        val consts = fn_int_consts(src, "check_elifm")
+        expect(count_str(callees, "rt_is_some")).to_equal(2)
+        expect(has_i64(consts, 3)).to_equal(false)
+
+    it "lowers bool struct field initialisers from direct bool?.? and match-arm .? as bool":
+        val src = "struct FlagBox:\n    flag: bool\n\nfn check_box(a: bool?, b: i64?) -> FlagBox:\n    val f1 = FlagBox(flag: a.?)\n    val f2 = FlagBox(flag: match b:\n        case _: b.?)\n    if f1.flag: f1 else: f2\n"
+        val callees = fn_callees(src, "check_box")
+        val consts = fn_int_consts(src, "check_box")
+        expect(count_str(callees, "rt_is_some")).to_equal(2)
+        expect(has_i64(consts, 3)).to_equal(false)
+
+    it "lowers declared bool binding from match-arm .? as bool":
+        val src = "fn check_mb(a: i64?) -> bool:\n    val mb: bool = match a:\n        case _: a.?\n    mb\n"
+        val callees = fn_callees(src, "check_mb")
+        val consts = fn_int_consts(src, "check_mb")
+        expect(has_str(callees, "rt_is_some")).to_equal(true)
+        expect(has_i64(consts, 3)).to_equal(false)
+
+    it "lowers f64? match-arm .? condition with float 0.0 check instead of integer 0":
+        val src = "fn check_f64(a: f64?) -> i64:\n    val m = match a:\n        case _: a.?\n    if m: 1 else: 0\n"
+        val callees = fn_callees(src, "check_f64")
+        expect(has_str(callees, "rt_is_none")).to_equal(true)
+        expect(has_str(callees, "rt_unwrap_or_self")).to_equal(true)
+        expect(fn_has_float_const(src, "check_f64")).to_equal(true)
+
+    it "does not trap on explicit if val p = opt.? for struct? or f64?":
+        val src = "struct Item:\n    n: i64\n\nfn check_if_val(a: Item?, f: f64?) -> i64:\n    var acc = 0\n    if val p = a.?:\n        acc = acc + p.n\n    if val v = f.?:\n        if v > 0.0:\n            acc = acc + 1\n    acc\n"
+        val callees = fn_callees(src, "check_if_val")
+        expect(has_str(callees, "rt_unwrap_or_trap")).to_equal(false)

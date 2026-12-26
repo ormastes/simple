@@ -6,7 +6,7 @@ use std.common.sdn.strict_types_v1.{sdn_strict_limits_v1}
 use std.common.sdn.strict_v1.{sdn_parse_strict_v1}
 use std.common.sdn.value.{SdnValue}
 use std.io_runtime.{file_exists, file_read}
-use std.nogc_async_mut.net_service.limits.{SvcLimits, svc_limits_default, svc_limits_invalid_field}
+use std.nogc_async_mut.net_service.limits.{SvcLimits, svc_limits_default, svc_limits_error}
 
 pub struct SvcConfig:
     listen: [text]
@@ -49,8 +49,8 @@ fn _need_text_list(key: text, value: SdnValue) -> Result<[text], text>:
             Ok(out)
         case _: Err("key {key} must be a list of strings")
 
-fn _limits_from(section: Dict<text, SdnValue>) -> Result<SvcLimits, text>:
-    var limits = svc_limits_default()
+fn _limits_from(section: Dict<text, SdnValue>, own: SvcLimits) -> Result<SvcLimits, text>:
+    var limits = own
     for key in section.keys():
         val n = _need_int("limits.{key}", section[key])?
         match key:
@@ -62,24 +62,27 @@ fn _limits_from(section: Dict<text, SdnValue>) -> Result<SvcLimits, text>:
             case "max_auth_attempts": limits.max_auth_attempts = n
             case "max_send_queue_bytes": limits.max_send_queue_bytes = n
             case _: return Err("unknown key limits.{key}")
-    val bad = svc_limits_invalid_field(limits)
+    val bad = svc_limits_error(limits)
     if bad != "":
-        return Err("key limits.{bad} must be positive")
+        return Err("key limits.{bad}")
     Ok(limits)
 
 pub fn svc_config_parse(source: text, allowed_extra: [text]) -> Result<SvcConfig, text>:
+    _parse(source, allowed_extra, svc_limits_default())
+
+fn _parse(source: text, allowed_extra: [text], limits: SvcLimits) -> Result<SvcConfig, text>:
     val root = match sdn_parse_strict_v1(source, sdn_strict_limits_v1()):
         case Ok(document): _need_dict("(document)", document.value)?
         case Err(issue): return Err("line {issue.line}: {issue.message}")
     var config = SvcConfig(listen: [], tls_cert_path: "", tls_key_path: "", tls_required: false,
-        allow_cleartext: false, limits: svc_limits_default(), account_store_path: "",
+        allow_cleartext: false, limits: limits, account_store_path: "",
         audit_path: "", state_dir: "", extra: {})
     for key in root.keys():
         val value = root[key]
         match key:
             case "listen": config.listen = _need_text_list(key, value)?
             case "state_dir": config.state_dir = _need_text(key, value)?
-            case "limits": config.limits = _limits_from(_need_dict(key, value)?)?
+            case "limits": config.limits = _limits_from(_need_dict(key, value)?, limits)?
             case "tls":
                 val section = _need_dict(key, value)?
                 for name in section.keys():
@@ -118,10 +121,14 @@ pub fn svc_config_parse(source: text, allowed_extra: [text]) -> Result<SvcConfig
     Ok(config)
 
 pub fn svc_config_load(path: text, allowed_extra: [text]) -> Result<SvcConfig, text>:
+    svc_config_load_with(path, allowed_extra, svc_limits_default())
+
+# `limits` are those of the service: a key that the file does not set keeps them.
+pub fn svc_config_load_with(path: text, allowed_extra: [text], limits: SvcLimits) -> Result<SvcConfig, text>:
     if not file_exists(path):
         return Err("config file not found: {path}")
-    match svc_config_parse(file_read(path), allowed_extra):
+    match _parse(file_read(path), allowed_extra, limits):
         case Ok(config): Ok(config)
         case Err(message): Err("{path}: {message}")
 
-export SvcConfig, svc_config_parse, svc_config_load
+export SvcConfig, svc_config_parse, svc_config_load, svc_config_load_with

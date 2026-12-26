@@ -959,6 +959,39 @@ impl HirLowering:
             if kind == SymbolKind.Struct:
                 self.imported_layouts[imported_type] = hir_imported_struct_row_v1(
                     imported_type, composite)
+            if composite.kind == "bitfield":
+                var imported_bf_fields: [HirBitfieldField] = []
+                var bf_total_bits: i64 = 0
+                for raw_bf_f in composite.fields:
+                    val bf_f: ModuleSurfaceField = raw_bf_f
+                    val bf_field_sym = self.symbols.define(bf_f.name, SymbolKind.Field, None, import_span, Visibility.Private, false, None)
+                    val bf_field_hir_ty = imported_field_types[bf_f.name]
+                    imported_bf_fields.push(HirBitfieldField(
+                        symbol: bf_field_sym,
+                        name: bf_f.name,
+                        has_type_: true,
+                        type_: bf_field_hir_ty,
+                        bit_width: bf_f.bit_width,
+                        bit_offset: bf_f.bit_offset,
+                        is_reserved: bf_f.is_reserved,
+                        span: import_span
+                    ))
+                    val end_bit = bf_f.bit_offset + bf_f.bit_width
+                    if end_bit > bf_total_bits:
+                        bf_total_bits = end_bit
+                val bf_backing = HirType(kind: HirTypeKind.Int(64, false), span: import_span)
+                self.imported_bitfields[imported_type] = HirBitfield(
+                    symbol: imported_type,
+                    name: imported_name,
+                    backing_type: bf_backing,
+                    fields: imported_bf_fields,
+                    total_bits: bf_total_bits,
+                    visibility: Visibility.Private,
+                    is_public: false,
+                    has_doc_comment: false,
+                    doc_comment: "",
+                    span: import_span
+                )
             var imported_type_param_names: [text] = []
             for raw_imported_tp in composite.type_params:
                 val imported_tp: ParserTypeParam = raw_imported_tp
@@ -1665,6 +1698,10 @@ impl HirLowering:
         and its cost is unchanged: it runs only for names that are otherwise
         unbound, and ambiguity (anything but exactly one owner) still gives
         up, exactly like the seed's tolerance."""
+        # An explicit import of a missing name beside a glob must never fall back
+        # to the glob or the closure-wide unique-owner index lazily during body lowering.
+        if self.has_undeclared_glob_conflict_v1(name):
+            return false
         # The glob route answers `true` for a name that is already bound and
         # checks the binding after every registration it performs, so a
         # `false` here means `name` is still unbound.
@@ -2161,6 +2198,8 @@ impl HirLowering:
         second-level hop to find_reexport_source (registry-pure, memoized,
         depth-capped), so nothing is expanded that the name does not need. No
         env gate: the route is a user-written glob, not a bootstrap exemption."""
+        if self.has_undeclared_glob_conflict_v1(name):
+            return false
         if self.symbols.lookup_or_invalid(name).is_valid():
             return true
         # GLBMEMO (2026-08-22): this runs from `lower_named_kind`'s default arm

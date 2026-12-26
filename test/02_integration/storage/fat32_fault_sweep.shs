@@ -1,0 +1,167 @@
+#!/bin/sh
+# Every change of a FAT32 volume, with a fault at every single point of it.
+#
+# Usage: fat32_fault_sweep.shs <native fat32_image_tool> [<work directory> [<sectors in a cluster>]]
+# Without the last word it does 1 and 2 sectors, one after the other.
+# Needs mkfs.vfat and fsck.vfat; no root and no mount.
+#
+# Four faults: the power is cut after n writes ("stop"); the same on a disk that
+# has kept only the last write since the last flush ("lose"); write n fails once;
+# read n fails once. n goes from 0 until the fault does not hit the change any
+# more, and each n is one point. The last sweeps do the same to the mount that
+# repairs a rename or a replace that was cut. After each point:
+#   - in the same mount, unless the power was cut, a new file is written;
+#   - the volume is mounted again and another new file is written;
+#   - every byte of every other file is compared, before and after that;
+#   - the changed files have their old or their new state, and the new one when
+#     the change reported success;
+#   - fsck.vfat -n finds nothing but what is allowed below.
+# Verdict is the last line. Exit 0 PASS, 1 FAIL, 2 ERROR (nothing was checked).
+LC_ALL=C
+export LC_ALL
+tool=$1
+work=${2:-$(mktemp -d)}
+if [ ! -x "$tool" ] || ! command -v mkfs.vfat >/dev/null || ! command -v fsck.vfat >/dev/null; then
+    echo "ERROR - nothing was checked (needs the native tool, mkfs.vfat and fsck.vfat)"
+    exit 2
+fi
+mkdir -p "$work" || exit 2
+points=0
+failures=0
+shown=0
+
+run_tool() { # script with \t between the words, output
+    printf '%b\n' "$1" > "$work/script"
+    "$tool" "$work/cut.img" "$work/script" > "$work/$2" 2>&1
+}
+
+fail() {
+    failures=$((failures + 1))
+    shown=$((shown + 1))
+    [ "$shown" -gt 4 ] || { echo "FAIL $1"; shift; for f in "$@"; do sed 's/^/    /' "$work/$f" | head -14; done; }
+}
+
+# Allowed: warnings about the small image; the "not clean" mark; a wrong free
+# count; clusters that no file has; a second FAT that is one write behind; and a
+# chain that is longer than the size. Lost clusters only after a fault. Not allowed: a chain that is too short or
+# runs into a free cluster, shared clusters, bad names.
+allowed='^fsck\.fat |^Checking (file|we can)|^Leaving filesystem|files?, [0-9]+/[0-9]+ clusters|^Warning: Filesystem is FAT32 according|^  but has only [0-9]+ clusters|^  This may lead to problems on some|^/|^$|FATs differ but appear to be intact|Using first FAT|^Free cluster summary|[Dd]irty bit|not properly unmounted|^Reclaimed [0-9]+ unused|cluster chain length is > |^  Truncating file to|Auto-(setting|correct)'
+
+look() { # label, commands that show the changed files, allowed states, script before
+    printf '%b' "$2" > "$work/subject"
+    { cat "$work/files"; [ "$new1" = 0 ] || printf '/NEW1.TXT\t90\t1700\n'; } |
+        awk -F '\t' 'NR == FNR { subject[$2] = 1; next } !($1 in subject)' "$work/subject" - > "$work/others"
+    run_tool "$4$(awk -F '\t' '{ printf "only\\t%s\\t%s\\n", $1, $2 }' "$work/others")\nmark\n$2" look
+    awk -F '\t' '{ print "only " $1 " " $2 ": ok only " $2 " size=" $3 }' "$work/others" > "$work/want"
+    sed -n '/^only /p;/^mark/q' "$work/look" | cmp -s - "$work/want" || fail "$1: another file has changed" out look
+    state=$(sed -n '/^mark/,/^\(fault\|writes=\)/p' "$work/look" | sed '1d;$d;s/^[a-z]* [^:]*: //' | paste -sd ';' | sed 's/;/; /g')
+    printf '%s\n' "$state" | grep -qE "^($3)\$" || fail "$1: the changed files: $state" out look
+    if [ -n "$4" ] && ! grep -q '^put /NEW2.TXT 1700 91: ok' "$work/look"; then fail "$1: no new file can be written" out look; fi
+    fsck.vfat -n "$work/cut.img" > "$work/fsck" 2>&1
+    [ "$hit$start" = 0 ] && grep -q '^Reclaimed' "$work/fsck" && fail "$1: clusters are lost without any fault" out fsck
+    grep -vE "$allowed" "$work/fsck" > "$work/bad" && fail "$1: fsck.vfat" out bad
+}
+
+start=''
+sweep() { # name, change, commands that show the changed files, state before, state after, states between
+    name="$1 -s $size"
+    first=$points
+    before=$failures
+    shown=0
+    for fault in stop lose badwrite badread; do
+        n=0
+        hit=1
+        while [ "$hit" != 0 ]; do
+            cp "$work/base.img" "$work/cut.img"
+            run_tool "$start$fault\t$n\n$2" out
+            hit=$(grep -c '^fault' "$work/out")
+            new1=0
+            if [ $fault = badwrite ] || [ $fault = badread ]; then
+                cp "$work/base.img" "$work/cut.img"
+                run_tool "$start$fault\t$n\n$2\nput\t/NEW1.TXT\t1700\t90" out
+                new1=$(grep -c '^put /NEW1.TXT 1700 90: ok' "$work/out")
+            fi
+            states="$4|$5${6:+|$6}"
+            # Without an error the change must be there.
+            [ -z "$start" ] && sed -n 3p "$work/out" | grep -q ': ok' && states=$5
+            # Not hit: the fault was still waiting for the new file. That is no point.
+            if [ "$hit" != 0 ] || [ $fault = stop ]; then
+                points=$((points + 1))
+                look "$name $fault $n" "$3" "$states" ''
+                look "$name $fault $n, next mount" "$3" "$states" 'put\t/NEW2.TXT\t1700\t91\n'
+            fi
+            n=$((n + 1))
+            [ $n -lt 3000 ] || { fail "$name $fault: does not end"; break; }
+        done
+    done
+    echo "$1, $size sector(s) in a cluster: $((points - first)) points, $((failures - before)) failed"
+}
+
+none='error: file not found'
+long='/A long name in two.txt'
+long_entries='Bn\0000\0040\0000t\0000w\0000o\0000\0017\0000\0253\0056\0000t\0000x\0000t\0000\0000\0000\0377\0377\0000\0000\0377\0377\0377\0377\0001A\0000\0040\0000l\0000o\0000n\0000\0017\0000\0253g\0000\0040\0000n\0000a\0000m\0000e\0000\0000\0000\0040\0000i\0000'
+for size in ${3:-1 2}; do
+    rm -f "$work/base.img"
+    truncate -s ${size}M "$work/base.img" && mkfs.vfat -F 32 -s $size "$work/base.img" > /dev/null 2>&1 || { echo "ERROR - nothing was checked (mkfs.vfat failed)"; exit 2; }
+    mv "$work/base.img" "$work/cut.img"
+    printf '%s\t%s\t%s\n' /LONG.TXT 76 800 /K1.TXT 65 1300 /D/K2.TXT 66 700 /D/E/K3.TXT 67 1 /T.TXT 84 2600 /S.TXT 83 900 /Z.TXT 0 100 /C.TXT 0 100 /H/H.TXT 72 500 /FULL/F1.TXT 70 513 > "$work/files"
+    # /FULL has no free entry in its cluster.
+    i=2
+    while [ $i -le $((size * 16 - 2)) ]; do printf '/FULL/F%s.TXT\t70\t1\n' $i >> "$work/files"; i=$((i + 1)); done
+    # The deleted file leaves old bytes in the clusters that the changes get.
+    run_tool "put\t/X1.TXT\t1\t88\nput\t/X2.TXT\t1\t88\nput\t/LONG.TXT\t800\t76\nmkdir\t/D\nmkdir\t/D/E\nmkdir\t/FULL\nmkdir\t/GO\nmkdir\t/H\n$(awk -F '\t' 'NR > 1 { printf "put\\t%s\\t%s\\t%s\\n", $1, $3, $2 }' "$work/files")put\t/OLD.TXT\t9000\t17\nrm\t/OLD.TXT\nrm\t/X1.TXT\nrm\t/X2.TXT\ncut\t/C.TXT\t0\nadd\t/C.TXT\t400\t77\ncut\t/C.TXT\t0\nadd\t/C.TXT\t100\t0" fill
+    if grep -q error "$work/fill"; then echo "ERROR - nothing was checked (the volume was not filled)"; cat "$work/fill"; exit 2; fi
+    # The library makes no long names yet, but another system does: put the two
+    # entries of "A long name in two.txt" before LONG.TXT, the third in the root.
+    fat_sectors=$(od -An -tu4 -j 36 -N 4 "$work/cut.img" | tr -d ' ')
+    printf '%b' "$long_entries" | dd of="$work/cut.img" bs=1 seek=$(((32 + 2 * fat_sectors) * 512)) conv=notrunc 2>/dev/null
+    sed -i "s|^/LONG.TXT|$long|" "$work/files"
+    mv "$work/cut.img" "$work/base.img"
+    any='ok only 78 size=[0-9]+'
+    sweep "create" 'put\t/N.TXT\t1300\t78' 'only\t/N.TXT\t78' "$none" 'ok only 78 size=1300' 'ok only 78 size=(0|1000)'
+    sweep "create in a full directory" 'put\t/FULL/N.TXT\t600\t78' 'only\t/FULL/N.TXT\t78' "$none" 'ok only 78 size=600' 'ok only 78 size=0'
+    sweep "append" 'add\t/S.TXT\t2000\t83' 'only\t/S.TXT\t83' 'ok only 83 size=900' 'ok only 83 size=2900' 'ok only 83 size=1900'
+    sweep "append in the cluster" 'add\t/Z.TXT\t9\t0' 'only\t/Z.TXT\t0' 'ok only 0 size=100' 'ok only 0 size=109'
+    sweep "append other bytes in the cluster" 'add\t/S.TXT\t20\t83' 'only\t/S.TXT\t83' 'ok only 83 size=900' 'ok only 83 size=920'
+    sweep "grow over old bytes" 'cut\t/C.TXT\t400' 'only\t/C.TXT\t0' 'ok only 0 size=100' 'ok only 0 size=400'
+    sweep "truncate" 'cut\t/T.TXT\t600' 'only\t/T.TXT\t84' 'ok only 84 size=2600' 'ok only 84 size=600'
+    sweep "truncate to nothing" 'cut\t/T.TXT\t0' 'only\t/T.TXT\t84' 'ok only 84 size=2600' 'ok only 84 size=0'
+    sweep "grow" 'cut\t/Z.TXT\t3000' 'only\t/Z.TXT\t0' 'ok only 0 size=100' 'ok only 0 size=3000'
+    s='ok only 83 size=900'
+    sweep "rename" 'mv\t/S.TXT\t/R.TXT' 'only\t/S.TXT\t83\nonly\t/R.TXT\t83' "$s; $none" "$none; $s"
+    sweep "rename a long name" "mv\t$long\t/R.TXT" "only\t$long\t76\nonly\t/R.TXT\t76" "ok only 76 size=800; $none" "$none; ok only 76 size=800"
+    sweep "append to a long name" "add\t$long\t1000\t76" "only\t$long\t76" 'ok only 76 size=800' 'ok only 76 size=1800'
+    sweep "replace a long name" "replace\t/S.TXT\t$long" "only\t/S.TXT\t83\nonly\t$long\t76\nonly\t$long\t83" "$s; ok only 76 size=800; error: byte 0 is 76" "$none; error: byte 0 is 83; $s" "$s; error: byte 0 is 83; $s"
+    sweep "move" 'mv\t/S.TXT\t/FULL/R.TXT' 'only\t/S.TXT\t83\nonly\t/FULL/R.TXT\t83' "$s; $none" "$none; $s"
+    sweep "move a directory" 'mv\t/H\t/D/H' 'only\t/H/H.TXT\t72\nonly\t/D/H/H.TXT\t72' "ok only 72 size=500; $none" "$none; ok only 72 size=500"
+    sweep "replace" 'replace\t/S.TXT\t/T.TXT' 'only\t/S.TXT\t83\nonly\t/T.TXT\t84\nonly\t/T.TXT\t83' "$s; ok only 84 size=2600; error: byte 0 is 84" "$none; error: byte 0 is 83; $s" "$s; error: byte 0 is 83; $s"
+    sweep "delete" 'rm\t/T.TXT' 'only\t/T.TXT\t84' 'ok only 84 size=2600' "$none"
+    sweep "delete a long name" "rm\t$long" "only\t$long\t76" 'ok only 76 size=800' "$none"
+    sweep "mkdir" 'mkdir\t/M' 'ls\t/M' "$none" 'ok 0'
+    sweep "mkdir in a full directory" 'mkdir\t/FULL/M' 'ls\t/FULL/M' "$none" 'ok 0'
+    sweep "rmdir" 'rmdir\t/GO' 'ls\t/GO' 'ok 0' "$none"
+    # The repair of a cut change is a change too.
+    cp "$work/base.img" "$work/whole.img"
+    for change in "mv\t/S.TXT\t/FULL/R.TXT" "replace\t/S.TXT\t/T.TXT"; do
+        cut=1
+        while :; do
+            cp "$work/whole.img" "$work/cut.img"
+            run_tool "stop\t$cut\n$change" out
+            grep -q '^fault' "$work/out" || break
+            mv "$work/cut.img" "$work/base.img"
+            start='nomount\n'
+            case $change in
+                mv*) sweep "repair of a move cut after $cut" remount 'only\t/S.TXT\t83\nonly\t/FULL/R.TXT\t83' "$s; $none" "$none; $s" ;;
+                *) sweep "repair of a replace cut after $cut" remount 'only\t/S.TXT\t83\nonly\t/T.TXT\t84\nonly\t/T.TXT\t83' "$s; ok only 84 size=2600; error: byte 0 is 84" "$none; error: byte 0 is 83; $s" "$s; error: byte 0 is 83; $s" ;;
+            esac
+            start=''
+            cut=$((cut + 1))
+        done
+    done
+done
+
+if [ "$failures" -gt 0 ]; then
+    echo "FAIL - $points point(s), $failures failed"
+    exit 1
+fi
+echo "PASS - $points point(s), 0 failed"

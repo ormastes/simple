@@ -17,6 +17,7 @@ use std.nogc_sync_mut.io.tls_sffi.{
 use std.nogc_sync_mut.io.sffi_common.{is_valid_handle}
 use std.nogc_sync_mut.io.tcp.{TcpStream}
 use std.nogc_async_mut.concurrent.thread.{thread_spawn_with_args, thread_sleep}
+use std.nogc_sync_mut.http_server.server.{ConnectionAdmission, DEFAULT_MAX_CONNECTIONS}
 use common.ui.widget.{UIEvent, UIState}
 use nogc_sync_mut.ui.parse.sdn_tree.{parse_ui_to_tree}
 use common.ui.state.{init_state}
@@ -24,8 +25,7 @@ use nogc_sync_mut.ui.session.{UISession}
 use nogc_sync_mut.ui.access_store.{ui_access_store_runtime_open_with_override}
 use app.ui.web.bounded_channel.{BoundedChannel}
 use app.ui.web.html.{generate_html_page}
-use app.ui.web.origin_guard.{OriginGuard}
-use app.ui.web.session_token.{load_secret}
+use app.ui.web.web_access.{UiWebAccess, ui_web_gate_response, ui_web_refused, ui_web_login_page_response, ui_web_no_body}
 use app.ui.web.ws_handler.{handle_ws_upgrade, send_ws_text, is_ws_upgrade_request, ui_web_ws_upgrade_method_allowed, ui_web_ws_upgrade_path_allowed}
 use app.ui.web.ui_routes.{dispatch_ui_route, ui_web_request_authorized}
 use app.ui.web.auth_params.{ui_web_content_length, ui_web_body_exceeds_unauth_limit, ui_web_request_body_status, ui_web_json_security_headers, ui_web_html_security_headers, ui_web_request_head_allowed, ui_web_request_head_status}
@@ -239,14 +239,14 @@ class ConnStream:
                 Ok(_): return Ok(())
 
     me close():
-        """Close the underlying connection."""
-        if self.open:
-            self.open = false
-            if self.kind == "tcp":
-                val tcp = self.tcp_stream.unwrap()
-                tcp.close()
-            else:
-                val _ = tls_serve_loop_close_connection(self.tls_handle)
+        """Close the underlying connection, also after a read or write has failed."""
+        self.open = false
+        if self.kind == "tcp":
+            val tcp = self.tcp_stream.unwrap()
+            tcp.close()
+        elif self.tls_handle >= 0:
+            val _ = tls_serve_loop_close_connection(self.tls_handle)
+            self.tls_handle = -1
 
 # =========================================================================
 # TLS HTTP Server
@@ -259,11 +259,12 @@ class TlsWebServer:
     event_channel: BoundedChannel<UIEvent>
     last_file_content: text
     running: bool
-    origin_guard: OriginGuard
-    token_secret: text
+    access: UiWebAccess
     ws_clients: [i64]
+    admission: ConnectionAdmission
+    refusal_shown_at: i64
 
-    static fn new(file_path: text, port: i32, access_db_path: text) -> Result<TlsWebServer, text>:
+    static fn new(file_path: text, port: i32, access_db_path: text, access: UiWebAccess) -> Result<TlsWebServer, text>:
         val tree_result = parse_ui_to_tree(file_path)
         match tree_result:
             Err(e):
@@ -286,9 +287,10 @@ class TlsWebServer:
                     event_channel: event_ch,
                     last_file_content: content,
                     running: true,
-                    origin_guard: OriginGuard.from_env(),
-                    token_secret: load_secret(true),
-                    ws_clients: []
+                    access: access,
+                    ws_clients: [],
+                    admission: ConnectionAdmission.new(DEFAULT_MAX_CONNECTIONS),
+                    refusal_shown_at: 0
                 ))
 
     fn start(tls_server_handle: i64):
@@ -316,32 +318,48 @@ class TlsWebServer:
         while self.running:
             match tls_serve_loop_accept(tls_server_handle):
                 Ok(conn_handle):
-                    var conn = ConnStream.from_tls(conn_handle)
-                    val handler = thread_spawn_with_args(conn, self, \c, server:
-                        val tls_server: TlsWebServer = server
-                        TlsWebServer.handle_connection_thread(tls_server, c)
-                    )
-                    if handler.handle <= 0:
-                        # Not handled inline: a WebSocket client would block the
-                        # accept loop for as long as it stays connected.
-                        print "Error: TLS connection worker could not be started; closing the connection"
-                        conn.close()
-                    else:
-                        handler.free()
+                    self.admit(ConnStream.from_tls(conn_handle))
                 Err(_):
                     # No connection ready; yield briefly so the event loop can run
                     thread_sleep(10)
 
             self.process_events()
 
+    me admit(accepted: ConnStream):
+        """Hand a connection to a thread of its own, or close it when
+        DEFAULT_MAX_CONNECTIONS are being served."""
+        var conn = accepted
+        if not self.admission.try_acquire():
+            conn.close()
+            val now = tls_serve_loop_time_ms() as i64
+            if now - self.refusal_shown_at >= 10000:
+                self.refusal_shown_at = now
+                print "TLS server: {DEFAULT_MAX_CONNECTIONS} connections are open; new ones are refused"
+            return
+        val handler = thread_spawn_with_args(conn, self, \c, server:
+            val tls_server: TlsWebServer = server
+            TlsWebServer.handle_connection_thread(tls_server, c)
+        )
+        if handler.handle <= 0:
+            # Not handled inline: a WebSocket client would block the
+            # accept loop for as long as it stays connected.
+            print "Error: TLS connection worker could not be started; closing the connection"
+            conn.close()
+            self.admission.release()
+        else:
+            handler.free()
+
     static fn handle_connection_thread(server: TlsWebServer, conn: ConnStream):
+        """Answer one connection, close it whichever way the handler returned,
+        and give its place back."""
+        defer server.admission.release()
         server.handle_connection(conn)
+        conn.close()
 
     me handle_connection(conn: ConnStream):
         """Handle a single incoming TLS HTTP connection."""
         match conn.read_line_bounded(8192):
             Err(_):
-                conn.close()
                 return
             Ok(request_line):
                 if ui_web_request_head_status(request_line, "") != "ok":
@@ -349,7 +367,6 @@ class TlsWebServer:
                     return
                 val parts = request_line.split(" ")
                 if parts.len() < 2:
-                    conn.close()
                     return
 
                 val method = parts[0]
@@ -372,6 +389,11 @@ class TlsWebServer:
                         Err(_):
                             break
 
+                val refusal = self.access.refusal(headers)
+                if refusal != "":
+                    conn.write_all(ui_web_refused(refusal))
+                    return
+
                 # /ui/* routes come first so /ui/ws reaches `_handle_ws_route`
                 # (adapter + read loop); the bare-upgrade branch below would
                 # otherwise hijack every WebSocket request and close it straight
@@ -386,8 +408,16 @@ class TlsWebServer:
                         if body_status == "request_body_too_large":
                             conn.write_all(_tls_http_response(413, "application/json", "{\"error\": \"request_body_too_large\"}"))
                             return
-                        body = _tls_read_body(conn, headers)
-                    val handled = dispatch_ui_route(path, method, headers, body, conn, self.session, self.origin_guard, self.token_secret)
+                        if val arrived = _tls_read_body(conn, headers):
+                            body = arrived
+                        else:
+                            conn.write_all(ui_web_no_body())
+                            return
+                    if path == "/ui/login" and method == "POST":
+                        val answer = self.access.login(headers, body, tls_serve_loop_time_ms())
+                        conn.write_all(ui_web_gate_response(answer.0, "application/json", answer.1, answer.2))
+                        return
+                    val handled = dispatch_ui_route(path, method, headers, body, conn, self.session, self.access.guard, self.access.secret)
                     if handled:
                         return
 
@@ -400,9 +430,8 @@ class TlsWebServer:
                         return
                     val ws_handle = conn.tls_handle
                     self.ws_clients = self.ws_clients.push(ws_handle)
-                    handle_ws_upgrade(conn, path, headers, self.origin_guard, self.token_secret)
+                    handle_ws_upgrade(conn, path, headers, self.access.guard, self.access.secret)
                     self.ws_clients = self.ws_clients.filter(_ != ws_handle)
-                    conn.close()
                     return
 
                 # Read body if POST
@@ -415,15 +444,21 @@ class TlsWebServer:
                     if body_status == "request_body_too_large":
                         conn.write_all(_tls_http_response(413, "application/json", "{\"error\": \"request_body_too_large\"}"))
                         return
-                    body = _tls_read_body(conn, headers)
+                    if val arrived = _tls_read_body(conn, headers):
+                        body = arrived
+                    else:
+                        conn.write_all(ui_web_no_body())
+                        return
 
                 # Route HTTP requests
                 val response = match path:
                     "/":
-                        val html = generate_html_page(self.session.current_state(), self.port)
-                        _tls_http_response(200, "text/html", html)
+                        if self.access.page_allowed(headers, tls_serve_loop_time_ms()):
+                            _tls_http_response(200, "text/html", generate_html_page(self.session.current_state(), self.port))
+                        else:
+                            ui_web_login_page_response()
                     "/api/state":
-                        if not ui_web_request_authorized(headers, path, self.origin_guard, self.token_secret, tls_serve_loop_time_ms()):
+                        if not ui_web_request_authorized(headers, path, self.access.guard, self.access.secret, tls_serve_loop_time_ms()):
                             _tls_http_response(403, "application/json", "{\"error\": \"forbidden\"}")
                         else:
                             val state_json = _tls_state_to_json(self.session.current_state())
@@ -432,7 +467,6 @@ class TlsWebServer:
                         _tls_http_response(404, "text/plain", "Not Found")
 
                 conn.write_all(response)
-                conn.close()
 
     me process_events():
         """Drain pending events from the event channel."""
@@ -485,20 +519,25 @@ fn _tls_file_watcher_loop(file_path: text, event_channel: BoundedChannel<UIEvent
             last_content = current
             event_channel.send(UIEvent.FileChanged)
 
-fn _tls_read_body(conn: ConnStream, headers: text) -> text:
+fn _tls_read_body(conn: ConnStream, headers: text) -> text?:
+    """The request body of the length in the headers. None: it did not arrive."""
     val content_length = ui_web_content_length(headers)
     if content_length <= 0:
-        return ""
+        return Some("")
     match conn.read_exact(content_length as i64):
         Ok(data):
-            return data
+            return Some(data)
         Err(_):
-            return ""
+            # A client that has stopped sending can still read the answer.
+            var stream = conn
+            stream.open = true
+            return None
 
 fn _tls_http_response(status: i32, content_type: text, body: text) -> text:
     val status_text = match status:
         200: "OK"
         400: "Bad Request"
+        403: "Forbidden"
         405: "Method Not Allowed"
         404: "Not Found"
         413: "Payload Too Large"
@@ -510,7 +549,7 @@ fn _tls_http_response(status: i32, content_type: text, body: text) -> text:
     r = "{r}X-UI-Protocol-Version: 1\r\n"
     r = "{r}{ui_web_json_security_headers(content_type)}"
     r = "{r}{ui_web_html_security_headers(content_type)}"
-    r = "{r}Content-Length: {body.len()}\r\n"
+    r = "{r}Content-Length: {body.byte_len()}\r\n"
     r = "{r}Connection: close\r\n"
     r = "{r}\r\n"
     r = "{r}{body}"
@@ -527,13 +566,13 @@ fn _tls_state_to_json(mut state: UIState) -> text:
 # Public entry point
 # =========================================================================
 
-fn serve_tls(file_path: text, port: i32, tls_server_handle: i64, access_db_path: text) -> i64:
+fn serve_tls(file_path: text, port: i32, tls_server_handle: i64, access_db_path: text, access: UiWebAccess) -> i64:
     """Start TLS HTTP server using the given already-created TLS server handle.
 
     Called from server.spl when --tls flag + cert/key envs are present.
     Returns 0 on clean shutdown, 1 on setup error.
     """
-    val server_result = TlsWebServer.new(file_path, port, access_db_path)
+    val server_result = TlsWebServer.new(file_path, port, access_db_path, access)
     match server_result:
         Err(e):
             print "Error creating TLS web server: {e}"

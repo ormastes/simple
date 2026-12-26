@@ -30,41 +30,56 @@ NUL-byte truncation inherent in strlen-based C string externs.
 |------|-------------|
 | tls_common.spl | Shared types, wire encoding helpers, TlsConfig/TlsSessionKeys/TlsHandshakeState |
 | tls_io.spl | IoDriver I/O primitives, record-layer wire builders, TCP SFFI |
-| tls_handshake.spl | perform_server_handshake + all helpers |
+| tls_handshake.spl | server_handshake, perform_server_handshake + all helpers |
 | tls.spl | AsyncTlsStream, AsyncTlsListener (this file) |
 """
 
-use std.tls.utilities.{len}
 
 
 use std.io.types.{IoError, IoErrorKind}
 use std.nogc_async_mut.io.driver.{IoDriver}
 use std.tls.types.{
+    ALERT_DESC_BAD_RECORD_MAC,
+    ALERT_DESC_DECODE_ERROR,
+    ALERT_DESC_INTERNAL_ERROR,
+    ALERT_DESC_UNEXPECTED_MESSAGE,
+    ALERT_LEVEL_FATAL,
     CONTENT_TYPE_ALERT,
     CONTENT_TYPE_APPLICATION_DATA,
-    TLS_VERSION_1_2,
     TLS_RECORD_HEADER_SIZE
 }
-use std.tls.record.{is_fatal_alert}
+use std.nogc_async_mut.io.time_ops.{current_time_ms}
 use std.nogc_async_mut.io.tls_common.{
     TlsConfig,
     TlsSessionKeys,
-    TlsHandshakeState,
-    encode_u8,
-    encode_u16_be
+    TlsHandshakeState
 }
 use std.nogc_async_mut.io.tls_io.{
-    send_all,
     send_all_bytes,
     tls_tcp_bind,
     tls_tcp_close,
     tls_tcp_set_nonblocking
 }
-use std.nogc_async_mut.io.tls_handshake.{perform_server_handshake}
-use std.nogc_async_mut.io.tls12_gcm_record.{TLS12_GCM_MAX_RECORD_PAYLOAD, tls12_gcm_open_record, tls12_gcm_seal_record}
+use std.nogc_async_mut.io.tls_handshake.{TLS_HANDSHAKE_TIMEOUT_MS, server_handshake}
+use std.nogc_async_mut.io.tls12_gcm_record.{
+    TLS12_GCM_MAX_RECORD_PAYLOAD,
+    tls12_gcm_open_alert,
+    tls12_gcm_open_record,
+    tls12_gcm_seal_alert,
+    tls12_gcm_seal_record
+}
 use std.common.encoding.external_text.{bytes_to_text_checked}
 use std.common.net.tls_application_record_stream_v1.{TLS_MAX_FRAGMENT_LENGTH_V1}
 use std.common.string_core.{text_to_bytes}
+
+# Level (warning) and description of the alert that ends a connection.
+val CLOSE_NOTIFY: [u8] = [1, 0]
+# RFC 5246 7.2.2: record_overflow(22) when a record exceeds maximum length.
+val ALERT_DESC_RECORD_OVERFLOW: i64 = 22
+# Default timeout for AsyncTlsListener.accept in milliseconds.
+val TLS_ACCEPT_TIMEOUT_MS: i64 = 30000
+# A peer that only sends empty records would keep a read busy for ever.
+val MAX_EMPTY_RECORDS: i64 = 32
 
 # ============================================================================
 # AsyncTlsStream
@@ -72,6 +87,9 @@ use std.common.string_core.{text_to_bytes}
 
 class AsyncTlsStream:
     fd: i64
+    # Of this stream alone, and closed with it: a read or write takes the next
+    # completion of the driver without asking whose it is. So `close` is due on
+    # every path, or its event queue stays open like the socket.
     driver: IoDriver
     peer_addr: text
     is_closed: bool
@@ -82,6 +100,8 @@ class AsyncTlsStream:
     # Bytes of the next record that have arrived, and plaintext `read` refused.
     received: [u8] = []
     unread: [u8] = []
+    # The peer has sent close_notify: nothing more comes from it.
+    peer_closed: bool = false
 
     me read(buf_size: i64) -> Result<text, IoError>:
         """`read_bytes` for text. Plaintext that is not UTF-8 is an error, also
@@ -96,11 +116,14 @@ class AsyncTlsStream:
                         Err(IoError(kind: IoErrorKind.InvalidData, message: "TLS data is not UTF-8 text; use read_bytes"))
 
     me read_bytes(buf_size: i64) -> Result<[u8], IoError>:
-        """The decrypted bytes of the next TLS record.
+        """The decrypted bytes of the next TLS record that is not empty.
 
-        Empty means an empty record, not the end; a closed connection is an
-        error. After a timeout the part of the record that has arrived is kept.
-        A record that does not decrypt closes the stream.
+        Empty means the end: the peer has sent close_notify, and the caller
+        answers with `close`. Until then it may still write, so a peer that has
+        only finished sending gets its answer. A connection that ends without
+        close_notify is an `UnexpectedEof` error, since anybody on the way can
+        cut it. After a timeout the part of the record that has arrived is kept.
+        A record that does not decrypt, and any other alert, closes the stream.
         """
         if self.is_closed:
             return Err(IoError(kind: IoErrorKind.Other, message: "TLS stream is closed"))
@@ -108,25 +131,51 @@ class AsyncTlsStream:
             val refused = self.unread
             self.unread = []
             return Ok(refused)
+        var records = 0
+        while records < MAX_EMPTY_RECORDS and not self.peer_closed:
+            val plain = self._next_record()?
+            if plain.len() > 0:
+                return Ok(plain)
+            records = records + 1
+        if self.peer_closed:
+            return Ok([])
+        self._abort_with_alert(ALERT_DESC_UNEXPECTED_MESSAGE)
+        Err(IoError(kind: IoErrorKind.InvalidData, message: "too many empty TLS records"))
 
+    me _next_record() -> Result<[u8], IoError>:
+        """The plaintext of the next record; empty also for close_notify."""
         self._receive(TLS_RECORD_HEADER_SIZE)?
         val content_type = self.received[0].to_i64()
         val record_len = self.received[3].to_i64() * 256 + self.received[4].to_i64()
         if record_len > TLS12_GCM_MAX_RECORD_PAYLOAD:
-            self._abort()
+            self._abort_with_alert(ALERT_DESC_RECORD_OVERFLOW)
             return Err(IoError(kind: IoErrorKind.InvalidData, message: "TLS record too large"))
         self._receive(TLS_RECORD_HEADER_SIZE + record_len)?
         val record = self.received
         self.received = []
 
         if content_type == CONTENT_TYPE_ALERT:
-            if record_len >= 2 and is_fatal_alert(record[TLS_RECORD_HEADER_SIZE].to_i64()):
-                self._abort()
-                return Err(IoError(kind: IoErrorKind.ConnectionAborted, message: "TLS fatal alert received"))
-            return Err(IoError(kind: IoErrorKind.Other, message: "TLS alert received"))
+            # Only a sealed alert is from the peer: anybody can send a clear one.
+            match tls12_gcm_open_alert(record, self.session_keys.client_write_key, self.session_keys.client_write_iv, self.client_seq):
+                None:
+                    self._abort_with_alert(ALERT_DESC_BAD_RECORD_MAC)
+                    return Err(IoError(kind: IoErrorKind.InvalidData, message: "TLS alert is not authentic"))
+                Some(alert):
+                    if alert.len() != 2:
+                        self._abort_with_alert(ALERT_DESC_DECODE_ERROR)
+                        return Err(IoError(kind: IoErrorKind.InvalidData, message: "TLS alert is not authentic"))
+                    self.client_seq = self.client_seq + 1
+                    if alert[1] == CLOSE_NOTIFY[1]:
+                        self.peer_closed = true
+                        return Ok([])
+                    if alert[0] != ALERT_LEVEL_FATAL.to_u8():
+                        self._abort_with_alert(ALERT_DESC_UNEXPECTED_MESSAGE)
+                    else:
+                        self._abort()
+                    return Err(IoError(kind: IoErrorKind.ConnectionAborted, message: "TLS alert {alert[1]} received"))
 
         if content_type != CONTENT_TYPE_APPLICATION_DATA:
-            self._abort()
+            self._abort_with_alert(ALERT_DESC_UNEXPECTED_MESSAGE)
             return Err(IoError(kind: IoErrorKind.InvalidData, message: "expected application data record"))
 
         # RFC 5288: the record payload is explicit_nonce(8) + ciphertext + tag;
@@ -136,7 +185,7 @@ class AsyncTlsStream:
                 self.client_seq = self.client_seq + 1
                 Ok(plain)
             None:
-                self._abort()
+                self._abort_with_alert(ALERT_DESC_BAD_RECORD_MAC)
                 Err(IoError(kind: IoErrorKind.InvalidData, message: "AES-GCM decryption failed"))
 
     me _receive(needed: i64) -> Result<(), IoError>:
@@ -149,7 +198,9 @@ class AsyncTlsStream:
                 return Err(IoError(kind: IoErrorKind.TimedOut, message: "TLS record read timed out"))
             val part = self.driver.poll_recv_bytes(0)
             if part.len() == 0:
-                return Err(IoError(kind: IoErrorKind.ConnectionReset, message: "connection closed during TLS record read"))
+                if self.driver.poll_result(0) < 0:
+                    return Err(IoError(kind: IoErrorKind.ConnectionReset, message: "TLS record read failed"))
+                return Err(IoError(kind: IoErrorKind.UnexpectedEof, message: "connection ended without close_notify"))
             for byte in part:
                 self.received.push(byte)
         Ok(())
@@ -179,7 +230,7 @@ class AsyncTlsStream:
             # RFC 5288: explicit nonce in the clear, AAD over the plaintext length.
             val record = tls12_gcm_seal_record(data.slice(offset, end), self.session_keys.server_write_key, self.session_keys.server_write_iv, self.server_seq)
             if record.len() == 0:
-                self._abort()
+                self._abort_with_alert(ALERT_DESC_INTERNAL_ERROR)
                 return Err(IoError(kind: IoErrorKind.InvalidData, message: "TLS record could not be sealed"))
             self.server_seq = self.server_seq + 1
             if not send_all_bytes(self.driver, self.fd, record):
@@ -189,21 +240,60 @@ class AsyncTlsStream:
         Ok(offset)
 
     me close() -> Result<(), IoError>:
-        """Send close_notify alert and close the stream."""
+        """Send close_notify and close the stream.
+
+        An error says that the peer was not told, so for it the data may be cut
+        off; the stream is closed all the same. A peer that has closed first
+        need not wait for the answer.
+        """
         if self.is_closed:
             return Ok(())
-        val alert_body = encode_u8(1) + encode_u8(0)
-        val alert_record = encode_u8(CONTENT_TYPE_ALERT) + encode_u16_be(TLS_VERSION_1_2) + encode_u16_be(2) + alert_body
-        send_all(self.driver, self.fd, alert_record)
+        val alert = tls12_gcm_seal_alert(CLOSE_NOTIFY, self.session_keys.server_write_key, self.session_keys.server_write_iv, self.server_seq)
+        self.server_seq = self.server_seq + 1
+        val told = alert.len() > 0 and send_all_bytes(self.driver, self.fd, alert)
         self._abort()
-        Ok(())
+        if told or self.peer_closed:
+            return Ok(())
+        Err(IoError(kind: IoErrorKind.BrokenPipe, message: "failed to send close_notify"))
+
+    me _abort_with_alert(description: i64):
+        """Sends a sealed fatal alert (RFC 5246 7.2.2) before closing."""
+        if not self.is_closed:
+            val alert = tls12_gcm_seal_alert([ALERT_LEVEL_FATAL.to_u8(), description.to_u8()], self.session_keys.server_write_key, self.session_keys.server_write_iv, self.server_seq)
+            if alert.len() > 0:
+                self.server_seq = self.server_seq + 1
+                val _sent = send_all_bytes(self.driver, self.fd, alert)
+        self._abort()
 
     me _abort():
         """Closes the descriptor without a word to the peer."""
+        if self.is_closed:
+            return
         self.is_closed = true
         self.driver.submit_close(self.fd)
         self.driver.flush()
         self.driver.poll(1, 5000)
+        self.driver.close()
+
+fn stream_after_handshake(driver: IoDriver, fd: i64, state: TlsHandshakeState) -> Result<AsyncTlsStream, IoError>:
+    """The stream of a finished handshake. It goes on with the sequence numbers
+    after the Finished records."""
+    match state.session_keys:
+        Some(keys):
+            Ok(AsyncTlsStream(
+                fd: fd,
+                driver: driver,
+                peer_addr: "",
+                is_closed: false,
+                session_keys: keys,
+                cipher_suite: state.cipher_suite,
+                client_seq: state.client_seq,
+                server_seq: state.server_seq
+            ))
+        None:
+            driver.close()
+            tls_tcp_close(fd)
+            Err(IoError(kind: IoErrorKind.Other, message: "handshake produced no session keys"))
 
 # ============================================================================
 # AsyncTlsListener
@@ -214,6 +304,10 @@ class AsyncTlsListener:
     tls_config: TlsConfig
     driver: IoDriver
     is_open: bool
+    # For all messages of one client together.
+    handshake_timeout_ms: i64
+    # Maximum wait for an incoming TCP connection on accept().
+    accept_timeout_ms: i64 = TLS_ACCEPT_TIMEOUT_MS
 
     static fn bind(driver: IoDriver, addr: text, config: TlsConfig) -> Result<AsyncTlsListener, IoError>:
         """Bind a TCP listener and prepare for TLS connections."""
@@ -228,7 +322,9 @@ class AsyncTlsListener:
             listener_fd: fd,
             tls_config: config,
             driver: driver,
-            is_open: true
+            is_open: true,
+            handshake_timeout_ms: TLS_HANDSHAKE_TIMEOUT_MS,
+            accept_timeout_ms: TLS_ACCEPT_TIMEOUT_MS
         ))
 
     fn accept() -> Result<AsyncTlsStream, IoError>:
@@ -236,43 +332,42 @@ class AsyncTlsListener:
         if not self.is_open:
             return Err(IoError(kind: IoErrorKind.Other, message: "TLS listener is closed"))
 
-        val accept_op = self.driver.submit_accept(self.listener_fd)
-        self.driver.flush()
-        val completions = self.driver.poll(1, 30000)
-        if len(completions) == 0:
-            return Err(IoError(kind: IoErrorKind.TimedOut, message: "accept timed out"))
+        # A driver of its own: a wait here must not take the completions of
+        # other operations on the shared one.
+        var driver = IoDriver.new()
+        val accept_op = driver.submit_accept(self.listener_fd)
+        val deadline_ms = current_time_ms() + self.accept_timeout_ms
+        var client_fd: i64 = -1
+        var matched = false
+        while not matched:
+            val remaining = deadline_ms - current_time_ms()
+            val wait_ms = if remaining > 0: remaining else: 0
+            val completions = driver.poll(1, wait_ms)
+            for c in completions:
+                if c.id == accept_op:
+                    matched = true
+                    client_fd = c.result
+                    break
+            if matched:
+                break
+            if remaining <= 0 or current_time_ms() >= deadline_ms:
+                driver.close()
+                return Err(IoError(kind: IoErrorKind.TimedOut, message: "accept timed out"))
 
-        val c = completions[0]
-        if c.result < 0:
+        driver.close()
+        if client_fd < 0:
             return Err(IoError(kind: IoErrorKind.Other, message: "accept failed"))
-        val client_fd = c.result
 
-        val hs_result = perform_server_handshake(
-            self.driver,
-            client_fd,
-            self.tls_config
-        )
+        val hs_result = server_handshake(client_fd, self.tls_config, self.handshake_timeout_ms)
         match hs_result:
-            Ok(state):
-                match state.session_keys:
-                    Some(keys):
-                        Ok(AsyncTlsStream(
-                            fd: client_fd,
-                            driver: self.driver,
-                            peer_addr: "",
-                            is_closed: false,
-                            session_keys: keys,
-                            cipher_suite: state.cipher_suite,
-                            # The Finished records used the first sequence numbers.
-                            client_seq: state.client_seq,
-                            server_seq: state.server_seq
-                        ))
-                    nil:
-                        tls_tcp_close(client_fd)
-                        Err(IoError(kind: IoErrorKind.Other, message: "handshake produced no session keys"))
+            Ok(state): self._stream_of(client_fd, state)
             Err(e):
                 tls_tcp_close(client_fd)
                 Err(e)
+
+    fn _stream_of(client_fd: i64, state: TlsHandshakeState) -> Result<AsyncTlsStream, IoError>:
+        # Not self.driver: others may have operations under way on that one.
+        stream_after_handshake(IoDriver.new(), client_fd, state)
 
     me close():
         """Close the TLS listener."""

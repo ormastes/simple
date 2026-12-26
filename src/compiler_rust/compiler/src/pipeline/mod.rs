@@ -257,8 +257,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let entry = temp.path().join("main.spl");
         let cfg_source = "\
-@align(8)\n@cfg(riscv64)\n# inactive on aarch64\n\nval BASE = 11\n\
-@align(8)\n@cfg(aarch64)\n# inactive on riscv64\n\nval BASE = 12\n\
+@align(8)\n@cfg(riscv64)\n# inactive on aarch64\nval BASE = 11\n\
+@align(8)\n@cfg(aarch64)\n# inactive on riscv64\nval BASE = 12\n\
 @cfg(riscv64)\nconst LIMIT = 21\n@cfg(aarch64)\nconst LIMIT = 22\n\
 @cfg(riscv64)\nstatic STEP = 31\n@cfg(aarch64)\nstatic STEP = 32\n\
 @cfg(riscv64)\nval DATA = [\n    41,\n    42\n]\n\
@@ -1312,6 +1312,7 @@ main = 0
                 type_name_hint: None,
                 trait_dispatch_owner: None,
                 mutability: simple_parser::ast::Mutability::Immutable,
+                borrowed_mut: false,
                 inject: false,
                 is_ghost: false,
             }],

@@ -9,24 +9,23 @@ use common.ui.widget.{UIState, UITree, UIEvent, UIMode}
 use nogc_sync_mut.ui.parse.sdn_tree.{parse_ui_to_tree}
 use common.ui.state.{update_state}
 use common.ui.event.{process_event}
-use app.ui.web.html.{generate_css, generate_html_page, generate_wm_html_page, ui_web_with_login_grant, wm_root_data_attrs}
-use app.ui.web.ws_handler.{handle_ws_upgrade, handle_ws_wm_upgrade, is_ws_upgrade_request, ui_web_ws_upgrade_method_allowed, ui_web_ws_upgrade_path_allowed, extract_ws_key, compute_ws_accept}
+use app.ui.web.html.{generate_css, generate_html_page, generate_wm_html_page, wm_root_data_attrs}
+use app.ui.web.ws_handler.{handle_ws_upgrade, is_ws_upgrade_request, ui_web_ws_upgrade_method_allowed, ui_web_ws_upgrade_path_allowed, extract_ws_key, compute_ws_accept}
 use app.ui.web.async_ws.{parse_ws_event}
 use app.ui.render.html_widgets.{render_html_tree}
-use app.ui.web.origin_guard.{OriginGuard}
-use app.ui.web.session_token.{SessionToken, load_secret, random_hex, TOKEN_TTL_DEFAULT_MS}
-use std.nogc_sync_mut.io.tls_sffi.{rt_tls_server_create}
+use app.ui.web.web_access.{UiWebAccess, ui_web_gate_response, ui_web_refused, ui_web_login_page_response, ui_web_no_body}
+use std.nogc_sync_mut.io.tls_sffi.{tls_server_create_on}
 use nogc_sync_mut.ui.session.{UISession}
 use nogc_sync_mut.ui.access_store.{ui_access_store_runtime_open_with_override}
-use common.text_advanced.{escape_json}
+use std.common.web.html_escape.{html_escape_core}
 use common.ui.widget.{UITree}
 use nogc_sync_mut.ui.parse.sdn_tree.{parse_ui_to_tree}
 use common.ui.state.{init_state}
-use app.ui.web.async_server.{AsyncWebServer}
+use app.ui.web.async_server.{AsyncWebServer, run_async_web_with_access_store}
 use app.ui.web.wm_bridge.{WmBridge}
 use app.ui.web.ui_routes.{dispatch_ui_route, ui_web_request_authorized, ui_web_resume_body_status}
 use app.ui.web.tls_serve_loop.{serve_tls, ConnStream}
-use app.ui.web.auth_params.{UI_WEB_MAX_REQUEST_HEAD_BYTES, ui_web_content_length, ui_web_body_exceeds_unauth_limit, ui_web_request_body_status, ui_web_login_rate_decision, ui_web_login_grant_status, ui_web_auth_json_field, ui_web_ws_response_protocol, ui_web_ws_frame_payload_allowed, ui_web_request_id, ui_web_request_head_allowed, ui_web_request_line_allowed, ui_web_header_line_allowed, ui_web_json_security_headers, ui_web_static_script_security_headers, ui_web_html_security_headers}
+use app.ui.web.auth_params.{UI_WEB_MAX_REQUEST_HEAD_BYTES, ui_web_content_length, ui_web_body_exceeds_unauth_limit, ui_web_request_body_status, ui_web_auth_json_field, ui_web_ws_response_protocol, ui_web_ws_frame_payload_allowed, ui_web_request_id, ui_web_request_head_allowed, ui_web_request_line_allowed, ui_web_header_line_allowed, ui_web_json_security_headers, ui_web_static_script_security_headers, ui_web_html_security_headers}
 use app.ui.web.taskbar_runtime.{host_taskbar_runtime_enable, host_taskbar_runtime_hides_desktop, host_taskbar_runtime_hides_taskbar, host_taskbar_runtime_mode_name, host_taskbar_runtime_native_window_html}
 use app.ui.web.json.{state_to_json, widgets_to_json}
 use os.compositor.host_compositor_entry.{HostBackendKind}
@@ -61,15 +60,11 @@ fn _active_or_default_wm_theme_id() -> text:
         return active_theme_id
     default_theme_id()
 
-fn web_server_tls_create(port: i64, cert_path: text, key_path: text) -> Result<i64, text>:
-    val handle = rt_tls_server_create(port, cert_path, key_path)
-    if handle <= 0:
+fn web_server_tls_create(host: text, port: i64, cert_path: text, key_path: text) -> Result<i64, text>:
+    match tls_server_create_on(host, port, cert_path, key_path):
+        Ok(server): return Ok(server.handle)
         # The runtime gives no reason.
-        return Err("no TLS server on port {port}: this runtime has no TLS server, the certificate {cert_path} or its key cannot be used, or the port is taken")
-    Ok(handle)
-
-var _wm_login_rate_window_start_ms: u64 = 0u64
-var _wm_login_rate_attempt_count: i64 = 0
+        Err(_): return Err("no TLS server on port {port}: this runtime has no TLS server, the certificate {cert_path} or its key cannot be used, or the port is taken")
 
 fn send_ws_tcp_frame(stream: TcpStream, message: text) -> bool:
     """Send a text message as one unmasked RFC6455 frame over a raw TcpStream
@@ -200,12 +195,7 @@ class WebServer:
     session: UISession
     last_file_content: text
     wm_mode: bool
-    origin_guard: OriginGuard
-    token_secret: text
-    login_grant: text
-    token_grant_id: text
-    login_rate_window_start_ms: u64
-    login_rate_attempt_count: i64
+    access: UiWebAccess
 
     static fn build_state(mut tree: UITree) -> UIState:
         val ids = tree.all_widget_ids()
@@ -239,15 +229,9 @@ class WebServer:
                     read_file(file_path)
                 else:
                     ""
-                val secret = load_secret(false)
-                if secret == "":
-                    return Err("SIMPLE_UI_WEB_TOKEN_SECRET is required unless SIMPLE_UI_WEB_ALLOW_INSECURE_DEV_SECRET=1 is set for local development")
-                val login_grant_opt = random_hex(32)
-                val token_grant_id_opt = random_hex(32)
-                if login_grant_opt.is_none() or token_grant_id_opt.is_none():
-                    return Err("OS entropy unavailable: cannot mint login/token grants")
-                val login_grant: text = login_grant_opt ?? ""
-                val token_grant_id: text = token_grant_id_opt ?? ""
+                val access: UiWebAccess = match UiWebAccess.from_args("http", port as i64):
+                    Err(e): return Err(e)
+                    Ok(a): a
                 return Ok(WebServer(
                     file_path: file_path,
                     port: port,
@@ -255,22 +239,17 @@ class WebServer:
                     session: session,
                     last_file_content: content,
                     wm_mode: wm_mode,
-                    origin_guard: OriginGuard.from_env(),
-                    token_secret: secret,
-                    login_grant: login_grant,
-                    token_grant_id: token_grant_id,
-                    login_rate_window_start_ms: 0u64,
-                    login_rate_attempt_count: 0
+                    access: access
                 ))
 
     fn start():
         """Start the HTTP server."""
         print "Starting UI Web Server on port {self.port}..."
-        print "Open http://localhost:{self.port} in your browser"
+        self.access.announce()
         print "Press Ctrl+C to stop"
         print ""
 
-        match TcpListener.bind("0.0.0.0:{self.port}"):
+        match TcpListener.bind(self.access.bind_address):
             Err(e):
                 print "Error: Failed to bind to port {self.port}: {e}"
                 return
@@ -288,12 +267,17 @@ class WebServer:
                     # local UI dev server and keeps the WS loop on a live fd.
                     # Keep the call on this instance so per-server state such
                     # as login rate counters and file-change state persists.
-                    self.handle_connection(stream)
+                    self.serve_connection(stream)
                 Err(e):
                     print "Accept error: {e}"
 
+    me serve_connection(stream: TcpStream):
+        """Answer one connection and close it, whichever way the handler returned."""
+        self.handle_connection(stream)
+        val closed = stream.close()
+
     static fn handle_connection_thread(server: WebServer, stream: TcpStream):
-        server.handle_connection(stream)
+        server.serve_connection(stream)
 
     fn send_http(stream: TcpStream, response: text):
         """Write an HTTP response in <=8KB chunks via write_all. A single large
@@ -396,6 +380,7 @@ class WebServer:
 
     me handle_connection(stream: TcpStream):
         """Handle a single HTTP connection."""
+        stream.limit_client_time()
         match self.read_head(stream):
             Err(e):
                 if e == "request_head_too_large":
@@ -415,6 +400,11 @@ class WebServer:
                 if method == "" or path == "":
                     return
 
+                val refusal = self.access.refusal(headers)
+                if refusal != "":
+                    self.send_small_http(stream, ui_web_refused(refusal))
+                    return
+
                 if path == "/ui/login" and method == "POST":
                     self.handle_login(stream, headers, initial_body)
                     return
@@ -429,9 +419,13 @@ class WebServer:
                         self.send_small_http(stream, method_not_allowed)
                         return
                     if self.wm_mode:
-                        handle_ws_wm_upgrade(ConnStream.from_tcp(stream), path, headers, self.origin_guard, self.token_secret)
+                        dispatch_ui_route(path, method, headers, "", ConnStream.from_tcp(stream), self.session, self.access.guard, self.access.secret)
                     else:
                         self.serve_ws_tcp(stream, path, headers)
+                    return
+
+                if (path == "/" or path.starts_with("/wm/native_window")) and not self.access.page_allowed(headers, web_server_time_ms()):
+                    self.send_small_http(stream, ui_web_login_page_response())
                     return
 
                 if path.starts_with("/wm/native_window"):
@@ -455,11 +449,11 @@ class WebServer:
                         val too_large = _simple_response(413, "application/json", "{\"error\": \"request_body_too_large\"}")
                         self.send_small_http(stream, too_large)
                         return
-                    val ui_content_length = ui_web_content_length(headers)
-                    if ui_content_length > ui_body.len():
-                        match stream.read_exact(ui_content_length - ui_body.len()):
-                            Ok(b): ui_body = "{ui_body}{b}"
-                            Err(_): ui_body = ui_body
+                    if val arrived = _wm_read_remaining_body(stream, headers, ui_body):
+                        ui_body = arrived
+                    else:
+                        self.send_small_http(stream, ui_web_no_body())
+                        return
                     self.handle_resume(stream, path, headers, ui_body)
                     return
 
@@ -485,46 +479,34 @@ class WebServer:
                             generate_wm_html_page(_active_or_default_wm_theme_id(), self.state.tree.title_text(), self.port)
                         else:
                             generate_html_page(self.state, self.port)
-                        val payload_text = ui_web_with_login_grant("{payload}", self.login_grant)
+                        val payload_text = "{payload}"
                         var response_headers = "HTTP/1.1 200 OK\r\n"
                         response_headers = "{response_headers}Content-Type: text/html\r\n"
                         response_headers = "{response_headers}{ui_web_html_security_headers(\"text/html\")}"
-                        response_headers = "{response_headers}Content-Length: {payload_text.len()}\r\n"
+                        response_headers = "{response_headers}Content-Length: {payload_text.byte_len()}\r\n"
                         response_headers = "{response_headers}Connection: close\r\n"
                         response_headers = "{response_headers}\r\n"
                         val response = "{response_headers}{payload_text}"
                         self.send_http(stream, response)
                     "/api/state":
-                        if not ui_web_request_authorized(headers, path, self.origin_guard, self.token_secret, web_server_time_ms()):
+                        if not ui_web_request_authorized(headers, path, self.access.guard, self.access.secret, web_server_time_ms()):
                             val response = _simple_response(403, "application/json", "{\"error\": \"forbidden\"}")
                             self.send_small_http(stream, response)
                             return
                         val payload = state_to_json(self.state)
-                        val payload_text = "{payload}"
-                        var headers = "HTTP/1.1 200 OK\r\n"
-                        headers = "{headers}Content-Type: application/json\r\n"
-                        headers = "{headers}Content-Length: {payload_text.len()}\r\n"
-                        headers = "{headers}Connection: close\r\n"
-                        headers = "{headers}\r\n"
-                        val response = "{headers}{payload_text}"
+                        val response = _simple_response(200, "application/json", payload)
                         match stream.write_text(response):
                             Err(e):
                                 print "HTTP write error: {e}"
                             Ok(()):
                                 pass_do_nothing("test API response written")
                     "/api/widgets":
-                        if not ui_web_request_authorized(headers, path, self.origin_guard, self.token_secret, web_server_time_ms()):
+                        if not ui_web_request_authorized(headers, path, self.access.guard, self.access.secret, web_server_time_ms()):
                             val response = _simple_response(403, "application/json", "{\"error\": \"forbidden\"}")
                             self.send_small_http(stream, response)
                             return
                         val payload = widgets_to_json(self.state)
-                        val payload_text = "{payload}"
-                        var headers = "HTTP/1.1 200 OK\r\n"
-                        headers = "{headers}Content-Type: application/json\r\n"
-                        headers = "{headers}Content-Length: {payload_text.len()}\r\n"
-                        headers = "{headers}Connection: close\r\n"
-                        headers = "{headers}\r\n"
-                        val response = "{headers}{payload_text}"
+                        val response = _simple_response(200, "application/json", payload)
                         match stream.write_text(response):
                             Err(e):
                                 print "HTTP write error: {e}"
@@ -538,19 +520,13 @@ class WebServer:
                             Ok(()):
                                 pass_do_nothing("404 response written")
 
-                match stream.close():
-                    Err(e):
-                        print "Close error: {e}"
-                    Ok(()):
-                        pass_do_nothing("HTTP connection closed")
-
     me serve_ws_tcp(stream: TcpStream, path: text, headers: text):
         """Complete the WebSocket handshake on the raw TcpStream, then run the
         interactive loop: read client action frames, apply them via update_state,
         and push the re-rendered widget tree back. Operates on TcpStream directly
         (not ConnStream) and requires the same origin-bound bearer policy as
         `/ui/ws`, while preserving the legacy render-frame protocol."""
-        if not ui_web_request_authorized(headers, path, self.origin_guard, self.token_secret, web_server_time_ms()):
+        if not ui_web_request_authorized(headers, path, self.access.guard, self.access.secret, web_server_time_ms()):
             val forbidden = _simple_response(403, "application/json", "{\"error\": \"forbidden\"}")
             self.send_small_http(stream, forbidden)
             return
@@ -578,6 +554,7 @@ class WebServer:
                 pass_do_nothing("WebSocket upgrade response flushed")
 
         # Initial snapshot, then process client events until disconnect.
+        stream.wait_for_messages()
         self.push_ws_render(stream)
         loop:
             val msg = ws_read_text_frame(stream)
@@ -598,57 +575,28 @@ class WebServer:
         send_ws_tcp_frame(stream, msg)
 
     fn handle_login(stream: TcpStream, headers: text, initial_body: text):
-        """POST /ui/login — issue a bearer token for a pre-minted capability grant.
-        Body JSON must contain a 'capability_grant' field.
-        Returns: { "token": "...", "expires_at": N }"""
-        match self.origin_guard.check(headers):
-            Err(_):
-                val resp = _simple_response_for_request(403, "application/json", "{\"error\": \"forbidden_origin\"}", headers)
-                self.send_small_http(stream, resp)
-                return
-            Ok(origin):
-                val body_status = ui_web_request_body_status(headers)
-                if body_status == "invalid_request_framing":
-                    val bad_framing = _simple_response_for_request(400, "application/json", "{\"error\": \"invalid_request_framing\"}", headers)
-                    self.send_small_http(stream, bad_framing)
-                    return
-                if body_status == "request_body_too_large":
-                    val too_large = _simple_response_for_request(413, "application/json", "{\"error\": \"request_body_too_large\"}", headers)
-                    self.send_small_http(stream, too_large)
-                    return
-                val rate = ui_web_login_rate_decision(self.login_rate_window_start_ms, self.login_rate_attempt_count, web_server_time_ms())
-                self.login_rate_window_start_ms = rate.1
-                self.login_rate_attempt_count = rate.2
-                if not rate.0:
-                    val limited = _simple_response_for_request(429, "application/json", "{\"error\": \"login_rate_limited\"}", headers)
-                    self.send_small_http(stream, limited)
-                    return
-                var body = initial_body
-                val content_length = ui_web_content_length(headers)
-                if content_length > body.len():
-                    match stream.read_exact(content_length - body.len()):
-                        Ok(b): body = "{body}{b}"
-                        Err(_): body = body
-
-                # Extract capability_grant from JSON body
-                val grant_id = ui_web_auth_json_field(body, "capability_grant")
-                if ui_web_login_grant_status(grant_id, self.login_grant) != "ok":
-                    val resp = _simple_response_for_request(403, "application/json", "{\"error\": \"forbidden_login_grant\"}", headers)
-                    self.send_small_http(stream, resp)
-                    return
-
-                val tok_opt = SessionToken.issue(self.token_grant_id, origin, TOKEN_TTL_DEFAULT_MS, self.token_secret)
-                if val tok = tok_opt:
-                    val serialized = tok.serialize()
-                    val body_json = "{\"token\": \"{serialized}\", \"expires_at\": {tok.expires_at_ms}}"
-                    val resp = _simple_response_for_request(200, "application/json", body_json, headers)
-                    self.send_small_http(stream, resp)
-                else:
-                    val resp = _simple_response_for_request(500, "application/json", "{\"error\": \"token_unavailable\"}", headers)
-                    self.send_small_http(stream, resp)
+        """POST /ui/login, see `UiWebAccess.login`."""
+        val body_status = ui_web_request_body_status(headers)
+        if body_status == "invalid_request_framing":
+            val bad_framing = _simple_response_for_request(400, "application/json", "{\"error\": \"invalid_request_framing\"}", headers)
+            self.send_small_http(stream, bad_framing)
+            return
+        if body_status == "request_body_too_large":
+            val too_large = _simple_response_for_request(413, "application/json", "{\"error\": \"request_body_too_large\"}", headers)
+            self.send_small_http(stream, too_large)
+            return
+        var body = initial_body
+        if val arrived = _wm_read_remaining_body(stream, headers, initial_body):
+            body = arrived
+        else:
+            self.send_small_http(stream, ui_web_no_body())
+            return
+        val answer = self.access.login(headers, body, web_server_time_ms())
+        val request_id = ui_web_request_id(headers, "uiweb")
+        self.send_small_http(stream, ui_web_gate_response(answer.0, "application/json", answer.1, "X-Request-Id: {request_id}\r\n{answer.2}"))
 
     fn handle_resume(stream: TcpStream, path: text, headers: text, body: text):
-        if not ui_web_request_authorized(headers, path, self.origin_guard, self.token_secret, web_server_time_ms()):
+        if not ui_web_request_authorized(headers, path, self.access.guard, self.access.secret, web_server_time_ms()):
             val forbidden = _simple_response_for_request(403, "application/json", "{\"error\": \"forbidden\"}", headers)
             self.send_small_http(stream, forbidden)
             return
@@ -713,7 +661,7 @@ fn _simple_response_with_request_id(status: i32, content_type: text, body: text,
     r = "{r}{ui_web_json_security_headers(content_type)}"
     r = "{r}{ui_web_static_script_security_headers(content_type)}"
     r = "{r}{ui_web_html_security_headers(content_type)}"
-    r = "{r}Content-Length: {body.len()}\r\n"
+    r = "{r}Content-Length: {body.byte_len()}\r\n"
     r = "{r}Connection: close\r\n"
     r = "{r}\r\n"
     r = "{r}{body}"
@@ -750,24 +698,16 @@ fn parse_web_port_or_default(value: text) -> i64:
 
 fn run_shared_wm_web(title: text) -> i64:
     """Start the shared WM web server.
-    Constructs a UISession backed by an empty tree, wires WmBridge and
-    OriginGuard, then runs the AsyncWebServer with /ui/* dispatch enabled."""
+    Constructs a UISession backed by an empty tree and wires WmBridge, then runs the AsyncWebServer with /ui/* dispatch enabled."""
     val port_str_raw = env_get("SIMPLE_UI_WEB_PORT")
     val port_str = if port_str_raw == "": "8080" else: port_str_raw
     val port = parse_web_port_or_default(port_str)
 
-    val guard = OriginGuard.from_env()
-    val secret = load_secret(false)
-    if secret == "":
-        print "Error: SIMPLE_UI_WEB_TOKEN_SECRET is required unless SIMPLE_UI_WEB_ALLOW_INSECURE_DEV_SECRET=1 is set for local development"
-        return 1
-    val login_grant_opt = random_hex(32)
-    val token_grant_id_opt = random_hex(32)
-    if login_grant_opt.is_none() or token_grant_id_opt.is_none():
-        print "Error: OS entropy unavailable: cannot mint login/token grants"
-        return 1
-    val login_grant: text = login_grant_opt ?? ""
-    val token_grant_id: text = token_grant_id_opt ?? ""
+    val access: UiWebAccess = match UiWebAccess.from_args("http", port):
+        Err(e):
+            print "Error: {e}"
+            return 1
+        Ok(a): a
     val mode_name_raw = env_get("SIMPLE_UI_WEB_SHELL_MODE")
     val mode_name = if mode_name_raw == "": "embedded" else: mode_name_raw
     val backend_name = env_get("SIMPLE_UI_BACKEND") ?? ""
@@ -785,16 +725,16 @@ fn run_shared_wm_web(title: text) -> i64:
 
     print "Starting Shared WM Web Server on port {port}..."
     print "Title: {title}"
-    print "Open http://localhost:{port}/ui/ws in a WM-capable browser client"
+    access.announce()
     print "Press Ctrl+C to stop"
     print ""
 
-    match TcpListener.bind("0.0.0.0:{port}"):
+    match TcpListener.bind(access.bind_address):
         Err(e):
             print "Error: Failed to bind to port {port}: {e}"
             return 1
         Ok(listener):
-            _wm_serve_loop(listener, session, guard, secret, login_grant, token_grant_id)
+            _wm_serve_loop(listener, session, access)
 
     return 0
 
@@ -836,17 +776,23 @@ fn _write_temp_ui(path: text):
         "}\n"
     val _ = write_file(path, content)
 
-fn _wm_serve_loop(listener: TcpListener, session: UISession, guard: OriginGuard, secret: text, login_grant: text, token_grant_id: text):
+fn _wm_serve_loop(listener: TcpListener, session: UISession, access: UiWebAccess):
     """Accept and dispatch connections for the shared WM server."""
     loop:
         match listener.accept():
             Err(e):
                 print "Accept error: {e}"
             Ok(stream):
-                _wm_handle_connection(stream, session, guard, secret, login_grant, token_grant_id)
+                _wm_serve_connection(stream, session, access)
 
-fn _wm_handle_connection(stream: TcpStream, session: UISession, guard: OriginGuard, secret: text, login_grant: text, token_grant_id: text):
+fn _wm_serve_connection(stream: TcpStream, session: UISession, access: UiWebAccess):
+    """Answer one connection and close it, whichever way the handler returned."""
+    _wm_handle_connection(stream, session, access)
+    val closed = stream.close()
+
+fn _wm_handle_connection(stream: TcpStream, session: UISession, access: UiWebAccess):
     """Handle one HTTP connection in the shared WM server."""
+    stream.limit_client_time()
     match _wm_read_head(stream):
         Err(e):
             if e == "request_head_too_large":
@@ -861,14 +807,23 @@ fn _wm_handle_connection(stream: TcpStream, session: UISession, guard: OriginGua
             if method == "" or path == "":
                 return
 
+            val refusal = access.refusal(headers)
+            if refusal != "":
+                stream.write_text(ui_web_refused(refusal))
+                return
+
             if path == "/ui/login" and method == "POST":
-                _wm_handle_login(stream, headers, initial_body, guard, secret, login_grant, token_grant_id)
+                _wm_handle_login(stream, headers, initial_body, access)
+                return
+
+            if (path == "/" or path == "/index.html" or path.starts_with("/wm/native_window")) and not access.page_allowed(headers, web_server_time_ms()):
+                stream.write_text(ui_web_login_page_response())
                 return
 
             if path == "/" or path == "/index.html":
-                val payload = ui_web_with_login_grant(_decorate_host_shell_html(
+                val payload = _decorate_host_shell_html(
                     generate_wm_html_page(_active_or_default_wm_theme_id(), "SimpleOS WM", 0)
-                ), login_grant)
+                )
                 val response = _simple_response(200, "text/html", payload)
                 stream.write_text(response)
                 return
@@ -903,11 +858,15 @@ fn _wm_handle_connection(stream: TcpStream, session: UISession, guard: OriginGua
                         val too_large = _simple_response(413, "application/json", "{\"error\": \"request_body_too_large\"}")
                         stream.write_text(too_large)
                         return
-                    body = _wm_read_remaining_body(stream, headers, body)
+                    if val arrived = _wm_read_remaining_body(stream, headers, body):
+                        body = arrived
+                    else:
+                        stream.write_text(ui_web_no_body())
+                        return
                 if path == "/ui/resume" and method == "POST":
-                    _wm_handle_resume(stream, path, headers, body, guard, secret)
+                    _wm_handle_resume(stream, path, headers, body, access)
                     return
-                val handled = dispatch_ui_route(path, method, headers, body, ConnStream.from_tcp(stream), session, guard, secret)
+                val handled = dispatch_ui_route(path, method, headers, body, ConnStream.from_tcp(stream), session, access.guard, access.secret)
                 if handled:
                     return
 
@@ -961,15 +920,8 @@ fn _wm_read_head(stream: TcpStream) -> Result<(text, text, text, text), text>:
         hi = hi + 1
     return Ok((request.0, request.1, headers, initial_body))
 
-fn _wm_handle_login(stream: TcpStream, headers: text, initial_body: text, guard: OriginGuard, secret: text, login_grant: text, token_grant_id: text):
+fn _wm_handle_login(stream: TcpStream, headers: text, initial_body: text, access: UiWebAccess):
     """POST /ui/login in shared WM mode."""
-    var origin = ""
-    match guard.check(headers):
-        Ok(o): origin = o
-        Err(_):
-            val resp = _simple_response(403, "application/json", "{\"error\": \"forbidden_origin\"}")
-            stream.write_text(resp)
-            return
     val body_status = ui_web_request_body_status(headers)
     if body_status == "invalid_request_framing":
         val bad_framing = _simple_response(400, "application/json", "{\"error\": \"invalid_request_framing\"}")
@@ -979,30 +931,17 @@ fn _wm_handle_login(stream: TcpStream, headers: text, initial_body: text, guard:
         val too_large = _simple_response(413, "application/json", "{\"error\": \"request_body_too_large\"}")
         stream.write_text(too_large)
         return
-    val body = _wm_read_remaining_body(stream, headers, initial_body)
-    val rate = ui_web_login_rate_decision(_wm_login_rate_window_start_ms, _wm_login_rate_attempt_count, web_server_time_ms())
-    _wm_login_rate_window_start_ms = rate.1
-    _wm_login_rate_attempt_count = rate.2
-    if not rate.0:
-        val limited = _simple_response(429, "application/json", "{\"error\": \"login_rate_limited\"}")
-        stream.write_text(limited)
-        return
-    val grant_id = ui_web_auth_json_field(body, "capability_grant")
-    if ui_web_login_grant_status(grant_id, login_grant) != "ok":
-        val forbidden = _simple_response(403, "application/json", "{\"error\": \"forbidden_login_grant\"}")
-        stream.write_text(forbidden)
-        return
-    val tok_opt = SessionToken.issue(token_grant_id, origin, TOKEN_TTL_DEFAULT_MS, secret)
-    if val tok = tok_opt:
-        val serialized = tok.serialize()
-        val body_json = "{\"token\": \"{serialized}\", \"expires_at\": {tok.expires_at_ms}}"
-        val resp = _simple_response(200, "application/json", body_json)
-        stream.write_text(resp)
+    var body = initial_body
+    if val arrived = _wm_read_remaining_body(stream, headers, initial_body):
+        body = arrived
     else:
-        stream.write_text(_simple_response(500, "application/json", "{\"error\": \"token_unavailable\"}"))
+        stream.write_text(ui_web_no_body())
+        return
+    val answer = access.login(headers, body, web_server_time_ms())
+    stream.write_text(ui_web_gate_response(answer.0, "application/json", answer.1, answer.2))
 
-fn _wm_handle_resume(stream: TcpStream, path: text, headers: text, body: text, guard: OriginGuard, secret: text):
-    if not ui_web_request_authorized(headers, path, guard, secret, web_server_time_ms()):
+fn _wm_handle_resume(stream: TcpStream, path: text, headers: text, body: text, access: UiWebAccess):
+    if not ui_web_request_authorized(headers, path, access.guard, access.secret, web_server_time_ms()):
         val forbidden = _simple_response(403, "application/json", "{\"error\": \"forbidden\"}")
         stream.write_text(forbidden)
         return
@@ -1022,21 +961,15 @@ fn _wm_handle_resume(stream: TcpStream, path: text, headers: text, body: text, g
     val response = _simple_response(200, "application/json", body_json)
     stream.write_text(response)
 
-fn _wm_read_body(stream: TcpStream, headers: text) -> text:
+fn _wm_read_remaining_body(stream: TcpStream, headers: text, initial_body: text) -> text?:
+    """The whole body. None: the rest of it did not arrive."""
     val content_length = ui_web_content_length(headers)
-    if content_length <= 0:
-        return ""
-    match stream.read_exact(content_length):
-        Ok(b): return b
-        Err(_): return ""
-
-fn _wm_read_remaining_body(stream: TcpStream, headers: text, initial_body: text) -> text:
-    val content_length = ui_web_content_length(headers)
-    if content_length <= initial_body.len():
-        return initial_body
-    match stream.read_exact(content_length - initial_body.len()):
-        Ok(b): return "{initial_body}{b}"
-        Err(_): return initial_body
+    if content_length <= initial_body.byte_len():
+        return Some(initial_body)
+    # read_exact yields bytes
+    match stream.read_bytes((content_length - initial_body.byte_len()) as i32):
+        Ok(b): return Some("{initial_body}{b}")
+        Err(_): return None
 
 fn _native_window_html(path: text) -> text:
     val app_id = _query_value(path, "app_id")
@@ -1047,7 +980,7 @@ fn _native_window_html(path: text) -> text:
     val css = generate_css(theme)
     return "<!doctype html><html {attrs}><head><meta charset='utf-8'>" +
         "<style>" + css + "body { margin: 0; padding: 24px; font-family: monospace; background: var(--ui-bg); color: var(--ui-fg); }</style></head>" +
-        "<body><h1>Unsupported app</h1><p>" + escape_json(app_id) + "</p></body></html>"
+        "<body><h1>Unsupported app</h1><p>" + html_escape_core(app_id) + "</p></body></html>"
 
 fn _decorate_host_shell_html(html: text) -> text:
     val mode_name = host_taskbar_runtime_mode_name()
@@ -1096,18 +1029,28 @@ fn _url_decode(s: text) -> text:
 fn run_web(file_path: text, port: i32) -> i64:
     return run_web_with_access_store(file_path, port, "")
 
+# /api/test/ is mounted by the async server only.
+fn _test_api_elsewhere(args: [text]) -> bool:
+    if args.contains("--test-api"):
+        print "Error: --test-api works with 'simple ui web' only, without --tls and --shared-wm"
+        return true
+    false
+
 fn _tls_requested(args: [text]) -> bool:
     for a in args:
         if a == "--tls" or a == "--https":
             return true
     false
 
-fn run_web_with_access_store(file_path: text, port: i32, access_db_path: text) -> i64:
+@allow(primitive_api)  # Entry of the web backend programs: the TCP port of the command line in, the process exit status out
+pub fn run_web_with_access_store(file_path: text, port: i32, access_db_path: text) -> i64:
     """Start web server mode for a .ui.sdn file.
     If --tls/--https is present, constructs a TLS listener using
     SIMPLE_UI_WEB_TLS_CERT and SIMPLE_UI_WEB_TLS_KEY env vars."""
     val args = get_args()
     if _shared_wm_requested(args):
+        if _test_api_elsewhere(args):
+            return 1
         return run_shared_wm_web("simple ui web")
     if not file_exists(file_path):
         print "Error: File not found: " + file_path
@@ -1115,6 +1058,8 @@ fn run_web_with_access_store(file_path: text, port: i32, access_db_path: text) -
 
     val use_tls = _tls_requested(args)
     if use_tls:
+        if _test_api_elsewhere(args):
+            return 1
         val cert_path = env_get("SIMPLE_UI_WEB_TLS_CERT") ?? ""
         val key_path = env_get("SIMPLE_UI_WEB_TLS_KEY") ?? ""
         if cert_path == "":
@@ -1123,18 +1068,23 @@ fn run_web_with_access_store(file_path: text, port: i32, access_db_path: text) -
         if key_path == "":
             print "Error: SIMPLE_UI_WEB_TLS_KEY env var is required for TLS mode"
             return 1
-        val secret = load_secret(true)
-        if secret == "":
-            return 1
-        match web_server_tls_create(port as i64, cert_path, key_path):
+        val access: UiWebAccess = match UiWebAccess.from_args("https", port as i64):
+            Err(e):
+                print "Error: {e}"
+                return 1
+            Ok(a): a
+        match web_server_tls_create(access.bind_host, port as i64, cert_path, key_path):
             Err(e):
                 print "Error: {e}"
                 return 1
             Ok(tls_handle):
                 print "Starting TLS UI Web Server on port {port}..."
-                print "Open https://localhost:{port} in your browser"
+                access.announce()
                 print "Press Ctrl+C to stop"
-                return serve_tls(file_path, port, tls_handle, access_db_path)
+                return serve_tls(file_path, port, tls_handle, access_db_path, access)
+
+    if args.contains("--test-api"):
+        return run_async_web_with_access_store(file_path, port, access_db_path)
 
     val server_result = WebServer.new_with_access_store_path(file_path, port, false, access_db_path)
     match server_result:
@@ -1153,6 +1103,8 @@ fn run_web_wm(file_path: text, port: i32) -> i64:
         print "Error: File not found: " + file_path
         return 1
 
+    if _test_api_elsewhere(get_args()):
+        return 1
     val server_result = WebServer.new(file_path, port, true)
     match server_result:
         Err(e):
@@ -1162,3 +1114,5 @@ fn run_web_wm(file_path: text, port: i32) -> i64:
             val server: WebServer = server0
             server.start()
             return 0
+
+export run_web_wm

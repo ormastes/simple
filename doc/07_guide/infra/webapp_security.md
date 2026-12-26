@@ -116,22 +116,26 @@ Rules enforced: wildcard `*` + `Allow-Credentials: true` is refused, a literal
 ## Rate Limiting & Trusted Proxies
 
 Rate limiting keys on the **direct socket peer** (`peer_addr`) by default.
-`X-Forwarded-For` is only consulted when the direct peer is a configured trusted
-proxy — otherwise a client could spoof XFF to evade limits or frame another
-address.
+`X-Forwarded-For` is only consulted when the direct peer is one of the server's
+`trusted_proxies` — otherwise a client could spoof XFF to evade limits or frame another
+address. An IPv6 network of 64 bits counts as one client, because one host may use
+every address in it.
 
 ```text
 val config = RateLimitConfig(
     requests_per_window: 100, window_ms: 60000, burst_size: 20,
-    exempt_paths: ["/health"],
-    trusted_proxies: ["10.0.0.1"]   # only this peer's XFF is believed; [] = ignore XFF
+    exempt_paths: ["/health"]
 )
+server_config.trusted_proxies = ["10.0.0.1"]   # only this peer's XFF is believed; [] = ignore XFF
 ```
 
 With the default empty `trusted_proxies`, behavior is unchanged and spoof-safe:
 the limiter always keys on `peer_addr`. When the peer is trusted, the XFF chain
 is walked right-to-left and the first non-proxy hop is taken as the client.
-`trusted_proxies` entries must match the `peer_addr` string format exactly.
+Each entry is one IPv4 or IPv6 address, however it is spelled; the server does
+not start with a network, a host name, a port, `0.0.0.0` or `::`. The setting
+also gives a proxy more of a worker's limits, see
+[HTTP server hardening](../lib/networking/http_server_hardening.md).
 
 ---
 
@@ -144,6 +148,18 @@ must fail closed before it mints tokens or upgrades WebSockets:
 - `SIMPLE_UI_WEB_ALLOW_INSECURE_DEV_SECRET=1` is only for explicit non-TLS local
   development fallback.
 - TLS serving must never use the insecure dev secret fallback.
+- The servers listen on `127.0.0.1`. `--host <address>` chooses another address;
+  the start then says that the UI is reachable from the network, and
+  `--host 0.0.0.0` needs `SIMPLE_UI_WEB_ALLOWED_ORIGINS`.
+- A request whose `Host` or `Origin` is not exactly one of the server's own
+  addresses, port included, gets `403` before any route. With
+  `SIMPLE_UI_WEB_ALLOWED_ORIGINS` that list is the complete one.
+- Pages carry the rendered UI, so `/` and `/wm/native_window*` need the session.
+  The start prints a URL with a login secret in the fragment; the login page
+  takes it out of the address bar and presents it once at `/ui/login`, which
+  sets an `HttpOnly`, `SameSite=Strict` session cookie. After each login the
+  server prints the next URL. All of this holds for `--tls` too.
+- `/api/test/*` exists only with `--test-api` and needs the session bearer.
 - `/ui/login` requires an allowed `Origin` and is bounded by body-size and
   fixed-window burst gates.
 - `/ui/ws`, `/ui/resume`, and sensitive `/api/*` routes require an
@@ -341,5 +357,5 @@ Trust levels: Registry-trusted, User-trusted, Untrusted. Use `simple trust add <
 - [ ] Session cookies are HttpOnly + Secure + SameSite
 - [ ] CSRF `secret_key` is set from a secret store (empty key = deny, not pass)
 - [ ] CORS reflects only allowlisted origins; reflected origins send `Vary: Origin`
-- [ ] Rate-limit `trusted_proxies` set only for real proxies (default keys on peer)
+- [ ] Server `trusted_proxies` set only for real proxies (default keys on peer)
 - [ ] Tokens/session IDs/salts use `random_hex` (CSPRNG), never `std.random` (LCG)

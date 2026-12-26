@@ -116,6 +116,19 @@ fn interp_binop_name(op: HirBinOp) -> text:
         case HirBinOp.Concat: "++"
 
 impl InterpreterBackendImpl:
+    fn binop_method_name_v1(op: HirBinOp) -> text:
+        match op:
+            case HirBinOp.Add: "__add__"
+            case HirBinOp.Sub: "__sub__"
+            case HirBinOp.Mul: "__mul__"
+            case HirBinOp.Div: "__div__"
+            case HirBinOp.Mod: "__mod__"
+            case HirBinOp.Lt: "__lt__"
+            case HirBinOp.Gt: "__gt__"
+            case HirBinOp.LtEq: "__le__"
+            case HirBinOp.GtEq: "__ge__"
+            case _: ""
+
     fn eval_binop_dunder(op: HirBinOp, left: Value, right: Value, ctx: EvalContext) -> Result<Value, BackendError>?:
         var owner = ""
         match left:
@@ -124,13 +137,9 @@ impl InterpreterBackendImpl:
             case _: return None
         if owner == "":
             return None
-        val dunder = match op:
-            case HirBinOp.Add: "__add__"
-            case HirBinOp.Sub: "__sub__"
-            case HirBinOp.Mul: "__mul__"
-            case HirBinOp.Div: "__div__"
-            case HirBinOp.Mod: "__mod__"
-            case _: return None
+        val dunder = self.binop_method_name_v1(op)
+        if dunder == "":
+            return None
         val dunder_args: [Value] = [left, right]
         self.call_method_by_key("{owner}::{dunder}", dunder_args, ctx)
 
@@ -308,10 +317,17 @@ impl InterpreterBackendImpl:
                     case _:
                         pass
             case Value.Object(_) | Value.Struct(_, _):
+                if val on_units = self.eval_unit_binop_v1(op_t, left, right, left_unsigned, right_unsigned, ctx, span):
+                    return on_units
                 if val dunder_res = self.eval_binop_dunder(op_t, left, right, ctx):
                     return dunder_res
             case _:
                 pass
+        match right:
+            case Value.Struct(_, _):
+                if val on_units = self.eval_unit_binop_v1(op_t, left, right, left_unsigned, right_unsigned, ctx, span):
+                    return on_units
+            case _: ()
         self.eval_binop(op_t, left, right, span, left_unsigned, right_unsigned)
 
     fn eval_binop(op: HirBinOp, left: Value, right: Value, span: Span, left_unsigned: bool, right_unsigned: bool) -> Result<Value, BackendError>:
@@ -424,6 +440,8 @@ impl InterpreterBackendImpl:
                             case Value.Int(r):
                                 if r == 0:
                                     Err(BackendError.runtime_error("division by zero", Some(span)))
+                                elif left_unsigned or right_unsigned:
+                                    Ok(Value.Int(interp_u64_div(l, r)))
                                 else:
                                     Ok(Value.Int(l / r))
                             case Value.Float(r):
@@ -448,6 +466,8 @@ impl InterpreterBackendImpl:
                             case Value.Int(r):
                                 if r == 0:
                                     Err(BackendError.runtime_error("modulo by zero", Some(span)))
+                                elif left_unsigned or right_unsigned:
+                                    Ok(Value.Int(l - interp_u64_div(l, r) * r))
                                 else:
                                     Ok(Value.Int(l % r))
                             case Value.Float(r):
@@ -494,7 +514,10 @@ impl InterpreterBackendImpl:
                     case Value.Int(l):
                         match right:
                             case Value.Int(r):
-                                Ok(Value.Bool(l == r))
+                                if left_unsigned or right_unsigned:
+                                    Ok(Value.Bool(interp_mixed_order(l, left_unsigned, r, right_unsigned) == 0))
+                                else:
+                                    Ok(Value.Bool(l == r))
                             case _:
                                 Ok(Value.Bool(self.values_equal(left, right)))
                     case Value.Float(l):
@@ -523,7 +546,10 @@ impl InterpreterBackendImpl:
                     case Value.Int(l):
                         match right:
                             case Value.Int(r):
-                                Ok(Value.Bool(l != r))
+                                if left_unsigned or right_unsigned:
+                                    Ok(Value.Bool(interp_mixed_order(l, left_unsigned, r, right_unsigned) != 0))
+                                else:
+                                    Ok(Value.Bool(l != r))
                             case _:
                                 Ok(Value.Bool(not self.values_equal(left, right)))
                     case Value.Float(l):
@@ -552,7 +578,10 @@ impl InterpreterBackendImpl:
                     case Value.Int(l):
                         match right:
                             case Value.Int(r):
-                                Ok(Value.Bool(l < r))
+                                if left_unsigned or right_unsigned:
+                                    Ok(Value.Bool(interp_mixed_order(l, left_unsigned, r, right_unsigned) < 0))
+                                else:
+                                    Ok(Value.Bool(l < r))
                             case Value.Float(r):
                                 Ok(Value.Bool(interp_int_to_f64(l, left_unsigned) < r))
                             case _:
@@ -579,7 +608,10 @@ impl InterpreterBackendImpl:
                     case Value.Int(l):
                         match right:
                             case Value.Int(r):
-                                Ok(Value.Bool(l <= r))
+                                if left_unsigned or right_unsigned:
+                                    Ok(Value.Bool(interp_mixed_order(l, left_unsigned, r, right_unsigned) <= 0))
+                                else:
+                                    Ok(Value.Bool(l <= r))
                             case Value.Float(r):
                                 Ok(Value.Bool(interp_int_to_f64(l, left_unsigned) <= r))
                             case _:
@@ -602,8 +634,18 @@ impl InterpreterBackendImpl:
                         Err(BackendError.type_error("invalid operands for <=", Some(span)))
 
             case HirBinOp.Gt:
+                if left_unsigned or right_unsigned:
+                    match (left, right):
+                        case (Value.Int(l), Value.Int(r)):
+                            return Ok(Value.Bool(interp_mixed_order(l, left_unsigned, r, right_unsigned) > 0))
+                        case _: ()
                 self.eval_gt(left, right, span, left_unsigned, right_unsigned)
             case HirBinOp.GtEq:
+                if left_unsigned or right_unsigned:
+                    match (left, right):
+                        case (Value.Int(l), Value.Int(r)):
+                            return Ok(Value.Bool(interp_mixed_order(l, left_unsigned, r, right_unsigned) >= 0))
+                        case _: ()
                 self.eval_gteq(left, right, span, left_unsigned, right_unsigned)
 
             case HirBinOp.And:

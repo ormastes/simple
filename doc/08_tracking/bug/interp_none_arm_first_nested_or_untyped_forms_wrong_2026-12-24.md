@@ -1,6 +1,6 @@
 # Interpreter: a None arm written first is still wrong in nested, or-, untyped and bare-value forms
 
-**Status:** OPEN (P1: four of the six forms answer wrong without a report)
+**Status:** CLOSED (Fixed 2026-12-25 on `release/1.0.0` by Lane F3; verified in `test/01_unit/compiler/backend/interpreter_none_arm_first_nested_repro_spec.spl` and `test/01_unit/compiler/backend/interpreter_none_arm_first_nested_prevention_spec.spl`)
 
 PR 20488 repaired a bare `case None` over a present option. These forms are left. In all six the
 self-hosted interpreter should take the `Some` arm, as the seed interpreter does.

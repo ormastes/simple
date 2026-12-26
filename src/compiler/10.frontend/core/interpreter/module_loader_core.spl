@@ -62,6 +62,9 @@ use compiler.core.interpreter.module_loader_resolve.{resolve_module_path, module
 use compiler.core.interpreter.module_loader_lazy.{lazy_parse_enabled, lazy_in_fallback, load_module_lazy, lazy_release_module, lazy_env_cache_reset}
 use compiler.core.interpreter.eval_decls.{eval_decl}
 use compiler.core.interpreter.env.{env_lookup}
+use compiler.core.unit_constraint.{unit_mark_method_v1}
+use compiler.core.types.{unit_decl_find, unit_decl_short_symbol_at}
+use compiler.core.interpreter.value.{val_unit_type_register, val_unit_suffix_register}
 
 # AST Declaration Tags (from ast.spl)
 pub val DECL_FN = 1
@@ -440,8 +443,20 @@ pub fn module_bind_exports_for_caller(module_name: text, caller_file: text):
     if module_parts.len() > 0:
         func_module_namespace_register(
             caller_file, module_parts[module_parts.len() - 1], owner_file)
+    _bind_module_exports(owner_index, owner_file, caller_file, [])
+
+fn _bind_module_exports(owner_index: i64, owner_file: text, caller_file: text, path: [i64]):
+    # Facades may re-export each other in a cycle.
+    if path.contains(owner_index):
+        return
     for name in loaded_module_exports[owner_index]:
-        if name != "" and name != "*" and not name.ends_with(".*"):
+        if name.ends_with(".*"):
+            # `export use m.*`: bind what `m` exports to `m` itself.
+            val source_file = resolve_module_path(name[0:name.len() - 2], owner_file)
+            val source_index = module_find_by_file_path(source_file)
+            if source_index >= 0:
+                _bind_module_exports(source_index, source_file, caller_file, path + [owner_index])
+        elif name != "" and name != "*":
             # A broad import must not replace a caller's explicit item binding.
             if func_import_binding_lookup(caller_file, name) == "":
                 func_import_binding_register(caller_file, name, owner_file)
@@ -502,7 +517,13 @@ fn extract_module_exports(decls: [i64]) -> [text]:
             # Get exported names from decl_imports field
             val names = decl_get_imports(did)
             for name in names:
-                exports.push(name)
+                # A re-export is recorded as `m.A` or `m.B:C`; importers write
+                # `A` and `C`, and this module's own binding leads to `m`.
+                if name.contains(".") and not name.ends_with(".*"):
+                    val public_name = name.substring(name.last_index_of(":") + 1)
+                    exports.push(public_name.substring(public_name.last_index_of(".") + 1))
+                else:
+                    exports.push(name)
 
     # If no explicit exports found, export all functions
     if exports.len() == 0:
@@ -564,12 +585,20 @@ fn register_module_functions(decls: [i64], mod_path: text):
 
         if tag == DECL_IMPL:
             val target = decl_get_name(did)
+            val unit_mark = unit_mark_method_v1()
             for method_id in decl_get_body(did):
                 val method_name = decl_get_name(method_id)
                 func_table_register(method_name, method_id)
                 func_table_register_owned(mod_path, method_name, method_id)
                 func_register_ordered_query_method_v1(target, method_name, method_id)
                 func_register_return_type(method_name, decl_get_ret_type(method_id))
+                if method_name == unit_mark:
+                    val_unit_type_register(target, decl_get_ret_type(method_id))
+                    val uidx = unit_decl_find(target)
+                    if uidx >= 0:
+                        val sfx = unit_decl_short_symbol_at(uidx)
+                        if sfx != "":
+                            val_unit_suffix_register(sfx, target)
                 irt_track_func_owned(mod_path, method_name, method_id)
                 # coverage owner-attribution — impl-block methods (RC1 equivalent).
                 decl_owner_file_set(method_id, mod_path)

@@ -109,7 +109,7 @@ use app.cli.parse_shard_queue.{parse_shard_release_claims}
 use app.cli.shard_ledger_queue_v1.{shard_ledger_queue_dir_with_fallback_v1}
 use app.cli.shard_worker_reap_v1.{shard_worker_confirm_kill_v1, shard_worker_reaped_stopped_v1, parse_shard_reap_v1, PARSE_SHARD_DEATH_GRACE_MS_V1,
     shard_pool_headroom_probe_due_v1, shard_child_wait_bounded_v1, shard_child_wait_bounded_rss_v1,
-    SHARD_CHILD_RSS_CAP_CODE_V1, shard_proc_children_v1, shard_proc_subtree_rss_kib_v1,
+    SHARD_CHILD_RSS_CAP_CODE_V1, shard_proc_children_v1, shard_proc_subtree_rss_kib_v1, shard_proc_subtree_anon_kib_v1,
     shard_cgroup_used_kib_v1, shard_pool_breach_confirmed_v1, shard_worker_kill_tree_v1}
 use app.cli.shard_pool_live_probe_v1.{shard_pool_live_probe_v1, shard_pool_live_probe_scope_begin_v1,
     shard_pool_live_probe_scope_end_v1}
@@ -144,6 +144,8 @@ use app.cli.shard_mem_clamp.{shard_threads_mem_cap, shard_worker_budget_kb,
     shard_parse_fanout_grant_kib_v1,
     shard_pool_unmeasured_window_v1, shard_pool_tree_budget_defaulted_v1,
     shard_pool_enforced_tree_cap_kib_v1, shard_pool_subtree_rss_breach_kib_v1}
+use app.cli.shard_pool_admission_note.{ShardPoolAdmissionV1, shard_pool_held_by_v1, shard_pool_admission_note_v1,
+    shard_tree_held_peak_kib_v1, shard_tree_peak_note_v1}
 use std.nogc_sync_mut.io.process_ops.{process_last_child_peak_rss_kib, process_last_child_peak_commit_kib}
 use std.nogc_sync_mut.sffi.process_memory.{host_commit_avail_kib, host_physmem_total_kib, proc_status_kib}
 use app.io.sysinfo_ops.{process_peak_rss_kb, cpu_count}
@@ -815,6 +817,11 @@ fn _native_build_args_handoff_key_v1(args: [text]) -> text:
 
 pub fn native_build_try_preclosure_warm_v1(raw_args: [text]) -> i64:
     _native_build_preclosure_warm_valid_v1 = false
+    # Without a parent snapshot the coordinator admits the sources and then looks
+    # itself. A snapshot bound here would name another key than any stored
+    # artifact, and the coordinator would take it for one of a parent and refuse it.
+    if (env_get("SIMPLE_SCV_SNAPSHOT_ROOT") ?? "") == "":
+        return -1
     if (raw_args.contains("--refresh-source-authority") or
             raw_args.contains("--clean") or
             (env_get("SIMPLE_NATIVE_BUILD_CLEAN") ?? "") == "1" or
@@ -1863,6 +1870,9 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
     # Live-admitted concurrency actually reached (the start-time cap is only an
     # upper bound: shard_commit_spawn_admit_v1 still gates every spawn).
     var peak_live: i64 = 0
+    # Anonymous memory of coordinator and workers: held for two samples; the last one.
+    var tree_peak_kib: i64 = 0
+    var tree_last_kib: i64 = 0
     # Says once per pool when the probe ran unscoped (its garbage then leaks).
     var probe_scope_noted = false
     # Same, once per pool, for the HIR steady-tick check's scope.
@@ -1907,6 +1917,8 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
         var peers_est: i64 = -1
         var peers_live: i64 = -1
         var peers_exported: i64 = -1
+        # Admission notes already printed, as live count and held limits.
+        var notes_printed: [i64] = []
         while next_pending < pending.len() or pids.len() > 0:
             val round_ms = time_now_monotonic_ms()
             if trace_file_pool and file_pool_sample_due_v1(last_coordinator_sample_ms, round_ms):
@@ -1936,6 +1948,7 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                 var breach_slot_kib: i64 = 0
                 var breach_total_kib: i64 = 0
                 var breach_cgroup_kib: i64 = 0
+                val tree_now_kib = if on_linux: shard_proc_subtree_anon_kib_v1(getpid()) else: 0
                 if on_linux and label == "hir-shard":
                     children_peak_kib = native_build_live_children_peak_kib_v1(native_build_proc_children_v1(getpid()))
                 elif on_linux:
@@ -1978,6 +1991,8 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                 tree_worker_budget_kib = shard_pool_live_tree_worker_budget_kib_v1(
                     if live_parent_peak > 0: live_parent_peak else: -1)
                 val probe_scope_closed = shard_pool_live_probe_scope_end_v1(probe_scope)
+                tree_peak_kib = shard_tree_held_peak_kib_v1(tree_peak_kib, tree_last_kib, tree_now_kib)
+                tree_last_kib = tree_now_kib
                 rss_breach_pid = breach_pid
                 rss_breach_slot_kib = breach_slot_kib
                 rss_breach_total_kib = breach_total_kib
@@ -2104,6 +2119,19 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                 live_private = live_private.push(0)
                 live_grants = live_grants.push(if child_grant_kib > 0: child_grant_kib else: 0)
                 if pids.len() > peak_live: peak_live = pids.len()
+            # On a probe round only (once a second): the struct is garbage here.
+            if probe_at_ms == round_ms and pids.len() > 0 and next_pending < pending.len() and not stop_dispatch:
+                val admission = ShardPoolAdmissionV1(asked: window_size, live: pids.len(), host_max: live_max_threads,
+                    cpus: live_eff_cpus, idle_cpu: live_idle_cpu, avail_kib: live_avail_kib,
+                    cgroup_spare_kib: live_cg_spare_kib, headroom_kib: admit_headroom, reserve_kib: commit_reserve_kib,
+                    tree_budget_kib: tree_worker_budget_kib, price_kib: est_kib,
+                    no_peak: shard_pool_unmeasured_window_v1(2, recorded_peak, if done > 0 and completed_peak_kib <= 0: 1 else: completed_peak_kib, override_kib, tree_budget_defaulted) == 1,
+                    live_private_kib: live_private, live_grants_kib: live_grants)
+                val held = shard_pool_held_by_v1(admission)
+                val note_key = pids.len() * 64 + held
+                if held > 0 and not notes_printed.contains(note_key):
+                    notes_printed.push(note_key)
+                    print "[{label}] {shard_pool_admission_note_v1(admission, held)}"
             if pids.len() == 0:
                 if next_pending < pending.len() and not stop_dispatch and not hir_shard_recovery_blocked(queue_dir):
                     val starved_reason = native_build_spawn_starvation_reason_v1(
@@ -2503,6 +2531,7 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
     if trace_file_pool:
         file_pool_trace_v1("failures.end")
     print "[{label}] completed_workers={done} failed_workers={failed_workers} failed_modules={failed_modules} unfinished={unfinished} peak_live_workers={peak_live}/{window_size} ledger={queue_dir}"
+    print "[{label}] {shard_tree_peak_note_v1(tree_peak_kib)}"
     if first_error_line != "":
         print first_error_line
     # Name every failed row: a count alone hid eight go-to-end MIR failures in
@@ -2638,8 +2667,7 @@ pub fn native_build_mir_shard_parallel(args: [text], closure_files: i64 = 0) -> 
     # SMF-only / self-contained output re-reads the whole MIR set (Both shards:
     # each worker persists its modules' SMF parts). Screen the known
     # output intent before budgeting or spawning a worker that must refuse it.
-    if native_build_mir_output_requires_full_set_v1(args, false,
-            (env_get("SIMPLE_NATIVE_GROUP_MANIFEST") ?? "") != ""):
+    if native_build_mir_output_requires_full_set_v1(args, false):
         eprint "[mir-shard] disabled: output format re-reads MIR set"
         return 0
     val admitted = native_build_mir_admitted_workers_v1(args)
@@ -3957,7 +3985,7 @@ fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout
         eprint "error: per-file worker pool could not publish the HIR queue; no fallback"
         _native_build_unified_scope_count_v1 = -1
         return "fail"
-    print "[file-worker] workers={parallel} hir_ledger={hir_queue} mir_ledger={mir_queue}"
+    print "[file-worker] workers={parallel} (at most) hir_ledger={hir_queue} mir_ledger={mir_queue}"
     # P-E incremental: reuse cached objects for modules the planner keeps.
     val inc_output = output_path_arg(args)
     if (env_get("SIMPLE_BINARY") ?? "") == "":
@@ -4640,6 +4668,16 @@ pub fn native_build_cache_scope_retention_at_start_v1(args: [text], lease: Nativ
 # ledger (Windows async spawn carries no child stderr; see
 # BUG-WIN-HIR-WORKER-DIAGNOSTICS-20261010).
 pub fn run_native_build_worker(raw_args: [text]) -> i64:
+    # The coordinator reads the sources before any child does. Every caller
+    # comes through here, so `--target` is bound here: unbound, the @cfg and
+    # @when conditions of the entry closure select for the host.
+    val (bound_target, saved_target) = _bind_native_build_target_env_v1(raw_args)
+    val code = _run_native_build_worker_bound_v1(raw_args)
+    if bound_target:
+        native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_TARGET", saved_target)
+    code
+
+fn _run_native_build_worker_bound_v1(raw_args: [text]) -> i64:
     val cache_admission_start_ms = native_build_coordinator_span_start_v1()
     val invocation_cwd = match native_build_cache_invocation_cwd_v1():
         case Ok(value): value

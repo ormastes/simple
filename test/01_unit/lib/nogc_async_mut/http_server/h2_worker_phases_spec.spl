@@ -1,0 +1,135 @@
+"""HTTP/2 requests run the configured phases, as HTTP/1.1 requests do: worker
+and client on a real socket."""
+
+use std.spec
+use std.concurrent.channel.{channel_new}
+use std.http_server.handler.{HandlerRegistry}
+use std.http_server.middleware.{MiddlewarePipeline}
+use std.http_server.rate_limit.{RateLimitConfig, RateLimitStore, rate_limit_handler}
+use std.http_server.router.{AsyncRouter}
+use std.http_server.server.{build_default_pipeline}
+use std.http_server.types.{HttpRequestData, LocationConfig, Phase, PhaseResult, default_server_config}
+use std.http_server.worker_owner.{Worker}
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+use std.nogc_sync_mut.io_runtime.{dir_create_all, file_write_bytes}
+use std.nogc_async_mut.io.time_ops.{current_time_ms}
+
+val ROOT = "build/test-artifacts/h2_worker_phases"
+val PREFACE = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+val SETTINGS = [0, 0, 0, 4, 0, 0, 0, 0, 0]
+
+class Seen:
+    """What the phases of a test were called with."""
+    logged: [text]
+
+fn request(stream_id: i64, name: text) -> [i64]:
+    """GET, http, the path /<name>, authority "a"."""
+    val path = "/" + name
+    var block = [130, 134, 4, path.byte_len()]
+    for byte in path.bytes():
+        block.push(byte.to_i64())
+    [0, 0, block.len() + 3, 1, 5, 0, 0, 0, stream_id] + block + [1, 1, 97]
+
+fn bytes_of(values: [i64]) -> [u8]:
+    var bytes: [u8] = []
+    for value in values:
+        bytes.push(value as u8)
+    bytes
+
+fn turn(worker: Worker):
+    """One pass of the worker's loop."""
+    var w = worker
+    w.driver.flush()
+    val count = w.driver.poll_count(64, 5)
+    for i in 0..count:
+        val op_id = w.driver.poll_id(i)
+        val result = w.driver.poll_result(i)
+        if op_id == w.accept_op_id:
+            w.handle_accept(result, current_time_ms())
+        else:
+            w.handle_completion(op_id, result, i, current_time_ms())
+
+fn read_all(worker: Worker, client: TcpStream) -> [u8]:
+    var wire: [u8] = []
+    for pass_index in 0..30:
+        turn(worker)
+        match client.read(65536):
+            Ok(chunk): wire = wire + chunk
+            Err(_): pass_do_nothing("nothing to read yet")
+    wire
+
+fn answers(pipeline: MiddlewarePipeline, requests: [i64]) -> [text]:
+    """"stream body" for each DATA frame of the answers to `requests`."""
+    dir_create_all(ROOT)
+    file_write_bytes(ROOT + "/small", "small".bytes())
+    val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    var config = default_server_config()
+    config.listen_addr = listener.local_addr().unwrap()
+    listener.close()
+    config.http2 = true
+    val router = AsyncRouter.new([LocationConfig(pattern: "/", match_type: "prefix", handler_type: "static", root: ROOT, proxy_pass: "", middlewares: [])])
+    var worker = Worker.create(0, config, router, pipeline, HandlerRegistry.new(), channel_new(), None).unwrap()
+    worker.accept_op_id = worker.driver.submit_accept(worker.listener_fd)
+    val client = TcpStream.connect(config.listen_addr).unwrap()
+    client.set_read_timeout(20)
+    client.write_all(PREFACE.bytes() + bytes_of(SETTINGS))
+    val settings = read_all(worker, client)
+    client.write_all(bytes_of(requests))
+    val wire = read_all(worker, client)
+    client.close()
+    worker.abort_start()
+    var seen: [text] = []
+    var at = 0
+    while at + 9 <= wire.len():
+        val length = wire[at + 1].to_i64() * 256 + wire[at + 2].to_i64()
+        if wire[at + 3] == 0u8:
+            seen.push("{wire[at + 8]} {text.from_bytes(wire.slice(at + 9, at + 9 + length))}")
+        at = at + 9 + length
+    seen
+
+fn only_small(req: HttpRequestData) -> PhaseResult:
+    if req.path == "/small": PhaseResult.Continue else: PhaseResult.Respond(403, "Forbidden", [], "not for you")
+
+fn log_to(seen: Seen, req: HttpRequestData) -> PhaseResult:
+    var target = seen
+    target.logged.push(req.path)
+    PhaseResult.Continue
+
+describe "an HTTP/2 request to the asynchronous worker":
+    it "is answered by the phase that refuses it, not with the file":
+        var pipeline = MiddlewarePipeline.new()
+        pipeline.add(Phase.Access, 100, "refuse", \req, config: PhaseResult.Respond(403, "Forbidden", [], "not for you"))
+        expect(answers(pipeline, request(1, "small"))).to_equal(["1 not for you"])
+
+    it "gets the file when the phases let it through, and the next one is judged alone":
+        var pipeline = MiddlewarePipeline.new()
+        pipeline.add(Phase.Access, 100, "only_small", \req, config: only_small(req))
+        expect(answers(pipeline, request(1, "small") + request(3, "other") + request(5, "small"))).to_equal(["1 small", "3 not for you", "5 small"])
+
+    it "ends its stream, not the connection, when a phase fails":
+        var pipeline = MiddlewarePipeline.new()
+        pipeline.add(Phase.Read, 100, "fail", \req, config: if req.path == "/small": PhaseResult.Continue else: PhaseResult.Error(500, "broken"))
+        val seen = answers(pipeline, request(1, "other") + request(3, "small"))
+        expect(seen.len()).to_equal(2)
+        expect(seen[0]).to_contain("broken")
+        expect(seen[1]).to_equal("3 small")
+
+    it "is logged once, also when it was refused":
+        val seen = Seen(logged: [])
+        var pipeline = MiddlewarePipeline.new()
+        pipeline.add(Phase.Access, 100, "only_small", \req, config: only_small(req))
+        pipeline.add(Phase.Log, 50, "log", \req, config: log_to(seen, req))
+        answers(pipeline, request(1, "small") + request(3, "other"))
+        expect(seen.logged).to_equal(["/small", "/other"])
+
+    it "counts for the rate limit of its client":
+        val limit = RateLimitConfig(requests_per_window: 1, window_ms: 3600000, burst_size: 1, exempt_paths: [])
+        val store = RateLimitStore.new()
+        var pipeline = MiddlewarePipeline.new()
+        pipeline.add(Phase.PreRead, 100, "rate_limit", \req, config: rate_limit_handler(req, config, limit, store))
+        val seen = answers(pipeline, request(1, "small") + request(3, "small") + request(5, "small"))
+        # One in the window and one more as a burst.
+        expect(seen.slice(0, 2)).to_equal(["1 small", "3 small"])
+        expect(seen[2]).to_contain("Rate limit exceeded")
+        # Counted for the address of the client.
+        expect(store.peers).to_equal(["127.0.0.1"])

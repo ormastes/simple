@@ -800,8 +800,8 @@ pub(crate) fn compile_file_to_object(
         return Err(format!("semantic: {}", write.located_message(&file_path.display().to_string())));
     }
     simple_parser::nil_outside_unsafe::report_nil_outside_unsafe(file_path, None);
-    for m in simple_parser::capture_write_check::find_captured_local_mutations(&ast) {
-        eprintln!("{}: {}", file_path.display(), m.message());
+    for line in simple_parser::capture_write_check::warnings(&ast) {
+        eprintln!("{}: {line}", file_path.display());
     }
     let is_freestanding = matches!(
         target.os,
@@ -828,7 +828,6 @@ pub(crate) fn compile_file_to_object(
     let mut lowerer = Lowerer::with_module_resolver(resolver, file_path.to_path_buf());
     lowerer.set_strict_mode(false);
     lowerer.set_lenient_types(true);
-    lowerer.set_enforce_val_array_immutability(false);
     // Pass the global struct defs to the lowerer so cross-module field access
     // can resolve to a FieldGet instead of a dynamic method call.
     //
@@ -876,6 +875,7 @@ pub(crate) fn compile_file_to_object(
     // reached via the global import map (no `use` import) get a real result
     // type instead of ANY (Pass 0.5c in module_pass.rs resolves them).
     lowerer.set_global_fn_return_types(std::sync::Arc::clone(&imports.fn_return_types));
+    lowerer.set_project_borrowed_params(std::sync::Arc::clone(&imports.borrowed_params));
     lowerer.set_global_method_param_defaults(std::sync::Arc::clone(&imports.method_param_defaults));
     lowerer.set_qualified_import_functions(std::sync::Arc::new(use_map.clone()));
     lowerer.set_inherited_default_symbols(std::sync::Arc::clone(&imports.inherited_default_symbols));
@@ -1067,6 +1067,8 @@ pub(crate) fn compile_file_to_object(
             use crate::codegen::llvm::LlvmBackend;
 
             let mut mir = mir;
+            // Renaming the calls leaves the table's source names behind.
+            let result_types = super::mangle::callee_result_types(&mir, &function_return_types);
 
             if !no_mangle {
                 let prefix = module_prefix.clone();
@@ -1104,6 +1106,7 @@ pub(crate) fn compile_file_to_object(
                     .map_err(|e| format!("{}: llvm init: {e}", file_path.display()))?;
             llvm.set_import_map(imports.import_map.clone());
             llvm.set_fn_arities(imports.fn_arities.clone());
+            llvm.set_function_return_types(super::mangle::result_types_by_callee(&mir, result_types));
             llvm.set_data_exports(imports.data_exports.clone());
             llvm.set_vtable_trait_redirects(imports.vtable_trait_redirects.clone());
             llvm.set_runtime_shadow_exports(imports.runtime_shadow_exports.clone());

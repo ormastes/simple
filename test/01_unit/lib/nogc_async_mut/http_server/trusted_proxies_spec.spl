@@ -1,0 +1,118 @@
+"""ServerConfig.trusted_proxies: many clients behind one address.
+
+Such an address may use the whole of a worker's limits. The forwarded address
+counts for the rate limit only, and only when a trusted proxy names it."""
+
+use std.spec
+use std.concurrent.channel.{channel_new}
+use std.http_server.client_share.{ClientShare}
+use std.http_server.config.{parse_config_text}
+use std.http_server.h2_async_dispatch.{RunningAsyncJobs}
+use std.http_server.handler.{HandlerRegistry}
+use std.http_server.middleware.{MiddlewarePipeline}
+use std.http_server.rate_limit.{RateLimitConfig, RateLimitStore, rate_limit_handler}
+use std.http_server.router.{AsyncRouter}
+use std.http_server.server.{HttpServer}
+use std.http_server.trusted_proxies.{is_trusted_proxy}
+use std.http_server.types.{HttpRequestData, default_server_config}
+use std.http_server.worker_owner.{Worker}
+use std.nogc_sync_mut.io.tcp.{TcpListener}
+
+fn request(peer_addr: text, forwarded: text) -> HttpRequestData:
+    HttpRequestData(method: "GET", path: "/slow", query: "", version: "HTTP/2",
+        headers: [("X-Forwarded-For", forwarded)], body: "", params: {}, peer_addr: peer_addr)
+
+fn jobs_of(jobs: RunningAsyncJobs, from: HttpRequestData, first_id: i64) -> i64:
+    """How many of 1200 jobs the worker takes."""
+    var running = jobs
+    var taken = 0
+    for index in 0..1200:
+        if running.start(first_id + index, from):
+            taken = taken + 1
+    taken
+
+fn start_error(entries: [text]) -> text:
+    var config = default_server_config()
+    config.worker_count = 1
+    config.trusted_proxies = entries
+    # Refused before anything is bound; this makes sure of it for a good list.
+    config.max_connections = 1
+    config.locations = parse_config_text("server:\n  locations:\n    - pattern: \"/\"\n      middlewares: [\"none\"]\n").unwrap().locations
+    var server = HttpServer.new(config)
+    match server.start():
+        case Ok(_): "started"
+        case Err(error): "{error}"
+
+fn counted_for(trusted: [text], peer_addr: text, forwarded: text) -> text:
+    """The key under which the rate limit counts the request."""
+    var config = default_server_config()
+    config.trusted_proxies = trusted
+    val store = RateLimitStore.new()
+    val _passed = rate_limit_handler(request(peer_addr, forwarded), config, RateLimitConfig.default(), store)
+    store.peers[0]
+
+describe "a trusted proxy":
+    it "may use a limit up to its end, another address an eighth of it":
+        var share = ClientShare.of(800, ["192.0.2.1"])
+        share.change("192.0.2.1:1000", 400)
+        expect(share.admits("192.0.2.1:2000", 400)).to_equal(true)
+        expect(share.admits("192.0.2.1:2000", 401)).to_equal(false)
+        expect(share.admits("192.0.2.2:2000", 100)).to_equal(true)
+        expect(share.admits("192.0.2.2:2000", 101)).to_equal(false)
+
+    it "gets all job places of a worker":
+        expect(jobs_of(RunningAsyncJobs.none(["192.0.2.1"]), request("192.0.2.1:1000", ""), 0)).to_equal(1024)
+
+    it "is not what a client says of itself":
+        expect(jobs_of(RunningAsyncJobs.none(["192.0.2.1"]), request("192.0.2.9:1000", "192.0.2.1"), 0)).to_equal(512)
+
+    it "is known to each limit of a worker that the setting names it to":
+        val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+        var config = default_server_config()
+        config.listen_addr = listener.local_addr().unwrap()
+        listener.close()
+        config.trusted_proxies = ["192.0.2.1"]
+        val worker = Worker.create(0, config, AsyncRouter.new([]), MiddlewarePipeline.new(), HandlerRegistry.new(), channel_new(), None).unwrap()
+        for share in [worker.h2_held.share, worker.async_running.places, worker.async_running.body_bytes]:
+            expect(share.trusted_proxies).to_equal(["192.0.2.1"])
+        worker.abort_start()
+
+    it "is the same address in every spelling":
+        for address in ["192.0.2.1:80", "192.0.2.1", "[::ffff:192.0.2.1]:80", "::ffff:c000:201"]:
+            expect(is_trusted_proxy(["192.0.2.1"], address)).to_equal(true)
+            expect(is_trusted_proxy(["::ffff:192.0.2.1"], address)).to_equal(true)
+        expect(is_trusted_proxy(["2001:db8::1"], "[2001:DB8:0:0::1]:80")).to_equal(true)
+        # The whole address counts, not its network.
+        expect(is_trusted_proxy(["2001:db8::1"], "[2001:db8::2]:80")).to_equal(false)
+        expect(is_trusted_proxy(["192.0.2.1"], "unix")).to_equal(false)
+        expect(is_trusted_proxy([], "192.0.2.1:80")).to_equal(false)
+
+describe "the list of trusted proxies":
+    it "comes from the configuration file":
+        val config = parse_config_text("server:\n  trusted_proxies: [\"127.0.0.1\", \"::1\"]\n").unwrap()
+        expect(config.trusted_proxies).to_equal(["127.0.0.1", "::1"])
+        expect(parse_config_text("server:\n  worker_count: 1\n").unwrap().trusted_proxies).to_equal([])
+        expect(parse_config_text("server:\n  trusted_proxies: \"127.0.0.1\"\n").is_err()).to_equal(true)
+
+    it "stops the start when an entry is not one address, and names the entry":
+        for entry in ["10.0.0.0/8", "proxy.example", "192.0.2.1:80", "[::1]:80", "", "*", " 192.0.2.1"]:
+            expect(start_error(["127.0.0.1", entry])).to_contain("trusted_proxies: '{entry}' is not a single IPv4 or IPv6 address")
+        for entry in ["0.0.0.0", "::", "::ffff:0.0.0.0"]:
+            expect(start_error([entry])).to_contain("trusted_proxies: '{entry}' is every address, not a proxy")
+
+    it "may name the own host, and an address twice":
+        # The next check of start() answers, about something else.
+        expect(start_error(["127.0.0.1", "::1", "127.0.0.1"])).to_contain("lists middlewares")
+
+describe "the rate limit behind a proxy":
+    it "counts for the socket address when no proxy is trusted":
+        expect(counted_for([], "192.0.2.1:80", "198.51.100.7")).to_equal("192.0.2.1")
+        expect(counted_for(["192.0.2.1"], "192.0.2.9:80", "198.51.100.7")).to_equal("192.0.2.9")
+
+    it "counts for the nearest address that is no trusted proxy":
+        val trusted = ["192.0.2.1", "2001:db8::1"]
+        expect(counted_for(trusted, "192.0.2.1:80", "203.0.113.5, 198.51.100.7, 2001:DB8:0::1")).to_equal("198.51.100.7")
+        expect(counted_for(trusted, "[::ffff:192.0.2.1]:80", "198.51.100.7")).to_equal("198.51.100.7")
+        # A port behind a forwarded address is another one for each connection.
+        expect(counted_for(trusted, "192.0.2.1:80", "198.51.100.7:50001, 192.0.2.1:443")).to_equal("198.51.100.7")
+        expect(counted_for(trusted, "192.0.2.1:80", "198.51.100.7, not-an-address")).to_equal("unknown")

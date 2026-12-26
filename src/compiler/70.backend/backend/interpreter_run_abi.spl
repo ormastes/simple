@@ -1,6 +1,6 @@
 # Narrow adapters for canonical runtime externs used by source run capture.
 use compiler.backend.interpreter_mapped_memory.{interp_map_rw, interp_unmap_rw, interp_mapped_write, interp_mapped_read}
-use compiler.backend.backend_types.{BackendError, Value, backend_value_array_v1, backend_value_float_v1, backend_value_option_v1, backend_value_struct_v1, backend_value_tuple_v1, backend_dict_key_encode_v1}
+use compiler.backend.backend_types.{BackendError, BackendErrorKind, Value, backend_value_array_v1, backend_value_float_v1, backend_value_option_v1, backend_value_struct_v1, backend_value_tuple_v1, backend_dict_key_encode_v1}
 use compiler.backend.interpreter_linked_sffi.{interpreter_try_call_linked_library}
 use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
 use std.nogc_sync_mut.sffi.collection_capture.{
@@ -249,7 +249,7 @@ fn interpreter_io_abi(name: text, args: [Value]) -> Result<Value, BackendError>?
         match args[1]:
             case Value.Int(v): open_mode = v
             case _: return Some(Err(BackendError.type_error("rt_io_file_open mode must be integer", None)))
-        if open_mode < 0 or open_mode > 3:
+        if open_mode < 0 or open_mode > 5:
             return Some(Err(BackendError.runtime_error("rt_io_file_open: invalid mode {open_mode}", None)))
         return Some(Ok(Value.Int(io_file_open(open_path + "", open_mode))))
     if name == "rt_file_open":
@@ -1078,7 +1078,9 @@ fn interpreter_payload_root_open_abi(args: [Value]) -> Result<Value, BackendErro
         rt_file_open_under_root_read_v1(values[0], values[1], values[2], values[3])
     Ok(Value.Int(handle))
 
+@unsafe(reason: "runtime-engine probe without arguments; true on the interpreters", capabilities: [ffi])
 extern fn rt_is_interpreter_runtime() -> bool
+@unsafe(reason: "runtime-engine probe without arguments; true on the JIT lane", capabilities: [ffi])
 extern fn rt_is_jit_runtime() -> bool
 
 @unsafe(reason: "open a regular file beneath an admitted immutable snapshot without following links; contract: 0 means the operation failed", capabilities: [ffi])
@@ -1294,7 +1296,7 @@ fn interpreter_file_view_abi(name: text, args: [Value]) -> Result<Value, Backend
         val ok = unsafe(capabilities: [ffi]):
             rt_file_view_prefetch_v1(desc.unwrap(), o.to_u64(), l.to_u64())
         return Some(Ok(Value.Bool(ok)))
-    val hosted_seed = rt_is_interpreter_runtime() or rt_is_jit_runtime()
+    val hosted_seed = unsafe(capabilities: [ffi]): rt_is_interpreter_runtime() or rt_is_jit_runtime()
     if name == "rt_file_view_map_ro_open_v1":
         if args.len() != 1:
             return Some(Err(BackendError.runtime_error("rt_file_view_map_ro_open_v1 takes one argument", None)))
@@ -1871,7 +1873,8 @@ fn interpreter_tcp_abi(name: text, args: [Value], optional_return: bool) -> Resu
 # error (unbound extern census, p4_interpreter_orchestrator_rows bug doc).
 # Each arm passes through to the compiled std raw facade for the same runtime
 # symbol: no path rewriting, no new runtime code. Not bound here: rt_exit
-# (would end the interpreter host) and rt_file_is_char_device.
+# (never a pass-through, it would end the interpreter host; see
+# interpreter_program_exit_status) and rt_file_is_char_device.
 # Async/session process externs route through their direct pass-through helpers.
 var _io_rt_arity_map: Dict<text, i64> = {}
 var _io_rt_arity_ready: i64 = 0
@@ -3112,6 +3115,40 @@ fn interpreter_abi_owner_module(owner: text) -> text:
     if owner.starts_with("std."): return "lib." + owner.substring(4)
     owner
 
+# rt_exit of an interpreted program ends that program, not the process that
+# hosts the interpreter (a spec run, the CLI). It travels as a ControlFlow error
+# named "exit" that no loop, call or closure consumes; deferred work is spliced
+# as ordinary statements, so it is skipped as the native exit skips it.
+@allow(primitive_api)  # reason: the process exit status is a raw integer
+pub fn interpreter_program_exit_status(err: BackendError) -> i64?:
+    """The program's exit status when `err` is its rt_exit, else None."""
+    if err.kind != BackendErrorKind.ControlFlow or err.message != "exit":
+        return None
+    match err.ctl_value:
+        case Some(Value.Int(code)): Some(code)
+        case _: None
+
+fn _interp_program_args(name: text, args: [Value], program_args: [text]) -> Result<Value, BackendError>:
+    if args.len() != 0:
+        return Err(BackendError.runtime_error(name + " takes no arguments", None))
+    var values: [Value] = []
+    for arg in program_args: values.push(Value.String(arg))
+    Ok(Value.Array(values))
+
+var _interp_program_exited: bool = false
+
+@allow(primitive_api)  # reason: one flag of the last interpreted run
+pub fn interpreter_note_program_exit(exited: bool):
+    _interp_program_exited = exited
+
+# Whether the last program ended through rt_exit; reading clears it. Such a run
+# did not reach the end of its file, so it gets no spec verdict.
+@allow(primitive_api)  # reason: one flag of the last interpreted run
+pub fn interpreter_take_program_exit() -> bool:
+    val exited = _interp_program_exited
+    _interp_program_exited = false
+    exited
+
 fn _interp_is_rt_get_args_owner(module_name: text) -> bool:
     module_name == "lib.nogc_sync_mut.sffi.system" or
         module_name == "lib.nogc_sync_mut.sffi.host" or
@@ -3525,6 +3562,17 @@ fn interpreter_run_abi(name: text, owner: text, external: bool, args: [Value], p
 
 fn interpreter_run_abi_typed(name: text, owner: text, external: bool, args: [Value], program_args: [text], optional_return: bool) -> Result<Value, BackendError>?:
     if not external: return None
+    # Before the linked libraries: one that exports `rt_exit` would end the host.
+    if name == "rt_exit" or name == "rt_cli_exit" or name == "exit":
+        if args.len() == 1:
+            match args[0]:
+                # The process exit status is the low byte.
+                case Value.Int(code): return Some(Err(BackendError.control_flow("exit", Some(Value.Int(code & 255)))))
+                case _: ()
+        return Some(Err(BackendError.type_error(name + " takes one integer status", None)))
+    # One vector, the script path and then its words, under each native name.
+    if name == "rt_cli_get_args" or name == "sys_get_args":
+        return Some(_interp_program_args(name, args, program_args))
     if val linked_res = interpreter_try_call_linked_library(name, args):
         return Some(linked_res)
     if val fv_res = interpreter_file_view_abi(name, args):
@@ -4098,15 +4146,8 @@ fn interpreter_run_abi_typed(name: text, owner: text, external: bool, args: [Val
                 return Some(Ok(Value.Int(unsafe(capabilities: [ffi, raw_ptr]): spl_wffi_call_i64(fptr, wffi_args, nargs))))
             case _:
                 return Some(Err(BackendError.type_error("spl_wffi_call_i64 expects (int, array, int)", None)))
-    # sys_get_args (cli_args, io_runtime) had no arm: cli_get_args returned nil
-    # and the test-db side lane stopped at its args loop under P4. It is the
-    # same argument vector as rt_get_args, for every declaring module.
-    if name == "sys_get_args" or (name == "rt_get_args" and _interp_is_rt_get_args_owner(module_name)):
-        if args.len() != 0:
-            return Some(Err(BackendError.runtime_error(name + " takes no arguments", None)))
-        var values: [Value] = []
-        for arg in program_args: values.push(Value.String(arg))
-        return Some(Ok(Value.Array(values)))
+    if name == "rt_get_args" and _interp_is_rt_get_args_owner(module_name):
+        return Some(_interp_program_args(name, args, program_args))
     if module_name != "lib.nogc_sync_mut.sffi.collection_capture": return None
     var expected = 0
     if name == "spl_collection_capture_note_materialization": expected = 2
@@ -4153,3 +4194,4 @@ fn interpreter_run_abi_typed(name: text, owner: text, external: bool, args: [Val
     Some(Ok(Value.Int(if accepted: 1 else: 0)))
 
 export interpreter_run_abi, interpreter_run_abi_typed
+export interpreter_program_exit_status, interpreter_note_program_exit, interpreter_take_program_exit

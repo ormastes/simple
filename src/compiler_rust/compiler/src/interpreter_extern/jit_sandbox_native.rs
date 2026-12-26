@@ -256,9 +256,9 @@ extern "C" {
 /// one with guest-chosen arguments has not been audited.
 #[rustfmt::skip]
 const LANGUAGE_RUNTIME: &[&str] = &[
-    "rt_alloc", "rt_any_add", "rt_any_cast_int", "rt_any_div", "rt_any_ge", "rt_any_gt", "rt_any_le", "rt_any_lt",
+    "rt_alloc", "rt_any_add", "rt_any_cast_int", "rt_any_cast_int_checked", "rt_any_div", "rt_any_ge", "rt_any_gt", "rt_any_le", "rt_any_lt",
     "rt_any_mod", "rt_any_mul", "rt_any_sub", "rt_any_to_int", "rt_any_to_int_opt", "rt_array_all", "rt_array_all_truthy", "rt_array_any",
-    "rt_array_any_truthy", "rt_array_at", "rt_array_clear", "rt_array_concat", "rt_array_copy", "rt_array_count",
+    "rt_array_any_truthy", "rt_array_at", "rt_array_clear", "rt_array_concat", "rt_array_concat_checked", "rt_array_copy", "rt_array_count",
     "rt_array_data_ptr_text", "rt_array_each", "rt_array_enumerate", "rt_array_extend_i64", "rt_array_fill",
     "rt_array_filter", "rt_array_find", "rt_array_first", "rt_array_flatten", "rt_array_free", "rt_array_free_deep",
     "rt_array_get", "rt_array_get_text", "rt_array_index_of", "rt_array_join", "rt_array_last",
@@ -279,7 +279,8 @@ const LANGUAGE_RUNTIME: &[&str] = &[
     "rt_math_clamp", "rt_math_cos", "rt_math_cosh", "rt_math_exp", "rt_math_floor", "rt_math_fma", "rt_math_gcd",
     "rt_math_hypot", "rt_math_inf", "rt_math_is_finite", "rt_math_is_inf", "rt_math_is_nan", "rt_math_log",
     "rt_math_log10", "rt_math_log2", "rt_math_max", "rt_math_min", "rt_math_nan", "rt_math_pow", "rt_math_round",
-    "rt_math_sin", "rt_math_sinh", "rt_math_sqrt", "rt_math_tan", "rt_math_tanh", "rt_math_trunc", "rt_native_cmp",
+    "rt_math_sin", "rt_math_sinh", "rt_math_sqrt", "rt_math_tan", "rt_math_tanh", "rt_math_trunc",
+    "rt_mut_param_set", "rt_mut_param_take", "rt_native_cmp",
     "rt_native_eq", "rt_native_neq", "rt_opt_bool_to_string", "rt_opt_f64_to_string", "rt_opt_f64_value_to_string",
     "rt_opt_i64_to_string", "rt_option_float_bits", "rt_option_float_pack", "rt_option_float_tag", "rt_option_float_tagged", "rt_float_option_release_word", "rt_box_flat_i64_option_for_any", "rt_box_flat_bool_option_for_any", "rt_box_flat_f64_option_for_any", "rt_box_tagged_option_for_any", "rt_option_map",
     "rt_opt_value_to_string", "rt_pool_safepoint", "rt_range_inclusive", "rt_raw_f32_to_string", "rt_raw_i64_to_string", "rt_slice",

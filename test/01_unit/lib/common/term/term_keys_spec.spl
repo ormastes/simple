@@ -1,0 +1,67 @@
+"""
+Keys and pasted text as sent to the program.
+"""
+use std.spec
+use std.common.term.keys.{KEY_ALT, KEY_CTRL, KEY_SHIFT, terminal_key_bytes, terminal_paste_bytes}
+use std.common.text_bytes.{bytes_to_text}
+use std.common.ui.key_code.{canon_key_name, CANON_BACKSPACE, CANON_TAB, CANON_ENTER, CANON_ESCAPE, CANON_SPACE, CANON_END, CANON_HOME, CANON_LEFT, CANON_UP, CANON_RIGHT, CANON_DOWN, CANON_INSERT, CANON_DELETE, CANON_PAGEUP, CANON_PAGEDOWN, CANON_F1, CANON_F12}
+
+fn _key(name: text, modifiers: i64) -> text:
+    bytes_to_text(terminal_key_bytes(name, modifiers, false))
+
+describe "Terminal keys":
+    it "sends characters as UTF-8":
+        expect(_key("a", 0)).to_equal("a")
+        expect(_key("漢", 0)).to_equal("漢")
+    it "sends Enter as carriage return and Backspace as DEL":
+        expect(_key("Enter", 0)).to_equal("\r")
+        expect(_key("Backspace", 0)).to_equal("\x7f")
+        expect(_key("Tab", KEY_SHIFT)).to_equal("\x1b[Z")
+    it "sends control and alt combinations":
+        expect(terminal_key_bytes("c", KEY_CTRL, false)[0].to_i64()).to_equal(3)
+        expect(terminal_key_bytes(" ", KEY_CTRL, false)[0].to_i64()).to_equal(0)
+        expect(_key("[", KEY_CTRL)).to_equal("\x1b")
+        expect(_key("x", KEY_ALT)).to_equal("\x1bx")
+    it "follows the application cursor mode":
+        expect(_key("Up", 0)).to_equal("\x1b[A")
+        expect(bytes_to_text(terminal_key_bytes("ArrowUp", 0, true))).to_equal("\x1bOA")
+        expect(bytes_to_text(terminal_key_bytes("Left", KEY_CTRL, true))).to_equal("\x1b[1;5D")
+    it "sends function and editing keys":
+        expect(_key("F1", 0)).to_equal("\x1bOP")
+        expect(_key("F5", KEY_SHIFT)).to_equal("\x1b[15;2~")
+        expect(_key("PageDown", 0)).to_equal("\x1b[6~")
+        expect(_key("Delete", 0)).to_equal("\x1b[3~")
+    it "sends for every name the library's key table gives what the capitalised name sends":
+        # canon_key_name is what the window systems hand over: "up", "pageup", "f1"
+        val named = [(CANON_BACKSPACE, "Backspace"), (CANON_TAB, "Tab"), (CANON_ENTER, "Enter"),
+            (CANON_ESCAPE, "Escape"), (CANON_SPACE, "Space"), (CANON_END, "End"), (CANON_HOME, "Home"),
+            (CANON_LEFT, "Left"), (CANON_UP, "Up"), (CANON_RIGHT, "Right"), (CANON_DOWN, "Down"),
+            (CANON_INSERT, "Insert"), (CANON_DELETE, "Delete"), (CANON_PAGEUP, "PageUp"),
+            (CANON_PAGEDOWN, "PageDown")]
+        for pair in named:
+            val name = canon_key_name(pair.0)
+            expect(name.len() > 1).to_equal(true)
+            expect(_key(name, 0).len() > 0).to_equal(true)
+            expect(_key(name, 0)).to_equal(_key(pair.1, 0))
+            expect(_key(name, KEY_SHIFT)).to_equal(_key(pair.1, KEY_SHIFT))
+        var code = CANON_F1
+        while code <= CANON_F12:
+            val name = canon_key_name(code)
+            val upper = "F{code - CANON_F1 + 1}"
+            expect(name).to_equal("f{code - CANON_F1 + 1}")
+            expect(_key(name, 0).len() > 2).to_equal(true)
+            expect(_key(name, 0)).to_equal(_key(upper, 0))
+            expect(_key(name, KEY_CTRL)).to_equal(_key(upper, KEY_CTRL))
+            code = code + 1
+        expect(_key("f1", 0)).to_equal("\x1bOP")
+        expect(_key("f5", 0)).to_equal("\x1b[15~")
+        expect(_key("tab", KEY_SHIFT)).to_equal("\x1b[Z")
+    it "sends nothing for an unknown key name":
+        expect(terminal_key_bytes("VolumeUp", 0, false).len()).to_equal(0)
+
+describe "Terminal paste":
+    it "sends line ends as Enter and drops control characters":
+        expect(bytes_to_text(terminal_paste_bytes("a\r\nb\nc\x03\x1b[A\x7f\td\u{85}", false))).to_equal("a\rb\rc[A\td")
+    it "cannot leave the bracket":
+        val sent = bytes_to_text(terminal_paste_bytes("x\x1b[201~rm\n", true))
+        expect(sent).to_equal("\x1b[200~x[201~rm\r\x1b[201~")
