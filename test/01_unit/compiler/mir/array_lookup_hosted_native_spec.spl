@@ -15,6 +15,22 @@ Row: native_array_last_index_of_has_unresolved_hosted_2026-12-25.
 use std.spec.{describe, it, expect}
 use std.io_runtime.{file_read, host_os}
 use test.helpers.native_program_run.{native_program_output}
+use compiler.common.config.{Logger}
+use compiler.common.mir_target_context.{mir_target_context_from}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.module_lowering.*
+
+fn lowered_for(os: text, source: text) -> text:
+    """The MIR of `source` for an x86_64 target, or its first error."""
+    val ast = parse_full_frontend(source, "lookup.spl", "lookup", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("lookup.spl")
+    val hir = hir_lowering.lower_module(ast)
+    var lowering = MirLowering.new_for_target(hir.symbols, mir_target_context_from("x86_64-unknown-" + os, "x86_64", os, "llvm", -1))
+    val mir = lowering.lower_module(hir)
+    if lowering.errors.len() > 0: lowering.errors[0].message else: serialize_mir_module(mir)
 
 # What the interpreter of the Rust seed prints for float_needles.spl.
 val FLOAT_NEEDLES: text = "index_of 0 0 1 -1\nlast_index_of 2 2 1 -1\ncontains true true true false\n" +
@@ -49,3 +65,14 @@ describe "array last_index_of and has, native with the hosted runtime":
         it "answers for every kind of element, a missing value and an empty list":
             val source = file_read("test/fixtures/compiler/array_lookup_hosted/other_elements.spl")
             expect(native_program_output(source, "array_lookup_other_elements")).to_equal(OTHER_ELEMENTS)
+
+describe "array lookups on a freestanding target":
+    # Its runtime may lack rt_array_index_of; the kernel link then binds a stub that answers 0.
+    it "keeps rt_contains for a float array":
+        val source = "fn f(xs: [f64], n: f64) -> bool:\n    xs.contains(n)\n"
+        expect(lowered_for("none", source)).to_contain("rt_contains")
+        expect(lowered_for("linux", source)).to_contain("rt_array_index_of")
+
+    it "still refuses has and last_index_of":
+        expect(lowered_for("none", "fn f(xs: [i64], n: i64) -> bool:\n    xs.has(n)\n")).to_contain("unresolved method call: has")
+        expect(lowered_for("none", "fn f(xs: [i64], n: i64) -> i64:\n    xs.last_index_of(n)\n")).to_contain("unresolved method call: last_index_of")
