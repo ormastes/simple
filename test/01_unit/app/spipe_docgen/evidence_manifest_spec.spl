@@ -10,16 +10,18 @@ use std.common.spec.scenario_evidence.{
     ScenarioCaptureKind, ScenarioEvidenceArtifact, ScenarioHtmlCheckTool,
     ScenarioHtmlCheckResult
 }
-use std.common.spec.scenario_text_evidence.{ScenarioTextMatchResult}
+use std.common.spec.scenario_text_evidence.{
+    ScenarioTextMatchResult, scenario_text_evidence_policy, check_text_evidence
+}
 use std.common.spec.scenario_motion_evidence.{
     ScenarioArtifactIntegrity, ScenarioMotionEvent, ScenarioMotionKeyframe,
-    ScenarioMotionEvidence
+    ScenarioMotionEvidence, scenario_motion_evidence_validate
 }
 use std.common.spec.scenario_protocol_evidence.{
     ScenarioProtocolFieldEvidence
 }
 use std.spec.scenario_evidence_manifest.{
-    ScenarioEvidenceManifest
+    ScenarioEvidenceManifest, validate_scenario_evidence_manifest
 }
 
 use test.helpers.evidence_manifest_fixture.{artifact, integrity, file_manifest}
@@ -214,16 +216,20 @@ fn with_artifacts(
 
 describe "evidence manifest Markdown rendering":
     it "renders safe accessible still motion HTML and protocol evidence":
+        # @req REQ-EVS-008 NFR-EVS-009
         step("Render one validated typed evidence manifest")
         match render_evidence_manifest(live_manifest()):
             case Ok(markdown):
                 expect(markdown).to_contain("## Evidence at a glance")
                 expect(markdown).to_contain("**live-pass**")
                 expect(markdown).to_contain("frame%20one.png")
+                expect(markdown).to_contain("![Before insert: pass comparison on qemu-riscv64]")
+                expect(markdown).to_contain("640×480")
                 expect(markdown).to_contain("````html")
                 expect(markdown).to_contain("Captured HTML is shown inert")
                 expect(markdown.contains("Animated WebP review")).to_equal(false)
                 expect(markdown).to_contain("Open WebM review media")
+                expect(markdown).to_contain("[Event transcript]")
                 expect(markdown).to_contain("row 7 is visible")
                 expect(markdown).to_contain("#L1")
                 expect(markdown).to_contain("**CRITICAL**")
@@ -323,3 +329,164 @@ describe "Unicode manual paths":
         var manifest = live_manifest()
         manifest.generated_manual_path = "C:/한글🧪/demo.md"
         expect(render_evidence_manifest(manifest).is_err()).to_equal(true)
+
+describe "evidence manifest contract requirements":
+    it "pairs still evidence with pixel baseline metadata and links presentation formats":
+        # @req REQ-EVS-008
+        step("Reject a still missing its baseline identity")
+        var missing_baseline = live_manifest()
+        var first_integrity = missing_baseline.artifact_integrity[1]
+        first_integrity.baseline_identity = ""
+        missing_baseline.artifact_integrity[1] = first_integrity
+        expect(validate_scenario_evidence_manifest(missing_baseline).is_err()).to_equal(true)
+
+        step("Link presentation-only AVIF instead of embedding it as the pixel oracle")
+        var avif_manifest = live_manifest()
+        val avif = artifact(
+            ScenarioCaptureKind.gui,
+            "Presentation frame",
+            "image/avif",
+            "doc/06_spec/image/review/frame-preview.avif"
+        )
+        var artifacts = avif_manifest.artifacts
+        artifacts.push(avif)
+        var integrities = avif_manifest.artifact_integrity
+        integrities.push(integrity(avif.path, "avif", avif.mime, 640, 480, "preview-v1"))
+        avif_manifest = with_artifacts(avif_manifest, artifacts, integrities)
+        match render_evidence_manifest(avif_manifest):
+            case Ok(markdown):
+                expect(markdown).to_contain("Presentation format is linked")
+                expect(markdown.contains("![Presentation frame:")).to_equal(false)
+            case Err(error):
+                expect(error).to_equal("")
+
+    it "refuses live-pass for stale or blocked evidence":
+        # @req NFR-EVS-001
+        step("Reject unrecorded source revision claiming live-pass")
+        var stale = live_manifest()
+        stale.source_revision = "unrecorded"
+        match validate_scenario_evidence_manifest(stale):
+            case Ok(_):
+                fail("unrecorded revision must not satisfy live-pass")
+            case Err(error):
+                expect(error).to_contain("historical-pass")
+
+        step("Reject a manifest with a blocker prerequisite claiming live-pass")
+        var blocked = live_manifest()
+        blocked.blocker_prerequisite = "QEMU runtime required"
+        match validate_scenario_evidence_manifest(blocked):
+            case Ok(_):
+                fail("blocked manifest must not satisfy live-pass")
+            case Err(error):
+                expect(error).to_contain("blocked")
+
+    it "enforces versioned manifest compatibility and required fields":
+        # @req NFR-EVS-002
+        step("Reject unsupported schema major versions")
+        var bad_major = live_manifest()
+        bad_major.schema_major = 2
+        match validate_scenario_evidence_manifest(bad_major):
+            case Ok(_):
+                fail("unsupported schema major must fail closed")
+            case Err(error):
+                expect(error).to_contain("unsupported schema major")
+
+        step("Accept newer compatible schema minor version")
+        var newer_minor = live_manifest()
+        newer_minor.schema_minor = 4
+        expect(validate_scenario_evidence_manifest(newer_minor).is_ok()).to_equal(true)
+
+        step("Fail closed when required requirement_ids are missing")
+        var missing_req = live_manifest()
+        missing_req.requirement_ids = []
+        match validate_scenario_evidence_manifest(missing_req):
+            case Ok(_):
+                fail("empty requirement_ids must fail closed")
+            case Err(error):
+                expect(error).to_contain("missing required field: requirement_ids")
+
+    it "restricts artifact storage to canonical ephemeral and retained roots":
+        # @req NFR-EVS-004
+        step("Accept artifacts under build/test-artifacts and doc/06_spec/image")
+        expect(validate_scenario_evidence_manifest(live_manifest()).is_ok()).to_equal(true)
+
+        step("Reject an artifact stored outside the allowed roots")
+        val base = live_manifest()
+        val outside = artifact(
+            ScenarioCaptureKind.artifact,
+            "Stray transcript",
+            "text/plain",
+            "src/tmp/stray.txt"
+        )
+        val changed = with_artifacts(
+            base,
+            [
+                base.artifacts[0], base.artifacts[1], base.artifacts[2],
+                base.artifacts[3], outside, base.artifacts[5],
+                base.artifacts[6]
+            ],
+            base.artifact_integrity
+        )
+        match validate_scenario_evidence_manifest(changed):
+            case Ok(_):
+                fail("artifact outside retention roots must be rejected")
+            case Err(error):
+                expect(error).to_contain("invalid artifact path")
+
+    it "enforces bounded review media duration size and keyframe counts":
+        # @req NFR-EVS-005
+        val base_motion = live_manifest().motion_evidence[0]
+        val stills = [
+            "doc/06_spec/image/review/frame one.png",
+            "doc/06_spec/image/review/frame-two.png"
+        ]
+        step("Accept a bounded motion artifact within 10 s and 8 MiB")
+        expect(scenario_motion_evidence_validate(base_motion, true, 1024, stills)).to_equal("ok")
+
+        step("Reject review motion exceeding the 10 s duration limit")
+        var too_long = base_motion
+        too_long.duration_ms = 10001
+        expect(scenario_motion_evidence_validate(too_long, true, 1024, stills)).to_equal("duration_out_of_bounds")
+
+        step("Reject review motion exceeding the 8 MiB size limit")
+        expect(scenario_motion_evidence_validate(base_motion, true, 8388609, stills)).to_equal("review_media_size_out_of_bounds")
+
+        step("Reject review motion with fewer than two keyframes")
+        var one_frame = base_motion
+        one_frame.keyframes = [base_motion.keyframes[0]]
+        expect(scenario_motion_evidence_validate(one_frame, true, 1024, stills)).to_equal("missing_keyframes")
+
+    it "reports actionable diagnostics for missing or reordered text lines":
+        # @req NFR-EVS-007
+        step("Match against a transcript missing the second expected line")
+        val policy = scenario_text_evidence_policy(true, true, [], 0)
+        val outcome = check_text_evidence("boot ok\nunexpected line\n", ["boot ok", "login ready"], policy)
+        expect(outcome.passed).to_equal(false)
+        expect(outcome.first_expected_index).to_equal(1)
+        expect(outcome.diagnostic.len()).to_be_greater_than(0)
+        expect(outcome.raw_transcript).to_contain("unexpected line")
+        expect(outcome.normalized_transcript).to_contain("boot ok")
+
+    it "preserves portable blocker metadata and requires owner and reviewer":
+        # @req NFR-EVS-008
+        step("Render a blocked manifest with prerequisite and resume command")
+        var blocked = live_manifest()
+        blocked.result = "blocked"
+        blocked.showcase_status = "blocked"
+        blocked.blocker_prerequisite = "Physical ARM board UART attached"
+        blocked.resume_command = "bin/simple test test/03_system/os/evidence/simpleos_physical_arm_clang_hello_evidence_spec.spl"
+        match render_evidence_manifest(blocked):
+            case Ok(markdown):
+                expect(markdown).to_contain("**blocked**")
+                expect(markdown).to_contain("Physical ARM board UART attached")
+                expect(markdown).to_contain("| Resume |")
+            case Err(error):
+                expect(error).to_equal("")
+
+        step("Reject a manifest missing owner or final_reviewer")
+        var no_owner = blocked
+        no_owner.owner = ""
+        expect(validate_scenario_evidence_manifest(no_owner).is_err()).to_equal(true)
+        var no_reviewer = blocked
+        no_reviewer.final_reviewer = ""
+        expect(validate_scenario_evidence_manifest(no_reviewer).is_err()).to_equal(true)
