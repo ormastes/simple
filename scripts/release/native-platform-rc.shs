@@ -285,6 +285,10 @@ EOF
   grep -Fqx "SIMPLE_BOOTSTRAP_RSS_CAP_MODE=__UNSET__" "$_mac_prefix_env" || { echo "SELFTEST FAIL: unexpected SIMPLE_BOOTSTRAP_RSS_CAP_MODE when unset" >&2; exit 1; }
   grep -Fqx "SIMPLE_BOOTSTRAP_PROCESS_OBSERVER=__UNSET__" "$_mac_prefix_env" || { echo "SELFTEST FAIL: unexpected SIMPLE_BOOTSTRAP_PROCESS_OBSERVER when unset" >&2; exit 1; }
   grep -Fqx "SIMPLE_BOOTSTRAP_PROCESS_OBSERVER_SHA256=__UNSET__" "$_mac_prefix_env" || { echo "SELFTEST FAIL: unexpected SIMPLE_BOOTSTRAP_PROCESS_OBSERVER_SHA256 when unset" >&2; exit 1; }
+  if grep -Fq 'source_revision=' "$_st_tmp/mac-prefix/lib/STATUS"; then
+    echo "SELFTEST FAIL: lib/STATUS must omit source_revision= when no backends are requested" >&2
+    exit 1
+  fi
   _mac_override_rc=0
   env -u SDKROOT -u MACOSX_DEPLOYMENT_TARGET -u CC -u LLVM_BIN -u SIMPLE_LLVM_BIN \
     LLVM_PREFIX="$_mock_llvm_abs" SIMPLE_CC="$_mock_llvm_abs/bin/clang-override" SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=12582912 sh "$0" \
@@ -333,7 +337,41 @@ EOF
   _mac_dynlib_args="$_st_tmp/mac-dynlib/lib/libbackend_c-aarch64-apple-darwin-v1.dylib.args"
   grep -Fq -- '--emit-shared' "$_mac_dynlib_args" || { echo "SELFTEST FAIL: dynlib missing --emit-shared" >&2; exit 1; }
   grep -Fq -- '--runtime-bundle core-c-bootstrap' "$_mac_dynlib_args" || { echo "SELFTEST FAIL: dynlib missing --runtime-bundle core-c-bootstrap" >&2; exit 1; }
-  echo "PASS — native-platform-rc selftest (3 native platforms + release/debug dry-run + --reuse-bin + darwin clang env + dynlib runtime bundle verified)"
+  _st_head=$(git -C "$DEFAULT_SOURCE_ROOT" rev-parse HEAD 2>/dev/null | LC_ALL=C tr 'A-F' 'a-f' || true)
+  if printf '%s\n' "$_st_head" | LC_ALL=C grep -Eq '^[0-9a-f]{40}$'; then
+    grep -Fxq "source_revision=$_st_head" "$_st_tmp/mac-dynlib/lib/STATUS" || {
+      echo "SELFTEST FAIL: lib/STATUS missing source_revision=$_st_head" >&2
+      exit 1
+    }
+  fi
+  grep -Fxq 'backend_c=ok' "$_st_tmp/mac-dynlib/lib/STATUS" || {
+    echo "SELFTEST FAIL: lib/STATUS missing backend_c=ok" >&2
+    exit 1
+  }
+  mkdir -p "$_st_tmp/nongit-src/src/plugins/backend_c"
+  : > "$_st_tmp/nongit-src/src/plugins/backend_c/provider_entry.spl"
+  _mac_nongit_rc=0
+  env -u SDKROOT -u MACOSX_DEPLOYMENT_TARGET -u CC -u SIMPLE_CC -u LLVM_BIN -u SIMPLE_LLVM_BIN \
+    GIT_CEILING_DIRECTORIES="$_st_tmp" \
+    LLVM_PREFIX="$_mock_llvm_abs" sh "$0" \
+    --platform darwin-arm64 \
+    --source-root "$_st_tmp/nongit-src" \
+    --compiler "$_st_tmp/mock-darwin-compiler" \
+    --out "$_st_tmp/mac-nongit-dynlib" \
+    --variant release \
+    --reuse-bin "$_st_tmp/reused-bin" \
+    --phase 2 \
+    --backends c >/dev/null || _mac_nongit_rc=$?
+  [ "$_mac_nongit_rc" -eq 0 ] || { echo "SELFTEST FAIL: darwin non-git backend dynlib mock build failed rc=$_mac_nongit_rc" >&2; exit 1; }
+  if grep -Fq 'source_revision=' "$_st_tmp/mac-nongit-dynlib/lib/STATUS"; then
+    echo "SELFTEST FAIL: lib/STATUS must omit source_revision= when SOURCE_REV is unknown" >&2
+    exit 1
+  fi
+  grep -Fxq 'backend_c=ok' "$_st_tmp/mac-nongit-dynlib/lib/STATUS" || {
+    echo "SELFTEST FAIL: non-git lib/STATUS missing backend_c=ok" >&2
+    exit 1
+  }
+  echo "PASS — native-platform-rc selftest (3 native platforms + release/debug dry-run + --reuse-bin + darwin clang env + dynlib runtime bundle + lib/STATUS source_revision verified)"
   exit 0
 }
 
@@ -885,6 +923,15 @@ DYNLIB_ROWS="$OUT_DIR/tmp/dynlib-rows.sdn"
 : > "$OUT_DIR/lib/STATUS"
 
 if [ "$BUILD_DYNLIBS" -eq 1 ] && [ -n "$BACKENDS_CSV" ]; then
+  _status_source_rev=$(printf '%s' "${SOURCE_REV:-}" | LC_ALL=C tr 'A-F' 'a-f')
+  case "$_status_source_rev" in
+    ''|unknown) ;;
+    *)
+      if printf '%s\n' "$_status_source_rev" | LC_ALL=C grep -Eq '^[0-9a-f]{40}$'; then
+        echo "source_revision=$_status_source_rev" >> "$OUT_DIR/lib/STATUS"
+      fi
+      ;;
+  esac
   for _b in $(printf '%s' "$BACKENDS_CSV" | tr ',' ' '); do
     _b=${_b#backend_}
     _entry="src/plugins/backend_${_b}/provider_entry.spl"
