@@ -290,6 +290,8 @@ impl HmInferContext:
             case MatchCase(scrutinee, arms):
                 match self.infer_expr(scrutinee, InferMode.Synthesize):
                     case Ok(scrut_ty):
+                        if self.match_arms_plain_without_empty_v1(arms):
+                            self.note_match_opt_no_empty_v1(scrutinee, scrut_ty, span)
                         var has_value_arm = false
                         for arm in arms:
                             val typed_arm: HirMatchArm = arm
@@ -1036,7 +1038,7 @@ impl HmInferContext:
         for i in 0..self.errors.len():
             val reported: TypeInferError = self.errors[i]
             val counted = match reported:
-                case TypeInferError.Other(message, _): message.starts_with("[W-OPTION-INTO-PLAIN]") or message.starts_with("[W-SOME-OF-OPTIONAL]") or message.starts_with("[W-OPTION-OPERAND]") or message.starts_with("[W-DICT-OPTIONAL-KEY]") or message.starts_with("[W-RETURN-TYPE]")
+                case TypeInferError.Other(message, _): message.starts_with("[W-OPTION-INTO-PLAIN]") or message.starts_with("[W-SOME-OF-OPTIONAL]") or message.starts_with("[W-OPTION-OPERAND]") or message.starts_with("[W-DICT-OPTIONAL-KEY]") or message.starts_with("[W-RETURN-TYPE]") or message.starts_with("[W-MATCH-OPT-NO-EMPTY]")
                 case _: false
             if i < mark or counted:
                 kept.push(reported)
@@ -2283,6 +2285,8 @@ impl HmInferContext:
             case MatchCase(scrutinee, arms):
                 match self.synthesize_expr(scrutinee):
                     case Ok(scrut_ty):
+                        if self.match_arms_plain_without_empty_v1(arms):
+                            self.note_match_opt_no_empty_v1(scrutinee, scrut_ty, span)
                         var result_ty = self.fresh_var(span)
                         var has_result = false
                         for raw_arm in arms:
@@ -2356,6 +2360,25 @@ impl HmInferContext:
                             Ok(resolved_base)
                         else:
                             Ok(HirType(kind: HirTypeKind.Optional(resolved_base), span: span))
+                    case Err(e): Err(e)
+
+            case Unwrap(base):
+                match self.synthesize_expr(base):
+                    case Ok(base_ty):
+                        val resolved_base = self.resolve(base_ty)
+                        if expr.implicit_option_binding:
+                            self.note_match_opt_no_empty_v1(base, resolved_base, span)
+                        match resolved_base.kind:
+                            case Optional(opt_inner): Ok(self.resolve(opt_inner))
+                            case Result(ok, _): Ok(self.resolve(ok))
+                            case Named(sym, args):
+                                val sym_name = if self.symbol_names.contains_key(sym.id): self.symbol_names[sym.id] else: ""
+                                if (sym_name == "Option" or sym_name == "Result") and args.len() > 0:
+                                    Ok(self.resolve(args[0]))
+                                else:
+                                    Ok(resolved_base)
+                            case _:
+                                if expr.has_type_: Ok(expr.type_) else: Ok(resolved_base)
                     case Err(e): Err(e)
 
             case Try(inner):

@@ -28,7 +28,7 @@ use compiler.types.type_infer.generic_calls.*
 use compiler.types.type_infer_types.{HmInferContext}
 use compiler.hir.hir_types.{HirModule}  # explicit: a glob is not an import-origin for surface projection
 use std.nogc_async_mut.io.env_ops.{env_get}
-use compiler.semantics.narrowing.{definitely_terminates}
+use compiler.semantics.narrowing.{definitely_terminates, local_symbol_id_v1}
 
 # SPL-PAT-001 (config/policy/diagnostic_policy.sdn): how the offending pattern
 # is shown in the diagnostic, mirroring the seed's option_pattern_shape_diag.rs.
@@ -1016,6 +1016,78 @@ impl HmInferContext:
             case Enum(_, variant, _): variant == "Some" or variant == "None"
             case Or(patterns): patterns.any(\p: self.is_option_pattern(p))
             case _: false
+
+    fn match_pattern_handles_empty_v1(pattern: HirPattern) -> bool:
+        """True when `pattern` catches an absent value (`nil`, `None`, `_`, or a binding)."""
+        match pattern.kind:
+            case Wildcard: true
+            case Binding(_, _): true
+            case Literal(lit): lit.kind == HirExprKind.NilLit
+            case Enum(owner, variant, _):
+                if variant != "None":
+                    return false
+                match owner.kind:
+                    case Error | Optional(_): true
+                    case Named(sym, _):
+                        self.symbol_names.contains_key(sym.id) and self.symbol_names[sym.id] == "Option"
+                    case _: false
+            case Or(patterns): patterns.any(\p: self.match_pattern_handles_empty_v1(p))
+            case _: false
+
+    fn match_pattern_is_plain_v1(pattern: HirPattern) -> bool:
+        """True when `pattern` matches a plain payload of `T` (literal, range, enum variant)."""
+        match pattern.kind:
+            case Literal(lit): lit.kind != HirExprKind.NilLit
+            case Range(_, _, _): true
+            case Enum(owner, variant, _):
+                val is_option = match owner.kind:
+                    case Error | Optional(_): variant == "Some" or variant == "None"
+                    case Named(sym, _):
+                        (variant == "Some" or variant == "None") and self.symbol_names.contains_key(sym.id) and self.symbol_names[sym.id] == "Option"
+                    case _: false
+                not is_option
+            case Or(patterns): patterns.any(\p: self.match_pattern_is_plain_v1(p))
+            case _: false
+
+    fn match_arms_plain_without_empty_v1(arms: [HirMatchArm]) -> bool:
+        """True when a match has at least one plain arm and no arm for `nil`, `None`, or `_`/binding."""
+        if arms.len() == 0:
+            return false
+        var has_plain = false
+        for raw_arm in arms:
+            val arm: HirMatchArm = raw_arm
+            if self.match_pattern_handles_empty_v1(arm.pattern):
+                return false
+            if self.match_pattern_is_plain_v1(arm.pattern):
+                has_plain = true
+        has_plain
+
+    me note_match_opt_no_empty_v1(subject: HirExpr, subject_ty: HirType, at: Span):
+        """`[W-MATCH-OPT-NO-EMPTY]`: match on a `T?` (not `T??`, and not narrowed
+        non-nil by e.g. `if e == nil: return` or `if e != nil:`) with plain arms
+        and no `nil`, `None`, or wildcard/binding arm. Stops at runtime when the
+        subject is absent."""
+        val resolved = self.resolve(subject_ty)
+        val inner_opt = self._option_assign_unwrap_inner(resolved)
+        if inner_opt.is_none():
+            return
+        val payload = self.resolve(inner_opt.unwrap())
+        # Keep T?? and unknown inner types unchanged.
+        if self._option_assign_unwrap_inner(payload).is_some():
+            return
+        val concrete_inner = match payload.kind:
+            case Infer(_, _) | Error | Any | TypeParam(_, _): false
+            case _: true
+        if not concrete_inner:
+            return
+        val sym_id = local_symbol_id_v1(subject)
+        if sym_id >= 0:
+            if self.narrowing.is_non_nil(sym_id) or self.narrowing.lookup(sym_id).is_some():
+                return
+        var span = at
+        if span.line <= 0:
+            if val statement = self.statement_span: span = statement
+        self.report_array_elem_message("[W-MATCH-OPT-NO-EMPTY] match on optional value of type `{self.nil_compare_type_name(payload)}?` has no arm for `nil`, `None`, or `_` in function `{self.current_fn_name}`: the program stops here when it is absent, and this becomes an error; add a `case nil:` / `case _:` arm or guard with `if x == nil: return`", span)
 
     me unnarrowed_optional_type(subject: HirExpr, subject_ty: HirType) -> HirType:
         """The declared type of a local that a nil check narrowed from `T?` to `T`.
