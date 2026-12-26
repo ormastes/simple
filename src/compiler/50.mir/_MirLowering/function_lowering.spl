@@ -1112,6 +1112,7 @@ impl MirLowering:
         var freed_copy_sids: [i64] = []
         var freed_copy_inner: [[i64]] = []
         var freed_copy_layouts: [text] = []
+        var entry_copied_param_syms: Dict<i64, bool> = {}
         if trace_enabled:
             print "[mir-lower] lower_function:param-map-start {fn_.name} count={fn_.params.len()}"
         while pli < fn_.params.len():
@@ -1403,6 +1404,7 @@ impl MirLowering:
                         val copy_local = self.copy_struct_value_recursive(local, parameter_type_name, type_symbol, [parameter_type_name])
                         val actual_copy_inner = self.rsf_last_copied_struct_inner_tree_v1()
                         self.bind_local(param_symbol_id, copy_local)
+                        entry_copied_param_syms[param_symbol_id] = true
                         # Free on exit (emit_param_copy_frees_v1) when only
                         # field chains, or bare lends to a parameter the
                         # callee copies on entry (#13963 twin), mention the
@@ -1713,6 +1715,26 @@ impl MirLowering:
                                 returned_tail_local = self.decode_runtime_value(returned_tail_local, tail_decode_type)
                         if tail_plain_expected.kind == HirTypeKind.Char:
                             returned_tail_local = self.coerce_local_to_char_v1(returned_tail_local, fn_.span)
+                    case HirTypeKind.Named(ret_type_sym, _):
+                        # Value structs returned from a place/alias-yielding tail
+                        # (module var, field, match arm, unwrap) must hand the
+                        # caller a fresh copy, not the holder's storage.
+                        # Classes (reference), units/newtypes (Decision
+                        # 2026-12-25: stay uncopied), @no_gc(strict), move/short
+                        # ownership transfers, entry-copied by-value params, and
+                        # provably fresh non-escaping locals are excluded so we
+                        # never double-copy or leak.
+                        if fn_.body.has and not self.nogc_strict and mir_expr_kind_may_alias_place(fn_.body.value.kind):
+                            val tail_moves = self.ownership_assignment_requires_move(returned_tail_local, fn_.body.value.kind, fn_.span)
+                            val tail_is_short = self.ownership_assignment_is_short(returned_tail_local)
+                            if not tail_moves and not tail_is_short:
+                                if val ret_sym = self.symbols.get_symbol_raw(ret_type_sym.id):
+                                    if ret_sym.kind == SymbolKind.Struct:
+                                        val ret_layout = self.struct_value_layout_key(ret_sym)
+                                        if ret_layout != "" and not custom_primitive_bound_or_key_v1(self.symbols, self.symbol_id_value(ret_type_sym), ret_layout):
+                                            if not self.tail_struct_is_owned_fresh_v1(fn_, fn_.body.value, ret_layout, entry_copied_param_syms):
+                                                if val copied_ret = self.maybe_copy_struct_value(returned_tail_local, Some(ret_layout), true):
+                                                    returned_tail_local = copied_ret
                     case _:
                         ()
                 # WP-E: the function's own tail value moves the resource out
@@ -1879,6 +1901,48 @@ impl MirLowering:
         self.push_chain_copy_depth = caller_push_chain_depth
         self.push_chain_copied = caller_push_chain_copied
         final_fn
+
+    fn rsf_find_single_fresh_call_let_v1(body: HirBlock, target_id: i64, target_layout: text) -> bool:
+        """True when `target_id` is bound by exactly one `Let` whose initializer is a
+        direct Call in `fresh_struct_returns` matching `target_layout`."""
+        var work: [HirNode] = hir_children_of_block(body)
+        var index = 0
+        var count: i64 = 0
+        var init_ok = false
+        while index < work.len():
+            val node: HirNode = work[index]
+            index = index + 1
+            match node:
+                case HirNode.Stmt(stmt):
+                    match stmt.kind:
+                        case HirStmtKind.Let(symbol, _, init):
+                            if symbol.id == target_id:
+                                count = count + 1
+                                val call_link = self.rsf_expr_fresh_call_link_v1(init)
+                                if count == 1 and call_link != "" and (self.fresh_struct_returns.get(call_link) ?? "") == target_layout:
+                                    init_ok = true
+                                else:
+                                    return false
+                        case _: ()
+                case _: ()
+            for child in hir_children_of(node):
+                work = work.push(child)
+        count == 1 and init_ok
+
+    fn tail_struct_is_owned_fresh_v1(fn_: HirFunction, tail: HirExpr, ret_layout: text, entry_copied_param_syms: Dict<i64, bool>) -> bool:
+        """True when `tail` is already a private fresh/entry-copied struct allocation
+        that does not escape outside the tail expression (so tail-copying would
+        double-allocate and leak the first copy)."""
+        if self.rsf_leaves_fresh_struct_v1(fn_, [tail], ret_layout):
+            return true
+        val sid = rsf_bare_symbol_v1(tail)
+        if sid < 0:
+            return false
+        if entry_copied_param_syms.has(sid):
+            return rsf_escape_scan_v1(fn_.body, sid, -1) == 1
+        if not self.rsf_find_single_fresh_call_let_v1(fn_.body, sid, ret_layout):
+            return false
+        rsf_escape_scan_v1(fn_.body, sid, sid) == 1
 
     me lower_vulkan_kernel_param_type(param: HirParam) -> MirType:
         """Lower source array parameters to Vulkan's storage-buffer ABI."""

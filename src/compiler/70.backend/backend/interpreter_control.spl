@@ -123,6 +123,14 @@ fn _interp_value_lt(a: Value, b: Value, unsigned_int: bool) -> bool:
             match b:
                 case Value.String(y): return x < y
                 case _: return false
+        case Value.Bool(x):
+            match b:
+                case Value.Bool(y): return (not x) and y
+                case _: return false
+        case Value.Char(x):
+            match b:
+                case Value.Char(y): return (x as i64) < (y as i64)
+                case _: return false
         case _:
             false
 
@@ -309,6 +317,13 @@ fn _interp_value_order_kind(v: Value) -> i64:
 
 fn _interp_minmax_refused(method: text, span: Span) -> Result<Value, BackendError>:
     Err(BackendError.runtime_error("array.{method}() over an element type without an order (integer, float and text elements have one); write the loop", Some(span)))
+
+fn _interp_record_bare_name(identity: text) -> text:
+    val sep = identity.index_of("\u001f")
+    if sep >= 0: identity.substring(0, sep) else: identity
+
+fn _interp_unorderable_record_error(method: text, type_name: text, span: Span) -> Result<Value, BackendError>:
+    Err(BackendError.runtime_error("array.{method}() over element type '{type_name}' without an order; declare < on '{type_name}' or use sort_by", Some(span)))
 
 fn _interp_minmax_values_by_key(elements: [Value], keys: [Value], method: text, unsigned: bool, span: Span) -> Result<Value, BackendError>:
     """A `T?`, as `first` and `last` (decision 45). A word above the i64 range
@@ -1933,15 +1948,29 @@ impl InterpreterBackendImpl:
                     case "sorted" | "sort":
                         var sorted_out: [Value]? = None
                         if elements.len() > 0:
-                            match elements[0]:
-                                case Value.Struct(unit_id, _):
-                                    if val unit_field = self.unit_field_type_v1(unit_id, ctx):
-                                        if val keys = _interp_unit_extract_payloads(elements, unit_id):
-                                            val unsigned_unit = match unit_field.kind:
-                                                case HirTypeKind.Int(_, signed): not signed
-                                                case _: false
-                                            sorted_out = Some(_interp_sorted_values_by_key(elements, keys, unsigned_unit))
-                                case _: ()
+                            val first_owner = self.record_order_owner_v1(elements[0], ctx)
+                            if first_owner != "":
+                                if self.method_of_type_v1(first_owner, "__lt__", ctx).is_some() and self.all_same_record_owner_v1(elements, first_owner, ctx):
+                                    sorted_out = Some(self.sort_values_by_dunder_lt_v1(elements, first_owner, ctx, span)?)
+                                else:
+                                    match elements[0]:
+                                        case Value.Struct(unit_id, _):
+                                            if val unit_field = self.unit_field_type_v1(unit_id, ctx):
+                                                if val keys = _interp_unit_extract_payloads(elements, unit_id):
+                                                    val unsigned_unit = match unit_field.kind:
+                                                        case HirTypeKind.Int(_, signed): not signed
+                                                        case _: false
+                                                    sorted_out = Some(_interp_sorted_values_by_key(elements, keys, unsigned_unit))
+                                        case _: ()
+                                if sorted_out.is_none():
+                                    return _interp_unorderable_record_error(method_name, _interp_record_bare_name(first_owner), span)
+                            else:
+                                var s_idx = 0
+                                while s_idx < elements.len():
+                                    val el_owner = self.record_order_owner_v1(elements[s_idx], ctx)
+                                    if el_owner != "":
+                                        return _interp_unorderable_record_error(method_name, _interp_record_bare_name(el_owner), span)
+                                    s_idx = s_idx + 1
                         val out = match sorted_out:
                             case Some(ordered): backend_value_array_v1(ordered)
                             case None:
@@ -2257,15 +2286,20 @@ impl InterpreterBackendImpl:
                                 return _interp_minmax_refused(method_name, span)
                             ctx.env.mark_array_accessor("min")
                             if elements.len() > 0:
-                                match elements[0]:
-                                    case Value.Struct(unit_id, _):
-                                        if val unit_field = self.unit_field_type_v1(unit_id, ctx):
-                                            if val keys = _interp_unit_extract_payloads(elements, unit_id):
-                                                val unsigned_unit = match unit_field.kind:
-                                                    case HirTypeKind.Int(_, signed): not signed
-                                                    case _: false
-                                                return _interp_minmax_values_by_key(elements, keys, method_name, unsigned_unit, span)
-                                    case _: ()
+                                val first_owner = self.record_order_owner_v1(elements[0], ctx)
+                                if first_owner != "":
+                                    if self.method_of_type_v1(first_owner, "__lt__", ctx).is_some() and self.all_same_record_owner_v1(elements, first_owner, ctx):
+                                        return self.minmax_values_by_dunder_lt_v1(elements, first_owner, method_name, ctx, span)
+                                    match elements[0]:
+                                        case Value.Struct(unit_id, _):
+                                            if val unit_field = self.unit_field_type_v1(unit_id, ctx):
+                                                if val keys = _interp_unit_extract_payloads(elements, unit_id):
+                                                    val unsigned_unit = match unit_field.kind:
+                                                        case HirTypeKind.Int(_, signed): not signed
+                                                        case _: false
+                                                    return _interp_minmax_values_by_key(elements, keys, method_name, unsigned_unit, span)
+                                        case _: ()
+                                    return _interp_unorderable_record_error(method_name, _interp_record_bare_name(first_owner), span)
                             return _interp_minmax_value(elements, method_name, self.receiver_array_elem_is_unsigned(receiver, ctx), span)
                     case "max":
                         if a.len() == 0:
@@ -2273,15 +2307,20 @@ impl InterpreterBackendImpl:
                                 return _interp_minmax_refused(method_name, span)
                             ctx.env.mark_array_accessor("max")
                             if elements.len() > 0:
-                                match elements[0]:
-                                    case Value.Struct(unit_id, _):
-                                        if val unit_field = self.unit_field_type_v1(unit_id, ctx):
-                                            if val keys = _interp_unit_extract_payloads(elements, unit_id):
-                                                val unsigned_unit = match unit_field.kind:
-                                                    case HirTypeKind.Int(_, signed): not signed
-                                                    case _: false
-                                                return _interp_minmax_values_by_key(elements, keys, method_name, unsigned_unit, span)
-                                    case _: ()
+                                val first_owner = self.record_order_owner_v1(elements[0], ctx)
+                                if first_owner != "":
+                                    if self.method_of_type_v1(first_owner, "__lt__", ctx).is_some() and self.all_same_record_owner_v1(elements, first_owner, ctx):
+                                        return self.minmax_values_by_dunder_lt_v1(elements, first_owner, method_name, ctx, span)
+                                    match elements[0]:
+                                        case Value.Struct(unit_id, _):
+                                            if val unit_field = self.unit_field_type_v1(unit_id, ctx):
+                                                if val keys = _interp_unit_extract_payloads(elements, unit_id):
+                                                    val unsigned_unit = match unit_field.kind:
+                                                        case HirTypeKind.Int(_, signed): not signed
+                                                        case _: false
+                                                    return _interp_minmax_values_by_key(elements, keys, method_name, unsigned_unit, span)
+                                        case _: ()
+                                    return _interp_unorderable_record_error(method_name, _interp_record_bare_name(first_owner), span)
                             return _interp_minmax_value(elements, method_name, self.receiver_array_elem_is_unsigned(receiver, ctx), span)
                     case "all_truthy":
                         if a.len() == 0:
@@ -3063,6 +3102,99 @@ impl InterpreterBackendImpl:
                     return decl.params.len()
             case _: ()
         -1
+
+    fn record_order_owner_v1(v: Value, ctx: EvalContext) -> text:
+        match v:
+            case Value.Struct(stype, _): stype
+            case Value.Object(ov):
+                val stored = ctx.env.store.class_name_of(ov.handle)
+                if stored != "": stored else: ov.class_name
+            case _: ""
+
+    fn all_same_record_owner_v1(elements: [Value], owner: text, ctx: EvalContext) -> bool:
+        for el in elements:
+            if self.record_order_owner_v1(el, ctx) != owner:
+                return false
+        true
+
+    me call_dunder_lt_v1(owner: text, lhs: Value, rhs: Value, ctx: EvalContext, span: Span) -> Result<bool, BackendError>:
+        val args: [Value] = [lhs, rhs]
+        match self.call_method_by_key("{owner}::__lt__", args, ctx):
+            case Some(Ok(Value.Bool(b))): Ok(b)
+            case Some(Ok(_)): Err(BackendError.type_error("{_interp_record_bare_name(owner)}.__lt__ must return bool", Some(span)))
+            case Some(Err(e)): Err(e)
+            case None: Err(BackendError.runtime_error("element type '{_interp_record_bare_name(owner)}' has no '<' method", Some(span)))
+
+    me sort_values_by_dunder_lt_v1(elements: [Value], owner: text, ctx: EvalContext, span: Span) -> Result<[Value], BackendError>:
+        val n = elements.len()
+        if n <= 16:
+            var out: [Value] = []
+            var ei = 0
+            while ei < n:
+                val el = elements[ei]
+                var j = out.len()
+                out.push(el)
+                var shifting = true
+                while j > 0 and shifting:
+                    val lt = self.call_dunder_lt_v1(owner, el, out[j - 1], ctx, span)?
+                    if lt:
+                        out[j] = out[j - 1]
+                        j = j - 1
+                    else:
+                        shifting = false
+                out[j] = el
+                ei = ei + 1
+            return Ok(out)
+        var src = _interp_copy_values(elements)
+        var dst = _interp_copy_values(elements)
+        var width: i64 = 1
+        while width < n:
+            var left: i64 = 0
+            while left < n:
+                val mid = if left + width < n: left + width else: n
+                val right = if left + width + width < n: left + width + width else: n
+                var i = left
+                var j = mid
+                var k = left
+                while i < mid and j < right:
+                    val lt = self.call_dunder_lt_v1(owner, src[j], src[i], ctx, span)?
+                    if lt:
+                        dst[k] = src[j]
+                        j = j + 1
+                    else:
+                        dst[k] = src[i]
+                        i = i + 1
+                    k = k + 1
+                while i < mid:
+                    dst[k] = src[i]
+                    i = i + 1
+                    k = k + 1
+                while j < right:
+                    dst[k] = src[j]
+                    j = j + 1
+                    k = k + 1
+                left = left + width + width
+            val tmp = src
+            src = dst
+            dst = tmp
+            width = width * 2
+        Ok(src)
+
+    me minmax_values_by_dunder_lt_v1(elements: [Value], owner: text, method: text, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
+        if elements.len() == 0:
+            return Ok(backend_value_option_v1(None))
+        val find_max = method == "max"
+        var best_idx = 0
+        var i = 1
+        while i < elements.len():
+            val better = if find_max:
+                self.call_dunder_lt_v1(owner, elements[best_idx], elements[i], ctx, span)?
+            else:
+                self.call_dunder_lt_v1(owner, elements[i], elements[best_idx], ctx, span)?
+            if better:
+                best_idx = i
+            i = i + 1
+        Ok(interp_read_option(elements[best_idx]))
 
     fn receiver_array_elem_is_optional(receiver: HirExpr, ctx: EvalContext) -> bool:
         if receiver.has_type_:
