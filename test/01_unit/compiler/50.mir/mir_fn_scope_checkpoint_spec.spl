@@ -1,0 +1,97 @@
+# Purpose and audience: compiler engineers owning P3/P4 MIR lowering memory bounds.
+# @req REQ-SSPEC-COMPILER
+"""
+# Per-chunk transient scope checkpointing in MIR lowering
+
+Regression spec for mir_lowering_hir_codec_generated_file_over_10gb_2026-12-24:
+lowering a module with many functions inside `lower_module_transient_scoped`
+must checkpoint and reclaim the per-function transient arena every N functions
+while preserving every lowered MirFunction without error.
+"""
+
+# @tag:unit
+# @tag:compiler
+# @tag:mir
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_async_mut.io.env_ops.{env_get_nullable, env_set, env_unset}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.{
+    mir_fn_scope_checkpoint_interval_v1,
+    mir_fn_scope_checkpoint_count_v1,
+    mir_fn_scope_checkpoint_count_reset_v1
+}
+
+fn synthetic_many_fn_source(count: i64) -> text:
+    var out = ""
+    var i = 0
+    while i < count:
+        out = out + "pub fn f_{i}(x: i64) -> i64:\n    val a = x + {i}\n    a * 2\n\n"
+        i = i + 1
+    out
+
+fn lower_synthetic_module(count: i64) -> Result<MirModule, text>:
+    val log = Logger(level: 0)
+    val src = synthetic_many_fn_source(count)
+    val ast = parse_full_frontend(src, "app/many.spl", "app.many", log)
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.many"] = ast
+    val sources = [SourceFile(path: "app/many.spl", content: src, module_name: "app.many")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hir_lowering = hirlowering_for_module("app.many", surfaces)
+    val hir_mod = hir_lowering.lower_module(ast)
+    var mir_lowering = MirLowering.new(hir_mod.symbols)
+    mir_lowering.lower_module_transient_scoped(hir_mod, [hir_mod], true)
+
+describe "MIR per-chunk transient scope checkpointing":
+
+    it "parses SIMPLE_MIR_FN_SCOPE_CHECKPOINT_INTERVAL with safe defaults":
+        step("default interval is 16")
+        expect(mir_fn_scope_checkpoint_interval_v1("")).to_equal(16)
+        expect(mir_fn_scope_checkpoint_interval_v1("   ")).to_equal(16)
+        step("zero / off / false disables checkpointing")
+        expect(mir_fn_scope_checkpoint_interval_v1("0")).to_equal(0)
+        expect(mir_fn_scope_checkpoint_interval_v1("off")).to_equal(0)
+        expect(mir_fn_scope_checkpoint_interval_v1("FALSE")).to_equal(0)
+        step("positive integer overrides default; invalid falls back to 16")
+        expect(mir_fn_scope_checkpoint_interval_v1("8")).to_equal(8)
+        expect(mir_fn_scope_checkpoint_interval_v1("-3")).to_equal(16)
+        expect(mir_fn_scope_checkpoint_interval_v1("abc")).to_equal(16)
+
+    it "preserves all functions across per-chunk transient checkpoints":
+        val saved = env_get_nullable("SIMPLE_MIR_FN_SCOPE_CHECKPOINT_INTERVAL")
+        step("lower 12 functions with checkpoint interval 4")
+        env_set("SIMPLE_MIR_FN_SCOPE_CHECKPOINT_INTERVAL", "4")
+        mir_fn_scope_checkpoint_count_reset_v1()
+        val res_cp = lower_synthetic_module(12)
+        val cp_count = mir_fn_scope_checkpoint_count_v1()
+
+        step("lower same 12 functions with checkpointing disabled")
+        env_set("SIMPLE_MIR_FN_SCOPE_CHECKPOINT_INTERVAL", "0")
+        mir_fn_scope_checkpoint_count_reset_v1()
+        val res_no_cp = lower_synthetic_module(12)
+        val no_cp_count = mir_fn_scope_checkpoint_count_v1()
+
+        if val prev = saved:
+            env_set("SIMPLE_MIR_FN_SCOPE_CHECKPOINT_INTERVAL", prev)
+        else:
+            env_unset("SIMPLE_MIR_FN_SCOPE_CHECKPOINT_INTERVAL")
+
+        expect(res_cp.is_ok()).to_equal(true)
+        expect(res_no_cp.is_ok()).to_equal(true)
+        val mod_cp = res_cp.unwrap()
+        val mod_no_cp = res_no_cp.unwrap()
+        expect(mod_cp.functions.len()).to_equal(mod_no_cp.functions.len())
+        expect(mod_cp.functions.len()).to_be_greater_than(11)
+        expect(no_cp_count).to_equal(0)
+        expect(cp_count).to_be_greater_than(1)

@@ -376,6 +376,42 @@ compiler_asset_platforms() {
   esac
 }
 
+# Read highest_phase for a platform from a 2 KB phase-ladder-release.sdn manifest
+# so PHASE<4 bootstrap-only RCs are skipped before downloading ~280 MB .spk files.
+manifest_platform_highest_phase() {
+  _mphp_tag=$1
+  _mphp_plat=$2
+  _mphp_tmp=$(mktemp "${TMPDIR:-/tmp}/deploy-gh-rc-manifest.XXXXXX")
+  if [ -n "${GH_RC_MOCK_RELEASES_DIR:-}" ]; then
+    if [ ! -f "$GH_RC_MOCK_RELEASES_DIR/$_mphp_tag/phase-ladder-release.sdn" ]; then
+      rm -f "$_mphp_tmp"
+      return 1
+    fi
+    cp "$GH_RC_MOCK_RELEASES_DIR/$_mphp_tag/phase-ladder-release.sdn" "$_mphp_tmp"
+  else
+    if [ -n "${REPO:-}" ]; then
+      run_gh release download "$_mphp_tag" --repo "$REPO" \
+        -p "phase-ladder-release.sdn" -O "$_mphp_tmp" >/dev/null 2>&1 || {
+        rm -f "$_mphp_tmp"
+        return 1
+      }
+    else
+      run_gh release download "$_mphp_tag" \
+        -p "phase-ladder-release.sdn" -O "$_mphp_tmp" >/dev/null 2>&1 || {
+        rm -f "$_mphp_tmp"
+        return 1
+      }
+    fi
+  fi
+  _mphp_val=$(awk -v target="$_mphp_plat" '
+    $1 == "-" && $2 == "platform:" { in_plat = ($3 == target); next }
+    in_plat && $1 == "highest_phase:" { gsub(/\r/, "", $2); print $2; exit 0 }
+  ' "$_mphp_tmp")
+  rm -f "$_mphp_tmp"
+  [ -n "$_mphp_val" ] || return 1
+  printf '%s\n' "$_mphp_val"
+}
+
 find_compiler_candidate_in_tag() {
   _fcc_tag=$1
   _fcc_plat=$2
@@ -399,9 +435,18 @@ find_compiler_candidate_in_tag() {
       printf 'tar\t%s\n' "$_fcc_tar"
       return 0
     fi
-    # 3. Phase-ladder SPK (accepted ONLY if extracted compiler passes Stage-4 full-CLI smoke gate)
+    # 3. Phase-ladder SPK (accepted ONLY if extracted compiler passes Stage-4 full-CLI smoke gate).
+    # Pre-check the 2 KB phase-ladder-release.sdn manifest when present so PHASE<4 SPKs are skipped
+    # without downloading hundreds of megabytes into the local cache.
     _fcc_spk=$(printf '%s\n' "$_fcc_assets" | grep -E "^simple-bootstrap-.*-${_fcc_p}\\.spk\$" | head -n 1 || true)
     if [ -n "$_fcc_spk" ] && printf '%s\n' "$_fcc_assets" | grep -Fx "${_fcc_spk}.sha256" >/dev/null 2>&1; then
+      if printf '%s\n' "$_fcc_assets" | grep -Fx "phase-ladder-release.sdn" >/dev/null 2>&1; then
+        _fcc_mphase=$(manifest_platform_highest_phase "$_fcc_tag" "$_fcc_plat" || true)
+        if [ -n "$_fcc_mphase" ] && [ "$_fcc_mphase" != "4" ]; then
+          echo "deploy-gh-rc-local: $_fcc_tag manifest highest_phase=$_fcc_mphase for $_fcc_plat (not Stage-4); skipping download of $_fcc_spk" >&2
+          return 0
+        fi
+      fi
       printf 'spk\t%s\n' "$_fcc_spk"
       return 0
     fi
@@ -522,6 +567,7 @@ try_compiler_tag() {
       if [ -n "$_tct_phase" ] && [ "$_tct_phase" != "4" ]; then
         echo "deploy-gh-rc-local: $_tct_tag/$_tct_asset is PHASE=$_tct_phase (not Stage-4 full CLI); skipping as compiler target" >&2
         rm -rf "$_tct_ex_dir"
+        rm -f "$_tct_tag_dir/$_tct_asset" "$_tct_tag_dir/${_tct_asset}.sha256"
         return 1
       fi
       _tct_cand_bin=$(find_extracted_binary "$_tct_ex_dir" "simple${_tct_suf}" || true)
@@ -810,7 +856,19 @@ run_selftest() {
   _st_mock="$_st/mock-releases"
   mkdir -p "$_st/src"
 
-  # rc-1.0.0-rc.76: PHASE=1 bootstrap-only SPK (must be skipped for simple)
+  # rc-1.0.0-rc.77: phase-ladder-release.sdn reports highest_phase=1 (must skip WITHOUT downloading .spk)
+  mkdir -p "$_st/src/spk77/bin" "$_st_mock/rc-1.0.0-rc.77"
+  printf '1\n' > "$_st/src/spk77/PHASE"
+  make_mock_bin "$_st/src/spk77/bin/simple" "stage4"
+  (cd "$_st/src/spk77" && tar -czf "$_st_mock/rc-1.0.0-rc.77/simple-bootstrap-1.0.0-rc.77-${_st_plat}.spk" PHASE bin)
+  write_sha_for "$_st_mock/rc-1.0.0-rc.77/simple-bootstrap-1.0.0-rc.77-${_st_plat}.spk"
+  cat > "$_st_mock/rc-1.0.0-rc.77/phase-ladder-release.sdn" <<EOF
+platforms:
+  - platform: ${_st_plat}
+    highest_phase: 1
+EOF
+
+  # rc-1.0.0-rc.76: PHASE=1 bootstrap-only SPK without manifest (must be skipped & pruned from cache)
   mkdir -p "$_st/src/spk76/bin" "$_st_mock/rc-1.0.0-rc.76"
   printf '1\n' > "$_st/src/spk76/PHASE"
   make_mock_bin "$_st/src/spk76/bin/simple" "stage4"
@@ -855,6 +913,14 @@ run_selftest() {
   grep -Fq "simple, deployed, rc-1.0.0-rc.71," "$_st_dest/GH_RC_DEPLOY.sdn" || {
     echo "SELFTEST FAIL: expected rc-1.0.0-rc.71 fallback after PHASE=1 & seed rejection" >&2
     cat "$_st_dest/GH_RC_DEPLOY.sdn" >&2
+    exit 1
+  }
+  [ ! -e "$_st/cache/rc-1.0.0-rc.77/simple-bootstrap-1.0.0-rc.77-${_st_plat}.spk" ] || {
+    echo "SELFTEST FAIL: rc-1.0.0-rc.77 SPK should not be downloaded when manifest highest_phase=1" >&2
+    exit 1
+  }
+  [ ! -e "$_st/cache/rc-1.0.0-rc.76/simple-bootstrap-1.0.0-rc.76-${_st_plat}.spk" ] || {
+    echo "SELFTEST FAIL: rejected PHASE=1 rc-1.0.0-rc.76 SPK should be pruned from cache" >&2
     exit 1
   }
   grep -Fq "simple_test_runner, deployed, tools-1.0.0-rc.2," "$_st_dest/GH_RC_DEPLOY.sdn" || {

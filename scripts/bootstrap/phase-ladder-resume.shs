@@ -23,6 +23,27 @@ branch=${GITHUB_REF_NAME:?GITHUB_REF_NAME}
 mkdir -p "$in_dir"
 evidence="$in_dir/.resume-evidence"
 mkdir -p "$evidence" || exit 1
+# Efficient handoff tree copy: CoW clone on APFS / Btrfs / XFS, hardlinks on
+# same-FS ext4, falling back to cp -R (cleaning any partial dest before retry).
+# Avoids duplicating 500 MB-2 GB P1-P4 handoff trees on disk during resume
+# while leaving $tmp intact in case retain_download=1 archives it for evidence.
+copy_handoff_tree_efficient() {
+  _chte_src=$1
+  _chte_dst=$2
+  if cp -cR "$_chte_src" "$_chte_dst" 2>/dev/null; then
+    return 0
+  fi
+  rm -rf "$_chte_dst" 2>/dev/null || true
+  if cp --reflink=always -a "$_chte_src" "$_chte_dst" 2>/dev/null; then
+    return 0
+  fi
+  rm -rf "$_chte_dst" 2>/dev/null || true
+  if cp -al "$_chte_src" "$_chte_dst" 2>/dev/null; then
+    return 0
+  fi
+  rm -rf "$_chte_dst" 2>/dev/null || true
+  cp -R "$_chte_src" "$_chte_dst"
+}
 # Shape/discovery only. The ladder's existing compiler qualification owner
 # remains responsible for whether the selected candidate can build and run.
 handoff_shape() {
@@ -184,7 +205,7 @@ for platform in "$@"; do
           fi
           echo "phase-ladder-resume: retained existing local handoff $dest"
           continue
-        elif ! cp -R "$d" "$dest"; then
+        elif ! copy_handoff_tree_efficient "$d" "$dest"; then
           echo "phase-ladder-resume: handoff copy failed for $name" >&2
           platform_error=1
           continue

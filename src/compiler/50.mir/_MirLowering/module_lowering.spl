@@ -127,6 +127,38 @@ use compiler.mir.mir_types.{MirConstant, MirFieldDef, MirStatic, MirTypeDefKind}
 use compiler.mir.mir_static_storage.{mir_static_storage_finalize}
 use std.io_runtime.{env_get_opt}
 
+# Scalar-only state for per-chunk transient scope checkpointing inside
+# lower_module_emit_all_v1 (bug mir_lowering_hir_codec_generated_file_over_10gb_2026-12-24).
+# Zero heap references: never adds a root to transient_owner.spl or MirLowering.
+var _mir_fn_checkpoint_active_v1: bool = false
+var _mir_fn_checkpoint_reverse_token_v1: i64 = 0
+var _mir_fn_checkpoint_rti_epoch_v1: i64 = 0
+var _mir_fn_checkpoint_failed_v1: bool = false
+var _mir_fn_checkpoint_count_v1: i64 = 0
+
+# @allow(primitive_api) reason: internal MIR lowering checkpoint knob/counter exposed for unit specs
+@allow(primitive_api)
+pub fn mir_fn_scope_checkpoint_interval_v1(raw_env: text) -> i64:
+    """Functions lowered per transient-scope checkpoint in large modules.
+    Default 16: zero overhead on normal <=16-fn modules, ~21x peak transient
+    arena reduction on 340-fn generated modules such as hir_codec.spl.
+    Set SIMPLE_MIR_FN_SCOPE_CHECKPOINT_INTERVAL=0 (or off/false) to disable."""
+    val trimmed = raw_env.trim().to_lower()
+    if trimmed == "":
+        return 16
+    if trimmed == "0" or trimmed == "off" or trimmed == "false":
+        return 0
+    val parsed = trimmed.to_int() ?? 16
+    if parsed > 0: parsed else: 16
+
+# @allow(primitive_api) reason: internal MIR lowering checkpoint counter exposed for unit specs
+@allow(primitive_api)
+pub fn mir_fn_scope_checkpoint_count_v1() -> i64:
+    _mir_fn_checkpoint_count_v1
+
+pub fn mir_fn_scope_checkpoint_count_reset_v1():
+    _mir_fn_checkpoint_count_v1 = 0
+
 # The canonical runtime contract yields nil for both unset and explicitly empty
 # values. Every call below treats that state as disabled.
 @always_inline
@@ -3210,11 +3242,11 @@ impl MirLowering:
                 scoped_archive_globals, scoped_archive_thunks))
         scope_decisions = scope_decisions | 1
         # Stores into `rti` bump its epoch; read it once the scope is live.
-        val rti_epoch_at_begin = self.rti.mutation_epoch
+        var rti_epoch_at_begin = self.rti.mutation_epoch
         # A previous module that aborted after begin never promoted its
         # registry journal; those rows died with its scope.
         bootstrap_fn_registries_discard_delta_v1()
-        val reverse_token = reverse_reference_module_begin_v1()
+        var reverse_token = reverse_reference_module_begin_v1()
         if reverse_token < 0:
             val _ended = transient_array_scope_end_v1()
             if scope_trace: eprint(mir_scope_decision_trace_line_v1(scope_decisions, 1))
@@ -3226,9 +3258,19 @@ impl MirLowering:
         val retract_provider_types = self.retract_provider_type_relocations or
             (mir_lower_env_get("SIMPLE_MIR_RETRACT_PROVIDER_TYPES") ?? "") == "1"
         self.journal_provider_type_relocations = retract_provider_types
+        _mir_fn_checkpoint_active_v1 = true
+        _mir_fn_checkpoint_reverse_token_v1 = reverse_token
+        _mir_fn_checkpoint_rti_epoch_v1 = rti_epoch_at_begin
+        _mir_fn_checkpoint_failed_v1 = false
         val lowered: MirModule = self.lower_module(module, providers, is_entry_module, scoped_archive_symbols,
             scoped_archive_globals, scoped_archive_thunks)
+        _mir_fn_checkpoint_active_v1 = false
+        reverse_token = _mir_fn_checkpoint_reverse_token_v1
+        rti_epoch_at_begin = _mir_fn_checkpoint_rti_epoch_v1
         self.journal_provider_type_relocations = false
+        if _mir_fn_checkpoint_failed_v1:
+            _mir_fn_checkpoint_failed_v1 = false
+            return Err("transient MIR per-function checkpoint failed for {module.name}")
         mir_section_profile_mark("s1_lowered", module.name)
         # Function-local lookup tables and builder scratch buffers are dead
         # once the module finishes lowering. The completed MIR owns its
@@ -4790,6 +4832,102 @@ impl MirLowering:
     # draw inside lower_module corrupts (values+index: cycle-94 crash;
     # keys+index: cycle-97 silent mismatch). The module crosses by value
     # (proven transport); no large composite crosses back.
+    # Periodic transient-scope checkpoint during large-module function emission
+    # (bug mir_lowering_hir_codec_generated_file_over_10gb_2026-12-24).
+    # Promotes ONLY the newly-lowered chunk of MirFunctions + owner delta, ends
+    # the transient arena to immediately reclaim dead per-function intermediates,
+    # drains the promoted MirFunctions into a persistent list (avoiding O(N^2)
+    # re-walks on subsequent checkpoints), and reopens a fresh transient scope.
+    me checkpoint_fn_transient_scope_v1(emit_fn_values_persisted: bool,
+            persisted_fns: [MirFunction]) -> ([MirFunction], bool):
+        self.release_per_function_working_data_v1()
+        self.vm_stmt_match_keys = {}
+        self.vm_reported = {}
+        if not transient_array_scope_pause_v1():
+            val _aborted = mir_abort_reverse_reference_scope_v1(_mir_fn_checkpoint_reverse_token_v1)
+            _mir_fn_checkpoint_failed_v1 = true
+            return (persisted_fns, false)
+        # Paused: detach borrowed persistent HIR graphs so promote_transient_owner
+        # never re-walks closure HIR or previously-promoted emit_fn_values.
+        val borrowed_trait_providers: [HirModule] = self.trait_impl_provider_modules
+        self.trait_impl_provider_modules = []
+        val borrowed_method_modules: [HirModule] = self.provider_method_modules
+        self.provider_method_modules = []
+        val borrowed_emit_fns: [HirFunction] = if emit_fn_values_persisted: self.lower_emit_fn_values else: []
+        if emit_fn_values_persisted:
+            self.lower_emit_fn_values = []
+        val borrowed_rti: ReturnTypeInterfaceTable = self.rti
+        if self.rti.mutation_epoch == _mir_fn_checkpoint_rti_epoch_v1:
+            self.rti = self.rti_promote_spare_v1
+        val _share_opened = transient_heap_promote_share_begin_v1()
+        val owner_ok = self.promote_transient_owner()
+        self.rti = borrowed_rti
+        val _share_closed = transient_heap_promote_share_end_v1()
+        var ok = owner_ok
+        if ok: ok = bootstrap_mir_registries_promote()
+        if ok and self.extern_fn_symbols_alt >= 0: ok = site_alt_pools_promote_v1()
+        if ok: ok = bootstrap_fn_registries_promote()
+        if ok: ok = mir_lambda_lift_counters_promote_v1()
+        if ok: ok = mir_no_mangle_leaf_owners_promote_v1()
+        if ok: ok = reverse_reference_module_seal_v1(_mir_fn_checkpoint_reverse_token_v1)
+        if not ok:
+            self.trait_impl_provider_modules = borrowed_trait_providers
+            self.provider_method_modules = borrowed_method_modules
+            if emit_fn_values_persisted:
+                self.lower_emit_fn_values = borrowed_emit_fns
+            val _aborted = mir_abort_reverse_reference_scope_v1(_mir_fn_checkpoint_reverse_token_v1)
+            _mir_fn_checkpoint_failed_v1 = true
+            return (persisted_fns, false)
+        if not transient_array_scope_end_v1():
+            self.trait_impl_provider_modules = borrowed_trait_providers
+            self.provider_method_modules = borrowed_method_modules
+            if emit_fn_values_persisted:
+                self.lower_emit_fn_values = borrowed_emit_fns
+            val _aborted = reverse_reference_module_abort_v1(_mir_fn_checkpoint_reverse_token_v1)
+            _mir_fn_checkpoint_failed_v1 = true
+            return (persisted_fns, false)
+        self.trait_impl_provider_modules = borrowed_trait_providers
+        self.provider_method_modules = borrowed_method_modules
+        if emit_fn_values_persisted:
+            self.lower_emit_fn_values = borrowed_emit_fns
+        if not reverse_reference_module_publish_v1(_mir_fn_checkpoint_reverse_token_v1):
+            val _aborted = reverse_reference_module_abort_v1(_mir_fn_checkpoint_reverse_token_v1)
+            _mir_fn_checkpoint_failed_v1 = true
+            return (persisted_fns, false)
+        self.provider_session_needs_promotion = false
+        _mir_fn_checkpoint_rti_epoch_v1 = self.rti.mutation_epoch
+        # Outside any transient scope (persistent heap): allocate the persistent
+        # accumulator on the first checkpoint so it never lives in a doomed arena,
+        # and drain this chunk's promoted MirFunctions into it.
+        var next_persisted: [MirFunction] = if emit_fn_values_persisted: persisted_fns else: []
+        val chunk_fns: [MirFunction] = self.builder.module.functions.values()
+        var ci = 0
+        while ci < chunk_fns.len():
+            val cf_opt: MirFunction? = chunk_fns[ci]
+            if val cf = cf_opt:
+                next_persisted.push(cf)
+            ci = ci + 1
+        if not transient_array_scope_begin_v1():
+            _mir_fn_checkpoint_failed_v1 = true
+            return (next_persisted, false)
+        val next_tok = reverse_reference_module_begin_v1()
+        if next_tok < 0:
+            val _ended = transient_array_scope_end_v1()
+            _mir_fn_checkpoint_failed_v1 = true
+            return (next_persisted, false)
+        # Allocate the fresh empty chunk dict INSIDE the newly opened transient
+        # scope (root_class != 0) so promote_transient_owner walks and promotes
+        # the next chunk's MirFunctions instead of treating an immortal root as
+        # a no-op (runtime_native.c:4563).
+        var bldr_clear = self.builder
+        var bldr_clear_mod = bldr_clear.module
+        bldr_clear_mod.functions = {}
+        bldr_clear.module = bldr_clear_mod
+        self.builder = bldr_clear
+        _mir_fn_checkpoint_reverse_token_v1 = next_tok
+        _mir_fn_checkpoint_count_v1 = _mir_fn_checkpoint_count_v1 + 1
+        (next_persisted, true)
+
     me lower_module_emit_all_v1(module: HirModule, archive_function_symbols: [i64]?,
             bootstrap_trace: bool, trace_enabled: bool):
         # Cycle-98: values+index (the ORIGINAL main-loop shape, and the same
@@ -4818,6 +4956,12 @@ impl MirLowering:
             print "[mir-lower] function-keys"
         if (mir_lower_env_get("SIMPLE_ENUM_REG_TRACE") ?? "") == "1":
             eprint("[enum-reg] fn-keys: module={module.name} values_len={fn_values_count} dict_len={module.functions.len()}")
+        val cp_interval = mir_fn_scope_checkpoint_interval_v1(
+            mir_lower_env_get("SIMPLE_MIR_FN_SCOPE_CHECKPOINT_INTERVAL") ?? "")
+        val use_checkpoint = _mir_fn_checkpoint_active_v1 and cp_interval > 0 and fn_values_count > cp_interval
+        var persisted_fns: [MirFunction] = []
+        var emit_fns_persisted = false
+        var emitted_since_cp: i64 = 0
         var fni = 0
         while fni < fn_values_count:
             # workaround(p2_add): values() draws corrupt PER READ (smoke8: the
@@ -4828,8 +4972,37 @@ impl MirLowering:
             if val emit_fn = emit_element:
                 self.lower_module_emit_fn_v1(module, emit_fn,
                         archive_function_symbols, bootstrap_trace, trace_enabled, fni)
+                emitted_since_cp = emitted_since_cp + 1
             fni = fni + 1
+            if use_checkpoint and emitted_since_cp >= cp_interval and fni < fn_values_count:
+                val (next_persisted, cp_ok) = self.checkpoint_fn_transient_scope_v1(
+                    emit_fns_persisted, persisted_fns)
+                persisted_fns = next_persisted
+                if not cp_ok:
+                    return
+                emit_fns_persisted = true
+                emitted_since_cp = 0
         self.generic_spec_drain_v1()
+        if use_checkpoint and emit_fns_persisted:
+            val (all_persisted, final_ok) = self.checkpoint_fn_transient_scope_v1(
+                true, persisted_fns)
+            if not final_ok:
+                return
+            # Rebuilt inside the freshly opened final transient scope so
+            # downstream publish_native_trait_thunks and lower_module_transient_scoped
+            # promote the merged dict cleanly while skipping already-promoted MirFunctions.
+            var merged_fns: Dict<SymbolId, MirFunction> = {}
+            var mi = 0
+            while mi < all_persisted.len():
+                val mf_opt: MirFunction? = all_persisted[mi]
+                if val mf = mf_opt:
+                    merged_fns[mf.symbol] = mf
+                mi = mi + 1
+            var bldr_merge = self.builder
+            var bldr_merge_mod = bldr_merge.module
+            bldr_merge_mod.functions = merged_fns
+            bldr_merge.module = bldr_merge_mod
+            self.builder = bldr_merge
 
     # Cycle-103: per-function emission step for lower_module_emit_all_v1.
     # fn_ is the by-value param (callee-prologue copy, the proven
