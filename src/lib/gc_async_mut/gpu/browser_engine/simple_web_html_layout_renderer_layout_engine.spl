@@ -17,6 +17,7 @@ use std.gc_async_mut.gpu.browser_engine.layout_m14_types.{collapse_margins_signe
 # See doc/08_tracking/bug/live_lane_inline_text_measure_counts_utf8_bytes_2026-08-11.md
 use std.common.layout.text_metrics.{codepoint_cells, text_cell_width}
 use std.common.encoding.utf8.{text_codepoints}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation_values.{display_is_flex, display_is_grid, display_is_atomic_inline}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_style.{Style, renderer_default_style, text_indent_round_px, html_resolved_text}
 # Own name: bug imported_function_loses_to_seed_name_list_2026-12-25.
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{parse_int as css_int, grid_track_fr_micro, build_child_index, attr_present}
@@ -28,7 +29,7 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_f
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{grid_fr_track_floor, grid_fr_track_factor, button_device_extra_w, button_has_inline_follower, box_device_extra_w_at, inline_button_k1_snap_px, inline_control_k1_snap_px, auto_width_min_max_unclamped, GridTrackLayout, grid_track_layout, grid_px_track_exact_milli}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_text.{img_alt_text, img_alt_lines, input_auto_content_w, input_button_label_text, input_button_label_exact_milli, input_button_label_spaced_exact_milli, inline_subtree_edge_space_advance, inline_subtree_has_spacing, inline_line_exact_milli, inline_box_exact_milli_with_edges, spaced_run_exact_milli}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{input_button_label_width_milli_px, inline_control_device_delta_milli, css_flex_row_shrink_frozen, css_style_constraint_space, css_style_min_max_bounds}
-use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{absolute_percent_inset_style, percent_inset_part_px, relative_percent_inset_style, relative_offset_y}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{relative_offset_x, absolute_percent_inset_style, percent_inset_part_px, relative_percent_inset_style, relative_offset_y}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{lay_in_place, lay_begin_pass, lay_abort_pass, lay_finish_result, lay_bx_at, lay_by_at, lay_bw_at, lay_bh_at, lay_set_bx, lay_set_by, lay_set_bw, lay_set_bh, lay_set_xy, lay_set_wraps, lay_wrap_len_at, lay_wrap_starts_at, lay_wrap_ends_at, lay_iw_set, style_transform_bounds_milli, inflow_unfolded_box_record}
 fn _html_block_centering_applies(
     nodes: [HNode], styles: [Style], parent_i: i32, child_c: i32
@@ -80,7 +81,7 @@ fn _inline_has_following_content_on_line(nodes: [HNode], styles: [Style], child_
                 return true
             s = child_index.next_sibling[s]
             continue
-        if nodes[s].tag == "br" or (sst.display != "inline" and sst.display != "inline-block"):
+        if nodes[s].tag == "br" or (sst.display != "inline" and not display_is_atomic_inline(sst.display)):
             return false
         if not inline_subtree_is_empty(nodes, styles, child_index, s):
             return true
@@ -767,6 +768,170 @@ fn col_flex_base_h(nodes: [HNode], child_index: HtmlChildIndex, item: i32, st: S
 # Legacy widget chrome (a `widget-panel` page with no `<style>`) fills its panels
 # to the viewport bottom. A CSS page lays a `widget-panel` out by its CSS alone,
 # as Chrome 159 does.
+# Used border-box height of flex container `i` (`st`, top `y`) whose own height
+# or content makes it `h` high: max-height, then min-height (min wins, CSS 2.2
+# 10.7), `min-height:100vh` and the legacy fill rules.
+# reason: node index and px edges are layout-array scalars.
+# @allow(primitive_api)
+fn flex_clamped_outer_h(nodes: [HNode], styles: [Style], i: i32, st: Style, y: i32, viewport_h: i32, h: i32) -> i32:
+    var out = h
+    if st.max_height_px > 0:
+        val max_h = css_outer_height(nodes[i], st, st.max_height_px)
+        if max_h < out:
+            out = max_h
+    if st.min_height_px > 0:
+        val min_h = css_outer_height(nodes[i], st, st.min_height_px)
+        if min_h > out:
+            out = min_h
+    if st.min_height_vh and viewport_h > out:
+        out = viewport_h
+    if st.flex_fill or legacy_panel_fill(nodes, i):
+        # fill the ANCESTOR content box, not the raw viewport: a page like
+        # `#app { min-height: 100vh; padding: ...14px }` reserves a bottom
+        # inset Chromium honors when growing flex:1 children.
+        val fill_bottom = viewport_h - ancestor_bottom_inset(nodes, styles, i)
+        if fill_bottom - y > out:
+            out = fill_bottom - y
+    out
+
+# Cross offset of an item in `free` px of cross space. Auto margins take only
+# positive space (Flexbox 8.1); `center` / `end` go negative with it.
+# reason: px distances are layout-array scalars.
+# @allow(primitive_api)
+fn flex_cross_offset(item_st: Style, align: text, free: i32) -> i32:
+    if item_st.margin_t_auto or item_st.margin_b_auto:
+        if free <= 0 or not item_st.margin_t_auto:
+            return 0
+        return if item_st.margin_b_auto: free / 2 else: free
+    if align == "center":
+        return free / 2
+    if align == "flex-end" or align == "end":
+        return free
+    0
+
+# A stretched item whose own content depends on its height: a flex or grid
+# container, or a box with a percent-height child. Its content was laid out at
+# the natural height and has to be laid out again at the stretched one.
+# reason: node index is a layout-array scalar.
+# @allow(primitive_api)
+fn flex_item_content_uses_height(styles: [Style], child_index: HtmlChildIndex, c: i32) -> bool:
+    var k = child_index.first_child[c]
+    if k < 0:
+        return false
+    if display_is_flex(styles[c].display) or display_is_grid(styles[c].display):
+        return true
+    while k >= 0:  # cpu-lane-loop-ok: one item's own children, once per stretched item
+        if styles[k].height_px < 0:
+            return true
+        k = child_index.next_sibling[k]
+    false
+
+# Lays item `c` (`c_st`) out again where it is, `outer_h` px high.
+# reason: node index and px edges are layout-array scalars.
+# @allow(primitive_api)
+fn flex_item_relayout_h(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, c: i32, c_st: Style, outer_h: i32, origin: i32, iw: i32, cb_h: i32, viewport_w: i32, viewport_h: i32):
+    val rel = relative_percent_inset_style(c_st, iw, cb_h, false)
+    val x = lay_bx_at(c) - (if c_st.position_relative: relative_offset_x(rel) else: 0)
+    val y = lay_by_at(c) - (if c_st.position_relative: relative_offset_y(rel) else: 0)
+    val w = lay_bw_at(c)
+    val outer_box = nodes[c].has_widget_class or nodes[c].has_icon_image_class or c_st.border_box
+    var css_h = if outer_box: outer_h else: outer_h - c_st.pad_t - c_st.pad_b - c_st.border_t - c_st.border_b
+    if css_h < 1:
+        css_h = 1
+    var used = style_with_height(rel, css_h)
+    if c_st.width_px != 0:
+        val css_w = if outer_box: w else: w - c_st.pad_l - c_st.pad_r - c_st.border_l - c_st.border_r
+        used = style_with_width(used, if css_w < 1: 1 else: css_w)
+    val frac_w = box_frac_w_at(c)
+    if frac_w != BOX_FRAC_W_UNSET:
+        item_frac_w_hand_over(frac_w)
+    g_origin_frac_milli = origin
+    val _again = layout_with_style(nodes, styles, child_index, c, x, y, w, viewport_w, viewport_h, [], [], [], [], [], [], [], used)
+    lay_set_bw(c, w)
+
+# In a definite cross size the row loop placed each item by the one-line
+# estimate of `flex_item_outer_height`; an auto-height item that came out taller
+# or shorter, or an item taller than the row, moves to its own place.
+# reason: node indexes and px edges are layout-array scalars.
+# @allow(primitive_api)
+fn flex_row_align_definite_line(
+    nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, st: Style, items: [i32],
+    iw: i32, content_height_limit: i32, rel_cb_h: i32, legacy_widget_box: bool
+):
+    val border_y = st.border_t + st.border_b
+    val df_cross = if legacy_widget_box or st.border_box: st.height_px - st.pad_t - st.pad_b - border_y else: st.height_px
+    var df_i = 0
+    while df_i < items.len() as i32:  # cpu-lane-loop-ok: one pass over one flex line's items
+        val df_n = items[df_i]
+        val df_st = flex_item_percent_style(styles[df_n], iw, content_height_limit, rel_cb_h)
+        if not df_st.position_absolute and not simple_web_style_hot_is_display_none(computed_style_hot_from(df_st)):
+            val df_align = effective_item_align(st, df_st)
+            val df_margins = df_st.margin_t + df_st.margin_b
+            val df_est_h = flex_item_outer_height(nodes[df_n], df_st)
+            val df_h = lay_bh_at(df_n)
+            val df_est_free = df_cross - df_margins - df_est_h
+            val df_placed = if df_est_free > 0: flex_cross_offset(df_st, df_align, df_est_free) else: 0
+            val df_want = flex_cross_offset(df_st, df_align, df_cross - df_margins - df_h)
+            val df_auto = df_st.height_px == 0 and df_h != df_est_h
+            val df_over = df_st.height_px > 0 and df_h == df_est_h and df_cross - df_margins - df_h < 0
+            if (df_auto or df_over) and df_want != df_placed:
+                val df_moved = offset_layout_subtree(child_index, df_n, 0, df_want - df_placed, [], [])
+        df_i = df_i + 1
+
+# The free space of a column's used main size and how it is shared.
+class ColumnFlexShare:
+    free: i32
+    start_offset: i32
+    gap_extra: i32
+    auto_margin: i32
+
+# The column placed its items by `applied`: offsets from `height` alone and from
+# one-line estimates of the auto-height items. When the used height `used_h`
+# (min- / max-height included) or the real content height differs, shares the
+# real free space and moves the items there (`column-reverse` restacks them).
+# reason: node indexes and px edges are layout-array scalars.
+# @allow(primitive_api)
+fn flex_column_share(
+    nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, i: i32, st: Style, applied: ColumnFlexShare,
+    item_n: i32, auto_margin_n: i32, planned_run: i32, content_h: i32, used_h: i32, has_targets: bool
+) -> ColumnFlexShare:
+    val inset_y = st.pad_t + st.pad_b + st.border_t + st.border_b
+    val gaps = if item_n > 1: item_n - 1 else: 0
+    val real_run = content_h - inset_y - applied.start_offset - applied.gap_extra * gaps - applied.auto_margin * auto_margin_n
+    if item_n <= 0:
+        return applied
+    if st.height_px <= 0 and used_h == content_h:
+        return applied
+    if st.height_px > 0 and real_run == planned_run:
+        return applied
+    var free = used_h - inset_y - real_run
+    # Whole-px targets of flexed items can miss the exact sum by a px.
+    if has_targets and free >= -1 and free <= 1:
+        free = 0
+    val shared = row_flex_distribution(free, item_n, auto_margin_n, st.justify_content)
+    var start_offset = shared.start_offset
+    if free < 0 and (st.justify_content == "center" or st.justify_content == "unsafe-center"):
+        start_offset = free / 2
+    elif free < 0 and (st.justify_content == "flex-end" or st.justify_content == "end"):
+        start_offset = free
+    if st.flex_direction != "column-reverse":
+        val gap_step = shared.gap_extra - applied.gap_extra
+        val auto_step = shared.auto_margin - applied.auto_margin
+        var dy = start_offset - applied.start_offset
+        var c = child_index.first_child[i]
+        while c >= 0:  # cpu-lane-loop-ok: one pass over one column's items
+            val cst = styles[c]
+            if not cst.position_absolute and not simple_web_style_hot_is_display_none(computed_style_hot_from(cst)):
+                if cst.margin_t_auto:
+                    dy = dy + auto_step
+                if dy != 0:
+                    val moved = offset_layout_subtree(child_index, c, 0, dy, [], [])
+                if cst.margin_b_auto:
+                    dy = dy + auto_step
+                dy = dy + gap_step
+            c = child_index.next_sibling[c]
+    ColumnFlexShare(free: free, start_offset: start_offset, gap_extra: shared.gap_extra, auto_margin: shared.auto_margin)
+
 fn legacy_panel_fill(nodes: [HNode], i: i32) -> bool:
     nodes[i].has_widget_panel_class and nodes[0].legacy_widget_chrome
 
@@ -1332,7 +1497,7 @@ fn inline_subtree_horizontal_margins_w(
     while c >= 0:
         val cst = styles[c]
         if (
-            (cst.display == "inline" or cst.display == "inline-block") and
+            (cst.display == "inline" or display_is_atomic_inline(cst.display)) and
             nodes[c].tag != "#text" and cst.float_mode == 0 and
             not cst.position_absolute and not cst.position_fixed
         ):
@@ -1348,7 +1513,7 @@ fn _flex_item_has_block_child(styles: [Style], child_index: HtmlChildIndex, item
     while c >= 0:
         val cst = styles[c]
         if cst.display != "none" and not cst.position_absolute and not cst.position_fixed:
-            if cst.display != "inline" and cst.display != "inline-block":
+            if cst.display != "inline" and not display_is_atomic_inline(cst.display):
                 return true
         c = child_index.next_sibling[c]
     false
@@ -2182,7 +2347,7 @@ fn resolve_grid_columns(
     nodes: [HNode], styles: [Style], child_index: HtmlChildIndex,
     i: i32, st: Style, iw: i32, widths: [i32]
 ) -> GridColumnResolution:
-    if st.display != "grid":
+    if not display_is_grid(st.display):
         return _empty_grid_column_resolution(widths)
     val area_rects = grid_template_area_rects(st.grid_template_areas)
     val grid_extents = grid_item_line_extents(styles, child_index, i, area_rects)
@@ -2287,7 +2452,7 @@ pub fn web_styles_with_painted_percent_padding(nodes: [HNode], styles: [Style], 
                 p = nodes[p].parent as i32
             val pst = out[p]
             basis = bw[p] - pst.border_l - pst.border_r - pst.pad_l - pst.pad_r
-            if pst.display == "grid":
+            if display_is_grid(pst.display):
                 if not has_child_index:
                     child_index = build_child_index(nodes)
                     painted_widths = neg_one_i32_list(nodes.len() as i32)
@@ -4470,13 +4635,12 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
         # laid out (returns without recursing into children). An auto axis
         # is sized by `replaced_auto_box_w` / `replaced_auto_box_h`, shared
         # with the inline pen prediction below.
-        # `display:inline-flex` is laid out as a full-width flex row here
-        # (Chrome shrinks it to fit, where a ratio-only svg is 0 wide), so
-        # filling the "available" width would make the svg 900x900. An
-        # unsized svg there keeps the UA default box instead.
+        # An `inline-flex` box shrinks to fit, and a ratio-only svg adds no
+        # width of its own to that, so there is no "available" width for the
+        # svg to fill: it keeps the UA default box.
         val unsized_in_inline_flex = (
             node.tag == "svg" and st.width_px == 0 and st.height_px <= 0 and
-            node.parent >= 0 and styles[node.parent].display_inline_flex_authored and
+            node.parent >= 0 and styles[node.parent].display == "inline-flex" and
             css_int(attr_value(node.attrs_raw, "width")) <= 0 and
             css_int(attr_value(node.attrs_raw, "height")) <= 0
         )
@@ -5126,7 +5290,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
     # many columns. Without a column template the grid still has columns when
     # implicit ones are sized (`grid-auto-columns`) or made by the flow
     # (`grid-auto-flow: column`).
-    val grid_res = if st.display == "grid":
+    val grid_res = if display_is_grid(st.display):
         resolve_grid_columns(nodes, styles, child_index, i, st, iw, [])
     else:
         _empty_grid_column_resolution([])
@@ -5652,7 +5816,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
             box_device_extra_h_record(nodes.len() as i32, i, box_device_top_px(grid_end_frac * layout_device_scale()) - box_device_top_px(origin_frac * layout_device_scale()))
         return LayoutResult(bx: grid_placed.bx, by: grid_placed.by, bw: grid_placed.bw, bh: grid_placed.bh, wrap_starts: grid_placed.wrap_starts, wrap_ends: grid_placed.wrap_ends, intrinsic_widths: grid_placed.intrinsic_widths, height: grid_placed.height, end_frac_milli: grid_end_frac, end_frac_valid: true)
     if (
-        st.display == "flex" and
+        display_is_flex(st.display) and
         st.flex_direction != "column" and
         st.flex_direction != "column-reverse"
     ):
@@ -6188,6 +6352,19 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 flex_h_wrap = line_top[line_count - 1] + cursor_advance_px(line_frac[line_count - 1], wrap_tail) - y + st.pad_b + st.border_b
                 wrap_exact_frac = cursor_advance_frac(line_frac[line_count - 1], wrap_tail)
                 wrap_exact_end = true
+            # A min- / max-height that changes the auto height gives the lines a
+            # definite cross size to share (`align-content`, stretched lines):
+            # lay the container out again at it.
+            if st.height_px <= 0:
+                val wrap_clamped = flex_clamped_outer_h(nodes, styles, i, st, y, viewport_h, flex_h_wrap)
+                if wrap_clamped != flex_h_wrap:
+                    val wrap_css_h = if legacy_widget_box or st.border_box: wrap_clamped else: wrap_clamped - st.pad_t - st.pad_b - border_y
+                    if wrap_css_h > 0:
+                        val wrap_frac_w = box_frac_w_at(i)
+                        if wrap_frac_w != BOX_FRAC_W_UNSET:
+                            item_frac_w_hand_over(wrap_frac_w)
+                        g_origin_frac_milli = origin_frac
+                        return layout_with_style(nodes, styles, child_index, i, x, y, w, viewport_w, viewport_h, bx, by, bw, bh, wrap_starts, wrap_ends, intrinsic_widths, style_with_height(st, wrap_css_h))
             lay_set_bh(i, flex_h_wrap)
             val wrap_abs_moved = _adjust_positioned_container_abs_bottom_children(styles, child_index, i, st, content_height_limit, flex_h_wrap, [], [])
             val wrap_placed = relative_layout_result(child_index, i, st, [], [], [], [], [], [], [], flex_h_wrap)
@@ -6530,6 +6707,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
         var max_child_h = 0
         var flex_max_outer_milli = 0
         # Each item's exact outer height (milli px), by ordered index.
+        var flex_item_origins: [i32] = [0; ordered_flex_child_count]
         var flex_item_outer_millis: [i32] = [0; ordered_flex_child_count]
         var flex_child_count = 0
         var flex_weight_used = 0
@@ -6987,6 +7165,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 if item_outer_milli > flex_max_outer_milli:
                     flex_max_outer_milli = item_outer_milli
                 flex_item_outer_millis[fc_i] = item_outer_milli
+                flex_item_origins[fc_i] = item_origin
                 cx = cx + (if frac_snapped: remaining_w else: lay_bw_at(fc)) + (if cst.margin_r_auto: auto_main_margin_px else: cmr)
                 flex_child_count = flex_child_count + 1
                 frac_adj_milli = frac_adj_milli + item_frac_delta_milli + item_carry_only_milli
@@ -7002,23 +7181,44 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
         # each item in it the way the wrap path does per line (Flexbox 9.4
         # step 11): an auto-height `stretch` item takes the line cross size
         # (its content stays at the top), an `end` / `center` item moves down.
-        # ponytail: a min-height container does not widen the line.
+        # The line of a single-line container is clamped by the container's
+        # min- / max-height first (9.4 step 8), so items align in 60 px of a
+        # `min-height:60px` row, and centre around a `max-height:30px` one.
+        var line_h = max_child_h
+        var line_milli = flex_max_outer_milli
+        var line_clamped = false
+        if st.height_px <= 0:
+            val natural_h = cursor_advance_px(origin_frac, flex_max_outer_milli + (st.pad_t + st.pad_b + border_y) * 1000 + st.pad_t_milli + st.pad_b_milli)
+            val clamped_h = flex_clamped_outer_h(nodes, styles, i, st, y, viewport_h, natural_h)
+            if clamped_h != natural_h:
+                line_clamped = true
+                line_h = clamped_h - st.pad_t - st.pad_b - border_y
+                if line_h < 0:
+                    line_h = 0
+                line_milli = line_h * 1000 - (if legacy_widget_box or st.border_box: st.pad_t_milli + st.pad_b_milli else: 0)
         if st.height_px <= 0:
             var sl_i = 0
             while sl_i < ordered_flex_child_count:
                 val sl_n = ordered_flex_children[sl_i]
                 val sl_st = flex_item_percent_style(styles[sl_n], iw, content_height_limit, rel_cb_h)
-                if not sl_st.position_absolute and not simple_web_style_hot_is_display_none(computed_style_hot_from(sl_st)) and nodes[sl_n].tag != "#text" and not sl_st.margin_t_auto and not sl_st.margin_b_auto:
-                    val sl_free = max_child_h - (sl_st.margin_t + lay_bh_at(sl_n) + sl_st.margin_b)
+                if not sl_st.position_absolute and not simple_web_style_hot_is_display_none(computed_style_hot_from(sl_st)):
+                    val sl_free = line_h - (sl_st.margin_t + lay_bh_at(sl_n) + sl_st.margin_b)
                     val sl_align = effective_item_align(st, sl_st)
+                    val sl_auto_margin = sl_st.margin_t_auto or sl_st.margin_b_auto
+                    val sl_stretch = not sl_auto_margin and (sl_align == "stretch" or sl_align == "normal" or sl_align == "")
                     # The exact free space gates the move: at k = 1 a 10.5 px
                     # item beside an 11 px one is an 11 px box with no whole-px
                     # room, and still ends half a px down.
-                    if sl_free > 0 or flex_max_outer_milli > flex_item_outer_millis[sl_i]:
-                        if (sl_align == "stretch" or sl_align == "normal" or sl_align == "") and sl_st.height_px == 0 and sl_st.max_height_px <= 0 and not grid_item_is_replaced(nodes[sl_n]):
-                            if sl_free > 0:
-                                lay_set_bh(sl_n, lay_bh_at(sl_n) + sl_free)
-                        elif (sl_align == "flex-end" or sl_align == "end" or sl_align == "center") and sl_st.height_px > 0 and sl_st.margin_t >= 0 and sl_st.margin_b >= 0 and sl_st.margin_t_milli == 0 and sl_st.margin_b_milli == 0:
+                    if sl_free > 0 or line_milli > flex_item_outer_millis[sl_i] or (line_clamped and sl_free < 0):
+                        if sl_stretch and nodes[sl_n].tag != "#text":
+                            if sl_st.height_px == 0 and sl_free != 0 and not grid_item_is_replaced(nodes[sl_n]):
+                                val sl_was = lay_bh_at(sl_n)
+                                val sl_h = constrained_outer_height(nodes[sl_n], sl_st, sl_was + sl_free)
+                                if sl_h != sl_was:
+                                    if flex_item_content_uses_height(styles, child_index, sl_n):
+                                        flex_item_relayout_h(nodes, styles, child_index, sl_n, sl_st, sl_h, flex_item_origins[sl_i], iw, rel_cb_h, viewport_w, viewport_h)
+                                    lay_set_bh(sl_n, sl_h)
+                        elif not sl_auto_margin and sl_free >= 0 and (sl_align == "flex-end" or sl_align == "end" or sl_align == "center") and nodes[sl_n].tag != "#text" and sl_st.height_px > 0 and sl_st.margin_t >= 0 and sl_st.margin_b >= 0 and sl_st.margin_t_milli == 0 and sl_st.margin_b_milli == 0:
                             # A definite-height item sits on its exact offset in
                             # the line, as in a wrap line (Chrome 159: a 10 px
                             # item beside a 21 px one starts 5.5 down, painted
@@ -7026,7 +7226,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                             # The free space is the line's exact size minus the
                             # item's own laid-out outer size (border-box,
                             # min- / max-height and its fractions included).
-                            val sl_exact_milli = (flex_max_outer_milli - flex_item_outer_millis[sl_i]) as i64
+                            val sl_exact_milli = (line_milli - flex_item_outer_millis[sl_i]) as i64
                             val sl_off = lu_div_milli(sl_exact_milli, if sl_align == "center": 2 else: 1)
                             val sl_line_frac = cursor_advance_frac(origin_frac, st.pad_t_milli)
                             val sl_exact = offset_layout_subtree(child_index, sl_n, 0, cursor_advance_px(sl_line_frac, sl_off), [], [])
@@ -7036,9 +7236,13 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                                 lay_set_bh(sl_n, cursor_advance_px(cursor_advance_frac(sl_line_frac, sl_off), sl_own_milli))
                             if layout_device_scale() > 1:
                                 box_device_top_shift(child_index, sl_n, cursor_advance_frac(sl_line_frac, sl_off) - sl_line_frac)
-                        elif (sl_align == "flex-end" or sl_align == "end" or sl_align == "center") and sl_free > 0:
-                            val sl_moved = offset_layout_subtree(child_index, sl_n, 0, if sl_align == "center": sl_free / 2 else: sl_free, [], [])
+                        else:
+                            val sl_dy = flex_cross_offset(sl_st, sl_align, sl_free)
+                            if sl_dy != 0:
+                                val sl_moved = offset_layout_subtree(child_index, sl_n, 0, sl_dy, [], [])
                 sl_i = sl_i + 1
+        else:
+            flex_row_align_definite_line(nodes, styles, child_index, st, ordered_flex_children, iw, content_height_limit, rel_cb_h, legacy_widget_box)
         val flex_pad_frac = st.pad_t_milli + st.pad_b_milli
         val flex_content_milli = flex_max_outer_milli + (st.pad_t + st.pad_b + border_y) * 1000 + flex_pad_frac
         var flex_h = cursor_advance_px(origin_frac, flex_content_milli)
@@ -7048,23 +7252,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
         val explicit_flex_h = (if legacy_widget_box or st.border_box: st.height_px else: st.height_px + st.pad_t + st.pad_b + border_y) + cursor_advance_px(origin_frac, explicit_flex_frac)
         if st.height_px > 0:
             flex_h = explicit_flex_h
-        if st.min_height_px > 0:
-            val min_flex_h = css_outer_height(node, st, st.min_height_px)
-            if min_flex_h > flex_h:
-                flex_h = min_flex_h
-        if st.max_height_px > 0:
-            val max_flex_h = css_outer_height(node, st, st.max_height_px)
-            if max_flex_h < flex_h:
-                flex_h = max_flex_h
-        if st.min_height_vh and viewport_h > flex_h:
-            flex_h = viewport_h
-        if st.flex_fill or legacy_panel_fill(nodes, i):
-            # fill the ANCESTOR content box, not the raw viewport: a page like
-            # `#app { min-height: 100vh; padding: ...14px }` reserves a bottom
-            # inset Chromium honors when growing flex:1 children.
-            val fill_bottom = viewport_h - ancestor_bottom_inset(nodes, styles, i)
-            if fill_bottom - y > flex_h:
-                flex_h = fill_bottom - y
+        flex_h = flex_clamped_outer_h(nodes, styles, i, st, y, viewport_h, flex_h)
         lay_set_bh(i, flex_h)
         val flex_abs_moved = _adjust_positioned_container_abs_bottom_children(styles, child_index, i, st, content_height_limit, flex_h, [], [])
         val flex_placed = relative_layout_result(child_index, i, st, [], [], [], [], [], [], [], flex_h)
@@ -7072,7 +7260,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
         box_device_extra_h_record(nodes.len() as i32, i, box_device_top_px(flex_end_frac * layout_device_scale()) - box_device_top_px(origin_frac * layout_device_scale()))
         return LayoutResult(bx: flex_placed.bx, by: flex_placed.by, bw: flex_placed.bw, bh: flex_placed.bh, wrap_starts: flex_placed.wrap_starts, wrap_ends: flex_placed.wrap_ends, intrinsic_widths: flex_placed.intrinsic_widths, height: flex_placed.height, end_frac_milli: flex_end_frac, end_frac_valid: true)
     val col_reverse = st.flex_direction == "column-reverse"
-    if st.display == "flex" and (st.flex_direction == "column" or col_reverse):
+    if display_is_flex(st.display) and (st.flex_direction == "column" or col_reverse):
         var col_nonabs_count = 0
         var col_run_h = 0
         var col_auto_main_margin_count = 0
@@ -7126,7 +7314,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 col_justify_start_offset = col_positive_free_space / 2
             elif st.justify_content == "flex-end" or st.justify_content == "end":
                 col_justify_start_offset = col_positive_free_space
-        elif col_main_free_space < 0 and st.justify_content == "unsafe-center":
+        elif st.height_px > 0 and col_main_free_space < 0 and st.justify_content == "unsafe-center":
             col_justify_start_offset = col_main_free_space / 2
         # Fractional padding-top and row gaps advance a block-axis LayoutUnit
         # cursor (Chrome 159: `row-gap:0.5px` starts the second 10 px item at
@@ -7180,7 +7368,12 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                     child_w = 1
                 var child_x = ix + cml
                 val col_item_align = effective_item_align(st, resolved_cst)
+                # An auto margin in the cross axis takes the free space before
+                # any alignment, and the item is then not stretched (Flexbox 8.1,
+                # 9.4 step 11): an auto width shrinks to fit.
+                val col_auto_margin_x = resolved_cst.margin_l_auto or resolved_cst.margin_r_auto
                 val col_non_stretch = (
+                    col_auto_margin_x or
                     col_item_align != "stretch" and
                     col_item_align != "normal" and
                     col_item_align != ""
@@ -7208,7 +7401,14 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 # Exact left edge (milli-px past ix) with fractional margins.
                 var col_exact_x = cml * 1000 + col_ml_err
                 var col_aligned = false
-                if col_item_align == "center" and iw > col_child_margin_w:
+                if col_auto_margin_x:
+                    val col_free_x = if iw > col_child_margin_w: iw - col_child_margin_w else: 0
+                    val col_free_l = if not resolved_cst.margin_l_auto: 0 elif resolved_cst.margin_r_auto: col_free_x / 2 else: col_free_x
+                    child_x = ix + cml + col_free_l
+                    child_w = col_child_outer_w
+                    col_exact_x = col_exact_x + (if resolved_cst.margin_l_auto and resolved_cst.margin_r_auto: col_free_x * 500 else: col_free_l * 1000)
+                    col_aligned = true
+                elif col_item_align == "center" and iw > col_child_margin_w:
                     child_x = ix + cml + (iw - col_child_margin_w) / 2
                     child_w = col_child_outer_w
                     col_exact_x = col_exact_x + (iw * 1000 - col_child_margin_w * 1000 - col_ml_err - col_mr_err) / 2
@@ -7357,20 +7557,12 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
         val explicit_frac_h_col = explicit_flex_h_col + cursor_advance_px(origin_frac, col_h_frac)
         if st.height_px > 0:
             flex_h_col = explicit_frac_h_col
-        if st.min_height_px > 0:
-            val min_flex_h_col = css_outer_height(node, st, st.min_height_px)
-            if min_flex_h_col > flex_h_col:
-                flex_h_col = min_flex_h_col
-        if st.max_height_px > 0:
-            val max_flex_h_col = css_outer_height(node, st, st.max_height_px)
-            if max_flex_h_col < flex_h_col:
-                flex_h_col = max_flex_h_col
-        if st.min_height_vh and viewport_h > flex_h_col:
-            flex_h_col = viewport_h
-        if st.flex_fill or legacy_panel_fill(nodes, i):
-            val fill_bottom_col = viewport_h - ancestor_bottom_inset(nodes, styles, i)
-            if fill_bottom_col - y > flex_h_col:
-                flex_h_col = fill_bottom_col - y
+        flex_h_col = flex_clamped_outer_h(nodes, styles, i, st, y, viewport_h, flex_h_col)
+        val col_used = flex_column_share(
+            nodes, styles, child_index, i, st,
+            ColumnFlexShare(free: col_main_free_space, start_offset: col_justify_start_offset, gap_extra: col_justify_gap_extra, auto_margin: col_auto_main_margin_px),
+            col_nonabs_count, col_auto_main_margin_count, col_run_h, content_flex_h_col, flex_h_col, col_targets.len() > 0
+        )
         if col_reverse:
             # `column-reverse`: main-start is the bottom of the content box.
             # The column was laid out top-down; restack the in-flow items in
@@ -7380,17 +7572,17 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
             # pack at the bottom (66, 42, 14 with a 4px margin-top on the
             # middle one); flex-end and `start` (the physical top) pack at
             # the top; center/space-* keep their reversed order.
-            # ponytail: auto main-axis margins and `order` are not modelled
-            # here (residue record); they restack as flex-start.
+            # Auto main-axis margins take the free space instead.
+            # ponytail: `order` is not modelled here (residue record).
             val jc = st.justify_content
             var bottom_offset = 0
             var gap_extra_rev = 0
             if col_auto_main_margin_count == 0:
                 if jc == "flex-end" or jc == "start":
-                    bottom_offset = col_positive_free_space
+                    bottom_offset = if col_used.free > 0 or jc == "flex-end": col_used.free else: 0
                 elif jc != "flex-start" and jc != "normal" and jc != "end":
-                    bottom_offset = col_justify_start_offset
-                    gap_extra_rev = col_justify_gap_extra
+                    bottom_offset = col_used.start_offset
+                    gap_extra_rev = col_used.gap_extra
             var cursor = y + flex_h_col - st.pad_b - st.border_b - bottom_offset
             var cursor_frac = if st.height_px > 0 and flex_h_col == explicit_frac_h_col: cursor_advance_frac(origin_frac, col_h_frac) else: origin_frac
             var placed = 0
@@ -7405,7 +7597,9 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                             cursor = cursor - cursor_advance_px(0 - cursor_frac, st.row_gap_milli)
                             cursor_frac = 0 - cursor_advance_frac(0 - cursor_frac, st.row_gap_milli)
                     val rc_tm = if rc_k < col_targets_milli.len(): col_targets_milli[rc_k] else: -1
-                    var new_y = cursor - rst.margin_b - lay_bh_at(rc)
+                    val rev_margin_b = if rst.margin_b_auto: col_used.auto_margin else: rst.margin_b
+                    val rev_margin_t = if rst.margin_t_auto: col_used.auto_margin else: rst.margin_t
+                    var new_y = cursor - rev_margin_b - lay_bh_at(rc)
                     if rc_tm >= 0 and not rst.margin_b_auto and not rst.margin_t_auto and lay_bh_at(rc) <= (rc_tm + 999) / 1000:
                         val bottom_frac = cursor_frac
                         new_y = cursor - rst.margin_b + cursor_advance_px(cursor_frac, 0 - rc_tm)
@@ -7420,7 +7614,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                         cursor_frac = new_frac
                     val flow_y = lay_by_at(rc) - (if rst.position_relative: relative_offset_y(relative_percent_inset_style(rst, iw, rel_cb_h, false)) else: 0)
                     val moved = offset_layout_subtree(child_index, rc, 0, new_y - flow_y, [], [])
-                    cursor = new_y - rst.margin_t
+                    cursor = new_y - rev_margin_t
                     placed = placed + 1
                 rc_k = rc_k + 1
                 rc = child_index.next_sibling[rc]
@@ -7768,7 +7962,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                     line_iw = float_ctx_right_edge(cy, cy + line_probe_h, ix + iw) - ix
                 c = child_index.next_sibling[c]
                 continue
-            if cst.display == "inline" or cst.display == "inline-block":
+            if cst.display == "inline" or display_is_atomic_inline(cst.display):
                 # CSS 2.2 8.3.1: vertical margins collapse only between BLOCK
                 # boxes. The inline content that follows a block sibling is
                 # wrapped in an ANONYMOUS block box, which has no margins of
@@ -7920,7 +8114,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                     child_count = child_count + 1
                     c = child_index.next_sibling[c]
                     continue
-                val inline_block = cst.display == "inline-block"
+                val inline_block = display_is_atomic_inline(cst.display)
                 # A form control is an atomic inline (Chrome computes
                 # `inline-block` for it) even where this engine still carries
                 # `display:inline`, so its horizontal margins take part in the
@@ -7969,7 +8163,9 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                                 ib_fit = exact_fit
                     if ib_fit > iw - inline_margin_l - inline_margin_r:
                         ib_fit = iw - inline_margin_l - inline_margin_r
-                    if ib_fit > inline_w:
+                    # The inline walk adds a flex / grid container's inline
+                    # children up as if they shared one line.
+                    if ib_fit > inline_w or display_is_flex(cst.display) or display_is_grid(cst.display):
                         inline_w = ib_fit
                 var plain_span_frac = BOX_FRAC_W_UNSET
                 var plain_span_exact_w = -1
@@ -9471,7 +9667,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
     val authored_exact = if st.height_px > 0 and h == explicit_h and not (st.max_height_px > 0 and st.max_height_px <= st.height_px): style_height_frac_milli(st, layout_root_font_px(nodes, styles)) + (if legacy_widget_box or st.border_box: 0 else: st.pad_t_milli + st.pad_b_milli) else: 0
     h = h + authored_exact / 1000
     val authored_frac = authored_exact % 1000
-    val hangs_from_baseline = st.display == "inline-block" and child_index.child_count[i] == 0 and node.parent >= 0 and h < inline_line_strut_baseline_offset(styles[node.parent as i32])
+    val hangs_from_baseline = display_is_atomic_inline(st.display) and child_index.child_count[i] == 0 and node.parent >= 0 and h < inline_line_strut_baseline_offset(styles[node.parent as i32])
     val authored_px = if layout_device_scale() > 1: 0 elif hangs_from_baseline: (if authored_frac > 500: 1 else: 0) else: cursor_advance_px(origin_frac, authored_frac)
     h = h + authored_px
     lay_set_bh(i, h)

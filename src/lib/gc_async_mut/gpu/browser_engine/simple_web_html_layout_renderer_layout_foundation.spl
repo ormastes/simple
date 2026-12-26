@@ -24,6 +24,7 @@ use std.nogc_sync_mut.text_layout.font_renderer.{browser_normal_line_height_px, 
 use std.nogc_sync_mut.text_layout.font_renderer.{resolve_font_metrics_with_language, resolve_font_metrics_with_language_milli}
 use std.nogc_sync_mut.text_layout.font_provider.{browser_font_family_for_style}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{svg_view_box_milli, font_milli_of, svg_number_milli, spaced_extra_milli}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation_values.{display_is_flex, display_is_grid, display_is_atomic_inline}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_style.{Style, renderer_default_style}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_decl_apply.{css_layout_unit_device_scale_set}
 export use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_decl_apply.{style_transform_bounds_milli}
@@ -603,7 +604,7 @@ fn inline_sits_on_bottom_edge(node: HNode, st: Style) -> bool:
 fn bottom_edge_baseline(child_index: HtmlChildIndex, node_index: i32, st: Style, replaced_media: bool) -> bool:
     if replaced_media and st.display == "inline":
         return true
-    st.display == "inline-block" and child_index.child_count[node_index] == 0
+    display_is_atomic_inline(st.display) and child_index.child_count[node_index] == 0
 
 fn inline_line_baseline_ascent(child_index: HtmlChildIndex, node_index: i32, st: Style, margin_t: i32, margin_b: i32, bh: [i32], replaced: bool) -> i32:
     if bottom_edge_baseline(child_index, node_index, st, replaced):
@@ -1670,6 +1671,46 @@ fn form_control_baseline_from_top(node: HNode, st: Style, h: i32) -> i32:
         lead = 0
     st.border_t + st.pad_t + lead + inline_line_strut_baseline_offset(st)
 
+# Baseline of laid-out box `n` from its border-box top, taken from its content,
+# or -1 when it holds no line box. `last`: an inline-block sits on its LAST line
+# box (CSS 2.2 10.8.1), a flex or grid container on its first item's FIRST one,
+# synthesized from that item's border bottom when it has none (Flexbox 8.5,
+# Grid 10.6).
+# reason: a node index in, a whole-px offset out, the units layout shares.
+# @allow(primitive_api)
+fn box_content_baseline(child_index: HtmlChildIndex, html_nodes: [HNode], styles: [Style], n: i32, last: bool) -> i32:
+    val st = styles[n]
+    val h = g_lay_bh[n]
+    if html_nodes[n].tag == "#text":
+        if html_nodes[n].text_trimmed.len() == 0:
+            return -1
+        val line = style_line_h(st)
+        val above_last = if last and h > line: h - line else: 0
+        return above_last + inline_line_strut_baseline_offset(st)
+    if html_nodes[n].tag == "button" or grid_item_is_replaced(html_nodes[n]):
+        val control = inline_widget_baseline_from_top(child_index, html_nodes, styles, n, [])
+        if control >= 0:
+            return control
+        return if st.display == "block": -1 else: h + st.margin_b
+    val container = display_is_flex(st.display) or display_is_grid(st.display)
+    var found = -1
+    var c = child_index.first_child[n]
+    while c >= 0:  # cpu-lane-loop-ok: one box's children, once per atomic inline on a closing line
+        val cst = styles[c]
+        val blank = html_nodes[c].tag == "#text" and html_nodes[c].text_trimmed.len() == 0
+        if not blank and cst.display != "none" and cst.display != "marker" and not cst.position_absolute and not cst.position_fixed and cst.float_mode == 0:
+            var own = box_content_baseline(child_index, html_nodes, styles, c, last or cst.display == "inline-block")
+            if own < 0 and container:
+                own = g_lay_bh[c]
+            elif own < 0 and display_is_atomic_inline(cst.display):
+                own = g_lay_bh[c] + cst.margin_b
+            if own >= 0:
+                found = g_lay_by[c] - g_lay_by[n] + own
+                if not last:
+                    return found
+        c = child_index.next_sibling[c]
+    found
+
 fn inline_widget_baseline_from_top(child_index: HtmlChildIndex, html_nodes: [HNode], styles: [Style], node_index: i32, bh: [i32]) -> i32:
     """Baseline of an inline widget measured from its border-box top, or -1.
 
@@ -1682,7 +1723,17 @@ fn inline_widget_baseline_from_top(child_index: HtmlChildIndex, html_nodes: [HNo
     val st = styles[node_index]
     val h = _lay_bh_or(bh, node_index)
     if node.tag != "button":
-        return form_control_baseline_from_top(node, st, h)
+        val control_baseline = form_control_baseline_from_top(node, st, h)
+        if control_baseline >= 0 or not g_lay_in_place or not display_is_atomic_inline(st.display) or grid_item_is_replaced(node) or child_index.first_child[node_index] < 0:
+            return control_baseline
+        val content_baseline = if st.display == "inline-block" and st.overflow_hidden: -1 else: box_content_baseline(child_index, html_nodes, styles, node_index, st.display == "inline-block")
+        # One line and nothing around it: the caller's strut arithmetic keeps
+        # the fraction of a number line-height.
+        if h == style_line_h(st) and content_baseline == inline_line_strut_baseline_offset(st):
+            return -1
+        # No line box inside (or a clipped inline-block): the bottom margin
+        # edge (CSS 2.2 10.8.1).
+        return if content_baseline >= 0: content_baseline else: h + st.margin_b
     if st.display != "inline-block" and st.display != "inline" and st.display != "inline-flex" and st.display != "inline-grid":
         return -1
     if child_index.first_child[node_index] < 0:
@@ -1855,7 +1906,6 @@ fn style_with_height(st: Style, height_px: i32) -> Style:
     out.white_space_spaces_kept = st.white_space_spaces_kept
     out.align_items_authored = st.align_items_authored
     out.scrollbar_width_none = st.scrollbar_width_none
-    out.display_inline_flex_authored = st.display_inline_flex_authored
     out.contain_size = st.contain_size
     out.contain_layout = st.contain_layout
     out.contain_paint = st.contain_paint
@@ -1919,7 +1969,6 @@ fn style_with_width(st: Style, width_px: i32) -> Style:
     out.white_space_spaces_kept = st.white_space_spaces_kept
     out.align_items_authored = st.align_items_authored
     out.scrollbar_width_none = st.scrollbar_width_none
-    out.display_inline_flex_authored = st.display_inline_flex_authored
     out.contain_size = st.contain_size
     out.contain_layout = st.contain_layout
     out.contain_paint = st.contain_paint
@@ -2556,7 +2605,7 @@ pub fn inline_item_width_err_milli_with_lead(nodes: [HNode], styles: [Style], ch
         # it: `ib z ib` (0 px `z`) puts the last box at 109, not 108.
         val bw_c = _lay_bw_or(bw, c)
         if (
-            st.display == "inline-block" and not grid_item_is_replaced(nodes[c]) and
+            display_is_atomic_inline(st.display) and not grid_item_is_replaced(nodes[c]) and
             (st.width_px > 0 or st.width_zero) and st.width_milli == 0 and bw_c == st.width_px and
             st.pad_l == 0 and st.pad_r == 0 and st.border_l == 0 and st.border_r == 0
         ):
@@ -4080,7 +4129,7 @@ fn table_child_exact_whole_outer_w(nodes: [HNode], styles: [Style], child_index:
         return -1
     if cst.width_milli != 0 or cst.min_width_milli != 0 or cst.max_width_milli != 0 or cst.pad_l_milli != 0 or cst.pad_r_milli != 0 or cst.margin_l_milli != 0 or cst.margin_r_milli != 0:
         return -1
-    val atomic_box = cst.display == "inline-block" or nodes[c].tag == "input" or nodes[c].tag == "select" or nodes[c].tag == "textarea"
+    val atomic_box = display_is_atomic_inline(cst.display) or nodes[c].tag == "input" or nodes[c].tag == "select" or nodes[c].tag == "textarea"
     if atomic_box and (cst.margin_l_pct or cst.margin_r_pct):
         return -1
     val margins = if atomic_box:
@@ -4126,7 +4175,7 @@ fn table_cell_child_exact_whole_px(nodes: [HNode], styles: [Style], child_index:
                     return false
             elif cst.display == "inline" and not grid_item_is_replaced(nodes[c]):
                 return false
-            elif cst.display == "inline-block" or grid_item_is_replaced(nodes[c]) or nodes[c].tag == "input" or nodes[c].tag == "select" or nodes[c].tag == "textarea":
+            elif display_is_atomic_inline(cst.display) or grid_item_is_replaced(nodes[c]) or nodes[c].tag == "input" or nodes[c].tag == "select" or nodes[c].tag == "textarea":
                 inline_count = inline_count + 1
                 if inline_count > 1:
                     return false
@@ -4197,14 +4246,15 @@ fn table_cell_text_frac_milli(nodes: [HNode], styles: [Style], child_index: Html
 
 fn constrained_outer_height(node: HNode, st: Style, candidate_height: i32) -> i32:
     var out = candidate_height
-    if st.min_height_px > 0:
-        val min_outer = css_outer_height(node, st, st.min_height_px)
-        if out < min_outer:
-            out = min_outer
+    # max-height first, then min-height, so min wins a conflict (CSS 2.2 10.7).
     if st.max_height_px > 0:
         val max_outer = css_outer_height(node, st, st.max_height_px)
         if out > max_outer:
             out = max_outer
+    if st.min_height_px > 0:
+        val min_outer = css_outer_height(node, st, st.min_height_px)
+        if out < min_outer:
+            out = min_outer
     if out < 1:
         out = 1
     out
