@@ -1,10 +1,10 @@
 # Filesystem publication boundary tests; compiler-generated entry parity is the
 # separate object_reuse_driver_spec native scenario. These are not codegen proof.
 use std.spec.{describe, it, expect}
-use std.io_runtime.{file_write_exact, file_exists}
+use std.io_runtime.{cwd, file_write_exact, file_exists}
 use std.nogc_sync_mut.io.file_ops.{secure_temp_dir_raw}
 use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove}
-use std.nogc_sync_mut.path.{dirname}
+use std.nogc_sync_mut.path.{basename, dirname}
 use std.common.crypto.sha256.{sha256_text}
 use compiler.driver.driver_types.{CompileContext, FrozenNativeModuleCapsuleV1}
 use compiler.driver.driver_aot_native_output.{driver_native_capsule_result_bytes_v1,
@@ -92,24 +92,105 @@ describe "entry object publication retains admission identity":
         expect(file_exists(root + "/empty.o")).to_equal(false)
         expect(dir_remove(root, true)).to_equal(true)
 
-    it "publishes to relative output paths and rejects parent traversal":
+    it "rejects trailing slashes, invalid leaves, traversal, and drive-relative paths":
+        val root = secure_temp_dir_raw(TMP_ROOT, "simple-entry-invalid-paths")
+        expect(root == "").to_equal(false)
+        val capsule = entry_publication_fixture(root)
+        entry_publication_write(capsule, "invalid-path-bytes")
+        val (digest, size) = driver_native_capsule_result_bytes_v1(capsule).unwrap()
+        expect(dir_create_all("build/test")).to_equal(true)
+        val rel_created = secure_temp_dir_raw("build/test", "eo-invalid-731")
+        expect(rel_created == "").to_equal(false)
+        val rel_dir = "build/test/" + basename(rel_created.replace("\\", "/"))
+        expect(dir_create_all(rel_dir + "/sub")).to_equal(true)
+
+        val trailing_slash = driver_native_entry_object_copy_v1(
+            capsule.object_path, rel_dir + "/sub/", digest, size, capsule.capsule_identity)
+        val leaf_dotdot = driver_native_entry_object_copy_v1(
+            capsule.object_path, "..", digest, size, capsule.capsule_identity)
+        val leaf_dot = driver_native_entry_object_copy_v1(
+            capsule.object_path, ".", digest, size, capsule.capsule_identity)
+        val rel_leaf_dotdot = driver_native_entry_object_copy_v1(
+            capsule.object_path, rel_dir + "/..", digest, size, capsule.capsule_identity)
+        val rel_leaf_dot = driver_native_entry_object_copy_v1(
+            capsule.object_path, rel_dir + "/.", digest, size, capsule.capsule_identity)
+        val src_dotdot = driver_native_entry_object_copy_v1(
+            "..", rel_dir + "/entry.o", digest, size, capsule.capsule_identity)
+        val src_dot = driver_native_entry_object_copy_v1(
+            ".", rel_dir + "/entry.o", digest, size, capsule.capsule_identity)
+        val src_rel_dotdot = driver_native_entry_object_copy_v1(
+            rel_dir + "/..", rel_dir + "/entry.o", digest, size, capsule.capsule_identity)
+        val src_rel_dot = driver_native_entry_object_copy_v1(
+            rel_dir + "/.", rel_dir + "/entry.o", digest, size, capsule.capsule_identity)
+        val drive_rel_file = driver_native_entry_object_copy_v1(
+            capsule.object_path, "C:entry.o", digest, size, capsule.capsule_identity)
+        val drive_rel_bare = driver_native_entry_object_copy_v1(
+            capsule.object_path, "C:", digest, size, capsule.capsule_identity)
+        val drive_rel_sub = driver_native_entry_object_copy_v1(
+            capsule.object_path, "C:sub/entry.o", digest, size, capsule.capsule_identity)
+        val traversal = driver_native_entry_object_copy_v1(
+            capsule.object_path, rel_dir + "/../escape.o", digest, size, capsule.capsule_identity)
+        val dotdot_src = driver_native_entry_object_copy_v1(
+            "../missing_src.o", rel_dir + "/entry2.o", digest, size, capsule.capsule_identity)
+        val escape_exists = file_exists(rel_dir + "/../escape.o")
+        val entry_exists = file_exists(rel_dir + "/entry.o")
+        val _clean_rel = dir_remove(rel_dir, true)
+        val _clean_root = dir_remove(root, true)
+
+        expect(trailing_slash.unwrap_err()).to_equal("entry-object-destination-root-unavailable")
+        expect(leaf_dotdot.unwrap_err()).to_equal("entry-object-destination-root-unavailable")
+        expect(leaf_dot.unwrap_err()).to_equal("entry-object-destination-root-unavailable")
+        expect(rel_leaf_dotdot.unwrap_err()).to_equal("entry-object-destination-root-unavailable")
+        expect(rel_leaf_dot.unwrap_err()).to_equal("entry-object-destination-root-unavailable")
+        expect(src_dotdot.unwrap_err()).to_equal("entry-object-source-root-unavailable")
+        expect(src_dot.unwrap_err()).to_equal("entry-object-source-root-unavailable")
+        expect(src_rel_dotdot.unwrap_err()).to_equal("entry-object-source-root-unavailable")
+        expect(src_rel_dot.unwrap_err()).to_equal("entry-object-source-root-unavailable")
+        expect(drive_rel_file.unwrap_err()).to_equal("entry-object-destination-root-unavailable")
+        expect(drive_rel_bare.unwrap_err()).to_equal("entry-object-destination-root-unavailable")
+        expect(drive_rel_sub.unwrap_err()).to_equal("entry-object-destination-root-unavailable")
+        expect(traversal.unwrap_err()).to_equal("entry-object-destination-root-unavailable")
+        expect(dotdot_src.unwrap_err()).to_equal("entry-object-source-root-unavailable")
+        expect(escape_exists).to_equal(false)
+        expect(entry_exists).to_equal(false)
+
+    it "publishes to relative output paths and handles relative same-file idempotence":
         val root = secure_temp_dir_raw(TMP_ROOT, "simple-entry-relative")
         expect(root == "").to_equal(false)
         val capsule = entry_publication_fixture(root)
         entry_publication_write(capsule, "relative-object-bytes")
         val (digest, size) = driver_native_capsule_result_bytes_v1(capsule).unwrap()
-        val rel_dir = "build/test/eo_relative_731"
-        val _clean_before = dir_remove(rel_dir, true)
-        expect(dir_create_all(rel_dir)).to_equal(true)
+        expect(dir_create_all("build/test")).to_equal(true)
+        val rel_created = secure_temp_dir_raw("build/test", "eo-relative-731")
+        expect(rel_created == "").to_equal(false)
+        val rel_dir = "build/test/" + basename(rel_created.replace("\\", "/"))
+        val rel_capsule = entry_publication_fixture(rel_dir)
+        entry_publication_write(rel_capsule, "relative-source-bytes")
+        val (rel_digest, rel_size) = driver_native_capsule_result_bytes_v1(rel_capsule).unwrap()
+        var base = cwd().replace("\\", "/")
+        while base.len() > 1 and base.ends_with("/"):
+            if base.len() == 3 and base.substring(1, 3) == ":/":
+                break
+            base = base.substring(0, base.len() - 1)
+        val abs_sep = if base.ends_with("/"): "" else: "/"
+        val abs_rel_obj = base + abs_sep + rel_capsule.object_path.replace("\\", "/")
+
         val copied = driver_native_entry_object_copy_v1(
             capsule.object_path, rel_dir + "/entry.o", digest, size, capsule.capsule_identity)
-        val traversal = driver_native_entry_object_copy_v1(
-            capsule.object_path, rel_dir + "/../escape.o", digest, size, capsule.capsule_identity)
-        val dotdot_src = driver_native_entry_object_copy_v1(
-            "../missing_src.o", rel_dir + "/entry2.o", digest, size, capsule.capsule_identity)
+        val from_rel_src = driver_native_entry_object_copy_v1(
+            rel_capsule.object_path, rel_dir + "/from_rel.o", rel_digest, rel_size, rel_capsule.capsule_identity)
+        val same_file_rel_abs = driver_native_entry_object_copy_v1(
+            rel_capsule.object_path, abs_rel_obj, rel_digest, rel_size, rel_capsule.capsule_identity)
+        val entry_exists = file_exists(rel_dir + "/entry.o")
+        val from_rel_exists = file_exists(rel_dir + "/from_rel.o")
         val _clean_rel = dir_remove(rel_dir, true)
         val _clean_root = dir_remove(root, true)
+
         expect(copied.is_ok()).to_equal(true)
         expect(copied.unwrap()).to_equal(digest)
-        expect(traversal.unwrap_err()).to_equal("entry-object-destination-root-unavailable")
-        expect(dotdot_src.unwrap_err()).to_equal("entry-object-source-root-unavailable")
+        expect(entry_exists).to_equal(true)
+        expect(from_rel_src.is_ok()).to_equal(true)
+        expect(from_rel_src.unwrap()).to_equal(rel_digest)
+        expect(from_rel_exists).to_equal(true)
+        expect(same_file_rel_abs.is_ok()).to_equal(true)
+        expect(same_file_rel_abs.unwrap()).to_equal(rel_digest)
