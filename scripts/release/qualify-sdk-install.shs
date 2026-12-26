@@ -809,13 +809,21 @@ EOF
         _g4_ok=0
       fi
 
-      # 4a2. Native build of a project that uses the packaged stdlib
+      # 4a2. Native build of a project that uses the packaged stdlib (positional and --entry-closure)
       if in_g4 "$_simple_cmd" native-build "$_tmp_work/work/g4/src/usestd.spl" --source src -o "$_tmp_work/work/g4/usestd_bin${_exe}" 2>&1 && \
          "$_tmp_work/work/g4/usestd_bin${_exe}" 2>&1 | grep -Fq 'std-4'; then
         echo "native build with packaged stdlib: PASS"
         _g4_count=$((_g4_count + 1))
       else
         echo "FAIL: native build with the packaged stdlib failed"
+        _g4_ok=0
+      fi
+      if in_g4 "$_simple_cmd" native-build --entry-closure --entry "$_tmp_work/work/g4/src/usestd.spl" --source src -o "$_tmp_work/work/g4/usestd_ec_bin${_exe}" 2>&1 && \
+         "$_tmp_work/work/g4/usestd_ec_bin${_exe}" 2>&1 | grep -Fq 'std-4'; then
+        echo "native build with packaged stdlib (--entry-closure): PASS"
+        _g4_count=$((_g4_count + 1))
+      else
+        echo "FAIL: native build with the packaged stdlib (--entry-closure) failed"
         _g4_ok=0
       fi
 
@@ -875,7 +883,7 @@ EOF
     _g4_route="self-hosted-native-and-interp"
     [ "$_without_smf_run" -eq 0 ] || _g4_route="self-hosted-native-and-interp-without-smf-run"
     _g4_res="fail"
-    [ "$_g4_ok" -eq 1 ] && [ "$_g4_count" -ge 5 ] && _g4_res="pass"
+    [ "$_g4_ok" -eq 1 ] && [ "$_g4_count" -ge 6 ] && _g4_res="pass"
     append_receipt "$_receipts_tmp" "$_archive_sha" "$_platform" "$_abi" "native_interp_loader" \
       "$_env_name" "$_source_revision" "$_producer_digest" "$_g4_route" "$_g4_count" "$_g4_res" \
       "${_evidence_base}/native_interp_loader.log"
@@ -1098,12 +1106,18 @@ case "$cmd" in
     shift
     src=${1:-}
     out=""
+    has_ec=0
     while [ "$#" -gt 0 ]; do
       case "$1" in
+        --entry-closure) has_ec=1; shift ;;
         -o) out=${2:?}; shift 2 ;;
         *) shift ;;
       esac
     done
+    if [ "$MOCK_MODE" = "ec_stdlib_fail" ] && [ "$has_ec" -eq 1 ]; then
+      echo "error: mock --entry-closure packaged stdlib failure" >&2
+      exit 1
+    fi
     [ -n "$out" ] || exit 2
     case "$out" in
       *.smf) printf 'SMF1:hello-sdk\n' > "$out" ;;
@@ -1465,7 +1479,26 @@ run_selftest() {
     echo "SELFTEST FAIL: seed warning archive was accepted" >&2; exit 1
   fi
 
-  echo "PASS — qualify-sdk-install selftest (6/6 clean-install gates passed; corrupt SHA-256, missing cap_scv_local, seed warning rejected)"
+  # 4b. Negative: Gate 4a2 rejects --entry-closure packaged stdlib failure
+  build_mock_sdk_archive "$_st_tmp/ec_fail" "1.0.0-rc.77" "linux-x86_64" "$_sha" "ec_stdlib_fail"
+  _spk_ec_fail="$_st_tmp/ec_fail/pkg_out/simple-sdk-1.0.0-rc.77-linux-x86_64.spk"
+  if sh "$0" \
+    --archive "$_spk_ec_fail" \
+    --sha256-file "${_spk_ec_fail}.sha256" \
+    --platform "linux-x86_64" \
+    --abi "gnu" \
+    --source-revision "$_sha" \
+    --producer-digest "$_prod" \
+    --require-standalone-spm \
+    --out-dir "$_st_tmp/out_ec_fail" >/dev/null 2>&1; then
+    echo "SELFTEST FAIL: Gate 4a2 accepted --entry-closure packaged stdlib failure" >&2; exit 1
+  fi
+  grep -Fq 'FAIL: native build with the packaged stdlib (--entry-closure) failed' \
+    "$_st_tmp/out_ec_fail/logs/native_interp_loader.log" || {
+    echo "SELFTEST FAIL: Gate 4a2 --entry-closure failure log missing" >&2; exit 1
+  }
+
+  echo "PASS — qualify-sdk-install selftest (6/6 clean-install gates passed; corrupt SHA-256, missing cap_scv_local, seed warning, Gate 4a2 --entry-closure failure rejected)"
 }
 
 ARCHIVE=""

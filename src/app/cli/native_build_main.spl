@@ -62,6 +62,7 @@ use app.cli.native_build_output_plan.{native_build_mir_output_requires_full_set_
     native_build_parse_sharding_arg_v1,
     native_build_parse_sharding_debug_admitted_v1}
 use app.cli.native_build_parse_closure_owner.{native_build_publish_parse_closure_v1,
+    native_build_last_publish_closure_error_v1,
     native_build_parse_closure_reuse_decision_v1, native_build_parse_closure_retire_request_v1,
     native_build_private_closure_parent_v1, native_build_private_closure_finish_v1,
     native_build_closure_transport_save_v1, native_build_closure_transport_restore_v1,
@@ -3170,7 +3171,10 @@ pub fn native_build_focused_capsule_shards_v1(base: [text], args: [text], allow_
 
 fn _native_build_focused_capsule_shards_run_v1(base: [text], args: [text], allow_mir: bool, simple_bin: text) -> text:
     if not native_build_closure_ensure_published_for_shards_v1(args):
-        return ""
+        if _shard_aggregate_fail_reason_v1 == "":
+            val last_pub_err = native_build_last_publish_closure_error_v1()
+            _shard_aggregate_fail_reason_v1 = if last_pub_err != "": last_pub_err else: "parse-shard closure request publication failed"
+        return "fail"
     val timeout_ms = native_build_timeout_ms(args)
     # Workers write no run evidence: the memory snapshot is O_EXCL (a worker
     # would take the parent's file); the phase profile and progress events belong to the
@@ -5734,7 +5738,8 @@ pub fn native_build_closure_publish_once_v1(args: [text], frontend_cache_dir: te
         elif not native_build_publish_parse_closure_v1(source_root, roots,
                 absolute_entry.substring(source_root.byte_len() + 1),
                 policy_digest, simple_bin, closure_request_dir, library_mode, selected_compiler):
-            publish_error = "parse-shard closure request publication failed"
+            val specific_error = native_build_last_publish_closure_error_v1()
+            publish_error = if specific_error != "": specific_error else: "parse-shard closure request publication failed"
     if publish_error != "":
         env_set("SIMPLE_PARSE_CLOSURE_REQUEST", "")
         env_set("SIMPLE_PARSE_CLOSURE_REQUEST_DIGEST", "")
@@ -5790,25 +5795,30 @@ pub fn native_build_coordinator_prepublish_closure_v1(worker_args: [text],
     val library_policy = match library_mode_parse_args_v1(worker_args):
         case Ok(value): value
         case Err(reason):
+            _shard_aggregate_fail_reason_v1 = reason
             eprint reason
             return false
     val simple_bin = match bootstrap_native_build_producer_binding(
             cli_kernel_executable_path(), env_get("SIMPLE_BINARY") ?? "", env_get("SIMPLE_BIN") ?? ""):
         case Ok(binary): binary
         case Err(reason):
+            _shard_aggregate_fail_reason_v1 = reason
             eprint "error: " + reason
             return false
     val policy = match environment_variant_policy_handoff_prepare_v1(worker_args):
         case Ok(value): value
         case Err(failure):
-            eprint "error: native-build could not collect a valid environment variant policy: " +
+            val policy_reason = "native-build could not collect a valid environment variant policy: " +
                 environment_variant_policy_handoff_owner_error_label_v1(failure)
+            _shard_aggregate_fail_reason_v1 = policy_reason
+            eprint "error: " + policy_reason
             return false
     match native_build_closure_publish_once_v1(worker_args,
             native_build_frontend_cache_dir_arg(worker_args), policy.handoff.policy_digest,
             simple_bin, library_policy.mode, None, "", fanout_publish_required):
         case Ok(_): true
         case Err(reason):
+            _shard_aggregate_fail_reason_v1 = reason
             eprint "error: " + reason
             false
 

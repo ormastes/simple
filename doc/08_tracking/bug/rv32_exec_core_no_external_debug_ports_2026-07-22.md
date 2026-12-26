@@ -3,7 +3,7 @@
 - **Filed:** 2026-07-22 (Lane EE — JTAG hart-into-core integration)
 - **Component:** `examples/09_embedded/fpga_riscv/rtl/rv32_exec_core.vhd`
 - **Severity:** enhancement / cross-lane request (does NOT block the tb gate)
-- **Status:** open — the core has the ports, but the glue does not connect those of gaps 1 and 2 and no testbench drives them (2026-12-23, see the end). Gap 1 (`clk_en_i`, `halt_i`,
+- **Status:** BLOCKED (P3) — 2026-12-26 o6-qemu-ci-fw-fpga: `riscv_bf7_rtl_and_kv260_contract_spec.spl` 4/4 PASS and `check-riscv-hardware-gates.shs --selftest` 6/6 PASS on thor; blocked on physically unattached KV260/OpenOCD hardware and absent `ghdl`/`vivado` on thor. Core has the ports, but `hart_core_glue.vhd` still does not connect those of gaps 1 and 2 and no testbench drives them. Gap 1 (`clk_en_i`, `halt_i`,
   `halted_o`), Gap 2 (`dbg_imem_*` R/W SBA ports), and Gap 3 (`dbg_reg_*`/`dbg_pc`)
   all implemented in `examples/09_embedded/fpga_riscv/rtl/rv32_exec_core.vhd`;
   those of gaps 1 and 2 were never simulated or run on hardware.

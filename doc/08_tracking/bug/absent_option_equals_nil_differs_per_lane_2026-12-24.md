@@ -1,6 +1,6 @@
 # An absent option compared with `== nil`: false in the self-hosted interpreter, true in the seed
 
-**Status:** OPEN (P2; a silent difference, the right answer is not decided here)
+**Status:** VERIFICATION_PENDING (P2; fixed in interpreter_expr.spl and interpreter_binop.spl, pending Phase 4 / admitted Stage 2 and native verification)
 
 ```simple
 fn main():
