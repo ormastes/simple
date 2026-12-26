@@ -3230,11 +3230,12 @@ impl MirLowering:
             scoped_archive_globals, scoped_archive_thunks)
         self.journal_provider_type_relocations = false
         mir_section_profile_mark("s1_lowered", module.name)
-        # Function-local lookup tables are scratch. The completed MIR owns its
+        # Function-local lookup tables and builder scratch buffers are dead
+        # once the module finishes lowering. The completed MIR owns its
         # locals/blocks, while cross-module declaration/default/layout facts
         # have separate retained roots. Clear these before promotion so the
-        # last function's transient indexes can be reclaimed with this scope.
-        self.reset_function_local_tracking()
+        # last function's transient buffers/indexes can be reclaimed with this scope.
+        self.release_per_function_working_data_v1()
         self.vm_stmt_match_keys = {}
         self.vm_reported = {}
         # These consumer-local trait lookup tables are rebuilt at the start of
@@ -4162,6 +4163,7 @@ impl MirLowering:
                     bldr_module.functions = functions
                     bldr.module = bldr_module
                     self.builder = bldr
+                    self.release_per_function_working_data_v1()
                     if bootstrap_trace:
                         print "[mir-lower] function:added"
                 bootstrap_fni = bootstrap_fni + 1
@@ -4672,8 +4674,111 @@ impl MirLowering:
         self.publish_native_trait_thunks(false)
         self.attach_external_layout_traces()
         self.publish_short_call_contracts(module)
-        self.reset_function_local_tracking()
+        self.release_per_function_working_data_v1()
         self.builder.module
+
+    me release_per_function_working_data_v1():
+        """Release per-function builder buffers and scratch caches after a function finishes lowering.
+
+        Preserves module-level declarations, globals, types, trait/method metadata,
+        and every function already stored in `self.builder.module.functions`.
+        """
+        self.reset_function_local_tracking()
+        var bldr = self.builder
+        bldr.current_function = None
+        bldr.current_block = BlockId.entry()
+        bldr.next_local_id = 0
+        bldr.next_block_id = 1
+        bldr.locals = []
+        bldr.blocks = []
+        bldr.instructions = []
+        bldr.current_span = None
+        bldr.enum_semantic_recording = false
+        bldr.enum_semantic_site_blocks = []
+        bldr.enum_semantic_site_indices = []
+        bldr.enum_semantic_site_calls = []
+        bldr.enum_semantic_site_nodes = []
+        bldr.enum_semantic_node = -1
+        bldr.enum_semantic_term_blocks = []
+        bldr.enum_semantic_terms = []
+        bldr.enum_semantic_term_nodes = []
+        bldr.enum_semantic_site_overflow = false
+        bldr.mut_ref_param_ptrs = []
+        bldr.mut_ref_param_values = []
+        self.builder = bldr
+        self.collection_literal_operands = {}
+        self.fresh_tuple_keys = []
+        self.erased_callback_record_bindings = {}
+        self.loop_stack = []
+        self.unsafe_depth = 0
+        self.lambda_bindings = {}
+        self.lambda_capture_snapshot = {}
+        self.lambda_scope_body = []
+        self.array_move_let_symbols = {}
+        self.array_borrow_body = None
+        self.accessor_tests_body = None
+        self.accessor_tests_result = HirType(kind: HirTypeKind.Infer(0, 0), span: Span.empty())
+        self.accessor_tests_known = false
+        self.accessor_tested_syms = {}
+        self.accessor_plain_sites = {}
+        self.array_literal_move_syms = {}
+        self.array_release_syms = {}
+        self.array_release_owned = {}
+        self.array_lit_owned = {}
+        self.array_release_inner_syms = {}
+        self.array_overwrite_syms = {}
+        self.push_copy_let_syms = {}
+        self.push_chain_copy_depth = 0
+        self.push_chain_copied = false
+        self.last_struct_value_copy_local = -1
+        self.last_array_value_copy_local = -1
+        self.param_copy_lend_planned = {}
+        self.param_copy_lend_confirmed = {}
+        self.param_copy_lend_layout = {}
+        self.param_copy_lend_bad = {}
+        self.param_copy_bind_lets = {}
+        self.literal_bind_params = {}
+        self.arg_temp_enabled = false
+        self.lit_arg_temp_enabled = false
+        self.element_alias_lines = {}
+        self.mut_param_syms = {}
+        self.element_alias_places = {}
+        self.element_alias_changed = {}
+        self.literal_object_release_syms = {}
+        self.literal_object_owned_field_plan = {}
+        self.last_literal_object_local = -1
+        self.last_literal_object_owned_indices = []
+        self.last_literal_object_owned_names = []
+        self.factory_object_release_syms = {}
+        self.object_lend_expected = {}
+        self.object_lend_confirmed = {}
+        self.object_release_emitted_syms = {}
+        self.object_release_revoked_syms = {}
+        self.literal_object_dest_locals = {}
+        self.current_fresh_object_symbol = -1
+        self.object_borrow_proof_syms = {}
+        self.object_lend_symbol = {}
+        self.object_lend_skipped = {}
+        self.object_temp_enabled = false
+        self.object_temp_suppress = false
+        self.plain_literal_object_symbols = {}
+        self.plain_object_factory_locals = {}
+        self.returned_struct_release_frame_loops = []
+        self.vm_stmt_match_keys = {}
+        self.mcdc_active_tokens = []
+        self.mcdc_active_decision_semantic = ""
+        self.mir_tag_probe_active_function = ""
+        self.mir_tag_probe_pending_site = ""
+        self.mir_tag_probe_pending_caller_disc = -2
+        self.type_transport_owner = ""
+        self.type_transport_context = ""
+        self.type_transport_param_index = -1
+        self.type_transport_caller_disc = -2
+        self.current_rti_consumer_params = []
+        self.verification_default_frames = []
+        self.verification_default_symbols = []
+        self.verification_default_indices = []
+        self.verification_default_depth = 0
 
     # Cycle-97: lower_module's per-function emission loop, hosted in a fresh
     # method. Receipts from the cycle-97 binary proved the loop's dict walks
@@ -4778,6 +4883,7 @@ impl MirLowering:
             bldr_module.functions = functions
             bldr.module = bldr_module
             self.builder = bldr
+            self.release_per_function_working_data_v1()
             if bootstrap_trace:
                 print "[mir-lower] function:added"
 
