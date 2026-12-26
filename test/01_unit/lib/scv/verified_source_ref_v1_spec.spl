@@ -168,3 +168,57 @@ describe "SCV VerifiedSourceRefV1 and zero-rehash pinned lookup":
         val unknown_snap = pinned_fixture([], "unknown")
         val unknown_handle = scv_pin_and_verify_snapshot_v1(unknown_snap, "owner-a", "domain-a", "gen-1").unwrap()
         expect(scv_pinned_lookup_v1(unknown_handle, "src/missing.spl", false)).to_equal(Err("lookup-coverage-unknown"))
+
+    it "rejects mismatched object_id and empty metadata fields in verified refs and pinned lookups":
+        val snapshot = pinned_fixture([scv_snapshot_file_v2("src/a.spl", [7u8, 8u8])])
+        val handle = scv_pin_and_verify_snapshot_v1(snapshot, "owner-a", "domain-a", "gen-2").unwrap()
+        val good_ref = handle.verified_refs[0]
+        var bad_object = good_ref
+        bad_object.object_id = "sha256_" + sha256_text("different-object")
+        expect(scv_verified_ref_may_skip_hash_v1(bad_object, "owner-a", "domain-a", "gen-2")).to_equal(false)
+        var bad_object_handle = handle
+        bad_object_handle.verified_refs = [bad_object]
+        expect(scv_pinned_lookup_v1(bad_object_handle, "src/a.spl", false)).to_equal(Err("lookup-verified-ref-invalid"))
+        var empty_ns = good_ref
+        empty_ns.namespace = "   "
+        expect(scv_verified_ref_may_skip_hash_v1(empty_ns, "owner-a", "domain-a", "gen-2")).to_equal(false)
+        var empty_policy = good_ref
+        empty_policy.path_policy = ""
+        expect(scv_verified_ref_may_skip_hash_v1(empty_policy, "owner-a", "domain-a", "gen-2")).to_equal(false)
+        var empty_path = good_ref
+        empty_path.path = ""
+        expect(scv_verified_ref_may_skip_hash_v1(empty_path, "owner-a", "domain-a", "gen-2")).to_equal(false)
+        var empty_kind = good_ref
+        empty_kind.kind = " "
+        expect(scv_verified_ref_may_skip_hash_v1(empty_kind, "owner-a", "domain-a", "gen-2")).to_equal(false)
+
+    it "preserves all structural rejection invariants during single-pass pin verification":
+        val a = scv_snapshot_file_v2("src/a.spl", [1u8])
+        val b = scv_snapshot_file_v2("src/b.spl", [2u8])
+        val snapshot = pinned_fixture([a, b])
+        var bad_schema = snapshot
+        bad_schema.schema = 1
+        expect(scv_pin_and_verify_snapshot_v1(bad_schema, "owner-1", "domain-a", "gen-1")).to_equal(Err("pin-snapshot-invalid"))
+        var bad_gen = snapshot
+        bad_gen.acknowledged_generation = 2
+        expect(scv_pin_and_verify_snapshot_v1(bad_gen, "owner-1", "domain-a", "gen-1")).to_equal(Err("pin-snapshot-invalid"))
+        var bad_ns = snapshot
+        bad_ns.namespace = "filesystem-v1"
+        expect(scv_pin_and_verify_snapshot_v1(bad_ns, "owner-1", "domain-a", "gen-1")).to_equal(Err("pin-snapshot-invalid"))
+        var unsorted = snapshot
+        unsorted.files = [b, a]
+        expect(scv_pin_and_verify_snapshot_v1(unsorted, "owner-1", "domain-a", "gen-1")).to_equal(Err("pin-snapshot-invalid"))
+        var dup = snapshot
+        dup.files = [a, a]
+        expect(scv_pin_and_verify_snapshot_v1(dup, "owner-1", "domain-a", "gen-1")).to_equal(Err("pin-snapshot-invalid"))
+        var no_scopes = snapshot
+        no_scopes.complete_scopes = []
+        expect(scv_pin_and_verify_snapshot_v1(no_scopes, "owner-1", "domain-a", "gen-1")).to_equal(Err("pin-snapshot-invalid"))
+        var overlap_scopes = snapshot
+        overlap_scopes.complete_scopes = ["src", "src/sub"]
+        expect(scv_pin_and_verify_snapshot_v1(overlap_scopes, "owner-1", "domain-a", "gen-1")).to_equal(Err("pin-snapshot-invalid"))
+        var bad_kind = snapshot
+        var symlink_file = bad_kind.files[0]
+        symlink_file.kind = "symlink"
+        bad_kind.files = [symlink_file, b]
+        expect(scv_pin_and_verify_snapshot_v1(bad_kind, "owner-1", "domain-a", "gen-1")).to_equal(Err("pin-snapshot-invalid"))
