@@ -3,6 +3,7 @@ use compiler.backend.linker.linker_wrapper.*
 use std.nogc_sync_mut.io.process_ops.{eprint}
 use compiler.backend.linker.native_link_result.{NativeLinkSuccessV1, native_link_success_v1, native_link_output_v1, native_link_engine_id_for_path_v1}
 use compiler.backend.linker.native_config.{NativeLinkConfig}
+use compiler.backend.linker.darwin_deployment_target.{darwin_deployment_target_parts_v1}
 @when(os = "macos" or feature = "macho"):
 use compiler.backend.linker.macho.native_adapter.{native_macho_plan_v1, native_macho_link_files_v1}
 @end
@@ -1769,18 +1770,14 @@ fn _darwin_host_os_version() -> text:
                     return "{major}.{minor}"
     "14.0"
 
-# The oldest macOS the program must run on: MACOSX_DEPLOYMENT_TARGET when it is a
-# usable version, as clang and ld do, else the host version.
-fn _darwin_minimum_os_version(requested: text, host_ver: text) -> text:
-    val parts = requested.trim().split(".")
-    if parts.len() > 3: return host_ver
-    for part in parts:
-        if part == "" or part.byte_len() > 2: return host_ver
-        for i in 0..part.byte_len():
-            val c = part.byte_at(i)
-            if c < 48 or c > 57: return host_ver
-    if (parts[0].to_int() ?? 0) < 11: return host_ver
-    requested.trim()
+# The oldest macOS the program must run on: MACOSX_DEPLOYMENT_TARGET when set
+# and valid under the shared Darwin deployment target rules, else the host
+# version when unset. A set but unusable value returns an error naming it.
+pub fn _darwin_minimum_os_version(requested: text, host_ver: text) -> Result<text, text>:
+    if requested == "": return Ok(host_ver)
+    if darwin_deployment_target_parts_v1(requested).len() != 3:
+        return Err("internal engine: invalid MACOSX_DEPLOYMENT_TARGET '{requested}' (expected macOS 11..99 version)")
+    Ok(requested.trim())
 
 # The SDK version to stamp: the host version, raised to the minimum when that is
 # newer, because the internal linker rejects an SDK older than the minimum.
@@ -1819,10 +1816,10 @@ fn _resolve_darwin_framework_tbd(name: text, sdk: text) -> text:
     if file_exists(sys_tbd): return sys_tbd
     ""
 
-fn _adapt_darwin_host_macho_config(config: NativeLinkConfig, output: text) -> NativeLinkConfig:
+pub fn _adapt_darwin_host_macho_config(config: NativeLinkConfig, output: text) -> Result<NativeLinkConfig, text>:
     for ef in config.extra_flags:
         if ef == "-platform_version" or ef.starts_with("-platform_version "):
-            return config
+            return Ok(config)
     var adapted = config
     adapted.debug = false
     # macho_hosted_image omits local/debug symbols and embeds a pure-Simple
@@ -2029,7 +2026,7 @@ fn _adapt_darwin_host_macho_config(config: NativeLinkConfig, output: text) -> Na
     val host_ver = _darwin_host_os_version()
     extra.push("-platform_version")
     extra.push("macos")
-    val min_ver = _darwin_minimum_os_version(env_get("MACOSX_DEPLOYMENT_TARGET") ?? "", host_ver)
+    val min_ver = _darwin_minimum_os_version(env_get("MACOSX_DEPLOYMENT_TARGET") ?? "", host_ver)?
     extra.push(min_ver)
     extra.push(_darwin_sdk_version(min_ver, host_ver))
     val final_sign_id = if sign_id != "": sign_id else: _darwin_signing_identifier_for_output(output)
@@ -2038,7 +2035,7 @@ fn _adapt_darwin_host_macho_config(config: NativeLinkConfig, output: text) -> Na
     adapted.libraries = libs
     adapted.library_paths = lib_paths
     adapted.extra_flags = extra
-    adapted
+    Ok(adapted)
 
 fn _internal_macho_self_tool_path() -> text:
     val env_bin = env_get("SIMPLE_BINARY") ?? ""
@@ -2064,7 +2061,7 @@ pub fn internal_link_macho_native(os: text, arch: text, config: NativeLinkConfig
     val actual_arch = if host_arch() == "arm64": "aarch64" elif host_arch() == "amd64": "x86_64" else: host_arch()
     if (os != "macos" and os != "darwin") or (host != "macos" and host != "darwin") or selected_arch != actual_arch:
         return Err("internal engine: unsupported Mach-O cross-host link")
-    val effective_config = _adapt_darwin_host_macho_config(config, output)
+    val effective_config = _adapt_darwin_host_macho_config(config, output)?
     # Finish pure configuration checks before runtime discovery or input reads.
     val plan = native_macho_plan_v1(selected_arch, effective_config, output)?
     val config = effective_config
