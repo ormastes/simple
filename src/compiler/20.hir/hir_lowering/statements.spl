@@ -2860,6 +2860,7 @@ impl HirLowering:
                                 self.error("E_IMMUTABLE_WRITE: cannot write through read-only `{base_spec.0}<T>` handle via accessor `{acc_name}`; write via a mutable alias of the object instead", span)
                             return acc_call
                         val acc_lhs = self.lower_hir_expr(target)
+                        self.check_unit_field_write_v1(acc_lhs, span)
                         self.flag_immutable_view_write(acc_lhs, span)
                         self.flag_captured_write(acc_lhs, span)
                         val acc_slot_rhs = self.float_slot_assigned_v1(acc_lhs, hir_op, acc_rhs)
@@ -2871,6 +2872,7 @@ impl HirLowering:
                         return HirStmtKind.Assign(self.narrow_typed_assign_target(acc_lhs), hir_op, acc_slot_rhs)
                 case _: ()
         val lhs = self.lower_hir_expr(target)
+        self.check_unit_field_write_v1(lhs, span)
         self.flag_immutable_local_assign(lhs, span)
         self.flag_immutable_view_write(lhs, span)
         self.flag_captured_write(lhs, span)
@@ -2898,6 +2900,32 @@ impl HirLowering:
         # Preserve the optional operator through the declared optional slot:
         # absence means a plain write; presence means a compound assignment.
         HirStmtKind.Assign(self.narrow_typed_assign_target(lhs), hir_op, rhs)
+
+    me check_unit_field_write_v1(lhs: HirExpr, span: Span):
+        # Inspect ONLY the base of `Field(fbase, fname, _)`, never the field's
+        # own type, so `l.len = Dist(6)` and `d = Dist(6)` stay allowed while
+        # `l.len.value = 6`, `d.value = 6`, `d.value += 1`, and `self.value = ...`
+        # are refused (Decision 2026-12-25, Option A).
+        match lhs.kind:
+            case HirExprKind.Field(fbase, fname, _):
+                val base_type: HirType = self.written_value_type(fbase)
+                var owner_id = match base_type.kind:
+                    case HirTypeKind.Named(owner_sym, _): owner_sym.id
+                    case HirTypeKind.Ref(inner, _):
+                        match inner.kind:
+                            case HirTypeKind.Named(owner_sym2, _): owner_sym2.id
+                            case _: -1
+                    case _: -1
+                if owner_id < 0 and self.current_method_self_symbol_id >= 0:
+                    match fbase.kind:
+                        case HirExprKind.NamedVar(_, sname):
+                            if sname == "self":
+                                owner_id = self.current_method_self_symbol_id
+                        case _: ()
+                if self.hir_is_unit_type_symbol_raw_v1(owner_id):
+                    val owner_name = self.symbols.symbol_display_name(SymbolId(id: owner_id), "")
+                    self.report_unit_write_v1("cannot write field `{fname}` of unit/newtype `{owner_name}` in place: store a new value, p = {owner_name}(...)", if span.line > 0: span else: lhs.span)
+            case _: ()
 
     me warn_replaced_mut_parameter_v1(lhs: HirExpr, span: Span):
         val place = plain_variable_v1(lhs)

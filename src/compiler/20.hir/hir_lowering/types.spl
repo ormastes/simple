@@ -12,6 +12,7 @@ use compiler.common.visibility.{effective_visibility}
 use compiler.common.dependency.visibility.{Visibility}
 use compiler.frontend.core.types.{custom_primitive_bind_symbol, custom_primitive_is_name}
 use compiler.frontend.core.types.{primitive_integer_bit_width_from_name}
+use compiler.core.unit_constraint.{unit_mark_method_v1}
 use compiler.hir.hir_lowering.module_surface.{ModuleSurfacesByName}
 use compiler.hir.hir_lowering.required_field_init_v1.{RequiredInitClassV1}
 use compiler.hir.archive.tldr_function_header_v1.{AdmittedTldrFunctionImportV1}
@@ -51,6 +52,18 @@ fn _hir_diagnostic_promote_raw<T>(value: T) -> bool:
 @always_inline
 fn hir_type_env_get(key: text) -> text?:
     env_get_opt(key)
+
+# SIMPLE_UNIT_WRITE_CHECK=error|warning|off. Unset or unknown is `error`:
+# Decision 2026-12-25 (option A): a unit or newtype value is never changed
+# in place (would reach other copies natively and skip its constraint check).
+pub fn unit_write_level_v1() -> text:
+    val raw = hir_type_env_get("SIMPLE_UNIT_WRITE_CHECK") ?? ""
+    if raw == "off" or raw == "warning":
+        return raw
+    "error"
+
+pub fn unit_write_is_error_v1() -> bool:
+    unit_write_level_v1() == "error"
 
 # SEED-PARITY helper (2026-08-01): the seed spells this
 # `name.chars().all(|ch| ch.is_ascii_uppercase())` (type_resolver.rs:141),
@@ -1831,6 +1844,33 @@ impl HirLowering:
     # reader of `errors` takes each entry as a failure.
     me warning(message: text, span: Span):
         self.record_recovered_diagnostic(message, span, "warning")
+
+    me hir_is_unit_type_symbol_raw_v1(owner_id: i64) -> bool:
+        if owner_id < 0:
+            return false
+        val mark = unit_mark_method_v1()
+        if self.symbols.lookup_method_in_type_raw(owner_id, mark).is_some():
+            return true
+        if val sym = self.symbols.get_symbol_raw(owner_id):
+            if sym.name != "":
+                val key = "{sym.name}::{mark}"
+                var key_index = 0
+                while key_index < self.impl_textual_method_keys.len():
+                    if self.impl_textual_method_keys[key_index] == key:
+                        return true
+                    key_index = key_index + 1
+        false
+
+    me report_unit_write_v1(reason: text, span: Span):
+        val level = unit_write_level_v1()
+        if level == "off":
+            return
+        val at = if span.line > 0: " (line {span.line}, col {span.col})" else: ""
+        val message = "[W-UNIT-WRITE] {reason}{at}"
+        if level == "warning":
+            self.warning(message, span)
+        else:
+            self.error(message, span)
 
     me promote_diagnostics_transient_owner() -> bool:
         # These parallel owners form one diagnostic record stream. Promote all
