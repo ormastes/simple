@@ -1422,7 +1422,7 @@ fn grid_max_content_width(nodes: [HNode], styles: [Style], child_index: HtmlChil
             if fr > 0:
                 track_w = ((fr_unit * fr + 500000000) / 1000000000) as i32
             elif tokens[t].ends_with("px"):
-                track_w = parse_int(tokens[t])
+                track_w = css_int(tokens[t])
         total = total + track_w + (if t > 0: st.column_gap_px else: 0)
         t = t + 1
     total
@@ -1480,9 +1480,8 @@ fn _lay_flex_item_max_content_width_inner(nodes: [HNode], styles: [Style], child
                         inline_run = inline_run + t_gap
                     if text_ends_with_collapsible_space(nodes[c].text_data) and not cst.white_space_pre:
                         gap_pending = true
-                        val has_sp = cst.letter_spacing_milli != 0 or cst.word_spacing_milli != 0
-                        gap_advance = if has_sp: resolved_space_advance(cst, text_codepoints(txt)) else: 0
-                        has_gap_advance = has_sp
+                        gap_advance = resolved_space_advance(cst, text_codepoints(txt))
+                        has_gap_advance = true
                     else:
                         gap_pending = false
                         gap_advance = 0
@@ -1492,7 +1491,7 @@ fn _lay_flex_item_max_content_width_inner(nodes: [HNode], styles: [Style], child
                 # "ab ", "cd" and " ef" one by one grew a shrink-to-fit table
                 # or button by 2 px (combo matrix tt-td-code-w 65 -> 67).
                 val item_start = inline_run
-                val resolved = if (row_flex or stacked_items) and cst.resolved_font_width_milli > 0: (((cst.resolved_font_width_milli + 999) / 1000) as i32) else: cst.resolved_font_width
+                val resolved = if (row_flex or stacked_items) and nodes[i].tag != "button" and cst.resolved_font_width_milli > 0: (((cst.resolved_font_width_milli + 999) / 1000) as i32) else: cst.resolved_font_width
                 if resolved > 0:
                     inline_run = inline_run + resolved
                 else:
@@ -1595,8 +1594,16 @@ fn _lay_flex_item_max_content_width_inner(nodes: [HNode], styles: [Style], child
 # reason: node indexes into the layout tables.
 # @allow(primitive_api)
 pub fn table_cell_sole_text_run(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, cell: i32) -> i32:
-    val only = child_index.first_child[cell]
-    if only < 0 or child_index.next_sibling[only] >= 0:
+    var only = -1
+    var c = child_index.first_child[cell]
+    while c >= 0:  # cpu-lane-loop-ok: one table cell's direct children
+        val cst = styles[c]
+        if cst.display != "none" and cst.display != "marker" and not cst.position_absolute and not cst.position_fixed:
+            if only >= 0:
+                return -1
+            only = c
+        c = child_index.next_sibling[c]
+    if only < 0:
         return -1
     if nodes[only].tag == "#text":
         return only
@@ -1607,8 +1614,16 @@ pub fn table_cell_sole_text_run(nodes: [HNode], styles: [Style], child_index: Ht
         return -1
     if bst.pad_l != 0 or bst.pad_r != 0 or bst.pad_l_milli != 0 or bst.pad_r_milli != 0 or bst.border_l != 0 or bst.border_r != 0:
         return -1
-    val inner = child_index.first_child[only]
-    if inner < 0 or child_index.next_sibling[inner] >= 0 or nodes[inner].tag != "#text":
+    var inner = -1
+    var ic = child_index.first_child[only]
+    while ic >= 0:  # cpu-lane-loop-ok: one cell block's direct children
+        val icst = styles[ic]
+        if icst.display != "none" and icst.display != "marker" and not icst.position_absolute and not icst.position_fixed:
+            if inner >= 0:
+                return -1
+            inner = ic
+        ic = child_index.next_sibling[ic]
+    if inner < 0 or nodes[inner].tag != "#text":
         return -1
     inner
 
@@ -1639,7 +1654,11 @@ pub fn table_cell_spaced_run_excess_px(nodes: [HNode], styles: [Style], child_in
     val exact = text_run_exact_milli(nodes, styles, run_node)
     if exact <= 0:
         return 0
-    (((exact + 500) / 1000) as i32) - st.resolved_font_width
+    # `_lay_flex_item_max_content_width_inner` already measures a spaced run
+    # via `inline_line_exact_milli` (ceiled to LayoutUnits then rounded), so
+    # the excess over `flex_item_max_content_width` is relative to that base.
+    val base_px = ((layout_unit_ceil_milli(exact) + 500) / 1000) as i32
+    (((exact + 500) / 1000) as i32) - base_px
 
 # Exact [run width, collapsed space advance] in milli-px of a letter- or
 # word-spaced text run, [-1, -1] when unknown. A spaced run keeps no exact

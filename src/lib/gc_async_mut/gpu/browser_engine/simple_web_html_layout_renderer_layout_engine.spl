@@ -919,7 +919,7 @@ fn flex_column_share(
         return applied
     if st.height_px <= 0 and used_h == content_h:
         return applied
-    if st.height_px > 0 and real_run == planned_run:
+    if st.height_px > 0 and real_run == planned_run and used_h == css_outer_height(nodes[i], st, st.height_px):
         return applied
     var free = used_h - inset_y - real_run
     # Whole-px targets of flexed items can miss the exact sum by a px.
@@ -1549,6 +1549,9 @@ fn row_flex_item_auto_intrinsic_w_with_pct_basis(
 ) -> IntrinsicWidthResult:
     val node = nodes[item]
     val border_x = st.border_l + st.border_r
+    if node.tag == "#text":
+        val text_w = inline_text_advance_width(node, st)
+        return IntrinsicWidthResult(width: text_w, widths: widths)
     if node.tag == "select":
         val select_w = (
             form_control_widest_option_label_px(nodes, styles, child_index, item) +
@@ -5745,6 +5748,22 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                     val grid_k = layout_device_scale()
                     if grid_k > 1:
                         box_device_extra_w_record(nodes.len() as i32, grid_child, box_device_top_px(grid_right * grid_k) - box_device_top_px(grid_left * grid_k) - grid_k * grid_item_w)
+            if not grid_justify_fits and not grid_auto_w and grid_justify != "stretch" and not grid_child_style.margin_l_auto and not grid_child_style.margin_r_auto:
+                val grid_explicit_w = if grid_child_style.width_px < 0:
+                    (0 - grid_child_style.width_px) * grid_child_width / 100
+                elif grid_child_style.width_zero:
+                    0
+                else:
+                    grid_child_style.width_px
+                val grid_explicit_outer_w = constrained_outer_width(
+                    nodes[grid_child], resolved_grid_child_style,
+                    css_outer_width(nodes[grid_child], resolved_grid_child_style, grid_explicit_w)
+                )
+                val grid_explicit_free = grid_child_width - grid_margin_l - grid_margin_r - grid_explicit_outer_w
+                if grid_justify == "right":
+                    grid_child_x = grid_child_x + grid_explicit_free
+                elif grid_justify == "center":
+                    grid_child_x = grid_child_x + grid_explicit_free / 2
             # A form-control item pens its label / value from its exact left
             # (a fractional track: Chrome 159 starts `Alpha` after a 99.25px
             # track at 99.25 + frame); a whole-px item re-records 0.
@@ -7240,7 +7259,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                         val end_top_milli = (container_cross_end - child_margin_h_end) * 1000 + end_cross_frac
                         if end_cross_frac != 0 and end_top_milli >= 0:
                             centre_top_milli = end_top_milli
-                if (item_align == "stretch" or item_align == "") and st.height_px > 0 and resolved_cst.height_px == 0:
+                if (item_align == "stretch" or item_align == "") and st.height_px > 0 and resolved_cst.height_px == 0 and not resolved_cst.margin_t_auto and not resolved_cst.margin_b_auto and item_auto_size_stretches(nodes[fc]):
                     val container_cross_stretch = if legacy_widget_box or st.border_box: st.height_px - st.pad_t - st.pad_b - border_y else: st.height_px
                     var stretch_outer_h = container_cross_stretch - resolved_cst.margin_t - resolved_cst.margin_b
                     if stretch_outer_h < 1:
@@ -7609,7 +7628,12 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                     col_item_align != ""
                 )
                 val col_child_outer_w = if resolved_cst.width_px > 0 or resolved_cst.width_zero:
-                    if nodes[flex_c].has_widget_class or nodes[flex_c].has_icon_image_class or resolved_cst.border_box: resolved_cst.width_px else: resolved_cst.width_px + resolved_cst.pad_l + resolved_cst.pad_r + resolved_cst.border_l + resolved_cst.border_r
+                    val col_explicit_outer = if nodes[flex_c].has_widget_class or nodes[flex_c].has_icon_image_class or resolved_cst.border_box: resolved_cst.width_px else: resolved_cst.width_px + resolved_cst.pad_l + resolved_cst.pad_r + resolved_cst.border_l + resolved_cst.border_r
+                    constrained_outer_width(nodes[flex_c], resolved_cst, col_explicit_outer)
+                elif resolved_cst.width_px < 0:
+                    val col_pct_w = (0 - resolved_cst.width_px) * iw / 100
+                    val col_pct_outer = if nodes[flex_c].has_widget_class or nodes[flex_c].has_icon_image_class or resolved_cst.border_box: col_pct_w else: col_pct_w + resolved_cst.pad_l + resolved_cst.pad_r + resolved_cst.border_l + resolved_cst.border_r
+                    constrained_outer_width(nodes[flex_c], resolved_cst, col_pct_outer)
                 elif col_non_stretch:
                     val col_auto_fit = if replaced_default_box_w(nodes[flex_c].tag) > 0:
                         replaced_auto_box_w(nodes[flex_c], resolved_cst, child_w)
@@ -9280,6 +9304,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                     )
                 elif (shifted_plain and st.display != "inline") or cst.vertical_align == "baseline" and (
                     cst.display == "inline" or
+                    display_is_atomic_inline(cst.display) or
                     child_index.child_count[c] == 0 or
                     nodes[c].tag == "textarea" or nodes[c].tag == "button"
                 ):
