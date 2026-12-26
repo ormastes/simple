@@ -9,10 +9,11 @@ val SOURCE = "src/compiler/70.backend/backend/simpleos_native_linkers.spl"
 
 describe "SimpleOS production internal-link routing":
     it "routes all supported production branches before their external fallback":
-        step("Inspect ARM64, x86-64 userspace, and x86-64 kernel branches")
+        step("Inspect multi-arch user, ARM64, x86-64 userspace, and x86-64 kernel branches")
         val source = rt_file_read_text(SOURCE) ?? ""
-        expect(source.split("if _simpleos_internal_requested():").len() - 1).to_equal(3)
-        expect(source.split("val internal = _simpleos_internal_link(").len() - 1).to_equal(3)
+        expect(source.split("if _simpleos_internal_requested():").len() - 1).to_equal(4)
+        expect(source.split("val internal = _simpleos_internal_link(").len() - 1).to_equal(2)
+        expect(source.split("val internal = _simpleos_internal_link_with_engine_v1(").len() - 1).to_equal(2)
 
         val arm = source.split("fn link_simpleos_arm64")[1].split(
             "fn compile_simpleos_x86_64_asm")[0]
@@ -23,12 +24,19 @@ describe "SimpleOS production internal-link routing":
     it "preserves x86 userspace archives, wrapping, and legacy kernel inputs":
         step("Verify exact production inputs cross the internal facade")
         val source = rt_file_read_text(SOURCE) ?? ""
-        val x86 = source.split("fn link_simpleos_x86_64(")[1].split(
+        val x86_user = source.split("pub fn link_simpleos_x86_64_user_with_engine_v1(")[1].split(
+            "fn link_simpleos_x86_64(")[0]
+        expect(x86_user).to_contain("internal_objects, [support[1], support[2]], output")
+        expect(x86_user).to_contain("--wrap=__simple_call_module_inits")
+        expect(x86_user).to_contain("_simpleos_internal_link_with_engine_v1(")
+
+        val x86_kernel = source.split("fn link_simpleos_x86_64(")[1].split(
             "pub fn link_simpleos_x86_64_external")[0]
-        expect(x86).to_contain("internal_objects, [support[1], support[2]], output")
-        expect(x86).to_contain("--wrap=__simple_call_module_inits")
-        expect(x86).to_contain("crt_o, stubs_o, service_owners_o, registry_o, type_o, auto_o, init_o")
-        expect(x86.split("_simpleos_internal_link(").len() - 1).to_equal(2)
+        expect(x86_kernel).to_contain("link_simpleos_x86_64_user_with_engine_v1")
+        expect(x86_kernel).to_contain("SIMPLEOS_X86_64_BOOT_ASM + SIMPLEOS_X86_64_BOOT_C")
+        expect(x86_kernel).to_contain("val boot_objects = real_objects + [auto_o]")
+        expect(x86_kernel).to_contain("val x64_kernel_objs = boot_objects + user_objects")
+        expect(x86_kernel).to_contain("_simpleos_internal_link(x64_kernel_objs, [], output,")
 
     it "keeps the default external linker path available":
         step("Internal selection is explicit and does not replace default ld.lld behavior")
