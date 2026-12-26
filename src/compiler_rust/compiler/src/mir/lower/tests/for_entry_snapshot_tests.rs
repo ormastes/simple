@@ -713,3 +713,120 @@ fn dict_key_identity(h: H, d: Dict<P, i64>) -> i64:
         "dict_key_identity must keep struct dict key uncopied for identity lookup"
     );
 }
+
+/// Hosted native lowering (`with_native_array_abi(true, false)`, used by
+/// `compile --native` and `native-build`) also snapshots mutated `for`
+/// iterables (including Form 3 over `[i64]`, global-holder aliases, local
+/// `val ps = h.ps`, and `val q = h.p` alias writes), while plain
+/// `lower_to_mir` keeps `aot_lowering_walks_the_array_in_place` unchanged.
+#[test]
+fn hosted_native_lowering_snapshots_all_three_forms_and_alias_shapes() {
+    let src = r#"struct P:
+    x: i64
+
+class H:
+    ps: [P]
+    xs: [i64]
+    p: P
+
+class Third:
+    h: H
+    me poke():
+        self.h.ps[0].x = 5
+
+var g_h: H = H(ps: [P(x: 1)], xs: [1, 2], p: P(x: 1))
+
+fn mutate_global():
+    g_h.ps[0].x = 8
+
+fn form1(h: H, other: H) -> i64:
+    var n = 0
+    for q in h.ps:
+        other.ps[0].x = 7
+        n = n * 10 + q.x
+    n
+
+fn form2(h: H, third: Third) -> i64:
+    var n = 0
+    for q in h.ps:
+        third.poke()
+        n = n * 10 + q.x
+    n
+
+fn form3(h: H, other: H) -> i64:
+    var n = 0
+    for x in h.xs:
+        other.xs[1] = 9
+        n = n * 10 + x
+    n
+
+fn local_ps_alias(h: H, other: H) -> i64:
+    val ps = h.ps
+    var n = 0
+    for q in ps:
+        other.ps[0].x = 7
+        n = n * 10 + q.x
+    n
+
+fn global_holder(h: H) -> i64:
+    var n = 0
+    for q in h.ps:
+        mutate_global()
+        n = n * 10 + q.x
+    n
+
+fn val_field_alias(h: H, other: H) -> i64:
+    val q = h.p
+    other.p.x = 7
+    q.x
+"#;
+    let mut parser = Parser::new(src);
+    let ast = parser.parse().expect("parse failed");
+    let mut hir_lowerer = hir::Lowerer::new();
+    hir_lowerer.set_strict_mode(false);
+    let hir_module = hir_lowerer.lower_module(&ast).expect("hir lower failed");
+    let jit_mir = lower_to_mir_jit(&hir_module).expect("jit mir failed");
+    let native_mir = crate::mir::lower::lower_to_mir_full_with_file_and_word_lane(
+        &hir_module,
+        crate::mir::ContractMode::All,
+        None,
+        false,
+        None,
+        true,
+        false,
+    )
+    .expect("hosted native mir failed");
+
+    let count_call = |mir: &MirModule, func_name: &str, callee: &str| -> usize {
+        let f = mir.functions.iter().find(|f| f.name == func_name).unwrap();
+        f.blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .filter(|i| matches!(i, MirInst::Call { target, .. } if target == &CallTarget::from_name(callee)))
+            .count()
+    };
+    let count_agg_copy = |mir: &MirModule, func_name: &str| -> usize {
+        let f = mir.functions.iter().find(|f| f.name == func_name).unwrap();
+        f.blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .filter(|i| matches!(i, MirInst::AggregateCopy { .. }))
+            .count()
+    };
+
+    for (lane, mir) in [("jit", &jit_mir), ("hosted_native", &native_mir)] {
+        for name in ["form1", "form2", "global_holder"] {
+            assert_eq!(count_call(mir, name, "rt_array_copy"), 1, "{lane} {name} rt_array_copy");
+            assert_eq!(count_call(mir, name, "rt_array_free"), 1, "{lane} {name} rt_array_free");
+            assert!(count_agg_copy(mir, name) >= 1, "{lane} {name} AggregateCopy");
+        }
+        // Form 3: scalar list snapshots array without AggregateCopy on BOTH JIT and hosted native.
+        assert_eq!(count_call(mir, "form3", "rt_array_copy"), 1, "{lane} form3 rt_array_copy");
+        assert_eq!(count_call(mir, "form3", "rt_array_free"), 1, "{lane} form3 rt_array_free");
+        assert_eq!(count_agg_copy(mir, "form3"), 0, "{lane} form3 no AggregateCopy");
+        // Local alias `val ps = h.ps` + `other.ps[0].x = 7` snapshots struct elements.
+        assert!(count_agg_copy(mir, "local_ps_alias") >= 1, "{lane} local_ps_alias AggregateCopy");
+        // `val q = h.p` followed by `other.p.x = 7` keeps its struct copy.
+        assert!(count_agg_copy(mir, "val_field_alias") >= 1, "{lane} val_field_alias AggregateCopy");
+    }
+}

@@ -1838,6 +1838,46 @@ impl<'a> MirLowerer<'a> {
         tree(registry, fields, &deep)
     }
 
+    /// True when two distinct bindings of `ty` can alias the same mutable heap
+    /// instance (a class, extern class, dict, pointer, `Any`, or `Unknown`).
+    pub(super) fn is_shareable_ref_type(&self, ty: TypeId) -> bool {
+        if ty == TypeId::ANY || !ty.is_known() {
+            return true;
+        }
+        let Some(registry) = self.type_registry else {
+            return true;
+        };
+        match registry.get(ty) {
+            Some(crate::hir::HirType::Struct { name, .. }) => self.type_value_kinds.get(name) != Some(&true),
+            Some(crate::hir::HirType::ExternClass { .. })
+            | Some(crate::hir::HirType::Pointer { .. })
+            | Some(crate::hir::HirType::Dict { .. })
+            | Some(crate::hir::HirType::Any)
+            | Some(crate::hir::HirType::Unknown)
+            | None => true,
+            _ => false,
+        }
+    }
+
+    /// True when any mutable module global's type is or can transitively reach
+    /// `target`.
+    pub(super) fn global_may_reach_type(&self, target: TypeId) -> bool {
+        let Some(registry) = self.type_registry else {
+            return false;
+        };
+        self.global_types.iter().any(|(name, t)| {
+            let candidate = !self.hir_functions_by_name.contains_key(name)
+                && !self.extern_fn_name_set.contains(name)
+                && !self.imported_function_names.contains(name)
+                && !self.function_param_types.contains_key(name)
+                && registry.get_type_name(*t) != Some(name)
+                && registry.lookup(name).is_none()
+                && !name.contains('.')
+                && !self.const_primitive_globals.contains(name);
+            candidate && (*t == target || self.type_reaches(*t, target))
+        })
+    }
+
     /// True when `ty` is a builtin container whose read-only query methods
     /// cannot mutate user structs or fields.
     pub(super) fn is_builtin_container(&self, ty: TypeId) -> bool {
@@ -3544,7 +3584,20 @@ impl<'a> MirLowerer<'a> {
                 };
                 let root_captured = super::array_move::place_root_local_pub(root)
                     .is_some_and(|r| self.array_move_sites.captured_locals.contains(&r));
-                if super::array_move::stmts_may_change_place_with_captures(&list[i + 1..], root, &ro, root_captured) {
+                let reaches = |ty: TypeId, target: TypeId| self.type_reaches(ty, target);
+                let is_builtin_container = |ty: TypeId| self.is_builtin_container(ty);
+                let global_reaches = |target: TypeId| self.global_may_reach_type(target);
+                let is_shareable = |ty: TypeId| self.is_shareable_ref_type(ty);
+                if super::array_move::stmts_may_change_place_with_reaches(
+                    &list[i + 1..],
+                    root,
+                    &ro,
+                    root_captured,
+                    Some(&reaches),
+                    Some(&is_builtin_container),
+                    Some(&global_reaches),
+                    Some(&is_shareable),
+                ) {
                     continue;
                 }
                 out.insert(stmt as *const HirStmt as usize);
