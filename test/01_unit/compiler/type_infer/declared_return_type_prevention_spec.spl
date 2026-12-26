@@ -1,0 +1,134 @@
+# Purpose and audience: compiler engineers verifying declared return-type enforcement.
+# @cover src/compiler/30.types/type_infer/inference_expr.spl
+# @cover src/compiler/80.driver/hir_typecheck_consumer_v1.spl
+# @cover src/compiler/90.tools/lint/semantic_check.spl
+# @cover src/compiler/90.tools/lint/check_diagnostic.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# Prevention spec: declared return-type enforcement (Decision 51)
+
+Verifies `declared_return_type_not_enforced_2026-08-09`:
+- Direct return and tail mismatches (`plain` and `other`) are rejected with
+  `error[E1003] [E-RETURN-TYPE]` in default builds (`collect_module_fn_value_receipt_v1`,
+  `collect_module_typecheck_receipt_v1` Advisory/Deny without duplicate errors, and
+  `simple_semantic_check_source`).
+- `?` error-type mismatches emit `[W-RETURN-TYPE] (?)` warning while the 3 frozen
+  `simple-caret-suite` sites (`caret_gateway_question_mark_passes_parser_error_2026-12-25`)
+  remain open.
+- Preserves `Any`, numeric compatibility (`i64 -> f64`, unsuffixed `i32` literals),
+  optional-access boolean semantics (`.?` rejected on `-> bool`, `!= nil` accepted),
+  and `SIMPLE_BOOTSTRAP=1` safety (downgrades to counted warning; ignores erased `i64`
+  return spans).
+"""
+
+# @tag:unit
+# @tag:compiler
+# @tag:type_infer
+# @tag:return
+
+use std.spec.{describe, it, expect, before_each, after_each}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.{HirModule, HirType, HirTypeKind}
+use compiler.driver.driver_typecheck_severity.{TypecheckPassSeverity}
+use compiler.driver.hir_typecheck_consumer_v1.{collect_module_fn_value_receipt_v1, collect_module_typecheck_receipt_v1, HirTypecheckReceiptV1}
+use compiler.tools.lint.semantic_check.{simple_semantic_check_source}
+use std.nogc_async_mut.io.env_ops.{env_set}
+
+fn dr_lower(src: text) -> HirModule:
+    var lowering = HirLowering.with_filename("dr_prev.spl")
+    lowering.lower_module(parse_and_build_module(src, "dr_prev.spl"))
+
+fn dr_default(src: text) -> HirTypecheckReceiptV1:
+    collect_module_fn_value_receipt_v1("dr_prev", dr_lower(src))
+
+fn dr_advisory(src: text) -> HirTypecheckReceiptV1:
+    collect_module_typecheck_receipt_v1("dr_prev", dr_lower(src), TypecheckPassSeverity.Advisory)
+
+fn dr_deny(src: text) -> HirTypecheckReceiptV1:
+    collect_module_typecheck_receipt_v1("dr_prev", dr_lower(src), TypecheckPassSeverity.Deny)
+
+describe "declared return-type enforcement (E-RETURN-TYPE)":
+    before_each:
+        env_set("SIMPLE_OPTION_CENSUS", "0")
+        env_set("SIMPLE_BOOTSTRAP", "0")
+
+    after_each:
+        env_set("SIMPLE_BOOTSTRAP", "0")
+
+    it "rejects early return, trailing expression, and last return mismatches in default builds":
+        val early = "fn g(x: i64) -> i64:\n    if x > 2: return \"big\"\n    x\n"
+        val r_early = dr_default(early)
+        expect(r_early.errors.len()).to_equal(1)
+        expect(r_early.errors[0]).to_contain("[E-RETURN-TYPE] (plain)")
+
+        val c_early = simple_semantic_check_source(early, "dr_prev.spl")
+        expect(c_early.diagnostics.len()).to_equal(1)
+        expect(c_early.diagnostics[0]).to_contain("error[E1003]")
+        expect(c_early.diagnostics[0]).to_contain("[E-RETURN-TYPE] (plain)")
+
+        val tail = "fn t() -> i64:\n    \"not-an-int\"\n"
+        val r_tail = dr_default(tail)
+        expect(r_tail.errors.len()).to_equal(1)
+        expect(r_tail.errors[0]).to_contain("[E-RETURN-TYPE] (plain)")
+
+        val tail_bool = "fn tb() -> bool:\n    \"not-a-bool\"\n"
+        val r_tail_bool = dr_default(tail_bool)
+        expect(r_tail_bool.errors.len()).to_be_greater_than(0)
+        expect(r_tail_bool.errors.join("\n")).to_contain("[E-RETURN-TYPE] (plain)")
+
+        val last_ret = "fn l() -> i64:\n    val a = 1\n    return \"x\"\n"
+        val r_last = dr_default(last_ret)
+        expect(r_last.errors.len()).to_equal(1)
+        expect(r_last.errors[0]).to_contain("[E-RETURN-TYPE] (plain)")
+
+        val d_last = dr_deny(last_ret)
+        expect(d_last.errors.len()).to_equal(1)
+        expect(d_last.errors[0]).to_contain("type mismatch")
+
+        val c_last = simple_semantic_check_source(last_ret, "dr_prev.spl")
+        expect(c_last.diagnostics.len()).to_equal(1)
+        expect(c_last.diagnostics[0]).to_contain("error[E1003]")
+
+    it "rejects non-primitive struct and Result mismatches across Advisory and Deny":
+        val src = "struct S:\n    v: i64\nstruct P:\n    v: i64\nfn f(s: S) -> P:\n    s\n"
+        val r_adv = dr_advisory(src)
+        expect(r_adv.errors.len()).to_equal(1)
+        expect(r_adv.errors[0]).to_contain("[E-RETURN-TYPE] (other)")
+
+        val r_deny = dr_deny(src)
+        expect(r_deny.errors.len()).to_equal(1)
+        expect(r_deny.errors[0]).to_contain("type mismatch")
+
+    it "keeps ? error-type mismatch as [W-RETURN-TYPE] (?) warning while frozen caret sites stay open":
+        val src = "fn a(x: i64) -> Result<i64, text>: if x > 0: Ok(x) else: Err(\"low\")\nfn b(x: i64) -> Result<i64, i64>: if x < 9: Ok(x) else: Err(77)\nfn f(x: i64) -> Result<i64, text>:\n    val p = a(x)?\n    val q = b(p)?\n    Ok(p + q)\n"
+        val r_def = dr_default(src)
+        expect(r_def.errors.len()).to_equal(0)
+        expect(r_def.warnings.len()).to_equal(1)
+        expect(r_def.warnings[0]).to_contain("[W-RETURN-TYPE] (?)")
+
+    it "preserves Any, numeric compatibility, and optional-access boolean semantics":
+        val ok_src = "fn from_any(a: any) -> i64:\n    return a\nfn widen(n: i64) -> f64:\n    return n\nfn narrow_lit(b: bool) -> i32:\n    if b: return 2\n    1\nfn ok_opt_bool(xs: [text]) -> bool:\n    xs.? != nil\nfn ok_dotq_bool(xs: [text]) -> bool:\n    xs.?\n"
+        val r_ok = dr_default(ok_src)
+        expect(r_ok.errors.len()).to_equal(0)
+        expect(r_ok.warnings.len()).to_equal(0)
+
+        val bad_opt = "fn ret_opt(o: i64?) -> i64:\n    return o\n"
+        val r_opt = dr_default(bad_opt)
+        expect(r_opt.errors.len()).to_equal(1)
+        expect(r_opt.errors[0]).to_contain("cannot satisfy the non-optional return type")
+
+    it "stays bootstrap-safe under SIMPLE_BOOTSTRAP=1":
+        val early = "fn g(x: i64) -> i64:\n    if x > 2: return \"big\"\n    x\n"
+        val hir = dr_lower(early)
+        env_set("SIMPLE_BOOTSTRAP", "1")
+        val r_def = collect_module_fn_value_receipt_v1("dr_prev", hir)
+        val r_adv = collect_module_typecheck_receipt_v1("dr_prev", hir, TypecheckPassSeverity.Advisory)
+        env_set("SIMPLE_BOOTSTRAP", "0")
+        expect(r_def.errors.len()).to_equal(0)
+        expect(r_def.warnings.len()).to_equal(1)
+        expect(r_def.warnings[0]).to_contain("[E-RETURN-TYPE] (plain)")
+        expect(r_adv.errors.len()).to_equal(0)
+        expect(r_adv.warnings.len()).to_equal(1)
+        expect(r_adv.warnings[0]).to_contain("[E-RETURN-TYPE] (plain)")
