@@ -41,7 +41,8 @@ use compiler.backend.verify.allocator_symbol_scan.{flight_allocator_scan_for_pro
 # The std.platform facade can bind an OS/OSTYPE-based detector in a bootstrap
 # capsule; canonical sanity intentionally scrubs those environment variables.
 use std.nogc_sync_mut.io_runtime.{host_arch, host_os, env_get, file_copy, file_delete, file_exists, file_read, file_rename, file_write, file_hash_sha256_or_shell, file_size_raw, remove_file_if_exists, process_run, dir_create_all, dir_exists, dir_list_or_empty, dir_remove_all}
-use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_modified_time}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_clone_extents, file_modified_time}
+use std.nogc_sync_mut.sffi.fs.{file_canonicalize}
 use std.nogc_async_mut.io.time_ops.{time_now_seconds}
 use compiler.backend.stage4_pure_family_admission.{stage4_admit_pure_families_v1}
 use compiler.backend.llvm_native_link_stage4_projection.{llvm_stage4_pure_route_v1, llvm_link_trace_enabled, llvm_configured_external_link_objects, llvm_external_provider_rpath_flags, llvm_external_provider_retained_symbols, llvm_stage4_final_requested_symbols, llvm_stage4_file_hash_rows, llvm_stage4_selected_archive_hash_rows, llvm_stage4_cleanup_candidate_inputs, llvm_stage4_profile_failure, llvm_stage4_receipt_failure, llvm_stage4_candidate_archive_inventory, llvm_stage4_project_selected_archives}
@@ -195,16 +196,27 @@ fn _llvm_darwin_snapshot_min_age_s() -> i64:
     val parsed = raw.to_int() ?? 1800
     if parsed >= 0: parsed else: 1800
 
+var _llvm_darwin_snapshot_tmp_seq: i64 = 0
+
+fn _llvm_darwin_canonical_path_or_self(path: text) -> text:
+    if path == "":
+        return ""
+    val canon = file_canonicalize(path) ?? ""
+    if canon != "": canon else: path
+
 fn _llvm_darwin_snapshot_link_inputs(
     inputs: [text], cache_root: text, protected_archive: text = ""
 ) -> Result<[text], text>:
     val snapshot_root = cache_root + "/darwin_link_inputs"
     if not dir_create_all(snapshot_root):
         return Err("darwin-link-input-snapshot-directory-failed")
+    val protected_canonical = _llvm_darwin_canonical_path_or_self(protected_archive)
     var snapshots: [text] = []
     var referenced_dirs: {text: bool} = {}
     for input in inputs:
         if not file_exists(input): return Err("darwin-link-input-missing:" + input)
+        val is_protected = protected_canonical != "" and
+            _llvm_darwin_canonical_path_or_self(input) == protected_canonical
         val input_size = file_size_raw(input)
         val digest = file_hash_sha256_or_shell(input)
         if digest.len() != 64: return Err("darwin-link-input-digest-failed:" + input)
@@ -216,18 +228,28 @@ fn _llvm_darwin_snapshot_link_inputs(
             return Err("darwin-link-input-snapshot-directory-failed:" + snapshot_dir)
         val snapshot_ready = file_exists(snapshot) and
             input_size >= 0 and file_size_raw(snapshot) == input_size and
-            (input != protected_archive or file_hash_sha256_or_shell(snapshot) == digest)
+            (not is_protected or file_hash_sha256_or_shell(snapshot) == digest)
         if not snapshot_ready:
-            val tmp_path = "{snapshot}.tmp.{getpid()}"
+            _llvm_darwin_snapshot_tmp_seq = _llvm_darwin_snapshot_tmp_seq + 1
+            val tmp_path = "{snapshot}.tmp.{getpid()}.{_llvm_darwin_snapshot_tmp_seq}"
             val _del_tmp = file_delete(tmp_path)
-            if not file_copy(input, tmp_path) or (input_size >= 0 and file_size_raw(tmp_path) != input_size):
+            if file_exists(tmp_path):
+                return Err("darwin-link-input-snapshot-copy-failed:" + input)
+            # Block-clone (CoW) non-protected inputs so staging avoids extra
+            # physical blocks and byte-copy I/O while keeping an independent
+            # inode (nlink == 1, immune to in-place source writes); keep
+            # byte-copy isolation for protected_archive and fall back to copy
+            # on unsupported filesystems, EXDEV, or symlink inputs (CLONE_NOFOLLOW).
+            val cloned = not is_protected and file_clone_extents(input, tmp_path)
+            val staged_ok = cloned or file_copy(input, tmp_path)
+            if not staged_ok or (input_size >= 0 and file_size_raw(tmp_path) != input_size):
                 val _rm_tmp = file_delete(tmp_path)
                 return Err("darwin-link-input-snapshot-copy-failed:" + input)
             if not file_rename(tmp_path, snapshot):
                 val _rm_tmp = file_delete(tmp_path)
                 if not file_exists(snapshot) or (input_size >= 0 and file_size_raw(snapshot) != input_size):
                     return Err("darwin-link-input-snapshot-copy-failed:" + input)
-        if input == protected_archive and file_hash_sha256_or_shell(snapshot) != digest:
+        if is_protected and file_hash_sha256_or_shell(snapshot) != digest:
             return Err("darwin-link-input-snapshot-digest-mismatch:" + input)
         val _touch = file_write(snapshot_dir + "/.last-use", "")
         snapshots.push(snapshot)
