@@ -42,9 +42,10 @@ use std.nogc_sync_mut.io.read_only_file_view.{
 use compiler.common.cache_contract.hash_algorithm_registry_v1.{HASH_ALGO_SHA256_V1,
     digest_v1_text, digest_v1_parse, digest_admits_identity_v1}
 use compiler.driver.cache.hash_digest_v1.{digest_v1_of_text}
-use compiler.driver.cache.module_tldr_sections_v1.{module_tldr_sections_of_source_v1,
+use compiler.driver.cache.module_tldr_sections_v1.{module_tldr_sections_of_lines_fast_v1,
+    module_tldr_split_lines_v1,
     module_tldr_sections_render_v1, module_tldr_sections_parse_v1, module_tldr_strip_pub_v1, module_tldr_paren_delta_v1,
-    module_tldr_calls_bare_param_v1, module_tldr_params_end_v1, module_tldr_fn_decl_v1, module_tldr_bare_param_names_v1,
+    module_tldr_line_uses_bare_param_v1, module_tldr_params_end_v1, module_tldr_fn_decl_v1, module_tldr_bare_param_names_v1,
     module_tldr_strip_line_comment_v1,
     module_tldr_scan_triple_state_v1 as _tldr_scan_triple_state_v1}
 use compiler.driver.cache.tldr_layout_v1.{tldr_publish_v1}
@@ -224,14 +225,16 @@ fn _tldr_line_starts_section_v1(word: text, decl: text) -> bool:
 # "no" here even though the parsed AST fact is true; its stub is refused by
 # module_surface_from_tldr_v1 (`untyped-fn` / `split-return-header`), so
 # importers stay on the source route.
-fn _tldr_calls_bare_param_v1(lines: [text]) -> bool:
+fn _tldr_calls_bare_param_v1(lines: [text], has_triple: bool) -> bool:
     var in_triple = false
     var header = ""
+    var active_bare: [text] = []
     var depth = 0
     var prev_ended_pipe = false
     for raw_line in lines:
         val was_in_triple = in_triple
-        in_triple = _tldr_scan_triple_state_v1(raw_line, in_triple)
+        if has_triple and (in_triple or raw_line.contains("\"\"\"")):
+            in_triple = _tldr_scan_triple_state_v1(raw_line, in_triple)
         # Outside a function with a bare parameter only a header matters, and
         # the comment scan runs only where there is a `#`.
         if header == "" and depth == 0 and not raw_line.contains("fn ") and not raw_line.contains("me "):
@@ -251,12 +254,14 @@ fn _tldr_calls_bare_param_v1(lines: [text]) -> bool:
             val decl = module_tldr_fn_decl_v1(line)
             if decl.starts_with("fn ") or decl.starts_with("me "):
                 header = decl
+                active_bare = []
                 prev_ended_pipe = false
                 depth = module_tldr_paren_delta_v1(line)
                 if depth > 0: continue
                 header_done = true
             elif not raw_line.starts_with(" ") and not raw_line.starts_with("\t"):
                 header = ""
+                active_bare = []
                 prev_ended_pipe = false
         if header == "": continue
         if header_done:
@@ -266,18 +271,22 @@ fn _tldr_calls_bare_param_v1(lines: [text]) -> bool:
             val tail = if open < 0: "" else: header.substring(module_tldr_params_end_v1(header, open)).trim()
             if bare.len() == 0 or not tail.contains(":"):
                 header = ""
+                active_bare = []
             elif not tail.ends_with(":"):
                 return true
+            else:
+                active_bare = bare
             continue
-        if module_tldr_calls_bare_param_v1(header, line): return true
-        if prev_ended_pipe and module_tldr_calls_bare_param_v1(header, "|> " + line): return true
+        if module_tldr_line_uses_bare_param_v1(active_bare, line): return true
+        if prev_ended_pipe and module_tldr_line_uses_bare_param_v1(active_bare, "|> " + line): return true
         prev_ended_pipe = line.ends_with("|>")
     false
 
 # Summary entries ("<kind>|<body>") of one module's own source, sorted.
 pub fn tldr_summary_entries_v1(module_id: text, source: text) -> [text]:
-    var out = module_tldr_sections_of_source_v1(source)
-    val lines = source.replace("\r\n", "\n").split("\n")
+    val has_triple = source.contains("\"\"\"")
+    val lines = module_tldr_split_lines_v1(source)
+    var out = module_tldr_sections_of_lines_fast_v1(lines, has_triple)
     var exported: [text] = []
     var use_stmts: [text] = []
     var impl_stmts: [text] = []
@@ -289,11 +298,13 @@ pub fn tldr_summary_entries_v1(module_id: text, source: text) -> [text]:
     var triple_in_section = false
     var triple_fallback_noted = false
     var li = 0
-    while li < lines.len():
+    val line_count = lines.len()
+    while li < line_count:
         val line = lines[li]
         li = li + 1
         if in_docstring:
-            in_docstring = _tldr_scan_triple_state_v1(line, true)
+            if line.contains("\"\"\""):
+                in_docstring = _tldr_scan_triple_state_v1(line, true)
             continue
         if in_triple_str:
             # Keep the conservative scalar-surface fallback for column-0
@@ -302,7 +313,8 @@ pub fn tldr_summary_entries_v1(module_id: text, source: text) -> [text]:
                     not line.starts_with(" ") and not line.starts_with("\t"):
                 out = _tldr_note_fallback_v1(module_id, "multiline-string", out)
                 triple_fallback_noted = true
-            in_triple_str = _tldr_scan_triple_state_v1(line, true)
+            if line.contains("\"\"\""):
+                in_triple_str = _tldr_scan_triple_state_v1(line, true)
             if not in_triple_str:
                 triple_in_section = false
                 triple_fallback_noted = false
@@ -313,16 +325,18 @@ pub fn tldr_summary_entries_v1(module_id: text, source: text) -> [text]:
             in_docstring = _tldr_scan_triple_state_v1(line, false)
             continue
         if line.starts_with(" ") or line.starts_with("\t"):
+            if has_triple and line.contains("\"\"\""):
+                in_triple_str = _tldr_scan_triple_state_v1(line, false)
+                if in_triple_str:
+                    triple_in_section = in_section_block
+                    triple_fallback_noted = false
+            continue
+        if has_triple and line.contains("\"\"\""):
             in_triple_str = _tldr_scan_triple_state_v1(line, false)
             if in_triple_str:
-                triple_in_section = in_section_block
-                triple_fallback_noted = false
-            continue
-        in_triple_str = _tldr_scan_triple_state_v1(line, false)
-        if in_triple_str:
-            out = _tldr_note_fallback_v1(module_id, "multiline-string", out)
-            triple_in_section = false
-            triple_fallback_noted = true
+                out = _tldr_note_fallback_v1(module_id, "multiline-string", out)
+                triple_in_section = false
+                triple_fallback_noted = true
         if line.starts_with("@"):
             in_section_block = false
             val attr_trimmed = line.trim()
@@ -457,7 +471,7 @@ pub fn tldr_summary_entries_v1(module_id: text, source: text) -> [text]:
         attrs = []
     if in_docstring:
         out = _tldr_note_fallback_v1(module_id, "unclosed-docstring", out)
-    if _tldr_calls_bare_param_v1(lines):
+    if _tldr_calls_bare_param_v1(lines, has_triple):
         out = _tldr_note_fallback_v1(module_id, "calls-bare-param", out)
     if in_triple_str and not triple_fallback_noted:
         out = _tldr_note_fallback_v1(module_id, "multiline-string", out)
