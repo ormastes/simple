@@ -1,0 +1,73 @@
+"""
+## Purpose and audience
+Pin when a vertical scrollbar takes width and how much. A box with
+`overflow:auto` always lost 15 px, also when its content fitted, and
+`scrollbar-width:thin` was ignored. Fitting, exactly fitting and overflowing
+content, min- and max-height, `scroll`, flex containers and a nested scroller
+are covered. Readers: layout maintainers.
+
+Expected rectangles: `getBoundingClientRect` in Chromium 148 (Electron
+42.5.0, Linux) for the same page at 1440x920, edges rounded to whole px.
+"""
+
+"""
+Traceability: REQ-BROWSER-ENGINE-SCROLLBAR-GUTTER-001 — a scroll container gives up the width of its scrollbar only when the scrollbar is there: 15 px, 10 px for `scrollbar-width: thin`, 0 for `none`.
+"""
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_layout_engine.spl 1%
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_layout_foundation.spl 1%
+use std.spec
+use std.nogc_sync_mut.io_runtime.{exit}
+use std.nogc_sync_mut.spec.{get_exit_code}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
+    simple_web_layout_debug_layout_by_id
+}
+
+# "id x y w h" of each box, joined by "; ".
+fn boxes(body: text, ids: [text]) -> text:
+    val html = "<!DOCTYPE html><html><body style='margin:0;font:16px/20px sans-serif'>" + body + "</body></html>"
+    var out = ""
+    for id in ids:  # cpu-lane-loop-ok: at most four probed boxes of a small page
+        val x = simple_web_layout_debug_layout_by_id(html, 1440, 920, id, "x")
+        val y = simple_web_layout_debug_layout_by_id(html, 1440, 920, id, "y")
+        val w = simple_web_layout_debug_layout_by_id(html, 1440, 920, id, "w")
+        val h = simple_web_layout_debug_layout_by_id(html, 1440, 920, id, "h")
+        val one = id + " " + x + " " + y + " " + w + " " + h
+        out = if out == "": one else: out + "; " + one
+    out
+
+describe "width of the vertical scrollbar in layout":
+    it "takes 15, 10 or 0 px when the content overflows":
+        expect(boxes("<div id='m' style='width:460px;height:60px;overflow:auto;'><div id='a' style='height:90px'></div></div>", ["m", "a"])).to_equal("m 0 0 460 60; a 0 0 445 90")
+        expect(boxes("<div id='m' style='width:460px;height:60px;overflow:auto;scrollbar-width:thin;'><div id='a' style='height:90px'></div></div>", ["m", "a"])).to_equal("m 0 0 460 60; a 0 0 450 90")
+        expect(boxes("<div id='m' style='width:460px;height:60px;overflow:auto;scrollbar-width:none;'><div id='a' style='height:90px'></div></div>", ["m", "a"])).to_equal("m 0 0 460 60; a 0 0 460 90")
+        expect(boxes("<div id='m' style='width:460px;height:60px;overflow:hidden;overflow-y:auto'><div id='a' style='height:90px'></div></div>", ["m", "a"])).to_equal("m 0 0 460 60; a 0 0 445 90")
+        expect(boxes("<div id='m' style='width:460px;height:60px;overflow:hidden;overflow-y:auto;scrollbar-width:thin'><div id='a' style='height:90px'></div></div>", ["m", "a"])).to_equal("m 0 0 460 60; a 0 0 450 90")
+        expect(boxes("<div id='m' style='width:460px;height:60px;box-sizing:border-box;padding:8px;overflow:auto'><div id='a' style='height:50px'></div></div>", ["m", "a"])).to_equal("m 0 0 460 60; a 8 8 429 50")
+
+    it "takes nothing when the content fits":
+        expect(boxes("<div id='m' style='width:460px;height:60px;overflow:auto;'><div id='a' style='height:40px'></div></div>", ["m", "a"])).to_equal("m 0 0 460 60; a 0 0 460 40")
+        expect(boxes("<div id='m' style='width:460px;height:60px;overflow:auto;scrollbar-width:thin;'><div id='a' style='height:40px'></div></div>", ["m", "a"])).to_equal("m 0 0 460 60; a 0 0 460 40")
+        expect(boxes("<div id='m' style='width:460px;height:60px;overflow:auto;scrollbar-width:none;'><div id='a' style='height:40px'></div></div>", ["m", "a"])).to_equal("m 0 0 460 60; a 0 0 460 40")
+        expect(boxes("<div id='m' style='width:460px;height:60px;overflow:auto'><div id='a' style='height:60px'></div></div>", ["m", "a"])).to_equal("m 0 0 460 60; a 0 0 460 60")
+        expect(boxes("<div id='m' style='width:460px;height:60px;overflow:auto'><div id='a'>Ag</div></div>", ["m", "a"])).to_equal("m 0 0 460 60; a 0 0 460 20")
+
+    it "follows max-height but never min-height":
+        expect(boxes("<div id='m' style='width:460px;max-height:60px;overflow:auto'><div id='a' style='height:90px'></div></div>", ["m", "a"])).to_equal("m 0 0 460 60; a 0 0 445 90")
+        expect(boxes("<div id='m' style='width:460px;max-height:60px;overflow:auto'><div id='a' style='height:40px'></div></div>", ["m", "a"])).to_equal("m 0 0 460 40; a 0 0 460 40")
+        expect(boxes("<div id='m' style='width:460px;min-height:60px;overflow:auto'><div id='a' style='height:40px'></div></div>", ["m", "a"])).to_equal("m 0 0 460 60; a 0 0 460 40")
+        expect(boxes("<div id='m' style='width:460px;min-height:60px;overflow:auto'><div id='a' style='height:90px'></div></div>", ["m", "a"])).to_equal("m 0 0 460 90; a 0 0 460 90")
+
+    it "is always there for overflow-y scroll":
+        expect(boxes("<div id='m' style='width:460px;height:60px;overflow:hidden;overflow-y:scroll'><div id='a' style='height:40px'></div></div>", ["m", "a"])).to_equal("m 0 0 460 60; a 0 0 445 40")
+        expect(boxes("<div id='m' style='width:460px;height:60px;overflow-y:scroll;scrollbar-width:thin'><div id='a' style='height:40px'></div></div>", ["m", "a"])).to_equal("m 0 0 460 60; a 0 0 450 40")
+
+    it "works in flex containers":
+        expect(boxes("<div id='m' style='display:flex;flex-direction:column;width:460px;height:60px;overflow:auto'><div id='a' style='height:90px;flex-shrink:0'></div></div>", ["m", "a"])).to_equal("m 0 0 460 60; a 0 0 445 90")
+        expect(boxes("<div id='m' style='display:flex;flex-direction:column;width:460px;height:60px;overflow:auto'><div id='a' style='height:40px'></div></div>", ["m", "a"])).to_equal("m 0 0 460 60; a 0 0 460 40")
+        expect(boxes("<div id='m' style='display:flex;flex-direction:column;width:460px;max-height:60px;overflow:auto;scrollbar-width:thin'><div id='a' style='height:90px;flex-shrink:0'></div></div>", ["m", "a"])).to_equal("m 0 0 460 60; a 0 0 450 90")
+        expect(boxes("<div id='m' style='display:flex;width:460px;height:60px;overflow:auto'><div id='a' style='flex:1;height:90px'></div></div>", ["m", "a"])).to_equal("m 0 0 460 60; a 0 0 445 90")
+
+    it "is not inherited by a nested scroller":
+        expect(boxes("<div id='m' style='width:460px;height:60px;overflow:auto;scrollbar-width:thin'><div id='a' style='height:20px'></div><div id='b' style='height:30px;overflow:auto'><div id='c' style='height:50px'></div></div></div>", ["m", "a", "b", "c"])).to_equal("m 0 0 460 60; a 0 0 460 20; b 0 20 460 30; c 0 20 445 50")
+
+exit(get_exit_code())
