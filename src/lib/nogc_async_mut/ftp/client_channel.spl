@@ -7,11 +7,14 @@
 use std.common.crypto.secure_memory.{secure_zero_u8_slots}
 use std.common.ftp.command.{ftp_command_render}
 use std.common.ftp.reply.{FtpReply, FtpReplyReader, ftp_reply_text}
-use std.common.ftp.wire_text.{FTP_MAX_LINE_BYTES, ftp_display_text, ftp_text_line_safe}
+use std.common.ftp.wire_text.{FTP_MAX_LINE_BYTES, ftp_decimal_text, ftp_display_text, ftp_text_line_safe}
 use std.common.io.types.{IoError}
 use std.common.text_bytes.{text_to_bytes}
 use std.nogc_async_mut.ftp.client_errors.{ftp_reply_error, ftp_reply_says_absent, ftp_reset_error, ftp_timeout_error, ftp_wait_text}
 use std.nogc_async_mut.io.driver.{TcpPeerProbe, probe_tcp_peer}
+use std.nogc_async_mut.net_service.client.{
+    NetClient, NetErrorKind, NetStep, net_client_limits_default, net_target_plain
+}
 use std.nogc_sync_mut.fs_driver.error.{FsError}
 use std.nogc_sync_mut.io.tcp.{TcpStream}
 use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_u8_array}
@@ -110,26 +113,59 @@ fn _write_piece(stream: TcpStream, data: [u8], at: i64, end: i64, secret: bool) 
     ftp_release_chunk(piece)
     sent
 
+fn _split_dial_host_port(addr: text) -> (text, i64):
+    val colon = addr.last_index_of(":")
+    val host = if colon < 0: addr else: addr.substring(0, colon)
+    val port = if colon < 0: 21 else: ftp_decimal_text(addr.substring(colon + 1, addr.byte_len()), 65535)
+    if host == "" or port < 1:
+        return ("", -1)
+    (host, port)
+
+fn _map_net_dial_error(kind: NetErrorKind) -> FsError:
+    match kind:
+        case NetErrorKind.Timeout: ftp_timeout_error()
+        case NetErrorKind.NameNotFound: FsError.NotFound
+        case NetErrorKind.Invalid: FsError.NotFound
+        case NetErrorKind.Cancelled: FsError.Interrupted
+        case _: ftp_reset_error()
+
 pub class FtpDial:
-    """Opens a TCP connection without blocking via `TcpStream.connect_start` and
-    `TcpStream.connect_poll`."""
+    """Opens a TCP connection (with non-blocking name lookup and connect)
+    through `NetClient`, then hands the connected descriptor to `stream`."""
     stream: TcpStream                         # when poll() was Done
+    _net: NetClient
+    _handle: i64                              # 0: no active NetClient connect
     _addr: text
+    _peer_addr: text                          # resolved "a.b.c.d:port" when Done
     _until: i64
-    _pending_fd: i64
 
     static fn new() -> FtpDial:
-        FtpDial(stream: TcpStream.from_accepted_fd(-1), _addr: "", _until: 0, _pending_fd: -1)
+        FtpDial(
+            stream: TcpStream.from_accepted_fd(-1),
+            _net: NetClient.standalone(net_client_limits_default()),
+            _handle: 0,
+            _addr: "",
+            _peer_addr: "",
+            _until: 0
+        )
+
+    fn peer_addr() -> text:
+        self._peer_addr
 
     me close():
-        if self._pending_fd >= 0:
-            val fd = self._pending_fd
-            self._pending_fd = -1
-            val _closed = TcpStream.from_accepted_fd(fd).close()
+        if self._handle != 0:
+            val h = self._handle
+            self._handle = 0
+            self._net.cancel(h)
+        self._net.shutdown()
+        self._peer_addr = ""
 
     me start(addr: text, timeout_ms: i64):
         self.close()
+        if self._net.ended:
+            self._net = NetClient.standalone(net_client_limits_default())
         self._addr = addr
+        self._peer_addr = ""
         self._until = time_now_monotonic_ms() + timeout_ms
 
     me poll() -> Result<FtpTurn, FsError>:
@@ -138,25 +174,45 @@ pub class FtpDial:
         if left <= 0:
             self.close()
             return Err(ftp_timeout_error())
-        if self._pending_fd < 0:
-            val fd = TcpStream.connect_start(self._addr)
-            if fd < 0:
-                return Err(ftp_reset_error())
-            self._pending_fd = fd
-        val state = TcpStream.connect_poll(self._pending_fd)
-        if state == 0:
-            return Ok(FtpTurn.Waiting)
-        if state < 0:
-            self.close()
-            return Err(ftp_reset_error())
-        val fd = self._pending_fd
-        self._pending_fd = -1
-        val opened = TcpStream.from_accepted_fd(fd)
-        if opened.enable_nonblocking().is_err():
-            opened.close()
-            return Err(ftp_reset_error())
-        self.stream = opened
-        Ok(FtpTurn.Done)
+        if self._handle == 0:
+            val (host, port) = _split_dial_host_port(self._addr)
+            if host == "" or port < 1:
+                self.close()
+                return Err(FsError.NotFound)
+            match self._net.begin_connect(net_target_plain(host, port, left)):
+                case Err(err):
+                    self.close()
+                    return Err(_map_net_dial_error(err.kind))
+                case Ok(h):
+                    self._handle = h
+        match self._net.step(self._handle, 0):
+            case NetStep.Pending: Ok(FtpTurn.Waiting)
+            case NetStep.Failed:
+                val mapped = match self._net.result(self._handle):
+                    case Err(err): _map_net_dial_error(err.kind)
+                    case Ok(_): ftp_reset_error()
+                self.close()
+                Err(mapped)
+            case NetStep.Done:
+                val conn_res = self._net.result_connect(self._handle)
+                self._handle = 0
+                match conn_res:
+                    case Err(err):
+                        self.close()
+                        Err(_map_net_dial_error(err.kind))
+                    case Ok(conn):
+                        val resolved = self._net.peer_addr(conn)
+                        val fd = self._net.take_descriptor(conn)
+                        self._net.shutdown()
+                        if fd < 0:
+                            return Err(ftp_reset_error())
+                        val opened = TcpStream.from_accepted_fd(fd)
+                        if opened.enable_nonblocking().is_err():
+                            opened.close()
+                            return Err(ftp_reset_error())
+                        self._peer_addr = resolved
+                        self.stream = opened
+                        Ok(FtpTurn.Done)
 
 pub class FtpControl:
     """The control connection. ask() a command, then poll() until Done and
