@@ -5815,8 +5815,57 @@ impl MirLowering:
             # that is not a flat runtime word -- the ensure_option_handle
             # rule): a `d.get(k)` word over bool is not a handle and takes
             # the flat-bool arm below; over f64 it is a handle.
-            if self.presence_word_bit(local.id) >= 0:
-                return None
+            val presence_bit = self.presence_word_bit(local.id)
+            if presence_bit >= 0:
+                # A presence-carrying scalar word (`x.?` bound to a name or
+                # from a generic call, or `r.ok`/`r.err`): presence comes from
+                # the bit (never from the word, whose absent sentinel 3 or
+                # present false=0/19 would mislead), and the payload is decoded
+                # from the raw word cleanly according to its semantic type.
+                val present = LocalId(id: presence_bit)
+                var scalar_payload = local
+                var scalar_kind = 3
+                var is_bool_presence = false
+                match option_type.kind:
+                    case HirTypeKind.Optional(pres_inner):
+                        match pres_inner.kind:
+                            case HirTypeKind.Bool: is_bool_presence = true
+                            case _: ()
+                    case _: ()
+                val pres_word_ty = self.local_mir_type_of(local)
+                if is_bool_presence:
+                    var already_bool = false
+                    if val pwt = pres_word_ty:
+                        if pwt.kind == MirTypeKind.Bool:
+                            already_bool = true
+                    if not already_bool:
+                        scalar_payload = self.enum_payload_value(local, MirType.bool())
+                elif is_f32:
+                    var f32_mir_kind = 0
+                    if val pwt = pres_word_ty:
+                        match pwt.kind:
+                            case MirTypeKind.F32: f32_mir_kind = 1
+                            case MirTypeKind.F64: f32_mir_kind = 2
+                            case _: ()
+                    if f32_mir_kind == 1:
+                        var b_f32_w = self.builder
+                        scalar_payload = b_f32_w.emit_cast(mir_operand_copy(local), MirType.f64())
+                        self.builder = b_f32_w
+                    elif f32_mir_kind == 0:
+                        var b_f32_p = self.builder
+                        scalar_payload = b_f32_p.emit_bitcast(mir_operand_copy(local), MirType.f64())
+                        self.builder = b_f32_p
+                    scalar_kind = 5
+                else:
+                    var already_f64 = false
+                    if val pwt = pres_word_ty:
+                        if pwt.kind == MirTypeKind.F64:
+                            already_f64 = true
+                    if not already_f64:
+                        var b_f64_p = self.builder
+                        scalar_payload = b_f64_p.emit_bitcast(mir_operand_copy(local), MirType.f64())
+                        self.builder = b_f64_p
+                return Some(mir_operand_copy(self.render_option_by_presence(present, scalar_payload, scalar_kind, bare, "")))
             # An already-decoded scalar word (a plain f64 / f32 / bool local)
             # is not an Optional handle.
             if val word_ty = self.local_mir_type_of(local):
@@ -8730,7 +8779,18 @@ impl MirLowering:
             # triggers) does add to moved_now, closing that gap.
             # The Ret operand carries the transfer itself, exactly once.
             # No intermediate Move plus second consuming operand is needed.
-            val ret_operand = self.ownership_return_operand(result, rv)
+            var ret_value_local = result
+            val ret_sig_builder = self.builder
+            match ret_sig_builder.current_function:
+                case Some(ret_sig_fn):
+                    if ret_sig_fn.signature.return_type.kind == MirTypeKind.I64:
+                        if val res_mir_ty = self.local_mir_type_of(ret_value_local):
+                            if res_mir_ty.kind == MirTypeKind.Bool:
+                                var b_ret_bool = self.builder
+                                ret_value_local = b_ret_bool.emit_cast(mir_operand_copy(ret_value_local), MirType.i64())
+                                self.builder = b_ret_bool
+                case None: ()
+            val ret_operand = self.ownership_return_operand(ret_value_local, rv)
             br = self.builder
             val ret_box: MirOperand? = Some(ret_operand)
             br.terminate_return(ret_box)
@@ -14475,11 +14535,12 @@ impl MirLowering:
                         case HirTypeKind.Int(64, false):
                             # The word is the opened u64 (or nil): as an i64 the
                             # binder of `if val v = xs.last()` printed negative.
-                            # A `T` payload stays a tagged word.
-                            if not self.static_optional_payload_is_type_param(base):
+                            # An `if val` binder over a `T` payload stays tagged,
+                            # while explicit `first_of(u).?` keeps its u64 type.
+                            if not expr.implicit_option_binding or not self.static_optional_payload_is_type_param(base):
                                 result_type = MirType(kind: MirTypeKind.U64)
                         case HirTypeKind.Char:
-                            if not self.static_optional_payload_is_type_param(base):
+                            if not expr.implicit_option_binding or not self.static_optional_payload_is_type_param(base):
                                 result_type = MirType(kind: MirTypeKind.Char)
                         case HirTypeKind.Named(exists_struct_symbol, _):
                             val exists_nominal_kind = enum_payload_nominal_kind(exists_struct_symbol, self.symbols)
@@ -14633,7 +14694,7 @@ impl MirLowering:
                                                 case _: ()
                             case _: ()
                     val erased_inner_opt = self.option_inner_hir_type_for_local(base, base_local)
-                    val exists_needs_erased_rebox = not exists_expr_inner_is_concrete and self.static_optional_payload_is_type_param(base) and not self.native_trait_concrete_option_locals.contains(base_local.id)
+                    val exists_needs_erased_rebox = expr.implicit_option_binding and not exists_expr_inner_is_concrete and self.static_optional_payload_is_type_param(base) and not self.native_trait_concrete_option_locals.contains(base_local.id)
                     var exists_decode_type = result_type
                     if not exists_needs_erased_rebox:
                         if val opt_u64_inner = erased_inner_opt:
@@ -14863,16 +14924,19 @@ impl MirLowering:
                 elif val uw_base_mir_type = self.local_mir_type_of(uw_base_local):
                     uw_result_type = uw_base_mir_type
 
-                var b_uw_chk = self.builder
-                val is_some_uw_op = MirOperand(kind: MirOperandKind.Const(
-                    MirConstValue.Str("rt_is_some"),
-                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(
-                        params: [MirType.i64()], return_type: MirType.bool(), is_variadic: false
-                    )))
-                ), call_origin: MirCallOrigin.Runtime)
-                val is_some_uw_res = b_uw_chk.emit_call(is_some_uw_op, [mir_operand_copy(uw_base_local)], MirType.bool())
-                self.builder = b_uw_chk
-                val is_some_uw_local = is_some_uw_res ?? LocalId(id: 0)
+                val uw_presence_bit = self.presence_word_bit(uw_base_local.id)
+                var is_some_uw_local = LocalId(id: uw_presence_bit)
+                if uw_presence_bit < 0:
+                    var b_uw_chk = self.builder
+                    val is_some_uw_op = MirOperand(kind: MirOperandKind.Const(
+                        MirConstValue.Str("rt_is_some"),
+                        MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+                            params: [MirType.i64()], return_type: MirType.bool(), is_variadic: false
+                        )))
+                    ), call_origin: MirCallOrigin.Runtime)
+                    val is_some_uw_res = b_uw_chk.emit_call(is_some_uw_op, [mir_operand_copy(uw_base_local)], MirType.bool())
+                    self.builder = b_uw_chk
+                    is_some_uw_local = is_some_uw_res ?? LocalId(id: 0)
 
                 var b_split_uw = self.builder
                 val some_block_uw = b_split_uw.new_block(Some("force_unwrap_some"))
@@ -14885,15 +14949,42 @@ impl MirLowering:
                 var b_some_uw = self.builder
                 b_some_uw.switch_to_block(some_block_uw)
                 self.builder = b_some_uw
-                var some_val_uw = self.option_payload_or_self(uw_base_local)
-                if uw_is_text:
-                    some_val_uw = self.option_text_value(some_val_uw, uw_result_type)
-                elif not is_erased_type_param_bang and self.is_runtime_value_local(uw_base_local.id) and not self.option_value_locals.contains(uw_base_local.id):
-                    some_val_uw = self.decode_runtime_value(some_val_uw, uw_result_type)
-                elif uw_is_bool:
-                    some_val_uw = self.option_bool_value(some_val_uw)
+                var some_val_uw = uw_base_local
+                if uw_presence_bit >= 0:
+                    # A presence-carrying word (`val y = n.first().?`, `d.get(k)`,
+                    # `r.ok`) is already unwrapped: branch on the presence bit
+                    # (never `rt_is_some(3)`) and decode only raw-word scalar
+                    # carriers that are not yet in `uw_result_type`.
+                    if self.is_decoded_text_option_local(uw_base_local.id):
+                        ()
+                    elif uw_is_text:
+                        some_val_uw = self.option_text_value(uw_base_local, uw_result_type)
+                    elif not is_erased_type_param_bang and self.is_runtime_value_local(uw_base_local.id) and not self.option_value_locals.contains(uw_base_local.id):
+                        some_val_uw = self.decode_runtime_value(uw_base_local, uw_result_type)
+                    elif uw_is_bool:
+                        var uw_already_bool = false
+                        if val uw_bt = self.local_mir_type_of(uw_base_local):
+                            if uw_bt.kind == MirTypeKind.Bool:
+                                uw_already_bool = true
+                        if not uw_already_bool:
+                            some_val_uw = self.option_bool_value(uw_base_local)
+                    elif uw_result_type.kind == MirTypeKind.F64 or uw_result_type.kind == MirTypeKind.F32:
+                        var uw_already_flt = false
+                        if val uw_ft = self.local_mir_type_of(uw_base_local):
+                            if uw_ft.kind == uw_result_type.kind:
+                                uw_already_flt = true
+                        if not uw_already_flt:
+                            some_val_uw = self.enum_payload_value(uw_base_local, uw_result_type)
                 else:
-                    some_val_uw = self.enum_payload_value(some_val_uw, uw_result_type)
+                    some_val_uw = self.option_payload_or_self(uw_base_local)
+                    if uw_is_text:
+                        some_val_uw = self.option_text_value(some_val_uw, uw_result_type)
+                    elif not is_erased_type_param_bang and self.is_runtime_value_local(uw_base_local.id) and not self.option_value_locals.contains(uw_base_local.id):
+                        some_val_uw = self.decode_runtime_value(some_val_uw, uw_result_type)
+                    elif uw_is_bool:
+                        some_val_uw = self.option_bool_value(some_val_uw)
+                    else:
+                        some_val_uw = self.enum_payload_value(some_val_uw, uw_result_type)
                 if val payload_type_uw = uw_inner_type:
                     match payload_type_uw.kind:
                         case HirTypeKind.Tuple(_):

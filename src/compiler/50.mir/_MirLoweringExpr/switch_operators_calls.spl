@@ -10500,9 +10500,23 @@ impl MirLowering:
             case _:
                 None
 
+    me lower_predicate_body_v1(body: HirExpr) -> LocalId:
+        """Lower a predicate callback body (`filter`, `any`, `all`, `count`,
+        `find`) in condition position so `x.?` yields its presence bool rather
+        than the raw payload-or-nil word (`RT_NIL` = 3, which tested nonzero)."""
+        val bool_ty = HirType(kind: HirTypeKind.Bool, span: body.span)
+        val typed_body = exists_result_typed_v1(body, bool_ty)
+        if hir_join_has_exists_arm_v1(typed_body):
+            return self.lower_bool_place_join_v1(typed_body, bool_ty)
+        self.kept_exists_bool_slot_v1(self.lower_cond_operand(typed_body), bool_ty)
+
     me lower_inline_lambda_with_locals(params: [HirParam], body: HirExpr, arg_locals: [LocalId]) -> LocalId:
         """Lower a lambda body at its call site with already-lowered args."""
         self.lower_inline_lambda_body_with_locals(params, body, arg_locals, [], {})
+
+    me lower_inline_predicate_with_locals(params: [HirParam], body: HirExpr, arg_locals: [LocalId]) -> LocalId:
+        """Lower a predicate lambda body at its call site in condition position."""
+        self.lower_inline_lambda_body_with_locals(params, body, arg_locals, [], {}, true)
 
     me bind_lambda_snapshot_v1(params: [HirParam], body: HirExpr, snap: Dict<i64, LocalId>):
         """Bind each free variable of a lambda to its copy in `snap`."""
@@ -10527,7 +10541,8 @@ impl MirLowering:
         body: HirExpr,
         arg_locals: [LocalId],
         arg_exprs: [HirCallArg],
-        snap: Dict<i64, LocalId>
+        snap: Dict<i64, LocalId>,
+        as_predicate: bool = false
     ) -> LocalId:
         """Bind capture snapshot (if any) and parameters, snapshotting mutable/escaping
         value-struct parameters so caller storage keeps value semantics (todo 900),
@@ -10573,7 +10588,10 @@ impl MirLowering:
                                     copy_actual_inners.push(self.rsf_last_copied_struct_inner_tree_v1())
                     self.bind_local(pid, bound_local)
             pi = pi + 1
-        val result = self.lower_expr(body)
+        val result = if as_predicate:
+            self.lower_predicate_body_v1(body)
+        else:
+            self.lower_expr(body)
         self.local_symbol_ids = saved_ids
         self.local_symbol_values = saved_values
         self.local_symbol_index_slots = saved_index_slots
@@ -11346,10 +11364,10 @@ impl MirLowering:
                 case _: ()
         {}
 
-    me lower_lambda_value(lam: HirExpr, runtime_any_abi: bool = false, param_records: [text] = []) -> MirOperand?:
+    me lower_lambda_value(lam: HirExpr, runtime_any_abi: bool = false, param_records: [text] = [], predicate_return: bool = false) -> MirOperand?:
         # Builtin word callbacks and contextual tagged callbacks have distinct
         # boundaries. Declaration-owned slots use the typed entry below.
-        self.lower_lambda_value_for_type(lam, None, runtime_any_abi, param_records)
+        self.lower_lambda_value_for_type(lam, None, runtime_any_abi, param_records, None, false, -1, false, predicate_return)
 
     me erased_callback_record_bindings_for_call(args: [HirCallArg], call_param_types: [HirType], lowered: [MirOperand]) -> Dict<text, text>:
         """Binder name -> struct layout key, from every positional argument
@@ -12910,7 +12928,7 @@ impl MirLowering:
                 None
             case _: None
 
-    me lower_lambda_value_for_type(lam: HirExpr, declared: HirType?, runtime_any_abi: bool = false, param_records: [text] = [], erased_opt_ret_inner: HirType? = None, erased_opt_ret_auto: bool = false, self_symbol_id: i64 = -1, any_result_passes: bool = false) -> MirOperand?:
+    me lower_lambda_value_for_type(lam: HirExpr, declared: HirType?, runtime_any_abi: bool = false, param_records: [text] = [], erased_opt_ret_inner: HirType? = None, erased_opt_ret_auto: bool = false, self_symbol_id: i64 = -1, any_result_passes: bool = false, predicate_return: bool = false) -> MirOperand?:
         if runtime_any_abi and declared != None:
             self.error_fatal("lambda cannot combine declared and contextual tagged ABI authority", Some(lam.span))
             return None
@@ -13558,11 +13576,14 @@ impl MirLowering:
                 # `return` converts its value by the declared result, which it finds
                 # by the symbol of the current function.
                 if val typed_return = declared_return: lw.fn_return_types[gen_symbol.id] = typed_return
+                elif predicate_return: lw.fn_return_types[gen_symbol.id] = HirType(kind: HirTypeKind.Bool, span: lam.span)
                 _erased_lambda_opt_ret_inner_v1 = erased_opt_ret_inner
                 _erased_lambda_opt_ret_auto_v1 = erased_opt_ret_auto
                 var result: LocalId = 0
                 if val typed_return = declared_return:
                     result = lw.lower_expr_for_slot(body, typed_return)
+                elif predicate_return:
+                    result = lw.lower_predicate_body_v1(body)
                 else:
                     result = lw.lower_expr(body)
                 _erased_lambda_opt_ret_inner_v1 = saved_opt_ret_inner
@@ -13677,6 +13698,10 @@ impl MirLowering:
                         # effects, but LLVM requires an operand-free Ret.
                         b2.terminate_return(None)
                     else:
+                        if return_type.kind == MirTypeKind.I64:
+                            if val res_mir_ty = lw.local_mir_type_of(result):
+                                if res_mir_ty.kind == MirTypeKind.Bool:
+                                    result = b2.emit_cast(mir_operand_copy(result), MirType.i64())
                         b2.terminate_return(Some(mir_operand_copy(result)))
                 lw.builder = b2
                 var b3 = lw.builder

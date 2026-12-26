@@ -1969,18 +1969,12 @@ impl MirLowering:
             elif val receiver_mir_type_uw = self.local_mir_type_of(receiver_local):
                 unwrap_result_type = receiver_mir_type_uw
 
-            # An integer word with a presence bit (`d.get(k)` over ints) is
-            # already its decoded payload: branch on the bit and take the word
-            # as is. rt_is_some read a stored 3 as nil, and the decode below
-            # ran a second time (4 >> 3 == 0). Other payloads keep their own
-            # recovery path (`.?` may re-box an erased int).
+            # A presence-carrying word (`d.get(k)`, `val y = n.first().?`,
+            # `r.ok`) is already unwrapped: branch on its presence bit (never
+            # `rt_is_some(3)`) and decode only raw-word scalar carriers that are
+            # not yet in `unwrap_result_type`.
             # doc/08_tracking/bug/native_option_method_ignores_dict_get_presence_bit_2026-12-04.md
-            var uw_payload_is_int = false
-            if val uw_inner_kind = inner_type_uw:
-                match uw_inner_kind.kind:
-                    case HirTypeKind.Int(_, _) | HirTypeKind.TypeParam(_, _): uw_payload_is_int = true
-                    case _: ()
-            val uw_presence_bit = if uw_payload_is_int and not self.is_decoded_text_option_local(receiver_local.id): self.presence_word_bit(receiver_local.id) else: -1
+            val uw_presence_bit = self.presence_word_bit(receiver_local.id)
             var is_some_uw_local = LocalId(id: uw_presence_bit)
             if uw_presence_bit < 0:
                 var b_uw_chk = self.builder
@@ -2006,7 +2000,28 @@ impl MirLowering:
             b_some_uw.switch_to_block(some_block_uw)
             self.builder = b_some_uw
             var some_val_uw = receiver_local
-            if uw_presence_bit < 0:
+            if uw_presence_bit >= 0:
+                if self.is_decoded_text_option_local(receiver_local.id):
+                    ()
+                elif unwrap_is_text:
+                    some_val_uw = self.option_text_value(receiver_local, unwrap_result_type)
+                elif not is_erased_type_param_unwrap and self.is_runtime_value_local(receiver_local.id) and not self.option_value_locals.contains(receiver_local.id):
+                    some_val_uw = self.decode_runtime_value(receiver_local, unwrap_result_type)
+                elif unwrap_is_bool:
+                    var uw_already_bool = false
+                    if val uw_bt = self.local_mir_type_of(receiver_local):
+                        if uw_bt.kind == MirTypeKind.Bool:
+                            uw_already_bool = true
+                    if not uw_already_bool:
+                        some_val_uw = self.option_bool_value(receiver_local)
+                elif unwrap_result_type.kind == MirTypeKind.F64 or unwrap_result_type.kind == MirTypeKind.F32:
+                    var uw_already_flt = false
+                    if val uw_ft = self.local_mir_type_of(receiver_local):
+                        if uw_ft.kind == unwrap_result_type.kind:
+                            uw_already_flt = true
+                    if not uw_already_flt:
+                        some_val_uw = self.enum_payload_value(receiver_local, unwrap_result_type)
+            else:
                 some_val_uw = self.option_payload_or_self(receiver_local)
                 if unwrap_is_text:
                     some_val_uw = self.option_text_value(some_val_uw, unwrap_result_type)
@@ -8357,7 +8372,7 @@ impl MirLowering:
                             return self.lower_array_filter_core(unresolved_receiver_local, None, 0, false, false, filter_elem_type, Some(args[0].value))
                         if self.hof_float_lambda_returns_v1(args[0].value, filter_elem_type):
                             return self.hof_return_refused_v1(method, args[0].value)
-                        val filter_lambda_operand = self.lower_lambda_value(self.optional_element_callback_v1(unresolved_receiver_local, args[0].value), false, [self.hof_element_param_v1(unresolved_receiver_local)])
+                        val filter_lambda_operand = self.lower_lambda_value(self.optional_element_callback_v1(unresolved_receiver_local, args[0].value), false, [self.hof_element_param_v1(unresolved_receiver_local)], true)
                         if val filter_lam_op = filter_lambda_operand:
                             return self.lower_array_filter(unresolved_receiver_local, filter_lam_op, filter_elem_type)
                         # A predicate held in a variable/param
@@ -8383,7 +8398,7 @@ impl MirLowering:
                             return self.lower_array_any_all(unresolved_receiver_local, any_all_elem_type, args[0].value, None, method == "any")
                         if self.hof_float_lambda_returns_v1(args[0].value, any_all_elem_type):
                             return self.hof_return_refused_v1(method, args[0].value)
-                        val any_all_lambda_operand = self.lower_lambda_value(self.optional_element_callback_v1(unresolved_receiver_local, args[0].value), false, [self.hof_element_param_v1(unresolved_receiver_local)])
+                        val any_all_lambda_operand = self.lower_lambda_value(self.optional_element_callback_v1(unresolved_receiver_local, args[0].value), false, [self.hof_element_param_v1(unresolved_receiver_local)], true)
                         if val any_all_lam_op = any_all_lambda_operand:
                             return self.lower_array_any_all(unresolved_receiver_local, any_all_elem_type, args[0].value, Some(any_all_lam_op), method == "any")
                     if method == "count":
@@ -10951,7 +10966,7 @@ impl MirLowering:
         a lifted predicate returns."""
         match predicate.kind:
             case HirExprKind.Lambda(params, body, _):
-                val answer = self.lower_inline_lambda_with_locals(params, body, [elem_raw])
+                val answer = self.lower_inline_predicate_with_locals(params, body, [elem_raw])
                 var b = self.builder
                 val word = b.emit_cast(mir_operand_copy(answer), MirType.i64())
                 self.builder = b
@@ -11367,12 +11382,16 @@ impl MirLowering:
 
         var pred_raw: LocalId = 0
         if val inline_predicate = in_place:
-            val inline_owner = self.array_hof_element_record_owner(arr)
-            val is_pointer_elem = inline_owner != "" or self.hof_element_is_pointer_word_v1(arr, elem_type)
-            val inline_elem = if is_pointer_elem and self.mir_type_is_integer(elem_type): elem_word else: self.decode_runtime_value(elem_word, elem_type)
-            if inline_owner != "":
-                self.struct_value_syms[inline_elem.id] = inline_owner
-            self.hof_remember_inline_element_hir_v1(arr, inline_elem, elem_type)
+            val inline_elem = if val optional_element = self.scalar_optional_element_type(arr):
+                self.optional_slot_value_v1(elem_word, optional_element)
+            else:
+                val inline_owner = self.array_hof_element_record_owner(arr)
+                val is_pointer_elem = inline_owner != "" or self.hof_element_is_pointer_word_v1(arr, elem_type)
+                val decoded_inline = if is_pointer_elem and self.mir_type_is_integer(elem_type): elem_word else: self.decode_runtime_value(elem_word, elem_type)
+                if inline_owner != "":
+                    self.struct_value_syms[decoded_inline.id] = inline_owner
+                self.hof_remember_inline_element_hir_v1(arr, decoded_inline, elem_type)
+                decoded_inline
             pred_raw = self.hof_inline_predicate_v1(inline_predicate, inline_elem)
         elif has_pred_value:
             pred_raw = self.emit_function_value_call(pred_value, [mir_operand_copy(elem_raw)],
@@ -11541,7 +11560,7 @@ impl MirLowering:
                 return self.lower_array_count_v1(arr, count_elem_type, pred_expr, None, 0, false)
             if self.hof_float_lambda_returns_v1(pred_expr, count_elem_type):
                 return self.hof_return_refused_v1("count", pred_expr)
-            val count_lambda_operand = self.lower_lambda_value(self.optional_element_callback_v1(arr, pred_expr), false, [self.hof_element_param_v1(arr)])
+            val count_lambda_operand = self.lower_lambda_value(self.optional_element_callback_v1(arr, pred_expr), false, [self.hof_element_param_v1(arr)], true)
             if val count_lam_op = count_lambda_operand:
                 return self.lower_array_count_v1(arr, count_elem_type, pred_expr, Some(count_lam_op), 0, false)
         val pred_local = self.lower_expr(pred_expr)
