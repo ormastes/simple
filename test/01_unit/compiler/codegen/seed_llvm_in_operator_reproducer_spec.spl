@@ -1,0 +1,46 @@
+# @tag: unit, compiler, llvm
+# @req REQ-SSPEC-UNIT
+# @cover src/compiler_rust/compiler/src/codegen/llvm/functions.rs
+# bug: doc/08_tracking/bug/db/seed_llvm_in_operator_result_is_wrong_bool_2026-12-24.sdn
+"""
+Reproducer for seed_llvm_in_operator_result_is_wrong_bool_2026-12-24.
+
+Verifies `x in dict` and `not (x in dict)` lowered by the Rust seed LLVM
+backend evaluate to canonical 0/1 booleans rather than returning the needle.
+"""
+
+use std.spec.{describe, it, expect, skip}
+use std.io_runtime.{process_run, env_get}
+
+fn compiler_binary() -> text:
+    val spec_compiler = env_get("SIMPLE_SPEC_COMPILER")
+    if spec_compiler != "":
+        return spec_compiler
+    val configured = env_get("SIMPLE_BINARY")
+    if configured != "":
+        return configured
+    val alt = env_get("SIMPLE_BIN")
+    if alt != "":
+        return alt
+    "bin/simple"
+
+describe "seed LLVM membership operator reproducer":
+    it "produces canonical bool results for llvm_in_result.spl":
+        val mk = process_run("mktemp", ["-d"])
+        expect(mk[2]).to_equal(0)
+        val dir = mk[0].trim()
+        val exe = "{dir}/main.bin"
+        val built = process_run("env", ["SIMPLE_NATIVE_BUILD_RUST=1", "SIMPLE_RUST_SEED_WARNING=0", compiler_binary(), "native-build", "--backend", "llvm", "--entry-closure", "test/fixtures/repro/bugclose_c1/llvm_in_result.spl", "--clean", "--cache-dir", "{dir}/cache", "-o", exe])
+        if built[2] != 0:
+            val msg = "{built[0]}{built[1]}"
+            process_run("rm", ["-rf", dir])
+            if msg.contains("without the 'llvm' cargo feature"):
+                skip("seed llvm membership reproducer", "seed built without the 'llvm' cargo feature")
+                return
+            expect(msg).to_equal("build succeeded")
+            return
+        val ran = process_run(exe, [])
+        process_run("rm", ["-rf", dir])
+        expect(ran[2]).to_equal(0)
+        val expected = "print false not true\nin 0\ncontains_key 0\narr 0\nhit 1\nhit == true true\ncmp 0\n"
+        expect(ran[0]).to_equal(expected)
