@@ -31,6 +31,40 @@ ROLES = {'compiler_cli_build': 'src/app/cli/_CliMain/main_and_help.spl',
 ARGV_LAUNCHER = ('import os,sys\nfrom pathlib import Path\n'
                  'args=Path(sys.argv[1]).read_bytes().split(b"\\0");assert args.pop()==b""\n'
                  'os.execv(args[0],args)\n').encode()
+DEFAULT_RETAINED_MACOS_DEPLOYMENT_TARGET = '26.5'
+MACOS_DEPLOYMENT_TARGET_RE = re.compile(r'^[1-9][0-9]*\.[0-9]+(?:\.[0-9]+)?$')
+
+
+def parse_macos_deployment_target(raw):
+    value = raw.strip()
+    need(MACOS_DEPLOYMENT_TARGET_RE.fullmatch(value) is not None,
+         'invalid MACOSX_DEPLOYMENT_TARGET: '+raw)
+    parts = [int(part) for part in value.split('.')]
+    need(10 <= parts[0] <= 65535 and all(part <= 255 for part in parts[1:]),
+         'out-of-range MACOSX_DEPLOYMENT_TARGET: '+raw)
+    return value
+
+
+def retained_macos_deployment_target(config=None, receipt=None, use_env=False):
+    """Resolve -mmacosx-version-min for retained Stage 4 manual shim/link steps.
+
+    build-tool honors MACOSX_DEPLOYMENT_TARGET from the environment (or
+    toolchain config['macos_deployment_target']) and records the resolved
+    version in product.env ('macos_deployment_target') so later receipt
+    verifiers check the exact recorded compile/link argv hermetically. When
+    unset (and on historical receipts predating that field), the fallback is
+    26.5 because the retained arm64 Stage 4 capsule's 39 core-C objects and
+    static runtime archives were compiled on macOS 26.5 without an older minos.
+    """
+    candidates = (
+        receipt.get('macos_deployment_target', '') if receipt else '',
+        os.environ.get('MACOSX_DEPLOYMENT_TARGET', '') if use_env else '',
+        config.get('macos_deployment_target', '') if config else '',
+    )
+    for candidate in candidates:
+        if candidate and candidate.strip():
+            return parse_macos_deployment_target(candidate)
+    return DEFAULT_RETAINED_MACOS_DEPLOYMENT_TARGET
 
 
 def write_env(path, data):
@@ -290,7 +324,8 @@ def product(path, producer=None, source=None, runtime=None):
     need(init == actual_init, 'initializer inventory does not match actual aggregate')
     need(file(shim_source).read_text() == canonical_shim(config['entry_template_path'], init), 'noncanonical entry shim')
     need(shim_source in linked and module_init in linked, 'unbound shim source/initializers')
-    common = ['--target=aarch64-apple-darwin', '-mmacosx-version-min=26.5', '-isysroot', config['sdk_path']]
+    deploy_target = retained_macos_deployment_target(config=config, receipt=d, use_env=False)
+    common = ['--target=aarch64-apple-darwin', '-mmacosx-version-min='+deploy_target, '-isysroot', config['sdk_path']]
     if archives:
         expected = [str(Path(d['original_runtime_path'])/name) for name in ('libsimple_compiler_backfill.a', 'libsimple_native_all.a')]
         need(archives == expected and all(p in linked for p in archives), 'noncanonical archive provider order')
@@ -609,7 +644,8 @@ def build_tool(a):
                                                 receipt['runtime_snapshot_path'], a.original_runtime)
     entry = out/'simple_entry.c'
     entry.write_text(canonical_shim(config['entry_template_path'], init))
-    common = ['--target=aarch64-apple-darwin', '-mmacosx-version-min=26.5', '-isysroot', config['sdk_path']]
+    deploy_target = retained_macos_deployment_target(config=config, use_env=True)
+    common = ['--target=aarch64-apple-darwin', '-mmacosx-version-min='+deploy_target, '-isysroot', config['sdk_path']]
     artifact = Path(a.output)
     need(not artifact.exists(), 'tool output must be fresh')
     shim_argv = [config['cc_path'], '-c', *common, '-fPIC', '-O2', '-ffunction-sections', '-fdata-sections',
@@ -648,6 +684,7 @@ def build_tool(a):
             'source_tree': git(a.source, 'rev-parse', 'HEAD^{tree}').decode().strip(),
             'entry': ROLES[a.role], 'runtime_path': a.runtime, 'build_raw_status': b['raw_status'],
             'cc_path': config['cc_path'], 'cc_sha256': config['cc_sha256'],
+            'macos_deployment_target': deploy_target,
             'archive_paths': json.dumps(archives), 'original_runtime_path': a.original_runtime,
             'runtime_snapshot_sha256': receipt['runtime_snapshot_sha256']}
     for key, p in {'object': obj, 'artifact': artifact, 'inputs': out/'inputs.manifest',
