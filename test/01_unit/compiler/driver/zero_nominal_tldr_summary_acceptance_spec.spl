@@ -1,0 +1,131 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/10.frontend/core/parser_use_path.spl
+# @cover src/compiler/20.hir/hir_lowering/module_surface_registry_index.spl
+# @cover src/lib/nogc_sync_mut/sffi/time.spl
+# @cover src/lib/nogc_sync_mut/io/thread.spl
+# @cover src/lib/common/math/statistics.spl
+# @cover src/compiler/50.mir/hir_declaration_codec_v1.spl
+# @cover src/compiler/00.common/data/collection_site_alt_v1.spl
+# @cover src/compiler/10.frontend/frontend_parse_cache.spl
+# @cover src/compiler/10.frontend/frontend_spab_cache_v1.spl
+# @cover src/compiler/10.frontend/frontend_shared_parse_cas_v1.spl
+# @cover src/compiler/80.driver/cache/module_tldr_sections_v1.spl
+"""
+Fast focused unit spec verifying that:
+1. All 10 annotated zero-nominal compiler/stdlib modules pass
+   `module_tldr_stub_source_with_reason_v1` over their real on-disk top-level
+   declarations without calling `stable_symbol_id` SHA-256 ~270 times.
+2. End-to-end `tldr_summary_entries_v1` ->
+   `module_tldr_stub_source_with_reason_v1` accepts a real module
+   (`src/lib/nogc_sync_mut/io/thread.spl`) and a compact 4-decl fixture
+   covering plain, generic, multiline `pub(package)`, and bodyless `extern fn`
+   shapes, while keeping `untyped-fn` fail-closed for plain, generic, and
+   multiline `pub(package)` unannotated functions.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use compiler.driver.cache.tldr_summary_v1.{tldr_summary_entries_v1}
+use compiler.driver.cache.module_tldr_sections_v1.{
+    module_tldr_sections_of_source_v1,
+    module_tldr_scan_triple_state_v1,
+    module_tldr_paren_delta_v1,
+    module_tldr_fn_decl_v1,
+    module_tldr_strip_line_comment_v1,
+    module_tldr_stub_source_with_reason_v1
+}
+
+fn _fast_tldr_decl_rows_v1(source: text) -> ([text], i64):
+    var rows = module_tldr_sections_of_source_v1(source)
+    val lines = source.replace("\r\n", "\n").split("\n")
+    var in_docstring = false
+    var in_triple_str = false
+    var li = 0
+    var decl_count = 0
+    while li < lines.len():
+        val line = lines[li]
+        li = li + 1
+        if in_docstring:
+            in_docstring = module_tldr_scan_triple_state_v1(line, true)
+            continue
+        if in_triple_str:
+            in_triple_str = module_tldr_scan_triple_state_v1(line, true)
+            continue
+        if line == "" or line.starts_with("#") or line.starts_with("@"):
+            continue
+        if line.starts_with("\"\"\""):
+            in_docstring = module_tldr_scan_triple_state_v1(line, false)
+            continue
+        if line.starts_with(" ") or line.starts_with("\t"):
+            in_triple_str = module_tldr_scan_triple_state_v1(line, false)
+            continue
+        in_triple_str = module_tldr_scan_triple_state_v1(line, false)
+        val decl = module_tldr_fn_decl_v1(line)
+        if decl.starts_with("fn ") or decl.starts_with("me "):
+            var header = line.trim()
+            var depth = module_tldr_paren_delta_v1(header)
+            var header_stripped = false
+            while li < lines.len() and not in_triple_str and depth > 0:
+                if not header_stripped:
+                    header = module_tldr_strip_line_comment_v1(header).trim()
+                    header_stripped = true
+                val cont_line = lines[li]
+                in_triple_str = module_tldr_scan_triple_state_v1(cont_line, in_triple_str)
+                val cont_clean = module_tldr_strip_line_comment_v1(cont_line).trim()
+                if cont_clean != "":
+                    header = header + " " + cont_clean
+                depth = depth + module_tldr_paren_delta_v1(cont_clean)
+                li = li + 1
+            rows.push("decl|fn f{decl_count} id=id{decl_count} cfg= sig={header}")
+            decl_count = decl_count + 1
+    (rows, decl_count)
+
+describe "zero-nominal untyped-fn TLDR summary acceptance":
+    it "accepts all 10 real on-disk zero-nominal modules without SHA-256 overhead":
+        val targets: [(text, text)] = [
+            ("compiler.frontend.core.parser_use_path", "src/compiler/10.frontend/core/parser_use_path.spl"),
+            ("compiler.hir.hir_lowering.module_surface_registry_index", "src/compiler/20.hir/hir_lowering/module_surface_registry_index.spl"),
+            ("std.nogc_sync_mut.sffi.time", "src/lib/nogc_sync_mut/sffi/time.spl"),
+            ("std.nogc_sync_mut.io.thread", "src/lib/nogc_sync_mut/io/thread.spl"),
+            ("std.common.math.statistics", "src/lib/common/math/statistics.spl"),
+            ("compiler.mir.hir_declaration_codec_v1", "src/compiler/50.mir/hir_declaration_codec_v1.spl"),
+            ("compiler.common.data.collection_site_alt_v1", "src/compiler/00.common/data/collection_site_alt_v1.spl"),
+            ("compiler.frontend.frontend_parse_cache", "src/compiler/10.frontend/frontend_parse_cache.spl"),
+            ("compiler.frontend.frontend_spab_cache_v1", "src/compiler/10.frontend/frontend_spab_cache_v1.spl"),
+            ("compiler.frontend.frontend_shared_parse_cas_v1", "src/compiler/10.frontend/frontend_shared_parse_cas_v1.spl")
+        ]
+        for pair in targets:
+            val mod_id = pair.0
+            val path = pair.1
+            val src = file_read(path)
+            val (rows, decl_count) = _fast_tldr_decl_rows_v1(src)
+            expect(decl_count).to_be_greater_than(0)
+            val (stub, reason) = module_tldr_stub_source_with_reason_v1(rows)
+            expect(mod_id + ":" + reason).to_equal(mod_id + ":")
+            expect(stub.len()).to_be_greater_than(0)
+            expect(stub).to_contain("-> ():\n    pass")
+
+    it "validates end-to-end tldr_summary_entries_v1 positive and negative shapes":
+        val thread_src = file_read("src/lib/nogc_sync_mut/io/thread.spl")
+        val thread_rows = tldr_summary_entries_v1("std.nogc_sync_mut.io.thread", thread_src)
+        val (thread_stub, thread_reason) = module_tldr_stub_source_with_reason_v1(thread_rows)
+        expect(thread_reason).to_equal("")
+        expect(thread_stub).to_contain("-> ():\n    pass")
+
+        val typed_fixture = "pub fn step(x: i64) -> ():\n    pass\n\nfn retire<T>(xs: [T]) -> ():\n    pass\n\npub(package) fn release(\n    xs: [text],\n    reclaim: bool = true\n) -> ():\n    pass\n\nextern fn rt_noop(x: i64)\n"
+        val fixture_rows = tldr_summary_entries_v1("probe.typed_shapes", typed_fixture)
+        val (fixture_stub, fixture_reason) = module_tldr_stub_source_with_reason_v1(fixture_rows)
+        expect(fixture_reason).to_equal("")
+        expect(fixture_stub).to_contain("-> ():\n    pass")
+
+        val cases: [(text, text)] = [
+            ("plain", "pub fn helper(x: i64):\n    x + 1\n"),
+            ("generic", "fn retire<T>(xs: [T]):\n    pass\n"),
+            ("multiline_pub_package", "pub(package) fn release(\n    xs: [text],\n    reclaim: bool = true\n):\n    pass\n")
+        ]
+        for c in cases:
+            val rows = tldr_summary_entries_v1("probe.untyped_" + c.0, c.1)
+            val (stub, reason) = module_tldr_stub_source_with_reason_v1(rows)
+            expect(c.0 + ":" + stub).to_equal(c.0 + ":")
+            expect(c.0 + ":" + reason).to_equal(c.0 + ":untyped-fn")

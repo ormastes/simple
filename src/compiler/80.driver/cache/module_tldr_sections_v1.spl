@@ -457,6 +457,187 @@ pub fn module_tldr_sections_parse_v1(text: text) -> ([text], i64):
         pos = body_end + 1
     (entries, pos)
 
+fn _tldr_first_line(block: text) -> text:
+    val nl = block.index_of("\n")
+    if nl < 0: block else: block.substring(0, nl)
+
+fn _tldr_find_section_block_v1(rows: [text], section: text, sig: text) -> text:
+    if section == "":
+        return ""
+    val prefix_len = section.byte_len()
+    var block = ""
+    for candidate in rows:
+        if candidate.starts_with(section):
+            val content = candidate.substring(prefix_len)
+            if _tldr_first_line(content) == sig:
+                block = content
+    block
+
+# Extract impl block headers in source order from the impls| row.
+fn _tldr_impls_source_order_v1(rows: [text]) -> [text]:
+    for row in rows:
+        if row.starts_with("impls|"):
+            val specs = row.substring(6).split("\n")
+            return specs
+    []
+
+# Extract declaration keys ("<kind> <name> id=<stable>") in source order from
+# the decls| row so surfaces rebuilt from sorted TLDR entries match source order.
+fn _tldr_decls_source_order_v1(rows: [text]) -> [text]:
+    for row in rows:
+        if row.starts_with("decls|"):
+            return row.substring(6).split("\n")
+    []
+
+fn _tldr_ordered_decl_rows_v1(rows: [text]) -> [text]:
+    val decl_order = _tldr_decls_source_order_v1(rows)
+    if decl_order.len() == 0:
+        var plain: [text] = []
+        for row in rows:
+            if row.starts_with("decl|"):
+                plain.push(row)
+        return plain
+    var used: [bool] = []
+    for _r in rows:
+        used.push(false)
+    var ordered: [text] = []
+    for key in decl_order:
+        val prefix = "decl|" + key + " "
+        var i = 0
+        while i < rows.len():
+            if not used[i] and rows[i].starts_with(prefix):
+                used[i] = true
+                ordered.push(rows[i])
+                break
+            i = i + 1
+    var rem = 0
+    while rem < rows.len():
+        if not used[rem] and rows[rem].starts_with("decl|"):
+            ordered.push(rows[rem])
+        rem = rem + 1
+    ordered
+
+# Indented member headers of an impl / trait row get a `pass` body so the stub parses.
+fn _tldr_impl_with_bodies(block: text) -> text:
+    var out: [text] = []
+    # Paren depth of a member header still open across lines (multi-line
+    # parameter list); its `pass` goes after the line that closes it.
+    var open_depth = 0
+    for line in block.split("\n"):
+        out.push(line)
+        val t = line.trim()
+        if open_depth > 0:
+            open_depth = open_depth + module_tldr_paren_delta_v1(line)
+            if open_depth <= 0 and t.ends_with(":"):
+                out.push("        pass")
+            continue
+        val d = module_tldr_strip_pub_v1(t)
+        val is_member = d.starts_with("fn ") or d.starts_with("me ") or d.starts_with("static fn ") or d.starts_with("static me ")
+        if not is_member or not line.starts_with(" "):
+            continue
+        val depth = module_tldr_paren_delta_v1(line)
+        if depth > 0:
+            open_depth = depth
+        elif t.ends_with(":"):
+            out.push("        pass")
+    out.join("\n")
+
+# The interface stub source of a summary and "", or "" and the reason it must
+# fail closed: fallback-row, malformed-decl, untyped-fn, split-return-header
+# or cfg-conditional.
+fn _tldr_stub_source_or_reason_v1(rows: [text]) -> (text, text):
+    for row in rows:
+        if row.starts_with("fallback|"):
+            return ("", "fallback-row")
+    var parts: [text] = []
+    for row in rows:
+        if row.starts_with("use|"):
+            parts.push(row.substring(4))
+    for row in _tldr_ordered_decl_rows_v1(rows):
+        # Format: decl|<kind> <name> id=<stable> cfg=<attrs> sig=<header>
+        val body = row.substring(5)
+        val kind_end = body.index_of(" ")
+        if kind_end < 0:
+            return ("", "malformed-decl")
+        val kind = body.substring(0, kind_end)
+        val cfg_at = body.index_of(" cfg=")
+        val sig_at = body.index_of(" sig=")
+        if cfg_at < 0 or sig_at < cfg_at:
+            return ("", "malformed-decl")
+        val cfg = body.substring(cfg_at + 5, sig_at)
+        val sig = body.substring(sig_at + 5)
+        # An untyped fn's return type is inferred from its body, which the
+        # summary does not carry. A bodyless extern has no body: without `->`
+        # it returns Unit, so its header is the whole contract.
+        val sig_decl = module_tldr_strip_pub_v1(sig)
+        if kind == "fn" and not sig.contains("->") and not sig_decl.starts_with("extern fn "):
+            return ("", "untyped-fn")
+        if kind == "fn" and sig.trim().ends_with("->"):
+            return ("", "split-return-header")
+        if cfg != "":
+            # Attributes are joined with ";", which can also occur inside an
+            # attribute's own text (`@unsafe(reason: "...ABI; false is ...")`,
+            # dir_ops.spl). Every attribute starts with "@": a piece that does
+            # not belongs to the previous attribute.
+            var attrs: [text] = []
+            for piece in cfg.split(";"):
+                if piece.starts_with("@") or attrs.len() == 0:
+                    attrs.push(piece)
+                else:
+                    attrs[attrs.len() - 1] = attrs[attrs.len() - 1] + ";" + piece
+            for attr in attrs:
+                if attr == "@else" or attr == "@else:" or attr == "@end" or
+                        attr.starts_with("@when(") or attr.starts_with("@elif("):
+                    return ("", "cfg-conditional")
+                parts.push(attr)
+        var section = ""
+        var alt_section = ""
+        if kind == "type":
+            section = "layout|"
+            alt_section = "type|"
+        elif kind == "trait":
+            section = "trait|"
+        elif kind == "const":
+            section = "const|"
+        elif kind == "fn":
+            section = "generic|"
+        var block = _tldr_find_section_block_v1(rows, section, sig)
+        if block == "":
+            block = _tldr_find_section_block_v1(rows, alt_section, sig)
+        if block != "":
+            parts.push(block)
+        elif kind == "fn" and sig.ends_with(":"):
+            parts.push(sig + "\n    pass")
+        else:
+            parts.push(sig)
+    val impl_order = _tldr_impls_source_order_v1(rows)
+    if impl_order.len() > 0:
+        var used: [bool] = []
+        for r in rows:
+            used.push(false)
+        for header in impl_order:
+            val want = header.trim()
+            var i = 0
+            while i < rows.len():
+                val row = rows[i]
+                if not used[i] and row.starts_with("impl|") and _tldr_first_line(row.substring(5)).trim() == want:
+                    used[i] = true
+                    parts.push(_tldr_impl_with_bodies(row.substring(5)))
+                    break
+                i = i + 1
+    else:
+        for row in rows:
+            if row.starts_with("impl|"):
+                parts.push(_tldr_impl_with_bodies(row.substring(5)))
+    (parts.join("\n") + "\n", "")
+
+# reason: raw TLDR section rows in, assembled stub source and reject-reason code out
+@allow(primitive_api)
+pub fn module_tldr_stub_source_with_reason_v1(rows: [text]) -> (text, text):
+    _tldr_stub_source_or_reason_v1(rows)
+
 export module_tldr_section_kind_v1, module_tldr_sections_of_source_v1, module_tldr_block_at_v1
 export module_tldr_paren_delta_v1, module_tldr_scan_triple_state_v1, module_tldr_strip_pub_v1
 export module_tldr_sections_render_v1, module_tldr_sections_parse_v1
+export module_tldr_fn_decl_v1, module_tldr_strip_line_comment_v1
+export module_tldr_stub_source_with_reason_v1
