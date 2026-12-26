@@ -136,12 +136,38 @@ pub class SsodHttpSlotBox:
         text_from_bytes_pure(self.peer_bytes)
 
 # Tracks an in-flight password check outside all SvcSession closures.
-pub struct SsodInFlightLogin:
+pub class SsodInFlightLogin:
     job: i64
     asked: SsodLoginAskV1
     peer_addr: text
     slot: i64
     conn_id: i64
+
+# Class wrapper so keep_hook always traces the live entries array across reallocations.
+pub class SsodInFlightTable:
+    entries: [SsodInFlightLogin]
+
+    pub static fn new() -> SsodInFlightTable:
+        SsodInFlightTable(entries: [])
+
+    pub me push(entry: SsodInFlightLogin):
+        self.entries.push(entry)
+
+    pub fn len() -> i64:
+        self.entries.len() as i64
+
+    pub me take(job: i64) -> SsodInFlightLogin?:
+        var i = 0
+        while i < self.entries.len():
+            if self.entries[i].job == job:
+                val entry = self.entries[i]
+                val last = self.entries.len() - 1
+                if i != last:
+                    self.entries[i] = self.entries[last]
+                self.entries.pop()
+                return Some(entry)
+            i = i + 1
+        None
 
 pub fn ssod_front_limits_default() -> SvcLimits:
     var limits = svc_limits_default()
@@ -236,9 +262,8 @@ fn _make_slot_session(box: SsodHttpSlotBox, pending: SsodPendingQueue) -> SvcSes
     )
 
 # Keep hook passed to ServicePump.new_with_keep. Must allocate nothing.
-fn _keep_front_and_service(reclaim: EventReclaim, pending: SsodPendingQueue, in_flight: [SsodInFlightLogin], service: SsodServiceV1):
-    event_end_keep(reclaim, pending.slots)
-    event_end_keep(reclaim, pending.late_jobs)
+fn _keep_front_and_service(reclaim: EventReclaim, pending: SsodPendingQueue, in_flight: SsodInFlightTable, service: SsodServiceV1):
+    event_end_keep(reclaim, pending)
     event_end_keep(reclaim, in_flight)
     if service.server.store.lasting:
         event_end_keep(reclaim, service)
@@ -254,7 +279,7 @@ fn _is_json_content_type(req: HttpRequestData) -> bool:
 pub class SsodHttpFront:
     boxes: [SsodHttpSlotBox]
     pending: SsodPendingQueue
-    in_flight: [SsodInFlightLogin]
+    in_flight: SsodInFlightTable
     next_job: i64
     late_discarded: i64
     use_password_pool: bool
@@ -269,7 +294,7 @@ pub class SsodHttpFront:
         SsodHttpFront(
             boxes: boxes,
             pending: SsodPendingQueue.new(),
-            in_flight: [],
+            in_flight: SsodInFlightTable.new(),
             next_job: 1,
             late_discarded: 0,
             use_password_pool: true,
@@ -283,7 +308,7 @@ pub class SsodHttpFront:
         self.pending.len()
 
     pub fn in_flight_count() -> i64:
-        self.in_flight.len() as i64
+        self.in_flight.len()
 
     pub fn session_for(slot: i64) -> SvcSession:
         _make_slot_session(self.boxes[slot], self.pending)
@@ -326,17 +351,7 @@ pub class SsodHttpFront:
 
     # Removes and returns the in-flight login record for `job`, if present.
     me _take_in_flight(job: i64) -> SsodInFlightLogin?:
-        var i = 0
-        while i < self.in_flight.len():
-            if self.in_flight[i].job == job:
-                val entry = self.in_flight[i]
-                val last = self.in_flight.len() - 1
-                if i != last:
-                    self.in_flight[i] = self.in_flight[last]
-                self.in_flight.pop()
-                return Some(entry)
-            i = i + 1
-        None
+        self.in_flight.take(job)
 
     # Dispatches a Pending slot: login starts a PasswordPool check via CheckPassword
     # when use_password_pool is true; all other routes answer immediately after saving.
@@ -535,6 +550,6 @@ pub class SsodHttpFront:
             lines.fixed = fixed
             store.lasting = false
 
-export SsodHttpFront, SsodHttpSlotBox, SsodPendingQueue, SsodSlotState, SsodInFlightLogin
+export SsodHttpFront, SsodHttpSlotBox, SsodPendingQueue, SsodSlotState, SsodInFlightLogin, SsodInFlightTable
 export SSOD_FRONT_MAX_FRAME_BYTES, ssod_front_limits_default, ssod_http_parse_error_response
 export ssod_password_answer_code, ssod_password_answer_from_code

@@ -173,9 +173,11 @@ evidence today except the QEMU OpenSSH login specs.
   shared account store (D5) or WebAuthn. Admin endpoints (revoke, enrolment
   approval, client registration) require an access token with scope
   `ssod.admin`.
-- **HTTP front:** `HttpServer` (D1). `/oauth2/token` and
-  `/oauth2/device_authorization` accept `application/x-www-form-urlencoded`
-  per RFC 6749/8628; JSON bodies stay only on `/ssod/v1/*`.
+- **HTTP front:** `ServicePump` + incremental `HttpRequestParser` (D2 ruling,
+  2026-12-25: `HttpServer` is out because it uses threads per worker while ssod
+  state is single-owner without locks, and its native memory grows per request).
+  One request per connection, `Connection: close`, `X-Content-Type-Options: nosniff`.
+  Optional trusted reverse front configured via `front.trusted` and `front.header`.
 - **TLS:** HTTPS required for any non-loopback bind, using http_server's TLS
   with cert/key from config. Loopback HTTP needs `--insecure-loopback`. Until
   L9 proves native TLS interop, ssod is loopback only.
@@ -574,8 +576,8 @@ pub class SsodLoginSessionsV1:
     fn principal_for_cookie(cookie: text, now_ms: i64) -> PrincipalId?
     me logout(cookie: text)
 
-# L6
-pub fn ssod_register_routes(server: HttpServer, ssod: SsodServerV1, logins: SsodLoginSessionsV1, config: SvcConfig)
+# Served through ServicePump.new_with_keep + HttpRequestParser (HttpServer is out:
+# single-owner state and native per-request memory growth). See src/app/ssod/http_front.spl.
 ```
 
 `SsodServerV1.authorize_pkce` loses its `principal_id` parameter's trust: the
