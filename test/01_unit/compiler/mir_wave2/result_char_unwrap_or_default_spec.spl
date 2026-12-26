@@ -1,0 +1,49 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/enum_constructor_payload.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @tag: unit, compiler, mir
+"""
+# `Result<char, text>` payload decode and `unwrap_or` default lowering spec
+
+TODO 1584 / `BUG-NATIVE-RESULT-CHAR-UNWRAP-20261017`.
+Verifies that:
+1. `lower_result_unwrap_core` lowers `HirTypeKind.Char` `unwrap_or` defaults
+   via `lower_expr_for_char_slot_v1` rather than truncating a text heap
+   pointer to `i32`.
+2. `lower_result_unwrap_core`, `enum_payload_value`, and
+   `decode_declared_enum_payload_slot` all decode `MirTypeKind.Char` through
+   `decode_runtime_value` (supporting `RT_CHAR`, heap 1-char text, and raw
+   Unicode scalar payloads).
+3. `lower_declared_enum_payload_expression` lowers `Ok('A')` in a
+   `Result<char, text>` context via `lower_expr_for_char_slot_v1`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use compiler.mir._MirLoweringExpr.expr_dispatch.{mir_single_scalar_code_point}
+
+describe "Result<char, text> payload decode and unwrap_or default":
+    it "decodes single-scalar char code points accurately (ASCII and multi-byte)":
+        expect(mir_single_scalar_code_point("A")).to_equal(Some(65))
+        expect(mir_single_scalar_code_point("z")).to_equal(Some(122))
+        expect(mir_single_scalar_code_point("é")).to_equal(Some(233))
+        expect(mir_single_scalar_code_point("")).to_be_nil()
+        expect(mir_single_scalar_code_point("ab")).to_be_nil()
+
+    it "lowers Result<char, text>.unwrap_or default via lower_expr_for_char_slot_v1":
+        val mc = file_read("src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl")
+        val core = mc.find("me lower_result_unwrap_core(") ?? -1
+        expect(core).to_be_greater_than(-1)
+        val body = mc[core:core + 14000]
+        expect(body).to_contain("case HirTypeKind.Char:")
+        expect(body).to_contain("result_type = MirType(kind: MirTypeKind.Char)")
+        expect(body).to_contain("elif payload_type.kind == HirTypeKind.Char and not is_nil_projection:")
+        expect(body).to_contain("self.lower_expr_for_char_slot_v1(fallback_expr)")
+
+    it "routes enum construction and payload decode for char through ADR-005 helpers":
+        val ec = file_read("src/compiler/50.mir/_MirLoweringExpr/enum_constructor_payload.spl")
+        expect(ec).to_contain("case HirTypeKind.Char:\n                return self.lower_expr_for_char_slot_v1(expression)")
+        expect(ec).to_contain("case HirTypeKind.Int(_, _) | HirTypeKind.Char:")
+        val sw = file_read("src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl")
+        expect(sw).to_contain("case MirTypeKind.Char:\n                self.decode_runtime_value(raw, result_type)")
