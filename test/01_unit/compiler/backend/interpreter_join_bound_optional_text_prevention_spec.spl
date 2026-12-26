@@ -1,0 +1,93 @@
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# @cover src/compiler/70.backend/backend/interpreter_places.spl
+# Bug: interpreter_join_accepts_bound_optional_text_2026-12-24
+# @req: REQ-SSPEC-UNIT
+"""
+Prevention matrix for `interpreter_join_accepts_bound_optional_text_2026-12-24`:
+1. Rejects `join` with `"join needs text elements"` for every optional-text
+   binding shape holding a plain text: fn/closure `text?` parameter, struct and
+   class `text?` field (direct, `self.o`, `make_s().o`, aliased `val w2 = w`),
+   annotated `val w: text? = "a"`, untyped array binding (`val a = ["p", w]`),
+   repeat/concat/`+`, typed `[text?]`, `for` element of `[text?]`, and untested
+   `xs.last()` over `[text?]`.
+2. Continues to allow `join` over plain text, unwrapped `text?` (`if val`,
+   `match Some`, `??`, `.unwrap()`, `!`, plain `val v: text = w`), untested
+   `.first()`/`.last()`/`.pop()` over `[text]`, and empty `[text?]`.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.{BackendResult, Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+val PRELUDE = """struct S:
+    o: text?
+    plain: text
+    fn join_self_opt() -> text:
+        val w = self.o
+        [w, "b"].join(",")
+    fn join_self_plain() -> text:
+        [self.plain, "b"].join(",")
+class C:
+    o: text?
+    plain: text
+fn make_s() -> S:
+    S(o: "ms", plain: "mp")
+"""
+
+fn run_join_prev(body: text) -> text:
+    val src = PRELUDE + "fn main() -> text:\n" + body + "\n"
+    val module = parse_full_frontend(src, "join_opt_prev.spl", "join_opt_prev", Logger(level: 0))
+    var lowering = HirLowering.with_filename("join_opt_prev.spl")
+    val hir = lowering.lower_module(module)
+    if lowering.errors.len() > 0:
+        return "hir:" + lowering.errors[0].message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): "str:" + s
+        case Ok(_): "other"
+        case Err(e): "err:" + e.message
+
+describe "Prevention: HIR interpreter join decision 39 optional-text matrix":
+    it "rejects direct, self, call-returned, class, and aliased optional fields":
+        expect(run_join_prev("    val s = S(o: \"so\", plain: \"p\")\n    [s.o, \"b\"].join(\",\")")).to_equal("err:join needs text elements")
+        expect(run_join_prev("    val s = S(o: \"so\", plain: \"p\")\n    s.join_self_opt()")).to_equal("err:join needs text elements")
+        expect(run_join_prev("    [make_s().o, \"b\"].join(\",\")")).to_equal("err:join needs text elements")
+        expect(run_join_prev("    val c = C(o: \"co\", plain: \"p\")\n    val w = c.o\n    val w2 = w\n    [w2, \"b\"].join(\",\")")).to_equal("err:join needs text elements")
+
+    it "rejects closure params, annotated text? locals, untyped array bindings, and derived arrays":
+        expect(run_join_prev("    val f = fn(w: text?) -> text: [w, \"p\"].join(\",\")\n    f(\"x\")")).to_equal("err:join needs text elements")
+        expect(run_join_prev("    val w: text? = \"a\"\n    [w, \"b\"].join(\",\")")).to_equal("err:join needs text elements")
+        expect(run_join_prev("    val w: text? = \"a\"\n    val arr = [\"b\", w]\n    arr.join(\",\")")).to_equal("err:join needs text elements")
+        expect(run_join_prev("    val w: text? = \"a\"\n    [w; 2].join(\",\")")).to_equal("err:join needs text elements")
+        expect(run_join_prev("    val w: text? = \"a\"\n    ([\"b\"] + [w]).join(\",\")")).to_equal("err:join needs text elements")
+        expect(run_join_prev("    val xs: [text?] = [\"a\", \"b\"]\n    xs.join(\",\")")).to_equal("err:join needs text elements")
+        expect(run_join_prev("    val xs: [text?] = [\"q\"]\n    val w = xs.last()\n    [w, \"b\"].join(\",\")")).to_equal("err:join needs text elements")
+
+    it "allows plain text, unwrapped text?, empty [text?], and untested [text] accessors":
+        val body = """    val s = S(o: "so", plain: "p")
+    val r1 = s.join_self_plain()
+    val w: text? = "x"
+    var r2 = ""
+    if val v = w:
+        r2 = [v, "p"].join(",")
+    val r3 = match w:
+        case Some(v): [v, "m"].join(",")
+        case None: "none"
+    val r4 = [w ?? "d", "q"].join(",")
+    val r5 = [w!, "u"].join(",")
+    val p: text = w
+    val r6 = [p, "t"].join(",")
+    var ts: [text] = ["a", "b"]
+    val f = ts.first()
+    val l = ts.last()
+    val popped = ts.pop()
+    val r7 = [f, l, popped].join("-")
+    val empty: [text?] = []
+    val r8 = "<" + empty.join(",") + ">"
+    "{r1}|{r2}|{r3}|{r4}|{r5}|{r6}|{r7}|{r8}"
+"""
+        expect(run_join_prev(body)).to_equal("str:p,b|x,p|x,m|x,q|x,u|x,t|a-b-b|<>")
