@@ -503,16 +503,30 @@ RuntimeValue rt_index_set(RuntimeValue value, RuntimeValue index, RuntimeValue i
     return rt_array_set(value, (RuntimeValue)decode_index(index), item);
 }
 
+#include "../../common/boot/baremetal_shared_enums.h"
+DEFINE_SHARED_ENUM_TABLE(RuntimeValue, _shared_enums, _shared_enums_full);
+static void _ghdl_shared_enum_log(const char *s) { (void)s; }
+
 RuntimeValue rt_enum_new(RuntimeValue enum_id, RuntimeValue discriminant, RuntimeValue payload)
 {
+    uint32_t eid = (uint32_t)(int32_t)enum_id;
+    uint32_t disc = (uint32_t)(int32_t)discriminant;
+    int shared = _shared_enum_is_plain((int64_t)payload, (int64_t)NIL_VALUE, 11, 19);
+    uint32_t at = 0, probe = 0;
+    if (shared) SHARED_ENUM_LOOKUP(_shared_enums, eid, disc, payload, RuntimeValue, probe, at);
     RuntimeEnum *enum_value = (RuntimeEnum *)rv_alloc(sizeof(RuntimeEnum));
     if (!enum_value) return NIL_VALUE;
     enum_value->hdr.type = HEAP_ENUM;
     enum_value->hdr.size = (uint32_t)sizeof(RuntimeEnum);
-    enum_value->enum_id = (uint32_t)(int32_t)enum_id;
-    enum_value->discriminant = (uint32_t)(int32_t)discriminant;
+    enum_value->enum_id = eid;
+    enum_value->discriminant = disc;
     enum_value->payload = payload;
-    return ENCODE_PTR(enum_value);
+    RuntimeValue val = ENCODE_PTR(enum_value);
+    if (shared) {
+        SHARED_ENUM_PUBLISH(_shared_enums, _shared_enums_full, eid, disc, payload,
+                            val, RuntimeValue, probe, at, _ghdl_shared_enum_log);
+    }
+    return val;
 }
 
 RuntimeValue rt_enum_payload(RuntimeValue value)

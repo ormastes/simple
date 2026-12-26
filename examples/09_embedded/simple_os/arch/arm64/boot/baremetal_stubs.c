@@ -1714,6 +1714,7 @@ extern int64_t spl_handle_file_read(uint64_t, uint64_t, uint64_t, uint64_t, uint
 extern int64_t spl_handle_file_write(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) __attribute__((weak));
 extern int64_t spl_handle_file_close(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) __attribute__((weak));
 extern int64_t spl_handle_file_stat(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) __attribute__((weak));
+extern int64_t spl_handle_file_readdir(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) __attribute__((weak));
 extern int64_t spl_handle_lseek(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) __attribute__((weak));
 extern int64_t spl_handle_fcntl(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) __attribute__((weak));
 extern int64_t spl_handle_file_sync(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) __attribute__((weak));
@@ -1815,6 +1816,7 @@ int64_t userlib__syscall_raw__syscall(uint64_t id, uint64_t a0, uint64_t a1,
         case 31: return arm64_svc_file_read(a0, a1, a2);
         case 32: return arm64_svc_file_write(a0, a1, a2);
         case 34: return arm64_svc_file_stat(a0, a1, a2, a3);
+        case 36: return arm64_dispatch_optional_shim(spl_handle_file_readdir, a0, a1, a2, a3, a4);
         /* clock_gettime (id 50): the guest toolchain aborts on ENOSYS here
          * (run-20260926_071342: "clock_gettime(CLOCK_MONOTONIC) failed" ->
          * abort, rc=134, after cc1 opened /HELLO.C). C handler like the file
@@ -2622,6 +2624,9 @@ RuntimeValue rt_array_copy(RuntimeValue arr)
 static RuntimeEnum g_arm64_option_none_nil = { { HEAP_ENUM, (uint32_t)sizeof(RuntimeEnum) }, 1u, 1u, NIL_VALUE };
 static RuntimeEnum g_arm64_option_none_zero = { { HEAP_ENUM, (uint32_t)sizeof(RuntimeEnum) }, 1u, 1u, 0 };
 
+#include "../../common/boot/baremetal_shared_enums.h"
+DEFINE_SHARED_ENUM_TABLE(RuntimeValue, _shared_enums, _shared_enums_full);
+
 RuntimeValue rt_enum_new(RuntimeValue enum_id_rv, RuntimeValue disc_rv, RuntimeValue payload)
 {
     uint32_t eid = (uint32_t)(int32_t)enum_id_rv;
@@ -2632,6 +2637,10 @@ RuntimeValue rt_enum_new(RuntimeValue enum_id_rv, RuntimeValue disc_rv, RuntimeV
         if (payload == NIL_VALUE) return ENCODE_PTR(&g_arm64_option_none_nil);
         if (payload == 0) return ENCODE_PTR(&g_arm64_option_none_zero);
     }
+    int shared = _shared_enum_is_plain((int64_t)payload, (int64_t)NIL_VALUE,
+                                       (int64_t)TRUE_VALUE, (int64_t)FALSE_VALUE);
+    uint32_t at = 0, probe = 0;
+    if (shared) SHARED_ENUM_LOOKUP(_shared_enums, eid, disc, payload, RuntimeValue, probe, at);
     RuntimeEnum *e = (RuntimeEnum *)malloc(sizeof(RuntimeEnum));
     if (!e) return NIL_VALUE;
     e->hdr.type = HEAP_ENUM;
@@ -2639,7 +2648,12 @@ RuntimeValue rt_enum_new(RuntimeValue enum_id_rv, RuntimeValue disc_rv, RuntimeV
     e->enum_id = eid;
     e->discriminant = disc;
     e->payload = arm_string_pin(payload);
-    return ENCODE_PTR(e);
+    RuntimeValue val = ENCODE_PTR(e);
+    if (shared) {
+        SHARED_ENUM_PUBLISH(_shared_enums, _shared_enums_full, eid, disc, payload,
+                            val, RuntimeValue, probe, at, serial_puts);
+    }
+    return val;
 }
 
 RuntimeValue rt_enum_discriminant(RuntimeValue value)
@@ -6167,16 +6181,28 @@ static uint32_t arm64_user_stdout_len = 0;
     (ARM64_UAS_REGION_BASE + ARM64_UAS_REGION_SIZE * ARM64_UAS_MAX_SPACES)
 
 /* Pages handed to Simple code, from the end of the pool downwards: a launch
- * starts the pool over at its beginning and must not hand these out again. */
+ * starts the pool over at its beginning and must not hand these out again.
+ * Freed pages are kept on a small stack and drained back into the high-water
+ * counter whenever the top frame is returned. */
+#define ARM64_USER_FRAME_FREE_MAX 1024U
 static uint64_t arm64_user_frame_bytes = 0;
+static uint64_t arm64_user_frame_free_list[ARM64_USER_FRAME_FREE_MAX];
+static uint32_t arm64_user_frame_free_count = 0;
 
-static uint64_t arm64_user_pool_capacity(void)
+static uint64_t arm64_user_pool_available(void)
 {
     uint64_t base = ARM64_USER_PAGE_POOL_BASE;
     uint64_t limit = (uintptr_t)__arm64_ram_end;
     if (base >= limit) return 0;
     uint64_t available = (limit - base) & ~4095ULL;
     if (available > ARM64_USER_PAGE_POOL_BYTES) available = ARM64_USER_PAGE_POOL_BYTES;
+    return available;
+}
+
+static uint64_t arm64_user_pool_capacity(void)
+{
+    uint64_t available = arm64_user_pool_available();
+    if (arm64_user_frame_bytes >= available) return 0;
     return available - arm64_user_frame_bytes;
 }
 
@@ -6194,13 +6220,56 @@ static uint64_t arm64_user_page_alloc(void)
     return page;
 }
 
-/* A page for a program's stack, or 0. The caller clears it. Never given back. */
+static void arm64_user_frame_drain_highwater(void)
+{
+    int progressed = 1;
+    while (progressed && arm64_user_frame_bytes >= 4096ULL) {
+        progressed = 0;
+        uint64_t top = ARM64_USER_PAGE_POOL_BASE + arm64_user_pool_capacity();
+        for (uint32_t i = 0; i < arm64_user_frame_free_count; i++) {
+            if (arm64_user_frame_free_list[i] == top) {
+                arm64_user_frame_free_list[i] = arm64_user_frame_free_list[--arm64_user_frame_free_count];
+                arm64_user_frame_bytes -= 4096ULL;
+                progressed = 1;
+                break;
+            }
+        }
+    }
+}
+
+/* A page for a program's stack, or 0. The caller clears it. Return it with
+ * rt_arm64_user_frame_free once its address space ends. */
 uint64_t rt_arm64_user_frame_alloc(void)
 {
+    if (arm64_user_frame_free_count > 0) {
+        return arm64_user_frame_free_list[--arm64_user_frame_free_count];
+    }
     uint64_t capacity = arm64_user_pool_capacity();
     if (capacity < 4096ULL || arm64_user_page_pool_off > capacity - 4096ULL) return 0;
     arm64_user_frame_bytes += 4096ULL;
     return ARM64_USER_PAGE_POOL_BASE + capacity - 4096ULL;
+}
+
+/* Give back a stack page previously handed out by rt_arm64_user_frame_alloc.
+ * Returns 1 if the page belonged to this pool and was reclaimed, 0 otherwise. */
+int64_t rt_arm64_user_frame_free(uint64_t phys)
+{
+    if (phys == 0 || (phys & 4095ULL) != 0) return 0;
+    uint64_t available = arm64_user_pool_available();
+    uint64_t pool_end = ARM64_USER_PAGE_POOL_BASE + available;
+    uint64_t low_bound = ARM64_USER_PAGE_POOL_BASE + arm64_user_pool_capacity();
+    if (phys < low_bound || phys >= pool_end) return 0;
+    for (uint32_t i = 0; i < arm64_user_frame_free_count; i++) {
+        if (arm64_user_frame_free_list[i] == phys) return 1; /* already free */
+    }
+    if (phys == low_bound) {
+        arm64_user_frame_bytes -= 4096ULL;
+        arm64_user_frame_drain_highwater();
+        return 1;
+    }
+    if (arm64_user_frame_free_count >= ARM64_USER_FRAME_FREE_MAX) return 0;
+    arm64_user_frame_free_list[arm64_user_frame_free_count++] = phys;
+    return 1;
 }
 
 
@@ -7917,6 +7986,10 @@ RuntimeValue rt_arm_stage_elf64_load_image(RuntimeValue dst_phys_val, RuntimeVal
         return 0;
     }
 
+    /* The program gets whole pages: no old bytes between or behind its segments. */
+    uint64_t span_bytes = (max_end - min_vaddr + 4095ULL) & ~4095ULL;
+    __builtin_memset((void *)(uintptr_t)dst_phys, 0, span_bytes);
+
     for (uint32_t idx = 0; idx < count; idx++) {
         uint64_t ph = arm64_elf64_load_phoff(bytes_val, idx);
         if (ph == UINT64_MAX) return 0;
@@ -7929,11 +8002,8 @@ RuntimeValue rt_arm_stage_elf64_load_image(RuntimeValue dst_phys_val, RuntimeVal
         for (uint64_t i = 0; i < filesz; i++) {
             dst[i] = (uint8_t)arm64_array_byte_at_raw_index(bytes_val, file_off + i);
         }
-        for (uint64_t i = filesz; i < memsz; i++) {
-            dst[i] = 0;
-        }
-        arm64_sync_icache_range((uint64_t)(uintptr_t)dst, memsz);
     }
+    arm64_sync_icache_range(dst_phys, span_bytes);
     return (RuntimeValue)count;
 }
 
@@ -9311,17 +9381,30 @@ typedef struct {
     uint64_t    named_none;
 } NamedNoneEnum;
 
+DEFINE_SHARED_ENUM_TABLE(RuntimeValue, _shared_none_enums, _shared_none_enums_full);
+
 int64_t rt_enum_new_none(int32_t enum_id, int32_t discriminant, int64_t payload)
 {
+    uint32_t eid = (uint32_t)enum_id;
+    uint32_t disc = (uint32_t)discriminant;
+    int shared = _shared_enum_is_plain((int64_t)payload, (int64_t)NIL_VALUE,
+                                       (int64_t)TRUE_VALUE, (int64_t)FALSE_VALUE);
+    uint32_t at = 0, probe = 0;
+    if (shared) SHARED_ENUM_LOOKUP(_shared_none_enums, eid, disc, (RuntimeValue)payload, RuntimeValue, probe, at);
     NamedNoneEnum *e = (NamedNoneEnum *)malloc(sizeof(NamedNoneEnum));
     if (!e) return NIL_VALUE;
     e->base.hdr.type = HEAP_ENUM;
     e->base.hdr.size = (uint32_t)sizeof(NamedNoneEnum);
-    e->base.enum_id = (uint32_t)enum_id;
-    e->base.discriminant = (uint32_t)discriminant;
+    e->base.enum_id = eid;
+    e->base.discriminant = disc;
     e->base.payload = arm_string_pin((RuntimeValue)payload);
     e->named_none = 1;
-    return (int64_t)ENCODE_PTR(e);
+    RuntimeValue val = ENCODE_PTR(e);
+    if (shared) {
+        SHARED_ENUM_PUBLISH(_shared_none_enums, _shared_none_enums_full, eid, disc, (RuntimeValue)payload,
+                            val, RuntimeValue, probe, at, serial_puts);
+    }
+    return (int64_t)val;
 }
 
 /* 1 for nil, Option None or a user `None` variant */

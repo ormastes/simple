@@ -27,6 +27,9 @@ use os.kernel.arch.x86_64.user_entry_validation.{validate_enter_user_blocking_ha
 use os.kernel.abi.syscall_shim.{shim_init}
 use os.kernel.abi.syscall_shim_process.{spl_handle_debug_write}
 use os.kernel.boot.mmio.{mmio_read8, mmio_write64}
+use os.kernel.boot.mmio_hardware.{boot_kernel_end}
+use os.kernel.memory.pmm.{pmm_init_identity_range, g_pmm}
+use os.kernel.memory.vmm.{vmm_init}
 use os.kernel.ipc.ipc.{IpcManager}
 use os.kernel.log.klog.{KernelLog}
 use os.kernel.scheduler.scheduler.{Scheduler}
@@ -43,8 +46,10 @@ extern fn serial_println(msg: text)
 fn _final_probe_pml4() -> u64: 0x0F000000
 fn _final_probe_pdpt() -> u64: 0x0F001000
 fn _final_probe_pd() -> u64: 0x0F002000
-fn _final_probe_entry() -> u64: 0x0F100000
-fn _final_probe_stack_top() -> u64: 0x0F130000
+fn _final_probe_user_pd() -> u64: 0x0F003000
+fn _final_probe_phys() -> u64: 0x0F100000
+fn _final_probe_entry() -> u64: 0x40000000
+fn _final_probe_stack_top() -> u64: 0x40030000
 fn _final_probe_table_flags() -> u64: 1 | 2 | 4
 fn _final_probe_huge_flags() -> u64: _final_probe_table_flags() | 128
 
@@ -63,13 +68,13 @@ fn _make_user_handoff_image() -> UserProcessImage:
     val payload: [u8] = [0xC3.to_u8(), 0x90.to_u8(), 0x90.to_u8(), 0x90.to_u8()]
     UserProcessImage(
         binary_path: "/sys/apps/green_ring3_probe",
-        entry: 0x400000,
+        entry: 0x40000000,
         stack_top: 0x00007FFFFFFFF000,
         stack_size: 65536,
         argv: ["/sys/apps/green_ring3_probe"],
         envp: [],
         segments: [UserLoadSegment(
-            virt_addr: 0x400000,
+            virt_addr: 0x40000000,
             file_offset: 0u64,
             mem_size: 4,
             file_size: 4,
@@ -123,42 +128,46 @@ fn _write_final_probe_payload():
     syscall-pass marker through syscall 60 (ring 3 has no I/O port), then spins. It is written as 64-bit chunks because the freestanding u8-array
     path boxes values before MMIO.
     """
-    mmio_write64(_final_probe_entry() + 0u64, 0xE80000003F1D8D48u64)
-    mmio_write64(_final_probe_entry() + 8u64, 0x5E1D8D4800000026u64)
-    mmio_write64(_final_probe_entry() + 16u64, 0x0000001AE8000000u64)
-    mmio_write64(_final_probe_entry() + 24u64, 0x003CB80000002EBFu64)
-    mmio_write64(_final_probe_entry() + 32u64, 0x711D8D48050F0000u64)
-    mmio_write64(_final_probe_entry() + 40u64, 0x00000002E8000000u64)
-    mmio_write64(_final_probe_entry() + 48u64, 0x74FF853BB60FFEEBu64)
-    mmio_write64(_final_probe_entry() + 56u64, 0x050F0000003CB80Cu64)
-    mmio_write64(_final_probe_entry() + 64u64, 0x675BC3EDEBC3FF48u64)
-    mmio_write64(_final_probe_entry() + 72u64, 0x7261632D6E656572u64)
-    mmio_write64(_final_probe_entry() + 80u64, 0x6D65712D72656972u64)
-    mmio_write64(_final_probe_entry() + 88u64, 0x41485F5748205D75u64)
-    mmio_write64(_final_probe_entry() + 96u64, 0x41505F46464F444Eu64)
-    mmio_write64(_final_probe_entry() + 104u64, 0x0A657572743D5353u64)
-    mmio_write64(_final_probe_entry() + 112u64, 0x2D6E656572675B00u64)
-    mmio_write64(_final_probe_entry() + 120u64, 0x2D72656972726163u64)
-    mmio_write64(_final_probe_entry() + 128u64, 0x5355205D756D6571u64)
-    mmio_write64(_final_probe_entry() + 136u64, 0x5952544E455F5245u64)
-    mmio_write64(_final_probe_entry() + 144u64, 0x72743D535341505Fu64)
-    mmio_write64(_final_probe_entry() + 152u64, 0x6572675B000A6575u64)
-    mmio_write64(_final_probe_entry() + 160u64, 0x69727261632D6E65u64)
-    mmio_write64(_final_probe_entry() + 168u64, 0x5D756D65712D7265u64)
-    mmio_write64(_final_probe_entry() + 176u64, 0x59535F5245535520u64)
-    mmio_write64(_final_probe_entry() + 184u64, 0x41505F4C4C414353u64)
-    mmio_write64(_final_probe_entry() + 192u64, 0x0A657572743D5353u64)
-    mmio_write64(_final_probe_entry() + 200u64, 0x9090909090909000u64)
+    mmio_write64(_final_probe_phys() + 0u64, 0xE80000003F1D8D48u64)
+    mmio_write64(_final_probe_phys() + 8u64, 0x5E1D8D4800000026u64)
+    mmio_write64(_final_probe_phys() + 16u64, 0x0000001AE8000000u64)
+    mmio_write64(_final_probe_phys() + 24u64, 0x003CB80000002EBFu64)
+    mmio_write64(_final_probe_phys() + 32u64, 0x711D8D48050F0000u64)
+    mmio_write64(_final_probe_phys() + 40u64, 0x00000002E8000000u64)
+    mmio_write64(_final_probe_phys() + 48u64, 0x74FF853BB60FFEEBu64)
+    mmio_write64(_final_probe_phys() + 56u64, 0x050F0000003CB80Cu64)
+    mmio_write64(_final_probe_phys() + 64u64, 0x675BC3EDEBC3FF48u64)
+    mmio_write64(_final_probe_phys() + 72u64, 0x7261632D6E656572u64)
+    mmio_write64(_final_probe_phys() + 80u64, 0x6D65712D72656972u64)
+    mmio_write64(_final_probe_phys() + 88u64, 0x41485F5748205D75u64)
+    mmio_write64(_final_probe_phys() + 96u64, 0x41505F46464F444Eu64)
+    mmio_write64(_final_probe_phys() + 104u64, 0x0A657572743D5353u64)
+    mmio_write64(_final_probe_phys() + 112u64, 0x2D6E656572675B00u64)
+    mmio_write64(_final_probe_phys() + 120u64, 0x2D72656972726163u64)
+    mmio_write64(_final_probe_phys() + 128u64, 0x5355205D756D6571u64)
+    mmio_write64(_final_probe_phys() + 136u64, 0x5952544E455F5245u64)
+    mmio_write64(_final_probe_phys() + 144u64, 0x72743D535341505Fu64)
+    mmio_write64(_final_probe_phys() + 152u64, 0x6572675B000A6575u64)
+    mmio_write64(_final_probe_phys() + 160u64, 0x69727261632D6E65u64)
+    mmio_write64(_final_probe_phys() + 168u64, 0x5D756D65712D7265u64)
+    mmio_write64(_final_probe_phys() + 176u64, 0x59535F5245535520u64)
+    mmio_write64(_final_probe_phys() + 184u64, 0x41505F4C4C414353u64)
+    mmio_write64(_final_probe_phys() + 192u64, 0x0A657572743D5353u64)
+    mmio_write64(_final_probe_phys() + 200u64, 0x9090909090909000u64)
 
 fn _install_final_probe_identity_cr3(payload: [u8]) -> u64:
     _zero_page(_final_probe_pml4())
     _zero_page(_final_probe_pdpt())
     _zero_page(_final_probe_pd())
+    _zero_page(_final_probe_user_pd())
     _write_final_probe_payload()
     val table_flags = _final_probe_table_flags()
     val huge_flags = _final_probe_huge_flags()
     mmio_write64(_final_probe_pml4(), _final_probe_pdpt() | table_flags)
     mmio_write64(_final_probe_pdpt(), _final_probe_pd() | table_flags)
+    # Map the 2 MiB user window at 0x40000000 onto the probe backing frame at 0x0F100000 (aligned 0x0F000000).
+    mmio_write64(_final_probe_pdpt() + 8u64, _final_probe_user_pd() | table_flags)
+    mmio_write64(_final_probe_user_pd(), 0x0F000000u64 | huge_flags)
     var i: u64 = 0
     while i < 512:
         mmio_write64(_final_probe_pd() + (i * 8), (i * 0x200000) | huge_flags)
@@ -288,7 +297,7 @@ fn _run_final_ring_user_handoff_probe():
     if validation.context != nil:
         val ctx = validation.context.unwrap()
         serial_println("[green-carrier-qemu] final-frame rip={ctx.rip} rsp={ctx.rsp} cs={ctx.cs} ss={ctx.ss} rflags={ctx.rflags}")
-    serial_println("[green-carrier-qemu] final-payload b0={mmio_read8(_final_probe_entry())} b1={mmio_read8(_final_probe_entry() + 1)} b2={mmio_read8(_final_probe_entry() + 2)} b3={mmio_read8(_final_probe_entry() + 3)} b4={mmio_read8(_final_probe_entry() + 4)} b5={mmio_read8(_final_probe_entry() + 5)} b6={mmio_read8(_final_probe_entry() + 6)} b41={mmio_read8(_final_probe_entry() + 41)}")
+    serial_println("[green-carrier-qemu] final-payload b0={mmio_read8(_final_probe_phys())} b1={mmio_read8(_final_probe_phys() + 1)} b2={mmio_read8(_final_probe_phys() + 2)} b3={mmio_read8(_final_probe_phys() + 3)} b4={mmio_read8(_final_probe_phys() + 4)} b5={mmio_read8(_final_probe_phys() + 5)} b6={mmio_read8(_final_probe_phys() + 6)} b41={mmio_read8(_final_probe_phys() + 41)}")
     serial_println("[green-carrier-qemu] USER_CR3_READY={_pass(ready)}")
     if ready:
         dispatch_enter_user_blocking(pid, scheduler)
@@ -296,6 +305,11 @@ fn _run_final_ring_user_handoff_probe():
 
 fn _start():
     serial_println("[green-carrier-qemu] boot")
+    # Initialize PMM and VMM strictly below the probe's fixed page tables at 0x0F000000.
+    val pmm_ok = pmm_init_identity_range(0x0E000000u64, 0x100000u64, boot_kernel_end())
+    serial_println("[green-carrier-qemu] pmm-init={_pass(pmm_ok)}")
+    if pmm_ok:
+        vmm_init(g_pmm, 0)
     smp_init()
     val registered = smp_register_firmware_apic_ids([0u32, 1u32])
     serial_println("[green-carrier-qemu] registered-cpus={registered} count={smp_num_cpus()}")

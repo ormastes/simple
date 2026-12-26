@@ -965,7 +965,20 @@ spl_i64 rt_tuple_set(spl_i64 tuple_value, spl_i64 index_value, spl_i64 value) {
     return 1;
 }
 
+#include "../../common/boot/baremetal_shared_enums.h"
+DEFINE_SHARED_ENUM_TABLE(spl_i64, _shared_enums, _shared_enums_full);
+static void _aarch64_shared_enum_log(const char *s) {
+    spl_u64 n = 0;
+    while (s[n]) n++;
+    uart_write_bytes(s, n);
+}
+
 spl_i64 rt_enum_new(spl_u32 enum_id, spl_u32 discriminant, spl_i64 payload) {
+    int shared = _shared_enum_is_plain((int64_t)payload, (int64_t)rt_nil(),
+                                       (int64_t)rt_special(RT_VALUE_SPECIAL_TRUE),
+                                       (int64_t)rt_special(RT_VALUE_SPECIAL_FALSE));
+    uint32_t at = 0, probe = 0;
+    if (shared) SHARED_ENUM_LOOKUP(_shared_enums, enum_id, discriminant, payload, spl_i64, probe, at);
     RtEnum *value = (RtEnum *)rt_alloc((spl_i64)sizeof(RtEnum));
     if (!value) {
         return rt_nil();
@@ -977,7 +990,12 @@ spl_i64 rt_enum_new(spl_u32 enum_id, spl_u32 discriminant, spl_i64 payload) {
     value->enum_id = enum_id;
     value->discriminant = discriminant;
     value->payload = payload;
-    return rt_heap(value);
+    spl_i64 out = rt_heap(value);
+    if (shared) {
+        SHARED_ENUM_PUBLISH(_shared_enums, _shared_enums_full, enum_id, discriminant, payload,
+                            out, spl_i64, probe, at, _aarch64_shared_enum_log);
+    }
+    return out;
 }
 
 spl_i64 rt_enum_new_none(spl_u32 enum_id, spl_u32 discriminant, spl_i64 payload) {

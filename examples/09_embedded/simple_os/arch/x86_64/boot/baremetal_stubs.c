@@ -1437,6 +1437,11 @@ extern char _kernel_end[];
  * belongs to one call: the end of a program gives the waiting kernel call its own
  * back (enter_user_first.s), and a switch keeps one per context. */
 uint64_t _kernel_syscall_from_kernel;
+__attribute__((weak)) int64_t spl_handle_dlopen(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+__attribute__((weak)) int64_t spl_handle_dlsym(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+__attribute__((weak)) int64_t spl_handle_dlclose(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+__attribute__((weak)) int64_t spl_handle_file_sync(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+
 int64_t rt_syscall_dispatch(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2,
                             uint64_t a3, uint64_t a4, uint64_t a5);
 
@@ -13548,7 +13553,143 @@ RuntimeValue rt_array_clear(RuntimeValue arr)
     return arr;
 }
 
-S1(rt_array_flatten)
+/* 1-level flatten: unpacks array elements (tagged or packed) into a new array. */
+RuntimeValue rt_array_flatten(RuntimeValue arr)
+{
+    RuntimeArray *a = runtime_array_from_abi(arr);
+    if (!a) return 0;
+    uint8_t outer_packed = a->hdr.gc_flags & (BYTE_PACKED | WORDS_PACKED | 0x80u);
+    uint64_t total = 0;
+    for (uint64_t i = 0; i < a->len; i++) {
+        if (outer_packed) { total++; continue; }
+        RuntimeValue item = _array_get(a, i);
+        RuntimeArray *inner = runtime_array_from_abi(item);
+        total += inner ? (uint64_t)inner->len : 1;
+    }
+    RuntimeValue result = rt_array_new((RuntimeValue)(total > 0 ? total : 1));
+    if (IS_NIL(result)) return 0;
+    for (uint64_t i = 0; i < a->len; i++) {
+        if (outer_packed) {
+            result = rt_array_push_handle(result, _array_get(a, i));
+            continue;
+        }
+        RuntimeValue item = _array_get(a, i);
+        RuntimeArray *inner = runtime_array_from_abi(item);
+        if (inner) {
+            for (uint64_t k = 0; k < inner->len; k++) {
+                result = rt_array_push_handle(result, _array_get(inner, k));
+            }
+        } else {
+            result = rt_array_push_handle(result, item);
+        }
+    }
+    return result;
+}
+
+RuntimeValue rt_array_is_byte_packed(RuntimeValue arr)
+{
+    RuntimeArray *a = runtime_array_from_abi(arr);
+    return (a && (a->hdr.gc_flags & BYTE_PACKED)) ? 1 : 0;
+}
+
+RuntimeValue rt_array_len_safe(RuntimeValue arr)
+{
+    return rt_array_len(arr);
+}
+
+RuntimeValue rt_array_get_text(RuntimeValue arr, int64_t idx)
+{
+    return rt_array_get(arr, (RuntimeValue)idx);
+}
+
+int8_t rt_array_set_text(RuntimeValue arr, int64_t idx, RuntimeValue val)
+{
+    return rt_array_set(arr, (RuntimeValue)idx, val);
+}
+
+RuntimeValue rt_array_new_with_cap_f64(int64_t cap)
+{
+    uint64_t c = cap > 0 ? (uint64_t)cap : 1ULL;
+    if (c > sizeof(_heap) / sizeof(uint64_t)) rt_heap_exhausted(SIZE_MAX);
+    size_t alloc_size = sizeof(RuntimeArray) + (size_t)c * sizeof(uint64_t);
+    RuntimeArray *a = (RuntimeArray *)rt_object_alloc(alloc_size);
+    if (!a) return NIL_VALUE;
+    a->hdr.type = HEAP_ARRAY;
+    a->hdr.gc_flags = 0x80u; /* FLOAT_PACKED */
+    a->hdr.reserved = 0;
+    a->hdr.size = (uint32_t)alloc_size;
+    a->len = 0;
+    a->cap = (uint32_t)c;
+    a->items = runtime_array_inline_items(a);
+    return ENCODE_PTR(a);
+}
+
+int64_t rt_array_lookup_f64(RuntimeValue arr, double needle, int64_t reverse)
+{
+    RuntimeArray *a = runtime_array_from_abi(arr);
+    if (!a) return -1;
+    int packed = (a->hdr.gc_flags & 0x80u) != 0;
+    if (!packed && (a->hdr.gc_flags & (BYTE_PACKED | WORDS_PACKED))) return -1;
+    int64_t n = (int64_t)a->len;
+    int64_t i = reverse ? n - 1 : 0;
+    int64_t step = reverse ? -1 : 1;
+    while (i >= 0 && i < n) {
+        RuntimeValue slot = runtime_array_items(a)[i];
+        if (packed) {
+            double elem;
+            __builtin_memcpy(&elem, &slot, sizeof(elem));
+            if (elem == needle) return i;
+        } else if (IS_FLOAT(slot)) {
+            uint64_t bits = (uint64_t)slot & ~TAG_MASK;
+            double elem;
+            __builtin_memcpy(&elem, &bits, sizeof(elem));
+            if (elem == needle) return i;
+        }
+        i += step;
+    }
+    return -1;
+}
+
+RuntimeValue rt_array_enumerate(RuntimeValue arr)
+{
+    RuntimeArray *a = runtime_array_from_abi(arr);
+    if (!a) return NIL_VALUE;
+    RuntimeValue out = rt_array_new((RuntimeValue)(a->len > 0 ? a->len : 1));
+    if (IS_NIL(out)) return NIL_VALUE;
+    for (uint64_t i = 0; i < a->len; i++) {
+        RuntimeValue pair = rt_tuple_new(2);
+        if (!IS_NIL(pair)) {
+            rt_tuple_set(pair, 0, ENCODE_INT(i));
+            rt_tuple_set(pair, 1, _array_get(a, i));
+        }
+        out = rt_array_push_handle(out, pair);
+    }
+    return out;
+}
+
+RuntimeValue rt_array_clone(RuntimeValue arr);
+RuntimeValue rt_array_sorted(RuntimeValue arr)
+{
+    RuntimeValue copy = rt_array_clone(arr);
+    if (IS_NIL(copy)) return NIL_VALUE;
+    return rt_array_sort(copy);
+}
+
+RuntimeValue rt_array_join_any(RuntimeValue arr, RuntimeValue sep)
+{
+    return rt_array_join(arr, sep);
+}
+
+RuntimeValue rt_map_entries(RuntimeValue map);
+RuntimeValue rt_dict_entries(RuntimeValue d)
+{
+    return rt_map_entries(d);
+}
+
+/* Freestanding bump heap never reclaims allocations; fail-closed contract:
+ * return 0 (refused, nothing freed) matching runtime.h. */
+int64_t rt_array_free_deep(RuntimeValue value) { (void)value; return 0; }
+int64_t rt_dict_free_deep(RuntimeValue value) { (void)value; return 0; }
 S2(rt_array_fill)
 
 /* rt_array_clone(arr) — shallow copy */
@@ -16776,6 +16917,9 @@ int64_t rt_syscall_dispatch(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2,
         case 62: return spl_handle_pipe(a0, a1, a2, a3, a4, a5);
         case 63: return spl_handle_dup2(a0, a1, a2, a3, a4, a5);
         case 64: return spl_handle_dup(a0, a1, a2, a3, a4, a5);
+        case 65: return spl_handle_dlopen(a0, a1, a2, a3, a4, a5);
+        case 66: return spl_handle_dlsym(a0, a1, a2, a3, a4, a5);
+        case 67: return spl_handle_dlclose(a0, a1, a2, a3, a4, a5);
         case 68: return spl_handle_poll(a0, a1, a2, a3, a4, a5);
         case 69: return spl_handle_fcntl(a0, a1, a2, a3, a4, a5);
         case 70: return spl_handle_net_socket(a0, a1, a2, a3, a4, a5);
@@ -16786,6 +16930,7 @@ int64_t rt_syscall_dispatch(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2,
         case 75: return spl_handle_net_send_to(a0, a1, a2, a3, a4, a5);
         case 76: return spl_handle_net_recv_from(a0, a1, a2, a3, a4, a5);
         case 77: return spl_handle_net_if_config(a0, a1, a2, a3, a4, a5);
+        case 78: return spl_handle_file_sync(a0, a1, a2, a3, a4, a5);
         case 80: return spl_handle_dev_enumerate(a0, a1, a2, a3, a4, a5);
         case 81: return spl_handle_dev_get_info(a0, a1, a2, a3, a4, a5);
         case 82: return spl_handle_device_grant(a0, a1, a2, a3, a4, a5);
@@ -17176,6 +17321,30 @@ __attribute__((weak)) int64_t spl_handle_dup2(uint64_t a0, uint64_t a1, uint64_t
 
 __attribute__((weak)) int64_t spl_handle_dup(uint64_t a0, uint64_t a1, uint64_t a2,
                                               uint64_t a3, uint64_t a4, uint64_t a5) {
+    (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
+    return -38;
+}
+
+__attribute__((weak)) int64_t spl_handle_dlopen(uint64_t a0, uint64_t a1, uint64_t a2,
+                                                 uint64_t a3, uint64_t a4, uint64_t a5) {
+    (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
+    return -38;
+}
+
+__attribute__((weak)) int64_t spl_handle_dlsym(uint64_t a0, uint64_t a1, uint64_t a2,
+                                                uint64_t a3, uint64_t a4, uint64_t a5) {
+    (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
+    return -38;
+}
+
+__attribute__((weak)) int64_t spl_handle_dlclose(uint64_t a0, uint64_t a1, uint64_t a2,
+                                                  uint64_t a3, uint64_t a4, uint64_t a5) {
+    (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
+    return -38;
+}
+
+__attribute__((weak)) int64_t spl_handle_file_sync(uint64_t a0, uint64_t a1, uint64_t a2,
+                                                    uint64_t a3, uint64_t a4, uint64_t a5) {
     (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
     return -38;
 }
