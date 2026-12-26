@@ -1,20 +1,20 @@
 # Carbon Parallel Bootstrap & Bug-Fix Execution Plan on `release/1.0.0` (Linux `x86_64`)
 
 **Created:** 2026-12-25  
-**Last Updated:** 2026-12-26 (at `a8176593e3`, PR `#21084`)  
+**Last Updated:** 2026-12-26 (at `4b545a5caf`, PR `#21292`)  
 **Target Branch:** `release/1.0.0` (campaign start `b3722b5299`, PR `#20726`)  
 **Host Environment:** Linux `x86_64`, 32 CPUs, 183 GiB RAM, Clang/LLD 23.1.9, Rust 1.100.0-nightly  
-**Bootstrap Producer:** Pure-Simple `rc-1.0.0-rc.85` (`simple-runtime`, `source_revision=03cbe1003403ce6e593daaace6904a69b4501503`) + freshly compiled `release/1.0.0` `libsimple_runtime.a` (`lto=off`, `runtime-symbol-table`) + freshly compiled `release/1.0.0` Rust seed (`simple-driver --features llvm`)
+**Bootstrap Producer:** Pure-Simple `rc-1.0.0-rc.85` (`simple-runtime`, `source_revision=03cbe1003403ce6e593daaace6904a69b4501503`) + freshly compiled `release/1.0.0` `--profile bootstrap` `libsimple_runtime.a` (`lto=off`, `runtime-symbol-table`) + freshly compiled `release/1.0.0` Rust seed (`simple-driver --features llvm`)
 
 ### Campaign Progress Snapshot (2026-12-26)
 
 | Metric | Value | Notes |
 |--------|-------|-------|
-| **Carbon Linux `x86_64` Lane PRs Merged** | **70 PRs** (`#20726`..`#21084`) | Part of 120 `work/rel100-*` PRs / 357 total `release/1.0.0` PRs merged since `b3722b5299` |
-| **Bugs Closed by Carbon Linux Lanes** | **168 bugs** | All closed with distinct passing `reproducer=` and `prevention=` `*_spec.spl` evidence |
-| **Compiler / Security Fixes in `verification_pending`** | **26 bugs** (1 P0, 18 P1, 4 P2, 3 P3) | Landed in source on `release/1.0.0`; queued for immediate post-P3b/P4 binary verification |
+| **Carbon Linux `x86_64` Lane PRs Merged** | **82 PRs** (`#20726`..`#21292`) | Includes 4 P0 bootstrap blockers fixed (`#21114`, `#21146`, `#21194`, `#21292`) |
+| **Bugs Closed by Carbon Linux Lanes** | **199+ bugs** | All closed with distinct passing `reproducer=` and `prevention=` `*_spec.spl` evidence |
+| **Compiler / Security / Stdlib Fixes in `verification_pending` queued for Post-P4 Closure Sweep** | **38+ bugs** | Includes the 12 newly promoted fixes from PRs `#21109`, `#21134`, `#21138`, `#21153`, `#21155`, `#21166`, `#21181` plus `native_build_reverse_reference_facts_freed_with_typecheck_scope_2026-12-24` and `ftp_client_step_blocks_in_connect_and_lookup_2026-12-24` |
 | **Remaining Open P0s (`doc/08_tracking/bug/db/`)** | **1 open + 2 `verification_pending`** | `seed_llvm_imported_return_type_lost_2026-12-25` (open), `native_parameter_struct_fields_all_read_at_offset_zero_2026-12-24` (`verification_pending`), `isolated_thread_raw_worker_argument_heuristic_flake_2026-08-12` (`verification_pending`) |
-| **Live Bootstrap Status (`wt-rel100-bootstrap`)** | **P3a `1584 / 1819` modules (`87.1%+`)** | Single-MIR-worker crash-proof bridge running cleanly (`0` failed, `114.3 GiB` resident, `72.5 GiB` headroom) |
+| **Live Bootstrap Status (`wt-rel100-bootstrap`)** | **P3a COMPLETE & HELLO GATE PASS; P3b LIVE** | **P3a**: `build/phased-selfhost/phase3-a/simple-relinked` (`92 MiB`, `sha256: 474eb903a590da037b44e2bfb2b897da7c763cbafe79aaaccaeafc4abb74c9e1`, `--version` -> `Simple v1.0.0-rc.1`, native ELF Hello `23K` -> `hello`, exit 0), relinked from verified P3a `.a` archives with all 336 `__module_init_*` calls + 4 P0 bootstrap blocker fixes (`#21114`, `#21146`, `#21194`, `#21292`). **P3b LIVE** on `4b545a5caf` with freshly rebuilt `--profile bootstrap` `libsimple_runtime.a` (`lto=off`, `runtime-symbol-table`) strictly in canonical default **`--compile-mode=file`** (`file -> obj`, `SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=100000000`, `--threads=12`). **P4a -> P4b + Stage 5 + `check-slim-core-acceptance.shs`** queued immediately on P3b PASS, strictly in canonical default **`--compile-mode=file`**. |
 
 ---
 
@@ -31,34 +31,29 @@ An overnight multi-shard P3a attempt exhausted host RAM under parallel MIR shard
 ### Chained Automated Pipeline (`wt-rel100-bootstrap`)
 
 ```text
-[STEP 1: P3a Bridge — LIVE at 1584+/1819 modules (87.1%+), 0 failed]
-  SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1
-  SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=140000000
-  SIMPLE_MIR_SHARD_WORKER_KB=80000000
-  SIMPLE_MIR_SHARD_COUNT=1
-  sh scripts/bootstrap/build-phase3-phase4.shs \
-    --phase=p3a --compile-mode=shard \
-    --p2-bin=.../build/rc85-spk/bin/simple-runtime \
-    --runtime-path=.../build/seed-runtime \
-    --source-root=/home/yoon/dev/wt-rel100-bootstrap \
-    --build-root=.../build/phased-selfhost --threads=12 --non-interactive
-      │  outputs: build/phased-selfhost/phase3-a/simple + sha256
+[STEP 1: P3a Bridge — COMPLETE & HELLO GATE PASS]
+  Relinked from verified P3a .a archives with all 336 __module_init_* calls + 4 P0 fixes (#21114, #21146, #21194, #21292):
+  build/phased-selfhost/phase3-a/simple-relinked (92 MiB)
+  sha256: 474eb903a590da037b44e2bfb2b897da7c763cbafe79aaaccaeafc4abb74c9e1
+  --version -> Simple v1.0.0-rc.1 | native ELF Hello (23K) -> "hello" (exit 0)
+      │
       ▼
-[STEP 2: Auto Fast-Forward + P3b in DEFAULT --compile-mode=file]
-  git fetch origin release/1.0.0 && git reset --hard origin/release/1.0.0
-  (activates c93cd5c2c6 "scoped unit MIR ledger rows by row path" + all 70+ landed PRs)
+[STEP 2: P3b LIVE on 4b545a5caf in CANONICAL DEFAULT --compile-mode=file]
+  Freshly rebuilt --profile bootstrap libsimple_runtime.a (lto=off, runtime-symbol-table)
   SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=100000000
   sh scripts/bootstrap/build-phase3-phase4.shs \
-    --phase=p3b --p3a-bin=.../phase3-a/simple \
+    --phase=p3b --compile-mode=file \
+    --p3a-bin=.../phase3-a/simple-relinked \
     --runtime-path=.../build/seed-runtime \
     --source-root=/home/yoon/dev/wt-rel100-bootstrap \
     --build-root=.../build/phased-selfhost --threads=12 --non-interactive
       │  outputs: build/phased-selfhost/phase3-b/simple + sha256
       ▼
-[STEP 3: P4a -> P4b + Stage 5 Essentials in DEFAULT --compile-mode=file]
+[STEP 3: P4a -> P4b + Stage 5 Essentials in CANONICAL DEFAULT --compile-mode=file]
   SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=100000000
   sh scripts/bootstrap/build-phase3-phase4.shs \
-    --phase=p4 --p3b-bin=.../phase3-b/simple \
+    --phase=p4 --compile-mode=file \
+    --p3b-bin=.../phase3-b/simple \
     --runtime-path=.../build/seed-runtime \
     --source-root=/home/yoon/dev/wt-rel100-bootstrap \
     --build-root=.../build/phased-selfhost --threads=12 --non-interactive
@@ -72,21 +67,32 @@ An overnight multi-shard P3a attempt exhausted host RAM under parallel MIR shard
 
 ---
 
+## 4 P0 Bootstrap Blockers Resolved (P3a -> P3b)
+
+Four P0 bootstrap blockers surfaced while relinking `phase3-a/simple-relinked` and starting `P3b` in canonical default `--compile-mode=file`, and all four are fixed and merged on `release/1.0.0`:
+
+1. **`#21114` (`P0-LIBSTATIC`) — `library-unit-static` 336 `__module_init_*` calls + scalar `trace_policy.spl`**: Ensured `library-unit-static` archives wire all 336 `__module_init_*` calls into the linked executable and eliminated non-scalar static init failure in `trace_policy.spl`, unblocking `phase3-a/simple-relinked` startup and Hello gate pass.
+2. **`#21146` (`BOOT-RC85`) — `MirLowering` 166-field explicit prefix for pre-fix `rc85` producer**: Spelled out the explicit 166-field `MirLowering` constructor prefix so the pre-fix `rc.85` producer initializes every field at its true offset without relying on omitted default fields.
+3. **`#21194` (`BOOT-ENVID`) — Tuple-array HOF MIR lowering (`hof_elem_is_tuple_v1`) + `native_build_environment_identity.spl`**: Fixed higher-order-function MIR lowering over tuple-element arrays via `hof_elem_is_tuple_v1` and hardened `native_build_environment_identity.spl` against tuple-array mis-lowering in `P3b` `--compile-mode=file`.
+4. **`#21292` (`BOOT-PWTYPE`) — Enum-payload-array HOF MIR lowering (`hof_element_is_pointer_word_v1`) + `write_without_mut_v1.spl`**: Fixed higher-order-function MIR lowering over enum-payload arrays via `hof_element_is_pointer_word_v1` and fixed `write_without_mut_v1.spl`, unblocking `P3b` `--compile-mode=file` on `4b545a5caf`.
+
+---
+
 ## Parallel Bug & TODO Execution Waves
 
 Each lane operates in a dedicated disposable git worktree branched from `origin/release/1.0.0` with non-overlapping file ownership and zero heavy parallel builds while `wt-rel100-bootstrap` occupies host RAM.
 
 | Wave / Lane | Status | Landed PRs | Scope & Key Outcomes |
 |-------------|--------|------------|----------------------|
-| **Lane B** (`wt-rel100-bootstrap`) | **LIVE (P3a 87.1%+)** | `#20762` (P3a unblock) | Chained `P3a (1-MIR-worker bridge) -> auto reset to origin/release/1.0.0 -> P3b (file mode) -> P4a -> P4b + Stage 5 + check-slim-core-acceptance.shs`. |
+| **Lane B** (`wt-rel100-bootstrap`) | **LIVE (P3b `--compile-mode=file` on `4b545a5caf`)** | `#20762`, `#21114`, `#21146`, `#21194`, `#21292` | P3a COMPLETE & Hello gate PASS (`phase3-a/simple-relinked`, `92 MiB`); **P3b LIVE** on `4b545a5caf` strictly in canonical default `--compile-mode=file` with `--profile bootstrap` `libsimple_runtime.a`; `P4a -> P4b + Stage 5 + check-slim-core-acceptance.shs` queued immediately on P3b PASS. |
 | **Wave 1 — Carbon Gate, SDK & Easy P3/P4** (`S1`, `S2`, `E1`–`E7`) | **DONE** | `#20726`, `#20728`, `#20731`, `#20733`, `#20735`, `#20743`, `#20752`, `#20765`, `#20772`, `#20792`, `#20805`, `#20830`, `#21079` | Closed all 4 Carbon version-gate bugs, symlink-safe library POSIX launchers, SDK `rc.2` follow-up tracking, C-backend symbol sanitization, flat-pool text slot validation, test-runner/stable-mode guards, `ld.lld` alias + Stage 2 triage. |
 | **Wave 2 — Compiler HIR / MIR / Backend Core** (`C1`–`C15`, `F1`–`F5`) | **DONE** | `#20729`, `#20739`, `#20745`, `#20746`, `#20748`, `#20754`, `#20755`, `#20757`, `#20767`, `#20769`, `#20771`, `#20776`, `#20784`, `#20794`, `#20806`, `#20819`, `#20821`, `#20826`, `#20832`, `#20834`, `#20941`, `#20947`, `#20957` | Fixed `if-val` seed parity, `.?` match-arm lowering, unknown named ctor args (`E_CTOR_UNKNOWN_FIELD`), Cranelift bool/f32 widths, generic class/enum ABI & `Slot<T>` coalesce, AOP `after_error` weaving, `@cfg` multiline comments/combinators, `u64` compound ops, COFF weak extern check, HIR interpreter `[u64]`/dict/trait/float bugs. |
 | **Wave 3 — Stdlib, Runtime, MCP & Security** (`L1`–`L14`, `M1`, `R2CT`, `R3C`) | **DONE** | `#20737`, `#20741`, `#20749`, `#20758`, `#20782`, `#20938`, `#20948`, `#20968`, `#20980`, `#20981`, `#20996`, `#21013`, `#21026`, `#21031`, `#21033`, `#21050`, `#21061` | Fixed base64/HTTP2/TLS alerts/constant-time secret comparisons (`R2CT`), 5 `R3C` seed regression specs, PureDatabase WAL recovery, FTP download caps & in-place password wiping, FAT32 cluster/dir handle safety, `SecretBytes` credential store, `Array.remove` bounds, SHB v4 signatures, MCP query handler imports. |
-| **Wave 4 — Compiler P2/P3 Deep Sweep** (`C16`–`C28`, hygiene/reseal) | **DONE** | `#20984`, `#20989`, `#20991`, `#21002`, `#21018`, `#21024`, `#21040`, `#21049`, `#21051`, `#21057`, `#21066`, `#21069`, `#21073`, `#21075`, `#21080`, `#21084` | Fixed selected-export sibling cycles, `@cfg` inside triple-quoted text, `if-val`/COFF/depgraph, top-level `loop`/`with` & `SPL-PAT-001`, wildcard match on builtin reads & `W-MATCH-OPT-NO-EMPTY`, `u64` pow `>= 2^63`, optional ctor arg rejection, generic enum/lambda float return inference, unmatched AOP warnings, `f32` UFCS/narrowing, AOP denial ownership release & FAT32 dir cache (`#21084`, Lane C28). |
-| **Active — Lane C29** (`wt-rel100-lane-c29`) | **IN PROGRESS** | — | Repair 4 open P2 red compiler specs on `release/1.0.0`: `spec_hir_import_registration_cov_fail_closed_red_on_release_2026-12-24`, `spec_representation_manifest_red_on_release_2026-12-24`, `spec_representation_manifest_pipeline_red_on_release_2026-12-24`, `spec_resolve_import_symbols_red_on_release_2026-12-24`. |
-| **Active — Lane T1** (`wt-rel100-lane-t1`) | **IN PROGRESS** | — | Spec summary / TODO triage and cleanup lane on `release/1.0.0`. |
-| **Active — Lane PLAN** (`wt-rel100-lane-plan`) | **IN PROGRESS** | This PR | Pure documentation & tracking sync of this Carbon plan to `release/1.0.0` state (zero builds). |
-| **Queued — Remaining P1/P2 & Open TODO Targets** | **QUEUED (post-P4 / parallel light lanes)** | — | Remaining open P1s (`lambda_parameter_loses_against_function_imported_by_caller_2026-12-24`, `ftp_client_step_blocks_in_connect_and_lookup_2026-12-24`, `named_arg_function_value_warning_gaps_2026-12-24`), open P2 compiler/stdlib rows (`hir_accessor_guard_stops_in_optional_place_2026-12-24`, etc.), and open TODOs `todo:725`, `todo:1216`, `todo:782`, `todo:1293`, `todo:1294`, `todo:1299`. |
+| **Wave 4 — Compiler P2/P3 Deep Sweep & Red-Spec Recovery** (`C16`–`C29`, `T1`, `PLAN`, hygiene/reseal) | **DONE** | `#20984`, `#20989`, `#20991`, `#21002`, `#21018`, `#21024`, `#21040`, `#21049`, `#21051`, `#21057`, `#21066`, `#21069`, `#21073`, `#21075`, `#21080`, `#21084`, `#21090`, `#21099`, `#21104` | Fixed selected-export sibling cycles, `@cfg` inside triple-quoted text, `if-val`/COFF/depgraph, top-level `loop`/`with` & `SPL-PAT-001`, wildcard match on builtin reads & `W-MATCH-OPT-NO-EMPTY`, `u64` pow `>= 2^63`, optional ctor arg rejection, generic enum/lambda float return inference, unmatched AOP warnings, `f32` UFCS/narrowing, AOP denial ownership release & FAT32 dir cache (`#21084`), Carbon plan sync (`#21090`), spec summary/TODO triage (`#21099`, `T1`), and all 4 red compiler specs (`#21104`, `C29`). |
+| **Wave 5 — Bootstrap P0 Unblockers & Deep Compiler/SDK/Stdlib Sweep** (`C30`–`C37`, `L15`–`L18`, `SDK-2`, `P0-LIBSTATIC`, `BOOT-RC85`, `BOOT-ENVID`, `BOOT-PWTYPE`) | **DONE** | `#21106`, `#21109`, `#21114`, `#21115`, `#21120`, `#21134`, `#21138`, `#21141`, `#21146`, `#21153`, `#21155`, `#21166`, `#21175`, `#21181`, `#21191`, `#21194`, `#21292` | Resolved all 4 P0 bootstrap blockers (`#21114`, `#21146`, `#21194`, `#21292`); fixed `nogc`/unit-cast (`#21106`), `text_accum` CFG & `typecheck_scope` unit queues (`#21109`), SPK manifest (`#21115`), MIME/PureDB/LSP (`#21120`), `if val` plain-value error promotion (`#21134`), `list.count`/user `eq`/temporary mutation (`#21138`), PureDB/theme specs (`#21141`), private unimported call/nested src/formula (`#21153`), DirectX/WM/uname (`#21155`), MC/DC streaming & named spec matcher trait (`#21166`), dict/proc/WM (`#21175`), MIR default-pad/split-impl/i686 (`#21181`), and placeholder lambdas (`#21191`). |
+| **Active — Lane P1-SEED-1** (`wt-rel100-p1-seed-1`) | **IN PROGRESS** | — | Fixing `simple_run_spec_with_own_main_exits_zero_2026-12-24` and `lambda_parameter_loses_against_function_imported_by_caller_2026-12-24`. |
+| **Active — Lane PLAN-2** (`wt-rel100-plan-2`) | **IN PROGRESS** | This PR | Pure documentation sync of this Carbon plan to `4b545a5caf` (`#21292`) and P3b LIVE status (zero builds). |
+| **Queued — Remaining P1/P2 & Open TODO Targets** | **QUEUED (post-P4 / parallel light lanes)** | — | Remaining open P1/P2 compiler/stdlib rows (`named_arg_function_value_warning_gaps_2026-12-24`, `hir_accessor_guard_stops_in_optional_place_2026-12-24`, etc.), Post-P4 closure sweep (`38+` `verification_pending` bugs), and open TODOs `todo:725`, `todo:1216`, `todo:782`, `todo:1293`, `todo:1294`, `todo:1299`. |
 
 ---
 
@@ -100,8 +106,8 @@ Once `wt-rel100-bootstrap` finishes `P3b -> P4a -> P4b + Stage 5` and `sh script
 - [ ] **`stage4_debug_cli_native_build_objectless_module_name_segv_2026-12-22`** (P1, `in_progress`): Confirm P4a debug CLI `native-build` completes without exit 139 on objectless modules (`lib.common.render_scene.engine_types`) and close.
 - [ ] **`isolated_thread_raw_worker_argument_heuristic_flake_2026-08-12`** (P0, `verification_pending`): Re-verify repeated multi-order runs under rebuilt P4 runtime and close if green.
 
-### 2. Compiler, Native Codegen & Backend `verification_pending` Queue (23 Bugs)
-Re-run reproducer + prevention specs on the fresh P3b/P4 self-hosted compiler and close each verified row:
+### 2. Compiler, Native Codegen, Backend & Stdlib `verification_pending` Queue (37 Bugs)
+Re-run reproducer + prevention specs on the fresh P3b/P4 self-hosted compiler (or platform-specific lane where noted) and close each verified row:
 - [ ] `ctor_misspelt_argument_name_dropped_in_silence_2026-12-24` (P1, `#20729`)
 - [ ] `dotq_match_arm_value_compiled_reads_true_2026-12-24` (P1, `#20739`)
 - [ ] `span_intern_path_freed_with_transient_scope_2026-12-24` (P1, `#20769` / `#20991`)
@@ -125,6 +131,20 @@ Re-run reproducer + prevention specs on the fresh P3b/P4 self-hosted compiler an
 - [ ] `match_on_builtin_read_stops_on_empty_list_2026-12-26` (P3, `#21049`)
 - [ ] `untyped_param_callback_needs_single_statement_body_2026-12-24` (P3, `#21049`)
 - [ ] `selfhosted_run_u64_pow_large_exponent_refused_2026-12-23` (P3, `#21057`)
+- [ ] `text_accum_release_walk_grows_cfg_2026-12-24` (`#21109`)
+- [ ] `typecheck_scope_leaves_freed_unit_queues_2026-12-24` (`#21109`)
+- [ ] `if_val_on_plain_value_is_only_warned_2026-12-24` (`#21134`)
+- [ ] `list_count_with_a_value_gives_the_length_2026-12-26` (`#21138`)
+- [ ] `interpreter_ignores_user_eq_method_2026-12-24` (`#21138`)
+- [ ] `change_to_a_temporary_is_lost_without_message_2026-12-26` (`#21138`)
+- [ ] `private_function_of_unimported_name_callable_2026-12-24` (`#21153`)
+- [ ] `directx_resident_report_cannot_qualify_2026-12-25` (`#21155` — Windows/DirectX lane qualification required; cannot verify on Linux host)
+- [ ] `native_file_worker_refuses_mcdc_streaming_2026-12-24` (`#21166`)
+- [ ] `native_named_spec_import_misses_matcher_trait_2026-12-24` (`#21166`)
+- [ ] `mir_default_pad_miss_emits_short_call_silently_2026-12-23` (`#21181`)
+- [ ] `native_split_impl_sibling_method_unresolved_2026-12-24` (`#21181`)
+- [ ] `native_build_reverse_reference_facts_freed_with_typecheck_scope_2026-12-24` (P1, fixed in source)
+- [ ] `ftp_client_step_blocks_in_connect_and_lookup_2026-12-24` (P1, `verification_pending`)
 
 ### 3. Security Native Wipe & Rust Seed Preprocessor Gates
 - [ ] **`test/01_unit/lib/crypto/native/secret_memory.shs`** (rebuilt P4 native compiler): Verify secret buffer wiping in compiled memory and close:
