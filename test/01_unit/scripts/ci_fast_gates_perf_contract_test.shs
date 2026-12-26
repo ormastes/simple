@@ -23,6 +23,33 @@ for wf in bootstrap-scripts-contract.yml riscv-rtl-truth.yml component-build.yml
 done
 ! grep -q 'fetch-depth: 0' "$ROOT/.github/workflows/component-build.yml" || { echo 'FAIL: component-build still clones fetch-depth: 0 in plan'; exit 1; }
 
+# 2b. Push-triggered workflows on release/** must cancel superseded release runs
+#     while keeping main non-cancelling (prevents runner-pool starvation on rapid merges).
+grep -Fq "cancel-in-progress: \${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main') }}" "$ROOT/.github/workflows/repo-hygiene.yml" ||
+    { echo 'FAIL: repo-hygiene.yml must cancel superseded release/** pushes while preserving main'; exit 1; }
+grep -Fq "cancel-in-progress: \${{ github.event_name != 'workflow_dispatch' && !(github.event_name == 'push' && github.ref == 'refs/heads/main') }}" "$ROOT/.github/workflows/pure-simple-shs-cleanroom-gate.yml" ||
+    { echo 'FAIL: pure-simple-shs-cleanroom-gate.yml must cancel superseded release/** pushes while preserving main/dispatch'; exit 1; }
+grep -Fq "cancel-in-progress: \${{ github.event_name != 'workflow_dispatch' && github.ref != 'refs/heads/main' }}" "$ROOT/.github/workflows/rust-bootstrap-multiplatform.yml" ||
+    { echo 'FAIL: rust-bootstrap-multiplatform.yml must cancel superseded release/** pushes while preserving main/dispatch'; exit 1; }
+
+# 2c. required-gates.yml must materialize SimpleOS acceptance inputs before running
+#     tier `job`, overlap tier `job` fail-closed with Fast push-tier, and avoid
+#     unconditionally duplicating standalone selftest steps already in tier `job`.
+mat_line=$(grep -n '^[[:space:]]*- name: Materialize SimpleOS acceptance matrix inputs$' "$RG_YML" | cut -d: -f1 | head -n1)
+fg_line=$(grep -n '^[[:space:]]*- name: Fast push-tier and contract gates on the PR range$' "$RG_YML" | cut -d: -f1 | head -n1)
+[ -n "$mat_line" ] && [ -n "$fg_line" ] && [ "$mat_line" -lt "$fg_line" ] ||
+    { echo 'FAIL: required-gates.yml must materialize SimpleOS acceptance inputs before Fast push-tier'; exit 1; }
+! grep -q '^      - name: Selftest the release base revalidator$' "$RG_YML" ||
+    { echo 'FAIL: required-gates.yml still runs duplicate standalone release-base-revalidate selftest'; exit 1; }
+! grep -q '^      - name: Verify scan coverage and incomplete inventory handling$' "$RG_YML" ||
+    { echo 'FAIL: required-gates.yml still runs duplicate serial scan-coverage step'; exit 1; }
+grep -Fq 'run-gate-tier.shs --tier job' "$RG_YML" ||
+    { echo 'FAIL: required-gates.yml missing tier job invocation'; exit 1; }
+grep -Fq 'wait_bg "$_pid_job_tier"' "$RG_YML" ||
+    { echo 'FAIL: required-gates.yml must reap overlapped tier job fail-closed via wait_bg'; exit 1; }
+grep -Fq 'Run legacy selftests in parallel when base lacks tier job' "$RG_YML" ||
+    { echo 'FAIL: required-gates.yml missing parallel legacy fallback step'; exit 1; }
+
 # 3. run-gate-tier.shs must dispatch 20 fast rows without multi-second sleep 1 stalls
 #    and prioritize heavyweight rows ahead of fast rows in select_rows.
 HDR='must_check_gates |id, tier, push_blocking, mode, command, ci_job, inputs, description|'
