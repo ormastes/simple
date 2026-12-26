@@ -1,0 +1,170 @@
+use std.spec.*
+use std.common.crypto.sha256.{sha256_text}
+use compiler.driver.scv.snapshot_v2.{ScvSnapshotV2, ScvFrozenFileV2,
+    scv_snapshot_file_v2, scv_snapshot_freeze_v2}
+use compiler.driver.scv.source_witness_v1.{VerifiedSourceRefV1, PinnedSnapshotHandleV1,
+    ScvLookupStatsV1, ScvPinnedLookupResultV1,
+    scv_snapshot_lookup_v2, scv_verify_source_witnesses_v1,
+    scv_pin_and_verify_snapshot_v1, scv_verified_ref_may_skip_hash_v1,
+    scv_pinned_lookup_v1, scv_release_pin_v1}
+
+fn pinned_fixture(files: [ScvFrozenFileV2], coverage: text = "complete") -> ScvSnapshotV2:
+    scv_snapshot_freeze_v2("declared-source-files-v2", files, ["src"], 1,
+        1, coverage, ["configuration"]).unwrap()
+
+describe "SCV VerifiedSourceRefV1 and zero-rehash pinned lookup":
+    it "pins and verifies every file once while recording initial_bytes_hashed":
+        val a = scv_snapshot_file_v2("src/a.spl", [10u8, 20u8, 30u8])
+        val b = scv_snapshot_file_v2("src/b.spl", [1u8, 2u8, 3u8, 4u8, 5u8])
+        val snapshot = pinned_fixture([b, a])
+        val pinned = scv_pin_and_verify_snapshot_v1(snapshot, "owner-1", "workspace-a", "gen-1").unwrap()
+        expect(pinned.pin_active).to_equal(true)
+        expect(pinned.owner_instance).to_equal("owner-1")
+        expect(pinned.trust_domain).to_equal("workspace-a")
+        expect(pinned.generation).to_equal("gen-1")
+        expect(pinned.initial_bytes_hashed).to_equal(8)
+        expect(pinned.verified_refs.len()).to_equal(2)
+        val first_ref = pinned.verified_refs[0]
+        expect(first_ref.path).to_equal("src/a.spl")
+        expect(first_ref.byte_len).to_equal(3)
+        expect(first_ref.content_digest).to_equal(a.content_id)
+        expect(first_ref.object_id).to_equal(a.content_id)
+        expect(first_ref.snapshot_id).to_equal(snapshot.snapshot_id)
+        expect(first_ref.namespace).to_equal("declared-source-files-v2")
+        expect(first_ref.path_policy).to_equal("logical-exact-case-sensitive-v1")
+        expect(first_ref.kind).to_equal("regular")
+        expect(first_ref.pin_active).to_equal(true)
+
+    it "rejects invalid owner, domain, generation, corrupt bytes, or bad snapshot on pin":
+        val snapshot = pinned_fixture([scv_snapshot_file_v2("src/a.spl", [1u8, 2u8])])
+        expect(scv_pin_and_verify_snapshot_v1(snapshot, "", "domain-a", "gen-1")).to_equal(Err("pin-owner-invalid"))
+        expect(scv_pin_and_verify_snapshot_v1(snapshot, "   ", "domain-a", "gen-1")).to_equal(Err("pin-owner-invalid"))
+        expect(scv_pin_and_verify_snapshot_v1(snapshot, "owner-1", "", "gen-1")).to_equal(Err("pin-trust-domain-invalid"))
+        expect(scv_pin_and_verify_snapshot_v1(snapshot, "owner-1", "domain-a", "")).to_equal(Err("pin-generation-invalid"))
+        var bad_id = snapshot
+        bad_id.snapshot_id = "scv-snapshot-v2-sha256-not-a-digest"
+        expect(scv_pin_and_verify_snapshot_v1(bad_id, "owner-1", "domain-a", "gen-1")).to_equal(Err("pin-snapshot-invalid"))
+        var corrupt = snapshot
+        var mutated_file = corrupt.files[0]
+        mutated_file.bytes = [9u8, 2u8]
+        corrupt.files = [mutated_file]
+        expect(scv_pin_and_verify_snapshot_v1(corrupt, "owner-1", "domain-a", "gen-1")).to_equal(Err("pin-snapshot-invalid"))
+        var bad_digest = snapshot
+        var bad_file = bad_digest.files[0]
+        bad_file.content_id = "loose-digest"
+        bad_digest.files = [bad_file]
+        expect(scv_pin_and_verify_snapshot_v1(bad_digest, "owner-1", "domain-a", "gen-1")).to_equal(Err("pin-snapshot-invalid"))
+
+    it "reuses verified digest with zero bytes hashed and identical witness to scv_snapshot_lookup_v2":
+        val payload: [u8] = [102u8, 110u8, 32u8, 109u8, 97u8, 105u8, 110u8]
+        val snapshot = pinned_fixture([scv_snapshot_file_v2("src/main.spl", payload)])
+        val handle = scv_pin_and_verify_snapshot_v1(snapshot, "owner-1", "domain-a", "gen-7").unwrap()
+        val expected = scv_snapshot_lookup_v2(snapshot, "src/main.spl").unwrap()
+        val result = scv_pinned_lookup_v1(handle, "src/main.spl", false).unwrap()
+        expect(result.stats.source_bytes_read).to_equal(0)
+        expect(result.stats.source_bytes_hashed).to_equal(0)
+        expect(result.stats.digest_refs_reused).to_equal(1)
+        expect(result.stats.strict_rehash_checked).to_equal(false)
+        expect(result.witness.snapshot_id).to_equal(expected.snapshot_id)
+        expect(result.witness.namespace).to_equal(expected.namespace)
+        expect(result.witness.path_policy).to_equal(expected.path_policy)
+        expect(result.witness.query_kind).to_equal(expected.query_kind)
+        expect(result.witness.path).to_equal(expected.path)
+        expect(result.witness.present).to_equal(true)
+        expect(result.witness.observation_digest).to_equal(expected.observation_digest)
+        expect(result.witness.coverage).to_equal("observed")
+        val ref_val = result.source_ref.unwrap()
+        expect(ref_val.content_digest).to_equal(snapshot.files[0].content_id)
+        expect(ref_val.byte_len).to_equal(7)
+        val receipt = scv_verify_source_witnesses_v1(snapshot, sha256_text("jit-action"), [result.witness]).unwrap()
+        expect(receipt.source_only).to_equal(true)
+
+    it "re-hashes bytes under strict_rehash and catches corruption under an immutable pin":
+        val payload: [u8] = [1u8, 2u8, 3u8, 4u8]
+        val snapshot = pinned_fixture([scv_snapshot_file_v2("src/mod.spl", payload)])
+        val handle = scv_pin_and_verify_snapshot_v1(snapshot, "owner-1", "domain-a", "gen-1").unwrap()
+        val expected = scv_snapshot_lookup_v2(snapshot, "src/mod.spl").unwrap()
+        val checked = scv_pinned_lookup_v1(handle, "src/mod.spl", true).unwrap()
+        expect(checked.stats.source_bytes_read).to_equal(4)
+        expect(checked.stats.source_bytes_hashed).to_equal(4)
+        expect(checked.stats.digest_refs_reused).to_equal(0)
+        expect(checked.stats.strict_rehash_checked).to_equal(true)
+        expect(checked.witness.observation_digest).to_equal(expected.observation_digest)
+        var mutated_handle = handle
+        var mutated_snapshot = mutated_handle.snapshot
+        var mutated_file = mutated_snapshot.files[0]
+        mutated_file.bytes = [99u8, 2u8, 3u8, 4u8]
+        mutated_snapshot.files = [mutated_file]
+        mutated_handle.snapshot = mutated_snapshot
+        expect(scv_pinned_lookup_v1(mutated_handle, "src/mod.spl", true)).to_equal(Err("pinned-object-corrupt"))
+        var resized_file = mutated_snapshot.files[0]
+        resized_file.bytes = [1u8, 2u8]
+        mutated_snapshot.files = [resized_file]
+        mutated_handle.snapshot = mutated_snapshot
+        expect(scv_pinned_lookup_v1(mutated_handle, "src/mod.spl", true)).to_equal(Err("pinned-object-corrupt"))
+
+    it "fails closed for unpinned, cross-owner, cross-domain, stale, or malformed refs":
+        val snapshot = pinned_fixture([scv_snapshot_file_v2("src/a.spl", [7u8])])
+        val handle = scv_pin_and_verify_snapshot_v1(snapshot, "owner-a", "domain-a", "gen-2").unwrap()
+        val good_ref = handle.verified_refs[0]
+        expect(scv_verified_ref_may_skip_hash_v1(good_ref, "owner-a", "domain-a", "gen-2")).to_equal(true)
+        expect(scv_verified_ref_may_skip_hash_v1(good_ref, "owner-b", "domain-a", "gen-2")).to_equal(false)
+        expect(scv_verified_ref_may_skip_hash_v1(good_ref, "owner-a", "domain-b", "gen-2")).to_equal(false)
+        expect(scv_verified_ref_may_skip_hash_v1(good_ref, "owner-a", "domain-a", "gen-1")).to_equal(false)
+        expect(scv_verified_ref_may_skip_hash_v1(good_ref, "", "domain-a", "gen-2")).to_equal(false)
+        expect(scv_verified_ref_may_skip_hash_v1(good_ref, "owner-a", "", "gen-2")).to_equal(false)
+        expect(scv_verified_ref_may_skip_hash_v1(good_ref, "owner-a", "domain-a", "")).to_equal(false)
+        var unpinned_ref = good_ref
+        unpinned_ref.pin_active = false
+        expect(scv_verified_ref_may_skip_hash_v1(unpinned_ref, "owner-a", "domain-a", "gen-2")).to_equal(false)
+        var bad_snap_ref = good_ref
+        bad_snap_ref.snapshot_id = "mutable-worktree"
+        expect(scv_verified_ref_may_skip_hash_v1(bad_snap_ref, "owner-a", "domain-a", "gen-2")).to_equal(false)
+        var bad_snap_tail = good_ref
+        bad_snap_tail.snapshot_id = "scv-snapshot-v2-sha256-ABCD"
+        expect(scv_verified_ref_may_skip_hash_v1(bad_snap_tail, "owner-a", "domain-a", "gen-2")).to_equal(false)
+        var bad_digest_ref = good_ref
+        bad_digest_ref.content_digest = "sha256_NOTHEX"
+        expect(scv_verified_ref_may_skip_hash_v1(bad_digest_ref, "owner-a", "domain-a", "gen-2")).to_equal(false)
+        var neg_len_ref = good_ref
+        neg_len_ref.byte_len = -1
+        expect(scv_verified_ref_may_skip_hash_v1(neg_len_ref, "owner-a", "domain-a", "gen-2")).to_equal(false)
+
+    it "rejects lookups after scv_release_pin_v1 and rejects invalid paths or tampered refs":
+        val snapshot = pinned_fixture([scv_snapshot_file_v2("src/a.spl", [7u8])])
+        val handle = scv_pin_and_verify_snapshot_v1(snapshot, "owner-a", "domain-a", "gen-2").unwrap()
+        expect(scv_pinned_lookup_v1(handle, "src/../escape.spl", false)).to_equal(Err("lookup-path-invalid"))
+        var wrong_gen = handle
+        wrong_gen.generation = "gen-3"
+        expect(scv_pinned_lookup_v1(wrong_gen, "src/a.spl", false)).to_equal(Err("lookup-verified-ref-invalid"))
+        var missing_refs = handle
+        missing_refs.verified_refs = []
+        expect(scv_pinned_lookup_v1(missing_refs, "src/a.spl", false)).to_equal(Err("lookup-verified-ref-missing"))
+        var bad_meta = handle
+        var bad_ref = bad_meta.verified_refs[0]
+        bad_ref.byte_len = 99
+        bad_meta.verified_refs = [bad_ref]
+        expect(scv_pinned_lookup_v1(bad_meta, "src/a.spl", false)).to_equal(Err("lookup-verified-ref-mismatch"))
+        val released = scv_release_pin_v1(handle)
+        expect(released.pin_active).to_equal(false)
+        expect(released.verified_refs[0].pin_active).to_equal(false)
+        expect(scv_pinned_lookup_v1(released, "src/a.spl", false)).to_equal(Err("lookup-pin-inactive"))
+        expect(scv_pinned_lookup_v1(released, "src/a.spl", true)).to_equal(Err("lookup-pin-inactive"))
+
+    it "handles absent paths differently under complete vs unknown coverage":
+        val complete_snap = pinned_fixture([], "complete")
+        val complete_handle = scv_pin_and_verify_snapshot_v1(complete_snap, "owner-a", "domain-a", "gen-1").unwrap()
+        val expected_absent = scv_snapshot_lookup_v2(complete_snap, "src/missing.spl").unwrap()
+        val absent = scv_pinned_lookup_v1(complete_handle, "src/missing.spl", false).unwrap()
+        expect(absent.witness.present).to_equal(false)
+        expect(absent.witness.coverage).to_equal("complete")
+        expect(absent.witness.observation_digest).to_equal(expected_absent.observation_digest)
+        expect(absent.source_ref).to_equal(None)
+        expect(absent.stats.source_bytes_read).to_equal(0)
+        expect(absent.stats.source_bytes_hashed).to_equal(0)
+        expect(absent.stats.digest_refs_reused).to_equal(0)
+        expect(absent.stats.strict_rehash_checked).to_equal(false)
+        expect(scv_pinned_lookup_v1(complete_handle, "other/missing.spl", false)).to_equal(Err("lookup-coverage-unknown"))
+        val unknown_snap = pinned_fixture([], "unknown")
+        val unknown_handle = scv_pin_and_verify_snapshot_v1(unknown_snap, "owner-a", "domain-a", "gen-1").unwrap()
+        expect(scv_pinned_lookup_v1(unknown_handle, "src/missing.spl", false)).to_equal(Err("lookup-coverage-unknown"))

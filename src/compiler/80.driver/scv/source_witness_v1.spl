@@ -132,3 +132,228 @@ pub fn scv_verify_source_witnesses_v1(requested: ScvSnapshotV2,
         action_digest: action_digest, source_witness_digest: manifest_digest,
         verifier: verifier, receipt_id: receipt_id, source_only: true,
         unsupported_inputs: requested.unsupported_inputs))
+
+pub struct VerifiedSourceRefV1:
+    owner_instance: text
+    trust_domain: text
+    namespace: text
+    path_policy: text
+    snapshot_id: text
+    generation: text
+    path: text
+    object_id: text
+    content_digest: text
+    byte_len: i64
+    kind: text
+    pin_active: bool
+
+pub struct PinnedSnapshotHandleV1:
+    snapshot: ScvSnapshotV2
+    owner_instance: text
+    trust_domain: text
+    generation: text
+    pin_active: bool
+    verified_refs: [VerifiedSourceRefV1]
+    initial_bytes_hashed: i64
+
+pub struct ScvLookupStatsV1:
+    source_bytes_read: i64
+    source_bytes_hashed: i64
+    digest_refs_reused: i64
+    strict_rehash_checked: bool
+
+pub struct ScvPinnedLookupResultV1:
+    witness: ScvSourceWitnessV1
+    source_ref: VerifiedSourceRefV1?
+    stats: ScvLookupStatsV1
+
+fn scv_content_digest_valid_v1(digest: text) -> bool:
+    val prefix = "sha256_"
+    digest.starts_with(prefix) and
+        compile_source_inventory_digest_valid_v1(digest.substring(prefix.byte_len()))
+
+fn scv_snapshot_id_valid_v1(snapshot_id: text) -> bool:
+    val prefix = "scv-snapshot-v2-sha256-"
+    snapshot_id.starts_with(prefix) and
+        compile_source_inventory_digest_valid_v1(snapshot_id.substring(prefix.byte_len()))
+
+pub fn scv_pin_and_verify_snapshot_v1(snapshot: ScvSnapshotV2, owner_instance: text,
+        trust_domain: text, generation: text) -> Result<PinnedSnapshotHandleV1, text>:
+    if owner_instance.trim() == "":
+        return Err("pin-owner-invalid")
+    if trust_domain.trim() == "":
+        return Err("pin-trust-domain-invalid")
+    if generation.trim() == "":
+        return Err("pin-generation-invalid")
+    if not scv_snapshot_valid_v2(snapshot):
+        return Err("pin-snapshot-invalid")
+    if not scv_snapshot_id_valid_v1(snapshot.snapshot_id):
+        return Err("pin-snapshot-id-invalid")
+    var verified_refs: [VerifiedSourceRefV1] = []
+    var initial_bytes_hashed: i64 = 0
+    for file in snapshot.files:
+        if not scv_content_digest_valid_v1(file.content_id):
+            return Err("pin-file-digest-invalid")
+        if scv_content_id_for_u8(file.bytes) != file.content_id:
+            return Err("pin-object-corrupt")
+        val byte_len: i64 = file.bytes.len()
+        initial_bytes_hashed = initial_bytes_hashed + byte_len
+        verified_refs = verified_refs.push(VerifiedSourceRefV1(
+            owner_instance: owner_instance,
+            trust_domain: trust_domain,
+            namespace: snapshot.namespace,
+            path_policy: snapshot.path_policy,
+            snapshot_id: snapshot.snapshot_id,
+            generation: generation,
+            path: file.path,
+            object_id: file.content_id,
+            content_digest: file.content_id,
+            byte_len: byte_len,
+            kind: file.kind,
+            pin_active: true))
+    Ok(PinnedSnapshotHandleV1(
+        snapshot: snapshot,
+        owner_instance: owner_instance,
+        trust_domain: trust_domain,
+        generation: generation,
+        pin_active: true,
+        verified_refs: verified_refs,
+        initial_bytes_hashed: initial_bytes_hashed))
+
+pub fn scv_verified_ref_may_skip_hash_v1(source_ref: VerifiedSourceRefV1,
+        expected_owner: text, expected_domain: text, expected_generation: text) -> bool:
+    if not source_ref.pin_active:
+        return false
+    if expected_owner.trim() == "" or expected_domain.trim() == "" or expected_generation.trim() == "":
+        return false
+    if source_ref.owner_instance != expected_owner:
+        return false
+    if source_ref.trust_domain != expected_domain:
+        return false
+    if source_ref.generation != expected_generation:
+        return false
+    if not scv_snapshot_id_valid_v1(source_ref.snapshot_id):
+        return false
+    if not scv_content_digest_valid_v1(source_ref.content_digest):
+        return false
+    if source_ref.byte_len < 0:
+        return false
+    true
+
+pub fn scv_pinned_lookup_v1(handle: PinnedSnapshotHandleV1, path: text,
+        strict_rehash: bool) -> Result<ScvPinnedLookupResultV1, text>:
+    if not handle.pin_active:
+        return Err("lookup-pin-inactive")
+    if not scv_snapshot_path_valid_v2(path):
+        return Err("lookup-path-invalid")
+    val index = scv_snapshot_file_index_v2(handle.snapshot, path)
+    if index < 0:
+        if not scv_snapshot_scope_complete_v2(handle.snapshot, path):
+            return Err("lookup-coverage-unknown")
+        val observation = "sha256_" + sha256_text("simple/scv-absent-file/v1|{handle.snapshot.namespace}|{handle.snapshot.path_policy}|{path}")
+        val witness = ScvSourceWitnessV1(
+            snapshot_id: handle.snapshot.snapshot_id,
+            namespace: handle.snapshot.namespace,
+            path_policy: handle.snapshot.path_policy,
+            query_kind: "exact-file-v1",
+            path: path,
+            present: false,
+            observation_digest: observation,
+            coverage: "complete")
+        val stats = ScvLookupStatsV1(
+            source_bytes_read: 0,
+            source_bytes_hashed: 0,
+            digest_refs_reused: 0,
+            strict_rehash_checked: strict_rehash)
+        return Ok(ScvPinnedLookupResultV1(witness: witness, source_ref: None, stats: stats))
+    val file = handle.snapshot.files[index]
+    var ref_index: i64 = -1
+    if index < handle.verified_refs.len() and handle.verified_refs[index].path == path:
+        ref_index = index
+    else:
+        var i: i64 = 0
+        while i < handle.verified_refs.len():
+            if handle.verified_refs[i].path == path:
+                ref_index = i
+                break
+            i = i + 1
+    if ref_index < 0:
+        return Err("lookup-verified-ref-missing")
+    val source_ref = handle.verified_refs[ref_index]
+    val stats = if strict_rehash:
+        val recomputed = scv_content_id_for_u8(file.bytes)
+        if recomputed != file.content_id or recomputed != source_ref.content_digest:
+            return Err("pinned-object-corrupt")
+        if not scv_verified_ref_may_skip_hash_v1(source_ref, handle.owner_instance, handle.trust_domain, handle.generation):
+            return Err("lookup-verified-ref-invalid")
+        if (source_ref.snapshot_id != handle.snapshot.snapshot_id or
+                source_ref.namespace != handle.snapshot.namespace or
+                source_ref.path_policy != handle.snapshot.path_policy or
+                source_ref.byte_len != file.bytes.len() or
+                source_ref.kind != file.kind):
+            return Err("lookup-verified-ref-mismatch")
+        val checked_len: i64 = file.bytes.len()
+        ScvLookupStatsV1(
+            source_bytes_read: checked_len,
+            source_bytes_hashed: checked_len,
+            digest_refs_reused: 0,
+            strict_rehash_checked: true)
+    else:
+        if not scv_verified_ref_may_skip_hash_v1(source_ref, handle.owner_instance, handle.trust_domain, handle.generation):
+            return Err("lookup-verified-ref-invalid")
+        if (source_ref.snapshot_id != handle.snapshot.snapshot_id or
+                source_ref.namespace != handle.snapshot.namespace or
+                source_ref.path_policy != handle.snapshot.path_policy or
+                source_ref.content_digest != file.content_id or
+                source_ref.byte_len != file.bytes.len() or
+                source_ref.kind != file.kind):
+            return Err("lookup-verified-ref-mismatch")
+        ScvLookupStatsV1(
+            source_bytes_read: 0,
+            source_bytes_hashed: 0,
+            digest_refs_reused: 1,
+            strict_rehash_checked: false)
+    val observation = "sha256_" + sha256_text("simple/scv-source-file/v1|{file.path}|{file.kind}|{file.mode}|{source_ref.content_digest}|{source_ref.byte_len}")
+    val witness = ScvSourceWitnessV1(
+        snapshot_id: handle.snapshot.snapshot_id,
+        namespace: handle.snapshot.namespace,
+        path_policy: handle.snapshot.path_policy,
+        query_kind: "exact-file-v1",
+        path: path,
+        present: true,
+        observation_digest: observation,
+        coverage: "observed")
+    Ok(ScvPinnedLookupResultV1(witness: witness, source_ref: Some(source_ref), stats: stats))
+
+pub fn scv_release_pin_v1(handle: PinnedSnapshotHandleV1) -> PinnedSnapshotHandleV1:
+    var released_refs: [VerifiedSourceRefV1] = []
+    for source_ref in handle.verified_refs:
+        released_refs = released_refs.push(VerifiedSourceRefV1(
+            owner_instance: source_ref.owner_instance,
+            trust_domain: source_ref.trust_domain,
+            namespace: source_ref.namespace,
+            path_policy: source_ref.path_policy,
+            snapshot_id: source_ref.snapshot_id,
+            generation: source_ref.generation,
+            path: source_ref.path,
+            object_id: source_ref.object_id,
+            content_digest: source_ref.content_digest,
+            byte_len: source_ref.byte_len,
+            kind: source_ref.kind,
+            pin_active: false))
+    PinnedSnapshotHandleV1(
+        snapshot: handle.snapshot,
+        owner_instance: handle.owner_instance,
+        trust_domain: handle.trust_domain,
+        generation: handle.generation,
+        pin_active: false,
+        verified_refs: released_refs,
+        initial_bytes_hashed: handle.initial_bytes_hashed)
+
+export DirectoryWitnessV1, ScvSourceWitnessV1, VerificationReceiptV1
+export VerifiedSourceRefV1, PinnedSnapshotHandleV1, ScvLookupStatsV1, ScvPinnedLookupResultV1
+export scv_snapshot_directory_v2, scv_snapshot_lookup_v2, scv_snapshot_lookup_domain_v2
+export scv_snapshot_directory_source_witness_v1, scv_source_witness_canonical_v1
+export scv_verify_source_witnesses_v1
+export scv_pin_and_verify_snapshot_v1, scv_verified_ref_may_skip_hash_v1
+export scv_pinned_lookup_v1, scv_release_pin_v1
