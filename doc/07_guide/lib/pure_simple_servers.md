@@ -317,3 +317,32 @@ When server interfaces, policies, specs, evidence commands, or blockers change,
 update this guide, its TLDR, both expert skills, and the Phase-6 ledger in the
 same change. File every discovered unresolved implementation defect under
 `doc/08_tracking/bug/` with file/line and unblock condition.
+
+## Connecting out: `NetClient`
+
+A program that connects to others (FTP, SSH, a terminal) uses `NetClient` from
+`std.nogc_async_mut.net_service.client`, not sockets of its own. `begin_connect`,
+`begin_read` and `begin_write` return at once; `step(handle, budget_ms)` waits at
+most that long and moves every operation of the client. `net_connect_wait` and
+`NetConn` are for callers that may block. IPv4 only, no TLS yet.
+
+- `NetClient.standalone(limits)` makes a client with a driver of its own. One can
+  serve the whole program. One that is no longer needed is ended with
+  `shutdown()`; without it, the descriptor of its driver stays open.
+- `NetClient.new(driver, limits)` works on the driver of another owner, such as a
+  pump. `shutdown()` then ends only what the client began; the owner closes the
+  driver.
+- A name can lead to any address, also 127.0.0.1 or 10.0.0.0/8. Where the host
+  comes from somebody else and that is forbidden: `begin_resolve`, check every
+  address, then `begin_connect` to the checked address, not to the name.
+- The limits count for one client, not for the program: `net_connect_wait` makes a
+  client for each connection.
+- A program that runs for long puts each round of its loop into a memory scope
+  (`std.nogc_async_mut.service.event_reclaim`), or it grows with every operation.
+  The client hangs off the root of that scope. In a server on the service pump
+  the pump has this scope already.
+- The client copies what it is given and hands out copies. Host, data and result may
+  be made, used and dropped in any scope, and the caller may change or wipe its
+  own list as soon as `begin_write` returned.
+
+Example of both: `test/03_system/net_service/net_client_main.spl` (`LoopRoot`).

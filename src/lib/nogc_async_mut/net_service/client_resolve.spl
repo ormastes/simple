@@ -1,0 +1,124 @@
+#![allow(primitive_api)] # DNS wire bytes and ids
+# Name lookup without I/O of its own: what to ask, whether an answer is to be
+# believed, and the names the system knows itself. client.spl sends and waits.
+
+use std.nogc_async_mut.dns.build.{dns_build_a_query_bytes}
+use std.nogc_async_mut.dns.parse.{dns_parse_wire_response, dns_extract_answers, dns_filter_a_records}
+use std.nogc_async_mut.dns.query.{
+    dns_get_message_header, dns_get_message_questions, dns_get_question_name, dns_get_question_type,
+    dns_get_header_id, dns_is_response, dns_get_rcode, dns_get_rr_data
+}
+use std.nogc_async_mut.dns.resolve.{dns_validate_domain}
+use std.nogc_async_mut.dns.types.{DNS_TYPE_A}
+use std.nogc_async_mut.io.file_ops.{file_read_text}
+use std.nogc_sync_mut.crypto.entropy_platform.{entropy_platform_bytes}
+
+# Most addresses taken from one answer.
+val NET_ADDRESSES_MAX: i64 = 16
+
+pub enum NetAnswer:
+    Addresses(list: [text])
+    NoSuchName
+    # Not an answer to our question (late, forged or damaged): keep waiting.
+    Ignore
+    # This server cannot tell; the next one is asked.
+    ServerFailed
+
+# "a.b.c.d" as one number; -1: not an address.
+pub fn net_ipv4_number(host: text) -> i64:
+    val parts = host.split(".")
+    if parts.len() != 4: return -1
+    var address = 0
+    for part in parts:
+        if part.len() < 1 or part.len() > 3: return -1
+        var number = 0
+        for byte in part.bytes():
+            val digit = byte.to_i64() - 48
+            if digit < 0 or digit > 9: return -1
+            number = number * 10 + digit
+        if number > 255: return -1
+        address = address * 256 + number
+    address
+
+pub fn net_ipv4_text(address: i64) -> text:
+    "{address / 16777216}.{address / 65536 % 256}.{address / 256 % 256}.{address % 256}"
+
+# True for "a.b.c.d".
+pub fn net_is_ipv4(host: text) -> bool:
+    net_ipv4_number(host) >= 0
+
+# Addresses of `name` in the text of a hosts file, in the order of the file.
+pub fn net_hosts_lookup(content: text, name: text) -> [text]:
+    var out: [text] = []
+    val wanted = name.to_lower()
+    for raw in content.split("\n"):
+        val line = raw.split("#")[0].replace("\t", " ").trim()
+        val fields = line.split(" ")
+        if fields.len() < 2 or not net_is_ipv4(fields[0]): continue
+        var i = 1
+        while i < fields.len():
+            if fields[i].to_lower() == wanted:
+                out.push(fields[0])
+                break
+            i = i + 1
+    out
+
+# What the system knows without asking a server.
+pub fn net_local_names(name: text) -> [text]:
+    val listed = net_hosts_lookup(file_read_text("/etc/hosts"), name)
+    if listed.len() > 0: return listed
+    if name.to_lower() == "localhost": return ["127.0.0.1"]
+    []
+
+# "a.b.c.d:53" of the servers in the text of a resolv.conf. Only what is
+# configured there: no name is sent to a server nobody chose.
+pub fn net_name_servers(content: text) -> [text]:
+    var out: [text] = []
+    for raw in content.split("\n"):
+        val fields = raw.replace("\t", " ").trim().split(" ")
+        if fields[0] != "nameserver": continue
+        var i = 1
+        while i < fields.len():
+            if net_is_ipv4(fields[i]):
+                out.push("{fields[i]}:53")
+                break
+            i = i + 1
+    out
+
+pub fn net_name_valid(name: text) -> bool:
+    dns_validate_domain(name) == 1
+
+# A query id nobody can guess; -1 without a source of randomness.
+pub fn net_query_id() -> i64:
+    match entropy_platform_bytes(2u64):
+        case Ok(two): two[0].to_i64() * 256 + two[1].to_i64()
+        case Err(_): -1
+
+pub fn net_query_bytes(id: i64, name: text) -> [u8]:
+    dns_build_a_query_bytes(id, name)
+
+# `name` and `id` are those of the question that is open.
+pub fn net_read_answer(data: [u8], id: i64, name: text) -> NetAnswer:
+    val parsed = dns_parse_wire_response(data)
+    if not parsed.valid: return NetAnswer.Ignore
+    val header = dns_get_message_header(parsed.message)
+    val questions = dns_get_message_questions(parsed.message)
+    if dns_is_response(header) != 1 or dns_get_header_id(header) != id: return NetAnswer.Ignore
+    if questions.len() != 1 or dns_get_question_type(questions[0]) != DNS_TYPE_A or
+        _bare(dns_get_question_name(questions[0])) != _bare(name):
+        return NetAnswer.Ignore
+    val rcode = dns_get_rcode(header)
+    if rcode == 3: return NetAnswer.NoSuchName
+    if rcode != 0: return NetAnswer.ServerFailed
+    var list: [text] = []
+    for record in dns_filter_a_records(dns_extract_answers(parsed.message)):
+        val address = dns_get_rr_data(record)
+        if net_is_ipv4(address) and list.len() < NET_ADDRESSES_MAX: list.push(address)
+    if list.len() == 0: NetAnswer.NoSuchName else: NetAnswer.Addresses(list)
+
+fn _bare(name: text) -> text:
+    val lower = name.to_lower()
+    if lower.ends_with("."): lower.slice(0, lower.byte_len() - 1) else: lower
+
+export NetAnswer, net_is_ipv4, net_ipv4_number, net_ipv4_text, net_hosts_lookup, net_local_names, net_name_servers
+export net_name_valid, net_query_id, net_query_bytes, net_read_answer
