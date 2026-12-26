@@ -1,0 +1,162 @@
+# Reproducer for pure_db_lost_sector_drops_two_log_lines_2026-12-24:
+# A lost 512-byte sector that covers the end of a confirmed WAL line AND any
+# part (or all) of that line's `TX|<length>|` prefix joins two WAL lines into
+# one. Opening must refuse the damaged log instead of silently dropping the
+# confirmed transaction along with the trailing line.
+use std.spec.*
+use std.common.crypto.sha256.{sha256_text}
+use std.database.pure_sql.{PureDatabase, PureLogWriterV1}
+use std.database.sql.types.{DbValue}
+use std.io_runtime.{file_delete, file_exists, file_write_bytes, getpid, time_now_unix_micros}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_read, file_read_bytes}
+
+fn _cleanup(path: text):
+    for name in [path, path + ".wal", path + ".commit.lock"]:
+        if file_exists(name): file_delete(name)
+
+fn _open_rows(path: text) -> i64:
+    match PureDatabase.open_deferred(path):
+        case Ok(opened):
+            var db = opened
+            db.query("SELECT k FROM t", []).unwrap().len() as i64
+        case Err(_): -1
+
+fn _open_err(path: text) -> text:
+    match PureDatabase.open_deferred(path):
+        case Ok(_): "opened"
+        case Err(reason): reason.message()
+
+# Builds a database with a 1-row WAL padded so that the next WAL line begins at
+# exact byte offset `target_offset` (e.g. 508 or 512).
+fn _make_aligned(target_offset: i64) -> text:
+    val path = "/tmp/pure_lost_sector_repro_{getpid()}_{time_now_unix_micros()}.sdb"
+    var db = PureDatabase.open_deferred(path).unwrap()
+    db.exec("CREATE TABLE t (k TEXT PRIMARY KEY, v TEXT)", []).unwrap()
+    db.checkpoint().unwrap()
+    db.put("t", [DbValue.Text(value: "pad"), DbValue.Text(value: "p")]).unwrap()
+    db.commit_wal().unwrap()
+    val base_len = file_read_bytes(path + ".wal").len() as i64
+    expect(base_len < target_offset).to_equal(true)
+    # Re-create with exact pad length so line 2 ends at `target_offset`.
+    _cleanup(path)
+    var db2 = PureDatabase.open_deferred(path).unwrap()
+    db2.exec("CREATE TABLE t (k TEXT PRIMARY KEY, v TEXT)", []).unwrap()
+    db2.checkpoint().unwrap()
+    # Adjust iteratively to account for decimal length digits changing.
+    var want_chars = target_offset - base_len + 1
+    var attempts = 0
+    while attempts < 8:
+        _cleanup(path)
+        var dbi = PureDatabase.open_deferred(path).unwrap()
+        dbi.exec("CREATE TABLE t (k TEXT PRIMARY KEY, v TEXT)", []).unwrap()
+        dbi.checkpoint().unwrap()
+        dbi.put("t", [DbValue.Text(value: "pad"), DbValue.Text(value: "p".repeat(want_chars))]).unwrap()
+        dbi.commit_wal().unwrap()
+        val got_len = file_read_bytes(path + ".wal").len() as i64
+        if got_len == target_offset:
+            return path
+        want_chars = want_chars + (target_offset - got_len)
+        attempts = attempts + 1
+    path
+
+describe "reproducer: lost sector covering confirmed line TX prefix and newline":
+    it "refuses a lost sector that wipes part of confirmed line TX|<len>| and joins it with the next line":
+        # Line 3 (confirmed) begins at byte 508: bytes 508..511 hold "TX|1",
+        # and sector [512, 1024) covers the rest of TX|<len>|, payload, "\n",
+        # and the beginning of line 4.
+        val path = _make_aligned(508)
+        expect(file_read_bytes(path + ".wal").len() as i64).to_equal(508)
+        var writer = PureLogWriterV1.open(path, "t", 0).unwrap()
+        writer.commit([[DbValue.Text(value: "confirmed"), DbValue.Text(value: "c".repeat(120))]], []).unwrap()
+        val after_confirmed = file_read_bytes(path + ".wal").len() as i64
+        expect(after_confirmed > 512 and after_confirmed < 1024).to_equal(true)
+        writer.commit([[DbValue.Text(value: "trailing"), DbValue.Text(value: "t".repeat(900))]], []).unwrap()
+        val sound = file_read_bytes(path + ".wal")
+        expect(sound.len() as i64 > 1024).to_equal(true)
+        expect(_open_rows(path)).to_equal(3)
+
+        var damaged = file_read_bytes(path + ".wal")
+        for at in 512..1024:
+            damaged[at] = 0u8
+        file_write_bytes(path + ".wal", damaged)
+
+        expect(_open_rows(path)).to_equal(-1)
+        expect(_open_err(path)).to_contain("is damaged; refusing to drop its transactions")
+        expect(PureLogWriterV1.open(path, "t", 0).is_err()).to_equal(true)
+        _cleanup(path)
+
+    it "refuses a lost sector that wipes an entire confirmed line starting at sector boundary 512":
+        # Line 3 (confirmed) starts at exact sector boundary 512 and ends
+        # before 1024; line 4 starts inside [512, 1024) and ends past 1024.
+        val path = _make_aligned(512)
+        expect(file_read_bytes(path + ".wal").len() as i64).to_equal(512)
+        var writer = PureLogWriterV1.open(path, "t", 0).unwrap()
+        writer.commit([[DbValue.Text(value: "confirmed"), DbValue.Text(value: "c".repeat(120))]], []).unwrap()
+        val after_confirmed = file_read_bytes(path + ".wal").len() as i64
+        expect(after_confirmed < 1024).to_equal(true)
+        writer.commit([[DbValue.Text(value: "trailing"), DbValue.Text(value: "t".repeat(900))]], []).unwrap()
+        val sound = file_read_bytes(path + ".wal")
+        expect(sound.len() as i64 > 1024).to_equal(true)
+
+        var damaged = file_read_bytes(path + ".wal")
+        for at in 512..1024:
+            damaged[at] = 0u8
+        file_write_bytes(path + ".wal", damaged)
+
+        expect(_open_rows(path)).to_equal(-1)
+        expect(_open_err(path)).to_contain("is damaged; refusing to drop its transactions")
+        expect(PureLogWriterV1.open(path, "t", 0).is_err()).to_equal(true)
+        _cleanup(path)
+
+    it "refuses a lost sector wiping a legacy 4-part confirmed line followed by an intact TX line":
+        # Legacy 4-part lines (without trailing length) still catch the join
+        # when the following line's TX| header survives after the zeroed sector.
+        val path = _make_aligned(512)
+        val prefix = file_read(path + ".wal")
+        val p1 = "%0A"
+        val p2 = "%0A"
+        val pad_len = 512 - ("TX|430|" + sha256_text(p1) + "|\n").byte_len()
+        val body1 = "X".repeat(if pad_len > 0: pad_len else: 10)
+        val line_a = "TX|{body1.byte_len()}|" + sha256_text(body1) + "|" + body1 + "\n"
+        val line_b = "TX|{p2.byte_len()}|" + sha256_text(p2) + "|" + p2 + "\n"
+        # Ensure line_a fits inside [512, 1024) and line_b starts at or after 1024.
+        val fill_needed = 1024 - 512 - ("TX|430|" + sha256_text(p1) + "|\n").byte_len()
+        val body_exact = "P%7Ct%7CT1:xT" + (fill_needed - 16).to_text() + ":" + "a".repeat(if fill_needed > 16: fill_needed - 16 else: 1)
+        val exact_a = "TX|{body_exact.byte_len()}|" + sha256_text(body_exact) + "|" + body_exact + "\n"
+        val full_wal = prefix + exact_a + line_b
+        expect(file_atomic_write(path + ".wal", full_wal)).to_equal(true)
+        var damaged = file_read_bytes(path + ".wal")
+        expect(damaged.len() as i64 > 1024).to_equal(true)
+        for at in 512..1024:
+            damaged[at] = 0u8
+        file_write_bytes(path + ".wal", damaged)
+
+        expect(_open_rows(path)).to_equal(-1)
+        _cleanup(path)
+
+    it "refuses a lost sector wiping a frame and joining it with a trailing VOID line":
+        # Align line 3 to span exact bytes [512, 1024) followed by VOID\n at [1024, 1029).
+        val path = _make_aligned(512)
+        val base_bytes = file_read_bytes(path + ".wal")
+        var want_v = 380
+        var built = false
+        for _step in 0..8:
+            file_write_bytes(path + ".wal", base_bytes)
+            var db = PureDatabase.open_deferred(path).unwrap()
+            db.put("t", [DbValue.Text(value: "voided"), DbValue.Text(value: "v".repeat(want_v))]).unwrap()
+            db.commit_wal().unwrap()
+            val cur_len = file_read_bytes(path + ".wal").len() as i64
+            if cur_len == 1024:
+                built = true
+                break
+            want_v = want_v + (1024 - cur_len)
+        expect(built).to_equal(true)
+        val raw = file_read(path + ".wal")
+        expect(file_atomic_write(path + ".wal", raw + "VOID\n")).to_equal(true)
+        var damaged = file_read_bytes(path + ".wal")
+        expect(damaged.len() as i64).to_equal(1029)
+        for at in 512..1024:
+            damaged[at] = 0u8
+        file_write_bytes(path + ".wal", damaged)
+        expect(_open_rows(path)).to_equal(-1)
+        _cleanup(path)

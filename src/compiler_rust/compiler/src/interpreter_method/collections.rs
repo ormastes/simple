@@ -870,6 +870,20 @@ pub fn handle_array_methods(
             // ordering) or a bool (true = a before b). Stable merge sort so a
             // comparator error propagates instead of panicking.
             let func = eval_arg(args, 0, Value::Nil, env, functions, classes, enums, impl_methods)?;
+            // A call drops surplus arguments, so a key function with fewer than
+            // two parameters would silently produce a wrong order.
+            let param_count = match &func {
+                Value::Lambda { params, .. } => Some(params.len()),
+                Value::Function { def, .. } => Some(def.params.len()),
+                _ => None,
+            };
+            if let Some(n) = param_count {
+                if n < 2 {
+                    return Err(CompileError::semantic(
+                        "sort_by takes a comparison with two parameters, such as `\\x, y: x - y`; for a key function use sort_by_key of std.nogc_sync_mut.collection_helpers".to_string(),
+                    ));
+                }
+            }
             let mut items = arr.to_vec();
             let mut width = 1;
             while width < items.len() {

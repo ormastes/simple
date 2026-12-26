@@ -1,0 +1,114 @@
+# Prevention spec for net_service_peer_gone_before_accept_is_not_reported_2026-12-25:
+# Verifies PumpCore.accept_dropped reporting across top-level listeners, child
+# listeners, outbound dials, flood rate-limiting, and healthy accepts.
+# @req: REQ-NET-SERVICE-BASE-001 — shared service pump and policy layer.
+
+use std.spec.*
+use std.common.contracts.execution.simpleos_server_v1.{server_lifecycle_v1_new, server_lifecycle_default_quota}
+use std.io_runtime.{file_delete}
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use std.nogc_sync_mut.io.tcp.{TcpStream}
+use std.nogc_async_mut.net_service.audit.{svc_audit_open}
+use std.nogc_async_mut.net_service.limits.{svc_limits_default}
+use std.nogc_async_mut.net_service.pump.{ServicePump}
+use std.nogc_async_mut.net_service.pump_core.{PumpCore, PUMP_DENIALS_PER_SECOND}
+use std.nogc_async_mut.net_service.pump_types.{PumpOp, SvcChildEvent, SvcChildPhase, SvcSession}
+use std.nogc_sync_mut.time_prim.{time_now_unix_micros}
+
+var _events: [text] = []
+
+fn _phase_label(phase: SvcChildPhase) -> text:
+    match phase:
+        case SvcChildPhase.Listening: "listening"
+        case SvcChildPhase.Opened: "opened"
+        case SvcChildPhase.Closed: "closed"
+        case SvcChildPhase.Failed: "failed"
+        case SvcChildPhase.Refused: "refused"
+
+fn _session_factory(slot: i64) -> SvcSession:
+    SvcSession(
+        on_open: \peer, now: [],
+        on_bytes: \data, now: [],
+        on_sent: \bytes, queued, now: [],
+        on_deadline: \why, now: [],
+        on_child: \event, now:
+            _events.push("{_phase_label(event.phase)}|{event.listener_id}|{event.kind}|{event.local_addr}|{event.peer_addr}|{event.error}")
+            [],
+        on_password: \job, answer, now: [],
+        on_close: \reason, now: (),
+        pending_frame_bytes: \: 0
+    )
+
+fn _audit_reasons(ops: [PumpOp]) -> [text]:
+    var out: [text] = []
+    for op in ops:
+        match op:
+            case PumpOp.Audit(ev):
+                out.push("{ev.action}:{ev.outcome}:{ev.reason}")
+            case _: pass_do_nothing
+    out
+
+describe "prevention: net_service accept error reporting and flood bounds":
+    it "records audit entries for top-level transient accept failures":
+        _events.clear()
+        var core = PumpCore.new("prev", svc_limits_default(), _session_factory)
+        core.accept_dropped(1, 0, 0, "127.0.0.1:8080", "", "accept_failed", 1000)
+        core.accept_dropped(1, 0, 0, "127.0.0.1:8080", "", "event_loop_refused", 1001)
+        core.accept_dropped(1, 0, 0, "127.0.0.1:8080", "127.0.0.1:50000", "set_nonblocking_failed", 1002)
+        val audits = _audit_reasons(core.take_ops())
+        expect(audits).to_equal([
+            "accept:denied:accept_failed",
+            "accept:denied:event_loop_refused",
+            "accept:denied:set_nonblocking_failed"
+        ])
+        expect(_events.len()).to_equal(0)
+
+    it "emits Refused for child listeners and Failed for outbound dials":
+        _events.clear()
+        var core = PumpCore.new("prev", svc_limits_default(), _session_factory)
+        val parent_id = core.accepted(1, 0, 0, "127.0.0.1:42000", "127.0.0.1:21", 1000)
+        core.take_ops()
+        core.accept_dropped(5, parent_id, 11, "127.0.0.1:50100", "", "peer_gone_before_accept", 1010)
+        core.accept_dropped(-1, parent_id, 12, "127.0.0.1:0", "", "peer_gone_before_accept", 1020)
+        val audits = _audit_reasons(core.take_ops())
+        expect(audits).to_equal([
+            "accept:denied:peer_gone_before_accept",
+            "accept:denied:peer_gone_before_accept"
+        ])
+        expect(_events).to_equal([
+            "refused|5|11|127.0.0.1:50100||peer_gone_before_accept",
+            "failed|-1|12|127.0.0.1:0||peer_gone_before_accept"
+        ])
+
+    it "rate-limits peer_gone_before_accept audit entries under a SYN+RST flood":
+        _events.clear()
+        var core = PumpCore.new("prev", svc_limits_default(), _session_factory)
+        for i in 0..(PUMP_DENIALS_PER_SECOND + 5):
+            core.accept_dropped(1, 0, 0, "127.0.0.1:8080", "", "peer_gone_before_accept", 2000)
+        val first_sec = _audit_reasons(core.take_ops())
+        expect(first_sec.len()).to_equal(PUMP_DENIALS_PER_SECOND)
+        core.accept_dropped(1, 0, 0, "127.0.0.1:8080", "", "peer_gone_before_accept", 3000)
+        val next_sec = _audit_reasons(core.take_ops())
+        expect(next_sec).to_equal(["accept:denied:peer_gone_before_accept suppressed:5"])
+
+    it "does not emit peer_gone_before_accept for a healthy live connection":
+        _events.clear()
+        val audit_path = "/tmp/net_svc_peer_gone_prev_{time_now_unix_micros()}.log"
+        expect(svc_audit_open(audit_path, false).is_ok()).to_equal(true)
+        var pump = ServicePump.new("prev-live", svc_limits_default(),
+            server_lifecycle_v1_new("prev-live", server_lifecycle_default_quota()), _session_factory)
+        expect(pump.listen("127.0.0.1:0", 0).is_ok()).to_equal(true)
+        val addr = pump.listener_addr(1)
+        val client = TcpStream.connect(addr).unwrap()
+        var accepted = false
+        for turn in 0..200:
+            if pump.core.active == 1:
+                accepted = true
+                break
+            expect(pump.run_once(64, 10).is_ok()).to_equal(true)
+        expect(accepted).to_equal(true)
+        val audit_text = file_read(audit_path)
+        expect(audit_text.contains("peer_gone_before_accept")).to_equal(false)
+        client.close()
+        pump.driver.close()
+        file_delete(audit_path)
