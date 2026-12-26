@@ -131,6 +131,14 @@ Precedence: `@source_mode(...)` in the file header, then `--source-mode`, then
 examples are compiled mode. None of this is enforced in default builds yet
 (the arm rule lands with plan stage S1); see the design doc §3.2, §6 and §12.
 
+**One function per name.** A module has one top-level function per name,
+whatever the parameters: there are no overloads. Use a default parameter, a
+second name or a generic instead. The self-hosted compiler warns about a second
+one and names both places (`file:line`), because a native build would run one
+of them for every call; with `SIMPLE_DUPLICATE_FUNCTION_CHECK=error` it refuses
+the module. The seed still picks one by the argument types. `@when` / `@cfg`
+variants, a forward declaration and an `extern fn` beside a definition are fine.
+
 ---
 
 ## Ownership Capabilities (`iso`/`mut`)
@@ -158,6 +166,10 @@ dictionary, which is the same warning if `old` is read later. A record that can
 contain itself (`struct Node: kids: [Node]`) is replaced only by a value that
 surely does not hold the parameter: literals, constructors, and the parameter's
 own fields and elements. Anything else is the error `E-MUT-PARAM-SELF`.
+
+Assigning to a `&mut` parameter replaces the caller's value, for every type. The
+self-hosted compiler does not do that for every type yet; until then its warning
+`W-MUT-PARAM-REPLACE` names the places where the value is lost.
 
 After transferring an isolated value, read it through its new owner.
 
@@ -921,6 +933,10 @@ Ada
 Anonymous
 ```
 
+A cast binds before `??`: `a as T ?? b` is `(a as T) ?? b` for every type form.
+A cast type therefore cannot end in `??`: `x as T??` is not a cast to a double
+optional. A type annotation keeps `T??`.
+
 ### Nested Optional Access
 
 The interpreter example checks a complete chain, an absent intermediate
@@ -984,6 +1000,24 @@ be a bool: `x.? == 3`, `x.? == name` (`name: text`) and
 `expect(x.?).to_equal(3)` are E1003 too, because `.?` on a `T?` passes the
 Optional through.
 
+**A match arm is different.** An operator compares two values of one type; a
+pattern asks "is it present and this". So a literal, a range or a variant of `T`
+is a valid arm on a `T?`: it takes the present, equal value and never nil.
+`case nil` and `case None` take the empty value and `_` the rest. When `T` has
+its own `None` variant, a bare `case None` takes the empty value and also a
+present `Own.None`; `case Own.None` takes only the variant; `case Some(x)` never
+takes a present `Own.None`.
+`match xs.last().?`, `xs.first().?` and `d.get(k).?` take the type of the list or
+the dictionary. Over a list of `T?` the subject stays `T?`, as in
+`val v = xs.last().?`: an absent element and an empty list are the same there.
+
+```text
+match color:                  # color: Color?
+    case Red: "red"
+    case nil: "no color"
+    case _: "another color"
+```
+
 ### Existence Check (`.?`) — Returns `T?`
 
 The language contract for `.?` returns the value if present and `None`
@@ -1031,6 +1065,17 @@ if val name = input.?:
 
 # Nil coalescing — one-liner defaults
 val host = config_host.? ?? env_host.? ?? "localhost"
+
+# In a place declared bool (also a `-> bool` result) it asks whether the value is
+# present, also as an arm
+val found: bool = if ready: num.? else: false    # Some(0) and Some(false) give true
+# (an empty list or dict is absent for `.?`, also inside Some)
+# Without a declared type `T?` beside bool is E-OPT-BOOL-JOIN: declare the place
+# bool or write `.is_some()`. `bool?` beside bool is a `bool?`, with a warning.
+# Beside `nil` the value is a `T?`: `val x = if ready: 3 else: nil` is an `i64?`.
+# The robust and critical profiles want that type written (E-OPT-JOIN).
+# Beside another type (`i64?` beside 0.5, `i32?` beside an i64) it is E-OPT-JOIN in
+# every profile: declare the type of the place. A number literal that fits is fine.
 
 # Still works in boolean context (truthiness of T?)
 if str.?:                     # truthy if non-None, non-empty
@@ -1479,6 +1524,21 @@ val {name, age} = person
 ---
 
 ## Control Flow
+
+### A `{` After a Name in a Condition (2026-12-26)
+
+In the condition of `if`, `elif`, `while` and `if val`, a `{` after a name does
+not open a struct literal; it opens the branch (`if flag { ... }`). To compare
+with a brace literal there, put it in parentheses:
+
+```text
+if p == (Pt { x: 1 }):
+    ...
+```
+
+Inside `( )`, `[ ]`, call arguments, an index and a dict literal the literal
+reads as everywhere else. The seed has the same rule; the parenthesised form
+above was run on the seed interpreter only.
 
 ### If/Else
 

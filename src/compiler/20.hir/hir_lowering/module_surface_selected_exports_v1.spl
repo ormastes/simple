@@ -105,6 +105,7 @@ fn selected_binding_target_v1(keys: SelectedExportBuildKeysV1, surface: i64, cat
 # Construction-local candidate data never escapes the registry owner.
 class SelectedExportCandidatesV1:
     tier: i64 = -1
+    local_other_category_decl: bool = false
     kinds: [i64] = []
     targets: [i64] = []
     import_rows: [i64] = []
@@ -149,6 +150,7 @@ fn selected_sibling_index_build_v1(registry: ModuleSurfacesByName, sib: Selected
 
 fn selected_candidates_reset_v1(candidates: SelectedExportCandidatesV1):
     candidates.tier = -1
+    candidates.local_other_category_decl = false
     candidates.kinds.clear()
     candidates.targets.clear()
     candidates.import_rows.clear()
@@ -156,6 +158,38 @@ fn selected_candidates_reset_v1(candidates: SelectedExportCandidatesV1):
     candidates.export_rows.clear()
     candidates.export_items.clear()
     candidates.export_routes.clear()
+
+fn selected_surface_declares_name_v1(keys: SelectedExportBuildKeysV1, surface: i64, name: text) -> bool:
+    for category in ["function", "class", "struct", "enum", "trait", "type_alias", "constant", "bitfield"]:
+        if selected_key_position_v1(keys, selected_binding_key_v1(surface, 0, category, name)) >= 0:
+            return true
+    false
+
+fn selected_sibling_has_explicit_route_v1(surface: ModuleSurface, name: text) -> bool:
+    var route = 0
+    while route < surface.export_route_sources.len():
+        if surface.export_route_is_glob[route]:
+            if surface.export_route_target_indices[route] >= 0:
+                return true
+        elif surface.export_route_locals[route] == name and surface.export_route_target_indices[route] >= 0:
+            return true
+        route = route + 1
+    var import_row = 0
+    while import_row < surface.imports.len():
+        val item_start = surface.import_item_offsets[import_row]
+        val item_end = surface.import_item_offsets[import_row + 1]
+        if item_start == item_end:
+            if surface.import_target_indices[import_row] >= 0:
+                return true
+        else:
+            var item = item_start
+            while item < item_end:
+                val imported_local = if surface.import_item_has_alias[item]: surface.import_item_aliases[item] else: surface.import_item_names[item]
+                if imported_local == name:
+                    return true
+                item = item + 1
+        import_row = import_row + 1
+    false
 
 fn selected_candidate_add_v1(candidates: SelectedExportCandidatesV1, tier: i64, kind: i64, target: i64, import_row: i64, import_item: i64, export_row: i64, export_item: i64, export_route: i64):
     if candidates.tier >= 0 and tier > candidates.tier: return
@@ -243,25 +277,38 @@ fn selected_candidates_into_v1(candidates: SelectedExportCandidatesV1, registry:
                         val target = selected_binding_target_v1(keys, target_surface, category, source_name)
                         selected_candidate_add_v1(candidates, 3, 3, target, -1, -1, export_row, export_item, route)
                     elif source_name == local_name and candidates.targets.len() == 0:
-                        # Unqualified bare `export Name` with no local declaration,
-                        # no named/glob import candidate, and no qualified target:
-                        # follow same-package siblings (tier 4, below every explicit
-                        # route). EVERY matching sibling contributes a hop so two
-                        # distinct terminals fail closed as Ambiguous in the
-                        # fixed-point pass rather than picking one arbitrarily.
-                        if not sib.built:
-                            selected_sibling_index_build_v1(registry, sib)
-                        val pkg = module_surface_package_name(surface)
-                        if pkg != "":
-                            val pkg_id = selected_key_position_v1(sib.keys, pkg)
-                            if pkg_id >= 0:
-                                var sib_surface = sib.heads[pkg_id]
-                                while sib_surface >= 0:
-                                    if sib_surface != source:
-                                        val sib_target = selected_binding_target_v1(keys, sib_surface, category, source_name)
-                                        if sib_target >= 0:
-                                            selected_candidate_add_v1(candidates, 4, 4, sib_target, -1, -1, export_row, export_item, route)
-                                    sib_surface = sib.next_surface[sib_surface]
+                        if selected_surface_declares_name_v1(keys, source, source_name):
+                            # This module declares `source_name` in another
+                            # category: a bare `export Name` exports its own
+                            # declaration(s), never searching package siblings
+                            # (which would cycle back through a re-exporting
+                            # package facade for every non-matching category).
+                            candidates.local_other_category_decl = true
+                        else:
+                            # Unqualified bare `export Name` with no local declaration,
+                            # no named/glob import candidate, and no qualified target:
+                            # follow same-package siblings (tier 4, below every explicit
+                            # route). EVERY matching sibling contributes a hop so two
+                            # distinct terminals fail closed as Ambiguous in the
+                            # fixed-point pass rather than picking one arbitrarily.
+                            # Only admit a sibling's declaration or explicit route
+                            # (never another bare tier-4 sibling export) so two bare
+                            # facades cannot form a spurious sibling cycle.
+                            if not sib.built:
+                                selected_sibling_index_build_v1(registry, sib)
+                            val pkg = module_surface_package_name(surface)
+                            if pkg != "":
+                                val pkg_id = selected_key_position_v1(sib.keys, pkg)
+                                if pkg_id >= 0:
+                                    var sib_surface = sib.heads[pkg_id]
+                                    while sib_surface >= 0:
+                                        if sib_surface != source:
+                                            var sib_target = selected_key_position_v1(keys, selected_binding_key_v1(sib_surface, 0, category, source_name))
+                                            if sib_target < 0 and selected_sibling_has_explicit_route_v1(registry.surfaces[sib_surface], source_name):
+                                                sib_target = selected_key_position_v1(keys, selected_binding_key_v1(sib_surface, 1, category, source_name))
+                                            if sib_target >= 0:
+                                                selected_candidate_add_v1(candidates, 4, 4, sib_target, -1, -1, export_row, export_item, route)
+                                        sib_surface = sib.next_surface[sib_surface]
             route = route + 1
             export_item = export_item + 1
         export_row = export_row + 1
@@ -403,8 +450,15 @@ pub(package) fn module_surface_selected_exports_build_v1(registry: ModuleSurface
         selected_hops_publish_v1(index, row, candidates)
         # A name no explicit route or admitted same-package sibling declares
         # stays Unknown (Unavailable), not a proven Missing declaration and
-        # not a cacheable selected hint.
-        if candidates.targets.len() == 0: index.states[row] = 4
+        # not a cacheable selected hint. When the module itself declares the
+        # exported name in another category, non-bitfield absent categories are
+        # provably Missing rather than Unavailable so downstream facades do not
+        # inherit a false-Unavailable veto.
+        if candidates.targets.len() == 0:
+            if candidates.local_other_category_decl and index.categories[row] != "bitfield":
+                index.states[row] = 2
+            else:
+                index.states[row] = 4
         row = row + 1
     # Fixed point: resolve only when every retained winning-tier predecessor is
     # complete. Equal terminals retain ALL edges; different terminals conflict.

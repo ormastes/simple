@@ -16,7 +16,7 @@ use compiler.frontend.parser_types_expr.{Type, TypeKind, parser_type_kind_named_
 use compiler.common.diagnostics.span.{Span}
 use compiler.common.dependency.visibility.{Visibility}
 use compiler.hir.hir_types.{HirType, HirTypeKind, SymbolId, SymbolKind}
-use compiler.hir.hir_definitions.{HirExpr, HirExprKind, HirCallArg, HirStmt, HirStmtKind, HirBlock}
+use compiler.hir.hir_definitions.{HirExpr, HirExprKind, HirCallArg, HirStmt, HirStmtKind, HirBlock, HirIfArm, HirMatchArm}
 use compiler.frontend.parser_types_expr.{Expr, ExprKind}
 use compiler.hir.hir_operators.{HirBinOp, HirUnaryOp}
 use compiler.hir.hir_lowering.module_surface_types.{cooperative_tile_literal_defaults_separator_v1, ModuleSurfaceCallable, ModuleSurfaceParam}
@@ -137,6 +137,12 @@ fn hir_is_placeholder_lambda(value: HirExpr) -> bool:
         case HirExprKind.Lambda(params, _, _): params.len() > 0 and params[0].name.starts_with("__p")
         case _: false
 
+fn hir_is_lambda(value: HirExpr) -> bool:
+    """Any lambda literal (explicit `\\x: ...` / `fn(...): ...` or placeholder)."""
+    match value.kind:
+        case HirExprKind.Lambda(_, _, _): true
+        case _: false
+
 impl HirLowering:
     # Decision 27: the parser places a placeholder callback by syntax alone, so
     # the types refuse it here. Without this the function address is used as
@@ -147,9 +153,32 @@ impl HirLowering:
                 self.placeholder_callback_symbols.contains_key(symbol.id)
             case _: hir_is_placeholder_lambda(value)
 
+    # Bug explicit_lambda_for_non_function_parameter_accepted_native_2026-12-24:
+    # any explicit lambda, placeholder callback, or local/param/const known to
+    # hold a function value.
+    fn is_function_value(value: HirExpr) -> bool:
+        if self.is_placeholder_callback(value):
+            return true
+        if hir_is_lambda(value):
+            return true
+        match value.kind:
+            case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _):
+                if self.lambda_value_symbols.contains_key(symbol.id):
+                    return true
+                if val sym = self.symbols.get_symbol_raw(symbol.id):
+                    if sym.kind == SymbolKind.Variable or sym.kind == SymbolKind.Parameter or sym.kind == SymbolKind.Const:
+                        if val declared = sym.type_:
+                            match declared.kind:
+                                case HirTypeKind.Function(_, _, _): return true
+                                case _: ()
+            case _: ()
+        false
+
     me note_placeholder_callback(symbol: SymbolId, init: HirExpr):
         if self.is_placeholder_callback(init):
             self.placeholder_callback_symbols[symbol.id] = true
+        elif self.is_function_value(init):
+            self.lambda_value_symbols[symbol.id] = true
 
     fn non_callback_type_name(declared: HirType) -> text:
         """Name of a type that certainly holds no function; "" for the rest
@@ -174,16 +203,86 @@ impl HirLowering:
             case _: ""
 
     me refuse_placeholder_callback(value: HirExpr, place: text) -> bool:
-        if not self.is_placeholder_callback(value):
-            return false
-        self.error("[E-HIR-PLACEHOLDER-002] the placeholder `_` or `_N` makes a function here, but {place} is not a function; write the value, or an explicit lambda where the function belongs", value.span)
-        true
+        if self.is_placeholder_callback(value):
+            self.error("[E-HIR-PLACEHOLDER-002] the placeholder `_` or `_N` makes a function here, but {place} is not a function; write the value, or an explicit lambda where the function belongs", value.span)
+            return true
+        if self.is_function_value(value):
+            self.error("[E-HIR-LAMBDA-001] a function value cannot be used here because {place} is not a function; pass a value of that type instead", value.span)
+            return true
+        false
 
     me refuse_placeholder_callback_slot(value: HirExpr, declared: HirType, place: text) -> bool:
-        if not self.is_placeholder_callback(value):
-            return false
-        val type_name = self.non_callback_type_name(declared)
-        type_name != "" and self.refuse_placeholder_callback(value, "{place} (`{type_name}`)")
+        if self.is_function_value(value):
+            val type_name = self.non_callback_type_name(declared)
+            return type_name != "" and self.refuse_placeholder_callback(value, "{place} (`{type_name}`)")
+        match value.kind:
+            case HirExprKind.If(_, then_, else_):
+                var hit = then_.has and self.refuse_placeholder_callback_slot(then_.value, declared, place)
+                val else_opt: HirBlock? = else_
+                if val tail = else_opt:
+                    if tail.has and self.refuse_placeholder_callback_slot(tail.value, declared, place):
+                        hit = true
+                return hit
+            case HirExprKind.IfChain(arms, else_):
+                var hit = false
+                for raw_arm in arms:
+                    val arm: HirIfArm = raw_arm
+                    if arm.then_.has and self.refuse_placeholder_callback_slot(arm.then_.value, declared, place):
+                        hit = true
+                val else_opt: HirBlock? = else_
+                if val tail = else_opt:
+                    if tail.has and self.refuse_placeholder_callback_slot(tail.value, declared, place):
+                        hit = true
+                return hit
+            case HirExprKind.MatchCase(_, arms):
+                var hit = false
+                for raw_arm in arms:
+                    val arm: HirMatchArm = raw_arm
+                    if arm.body.has and self.refuse_placeholder_callback_slot(arm.body.value, declared, place):
+                        hit = true
+                return hit
+            case HirExprKind.Block(block):
+                if block.has:
+                    return self.refuse_placeholder_callback_slot(block.value, declared, place)
+                return false
+            case _: ()
+        match declared.kind:
+            case HirTypeKind.Optional(inner):
+                match value.kind:
+                    case HirExprKind.Call(callee, args, _):
+                        if args.len() == 1:
+                            val is_some = match callee.kind:
+                                case HirExprKind.NamedVar(_, cname): cname == "Some"
+                                case HirExprKind.Var(csym):
+                                    if val cinfo = self.symbols.get_symbol_raw(csym.id): cinfo.name == "Some" else: false
+                                case _: false
+                            if is_some:
+                                return self.refuse_placeholder_callback_slot(args[0].value, inner, place)
+                    case _: ()
+            case HirTypeKind.Tuple(slots):
+                match value.kind:
+                    case HirExprKind.TupleLit(items):
+                        var hit = false
+                        var at = 0
+                        while at < items.len() and at < slots.len():
+                            if self.refuse_placeholder_callback_slot(items[at], slots[at], place):
+                                hit = true
+                            at = at + 1
+                        return hit
+                    case _: ()
+            case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
+                match value.kind:
+                    case HirExprKind.ArrayLit(elements, _):
+                        var hit = false
+                        for item in elements:
+                            if self.refuse_placeholder_callback_slot(item, element, place):
+                                hit = true
+                        return hit
+                    case HirExprKind.ArrayRepeat(item, _, _):
+                        return self.refuse_placeholder_callback_slot(item, element, place)
+                    case _: ()
+            case _: ()
+        false
 
     me check_placeholder_operands(op: HirBinOp, left: HirExpr, right: HirExpr):
         match op:
@@ -514,6 +613,8 @@ impl HirLowering:
         # declared `T?` (nil only inside unsafe; the empty value is an Option).
         # Same binding walk as above; `!`-marked specs are the non-Option slots.
         var slotted: [HirCallArg] = []
+        # The arguments whose parameter has a type parameter as its type.
+        var generic_args: [(text, HirExpr)] = []
         if validates_presence or has_exact_slots:
             var bind_param = 0
             var arg_pos = 0
@@ -552,10 +653,15 @@ impl HirLowering:
                     if variable_kind != "":
                         self.error("type mismatch: parameter '{call_arity_spec_name(param_specs[bound])}' is declared 'bool' but the argument is: {variable_kind} variable", span)
                         return args
+                    match slot_type.kind:
+                        case HirTypeKind.TypeParam(name, _): generic_args.push((name, arg.value))
+                        case _: ()
                     slot_arg = HirCallArg(has_name: arg.has_name, name: arg.name, value: hir_float_slot_literal_v1(arg.value, slot_type, self), span: arg.span)
                     self.validate_contextual_integer_slot(slot_arg.value, slot_type)
                 slotted.push(slot_arg)
                 arg_pos = arg_pos + 1
+        if generic_args.len() > 1:
+            self.refuse_accessor_beside_plain_argument_v1(fn_name, generic_args)
         var missing: [text] = []
         var positional_left = if has_named: positional else: 0
         var param_index = if has_named: 0 else: positional

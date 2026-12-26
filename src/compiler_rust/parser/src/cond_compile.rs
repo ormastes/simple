@@ -539,6 +539,75 @@ struct Frame {
     else_seen: bool,
 }
 
+/// Track multi-line triple-quoted text (`"""..."""` or `'''...'''`) across
+/// lines. Returns `Some('"')` / `Some('\'')` if `line` ends inside an open
+/// triple-quoted string, or `None` if outside. Single-line strings and `#`
+/// comments outside triple-quoted text never open one. Mirrors
+/// `_pp_advance_triple_quote` in `parser_preprocessor.spl`.
+fn advance_triple_quote(line: &str, start_triple: Option<char>) -> Option<char> {
+    if start_triple.is_none() && !line.contains("\"\"\"") && !line.contains("'''") {
+        return None;
+    }
+    let chars: Vec<char> = line.chars().collect();
+    let n = chars.len();
+    let mut triple = start_triple;
+    let mut single_quote: Option<char> = None;
+    let mut escaped = false;
+    let mut raw = false;
+    let mut before = ' ';
+    let mut last = ' ';
+    let mut i = 0;
+    while i < n {
+        let ch = chars[i];
+        if let Some(tq) = triple {
+            if ch == tq && i + 2 < n && chars[i + 1] == tq && chars[i + 2] == tq {
+                triple = None;
+                before = ' ';
+                last = ' ';
+                i += 3;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(sq) = single_quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' && !raw {
+                escaped = true;
+            } else if ch == sq {
+                single_quote = None;
+            }
+            before = last;
+            last = ch;
+            i += 1;
+            continue;
+        }
+        if ch == '#' {
+            break;
+        }
+        if ch == '"' || ch == '\'' {
+            if i + 2 < n && chars[i + 1] == ch && chars[i + 2] == ch {
+                triple = Some(ch);
+                before = ' ';
+                last = ' ';
+                i += 3;
+                continue;
+            }
+            single_quote = Some(ch);
+            raw = last == 'r' && !before.is_ascii_alphanumeric() && before != '_';
+            before = last;
+            last = ch;
+            i += 1;
+            continue;
+        }
+        before = last;
+        last = ch;
+        i += 1;
+    }
+    triple
+}
+
 /// Compute the [`LineMask`] for `source`. `None` when the source contains no
 /// directive at all (the common case).
 pub fn inactive_line_mask(source: &str, os: &str, arch: &str) -> Option<LineMask> {
@@ -551,7 +620,15 @@ pub fn inactive_line_mask(source: &str, os: &str, arch: &str) -> Option<LineMask
     let mut diagnostics = Vec::new();
     let mut balanced = true;
     let mut any = false;
+    let mut triple: Option<char> = None;
     for (index, line) in source.split('\n').enumerate() {
+        let in_triple = triple.is_some();
+        if in_triple {
+            triple = advance_triple_quote(line, triple);
+            skip.push(!active);
+            any |= !active;
+            continue;
+        }
         let t = line.trim();
         let line_no = index + 1;
         let mut eval = |cond: &str, diagnostics: &mut Vec<String>| {
@@ -618,6 +695,7 @@ pub fn inactive_line_mask(source: &str, os: &str, arch: &str) -> Option<LineMask
                 }
             }
         } else {
+            triple = advance_triple_quote(line, triple);
             skip.push(!active);
             any |= !active;
             continue;
@@ -817,7 +895,7 @@ fn selected_by_arch_pass(condition: &str, declaration: &str, indent: usize) -> b
     match keyword {
         Some("fn" | "val" | "var" | "let" | "const") => indent == 0,
         Some("use" | "import" | "from") => true,
-        Some("export") => declaration.contains(" from "),
+        Some("export") => declaration.contains(" from ") || declaration.contains("export use "),
         _ => false,
     }
 }
@@ -828,10 +906,22 @@ fn selected_by_arch_pass(condition: &str, declaration: &str, indent: usize) -> b
 fn mask_cfg_declarations(source: &str, os: &str, arch: &str, skip: &mut [bool], diagnostics: &mut Vec<String>) -> bool {
     let lines: Vec<&str> = source.split('\n').collect();
     let mut any = false;
+    let mut triple: Option<char> = None;
     let mut i = 0;
     while i < lines.len() {
+        if skip[i] {
+            i += 1;
+            continue;
+        }
+        let in_triple = triple.is_some();
+        if in_triple {
+            triple = advance_triple_quote(lines[i], triple);
+            i += 1;
+            continue;
+        }
         let t = lines[i].trim();
-        if skip[i] || !t.starts_with('@') {
+        if !t.starts_with('@') {
+            triple = advance_triple_quote(lines[i], triple);
             i += 1;
             continue;
         }
@@ -843,6 +933,7 @@ fn mask_cfg_declarations(source: &str, os: &str, arch: &str, skip: &mut [bool], 
                     i + 1
                 ));
             }
+            triple = advance_triple_quote(lines[i], triple);
             i += 1;
             continue;
         }
@@ -915,21 +1006,28 @@ fn mask_cfg_declarations(source: &str, os: &str, arch: &str, skip: &mut [bool], 
             continue;
         }
         // The declaration line, everything up to the close of the brackets it
-        // opens, then everything indented below it.
+        // opens, then everything indented below it (keeping multi-line
+        // triple-quoted strings inside the excluded body intact).
         let mut depth = bracket_delta(declaration);
+        let mut body_triple = advance_triple_quote(declaration, None);
         i = end + 1;
         while i < lines.len() {
             let t = lines[i].trim();
-            if t.is_empty() || skip[i] {
+            if body_triple.is_some() {
+                body_triple = advance_triple_quote(lines[i], body_triple);
+                i += 1;
+            } else if t.is_empty() || skip[i] {
                 i += 1;
             } else if depth > 0 {
                 depth += bracket_delta(lines[i]);
+                body_triple = advance_triple_quote(lines[i], body_triple);
                 let code = strip_trailing_comment(lines[i]);
                 i += 1;
                 if depth <= 0 && !(code.ends_with(':') || code.ends_with('{')) {
                     break;
                 }
             } else if indent_of(lines[i]) > indent {
+                body_triple = advance_triple_quote(lines[i], body_triple);
                 i += 1;
             } else {
                 break;
@@ -1141,5 +1239,27 @@ mod tests {
         let sel = select_branches(src, "linux", "x86_64");
         assert!(sel.balanced && sel.diagnostics.is_empty(), "{:?}", sel.diagnostics);
         assert_eq!(kept(src, "linux", "x86_64"), vec!["fn kept() -> i64: 7"]);
+    }
+
+    #[test]
+    fn cfg_and_when_inside_triple_quoted_text_are_preserved() {
+        let src = "val a = \"\"\"\n@cfg(windows)\nfn gone() -> i64: 1\n@cfg(linux)\nfn stayed() -> i64: 2\n@when(windows):\nfn in_when() -> i64: 3\n@end\n\"\"\"\n@cfg(windows)\nfn really_gone() -> i64: 4\nfn after() -> i64: 5\n";
+        let sel = select_branches(src, "linux", "aarch64");
+        assert!(sel.balanced && sel.diagnostics.is_empty(), "{:?}", sel.diagnostics);
+        assert!(sel.source.contains("@cfg(windows)\nfn gone() -> i64: 1"));
+        assert!(sel.source.contains("@cfg(linux)\nfn stayed() -> i64: 2"));
+        assert!(sel.source.contains("@when(windows):\nfn in_when() -> i64: 3\n@end"));
+        assert!(!sel.source.contains("really_gone"));
+        assert!(sel.source.contains("fn after() -> i64: 5"));
+    }
+
+    #[test]
+    fn false_cfg_skips_body_with_unindented_triple_quoted_text() {
+        let src = "@cfg(windows)\nfn skipped() -> text:\n    \"\"\"\ncol0 inside skipped\n\"\"\"\nfn kept() -> i64: 9\n";
+        let sel = select_branches(src, "linux", "x86_64");
+        assert!(sel.balanced && sel.diagnostics.is_empty(), "{:?}", sel.diagnostics);
+        assert!(!sel.source.contains("skipped"));
+        assert!(!sel.source.contains("col0 inside skipped"));
+        assert!(sel.source.contains("fn kept() -> i64: 9"));
     }
 }

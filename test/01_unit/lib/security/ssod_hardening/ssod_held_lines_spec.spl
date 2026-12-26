@@ -1,0 +1,398 @@
+# While ssod runs it folds its log from the lines that every save has kept up to
+# date. What the files say before that is the judge, for every kind of row.
+# @req REQ-SSOD-HARDENING-COST
+use std.spec.{describe, it, expect}
+use std.common.contracts.security.authority_v1.{DeviceId, PrincipalId, RealmId}
+use std.common.contracts.security.authority_descriptor_v1.{EnrollmentChallengeV1, EnrollmentReceiptV1, EnrollmentStatusV1}
+use std.database.pure_sql.{PureDatabase, PureLogWriterV1}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_exists, file_read, secure_temp_dir}
+use std.nogc_sync_mut.security.ssod.authority_db_v1.{SsodAuthorityDbV1}
+use std.nogc_sync_mut.security.workload.admission_v1.{GatewayCallerProofV1, WorkloadExecutionIntentV1, admit_workload_execution}
+use std.nogc_sync_mut.security.ssod.authority_store_v1.{AuthorityStoreV1, SSOD_LEDGER_FULL_V1, SSOD_MAX_DEVICES_V1, SSOD_MAX_OPERATIONS_V1, SSOD_MAX_REVOKED_SERIALS_V1}
+use std.nogc_sync_mut.security.ssod.enrollment_service_v1.{approve_pending_enrollment}
+use std.nogc_sync_mut.security.ssod.ssod_server_v1.{SsodClientRegistrationV1, SsodServerV1}
+use std.nogc_sync_mut.security.ssod.ssod_tables_v1.{SsodLimitsV1}
+
+val _T: i64 = 1800000000
+val _LIB = "src/lib/nogc_sync_mut/security/ssod/"
+
+fn _dir() -> text:
+    secure_temp_dir("/tmp", "ssod-held-spec-").unwrap()
+
+fn _started(path: text) -> SsodServerV1:
+    var srv = SsodServerV1.new("corp.local", "https://sso.corp.local", [1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32],
+        "sso.corp.local", ["https://caret.corp.local"]).unwrap()
+    srv.set_limits_v1(SsodLimitsV1(sessions: 64, families: 64, codes: 64))
+    val db = if file_exists(path): SsodAuthorityDbV1.open(path) else: SsodAuthorityDbV1.create(path)
+    srv.attach_db_v1(db.unwrap()).unwrap()
+    srv
+
+fn _device(id: text, status: EnrollmentStatusV1) -> EnrollmentReceiptV1:
+    EnrollmentReceiptV1(device_id: DeviceId(value: id), realm: RealmId(value: "corp.local"), principal: PrincipalId(value: "alice"),
+        device_pubkey_hex: "00", key_fingerprint: "fp", role: "laptop|1", status: status, trust_revision: 1, issued_at_sec: _T)
+
+# One row or more of every kind.
+fn _fill(mut srv: SsodServerV1):
+    var store = srv.store
+    store.register_principal("alice")
+    store.link_external_identity("https://idp", "sub\n1", "alice", 5).unwrap()
+    for id in ["tx-1", "tx-2"]:
+        store.challenges[id] = EnrollmentChallengeV1(tx_id: id, realm: RealmId(value: "corp.local"), principal: PrincipalId(value: "alice"),
+            requested_role: "laptop", device_pubkey_hex: "00", key_fingerprint: "fp", nonce_hex: "00", expires_at_sec: _T + 300)
+        store.mark_v1("challenge/" + id)
+    store.consumed_challenges["tx-1"] = true
+    store.mark_v1("consumed/tx-1")
+    store.devices["dev-1"] = _device("dev-1", EnrollmentStatusV1.Approved)
+    store.mark_v1("device/dev-1")
+    store.pending_devices["dev-2"] = _device("dev-2", EnrollmentStatusV1.PendingApproval)
+    store.mark_v1("pending/dev-2")
+    store.record_idempotent_op("op-1", "digest", "result")
+    store.next_serial = 10
+    srv.ssh_ca.revoke_certificate_and_publish_krl(store, 7, _T).unwrap()
+    store.revoked_fingerprints = ["fp-1", "fp|2"]
+    store.mark_v1("revoked-fingerprints")
+    srv.register_client(SsodClientRegistrationV1(client_id: "cli", redirect_uri: "http://127.0.0.1:1/cb", allowed_scopes: ["openid"], is_public_client: true))
+    srv.keep_extra_v1("x-device/alice", "3:one")
+    srv.keep_extra_v1("x-throttle/secret", "secret")
+    val session = store.create_session("alice", "dev", "test", _T * 1000, 28800000).unwrap().session_id.value
+    store.issue_refresh_family("cli", "alice", session, "first")
+    srv.save_v1().unwrap()
+
+fn _db(srv: SsodServerV1) -> SsodAuthorityDbV1:
+    srv.db.unwrap()
+
+fn _copy(path: text, to: text):
+    expect(file_atomic_write(to, file_read(path)) and file_atomic_write(to + ".wal", file_read(path + ".wal"))).to_equal(true)
+
+fn _count(found: Dict<text, i64>, line: text) -> i64:
+    if found.contains_key(line): found[line] else: 0
+
+# How often each line stands in an image.
+fn _lines(image: text) -> Dict<text, i64>:
+    var found: Dict<text, i64> = {}
+    val lines = image.split("\n")
+    # What stands before is a checksum of them all in their order.
+    for i in 3..lines.len():
+        found[lines[i]] = _count(found, lines[i]) + 1
+    found
+
+fn _same_lines(one: text, two: text) -> text:
+    val a = _lines(one)
+    val b = _lines(two)
+    for line in a.keys():
+        if _count(b, line) != a[line]: return "only here: " + line
+    for line in b.keys():
+        if _count(a, line) != b[line]: return "missing: " + line
+    ""
+
+# "session/" of "session/1", and whole names.
+fn _kinds(keys: [text]) -> Dict<text, bool>:
+    var found: Dict<text, bool> = {}
+    for key in keys: found[key.split("/")[0]] = true
+    found
+
+# What stands between `mark` and the next quote, at every place.
+fn _quoted(path: text, mark: text) -> [text]:
+    var found: [text] = []
+    val parts = file_read(path).split(mark)
+    for i in 1..parts.len():
+        val name = parts[i].split("\"")[0]
+        # Nothing for a mark that stands alone.
+        if name != "": found.push(name)
+    found
+
+fn _random(seed: i64) -> i64:
+    (seed * 1103515245 + 12345) & 2147483647
+
+fn _notes(srv: SsodServerV1) -> text:
+    var out: [text] = []
+    for note in srv.store.take_notices_v1(): out.push(note.action)
+    out.join(" ")
+
+describe "ssod folds from the lines it holds":
+    it "to what the files say, for every kind of row and after thousands of changes":
+        val dir = _dir()
+        val path = dir + "/authority.db"
+        val other = dir + "/copy.db"
+        var srv = _started(path)
+        _fill(srv)
+        # Subsequent operations get ends ("timed/"); "operation/op-1" stays untimed.
+        srv.observe_clock_v1(_T).unwrap()
+        var store = srv.store
+        var seed = 20261224
+        var changes = 0
+        for round in 0..5:
+            for _save in 0..100:
+                for _one in 0..5:
+                    seed = _random(seed)
+                    changes = changes + 1
+                    val kind = (seed >> 8) % 8
+                    val ids = store.session_rows.keys()
+                    if kind < 3:
+                        # A full account loses its oldest session, so rows go too.
+                        val made = store.create_session("alice", "dev|{seed}\n", "test", _T * 1000 + changes, 28800000).unwrap().session_id.value
+                        store.issue_refresh_family("cli", "alice", made, "token{changes}")
+                    elif kind == 3 and ids.len() > 0: store.revoke_session(ids[seed % ids.len()])
+                    elif kind == 4: store.register_principal("user{seed % 40}")
+                    elif kind == 5: store.remove_principal_v1("user{seed % 40}")
+                    elif kind == 6: store.record_idempotent_op("op-{seed % 90}", "digest|", "{seed}")
+                    else: srv.keep_extra_v1("x-device/user{seed % 40}", if seed % 3 == 0: "" else: "9:{seed}")
+                srv.save_v1().unwrap()
+            _copy(path, other)
+            expect(_db(srv)._fold(store, true).is_ok()).to_equal(true)
+            expect(_notes(srv).contains("fold")).to_equal(false)
+            expect(_db(srv).log.unwrap().holds_lines()).to_equal(true)
+            expect(file_read(path) == file_read(other)).to_equal(false)
+            PureLogWriterV1.open(other, "authority", 0).unwrap().fold().unwrap()
+            expect(_same_lines(file_read(path), file_read(other))).to_equal("")
+            expect(_db(srv).unsaved_v1(store)).to_equal([])
+        expect(changes).to_equal(2500)
+        # Every kind that the sources save must be in this case.
+        val held = _kinds(SsodAuthorityDbV1.open(path).unwrap().saved.keys())
+        var kinds = ["meta", "revoked-serials", "revoked-fingerprints", "x-save", "x-device", "x-throttle"]
+        for name in _quoted(_LIB + "authority_db_v1.spl", "keys.push(\""): kinds.push(name.split("/")[0])
+        for source in [_LIB + "ssod_server_v1.spl", _LIB + "login_sessions_v1.spl", "src/app/ssod/service.spl", "src/app/ssod/main.spl"]:
+            for name in _quoted(source, "\"x-"): kinds.push("x-" + name.split("/")[0])
+        expect(kinds.len()).to_be_greater_than(15)
+        for kind in kinds:
+            expect(kind + " {held.contains_key(kind)}").to_equal(kind + " true")
+        for kind in held.keys():
+            expect(kind + " {kinds.contains(kind)}").to_equal(kind + " true")
+        # And the next start finds it all.
+        expect(_started(path).store.session_rows.keys().len()).to_equal(store.session_rows.keys().len())
+        expect(dir_remove_all(dir)).to_equal(true)
+
+    it "from the files when a line is missing, and says so":
+        val dir = _dir()
+        val path = dir + "/authority.db"
+        var srv = _started(path)
+        _fill(srv)
+        srv.store.lines.others.remove("operation/op-1")
+        var db = _db(srv)
+        db.fold_at = 1
+        srv.store.record_idempotent_op("op-2", "digest", "result")
+        srv.save_v1().unwrap()
+        expect(_notes(srv)).to_equal("fold-slow")
+        expect(_db(srv).log.unwrap().holds_lines()).to_equal(false)
+        expect(_started(path).store.operation_ledger.keys().len()).to_equal(2)
+        expect(dir_remove_all(dir)).to_equal(true)
+
+    it "from the files when a line cannot be read":
+        val dir = _dir()
+        val path = dir + "/authority.db"
+        var srv = _started(path)
+        _fill(srv)
+        val id = srv.store.session_rows.keys()[0]
+        val rows = srv.store.lines.fixed.unwrap().rows
+        # The mark of a line, and no line.
+        rows.begin().tag(107, 1)
+        rows.put("session/" + id)
+        _db(srv)._fold(srv.store, true).unwrap()
+        expect(_notes(srv)).to_equal("fold-slow")
+        expect(_db(srv).unsaved_v1(srv.store)).to_equal([])
+        expect(_started(path).store.session_rows.contains_key(id)).to_equal(true)
+        expect(dir_remove_all(dir)).to_equal(true)
+
+    it "never while the end of an event has the lines, and saves nothing then":
+        val dir = _dir()
+        val path = dir + "/authority.db"
+        var srv = _started(path)
+        _fill(srv)
+        val before = file_read(path) + file_read(path + ".wal")
+        val fixed = srv.store.lines.fixed
+        srv.store.lines.fixed = None
+        srv.store.register_principal("bob")
+        expect(_db(srv).save(srv.store, {}).unwrap_err()).to_equal("SSOD_STORE_BUSY")
+        for held in [true, false]:
+            expect(_db(srv)._fold(srv.store, held).unwrap_err()).to_equal("SSOD_STORE_BUSY")
+        expect(file_read(path) + file_read(path + ".wal")).to_equal(before)
+        expect(file_exists(path + ".fold")).to_equal(false)
+        srv.store.lines.fixed = fixed
+        srv.save_v1().unwrap()
+        expect(_db(srv).unsaved_v1(srv.store)).to_equal([])
+        expect(dir_remove_all(dir)).to_equal(true)
+
+    it "and refuses a row beside the store whose key does not begin with x-":
+        val dir = _dir()
+        val path = dir + "/authority.db"
+        var srv = _started(path)
+        _fill(srv)
+        val before = file_read(path + ".wal")
+        srv.keep_extra_v1("device/alice", "row")
+        expect(srv.save_v1().unwrap_err()).to_equal("SSOD_STORE_KEY")
+        # As after every save that failed, the server answers nobody.
+        expect(srv.store_failed_v1()).to_equal(true)
+        expect(file_read(path + ".wal")).to_equal(before)
+        expect(dir_remove_all(dir)).to_equal(true)
+
+    it "never at the opening: a long log stays as it is, and every revocation with it":
+        val dir = _dir()
+        val path = dir + "/authority.db"
+        var srv = _started(path)
+        _fill(srv)
+        # Over the size at which the database library folds a log that it opens.
+        for round in 0..100:
+            srv.keep_extra_v1("x-device/alice", "{round}:" + "x".repeat(1000))
+            srv.save_v1().unwrap()
+        val image = file_read(path)
+        val log = file_read(path + ".wal")
+        # As a control: that opening does fold a copy of these files.
+        _copy(path, dir + "/copy.db")
+        val _folded = PureDatabase.open(dir + "/copy.db").unwrap()
+        expect(file_exists(dir + "/copy.db.wal")).to_equal(false)
+        val opened = SsodAuthorityDbV1.open(path).unwrap()
+        expect(file_read(path) == image and file_read(path + ".wal") == log).to_equal(true)
+        val again = _started(path)
+        expect(again.store.revoked_serials).to_equal(srv.store.revoked_serials)
+        expect(again.store.revoked_serials.len()).to_equal(1)
+        expect(again.store.revoked_fingerprints).to_equal(["fp-1", "fp|2"])
+        expect(opened.extra_rows()["x-device/alice"]).to_equal("99:" + "x".repeat(1000))
+        expect(dir_remove_all(dir)).to_equal(true)
+
+fn _revoke(mut srv: SsodServerV1, serial: i64, now_sec: i64) -> bool:
+    srv.ssh_ca.revoke_certificate_and_publish_krl(srv.store, serial, now_sec).is_ok()
+
+val _WEEK: i64 = 604800
+
+# As a server does it that has looked at its clock all the time until `sec`.
+fn _prune_at(mut store: AuthorityStoreV1, sec: i64):
+    store.clock_seen_sec = sec
+    store.prune_expired_v1(sec * 1000)
+
+describe "a revoked certificate of ssod":
+    it "is forgotten when it has expired, and the files say the same":
+        val dir = _dir()
+        val path = dir + "/authority.db"
+        var srv = _started(path)
+        srv.store.next_serial = 10
+        srv.store.observe_clock_v1(_T).unwrap()
+        expect(_revoke(srv, 1, _T)).to_equal(true)
+        # Never given to a certificate: no time would end such a row.
+        for serial in [0, -5, 10, 50]: expect(_revoke(srv, serial, _T)).to_equal(false)
+        expect(_revoke(srv, 2, _T + 700)).to_equal(true)
+        srv.save_v1().unwrap()
+        var next = _started(path)
+        expect(next.store.revoked_serials).to_equal([1, 2])
+        _prune_at(next.store, _T + _WEEK + 119)
+        expect(next.store.revoked_serials).to_equal([1, 2])
+        _prune_at(next.store, _T + _WEEK + 120)
+        expect(next.store.revoked_serials).to_equal([2])
+        # Not before a save says so.
+        expect(SsodAuthorityDbV1.open(path).unwrap().load("corp.local").unwrap().revoked_serials).to_equal([1, 2])
+        next.save_v1().unwrap()
+        expect(_db(next).unsaved_v1(next.store)).to_equal([])
+        _db(next)._fold(next.store, true).unwrap()
+        expect(_started(path).store.revoked_serials).to_equal([2])
+        # The clock went back: nothing goes.
+        _prune_at(next.store, _T)
+        expect(next.store.revoked_serials).to_equal([2])
+        _prune_at(next.store, _T + 100 * _WEEK)
+        expect(next.store.revoked_serials).to_equal([])
+        expect(dir_remove_all(dir)).to_equal(true)
+
+    it "is kept until the longest certificate that the signer makes has expired":
+        val dir = _dir()
+        var srv = _started(dir + "/authority.db")
+        srv.store.register_principal("alice")
+        srv.store.observe_clock_v1(_T).unwrap()
+        val session = srv.store.create_session("alice", "dev", "test", _T * 1000, 28800000).unwrap()
+        val huge = 1000000000
+        val certs = [srv.ssh_ca.issue_host_certificate(srv.store, [9u8; 32], ["host"], _T, huge).unwrap(),
+            srv.ssh_ca.issue_user_certificate(srv.store, session, 1, [9u8; 32], ["alice"], "alice", true, _T, huge).unwrap()]
+        for cert in certs:
+            expect(_revoke(srv, cert.serial, _T)).to_equal(true)
+            expect(srv.store.revoked_until["{cert.serial}"] + srv.store.clock_steps_sec >= cert.valid_before_sec).to_equal(true)
+        expect(dir_remove_all(dir)).to_equal(true)
+
+    it "counts from the latest time seen, and from a row without a time never ends":
+        val dir = _dir()
+        val path = dir + "/authority.db"
+        var srv = _started(path)
+        srv.store.next_serial = 10
+        srv.store.observe_clock_v1(_T + 5000).unwrap()
+        # Set back further than a clock may be, and no clock at all.
+        for time in [_T, 1000]: expect(_revoke(srv, 1, time)).to_equal(false)
+        expect(_revoke(srv, 1, _T + 4990)).to_equal(true)
+        expect(srv.store.revoked_until["1"]).to_equal(_T + 5000 - srv.store.clock_steps_sec + _WEEK)
+        # As a state of the version before has it.
+        srv.store.revoked_until = {}
+        srv.save_v1().unwrap()
+        var next = _started(path)
+        _prune_at(next.store, _T + 100 * _WEEK)
+        expect(next.store.revoked_serials).to_equal([1])
+        expect(dir_remove_all(dir)).to_equal(true)
+
+    it "is announced from three quarters of the maximum on":
+        val dir = _dir()
+        var srv = _started(dir + "/authority.db")
+        var many: [i64] = []
+        for i in 0..3070: many.push(i)
+        srv.store.revoked_serials = many
+        srv.store.next_serial = 6000
+        _notes(srv)
+        expect(_revoke(srv, 5000, _T)).to_equal(true)
+        expect(_notes(srv)).to_equal("")
+        expect(_revoke(srv, 5001, _T)).to_equal(true)
+        expect(_notes(srv)).to_equal("revocations-high")
+        expect(dir_remove_all(dir)).to_equal(true)
+
+fn _admitted(mut store: AuthorityStoreV1, operation: text) -> text:
+    val intent = WorkloadExecutionIntentV1(operation_id: operation, host_audience: "host", workspace_root: "/ws", environment_digest: "",
+        operation: "run", is_agent_workload: false, may_outlive_session: false, max_lease_ms: 1000)
+    match admit_workload_execution(store, GatewayCallerProofV1.VerifiedSshPrincipal("alice", "session", 1), intent, "host", "", ["run"], _T * 1000):
+        case Ok(_): "admitted"
+        case Err(denial): denial.code
+
+describe "rows of ssod that no time ends":
+    it "have a maximum, and what is there works on":
+        var store = AuthorityStoreV1.new("corp.local")
+        for i in 0..SSOD_MAX_DEVICES_V1: store.devices["dev-{i}"] = _device("dev-{i}", EnrollmentStatusV1.Approved)
+        val waiting = _device("late", EnrollmentStatusV1.PendingApproval)
+        store.pending_devices["late"] = waiting
+        expect(approve_pending_enrollment(store, waiting, PrincipalId(value: "boss"), _T).unwrap_err()).to_contain("too many approved devices")
+        expect(store.pending_devices.contains_key("late")).to_equal(true)
+        expect(store.policy_revision).to_equal(1)
+        store.devices.remove("dev-0")
+        expect(approve_pending_enrollment(store, waiting, PrincipalId(value: "boss"), _T).is_ok()).to_equal(true)
+
+    it "recorded operations: announced from three quarters on, then refused by a name of its own":
+        var store = AuthorityStoreV1.new("corp.local")
+        for i in 0..49150: store.operation_ledger["op-{i}"] = "digest|{i}"
+        store.record_idempotent_op("op-49150", "digest", "r")
+        expect(store.take_notices_v1().len()).to_equal(0)
+        store.record_idempotent_op("op-49151", "digest", "r")
+        expect(store.take_notices_v1()[0].action).to_equal("operations-high")
+        # The same one again, and the next one.
+        store.record_idempotent_op("op-49151", "digest", "r")
+        store.record_idempotent_op("op-49152", "digest", "r")
+        expect(store.take_notices_v1().len()).to_equal(0)
+        for i in 49153..SSOD_MAX_OPERATIONS_V1: store.operation_ledger["op-{i}"] = "digest|{i}"
+        expect(store.lookup_idempotent_op("op-7", "digest").unwrap()).to_equal(Some("7"))
+        # DevHub hands this text on as it is.
+        expect(store.lookup_idempotent_op("new", "digest").unwrap_err()).to_start_with(SSOD_LEDGER_FULL_V1 + ": 65536")
+        val before = store.next_seq
+        expect(_admitted(store, "new")).to_equal("OPERATION_LEDGER_FULL")
+        expect(store.next_seq).to_equal(before)
+        # A known one with another content is what it was before.
+        expect(_admitted(store, "op-7")).to_equal("IDEMPOTENCY_CONFLICT")
+        store.operation_ledger.remove("op-7")
+        expect(_admitted(store, "new")).to_equal("admitted")
+
+    it "revoked certificates: each once, and a published list never changes":
+        val dir = _dir()
+        var srv = _started(dir + "/authority.db")
+        srv.store.next_serial = 6000
+        val first = srv.ssh_ca.revoke_certificate_and_publish_krl(srv.store, 1, _T).unwrap()
+        srv.ssh_ca.revoke_certificate_and_publish_krl(srv.store, 1, _T).unwrap()
+        srv.ssh_ca.revoke_certificate_and_publish_krl(srv.store, 2, _T).unwrap()
+        expect(first.revoked_serials).to_equal([1])
+        expect(srv.store.revoked_serials).to_equal([1, 2])
+        var many: [i64] = []
+        for i in 0..SSOD_MAX_REVOKED_SERIALS_V1: many.push(i)
+        srv.store.revoked_serials = many
+        val epoch = srv.store.revocation_epoch
+        expect(srv.ssh_ca.revoke_certificate_and_publish_krl(srv.store, 5000, _T).unwrap_err()).to_contain("replace the CA key")
+        expect(srv.store.revocation_epoch).to_equal(epoch)
+        expect(srv.ssh_ca.revoke_certificate_and_publish_krl(srv.store, 5, _T).is_ok()).to_equal(true)
+        expect(dir_remove_all(dir)).to_equal(true)

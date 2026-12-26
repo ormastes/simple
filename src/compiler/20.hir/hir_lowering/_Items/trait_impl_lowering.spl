@@ -26,6 +26,7 @@ use compiler.frontend.core.types.{TYPE_VOID, TYPE_BOOL, TYPE_I64, TYPE_TEXT, cus
 use compiler.frontend.core.types.{primitive_integer_bit_width_from_name, custom_primitive_integer_bit_width_by_name}
 use compiler.core.types.{int_to_str}
 use std.nogc_sync_mut.io.process_ops.{eprint}
+use std.io_runtime.{env_get_opt}
 
 # fx3 2026-12-22: temporary env-gated tracing for the stage-3 impl-self-type
 # divergence (doc/08_tracking/evidence/stage3_mir_divergence_fx2_2026-12-22.md).
@@ -40,12 +41,11 @@ use std.nogc_sync_mut.io.process_ops.{eprint}
 # module_filename is printed verbatim: the stage-3 trigger compiles from
 # SCV snapshot paths (build/scv/snapshots/scv-revision-v2-*/src/...), so the
 # identity shape is itself the bisection signal.
-extern fn rt_env_get(key: text) -> text?
 
 fn hir_impl_self_type_trace_enabled(module_filename: text) -> bool:
-    if (rt_env_get("SIMPLE_IMPL_SELF_TYPE_TRACE") ?? "") != "1":
+    if (env_get_opt("SIMPLE_IMPL_SELF_TYPE_TRACE") ?? "") != "1":
         return false
-    val filter = rt_env_get("SIMPLE_IMPL_SELF_TYPE_TRACE_FILTER") ?? ""
+    val filter = env_get_opt("SIMPLE_IMPL_SELF_TYPE_TRACE_FILTER") ?? ""
     filter != "" and module_filename.contains(filter)
 
 fn hir_impl_self_type_kind_desc(kind: HirTypeKind) -> text:
@@ -194,12 +194,48 @@ impl HirLowering:
         else:
             0
 
+    me bind_imported_trait_scope_deps(owner_mod: text, type_: Type):
+        for raw_dep in parser_type_named_dependencies(type_):
+            val dep = if raw_dep.starts_with("has_") and raw_dep.len() > 4: raw_dep[4:] else: raw_dep
+            val dep_id = self.symbols.lookup_qualified_type_raw(owner_mod, dep)
+            if dep_id >= 0:
+                self.symbols.rebind_local_type(dep, SymbolId(id: dep_id))
+
     me lower_trait(trait_: ParserTrait) -> HirTrait:
         val symbol = self.symbols.lookup_or_invalid(trait_.name)
 
         val saved_trait_prescan_parameters = self.prescan_type_parameters
         self.prescan_type_parameters = {}
         self.symbols.push_scope(ScopeKind.Class)
+
+        # An imported trait lowered lazily by lower_impl arrives under its
+        # local alias (`trait_.name`), while its synthesized `self` receiver
+        # type and signature dependencies still spell the declaring module's
+        # physical names (e.g. `Namer`, `Tag`). Bind those names inside this
+        # temporary Class scope before lowering type params so aliased and
+        # re-exported traits resolve cleanly without bogus W-IMPORT-UNLISTED
+        # warnings or `unresolved type` errors, without leaking into module scope.
+        if symbol.is_valid():
+            if val trait_sym = self.symbols.get_symbol_raw(symbol.id):
+                val owner_mod = trait_sym.defining_module ?? ""
+                if owner_mod != "" and owner_mod != self.module_filename:
+                    for st in trait_.super_traits:
+                        self.bind_imported_trait_scope_deps(owner_mod, st)
+                    for bound in trait_.where_clause:
+                        self.bind_imported_trait_scope_deps(owner_mod, bound.trait_)
+                    for at in trait_.assoc_types:
+                        for b in at.bounds:
+                            self.bind_imported_trait_scope_deps(owner_mod, b)
+                        if at.has_default:
+                            self.bind_imported_trait_scope_deps(owner_mod, at.default)
+                    for m in trait_.methods:
+                        for p in m.params:
+                            if p.has_type_:
+                                self.bind_imported_trait_scope_deps(owner_mod, p.type_)
+                        if m.has_return_type:
+                            self.bind_imported_trait_scope_deps(owner_mod, m.return_type)
+                if trait_sym.name != "" and trait_sym.name != trait_.name:
+                    self.symbols.rebind_local_type(trait_sym.name, symbol)
 
         var type_params: [HirTypeParam] = []
         for tp in trait_.type_params:
@@ -970,7 +1006,7 @@ impl HirLowering:
         val effective_visibility = self.compute_declared_visibility(const_.name, const_.visibility)
         if not symbol.is_valid():
             val mod_name: text? = if self.module_filename != "": Some(self.module_filename) else: None
-            symbol = self.symbols.define(const_.name, SymbolKind.Const, None, const_.span, effective_visibility, false, mod_name)
+            symbol = self.symbols.define(const_.name, SymbolKind.Const, None, const_.span, effective_visibility, const_.is_mutable, mod_name)
         val shape_type = if const_.has_type_:
             self.lower_type(const_.type_)
         elif initializer_is_statement(const_.name):

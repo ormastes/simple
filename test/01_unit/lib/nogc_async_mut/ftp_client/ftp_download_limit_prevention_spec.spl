@@ -1,0 +1,164 @@
+"""
+## Purpose and audience
+Purpose: Prevention guard for `ftp_download_file_without_size_has_no_limit_2026-12-24` —
+verifies that default `ftp_download_file` delegates to the bounded path with
+`FTP_DEFAULT_MAX_DOWNLOAD_BYTES`, that `max_bytes = i64::MAX` does not overflow, and that
+a connection remains usable after a `TooLarge` abort.
+"""
+# @req: REQ-SIMPLEOS-ADV-FTP
+# @cover src/lib/nogc_async_mut/ftp/client_files.spl
+
+use std.spec.*
+use std.common.text_bytes.{bytes_to_text, text_to_bytes}
+use std.nogc_async_mut.ftp.client.{FtpClient}
+use std.nogc_async_mut.ftp.client_files.{
+    FTP_DEFAULT_MAX_DOWNLOAD_BYTES, ftp_download_file_limited
+}
+use std.nogc_async_mut.io.driver.{TcpPeerProbe, probe_tcp_peer}
+use std.nogc_sync_mut.fs_driver.error.{FsError, errno_of}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_read_text, secure_temp_dir}
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+
+fn _has_input(stream: TcpStream) -> bool:
+    match probe_tcp_peer(stream.fd):
+        case TcpPeerProbe.Alive: false
+        case _: true
+
+class GuardFtpServer:
+    listener: TcpListener
+    control: [TcpStream]
+    passive: [TcpListener]
+    data: [TcpStream]
+    typed: text
+    payload: text
+
+    static fn new(payload: text) -> GuardFtpServer:
+        GuardFtpServer(
+            listener: TcpListener.bind("127.0.0.1:0").unwrap(),
+            control: [], passive: [], data: [], typed: "", payload: payload
+        )
+
+    fn addr() -> text:
+        self.listener.local_addr().unwrap()
+
+    me say(line: text):
+        if self.control.len() > 0:
+            self.control[0].write_all(text_to_bytes("{line}\r\n"))
+
+    me close_all():
+        for s in self.data:
+            s.close()
+        self.data = []
+        for l in self.passive:
+            l.close()
+        self.passive = []
+        for c in self.control:
+            c.close()
+        self.control = []
+        self.listener.close()
+
+    me serve():
+        if self.control.len() == 0:
+            match self.listener.accept_timeout(1):
+                case Err(_): return
+                case Ok(stream):
+                    self.control = [stream]
+                    self.say("220 guard-fake")
+        if self.passive.len() > 0 and self.data.len() == 0:
+            match self.passive[0].accept_timeout(1):
+                case Err(_): pass
+                case Ok(stream):
+                    self.data = [stream]
+                    self.passive[0].close()
+                    self.passive = []
+        if self.control.len() > 0 and _has_input(self.control[0]):
+            match self.control[0].read(4096):
+                case Err(_): return
+                case Ok(part):
+                    if part.len() == 0:
+                        return
+                    self.typed = self.typed + bytes_to_text(part)
+        val lines = self.typed.split("\r\n")
+        self.typed = lines[lines.len() - 1]
+        for i in 0..lines.len() - 1:
+            self.answer(lines[i])
+
+    me answer(line: text):
+        val verb = line.split(" ")[0]
+        match verb:
+            case "USER": self.say("331 password")
+            case "PASS": self.say("230 in")
+            case "FEAT": self.say("211-Features:\r\n EPSV\r\n211 End")
+            case "TYPE": self.say("200 binary")
+            case "PWD": self.say("257 \"/\" is current")
+            case "NOOP": self.say("200 ok")
+            case "EPSV":
+                val waiting = TcpListener.bind("127.0.0.1:0").unwrap()
+                self.passive = [waiting]
+                val port = waiting.local_addr().unwrap().split(":")[1].to_int() ?? 0
+                self.say("229 Extended (|||{port}|)")
+            case "RETR":
+                if self.passive.len() > 0 and self.data.len() == 0:
+                    match self.passive[0].accept_timeout(50):
+                        case Err(_): pass
+                        case Ok(stream):
+                            self.data = [stream]
+                            self.passive[0].close()
+                            self.passive = []
+                self.say("150 go")
+                if self.data.len() > 0:
+                    self.data[0].write_all(text_to_bytes(self.payload))
+                    self.data[0].close()
+                    self.data = []
+                    self.say("226 sent")
+            case _: self.say("502 unknown")
+
+describe "ftp download limit prevention guards":
+    it "handles max_bytes equal to i64::MAX without integer overflow":
+        val server = GuardFtpServer.new("no-overflow")
+        val client = FtpClient.unconnected(server.addr(), 5000)
+        client.cancelled = \:
+            server.serve()
+            false
+        client.begin_connect().unwrap()
+        client._wait().unwrap()
+        client.login("u", "p").unwrap()
+        val tmp = secure_temp_dir("/tmp", "ftp-lim-max-").unwrap()
+        val dst = "{tmp}/max.txt"
+        val res = ftp_download_file_limited(client, "/f", dst, true, 9223372036854775807)
+        expect(res.is_ok()).to_equal(true)
+        expect(res.unwrap()).to_equal(11)
+        expect(file_read_text(dst)).to_equal("no-overflow")
+        client.close()
+        server.close_all()
+        dir_remove_all(tmp)
+
+    it "keeps the control channel synchronized after a TooLarge abort":
+        val server = GuardFtpServer.new("0123456789ABCDEF")
+        val client = FtpClient.unconnected(server.addr(), 5000)
+        client.cancelled = \:
+            server.serve()
+            false
+        client.begin_connect().unwrap()
+        client._wait().unwrap()
+        client.login("u", "p").unwrap()
+        val tmp = secure_temp_dir("/tmp", "ftp-lim-sync-").unwrap()
+        val dst = "{tmp}/sync.txt"
+        val rejected = ftp_download_file_limited(client, "/f", dst, true, 4)
+        expect(rejected.is_err()).to_equal(true)
+        expect(errno_of(rejected.unwrap_err())).to_equal(errno_of(FsError.TooLarge))
+        expect(client.noop().is_ok()).to_equal(true)
+        val ok_res = ftp_download_file_limited(client, "/f", dst, true, 32)
+        expect(ok_res.is_ok()).to_equal(true)
+        expect(ok_res.unwrap()).to_equal(16)
+        expect(file_read_text(dst)).to_equal("0123456789ABCDEF")
+        client.close()
+        server.close_all()
+        dir_remove_all(tmp)
+
+    it "wires default ftp_download_file through ftp_download_file_limited with default cap":
+        val src = file_read_text("src/lib/nogc_async_mut/ftp/client_files.spl")
+        expect(src).to_contain("pub val FTP_DEFAULT_MAX_DOWNLOAD_BYTES: i64 = 1073741824")
+        expect(src).to_contain("ftp_download_file_limited(client, remote_path, local_path, replace, FTP_DEFAULT_MAX_DOWNLOAD_BYTES)")
+        expect(FTP_DEFAULT_MAX_DOWNLOAD_BYTES).to_equal(1073741824)

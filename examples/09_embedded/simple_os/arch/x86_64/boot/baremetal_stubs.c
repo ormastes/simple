@@ -385,6 +385,8 @@ static inline RuntimeValue *runtime_array_items(RuntimeArray *a)
     return a->items ? a->items : runtime_array_inline_items(a);
 }
 
+#include "../../common/boot/baremetal_text_letters.h"
+
 void *malloc(size_t sz);
 
 /* ---- byte-array (packed [u8]) helpers, native-contract compliant ----
@@ -499,6 +501,19 @@ int64_t rt_array_data_ptr(RuntimeValue v)
 }
 
 static inline RuntimeValue _array_get(RuntimeArray *a, uint64_t i);
+
+/* The length of an array that holds nothing but bytes, else -22. */
+int64_t rt_array_bytes_validate(RuntimeValue v)
+{
+    RuntimeArray *a = runtime_array_from_abi(v);
+    if (!a) return -22;
+    if (a->hdr.gc_flags & BYTE_PACKED) return (int64_t)a->len;
+    for (uint64_t i = 0; i < a->len; i++) {
+        uint64_t raw = (uint64_t)_array_get(a, i);
+        if ((raw & TAG_MASK) != TAG_INT || (raw >> 3) > 255) return -22;
+    }
+    return (int64_t)a->len;
+}
 
 int64_t rt_array_bytes_copy_checked(RuntimeValue v, uint8_t *out, int64_t capacity)
 {
@@ -800,6 +815,18 @@ int64_t rt_x86_64_heap_used_bytes(void)
     return (int64_t)_heap_off;
 }
 
+/* The two counters of the library's memory meter: the live objects, and the
+ * bytes of all other live blocks (the buffers of arrays, texts and maps). */
+int64_t rt_heap_registry_count(void)
+{
+    return (int64_t)_heap_state.objects;
+}
+
+int64_t rt_heap_aux_live_bytes(void)
+{
+    return (int64_t)(_heap_state.live_bytes - _heap_state.object_bytes);
+}
+
 uint64_t rt_baremetal_heap_reserved_end(void)
 {
     return ((uint64_t)(uintptr_t)_heap + sizeof(_heap) + 0xFFFULL) & ~0xFFFULL;
@@ -876,15 +903,22 @@ void free(void *p)
     simpleos_reclaim_free(&_heap_state, p);
 }
 
+/* How many bytes a block of malloc has. */
+static size_t _heap_block_bytes(const void *p)
+{
+    return simpleos_reclaim_span((const SimpleosHeapBlock *)p - 1) - sizeof(SimpleosHeapBlock);
+}
+
 void *rt_object_alloc(size_t bytes)
 {
     void *p = malloc(bytes);
-    if (p) ((SimpleosHeapBlock *)p - 1)->span_flags |= SIMPLEOS_HEAP_OBJECT;
+    if (p) simpleos_reclaim_mark_object(&_heap_state, p);
     return p;
 }
 
 int rt_object_has_header(const void *object)
 {
+    if (is_text_letter(object)) return 1;
     const SimpleosHeapBlock *block = simpleos_reclaim_block(&_heap_state, object);
     return block && (block->span_flags & SIMPLEOS_HEAP_OBJECT) != 0;
 }
@@ -938,6 +972,21 @@ RuntimeValue rt_free(RuntimeValue ptr)
     void *p = (void *)(uintptr_t)ptr;
     if (simpleos_reclaim_block(&_heap_state, p)) free(p);
     return NIL_VALUE;
+}
+
+/* The two records of a system call (syscall_shim_state.spl), read and given back. */
+int64_t rt_syscall_result(RuntimeValue record)
+{
+    RuntimeValue block = record & ~(RuntimeValue)7;
+    int64_t value = *(int64_t *)(uintptr_t)block;
+    rt_free(block);
+    return value;
+}
+
+int64_t rt_syscall_end(RuntimeValue args, int64_t value)
+{
+    rt_free(args & ~(RuntimeValue)7);
+    return value;
 }
 
 RuntimeValue rt_dealloc(RuntimeValue ptr)
@@ -1118,10 +1167,12 @@ RuntimeValue rt_string_new(RuntimeValue data, RuntimeValue len_val)
     int64_t len = len_val;
     if (len < 0) rt_heap_exhausted((size_t)-1);
     if (len > 0x100000) return NIL_VALUE;
+    if (len == 1 && data) return text_letter((const void *)(uintptr_t)data);
     /* len == 0 is valid: every empty text is one shared object, as in the hosted
        runtime. Text is immutable and never reclaimed here, so a poll loop that
        evaluates "" would otherwise exhaust the heap while idle. The object must
-       come from _heap: _is_heap_string_val classifies text by that range. Two
+       come from _heap: _is_heap_string_val classifies text by that range (and
+       knows the letters above). Two
        CPUs racing on first use at worst leave one extra object. */
     static RuntimeValue shared_empty;
     if (len == 0) {
@@ -1145,7 +1196,7 @@ RuntimeValue rt_string_from_cstr(const char *cstr)
 {
     if (!cstr) return NIL_VALUE;
     size_t len = strlen(cstr);
-    if (len == 0) return rt_string_new(0, 0);
+    if (len <= 1) return rt_string_new((RuntimeValue)(uintptr_t)cstr, (RuntimeValue)len);
     RuntimeString *s = (RuntimeString *)rt_object_alloc(sizeof(RuntimeString) + len + 1);
     if (!s) return NIL_VALUE;
     s->hdr.type = HEAP_STRING;
@@ -1359,6 +1410,7 @@ static int _is_in_baremetal_heap(uintptr_t p, size_t min_bytes)
 {
     uintptr_t base = (uintptr_t)_heap;
     uintptr_t end  = base + sizeof(_heap);
+    if (is_text_letter((const void *)p)) return min_bytes <= sizeof(TextLetter);
     if (min_bytes > sizeof(_heap)) return 0;
     return p >= base && p <= end - min_bytes;
 }
@@ -1371,6 +1423,7 @@ static int _is_heap_string_val(RuntimeValue v)
     HeapHeader *h = (HeapHeader *)p;
     if (h->object_type != HEAP_STRING) return 0;
     RuntimeString *s = (RuntimeString *)p;
+    if (is_text_letter(s)) return 1;
     uintptr_t end = (uintptr_t)_heap + sizeof(_heap);
     size_t avail = (size_t)(end - (p + sizeof(RuntimeString)));
     return s->len < avail;
@@ -1541,7 +1594,9 @@ RuntimeValue rt_index_get(RuntimeValue v, RuntimeValue idx)
     if (!h) return NIL_VALUE;
     if (h->object_type == HEAP_STRING) {
         if (!rt_is_int(idx)) return NIL_VALUE;
-        return rt_string_char_at(v, (RuntimeValue)rt_value_as_int(idx));
+        int64_t i = rt_value_as_int(idx);
+        if (i < 0) i += (int64_t)((RuntimeString *)h)->len;
+        return rt_string_char_at(v, (RuntimeValue)i);
     }
     if (h->object_type == HEAP_ARRAY) {
         if (!rt_is_int(idx)) return NIL_VALUE;
@@ -1557,8 +1612,7 @@ RuntimeValue rt_index_get(RuntimeValue v, RuntimeValue idx)
     return NIL_VALUE;
 }
 
-#define SIMPLEOS_PANIC_BOUNDS_ONLY
-#include "../../common/boot/baremetal_panic.h"
+#include "../../common/boot/baremetal_index_stop.h"
 
 RuntimeValue rt_index_set(RuntimeValue v, RuntimeValue idx, RuntimeValue val)
 {
@@ -4007,7 +4061,26 @@ static struct {
     uint32_t tx_count;      /* total frames sent */
     uint32_t arp_replies;   /* ARP replies sent */
     uint32_t icmp_replies;  /* ICMP echo replies sent */
+    int      card;          /* its PCI address while this driver has it, see _vnet_card */
 } _vnet;
+
+/* The card the Simple driver runs (kernel/net/virtio_net_pci_start.spl), or -1.
+ * Two drivers on one card overwrite each other's rings: the first keeps it. */
+static int _vnet_claimed = -1;
+
+static int _vnet_card(int64_t bus, int64_t dev, int64_t func)
+{
+    return (int)((bus << 8) | (dev << 3) | func);
+}
+
+/* 0: the card is the caller's from now on; -16 (EBUSY): this driver runs it. */
+int64_t simpleos_virtio_net_claim(int64_t bus, int64_t dev, int64_t func)
+{
+    int card = _vnet_card(bus, dev, func);
+    if (_vnet.initialized && _vnet.card == card) return -16;
+    _vnet_claimed = card;
+    return 0;
+}
 
 static inline uint32_t _vnet_rd32(uint16_t off) {
     return inl(_vnet.iobase + off);
@@ -4339,6 +4412,7 @@ static void _vnet_handle_icmp(const uint8_t *frame, uint16_t frame_len)
     if (icmp->type != ICMP_ECHO_REQ || icmp->code != 0) return;
 
     uint16_t ip_total = _net_ntohs(ip->total_len);
+    if (ip_total < ihl + sizeof(struct icmp_hdr)) return;
     uint16_t icmp_len = (uint16_t)(ip_total - ihl);
 
     serial_puts("[net] ICMP echo request from ");
@@ -4402,7 +4476,7 @@ static void _vnet_handle_frame(const uint8_t *frame, uint16_t frame_len)
     serial_put_dec(frame_len);
     serial_puts(" type=0x");
     serial_put_hex(ethertype);
-    if (ethertype == ETH_P_IP) {
+    if (ethertype == ETH_P_IP && frame_len >= ETH_HLEN + 20) {
         const struct ipv4_hdr *ip = (const struct ipv4_hdr *)(frame + ETH_HLEN);
         serial_puts(" proto=");
         serial_put_dec(ip->protocol);
@@ -4472,8 +4546,8 @@ static int _virtio_net_poll(void)
 
         /* The buffer contains: virtio_net_hdr (10 bytes) + ethernet frame */
         uint8_t *buf = _vnet.rx_buffers + (size_t)desc_id * VIRTIO_NET_BUF_SIZE;
-        if (used_len <= VIRTIO_NET_HDR_SIZE) {
-            /* Runt — no frame data */
+        if (used_len <= VIRTIO_NET_HDR_SIZE || used_len > VIRTIO_NET_BUF_SIZE) {
+            /* Runt — no frame data; or more than the buffer holds */
         } else {
             uint16_t frame_len = (uint16_t)(used_len - VIRTIO_NET_HDR_SIZE);
             uint8_t *frame = buf + VIRTIO_NET_HDR_SIZE;
@@ -4590,19 +4664,27 @@ static int _virtio_net_init(void)
      *   Legacy device IDs: 0x1000 (net), 0x1041 (modern net)
      *   Or any 0x1AF4 device with class=02 (network controller)
      */
-    int net_idx = -1;
+    int net_idx = -1, skipped = 0;
     for (int i = 0; i < _pci_cache_count; i++) {
         if (_pci_cache[i].vendor == 0x1AF4) {
             /* VirtIO vendor — check if it's a network device */
             if (_pci_cache[i].cls == 0x02 ||
                 _pci_cache[i].devid == 0x1000 ||
                 _pci_cache[i].devid == 0x1041) {
+                if (_vnet_card(_pci_cache[i].bus, _pci_cache[i].dev, _pci_cache[i].func) == _vnet_claimed) {
+                    skipped = 1;
+                    continue;
+                }
                 net_idx = i;
                 break;
             }
         }
     }
 
+    if (net_idx < 0 && skipped) {
+        serial_puts("[net] the Simple driver runs this card, the C driver stays off\r\n");
+        return -16; /* EBUSY */
+    }
     if (net_idx < 0) {
         serial_puts("[net] No VirtIO-net device found on PCI bus\r\n");
         serial_puts("[net] PCI devices:\r\n");
@@ -4627,6 +4709,8 @@ static int _virtio_net_init(void)
     serial_puts(" (vendor="); serial_put_hex(_pci_cache[net_idx].vendor);
     serial_puts(" device="); serial_put_hex(_pci_cache[net_idx].devid);
     serial_puts(")\r\n");
+
+    _vnet.card = _vnet_card(_pci_cache[net_idx].bus, _pci_cache[net_idx].dev, _pci_cache[net_idx].func);
 
     /* Step 1: Read BAR0 — must be an I/O BAR for legacy VirtIO */
     uint32_t pci_addr = 0x80000000
@@ -4884,6 +4968,7 @@ enum tcp_state {
 struct tcp_socket {
     int      in_use;
     enum tcp_state state;
+    uint8_t  local_ip[4];   /* of a listener; 0.0.0.0: all of this host */
     uint16_t local_port;
     uint16_t remote_port;
     uint8_t  remote_ip[4];
@@ -5010,6 +5095,14 @@ static void _tcp_send_segment(int sid, uint8_t flags, const void *data, uint16_t
     if (flags & (TCP_SYN | TCP_FIN)) s->snd_nxt += 1;
 }
 
+/* Does this socket listen on the port and address that a packet was sent to? */
+static int _tcp_listens(const struct tcp_socket *s, const uint8_t ip[4], uint16_t port)
+{
+    static const uint8_t all[4];
+    return s->in_use && s->state == TCP_LISTEN && s->local_port == port &&
+           (__builtin_memcmp(s->local_ip, all, 4) == 0 || __builtin_memcmp(s->local_ip, ip, 4) == 0);
+}
+
 /* Handle incoming TCP segment */
 static void _tcp_handle_segment(const uint8_t *frame, uint16_t frame_len)
 {
@@ -5021,7 +5114,8 @@ static void _tcp_handle_segment(const uint8_t *frame, uint16_t frame_len)
     const struct tcp_hdr *tcp = (const struct tcp_hdr *)(frame + ETH_HLEN + ip_hlen);
     uint16_t tcp_hlen = (tcp->data_off >> 4) * 4;
     uint16_t ip_total = _net_ntohs(ip->total_len);
-    uint16_t tcp_data_len = (ip_total > ip_hlen + tcp_hlen) ? ip_total - ip_hlen - tcp_hlen : 0;
+    if (ip_total < ip_hlen + 20 || tcp_hlen < 20 || ip_total < ip_hlen + tcp_hlen) return;
+    uint16_t tcp_data_len = ip_total - ip_hlen - tcp_hlen;
     const uint8_t *tcp_data = frame + ETH_HLEN + ip_hlen + tcp_hlen;
 
     uint16_t dst_port = _net_ntohs(tcp->dst_port);
@@ -5048,9 +5142,7 @@ static void _tcp_handle_segment(const uint8_t *frame, uint16_t frame_len)
     int listen_sid = -1;
     if (sid < 0 && (flags & TCP_SYN)) {
         for (int i = 0; i < MAX_SOCKETS; i++) {
-            if (!_sockets[i].in_use) continue;
-            if (_sockets[i].state == TCP_LISTEN &&
-                _sockets[i].local_port == dst_port) {
+            if (_tcp_listens(&_sockets[i], ip->dst_ip, dst_port)) {
                 listen_sid = i;
                 break;
             }
@@ -5135,8 +5227,7 @@ static void _tcp_handle_segment(const uint8_t *frame, uint16_t frame_len)
 
             /* Add to listening socket's accept queue */
             for (int i = 0; i < MAX_SOCKETS; i++) {
-                if (_sockets[i].in_use && _sockets[i].state == TCP_LISTEN &&
-                    _sockets[i].local_port == s->local_port) {
+                if (_tcp_listens(&_sockets[i], ip->dst_ip, s->local_port)) {
                     struct tcp_socket *ls = &_sockets[i];
                     if (ls->aq_count < TCP_ACCEPT_QUEUE) {
                         ls->accept_queue[ls->aq_tail] = sid;
@@ -5218,6 +5309,11 @@ static void _vnet_handle_ipv4(const uint8_t *frame, uint16_t frame_len)
 {
     if (frame_len < ETH_HLEN + 20) return;
     const struct ipv4_hdr *ip = (const struct ipv4_hdr *)(frame + ETH_HLEN);
+    /* The lengths come from the sender: what lies behind the frame is not theirs. */
+    uint16_t ihl = (uint16_t)((ip->ver_ihl & 0x0F) * 4), total = _net_ntohs(ip->total_len);
+    if (ihl < 20 || total < ihl || ETH_HLEN + (uint32_t)total > frame_len) return;
+    /* For this host, and from outside: 127.0.0.0/8 never comes from a network. */
+    if (__builtin_memcmp(ip->dst_ip, _vnet.our_ip, 4) != 0 || ip->src_ip[0] == 127) return;
     if (ip->protocol == 1) {
         _vnet_handle_icmp(frame, frame_len);
     } else if (ip->protocol == 6) {
@@ -5320,6 +5416,7 @@ static int64_t _ipc_send_handler(uint64_t port, uint64_t method,
             _ipc_reply.status = -9; /* EBADF */
             break;
         }
+        __builtin_memcpy(_sockets[fd].local_ip, payload + 8, 4);
         _sockets[fd].local_port = port_num;
         _ipc_reply.status = 0;
         serial_puts("[tcp] Socket ");
@@ -10592,6 +10689,7 @@ int64_t rt_bytes_u8_at(RuntimeValue arr_rv, int64_t idx)
     if (!HAS_HEADER(arr_rv)) return 0;
     RuntimeArray *arr = (RuntimeArray *)DECODE_PTR(arr_rv);
     if (!arr || arr->hdr.object_type != HEAP_ARRAY) return 0;
+    if (idx < 0) idx += (int64_t)arr->len;
     if (idx < 0 || (uint64_t)idx >= arr->len) return 0;
     return (int64_t)_rt_bytes_get(arr, (uint32_t)idx);
 }
@@ -10617,23 +10715,6 @@ int64_t rt_bytes_u24_be_at(RuntimeValue arr_rv, int64_t idx)
     uint8_t b1 = _rt_bytes_get(arr, (uint32_t)idx + 1);
     uint8_t b2 = _rt_bytes_get(arr, (uint32_t)idx + 2);
     return (int64_t)(((uint32_t)b0 << 16) | ((uint32_t)b1 << 8) | (uint32_t)b2);
-}
-
-int64_t rt_tls13_serverhello_cipher_suite(RuntimeValue body_rv)
-{
-    if (!HAS_HEADER(body_rv)) return 0;
-    RuntimeArray *body = (RuntimeArray *)DECODE_PTR(body_rv);
-    if (!body || body->hdr.object_type != HEAP_ARRAY) return 0;
-    if (body->len < 38) return 0;
-
-    uint32_t offset = 34; /* after legacy_version + random */
-    uint32_t session_id_len = _rt_bytes_get(body, offset);
-    if (offset + 1u + session_id_len + 2u > body->len) return 0;
-    offset = offset + 1u + session_id_len;
-
-    uint8_t hi = _rt_bytes_get(body, offset);
-    uint8_t lo = _rt_bytes_get(body, offset + 1);
-    return (int64_t)(((uint16_t)hi << 8) | (uint16_t)lo);
 }
 
 RuntimeValue rt_tls13_serverhello_x25519_pub(RuntimeValue body_rv)
@@ -10726,6 +10807,31 @@ RuntimeValue rt_tls13_serverhello_x25519_pub(RuntimeValue body_rv)
     return ENCODE_PTR(empty);
 }
 
+/* Copies of keys must not stay behind: clear them. The empty asm keeps the
+ * compiler from dropping a memset of memory that nobody reads again. */
+static void _tls_wipe(void *p, size_t n)
+{
+    memset(p, 0, n);
+    __asm__ volatile("" : : "r"(p) : "memory");
+}
+
+/* Equal bytes? The time depends on the length only. */
+static int _secret_equal(const void *a, const void *b, size_t n)
+{
+    const volatile uint8_t *x = a, *y = b;
+    uint8_t differ = 0;
+    while (n--) differ |= *x++ ^ *y++;
+    return differ == 0;
+}
+
+/* Every block of the TLS helpers goes back through here, secret or not. */
+static void _tls_free(void *p)
+{
+    if (!p) return;
+    _tls_wipe(p, _heap_block_bytes(p));
+    free(p);
+}
+
 static uint8_t *_tls_copy_runtime_bytes(RuntimeValue rv, uint32_t *out_len);
 static RuntimeValue _tls_runtime_array_from_bytes(const uint8_t *buf, uint32_t len);
 
@@ -10775,6 +10881,8 @@ static void _tls_x25519_pack(uint8_t *o, const tls_gf n)
         o[2 * i] = (uint8_t)(t[i] & 0xff);
         o[2 * i + 1] = (uint8_t)((t[i] >> 8) & 0xff);
     }
+    _tls_wipe(m, sizeof(m));
+    _tls_wipe(t, sizeof(t));
 }
 
 static void _tls_x25519_unpack(tls_gf o, const uint8_t *n)
@@ -10802,6 +10910,7 @@ static void _tls_x25519_mul(tls_gf o, const tls_gf a, const tls_gf b)
     }
     for (int i = 0; i < 15; i++) t[i] += 38 * t[i + 16];
     for (int i = 0; i < 16; i++) o[i] = t[i];
+    _tls_wipe(t, sizeof(t));
     _tls_x25519_car(o);
     _tls_x25519_car(o);
 }
@@ -10820,6 +10929,7 @@ static void _tls_x25519_inv(tls_gf o, const tls_gf i)
         if (a != 2 && a != 4) _tls_x25519_mul(c, c, i);
     }
     for (int a = 0; a < 16; a++) o[a] = c[a];
+    _tls_wipe(c, sizeof(c));
 }
 
 static void _tls_x25519_scalarmult(uint8_t *q, const uint8_t *n, const uint8_t *p)
@@ -10863,6 +10973,13 @@ static void _tls_x25519_scalarmult(uint8_t *q, const uint8_t *n, const uint8_t *
     _tls_x25519_inv(c, c);
     _tls_x25519_mul(a, a, c);
     _tls_x25519_pack(q, a);
+    _tls_wipe(z, sizeof(z));
+    _tls_wipe(a, sizeof(a));
+    _tls_wipe(b, sizeof(b));
+    _tls_wipe(c, sizeof(c));
+    _tls_wipe(d, sizeof(d));
+    _tls_wipe(e, sizeof(e));
+    _tls_wipe(f, sizeof(f));
 }
 
 RuntimeValue rt_tls13_x25519_shared_secret(RuntimeValue scalar_rv, RuntimeValue point_rv)
@@ -10872,8 +10989,8 @@ RuntimeValue rt_tls13_x25519_shared_secret(RuntimeValue scalar_rv, RuntimeValue 
     uint8_t *point = _tls_copy_runtime_bytes(point_rv, &point_len);
     uint8_t out[32];
     if (!scalar || !point || scalar_len != 32U || point_len != 32U) {
-        if (scalar) free(scalar);
-        if (point) free(point);
+        _tls_free(scalar);
+        _tls_free(point);
         return _tls_runtime_array_from_bytes((const uint8_t *)"", 0);
     }
     extern int64_t rt_tls13_ring_x25519_shared_secret_into_raw(const uint8_t scalar[32],
@@ -10882,9 +10999,11 @@ RuntimeValue rt_tls13_x25519_shared_secret(RuntimeValue scalar_rv, RuntimeValue 
     if (rt_tls13_ring_x25519_shared_secret_into_raw(scalar, point, out) != 0) {
         _tls_x25519_scalarmult(out, scalar, point);
     }
-    free(scalar);
-    free(point);
-    return _tls_runtime_array_from_bytes(out, 32U);
+    _tls_free(scalar);
+    _tls_free(point);
+    RuntimeValue shared = _tls_runtime_array_from_bytes(out, 32U);
+    _tls_wipe(out, sizeof(out));
+    return shared;
 }
 
 RuntimeValue rt_tls13_x25519_public_key(RuntimeValue scalar_rv)
@@ -10894,33 +11013,15 @@ RuntimeValue rt_tls13_x25519_public_key(RuntimeValue scalar_rv)
     uint8_t basepoint[32] = {9};
     uint8_t out[32];
     if (!scalar || scalar_len != 32U) {
-        if (scalar) free(scalar);
+        _tls_free(scalar);
         return _tls_runtime_array_from_bytes((const uint8_t *)"", 0);
     }
     _tls_x25519_scalarmult(out, scalar, basepoint);
-    free(scalar);
+    _tls_free(scalar);
     return _tls_runtime_array_from_bytes(out, 32U);
 }
 
-RuntimeValue rt_tls13_ed25519_public_key(RuntimeValue seed_rv)
-{
-    uint32_t seed_len = 0;
-    uint8_t *seed = _tls_copy_runtime_bytes(seed_rv, &seed_len);
-    uint8_t pk[32];
-    uint8_t sk[64];
-    if (!seed || seed_len != 32U) {
-        if (seed) free(seed);
-        return _tls_runtime_array_from_bytes((const uint8_t *)"", 0);
-    }
-    extern int64_t rt_tls13_ring_ed25519_keypair_raw(const uint8_t seed[32], uint8_t pk[32], uint8_t sk[64]);
-    if (rt_tls13_ring_ed25519_keypair_raw(seed, pk, sk) != 0) {
-        free(seed);
-        return _tls_runtime_array_from_bytes((const uint8_t *)"", 0);
-    }
-    free(seed);
-    return _tls_runtime_array_from_bytes(pk, 32U);
-}
-
+/* Preserved for simple runtime symbol tables and specs; wipes secret material. */
 RuntimeValue rt_tls13_ed25519_sign(RuntimeValue seed_rv, RuntimeValue pub_rv, RuntimeValue msg_rv)
 {
     uint32_t seed_len = 0, pub_len = 0, msg_len = 0;
@@ -10930,9 +11031,9 @@ RuntimeValue rt_tls13_ed25519_sign(RuntimeValue seed_rv, RuntimeValue pub_rv, Ru
     uint8_t sk[64];
     uint8_t sig[64];
     if (!seed || seed_len != 32U || !pub || pub_len != 32U) {
-        if (seed) free(seed);
-        if (pub) free(pub);
-        if (msg) free(msg);
+        _tls_free(seed);
+        _tls_free(pub);
+        _tls_free(msg);
         return _tls_runtime_array_from_bytes((const uint8_t *)"", 0);
     }
     for (uint32_t i = 0; i < 32U; i++) {
@@ -10942,48 +11043,14 @@ RuntimeValue rt_tls13_ed25519_sign(RuntimeValue seed_rv, RuntimeValue pub_rv, Ru
     extern int64_t rt_tls13_ring_ed25519_sign_raw(const uint8_t *msg, uint32_t msg_len,
                                                   const uint8_t sk[64], uint8_t sig[64]);
     int64_t rc = rt_tls13_ring_ed25519_sign_raw(msg ? msg : (const uint8_t *)"", msg_len, sk, sig);
-    free(seed);
-    free(pub);
-    if (msg) free(msg);
+    _tls_wipe(sk, sizeof(sk));
+    _tls_free(seed);
+    _tls_free(pub);
+    _tls_free(msg);
     if (rc != 0) {
         return _tls_runtime_array_from_bytes((const uint8_t *)"", 0);
     }
     return _tls_runtime_array_from_bytes(sig, 64U);
-}
-
-int64_t rt_tls13_x25519_shared_secret_into(RuntimeValue scalar_rv, RuntimeValue point_rv, RuntimeValue out_rv)
-{
-    uint32_t scalar_len = 0, point_len = 0;
-    uint8_t *scalar = _tls_copy_runtime_bytes(scalar_rv, &scalar_len);
-    uint8_t *point = _tls_copy_runtime_bytes(point_rv, &point_len);
-    if (!scalar || !point || scalar_len != 32U || point_len != 32U) {
-        if (scalar) free(scalar);
-        if (point) free(point);
-        return 0;
-    }
-    if (!HAS_HEADER(out_rv)) {
-        free(scalar);
-        free(point);
-        return 0;
-    }
-    RuntimeArray *out_arr = (RuntimeArray *)DECODE_PTR(out_rv);
-    if (!out_arr || out_arr->hdr.object_type != HEAP_ARRAY || out_arr->len != 32U) {
-        free(scalar);
-        free(point);
-        return 0;
-    }
-
-    uint8_t out[32];
-    extern int64_t rt_tls13_ring_x25519_shared_secret_into_raw(const uint8_t scalar[32],
-                                                               const uint8_t point[32],
-                                                               uint8_t out[32]);
-    if (rt_tls13_ring_x25519_shared_secret_into_raw(scalar, point, out) != 0) {
-        _tls_x25519_scalarmult(out, scalar, point);
-    }
-    for (uint32_t i = 0; i < 32U; i++) _rt_bytes_set(out_arr, i, out[i]);
-    free(scalar);
-    free(point);
-    return 1;
 }
 
 static inline uint32_t _tls_sha256_rotr(uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
@@ -11022,6 +11089,7 @@ static void _tls_sha256_process_block(const uint8_t *block, uint32_t h[8])
     }
     h[0] += a; h[1] += b; h[2] += c; h[3] += d;
     h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+    _tls_wipe(w, sizeof(w));
 }
 
 static void _tls_sha256_init(TlsSha256Ctx *ctx)
@@ -11109,6 +11177,7 @@ static void _tls_sha256_stream(const uint8_t *msg, uint64_t msg_len, uint8_t out
         out[i * 4 + 2] = (uint8_t)(h[i] >> 8);
         out[i * 4 + 3] = (uint8_t)h[i];
     }
+    _tls_wipe(tail, sizeof(tail));
 }
 
 static void _tls_sha256_digest(const uint8_t *msg, uint32_t msg_len, uint8_t out[32])
@@ -11137,13 +11206,15 @@ static void _tls_sha256_digest(const uint8_t *msg, uint32_t msg_len, uint8_t out
     for (uint32_t off = 0; off < padded_len; off += 64U) {
         _tls_sha256_process_block(padded + off, h);
     }
-    if (padded != padded_stack) free(padded);
+    if (padded != padded_stack) _tls_free(padded);
+    else _tls_wipe(padded_stack, padded_len);
     for (int i = 0; i < 8; i++) {
         out[i * 4] = (uint8_t)(h[i] >> 24);
         out[i * 4 + 1] = (uint8_t)(h[i] >> 16);
         out[i * 4 + 2] = (uint8_t)(h[i] >> 8);
         out[i * 4 + 3] = (uint8_t)h[i];
     }
+    _tls_wipe(h, sizeof(h));
 }
 
 static void _tls_hmac_sha256(const uint8_t *key, uint32_t key_len, const uint8_t *data, uint32_t data_len, uint8_t out[32])
@@ -11167,16 +11238,24 @@ static void _tls_hmac_sha256(const uint8_t *key, uint32_t key_len, const uint8_t
     }
     if (!inner_input && inner_len != 0U) {
         memset(out, 0, 32U);
+        _tls_wipe(k0, sizeof(k0));
+        _tls_wipe(ipad, sizeof(ipad));
+        _tls_wipe(opad, sizeof(opad));
         return;
     }
     memcpy(inner_input, ipad, 64U);
     if (data_len > 0U) memcpy(inner_input + 64U, data, data_len);
     _tls_sha256_digest(inner_input, inner_len, inner_hash);
-    free(inner_input);
+    _tls_free(inner_input);
 
     memcpy(outer_input, opad, 64U);
     memcpy(outer_input + 64U, inner_hash, 32U);
     _tls_sha256_digest(outer_input, 96U, out);
+    _tls_wipe(k0, sizeof(k0));
+    _tls_wipe(ipad, sizeof(ipad));
+    _tls_wipe(opad, sizeof(opad));
+    _tls_wipe(inner_hash, sizeof(inner_hash));
+    _tls_wipe(outer_input, sizeof(outer_input));
 }
 
 static uint8_t *_tls_copy_runtime_bytes(RuntimeValue rv, uint32_t *out_len)
@@ -11233,7 +11312,7 @@ int64_t rt_tls13_record_payload_len(RuntimeValue record_rv)
     if (buf && len >= 5U) {
         payload_len = (int64_t)(((uint32_t)buf[3] << 8) | (uint32_t)buf[4]);
     }
-    if (buf) free(buf);
+    _tls_free(buf);
     return payload_len;
 }
 
@@ -11245,7 +11324,7 @@ int64_t rt_tls13_record_content_type(RuntimeValue record_rv)
     if (buf && len >= 1U) {
         content_type = (int64_t)buf[0];
     }
-    if (buf) free(buf);
+    _tls_free(buf);
     return content_type;
 }
 
@@ -11260,11 +11339,11 @@ RuntimeValue rt_tls13_record_serverhello_x25519_pub(RuntimeValue record_rv)
             buf[scan + 4U] == 0x00 && buf[scan + 5U] == 0x1d &&
             buf[scan + 6U] == 0x00 && buf[scan + 7U] == 0x20) {
             RuntimeValue rv = _tls_runtime_array_from_bytes(buf + scan + 8U, 32U);
-            free(buf);
+            _tls_free(buf);
             return rv;
         }
     }
-    free(buf);
+    _tls_free(buf);
     return _tls_runtime_array_from_bytes((const uint8_t *)"", 0);
 }
 
@@ -11274,31 +11353,31 @@ RuntimeValue rt_tls13_transcript_hash_record_payloads(RuntimeValue a_record_rv, 
     uint8_t *a = _tls_copy_runtime_bytes(a_record_rv, &a_len);
     uint8_t *b = _tls_copy_runtime_bytes(b_record_rv, &b_len);
     if (!a || !b || a_len < 5U || b_len < 5U) {
-        if (a) free(a);
-        if (b) free(b);
+        _tls_free(a);
+        _tls_free(b);
         return _tls_runtime_array_from_bytes((const uint8_t *)"", 0);
     }
     uint32_t a_payload = ((uint32_t)a[3] << 8) | (uint32_t)a[4];
     uint32_t b_payload = ((uint32_t)b[3] << 8) | (uint32_t)b[4];
     if (a_len < 5U + a_payload || b_len < 5U + b_payload) {
-        free(a);
-        free(b);
+        _tls_free(a);
+        _tls_free(b);
         return _tls_runtime_array_from_bytes((const uint8_t *)"", 0);
     }
     uint32_t total = a_payload + b_payload;
     uint8_t *merged = (uint8_t *)malloc(total > 0 ? total : 1U);
     uint8_t out[32];
     if (!merged && total != 0) {
-        free(a);
-        free(b);
+        _tls_free(a);
+        _tls_free(b);
         return _tls_runtime_array_from_bytes((const uint8_t *)"", 0);
     }
     memcpy(merged, a + 5U, a_payload);
     memcpy(merged + a_payload, b + 5U, b_payload);
     _tls_sha256_digest(merged, total, out);
-    free(merged);
-    free(a);
-    free(b);
+    _tls_free(merged);
+    _tls_free(a);
+    _tls_free(b);
     return _tls_runtime_array_from_bytes(out, 32U);
 }
 
@@ -11353,7 +11432,7 @@ RuntimeValue rt_tls13_sha256(RuntimeValue data_rv)
     uint8_t out[32];
     if (!data && data_len != 0) return NIL_VALUE;
     _tls_sha256_digest(data, data_len, out);
-    if (data) free(data);
+    _tls_free(data);
     return _tls_runtime_array_from_bytes(out, 32);
 }
 
@@ -11365,17 +11444,17 @@ RuntimeValue rt_tls13_transcript_hash_2(RuntimeValue a_rv, RuntimeValue b_rv)
     uint8_t out[32];
     uint8_t *merged = (uint8_t *)malloc((size_t)a_len + (size_t)b_len);
     if ((!a && a_len != 0) || (!b && b_len != 0) || (!merged && (a_len + b_len) != 0)) {
-        if (a) free(a);
-        if (b) free(b);
-        if (merged) free(merged);
+        _tls_free(a);
+        _tls_free(b);
+        _tls_free(merged);
         return NIL_VALUE;
     }
     if (a_len > 0) memcpy(merged, a, a_len);
     if (b_len > 0) memcpy(merged + a_len, b, b_len);
     _tls_sha256_digest(merged, a_len + b_len, out);
-    if (a) free(a);
-    if (b) free(b);
-    if (merged) free(merged);
+    _tls_free(a);
+    _tls_free(b);
+    _tls_free(merged);
     return _tls_runtime_array_from_bytes(out, 32);
 }
 
@@ -11395,9 +11474,9 @@ RuntimeValue rt_tls13_transcript_hash_6(RuntimeValue a_rv, RuntimeValue b_rv, Ru
     if ((!a && a_len != 0) || (!b && b_len != 0) || (!c && c_len != 0) ||
         (!d && d_len != 0) || (!e && e_len != 0) || (!f && f_len != 0) ||
         (!merged && total != 0)) {
-        if (a) free(a); if (b) free(b); if (c) free(c);
-        if (d) free(d); if (e) free(e); if (f) free(f);
-        if (merged) free(merged);
+        _tls_free(a); _tls_free(b); _tls_free(c);
+        _tls_free(d); _tls_free(e); _tls_free(f);
+        _tls_free(merged);
         return NIL_VALUE;
     }
     uint32_t off = 0;
@@ -11408,9 +11487,9 @@ RuntimeValue rt_tls13_transcript_hash_6(RuntimeValue a_rv, RuntimeValue b_rv, Ru
     if (e_len) { memcpy(merged + off, e, e_len); off += e_len; }
     if (f_len) { memcpy(merged + off, f, f_len); off += f_len; }
     _tls_sha256_digest(merged, total, out);
-    if (a) free(a); if (b) free(b); if (c) free(c);
-    if (d) free(d); if (e) free(e); if (f) free(f);
-    free(merged);
+    _tls_free(a); _tls_free(b); _tls_free(c);
+    _tls_free(d); _tls_free(e); _tls_free(f);
+    _tls_free(merged);
     return _tls_runtime_array_from_bytes(out, 32);
 }
 
@@ -11447,14 +11526,14 @@ RuntimeValue rt_tls13_transcript_hash_finished_fd(RuntimeValue ch_record_rv, Run
     if (cv_len) { memcpy(merged + off, cv, cv_len); off += cv_len; }
     _tls_sha256_digest(merged, total, out);
     rv = _tls_runtime_array_from_bytes(out, 32U);
-    free(merged);
+    _tls_free(merged);
 done:
-    if (ch) free(ch);
-    if (sh) free(sh);
-    if (cr) free(cr);
-    if (ee) free(ee);
-    if (cert) free(cert);
-    if (cv) free(cv);
+    _tls_free(ch);
+    _tls_free(sh);
+    _tls_free(cr);
+    _tls_free(ee);
+    _tls_free(cert);
+    _tls_free(cv);
     return rv;
 }
 
@@ -11476,9 +11555,9 @@ RuntimeValue rt_tls13_transcript_hash_7(RuntimeValue a_rv, RuntimeValue b_rv, Ru
     if ((!a && a_len != 0) || (!b && b_len != 0) || (!c && c_len != 0) ||
         (!d && d_len != 0) || (!e && e_len != 0) || (!f && f_len != 0) ||
         (!g && g_len != 0) || (!merged && total != 0)) {
-        if (a) free(a); if (b) free(b); if (c) free(c); if (d) free(d);
-        if (e) free(e); if (f) free(f); if (g) free(g);
-        if (merged) free(merged);
+        _tls_free(a); _tls_free(b); _tls_free(c); _tls_free(d);
+        _tls_free(e); _tls_free(f); _tls_free(g);
+        _tls_free(merged);
         return NIL_VALUE;
     }
     uint32_t off = 0;
@@ -11490,9 +11569,9 @@ RuntimeValue rt_tls13_transcript_hash_7(RuntimeValue a_rv, RuntimeValue b_rv, Ru
     if (f_len) { memcpy(merged + off, f, f_len); off += f_len; }
     if (g_len) { memcpy(merged + off, g, g_len); off += g_len; }
     _tls_sha256_digest(merged, total, out);
-    if (a) free(a); if (b) free(b); if (c) free(c); if (d) free(d);
-    if (e) free(e); if (f) free(f); if (g) free(g);
-    free(merged);
+    _tls_free(a); _tls_free(b); _tls_free(c); _tls_free(d);
+    _tls_free(e); _tls_free(f); _tls_free(g);
+    _tls_free(merged);
     return _tls_runtime_array_from_bytes(out, 32);
 }
 
@@ -11512,12 +11591,12 @@ RuntimeValue rt_tls13_find_handshake_message(RuntimeValue buf_rv, int64_t msg_ty
         if (off + total > buf_len) break;
         if (buf[off] == target) {
             rv = _tls_runtime_array_from_bytes(buf + off, total);
-            free(buf);
+            _tls_free(buf);
             return rv;
         }
         off += total;
     }
-    free(buf);
+    _tls_free(buf);
     return rv;
 }
 
@@ -11531,12 +11610,12 @@ int64_t rt_tls13_inner_plaintext_type(RuntimeValue inner_rv)
         uint32_t idx = cursor - 1U;
         if (inner[idx] != 0) {
             int64_t ct = (int64_t)inner[idx];
-            free(inner);
+            _tls_free(inner);
             return ct;
         }
         cursor = idx;
     }
-    free(inner);
+    _tls_free(inner);
     return -1;
 }
 
@@ -11550,12 +11629,12 @@ RuntimeValue rt_tls13_inner_plaintext_content(RuntimeValue inner_rv)
         uint32_t idx = cursor - 1U;
         if (inner[idx] != 0) {
             RuntimeValue rv = _tls_runtime_array_from_bytes(inner, idx);
-            free(inner);
+            _tls_free(inner);
             return rv;
         }
         cursor = idx;
     }
-    free(inner);
+    _tls_free(inner);
     return _tls_runtime_array_from_bytes((const uint8_t *)"", 0);
 }
 
@@ -11582,52 +11661,59 @@ static int _tls_aes128_gcm_decrypt_raw(const uint8_t key[16], const uint8_t nonc
                                        const uint8_t tag[16],
                                        uint8_t *out_plaintext);
 
-static void _tls_hkdf_expand_label_raw(const uint8_t *secret, uint32_t secret_len,
-                                       const uint8_t *label, uint32_t label_len,
-                                       const uint8_t *context, uint32_t context_len,
-                                       uint32_t out_len, uint8_t *out)
+/* HKDF-Expand-Label of RFC 8446, 7.1. False when a length does not fit its byte. */
+static int _tls_hkdf_expand_label_raw(const uint8_t *secret, uint32_t secret_len,
+                                      const uint8_t *label, uint32_t label_len,
+                                      const uint8_t *context, uint32_t context_len,
+                                      uint32_t out_len, uint8_t *out)
 {
-    const uint8_t prefix[] = { 't', 'l', 's', '1', '3', ' ' };
-    uint8_t encoded[160];
-    uint8_t full_label[64];
-    uint8_t t_prev[32];
-    uint32_t full_label_len = (uint32_t)sizeof(prefix) + label_len;
+    uint8_t input[32 + 4 + 255 + 255 + 1]; /* previous block, HkdfLabel, counter */
+    uint8_t *info = input + 32;
+    uint8_t t[32];
     uint32_t pos = 0;
-    uint32_t okm_len = 0;
-    uint32_t t_prev_len = 0;
-    uint8_t counter = 1;
-
-    memcpy(full_label, prefix, sizeof(prefix));
-    if (label_len > 0) memcpy(full_label + sizeof(prefix), label, label_len);
-
-    encoded[pos++] = (uint8_t)((out_len >> 8) & 0xffU);
-    encoded[pos++] = (uint8_t)(out_len & 0xffU);
-    encoded[pos++] = (uint8_t)full_label_len;
-    memcpy(encoded + pos, full_label, full_label_len);
-    pos += full_label_len;
-    encoded[pos++] = (uint8_t)context_len;
-    if (context_len > 0) {
-        memcpy(encoded + pos, context, context_len);
-        pos += context_len;
+    if (label_len > 249U || context_len > 255U || out_len > 255U) return 0;
+    info[pos++] = 0;
+    info[pos++] = (uint8_t)out_len;
+    info[pos++] = (uint8_t)(6U + label_len);
+    memcpy(info + pos, "tls13 ", 6);
+    pos += 6U;
+    if (label_len) memcpy(info + pos, label, label_len);
+    pos += label_len;
+    info[pos++] = (uint8_t)context_len;
+    if (context_len) memcpy(info + pos, context, context_len);
+    pos += context_len;
+    uint32_t done = 0;
+    for (uint8_t counter = 1; done < out_len; counter++) {
+        uint32_t skip = counter == 1 ? 32U : 0U; /* the first round has no previous block */
+        info[pos] = counter;
+        _tls_hmac_sha256(secret, secret_len, input + skip, 32U - skip + pos + 1U, t);
+        uint32_t take = out_len - done < 32U ? out_len - done : 32U;
+        memcpy(out + done, t, take);
+        done += take;
+        memcpy(input, t, 32);
     }
+    _tls_wipe(input, sizeof(input));
+    _tls_wipe(t, sizeof(t));
+    return 1;
+}
 
-    while (okm_len < out_len) {
-        uint8_t input[224];
-        uint32_t input_len = 0;
-        if (t_prev_len > 0) {
-            memcpy(input + input_len, t_prev, t_prev_len);
-            input_len += t_prev_len;
-        }
-        memcpy(input + input_len, encoded, pos);
-        input_len += pos;
-        input[input_len++] = counter;
-        _tls_hmac_sha256(secret, secret_len, input, input_len, t_prev);
-        t_prev_len = 32U;
-        uint32_t take = (out_len - okm_len) < 32U ? (out_len - okm_len) : 32U;
-        memcpy(out + okm_len, t_prev, take);
-        okm_len += take;
-        counter++;
-    }
+/* The same for the callers whose label is fixed; a context of NULL is empty. */
+static RuntimeValue _tls_expand_fixed_label(RuntimeValue secret_rv, const char *label,
+                                            const RuntimeValue *context_rv, uint32_t out_len)
+{
+    uint32_t secret_len = 0, context_len = 0;
+    uint8_t *secret = _tls_copy_runtime_bytes(secret_rv, &secret_len);
+    uint8_t *context = context_rv ? _tls_copy_runtime_bytes(*context_rv, &context_len) : NULL;
+    uint8_t okm[32];
+    RuntimeValue rv = NIL_VALUE;
+    if (secret && (context || !context_rv) &&
+        _tls_hkdf_expand_label_raw(secret, secret_len, (const uint8_t *)label, (uint32_t)strlen(label),
+                                   context, context_len, out_len, okm))
+        rv = _tls_runtime_array_from_bytes(okm, out_len);
+    _tls_free(secret);
+    _tls_free(context);
+    _tls_wipe(okm, sizeof(okm));
+    return rv;
 }
 
 static RuntimeValue _tls_record_find_with_key(const uint8_t key[16], const uint8_t iv[12],
@@ -11654,8 +11740,10 @@ static RuntimeValue _tls_record_find_with_key(const uint8_t key[16], const uint8
     nonce[11] ^= (uint8_t)(seq_num & 0xffU);
     uint8_t *inner = (uint8_t *)malloc(ct_len ? ct_len : 1U);
     if (!inner) return empty;
-    if (_tls_aes128_gcm_decrypt_raw(key, nonce, ciphertext, ct_len, raw, 5U, tag, inner) != 0) {
-        free(inner);
+    int refused = _tls_aes128_gcm_decrypt_raw(key, nonce, ciphertext, ct_len, raw, 5U, tag, inner);
+    _tls_wipe(nonce, sizeof(nonce));
+    if (refused) {
+        _tls_free(inner);
         return empty;
     }
     uint32_t cursor = ct_len;
@@ -11663,12 +11751,12 @@ static RuntimeValue _tls_record_find_with_key(const uint8_t key[16], const uint8
         uint32_t idx = cursor - 1U;
         if (inner[idx] != 0) {
             RuntimeValue rv = _tls_find_handshake_message_bytes(inner, idx, (uint8_t)(msg_type_i64 & 0xff));
-            free(inner);
+            _tls_free(inner);
             return rv;
         }
         cursor = idx;
     }
-    free(inner);
+    _tls_free(inner);
     return empty;
 }
 
@@ -11720,7 +11808,7 @@ RuntimeValue rt_tls13_record_find_handshake_message_fd(RuntimeValue ch_record_rv
     memcpy(merged, ch + 5U, ch_payload);
     memcpy(merged + ch_payload, sh + 5U, sh_payload);
     _tls_sha256_digest(merged, total, thash);
-    free(merged);
+    _tls_free(merged);
 
     static const uint8_t label_server_hs[] = { 's', ' ', 'h', 's', ' ', 't', 'r', 'a', 'f', 'f', 'i', 'c' };
     static const uint8_t label_key[] = { 'k', 'e', 'y' };
@@ -11731,10 +11819,16 @@ RuntimeValue rt_tls13_record_find_handshake_message_fd(RuntimeValue ch_record_rv
     out = _tls_record_find_with_key(key, iv, raw, raw_len, seq_num_i64, msg_type_i64);
 
 cleanup:
-    if (ch) free(ch);
-    if (sh) free(sh);
-    if (raw) free(raw);
-    if (scalar) free(scalar);
+    _tls_wipe(shared, sizeof(shared));
+    _tls_wipe(handshake_secret, sizeof(handshake_secret));
+    _tls_wipe(server_hs, sizeof(server_hs));
+    _tls_wipe(key, sizeof(key));
+    _tls_wipe(iv, sizeof(iv));
+    _tls_wipe(derived, sizeof(derived));
+    _tls_free(ch);
+    _tls_free(sh);
+    _tls_free(raw);
+    _tls_free(scalar);
     return out;
 }
 
@@ -11744,55 +11838,13 @@ RuntimeValue rt_tls13_record_find_handshake_message(RuntimeValue raw_rv, Runtime
     uint8_t *raw = _tls_copy_runtime_bytes(raw_rv, &raw_len);
     uint8_t *key = _tls_copy_runtime_bytes(key_rv, &key_len);
     uint8_t *iv = _tls_copy_runtime_bytes(iv_rv, &iv_len);
-    RuntimeValue empty = _tls_runtime_array_from_bytes((const uint8_t *)"", 0);
-    if (!raw || !key || !iv || key_len != 16U || iv_len != 12U || raw_len < 5U) {
-        if (raw) free(raw);
-        if (key) free(key);
-        if (iv) free(iv);
-        return empty;
-    }
-    if (raw[0] != 0x17 || raw[1] != 0x03 || raw[2] != 0x03) {
-        free(raw); free(key); free(iv);
-        return empty;
-    }
-    uint32_t payload_len = ((uint32_t)raw[3] << 8) | (uint32_t)raw[4];
-    if (payload_len < 16U || raw_len < 5U + payload_len) {
-        free(raw); free(key); free(iv);
-        return empty;
-    }
-    uint32_t ct_len = payload_len - 16U;
-    const uint8_t *ciphertext = raw + 5U;
-    const uint8_t *tag = raw + 5U + ct_len;
-    const uint8_t *aad = raw;
-    uint8_t nonce[12];
-    memcpy(nonce, iv, 12U);
-    uint64_t carry = (uint64_t)seq_num_i64;
-    for (int i = 11; i >= 4 && carry > 0; i--) {
-        uint64_t sum = (uint64_t)nonce[i] + (carry & 0xffU);
-        nonce[i] = (uint8_t)(sum & 0xffU);
-        carry = (carry >> 8) + (sum >> 8);
-    }
-    uint8_t *inner = (uint8_t *)malloc(ct_len ? ct_len : 1U);
-    if (!inner) {
-        free(raw); free(key); free(iv);
-        return empty;
-    }
-    if (_tls_aes128_gcm_decrypt_raw(key, nonce, ciphertext, ct_len, aad, 5U, tag, inner) != 0) {
-        free(inner); free(raw); free(key); free(iv);
-        return empty;
-    }
-    uint32_t cursor = ct_len;
-    while (cursor > 0) {
-        uint32_t idx = cursor - 1U;
-        if (inner[idx] != 0) {
-            RuntimeValue rv = _tls_find_handshake_message_bytes(inner, idx, (uint8_t)(msg_type_i64 & 0xff));
-            free(inner); free(raw); free(key); free(iv);
-            return rv;
-        }
-        cursor = idx;
-    }
-    free(inner); free(raw); free(key); free(iv);
-    return empty;
+    RuntimeValue out = raw && key && iv && key_len == 16U && iv_len == 12U
+        ? _tls_record_find_with_key(key, iv, raw, raw_len, seq_num_i64, msg_type_i64)
+        : _tls_runtime_array_from_bytes((const uint8_t *)"", 0);
+    _tls_free(raw);
+    _tls_free(key);
+    _tls_free(iv);
+    return out;
 }
 
 RuntimeValue rt_tls13_hkdf_extract(RuntimeValue salt_rv, RuntimeValue ikm_rv)
@@ -11810,7 +11862,8 @@ RuntimeValue rt_tls13_hkdf_extract(RuntimeValue salt_rv, RuntimeValue ikm_rv)
         return NIL_VALUE;
     }
     if (!_tls_materialize_runtime_bytes(salt_rv, salt_stack, sizeof(salt_stack), &salt, &salt_heap, &salt_len)) {
-        if (ikm_heap) free(ikm_heap);
+        _tls_free(ikm_heap);
+        _tls_wipe(ikm_stack, sizeof(ikm_stack));
         return NIL_VALUE;
     }
     if (salt_len == 0) {
@@ -11819,9 +11872,13 @@ RuntimeValue rt_tls13_hkdf_extract(RuntimeValue salt_rv, RuntimeValue ikm_rv)
     } else {
         _tls_hmac_sha256(salt, salt_len, ikm, ikm_len, out);
     }
-    if (salt_heap) free(salt_heap);
-    if (ikm_heap) free(ikm_heap);
-    return _tls_runtime_array_from_bytes(out, 32);
+    RuntimeValue rv = _tls_runtime_array_from_bytes(out, 32);
+    _tls_free(salt_heap);
+    _tls_free(ikm_heap);
+    _tls_wipe(salt_stack, sizeof(salt_stack));
+    _tls_wipe(ikm_stack, sizeof(ikm_stack));
+    _tls_wipe(out, sizeof(out));
+    return rv;
 }
 
 int64_t rt_tls13_hkdf_extract_into(RuntimeValue salt_rv, RuntimeValue ikm_rv, RuntimeValue out_rv)
@@ -11840,7 +11897,8 @@ int64_t rt_tls13_hkdf_extract_into(RuntimeValue salt_rv, RuntimeValue ikm_rv, Ru
         return 0;
     }
     if (!_tls_materialize_runtime_bytes(salt_rv, salt_stack, sizeof(salt_stack), &salt, &salt_heap, &salt_len)) {
-        if (ikm_heap) free(ikm_heap);
+        _tls_free(ikm_heap);
+        _tls_wipe(ikm_stack, sizeof(ikm_stack));
         return 0;
     }
     if (salt_len == 0) {
@@ -11850,8 +11908,11 @@ int64_t rt_tls13_hkdf_extract_into(RuntimeValue salt_rv, RuntimeValue ikm_rv, Ru
         _tls_hmac_sha256(salt, salt_len, ikm, ikm_len, out);
     }
     ok = _tls_write_runtime_bytes(out_rv, out, 32U);
-    if (salt_heap) free(salt_heap);
-    if (ikm_heap) free(ikm_heap);
+    _tls_free(salt_heap);
+    _tls_free(ikm_heap);
+    _tls_wipe(salt_stack, sizeof(salt_stack));
+    _tls_wipe(ikm_stack, sizeof(ikm_stack));
+    _tls_wipe(out, sizeof(out));
     return ok;
 }
 
@@ -11895,9 +11956,9 @@ RuntimeValue rt_tls13_record_decrypt_compact(RuntimeValue key_rv, RuntimeValue i
 
     plaintext = (uint8_t *)malloc(ct_len > 0 ? ct_len : 1U);
     if (!plaintext) goto cleanup;
-    if (_tls_aes128_gcm_decrypt_raw(key, nonce, raw + 5U, ct_len, raw, 5U, raw + 5U + ct_len, plaintext) != 0) {
-        goto cleanup;
-    }
+    int refused = _tls_aes128_gcm_decrypt_raw(key, nonce, raw + 5U, ct_len, raw, 5U, raw + 5U + ct_len, plaintext);
+    _tls_wipe(nonce, sizeof(nonce));
+    if (refused) goto cleanup;
     uint32_t cursor = ct_len;
     while (cursor > 0U && plaintext[cursor - 1U] == 0x00) cursor--;
     if (cursor == 0U) goto cleanup;
@@ -11912,11 +11973,11 @@ RuntimeValue rt_tls13_record_decrypt_compact(RuntimeValue key_rv, RuntimeValue i
     out = _tls_runtime_array_from_bytes(result_buf, 1U + data_len);
 
 cleanup:
-    if (key) free(key);
-    if (iv) free(iv);
-    if (raw) free(raw);
-    if (plaintext) free(plaintext);
-    if (result_buf) free(result_buf);
+    _tls_free(key);
+    _tls_free(iv);
+    _tls_free(raw);
+    _tls_free(plaintext);
+    _tls_free(result_buf);
     return out;
 }
 
@@ -11928,8 +11989,10 @@ int64_t rt_tls13_hkdf_expand_into(RuntimeValue prk_rv, RuntimeValue info_rv, Run
     uint32_t prk_len = 0, info_len = 0;
     uint8_t *prk = _tls_copy_runtime_bytes(prk_rv, &prk_len);
     uint8_t *info = _tls_copy_runtime_bytes(info_rv, &info_len);
-    if (!prk) {
-        if (info) free(info);
+    /* The buffer below holds the previous block, the info and the counter. */
+    if (!prk || info_len > 1023U) {
+        _tls_free(prk);
+        _tls_free(info);
         return 0;
     }
     uint8_t okm[255];
@@ -11946,11 +12009,6 @@ int64_t rt_tls13_hkdf_expand_into(RuntimeValue prk_rv, RuntimeValue info_rv, Run
             input_len += t_prev_len;
         }
         if (info_len > 0) {
-            if (info_len > sizeof(input) - input_len - 1U) {
-                free(prk);
-                if (info) free(info);
-                return 0;
-            }
             memcpy(input + input_len, info, info_len);
             input_len += info_len;
         }
@@ -11961,10 +12019,13 @@ int64_t rt_tls13_hkdf_expand_into(RuntimeValue prk_rv, RuntimeValue info_rv, Run
         memcpy(okm + okm_len, t_prev, take);
         okm_len += take;
         counter++;
+        _tls_wipe(input, sizeof(input));
     }
     int64_t ok = _tls_write_runtime_bytes(out_rv, okm, out_len);
-    free(prk);
-    if (info) free(info);
+    _tls_free(prk);
+    _tls_free(info);
+    _tls_wipe(okm, sizeof(okm));
+    _tls_wipe(t_prev, sizeof(t_prev));
     return ok;
 }
 
@@ -11979,9 +12040,9 @@ RuntimeValue rt_tls13_handshake_secret_from_record(RuntimeValue derived_rv, Runt
     int found = 0;
 
     if (!derived || !scalar || !record || derived_len != 32U || scalar_len != 32U) {
-        if (derived) free(derived);
-        if (scalar) free(scalar);
-        if (record) free(record);
+        _tls_free(derived);
+        _tls_free(scalar);
+        _tls_free(record);
         return _tls_runtime_array_from_bytes((const uint8_t *)"", 0);
     }
 
@@ -11997,17 +12058,20 @@ RuntimeValue rt_tls13_handshake_secret_from_record(RuntimeValue derived_rv, Runt
     }
 
     if (!found) {
-        free(derived);
-        free(scalar);
-        free(record);
+        _tls_free(derived);
+        _tls_free(scalar);
+        _tls_free(record);
         return _tls_runtime_array_from_bytes((const uint8_t *)"", 0);
     }
 
     _tls_hmac_sha256(derived, derived_len, shared, 32U, out);
-    free(derived);
-    free(scalar);
-    free(record);
-    return _tls_runtime_array_from_bytes(out, 32U);
+    _tls_free(derived);
+    _tls_free(scalar);
+    _tls_free(record);
+    RuntimeValue rv = _tls_runtime_array_from_bytes(out, 32U);
+    _tls_wipe(shared, sizeof(shared));
+    _tls_wipe(out, sizeof(out));
+    return rv;
 }
 
 RuntimeValue rt_tls13_hkdf_expand_label(RuntimeValue secret_rv, RuntimeValue label_rv, RuntimeValue context_rv, int64_t length_i64)
@@ -12017,67 +12081,17 @@ RuntimeValue rt_tls13_hkdf_expand_label(RuntimeValue secret_rv, RuntimeValue lab
     uint8_t *secret = _tls_copy_runtime_bytes(secret_rv, &secret_len);
     uint8_t *label = _tls_copy_runtime_bytes(label_rv, &label_len);
     uint8_t *context = _tls_copy_runtime_bytes(context_rv, &context_len);
-    if (!secret || !label || !context) {
-        if (secret) free(secret);
-        if (label) free(label);
-        if (context) free(context);
-        return NIL_VALUE;
-    }
-
-    const uint8_t prefix[] = { 't', 'l', 's', '1', '3', ' ' };
-    uint32_t full_label_len = (uint32_t)sizeof(prefix) + label_len;
-    uint8_t *full_label = (uint8_t *)malloc(full_label_len > 0 ? full_label_len : 1);
-    uint32_t encoded_len = 2U + 1U + full_label_len + 1U + context_len;
-    uint8_t *encoded = (uint8_t *)malloc(encoded_len > 0 ? encoded_len : 1);
-    if (!full_label || !encoded) {
-        if (full_label) free(full_label);
-        if (encoded) free(encoded);
-        free(secret); free(label); free(context);
-        return NIL_VALUE;
-    }
-    memcpy(full_label, prefix, sizeof(prefix));
-    if (label_len > 0) memcpy(full_label + sizeof(prefix), label, label_len);
-
-    uint32_t pos = 0;
-    uint32_t out_len = (uint32_t)length_i64;
-    encoded[pos++] = (uint8_t)((out_len >> 8) & 0xffU);
-    encoded[pos++] = (uint8_t)(out_len & 0xffU);
-    encoded[pos++] = (uint8_t)full_label_len;
-    memcpy(encoded + pos, full_label, full_label_len);
-    pos += full_label_len;
-    encoded[pos++] = (uint8_t)context_len;
-    if (context_len > 0) memcpy(encoded + pos, context, context_len);
-
     uint8_t okm[255];
-    uint8_t t_prev[32];
-    uint32_t okm_len = 0;
-    uint32_t t_prev_len = 0;
-    uint8_t counter = 1;
-    while (okm_len < out_len) {
-        uint8_t input[32 + 512];
-        uint32_t input_len = 0;
-        if (t_prev_len > 0) {
-            memcpy(input + input_len, t_prev, t_prev_len);
-            input_len += t_prev_len;
-        }
-        memcpy(input + input_len, encoded, encoded_len);
-        input_len += encoded_len;
-        input[input_len++] = counter;
-
-        _tls_hmac_sha256(secret, secret_len, input, input_len, t_prev);
-        t_prev_len = 32;
-        uint32_t take = (out_len - okm_len) < 32U ? (out_len - okm_len) : 32U;
-        memcpy(okm + okm_len, t_prev, take);
-        okm_len += take;
-        counter++;
-    }
-
-    free(secret);
-    free(label);
-    free(context);
-    free(full_label);
-    free(encoded);
-    return _tls_runtime_array_from_bytes(okm, out_len);
+    RuntimeValue out = NIL_VALUE;
+    if (secret && label && context &&
+        _tls_hkdf_expand_label_raw(secret, secret_len, label, label_len, context, context_len,
+                                   (uint32_t)length_i64, okm))
+        out = _tls_runtime_array_from_bytes(okm, (uint32_t)length_i64);
+    _tls_free(secret);
+    _tls_free(label);
+    _tls_free(context);
+    _tls_wipe(okm, sizeof(okm));
+    return out;
 }
 
 int64_t rt_tls13_hkdf_expand_label_into(RuntimeValue secret_rv, RuntimeValue label_rv, RuntimeValue context_rv, RuntimeValue out_rv, int64_t length_i64)
@@ -12087,184 +12101,22 @@ int64_t rt_tls13_hkdf_expand_label_into(RuntimeValue secret_rv, RuntimeValue lab
     uint8_t *secret = _tls_copy_runtime_bytes(secret_rv, &secret_len);
     uint8_t *label = _tls_copy_runtime_bytes(label_rv, &label_len);
     uint8_t *context = _tls_copy_runtime_bytes(context_rv, &context_len);
-    if (!secret || !label || !context) {
-        if (secret) free(secret);
-        if (label) free(label);
-        if (context) free(context);
-        return 0;
-    }
-
-    const uint8_t prefix[] = { 't', 'l', 's', '1', '3', ' ' };
-    uint32_t full_label_len = (uint32_t)sizeof(prefix) + label_len;
-    uint8_t *full_label = (uint8_t *)malloc(full_label_len > 0 ? full_label_len : 1);
-    uint32_t encoded_len = 2U + 1U + full_label_len + 1U + context_len;
-    uint8_t *encoded = (uint8_t *)malloc(encoded_len > 0 ? encoded_len : 1);
     uint8_t okm[255];
-    uint8_t t_prev[32];
-    int64_t ok = 0;
-    if (!full_label || !encoded) {
-        if (full_label) free(full_label);
-        if (encoded) free(encoded);
-        free(secret); free(label); free(context);
-        return 0;
-    }
-    memcpy(full_label, prefix, sizeof(prefix));
-    if (label_len > 0) memcpy(full_label + sizeof(prefix), label, label_len);
-
-    uint32_t pos = 0;
-    uint32_t out_len = (uint32_t)length_i64;
-    encoded[pos++] = (uint8_t)((out_len >> 8) & 0xffU);
-    encoded[pos++] = (uint8_t)(out_len & 0xffU);
-    encoded[pos++] = (uint8_t)full_label_len;
-    memcpy(encoded + pos, full_label, full_label_len);
-    pos += full_label_len;
-    encoded[pos++] = (uint8_t)context_len;
-    if (context_len > 0) memcpy(encoded + pos, context, context_len);
-
-    uint32_t okm_len = 0;
-    uint32_t t_prev_len = 0;
-    uint8_t counter = 1;
-    while (okm_len < out_len) {
-        uint8_t input[32 + 512];
-        uint32_t input_len = 0;
-        if (t_prev_len > 0) {
-            memcpy(input + input_len, t_prev, t_prev_len);
-            input_len += t_prev_len;
-        }
-        memcpy(input + input_len, encoded, encoded_len);
-        input_len += encoded_len;
-        input[input_len++] = counter;
-
-        _tls_hmac_sha256(secret, secret_len, input, input_len, t_prev);
-        t_prev_len = 32;
-        uint32_t take = (out_len - okm_len) < 32U ? (out_len - okm_len) : 32U;
-        memcpy(okm + okm_len, t_prev, take);
-        okm_len += take;
-        counter++;
-    }
-
-    ok = _tls_write_runtime_bytes(out_rv, okm, out_len);
-    free(secret);
-    free(label);
-    free(context);
-    free(full_label);
-    free(encoded);
-    return ok;
-}
-
-static RuntimeValue _tls13_hkdf_expand_label_const(RuntimeValue secret_rv, const uint8_t *label, uint32_t label_len, uint32_t out_len)
-{
-    uint32_t secret_len = 0;
-    uint8_t *secret = _tls_copy_runtime_bytes(secret_rv, &secret_len);
-    if (!secret) return NIL_VALUE;
-
-    const uint8_t prefix[] = { 't', 'l', 's', '1', '3', ' ' };
-    uint32_t full_label_len = (uint32_t)sizeof(prefix) + label_len;
-    uint8_t full_label[16];
-    uint8_t encoded[32];
-    uint8_t okm[32];
-    uint8_t t_prev[32];
-    if (full_label_len > sizeof(full_label)) {
-        free(secret);
-        return NIL_VALUE;
-    }
-
-    memcpy(full_label, prefix, sizeof(prefix));
-    memcpy(full_label + sizeof(prefix), label, label_len);
-
-    uint32_t pos = 0;
-    encoded[pos++] = (uint8_t)((out_len >> 8) & 0xffU);
-    encoded[pos++] = (uint8_t)(out_len & 0xffU);
-    encoded[pos++] = (uint8_t)full_label_len;
-    memcpy(encoded + pos, full_label, full_label_len);
-    pos += full_label_len;
-    encoded[pos++] = 0; /* empty context */
-
-    uint32_t okm_len = 0;
-    uint32_t t_prev_len = 0;
-    uint8_t counter = 1;
-    while (okm_len < out_len) {
-        uint8_t input[96];
-        uint32_t input_len = 0;
-        if (t_prev_len > 0) {
-            memcpy(input + input_len, t_prev, t_prev_len);
-            input_len += t_prev_len;
-        }
-        memcpy(input + input_len, encoded, pos);
-        input_len += pos;
-        input[input_len++] = counter;
-
-        _tls_hmac_sha256(secret, secret_len, input, input_len, t_prev);
-        t_prev_len = 32;
-        uint32_t take = (out_len - okm_len) < 32U ? (out_len - okm_len) : 32U;
-        memcpy(okm + okm_len, t_prev, take);
-        okm_len += take;
-        counter++;
-    }
-
-    free(secret);
-    return _tls_runtime_array_from_bytes(okm, out_len);
-}
-
-static RuntimeValue _tls13_hkdf_expand_label_const_padded(RuntimeValue secret_rv, const uint8_t *label, uint32_t label_len, uint32_t info_out_len)
-{
-    uint32_t secret_len = 0;
-    uint8_t *secret = _tls_copy_runtime_bytes(secret_rv, &secret_len);
-    if (!secret) return NIL_VALUE;
-
-    const uint8_t prefix[] = { 't', 'l', 's', '1', '3', ' ' };
-    uint32_t full_label_len = (uint32_t)sizeof(prefix) + label_len;
-    uint8_t full_label[16];
-    uint8_t encoded[32];
-    uint8_t okm[32];
-    uint8_t t_prev[32];
-    if (full_label_len > sizeof(full_label) || info_out_len > 32U) {
-        free(secret);
-        return NIL_VALUE;
-    }
-
-    memset(okm, 0, sizeof(okm));
-    memcpy(full_label, prefix, sizeof(prefix));
-    memcpy(full_label + sizeof(prefix), label, label_len);
-
-    uint32_t pos = 0;
-    encoded[pos++] = (uint8_t)((info_out_len >> 8) & 0xffU);
-    encoded[pos++] = (uint8_t)(info_out_len & 0xffU);
-    encoded[pos++] = (uint8_t)full_label_len;
-    memcpy(encoded + pos, full_label, full_label_len);
-    pos += full_label_len;
-    encoded[pos++] = 0; /* empty context */
-
-    uint32_t okm_len = 0;
-    uint32_t t_prev_len = 0;
-    uint8_t counter = 1;
-    while (okm_len < info_out_len) {
-        uint8_t input[96];
-        uint32_t input_len = 0;
-        if (t_prev_len > 0) {
-            memcpy(input + input_len, t_prev, t_prev_len);
-            input_len += t_prev_len;
-        }
-        memcpy(input + input_len, encoded, pos);
-        input_len += pos;
-        input[input_len++] = counter;
-
-        _tls_hmac_sha256(secret, secret_len, input, input_len, t_prev);
-        t_prev_len = 32;
-        uint32_t take = (info_out_len - okm_len) < 32U ? (info_out_len - okm_len) : 32U;
-        memcpy(okm + okm_len, t_prev, take);
-        okm_len += take;
-        counter++;
-    }
-
-    free(secret);
-    return _tls_runtime_array_from_bytes(okm, info_out_len);
+    int64_t out = 0;
+    if (secret && label && context &&
+        _tls_hkdf_expand_label_raw(secret, secret_len, label, label_len, context, context_len,
+                                   (uint32_t)length_i64, okm))
+        out = _tls_write_runtime_bytes(out_rv, okm, (uint32_t)length_i64);
+    _tls_free(secret);
+    _tls_free(label);
+    _tls_free(context);
+    _tls_wipe(okm, sizeof(okm));
+    return out;
 }
 
 RuntimeValue rt_tls13_hkdf_expand_label_key(RuntimeValue secret_rv)
 {
-    static const uint8_t key_label[] = { 'k', 'e', 'y' };
-    return _tls13_hkdf_expand_label_const_padded(secret_rv, key_label, 3U, 16U);
+    return _tls_expand_fixed_label(secret_rv, "key", NULL, 16U);
 }
 
 static uint8_t _tls_aes128_xtime(uint8_t b)
@@ -12365,6 +12217,8 @@ static void _tls_aes128_encrypt_block_raw(const uint8_t key[16], const uint8_t i
     _tls_aes128_shift_rows(state);
     _tls_aes128_add_round_key(state, round_keys, 10);
     memcpy(out, state, 16);
+    _tls_wipe(round_keys, sizeof(round_keys));
+    _tls_wipe(state, sizeof(state));
 }
 
 static void _tls_gcm_inc32(uint8_t counter[16])
@@ -12406,6 +12260,8 @@ static void _tls_gcm_gf_mul(const uint8_t x[16], const uint8_t y[16], uint8_t ou
     }
 
     memcpy(out, z, 16);
+    _tls_wipe(z, sizeof(z));
+    _tls_wipe(v, sizeof(v));
 }
 
 static void _tls_gcm_ghash(const uint8_t h[16], const uint8_t *aad, uint32_t aad_len,
@@ -12466,6 +12322,10 @@ static int _tls_aes128_gcm_decrypt_raw(const uint8_t key[16], const uint8_t nonc
     for (uint32_t i = 0; i < 16U; i++) {
         tag_diff |= (uint8_t)(expected_tag[i] ^ tag[i]);
     }
+    _tls_wipe(ej0, sizeof(ej0));
+    _tls_wipe(s, sizeof(s));
+    _tls_wipe(expected_tag, sizeof(expected_tag));
+    _tls_wipe(h, sizeof(h));
     if (tag_diff != 0U) return -1;
 
     uint8_t counter[16];
@@ -12480,6 +12340,7 @@ static int _tls_aes128_gcm_decrypt_raw(const uint8_t key[16], const uint8_t nonc
         for (uint32_t i = 0; i < take; i++) plaintext_out[off + i] = (uint8_t)(ciphertext[off + i] ^ stream[i]);
         _tls_gcm_inc32(counter);
         off += take;
+        _tls_wipe(stream, sizeof(stream));
     }
     return 0;
 }
@@ -12512,29 +12373,16 @@ static int _tls_aes128_gcm_encrypt_raw(const uint8_t key[16], const uint8_t nonc
         for (uint32_t i = 0; i < take; i++) ciphertext_out[off + i] = (uint8_t)(plaintext[off + i] ^ stream[i]);
         _tls_gcm_inc32(counter);
         off += take;
+        _tls_wipe(stream, sizeof(stream));
     }
 
     _tls_gcm_ghash(h, aad, aad_len, ciphertext_out, pt_len, s);
     _tls_aes128_encrypt_block_raw(key, j0, ej0);
     for (uint32_t i = 0; i < 16U; i++) tag_out[i] = (uint8_t)(s[i] ^ ej0[i]);
+    _tls_wipe(ej0, sizeof(ej0));
+    _tls_wipe(s, sizeof(s));
+    _tls_wipe(h, sizeof(h));
     return 0;
-}
-
-RuntimeValue rt_tls13_aes128_encrypt_block(RuntimeValue key_rv, RuntimeValue block_rv)
-{
-    uint32_t key_len = 0, block_len = 0;
-    uint8_t *key = _tls_copy_runtime_bytes(key_rv, &key_len);
-    uint8_t *block = _tls_copy_runtime_bytes(block_rv, &block_len);
-    uint8_t out[16];
-    if (!key || !block || key_len != 16U || block_len != 16U) {
-        if (key) free(key);
-        if (block) free(block);
-        return NIL_VALUE;
-    }
-    _tls_aes128_encrypt_block_raw(key, block, out);
-    free(key);
-    free(block);
-    return _tls_runtime_array_from_bytes(out, 16);
 }
 
 int64_t rt_aes128_encrypt_block_into(int64_t key_rv, int64_t block_rv, int64_t out_rv)
@@ -12544,13 +12392,13 @@ int64_t rt_aes128_encrypt_block_into(int64_t key_rv, int64_t block_rv, int64_t o
     uint8_t *block = _tls_copy_runtime_bytes(block_rv, &block_len);
     uint8_t out[16];
     if (!key || !block || key_len != 16U || block_len != 16U) {
-        if (key) free(key);
-        if (block) free(block);
+        _tls_free(key);
+        _tls_free(block);
         return -1;
     }
     _tls_aes128_encrypt_block_raw(key, block, out);
-    free(key);
-    free(block);
+    _tls_free(key);
+    _tls_free(block);
     return _ed_bytes_to_rv(out, 16U, out_rv);
 }
 
@@ -12590,12 +12438,12 @@ RuntimeValue rt_tls13_aes128_gcm_decrypt(RuntimeValue key_rv, RuntimeValue nonce
     out = _tls_runtime_array_from_bytes(framed, out_len);
 
 cleanup:
-    if (key) free(key);
-    if (nonce) free(nonce);
-    if (ciphertext) free(ciphertext);
-    if (aad) free(aad);
-    if (tag) free(tag);
-    if (framed) free(framed);
+    _tls_free(key);
+    _tls_free(nonce);
+    _tls_free(ciphertext);
+    _tls_free(aad);
+    _tls_free(tag);
+    _tls_free(framed);
     return out;
 }
 
@@ -12626,11 +12474,11 @@ RuntimeValue rt_tls13_aes128_gcm_encrypt(RuntimeValue key_rv, RuntimeValue nonce
     out = _tls_runtime_array_from_bytes(ciphertext, out_len);
 
 cleanup:
-    if (key) free(key);
-    if (nonce) free(nonce);
-    if (plaintext) free(plaintext);
-    if (aad) free(aad);
-    if (ciphertext) free(ciphertext);
+    _tls_free(key);
+    _tls_free(nonce);
+    _tls_free(plaintext);
+    _tls_free(aad);
+    _tls_free(ciphertext);
     return out;
 }
 
@@ -12688,21 +12536,22 @@ RuntimeValue rt_tls13_record_encrypt(RuntimeValue key_rv, RuntimeValue iv_rv,
         nonce[11] = iv[11] ^ (uint8_t)(s & 0xffU);
     }
 
-    if (_tls_aes128_gcm_encrypt_raw(key, nonce, inner, inner_len, record, 5U, record + 5U, record + 5U + inner_len) != 0) {
-        goto cleanup;
-    }
+    int refused = _tls_aes128_gcm_encrypt_raw(key, nonce, inner, inner_len, record, 5U, record + 5U, record + 5U + inner_len);
+    _tls_wipe(nonce, sizeof(nonce));
+    if (refused) goto cleanup;
 
     out = _tls_runtime_array_from_bytes(record, 5U + payload_len);
 
 cleanup:
-    if (key) free(key);
-    if (iv) free(iv);
-    if (plaintext) free(plaintext);
-    if (inner) free(inner);
-    if (record) free(record);
+    _tls_free(key);
+    _tls_free(iv);
+    _tls_free(plaintext);
+    _tls_free(inner);
+    _tls_free(record);
     return out;
 }
 
+/* Preserved for src/os/apps/sshd/ssh_session_helpers.spl; wipes secrets/nonce. */
 RuntimeValue rt_ssh_aes128_gcm_encrypt_packet(RuntimeValue key_rv, RuntimeValue iv_rv,
                                               int64_t seq_num_i64, RuntimeValue payload_rv)
 {
@@ -12746,18 +12595,18 @@ RuntimeValue rt_ssh_aes128_gcm_encrypt_packet(RuntimeValue key_rv, RuntimeValue 
         carry = (carry >> 8) + (sum >> 8);
     }
 
-    if (_tls_aes128_gcm_encrypt_raw(key, nonce, body, body_len, wire, 4U, wire + 4U, wire + 4U + body_len) != 0) {
-        goto cleanup;
-    }
+    int refused = _tls_aes128_gcm_encrypt_raw(key, nonce, body, body_len, wire, 4U, wire + 4U, wire + 4U + body_len);
+    _tls_wipe(nonce, sizeof(nonce));
+    if (refused != 0) goto cleanup;
 
     out = _tls_runtime_array_from_bytes(wire, wire_len);
 
 cleanup:
-    if (key) free(key);
-    if (iv) free(iv);
-    if (payload) free(payload);
-    if (body) free(body);
-    if (wire) free(wire);
+    _tls_free(key);
+    _tls_free(iv);
+    _tls_free(payload);
+    _tls_free(body);
+    _tls_free(wire);
     return out;
 }
 
@@ -12789,9 +12638,9 @@ RuntimeValue rt_ssh_aes128_gcm_decrypt_packet(RuntimeValue key_rv, RuntimeValue 
     body = (uint8_t *)malloc(body_len ? body_len : 1U);
     if (!body) goto cleanup;
 
-    if (_tls_aes128_gcm_decrypt_raw(key, nonce, packet + 4U, body_len, packet, 4U, packet + 4U + body_len, body) != 0) {
-        goto cleanup;
-    }
+    int refused = _tls_aes128_gcm_decrypt_raw(key, nonce, packet + 4U, body_len, packet, 4U, packet + 4U + body_len, body);
+    _tls_wipe(nonce, sizeof(nonce));
+    if (refused != 0) goto cleanup;
     if (body_len < 1U) goto cleanup;
 
     uint32_t padding_len = (uint32_t)body[0];
@@ -12803,78 +12652,27 @@ RuntimeValue rt_ssh_aes128_gcm_decrypt_packet(RuntimeValue key_rv, RuntimeValue 
     out = _tls_runtime_array_from_bytes(payload, payload_len);
 
 cleanup:
-    if (key) free(key);
-    if (iv) free(iv);
-    if (packet) free(packet);
-    if (body) free(body);
-    if (payload) free(payload);
+    _tls_free(key);
+    _tls_free(iv);
+    _tls_free(packet);
+    _tls_free(body);
+    _tls_free(payload);
     return out;
 }
 
 RuntimeValue rt_tls13_hkdf_expand_label_derived(RuntimeValue secret_rv, RuntimeValue context_rv)
 {
-    uint32_t context_len = 0;
-    uint8_t *context = _tls_copy_runtime_bytes(context_rv, &context_len);
-    uint32_t secret_len = 0;
-    uint8_t *secret = _tls_copy_runtime_bytes(secret_rv, &secret_len);
-    static const uint8_t label[] = { 'd', 'e', 'r', 'i', 'v', 'e', 'd' };
-    const uint8_t prefix[] = { 't', 'l', 's', '1', '3', ' ' };
-    uint8_t full_label[32];
-    uint8_t encoded[128];
-    uint8_t okm[32];
-    uint8_t t_prev[32];
-    if (!secret || !context) {
-        if (secret) free(secret);
-        if (context) free(context);
-        return NIL_VALUE;
-    }
-    uint32_t pos = 0;
-    encoded[pos++] = 0;
-    encoded[pos++] = 32;
-    encoded[pos++] = (uint8_t)(sizeof(prefix) + sizeof(label));
-    memcpy(full_label, prefix, sizeof(prefix));
-    memcpy(full_label + sizeof(prefix), label, sizeof(label));
-    memcpy(encoded + pos, full_label, sizeof(prefix) + sizeof(label));
-    pos += (uint32_t)(sizeof(prefix) + sizeof(label));
-    encoded[pos++] = (uint8_t)context_len;
-    if (context_len > 0) {
-        memcpy(encoded + pos, context, context_len);
-        pos += context_len;
-    }
-    uint32_t okm_len = 0, t_prev_len = 0;
-    uint8_t counter = 1;
-    while (okm_len < 32U) {
-        uint8_t input[160];
-        uint32_t input_len = 0;
-        if (t_prev_len > 0) {
-            memcpy(input + input_len, t_prev, t_prev_len);
-            input_len += t_prev_len;
-        }
-        memcpy(input + input_len, encoded, pos);
-        input_len += pos;
-        input[input_len++] = counter;
-        _tls_hmac_sha256(secret, secret_len, input, input_len, t_prev);
-        t_prev_len = 32;
-        uint32_t take = (32U - okm_len) < 32U ? (32U - okm_len) : 32U;
-        memcpy(okm + okm_len, t_prev, take);
-        okm_len += take;
-        counter++;
-    }
-    free(secret);
-    free(context);
-    return _tls_runtime_array_from_bytes(okm, 32);
+    return _tls_expand_fixed_label(secret_rv, "derived", &context_rv, 32U);
 }
 
 RuntimeValue rt_tls13_hkdf_expand_label_iv(RuntimeValue secret_rv)
 {
-    static const uint8_t iv_label[] = { 'i', 'v' };
-    return _tls13_hkdf_expand_label_const_padded(secret_rv, iv_label, 2U, 12U);
+    return _tls_expand_fixed_label(secret_rv, "iv", NULL, 12U);
 }
 
 RuntimeValue rt_tls13_hkdf_expand_label_finished(RuntimeValue secret_rv)
 {
-    static const uint8_t finished_label[] = { 'f', 'i', 'n', 'i', 's', 'h', 'e', 'd' };
-    return _tls13_hkdf_expand_label_const_padded(secret_rv, finished_label, 8U, 32U);
+    return _tls_expand_fixed_label(secret_rv, "finished", NULL, 32U);
 }
 
 RuntimeValue rt_tls13_verify_data_hmac(RuntimeValue finished_key_rv, RuntimeValue transcript_hash_rv)
@@ -12886,14 +12684,14 @@ RuntimeValue rt_tls13_verify_data_hmac(RuntimeValue finished_key_rv, RuntimeValu
     uint8_t out[32];
     RuntimeValue rv = NIL_VALUE;
     if (!key || !hash || hash_len != 32U) {
-        if (key) free(key);
-        if (hash) free(hash);
+        _tls_free(key);
+        _tls_free(hash);
         return NIL_VALUE;
     }
     _tls_hmac_sha256(key, key_len, hash, hash_len, out);
     rv = _tls_runtime_array_from_bytes(out, 32U);
-    free(key);
-    free(hash);
+    _tls_free(key);
+    _tls_free(hash);
     return rv;
 }
 
@@ -12904,10 +12702,10 @@ int64_t rt_tls13_bytes_equal(RuntimeValue a_rv, RuntimeValue b_rv)
     uint8_t *b = _tls_copy_runtime_bytes(b_rv, &b_len);
     int64_t out = 0;
     if (a && b && a_len == b_len) {
-        out = (memcmp(a, b, a_len) == 0) ? 1 : 0;
+        out = _secret_equal(a, b, a_len);
     }
-    if (a) free(a);
-    if (b) free(b);
+    _tls_free(a);
+    _tls_free(b);
     return out;
 }
 
@@ -12917,16 +12715,16 @@ RuntimeValue rt_tls13_finished_msg_verify_data(RuntimeValue msg_rv)
     uint8_t *msg = _tls_copy_runtime_bytes(msg_rv, &msg_len);
     RuntimeValue rv = NIL_VALUE;
     if (!msg || msg_len < 4U || msg[0] != 0x14U) {
-        if (msg) free(msg);
+        _tls_free(msg);
         return NIL_VALUE;
     }
     uint32_t body_len = ((uint32_t)msg[1] << 16) | ((uint32_t)msg[2] << 8) | (uint32_t)msg[3];
     if (4U + body_len > msg_len) {
-        free(msg);
+        _tls_free(msg);
         return NIL_VALUE;
     }
     rv = _tls_runtime_array_from_bytes(msg + 4U, body_len);
-    free(msg);
+    _tls_free(msg);
     return rv;
 }
 
@@ -12995,7 +12793,7 @@ RuntimeValue rt_tls13_server_finished_verify_data_fd(RuntimeValue ch_msg_rv, Run
     if (ch_msg_len) memcpy(hs_merged, ch_msg, ch_msg_len);
     if (sh_msg_len) memcpy(hs_merged + ch_msg_len, sh_msg, sh_msg_len);
     _tls_sha256_digest(hs_merged, hs_total, thash);
-    free(hs_merged);
+    _tls_free(hs_merged);
     _tls_hkdf_expand_label_raw(handshake_secret, 32U, label_server_hs, 12U, thash, 32U, 32U, server_hs);
     _tls_hkdf_expand_label_raw(server_hs, 32U, label_finished, 8U, (const uint8_t *)"", 0, 32U, finished_key);
 
@@ -13010,17 +12808,22 @@ RuntimeValue rt_tls13_server_finished_verify_data_fd(RuntimeValue ch_msg_rv, Run
     if (cert_len) { memcpy(merged + off, cert, cert_len); off += cert_len; }
     if (cv_len) { memcpy(merged + off, cv, cv_len); off += cv_len; }
     _tls_sha256_digest(merged, total, thash);
-    free(merged);
+    _tls_free(merged);
     _tls_hmac_sha256(finished_key, 32U, thash, 32U, out);
     rv = _tls_runtime_array_from_bytes(out, 32U);
 done:
-    if (ch) free(ch);
-    if (sh) free(sh);
-    if (scalar) free(scalar);
-    if (cr) free(cr);
-    if (ee) free(ee);
-    if (cert) free(cert);
-    if (cv) free(cv);
+    _tls_wipe(shared, sizeof(shared));
+    _tls_wipe(derived, sizeof(derived));
+    _tls_wipe(handshake_secret, sizeof(handshake_secret));
+    _tls_wipe(server_hs, sizeof(server_hs));
+    _tls_wipe(finished_key, sizeof(finished_key));
+    _tls_free(ch);
+    _tls_free(sh);
+    _tls_free(scalar);
+    _tls_free(cr);
+    _tls_free(ee);
+    _tls_free(cert);
+    _tls_free(cv);
     return rv;
 }
 
@@ -13030,11 +12833,11 @@ int64_t rt_tls13_certificate_verify_algorithm(RuntimeValue body_rv)
     uint8_t *body = _tls_copy_runtime_bytes(body_rv, &body_len);
     int64_t out = -1;
     if (!body || body_len < 4U) {
-        if (body) free(body);
+        _tls_free(body);
         return -1;
     }
     out = (int64_t)(((uint16_t)body[0] << 8) | (uint16_t)body[1]);
-    free(body);
+    _tls_free(body);
     return out;
 }
 
@@ -13044,16 +12847,16 @@ RuntimeValue rt_tls13_certificate_verify_signature(RuntimeValue body_rv)
     uint8_t *body = _tls_copy_runtime_bytes(body_rv, &body_len);
     RuntimeValue rv = NIL_VALUE;
     if (!body || body_len < 4U) {
-        if (body) free(body);
+        _tls_free(body);
         return NIL_VALUE;
     }
     uint32_t sig_len = ((uint32_t)body[2] << 8) | (uint32_t)body[3];
     if (4U + sig_len > body_len) {
-        free(body);
+        _tls_free(body);
         return NIL_VALUE;
     }
     rv = _tls_runtime_array_from_bytes(body + 4U, sig_len);
-    free(body);
+    _tls_free(body);
     return rv;
 }
 
@@ -13063,16 +12866,16 @@ int64_t rt_tls13_certificate_verify_msg_algorithm(RuntimeValue msg_rv)
     uint8_t *msg = _tls_copy_runtime_bytes(msg_rv, &msg_len);
     int64_t out = -1;
     if (!msg || msg_len < 8U || msg[0] != 0x0fU) {
-        if (msg) free(msg);
+        _tls_free(msg);
         return -1;
     }
     uint32_t body_len = ((uint32_t)msg[1] << 16) | ((uint32_t)msg[2] << 8) | (uint32_t)msg[3];
     if (4U + body_len > msg_len || body_len < 4U) {
-        free(msg);
+        _tls_free(msg);
         return -1;
     }
     out = (int64_t)(((uint16_t)msg[4] << 8) | (uint16_t)msg[5]);
-    free(msg);
+    _tls_free(msg);
     return out;
 }
 
@@ -13082,21 +12885,21 @@ RuntimeValue rt_tls13_certificate_verify_msg_signature(RuntimeValue msg_rv)
     uint8_t *msg = _tls_copy_runtime_bytes(msg_rv, &msg_len);
     RuntimeValue rv = NIL_VALUE;
     if (!msg || msg_len < 8U || msg[0] != 0x0fU) {
-        if (msg) free(msg);
+        _tls_free(msg);
         return NIL_VALUE;
     }
     uint32_t body_len = ((uint32_t)msg[1] << 16) | ((uint32_t)msg[2] << 8) | (uint32_t)msg[3];
     if (4U + body_len > msg_len || body_len < 4U) {
-        free(msg);
+        _tls_free(msg);
         return NIL_VALUE;
     }
     uint32_t sig_len = ((uint32_t)msg[6] << 8) | (uint32_t)msg[7];
     if (8U + sig_len > msg_len || sig_len + 4U > body_len) {
-        free(msg);
+        _tls_free(msg);
         return NIL_VALUE;
     }
     rv = _tls_runtime_array_from_bytes(msg + 8U, sig_len);
-    free(msg);
+    _tls_free(msg);
     return rv;
 }
 
@@ -13152,27 +12955,27 @@ RuntimeValue rt_tls13_certificate_body_ed25519_pubkey(RuntimeValue body_rv)
     uint8_t *body = _tls_copy_runtime_bytes(body_rv, &body_len);
     RuntimeValue rv = NIL_VALUE;
     if (!body || body_len < 7U) {
-        if (body) free(body);
+        _tls_free(body);
         return _tls_runtime_empty_bytes();
     }
 
     uint32_t off = 0;
     uint8_t ctx_len = body[off++];
     if (off + ctx_len + 3U > body_len) {
-        free(body);
+        _tls_free(body);
         return _tls_runtime_empty_bytes();
     }
     off += ctx_len;
     uint32_t cert_list_len = ((uint32_t)body[off] << 16) | ((uint32_t)body[off + 1] << 8) | (uint32_t)body[off + 2];
     off += 3U;
     if (off + cert_list_len > body_len || cert_list_len < 3U) {
-        free(body);
+        _tls_free(body);
         return _tls_runtime_empty_bytes();
     }
     uint32_t cert_len = ((uint32_t)body[off] << 16) | ((uint32_t)body[off + 1] << 8) | (uint32_t)body[off + 2];
     off += 3U;
     if (off + cert_len > body_len || cert_len == 0U) {
-        free(body);
+        _tls_free(body);
         return _tls_runtime_empty_bytes();
     }
     uint8_t *cert = body + off;
@@ -13180,12 +12983,12 @@ RuntimeValue rt_tls13_certificate_body_ed25519_pubkey(RuntimeValue body_rv)
 
     tls_der_tlv_t cert_seq = _tls_der_read_tlv(cert, cert_sz, 0);
     if (!cert_seq.ok || cert_seq.tag != 0x30U) {
-        free(body);
+        _tls_free(body);
         return _tls_runtime_empty_bytes();
     }
     tls_der_tlv_t tbs = _tls_der_read_tlv(cert, cert_sz, cert_seq.value_off);
     if (!tbs.ok || tbs.tag != 0x30U) {
-        free(body);
+        _tls_free(body);
         return _tls_runtime_empty_bytes();
     }
     uint32_t p = tbs.value_off;
@@ -13193,7 +12996,7 @@ RuntimeValue rt_tls13_certificate_body_ed25519_pubkey(RuntimeValue body_rv)
     if (p < tbs_end && cert[p] == 0xa0U) {
         tls_der_tlv_t version = _tls_der_read_tlv(cert, cert_sz, p);
         if (!version.ok) {
-            free(body);
+            _tls_free(body);
             return _tls_runtime_empty_bytes();
         }
         p += version.total_len;
@@ -13201,306 +13004,58 @@ RuntimeValue rt_tls13_certificate_body_ed25519_pubkey(RuntimeValue body_rv)
     for (int i = 0; i < 5; i++) {
         tls_der_tlv_t field = _tls_der_read_tlv(cert, cert_sz, p);
         if (!field.ok) {
-            free(body);
+            _tls_free(body);
             return _tls_runtime_empty_bytes();
         }
         p += field.total_len;
     }
     tls_der_tlv_t spki = _tls_der_read_tlv(cert, cert_sz, p);
     if (!spki.ok || spki.tag != 0x30U) {
-        free(body);
+        _tls_free(body);
         return _tls_runtime_empty_bytes();
     }
     tls_der_tlv_t alg = _tls_der_read_tlv(cert, cert_sz, spki.value_off);
     if (!alg.ok || alg.tag != 0x30U) {
-        free(body);
+        _tls_free(body);
         return _tls_runtime_empty_bytes();
     }
     tls_der_tlv_t oid = _tls_der_read_tlv(cert, cert_sz, alg.value_off);
     if (!oid.ok || oid.tag != 0x06U || oid.value_len != 3U ||
         cert[oid.value_off] != 0x2bU || cert[oid.value_off + 1U] != 0x65U || cert[oid.value_off + 2U] != 0x70U) {
-        free(body);
+        _tls_free(body);
         return _tls_runtime_empty_bytes();
     }
     tls_der_tlv_t bitstr = _tls_der_read_tlv(cert, cert_sz, spki.value_off + alg.total_len);
     if (!bitstr.ok || bitstr.tag != 0x03U || bitstr.value_len != 33U || cert[bitstr.value_off] != 0x00U) {
-        free(body);
+        _tls_free(body);
         return _tls_runtime_empty_bytes();
     }
     rv = _tls_runtime_array_from_bytes(cert + bitstr.value_off + 1U, 32U);
-    free(body);
+    _tls_free(body);
     return rv;
 
-    free(body);
+    _tls_free(body);
     return _tls_runtime_empty_bytes();
 }
 
 RuntimeValue rt_tls13_hkdf_expand_label_client_hs(RuntimeValue secret_rv, RuntimeValue context_rv)
 {
-    uint32_t context_len = 0;
-    uint8_t *context = _tls_copy_runtime_bytes(context_rv, &context_len);
-    uint32_t secret_len = 0;
-    uint8_t *secret = _tls_copy_runtime_bytes(secret_rv, &secret_len);
-    static const uint8_t label[] = { 'c', ' ', 'h', 's', ' ', 't', 'r', 'a', 'f', 'f', 'i', 'c' };
-    const uint8_t prefix[] = { 't', 'l', 's', '1', '3', ' ' };
-    uint8_t full_label[32];
-    uint8_t encoded[128];
-    uint8_t okm[32];
-    uint8_t t_prev[32];
-    if (!secret || !context) {
-        if (secret) free(secret);
-        if (context) free(context);
-        return NIL_VALUE;
-    }
-    uint32_t pos = 0;
-    encoded[pos++] = 0;
-    encoded[pos++] = 32;
-    encoded[pos++] = (uint8_t)(sizeof(prefix) + sizeof(label));
-    memcpy(full_label, prefix, sizeof(prefix));
-    memcpy(full_label + sizeof(prefix), label, sizeof(label));
-    memcpy(encoded + pos, full_label, sizeof(prefix) + sizeof(label));
-    pos += (uint32_t)(sizeof(prefix) + sizeof(label));
-    encoded[pos++] = (uint8_t)context_len;
-    if (context_len > 0) {
-        memcpy(encoded + pos, context, context_len);
-        pos += context_len;
-    }
-    uint32_t okm_len = 0, t_prev_len = 0;
-    uint8_t counter = 1;
-    while (okm_len < 32U) {
-        uint8_t input[160];
-        uint32_t input_len = 0;
-        if (t_prev_len > 0) {
-            memcpy(input + input_len, t_prev, t_prev_len);
-            input_len += t_prev_len;
-        }
-        memcpy(input + input_len, encoded, pos);
-        input_len += pos;
-        input[input_len++] = counter;
-        _tls_hmac_sha256(secret, secret_len, input, input_len, t_prev);
-        t_prev_len = 32;
-        uint32_t take = (32U - okm_len) < 32U ? (32U - okm_len) : 32U;
-        memcpy(okm + okm_len, t_prev, take);
-        okm_len += take;
-        counter++;
-    }
-    free(secret);
-    free(context);
-    return _tls_runtime_array_from_bytes(okm, 32);
+    return _tls_expand_fixed_label(secret_rv, "c hs traffic", &context_rv, 32U);
 }
 
 RuntimeValue rt_tls13_hkdf_expand_label_server_hs(RuntimeValue secret_rv, RuntimeValue context_rv)
 {
-    uint32_t context_len = 0;
-    uint8_t *context = _tls_copy_runtime_bytes(context_rv, &context_len);
-    uint32_t secret_len = 0;
-    uint8_t *secret = _tls_copy_runtime_bytes(secret_rv, &secret_len);
-    static const uint8_t label[] = { 's', ' ', 'h', 's', ' ', 't', 'r', 'a', 'f', 'f', 'i', 'c' };
-    const uint8_t prefix[] = { 't', 'l', 's', '1', '3', ' ' };
-    uint8_t full_label[32];
-    uint8_t encoded[128];
-    uint8_t okm[32];
-    uint8_t t_prev[32];
-    if (!secret || !context) {
-        if (secret) free(secret);
-        if (context) free(context);
-        return NIL_VALUE;
-    }
-    uint32_t pos = 0;
-    encoded[pos++] = 0;
-    encoded[pos++] = 32;
-    encoded[pos++] = (uint8_t)(sizeof(prefix) + sizeof(label));
-    memcpy(full_label, prefix, sizeof(prefix));
-    memcpy(full_label + sizeof(prefix), label, sizeof(label));
-    memcpy(encoded + pos, full_label, sizeof(prefix) + sizeof(label));
-    pos += (uint32_t)(sizeof(prefix) + sizeof(label));
-    encoded[pos++] = (uint8_t)context_len;
-    if (context_len > 0) {
-        memcpy(encoded + pos, context, context_len);
-        pos += context_len;
-    }
-    uint32_t okm_len = 0, t_prev_len = 0;
-    uint8_t counter = 1;
-    while (okm_len < 32U) {
-        uint8_t input[160];
-        uint32_t input_len = 0;
-        if (t_prev_len > 0) {
-            memcpy(input + input_len, t_prev, t_prev_len);
-            input_len += t_prev_len;
-        }
-        memcpy(input + input_len, encoded, pos);
-        input_len += pos;
-        input[input_len++] = counter;
-        _tls_hmac_sha256(secret, secret_len, input, input_len, t_prev);
-        t_prev_len = 32;
-        uint32_t take = (32U - okm_len) < 32U ? (32U - okm_len) : 32U;
-        memcpy(okm + okm_len, t_prev, take);
-        okm_len += take;
-        counter++;
-    }
-    free(secret);
-    free(context);
-    return _tls_runtime_array_from_bytes(okm, 32);
-}
-
-RuntimeValue rt_tls13_master_secret_from_hs(RuntimeValue handshake_secret_rv)
-{
-    RuntimeValue empty_rv = _tls_runtime_array_from_bytes((const uint8_t *)"", 0);
-    uint8_t zeros[32] = {0};
-    RuntimeValue zeros_rv = _tls_runtime_array_from_bytes(zeros, 32U);
-    RuntimeValue empty_hash_rv = rt_tls13_sha256(empty_rv);
-    if (empty_hash_rv == NIL_VALUE) return NIL_VALUE;
-    RuntimeValue derived_rv = rt_tls13_hkdf_expand_label_derived(handshake_secret_rv, empty_hash_rv);
-    if (derived_rv == NIL_VALUE) return NIL_VALUE;
-    return rt_tls13_hkdf_extract(derived_rv, zeros_rv);
+    return _tls_expand_fixed_label(secret_rv, "s hs traffic", &context_rv, 32U);
 }
 
 RuntimeValue rt_tls13_hkdf_expand_label_client_app(RuntimeValue secret_rv, RuntimeValue context_rv)
 {
-    uint32_t context_len = 0;
-    uint8_t *context = _tls_copy_runtime_bytes(context_rv, &context_len);
-    uint32_t secret_len = 0;
-    uint8_t *secret = _tls_copy_runtime_bytes(secret_rv, &secret_len);
-    static const uint8_t label[] = { 'c', ' ', 'a', 'p', ' ', 't', 'r', 'a', 'f', 'f', 'i', 'c' };
-    const uint8_t prefix[] = { 't', 'l', 's', '1', '3', ' ' };
-    uint8_t full_label[32];
-    uint8_t encoded[128];
-    uint8_t okm[32];
-    uint8_t t_prev[32];
-    if (!secret || !context) {
-        if (secret) free(secret);
-        if (context) free(context);
-        return NIL_VALUE;
-    }
-    uint32_t pos = 0;
-    encoded[pos++] = 0;
-    encoded[pos++] = 32;
-    encoded[pos++] = (uint8_t)(sizeof(prefix) + sizeof(label));
-    memcpy(full_label, prefix, sizeof(prefix));
-    memcpy(full_label + sizeof(prefix), label, sizeof(label));
-    memcpy(encoded + pos, full_label, sizeof(prefix) + sizeof(label));
-    pos += (uint32_t)(sizeof(prefix) + sizeof(label));
-    encoded[pos++] = (uint8_t)context_len;
-    if (context_len > 0) {
-        memcpy(encoded + pos, context, context_len);
-        pos += context_len;
-    }
-    uint32_t okm_len = 0, t_prev_len = 0;
-    uint8_t counter = 1;
-    while (okm_len < 32U) {
-        uint8_t input[160];
-        uint32_t input_len = 0;
-        if (t_prev_len > 0) {
-            memcpy(input + input_len, t_prev, t_prev_len);
-            input_len += t_prev_len;
-        }
-        memcpy(input + input_len, encoded, pos);
-        input_len += pos;
-        input[input_len++] = counter;
-        _tls_hmac_sha256(secret, secret_len, input, input_len, t_prev);
-        t_prev_len = 32;
-        uint32_t take = (32U - okm_len) < 32U ? (32U - okm_len) : 32U;
-        memcpy(okm + okm_len, t_prev, take);
-        okm_len += take;
-        counter++;
-    }
-    free(secret);
-    free(context);
-    return _tls_runtime_array_from_bytes(okm, 32);
+    return _tls_expand_fixed_label(secret_rv, "c ap traffic", &context_rv, 32U);
 }
 
 RuntimeValue rt_tls13_hkdf_expand_label_server_app(RuntimeValue secret_rv, RuntimeValue context_rv)
 {
-    uint32_t context_len = 0;
-    uint8_t *context = _tls_copy_runtime_bytes(context_rv, &context_len);
-    uint32_t secret_len = 0;
-    uint8_t *secret = _tls_copy_runtime_bytes(secret_rv, &secret_len);
-    static const uint8_t label[] = { 's', ' ', 'a', 'p', ' ', 't', 'r', 'a', 'f', 'f', 'i', 'c' };
-    const uint8_t prefix[] = { 't', 'l', 's', '1', '3', ' ' };
-    uint8_t full_label[32];
-    uint8_t encoded[128];
-    uint8_t okm[32];
-    uint8_t t_prev[32];
-    if (!secret || !context) {
-        if (secret) free(secret);
-        if (context) free(context);
-        return NIL_VALUE;
-    }
-    uint32_t pos = 0;
-    encoded[pos++] = 0;
-    encoded[pos++] = 32;
-    encoded[pos++] = (uint8_t)(sizeof(prefix) + sizeof(label));
-    memcpy(full_label, prefix, sizeof(prefix));
-    memcpy(full_label + sizeof(prefix), label, sizeof(label));
-    memcpy(encoded + pos, full_label, sizeof(prefix) + sizeof(label));
-    pos += (uint32_t)(sizeof(prefix) + sizeof(label));
-    encoded[pos++] = (uint8_t)context_len;
-    if (context_len > 0) {
-        memcpy(encoded + pos, context, context_len);
-        pos += context_len;
-    }
-    uint32_t okm_len = 0, t_prev_len = 0;
-    uint8_t counter = 1;
-    while (okm_len < 32U) {
-        uint8_t input[160];
-        uint32_t input_len = 0;
-        if (t_prev_len > 0) {
-            memcpy(input + input_len, t_prev, t_prev_len);
-            input_len += t_prev_len;
-        }
-        memcpy(input + input_len, encoded, pos);
-        input_len += pos;
-        input[input_len++] = counter;
-        _tls_hmac_sha256(secret, secret_len, input, input_len, t_prev);
-        t_prev_len = 32;
-        uint32_t take = (32U - okm_len) < 32U ? (32U - okm_len) : 32U;
-        memcpy(okm + okm_len, t_prev, take);
-        okm_len += take;
-        counter++;
-    }
-    free(secret);
-    free(context);
-    return _tls_runtime_array_from_bytes(okm, 32);
-}
-
-RuntimeValue rt_tls13_client_app_secret_7(
-    RuntimeValue handshake_secret_rv,
-    RuntimeValue a, RuntimeValue b, RuntimeValue c,
-    RuntimeValue d, RuntimeValue e, RuntimeValue f, RuntimeValue g)
-{
-    RuntimeValue empty_rv = _tls_runtime_array_from_bytes((const uint8_t *)"", 0);
-    uint8_t zeros[32] = {0};
-    RuntimeValue zeros_rv = _tls_runtime_array_from_bytes(zeros, 32U);
-    RuntimeValue empty_hash_rv = rt_tls13_sha256(empty_rv);
-    if (empty_hash_rv == NIL_VALUE) return NIL_VALUE;
-    RuntimeValue derived_rv = rt_tls13_hkdf_expand_label_derived(handshake_secret_rv, empty_hash_rv);
-    if (derived_rv == NIL_VALUE) return NIL_VALUE;
-    RuntimeValue master_rv = rt_tls13_hkdf_extract(derived_rv, zeros_rv);
-    if (master_rv == NIL_VALUE) return NIL_VALUE;
-    RuntimeValue thash_rv = rt_tls13_transcript_hash_7(a, b, c, d, e, f, g);
-    if (thash_rv == NIL_VALUE) return NIL_VALUE;
-    RuntimeValue out = rt_tls13_hkdf_expand_label_client_app(master_rv, thash_rv);
-    return out;
-}
-
-RuntimeValue rt_tls13_server_app_secret_7(
-    RuntimeValue handshake_secret_rv,
-    RuntimeValue a, RuntimeValue b, RuntimeValue c,
-    RuntimeValue d, RuntimeValue e, RuntimeValue f, RuntimeValue g)
-{
-    RuntimeValue empty_rv = _tls_runtime_array_from_bytes((const uint8_t *)"", 0);
-    uint8_t zeros[32] = {0};
-    RuntimeValue zeros_rv = _tls_runtime_array_from_bytes(zeros, 32U);
-    RuntimeValue empty_hash_rv = rt_tls13_sha256(empty_rv);
-    if (empty_hash_rv == NIL_VALUE) return NIL_VALUE;
-    RuntimeValue derived_rv = rt_tls13_hkdf_expand_label_derived(handshake_secret_rv, empty_hash_rv);
-    if (derived_rv == NIL_VALUE) return NIL_VALUE;
-    RuntimeValue master_rv = rt_tls13_hkdf_extract(derived_rv, zeros_rv);
-    if (master_rv == NIL_VALUE) return NIL_VALUE;
-    RuntimeValue thash_rv = rt_tls13_transcript_hash_7(a, b, c, d, e, f, g);
-    if (thash_rv == NIL_VALUE) return NIL_VALUE;
-    RuntimeValue out = rt_tls13_hkdf_expand_label_server_app(master_rv, thash_rv);
-    return out;
+    return _tls_expand_fixed_label(secret_rv, "s ap traffic", &context_rv, 32U);
 }
 
 static RuntimeValue _tls_cached_client_app_secret = NIL_VALUE;
@@ -13519,51 +13074,33 @@ int64_t rt_tls13_prepare_app_secrets_7(
     RuntimeValue a, RuntimeValue b, RuntimeValue c,
     RuntimeValue d, RuntimeValue e, RuntimeValue f, RuntimeValue g)
 {
-    _tls_cached_client_app_secret = rt_tls13_client_app_secret_7(
-        handshake_secret_rv, a, b, c, d, e, f, g);
-    _tls_cached_server_app_secret = rt_tls13_server_app_secret_7(
-        handshake_secret_rv, a, b, c, d, e, f, g);
+    static const uint8_t zeros[32] = {0};
+    uint32_t hs_len = 0, thash_len = 0;
+    uint8_t *hs = _tls_copy_runtime_bytes(handshake_secret_rv, &hs_len);
+    uint8_t *thash = _tls_copy_runtime_bytes(rt_tls13_transcript_hash_7(a, b, c, d, e, f, g), &thash_len);
+    uint8_t empty_hash[32], derived[32], master[32], secret[32];
+    /* Secrets that nobody took belong to an earlier connection. */
+    _tls_write_runtime_bytes(_tls_cached_client_app_secret, zeros, 32U);
+    _tls_write_runtime_bytes(_tls_cached_server_app_secret, zeros, 32U);
+    _tls_cached_client_app_secret = NIL_VALUE;
+    _tls_cached_server_app_secret = NIL_VALUE;
+    if (hs && hs_len > 0U && thash && thash_len == 32U) {
+        _tls_sha256_digest((const uint8_t *)"", 0, empty_hash);
+        _tls_hkdf_expand_label_raw(hs, hs_len, (const uint8_t *)"derived", 7U, empty_hash, 32U, 32U, derived);
+        _tls_hmac_sha256(derived, 32U, zeros, 32U, master);
+        _tls_hkdf_expand_label_raw(master, 32U, (const uint8_t *)"c ap traffic", 12U, thash, 32U, 32U, secret);
+        _tls_cached_client_app_secret = _tls_runtime_array_from_bytes(secret, 32U);
+        _tls_hkdf_expand_label_raw(master, 32U, (const uint8_t *)"s ap traffic", 12U, thash, 32U, 32U, secret);
+        _tls_cached_server_app_secret = _tls_runtime_array_from_bytes(secret, 32U);
+        _tls_wipe(derived, sizeof(derived));
+        _tls_wipe(master, sizeof(master));
+        _tls_wipe(secret, sizeof(secret));
+    }
+    _tls_free(hs);
+    _tls_free(thash);
     int64_t client_len = _tls_runtime_array_len_i64(_tls_cached_client_app_secret);
     int64_t server_len = _tls_runtime_array_len_i64(_tls_cached_server_app_secret);
     return (client_len & 0xffff) | ((server_len & 0xffff) << 16);
-}
-
-int64_t rt_tls13_fill_app_secrets_7(
-    RuntimeValue handshake_secret_rv,
-    RuntimeValue a, RuntimeValue b, RuntimeValue c,
-    RuntimeValue d, RuntimeValue e, RuntimeValue f, RuntimeValue g,
-    RuntimeValue client_out_rv,
-    RuntimeValue server_out_rv)
-{
-    RuntimeValue client_rv = rt_tls13_client_app_secret_7(
-        handshake_secret_rv, a, b, c, d, e, f, g);
-    RuntimeValue server_rv = rt_tls13_server_app_secret_7(
-        handshake_secret_rv, a, b, c, d, e, f, g);
-    if (client_rv == NIL_VALUE || server_rv == NIL_VALUE) return -1;
-
-    uint32_t client_len = 0;
-    uint8_t *client = _tls_copy_runtime_bytes(client_rv, &client_len);
-    uint32_t server_len = 0;
-    uint8_t *server = _tls_copy_runtime_bytes(server_rv, &server_len);
-    if ((!client && client_len != 0U) || (!server && server_len != 0U)) {
-        free(client);
-        free(server);
-        return -2;
-    }
-    if (client_len != 32U || server_len != 32U) {
-        free(client);
-        free(server);
-        return -3;
-    }
-    if (_ed_bytes_to_rv(client, 32U, client_out_rv) != 0 ||
-        _ed_bytes_to_rv(server, 32U, server_out_rv) != 0) {
-        free(client);
-        free(server);
-        return -4;
-    }
-    free(client);
-    free(server);
-    return 0;
 }
 
 RuntimeValue rt_tls13_take_cached_client_app_secret(void)
@@ -13578,36 +13115,6 @@ RuntimeValue rt_tls13_take_cached_server_app_secret(void)
     RuntimeValue out = _tls_cached_server_app_secret;
     _tls_cached_server_app_secret = NIL_VALUE;
     return out;
-}
-
-int64_t rt_tls13_client_app_secret_diag_7(
-    RuntimeValue handshake_secret_rv,
-    RuntimeValue a, RuntimeValue b, RuntimeValue c,
-    RuntimeValue d, RuntimeValue e, RuntimeValue f, RuntimeValue g)
-{
-    int64_t mask = 0;
-    RuntimeValue empty_rv = _tls_runtime_array_from_bytes((const uint8_t *)"", 0);
-    uint8_t zeros[32] = {0};
-    RuntimeValue zeros_rv = _tls_runtime_array_from_bytes(zeros, 32U);
-    RuntimeValue empty_hash_rv = rt_tls13_sha256(empty_rv);
-    if (empty_hash_rv != NIL_VALUE) mask |= 1;
-    if (empty_hash_rv == NIL_VALUE) return mask;
-
-    RuntimeValue derived_rv = rt_tls13_hkdf_expand_label_derived(handshake_secret_rv, empty_hash_rv);
-    if (derived_rv != NIL_VALUE) mask |= 2;
-    if (derived_rv == NIL_VALUE) return mask;
-
-    RuntimeValue master_rv = rt_tls13_hkdf_extract(derived_rv, zeros_rv);
-    if (master_rv != NIL_VALUE) mask |= 4;
-    if (master_rv == NIL_VALUE) return mask;
-
-    RuntimeValue thash_rv = rt_tls13_transcript_hash_7(a, b, c, d, e, f, g);
-    if (thash_rv != NIL_VALUE) mask |= 8;
-    if (thash_rv == NIL_VALUE) return mask;
-
-    RuntimeValue out = rt_tls13_hkdf_expand_label_client_app(master_rv, thash_rv);
-    if (out != NIL_VALUE) mask |= 16;
-    return mask;
 }
 
 /* Indices and lengths in this group are raw integers, as compiled code passes
@@ -13985,16 +13492,14 @@ S2(rt_array_every)
 S2(rt_array_some)
 
 /* rt_array_join(arr, sep) — join string array with separator */
+#define TEXT_JOIN_ARRAY(value) runtime_array_from_abi(value)
+#define TEXT_JOIN_PART(array, i) rt_value_to_string(_array_get(array, i))
+#define TEXT_JOIN_DECODE(value) decode_string(value)
+#define TEXT_JOIN_ALLOC(size) rt_object_alloc(size)
+#include "../../common/boot/baremetal_text_join.h"
 RuntimeValue rt_array_join(RuntimeValue arr, RuntimeValue sep)
 {
-    RuntimeArray *a = runtime_array_from_abi(arr);
-    if (!a || a->len == 0) return rt_string_from_cstr("");
-    RuntimeValue result = rt_value_to_string(_array_get(a, 0));
-    for (uint64_t i = 1; i < a->len; i++) {
-        if (HAS_HEADER(sep)) result = rt_string_concat(result, sep);
-        result = rt_string_concat(result, rt_value_to_string(_array_get(a, i)));
-    }
-    return result;
+    return text_join(arr, sep);
 }
 
 /* The result is packed only when both inputs are. */
@@ -14697,7 +14202,6 @@ S2(rt_register_isr)
 S1(rt_send_eoi)
 S0(rt_get_interrupt_flag)
 
-S0(rt_time_now_nanos)
 S0(rt_time_monotonic)
 S1(rt_sleep_ms)
 S1(rt_timer_create)
@@ -15489,58 +14993,6 @@ RuntimeValue rt_install_idt(RuntimeValue entries_addr_rv)
 }
 
 
-static struct { char username[64]; char password[64]; } _auth_db[16];
-static int _auth_db_count = 0;
-
-RuntimeValue rt_auth_add_user(RuntimeValue uname_rv, RuntimeValue pass_rv)
-{
-    RuntimeString *u = decode_string(uname_rv);
-    RuntimeString *p = decode_string(pass_rv);
-    if (!u || !p || _auth_db_count >= 16) return (RuntimeValue)(-1);
-    uint32_t ulen = u->len < 63 ? u->len : 63;
-    uint32_t plen = p->len < 63 ? p->len : 63;
-    memcpy(_auth_db[_auth_db_count].username, u->data, ulen);
-    _auth_db[_auth_db_count].username[ulen] = 0;
-    memcpy(_auth_db[_auth_db_count].password, p->data, plen);
-    _auth_db[_auth_db_count].password[plen] = 0;
-    _auth_db_count++;
-    return 0;
-}
-
-RuntimeValue rt_auth_check(RuntimeValue uname_rv, RuntimeValue pass_rv)
-{
-    RuntimeString *u = decode_string(uname_rv);
-    RuntimeString *p = decode_string(pass_rv);
-    if (!u || !p) return 0;
-    for (int i = 0; i < _auth_db_count; i++) {
-        if (strlen(_auth_db[i].username) == u->len &&
-            memcmp(_auth_db[i].username, u->data, u->len) == 0 &&
-            strlen(_auth_db[i].password) == p->len &&
-            memcmp(_auth_db[i].password, p->data, p->len) == 0)
-            return 1;
-    }
-    return 0;
-}
-
-RuntimeValue rt_auth_reset(void)
-{
-    _auth_db_count = 0;
-    return 0;
-}
-
-RuntimeValue rt_auth_find_user(RuntimeValue uname_rv)
-{
-    RuntimeString *u = decode_string(uname_rv);
-    if (!u) return 0;
-    for (int i = 0; i < _auth_db_count; i++) {
-        if (strlen(_auth_db[i].username) == u->len &&
-            memcmp(_auth_db[i].username, u->data, u->len) == 0)
-            return 1;
-    }
-    return 0;
-}
-
-
 /* rt_parse_auth_verify — C-side parser for SSH_MSG_USERAUTH_REQUEST (C12 test).
  *
  * Parses a raw USERAUTH_REQUEST byte array and checks that the extracted
@@ -15551,30 +15003,9 @@ RuntimeValue rt_auth_find_user(RuntimeValue uname_rv)
  * Parameters: raw packet [u8], expected_user, expected_method, expected_pass
  * Returns: 1 if all match, 0 otherwise.
  */
-RuntimeValue rt_parse_auth_verify(RuntimeValue arr_rv, RuntimeValue exp_user_rv,
-                                  RuntimeValue exp_method_rv, RuntimeValue exp_pass_rv)
+static RuntimeValue _parse_auth_packet(const uint8_t *raw, uint32_t len, const RuntimeString *exp_user,
+                                       const RuntimeString *exp_method, const RuntimeString *exp_pass)
 {
-    RuntimeString *exp_user = decode_string(exp_user_rv);
-    RuntimeString *exp_method = decode_string(exp_method_rv);
-    RuntimeString *exp_pass = decode_string(exp_pass_rv);
-    if (!exp_user || !exp_method || !exp_pass) {
-        serial_puts("[rt_parse_auth_verify] bad expected strings\r\n");
-        return 0;
-    }
-
-    if (!HAS_HEADER(arr_rv)) { serial_puts("[rt_parse_auth_verify] arr not heap\r\n"); return 0; }
-    RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr_rv);
-    if (!a || a->hdr.object_type != HEAP_ARRAY) { serial_puts("[rt_parse_auth_verify] bad array\r\n"); return 0; }
-
-    /* Extract raw bytes from the RuntimeArray (items are BoxInt-tagged) */
-    uint32_t len = a->len;
-    if (len < 2) { serial_puts("[rt_parse_auth_verify] too short\r\n"); return 0; }
-
-    uint8_t *raw = (uint8_t *)__builtin_alloca(len);
-    for (uint32_t i = 0; i < len; i++) {
-        raw[i] = _rt_bytes_get(a, i);
-    }
-
     /* Check message type */
     if (raw[0] != 50) { serial_puts("[rt_parse_auth_verify] not USERAUTH_REQUEST\r\n"); return 0; }
 
@@ -15586,7 +15017,7 @@ RuntimeValue rt_parse_auth_verify(RuntimeValue arr_rv, RuntimeValue exp_user_rv,
         uint32_t slen = ((uint32_t)raw[off] << 24) | ((uint32_t)raw[off+1] << 16) | \
                         ((uint32_t)raw[off+2] << 8) | (uint32_t)raw[off+3]; \
         off += 4; \
-        if (off + slen > len) { serial_puts("[rt_parse_auth_verify] truncated data\r\n"); return 0; } \
+        if (slen > len - off) { serial_puts("[rt_parse_auth_verify] truncated data\r\n"); return 0; } \
         dst_ptr = (const char *)&raw[off]; \
         dst_len = slen; \
         off += slen; \
@@ -15621,7 +15052,7 @@ RuntimeValue rt_parse_auth_verify(RuntimeValue arr_rv, RuntimeValue exp_user_rv,
         const char *pass_ptr; uint32_t pass_len;
         READ_STR(pass_ptr, pass_len);
 
-        if (pass_len != exp_pass->len || memcmp(pass_ptr, exp_pass->data, pass_len) != 0) {
+        if (pass_len != exp_pass->len || !_secret_equal(pass_ptr, exp_pass->data, pass_len)) {
             serial_puts("[rt_parse_auth_verify] password mismatch\r\n");
             return 0;
     }
@@ -15630,6 +15061,29 @@ RuntimeValue rt_parse_auth_verify(RuntimeValue arr_rv, RuntimeValue exp_user_rv,
 
     #undef READ_STR
     return 1;
+}
+
+RuntimeValue rt_parse_auth_verify(RuntimeValue arr_rv, RuntimeValue exp_user_rv,
+                                  RuntimeValue exp_method_rv, RuntimeValue exp_pass_rv)
+{
+    RuntimeString *exp_user = decode_string(exp_user_rv);
+    RuntimeString *exp_method = decode_string(exp_method_rv);
+    RuntimeString *exp_pass = decode_string(exp_pass_rv);
+    if (!exp_user || !exp_method || !exp_pass) {
+        serial_puts("[rt_parse_auth_verify] bad expected strings\r\n");
+        return 0;
+    }
+
+    uint32_t len = 0;
+    uint8_t *raw = _tls_copy_runtime_bytes(arr_rv, &len);
+    if (!raw || len < 2U) {
+        serial_puts("[rt_parse_auth_verify] no packet\r\n");
+        _tls_free(raw);
+        return 0;
+    }
+    RuntimeValue accepted = _parse_auth_packet(raw, len, exp_user, exp_method, exp_pass);
+    _tls_free(raw); /* the password is in it */
+    return accepted;
 }
 
 struct _ssh_channel {
@@ -17224,9 +16678,9 @@ int64_t rt_syscall_dispatch(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2,
         case 15: return spl_handle_brk(a0, a1, a2, a3, a4, a5);
         case 16: return spl_handle_system_reboot(a0, a1, a2, a3, a4, a5);
         case 18: return spl_handle_ipc_destroy_port(a0, a1, a2, a3, a4, a5);
-        /* The window service asks who sent a message. For a program the generic
-         * dispatcher wants a listen right, which no program has. */
-        case 19: return rt_x86_syscall_caller_is_kernel() ? spl_handle_ipc_port_owner(a0, a1, a2, a3, a4, a5) : -1;
+        /* The window service asks who sent a message. A program gets -13 (EACCES),
+         * not -1: that says that the port is gone. */
+        case 19: return rt_x86_syscall_caller_is_kernel() ? spl_handle_ipc_port_owner(a0, a1, a2, a3, a4, a5) : -13;
         case 20: return spl_handle_ipc_send(a0, a1, a2, a3, a4, a5);
         case 21: return spl_handle_ipc_recv(a0, a1, a2, a3, a4, a5);
         case 22: return spl_handle_ipc_create_port(a0, a1, a2, a3, a4, a5);
@@ -18810,6 +18264,11 @@ RuntimeValue rt_memory_barrier(void)
 
 /* Monotonic, counted from the start of the kernel: no real-time clock is read
  * yet, so this is no calendar time. */
+RuntimeValue rt_time_now_nanos(void)
+{
+    return (RuntimeValue)(_bm_uptime_us() * 1000ULL);
+}
+
 RuntimeValue rt_time_now_unix_micros(void)
 {
     return (RuntimeValue)_bm_uptime_us();
@@ -19669,11 +19128,11 @@ static RuntimeValue _ascii_case(RuntimeValue text, char from, int shift)
     if (!HAS_HEADER(text)) return text;
     RuntimeString *s = (RuntimeString *)DECODE_PTR(text);
     if (!s || s->hdr.object_type != HEAP_STRING) return text;
-    RuntimeValue copy = rt_string_new((RuntimeValue)(uintptr_t)s->data, (RuntimeValue)s->len);
+    RuntimeValue copy = rt_string_new(0, (RuntimeValue)s->len); /* its own: a letter is shared */
     if (!HAS_HEADER(copy)) return copy;
     char *data = ((RuntimeString *)DECODE_PTR(copy))->data;
     for (uint64_t i = 0; i < s->len; i++)
-        if (data[i] >= from && data[i] < from + 26) data[i] = (char)(data[i] + shift);
+        data[i] = (char)(s->data[i] >= from && s->data[i] < from + 26 ? s->data[i] + shift : s->data[i]);
     return copy;
 }
 RuntimeValue rt_text_to_lower_ascii(RuntimeValue text) { return _ascii_case(text, 'A', 32); }

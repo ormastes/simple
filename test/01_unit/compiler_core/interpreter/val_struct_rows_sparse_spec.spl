@@ -20,7 +20,7 @@ use std.spec.step
 
 use compiler.core.interpreter.mod.{core_interpret}
 use compiler.core.interpreter.eval.{eval_has_error}
-use compiler.core.interpreter.value.{val_reset, val_free, val_get_int, val_get_kind, val_is_struct}
+use compiler.core.interpreter.value.{val_reset, val_free, val_get_int, val_get_kind, val_is_struct, VAL_IMM_INT_MAX}
 use compiler.core.interpreter.value.{val_make_int, val_make_float, val_make_text, val_make_struct}
 use compiler.core.interpreter.value.{val_get_struct_name, val_get_struct_fields, val_get_struct_values}
 use compiler.core.interpreter.value.{val_struct_get_field, val_struct_set_field, val_struct_upsert_field}
@@ -74,13 +74,15 @@ describe "core interpreter value slots carry no struct rows unless they are stru
     it "freeing and reusing a scalar slot allocates no array":
         step("Verify: 1,000 alloc/free cycles on one recycled slot stay flat")
         val_reset()
-        val warm = val_make_int(4000)
+        # Above VAL_IMM_INT_MAX so val_make_int allocates a pooled slot rather than an immediate int.
+        val pooled_base = VAL_IMM_INT_MAX + 4000
+        val warm = val_make_int(pooled_base)
         val_free(warm)
         val before = live_arrays()
         var j = 0
         var same_slot = 0
         while j < 1000:
-            val v = val_make_int(5000 + j)
+            val v = val_make_int(pooled_base + 1000 + j)
             if v == warm:
                 same_slot = same_slot + 1
             val_free(v)
@@ -168,8 +170,8 @@ describe "sparse struct rows keep struct value semantics exact":
         val old = val_make_struct("Old", ["a", "b", "c"], [val_make_int(701), val_make_int(702), val_make_int(703)])
         val keep = val_make_struct("Keep", ["k"], [val_make_int(801)])
         val_free(old)
-        # The recycled slot comes back as a scalar: no fields visible.
-        val n = val_make_int(900)
+        # The recycled slot comes back as a pooled scalar (above VAL_IMM_INT_MAX): no fields visible.
+        val n = val_make_int(VAL_IMM_INT_MAX + 900)
         expect(n).to_equal(old)
         expect(val_get_struct_fields(n).len()).to_equal(0)
         expect(val_struct_get_field(n, "a")).to_equal(-1)
@@ -185,12 +187,13 @@ describe "sparse struct rows keep struct value semantics exact":
         val_reset()
         val old = val_make_struct("Old", ["a", "b"], [val_make_int(701), val_make_int(702)])
         val_free(old)
-        val n = val_make_int(900)
+        val pooled_n = VAL_IMM_INT_MAX + 900
+        val n = val_make_int(pooled_n)
         val_struct_upsert_field(n, "only", val_make_int(901))
         expect(val_get_struct_fields(n)).to_equal(["only"])
         expect(val_struct_get_field(n, "a")).to_equal(-1)
         expect(val_get_kind(n)).to_equal(2)
-        expect(val_get_int(n)).to_equal(900)
+        expect(val_get_int(n)).to_equal(pooled_n)
 
 describe "core-interpreted struct programs keep their results":
     it "create, field write, value copy, nested struct and struct in array":

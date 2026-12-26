@@ -7,8 +7,17 @@
 #   mkdir P | rmdir P | rm P | mv A B | replace A B | ls P | cat P
 #   put P SIZE BYTE   create a file of SIZE bytes, each of them BYTE
 #   add P SIZE BYTE   append to a file
+#   cut P SIZE        truncate a file, or let it grow
+#   only P BYTE       read a file and tell its size, if each byte is BYTE
 #   stop N            after N more sector writes the disk refuses every write
-# Output: one line per command, then "writes=<n>".
+#   lose N            the same, and of the writes since the last flush only the
+#                     last one has reached the disk
+#   badwrite N        after N more sector writes one write fails
+#   badread N         after N more sector reads one read fails
+#   remount           forget everything and mount again
+#   nomount           as the first line: no mount before the script
+# Output: one line per command, "fault" when a read or write was refused, then
+# "writes=<n>".
 
 use std.fs_driver.block_device.{BlockDevice}
 use std.fs_driver.file_block_device.{FileBlockDevice}
@@ -18,26 +27,54 @@ use std.io_runtime.{get_args, file_read}
 
 var _tool_writes: i64 = 0
 var _tool_writes_left: i64 = -1
+var _tool_bad_write: i64 = -1
+var _tool_bad_read: i64 = -1
+var _tool_fault: bool = false
+var _tool_lose: bool = false
+var _tool_undo_lba: [u64] = []
+var _tool_undo_data: [[u8]] = []
 
 class StoppingDevice:
     inner: FileBlockDevice
 
 impl BlockDevice for StoppingDevice:
     me fn read_sector(lba: u64) -> Result<[u8], text>:
+        _tool_bad_read = _tool_bad_read - 1
+        if _tool_bad_read == -1:
+            _tool_fault = true
+            return Err("disk read failed")
         self.inner.read_sector(lba)
 
     me fn write_sector(lba: u64, data: [u8]) -> Result<bool, text>:
+        _tool_bad_write = _tool_bad_write - 1
+        if _tool_bad_write == -1:
+            _tool_fault = true
+            return Err("disk write failed")
         if _tool_writes_left == 0:
+            _tool_fault = true
+            # Without a flush the disk may write in any order.
+            var i = _tool_undo_lba.len() - 2
+            while i >= 0:
+                if _tool_undo_lba[i] != _tool_undo_lba[_tool_undo_lba.len() - 1]:
+                    self.inner.write_sector(_tool_undo_lba[i], _tool_undo_data[i])?
+                i = i - 1
+            _tool_undo_lba = []
+            _tool_undo_data = []
             return Err("disk stopped")
         if _tool_writes_left > 0:
             _tool_writes_left = _tool_writes_left - 1
         _tool_writes = _tool_writes + 1
+        if _tool_lose:
+            _tool_undo_data.push(self.inner.read_sector(lba)?)
+            _tool_undo_lba.push(lba)
         self.inner.write_sector(lba, data)
 
     fn sector_size() -> u32:
         self.inner.sector_size()
 
     me fn flush() -> Result<bool, text>:
+        _tool_undo_lba = []
+        _tool_undo_data = []
         self.inner.flush()
 
 fn _tool_unit(outcome: Result<(), text>) -> text:
@@ -100,6 +137,34 @@ fn _tool_cat(core: Fat32Core, path: text) -> text:
     val closed = _tool_unit(core.close(handle))
     "{closed} size={size} sum={sum}"
 
+fn _tool_only(core: Fat32Core, path: text, byte: i64) -> text:
+    val opened = core.open(path)
+    if opened.is_err():
+        return "error: " + opened.unwrap_err()
+    val handle = opened.unwrap()
+    val stored = core.get_open_file(handle).unwrap().size
+    val data = core.read_bytes(handle, stored + 1)
+    if data.is_err():
+        return "error: " + data.unwrap_err()
+    val bytes = data.unwrap()
+    var at = 0
+    while at < bytes.len():
+        if bytes[at].to_i64() != byte:
+            return "error: byte {at} is {bytes[at]}"
+        at = at + 1
+    if bytes.len() != stored:
+        return "error: {bytes.len()} bytes of {stored}"
+    "ok only {byte} size={stored}"
+
+fn _tool_cut(core: Fat32Core, path: text, size: i64) -> text:
+    val opened = core.open(path)
+    if opened.is_err():
+        return "error: " + opened.unwrap_err()
+    val outcome = core.truncate(opened.unwrap(), size)
+    if outcome.is_err():
+        return "error: " + outcome.unwrap_err()
+    _tool_unit(core.close(opened.unwrap()))
+
 fn _tool_ls(core: Fat32Core, path: text) -> text:
     val listed = core.readdir(path)
     if listed.is_err():
@@ -128,7 +193,18 @@ fn _tool_run(core: Fat32Core, words: [text]) -> text:
         return _tool_unit(core.rename(path, words[2]))
     if command == "replace" and words.len() == 3:
         return _tool_unit(core.replace(path, words[2]))
-    if command == "stop":
+    if command == "only" and words.len() == 3:
+        return _tool_only(core, path, words[2].to_int() ?? 0)
+    if command == "cut" and words.len() == 3:
+        return _tool_cut(core, path, words[2].to_int() ?? 0)
+    if command == "badwrite":
+        _tool_bad_write = path.to_int() ?? 0
+        return "ok"
+    if command == "badread":
+        _tool_bad_read = path.to_int() ?? 0
+        return "ok"
+    if command == "stop" or command == "lose":
+        _tool_lose = command == "lose"
         _tool_writes_left = path.to_int() ?? 0
         return "ok"
     if words.len() == 4:
@@ -152,9 +228,17 @@ fn main() -> i32:
         print("error: " + opened.unwrap_err())
         return 2
     var core = Fat32Core.new(StoppingDevice(inner: opened.unwrap()))
-    print("mount: " + _tool_unit(core.mount()))
+    if script.starts_with("nomount"):
+        print("mount: later")
+    else:
+        print("mount: " + _tool_unit(core.mount()))
     for line in script.split("\n"):
-        if line != "":
+        if line == "remount":
+            core = Fat32Core.new(StoppingDevice(inner: opened.unwrap()))
+            print("remount: " + _tool_unit(core.mount()))
+        elif line != "" and line != "nomount":
             print(line.replace("\t", " ") + ": " + _tool_run(core, line.split("\t")))
+    if _tool_fault:
+        print("fault")
     print("writes={_tool_writes}")
     0

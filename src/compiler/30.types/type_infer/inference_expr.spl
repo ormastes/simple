@@ -19,6 +19,7 @@ use compiler.types.type_infer.inference_control.*
 use compiler.hir.hir.*
 use compiler.hir.hir_definitions.{HirExpr, HirParam, HirStruct, HirClass, HirEnum, HirVariant, HirVariantKind, HirField, HirConst, HirFunction}
 use compiler.hir.hir_types.{HirModule}
+use compiler.hir.hir_exists_places_v1.*
 use compiler.frontend.core.lexer.*
 use compiler.types.dim_constraints.*
 use compiler.traits.traits.*
@@ -80,6 +81,14 @@ impl HmInferContext:
             check(42, text)                  => Err (type mismatch)
         """
         val span = expr.span
+        if hir_kind_has_arms_v1(expr.kind):
+            match self.resolve(expected).kind:
+                case HirTypeKind.Bool:
+                    # Each arm in a bool place is a bool place: `x.?` asks there
+                    # whether x is present, whatever its payload.
+                    if val read_arms = exists_arms_typed_v1(expr, HirType(kind: HirTypeKind.Bool, span: span)):
+                        return self.check_expr(read_arms, expected)
+                case _: pass
 
         # Special case: Lambda with expected function type
         # Propagate parameter types from expected into lambda
@@ -139,9 +148,7 @@ impl HmInferContext:
                             i = i + 1
 
                         # Check body against expected return type
-                        self.lambda_depth = self.lambda_depth + 1
-                        val body_result = self.check_expr(body, return_type)
-                        self.lambda_depth = self.lambda_depth - 1
+                        val body_result = self.infer_lambda_body_v1(body, Some(return_type))
                         match body_result:
                             case Ok(_):
                                 self.exit_level()
@@ -173,10 +180,11 @@ impl HmInferContext:
                         match then_result:
                             case Ok(then_ty):
                                 if not then_terminates:
-                                    self.note_option_branch_v1(then_, then_ty, expected)
-                                    match self.subsume(then_ty, expected):
-                                        case Err(e): return Err(e)
-                                        case _: pass
+                                    if not self.branch_float_literal_takes_declared(then_, expected):
+                                        self.note_option_branch_v1(then_, then_ty, expected)
+                                        match self.subsume(then_ty, expected):
+                                            case Err(e): return Err(e)
+                                            case _: pass
                                 if else_.?:
                                     # Push narrowing scope with negated facts for else-branch
                                     self.narrowing.push_scope()
@@ -198,7 +206,7 @@ impl HmInferContext:
 
                                     match else_result:
                                         case Ok(else_ty):
-                                            if else_terminates:
+                                            if else_terminates or self.branch_float_literal_takes_declared(else_.unwrap(), expected):
                                                 Ok(())
                                             else:
                                                 self.note_option_branch_v1(else_.unwrap(), else_ty, expected)
@@ -239,8 +247,9 @@ impl HmInferContext:
                         case Ok(found_arm_ty): found_arm_ty
                         case Err(e): return Err(e)
                     if not arm_terminates:
-                        self.note_option_branch_v1(typed_arm.then_, arm_ty, expected)
-                        self.subsume(arm_ty, expected)?
+                        if not self.branch_float_literal_takes_declared(typed_arm.then_, expected):
+                            self.note_option_branch_v1(typed_arm.then_, arm_ty, expected)
+                            self.subsume(arm_ty, expected)?
                         var arm_path: [NarrowingFact] = []
                         for fact in false_facts:
                             arm_path = arm_path.push(fact)
@@ -264,8 +273,9 @@ impl HmInferContext:
                         case Ok(found_else_ty): found_else_ty
                         case Err(e): return Err(e)
                     if not else_terminates:
-                        self.note_option_branch_v1(else_block, else_ty, expected)
-                        self.subsume(else_ty, expected)?
+                        if not self.branch_float_literal_takes_declared(else_block, expected):
+                            self.note_option_branch_v1(else_block, else_ty, expected)
+                            self.subsume(else_ty, expected)?
                         surviving_paths = surviving_paths.push(false_facts)
                 else:
                     surviving_paths = surviving_paths.push(false_facts)
@@ -313,6 +323,8 @@ impl HmInferContext:
                                                             return Err(e)
                                                         case _: pass
                                                 case _: pass
+                                        if not checked_tail and self.branch_float_literal_takes_declared(typed_arm.body, expected):
+                                            checked_tail = true
                                         if not checked_tail:
                                             self.note_option_branch_v1(typed_arm.body, arm_type, expected)
                                             match self.subsume(arm_type, expected):
@@ -443,6 +455,16 @@ impl HmInferContext:
             case _:
                 self._subsume_fallback(expr, expected)
 
+    me float_slot_takes_declared(declared: HirType) -> bool:
+        val slot: HirType = self.resolve(declared)
+        match slot.kind:
+            case HirTypeKind.Float(_): true
+            case Optional(payload):
+                match self.resolve(payload).kind:
+                    case HirTypeKind.Float(_): true
+                    case _: false
+            case _: false
+
     me float_literal_takes_declared(e: HirExpr, declared: HirType) -> bool:
         """A plain float literal (also negated) where a float, or an optional
         float, is declared: the literal is that float (decision 13)."""
@@ -453,16 +475,12 @@ impl HmInferContext:
             case FloatLit(_, None): true
             case FloatLexeme(_, None): true
             case _: false
-        if not plain:
-            return false
-        val slot: HirType = self.resolve(declared)
-        match slot.kind:
-            case HirTypeKind.Float(_): true
-            case Optional(payload):
-                match self.resolve(payload).kind:
-                    case HirTypeKind.Float(_): true
-                    case _: false
-            case _: false
+        plain and self.float_slot_takes_declared(declared)
+
+    me branch_float_literal_takes_declared(block: HirBlock, declared: HirType) -> bool:
+        """A branch whose value is a plain float literal (or nested if/match of
+        them) where a float, or an optional float, is declared."""
+        block.has and self.array_bare_float_literal(block.value) and self.float_slot_takes_declared(declared)
 
     fn array_elem_scalar_name(ty: HirType) -> text:
         """Spelling of a primitive element type, "" for anything else."""
@@ -558,17 +576,50 @@ impl HmInferContext:
             case FloatLexeme(_, None): 2
             case _: 0
 
+    fn array_bare_float_literal(e: HirExpr) -> bool:
+        """A bare float literal (also negated), or a block/if/match whose arms
+        all end in one (HIR converts each arm against the element slot)."""
+        val inner_kind = match e.kind:
+            case Unary(HirUnaryOp.Neg, operand): operand.kind
+            case _: e.kind
+        match inner_kind:
+            case FloatLit(_, None): true
+            case FloatLexeme(_, None): true
+            case Block(block):
+                block.has and self.array_bare_float_literal(block.value)
+            case If(_, then_, else_):
+                if val other = else_:
+                    return then_.has and other.has and self.array_bare_float_literal(then_.value) and self.array_bare_float_literal(other.value)
+                false
+            case IfChain(arms, else_):
+                if val other = else_:
+                    if arms.len() == 0 or not (other.has and self.array_bare_float_literal(other.value)):
+                        return false
+                    for arm in arms:
+                        if not (arm.then_.has and self.array_bare_float_literal(arm.then_.value)):
+                            return false
+                    return true
+                false
+            case MatchCase(_, arms):
+                if arms.len() == 0:
+                    return false
+                for arm in arms:
+                    if not (arm.body.has and self.array_bare_float_literal(arm.body.value)):
+                        return false
+                true
+            case _: false
+
     fn array_bare_literal_class(e: HirExpr) -> i64:
-        """1 a bare integer literal, 2 a bare float literal (also negated), 0
-        anything else. `200 * 2` is not bare: HIR's range check and native
-        code's conversion see bare literals only."""
+        """1 a bare integer literal, 2 a bare float literal (also negated or
+        arms of an if/match), 0 anything else. `200 * 2` is not bare: HIR's
+        range check and native code's conversion see bare literals only."""
+        if self.array_bare_float_literal(e):
+            return 2
         val inner_kind = match e.kind:
             case Unary(HirUnaryOp.Neg, operand): operand.kind
             case _: e.kind
         match inner_kind:
             case IntLit(_, None): 1
-            case FloatLit(_, None): 2
-            case FloatLexeme(_, None): 2
             case _: 0
 
     fn array_literal_class(e: HirExpr) -> i64:
@@ -787,6 +838,46 @@ impl HmInferContext:
                 self.report_optional_key_declaration("{fn_.name}({param.name})", param.type_, param.span)
             self.report_optional_key_declaration("{fn_.name} ->", fn_.return_type, fn_.span)
 
+    me note_some_of_optional_v1(site: text, value: HirExpr, declared: HirType):
+        """`Some(x)` with an `x: U?` in a place of type `U?`: the value is already
+        optional. `[W-SOME-OF-OPTIONAL]` counts the places before that is an
+        error; until then `x` is stored. A written `U??` and the `T?` of a
+        generic that gets a `T` keep both levels, `Some(nil)` is absence."""
+        match value.kind:
+            case Call(callee, args, _):
+                val is_some = match callee.kind:
+                    case NamedVar(_, name): name == "Some"
+                    case _: false
+                if not is_some or args.len() != 1: return
+                val slot = self.optional_key_inner(declared)
+                if slot.is_none(): return
+                val payload: HirType = slot.unwrap()
+                match payload.kind:
+                    case Optional(_) | Any | Infer(_, _) | Error: return
+                    case _: ()
+                val given: HirExpr = args[0].value
+                if self.narrowing.is_present(local_symbol_id_v1(given)): return
+                # A second look at the argument: its other messages are there already.
+                val mark = self.errors.len()
+                val found = self.synthesize_expr(given)
+                self.keep_census_since_v1(mark)
+                match found:
+                    case Ok(given_type):
+                        val held = self.optional_key_inner(given_type)
+                        if held.is_none(): return
+                        val inner: HirType = held.unwrap()
+                        match inner.kind:
+                            case Optional(_) | Infer(_, _) | Error: return
+                            case _: ()
+                        if not self.option_payload_fits_v1(inner, payload): return
+                        var at = value.span
+                        if at.line <= 0:
+                            if val statement = self.statement_span: at = statement
+                        val place = if site == "": "value" elif site.starts_with("element"): "element" else: site
+                        self.report_array_elem_message("[W-SOME-OF-OPTIONAL] ({place}) the value given to `Some` is already optional, of type `{self.nil_compare_type_name(inner)}?`, in function `{self.current_fn_name}`: write it without `Some`; this becomes an error", at)
+                    case Err(_): ()
+            case _: ()
+
     me note_option_into_plain_v1(site: text, value: HirExpr, given: HirType, declared: HirType):
         """Decision 34 (2026-12-24): a value declared `T?` does not go into a
         place of type `T` unopened. `[W-OPTION-INTO-PLAIN]` counts the places
@@ -795,6 +886,7 @@ impl HmInferContext:
         here; a `var`, a field and an index never do. Not reported: the direct
         result of `pop`/`first`/`last`/`get` (decision 21) and a number, text
         or name of another type, which the generic mismatch covers."""
+        self.note_some_of_optional_v1(site, value, declared)
         # Every value that enters a place comes here: leave at once for a type
         # that is plainly not optional.
         match given.kind:
@@ -842,6 +934,51 @@ impl HmInferContext:
             self.note_option_into_plain_v1("branch", branch.value, given, declared)
             if self.branch_return: self.note_return_type_v1(branch.value, given, declared)
 
+    me note_option_operand_v1(op: HirBinOp, value: HirExpr, given: HirType):
+        """`o + 1` with `o: T?` reads the `T` and stops the program when it is
+        absent (decision 34). `[W-OPTION-OPERAND]` counts these places before
+        that is an error. Not reported: an operand proven present, and an
+        accessor of an array, whose untested result is the element (decision
+        21); `d.get(k)` is a `T?` like any other."""
+        val sign = match op:
+            case Add: "+"
+            case Sub: "-"
+            case Mul: "*"
+            case Div: "/"
+            case Mod: "%"
+            case Pow: "**"
+            case Lt: "<"
+            case LtEq: "<="
+            case Gt: ">"
+            case GtEq: ">="
+            case BitAnd: "&"
+            case BitOr: "|"
+            case BitXor: "^"
+            case Shl: "<<"
+            case Shr: ">>"
+            case _: ""
+        if sign != "": self.note_option_read_v1(sign, value, given)
+
+    me note_option_read_v1(sign: text, value: HirExpr, given: HirType):
+        """The same for `-o`, `~o` and a bound of `a..b`."""
+        match given.kind:
+            case Optional(_) | Infer(_, _): pass
+            case Named(_, type_args):
+                if type_args.len() != 1: return
+            case _: return
+        val inner = self.optional_key_inner(given)
+        if inner.is_none(): return
+        if self.narrowing.is_present(local_symbol_id_v1(value)): return
+        if val container = self.container_read_type_v1(value):
+            match container.kind:
+                case Dict(_, _): pass
+                case _: return
+        var at = value.span
+        if at.line <= 0:
+            if val statement = self.statement_span: at = statement
+        val payload: HirType = inner.unwrap()
+        self.report_array_elem_message("[W-OPTION-OPERAND] an operand of `{sign}` has the type `{self.nil_compare_type_name(payload)}?` in function `{self.current_fn_name}`: the program stops here when it is absent, and this becomes an error; open it (`if val v = x`, `x ?? default`, `x.unwrap()`)", at)
+
     fn option_payload_fits_v1(payload: HirType, target: HirType) -> bool:
         match payload.kind:
             case HirTypeKind.Int(_, _):
@@ -853,21 +990,26 @@ impl HmInferContext:
         tag != "" and tag == self.option_arg_kind_tag(target)
 
     me option_from_container_v1(value: HirExpr) -> bool:
+        self.container_read_type_v1(value).is_some()
+
+    me container_read_type_v1(value: HirExpr) -> HirType?:
+        """The container whose `pop`/`first`/`last`/`get` gave `value`."""
         match value.kind:
-            case Var(symbol): self.container_read_locals.contains_key(symbol.id)
-            case NamedVar(symbol, _): self.container_read_locals.contains_key(symbol.id)
+            case Var(symbol): self.container_read_locals.get(symbol.id)
+            case NamedVar(symbol, _): self.container_read_locals.get(symbol.id)
             case MethodCall(receiver, method, _, _):
-                if not (method == "pop" or method == "first" or method == "last" or method == "get"): return false
+                if not ["pop", "first", "last", "get", "min", "max"].contains(method): return None
                 val mark = self.errors.len()
                 val receiver_ty = self.synthesize_expr(receiver)
                 self.keep_census_since_v1(mark)
                 match receiver_ty:
                     case Ok(ty):
-                        match self.resolve(ty).kind:
-                            case Array(_, _) | Slice(_) | Dict(_, _) | Str: true
-                            case _: false
-                    case Err(_): false
-            case _: false
+                        val held: HirType = self.resolve(ty)
+                        match held.kind:
+                            case Array(_, _) | Slice(_) | Dict(_, _) | Str: Some(held)
+                            case _: None
+                    case Err(_): None
+            case _: None
 
     fn imported_record_type_v1(value: HirExpr) -> HirType?:
         """The type of `P(..)` for an imported struct or class `P`, whose check
@@ -894,7 +1036,7 @@ impl HmInferContext:
         for i in 0..self.errors.len():
             val reported: TypeInferError = self.errors[i]
             val counted = match reported:
-                case TypeInferError.Other(message, _): message.starts_with("[W-OPTION-INTO-PLAIN]") or message.starts_with("[W-DICT-OPTIONAL-KEY]") or message.starts_with("[W-RETURN-TYPE]")
+                case TypeInferError.Other(message, _): message.starts_with("[W-OPTION-INTO-PLAIN]") or message.starts_with("[W-SOME-OF-OPTIONAL]") or message.starts_with("[W-OPTION-OPERAND]") or message.starts_with("[W-DICT-OPTIONAL-KEY]") or message.starts_with("[W-RETURN-TYPE]")
                 case _: false
             if i < mark or counted:
                 kept.push(reported)
@@ -1351,6 +1493,7 @@ impl HmInferContext:
         does not leave the function."""
         if self.lambda_depth > 0: return
         val written: HirType = self.written_return_type ?? declared
+        self.note_some_of_optional_v1("return", value, written)
         if not self.return_type_differs_v1(given, written): return
         val plain = ["int", "float", "bool", "text"]
         val is_plain = plain.contains(self.return_type_tag_v1(self.resolve(given))) and plain.contains(self.return_type_tag_v1(self.resolve(written)))
@@ -1388,6 +1531,60 @@ impl HmInferContext:
             case Err(_): pass
         self.keep_census_since_v1(mark)
 
+    fn optional_return_text_v1(given: HirType, declared: HirType) -> text:
+        val where_ = if self.lambda_depth > 0: "a lambda in function" else: "function"
+        "optional value of type '{given.kind}' cannot satisfy the non-optional return type '{declared.kind}' of {where_} '{self.current_fn_name}' ('.?' yields T? -- the payload if present, nil if absent); return `expr != nil` or an explicit comparison instead"
+
+    me infer_lambda_body_v1(body: HirExpr, expected: HirType?) -> Result<HirType, TypeInferError>:
+        """The body of a lambda. A `return` in it leaves the lambda, so it is
+        held against the result the place of the lambda expects, not against
+        that of the function around it. A result nobody has given yet is
+        inferred from the body; the returned values are compared with it
+        afterwards."""
+        val outer_return = self.current_return_type
+        val outer_returns = self.lambda_returns
+        self.current_return_type = expected
+        self.lambda_returns = []
+        self.lambda_depth = self.lambda_depth + 1
+        var known = false
+        var outcome: Result<HirType, TypeInferError> = Ok(HirType(kind: HirTypeKind.Unit, span: body.span))
+        if val wanted = expected:
+            known = self._option_assign_is_non_optional_target(self.resolve(wanted))
+            match self.check_expr(body, wanted):
+                case Ok(_): outcome = Ok(wanted)
+                case Err(e): outcome = Err(e)
+        else:
+            outcome = self.synthesize_expr(body)
+        # With a known result each `return` was checked on the way.
+        if not known:
+            match outcome:
+                case Ok(result): self.check_lambda_returns_v1(body, self.resolve(result))
+                case Err(_): pass
+        self.lambda_depth = self.lambda_depth - 1
+        self.lambda_returns = outer_returns
+        self.current_return_type = outer_return
+        outcome
+
+    me check_lambda_returns_v1(body: HirExpr, result: HirType):
+        """Refuse a returned `T?` where the lambda gives a plain value: its last
+        value, or without one another `return`."""
+        val ends_in_return = match body.kind:
+            case Return(_): true
+            case Block(block): definitely_terminates(block)
+            case _: false
+        var plain: HirType? = None
+        if not ends_in_return and self._option_assign_is_non_optional_target(result):
+            plain = Some(result)
+        elif ends_in_return:
+            for given in self.lambda_returns:
+                val other = self.resolve(given)
+                if self._option_assign_is_non_optional_target(other): plain = Some(other)
+        if val declared = plain:
+            for given in self.lambda_returns:
+                val returned = self.resolve(given)
+                if self._option_assign_unwrap_inner(returned).is_some():
+                    self.error(TypeInferError.Other(self.optional_return_text_v1(returned, declared), given.span))
+
     me infer_return_expr(value: HirExpr?, span: Span) -> Result<HirType, TypeInferError>:
         """Infer a `return` statement and check it against the enclosing
         function's declared return type.
@@ -1403,6 +1600,7 @@ impl HmInferContext:
             case Some(v):
                 match self.synthesize_expr(v):
                     case Ok(value_ty):
+                        if self.lambda_depth > 0: self.lambda_returns.push(HirType(kind: value_ty.kind, span: v.span))
                         val declared_opt = self.current_return_type
                         if declared_opt.is_some():
                             val declared = self.resolve(declared_opt.unwrap())
@@ -1418,14 +1616,14 @@ impl HmInferContext:
                                     val is_non_opt_declared = self._option_assign_is_non_optional_target(declared)
                                     if is_opt_ret and is_non_opt_declared:
                                         self.error(TypeInferError.Other(
-                                            "optional value of type '{resolved_value.kind}' cannot satisfy the non-optional return type '{declared.kind}' of function '{self.current_fn_name}' ('.?' yields T? -- the payload if present, nil if absent); return `expr != nil` or an explicit comparison instead",
+                                            self.optional_return_text_v1(resolved_value, declared),
                                             v.span))
                                         # Yield the declared type so the
                                         # enclosing body-vs-return-type
                                         # subsume stays silent after this
                                         # diagnostic.
                                         Ok(declared)
-                                    elif self.float_literal_takes_declared(v, declared) or self.array_literal_takes_declared(v, declared, true):
+                                    elif self.float_literal_takes_declared(v, declared) or (self.array_bare_float_literal(v) and self.float_slot_takes_declared(declared)) or self.array_literal_takes_declared(v, declared, true):
                                         Ok(declared)
                                     elif self.report_array_elem_crossing("return", v.span, value_ty, declared):
                                         Ok(declared)
@@ -1466,6 +1664,9 @@ impl HmInferContext:
         should use infer_expr(expr, mode) which dispatches based on mode.
         """
         val span = expr.span
+        # Only the kinds that pass it on to their blocks read it.
+        val value_unused = self.value_unused
+        self.value_unused = false
 
         match expr.kind:
             # Literals
@@ -1705,6 +1906,8 @@ impl HmInferContext:
                                 # Report it here with the declared type and a span;
                                 # the generic unification mismatch that used to fire
                                 # carried span 0:0 and named neither rule nor type.
+                                self.note_option_operand_v1(op, left, left_ty)
+                                self.note_option_operand_v1(op, right, right_ty)
                                 val mixed_sign_code = match op:
                                     case Div: 1
                                     case Mod: 2
@@ -1746,7 +1949,10 @@ impl HmInferContext:
                     case Ok(operand_ty):
                         if op == HirUnaryOp.Not:
                             self.reject_optional_bool_condition_v1(operand, operand_ty)
-                        self.infer_unary_op(op, operand_ty, span)
+                        val sign = if op == HirUnaryOp.Neg: "-" elif op == HirUnaryOp.BitNot: "~" else: ""
+                        if sign == "": return self.infer_unary_op(op, operand_ty, span)
+                        self.note_option_read_v1(sign, operand, operand_ty)
+                        self.infer_unary_op(op, self.optional_key_inner(operand_ty) ?? operand_ty, span)
                     case Err(e): Err(e)
 
             # Function calls (with bidirectional type checking for all arguments)
@@ -1790,6 +1996,13 @@ impl HmInferContext:
                         val _ = self.errors.pop()
                         if self.error_fn_names.len() > self.errors.len():
                             val _ = self.error_fn_names.pop()
+                    if method == "__plus_merge__" and args.len() == 1:
+                        # The parser's spelling of `x = x + y`.
+                        val merge_mark = self.errors.len()
+                        val sides = (self.synthesize_expr(receiver), self.synthesize_expr(args[0].value))
+                        self.keep_census_since_v1(merge_mark)
+                        if val receiver_ty = sides.0.ok(): self.note_option_operand_v1(HirBinOp.Add, receiver, receiver_ty)
+                        if val added_ty = sides.1.ok(): self.note_option_operand_v1(HirBinOp.Add, args[0].value, added_ty)
                     self.infer_method_call(receiver, method, args, resolution, span)
 
             # Field access
@@ -1897,6 +2110,7 @@ impl HmInferContext:
                         self._add_immutable_facts(narrowing_facts)
                         self.note_present_keys_v1(cond, true, false)
 
+                        self.value_unused = value_unused
                         val then_result = self.infer_block(then_)
 
                         # Check if then-branch definitely terminates (for early return narrowing)
@@ -1913,6 +2127,7 @@ impl HmInferContext:
                                     self._add_immutable_facts(negated)
                                     self.note_present_keys_v1(cond, false, false)
 
+                                    self.value_unused = value_unused
                                     val else_result = self.infer_block(else_.unwrap())
 
                                     # Check if else-branch definitely terminates
@@ -1937,7 +2152,7 @@ impl HmInferContext:
                                                 Ok(HirType(kind: HirTypeKind.Never, span: span))
                                             elif then_terminates:
                                                 Ok(self.resolve(else_ty))
-                                            elif else_terminates:
+                                            elif else_terminates or value_unused:
                                                 Ok(self.resolve(then_ty))
                                             else:
                                                 match self.unify(then_ty, else_ty):
@@ -1974,6 +2189,7 @@ impl HmInferContext:
                             arm_facts = self._analyze_if_condition(typed_arm.cond)
                             self._add_immutable_facts(arm_facts)
                             self.note_present_keys_v1(typed_arm.cond, true, false)
+                            self.value_unused = value_unused
                             self.infer_block(typed_arm.then_)
                         case Err(e): Err(e)
                     val arm_terminates = definitely_terminates(typed_arm.then_)
@@ -1983,7 +2199,7 @@ impl HmInferContext:
                         case Err(e): return Err(e)
                     if not arm_terminates:
                         if has_result:
-                            self.unify(result_ty, arm_ty)?
+                            if not value_unused: self.unify(result_ty, arm_ty)?
                         else:
                             result_ty = arm_ty
                             has_result = true
@@ -2003,6 +2219,7 @@ impl HmInferContext:
                     self.narrowing.push_scope()
                     self._add_immutable_facts(false_facts)
                     self.note_arms_not_taken_v1(arms, arms.len())
+                    self.value_unused = value_unused
                     val else_result = self.infer_block(else_block)
                     val else_terminates = definitely_terminates(else_block)
                     self.narrowing.pop_scope()
@@ -2011,7 +2228,7 @@ impl HmInferContext:
                         case Err(e): return Err(e)
                     if not else_terminates:
                         if has_result:
-                            self.unify(result_ty, else_ty)?
+                            if not value_unused: self.unify(result_ty, else_ty)?
                         else:
                             result_ty = else_ty
                             has_result = true
@@ -2047,9 +2264,7 @@ impl HmInferContext:
                     param_types = param_types.push(param_ty)
                     self.bind_mono(p.name, param_ty)
 
-                self.lambda_depth = self.lambda_depth + 1
-                val body_result = self.synthesize_expr(body)
-                self.lambda_depth = self.lambda_depth - 1
+                val body_result = self.infer_lambda_body_v1(body, None)
                 match body_result:
                     case Ok(body_ty):
                         self.exit_level()
@@ -2086,11 +2301,12 @@ impl HmInferContext:
                                         return Err(e)
                                     case _: pass
                             val arm_terminates = definitely_terminates(arm.body)
+                            self.value_unused = value_unused
                             val arm_infer_res = self.infer_block(arm.body)
                             self.narrowing.pop_scope()
                             match arm_infer_res:
                                 case Ok(arm_ty):
-                                    if not arm_terminates:
+                                    if not arm_terminates and not (value_unused and has_result):
                                         if has_result:
                                             match self.unify(result_ty, arm_ty):
                                                 case Err(e): return Err(e)
@@ -2114,11 +2330,11 @@ impl HmInferContext:
                 if start.?:
                     match self.synthesize_expr(start.unwrap()):
                         case Err(e): return Err(e)
-                        case _: pass
+                        case Ok(start_ty): self.note_option_read_v1("..", start.unwrap(), start_ty)
                 if end.?:
                     match self.synthesize_expr(end.unwrap()):
                         case Err(e): return Err(e)
-                        case _: pass
+                        case Ok(end_ty): self.note_option_read_v1("..", end.unwrap(), end_ty)
                 val int_ty = HirType(kind: HirTypeKind.Int(64, true), span: span)
                 Ok(HirType(kind: HirTypeKind.Slice(int_ty), span: span))
 
@@ -2133,7 +2349,10 @@ impl HmInferContext:
                         val resolved_base = self.resolve(base_ty)
                         if expr.implicit_option_binding and self.if_val_type_is_never_absent(resolved_base):
                             self.report_array_elem_message("warning[SPL-PAT-001]: `if val x = e` / `while val x = e` expects Option<T>, found '{self.nil_compare_type_name(resolved_base)}' in function '{self.current_fn_name}': the value is never nil, so the test is always true; bind it directly (`val x = e`), or make the value `T?` if absence is intended", base.span)
-                        if self._option_assign_unwrap_inner(resolved_base).is_some():
+                        if expr.has_type_ and expr.type_.kind == HirTypeKind.Bool:
+                            # In a bool place it is the presence.
+                            Ok(expr.type_)
+                        elif self._option_assign_unwrap_inner(resolved_base).is_some():
                             Ok(resolved_base)
                         else:
                             Ok(HirType(kind: HirTypeKind.Optional(resolved_base), span: span))
@@ -2194,6 +2413,7 @@ impl HmInferContext:
             # the whole expression died as "unsupported expression kind: Block"
             # at span 0:0 and never reached the nested E-TYPE-NIL-COMPARE check.
             case Block(block):
+                self.value_unused = value_unused
                 self._infer_block_expr(block, span)
 
             # `unsafe(capabilities: [...]):` is a normal block expression whose
@@ -2201,13 +2421,16 @@ impl HmInferContext:
             # validation. Without this arm `bin/simple check` rejected every
             # unsafe block (bug unsafe_block_expression_rhs_2026-08-22).
             case UnsafeBlock(unsafe_body):
+                self.value_unused = value_unused
                 self._infer_block_expr(unsafe_body, span)
 
             # `loss{ ... }` and `nograd{ ... }` are block expressions too; their
             # value is the tail.
             case LossBlock(loss_body):
+                self.value_unused = value_unused
                 self._infer_block_expr(loss_body, span)
             case NogradBlock(nograd_body):
+                self.value_unused = value_unused
                 self._infer_block_expr(nograd_body, span)
 
             # Control transfer: `return expr` and bare `return`, `break`, `continue`.
@@ -2228,6 +2451,7 @@ impl HmInferContext:
             # patterns (such as desugared `while val Some(w) = x:`) reach
             # type inference instead of failing on an unhandled loop expr.
             case Loop(loop_body, _):
+                self.value_unused = true
                 match self.infer_block(loop_body):
                     case Ok(_): Ok(HirType(kind: HirTypeKind.Unit, span: span))
                     case Err(e): Err(e)
@@ -2236,6 +2460,7 @@ impl HmInferContext:
                 match self.infer_bool_condition(cond, cond.span, false):
                     case Err(e): return Err(e)
                     case _: pass
+                self.value_unused = true
                 match self.infer_block(while_body):
                     case Ok(_): Ok(HirType(kind: HirTypeKind.Unit, span: span))
                     case Err(e): Err(e)
@@ -2251,6 +2476,7 @@ impl HmInferContext:
                             case _: self.fresh_var(span)
                         self.bind_mono(loop_var.id.to_text(), elem_ty)
                     case Err(e): return Err(e)
+                self.value_unused = true
                 match self.infer_block(for_body):
                     case Ok(_): Ok(HirType(kind: HirTypeKind.Unit, span: span))
                     case Err(e): Err(e)
@@ -2263,12 +2489,14 @@ impl HmInferContext:
                 val unit_ty = HirType(kind: HirTypeKind.Unit, span: span)
                 var arm_types: [HirType] = []
                 for cs_arm in cs_arms:
+                    self.value_unused = value_unused
                     match self.infer_block(cs_arm):
                         case Ok(arm_ty): arm_types = arm_types.push(arm_ty)
                         case Err(e): return Err(e)
                 var has_else = false
                 if val else_blk = cs_else:
                     has_else = true
+                    self.value_unused = value_unused
                     match self.infer_block(else_blk):
                         case Ok(else_ty): arm_types = arm_types.push(else_ty)
                         case Err(e): return Err(e)

@@ -1,0 +1,95 @@
+# Walks the static source closure of src/app/cli/main.spl on release/1.0.0 once a day
+# and compares it with the list of the last run. Red when the closure grew, when the
+# build or the walk fails, and when a daily run has no earlier list to compare with.
+# The lists stay as artifacts; the job commits nothing. A schedule only runs from the
+# file on the default branch.
+name: CLI Closure Daily
+
+on:
+  pull_request:
+    types: [labeled]
+    paths:
+      - '.github/workflows/cli-closure-daily.yml'
+      - 'scripts/check/check-cli-closure-growth.shs'
+      - 'scripts/check/cli-closure-list.spl'
+      - 'src/compiler/80.driver/driver_entry_closure_walk_v1.spl'
+  schedule:
+    - cron: '41 1 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  cli-closure:
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')
+    name: CLI closure against the last list
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      # A PR run must not become the list that the next daily run compares with.
+      LIST_NAME: ${{ github.event_name == 'pull_request' && 'cli-closure-list-pr' || 'cli-closure-list' }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name != 'pull_request' && 'release/1.0.0' || '' }}
+
+      - name: Selftest of the comparison
+        run: sh scripts/check/check-cli-closure-growth.shs --selftest "$(mktemp -d)"
+
+      - uses: dtolnay/rust-toolchain@nightly
+
+      - name: Cache Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            src/compiler_rust/target
+          key: cli-closure-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/compiler_rust/Cargo.lock') }}
+          restore-keys: |
+            cli-closure-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Build the seed
+        working-directory: src/compiler_rust
+        run: time cargo build --profile bootstrap -p simple-driver
+
+      - name: Walk the closure
+        run: |
+          mkdir -p build/closure
+          time sh scripts/check/check-cli-closure-growth.shs --list \
+            "$PWD/src/compiler_rust/target/bootstrap/simple" "$PWD/build/closure/list.tsv"
+
+      - name: Store the list
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.LIST_NAME }}
+          path: build/closure/list.tsv
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Compare with the list of the last run
+        run: |
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=cli-closure-list&per_page=20" \
+            --jq "[.artifacts[] | select(.expired == false and .workflow_run.id != $GITHUB_RUN_ID)][0].workflow_run.id // empty")
+          if [ -z "$run" ]; then
+            if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+              echo "NOTE — nothing to compare on a PR run before the first daily list"
+              exit 0
+            fi
+            echo "ERROR — nothing to compare: no other run has an unexpired artifact cli-closure-list"
+            exit 2
+          fi
+          echo "comparing with run $run"
+          gh run download "$run" --repo "$GITHUB_REPOSITORY" --name cli-closure-list --dir build/closure/last
+          # Commits only, to name the merges between the two lists.
+          git fetch --quiet --no-tags --depth=2000 --filter=tree:0 origin "$(git rev-parse HEAD)" ||
+            echo "history not fetched; the merges cannot be named"
+          sh scripts/check/check-cli-closure-growth.shs --compare \
+            "$PWD/build/closure/last/list.tsv" "$PWD/build/closure/list.tsv"

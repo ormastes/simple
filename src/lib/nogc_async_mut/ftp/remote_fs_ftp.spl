@@ -1,7 +1,9 @@
 #![allow(primitive_api)] # the method shapes of RemoteFs and RemoteSteps
 # RemoteFs over the FTP client, in steps and waited for.
 
+use std.common.crypto.secure_memory.{secure_zero_u8_slots}
 use std.common.ftp.listing.{FtpEntryKind}
+use std.common.text_bytes.{text_to_bytes}
 use std.nogc_async_mut.ftp.client.{FtpClient, FtpListing}
 use std.nogc_async_mut.ftp.client_channel.{FtpTurn, ftp_is_done}
 use std.nogc_async_mut.ftp.client_errors.{ftp_timeout_error}
@@ -59,7 +61,8 @@ pub class FtpRemoteFs:
     client: FtpClient
     operation_ms: i64                         # overall limit of one operation, see _begun()
     _user: text
-    _password: text                            # only until it is sent
+    _password_bytes: [u8]                      # only until passed to FtpClient; wiped in-place
+    _password_wipes: i64                       # count of verified in-place wipes
     _read_path: text                           # "" when no download is open
     _read_at: i64
     _read_max: i64
@@ -77,7 +80,7 @@ pub class FtpRemoteFs:
     static fn new(client: FtpClient) -> FtpRemoteFs:
         """Over a logged-in client."""
         FtpRemoteFs(
-            client: client, operation_ms: client.control.timeout_ms * _OPERATION_TIMEOUTS, _user: "", _password: "",
+            client: client, operation_ms: client.control.timeout_ms * _OPERATION_TIMEOUTS, _user: "", _password_bytes: [], _password_wipes: 0,
             _read_path: "", _read_at: 0, _read_max: 0, _upload: FtpUpload.new(client), _transfer: -1, _chunk: [],
             _operation: FtpOperation.Plain, _handle: _first_handle(), _state: RemoteStep.Failed, _taken: false, _until: 0, _stopping: false,
             _error: FsError.StaleHandle
@@ -119,20 +122,51 @@ pub class FtpRemoteFs:
         self._until = time_now_monotonic_ms() + self.operation_ms + bytes
         Ok(self._handle)
 
-    me begin_connect(user: text, password: text) -> Result<i64, FsError>:
-        """Connect and log in. The password travels unencrypted. When it fails
-        or is cancelled, nothing is connected and it can begin again. Handles
-        of an earlier connection stay invalid."""
-        self._free()?
-        self.client.begin_connect()?
+    me _wipe_password():
+        if self._password_bytes.len() > 0:
+            val report = secure_zero_u8_slots(self._password_bytes)
+            if report.verified():
+                self._password_wipes = self._password_wipes + 1
+        self._password_bytes = []
+
+    me begin_connect_bytes(user: text, mut password: [u8]) -> Result<i64, FsError>:
+        """Connect and log in using a wipeable password buffer. Wipes
+        `password` in-place before returning (even on error), and wipes its
+        own copy once handed to the client or when the operation ends."""
+        var copied: [u8] = []
+        for b in password:
+            copied.push(b)
+        if password.len() > 0:
+            val _caller_wiped = secure_zero_u8_slots(password)
+        if self._free().is_err():
+            if copied.len() > 0:
+                val _copy_wiped = secure_zero_u8_slots(copied)
+            return Err(FsError.Busy)
+        val started = self.client.begin_connect()
+        if started.is_err():
+            if copied.len() > 0:
+                val _copy_wiped = secure_zero_u8_slots(copied)
+            return Err(started.unwrap_err())
         self._handle = _first_handle()
         self._read_path = ""
         self._transfer = -1
         self._upload = FtpUpload.new(self.client)
-        val handle = self._begun(Ok(()), FtpOperation.Connect, 0)?
+        val begun = self._begun(Ok(()), FtpOperation.Connect, 0)
+        if begun.is_err():
+            if copied.len() > 0:
+                val _copy_wiped = secure_zero_u8_slots(copied)
+            return begun
         self._user = user
-        self._password = password
-        Ok(handle)
+        self._wipe_password()
+        self._password_bytes = copied
+        begun
+
+    me begin_connect(user: text, password: text) -> Result<i64, FsError>:
+        """Connect and log in. The password travels unencrypted. When it fails
+        or is cancelled, nothing is connected and it can begin again. Handles
+        of an earlier connection stay invalid."""
+        var pw_bytes = text_to_bytes(password)
+        self.begin_connect_bytes(user, pw_bytes)
 
     me begin_list(path: text) -> Result<i64, FsError>:
         val full = self._enter(path)?
@@ -234,9 +268,9 @@ pub class FtpRemoteFs:
             return Ok(turn)
         match self._operation:
             case FtpOperation.Connect:
-                val password = self._password
-                self._password = ""
-                self._go_on(self.client.begin_login(self._user, password), FtpOperation.Login)
+                val begun = self.client.begin_login_bytes(self._user, self._password_bytes)
+                self._wipe_password()
+                self._go_on(begun, FtpOperation.Login)
             case FtpOperation.OpenRead: self._go_on(self.client.begin_receive(), FtpOperation.Read)
             case _: Ok(FtpTurn.Done)
 
@@ -250,7 +284,7 @@ pub class FtpRemoteFs:
         self._state = state
         self._error = error
         self._chunk = []
-        self._password = ""
+        self._wipe_password()
         # A broken download must not read as one that has ended.
         match state:
             case RemoteStep.Failed: self._read_path = ""
@@ -343,6 +377,7 @@ pub class FtpRemoteFs:
     me close():
         self._read_path = ""
         self._transfer = -1
+        self._wipe_password()
         if self._is_pending(self._handle):
             self.client.control.detail = "closed{self._loose_ends()}"
             self.client.close()

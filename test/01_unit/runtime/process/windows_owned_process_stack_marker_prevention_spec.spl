@@ -1,0 +1,70 @@
+# Prevention spec for windows_owned_process_child_inherits_stack_marker_2026-12-25.
+# Guards every Win32 CreateProcessW site in src/runtime/runtime_process_owned.c
+# and src/runtime/runtime_process_owned_windows_async_private.h so bounded and
+# async owned children always receive a filtered UTF-16 environment block with
+# _SIMPLE_STACK_SET removed (case-insensitively), CREATE_UNICODE_ENVIRONMENT set,
+# fail-closed ENOMEM handling, and cleanup on exit.
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.file_ops.{file_read_text}
+
+fn read_repo_file(path: text) -> text:
+    file_read_text(path) ?? ""
+
+fn create_process_call_windows(source: text) -> [text]:
+    val lines = source.split("\n")
+    var windows: [text] = []
+    var i = 0
+    while i < lines.len():
+        if lines[i].contains("CreateProcessW("):
+            var chunk = ""
+            var j = i
+            while j < lines.len() and j < i + 6:
+                chunk = chunk + lines[j] + "\n"
+                j = j + 1
+            windows = windows.push(chunk)
+        i = i + 1
+    windows
+
+describe "Windows owned-process environment block filtering":
+    it "defines owned_win_child_environment stripping _SIMPLE_STACK_SET case-insensitively":
+        val owned = read_repo_file("src/runtime/runtime_process_owned.c")
+        expect(owned.len()).to_be_greater_than(0)
+        expect(owned).to_contain("static WCHAR* owned_win_child_environment(void)")
+        expect(owned).to_contain("static const WCHAR hidden[] = L\"_SIMPLE_STACK_SET=\";")
+        expect(owned).to_contain("GetEnvironmentStringsW()")
+        expect(owned).to_contain("FreeEnvironmentStringsW(source)")
+        expect(owned).to_contain("_wcsnicmp(entry, hidden, hidden_len) != 0")
+        expect(owned).to_contain("size_t alloc_units = total == 0 ? 2 : total + 1;")
+        expect(owned).to_contain("RT_OWNED_HOST_CALLOC(alloc_units, sizeof(WCHAR))")
+
+    it "passes filtered env_block with CREATE_UNICODE_ENVIRONMENT in sync bounded path":
+        val owned = read_repo_file("src/runtime/runtime_process_owned.c")
+        val calls = create_process_call_windows(owned)
+        expect(calls.len()).to_be_greater_than(0)
+        for call in calls:
+            expect(call).to_contain("CREATE_UNICODE_ENVIRONMENT")
+            expect(call).to_contain("env_block")
+        expect(owned).to_contain("env_block = owned_win_child_environment();")
+        expect(owned).to_contain("if (!env_block) { rt_err = ENOMEM; goto done; }")
+        expect(owned).to_contain("RT_OWNED_HOST_FREE(env_block);")
+
+    it "passes filtered env_block with CREATE_UNICODE_ENVIRONMENT in async V2/V3 path":
+        val async_hdr = read_repo_file("src/runtime/runtime_process_owned_windows_async_private.h")
+        expect(async_hdr.len()).to_be_greater_than(0)
+        val calls = create_process_call_windows(async_hdr)
+        expect(calls.len()).to_be_greater_than(0)
+        for call in calls:
+            expect(call).to_contain("CREATE_UNICODE_ENVIRONMENT")
+            expect(call).to_contain("env_block")
+        expect(async_hdr).to_contain("env_block = owned_win_child_environment();")
+        expect(async_hdr).to_contain("if (!env_block) { error = ENOMEM; goto done; }")
+        expect(async_hdr).to_contain("RT_OWNED_HOST_FREE(env_block);")
+
+    it "keeps C selfcheck coverage for sync, async v2, async v3, and empty/mixed markers":
+        val selfcheck = read_repo_file("src/runtime/test/rt_process_owned_win32_stack_env_selfcheck.c")
+        expect(selfcheck.len()).to_be_greater_than(0)
+        expect(selfcheck).to_contain("rt_process_run_owned_bounded")
+        expect(selfcheck).to_contain("rt_process_owned_start_v2")
+        expect(selfcheck).to_contain("rt_process_owned_start_v3")
+        expect(selfcheck).to_contain("_SiMpLe_StAcK_SeT")
+        expect(selfcheck).to_contain("SIMPLE_OWNED_STACK_CONTROL")

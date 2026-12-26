@@ -477,10 +477,16 @@ jobs:
         shell: sh
         env:
           RANGE: ${{ steps.receipt.outputs.range }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
         run: |
           set +e
           base=${RANGE%%..*}
           head=${RANGE#*..}
+          # The clone is shallow: once the base branch has moved on, git cannot
+          # find the merge base here, although the commit itself is a parent of
+          # one of the PR's commits and present. GitHub knows it.
+          fork=$(gh api "repos/$REPO/compare/$base...$head" --jq .merge_base_commit.sha) || fork=$base
           rc_total=0
           run_gate() {
               _gate=$1
@@ -511,6 +517,13 @@ jobs:
           # vs the merge base, so a reader that slipped in through a branch cut
           # before the gate would otherwise never be reported again.
           run_gate scripts/check/check-nil-option-reader-mix.shs --rev "$head"
+          # Untagged raw `extern fn` declarations that the range adds under src/.
+          # It reads only the changed files (3 to 5 s), not the frozen list.
+          run_gate scripts/check/check-raw-sffi-unsafe-ratchet.shs --selftest
+          run_gate scripts/check/check-raw-sffi-unsafe-ratchet.shs --base "$fork" --rev "$head"
+          # A `use` whose module or name does not exist, added by this range.
+          # Not in fast-gates: about 80 s (use_target_gate_delta_scans_whole_tree_2026-12-26).
+          run_gate scripts/check/check-use-target-resolves.shs --base="$fork" --rev="$head"
           run_gate scripts/check/check-runtime-api-regression-push.shs --scan-only "$RANGE"
           # The stale-snapshot rewind class itself. `push-no-stale-snapshot-rewind`
           # was DEMOTED from push-blocking on 2026-09-24 (goal item 2: it cost

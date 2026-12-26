@@ -1,0 +1,101 @@
+# @cover src/compiler/90.tools/depgraph/main.spl
+# Regression spec for depgraph_advice_rules_match_nothing_2026-12-24:
+# The eight AOP advice pointcut rules in src/compiler/90.tools/depgraph/main.spl
+# must use bare function names scoped by within(...) so both the MIR weaver
+# matcher and the interpreter AOP matcher actually match the target functions.
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use compiler.frontend.core.aop.{JoinPointContext, matches_predicate}
+use compiler.frontend.core.aop_predicate_parser.{validate_predicate}
+use compiler.backend.interpreter_aop_weave.{InterpAopTargetContext, interp_aop_matches_target}
+
+struct ExtractedAdviceRule:
+    predicate: text
+    advice_fn: text
+    form: text
+
+fn extract_depgraph_advice_rules() -> [ExtractedAdviceRule]:
+    val src = file_read("src/compiler/90.tools/depgraph/main.spl")
+    var rules: [ExtractedAdviceRule] = []
+    for raw_line in src.split("\n"):
+        val line = raw_line.trim()
+        if not line.starts_with("on pc{"):
+            continue
+        val close_brace = line.index_of("}") ?? -1
+        if close_brace < 0:
+            continue
+        val pred = line.substring(6, close_brace).trim()
+        val tail = line.substring(close_brace + 1, line.len()).trim()
+        val parts = tail.split(" ")
+        var advice_fn = ""
+        var form = ""
+        if parts.len() >= 3 and parts[0] == "use":
+            advice_fn = parts[1]
+            form = parts[2]
+        rules = rules.push(ExtractedAdviceRule(predicate: pred, advice_fn: advice_fn, form: form))
+    rules
+
+fn rule_matches_both(pred: text, fn_name: text, module_path: text) -> bool:
+    val mir_ctx = JoinPointContext(
+        function_name: fn_name,
+        module_path: module_path,
+        signature: "* {fn_name}(...)",
+        attributes: [],
+        effects: []
+    )
+    val interp_ctx = InterpAopTargetContext(
+        fn_name: fn_name,
+        module_path: module_path,
+        attributes: [],
+        access_kind: "",
+        field_target: "",
+        is_semantic_artifact: false
+    )
+    val mir_ok = matches_predicate(pred, mir_ctx)
+    val interp_ok = interp_aop_matches_target(pred, interp_ctx)
+    expect(mir_ok).to_equal(interp_ok)
+    mir_ok
+
+describe "depgraph AOP advice pointcut rules":
+    it "declares 8 valid pointcut rules in src/compiler/90.tools/depgraph/main.spl":
+        val rules = extract_depgraph_advice_rules()
+        expect(rules.len()).to_equal(8)
+        for rule in rules:
+            expect(validate_predicate(rule.predicate)).to_equal("")
+            expect(rule.advice_fn.len()).to_be_greater_than(0)
+
+    it "matches each target depgraph function in both bare and qualified module paths":
+        val rules = extract_depgraph_advice_rules()
+        expect(rules.len()).to_equal(8)
+
+        val expected_targets = [
+            ("scan_directory", "scanner", "compiler.tools.depgraph.scanner", "log_scan_before", "before"),
+            ("scan_directory", "scanner", "compiler.tools.depgraph.scanner", "log_scan_after", "after_success"),
+            ("parse_file", "parser", "compiler.tools.depgraph.parser", "log_parse_before", "before"),
+            ("parse_file", "parser", "compiler.tools.depgraph.parser", "log_parse_after", "after_success"),
+            ("analyze_directory", "analyzer", "compiler.tools.depgraph.analyzer", "log_analyze_before", "before"),
+            ("analyze_directory", "analyzer", "compiler.tools.depgraph.analyzer", "log_analyze_after", "after_success"),
+            ("write_dot_init", "generator", "compiler.tools.depgraph.generator", "log_generate_before", "before"),
+            ("write_dot_init", "generator", "compiler.tools.depgraph.generator", "log_generate_after", "after_success")
+        ]
+
+        var idx = 0
+        while idx < expected_targets.len():
+            val rule = rules[idx]
+            val t = expected_targets[idx]
+            expect(rule.advice_fn).to_equal(t.3)
+            expect(rule.form).to_equal(t.4)
+            expect(rule_matches_both(rule.predicate, t.0, t.1)).to_equal(true)
+            expect(rule_matches_both(rule.predicate, t.0, t.2)).to_equal(true)
+            expect(rule_matches_both(rule.predicate, t.0, "depgraph." + t.1)).to_equal(true)
+            idx = idx + 1
+
+    it "does not match wrong modules, suffixed lookalike modules, or unrelated functions":
+        val rules = extract_depgraph_advice_rules()
+        expect(rule_matches_both(rules[0].predicate, "scan_directory", "parser")).to_equal(false)
+        expect(rule_matches_both(rules[0].predicate, "scan_directory", "my_scanner")).to_equal(false)
+        expect(rule_matches_both(rules[0].predicate, "scan_tree", "scanner")).to_equal(false)
+        expect(rule_matches_both(rules[2].predicate, "parse_file", "compiler.tools.depgraph.scanner")).to_equal(false)
+        expect(rule_matches_both(rules[4].predicate, "analyze_directory", "other.myanalyzer")).to_equal(false)
+        expect(rule_matches_both(rules[6].predicate, "write_dot_init", "compiler.tools.depgraph.main")).to_equal(false)

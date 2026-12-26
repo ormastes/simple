@@ -31,9 +31,13 @@ extern fn rt_privspawn_env_v1(spawn: i64, entry: text) -> i64
 extern fn rt_privspawn_cred_v1(spawn: i64, cred: i64) -> i64
 extern fn rt_privspawn_join_procs_v1(spawn: i64, dir_fd: i64, name: text) -> i64
 extern fn rt_privspawn_new_session_v1(spawn: i64) -> i64
+@unsafe(reason: "returns an owned spawn handle, freed by rt_privspawn_free_v1; 0 or less means it failed", capabilities: [ffi])
 extern fn rt_privspawn_worker_v1(memory_bytes: i64) -> i64
+@unsafe(reason: "gives the socket of a started worker to the caller, who closes it; negative means it failed", capabilities: [ffi])
 extern fn rt_privspawn_socket_v1(spawn: i64) -> i64
+@unsafe(reason: "signals and reaps a child of this process by pid; negative is an errno", capabilities: [ffi])
 extern fn rt_privspawn_stop_v1(pid: i64) -> i64
+@unsafe(reason: "locks this process down for good; a negative result means it must end at once", capabilities: [ffi])
 extern fn rt_privdrop_jail_v1() -> i64
 extern fn rt_privspawn_run_v1(spawn: i64) -> i64
 extern fn rt_privspawn_free_v1(spawn: i64) -> i64
@@ -330,7 +334,7 @@ pub val PRIVDROP_WORKER_FD_V1: i64 = 3
 # no debugger of its own user in.
 @allow(primitive_api)
 pub fn privdrop_spawn_worker_v1(run_as: Option<PrivCredentialV1>, memory_bytes: i64) -> Result<PrivWorkerV1, PrivDropErrorV1>:
-    val spawn = privdrop_positive_v1(rt_privspawn_worker_v1(memory_bytes))?
+    val spawn = privdrop_positive_v1(unsafe(capabilities: [ffi]): rt_privspawn_worker_v1(memory_bytes))?
     val result = privdrop_run_worker_v1(spawn, run_as)
     rt_privspawn_free_v1(spawn)
     result
@@ -344,16 +348,19 @@ fn privdrop_run_worker_v1(spawn: i64, run_as: Option<PrivCredentialV1>) -> Resul
             privdrop_done_v1(rc)?
         case None: ()
     val pid = PosixPidV1(value: privdrop_positive_v1(rt_privspawn_run_v1(spawn))?)
-    match privdrop_positive_v1(rt_privspawn_socket_v1(spawn)):
+    val socket = unsafe(capabilities: [ffi]): rt_privspawn_socket_v1(spawn)
+    match privdrop_positive_v1(socket):
         case Ok(socket_fd): Ok(PrivWorkerV1(pid: pid, socket_fd: socket_fd))
         case Err(error):
-            rt_privspawn_stop_v1(pid.value)
+            unsafe(capabilities: [ffi]):
+                rt_privspawn_stop_v1(pid.value)
             Err(error)
 
 # First step of a worker. From here on it can read and write what is open, use
 # memory and the clock, and end. Err: it must end at once.
 pub fn privdrop_jail_self_v1() -> Result<(), PrivDropErrorV1>:
-    privdrop_done_v1(rt_privdrop_jail_v1())
+    val jailed = unsafe(capabilities: [ffi]): rt_privdrop_jail_v1()
+    privdrop_done_v1(jailed)
 
 pub enum PrivWorkerEndV1:
     # `how`: for a log.
@@ -369,7 +376,7 @@ val _EPERM: i64 = 1
 # Tells a worker to end, if it still runs, and reaps it when it is gone. Never
 # waits.
 pub fn privdrop_stop_worker_v1(pid: PosixPidV1) -> PrivWorkerEndV1:
-    val status = rt_privspawn_stop_v1(pid.value)
+    val status = unsafe(capabilities: [ffi]): rt_privspawn_stop_v1(pid.value)
     if status == _STILL_ENDING:
         return PrivWorkerEndV1.StillEnding
     if status < 0:

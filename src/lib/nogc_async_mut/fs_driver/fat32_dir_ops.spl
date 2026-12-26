@@ -16,18 +16,16 @@
 # new, and the content is under the source name.
 # `_order_writes` keeps that order on a disk that reorders writes.
 
-use std.fs_driver.fat32_core.{Fat32Core}
+use std.fs_driver.fat32_core.{Fat32Core, OpenFile}
 use std.fs_driver.fat32_consts.{
-    FAT32_FREE, FAT32_DIR_ENTRY_SIZE, FAT32_MAX_DIRECTORY_BYTES,
+    FAT32_FREE, FAT32_CLEAN_VOLUME, FAT32_DIR_ENTRY_SIZE, FAT32_MAX_DIRECTORY_BYTES,
     FAT32_ATTR_DIRECTORY, FAT32_ATTR_LONG_NAME
 }
 use std.fs_driver.fat32_dirent.{
-    Fat32DirRecord, fat32_next_record, fat32_entry_cluster, fat32_short_name_field, FAT32_ENTRY_BYTES
+    Fat32DirRecord, fat32_next_entry, fat32_entry_cluster, fat32_short_name_field, FAT32_ENTRY_BYTES
 }
 use std.fs_driver.fat32_parsers.{_split_path}
 
-# Set in FAT entry 1 while the volume is clean.
-val _FAT32_CLEAN_VOLUME: u32 = 0x08000000
 # Set in byte 12 of the source entry of a rename or replace until it is deleted.
 # Not another bit: Windows and Linux use 0x08 and 0x10 for the case of the name,
 # Windows also 0x01 and 0x02, and fsck.vfat takes 0x20 for a bad name and renames
@@ -60,6 +58,17 @@ fn _fat32_parent(mut core: Fat32Core, path: text) -> Result<Fat32Parent, text>:
         i = i + 1
     Ok(Fat32Parent(cluster: cluster, name: parts[parts.len() - 1], ancestors: ancestors))
 
+struct Fat32Located:
+    directory: u32          # first cluster of the directory
+    record: Fat32DirRecord
+
+fn fat32_locate(mut core: Fat32Core, path: text) -> Result<Fat32Located, text>:
+    val parent = _fat32_parent(core, path)?
+    val record = core._find_record(parent.cluster, parent.name)?
+    if record.at_end:
+        return Err("file not found")
+    Ok(Fat32Located(directory: parent.cluster, record: record))
+
 struct Fat32Room:
     """A directory with a free entry."""
     chain: [u32]
@@ -73,6 +82,12 @@ fn _fat32_make_room(mut core: Fat32Core, directory: u32) -> Result<Fat32Room, te
     var off: i64 = 0
     while off + FAT32_ENTRY_BYTES <= image.len():
         if image[off] == 0x00u8 or image[off] == 0xE5u8:
+            val before = off - FAT32_ENTRY_BYTES
+            if before >= 0 and image[before] != 0xE5u8 and image[before + 11] == 0x0Fu8:
+                # A cut delete left a long name here. It must not become the name
+                # of the new entry.
+                core._allow_changes()?
+                core._write_dir_range(chain, before, [0xE5u8])?
             return Ok(Fat32Room(chain: chain, image: image, slot: off))
         off = off + FAT32_ENTRY_BYTES
     var empty: [u8] = []
@@ -110,8 +125,16 @@ fn _fat32_entry_with_cluster(source: [u8], cluster: u32) -> [u8]:
     entry[27] = ((cluster >> 8) & 0xFF).to_u8()
     entry
 
+fn _fat32_park_handles(mut core: Fat32Core, directory: u32, offset: i64):
+    """Handles of an entry that may be gone search for their file by its first
+    cluster. The slot, and later the directory, can get another use. No directory
+    is as long as this offset, and the root always exists."""
+    core._move_open_entry(directory, offset, core.root_cluster, FAT32_MAX_DIRECTORY_BYTES)
+
 fn _fat32_place_entry(mut core: Fat32Core, room: Fat32Room, entry: [u8]) -> Result<(), text>:
     """Write one entry into a free slot and keep the directory's end marker."""
+    # A handle that still has this slot has lost its entry in a failed change.
+    _fat32_park_handles(core, room.chain[0], room.slot)
     val next = room.slot + FAT32_ENTRY_BYTES
     if room.image[room.slot] == 0x00u8 and next < room.image.len() and room.image[next] != 0x00u8:
         # The slot was the end marker, and old bytes follow it. Move the marker first.
@@ -120,18 +143,40 @@ fn _fat32_place_entry(mut core: Fat32Core, room: Fat32Room, entry: [u8]) -> Resu
     core._write_dir_range(room.chain, room.slot, entry)
 
 fn _fat32_mark_deleted(mut core: Fat32Core, chain: [u32], record: Fat32DirRecord) -> Result<(), text>:
-    """Delete an entry, then its long-name slots.
+    """Delete an entry and its long-name slots.
 
-    The first write removes the name. Long-name slots that stay behind after an
-    error have no entry; readers ignore them.
+    The first write removes the name, with all slots in the same sector. Slots in
+    the sector before it can stay behind after an error; they have no entry, and
+    readers ignore them.
     """
-    core._write_dir_range(chain, record.entry_offset, [0xE5u8])?
-    var off = record.entry_offset - FAT32_ENTRY_BYTES
+    val sector = record.entry_offset - record.entry_offset % core.bytes_per_sector.to_i64()
+    val first = if record.first_offset > sector: record.first_offset else: sector
+    val image = core._read_dir_image(chain)?
+    var marked: [u8] = []
+    val end = record.entry_offset + 1
+    for i in first..end:
+        marked.push(if (i - first) % FAT32_ENTRY_BYTES == 0: 0xE5u8 else: image[i])
+    core._write_dir_range(chain, first, marked)?
+    var off = first - FAT32_ENTRY_BYTES
     while off >= record.first_offset:
         if core._write_dir_range(chain, off, [0xE5u8]).is_err():
             return Ok(())
         off = off - FAT32_ENTRY_BYTES
     Ok(())
+
+fn _fat32_delete_entry(mut core: Fat32Core, chain: [u32], record: Fat32DirRecord) -> Result<(), text>:
+    """A write that failed can have reached the disk, so look there. After an
+    error the entry can be there or not."""
+    val marked = _fat32_mark_deleted(core, chain, record)
+    core.invalidate_dentry_cache()
+    if marked.is_ok():
+        return marked
+    val now = core._read_dir_image(chain)
+    if now.is_ok() and now.unwrap()[record.entry_offset] == 0xE5u8:
+        return Ok(())
+    if now.is_err():
+        _fat32_park_handles(core, chain[0], record.entry_offset)
+    marked
 
 fn _fat32_free_clusters(mut core: Fat32Core, chain: [u32]) -> Result<(), text>:
     for cluster in chain:
@@ -158,7 +203,7 @@ fn fat32_create_file(mut core: Fat32Core, path: text) -> Result<[u32], text>:
     core.invalidate_dentry_cache()
     if placed.is_err():
         return Err(placed.unwrap_err())
-    Ok([new_cluster, parent.cluster])
+    Ok([new_cluster, parent.cluster, room.slot.to_u32()])
 
 fn fat32_mkdir(mut core: Fat32Core, path: text) -> Result<(), text>:
     val parent = _fat32_parent(core, path)?
@@ -215,7 +260,7 @@ fn fat32_rmdir(mut core: Fat32Core, path: text) -> Result<(), text>:
         return Err("FAT32 directory entry is damaged")
     val chain = core.follow_chain(record.cluster)?
     val image = core._read_dir_image(chain)?
-    if not fat32_next_record(image, 0).at_end:
+    if not fat32_next_entry(image, 0).at_end:
         return Err("directory not empty")
     _fat32_remove(core, parent, record)
 
@@ -229,48 +274,75 @@ fn _fat32_check_data(mut core: Fat32Core, parent: Fat32Parent, data: [u32], is_f
     if is_file and data.len() > 0:
         # Does the chain start as a directory, and does that directory exist?
         val start = core.read_cluster(data[0])
-        if start.is_ok():
-            val image = start.unwrap()
-            val is_dir = (image[11] & FAT32_ATTR_DIRECTORY) != 0u8
-            if image[0] == 0x2Eu8 and image[1] == 0x20u8 and is_dir and fat32_entry_cluster(image, 0) == data[0]:
-                val above = fat32_entry_cluster(image, 32)
-                if _fat32_has_directory(core, if above < 2u32: core.root_cluster else: above, data[0]):
-                    return Err("FAT32 directory entry is damaged")
+        if start.is_err():
+            return Err("{parent.name} cannot be deleted or replaced: its first cluster cannot be read, so it could be a directory")
+        val image = start.unwrap()
+        val is_dir = (image[11] & FAT32_ATTR_DIRECTORY) != 0u8
+        if image[0] == 0x2Eu8 and image[1] == 0x20u8 and is_dir and fat32_entry_cluster(image, 0) == data[0]:
+            val above = fat32_entry_cluster(image, 32)
+            val listed = _fat32_has_directory(core, if above < 2u32: core.root_cluster else: above, data[0])
+            if listed.is_err():
+                return Err("{parent.name} cannot be deleted or replaced: a directory that could list it cannot be read")
+            if listed.unwrap():
+                return Err("FAT32 directory entry is damaged")
     Ok(())
 
-fn _fat32_has_directory(mut core: Fat32Core, parent: u32, cluster: u32) -> bool:
+fn _fat32_has_directory(mut core: Fat32Core, parent: u32, cluster: u32) -> Result<bool, text>:
+    """The parent number comes from file content, so it can be anything. A parent
+    that is no directory has none; one that the disk cannot read is an error."""
+    core._device_failed = false
     val chain = core.follow_chain(parent)
-    if chain.is_err():
-        return false
-    val read = core._read_dir_image(chain.unwrap())
+    val read = if chain.is_ok(): core._read_dir_image(chain.unwrap()) else: Err(chain.unwrap_err())
     if read.is_err():
-        return false
+        if core._device_failed:
+            return Err(read.unwrap_err())
+        return Ok(false)
     val image = read.unwrap()
-    var record = fat32_next_record(image, 0)
+    var record = fat32_next_entry(image, 0)
     while not record.at_end:
         if record.cluster == cluster and (record.attr & FAT32_ATTR_DIRECTORY) != 0u8:
-            return true
-        record = fat32_next_record(image, record.entry_offset + FAT32_ENTRY_BYTES)
-    false
+            return Ok(true)
+        record = fat32_next_entry(image, record.entry_offset + FAT32_ENTRY_BYTES)
+    Ok(false)
 
 fn _fat32_remove(mut core: Fat32Core, parent: Fat32Parent, record: Fat32DirRecord) -> Result<(), text>:
+    core._allow_changes()?
     # Read both chains first: a damaged chain must not leave a half-done delete.
     val dir_chain = core.follow_chain(parent.cluster)?
+    # The mark of a cut rename is still there when a damaged directory hides the
+    # other name. That name can have the data, so only this name goes.
+    val image = core._read_dir_image(dir_chain)?
+    val flags = image[record.entry_offset + 12].to_i64()
+    if (flags & _FAT32_RENAME_SOURCE) != 0 and _fat32_other_name_possible(core, record.cluster):
+        _fat32_delete_entry(core, dir_chain, record)?
+        core._move_open_entry(parent.cluster, record.entry_offset, 0u32, 0)
+        return Ok(())
     var data: [u32] = []
     val is_file = (record.attr & FAT32_ATTR_DIRECTORY) == 0u8
     if record.cluster >= 2u32:
         data = core.follow_chain(record.cluster)?
         _fat32_check_data(core, parent, data, is_file)?
-        if is_file:
-            core._prepare_file_unlink(record.cluster)?
-    val marked = _fat32_mark_deleted(core, dir_chain, record)
-    core.invalidate_dentry_cache()
-    if marked.is_err():
-        return marked
+        core._prepare_file_unlink(record.cluster)?
+    _fat32_delete_entry(core, dir_chain, record)?
+    core._move_open_entry(parent.cluster, record.entry_offset, 0u32, 0)
+    if record.cluster >= 2u32:
+        core._commit_file_unlink(record.cluster)?
     core._order_writes()?
-    if is_file:
-        return _fat32_release_file(core, record.cluster, data)
+    if record.cluster >= 2u32 and core._file_unlink_is_deferred(record.cluster):
+        return Ok(())
     _fat32_free_clusters(core, data)
+
+fn _fat32_other_name_possible(mut core: Fat32Core, cluster: u32) -> bool:
+    if cluster < 2u32:
+        return false
+    val search = _fat32_find_entries(core, [cluster])
+    if search.is_err() or not search.unwrap().complete:
+        return true
+    var names = 0
+    for entry in search.unwrap().entries:
+        if entry.record.cluster == cluster:
+            names = names + 1
+    names > 1
 
 fn _fat32_release_file(mut core: Fat32Core, cluster: u32, data: [u32]) -> Result<(), text>:
     """Free the clusters of a file without a name, or leave that to the last close."""
@@ -315,13 +387,34 @@ fn fat32_replace(mut core: Fat32Core, source_path: text, target_path: text) -> R
         i = i + 1
     val switched = core._write_dir_range(target_chain, target.entry_offset + 11, rest)
     core.invalidate_dentry_cache()
-    switched?
-    core._order_writes()?
-    val removed = _fat32_mark_deleted(core, source_chain, source)
-    core.invalidate_dentry_cache()
+    if switched.is_err():
+        # The write can have reached the disk, so ask the disk.
+        val now = core._read_dir_image(target_chain)
+        val at = target.entry_offset
+        if now.is_ok() and now.unwrap().slice(at, at + FAT32_ENTRY_BYTES) == target_image.slice(at, at + FAT32_ENTRY_BYTES):
+            val flags = source_image[source.entry_offset + 12].to_i64() & (0xFF - _FAT32_RENAME_SOURCE)
+            val _unmarked = core._write_dir_range(source_chain, source.entry_offset + 12, [flags.to_u8()])
+            return switched
+        if now.is_err() or now.unwrap().slice(at + 11, at + FAT32_ENTRY_BYTES) != rest:
+            # Perhaps both names have the data now. The mark stays: with it the
+            # repair can tell, and leaves one name. Park target handles so a
+            # refused write does not leak clusters and last close can reclaim.
+            _fat32_park_handles(core, target_parent.cluster, target.entry_offset)
+            core._changes_blocked = true
+            return switched
+    # Now, not at the end: an error below leaves the entries like this.
+    core._move_open_entry(target_parent.cluster, target.entry_offset, 0u32, 0)
+    core._move_open_entry(source_parent.cluster, source.entry_offset, target_parent.cluster, target.entry_offset)
+    if old_data.len() > 0:
+        val _deferred = core._commit_file_unlink(target.cluster)
+    var removed = core._order_writes()
+    if removed.is_ok():
+        removed = _fat32_delete_entry(core, source_chain, source)
+    if removed.is_ok():
+        removed = core._order_writes()
     if removed.is_err():
+        core._changes_blocked = true
         return Err("replaced, but both names may exist: " + removed.unwrap_err())
-    core._order_writes()?
     if old_data.len() > 0 and _fat32_release_file(core, target.cluster, old_data).is_err():
         # Clusters that nothing uses are no reason to report a failed replace.
         return Ok(())
@@ -358,12 +451,14 @@ fn fat32_rename(mut core: Fat32Core, old_path: text, new_path: text) -> Result<(
     var done = _fat32_place_entry(core, room, entry)
     if done.is_ok():
         if moves_dir:
-            _fat32_set_parent(core, record.cluster, new_parent.cluster)
-        done = core._order_writes()
+            done = _fat32_set_parent(core, record.cluster, new_parent.cluster)
+        if done.is_ok():
+            done = core._order_writes()
     if done.is_ok():
         done = _fat32_mark_deleted(core, old_chain, record)
     core.invalidate_dentry_cache()
     if done.is_ok():
+        core._move_open_entry(old_parent.cluster, record.entry_offset, new_parent.cluster, room.slot)
         _fat32_end_rename(core, was_clean)
         return done
     # Two names for one file are a danger: deleting one frees the data of both.
@@ -372,11 +467,17 @@ fn fat32_rename(mut core: Fat32Core, old_path: text, new_path: text) -> Result<(
     # finishes what fails here.
     val now = core._read_dir_image(old_chain)
     if now.is_ok() and now.unwrap()[record.entry_offset] == 0xE5u8:
+        core._move_open_entry(old_parent.cluster, record.entry_offset, new_parent.cluster, room.slot)
         return Ok(())
-    if now.is_err() or core._write_dir_range(room.chain, room.slot, [0xE5u8]).is_err():
+    if now.is_err():
+        _fat32_park_handles(core, old_parent.cluster, record.entry_offset)
+    # The old first byte, not 0xE5: when the slot was the end of the directory,
+    # old bytes behind it would come back as names.
+    if now.is_err() or core._write_dir_range(room.chain, room.slot, [room.image[room.slot]]).is_err():
+        core._changes_blocked = true
         return Err("rename failed; both names may exist: " + done.unwrap_err())
-    if moves_dir:
-        _fat32_set_parent(core, record.cluster, old_parent.cluster)
+    if moves_dir and _fat32_set_parent(core, record.cluster, old_parent.cluster).is_err():
+        return Err("rename failed, and the directory's '..' is wrong now: " + done.unwrap_err())
     done
 
 fn _fat32_begin_rename(mut core: Fat32Core, chain: [u32], image: [u8], source: Fat32DirRecord) -> Result<bool, text>:
@@ -385,12 +486,13 @@ fn _fat32_begin_rename(mut core: Fat32Core, chain: [u32], image: [u8], source: F
     Everything written so far, the data of the source included, is on the disk
     before that. Returns whether the volume was clean.
     """
+    core._allow_changes()?
     core._set_no_rename_marks(false)?
     core._order_writes()?
     val state = core.read_fat_entry(1u32)?
-    val was_clean = (state & _FAT32_CLEAN_VOLUME) != 0u32
+    val was_clean = (state & FAT32_CLEAN_VOLUME) != 0u32
     if was_clean:
-        core.write_fat_entry(1u32, state - _FAT32_CLEAN_VOLUME)?
+        core.write_fat_entry(1u32, state - FAT32_CLEAN_VOLUME)?
         core._order_writes()?
     val flags = image[source.entry_offset + 12].to_i64() | _FAT32_RENAME_SOURCE
     core._write_dir_range(chain, source.entry_offset + 12, [flags.to_u8()])?
@@ -404,7 +506,7 @@ fn _fat32_end_rename(mut core: Fat32Core, was_clean: bool):
         return
     val state = core.read_fat_entry(1u32)
     if state.is_ok():
-        val _marked = core.write_fat_entry(1u32, state.unwrap() | _FAT32_CLEAN_VOLUME)
+        val _marked = core.write_fat_entry(1u32, state.unwrap() | FAT32_CLEAN_VOLUME)
 
 struct Fat32FoundEntry:
     directory: u32          # first cluster of the directory that holds it
@@ -414,10 +516,17 @@ struct Fat32FoundEntry:
 fn _fat32_is_rename_source(entry: Fat32FoundEntry) -> bool:
     (entry.bytes[12].to_i64() & _FAT32_RENAME_SOURCE) != 0
 
-fn _fat32_find_entries(mut core: Fat32Core, clusters: [u32]) -> Result<[Fat32FoundEntry], text>:
+struct Fat32Search:
+    entries: [Fat32FoundEntry]
+    complete: bool          # false when a damaged directory was passed over
+
+fn _fat32_find_entries(mut core: Fat32Core, clusters: [u32]) -> Result<Fat32Search, text>:
     """Every marked entry of the volume, and every entry with one of these first
-    clusters. A directory that cannot be read is an error: it could hide one."""
+    clusters. A directory that the disk cannot read is an error: it could hide
+    one. A damaged directory is passed over: nobody can reach the names in it."""
     var found: [Fat32FoundEntry] = []
+    var complete = true
+    core._device_failed = false
     var visited: Dict<i64, bool> = {}
     var directories: [u32] = [core.root_cluster]
     visited[core.root_cluster.to_i64()] = true
@@ -425,9 +534,15 @@ fn _fat32_find_entries(mut core: Fat32Core, clusters: [u32]) -> Result<[Fat32Fou
     while next < directories.len():
         val directory = directories[next]
         next = next + 1
-        val chain = core.follow_chain(directory)?
-        val image = core._read_dir_image(chain)?
-        var record = fat32_next_record(image, 0)
+        val chain = core.follow_chain(directory)
+        val read = if chain.is_ok(): core._read_dir_image(chain.unwrap()) else: Err(chain.unwrap_err())
+        if read.is_err():
+            if core._device_failed:
+                return Err(read.unwrap_err())
+            complete = false
+            continue
+        val image = read.unwrap()
+        var record = fat32_next_entry(image, 0)
         while not record.at_end:
             val marked = (image[record.entry_offset + 12].to_i64() & _FAT32_RENAME_SOURCE) != 0
             if marked or clusters.contains(record.cluster):
@@ -437,8 +552,8 @@ fn _fat32_find_entries(mut core: Fat32Core, clusters: [u32]) -> Result<[Fat32Fou
             if is_dir and record.cluster >= 2u32 and not visited.contains_key(record.cluster.to_i64()):
                 visited[record.cluster.to_i64()] = true
                 directories.push(record.cluster)
-            record = fat32_next_record(image, record.entry_offset + FAT32_ENTRY_BYTES)
-    Ok(found)
+            record = fat32_next_entry(image, record.entry_offset + FAT32_ENTRY_BYTES)
+    Ok(Fat32Search(entries: found, complete: complete))
 
 fn fat32_finish_cut_renames(mut core: Fat32Core):
     """Finish a rename or replace that was cut short.
@@ -447,154 +562,192 @@ fn fat32_finish_cut_renames(mut core: Fat32Core):
     that is marked as not clean is searched, and only entries that a rename
     marked are changed. A marked entry goes when exactly one other entry has
     the same data; else only its mark goes. An empty file has no data to
-    compare, so it stays.
+    compare, so it stays. When the other entry has no usable name, the marked
+    entry stays with its mark, which delete reads itself.
 
     The volume stays marked as not clean: clusters that no file uses can be left,
     and another system can have damaged it since. Only a disk checker knows. A
     note in FSInfo tells later mounts that no marked entry is left.
+
+    When a disk error leaves it open whether two names have the same data,
+    changes stay blocked. A damaged directory can hide the other name of a marked
+    entry; then the mark stays and no note is written, so that a mount after the
+    repair of that directory can tell.
     """
     val state = core.read_fat_entry(1u32)
-    if state.is_err() or (state.unwrap() & _FAT32_CLEAN_VOLUME) != 0u32 or core._no_rename_marks:
+    if state.is_err():
+        core._changes_blocked = true
+        return
+    core._changes_blocked = false
+    if (state.unwrap() & FAT32_CLEAN_VOLUME) != 0u32 or core._no_rename_marks:
         return
     val first_walk = _fat32_find_entries(core, [])
     if first_walk.is_err():
+        core._changes_blocked = true
         return
     var clusters: [u32] = []
-    for entry in first_walk.unwrap():
+    for entry in first_walk.unwrap().entries:
         if entry.record.cluster >= 2u32:
             clusters.push(entry.record.cluster)
     val second_walk = if clusters.len() == 0: first_walk else: _fat32_find_entries(core, clusters)
     if second_walk.is_err():
+        core._changes_blocked = true
         return
-    val entries = second_walk.unwrap()
+    val entries = second_walk.unwrap().entries
+    val complete = second_walk.unwrap().complete
     var finished = true
     for source in entries:
         if _fat32_is_rename_source(source):
-            if _fat32_finish_one_rename(core, source, entries).is_err():
+            if _fat32_finish_one_rename(core, source, entries, complete).is_err():
                 finished = false
     core.invalidate_dentry_cache()
-    if finished and core._order_writes().is_ok():
+    core._changes_blocked = not finished
+    if finished and complete and core._order_writes().is_ok():
         val _noted = core._set_no_rename_marks(true)
 
-fn _fat32_finish_one_rename(mut core: Fat32Core, source: Fat32FoundEntry, entries: [Fat32FoundEntry]) -> Result<(), text>:
+fn _fat32_finish_one_rename(mut core: Fat32Core, source: Fat32FoundEntry, entries: [Fat32FoundEntry], complete: bool) -> Result<(), text>:
     val chain = core.follow_chain(source.directory)?
     var users = 0
     var other_directory: u32 = 0u32
+    var other_offset: i64 = 0
     for entry in entries:
         if source.record.cluster >= 2u32 and entry.record.cluster == source.record.cluster:
             users = users + 1
             if not _fat32_is_rename_source(entry):
+                if entry.record.name == "":
+                    # Nobody can open the data by that name. This name stays, and
+                    # its mark protects the data when it is deleted.
+                    return Ok(())
                 other_directory = entry.directory
+                other_offset = entry.record.entry_offset
     if users == 2 and other_directory >= 2u32:
         if (source.record.attr & FAT32_ATTR_DIRECTORY) != 0u8:
-            _fat32_set_parent(core, source.record.cluster, other_directory)
-        return _fat32_mark_deleted(core, chain, source.record)
+            _fat32_set_parent(core, source.record.cluster, other_directory)?
+        # A handle of the replaced file keeps its old data, which has no name.
+        core._detach_other_files(other_directory, other_offset, source.record.cluster)
+        core._move_open_entry(source.directory, source.record.entry_offset, other_directory, other_offset)
+        return _fat32_delete_entry(core, chain, source.record)
+    if users < 2 and not complete:
+        return Ok(())
     val flags = source.bytes[12].to_i64() & (0xFF - _FAT32_RENAME_SOURCE)
     core._write_dir_range(chain, source.record.entry_offset + 12, [flags.to_u8()])
 
-fn _fat32_set_parent(mut core: Fat32Core, directory: u32, parent: u32):
-    """Correct the ".." of a directory that moved. An error is ignored: a
-    wrong ".." only matters to a disk checker."""
+fn _fat32_set_parent(mut core: Fat32Core, directory: u32, parent: u32) -> Result<(), text>:
+    """Correct the ".." of a directory that moved."""
     val own_chain: [u32] = [directory]
-    val own = core.read_cluster(directory)
-    if own.is_err():
-        return
-    val image = own.unwrap()
+    val image = core.read_cluster(directory)?
     val link = _fat32_parent_link(core, parent)
     if image[32] != 0x2Eu8 or image[33] != 0x2Eu8 or fat32_entry_cluster(image, 32) == link:
-        return
+        return Ok(())
     var dotdot: [u8] = []
     var i: i64 = 0
     while i < FAT32_ENTRY_BYTES:
         dotdot.push(image[32 + i])
         i = i + 1
-    val _written = core._write_dir_range(own_chain, 32, _fat32_entry_with_cluster(dotdot, link))
+    core._write_dir_range(own_chain, 32, _fat32_entry_with_cluster(dotdot, link))
 
-fn fat32_sync_entry_size(core: Fat32Core, start_cluster: u32, size: i64) -> Result<bool, text>:
-    """Write `size` back to the 32-bit size field of the directory entry whose
-    first cluster is `start_cluster`, and flush that directory cluster.
+fn fat32_check_entry(mut core: Fat32Core, of: OpenFile) -> Result<(), text>:
+    """Verify an open handle still has a directory entry before a growing write
+    allocates clusters. A file whose unlink is deferred needs no entry."""
+    if of.is_dir or (of.start_cluster >= 2u32 and core._file_unlink_is_deferred(of.start_cluster)):
+        return Ok(())
+    if of.entry_dir < 2u32:
+        if of.start_cluster < 2u32:
+            return Ok(())
+        val search = _fat32_find_entries(core, [of.start_cluster])?
+        for entry in search.entries:
+            if entry.record.cluster == of.start_cluster and (entry.record.attr & FAT32_ATTR_DIRECTORY) == 0u8:
+                return Ok(())
+        if not search.complete:
+            return Err("the file has lost its directory entry")
+        return Ok(())
+    core._device_failed = false
+    val chain = core.follow_chain(of.entry_dir)
+    val image = if chain.is_ok(): core._read_dir_image(chain.unwrap()) else: Err(chain.unwrap_err())
+    if image.is_err():
+        if core._device_failed:
+            return Err(image.unwrap_err())
+    else:
+        val bytes = image.unwrap()
+        val at = of.entry_offset
+        val held = if at + FAT32_ENTRY_BYTES <= bytes.len(): fat32_entry_cluster(bytes, at) else: 1u32
+        val is_file = held != 1u32 and bytes[at] != 0x00u8 and bytes[at] != 0xE5u8 and (bytes[at + 11] & 0x18u8) == 0u8
+        if is_file and (held == of.start_cluster or held == 0u32):
+            return Ok(())
+    if of.start_cluster < 2u32:
+        return Err("the file has lost its directory entry")
+    val search = _fat32_find_entries(core, [of.start_cluster])?
+    for entry in search.entries:
+        if entry.record.cluster == of.start_cluster and (entry.record.attr & FAT32_ATTR_DIRECTORY) == 0u8:
+            return Ok(())
+    Err("the file has lost its directory entry")
 
-    `fat32_write`/`fat32_close` track a file's length only in the in-memory
-    `OpenFile`; without this the on-disk entry keeps the 0 that `create_file`
-    stamped, and a later `open` builds a handle with size 0 so every read
-    returns empty even though the data clusters hold the bytes.
+fn fat32_cluster_has_entry(mut core: Fat32Core, cluster: u32) -> Result<bool, text>:
+    """True when any directory entry points at `cluster`, or when an incomplete
+    scan could hide one."""
+    if cluster < 2u32:
+        return Ok(true)
+    val search = _fat32_find_entries(core, [cluster])?
+    for entry in search.entries:
+        if entry.record.cluster == cluster:
+            return Ok(true)
+    Ok(not search.complete)
 
-    A cluster chain belongs to exactly one file in a valid FAT32 volume, so the
-    first cluster identifies the entry unambiguously and no parent-directory
-    bookkeeping has to be threaded through `OpenFile`. Subdirectories are
-    searched breadth-first via an explicit worklist.
-
-    Returns `Ok(false)` when no entry references the chain -- the lazy-allocation
-    case, where `fat32_write` allocated the first cluster itself and the entry
-    still records cluster 0.
-    """
-    if not core.mounted:
-        return Err("filesystem not mounted")
-    if start_cluster < 2:
-        return Ok(false)
-    if size < 0 or size > 4294967295:
+fn fat32_store_entry(mut core: Fat32Core, of: OpenFile) -> Result<(), text>:
+    """Write the first cluster and the size of an open file into its entry, in one
+    sector write. A file without a name has no entry."""
+    if of.size > 4294967295:
         return Err("file size out of FAT32 range")
-    val epc = (core.bytes_per_sector * core.sectors_per_cluster) / FAT32_DIR_ENTRY_SIZE
-    var worklist: [u32] = [core.root_cluster]
-    var wi = 0
-    while wi < worklist.len():
-        val dir_cluster = worklist[wi]
-        wi = wi + 1
-        val chain_rc = core.follow_chain(dir_cluster)
-        if chain_rc.is_err():
-            return match chain_rc:
-                Ok(_): Err("failed to follow directory chain")
-                Err(err): Err(err)
-        val chain = match chain_rc:
-            Ok(value): value
-            Err(err): return Err(err)
-        var ci = 0
-        var dir_done = false
-        while ci < chain.len() and not dir_done:
-            val cdata_rc = core.read_cluster(chain[ci])
-            if cdata_rc.is_err():
-                return match cdata_rc:
-                    Ok(_): Err("failed to read directory cluster")
-                    Err(err): Err(err)
-            var cdata = match cdata_rc:
-                Ok(value): value
-                Err(err): return Err(err)
-            var ei: u32 = 0
-            while ei < epc:
-                val off = (ei * FAT32_DIR_ENTRY_SIZE).to_i32()
-                val fb = cdata[off]
-                if fb == 0x00:
-                    dir_done = true
-                    ei = epc
-                    continue
-                if fb == 0xE5:
-                    ei = ei + 1
-                    continue
-                val attr = cdata[off + 11]
-                if attr == FAT32_ATTR_LONG_NAME:
-                    ei = ei + 1
-                    continue
-                val entry_cluster: u32 = cdata[off + 26].to_u32() |
-                    (cdata[off + 27].to_u32() << 8) |
-                    (cdata[off + 20].to_u32() << 16) |
-                    (cdata[off + 21].to_u32() << 24)
-                if (attr & FAT32_ATTR_DIRECTORY) != 0u8:
-                    if entry_cluster >= 2 and fb != 0x2E and not worklist.contains(entry_cluster):
-                        worklist.push(entry_cluster)
-                    ei = ei + 1
-                    continue
-                if entry_cluster == start_cluster:
-                    cdata[off + 28] = (size & 0xFF).to_u8()
-                    cdata[off + 29] = ((size >> 8) & 0xFF).to_u8()
-                    cdata[off + 30] = ((size >> 16) & 0xFF).to_u8()
-                    cdata[off + 31] = ((size >> 24) & 0xFF).to_u8()
-                    val wrc = core.write_cluster(chain[ci], cdata)
-                    if wrc.is_err():
-                        return match wrc:
-                            Ok(_): Err("failed to write directory cluster")
-                            Err(err): Err(err)
-                    core.invalidate_dentry_cache()
-                    return Ok(true)
-                ei = ei + 1
-            ci = ci + 1
-    Ok(false)
+    if of.is_dir or core._file_unlink_is_deferred(of.start_cluster):
+        return Ok(())
+    core._allow_changes()?
+    if of.entry_dir < 2u32:
+        return _fat32_store_size_by_cluster(core, of)
+    core._device_failed = false
+    val chain_res = core.follow_chain(of.entry_dir)
+    val image_res = if chain_res.is_ok(): core._read_dir_image(chain_res.unwrap()) else: Err(chain_res.unwrap_err())
+    if image_res.is_err():
+        if core._device_failed:
+            return Err(image_res.unwrap_err())
+        return _fat32_store_size_by_cluster(core, of)
+    val chain = chain_res.unwrap()
+    val image = image_res.unwrap()
+    val at = of.entry_offset
+    val held = if at + FAT32_ENTRY_BYTES <= image.len(): fat32_entry_cluster(image, at) else: 1u32
+    val is_file = held != 1u32 and image[at] != 0x00u8 and image[at] != 0xE5u8 and (image[at + 11] & 0x18u8) == 0u8
+    if not is_file or (held != of.start_cluster and held != 0u32):
+        # An error in a rename can have left the file under its other name.
+        return _fat32_store_size_by_cluster(core, of)
+    val entry = _fat32_entry_with_size(_fat32_entry_with_cluster(image.slice(at, at + FAT32_ENTRY_BYTES), of.start_cluster), of.size)
+    val written = core._write_dir_range(chain, at + 20, entry.slice(20, FAT32_ENTRY_BYTES))
+    core.invalidate_dentry_cache()
+    if written.is_err():
+        # The write can have reached the disk, so ask the disk.
+        val now = core._read_dir_image(chain)
+        if now.is_err() or now.unwrap().slice(at, at + FAT32_ENTRY_BYTES) != entry:
+            return written
+    Ok(())
+
+fn _fat32_entry_with_size(source: [u8], size: i64) -> [u8]:
+    var entry = source
+    for i in 0..4:
+        entry[28 + i] = ((size >> (i * 8)) & 0xFF).to_u8()
+    entry
+
+fn _fat32_store_size_by_cluster(mut core: Fat32Core, of: OpenFile) -> Result<(), text>:
+    """For a handle that does not know its entry: in a sound volume one entry has
+    this first cluster. A handle that was made from a cluster number has none."""
+    if of.start_cluster < 2u32:
+        return Err("the file has lost its directory entry")
+    val search = _fat32_find_entries(core, [of.start_cluster])?
+    var stored = false
+    for entry in search.entries:
+        if entry.record.cluster == of.start_cluster and (entry.record.attr & FAT32_ATTR_DIRECTORY) == 0u8:
+            val sized = _fat32_entry_with_size(entry.bytes, of.size)
+            val chain = core.follow_chain(entry.directory)?
+            core._write_dir_range(chain, entry.record.entry_offset + 28, sized.slice(28, FAT32_ENTRY_BYTES))?
+            stored = true
+    core.invalidate_dentry_cache()
+    if not stored and (of.entry_dir >= 2u32 or not search.complete):
+        return Err("the file has lost its directory entry")
+    Ok(())

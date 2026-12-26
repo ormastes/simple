@@ -59,6 +59,23 @@ complete, terminate TLS/H2 at a mature edge proxy and expose these servers on
 private HTTP/1.1 only. See the assessment:
 `doc/01_research/local/simple_enterprise_suite_assessment_2026-08-14.md` §3.
 
+A runtime error in a handler ends its worker. By default (`auto_supervise = true`
+in `ServerConfig`), `start()` runs a background supervisor thread that reads worker
+socket reports, closes the connections of a failed worker (those clients get no
+answer), and starts another worker automatically — even when the program calls
+neither `wait()` nor `supervise()`. `stop()` and `cancel()` cleanly stop and join
+the background supervisor thread together with all current workers. Callers that
+need deterministic manual supervision (for example with synthetic timestamps in
+tests) may set `config.auto_supervise = false` and call `wait()` or
+`server.supervise(now_ms)` directly. After 10 restarts in 60 seconds the next one
+waits. Each restart waits until the new worker is ready, at most 30 seconds; when
+that start fails, the next supervision pass sees it. `is_ready()` is false while a
+worker is missing.
+
+This works in the interpreter only. In a native program such an error ends the whole
+process, so run a native server under something that starts it again, for example a
+systemd service with `Restart=on-failure`.
+
 The async worker counts connections and shares by the address of the peer.
 Above half of a limit an address gets an eighth of it. Behind a proxy all clients
 have the address of the proxy, so name it in `trusted_proxies`: it may then use
@@ -87,6 +104,8 @@ below 16 KiB on HTTP/1.1 is not counted there; `max_connections` bounds those, a
 - `test/01_unit/lib/common/net/http_core_spec.spl` — core policy corpus.
 - `test/01_unit/lib/http_server/{parser_limits,path_safety,chunked_rejection}_spec.spl` — sync transport.
 - `test/01_unit/lib/nogc_async_mut/http_server/async_{parser_limits,path_safety,dynamic_dispatch}_spec.spl` — async transport.
+- `test/01_unit/lib/nogc_async_mut/http_server/websocket_endpoint_spec.spl` — WebSocket
+  endpoints, see `websocket_endpoints.md`.
 - `test/01_unit/lib/http/h2/h2_server_resource_policy_spec.spl` — HTTP/2
   production defaults and overflow-safe accumulation boundaries.
 - `test/03_system/app/enterprise/store_web_harden_spec.spl` — the store web

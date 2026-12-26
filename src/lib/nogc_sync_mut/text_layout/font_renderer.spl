@@ -910,7 +910,7 @@ fn _browser_default_font_live_store(cache_key: text, renderer: FontRenderer):
     _browser_default_font_live_keys = _browser_default_font_live_keys.push(cache_key)
     _browser_default_font_live_faces = _browser_default_font_live_faces.push(renderer)
 var _registered_selected_font_paths: [text] = []
-var _registered_selected_font_blobs: [[u8]] = []
+var _registered_selected_font_faces: [FontFaceBytes] = []
 var _browser_default_font_lock: Mutex? = None
 
 fn _browser_default_font_lock_acquire() -> Mutex:
@@ -1071,16 +1071,25 @@ fn _managed_face_load(ttf_path: text) -> FontFaceBytes:
     _browser_default_font_lock_release(store_lock)
     face
 
-fn _registered_selected_font_bytes(path: text) -> ([u8], bool):
+# Shared FontFaceBytes lookup: returning the class holder avoids copying the
+# whole font `[u8]` buffer on every lookup in compiled code (see FontFaceBytes
+# above).
+fn _registered_selected_font_face(path: text) -> (FontFaceBytes, bool):
     val active_lock = _browser_default_font_lock_acquire()
     var index: i64 = 0
     while index < _registered_selected_font_paths.len():
         if _registered_selected_font_paths[index] == path:
-            val blob = _registered_selected_font_blobs[index]
+            val face = _registered_selected_font_faces[index]
             _browser_default_font_lock_release(active_lock)
-            return (blob, true)
+            return (face, true)
         index = index + 1
     _browser_default_font_lock_release(active_lock)
+    (FontFaceBytes(bytes: []), false)
+
+fn _registered_selected_font_bytes(path: text) -> ([u8], bool):
+    val found = _registered_selected_font_face(path)
+    if found.1:
+        return (found.0.bytes, true)
     ([], false)
 
 # reason: exposes registered-bytes-only runtime mode predicate across text_layout facade.
@@ -1128,7 +1137,7 @@ pub fn font_renderer_use_registered_selected_bytes_only():
 fn _font_renderer_reset_registered_selected_bytes_for_test():
     """Reset process-global registered face state between unit scenarios."""
     _registered_selected_font_paths = []
-    _registered_selected_font_blobs = []
+    _registered_selected_font_faces = []
     _registered_selected_fonts_only = false
     _last_selected_registration_reason = ""
     clear_registered_selected_font_fixtures()
@@ -1174,15 +1183,16 @@ fn font_renderer_register_selected_bytes(path: text, blob: [u8]) -> bool:
         _last_selected_registration_reason = "identity"
         return false
     val active_lock = _browser_default_font_lock_acquire()
+    val face = FontFaceBytes(bytes: blob)
     var existing_index: i64 = 0
     while existing_index < _registered_selected_font_paths.len():
         if _registered_selected_font_paths[existing_index] == path:
-            _registered_selected_font_blobs[existing_index] = blob
+            _registered_selected_font_faces[existing_index] = face
             _browser_default_font_lock_release(active_lock)
             return true
         existing_index = existing_index + 1
     _registered_selected_font_paths = _registered_selected_font_paths.push(path)
-    _registered_selected_font_blobs = _registered_selected_font_blobs.push(blob)
+    _registered_selected_font_faces = _registered_selected_font_faces.push(face)
     _browser_default_font_lock_release(active_lock)
     true
 
@@ -1204,11 +1214,10 @@ fn _browser_default_font_rebuild_from_path(font_path: text) -> (FontRenderer, bo
     `_browser_default_font_load_with_path` used the first time this path was
     resolved: registered bytes first, then (unless registered-bytes-only is
     active) the runtime/dlopen TTF loader."""
-    val registered = _registered_selected_font_bytes(font_path)
-    val registered_blob = registered.0
-    if registered.1 and registered_blob.len() > 0:
+    val registered = _registered_selected_font_face(font_path)
+    if registered.1 and registered.0.bytes.len() > 0:
         var renderer = FontRenderer.new()
-        if renderer.try_load_selected_bytes(font_path, registered_blob):
+        if renderer._try_load_selected_face(font_path, registered.0):
             return (renderer, true)
     if not font_renderer_registered_selected_bytes_only():
         var renderer = FontRenderer.new()
@@ -1224,12 +1233,10 @@ fn _browser_default_font_load_with_path(family: text) -> (FontRenderer, text, bo
     val registered_only = font_renderer_registered_selected_bytes_only()
     val candidates = browser_font_candidates_for_family(family)
     for font_path in candidates:
-        val registered = _registered_selected_font_bytes(font_path)
-        val registered_blob = registered.0
-        val has_registered_blob = registered_blob.len() > 0
-        if has_registered_blob:
+        val registered = _registered_selected_font_face(font_path)
+        if registered.1 and registered.0.bytes.len() > 0:
             var renderer = FontRenderer.new()
-            if renderer.try_load_selected_bytes(font_path, registered_blob):
+            if renderer._try_load_selected_face(font_path, registered.0):
                 return (renderer, font_path, true)
         if not registered_only:
             var renderer = FontRenderer.new()
@@ -1923,12 +1930,10 @@ class FontRenderer:
         val registered_only = font_renderer_registered_selected_bytes_only()
         val candidates = browser_font_candidates_for_family(family)
         for font_path in candidates:
-            val registered = _registered_selected_font_bytes(font_path)
-            val registered_blob = registered.0
-            val has_registered_blob = registered_blob.len() > 0
-            if has_registered_blob:
+            val registered = _registered_selected_font_face(font_path)
+            if registered.1 and registered.0.bytes.len() > 0:
                 var renderer = FontRenderer.new()
-                if renderer.try_load_selected_bytes(font_path, registered_blob):
+                if renderer._try_load_selected_face(font_path, registered.0):
                     return renderer
             if not registered_only:
                 var renderer = FontRenderer.new()
@@ -2007,6 +2012,18 @@ class FontRenderer:
             self.selected_outline = unmanaged
         unmanaged_installed
 
+    # Shares the already-validated `FontFaceBytes` holder without copying the
+    # underlying font byte buffer (`selected_face` checks registry admission
+    # and binds the face directly, mirroring `_managed_face_load`).
+    me _try_load_selected_face(ttf_path: text, face: FontFaceBytes) -> bool:
+        if face.bytes.len() == 0:
+            return false
+        val rasterizer = FontRasterizer.selected_face(ttf_path, face.bytes)
+        val installed = self._try_install_ttf(rasterizer)
+        if installed:
+            self.selected_outline = face
+        installed
+
     me try_load_selected_bytes(ttf_path: text, blob: [u8]) -> bool:
         val rasterizer = FontRasterizer.load_selected_bytes(ttf_path, blob)
         val installed = self._try_install_ttf(rasterizer)
@@ -2030,8 +2047,8 @@ class FontRenderer:
         val local_path: text = selected_font_asset_local_path_for_identity(identity)
         if local_path == "":
             return false
-        val registered = _registered_selected_font_bytes(local_path)
-        registered.1 and self.try_load_selected_bytes(local_path, registered.0)
+        val registered = _registered_selected_font_face(local_path)
+        registered.1 and self._try_load_selected_face(local_path, registered.0)
 
     me clear_ttf():
         if val Some(rast) = self.ttf_rasterizer:
@@ -5684,20 +5701,17 @@ fn _resolve_selected_shaped_glyph_run(candidate: FontAssetCandidate, content: te
         candidate.local_path
     else:
         selected_font_asset_physical_path(candidate.local_path)
-    var font_blob: [u8] = []
     var parsed: Option<OtFont> = None
     if registered_only:
-        val registered = _registered_selected_font_bytes(candidate.local_path)
+        val registered = _registered_selected_font_face(candidate.local_path)
         if not registered.1:
             return _resolved_font_empty_shaped()
-        font_blob = registered.0
-        parsed = parse_offset_table(font_blob)
+        parsed = parse_offset_table(registered.0.bytes)
         if parsed == nil:
             return _resolved_font_empty_shaped()
     else:
         match _cached_shaped_font_asset(font_path):
             case Some(cached):
-                font_blob = cached.0
                 parsed = Some(cached.1)
             case None:
                 return _resolved_font_empty_shaped()
@@ -5757,7 +5771,7 @@ fn _resolve_selected_shaped_glyph_run(candidate: FontAssetCandidate, content: te
             valid = false
     val width = (total_advance + 0.5).floor().to_i32()
     val payload = draw_ir_glyph_run_payload(glyph_ids, xs, ys, clusters, valid and width >= 0)
-    _ResolvedShapedGlyphRun(valid: payload.valid, payload: payload, advances: if payload.valid: advances else: [], width: if payload.valid: width else: 0, pens_64: if payload.valid: pens_64 else: [], face_units: if payload.valid: _sfnt_blob_line_metric_units_for_path(font_path, font_blob) else: [])
+    _ResolvedShapedGlyphRun(valid: payload.valid, payload: payload, advances: if payload.valid: advances else: [], width: if payload.valid: width else: 0, pens_64: if payload.valid: pens_64 else: [], face_units: if payload.valid: _sfnt_blob_line_metric_units_for_path(font_path, parsed.?.blob) else: [])
 
 # ---------------------------------------------------------------------------
 # Front memo for resolved font metrics.

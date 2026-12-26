@@ -29,6 +29,9 @@ driver.close()
 use std.io.net_backend.{NetBackendCapabilities, net_backend_capabilities}
 use std.nogc_async_mut.io.time_ops.{sleep_ms, time_now_nanos}
 use std.nogc_async_mut.io.wait_rows.{WaitRows}
+use std.nogc_sync_mut.sffi.host_heap.{is_interpreter_runtime}
+use std.nogc_sync_mut.sffi.tcp.{io_tcp_socket_create, io_tcp_set_nonblocking, io_tcp_close, io_tcp_peer_addr, io_socket_connect_start}
+use std.nogc_sync_mut.io.udp.{io_udp_recv_from}
 
 val ERR_UNSUPPORTED: i64 = -38
 
@@ -43,7 +46,6 @@ pub val IO_LISTENER_OVER: i64 = 2
 
 # A refused listener is tried again after 100, 200, 400, 800 and 1600 ms.
 val _LISTENER_TRIES: i64 = 6
-val _LISTENER_PAUSES_MS: [i64] = [100, 200, 400, 800, 1600, 1600]
 
 # A row whose operation ended in the running poll; it is compacted at the end.
 val _OP_DONE: i64 = 0
@@ -113,8 +115,6 @@ fn io_sendfile_chunk_truncated_v1(requested: i64, available: i64) -> bool:
     would never complete. An empty requested transfer is not truncation."""
     requested > 0 and available <= 0
 
-@unsafe(reason: "raw UDP receive writes one bounded runtime buffer; nil means provider failure or no datagram", capabilities: [ffi])
-extern fn rt_io_udp_recv_from(fd: i64, size: i64) -> ([u8], text)?
 @unsafe(reason: "raw UDP send borrows packed bytes for the call; negative result means provider failure", capabilities: [ffi])
 extern fn rt_io_udp_send_to(fd: i64, data: [u8], addr: text) -> i64
 
@@ -159,6 +159,11 @@ pub fn probe_tcp_peer(fd: i64) -> TcpPeerProbe:
     unsafe(capabilities: [ffi]):
         code = rt_io_tcp_probe_peer(fd)
     tcp_peer_probe_from_code(code)
+
+@allow(primitive_api)  # reason: a raw loop number, as IoDriver.event_loop gives it
+pub fn close_event_loop(number: i64):
+    """Closes the loop of a driver whose thread failed and cannot do it."""
+    rt_event_loop_close(number)
 
 class IoDriver:
     _rows: WaitRows
@@ -386,6 +391,11 @@ class IoDriver:
                 return
             i = i + 1
 
+    @allow(primitive_api)  # reason: a raw loop number, as rt_event_loop_close takes it
+    pub fn event_loop() -> i64:
+        """The event loop that close() closes, negative while there is none."""
+        self._ev_fd
+
     me _ev_register_mode_raw(fd: i64, mode: i64) -> bool:
         if fd < 0:
             return true
@@ -451,7 +461,11 @@ class IoDriver:
         if left > 0 and left <= self._pause_of(self._refused_counts[at]): left else: 0
 
     fn _pause_of(count: i64) -> i64:
-        _LISTENER_PAUSES_MS[if count > _LISTENER_TRIES: _LISTENER_TRIES - 1 else: count - 1]
+        if count <= 1: 100
+        elif count == 2: 200
+        elif count == 3: 400
+        elif count == 4: 800
+        else: 1600
 
     # Registers a listener or a UDP socket, whose owner submits again after
     # each completion. While it pauses after a refusal, _retry_refused does it.
@@ -729,10 +743,38 @@ class IoDriver:
         var target = addr
         if port > 0:
             target = "{addr}:{port}"
-        return self._push_op(_OP_CONNECT, -1, 1000, target, 0, 0, 0, "", 0)
+        self.submit_connect_timeout(target, 1000)
 
+    # Connects to "a.b.c.d:port". The completion's result is the descriptor
+    # (blocking), or -1 when it failed; flags 1: it took longer than
+    # `timeout_ms`.
+    # Other operations go on meanwhile; only a host without non-blocking
+    # sockets or an event loop connects inside the next poll and blocks it.
     me submit_connect_timeout(addr: text, timeout_ms: i64) -> i64:
-        return self._push_op(_OP_CONNECT, -1, timeout_ms, addr, 0, 0, 0, "", 0)
+        val limit = if timeout_ms > 0: timeout_ms else: 1
+        # The interpreter's socket numbers are no descriptors, so the event
+        # loop cannot watch them.
+        val fd = if is_interpreter_runtime(): -1 else: io_tcp_socket_create(0)
+        if fd >= 0:
+            if io_tcp_set_nonblocking(fd, true):
+                # Says false while the connect is under way as well as when it
+                # failed; _try_row asks for the peer when the socket is ready,
+                # and an unconnected socket is ready at once.
+                io_socket_connect_start(fd, addr)
+                self._ev_register_write(fd)
+                if self._rows.registered_mode(fd) >= 0:
+                    return self._push_op(_OP_CONNECT, fd, 0, "", 0, 0, 0, "", self._now_ms() + limit)
+            self._close_connect_socket(fd)
+        self._push_op(_OP_CONNECT, -1, limit, addr, 0, 0, 0, "", 0)
+
+    # Gives up a connect under way: nobody else knows its descriptor yet.
+    me _close_connect_socket(fd: i64):
+        self._ev_deregister(fd)
+        io_tcp_close(fd)
+
+    # Row `row` is a connect that does not block.
+    fn _is_connecting(row: i64) -> bool:
+        self._rows.type_of(row) == _OP_CONNECT and self._rows.fd_of(row) >= 0
 
     me submit_recv(fd: i64, buf_size: i64) -> i64:
         self._ev_register_read(fd)
@@ -838,10 +880,11 @@ class IoDriver:
             return
         var wait = timeout_ms
         var now_ms: i64 = -1
-        # Only timers and operations that need no readiness are in this chain.
+        # Only timers, connects (each with its own time limit) and operations
+        # that need no readiness are in this chain.
         var i = self._rows.first_always()
         while i >= 0:
-            if self._rows.type_of(i) != _OP_TIMEOUT:
+            if self._rows.type_of(i) != _OP_TIMEOUT and not self._is_connecting(i):
                 return
             if now_ms < 0:
                 now_ms = self._now_ms()
@@ -914,7 +957,7 @@ class IoDriver:
         var now_ms: i64 = -1
         var scan = self._rows.first_always()
         while scan >= 0:
-            if self._rows.type_of(scan) == _OP_TIMEOUT:
+            if self._rows.type_of(scan) == _OP_TIMEOUT or self._is_connecting(scan):
                 if now_ms < 0:
                     now_ms = self._now_ms()
                 val rem = self._rows.time_of(scan) - now_ms
@@ -943,9 +986,10 @@ class IoDriver:
         var raw_count = 0
         if has_ev:
             raw_count = rt_event_loop_poll(self._ev_fd, 64, ev_timeout)
-            # Nothing happened: allocate nothing. Native code never frees the
-            # lists below, and an idle server comes here 100 times a second.
-            if raw_count <= 0 and self._rows.first_always() < 0 and self._ev_failed_fds.len() == 0:
+            # Nothing happened and no timer or connect deadline is due: allocate
+            # nothing. Native code never frees the lists below, and an idle
+            # server or a client polling a timer comes here often.
+            if raw_count <= 0 and not has_immediate and self._ev_failed_fds.len() == 0 and (not has_timer or self._now_ms() < min_timer_deadline_ms):
                 return 0
         var ready_fds: [i64] = []
         var ready_modes: [i64] = []
@@ -1044,6 +1088,22 @@ class IoDriver:
                     self._ev_complete_fd_interest(fd, oid)
                     self._complete_fd(oid, bres, 0, "", fd)
                     return true
+
+        elif ot == _OP_CONNECT and fd >= 0:
+            if self._is_write_ready(ready_fds, ready_modes, fd):
+                if (io_tcp_peer_addr(fd) ?? "") != "":
+                    self._ev_deregister(fd)
+                    io_tcp_set_nonblocking(fd, false)
+                    self._drop_recv_decoder(fd)
+                    self._complete_fd(oid, fd, 0, "", fd)
+                else:
+                    self._close_connect_socket(fd)
+                    self._complete_fd(oid, -1, 0, "", -1)
+                return true
+            if self._now_ms() >= self._rows.time_of(i):
+                self._close_connect_socket(fd)
+                self._complete_fd(oid, -1, 1, "", -1)
+                return true
 
         elif ot == _OP_CONNECT:
             val timeout = if self._rows.fd2_of(i) > 0: self._rows.fd2_of(i) else: 1
@@ -1190,11 +1250,9 @@ class IoDriver:
 
         elif ot == _OP_UDP_RECV:
             if (not has_ev) or self._is_read_ready(ready_fds, ready_modes, fd):
-                val udp_result = unsafe(capabilities: [ffi]):
-                    rt_io_udp_recv_from(fd, self._rows.size_of(i))
-                if udp_result != nil:
-                    val udp_data = udp_result.0
-                    val udp_addr = udp_result.1
+                if val datagram = io_udp_recv_from(fd, self._rows.size_of(i)):
+                    val udp_data = datagram.0
+                    val udp_addr = datagram.1
                     # Store raw bytes for binary-safe access via poll_recv_bytes
                     self._store_recv_bytes(oid, udp_data)
                     # Store addr in _c_data (text); callers use poll_recv_bytes
@@ -1252,6 +1310,11 @@ class IoDriver:
         val oid = self._c_id[index]
         self._load_recv_bytes(oid)
 
+    # Forgets the received blocks of this poll; poll_recv_bytes answers [] from
+    # now on. For a caller that has copied them.
+    me drop_recv_bytes():
+        self._c_recv_byte_data.clear()
+
     # ---- Cancel ----
 
     me cancel(op_id: i64) -> bool:
@@ -1259,6 +1322,8 @@ class IoDriver:
         if row < 0:
             return false
         self._drop_send_bytes(op_id)
+        if self._is_connecting(row):
+            self._close_connect_socket(self._rows.fd_of(row))
         # Without this the descriptor stays readable or writable in the
         # event loop and every later poll returns at once.
         if self._op_interest_mode(self._rows.type_of(row)) >= 0:
@@ -1289,6 +1354,9 @@ class IoDriver:
     # ---- Lifecycle ----
 
     me close():
+        for row in self._chain_rows(self._rows.first_always()):
+            if self._is_connecting(row):
+                self._close_connect_socket(self._rows.fd_of(row))
         self._rows.clear()
         self._c_id = []
         self._c_result = []

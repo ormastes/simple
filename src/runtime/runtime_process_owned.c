@@ -7055,6 +7055,47 @@ static WCHAR* owned_win_widen(const char* s) {
     return spl_win_utf8_to_wide(s, -1, 0, RT_OWNED_HOST_MALLOC, RT_OWNED_HOST_FREE, NULL);
 }
 
+/* Copy the parent environment into a double-NUL UTF-16 block while stripping
+ * _SIMPLE_STACK_SET (case-insensitive per Windows env rules), matching
+ * win_filtered_environment / win_piped_strip_stack_env_v1 in runtime_process.c.
+ * Returns NULL on OS/allocation failure or size overflow so callers fail closed
+ * instead of passing NULL to CreateProcessW and leaking the marker. */
+static WCHAR* owned_win_child_environment(void) {
+    static const WCHAR hidden[] = L"_SIMPLE_STACK_SET=";
+    const size_t hidden_len = sizeof(hidden) / sizeof(hidden[0]) - 1;
+    const size_t max_units = SIZE_MAX / sizeof(WCHAR);
+    LPWCH source = GetEnvironmentStringsW();
+    if (!source) return NULL;
+    size_t total = 0;
+    for (const WCHAR* entry = source; *entry; ) {
+        size_t len = wcslen(entry);
+        if (_wcsnicmp(entry, hidden, hidden_len) != 0) {
+            if (total > max_units - 2 || len >= max_units - 2 - total) {
+                FreeEnvironmentStringsW(source);
+                return NULL;
+            }
+            total += len + 1;
+        }
+        entry += len + 1;
+    }
+    /* Double-NUL terminator: allocate at least two NULs even when empty. */
+    size_t alloc_units = total == 0 ? 2 : total + 1;
+    WCHAR* filtered = (WCHAR*)RT_OWNED_HOST_CALLOC(alloc_units, sizeof(WCHAR));
+    if (filtered) {
+        WCHAR* out = filtered;
+        for (const WCHAR* entry = source; *entry; ) {
+            size_t len = wcslen(entry);
+            if (_wcsnicmp(entry, hidden, hidden_len) != 0) {
+                memcpy(out, entry, (len + 1) * sizeof(WCHAR));
+                out += len + 1;
+            }
+            entry += len + 1;
+        }
+    }
+    FreeEnvironmentStringsW(source);
+    return filtered;
+}
+
 static int owned_win_is_file(const WCHAR* p) {
     DWORD a = GetFileAttributesW(p);
     return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
@@ -7354,6 +7395,7 @@ static bool owned_win_run_bounded_v2_impl(const char* cmd, const char* const* ar
     char* cmdline = NULL;
     WCHAR* wcmdline = NULL;
     WCHAR* wapp = NULL;
+    WCHAR* env_block = NULL;
     LPPROC_THREAD_ATTRIBUTE_LIST attrs = NULL;
     PROCESS_INFORMATION pi;
     memset(&pi, 0, sizeof(pi));
@@ -7460,6 +7502,8 @@ static bool owned_win_run_bounded_v2_impl(const char* cmd, const char* const* ar
     /* Never fall back to CreateProcessW's own search (it includes the current
      * directory): an unresolved program is ENOENT. */
     if (!wapp) { rt_err = ENOENT; goto done; }
+    env_block = owned_win_child_environment();
+    if (!env_block) { rt_err = ENOMEM; goto done; }
 
     /* Inherit EXACTLY the three std handles. A bare bInheritHandles=TRUE hands
      * the child every inheritable handle in the process, so two concurrent
@@ -7498,8 +7542,9 @@ static bool owned_win_run_bounded_v2_impl(const char* cmd, const char* const* ar
      * grandchild that would otherwise escape the bound. */
     rt_win_suppress_crash_modal();
     if (!CreateProcessW(wapp, wcmdline, NULL, NULL, TRUE,
-                        EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_NO_WINDOW,
-                        NULL, NULL, &si.StartupInfo, &pi)) {
+                        EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_NO_WINDOW |
+                        CREATE_UNICODE_ENVIRONMENT,
+                        env_block, NULL, &si.StartupInfo, &pi)) {
         DWORD gle = GetLastError();
         rt_err = (gle == ERROR_FILE_NOT_FOUND || gle == ERROR_PATH_NOT_FOUND) ? ENOENT
                : (gle == ERROR_ACCESS_DENIED) ? EACCES
@@ -7674,6 +7719,7 @@ done:
     RT_OWNED_HOST_FREE(cmdline);
     RT_OWNED_HOST_FREE(wcmdline);
     RT_OWNED_HOST_FREE(wapp);
+    RT_OWNED_HOST_FREE(env_block);
     if (obs_v2) {
         if (!obs_v2->runtime_error) obs_v2->runtime_error = rt_err;
         rt_owned_v2_store_last(obs_v2);

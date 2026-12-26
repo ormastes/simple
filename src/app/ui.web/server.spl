@@ -4,6 +4,7 @@
 # for live updates. Watches the .ui.sdn file for changes.
 
 use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+use std.nogc_sync_mut.sffi.tcp.{io_tcp_probe_peer}
 use std.nogc_async_mut.concurrent.thread.{thread_spawn_with_args}
 use common.ui.widget.{UIState, UITree, UIEvent, UIMode}
 use nogc_sync_mut.ui.parse.sdn_tree.{parse_ui_to_tree}
@@ -23,13 +24,12 @@ use nogc_sync_mut.ui.parse.sdn_tree.{parse_ui_to_tree}
 use common.ui.state.{init_state}
 use app.ui.web.async_server.{AsyncWebServer, run_async_web_with_access_store}
 use app.ui.web.wm_bridge.{WmBridge}
-use app.ui.web.ui_routes.{dispatch_ui_route, ui_web_request_authorized, ui_web_resume_body_status}
+use app.ui.web.ui_routes.{dispatch_ui_route, ui_web_request_authorized, ui_web_resume_body_status, UiWsConnection, ui_ws_open}
 use app.ui.web.tls_serve_loop.{serve_tls, ConnStream}
 use app.ui.web.auth_params.{UI_WEB_MAX_REQUEST_HEAD_BYTES, ui_web_content_length, ui_web_body_exceeds_unauth_limit, ui_web_request_body_status, ui_web_auth_json_field, ui_web_ws_response_protocol, ui_web_ws_frame_payload_allowed, ui_web_request_id, ui_web_request_head_allowed, ui_web_request_line_allowed, ui_web_header_line_allowed, ui_web_json_security_headers, ui_web_static_script_security_headers, ui_web_html_security_headers}
 use app.ui.web.taskbar_runtime.{host_taskbar_runtime_enable, host_taskbar_runtime_hides_desktop, host_taskbar_runtime_hides_taskbar, host_taskbar_runtime_mode_name, host_taskbar_runtime_native_window_html}
 use app.ui.web.json.{state_to_json, widgets_to_json}
-use os.compositor.host_compositor_entry.{HostBackendKind}
-use os.compositor.simple_web_window_renderer.{simple_web_content_render_request_with_active_theme}
+use app.ui.web.web_content_render.{web_content_render_request_with_active_theme}
 use common.ui.web_render_api.{WEB_RENDER_TARGET_SIMPLE_WEB, web_render_full_html, web_render_ipc_json_with_html}
 use std.io_runtime.{env_get, file_exists, get_args, read_file, write_file}
 use nogc_sync_mut.ui.theme_package.{default_theme_id}
@@ -569,7 +569,7 @@ class WebServer:
     me push_ws_render(stream: TcpStream):
         """Render the current widget tree and push the legacy browser render frame."""
         val body = render_html_tree(self.state.tree.root_node(), self.state)
-        val req = simple_web_content_render_request_with_active_theme("", body, 0, 0)
+        val req = web_content_render_request_with_active_theme("", body)
         val full_html = web_render_full_html(req)
         val msg = web_render_ipc_json_with_html(req, full_html)
         send_ws_tcp_frame(stream, msg)
@@ -653,6 +653,7 @@ fn _simple_response_with_request_id(status: i32, content_type: text, body: text,
         405: "Method Not Allowed"
         413: "Payload Too Large"
         429: "Too Many Requests"
+        503: "Service Unavailable"
         _: "OK"
     var r = "HTTP/1.1 {status} {status_text}\r\n"
     r = "{r}Content-Type: {content_type}\r\n"
@@ -676,9 +677,6 @@ fn shared_wm_requested_web(args: [text], env_val: text) -> bool:
         if a == "--shared-wm":
             return true
     env_val == "1"
-
-fn shared_wm_backend_kind_web() -> HostBackendKind:
-    HostBackendKind.WebCanvas
 
 fn _shared_wm_requested(args: [text]) -> bool:
     val env_val = env_get("SIMPLE_UI_WEB_SHARED_WM") ?? ""
@@ -776,14 +774,65 @@ fn _write_temp_ui(path: text):
         "}\n"
     val _ = write_file(path, content)
 
+val WM_MAX_WS_CONNECTIONS: i64 = 128
+val WM_ACCEPT_IDLE_MS: i64 = 50
+val WM_ACCEPT_ACTIVE_MS: i64 = 5
+val WM_WS_FRAME_BATCH_MAX: i64 = 8
+val WM_WS_FRAME_TIMEOUT_MS: i64 = 5000
+
+fn _wm_route_path(path: text) -> text:
+    val idx = path.find("?")
+    if idx < 0:
+        return path
+    path.slice(0, idx)
+
 fn _wm_serve_loop(listener: TcpListener, session: UISession, access: UiWebAccess):
-    """Accept and dispatch connections for the shared WM server."""
-    loop:
-        match listener.accept():
-            Err(e):
-                print "Accept error: {e}"
+    """Accept HTTP connections and multiplex active WebSockets in one loop."""
+    var ws_conns: [UiWsConnection] = []
+    while listener.is_open():
+        var ws_had_work = false
+        if ws_conns.len() > 0:
+            var alive: [UiWsConnection] = []
+            for ws in ws_conns:
+                var keep = true
+                var frames = 0
+                while keep and frames < WM_WS_FRAME_BATCH_MAX:
+                    val peer = io_tcp_probe_peer(ws.tcp_fd)
+                    if peer == 1 or peer == 3:
+                        keep = false
+                    elif peer == 2:
+                        ws.arm_frame_timeout(WM_WS_FRAME_TIMEOUT_MS)
+                        val ok = ws.handle_one_frame()
+                        if ok:
+                            ws.clear_frame_timeout()
+                            frames = frames + 1
+                            ws_had_work = true
+                        else:
+                            keep = false
+                    else:
+                        break
+                if keep:
+                    alive.push(ws)
+                else:
+                    ws.close()
+            ws_conns = alive
+        val wait_ms = if ws_conns.len() == 0:
+            WM_ACCEPT_IDLE_MS
+        elif ws_had_work:
+            1
+        else:
+            WM_ACCEPT_ACTIVE_MS
+        match listener.accept_timeout(wait_ms):
+            Err(_):
+                pass_do_nothing("accept idle tick")
             Ok(stream):
-                _wm_serve_connection(stream, session, access)
+                val upgraded = _wm_handle_connection_step(stream, session, access, ws_conns.len())
+                if val Some(ws_conn) = upgraded:
+                    ws_conns.push(ws_conn)
+                else:
+                    val _closed = stream.close()
+    for ws in ws_conns:
+        ws.close()
 
 fn _wm_serve_connection(stream: TcpStream, session: UISession, access: UiWebAccess):
     """Answer one connection and close it, whichever way the handler returned."""
@@ -791,34 +840,43 @@ fn _wm_serve_connection(stream: TcpStream, session: UISession, access: UiWebAcce
     val closed = stream.close()
 
 fn _wm_handle_connection(stream: TcpStream, session: UISession, access: UiWebAccess):
-    """Handle one HTTP connection in the shared WM server."""
+    """Handle one HTTP connection in the shared WM server (blocking WS if upgraded)."""
+    if val Some(conn) = _wm_handle_connection_step(stream, session, access, 0):
+        while conn.handle_one_frame():
+            pass_do_nothing("continue reading WebSocket frames")
+
+fn _wm_handle_connection_step(stream: TcpStream, session: UISession, access: UiWebAccess, ws_open_count: i64) -> UiWsConnection?:
+    """Handle one HTTP connection in the shared WM server.
+    Returns Some(UiWsConnection) only when a /ui/ws upgrade succeeded and the
+    caller should keep and poll the socket; returns None on all other paths
+    (including refusals and errors) so the caller closes the stream."""
     stream.limit_client_time()
     match _wm_read_head(stream):
         Err(e):
             if e == "request_head_too_large":
                 val too_large = _simple_response(413, "application/json", "{\"error\": \"request_head_too_large\"}")
                 stream.write_text(too_large)
-            return
+            return None
         Ok(parsed):
             val method = parsed.0
             val path = parsed.1
             val headers = parsed.2
             val initial_body = parsed.3
             if method == "" or path == "":
-                return
+                return None
 
             val refusal = access.refusal(headers)
             if refusal != "":
                 stream.write_text(ui_web_refused(refusal))
-                return
+                return None
 
             if path == "/ui/login" and method == "POST":
                 _wm_handle_login(stream, headers, initial_body, access)
-                return
+                return None
 
             if (path == "/" or path == "/index.html" or path.starts_with("/wm/native_window")) and not access.page_allowed(headers, web_server_time_ms()):
                 stream.write_text(ui_web_login_page_response())
-                return
+                return None
 
             if path == "/" or path == "/index.html":
                 val payload = _decorate_host_shell_html(
@@ -826,25 +884,25 @@ fn _wm_handle_connection(stream: TcpStream, session: UISession, access: UiWebAcc
                 )
                 val response = _simple_response(200, "text/html", payload)
                 stream.write_text(response)
-                return
+                return None
 
             if path == "/wm.js":
                 val wm_js = read_file("src/app/ui.web/wm.js")
                 val response = _simple_response(200, "application/javascript", wm_js)
                 stream.write_text(response)
-                return
+                return None
 
             if path == "/retained_renderer.js":
                 val renderer_js = read_file("src/app/ui.web/retained_renderer.js")
                 val response = _simple_response(200, "application/javascript", renderer_js)
                 stream.write_text(response)
-                return
+                return None
 
             if path.starts_with("/wm/native_window"):
                 val body = _native_window_html(path)
                 val response = _simple_response(200, "text/html", body)
                 stream.write_text(response)
-                return
+                return None
 
             if path.starts_with("/ui/"):
                 var body = initial_body
@@ -853,26 +911,33 @@ fn _wm_handle_connection(stream: TcpStream, session: UISession, access: UiWebAcc
                     if body_status == "invalid_request_framing":
                         val bad_framing = _simple_response(400, "application/json", "{\"error\": \"invalid_request_framing\"}")
                         stream.write_text(bad_framing)
-                        return
+                        return None
                     if body_status == "request_body_too_large":
                         val too_large = _simple_response(413, "application/json", "{\"error\": \"request_body_too_large\"}")
                         stream.write_text(too_large)
-                        return
+                        return None
                     if val arrived = _wm_read_remaining_body(stream, headers, body):
                         body = arrived
                     else:
                         stream.write_text(ui_web_no_body())
-                        return
+                        return None
                 if path == "/ui/resume" and method == "POST":
                     _wm_handle_resume(stream, path, headers, body, access)
-                    return
+                    return None
+                if _wm_route_path(path) == "/ui/ws" and method == "GET":
+                    if ws_open_count >= WM_MAX_WS_CONNECTIONS:
+                        val busy = _simple_response(503, "application/json", "{\"error\": \"too_many_connections\"}")
+                        stream.write_text(busy)
+                        return None
+                    return ui_ws_open(ConnStream.from_tcp(stream), path, headers, session, access.guard, access.secret)
                 val handled = dispatch_ui_route(path, method, headers, body, ConnStream.from_tcp(stream), session, access.guard, access.secret)
                 if handled:
-                    return
+                    return None
 
             # 404 fallback
             val not_found = _simple_response(404, "application/json", "{\"error\": \"not_found\"}")
             stream.write_text(not_found)
+            None
 
 fn _wm_read_head(stream: TcpStream) -> Result<(text, text, text, text), text>:
     var raw = ""

@@ -1,0 +1,35 @@
+# @platform: linux
+# The session is a struct: a name bound in a match arm is a copy, so the new
+# count has to go back into the backend.
+use std.spec.*
+use std.nogc_async_mut.replay.qemu_replay.{QemuReplayBackend}
+use std.nogc_sync_mut.replay.types.{ReplaySessionInfo, ReplayMode, Arch}
+use std.nogc_sync_mut.qemu.{QmpClient}
+use std.nogc_sync_mut.service.extern.{rt_unix_socket_listen, rt_unix_socket_accept, rt_unix_socket_connect}
+use std.nogc_sync_mut.sffi.fs.{fd_write, fd_close}
+use std.nogc_async_mut.io.process_ops.{shell}
+
+describe "QemuReplayBackend":
+    it "counts saved checkpoints in its session":
+        val folder = shell("mktemp -d").stdout.trim()
+        val path = "{folder}/qmp.sock"
+        val listener = rt_unix_socket_listen(path, 1)
+        val client = rt_unix_socket_connect(path)
+        val server = rt_unix_socket_accept(listener)
+        expect(listener).to_be_greater_than(0)
+        expect(client).to_be_greater_than(0)
+        expect(server).to_be_greater_than(0)
+
+        var backend = QemuReplayBackend.create()
+        backend.qmp = Some(QmpClient(socket_path: path, fd: client))
+        backend.session = Some(ReplaySessionInfo(session_id: "s", mode: ReplayMode.Record, arch: Arch.X86_64,
+            trace_path: "", checkpoint_count: 0))
+        val answer = "{{\"return\": {{}}}}\n"
+        for name in ["one", "two"]:
+            val _ = fd_write(server, answer, answer.byte_len())
+            expect(backend.save_checkpoint(name).is_ok()).to_equal(true)
+        val session = backend.session_info().unwrap()
+        expect(session.checkpoint_count).to_equal(2)
+        for fd in [client, server, listener]:
+            val _ = fd_close(fd)
+        val _ = shell("rm -f '{path}'; rmdir '{folder}'")

@@ -20,13 +20,14 @@ use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
 use compiler.common.diagnostics.span.{Span}
 use compiler.backend.backend_types.*
 use compiler.backend.env.{EvalContext, ResolvedBinding}
-use compiler.backend.interpreter.{InterpreterBackendImpl, hir_block_needs_scope, interp_enum_discriminant_raw, interp_hir_expr_block_discriminant, interp_hir_expr_unsigned, interp_hir_expr_unsigned_ctx, interp_int_to_f64, interp_trace_enabled, interp_u64_to_text, resolve_sym_name}
-use compiler.backend.interpreter_binop.{interp_repeat_text, interp_u64_order, interp_mixed_order}
-use compiler.backend.interpreter_optional.{interp_is_accessor_call, interp_read_accessor, interp_read_option, interp_absent, interp_hir_type_name}
-use compiler.backend.interpreter_places.{interp_string_segments, interp_receiver_is_temporary, interp_changed_base, interp_opened_base, interp_with_base, interp_receiver_write_back_enter, interp_receiver_write_back_exit, interp_hir_expr_with_kind, interp_end_element_base, interp_is_last_call}
+use compiler.backend.interpreter.{InterpreterBackendImpl, hir_block_needs_scope, interp_block_tail_expr, interp_enum_discriminant_raw, interp_hir_expr_block_discriminant, interp_hir_expr_unsigned, interp_hir_expr_unsigned_ctx, interp_int_to_f64, interp_trace_enabled, interp_u64_to_text, resolve_sym_name}
+use compiler.backend.interpreter_binop.{interp_mixed_order, interp_repeat_text, interp_u64_order}
+use compiler.backend.interpreter_optional.{interp_goes_to_optional_place, interp_is_accessor_call, interp_is_option, interp_mark_opens_element, interp_open_accessor, interp_open_number, interp_open_operand, interp_open_scalar, interp_present_inner, interp_read_accessor, interp_read_option, interp_absent, interp_hir_type_name, enum_pattern_takes_present_v1}
+use compiler.hir.presence_tested_symbols_v1.{hir_option_method_name_v1}
+use compiler.backend.interpreter_places.{interp_string_segments, interp_receiver_is_temporary, interp_changed_base, interp_opened_base, interp_with_base, interp_receiver_write_back_enter, interp_receiver_write_back_exit, interp_hir_expr_with_kind, interp_end_element_base, interp_is_last_call, interp_untyped_sources, interp_type_is_concrete}
 use compiler.backend.interpreter_place_args.{interp_pure_or_lit_arg}
 use std.common.string_core.{char_from_code_inline, text_count_non_overlapping}
-use compiler.backend.interpreter_calls.{interp_float_place, interp_value_type_identity, interp_fn_has_copyout_param, interp_copyout_pin_candidate, interp_copyout_prepin_needed, interp_copyout_index_is_plain, interp_scope_binding_owner, interp_guest_enum_identity, interp_lent_tail_clear, interp_lent_tail_take, interp_xfer_clear, interp_call_publish, interp_no_plan, interp_note_val_struct_replacement, interp_wrap_narrow_result, interp_narrow_init}
+use compiler.backend.interpreter_calls.{interp_float_place, interp_check_scalar_place_v1, interp_one_level_v1, interp_value_type_identity, interp_fn_has_copyout_param, interp_copyout_pin_candidate, interp_copyout_prepin_needed, interp_copyout_index_is_plain, interp_scope_binding_owner, interp_guest_enum_identity, interp_lent_tail_clear, interp_lent_tail_take, interp_xfer_clear, interp_call_publish, interp_no_plan, interp_note_val_struct_replacement, interp_wrap_narrow_result, interp_narrow_init}
 use std.common.math.math.{
     math_abs, math_cbrt, math_clamp, math_cos, math_exp, math_hypot,
     math_max, math_min, math_pow, math_round, math_sin, math_sqrt,
@@ -270,27 +271,32 @@ fn _interp_value_order_kind(v: Value) -> i64:
         case Value.String(_): 3
         case _: 0
 
-fn _interp_minmax_value(elements: [Value], find_max: bool, unsigned_int: bool, span: Span) -> Result<Value, BackendError>:
-    val method = if find_max: "max" else: "min"
+fn _interp_minmax_refused(method: text, span: Span) -> Result<Value, BackendError>:
+    Err(BackendError.runtime_error("array.{method}() over an element type without an order (integer, float and text elements have one); write the loop", Some(span)))
+
+fn _interp_minmax_value(elements: [Value], method: text, unsigned: bool, span: Span) -> Result<Value, BackendError>:
+    """A `T?`, as `first` and `last` (decision 45). A word above the i64 range
+    is a negative `Value.Int`: `unsigned` orders it as a u64."""
     if elements.len() == 0:
-        return Ok(Value.Nil)
+        return Ok(backend_value_option_v1(None))
     val first_kind = _interp_value_order_kind(elements[0])
     if first_kind == 0:
-        return Err(BackendError.type_error("unsupported in stage2: array.{method}() over a non-orderable or optional element type (only integer, float and text elements are ordered); write the loop", Some(span)))
+        return _interp_minmax_refused(method, span)
+    val find_max = method == "max"
     var best = elements[0]
     var i = 1
     while i < elements.len():
         val cur = elements[i]
         val cur_kind = _interp_value_order_kind(cur)
         if cur_kind == 0:
-            return Err(BackendError.type_error("unsupported in stage2: array.{method}() over a non-orderable or optional element type (only integer, float and text elements are ordered); write the loop", Some(span)))
+            return _interp_minmax_refused(method, span)
         if cur_kind != first_kind:
             return Err(BackendError.type_error("array.{method}() requires homogeneous orderable elements; write the loop", Some(span)))
-        val better = if find_max: _interp_value_lt(best, cur, unsigned_int) else: _interp_value_lt(cur, best, unsigned_int)
+        val better = if find_max: _interp_value_lt(best, cur, unsigned) else: _interp_value_lt(cur, best, unsigned)
         if better:
             best = cur
         i = i + 1
-    Ok(best)
+    Ok(interp_read_option(best))
 
 fn interp_type_is_optional(t: HirType) -> bool:
     match t.kind:
@@ -1312,11 +1318,11 @@ impl InterpreterBackendImpl:
     fn eval_for_bounded_range(var_: SymbolId, start: HirExpr, end: HirExpr, inclusive: bool, step: HirExpr?, body: HirBlock, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
         """Stream a bounded integer range in `for` without materializing `[Value]`."""
         val name = resolve_sym_name(var_, ctx)
-        val lo = self.eval_expr(start, ctx)?
-        val hi = self.eval_expr(end, ctx)?
+        val lo = interp_open_number(interp_open_accessor(start, self.eval_expr(start, ctx)?, ctx)?, start.span)?
+        val hi = interp_open_number(interp_open_accessor(end, self.eval_expr(end, ctx)?, ctx)?, end.span)?
         var by: i64 = 1
         if step.?:
-            match self.eval_expr(step.unwrap(), ctx)?:
+            match interp_open_number(self.eval_expr(step.unwrap(), ctx)?, span)?:
                 case Value.Int(n): by = n
                 case _: return Err(BackendError.type_error("range step must be an integer", Some(span)))
         if by == 0:
@@ -1366,11 +1372,11 @@ impl InterpreterBackendImpl:
         # Ranges outside `for` (e.g. list comprehensions) materialize as an int array.
         if not start.? or not end.?:
             return Err(BackendError.not_implemented("open-ended range"))
-        val lo = self.eval_expr(start.unwrap(), ctx)?
-        val hi = self.eval_expr(end.unwrap(), ctx)?
+        val lo = interp_open_number(interp_open_accessor(start.unwrap(), self.eval_expr(start.unwrap(), ctx)?, ctx)?, span)?
+        val hi = interp_open_number(interp_open_accessor(end.unwrap(), self.eval_expr(end.unwrap(), ctx)?, ctx)?, span)?
         var by: i64 = 1
         if step.?:
-            match self.eval_expr(step.unwrap(), ctx)?:
+            match interp_open_number(self.eval_expr(step.unwrap(), ctx)?, span)?:
                 case Value.Int(n): by = n
                 case _: return Err(BackendError.type_error("range step must be an integer", Some(span)))
         if by == 0:
@@ -1414,6 +1420,7 @@ impl InterpreterBackendImpl:
         match pattern.kind:
             case HirPatternKind.Wildcard: Ok(true)
             case HirPatternKind.Literal(lit):
+                if lit.kind == HirExprKind.NilLit: return Ok(interp_absent(value))
                 val lv = self.eval_expr(lit, ctx)?
                 Ok(self.values_equal(value, lv))
             case HirPatternKind.Binding(symbol, _):
@@ -1439,13 +1446,31 @@ impl InterpreterBackendImpl:
     fn eval_match(scrutinee: HirExpr, arms: [HirMatchArm], ctx: EvalContext, span: Span, discard: bool) -> Result<Value, BackendError>:
         """`discard`: the match's value is discarded (a statement-level match),
         so each arm body runs with discard_tail (eval_discarded_expr)."""
-        val sv = self.eval_expr(scrutinee, ctx)?
+        # A written `x.?` as the subject is the value or nil, as in `val v = x.?`.
+        val sv = match scrutinee.kind:
+            case HirExprKind.ExistsCheck(_): self.eval_let_init(-1, scrutinee.type_, scrutinee, false, ctx)?
+            case _: self.eval_expr(scrutinee, ctx)?
+        val sv_present = match sv:
+            case Value.Option(sv_inner): sv_inner.is_some()
+            case _: false
         val sv_not_absent = not interp_absent(sv)
+        # `match xs.pop():` over a `[T]` array: a literal, binding or guarded
+        # arm sees the element (decision 21), a `None` / `Some(x)` arm the
+        # option. Only an option scrutinee pays for the test.
+        var elem_sv = sv
+        var elem_seen = false
+        if interp_is_option(sv) and interp_is_accessor_call(scrutinee):
+            if interp_mark_opens_element(ctx.env.take_array_accessor()):
+                elem_seen = true
+                if sv_present:
+                    elem_sv = interp_present_inner(sv)
+        elif ctx.env.array_accessor != "":
+            ctx.env.take_array_accessor()
         for arm in arms:
             val arm_t: HirMatchArm = arm
             val enum_mismatch = match arm_t.pattern.kind:
                 case HirPatternKind.Enum(pat_type, variant, _payload):
-                    if self.enum_pattern_head_matches(variant, sv):
+                    if enum_pattern_takes_present_v1(pat_type, variant) or self.enum_pattern_head_matches(variant, sv):
                         false
                     elif variant == "Some":
                         val pat_name = interp_hir_type_name(pat_type, ctx)
@@ -1471,16 +1496,32 @@ impl InterpreterBackendImpl:
                 case HirPatternKind.Enum(_type, _variant, payload): not payload.?
                 case _: false
             if no_bind_pat:
-                var hit = self.pattern_binds(arm_t.pattern, sv, ctx, span)?
+                val no_bind_sv = match arm_t.pattern.kind:
+                    case HirPatternKind.Literal(_): elem_sv
+                    case _: sv
+                var hit = self.pattern_binds(arm_t.pattern, no_bind_sv, ctx, span)?
                 if hit and arm_t.has_guard:
                     val guard_val: Value = self.eval_expr(arm_t.guard, ctx)?
                     hit = guard_val.is_truthy()
                 if hit:
                     return self.eval_block_mode(arm_t.body, ctx, discard)
             else:
+                var bind_sv = sv
+                if elem_seen:
+                    match arm_t.pattern.kind:
+                        case HirPatternKind.Binding(bind_sym, _):
+                            # `case None` (see above) keeps the option. On an
+                            # empty array elem_sv is the absent option still: a
+                            # bare name takes it without a stop, as on the seed.
+                            # A name that the arm tests or hands to a `T?`
+                            # place keeps the option too (decision 21).
+                            if resolve_sym_name(bind_sym, ctx) != "None" and not interp_goes_to_optional_place(bind_sym.id, ctx):
+                                bind_sv = elem_sv
+                        case HirPatternKind.Or(_): bind_sv = elem_sv
+                        case _: ()
                 ctx.env.push_scope()
                 var hit = false
-                match self.pattern_binds(arm_t.pattern, sv, ctx, span):
+                match self.pattern_binds(arm_t.pattern, bind_sv, ctx, span):
                     case Ok(matched): hit = matched
                     case Err(err):
                         ctx.env.pop_scope()
@@ -1615,6 +1656,14 @@ impl InterpreterBackendImpl:
         val raw_recv = self.eval_expr(receiver, ctx)?
         var recv = match raw_recv:
             case Value.Ref(_, _): self.deref_value(raw_recv, ctx)
+            # `xs.min().floor()`: a method of the element (decision 21).
+            case Value.Option(_):
+                if hir_option_method_name_v1(method_name):
+                    if ctx.env.array_accessor != "":
+                        ctx.env.take_array_accessor()
+                    raw_recv
+                else:
+                    interp_open_scalar(interp_open_accessor(receiver, raw_recv, ctx)?)
             case _: raw_recv
         # Fast path for zero-arg hot queries (skip allocating `a: [Value]`).
         val n_args = args.len()
@@ -1870,8 +1919,10 @@ impl InterpreterBackendImpl:
                         if a.len() == 1:
                             match a[0]:
                                 case Value.String(sep):
-                                    var parts: [text] = []
                                     val n_els = elements.len()
+                                    if n_els > 0 and self.receiver_has_optional_element_for_join(receiver, ctx, 0):
+                                        return Err(BackendError.runtime_error("join needs text elements", Some(span)))
+                                    var parts: [text] = []
                                     var ji = 0
                                     while ji < n_els:
                                         match elements[ji]:
@@ -2140,15 +2191,15 @@ impl InterpreterBackendImpl:
                     case "min":
                         if a.len() == 0:
                             if self.receiver_array_elem_is_optional(receiver, ctx):
-                                return Err(BackendError.type_error("unsupported in stage2: array.min() over a non-orderable or optional element type (only integer, float and text elements are ordered); write the loop", Some(span)))
-                            val unsigned_elems = self.receiver_array_elem_is_unsigned(receiver, ctx)
-                            return _interp_minmax_value(elements, false, unsigned_elems, span)
+                                return _interp_minmax_refused(method_name, span)
+                            ctx.env.mark_array_accessor("min")
+                            return _interp_minmax_value(elements, method_name, self.receiver_array_elem_is_unsigned(receiver, ctx), span)
                     case "max":
                         if a.len() == 0:
                             if self.receiver_array_elem_is_optional(receiver, ctx):
-                                return Err(BackendError.type_error("unsupported in stage2: array.max() over a non-orderable or optional element type (only integer, float and text elements are ordered); write the loop", Some(span)))
-                            val unsigned_elems = self.receiver_array_elem_is_unsigned(receiver, ctx)
-                            return _interp_minmax_value(elements, true, unsigned_elems, span)
+                                return _interp_minmax_refused(method_name, span)
+                            ctx.env.mark_array_accessor("max")
+                            return _interp_minmax_value(elements, method_name, self.receiver_array_elem_is_unsigned(receiver, ctx), span)
                     case "all_truthy":
                         if a.len() == 0:
                             for el in elements:
@@ -2253,21 +2304,25 @@ impl InterpreterBackendImpl:
                                 if hit.is_some():
                                     return Ok(hit.unwrap())
                                 return Ok(a[1])
+                            if interp_absent(a[0]):
+                                return Err(BackendError.runtime_error("dictionary key is absent", Some(span)))
                     case "contains_key" | "has" | "contains":
                         if a.len() == 1:
                             val hk: text? = backend_dict_key_encode_v1(a[0])
                             if hk.is_some():
                                 return Ok(backend_value_bool_v1(entries.has(hk.unwrap())))
+                            if interp_absent(a[0]):
+                                return Err(BackendError.runtime_error("dictionary key is absent", Some(span)))
                     case _: ()
             case Value.Int(n):
                 # Integers are i64 in the interpreter: same-width casts are identity.
                 match method_name:
                     case "to_text":
-                        if self.expr_is_unsigned_int(receiver, ctx):
+                        if n < 0 and self.expr_is_unsigned_int(receiver, ctx):
                             return Ok(backend_value_string_v1(interp_u64_to_text(n)))
                         return Ok(backend_value_string_v1(n.to_text()))
                     case "to_string":
-                        if self.expr_is_unsigned_int(receiver, ctx):
+                        if n < 0 and self.expr_is_unsigned_int(receiver, ctx):
                             return Ok(backend_value_string_v1(interp_u64_to_text(n)))
                         return Ok(backend_value_string_v1(n.to_text()))
                     case "chr" | "to_char":
@@ -2293,13 +2348,13 @@ impl InterpreterBackendImpl:
                         case Value.Int(m):
                             match method_name:
                                 case "min":
-                                    val recv_u = self.expr_is_unsigned_int(receiver, ctx)
-                                    val arg_u = self.expr_is_unsigned_int(args[0].value, ctx)
+                                    val recv_u = n < 0 and self.expr_is_unsigned_int(receiver, ctx)
+                                    val arg_u = m < 0 and self.expr_is_unsigned_int(args[0].value, ctx)
                                     val ord = interp_mixed_order(n, recv_u, m, arg_u)
                                     return Ok(backend_value_int_v1(if ord < 0: n else: m))
                                 case "max":
-                                    val recv_u = self.expr_is_unsigned_int(receiver, ctx)
-                                    val arg_u = self.expr_is_unsigned_int(args[0].value, ctx)
+                                    val recv_u = n < 0 and self.expr_is_unsigned_int(receiver, ctx)
+                                    val arg_u = m < 0 and self.expr_is_unsigned_int(args[0].value, ctx)
                                     val ord = interp_mixed_order(n, recv_u, m, arg_u)
                                     return Ok(backend_value_int_v1(if ord > 0: n else: m))
                                 case "fdiv":
@@ -2401,6 +2456,17 @@ impl InterpreterBackendImpl:
             if method_name == "is_none": return Ok(backend_value_bool_v1(absent))
             if absent: return Err(BackendError.runtime_error("unwrap of None", Some(span)))
             return Ok(recv)
+        if a.len() == 1 and (method_name == "expect" or method_name == "unwrap_or") and interp_receiver_statically_optional(receiver, ctx):
+            match recv:
+                case Value.Nil:
+                    if method_name == "unwrap_or":
+                        return Ok(a[0])
+                    val expect_msg = match a[0]:
+                        case Value.String(ms): ms
+                        case _: "expect of None"
+                    return Err(BackendError.runtime_error(expect_msg, Some(span)))
+                case _:
+                    return Ok(recv)
         # A user type's method the frontend left Unresolved (e.g. an imported
         # type's instance method): call `Type::method` with the receiver first.
         var with_self: [Value] = [recv]
@@ -2511,7 +2577,9 @@ impl InterpreterBackendImpl:
         field or index) and return it. Mirrors MIR lower_desugared_plus_merge_v1.
         A Dict receiver has no `+` and fails as `invalid operands for +`.
         Bug: doc/08_tracking/bug/hir_interp_desugared_merge_unresolved_2026-12-01.md"""
-        val other = self.eval_expr(addend, ctx)?
+        if interp_is_option(recv):
+            return self.eval_desugared_plus_merge(receiver, interp_open_operand(recv, span)?, addend, ctx, span)
+        val other = interp_open_operand(self.eval_expr(addend, ctx)?, addend.span)?
         var add_owner = ""
         match recv:
             case Value.Object(ov): add_owner = ctx.env.store.class_name_of(ov.handle)
@@ -2527,6 +2595,8 @@ impl InterpreterBackendImpl:
         else:
             val scalar_sum = self.eval_binop(HirBinOp.Add, recv, other, span, interp_hir_expr_unsigned(receiver), interp_hir_expr_unsigned(addend))
             sum = interp_wrap_narrow_result(scalar_sum, hir_expr_wrap_code(receiver))?
+            if val slot = self.resolve_assign_slot_type(receiver, ctx):
+                sum = interp_check_scalar_place_v1(sum, slot, "assignment target", span)?
         interp_note_val_struct_replacement(receiver, None, true, ctx)
         self.store_place(receiver, sum, ctx, span)?
         Ok(sum)
@@ -2780,6 +2850,173 @@ impl InterpreterBackendImpl:
                 case _: ()
         false
 
+    fn hir_type_is_optional_for_join(t: HirType, ctx: EvalContext) -> bool:
+        if interp_type_is_optional(t):
+            return true
+        match t.kind:
+            case HirTypeKind.Named(sym, _):
+                resolve_sym_name(sym, ctx) == "Option"
+            case _: false
+
+    fn expr_is_optional_for_join(expr: HirExpr, ctx: EvalContext, depth: i64) -> bool:
+        """Decision 39: true when `expr` has declared optional type (`T?`),
+        even if it holds a bare value in the interpreter (e.g., `text?` param
+        or struct/class field). Respects decision 21 rule 3: an untested
+        `xs.last()` opened to a plain element of `[text]` is NOT optional."""
+        if depth > 12:
+            return false
+        val disc: i64 = interp_enum_discriminant_raw(expr.kind)
+        if disc == 21232742 or disc == 14:  # hash("Field") | native index
+            match expr.kind:
+                case HirExprKind.Field(fb, fnm, _):
+                    if val fty = self.resolve_field_declared_type(fb, fnm, ctx):
+                        return self.hir_type_is_optional_for_join(fty, ctx)
+                case _: ()
+            if expr.has_type_ and interp_type_is_concrete(expr.type_):
+                return self.hir_type_is_optional_for_join(expr.type_, ctx)
+            return false
+        if disc == 1138084884 or disc == interp_hir_expr_block_discriminant():
+            match expr.kind:
+                case HirExprKind.Block(blk):
+                    if val tail = interp_block_tail_expr(blk):
+                        return self.expr_is_optional_for_join(tail, ctx, depth + 1)
+                case _: ()
+            if expr.has_type_ and interp_type_is_concrete(expr.type_):
+                return self.hir_type_is_optional_for_join(expr.type_, ctx)
+            return false
+        match expr.kind:
+            case HirExprKind.ExistsCheck(base):
+                if expr.implicit_option_binding:
+                    if val bty = self.resolve_expr_hir_type(base, ctx):
+                        match bty.kind:
+                            case HirTypeKind.Optional(inner):
+                                return self.hir_type_is_optional_for_join(inner, ctx)
+                            case _: ()
+                return false
+            case HirExprKind.MethodCall(recv, method_name, _, _):
+                if expr.implicit_option_binding and ["first", "last", "pop", "min", "max"].contains(method_name):
+                    if val rty = self.resolve_expr_hir_type(recv, ctx):
+                        match rty.kind:
+                            case HirTypeKind.Array(el, _) | HirTypeKind.Slice(el):
+                                return self.hir_type_is_optional_for_join(el, ctx)
+                            case _: ()
+                    return false
+            case HirExprKind.NamedVar(sym, name):
+                if val env_ty = ctx.env.lookup_declared_type(name):
+                    if interp_type_is_concrete(env_ty):
+                        return self.hir_type_is_optional_for_join(env_ty, ctx)
+                if not ctx.env.untyped_sources.contains(ctx.module.name):
+                    ctx.env.untyped_sources[ctx.module.name] = interp_untyped_sources(ctx.module)
+                val sources = ctx.env.untyped_sources[ctx.module.name]
+                if val src_e = sources.values.get(sym.id):
+                    if src_e.implicit_option_binding:
+                        return self.expr_is_optional_for_join(src_e, ctx, depth + 1)
+                if expr.has_type_ and interp_type_is_concrete(expr.type_):
+                    return self.hir_type_is_optional_for_join(expr.type_, ctx)
+                if val sym_ty = ctx.module.symbols.get_symbol_type_raw(sym.id):
+                    if interp_type_is_concrete(sym_ty):
+                        return self.hir_type_is_optional_for_join(sym_ty, ctx)
+                if val src_e2 = sources.values.get(sym.id):
+                    return self.expr_is_optional_for_join(src_e2, ctx, depth + 1)
+                if val iter_e = sources.lists.get(sym.id):
+                    return self.receiver_has_optional_element_for_join(iter_e, ctx, depth + 1)
+                return false
+            case HirExprKind.Var(sym):
+                val vname = resolve_sym_name(sym, ctx)
+                if vname != "":
+                    if val env_ty = ctx.env.lookup_declared_type(vname):
+                        if interp_type_is_concrete(env_ty):
+                            return self.hir_type_is_optional_for_join(env_ty, ctx)
+                if not ctx.env.untyped_sources.contains(ctx.module.name):
+                    ctx.env.untyped_sources[ctx.module.name] = interp_untyped_sources(ctx.module)
+                val sources = ctx.env.untyped_sources[ctx.module.name]
+                if val src_e = sources.values.get(sym.id):
+                    if src_e.implicit_option_binding:
+                        return self.expr_is_optional_for_join(src_e, ctx, depth + 1)
+                if expr.has_type_ and interp_type_is_concrete(expr.type_):
+                    return self.hir_type_is_optional_for_join(expr.type_, ctx)
+                if val sym_ty = ctx.module.symbols.get_symbol_type_raw(sym.id):
+                    if interp_type_is_concrete(sym_ty):
+                        return self.hir_type_is_optional_for_join(sym_ty, ctx)
+                if val src_e2 = sources.values.get(sym.id):
+                    return self.expr_is_optional_for_join(src_e2, ctx, depth + 1)
+                if val iter_e = sources.lists.get(sym.id):
+                    return self.receiver_has_optional_element_for_join(iter_e, ctx, depth + 1)
+                return false
+            case HirExprKind.If(_, then_blk, else_blk):
+                if val tt = interp_block_tail_expr(then_blk):
+                    if self.expr_is_optional_for_join(tt, ctx, depth + 1):
+                        return true
+                if val eb = else_blk:
+                    if val et = interp_block_tail_expr(eb):
+                        if self.expr_is_optional_for_join(et, ctx, depth + 1):
+                            return true
+                return false
+            case _: ()
+        if val resolved = self.resolve_expr_hir_type(expr, ctx):
+            return self.hir_type_is_optional_for_join(resolved, ctx)
+        false
+
+    fn receiver_has_optional_element_for_join(receiver: HirExpr, ctx: EvalContext, depth: i64) -> bool:
+        """Decision 39: true when `receiver` is an array whose declared element
+        type or any literal element is optional (`T?`)."""
+        if depth > 12:
+            return false
+        if self.receiver_array_elem_is_optional(receiver, ctx):
+            return true
+        val disc: i64 = interp_enum_discriminant_raw(receiver.kind)
+        if disc == 21232742 or disc == 14:  # Field
+            if val ty = self.resolve_expr_hir_type(receiver, ctx):
+                match ty.kind:
+                    case HirTypeKind.Array(el, _) | HirTypeKind.Slice(el):
+                        return self.hir_type_is_optional_for_join(el, ctx)
+                    case _: ()
+            return false
+        if disc == 1138084884 or disc == interp_hir_expr_block_discriminant():
+            match receiver.kind:
+                case HirExprKind.Block(blk):
+                    if val tail = interp_block_tail_expr(blk):
+                        return self.receiver_has_optional_element_for_join(tail, ctx, depth + 1)
+                case _: ()
+            return false
+        match receiver.kind:
+            case HirExprKind.ArrayLit(elem_exprs, elem_ty_opt):
+                if val et = elem_ty_opt:
+                    if self.hir_type_is_optional_for_join(et, ctx):
+                        return true
+                for el in elem_exprs:
+                    if self.expr_is_optional_for_join(el, ctx, depth + 1):
+                        return true
+                return false
+            case HirExprKind.ArrayRepeat(elem_expr, _, elem_ty_opt):
+                if val et = elem_ty_opt:
+                    if self.hir_type_is_optional_for_join(et, ctx):
+                        return true
+                return self.expr_is_optional_for_join(elem_expr, ctx, depth + 1)
+            case HirExprKind.Binary(HirBinOp.Add, left, right):
+                return self.receiver_has_optional_element_for_join(left, ctx, depth + 1) or self.receiver_has_optional_element_for_join(right, ctx, depth + 1)
+            case HirExprKind.MethodCall(base, m, call_args, _):
+                if m == "concat" and call_args.len() == 1:
+                    if self.receiver_has_optional_element_for_join(base, ctx, depth + 1) or self.receiver_has_optional_element_for_join(call_args[0].value, ctx, depth + 1):
+                        return true
+                elif ["slice", "reverse", "reversed", "sorted", "sort", "take", "drop", "unique", "copy", "filter"].contains(m):
+                    if self.receiver_has_optional_element_for_join(base, ctx, depth + 1):
+                        return true
+            case HirExprKind.NamedVar(sym, _) | HirExprKind.Var(sym):
+                if not ctx.env.untyped_sources.contains(ctx.module.name):
+                    ctx.env.untyped_sources[ctx.module.name] = interp_untyped_sources(ctx.module)
+                val sources = ctx.env.untyped_sources[ctx.module.name]
+                if val src_e = sources.values.get(sym.id):
+                    if self.receiver_has_optional_element_for_join(src_e, ctx, depth + 1):
+                        return true
+            case _: ()
+        if val ty = self.resolve_expr_hir_type(receiver, ctx):
+            match ty.kind:
+                case HirTypeKind.Array(el, _) | HirTypeKind.Slice(el):
+                    return self.hir_type_is_optional_for_join(el, ctx)
+                case _: ()
+        false
+
     fn receiver_array_elem_is_unsigned(receiver: HirExpr, ctx: EvalContext) -> bool:
         if val ty = self.resolve_expr_hir_type(receiver, ctx):
             match ty.kind:
@@ -2838,6 +3075,13 @@ impl InterpreterBackendImpl:
                     case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
                         item = self.value_for_element(item_expr, item, element, ctx, span)?
                     case _: ()
+        match item:
+            case Value.Option(_):
+                if val declared = ctx.env.declared_type_at(now.scope_index, name):
+                    match declared.kind:
+                        case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element): item = interp_one_level_v1(item, element)
+                        case _: ()
+            case _: ()
         # An argument read can revoke ownership, so it is checked after it.
         val owned = ctx.env.writes_in_place(name, now.scope_index)
         match now.value ?? Value.Nil:

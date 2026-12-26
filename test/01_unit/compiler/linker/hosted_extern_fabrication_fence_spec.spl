@@ -265,6 +265,15 @@ fn _coff_zero_aux_record() -> [u8]:
         record = record.push(0u8)
     record
 
+fn _coff_section_aux_comdat(section_len: i64, selection: i64) -> [u8]:
+    var record = _coff_le([], section_len, 4)
+    while record.len() < 14:
+        record = record.push(0u8)
+    record = record.push(selection as u8)
+    while record.len() < 18:
+        record = record.push(0u8)
+    record
+
 fn _coff_fixture(text_size: i64, records: [[u8]]) -> [u8]:
     # A body of `ret` bytes.
     var body: [u8] = []
@@ -272,9 +281,9 @@ fn _coff_fixture(text_size: i64, records: [[u8]]) -> [u8]:
         body = body.push(0xc3u8)
     _coff_fixture_with_text(body, records)
 
-fn _coff_fixture_with_text(body: [u8], records: [[u8]]) -> [u8]:
+fn _coff_fixture_machine_chars(machine: i64, characteristics: i64, body: [u8], records: [[u8]]) -> [u8]:
     val text_size = body.len()
-    var out = _coff_le(_coff_le([], 0x8664, 2), 1, 2)
+    var out = _coff_le(_coff_le([], machine, 2), 1, 2)
     out = _coff_le(out, 0, 4)
     out = _coff_le(out, 60 + text_size, 4)
     out = _coff_le(out, records.len(), 4)
@@ -286,13 +295,46 @@ fn _coff_fixture_with_text(body: [u8], records: [[u8]]) -> [u8]:
     out = _coff_le(out, text_size, 4)
     out = _coff_le(out, (if text_size == 0: 0 else: 60), 4)
     out = _coff_le(_coff_le(_coff_le(out, 0, 4), 0, 4), 0, 4)
-    out = _coff_le(out, 0x60500020, 4)
+    out = _coff_le(out, characteristics, 4)
     for byte in body:
         out = out.push(byte)
     for record in records:
         for byte in record:
             out = out.push(byte)
     _coff_le(out, 4, 4)
+
+fn _coff_fixture_with_text(body: [u8], records: [[u8]]) -> [u8]:
+    _coff_fixture_machine_chars(0x8664, 0x60500020, body, records)
+
+fn _coff_ar_pad_field(raw: text, width: i64) -> [u8]:
+    var out: [u8] = []
+    for ch in raw.bytes():
+        out = out.push(ch as u8)
+    while out.len() < width:
+        out = out.push(32u8)
+    out
+
+fn _coff_ar_fixture(member_name: text, member_bytes: [u8]) -> [u8]:
+    var out: [u8] = []
+    for ch in "!<arch>\n".bytes():
+        out = out.push(ch as u8)
+    val hdr_name = _coff_ar_pad_field(member_name + "/", 16)
+    val hdr_mtime = _coff_ar_pad_field("0", 12)
+    val hdr_uid = _coff_ar_pad_field("0", 6)
+    val hdr_gid = _coff_ar_pad_field("0", 6)
+    val hdr_mode = _coff_ar_pad_field("100644", 8)
+    val hdr_size = _coff_ar_pad_field(member_bytes.len().to_text(), 10)
+    for b in hdr_name: out = out.push(b)
+    for b in hdr_mtime: out = out.push(b)
+    for b in hdr_uid: out = out.push(b)
+    for b in hdr_gid: out = out.push(b)
+    for b in hdr_mode: out = out.push(b)
+    for b in hdr_size: out = out.push(b)
+    out = out.push(0x60u8).push(0x0au8)
+    for b in member_bytes: out = out.push(b)
+    if member_bytes.len() % 2 != 0:
+        out = out.push(0x0au8)
+    out
 
 val COFF_FIXTURE_EXTERNAL: i64 = 2
 val COFF_FIXTURE_STATIC: i64 = 3
@@ -491,3 +533,134 @@ describe "hosted extern fabrication guard over COFF objects":
                 expect(message).to_contain("lies outside the file")
             case Ok(_): expect(false).to_equal(true)
         file_delete(obj)
+
+    it "refuses x86 multi-byte nop padding cut off past the body limit":
+        # Truncated 4-byte nop (0f 1f 40 missing disp8) and truncated 8-byte nop
+        # (0f 1f 84 00 00 missing disp32) plus trailing 0x66 prefix.
+        val cut_disp8: [u8] = [0x0fu8, 0x1fu8, 0x40u8]
+        val obj1 = _coff_fixture_with_text(cut_disp8, [
+            _coff_symbol_record("wk_cut1", 0, 0, COFF_FIXTURE_WEAK, 1), _coff_weak_aux_record(2),
+            _coff_symbol_record(".c1_dflt", 0, 1, COFF_FIXTURE_EXTERNAL, 0)])
+        val b1 = coff_weak_external_bodies(obj1, coff_scan_symbols_only(obj1).unwrap()).unwrap()
+        expect(b1[0].filler_only).to_be(true)
+        expect(hosted_coff_weak_body_is_fabricated(b1[0])).to_be(true)
+
+        val cut_disp32: [u8] = [0x90u8, 0x0fu8, 0x1fu8, 0x84u8, 0x00u8, 0x00u8]
+        val obj2 = _coff_fixture_with_text(cut_disp32, [
+            _coff_symbol_record("wk_cut2", 0, 0, COFF_FIXTURE_WEAK, 1), _coff_weak_aux_record(2),
+            _coff_symbol_record(".c2_dflt", 0, 1, COFF_FIXTURE_EXTERNAL, 0)])
+        val b2 = coff_weak_external_bodies(obj2, coff_scan_symbols_only(obj2).unwrap()).unwrap()
+        expect(b2[0].filler_only).to_be(true)
+        expect(hosted_coff_weak_body_is_fabricated(b2[0])).to_be(true)
+
+        val cut_prefix: [u8] = [0x66u8]
+        val obj3 = _coff_fixture_with_text(cut_prefix, [
+            _coff_symbol_record("wk_cut3", 0, 0, COFF_FIXTURE_WEAK, 1), _coff_weak_aux_record(2),
+            _coff_symbol_record(".c3_dflt", 0, 1, COFF_FIXTURE_EXTERNAL, 0)])
+        val b3 = coff_weak_external_bodies(obj3, coff_scan_symbols_only(obj3).unwrap()).unwrap()
+        expect(b3[0].filler_only).to_be(true)
+        expect(hosted_coff_weak_body_is_fabricated(b3[0])).to_be(true)
+
+    it "refuses ARM64 brk #1-only and non-multiple-of-4 padding bodies, accepts real ARM64 ret":
+        val arm64_brk1: [u8] = [0x20u8, 0x00u8, 0x20u8, 0xd4u8]
+        val obj_brk = _coff_fixture_machine_chars(0xaa64, 0x60500020, arm64_brk1, [
+            _coff_symbol_record("wk_brk", 0, 0, COFF_FIXTURE_WEAK, 1), _coff_weak_aux_record(2),
+            _coff_symbol_record(".b_dflt", 0, 1, COFF_FIXTURE_EXTERNAL, 0)])
+        val b_brk = coff_weak_external_bodies(obj_brk, coff_scan_symbols_only(obj_brk).unwrap()).unwrap()
+        expect(b_brk[0].filler_only).to_be(true)
+        expect(hosted_coff_weak_body_is_fabricated(b_brk[0])).to_be(true)
+
+        val arm64_unaligned: [u8] = [0x1fu8, 0x20u8, 0x03u8, 0xd5u8, 0x1fu8, 0x20u8]
+        val obj_unaligned = _coff_fixture_machine_chars(0xaa64, 0x60500020, arm64_unaligned, [
+            _coff_symbol_record("wk_un4", 0, 0, COFF_FIXTURE_WEAK, 1), _coff_weak_aux_record(2),
+            _coff_symbol_record(".u_dflt", 0, 1, COFF_FIXTURE_EXTERNAL, 0)])
+        val b_unaligned = coff_weak_external_bodies(obj_unaligned, coff_scan_symbols_only(obj_unaligned).unwrap()).unwrap()
+        expect(b_unaligned[0].filler_only).to_be(true)
+        expect(hosted_coff_weak_body_is_fabricated(b_unaligned[0])).to_be(true)
+
+        val arm64_ret: [u8] = [0xc0u8, 0x03u8, 0x5fu8, 0xd6u8]
+        val obj_ret = _coff_fixture_machine_chars(0xaa64, 0x60500020, arm64_ret, [
+            _coff_symbol_record("wk_ret", 0, 0, COFF_FIXTURE_WEAK, 1), _coff_weak_aux_record(2),
+            _coff_symbol_record(".r_dflt", 0, 1, COFF_FIXTURE_EXTERNAL, 0)])
+        val b_ret = coff_weak_external_bodies(obj_ret, coff_scan_symbols_only(obj_ret).unwrap()).unwrap()
+        expect(b_ret[0].filler_only).to_be(false)
+        expect(hosted_coff_weak_body_is_fabricated(b_ret[0])).to_be(false)
+
+    it "judges ARM32 Thumb nop/nop.w/trap/cut-off padding as empty and bx lr as code":
+        val thumb_fill: [u8] = [0x00u8, 0xbfu8, 0xafu8, 0xf3u8, 0x00u8, 0x80u8, 0xc0u8, 0x46u8, 0xfeu8, 0xdeu8]
+        val obj_fill = _coff_fixture_machine_chars(0x01c4, 0x60500020, thumb_fill, [
+            _coff_symbol_record("wk_tnop", 0, 0, COFF_FIXTURE_WEAK, 1), _coff_weak_aux_record(2),
+            _coff_symbol_record(".t_dflt", 0, 1, COFF_FIXTURE_EXTERNAL, 0)])
+        val b_fill = coff_weak_external_bodies(obj_fill, coff_scan_symbols_only(obj_fill).unwrap()).unwrap()
+        expect(b_fill[0].filler_only).to_be(true)
+        expect(hosted_coff_weak_body_is_fabricated(b_fill[0])).to_be(true)
+
+        val thumb_cut: [u8] = [0x00u8, 0xbfu8, 0xafu8, 0xf3u8]
+        val obj_cut = _coff_fixture_machine_chars(0x01c4, 0x60500020, thumb_cut, [
+            _coff_symbol_record("wk_tcut", 0, 0, COFF_FIXTURE_WEAK, 1), _coff_weak_aux_record(2),
+            _coff_symbol_record(".tc_dflt", 0, 1, COFF_FIXTURE_EXTERNAL, 0)])
+        val b_cut = coff_weak_external_bodies(obj_cut, coff_scan_symbols_only(obj_cut).unwrap()).unwrap()
+        expect(b_cut[0].filler_only).to_be(true)
+        expect(hosted_coff_weak_body_is_fabricated(b_cut[0])).to_be(true)
+
+        val thumb_ret: [u8] = [0x70u8, 0x47u8]
+        val obj_ret = _coff_fixture_machine_chars(0x01c4, 0x60500020, thumb_ret, [
+            _coff_symbol_record("wk_tret", 0, 0, COFF_FIXTURE_WEAK, 1), _coff_weak_aux_record(2),
+            _coff_symbol_record(".tr_dflt", 0, 1, COFF_FIXTURE_EXTERNAL, 0)])
+        val b_ret = coff_weak_external_bodies(obj_ret, coff_scan_symbols_only(obj_ret).unwrap()).unwrap()
+        expect(b_ret[0].filler_only).to_be(false)
+        expect(hosted_coff_weak_body_is_fabricated(b_ret[0])).to_be(false)
+
+    it "refuses empty and nop-only weak COMDAT code functions, accepts real COMDAT and strong NODUPLICATES":
+        # COFF_SECTION_CNT_CODE | COFF_SECTION_LNK_COMDAT = 0x60501020
+        val nop_only: [u8] = [0x90u8]
+        val comdat_nop = _coff_fixture_machine_chars(0x8664, 0x60501020, nop_only, [
+            _coff_symbol_record(".text", 0, 1, COFF_FIXTURE_STATIC, 1), _coff_section_aux_comdat(1, 2),
+            _coff_symbol_record("cd_nop", 0, 1, COFF_FIXTURE_EXTERNAL, 0)])
+        val b_nop = coff_weak_external_bodies(comdat_nop, coff_scan_symbols_only(comdat_nop).unwrap()).unwrap()
+        expect(b_nop.len()).to_equal(1)
+        expect(b_nop[0].name).to_equal("cd_nop")
+        expect(b_nop[0].filler_only).to_be(true)
+        expect(hosted_coff_weak_body_is_fabricated(b_nop[0])).to_be(true)
+
+        val empty_bytes: [u8] = []
+        val comdat_empty = _coff_fixture_machine_chars(0x8664, 0x60501020, empty_bytes, [
+            _coff_symbol_record(".text", 0, 1, COFF_FIXTURE_STATIC, 1), _coff_section_aux_comdat(0, 2),
+            _coff_symbol_record("cd_zero", 0, 1, COFF_FIXTURE_EXTERNAL, 0)])
+        val b_empty = coff_weak_external_bodies(comdat_empty, coff_scan_symbols_only(comdat_empty).unwrap()).unwrap()
+        expect(b_empty.len()).to_equal(1)
+        expect(b_empty[0].name).to_equal("cd_zero")
+        expect(b_empty[0].extent).to_equal(0)
+        expect(hosted_coff_weak_body_is_fabricated(b_empty[0])).to_be(true)
+
+        val ret_only: [u8] = [0xc3u8]
+        val comdat_real = _coff_fixture_machine_chars(0x8664, 0x60501020, ret_only, [
+            _coff_symbol_record(".text", 0, 1, COFF_FIXTURE_STATIC, 1), _coff_section_aux_comdat(1, 2),
+            _coff_symbol_record("cd_real", 0, 1, COFF_FIXTURE_EXTERNAL, 0)])
+        val b_real = coff_weak_external_bodies(comdat_real, coff_scan_symbols_only(comdat_real).unwrap()).unwrap()
+        expect(b_real.len()).to_equal(1)
+        expect(hosted_coff_weak_body_is_fabricated(b_real[0])).to_be(false)
+
+        # Selection 1 (IMAGE_COMDAT_SELECT_NODUPLICATES) is a strong -ffunction-sections symbol, not weak.
+        val strong_noduplicates = _coff_fixture_machine_chars(0x8664, 0x60501020, nop_only, [
+            _coff_symbol_record(".text", 0, 1, COFF_FIXTURE_STATIC, 1), _coff_section_aux_comdat(1, 1),
+            _coff_symbol_record("str_fn", 0, 1, COFF_FIXTURE_EXTERNAL, 0)])
+        val b_strong = coff_weak_external_bodies(strong_noduplicates, coff_scan_symbols_only(strong_noduplicates).unwrap()).unwrap()
+        expect(b_strong.len()).to_equal(0)
+
+    it "judges COFF members inside a regular archive by their body instead of refusing via nm":
+        val ok_ar = _coff_fixture_path("coff_weak_body.a")
+        expect(file_write_bytes(ok_ar, _coff_ar_fixture("good.obj", _coff_weak_with_body()))).to_equal(true)
+        match hosted_check_no_fabricated_extern_definitions([ok_ar], "fence_probe.dll"):
+            case Ok(_): expect(true).to_be(true)
+            case Err(message): expect(message).to_equal("")
+        file_delete(ok_ar)
+
+        val bad_ar = _coff_fixture_path("coff_weak_empty.a")
+        expect(file_write_bytes(bad_ar, _coff_ar_fixture("bad.obj", _coff_weak_empty()))).to_equal(true)
+        match hosted_check_no_fabricated_extern_definitions([bad_ar], "fence_probe.dll"):
+            case Err(message):
+                expect(message).to_contain("wk_empty")
+                expect(message).to_contain(bad_ar + "(bad.obj)")
+            case Ok(_): expect(false).to_equal(true)
+        file_delete(bad_ar)

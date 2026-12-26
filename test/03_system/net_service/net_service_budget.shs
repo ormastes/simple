@@ -1,0 +1,86 @@
+#!/bin/sh
+# A server that has used up its memory budget goes on.
+#
+#   net_service_budget.shs <pump_echo binary>
+#
+# With 100 places the budget is about 83 MB (100 times the queues of a
+# connection, and 64 MB). Every client makes its session hold 1 MB, so it is
+# used up before all places are made. Then: nobody is thrown out, a newcomer is
+# refused, one line tells it, and a place that gets free is given again.
+# After that 40 and 60 clients at once, also without a login, get 4 MB back each,
+# ten times. A round then has so much garbage that it ends its event scope in the
+# middle, and must not keep what it has not read yet. Run it once with
+# MALLOC_PERTURB_=165 as well: released memory is then overwritten.
+# Prints one ok/FAIL line per item; exit 0 only when every item passed.
+set -u
+echo_bin=$1
+command -v perl >/dev/null || { echo "ERROR — nothing was checked (no perl)"; exit 2; }
+work=$(mktemp -d) || exit 2
+server=""; checked=0; failed=0
+trap '[ -n "$server" ] && kill $server 2>/dev/null; rm -rf "$work"' EXIT
+item() { checked=$((checked + 1)); if [ "$1" -eq 0 ]; then echo "ok   $2 ($3)"; else echo "FAIL $2 ($3)"; failed=$((failed + 1)); fi; }
+start() {
+    rm -f "$work/stop" "$work/audit.log" "$work/log"
+    { echo 'listen: ["127.0.0.1:0"]'; echo "audit:"; echo "  path: \"$work/audit.log\""
+      echo "limits:"; echo "  max_connections: 100"; echo "  max_connections_per_peer: 100"; echo "  preauth_deadline_ms: 600000"; } >"$work/c.sdn"
+    "$echo_bin" "$work/c.sdn" "$work/stop" program >"$work/log" 2>&1 &
+    server=$!; n=0
+    until grep -qs 'listening .*:[0-9]' "$work/log"; do
+        n=$((n + 1)); [ $n -gt 100 ] && { echo "ERROR — no server"; cat "$work/log"; exit 2; }; sleep 0.1
+    done
+    port=$(sed -n 's/.*listening .*://p' "$work/log")
+}
+start
+cat >"$work/fill.pl" <<'PERL'
+use strict; use Socket; my $port = shift; my @s; $SIG{PIPE} = 'IGNORE'; $SIG{ALRM} = sub { print "no answer\n"; exit 1 }; alarm 120;
+sub client { socket(my $s, PF_INET, SOCK_STREAM, 0) or die; connect($s, sockaddr_in($port, inet_aton("127.0.0.1"))) or return undef; $s }
+sub says { my ($s, $line) = @_; return "gone" if !$s; syswrite($s, "$line\n"); my $n = sysread($s, my $b, 100); return "gone" if !$n; chomp $b; $b }
+for (1 .. 100) { my $s = client(); says($s, "AUTH") eq "OK" or last; push @s, $s; says($s, "KEEP 1024") eq "KEPT" or last; }
+my $places = @s; my $served = grep { says($_, "x") eq "1: x" } @s;
+print "places $places\nserved $served\nnewcomer ", says(client(), "AUTH"), "\n";
+close(shift @s); select(undef, undef, undef, 1); my $late = client(); print "after a leave ", says($late, "AUTH"), "\n";
+says($_, "GIVE") eq "GIVEN" or print "nothing given\n" for @s; my @more = map { my $s = client(); says($s, "AUTH") eq "OK" ? $s : () } 1 .. 5;
+print "after giving ", scalar(@more), "\n";
+PERL
+perl "$work/fill.pl" "$port" >"$work/out" 2>&1
+places=$(sed -n 's/^places //p' "$work/out"); served=$(sed -n 's/^served //p' "$work/out")
+[ "${places:-0}" -ge 60 ] && [ "$places" -lt 100 ]; item $? "the budget is used up before all places are made" "${places:-0} of 100 places"
+[ "${served:-0}" -gt 0 ] && [ "$served" = "$places" ]; item $? "everybody who is connected is served on" "${served:-0} of ${places:-0}"
+kill -0 $server 2>/dev/null; item $? "the server is still there" "$(tail -1 "$work/log")"
+grep -q '^newcomer gone$' "$work/out" && grep -q 'memory_budget' "$work/audit.log"; item $? "a newcomer is refused, with an entry" "$(grep '^newcomer' "$work/out")"
+grep -q '^after a leave OK$' "$work/out"; item $? "a place that got free is given again" "$(grep '^after' "$work/out")"
+grep -q '^after giving 5$' "$work/out"; item $? "below the budget again: new places are made" "$(grep '^after giving' "$work/out")"
+n=$(grep -c 'memory for connections is used up' "$work/log"); [ "$n" -eq 1 ]; item $? "one line tells it" "$n: $(grep 'used up' "$work/log" | head -1)"
+touch "$work/stop"; wait $server; rc=$?; server=""; [ $rc -eq 0 ]; item $? "it stops in order" "rc=$rc"
+
+cat >"$work/mirror.pl" <<'PERL'
+use strict; use Socket; my ($port, $clients, @lines) = @ARGV; my $n = 4 << 20; $SIG{PIPE} = 'IGNORE';
+for my $c (1 .. $clients) {
+    next if fork; alarm 300;
+    socket(my $s, PF_INET, SOCK_STREAM, 0) or exit 1; connect($s, sockaddr_in($port, inet_aton("127.0.0.1"))) or exit 1;
+    for my $line (@lines, "MIRRORWASTE") { syswrite($s, "$line\n"); sysread($s, my $b, 100) or exit 1; }
+    my $data = substr(join(",", map { "$c:$_" } 1 .. 600000), 0, $n); my $w = fork;
+    if (!$w) { my $at = 0; while ($at < $n) { my $k = syswrite($s, $data, $n - $at, $at) or last; $at += $k; } exit 0; }
+    my $got = ""; while (length($got) < $n) { sysread($s, $got, 1 << 20, length $got) or last; }
+    exit($got eq $data ? 0 : 1);
+}
+my $whole = 0; while (wait > 0) { $whole++ if $? == 0; } print "$whole\n";
+PERL
+rss() { awk '/VmRSS/{print $2}' "/proc/$server/status" 2>/dev/null; }   # nothing when the server is gone
+# flat <clients> <what they are> [line before the data]
+flat() {
+    clients=$1; who=$2; shift 2; start; first=""; all=0
+    for round in 1 2 3 4 5 6 7 8 9 10; do
+        whole=$(perl "$work/mirror.pl" "$port" "$clients" "$@"); all=$((all + whole)); [ -n "$first" ] || first=$(rss)
+    done
+    last=$(rss)
+    [ "$all" -eq $((clients * 10)) ]; item $? "$clients $who at once get their 4 MB back whole, ten times" "$all of $((clients * 10))"
+    [ "${first:-0}" -gt 0 ] && [ "${last:-0}" -gt 0 ] && [ $((last - first)) -lt 16384 ]; item $? "what $clients $who sent is given back" "$first KB after the first time, $last KB after the tenth"
+    touch "$work/stop"; wait $server; server=""
+}
+flat 40 "clients" AUTH
+flat 60 "clients" AUTH
+flat 40 "clients without a login"
+
+[ $failed -eq 0 ] && { echo "PASS — $checked item(s) checked"; exit 0; }
+echo "FAIL — $checked item(s) checked, $failed failed"; exit 1

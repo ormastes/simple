@@ -65,6 +65,7 @@ typedef struct {
     uint64_t len;
     char data[];
 } RuntimeString;
+#include "../../common/boot/baremetal_text_letters.h"
 _Static_assert(offsetof(RuntimeString, len) == 8, "RuntimeString.len must sit at offset 8");
 _Static_assert(offsetof(RuntimeString, data) == 16, "RuntimeString.data must sit at offset 16");
 
@@ -408,6 +409,7 @@ RuntimeValue rt_string_new(RuntimeValue data, RuntimeValue len_val)
 {
     uintptr_t len = (uintptr_t)len_val;
     if (len > 4096U) return NIL_VALUE;
+    if (len == 1 && data) return text_letter((const void *)(uintptr_t)data);
     RuntimeString *s = (RuntimeString *)rv_alloc(sizeof(RuntimeString) + len + 1U);
     if (!s) return NIL_VALUE;
     s->hdr.type = HEAP_STRING;
@@ -584,15 +586,9 @@ RuntimeValue rt_array_get(RuntimeValue arr, RuntimeValue idx)
     if (!IS_HEAP(arr)) return NIL_VALUE;
     RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
     int64_t i = (int64_t)idx;
+    if (a && i < 0) i += (int64_t)a->len;
     if (!a || a->hdr.type != HEAP_ARRAY || i < 0 || (uint64_t)i >= a->len) return NIL_VALUE;
     return runtime_array_items(a)[i];
-}
-
-/* `bytes[index]` of a [u8], 0 outside it. The program loader copies with this. */
-int64_t rt_bytes_u8_at(RuntimeValue arr, int64_t idx)
-{
-    RuntimeValue item = rt_array_get(arr, (RuntimeValue)idx);
-    return IS_INT(item) ? DECODE_INT(item) & 0xFF : 0;
 }
 
 int8_t rt_array_set(RuntimeValue arr, RuntimeValue idx, RuntimeValue value)
@@ -600,6 +596,7 @@ int8_t rt_array_set(RuntimeValue arr, RuntimeValue idx, RuntimeValue value)
     if (!IS_HEAP(arr)) return 0;
     RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
     int64_t i = (int64_t)idx;
+    if (a && i < 0) i += (int64_t)a->len;
     if (!a || a->hdr.type != HEAP_ARRAY || i < 0 || (uint64_t)i >= a->len) return 0;
     runtime_array_items(a)[i] = value;
     return 1;
@@ -639,12 +636,12 @@ RuntimeValue rt_tuple_new(RuntimeValue len_rv)
 
 RuntimeValue rt_tuple_get(RuntimeValue tuple, RuntimeValue index)
 {
-    return rt_array_get(tuple, index);
+    return (int64_t)index < 0 ? NIL_VALUE : rt_array_get(tuple, index);
 }
 
 RuntimeValue rt_tuple_set(RuntimeValue tuple, RuntimeValue index, RuntimeValue value)
 {
-    return rt_array_set(tuple, index, value);
+    return (int64_t)index < 0 ? 0 : rt_array_set(tuple, index, value);
 }
 
 uint8_t rt_mmio_read_u8(uint64_t addr)
@@ -692,11 +689,7 @@ void rt_mmio_write_u64(uint64_t addr, uint64_t value)
     *(volatile uint64_t *)(uintptr_t)addr = value;
 }
 
-/* Defined in baremetal_runtime_core.inc.c (single definition, not duplicated
- * here). Declaring them creates the reference that keeps simpleos_dict_store
- * from being --gc-sections'd out: before this change it had NO surviving
- * caller, because its only callers were in the .inc.c copies of rt_index_set /
- * rt_dict_set that LOSE the link. */
+/* Defined in rv64_dict.inc.h, included below. */
 int8_t       simpleos_dict_store(RuntimeValue dict, RuntimeValue key, RuntimeValue item);
 RuntimeValue simpleos_dict_lookup(RuntimeValue dict, RuntimeValue key);
 uint64_t     simpleos_dict_count(RuntimeValue dict);
@@ -736,7 +729,11 @@ RuntimeValue rt_index_get(RuntimeValue value, RuntimeValue index)
      * NOTE: this TU, not baremetal_runtime_core.inc.c, is the definition that
      * actually WINS the link -- verified by objdump on kernel.elf. Fixing only
      * the .inc.c copy changed nothing in-guest. */
-    if (hdr->type == HEAP_STRING) return rt_string_char_at(value, (RuntimeValue)DECODE_INT(index));
+    if (hdr->type == HEAP_STRING) {
+        int64_t i = DECODE_INT(index);
+        if (i < 0) i += (int64_t)((RuntimeString *)hdr)->len;
+        return rt_string_char_at(value, (RuntimeValue)i);
+    }
     return NIL_VALUE;
 }
 
@@ -1096,6 +1093,9 @@ RuntimeValue rt_string_eq(RuntimeValue a, RuntimeValue b)
     }
     return 1;
 }
+
+#include "rv64_codegen_calls.inc.h"
+#include "rv64_dict.inc.h"
 
 RuntimeValue rt_string_starts_with(RuntimeValue str, RuntimeValue prefix)
 {
@@ -1919,8 +1919,9 @@ static volatile uint64_t g_rv64_fs_exec_trap_cause;
 static volatile uint64_t g_rv64_fs_exec_trap_sepc, g_rv64_fs_exec_trap_stval;
 static uint32_t g_rv64_fs_exec_file_size;
 static uint64_t g_rv64_fs_task_generation;
-static uint64_t g_rv64_fs_active_generation, g_rv64_fs_active_token;
-static uint64_t g_rv64_fs_completed_generation, g_rv64_fs_completed_token;
+/* The trap code below names these four; without "used" the compiler drops them. */
+static uint64_t g_rv64_fs_active_generation __attribute__((used)), g_rv64_fs_active_token __attribute__((used));
+static uint64_t g_rv64_fs_completed_generation __attribute__((used)), g_rv64_fs_completed_token __attribute__((used));
 static uint64_t g_rv64_fs_reaped_generation;
 static uint32_t g_rv64_fs_task_state;
 static uint32_t g_rv64_fs_reap_auth_ok;

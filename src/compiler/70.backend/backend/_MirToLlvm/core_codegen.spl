@@ -2267,6 +2267,20 @@ impl MirTextCodegen for MirToLlvm:
             # message keeps fd783466423's function/value context verbatim.
             self.codegen_error("unsupported LLVM value conversion from {src_ty} to {dst_ty} function={self.current_function_name} value={value}")
             return "undef"
+        if cast_inst == "fptosi" or cast_inst == "fptoui":
+            # Plain fptosi / fptoui are poison outside the target's range. The
+            # `.sat` forms truncate, clamp to the target width and map NaN to 0.
+            if src_ty != "double" and src_ty != "float":
+                self.codegen_error("unsupported float type {src_ty} in a cast to {dst_ty} function={self.current_function_name} value={value}")
+                return "undef"
+            val float_suffix = if src_ty == "double": "f64" else: "f32"
+            val sat_name = "llvm.{cast_inst}.sat.{dst_ty}.{float_suffix}"
+            self.remember_function_return_type(sat_name, dst_ty)
+            self.remember_function_param_types(sat_name, [src_ty])
+            self.unknown_func_decls[sat_name] = true
+            val saturated = self.builder.fresh_local()
+            self.builder.emit("  {saturated} = call {dst_ty} @{sat_name}({src_ty} {value})")
+            return saturated
         val tmp = self.builder.fresh_local()
         self.builder.emit("  {tmp} = {cast_inst} {src_ty} {value} to {dst_ty}")
         tmp
@@ -2465,7 +2479,8 @@ impl MirTextCodegen for MirToLlvm:
             name.starts_with("llvm.fshl.") or name.starts_with("llvm.fshr.") or
             name.starts_with("llvm.bswap.") or name.starts_with("llvm.ctpop.") or
             name.starts_with("llvm.ctlz.") or name.starts_with("llvm.cttz.") or
-            name.starts_with("llvm.bitreverse.") or name.starts_with("llvm.pow.")
+            name.starts_with("llvm.bitreverse.") or name.starts_with("llvm.pow.") or
+            name.starts_with("llvm.fptosi.sat.") or name.starts_with("llvm.fptoui.sat.")
         )
         val decl_attrs = if pure_llvm_intr: " nounwind memory(none) willreturn" elif name == "rt_interp_cstr": " nounwind willreturn" else: ""
         if self.function_param_types.has(name):

@@ -23,6 +23,7 @@ pub use error::{
     OPTION_VS_BARE_EQ_MARKER,
 };
 pub use memory_warning::{MemoryWarning, MemoryWarningCode, MemoryWarningCollector, WarningSummary};
+pub(crate) use lowerer::{BorrowedParam, BorrowedParams};
 pub use lowerer::{set_entry_script_mode, take_private_ref_violations, Lowerer, PrivateRefViolation};
 pub use module_lowering::module_with_hoisted_defs;
 pub(crate) use module_lowering::dynamic_module_initializer_name;

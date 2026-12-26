@@ -204,6 +204,12 @@ is the header of that file, the rules for a service are in section 4.1b of
   one address share them: raise `waiting_per_worker` for such a network.
 - What each answer means for the client and the throttle is in the table of
   4.1b.
+- The memory budget of a pump covers the queues of `max_connections` places and
+  64 MB. A service whose sessions hold more says how much each one may hold
+  (`pump.sessions_hold(bytes)`, before `listen`). Over the budget the server goes
+  on: a free place is used again, no new one is made (`memory_budget` in the audit
+  log), one line tells it. A free place keeps its memory, so in practice this
+  lasts until a restart.
 - When logins stop with Unavailable, look for `action=password_worker` in the
   audit log. "it made a system call that is not allowed (SIGSYS)" after an
   update of the C library means that the list in
@@ -311,3 +317,32 @@ When server interfaces, policies, specs, evidence commands, or blockers change,
 update this guide, its TLDR, both expert skills, and the Phase-6 ledger in the
 same change. File every discovered unresolved implementation defect under
 `doc/08_tracking/bug/` with file/line and unblock condition.
+
+## Connecting out: `NetClient`
+
+A program that connects to others (FTP, SSH, a terminal) uses `NetClient` from
+`std.nogc_async_mut.net_service.client`, not sockets of its own. `begin_connect`,
+`begin_read` and `begin_write` return at once; `step(handle, budget_ms)` waits at
+most that long and moves every operation of the client. `net_connect_wait` and
+`NetConn` are for callers that may block. IPv4 only, no TLS yet.
+
+- `NetClient.standalone(limits)` makes a client with a driver of its own. One can
+  serve the whole program. One that is no longer needed is ended with
+  `shutdown()`; without it, the descriptor of its driver stays open.
+- `NetClient.new(driver, limits)` works on the driver of another owner, such as a
+  pump. `shutdown()` then ends only what the client began; the owner closes the
+  driver.
+- A name can lead to any address, also 127.0.0.1 or 10.0.0.0/8. Where the host
+  comes from somebody else and that is forbidden: `begin_resolve`, check every
+  address, then `begin_connect` to the checked address, not to the name.
+- The limits count for one client, not for the program: `net_connect_wait` makes a
+  client for each connection.
+- A program that runs for long puts each round of its loop into a memory scope
+  (`std.nogc_async_mut.service.event_reclaim`), or it grows with every operation.
+  The client hangs off the root of that scope. In a server on the service pump
+  the pump has this scope already.
+- The client copies what it is given and hands out copies. Host, data and result may
+  be made, used and dropped in any scope, and the caller may change or wipe its
+  own list as soon as `begin_write` returned.
+
+Example of both: `test/03_system/net_service/net_client_main.spl` (`LoopRoot`).

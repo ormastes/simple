@@ -6570,8 +6570,14 @@ int64_t rt_to_string(int64_t value) {
                  * (native_nil_element_prints_empty_2026-12-23). Text
                  * concatenation keeps nil as empty text: rt_string_concat. */
                 return rt_string_new((const uint8_t*)"nil", 3);
-            default:
+            default: {
+                /* ADR-005 char (TAG_SPECIAL, payload = 1<<40 | code point). */
+                uint64_t sp = rt_core_special_payload(value);
+                if ((sp & ~0x1FFFFFULL) == (1ULL << 40)) {
+                    return rt_char_from_code((int64_t)(sp & 0x1FFFFFULL));
+                }
                 return rt_string_new(NULL, 0);
+            }
         }
     }
     int len = snprintf(buf, sizeof(buf), "<value:0x%llx>", (unsigned long long)(uint64_t)value);
@@ -10501,6 +10507,39 @@ int64_t rt_any_cast_int_checked(int64_t value, int64_t target) {
     fprintf(stderr, "error: semantic: type mismatch: cannot cast str to %c%d\n",
             target < 0 ? 'u' : 'i', (int)(target < 0 ? -target : target));
     exit(1);
+}
+
+/* Final values of `&mut` parameters, by parameter position: the callee leaves
+ * them right before it returns, the caller takes them before any other call.
+ * Twin: Rust runtime value/collections.rs. */
+#define RT_MUT_PARAM_MAX 64
+static _Thread_local int64_t rt_mut_param_values[RT_MUT_PARAM_MAX];
+static _Thread_local unsigned char rt_mut_param_left[RT_MUT_PARAM_MAX];
+
+static int64_t* rt_mut_param_slot(int64_t index) {
+    if (index < 0 || index >= RT_MUT_PARAM_MAX) {
+        fprintf(stderr, "Runtime error: a `&mut` parameter must be one of the first %d parameters.\n", RT_MUT_PARAM_MAX);
+        exit(70);
+    }
+    return &rt_mut_param_values[index];
+}
+
+void rt_mut_param_set(int64_t index, int64_t value) {
+    *rt_mut_param_slot(index) = value;
+    rt_mut_param_left[index] = 1;
+}
+
+/* Once per value. None means that the callee wrote in the caller's own block
+ * and the caller did not know it: the value of an earlier call must never be
+ * stored. */
+int64_t rt_mut_param_take(int64_t index) {
+    int64_t value = *rt_mut_param_slot(index);
+    if (!rt_mut_param_left[index]) {
+        fprintf(stderr, "Runtime error: the called function left no new value for `&mut` parameter %lld.\n", (long long)index + 1);
+        exit(70);
+    }
+    rt_mut_param_left[index] = 0;
+    return value;
 }
 
 /* Task #178 (text3 lane): backs the `int("42")` global builtin's native MIR

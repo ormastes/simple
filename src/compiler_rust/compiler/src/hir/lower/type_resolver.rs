@@ -768,6 +768,25 @@ impl Lowerer {
         }
     }
 
+    /// The type a function's signature gives a parameter. `p: &mut T` is a `T`,
+    /// as in the lowered function; ANY stands for a type that does not resolve.
+    pub(in crate::hir::lower) fn signature_param_type(&mut self, declared: Option<&Type>) -> TypeId {
+        let ty = declared.and_then(|t| self.resolve_type(t).ok()).unwrap_or(TypeId::ANY);
+        self.borrowed_mut_inner(ty).unwrap_or(ty)
+    }
+
+    /// `T` of a `&mut T` type.
+    pub(in crate::hir::lower) fn borrowed_mut_inner(&self, ty: TypeId) -> Option<TypeId> {
+        match self.module.types.get(ty) {
+            Some(HirType::Pointer {
+                kind: PointerKind::BorrowMut,
+                capability: ReferenceCapability::Exclusive,
+                inner,
+            }) => Some(*inner),
+            _ => None,
+        }
+    }
+
     pub(super) fn get_deref_type(&self, ptr_ty: TypeId) -> LowerResult<TypeId> {
         // Handle built-in ANY type
         if ptr_ty == TypeId::ANY {

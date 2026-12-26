@@ -7,12 +7,14 @@
 # without waiting and is Done or an error when it is over. The functions
 # without begin_ are the same operations, waited for.
 
+use std.common.crypto.secure_memory.{secure_zero_u8_slots}
 use std.common.ftp.data_addr.{ftp_data_addr_admitted, ftp_epsv_parse, ftp_pasv_parse}
 use std.common.net.peer_address.{addr_port_split}
 use std.common.ftp.listing.{FtpEntryKind, FtpListEntry, ftp_mlsd_line_parse, ftp_time_parse}
 use std.common.ftp.path.{ftp_path_resolve, ftp_path_unquote}
 use std.common.ftp.reply.{FtpReply, ftp_reply_text}
 use std.common.ftp.wire_text.{ftp_decimal_text}
+use std.common.text_bytes.{text_to_bytes}
 use std.nogc_async_mut.ftp.client_channel.{
     FTP_CANCEL_WAIT_MS, FtpControl, FtpDataChannel, FtpDataState, FtpDial, FtpTurn, ftp_is_done, ftp_release_chunk
 }
@@ -133,7 +135,8 @@ pub class FtpClient:
     _greeting: text
     _announced: bool                           # the server has sent its 120
     _user: text
-    _password: text                            # only until it is sent
+    _password_bytes: [u8]                      # only until PASS is queued; wiped in-place
+    _password_wipes: i64                       # count of verified in-place password wipes
     _feature_lines: [text]
     _directory: text
     _use_epsv: bool
@@ -167,7 +170,7 @@ pub class FtpClient:
         every wait for the server."""
         FtpClient(
             control: FtpControl.over(TcpStream.from_accepted_fd(-1), timeout_ms), _data: FtpDataChannel.closed(), _dial: FtpDial.new(),
-            _addr: addr, _peer_addr: "", _greeting: "", _announced: false, _user: "", _password: "", _feature_lines: [], _directory: "/", _use_epsv: false,
+            _addr: addr, _peer_addr: "", _greeting: "", _announced: false, _user: "", _password_bytes: [], _password_wipes: 0, _feature_lines: [], _directory: "/", _use_epsv: false,
             _is_ready: false, _login_until: 0, _login_left_ms: 0, _stage: FtpStage.Rest, _stopping: false, _withdrawn: false,
             _too_late: false, _undecided: false, _transfer: FtpTransfer.Idle, _purpose: FtpPurpose.List, _verb: "", _path: "", _way_back: "",
             _offset: 0, _rest_alive: false, _at_end: false, _expected_bytes: -1, _moved_bytes: 0, _piece_at: 0, _early: None, _reader: FtpListingReader.new(true, 0),
@@ -251,12 +254,19 @@ pub class FtpClient:
     fn working_directory() -> text:
         self._directory
 
+    me _wipe_password():
+        if self._password_bytes.len() > 0:
+            val report = secure_zero_u8_slots(self._password_bytes)
+            if report.verified():
+                self._password_wipes = self._password_wipes + 1
+        self._password_bytes = []
+
     me close():
         self._data.close()
         self.control.close()
         self._transfer = FtpTransfer.Idle
         self._stage = FtpStage.Rest
-        self._password = ""
+        self._wipe_password()
         self._stopping = false
         self._withdrawn = false
         self._is_ready = false
@@ -358,7 +368,7 @@ pub class FtpClient:
 
     me _rest():
         self._stage = FtpStage.Rest
-        self._password = ""
+        self._wipe_password()
         self._way_back = ""
         self._withdrawn = false
         if self._stopping:
@@ -405,6 +415,11 @@ pub class FtpClient:
     me _ask(verb: text, argument: text, stage: FtpStage) -> Result<FtpTurn, FsError>:
         self._stage = stage
         self.control.ask(verb, argument)?
+        Ok(FtpTurn.Working)
+
+    me _ask_secret(verb: text, argument: [u8], stage: FtpStage) -> Result<FtpTurn, FsError>:
+        self._stage = stage
+        self.control.ask_secret(verb, argument)?
         Ok(FtpTurn.Working)
 
     # Every command needs an idle data connection: an open download is given
@@ -465,9 +480,10 @@ pub class FtpClient:
         match self._stage:
             case FtpStage.User:
                 if reply.code == 331:
-                    val password = self._password
-                    self._password = ""
-                    return self._ask("PASS", password, FtpStage.Password)
+                    val asked = self._ask_secret("PASS", self._password_bytes, FtpStage.Password)
+                    self._wipe_password()
+                    return asked
+                self._wipe_password()
                 if reply.code == 230: self._ask("FEAT", "", FtpStage.Features) else: Err(self.control.refuse(reply))
             case FtpStage.Features:
                 self._learn_features(reply)
@@ -595,15 +611,37 @@ pub class FtpClient:
         self._login_left_ms = self._login_until - time_now_monotonic_ms()
         Ok(FtpTurn.Done)
 
-    me begin_login(user: text, password: text) -> Result<(), FsError>:
-        """Log in, then read the features and switch to binary transfers. When
-        any of that fails or is stopped, the connection is closed."""
-        self._begin("USER", user, FtpStage.User)?
+    me begin_login_bytes(user: text, mut password: [u8]) -> Result<(), FsError>:
+        """Log in with a wipeable password byte buffer. Copies the bytes for
+        the PASS command, wipes `password` in-place before returning (even on
+        error), and wipes its internal copy and the PASS wire buffer once sent
+        or aborted."""
+        var copied: [u8] = []
+        for b in password:
+            copied.push(b)
+        if password.len() > 0:
+            val _caller_wiped = secure_zero_u8_slots(password)
+        val begun = self._begin("USER", user, FtpStage.User)
+        if begun.is_err():
+            if copied.len() > 0:
+                val _copy_wiped = secure_zero_u8_slots(copied)
+            return begun
         val left_ms = if self._is_ready: self.control.timeout_ms * _LOGIN_TIMEOUTS else: self._login_left_ms
         self._login_until = time_now_monotonic_ms() + left_ms
         self._is_ready = false
-        self._password = password
+        self._wipe_password()
+        self._password_bytes = copied
         Ok(())
+
+    me login_bytes(user: text, mut password: [u8]) -> Result<(), FsError>:
+        self.begin_login_bytes(user, password)?
+        self._wait()
+
+    me begin_login(user: text, password: text) -> Result<(), FsError>:
+        """Log in, then read the features and switch to binary transfers. When
+        any of that fails or is stopped, the connection is closed."""
+        var pw_bytes = text_to_bytes(password)
+        self.begin_login_bytes(user, pw_bytes)
 
     me login(user: text, password: text) -> Result<(), FsError>:
         self.begin_login(user, password)?

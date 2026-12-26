@@ -1,0 +1,117 @@
+# @cover src/lib/nogc_sync_mut/database/pure_sql/_PureDatabase/pure_database.spl
+# @req REQ-SSPEC-UNIT
+"""
+# PureDatabase: what the fold on open does to other handles and to its own
+
+Prevention for pure_database_fold_on_open_stale_writer_and_cost_2026-12-26: an
+open that only reads must not refuse the next commit of a writer, a handle must
+be usable when its fold on open failed, and the size of the log that is folded
+follows the size of the image.
+"""
+
+use std.spec.{describe, it, expect}
+use std.database.sql.types.{DbValue}
+use std.io_runtime.{file_exists, file_size_signed, getpid, time_now_unix_micros, process_run}
+use std.nogc_sync_mut.io.file_ops.{file_read, file_atomic_write, file_lock, file_unlock}
+use nogc_sync_mut.database.pure_sql._PureDatabase.pure_database.{PureDatabase, _wal_fold_threshold}
+
+fn _new_dir(tag: text) -> text:
+    val dir = "/tmp/pure_db_fold_open_{getpid()}_{time_now_unix_micros()}_{tag}"
+    val (_out, _err, made) = process_run("mkdir", [dir])
+    expect(made).to_equal(0)
+    dir
+
+fn _mode(dir: text, mode: text):
+    val (_out, _err, done) = process_run("chmod", [mode, dir])
+    expect(done).to_equal(0)
+
+fn _remove(dir: text):
+    process_run("rm", ["-r", dir])
+
+fn _log_bytes(path: text) -> i64:
+    if file_exists(path + ".wal"): file_size_signed(path + ".wal") else: 0
+
+fn _put(db: PureDatabase, key: text, value: text) -> bool:
+    db.update_value_by_key("t", "k", DbValue.Text(value: key), "v", DbValue.Text(value: value)).unwrap()
+    db.commit_wal().is_ok()
+
+fn _value(db: PureDatabase, key: text) -> text:
+    db.get("t", "k", DbValue.Text(value: key)).unwrap().unwrap().get("v").unwrap().to_text()
+
+# An image of about `rows` * 4 KB with two keys at least.
+fn _build(path: text, rows: i64) -> PureDatabase:
+    var db = PureDatabase.open_deferred(path).unwrap()
+    db.exec_sql("CREATE TABLE t (k TEXT PRIMARY KEY, v TEXT)").unwrap()
+    for at in 0..rows:
+        db.put("t", [DbValue.Text(value: "k{at}"), DbValue.Text(value: "m".repeat(4000))]).unwrap()
+    db.checkpoint().unwrap()
+    db
+
+# Repeats the last transaction of the log until it has `least` bytes.
+fn _lengthen(path: text, least: i64):
+    val log = file_read(path + ".wal")
+    val lines = log.trim().split("\n")
+    val last = lines[lines.len() - 1] + "\n"
+    val more = (least - log.byte_len()) / last.byte_len() + 1
+    expect(file_atomic_write(path + ".wal", log + last.repeat(more))).to_equal(true)
+
+describe "PureDatabase fold on open":
+    it "leaves a writer able to commit when another handle opens the file":
+        val dir = _new_dir("reader")
+        val path = dir + "/a.sdb"
+        var writer = _build(path, 12)
+        for at in 0..6:
+            expect(_put(writer, "k0", "w{at}_" + "x".repeat(4000))).to_equal(true)
+        # Past the least size, smaller than the image.
+        expect(_log_bytes(path)).to_be_greater_than(16384)
+        expect(_log_bytes(path)).to_be_less_than(file_size_signed(path))
+
+        var reader = PureDatabase.open(path).unwrap()
+        expect(_value(reader, "k0").starts_with("w5_")).to_equal(true)
+
+        expect(_put(writer, "k1", "after")).to_equal(true)
+        var again = PureDatabase.open(path).unwrap()
+        expect(_value(again, "k1")).to_equal("after")
+        _remove(dir)
+
+    it "leaves the log alone when it is not much larger than what a commit folds":
+        # A writer that is about to fold its log has one of this size.
+        val dir = _new_dir("margin")
+        val path = dir + "/a.sdb"
+        var writer = _build(path, 1)
+        expect(_put(writer, "k0", "x".repeat(400))).to_equal(true)
+        _lengthen(path, 20000)
+        val before = _log_bytes(path)
+        PureDatabase.open(path).unwrap()
+        expect(_log_bytes(path)).to_equal(before)
+        _lengthen(path, 34000)
+        PureDatabase.open(path).unwrap()
+        expect(_log_bytes(path)).to_equal(0)
+        _remove(dir)
+
+    it "gives a handle that can write when the fold could not sync the directory":
+        val dir = _new_dir("sync")
+        val path = dir + "/a.sdb"
+        var writer = _build(path, 1)
+        expect(_put(writer, "k0", "kept" + "x".repeat(400))).to_equal(true)
+        _lengthen(path, 40000)
+        # Files can be made and renamed in it, but it cannot be opened to sync.
+        _mode(dir, "333")
+        var opened = PureDatabase.open(path).unwrap()
+        _mode(dir, "755")
+        # The new image was put there before the sync failed.
+        expect(opened._wal_in_use).to_equal(false)
+        expect(_value(opened, "k0").starts_with("kept")).to_equal(true)
+        expect(_put(opened, "k0", "after")).to_equal(true)
+        var again = PureDatabase.open(path).unwrap()
+        expect(_value(again, "k0")).to_equal("after")
+        _remove(dir)
+
+    it "folds a log that is larger than the image, within a least and a largest size":
+        expect(_wal_fold_threshold(0)).to_equal(16384)
+        expect(_wal_fold_threshold(16384)).to_equal(16384)
+        expect(_wal_fold_threshold(40000)).to_equal(40000)
+        # 4 MiB of commits must not rewrite an image of 50 MiB.
+        expect(_wal_fold_threshold(52428800)).to_equal(52428800)
+        # The log of a very large image does not grow for ever.
+        expect(_wal_fold_threshold(10737418240)).to_equal(67108864)

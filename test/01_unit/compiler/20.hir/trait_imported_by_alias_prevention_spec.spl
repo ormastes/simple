@@ -1,0 +1,131 @@
+# @cover src/compiler/20.hir/hir_lowering/_Items/trait_impl_lowering.spl
+# @req REQ-SSPEC-UNIT
+# Tracks: trait_imported_by_alias_unlisted_in_interpreter_2026-12-24
+# @tag:unix
+"""
+# Aliased trait imports across bounds, dispatch, generics, and scope hygiene (prevention)
+
+Verifies that aliased trait imports (`use lib.{Trait as T2}`) work cleanly for
+impls, trait bounds, trait-typed parameters, generic traits, trait signature
+dependencies, and beside an own trait of the original name — while keeping
+`W-IMPORT-UNLISTED` active if consumer code references the unlisted original name.
+"""
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn src_file(name: text, content: text) -> SourceFile:
+    SourceFile(path: "{name}.spl", content: content, module_name: name)
+
+fn run_checked(sources: [SourceFile]) -> text:
+    var modules: Dict<text, ParserModule> = {}
+    for file_ in sources:
+        val file: SourceFile = file_
+        modules[file.module_name] = parse_full_frontend(file.content, file.path, file.module_name, Logger(level: 0))
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowered: Dict<text, HirModule> = {}
+    for file_ in sources:
+        val file: SourceFile = file_
+        var lowering = hirlowering_for_module(file.path, surfaces)
+        lowered[file.module_name] = lowering.lower_parser_module_unstub(modules[file.module_name], lowered.len() == 0)
+        if lowering.errors.len() > 0:
+            return "err:" + lowering.errors[0].message
+        for w in lowering.warnings:
+            if w.message.contains("[W-IMPORT-UNLISTED]"):
+                return "warn:" + w.message
+    val none: Dict<text, HirModule> = {}
+    match InterpreterBackendImpl.new().interpret_hir_module_with_live_providers(lowered[sources[0].module_name], none, lowered):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(_): "other"
+        case Err(e): "interp:" + e.message
+
+val VLIB =
+    "trait Namer:\n" +
+    "    fn id(self) -> i64\n" +
+    "    fn who(self) -> i64: self.id() + 10\n"
+
+describe "trait_imported_by_alias_unlisted_in_interpreter_2026-12-24 prevention":
+    it "supports trait-typed parameters and generic trait bounds using the alias":
+        val main_src =
+            "use vlib.\{Namer as N2\}\n" +
+            "struct Mine:\n" +
+            "    v: i64\n" +
+            "impl N2 for Mine:\n" +
+            "    fn id(self) -> i64: self.v\n" +
+            "fn call_dyn(x: N2) -> i64: x.who()\n" +
+            "fn call_gen<T: N2>(x: T) -> i64: x.who()\n" +
+            "fn main() -> i64:\n" +
+            "    val m = Mine(v: 4)\n" +
+            "    call_dyn(m) * 100 + call_gen(m)\n"
+        expect(run_checked([src_file("main", main_src), src_file("vlib", VLIB)])).to_equal("int:1414")
+
+    it "supports generic traits imported under an alias without W-IMPORT-UNLISTED":
+        val vlib_gen =
+            "trait Boxed<T>:\n" +
+            "    fn get(self) -> T\n"
+        val main_src =
+            "use vlib.\{Boxed as B2\}\n" +
+            "struct Hold:\n" +
+            "    v: i64\n" +
+            "impl B2<i64> for Hold:\n" +
+            "    fn get(self) -> i64: self.v\n" +
+            "fn main() -> i64:\n" +
+            "    Hold(v: 9).get()\n"
+        expect(run_checked([src_file("main", main_src), src_file("vlib", vlib_gen)])).to_equal("int:9")
+
+    it "keeps an aliased trait distinct from the importer's own trait of the original name":
+        val main_src =
+            "use vlib.\{Namer as N2\}\n" +
+            "trait Namer:\n" +
+            "    fn id(self) -> i64\n" +
+            "    fn who(self) -> i64: self.id() + 30\n" +
+            "struct A:\n" +
+            "    v: i64\n" +
+            "struct B:\n" +
+            "    v: i64\n" +
+            "impl N2 for A:\n" +
+            "    fn id(self) -> i64: self.v\n" +
+            "impl Namer for B:\n" +
+            "    fn id(self) -> i64: self.v\n" +
+            "fn main() -> i64:\n" +
+            "    A(v: 4).who() * 100 + B(v: 5).who()\n"
+        expect(run_checked([src_file("main", main_src), src_file("vlib", VLIB)])).to_equal("int:1435")
+
+    it "resolves unimported signature dependency types of the aliased trait without W-IMPORT-UNLISTED":
+        val vlib_dep =
+            "struct Secret:\n" +
+            "    k: i64\n" +
+            "trait Namer:\n" +
+            "    fn id(self) -> i64\n" +
+            "    fn secret(self) -> Secret: Secret(k: self.id())\n"
+        val main_src =
+            "use vlib.\{Namer as N2\}\n" +
+            "struct Mine:\n" +
+            "    v: i64\n" +
+            "impl N2 for Mine:\n" +
+            "    fn id(self) -> i64: self.v\n" +
+            "fn main() -> i64:\n" +
+            "    Mine(v: 6).secret().k\n"
+        expect(run_checked([src_file("main", main_src), src_file("vlib", vlib_dep)])).to_equal("int:6")
+
+    it "still warns W-IMPORT-UNLISTED when consumer code explicitly names the unlisted original trait":
+        val main_src =
+            "use vlib.\{Namer as N2\}\n" +
+            "struct Mine:\n" +
+            "    v: i64\n" +
+            "impl Namer for Mine:\n" +
+            "    fn id(self) -> i64: self.v\n" +
+            "fn main() -> i64:\n" +
+            "    Mine(v: 4).id()\n"
+        val res = run_checked([src_file("main", main_src), src_file("vlib", VLIB)])
+        expect(res).to_start_with("warn:[W-IMPORT-UNLISTED]")
+        expect(res).to_contain("`Namer`")

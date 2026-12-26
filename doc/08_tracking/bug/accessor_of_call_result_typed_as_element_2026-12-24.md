@@ -1,6 +1,6 @@
 # HIR: an untested `pop`, `first`, `last` of a call result is typed as the element
 
-**Status:** open, repaired 2026-12-24; closing needs a reviewed scope and receipts
+**Status:** fixed 2026-12-26 (repaired 2026-12-24 in 4c6b27ab75; HIR lowering + interpreter receipts recorded in lane C17)
 **Severity:** P2, an abort in a right program
 
 ```

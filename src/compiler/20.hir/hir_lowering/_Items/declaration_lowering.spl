@@ -5,6 +5,7 @@
 
 use compiler.hir.hir_types.*
 use compiler.hir.hir_definitions.*
+use compiler.hir.presence_tested_symbols_v1.{hir_type_is_optional_v1}
 use compiler.hir.tile_cooperative_binding.{CooperativeTileBinding, bind_cooperative_tile_loop, cooperative_tile_schedule_diagnostic}
 use compiler.frontend.parser_types.*
 use compiler.frontend.parser_types.{ParserFunction, ImportItem}
@@ -12,6 +13,7 @@ use compiler.frontend.flat_ast_bridge.{flat_bootstrap_function_count, flat_boots
 use compiler.common.diagnostics.span.{Span}
 use compiler.hir.hir_lowering.types.{HirLowering, hir_float_array_slot_v1, hir_float_slot_block_v1, hir_float_slot_literal_v1}
 use compiler.frontend.join_point_attr_registry.{join_point_attr_record, join_point_attr_record_empty}
+use compiler.hir.hir_exists_places_v1.{exists_result_typed_v1}
 use compiler.hir.hir_lowering.context_helpers.*
 use compiler.hir.hir_lowering.lambda_variable_signature.*
 use compiler.hir.hir_lowering.async.*
@@ -561,8 +563,13 @@ impl HirLowering:
         # value IS needed only when the function returns a real type, so the
         # value-extracting path is kept for `has_return_type`.
         val enclosing_return_type = self.contextual_integer_return_type
+        val enclosing_declared_return_type = self.declared_return_type
         self.contextual_integer_return_type = None
-        if fn_.has_return_type and (self.admits_contextual_integer_slot(semantic_return_type) or hir_float_array_slot_v1(semantic_return_type)):
+        self.declared_return_type = if fn_.has_return_type: Some(semantic_return_type) else: None
+        val returns_bool = match semantic_return_type.kind:
+            case HirTypeKind.Bool: true
+            case _: false
+        if fn_.has_return_type and (returns_bool or self.admits_contextual_integer_slot(semantic_return_type) or hir_float_array_slot_v1(semantic_return_type) or hir_type_is_optional_v1(semantic_return_type)):
             self.contextual_integer_return_type = Some(semantic_return_type)
         # The receiver of a plain `fn` method on a value struct is immutable:
         # its fields are not write-back places for a free `me` callee.
@@ -578,7 +585,7 @@ impl HirLowering:
                                 self.immutable_receiver_symbol_id = receiver_param.symbol.id
                     case _: ()
         val lambdas_before = self.lambda_literal_count
-        val body = if fn_.has_return_type:
+        var body = if fn_.has_return_type:
             hir_float_slot_block_v1(self.lower_hir_block(fn_.body), semantic_return_type, self)
         elif untyped_value_return:
             self.lower_hir_block(fn_.body)
@@ -590,7 +597,9 @@ impl HirLowering:
         self.warn_shared_replaced_dicts_v1(body)
         self.immutable_receiver_symbol_id = enclosing_immutable_receiver
         self.contextual_integer_return_type = enclosing_return_type
+        self.declared_return_type = enclosing_declared_return_type
         if fn_.has_return_type:
+            if body.has: body.value = exists_result_typed_v1(body.value, semantic_return_type)
             self.validate_contextual_integer_tail(body, semantic_return_type)
         if bootstrap_diag:
             eprint("[hir-lower] lower_function:body {fn_.name}")

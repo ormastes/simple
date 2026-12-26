@@ -221,6 +221,8 @@ class PumpCore:
     next_serial: i64
     ops: [PumpOp]
     draining: bool
+    # The shell is over its memory budget: no new slot is made.
+    memory_full: bool
     denial_second: i64
     denials: i64
     suppressed: i64
@@ -229,7 +231,7 @@ class PumpCore:
 
     static fn new(service_id: text, limits: SvcLimits, new_session: fn(i64) -> SvcSession) -> PumpCore:
         PumpCore(service_id: service_id, limits: limits, new_session: new_session,
-            conns: [], free_head: -1, touched: [], grew: false, accept_fd: -1, due_floor: 0, due_known: false, looks: 0, active: 0, next_serial: 1, ops: [], draining: false,
+            conns: [], free_head: -1, touched: [], grew: false, accept_fd: -1, due_floor: 0, due_known: false, looks: 0, active: 0, next_serial: 1, ops: [], draining: false, memory_full: false,
             denial_second: 0, denials: 0, suppressed: 0, passwords: PasswordPoolCore.new(0, 0, 1),
             late: PumpLateAnswers(give: \_conn_id, _job, _answer, _now: (), used: false))
 
@@ -354,6 +356,9 @@ class PumpCore:
             refusal = "max_connections"
         elif self.count_host(host) >= self.limits.max_connections_per_peer:
             refusal = "max_connections_per_peer"
+        elif self.memory_full and self.free_head < 0:
+            # A free slot has its memory already.
+            refusal = "memory_budget"
         if refusal != "":
             self._deny(peer_addr, "", "open", refusal, now_ms)
             self.child_event(parent_id, SvcChildPhase.Refused, kind, listener_id, -1, local_addr, peer_addr, refusal, now_ms)
@@ -389,6 +394,23 @@ class PumpCore:
             self.child_event(parent_id, SvcChildPhase.Opened, kind, listener_id, conn_id, local_addr, peer_addr, "", now_ms)
         conn_id
 
+    # An accepted socket could not be adopted (for example the peer reset before
+    # accept so getpeername has no address) or accept failed transiently.
+    # Records a rate-limited audit entry and notifies a parent session so the
+    # failure is not silently dropped.
+    me accept_dropped(listener_id: i64, parent_id: i64, kind: i64, local_addr: text, peer_addr: text, reason: text, now_ms: i64):
+        self._deny(peer_addr, "", "accept", reason, now_ms)
+        if parent_id > 0:
+            val phase = if listener_id < 0: SvcChildPhase.Failed else: SvcChildPhase.Refused
+            self.child_event(parent_id, phase, kind, listener_id, -1, local_addr, peer_addr, reason, now_ms)
+
+    # Input that `received` will be called for later in this round, with nothing.
+    # One receive is in flight at most and nothing was held then, so it fits.
+    me stash(conn_id: i64, data: [u8]):
+        val i = self.slot_of(conn_id)
+        if i >= 0:
+            self.conns[i].held.append(data)
+
     me received(conn_id: i64, data: [u8], now_ms: i64):
         val i = self.slot_of(conn_id)
         if i < 0:
@@ -404,7 +426,7 @@ class PumpCore:
             if not conn.held.append(data):
                 self.finish(conn_id, "receive_overflow", now_ms)
                 return
-        else:
+        elif data.len() > 0:
             self._deliver(conn_id, data, now_ms)
         self.settle(conn_id, now_ms)
 

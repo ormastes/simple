@@ -311,7 +311,7 @@ use compiler.hir.custom_primitive_symbol_v1.{custom_primitive_tag_of_symbol_v1, 
 use compiler.core.interpreter.hashmap.{hm_hash_text}
 
 # Import struct definitions from types module
-use compiler.mir.mir_lowering_types.{MirLowering, MirError}
+use compiler.mir.mir_lowering_types.{MirLowering, MirError, MirReleasePasses}
 use compiler.common.mir_target_context.{MirTargetContext, mir_target_context_from}
 use compiler.mir.mir_target_hir_layout.{mir_target_aware_struct_layout, mir_target_hir_live_struct_layout}
 use compiler.mir.mir_target_hir_select.{mir_target_hir_mode_from_env}
@@ -611,6 +611,9 @@ fn hir_type_is_array(type_: HirType) -> bool:
 fn runtime_module_initializer_supported(const_: HirConst) -> bool:
     # A top-level statement of any kind (`if`, `for`, `while`, a call).
     if hir_const_is_unit_typed(const_):
+        return true
+    # `val H: i64? = 3`: the option is made at run time, never a plain constant.
+    if hir_type_is_scalar_option_v1(const_.type_):
         return true
     match const_.value.kind:
         case IntLit(_, _) | FloatLit(_, _) | FloatLexeme(_, _) | BoolLit(_): false
@@ -1021,6 +1024,11 @@ impl MirLowering:
 
     static fn new_for_target(symbols: SymbolTable, target_context: MirTargetContext) -> MirLowering:
         mir_lowering_for_target(symbols, target_context)
+
+    me use_release_passes(passes: MirReleasePasses):
+        self.free_param_struct_copies = passes.param_struct_copies
+        self.free_returned_structs = passes.returned_structs
+        self.free_literal_object_locals = passes.literal_object_locals
 
     me use_explicit_semantic_policy():
         self.allow_ambient_bootstrap_policy = false
@@ -2799,16 +2807,25 @@ impl MirLowering:
         plain: hir_type_mentions_type_param_v1 does not look into a function type."""
         match ty.kind:
             case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Str | HirTypeKind.Char: true
-            case HirTypeKind.Named(_, args): args.len() == 0 and not self.hir_type_mentions_type_param_v1(ty, symbols)
-            case HirTypeKind.Optional(inner) | HirTypeKind.Array(inner, _): self.hir_type_is_plainly_free_of_t_v1(inner, symbols)
-            case HirTypeKind.Dict(key, value): self.hir_type_is_plainly_free_of_t_v1(key, symbols) and self.hir_type_is_plainly_free_of_t_v1(value, symbols)
+            case HirTypeKind.Unit: true
+            case HirTypeKind.Named(_, args): self.hir_types_are_plainly_free_of_t_v1(args, symbols) and not self.hir_type_mentions_type_param_v1(ty, symbols)
+            case HirTypeKind.Tuple(items): self.hir_types_are_plainly_free_of_t_v1(items, symbols)
+            case HirTypeKind.Function(params, ret, _): self.hir_types_are_plainly_free_of_t_v1(params, symbols) and self.hir_type_is_plainly_free_of_t_v1(ret, symbols)
+            case HirTypeKind.Optional(inner) | HirTypeKind.Array(inner, _) | HirTypeKind.Slice(inner): self.hir_type_is_plainly_free_of_t_v1(inner, symbols)
+            case HirTypeKind.Dict(key, value) | HirTypeKind.Result(key, value): self.hir_type_is_plainly_free_of_t_v1(key, symbols) and self.hir_type_is_plainly_free_of_t_v1(value, symbols)
             case _: false
+
+    me hir_types_are_plainly_free_of_t_v1(types: [HirType], symbols: SymbolTable) -> bool:
+        for ty in types:
+            if not self.hir_type_is_plainly_free_of_t_v1(ty, symbols): return false
+        true
 
     me hir_type_is_erased_dict_param_safe_v1(ty: HirType, symbols: SymbolTable) -> bool:
         """True when a parameter of an `#erased-dict-class` method can only
         carry values compatible with the tagged RuntimeValue `T` ABI (concrete
-        plain values, bare `T`, `T?`, `[T]`, or `Dict<K, T>`). Function
-        parameters stay false because callbacks return concrete raw `T?`."""
+        plain values, bare `T`, `T?`, `[T]`, or `Dict<K, T>`). A function
+        is one when each `T` in its type is bare: a callback returns a concrete
+        raw `T?`."""
         if self.hir_type_is_plainly_free_of_t_v1(ty, symbols): return true
         if self.hir_type_is_bare_type_param_v1(ty, symbols): return true
         match ty.kind:
@@ -2824,6 +2841,10 @@ impl MirLowering:
                         if dict_info.name == "Dict":
                             return self.hir_type_is_plainly_free_of_t_v1(dict_args[0], symbols) and (self.hir_type_is_bare_type_param_v1(dict_args[1], symbols) or self.hir_type_is_plainly_free_of_t_v1(dict_args[1], symbols))
                 return false
+            case HirTypeKind.Function(params, ret, _):
+                for param in params + [ret]:
+                    if not self.hir_type_is_bare_type_param_v1(param, symbols) and not self.hir_type_is_plainly_free_of_t_v1(param, symbols): return false
+                return true
             case _: return false
 
     me hir_type_fn_mentions_type_param_v1(ty: HirType, symbols: SymbolTable) -> bool:
@@ -2913,20 +2934,18 @@ impl MirLowering:
         if owner == "": return
         if (bootstrap_fn_ret_err_shape_lookup(class_marker) ?? "") != "1":
             return
-        # `-> T?` where every parameter is compatible with the tagged dict-class
-        # `T` ABI (concrete, bare `T`, `T?`, `[T]`, `Dict<K, T>`), in a class
-        # whose other fields are plainly free of `T`: the payload is a tagged
-        # RuntimeValue word, which the caller decodes (decode_erased_dict_opt_result_v1).
-        match fn_return_type.kind:
-            case HirTypeKind.Optional(word_inner):
-                var stored_word = self.hir_type_is_bare_type_param_v1(word_inner, module_symbols) and (bootstrap_fn_ret_err_shape_lookup(class_marker + "-only") ?? "") == "1"
-                for word_param in fn_params:
-                    if word_param.name != "self" and not self.hir_type_is_erased_dict_param_safe_v1(word_param.type_, module_symbols):
-                        stored_word = false
-                if stored_word:
-                    bootstrap_fn_ret_err_shape_register(mir_method_stored_word_key_v1(call_name), "1")
-                    bootstrap_fn_ret_err_shape_register(mir_method_stored_word_key_v1(call_name.replace("::", ".")), "1")
-            case _: ()
+        # A result with a `T` inside (`T?`, `Result<T, E>`, `(i64, T)`, ..) where
+        # every parameter is compatible with the tagged dict-class `T` ABI
+        # (concrete, bare `T`, `T?`, `[T]`, `Dict<K, T>`), in a class whose
+        # other fields are plainly free of `T`: each `T` is a tagged
+        # RuntimeValue word, which the caller decodes (decode_erased_dict_result_v1).
+        var stored_word = self.hir_type_mentions_type_param_v1(fn_return_type, module_symbols) and not self.hir_type_is_bare_type_param_v1(fn_return_type, module_symbols) and (bootstrap_fn_ret_err_shape_lookup(class_marker + "-only") ?? "") == "1"
+        for word_param in fn_params:
+            if word_param.name != "self" and not self.hir_type_is_erased_dict_param_safe_v1(word_param.type_, module_symbols):
+                stored_word = false
+        if stored_word:
+            bootstrap_fn_ret_err_shape_register(mir_method_stored_word_key_v1(call_name), "1")
+            bootstrap_fn_ret_err_shape_register(mir_method_stored_word_key_v1(call_name.replace("::", ".")), "1")
         var erased_flags = ""
         var erased_any = false
         for erased_param in fn_params:
@@ -4783,7 +4802,7 @@ impl MirLowering:
         # lower_runtime_module_initializers_named).
         if hir_const_is_unit_typed(const_):
             return
-        var folded = self.lower_const_expr(const_.value)
+        var folded = self.folded_binding_v1(const_)
         match const_.value.kind:
             case StringLit(_, _):
                 if runtime_module_initializer_supported(const_):
@@ -5019,7 +5038,7 @@ impl MirLowering:
             val folded_const: HirConst = raw_folded
             if self.script_init_steps.contains_key(folded_const.symbol.id) and
                     not runtime_module_initializer_supported(folded_const) and
-                    self.lower_const_expr(folded_const.value).?:
+                    self.folded_binding_v1(folded_const).?:
                 self.script_init_steps.remove(folded_const.symbol.id)
         var dynamic = runtime_module_initializers_in_declaration_order(consts, self.script_init_steps)
         # Function-pointer slots need the same runtime-initialized global

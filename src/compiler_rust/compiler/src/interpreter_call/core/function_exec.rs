@@ -1343,21 +1343,6 @@ pub(crate) fn exec_ufcs_function_with_values(
     Ok((result, publish))
 }
 
-#[allow(clippy::too_many_arguments)] // reason: mirrors the other function execution entrypoints
-pub(crate) fn exec_function_with_bound_args(
-    func: &FunctionDef,
-    bound_args: HashMap<String, Value>,
-    outer_env: &mut Env,
-    functions: &mut HashMap<String, Arc<FunctionDef>>,
-    classes: &mut HashMap<String, Arc<ClassDef>>,
-    enums: &Enums,
-    impl_methods: &ImplMethods,
-) -> Result<Value, CompileError> {
-    with_effect_check!(func, {
-        exec_function_with_bound_args_inner(func, bound_args, outer_env, functions, classes, enums, impl_methods, None)
-    })
-}
-
 /// Like `exec_function_with_values`, but also writes mutated `mut`
 /// container-typed parameters (Array/Dict/Object/Tuple) back to the caller's
 /// bindings — the same write-back `exec_function_inner` performs for the
@@ -2106,11 +2091,22 @@ fn close_param_replacement_frame(guard: ParamFrameGuard, local_env: &mut Env, ok
         frames.pop()
     });
     drop(guard);
-    let Some(frame) = frame else {
+    let Some(mut frame) = frame else {
         return;
     };
     if frame.kept.is_empty() || !ok {
         return;
+    }
+    // `p: &mut T` or `f(&mut x)`: `write_back_borrow_arguments` gives the
+    // caller's place the final value, so a replaced field stays, and so does a
+    // new value for the name itself (`p = ..`).
+    // Asked here, not at entry, because only a body that replaced something
+    // needs the answer.
+    for (name, writes_back) in frame.roots.iter_mut().filter(|(_, wb)| !*wb) {
+        if !local_env.contains_key(&crate::interpreter::place::borrow_param_marker(name)) {
+            continue;
+        }
+        *writes_back = true;
     }
     let mut forwards: Vec<(String, Vec<String>, Value, bool)> = Vec::new();
     let mut relinks: Vec<(String, Vec<String>, Value)> = Vec::new();
@@ -3276,6 +3272,23 @@ pub(crate) fn write_back_borrow_arguments(
             continue;
         };
         let new_val = peel_borrow_mut(callee_val);
+        // A field replaced behind the borrow is replaced in this caller too:
+        // if it holds the struct by value, its own caller must keep the old one.
+        if let Some((root, steps)) = field_receiver_path(place_expr) {
+            let prefix: Option<Vec<String>> = steps
+                .into_iter()
+                .map(|step| match step {
+                    FieldStep::Field(name) => Some(name),
+                    FieldStep::Index(_) => None,
+                })
+                .collect();
+            if let Some(prefix) = prefix {
+                let forwards = take_param_forwards(Some(local_env), &param.name);
+                if !forwards.is_empty() {
+                    note_forwarded_replacements(outer_env, &root, &prefix, forwards);
+                }
+            }
+        }
         // The place the `&mut` expression resolved when it was evaluated.
         if is_ref_mut(arg) {
             if let Some(Value::BorrowMut(borrow)) =

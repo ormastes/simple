@@ -1,0 +1,86 @@
+"""
+The three `i64?` fields that the generated HIR codec reads: the size of
+`HirTypeKind.Array` and both bounds of `DimExprKind.Named`. The decoder wrote
+`val ov = if raw == "N": nil else: ..` and then `f_size = Some(ov)`. Without a
+type `ov` is either an `i64`, and an "N" is read as a present 3 (the word of
+nil), or an `i64?`, and the field gets two levels, whose reader sees an address.
+"""
+# @cover src/app/compiler_schema/codec_gen.spl
+# @cover src/compiler/20.hir/generated/hir_codec.spl
+
+use std.spec.*
+use std.io_runtime.{file_read}
+use test.helpers.native_program_run.{native_program_output}
+use compiler.common.diagnostics.span.{Span}
+use compiler.frontend.core.flat_pool_codec.{FlatPoolReader}
+use compiler.hir.hir_codec_support.{HirCodecWriter}
+use compiler.hir.hir_types.{DimExprKind, HirType, HirTypeKind}
+use compiler.hir.generated.hir_codec.{hc_enc_hir_type_kind, hc_dec_hir_type_kind, hc_enc_dim_expr_kind, hc_dec_dim_expr_kind}
+
+val VALUES = "absent 0 2 3 4 3000000000"
+
+fn given(word: text) -> i64?:
+    if word == "absent": None else: Some(word.to_i64() ?? -9)
+
+fn shown(value: i64?) -> text:
+    if val present = value: "{present}" else: "absent"
+
+fn array_size(word: text) -> text:
+    val element = HirType(kind: HirTypeKind.Unit, span: Span.empty())
+    var writer = HirCodecWriter.create()
+    hc_enc_hir_type_kind(writer, HirTypeKind.Array(element, given(word)))
+    match hc_dec_hir_type_kind(FlatPoolReader.new(writer.finish())):
+        case Some(HirTypeKind.Array(_, size)): shown(size)
+        case _: "no array"
+
+fn named_bounds(low: text, high: text) -> text:
+    var writer = HirCodecWriter.create()
+    hc_enc_dim_expr_kind(writer, DimExprKind.Named("n", given(low), given(high)))
+    match hc_dec_dim_expr_kind(FlatPoolReader.new(writer.finish())):
+        case Some(DimExprKind.Named(_, lo, hi)): shown(lo) + " " + shown(hi)
+        case _: "no name"
+
+# The lines of the generated decoder that read `field`, as a function.
+fn generated_reader(source: text, field: text) -> text:
+    var body = "fn read_{field}(r: Reader) -> i64?:\n"
+    var inside = false
+    for line in source.split("\n"):
+        if line == "        var {field}: i64? = None": inside = true
+        if inside: body = body + line.substring(4) + "\n"
+        if inside and line.starts_with("            {field} = "): return body + "    {field}\n"
+    "no reader of {field}"
+
+val PROGRAM = ("class Reader:\n" +
+    "    lines: [text]\n" +
+    "    at: i64\n" +
+    "    me next() -> text:\n" +
+    "        val line = self.lines[self.at]\n" +
+    "        self.at = self.at + 1\n" +
+    "        line\n" +
+    "    me next_i64() -> i64: self.next().to_i64() ?? -9\n" +
+    "fn flat_pool_parse_i64(word: text) -> i64: word.to_i64() ?? -9\n" +
+    "fn shown(value: i64?) -> text:\n" +
+    "    if val present = value: \"{{present}}\" else: \"absent\"\n")
+
+describe "optional integers of the HIR codec":
+    it "gives the size of an array type back":
+        expect(VALUES.split(" ").map(\word: array_size(word)).join(" ")).to_equal(VALUES)
+
+    it "gives both bounds of a named dimension back":
+        for word in VALUES.split(" "):
+            expect(named_bounds(word, "7")).to_equal("{word} 7")
+            expect(named_bounds("7", word)).to_equal("7 {word}")
+
+    it "reads them natively":
+        val source = file_read("src/compiler/20.hir/generated/hir_codec.spl")
+        var program = PROGRAM
+        var calls = ""
+        for field in ["f_lo", "f_hi", "f_size"]:
+            program = program + generated_reader(source, field)
+            calls = calls + "    print shown(read_{field}(Reader(lines: [\"0\"], at: 0)))\n"
+            # The encoder writes an absent value as "0"; "1", "N" is a reader's case.
+            calls = calls + "    print shown(read_{field}(Reader(lines: [\"1\", \"N\"], at: 0)))\n"
+            for word in ["0", "2", "3", "4", "3000000000"]:
+                calls = calls + "    print shown(read_{field}(Reader(lines: [\"1\", \"{word}\"], at: 0)))\n"
+        val column = "absent\n" + VALUES.replace(" ", "\n") + "\n"
+        expect(native_program_output(program + "fn main():\n" + calls, "codec_optional_integer")).to_equal(column + column + column)

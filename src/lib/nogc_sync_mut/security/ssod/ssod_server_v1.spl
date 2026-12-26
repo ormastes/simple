@@ -18,34 +18,40 @@ use std.common.contracts.security.authority_descriptor_v1.{
     TrustBundleV1
 }
 use std.common.contracts.security.ssh_cert_v1.{SshCertificateV1}
-use std.common.crypto.ed25519.{ed25519_pubkey}
-use std.common.crypto.sha256.{sha256_text}
-use std.common.crypto.types.{bytes_to_hex}
-use std.common.json.value.json_value_escape_string
-use std.nogc_sync_mut.security.ssod.access_session_v1.{ssod_live_session_v1, ssod_verify_access_session_v1, ssod_access_payload_fits_v1, ssod_access_wire_fits_v1}
+use std.common.crypto.sha256.{sha256_bytes}
+use std.common.crypto.types.{crypto_text_to_bytes}
+use std.common.json.parser.{JsonParseLimits}
+use std.common.json.value.{json_parse_value_strict_bounded, json_value_escape_string}
+use std.nogc_sync_mut.security.ssod.access_session_v1.{ssod_access_scope_v1, ssod_live_session_v1, ssod_verify_access_session_v1, ssod_access_payload_fits_v1, ssod_access_wire_fits_v1}
 use std.common.jwt.claims.{get_claim}
 use std.common.jwt.decode.{json_parse_object}
 use std.common.jwt.encode.{base64url_encode_bytes}
 use std.common.jwt.eddsa.{jwt_sign_eddsa_v1}
+use std.common.crypto.constant_time.{constant_time_compare}
 use std.nogc_sync_mut.security.sso.device_flow_v1.{DeviceAuthRecordV1, DeviceFlowStoreV1}
 use std.nogc_sync_mut.security.sso.pkce_v1.{
-    OAuthLoginTransactionV1,
     validate_loopback_redirect_uri,
     verify_pkce_s256
 }
+use std.common.net.peer_address.{peer_is_loopback, peer_limit_key}
+use std.nogc_sync_mut.security.ssod.ssod_tables_v1.{SsodBundleKeeperV1, SsodBundleRowV1, SsodCodeRowV1, SsodCodeTableV1, SsodLimitsV1, SSOD_MAX_CLIENTS_V1, ssod_small_limits_v1}
 use std.nogc_sync_mut.security.ssod.authority_store_v1.{
+    SSOD_CLOCK_BACK_SEC_V1,
+    SSOD_FULL_V1,
     AuthorityStoreV1,
     IssuerSessionTokensV1,
     RefreshRotationOutcomeV1
 }
+use std.nogc_sync_mut.security.ssod.authority_db_v1.{SsodAuthorityDbV1, ssod_pack_fields_v1, ssod_unpack_fields_v1}
 use std.nogc_sync_mut.security.ssod.enrollment_service_v1.{
+    approve_pending_enrollment,
     begin_device_enrollment,
     complete_device_enrollment
 }
+use std.nogc_sync_mut.security.ssod.ssod_secrets_v1.{hex_to_bytes_strict, ssod_refresh_token_v1, ssod_secret_digest_v1, ssod_secret_token_v1}
 use std.nogc_sync_mut.security.ssod.ssh_ca_service_v1.{
     CaKeyPairV1,
-    SshCaServiceV1,
-    hex_to_bytes_strict
+    SshCaServiceV1
 }
 use std.nogc_sync_mut.security.web.webauthn_v1.{
     WebAuthnAssertionResponseV1,
@@ -59,14 +65,6 @@ pub struct SsodClientRegistrationV1:
     allowed_scopes: [text]
     is_public_client: bool
 
-pub struct SsodAuthCodeRecordV1:
-    code: text
-    tx: OAuthLoginTransactionV1
-    principal_id: text
-    session_id: text
-    scope: text
-    used: bool
-
 pub struct SsodTokenResponseV1:
     access_token: text
     id_token: text
@@ -74,6 +72,18 @@ pub struct SsodTokenResponseV1:
     refresh_family_id: text
     token_type: text
     expires_in: i64
+
+# `login_principal` is what the transport resolved from the login cookie, "" when
+# there is none. It never comes from the request body.
+pub struct SsodHttpRequestV1:
+    method: text
+    path: text
+    body: text
+    login_principal: text
+    bearer_token: text
+    # The socket address of the client as the runtime writes it. Behind a proxy it
+    # must be the client's own, or all clients count as one.
+    peer: text
 
 pub struct SsodHttpResponseV1:
     status: i64
@@ -104,8 +114,8 @@ fn _mint_signed_tokens_v1(
     # Escape expansion is checked on the same bytes passed to the signer.
     for field in [issuer_url, principal_id, client_id, session_id, scope, server_realm]:
         if not ssod_access_payload_fits_v1(field): return Err("SSOD_ACCESS_SIZE")
-    val exp_id = now_sec + 900
-    val exp_acc = now_sec + 900
+    val exp_id = now_sec + _TOKEN_SEC
+    val exp_acc = now_sec + _TOKEN_SEC
     val id_payload = "{" +
         "\"iss\":\"" + json_value_escape_string(issuer_url) + "\"," +
         "\"sub\":\"" + json_value_escape_string(principal_id) + "\"," +
@@ -134,6 +144,117 @@ fn _mint_signed_tokens_v1(
     val id_tok = jwt_sign_eddsa_v1(id_payload, oidc_key.seed_32, oidc_key.key_id)?
     Ok(IssuerSessionTokensV1(access_token: acc_tok, id_token: id_tok))
 
+# The one scope that opens the admin endpoints, and the only audience they accept.
+pub val SSOD_ADMIN_SCOPE_V1: text = "ssod.admin"
+pub val SSOD_ADMIN_CLIENT_V1: text = "ssod-admin"
+
+# Messages can quote request fields, so they are escaped.
+fn _json_response_v1(status: i64, body: text) -> SsodHttpResponseV1:
+    SsodHttpResponseV1(status: status, content_type: "application/json", body: body)
+
+# RFC 7638 thumbprint of an Ed25519 key: the key id cannot name another key.
+fn _oidc_key_id_v1(x: text) -> text:
+    base64url_encode_bytes(sha256_bytes(crypto_text_to_bytes("{\"crv\":\"Ed25519\",\"kty\":\"OKP\",\"x\":\"" + x + "\"}")))
+
+fn _jwk_v1(x: text) -> text:
+    "{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"use\":\"sig\",\"alg\":\"EdDSA\",\"kid\":\"" + _oidc_key_id_v1(x) + "\",\"x\":\"" + x + "\"}"
+
+fn _error_response_v1(status: i64, message: text) -> SsodHttpResponseV1:
+    SsodHttpResponseV1(status: status, content_type: "application/json",
+        body: "{\"error\":\"" + json_value_escape_string(message) + "\"}")
+
+# Err unless the token's scope claim lists exactly ssod.admin. The claim is
+# matched out of its Result, not chained: `f()?.g()` is optional chaining and
+# turns an Err into a value.
+fn _require_admin_scope_v1(bearer: text) -> Result<(), text>:
+    match ssod_access_scope_v1(bearer):
+        case Ok(scope):
+            for item in scope.split(" "):
+                if item == SSOD_ADMIN_SCOPE_V1:
+                    return Ok(())
+            Err("ssod.admin scope required")
+        case Err(reason): Err(reason)
+
+# Lifetime of access and ID tokens.
+val _TOKEN_SEC: i64 = 900
+
+val _MAX_BODY_BYTES: i64 = 8192
+val _PRUNE_EVERY_SEC: i64 = 600
+# Unused codes. A principal over its bound loses its own oldest code, so one
+# login cannot use up the room of a client, and a page that asks for codes with
+# somebody's login does not lock that person out. Nobody loses a code that can
+# still be used to somebody else.
+val _MAX_CODES_PER_PRINCIPAL: i64 = 32
+val _MAX_CODES_PER_CLIENT: i64 = 256
+val _MAX_CODES: i64 = 1024
+# A used code stays an hour after its end, so replay is still detected.
+val _KEEP_USED_SEC: i64 = 3600
+
+val _ADMIN_PATHS = ["/ssod/v1/sessions/revoke", "/ssod/v1/enrollments/approve", "/ssod/v1/clients"]
+val _GET_PATHS = ["/.well-known/openid-configuration", "/.well-known/jwks.json", "/ssod/v1/trust/bundle"]
+val _POST_PATHS = ["/oauth2/authorize", "/oauth2/token", "/oauth2/device_authorization"]
+
+# One JSON object; the lenient claim reader only ever sees text that passed.
+fn _is_json_object_v1(body: text) -> bool:
+    match json_parse_value_strict_bounded(body, JsonParseLimits(max_source_bytes: _MAX_BODY_BYTES, max_tokens: 64, max_depth: 2)):
+        case Ok(value):
+            match value:
+                case Object(_, _): true
+                case _: false
+        case Err(_): false
+
+# The caller that open device logins are counted for. Behind a front on this host
+# every client has a loopback address, so that one, and none at all, is nobody.
+fn _device_caller(peer: text) -> text:
+    val key = peer_limit_key(peer)
+    if key == "unknown" or peer_is_loopback(peer): "" else: key
+
+fn _refusal_v1(message: text) -> SsodHttpResponseV1:
+    if message == SSOD_FULL_V1:
+        return _error_response_v1(503, "no_room_for_new_sessions")
+    _error_response_v1(if message.starts_with("temporarily_unavailable"): 429 else: 400, message)
+
+# Every requested scope must be registered for the client.
+fn _scope_allowed_v1(scope: text, allowed: [text]) -> Result<(), text>:
+    if scope == "":
+        return Err("invalid_scope: scope is required")
+    for item in scope.split(" "):
+        if item == "" or not allowed.contains(item):
+            return Err("invalid_scope: scope is not registered for this client")
+    Ok(())
+
+val _NOT_FOUND: i64 = 0
+val _TOO_LARGE: i64 = 1
+val _NOT_JSON: i64 = 2
+val _NO_LOGIN: i64 = 3
+val _TOKEN_CLIENT: i64 = 4
+val _DEVICE_CLIENT: i64 = 5
+val _DEVICE_SCOPE: i64 = 6
+val _CODE: i64 = 7
+val _FAMILY: i64 = 8
+val _DEVICE_CODE: i64 = 9
+val _GRANT_TYPE: i64 = 10
+val _NOT_ADMIN: i64 = 11
+val _DEVICES_FULL: i64 = 12
+val _REFRESH: i64 = 13
+
+# The refusals of early_refusal_v1, by its result.
+pub fn ssod_early_refusals_v1() -> [SsodHttpResponseV1]:
+    [_error_response_v1(404, "not_found"),
+        _error_response_v1(413, "request too large"),
+        _error_response_v1(400, "invalid_request"),
+        _error_response_v1(401, "login_required"),
+        _error_response_v1(401, "invalid_client"),
+        _error_response_v1(400, "invalid_client"),
+        _error_response_v1(400, "invalid_scope"),
+        _error_response_v1(400, "invalid_grant: unknown authorization code"),
+        _error_response_v1(400, "invalid_grant: unknown refresh family"),
+        _error_response_v1(400, "invalid_grant: unknown device_code"),
+        _error_response_v1(400, "unsupported_grant_type"),
+        _error_response_v1(403, "ssod.admin required"),
+        _error_response_v1(429, "temporarily_unavailable: too many open device requests"),
+        _error_response_v1(400, "invalid_grant: invalid refresh token")]
+
 pub class SsodServerV1:
     issuer_url: text
     realm: text
@@ -143,8 +264,22 @@ pub class SsodServerV1:
     device_flow: DeviceFlowStoreV1
     webauthn: WebAuthnRelyingPartyV1
     clients: Dict<text, SsodClientRegistrationV1>
-    auth_codes: Dict<text, SsodAuthCodeRecordV1>
+    auth_codes: SsodCodeTableV1
+    limits: SsodLimitsV1
     next_code_seq: i64
+    admin_principals: Dict<text, bool>
+    previous_oidc_x: text
+    # When it leaves the JWKS; 0 until a clock was seen.
+    @allow(primitive_api)  # Unix seconds.
+    previous_oidc_until_sec: i64
+    db: SsodAuthorityDbV1?
+    @allow(primitive_api)  # A yes/no state.
+    db_failed: bool
+    # Rows beside the store that are not saved yet.
+    changed_extra: Dict<text, text>
+    @allow(primitive_api)  # Unix seconds.
+    next_prune_sec: i64
+    bundle: SsodBundleKeeperV1
 
     pub static fn new(
         realm: text,
@@ -158,7 +293,8 @@ pub class SsodServerV1:
     ) -> Result<SsodServerV1, text>:
         if not issuer_url.starts_with("https://"):
             return Err("ssod issuer_url must use https://")
-        val oidc_key = CaKeyPairV1.from_seed("ssod-oidc-k1", "oidc-signing", oidc_seed_32)?
+        var oidc_key = CaKeyPairV1.from_seed("pending", "oidc-signing", oidc_seed_32)?
+        oidc_key.key_id = _oidc_key_id_v1(base64url_encode_bytes(oidc_key.pubkey))
         val user_ca = CaKeyPairV1.from_seed("ssod-uca-1", "ssh-user-ca", user_ca_seed_32)?
         val host_ca = CaKeyPairV1.from_seed("ssod-hca-1", "ssh-host-ca", host_ca_seed_32)?
         val trust_key = CaKeyPairV1.from_seed("ssod-trust-1", "trust-mgmt", trust_mgmt_seed_32)?
@@ -174,9 +310,26 @@ pub class SsodServerV1:
             device_flow: DeviceFlowStoreV1.new(),
             webauthn: WebAuthnRelyingPartyV1.new(rp_id, allowed_origins),
             clients: {},
-            auth_codes: {},
-            next_code_seq: 1
+            auth_codes: SsodCodeTableV1.new(ssod_small_limits_v1().codes),
+            limits: ssod_small_limits_v1(),
+            next_code_seq: 1,
+            admin_principals: {},
+            previous_oidc_x: "",
+            previous_oidc_until_sec: 0,
+            db: None,
+            db_failed: false,
+            changed_extra: {},
+            next_prune_sec: 0,
+            bundle: SsodBundleKeeperV1.new()
         ))
+
+    # The size of the tables. Call it on a new server, before attach_db_v1: the
+    # rows of the old tables are gone.
+    pub me set_limits_v1(limits: SsodLimitsV1):
+        self.limits = limits
+        self.store = AuthorityStoreV1.sized(self.realm, limits)
+        self.store.lasting = true
+        self.auth_codes = SsodCodeTableV1.new(limits.codes)
 
     pub fn descriptor(valid_from_sec: i64, valid_until_sec: i64) -> AuthorityDescriptorV1:
         AuthorityDescriptorV1(
@@ -193,8 +346,213 @@ pub class SsodServerV1:
             valid_until_sec: valid_until_sec
         )
 
+    # Continues from the saved state. Call it before serving; from then on every
+    # request that changes state is saved before it is answered. A keystore with
+    # another OIDC key than last time moves the old public key to "previous".
+    pub me attach_db_v1(db: SsodAuthorityDbV1) -> Result<(), text>:
+        self.load_db_v1(db)?
+        self._keep_oidc_v1()
+        self.store.lasting = true
+        self.db = Some(db)
+        self._saved_v1(db.start_v1(self.store, self.changed_extra))
+
+    # At a clean stop, so that the next start has less to read.
+    pub me fold_v1() -> Result<(), text>:
+        self.save_v1()?
+        self._saved_v1(match self.db:
+            case Some(db): db.fold_v1(self.store)
+            case None: Ok(()))
+
+    me _keep_oidc_v1():
+        self.store.lasting = true
+        self.changed_extra["x-oidc"] = ssod_pack_fields_v1([base64url_encode_bytes(self.oidc_key.pubkey), self.previous_oidc_x,
+            "{self.previous_oidc_until_sec}"])
+
+    # The saved state for a reader beside a running server: nothing is written,
+    # now or later. After an error half of it may be there, so nobody is served.
+    pub me load_db_v1(db: SsodAuthorityDbV1) -> Result<(), text>:
+        val loaded = self._load_v1(db)
+        if loaded.is_err():
+            self.db_failed = true
+        loaded
+
+    me _load_v1(db: SsodAuthorityDbV1) -> Result<(), text>:
+        db.load_into_v1(self.store)?
+        self.store.lasting = true
+        val extra = db.extra_rows()
+        var previous = ""
+        var until: i64 = 0
+        if extra.contains_key("x-oidc"):
+            val keys = ssod_unpack_fields_v1(extra["x-oidc"], 3)?
+            if keys[0] == base64url_encode_bytes(self.oidc_key.pubkey):
+                previous = keys[1]
+                until = match keys[2].to_int():
+                    case Some(number): number
+                    case None: return Err("SSOD_STORE_CORRUPT")
+            else:
+                previous = keys[0]
+        for key in extra.keys():
+            if key.starts_with("x-client/"):
+                val f = ssod_unpack_fields_v1(extra[key], 4)?
+                self.clients[f[0]] = SsodClientRegistrationV1(client_id: f[0], redirect_uri: f[1],
+                    allowed_scopes: ssod_unpack_fields_v1(f[2], -1)?, is_public_client: f[3] == "true")
+        self.previous_oidc_x = previous
+        self.previous_oidc_until_sec = until
+        Ok(())
+
+    # Rows that a front keeps beside the store; their keys start with "x-". They
+    # are saved with the next save_v1; an empty row removes the saved one.
+    pub fn extra_rows_v1() -> Dict<text, text>:
+        match self.db:
+            case Some(db): db.extra_rows()
+            case None: {}
+
+    # The start is over: what was read from the disk is not needed any more, and
+    # extra_rows_v1 has nothing more to tell.
+    pub me forget_saved_v1():
+        match self.db:
+            case Some(db): db.forget_v1(self.store)
+            case None: ()
+
+    pub me keep_extra_v1(key: text, row: text):
+        self.changed_extra[key] = row
+
+    # The time to use for this request, or Err when the clock is wrong. Also
+    # drops the previous OIDC key once no token that it signed can be valid.
+    @allow(primitive_api)  # Unix seconds, as every clock of this server.
+    pub me observe_clock_v1(now_sec: i64) -> Result<i64, text>:
+        val time = self.store.observe_clock_v1(now_sec)?
+        if self.previous_oidc_x != "":
+            if self.previous_oidc_until_sec == 0:
+                self.previous_oidc_until_sec = time + _TOKEN_SEC + SSOD_CLOCK_BACK_SEC_V1
+                self._keep_oidc_v1()
+            elif time >= self.previous_oidc_until_sec:
+                self.previous_oidc_x = ""
+                self.previous_oidc_until_sec = 0
+                self._keep_oidc_v1()
+        Ok(time)
+
+    # True when save_v1 would write rows, and so keep new ones in memory. The
+    # time alone is none, but the first one is noted in a row.
+    @allow(primitive_api)  # A yes or no.
+    pub fn has_changes_v1() -> bool:
+        self._rows_changed() or (self.store.clock_due and not self.store.clock_file)
+
+    fn _rows_changed() -> bool:
+        self.store.changed.len() as i64 > 0 or self.changed_extra.len() as i64 > 0
+
+    # `ssod reset-clock`, on a server that was started with clock_reset.
+    @allow(primitive_api)  # Unix seconds, as every clock of this server.
+    pub me reset_clock_v1(now_sec: i64) -> Result<(), text>:
+        match self.db:
+            case Some(db): db.drop_clock_v1()?
+            case None: ()
+        self.store.reset_clock_v1(now_sec)
+        self.save_v1()
+
+    # Writes what changed since the last save; free when nothing did. After a
+    # failure the server refuses every request: its memory and the disk may
+    # disagree.
+    pub me save_v1() -> Result<(), text>:
+        if self.db_failed:
+            return Err("SSOD_STORE_FAILED")
+        self._save_rows_v1()?
+        if not self.store.clock_due:
+            return Ok(())
+        val written = match self.db:
+            case Some(db): db.save_clock_v1(self.store)
+            case None: Ok(())
+        if written.is_err():
+            self.db_failed = true
+            return written
+        self.store.clock_due = false
+        if self.store.clock_file:
+            return Ok(())
+        self.store.clock_file = true
+        self.store.mark_v1("meta")
+        self._save_rows_v1()
+
+    me _save_rows_v1() -> Result<(), text>:
+        if not self._rows_changed():
+            return Ok(())
+        self._saved_v1(match self.db:
+            case Some(db): db.save(self.store, self.changed_extra)
+            case None: Ok(()))
+
+    me _saved_v1(outcome: Result<(), text>) -> Result<(), text>:
+        if outcome.is_err():
+            self.db_failed = true
+            return outcome
+        self.store.changed.clear()
+        self.changed_extra.clear()
+        Ok(())
+
+    @allow(primitive_api)  # A yes/no question.
+    pub fn store_failed_v1() -> bool:
+        self.db_failed
+
     pub me register_client(reg: SsodClientRegistrationV1):
-        self.clients[reg.client_id] = reg
+        self.store.lasting = true
+        # A copy of the list: the caller may change its own.
+        var scopes = reg.allowed_scopes
+        self.clients[reg.client_id] = SsodClientRegistrationV1(client_id: reg.client_id, redirect_uri: reg.redirect_uri,
+            allowed_scopes: scopes, is_public_client: reg.is_public_client)
+        self.changed_extra["x-client/" + reg.client_id] = ssod_pack_fields_v1([reg.client_id, reg.redirect_uri,
+            ssod_pack_fields_v1(reg.allowed_scopes), "{reg.is_public_client}"])
+
+    # Replaces the whole set. Checked when the scope is granted and on every use.
+    pub me set_admin_principals(principals: [text]):
+        var next: Dict<text, bool> = {}
+        for principal in principals:
+            if principal != "":
+                next[principal] = true
+        self.store.lasting = true
+        self.admin_principals = next
+
+    # The administrator behind a bearer token, or Err. Requires a valid access
+    # token for the admin client, the scope in it, and the role right now.
+    fn _admin_principal_v1(bearer: text, now_sec: i64) -> Result<PrincipalId, text>:
+        # The claimed scope first: without it the signature does not matter.
+        _require_admin_scope_v1(bearer)?
+        val session = self.verify_access_session(bearer, SSOD_ADMIN_CLIENT_V1, now_sec)?
+        if not self.admin_principals.contains_key(session.principal.value):
+            return Err("ssod.admin role required")
+        Ok(session.principal)
+
+    me _handle_admin_v1(path: text, body: text, admin: PrincipalId, now_sec: i64) -> SsodHttpResponseV1:
+        val pairs = json_parse_object(body)
+        if path == "/ssod/v1/sessions/revoke":
+            val revoked = self.store.revoke_session(get_claim(pairs, "session_id"))
+            return _json_response_v1(if revoked: 200 else: 404, "{\"revoked\":" + "{revoked}" + "}")
+        if path == "/ssod/v1/enrollments/approve":
+            val device_id = get_claim(pairs, "device_id")
+            if not self.store.pending_devices.contains_key(device_id):
+                return _error_response_v1(404, "no pending enrollment is recorded for this device")
+            return match approve_pending_enrollment(self.store, self.store.pending_devices[device_id], admin, now_sec):
+                Ok(_): _json_response_v1(200, "{\"approved\":true}")
+                Err(msg): _error_response_v1(400, msg)
+        match self._register_client_checked_v1(get_claim(pairs, "client_id"), get_claim(pairs, "redirect_uri"), get_claim(pairs, "scope")):
+            Ok(_): _json_response_v1(200, "{\"registered\":true}")
+            Err(msg): _error_response_v1(400, msg)
+
+    # Over the network a client can be added, not replaced, and never with the
+    # admin scope.
+    me _register_client_checked_v1(client_id: text, redirect_uri: text, scope: text) -> Result<(), text>:
+        if client_id == "" or client_id.byte_len() > 128 or client_id == SSOD_ADMIN_CLIENT_V1:
+            return Err("invalid client_id")
+        if self.clients.contains_key(client_id):
+            return Err("client_id is already registered")
+        if self.clients.len() as i64 >= SSOD_MAX_CLIENTS_V1:
+            return Err("too many clients: {SSOD_MAX_CLIENTS_V1} is the maximum")
+        if redirect_uri.byte_len() > 512 or scope.byte_len() > 512:
+            return Err("redirect_uri or scope is too long")
+        validate_loopback_redirect_uri(redirect_uri, redirect_uri)?
+        val scopes = scope.split(" ")
+        if scopes.contains("") or scopes.contains(SSOD_ADMIN_SCOPE_V1):
+            return Err("invalid_scope")
+        self.register_client(SsodClientRegistrationV1(client_id: client_id, redirect_uri: redirect_uri,
+            allowed_scopes: scopes, is_public_client: true))
+        Ok(())
 
     fn _registered_access_audience_v1(audience: text) -> bool:
         if audience == "" or not self.clients.contains_key(audience): return false
@@ -211,10 +569,21 @@ pub class SsodServerV1:
         "\"code_challenge_methods_supported\":[\"S256\"]" +
         "}"
 
+    # Anybody can ask for it, and a signature is dear: one is made for each hour
+    # and policy revision. It is valid for a day at least.
+    me _bundle_json_v1(now_sec: i64) -> text:
+        val hour = now_sec / 3600
+        val kept = self.bundle.at(self.store.policy_revision, hour)
+        if kept != "":
+            return kept
+        val b = self.ssh_ca.publish_trust_bundle(self.store, self.oidc_key.pubkey_hex, (hour + 1) * 3600 + 86400)
+        val body = "{\"realm\":\"" + b.realm.value + "\",\"revision\":" + "{b.revision}" + ",\"user_ca\":\"" + b.ssh_user_ca_pubkey_hex + "\",\"host_ca\":\"" + b.ssh_host_ca_pubkey_hex + "\",\"oidc_key\":\"" + b.oidc_verify_pubkey_hex + "\",\"sig\":\"" + b.signature_hex + "\"}"
+        self.bundle.keep(SsodBundleRowV1(revision: self.store.policy_revision, hour: hour, body: body))
+        body
+
     pub fn jwks_json() -> text:
-        val x_b64 = base64url_encode_bytes(self.oidc_key.pubkey)
-        "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"use\":\"sig\",\"alg\":\"EdDSA\",\"kid\":\"" +
-        self.oidc_key.key_id + "\",\"x\":\"" + x_b64 + "\"}]}"
+        val previous = if self.previous_oidc_x == "": "" else: "," + _jwk_v1(self.previous_oidc_x)
+        "{\"keys\":[" + _jwk_v1(base64url_encode_bytes(self.oidc_key.pubkey)) + previous + "]}"
 
     pub me authorize_pkce(
         client_id: text,
@@ -234,41 +603,51 @@ pub class SsodServerV1:
         if code_challenge_method != "S256" or code_challenge == "" or nonce == "" or state == "":
             return Err("S256 code_challenge, state, and nonce are required")
         if now_sec < 0 or now_sec > 9223372036825975: return Err("SSOD_ACCESS_TIME")
-        val begun = self.store.create_issuer_session_v1(principal_id, "browser-or-native",
-            "oidc-pkce", now_sec * 1000, 28800000,
-            \_session: Ok(IssuerSessionTokensV1(access_token: "", id_token: "")))?
-        val sess = begun.session
+        _scope_allowed_v1(scope, reg.allowed_scopes)?
+        if scope.split(" ").contains(SSOD_ADMIN_SCOPE_V1) and
+                (client_id != SSOD_ADMIN_CLIENT_V1 or not self.admin_principals.contains_key(principal_id)):
+            return Err("invalid_scope: ssod.admin is not granted to this principal")
+        if not self.store.principals.contains_key(principal_id):
+            return Err("unknown principal")
+        self._make_room_for_code_v1(client_id, principal_id, now_sec)?
+        val code = ssod_secret_token_v1()?
         val seq = self.next_code_seq
         self.next_code_seq = self.next_code_seq + 1
-        val code = sha256_text("authcode|{seq}|{client_id}|{principal_id}|{now_sec}")
-        val tx = OAuthLoginTransactionV1(
-            tx_id: "tx-{seq}",
-            client_id: client_id,
-            redirect_uri: redirect_uri,
-            state: state,
-            nonce: nonce,
-            code_challenge: code_challenge,
-            code_challenge_method: code_challenge_method,
-            expires_at_sec: now_sec + 300,
-            consumed: false
-        )
-        self.auth_codes[code] = SsodAuthCodeRecordV1(
-            code: code,
-            tx: tx,
-            principal_id: principal_id,
-            session_id: sess.session_id.value,
-            scope: scope,
-            used: false
-        )
+        val code_digest = ssod_secret_digest_v1(code)
+        if not self.auth_codes.put(code_digest, SsodCodeRowV1(number: seq, expires_at_sec: now_sec + 300, used: false,
+                principal_id: principal_id, client_id: client_id, redirect_uri: redirect_uri, nonce: nonce,
+                code_challenge: code_challenge, session_id: "", scope: scope)):
+            return Err("invalid_request: a value is too long")
         Ok(code)
+
+    # Drops the codes that have ended and applies the bounds above.
+    me _make_room_for_code_v1(client_id: text, principal_id: text, now_sec: i64) -> Result<(), text>:
+        self.auth_codes.drop_ended(now_sec, _KEEP_USED_SEC)
+        val held = self.auth_codes.open_codes(client_id, principal_id)
+        if held.of_principal >= _MAX_CODES_PER_PRINCIPAL:
+            self.auth_codes.remove(held.oldest_of_principal)
+            return Ok(())
+        if held.of_client >= _MAX_CODES_PER_CLIENT or held.all >= _MAX_CODES:
+            return Err(SSOD_FULL_V1)
+        if self.auth_codes.full() and not self.auth_codes.drop_oldest_used():
+            return Err(SSOD_FULL_V1)
+        Ok(())
+
+    # Ends the sessions, refresh families, codes and device approvals of a
+    # principal, and removes it. Registering it again brings none of them back.
+    pub me end_principal_v1(principal_id: text):
+        self.store.remove_principal_v1(principal_id)
+        self.auth_codes.drop_unused_of(principal_id)
+        self.device_flow.drop_principal_v1(principal_id)
 
     # Issuer-owned verification only. The trusted caller selects the expected
     # service audience and reads the clock. This method grants no operation.
     @allow(primitive_api)  # Existing SSOD clock is Unix seconds.
     pub fn verify_access_session(token: text, expected_audience: text, now_sec: i64) -> Result<AuthenticatedSessionV1, text>:
         if not self._registered_access_audience_v1(expected_audience): return Err("SSOD_ACCESS_SCOPE")
+        val time = self.store.clock_at_v1(now_sec)?
         ssod_verify_access_session_v1(self.store, self.issuer_url, self.realm, expected_audience,
-            self.jwks_json(), self.oidc_key.key_id, token, now_sec)
+            self.jwks_json(), self.oidc_key.key_id, token, time)
 
     fn _mint_token_pair(
         session: AuthenticatedSessionV1,
@@ -288,7 +667,7 @@ pub class SsodServerV1:
             refresh_token: refresh_token,
             refresh_family_id: family_id,
             token_type: "Bearer",
-            expires_in: 900
+            expires_in: _TOKEN_SEC
         ))
 
     pub me exchange_authorization_code(
@@ -298,27 +677,48 @@ pub class SsodServerV1:
         code_verifier: text,
         now_sec: i64
     ) -> Result<SsodTokenResponseV1, text>:
-        if not self.auth_codes.contains_key(code):
+        val code_digest = ssod_secret_digest_v1(code)
+        if not self.auth_codes.contains_key(code_digest):
             return Err("invalid_grant: unknown authorization code")
-        var rec = self.auth_codes[code]
+        var rec = self.auth_codes.at(code_digest)
         if rec.used:
             # RFC 9700: replay of authorization code revokes session
-            val _rev = self.store.revoke_session(rec.session_id)
+            if self.store.revoke_session(rec.session_id):
+                self.store.note_v1("code-replay", rec.principal_id, rec.session_id)
             return Err("invalid_grant: authorization code replay detected; session revoked")
-        if now_sec >= rec.tx.expires_at_sec:
+        if now_sec >= rec.expires_at_sec:
             return Err("invalid_grant: authorization code expired")
-        if rec.tx.client_id != client_id or rec.tx.redirect_uri != redirect_uri:
+        if rec.client_id != client_id or rec.redirect_uri != redirect_uri:
             return Err("invalid_grant: client_id or redirect_uri mismatch")
-        verify_pkce_s256(code_verifier, rec.tx.code_challenge, rec.tx.code_challenge_method)?
+        verify_pkce_s256(code_verifier, rec.code_challenge, "S256")?
 
-        val session = ssod_live_session_v1(self.store, self.realm, rec.principal_id, rec.session_id, now_sec)?
-        val init_rt = sha256_text("rt|{code}|{now_sec}")
-        var issued = self._mint_token_pair(session, client_id, rec.tx.nonce, rec.scope, now_sec, "", init_rt)?
+        val init_rt = ssod_refresh_token_v1()?
+        val server_realm = self.realm
+        val store_realm = self.store.realm
+        val store_policy_revision = self.store.policy_revision
+        val issuer_url = self.issuer_url
+        val oidc_key = self.oidc_key
+        val registered = self._registered_access_audience_v1(client_id)
+        val nonce = rec.nonce
+        val scope = rec.scope
+        # Signed before the session is published, as in exchange_device_code.
+        val begun = self.store.create_issuer_session_v1(rec.principal_id, "browser-or-native",
+            "oidc-pkce", now_sec * 1000, 28800000,
+            \session: _mint_signed_tokens_v1(server_realm, store_realm, store_policy_revision, issuer_url, oidc_key, registered, session, client_id, nonce, scope, now_sec))?
         rec.used = true
-        self.auth_codes[code] = rec
-        val fam = self.store.issue_refresh_family(client_id, rec.principal_id, rec.session_id, init_rt)
-        issued.refresh_family_id = fam.family_id
-        Ok(issued)
+        rec.session_id = begun.session.session_id.value
+        if not self.auth_codes.put(code_digest, rec):
+            # Not usable a second time in any case.
+            self.auth_codes.remove(code_digest)
+        val fam = self.store.issue_scoped_refresh_family_v1(client_id, rec.principal_id, rec.session_id, init_rt, rec.scope)
+        Ok(SsodTokenResponseV1(
+            access_token: begun.tokens.access_token,
+            id_token: begun.tokens.id_token,
+            refresh_token: init_rt,
+            refresh_family_id: fam.family_id,
+            token_type: "Bearer",
+            expires_in: _TOKEN_SEC
+        ))
 
     pub me exchange_refresh_token(
         client_id: text,
@@ -326,20 +726,23 @@ pub class SsodServerV1:
         refresh_token: text,
         now_sec: i64
     ) -> Result<SsodTokenResponseV1, text>:
-        val next_rt = sha256_text("rt-rot|{family_id}|{refresh_token}|{now_sec}")
+        val next_part = ssod_secret_token_v1()?
+        val presented = ssod_secret_digest_v1(refresh_token)
         var issued: SsodTokenResponseV1? = None
         if self.store.refresh_families.contains_key(family_id):
-            val bound = self.store.refresh_families[family_id]
-            if not bound.revoked and bound.client_id == client_id and bound.current_token == refresh_token and
-                    not bound.used_tokens.contains(refresh_token):
+            val bound = self.store.refresh_families.at(family_id)
+            if not bound.revoked and bound.client_id == client_id and constant_time_compare(bound.current_token, presented):
                 val session = ssod_live_session_v1(self.store, self.realm, bound.principal_id, bound.session_id, now_sec)?
-                val pair = self._mint_token_pair(session, client_id, "refresh", "openid profile", now_sec, family_id, next_rt)?
+                val pair = self._mint_token_pair(session, client_id, "refresh", bound.scope, now_sec, family_id, "")?
                 issued = Some(pair)
-        val outcome = self.store.rotate_refresh_token(family_id, client_id, refresh_token, next_rt)
+        val outcome = self.store.rotate_refresh_token(family_id, client_id, refresh_token, next_part)
         match outcome:
             RefreshRotationOutcomeV1.Rotated(new_tok, fam):
                 match issued:
-                    case Some(pair): Ok(pair)
+                    case Some(pair):
+                        var answer = pair
+                        answer.refresh_token = new_tok
+                        Ok(answer)
                     case None: Err("SSOD_REFRESH_STATE")
             RefreshRotationOutcomeV1.ReplayDetectedRevokedFamily(fid):
                 Err("invalid_grant: refresh replay detected; family '{fid}' revoked")
@@ -353,7 +756,7 @@ pub class SsodServerV1:
     ) -> Result<SsodTokenResponseV1, text>:
         if now_sec < 0 or now_sec > 9223372036825975: return Err("SSOD_ACCESS_TIME")
         val principal_id = self.device_flow.prepare_device_exchange(device_code, client_id, now_sec)?
-        val init_rt = sha256_text("rt-dev|{device_code}|{now_sec}")
+        val init_rt = ssod_refresh_token_v1()?
         val store_realm = self.store.realm
         val server_realm = self.realm
         val store_policy_revision = self.store.policy_revision
@@ -375,31 +778,111 @@ pub class SsodServerV1:
             refresh_token: init_rt,
             refresh_family_id: fam.family_id,
             token_type: "Bearer",
-            expires_in: 900
+            expires_in: _TOKEN_SEC
         ))
 
     pub me authenticate_webauthn_and_create_session(
         resp: WebAuthnAssertionResponseV1,
         now_sec: i64
     ) -> Result<AuthenticatedSessionV1, text>:
+        self.store.lasting = true
         val cred = self.webauthn.verify_assertion(resp, now_sec)?
         self.store.create_session(cred.principal_id, cred.credential_id, "webauthn-level3", now_sec * 1000, 28800000)
 
+    # Entry without credentials: routes that need a login or an admin refuse.
     pub me handle_http_request(
         method: text,
         path: text,
         body_json: text,
         now_sec: i64
     ) -> SsodHttpResponseV1:
+        self.handle_request_v1(SsodHttpRequestV1(method: method, path: path, body: body_json,
+            login_principal: "", bearer_token: "", peer: ""), now_sec)
+
+    @allow(primitive_api)  # Unix seconds, as every clock of this server.
+    pub me handle_request_v1(req: SsodHttpRequestV1, clock_sec: i64) -> SsodHttpResponseV1:
+        if self.db_failed:
+            return _error_response_v1(503, "store_unavailable")
+        val now_sec = match self.observe_clock_v1(clock_sec):
+            case Ok(time): time
+            case Err(_): return _error_response_v1(503, "clock_wrong")
+        if req.method == "GET":
+            return self._dispatch_v1(req, now_sec)
+        # Nothing below this block runs for a request that is wrong in itself.
+        if req.method != "POST":
+            return _error_response_v1(404, "not_found")
+        if not _POST_PATHS.contains(req.path) and not _ADMIN_PATHS.contains(req.path):
+            return _error_response_v1(404, "not_found")
+        if req.body.byte_len() > _MAX_BODY_BYTES:
+            return _error_response_v1(413, "request too large")
+        if not _is_json_object_v1(req.body):
+            return _error_response_v1(400, "invalid_request")
+        if now_sec >= self.next_prune_sec:
+            self.next_prune_sec = now_sec + _PRUNE_EVERY_SEC
+            self.store.prune_expired_v1(now_sec * 1000)
+            self.auth_codes.drop_ended(now_sec, _KEEP_USED_SEC)
+        self.store.drop_ended_operations_v1()
+        val response = self._dispatch_v1(req, now_sec)
+        # The answer leaves only after the change it reports is on disk.
+        if self.save_v1().is_err():
+            return _error_response_v1(503, "store_unavailable")
+        response
+
+    # Which of ssod_early_refusals_v1 handle_request_v1 gives this request, or -1
+    # when it has to be handled. These are the answers that anybody can ask for
+    # without limit. It reads only, so a front may free all that it allocated.
+    @allow(primitive_api)  # Unix seconds, as every clock of this server; an index into a list.
+    pub fn early_refusal_v1(req: SsodHttpRequestV1, now_sec: i64) -> i64:
+        if req.method != "POST" and req.method != "GET":
+            return _NOT_FOUND
+        if req.method == "GET":
+            return if _GET_PATHS.contains(req.path): -1 else: _NOT_FOUND
+        if not _POST_PATHS.contains(req.path) and not _ADMIN_PATHS.contains(req.path):
+            return _NOT_FOUND
+        if req.body.byte_len() > _MAX_BODY_BYTES:
+            return _TOO_LARGE
+        if not _is_json_object_v1(req.body):
+            return _NOT_JSON
+        if req.path == "/oauth2/authorize":
+            return if req.login_principal == "": _NO_LOGIN else: -1
+        if _ADMIN_PATHS.contains(req.path):
+            return if self._admin_principal_v1(req.bearer_token, now_sec).is_err(): _NOT_ADMIN else: -1
+        val pairs = json_parse_object(req.body)
+        val client = get_claim(pairs, "client_id")
+        val registered = self._registered_access_audience_v1(client)
+        if req.path == "/oauth2/device_authorization":
+            if not registered:
+                return _DEVICE_CLIENT
+            if get_claim(pairs, "scope") != "openid":
+                return _DEVICE_SCOPE
+            return if self.device_flow.is_full_v1(client, _device_caller(req.peer), now_sec): _DEVICES_FULL else: -1
+        if not registered:
+            return _TOKEN_CLIENT
+        val grant = get_claim(pairs, "grant_type")
+        if grant == "authorization_code":
+            return if self.auth_codes.contains_key(ssod_secret_digest_v1(get_claim(pairs, "code"))): -1 else: _CODE
+        if grant == "refresh_token":
+            val family = get_claim(pairs, "family_id")
+            if not self.store.refresh_families.contains_key(family):
+                return _FAMILY
+            return if self.store.refresh_token_belongs_v1(family, get_claim(pairs, "refresh_token")): -1 else: _REFRESH
+        if grant == "urn:ietf:params:oauth:grant-type:device_code":
+            return if self.device_flow.rows.has(ssod_secret_digest_v1(get_claim(pairs, "device_code"))): -1 else: _DEVICE_CODE
+        _GRANT_TYPE
+
+    me _dispatch_v1(req: SsodHttpRequestV1, now_sec: i64) -> SsodHttpResponseV1:
+        val method = req.method
+        val path = req.path
+        val body_json = req.body
         if method == "GET" and path == "/.well-known/openid-configuration":
             return SsodHttpResponseV1(status: 200, content_type: "application/json", body: self.discovery_json())
         if method == "GET" and path == "/.well-known/jwks.json":
             return SsodHttpResponseV1(status: 200, content_type: "application/json", body: self.jwks_json())
         if method == "GET" and path == "/ssod/v1/trust/bundle":
-            val b = self.ssh_ca.publish_trust_bundle(self.store, self.oidc_key.pubkey_hex, now_sec + 86400)
-            val body = "{\"realm\":\"" + b.realm.value + "\",\"revision\":" + "{b.revision}" + ",\"user_ca\":\"" + b.ssh_user_ca_pubkey_hex + "\",\"host_ca\":\"" + b.ssh_host_ca_pubkey_hex + "\",\"oidc_key\":\"" + b.oidc_verify_pubkey_hex + "\",\"sig\":\"" + b.signature_hex + "\"}"
-            return SsodHttpResponseV1(status: 200, content_type: "application/json", body: body)
+            return SsodHttpResponseV1(status: 200, content_type: "application/json", body: self._bundle_json_v1(now_sec))
         if method == "POST" and path == "/oauth2/authorize":
+            if req.login_principal == "":
+                return _error_response_v1(401, "login_required")
             val pairs = json_parse_object(body_json)
             val res = self.authorize_pkce(
                 get_claim(pairs, "client_id"),
@@ -408,15 +891,17 @@ pub class SsodServerV1:
                 get_claim(pairs, "nonce"),
                 get_claim(pairs, "code_challenge"),
                 get_claim(pairs, "code_challenge_method"),
-                get_claim(pairs, "principal_id"),
+                req.login_principal,
                 get_claim(pairs, "scope"),
                 now_sec
             )
             return match res:
                 Ok(code): SsodHttpResponseV1(status: 200, content_type: "application/json", body: "{\"code\":\"" + code + "\"}")
-                Err(msg): SsodHttpResponseV1(status: 400, content_type: "application/json", body: "{\"error\":\"" + msg + "\"}")
+                Err(msg): _refusal_v1(msg)
         if method == "POST" and path == "/oauth2/token":
             val pairs = json_parse_object(body_json)
+            if not self._registered_access_audience_v1(get_claim(pairs, "client_id")):
+                return _error_response_v1(401, "invalid_client")
             val grant_type = get_claim(pairs, "grant_type")
             val tok_res = if grant_type == "authorization_code":
                 self.exchange_authorization_code(
@@ -446,25 +931,31 @@ pub class SsodServerV1:
                     val body = "{\"access_token\":\"" + t.access_token + "\",\"id_token\":\"" + t.id_token + "\",\"refresh_token\":\"" + t.refresh_token + "\",\"refresh_family_id\":\"" + t.refresh_family_id + "\",\"token_type\":\"Bearer\",\"expires_in\":900}"
                     SsodHttpResponseV1(status: 200, content_type: "application/json", body: body)
                 Err(msg):
-                    SsodHttpResponseV1(status: 400, content_type: "application/json", body: "{\"error\":\"" + msg + "\"}")
+                    if msg == SSOD_FULL_V1: _refusal_v1(msg) else: _error_response_v1(400, msg)
         if method == "POST" and path == "/oauth2/device_authorization":
             val pairs = json_parse_object(body_json)
+            val device_client = get_claim(pairs, "client_id")
+            if not self._registered_access_audience_v1(device_client):
+                return _error_response_v1(400, "invalid_client")
+            # A device login always yields plain "openid"; refuse to promise more.
+            if get_claim(pairs, "scope") != "openid":
+                return _error_response_v1(400, "invalid_scope")
             val res = self.device_flow.begin_device_authorization(
                 get_claim(pairs, "client_id"),
                 get_claim(pairs, "scope"),
                 self.issuer_url,
                 now_sec,
-                600
+                600,
+                _device_caller(req.peer)
             )
             return match res:
                 Ok(r):
                     val body = "{\"device_code\":\"" + r.device_code + "\",\"user_code\":\"" + r.user_code + "\",\"verification_uri\":\"" + r.verification_uri + "\",\"interval\":5}"
                     SsodHttpResponseV1(status: 200, content_type: "application/json", body: body)
-                Err(msg):
-                    SsodHttpResponseV1(status: 400, content_type: "application/json", body: "{\"error\":\"" + msg + "\"}")
-        if method == "POST" and path == "/ssod/v1/sessions/revoke":
-            val pairs = json_parse_object(body_json)
-            val ok = self.store.revoke_session(get_claim(pairs, "session_id"))
-            return SsodHttpResponseV1(status: if ok: 200 else: 404, content_type: "application/json", body: "{\"revoked\":" + "{ok}" + "}")
+                Err(msg): _refusal_v1(msg)
+        if method == "POST" and _ADMIN_PATHS.contains(path):
+            return match self._admin_principal_v1(req.bearer_token, now_sec):
+                Ok(admin): self._handle_admin_v1(path, body_json, admin, now_sec)
+                Err(_): _error_response_v1(403, "ssod.admin required")
 
-        SsodHttpResponseV1(status: 404, content_type: "application/json", body: "{\"error\":\"not_found\"}")
+        _error_response_v1(404, "not_found")

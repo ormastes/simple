@@ -868,6 +868,7 @@ fn value_to_display_string_inner(v: RuntimeValue, visited: &mut Vec<usize>) -> S
             tags::SPECIAL_TRUE => "true".to_string(),
             tags::SPECIAL_FALSE => "false".to_string(),
             tags::SPECIAL_ERROR => "error".to_string(),
+            _ if v.is_char() => v.as_char().map(|c| c.to_string()).unwrap_or_default(),
             p => format!("<special:{p}>"),
         },
         tags::TAG_INT => v.as_int().to_string(),

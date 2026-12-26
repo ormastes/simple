@@ -246,10 +246,10 @@ fn _pp_parse_combinator(is_all: bool, name: text) -> bool:
                 return _pp_unsupported("malformed target cfg condition: trailing comma in {name}()")
             continue
         break
-    if _pp_peek() == ")":
-        _pp_take()
-    else:
+    if _pp_peek() != ")":
         _pp_unsupported("malformed target cfg condition: unclosed {name}()")
+        return acc
+    _pp_take()
     acc
 
 fn _pp_parse_primary() -> bool:
@@ -399,6 +399,66 @@ fn _pp_line_bracket_delta(line: text) -> i64:
 fn _pp_is_word_char(ch: text) -> bool:
     ch != "" and "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_".contains(ch)
 
+# Track multi-line triple-quoted text ("""...""" or '''...''') across lines.
+# Returns the quote character ("\"" or "'") if `line` ends inside an open
+# triple-quoted text, or "" if outside. Single-line strings and `#` comments
+# outside triple-quoted text never open a triple-quoted string.
+fn _pp_advance_triple_quote(line: text, start_triple: text) -> text:
+    if start_triple == "" and not line.contains("\"\"\"") and not line.contains("'''"):
+        return ""
+    var chars: [text] = []
+    for ch in line:
+        chars.push(ch)
+    val n = chars.len()
+    var triple = start_triple
+    var single_quote = ""
+    var escaped = false
+    var raw = false
+    var before = ""
+    var last = ""
+    var i: i64 = 0
+    while i < n:
+        val ch = chars[i]
+        if triple != "":
+            if ch == triple and i + 2 < n and chars[i + 1] == triple and chars[i + 2] == triple:
+                triple = ""
+                before = ""
+                last = ""
+                i = i + 3
+                continue
+            i = i + 1
+            continue
+        if single_quote != "":
+            if escaped:
+                escaped = false
+            elif ch == "\\" and not raw:
+                escaped = true
+            elif ch == single_quote:
+                single_quote = ""
+            before = last
+            last = ch
+            i = i + 1
+            continue
+        if ch == "#":
+            break
+        if ch == "\"" or ch == "'":
+            if i + 2 < n and chars[i + 1] == ch and chars[i + 2] == ch:
+                triple = ch
+                before = ""
+                last = ""
+                i = i + 3
+                continue
+            single_quote = ch
+            raw = last == "r" and not _pp_is_word_char(before)
+            before = last
+            last = ch
+            i = i + 1
+            continue
+        before = last
+        last = ch
+        i = i + 1
+    triple
+
 # What follows the bracket that closes `depth` open ones, "" when that is only
 # a comment, nothing, or in a later line.
 fn _pp_behind_close(line: text, depth: i64) -> text:
@@ -501,7 +561,14 @@ fn _pp_target_decl_end(lines: [text], start: i64) -> i64:
     # continuation lines count as part of the declaration until the brackets
     # close, then let the indentation rule consume the body.
     var depth = _pp_line_bracket_delta(lines[start])
+    var triple = _pp_advance_triple_quote(lines[start], "")
     while i < lines.len():
+        val in_triple = triple != ""
+        triple = _pp_advance_triple_quote(lines[i], triple)
+        if in_triple:
+            end = i + 1
+            i = i + 1
+            continue
         if lines[i].trim() != "":
             val depth_before = depth
             if depth_before > 0:
@@ -581,8 +648,15 @@ fn _pp_chain_marker_ok(lines: [text], start: i64) -> bool:
     val indent = _pp_target_indent(lines[start])
     var nested = 0
     var arm_has_content = false
+    var triple = ""
     var i = start
     while i < lines.len():
+        val in_triple = triple != ""
+        if in_triple:
+            triple = _pp_advance_triple_quote(lines[i], triple)
+            arm_has_content = true
+            i = i + 1
+            continue
         val t = lines[i].trim()
         if t.starts_with("@when(") or t.starts_with("@elif("):
             if t.contains("{{") or t.contains("}"): return false
@@ -601,9 +675,11 @@ fn _pp_chain_marker_ok(lines: [text], start: i64) -> bool:
             if nested == 0:
                 return arm_has_content
             nested = nested - 1
-        elif t != "" and not t.starts_with("#"):
-            arm_has_content = true
-            if _pp_target_indent(lines[i]) == indent and _pp_starts_binding(t): return false
+        else:
+            triple = _pp_advance_triple_quote(lines[i], triple)
+            if t != "" and not t.starts_with("#"):
+                arm_has_content = true
+                if _pp_target_indent(lines[i]) == indent and _pp_starts_binding(t): return false
         i = i + 1
     false
 
@@ -745,12 +821,22 @@ fn _pp_preprocess_conditionals_body(source: text) -> text:
     var stack_else_seen: [bool] = []
     var depth: i64 = 0
     var active: bool = true
+    var triple_quote: text = ""
 
     var source_line: i64 = 0
     for line in lines:
         source_line = source_line + 1
         pp_state._pp_line = source_line
         val trimmed = line.trim()
+
+        val in_triple = triple_quote != ""
+        if in_triple:
+            triple_quote = _pp_advance_triple_quote(line, triple_quote)
+            if active:
+                out_lines.push(line)
+            else:
+                out_lines.push("")
+            continue
 
         val is_when = trimmed.starts_with("@when(")
         if is_when:
@@ -864,6 +950,7 @@ fn _pp_preprocess_conditionals_body(source: text) -> text:
             out_lines.push("")
             continue
 
+        triple_quote = _pp_advance_triple_quote(line, triple_quote)
         if active:
             # Branch bodies are flat: kept lines are emitted verbatim, never
             # dedented (same contract as the seed's cond_compile pass). Lines
@@ -900,13 +987,20 @@ fn _pp_preprocess_conditionals_body(source: text) -> text:
     # `) -> R:`) are blanked whole. The skip only consults the indentation
     # rule once the brackets have closed.
     var skip_bracket_depth: i64 = 0
+    var cfg_triple: text = ""
     var i: i64 = 0
     for _ in out_lines:
         if i >= out_lines.len(): break
         val ol = out_lines[i]
         val ot = ol.trim()
+        val in_cfg_triple = cfg_triple != ""
 
         if skip_until_dedent:
+            if in_cfg_triple:
+                cfg_triple = _pp_advance_triple_quote(ol, cfg_triple)
+                final_lines.push("")
+                i = i + 1
+                continue
             if ot == "":
                 # Blank lines have no indentation boundary. Keep excluding the
                 # declaration across docstring paragraphs and spaced statements.
@@ -935,6 +1029,7 @@ fn _pp_preprocess_conditionals_body(source: text) -> text:
             val header_just_closed = brackets_just_closed and
                 (header_code.ends_with(":") or header_code.ends_with("{{"))
             if header_just_closed or skip_bracket_depth > 0 or cur_indent > skip_indent:
+                cfg_triple = _pp_advance_triple_quote(ol, cfg_triple)
                 final_lines.push("")
                 i = i + 1
                 continue
@@ -946,6 +1041,7 @@ fn _pp_preprocess_conditionals_body(source: text) -> text:
                 # in the stream made every false-@cfg multi-line use fail with
                 # "unexpected token in expression: }"
                 # (authenticated_fs_exec_submission_service_v1.spl:876).
+                cfg_triple = _pp_advance_triple_quote(ol, cfg_triple)
                 final_lines.push("")
                 i = i + 1
                 skip_until_dedent = false
@@ -956,6 +1052,12 @@ fn _pp_preprocess_conditionals_body(source: text) -> text:
                 skip_until_dedent = false
                 skip_indent = -1
                 skip_bracket_depth = 0
+
+        if in_cfg_triple:
+            cfg_triple = _pp_advance_triple_quote(ol, cfg_triple)
+            final_lines.push(ol)
+            i = i + 1
+            continue
 
         if ot.starts_with("@"): _pp_check_cfg_position(_pp_behind_attribute(ot), i + 1)
         if ot.starts_with("@cfg(") and _pp_after_attributes(ot) != "":
@@ -1019,6 +1121,7 @@ fn _pp_preprocess_conditionals_body(source: text) -> text:
                 # (`pub fn name(`, `use m.{`), whatever its indentation.
                 val declaration = out_lines[declaration_index]
                 val opened = _pp_line_bracket_delta(declaration)
+                cfg_triple = _pp_advance_triple_quote(declaration, cfg_triple)
                 final_lines.push("")
                 skip_until_dedent = true
                 skip_indent = _pp_target_indent(declaration)
@@ -1026,6 +1129,7 @@ fn _pp_preprocess_conditionals_body(source: text) -> text:
                 i = declaration_index + 1
             continue
 
+        cfg_triple = _pp_advance_triple_quote(ol, cfg_triple)
         final_lines.push(ol)
         i = i + 1
 
