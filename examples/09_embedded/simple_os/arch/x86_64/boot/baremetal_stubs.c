@@ -848,18 +848,27 @@ void *realloc(void *p, size_t sz);
 static void heap_collect_pin(void *payload);
 static void heap_collect_allocated(void *payload); /* after an allocation; frees a few dead blocks */
 static void heap_collect_leaving(void *payload);   /* before a free or a realloc */
+static void heap_collect_restore(void *payload);   /* restore bit after failed realloc before finish */
 static int heap_collect_finish(void);              /* frees all dead blocks; 0: there were none */
 /* An interrupt handler that allocates would meet half-changed links. */
-static int heap_busy;
+static volatile int heap_busy;
 static void heap_enter(void)
 {
     if (heap_busy) {
         serial_puts("[PANIC] heap used inside an interrupt handler\r\n");
-        for (;;) outb(0xF4, 0);
+        for (;;) {
+            outb(0xF4, 0);
+            __asm__ volatile("cli; hlt");
+        }
     }
     heap_busy = 1;
+    __asm__ volatile("" ::: "memory");
 }
-static void heap_leave(void) { heap_busy = 0; }
+static void heap_leave(void)
+{
+    __asm__ volatile("" ::: "memory");
+    heap_busy = 0;
+}
 static inline void heap_tag_owner(void *p, void *caller)
 {
     if (p) ((SimpleosHeapBlock *)p - 1)->free_next = (SimpleosHeapBlock *)caller;
@@ -867,6 +876,7 @@ static inline void heap_tag_owner(void *p, void *caller)
 #else
 static inline void heap_collect_allocated(void *payload) { (void)payload; }
 static inline void heap_collect_leaving(void *payload) { (void)payload; }
+static inline void heap_collect_restore(void *payload) { (void)payload; }
 static inline int heap_collect_finish(void) { return 0; }
 static inline void heap_enter(void) {}
 static inline void heap_leave(void) {}
@@ -992,7 +1002,13 @@ void *realloc(void *p, size_t sz)
     heap_enter();
     heap_collect_leaving(p);
     void *n = simpleos_reclaim_realloc(&_heap_state, p, sz);
-    if (!n && sz != 0 && heap_collect_finish()) n = simpleos_reclaim_realloc(&_heap_state, p, sz);
+    if (!n && sz != 0) {
+        heap_collect_restore(p);
+        if (heap_collect_finish()) {
+            heap_collect_leaving(p);
+            n = simpleos_reclaim_realloc(&_heap_state, p, sz);
+        }
+    }
     if (!n && sz != 0) rt_heap_exhausted(sz);
     heap_tag_owner(n, caller);
     heap_clear_tail(n, sz);
@@ -19594,7 +19610,7 @@ __attribute__((noreturn)) void simpleos_fault(const uint64_t *frame, uint64_t rb
 #include "heap_collect_kernel.h"
 static void heap_collect_pin(void *payload) { simpleos_collect_pin(&heap_collector, payload); }
 #else
-void rt_baremetal_heap_collect_pages(int64_t bitmap, int64_t first, int64_t end) { (void)bitmap; (void)first; (void)end; }
-void rt_baremetal_heap_collect_arm(void) {}
-void rt_baremetal_heap_collect_tick(int64_t waiting) { (void)waiting; }
+void simpleos_heap_collect_pages(int64_t bitmap, int64_t first, int64_t end) { (void)bitmap; (void)first; (void)end; }
+void simpleos_heap_collect_arm(void) {}
+void simpleos_heap_collect_tick(int64_t waiting) { (void)waiting; }
 #endif

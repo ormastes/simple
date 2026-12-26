@@ -172,7 +172,7 @@ static inline int simpleos_collect_may_free(const SimpleosCollector *c, const Si
     }
     if (at == 0) return b->previous == NULL;
     uint64_t before = (uint64_t)(uintptr_t)b->previous - (uint64_t)(uintptr_t)h->storage;
-    if (before >= at || (before & 15)) return 0;
+    if (before >= at || at - before < sizeof(*b) + 16 || (before & 15)) return 0;
     return simpleos_reclaim_span(b->previous) == at - before && simpleos_collect_agrees(c, b->previous);
 }
 /* A header does not add up. Nothing is freed from here on, for good: the mark

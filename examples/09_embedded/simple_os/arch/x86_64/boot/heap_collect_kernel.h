@@ -112,6 +112,7 @@ static void heap_collect_allocated(void *p)
     if (heap_collector.cursor) heap_collect_sweep(HEAP_COLLECT_PER_ALLOCATION);
 }
 static void heap_collect_leaving(void *p) { simpleos_collect_leaving(&heap_collector, p); }
+static void heap_collect_restore(void *p) { simpleos_collect_allocated(&heap_collector, p); }
 static int heap_collect_finish(void)
 {
     if (!heap_collector.cursor) return 0;
@@ -139,10 +140,12 @@ static int heap_collect_handlers_known(void)
     if (simpleos_heap_collect_stack_top) return 1; /* a host process: no interrupts */
     struct __attribute__((packed)) { uint16_t limit; uint64_t base; } table = {0, 0};
     __asm__ volatile("sidt %0" : "=m"(table));
-    const uint32_t *gate = (const uint32_t *)(uintptr_t)table.base;
-    if (!gate || !_fault_stubs) return 0;
+    const unsigned char *gates = (const unsigned char *)(uintptr_t)table.base;
+    if (!gates || !_fault_stubs) return 0;
     static const uint8_t ps2_vectors[5] = { 0x21, 0x27, 0x2C, 0x2F, 0xFF };
-    for (unsigned i = 0; i < (table.limit + 1u) / 16; i++, gate += 4) {
+    for (unsigned i = 0; i < (table.limit + 1u) / 16; i++, gates += 16) {
+        uint32_t gate[4];
+        __builtin_memcpy(gate, gates, sizeof(gate));
         if (!(gate[1] & 0x8000)) continue;
         uint64_t target = (uint64_t)gate[2] << 32 | (gate[1] & 0xFFFF0000u) | (gate[0] & 0xFFFFu);
         if (target == (uint64_t)(uintptr_t)_fault_stubs + 16u * i) continue;
@@ -208,7 +211,7 @@ static void heap_collect_print_finds(void)
 {
     for (uint32_t i = 0; i < heap_collector.find_count; i++) {
         SimpleosCollectFind f = heap_collector.finds[i];
-        uint64_t at = (uint64_t)((const char *)f.word - _heap);
+        uint64_t at = (uint64_t)(uintptr_t)f.word - (uint64_t)(uintptr_t)_heap;
         _serial_puts_impl(f.unaligned ? "[heap] find unaligned" : "[heap] find dead");
         heap_collect_field(" word=", (uint64_t)(uintptr_t)f.word);
         heap_collect_field(" value=", f.value);
@@ -216,13 +219,14 @@ static void heap_collect_print_finds(void)
         heap_collect_field(" owner=", (uint64_t)(uintptr_t)f.target->free_next);
         if (at < _heap_state.used) {
             const SimpleosHeapBlock *b = simpleos_collect_find(&heap_collector, (size_t)at);
-            if (!b) continue;
-            const uint64_t *w = (const uint64_t *)(b + 1);
-            heap_collect_field(" in=", (uint64_t)(uintptr_t)b->free_next);
-            heap_collect_field(" span=", simpleos_reclaim_span(b));
-            heap_collect_field(" at=", (uint64_t)((const char *)f.word - (const char *)w));
-            for (int k = 0; k < 6 && (k + 1) * 8 + sizeof(*b) <= simpleos_reclaim_span(b); k++)
-                heap_collect_field(k ? "," : " words=", w[k]);
+            if (b) {
+                const uint64_t *w = (const uint64_t *)(b + 1);
+                heap_collect_field(" in=", (uint64_t)(uintptr_t)b->free_next);
+                heap_collect_field(" span=", simpleos_reclaim_span(b));
+                heap_collect_field(" at=", (uint64_t)(uintptr_t)f.word - (uint64_t)(uintptr_t)w);
+                for (int k = 0; k < 6 && (k + 1) * 8 + sizeof(*b) <= simpleos_reclaim_span(b); k++)
+                    heap_collect_field(k ? "," : " words=", w[k]);
+            }
         }
         _serial_puts_impl("\r\n");
     }
@@ -284,7 +288,7 @@ static void heap_collect_report_sweep(void)
 }
 
 /* Pages [first, end) of the page allocator, one bit each in `bitmap`, page 0 first. */
-void rt_baremetal_heap_collect_pages(int64_t bitmap, int64_t first, int64_t end)
+void simpleos_heap_collect_pages(int64_t bitmap, int64_t first, int64_t end)
 {
     heap_collector.page_first = (uint64_t)first;
     heap_collector.page_end = (uint64_t)end;
@@ -292,7 +296,7 @@ void rt_baremetal_heap_collect_pages(int64_t bitmap, int64_t first, int64_t end)
 }
 
 /* From here on new blocks may be freed; everything live now stays for good. */
-void rt_baremetal_heap_collect_arm(void)
+void simpleos_heap_collect_arm(void)
 {
     int ok = simpleos_collect_arm(&heap_collector) == SIMPLEOS_COLLECT_OK;
     heap_collect_live_after = _heap_state.live_bytes;
@@ -303,7 +307,7 @@ void rt_baremetal_heap_collect_arm(void)
 }
 
 /* Called by the desktop loop between two events. `waiting`: input has arrived. */
-void rt_baremetal_heap_collect_tick(int64_t waiting)
+void simpleos_heap_collect_tick(int64_t waiting)
 {
     static uint64_t quiet_since, polls;
     static int event_seen;

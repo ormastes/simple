@@ -592,6 +592,44 @@ static void memory_comes_back_at_once_when_needed(void)
     CHECK(col.cursor == NULL && simpleos_reclaim_alloc(&heap, CAPACITY / 2) != NULL);
 }
 
+/* Realloc OOM during an active sweep: leaving() cleared p's bit before the
+ * failed realloc, so p's bit must be restored before finishing the sweep so
+ * adjacent dead blocks do not trip simpleos_collect_damage(). */
+static void realloc_oom_finishes_sweep_without_damage(void)
+{
+    for (int steps = 0; steps < 3; steps++) {
+        reset(0);
+        CHECK(simpleos_collect_arm(&col) == SIMPLEOS_COLLECT_OK);
+        unsigned char *dead_before = take(CAPACITY / 4);
+        unsigned char *kept = take(64);
+        unsigned char *dead_after = take(CAPACITY / 4);
+        unsigned char *dead_tail = take(CAPACITY / 4);
+        (void)dead_before; (void)dead_after; (void)dead_tail;
+        memset(kept, 0x5A, 64);
+        root[0] = raw(kept);
+        CHECK(mark() == SIMPLEOS_COLLECT_OK && col.cursor != NULL);
+        for (int i = 0; i < steps; i++) simpleos_collect_sweep(&col, 1, release);
+        CHECK(col.cursor != NULL);
+        size_t target_sz = CAPACITY / 2;
+        simpleos_collect_leaving(&col, kept);
+        void *n = simpleos_reclaim_realloc(&heap, kept, target_sz);
+        CHECK(n == NULL);
+        /* Restore kept's bit before finishing the sweep, then retry. */
+        simpleos_collect_allocated(&col, kept);
+        CHECK(simpleos_collect_sweep(&col, SIZE_MAX, release) == 1);
+        CHECK(col.damaged == NULL && col.armed == 1 && col.cursor == NULL);
+        simpleos_collect_leaving(&col, kept);
+        n = simpleos_reclaim_realloc(&heap, kept, target_sz);
+        CHECK(n != NULL);
+        simpleos_collect_allocated(&col, n);
+        unsigned char *grown = (unsigned char *)n;
+        CHECK(grown[0] == 0x5A && grown[63] == 0x5A);
+        root[0] = raw(grown);
+        CHECK(simpleos_collect_verify(&col));
+        CHECK(collect() == SIMPLEOS_COLLECT_OK && col.kept_blocks == 1 && col.freed_blocks == 0);
+    }
+}
+
 /* Pattern mode: a hidden reference used while the sweep is under way. */
 static void hidden_pointer_during_the_sweep(void)
 {
@@ -682,6 +720,7 @@ int main(void)
     one_step_during_the_sweep();
     a_second_request_waits();
     memory_comes_back_at_once_when_needed();
+    realloc_oom_finishes_sweep_without_damage();
     hidden_pointer_during_the_sweep();
     random_work_during_the_sweep(0);
     random_work_during_the_sweep(1);
