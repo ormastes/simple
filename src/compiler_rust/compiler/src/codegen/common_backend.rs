@@ -674,7 +674,7 @@ pub(crate) fn module_init_symbol(module_prefix: Option<&str>) -> String {
     }
 }
 
-fn make_module_init_dynamic_name(module_name: &str) -> String {
+pub(in crate::codegen) fn make_module_init_dynamic_name(module_name: &str) -> String {
     let normalized = module_name.replace('.', "_").replace('/', "_").replace('-', "_");
     if normalized.is_empty() {
         "__module_init_dynamic".to_string()
