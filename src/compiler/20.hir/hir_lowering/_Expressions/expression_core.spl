@@ -1166,11 +1166,22 @@ impl HirLowering:
             case HirTypeKind.Error | HirTypeKind.Infer(_, _): ()
             case _: return bound
         match arg_expr.kind:
-            case HirExprKind.IntLit(_, _): HirType(kind: HirTypeKind.Int(64, true), span: arg_expr.span)
-            case HirExprKind.FloatLit(_, _): HirType(kind: HirTypeKind.Float(64), span: arg_expr.span)
-            case HirExprKind.BoolLit(_): HirType(kind: HirTypeKind.Bool, span: arg_expr.span)
-            case HirExprKind.StringLit(_, _): HirType(kind: HirTypeKind.Str, span: arg_expr.span)
-            case _: HirType(kind: HirTypeKind.Error, span: arg_expr.span)
+            case HirExprKind.Call(callee, args, type_args):
+                if type_args.len() == 0 and args.len() == 1:
+                    val ctor_sym = _hir_expr_symbol_or_invalid(callee.kind)
+                    if ctor_sym.is_valid():
+                        if val ctor = self.symbols.get_symbol_raw(ctor_sym.id):
+                            if ctor.builtin_method_tag == BUILTIN_METHOD_OPTION_SOME:
+                                val inner_arg: HirCallArg = args[0]
+                                val inner_ty = self.hir_arg_inferred_type_for_static_call(inner_arg.value)
+                                if hir_const_type_settled(inner_ty):
+                                    return HirType(kind: HirTypeKind.Optional(inner_ty), span: arg_expr.span)
+            case HirExprKind.IntLit(_, _): return HirType(kind: HirTypeKind.Int(64, true), span: arg_expr.span)
+            case HirExprKind.FloatLit(_, _): return HirType(kind: HirTypeKind.Float(64), span: arg_expr.span)
+            case HirExprKind.BoolLit(_): return HirType(kind: HirTypeKind.Bool, span: arg_expr.span)
+            case HirExprKind.StringLit(_, _): return HirType(kind: HirTypeKind.Str, span: arg_expr.span)
+            case _: ()
+        HirType(kind: HirTypeKind.Error, span: arg_expr.span)
 
     fn hir_collect_type_param_names(ty: HirType, names: [text]) -> [text]:
         var out = names
@@ -1386,6 +1397,17 @@ impl HirLowering:
                     if not declared_pattern_slot_type_is_concrete(substituted):
                         return None
                     return Some(substituted)
+                if val fn_sym = self.symbols.get_symbol_raw(callee_symbol.id):
+                    if fn_sym.kind == SymbolKind.Function and fn_sym.generic_param_count > 0:
+                        if val fn_sig = fn_sym.type_:
+                            val tp_names = if self.struct_type_param_names_by_name.has(tp_key): self.struct_type_param_names_by_name[tp_key] else: []
+                            val ret_override: HirType? = if self.class_method_return_types_by_name.has(ret_key): Some(self.class_method_return_types_by_name[ret_key]) else: None
+                            if val inferred = self.infer_generic_callable_return_from_args(fn_sig, tp_names, args, callee_symbol, ret_override):
+                                match inferred.kind:
+                                    case HirTypeKind.Optional(inner):
+                                        if hir_narrow_int_code(inner) != 0 or hir_type_is_u64(inner):
+                                            return Some(inferred)
+                                    case _: ()
             case _: ()
         None
 
