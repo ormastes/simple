@@ -131,6 +131,9 @@ impl FsFat32Driver:
             case Ok(_): Ok(())
             case Err(_): Err(FsError.StaleHandle)
 
+    me fn closedir(handle: DirHandle) -> Result<(), FsError>:
+        self.close(FileHandle(id: handle.id))
+
 fn fat32_driver_new(name: text, device: BlockDevice) -> FsFat32Driver:
     FsFat32Driver(
         name: name,
@@ -359,7 +362,10 @@ impl FsDriver for FsFat32Driver:
             Err(_): return Err(FsError.NotFound)
         if not entry.is_dir:
             return Err(FsError.InvalidArg)
-        Ok(DirHandle(id: entry.inode.id))
+        val opened = self.inner.open(path.raw)
+        if opened.is_err():
+            return Err(_fat32_lookup_error(opened.unwrap_err()))
+        Ok(DirHandle(id: opened.unwrap().id))
 
     fn truncate(path: Path, length: i64) -> Result<(), FsError>:
         Err(FsError.Unsupported)
@@ -388,7 +394,17 @@ impl FsDriver for FsFat32Driver:
     fn readdir(handle: DirHandle) -> Result<[DirEntry], FsError>:
         if not self.mounted:
             return Err(FsError.InvalidArg)
-        val dir_cluster = handle.id.to_u32()
+        val of_rc = self.inner.get_open_file(FileHandle(id: handle.id))
+        var dir_cluster: u32 = 0u32
+        if of_rc.is_ok():
+            val of = of_rc.unwrap()
+            if not of.is_dir:
+                return Err(FsError.InvalidArg)
+            dir_cluster = of.start_cluster
+        elif handle.id == self.inner.root_cluster.to_u64():
+            dir_cluster = self.inner.root_cluster
+        else:
+            return Err(FsError.InvalidArg)
         val rc = self.inner.read_dir_entries(dir_cluster)
         if rc.is_err():
             return Err(FsError.Corrupt)
