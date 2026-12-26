@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
+Status: BLOCKED (P3) — 2026-12-26 sq-O4-apps-crypto-wm-lib: re-verified external_web_frame_theme_identity_guard_spec.spl 4/4 PASS on linux_aarch64_thor; blocked on explicit owner policy decisions forbidding piecemeal patching and Point 4 freestanding closure proof in ormastes/simple-os.
 **Iteration state:** three-cycle cap reached  
 **Integration state:** rejected commits are not integrated. The three shas
 below are **unrecoverable** — isolated worktrees, never pushed, and they no

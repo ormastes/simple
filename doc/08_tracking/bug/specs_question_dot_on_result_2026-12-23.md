@@ -1,6 +1,6 @@
 # Specs use `f()?.g` on a function that returns a `Result`
 
-**Status:** OPEN (P3).
+**Status:** CLOSED (P3) — 2026-12-26 sq-O4-apps-crypto-wm-lib: replaced all 18 `f()?.g` sites across all 8 files in commit `3ab15e0d510c0a805b1bd6d321eb34cb1c37accc`.
 **Date:** 2026-12-23
 
 `?.` is safe navigation: on an `Err` the whole expression is an empty value and the error is dropped. In product code this
