@@ -71,3 +71,32 @@ describe "exists check on plain scalar values":
         val src = "fn of_opt(a: i64?) -> bool: a.?\nfn of_text(a: text) -> bool: a.?\n"
         expect(count_runtime_presence_calls(src, "of_opt")).to_equal(1)
         expect(count_runtime_presence_calls(src, "of_text")).to_equal(1)
+
+    it "keeps payload binding instead of folding to true for if-val on plain bool":
+        val src = "fn if_val_bool(b: bool) -> bool:\n    if val x = b:\n        return x\n    false\n"
+        expect(count_runtime_presence_calls(src, "if_val_bool")).to_equal(0)
+        val log = Logger(level: 0)
+        val ast = parse_full_frontend(src, "app/prev_b.spl", "app.prev_b", log)
+        var modules: Dict<text, ParserModule> = {}
+        modules["app.prev_b"] = ast
+        val sources = [SourceFile(path: "app/prev_b.spl", content: src, module_name: "app.prev_b")]
+        val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+        var hl = hirlowering_for_module("app.prev_b", surfaces)
+        val hir = hl.lower_module(ast)
+        expect(hl.errors.len()).to_equal(0)
+        var ml = MirLowering.new(hir.symbols)
+        val mir = ml.lower_module(hir, [])
+        expect(ml.errors.len()).to_equal(0)
+        var found_const_true_ret = false
+        for function in mir.functions.values():
+            if function.name == "if_val_bool" or function.name.ends_with(".if_val_bool"):
+                for block in function.blocks:
+                    match block.terminator:
+                        case MirTerminator.Return(ret_opt):
+                            if val Some(op) = ret_opt:
+                                match op.kind:
+                                    case MirOperandKind.Const(MirConstValue.Bool(true), _):
+                                        found_const_true_ret = true
+                                    case _: ()
+                        case _: ()
+        expect(found_const_true_ret).to_equal(false)
