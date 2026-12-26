@@ -1,0 +1,74 @@
+# @cover src/compiler/70.backend/backend/interpreter_binop.spl
+# @cover src/compiler/70.backend/backend/interpreter_expr.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: pure-Simple HIR interpreter integer and u64 power edge cases
+
+Prevention for `selfhosted_run_u64_pow_large_exponent_refused_2026-12-23`:
+Verifies across boundary exponents (`0`, `1`, `2^32`, `2^63 - 1`, `2^63`,
+`2^63 + 1`, `u64::MAX`) and negative signed exponents that:
+- unsigned `u64` exponents with bit 63 set evaluate via logical-shift squaring;
+- signed negative exponents (`i64`) are still rejected with the exact error;
+- signed exponents `>= 2^32` use all 64 bits;
+- floating-point and mixed int/float exponentiation remain intact.
+"""
+
+use std.spec.{describe, it, expect, step}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn run_hir_interp(source: text) -> text:
+    val ast = parse_full_frontend(source, "u64_pow_prev.spl", "u64_pow_prev", Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var lowering = HirLowering.with_filename("u64_pow_prev.spl")
+    val hir = lowering.lower_module(ast)
+    for error in lowering.errors:
+        if error.message.starts_with("[W-"): continue
+        return "hir: " + error.message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(_): "ok"
+        case Err(e): "error: " + e.message
+
+val EDGE_MATRIX_SOURCE: text = r"""
+fn upow(base: u64, exp: u64) -> u64:
+    base ** exp
+
+fn main() -> text:
+    val zero: u64 = 0u64
+    val one: u64 = 1u64
+    val two: u64 = 2u64
+    val three: u64 = 3u64
+    val hi: u64 = 9223372036854775808u64
+    val hi1: u64 = 9223372036854775809u64
+    val umax: u64 = 18446744073709551615u64
+    val u1 = "{upow(zero, zero)},{upow(zero, hi)},{upow(one, hi)},{upow(one, umax)}"
+    val u2 = "{upow(umax, hi)},{upow(umax, umax)},{upow(three, hi)},{upow(three, hi1)}"
+    val u3 = "{upow(two, 63u64)},{upow(two, 64u64)},{upow(two, hi)},{1u64 ** (one << 63)}"
+    val exp32: i64 = 4294967296
+    val s1 = "{2 ** exp32},{3 ** (exp32 + 1)},{(-1) ** (exp32 + 1)},{(-2) ** 5},{7 ** 0}"
+    val f1 = "{2.0 ** -1.0},{4 ** 0.5},{2.0 ** 3}"
+    u1 + "|" + u2 + "|" + u3 + "|" + s1 + "|" + f1
+"""
+
+describe "pure-Simple HIR interpreter integer and u64 power prevention":
+    it "computes unsigned exponents >= 2^63 and 64-bit signed exponents accurately":
+        step("Run u64 high-bit, signed 64-bit, and float power matrix on HIR interpreter")
+        expect(run_hir_interp(EDGE_MATRIX_SOURCE)).to_equal(
+            "1,0,1,1|1,18446744073709551615,1,3|9223372036854775808,0,0,1|0,7473929035676909571,-1,-32,1|0.5,2.0,8.0"
+        )
+
+    it "still refuses negative signed integer exponents":
+        step("Check signed i64 ** negative i64 fails with negative exponent error")
+        val neg_signed = "fn main() -> i64:\n    val e: i64 = -1\n    2 ** e\n"
+        expect(run_hir_interp(neg_signed)).to_contain("negative exponent not supported for integers")
+        step("Check u64 ** negative signed i64 fails with negative exponent error")
+        val neg_mixed = "fn main() -> i64:\n    val b: u64 = 2u64\n    val e: i64 = -2\n    (b ** e) as i64\n"
+        expect(run_hir_interp(neg_mixed)).to_contain("negative exponent not supported for integers")

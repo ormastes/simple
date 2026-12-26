@@ -10,6 +10,7 @@ use compiler.backend.env.{EvalContext}
 use compiler.backend.interpreter.{
     InterpreterBackendImpl,
     interp_hir_expr_unsigned,
+    interp_hir_expr_unsigned_ctx,
     interp_int_to_f64,
     interp_trace_enabled,
     itrace
@@ -54,15 +55,15 @@ fn interp_u64_div(l: i64, r: i64) -> i64:
     if interp_u64_order(rest, r) >= 0: quotient + 1 else: quotient
 
 fn interp_pow_i64(base: i64, exp: i64) -> i64:
-    """Integer exponentiation by squaring for non-negative exponents."""
+    """Integer exponentiation by squaring; reads `exp` as an unsigned 64-bit count."""
     var acc: i64 = 1
     var b = base
     var e = exp
-    while e > 0:
-        if (e & 1) == 1:
+    while e != 0:
+        if (e & 1) != 0:
             acc = acc * b
-        e = e >> 1
-        if e > 0:
+        e = (e >> 1) & 9223372036854775807
+        if e != 0:
             b = b * b
     acc
 
@@ -153,10 +154,21 @@ impl InterpreterBackendImpl:
             val is_shr = match op:
                 case HirBinOp.Shr: true
                 case _: false
+            val is_pow = match op:
+                case HirBinOp.Pow: true
+                case _: false
             if left_expr.has_type_ and (is_shr or by_value_op or (left.is_int() and not right.is_int())):
                 left_unsigned = interp_hir_expr_unsigned(left_expr)
-            if right_expr.has_type_ and (by_value_op or (right.is_int() and not left.is_int())):
+            if is_pow and right.is_int():
+                right_unsigned = interp_hir_expr_unsigned_ctx(right_expr, ctx)
+            elif right_expr.has_type_ and (by_value_op or (right.is_int() and not left.is_int())):
                 right_unsigned = interp_hir_expr_unsigned(right_expr)
+        elif right.is_int():
+            val is_pow_untyped = match op:
+                case HirBinOp.Pow: true
+                case _: false
+            if is_pow_untyped:
+                right_unsigned = interp_hir_expr_unsigned_ctx(right_expr, ctx)
         self.eval_binop_values(op, left, right, left_unsigned, right_unsigned, ctx, span)
 
     fn eval_binop_values(op: HirBinOp, left: Value, right: Value, left_unsigned: bool, right_unsigned: bool, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
@@ -241,7 +253,7 @@ impl InterpreterBackendImpl:
                                     return Err(BackendError.runtime_error("modulo by zero", Some(span)))
                                 return Ok(Value.Int(l % r))
                             case HirBinOp.Pow:
-                                if r < 0:
+                                if not right_unsigned and r < 0:
                                     return Err(BackendError.runtime_error("negative exponent not supported for integers", Some(span)))
                                 return Ok(Value.Int(interp_pow_i64(l, r)))
                             case HirBinOp.Lt:
@@ -490,7 +502,7 @@ impl InterpreterBackendImpl:
                     case Value.Int(l):
                         match right:
                             case Value.Int(r):
-                                if r < 0:
+                                if not right_unsigned and r < 0:
                                     Err(BackendError.runtime_error("negative exponent not supported for integers", Some(span)))
                                 else:
                                     Ok(Value.Int(interp_pow_i64(l, r)))
