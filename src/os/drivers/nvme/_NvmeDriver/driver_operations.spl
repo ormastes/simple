@@ -3,7 +3,8 @@
 use os.drivers.nvme.nvme_driver.*
 use os.kernel.types.device_mem_types.{DeviceGrant}
 use os.kernel.boot.mmio.{mmio_read8, mmio_read32, mmio_write32, mmio_read64, mmio_write64}
-use os.drivers.nvme.nvme_queue.{NvmeQueuePair, nvme_start_number, nvme_next_start_number}
+use os.drivers.nvme.nvme_queue.{NvmeQueuePair, nvme_controller_start_number, nvme_next_controller_start_number, nvme_set_controller_may_still_write, nvme_any_controller_may_still_write}
+use os.drivers.pci.pci.{pci_read_config, pci_write_config}
 use os.drivers.nvme.nvme_queue_notify.*
 use os.drivers.nvme.nvme_queue_resources.{NvmeQueueResources, nvme_queue_pair_from_resources, nvme_cq_doorbell_addr, nvme_dstrd_to_doorbell_stride_bytes}
 use os.drivers.nvme.nvme_wait.{NvmeWait}
@@ -55,8 +56,8 @@ pub fn nvme_current_device_generation() -> u64:
 
 # @allow(primitive_api) a plain yes or no about device DMA
 pub fn nvme_may_still_write() -> bool:
-    """True: memory that was given to the controller must not be used again."""
-    g_nvme_may_still_write
+    """True: memory that was given to any controller must not be used again."""
+    g_nvme_may_still_write or nvme_any_controller_may_still_write()
 
 fn nvme_next_device_generation(current: u64) -> Result<u64, text>:
     if current == 18446744073709551615u64:
@@ -107,7 +108,12 @@ impl NvmeDriver:
             device_generation: 0u64,
             db_stride: 0,
             initialized: false,
-            start_number: nvme_start_number()
+            start_number: nvme_controller_start_number(0u64),
+            controller_key: 0u64,
+            pci_valid: false,
+            pci_bus: 0u8,
+            pci_dev: 0u8,
+            pci_func: 0u8
         )
 
     # ========================================================================
@@ -156,6 +162,12 @@ impl NvmeDriver:
             self.bar0_virt = bar0_result.to_u64()
         if self.bar0_virt == 0u64:
             return Result.Err("NVMe: BAR0 mapped to null address")
+        self.controller_key = if grant.bar0_phys != 0u64: grant.bar0_phys else: self.bar0_virt
+        self.start_number = nvme_controller_start_number(self.controller_key)
+        self.pci_valid = grant.pci_vendor != 0u16 and grant.pci_device != 0u16
+        self.pci_bus = grant.pci_bus
+        self.pci_dev = grant.pci_dev
+        self.pci_func = grant.pci_func
         log_info("[nvme] " + "NVMe: BAR0 mapped")
 
         # Step 2: Read controller registers and validate CAP before queue setup.
@@ -200,7 +212,8 @@ impl NvmeDriver:
             bar0_virt: self.bar0_virt,
             doorbell_stride_bytes: nvme_dstrd_to_doorbell_stride_bytes(self.db_stride),
             sq_dma_handle: admin_sq_addrs.handle,
-            cq_dma_handle: admin_cq_addrs.handle
+            cq_dma_handle: admin_cq_addrs.handle,
+            controller_key: self.controller_key
         ))
         if admin_queue_result.is_err():
             return Result.Err("NVMe: invalid admin queue resources: " + admin_queue_result.unwrap_err())
@@ -277,6 +290,9 @@ impl NvmeDriver:
         self.device_identity = 0u64
         g_nvme_current_device_identity = 0u64
         self.bar0_virt = bar0_virt_addr
+        self.controller_key = bar0_virt_addr.to_u64()
+        self.start_number = nvme_controller_start_number(self.controller_key)
+        self.pci_valid = false
         self.notif_id = 0  # No IRQ on baremetal, polling only
         log_info("[nvme] BAR0 at 0x{bar0_virt_addr}")
 
@@ -320,7 +336,8 @@ impl NvmeDriver:
             bar0_virt: self.bar0_virt,
             doorbell_stride_bytes: nvme_dstrd_to_doorbell_stride_bytes(self.db_stride),
             sq_dma_handle: sq_dma.handle,
-            cq_dma_handle: cq_dma.handle
+            cq_dma_handle: cq_dma.handle,
+            controller_key: self.controller_key
         ))
         if admin_queue_result.is_err():
             return Result.Err("[nvme] invalid admin queue resources: " + admin_queue_result.unwrap_err())
@@ -381,8 +398,9 @@ impl NvmeDriver:
         self.initialized = false
         self.device_identity = 0u64
         g_nvme_current_device_identity = 0u64
-        nvme_next_start_number()
-        g_nvme_may_still_write = true
+        nvme_next_controller_start_number(self.controller_key)
+        nvme_set_controller_may_still_write(self.controller_key, true)
+        g_nvme_may_still_write = nvme_any_controller_may_still_write()
         val cc = mmio_read32(self.bar0_virt + 0x14)
         val cc_disabled = cc & (0xFFFFFFFF ^ 1)
         mmio_write32(self.bar0_virt + 0x14, cc_disabled)
@@ -394,7 +412,8 @@ impl NvmeDriver:
             last_look = wait.expired()
             val csts = mmio_read32(self.bar0_virt + 0x1C)
             if (csts & 1) == 0:
-                g_nvme_may_still_write = false
+                nvme_set_controller_may_still_write(self.controller_key, false)
+                g_nvme_may_still_write = nvme_any_controller_may_still_write()
                 log_info("[nvme] " + "NVMe: controller disabled")
                 return Result.Ok(true)
             if (csts & 2) != 0:
@@ -414,8 +433,9 @@ impl NvmeDriver:
             val csts = mmio_read32(self.bar0_virt + 0x1C)
             if (csts & 1) != 0:
                 # A new start: its queues are made anew, all others are refused.
-                self.start_number = nvme_next_start_number()
+                self.start_number = nvme_next_controller_start_number(self.controller_key)
                 self.admin_queue.start_number = self.start_number
+                self.admin_queue.controller_key = self.controller_key
                 self.user_io_queues = []
                 return Result.Ok(true)
             if (csts & 2) != 0:
@@ -439,11 +459,18 @@ impl NvmeDriver:
         Nothing is sent to it again before the next successful enable, through
         any driver object. The caller gives memory of the command back only when
         nvme_may_still_write() is false: a late answer would write into it.
+        When disable_controller fails, clear PCI Bus Master Enable (bit 2 of
+        the PCI command register) so the unstopped device cannot keep issuing
+        DMA writes into host memory.
         """
         # Another object started it anew: that start is not ours to stop.
-        if self.start_number != nvme_start_number():
+        if self.start_number != nvme_controller_start_number(self.controller_key):
             return reason
         if self.disable_controller().is_err():
+            if self.pci_valid:
+                val command = pci_read_config(self.pci_bus, self.pci_dev, self.pci_func, 0x04u8)
+                if command != 0xFFFFFFFFu32 and (command & 0x00000004u32) != 0u32:
+                    pci_write_config(self.pci_bus, self.pci_dev, self.pci_func, 0x04u8, command & 0xFFFFFFFBu32)
             log_info("[nvme] controller does not stop; its memory stays reserved")
         reason
 
@@ -453,7 +480,7 @@ impl NvmeDriver:
 
     me run_admin_command(cmd: NvmeAdminCommand, what: text) -> Result<bool, text>:
         """Send one admin command; an error unless the controller carried it out."""
-        if self.start_number != nvme_start_number():
+        if self.start_number != nvme_controller_start_number(self.controller_key):
             return Result.Err("NVMe: " + what + ": controller was given up or started anew")
         val cmd_id = self.admin_queue.submit_command(
             cmd.opcode, cmd.nsid, cmd.prp1, cmd.prp2,
