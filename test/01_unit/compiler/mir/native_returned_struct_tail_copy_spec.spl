@@ -10,6 +10,7 @@ use compiler.hir.hir_lowering.types.{HirLowering}
 use compiler.mir.mir.*
 use compiler.common.driver_core_types.{driver_core_compile_options_default}
 use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.borrow.borrow_check.mod.{check_mir_module}
 use compiler.common.config.{Logger}
 
 fn count_struct_aggregates(fn_val: MirFunction) -> i64:
@@ -123,7 +124,60 @@ class Keep:
         match self.o:
             case Some(b): b
             case None: fresh()
+
+fn make_and_tweak() -> Box:
+    var b = Box(xs: [], n: 0)
+    b.n = 42
+    b
+
+fn make_from_call() -> Box:
+    var b = fresh()
+    b.n = 7
+    b
+
+fn relay(x: Box) -> Box:
+    x
+
+fn bump_param(x: Box) -> Box:
+    x.n = x.n + 1
+    x
+
+var stashed_count: i64 = 0
+fn touch(x: Box):
+    stashed_count = stashed_count + x.n
+
+fn escaped_local() -> Box:
+    var b = Box(xs: [], n: 0)
+    touch(b)
+    b
+
+unit Dist: i64
+
+fn unit_relay(d: Dist) -> Dist:
+    d
+
+fn keep_relay(k: Keep) -> Keep:
+    k
 """
+
+fn lower_strict_mir(src: text, fn_name: text) -> (MirFunction?, i64):
+    val mod_ast = parse_full_frontend(src, "ret_struct_strict.spl", "ret_struct_strict", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("ret_struct_strict.spl")
+    val hir = hir_lowering.lower_module(mod_ast)
+    val context = driver_mir_target_context(driver_core_compile_options_default())
+    var mir_lowering = MirLowering.new_for_target(hir.symbols, context)
+    mir_lowering.nogc_strict = true
+    val mir = mir_lowering.lower_module(hir)
+    for err in mir_lowering.errors:
+        if err.fatal:
+            print "STRICT_FATAL: {err.message}"
+            return (None, -1)
+    val borrow_errs = check_mir_module(mir)
+    var found: MirFunction? = None
+    for fn_val in mir.functions.values():
+        if fn_val.name == fn_name or fn_val.name.ends_with("::" + fn_name) or fn_val.name.ends_with("." + fn_name):
+            found = Some(fn_val)
+    (found, borrow_errs.len())
 
 describe "MIR lowering: implicit tail return copies held value structs":
     it "copies module variable on tail return":
@@ -145,3 +199,26 @@ describe "MIR lowering: implicit tail return copies held value structs":
         val fv = find_mir_fn(FIXTURE, "fresh")
         expect(fv.is_some()).to_equal(true)
         expect(count_struct_aggregates(fv.unwrap())).to_equal(1)
+
+    it "does not double-copy a fresh local builder or entry-copied by-value struct param":
+        for name in ["make_and_tweak", "make_from_call", "relay", "bump_param"]:
+            val fv = find_mir_fn(FIXTURE, name)
+            expect(fv.is_some()).to_equal(true)
+            expect(count_struct_aggregates(fv.unwrap())).to_equal(1)
+
+    it "still copies an escaped local struct on tail return":
+        expect(lower_fn_ret_copies_struct(FIXTURE, "escaped_local")).to_equal(true)
+
+    it "does not copy class or unit tail returns":
+        val kv = find_mir_fn(FIXTURE, "keep_relay")
+        expect(kv.is_some()).to_equal(true)
+        expect(count_struct_aggregates(kv.unwrap())).to_equal(0)
+        val dv = find_mir_fn(FIXTURE, "unit_relay")
+        expect(dv.is_some()).to_equal(true)
+        expect(count_struct_aggregates(dv.unwrap())).to_equal(0)
+
+    it "skips tail copy under nogc_strict with zero borrow errors":
+        val res = lower_strict_mir(FIXTURE, "make_and_tweak")
+        expect(res.0.is_some()).to_equal(true)
+        expect(count_struct_aggregates(res.0.unwrap())).to_equal(1)
+        expect(res.1).to_equal(0)
