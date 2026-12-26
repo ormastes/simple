@@ -1,0 +1,187 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Reproducer: `any` entering an f64 or f32 place stops for text, bool and nil
+
+Bug: native_any_implicit_float_conversion_2026-12-25
+Covers all 9 places from the bug report on both HIR interpreter and native LLVM:
+1. argument (`fn take(x: f64) -> f64: x`, `f32`)
+2. return (`-> f64`, `-> f32`, tail and explicit)
+3. declared variable (`val x: f64 = v`, `f32`)
+4. assigned variable (`x = v`)
+5. record field in constructor and by assignment (struct and class)
+6. dict value (`Dict<text, f64>` literal and `d["k"] = v`)
+7. element of a `[f64]` / `[f32]` literal (`[v, 1.5]`) — stops for int too
+8. `[f64] + list` / `[f32] + list` — stops for int, text, bool, nil
+9. tuple slot declared `f64` / `f32` (`val t: (f64, i64) = (v, 1)`)
+"""
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.backend.interpreter_run_abi.{interpreter_program_exit_status}
+use test.fixtures.compiler.array_accessor_absent.native_program.{aa_build_runtime, aa_run}
+
+val COMMON_DECLS = """
+struct Cell:
+    x: f64
+    x32: f32
+
+class BoxF:
+    x: f64
+
+fn take(x: f64) -> f64:
+    x
+
+fn take32(x: f32) -> f32:
+    x
+
+fn ret_tail(v: any) -> f64:
+    v
+
+fn ret_expl(v: any) -> f64:
+    return v
+
+fn ret32(v: any) -> f32:
+    v
+
+fn pick(kind: i64) -> any:
+    if kind == 0: return 3.5
+    if kind == 1: return 7
+    if kind == 2: return "q"
+    if kind == 3: return true
+    nil
+"""
+
+val SCALAR_PLACES_WORK = """
+fn all() -> text:
+    val f = pick(0)
+    val n = pick(1)
+    val a1 = take(f)
+    val a2 = take32(f)
+    val r1 = ret_tail(f)
+    val r2 = ret_expl(f)
+    val r3 = ret32(f)
+    val d1: f64 = f
+    val d2: f32 = f
+    var s1: f64 = 1.0
+    s1 = f
+    var s2: f32 = 1.0f32
+    s2 = f
+    val c1 = Cell(x: f, x32: f)
+    var c2 = Cell(x: 1.0, x32: 1.0f32)
+    c2.x = f
+    c2.x32 = f
+    var bf = BoxF(x: f)
+    bf.x = n
+    val dm1: Dict<text, f64> = {"k": f}
+    var dm2: Dict<text, f64> = {"k": 1.0}
+    dm2["k"] = f
+    val t1: (f64, i64) = (f, 1)
+    val t2: (f64, i64) = (n, 1)
+    val t3: (f32, i64) = (f, 1)
+    val xs1: [f64] = [f, 1.5]
+    val xs2: [f32] = [f, 1.5f32]
+    val flist: list = [2.5]
+    val cat1 = [1.5] + flist
+    val cast1: f64 = n as f64
+    "«a1»|«a2»|«r1»|«r2»|«r3»|«d1»|«d2»|«s1»|«s2»|«c1.x»|«c2.x»|«bf.x»|«dm1["k"]»|«dm2["k"]»|«t1.0»|«t2.0»|«t3.0»|«xs1»|«xs2»|«cat1»|«cast1»"
+""".replace("«", "\{").replace("»", "\}")
+
+val EXPECTED_WORK = "3.5|3.5|3.5|3.5|3.5|3.5|3.5|3.5|3.5|3.5|3.5|7.0|3.5|3.5|3.5|7.0|3.5|[3.5, 1.5]|[3.5, 1.5]|[1.5, 2.5]|7.0"
+
+fn scalar_stop_program(kind: i64, place_body: text) -> text:
+    COMMON_DECLS + "\nfn all() -> text:\n    val v: any = pick(" + kind.to_text() + ")\n    " + place_body + "\n    \"bad\"\n"
+
+fn run_interp(source: text) -> text:
+    var lowering = HirLowering.with_filename("any_float_repro.spl")
+    val hir = lowering.lower_module(parse_full_frontend(source + "\nfn main() -> text: all()\n", "any_float_repro.spl", "any_float_repro", Logger(level: 0)))
+    if lowering.errors.len() > 0: return "hir: " + lowering.errors[0].message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "non-string"
+        case Err(e):
+            match interpreter_program_exit_status(e):
+                case Some(code): "exit {code}"
+                case None: "err: " + e.message
+
+val SCALAR_STOP_CASES = [
+    "val x = take(v)",
+    "val x = take32(v)",
+    "val x = ret_tail(v)",
+    "val x = ret_expl(v)",
+    "val x = ret32(v)",
+    "val x: f64 = v",
+    "val x: f32 = v",
+    "var x: f64 = 1.0\n    x = v",
+    "var x: f32 = 1.0f32\n    x = v",
+    "val c = Cell(x: v, x32: 1.0f32)",
+    "val c = Cell(x: 1.0, x32: v)",
+    "var c = Cell(x: 1.0, x32: 1.0f32)\n    c.x = v",
+    "var b = BoxF(x: v)",
+    "var b = BoxF(x: 1.0)\n    b.x = v",
+    "val d: Dict<text, f64> = \{\"k\": v\}",
+    "var d: Dict<text, f64> = \{\"k\": 1.0\}\n    d[\"k\"] = v",
+    "val t: (f64, i64) = (v, 1)",
+    "val t: (f32, i64) = (v, 1)"
+]
+
+val LIST_STOP_CASES = [
+    "val xs: [f64] = [v, 1.5]",
+    "val xs: [f32] = [v, 1.5f32]",
+    "val ys: list = [v]\n    val xs: [f64] = [1.5]\n    val zs = xs + ys",
+    "val ys: list = [v]\n    val xs: [f32] = [1.5f32]\n    val zs = xs + ys"
+]
+
+describe "Reproducer: native_any_implicit_float_conversion_2026-12-25":
+    it "passes floats, widens step-1 ints in scalar places, and stops non-floats in HIR interpreter":
+        step("Run working float and step-1 int cases in HIR interpreter")
+        expect(run_interp(COMMON_DECLS + SCALAR_PLACES_WORK)).to_equal(EXPECTED_WORK)
+        step("Verify text (2), bool (3), nil (4) stop with exit 70 in scalar places")
+        var bad_interp: [text] = []
+        for kind in [2, 3, 4]:
+            for body in SCALAR_STOP_CASES:
+                val got = run_interp(scalar_stop_program(kind, body))
+                if got != "exit 70":
+                    bad_interp.push("k={kind} {body} -> {got}")
+        step("Verify int (1), text (2), bool (3), nil (4) stop with exit 70 in [f64]/[f32] literal and + list")
+        for kind in [1, 2, 3, 4]:
+            for body in LIST_STOP_CASES:
+                val got = run_interp(scalar_stop_program(kind, body))
+                if got != "exit 70":
+                    bad_interp.push("list k={kind} {body} -> {got}")
+        expect(bad_interp.join("; ")).to_equal("")
+
+    if host_os() != "linux":
+        skip("native LLVM", "the link line uses Linux linker flags")
+    else:
+        it "passes floats, widens step-1 ints in scalar places, and stops non-floats in native LLVM":
+            step("Build C runtime once")
+            expect(aa_build_runtime("any_float_repro")).to_equal("")
+            step("Run working cases in native LLVM")
+            expect(aa_run(COMMON_DECLS + SCALAR_PLACES_WORK + "\nfn main(): print all()\n").trim()).to_equal(EXPECTED_WORK)
+            step("Verify text (2), bool (3), nil (4) stop with exit 70 across all scalar/record/dict/tuple places")
+            var bad_native: [text] = []
+            for kind in [2, 3, 4]:
+                for body in SCALAR_STOP_CASES:
+                    val got = aa_run(scalar_stop_program(kind, body) + "\nfn main(): print all()\n")
+                    if not (got.starts_with("exit 70 after: ") and got.contains("do not convert to f")):
+                        bad_native.push("k={kind} {body} -> {got}")
+            step("Verify int (1), text (2), bool (3), nil (4) stop with exit 70 in [f64]/[f32] literal and + list")
+            for kind in [1, 2, 3, 4]:
+                for body in LIST_STOP_CASES:
+                    val got = aa_run(scalar_stop_program(kind, body) + "\nfn main(): print all()\n")
+                    if not (got.starts_with("exit 70 after: ") and got.contains("only a float can be stored")):
+                        bad_native.push("list k={kind} {body} -> {got}")
+            expect(bad_native.join("; ")).to_equal("")
