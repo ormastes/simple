@@ -1,6 +1,6 @@
 # A bound [u8] is unpacked on freestanding and wasm targets
 
-**Status:** OPEN (P1); repaired for the x86_64 kernel target, open for the other freestanding targets and wasm
+**Status:** BLOCKED (P1); repaired for the x86_64 kernel target (`typed_u8_array_copy_lowering_spec.spl` 6/6 PASS), blocked on packed-byte copy support in remaining freestanding/wasm runtimes (`arm64`/`riscv64`/`arm32`/`riscv32`/`x86`/`wasm`) and `x86_64-unknown-simpleos` user runtime verification
 **Date:** 2026-12-25
 
 `packed_f64_lane_target_v1` is false for `baremetal`, `simpleos`, `none` and `wasm*`. There `val s = x[a..b]`, or any other

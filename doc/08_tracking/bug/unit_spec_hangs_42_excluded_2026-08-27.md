@@ -1,6 +1,6 @@
 # 42 unit-spec exclusions: measured timeout classification and partial optimization (2026-08-27)
 
-Status: OPEN. This change removes one COW alias hot path in the
+Status: BLOCKED (P3, updated 2026-12-26: `font_renderer.spl:2650-2658` now clears `staged_atlas_empty` and `simple_web_window_renderer_spec.spl` PASSES 29/29 in 106.56s; blocked on `blk_12_frozen_src_os_specs` and `blk_6_nonfrozen_interp_throughput` >60s AST-interpreter budget). This change removes one COW alias hot path in the
 `nogc_sync_mut` JS interpreter. It does not resolve or close the excluded
 specs. The 4096-handle timer workload still has an O(total²) property scan.
 
