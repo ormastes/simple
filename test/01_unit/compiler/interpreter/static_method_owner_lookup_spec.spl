@@ -1,0 +1,82 @@
+# @cover src/compiler/10.frontend/core/interpreter/eval_access.spl
+# @cover src/compiler/10.frontend/core/interpreter/_EvalOps/access_literal_assign_eval.spl
+# @cover src/compiler/10.frontend/core/interpreter/eval_calls.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Owner-scoped static method lookup for colliding class names
+
+Prevention spec for `duplicate_public_symbols_differing_return_types_jit_misdispatch_2026-08-09`:
+when two modules define structs/classes with the same bare name (`Box`) and
+static method (`Box__make`), `eval_resolve_special_field_read` (`eval_access.spl`)
+and `eval_field_access` (`access_literal_assign_eval.spl`) must resolve `Box.make`
+through `struct_resolve_for_caller` + `struct_member_decl` rather than falling
+through to the flat last-write-wins `func_table_lookup`.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.core.ast.{ast_reset, decl_fn, decl_struct_def, module_set_path}
+use compiler.core.ast_expr.{expr_field_access, expr_ident}
+use compiler.core.interpreter.env.{env_init}
+use compiler.core.interpreter.eval.{eval_caller_file}
+use compiler.core.interpreter.eval_access.{eval_resolve_special_field_read}
+use compiler.core.interpreter._EvalOps.access_literal_assign_eval.{eval_field_access}
+use compiler.core.interpreter.eval_tables.{
+    func_table_register,
+    func_table_register_owned,
+    func_table_reset,
+    struct_table_register,
+    struct_table_register_owned,
+    struct_table_reset
+}
+use compiler.core.interpreter.value.{val_get_func_decl, val_is_function, val_reset}
+
+val OWNER_A: text = "mod_a/box.spl"
+val OWNER_B: text = "mod_b/box.spl"
+
+describe "owner-scoped static method lookup":
+    it "resolves Type.method to each caller module's own declaration":
+        ast_reset()
+        env_init()
+        func_table_reset()
+        struct_table_reset()
+        val_reset()
+
+        val box_a = decl_struct_def("Box", [], [], [], [], 0)
+        val box_b = decl_struct_def("Box", [], [], [], [], 0)
+        struct_table_register_owned(OWNER_A, "Box", box_a)
+        struct_table_register("Box", box_a)
+        struct_table_register_owned(OWNER_B, "Box", box_b)
+        struct_table_register("Box", box_b)
+
+        val make_a = decl_fn("Box__make", [], [], 0, [], 0, [], 0)
+        val make_b = decl_fn("Box__make", [], [], 0, [], 0, [], 0)
+        func_table_register_owned(OWNER_A, "Box__make", make_a)
+        func_table_register("Box__make", make_a)
+        func_table_register_owned(OWNER_B, "Box__make", make_b)
+        func_table_register("Box__make", make_b)
+
+        val ident_eid = expr_ident("Box", 0)
+        val access_eid = expr_field_access(ident_eid, "make", 0)
+
+        module_set_path(OWNER_A)
+        expect(eval_caller_file()).to_equal(OWNER_A)
+        val special_a = eval_resolve_special_field_read(access_eid)
+        expect(val_is_function(special_a)).to_equal(true)
+        expect(val_get_func_decl(special_a)).to_equal(make_a)
+
+        val field_a = eval_field_access(access_eid)
+        expect(val_is_function(field_a)).to_equal(true)
+        expect(val_get_func_decl(field_a)).to_equal(make_a)
+
+        module_set_path(OWNER_B)
+        expect(eval_caller_file()).to_equal(OWNER_B)
+        val special_b = eval_resolve_special_field_read(access_eid)
+        expect(val_is_function(special_b)).to_equal(true)
+        expect(val_get_func_decl(special_b)).to_equal(make_b)
+
+        val field_b = eval_field_access(access_eid)
+        expect(val_is_function(field_b)).to_equal(true)
+        expect(val_get_func_decl(field_b)).to_equal(make_b)
+
+        module_set_path("")
+        expect(make_a != make_b).to_equal(true)
