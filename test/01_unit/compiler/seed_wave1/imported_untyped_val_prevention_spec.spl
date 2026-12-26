@@ -1,0 +1,28 @@
+# Prevention spec for seed_native_imported_untyped_val_read_as_any_2026-12-25
+# @req REQ-SSPEC-UNIT
+use std.spec.{describe, it, expect}
+use std.io.{file_write, process_run, env_get}
+
+fn simple_binary() -> text:
+    val configured = env_get("SIMPLE_BIN") ?? ""
+    if configured.len() > 0:
+        return configured
+    "bin/simple"
+
+describe "imported unannotated call-initialized val prevention":
+    it "propagates i64 and bool return types for unannotated val and static":
+        val bin = simple_binary()
+        val (tmp, _e, rc) = process_run("mktemp", ["-d"])
+        expect(rc).to_equal(0)
+        val dir = tmp.trim()
+        val mod_src = "fn make_word() -> i64:\n    7\n\nfn make_flag() -> bool:\n    true\n\npub val WORD = make_word()\npub val FLAG = make_flag()\npub static STAT_WORD = make_word()\n"
+        val main_src = "use vals.{WORD, FLAG, STAT_WORD}\n\nfn main() -> i64:\n    print \"{WORD + STAT_WORD},{FLAG}\"\n    0\n"
+        expect(file_write("{dir}/vals.spl", mod_src)).to_equal(true)
+        expect(file_write("{dir}/main.spl", main_src)).to_equal(true)
+        val out_bin = "{dir}/probe"
+        val (_bout, _berr, brc) = process_run("env", ["SIMPLE_NATIVE_BUILD_RUST=1", bin, "native-build", "--entry", "{dir}/main.spl", "-o", out_bin])
+        expect(brc).to_equal(0)
+        val (rout, _rerr, rrc) = process_run(out_bin, [])
+        process_run("rm", ["-rf", dir])
+        expect(rrc).to_equal(0)
+        expect(rout).to_contain("14,true")

@@ -1,0 +1,29 @@
+# Reproducer spec for imported_function_loses_to_seed_name_list_2026-12-25
+# @req REQ-SSPEC-UNIT
+use std.spec.{describe, it, expect}
+use std.io.{file_write, process_run, env_get}
+
+fn simple_binary() -> text:
+    val configured = env_get("SIMPLE_BIN") ?? ""
+    if configured.len() > 0:
+        return configured
+    "bin/simple"
+
+describe "imported function shadowing builtin name reproducer":
+    it "calls the imported parse_int rather than rt_string_parse_int":
+        val bin = simple_binary()
+        val (tmp, _e, rc) = process_run("mktemp", ["-d"])
+        expect(rc).to_equal(0)
+        val dir = tmp.trim()
+        val lib_src = "pub fn parse_int(s: text) -> i32:\n    40\n\npub fn same_file(s: text) -> i32:\n    parse_int(s)\n"
+        val main_src = "use length.{parse_int, same_file}\n\nfn main() -> i64:\n    val a = parse_int(\"40px\")\n    val b = same_file(\"40px\")\n    print \"{a}\"\n    print \"{b}\"\n    0\n"
+        expect(file_write("{dir}/length.spl", lib_src)).to_equal(true)
+        expect(file_write("{dir}/main.spl", main_src)).to_equal(true)
+        val out_bin = "{dir}/probe"
+        val (bout, berr, brc) = process_run("env", ["SIMPLE_NATIVE_BUILD_RUST=1", bin, "native-build", "--entry", "{dir}/main.spl", "-o", out_bin])
+        expect(brc).to_equal(0)
+        val (rout, rerr, rrc) = process_run(out_bin, [])
+        process_run("rm", ["-rf", dir])
+        expect(rrc).to_equal(0)
+        val combined = rout + rerr + bout + berr
+        expect(combined).to_contain("40\n40")

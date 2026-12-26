@@ -1,0 +1,30 @@
+# Prevention spec for seed_native_module_initializers_run_twice_2026-12-25
+# @req REQ-SSPEC-UNIT
+use std.spec.{describe, it, expect}
+use std.io.{file_write, process_run, env_get}
+
+fn simple_binary() -> text:
+    val configured = env_get("SIMPLE_BIN") ?? ""
+    if configured.len() > 0:
+        return configured
+    "bin/simple"
+
+describe "native module initializer topological order prevention":
+    it "initializes provider module zzz before dependent module aaa":
+        val bin = simple_binary()
+        val (tmp, _e, rc) = process_run("mktemp", ["-d"])
+        expect(rc).to_equal(0)
+        val dir = tmp.trim()
+        val zzz_src = "fn init_z() -> i64:\n    print \"INIT_Z\"\n    7\n\npub val Z_VAL: i64 = init_z()\n"
+        val aaa_src = "use zzz.{Z_VAL}\n\nfn init_a() -> i64:\n    print \"INIT_A\"\n    Z_VAL + 1\n\npub val A_VAL: i64 = init_a()\n"
+        val main_src = "use aaa.{A_VAL}\n\nfn main() -> i64:\n    print \"A_VAL={A_VAL}\"\n    0\n"
+        expect(file_write("{dir}/zzz.spl", zzz_src)).to_equal(true)
+        expect(file_write("{dir}/aaa.spl", aaa_src)).to_equal(true)
+        expect(file_write("{dir}/main.spl", main_src)).to_equal(true)
+        val out_bin = "{dir}/probe"
+        val (_bout, _berr, brc) = process_run("env", ["SIMPLE_NATIVE_BUILD_RUST=1", bin, "native-build", "--entry", "{dir}/main.spl", "-o", out_bin])
+        expect(brc).to_equal(0)
+        val (rout, _rerr, rrc) = process_run(out_bin, [])
+        process_run("rm", ["-rf", dir])
+        expect(rrc).to_equal(0)
+        expect(rout).to_contain("A_VAL=8")

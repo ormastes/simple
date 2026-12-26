@@ -48,6 +48,35 @@ pub(crate) fn parsed_imported_module(path: &std::path::Path) -> Option<std::sync
 }
 
 impl Lowerer {
+    /// Resolve the type of an unannotated imported module global (`val`/`static`).
+    /// Matches `module_pass.rs`: scalar literals first, then the callee's
+    /// declared return type when initialized by a call (`val WORD = f()`).
+    /// Bug: seed_native_imported_untyped_val_read_as_any_2026-12-25
+    fn resolve_imported_global_init_type(&mut self, value: Option<&Expr>, preceding_items: &[Node]) -> TypeId {
+        let lit = unannotated_literal_global_type(value);
+        if lit != TypeId::ANY {
+            return lit;
+        }
+        if let Some(Expr::Call { callee, .. }) = value {
+            if let Expr::Identifier(fn_name) = callee.as_ref() {
+                for item in preceding_items {
+                    let ret_opt = match item {
+                        Node::Function(func_def) if func_def.name == *fn_name => Some(&func_def.return_type),
+                        Node::Extern(extern_fn) if extern_fn.name == *fn_name => Some(&extern_fn.return_type),
+                        _ => None,
+                    };
+                    if let Some(ret_opt) = ret_opt {
+                        let resolved = self.resolve_type_opt(ret_opt).unwrap_or(TypeId::ANY);
+                        if resolved != TypeId::ANY {
+                            return resolved;
+                        }
+                    }
+                }
+            }
+        }
+        TypeId::ANY
+    }
+
     fn record_imported_type_owner_with_key(&mut self, name: &str, key: Option<&PathBuf>) {
         if let Some(key) = key {
             self.imported_type_owners
@@ -1513,7 +1542,7 @@ impl Lowerer {
         let trait_names = Self::collect_trait_names(items);
         let declared_aliases = Self::declared_type_aliases(items);
         // Intra-file Pass 1: Full registration of imported symbols with field resolution
-        for item in items {
+        for (item_idx, item) in items.iter().enumerate() {
             match item {
                 Node::Class(class_def) => {
                     if self.should_import_symbol(&class_def.name, target) {
@@ -1819,7 +1848,7 @@ impl Lowerer {
                         let ty = if let Some(ref t) = static_stmt.ty {
                             self.resolve_type(t).unwrap_or(TypeId::ANY)
                         } else {
-                            unannotated_literal_global_type(Some(&static_stmt.value))
+                            self.resolve_imported_global_init_type(Some(&static_stmt.value), &items[..item_idx])
                         };
                         self.globals.insert(static_stmt.name.clone(), ty);
                         imported_count += 1;
@@ -1852,7 +1881,7 @@ impl Lowerer {
                             } else if let Some(t) = Self::extract_pattern_type(&let_stmt.pattern) {
                                 self.resolve_type(t).unwrap_or(TypeId::ANY)
                             } else {
-                                unannotated_literal_global_type(let_stmt.value.as_ref())
+                                self.resolve_imported_global_init_type(let_stmt.value.as_ref(), &items[..item_idx])
                             };
                             self.globals.insert(n, ty);
                             imported_count += 1;
@@ -3633,6 +3662,112 @@ fn available(backend: SelectedBackend) -> bool:
         assert_eq!(global_type("ENABLED"), TypeId::BOOL);
         assert_eq!(global_type("LABEL"), TypeId::STRING);
         assert_eq!(global_type("STATIC_CAP"), TypeId::I64);
+    }
+
+    /// Bug: seed_native_imported_untyped_val_read_as_any_2026-12-25
+    /// An unannotated `val WORD = f()` must keep `f`'s declared scalar return
+    /// type in an importer even when `f` itself is not imported.
+    #[test]
+    fn imported_unannotated_call_val_keeps_callee_return_type() {
+        let dir = create_test_project();
+        let src = dir.path().join("src");
+        fs::write(
+            src.join("vals.spl"),
+            "fn make_word() -> i64:\n    7\n\nfn make_flag() -> bool:\n    true\n\nval WORD = make_word()\nval FLAG = make_flag()\nstatic STAT_WORD = make_word()\n",
+        )
+        .unwrap();
+        let main_path = src.join("main.spl");
+        fs::write(
+            &main_path,
+            "use vals.{WORD, FLAG, STAT_WORD}\nfn read_word() -> i64:\n    WORD + 2\n",
+        )
+        .unwrap();
+
+        let source = crate::read_trace::rts(file!(), line!(), &main_path).unwrap();
+        let ast = Parser::new(&source).parse().expect("parse failed");
+        let resolver = ModuleResolver::new(dir.path().to_path_buf(), src.clone());
+        let lowered = Lowerer::with_module_resolver(resolver, main_path)
+            .lower_module(&ast)
+            .expect("HIR lowering should succeed");
+
+        let global_type = |wanted: &str| {
+            lowered
+                .globals
+                .iter()
+                .find(|(name, _)| name == wanted)
+                .map(|(_, ty)| *ty)
+                .unwrap_or_else(|| panic!("missing imported global {wanted}"))
+        };
+        let vals_src = fs::read_to_string(src.join("vals.spl")).unwrap();
+        let vals_ast = Parser::new(&vals_src).parse().expect("parse vals failed");
+        let producer = Lowerer::new()
+            .lower_module(&vals_ast)
+            .expect("producer HIR lowering should succeed");
+        let producer_type = |wanted: &str| {
+            producer
+                .globals
+                .iter()
+                .find(|(name, _)| name == wanted)
+                .map(|(_, ty)| *ty)
+                .unwrap_or_else(|| panic!("missing producer global {wanted}"))
+        };
+        assert_eq!(producer_type("WORD"), TypeId::I64);
+        assert_eq!(producer_type("FLAG"), TypeId::BOOL);
+        assert_eq!(producer_type("STAT_WORD"), TypeId::I64);
+        assert_eq!(global_type("WORD"), producer_type("WORD"));
+        assert_eq!(global_type("FLAG"), producer_type("FLAG"));
+        assert_eq!(global_type("STAT_WORD"), producer_type("STAT_WORD"));
+    }
+
+    #[test]
+    fn imported_unannotated_call_val_stays_any_for_forward_or_shadowed_callee() {
+        let dir = create_test_project();
+        let src = dir.path().join("src");
+        fs::write(
+            src.join("vals.spl"),
+            "val FORWARD = later_fn()\nstatic STATIC_FORWARD = later_fn()\n\nfn later_fn() -> i64:\n    9\n",
+        )
+        .unwrap();
+        let main_path = src.join("main.spl");
+        fs::write(
+            &main_path,
+            "fn later_fn() -> bool:\n    false\n\nuse vals.{FORWARD, STATIC_FORWARD}\n",
+        )
+        .unwrap();
+
+        let vals_src = fs::read_to_string(src.join("vals.spl")).unwrap();
+        let vals_ast = Parser::new(&vals_src).parse().expect("parse vals failed");
+        let producer = Lowerer::new()
+            .lower_module(&vals_ast)
+            .expect("producer HIR lowering should succeed");
+        let producer_type = |wanted: &str| {
+            producer
+                .globals
+                .iter()
+                .find(|(name, _)| name == wanted)
+                .map(|(_, ty)| *ty)
+                .unwrap_or_else(|| panic!("missing producer global {wanted}"))
+        };
+        assert_eq!(producer_type("FORWARD"), TypeId::ANY);
+        assert_eq!(producer_type("STATIC_FORWARD"), TypeId::ANY);
+
+        let source = crate::read_trace::rts(file!(), line!(), &main_path).unwrap();
+        let ast = Parser::new(&source).parse().expect("parse failed");
+        let resolver = ModuleResolver::new(dir.path().to_path_buf(), src);
+        let lowered = Lowerer::with_module_resolver(resolver, main_path)
+            .lower_module(&ast)
+            .expect("HIR lowering should succeed");
+
+        let global_type = |wanted: &str| {
+            lowered
+                .globals
+                .iter()
+                .find(|(name, _)| name == wanted)
+                .map(|(_, ty)| *ty)
+                .unwrap_or_else(|| panic!("missing imported global {wanted}"))
+        };
+        assert_eq!(global_type("FORWARD"), TypeId::ANY);
+        assert_eq!(global_type("STATIC_FORWARD"), TypeId::ANY);
     }
 
     #[test]

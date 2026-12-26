@@ -863,8 +863,14 @@ impl NativeProjectBuilder {
             .output()
             .map_err(|e| format!("nm: {e}"))?;
         if !output.status.success() {
-            return Ok(Vec::new());
+            return Err(format!(
+                "nm failed on {}: {}",
+                obj.display(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
         }
+        let strip_macho_underscore =
+            cfg!(target_os = "macos") && effective_target().os == simple_common::target::TargetOS::MacOS;
         let mut symbols = Vec::new();
         for line in String::from_utf8_lossy(&output.stdout).lines() {
             let parts: Vec<&str> = line.split_whitespace().collect();
@@ -874,7 +880,7 @@ impl NativeProjectBuilder {
                 _ => None,
             };
             if let Some((sym_type, raw_name)) = parsed {
-                let name = if cfg!(target_os = "macos") {
+                let name = if strip_macho_underscore {
                     raw_name.strip_prefix('_').unwrap_or(raw_name).to_string()
                 } else {
                     raw_name.to_string()
@@ -1646,43 +1652,157 @@ int main(int argc, char** argv) {
         Ok(main_o)
     }
 
+    /// Deduplicate module initializers (skipping `__module_init_dynamic` and any
+    /// `__module_init_*_dynamic` already called by its object's owner
+    /// `__module_init[_<prefix>]`) and order them topologically so dependencies
+    /// run before dependents, breaking ties and cycles deterministically by name.
+    /// Bug: seed_native_module_initializers_run_twice_2026-12-25
+    pub(crate) fn order_module_init_symbols(object_symbols: &[Vec<(String, bool)>]) -> Vec<String> {
+        use std::collections::{BTreeSet, HashMap, HashSet};
+
+        struct InitUnit {
+            inits: Vec<String>,
+            primary: String,
+            undefs: Vec<String>,
+        }
+
+        let mut units: Vec<InitUnit> = Vec::new();
+        let mut unique_def_owner: HashMap<String, Option<usize>> = HashMap::new();
+
+        for globals in object_symbols {
+            let mut inits: Vec<String> = Vec::new();
+            for (name, is_undef) in globals {
+                if *is_undef || !name.starts_with("__module_init_") {
+                    continue;
+                }
+                let normalized = name.replace('.', "_dot_");
+                inits.push(normalized);
+            }
+            let inits_set: HashSet<String> = inits.iter().cloned().collect();
+            let has_non_dynamic_owner = inits
+                .iter()
+                .any(|init| !init.ends_with("_dynamic") && !init.contains("_dynamic_optional_"));
+            inits.retain(|name| {
+                if name == "__module_init_dynamic" {
+                    return false;
+                }
+                if let Some(owner) = name.strip_suffix("_dynamic") {
+                    if has_non_dynamic_owner || inits_set.contains(owner) {
+                        return false;
+                    }
+                }
+                true
+            });
+            inits.sort();
+            inits.dedup();
+            if inits.is_empty() {
+                continue;
+            }
+            let unit_idx = units.len();
+            let mut undefs = Vec::new();
+            for (name, is_undef) in globals {
+                if *is_undef {
+                    undefs.push(name.clone());
+                } else {
+                    unique_def_owner
+                        .entry(name.clone())
+                        .and_modify(|owner| *owner = None)
+                        .or_insert(Some(unit_idx));
+                }
+            }
+            let primary = inits[0].clone();
+            units.push(InitUnit {
+                inits,
+                primary,
+                undefs,
+            });
+        }
+
+        let n = units.len();
+        let mut deps: Vec<HashSet<usize>> = vec![HashSet::new(); n];
+        let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut in_degree: Vec<usize> = vec![0; n];
+
+        for (unit_idx, unit) in units.iter().enumerate() {
+            for sym in &unit.undefs {
+                if let Some(Some(provider)) = unique_def_owner.get(sym) {
+                    if *provider != unit_idx && deps[unit_idx].insert(*provider) {
+                        dependents[*provider].push(unit_idx);
+                        in_degree[unit_idx] += 1;
+                    }
+                }
+            }
+        }
+
+        let mut ready: BTreeSet<(String, usize)> = BTreeSet::new();
+        for (idx, deg) in in_degree.iter().enumerate() {
+            if *deg == 0 {
+                ready.insert((units[idx].primary.clone(), idx));
+            }
+        }
+
+        let mut done = vec![false; n];
+        let mut ordered_names = Vec::new();
+        let mut seen_names = HashSet::new();
+        let mut remaining = n;
+
+        while remaining > 0 {
+            let next = if let Some(item) = ready.pop_first() {
+                item.1
+            } else {
+                // Break cycles deterministically by sorted primary init name.
+                let (fallback_idx, _) = units
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, _)| !done[*idx])
+                    .min_by(|(ia, a), (ib, b)| a.primary.cmp(&b.primary).then_with(|| ia.cmp(ib)))
+                    .expect("remaining > 0 implies an unvisited unit");
+                fallback_idx
+            };
+            if done[next] {
+                continue;
+            }
+            done[next] = true;
+            remaining -= 1;
+            for name in &units[next].inits {
+                if seen_names.insert(name.clone()) {
+                    ordered_names.push(name.clone());
+                }
+            }
+            for &dep in &dependents[next] {
+                if done[dep] {
+                    continue;
+                }
+                in_degree[dep] = in_degree[dep].saturating_sub(1);
+                if in_degree[dep] == 0 {
+                    ready.insert((units[dep].primary.clone(), dep));
+                }
+            }
+        }
+        ordered_names
+    }
+
     /// Generate a constructor function that calls all __module_init_* functions.
     pub(crate) fn generate_init_caller(
         &self,
         temp_dir: &Path,
         object_paths: &[PathBuf],
-        symbol_cache: Option<&mut HashMap<PathBuf, Vec<String>>>,
+        _symbol_cache: Option<&mut HashMap<PathBuf, Vec<String>>>,
     ) -> Result<(Option<PathBuf>, Vec<String>), String> {
-        let mut init_names = Vec::new();
-        let mut local_cache = HashMap::new();
-        let cache = match symbol_cache {
-            Some(cache) => cache,
-            None => &mut local_cache,
-        };
+        let mut object_symbols: Vec<Vec<(String, bool)>> = Vec::with_capacity(object_paths.len());
         for obj in object_paths {
-            for normalized in Self::cached_global_symbols(cache, obj)? {
-                if !normalized.starts_with("__module_init_") {
-                    continue;
-                }
-                // `__module_init_dynamic` is the HIR-synthesized initializer for
-                // module-level globals whose initializer needs genuine runtime
-                // evaluation (hir/lower/module_lowering/module_pass.rs). It keeps
-                // that literal, unmangled name (native_project/mangle.rs), so it
-                // matches this prefix scan -- but it is ALREADY called from the
-                // module's own `__module_init[_<prefix>]` body, wired up by
-                // codegen/common_backend.rs `generate_module_init`. Calling it
-                // from here too evaluates every such initializer TWICE, so the
-                // initializer's side effects are duplicated.
-                //
-                // The per-module freestanding `__module_init_<prefix>_dynamic`
-                // functions from native_project/module_global_init.rs carry the
-                // module prefix in their name, so they are a different thing and
-                // must stay in the scan -- nothing else calls those.
-                if normalized == "__module_init_dynamic" {
-                    continue;
-                }
-                let sanitized = normalized.replace('.', "_dot_");
-                init_names.push(sanitized);
+            if let Some(globals) = read_relocatable_globals_in_process(obj)? {
+                object_symbols.push(globals);
+            } else {
+                let typed = Self::read_global_symbol_types(obj)?;
+                let converted = typed
+                    .into_iter()
+                    .map(|(kind, name)| {
+                        let is_undef = matches!(kind.as_str(), "U" | "w" | "v");
+                        (name, is_undef)
+                    })
+                    .collect();
+                object_symbols.push(converted);
             }
         }
         // Always emit the caller, even when this entry has no module init
@@ -1690,8 +1810,7 @@ int main(int argc, char** argv) {
         // `__simple_call_module_inits`; ELF accepts that weak undefined symbol,
         // but Darwin's classic linker rejects it. An empty concrete owner keeps
         // the hosted link contract identical on every Unix platform.
-        init_names.sort();
-        init_names.dedup();
+        let init_names = Self::order_module_init_symbols(&object_symbols);
 
         let cross_target = effective_target();
         let cc = generated_c_source_compiler(cross_target);
@@ -5107,6 +5226,79 @@ mod linker_tests {
         assert!(
             !symbols.contains("unused_host_wrapper"),
             "unused host archive member must not be extracted:\n{symbols}"
+        );
+    }
+
+    #[test]
+    fn order_module_init_symbols_skips_owned_dynamic_and_sorts_topologically() {
+        let objects = vec![
+            // Module `aaa` reads `zzz_val` defined in module `zzz`, and has its
+            // own owner init + dynamic init (dynamic init must NOT be called
+            // directly as well).
+            vec![
+                ("__module_init_aaa".to_string(), false),
+                ("__module_init_aaa_dynamic".to_string(), false),
+                ("__module_init_dynamic".to_string(), false),
+                ("zzz_val".to_string(), true),
+            ],
+            // Module `zzz` defines `zzz_val` and has an optional declaration
+            // init which is NOT called by `__module_init_zzz`.
+            vec![
+                ("__module_init_zzz".to_string(), false),
+                ("__module_init_zzz_dynamic".to_string(), false),
+                ("__module_init_zzz_dynamic_optional_00000001".to_string(), false),
+                ("zzz_val".to_string(), false),
+            ],
+            // Standalone freestanding dynamic init with no owner init stays.
+            vec![("__module_init_standalone_dynamic".to_string(), false)],
+        ];
+        let ordered = NativeProjectBuilder::order_module_init_symbols(&objects);
+        assert_eq!(
+            ordered,
+            vec![
+                "__module_init_standalone_dynamic",
+                "__module_init_zzz",
+                "__module_init_zzz_dynamic_optional_00000001",
+                "__module_init_aaa",
+            ]
+        );
+    }
+
+    #[test]
+    fn order_module_init_symbols_handles_cycles_deterministically() {
+        let objects = vec![
+            vec![
+                ("__module_init_b".to_string(), false),
+                ("sym_b".to_string(), false),
+                ("sym_a".to_string(), true),
+            ],
+            vec![
+                ("__module_init_a".to_string(), false),
+                ("sym_a".to_string(), false),
+                ("sym_b".to_string(), true),
+            ],
+        ];
+        let ordered = NativeProjectBuilder::order_module_init_symbols(&objects);
+        assert_eq!(ordered, vec!["__module_init_a", "__module_init_b"]);
+    }
+
+    #[test]
+    fn order_module_init_symbols_preserves_dynamic_named_module_owner() {
+        let objects = vec![
+            // Module `doc_coverage_dynamic.spl` has an owner init ending in
+            // `_dynamic` and its own inner `_dynamic_dynamic` initializer.
+            vec![
+                ("__module_init_doc_coverage_dynamic".to_string(), false),
+                ("__module_init_doc_coverage_dynamic_dynamic".to_string(), false),
+                ("__module_init_dynamic".to_string(), false),
+            ],
+            // Standalone `foo_dynamic.spl` with only its owner init stays.
+            vec![("__module_init_foo_dynamic".to_string(), false)],
+        ];
+        let ordered = NativeProjectBuilder::order_module_init_symbols(&objects);
+        assert_eq!(
+            ordered,
+            vec!["__module_init_doc_coverage_dynamic", "__module_init_foo_dynamic"]
         );
     }
 }
