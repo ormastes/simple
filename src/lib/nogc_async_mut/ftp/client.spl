@@ -22,12 +22,9 @@ use std.nogc_async_mut.ftp.client_errors.{ftp_error_is_timeout, ftp_reply_error,
 use std.nogc_async_mut.ftp.client_listing.{FTP_MAX_LISTING_BYTES, FTP_MAX_LISTING_LINES, FtpListingReader}
 use std.nogc_async_mut.remote_fs.remote_steps.{remote_nap}
 use std.nogc_sync_mut.fs_driver.error.{FsError}
-use std.nogc_sync_mut.io.host_dns.{host_dns_lookup, host_dns_lookup_start, host_dns_lookup_poll, host_dns_lookup_cancel}
+use std.nogc_sync_mut.io.host_dns.{host_dns_lookup_start, host_dns_lookup_poll, host_dns_lookup_cancel}
 use std.nogc_sync_mut.io.tcp.{TcpStream}
 use std.nogc_sync_mut.time_prim.{time_now_monotonic_ms, time_now_unix_micros}
-
-@unsafe(reason: "runtime kind probe; contract: true on Rust/HIR interpreter, false on native C runtime", capabilities: [ffi])
-extern fn rt_is_interpreter_runtime() -> bool
 
 # Part of a listing that one poll reads.
 val _LISTING_PIECE: i64 = 16384
@@ -62,15 +59,6 @@ fn _first_ipv4_peer(joined: text, port: i64) -> text:
         if candidate != "" and addr_port_split("{candidate}:{port}").is_ok():
             return "{candidate}:{port}"
     ""
-
-# "host", "host:port" or a literal address to "a.b.c.d:port"; "" when unusable.
-fn _resolve_addr(addr: text) -> text:
-    val (host, port) = _split_addr_host_port(addr)
-    if host == "" or port < 1:
-        return ""
-    if addr_port_split("{host}:{port}").is_ok():
-        return "{host}:{port}"
-    _first_ipv4_peer(host_dns_lookup(host), port)
 
 fn _is_positive(reply: FtpReply) -> bool:
     reply.code / 100 == 2
@@ -410,6 +398,9 @@ pub class FtpClient:
             self._stopping = true
             self.control.detail = "cancelled"
             self.control.hurry(true)
+            match self._stage:
+                case FtpStage.DialControl | FtpStage.DialData: self._cancel_pending_dial()
+                case _: pass
             self._withdrawn = match self._stage:
                 case FtpStage.Aborting: false     # puts things in order
                 case _: self.control.withdraw()
@@ -614,32 +605,24 @@ pub class FtpClient:
             if addr_port_split("{host}:{port}").is_ok():
                 self._peer_addr = "{host}:{port}"
             else:
-                val is_interp = unsafe(capabilities: [ffi]):
-                    rt_is_interpreter_runtime()
-                if is_interp:
-                    self._peer_addr = _resolve_addr(self._addr)
+                if self._dns_handle < 0:
+                    val handle = host_dns_lookup_start(host)
+                    if handle <= 0:
+                        self.control.detail = "no address for the server"
+                        return Err(FsError.NotFound)
+                    self._dns_handle = handle
+                    self._dns_port = port
+                    return Ok(FtpTurn.Waiting)
+                val polled = host_dns_lookup_poll(self._dns_handle)
+                if val joined = polled:
+                    self._dns_handle = -1
+                    self._peer_addr = _first_ipv4_peer(joined, self._dns_port)
+                    self._dns_port = 0
                     if self._peer_addr == "":
                         self.control.detail = "no address for the server"
                         return Err(FsError.NotFound)
                 else:
-                    if self._dns_handle < 0:
-                        val handle = host_dns_lookup_start(host)
-                        if handle <= 0:
-                            self.control.detail = "no address for the server"
-                            return Err(FsError.NotFound)
-                        self._dns_handle = handle
-                        self._dns_port = port
-                        return Ok(FtpTurn.Waiting)
-                    val polled = host_dns_lookup_poll(self._dns_handle)
-                    if val joined = polled:
-                        self._dns_handle = -1
-                        self._peer_addr = _first_ipv4_peer(joined, self._dns_port)
-                        self._dns_port = 0
-                        if self._peer_addr == "":
-                            self.control.detail = "no address for the server"
-                            return Err(FsError.NotFound)
-                    else:
-                        return Ok(FtpTurn.Waiting)
+                    return Ok(FtpTurn.Waiting)
             self._dial.start(self._peer_addr, self.control.timeout_ms)
         match self._dial.poll():
             case Err(error):

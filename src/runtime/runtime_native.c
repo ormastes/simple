@@ -27115,7 +27115,7 @@ int64_t rt_io_tcp_connect_timeout(int64_t addr_val, int64_t ms) {
 }
 
 /* Non-blocking TCP connect: start returns a non-blocking fd >= 0 (even when
- * already connected or EINPROGRESS) or -1 on immediate failure. The caller
+ * already connected or EINPROGRESS/EINTR) or -1 on immediate failure. The caller
  * owns the returned fd and drives completion with rt_io_tcp_connect_poll(fd),
  * which returns 0=Pending, 1=Connected, -1=Failed without blocking or closing. */
 int64_t rt_io_tcp_connect_start(int64_t addr_val) {
@@ -27125,13 +27125,17 @@ int64_t rt_io_tcp_connect_start(int64_t addr_val) {
     if (fd < 0) return -1;
     int original_flags = fcntl(fd, F_GETFL, 0);
     if (original_flags < 0 || fcntl(fd, F_SETFL, original_flags | O_NONBLOCK) != 0) {
-        rt_crt_close(fd);
+        close(fd);
         return -1;
     }
     int connected = connect(fd, (struct sockaddr*)&socket_address,
                             sizeof(socket_address));
-    if (connected != 0 && errno != EINPROGRESS) {
-        rt_crt_close(fd);
+    if (connected != 0 && errno != EINPROGRESS
+#if !defined(_WIN32)
+        && errno != EINTR
+#endif
+    ) {
+        close(fd);
         return -1;
     }
     return (int64_t)fd;
@@ -27159,6 +27163,7 @@ int64_t rt_io_tcp_connect_poll(int64_t fd) {
         socket_error != 0) {
         return -1;
     }
+    if (pfd.revents & POLLERR) return -1;
     return 1;
 }
 
@@ -27841,6 +27846,24 @@ int64_t rt_dns_lookup_start(int64_t hostname_value) {
     atomic_init(&job->refs, 2);
     atomic_init(&job->done, 0);
 
+#if defined(_WIN32)
+    HANDLE thread = CreateThread(NULL, 0, rt_dns_job_thread, job, 0, NULL);
+    int created = thread ? 0 : -1;
+    if (thread) CloseHandle(thread);
+#else
+    pthread_t thread;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    int created = pthread_create(&thread, &attr, rt_dns_job_thread, job);
+    pthread_attr_destroy(&attr);
+#endif
+    if (created != 0) {
+        atomic_fetch_sub(&rt_dns_in_flight, 1);
+        free(job);
+        return -1;
+    }
+
     int slot = -1;
     int64_t handle = -1;
     rt_dns_slots_acquire();
@@ -27857,29 +27880,7 @@ int64_t rt_dns_lookup_start(int64_t hostname_value) {
     }
     rt_dns_slots_release();
     if (slot < 0) {
-        atomic_fetch_sub(&rt_dns_in_flight, 1);
-        free(job);
-        return -1;
-    }
-
-#if defined(_WIN32)
-    HANDLE thread = CreateThread(NULL, 0, rt_dns_job_thread, job, 0, NULL);
-    int created = thread ? 0 : -1;
-    if (thread) CloseHandle(thread);
-#else
-    pthread_t thread;
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    int created = pthread_create(&thread, &attr, rt_dns_job_thread, job);
-    pthread_attr_destroy(&attr);
-#endif
-    if (created != 0) {
-        rt_dns_slots_acquire();
-        if (rt_dns_slots[slot] == job) rt_dns_slots[slot] = NULL;
-        rt_dns_slots_release();
-        atomic_fetch_sub(&rt_dns_in_flight, 1);
-        free(job);
+        rt_dns_job_release(job);
         return -1;
     }
     return handle;

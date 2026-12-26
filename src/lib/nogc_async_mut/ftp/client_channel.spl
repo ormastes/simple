@@ -18,16 +18,9 @@ use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_u8_array}
 use std.nogc_async_mut.sffi.transient.{transient_array_scope_state_v1}
 use std.nogc_sync_mut.time_prim.{time_now_monotonic_ms}
 
-@unsafe(reason: "runtime kind probe; contract: true on Rust/HIR interpreter, false on native C runtime", capabilities: [ffi])
-extern fn rt_is_interpreter_runtime() -> bool
-
 val _PIECE_BYTES: i64 = 65536
-# A failed connect may return this much before the time it was given.
-val _CLOCK_SLACK_MS: i64 = 20
 # A transfer has to move this much per second, averaged over one timeout.
 val _LEAST_RATE: i64 = 1024
-# How long the first attempt to connect may hold its caller, see FtpDial.
-val _FIRST_DIAL_MS: i64 = 20
 
 # How long a server may take to answer once the user has cancelled.
 pub val FTP_CANCEL_WAIT_MS: i64 = 2000
@@ -118,18 +111,15 @@ fn _write_piece(stream: TcpStream, data: [u8], at: i64, end: i64, secret: bool) 
     sent
 
 pub class FtpDial:
-    """Opens a TCP connection without blocking on runtimes that provide
-    `rt_io_tcp_connect_start` / `rt_io_tcp_connect_poll` (the native C runtime).
-    On the Rust seed interpreter (which lacks those externs), falls back to
-    bounded `TcpStream.connect_timeout` steps."""
+    """Opens a TCP connection without blocking via `TcpStream.connect_start` and
+    `TcpStream.connect_poll`."""
     stream: TcpStream                         # when poll() was Done
     _addr: text
     _until: i64
-    _attempt_ms: i64
     _pending_fd: i64
 
     static fn new() -> FtpDial:
-        FtpDial(stream: TcpStream.from_accepted_fd(-1), _addr: "", _until: 0, _attempt_ms: 0, _pending_fd: -1)
+        FtpDial(stream: TcpStream.from_accepted_fd(-1), _addr: "", _until: 0, _pending_fd: -1)
 
     me close():
         if self._pending_fd >= 0:
@@ -141,7 +131,6 @@ pub class FtpDial:
         self.close()
         self._addr = addr
         self._until = time_now_monotonic_ms() + timeout_ms
-        self._attempt_ms = _FIRST_DIAL_MS
 
     me poll() -> Result<FtpTurn, FsError>:
         val started = time_now_monotonic_ms()
@@ -149,41 +138,25 @@ pub class FtpDial:
         if left <= 0:
             self.close()
             return Err(ftp_timeout_error())
-        val is_interp = unsafe(capabilities: [ffi]):
-            rt_is_interpreter_runtime()
-        if not is_interp:
-            if self._pending_fd < 0:
-                val fd = TcpStream.connect_start(self._addr)
-                if fd < 0:
-                    return Err(ftp_reset_error())
-                self._pending_fd = fd
-            val state = TcpStream.connect_poll(self._pending_fd)
-            if state == 0:
-                return Ok(FtpTurn.Waiting)
-            if state < 0:
-                self.close()
+        if self._pending_fd < 0:
+            val fd = TcpStream.connect_start(self._addr)
+            if fd < 0:
                 return Err(ftp_reset_error())
-            val fd = self._pending_fd
-            self._pending_fd = -1
-            val opened = TcpStream.from_accepted_fd(fd)
-            if opened.enable_nonblocking().is_err():
-                opened.close()
-                return Err(ftp_reset_error())
-            self.stream = opened
-            return Ok(FtpTurn.Done)
-        val given = if left < self._attempt_ms: left else: self._attempt_ms
-        match TcpStream.connect_timeout(self._addr, given):
-            case Ok(opened):
-                if opened.enable_nonblocking().is_err():
-                    opened.close()
-                    return Err(ftp_reset_error())
-                self.stream = opened
-                Ok(FtpTurn.Done)
-            case Err(_):
-                if time_now_monotonic_ms() - started + _CLOCK_SLACK_MS / 2 < given:
-                    return Err(ftp_reset_error())     # refused, not out of time
-                self._attempt_ms = given * 2
-                Ok(FtpTurn.Working)
+            self._pending_fd = fd
+        val state = TcpStream.connect_poll(self._pending_fd)
+        if state == 0:
+            return Ok(FtpTurn.Waiting)
+        if state < 0:
+            self.close()
+            return Err(ftp_reset_error())
+        val fd = self._pending_fd
+        self._pending_fd = -1
+        val opened = TcpStream.from_accepted_fd(fd)
+        if opened.enable_nonblocking().is_err():
+            opened.close()
+            return Err(ftp_reset_error())
+        self.stream = opened
+        Ok(FtpTurn.Done)
 
 pub class FtpControl:
     """The control connection. ask() a command, then poll() until Done and

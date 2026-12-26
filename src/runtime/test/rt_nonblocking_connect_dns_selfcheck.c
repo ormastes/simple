@@ -70,6 +70,7 @@ int main(void) {
     assert(ca && ca->len == 4 && memcmp(ca->data, "ping", 4) == 0);
     assert(rt_io_tcp_close(server_fd));
     assert(rt_io_tcp_close(client_fd));
+    assert(rt_io_tcp_close(listener));
 
     /* 3. Closed loopback port fails promptly without hanging. */
     int64_t closed_listener = rt_io_tcp_bind(make_text("127.0.0.1:0"));
@@ -145,6 +146,12 @@ int main(void) {
         }
     }
     assert(raw_res != rt_core_nil() && rt_string_len(raw_res) == 9);
+
+    /* 8. Pool exhaustion (> RT_DNS_MAX_IN_FLIGHT) returns -1 cleanly without leaking. */
+    int saved_in_flight = atomic_exchange(&rt_dns_in_flight, RT_DNS_MAX_IN_FLIGHT);
+    assert(rt_dns_lookup_start(make_text("127.0.0.1")) == -1);
+    assert(atomic_load(&rt_dns_in_flight) == RT_DNS_MAX_IN_FLIGHT);
+    atomic_store(&rt_dns_in_flight, saved_in_flight);
 
     printf("PASS rt_nonblocking_connect_dns_selfcheck\n");
     return 0;
