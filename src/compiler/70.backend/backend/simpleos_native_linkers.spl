@@ -36,7 +36,7 @@ use std.nogc_sync_mut.io_runtime.{env_get, file_copy, file_delete, file_exists, 
 use compiler.backend.llvm_native_link_hosted_support.{compile_entry_point_c}
 use compiler.backend.simpleos_sysroot_receipt.{simpleos_sysroot_validate_sdk_v1, simpleos_sdk_canonical_arch_v1}
 use compiler.backend.linker.native_link_result.{NativeLinkSuccessV1, native_link_success_v1, native_link_output_v1}
-use compiler.backend.simpleos_native_symbols.{simpleos_user_link_arch, simpleos_user_sysroot, simpleos_user_entry_clang_target, simpleos_user_c_flags, simpleos_user_link_args_for_arch, simpleos_user_link_inputs_for_arch, simpleos_x86_64_sysroot,simpleos_x86_64_user_link_inputs, compile_simpleos_x86_64_c, simpleos_x86_64_c_flags, simpleos_x86_64_clang, compile_simpleos_arm64, simpleos_spl_start_symbol, simpleos_x86_64_entry_defsym_v1, simpleos_qualified_to_bare_defsyms}
+use compiler.backend.simpleos_native_symbols.{simpleos_user_link_arch, simpleos_user_sysroot, simpleos_user_entry_clang_target, simpleos_user_c_flags, simpleos_user_link_args_for_arch, simpleos_user_link_inputs_for_arch, simpleos_x86_64_sysroot,simpleos_x86_64_user_link_inputs, compile_simpleos_x86_64_c, simpleos_x86_64_c_flags, simpleos_x86_64_clang, compile_simpleos_arm64, simpleos_spl_start_symbol, simpleos_x86_64_entry_defsym_v1, simpleos_qualified_to_bare_defsyms, simpleos_x86_32_effective_linker_script_v1, simpleos_x86_32_boot_dir_v1, simpleos_x86_32_clang_flags}
 use compiler.backend.simpleos_native_guards.{simpleos_entry_key, simpleos_check_no_forbidden_allocators, simpleos_check_no_fabricated_rt_stubs, simpleos_module_init_symbols, simpleos_module_init_caller_source, simpleos_module_init_caller_source_for_symbol}
 
 fn _simpleos_internal_requested() -> bool:
@@ -768,6 +768,90 @@ fn link_simpleos_riscv32(user_objects: [text], output: text, verbose: bool) -> R
         val detail = "{stdout}{stderr}".trim()
         val reason = if detail != "": ": {detail}" elif code < 0: " (no diagnostic; it could not start, or was killed)" else: " (no diagnostic)"
         return Err("SimpleOS RV32 link failed ('ld.lld' exit code {code}){reason}")
+    Ok(output)
+
+fn _compile_simpleos_x86_32_unit(cc: text, src: text, obj: text, boot_dir: text, opt_level: i64) -> Result<text, text>:
+    var args = simpleos_x86_32_clang_flags(opt_level, boot_dir)
+    args.push("-o")
+    args.push(obj)
+    args.push(src)
+    val (_out, err, code) = process_run(cc, args)
+    if code != 0:
+        val detail = err.trim()
+        val reason = if detail != "": ": {detail}" elif code < 0: " (no diagnostic; it could not start, or was killed)" else: " (no diagnostic)"
+        return Err("SimpleOS x86_32 boot compile failed for {src} ('{cc}' exit code {code}){reason}")
+    Ok(obj)
+
+fn link_simpleos_x86_32(user_objects: [text], output: text, verbose: bool, opt_level: i64,
+        linker_flags: [text] = []) -> Result<text, text>:
+    val configured_script = simpleos_x86_32_effective_linker_script_v1(linker_flags)
+    val linker_script = if configured_script != "":
+        configured_script
+    else:
+        "examples/09_embedded/simple_os/arch/x86_32/linker.ld"
+    if not file_exists(linker_script):
+        return Err("SimpleOS x86_32 link failed: linker script not found: {linker_script}")
+    val boot_dir = simpleos_x86_32_boot_dir_v1(linker_script)
+    if boot_dir == "":
+        return Err("SimpleOS x86_32 link failed: boot directory (crt0.s, enter_user_first.s, baremetal_stubs.c) not found for linker script {linker_script}")
+    val cc = simpleos_x86_64_clang()?
+    val work_dir = "{_get_temp_dir()}/simpleos_x86_32_link_{getpid()}"
+    if not dir_create_all(work_dir):
+        return Err("SimpleOS x86_32 link failed: cannot create staging directory {work_dir}")
+    val crt0_o = "{work_dir}/crt0.o"
+    val enter_o = "{work_dir}/enter_user_first.o"
+    val stubs_o = "{work_dir}/baremetal_stubs.o"
+    match _compile_simpleos_x86_32_unit(cc, "{boot_dir}/crt0.s", crt0_o, boot_dir, opt_level):
+        case Err(e):
+            dir_remove_all(work_dir)
+            return Err(e)
+        case Ok(_): pass
+    match _compile_simpleos_x86_32_unit(cc, "{boot_dir}/enter_user_first.s", enter_o, boot_dir, opt_level):
+        case Err(e):
+            dir_remove_all(work_dir)
+            return Err(e)
+        case Ok(_): pass
+    match _compile_simpleos_x86_32_unit(cc, "{boot_dir}/baremetal_stubs.c", stubs_o, boot_dir, opt_level):
+        case Err(e):
+            dir_remove_all(work_dir)
+            return Err(e)
+        case Ok(_): pass
+    val entry_defsym = match simpleos_x86_64_entry_defsym_v1(user_objects):
+        case Ok(flag): flag
+        case Err(e):
+            dir_remove_all(work_dir)
+            return Err("SimpleOS x86_32 link failed: {e}")
+    var all_objs: [text] = [crt0_o, enter_o, stubs_o]
+    for obj in user_objects:
+        all_objs.push(obj)
+    val bridge_defsyms = simpleos_qualified_to_bare_defsyms(all_objs)
+    var args: [text] = [
+        "-m", "elf_i386",
+        "-static",
+        "--gc-sections",
+        "-T", linker_script,
+        "--defsym=simpleos_compiler_is_self_hosted=1"
+    ]
+    if entry_defsym != "":
+        args.push(entry_defsym)
+    for dflag in bridge_defsyms:
+        args.push(dflag)
+    args.push(crt0_o)
+    args.push(enter_o)
+    args.push(stubs_o)
+    for obj in user_objects:
+        args.push(obj)
+    args.push("-o")
+    args.push(output)
+    if verbose:
+        val joined_args = args.join(" ")
+        print "[llvm-link] SimpleOS x86_32 link: ld.lld {joined_args}"
+    val (stdout, stderr, code) = process_run("ld.lld", args)
+    dir_remove_all(work_dir)
+    if code != 0:
+        val detail = "{stdout}{stderr}".trim()
+        val reason = if detail != "": ": {detail}" elif code < 0: " (no diagnostic; it could not start, or was killed)" else: " (no diagnostic)"
+        return Err("SimpleOS x86_32 link failed ('ld.lld' exit code {code}){reason}")
     Ok(output)
 
 # ============================================================================

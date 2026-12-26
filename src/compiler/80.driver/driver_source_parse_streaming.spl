@@ -51,7 +51,7 @@ use compiler.driver.driver_worker_surface_closure_v1.{worker_surface_closure_sel
     worker_surface_restrict_claims_v1, worker_surface_text_v1, worker_surface_counters_v1,
     worker_mir_scoped_targets_v1, worker_surface_import_closure_v1,
     worker_hir_restrict_loads_v1, source_path_by_canonical_map_v1,
-    worker_source_may_declare_advice_v1, worker_unit_pick_order_v1, worker_unit_pick_with_cycle_peers_v1,
+    worker_source_may_declare_advice_v1, worker_split_impl_sibling_paths_v1, worker_unit_pick_order_v1, worker_unit_pick_with_cycle_peers_v1,
     worker_admitted_edges_v1, worker_admitted_edges_selected_v1, worker_admitted_closure_v1, worker_admitted_order_v1,
     worker_admitted_error_v1, WorkerAdmittedGraphV1}
 use compiler.hir.hir_lowering.module_surface_source_identity.{module_surface_bind_row_identity,
@@ -350,17 +350,26 @@ impl CompilerDriver:
         var worker_needed: [bool] = []
         var worker_built: [bool] = []
         var mir_advice_paths: [text] = []
+        var mir_split_impl_paths: [text] = []
+        var mir_split_impl_set: Dict<text, bool> = {}
         if worker_closure and not frozen_tldr_route:
+            if mir_scoped:
+                mir_split_impl_paths = worker_split_impl_sibling_paths_v1(
+                    source_paths, self.ctx.source_contents_owner, mir_targets)
+                for sp in mir_split_impl_paths:
+                    mir_split_impl_set[sp] = true
             var seeds: [bool] = []
             var seed_index = 0
             for seed_path in source_paths:
                 if mir_scoped:
-                    # Possible AOP advice modules are seeded too: the weave
-                    # reads advice from every loaded HIR module.
+                    # Possible AOP advice modules and split-impl sibling
+                    # providers are seeded too: advice is collected across the
+                    # closure, and a sibling `impl T:` cannot be imported by
+                    # the file declaring `T` without an import cycle.
                     val is_advice = worker_source_may_declare_advice_v1(self.ctx.source_contents_owner[seed_index])
                     if is_advice and not mir_advice_paths.contains(seed_path):
                         mir_advice_paths.push(seed_path)
-                    seeds.push(mir_target_set.contains_key(seed_path) or is_advice)
+                    seeds.push(mir_target_set.contains_key(seed_path) or is_advice or mir_split_impl_set.contains_key(seed_path))
                 else: seeds.push(worker_surface_seed_v1(worker_spec, seed_path))
                 seed_index = seed_index + 1
             if unit_tldr_on:
@@ -371,6 +380,9 @@ impl CompilerDriver:
                 for ap in mir_advice_paths:
                     if not unit_tldr_seeds.contains(ap):
                         unit_tldr_seeds.push(ap)
+                for sp in mir_split_impl_paths:
+                    if not unit_tldr_seeds.contains(sp):
+                        unit_tldr_seeds.push(sp)
                 var unit_tldr_sources: Dict<text, text> = {}
                 var uts_i = 0
                 while uts_i < source_paths.len() and uts_i < self.ctx.source_contents_owner.len():
@@ -396,7 +408,13 @@ impl CompilerDriver:
                         unit_tldr_module_paths_v1(source_module_names, source_paths),
                         unit_tldr_sources)
                 self.unit_tldr_required_nominals_v1 = unit_tldr_plan.required_nominals_by_path
-                worker_needed = unit_tldr_needed_flags_v1(unit_tldr_plan, source_paths, mir_advice_paths)
+                var unit_tldr_extra_paths: [text] = []
+                for ap in mir_advice_paths:
+                    unit_tldr_extra_paths.push(ap)
+                for sp in mir_split_impl_paths:
+                    if not unit_tldr_extra_paths.contains(sp):
+                        unit_tldr_extra_paths.push(sp)
+                worker_needed = unit_tldr_needed_flags_v1(unit_tldr_plan, source_paths, unit_tldr_extra_paths)
                 # Imports lower no HIR here: loads are restricted to targets,
                 # advice and fallback modules below.
                 print unit_tldr_log_line_v1(unit_tldr_plan.unit_id, unit_tldr_plan.parsed,
@@ -748,10 +766,12 @@ impl CompilerDriver:
                 while ti < surface_source.len():
                     val tpath = surface_source[ti]
                     val is_target = mir_target_set.contains_key(tpath)
-                    if is_target or mir_advice_paths.contains(tpath):
+                    val is_split_impl = mir_split_impl_set.contains_key(tpath)
+                    if is_target or mir_advice_paths.contains(tpath) or is_split_impl:
                         if not surface_ready[ti]:
                             pending_surface_index = ti
                             pending_reason = if is_target: "import-closure surface missing for {tpath}"
+                                elif is_split_impl: "split impl sibling outside import closure ({tpath})"
                                 else: "aop advice outside import closure ({tpath})"
                         root_indices.push(ti)
                         if is_target and not found_targets.contains(tpath): found_targets.push(tpath)
@@ -786,6 +806,10 @@ impl CompilerDriver:
                         if not load_path_set.contains_key(ap):
                             load_path_set[ap] = true
                             load_paths.push(ap)
+                    for sp in mir_split_impl_paths:
+                        if not load_path_set.contains_key(sp):
+                            load_path_set[sp] = true
+                            load_paths.push(sp)
                     for fp in unit_tldr_plan.parse_paths:
                         if not load_path_set.contains_key(fp):
                             load_path_set[fp] = true
@@ -813,8 +837,10 @@ impl CompilerDriver:
                 for ka in mir_advice_paths:
                     keep_full_paths.push(ka)
                 for kri in root_indices:
-                    keep_full_paths.push(surface_source[kri])
-                    keep_full_paths.push(retained_surfaces.surfaces[kri].canonical_path)
+                    val kr_src = surface_source[kri]
+                    if not mir_split_impl_set.contains_key(kr_src):
+                        keep_full_paths.push(kr_src)
+                        keep_full_paths.push(retained_surfaces.surfaces[kri].canonical_path)
                 file_worker_unit_keep_full_record_v1(keep_full_paths)
                 worker_hir_restrict_loads_v1(load_paths)
                 # Unit-scoped native input facts: phase 1 no longer slices the
