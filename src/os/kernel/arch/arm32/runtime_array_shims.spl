@@ -39,7 +39,7 @@
 #     (the C side does DECODE_INT): always built by a32_cap_arg.
 #   * element limit is A32_MAX_ELEMS = 0x100000, the C rt_array_new* clamp.
 #   * typed-word slots hold ENCODE_INT(raw) for push AND set (a32_word_encode);
-#     _at returns the stored tagged word, like the C rt_typed_words_u32_at.
+#     _at returns the decoded plain word, like riscv32/x86_32.
 # Exports never call other rt_* exports: a call to an rt_* name is typed ANY by
 # MIR lowering and would leak rt_value_truthy; they delegate to private
 # _a32_* helpers that return plain 1/0 or words.
@@ -96,6 +96,17 @@ fn a32_raw_or_encoded(v: i64) -> i64:
 # The single typed-word slot representation: ENCODE_INT(raw).
 fn a32_word_encode(value: i64) -> i64:
     a32_raw_or_encoded(value) << 3
+
+# Decode a typed-word slot (stored as ENCODE_INT(raw)) back to a plain word.
+fn a32_word_decode(slot: i64) -> i64:
+    slot >> 3
+
+# Resolve a plain element index for a typed-word read of length `len`; -1 if out of bounds.
+fn a32_u64_at_index(index: i64, len: i64) -> i64:
+    val i = a32_index_from_end(index, len)
+    if a32_index_ok(i, len) == 0:
+        return -1
+    i
 
 fn a32_clamp_count(n: i64) -> i64:
     if n < 0:
@@ -431,15 +442,15 @@ fn rt_typed_bytes_u8_data_at(data: i64, index: i64) -> i64:
 @when(arm32):
 @export(C)
 fn rt_typed_words_u64_at(array: i64, index: i64) -> i64:
-    # Index is tagged (like rt_array_get); out of range / not an array -> 0.
+    # Index is plain (like rt_array_get and rt_typed_words_u64_set); returns
+    # the decoded plain word (like riscv32/x86_32), or 0 when out of range / not an array.
     val p = _a32_obj(array, A32_HEAP_ARRAY)
-    if p == 0 or (index & A32_TAG_MASK) != 0:
+    if p == 0:
         return 0
-    val len = _a32_len(p)
-    val i = a32_index_from_end(index >> 3, len)
-    if a32_index_ok(i, len) == 0:
+    val i = a32_u64_at_index(index, _a32_len(p))
+    if i < 0:
         return 0
-    (rt_mmio_read_u64(_a32_slot(p, i)) as i64)
+    a32_word_decode((rt_mmio_read_u64(_a32_slot(p, i)) as i64))
 @end
 
 @when(arm32):

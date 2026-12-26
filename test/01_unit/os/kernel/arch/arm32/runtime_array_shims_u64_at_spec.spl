@@ -1,0 +1,50 @@
+# Purpose and audience: regression spec for arm32_u64_list_read_decodes_plain_index_2026-12-26.
+# Verifies that arm32 rt_typed_words_u64_at accepts plain indices (positive,
+# zero, negative from end, out of bounds) without >> 3 untagging and decodes
+# the stored tagged slot word to a plain value matching riscv32/x86_32.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read_text}
+use os.kernel.arch.arm32.runtime_array_shims.{a32_word_encode, a32_word_decode, a32_u64_at_index}
+
+fn sim_u64_at(slots: [i64], index: i64) -> i64:
+    val i = a32_u64_at_index(index, slots.len())
+    if i < 0:
+        return 0
+    a32_word_decode(slots[i])
+
+describe "arm32 rt_typed_words_u64_at plain index and decode":
+    it "resolves zero, positive, negative, and out-of-bounds plain indices":
+        expect(a32_u64_at_index(0, 9)).to_equal(0)
+        expect(a32_u64_at_index(1, 9)).to_equal(1)
+        expect(a32_u64_at_index(8, 9)).to_equal(8)
+        expect(a32_u64_at_index(-1, 9)).to_equal(8)
+        expect(a32_u64_at_index(-9, 9)).to_equal(0)
+        expect(a32_u64_at_index(-10, 9)).to_equal(-1)
+        expect(a32_u64_at_index(9, 9)).to_equal(-1)
+        expect(a32_u64_at_index(0, 0)).to_equal(-1)
+        expect(a32_u64_at_index(-1, 0)).to_equal(-1)
+        expect(a32_u64_at_index(0x7FFFFFFFFFFFFFFF, 9)).to_equal(-1)
+        expect(a32_u64_at_index(-0x7FFFFFFFFFFFFFFF - 1, 9)).to_equal(-1)
+
+    it "returns decoded plain items for a 9-element tagged list":
+        val plain = [11, 22, 33, 44, 55, 66, 77, 88, 99]
+        var slots: [i64] = []
+        for v in plain:
+            slots.push(v << 3)
+        expect(sim_u64_at(slots, 0)).to_equal(11)
+        expect(sim_u64_at(slots, 1)).to_equal(22)
+        expect(sim_u64_at(slots, 7)).to_equal(88)
+        expect(sim_u64_at(slots, 8)).to_equal(99)
+        expect(sim_u64_at(slots, -1)).to_equal(99)
+        expect(sim_u64_at(slots, -9)).to_equal(11)
+        expect(sim_u64_at(slots, 9)).to_equal(0)
+        expect(sim_u64_at(slots, -10)).to_equal(0)
+
+    it "routes rt_typed_words_u64_at through plain index and word decode":
+        val src = file_read_text("src/os/kernel/arch/arm32/runtime_array_shims.spl")
+        expect(src.contains("fn rt_typed_words_u64_at(array: i64, index: i64) -> i64:")).to_equal(true)
+        expect(src.contains("a32_u64_at_index(index, _a32_len(p))")).to_equal(true)
+        expect(src.contains("a32_word_decode((rt_mmio_read_u64(_a32_slot(p, i)) as i64))")).to_equal(true)
+        expect(src.contains("a32_index_from_end(index >> 3, len)")).to_equal(false)
+        expect(src.contains("if p == 0 or (index & A32_TAG_MASK) != 0:")).to_equal(false)
