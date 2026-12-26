@@ -27,91 +27,94 @@ class GradientImage:
     key: text
     pixels: [u32]
 
-class GradientImageStore:
-    entries: [GradientImage]
-    held: i64
-    limit: i64
-    hit_count: i64
-    miss_count: i64
+var _gradient_entries: [GradientImage] = []
+var _gradient_held: i64 = 0
+var _gradient_limit: i64 = 8388608
+var _gradient_hit_count: i64 = 0
+var _gradient_miss_count: i64 = 0
 
-    # Position of `key`, or -1.
-    me find(key: text) -> i64:
-        var i: i64 = 0
-        # cpu-lane-loop-ok: at most GRADIENT_IMAGE_MAX_ENTRIES key compares per gradient box
-        while i < self.entries.len():
-            if self.entries[i].key == key:
-                self.hit_count = self.hit_count + 1
-                return i
-            i = i + 1
-        self.miss_count = self.miss_count + 1
-        return -1
+# Position of `key`, or -1.
+fn _gradient_find(key: text) -> i64:
+    var i: i64 = 0
+    # cpu-lane-loop-ok: at most GRADIENT_IMAGE_MAX_ENTRIES key compares per gradient box
+    while i < _gradient_entries.len():
+        if _gradient_entries[i].key == key:
+            _gradient_hit_count = _gradient_hit_count + 1
+            return i
+        i = i + 1
+    _gradient_miss_count = _gradient_miss_count + 1
+    return -1
 
-    # Drops the oldest images until `size` more pixels and one more entry fit.
-    me make_room(size: i64):
-        val count: i64 = self.entries.len()
-        var drop: i64 = 0
-        var left: i64 = self.held
-        # cpu-lane-loop-ok: drops whole images, at most GRADIENT_IMAGE_MAX_ENTRIES
-        while drop < count and (left + size > self.limit or count - drop >= GRADIENT_IMAGE_MAX_ENTRIES):
-            # Release through the field: a local would be a copy under the
-            # native compiler, and the kept image would stay allocated.
-            left = left - self.entries[drop].pixels.len()
-            heap_release_sole_u32_array(self.entries[drop].pixels)
-            drop = drop + 1
-        if drop == 0:
+# Drops the oldest images until `size` more pixels and one more entry fit.
+fn _gradient_make_room(size: i64):
+    val count: i64 = _gradient_entries.len()
+    var drop: i64 = 0
+    var left: i64 = _gradient_held
+    # cpu-lane-loop-ok: drops whole images, at most GRADIENT_IMAGE_MAX_ENTRIES
+    while drop < count and (left + size > _gradient_limit or count - drop >= GRADIENT_IMAGE_MAX_ENTRIES):
+        # Release through the entry array: a local would be a copy under the
+        # native compiler, and the kept image would stay allocated.
+        left = left - _gradient_entries[drop].pixels.len()
+        unsafe(capabilities: [ffi]):
+            heap_release_sole_u32_array(_gradient_entries[drop].pixels)
+        drop = drop + 1
+    if drop == 0:
+        return
+    var rest: [GradientImage] = []
+    var i: i64 = drop
+    # cpu-lane-loop-ok: at most GRADIENT_IMAGE_MAX_ENTRIES references
+    while i < count:
+        rest.push(_gradient_entries[i])
+        i = i + 1
+    _gradient_entries = rest
+    _gradient_held = left
+
+fn _gradient_keep_entry(key: text, pixels: [u32]):
+    val size: i64 = pixels.len()
+    if size > _gradient_limit:
+        return
+    var existing: i64 = 0
+    # cpu-lane-loop-ok: at most GRADIENT_IMAGE_MAX_ENTRIES keys
+    while existing < _gradient_entries.len():
+        if _gradient_entries[existing].key == key:
             return
-        var rest: [GradientImage] = []
-        var i: i64 = drop
-        # cpu-lane-loop-ok: at most GRADIENT_IMAGE_MAX_ENTRIES references
-        while i < count:
-            rest.push(self.entries[i])
-            i = i + 1
-        self.entries = rest
-        self.held = left
-
-    me keep(key: text, pixels: [u32]):
-        val size: i64 = pixels.len()
-        if size > self.limit:
-            return
-        self.make_room(size)
-        self.entries.push(GradientImage(key: key, pixels: pixels))
-        val held: i64 = self.held + size
-        self.held = held
-
-val _gradient_images = GradientImageStore(entries: [], held: 0, limit: 8388608, hit_count: 0, miss_count: 0)
+        existing = existing + 1
+    _gradient_make_room(size)
+    _gradient_entries.push(GradientImage(key: key, pixels: pixels))
+    _gradient_held = _gradient_held + size
 
 # The kept image of `key`; empty when there is none.
 # reason: raw pixel image shared by the gradient painters; key is built by the caller from its inputs
 # @allow(primitive_api)
 pub fn gradient_image_find(key: text) -> [u32]:
-    val at = _gradient_images.find(key)
+    val at = _gradient_find(key)
     if at < 0:
         return []
-    _gradient_images.entries[at].pixels
+    _gradient_entries[at].pixels
 
 # Takes over `pixels`: the caller may still draw them once, never write to them.
 # reason: raw pixel image shared by the gradient painters
 # @allow(primitive_api)
 pub fn gradient_image_keep(key: text, pixels: [u32]):
     if pixels.len() >= GRADIENT_IMAGE_MIN_PIXELS:
-        _gradient_images.keep(key, pixels)
+        _gradient_keep_entry(key, pixels)
 
 # Limit in pixels, 0 = keep nothing. Drops everything kept so far. A target
 # with a small heap sets its own limit.
 # reason: plain pixel count set once by the host
 # @allow(primitive_api)
 pub fn gradient_image_cache_limit_set(pixels: i64):
-    _gradient_images.limit = 0
-    _gradient_images.make_room(1)
-    _gradient_images.hit_count = 0
-    _gradient_images.miss_count = 0
-    _gradient_images.limit = pixels
+    _gradient_limit = 0
+    _gradient_make_room(1)
+    _gradient_hit_count = 0
+    _gradient_miss_count = 0
+    _gradient_limit = pixels
 
 # [images kept, pixels kept, hits, misses]
 # reason: plain counters for tests and evidence
 # @allow(primitive_api)
 pub fn gradient_image_cache_stats() -> [i64]:
-    [_gradient_images.entries.len(), _gradient_images.held, _gradient_images.hit_count, _gradient_images.miss_count]
+    [_gradient_entries.len(), _gradient_held, _gradient_hit_count, _gradient_miss_count]
 
 # `radial_gradient_pixels` / `linear_gradient_pixels` through the store.
 # reason: same raw pixel contract as the two evaluators; rect in device px, geometry in Q10 px, stop positions in permille

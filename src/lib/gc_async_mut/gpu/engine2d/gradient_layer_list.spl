@@ -52,9 +52,9 @@ fn _gll_at(values: [i64], i: i64) -> i64:
 # One tile's pixels (tw x th at tx, ty) written into `image`, the rw x rh image
 # at (rx, ry) that holds the tile. `image` is written in place.
 fn _gll_put_tile(mut image: [u32], rx: i32, ry: i32, rw: i32, tile: [u32], tx: i32, ty: i32, tw: i32, th: i32) -> [u32]:
-    if tile.len() != tw * th:
+    if tile.len() != (tw as i64) * (th as i64):
         return image
-    var row = 0
+    var row: i32 = 0
     # cpu-lane-loop-ok: copies one evaluated tile into the layer image, row by row
     while row < th:
         image.write_span(tile, ((ty + row - ry) * rw + tx - rx) as i64, (row * tw) as i64, tw as i64)
@@ -90,7 +90,8 @@ pub fn gradient_layer_list_round_image(x: i32, y: i32, rx: i32, ry: i32, rw: i32
     val tile_values = _gll_ints(tiles)
     val repeats = repeat.split(",")
     val layers = stops.split(";")
-    var image: [u32] = [base_color; rw * rh]
+    val pixel_count: i64 = (rw as i64) * (rh as i64)
+    var image: [u32] = [base_color; pixel_count]
     var li: i64 = layers.len() - 1
     # cpu-lane-loop-ok: one box's own gradient layer list, bottom layer first; bound is that list
     while li >= 0:
@@ -118,7 +119,8 @@ pub fn gradient_layer_list_round_image(x: i32, y: i32, rx: i32, ry: i32, rw: i32
             if tiles == "":
                 val layer = _gll_pixels(radial, rx, ry, rw, rh, g0, g1, g2, g3, colors, positions)
                 image = gradient_layer_stack_over(image, layer)
-                heap_release_sole_u32_array(layer)
+                unsafe(capabilities: [ffi]):
+                    heap_release_sole_u32_array(layer)
             else:
                 # A tiled layer: the gradient is painted once per tile over
                 # that tile's pixel span, moved to the tile origin.
@@ -131,7 +133,7 @@ pub fn gradient_layer_list_round_image(x: i32, y: i32, rx: i32, ry: i32, rw: i32
                     repeat_y = true
                 val xs = gradient_tile_spans(rx, rw, lox + _gll_at(tile_values, 4 * li), tw, flags.starts_with("1"))
                 val ys = gradient_tile_spans(ry, rh, loy + _gll_at(tile_values, 1 + 4 * li), th, repeat_y)
-                var layer: [u32] = [0u32; rw * rh]
+                var layer: [u32] = [0u32; pixel_count]
                 var yi: i64 = 0
                 # cpu-lane-loop-ok: one evaluation per tile row of one layer; bound is the painted area over the tile size
                 while yi < ys.len():
@@ -148,11 +150,13 @@ pub fn gradient_layer_list_round_image(x: i32, y: i32, rx: i32, ry: i32, rw: i32
                         val h3: i64 = if radial: g3 else: g3 + dy
                         val tile = _gll_pixels(radial, sx, sy, sw, sh, g0 + dx, g1 + dy, h2, h3, colors, positions)
                         layer = _gll_put_tile(layer, rx, ry, rw, tile, sx, sy, sw, sh)
-                        heap_release_sole_u32_array(tile)
+                        unsafe(capabilities: [ffi]):
+                            heap_release_sole_u32_array(tile)
                         xi = xi + 3
                     yi = yi + 3
                 image = gradient_layer_stack_over(image, layer)
-                heap_release_sole_u32_array(layer)
+                unsafe(capabilities: [ffi]):
+                    heap_release_sole_u32_array(layer)
         li = li - 1
     image = gradient_pixels_round_clip(image, rx, ry, rw, rh, shape)
     gradient_image_keep(key, image)
