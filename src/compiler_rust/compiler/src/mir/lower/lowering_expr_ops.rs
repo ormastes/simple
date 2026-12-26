@@ -962,57 +962,6 @@ impl<'a> MirLowerer<'a> {
             });
         }
 
-        // Enum value cast to integer: read its declared discriminant via
-        // `rt_enum_discriminant`, not the heap pointer bits. Option<T> is
-        // excluded here (already rejected outside `unsafe` in HIR and
-        // unwrapped above inside `unsafe`).
-        // Bug: doc/08_tracking/bug/db/seed_enum_as_int_wrong_in_both_lanes_2026-12-25.sdn
-        let is_non_option_enum = self
-            .type_registry
-            .is_some_and(|tr| matches!(tr.get(from_ty), Some(HirType::Enum { name, .. }) if name != "Option"));
-        let enum_has_negative = is_non_option_enum
-            && self
-                .type_registry
-                .is_some_and(|tr| tr.enum_has_negative_discriminant(from_ty));
-        let (source_reg, from_ty) = if is_non_option_enum && Self::int_cast_target_code(target).is_some() {
-            let disc = self.with_func(|func, current_block| {
-                let raw = func.new_vreg();
-                if enum_has_negative {
-                    let narrow = func.new_vreg();
-                    let signed = func.new_vreg();
-                    let block = func.block_mut(current_block).unwrap();
-                    block.instructions.push(MirInst::Call {
-                        dest: Some(raw),
-                        target: crate::mir::CallTarget::from_name("rt_enum_discriminant"),
-                        args: vec![source_reg],
-                    });
-                    block.instructions.push(MirInst::Cast {
-                        dest: narrow,
-                        source: raw,
-                        from_ty: TypeId::I64,
-                        to_ty: TypeId::I32,
-                    });
-                    block.instructions.push(MirInst::Cast {
-                        dest: signed,
-                        source: narrow,
-                        from_ty: TypeId::I32,
-                        to_ty: TypeId::I64,
-                    });
-                    signed
-                } else {
-                    func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
-                        dest: Some(raw),
-                        target: crate::mir::CallTarget::from_name("rt_enum_discriminant"),
-                        args: vec![source_reg],
-                    });
-                    raw
-                }
-            })?;
-            (disc, TypeId::I64)
-        } else {
-            (source_reg, from_ty)
-        };
-
         // Text that is not exactly one character is no integer, and `nil` is
         // never an integer. The checked entry stops with the interpreter's
         // report; `char` shares it because character literals carry 1-char
