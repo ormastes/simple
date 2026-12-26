@@ -2,6 +2,7 @@
 # depend on each other's partially resolved module shape.
 
 use std.common.gpu.font_atlas_composite.{font_atlas_composite_program_version_valid}
+use std.nogc_sync_mut.sffi.host_heap.{heap_arrays_owned_by_value}
 
 class CachedGlyph:
     codepoint: i32
@@ -353,19 +354,25 @@ class FontRenderQuad:
 class FontAtlasPixels:
     pixels: [u32]
 
-    # Writes one glyph's rows at (x, y). The rows are written into the buffer
-    # taken off `self.pixels` HERE: the same take-off through the renderer's
-    # nested place (`self.atlas_live.pixels`) copied the 4 MB atlas per glyph
-    # under the JIT. Each row is built in a local line and written as one
-    # span (an element store per pixel into the field was ~9 us a pixel on
-    # the interpreter lane: 0.8 s of the 4x css-layout text paint).
+    # Writes one glyph's rows at (x, y). Each row is built in a local line and
+    # written as one span (an element store per pixel into the field was ~9 us
+    # a pixel on the interpreter lane: 0.8 s of the 4x css-layout text paint).
+    # Compiled lanes write the span into `self.pixels` in place. Taking the
+    # buffer off the field first copied all 1,048,576 elements per glyph under
+    # the pure-Simple native compiler, over half of a page's first frame.
+    # bug=native_font_atlas_copied_per_glyph_2026-12-23
+    # The interpreter must take it off: there a span written through the field
+    # copies the array.
     # bug=interpreter_field_array_write_span_copies_whole_array_2026-11-23
     # Returns the nonzero gray-sample count when `probe` is set.
     me write_glyph_rows(gray: [u8], subpixels: [u8], lcd: bool, gw: i64, gh: i64, x: i32, y: i32,
             gray_words: [u32], row_stride: i64, probe: bool) -> i64:
         var _probe_glyph_nz: i64 = 0
-        var atlas = self.pixels
-        self.pixels = []
+        val by_value = heap_arrays_owned_by_value()
+        var taken: [u32] = []
+        if by_value:
+            taken = self.pixels
+            self.pixels = []
         var line: [u32] = [0u32; gw]
         var row: i64 = 0
         while row < gh:
@@ -398,9 +405,14 @@ class FontAtlasPixels:
                     if gray[base + pc] > 0u8:
                         _probe_glyph_nz = _probe_glyph_nz + 1
                     pc = pc + 1
-            atlas.write_span(line, (y.to_i64() + row) * row_stride + x.to_i64(), 0, gw)
+            val at: i64 = (y.to_i64() + row) * row_stride + x.to_i64()
+            if by_value:
+                taken.write_span(line, at, 0, gw)
+            else:
+                self.pixels.write_span(line, at, 0, gw)
             row = row + 1
-        self.pixels = atlas
+        if by_value:
+            self.pixels = taken
         _probe_glyph_nz
 
 
