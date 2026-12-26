@@ -1,6 +1,6 @@
 # Native: the option of `first`, `last`, `pop` is used as the element in four places
 
-**Status:** open
+**Status:** FIXED (P1)
 **Severity:** P1, silent wrong value
 **Found:** 2026-12-24, review 144 of 99202c640ee; the same on release a36bddec0b3
 
@@ -61,3 +61,15 @@ fn main():
     val h = p.is_none()
     print "{h} {pl(p)}"               # stops, "unwrap called on None"; native: true 4
 ```
+
+## 2026-12-26 resolution (Lane C43, `3cc3fa8269`)
+
+Combined with prior option-operand and wrapper fixes (`42a87131305`, `58ef0afdd3`, covering branch value `if c: e.first() else: 9`, `-e.first()`, `Ok(p)`, and absent `pl(p)`), the remaining three defects from this report are now fixed in pure-Simple MIR lowering:
+- **Match on direct accessor option (`match t.first(): case 3: ... case _: ...`)**: Added `match_option_int_payload_v1` in `src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl` and wired it into `emit_switch_dispatch`, `emit_if_chain_dispatch`, and `lower_guarded_scalar_match`. When an integer-literal match scrutinee is an `Option<Int>`/`Option<Char>` handle (or presence-word optional), absence branches straight to the default/next block while present values unwrap the scalar payload before comparing against literal cases.
+- **Direct char accessor argument (`use_(cs.pop())`) and bound `char?` slot**: In `src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl`, `lower_expr_for_char_slot_v1` preserves un-opened Option handles from direct `.pop()`/`.first()`/`.last()`/`.min()`/`.max()` calls so `call_arg_optional_into_non_optional_message` and `ctor_arg_optional_into_non_optional_message` (`src/compiler/50.mir/_MirLoweringExpr/enum_constructor_payload.spl`, now also handling `Optional(Str)` from `['a', 'b']` into `char`) refuse them at compile time per Decision 21 amendment 1; `coerce_local_to_char_v1` now unwraps bound `char?`/`text?` optionals via `rt_unwrap_or_trap` before checking `is_runtime_value_local`.
+- **Untyped `val s = Some(p); s.is_some()`**: Extended `lower_enum_construct` (`src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl`) to retain `Optional(inner)` HIR types when `inner` is `Optional(_)`, `Result(_, _)`, or `Tuple(_)`, and taught `method_receiver_is_option` (`src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl`) to recognize `option_value_locals`.
+
+Evidence:
+- Reproducer: `test/01_unit/compiler/50.mir/accessor_option_branch_unary_match_char_repro_spec.spl` (2/2 PASS: HIR interpreter + native LLVM covering all rows of both tables)
+- Prevention: `test/01_unit/compiler/50.mir/accessor_option_branch_unary_match_char_prevention_spec.spl` (2/2 PASS: sparse/dense/guarded matches, char arg/field refusals, bound `char?` present+absent, untyped `Some(p)` present+absent)
+- Regressions: `test/01_unit/compiler/mir/option_payload_places_native_spec.spl` (17/17 PASS), `test/01_unit/compiler/mir/some_of_optional_place_native_spec.spl` (14/14 PASS)
