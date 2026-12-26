@@ -20,10 +20,49 @@ use compiler.driver.smf_binary_helpers.{smf_u32_to_bytes, smf_u64_to_bytes, text
 extern fn rt_text_to_bytes(s: text) -> [u8]
 use compiler.driver.smf_elf_parser.{extract_code_from_object, extract_elf_relocations, elf_reloc_type_to_smf, ElfRelocEntry, ElfSymEntry}
 use compiler.backend.linker.smf_enums.{Arch}
-use compiler.core.cfg_platform.{cfg_triple_os, cfg_triple_arch}
+use compiler.core.cfg_platform.{cfg_triple_os, cfg_triple_arch, cfg_normalize_os, cfg_normalize_arch}
 use compiler.driver.smf_group_object_adapter.{smf_object_image_from_parts_v1, SmfObjectImageNotesV1}
 use compiler.backend.linker.smf_writer.{smf_build_aspect_pack_image, smf_build_simpleos_library_image}
 use compiler.backend.linker.smf_meta.{smf_meta_compile_options_record, smf_meta_unit_identity_record, SMF_META_SECTION_NAME}
+
+fn _smf_target_os_from_build(native_target: text) -> text:
+    val trimmed = native_target.trim()
+    if trimmed == "":
+        return ""
+    val from_triple = cfg_triple_os(trimmed)
+    if from_triple != "":
+        return from_triple
+    val lower = trimmed.to_lower()
+    val parts = lower.split("-")
+    for part in parts:
+        if part.starts_with("mingw"):
+            return "windows"
+        if part == "simpleos":
+            return "simpleos"
+    ""
+
+fn _smf_target_arch_from_build(native_target: text) -> text:
+    val trimmed = native_target.trim()
+    if trimmed == "":
+        return ""
+    val from_triple = cfg_triple_arch(trimmed)
+    if from_triple != "":
+        return from_triple
+    val lower = trimmed.to_lower()
+    val parts = lower.split("-")
+    if parts.len() == 1:
+        if lower == "wasm32":
+            return "wasm32"
+        if lower == "wasm64":
+            return "wasm64"
+        return cfg_normalize_arch(lower)
+    if parts[0] == "wasm32":
+        return "wasm32"
+    if parts[0] == "wasm64":
+        return "wasm64"
+    if parts[0] == "simpleos" and parts.len() >= 2:
+        return cfg_normalize_arch(parts[1])
+    ""
 
 # Target platform information
 struct Target:
@@ -33,13 +72,21 @@ struct Target:
 impl Target:
     static fn host() -> Target:
         # Platform detection using std.platform (Phase 2.1 - TODO #162)
-        Target(os: host_os(), arch: host_arch())
+        val raw_os = host_os()
+        val raw_arch = host_arch()
+        val norm_os = cfg_normalize_os(raw_os)
+        val norm_arch = cfg_normalize_arch(raw_arch)
+        Target(
+            os: if norm_os == "": raw_os else: norm_os,
+            arch: if norm_arch == "": raw_arch else: norm_arch
+        )
 
     # The platform the module objects were compiled for: `--target`, else the host.
     static fn of_build(native_target: text) -> Target:
-        val os = cfg_triple_os(native_target)
-        val arch = cfg_triple_arch(native_target)
-        Target(os: if os == "": host_os() else: os, arch: if arch == "": host_arch() else: arch)
+        val os = _smf_target_os_from_build(native_target)
+        val arch = _smf_target_arch_from_build(native_target)
+        val fallback = Target.host()
+        Target(os: if os == "": fallback.os else: os, arch: if arch == "": fallback.arch else: arch)
 
     static fn x86_64_unknown_linux_gnu() -> Target:
         Target(os: "linux", arch: "x86_64")
