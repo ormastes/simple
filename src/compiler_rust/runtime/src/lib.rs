@@ -1344,6 +1344,13 @@ pub use value::{
     rt_io_udp_send_to, rt_io_udp_set_broadcast, rt_io_udp_set_nonblocking, rt_io_udp_set_read_timeout,
 };
 
+pub use value::{
+    rt_tls_engine_config_server, rt_tls_engine_config_client, rt_tls_engine_config_free,
+    rt_tls_engine_new, rt_tls_engine_free, rt_tls_engine_feed,
+    rt_tls_engine_take, rt_tls_engine_read, rt_tls_engine_write,
+    rt_tls_engine_finish, rt_tls_engine_number, rt_tls_engine_name,
+};
+
 #[cfg(feature = "runtime-tls")]
 pub use value::{
     rt_tls_client_close, rt_tls_client_connect, rt_tls_client_connect_with_sni,

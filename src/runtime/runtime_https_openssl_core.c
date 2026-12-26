@@ -26,6 +26,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <openssl/err.h>
+#include <openssl/pem.h>
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
 #include <poll.h>
@@ -35,6 +36,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
@@ -771,6 +773,763 @@ int64_t rt_net_https_openssl_local_probe(void) {
     return simple_tls_client_ctx ? 0 : -1;
 }
 
+/* ---- TLS engine: bytes in, bytes out -------------------------------------
+ * The runtime side of src/lib/nogc_sync_mut/tls_engine/engine.spl, where the
+ * contract is written. No socket and no clock; the peer's bytes go through two
+ * memory BIOs. Everything that arrives is decrypted at once into a bounded
+ * buffer, so an alert, a close_notify or a cut stream is known when it arrives
+ * and not only when the owner reads.
+ *
+ * Configurations and engines share one table. A handle holds its slot and the
+ * slot's generation, so it is never used again. The table lock covers only the
+ * lookup; an engine belongs to one thread at a time, and a call that finds it
+ * in use by another one fails. */
+
+#define TLS_ENGINE_MAX_FEED (64 * 1024)
+#define TLS_ENGINE_MAX_HANDSHAKE (64 * 1024)
+#define TLS_ENGINE_MAX_PLAIN (128 * 1024)
+#define TLS_ENGINE_MAX_OUT (256 * 1024)
+/* More than a TLS record adds to its plain bytes. */
+#define TLS_ENGINE_RECORD_ROOM 256
+#define TLS_ENGINE_RECORD_BYTES (16 * 1024)
+/* A peer may renew its keys, but not keep the engine busy with nothing else. */
+#define TLS_ENGINE_MAX_IDLE_MESSAGES 32
+#define TLS_ENGINE_MAX_KEY_FILE (64 * 1024)
+#define TLS_ENGINE_SLOT_BITS 20
+
+enum { TLS_KIND_NONE = 0, TLS_KIND_CONFIG = 1, TLS_KIND_ENGINE = 2 };
+enum { TLS_HANDSHAKING = 0, TLS_OPEN = 1, TLS_CLOSING = 2, TLS_CLOSED = 3, TLS_FAILED = 4 };
+/* Codes of config_failure in engine.spl. */
+enum { TLS_BAD_CERT = -2, TLS_BAD_KEY = -3, TLS_BAD_TRUST = -4, TLS_BAD_NAME = -5,
+       TLS_BAD_ALPN = -6, TLS_NO_MEMORY = -7, TLS_KEY_MISMATCH = -8 };
+
+typedef struct TlsEngineConfig {
+    int refs; /* under the table lock: its handle and its engines */
+    SSL_CTX *ctx;
+    int is_server;
+    char *server_name;
+    uint8_t *alpn;
+    size_t alpn_len;
+} TlsEngineConfig;
+
+typedef struct TlsEngine {
+    TlsEngineConfig *config;
+    SSL *ssl;
+    BIO *in; /* both owned by ssl */
+    BIO *out;
+    int state;
+    int opened;
+    int closed_by_us;
+    int peer_closed;
+    int input_ended;
+    int alert;
+    size_t handshake_bytes;
+    int idle_messages; /* handshake messages since the last data, once open */
+    uint8_t *plain;
+    size_t plain_at, plain_end, plain_cap;
+    char reason[160]; /* of the last call when that failed, else empty */
+} TlsEngine;
+
+typedef struct TlsSlot {
+    int64_t generation;
+    int kind;
+    int busy;
+    int doomed;
+    int64_t next_free;
+    void *object;
+} TlsSlot;
+
+static pthread_mutex_t tls_slot_lock = PTHREAD_MUTEX_INITIALIZER;
+static TlsSlot *tls_slots = NULL;
+static int64_t tls_slot_count = 0;
+static int64_t tls_slot_free = -1;
+
+static int64_t tls_slot_insert(int kind, void *object) {
+    int64_t handle = -1;
+    pthread_mutex_lock(&tls_slot_lock);
+    if (tls_slot_free < 0 && tls_slot_count < ((int64_t)1 << TLS_ENGINE_SLOT_BITS)) {
+        int64_t count = tls_slot_count ? tls_slot_count * 2 : 64;
+        TlsSlot *grown = (TlsSlot *)realloc(tls_slots, (size_t)count * sizeof(TlsSlot));
+        if (grown) {
+            memset(grown + tls_slot_count, 0, (size_t)(count - tls_slot_count) * sizeof(TlsSlot));
+            for (int64_t i = count - 1; i >= tls_slot_count; --i) {
+                grown[i].next_free = tls_slot_free;
+                tls_slot_free = i;
+            }
+            tls_slots = grown;
+            tls_slot_count = count;
+        }
+    }
+    if (tls_slot_free >= 0) {
+        int64_t index = tls_slot_free;
+        TlsSlot *slot = &tls_slots[index];
+        tls_slot_free = slot->next_free;
+        slot->generation++;
+        slot->kind = kind;
+        slot->busy = 0;
+        slot->doomed = 0;
+        slot->object = object;
+        handle = (slot->generation << TLS_ENGINE_SLOT_BITS) | index;
+    }
+    pthread_mutex_unlock(&tls_slot_lock);
+    return handle;
+}
+
+/* Under the table lock. */
+static TlsSlot *tls_slot_find(int64_t handle, int kind) {
+    int64_t index = handle & (((int64_t)1 << TLS_ENGINE_SLOT_BITS) - 1);
+    if (handle <= 0 || index >= tls_slot_count) return NULL;
+    TlsSlot *slot = &tls_slots[index];
+    if (slot->kind != kind || slot->generation != handle >> TLS_ENGINE_SLOT_BITS || slot->doomed) return NULL;
+    return slot;
+}
+
+/* Under the table lock. */
+static void tls_slot_clear(TlsSlot *slot) {
+    slot->kind = TLS_KIND_NONE;
+    slot->object = NULL;
+    slot->next_free = tls_slot_free;
+    tls_slot_free = slot - tls_slots;
+}
+
+static void tls_config_unref(TlsEngineConfig *config) {
+    pthread_mutex_lock(&tls_slot_lock);
+    int left = --config->refs;
+    pthread_mutex_unlock(&tls_slot_lock);
+    if (left > 0) return;
+    SSL_CTX_free(config->ctx); /* wipes the private key */
+    free(config->server_name);
+    free(config->alpn);
+    free(config);
+}
+
+static void tls_plain_drop(TlsEngine *engine) {
+    if (engine->plain) OPENSSL_clear_free(engine->plain, engine->plain_cap);
+    engine->plain = NULL;
+    engine->plain_at = engine->plain_end = engine->plain_cap = 0;
+}
+
+static void tls_engine_destroy(TlsEngine *engine) {
+    tls_plain_drop(engine);
+    SSL_free(engine->ssl);
+    tls_config_unref(engine->config);
+    free(engine);
+}
+
+static TlsEngine *tls_engine_acquire(int64_t handle) {
+    TlsEngine *engine = NULL;
+    pthread_mutex_lock(&tls_slot_lock);
+    TlsSlot *slot = tls_slot_find(handle, TLS_KIND_ENGINE);
+    if (slot && !slot->busy) {
+        slot->busy = 1;
+        engine = (TlsEngine *)slot->object;
+    }
+    pthread_mutex_unlock(&tls_slot_lock);
+    return engine;
+}
+
+static void tls_engine_release(int64_t handle, TlsEngine *engine) {
+    pthread_mutex_lock(&tls_slot_lock);
+    TlsSlot *slot = &tls_slots[handle & (((int64_t)1 << TLS_ENGINE_SLOT_BITS) - 1)];
+    int doomed = slot->doomed;
+    slot->busy = 0;
+    if (doomed) tls_slot_clear(slot);
+    pthread_mutex_unlock(&tls_slot_lock);
+    if (doomed) tls_engine_destroy(engine);
+}
+
+/* An engine for a call that can fail; forgets why an earlier one did. */
+static TlsEngine *tls_engine_begin(int64_t handle) {
+    TlsEngine *engine = tls_engine_acquire(handle);
+    if (engine && engine->state != TLS_FAILED) engine->reason[0] = '\0';
+    ERR_clear_error();
+    return engine;
+}
+
+static void tls_engine_because(TlsEngine *engine, const char *reason) {
+    snprintf(engine->reason, sizeof(engine->reason), "%s", reason);
+}
+
+static void tls_engine_fail(TlsEngine *engine, const char *reason) {
+    engine->state = TLS_FAILED;
+    tls_engine_because(engine, reason);
+    tls_plain_drop(engine);
+}
+
+/* After an OpenSSL call failed. The texts are OpenSSL's own constants. */
+static void tls_engine_fail_ssl(TlsEngine *engine) {
+    unsigned long code = ERR_peek_last_error();
+    long verified = SSL_get_verify_result(engine->ssl);
+    const char *text = verified != X509_V_OK ? X509_verify_cert_error_string(verified)
+                                             : (code ? ERR_reason_error_string(code) : NULL);
+    ERR_clear_error();
+    tls_engine_fail(engine, text ? text : "TLS protocol error");
+}
+
+static void tls_engine_info(const SSL *ssl, int where, int value) {
+    TlsEngine *engine = (TlsEngine *)SSL_get_app_data(ssl);
+    if (!engine || !(where & SSL_CB_ALERT)) return;
+    /* Only a fatal alert explains a failure. */
+    if ((value >> 8) == SSL3_AL_FATAL) engine->alert = value & 0xff;
+}
+
+static void tls_engine_message(int writing, int version, int type, const void *bytes, size_t len, SSL *ssl, void *arg) {
+    TlsEngine *engine = (TlsEngine *)SSL_get_app_data(ssl);
+    (void)version; (void)bytes; (void)len; (void)arg;
+    if (engine && engine->opened && !writing && type == SSL3_RT_HANDSHAKE) engine->idle_messages++;
+}
+
+static int tls_engine_choose_alpn(SSL *ssl, const unsigned char **out, unsigned char *out_len,
+                                  const unsigned char *offered, unsigned int offered_len, void *arg) {
+    TlsEngineConfig *config = (TlsEngineConfig *)arg;
+    unsigned char *chosen = NULL;
+    (void)ssl;
+    if (SSL_select_next_proto(&chosen, out_len, config->alpn, (unsigned int)config->alpn_len,
+                              offered, offered_len) != OPENSSL_NPN_NEGOTIATED) {
+        return SSL_TLSEXT_ERR_ALERT_FATAL;
+    }
+    *out = chosen;
+    return SSL_TLSEXT_ERR_OK;
+}
+
+static int tls_host_name_ok(const char *name, size_t len) {
+    if (len == 0 || len > 253) return 0;
+    for (size_t i = 0; i < len; ++i) {
+        char c = name[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+              c == '.' || c == '-' || c == '_')) return 0;
+    }
+    return 1;
+}
+
+/* A name that is no host name at all is refused here, so sni() has no control
+ * bytes and is valid text. */
+static int tls_engine_check_sni(SSL *ssl, int *alert, void *arg) {
+    const char *name = SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name);
+    (void)arg;
+    if (!name) return SSL_TLSEXT_ERR_NOACK;
+    if (tls_host_name_ok(name, strlen(name))) return SSL_TLSEXT_ERR_OK;
+    *alert = SSL_AD_UNRECOGNIZED_NAME;
+    return SSL_TLSEXT_ERR_ALERT_FATAL;
+}
+
+/* An encrypted key file fails; OpenSSL would otherwise ask the terminal. */
+static int tls_no_passphrase(char *buffer, int size, int writing, void *arg) {
+    (void)buffer; (void)size; (void)writing; (void)arg;
+    return -1;
+}
+
+static uint8_t *tls_copy_bytes(int64_t value, int64_t len) {
+    uint8_t *copy = (uint8_t *)malloc(len > 0 ? (size_t)len : 1);
+    /* ponytail: one call per byte, right for both layouts of a [u8]; a packed
+     * copy belongs in runtime_native.c when this shows in a profile. */
+    for (int64_t i = 0; copy && i < len; ++i) {
+        copy[i] = (uint8_t)rt_bytes_u8_at((SplArray *)(uintptr_t)value, i);
+    }
+    return copy;
+}
+
+static int tls_alpn_ok(const uint8_t *wire, int64_t len) {
+    int64_t at = 0;
+    while (at < len) {
+        if (wire[at] == 0) return 0;
+        at += 1 + wire[at];
+    }
+    return at == len;
+}
+
+static EVP_PKEY *tls_read_private_key(const char *path) {
+    struct stat info;
+    EVP_PKEY *key = NULL;
+    uint8_t *bytes = NULL;
+    size_t size = 0, got = 0;
+    /* O_NONBLOCK: a FIFO must not hang the open. */
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return NULL;
+    if (fstat(fd, &info) == 0 && S_ISREG(info.st_mode) &&
+        (info.st_uid == geteuid() || info.st_uid == 0) && (info.st_mode & 077) == 0 &&
+        info.st_size > 0 && info.st_size <= TLS_ENGINE_MAX_KEY_FILE) {
+        size = (size_t)info.st_size;
+        bytes = (uint8_t *)OPENSSL_malloc(size);
+    }
+    while (bytes && got < size) {
+        ssize_t n = read(fd, bytes + got, size - got);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        got += (size_t)n;
+    }
+    close(fd);
+    if (bytes && got == size) {
+        BIO *memory = BIO_new_mem_buf(bytes, (int)size);
+        if (memory) key = PEM_read_bio_PrivateKey(memory, NULL, tls_no_passphrase, NULL);
+        BIO_free(memory);
+    }
+    if (bytes) OPENSSL_clear_free(bytes, size);
+    return key;
+}
+
+/* Takes over `ctx`, `server_name` and `alpn`, also when it fails. */
+static int64_t tls_config_insert(SSL_CTX *ctx, int is_server, char *server_name,
+                                 uint8_t *alpn, int64_t alpn_len, int64_t code) {
+    TlsEngineConfig *config = code == 0 ? (TlsEngineConfig *)calloc(1, sizeof(*config)) : NULL;
+    ERR_clear_error();
+    if (!config) {
+        SSL_CTX_free(ctx);
+        free(server_name);
+        free(alpn);
+        return code ? code : TLS_NO_MEMORY;
+    }
+    config->refs = 1;
+    config->ctx = ctx;
+    config->is_server = is_server;
+    config->server_name = server_name;
+    config->alpn = alpn;
+    config->alpn_len = (size_t)alpn_len;
+    if (is_server) SSL_CTX_set_alpn_select_cb(ctx, tls_engine_choose_alpn, config);
+    int64_t handle = tls_slot_insert(TLS_KIND_CONFIG, config);
+    if (handle > 0) return handle;
+    tls_config_unref(config);
+    return TLS_NO_MEMORY;
+}
+
+static SSL_CTX *tls_engine_ctx(const SSL_METHOD *method) {
+    SSL_CTX *ctx = SSL_CTX_new(method);
+    if (!ctx) return NULL;
+    SSL_CTX_set_security_level(ctx, 2);
+    SSL_CTX_set_options(ctx, SSL_OP_NO_RENEGOTIATION | SSL_OP_NO_COMPRESSION | SSL_OP_NO_TICKET);
+    SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_OFF);
+    SSL_CTX_set_mode(ctx, SSL_MODE_RELEASE_BUFFERS);
+    SSL_CTX_set_info_callback(ctx, tls_engine_info);
+    SSL_CTX_set_msg_callback(ctx, tls_engine_message);
+    SSL_CTX_set_default_passwd_cb(ctx, tls_no_passphrase);
+    if (SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION) != 1 ||
+        SSL_CTX_set_max_proto_version(ctx, TLS1_3_VERSION) != 1 ||
+        SSL_CTX_set_num_tickets(ctx, 0) != 1 ||
+        SSL_CTX_set_cipher_list(ctx, "ECDHE+AESGCM:ECDHE+CHACHA20") != 1) {
+        SSL_CTX_free(ctx);
+        return NULL;
+    }
+    return ctx;
+}
+
+/* The ALPN list as a C copy; -6 when it is not one. */
+static int64_t tls_copy_alpn(int64_t alpn, uint8_t **copy, int64_t *len) {
+    *len = rt_array_len((SplArray *)(uintptr_t)alpn);
+    if (*len < 0 || *len > 65535) return TLS_BAD_ALPN;
+    *copy = tls_copy_bytes(alpn, *len);
+    if (!*copy) return TLS_NO_MEMORY;
+    return tls_alpn_ok(*copy, *len) ? 0 : TLS_BAD_ALPN;
+}
+
+int64_t rt_tls_engine_config_server(int64_t cert_path, int64_t key_path, int64_t alpn) {
+    char *cert_file = simple_tls_copy_text(cert_path, PATH_MAX);
+    char *key_file = simple_tls_copy_text(key_path, PATH_MAX);
+    uint8_t *protocols = NULL;
+    int64_t protocols_len = 0;
+    EVP_PKEY *key = NULL;
+    int64_t code = tls_copy_alpn(alpn, &protocols, &protocols_len);
+    SSL_CTX *ctx = tls_engine_ctx(TLS_server_method());
+    if (code == 0 && protocols_len == 0) code = TLS_BAD_ALPN;
+    if (code == 0 && !ctx) code = TLS_NO_MEMORY;
+    if (code == 0 && (!cert_file || SSL_CTX_use_certificate_chain_file(ctx, cert_file) != 1)) code = TLS_BAD_CERT;
+    if (code == 0 && (!key_file || !(key = tls_read_private_key(key_file)))) code = TLS_BAD_KEY;
+    if (code == 0 && (SSL_CTX_use_PrivateKey(ctx, key) != 1 || SSL_CTX_check_private_key(ctx) != 1)) {
+        code = TLS_KEY_MISMATCH;
+    }
+    EVP_PKEY_free(key);
+    free(cert_file);
+    free(key_file);
+    if (code == 0) SSL_CTX_set_tlsext_servername_callback(ctx, tls_engine_check_sni);
+    return tls_config_insert(ctx, 1, NULL, protocols, protocols_len, code);
+}
+
+int64_t rt_tls_engine_config_client(int64_t trust_path, int64_t server_name, int64_t alpn) {
+    char *trust_file = simple_tls_copy_text(trust_path, PATH_MAX);
+    char *name = simple_tls_copy_text(server_name, 253);
+    uint8_t *protocols = NULL;
+    int64_t protocols_len = 0;
+    struct in6_addr ipv6;
+    int64_t code = tls_copy_alpn(alpn, &protocols, &protocols_len);
+    SSL_CTX *ctx = tls_engine_ctx(TLS_client_method());
+    if (code == 0 && !ctx) code = TLS_NO_MEMORY;
+    if (code == 0 && (!trust_file || SSL_CTX_load_verify_locations(ctx, trust_file, NULL) != 1)) code = TLS_BAD_TRUST;
+    if (code == 0 && (!name || (!tls_host_name_ok(name, strlen(name)) && inet_pton(AF_INET6, name, &ipv6) != 1))) {
+        code = TLS_BAD_NAME;
+    }
+    /* This one returns 0 for success. */
+    if (code == 0 && protocols_len > 0 &&
+        SSL_CTX_set_alpn_protos(ctx, protocols, (unsigned int)protocols_len) != 0) code = TLS_NO_MEMORY;
+    if (code == 0) SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
+    free(trust_file);
+    return tls_config_insert(ctx, 0, name, protocols, protocols_len, code);
+}
+
+int8_t rt_tls_engine_config_free(int64_t handle) {
+    TlsEngineConfig *config = NULL;
+    pthread_mutex_lock(&tls_slot_lock);
+    TlsSlot *slot = tls_slot_find(handle, TLS_KIND_CONFIG);
+    if (slot) {
+        config = (TlsEngineConfig *)slot->object;
+        tls_slot_clear(slot);
+    }
+    pthread_mutex_unlock(&tls_slot_lock);
+    if (config) tls_config_unref(config);
+    return config != NULL;
+}
+
+static void tls_engine_handshake(TlsEngine *engine) {
+    int done = SSL_do_handshake(engine->ssl);
+    if (done == 1) {
+        engine->state = TLS_OPEN;
+        engine->opened = 1;
+    } else if (SSL_get_error(engine->ssl, done) != SSL_ERROR_WANT_READ) {
+        tls_engine_fail_ssl(engine);
+    }
+}
+
+/* The peer has closed: Closing while its bytes wait, then Closed. */
+static void tls_engine_finish_peer(TlsEngine *engine) {
+    if (engine->state == TLS_CLOSING && engine->peer_closed && engine->plain_at == engine->plain_end) {
+        engine->state = TLS_CLOSED;
+    }
+}
+
+static int tls_plain_append(TlsEngine *engine, const uint8_t *bytes, size_t len) {
+    size_t held = engine->plain_end - engine->plain_at;
+    if (held + len > TLS_ENGINE_MAX_PLAIN) {
+        tls_engine_fail(engine, "too much input that nobody reads");
+        return 0;
+    }
+    if (engine->plain_end + len > engine->plain_cap) {
+        size_t cap = 16 * 1024;
+        while (cap < held + len) cap *= 2;
+        uint8_t *grown = (uint8_t *)OPENSSL_malloc(cap);
+        if (!grown) {
+            tls_engine_fail(engine, "no memory");
+            return 0;
+        }
+        if (held) memcpy(grown, engine->plain + engine->plain_at, held);
+        tls_plain_drop(engine);
+        engine->plain = grown;
+        engine->plain_cap = cap;
+        engine->plain_end = held;
+    }
+    memcpy(engine->plain + engine->plain_end, bytes, len);
+    engine->plain_end += len;
+    return 1;
+}
+
+/* Works off everything that OpenSSL can work off now. */
+static void tls_engine_advance(TlsEngine *engine) {
+    uint8_t record[TLS_ENGINE_RECORD_BYTES];
+    size_t used = 0;
+    if (engine->state == TLS_HANDSHAKING) tls_engine_handshake(engine);
+    while ((engine->state == TLS_OPEN || engine->state == TLS_CLOSING) && !engine->peer_closed) {
+        size_t got = 0;
+        int read = SSL_read_ex(engine->ssl, record, sizeof(record), &got);
+        if (engine->idle_messages > TLS_ENGINE_MAX_IDLE_MESSAGES) {
+            tls_engine_fail(engine, "too many handshake messages without data");
+            break;
+        }
+        if (read == 1) {
+            engine->idle_messages = 0;
+            if (got > used) used = got;
+            /* After our close the peer's bytes no longer count. */
+            if (engine->state == TLS_OPEN) tls_plain_append(engine, record, got);
+            continue;
+        }
+        int error = SSL_get_error(engine->ssl, 0);
+        if (error == SSL_ERROR_WANT_READ) break;
+        if (error != SSL_ERROR_ZERO_RETURN) {
+            tls_engine_fail_ssl(engine);
+            break;
+        }
+        engine->peer_closed = 1;
+        if (engine->state == TLS_OPEN) {
+            /* TLS 1.2 demands the answer at once. */
+            (void)SSL_shutdown(engine->ssl);
+            engine->state = TLS_CLOSING;
+        }
+    }
+    OPENSSL_cleanse(record, used);
+    tls_engine_finish_peer(engine);
+    if (engine->state != TLS_FAILED && BIO_ctrl_pending(engine->out) > TLS_ENGINE_MAX_OUT) {
+        (void)BIO_reset(engine->out);
+        tls_engine_fail(engine, "too much output that nobody takes");
+    }
+}
+
+int64_t rt_tls_engine_new(int64_t config_handle) {
+    TlsEngineConfig *config = NULL;
+    pthread_mutex_lock(&tls_slot_lock);
+    TlsSlot *slot = tls_slot_find(config_handle, TLS_KIND_CONFIG);
+    if (slot) {
+        config = (TlsEngineConfig *)slot->object;
+        config->refs++;
+    }
+    pthread_mutex_unlock(&tls_slot_lock);
+    if (!config) return -1;
+    ERR_clear_error();
+    TlsEngine *engine = (TlsEngine *)calloc(1, sizeof(*engine));
+    SSL *ssl = SSL_new(config->ctx);
+    BIO *in = BIO_new(BIO_s_mem());
+    BIO *out = BIO_new(BIO_s_mem());
+    if (!engine || !ssl || !in || !out ||
+        (!config->is_server && !simple_tls_identity(ssl, config->server_name))) {
+        free(engine);
+        SSL_free(ssl);
+        BIO_free(in);
+        BIO_free(out);
+        tls_config_unref(config);
+        ERR_clear_error();
+        return -1;
+    }
+    SSL_set_bio(ssl, in, out);
+    SSL_set_app_data(ssl, engine);
+    engine->config = config;
+    engine->ssl = ssl;
+    engine->in = in;
+    engine->out = out;
+    engine->alert = -1;
+    if (config->is_server) {
+        SSL_set_accept_state(ssl);
+    } else {
+        SSL_set_connect_state(ssl);
+        tls_engine_handshake(engine); /* writes the ClientHello */
+    }
+    int64_t handle = engine->state == TLS_FAILED ? -1 : tls_slot_insert(TLS_KIND_ENGINE, engine);
+    if (handle <= 0) {
+        tls_engine_destroy(engine);
+        return -1;
+    }
+    return handle;
+}
+
+int8_t rt_tls_engine_free(int64_t handle) {
+    TlsEngine *engine = NULL;
+    pthread_mutex_lock(&tls_slot_lock);
+    TlsSlot *slot = tls_slot_find(handle, TLS_KIND_ENGINE);
+    if (slot && slot->busy) {
+        slot->doomed = 1; /* the call that uses it now frees it */
+    } else if (slot) {
+        engine = (TlsEngine *)slot->object;
+        tls_slot_clear(slot);
+    }
+    pthread_mutex_unlock(&tls_slot_lock);
+    if (engine) tls_engine_destroy(engine);
+    return slot != NULL;
+}
+
+int64_t rt_tls_engine_feed(int64_t handle, int64_t cipher) {
+    int64_t len = rt_array_len((SplArray *)(uintptr_t)cipher);
+    TlsEngine *engine = tls_engine_begin(handle);
+    int64_t result = -1;
+    if (!engine) return -1;
+    if (engine->state == TLS_FAILED) {
+        /* the reason stands */
+    } else if (len < 0 || len > TLS_ENGINE_MAX_FEED) {
+        tls_engine_fail(engine, "more than 64 KiB in one feed");
+    } else if (engine->input_ended) {
+        tls_engine_because(engine, "input after the end of input");
+    } else {
+        uint8_t *bytes = tls_copy_bytes(cipher, len);
+        int64_t at = 0;
+        if (!bytes) tls_engine_fail(engine, "no memory");
+        /* In pieces: the part of the input that belongs to the handshake is
+         * counted, and OpenSSL never holds more than a record. */
+        while (at < len && engine->state != TLS_FAILED && engine->state != TLS_CLOSED && !engine->peer_closed) {
+            int piece = (int)(len - at > 4096 ? 4096 : len - at);
+            if (BIO_write(engine->in, bytes + at, piece) != piece) {
+                tls_engine_fail(engine, "no memory");
+                break;
+            }
+            at += piece;
+            tls_engine_advance(engine);
+            if (engine->state == TLS_HANDSHAKING) {
+                engine->handshake_bytes += (size_t)piece;
+                if (engine->handshake_bytes > TLS_ENGINE_MAX_HANDSHAKE) {
+                    tls_engine_fail(engine, "handshake longer than 64 KiB");
+                }
+            }
+        }
+        free(bytes);
+        if (engine->state != TLS_FAILED) result = len;
+    }
+    tls_engine_release(handle, engine);
+    return result;
+}
+
+int64_t rt_tls_engine_take(int64_t handle) {
+    TlsEngine *engine = tls_engine_acquire(handle);
+    BUF_MEM *pending = NULL;
+    if (!engine) return rt_value_nil();
+    BIO_get_mem_ptr(engine->out, &pending);
+    /* A memory BIO reads by moving data and length, so these are the rest. */
+    int64_t result = pending && pending->length > 0
+        ? rt_bytes_from_raw((int64_t)(uintptr_t)pending->data, (int64_t)pending->length)
+        : rt_bytes_from_raw(0, 0);
+    /* An idle connection must not keep the room of its largest answer. */
+    BIO *fresh = pending && pending->max > 32 * 1024 ? BIO_new(BIO_s_mem()) : NULL;
+    if (fresh) {
+        SSL_set0_wbio(engine->ssl, fresh);
+        engine->out = fresh;
+    } else {
+        (void)BIO_reset(engine->out);
+    }
+    tls_engine_release(handle, engine);
+    return result;
+}
+
+int64_t rt_tls_engine_read(int64_t handle, int64_t max_bytes) {
+    TlsEngine *engine = tls_engine_begin(handle);
+    int64_t result = rt_value_nil();
+    if (!engine) return result;
+    if (engine->state == TLS_FAILED) {
+        /* the reason stands */
+    } else if (max_bytes <= 0) {
+        tls_engine_because(engine, "reading needs room for at least one byte");
+    } else if (engine->closed_by_us) {
+        tls_engine_because(engine, "closed by this side");
+    } else {
+        size_t held = engine->plain_end - engine->plain_at;
+        size_t count = (uint64_t)max_bytes < held ? (size_t)max_bytes : held;
+        result = count ? rt_bytes_from_raw((int64_t)(uintptr_t)(engine->plain + engine->plain_at), (int64_t)count)
+                       : rt_bytes_from_raw(0, 0);
+        engine->plain_at += count;
+        if (engine->plain_at == engine->plain_end) tls_plain_drop(engine);
+        tls_engine_finish_peer(engine);
+    }
+    tls_engine_release(handle, engine);
+    return result;
+}
+
+int64_t rt_tls_engine_write(int64_t handle, int64_t plain) {
+    int64_t len = rt_array_len((SplArray *)(uintptr_t)plain);
+    TlsEngine *engine = tls_engine_begin(handle);
+    int64_t taken = -1;
+    if (!engine) return -1;
+    if (engine->state == TLS_FAILED) {
+        /* the reason stands */
+    } else if (len < 0) {
+        tls_engine_because(engine, "nothing to write");
+    } else if (engine->state == TLS_HANDSHAKING) {
+        taken = 0;
+    } else if (engine->state != TLS_OPEN) {
+        tls_engine_because(engine, engine->closed_by_us ? "closed by this side" : "closed by the peer");
+    } else {
+        int64_t want = len > TLS_ENGINE_MAX_OUT ? TLS_ENGINE_MAX_OUT : len;
+        uint8_t *bytes = tls_copy_bytes(plain, want);
+        taken = 0;
+        if (!bytes) tls_engine_fail(engine, "no memory");
+        while (bytes && taken < want) {
+            int64_t room = TLS_ENGINE_MAX_OUT - TLS_ENGINE_RECORD_ROOM - (int64_t)BIO_ctrl_pending(engine->out);
+            int64_t piece = want - taken;
+            if (piece > TLS_ENGINE_RECORD_BYTES) piece = TLS_ENGINE_RECORD_BYTES;
+            if (piece > room) piece = room;
+            if (piece <= 0) break;
+            if (SSL_write(engine->ssl, bytes + taken, (int)piece) != (int)piece) {
+                tls_engine_fail_ssl(engine);
+                break;
+            }
+            taken += piece;
+        }
+        if (bytes) {
+            OPENSSL_cleanse(bytes, (size_t)want);
+            free(bytes);
+        }
+        if (engine->state == TLS_FAILED) taken = -1;
+    }
+    tls_engine_release(handle, engine);
+    return taken;
+}
+
+int8_t rt_tls_engine_finish(int64_t handle, int64_t what) {
+    TlsEngine *engine = tls_engine_begin(handle);
+    if (!engine) return 0;
+    if (engine->state == TLS_FAILED) {
+        /* the reason stands */
+    } else if (what == 0) {
+        if (engine->state == TLS_HANDSHAKING) {
+            engine->closed_by_us = 1;
+            engine->state = TLS_CLOSED;
+        } else if (engine->state == TLS_OPEN) {
+            engine->closed_by_us = 1;
+            tls_plain_drop(engine);
+            if (SSL_shutdown(engine->ssl) < 0) {
+                tls_engine_fail_ssl(engine);
+            } else {
+                engine->state = TLS_CLOSING;
+            }
+        } else if (engine->state == TLS_CLOSING && engine->peer_closed) {
+            /* The owner does not want what the peer sent before its close. */
+            engine->closed_by_us = 1;
+            tls_plain_drop(engine);
+            engine->state = TLS_CLOSED;
+        }
+    } else if (what == 1) {
+        engine->input_ended = 1;
+        if (engine->state == TLS_CLOSING && !engine->peer_closed) engine->state = TLS_CLOSED;
+        if (engine->state != TLS_CLOSED && !engine->peer_closed) {
+            tls_engine_fail(engine, "the stream ended without close_notify");
+        }
+    } else {
+        tls_engine_because(engine, "unknown request");
+        tls_engine_release(handle, engine);
+        return 0;
+    }
+    int8_t result = engine->state != TLS_FAILED;
+    tls_engine_release(handle, engine);
+    return result;
+}
+
+int64_t rt_tls_engine_number(int64_t handle, int64_t what) {
+    TlsEngine *engine = tls_engine_acquire(handle);
+    int64_t result = -1;
+    if (!engine) return -1;
+    int unread = engine->plain_end > engine->plain_at;
+    switch (what) {
+    case 0: result = engine->state; break;
+    case 1: result = engine->state == TLS_FAILED ? engine->alert : -1; break;
+    case 2:
+        if (BIO_ctrl_pending(engine->out) > 0) result = 1;
+        else if (unread || engine->state == TLS_CLOSED || engine->state == TLS_FAILED) result = 0;
+        else result = 2;
+        break;
+    case 3: result = engine->opened ? SSL_version(engine->ssl) : -1; break;
+    /* Stays true once it is: it is read after the call that saw the end. */
+    case 4: result = engine->state == TLS_CLOSED && !engine->closed_by_us; break;
+    default: break;
+    }
+    tls_engine_release(handle, engine);
+    return result;
+}
+
+int64_t rt_tls_engine_name(int64_t handle, int64_t what) {
+    TlsEngine *engine = tls_engine_acquire(handle);
+    const char *text = "";
+    size_t len = 0;
+    if (!engine) return rt_value_nil();
+    if (what == 0 && engine->opened) {
+        const unsigned char *alpn = NULL;
+        unsigned int alpn_len = 0;
+        SSL_get0_alpn_selected(engine->ssl, &alpn, &alpn_len);
+        if (alpn) {
+            text = (const char *)alpn;
+            len = alpn_len;
+        }
+    } else if (what != 0) {
+        if (what == 1) text = SSL_get_servername(engine->ssl, TLSEXT_NAMETYPE_host_name);
+        if (what == 2 && engine->opened) text = SSL_get_cipher_name(engine->ssl);
+        if (what == 3) text = engine->reason;
+        if (!text || (what == 1 && !tls_host_name_ok(text, strlen(text)))) text = "";
+        len = strlen(text);
+    }
+    int64_t result = what < 0 || what > 3 ? rt_value_nil() : rt_string_new((const uint8_t *)text, (uint64_t)len);
+    tls_engine_release(handle, engine);
+    return result;
+}
+
+
 #else
 
 int64_t rt_tls_client_connect(int64_t host, int64_t port) {
@@ -822,6 +1581,24 @@ int8_t rt_tls_client_close(int64_t handle) {
     (void)handle; return 0;
 }
 int64_t rt_net_https_openssl_local_probe(void) { return -1; }
+
+/* TLS engine: not available. Every call is a failure, never an empty success. */
+int64_t rt_tls_engine_config_server(int64_t cert_path, int64_t key_path, int64_t alpn) {
+    (void)cert_path; (void)key_path; (void)alpn; return -1;
+}
+int64_t rt_tls_engine_config_client(int64_t trust_path, int64_t server_name, int64_t alpn) {
+    (void)trust_path; (void)server_name; (void)alpn; return -1;
+}
+int8_t rt_tls_engine_config_free(int64_t handle) { (void)handle; return 0; }
+int64_t rt_tls_engine_new(int64_t config_handle) { (void)config_handle; return -1; }
+int8_t rt_tls_engine_free(int64_t handle) { (void)handle; return 0; }
+int64_t rt_tls_engine_feed(int64_t handle, int64_t cipher) { (void)handle; (void)cipher; return -1; }
+int64_t rt_tls_engine_take(int64_t handle) { (void)handle; return rt_value_nil(); }
+int64_t rt_tls_engine_read(int64_t handle, int64_t max_bytes) { (void)handle; (void)max_bytes; return rt_value_nil(); }
+int64_t rt_tls_engine_write(int64_t handle, int64_t plain) { (void)handle; (void)plain; return -1; }
+int8_t rt_tls_engine_finish(int64_t handle, int64_t what) { (void)handle; (void)what; return 0; }
+int64_t rt_tls_engine_number(int64_t handle, int64_t what) { (void)handle; (void)what; return -1; }
+int64_t rt_tls_engine_name(int64_t handle, int64_t what) { (void)handle; (void)what; return rt_value_nil(); }
 
 #endif
 

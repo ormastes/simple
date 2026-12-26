@@ -127,6 +127,7 @@ pub mod collections;
 pub mod lexer_sffi;
 pub mod tls13;
 pub mod net_tls_client;
+pub mod net_tls_engine;
 mod win_https_stream;
 pub mod i18n;
 pub mod native_sffi;
@@ -3640,6 +3641,18 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("rt_win_https_stream_open_v1", win_https_stream::open);
     insert_simple!("rt_win_https_stream_read_v1", win_https_stream::read);
     insert_simple!("rt_win_https_stream_close_v1", win_https_stream::close);
+    insert_simple!("rt_tls_engine_config_client", net_tls_engine::refuse_number);
+    insert_simple!("rt_tls_engine_config_server", net_tls_engine::refuse_number);
+    insert_simple!("rt_tls_engine_feed", net_tls_engine::refuse_number);
+    insert_simple!("rt_tls_engine_new", net_tls_engine::refuse_number);
+    insert_simple!("rt_tls_engine_number", net_tls_engine::refuse_number);
+    insert_simple!("rt_tls_engine_write", net_tls_engine::refuse_number);
+    insert_simple!("rt_tls_engine_config_free", net_tls_engine::refuse_flag);
+    insert_simple!("rt_tls_engine_finish", net_tls_engine::refuse_flag);
+    insert_simple!("rt_tls_engine_free", net_tls_engine::refuse_flag);
+    insert_simple!("rt_tls_engine_name", net_tls_engine::refuse_value);
+    insert_simple!("rt_tls_engine_read", net_tls_engine::refuse_value);
+    insert_simple!("rt_tls_engine_take", net_tls_engine::refuse_value);
     insert_simple!("rt_tls_client_connect", net_tls_client::rt_tls_client_connect);
     insert_simple!(
         "rt_tls_client_connect_with_sni",
