@@ -3,7 +3,7 @@
 This document captures the complete remaining work on `ormastes/simple` `release/1.0.0` (external CI, queued PRs, bug/TODO backlog, SimpleOS ports, and pending owner decisions) so work can resume cleanly on a **different host** (Windows, Linux, or macOS).
 
 Anchor commits at handover sync time:
-- `ormastes/simple` `origin/release/1.0.0`: `da97dc22a48d0b8baea5d331318afdc304533579` (PR #21282 merged)
+- `ormastes/simple` `origin/release/1.0.0`: `44dd5d172e3bda8f44709e0eaf9918fee841968a` (PR #21287 merged)
 - `ormastes/simple-os` `origin/main` (read-only port source): `55d93876d1cfaa64823483b24fb0fd0b02fb5a20` (PR #343 merged)
 
 ---
@@ -113,9 +113,11 @@ gh pr list -R ormastes/simple --base release/1.0.0 --state open --json number,ti
 | **Wave 3 — Lane C (FE/HIR)** | **MERGED** PR `#21279` (`4e5f1aaf01f`) | Pure-Simple halves of `duplicate_top_level_function_lane_divergence_2026-12-22` (same-sig duplicate = error by default, overloads = warning by default, bodyless `DECL_FN` overwrite guard; `duplicate_function_definition_spec.spl` 20/20, `hir_wave1` repro 5/5) and `native_unit_write_in_place_reaches_other_copies_2026-12-25` (Decision 2026-12-25 Option A in `hir_lowering`; `unit_write_in_place_refused_spec.spl` 10/10); bumped `compiler_front` & `compiler_hir`. |
 | **Wave 3 — Lane A (Seed)** | **MERGED** PR `#21280` (`6cd799ce8d3`) | Rust-seed JIT/MIR weaving denial fix clearing `blk_jit_weaving_denial` (`seed_advice_of_other_module_skipped_and_denial_ignored_2026-12-24` -> `verification_pending` alongside `#21277`), Open 3 AOT float cast hardening (`lowering_expr_ops.rs`, `seed_cast_any_f64_and_enum_int.rs`), and verbatim `seed_jit_empty_u8_pop.spl` fixture test (`seed_jit_empty_u8_array_pop_returns_nil_word_2026-12-23` -> `verification_pending`). Verified `seed_aop_cross_module_and_denial` 4/4, `weaving::tests` 20/20, `u8_optional_nil_jit` 8/8, `seed_cast_any_f64_and_enum_int` 4/4. |
 | **Wave 3 — Step D (Seed)** | **MERGED** PR `#21282` (`da97dc22a48`) | Rust-seed parity halves of `duplicate_top_level_function_lane_divergence_2026-12-22` (`find_duplicate_top_level_function`, bodyless overwrite guards) and `native_unit_write_in_place_reaches_other_copies_2026-12-25` (`find_unit_me_method`, `find_unit_field_write_target` + `Value::Unit` checks in interpreter, `unit_kind_of_expr` + erased `.value` fallback in HIR/JIT); both moved `open` -> `verification_pending`. Verified `impl_duplicate_check::tests` 6/6, `interpreter_private_fn_cross_module_collision` 6/6, `seed_dupfn_and_unit_write` 6/6. |
+| **Wave 4A (Seed)** | **MERGED** PR `#21288` (`d1ace7b5a8a`) | `seed_coalesce_local_optional_type_context_2026-12-23` (`open` -> `verification_pending`): hardened `check_optional_binding_argument` (`calls.rs`) with `same_declared_type`, exposed `static_call_return_type_name_parts` (`stmt_lowering.rs`), hardened `lower_coalesce` (`control.rs`) for unwrapped `TypeId::ANY` cross-module static defaults, and added 3 cross-module tests in `tests/optional_call_argument.rs` (20/20 PASS; `coalesce_same_declaration_tests` 3/3 PASS). `driver_aot_native_output.spl:371` annotation kept until rebuilt seed deployment + Stage 2 green. |
+| **Wave 4B (HIR)** | **MERGED** PR `#21287` (`44dd5d172e3`) | `native_undeclared_word_beside_nil_reads_three_as_nil_2026-12-26` (`open` -> `verification_pending`): added `tail_optional_branch_return_type_v1` in `src/compiler/20.hir/hir_lowering/_Items/module_callable_types.spl` gated strictly on `has_nil and has_payload` so untyped `if/elif/match` tails beside `nil` infer `Optional(payload)` without breaking `Unit`-returning void branches. Bumped `compiler_hir` (`3.104.0`). Verified `untyped_tail_return_infer_spec` 20/20, `undeclared_tuple_return_type_spec` 6/6, `statement_branches_not_joined_spec` 19/19, `optional_arm_join_native_spec` 8/8, `loop_variable_beside_nil.spl` run `77 0 3`. |
 
-Also merged from concurrent sessions: `#21190`, `#21192`, `#21194`–`#21201`, `#21203` (this doc), `#21204`, `#21205`, `#21208`, `#21210`, `#21211`, `#21221`, `#21223`, `#21228`, `#21242`–`#21251`, `#21253`–`#21257`, `#21259`–`#21262`, `#21264`–`#21268`, `#21271`–`#21277`, `#21281` (including `w1-seed-llvm-p0` moving the last P0 bug `seed_llvm_imported_return_type_lost_2026-12-25` to `verification_pending`, `#21249` resolving `ftp_client_step_blocks_in_connect_and_lookup_2026-12-24`, `#21260` closing 7 Wave 2 bugs, `#21274` `w3-mir-expr-switch`, `#21275` consolidating 92 Wave 4 Group B TODOs, `#21276` `w5-fe-types` generic alpha-equivalence, `#21277` `w4-seed-interp-scope` fixing interpreter cross-module AOP and closing `seed_closure_runs_names_of_the_module_that_calls_it_2026-12-24` + `seed_same_named_module_lists_share_a_push_2026-12-24`, and `#21255`/`#21257` cleaning duplicate `carbon_lib_packs` `.csm`).
-**0 open PRs** on `release/1.0.0` at sync time; **1 queued CI run** (`51886239397`, 0 zombies).
+Also merged from concurrent sessions: `#21190`, `#21192`, `#21194`–`#21201`, `#21203` (this doc), `#21204`, `#21205`, `#21208`, `#21210`, `#21211`, `#21221`, `#21223`, `#21228`, `#21242`–`#21251`, `#21253`–`#21257`, `#21259`–`#21262`, `#21264`–`#21268`, `#21271`–`#21277`, `#21281`, `#21283` (stale `svg_render` baseline prune), `#21284` (Wave 3 handover sync), `#21285` (packed byte copy runtime doc), `#21286` (star import ambiguity) (including `w1-seed-llvm-p0` moving the last P0 bug `seed_llvm_imported_return_type_lost_2026-12-25` to `verification_pending`, `#21249` resolving `ftp_client_step_blocks_in_connect_and_lookup_2026-12-24`, `#21260` closing 7 Wave 2 bugs, `#21274` `w3-mir-expr-switch`, `#21275` consolidating 92 Wave 4 Group B TODOs, `#21276` `w5-fe-types` generic alpha-equivalence, `#21277` `w4-seed-interp-scope` fixing interpreter cross-module AOP and closing `seed_closure_runs_names_of_the_module_that_calls_it_2026-12-24` + `seed_same_named_module_lists_share_a_push_2026-12-24`, and `#21255`/`#21257` cleaning duplicate `carbon_lib_packs` `.csm`).
+**1 unrelated open PR** (`#21289`, `work/rel100-p0-s2-receipts-20261226`) on `release/1.0.0` at sync time; **2 queued CI runs** (`51886239397`, `51900718570`, 0 zombies).
 
 ---
 
@@ -155,7 +157,7 @@ User pre-approved: **ship `sdk-1.0.0-rc.2` without `smf-run`, no extra approval 
 5. Update `TODO 1596` and `sdk_downloads_point_at_deleted_release_no_published_release_2026-12-21` with the verified release receipts and reseal.
 
 ### 4.2 Windows Phase Ladder & Stage 4 Rebuilds
-- Active run: `phase-ladder.yml` run **`51900718570`** (`windows-x86_64`, `fresh=false`, `publish=false`, `in_progress` since `2026-12-26T05:06:28Z`).
+- Active run: `phase-ladder.yml` run **`51900718570`** (`windows-x86_64`, `fresh=false`, `publish=false`, `queued` since `2026-12-26T11:20:50Z`).
   ```sh
   gh run view 51900718570 -R ormastes/simple --json status,conclusion,updatedAt,jobs
   ```
@@ -212,7 +214,7 @@ Live counts at `9e0535ab9d1` (before this docs PR):
 - `verification_pending`: **616**
 - `fixed`: **63**, `blocked`: **25**, `in_progress`: **17**, other states: **6**
 
-**Appendix A Essential Bugs** (`essential_compiler_sdk_bug_todo_closure_carbon_plan_2026-12-26.md`, 86 IDs at `da97dc22a48`): `17` `closed`, `3` `fixed`, `32` `verification_pending`, `6` `in_progress`, `1` `fixing`, **`23` `open`** (down from 83 open).
+**Appendix A Essential Bugs** (`essential_compiler_sdk_bug_todo_closure_carbon_plan_2026-12-26.md`, 83 IDs at `44dd5d172e3`): `17` `closed`, `3` `fixed`, `34` `verification_pending`, `7` `in_progress`, `1` `fixing`, **`21` `open`** (down from 83 open; all 21 remaining open P1s are gated on policy/cross-runtime/ADR-005/Stage-2/corpus blockers).
 
 #### Remaining Open P0 Bugs (0)
 No open P0 bugs remain. `seed_llvm_imported_return_type_lost_2026-12-25` moved to `verification_pending` (`w1-seed-llvm-p0`), and `ownership_flow_transfer_refinement_verification_2026-11-07` moved to `blocked` on Lean 4.30 (PR `#21209`).
@@ -281,8 +283,8 @@ PY
 ## 7. Recommended First-Hour Checklist on the New Host
 
 1. Clone repos, configure `gh` auth, unset `GITHUB_TOKEN`/`GH_TOKEN`, set `MUST_CHECK_PUSH_BUDGET_S=3600`, deploy native `simple` via `sh scripts/release/deploy-gh-rc-local.shs`.
-2. Check Section 3 / open PRs (`0` open PRs at sync time).
+2. Check Section 3 / open PRs (`1` unrelated open PR `#21289` at sync time).
 3. Check `platform-wide-tools-rc.yml` run `51886239397` -> execute Section 4.1 to ship `sdk-1.0.0-rc.2`.
 4. Check `phase-ladder.yml` run `51900718570` -> follow up on Phase 3-4 / owner decisions.
 5. Check `ormastes/simple-os` `main` past `55d93876` for `#344+`.
-6. **0 open P0 bugs remain**; continue the remaining `23` open Appendix A P1s from `essential_compiler_sdk_bug_todo_closure_carbon_plan_2026-12-26.md` and close the `verification_pending` shards once Stage 4 / seed rebuilds complete.
+6. **0 open P0 bugs remain**; the remaining `21` open Appendix A P1s from `essential_compiler_sdk_bug_todo_closure_carbon_plan_2026-12-26.md` are gated on policy/cross-runtime/ADR-005/Stage-2/corpus blockers, and close the `verification_pending` shards once Stage 4 / seed rebuilds complete.
