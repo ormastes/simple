@@ -448,6 +448,11 @@ fn test_any_cast_float_checked_accepts_numeric_and_bool() {
     assert_eq!(super::rt_any_cast_float_checked(RuntimeValue::from_bool(false), 64).as_float(), 0.0);
     let wide = crate::rt_value_u64(u64::MAX as i64);
     assert_eq!(super::rt_any_cast_float_checked(wide, 64).as_float(), u64::MAX as f64);
+    // Negative bits = implicit scalar slot conversion (allows int/float/wide u64; rejects bool/str/nil)
+    assert_eq!(super::rt_any_cast_float_checked(RuntimeValue::from_float(2.5), -64).as_float(), 2.5);
+    assert_eq!(super::rt_any_cast_float_checked(RuntimeValue::from_int(7), -64).as_float(), 7.0);
+    assert_eq!(super::rt_any_cast_float_checked(RuntimeValue::from_int(-3), -32).as_float(), -3.0);
+    assert_eq!(super::rt_any_cast_float_checked(wide, -64).as_float(), u64::MAX as f64);
 }
 
 #[test]

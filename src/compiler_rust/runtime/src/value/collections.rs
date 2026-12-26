@@ -8050,6 +8050,15 @@ pub extern "C" fn rt_any_cast_int(value: RuntimeValue) -> i64 {
 /// Twin: `src/runtime/runtime_native.c`.
 #[no_mangle]
 pub extern "C" fn rt_any_cast_int_checked(value: RuntimeValue, target: i64) -> i64 {
+    if value.is_nil() {
+        crate::sandbox_exit::before_fatal();
+        eprintln!(
+            "error: semantic: type mismatch: cannot cast nil to {}{}",
+            if target < 0 { 'u' } else { 'i' },
+            target.unsigned_abs()
+        );
+        std::process::exit(1);
+    }
     if value.heap_type() != Some(HeapObjectType::String) {
         return rt_any_to_int(value);
     }
@@ -8070,13 +8079,18 @@ pub extern "C" fn rt_any_cast_int_checked(value: RuntimeValue, target: i64) -> i
     std::process::exit(1);
 }
 
-/// `v as f64` / `v as f32` where `v` is `any`: accepts float, signed/unsigned
-/// int (including heap-boxed wide u64), and bool (`1.0`/`0.0`). Text and nil
-/// stop with the interpreter's type error.
-/// Bug: doc/08_tracking/bug/db/seed_any_cast_to_f64_accepts_text_and_nil_2026-12-25.sdn
+/// `v as f64` / `v as f32` where `v` is `any`:
+/// - `bits > 0` (`32`/`64`, explicit cast): accepts float, signed/unsigned int
+///   (including heap-boxed wide u64), and bool (`1.0`/`0.0`); stops on text/nil.
+/// - `bits < 0` (`-32`/`-64`, implicit scalar slot conversion): accepts float,
+///   signed/unsigned int (including wide u64); stops on bool/text/nil.
+/// Bugs:
+/// - doc/08_tracking/bug/db/seed_any_cast_to_f64_accepts_text_and_nil_2026-12-25.sdn
+/// - doc/08_tracking/bug/db/seed_jit_any_into_f64_scalar_reads_zero_2026-12-25.sdn
 /// Twin: `src/runtime/runtime_native.c`.
 #[no_mangle]
 pub extern "C" fn rt_any_cast_float_checked(value: RuntimeValue, bits: i64) -> RuntimeValue {
+    let allow_bool = bits > 0;
     if value.is_float() {
         return RuntimeValue::from_float(value.as_float());
     }
@@ -8086,19 +8100,23 @@ pub extern "C" fn rt_any_cast_float_checked(value: RuntimeValue, bits: i64) -> R
     if value.is_int() {
         return RuntimeValue::from_float(value.as_int() as f64);
     }
-    if value.is_bool() {
+    if allow_bool && value.is_bool() {
         return RuntimeValue::from_float(if value.as_bool() { 1.0 } else { 0.0 });
     }
     let kind = if value.is_nil() {
         "nil"
+    } else if value.is_bool() {
+        "bool"
     } else if value.heap_type() == Some(HeapObjectType::String) {
         "str"
     } else {
         "any"
     };
+    let verb = if allow_bool { "cast" } else { "convert" };
     crate::sandbox_exit::before_fatal();
     eprintln!(
-        "error: semantic: type mismatch: cannot cast {} to f{}",
+        "error: semantic: type mismatch: cannot {} {} to f{}",
+        verb,
         kind,
         bits.unsigned_abs()
     );

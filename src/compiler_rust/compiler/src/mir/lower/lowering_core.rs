@@ -4593,6 +4593,26 @@ impl<'a> MirLowerer<'a> {
                 dest
             }),
             TypeId::U64 => self.unbox_u64_runtime_value(value),
+            TypeId::F32 | TypeId::F64 if value_ty == TypeId::ANY => {
+                let bits = if declared_ty == TypeId::F32 { -32 } else { -64 };
+                self.with_func(|func, current_block| {
+                    let bits_reg = func.new_vreg();
+                    let boxed = func.new_vreg();
+                    let dest = func.new_vreg();
+                    let block = func.block_mut(current_block).unwrap();
+                    block.instructions.push(MirInst::ConstInt {
+                        dest: bits_reg,
+                        value: bits,
+                    });
+                    block.instructions.push(MirInst::Call {
+                        dest: Some(boxed),
+                        target: CallTarget::from_name("rt_any_cast_float_checked"),
+                        args: vec![value, bits_reg],
+                    });
+                    block.instructions.push(MirInst::UnboxFloat { dest, value: boxed });
+                    dest
+                })
+            }
             TypeId::F32 | TypeId::F64 => self.with_func(|func, current_block| {
                 let dest = func.new_vreg();
                 func.block_mut(current_block)

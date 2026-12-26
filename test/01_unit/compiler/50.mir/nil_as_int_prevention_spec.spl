@@ -1,0 +1,71 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @tag: unit, compiler, mir
+"""
+# MIR lowering: `x as i64` on untyped parameter rejects `nil`
+
+Prevention spec for `nil_as_int_does_not_stop_in_compiled_lanes_2026-12-25`:
+Verifies that explicit `x as i64` on an untyped parameter emits both
+`rt_value_is_nil` and `rt_panic` in pure-Simple MIR, while typed `i64 as i64`
+emits zero `rt_value_is_nil` calls.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+
+fn count_runtime_call(source: text, target: text, helper: text) -> i64:
+    val log = Logger(level: 0)
+    val ast = parse_full_frontend(source, "app/nilcast.spl", "app.nilcast", log)
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.nilcast"] = ast
+    val sources = [SourceFile(path: "app/nilcast.spl", content: source, module_name: "app.nilcast")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hl = hirlowering_for_module("app.nilcast", surfaces)
+    val hir = hl.lower_module(ast)
+    if hl.errors.len() > 0:
+        return -1
+    var ml = MirLowering.new(hir.symbols)
+    val mir = ml.lower_module(hir, [])
+    var real_errors = 0
+    for err in ml.errors:
+        if not err.message.starts_with("E-MIR-TYPE-Any:"):
+            real_errors = real_errors + 1
+    if real_errors > 0:
+        return -2
+    var count = 0
+    for function in mir.functions.values():
+        if function.name == target or function.name.ends_with(".{target}"):
+            for block in function.blocks:
+                for instruction in block.instructions:
+                    match instruction.kind:
+                        case MirInstKind.Call(_, callee, _):
+                            match callee.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                    if name == helper:
+                                        count = count + 1
+                                case _: ()
+                        case _: ()
+    count
+
+describe "nil as int guard in pure-Simple MIR":
+    it "emits rt_value_is_nil and rt_panic for untyped parameter cast":
+        val src = "fn f(x) -> i64: x as i64\n"
+        expect(count_runtime_call(src, "f", "rt_value_is_nil")).to_be_greater_than(0)
+        expect(count_runtime_call(src, "f", "rt_panic")).to_be_greater_than(0)
+
+    it "emits no rt_value_is_nil call for typed i64 parameter cast":
+        val src = "fn g(x: i64) -> i64: x as i64\n"
+        expect(count_runtime_call(src, "g", "rt_value_is_nil")).to_equal(0)
+
+    it "emits no nil-cast panic for .to_i64() conversion call":
+        val src = "fn h(x) -> i64: x.to_i64()\n"
+        expect(count_runtime_call(src, "h", "rt_panic")).to_equal(0)
