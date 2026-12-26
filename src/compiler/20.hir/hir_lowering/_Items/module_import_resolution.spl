@@ -869,7 +869,10 @@ impl HirLowering:
         self.glob_expand_memo_hash_buckets = []
         self.glob_expand_memo_hash_next = []
         self.glob_expand_memo_hash_mask = 0
+        val saved_sibling = self.registering_sibling_symbols
+        self.registering_sibling_symbols = true
         self.register_glob_imported_symbols_depth(imported_mod, imported_mod_name, import_span, 0, false, false)
+        self.registering_sibling_symbols = saved_sibling
 
     me glob_expand_memo_lookup(key: text) -> i64:
         """Slot of `key` in the scalar glob-expansion chain table, or -1.
@@ -1341,8 +1344,45 @@ impl HirLowering:
             val skip_sibling_callable = (sibling_named_placeholder and idx < imported_mod.callable_values.len() and
                 self._hir_sibling_callable_named_placeholder_v1(imported_mod, imported_mod.callable_values[idx])) or
                 (not include_private_named_imports and self._hir_sibling_callable_targets_placeholder_v1(imported_mod, idx))
+            # selfhost_folder_neighbour_private_helper_bound_without_import_2026-12-24:
+            # Implicit directory-package sibling visibility only shares public,
+            # extern, or explicitly exported callables — never private helpers
+            # of a folder neighbour without an import. Conversely, a user-written
+            # same-directory `use m.*` / `use m` / `use lazy m` binds `m`'s own
+            # private helpers deterministically even under strict mode so load
+            # order never picks another neighbour.
+            var sibling_callable_exported = false
+            if self.registering_sibling_symbols and callable_is_private:
+                if imported_mod.internal_exports.contains(keys[idx]):
+                    sibling_callable_exported = true
+                else:
+                    for sib_exp in imported_mod.exports:
+                        for sib_exp_item in sib_exp.items:
+                            if sib_exp_item == keys[idx]:
+                                sibling_callable_exported = true
+            val sibling_callable_is_private = self.registering_sibling_symbols and callable_is_private and
+                idx < imported_mod.callable_values.len() and
+                imported_mod.callable_values[idx].visibility == Visibility.Private and
+                not imported_mod.callable_values[idx].is_method and
+                not imported_mod.callable_values[idx].is_extern and
+                not sibling_callable_exported
+            val sibling_private_hidden = sibling_callable_is_private and
+                (keys[idx].starts_with("_") or
+                self.surface_decl_owner_indices(keys[idx]).len() > 1)
+            var glob_same_dir_allowed = false
+            if glob_private_strict and callable_is_private:
+                val imp_norm = private_import_norm_path(glob_importer_path)
+                if imp_norm.contains("/"):
+                    val imp_canon = module_surface_canonical_path(imp_norm)
+                    val tgt_norm = private_import_norm_path(imported_mod.canonical_path)
+                    val tgt_canon = module_surface_canonical_path(tgt_norm)
+                    val imp_dir = if imp_canon != "": private_import_dir_of(imp_canon) else: private_import_dir_of(imp_norm)
+                    val tgt_dir = if tgt_canon != "": private_import_dir_of(tgt_canon) else: private_import_dir_of(tgt_norm)
+                    glob_same_dir_allowed = imp_dir == tgt_dir
             val glob_private_hidden = (glob_private_strict and callable_is_private and
+                not glob_same_dir_allowed and
                 self.private_fn_import_denied(imported_mod, imported_mod_name, keys[idx], glob_importer_path, import_span, false, true)) or
+                sibling_private_hidden or
                 (self.registering_sibling_symbols and callable_is_private and
                 self.unimported_private_underscore_fn_denied_v1(imported_mod, imported_mod.physical_index, keys[idx], true))
             if not glob_private_hidden:
