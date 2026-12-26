@@ -11705,11 +11705,19 @@ class SimpleWindowManager {
 
   _copyQualityReport() {
     const report = this._qualityReportText();
-    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-      navigator.clipboard.writeText(report).catch(() => {});
-    }
+    this._copyText(report, 'Quality report', 'Copied');
     this._sendWindowCmd('quality_report_copy', { quality_report: report, quality_score: this._qualityReportScore(report) });
-    this._showSystemHud('Quality report', 'Copied', 1500);
+  }
+
+  // The message waits for the clipboard: the browser may refuse the text.
+  _copyText(text, label, detail) {
+    const copied = navigator.clipboard?.writeText
+      ? navigator.clipboard.writeText(text)
+      : Promise.reject(new Error('no clipboard'));
+    copied.then(
+      () => this._showSystemHud(label, detail, 1500),
+      () => this._showSystemHud('Copy failed', 'The browser refused the clipboard', 1800)
+    );
   }
 
   _qualityReportScore(report) {
@@ -14364,9 +14372,8 @@ class SimpleWindowManager {
       this._showSystemHud('Move window', workspace?.label || targetWorkspace, 1400);
     } else if (action === 'copy_title') {
       const title = this._windowContextMenu?.dataset?.windowTitle || windowId;
-      if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(title).catch(() => {});
+      this._copyText(title, 'Copied', title);
       this._sendWindowCmd('window_copy_title', { window_id_hint: windowId, title });
-      this._showSystemHud('Copied', title, 1400);
     }
     this._windowContextActionFeedbackTimer = setTimeout(() => {
       this._hideWindowContextMenu();
