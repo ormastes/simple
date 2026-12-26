@@ -30,7 +30,7 @@ use compiler.backend.llvm_native_link.{
     link_llvm_native,
     NativeLinkOptions,
 }
-use std.io_runtime.{process_run, file_write, file_write_bytes, file_delete, file_exists, dir_create_all, getpid}
+use std.io_runtime.{process_run, file_write, file_write_bytes, file_delete, file_exists, dir_create_all, dir_list_or_empty, getpid}
 use compiler.backend.linker.coff.coff_object.{coff_scan_symbols_only, coff_weak_external_bodies}
 use std.platform.{is_macos, is_windows}
 use std.nogc_async_mut.io.env_ops.{host_arch}
@@ -145,30 +145,46 @@ describe "hosted extern fabrication fence against real objects":
     # body: it must never be accused, on any platform -- this is the
     # no-false-positive control without which a guard that rejected every
     # weak symbol would look green.
-    fn pick_probe_cc() -> text:
+    fn elf_probe_target() -> text:
+        if host_arch() == "aarch64": "aarch64-unknown-linux-gnu" else: "x86_64-unknown-linux-gnu"
+
+    fn pick_probe_cc(probe_flags: [text]) -> text:
+        # Honor an explicit CC setting strictly; never silently substitute
+        # another compiler when the caller asked for a specific driver.
         val env_cc = env_get_opt("CC") ?? ""
         if env_cc != "":
-            if not is_windows():
-                return env_cc
-            val (env_out, env_err, env_code) = process_run(env_cc, ["--version"])
-            if env_code == 0:
-                return env_cc
-        if is_windows():
-            val candidates = [
-                "C:/dev/tool/llvm-mingw-20260908-ucrt-x86_64/bin/clang.exe",
-                "clang",
-                "gcc",
-            ]
-            for cand in candidates:
-                val (c_out, c_err, c_code) = process_run(cand, ["--version"])
-                if c_code == 0:
-                    return cand
+            return env_cc
+        if not is_windows():
+            return "clang"
+        val check_args = probe_flags + ["--version"]
+        # Probe PATH clang first so a newer/working clang on PATH is never
+        # shadowed; broken MSYS2 clang.exe fails --version and is skipped.
+        val (_, _, path_code) = process_run("clang", check_args)
+        if path_code == 0:
+            return "clang"
+        val llvm_mingw_bin = env_get_opt("LLVM_MINGW_BIN") ?? ""
+        if llvm_mingw_bin != "":
+            val env_cand = llvm_mingw_bin.replace("\\", "/") + "/clang.exe"
+            if file_exists(env_cand):
+                val (_, _, env_bin_code) = process_run(env_cand, check_args)
+                if env_bin_code == 0:
+                    return env_cand
+        # Discover installed llvm-mingw* toolchains without hardcoding a date.
+        var best = ""
+        for entry in dir_list_or_empty("C:/dev/tool"):
+            if entry.starts_with("llvm-mingw-"):
+                val cand = "C:/dev/tool/" + entry + "/bin/clang.exe"
+                if file_exists(cand) and entry > best:
+                    val (_, _, cand_code) = process_run(cand, check_args)
+                    if cand_code == 0:
+                        best = entry
+        if best != "":
+            return "C:/dev/tool/" + best + "/bin/clang.exe"
         "clang"
 
     fn elf_probe_args(src: text, obj: text) -> [text]:
         if is_windows():
-            val target = if host_arch() == "aarch64": "aarch64-unknown-linux-gnu" else: "x86_64-unknown-linux-gnu"
-            return ["--target=" + target, "-c", src, "-o", obj]
+            return ["--target=" + elf_probe_target(), "-c", src, "-o", obj]
         ["-c", src, "-o", obj]
 
     fn compile_c_probe(dir: text) -> text:
@@ -178,7 +194,7 @@ describe "hosted extern fabrication fence against real objects":
         file_write(src,
             "__attribute__((weak)) int lane_weak_real_probe(void) { return 7; }\n" +
             "int lane_strong_real_probe(void) { return 41; }\n")
-        val (out, err, code) = process_run(pick_probe_cc(), ["-c", src, "-o", obj])
+        val (out, err, code) = process_run(pick_probe_cc([]), ["-c", src, "-o", obj])
         expect(code).to_equal(0)
         obj
 
@@ -212,7 +228,8 @@ describe "hosted extern fabrication fence against real objects":
                 "lane_weak_real_asm_probe:\n" +
                 _weak_probe_body_for_host() +
                 "    .size lane_weak_real_asm_probe, .-lane_weak_real_asm_probe\n")
-            val (out, err, code) = process_run(pick_probe_cc(), elf_probe_args(src, obj))
+            val elf_flags = if is_windows(): ["--target=" + elf_probe_target()] else: []
+            val (out, err, code) = process_run(pick_probe_cc(elf_flags), elf_probe_args(src, obj))
             expect(code).to_equal(0)
             match hosted_check_no_fabricated_extern_definitions([obj], "fence_probe.bin"):
                 case Err(message):
@@ -237,7 +254,8 @@ describe "hosted extern fabrication fence against real objects":
                 "    .weak lane_weak_empty_probe\n" +
                 "    .type lane_weak_empty_probe, %function\n" +
                 "lane_weak_empty_probe:\n")
-            val (cc_out, cc_err, cc_code) = process_run(pick_probe_cc(), elf_probe_args(src, obj))
+            val elf_flags = if is_windows(): ["--target=" + elf_probe_target()] else: []
+            val (cc_out, cc_err, cc_code) = process_run(pick_probe_cc(elf_flags), elf_probe_args(src, obj))
             expect(cc_code).to_equal(0)
             # The guard fires pre-link: the error is the fence's own message,
             # not a linker failure, and no output binary is produced.
