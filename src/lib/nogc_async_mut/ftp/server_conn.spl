@@ -29,6 +29,13 @@ use std.nogc_async_mut.net_service.pump_types.{SvcAction, SvcPeer, SvcSocket, Sv
 use std.nogc_async_mut.remote_fs.remote_fs.{remote_path_normalize}
 use std.nogc_async_mut.service.byte_fifo.{ByteFifo}
 use std.nogc_sync_mut.fs_driver.error.{FsError}
+use std.nogc_async_mut.net_service.tls.{TlsEngine, TlsRead, TlsState, MAX_FEED_BYTES}
+
+val TLS_OFF: i64 = 0
+val TLS_HANDSHAKING: i64 = 1
+val TLS_OPEN: i64 = 2
+val TLS_CLOSING: i64 = 3
+val TLS_HANDSHAKE_MS: i64 = 10000
 
 # What the control connection waits for before it takes the next command.
 val WAIT_NONE: i64 = 0
@@ -187,6 +194,11 @@ class FtpConn:
     drain_until: i64
     leaving: bool
     draining: bool
+    tls: TlsEngine
+    tls_state: i64
+    tls_deadline: i64
+    pbsz_done: bool
+    prot_private: bool
 
     static fn new(shared: FtpServerShared, slot: i64) -> FtpConn:
         val channel = shared.add_slot(slot)
@@ -197,7 +209,8 @@ class FtpConn:
             password: ByteFifo.with_capacity(PASSWORD_BYTES), authed: false, held: false, failures: 0, login_until: 0, job: 0,
             cwd: ByteFifo.with_capacity(FTP_PATH_BYTES), rename_from: ByteFifo.with_capacity(FTP_PATH_BYTES),
             restart: 0, in_place: false, binary: false, extended_only: false, extended_reply: false, port_tries: 0, passive_until: 0,
-            drain_until: 0, leaving: false, draining: false)
+            drain_until: 0, leaving: false, draining: false,
+            tls: TlsEngine.unused(), tls_state: TLS_OFF, tls_deadline: 0, pbsz_done: false, prot_private: false)
 
     fn shared() -> FtpServerShared:
         ftp_server(self.server)
@@ -234,6 +247,11 @@ class FtpConn:
         self.drain_until = 0
         self.leaving = false
         self.draining = false
+        self.tls.release()
+        self.tls_state = TLS_OFF
+        self.tls_deadline = 0
+        self.pbsz_done = false
+        self.prot_private = false
         self.owner = self.channel
 
     # ---- pump events ----
@@ -257,15 +275,137 @@ class FtpConn:
         fifo_set(self.cwd, "/")
         [_reply(220, "FTP server ready")]
 
+    me wrap_out(actions: [SvcAction]) -> [SvcAction]:
+        if self.tls_state != TLS_OPEN:
+            return actions
+        var out: [SvcAction] = []
+        for action in actions:
+            match action:
+                case SvcAction.Send(data):
+                    match self.tls.write_plain(data):
+                        case Err(_):
+                            self.leaving = true
+                            self.tls.release()
+                            self.tls_state = TLS_CLOSING
+                            out.push(SvcAction.Abort("tls write failed"))
+                            return out
+                        case Ok(accepted):
+                            if accepted != data.len():
+                                self.leaving = true
+                                self.tls.release()
+                                self.tls_state = TLS_CLOSING
+                                out.push(SvcAction.Abort("tls write incomplete"))
+                                return out
+                            val cipher = self.tls.take_cipher_out()
+                            if cipher.len() > 0:
+                                out.push(SvcAction.Send(cipher))
+                case SvcAction.Close(reason):
+                    val _c = self.tls.close()
+                    val alert = self.tls.take_cipher_out()
+                    if alert.len() > 0:
+                        out.push(SvcAction.Send(alert))
+                    self.tls_state = TLS_CLOSING
+                    out.push(SvcAction.Close(reason))
+                case _:
+                    out.push(action)
+        out
+
+    me on_tls_bytes(data: [u8], now_ms: i64) -> [SvcAction]:
+        if self.tls_state == TLS_CLOSING:
+            return []
+        var out: [SvcAction] = []
+        var at = 0
+        while at < data.len():
+            val take = if data.len() - at > MAX_FEED_BYTES: MAX_FEED_BYTES else: data.len() - at
+            val chunk = if at == 0 and take == data.len(): data else: data[at:at + take]
+            match self.tls.feed(chunk):
+                case Err(_):
+                    val alert = self.tls.take_cipher_out()
+                    if alert.len() > 0:
+                        out.push(SvcAction.Send(alert))
+                    self.leaving = true
+                    self.tls.release()
+                    self.tls_state = TLS_CLOSING
+                    out.push(SvcAction.Close("tls error"))
+                    return out
+                case Ok(_): pass_do_nothing
+            val cipher = self.tls.take_cipher_out()
+            if cipher.len() > 0:
+                out.push(SvcAction.Send(cipher))
+            at = at + take
+        if self.tls_state == TLS_HANDSHAKING:
+            match self.tls.state():
+                case TlsState.Open:
+                    self.tls_state = TLS_OPEN
+                    self.tls_deadline = 0
+                    fifo_wipe(self.input)
+                    self.scanned = 0
+                case TlsState.Failed(_):
+                    self.leaving = true
+                    self.tls.release()
+                    self.tls_state = TLS_CLOSING
+                    out.push(SvcAction.Close("tls handshake failed"))
+                    return out
+                case TlsState.Closed:
+                    self.leaving = true
+                    self.tls.release()
+                    self.tls_state = TLS_CLOSING
+                    out.push(SvcAction.Close("tls closed"))
+                    return out
+                case _: return out
+        if self.tls_state == TLS_OPEN:
+            while not self.leaving:
+                match self.tls.read_plain(4096):
+                    case Ok(TlsRead.Bytes(plain)):
+                        var p_at = 0
+                        while p_at < plain.len() and not self.leaving:
+                            var n = self.input.free_space()
+                            if n == 0:
+                                val _wiped = secure_zero_u8_slots(plain)
+                                self.leaving = true
+                                for a in self.wrap_out([_reply(421, "Too many commands waiting"), SvcAction.Close("command queue full")]):
+                                    out.push(a)
+                                return out
+                            if n > plain.len() - p_at:
+                                n = plain.len() - p_at
+                            self.input.append_range(plain, p_at, n)
+                            p_at = p_at + n
+                            for a in self.wrap_out(self.drain_commands(now_ms)):
+                                out.push(a)
+                        val _wiped = secure_zero_u8_slots(plain)
+                    case Ok(TlsRead.CleanEnd):
+                        self.leaving = true
+                        val _c = self.tls.close()
+                        val alert = self.tls.take_cipher_out()
+                        if alert.len() > 0:
+                            out.push(SvcAction.Send(alert))
+                        self.tls_state = TLS_CLOSING
+                        out.push(SvcAction.Close("tls closed"))
+                        return out
+                    case Ok(TlsRead.NoneNow):
+                        break
+                    case Err(_):
+                        val alert = self.tls.take_cipher_out()
+                        if alert.len() > 0:
+                            out.push(SvcAction.Send(alert))
+                        self.leaving = true
+                        self.tls.release()
+                        self.tls_state = TLS_CLOSING
+                        out.push(SvcAction.Close("tls error"))
+                        return out
+        out
+
     me on_bytes(data: [u8], now_ms: i64) -> [SvcAction]:
         if self.kind != 0:
             if self.owner.key != self.kind:
                 return [SvcAction.Close("transfer is over")]
             return self.owner.received(data, now_ms)
         self.budget = COMMANDS_PER_EVENT
+        if self.tls_state != TLS_OFF:
+            return self.on_tls_bytes(data, now_ms)
         var out: [SvcAction] = []
         var at = 0
-        while at < data.len() and not self.leaving:
+        while at < data.len() and not self.leaving and self.tls_state == TLS_OFF:
             var n = self.input.free_space()
             if n == 0:
                 self.leaving = true
@@ -289,7 +429,7 @@ class FtpConn:
 
     me on_deadline(why: SvcDeadline, now_ms: i64) -> [SvcAction]:
         match why:
-            case SvcDeadline.Own: self.due(now_ms)
+            case SvcDeadline.Own: self.wrap_out(self.due(now_ms))
             case SvcDeadline.Wake: if self.kind != 0: self.due(now_ms) else: []
             case SvcDeadline.InputEnd: []
             case SvcDeadline.Drain:
@@ -298,18 +438,23 @@ class FtpConn:
                 # A transfer or an answer that is due comes first, see process.
                 self.draining = true
                 self.budget = COMMANDS_PER_EVENT
-                self.process(now_ms)
+                self.wrap_out(self.process(now_ms))
             case _:
                 if self.kind != 0:
                     return []
                 self.leaving = true
-                [_reply(421, "Timeout, closing the connection")]
+                self.wrap_out([_reply(421, "Timeout, closing the connection")])
 
     me due(now_ms: i64) -> [SvcAction]:
         if self.kind != 0:
             if self.owner.key != self.kind:
                 return [SvcAction.Close("transfer is over")]
             return self.owner.woken(now_ms)
+        if self.tls_state == TLS_HANDSHAKING and now_ms >= self.tls_deadline:
+            self.leaving = true
+            self.tls.release()
+            self.tls_state = TLS_CLOSING
+            return [SvcAction.Abort("tls handshake timeout")]
         self.budget = COMMANDS_PER_EVENT
         val burst = self.burst
         self.burst = false
@@ -365,7 +510,7 @@ class FtpConn:
             case SvcChildPhase.Closed: self.data_closed(event.conn_id, now_ms)
         for action in self.drain_commands(now_ms):
             out.push(action)
-        out
+        self.wrap_out(out)
 
     me on_close(reason: text, now_ms: i64):
         if self.kind != 0:
@@ -399,7 +544,7 @@ class FtpConn:
         if self.draining and self.wait == WAIT_NONE and not self.leaving:
             self.leaving = true
             return [_reply(421, "The server is stopping"), SvcAction.Close("drain")]
-        while (self.wait == WAIT_NONE or self.wait == WAIT_DRAIN_QUIT) and not self.leaving:
+        while (self.wait == WAIT_NONE or self.wait == WAIT_DRAIN_QUIT) and not self.leaving and self.tls_state != TLS_HANDSHAKING:
             val end = self.line_end()
             if end < 0 or end > FTP_MAX_LINE_BYTES + 1:
                 if end >= 0 or self.input.len() > FTP_MAX_LINE_BYTES + 1:
@@ -484,6 +629,10 @@ class FtpConn:
         self.rename_from.clear()
         if self.authed:
             return [_reply(503, "Already logged in")]
+        if self.shared().tls_required and self.tls_state != TLS_OPEN:
+            self.user.clear()
+            fifo_wipe(self.password)
+            return [_reply(534, "Must use AUTH TLS before login")]
         if self.user.len() == 0:
             return [_reply(503, "Send USER first")]
         self.password.clear()
@@ -517,7 +666,7 @@ class FtpConn:
                 actions
 
     # Commands that do not depend on a login; no actions: not one of them.
-    me run_common(verb: text, argument: text) -> [SvcAction]:
+    me run_common(verb: text, argument: text, now_ms: i64) -> [SvcAction]:
         match verb:
             case "QUIT":
                 self.leaving = true
@@ -527,30 +676,97 @@ class FtpConn:
             case "HELP": [_reply(214, "See RFC 959, 2389, 2428 and 3659")]
             case "FEAT": [SvcAction.Send(text_to_bytes(self.features()))]
             case "OPTS": [if argument.upper() == "UTF8 ON" or argument.upper() == "UTF8": _reply(200, "UTF8 is on") else: _reply(501, "Option not supported")]
-            case "AUTH": [_reply(502, "TLS is not available")]
-            case "PBSZ": [_reply(502, "TLS is not available")]
-            case "PROT": [_reply(502, "TLS is not available")]
+            case "AUTH": self.cmd_auth(argument, now_ms)
+            case "PBSZ": self.cmd_pbsz(argument)
+            case "PROT": self.cmd_prot(argument)
             case _: []
+
+    me cmd_auth(argument: text, now_ms: i64) -> [SvcAction]:
+        val mech = argument.upper()
+        if not self.shared().tls_enabled():
+            if self.shared().tls_required:
+                return [_reply(431, "TLS is not available")]
+            return [_reply(502, "TLS is not available")]
+        if self.tls_state != TLS_OFF:
+            return [_reply(503, "TLS is already active")]
+        if mech != "TLS":
+            return [_reply(504, "Unsupported AUTH mechanism")]
+        if self.authed:
+            return [_reply(503, "Already logged in")]
+        match self.shared().tls_config:
+            case Some(cfg):
+                match self.tls.renew(cfg):
+                    case Err(_): return [_reply(431, "TLS is not available")]
+                    case Ok(_):
+                        # Discard pre-upgrade buffered bytes and credentials (RFC 4217).
+                        fifo_wipe(self.input)
+                        self.scanned = 0
+                        self.user.clear()
+                        fifo_wipe(self.password)
+                        self.tls_state = TLS_HANDSHAKING
+                        self.tls_deadline = now_ms + TLS_HANDSHAKE_MS
+                        [_reply(234, "Proceed with negotiation"), SvcAction.SetDeadline(self.tls_deadline)]
+            case None:
+                [_reply(431, "TLS is not available")]
+
+    me cmd_pbsz(argument: text) -> [SvcAction]:
+        if not self.shared().tls_enabled() and not self.shared().tls_required:
+            return [_reply(502, "TLS is not available")]
+        if self.tls_state != TLS_OPEN:
+            return [_reply(503, "Use AUTH TLS first")]
+        if argument != "0":
+            return [_reply(501, "PBSZ must be 0")]
+        self.pbsz_done = true
+        [_reply(200, "PBSZ=0")]
+
+    me cmd_prot(argument: text) -> [SvcAction]:
+        if not self.shared().tls_enabled() and not self.shared().tls_required:
+            return [_reply(502, "TLS is not available")]
+        if self.tls_state != TLS_OPEN:
+            return [_reply(503, "Use AUTH TLS first")]
+        if not self.pbsz_done:
+            return [_reply(503, "Send PBSZ 0 first")]
+        match argument.upper():
+            case "P":
+                self.prot_private = true
+                [_reply(200, "Protection level set to Private")]
+            case "C":
+                if self.shared().tls_required:
+                    return [_reply(534, "Data connection protection required")]
+                self.prot_private = false
+                [_reply(200, "Protection level set to Clear")]
+            case "S": [_reply(536, "Protection level not supported")]
+            case "E": [_reply(536, "Protection level not supported")]
+            case _: [_reply(504, "Unknown protection level")]
 
     fn features() -> text:
         val active = if self.shared().options.active_mode: " EPRT\r\n" else: ""
-        "211-Features:\r\n{active} EPSV\r\n MDTM\r\n MLST type*;size*;modify*;UNIX.mode*;\r\n REST STREAM\r\n SIZE\r\n TVFS\r\n UTF8\r\n211 End\r\n"
+        val tls_feats = if self.shared().tls_enabled(): " AUTH TLS\r\n PBSZ\r\n PROT\r\n" else: ""
+        "211-Features:\r\n{tls_feats}{active} EPSV\r\n MDTM\r\n MLST type*;size*;modify*;UNIX.mode*;\r\n REST STREAM\r\n SIZE\r\n TVFS\r\n UTF8\r\n211 End\r\n"
 
-    # Lane L9: with TLS configured, USER and PASS are refused here with 534
-    # until AUTH TLS (run_common) has finished.
+    # RFC 4217: with tls_required, USER and PASS are refused with 534
+    # until AUTH TLS handshake completes.
     me run_before_login(verb: text, argument: text, now_ms: i64) -> [SvcAction]:
         if verb == "USER":
+            if self.shared().tls_required and self.tls_state != TLS_OPEN:
+                self.user.clear()
+                fifo_wipe(self.password)
+                return [_reply(534, "Must use AUTH TLS before login")]
             if argument == "" or not fifo_set(self.user, argument):
                 self.user.clear()
                 return [_reply(501, "Bad user name")]
             return [_reply(331, "Password required")]
         if verb == "PASS":
+            if self.shared().tls_required and self.tls_state != TLS_OPEN:
+                self.user.clear()
+                fifo_wipe(self.password)
+                return [_reply(534, "Must use AUTH TLS before login")]
             if self.user.len() == 0:
                 return [_reply(503, "Send USER first")]
             _set_secret(self.password, argument)
             self.login_until = now_ms + LOGIN_WAIT_MS
             return self.try_login(now_ms)
-        val common = self.run_common(verb, argument)
+        val common = self.run_common(verb, argument, now_ms)
         if common.len() > 0: common else: [_reply(530, "Please log in")]
 
     # ---- login ----
@@ -582,7 +798,7 @@ class FtpConn:
         var out = self.take_login(self.shared().answered(job, verdict, now_ms), now_ms)
         for action in self.drain_commands(now_ms):
             out.push(action)
-        out
+        self.wrap_out(out)
 
     me turn_away(name: text, why: text, now_ms: i64) -> [SvcAction]:
         self.end_login()
@@ -687,7 +903,7 @@ class FtpConn:
     # ---- commands after login ----
 
     me run(verb: text, argument: text, now_ms: i64) -> [SvcAction]:
-        val common = self.run_common(verb, argument)
+        val common = self.run_common(verb, argument, now_ms)
         if common.len() > 0:
             return common
         match verb:
@@ -874,6 +1090,7 @@ class FtpConn:
             return [_reply(501, "Only EPSV after EPSV ALL")]
         var out = self.drop_channel()
         self.channel.renew(self.slot)
+        self.channel.configure_tls(self.shared().tls_config, self.prot_private)
         self.port_tries = 0
         self.extended_reply = extended
         for action in self.listen_next():
@@ -937,6 +1154,7 @@ class FtpConn:
                     return [_reply(501, "Only your own address and ports from 1024")]
                 val out = self.drop_with(_reply(200, "OK"))
                 self.channel.renew(self.slot)
+                self.channel.configure_tls(self.shared().tls_config, self.prot_private)
                 self.channel.active = true
                 self.channel.port = addr.port
                 out
@@ -990,6 +1208,8 @@ class FtpConn:
 
     # Reply that refuses a transfer now, or none.
     fn transfer_refusal() -> [SvcAction]:
+        if self.shared().tls_required and not self.prot_private:
+            return [_reply(522, "Data connection must be protected (use PBSZ 0 and PROT P)")]
         if self.channel.key == 0:
             return [_reply(425, "Use PASV or EPSV first")]
         []
