@@ -1,0 +1,82 @@
+# @cover src/lib/nogc_sync_mut/security/ssod/ssh_ca_service_v1.spl
+# @cover src/lib/common/jwt/eddsa.spl
+# @cover src/lib/nogc_sync_mut/security/ssod/ssod_server_v1.spl
+"""Byte-for-byte RFC 8032 parity and fail-closed checks for ssod Ed25519 signing."""
+
+use std.spec.*
+use std.common.crypto.ed25519.{ed25519_pubkey, pure_ed25519_sign, pure_ed25519_verify}
+use std.common.crypto.types.{bytes_to_hex}
+use std.common.jwt.eddsa.{jwt_sign_eddsa_v1, jwt_sign_eddsa_with_pubkey_v1, jwt_verify_signature_eddsa_v1}
+use std.nogc_sync_mut.sffi.host_heap.{is_interpreter_runtime}
+use std.nogc_sync_mut.security.sso.pkce_v1.{create_pkce_pair}
+use std.nogc_sync_mut.security.ssod.ssh_ca_service_v1.{ssod_ed25519_sign_seed_v1}
+use std.nogc_sync_mut.security.ssod.ssod_secrets_v1.{hex_to_bytes_strict}
+use std.nogc_sync_mut.security.ssod.ssod_server_v1.{SsodClientRegistrationV1, SsodServerV1}
+
+describe "ssod Ed25519 signing parity and fail-closed behavior":
+    it "matches RFC 8032 test vectors byte-for-byte against pure_ed25519_sign and pure_ed25519_verify":
+        val seed1 = hex_to_bytes_strict("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60").unwrap()
+        val pk1 = hex_to_bytes_strict("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a").unwrap()
+        val exp_sig1 = "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+        val empty: [u8] = []
+
+        val got1 = ssod_ed25519_sign_seed_v1(seed1, pk1, empty).unwrap()
+        val pure1 = pure_ed25519_sign(seed1, pk1, empty)
+        expect(bytes_to_hex(got1)).to_equal(exp_sig1)
+        expect(bytes_to_hex(got1)).to_equal(bytes_to_hex(pure1))
+        expect(pure_ed25519_verify(pk1, empty, got1)).to_equal(true)
+        # Altered message must fail verification.
+        expect(pure_ed25519_verify(pk1, [0x01u8], got1)).to_equal(false)
+
+        val seed2 = hex_to_bytes_strict("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb").unwrap()
+        val pk2 = hex_to_bytes_strict("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c").unwrap()
+        val exp_sig2 = "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"
+        val msg2: [u8] = [0x72u8]
+
+        val got2 = ssod_ed25519_sign_seed_v1(seed2, pk2, msg2).unwrap()
+        val pure2 = pure_ed25519_sign(seed2, pk2, msg2)
+        expect(bytes_to_hex(got2)).to_equal(exp_sig2)
+        expect(bytes_to_hex(got2)).to_equal(bytes_to_hex(pure2))
+        expect(pure_ed25519_verify(pk2, msg2, got2)).to_equal(true)
+        expect(pure_ed25519_verify(pk2, [0x73u8], got2)).to_equal(false)
+        # Mismatched public key must fail verification.
+        expect(pure_ed25519_verify(pk1, msg2, got2)).to_equal(false)
+
+    it "produces identical compact JWTs for jwt_sign_eddsa_with_pubkey_v1 and jwt_sign_eddsa_v1":
+        val seed = hex_to_bytes_strict("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60").unwrap()
+        val pubk = ed25519_pubkey(seed)
+        val payload = "{\"sub\":\"alice\",\"aud\":\"cli\",\"iat\":1800000000,\"exp\":1800000900}"
+
+        val tok_with_pk = jwt_sign_eddsa_with_pubkey_v1(payload, seed, pubk, "kid-1").unwrap()
+        val tok_derived = jwt_sign_eddsa_v1(payload, seed, "kid-1").unwrap()
+        expect(tok_with_pk).to_equal(tok_derived)
+        expect(jwt_verify_signature_eddsa_v1(tok_with_pk, pubk).unwrap()).to_equal(payload)
+
+    it "rejects wrong seed/pubkey lengths and mismatched native pubkey pairs":
+        val seed1 = hex_to_bytes_strict("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60").unwrap()
+        val pk1 = hex_to_bytes_strict("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a").unwrap()
+        val pk2 = hex_to_bytes_strict("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c").unwrap()
+        val msg: [u8] = [0x61u8]
+
+        val empty_json = "{}"
+        expect(ssod_ed25519_sign_seed_v1([1u8; 31], pk1, msg).is_err()).to_equal(true)
+        expect(ssod_ed25519_sign_seed_v1(seed1, [1u8; 31], msg).is_err()).to_equal(true)
+        expect(jwt_sign_eddsa_with_pubkey_v1(empty_json, [1u8; 31], pk1, "k").is_err()).to_equal(true)
+        expect(jwt_sign_eddsa_with_pubkey_v1(empty_json, seed1, [1u8; 31], "k").is_err()).to_equal(true)
+        if not is_interpreter_runtime():
+            expect(ssod_ed25519_sign_seed_v1(seed1, pk2, msg).is_err()).to_equal(true)
+            expect(jwt_sign_eddsa_with_pubkey_v1(empty_json, seed1, pk2, "k").is_err()).to_equal(true)
+
+    it "signs both tokens of a code exchange with valid Ed25519 signatures":
+        val redirect = "http://127.0.0.1:1/cb"
+        val verifier = "a123456789b123456789c123456789d123456789e1234"
+        var server = SsodServerV1.new("corp.local", "https://sso.corp.local", [1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32],
+            "sso.corp.local", ["https://caret.corp.local"]).unwrap()
+        server.register_client(SsodClientRegistrationV1(client_id: "cli", redirect_uri: redirect, allowed_scopes: ["openid"], is_public_client: true))
+        server.store.register_principal("alice")
+        val challenge = create_pkce_pair(verifier).unwrap().code_challenge
+        val code = server.authorize_pkce("cli", redirect, "s", "n", challenge, "S256", "alice", "openid", 1800000000).unwrap()
+        val tok = server.exchange_authorization_code("cli", redirect, code, verifier, 1800000000).unwrap()
+        expect(jwt_verify_signature_eddsa_v1(tok.access_token, server.oidc_key.pubkey).is_ok()).to_equal(true)
+        expect(jwt_verify_signature_eddsa_v1(tok.id_token, server.oidc_key.pubkey).is_ok()).to_equal(true)
+        expect(jwt_verify_signature_eddsa_v1(tok.access_token, server.ssh_ca.user_ca.pubkey).is_err()).to_equal(true)

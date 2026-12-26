@@ -22,9 +22,24 @@ use std.common.contracts.security.ssh_cert_v1.{
     SshCertificateV1
 }
 use std.common.crypto.ed25519.{ed25519_pubkey, pure_ed25519_sign, pure_ed25519_verify}
+use std.common.crypto.signature_sffi.{ed25519_sign_seed_checked}
 use std.common.crypto.types.{bytes_to_hex, crypto_text_to_bytes}
+use std.nogc_sync_mut.sffi.host_heap.{is_interpreter_runtime}
 use std.nogc_sync_mut.security.ssod.authority_store_v1.{AuthorityStoreV1, SSOD_MAX_REVOKED_SERIALS_V1, ssod_clock_ok_v1}
 use std.nogc_sync_mut.security.ssod.ssod_secrets_v1.{hex_to_bytes_strict}
+
+# Route ssod Ed25519 signing through the zeroizing native runtime provider
+# (`rt_ed25519_sign_seed`), rejecting mismatched seed/pubkey pairs fail-closed.
+# Pure-Simple fallback is used only in interpreter runtimes where that extern
+# may be unbound.
+pub fn ssod_ed25519_sign_seed_v1(seed_32: [u8], pubkey_32: [u8], message: [u8]) -> Result<[u8], text>:
+    if seed_32.len() != 32u64:
+        return Err("E-SFFI-010: invalid Ed25519 private seed length")
+    if pubkey_32.len() != 32u64:
+        return Err("E-SFFI-010: invalid Ed25519 public key length")
+    if is_interpreter_runtime():
+        return Ok(pure_ed25519_sign(seed_32, pubkey_32, message))
+    ed25519_sign_seed_checked(seed_32, pubkey_32, message)
 
 pub val DEFAULT_USER_SSH_CERT_TTL_SEC: i64 = 3600
 pub val DEFAULT_HOST_SSH_CERT_TTL_SEC: i64 = 604800
@@ -153,7 +168,7 @@ pub class SshCaServiceV1:
             session.principal.value
         )
         var own_principals = requested_principals
-        val sig = pure_ed25519_sign(self.user_ca.seed_32, self.user_ca.pubkey, msg)
+        val sig = ssod_ed25519_sign_seed_v1(self.user_ca.seed_32, self.user_ca.pubkey, msg)?
         Ok(SshCertificateV1(
             serial: serial,
             cert_class: cert_class,
@@ -207,7 +222,7 @@ pub class SshCaServiceV1:
             hostnames[0]
         )
         var own_hostnames = hostnames
-        val sig = pure_ed25519_sign(self.host_ca.seed_32, self.host_ca.pubkey, msg)
+        val sig = ssod_ed25519_sign_seed_v1(self.host_ca.seed_32, self.host_ca.pubkey, msg)?
         Ok(SshCertificateV1(
             serial: serial,
             cert_class: SshCertificateClassV1.HostIdentity,
@@ -232,7 +247,7 @@ pub class SshCaServiceV1:
         valid_until_sec: i64
     ) -> TrustBundleV1:
         val canonical = "trust-v1|realm={self.realm}|rev={store.policy_revision}|uca={self.user_ca.pubkey_hex}|hca={self.host_ca.pubkey_hex}|oidc={oidc_verify_pubkey_hex}|exp={valid_until_sec}"
-        val sig = pure_ed25519_sign(self.trust_mgmt_key.seed_32, self.trust_mgmt_key.pubkey, crypto_text_to_bytes(canonical))
+        val sig = ssod_ed25519_sign_seed_v1(self.trust_mgmt_key.seed_32, self.trust_mgmt_key.pubkey, crypto_text_to_bytes(canonical)).unwrap()
         TrustBundleV1(
             realm: RealmId(value: self.realm),
             revision: store.policy_revision,
@@ -274,7 +289,7 @@ pub class SshCaServiceV1:
         store.mark_v1("meta")
         val serial_text = _join_i64(serials)
         val canonical = "krl-v1|realm={self.realm}|rev={store.revocation_epoch}|serials={serial_text}|ts={now_sec}"
-        val sig = pure_ed25519_sign(self.trust_mgmt_key.seed_32, self.trust_mgmt_key.pubkey, crypto_text_to_bytes(canonical))
+        val sig = ssod_ed25519_sign_seed_v1(self.trust_mgmt_key.seed_32, self.trust_mgmt_key.pubkey, crypto_text_to_bytes(canonical))?
         # Copies again: the store keeps `serials`.
         var published = serials
         Ok(KrlSnapshotV1(
