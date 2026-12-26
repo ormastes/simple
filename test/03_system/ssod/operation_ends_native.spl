@@ -1,0 +1,79 @@
+# What the ledger of operations costs when it is full (native).
+#
+#   operation_ends_native
+#
+# Judged: a request that lets ended operations go, 256 at a time, needs at most 5 ms of
+# processor time for it (the median of all such requests), and all of them go. Printed:
+# the same with its save, and a start with every row, which puts the ends in order again.
+use std.io_runtime.{file_read}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_exists, secure_temp_dir}
+use std.nogc_sync_mut.security.ssod.authority_db_v1.{SsodAuthorityDbV1}
+use std.nogc_sync_mut.security.ssod.authority_store_v1.{SSOD_MAX_OPERATIONS_V1}
+use std.nogc_sync_mut.security.ssod.operation_ends_v1.{OperationEndsV1}
+use std.nogc_sync_mut.security.ssod.ssod_server_v1.{SsodServerV1}
+
+val _T: i64 = 1800000000
+val _LIMIT_US: i64 = 5000
+
+fn _cpu_us() -> i64:
+    if file_read("/proc/self/stat") == "":
+        return -1
+    match file_read("/proc/self/schedstat").split(" ")[0].to_int():
+        case Some(ns): ns / 1000
+        case None: -1
+
+fn _started(path: text) -> SsodServerV1:
+    var srv = SsodServerV1.new("corp.local", "https://sso.corp.local", [1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32],
+        "sso.corp.local", ["https://caret.corp.local"]).unwrap()
+    val db = if file_exists(path): SsodAuthorityDbV1.open(path) else: SsodAuthorityDbV1.create(path)
+    srv.attach_db_v1(db.unwrap()).unwrap()
+    srv
+
+fn _median(all: [i64]) -> i64:
+    all.sorted()[all.len() as i64 / 2]
+
+fn main() -> i64:
+    if _cpu_us() < 0:
+        print "operation ends: no processor time on this host, nothing judged"
+        return 2
+    val dir = secure_temp_dir("/tmp", "ssod-ends-").unwrap()
+    val path = dir + "/authority.db"
+    var srv = _started(path)
+    srv.observe_clock_v1(_T).unwrap()
+    # The worst order for the queue: each one ends before those that are there.
+    for i in 0..SSOD_MAX_OPERATIONS_V1:
+        srv.store.record_leased_op_v1("operation-{i}", "d".repeat(64), "permit-{i}", 604800000 + (SSOD_MAX_OPERATIONS_V1 - i) * 1000)
+    srv.save_v1().unwrap()
+    var at = _cpu_us()
+    srv = _started(path)
+    print "a start with {srv.store.operation_ledger.len()} operations: {_cpu_us() - at} us processor"
+    at = _cpu_us()
+    var ends = OperationEndsV1.new()
+    for id in srv.store.operation_ledger.keys(): ends.extend(id, srv.store.operation_ends.end_of(id))
+    print "of that the order of the ends: {_cpu_us() - at} us"
+    # All of them end at once.
+    var now = _T
+    while now < _T + 604920 + SSOD_MAX_OPERATIONS_V1:
+        now = now + 700
+        srv.observe_clock_v1(now).unwrap()
+    srv.save_v1().unwrap()
+    var drops: [i64] = []
+    var saves: [i64] = []
+    while srv.store.operation_ledger.len() as i64 > 0 and drops.len() as i64 < 1000:
+        at = _cpu_us()
+        srv.store.drop_ended_operations_v1()
+        val dropped = _cpu_us()
+        srv.save_v1().unwrap()
+        drops.push(dropped - at)
+        saves.push(_cpu_us() - dropped)
+    val drop_us = _median(drops)
+    print "{drops.len()} requests until none is left: {drop_us} us processor each, at most {drops.sorted()[drops.len() as i64 - 1]}"
+    print "the save of each: {_median(saves)} us processor, at most {saves.sorted()[saves.len() as i64 - 1]} with a fold"
+    var wrong = 0
+    if drops.len() as i64 != 256 or drop_us > _LIMIT_US: wrong = 1
+    srv = _started(path)
+    if srv.store.operation_ledger.len() as i64 != 0: wrong = wrong + 1
+    if not dir_remove_all(dir): wrong = wrong + 1
+    print "operation ends: wrong={wrong}"
+    if wrong == 0: 0 else: 1

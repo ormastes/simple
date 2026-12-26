@@ -1,0 +1,78 @@
+#![allow(primitive_api)]  # Seconds and operation ids for the internal ssod ledger expiry heap
+# When the recorded operations of an authority store end, the earliest first.
+#
+# A binary heap: ends[i] is never after ends[2i+1] and ends[2i+2]. Moving an end
+# back changes `until` alone; the heap learns of it when the old end has come. So
+# each id is in the heap once, and nothing ever walks all of them.
+
+pub class OperationEndsV1:
+    until: Dict<text, i64>
+    ends: [i64]
+    ids: [text]
+
+    pub static fn new() -> OperationEndsV1:
+        OperationEndsV1(until: {}, ends: [], ids: [])
+
+    pub fn has(id: text) -> bool:
+        self.until.contains_key(id)
+
+    # 0 for an id without an end.
+    @allow(primitive_api)  # Seconds, as every clock of the store.
+    pub fn end_of(id: text) -> i64:
+        if self.until.contains_key(id): self.until[id] else: 0
+
+    # Gives `id` an end, or moves it back; an end never comes nearer.
+    @allow(primitive_api)  # Seconds, as every clock of the store.
+    pub me extend(id: text, end_sec: i64):
+        if self.until.contains_key(id):
+            if end_sec > self.until[id]: self.until[id] = end_sec
+            return
+        self.until[id] = end_sec
+        self.ends.push(end_sec)
+        self.ids.push(id)
+        var at = self.ends.len() as i64 - 1
+        while at > 0 and self.ends[(at - 1) / 2] > end_sec:
+            val parent = (at - 1) / 2
+            self.ends[at] = self.ends[parent]
+            self.ids[at] = self.ids[parent]
+            at = parent
+        self.ends[at] = end_sec
+        self.ids[at] = id
+
+    # Ids that have ended, which it forgets. Looks at no more than `most`, so
+    # there may be others: ask again.
+    @allow(primitive_api)  # Seconds, as every clock of the store; a number of rows.
+    pub me take_ended(now_sec: i64, most: i64) -> [text]:
+        var ended: [text] = []
+        for _step in 0..most:
+            if self.ends.len() as i64 == 0 or self.ends[0] > now_sec: break
+            val id = self.ids[0]
+            val until = self.until[id]
+            if until > now_sec:
+                self._sink(id, until)
+            else:
+                self.until.remove(id)
+                ended.push(id)
+                val last = self.ends.len() as i64 - 1
+                val last_end = self.ends[last]
+                val last_id = self.ids[last]
+                self.ends.pop()
+                self.ids.pop()
+                if last > 0: self._sink(last_id, last_end)
+        ended
+
+    # Puts this one in the place of the first and lets it sink to its own.
+    me _sink(id: text, end_sec: i64):
+        val count = self.ends.len() as i64
+        var at = 0
+        while 2 * at + 1 < count:
+            var child = 2 * at + 1
+            if child + 1 < count and self.ends[child + 1] < self.ends[child]: child = child + 1
+            if self.ends[child] >= end_sec: break
+            self.ends[at] = self.ends[child]
+            self.ids[at] = self.ids[child]
+            at = child
+        self.ends[at] = end_sec
+        self.ids[at] = id
+
+export OperationEndsV1
