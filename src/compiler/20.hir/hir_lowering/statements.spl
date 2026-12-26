@@ -1,4 +1,5 @@
 use compiler.hir.hir_lowering.type_equality.{hir_types_equal}
+use compiler.hir.hir_lowering.pattern_enum_substitution.{substitute_declared_pattern_type}
 use compiler.hir.hir_lowering.binding_types.{hir_binding_type_or_infer, hir_binding_direct_call_return_kind, hir_binding_method_call_return_kind, hir_binding_transparent_kind, hir_binding_try_payload, hir_binding_index_element, hir_const_type_settled, hir_binding_tuple_elements}
 # HIR Lowering - Statement Lowering
 #
@@ -654,6 +655,8 @@ impl HirLowering:
                     val fallback_type: HirType = if fallback.has_type_: fallback.type_ else: self.binding_kind_type(fallback.kind, span)
                     if binding_int_is_sized(sized_payload) and (hir_is_plain_int_literal(fallback.kind) or hir_types_equal(fallback_type, sized_payload)):
                         return sized_payload
+                    if not binding_type_is_unknown(sized_payload) and hir_const_type_settled(sized_payload) and hir_types_equal(fallback_type, sized_payload):
+                        return sized_payload
                     return unknown
                 val carrier: HirType = if left.has_type_ and hir_const_type_settled(left.type_):
                     left.type_
@@ -750,6 +753,8 @@ impl HirLowering:
             return declared_return
         if val instantiated_direct = self.instantiated_direct_call_return_kind(source_kind):
             return instantiated_direct
+        if val constructed_type = self.instantiated_constructor_type(source_kind, span):
+            return constructed_type
         if val instantiated_return = self.instantiated_method_call_return_kind(source_kind):
             return instantiated_return
         if val method_return = hir_binding_method_call_return_kind(source_kind, self.symbols):
@@ -1067,9 +1072,12 @@ impl HirLowering:
     fn binding_field_type(base_kind: HirExprKind, field_name: text, span: Span) -> HirType:
         val unknown = HirType(kind: HirTypeKind.Error, span: span)
         var owner_raw: i64 = -1
+        var owner_args: [HirType] = []
         val base_type: HirType = self.binding_kind_type(base_kind, span)
         match base_type.kind:
-            case HirTypeKind.Named(owner_id, _): owner_raw = owner_id.id
+            case HirTypeKind.Named(owner_id, args):
+                owner_raw = owner_id.id
+                owner_args = args
             case _: ()
         if owner_raw < 0:
             # A local built by a struct constructor call records only the
@@ -1080,7 +1088,15 @@ impl HirLowering:
                 if struct_symbol.is_valid(): owner_raw = struct_symbol.id
         if owner_raw < 0:
             return unknown
-        self.binding_declared_field_type(owner_raw, field_name, span)
+        val declared = self.binding_declared_field_type(owner_raw, field_name, span)
+        if owner_args.len() > 0:
+            val names = self.owner_type_param_names_raw(owner_raw)
+            if names.len() == owner_args.len():
+                val substituted = substitute_declared_pattern_type(declared, names, owner_args)
+                match substituted.kind:
+                    case HirTypeKind.Error: return declared
+                    case _: return substituted
+        declared
 
     # Settled element type `T` of an array/slice receiver `xs` (a typed
     # binding or a declared field such as `self.items`), Error otherwise.

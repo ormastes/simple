@@ -1,0 +1,145 @@
+# @cover src/compiler/20.hir/hir_lowering/binding_types.spl
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/expression_core.spl
+# @cover src/compiler/20.hir/hir_lowering/statements.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: type propagation through unwrap, coalesce, and generic constructors
+
+Prevention for `selfhosted_unwrapped_method_result_untyped_2026-12-23`:
+Covers additional unnamed-receiver and generic-wrapper forms on the pure-Simple
+HIR lowerer + HIR interpreter:
+- direct field reads without a local binding (`make().opt().unwrap().big >> 60u64`);
+- `Result<Rec, text>.unwrap()`, `Optional.unwrap_or(...)`, chained `??`, and
+  the fallback branch of `??`;
+- positional, nested, local-bound, and direct-field generic `G<T>` wrappers;
+- cross-module generic `G<T>` and `Maker` definitions (`run_together`);
+- signed `i64` fields staying signed behind `.unwrap()`, `??`, and `G.get()`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn source_file(name: text, content: text) -> SourceFile:
+    SourceFile(path: "{name}.spl", content: content, module_name: name)
+
+fn run_together(sources: [SourceFile]) -> text:
+    var modules: Dict<text, ParserModule> = {}
+    for file_ in sources:
+        val file: SourceFile = file_
+        modules[file.module_name] = parse_full_frontend(file.content, file.path, file.module_name, Logger(level: 0))
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowered: Dict<text, HirModule> = {}
+    for file_ in sources:
+        val file: SourceFile = file_
+        var lowering = hirlowering_for_module(file.path, surfaces)
+        lowered[file.module_name] = lowering.lower_parser_module_unstub(modules[file.module_name], lowered.len() == 0)
+        for err in lowering.errors:
+            if err.message.starts_with("[W-"): continue
+            return "hir:" + err.message
+    val none: Dict<text, HirModule> = {}
+    match InterpreterBackendImpl.new().interpret_hir_module_with_live_providers(lowered[sources[0].module_name], none, lowered):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(_): "other"
+        case Err(e): "err:" + e.message
+
+val SINGLE_MOD_PREV: text = r"""
+struct Rec:
+    big: u64
+
+struct SignedRec:
+    val_: i64
+
+class Maker:
+    n: i64
+
+class G<T>:
+    v: T
+
+impl Maker:
+    fn rec() -> Rec:
+        Rec(big: 18446744073709551615u64)
+    fn opt() -> Rec?:
+        Some(Rec(big: 18446744073709551615u64))
+    fn none_opt() -> Rec?:
+        None
+    fn res() -> Result<Rec, text>:
+        Ok(Rec(big: 18446744073709551615u64))
+    fn signed_opt() -> SignedRec?:
+        Some(SignedRec(val_: -16))
+
+impl<T> G<T>:
+    fn get() -> T:
+        self.v
+
+fn make() -> Maker:
+    Maker(n: 1)
+
+fn main() -> text:
+    val d_unwrap = make().opt().unwrap().big >> 60u64
+    val uor = make().none_opt().unwrap_or(Rec(big: 18446744073709551615u64))
+    val res_u = make().res().unwrap()
+    val chain_c = make().none_opt() ?? make().opt() ?? Rec(big: 1u64)
+    val fb_c = make().none_opt() ?? Rec(big: 18446744073709551615u64)
+    val pos_g = G(Maker(n: 1)).get().rec()
+    val nested_g = G(v: G(v: Maker(n: 1))).get().get().rec()
+    val local_g = G(v: Maker(n: 1))
+    val local_r = local_g.get().rec()
+    val field_g = G(v: Rec(big: 18446744073709551615u64)).v
+    val s1 = make().signed_opt().unwrap()
+    val s2 = make().signed_opt() ?? SignedRec(val_: 0)
+    val s3 = G(v: SignedRec(val_: -16)).get()
+    "{d_unwrap},{uor.big >> 60u64},{res_u.big >> 60u64},{chain_c.big >> 60u64},{fb_c.big >> 60u64}|{pos_g.big >> 60u64},{nested_g.big >> 60u64},{local_r.big >> 60u64},{field_g.big >> 60u64}|{s1.val_ >> 2},{s2.val_ >> 2},{s3.val_ >> 2}"
+"""
+
+describe "type propagation through unwrap, coalesce, and generic constructors prevention":
+    it "preserves u64 unsignedness and i64 signedness across direct, chained, Result, and generic forms":
+        step("Run single-module prevention matrix on pure-Simple HIR lowering + interpreter")
+        expect(run_together([source_file("main", SINGLE_MOD_PREV)])).to_equal(
+            "15,15,15,15,15|15,15,15,15|-4,-4,-4"
+        )
+
+    it "works across modules when generic wrapper and target types are imported":
+        step("Run cross-module unwrap, coalesce, and G<T>.get().rec() through HIR lowering + interpreter")
+        val defs = r"""
+pub struct Rec:
+    big: u64
+
+pub class Maker:
+    n: i64
+
+pub class G<T>:
+    v: T
+
+impl Maker:
+    pub fn rec() -> Rec:
+        Rec(big: 18446744073709551615u64)
+    pub fn opt() -> Rec?:
+        Some(Rec(big: 18446744073709551615u64))
+
+impl<T> G<T>:
+    pub fn get() -> T:
+        self.v
+
+pub fn make() -> Maker:
+    Maker(n: 1)
+"""
+        val caller = r"""
+use wrap_defs.{Rec, Maker, G, make}
+
+fn main() -> text:
+    val a = make().opt().unwrap()
+    val b = make().opt() ?? Rec(big: 1u64)
+    val c = G(v: Maker(n: 1)).get().rec()
+    "{a.big >> 60u64},{b.big >> 60u64},{c.big >> 60u64}"
+"""
+        expect(run_together([source_file("main", caller), source_file("wrap_defs", defs)])).to_equal("15,15,15")

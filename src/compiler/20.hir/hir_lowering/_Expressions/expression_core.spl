@@ -22,6 +22,7 @@ use compiler.hir.hir_lowering._Expressions.declared_enum_constructor.*
 use compiler.hir.hir_lowering._Expressions.accessor_forwarding.*
 use compiler.hir.hir_lowering.float_list_literal_v1.*
 use compiler.hir.hir_lowering._Expressions.collection_factory_types.{collection_factory_type_concrete}
+use compiler.hir.hir_lowering.binding_types.{hir_const_type_settled, hir_binding_receiver_method_return_kind}
 use compiler.hir.hir_lowering.pattern_enum_substitution.{substitute_declared_pattern_type, declared_pattern_slot_type_is_concrete, declared_pattern_slot_type_is_resolved}
 use compiler.hir.hir_lowering.type_equality.{hir_types_equal}
 use compiler.hir.hir_lowering._Expressions.cfg_when_marker.{cfg_when_marker_cond, cfg_when_chain_is_marker}
@@ -1059,12 +1060,16 @@ impl HirLowering:
         var base_type = base.type_
         if not base.has_type_:
             val base_symbol = _hir_expr_symbol_or_invalid(base.kind)
-            if not base_symbol.is_valid():
-                return declared
-            val symbol_type = self.symbols.get_symbol_type_raw(base_symbol.id)
-            if not symbol_type.?:
-                return declared
-            base_type = symbol_type.unwrap()
+            if base_symbol.is_valid():
+                val symbol_type = self.symbols.get_symbol_type_raw(base_symbol.id)
+                if not symbol_type.?:
+                    return declared
+                base_type = symbol_type.unwrap()
+            else:
+                val inferred_base = self.binding_kind_type(base.kind, base.span)
+                match inferred_base.kind:
+                    case HirTypeKind.Error | HirTypeKind.Infer(_, _): return declared
+                    case _: base_type = inferred_base
         match base_type.kind:
             case HirTypeKind.Named(owner, arguments):
                 if arguments.len() == 0:
@@ -1233,6 +1238,114 @@ impl HirLowering:
                 return self.struct_type_param_names_by_name[owner_name]
         empty
 
+    fn owner_field_types_raw(raw_owner_symbol_id: i64) -> Dict<text, HirType>?:
+        if val owner_symbol = self.symbols.get_symbol_raw(raw_owner_symbol_id):
+            val owner_name: text = owner_symbol.name
+            if val owner_module = owner_symbol.defining_module:
+                val canonical_name: text = owner_module + "." + owner_name
+                if self.struct_field_types_by_name.has(canonical_name):
+                    return Some(self.struct_field_types_by_name[canonical_name])
+            if self.struct_field_types_by_name.has(owner_name):
+                return Some(self.struct_field_types_by_name[owner_name])
+        None
+
+    fn owner_field_order_raw(raw_owner_symbol_id: i64) -> [text]:
+        var empty: [text] = []
+        if val owner_symbol = self.symbols.get_symbol_raw(raw_owner_symbol_id):
+            val owner_name: text = owner_symbol.name
+            if val owner_module = owner_symbol.defining_module:
+                val canonical_name: text = owner_module + "." + owner_name
+                if self.struct_field_order_by_name.has(canonical_name):
+                    return self.struct_field_order_by_name[canonical_name]
+            if self.struct_field_order_by_name.has(owner_name):
+                return self.struct_field_order_by_name[owner_name]
+        empty
+
+    fn instantiated_constructor_type(kind: HirExprKind, span: Span) -> HirType?:
+        """Return the concrete Named type of a struct/class constructor call
+        (`Rec(big: 1u64)`, `G(v: Maker(n: 1))`, `G<Maker>(v: m)`) or StructLit,
+        inferring generic type parameters from field arguments when omitted."""
+        match kind:
+            case HirExprKind.Call(callee, args, call_type_args):
+                val called = _hir_expr_symbol_or_invalid(callee.kind)
+                if not called.is_valid():
+                    return None
+                if self.symbols.record_owner_identity_scalar_raw(called.id) == "":
+                    return None
+                val names = self.owner_type_param_names_raw(called.id)
+                val applied: [HirType] = call_type_args
+                if names.len() == 0:
+                    if applied.len() != 0:
+                        return None
+                    return Some(HirType(kind: HirTypeKind.Named(called, []), span: span))
+                if applied.len() == names.len():
+                    for arg_ty in applied:
+                        if not declared_pattern_slot_type_is_resolved(arg_ty):
+                            return None
+                    return Some(HirType(kind: HirTypeKind.Named(called, applied), span: span))
+                if applied.len() != 0:
+                    return None
+                if val field_types = self.owner_field_types_raw(called.id):
+                    val field_order = self.owner_field_order_raw(called.id)
+                    var bindings: Dict<text, HirType> = {}
+                    var ai = 0
+                    while ai < args.len():
+                        val arg_t: HirCallArg = args[ai]
+                        var fname = ""
+                        if arg_t.has_name and arg_t.name != "":
+                            fname = arg_t.name
+                        elif ai < field_order.len():
+                            fname = field_order[ai]
+                        if fname != "" and field_types.has(fname):
+                            val declared_field_ty = field_types[fname]
+                            val actual_arg_ty = self.hir_arg_inferred_type_for_static_call(arg_t.value)
+                            bindings = self.hir_infer_type_param_bindings(declared_field_ty, actual_arg_ty, names, bindings)
+                        ai = ai + 1
+                    var actuals: [HirType] = []
+                    for tp_name in names:
+                        if not bindings.has(tp_name):
+                            return None
+                        val bound_ty = bindings[tp_name]
+                        if not declared_pattern_slot_type_is_resolved(bound_ty):
+                            return None
+                        actuals = actuals.push(bound_ty)
+                    return Some(HirType(kind: HirTypeKind.Named(called, actuals), span: span))
+            case HirExprKind.StructLit(declared_ty, fields):
+                match declared_ty.kind:
+                    case HirTypeKind.Named(owner, existing_args):
+                        val names = self.owner_type_param_names_raw(owner.id)
+                        val existing: [HirType] = existing_args
+                        if names.len() == 0:
+                            if existing.len() == 0:
+                                return Some(declared_ty)
+                            return None
+                        if existing.len() == names.len():
+                            for arg_ty in existing:
+                                if not declared_pattern_slot_type_is_resolved(arg_ty):
+                                    return None
+                            return Some(declared_ty)
+                        if existing.len() != 0:
+                            return None
+                        if val field_types = self.owner_field_types_raw(owner.id):
+                            var bindings: Dict<text, HirType> = {}
+                            for (fname, fval) in fields:
+                                if field_types.has(fname):
+                                    val declared_field_ty = field_types[fname]
+                                    val actual_arg_ty = self.hir_arg_inferred_type_for_static_call(fval)
+                                    bindings = self.hir_infer_type_param_bindings(declared_field_ty, actual_arg_ty, names, bindings)
+                            var actuals: [HirType] = []
+                            for tp_name in names:
+                                if not bindings.has(tp_name):
+                                    return None
+                                val bound_ty = bindings[tp_name]
+                                if not declared_pattern_slot_type_is_resolved(bound_ty):
+                                    return None
+                                actuals = actuals.push(bound_ty)
+                            return Some(HirType(kind: HirTypeKind.Named(owner, actuals), span: span))
+                    case _: ()
+            case _: ()
+        None
+
     fn instantiated_direct_call_return_kind(kind: HirExprKind) -> HirType?:
         """Instantiate a generic free/extern function's declared return type with explicit turbofish type_args or inferred argument types."""
         match kind:
@@ -1304,7 +1417,25 @@ impl HirLowering:
                                 match substituted.kind:
                                     case HirTypeKind.Error: return None
                                     case _: return Some(substituted)
-                        case _: ()
+                        case HirTypeKind.Optional(payload):
+                            if method == "unwrap" and hir_const_type_settled(payload):
+                                return Some(payload)
+                            if method == "unwrap_or" and args.len() == 1 and hir_const_type_settled(payload):
+                                val fb_ty = self.hir_arg_inferred_type_for_static_call(args[0].value)
+                                val sized_payload = hir_narrow_int_code(payload) != 0 or hir_type_is_u64(payload)
+                                if hir_types_equal(fb_ty, payload) or (sized_payload and hir_is_plain_int_literal(args[0].value.kind)):
+                                    return Some(payload)
+                        case HirTypeKind.Result(ok, _):
+                            if method == "unwrap" and hir_const_type_settled(ok):
+                                return Some(ok)
+                            if method == "unwrap_or" and args.len() == 1 and hir_const_type_settled(ok):
+                                val fb_ty = self.hir_arg_inferred_type_for_static_call(args[0].value)
+                                val sized_ok = hir_narrow_int_code(ok) != 0 or hir_type_is_u64(ok)
+                                if hir_types_equal(fb_ty, ok) or (sized_ok and hir_is_plain_int_literal(args[0].value.kind)):
+                                    return Some(ok)
+                        case _:
+                            if val builtin_ret = hir_binding_receiver_method_return_kind(owner_type, method, resolution, self.symbols):
+                                return Some(builtin_ret)
                 match resolution:
                     case MethodResolution.StaticMethod(owner_id, static_method_id):
                         if owner_id.is_valid() and static_method_id.is_valid():

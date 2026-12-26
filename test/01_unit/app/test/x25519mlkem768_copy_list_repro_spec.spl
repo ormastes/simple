@@ -1,0 +1,66 @@
+# @cover src/app/test/x25519mlkem768_candidate_batch_measurement.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Reproducer: x25519mlkem768_candidate_batch_measurement _copy_list avoids pushing Option into untyped list
+
+Reproducer for `src_test_measurement_pushes_option_into_untyped_list_2026-12-24`:
+Line 83 of `src/app/test/x25519mlkem768_candidate_batch_measurement.spl` pushed
+`values.get(index)` (an optional accessor) directly into an untyped `list`.
+Verifies the file parses cleanly, no longer pushes `values.get(index)` directly
+into an untyped list, and the `_copy_list` helper copies plain elements cleanly
+under the pure-Simple HIR lowerer + HIR interpreter.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_read}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn extract_copy_list_fn(source: text) -> text:
+    val start = source.index_of("fn _copy_list(")
+    val stop = source.index_of("fn _copy_bytes(")
+    if start < 0 or stop <= start:
+        return ""
+    source.substring(start, stop)
+
+fn run_hir_interp(source: text) -> text:
+    val ast = parse_full_frontend(source, "copy_list_repro.spl", "copy_list_repro", Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var lowering = HirLowering.with_filename("copy_list_repro.spl")
+    val hir = lowering.lower_module(ast)
+    for error in lowering.errors:
+        if error.message.starts_with("[W-"): continue
+        return "hir: " + error.message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "other"
+        case Err(e): "error: " + e.message
+
+describe "x25519mlkem768 measurement _copy_list reproducer":
+    it "parses the measurement module and removes untyped-list optional push from _copy_list":
+        step("Read and parse src/app/test/x25519mlkem768_candidate_batch_measurement.spl")
+        val source = file_read("src/app/test/x25519mlkem768_candidate_batch_measurement.spl")
+        val _ast = parse_full_frontend(source, "x25519mlkem768_candidate_batch_measurement.spl", "x25519mlkem768_candidate_batch_measurement", Logger(level: 0))
+        expect(parser_has_errors()).to_equal(false)
+        val helper = extract_copy_list_fn(source)
+        expect(helper).to_contain("fn _copy_list(values: list) -> list:")
+        expect(helper.contains("out.push(values.get(")).to_equal(false)
+
+    it "lowers and runs the module's _copy_list helper on plain byte values in the HIR interpreter":
+        step("Extract _copy_list from source and execute it through pure-Simple HIR lowering + interpreter")
+        val source = file_read("src/app/test/x25519mlkem768_candidate_batch_measurement.spl")
+        val helper = extract_copy_list_fn(source)
+        val driver = helper + r"""
+fn main() -> text:
+    val orig: list = [0, 1, 127, 255]
+    val copy = _copy_list(orig)
+    copy[0] = 99
+    "{orig.len()}:{copy.len()}:{orig[0]},{orig[1]},{orig[2]},{orig[3]}|{copy[0]},{copy[1]},{copy[2]},{copy[3]}"
+"""
+        expect(run_hir_interp(driver)).to_equal("4:4:0,1,127,255|99,1,127,255")
