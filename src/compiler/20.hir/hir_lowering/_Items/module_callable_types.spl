@@ -23,6 +23,7 @@ use compiler.hir.hir_lowering.types.{hir_type_env_get}
 use compiler.hir.hir_lowering._Items.module_reexport_materialization.{hir_surface_has_explicit_named_import_v1, hir_dependency_type_name, hir_dependency_is_builtin_type, hir_dependency_is_builtin_container}
 use compiler.hir.hir_lowering.context_helpers.*
 use compiler.hir.hir_lowering.module_surface.*
+use compiler.hir.hir_lowering.module_surface_semantic_projection.{CallbackArityScanV1, ast_scan_callback_param_arity_v1}
 use compiler.hir.hir_lowering.expressions.*
 use compiler.common.attributes.{parse_layout_attrs, parse_function_attrs, parse_export_attrs, parse_driver_manifest_attrs, parse_platform_attrs, parse_vhdl_hardware_attrs, vhdl_hardware_metadata_default, FunctionAttr, ExportAttr, DriverManifestAttr, DriverManifestAttrKind, VhdlHardwareMetadata}
 use compiler.common.dependency.visibility.{Visibility}
@@ -766,10 +767,10 @@ impl HirLowering:
             # like the generic/import cases above and the sibling
             # `declared_surface_callable_type` below.
             if not raw_param.has_type_:
-                # Only publish the dynamic signature when the body proves an
-                # Any callback tail. Other undeclared signatures retain their
+                # Only publish the dynamic signature when the body proves a
+                # callback parameter. Other undeclared signatures retain their
                 # existing inference path.
-                if self.dynamic_callback_function_type(fn_decl).is_none():
+                if not self.fn_has_dynamic_callback_param_v1(fn_decl):
                     self.written_any_unsafe_depth = saved_written_any_depth
                     return None
                 val callback_type = self.dynamic_callback_param_type(fn_decl, raw_param)
@@ -1347,19 +1348,37 @@ impl HirLowering:
             return HirType(kind: HirTypeKind.Any, span: fn_decl.span)
         None
 
+    me fn_has_dynamic_callback_param_v1(fn_decl: ParserFunction) -> bool:
+        for raw_param in fn_decl.params:
+            val param: Param = raw_param
+            if not param.has_type_ and not param.has_default:
+                if self.dynamic_callback_param_type(fn_decl, param).is_some():
+                    return true
+        false
+
     me dynamic_callback_param_type(fn_decl: ParserFunction, param: Param) -> HirType?:
-        if param.has_type_ or param.has_default:
+        if self.ambient_bootstrap_enabled() or param.has_type_ or param.has_default:
             return None
-        if val callback_type = self.dynamic_callback_function_type(fn_decl):
-            if val tail_expr = hir_ast_expr_statement_payload_v1(fn_decl.body.stmts[0].kind):
-                match tail_expr.kind:
-                    case ExprKind.Call(callee, _):
-                        match callee.kind:
-                            case ExprKind.Ident(name):
-                                if name == param.name: return callback_type
-                            case _: ()
-                    case _: ()
-        None
+        for raw_param in fn_decl.params:
+            val other: Param = raw_param
+            if not other.has_type_ and other.has_default:
+                return None
+        if fn_decl.body.stmts.len() == 0:
+            return None
+        val scan: CallbackArityScanV1 = ast_scan_callback_param_arity_v1(fn_decl.body, param)
+        if not scan.found or scan.conflict:
+            return None
+        var argument_types: [HirType] = []
+        var arg_i = 0
+        while arg_i < scan.arity:
+            argument_types = argument_types.push(HirType(kind: HirTypeKind.Any, span: scan.span))
+            arg_i = arg_i + 1
+        HirType(
+            kind: HirTypeKind.Function(
+                argument_types,
+                HirType(kind: HirTypeKind.Any, span: scan.span),
+                []),
+            span: scan.span)
 
     me dynamic_callback_function_type(fn_decl: ParserFunction) -> HirType?:
         # A default-Any parameter used as a callee has a dynamic Any result.

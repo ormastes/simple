@@ -1,0 +1,180 @@
+# @cover src/compiler/30.types/type_infer/inference_control.spl
+# @cover src/compiler/30.types/type_infer/inference_expr.spl
+# @cover src/compiler/30.types/type_infer/inference_expr_ops.spl
+# @cover src/compiler/35.semantics/narrowing.spl
+# @req REQ-SSPEC-UNIT
+# Bug: match_on_optional_without_empty_arm_not_reported_2026-12-26
+"""
+# W-MATCH-OPT-NO-EMPTY: match on an optional value with no arm for nil/None/_
+
+Matching on a `T?` (not `T??`, and not already narrowed non-nil by
+`if e == nil: return`, `if e != nil:`, `if e == None: return`, `if e.is_none(): return`,
+`if e.is_some():`, or `if e.?:`) with plain arms and no `nil`, `None`, or
+wildcard (`_`/binding) arm emits `[W-MATCH-OPT-NO-EMPTY]` as a counted warning.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.driver.hir_typecheck_consumer_v1.{collect_module_fn_value_receipt_v1, collect_module_typecheck_receipt_v1, HirTypecheckReceiptV1}
+use compiler.driver.driver_typecheck_severity.{TypecheckPassSeverity}
+use compiler.tools.lint.semantic_check.{simple_semantic_check_source}
+
+val MO_PRE =
+    "enum Color:\n" +
+    "    Red\n" +
+    "    Green\n" +
+    "    Blue\n" +
+    "fn maybe_color() -> Color?: Color.Red\n\n"
+
+fn mo_receipt(source: text) -> HirTypecheckReceiptV1:
+    var lowering = HirLowering.with_filename("mo.spl")
+    collect_module_fn_value_receipt_v1("mo", lowering.lower_module(parse_and_build_module(MO_PRE + source, "mo.spl")))
+
+fn mo_warnings(source: text) -> [text]:
+    mo_receipt(source).warnings.filter(\w: w.contains("[W-MATCH-OPT-NO-EMPTY]"))
+
+describe "[W-MATCH-OPT-NO-EMPTY] (match_on_optional_without_empty_arm_not_reported_2026-12-26)":
+    it "reports when matching a T? enum with plain variant arms and no empty/wildcard arm":
+        val src =
+            "fn f(e: Color?) -> text:\n" +
+            "    match e:\n" +
+            "        case Red: \"red\"\n" +
+            "        case Green: \"green\"\n" +
+            "        case Blue: \"blue\"\n"
+        val receipt = mo_receipt(src)
+        expect(receipt.errors.len()).to_equal(0)
+        val warns = receipt.warnings.filter(\w: w.contains("[W-MATCH-OPT-NO-EMPTY]"))
+        expect(warns.len()).to_equal(1)
+        expect(warns[0]).to_contain("Color?")
+
+    it "reports on scalar T? (i64?, text?, bool?) with plain literal arms and no empty/wildcard arm":
+        val src_int =
+            "fn f(x: i64?) -> text:\n" +
+            "    match x:\n" +
+            "        case 1: \"one\"\n" +
+            "        case 2: \"two\"\n"
+        val src_txt =
+            "fn f(s: text?) -> i64:\n" +
+            "    match s:\n" +
+            "        case \"a\": 1\n" +
+            "        case \"b\": 2\n"
+        val src_bool =
+            "fn f(b: bool?) -> i64:\n" +
+            "    match b:\n" +
+            "        case true: 1\n" +
+            "        case false: 0\n"
+        expect(mo_warnings(src_int).len()).to_equal(1)
+        expect(mo_warnings(src_txt).len()).to_equal(1)
+        expect(mo_warnings(src_bool).len()).to_equal(1)
+
+    it "reports on an unannotated local inferred to be T?":
+        val src =
+            "fn f() -> text:\n" +
+            "    val e = maybe_color()\n" +
+            "    match e:\n" +
+            "        case Color.Red: \"red\"\n" +
+            "        case Color.Green: \"green\"\n" +
+            "        case Color.Blue: \"blue\"\n"
+        expect(mo_warnings(src).len()).to_equal(1)
+
+    it "is silent after `if e == nil: return`, inside `if e != nil:`, and after `if e == None: return`":
+        val guard_eq_nil =
+            "fn f(e: Color?) -> text:\n" +
+            "    if e == nil: return \"early\"\n" +
+            "    match e:\n" +
+            "        case Red: \"red\"\n" +
+            "        case Green: \"green\"\n" +
+            "        case Blue: \"blue\"\n"
+        val guard_neq_nil =
+            "fn f(e: Color?) -> text:\n" +
+            "    if e != nil:\n" +
+            "        return match e:\n" +
+            "            case Red: \"red\"\n" +
+            "            case Green: \"green\"\n" +
+            "            case Blue: \"blue\"\n" +
+            "    \"early\"\n"
+        val guard_eq_none =
+            "fn f(e: Color?) -> text:\n" +
+            "    if e == None: return \"early\"\n" +
+            "    match e:\n" +
+            "        case Red: \"red\"\n" +
+            "        case Green: \"green\"\n" +
+            "        case Blue: \"blue\"\n"
+        val guard_is_none =
+            "fn f(e: Color?) -> text:\n" +
+            "    if e.is_none(): return \"early\"\n" +
+            "    match e:\n" +
+            "        case Red: \"red\"\n" +
+            "        case Green: \"green\"\n" +
+            "        case Blue: \"blue\"\n"
+        val guard_is_some =
+            "fn f(e: Color?) -> text:\n" +
+            "    if e.is_some():\n" +
+            "        return match e:\n" +
+            "            case Red: \"red\"\n" +
+            "            case Green: \"green\"\n" +
+            "            case Blue: \"blue\"\n" +
+            "    \"early\"\n"
+        expect(mo_warnings(guard_eq_nil).len()).to_equal(0)
+        expect(mo_warnings(guard_neq_nil).len()).to_equal(0)
+        expect(mo_warnings(guard_eq_none).len()).to_equal(0)
+        expect(mo_warnings(guard_is_none).len()).to_equal(0)
+        expect(mo_warnings(guard_is_some).len()).to_equal(0)
+
+    it "is silent when nil, None, wildcard (_), or binding arm handles absence":
+        val with_nil =
+            "fn f(e: Color?) -> text:\n" +
+            "    match e:\n" +
+            "        case Red: \"red\"\n" +
+            "        case nil: \"nil\"\n"
+        val with_none =
+            "fn f(e: Color?) -> text:\n" +
+            "    match e:\n" +
+            "        case Red: \"red\"\n" +
+            "        case None: \"none\"\n"
+        val with_wild =
+            "fn f(e: Color?) -> text:\n" +
+            "    match e:\n" +
+            "        case Red: \"red\"\n" +
+            "        case _: \"other\"\n"
+        val with_bind =
+            "fn f(x: i64?) -> text:\n" +
+            "    match x:\n" +
+            "        case 1: \"one\"\n" +
+            "        case other: \"other\"\n"
+        expect(mo_warnings(with_nil).len()).to_equal(0)
+        expect(mo_warnings(with_none).len()).to_equal(0)
+        expect(mo_warnings(with_wild).len()).to_equal(0)
+        expect(mo_warnings(with_bind).len()).to_equal(0)
+
+    it "leaves T?? unchanged (silent)":
+        val nested_opt =
+            "fn f(e: Color??) -> text:\n" +
+            "    match e:\n" +
+            "        case Some(_): \"some\"\n" +
+            "        case None: \"none\"\n"
+        val nested_plain =
+            "fn f(x: i64??) -> text:\n" +
+            "    match x:\n" +
+            "        case 1: \"one\"\n" +
+            "        case 2: \"two\"\n"
+        expect(mo_warnings(nested_opt).len()).to_equal(0)
+        expect(mo_warnings(nested_plain).len()).to_equal(0)
+
+    it "is emitted as a warning (not error) in both strict typecheck and semantic_check":
+        val src =
+            "fn f(e: Color?) -> text:\n" +
+            "    match e:\n" +
+            "        case Red: \"red\"\n" +
+            "        case Green: \"green\"\n" +
+            "        case Blue: \"blue\"\n"
+        var lowering = HirLowering.with_filename("mo.spl")
+        val hir = lowering.lower_module(parse_and_build_module(MO_PRE + src, "mo.spl"))
+        val strict = collect_module_typecheck_receipt_v1("mo", hir, TypecheckPassSeverity.Deny)
+        expect(strict.errors.len()).to_equal(0)
+        expect(strict.warnings.filter(\w: w.contains("[W-MATCH-OPT-NO-EMPTY]")).len()).to_equal(1)
+        val checked = simple_semantic_check_source(MO_PRE + src, "mo.spl")
+        expect(checked.diagnostics.len()).to_equal(0)
+        expect(checked.warnings.filter(\w: w.contains("[W-MATCH-OPT-NO-EMPTY]")).len()).to_equal(1)
