@@ -1017,6 +1017,39 @@ impl HmInferContext:
             case Or(patterns): patterns.any(\p: self.is_option_pattern(p))
             case _: false
 
+    fn enum_slot_pattern_binds_only_v1(pattern: HirPattern, slot_sym_id: i64) -> bool:
+        """True when `pattern` is `Enum(_, _, Some(Tuple/Struct))` containing
+        exactly one immutable `Binding` equal to `slot_sym_id` and all sibling
+        slots `Wildcard`."""
+        match pattern.kind:
+            case HirPatternKind.Enum(_, _, payload):
+                if val data = payload:
+                    var bound_count = 0
+                    match data:
+                        case HirPatternPayload.Tuple(parts):
+                            for raw_part in parts:
+                                val part: HirPattern = raw_part
+                                match part.kind:
+                                    case HirPatternKind.Wildcard: ()
+                                    case HirPatternKind.Binding(bound_sym, mutable):
+                                        if mutable or bound_sym.id != slot_sym_id:
+                                            return false
+                                        bound_count = bound_count + 1
+                                    case _: return false
+                        case HirPatternPayload.Struct(fields):
+                            for pair in fields:
+                                val part: HirPattern = pair.1
+                                match part.kind:
+                                    case HirPatternKind.Wildcard: ()
+                                    case HirPatternKind.Binding(bound_sym, mutable):
+                                        if mutable or bound_sym.id != slot_sym_id:
+                                            return false
+                                        bound_count = bound_count + 1
+                                    case _: return false
+                    return bound_count == 1
+                false
+            case _: false
+
     fn is_enum_slot_extraction_match_v1(arms: [HirMatchArm]) -> bool:
         """True for the synthetic two-arm shape HIR `enum_payload_extract` builds:
         `case V(.., __mp_enum_slot, ..): __mp_enum_slot` / `case _: nil`.
@@ -1028,9 +1061,6 @@ impl HmInferContext:
         val miss: HirMatchArm = arms[1]
         if hit.has_guard or miss.has_guard:
             return false
-        match hit.pattern.kind:
-            case HirPatternKind.Enum(_, _, _): ()
-            case _: return false
         match miss.pattern.kind:
             case HirPatternKind.Wildcard: ()
             case _: return false
@@ -1043,7 +1073,7 @@ impl HmInferContext:
             return false
         match hit.body.value.kind:
             case HirExprKind.Var(slot_sym):
-                self.symbol_names.contains_key(slot_sym.id) and self.symbol_names[slot_sym.id] == "__mp_enum_slot"
+                self.synthetic_enum_slot_symbols.contains_key(slot_sym.id) and self.enum_slot_pattern_binds_only_v1(hit.pattern, slot_sym.id)
             case _: false
 
     fn match_pattern_handles_empty_v1(pattern: HirPattern) -> bool:
@@ -1369,6 +1399,10 @@ impl HmInferContext:
                             case _: false
                         if concrete:
                             self.bind_mono(symbol.id.to_text(), part.type_)
+                            self.optional_payload_symbols[symbol.id] = true
+                        elif self.synthetic_enum_slot_symbols.contains_key(symbol.id):
+                            val opt_ty = HirType(kind: HirTypeKind.Optional(self.fresh_var(part.span)), span: part.span)
+                            self.bind_mono(symbol.id.to_text(), opt_ty)
                             self.optional_payload_symbols[symbol.id] = true
                     case _: pass
             case Tuple(elements):
@@ -2036,6 +2070,8 @@ impl HmInferContext:
             val sym: HirSymbol = module.symbols.symbols[dk_9]
             self.register_symbol_mutability(sym.id.id, sym.is_mutable)
             self.symbol_names[sym.id.id] = sym.name
+            if sym.declaration_modifier_v1 == "synthetic_enum_slot":
+                self.synthetic_enum_slot_symbols[sym.id.id] = true
             self.note_declared_fn_symbol(sym, module.name, module.path)
             self.symbol_kinds[sym.id.id] = match sym.kind:
                 case SymbolKind.Struct: "struct"

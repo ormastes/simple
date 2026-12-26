@@ -4,9 +4,13 @@ Regression: HIR `enum_payload_extract` synthesizes a two-arm match
 `case V(.., __mp_enum_slot, ..): __mp_enum_slot` / `case _: nil` when an enum
 pattern appears inside a tuple/struct/array match. The `case _: nil` fallback
 is unreachable (guarded by `enum_variant_test`), so HM type inference must not
-widen the extracted payload binding to `Optional(_)`, while preserving real
-`optional value of type` diagnostics for genuinely optional payload fields and
-user-written `case _: nil` matches.
+widen the extracted payload binding to `Optional(_)`, while:
+- keying detection on the synthetic `declaration_modifier_v1` marker and
+  exact single-binding payload shape (never spoofable by user-written
+  `__mp_enum_slot`),
+- preserving optionality for both concrete and non-concrete `Optional(_)`
+  payload fields,
+- covering both `synthesize_expr` and `check_expr` directly.
 """
 
 # @tag: unit, compiler, type_infer, match, enum
@@ -16,6 +20,7 @@ use compiler.common.config.{Logger}
 use compiler.frontend.frontend.{parse_full_frontend}
 use compiler.hir.hir_lowering.types.{HirLowering}
 use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_definitions.*
 use compiler.types.type_infer_types.{HmInferContext}
 use compiler.types.type_infer.context.*
 use compiler.types.type_infer.core.*
@@ -28,18 +33,19 @@ use compiler.types.type_infer.inference_expr_ops.*
 use compiler.types.type_infer.inference_effects.*
 use compiler.types.type_infer.traits.*
 
-fn enum_slot_errors(src: text) -> [text]:
+fn lower_and_infer(src: text) -> (HirModule, HmInferContext):
     val module = parse_full_frontend(src, "enum_slot.spl", "enum_slot.spl", Logger(level: 0))
     var hl = HirLowering.with_filename("enum_slot.spl")
     val hir = hl.lower_module(module)
     var ctx = HmInferContext.with_builtins()
     ctx.infer_module(hir)
+    (hir, ctx)
+
+fn enum_slot_errors(src: text) -> [text]:
+    val (_, ctx) = lower_and_infer(src)
     var out: [text] = []
     for e in ctx.errors:
-        match e:
-            case Other(msg, _):
-                out = out.push(msg)
-            case _: ()
+        out = out.push(e.message(ctx.symbol_names))
     out
 
 fn has_optional_value_error(errs: [text]) -> bool:
@@ -47,6 +53,55 @@ fn has_optional_value_error(errs: [text]) -> bool:
         if msg.contains("optional value of type"):
             return true
     false
+
+fn find_enum_slot_match_in_expr(ctx: HmInferContext, expr: HirExpr) -> HirExpr?:
+    match expr.kind:
+        case HirExprKind.MatchCase(scrutinee, arms):
+            if ctx.is_enum_slot_extraction_match_v1(arms):
+                return Some(expr)
+            if val found = find_enum_slot_match_in_expr(ctx, scrutinee):
+                return Some(found)
+            for raw_arm in arms:
+                val arm: HirMatchArm = raw_arm
+                if val found = find_enum_slot_match_in_block(ctx, arm.body):
+                    return Some(found)
+            None
+        case HirExprKind.If(cond, then_, else_):
+            if val found = find_enum_slot_match_in_expr(ctx, cond):
+                return Some(found)
+            if val found = find_enum_slot_match_in_block(ctx, then_):
+                return Some(found)
+            if val else_blk = else_:
+                return find_enum_slot_match_in_block(ctx, else_blk)
+            None
+        case HirExprKind.Block(block):
+            find_enum_slot_match_in_block(ctx, block)
+        case HirExprKind.Return(val_opt):
+            if val inner = val_opt:
+                return find_enum_slot_match_in_expr(ctx, inner)
+            None
+        case _: None
+
+fn find_enum_slot_match_in_block(ctx: HmInferContext, block: HirBlock) -> HirExpr?:
+    for raw_stmt in block.stmts:
+        val stmt: HirStmt = raw_stmt
+        match stmt.kind:
+            case HirStmtKind.Let(_, _, init):
+                if val found = find_enum_slot_match_in_expr(ctx, init):
+                    return Some(found)
+            case HirStmtKind.Expr(e):
+                if val found = find_enum_slot_match_in_expr(ctx, e):
+                    return Some(found)
+            case HirStmtKind.Assign(_, _, value):
+                if val found = find_enum_slot_match_in_expr(ctx, value):
+                    return Some(found)
+            case HirStmtKind.Block(inner):
+                if val found = find_enum_slot_match_in_block(ctx, inner):
+                    return Some(found)
+            case _: ()
+    if block.has:
+        return find_enum_slot_match_in_expr(ctx, block.value)
+    None
 
 describe "enum_payload_extract synthetic match typing":
     it "accepts non-optional enum payload extracted in a tuple match (with and without optional sibling field)":
@@ -70,26 +125,62 @@ describe "enum_payload_extract synthetic match typing":
         expect(has_optional_value_error(errs)).to_equal(false)
         expect(errs.len()).to_equal(0)
 
-    it "accepts non-optional enum payload extracted in a tuple match in check mode":
+    it "checks the lowered synthetic enum_payload_extract MatchCase directly in check_expr":
         val src = (
             "struct Elem:\n" +
             "    id: i64\n\n" +
             "enum Kind:\n" +
             "    Array(element: Elem, size: i64)\n" +
             "    Int(bits: i64, signed: bool)\n\n" +
-            "fn extract_tail(a: Kind, b: Kind) -> Elem:\n" +
-            "    val fallback = Elem(id: 0)\n" +
+            "fn extract_plain(a: Kind, b: Kind) -> Elem:\n" +
             "    match (a, b):\n" +
-            "        case (Kind.Array(element, _), Kind.Int(_, _)):\n" +
-            "            val out: Elem = element\n" +
-            "            out\n" +
-            "        case _: fallback\n"
+            "        case (Kind.Array(element, _), Kind.Int(_, _)): return element\n" +
+            "        case _: return Elem(id: 0)\n"
         )
-        val errs = enum_slot_errors(src)
-        expect(has_optional_value_error(errs)).to_equal(false)
-        expect(errs.len()).to_equal(0)
+        val res_pair = lower_and_infer(src)
+        val hir = res_pair.0
+        var ctx = res_pair.1
+        expect(ctx.errors.len()).to_equal(0)
+        var elem_sym_id = -1
+        for s in hir.structs.values():
+            if s.name == "Elem":
+                elem_sym_id = s.symbol.id
+        expect(elem_sym_id).to_be_greater_than(-1)
+        var slot_match: HirExpr? = None
+        var fn_ref: HirFunction? = None
+        for f in hir.functions.values():
+            if f.name == "extract_plain":
+                fn_ref = Some(f)
+                slot_match = find_enum_slot_match_in_block(ctx, f.body)
+        expect(slot_match != None).to_equal(true)
+        if val target_fn = fn_ref:
+            for p in target_fn.params:
+                ctx.bind_mono(p.symbol.id.to_text(), p.type_)
+            if val target_match = slot_match:
+                match target_match.kind:
+                    case HirExprKind.MatchCase(scrutinee, _):
+                        match scrutinee.kind:
+                            case HirExprKind.Index(base, _):
+                                match base.kind:
+                                    case HirExprKind.Var(scrut_sym):
+                                        if target_fn.params.len() >= 2:
+                                            val tup_ty = HirType(kind: HirTypeKind.Tuple([target_fn.params[0].type_, target_fn.params[1].type_]), span: target_match.span)
+                                            ctx.bind_mono(scrut_sym.id.to_text(), tup_ty)
+                                    case _: ()
+                            case HirExprKind.Var(scrut_sym):
+                                if target_fn.params.len() > 0:
+                                    ctx.bind_mono(scrut_sym.id.to_text(), target_fn.params[0].type_)
+                            case _: ()
+                    case _: ()
+                val elem_ty = HirType(kind: HirTypeKind.Named(SymbolId(id: elem_sym_id), []), span: target_match.span)
+                val check_res = ctx.check_expr(target_match, elem_ty)
+                val ok = match check_res:
+                    case Ok(_): true
+                    case Err(_): false
+                expect(ok).to_equal(true)
+                expect(ctx.errors.len()).to_equal(0)
 
-    it "still rejects a genuinely optional enum payload field extracted in a tuple match":
+    it "still rejects a concrete optional enum payload field extracted in a tuple match":
         val src = (
             "struct Elem:\n" +
             "    id: i64\n\n" +
@@ -103,6 +194,66 @@ describe "enum_payload_extract synthetic match typing":
         )
         val errs = enum_slot_errors(src)
         expect(has_optional_value_error(errs)).to_equal(true)
+
+    it "still rejects non-concrete optional enum payload fields extracted in a tuple match":
+        val src = (
+            "struct Box<T>:\n" +
+            "    val_: T\n\n" +
+            "enum Kind:\n" +
+            "    WithList(xs: [i64]?)\n" +
+            "    WithPair(pair: (i64, i64)?)\n" +
+            "    WithBox(boxed: Box<i64>?)\n" +
+            "    Int(bits: i64)\n\n" +
+            "fn leak_list(a: Kind, b: Kind) -> [i64]:\n" +
+            "    match (a, b):\n" +
+            "        case (Kind.WithList(xs), Kind.Int(_)): return xs\n" +
+            "        case _: return []\n\n" +
+            "fn leak_pair(a: Kind, b: Kind) -> (i64, i64):\n" +
+            "    match (a, b):\n" +
+            "        case (Kind.WithPair(pair), Kind.Int(_)): return pair\n" +
+            "        case _: return (0, 0)\n\n" +
+            "fn leak_box(a: Kind, b: Kind) -> Box<i64>:\n" +
+            "    match (a, b):\n" +
+            "        case (Kind.WithBox(boxed), Kind.Int(_)): return boxed\n" +
+            "        case _: return Box(val_: 0)\n"
+        )
+        val errs = enum_slot_errors(src)
+        expect(has_optional_value_error(errs)).to_equal(true)
+        var opt_count = 0
+        for msg in errs:
+            if msg.contains("optional value of type"):
+                opt_count = opt_count + 1
+        expect(opt_count).to_be_greater_than(2)
+
+    it "handles struct-payload enum variants cleanly (non-optional accepted, optional rejected)":
+        val src_ok = (
+            "struct Elem:\n" +
+            "    id: i64\n\n" +
+            "enum Kind:\n" +
+            "    Rec(element: Elem, size: i64?)\n" +
+            "    Int(bits: i64)\n\n" +
+            "fn extract_rec(a: Kind, b: Kind) -> Elem:\n" +
+            "    match (a, b):\n" +
+            "        case (Kind.Rec(element: el, size: _), Kind.Int(_)): return el\n" +
+            "        case _: return Elem(id: 0)\n"
+        )
+        val errs_ok = enum_slot_errors(src_ok)
+        expect(has_optional_value_error(errs_ok)).to_equal(false)
+        expect(errs_ok.len()).to_equal(0)
+
+        val src_bad = (
+            "struct Elem:\n" +
+            "    id: i64\n\n" +
+            "enum Kind:\n" +
+            "    Rec(element: Elem, size: i64?)\n" +
+            "    Int(bits: i64)\n\n" +
+            "fn leak_rec_opt(a: Kind, b: Kind) -> i64:\n" +
+            "    match (a, b):\n" +
+            "        case (Kind.Rec(element: _, size: sz), Kind.Int(_)): return sz\n" +
+            "        case _: return 0\n"
+        )
+        val errs_bad = enum_slot_errors(src_bad)
+        expect(has_optional_value_error(errs_bad)).to_equal(true)
 
     it "accepts Option.Some payload extracted inside a tuple match":
         val src = (
@@ -129,3 +280,37 @@ describe "enum_payload_extract synthetic match typing":
         )
         val errs = enum_slot_errors(src)
         expect(has_optional_value_error(errs)).to_equal(true)
+
+    it "rejects user-written __mp_enum_slot spoofing via parameter or pattern binding":
+        val src_param = (
+            "struct Elem:\n" +
+            "    id: i64\n\n" +
+            "enum Kind:\n" +
+            "    Array(element: Elem, size: i64)\n" +
+            "    Other\n\n" +
+            "fn spoof_param(k: Kind, __mp_enum_slot: Elem) -> Elem:\n" +
+            "    match k:\n" +
+            "        case Kind.Other: __mp_enum_slot\n" +
+            "        case _: nil\n"
+        )
+        val errs_param = enum_slot_errors(src_param)
+        expect(errs_param.len()).to_be_greater_than(0)
+        var param_rejected_opt = false
+        for msg in errs_param:
+            if msg.contains("optional value of type") or (msg.contains("expected Elem") and msg.contains("?")):
+                param_rejected_opt = true
+        expect(param_rejected_opt).to_equal(true)
+
+        val src_bind = (
+            "struct Elem:\n" +
+            "    id: i64\n\n" +
+            "enum Kind:\n" +
+            "    Array(element: Elem, size: i64)\n" +
+            "    Other\n\n" +
+            "fn spoof_bind(k: Kind) -> Elem:\n" +
+            "    match k:\n" +
+            "        case Kind.Array(__mp_enum_slot, _): __mp_enum_slot\n" +
+            "        case _: nil\n"
+        )
+        val errs_bind = enum_slot_errors(src_bind)
+        expect(has_optional_value_error(errs_bind)).to_equal(true)
