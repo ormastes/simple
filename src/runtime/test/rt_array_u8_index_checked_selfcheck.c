@@ -107,7 +107,7 @@ static void expect_oob_trap(SplArray* array, int64_t idx, int64_t len, const cha
 }
 
 static void check_storage(SplArray* arr, const char* label) {
-    const uint8_t want[4] = { 10, 20, 30, 250 };
+    const uint8_t want[4] = { 10, 24, 30, 248 };
     for (int64_t i = 0; i < 4; i++) {
         CHECK(rt_array_u8_index_checked(arr, i) == want[i],
               "%s: idx %lld expected %u", label, (long long)i, (unsigned)want[i]);
@@ -121,7 +121,7 @@ static void check_storage(SplArray* arr, const char* label) {
 }
 
 int main(void) {
-    const uint8_t vals[4] = { 10, 20, 30, 250 };
+    const uint8_t vals[4] = { 10, 24, 30, 248 };
 
     /* 1. Packed BYTES [u8] */
     SplArray* bytes = rt_byte_array_new(4);
@@ -131,7 +131,7 @@ int main(void) {
 
     /* 2. Legacy rt_bytes_u8_at stays unchanged */
     CHECK(rt_bytes_u8_at(bytes, 0) == 10, "legacy pos 0");
-    CHECK(rt_bytes_u8_at(bytes, -1) == 250, "legacy neg -1");
+    CHECK(rt_bytes_u8_at(bytes, -1) == 248, "legacy neg -1");
     CHECK(rt_bytes_u8_at(bytes, -4) == 10, "legacy neg -4");
     CHECK(rt_bytes_u8_at(bytes, -5) == 0, "legacy oob -5 returns 0");
     CHECK(rt_bytes_u8_at(bytes, 4) == 0, "legacy oob 4 returns 0");
@@ -150,6 +150,17 @@ int main(void) {
     CHECK(tagged != NULL, "alloc tagged");
     for (int i = 0; i < 4; i++) CHECK(rt_array_push(tagged, rt_value_int(vals[i])), "push tagged %d", i);
     check_storage(tagged, "tagged");
+
+    /* 4b. Tagged array with boxed wide integers (HeapInt) */
+    SplArray* heap_ints = rt_array_new(2);
+    CHECK(heap_ints != NULL, "alloc heap_ints");
+    int64_t big_u = (int64_t)((1ULL << 62) | 0xF8ULL);
+    int64_t big_i = -(1LL << 62) + 24;
+    CHECK(rt_array_push(heap_ints, rt_value_u64(big_u)), "push wide u64");
+    CHECK(rt_array_push(heap_ints, rt_value_int_wide(big_i)), "push wide i64");
+    CHECK(rt_array_u8_index_checked(heap_ints, 0) == 0xF8, "wide u64 index 0");
+    CHECK(rt_array_u8_index_checked(heap_ints, 1) == 24, "wide i64 index 1");
+    CHECK(rt_array_u8_index_checked(heap_ints, -1) == 24, "wide i64 index -1");
 
     /* 5. Empty array and NULL handle */
     SplArray* empty = rt_byte_array_new(0);

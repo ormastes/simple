@@ -15137,7 +15137,7 @@ int64_t rt_array_u8_index_checked(SplArray* a, int64_t idx) {
     if (array->flags & RT_CORE_ARRAY_FLAG_U64_PACKED) {
         return ((const int64_t*)array->data)[resolved] & 0xff;
     }
-    return rt_core_as_int(((const int64_t*)array->data)[resolved]) & 0xff;
+    return rt_value_as_u64(((const int64_t*)array->data)[resolved]) & 0xff;
 }
 
 /* Little-endian load of `width` bytes at `idx` (negative idx counts from the
