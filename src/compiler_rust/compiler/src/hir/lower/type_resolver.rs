@@ -532,18 +532,24 @@ impl Lowerer {
             }
             Type::Function { params, ret } => {
                 let mut param_ids = Vec::new();
+                let mut borrowed = Vec::with_capacity(params.len());
                 for p in params {
-                    param_ids.push(self.resolve_type(p)?);
+                    param_ids.push(self.signature_param_type(Some(p)));
+                    borrowed.push(Self::borrowed_param_of_type(p, &[]));
                 }
                 let ret_id = if let Some(r) = ret {
                     self.resolve_type(r)?
                 } else {
                     TypeId::VOID
                 };
-                Ok(self.module.types.register(HirType::Function {
+                let fn_ty = self.module.types.register(HirType::Function {
                     params: param_ids,
                     ret: ret_id,
-                }))
+                });
+                if borrowed.iter().any(Option::is_some) {
+                    self.fn_type_borrowed_params.insert(fn_ty, borrowed);
+                }
+                Ok(fn_ty)
             }
             Type::Optional(inner) => {
                 let inner_id = self.resolve_type(inner)?;

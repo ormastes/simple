@@ -2069,6 +2069,7 @@ impl Lowerer {
         let local_idx = ctx.add_local(tmp_name.clone(), value.ty, simple_parser::ast::Mutability::Immutable);
         ctx.locals[local_idx].trait_dispatch_owner = Some(dispatch);
         let body = self.lower_method_call(&Expr::Identifier(tmp_name), method, args, ctx)?;
+        let body = self.write_back_borrowed_args(body, ctx);
         let ty = body.ty;
         Ok(Some(HirExpr {
             kind: HirExprKind::LetIn { local_idx, value: Box::new(value), body: Box::new(body) },
@@ -3197,7 +3198,7 @@ impl Lowerer {
         self.lookup_method_return_type_with_erased(recv_ty, method, false)
     }
 
-    fn lookup_method_return_type_with_erased(
+    pub(super) fn lookup_method_return_type_with_erased(
         &self,
         recv_ty: TypeId,
         method: &str,
@@ -4847,6 +4848,13 @@ impl Lowerer {
                     _ => Some(TypeId::I64),
                 },
                 "join" => Some(TypeId::STRING),
+                "concat" => match self.module.types.get(receiver.ty) {
+                    Some(HirType::Array { element, .. }) => {
+                        let element = *element;
+                        Some(self.module.types.register(HirType::Array { element, size: None }))
+                    }
+                    _ => Some(receiver.ty),
+                },
                 "slice" | "filter" => Some(receiver.ty),
                 // `concat` returns a new dynamic-length array of the same
                 // element type (strip any fixed size since the length grows).

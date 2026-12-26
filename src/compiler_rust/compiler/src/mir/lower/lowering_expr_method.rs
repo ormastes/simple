@@ -236,6 +236,7 @@ impl<'a> MirLowerer<'a> {
                     | TypeId::U16
                     | TypeId::U32
                     | TypeId::U64
+                    | TypeId::BOOL
             )
         {
             let needle = self.box_runtime_key_by_hir_type(arg_regs[0], args[0].ty)?;
@@ -1421,21 +1422,7 @@ impl<'a> MirLowerer<'a> {
             let receiver_reg = self.lower_expr(receiver)?;
 
             let raw_key_reg = self.lower_expr(&args[0])?;
-            let key_reg = if args[0].ty == TypeId::U64 {
-                self.box_u64_runtime_value(raw_key_reg)?
-            } else if needs_int_boxing(args[0].ty) {
-                self.with_func(|func, current_block| {
-                    let boxed = func.new_vreg();
-                    let block = func.block_mut(current_block).unwrap();
-                    block.instructions.push(MirInst::BoxInt {
-                        dest: boxed,
-                        value: raw_key_reg,
-                    });
-                    boxed
-                })?
-            } else {
-                raw_key_reg
-            };
+            let key_reg = self.box_runtime_key_by_hir_type(raw_key_reg, args[0].ty)?;
 
             let raw_value_reg = self.lower_expr(&args[1])?;
             let value_reg = if !value_is_heap && args[1].ty == TypeId::U64 {
@@ -1580,21 +1567,7 @@ impl<'a> MirLowerer<'a> {
             let receiver_reg = self.lower_expr(receiver)?;
 
             let raw_key_reg = self.lower_expr(&args[0])?;
-            let key_reg = if args[0].ty == TypeId::U64 {
-                self.box_u64_runtime_value(raw_key_reg)?
-            } else if needs_int_boxing(args[0].ty) {
-                self.with_func(|func, current_block| {
-                    let boxed = func.new_vreg();
-                    let block = func.block_mut(current_block).unwrap();
-                    block.instructions.push(MirInst::BoxInt {
-                        dest: boxed,
-                        value: raw_key_reg,
-                    });
-                    boxed
-                })?
-            } else {
-                raw_key_reg
-            };
+            let key_reg = self.box_runtime_key_by_hir_type(raw_key_reg, args[0].ty)?;
 
             // The interpreter (`interpreter_method/collections.rs` "get_or")
             // evaluates `default` EAGERLY, unconditionally, before checking

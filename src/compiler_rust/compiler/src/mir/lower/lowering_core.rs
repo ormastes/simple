@@ -2702,12 +2702,174 @@ impl<'a> MirLowerer<'a> {
         }
         let returning = self.returning_blocks()?;
         for block_id in returning {
+            if writebacks.len() == 1 {
+                self.emit_mut_array_writeback_branch(block_id, &writebacks[0])?;
+                continue;
+            }
+            // Snapshot every replaced `mut` array parameter before clearing any
+            // caller buffer, so exchanges like `(r, s) = (s, r)` do not read a
+            // buffer that an earlier writeback already overwrote.
             let mut tail = block_id;
+            let mut snapshots = Vec::with_capacity(writebacks.len());
             for wb in writebacks {
-                tail = self.emit_mut_array_writeback_branch(tail, wb)?;
+                let (next_tail, snap_local) = self.emit_mut_array_writeback_snapshot(tail, wb)?;
+                tail = next_tail;
+                snapshots.push(snap_local);
+            }
+            for (wb, snap_local) in writebacks.iter().zip(snapshots) {
+                tail = self.emit_mut_array_writeback_commit(tail, wb, snap_local)?;
             }
         }
         Ok(())
+    }
+
+    fn emit_mut_array_writeback_snapshot(
+        &mut self,
+        tail: BlockId,
+        wb: &MutArrayParamWriteback,
+    ) -> MirLowerResult<(BlockId, usize)> {
+        self.with_func(|func, _| {
+            let ret = func.block_mut(tail).unwrap().terminator.clone();
+            let snap_local = func.params.len() + func.locals.len();
+            func.locals.push(MirLocal {
+                name: format!("$mut_wb_snap_{snap_local}"),
+                ty: wb.ty,
+                kind: LocalKind::Local,
+                is_ghost: false,
+            });
+            let addr = func.new_vreg();
+            let current = func.new_vreg();
+            let distinct = func.new_vreg();
+            let snap_addr_then = func.new_vreg();
+            let snap_copy = func.new_vreg();
+            let snap_addr_else = func.new_vreg();
+            let zero = func.new_vreg();
+            let copy_block = func.new_block();
+            let keep_block = func.new_block();
+            let next = func.new_block();
+
+            let block = func.block_mut(tail).unwrap();
+            block.instructions.push(MirInst::LocalAddr {
+                dest: addr,
+                local_index: wb.local_idx,
+            });
+            block.instructions.push(MirInst::Load {
+                dest: current,
+                addr,
+                ty: wb.ty,
+            });
+            block.instructions.push(MirInst::BinOp {
+                dest: distinct,
+                op: BinOp::NotEq,
+                left: current,
+                right: wb.incoming,
+            });
+            block.terminator = Terminator::Branch {
+                cond: distinct,
+                then_block: copy_block,
+                else_block: keep_block,
+            };
+
+            let cb = func.block_mut(copy_block).unwrap();
+            cb.instructions.push(MirInst::Call {
+                dest: Some(snap_copy),
+                target: CallTarget::from_name("rt_array_copy"),
+                args: vec![current],
+            });
+            cb.instructions.push(MirInst::LocalAddr {
+                dest: snap_addr_then,
+                local_index: snap_local,
+            });
+            cb.instructions.push(MirInst::Store {
+                addr: snap_addr_then,
+                value: snap_copy,
+                ty: wb.ty,
+            });
+            cb.terminator = Terminator::Jump(next);
+
+            let kb = func.block_mut(keep_block).unwrap();
+            kb.instructions.push(MirInst::ConstInt { dest: zero, value: 0 });
+            kb.instructions.push(MirInst::LocalAddr {
+                dest: snap_addr_else,
+                local_index: snap_local,
+            });
+            kb.instructions.push(MirInst::Store {
+                addr: snap_addr_else,
+                value: zero,
+                ty: wb.ty,
+            });
+            kb.terminator = Terminator::Jump(next);
+
+            func.block_mut(next).unwrap().terminator = ret;
+            (next, snap_local)
+        })
+    }
+
+    fn emit_mut_array_writeback_commit(
+        &mut self,
+        tail: BlockId,
+        wb: &MutArrayParamWriteback,
+        snap_local: usize,
+    ) -> MirLowerResult<BlockId> {
+        self.with_func(|func, _| {
+            let ret = func.block_mut(tail).unwrap().terminator.clone();
+            let snap_addr = func.new_vreg();
+            let snap = func.new_vreg();
+            let zero = func.new_vreg();
+            let present = func.new_vreg();
+            let len_reg = func.new_vreg();
+            let commit_block = func.new_block();
+            let next = func.new_block();
+
+            let block = func.block_mut(tail).unwrap();
+            block.instructions.push(MirInst::LocalAddr {
+                dest: snap_addr,
+                local_index: snap_local,
+            });
+            block.instructions.push(MirInst::Load {
+                dest: snap,
+                addr: snap_addr,
+                ty: wb.ty,
+            });
+            block.instructions.push(MirInst::ConstInt { dest: zero, value: 0 });
+            block.instructions.push(MirInst::BinOp {
+                dest: present,
+                op: BinOp::NotEq,
+                left: snap,
+                right: zero,
+            });
+            block.terminator = Terminator::Branch {
+                cond: present,
+                then_block: commit_block,
+                else_block: next,
+            };
+
+            let cb = func.block_mut(commit_block).unwrap();
+            cb.instructions.push(MirInst::Call {
+                dest: None,
+                target: CallTarget::from_name("rt_array_clear"),
+                args: vec![wb.incoming],
+            });
+            cb.instructions.push(MirInst::Call {
+                dest: Some(len_reg),
+                target: CallTarget::from_name("rt_array_len"),
+                args: vec![snap],
+            });
+            cb.instructions.push(MirInst::Call {
+                dest: None,
+                target: CallTarget::from_name("rt_array_extend_i64"),
+                args: vec![wb.incoming, snap, len_reg],
+            });
+            cb.instructions.push(MirInst::Call {
+                dest: None,
+                target: CallTarget::from_name("rt_array_free"),
+                args: vec![snap],
+            });
+            cb.terminator = Terminator::Jump(next);
+
+            func.block_mut(next).unwrap().terminator = ret;
+            next
+        })
     }
 
     fn emit_mut_array_writeback_branch(

@@ -422,10 +422,11 @@ pub(in crate::codegen::llvm) fn llvm_rt_arg_is_tagged_value(
     }
     match rt_name {
         "rt_contains" => true,
-        "rt_get" => matches!(
+        "rt_get" | "rt_dict_remove" | "rt_collection_remove" => matches!(
             arg_ty,
             Some(
-                TypeId::I8
+                TypeId::BOOL
+                    | TypeId::I8
                     | TypeId::I16
                     | TypeId::I32
                     | TypeId::I64

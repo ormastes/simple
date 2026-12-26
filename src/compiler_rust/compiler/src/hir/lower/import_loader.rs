@@ -1807,13 +1807,16 @@ impl Lowerer {
                             })
                             .or_insert(ufcs_sig);
                         let fn_ty = self.module.types.register(HirType::Function { params, ret: ret_ty });
+                        let imported_borrowed = Self::borrowed_param_row(&func_def.params, &func_def.generic_params);
+                        if imported_borrowed.iter().any(Option::is_some) {
+                            self.fn_type_borrowed_params.insert(fn_ty, imported_borrowed.clone());
+                        }
                         self.imported_function_value_types.insert(func_def.name.clone(), fn_ty);
                         if !self.own_declared_function_names.contains(&func_def.name) {
                             let (type_row, opt_row, trait_row) =
                                 Self::imported_param_rows_with_traits(&func_def.params, &trait_names);
                             self.merge_fn_param_signature_rows(func_def.name.clone(), &type_row, &opt_row, &trait_row);
-                            let borrowed = Self::borrowed_param_row(&func_def.params, &func_def.generic_params);
-                            self.fn_param_borrowed.insert(func_def.name.clone(), borrowed.clone());
+                            self.fn_param_borrowed.insert(func_def.name.clone(), imported_borrowed.clone());
                             if self.dependency_import_depth == 0 {
                                 if let Some(mangled) = self
                                     .qualified_import_functions
@@ -1821,7 +1824,7 @@ impl Lowerer {
                                     .and_then(|functions| functions.get(&func_def.name))
                                     .cloned()
                                 {
-                                    self.fn_param_borrowed.insert(mangled.clone(), borrowed);
+                                    self.fn_param_borrowed.insert(mangled.clone(), imported_borrowed);
                                     self.merge_fn_param_signature_rows(mangled, &type_row, &opt_row, &trait_row);
                                 }
                             }

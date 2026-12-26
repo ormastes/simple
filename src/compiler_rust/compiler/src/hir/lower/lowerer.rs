@@ -338,6 +338,9 @@ pub struct Lowerer {
     pub(super) fn_param_bool: HashMap<String, Vec<bool>>,
     /// Which parameters of a function are `&mut`.
     pub(super) fn_param_borrowed: HashMap<String, Vec<Option<BorrowedParam>>>,
+    /// Which parameters of a function-typed value (`TypeId` of `HirType::Function`,
+    /// which is not interned) are `&mut`.
+    pub(super) fn_type_borrowed_params: HashMap<TypeId, Vec<Option<BorrowedParam>>>,
     /// The same for `Owner.method`, without `self`. Empty when two owners of
     /// one name disagree.
     pub(super) method_param_borrowed: HashMap<String, Vec<Option<BorrowedParam>>>,
@@ -791,6 +794,7 @@ impl Lowerer {
             imported_fn_param_names: HashMap::new(),
             fn_param_bool: HashMap::new(),
             fn_param_borrowed: HashMap::new(),
+            fn_type_borrowed_params: HashMap::new(),
             method_param_borrowed: HashMap::new(),
             fn_param_type_names: HashMap::new(),
             fn_param_optional_slots: HashMap::new(),
@@ -947,6 +951,7 @@ impl Lowerer {
             imported_fn_param_names: HashMap::new(),
             fn_param_bool: HashMap::new(),
             fn_param_borrowed: HashMap::new(),
+            fn_type_borrowed_params: HashMap::new(),
             method_param_borrowed: HashMap::new(),
             fn_param_type_names: HashMap::new(),
             fn_param_optional_slots: HashMap::new(),
@@ -1126,6 +1131,7 @@ impl Lowerer {
             imported_fn_param_names: HashMap::new(),
             fn_param_bool: HashMap::new(),
             fn_param_borrowed: HashMap::new(),
+            fn_type_borrowed_params: HashMap::new(),
             method_param_borrowed: HashMap::new(),
             fn_param_type_names: HashMap::new(),
             fn_param_optional_slots: HashMap::new(),

@@ -764,9 +764,25 @@ impl Lowerer {
     /// that an unannotated lambda left as `any` (or that carries only a
     /// suffix-guessed type) is an inference variable: it takes the other
     /// side's type. Every other position must be the same type.
+    /// Compare whether two `HirType::Function` types mark the same parameter
+    /// positions as `&mut` (absent row means no borrowed parameters).
+    pub(crate) fn borrowed_params_agree(&self, a: TypeId, b: TypeId) -> bool {
+        let ra = self.fn_type_borrowed_params.get(&a);
+        let rb = self.fn_type_borrowed_params.get(&b);
+        match (ra, rb) {
+            (None, None) => true,
+            (Some(x), Some(y)) => x.len() == y.len() && x.iter().zip(y.iter()).all(|(l, r)| l.is_some() == r.is_some()),
+            (Some(x), None) => x.iter().all(Option::is_none),
+            (None, Some(y)) => y.iter().all(Option::is_none),
+        }
+    }
+
     pub(crate) fn unify_fn_types(&mut self, a: TypeId, b: TypeId) -> Option<TypeId> {
         if a == b {
             return Some(a);
+        }
+        if !self.borrowed_params_agree(a, b) {
+            return None;
         }
         let (Some(HirType::Function { params: pa, ret: ra }), Some(HirType::Function { params: pb, ret: rb })) =
             (self.module.types.get(a).cloned(), self.module.types.get(b).cloned())
@@ -787,7 +803,18 @@ impl Lowerer {
         if params == pb && ret == rb {
             return Some(b);
         }
-        Some(self.module.types.register(HirType::Function { params, ret }))
+        let unified = self.module.types.register(HirType::Function { params, ret });
+        if let Some(row) = self
+            .fn_type_borrowed_params
+            .get(&a)
+            .or_else(|| self.fn_type_borrowed_params.get(&b))
+            .cloned()
+        {
+            if row.iter().any(Option::is_some) {
+                self.fn_type_borrowed_params.insert(unified, row);
+            }
+        }
+        Some(unified)
     }
 
     fn unify_fn_position(&mut self, x: TypeId, y: TypeId) -> Option<TypeId> {
@@ -881,6 +908,9 @@ impl Lowerer {
         if a == b {
             return true;
         }
+        if !self.borrowed_params_agree(a, b) {
+            return false;
+        }
         let (Some(HirType::Function { params: pa, ret: ra }), Some(HirType::Function { params: pb, ret: rb })) =
             (self.module.types.get(a), self.module.types.get(b))
         else {
@@ -926,7 +956,8 @@ impl Lowerer {
     /// Two function types with the same parameter and result types.
     pub(crate) fn fn_types_equal(&self, a: TypeId, b: TypeId) -> bool {
         let mut visited = std::collections::HashSet::new();
-        self.hir_types_structurally_equal(a, b, &mut visited, 0)
+        self.borrowed_params_agree(a, b)
+            && self.hir_types_structurally_equal(a, b, &mut visited, 0)
     }
 
     /// The signature of `e` when it is known to be a lambda closure: a lambda
