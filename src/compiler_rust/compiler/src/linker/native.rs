@@ -367,7 +367,13 @@ impl NativeLinker {
             #[cfg(target_arch = "x86_64")]
             cmd.arg("-arch").arg("x86_64");
             // Apple ld requires -platform_version: platform min_version sdk_version
-            cmd.arg("-platform_version").arg("macos").arg("11.0").arg(&sdk_version);
+            let min_version = macos_deployment_target_or_default(
+                std::env::var("MACOSX_DEPLOYMENT_TARGET").ok().as_deref(),
+            );
+            cmd.arg("-platform_version")
+                .arg("macos")
+                .arg(&min_version)
+                .arg(&sdk_version);
         }
 
         // Add linker-specific flags
@@ -1367,6 +1373,57 @@ int entry(void) { return 37; }
             .collect::<Vec<_>>();
         assert!(!unstripped_args.contains(&"--build-id=none".to_string()));
     }
+
+    #[test]
+    fn test_macos_deployment_target_or_default() {
+        assert_eq!(super::macos_deployment_target_or_default(None), "11.0");
+        assert_eq!(super::macos_deployment_target_or_default(Some("")), "11.0");
+        assert_eq!(super::macos_deployment_target_or_default(Some("   \t\n ")), "11.0");
+        assert_eq!(super::macos_deployment_target_or_default(Some("15.0")), "15.0");
+        assert_eq!(super::macos_deployment_target_or_default(Some(" 15.0 ")), "15.0");
+        assert_eq!(super::macos_deployment_target_or_default(Some("15.4.1")), "15.4.1");
+        assert_eq!(super::macos_deployment_target_or_default(Some("26.5")), "26.5");
+        assert_eq!(super::macos_deployment_target_or_default(Some("15")), "11.0");
+        assert_eq!(super::macos_deployment_target_or_default(Some("15.0.1.2")), "11.0");
+        assert_eq!(super::macos_deployment_target_or_default(Some("9.0")), "11.0");
+        assert_eq!(super::macos_deployment_target_or_default(Some("15.256")), "11.0");
+        assert_eq!(super::macos_deployment_target_or_default(Some("-Wl,-foo")), "11.0");
+    }
+}
+
+const DEFAULT_MACOS_DEPLOYMENT_TARGET: &str = "11.0";
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn macos_deployment_target_or_default(raw: Option<&str>) -> String {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return DEFAULT_MACOS_DEPLOYMENT_TARGET.to_string();
+    };
+    if is_valid_macos_deployment_target(trimmed) {
+        trimmed.to_string()
+    } else {
+        DEFAULT_MACOS_DEPLOYMENT_TARGET.to_string()
+    }
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn is_valid_macos_deployment_target(version: &str) -> bool {
+    let parts: Vec<&str> = version.split('.').collect();
+    if !matches!(parts.len(), 2 | 3) {
+        return false;
+    }
+    if !parts
+        .iter()
+        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    let Ok(major) = parts[0].parse::<u16>() else {
+        return false;
+    };
+    if major < 10 {
+        return false;
+    }
+    parts[1..].iter().all(|part| part.parse::<u8>().is_ok())
 }
 
 /// Import library written beside a GNU-PE DLL: `<dir>/libfoo.dll` -> `<dir>/foo.lib`
