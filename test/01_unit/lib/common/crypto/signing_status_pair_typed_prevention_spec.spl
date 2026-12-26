@@ -1,0 +1,70 @@
+# @cover src/lib/common/crypto/signature_sffi.spl
+# Prevention for signing_status_pair_untyped_native_2026-12-24:
+# ensures the four runtime-backed signing wrappers declare explicit `(i64, [u8])`
+# return types, unpack the runtime `[status, signature_or_nil]` descriptor in
+# one boundary helper, and reject every non-zero or corrupt status with Err.
+
+use std.spec.*
+use std.io_runtime.{file_read}
+use std.common.crypto.signature_sffi.{_unpack_sign_result, _checked_sign_result, _SIGN_STATUS_CORRUPT}
+
+describe "signing_status_pair_untyped_native prevention":
+    it "declares explicit (i64, [u8]) returns and [any]? externs in signature_sffi.spl":
+        val src = file_read("src/lib/common/crypto/signature_sffi.spl")
+        expect(src).to_contain("extern fn rt_rsa_sha256_sign_checked(pkcs8: [u8], message: [u8]) -> [any]?")
+        expect(src).to_contain("extern fn rt_rsa_sha512_sign_checked(pkcs8: [u8], message: [u8]) -> [any]?")
+        expect(src).to_contain("extern fn rt_ed25519_sign_checked(pkcs8: [u8], message: [u8]) -> [any]?")
+        expect(src).to_contain("extern fn rt_ecdsa_p256_sign_checked(pkcs8: [u8], message: [u8]) -> [any]?")
+        expect(src).to_contain("fn _rsa_sha256_sign_raw_checked(pkcs8: [u8], message: [u8]) -> (i64, [u8]):")
+        expect(src).to_contain("fn _rsa_sha512_sign_raw_checked(pkcs8: [u8], message: [u8]) -> (i64, [u8]):")
+        expect(src).to_contain("fn _ed25519_sign_raw_checked(pkcs8: [u8], message: [u8]) -> (i64, [u8]):")
+        expect(src).to_contain("fn _ecdsa_p256_sign_raw_checked(pkcs8: [u8], message: [u8]) -> (i64, [u8]):")
+        expect(src).to_contain("fn _checked_sign_result(desc: (i64, [u8]), algorithm: text) -> Result<[u8], text>:")
+
+    it "maps nil, malformed, and nil-status descriptors to corrupt status and Err":
+        val d_nil = _unpack_sign_result(nil)
+        expect(d_nil.0).to_equal(_SIGN_STATUS_CORRUPT)
+        expect(d_nil.1.len()).to_equal(0)
+        expect(_checked_sign_result(d_nil, "Ed25519").is_err()).to_equal(true)
+
+        val d_short = _unpack_sign_result([1])
+        expect(d_short.0).to_equal(_SIGN_STATUS_CORRUPT)
+        expect(_checked_sign_result(d_short, "Ed25519").is_err()).to_equal(true)
+
+        val d_nil_status = _unpack_sign_result([nil, nil])
+        expect(d_nil_status.0).to_equal(_SIGN_STATUS_CORRUPT)
+        expect(_checked_sign_result(d_nil_status, "ECDSA P-256").is_err()).to_equal(true)
+
+        val d_nil_payload = _unpack_sign_result([0, nil])
+        expect(d_nil_payload.0).to_equal(_SIGN_STATUS_CORRUPT)
+        expect(_checked_sign_result(d_nil_payload, "ECDSA P-256").is_err()).to_equal(true)
+
+    it "rejects every non-zero status code and empty success signature with Err":
+        val s1 = _checked_sign_result(_unpack_sign_result([1, nil]), "Ed25519")
+        expect(s1.is_err()).to_equal(true)
+        expect(s1.unwrap_err()).to_contain("malformed Ed25519 signing bridge input")
+
+        val s2 = _checked_sign_result(_unpack_sign_result([2, nil]), "ECDSA P-256")
+        expect(s2.is_err()).to_equal(true)
+        expect(s2.unwrap_err()).to_contain("invalid ECDSA P-256 private key")
+
+        val s3 = _checked_sign_result(_unpack_sign_result([3, nil]), "RSA SHA-256")
+        expect(s3.is_err()).to_equal(true)
+        expect(s3.unwrap_err()).to_contain("provider signing failure")
+
+        val s9 = _checked_sign_result(_unpack_sign_result([9, nil]), "RSA SHA-512")
+        expect(s9.is_err()).to_equal(true)
+        expect(s9.unwrap_err()).to_contain("unknown RSA SHA-512 signing status 9")
+
+        val s_empty = _checked_sign_result(_unpack_sign_result([0, []]), "Ed25519")
+        expect(s_empty.is_err()).to_equal(true)
+        expect(s_empty.unwrap_err()).to_contain("empty signature")
+
+    it "passes through a valid status-0 signature unchanged":
+        val sample: [u8] = [0xdeu8, 0xadu8, 0xbeu8, 0xefu8]
+        val d_ok = _unpack_sign_result([0, sample])
+        expect(d_ok.0).to_equal(0)
+        expect(d_ok.1).to_equal(sample)
+        val res = _checked_sign_result(d_ok, "Ed25519")
+        expect(res.is_ok()).to_equal(true)
+        expect(res.unwrap()).to_equal(sample)
