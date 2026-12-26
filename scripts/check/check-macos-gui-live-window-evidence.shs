@@ -4,6 +4,7 @@ set -eu
 ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
 cd "$ROOT_DIR"
 . "$ROOT_DIR/scripts/lib/simple-compiler-select.shs"
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$ROOT_DIR/scripts/lib/host.shs"
 
 BUILD_DIR="${BUILD_DIR:-build/tmp/macos_gui_live_window_evidence}"
 REPORT_PATH="${REPORT_PATH:-doc/09_report/macos_gui_live_window_evidence_$(date -u +%F).md}"
@@ -60,6 +61,7 @@ CAPTURE_PNG="$BUILD_DIR/simplegui-window.png"
 CAPTURE_BMP="$BUILD_DIR/simplegui-window.bmp"
 EVIDENCE_ENV="$BUILD_DIR/evidence.env"
 LAUNCH_LOG="$BUILD_DIR/launch.log"
+LAUNCH_PID_ENV="$BUILD_DIR/launched-pid.env"
 WINDOW_INFO="$BUILD_DIR/window.env"
 EVENT_EVIDENCE="$BUILD_DIR/native-events.env"
 LIVE_ARTIFACT="${MACOS_GUI_LIVE_WINDOW_ARTIFACT:-$BUILD_DIR/shared-mdi-live-window.smf}"
@@ -92,7 +94,7 @@ event_titlebar_click_events=0
 event_body_click_events=0
 
 mkdir -p "$BUILD_DIR" "$(dirname -- "$REPORT_PATH")"
-rm -f "$CAPTURE_PNG" "$CAPTURE_BMP" "$EVIDENCE_ENV" "$LAUNCH_LOG" "$WINDOW_INFO" "$EVENT_EVIDENCE" "$REPORT_PATH" "$gui_smf_artifact_contract_out" "$mdi_titlebar_contract_out" "$LIVE_ARTIFACT_LOG"
+rm -f "$CAPTURE_PNG" "$CAPTURE_BMP" "$EVIDENCE_ENV" "$LAUNCH_LOG" "$LAUNCH_PID_ENV" "$WINDOW_INFO" "$EVENT_EVIDENCE" "$REPORT_PATH" "$gui_smf_artifact_contract_out" "$mdi_titlebar_contract_out" "$LIVE_ARTIFACT_LOG"
 
 append_env() {
     env_key="$1"
@@ -121,6 +123,13 @@ host_os_name() {
         Darwin) echo "macos" ;;
         Linux) echo "linux" ;;
         *) uname -s | tr '[:upper:]' '[:lower:]' ;;
+    esac
+}
+
+resolve_launch_path() {
+    case "$1" in
+        ""|/*|*:*) printf '%s\n' "$1" ;;
+        *) printf '%s/%s\n' "$ROOT_DIR" "$1" ;;
     esac
 }
 
@@ -283,8 +292,20 @@ prepare_live_artifact() {
         return 1
     fi
     mv "$artifact_tmp" "$LIVE_ARTIFACT"
-    LIVE_LAUNCH_INPUT="$LIVE_ARTIFACT"
     LIVE_ARTIFACT_STATUS=compiled
+    _live_host_os=""
+    if _live_host_os="$(host_os 2>/dev/null)"; then :; else _live_host_os="unknown"; fi
+    _live_host_arch=""
+    if _live_host_arch="$(host_arch 2>/dev/null)"; then :; else _live_host_arch="unknown"; fi
+    if [ "$_live_host_os" = "macos" ] && { [ "$_live_host_arch" = "aarch64" ] || grep -Fq "holds code only and cannot be run" "$LIVE_ARTIFACT_LOG" 2>/dev/null; }; then
+        # Darwin/arm64 (and Mach-O code_only SMF output) cannot execute .smf
+        # images via smf_image_exec.spl (x86_64/ELF-only). Keep SMF packaging
+        # validation above and launch the .spl source in SimpleGui.app
+        # interpreter mode.
+        LIVE_LAUNCH_INPUT="$SAMPLE_SPL"
+    else
+        LIVE_LAUNCH_INPUT="$LIVE_ARTIFACT"
+    fi
     return 0
 }
 
@@ -387,8 +408,10 @@ set +e
 # This gate owns bounded window discovery below. Disable the launcher's
 # best-effort AppleScript nudge so an Accessibility prompt or unavailable
 # window cannot block before TIMEOUT_SECS starts.
-LAUNCH_PID_ENV="$BUILD_DIR/launched-pid.env"
-SIMPLE_GUI_RUN_SKIP_NUDGE=1 SIMPLE_GUI_LAUNCHED_PID_PATH="$LAUNCH_PID_ENV" SIMPLE_GUI_EVENT_EVIDENCE_PATH="$EVENT_EVIDENCE" SIMPLE_LIB="${SIMPLE_LIB:-src}" SIMPLE_TIMEOUT_SECONDS="${SIMPLE_TIMEOUT_SECONDS:-120}" \
+LAUNCH_PID_PATH_ABS="$(resolve_launch_path "$LAUNCH_PID_ENV")"
+EVENT_EVIDENCE_ABS="$(resolve_launch_path "$EVENT_EVIDENCE")"
+LAUNCH_SIMPLE_LIB="$(resolve_launch_path "${SIMPLE_LIB:-src}")"
+SIMPLE_GUI_RUN_SKIP_NUDGE=1 SIMPLE_EXECUTION_MODE="${SIMPLE_EXECUTION_MODE:-interpret}" SIMPLE_GUI_LAUNCHED_PID_PATH="$LAUNCH_PID_PATH_ABS" SIMPLE_GUI_EVENT_EVIDENCE_PATH="$EVENT_EVIDENCE_ABS" SIMPLE_LIB="$LAUNCH_SIMPLE_LIB" SIMPLE_TIMEOUT_SECONDS="${SIMPLE_TIMEOUT_SECONDS:-120}" \
     bash scripts/gui/gui-run.shs "$LIVE_LAUNCH_INPUT" >"$LAUNCH_LOG" 2>&1
 launch_code=$?
 set -e
@@ -399,7 +422,10 @@ fi
 
 target_pid=""
 if [ -f "$LAUNCH_PID_ENV" ]; then
-    target_pid="$(sed -n 's/^app_pid=//p' "$LAUNCH_PID_ENV" 2>/dev/null | head -n 1 || true)"
+    target_pid="$(sed -n 's/^launched_pid=//p' "$LAUNCH_PID_ENV" 2>/dev/null | tail -n 1)"
+    if [ -z "$target_pid" ]; then
+        target_pid="$(sed -n 's/^app_pid=//p' "$LAUNCH_PID_ENV" 2>/dev/null | tail -n 1)"
+    fi
 fi
 
 deadline=$(($(date +%s) + TIMEOUT_SECS))
