@@ -1,0 +1,65 @@
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# @req REQ-SSPEC-UNIT
+# Tracks: sort_by_key_function_not_refused_2026-12-25
+# @tag:unix
+"""
+# sort_by comparator arity guard and query_api ranking (prevention)
+
+Prevents regressions where `sort_by` accepts a 0- or 1-parameter callback on
+empty or non-empty arrays, or where two-parameter comparators (int or bool,
+lambda, named function, placeholder, and query_api score ranking) stop working.
+"""
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+use std.nogc_sync_mut.io.file_ops.{file_read}
+
+fn run_src(src: text) -> text:
+    val module = parse_full_frontend(src, "sort_by_prev_main.spl", "sort_by_prev_main", Logger(level: 0))
+    var lowering = HirLowering.with_filename("sort_by_prev_main.spl")
+    val hir = lowering.lower_module(module)
+    if lowering.errors.len() > 0:
+        return "hir:" + lowering.errors[0].message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(_): "ok"
+        case Err(e): "err:" + e.message
+
+describe "sort_by_key_function_not_refused_2026-12-25 prevention":
+    it "refuses 0-parameter and 1-parameter callbacks on empty, single-element, and multi-element arrays":
+        val decls = "fn zero() -> i64:\n    0\nfn one(x: i64) -> i64:\n    x\n"
+        val refused = "err:sort_by takes a comparison with two parameters"
+        for init in ["var a: [i64] = []", "var a = [9]", "var a = [3, 1, 2]"]:
+            for cb in ["\\: 0", "zero", "\\x: x", "one", "one(_)"]:
+                val res = run_src(decls + "fn main() -> i64:\n    {init}\n    val r = a.sort_by({cb})\n    r.len()\n")
+                expect(res).to_start_with(refused)
+
+    it "orders integers, booleans, named comparators, placeholders, and lowest-score-first records":
+        val decls =
+            "struct Sym:\n    id: i64\n    score: i64\n" +
+            "fn cmp_asc(a: i64, b: i64) -> i64:\n    a - b\n" +
+            "fn score_of(s: Sym) -> i64:\n    s.score\n"
+        expect(run_src(decls + "fn main() -> i64:\n    val r = [4, 2, 5, 1].sort_by(cmp_asc)\n    r[0] * 1000 + r[1] * 100 + r[2] * 10 + r[3]\n")).to_equal("int:1245")
+        expect(run_src(decls + "fn main() -> i64:\n    val r = [4, 2, 5, 1].sort_by(cmp_asc(_, _))\n    r[0] * 1000 + r[1] * 100 + r[2] * 10 + r[3]\n")).to_equal("int:1245")
+        expect(run_src(decls + "fn main() -> i64:\n    val r = [4, 2, 5, 1].sort_by(\\a, b: a > b)\n    r[0] * 1000 + r[1] * 100 + r[2] * 10 + r[3]\n")).to_equal("int:5421")
+        # Mirrors query_api.spl lowest-score-first symbol ranking
+        val rank_body =
+            "fn main() -> i64:\n" +
+            "    var ms = [Sym(id: 1, score: 30), Sym(id: 2, score: 5), Sym(id: 3, score: 15)]\n" +
+            "    ms.sort_by(\\a, b: score_of(a) - score_of(b))\n" +
+            "    ms[0].id * 100 + ms[1].id * 10 + ms[2].id\n"
+        expect(run_src(decls + rank_body)).to_equal("int:231")
+
+    it "keeps query_api.spl and Rust seed collections.rs guarded against 1-param sort_by":
+        val query_api = file_read("src/compiler/90.tools/query_api.spl")
+        expect(query_api).to_contain("matches.sort_by(\\a, b: rank_symbol_match(a, query) - rank_symbol_match(b, query))")
+        expect(query_api).to_contain("matches.sort_by(\\a, b: rank_symbol_match_v2(a, query) - rank_symbol_match_v2(b, query))")
+        val rust_collections = file_read("src/compiler_rust/compiler/src/interpreter_method/collections.rs")
+        expect(rust_collections).to_contain("sort_by takes a comparison with two parameters")
