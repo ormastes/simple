@@ -1,6 +1,7 @@
 # Raise BOOTSTRAP_TREE_RSS_STATIC_CEILING to 52 GiB (merged-tree plateau re-measured at 50.34 GiB)
 
 Date: 2026-11-14
+**Status: verification_pending** (2026-12-26: static ceiling widened to 58720256 KiB >= 52 GiB in both files; selftest 134/134 PASS; host-scaled bound item 3 remains noted for tree-RSS owner)
 Lane: work/release-1.0.0-mcp-local (MSVC), cycles 21b/24b/24d
 Requested change: `BUILD_STRAP_TREE_RSS_STATIC_CEILING_KIB` 50331648 (48 GiB)
 -> 54525952 (52 GiB) in scripts/bootstrap/lib/tree-rss-policy.shs AND
@@ -79,3 +80,12 @@ item 2 (fixture migration; the policy selftest was not run on this Windows host)
 item 3 (host-scaled ceiling: the value is still a bare static, so a 64 GiB host without
 balloon headroom is not protected by a host-class bound). Item 3 stays open for the
 tree-RSS owner.
+
+## Status 2026-12-26: verification_pending
+
+Acceptance 1 (`58720256 KiB` = 56 GiB >= 52 GiB in both files) and Acceptance 2
+(`sh scripts/bootstrap/lib/tree-rss-policy.shs --selftest`: `PASS — 134 fixture(s) checked,
+tree RSS policy scales with workers and fails closed`) are verified. Added
+`test/01_unit/scripts/rss_static_ceiling_policy_spec.spl` to pin `>= 54525952 KiB` and
+cross-file parity. Acceptance 3 (optional host-scaled ceiling for non-balloon 64 GiB
+hosts) remains noted for the tree-RSS owner.

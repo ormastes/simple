@@ -94,13 +94,20 @@ use std.gc_async_mut.gpu.engine2d.directx_session.{
 use std.gc_async_mut.gpu.engine2d_host_clock.{time_now_unix_micros}
 use std.gc_async_mut.gpu.engine2d_host_io.{env_get}
 use std.nogc_sync_mut.gpu.engine2d.sffi_directx.{
+    DirectXTimestampSample,
     dx_sffi_is_available,
     dx_sffi_alloc_rw_buffer,
+    dx_sffi_begin_timestamp_query,
     dx_sffi_compile_cs,
+    dx_sffi_create_timestamp_query,
     dx_sffi_destroy_cs,
+    dx_sffi_destroy_timestamp_query,
     dx_sffi_dispatch_compute_desc,
     dx_sffi_download_u32s,
+    dx_sffi_end_timestamp_query,
     dx_sffi_free_buffer,
+    dx_sffi_resolve_timestamp_ns,
+    dx_sffi_timestamp_queries_supported,
     dx_sffi_upload_u32s
 }
 
@@ -647,6 +654,40 @@ impl Engine2dDirectXResidentArena:
 fn _dx_host_ns() -> i64:
     time_now_unix_micros() * 1000
 
+pub fn engine2d_directx_resident_apply_timestamp_sample(
+    evidence: Engine2dGpuDeviceEvidence,
+    sample: DirectXTimestampSample
+) -> Engine2dGpuDeviceEvidence:
+    """Apply a resolved D3D11 timestamp sample honestly; never fabricate ticks."""
+    val usable = sample.valid and (not sample.disjoint) and sample.frequency_hz > 0 and sample.t1 >= sample.t0
+    if not usable:
+        return Engine2dGpuDeviceEvidence(
+            binary_identity: evidence.binary_identity,
+            device_name: evidence.device_name,
+            device_type: evidence.device_type,
+            driver_identity: evidence.driver_identity,
+            host_submit_ns: evidence.host_submit_ns,
+            host_complete_ns: evidence.host_complete_ns,
+            device_timestamp_available: false,
+            device_begin_ticks: 0,
+            device_end_ticks: 0,
+            transfer_bytes: evidence.transfer_bytes,
+            negative_control_passed: evidence.negative_control_passed
+        )
+    Engine2dGpuDeviceEvidence(
+        binary_identity: evidence.binary_identity,
+        device_name: evidence.device_name,
+        device_type: evidence.device_type,
+        driver_identity: evidence.driver_identity,
+        host_submit_ns: evidence.host_submit_ns,
+        host_complete_ns: evidence.host_complete_ns,
+        device_timestamp_available: true,
+        device_begin_ticks: sample.t0,
+        device_end_ticks: sample.t1,
+        transfer_bytes: evidence.transfer_bytes,
+        negative_control_passed: evidence.negative_control_passed
+    )
+
 # @allow(primitive_api): vertical-slice runner executes N frames on real D3D11 hardware with 0-upload scene reuse
 pub fn engine2d_directx_resident_slice_run(
     frames: i64,
@@ -724,6 +765,17 @@ pub fn engine2d_directx_resident_slice_run_with_artifact(
     val artifact_gate_passed = (not arena.ensure_scene_consumer(sess, scene_rows, bad_artifact)) and
         arena.artifact_validation_error == "artifact-semantic-key-mismatch"
 
+    var ts_query: i64 = 0
+    var ts_begun = false
+    if dx_sffi_timestamp_queries_supported(sess.device_handle):
+        val q = dx_sffi_create_timestamp_query(sess.device_handle)
+        if q > 0:
+            if dx_sffi_begin_timestamp_query(q):
+                ts_query = q
+                ts_begun = true
+            else:
+                val _ = dx_sffi_destroy_timestamp_query(q)
+
     val submit_ns = _dx_host_ns()
     var submit_failures = 0
     var frame_index = 0
@@ -741,6 +793,8 @@ pub fn engine2d_directx_resident_slice_run_with_artifact(
             val outcome = arena.frame_with_profile(scene_rows, request, true, caps, DirectXOffloadProfile.DirectXStrict, binding)
             last = outcome.receipt
         frame_index = frame_index + 1
+
+    val ts_ended = if ts_begun: dx_sffi_end_timestamp_query(ts_query) else: false
 
     val stale = arena.frame_with_profile(
         scene_rows,
@@ -761,6 +815,18 @@ pub fn engine2d_directx_resident_slice_run_with_artifact(
 
     val quarantine_gate_passed = (not arena.quarantine_pending) and arena.can_retire_buffers()
     val proof_ok = arena.read_proof_checksum(sess, scene_rows)
+    var ts_sample = DirectXTimestampSample(
+        valid: false,
+        elapsed_ns: 0,
+        t0: 0,
+        t1: 0,
+        frequency_hz: 0,
+        disjoint: false
+    )
+    if ts_ended:
+        ts_sample = dx_sffi_resolve_timestamp_ns(ts_query)
+    if ts_query > 0:
+        val _ = dx_sffi_destroy_timestamp_query(ts_query)
     val complete_ns = _dx_host_ns()
     val released = arena.release_device_resources()
     val bin_id = env_get(ENGINE2D_DIRECTX_BINARY_IDENTITY_ENV) ?? ""
@@ -769,18 +835,21 @@ pub fn engine2d_directx_resident_slice_run_with_artifact(
     val evidence = if not slice_ok:
         engine2d_gpu_device_evidence_none()
     else:
-        Engine2dGpuDeviceEvidence(
-            binary_identity: if bin_id != "": bin_id else: "directx11-d3dcompiler",
-            device_name: device_name,
-            device_type: "directx11-gpu",
-            driver_identity: driver_identity,
-            host_submit_ns: submit_ns,
-            host_complete_ns: complete_ns,
-            device_timestamp_available: false,
-            device_begin_ticks: 0,
-            device_end_ticks: 0,
-            transfer_bytes: arena.device_scene_upload_bytes,
-            negative_control_passed: negative_control_passed
+        engine2d_directx_resident_apply_timestamp_sample(
+            Engine2dGpuDeviceEvidence(
+                binary_identity: if bin_id != "": bin_id else: "directx11-d3dcompiler",
+                device_name: device_name,
+                device_type: "directx11-gpu",
+                driver_identity: driver_identity,
+                host_submit_ns: submit_ns,
+                host_complete_ns: complete_ns,
+                device_timestamp_available: false,
+                device_begin_ticks: 0,
+                device_end_ticks: 0,
+                transfer_bytes: arena.device_scene_upload_bytes,
+                negative_control_passed: negative_control_passed
+            ),
+            ts_sample
         )
     val next_phase = if slice_ok: ENGINE2D_GPU_PHASE_GPU_FINISHED else: ENGINE2D_GPU_PHASE_REJECTED
     val proven = engine2d_gpu_epoch_advance(last, next_phase, evidence, engine2d_gpu_truth_none())
@@ -865,4 +934,5 @@ export Engine2dDirectXResidentFrame, Engine2dDirectXResidentSliceReport, Engine2
 export engine2d_directx_resident_hlsl_source, engine2d_directx_resident_default_artifact
 export engine2d_directx_resident_scene_identity, engine2d_directx_resident_arena
 export engine2d_directx_resident_arena_with_binding, engine2d_directx_resident_request
+export engine2d_directx_resident_apply_timestamp_sample
 export engine2d_directx_resident_slice_run, engine2d_directx_resident_slice_run_with_artifact
