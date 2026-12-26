@@ -4631,6 +4631,47 @@ impl MirLowering:
                 case _: ()
         false
 
+    fn exists_hir_type_is_non_scalar_payload_v1(ty: HirType) -> bool:
+        """True when `ty` is a nominal, container, tuple, function, or pointer
+        payload whose runtime word is a handle/address (never a tagged integer
+        to be shifted right by 3 via `rt_value_as_int_wide`)."""
+        match ty.kind:
+            case HirTypeKind.Named(sym, _):
+                val nom = enum_payload_nominal_kind(sym, self.symbols)
+                if nom >= 1 and nom <= 4:
+                    return true
+                if nom == 5:
+                    if val alias_sym = self.symbols.get_symbol_raw(sym.id):
+                        if val alias_ty = alias_sym.type_:
+                            return self.exists_hir_type_is_non_scalar_payload_v1(alias_ty)
+                    return false
+                if self.native_trait_owner_for_type(ty) != "":
+                    return true
+                if val named_sym = self.symbols.get_symbol_raw(sym.id):
+                    match named_sym.kind:
+                        case SymbolKind.TypeParam: return false
+                        case _: return not self.hir_type_is_bare_type_param(ty)
+                # Bootstrap/flat HIR may emit Named(sym) whose SymbolId is not
+                # in the local symbol table; Named is still a nominal handle
+                # (lower_type always maps Named -> MirTypeKind.Struct), never a
+                # tagged primitive integer.
+                not self.hir_type_is_bare_type_param(ty)
+            case HirTypeKind.Tuple(_) | HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _) | HirTypeKind.Optional(_) | HirTypeKind.Result(_, _) | HirTypeKind.Function(_, _, _) | HirTypeKind.DynTrait(_) | HirTypeKind.Ptr(_, _) | HirTypeKind.Ref(_, _) | HirTypeKind.Unique(_) | HirTypeKind.Shared(_) | HirTypeKind.Weak(_):
+                true
+            case HirTypeKind.Isolated(inner):
+                self.exists_hir_type_is_non_scalar_payload_v1(inner)
+            case _:
+                false
+
+    fn exists_mir_type_is_non_scalar_payload_v1(ty: MirType) -> bool:
+        """True when a lowered MIR local type is a non-scalar pointer/handle/
+        aggregate (never a tagged integer scalar or an Optional(scalar) tuple)."""
+        match ty.kind:
+            case MirTypeKind.Struct(_) | MirTypeKind.Array(_, _) | MirTypeKind.Slice(_) | MirTypeKind.Dict(_, _) | MirTypeKind.Ptr(_, _) | MirTypeKind.Ref(_, _) | MirTypeKind.FuncPtr(_) | MirTypeKind.Opaque(_):
+                true
+            case _:
+                false
+
     me decode_runtime_value(raw: LocalId, result_type: MirType) -> LocalId:
         # Each arm owns its own `var b = self.builder .. self.builder = b`
         # window with a single put-back at the window's own level. An early
@@ -4995,6 +5036,26 @@ impl MirLowering:
                 case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Char: scalar_payload = true
                 case _: ()
         if not scalar_payload:
+            # Never integer-unbox (`rt_value_as_int_wide`) a struct/class/enum/
+            # trait/container/tuple/function/pointer/text handle stored as an
+            # i64 carrier word: shifting a heap pointer right by 3 corrupts it.
+            if self.mir_type_is_integer(result_type):
+                val struct_sym = self.struct_value_syms.get(base_local.id) ?? ""
+                if struct_sym != "" or self.runtime_array_locals.contains(base_local.id) or self.runtime_dict_locals.contains(base_local.id):
+                    return self.option_payload_or_self(base_local)
+                if val inner_non_scalar = declared_inner:
+                    if inner_non_scalar.kind == HirTypeKind.Str or self.exists_hir_type_is_non_scalar_payload_v1(inner_non_scalar):
+                        return self.option_payload_or_self(base_local)
+                if val local_hir = self.find_local_hir_type(base_local.id):
+                    var local_payload = local_hir
+                    match local_hir.kind:
+                        case HirTypeKind.Optional(opt_inner): local_payload = opt_inner
+                        case _: ()
+                    if local_payload.kind == HirTypeKind.Str or self.exists_hir_type_is_non_scalar_payload_v1(local_payload):
+                        return self.option_payload_or_self(base_local)
+                if val local_mir = self.local_mir_type_of(base_local):
+                    if self.exists_mir_type_is_non_scalar_payload_v1(local_mir):
+                        return self.option_payload_or_self(base_local)
             return self.decode_runtime_value(base_local, result_type)
         var b = self.builder
         val check_fn = MirOperand(kind: MirOperandKind.Const(
@@ -5179,9 +5240,18 @@ impl MirLowering:
                 if val probe_value_hir_type = dict_value_hir_type:
                     val probe_value_type: HirType = probe_value_hir_type
                     self.remember_local_hir_type(get_local.id, HirType(kind: HirTypeKind.Optional(probe_value_type), span: base.span), 0, 0)
-                # Bug #189 parity: carry the store-observed struct name.
-                val probe_struct_name = self.array_element_struct_syms.get(base_local.id) ?? ""
-                if probe_struct_name != "" and probe_struct_name != "__runtime_array__":
+                # Bug #189 parity: carry the struct name from either MIR type
+                # or the store-observed element struct symbol.
+                var probe_struct_name = ""
+                match dict_result_type.kind:
+                    case MirTypeKind.Struct(probe_struct_sym):
+                        probe_struct_name = self.mir_struct_symbol_name(probe_struct_sym)
+                    case _: ()
+                if probe_struct_name == "":
+                    val store_probe_name = self.array_element_struct_syms.get(base_local.id) ?? ""
+                    if store_probe_name != "" and store_probe_name != "__runtime_array__":
+                        probe_struct_name = store_probe_name
+                if probe_struct_name != "":
                     self.struct_value_syms[get_local.id] = probe_struct_name
                 return get_local
             # Bug native_dict_get_optional_value_reads_tagged_2026-12-23:
@@ -14209,11 +14279,28 @@ impl MirLowering:
                 # struct_value_syms for their own freshly-produced locals.
                 var result_struct_name = ""
                 var exists_nominal_payload = false
+                var exists_non_scalar_payload = false
                 var exists_enum_payload = false
                 var exists_inner_is_erased_tp = false
-                if val exists_inner_type = self.option_inner_hir_type_for_local(base, base_local):
+                var exists_effective_inner = self.option_inner_hir_type_for_local(base, base_local)
+                if exists_effective_inner == None:
+                    # A bare dict read (`d[k]` on `Dict<K, V>`) carries the
+                    # bare value type `V`, not `Optional(V)`. When `V` is a
+                    # nominal/container/tuple/function/pointer handle, recover
+                    # it here so `.?` / `if val` keeps the raw handle intact
+                    # instead of shifting it right by 3 via rt_value_as_int_wide.
+                    val bare_base_hir = self.find_local_hir_type(base_local.id) ?? self.enum_match_expr_type(base)
+                    if val bare_ty = bare_base_hir:
+                        match bare_ty.kind:
+                            case HirTypeKind.Optional(_): ()
+                            case _:
+                                if self.exists_hir_type_is_non_scalar_payload_v1(bare_ty):
+                                    exists_effective_inner = Some(bare_ty)
+                if val exists_inner_type = exists_effective_inner:
                     if self.native_trait_owner_for_type(exists_inner_type) != "":
                         exists_nominal_payload = true
+                    if self.exists_hir_type_is_non_scalar_payload_v1(exists_inner_type):
+                        exists_non_scalar_payload = true
                     if self.current_fn_uses_tagged_type_param_v1() and not self.native_trait_concrete_option_locals.contains(base_local.id) and self.hir_type_is_bare_type_param(exists_inner_type):
                         exists_inner_is_erased_tp = true
                     if exists_inner_type.kind == HirTypeKind.Any:
@@ -14274,6 +14361,12 @@ impl MirLowering:
                     val fallback_struct_sym = self.struct_value_syms.get(base_local.id)
                     if fallback_struct_sym != None:
                         result_struct_name = fallback_struct_sym ?? ""
+                if result_struct_name != "":
+                    exists_nominal_payload = true
+                if not exists_non_scalar_payload:
+                    if val base_mir_ty = self.local_mir_type_of(base_local):
+                        if self.exists_mir_type_is_non_scalar_payload_v1(base_mir_ty):
+                            exists_non_scalar_payload = true
                 if self.is_decoded_text_option_local(base_local.id) and not self.mir_type_is_str(result_type):
                     # Dict.get(k) text results already decoded to Opaque("str")
                     # skip decode_present_collection on the present edge (see
@@ -14323,10 +14416,11 @@ impl MirLowering:
                 if base_presence_bit >= 0 or decoded_text_base:
                     # Already the decoded payload on the present edge.
                     ()
-                elif exists_nominal_payload:
-                    # Native records/classes/enums stored in runtime containers
-                    # retain their handle bits. The i64 merge carrier is not a
-                    # scalar payload: integer unboxing would destroy that handle.
+                elif exists_nominal_payload or exists_non_scalar_payload or result_struct_name != "":
+                    # Native records/classes/enums/traits/containers/tuples/
+                    # functions/pointers stored in runtime containers retain
+                    # their handle bits. The i64 merge carrier is not a scalar
+                    # payload: integer unboxing would destroy that handle.
                     if exists_enum_payload:
                         self.mark_runtime_value_local(some_value.id)
                 elif self.runtime_array_locals.contains(base_local.id) or self.runtime_dict_locals.contains(base_local.id):
@@ -14461,7 +14555,7 @@ impl MirLowering:
                 # is the provenance the present-branch decode needs, carried
                 # forward from the Option's declared inner type rather than
                 # re-sniffed from the desugared shape.
-                if val present_exists_payload_type = self.option_inner_hir_type_for_local(base, base_local):
+                if val present_exists_payload_type = exists_effective_inner:
                     val exists_payload_type: HirType = present_exists_payload_type
                     match exists_payload_type.kind:
                         case HirTypeKind.Int(_, _):
