@@ -8039,6 +8039,72 @@ impl MirLowering:
                         self.builder = b_mutation
                         self.emit_method_writeback(wb_kind, wb_base, wb_index, wb_field_idx, unresolved_receiver_local)
                         return unresolved_receiver_local
+                    if method == "fill" and args.len() == 1:
+                        var fill_recv = unresolved_receiver_local
+                        var actual_wb_base = wb_base
+                        val fill_is_u64 = self.array_receiver_is_u64_v1(fill_recv)
+                        var fill_raw = self.option_record_element_payload_v1(fill_recv, args[0].value, self.lower_expr(args[0].value))
+                        if val fill_float_lit = self.packed_f64_int_literal_v1(fill_recv, args[0].value.kind):
+                            fill_raw = fill_float_lit
+                        if wb_deferred:
+                            val loaded_fill = self.emit_wb_receiver_load_v1(receiver, wb_kind, wb_base, wb_index, wb_field_idx, true, fill_recv)
+                            fill_recv = loaded_fill.recv
+                            actual_wb_base = loaded_fill.base
+                        self.note_container_elem_type(fill_recv, fill_raw)
+                        var fill_u64_bits = fill_raw
+                        if fill_is_u64:
+                            if self.is_runtime_value_local(fill_u64_bits.id):
+                                fill_u64_bits = self.decode_runtime_value(fill_u64_bits, MirType(kind: MirTypeKind.U64))
+                            var b_u64_cast = self.builder
+                            fill_u64_bits = b_u64_cast.emit_cast(mir_operand_copy(fill_u64_bits), MirType.i64())
+                            self.builder = b_u64_cast
+                        val fill_struct_sym = self.struct_value_syms.get(fill_raw.id) ?? ""
+                        val fill_is_record = fill_struct_sym != "" and fill_struct_sym != "__runtime_array__"
+                        val fill_set_op = if fill_is_u64:
+                            MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_typed_words_u64_set"),
+                                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.ptr(MirType.i64(), false), MirType.i64(), MirType.i64()],
+                                    return_type: MirType(kind: MirTypeKind.I8), is_variadic: false)))), call_origin: MirCallOrigin.Runtime)
+                        else:
+                            MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_array_set"),
+                                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [],
+                                    return_type: MirType(kind: MirTypeKind.I8), is_variadic: false)))), call_origin: MirCallOrigin.Runtime)
+                        var b_fill = self.builder
+                        val fill_len = b_fill.emit_call_value(self.rt_array_len_operand(), [mir_operand_copy(fill_recv)], MirType.i64())
+                        val fill_zero = b_fill.emit_const_int(0)
+                        val fill_one = b_fill.emit_const_int(1)
+                        val fill_idx = b_fill.new_local(None, MirType.i64(), LocalKind.Var)
+                        b_fill.emit_copy(fill_idx, fill_zero)
+                        val fill_cond = b_fill.new_block(Some("array_fill_cond"))
+                        val fill_body = b_fill.new_block(Some("array_fill_body"))
+                        val fill_done = b_fill.new_block(Some("array_fill_done"))
+                        b_fill.terminate_goto(fill_cond)
+                        b_fill.switch_to_block(fill_cond)
+                        val fill_more = b_fill.emit_binop(MirBinOp.Lt, mir_operand_copy(fill_idx), mir_operand_copy(fill_len), MirType.bool())
+                        b_fill.terminate_if(mir_operand_copy(fill_more), fill_body, fill_done)
+                        b_fill.switch_to_block(fill_body)
+                        self.builder = b_fill
+                        val fill_slot_op = if fill_is_u64:
+                            mir_operand_copy(fill_u64_bits)
+                        else:
+                            var fill_own = fill_raw
+                            if fill_is_record:
+                                fill_own = self.maybe_copy_struct_value(fill_raw, Some(fill_struct_sym), true) ?? fill_raw
+                            else:
+                                var fill_hir = self.find_local_hir_type(fill_raw.id)
+                                if fill_hir == None and args[0].value.has_type_:
+                                    fill_hir = Some(args[0].value.type_)
+                                fill_own = self.copy_repeat_container_v1(fill_raw, fill_hir, 0)
+                            val fill_word = self.stored_element_word_v1(fill_own)
+                            self.aggregate_literal_operand(args[0].value, fill_own, fill_word)
+                        b_fill = self.builder
+                        b_fill.emit_call(fill_set_op, [mir_operand_copy(fill_recv), mir_operand_copy(fill_idx), fill_slot_op], MirType(kind: MirTypeKind.I8))
+                        val fill_next = b_fill.emit_binop(MirBinOp.Add, mir_operand_copy(fill_idx), mir_operand_copy(fill_one), MirType.i64())
+                        b_fill.emit_copy(fill_idx, fill_next)
+                        b_fill.terminate_goto(fill_cond)
+                        b_fill.switch_to_block(fill_done)
+                        self.builder = b_fill
+                        self.emit_method_writeback(wb_kind, actual_wb_base, wb_index, wb_field_idx, fill_recv)
+                        return fill_recv
                     if method == "pop" and args.len() == 0:
                         # Build the typed Option before removing its element.
                         # The established last() helper branches on length and
