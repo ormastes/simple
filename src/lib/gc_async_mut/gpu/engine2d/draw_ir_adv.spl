@@ -37,8 +37,8 @@ use std.common.ui.draw_ir.{
 }
 use std.gc_async_mut.gpu.engine2d.engine.{Engine2D, engine2d_default_font_config_for}
 use std.common.numeric_round.{ceil_f64, floor_f64}
-use std.gc_async_mut.gpu.engine2d.gradient_tiles.{gradient_tile_spans, gradient_pixels_round_clip, gradient_layer_stack_over}
-use std.gc_async_mut.gpu.engine2d.backend_emu.{radial_gradient_pixels, linear_gradient_pixels}
+use std.gc_async_mut.gpu.engine2d.gradient_tiles.{gradient_tile_spans}
+use std.gc_async_mut.gpu.engine2d.gradient_layer_list.{gradient_layer_list_round_image}
 use std.gc_async_mut.gpu.engine2d.css_opacity_group.{css_opacity_group_surface, css_opacity_group_surface_id}
 use std.gc_async_mut.gpu.engine2d.draw_ir_target.{
     DrawIrTargetFontEvidence
@@ -833,33 +833,6 @@ fn _engine2d_draw_ir_gradient_layer(engine: Engine2D, radial: bool, ax: i32, ay:
         eng.draw_linear_gradient_line(ax, ay, aw, ah, g0, g1, g2, g3, colors, positions)
     eng
 
-# The same layer's host-evaluated pixels (`radial_gradient_pixels` /
-# `linear_gradient_pixels`, the raster's evaluators) over (ax, ay, aw, ah)
-# written into `buf`, the rw x rh image at (rx, ry), for a rounded gradient
-# list. The device kernel has no coverage input, so on Vulkan the finished
-# clipped image is composited on the device instead.
-fn _engine2d_draw_ir_gradient_layer_into(buf: [u32], rx: i32, ry: i32, rw: i32, rh: i32, radial: bool, ax: i32, ay: i32, aw: i32, ah: i32, g0: i64, g1: i64, g2: i64, g3: i64, colors: [u32], positions: [i32]) -> [u32]:
-    var out = buf
-    val x0 = if ax > rx: ax else: rx
-    val y0 = if ay > ry: ay else: ry
-    val x1 = if ax + aw < rx + rw: ax + aw else: rx + rw
-    val y1 = if ay + ah < ry + rh: ay + ah else: ry + rh
-    if x1 <= x0 or y1 <= y0:
-        return out
-    val w = x1 - x0
-    val pixels = if radial:
-        radial_gradient_pixels(x0, y0, w, y1 - y0, g0, g1, g2, g3, colors, positions)
-    else:
-        linear_gradient_pixels(x0, y0, w, y1 - y0, g0, g1, g2, g3, colors, positions)
-    if pixels.len() != w * (y1 - y0):
-        return out
-    var row = y0
-    # cpu-lane-loop-ok: copies one evaluated layer rect into the list image, row by row
-    while row < y1:
-        out.write_span(pixels, ((row - ry) * rw + x0 - rx) as i64, ((row - y0) * w) as i64, w as i64)
-        row = row + 1
-    out
-
 # Paint the per-side borders of a box. Emits a uniform rounded-border outline
 # when a corner radius plus four equal, same-colored, non-zero sides are present;
 # otherwise paints per-side slivers with `draw_rect_filled`. Engine2D is
@@ -1537,7 +1510,7 @@ fn _engine2d_draw_ir_render_box(engine: Engine2D, command: DrawIrCommand, x: i32
         # first, then the layers bottom-up (the first listed is on top), each
         # through the shared Engine2D evaluators and `draw_image_blend`.
         val layer_geom = _engine2d_draw_ir_style_value(style, "background-gradient-layer-geometry")
-        val layer_stops = _engine2d_draw_ir_style_value(style, "background-gradient-layer-stops").split(";")
+        val layer_stop_text = _engine2d_draw_ir_style_value(style, "background-gradient-layer-stops")
         val lox = (x as i64) * 1024
         val loy = (y as i64) * 1024
         val pax = x + (_engine2d_draw_ir_nth_int(layer_geom, 0, 0) / 1024) as i32
@@ -1552,104 +1525,89 @@ fn _engine2d_draw_ir_render_box(engine: Engine2D, command: DrawIrCommand, x: i32
                 _engine2d_draw_ir_nth_int(layer_clip_radii, 1, 0) as i32,
                 _engine2d_draw_ir_nth_int(layer_clip_radii, 2, 0) as i32,
                 _engine2d_draw_ir_nth_int(layer_clip_radii, 3, 0) as i32]
-        # Rounded: the colour and every layer build ONE image of the clip
-        # rect (rx, ry, rw, rh) whose alpha takes the corner coverage once
-        # (the raster's `fb_gradient_layers_round_clip`); Chrome clips the
-        # whole background once.
+        # Rounded: the colour and every layer build ONE image of the clip rect
+        # (rx, ry, rw, rh), kept between frames (`gradient_layer_list_round_image`).
         val rx = if pax > 0: pax else: 0
         val ry = if pay > 0: pay else: 0
         val rx1 = if pax + paw > eng.w: eng.w else: pax + paw
         val ry1 = if pay + pah > eng.h: eng.h else: pay + pah
         val rw = if rx1 > rx: rx1 - rx else: 0
         val rh = if ry1 > ry: ry1 - ry else: 0
-        val rounded = shape.len() == 8
-        val base_color = if _engine2d_draw_ir_has_visible_alpha(command.color): command.color else: 0u32
-        var acc: [u32] = [base_color; if rounded: rw * rh else: 0]
-        var layer_buf: [u32] = []
-        if not rounded and _engine2d_draw_ir_has_visible_alpha(command.color):
-            eng.draw_rect_filled(bg.x, bg.y, bg.w, bg.h, command.color)
         val layer_tiles = _engine2d_draw_ir_style_value(style, "background-gradient-layer-tiles")
-        val layer_repeat = _engine2d_draw_ir_style_value(style, "background-gradient-layer-repeat").split(",")
-        var li: i32 = layer_stops.len() as i32 - 1
-        # cpu-lane-loop-ok: one box's own gradient layer list, bottom layer first; bound is that list
-        while li >= 0:
-            val fields = layer_stops[li].split(":")
-            layer_buf = [0u32; if rounded: rw * rh else: 0]
-            if fields.len() == 3:
-                val stop_n = fields[1].split(",").len()
-                var lcolors: [u32] = []
-                var lpositions: [i32] = []
-                var k: i32 = 0
-                # cpu-lane-loop-ok: one layer's stops; bound is its stop count
-                while k < stop_n:
-                    lcolors.push(_engine2d_draw_ir_nth_int(fields[1], k, 0) as u32)
-                    lpositions.push(_engine2d_draw_ir_nth_int(fields[2], k, 0) as i32)
-                    k = k + 1
-                val g0 = _engine2d_draw_ir_nth_int(layer_geom, 4 + 4 * li, 0)
-                val g1 = _engine2d_draw_ir_nth_int(layer_geom, 5 + 4 * li, 0)
-                val g2 = _engine2d_draw_ir_nth_int(layer_geom, 6 + 4 * li, 0)
-                val g3 = _engine2d_draw_ir_nth_int(layer_geom, 7 + 4 * li, 0)
-                if layer_tiles != "":
-                    # A tiled layer (`background-gradient-layer-tiles`): the
-                    # gradient is painted once per tile over that tile's
-                    # pixel span (`gradient_tile_spans`, the raster's grid),
-                    # moved to the tile origin. Each tile takes the same
-                    # Engine2D gradient call as an untiled layer, so the
-                    # Vulkan device evaluates it or declines to the host.
-                    val tx = lox + _engine2d_draw_ir_nth_int(layer_tiles, 4 * li, 0)
-                    val ty = loy + _engine2d_draw_ir_nth_int(layer_tiles, 1 + 4 * li, 0)
-                    val tw = _engine2d_draw_ir_nth_int(layer_tiles, 2 + 4 * li, 0)
-                    val th = _engine2d_draw_ir_nth_int(layer_tiles, 3 + 4 * li, 0)
-                    val rflags = if li < layer_repeat.len(): layer_repeat[li] else: "11"
-                    val cx0 = if pax < 0: 0 else: pax
-                    val cy0 = if pay < 0: 0 else: pay
-                    val cx1 = if pax + paw > eng.w: eng.w else: pax + paw
-                    val cy1 = if pay + pah > eng.h: eng.h else: pay + pah
-                    val xs = gradient_tile_spans(cx0, cx1 - cx0, tx, tw, rflags.starts_with("1"))
-                    # bug=pin_ends_with_i64_bool_arg_2026-11-21: frozen Phase 2 types ends_with as i64; branch instead of passing it as a bool.
-                    var repeat_y = false
-                    if rflags.ends_with("1"):
-                        repeat_y = true
-                    val ys = gradient_tile_spans(cy0, cy1 - cy0, ty, th, repeat_y)
-                    var yi = 0
-                    # cpu-lane-loop-ok: one Engine2D gradient call per tile row of one layer; bound is the painted area over the tile size
-                    while yi < ys.len():
-                        var xi = 0
-                        # cpu-lane-loop-ok: one Engine2D gradient call per tile of one row; bound is the painted width over the tile size
-                        while xi < xs.len():
-                            val dx = xs[xi + 2] * tw
-                            val dy = ys[yi + 2] * th
-                            val sx = xs[xi] as i32
-                            val sy = ys[yi] as i32
-                            val sw = (xs[xi + 1] - xs[xi]) as i32
-                            val sh = (ys[yi + 1] - ys[yi]) as i32
-                            if fields[0] == "R":
-                                if rounded:
-                                    layer_buf = _engine2d_draw_ir_gradient_layer_into(layer_buf, rx, ry, rw, rh, true, sx, sy, sw, sh, lox + g0 + dx, loy + g1 + dy, g2, g3, lcolors, lpositions)
-                                else:
+        val layer_repeat_text = _engine2d_draw_ir_style_value(style, "background-gradient-layer-repeat")
+        if shape.len() == 8:
+            if rw > 0 and rh > 0:
+                val base_color = if _engine2d_draw_ir_has_visible_alpha(command.color): command.color else: 0u32
+                eng.draw_image_blend(rx, ry, rw, rh, gradient_layer_list_round_image(
+                    x, y, rx, ry, rw, rh, base_color, shape, layer_geom, layer_stop_text, layer_tiles, layer_repeat_text))
+        else:
+            if _engine2d_draw_ir_has_visible_alpha(command.color):
+                eng.draw_rect_filled(bg.x, bg.y, bg.w, bg.h, command.color)
+            val layer_stops = layer_stop_text.split(";")
+            val layer_repeat = layer_repeat_text.split(",")
+            var li: i32 = layer_stops.len() as i32 - 1
+            # cpu-lane-loop-ok: one box's own gradient layer list, bottom layer first; bound is that list
+            while li >= 0:
+                val fields = layer_stops[li].split(":")
+                if fields.len() == 3:
+                    val stop_n = fields[1].split(",").len()
+                    var lcolors: [u32] = []
+                    var lpositions: [i32] = []
+                    var k: i32 = 0
+                    # cpu-lane-loop-ok: one layer's stops; bound is its stop count
+                    while k < stop_n:
+                        lcolors.push(_engine2d_draw_ir_nth_int(fields[1], k, 0) as u32)
+                        lpositions.push(_engine2d_draw_ir_nth_int(fields[2], k, 0) as i32)
+                        k = k + 1
+                    val g0 = _engine2d_draw_ir_nth_int(layer_geom, 4 + 4 * li, 0)
+                    val g1 = _engine2d_draw_ir_nth_int(layer_geom, 5 + 4 * li, 0)
+                    val g2 = _engine2d_draw_ir_nth_int(layer_geom, 6 + 4 * li, 0)
+                    val g3 = _engine2d_draw_ir_nth_int(layer_geom, 7 + 4 * li, 0)
+                    if layer_tiles != "":
+                        # A tiled layer (`background-gradient-layer-tiles`): the
+                        # gradient is painted once per tile over that tile's
+                        # pixel span (`gradient_tile_spans`, the raster's grid),
+                        # moved to the tile origin. Each tile takes the same
+                        # Engine2D gradient call as an untiled layer, so the
+                        # Vulkan device evaluates it or declines to the host.
+                        val tx = lox + _engine2d_draw_ir_nth_int(layer_tiles, 4 * li, 0)
+                        val ty = loy + _engine2d_draw_ir_nth_int(layer_tiles, 1 + 4 * li, 0)
+                        val tw = _engine2d_draw_ir_nth_int(layer_tiles, 2 + 4 * li, 0)
+                        val th = _engine2d_draw_ir_nth_int(layer_tiles, 3 + 4 * li, 0)
+                        val rflags = if li < layer_repeat.len(): layer_repeat[li] else: "11"
+                        val cx0 = if pax < 0: 0 else: pax
+                        val cy0 = if pay < 0: 0 else: pay
+                        val cx1 = if pax + paw > eng.w: eng.w else: pax + paw
+                        val cy1 = if pay + pah > eng.h: eng.h else: pay + pah
+                        val xs = gradient_tile_spans(cx0, cx1 - cx0, tx, tw, rflags.starts_with("1"))
+                        # bug=pin_ends_with_i64_bool_arg_2026-11-21: frozen Phase 2 types ends_with as i64; branch instead of passing it as a bool.
+                        var repeat_y = false
+                        if rflags.ends_with("1"):
+                            repeat_y = true
+                        val ys = gradient_tile_spans(cy0, cy1 - cy0, ty, th, repeat_y)
+                        var yi = 0
+                        # cpu-lane-loop-ok: one Engine2D gradient call per tile row of one layer; bound is the painted area over the tile size
+                        while yi < ys.len():
+                            var xi = 0
+                            # cpu-lane-loop-ok: one Engine2D gradient call per tile of one row; bound is the painted width over the tile size
+                            while xi < xs.len():
+                                val dx = xs[xi + 2] * tw
+                                val dy = ys[yi + 2] * th
+                                val sx = xs[xi] as i32
+                                val sy = ys[yi] as i32
+                                val sw = (xs[xi + 1] - xs[xi]) as i32
+                                val sh = (ys[yi + 1] - ys[yi]) as i32
+                                if fields[0] == "R":
                                     eng = _engine2d_draw_ir_gradient_layer(eng, true, sx, sy, sw, sh, lox + g0 + dx, loy + g1 + dy, g2, g3, lcolors, lpositions)
-                            else:
-                                if rounded:
-                                    layer_buf = _engine2d_draw_ir_gradient_layer_into(layer_buf, rx, ry, rw, rh, false, sx, sy, sw, sh, lox + g0 + dx, loy + g1 + dy, lox + g2 + dx, loy + g3 + dy, lcolors, lpositions)
                                 else:
                                     eng = _engine2d_draw_ir_gradient_layer(eng, false, sx, sy, sw, sh, lox + g0 + dx, loy + g1 + dy, lox + g2 + dx, loy + g3 + dy, lcolors, lpositions)
-                            xi = xi + 3
-                        yi = yi + 3
-                elif fields[0] == "R":
-                    if rounded:
-                        layer_buf = _engine2d_draw_ir_gradient_layer_into(layer_buf, rx, ry, rw, rh, true, pax, pay, paw, pah, lox + g0, loy + g1, g2, g3, lcolors, lpositions)
-                    else:
+                                xi = xi + 3
+                            yi = yi + 3
+                    elif fields[0] == "R":
                         eng = _engine2d_draw_ir_gradient_layer(eng, true, pax, pay, paw, pah, lox + g0, loy + g1, g2, g3, lcolors, lpositions)
-                else:
-                    if rounded:
-                        layer_buf = _engine2d_draw_ir_gradient_layer_into(layer_buf, rx, ry, rw, rh, false, pax, pay, paw, pah, lox + g0, loy + g1, lox + g2, loy + g3, lcolors, lpositions)
                     else:
                         eng = _engine2d_draw_ir_gradient_layer(eng, false, pax, pay, paw, pah, lox + g0, loy + g1, lox + g2, loy + g3, lcolors, lpositions)
-            if rounded:
-                acc = gradient_layer_stack_over(acc, layer_buf)
-            li = li - 1
-        if rounded and rw > 0 and rh > 0:
-            eng.draw_image_blend(rx, ry, rw, rh, gradient_pixels_round_clip(acc, rx, ry, rw, rh, shape))
+                li = li - 1
     elif _engine2d_draw_ir_gradient_stop_count(style) >= 2 and bg.radius <= 0:
         # GAP-2: an N-stop/angled/radial gradient was parsed at CSS-apply
         # time (simple_web_html_layout_renderer_decl_apply.spl) and threaded
