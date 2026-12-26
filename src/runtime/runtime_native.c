@@ -10516,15 +10516,19 @@ int64_t rt_any_to_int_opt(int64_t value) {
     return rt_value_int(rt_any_to_int(value));
 }
 
-/* `v as <int>` with `v: any`: rt_any_to_int, except TEXT takes the CAST
- * contract of rt_value_as_int (one code point -> that code point, longer text
- * -> lenient parse) instead of the `.to_i64()` parse. `char_at` has no static
- * return type, so `s.char_at(i) as i64` lands here; the parse turned every
- * ASCII digit into its value (doc/08_tracking/bug/
- * char_at_as_i64_parses_digit_jit_ppm_header_2026-11-23.md).
- * Twin: Rust runtime value/collections.rs. */
+/* `v as <int>` with `v: any`: rt_any_to_int, except TEXT takes the strict
+ * cast contract of rt_any_cast_int_checked(value, 64) (one well-formed UTF-8
+ * code point -> that code point; empty, multi-char, or ill-formed text ->
+ * interpreter's type error, exit 1). `expr_dispatch.spl` routes `any as <int>`
+ * here on the pure-Simple native lane; `.to_i64()` / `int(x)` route to
+ * `rt_any_to_int` instead.
+ * Note: diverges intentionally from legacy Rust `rt_any_cast_int`, because
+ * Rust `lowering_expr_ops.rs` already routes `any as <int>` to
+ * `rt_any_cast_int_checked` and `collection_tests.rs` pins the old parse.
+ * Bug: doc/08_tracking/bug/db/text_cast_to_int_differs_by_lane_2026-12-25.sdn */
+int64_t rt_any_cast_int_checked(int64_t value, int64_t target);
 int64_t rt_any_cast_int(int64_t value) {
-    if (rt_core_as_string(value)) return rt_value_as_int(value);
+    if (rt_core_as_string(value)) return rt_any_cast_int_checked(value, 64);
     return rt_any_to_int(value);
 }
 
