@@ -1,0 +1,106 @@
+#![allow(primitive_api)] # peer addresses and header values
+# Trusted reverse-front peer address resolution for `ssod` (D2 step f).
+#
+# Config:
+#   front:
+#     trusted: ["127.0.0.1", "::1"]
+#     header: "X-Forwarded-For"
+#
+# Default: no front (trusted empty, header empty).
+# When configured:
+#   - Only a listed socket IP may send the header; an unlisted socket sending
+#     it is refused (400).
+#   - A listed front must send EXACTLY ONE header containing EXACTLY ONE
+#     literal IPv4/IPv6 address (no lists, no hostnames, no ports, no zone id).
+#   - A forwarded address that is itself a listed front (including IPv4-mapped
+#     ::ffff:a.b.c.d equivalence) is refused (400).
+
+use std.common.net.addr.{ip_addr_parse, ip_addr_to_bytes}
+use std.common.net.peer_address.{peer_ip_bytes}
+use std.nogc_async_mut.http_server.parser.{http1_header_name_is_token}
+
+pub struct SsodTrustedFront:
+    trusted: [text]
+    header: text
+
+pub fn ssod_trusted_front_none() -> SsodTrustedFront:
+    SsodTrustedFront(trusted: [], header: "")
+
+pub fn ssod_trusted_front_enabled(cfg: SsodTrustedFront) -> bool:
+    cfg.trusted.len() > 0
+
+# Strict literal IP (no port, no brackets, no commas, no whitespace, no zone id).
+# Returns 4 bytes (IPv4 or IPv4-mapped IPv6) or 16 bytes (IPv6); empty on reject.
+fn _literal_ip_bytes(value: text) -> [u8]:
+    val n = value.byte_len()
+    if n == 0:
+        return []
+    var i = 0
+    while i < n:
+        val c = value.byte_at(i)
+        if c == 32u8 or c == 9u8 or c == 44u8 or c == 91u8 or c == 93u8 or c == 37u8:
+            return []
+        i = i + 1
+    match ip_addr_parse(value):
+        case Err(_): []
+        case Ok(ip):
+            val bytes = ip_addr_to_bytes(ip)
+            val mapped = bytes.len() == 16 and bytes[0:12] == [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 255u8, 255u8]
+            if mapped: bytes[12:16] else: bytes
+
+fn _is_listed_ip(cfg: SsodTrustedFront, ip_bytes: [u8]) -> bool:
+    if ip_bytes.len() == 0:
+        return false
+    for entry in cfg.trusted:
+        if _literal_ip_bytes(entry) == ip_bytes:
+            return true
+    false
+
+pub fn ssod_trusted_front_validate(cfg: SsodTrustedFront) -> Result<(), text>:
+    if cfg.trusted.len() == 0 and cfg.header == "":
+        return Ok(())
+    if cfg.trusted.len() == 0:
+        return Err("key front.header requires non-empty front.trusted")
+    if cfg.header == "":
+        return Err("key front.trusted requires front.header")
+    if not http1_header_name_is_token(cfg.header):
+        return Err("key front.header must be a valid HTTP header name")
+    for entry in cfg.trusted:
+        if _literal_ip_bytes(entry).len() == 0:
+            return Err("key front.trusted entry must be a literal IP address: {entry}")
+    Ok(())
+
+fn _format_peer(raw: text, ip_bytes: [u8]) -> text:
+    if ip_bytes.len() == 4:
+        return "{ip_bytes[0]}.{ip_bytes[1]}.{ip_bytes[2]}.{ip_bytes[3]}:0"
+    "[" + raw + "]:0"
+
+# Resolves the effective peer address used for login throttle, device limit,
+# and audit logging. Err carries the 400 JSON error code.
+pub fn ssod_resolve_peer_v1(cfg: SsodTrustedFront, socket_peer: text, headers: [(text, text)]) -> Result<text, text>:
+    if not ssod_trusted_front_enabled(cfg):
+        return Ok(socket_peer)
+    val wanted = cfg.header.lower()
+    var count: i64 = 0
+    var value = ""
+    for h in headers:
+        if h.0.lower() == wanted:
+            count = count + 1
+            value = h.1
+    val sock_bytes = peer_ip_bytes(socket_peer)
+    if not _is_listed_ip(cfg, sock_bytes):
+        if count > 0:
+            return Err("untrusted_forwarded_header")
+        return Ok(socket_peer)
+    if count != 1:
+        return Err("invalid_forwarded_header")
+    val trimmed = value.trim()
+    val real_bytes = _literal_ip_bytes(trimmed)
+    if real_bytes.len() == 0:
+        return Err("invalid_forwarded_header")
+    if _is_listed_ip(cfg, real_bytes):
+        return Err("forwarded_peer_is_trusted_front")
+    Ok(_format_peer(trimmed, real_bytes))
+
+export SsodTrustedFront, ssod_trusted_front_none, ssod_trusted_front_enabled
+export ssod_trusted_front_validate, ssod_resolve_peer_v1

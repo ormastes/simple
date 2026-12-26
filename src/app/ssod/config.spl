@@ -2,12 +2,17 @@
 # Configuration loading and startup policy validation for `ssod` (D2 step e).
 # Uses std.nogc_async_mut.net_service.config.{SvcConfig} for standard keys.
 
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.strict_types_v1.{sdn_strict_limits_v1}
+use std.common.sdn.strict_v1.{sdn_parse_strict_v1}
+use std.common.sdn.value.{SdnValue}
 use std.io_runtime.{file_exists, file_read}
 use std.nogc_async_mut.net_service.config.{SvcConfig, svc_config_parse}
 use std.nogc_async_mut.net_service.limits.{SvcLimits, svc_limits_error}
 use std.nogc_async_mut.net_service.pump_core.{PUMP_SLOT_SPAN}
 use app.ssod.http_front.{ssod_front_limits_default}
 use app.ssod.service.{ssod_loopback_addr_v1}
+use app.ssod.trusted_front.{SsodTrustedFront, ssod_trusted_front_none, ssod_trusted_front_validate}
 
 pub val SSOD_DEFAULT_PORT: i64 = 8443
 pub val SSOD_MAX_ROWS_V1: i64 = 4096
@@ -38,6 +43,7 @@ pub struct SsodConfig:
     password_memory_mib: i64
     password_waiting_per_worker: i64
     password_deadline_ms: i64
+    front: SsodTrustedFront
 
 fn _extra_text(svc: SvcConfig, key: text, fallback: text) -> text:
     if svc.extra.contains_key(key): svc.extra[key] else: fallback
@@ -50,6 +56,9 @@ fn _extra_int(svc: SvcConfig, key: text, fallback: i64) -> Result<i64, text>:
         case None: Err("key {key} must be an integer")
 
 pub fn ssod_config_from_svc(svc: SvcConfig) -> Result<SsodConfig, text>:
+    ssod_config_from_svc_and_front(svc, ssod_trusted_front_none())
+
+pub fn ssod_config_from_svc_and_front(svc: SvcConfig, front: SsodTrustedFront) -> Result<SsodConfig, text>:
     var out_svc = svc
     if out_svc.audit_path == "" and out_svc.state_dir != "":
         out_svc.audit_path = out_svc.state_dir + "/audit.log"
@@ -64,12 +73,52 @@ pub fn ssod_config_from_svc(svc: SvcConfig) -> Result<SsodConfig, text>:
         password_workers: _extra_int(svc, "password_workers", 1)?,
         password_memory_mib: _extra_int(svc, "password_memory_mib", 128)?,
         password_waiting_per_worker: _extra_int(svc, "password_waiting_per_worker", 4)?,
-        password_deadline_ms: _extra_int(svc, "password_deadline_ms", 5000)?
+        password_deadline_ms: _extra_int(svc, "password_deadline_ms", 5000)?,
+        front: front
     ))
 
+fn _parse_front_section(value: SdnValue) -> Result<SsodTrustedFront, text>:
+    val items = match value:
+        case SdnValue.Dict(d): d
+        case _: return Err("key front must be a mapping")
+    var trusted: [text] = []
+    var header = ""
+    for name in items.keys():
+        match name:
+            case "trusted":
+                match items[name]:
+                    case SdnValue.Array(arr):
+                        for elem in arr:
+                            match elem:
+                                case SdnValue.String(s): trusted.push(s)
+                                case _: return Err("key front.trusted must be a list of strings")
+                    case _: return Err("key front.trusted must be a list of strings")
+            case "header":
+                match items[name]:
+                    case SdnValue.String(s): header = s
+                    case _: return Err("key front.header must be a string")
+            case _: return Err("unknown key front.{name}")
+    val cfg = SsodTrustedFront(trusted: trusted, header: header)
+    ssod_trusted_front_validate(cfg)?
+    Ok(cfg)
+
 pub fn ssod_config_parse(source: text) -> Result<SsodConfig, text>:
-    val svc = svc_config_parse(source, SSOD_CONFIG_KEYS)?
-    ssod_config_from_svc(svc)
+    val doc = match sdn_parse_strict_v1(source, sdn_strict_limits_v1()):
+        case Ok(d): d
+        case Err(issue): return Err("line {issue.line}: {issue.message}")
+    val root = match doc.value:
+        case SdnValue.Dict(d): d
+        case _: return Err("key (document) must be a mapping")
+    if not root.contains_key("front"):
+        val svc = svc_config_parse(source, SSOD_CONFIG_KEYS)?
+        return ssod_config_from_svc(svc)
+    val front = _parse_front_section(root["front"])?
+    var rest: Dict<text, SdnValue> = {}
+    for k in root.keys():
+        if k != "front":
+            rest[k] = root[k]
+    val svc = svc_config_parse(sdn_encode_canonical(SdnValue.Dict(rest)), SSOD_CONFIG_KEYS)?
+    ssod_config_from_svc_and_front(svc, front)
 
 pub fn ssod_config_load(path: text) -> Result<SsodConfig, text>:
     if not file_exists(path):
@@ -109,6 +158,7 @@ pub fn ssod_config_validate(cfg: SsodConfig) -> Result<(), text>:
         return Err("key max_families takes a number from {SSOD_MIN_ROWS_V1} to {SSOD_MAX_ROWS_V1}")
     if cfg.password_workers < 0 or cfg.password_memory_mib <= 0 or cfg.password_waiting_per_worker <= 0 or cfg.password_deadline_ms <= 0:
         return Err("password pool settings must be positive (password_workers may be 0)")
+    ssod_trusted_front_validate(cfg.front)?
     Ok(())
 
 pub fn ssod_config_default_limits() -> SvcLimits:

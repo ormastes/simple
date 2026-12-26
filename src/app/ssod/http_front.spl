@@ -27,6 +27,7 @@ use app.ssod.service.{
     ssod_new_http_parser, ssod_has_duplicate_sensitive_headers, ssod_header_value,
     ssod_cookie_value, ssod_parse_credentials_json, SSOD_COOKIE_FLAGS_V1, SSOD_RETRY_HEADER_V1
 }
+use app.ssod.trusted_front.{SsodTrustedFront, ssod_trusted_front_none, ssod_resolve_peer_v1}
 
 pub val SSOD_FRONT_MAX_FRAME_BYTES: i64 = 131072
 val _DEFAULT_MAX_CONNS: i64 = 128
@@ -257,6 +258,7 @@ pub class SsodHttpFront:
     next_job: i64
     late_discarded: i64
     use_password_pool: bool
+    trusted_front: SsodTrustedFront
 
     pub static fn new(slot_count: i64) -> SsodHttpFront:
         var boxes: [SsodHttpSlotBox] = []
@@ -270,8 +272,12 @@ pub class SsodHttpFront:
             in_flight: [],
             next_job: 1,
             late_discarded: 0,
-            use_password_pool: true
+            use_password_pool: true,
+            trusted_front: ssod_trusted_front_none()
         )
+
+    pub me set_trusted_front(front: SsodTrustedFront):
+        self.trusted_front = front
 
     pub fn pending_count() -> i64:
         self.pending.len()
@@ -304,7 +310,14 @@ pub class SsodHttpFront:
     # Handles one slot whose parser completed (synchronous path for non-pool requests).
     pub me handle_slot_request(slot: i64, service: SsodServiceV1, wall_ms: i64) -> text:
         val box = self.boxes[slot]
-        val req = box.parser.to_request(box.peer_addr())
+        var req = box.parser.to_request(box.peer_addr())
+        match ssod_resolve_peer_v1(self.trusted_front, req.peer_addr, req.headers):
+            case Err(code):
+                service.audit_peer_v1("forwarded-peer", req.peer_addr, "", code, "denied", wall_ms)
+                box.state = SsodSlotState.Closing
+                return ssod_http_error(400, code)
+            case Ok(real_peer):
+                req.peer_addr = real_peer
         val _seen = service.see_time_v1(wall_ms)
         val place = service.early_parsed(req, wall_ms)
         val reply = if place >= 0: service.fixed[place] else: service.answer_parsed(req, wall_ms)
@@ -329,7 +342,14 @@ pub class SsodHttpFront:
     # when use_password_pool is true; all other routes answer immediately after saving.
     pub me dispatch_slot(slot: i64, service: SsodServiceV1, pump_now_ms: i64, wall_ms: i64) -> [SvcAction]:
         val box = self.boxes[slot]
-        val req = box.parser.to_request(box.peer_addr())
+        var req = box.parser.to_request(box.peer_addr())
+        match ssod_resolve_peer_v1(self.trusted_front, req.peer_addr, req.headers):
+            case Err(code):
+                service.audit_peer_v1("forwarded-peer", req.peer_addr, "", code, "denied", wall_ms)
+                box.state = SsodSlotState.Closing
+                return _reply_actions(ssod_http_error(400, code), "bad_forwarded_peer")
+            case Ok(real_peer):
+                req.peer_addr = real_peer
         val _seen = service.see_time_v1(wall_ms)
         if self.use_password_pool and req.method == "POST" and req.path == "/ssod/v1/login":
             return self._begin_login(box, req, service, pump_now_ms, wall_ms)
