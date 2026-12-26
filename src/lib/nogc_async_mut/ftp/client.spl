@@ -22,21 +22,12 @@ use std.nogc_async_mut.ftp.client_errors.{ftp_error_is_timeout, ftp_reply_error,
 use std.nogc_async_mut.ftp.client_listing.{FTP_MAX_LISTING_BYTES, FTP_MAX_LISTING_LINES, FtpListingReader}
 use std.nogc_async_mut.remote_fs.remote_steps.{remote_nap}
 use std.nogc_sync_mut.fs_driver.error.{FsError}
-use std.nogc_sync_mut.io.host_dns.{host_dns_lookup}
+use std.nogc_sync_mut.io.host_dns.{host_dns_lookup, host_dns_lookup_start, host_dns_lookup_poll, host_dns_lookup_cancel}
 use std.nogc_sync_mut.io.tcp.{TcpStream}
 use std.nogc_sync_mut.time_prim.{time_now_monotonic_ms, time_now_unix_micros}
 
 @unsafe(reason: "runtime kind probe; contract: true on Rust/HIR interpreter, false on native C runtime", capabilities: [ffi])
 extern fn rt_is_interpreter_runtime() -> bool
-
-@unsafe(reason: "non-blocking DNS start ABI; contract: handle > 0 or -1 on failure/pool full", capabilities: [ffi])
-extern fn rt_dns_lookup_start(hostname: text) -> i64
-
-@unsafe(reason: "non-blocking DNS poll ABI; contract: nil while pending, text (empty on failure) when complete", capabilities: [ffi])
-extern fn rt_dns_lookup_poll(handle: i64) -> text?
-
-@unsafe(reason: "non-blocking DNS cancel ABI; contract: true if active handle was released", capabilities: [ffi])
-extern fn rt_dns_lookup_cancel(handle: i64) -> bool
 
 # Part of a listing that one poll reads.
 val _LISTING_PIECE: i64 = 16384
@@ -290,8 +281,7 @@ pub class FtpClient:
             val handle = self._dns_handle
             self._dns_handle = -1
             self._dns_port = 0
-            unsafe(capabilities: [ffi]):
-                val _cancelled = rt_dns_lookup_cancel(handle)
+            val _cancelled = host_dns_lookup_cancel(handle)
         self._dial.close()
 
     me close():
@@ -633,16 +623,14 @@ pub class FtpClient:
                         return Err(FsError.NotFound)
                 else:
                     if self._dns_handle < 0:
-                        val handle = unsafe(capabilities: [ffi]):
-                            rt_dns_lookup_start(host)
+                        val handle = host_dns_lookup_start(host)
                         if handle <= 0:
                             self.control.detail = "no address for the server"
                             return Err(FsError.NotFound)
                         self._dns_handle = handle
                         self._dns_port = port
                         return Ok(FtpTurn.Waiting)
-                    val polled = unsafe(capabilities: [ffi]):
-                        rt_dns_lookup_poll(self._dns_handle)
+                    val polled = host_dns_lookup_poll(self._dns_handle)
                     if val joined = polled:
                         self._dns_handle = -1
                         self._peer_addr = _first_ipv4_peer(joined, self._dns_port)
