@@ -1,0 +1,97 @@
+# Native verification for ssod device approval route (D2 step g).
+# Prints one ok/FAIL line per case; exits 0 only when every case passes.
+
+use std.common.account.{AccountStore, AccountRecord}
+use std.nogc_async_mut.net_service.password_pool.{PasswordAnswer}
+use std.nogc_sync_mut.security.ssod.ssod_server_v1.{SsodClientRegistrationV1, SsodServerV1}
+use app.ssod.service.{SsodServiceV1, SSOD_DEVICE_APPROVE_PATH_V1}
+
+val _NOW_MS: i64 = 1800000000000
+val _PEER: text = "203.0.113.10:5000"
+
+fn _seed(tag: u8) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < 32:
+        out.push(((tag as i64 + i * 7) % 256).to_u8())
+        i = i + 1
+    out
+
+fn _make_service() -> SsodServiceV1:
+    var srv = SsodServerV1.new(
+        "local.lan",
+        "https://sso.local.lan",
+        _seed(1u8),
+        _seed(2u8),
+        _seed(3u8),
+        _seed(4u8),
+        "sso.local.lan",
+        ["https://sso.local.lan"]
+    ).unwrap()
+    srv.register_client(SsodClientRegistrationV1(
+        client_id: "cli",
+        redirect_uri: "http://127.0.0.1:49152/callback",
+        allowed_scopes: ["openid"],
+        is_public_client: true
+    ))
+    val accounts = AccountStore(records: [
+        AccountRecord(name: "alice", password_verifier: "v-alice", authorized_keys: [], home: "/alice", roles: [], disabled: false)
+    ])
+    SsodServiceV1.new(srv, accounts).unwrap()
+
+fn _post(path: text, body: text, extra: text) -> text:
+    "POST " + path + " HTTP/1.1\r\nHost: sso.local.lan\r\nContent-Type: application/json\r\nContent-Length: {body.byte_len()}\r\n" + extra + "\r\n" + body
+
+fn _check(name: text, ok: bool) -> i64:
+    if ok:
+        print "ok   {name}"
+        return 0
+    print "FAIL {name}"
+    1
+
+fn main() -> i64:
+    var failed: i64 = 0
+    var svc = _make_service()
+    val _s = svc.see_time_v1(_NOW_MS)
+
+    # 1. Without login cookie -> 401
+    val no_cookie = _post(SSOD_DEVICE_APPROVE_PATH_V1, "{\"user_code\":\"ABCD-EFGH\"}", "")
+    val r1 = svc.answer(no_cookie, _PEER, _NOW_MS)
+    failed = failed + _check("approve without login cookie returns 401", r1.starts_with("HTTP/1.1 401 "))
+
+    # Create login cookie for alice via two-phase helper
+    val asked = svc.logins.ask_password_v1(svc.accounts, svc.throttle, "alice", _PEER, "", _NOW_MS).unwrap()
+    val cookie = svc.logins.told_password_v1(svc.accounts, svc.throttle, asked, PasswordAnswer.Match, _NOW_MS).unwrap()
+    val cookie_hdr = "Cookie: ssod_session=" + cookie + "\r\n"
+
+    # 2. Non-JSON -> 415
+    val non_json = "POST " + SSOD_DEVICE_APPROVE_PATH_V1 + " HTTP/1.1\r\nHost: sso.local.lan\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n" + cookie_hdr + "\r\n{}"
+    val r2 = svc.answer(non_json, _PEER, _NOW_MS)
+    failed = failed + _check("approve without application/json returns 415", r2.starts_with("HTTP/1.1 415 "))
+
+    # 3. Missing/empty user_code -> 400
+    val r3 = svc.answer(_post(SSOD_DEVICE_APPROVE_PATH_V1, "{}", cookie_hdr), _PEER, _NOW_MS)
+    failed = failed + _check("approve with missing user_code returns 400", r3.starts_with("HTTP/1.1 400 "))
+
+    # 4. Open a real device login, approve it, and exchange device_code
+    val opened = svc.server.device_flow.begin_device_authorization("cli", "openid", "https://sso.local.lan", _NOW_MS / 1000, 600, "203.0.113.10").unwrap()
+    val r4 = svc.answer(_post(SSOD_DEVICE_APPROVE_PATH_V1, "{\"user_code\":\"" + opened.user_code + "\"}", cookie_hdr), _PEER, _NOW_MS)
+    failed = failed + _check("approve valid user_code returns 200", r4.starts_with("HTTP/1.1 200 ") and r4.contains("\"approved\":true"))
+
+    val polled = svc.server.device_flow.poll_device_code(opened.device_code, "cli", _NOW_MS / 1000 + 1)
+    failed = failed + _check("approved device_code resolves to alice", polled.is_ok() and polled.unwrap() == "alice")
+
+    # 5. Re-approving same code -> 400
+    val r5 = svc.answer(_post(SSOD_DEVICE_APPROVE_PATH_V1, "{\"user_code\":\"" + opened.user_code + "\"}", cookie_hdr), _PEER, _NOW_MS + 2000)
+    failed = failed + _check("re-approving consumed user_code returns 400", r5.starts_with("HTTP/1.1 400 "))
+
+    # 6. Wrong user_code -> 400, then immediate retry is throttled -> 429
+    val r6a = svc.answer(_post(SSOD_DEVICE_APPROVE_PATH_V1, "{\"user_code\":\"XXXX-YYYY\"}", cookie_hdr), _PEER, _NOW_MS + 10000)
+    val r6b = svc.answer(_post(SSOD_DEVICE_APPROVE_PATH_V1, "{\"user_code\":\"XXXX-YYYY\"}", cookie_hdr), _PEER, _NOW_MS + 10100)
+    failed = failed + _check("wrong user_code returns 400 then throttles to 429", r6a.starts_with("HTTP/1.1 400 ") and r6b.starts_with("HTTP/1.1 429 "))
+
+    if failed == 0:
+        print "PASS ssod_device_approve_native"
+        return 0
+    print "FAIL ssod_device_approve_native ({failed} failed)"
+    1

@@ -7,7 +7,7 @@ use std.common.account.{AccountStore, account_store_parse}
 use std.common.crypto.types.{crypto_text_to_bytes}
 use std.common.json.parser.{JsonParseLimits}
 use std.common.json.value.{JsonValue, json_parse_value_strict_bounded, json_value_field, json_value_text_or}
-use std.common.net.peer_address.{peer_host, peer_is_loopback}
+use std.common.net.peer_address.{peer_host, peer_is_loopback, peer_limit_key}
 use std.common.text_bytes.{text_to_bytes}
 use std.nogc_async_mut.http_server.error.{HttpServerError, error_status_code}
 use std.nogc_async_mut.http_server.parser.{HttpRequestParser}
@@ -18,7 +18,7 @@ use std.nogc_async_mut.service.event_reclaim.{EventReclaim, event_end_finish, ev
 use std.nogc_sync_mut.security.ssod.authority_db_v1.{ssod_pack_fields_v1, ssod_unpack_fields_v1}
 use std.nogc_sync_mut.security.ssod.authority_store_v1.{AuthorityStoreV1, SSOD_CLOCK_BACK_SEC_V1, SSOD_MAX_REVOKED_SERIALS_V1}
 use std.nogc_sync_mut.security.ssod.login_sessions_v1.{SsodLoginSessionsV1, ssod_login_throttle_v1, ssod_name_throttle_v1}
-use std.nogc_sync_mut.security.ssod.ssod_secrets_v1.{ssod_secret_token_v1}
+use std.nogc_sync_mut.security.ssod.ssod_secrets_v1.{ssod_secret_digest_v1, ssod_secret_token_v1}
 use std.nogc_sync_mut.security.ssod.ssod_server_v1.{
     SSOD_ADMIN_CLIENT_V1,
     SSOD_ADMIN_SCOPE_V1,
@@ -29,6 +29,18 @@ use std.nogc_sync_mut.security.ssod.ssod_server_v1.{
 }
 
 pub val SSOD_ADMIN_REDIRECT_V1: text = "http://127.0.0.1:49152/callback"
+pub val SSOD_DEVICE_APPROVE_PATH_V1: text = "/ssod/v1/device/approve"
+val _MAX_USER_CODE_BYTES: i64 = 32
+
+pub fn ssod_device_approve_throttle_v1() -> AuthThrottle:
+    AuthThrottle.new(5, 300000, 900000)
+
+pub fn ssod_device_approve_key_v1(principal: text, peer_addr: text) -> text:
+    ssod_secret_digest_v1("devapprove:" + principal + "|" + peer_limit_key(peer_addr))
+
+pub fn ssod_device_approve_code_valid(user_code: text) -> bool:
+    val n = user_code.byte_len()
+    n > 0 and n <= _MAX_USER_CODE_BYTES
 
 # Limits enforced by HttpRequestParser across both http_front and one-shot calls.
 pub val SSOD_MAX_REQUEST_LINE: i32 = 8192
@@ -185,6 +197,7 @@ val _LOGGED_OUT = ssod_http_response(200, "application/json", "Set-Cookie: ssod_
 
 # Places in `fixed`, after the 14 of the server.
 val _BAD_REQUEST: i64 = 2
+val _NO_LOGIN: i64 = 3
 val _ACCOUNTS: i64 = 14
 val _TYPE: i64 = 15
 val _ATTEMPTS: i64 = 16
@@ -209,6 +222,7 @@ pub class SsodServiceV1:
     server: SsodServerV1
     accounts: AccountStore
     throttle: AuthThrottle
+    device_approve_throttle: AuthThrottle
     logins: SsodLoginSessionsV1
     accounts_text: text
     accounts_ok: bool
@@ -242,6 +256,7 @@ pub class SsodServiceV1:
     # With its tables, before begin_v1.
     pub static fn prepared_v1(srv: SsodServerV1, accounts: AccountStore) -> SsodServiceV1:
         var service = SsodServiceV1(server: srv, accounts: accounts, throttle: ssod_login_throttle_v1(),
+            device_approve_throttle: ssod_device_approve_throttle_v1(),
             logins: SsodLoginSessionsV1.sized(srv.limits.sessions), full_noted: false, accounts_text: "", accounts_ok: true, audit_failed: false,
             fixed: [], seen_ms: 0, saved_ms: 0, keys_of: "-", bundle_revision: -1, bundle_until_ms: 0, crowded: false, failures_base: "", failures_secret: "")
         for refusal in ssod_early_refusals_v1():
@@ -491,6 +506,14 @@ pub class SsodServiceV1:
                 return if self.logins.throttled_v1(self.throttle, name, request.peer_addr, ssod_cookie_value(request.headers, "ssod_device"), now_ms): _ATTEMPTS else: -1
             if request.path == "/ssod/v1/logout":
                 return if self.principal_of_headers(request.headers, now_ms) == "": _LOGOUT else: -1
+            if request.path == SSOD_DEVICE_APPROVE_PATH_V1:
+                val principal = self.principal_of_headers(request.headers, now_ms)
+                if principal == "":
+                    return _NO_LOGIN
+                val key = ssod_device_approve_key_v1(principal, request.peer_addr)
+                if self.device_approve_throttle.delay_ms(key, key, now_ms) != 0:
+                    return _ATTEMPTS
+                return -1
         self.server.early_refusal_v1(self._to_server(request, now_ms), now_ms / 1000)
 
     pub fn principal_of_headers(headers: [(text, text)], now_ms: i64) -> text:
@@ -517,6 +540,8 @@ pub class SsodServiceV1:
         if request.method == "POST" and request.path == "/ssod/v1/logout":
             self.logins.logout(ssod_cookie_value(request.headers, "ssod_session"))
             return _LOGGED_OUT
+        if request.method == "POST" and request.path == SSOD_DEVICE_APPROVE_PATH_V1:
+            return self._device_approve(request, now_ms)
         val answer = self.server.handle_request_v1(self._to_server(request, now_ms), now_ms / 1000)
         val whole = ssod_http_response(answer.status, answer.content_type, if answer.status == 503: SSOD_RETRY_HEADER_V1 else: "", answer.body)
         if request.method == "GET" and request.path == "/ssod/v1/trust/bundle" and answer.status == 200:
@@ -551,6 +576,35 @@ pub class SsodServiceV1:
                 if reason == "SSOD_LOGIN_BUSY":
                     return ssod_http_error(503, "login_busy")
                 if reason == "SSOD_LOGIN_THROTTLED": ssod_http_error(429, "too_many_attempts") else: ssod_http_error(401, "login_failed")
+
+    me _device_approve(request: HttpRequestData, now_ms: i64) -> text:
+        val principal = self.principal_of_headers(request.headers, now_ms)
+        if principal == "":
+            return ssod_http_error(401, "login_required")
+        val fields = match ssod_parse_credentials_json(request.body):
+            case Some(given): given
+            case None: return ssod_http_error(400, "invalid_request")
+        val user_code = json_value_text_or(json_value_field(fields, "user_code"), "")
+        if not ssod_device_approve_code_valid(user_code):
+            return ssod_http_error(400, "invalid_request")
+        val key = ssod_device_approve_key_v1(principal, request.peer_addr)
+        if self.device_approve_throttle.delay_ms(key, key, now_ms) != 0:
+            self.audit_peer_v1("device-approve", request.peer_addr, principal, "user_code", "throttled", now_ms)
+            return ssod_http_response(429, "application/json", SSOD_RETRY_HEADER_V1, "{\"error\":\"too_many_attempts\"}")
+        match self.server.device_flow.approve_user_code(user_code, principal, now_ms / 1000):
+            case Ok(_):
+                self.device_approve_throttle.record(key, key, true, now_ms)
+                self.audit_peer_v1("device-approve", request.peer_addr, principal, "user_code", "ok", now_ms)
+                ssod_http_response(200, "application/json", "", "{\"approved\":true}")
+            case Err(msg):
+                self.device_approve_throttle.record(key, key, false, now_ms)
+                self.audit_peer_v1("device-approve", request.peer_addr, principal, "user_code", "denied", now_ms)
+                if msg == "unknown user_code":
+                    ssod_http_error(400, "invalid_user_code")
+                elif msg == "device authorization expired":
+                    ssod_http_error(400, "expired_token")
+                else:
+                    ssod_http_error(400, "invalid_request")
 
 # Keeps only the small delta containers of `service` inside an event-end pause.
 # Must allocate nothing.
@@ -603,3 +657,4 @@ export ssod_memory_step_v1, ssod_reset_notes_v1, ssod_http_response, ssod_http_e
 export ssod_has_duplicate_sensitive_headers, ssod_header_value, ssod_cookie_value, ssod_bearer_token
 export ssod_parse_http_request_v1, ssod_parse_credentials_json, SSOD_ADMIN_REDIRECT_V1, SSOD_COOKIE_FLAGS_V1
 export SSOD_RETRY_HEADER_V1, SSOD_MAX_REQUEST_LINE, SSOD_MAX_HEADER_COUNT, SSOD_MAX_HEADER_LINE, SSOD_MAX_BODY_BYTES
+export SSOD_DEVICE_APPROVE_PATH_V1, ssod_device_approve_throttle_v1, ssod_device_approve_key_v1, ssod_device_approve_code_valid
