@@ -210,6 +210,11 @@ extract_frame_samples() {
             rm -f "$_efs_tmp"
             fail non-live-readback
         fi
+        provenance_into _efs_completed "$_efs_line" completed
+        if [ "$_efs_completed" != true ]; then
+            rm -f "$_efs_tmp"
+            fail non-live-readback
+        fi
 
         if [ "$_efs_warmup" = true ]; then
             continue
@@ -296,8 +301,10 @@ capture_receipt() {
     esac
 
     samples_file="$run_dir/frame_samples_ns.txt"
-    if [ ! -e "$samples_file" ] && grep -Fq '[hosted-wm] frame-timing' "$launch_log"; then
+    samples_pre_stripped=0
+    if grep -Fq '[hosted-wm] frame-timing' "$launch_log"; then
         extract_frame_samples "$launch_log" "$samples_file" 0 "$backend"
+        samples_pre_stripped=1
     fi
     [ -s "$samples_file" ] || fail missing-frame-samples
     total_samples=0
@@ -307,10 +314,17 @@ capture_receipt() {
         [ "${#_sf_line}" -le 12 ] || fail invalid-frame-timing-sample
         total_samples=$(( total_samples + 1 ))
     done < "$samples_file"
-    [ "$total_samples" -gt "$warmup_frames" ] || fail insufficient-samples
-    sample_frames=$(( total_samples - warmup_frames ))
+    if [ "$samples_pre_stripped" -eq 1 ]; then
+        # extract_frame_samples already removed every warmup=true entry.
+        awk_warmup_skip=0
+        sample_frames=$total_samples
+    else
+        [ "$total_samples" -gt "$warmup_frames" ] || fail insufficient-samples
+        awk_warmup_skip=$warmup_frames
+        sample_frames=$(( total_samples - warmup_frames ))
+    fi
     [ "$sample_frames" -ge 20 ] || fail insufficient-samples
-    percentiles=$(awk -v w="$warmup_frames" '
+    percentiles=$(awk -v w="$awk_warmup_skip" '
         NR > w {
             v = $1 + 0
             j = n
@@ -570,7 +584,43 @@ EOF
     done
     output=$(/bin/sh "$0" --capture-retained-perf-receipt "$tmp/live_timing" "$tmp/live_timing/receipt.env") || exit 1
     printf '%s\n' "$output" | grep -Fq "wm_retained_web2d_perf_capture_status=pass" || exit 1
-    grep -Fq "sample_frames=26" "$tmp/live_timing/receipt.env" || exit 1
+    grep -Fq "sample_frames=30" "$tmp/live_timing/receipt.env" || exit 1
+
+    # Production warmup=12 run: 12 warmup=true + 20 warmup=false lines must retain all 20 steady-state frames.
+    write_fixture_run "$tmp/live_timing_w12" cpu_simd presented-pixel-buffer false 1
+    sed 's/^warmup_frames=.*/warmup_frames=12/' "$tmp/live_timing_w12/frames.env" >"$tmp/live_timing_w12/next.env"
+    mv "$tmp/live_timing_w12/next.env" "$tmp/live_timing_w12/frames.env"
+    rm -f "$tmp/live_timing_w12/frame_samples_ns.txt"
+    i=1
+    while [ "$i" -le 12 ]; do
+        echo "[hosted-wm] frame-timing elapsed_us=$(( 8000 + i )) warmup=true revision=$(( i + 1 )) backend=cpu_simd;source=presented-pixel-buffer;handle=1;checksum=$(( 12000 + i ));completed=true;width=8;height=6" >>"$tmp/live_timing_w12/launch.log"
+        i=$(( i + 1 ))
+    done
+    i=1
+    while [ "$i" -le 20 ]; do
+        echo "[hosted-wm] frame-timing elapsed_us=$(( 4000 + i )) warmup=false revision=$(( i + 13 )) backend=cpu_simd;source=presented-pixel-buffer;handle=1;checksum=$(( 13000 + i ));completed=true;width=8;height=6" >>"$tmp/live_timing_w12/launch.log"
+        i=$(( i + 1 ))
+    done
+    output=$(/bin/sh "$0" --capture-retained-perf-receipt "$tmp/live_timing_w12" "$tmp/live_timing_w12/receipt.env") || exit 1
+    printf '%s\n' "$output" | grep -Fq "wm_retained_web2d_perf_capture_status=pass" || exit 1
+    grep -Fq "warmup_frames=12" "$tmp/live_timing_w12/receipt.env" || exit 1
+    grep -Fq "sample_frames=20" "$tmp/live_timing_w12/receipt.env" || exit 1
+
+    # Re-running capture_receipt on the same run_dir must be idempotent (no second warmup subtraction).
+    rm -f "$tmp/live_timing_w12/receipt.env"
+    output=$(/bin/sh "$0" --capture-retained-perf-receipt "$tmp/live_timing_w12" "$tmp/live_timing_w12/receipt.env") || exit 1
+    printf '%s\n' "$output" | grep -Fq "wm_retained_web2d_perf_capture_status=pass" || exit 1
+    grep -Fq "sample_frames=20" "$tmp/live_timing_w12/receipt.env" || exit 1
+
+    # Non-completed or missing completed= provenance must fail closed.
+    for incomplete_line in \
+        "[hosted-wm] frame-timing elapsed_us=4200 warmup=false revision=2 backend=cpu_simd;source=presented-pixel-buffer;completed=false" \
+        "[hosted-wm] frame-timing elapsed_us=4200 warmup=false revision=2 backend=cpu_simd;source=presented-pixel-buffer"; do
+        cp "$tmp/extract/valid.log" "$tmp/extract/incomplete.log"
+        printf '%s\n' "$incomplete_line" >>"$tmp/extract/incomplete.log"
+        rm -f "$tmp/extract/incomplete.out"
+        expect_extract_fail "$tmp/extract/incomplete.log" "$tmp/extract/incomplete.out" non-live-readback || exit 1
+    done
 
     # Negative, zero, leading-zero, empty, and malformed frame-timing samples must fail honestly.
     for bad_line in \
