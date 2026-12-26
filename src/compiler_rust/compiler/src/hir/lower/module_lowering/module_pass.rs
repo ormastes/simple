@@ -1037,6 +1037,16 @@ impl Lowerer {
                     TypeId::I64
                 } else if matches!(&s.value, Expr::String(_) | Expr::FString { .. }) {
                     TypeId::STRING
+                } else if let Expr::Call { callee, .. } = &s.value {
+                    // Match `Node::Let` below and `import_loader.rs`: inherit
+                    // the callee's declared return type when registered so the
+                    // declaring module and importers agree on the global's
+                    // representation (raw vs tagged).
+                    if let Expr::Identifier(fn_name) = callee.as_ref() {
+                        self.globals.get(fn_name.as_str()).copied().unwrap_or(TypeId::ANY)
+                    } else {
+                        TypeId::ANY
+                    }
                 } else if let Some(inferred) = infer_const_array_type(&mut self.module.types, &s.value) {
                     inferred
                 } else {

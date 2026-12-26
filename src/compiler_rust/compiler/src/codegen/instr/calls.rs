@@ -66,12 +66,12 @@ fn has_defined_local_function<M: Module>(ctx: &InstrContext<'_, M>, name: &str) 
 }
 
 /// Pure predicate for [`has_imported_user_function`]: `true` when
-/// `func_name` resolves to an imported user-defined function rather than an
-/// unmangled runtime/extern symbol.
+/// `func_name` resolves to an explicitly imported user-defined function (via
+/// per-module `use_map` or an already-mangled symbol in `fn_arities`) rather
+/// than an unmangled runtime/extern symbol.
 fn is_imported_user_function_target(
     func_name: &str,
     use_map: &std::collections::HashMap<String, String>,
-    import_map: &std::collections::HashMap<String, String>,
     fn_arities: &std::collections::HashMap<String, usize>,
     has_runtime_symbol: impl Fn(&str) -> bool,
 ) -> bool {
@@ -89,25 +89,19 @@ fn is_imported_user_function_target(
             || (!base.starts_with("rt_") && !has_runtime_symbol(candidate))
     };
 
-    let resolved = use_map
-        .get(func_name)
-        .or_else(|| import_map.get(func_name))
-        .map(|s| s.as_str())
-        .or_else(|| {
-            let dot_pos = func_name.rfind('.')?;
-            let type_name = &func_name[..dot_pos];
-            let method = &func_name[dot_pos + 1..];
-            let dunder = format!("{type_name}__{method}");
-            use_map
-                .get(&dunder)
-                .or_else(|| import_map.get(&dunder))
-                .or_else(|| {
-                    let lower = format!("{}_{}", type_name.to_lowercase(), method);
-                    use_map.get(&lower).or_else(|| import_map.get(&lower))
-                })
-                .or_else(|| use_map.get(method).or_else(|| import_map.get(method)))
-                .map(|s| s.as_str())
-        });
+    let resolved = use_map.get(func_name).map(|s| s.as_str()).or_else(|| {
+        let dot_pos = func_name.rfind('.')?;
+        let type_name = &func_name[..dot_pos];
+        let method = &func_name[dot_pos + 1..];
+        let dunder = format!("{type_name}__{method}");
+        use_map
+            .get(&dunder)
+            .or_else(|| {
+                let lower = format!("{}_{}", type_name.to_lowercase(), method);
+                use_map.get(&lower)
+            })
+            .map(|s| s.as_str())
+    });
 
     if let Some(target) = resolved {
         return target != func_name && is_mangled_user_target(target);
@@ -115,12 +109,14 @@ fn is_imported_user_function_target(
     is_mangled_user_target(func_name)
 }
 
-/// Returns `true` when `func_name` resolves to an imported user-defined
-/// function (via `use_map`/`import_map` or an already-mangled cross-module
-/// symbol registered in `fn_arities`) rather than a runtime/extern symbol.
+/// Returns `true` when `func_name` resolves to an explicitly imported
+/// user-defined function (via per-module `use_map` or an already-mangled
+/// cross-module symbol registered in `fn_arities`) rather than a runtime/extern
+/// symbol. Global `import_map` is excluded so an unrelated module's symbol
+/// cannot shadow builtins or runtime tables.
 /// Bug: imported_function_loses_to_seed_name_list_2026-12-25
 fn has_imported_user_function<M: Module>(ctx: &InstrContext<'_, M>, func_name: &str) -> bool {
-    is_imported_user_function_target(func_name, ctx.use_map, ctx.import_map, ctx.fn_arities, |name| {
+    is_imported_user_function_target(func_name, ctx.use_map, ctx.fn_arities, |name| {
         ctx.runtime_funcs.contains_key(name)
     })
 }
@@ -308,22 +304,24 @@ mod tests {
     #[test]
     fn imported_user_function_wins_over_builtin_and_runtime_tables() {
         let mut use_map = std::collections::HashMap::new();
-        let mut import_map = std::collections::HashMap::new();
         let mut fn_arities = std::collections::HashMap::new();
         use_map.insert("parse_int".to_string(), "std__common__x__length__parse_int".to_string());
         fn_arities.insert("std__common__x__length__parse_int".to_string(), 1);
-        import_map.insert("len".to_string(), "my_mod__len".to_string());
+        use_map.insert("common__parse_int".to_string(), "std__common__x__length__parse_int".to_string());
+        use_map.insert("len".to_string(), "my_mod__len".to_string());
         fn_arities.insert("my_mod__len".to_string(), 1);
-        import_map.insert("println".to_string(), "my_mod__println".to_string());
+        use_map.insert("println".to_string(), "my_mod__println".to_string());
         fn_arities.insert("my_mod__println".to_string(), 1);
         use_map.insert("rt_string_len".to_string(), "my_mod__rt_string_len".to_string());
         fn_arities.insert("my_mod__rt_string_len".to_string(), 1);
+        use_map.insert("contains".to_string(), "my_mod__contains".to_string());
+        fn_arities.insert("my_mod__contains".to_string(), 2);
         // Extern runtime declarations stay unmangled (`name -> name`) or have no fn_arities row.
-        import_map.insert("rt_file_read_text".to_string(), "rt_file_read_text".to_string());
+        use_map.insert("rt_file_read_text".to_string(), "rt_file_read_text".to_string());
         use_map.insert("sffi_env_get_i64".to_string(), "rt_env_get_i64".to_string());
 
         let is_rt = |name: &str| matches!(name, "rt_file_read_text" | "rt_env_get_i64" | "rt_string_len");
-        let check = |name: &str| super::is_imported_user_function_target(name, &use_map, &import_map, &fn_arities, is_rt);
+        let check = |name: &str| super::is_imported_user_function_target(name, &use_map, &fn_arities, is_rt);
 
         assert!(check("parse_int"));
         assert!(check("common.parse_int"));
@@ -332,6 +330,11 @@ mod tests {
         assert!(check("println"));
         assert!(check("rt_string_len"));
 
+        // Bare method name in `use_map` must NOT hijack dotted receiver calls.
+        assert!(!check("ALPHA_LOWER.contains"));
+        assert!(!check("other.parse_int"));
+        // Unbound names (even if present in a global import_map) do not shadow.
+        assert!(!check("other_println"));
         assert!(!check("rt_file_read_text"));
         assert!(!check("compiler__driver__rt_file_read_text"));
         assert!(!check("sffi_env_get_i64"));
@@ -5472,7 +5475,9 @@ pub fn compile_call<M: Module>(
         // The parser sometimes treats `val.method(args)` as a qualified function call
         // when it can't resolve the receiver type. Map the method part to the
         // corresponding runtime function.
-        if let Some(dot_pos) = func_name.rfind('.') {
+        // Skip erased-receiver builtin dispatch when `func_name` resolves to an
+        // explicitly imported user function.
+        if let Some(dot_pos) = func_name.rfind('.').filter(|_| !has_imported_fn) {
             let method_part = &func_name[dot_pos + 1..];
             if method_part == "merge" && args.len() == 2 {
                 let receiver_val = get_vreg_or_default(ctx, builder, &args[0]);

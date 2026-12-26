@@ -863,8 +863,14 @@ impl NativeProjectBuilder {
             .output()
             .map_err(|e| format!("nm: {e}"))?;
         if !output.status.success() {
-            return Ok(Vec::new());
+            return Err(format!(
+                "nm failed on {}: {}",
+                obj.display(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
         }
+        let strip_macho_underscore =
+            cfg!(target_os = "macos") && effective_target().os == simple_common::target::TargetOS::MacOS;
         let mut symbols = Vec::new();
         for line in String::from_utf8_lossy(&output.stdout).lines() {
             let parts: Vec<&str> = line.split_whitespace().collect();
@@ -874,7 +880,7 @@ impl NativeProjectBuilder {
                 _ => None,
             };
             if let Some((sym_type, raw_name)) = parsed {
-                let name = if cfg!(target_os = "macos") {
+                let name = if strip_macho_underscore {
                     raw_name.strip_prefix('_').unwrap_or(raw_name).to_string()
                 } else {
                     raw_name.to_string()
@@ -1665,19 +1671,27 @@ int main(int argc, char** argv) {
 
         for globals in object_symbols {
             let mut inits: Vec<String> = Vec::new();
-            let mut has_owner_init = false;
             for (name, is_undef) in globals {
                 if *is_undef || !name.starts_with("__module_init_") {
                     continue;
                 }
                 let normalized = name.replace('.', "_dot_");
-                if !normalized.ends_with("_dynamic") && !normalized.contains("_dynamic_optional_") {
-                    has_owner_init = true;
-                }
                 inits.push(normalized);
             }
+            let inits_set: HashSet<String> = inits.iter().cloned().collect();
+            let has_non_dynamic_owner = inits
+                .iter()
+                .any(|init| !init.ends_with("_dynamic") && !init.contains("_dynamic_optional_"));
             inits.retain(|name| {
-                name != "__module_init_dynamic" && !(has_owner_init && name.ends_with("_dynamic"))
+                if name == "__module_init_dynamic" {
+                    return false;
+                }
+                if let Some(owner) = name.strip_suffix("_dynamic") {
+                    if has_non_dynamic_owner || inits_set.contains(owner) {
+                        return false;
+                    }
+                }
+                true
             });
             inits.sort();
             inits.dedup();
@@ -1773,18 +1787,14 @@ int main(int argc, char** argv) {
         &self,
         temp_dir: &Path,
         object_paths: &[PathBuf],
-        symbol_cache: Option<&mut HashMap<PathBuf, Vec<String>>>,
+        _symbol_cache: Option<&mut HashMap<PathBuf, Vec<String>>>,
     ) -> Result<(Option<PathBuf>, Vec<String>), String> {
         let mut object_symbols: Vec<Vec<(String, bool)>> = Vec::with_capacity(object_paths.len());
-        let mut local_cache = HashMap::new();
-        let cache = match symbol_cache {
-            Some(cache) => cache,
-            None => &mut local_cache,
-        };
         for obj in object_paths {
             if let Some(globals) = read_relocatable_globals_in_process(obj)? {
                 object_symbols.push(globals);
-            } else if let Ok(typed) = Self::read_global_symbol_types(obj) {
+            } else {
+                let typed = Self::read_global_symbol_types(obj)?;
                 let converted = typed
                     .into_iter()
                     .map(|(kind, name)| {
@@ -1793,12 +1803,6 @@ int main(int argc, char** argv) {
                     })
                     .collect();
                 object_symbols.push(converted);
-            } else {
-                let defined = Self::cached_global_symbols(cache, obj)?
-                    .iter()
-                    .map(|name| (name.clone(), false))
-                    .collect();
-                object_symbols.push(defined);
             }
         }
         // Always emit the caller, even when this entry has no module init
@@ -5276,5 +5280,25 @@ mod linker_tests {
         ];
         let ordered = NativeProjectBuilder::order_module_init_symbols(&objects);
         assert_eq!(ordered, vec!["__module_init_a", "__module_init_b"]);
+    }
+
+    #[test]
+    fn order_module_init_symbols_preserves_dynamic_named_module_owner() {
+        let objects = vec![
+            // Module `doc_coverage_dynamic.spl` has an owner init ending in
+            // `_dynamic` and its own inner `_dynamic_dynamic` initializer.
+            vec![
+                ("__module_init_doc_coverage_dynamic".to_string(), false),
+                ("__module_init_doc_coverage_dynamic_dynamic".to_string(), false),
+                ("__module_init_dynamic".to_string(), false),
+            ],
+            // Standalone `foo_dynamic.spl` with only its owner init stays.
+            vec![("__module_init_foo_dynamic".to_string(), false)],
+        ];
+        let ordered = NativeProjectBuilder::order_module_init_symbols(&objects);
+        assert_eq!(
+            ordered,
+            vec!["__module_init_doc_coverage_dynamic", "__module_init_foo_dynamic"]
+        );
     }
 }
