@@ -12,7 +12,7 @@
 # Decl identity = (module_id, stable_symbol_id).
 #
 # Wire form:
-#   tldr-summary-v1.10\nmodule: <id>\nsource: sha256:<hex>\ndigest: sha256:<hex>\n
+#   tldr-summary-v1.11\nmodule: <id>\nsource: sha256:<hex>\ndigest: sha256:<hex>\n
 #   <section records, sorted>
 # `digest` is sha256 over the full rendered section body (struct fields,
 # signatures, variants), NOT interface_digest_of_source (under-captures fields).
@@ -51,6 +51,8 @@ use compiler.driver.cache.tldr_layout_v1.{tldr_publish_v1}
 use compiler.semantics.symbol_id.stable_id.{SymbolComponents, stable_symbol_id}
 
 
+# v1.11: `calls-bare-param` catches triple-quoted pipes, split callees, split
+# pipes, and tabs between `(` and the callee.
 # v1.10: `calls-bare-param` judged on every body line.
 # v1.9: `calls-bare-param` also for a function behind `pub(package)` or
 # another modifier. A v1.8 summary of such a module lacks the row.
@@ -58,7 +60,7 @@ use compiler.semantics.symbol_id.stable_id.{SymbolComponents, stable_symbol_id}
 # v1.7: recognize `unit Name: T` / `unit Name = A / B` declarations and
 # multi-line trailing-comma `export` lists. Prior v1.6 on-disk summaries
 # regenerate automatically.
-val TLDR_SUMMARY_MAGIC_V1: text = "tldr-summary-v1.10"
+val TLDR_SUMMARY_MAGIC_V1: text = "tldr-summary-v1.11"
 
 var _TLDR_FALLBACKS_V1: i64 = 0
 
@@ -214,16 +216,19 @@ fn _tldr_line_starts_section_v1(word: text, decl: text) -> bool:
 # wrong "yes" only keeps more source, a wrong "no" lets the stub publish the
 # parameters as `any` while the source route does not. For a function with a
 # bare parameter it answers "yes" for a body on the header line (whatever the
-# return type) and for every body line that module_tldr_calls_bare_param_v1
-# takes for a call of one: `f(x)`, `(f)(x)`, `(f(x))`, `f "x"`, `x |> f`, and
-# also `f = ...`. A header whose `->` or `:` stands on a line after the
-# parameter list answers "no" although the source route does see a callback
-# there; the caller is raw on both routes. Also "no": `"""s""" |> f`, a pipe
-# or a parenthesised callee split over two lines.
+# return type), for a triple-quoted string line containing `|>`, for a split
+# pipe (`x |>\n    f`), and for every body line that
+# module_tldr_calls_bare_param_v1 takes for a call of one: `f(x)`, `(f)(x)`,
+# `(\tf)(x)`, `(f\n)(x)`, `(f(x))`, `f "x"`, `x |> f`, and also `f = ...`. A
+# header whose `->` or `:` stands on a line after the parameter list answers
+# "no" here even though the parsed AST fact is true; its stub is refused by
+# module_surface_from_tldr_v1 (`untyped-fn` / `split-return-header`), so
+# importers stay on the source route.
 fn _tldr_calls_bare_param_v1(lines: [text]) -> bool:
     var in_triple = false
     var header = ""
     var depth = 0
+    var prev_ended_pipe = false
     for raw_line in lines:
         val was_in_triple = in_triple
         in_triple = _tldr_scan_triple_state_v1(raw_line, in_triple)
@@ -233,6 +238,8 @@ fn _tldr_calls_bare_param_v1(lines: [text]) -> bool:
             continue
         val line = (if raw_line.contains("#"): module_tldr_strip_line_comment_v1(raw_line) else: raw_line).trim()
         if was_in_triple or line == "" or line.starts_with("\"\"\""):
+            if header != "" and depth == 0 and (was_in_triple or line.starts_with("\"\"\"")) and line.contains("|>"):
+                return true
             continue
         var header_done = false
         if depth > 0:
@@ -244,13 +251,16 @@ fn _tldr_calls_bare_param_v1(lines: [text]) -> bool:
             val decl = module_tldr_fn_decl_v1(line)
             if decl.starts_with("fn ") or decl.starts_with("me "):
                 header = decl
+                prev_ended_pipe = false
                 depth = module_tldr_paren_delta_v1(line)
                 if depth > 0: continue
                 header_done = true
             elif not raw_line.starts_with(" ") and not raw_line.starts_with("\t"):
                 header = ""
+                prev_ended_pipe = false
         if header == "": continue
         if header_done:
+            prev_ended_pipe = false
             val bare = module_tldr_bare_param_names_v1(header)
             val open = header.index_of("(")
             val tail = if open < 0: "" else: header.substring(module_tldr_params_end_v1(header, open)).trim()
@@ -260,6 +270,8 @@ fn _tldr_calls_bare_param_v1(lines: [text]) -> bool:
                 return true
             continue
         if module_tldr_calls_bare_param_v1(header, line): return true
+        if prev_ended_pipe and module_tldr_calls_bare_param_v1(header, "|> " + line): return true
+        prev_ended_pipe = line.ends_with("|>")
     false
 
 # Summary entries ("<kind>|<body>") of one module's own source, sorted.
@@ -525,7 +537,7 @@ pub fn tldr_summary_ensure_v1(root: text, module_id: text, source: text) -> [tex
 # ============================================================================
 
 pub val TLDRP1_MAGIC_V1: text = "TLDRP1"
-pub val TLDRP1_VERSION_V1: i64 = 4  # 4: tldr-summary-v1.10 rows; 3: tldr-summary-v1.9 rows; 2: `calls-bare-param` summary row
+pub val TLDRP1_VERSION_V1: i64 = 5  # 5: tldr-summary-v1.11 rows; 4: tldr-summary-v1.10 rows; 3: tldr-summary-v1.9 rows; 2: `calls-bare-param` summary row
 pub val TLDRP1_LAYOUT_TAG_V1: i64 = 17039877       # 0x01040205
 pub val TLDRP1_HEADER_BYTES_V1: i64 = 64
 pub val TLDRP1_DIR_ENTRY_BYTES_V1: i64 = 48

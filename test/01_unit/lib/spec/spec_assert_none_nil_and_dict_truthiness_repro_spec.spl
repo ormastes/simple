@@ -1,0 +1,59 @@
+# @req REQ-SSPEC-LIB
+# @tag: unit, lib, spec
+#
+# Reproducer for spec_assert_helpers_none_nil_equality_and_truthiness_gaps_2026-12-24:
+# (1) assert_eq / assert_ne / assert_equal / assert_not_equal in std.spec must
+#     treat None and nil as equal, matching expect(...).to_equal(nil).
+# (2) assert_some / assert_none in std.{nogc_sync_mut,nogc_async_mut,gc_async_mut}.src.testing.helpers
+#     must match Option.None (not a `nil:` arm that misses None in compiled code).
+# (4) Pure-Simple interpreter truthiness must treat empty Dict `{}` and empty
+#     Tuple `()` as falsy, matching the Rust seed and TruthinessRules.
+
+use std.spec.{describe, it, expect, spec_catch_panic}
+use std.io_runtime.{file_read}
+use std.nogc_sync_mut.src.testing.helpers.{assert_some, assert_none}
+use compiler.common.runtime_value_v1.{Value}
+use compiler.core.interpreter.value.{val_make_struct, val_is_truthy, val_make_int}
+
+fn none_i() -> i64?:
+    None
+
+fn some_i(n: i64) -> i64?:
+    Some(n)
+
+describe "spec_assert_helpers_none_nil_equality_and_truthiness_gaps reproducer":
+    it "treats empty Dict and empty Tuple as falsy in Value.is_truthy":
+        val empty_dict: Dict<text, Value> = {}
+        expect(Value.Dict(empty_dict).is_truthy()).to_equal(false)
+        var non_empty: Dict<text, Value> = {}
+        non_empty["a"] = Value.Int(1)
+        expect(Value.Dict(non_empty).is_truthy()).to_equal(true)
+        expect(Value.Tuple([]).is_truthy()).to_equal(false)
+        expect(Value.Tuple([Value.Int(1)]).is_truthy()).to_equal(true)
+
+    it "treats empty __dict as falsy in core interpreter val_is_truthy":
+        val empty_id = val_make_struct("__dict", [], [])
+        expect(val_is_truthy(empty_id)).to_equal(false)
+        val non_empty_id = val_make_struct("__dict", ["k"], [val_make_int(7)])
+        expect(val_is_truthy(non_empty_id)).to_equal(true)
+
+    it "handles Option.None in testing/helpers assert_some and assert_none":
+        expect(assert_some(some_i(42), "must be some")).to_equal(42)
+        assert_none(none_i(), "must be none")
+        val some_err = spec_catch_panic(\:
+            val _ = assert_some(none_i(), "missing value")
+        )
+        expect(some_err.is_some()).to_equal(true)
+        expect(some_err.unwrap()).to_contain("missing value: expected Some, got None")
+        val none_err = spec_catch_panic(\:
+            assert_none(some_i(9), "unexpected value")
+        )
+        expect(none_err.is_some()).to_equal(true)
+        expect(none_err.unwrap()).to_contain("unexpected value: expected None, got Some(9)")
+
+    it "applies the None-equals-nil rule in spec.spl assert_eq/assert_ne/assert_equal/assert_not_equal":
+        val src = file_read("src/lib/nogc_sync_mut/spec.spl")
+        expect(src).to_contain("pub fn assert_eq(a, b):\n    note_expectation()\n    if a != b:\n        val both_nil = unsafe(capabilities: [type_erasure]):\n            _expect_is_nil(a) and _expect_is_nil(b)")
+        expect(src).to_contain("pub fn assert_ne(a, b):\n    note_expectation()\n    if a == b:\n        fail_assertion(\"Expected values to differ\")\n    elif a == None or b == None:\n        val both_nil = unsafe(capabilities: [type_erasure]):\n            _expect_is_nil(a) and _expect_is_nil(b)")
+        expect(src).to_contain("pub fn assert_equal(actual, expected):\n    note_expectation()\n    if actual != expected:\n        val both_nil = unsafe(capabilities: [type_erasure]):\n            _expect_is_nil(actual) and _expect_is_nil(expected)")
+        expect(src).to_contain("pub fn assert_not_equal(actual, expected):\n    note_expectation()\n    if actual == expected:\n        fail_assertion(\"Assertion failed: expected value to differ from \{expected\}\")\n    elif actual == None or expected == None:\n        val both_nil = unsafe(capabilities: [type_erasure]):\n            _expect_is_nil(actual) and _expect_is_nil(expected)")

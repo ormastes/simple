@@ -1,6 +1,6 @@
 # A test file that ends early after a passed example reads as passed
 
-**Status:** open. Step 1 of 2 is done: the self-hosted driver prints the verdict line. Step 2 waits for a binary that has it.
+**Status:** closed. Both Step 1 (driver verdict line) and Step 2 (runner requires verdict line alongside clean evidence) are landed and verified.
 **Date:** 2026-12-23
 
 `test/fixtures/test_runner_single/passed_then_exit_spec.spl` has a passing example, then a top-level `exit(0)`, then a
@@ -51,3 +51,13 @@ there.
 The interpreter now binds `exit`, which would have made this false pass real for a self-hosted child. The run command
 therefore ends a spec that calls `exit(0)` early with status 1 (`_cli_spec_run_verdict`), and the runner counts it as
 failed without asking for the line. Step 2 is still needed for a child that is the Rust seed.
+
+## 2026-12-26: Step 2 landed, closed
+
+Phase-3 `rc85` (`simple-runtime`, sha256 `74cbc43406592f7a`) carries `_cli_spec_run_verdict`, so Step 2 is now landed
+in both `src/app/test_runner_new/test_runner_single.spl` and `src/app/test_runner_new/single_spec_exec.spl`: inside
+`elif has_evidence == 1:`, `if has_verdict == 0 and failed == 0 and not process_error:` marks the file failed with
+`the spec ended without its verdict line` while preserving `process_error` (`, 1 error`) on nonzero child exits.
+Verified with `test/01_unit/app/test_runner_new/test_file_without_verdict_line_repro_spec.spl` (2/2 PASS, including
+live `passed_then_exit_spec.spl`) and `test/01_unit/app/test_runner_new/test_file_without_verdict_line_prevention_spec.spl`
+(3/3 PASS).
