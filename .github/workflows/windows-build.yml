@@ -499,6 +499,16 @@ jobs:
               fi
             done
           fi
+          matched_stage2_key="${{ steps.stage2_tests_cache.outputs.cache-matched-key }}"
+          if [ "$restored_stage2_count" -gt 0 ] && [ -n "$matched_stage2_key" ]; then
+            case "$matched_stage2_key" in
+              *"-${{ github.sha }}-"*) ;;
+              *)
+                mkdir -p "$bootstrap_out/stage2-compiler-tests"
+                touch "$bootstrap_out/stage2-compiler-tests/.restored-fallback-marker"
+                ;;
+            esac
+          fi
           echo "Stage 2 compiler-test cache restore moved $restored_stage2_count platform cache(s)"
           cd "$pinned"
           # Initialize .spipe/spipe with core.symlinks=false before bootstrap-windows.sh
@@ -641,6 +651,7 @@ jobs:
       - name: Stage Stage 2 compiler-test cache for save
         id: stage2_tests_cache_stage
         if: always() && steps.strict_full_bootstrap.outcome != 'skipped' && !(github.event_name == 'workflow_dispatch' && inputs.producer_only)
+        continue-on-error: true
         shell: bash
         run: |
           set -u
@@ -650,16 +661,26 @@ jobs:
           if [ -d build/bootstrap/pinned-src ]; then
             for cache_dir in build/bootstrap/pinned-src/pinned-*/.simple/storage/build/bootstrap/stage2-compiler-tests/*/cache; do
               [ -d "$cache_dir" ] && [ ! -L "$cache_dir" ] || continue
-              plat="$(basename "$(dirname "$cache_dir")")"
+              plat_root="$(dirname "$cache_dir")"
+              tests_root="$(dirname "$plat_root")"
+              fallback_marker="$tests_root/.restored-fallback-marker"
+              if [ -f "$fallback_marker" ] && ! find "$cache_dir" -newer "$fallback_marker" -print -quit 2>/dev/null | grep -q .; then
+                echo "Skipping untouched fallback-restored Stage 2 cache for $(basename "$plat_root")"
+                continue
+              fi
+              plat="$(basename "$plat_root")"
               dest_parent="$stage_root/$plat"
               if [ -e "$dest_parent/cache" ]; then
                 continue
               fi
               mkdir -p "$dest_parent"
               mv "$cache_dir" "$dest_parent/cache"
-              # Ephemeral per-pid queue-* ledgers are never reused across jobs;
-              # unit-resume-v1/*.done completion records live beside them.
-              find "$dest_parent/cache" -type d -name 'queue-*' -exec rm -rf {} + 2>/dev/null || :
+              # Ephemeral per-pid ledgers, temp files, locks, and peak-RSS stamps are
+              # never reused across jobs; unit-resume-v1/*.done, .obj, and hir/ caches remain.
+              find "$dest_parent/cache" \( \
+                -type d \( -name 'queue-*' -o -name 'mir-queue-*' -o -name 'closure-request-*' -o -name 'owner_picks' -o -name '.native-build-leases' \) -o \
+                -type f \( -name '*.tmp' -o -name '*.tmp.*' -o -name '*.peak_kib' -o -name 'candidate-*.receipt' -o -name 'build_cache.sdn.merge.lock' \) \
+              \) -prune -exec rm -rf {} + 2>/dev/null || :
               staged_count=$((staged_count + 1))
               echo "Staged Stage 2 compiler-test cache for $plat from $cache_dir"
             done

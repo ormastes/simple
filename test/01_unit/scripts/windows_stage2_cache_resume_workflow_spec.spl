@@ -39,34 +39,99 @@ describe "Windows Stage 2 compiler-test cache resume workflow":
         val restore_if = shell("awk '/name: Restore Stage 2 compiler-test cache/\{s=1;next\} s&&/^        if:/\{sub(/^        if: /,\"\"); print; exit\} s&&/^      - name:/\{exit\}' .github/workflows/windows-build.yml")
         expect(restore_if).to_contain("inputs.producer_only")
 
+        val restore_keys = shell("awk '/name: Restore Stage 2 compiler-test cache/\{s=1;next\} s&&/^          restore-keys:/\{r=1;next\} r&&/^      - name:/\{exit\} r\{print\}' .github/workflows/windows-build.yml")
+        val rk_lines = restore_keys.split("\n")
+        expect(rk_lines.len()).to_be_greater_than(1)
+        expect(rk_lines[0]).to_contain("windows-stage2-tests-")
+        expect(rk_lines[0]).to_contain("matrix.toolchain")
+        expect(rk_lines[0]).to_contain("github.sha")
+        expect(rk_lines[1]).to_contain("windows-stage2-tests-")
+        expect(rk_lines[1]).to_contain("matrix.toolchain")
+        expect(rk_lines[1].contains("github.sha")).to_equal(false)
+
     it "guards stage-for-save on non-skipped strict_full_bootstrap and non-producer runs":
         val stage_cond = shell("awk '/name: Stage Stage 2 compiler-test cache for save/\{s=1;next\} s&&/^        if:/\{sub(/^        if: /,\"\"); print; exit\} s&&/^      - name:/\{exit\}' .github/workflows/windows-build.yml")
         expect(stage_cond).to_contain("always()")
         expect(stage_cond).to_contain("steps.strict_full_bootstrap.outcome != 'skipped'")
         expect(stage_cond).to_contain("inputs.producer_only")
 
+        val stage_continue = shell("awk '/name: Stage Stage 2 compiler-test cache for save/\{s=1;next\} s&&/^        continue-on-error:/\{sub(/^        continue-on-error: /,\"\"); print; exit\} s&&/^      - name:/\{exit\}' .github/workflows/windows-build.yml")
+        expect(stage_continue).to_equal("true")
+
         val save_continue = shell("awk '/name: Save Stage 2 compiler-test cache/\{s=1;next\} s&&/^        continue-on-error:/\{sub(/^        continue-on-error: /,\"\"); print; exit\} s&&/^      - name:/\{exit\}' .github/workflows/windows-build.yml")
         expect(save_continue).to_equal("true")
 
-    it "stages unit-resume-v1 completion records and drops ephemeral queue-* directories":
+    it "stages unit-resume-v1 completion records and drops ephemeral cache artifacts":
         val stage_script =
             "set -eu; " +
             "work=$(mktemp -d); trap 'rm -rf \"$work\"' EXIT; " +
             "cache=\"$work/build/bootstrap/pinned-src/pinned-abc123456789/.simple/storage/build/bootstrap/stage2-compiler-tests/x86_64-pc-windows-msvc/cache\"; " +
-            "mkdir -p \"$cache/compiler-tools/stage2/sha1/id1/full-cli/hir/unit-resume-v1/prod1\" \"$cache/compiler-tools/stage2/sha1/id1/full-cli/hir/queue-999\"; " +
-            "echo done > \"$cache/compiler-tools/stage2/sha1/id1/full-cli/hir/unit-resume-v1/prod1/mod.done\"; " +
-            "echo tmp > \"$cache/compiler-tools/stage2/sha1/id1/full-cli/hir/queue-999/claim\"; " +
+            "hir=\"$cache/compiler-tools/stage2/sha1/id1/full-cli/hir\"; " +
+            "mkdir -p \"$hir/unit-resume-v1/prod1\" \"$hir/queue-999\" \"$hir/mir-queue-12\" \"$hir/closure-request-7\" \"$hir/owner_picks\" \"$hir/.native-build-leases\"; " +
+            "echo done > \"$hir/unit-resume-v1/prod1/mod.done\"; " +
+            "echo obj > \"$hir/mod.obj\"; " +
+            "echo tmp > \"$hir/queue-999/claim\"; " +
+            "echo tmp > \"$hir/mir-queue-12/claim\"; " +
+            "echo tmp > \"$hir/closure-request-7/req\"; " +
+            "echo tmp > \"$hir/owner_picks/p\"; " +
+            "echo tmp > \"$hir/.native-build-leases/gate.lock\"; " +
+            "echo tmp > \"$hir/a.tmp\"; " +
+            "echo tmp > \"$hir/b.tmp.123\"; " +
+            "echo tmp > \"$hir/c.peak_kib\"; " +
+            "echo tmp > \"$hir/candidate-1.receipt\"; " +
+            "echo tmp > \"$hir/build_cache.sdn.merge.lock\"; " +
             "out=\"$work/github_output\"; : > \"$out\"; " +
             "block=$(awk '/name: Stage Stage 2 compiler-test cache for save/\{s=1;next\} s&&/^        run: \\|/\{r=1;next\} r&&/^      - name:/\{exit\} r\{sub(/^          /,\"\"); print\}' .github/workflows/windows-build.yml); " +
             "(cd \"$work\" && GITHUB_OUTPUT=\"$out\" bash -c \"$block\") >/dev/null; " +
             "cat \"$out\"; " +
             "staged=\"$work/build/bootstrap/stage2-compiler-tests-cache/x86_64-pc-windows-msvc/cache/compiler-tools/stage2/sha1/id1/full-cli/hir\"; " +
             "test -f \"$staged/unit-resume-v1/prod1/mod.done\"; " +
+            "test -f \"$staged/mod.obj\"; " +
             "test ! -e \"$staged/queue-999\"; " +
+            "test ! -e \"$staged/mir-queue-12\"; " +
+            "test ! -e \"$staged/closure-request-7\"; " +
+            "test ! -e \"$staged/owner_picks\"; " +
+            "test ! -e \"$staged/.native-build-leases\"; " +
+            "test ! -e \"$staged/a.tmp\"; " +
+            "test ! -e \"$staged/b.tmp.123\"; " +
+            "test ! -e \"$staged/c.peak_kib\"; " +
+            "test ! -e \"$staged/candidate-1.receipt\"; " +
+            "test ! -e \"$staged/build_cache.sdn.merge.lock\"; " +
             "echo PRESERVED"
         val res = shell(stage_script)
         expect(res).to_contain("has_cache=true")
         expect(res).to_contain("PRESERVED")
+
+    it "skips re-saving an untouched fallback-restored cache and saves once modified":
+        val skip_script =
+            "set -eu; " +
+            "work=$(mktemp -d); trap 'rm -rf \"$work\"' EXIT; " +
+            "root=\"$work/build/bootstrap/pinned-src/pinned-abc123456789/.simple/storage/build/bootstrap/stage2-compiler-tests\"; " +
+            "cache=\"$root/x86_64-pc-windows-msvc/cache\"; " +
+            "mkdir -p \"$cache/hir\"; " +
+            "echo old > \"$cache/hir/old.obj\"; " +
+            "touch -d '2020-01-01 00:00:00 UTC' \"$cache/hir/old.obj\" \"$cache/hir\" \"$cache\"; " +
+            "touch \"$root/.restored-fallback-marker\"; " +
+            "out=\"$work/github_output\"; : > \"$out\"; " +
+            "block=$(awk '/name: Stage Stage 2 compiler-test cache for save/\{s=1;next\} s&&/^        run: \\|/\{r=1;next\} r&&/^      - name:/\{exit\} r\{sub(/^          /,\"\"); print\}' .github/workflows/windows-build.yml); " +
+            "(cd \"$work\" && GITHUB_OUTPUT=\"$out\" bash -c \"$block\") >/dev/null; " +
+            "cat \"$out\""
+        expect(shell(skip_script)).to_equal("has_cache=false")
+
+        val save_script =
+            "set -eu; " +
+            "work=$(mktemp -d); trap 'rm -rf \"$work\"' EXIT; " +
+            "root=\"$work/build/bootstrap/pinned-src/pinned-abc123456789/.simple/storage/build/bootstrap/stage2-compiler-tests\"; " +
+            "cache=\"$root/x86_64-pc-windows-msvc/cache\"; " +
+            "mkdir -p \"$cache/hir\"; " +
+            "echo old > \"$cache/hir/old.obj\"; " +
+            "touch -d '2020-01-01 00:00:00 UTC' \"$root/.restored-fallback-marker\"; " +
+            "touch \"$cache/hir/old.obj\"; " +
+            "out=\"$work/github_output\"; : > \"$out\"; " +
+            "block=$(awk '/name: Stage Stage 2 compiler-test cache for save/\{s=1;next\} s&&/^        run: \\|/\{r=1;next\} r&&/^      - name:/\{exit\} r\{sub(/^          /,\"\"); print\}' .github/workflows/windows-build.yml); " +
+            "(cd \"$work\" && GITHUB_OUTPUT=\"$out\" bash -c \"$block\") >/dev/null; " +
+            "cat \"$out\""
+        expect(shell(save_script)).to_equal("has_cache=true")
 
     it "restores a staged platform cache into the pinned bootstrap_out root":
         val restore_script =
