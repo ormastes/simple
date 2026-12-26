@@ -1196,8 +1196,118 @@ impl NativeProjectBuilder {
         sym.starts_with("rt_sqlite_") || sym.starts_with("sqlite3_")
     }
 
-    fn should_omit_platform_library(lib: &str, omit_unwind: bool, omit_sqlite: bool) -> bool {
-        (omit_unwind && lib == "unwind") || (omit_sqlite && lib == "sqlite3")
+    fn is_zstd_runtime_symbol(sym: &str) -> bool {
+        sym.starts_with("ZSTD_") || sym.starts_with("_ZSTD_")
+    }
+
+    fn should_omit_platform_library(lib: &str, omit_unwind: bool, omit_sqlite: bool, omit_zstd: bool) -> bool {
+        (omit_unwind && lib == "unwind") || (omit_sqlite && lib == "sqlite3") || (omit_zstd && lib == "zstd")
+    }
+
+    fn macos_homebrew_prefix_from_llvm_path(raw: &str) -> Option<PathBuf> {
+        if raw.is_empty() || !raw.starts_with('/') {
+            return None;
+        }
+        let segments: Vec<&str> = raw.split('/').collect();
+        for idx in 1..segments.len().saturating_sub(1) {
+            let seg = segments[idx];
+            let next = segments[idx + 1];
+            let is_llvm_opt = seg == "opt" && (next == "llvm" || next.starts_with("llvm@"));
+            let is_llvm_cellar = seg == "Cellar" && (next == "llvm" || next.starts_with("llvm@"));
+            if is_llvm_opt || is_llvm_cellar {
+                if idx <= 1 {
+                    return None;
+                }
+                let mut prefix = String::new();
+                for part in &segments[1..idx] {
+                    if !part.is_empty() {
+                        prefix.push('/');
+                        prefix.push_str(part);
+                    }
+                }
+                if !prefix.is_empty() {
+                    return Some(PathBuf::from(prefix));
+                }
+                return None;
+            }
+        }
+        None
+    }
+
+    fn macos_homebrew_library_search_paths(
+        homebrew_prefix: Option<&OsStr>,
+        llvm_sys_prefix: Option<&OsStr>,
+        simple_llvm_root: Option<&OsStr>,
+        simple_llvm_path: Option<&OsStr>,
+        path_env: Option<&OsStr>,
+    ) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let mut push_unique_dir = |dir: PathBuf| {
+            if dir.is_dir() && !out.contains(&dir) {
+                out.push(dir);
+            }
+        };
+        if let Some(prefix) = homebrew_prefix.filter(|p| !p.is_empty()) {
+            push_unique_dir(PathBuf::from(prefix).join("lib"));
+        }
+        for raw in [llvm_sys_prefix, simple_llvm_root, simple_llvm_path].into_iter().flatten() {
+            if let Some(raw_str) = raw.to_str() {
+                if let Some(prefix) = Self::macos_homebrew_prefix_from_llvm_path(raw_str) {
+                    push_unique_dir(prefix.join("lib"));
+                }
+            }
+        }
+        if let Some(paths) = path_env {
+            let entries: Vec<PathBuf> = std::env::split_paths(paths).collect();
+            // Pass 1: prefer Homebrew prefixes derived from LLVM PATH entries
+            // (e.g. `<brew>/Cellar/llvm/<ver>/bin` or `<brew>/opt/llvm/bin`)
+            // ahead of generic `/bin` scans so Stage 3 `env -i` finds the
+            // active Homebrew prefix even without `<brew>/bin` in `PATH` and
+            // does not pick up a stale x86_64 `/usr/local` on arm64.
+            for entry in &entries {
+                if let Some(entry_str) = entry.to_str() {
+                    if let Some(prefix) = Self::macos_homebrew_prefix_from_llvm_path(entry_str) {
+                        let lib_dir = prefix.join("lib");
+                        if lib_dir.join("libzstd.dylib").exists() || lib_dir.join("libzstd.a").exists() {
+                            push_unique_dir(lib_dir);
+                        }
+                    }
+                }
+            }
+            // Pass 2: generic `<prefix>/{bin,sbin}` -> `<prefix>/lib` probe,
+            // explicitly rejecting system roots `/` and `/usr`.
+            for entry in &entries {
+                let is_bin = entry
+                    .file_name()
+                    .and_then(OsStr::to_str)
+                    .is_some_and(|name| name == "bin" || name == "sbin");
+                if !is_bin {
+                    continue;
+                }
+                if let Some(parent) = entry.parent() {
+                    if parent == Path::new("/") || parent == Path::new("/usr") {
+                        continue;
+                    }
+                    let lib_dir = parent.join("lib");
+                    if lib_dir.join("libzstd.dylib").exists() || lib_dir.join("libzstd.a").exists() {
+                        push_unique_dir(lib_dir);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn entry_objects_require_zstd(object_paths: &[PathBuf]) -> Result<bool, String> {
+        for input in object_paths {
+            if Self::read_undefined_symbol_set(input)?
+                .iter()
+                .any(|sym| Self::is_zstd_runtime_symbol(sym))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn entry_objects_require_openssl(object_paths: &[PathBuf]) -> Result<bool, String> {
@@ -3097,8 +3207,31 @@ int main(int argc, char** argv) {
                 cmd.arg(if is_msvc { "sqlite3.lib" } else { "-lsqlite3" });
             }
         }
+        let mut added_search_paths: Vec<PathBuf> = Vec::new();
+        if cross_target.os == TargetOS::MacOS && cfg!(target_os = "macos") {
+            let macos_homebrew_libs = Self::macos_homebrew_library_search_paths(
+                std::env::var_os("HOMEBREW_PREFIX").as_deref(),
+                std::env::var_os("LLVM_SYS_231_PREFIX").as_deref(),
+                std::env::var_os("SIMPLE_LLVM_ROOT").as_deref(),
+                std::env::var_os("SIMPLE_LLVM_PATH").as_deref(),
+                std::env::var_os("PATH").as_deref(),
+            );
+            for path in macos_homebrew_libs {
+                if !added_search_paths.contains(&path) {
+                    cmd.arg(format!("-L{}", path.display()));
+                    added_search_paths.push(path);
+                }
+            }
+        }
         for path in &link_config.library_search_paths {
-            cmd.arg(format!("-L{}", path));
+            let path_buf = PathBuf::from(path);
+            if cross_target.os == TargetOS::MacOS && (!cfg!(target_os = "macos") || !path_buf.is_dir()) {
+                continue;
+            }
+            if !added_search_paths.contains(&path_buf) {
+                cmd.arg(format!("-L{}", path));
+                added_search_paths.push(path_buf);
+            }
         }
         // Extra search paths for cross links whose target sysroot lacks the
         // platform libraries (e.g. riscv64 sqlite3/z/zstd/tinfo fetched
@@ -3116,6 +3249,16 @@ int main(int argc, char** argv) {
                 .is_some_and(|(_, is_native_all)| !is_native_all)
             && self.runtime_bundle_prefers_core_lane();
         let require_openssl = is_linux_target && Self::entry_objects_require_openssl(object_paths)?;
+        // On macOS, libzstd is only referenced by `libsimple_native_all.a`
+        // (LLVM compression) and does not ship in the Apple SDK. Core-C
+        // bootstrap links (`!has_native_all`) never reference ZSTD_* unless an
+        // entry object or extra link object explicitly calls it, so omitting
+        // `-lzstd` keeps Stage 2 independent of Homebrew zstd and avoids
+        // unused Homebrew dylib loads.
+        let omit_zstd = cross_target.os == TargetOS::MacOS
+            && !has_native_all
+            && !Self::entry_objects_require_zstd(object_paths)?
+            && !Self::entry_objects_require_zstd(&extra_link_objects)?;
         // host-gpu-native-all never puts the external libsqlite3 on the line
         // (CLAUDE.md "No external SQLite") unless the entry itself asks for it.
         // A plain native-all link drops it too when no object or archive on
@@ -3141,7 +3284,7 @@ int main(int argc, char** argv) {
                 }));
         if is_msvc {
             for lib in &link_config.libraries {
-                if Self::should_omit_platform_library(lib, omit_unwind, omit_sqlite) {
+                if Self::should_omit_platform_library(lib, omit_unwind, omit_sqlite, omit_zstd) {
                     continue;
                 }
                 cmd.arg(format!("{}.lib", lib));
@@ -3151,7 +3294,7 @@ int main(int argc, char** argv) {
                 cmd.arg("-Wl,--as-needed");
             }
             for lib in &link_config.libraries {
-                if Self::should_omit_platform_library(lib, omit_unwind, omit_sqlite) {
+                if Self::should_omit_platform_library(lib, omit_unwind, omit_sqlite, omit_zstd) {
                     continue;
                 }
                 cmd.arg(format!("-l{}", lib));
@@ -4957,13 +5100,135 @@ mod linker_tests {
         assert!(simple_common::platform::link_config::PlatformLinkConfig::for_host()
             .libraries
             .contains(&"m"));
-        assert!(!NativeProjectBuilder::should_omit_platform_library("m", true, true));
-        assert!(NativeProjectBuilder::should_omit_platform_library(
-            "unwind", true, false
+        assert!(!NativeProjectBuilder::should_omit_platform_library(
+            "m", true, true, true
         ));
         assert!(NativeProjectBuilder::should_omit_platform_library(
-            "sqlite3", false, true
+            "unwind", true, false, false
         ));
+        assert!(NativeProjectBuilder::should_omit_platform_library(
+            "sqlite3", false, true, false
+        ));
+    }
+
+    #[test]
+    fn macos_core_lane_omits_zstd_when_not_required() {
+        assert!(NativeProjectBuilder::should_omit_platform_library(
+            "zstd", false, false, true
+        ));
+        assert!(!NativeProjectBuilder::should_omit_platform_library(
+            "zstd", false, false, false
+        ));
+        assert!(!NativeProjectBuilder::should_omit_platform_library(
+            "z", false, false, true
+        ));
+        assert!(NativeProjectBuilder::is_zstd_runtime_symbol("ZSTD_compress2"));
+        assert!(NativeProjectBuilder::is_zstd_runtime_symbol("_ZSTD_decompress"));
+        assert!(!NativeProjectBuilder::is_zstd_runtime_symbol("deflateInit_"));
+    }
+
+    #[test]
+    fn macos_homebrew_prefix_resolves_from_llvm_and_env() {
+        assert_eq!(
+            NativeProjectBuilder::macos_homebrew_prefix_from_llvm_path("/Users/yoon/h/opt/llvm"),
+            Some(PathBuf::from("/Users/yoon/h"))
+        );
+        assert_eq!(
+            NativeProjectBuilder::macos_homebrew_prefix_from_llvm_path("/Users/yoon/h/opt/llvm@23/bin"),
+            Some(PathBuf::from("/Users/yoon/h"))
+        );
+        assert_eq!(
+            NativeProjectBuilder::macos_homebrew_prefix_from_llvm_path(
+                "/Users/yoon/h/Cellar/llvm/23.1.8/lib/libLLVM.dylib"
+            ),
+            Some(PathBuf::from("/Users/yoon/h"))
+        );
+        assert_eq!(
+            NativeProjectBuilder::macos_homebrew_prefix_from_llvm_path("/opt/llvm"),
+            None
+        );
+        assert_eq!(
+            NativeProjectBuilder::macos_homebrew_prefix_from_llvm_path("/Users/yoon/h/opt/llvm_custom"),
+            None
+        );
+        assert_eq!(
+            NativeProjectBuilder::macos_homebrew_prefix_from_llvm_path("relative/opt/llvm"),
+            None
+        );
+
+        #[cfg(unix)]
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let brew = temp.path().join("h");
+            let brew_lib = brew.join("lib");
+            let brew_bin = brew.join("bin");
+            let brew_llvm = brew.join("opt").join("llvm");
+            let brew_cellar_bin = brew.join("Cellar").join("llvm").join("23.1.8").join("bin");
+            std::fs::create_dir_all(&brew_lib).unwrap();
+            std::fs::create_dir_all(&brew_bin).unwrap();
+            std::fs::create_dir_all(&brew_llvm).unwrap();
+            std::fs::create_dir_all(&brew_cellar_bin).unwrap();
+            std::fs::write(brew_lib.join("libzstd.dylib"), b"").unwrap();
+
+            let other = temp.path().join("other_prefix");
+            let other_lib = other.join("lib");
+            let other_bin = other.join("bin");
+            std::fs::create_dir_all(&other_lib).unwrap();
+            std::fs::create_dir_all(&other_bin).unwrap();
+            std::fs::write(other_lib.join("libzstd.dylib"), b"").unwrap();
+
+            let from_llvm = NativeProjectBuilder::macos_homebrew_library_search_paths(
+                None,
+                Some(brew_llvm.as_os_str()),
+                None,
+                None,
+                None,
+            );
+            assert_eq!(from_llvm, vec![brew_lib.clone()]);
+
+            let from_path = NativeProjectBuilder::macos_homebrew_library_search_paths(
+                None,
+                None,
+                None,
+                None,
+                Some(brew_bin.as_os_str()),
+            );
+            assert_eq!(from_path, vec![brew_lib.clone()]);
+
+            // Stage 3 `env -i` may pass only `<brew>/Cellar/llvm/<ver>/bin` in PATH
+            // without `<brew>/bin`; Pass 1 must find `<brew>/lib` ahead of any
+            // generic `<other>/bin` entry.
+            let cellar_and_other = std::env::join_paths([&other_bin, &brew_cellar_bin]).unwrap();
+            let from_cellar_path = NativeProjectBuilder::macos_homebrew_library_search_paths(
+                None,
+                None,
+                None,
+                None,
+                Some(cellar_and_other.as_os_str()),
+            );
+            assert_eq!(from_cellar_path, vec![brew_lib.clone(), other_lib]);
+
+            // Reject `/` and `/usr` parents even when `/bin` or `/usr/bin` is in PATH.
+            let sys_paths = std::env::join_paths([Path::new("/bin"), Path::new("/usr/bin")]).unwrap();
+            let from_sys_path = NativeProjectBuilder::macos_homebrew_library_search_paths(
+                None,
+                None,
+                None,
+                None,
+                Some(sys_paths.as_os_str()),
+            );
+            assert!(!from_sys_path.contains(&PathBuf::from("/lib")));
+            assert!(!from_sys_path.contains(&PathBuf::from("/usr/lib")));
+
+            let deduped = NativeProjectBuilder::macos_homebrew_library_search_paths(
+                Some(brew.as_os_str()),
+                Some(brew_llvm.as_os_str()),
+                None,
+                None,
+                Some(brew_bin.as_os_str()),
+            );
+            assert_eq!(deduped, vec![brew_lib]);
+        }
     }
 
     #[cfg(target_os = "linux")]
