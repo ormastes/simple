@@ -15,6 +15,8 @@
 # readback: `overwritten_slots` is the count the fill reported and
 # `residual_nonzero_slots` is an independent read-back through the same place.
 
+use std.common.string_core.{char_from_code}
+
 @unsafe(reason: "raw array length mutation; wrapper validates length and exact success status", capabilities: [ffi])
 extern fn rt_array_set_len_known(collection: [u8], len: i64) -> i8
 
@@ -118,6 +120,98 @@ fn secure_set_u8_length(bytes: [u8], length: i64) -> bool:
         rt_array_set_len_known(bytes, length)
     status == 1i8
 
-export SecureZeroReport, secure_zero_u8_slots, secure_zero_u8_range
+class SecretBytes:
+    """Reference-owned mutable byte buffer for secret material.
+
+    Because a class is a reference value, passing or returning `SecretBytes`
+    never silently copies its backing `[u8]` buffer. Callers inspect bytes by
+    lending them to a closure via `expose_with`, comparing in constant time via
+    `ct_eq` / `ct_eq_bytes`, or reading an indexed byte via `byte_at`, and
+    zeroize the owned buffer in place via `me wipe()`.
+    """
+    buf: [u8]
+    wiped: bool
+
+    static fn empty() -> SecretBytes:
+        SecretBytes(buf: [], wiped: false)
+
+    static fn from_bytes(bytes: [u8]) -> SecretBytes:
+        SecretBytes(buf: bytes, wiped: false)
+
+    static fn from_i64_bytes(bytes: [i64]) -> SecretBytes:
+        # Sized at once so no grown intermediate allocations hold partial secret bytes.
+        var out: [u8] = [0u8; bytes.len()]
+        var i = 0
+        while i < bytes.len():
+            out[i] = (bytes[i] & 0xFF).to_u8()
+            i = i + 1
+        SecretBytes(buf: out, wiped: false)
+
+    fn len() -> i64:
+        if self.wiped:
+            return 0
+        self.buf.len() as i64
+
+    fn byte_len() -> i64:
+        self.len()
+
+    fn is_empty() -> bool:
+        self.len() == 0
+
+    fn is_wiped() -> bool:
+        self.wiped
+
+    fn byte_at(index: i64) -> u8:
+        if self.wiped or index < 0 or index >= (self.buf.len() as i64):
+            return 0u8
+        self.buf[index]
+
+    fn expose_with<R>(f: fn([u8]) -> R) -> R:
+        if self.wiped:
+            return f([])
+        f(self.buf)
+
+    fn ct_eq_bytes(other: [u8]) -> bool:
+        if self.wiped or self.buf.len() != other.len():
+            return false
+        var diff: i64 = 0
+        var i = 0
+        while i < (self.buf.len() as i64):
+            diff = diff | ((self.buf[i] as i64) ^ (other[i] as i64))
+            i = i + 1
+        diff == 0
+
+    fn ct_eq(other: SecretBytes) -> bool:
+        if self.wiped or other.wiped:
+            return false
+        self.ct_eq_bytes(other.buf)
+
+    fn to_text_unsafe() -> text:
+        """Explicit escape hatch for 1.x text-returning compatibility APIs.
+
+        The returned `text` cannot be wiped; prefer `expose_with`, `byte_at`,
+        or `ct_eq` and call `wipe()` when finished.
+        """
+        if self.wiped:
+            return ""
+        val n = self.buf.len() as i64
+        if n == 0:
+            return ""
+        var parts: [text] = []
+        var i = 0
+        while i < n:
+            parts.push(char_from_code(self.buf[i] as i64))
+            i = i + 1
+        parts.join("")
+
+    me wipe() -> SecureZeroReport:
+        self.wiped = true
+        if self.buf.len() == 0u64:
+            return SecureZeroReport(slot_count: 0u64, overwritten_slots: 0u64, residual_nonzero_slots: 0u64)
+        val report = secure_zero_u8_slots(self.buf)
+        self.buf = []
+        report
+
+export SecureZeroReport, SecretBytes, secure_zero_u8_slots, secure_zero_u8_range
 export secure_zero_i64_slots, secure_zero_u32_slots, secure_zero_u64_slots
 export secure_set_u8_length

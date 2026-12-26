@@ -12,6 +12,7 @@ use compiler.frontend.core._ParserPrimary.asm_match_suffix.{parser_validate_unit
 # - ASM parsing: asm match, asm assert, target spec parsing
 
 use compiler.core.tokens.{tok_kind_name, keyword_lookup}
+use compiler.frontend.core.parser_identifiers.{declaration_identifier_text}
 use compiler.frontend.trace_policy.{frontend_compiler_trace_enabled}
 use compiler.core.tokens.{TOK_INT_LIT, TOK_FLOAT_LIT, TOK_STRING_LIT}
 use compiler.core.tokens.{TOK_BOOL_LIT, TOK_NIL_LIT, TOK_IDENT}
@@ -873,6 +874,35 @@ pub fn parse_primary_expr() -> i64:
         val atom_name = par_text_get()
         parser_advance()
         return expr_atom(atom_name, 0)
+
+    # Symbol literal: `:name` (e.g. `:ok`, `:not_found`) in primary expression
+    # position. Requires immediate adjacency (same line, no whitespace after `:`)
+    # so type annotations, slice colons, dict colons, and block colons stay with
+    # their enclosing constructs.
+    if par_kind_get() == TOK_COLON:
+        val sym_colon_start = lex_token_start_get()
+        val sym_colon_end = lex_token_end_get()
+        val sym_colon_line = par_line_get()
+        val sym_colon_col = par_col_get()
+        val sym_snap = lex_snapshot_save()
+        val (sym_tok_nums, sym_tok_text) = parser_tok_save()
+        parser_advance()
+        val sym_next_kind = par_kind_get()
+        val sym_next_text = par_text_get()
+        val sym_adjacent = par_line_get() == sym_colon_line and lex_token_start_get() == sym_colon_end
+        var sym_name = ""
+        if sym_adjacent:
+            if sym_next_kind == TOK_IDENT or sym_next_kind == TOK_BOOL_LIT or sym_next_kind == TOK_UNDERSCORE:
+                sym_name = sym_next_text
+            else:
+                sym_name = declaration_identifier_text(sym_next_kind, sym_next_text)
+        if sym_name != "":
+            val sym_end = lex_token_end_get()
+            lex_snapshot_commit(sym_snap)
+            parser_advance()
+            return expr_atom(sym_name, flat_span_new(sym_colon_start, sym_end, sym_colon_line, sym_colon_col))
+        lex_snapshot_rollback(sym_snap)
+        parser_tok_restore(sym_tok_nums, sym_tok_text)
 
     if par_kind_get() == 140:
         parser_advance()
