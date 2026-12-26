@@ -1,0 +1,259 @@
+# @cover src/lib/nogc_sync_mut/database/pure_sql/_PureDatabase/log_writer.spl
+# @cover src/lib/nogc_sync_mut/database/pure_sql/_PureDatabase/pure_database.spl
+# @req REQ-SSPEC-UNIT
+# Tracks: pure_database_image_written_in_one_event_2026-12-25
+"""
+# PureDatabase piecewise fold crash states and invariants (prevention)
+
+Verifies every on-disk crash and refusal state specified in
+doc/05_design/lib/database/pure_database_piecewise_fold_design.md:
+- S1/S2 crash mid-staging (partial/complete `.fold-stage` ignored on open);
+- S3b crash after staging `.wal.next` before image rename (old image + old WAL win);
+- S4b half-done switch (new image in place, stale old `.wal` still present,
+  `.wal.next` matches new image -> PureDatabase recovers all delta commits,
+  PureLogWriterV1 refuses until checkpoint cleans up);
+- S4b with absent `.wal` and matching `.wal.next`;
+- Zero-delta piecewise fold cleans up `.wal`;
+- External writer staleness detection aborts switch without clobbering;
+- Read-only directory refuses staging without in-place fallback;
+- Abort and argument validation.
+"""
+
+use std.spec.{describe, it, expect}
+use std.database.pure_sql.{PureDatabase, PureImageLinesV1, PureLogWriterV1, PureFoldStepV1}
+use std.database.sql.types.{DbValue}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_atomic_write_last_non_atomic}
+use std.io_runtime.{
+    file_read, file_write, file_delete, file_exists, dir_create_all, dir_remove_all,
+    getpid, time_now_unix_micros, process_run, env_get_or
+}
+
+fn _fresh_dir(tag: text) -> text:
+    val base = env_get_or("TMPDIR", "/tmp")
+    val dir = "{base}/puredb_piecewise_prev_{tag}_{getpid()}_{time_now_unix_micros()}"
+    dir_create_all(dir)
+    dir
+
+fn _chmod(path: text, mode: text):
+    process_run("chmod", [mode, path])
+
+fn _row(k: text, v: text) -> [DbValue]:
+    [DbValue.Text(value: k), DbValue.Text(value: v)]
+
+class _MemLines:
+    store: Dict<text, text>
+
+    me put(k: text, line: text) -> bool:
+        self.store[k] = line
+        true
+
+    me remove(k: text):
+        if self.store.has(k):
+            self.store.remove(k)
+
+    fn all() -> [text]:
+        var out: [text] = []
+        for key in self.store.keys():
+            out.push(self.store[key])
+        out
+
+    me clear():
+        self.store = {}
+
+fn _make_lines() -> PureImageLinesV1:
+    var mem = _MemLines(store: {})
+    PureImageLinesV1(put: \k, line: mem.put(k, line), remove: \k: mem.remove(k), all: \: mem.all(), clear: \: mem.clear())
+
+fn _all_rows(path: text) -> Dict<text, text>:
+    var db = PureDatabase.open_deferred(path).unwrap()
+    var out: Dict<text, text> = {}
+    for row in db.query("SELECT k, v FROM t ORDER BY k", []).unwrap():
+        out[row.values[0].to_text()] = row.values[1].to_text()
+    out
+
+fn _seed_two_rows(path: text):
+    var db = PureDatabase.open_deferred(path).unwrap()
+    db.exec("CREATE TABLE t (k TEXT PRIMARY KEY, v TEXT)", []).unwrap()
+    db.put("t", _row("a", "1")).unwrap()
+    db.put("t", _row("b", "2")).unwrap()
+    db.checkpoint().unwrap()
+
+describe "pure_database_image_written_in_one_event_2026-12-25 prevention":
+    it "recovers cleanly from a half-done switch (S4b) with stale .wal and current .wal.next":
+        val dir = _fresh_dir("half_switch")
+        val path = dir + "/state.sdb"
+        val wal_path = path + ".wal"
+        val next_wal_path = path + ".wal.next"
+        _seed_two_rows(path)
+
+        var log = PureLogWriterV1.open(path, "t", 0).unwrap()
+        log.hold_lines(_make_lines()).unwrap()
+        log.commit([_row("a", "10")], []).unwrap()
+        val old_wal_snapshot = file_read(wal_path)
+
+        # Run a piecewise fold with a mid-fold commit so a valid carry-over WAL is produced.
+        log.fold_held_begin(2).unwrap()
+        val _ = log.fold_held_step(64).unwrap()
+        log.commit([_row("c", "mid-delta")], [DbValue.Text(value: "b")]).unwrap()
+        var done = false
+        while not done:
+            match log.fold_held_step(64).unwrap():
+                PureFoldStepV1.More: pass
+                PureFoldStepV1.Done: done = true
+
+        # Capture the valid post-switch WAL (matches new image I1), then simulate
+        # crash state S4b: new image I1 at `path`, stale old W0 at `.wal`, and
+        # carry-over W1 still sitting at `.wal.next`.
+        val new_wal_snapshot = file_read(wal_path)
+        file_atomic_write(wal_path, old_wal_snapshot)
+        file_atomic_write(next_wal_path, new_wal_snapshot)
+
+        # PureLogWriterV1 must refuse until PureDatabase recovers and checkpoints.
+        expect(PureLogWriterV1.open(path, "t", 0).is_err()).to_equal(true)
+
+        # PureDatabase.open_deferred must recover ALL rows including mid-fold delta.
+        val rows = _all_rows(path)
+        expect(rows["a"]).to_equal("10")
+        expect(rows.has("b")).to_equal(false)
+        expect(rows["c"]).to_equal("mid-delta")
+
+        # PureDatabase.checkpoint folds I1 + .wal.next into a clean image and cleans up.
+        var recovery_db = PureDatabase.open_deferred(path).unwrap()
+        recovery_db.checkpoint().unwrap()
+        expect(file_exists(wal_path)).to_equal(false)
+        expect(file_exists(next_wal_path)).to_equal(false)
+
+        # Now PureLogWriterV1 opens cleanly and sees the recovered state.
+        var resumed = PureLogWriterV1.open(path, "t", 0).unwrap()
+        resumed.commit([_row("d", "after-recovery")], []).unwrap()
+        val final_rows = _all_rows(path)
+        expect(final_rows["a"]).to_equal("10")
+        expect(final_rows.has("b")).to_equal(false)
+        expect(final_rows["c"]).to_equal("mid-delta")
+        expect(final_rows["d"]).to_equal("after-recovery")
+        dir_remove_all(dir)
+
+    it "recovers from S4b when .wal is absent and only matching .wal.next remains":
+        val dir = _fresh_dir("half_switch_no_wal")
+        val path = dir + "/state.sdb"
+        val wal_path = path + ".wal"
+        val next_wal_path = path + ".wal.next"
+        _seed_two_rows(path)
+
+        var log = PureLogWriterV1.open(path, "t", 0).unwrap()
+        log.hold_lines(_make_lines()).unwrap()
+        log.fold_held_begin(2).unwrap()
+        val _ = log.fold_held_step(64).unwrap()
+        log.commit([_row("z", "from-next-only")], []).unwrap()
+        var done = false
+        while not done:
+            match log.fold_held_step(64).unwrap():
+                PureFoldStepV1.More: pass
+                PureFoldStepV1.Done: done = true
+
+        val carry_wal = file_read(wal_path)
+        file_delete(wal_path)
+        file_atomic_write(next_wal_path, carry_wal)
+
+        val rows = _all_rows(path)
+        expect(rows["a"]).to_equal("1")
+        expect(rows["b"]).to_equal("2")
+        expect(rows["z"]).to_equal("from-next-only")
+        dir_remove_all(dir)
+
+    it "ignores partial .fold-stage and orphaned .wal.next when crash occurs before image rename (S1/S3b)":
+        val dir = _fresh_dir("pre_rename_crash")
+        val path = dir + "/state.sdb"
+        val stage_path = path + ".fold-stage"
+        val next_wal_path = path + ".wal.next"
+        _seed_two_rows(path)
+
+        var log = PureLogWriterV1.open(path, "t", 0).unwrap()
+        log.hold_lines(_make_lines()).unwrap()
+        log.commit([_row("a", "live-in-w0")], []).unwrap()
+        log.fold_held_begin(2).unwrap()
+        val _ = log.fold_held_step(32).unwrap()
+        # Simulate an orphaned `.wal.next` naming some unrelated image hash.
+        file_write(next_wal_path, "#puredb-wal-v2|ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff|0000000000000000000000000000000000000000000000000000000000000000\n")
+
+        # Start sees old image + W0 untouched and ignores both temp files.
+        val rows = _all_rows(path)
+        expect(rows["a"]).to_equal("live-in-w0")
+        expect(rows["b"]).to_equal("2")
+        expect(file_exists(stage_path)).to_equal(true)
+
+        # Aborting cleans up the stage file cleanly.
+        log.fold_held_abort()
+        expect(log.fold_held_active()).to_equal(false)
+        expect(file_exists(stage_path)).to_equal(false)
+        dir_remove_all(dir)
+
+    it "deletes the old WAL on a zero-delta piecewise fold and detects external staleness":
+        val dir = _fresh_dir("zero_delta_and_stale")
+        val path = dir + "/state.sdb"
+        val wal_path = path + ".wal"
+        val stage_path = path + ".fold-stage"
+        _seed_two_rows(path)
+
+        var log = PureLogWriterV1.open(path, "t", 0).unwrap()
+        log.hold_lines(_make_lines()).unwrap()
+        log.commit([_row("a", "folded-clean")], []).unwrap()
+        expect(file_exists(wal_path)).to_equal(true)
+
+        log.fold_held_begin(2).unwrap()
+        var done = false
+        while not done:
+            match log.fold_held_step(64).unwrap():
+                PureFoldStepV1.More: pass
+                PureFoldStepV1.Done: done = true
+        expect(file_exists(wal_path)).to_equal(false)
+        expect(file_exists(stage_path)).to_equal(false)
+        expect(_all_rows(path)["a"]).to_equal("folded-clean")
+
+        # Now start a second piecewise fold, let another writer modify the DB mid-fold,
+        # and verify the switch refuses as stale without clobbering the external change.
+        log.fold_held_begin(2).unwrap()
+        val _ = log.fold_held_step(64).unwrap()
+        var other = PureDatabase.open_deferred(path).unwrap()
+        other.exec("UPDATE t SET v = ? WHERE k = ?", [DbValue.Text(value: "external-winner"), DbValue.Text(value: "a")]).unwrap()
+        other.checkpoint().unwrap()
+
+        var saw_err = false
+        var guard: i64 = 0
+        while not saw_err and guard < 100:
+            guard = guard + 1
+            match log.fold_held_step(64):
+                Ok(PureFoldStepV1.More): pass
+                Ok(PureFoldStepV1.Done): break
+                Err(_): saw_err = true
+        expect(saw_err).to_equal(true)
+        expect(log.fold_held_active()).to_equal(false)
+        expect(file_exists(stage_path)).to_equal(false)
+        expect(_all_rows(path)["a"]).to_equal("external-winner")
+        dir_remove_all(dir)
+
+    it "refuses read-only directory without in-place fallback and validates arguments":
+        val dir = _fresh_dir("ro_and_args")
+        val path = dir + "/state.sdb"
+        _seed_two_rows(path)
+
+        var log = PureLogWriterV1.open(path, "t", 0).unwrap()
+        log.hold_lines(_make_lines()).unwrap()
+        log.commit([_row("a", "keep")], []).unwrap()
+        val before_image = file_read(path)
+
+        # Non-positive step budget and calling step before begin must fail cleanly.
+        expect(log.fold_held_step(64).is_err()).to_equal(true)
+        expect(log.fold_held_step(0).is_err()).to_equal(true)
+
+        # Read-only directory must refuse fold_held_begin without altering the image.
+        _chmod(dir, "0555")
+        val begin_res = log.fold_held_begin(2)
+        val non_atomic = file_atomic_write_last_non_atomic()
+        _chmod(dir, "0755")
+        expect(begin_res.is_err()).to_equal(true)
+        expect(non_atomic).to_equal(false)
+        expect(log.fold_held_active()).to_equal(false)
+        expect(file_read(path)).to_equal(before_image)
+        expect(_all_rows(path)["a"]).to_equal("keep")
+        dir_remove_all(dir)

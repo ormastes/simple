@@ -11,15 +11,47 @@
 # While a writer is in use it alone may write, and it folds the log itself with
 # fold(). When any other handle has changed the files, commit refuses: nobody
 # writes at a place that has moved. Open the writer again then.
-use std.io_runtime.{file_read_text_at_nullable}
-use std.nogc_sync_mut.io.file_ops.{file_exists, file_lock, file_unlock}
+use std.io_runtime.{file_delete, file_read_text_at_nullable, file_rename}
+use std.nogc_sync_mut.sosix.fs_v1.{file_sync, dir_sync}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write_text_durable, file_exists, file_lock, file_unlock, file_write_text_at}
 use std.database.sql.types.{DbValue, DbError}
-use std.common.crypto.sha256.{sha256_text}
+use std.common.crypto.sha256.{Sha256StreamV1, sha256_stream_v1_new, sha256_text}
+use std.common.text_bytes.{text_to_utf8_bytes}
 use nogc_sync_mut.database.pure_sql._PureDatabase.cell_values.{_AFF_TEXT, _cell_apply}
 use nogc_sync_mut.database.pure_sql._PureDatabase.disk_format.{_encode_cells, _has_constraints, _image_framed, _image_lines, _image_load, _row_prefix, _wal_header, _wal_line}
 use nogc_sync_mut.database.pure_sql._PureDatabase.row_value_helpers.{_pdb_v2_escape}
 use nogc_sync_mut.database.pure_sql._PureDatabase.table_store.{_store_new}
-use nogc_sync_mut.database.pure_sql._PureDatabase.pure_database.{PureDatabase, _file_bytes, _file_text, _image_identity, _image_put, _lock_files, _refused, _wal_append, _wal_image_named, _wal_torn_at}
+use nogc_sync_mut.database.pure_sql._PureDatabase.pure_database.{PureDatabase, _IMAGE_HEADER_BYTES, _file_bytes, _file_text, _image_identity, _image_put, _lock_files, _parent_dir, _refused, _wal_append, _wal_image_named, _wal_put_aside, _wal_torn_at}
+
+# Progress outcome of one bounded piecewise fold step.
+pub enum PureFoldStepV1:
+    More
+    Done
+
+val _FOLD_PHASE_WRITE: i32 = 0
+val _FOLD_PHASE_HASH_IMAGE: i32 = 1
+val _FOLD_PHASE_SYNC: i32 = 2
+val _FOLD_PHASE_SWITCH: i32 = 3
+
+val _FOLD_SHA_PLACEHOLDER: text = "0000000000000000000000000000000000000000000000000000000000000000"
+
+# In-flight state of a piecewise image fold across events.
+# See doc/05_design/lib/database/pure_database_piecewise_fold_design.md.
+class _PureFoldStage:
+    stage_path: text
+    lines: [text]
+    payload_bytes: i64
+    header_prefix: text
+    header_sha_offset: i64
+    header_text: text
+    write_cursor: i64
+    write_offset: i64
+    hash_cursor: i64
+    payload_hasher: Sha256StreamV1
+    image_hasher: Sha256StreamV1
+    image_sha256: text
+    delta_frames: [text]
+    phase: i32
 
 # Where a writer keeps the line of each row, see hold_lines. The program makes
 # it before its first event: the lines outlive the events that change them.
@@ -56,6 +88,8 @@ pub class PureLogWriterV1:
     # The lines of all rows, except those that they leave out; None when nobody
     # keeps them. They change only with a confirmed commit.
     _held: PureImageLinesV1?
+    # In-flight piecewise image fold state; None when idle.
+    _fold_stage: _PureFoldStage?
 
     # `key_at` is the column of the primary key, else it is refused. So is a log
     # that is damaged or ends with half a line: open the database and
@@ -96,12 +130,15 @@ pub class PureLogWriterV1:
         if bytes > 0 and (named == "" or (named == sha and
                 ((file_read_text_at_nullable(wal_path, 0, header.byte_len()) ?? "") != header or _wal_torn_at(wal_path) != -1 or (file_read_text_at_nullable(wal_path, bytes - 1, 1) ?? "") != "\n"))):
             return Err(_refused("LOG", "the log is damaged or cut short; open the database and checkpoint it"))
+        val next_wal_path = path + ".wal.next"
+        if _file_bytes(next_wal_path) > 0 and _wal_image_named(next_wal_path) == sha:
+            return Err(_refused("LOG", "a fold switch was cut short; open the database and checkpoint it"))
         # An image has more than rows then, or more to check about them.
         var no_head = ""
         if store.tables.len() != 1: no_head = "the database has other tables"
         elif _has_constraints(found) or found.indexes.len() != 1: no_head = "table {table} has constraints or indexes beside its key"
         elif found.affinity[key_at] != _AFF_TEXT: no_head = "the key of table {table} is no text"
-        Ok(PureLogWriterV1(_head: if no_head == "": _image_lines(store, false) else: [], _no_head: no_head, _affinity: found.affinity, _row_start: _row_prefix(table), _path: path, _table: _pdb_v2_escape(table), _key_at: key_at, _width: found.cols.len(), _image_identity: _image_identity(path), _image_sha256: sha, _bytes: bytes, _in_use: named == sha, _failed: false, _held: None))
+        Ok(PureLogWriterV1(_head: if no_head == "": _image_lines(store, false) else: [], _no_head: no_head, _affinity: found.affinity, _row_start: _row_prefix(table), _path: path, _table: _pdb_v2_escape(table), _key_at: key_at, _width: found.cols.len(), _image_identity: _image_identity(path), _image_sha256: sha, _bytes: bytes, _in_use: named == sha, _failed: false, _held: None, _fold_stage: None))
 
     # What the log holds, to decide when to fold it.
     @allow(primitive_api)  # Bytes.
@@ -138,6 +175,8 @@ pub class PureLogWriterV1:
             self._failed = self._in_use
             return Err(DbError.ConnectionFailed(path: self._path, message: "failed to append to the log"))
         self._in_use = true
+        if val Some(stage) = self._fold_stage:
+            stage.delta_frames.push(frame)
         self._follow(rows, gone)
         Ok(())
 
@@ -145,6 +184,7 @@ pub class PureLogWriterV1:
     # nothing is lost: commit goes on with the image that stands there, or is
     # refused when that is not known.
     pub me fold() -> Result<(), DbError>:
+        self.fold_held_abort()
         var db = PureDatabase.open_deferred(self._path)?
         # Somebody else's changes are theirs to fold.
         file_unlock(_lock_files(self._path, self._image_identity, self._bytes, "LOG")?)
@@ -210,6 +250,7 @@ pub class PureLogWriterV1:
     # for fold(), and the lines are still held.
     @allow(primitive_api)  # A number of rows.
     pub me fold_held(expected: i64) -> Result<(), DbError>:
+        self.fold_held_abort()
         val lines = match self._held:
             Some(found): found
             None: return Err(_refused("LOG", "no lines are held; use fold()"))
@@ -235,6 +276,242 @@ pub class PureLogWriterV1:
         if not put.durable:
             return Err(DbError.ConnectionFailed(path: self._path, message: "failed to persist pure database"))
         Ok(())
+
+    # ── Piecewise fold across events ─────────────────────────────────────
+    #
+    # Writes the staged image in bounded pieces across multiple events while
+    # live commits continue appending to the old WAL, then atomically switches
+    # to the new image (carrying over mid-fold commits through `.wal.next`).
+    # See doc/05_design/lib/database/pure_database_piecewise_fold_design.md.
+
+    @allow(primitive_api)  # A yes or no.
+    pub fn fold_held_active() -> bool:
+        self._fold_stage.is_some()
+
+    # Cancels any in-flight piecewise fold and removes its staging file.
+    pub me fold_held_abort():
+        if val Some(stage) = self._fold_stage:
+            if file_exists(stage.stage_path):
+                file_delete(stage.stage_path)
+            self._fold_stage = None
+
+    # Begins a piecewise fold of the currently held rows. Live commits may
+    # continue on the existing WAL until fold_held_step returns Done.
+    @allow(primitive_api)  # A number of rows.
+    pub me fold_held_begin(expected: i64) -> Result<(), DbError>:
+        if self._fold_stage.is_some():
+            return Err(_refused("LOG", "a piecewise fold is already active"))
+        val lines = match self._held:
+            Some(found): found
+            None: return Err(_refused("LOG", "no lines are held; use fold()"))
+        if self._failed:
+            return Err(_refused("LOG", "an earlier write to the log failed; open the database, checkpoint it and open the log again"))
+        var image_lines: [text] = []
+        for line in self._head: image_lines.push(line)
+        val all = lines.all
+        for line in all(): image_lines.push(line)
+        val found = image_lines.len() - self._head.len()
+        if found != expected:
+            self._held = None
+            return Err(_refused("LOG", "{found} rows are held and the table has {expected}"))
+        var payload_bytes: i64 = 0
+        var idx: i64 = 0
+        while idx < image_lines.len():
+            if idx > 0:
+                payload_bytes = payload_bytes + 1
+            payload_bytes = payload_bytes + image_lines[idx].byte_len()
+            idx = idx + 1
+        val header_prefix = "simple-pure-db-v3\n" + payload_bytes.to_text() + "\n"
+        val header_sha_offset = header_prefix.byte_len()
+        val placeholder = header_prefix + _FOLD_SHA_PLACEHOLDER + "\n"
+        val stage_path = self._path + ".fold-stage"
+        if file_exists(stage_path):
+            file_delete(stage_path)
+        if file_exists(stage_path):
+            return Err(DbError.ConnectionFailed(path: self._path, message: "failed to remove stale pure database fold stage"))
+        val wrote = file_write_text_at(stage_path, 0, placeholder)
+        if wrote != placeholder.byte_len():
+            if file_exists(stage_path):
+                file_delete(stage_path)
+            return Err(DbError.ConnectionFailed(path: self._path, message: "failed to create pure database fold stage"))
+        self._fold_stage = Some(_PureFoldStage(
+            stage_path: stage_path,
+            lines: image_lines,
+            payload_bytes: payload_bytes,
+            header_prefix: header_prefix,
+            header_sha_offset: header_sha_offset,
+            header_text: "",
+            write_cursor: 0,
+            write_offset: placeholder.byte_len(),
+            hash_cursor: 0,
+            payload_hasher: sha256_stream_v1_new(),
+            image_hasher: sha256_stream_v1_new(),
+            image_sha256: "",
+            delta_frames: [],
+            phase: _FOLD_PHASE_WRITE
+        ))
+        Ok(())
+
+    # Advances an active piecewise fold by at most one bounded piece (`max_bytes`),
+    # hash slice, stage sync, or final atomic switch. Returns More while work
+    # remains and Done once the new image (and any mid-fold delta WAL) is active.
+    @allow(primitive_api)  # Maximum piece byte budget for one step.
+    pub me fold_held_step(max_bytes: i64) -> Result<PureFoldStepV1, DbError>:
+        if max_bytes <= 0:
+            return Err(_refused("LOG", "fold piece size must be positive"))
+        if self._failed:
+            self.fold_held_abort()
+            return Err(_refused("LOG", "an earlier write to the log failed; open the database, checkpoint it and open the log again"))
+        val stage = match self._fold_stage:
+            Some(active): active
+            None: return Err(_refused("LOG", "no piecewise fold is active; call fold_held_begin first"))
+        if stage.phase == _FOLD_PHASE_WRITE:
+            return self._fold_step_write(stage, max_bytes)
+        if stage.phase == _FOLD_PHASE_HASH_IMAGE:
+            return self._fold_step_hash_image(stage, max_bytes)
+        if stage.phase == _FOLD_PHASE_SYNC:
+            return self._fold_step_sync(stage)
+        self._fold_step_switch(stage)
+
+    me _fold_step_write(stage: _PureFoldStage, max_bytes: i64) -> Result<PureFoldStepV1, DbError>:
+        var parts: [text] = []
+        var chunk_bytes: i64 = 0
+        while stage.write_cursor < stage.lines.len():
+            val piece = if stage.write_cursor > 0: "\n" + stage.lines[stage.write_cursor] else: stage.lines[stage.write_cursor]
+            val piece_len = piece.byte_len()
+            if parts.len() > 0 and chunk_bytes + piece_len > max_bytes:
+                break
+            parts.push(piece)
+            chunk_bytes = chunk_bytes + piece_len
+            stage.write_cursor = stage.write_cursor + 1
+            if chunk_bytes >= max_bytes:
+                break
+        if parts.len() > 0:
+            val chunk = parts.join("")
+            val wrote = file_write_text_at(stage.stage_path, stage.write_offset, chunk)
+            if wrote != chunk.byte_len():
+                self.fold_held_abort()
+                return Err(DbError.ConnectionFailed(path: self._path, message: "failed to write pure database fold piece"))
+            if not stage.payload_hasher.update(text_to_utf8_bytes(chunk)):
+                self.fold_held_abort()
+                return Err(DbError.ConnectionFailed(path: self._path, message: "failed to hash pure database fold piece"))
+            stage.write_offset = stage.write_offset + wrote
+        if stage.write_cursor >= stage.lines.len():
+            val payload_sha = stage.payload_hasher.finish_hex() ?? ""
+            if payload_sha.byte_len() != 64:
+                self.fold_held_abort()
+                return Err(DbError.ConnectionFailed(path: self._path, message: "failed to finalize pure database payload hash"))
+            val patched = file_write_text_at(stage.stage_path, stage.header_sha_offset, payload_sha)
+            if patched != 64:
+                self.fold_held_abort()
+                return Err(DbError.ConnectionFailed(path: self._path, message: "failed to patch pure database fold header"))
+            stage.header_text = stage.header_prefix + payload_sha + "\n"
+            if not stage.image_hasher.update(text_to_utf8_bytes(stage.header_text)):
+                self.fold_held_abort()
+                return Err(DbError.ConnectionFailed(path: self._path, message: "failed to hash pure database fold header"))
+            stage.hash_cursor = 0
+            stage.phase = _FOLD_PHASE_HASH_IMAGE
+        Ok(PureFoldStepV1.More)
+
+    me _fold_step_hash_image(stage: _PureFoldStage, max_bytes: i64) -> Result<PureFoldStepV1, DbError>:
+        var parts: [text] = []
+        var chunk_bytes: i64 = 0
+        while stage.hash_cursor < stage.lines.len():
+            val piece = if stage.hash_cursor > 0: "\n" + stage.lines[stage.hash_cursor] else: stage.lines[stage.hash_cursor]
+            val piece_len = piece.byte_len()
+            if parts.len() > 0 and chunk_bytes + piece_len > max_bytes:
+                break
+            parts.push(piece)
+            chunk_bytes = chunk_bytes + piece_len
+            stage.hash_cursor = stage.hash_cursor + 1
+            if chunk_bytes >= max_bytes:
+                break
+        if parts.len() > 0:
+            val chunk = parts.join("")
+            if not stage.image_hasher.update(text_to_utf8_bytes(chunk)):
+                self.fold_held_abort()
+                return Err(DbError.ConnectionFailed(path: self._path, message: "failed to hash pure database image piece"))
+        if stage.hash_cursor >= stage.lines.len():
+            val full_sha = stage.image_hasher.finish_hex() ?? ""
+            if full_sha.byte_len() != 64:
+                self.fold_held_abort()
+                return Err(DbError.ConnectionFailed(path: self._path, message: "failed to finalize pure database image hash"))
+            stage.image_sha256 = full_sha
+            stage.phase = _FOLD_PHASE_SYNC
+        Ok(PureFoldStepV1.More)
+
+    me _fold_step_sync(stage: _PureFoldStage) -> Result<PureFoldStepV1, DbError>:
+        if not file_sync(stage.stage_path):
+            self.fold_held_abort()
+            return Err(DbError.ConnectionFailed(path: self._path, message: "failed to sync pure database fold stage"))
+        stage.phase = _FOLD_PHASE_SWITCH
+        Ok(PureFoldStepV1.More)
+
+    me _fold_step_switch(stage: _PureFoldStage) -> Result<PureFoldStepV1, DbError>:
+        val lock = match _lock_files(self._path, self._image_identity, self._bytes, "LOG"):
+            Ok(held_lock): held_lock
+            Err(problem):
+                self.fold_held_abort()
+                return Err(problem)
+        val parent = _parent_dir(self._path)
+        val wal_path = self._path + ".wal"
+        val next_wal_path = self._path + ".wal.next"
+        val has_delta = stage.delta_frames.len() > 0
+        if has_delta:
+            val next_wal_content = _wal_header(stage.image_sha256) + stage.delta_frames.join("")
+            val staged_next = file_atomic_write_text_durable(next_wal_path, next_wal_content).is_ok() and dir_sync(parent)
+            if not staged_next:
+                if file_exists(next_wal_path):
+                    file_delete(next_wal_path)
+                file_unlock(lock)
+                self.fold_held_abort()
+                return Err(DbError.ConnectionFailed(path: self._path, message: "failed to stage pure database carry-over WAL"))
+        val renamed = file_rename(stage.stage_path, self._path)
+        if not renamed:
+            if has_delta and file_exists(next_wal_path):
+                file_delete(next_wal_path)
+            file_unlock(lock)
+            self.fold_held_abort()
+            return Err(DbError.ConnectionFailed(path: self._path, message: "failed to atomically replace pure database image"))
+        val new_total_bytes = stage.header_text.byte_len() + stage.payload_bytes
+        val new_identity = new_total_bytes.to_text() + "|" + stage.header_text.slice(0, _IMAGE_HEADER_BYTES)
+        val old_sha = self._image_sha256
+        val durable = dir_sync(parent)
+        if not durable:
+            self._image_sha256 = stage.image_sha256
+            self._image_identity = new_identity
+            self._bytes = _file_bytes(wal_path)
+            self._in_use = false
+            self._fold_stage = None
+            file_unlock(lock)
+            return Err(DbError.ConnectionFailed(path: self._path, message: "failed to sync pure database directory after fold switch"))
+        if has_delta:
+            val wal_switched = file_rename(next_wal_path, wal_path) and dir_sync(parent)
+            if not wal_switched:
+                self._image_sha256 = stage.image_sha256
+                self._image_identity = new_identity
+                self._bytes = _file_bytes(wal_path)
+                self._in_use = false
+                self._fold_stage = None
+                file_unlock(lock)
+                return Err(DbError.ConnectionFailed(path: self._path, message: "failed to switch pure database carry-over WAL"))
+            self._image_sha256 = stage.image_sha256
+            self._image_identity = new_identity
+            self._bytes = _file_bytes(wal_path)
+            self._in_use = true
+        else:
+            if file_exists(wal_path) and (self._in_use or _wal_put_aside(self._path, old_sha)):
+                file_delete(wal_path)
+                dir_sync(parent)
+            if file_exists(next_wal_path):
+                file_delete(next_wal_path)
+            self._image_sha256 = stage.image_sha256
+            self._image_identity = new_identity
+            self._bytes = _file_bytes(wal_path)
+            self._in_use = false
+        self._fold_stage = None
+        file_unlock(lock)
+        Ok(PureFoldStepV1.Done)
 
     # Keeps the line of a row. One that has no room, or whose key is no text in
     # the type of its column, ends the holding; its commit stands.
@@ -271,4 +548,4 @@ pub class PureLogWriterV1:
     fn _removal(key: DbValue) -> text:
         "D|" + self._table + "||" + _encode_cells([key])
 
-export PureLogWriterV1, PureImageLinesV1
+export PureLogWriterV1, PureImageLinesV1, PureFoldStepV1
