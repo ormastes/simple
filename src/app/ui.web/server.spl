@@ -11,7 +11,7 @@ use nogc_sync_mut.ui.parse.sdn_tree.{parse_ui_to_tree}
 use common.ui.state.{update_state}
 use common.ui.event.{process_event}
 use app.ui.web.html.{generate_css, generate_html_page, generate_wm_html_page, wm_root_data_attrs}
-use app.ui.web.ws_handler.{handle_ws_upgrade, is_ws_upgrade_request, ui_web_ws_upgrade_method_allowed, ui_web_ws_upgrade_path_allowed, extract_ws_key, compute_ws_accept}
+use app.ui.web.ws_handler.{handle_ws_upgrade, is_ws_upgrade_request, ui_web_ws_upgrade_method_allowed, ui_web_ws_upgrade_path_allowed, extract_ws_key, compute_ws_accept, escape_json_string}
 use app.ui.web.async_ws.{parse_ws_event}
 use app.ui.render.html_widgets.{render_html_tree}
 use app.ui.web.web_access.{UiWebAccess, ui_web_gate_response, ui_web_refused, ui_web_login_page_response, ui_web_no_body}
@@ -32,6 +32,8 @@ use app.ui.web.json.{state_to_json, widgets_to_json}
 use app.ui.web.web_content_render.{web_content_render_request_with_active_theme}
 use common.ui.web_render_api.{WEB_RENDER_TARGET_SIMPLE_WEB, web_render_full_html, web_render_ipc_json_with_html}
 use std.io_runtime.{env_get, file_exists, get_args, read_file, write_file}
+use std.nogc_sync_mut.io.file_ops.{file_modified_time}
+use std.nogc_sync_mut.io_runtime.{file_size}
 use nogc_sync_mut.ui.theme_package.{default_theme_id}
 use common.ui.wm_chrome_theme.{active_wm_theme_id}
 
@@ -194,6 +196,8 @@ class WebServer:
     state: UIState
     session: UISession
     last_file_content: text
+    last_file_mtime: i64
+    last_file_size: i64
     wm_mode: bool
     access: UiWebAccess
 
@@ -225,10 +229,13 @@ class WebServer:
                 val store = ui_access_store_runtime_open_with_override(access_db_path, file_path, "web")
                 if store.is_some():
                     session.attach_access_store(store)
-                val content = if file_exists(file_path):
+                val exists = file_exists(file_path)
+                val content = if exists:
                     read_file(file_path)
                 else:
                     ""
+                val init_mtime = if exists: file_modified_time(file_path) else: 0
+                val init_size = if exists: file_size(file_path) else: 0
                 val access: UiWebAccess = match UiWebAccess.from_args("http", port as i64):
                     Err(e): return Err(e)
                     Ok(a): a
@@ -238,6 +245,8 @@ class WebServer:
                     state: state,
                     session: session,
                     last_file_content: content,
+                    last_file_mtime: init_mtime,
+                    last_file_size: init_size,
                     wm_mode: wm_mode,
                     access: access
                 ))
@@ -611,7 +620,7 @@ class WebServer:
         val session_id = ui_web_auth_json_field(body, "session_id")
         val rev_str = ui_web_auth_json_field(body, "snapshot_revision")
         val seq_str = ui_web_auth_json_field(body, "last_sequence")
-        val body_json = "{\"session_id\": \"{session_id}\", \"snapshot_revision\": {rev_str}, \"last_sequence\": {seq_str}}"
+        val body_json = "{\"session_id\": \"{escape_json_string(session_id)}\", \"snapshot_revision\": {rev_str}, \"last_sequence\": {seq_str}}"
         val resp = _simple_response_for_request(200, "application/json", body_json, headers)
         self.send_small_http(stream, resp)
 
@@ -619,6 +628,13 @@ class WebServer:
         """Check if the .ui.sdn file has changed."""
         if not file_exists(self.file_path):
             return
+
+        val cur_mtime = file_modified_time(self.file_path)
+        val cur_size = file_size(self.file_path)
+        if cur_mtime > 0 and cur_mtime == self.last_file_mtime and cur_size == self.last_file_size:
+            return
+        self.last_file_mtime = cur_mtime
+        self.last_file_size = cur_size
 
         val current_content = read_file(self.file_path)
         if current_content != self.last_file_content:
@@ -1026,7 +1042,7 @@ fn _wm_handle_resume(stream: TcpStream, path: text, headers: text, body: text, a
     val session_id = ui_web_auth_json_field(body, "session_id")
     val rev_str = ui_web_auth_json_field(body, "snapshot_revision")
     val seq_str = ui_web_auth_json_field(body, "last_sequence")
-    val body_json = "{\"session_id\": \"{session_id}\", \"snapshot_revision\": {rev_str}, \"last_sequence\": {seq_str}}"
+    val body_json = "{\"session_id\": \"{escape_json_string(session_id)}\", \"snapshot_revision\": {rev_str}, \"last_sequence\": {seq_str}}"
     val response = _simple_response(200, "application/json", body_json)
     stream.write_text(response)
 
