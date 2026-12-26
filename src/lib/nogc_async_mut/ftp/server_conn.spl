@@ -23,7 +23,7 @@ use std.nogc_async_mut.ftp.data_channel.{
     FTP_DATA_WAIT_MS, FTP_PATH_BYTES
 }
 use std.nogc_async_mut.ftp.server_files.{ftp_name_reserved}
-use std.nogc_async_mut.ftp.server_shared.{FtpServerShared, FtpLogin, FtpVerdict, ftp_server}
+use std.nogc_async_mut.ftp.server_shared.{FtpServerShared, FtpLogin, FtpVerdict, ftp_server, ftp_verdict_of_password}
 use std.nogc_async_mut.net_service.audit.{SvcAuditEvent}
 use std.nogc_async_mut.net_service.pump_types.{SvcAction, SvcPeer, SvcSocket, SvcChildEvent, SvcChildPhase, SvcSession, SvcDeadline}
 use std.nogc_async_mut.remote_fs.remote_fs.{remote_path_normalize}
@@ -78,6 +78,53 @@ fn _is_pass_line(line: [u8]) -> bool:
         return false
     _upper_byte(line[i]) == 80 and _upper_byte(line[i + 1]) == 65 and
         _upper_byte(line[i + 2]) == 83 and _upper_byte(line[i + 3]) == 83
+
+fn _is_ascii_letter(b: u8) -> bool:
+    val c = b as i64
+    (c >= 65 and c <= 90) or (c >= 97 and c <= 122)
+
+# Validates UTF-8 across line[start..end] in place without allocating a text or slice.
+fn _utf8_range_valid(line: [u8], start: i64, end: i64) -> bool:
+    var i = start
+    while i < end:
+        val b0 = line[i] as i64
+        if b0 < 0x80:
+            i = i + 1
+        elif b0 >= 0xC2 and b0 <= 0xDF:
+            if i + 1 >= end:
+                return false
+            val b1 = line[i + 1] as i64
+            if b1 < 0x80 or b1 > 0xBF:
+                return false
+            i = i + 2
+        elif b0 >= 0xE0 and b0 <= 0xEF:
+            if i + 2 >= end:
+                return false
+            val b1 = line[i + 1] as i64
+            val b2 = line[i + 2] as i64
+            if b1 < 0x80 or b1 > 0xBF or b2 < 0x80 or b2 > 0xBF:
+                return false
+            if b0 == 0xE0 and b1 < 0xA0:
+                return false
+            if b0 == 0xED and b1 >= 0xA0:
+                return false
+            i = i + 3
+        elif b0 >= 0xF0 and b0 <= 0xF4:
+            if i + 3 >= end:
+                return false
+            val b1 = line[i + 1] as i64
+            val b2 = line[i + 2] as i64
+            val b3 = line[i + 3] as i64
+            if b1 < 0x80 or b1 > 0xBF or b2 < 0x80 or b2 > 0xBF or b3 < 0x80 or b3 > 0xBF:
+                return false
+            if b0 == 0xF0 and b1 < 0x90:
+                return false
+            if b0 == 0xF4 and b1 > 0x8F:
+                return false
+            i = i + 4
+        else:
+            return false
+    true
 
 # Copies a secret text into a fixed ByteFifo and volatile-zeroes the temporary bytes.
 fn _set_secret(target: ByteFifo, value: text) -> bool:
@@ -393,11 +440,58 @@ class FtpConn:
                 out.push(_reply(421, "The server is stopping"))
                 out.push(SvcAction.Close("drain"))
                 return out
-            for action in self.run_line(line, now_ms):
+            val is_pass = _is_pass_line(line)
+            val line_actions = if is_pass: self.handle_pass_line(line, now_ms) else: self.run_line(line, now_ms)
+            for action in line_actions:
                 out.push(action)
-            if _is_pass_line(line):
+            if is_pass:
                 val _wiped = secure_zero_u8_slots(line)
         out
+
+    # Parses and handles PASS directly from raw bytes so no immutable `text`
+    # copy of the password is ever allocated on the heap.
+    me handle_pass_line(line: [u8], now_ms: i64) -> [SvcAction]:
+        var end = line.len()
+        if end > 0 and (line[end - 1] as i64) == 10:
+            end = end - 1
+            if end > 0 and (line[end - 1] as i64) == 13:
+                end = end - 1
+        if end > FTP_MAX_LINE_BYTES:
+            self.rename_from.clear()
+            return [_reply(500, "Bad command: command line is longer than {FTP_MAX_LINE_BYTES} bytes")]
+        var start = 0
+        while start < end and (line[start] as i64) >= 0xF0:
+            start = start + 1
+        var i = start
+        while i < end:
+            val c = line[i] as i64
+            if c == 0 or c == 10 or c == 13:
+                self.rename_from.clear()
+                return [_reply(500, "Bad command: command line holds a control byte")]
+            i = i + 1
+        var split = start
+        while split < end and _is_ascii_letter(line[split]):
+            split = split + 1
+        if split - start != 4:
+            return self.run_line(line, now_ms)
+        if split < end and (line[split] as i64) != 32:
+            self.rename_from.clear()
+            return [_reply(500, "Bad command: command verb is malformed")]
+        val arg_start = if split + 1 < end: split + 1 else: end
+        if not _utf8_range_valid(line, arg_start, end):
+            self.rename_from.clear()
+            return [_reply(500, "Bad command: command argument is not UTF-8")]
+        self.rename_from.clear()
+        if self.authed:
+            return [_reply(503, "Already logged in")]
+        if self.user.len() == 0:
+            return [_reply(503, "Send USER first")]
+        self.password.clear()
+        val arg_len = end - arg_start
+        if arg_len > 0 and not self.password.append_range(line, arg_start, arg_len):
+            self.password.clear()
+        self.login_until = now_ms + LOGIN_WAIT_MS
+        self.try_login(now_ms)
 
     # Runs waiting commands and immediately aborts any transfer started with an
     # ABOR already buffered behind it (including across chained transfers).
@@ -463,15 +557,21 @@ class FtpConn:
 
     me try_login(now_ms: i64) -> [SvcAction]:
         var pw = self.password.peek(PASSWORD_BYTES)
-        val result = self.shared().login(fifo_text(self.peer_addr), fifo_text(self.user), pw, self.held, now_ms)
-        # For FtpLogin.Checking the queued checker still owns the request; for
-        # every other outcome the copy is no longer needed and is wiped now.
+        val shared = self.shared()
+        val result = shared.login(fifo_text(self.peer_addr), fifo_text(self.user), pw, self.held, now_ms)
+        var actions = self.take_login(result, now_ms)
+        if result == FtpLogin.Checking and shared.use_pool:
+            # PasswordPoolCore.submit wipes `pw` unconditionally on every branch.
+            actions.push(SvcAction.CheckPassword(self.job, shared.verifier_of(fifo_text(self.user)), pw))
+            return actions
+        # For non-pool FtpLogin.Checking the queued checker still owns the request;
+        # for every other outcome the copy is no longer needed and is wiped now.
         match result:
             case FtpLogin.Checking: pass_do_nothing
             case _:
                 if pw.len() > 0:
                     val _wiped = secure_zero_u8_slots(pw)
-        self.take_login(result, now_ms)
+        actions
 
     # The answer to a password check. Commands that came before it waited.
     me on_password(job: i64, verdict: FtpVerdict, now_ms: i64) -> [SvcAction]:
@@ -1125,9 +1225,11 @@ fn ftp_session_of(conn: FtpConn) -> SvcSession:
         on_sent: \bytes, queued, now: conn.on_sent(bytes, queued, now),
         on_deadline: \why, now: conn.on_deadline(why, now),
         on_child: \event, now: conn.on_child(event, now),
-        # The pool of the pump checks no password for this server, so nobody asked.
-        # FtpConn.on_password is another thing: the answer of ftpd's own worker.
-        on_password: \_job, _answer, _now: [SvcAction.Close("password answer not expected")],
+        # Route PasswordPool answers to FtpConn when pool mode is enabled;
+        # otherwise reject unexpected pool answers.
+        on_password: \job, answer, now:
+            if conn.shared().use_pool: conn.on_password(job, ftp_verdict_of_password(answer), now)
+            else: [SvcAction.Close("password answer not expected")],
         on_close: \reason, now: conn.on_close(reason, now),
         # Lines have their own bound (process), answered with 500.
         pending_frame_bytes: \: 0
