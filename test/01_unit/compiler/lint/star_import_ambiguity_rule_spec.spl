@@ -1,0 +1,62 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# One used name from two star imports
+
+`star_import_ambiguity` is the lint form of W-HIR-IMPORT-NAME-002: two
+`use m.*` give a name that the file uses, and the definitions differ. It reads
+the imported files as text, so it is quiet where it cannot be sure. Bug record:
+doc/08_tracking/bug/db/import_name_with_two_definitions_is_only_warned_2026-12-24.sdn
+"""
+
+# @tag: unit, compiler, lint
+
+use std.spec.*
+use compiler.tools.lint.static_rules.{LintParamsV1, LintUnit, StaticLintFinding, static_lint_rule_table, run_static_lint_rule_table}
+use compiler.tools.lint.rules.star_import_ambiguity_rule.{star_import_ambiguity_lint_rule}
+use compiler.tools.lint._LintMain.config_and_model.{build_default_levels}
+
+val PATH = "test/fixtures/lint/star_import_ambiguity/src/app/main.spl"
+val TWO = "use app.one.*\nuse app.two.*\n"
+val CALL = "fn main() -> i64:\n    pick() + pick()\n"
+
+fn findings(src: text) -> [StaticLintFinding]:
+    run_static_lint_rule_table(LintParamsV1.defaults(), LintUnit(PATH, src), [star_import_ambiguity_lint_rule()]).findings
+
+describe "star_import_ambiguity lint":
+    it "reports a called function once, at its first use":
+        val found = findings(TWO + CALL)
+        expect(found.len()).to_equal(1)
+        expect(found[0].code).to_equal("W-HIR-IMPORT-NAME-002")
+        expect(found[0].line_num).to_equal(4)
+        expect(found[0].message).to_equal("ambiguous call to `pick`: two glob imports give it: `app.one` and `app.two`")
+
+    it "reports a type":
+        val found = findings(TWO + "fn width(b: Box) -> i64:\n    0\n")
+        expect(found.len()).to_equal(1)
+        expect(found[0].message).to_contain("ambiguous name `Box`")
+
+    it "says nothing about a name that is only imported, written in a comment, or a method":
+        expect(findings(TWO + "fn main(x: Shape) -> i64:\n    # pick()\n    x.pick()\n").len()).to_equal(0)
+
+    it "lets a named import or an own definition decide":
+        expect(findings(TWO + "use app.two.\{pick\}\n" + CALL).len()).to_equal(0)
+        expect(findings(TWO + "fn pick() -> i64: 3\n" + CALL).len()).to_equal(0)
+
+    it "counts two routes to one definition as one":
+        for facade in ["app.facade", "app.glob_facade"]:
+            expect(findings("use app.one.*\nuse " + facade + ".*\n" + CALL).len()).to_equal(0)
+            expect(findings("use app.two.*\nuse " + facade + ".*\n" + CALL).len()).to_equal(1)
+
+    it "lets `pub` win, and leaves files with `@when` or unknown modules alone":
+        expect(findings(TWO + "fn main() -> i64:\n    plain()\n").len()).to_equal(0)
+        expect(findings("@when(os=\"linux\"):\nuse app.one.*\n@else:\nuse app.two.*\n@end\n" + CALL).len()).to_equal(0)
+        expect(findings("use app.one.*\nuse app.absent.*\n" + CALL).len()).to_equal(0)
+
+    it "finds a library module written without its family":
+        val source = "use std.spec.*\nuse std.spec.env_detect.*\nfn main() -> bool: is_windows()\n"
+        val found = run_static_lint_rule_table(LintParamsV1.defaults(), LintUnit("test/x_spec.spl", source), [star_import_ambiguity_lint_rule()]).findings
+        expect(found.len()).to_equal(1)
+
+    it "is registered as a warning":
+        expect(build_default_levels()["star_import_ambiguity"]).to_equal("warn")
+        expect([r.id() for r in static_lint_rule_table()]).to_contain("star_import_ambiguity")

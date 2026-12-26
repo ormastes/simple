@@ -1,0 +1,59 @@
+"""One name from two star imports in the core interpreter: reported when it is
+used, as `W-HIR-IMPORT-NAME-002` does in a compiled build. A warning for now;
+`SIMPLE_DUPLICATE_FUNCTION_CHECK=error` refuses the call."""
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_set}
+use compiler.core.interpreter.mod.{core_jit_interpret}
+use compiler.core.interpreter.eval.{eval_get_error}
+use compiler.core.interpreter.eval_tables.{star_import_reports}
+use compiler.core.interpreter.value.{val_is_int, val_get_int}
+
+val DIR = "test/fixtures/compiler/star_import_ambiguity"
+val TWO = "use one.*\nuse two.*\n"
+val CALL = "fn main() -> i64: pick()\n"
+val MESSAGE = "ambiguous call to `pick`: two glob imports give it: `" + DIR + "/one.spl` and `" + DIR + "/two.spl`; name the one meant in `use m.\{pick\}`"
+
+fn guest_result(source: text) -> text:
+    val value = core_jit_interpret(source, DIR + "/guest.spl", 999999)
+    if val_is_int(value): "{val_get_int(value)}" else: eval_get_error()
+
+fn refused(source: text) -> text:
+    val _before = env_set("SIMPLE_DUPLICATE_FUNCTION_CHECK", "error")
+    val result = guest_result(source)
+    val _after = env_set("SIMPLE_DUPLICATE_FUNCTION_CHECK", "")
+    result
+
+fn reports(source: text) -> i64:
+    """How many names one run reports."""
+    val _ = guest_result(source)
+    star_import_reports()
+
+describe "one name from two star imports in the core interpreter":
+    it "warns once for a name that is called, and keeps the first":
+        expect(guest_result(TWO + CALL)).to_equal("1")
+        expect(reports(TWO + "fn main() -> i64: pick() + pick()\n")).to_equal(1)
+
+    it "refuses the call when the check is an error":
+        expect(refused(TWO + CALL)).to_equal(MESSAGE)
+        expect(refused(TWO + "fn main() -> i64:\n    val f = pick\n    f()\n")).to_equal(MESSAGE)
+
+    it "says nothing about a name that is not used":
+        expect(refused(TWO + "fn main() -> i64: only_one()\n")).to_equal("10")
+        expect(reports(TWO + "fn main() -> i64: only_one()\n")).to_equal(0)
+
+    it "counts two routes to one definition as one":
+        for imports in ["use one.*\nuse one_facade.*\n", "use one_facade.*\nuse one.*\n"]:
+            expect(refused(imports + CALL)).to_equal("1")
+
+    it "lets an own definition or a named import decide":
+        expect(refused(TWO + "fn pick() -> i64: 9\n" + CALL)).to_equal("9")
+        for imports in ["use two.\{pick\}\n" + TWO, TWO + "use two.\{pick\}\n", "use one.*\nuse two.\{pick\}\nuse two.*\n"]:
+            expect(refused(imports + CALL)).to_equal("2")
+
+    it "takes the `pub` one, whichever import comes first":
+        for imports in ["use one.*\nuse plain.*\n", "use plain.*\nuse one.*\n"]:
+            expect(refused(imports + CALL)).to_equal("1")
+
+    it "warns about a class of two star imports, `pub` or not":
+        expect(reports("use plain.*\nuse one.*\nfn main() -> i64: Thing(c: 4).c\n")).to_equal(1)
+        expect(reports(TWO + "fn main() -> i64: Thing(a: 4).a\n")).to_equal(1)
