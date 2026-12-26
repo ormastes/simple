@@ -1,0 +1,162 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-LIQUID-003
+# design: doc/05_design/theme_pro_four_config.md
+
+"""The CPU glass path as it ships, over raw array slots, for any surface.
+
+Compiled programs blur and tint glass through slot addresses. The runtime ends
+the program at a raw access with a negative offset, so a wrong table address
+does not fail an example, it stops the run. Each case is one glass surface on
+a small screen: copy the backdrop, material, memo, draw. The indexed passes
+and the indexed tail, which use no addresses, are the reference.
+"""
+use std.spec.step
+
+use std.spec.*
+use std.gc_async_mut.gpu.engine2d.draw_ir_glass_material.{Engine2dGlassMaterialConfig, engine2d_draw_ir_glass_material_pixels, engine2d_draw_ir_glass_material_pixels_indexed_tail, engine2d_draw_ir_glass_material_pixels_memo, engine2d_glass_memo_clear}
+use std.gc_async_mut.gpu.engine2d.backend_software.{SoftwareBackend}
+use std.gc_async_mut.gpu.engine2d.helpers.blur_kernel.{engine2d_blur_slot_shift, engine2d_glass_blur_region, engine2d_glass_blur_region_indexed}
+use std.gc_async_mut.gpu.engine2d.helpers.glass_tail_slots.{engine2d_glass_tail_slots}
+
+val GNP_W: i64 = 90
+val GNP_H: i64 = 70
+val GNP_PLACES: i64 = 14
+val GNP_FILTERS: i64 = 7
+val GNP_CASES: i64 = 1764
+
+# backdrop 0: opaque, 1: a translucent quarter, 2: one translucent pixel in the
+# last row. The light palette keeps most channels high, the dark one low.
+fn gnp_frame(backdrop: i64, light: bool) -> [u32]:
+    var px: [u32] = [0xFF000000u32; GNP_W * GNP_H]
+    var i: i64 = 0
+    while i < px.len():
+        val x = i % GNP_W
+        val y = i / GNP_W
+        val low: i64 = if light: 160 else: 0
+        val r = (low + (x * 9 + 217) % 96) as u32
+        val g = (low + (y * 13) % 96) as u32
+        val b: u32 = if (x / 5 + y / 5) % 2 == 0: 0xF0u32 else: (low as u32)
+        var c: u32 = 0xFF000000u32 | (r << 16) | (g << 8) | b
+        # Hard black, white and pure colours drive the saturation tables to
+        # both ends.
+        val mark = (x * 7 + y * 11) % 29
+        if mark == 0:
+            c = 0xFFFFFFFFu32
+        if mark == 1:
+            c = 0xFF000000u32
+        if mark == 2:
+            c = 0xFF0000FFu32
+        if mark == 3:
+            c = 0xFFFFFF00u32
+        if backdrop == 1 and x * 2 > GNP_W and y * 2 > GNP_H:
+            c = ((((x * 5) & 0xFF) as u32) << 24) | (c & 0x00FFFFFFu32)
+        px[i] = c
+        i = i + 1
+    if backdrop == 2:
+        px[GNP_W * GNP_H - 3] = 0x40FF8000u32
+    px
+
+# x, y, w, h: the screen, inside, over each edge and corner, one visible pixel,
+# one pixel, one row, one column, narrower than the kernel.
+fn gnp_place(index: i64) -> [i64]:
+    val places: [[i64]] = [
+        [0, 0, 90, 70], [20, 15, 61, 47], [-17, -9, 61, 47], [60, 40, 61, 47],
+        [-5, 30, 120, 20], [0, 0, 1, 1], [89, 69, 1, 1], [89, 69, 30, 30],
+        [10, 3, 1, 60], [3, 60, 80, 1], [33, 9, 7, 60], [40, 20, 3, 5],
+        [-30, -30, 31, 31], [10, 10, 40, 41]]
+    places[index]
+
+# blur px, saturation in thousandths
+fn gnp_filter(index: i64) -> [i64]:
+    val filters: [[i64]] = [
+        [0, 1800], [1, 1000], [2, 0], [28, 1800], [44, 1250], [56, 3000], [135, 999]]
+    filters[index]
+
+fn gnp_config(fw: i64, fh: i64, x: i64, y: i64, w: i64, h: i64, radius: i64, filter: [i64], light: bool, gradient: i64) -> Engine2dGlassMaterialConfig:
+    val tint: u32 = if light: 0xFFF6F8FCu32 else: 0xFF101828u32
+    Engine2dGlassMaterialConfig(
+        framebuffer_width: fw as i32, framebuffer_height: fh as i32,
+        x: x as i32, y: y as i32, width: w as i32, height: h as i32,
+        radius: radius as i32, blur_radius: filter[0] as i32, saturation_milli: filter[1] as i32,
+        surface_alpha_milli: 550, surface_color: tint,
+        gradient_from: 0x80FFFFFFu32, gradient_to: 0x20100000u32,
+        gradient_enabled: gradient > 0, gradient_layered_over_surface: gradient == 1)
+
+fn gnp_differing(a: [u32], b: [u32]) -> i64:
+    if a.len() != b.len() or a.len() == 0:
+        return 999999
+    var count: i64 = 0
+    var i: i64 = 0
+    while i < a.len():
+        if a[i] != b[i]:
+            count = count + 1
+        i = i + 1
+    count
+
+# Wrong pixels of case `index`: blur, material on the whole frame, and the
+# screen after the memo path drew the surface.
+fn gnp_case(index: i64) -> i64:
+    val backdrop = index % 3
+    val light = (index / 3) % 2 == 0
+    val place = gnp_place((index / 6) % GNP_PLACES)
+    val filter = gnp_filter((index / (6 * GNP_PLACES)) % GNP_FILTERS)
+    val radii: [i64] = [0, 16, 500]
+    val radius = radii[(index / (6 * GNP_PLACES * GNP_FILTERS)) % 3]
+    val gradient = (index / 5) % 3
+    val left: i64 = if place[0] > 0: place[0] else: 0
+    val top: i64 = if place[1] > 0: place[1] else: 0
+    val right: i64 = if place[0] + place[2] < GNP_W: place[0] + place[2] else: GNP_W
+    val bottom: i64 = if place[1] + place[3] < GNP_H: place[1] + place[3] else: GNP_H
+    val w = right - left
+    val h = bottom - top
+    val frame = gnp_frame(backdrop, light)
+    val blur_wrong = gnp_differing(
+        engine2d_glass_blur_region(frame, GNP_W, left, top, w, h, filter[0] as i32),
+        engine2d_glass_blur_region_indexed(frame, GNP_W, left, top, w, h, filter[0] as i32))
+    val on_frame = gnp_config(GNP_W, GNP_H, left, top, w, h, radius, filter, light, gradient)
+    val expected = engine2d_draw_ir_glass_material_pixels_indexed_tail(frame, on_frame)
+    val pixel_wrong = gnp_differing(engine2d_draw_ir_glass_material_pixels(frame, on_frame), expected)
+    var screen = SoftwareBackend.create()
+    if not screen.init(GNP_W as i32, GNP_H as i32):
+        return 999999
+    screen.draw_image(0, 0, GNP_W as i32, GNP_H as i32, frame)
+    val before = screen.read_pixels_region_raw(0, 0, GNP_W as i32, GNP_H as i32)
+    val under = screen.read_pixels_region_raw(left as i32, top as i32, w as i32, h as i32)
+    val alone = gnp_config(w, h, 0, 0, w, h, radius, filter, light, gradient)
+    val reference = engine2d_draw_ir_glass_material_pixels_indexed_tail(under, alone)
+    engine2d_glass_memo_clear()
+    val glass = engine2d_draw_ir_glass_material_pixels_memo(under, alone)
+    val memo_wrong = gnp_differing(glass.pixels, reference)
+    screen.draw_image(left as i32, top as i32, w as i32, h as i32, reference)
+    val screen_reference = screen.read_pixels_region_raw(0, 0, GNP_W as i32, GNP_H as i32)
+    screen.draw_image(0, 0, GNP_W as i32, GNP_H as i32, before)
+    screen.draw_image(left as i32, top as i32, w as i32, h as i32, glass.pixels)
+    val screen_wrong = gnp_differing(screen.read_pixels_region_raw(0, 0, GNP_W as i32, GNP_H as i32), screen_reference)
+    engine2d_glass_memo_clear()
+    blur_wrong + pixel_wrong + memo_wrong + screen_wrong
+
+describe "Glass path of a compiled program":
+    it "tints an opaque surface through its tables, below their zero entry too":
+        val source = gnp_frame(0, false)
+        var out: [u32] = [0u32; GNP_W * GNP_H]
+        val tints: [u32] = [0x40FFFFFFu32; GNP_H]
+        # The interpreter has no usable slots and says so.
+        val usable = engine2d_blur_slot_shift() >= 0
+        for saturation in [0, 999, 1000, 1800, 3000]:
+            expect(engine2d_glass_tail_slots(source, out, GNP_W, GNP_H, 6, saturation, 0x80204060u32, tints)).to_equal(usable)
+
+    it "paints every kind of surface as the indexed path does":
+        # Every 11th case; 11 shares no factor with a dimension of the matrix,
+        # so each value of each dimension occurs.
+        var index: i64 = 0
+        var compared: i64 = 0
+        var wrong: i64 = 0
+        while index < GNP_CASES:
+            val bad = gnp_case(index)
+            if bad != 0:
+                wrong = wrong + 1
+                print("GLASS PATH case=" + index.to_text() + " wrong=" + bad.to_text())
+            compared = compared + 1
+            index = index + 11
+        expect(compared).to_equal(161)
+        expect(wrong).to_equal(0)
