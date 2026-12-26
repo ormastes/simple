@@ -1,0 +1,58 @@
+# Purpose and audience: pure unit spec for ssod config parsing, cleartext
+# loopback enforcement, TLS refusal, root refusal, and 0700 state dir check (D2 step e).
+# @req REQ-SSOD-D2-PROGRAM
+
+use std.spec.{describe, it, expect}
+use std.nogc_async_mut.net_service.program.{svc_ids_are_root}
+use app.ssod.config.{
+    ssod_config_parse, ssod_config_validate, ssod_state_dir_mode_ok, ssod_listen_allowed
+}
+
+val _VALID_CFG: text = "listen: [\"127.0.0.1:8443\"]\nstate_dir: \"/var/lib/ssod\"\nauth:\n  accounts: \"/etc/ssod/accounts.sdn\"\naudit:\n  path: \"/var/lib/ssod/audit.log\"\n"
+
+describe "ssod config and startup policy (D2 step e)":
+    it "parses a valid SvcConfig with defaults":
+        val cfg = ssod_config_parse(_VALID_CFG).unwrap()
+        expect(cfg.svc.listen.len()).to_equal(1)
+        expect(cfg.svc.state_dir).to_equal("/var/lib/ssod")
+        expect(cfg.max_memory_mb).to_equal(512)
+        expect(cfg.max_sessions).to_equal(4096)
+        expect(cfg.max_families).to_equal(4096)
+        expect(ssod_config_validate(cfg).is_ok()).to_equal(true)
+
+    it "rejects unknown keys":
+        val res = ssod_config_parse(_VALID_CFG + "bogus_key: 1\n")
+        expect(res.is_err()).to_equal(true)
+
+    it "refuses non-loopback listen addresses without tls.allow_cleartext":
+        expect(ssod_listen_allowed("127.0.0.1:8443", false)).to_equal(true)
+        expect(ssod_listen_allowed("[::1]:8443", false)).to_equal(true)
+        expect(ssod_listen_allowed("0.0.0.0:8443", false)).to_equal(false)
+        expect(ssod_listen_allowed("10.0.0.1:8443", false)).to_equal(false)
+        expect(ssod_listen_allowed("0.0.0.0:8443", true)).to_equal(true)
+        val cfg = ssod_config_parse("listen: [\"0.0.0.0:8443\"]\nstate_dir: \"/var/lib/ssod\"\nauth:\n  accounts: \"/etc/ssod/accounts.sdn\"\n").unwrap()
+        expect(ssod_config_validate(cfg).is_err()).to_equal(true)
+
+    it "permits non-loopback listen when tls.allow_cleartext is true":
+        val cfg = ssod_config_parse("listen: [\"0.0.0.0:8443\"]\nstate_dir: \"/var/lib/ssod\"\nauth:\n  accounts: \"/etc/ssod/accounts.sdn\"\ntls:\n  allow_cleartext: true\n").unwrap()
+        expect(ssod_config_validate(cfg).is_ok()).to_equal(true)
+
+    it "refuses TLS config until TLS support lands":
+        val cfg = ssod_config_parse(_VALID_CFG + "tls:\n  cert: \"/a.pem\"\n  key: \"/a.key\"\n  required: true\n").unwrap()
+        expect(ssod_config_validate(cfg).is_err()).to_equal(true)
+
+    it "rejects out-of-range max_sessions and max_memory_mb":
+        val cfg = ssod_config_parse(_VALID_CFG + "max_sessions: 8192\n").unwrap()
+        expect(ssod_config_validate(cfg).is_err()).to_equal(true)
+        val cfg2 = ssod_config_parse(_VALID_CFG + "max_memory_mb: 8\n").unwrap()
+        expect(ssod_config_validate(cfg2).is_err()).to_equal(true)
+
+    it "accepts only 0700 state directory mode and refuses root real or effective uid":
+        expect(ssod_state_dir_mode_ok(0o700)).to_equal(true)
+        expect(ssod_state_dir_mode_ok(0o755)).to_equal(false)
+        expect(ssod_state_dir_mode_ok(0o777)).to_equal(false)
+        expect(ssod_state_dir_mode_ok(0o750)).to_equal(false)
+        expect(svc_ids_are_root(0u32, 0u32)).to_equal(true)
+        expect(svc_ids_are_root(0u32, 1000u32)).to_equal(true)
+        expect(svc_ids_are_root(1000u32, 0u32)).to_equal(true)
+        expect(svc_ids_are_root(1000u32, 1000u32)).to_equal(false)

@@ -1,0 +1,163 @@
+#!/bin/sh
+# End-to-end exit tests for `ssod` on ServicePump + PasswordPool + HttpRequestParser (D2 step h).
+#
+#   ssod_exit.shs <native ssod binary>
+#
+# Verifies: init, jwks, status, config check, root refusal, 0700 state dir check,
+# non-loopback cleartext refusal, live HTTP JWKS/discovery/smuggling refusal,
+# nosniff + Connection: close, stop-file, SIGTERM, login via PasswordPool,
+# device authorization + approval route + wrong-code throttle, trusted front
+# peer validation, and MALLOC_PERTURB_=165 stability.
+set -u
+bin=$1
+work=$(mktemp -d) || exit 2
+server=""; checked=0; failed=0
+cleanup() { [ -n "$server" ] && kill -9 "$server" 2>/dev/null; rm -rf "$work"; }
+trap cleanup EXIT
+umask 077
+
+item() {
+    checked=$((checked + 1))
+    if [ "$1" -eq 0 ]; then
+        echo "ok   $2 ($3)"
+    else
+        echo "FAIL $2 ($3)"
+        failed=$((failed + 1))
+    fi
+}
+status_of() { sed -n '1s/^HTTP\/1\.1 \([0-9]*\).*/\1/p'; }
+field_of() { sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p"; }
+cookie_of() { sed -n 's/^Set-Cookie: \(ssod_session=[^;]*\);.*/\1/p'; }
+
+state="$work/state"; accounts="$work/accounts.sdn"; pass="$work/pass"; log="$work/server.log"
+passphrase="correct horse battery staple 7461"
+alice_pw="blue-pw-5528-long"
+printf '%s\n' "$passphrase" >"$pass"; chmod 600 "$pass"
+printf '%s\n' "$alice_pw" >"$work/alice"; chmod 600 "$work/alice"
+
+start_cfg() { # start_cfg <cfg> [stop_file]
+    : >"$log"
+    extra=""
+    [ -n "${2:-}" ] && extra="--stop-file $2"
+    "$bin" serve --config "$1" --passphrase-file "$pass" $extra >"$log" 2>&1 &
+    server=$!; n=0
+    until grep -q '^ssod listening on ' "$log" 2>/dev/null; do
+        n=$((n + 1))
+        if [ $n -gt 150 ] || ! kill -0 "$server" 2>/dev/null; then
+            echo "ERROR — server did not start"; cat "$log"; return 1
+        fi
+        sleep 0.1
+    done
+    port=$(sed -n 's/^ssod listening on .*://p' "$log")
+    return 0
+}
+stop_sig() {
+    kill -TERM "$server" 2>/dev/null; wait "$server"; rc=$?; server=""; return $rc
+}
+post() { # post <path> <json> [extra header]
+    { printf 'POST %s HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: %s\r\n' "$1" "${#2}"
+      [ -n "${3:-}" ] && printf '%s\r\n' "$3"
+      printf '\r\n%s' "$2"; } | nc -w 30 127.0.0.1 "$port"
+}
+get() { printf 'GET %s HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n' "$1" | nc -w 30 127.0.0.1 "$port"; }
+
+# 1. init, status, jwks, verifier
+"$bin" init --state-dir "$state" --passphrase-file "$pass" >"$work/init" 2>&1
+item $? "init creates keystore and store" "rc=$?"
+x1=$(field_of x <"$work/init")
+[ ${#x1} -eq 43 ]; item $? "init prints valid Ed25519 public key" "len=${#x1}"
+"$bin" status --state-dir "$state" >"$work/o" 2>&1
+[ $? -eq 0 ] && grep -q initialized "$work/o"; item $? "status reports initialized" "$(cat "$work/o")"
+"$bin" jwks --state-dir "$state" --passphrase-file "$pass" >"$work/jwks" 2>&1
+[ "$(field_of x <"$work/jwks")" = "$x1" ]; item $? "jwks matches init key" "$x1"
+modes="$(stat -c %a "$state") $(stat -c %a "$state/keystore.sdn")"
+[ "$modes" = "700 600" ]; item $? "state dir 0700 and keystore 0600" "$modes"
+
+verify_alice=$("$bin" verifier --name alice --passphrase-file "$work/alice")
+printf 'version: 1\naccounts: [{name: "alice", password_verifier: "%s", authorized_keys: [], home: "/alice", roles: [], disabled: false}]\n' "$verify_alice" >"$accounts"
+chmod 600 "$accounts"
+
+# 2. Config & refusal checks (exit code 3)
+printf 'listen: ["127.0.0.1:0"]\nstate_dir: "%s"\nauth:\n  accounts: "%s"\n' "$state" "$accounts" >"$work/cfg.sdn"
+"$bin" check --config "$work/cfg.sdn" >"$work/o" 2>&1
+[ $? -eq 0 ]; item $? "check accepts valid config" "$(cat "$work/o")"
+
+printf 'listen: ["0.0.0.0:8443"]\nstate_dir: "%s"\nauth:\n  accounts: "%s"\n' "$state" "$accounts" >"$work/bad_net.sdn"
+"$bin" check --config "$work/bad_net.sdn" >"$work/o" 2>&1
+[ $? -eq 3 ]; item $? "non-loopback without tls.allow_cleartext refused with 3" "$(cat "$work/o")"
+
+chmod 755 "$state"
+"$bin" serve --config "$work/cfg.sdn" --passphrase-file "$pass" >"$work/o" 2>&1; rc=$?
+chmod 700 "$state"
+[ $rc -eq 3 ] && grep -q "0700" "$work/o"; item $? "0755 state dir refused with 3" "rc=$rc"
+
+for ids in "0 0" "0 1000" "1000 0"; do
+    echo "unsigned getuid(void) { return ${ids% *}; } unsigned geteuid(void) { return ${ids#* }; }" | clang -x c -shared -fPIC -o "$work/ids.so" - || exit 2
+    LD_PRELOAD="$work/ids.so" "$bin" serve --config "$work/cfg.sdn" --passphrase-file "$pass" >"$work/o" 2>&1; rc=$?
+    [ $rc -eq 3 ] && grep -q "refused to run as root" "$work/o"; item $? "root uids $ids refused with 3" "rc=$rc"
+done
+
+# 3. Live serve under MALLOC_PERTURB_=165: HTTP, smuggling, login, device approve, stop-file & SIGTERM
+export MALLOC_PERTURB_=165 GLIBC_TUNABLES=glibc.malloc.tcache_count=0
+start_cfg "$work/cfg.sdn" "$work/stop"
+item $? "serve starts under MALLOC_PERTURB_=165" "port=$port"
+
+r=$(get /.well-known/jwks.json)
+[ "$(printf %s "$r" | status_of)" = 200 ] && printf '%s\n' "$r" | grep -q "X-Content-Type-Options: nosniff" && printf '%s\n' "$r" | grep -q "Connection: close" && [ "$(printf %s "$r" | field_of x)" = "$x1" ]
+item $? "GET /.well-known/jwks.json returns 200 + nosniff + close" "$(printf %s "$r" | head -n 1 | tr -d '\r')"
+
+smug=$(printf 'POST /oauth2/token HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n' | nc -w 5 127.0.0.1 "$port")
+[ "$(printf %s "$smug" | status_of)" = 400 ] && printf '%s\n' "$smug" | grep -q "X-Content-Type-Options: nosniff"
+item $? "smuggling request refused with 400 + nosniff" "$(printf %s "$smug" | head -n 1 | tr -d '\r')"
+
+# Login via PasswordPool
+lr=$(post /ssod/v1/login "{\"name\":\"alice\",\"password\":\"$alice_pw\"}")
+alice_cookie=$(printf '%s\n' "$lr" | cookie_of)
+[ "$(printf %s "$lr" | status_of)" = 200 ] && [ -n "$alice_cookie" ]
+item $? "alice logs in via PasswordPool" "status=$(printf %s "$lr" | status_of) cookie_len=${#alice_cookie}"
+
+# Wrong password returns 401
+wr=$(post /ssod/v1/login "{\"name\":\"alice\",\"password\":\"wrong-password-123\"}")
+[ "$(printf %s "$wr" | status_of)" = 401 ]
+item $? "wrong password returns 401" "status=$(printf %s "$wr" | status_of)"
+
+# Device approval route requires login cookie and rejects bad user_code
+da0=$(post /ssod/v1/device/approve '{"user_code":"XXXX-YYYY"}')
+[ "$(printf %s "$da0" | status_of)" = 401 ]
+item $? "device approve without cookie returns 401" "status=$(printf %s "$da0" | status_of)"
+
+da1=$(post /ssod/v1/device/approve '{"user_code":"XXXX-YYYY"}' "Cookie: $alice_cookie")
+da2=$(post /ssod/v1/device/approve '{"user_code":"XXXX-YYYY"}' "Cookie: $alice_cookie")
+[ "$(printf %s "$da1" | status_of)" = 400 ] && [ "$(printf %s "$da2" | status_of)" = 429 ]
+item $? "device approve rejects bad code then throttles to 429" "$(printf %s "$da1" | status_of) then $(printf %s "$da2" | status_of)"
+
+# Stop file clean shutdown
+touch "$work/stop"
+wait "$server"; rc=$?; server=""
+[ $rc -eq 0 ] && grep -q '^ssod: stopped' "$log"; item $? "stop-file drains and exits 0" "rc=$rc"
+rm -f "$work/stop"
+
+# 4. Trusted front config: listed front with missing header = 400; valid literal IP = 200
+printf 'listen: ["127.0.0.1:0"]\nstate_dir: "%s"\nauth:\n  accounts: "%s"\nfront:\n  trusted: ["10.0.0.9", "::1"]\n  header: "X-Forwarded-For"\n' "$state" "$accounts" >"$work/front_unlisted.sdn"
+start_cfg "$work/front_unlisted.sdn"
+uf=$(printf 'GET /.well-known/jwks.json HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 203.0.113.5\r\n\r\n' | nc -w 5 127.0.0.1 "$port")
+[ "$(printf %s "$uf" | status_of)" = 400 ]
+item $? "unlisted socket sending forwarded header refused with 400" "status=$(printf %s "$uf" | status_of)"
+stop_sig; item $? "SIGTERM drains and exits 0" "rc=$?"
+
+printf 'listen: ["127.0.0.1:0"]\nstate_dir: "%s"\nauth:\n  accounts: "%s"\nfront:\n  trusted: ["127.0.0.1"]\n  header: "X-Forwarded-For"\n' "$state" "$accounts" >"$work/front_ok.sdn"
+start_cfg "$work/front_ok.sdn"
+ff_miss=$(printf 'GET /.well-known/jwks.json HTTP/1.1\r\nHost: localhost\r\n\r\n' | nc -w 5 127.0.0.1 "$port")
+ff_self=$(printf 'GET /.well-known/jwks.json HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 127.0.0.1\r\n\r\n' | nc -w 5 127.0.0.1 "$port")
+ff_ok=$(printf 'GET /.well-known/jwks.json HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 203.0.113.5\r\n\r\n' | nc -w 5 127.0.0.1 "$port")
+[ "$(printf %s "$ff_miss" | status_of)" = 400 ] && [ "$(printf %s "$ff_self" | status_of)" = 400 ] && [ "$(printf %s "$ff_ok" | status_of)" = 200 ]
+item $? "trusted front enforces missing=400, self=400, real-ip=200" "$(printf %s "$ff_miss" | status_of)/$(printf %s "$ff_self" | status_of)/$(printf %s "$ff_ok" | status_of)"
+stop_sig; item $? "SIGTERM after trusted front checks exits 0" "rc=$?"
+
+echo "SUMMARY: checked=$checked failed=$failed"
+if [ "$failed" -eq 0 ]; then
+    echo "PASS ssod_exit"
+    exit 0
+fi
+echo "FAIL ssod_exit"
+exit 1

@@ -1,0 +1,555 @@
+#![allow(primitive_api)] # pump clock milliseconds, slot indices and HTTP status codes
+# Decoupled HTTP front for `ssod` on ServicePump + HttpRequestParser (D2 step c).
+#
+# Memory invariant: NO SvcSession closure ever holds a reference to SsodHttpFront,
+# SsodServiceV1, or AuthorityStoreV1. Each slot owns a small SsodHttpSlotBox
+# (its incremental HttpRequestParser, peer bytes, state, and pending flag) and
+# pushes only its integer slot index to SsodPendingQueue. The pump's keep_hook
+# keeps only pending.slots and SsodServiceV1's small delta containers, so event
+# end cost stays O(1) in stored logins.
+
+use std.common.contracts.execution.simpleos_server_v1.{ServerLifecycleV1}
+use std.common.crypto.types.{crypto_text_to_bytes}
+use std.common.json.value.{json_value_field, json_value_text_or}
+use std.common.text_ascii.{text_from_bytes_pure}
+use std.common.text_bytes.{text_to_bytes}
+use std.nogc_async_mut.http_server.error.{HttpServerError, error_status_code}
+use std.nogc_async_mut.http_server.parser.{HttpRequestParser}
+use std.nogc_async_mut.http_server.types.{HttpRequestData}
+use std.nogc_async_mut.net_service.limits.{SvcLimits, svc_limits_default}
+use std.nogc_async_mut.net_service.password_pool.{PasswordAnswer}
+use std.nogc_async_mut.net_service.pump.{ServicePump}
+use std.nogc_async_mut.net_service.pump_types.{SvcAction, SvcDeadline, SvcPeer, SvcSession}
+use std.nogc_async_mut.service.event_reclaim.{EventReclaim, event_begin, event_end_keep}
+use std.nogc_sync_mut.security.ssod.login_sessions_v1.{SsodLoginAskV1}
+use app.ssod.service.{
+    SsodServiceV1, ssod_http_response, ssod_http_error, ssod_keep_service_deltas,
+    ssod_new_http_parser, ssod_has_duplicate_sensitive_headers, ssod_header_value,
+    ssod_cookie_value, ssod_parse_credentials_json, SSOD_COOKIE_FLAGS_V1, SSOD_RETRY_HEADER_V1
+}
+use app.ssod.trusted_front.{SsodTrustedFront, ssod_trusted_front_none, ssod_resolve_peer_v1}
+
+pub val SSOD_FRONT_MAX_FRAME_BYTES: i64 = 131072
+val _DEFAULT_MAX_CONNS: i64 = 128
+
+pub enum SsodSlotState:
+    Idle
+    Reading
+    Pending
+    WaitingPassword
+    PasswordDone
+    Closing
+
+pub fn ssod_password_answer_code(answer: PasswordAnswer) -> i64:
+    match answer:
+        case PasswordAnswer.Match: 1
+        case PasswordAnswer.NoMatch: 0
+        case PasswordAnswer.Busy: 2
+        case PasswordAnswer.Unavailable: 3
+        case PasswordAnswer.NoResult: 4
+        case PasswordAnswer.WorkerEnded: 5
+        case PasswordAnswer.Damaged: 6
+
+pub fn ssod_password_answer_from_code(code: i64) -> PasswordAnswer:
+    match code:
+        case 1: PasswordAnswer.Match
+        case 0: PasswordAnswer.NoMatch
+        case 2: PasswordAnswer.Busy
+        case 3: PasswordAnswer.Unavailable
+        case 5: PasswordAnswer.WorkerEnded
+        case 6: PasswordAnswer.Damaged
+        case _: PasswordAnswer.NoResult
+
+# Pure integer queue shared between slot sessions, late callback, and the front driver.
+# Holds NO reference to SsodServiceV1 or AuthorityStoreV1.
+pub class SsodPendingQueue:
+    slots: [i64]
+    # Flat pairs: job, answer_code.
+    late_jobs: [i64]
+
+    pub static fn new() -> SsodPendingQueue:
+        SsodPendingQueue(slots: [], late_jobs: [])
+
+    pub me push(slot: i64):
+        self.slots.push(slot)
+
+    pub me push_late(job: i64, answer: PasswordAnswer):
+        self.late_jobs.push(job)
+        self.late_jobs.push(ssod_password_answer_code(answer))
+
+    pub fn len() -> i64:
+        self.slots.len() as i64
+
+    pub fn late_len() -> i64:
+        (self.late_jobs.len() as i64) / 2
+
+    pub me clear():
+        self.slots.clear()
+
+    pub me clear_late():
+        self.late_jobs.clear()
+
+# Per-slot reusable box. Holds NO reference to SsodHttpFront, SsodServiceV1, or store.
+pub class SsodHttpSlotBox:
+    slot: i64
+    conn_id: i64
+    peer_bytes: [u8]
+    parser: HttpRequestParser
+    state: SsodSlotState
+    received_bytes: i64
+    pw_job: i64
+    pw_answer: i64
+
+    pub static fn new(slot: i64) -> SsodHttpSlotBox:
+        SsodHttpSlotBox(
+            slot: slot,
+            conn_id: 0,
+            peer_bytes: [],
+            parser: ssod_new_http_parser(),
+            state: SsodSlotState.Idle,
+            received_bytes: 0,
+            pw_job: 0,
+            pw_answer: 0
+        )
+
+    pub me reset_for_open(conn_id: i64, peer_addr: text):
+        self.conn_id = conn_id
+        self.peer_bytes.clear()
+        for b in peer_addr.bytes():
+            self.peer_bytes.push(b)
+        self.parser.discard_received()
+        self.state = SsodSlotState.Reading
+        self.received_bytes = 0
+        self.pw_job = 0
+        self.pw_answer = 0
+
+    pub me reset_for_close():
+        self.conn_id = 0
+        self.peer_bytes.clear()
+        self.parser.discard_received()
+        self.state = SsodSlotState.Idle
+        self.received_bytes = 0
+        self.pw_job = 0
+        self.pw_answer = 0
+
+    pub fn peer_addr() -> text:
+        text_from_bytes_pure(self.peer_bytes)
+
+# Tracks an in-flight password check outside all SvcSession closures.
+pub class SsodInFlightLogin:
+    job: i64
+    asked: SsodLoginAskV1
+    peer_addr: text
+    slot: i64
+    conn_id: i64
+
+# Class wrapper so keep_hook always traces the live entries array across reallocations.
+pub class SsodInFlightTable:
+    entries: [SsodInFlightLogin]
+
+    pub static fn new() -> SsodInFlightTable:
+        SsodInFlightTable(entries: [])
+
+    pub me push(entry: SsodInFlightLogin):
+        self.entries.push(entry)
+
+    pub fn len() -> i64:
+        self.entries.len() as i64
+
+    pub me take(job: i64) -> SsodInFlightLogin?:
+        var i = 0
+        while i < self.entries.len():
+            if self.entries[i].job == job:
+                val entry = self.entries[i]
+                val last = self.entries.len() - 1
+                if i != last:
+                    self.entries[i] = self.entries[last]
+                self.entries.pop()
+                return Some(entry)
+            i = i + 1
+        None
+
+pub fn ssod_front_limits_default() -> SvcLimits:
+    var limits = svc_limits_default()
+    limits.max_connections = _DEFAULT_MAX_CONNS
+    limits.max_connections_per_peer = 32
+    limits.preauth_deadline_ms = 30000
+    limits.idle_timeout_ms = 30000
+    limits.max_frame_bytes = SSOD_FRONT_MAX_FRAME_BYTES
+    limits.max_auth_attempts = 6
+    limits.max_send_queue_bytes = 65536
+    limits
+
+pub fn ssod_http_parse_error_response(err: HttpServerError) -> text:
+    val status = error_status_code(err)
+    val code = match status:
+        413: "request too large"
+        431: "header_too_large"
+        501: "unsupported_transfer_encoding"
+        _: "invalid_request"
+    ssod_http_error(status, code)
+
+fn _slot_on_open(box: SsodHttpSlotBox, peer: SvcPeer, _now: i64) -> [SvcAction]:
+    box.reset_for_open(peer.conn_id, peer.peer_addr)
+    []
+
+fn _slot_on_bytes(box: SsodHttpSlotBox, pending: SsodPendingQueue, data: [u8], _now: i64) -> [SvcAction]:
+    if box.state != SsodSlotState.Reading:
+        return []
+    box.received_bytes = box.received_bytes + (data.len() as i64)
+    if box.received_bytes > SSOD_FRONT_MAX_FRAME_BYTES:
+        box.state = SsodSlotState.Closing
+        return [
+            SvcAction.Send(text_to_bytes(ssod_http_error(413, "request too large"))),
+            SvcAction.Close("too_large")
+        ]
+    match box.parser.feed_bytes(data):
+        case Err(err):
+            box.state = SsodSlotState.Closing
+            [
+                SvcAction.Send(text_to_bytes(ssod_http_parse_error_response(err))),
+                SvcAction.Close("bad_request")
+            ]
+        case Ok(_):
+            if not box.parser.is_complete():
+                return []
+            if ssod_has_duplicate_sensitive_headers(box.parser.headers):
+                box.state = SsodSlotState.Closing
+                return [
+                    SvcAction.Send(text_to_bytes(ssod_http_error(400, "invalid_request"))),
+                    SvcAction.Close("bad_request")
+                ]
+            box.state = SsodSlotState.Pending
+            pending.push(box.slot)
+            [SvcAction.PauseRead(true)]
+
+fn _slot_on_deadline(box: SsodHttpSlotBox, why: SvcDeadline, _now: i64) -> [SvcAction]:
+    match why:
+        case SvcDeadline.Drain:
+            # Wait cleanly for an in-flight password check to finish during drain.
+            if box.state == SsodSlotState.Reading:
+                box.state = SsodSlotState.Closing
+                return [SvcAction.Close("draining")]
+            []
+        case SvcDeadline.InputEnd:
+            if box.state == SsodSlotState.Reading:
+                box.state = SsodSlotState.Closing
+                return [
+                    SvcAction.Send(text_to_bytes(ssod_http_error(400, "invalid_request"))),
+                    SvcAction.Close("truncated_request")
+                ]
+            []
+        case _: []
+
+fn _slot_on_password(box: SsodHttpSlotBox, pending: SsodPendingQueue, job: i64, answer: PasswordAnswer, _now: i64) -> [SvcAction]:
+    if box.state == SsodSlotState.WaitingPassword and box.pw_job == job:
+        box.pw_answer = ssod_password_answer_code(answer)
+        box.state = SsodSlotState.PasswordDone
+        pending.push(box.slot)
+    []
+
+# Built from a top-level function so closures can NEVER capture SsodHttpFront or SsodServiceV1.
+fn _make_slot_session(box: SsodHttpSlotBox, pending: SsodPendingQueue) -> SvcSession:
+    SvcSession(
+        on_open: \peer, now: _slot_on_open(box, peer, now),
+        on_bytes: \data, now: _slot_on_bytes(box, pending, data, now),
+        on_sent: \_bytes, _queued, _now: [],
+        on_deadline: \why, now: _slot_on_deadline(box, why, now),
+        on_child: \_event, _now: [],
+        on_password: \job, answer, now: _slot_on_password(box, pending, job, answer, now),
+        on_close: \_reason, _now: box.reset_for_close(),
+        pending_frame_bytes: \: box.received_bytes
+    )
+
+# Keep hook passed to ServicePump.new_with_keep. Must allocate nothing.
+fn _keep_front_and_service(reclaim: EventReclaim, pending: SsodPendingQueue, in_flight: SsodInFlightTable, service: SsodServiceV1):
+    event_end_keep(reclaim, pending)
+    event_end_keep(reclaim, in_flight)
+    if service.server.store.lasting:
+        event_end_keep(reclaim, service)
+    else:
+        ssod_keep_service_deltas(reclaim, service)
+
+fn _reply_actions(reply: text, reason: text) -> [SvcAction]:
+    [SvcAction.Send(text_to_bytes(reply)), SvcAction.Close(reason)]
+
+fn _is_json_content_type(req: HttpRequestData) -> bool:
+    ssod_header_value(req.headers, "content-type").split(";")[0].trim().to_lower() == "application/json"
+
+pub class SsodHttpFront:
+    boxes: [SsodHttpSlotBox]
+    pending: SsodPendingQueue
+    in_flight: SsodInFlightTable
+    next_job: i64
+    late_discarded: i64
+    use_password_pool: bool
+    trusted_front: SsodTrustedFront
+
+    pub static fn new(slot_count: i64) -> SsodHttpFront:
+        var boxes: [SsodHttpSlotBox] = []
+        var i: i64 = 0
+        while i < slot_count:
+            boxes.push(SsodHttpSlotBox.new(i))
+            i = i + 1
+        SsodHttpFront(
+            boxes: boxes,
+            pending: SsodPendingQueue.new(),
+            in_flight: SsodInFlightTable.new(),
+            next_job: 1,
+            late_discarded: 0,
+            use_password_pool: true,
+            trusted_front: ssod_trusted_front_none()
+        )
+
+    pub me set_trusted_front(front: SsodTrustedFront):
+        self.trusted_front = front
+
+    pub fn pending_count() -> i64:
+        self.pending.len()
+
+    pub fn in_flight_count() -> i64:
+        self.in_flight.len()
+
+    pub fn session_for(slot: i64) -> SvcSession:
+        _make_slot_session(self.boxes[slot], self.pending)
+
+    # Pure late callback that captures only the integer SsodPendingQueue.
+    pub fn late_callback() -> fn(i64, i64, PasswordAnswer, i64) -> ():
+        val pending = self.pending
+        \_conn_id, job, answer, _now: pending.push_late(job, answer)
+
+    pub fn make_pump(service: SsodServiceV1, limits: SvcLimits, lifecycle: ServerLifecycleV1) -> ServicePump:
+        val boxes = self.boxes
+        val pending = self.pending
+        val in_flight = self.in_flight
+        var pump = ServicePump.new_with_keep(
+            "ssod",
+            limits,
+            lifecycle,
+            \slot: _make_slot_session(boxes[slot], pending),
+            \reclaim: _keep_front_and_service(reclaim, pending, in_flight, service)
+        )
+        pump.preallocate_slots(limits.max_connections)
+        pump
+
+    # Handles one slot whose parser completed (synchronous path for non-pool requests).
+    pub me handle_slot_request(slot: i64, service: SsodServiceV1, wall_ms: i64) -> text:
+        val box = self.boxes[slot]
+        var req = box.parser.to_request(box.peer_addr())
+        match ssod_resolve_peer_v1(self.trusted_front, req.peer_addr, req.headers):
+            case Err(code):
+                service.audit_peer_v1("forwarded-peer", req.peer_addr, "", code, "denied", wall_ms)
+                box.state = SsodSlotState.Closing
+                return ssod_http_error(400, code)
+            case Ok(real_peer):
+                req.peer_addr = real_peer
+        val _seen = service.see_time_v1(wall_ms)
+        val place = service.early_parsed(req, wall_ms)
+        val reply = if place >= 0: service.fixed[place] else: service.answer_parsed(req, wall_ms)
+        box.state = SsodSlotState.Closing
+        reply
+
+    # Removes and returns the in-flight login record for `job`, if present.
+    me _take_in_flight(job: i64) -> SsodInFlightLogin?:
+        self.in_flight.take(job)
+
+    # Dispatches a Pending slot: login starts a PasswordPool check via CheckPassword
+    # when use_password_pool is true; all other routes answer immediately after saving.
+    pub me dispatch_slot(slot: i64, service: SsodServiceV1, pump_now_ms: i64, wall_ms: i64) -> [SvcAction]:
+        val box = self.boxes[slot]
+        var req = box.parser.to_request(box.peer_addr())
+        match ssod_resolve_peer_v1(self.trusted_front, req.peer_addr, req.headers):
+            case Err(code):
+                service.audit_peer_v1("forwarded-peer", req.peer_addr, "", code, "denied", wall_ms)
+                box.state = SsodSlotState.Closing
+                return _reply_actions(ssod_http_error(400, code), "bad_forwarded_peer")
+            case Ok(real_peer):
+                req.peer_addr = real_peer
+        val _seen = service.see_time_v1(wall_ms)
+        if self.use_password_pool and req.method == "POST" and req.path == "/ssod/v1/login":
+            return self._begin_login(box, req, service, pump_now_ms, wall_ms)
+        val place = service.early_parsed(req, wall_ms)
+        val reply = if place >= 0: service.fixed[place] else: service.answer_parsed(req, wall_ms)
+        box.state = SsodSlotState.Closing
+        _reply_actions(reply, "done")
+
+    me _begin_login(box: SsodHttpSlotBox, req: HttpRequestData, service: SsodServiceV1, pump_now_ms: i64, wall_ms: i64) -> [SvcAction]:
+        if service.server.store_failed_v1():
+            box.state = SsodSlotState.Closing
+            return _reply_actions(ssod_http_error(503, "store_unavailable"), "store_unavailable")
+        if service.seen_ms == 0:
+            box.state = SsodSlotState.Closing
+            return _reply_actions(ssod_http_error(503, "clock_wrong"), "clock_wrong")
+        if not _is_json_content_type(req):
+            box.state = SsodSlotState.Closing
+            return _reply_actions(ssod_http_error(415, "application/json required"), "bad_type")
+        if not service.accounts_ok:
+            box.state = SsodSlotState.Closing
+            return _reply_actions(ssod_http_error(503, "accounts_unavailable"), "accounts_unavailable")
+        if service.crowded:
+            box.state = SsodSlotState.Closing
+            return _reply_actions(ssod_http_error(503, "no_memory_for_new_sessions"), "crowded")
+        val fields = match ssod_parse_credentials_json(req.body):
+            case Some(given): given
+            case None:
+                box.state = SsodSlotState.Closing
+                return _reply_actions(ssod_http_error(400, "invalid_request"), "bad_request")
+        val name = json_value_text_or(json_value_field(fields, "name"), "")
+        val password = crypto_text_to_bytes(json_value_text_or(json_value_field(fields, "password"), ""))
+        val device_cookie = ssod_cookie_value(req.headers, "ssod_device")
+        val now_ms = if wall_ms > service.seen_ms: wall_ms else: service.seen_ms
+        match service.logins.ask_password_v1(service.accounts, service.throttle, name, req.peer_addr, device_cookie, now_ms):
+            case Err(_):
+                box.state = SsodSlotState.Closing
+                _reply_actions(ssod_http_error(429, "too_many_attempts"), "throttled")
+            case Ok(asked):
+                val job = self.next_job
+                self.next_job = self.next_job + 1
+                self.in_flight.push(SsodInFlightLogin(
+                    job: job,
+                    asked: asked,
+                    peer_addr: req.peer_addr,
+                    slot: box.slot,
+                    conn_id: box.conn_id
+                ))
+                box.pw_job = job
+                box.state = SsodSlotState.WaitingPassword
+                # SetDeadline(pump_now_ms) wakes pump._wait() immediately so the worker starts without polling delay.
+                [SvcAction.CheckPassword(job, asked.verifier, password), SvcAction.SetDeadline(pump_now_ms)]
+
+    # Finishes a login after PasswordPool replies (using current accounts!).
+    pub me finish_slot_password(slot: i64, service: SsodServiceV1, wall_ms: i64) -> text:
+        val box = self.boxes[slot]
+        val job = box.pw_job
+        val answer = ssod_password_answer_from_code(box.pw_answer)
+        box.state = SsodSlotState.Closing
+        val entry = match self._take_in_flight(job):
+            case Some(found): found
+            case None: return ssod_http_error(503, "login_busy")
+        self._complete_password(entry, answer, service, wall_ms)
+
+    me _complete_password(entry: SsodInFlightLogin, answer: PasswordAnswer, service: SsodServiceV1, wall_ms: i64) -> text:
+        if service.server.store_failed_v1():
+            return ssod_http_error(503, "store_unavailable")
+        val time = match service.server.observe_clock_v1(wall_ms / 1000):
+            case Ok(sec): sec
+            case Err(_): return ssod_http_error(503, "clock_wrong")
+        val now_ms = if wall_ms / 1000 == time: wall_ms else: time * 1000
+        val res = service.logins.told_password_v1(service.accounts, service.throttle, entry.asked, answer, now_ms)
+        val reply = match res:
+            case Ok(cookie):
+                service.full_noted = false
+                val device = match service.logins.new_device_v1(entry.asked.account, now_ms):
+                    case Ok(made): made
+                    case Err(_): return ssod_http_error(503, "no_entropy")
+                if service.keep_devices_v1().is_err():
+                    return ssod_http_error(503, "store_unavailable")
+                service.audit_peer_v1("login", entry.peer_addr, entry.asked.account, "browser login", "ok", now_ms)
+                ssod_http_response(200, "application/json",
+                    "Set-Cookie: ssod_session=" + cookie + "; Path=/" + SSOD_COOKIE_FLAGS_V1 +
+                    "Set-Cookie: ssod_device=" + device + "; Path=/ssod/v1/login; Max-Age=15552000" + SSOD_COOKIE_FLAGS_V1,
+                    "{\"logged_in\":true}")
+            case Err(reason):
+                if reason == "SSOD_LOGIN_FULL":
+                    if not service.full_noted:
+                        service.full_noted = true
+                        service.audit_peer_v1("sessions-full", entry.peer_addr, entry.asked.account, "{service.logins.sessions.len()} browser logins are held", "refused", now_ms)
+                    ssod_http_response(503, "application/json", SSOD_RETRY_HEADER_V1, "{\"error\":\"no_room_for_new_sessions\"}")
+                elif reason == "SSOD_LOGIN_BUSY":
+                    ssod_http_error(503, "login_busy")
+                elif reason == "SSOD_LOGIN_THROTTLED":
+                    service.audit_peer_v1("login", entry.peer_addr, entry.asked.account, "browser login", "throttled", now_ms)
+                    ssod_http_error(429, "too_many_attempts")
+                else:
+                    service.audit_peer_v1("login", entry.peer_addr, entry.asked.account, "browser login", "denied", now_ms)
+                    ssod_http_error(401, "login_failed")
+        service.audit_notices_v1(now_ms)
+        if service.server.save_v1().is_err():
+            return ssod_http_error(503, "store_unavailable")
+        reply
+
+    # Discards late password answers for ended connections; NoResult/Unavailable
+    # count for nobody, and no session is ever created for a closed socket.
+    pub me drain_late_answers(service: SsodServiceV1, wall_ms: i64) -> i64:
+        var handled: i64 = 0
+        var i = 0
+        while i + 1 < self.pending.late_jobs.len():
+            val job = self.pending.late_jobs[i]
+            val answer = ssod_password_answer_from_code(self.pending.late_jobs[i + 1])
+            i = i + 2
+            self.late_discarded = self.late_discarded + 1
+            handled = handled + 1
+            if val Some(entry) = self._take_in_flight(job):
+                match answer:
+                    case PasswordAnswer.NoResult | PasswordAnswer.Unavailable | PasswordAnswer.Busy:
+                        # Release any granted slot; counts for nobody.
+                        val _ignored = service.logins.told_password_v1(service.accounts, service.throttle, entry.asked, answer, wall_ms)
+                    case PasswordAnswer.Match:
+                        # Ended connection: discard match without creating a session.
+                        pass_do_nothing
+                    case _:
+                        # NoMatch / Damaged / WorkerEnded: still record against throttle so hanging up gives no free guesses.
+                        val _ignored = service.logins.told_password_v1(service.accounts, service.throttle, entry.asked, answer, wall_ms)
+        self.pending.clear_late()
+        handled
+
+    # Drains all queued requests and late password answers inside the pump's event scope.
+    pub me step_pending(pump: ServicePump, service: SsodServiceV1, wall_ms: i64) -> i64:
+        if self.pending.slots.len() == 0 and self.pending.late_jobs.len() == 0:
+            return 0
+        pump.batch_began = event_begin(pump.reclaim)
+        val now_pump = pump.now_ms()
+        var count: i64 = 0
+        var i = 0
+        while i < self.pending.slots.len():
+            val slot = self.pending.slots[i]
+            val box = self.boxes[slot]
+            if box.conn_id != 0:
+                val conn_id = box.conn_id
+                if box.state == SsodSlotState.Pending:
+                    val actions = self.dispatch_slot(slot, service, now_pump, wall_ms)
+                    pump.core.apply(conn_id, actions, now_pump)
+                    pump.core.settle(conn_id, now_pump)
+                    count = count + 1
+                elif box.state == SsodSlotState.PasswordDone:
+                    val reply = self.finish_slot_password(slot, service, wall_ms)
+                    pump.core.apply(conn_id, _reply_actions(reply, "done"), now_pump)
+                    pump.core.settle(conn_id, now_pump)
+                    count = count + 1
+            i = i + 1
+        self.pending.clear()
+        val _late = self.drain_late_answers(service, wall_ms)
+        self._end_scope(pump, service)
+        count
+
+    # Begins drain and waits cleanly for active connections and in-flight password checks.
+    pub me drain_with_pump(pump: ServicePump, service: SsodServiceV1, drain_timeout_ms: i64, now_wall_fn: fn() -> i64) -> Result<(), text>:
+        pump.begin_drain()
+        val end_ms = pump.now_ms() + drain_timeout_ms
+        while (pump.core.active > 0 or pump.core.passwords.is_working() or self.pending_count() > 0 or self.pending.late_len() > 0) and pump.now_ms() < end_ms:
+            val _r = pump.run_once(64, 50)
+            val _s = self.step_pending(pump, service, now_wall_fn())
+        val _receipt = pump.run_until_drained()?
+        if self.pending.late_len() > 0 or self.pending_count() > 0:
+            val _final = self.step_pending(pump, service, now_wall_fn())
+        Ok(())
+
+    me _end_scope(pump: ServicePump, service: SsodServiceV1):
+        var store = service.server.store
+        var logins = service.logins
+        val whole = store.lasting or not pump.batch_began
+        val workspace = logins.workspace
+        var lines = store.lines
+        val fixed = lines.fixed
+        if whole:
+            logins.workspace = None
+            lines.fixed = None
+        pump._end_scope()
+        if whole:
+            logins.workspace = workspace
+            lines.fixed = fixed
+            store.lasting = false
+
+export SsodHttpFront, SsodHttpSlotBox, SsodPendingQueue, SsodSlotState, SsodInFlightLogin, SsodInFlightTable
+export SSOD_FRONT_MAX_FRAME_BYTES, ssod_front_limits_default, ssod_http_parse_error_response
+export ssod_password_answer_code, ssod_password_answer_from_code

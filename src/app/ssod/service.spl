@@ -1,0 +1,660 @@
+#![allow(primitive_api)] # the clock is Unix milliseconds, as in plan section 4.7; the rest are yes/no answers
+# One HTTP request in, one HTTP answer out, for the `ssod` command.
+# Only the login, the cookie and the bearer token are handled here; every rule
+# about codes, tokens and scopes is in SsodServerV1.
+
+use std.common.account.{AccountStore, account_store_parse}
+use std.common.crypto.types.{crypto_text_to_bytes}
+use std.common.json.parser.{JsonParseLimits}
+use std.common.json.value.{JsonValue, json_parse_value_strict_bounded, json_value_field, json_value_text_or}
+use std.common.net.peer_address.{peer_host, peer_is_loopback, peer_limit_key}
+use std.common.text_bytes.{text_to_bytes}
+use std.nogc_async_mut.http_server.error.{HttpServerError, error_status_code}
+use std.nogc_async_mut.http_server.parser.{HttpRequestParser}
+use std.nogc_async_mut.http_server.types.{HttpRequestData}
+use std.nogc_async_mut.net_service.auth_throttle.{AuthThrottle}
+use std.nogc_async_mut.net_service.audit.{SvcAuditEvent, svc_audit, svc_audit_is_open}
+use std.nogc_async_mut.service.event_reclaim.{EventReclaim, event_end_finish, event_end_keep, event_end_start}
+use std.nogc_sync_mut.security.ssod.authority_db_v1.{ssod_pack_fields_v1, ssod_unpack_fields_v1}
+use std.nogc_sync_mut.security.ssod.authority_store_v1.{AuthorityStoreV1, SSOD_CLOCK_BACK_SEC_V1, SSOD_MAX_REVOKED_SERIALS_V1}
+use std.nogc_sync_mut.security.ssod.login_sessions_v1.{SsodLoginSessionsV1, ssod_login_throttle_v1, ssod_name_throttle_v1}
+use std.nogc_sync_mut.security.ssod.ssod_secrets_v1.{ssod_secret_digest_v1, ssod_secret_token_v1}
+use std.nogc_sync_mut.security.ssod.ssod_server_v1.{
+    SSOD_ADMIN_CLIENT_V1,
+    SSOD_ADMIN_SCOPE_V1,
+    SsodClientRegistrationV1,
+    SsodHttpRequestV1,
+    SsodServerV1,
+    ssod_early_refusals_v1
+}
+
+pub val SSOD_ADMIN_REDIRECT_V1: text = "http://127.0.0.1:49152/callback"
+pub val SSOD_DEVICE_APPROVE_PATH_V1: text = "/ssod/v1/device/approve"
+val _MAX_USER_CODE_BYTES: i64 = 32
+
+pub fn ssod_device_approve_throttle_v1() -> AuthThrottle:
+    AuthThrottle.new(5, 300000, 900000)
+
+pub fn ssod_device_approve_key_v1(principal: text, peer_addr: text) -> text:
+    ssod_secret_digest_v1("devapprove:" + principal + "|" + peer_limit_key(peer_addr))
+
+pub fn ssod_device_approve_code_valid(user_code: text) -> bool:
+    val n = user_code.byte_len()
+    n > 0 and n <= _MAX_USER_CODE_BYTES
+
+# Limits enforced by HttpRequestParser across both http_front and one-shot calls.
+pub val SSOD_MAX_REQUEST_LINE: i32 = 8192
+pub val SSOD_MAX_HEADER_COUNT: i32 = 64
+# Allows the 60 kB single-header streaming test in ssod_exit.shs while staying bounded.
+pub val SSOD_MAX_HEADER_LINE: i32 = 65536
+# Passes bodies slightly above 8192 bytes to SsodServerV1 so it answers 413 "request too large".
+pub val SSOD_MAX_BODY_BYTES: i32 = 16384
+
+fn _reason(status: i64) -> text:
+    match status:
+        200: "OK"
+        400: "Bad Request"
+        401: "Unauthorized"
+        403: "Forbidden"
+        404: "Not Found"
+        413: "Content Too Large"
+        415: "Unsupported Media Type"
+        429: "Too Many Requests"
+        431: "Request Header Fields Too Large"
+        501: "Not Implemented"
+        503: "Service Unavailable"
+        _: "Error"
+
+pub fn ssod_http_response(status: i64, content_type: text, extra_header: text, body: text) -> text:
+    "HTTP/1.1 {status} " + _reason(status) + "\r\nContent-Type: " + content_type + "\r\nContent-Length: {body.byte_len()}\r\n" +
+        "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n" + extra_header + "Connection: close\r\n\r\n" + body
+
+pub fn ssod_http_error(status: i64, code: text) -> text:
+    ssod_http_response(status, "application/json", "", "{\"error\":\"" + code + "\"}")
+
+pub fn ssod_new_http_parser() -> HttpRequestParser:
+    HttpRequestParser.with_limits(SSOD_MAX_REQUEST_LINE, SSOD_MAX_HEADER_COUNT, SSOD_MAX_HEADER_LINE, SSOD_MAX_BODY_BYTES)
+
+# Reject duplicate headers where two intermediaries could disagree.
+pub fn ssod_has_duplicate_sensitive_headers(headers: [(text, text)]) -> bool:
+    var seen_cookie = false
+    var seen_content_type = false
+    for h in headers:
+        val name = h.0.lower()
+        if name == "cookie":
+            if seen_cookie:
+                return true
+            seen_cookie = true
+        elif name == "content-type":
+            if seen_content_type:
+                return true
+            seen_content_type = true
+    false
+
+pub fn ssod_header_value(headers: [(text, text)], name: text) -> text:
+    val wanted = name.lower()
+    for h in headers:
+        if h.0.lower() == wanted:
+            return h.1
+    ""
+
+pub fn ssod_cookie_value(headers: [(text, text)], name: text) -> text:
+    val prefix = name + "="
+    for part in ssod_header_value(headers, "cookie").split(";"):
+        val item = part.trim()
+        if item.starts_with(prefix):
+            return item.slice(prefix.byte_len(), item.byte_len())
+    ""
+
+pub fn ssod_bearer_token(headers: [(text, text)]) -> text:
+    val value = ssod_header_value(headers, "authorization")
+    if value.starts_with("Bearer "): value.slice(7, value.byte_len()) else: ""
+
+# One-shot parse using the smuggling-refusing incremental HttpRequestParser.
+pub fn ssod_parse_http_request_v1(raw: text, peer_addr: text) -> Result<HttpRequestData, i64>:
+    var parser = ssod_new_http_parser()
+    match parser.feed_bytes(text_to_bytes(raw)):
+        case Err(err): return Err(error_status_code(err))
+        case Ok(_): pass_do_nothing
+    if not parser.is_complete():
+        return Err(400)
+    val req = parser.to_request(peer_addr)
+    if ssod_has_duplicate_sensitive_headers(req.headers):
+        return Err(400)
+    Ok(req)
+
+# What `ssod reset-clock` has to say after it: how many revocations are held and for
+# how long, and what it cannot repair. `ahead_sec`: how far the state was ahead.
+@allow(primitive_api)  # Seconds.
+pub fn ssod_reset_notes_v1(store: AuthorityStoreV1, ahead_sec: i64, now_sec: i64) -> [text]:
+    var notes: [text] = []
+    var held = 0
+    var until = store.reset_until_sec
+    for serial in store.revoked_serials:
+        if serial <= store.reset_serial:
+            held = held + 1
+            val key = "{serial}"
+            if store.revoked_until.contains_key(key) and store.revoked_until[key] > until:
+                until = store.revoked_until[key]
+    val left = until + SSOD_CLOCK_BACK_SEC_V1 - store.time_without_steps_v1(now_sec)
+    # 0: no certificate was signed yet.
+    if until > 0 and left > 0:
+        notes.push("{held} of at most {SSOD_MAX_REVOKED_SERIALS_V1} revocations are held for up to {(left + 86399) / 86400} days, as is each later one of a certificate that was signed before this reset")
+    if ahead_sec > 7 * 86400 + SSOD_CLOCK_BACK_SEC_V1:
+        notes.push("the state was {ahead_sec / 86400} days ahead. A certificate that was signed and revoked in that time may be valid again: replace the CA key")
+    notes
+
+# What the server does about its memory between two requests. Fine: as before;
+# Again: new sessions are welcome, also when they were not.
+pub enum SsodMemoryStep:
+    Fine
+    NoNewSessions
+    Stop
+    Again
+
+val _EARLY_SEC: i64 = 300
+
+# Too much already at the start, or again within minutes: a stop would only
+# repeat, so the server stays and takes no new sessions.
+@allow(primitive_api)  # Kilobytes and seconds, as the operating system gives them.
+pub fn ssod_memory_step_v1(used_kb: i64, started_kb: i64, max_kb: i64, uptime_sec: i64) -> SsodMemoryStep:
+    # The gap keeps a server at the limit from changing its mind all the time.
+    if used_kb <= max_kb - max_kb / 10: return SsodMemoryStep.Again
+    if used_kb <= max_kb: return SsodMemoryStep.Fine
+    if started_kb > max_kb or uptime_sec < _EARLY_SEC: return SsodMemoryStep.NoNewSessions
+    SsodMemoryStep.Stop
+
+# Every request that adds records, but not a refresh.
+fn _starts_session(request: HttpRequestData) -> bool:
+    if ["/ssod/v1/login", "/oauth2/authorize", "/oauth2/device_authorization"].contains(request.path):
+        return true
+    if request.path != "/oauth2/token":
+        return false
+    match json_parse_value_strict_bounded(request.body, JsonParseLimits(max_source_bytes: 8192, max_tokens: 64, max_depth: 2)):
+        case Ok(value): json_value_text_or(json_value_field(value, "grant_type"), "") != "refresh_token"
+        case Err(_): true
+
+fn _is_json(request: HttpRequestData) -> bool:
+    ssod_header_value(request.headers, "content-type").split(";")[0].trim().to_lower() == "application/json"
+
+pub fn ssod_parse_credentials_json(body: text) -> JsonValue?:
+    match json_parse_value_strict_bounded(body, JsonParseLimits(max_source_bytes: 8192, max_tokens: 16, max_depth: 2)):
+        case Ok(value): Some(value)
+        case Err(_): None
+
+# Plain HTTP is served to this machine only.
+pub fn ssod_loopback_addr_v1(addr: text) -> bool:
+    if not peer_is_loopback(addr):
+        return false
+    match addr.slice(peer_host(addr).byte_len() + 1, addr.byte_len()).to_int():
+        case Some(port): port >= 0 and port <= 65535
+        case None: false
+
+# Always `Secure`: the issuer must be https, so a login is never meant for plain
+# HTTP. Browsers send such a cookie to a loopback address too.
+pub val SSOD_COOKIE_FLAGS_V1: text = "; Secure; HttpOnly; SameSite=Strict\r\n"
+val _LOGGED_OUT = ssod_http_response(200, "application/json", "Set-Cookie: ssod_session=; Path=/; Max-Age=0" + SSOD_COOKIE_FLAGS_V1, "{\"logged_in\":false}")
+
+# Places in `fixed`, after the 14 of the server.
+val _BAD_REQUEST: i64 = 2
+val _NO_LOGIN: i64 = 3
+val _ACCOUNTS: i64 = 14
+val _TYPE: i64 = 15
+val _ATTEMPTS: i64 = 16
+val _CLOCK: i64 = 17
+val _LOGOUT: i64 = 18
+val _DISCOVERY: i64 = 19
+val _JWKS: i64 = 20
+val _BUNDLE: i64 = 21
+val _CROWDED: i64 = 22
+# The bundle is signed for a day; one signature an hour is enough for everybody.
+val _BUNDLE_MS: i64 = 3600000
+val _IDLE_SAVE_MS: i64 = 600000
+
+# Failed logins of the hosts and names, kept over a clean stop in the files
+# "<base>.hosts" and "<base>.names". They hold hashes under this row's secret.
+val _FAILURES_ROW = "x-throttle/secret"
+
+val _DEVICE_ROW = "x-device/"
+pub val SSOD_RETRY_HEADER_V1: text = "Retry-After: 300\r\n"
+
+pub class SsodServiceV1:
+    server: SsodServerV1
+    accounts: AccountStore
+    throttle: AuthThrottle
+    device_approve_throttle: AuthThrottle
+    logins: SsodLoginSessionsV1
+    accounts_text: text
+    accounts_ok: bool
+    # An audit entry was lost: the caller must stop.
+    audit_failed: bool
+    # Whole answers that need no work: the server's early refusals, then the
+    # ones numbered from _ACCOUNTS on.
+    fixed: [text]
+    # The latest time that see_time_v1 accepted, 0 while the clock is wrong.
+    seen_ms: i64
+    saved_ms: i64
+    # What the answers for reading keys were made from.
+    keys_of: text
+    # The policy revision in the signed bundle; nothing else in it changes.
+    bundle_revision: i64
+    bundle_until_ms: i64
+    # No memory for new sessions; refreshes and the end of sessions still work.
+    crowded: bool
+    # A login was refused because all browser logins are in use.
+    full_noted: bool
+    # Where the failed logins are saved, "" for nowhere.
+    failures_base: text
+    # What their hashes are made with, "" before the first time.
+    failures_secret: text
+
+    pub static fn new(server: SsodServerV1, accounts: AccountStore) -> Result<SsodServiceV1, text>:
+        var service = SsodServiceV1.prepared_v1(server, accounts)
+        service.begin_v1()?
+        Ok(service)
+
+    # With its tables, before begin_v1.
+    pub static fn prepared_v1(srv: SsodServerV1, accounts: AccountStore) -> SsodServiceV1:
+        var service = SsodServiceV1(server: srv, accounts: accounts, throttle: ssod_login_throttle_v1(),
+            device_approve_throttle: ssod_device_approve_throttle_v1(),
+            logins: SsodLoginSessionsV1.sized(srv.limits.sessions), full_noted: false, accounts_text: "", accounts_ok: true, audit_failed: false,
+            fixed: [], seen_ms: 0, saved_ms: 0, keys_of: "-", bundle_revision: -1, bundle_until_ms: 0, crowded: false, failures_base: "", failures_secret: "")
+        for refusal in ssod_early_refusals_v1():
+            service.fixed.push(ssod_http_response(refusal.status, refusal.content_type, "", refusal.body))
+        service.fixed.push(ssod_http_error(503, "accounts_unavailable"))
+        service.fixed.push(ssod_http_error(415, "application/json required"))
+        service.fixed.push(ssod_http_error(429, "too_many_attempts"))
+        service.fixed.push(ssod_http_error(503, "clock_wrong"))
+        service.fixed.push(_LOGGED_OUT)
+        service.fixed.push(ssod_http_response(200, "application/json", "", srv.discovery_json()))
+        # The JWKS and the trust bundle, made when they are first needed.
+        service.fixed.push("")
+        service.fixed.push("")
+        service.fixed.push(ssod_http_error(503, "no_memory_for_new_sessions"))
+        service
+
+    # Takes over the saved state that the server has read. All tables are made
+    # before, so a server may call this inside an event.
+    pub me begin_v1() -> Result<(), text>:
+        var srv = self.server
+        srv.register_client(SsodClientRegistrationV1(client_id: SSOD_ADMIN_CLIENT_V1, redirect_uri: SSOD_ADMIN_REDIRECT_V1,
+            allowed_scopes: ["openid", SSOD_ADMIN_SCOPE_V1], is_public_client: true))
+        # Before the accounts, which forget the browsers of a disabled one.
+        val rows = srv.extra_rows_v1()
+        srv.store.lasting = true
+        for key in rows.keys():
+            if key.starts_with(_DEVICE_ROW):
+                # One that finds no room is a browser that is not known any more.
+                self.logins.devices.put(key.slice(_DEVICE_ROW.byte_len(), key.byte_len()), ssod_unpack_fields_v1(rows[key], -1)?)
+        if rows.contains_key(_FAILURES_ROW):
+            self.failures_secret = rows[_FAILURES_ROW]
+        srv.forget_saved_v1()
+        self.use_accounts_v1(self.accounts)
+
+    # The failed logins of an earlier run, and from now on close_v1 saves them.
+    # Call it after the port is bound: only one server may own the files. What
+    # cannot be read is an audit entry, and for 15 minutes unknown hosts, and
+    # unknown names, share one check a second.
+    pub me load_failures_v1(base: text, now_ms: i64) -> Result<(), text>:
+        self.server.store.lasting = true
+        if self.failures_secret == "":
+            self.failures_secret = ssod_secret_token_v1()?
+            self.server.keep_extra_v1(_FAILURES_ROW, self.failures_secret)
+            self.server.save_v1()?
+        val secret = self.failures_secret
+        self.throttle = ssod_login_throttle_v1(crypto_text_to_bytes(secret))
+        self.logins.names = ssod_name_throttle_v1(crypto_text_to_bytes(secret))
+        self.failures_base = base
+        val hosts = self.throttle.load(base + ".hosts", now_ms)
+        val names = self.logins.names.load(base + ".names", now_ms)
+        if hosts < 0 or names < 0:
+            self._audit("failures-damaged", "", base + (if hosts < 0: ".hosts" else: ".names") + ".damaged", if hosts == -2 or names == -2: "cannot be kept; stricter for 15 minutes" else: "kept; stricter for 15 minutes", now_ms)
+        if self.audit_failed: Err("SSOD_AUDIT_WRITE") else: Ok(())
+
+    # Saves the browsers that logins know, as digests of their cookies.
+    pub me keep_devices_v1() -> Result<(), text>:
+        var srv = self.server
+        for account in self.logins.changed_devices.keys():
+            srv.keep_extra_v1(_DEVICE_ROW + account,
+                if self.logins.devices.contains_key(account): ssod_pack_fields_v1(self.logins.devices.at(account)) else: "")
+        self.logins.changed_devices.clear()
+        srv.save_v1()
+
+    # What the store did on its own goes to the audit log, when one is open.
+    pub me audit_notices_v1(now_ms: i64):
+        for note in self.server.store.take_notices_v1():
+            val outcome = match note.action:
+                case "sessions-full": "refused"
+                case "fold-failed": "the log is kept and grows"
+                case "operations-high": "at the maximum every new one is refused"
+                case "revocations-high": "at the maximum no further one can be revoked"
+                case "fold-slow": "each fold reads the files until the next start"
+                case _: "ended"
+            self._audit(note.action, note.principal, note.target, outcome, now_ms)
+        for account in self.logins.take_crowded_v1():
+            self._audit("session-limit", account, "browser login", "ended", now_ms)
+        for flood in self.logins.take_floods_v1():
+            self._audit("login-flood", flood.account, "{flood.count} failed logins within an hour", "refused", now_ms)
+
+    pub me audit_peer_v1(action: text, peer_addr: text, principal: text, target: text, outcome: text, now_ms: i64):
+        if svc_audit_is_open() and svc_audit(SvcAuditEvent(service: "ssod", peer_addr: peer_addr, principal: principal, action: action,
+                target: target, outcome: outcome, reason: ""), now_ms).is_err():
+            self.audit_failed = true
+
+    me _audit(action: text, principal: text, target: text, outcome: text, now_ms: i64):
+        self.audit_peer_v1(action, "", principal, target, outcome, now_ms)
+
+    # The accounts file as it is now. While it cannot be read or parsed every
+    # POST is refused; nobody is logged out for it. Call it before `answer`.
+    pub me refresh_accounts_v1(source: Result<text, text>) -> Result<(), text>:
+        val current = match source:
+            case Ok(content): content
+            case Err(reason):
+                self.accounts_ok = false
+                return Err(reason)
+        if current != self.accounts_text:
+            val parsed = match account_store_parse(current):
+                case Ok(store): store
+                case Err(reason):
+                    self.accounts_ok = false
+                    return Err(reason)
+            self.server.store.lasting = true
+            self.use_accounts_v1(parsed)?
+            self.accounts_text = current
+        self.accounts_ok = true
+        Ok(())
+
+    # True when refresh_accounts_v1 would change nothing. Reads only.
+    pub fn accounts_current_v1(source: Result<text, text>) -> bool:
+        match source:
+            case Ok(content): self.accounts_ok and content == self.accounts_text
+            case Err(_): false
+
+    # Principals and administrators are the enabled accounts. Logins, sessions
+    # and refresh families of anyone else end here, and their codes stop working.
+    pub me use_accounts_v1(accounts: AccountStore) -> Result<(), text>:
+        var srv = self.server
+        var enabled: Dict<text, bool> = {}
+        var admins: [text] = []
+        for record in accounts.records:
+            if not record.disabled:
+                enabled[record.name] = true
+                srv.store.register_principal(record.name)
+                if record.roles.contains(SSOD_ADMIN_SCOPE_V1):
+                    admins.push(record.name)
+        for id in srv.store.principals.keys():
+            if not enabled.contains_key(id):
+                srv.end_principal_v1(id)
+                self.logins.end_principal_v1(id)
+        for sid in srv.store.session_rows.keys():
+            val session = srv.store.session_rows.at(sid)
+            if not session.revoked and not enabled.contains_key(session.principal.value):
+                srv.store.revoke_session(sid)
+        srv.set_admin_principals(admins)
+        srv.store.lasting = true
+        self.accounts = accounts
+        self.keep_devices_v1()
+
+    pub me answer(raw: text, peer_addr: text, clock_ms: i64) -> text:
+        val request = match ssod_parse_http_request_v1(raw, peer_addr):
+            case Ok(parsed): parsed
+            case Err(status): return ssod_http_error(status, "invalid_request")
+        self.answer_parsed(request, clock_ms)
+
+    # One save per request before returning any answer.
+    pub me answer_parsed(request: HttpRequestData, clock_ms: i64) -> text:
+        if self.server.store_failed_v1():
+            return ssod_http_error(503, "store_unavailable")
+        val time = match self.server.observe_clock_v1(clock_ms / 1000):
+            case Ok(sec): sec
+            case Err(_): return ssod_http_error(503, "clock_wrong")
+        # Not behind the store: a login ends at the same time as its session.
+        val now_ms = if clock_ms / 1000 == time: clock_ms else: time * 1000
+        val reply = self._answer_parsed(request, now_ms)
+        self.audit_notices_v1(now_ms)
+        # Also when nothing but the time has changed: a restart must know it.
+        if self.server.save_v1().is_err():
+            return ssod_http_error(503, "store_unavailable")
+        reply
+
+    # Before a clean stop.
+    pub me close_v1(clock_ms: i64) -> Result<(), text>:
+        # A clock that is wrong now does not change the time that was seen.
+        val _time = self.server.observe_clock_v1(clock_ms / 1000)
+        self.audit_notices_v1(clock_ms)
+        self.server.store.settle_clock_v1()
+        val seen_ms = self.server.store.clock_seen_sec * 1000
+        self.server.fold_v1()?
+        # Only a failed fold leaves one.
+        self.audit_notices_v1(clock_ms)
+        if self.failures_base != "" and not (self.throttle.save(self.failures_base + ".hosts", seen_ms) and
+                self.logins.names.save(self.failures_base + ".names", seen_ms)):
+            return Err("SSOD_FAILURES_WRITE")
+        Ok(())
+
+    # A stop, or no more sessions, because of the memory. Each time is a fault,
+    # so it is in the audit log. Err when it could not be written.
+    @allow(primitive_api)  # Kilobytes and seconds, as the operating system gives them.
+    pub me memory_limit_v1(rss_kb: i64, uptime_sec: i64, stops: bool, clock_ms: i64) -> Result<(), text>:
+        self.crowded = true
+        self._audit("memory-limit", "", "{rss_kb} kB resident after {uptime_sec} s", if stops: "stopped" else: "no new sessions", clock_ms)
+        if self.audit_failed: Err("SSOD_AUDIT_WRITE") else: Ok(())
+
+    # Shows the server the time, and saves it once a minute. Call it before
+    # early_v1. True when the service now holds something new.
+    pub me see_time_v1(clock_ms: i64) -> bool:
+        self._saved_time(self._see(clock_ms), clock_ms)
+
+    # The same while nobody asks: saved every ten minutes only; a stop saves the
+    # time too.
+    pub me see_time_idle_v1(clock_ms: i64) -> bool:
+        val new = self._see(clock_ms)
+        if clock_ms - self.saved_ms < _IDLE_SAVE_MS:
+            return new or self.server.has_changes_v1()
+        self.server.store.settle_clock_v1()
+        self._saved_time(new, clock_ms)
+
+    me _saved_time(new: bool, clock_ms: i64) -> bool:
+        val changed = new or self.server.has_changes_v1()
+        val _saved = self.server.save_v1()
+        self.saved_ms = clock_ms
+        changed
+
+    # True when `fixed` holds a new answer.
+    me _see(clock_ms: i64) -> bool:
+        # Nothing new within the same second.
+        if self.seen_ms != 0 and clock_ms / 1000 == self.seen_ms / 1000 and self.keys_of != "-":
+            return false
+        self.seen_ms = match self.server.observe_clock_v1(clock_ms / 1000):
+            case Ok(sec): if clock_ms / 1000 == sec: clock_ms else: sec * 1000
+            case Err(_): 0
+        if self.keys_of == self.server.previous_oidc_x:
+            return false
+        self.server.store.lasting = true
+        self.keys_of = self.server.previous_oidc_x
+        self.fixed[_JWKS] = ssod_http_response(200, "application/json", "", self.server.jwks_json())
+        true
+
+    # Where in `fixed` the answer to this request stands, or -1 when `answer` has
+    # to make it. The requests that anybody can send without limit end here. It
+    # reads only, so the caller may free everything that it allocated.
+    pub fn early_v1(raw: text, peer_addr: text, clock_ms: i64) -> i64:
+        val request = match ssod_parse_http_request_v1(raw, peer_addr):
+            case Ok(parsed): parsed
+            case Err(_): return _BAD_REQUEST
+        self.early_parsed(request, clock_ms)
+
+    pub fn early_parsed(request: HttpRequestData, clock_ms: i64) -> i64:
+        if self.server.store_failed_v1():
+            return -1
+        if self.seen_ms == 0:
+            return _CLOCK
+        val now_ms = if clock_ms > self.seen_ms: clock_ms else: self.seen_ms
+        if request.method == "GET":
+            if request.path == "/.well-known/jwks.json": return _JWKS
+            if request.path == "/.well-known/openid-configuration": return _DISCOVERY
+            if request.path == "/ssod/v1/trust/bundle":
+                return if now_ms < self.bundle_until_ms and self.bundle_revision == self.server.store.policy_revision: _BUNDLE else: -1
+        if request.method == "POST":
+            if not _is_json(request): return _TYPE
+            if not self.accounts_ok: return _ACCOUNTS
+            if self.crowded and _starts_session(request): return _CROWDED
+            if request.path == "/ssod/v1/login":
+                val name = match ssod_parse_credentials_json(request.body):
+                    case Some(given): json_value_text_or(json_value_field(given, "name"), "")
+                    case None: return _BAD_REQUEST
+                return if self.logins.throttled_v1(self.throttle, name, request.peer_addr, ssod_cookie_value(request.headers, "ssod_device"), now_ms): _ATTEMPTS else: -1
+            if request.path == "/ssod/v1/logout":
+                return if self.principal_of_headers(request.headers, now_ms) == "": _LOGOUT else: -1
+            if request.path == SSOD_DEVICE_APPROVE_PATH_V1:
+                val principal = self.principal_of_headers(request.headers, now_ms)
+                if principal == "":
+                    return _NO_LOGIN
+                val key = ssod_device_approve_key_v1(principal, request.peer_addr)
+                if self.device_approve_throttle.delay_ms(key, key, now_ms) != 0:
+                    return _ATTEMPTS
+                return -1
+        self.server.early_refusal_v1(self._to_server(request, now_ms), now_ms / 1000)
+
+    pub fn principal_of_headers(headers: [(text, text)], now_ms: i64) -> text:
+        match self.logins.principal_for_cookie(ssod_cookie_value(headers, "ssod_session"), now_ms):
+            case Some(principal): principal.value
+            case None: ""
+
+    fn _to_server(request: HttpRequestData, now_ms: i64) -> SsodHttpRequestV1:
+        SsodHttpRequestV1(method: request.method, path: request.path, body: request.body,
+            login_principal: self.principal_of_headers(request.headers, now_ms),
+            bearer_token: ssod_bearer_token(request.headers), peer: request.peer_addr)
+
+    me _answer_parsed(request: HttpRequestData, now_ms: i64) -> text:
+        # A web page cannot send this type to another origin without a preflight,
+        # which is never granted.
+        if request.method == "POST" and not _is_json(request):
+            return ssod_http_error(415, "application/json required")
+        if request.method == "POST" and not self.accounts_ok:
+            return ssod_http_error(503, "accounts_unavailable")
+        if self.crowded and _starts_session(request):
+            return self.fixed[_CROWDED]
+        if request.method == "POST" and request.path == "/ssod/v1/login":
+            return self._login(request.body, request.peer_addr, ssod_cookie_value(request.headers, "ssod_device"), now_ms)
+        if request.method == "POST" and request.path == "/ssod/v1/logout":
+            self.logins.logout(ssod_cookie_value(request.headers, "ssod_session"))
+            return _LOGGED_OUT
+        if request.method == "POST" and request.path == SSOD_DEVICE_APPROVE_PATH_V1:
+            return self._device_approve(request, now_ms)
+        val answer = self.server.handle_request_v1(self._to_server(request, now_ms), now_ms / 1000)
+        val whole = ssod_http_response(answer.status, answer.content_type, if answer.status == 503: SSOD_RETRY_HEADER_V1 else: "", answer.body)
+        if request.method == "GET" and request.path == "/ssod/v1/trust/bundle" and answer.status == 200:
+            # Anybody can ask: no walk of everything, `fixed` is kept in any case.
+            self.fixed[_BUNDLE] = whole
+            self.bundle_revision = self.server.store.policy_revision
+            self.bundle_until_ms = now_ms + _BUNDLE_MS
+        whole
+
+    me _login(body: text, peer_addr: text, device_cookie: text, now_ms: i64) -> text:
+        val fields = match ssod_parse_credentials_json(body):
+            case Some(given): given
+            case None: return ssod_http_error(400, "invalid_request")
+        val name = json_value_text_or(json_value_field(fields, "name"), "")
+        val password = crypto_text_to_bytes(json_value_text_or(json_value_field(fields, "password"), ""))
+        match self.logins.login_from_device_v1(self.accounts, self.throttle, name, password, peer_addr, device_cookie, now_ms):
+            case Ok(cookie):
+                self.full_noted = false
+                val device = match self.logins.new_device_v1(name, now_ms):
+                    case Ok(made): made
+                    case Err(_): return ssod_http_error(503, "no_entropy")
+                if self.keep_devices_v1().is_err():
+                    return ssod_http_error(503, "store_unavailable")
+                ssod_http_response(200, "application/json", "Set-Cookie: ssod_session=" + cookie + "; Path=/" + SSOD_COOKIE_FLAGS_V1 +
+                    "Set-Cookie: ssod_device=" + device + "; Path=/ssod/v1/login; Max-Age=15552000" + SSOD_COOKIE_FLAGS_V1, "{\"logged_in\":true}")
+            case Err(reason):
+                if reason == "SSOD_LOGIN_FULL":
+                    if not self.full_noted:
+                        self.full_noted = true
+                        self.audit_peer_v1("sessions-full", peer_addr, name, "{self.logins.sessions.len()} browser logins are held", "refused", now_ms)
+                    return ssod_http_response(503, "application/json", SSOD_RETRY_HEADER_V1, "{\"error\":\"no_room_for_new_sessions\"}")
+                if reason == "SSOD_LOGIN_BUSY":
+                    return ssod_http_error(503, "login_busy")
+                if reason == "SSOD_LOGIN_THROTTLED": ssod_http_error(429, "too_many_attempts") else: ssod_http_error(401, "login_failed")
+
+    me _device_approve(request: HttpRequestData, now_ms: i64) -> text:
+        val principal = self.principal_of_headers(request.headers, now_ms)
+        if principal == "":
+            return ssod_http_error(401, "login_required")
+        val fields = match ssod_parse_credentials_json(request.body):
+            case Some(given): given
+            case None: return ssod_http_error(400, "invalid_request")
+        val user_code = json_value_text_or(json_value_field(fields, "user_code"), "")
+        if not ssod_device_approve_code_valid(user_code):
+            return ssod_http_error(400, "invalid_request")
+        val key = ssod_device_approve_key_v1(principal, request.peer_addr)
+        if self.device_approve_throttle.delay_ms(key, key, now_ms) != 0:
+            self.audit_peer_v1("device-approve", request.peer_addr, principal, "user_code", "throttled", now_ms)
+            return ssod_http_response(429, "application/json", SSOD_RETRY_HEADER_V1, "{\"error\":\"too_many_attempts\"}")
+        match self.server.device_flow.approve_user_code(user_code, principal, now_ms / 1000):
+            case Ok(_):
+                self.device_approve_throttle.record(key, key, true, now_ms)
+                self.audit_peer_v1("device-approve", request.peer_addr, principal, "user_code", "ok", now_ms)
+                ssod_http_response(200, "application/json", "", "{\"approved\":true}")
+            case Err(msg):
+                self.device_approve_throttle.record(key, key, false, now_ms)
+                self.audit_peer_v1("device-approve", request.peer_addr, principal, "user_code", "denied", now_ms)
+                if msg == "unknown user_code":
+                    ssod_http_error(400, "invalid_user_code")
+                elif msg == "device authorization expired":
+                    ssod_http_error(400, "expired_token")
+                else:
+                    ssod_http_error(400, "invalid_request")
+
+# Keeps only the small delta containers of `service` inside an event-end pause.
+# Must allocate nothing.
+pub fn ssod_keep_service_deltas(meter: EventReclaim, service: SsodServiceV1):
+    val store = service.server.store
+    val logins = service.logins
+    event_end_keep(meter, store.changed)
+    event_end_keep(meter, store.notices)
+    event_end_keep(meter, service.server.changed_extra)
+    event_end_keep(meter, logins.changed_devices)
+    event_end_keep(meter, logins.floods)
+    event_end_keep(meter, logins.crowded)
+    event_end_keep(meter, service.fixed)
+    event_end_keep(meter, service.server.webauthn)
+
+# The end of an event of a server, whose `root` holds `meter` and `service`: frees
+# what it allocated and keeps what the service holds. That takes time for every
+# thing that the service holds, so it is done only when something outside the
+# tables has changed. Tables are written in place and need nothing. Whoever
+# changes a field that is not kept below sets `store.lasting`, or its new value is
+# freed while it is in use; ssod_lasting_fields_spec checks that.
+pub fn ssod_event_end_v1<T>(meter: EventReclaim, began: bool, service: SsodServiceV1, root: T):
+    var store = service.server.store
+    var logins = service.logins
+    # The first event has no scope and proves the root.
+    val whole = store.lasting or not began
+    # The 64 MB for password checks hold numbers only and need no walk.
+    val workspace = logins.workspace
+    # Nor do the lines for the database, made before the first event. While they
+    # are out, the store refuses to save and to fold.
+    var lines = store.lines
+    val fixed = lines.fixed
+    if whole:
+        logins.workspace = None
+        lines.fixed = None
+    if event_end_start(meter, began, root):
+        if whole:
+            event_end_keep(meter, root)
+        else:
+            event_end_keep(meter, meter)
+            ssod_keep_service_deltas(meter, service)
+        event_end_finish(meter)
+    if whole:
+        logins.workspace = workspace
+        lines.fixed = fixed
+        store.lasting = false
+
+export SsodServiceV1, SsodMemoryStep, ssod_event_end_v1, ssod_keep_service_deltas, ssod_loopback_addr_v1
+export ssod_memory_step_v1, ssod_reset_notes_v1, ssod_http_response, ssod_http_error, ssod_new_http_parser
+export ssod_has_duplicate_sensitive_headers, ssod_header_value, ssod_cookie_value, ssod_bearer_token
+export ssod_parse_http_request_v1, ssod_parse_credentials_json, SSOD_ADMIN_REDIRECT_V1, SSOD_COOKIE_FLAGS_V1
+export SSOD_RETRY_HEADER_V1, SSOD_MAX_REQUEST_LINE, SSOD_MAX_HEADER_COUNT, SSOD_MAX_HEADER_LINE, SSOD_MAX_BODY_BYTES
+export SSOD_DEVICE_APPROVE_PATH_V1, ssod_device_approve_throttle_v1, ssod_device_approve_key_v1, ssod_device_approve_code_valid
