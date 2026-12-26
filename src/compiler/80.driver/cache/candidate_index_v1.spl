@@ -79,9 +79,11 @@ enum CandidateReplayStatusV1:
 
 struct CandidateReplayRequestV1:
     expected_key_digest: text
+    expected_producer_digest: text
     diagnostic_origin: text
     allowed_roots: [text]
     visible_modules: Dict<text, text>
+    expected_dependency_digests: [text]
     specialization_key: text
     payload: text
 
@@ -441,6 +443,9 @@ fn _dec_nat_until(data: text, start: i64, term_code: i64) -> _NatDecode:
             return _NatDecode(ok: true, value: value, next_pos: pos + 1)
         if code < 48 or code > 57:
             return _NatDecode(ok: false, value: 0, next_pos: start)
+        # Reject leading zeros (except literal "0") for canonical decoding.
+        if digits == 1 and value == 0:
+            return _NatDecode(ok: false, value: 0, next_pos: start)
         val digit = code - 48
         if value > 100000000:
             return _NatDecode(ok: false, value: 0, next_pos: start)
@@ -664,10 +669,32 @@ fn _replay_fail(
         specialization_key: specialization_key
     )
 
+fn _text_list_equal(a: [text], b: [text]) -> bool:
+    if a.len() != b.len():
+        return false
+    var i: i64 = 0
+    while i < a.len():
+        if a[i] != b[i]:
+            return false
+        i = i + 1
+    true
+
+fn _normalize_lookup_key_v1(key: text) -> text:
+    key.replace("\\", "/")
+
+fn _probe_lookup_key_v1(probe: ResolutionProbeV1) -> text:
+    "{probe.root_role}:{probe.module_name.replace("\\", "/")}"
+
 fn candidate_replay_v1(manifest: CandidateManifestV1, request: CandidateReplayRequestV1) -> CandidateReplayResultV1:
-    if request.expected_key_digest.trim() == "" or manifest.candidate_key_digest != request.expected_key_digest:
+    if not sha256_lower_hex_valid(request.expected_key_digest) or not sha256_lower_hex_valid(manifest.candidate_key_digest) or manifest.candidate_key_digest != request.expected_key_digest:
         return _replay_fail(
             CandidateReplayStatusV1.KeyMismatch("candidate key digest mismatch"),
+            false, false, request.diagnostic_origin, "", "", request.specialization_key
+        )
+
+    if request.expected_producer_digest.trim() == "" or manifest.producer_digest.trim() == "" or manifest.producer_digest != request.expected_producer_digest:
+        return _replay_fail(
+            CandidateReplayStatusV1.InvalidManifest("producer digest missing or mismatch"),
             false, false, request.diagnostic_origin, "", "", request.specialization_key
         )
 
@@ -703,32 +730,79 @@ fn candidate_replay_v1(manifest: CandidateManifestV1, request: CandidateReplayRe
                 false, false, request.diagnostic_origin, "", "", request.specialization_key
             )
 
-    if manifest.parse_digest == "" or manifest.semantic_digest == "" or manifest.action_digest == "" or manifest.artifact_digest == "" or not sha256_lower_hex_valid(manifest.payload_sha256):
+    if not sha256_lower_hex_valid(manifest.parse_digest) or not sha256_lower_hex_valid(manifest.semantic_digest) or not sha256_lower_hex_valid(manifest.action_digest) or not sha256_lower_hex_valid(manifest.artifact_digest) or not sha256_lower_hex_valid(manifest.payload_sha256):
         return _replay_fail(
             CandidateReplayStatusV1.InvalidManifest("missing or malformed manifest digest"),
             false, false, request.diagnostic_origin, "", "", request.specialization_key
         )
 
+    # Re-derive and verify all internal manifest digest bindings before trusting any field.
+    val expected_semantic = candidate_semantic_digest_v1(
+        manifest.parse_digest, manifest.probes, manifest.dependency_digests
+    )
+    if manifest.semantic_digest != expected_semantic:
+        return _replay_fail(
+            CandidateReplayStatusV1.InvalidManifest("manifest semantic_digest binding mismatch"),
+            false, false, request.diagnostic_origin, "", "", request.specialization_key
+        )
+    val expected_artifact = candidate_executable_digest_v1(
+        manifest.semantic_digest, manifest.specialization_key, manifest.producer_digest
+    )
+    if manifest.artifact_digest != expected_artifact:
+        return _replay_fail(
+            CandidateReplayStatusV1.InvalidManifest("manifest artifact_digest binding mismatch"),
+            false, false, request.diagnostic_origin, "", "", request.specialization_key
+        )
+    val expected_action = candidate_action_digest_v1(
+        manifest.candidate_key_digest, manifest.semantic_digest, manifest.specialization_key, manifest.producer_digest
+    )
+    if manifest.action_digest != expected_action:
+        return _replay_fail(
+            CandidateReplayStatusV1.InvalidManifest("manifest action_digest binding mismatch"),
+            false, false, request.diagnostic_origin, "", "", request.specialization_key
+        )
+
+    # Normalize Windows `\` to POSIX `/` in visible_modules keys so separators cannot bypass shadowing.
+    var norm_visible: Dict<text, text> = {}
+    for raw_key in request.visible_modules.keys():
+        val norm_key = _normalize_lookup_key_v1(raw_key)
+        val mod_val = request.visible_modules[raw_key]
+        if norm_visible.has(norm_key):
+            if norm_visible[norm_key] != mod_val:
+                return _replay_fail(
+                    CandidateReplayStatusV1.ProbeMismatch("ambiguous normalized module key: {norm_key}"),
+                    true, false, request.diagnostic_origin, manifest.parse_digest, "", request.specialization_key
+                )
+        norm_visible[norm_key] = mod_val
+
     for probe in manifest.probes:
-        val lookup_key = "{probe.root_role}:{probe.module_name}"
+        val lookup_key = _probe_lookup_key_v1(probe)
         if probe.resolved:
-            if not request.visible_modules.has(lookup_key):
+            if not norm_visible.has(lookup_key):
                 return _replay_fail(
                     CandidateReplayStatusV1.ProbeMismatch("positive probe missing: {lookup_key}"),
                     true, false, request.diagnostic_origin, manifest.parse_digest, "", request.specialization_key
                 )
-            val actual_digest = request.visible_modules[lookup_key]
+            val actual_digest = norm_visible[lookup_key]
             if actual_digest != probe.content_digest:
                 return _replay_fail(
                     CandidateReplayStatusV1.ProbeMismatch("positive probe digest changed: {lookup_key}"),
                     true, false, request.diagnostic_origin, manifest.parse_digest, "", request.specialization_key
                 )
         else:
-            if request.visible_modules.has(lookup_key):
+            if norm_visible.has(lookup_key):
                 return _replay_fail(
                     CandidateReplayStatusV1.ProbeMismatch("negative probe now resolves: {lookup_key}"),
                     true, false, request.diagnostic_origin, manifest.parse_digest, "", request.specialization_key
                 )
+
+    val sorted_manifest_deps = canonical_identity_sort_texts(manifest.dependency_digests)
+    val sorted_expected_deps = canonical_identity_sort_texts(request.expected_dependency_digests)
+    if not _text_list_equal(sorted_manifest_deps, sorted_expected_deps):
+        return _replay_fail(
+            CandidateReplayStatusV1.ProbeMismatch("dependency digests mismatch"),
+            true, false, request.diagnostic_origin, manifest.parse_digest, "", request.specialization_key
+        )
 
     if request.specialization_key != manifest.specialization_key:
         return _replay_fail(
@@ -743,9 +817,6 @@ fn candidate_replay_v1(manifest: CandidateManifestV1, request: CandidateReplayRe
             true, true, request.diagnostic_origin, manifest.parse_digest, manifest.semantic_digest, request.specialization_key
         )
 
-    val exec_digest = candidate_executable_digest_v1(
-        manifest.semantic_digest, manifest.specialization_key, manifest.producer_digest
-    )
     CandidateReplayResultV1(
         status: CandidateReplayStatusV1.Matched,
         reusable_parse: true,
@@ -754,7 +825,7 @@ fn candidate_replay_v1(manifest: CandidateManifestV1, request: CandidateReplayRe
         diagnostic_origin: request.diagnostic_origin,
         parse_digest: manifest.parse_digest,
         semantic_digest: manifest.semantic_digest,
-        executable_digest: exec_digest,
+        executable_digest: manifest.artifact_digest,
         specialization_key: manifest.specialization_key
     )
 

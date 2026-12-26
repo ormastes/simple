@@ -33,6 +33,7 @@ use compiler.driver.cache.action_index.action_index.{
     action_index_get, action_index_put
 }
 use std.crypto.sha256.{sha256_text}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
 use std.env.platform.{get_cache_location}
 
 # ============================================================================
@@ -91,13 +92,37 @@ fn result_manifest_digest(m: ResultManifest) -> text:
 # ============================================================================
 
 fn tier_router_backfill(tr: TierRouter, ns: CacheNamespace, action_digest: text, m: ResultManifest) -> bool:
+    if m.action_digest != action_digest:
+        return false
+    val digest = result_manifest_digest(m)
+    # Pre-check action-index conflict before touching L1 manifest or copying blobs.
+    match action_index_get(tr.l1_root, ns, action_digest):
+        case IndexLookupResult.Hit(existing):
+            if existing != digest:
+                return false
+        case IndexLookupResult.Miss:
+            pass_do_nothing
     for d in m.artifact_digests:
-        if not cas_has(tr.l1_root, d):
+        var have_verified = false
+        if cas_has(tr.l1_root, d):
+            match cas_get(tr.l1_root, d):
+                case Some(_):
+                    have_verified = true
+                case None:
+                    # Pre-existing L1 blob failed verification (corrupt or unreadable).
+                    return false
+        if not have_verified:
             val content = cas_get(tr.l2_root, d)
             match content:
                 case Some(bytes):
                     if cas_put(tr.l1_root, bytes) != d:
                         return false
+                    # Re-verify written blob so silently unreadable writes fail closed.
+                    match cas_get(tr.l1_root, d):
+                        case Some(_):
+                            pass_do_nothing
+                        case None:
+                            return false
                 case None:
                     # L2 artifact vanished/corrupt between the manifest hit
                     # and the copy — closure is broken, refuse the backfill.
@@ -106,7 +131,6 @@ fn tier_router_backfill(tr: TierRouter, ns: CacheNamespace, action_digest: text,
         return false
     if not result_manifest_put(tr.l1_root, action_digest, m):
         return false
-    val digest = result_manifest_digest(m)
     match action_index_put(tr.l1_root, ns, action_digest, digest):
         case IndexPutResult.Ok: return true
         case IndexPutResult.Conflict(existing, attempted): return false
@@ -195,8 +219,19 @@ enum TierL2PublishResult:
 fn tier_router_publish_l2(tr: TierRouter, action_digest: text, m: ResultManifest) -> TierL2PublishResult:
     if tr.l2_root == "":
         return TierL2PublishResult.L2Unavailable
-    if m.action_digest != action_digest:
+    if not sha256_lower_hex_valid(action_digest) or m.action_digest != action_digest:
         return TierL2PublishResult.ClosureIncomplete
+    for d in m.artifact_digests:
+        if not sha256_lower_hex_valid(d):
+            return TierL2PublishResult.ClosureIncomplete
+    val digest = result_manifest_digest(m)
+    # Pre-check action-index conflict before copying blobs or writing manifest.
+    match action_index_get(tr.l2_root, CacheNamespace.MachineLocal, action_digest):
+        case IndexLookupResult.Hit(existing):
+            if existing != digest:
+                return TierL2PublishResult.Conflict(existing, digest)
+        case IndexLookupResult.Miss:
+            pass_do_nothing
     for d in m.artifact_digests:
         var have_verified = false
         if cas_has(tr.l2_root, d):
@@ -210,11 +245,16 @@ fn tier_router_publish_l2(tr: TierRouter, action_digest: text, m: ResultManifest
                 case Some(bytes):
                     if cas_put(tr.l2_root, bytes) != d:
                         return TierL2PublishResult.ClosureIncomplete
+                    # Re-verify written blob so silently unreadable files cannot report PublishedL2.
+                    match cas_get(tr.l2_root, d):
+                        case Some(_):
+                            pass_do_nothing
+                        case None:
+                            return TierL2PublishResult.ClosureIncomplete
                 case None:
                     return TierL2PublishResult.ClosureIncomplete
     if not result_manifest_closure_complete(tr.l2_root, m):
         return TierL2PublishResult.ClosureIncomplete
-    val digest = result_manifest_digest(m)
     match action_index_put(tr.l2_root, CacheNamespace.MachineLocal, action_digest, digest):
         case IndexPutResult.Conflict(existing, attempted):
             return TierL2PublishResult.Conflict(existing, attempted)

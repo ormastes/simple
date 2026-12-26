@@ -12,6 +12,7 @@ verified L2 publication, closure rejection, and conflict detection.
 """
 
 use std.spec.*
+use std.crypto.sha256.{sha256_text}
 use compiler.driver.cache.cas_store.{
     ResultManifest, cas_open, cas_put, cas_get, cas_has,
     result_manifest_put
@@ -106,7 +107,8 @@ describe "tier_router_lookup exact-key fallthrough":
         expect(first_tag).to_equal("l2:act-l2")
         expect(cas_has(tr.l1_root, art)).to_equal(true)
 
-        val second = tier_router_lookup(tr, CacheNamespace.MachineLocal, "act-l2")
+        val second_router = TierRouter(workspace_root: tr.workspace_root, l1_root: tr.l1_root, l2_root: tr.l2_root, memo: {})
+        val second = tier_router_lookup(second_router, CacheNamespace.MachineLocal, "act-l2")
         val second_tag = match second:
             case TierLookupResult.HitL1(hm): "l1:{hm.action_digest}"
             case TierLookupResult.HitL2Backfilled(_): "l2"
@@ -149,9 +151,10 @@ describe "tier_router_publish and tier_router_publish_l2":
 
     it "publishes verified artifacts from L1 to L2 and serves another workspace":
         val tr1 = fresh_router("pub-l2-a")
+        val act_shared = sha256_text("act-shared")
         val art = cas_put(tr1.l1_root, "shared-l2-artifact")
-        val m = sample_manifest("act-shared", [art], "fp-shared")
-        val pub_l2 = tier_router_publish_l2(tr1, "act-shared", m)
+        val m = sample_manifest(act_shared, [art], "fp-shared")
+        val pub_l2 = tier_router_publish_l2(tr1, act_shared, m)
         val l2_ok = match pub_l2:
             case TierL2PublishResult.PublishedL2: true
             case _: false
@@ -160,7 +163,7 @@ describe "tier_router_publish and tier_router_publish_l2":
 
         val tr2 = fresh_router_with_l2("pub-l2-b", tr1.l2_root)
         expect(cas_has(tr2.l1_root, art)).to_equal(false)
-        val lookup = tier_router_lookup(tr2, CacheNamespace.MachineLocal, "act-shared")
+        val lookup = tier_router_lookup(tr2, CacheNamespace.MachineLocal, act_shared)
         val got = match lookup:
             case TierLookupResult.HitL2Backfilled(hm): hm.output_fingerprint
             case _: ""
@@ -169,9 +172,10 @@ describe "tier_router_publish and tier_router_publish_l2":
 
     it "returns L2Unavailable when l2_root is empty":
         val tr = fresh_router_with_l2("pub-l2-unavail", "")
+        val act_no_l2 = sha256_text("act-no-l2")
         val art = cas_put(tr.l1_root, "only-l1")
-        val m = sample_manifest("act-no-l2", [art], "fp-no-l2")
-        val res = tier_router_publish_l2(tr, "act-no-l2", m)
+        val m = sample_manifest(act_no_l2, [art], "fp-no-l2")
+        val res = tier_router_publish_l2(tr, act_no_l2, m)
         val is_unavail = match res:
             case TierL2PublishResult.L2Unavailable: true
             case _: false
