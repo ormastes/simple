@@ -640,6 +640,15 @@ pub(crate) fn refresh_module_global_root(env: &mut Env, root: &str) {
         }
         return;
     }
+    if env.scope().is_none() {
+        let owner = crate::interpreter::CURRENT_EXEC_MODULE
+            .with(|cell| cell.borrow().clone())
+            .unwrap_or_else(|| std::sync::Arc::from("<entry>"));
+        if let Some(current) = super::interpreter_state::owned_global(&owner, root) {
+            env.insert(root.to_string(), current);
+            return;
+        }
+    }
     if let Some(current) = MODULE_GLOBALS.with(|cell| cell.borrow().get(root).cloned()) {
         env.insert(root.to_string(), current);
     }

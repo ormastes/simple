@@ -13,7 +13,9 @@ use simple_parser::ast::{Argument, ClassDef, EnumDef, Expr, FunctionDef};
 use std::collections::HashMap;
 
 // Import from interpreter module (this file is included via #[path] from collections.rs)
-use super::super::super::{eval_arg, evaluate_expr, exec_block, Control, Enums, ImplMethods};
+use super::super::super::{eval_arg, Enums, ImplMethods};
+use super::super::lambda_body::eval_lambda_body;
+use crate::interpreter::interpreter_call::exec_function_with_values;
 
 /// Trust `.?`'s own presence decision instead of re-testing the payload's
 /// truthiness. `expr.?` (`Expr::ExistsCheck`) already evaluates to "the
@@ -69,35 +71,53 @@ impl<'a> OptionResultEvalContext<'a> {
     }
 }
 
-/// Helper: Apply a lambda to a value with the given environment and contexts
-/// Returns the result of evaluating the lambda body
+/// Call a lambda or a named function. Anything else is an error: it must not
+/// become a silent `nil`.
+pub(crate) fn call_callable(
+    func: Value,
+    args: &[Value],
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+    impl_methods: &ImplMethods,
+) -> Result<Value, CompileError> {
+    match func {
+        Value::Lambda {
+            params,
+            body,
+            env: captured,
+        } => {
+            let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&captured);
+            let mut local_env = Env::clone(&captured);
+            for (param, arg) in params.iter().zip(args) {
+                local_env.insert(param.clone(), arg.clone());
+            }
+            eval_lambda_body(&body, &mut local_env, functions, classes, enums, impl_methods)
+        }
+        Value::Function { def, captured_env, .. } => {
+            let mut call_env = Env::clone(&captured_env);
+            exec_function_with_values(&def, args, &mut call_env, functions, classes, enums, impl_methods)
+        }
+        other => Err(CompileError::semantic(format!(
+            "expected lambda or function argument, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
 fn apply_lambda_to_value(
     val: &Value,
-    lambda_arg: Value,
+    func: Value,
     ctx: &mut OptionResultEvalContext<'_>,
 ) -> Result<Value, CompileError> {
-    if let Value::Lambda {
-        params,
-        body,
-        env: captured,
-    } = lambda_arg
-    {
-        let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&captured);
-        let mut local_env = Env::clone(&captured);
-        if let Some(param) = params.first() {
-            local_env.insert(param.clone(), val.clone());
-        }
-        evaluate_expr(
-            &body,
-            &mut local_env,
-            ctx.functions,
-            ctx.classes,
-            ctx.enums,
-            ctx.impl_methods,
-        )
-    } else {
-        Ok(Value::Nil)
-    }
+    call_callable(
+        func,
+        std::slice::from_ref(val),
+        ctx.functions,
+        ctx.classes,
+        ctx.enums,
+        ctx.impl_methods,
+    )
 }
 
 /// Generic function to handle Option map/and_then operations on Some variant
@@ -216,24 +236,7 @@ pub(crate) fn eval_option_or_else(
         ctx.enums,
         ctx.impl_methods,
     )?;
-    if let Value::Lambda {
-        params: _,
-        body,
-        env: captured,
-    } = func_arg
-    {
-        let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&captured);
-        let mut local_env = Env::clone(&captured);
-        return evaluate_expr(
-            &body,
-            &mut local_env,
-            ctx.functions,
-            ctx.classes,
-            ctx.enums,
-            ctx.impl_methods,
-        );
-    }
-    Ok(Value::none())
+    call_callable(func_arg, &[], ctx.functions, ctx.classes, ctx.enums, ctx.impl_methods)
 }
 
 /// Option filter: if Some and predicate returns true, keep Some; else None
@@ -255,28 +258,17 @@ pub(crate) fn eval_option_filter(
                 ctx.enums,
                 ctx.impl_methods,
             )?;
-            if let Value::Lambda {
-                params,
-                body,
-                env: captured,
-            } = func_arg
-            {
-                let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&captured);
-                let mut local_env = Env::clone(&captured);
-                if let Some(param) = params.first() {
-                    local_env.insert(param.clone(), val.as_ref().clone());
-                }
-                let result = evaluate_expr(
-                    &body,
-                    &mut local_env,
-                    ctx.functions,
-                    ctx.classes,
-                    ctx.enums,
-                    ctx.impl_methods,
-                )?;
-                if is_condition_present(&body, &result) {
-                    return Ok(Value::some(val.as_ref().clone()));
-                }
+            let lambda_body = match &func_arg {
+                Value::Lambda { body, .. } => Some(body.clone()),
+                _ => None,
+            };
+            let result = apply_lambda_to_value(val.as_ref(), func_arg, ctx)?;
+            let keep = match lambda_body {
+                Some(body) => is_condition_present(&body, &result),
+                None => result.truthy(),
+            };
+            if keep {
+                return Ok(Value::some(val.as_ref().clone()));
             }
         }
     }
@@ -369,26 +361,7 @@ pub(crate) fn eval_result_or_else(
             ctx.enums,
             ctx.impl_methods,
         )?;
-        if let Value::Lambda {
-            params,
-            body,
-            env: captured,
-        } = func_arg
-        {
-            let _closure_origin = crate::interpreter::interpreter_module::ClosureOriginGuard::enter_closure(&captured);
-            let mut local_env = Env::clone(&captured);
-            if let Some(param) = params.first() {
-                local_env.insert(param.clone(), err_val.as_ref().clone());
-            }
-            return evaluate_expr(
-                &body,
-                &mut local_env,
-                ctx.functions,
-                ctx.classes,
-                ctx.enums,
-                ctx.impl_methods,
-            );
-        }
+        return apply_lambda_to_value(err_val.as_ref(), func_arg, ctx);
     }
     Ok(Value::err(Value::Nil))
 }
@@ -425,5 +398,19 @@ mod is_condition_present_tests {
         let cond = Expr::Integer(0);
         assert!(!is_condition_present(&cond, &Value::Int(0)));
         assert!(is_condition_present(&cond, &Value::Int(1)));
+    }
+
+    #[test]
+    fn call_callable_rejects_non_callable_value() {
+        let err = call_callable(
+            Value::Int(42),
+            &[Value::Int(1)],
+            &mut HashMap::new(),
+            &mut HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+        )
+        .expect_err("non-callable must error instead of returning nil");
+        assert!(err.to_string().contains("expected lambda or function argument"));
     }
 }

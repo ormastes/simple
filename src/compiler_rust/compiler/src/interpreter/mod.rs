@@ -214,6 +214,7 @@ pub use module_cache::{
 };
 pub(crate) use module_cache::{class_identity_matches, note_renamed_class, renamed_classes_present, class_name_owned_elsewhere, class_name_is_shared, scoped_shared_class_def, ambiguous_shared_class_owners, note_enum_owner, enum_name_owned_elsewhere, enum_name_is_shared, enum_name_declared, enum_declared_by, enum_static_key, shared_enum_statics_present, note_shared_enum_static, is_shared_enum_static, owner_module_def, class_slot_key, with_exec_owner, clear_owner_qualified_classes, enable_owner_qualified_classes};
 pub(crate) use module_cache::owned_class_candidates;
+pub(crate) use module_cache::{module_namespace_source, record_module_namespaces};
 pub use module_cache::clear_module_cache;
 pub use module_cache::{
     clear_probe_source_cache, probe_source_cache_compile_max, probe_source_cache_len, probe_source_cache_set_limit,

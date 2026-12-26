@@ -1,0 +1,71 @@
+# @cover src/compiler_rust/compiler/src/pipeline/module_loader.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Entry file calls names that it re-exports
+
+Covers `export use`, `pub use`, `export .. from`, aliases, facade re-exports,
+and glob re-exports when several loaded modules define the same name `pick`.
+Bug: entry_file_reexported_name_not_visible_to_own_calls_2026-12-24
+"""
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{process_run, file_write, file_delete, dir_create_all}
+
+val PKG = "test.fixtures.compiler.entry_reexport_binding"
+
+fn make_entry(imports: text, name: text) -> text:
+    "use " + PKG + ".one." + "{" + "one_only" + "}\n" +
+    "use " + PKG + ".two." + "{" + "two_only" + "}\n" +
+    "use " + PKG + ".three." + "{" + "three_only" + "}\n" +
+    imports + "\n\n" +
+    "struct Box1:\n" +
+    "    k: i64\n" +
+    "    fn get() -> i64:\n" +
+    "        " + name + "(self.k)\n\n" +
+    "fn plain() -> i64:\n" +
+    "    " + name + "(7)\n\n" +
+    "fn main():\n" +
+    "    val f = \\x: " + name + "(x)\n" +
+    "    print (plain() * 100 + Box1(k: 1).get() * 10 + f(1))\n"
+
+fn run_case(mode: text, idx: i64, imports: text, name: text) -> (text, text, i64):
+    dir_create_all("build")
+    val path = "build/_entry_reexport_repro_" + mode + "_" + idx.to_string() + ".spl"
+    file_write(path, make_entry(imports, name))
+    val res = process_run("env", ["SIMPLE_EXECUTION_MODE=" + mode, simple_binary(), "run", "--no-session-daemon", path])
+    file_delete(path)
+    res
+
+describe "entry file calls its own re-exported names":
+    it "resolves export use, pub use, export-from, alias, facade, and glob forms in the interpreter":
+        val forms = [
+            ["export use " + PKG + ".two." + "{" + "pick" + "}", "pick"],
+            ["pub use " + PKG + ".two." + "{" + "pick" + "}", "pick"],
+            ["export pick from " + PKG + ".two", "pick"],
+            ["export use " + PKG + ".two." + "{" + "pick as chosen" + "}", "chosen"],
+            ["export use " + PKG + ".facade." + "{" + "pick" + "}", "pick"],
+            ["export use " + PKG + ".facade2." + "{" + "pick" + "}", "pick"],
+            ["export use " + PKG + ".globbed." + "{" + "pick" + "}", "pick"],
+            ["export use " + PKG + ".facade.*", "pick"],
+            ["export use " + PKG + ".globbed.*", "pick"]
+        ]
+        var idx = 0
+        for form in forms:
+            val (out, err, code) = run_case("interpreter", idx, form[0], form[1])
+            expect(code).to_equal(0)
+            expect(out.trim()).to_equal("222")
+            idx = idx + 1
+
+    it "resolves representative re-export forms in the JIT too":
+        val forms = [
+            ["export use " + PKG + ".two." + "{" + "pick" + "}", "pick"],
+            ["pub use " + PKG + ".two." + "{" + "pick" + "}", "pick"],
+            ["export pick from " + PKG + ".two", "pick"],
+            ["export use " + PKG + ".facade.*", "pick"]
+        ]
+        var idx = 0
+        for form in forms:
+            val (out, err, code) = run_case("jit", idx, form[0], form[1])
+            expect(code).to_equal(0)
+            expect(out.trim()).to_equal("222")
+            idx = idx + 1

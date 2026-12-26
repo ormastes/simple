@@ -1,0 +1,72 @@
+# @cover src/compiler_rust/compiler/src/pipeline/module_loader.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: entry file re-export binding rejects ambiguity and keeps plain use precedence
+
+Verifies:
+- an entry file with no route to an ambiguous name is refused
+- two conflicting re-exports of different definitions are refused
+- a plain `use` beats a re-export of the same name regardless of order
+Bug: entry_file_reexported_name_not_visible_to_own_calls_2026-12-24
+"""
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{process_run, file_write, file_delete, dir_create_all}
+
+val PKG = "test.fixtures.compiler.entry_reexport_binding"
+
+fn make_entry(imports: text) -> text:
+    "use " + PKG + ".one." + "{" + "one_only" + "}\n" +
+    "use " + PKG + ".two." + "{" + "two_only" + "}\n" +
+    "use " + PKG + ".three." + "{" + "three_only" + "}\n" +
+    imports + "\n\n" +
+    "fn main():\n" +
+    "    print pick(1)\n"
+
+fn run_case(mode: text, idx: i64, imports: text) -> (text, text, i64):
+    dir_create_all("build")
+    val path = "build/_entry_reexport_prev_" + mode + "_" + idx.to_string() + ".spl"
+    file_write(path, make_entry(imports))
+    val res = process_run("env", ["SIMPLE_EXECUTION_MODE=" + mode, simple_binary(), "run", "--no-session-daemon", path])
+    file_delete(path)
+    res
+
+describe "entry file re-export ambiguity and precedence prevention":
+    it "refuses an entry file with no route to an ambiguous name":
+        val cases = [
+            "",
+            "export use " + PKG + ".one." + "{" + "one_only as again" + "}"
+        ]
+        var idx = 0
+        for imports in cases:
+            val (out, err, code) = run_case("interpreter", idx, imports)
+            expect(code).to_be_greater_than(0)
+            expect(err).to_contain("ambiguous call to `pick`")
+            idx = idx + 1
+
+    it "refuses two conflicting re-exports of the same name":
+        val cases = [
+            "export use " + PKG + ".one." + "{" + "pick" + "}\nexport use " + PKG + ".two." + "{" + "pick" + "}",
+            "export use " + PKG + ".one.*\nexport use " + PKG + ".two.*"
+        ]
+        var idx = 10
+        for imports in cases:
+            val (out, err, code) = run_case("interpreter", idx, imports)
+            expect(code).to_be_greater_than(0)
+            expect(err).to_contain("ambiguous call to `pick`")
+            idx = idx + 1
+
+    it "lets a plain use beat a re-export regardless of statement order":
+        val cases = [
+            "use " + PKG + ".two." + "{" + "pick" + "}\nexport use " + PKG + ".one." + "{" + "pick" + "}",
+            "export use " + PKG + ".one." + "{" + "pick" + "}\nuse " + PKG + ".two." + "{" + "pick" + "}"
+        ]
+        var idx = 20
+        for imports in cases:
+            val (out_i, err_i, code_i) = run_case("interpreter", idx, imports)
+            expect(code_i).to_equal(0)
+            expect(out_i.trim()).to_equal("2")
+            val (out_j, err_j, code_j) = run_case("jit", idx, imports)
+            expect(code_j).to_equal(0)
+            expect(out_j.trim()).to_equal("2")
+            idx = idx + 1

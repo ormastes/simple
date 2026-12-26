@@ -382,6 +382,20 @@ pub(super) fn eval_literal_expr(
                         }
                         return Ok(Some(live.unwrap_or_else(|| val.clone())));
                     }
+                    // Top-level frames (entry script and spec `it` bodies) carry
+                    // no GlobalScope, so `live_owned_global` returns `None`.
+                    // Prefer the executing module's own store (CURRENT_EXEC_MODULE,
+                    // else `<entry>`) over the bare-name flat map, which may hold
+                    // a same-named global updated last by an imported module.
+                    // Bug: seed_example_body_reads_same_named_list_of_import_2026-12-26.
+                    if env.scope().is_none() {
+                        let owner = crate::interpreter::CURRENT_EXEC_MODULE
+                            .with(|cell| cell.borrow().clone())
+                            .unwrap_or_else(|| Arc::from("<entry>"));
+                        if let Some(live) = crate::interpreter::owned_global(&owner, name) {
+                            return Ok(Some(live));
+                        }
+                    }
                     let live = MODULE_GLOBALS.with(|cell| cell.borrow().get(name).cloned());
                     if let Some(live) = live {
                         return Ok(Some(live));

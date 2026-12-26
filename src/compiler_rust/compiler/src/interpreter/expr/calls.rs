@@ -861,7 +861,10 @@ pub(super) fn eval_call_expr(
                         // Similar issue - Result variants need arguments, so field access doesn't work
                     }
 
-                    let shortcut_func = functions.get(field).cloned();
+                    let shortcut_func =
+                        crate::interpreter::interpreter_call::module_functions(module_name, field, functions)
+                            .map(|found| Arc::clone(&found[0]))
+                            .or_else(|| functions.get(field).cloned());
                     if shortcut_func.is_some() || classes.contains_key(field) {
                         // `Enum.Variant` is never a module path: when the
                         // receiver names an enum that declares `field` as a
