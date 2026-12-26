@@ -1,0 +1,83 @@
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/call_arity.spl
+# @req REQ-SSPEC-UNIT
+# Prevention for explicit_lambda_for_non_function_parameter_accepted_native_2026-12-24:
+# legitimate function-typed, generic (`T`), `any`, optional-function, and
+# type-alias callbacks must continue to lower and compile cleanly, while
+# non-function slots fail closed before native codegen.
+
+use std.spec.*
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_build, native_program_output}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.common.config.{Logger}
+
+val DECLS = """type IntOp = fn(i64) -> i64
+fn dbl(x: i64) -> i64: x * 2
+fn apply(f: fn(i64) -> i64, n: i64) -> i64: f(n)
+fn apply_alias(f: IntOp, n: i64) -> i64: f(n)
+fn same<T>(x: T) -> T: x
+fn take_any(x: any) -> i64: 1
+fn take_opt_fn(f: (fn(i64) -> i64)?, n: i64) -> i64:
+    if val cb = f:
+        return cb(n)
+    0
+struct Holder:
+    f: fn(i64) -> i64
+class C:
+    n: i64
+    fn ap(f: fn(i64) -> i64) -> i64: f(self.n)
+fn make_adder() -> fn(i64) -> i64:
+    return \x: x + 1
+"""
+
+fn hir_errors(name: text, body: text) -> text:
+    val parsed = parse_full_frontend(DECLS + body, name + ".spl", name, Logger(level: 0))
+    var lowering = HirLowering.with_filename(name + ".spl")
+    val _ = lowering.lower_module(parsed)
+    var msgs: [text] = []
+    for e in lowering.errors:
+        if not e.message.starts_with("[W-"):
+            msgs.push(e.message)
+    msgs.join("\n")
+
+describe "explicit lambda prevention: legitimate callback slots stay accepted":
+    it "accepts explicit lambdas for function, generic, any, alias, optional-fn, and field slots":
+        val body = """fn main():
+    val a = apply(\x: x + 1, 4)
+    val b = apply(fn(x: i64): x + 2, 4)
+    val c = apply_alias(\x: x * 3, 2)
+    val d = same(\x: x + 1)
+    val e = take_any(\x: x + 1)
+    val o = take_opt_fn(\x: x + 5, 2)
+    val f: fn(i64) -> i64 = \x: x + 1
+    var g: fn(i64) -> i64 = \x: x
+    g = \x: x + 2
+    val h1 = Holder(f: \x: x + 1)
+    val h2 = Holder(\x: x + 1)
+    val inst = C(n: 4)
+    val m = inst.ap(\x: x + 1)
+    val mk = make_adder()
+    val xs = [1, 2, 3].map(\x: x + 1).filter(\x: x > 2)
+    print "{a} {b} {c} {d(1)} {e} {o} {f(2)} {g(2)} {h1.f(1)} {h2.f(1)} {m} {mk(5)} {xs.len()}"
+"""
+        expect(hir_errors("el_prev_ok", body)).to_equal("")
+
+    it "rejects explicit lambdas inside branches and array literals typed as non-function":
+        val branch_err = hir_errors("el_prev_branch", "fn main():\n    val x: i64 = if true: 1 else: (\\y: y + 1)\n    print x\n")
+        expect(branch_err).to_contain("E-HIR-LAMBDA-001")
+
+        val arr_err = hir_errors("el_prev_arr", "fn main():\n    val xs: [i64] = [1, \\y: y + 1]\n    print xs.len()\n")
+        expect(arr_err).to_contain("E-HIR-LAMBDA-001")
+
+    if host_os() != "linux":
+        skip("native build rejects non-function explicit lambda and executes valid callback", "the link line uses Linux linker flags")
+    else:
+        it "native build rejects non-function explicit lambda and executes valid callback":
+            val bad = "fn dbl(x: i64) -> i64: x * 2\nfn main() -> i64:\n    print dbl(\\x: x + 1)\n    0\n"
+            expect(native_program_build(bad, "el_prev_native_bad")).to_contain("E-HIR-LAMBDA-001")
+
+            val good = "fn apply(f: fn(i64) -> i64, n: i64) -> i64: f(n)\nfn main() -> i64:\n    print apply(\\x: x + 1, 5)\n    0\n"
+            expect(native_program_output(good, "el_prev_native_good")).to_equal("6\n")
