@@ -134,7 +134,8 @@ fn compile_source_inventory_publication_readback_owned_v1(
         # or malformed captured pointer; never adopt another writer's owner.
         admitted = compile_source_inventory_read_at_pointer_v1(cache_root, pointer_content)
     compile_source_inventory_publication_readback_result_v1(
-        admitted, pointer_content, published_digest, expected_pointer_digest)
+        admitted, pointer_content, published_digest, expected_pointer_digest,
+        inventory.generation)
 
 # The raw immutable blob and SHA scratch never escape this scalar predicate.
 # A refused nested begin leaves the caller's active/paused scope untouched.
@@ -191,21 +192,48 @@ fn compile_source_inventory_publication_readback_v1(
 
 fn compile_source_inventory_publication_readback_result_v1(
     admitted: CompileSourceInventoryReadV1, pointer_content: text,
-    published_digest: text, expected_pointer_digest: text
+    published_digest: text, expected_pointer_digest: text,
+    published_generation: i64 = -1
 ) -> CompileSourceInventoryReadV1:
+    val pointer_sha = sha256_text(pointer_content)
     if not admitted.valid:
         return CompileSourceInventoryReadV1(false,
             "inventory-publication-readback-invalid:{admitted.reason}" +
             ";published_inventory_sha256={published_digest}" +
             ";expected_pointer_sha256={expected_pointer_digest}" +
-            ";readback_pointer_sha256={sha256_text(pointer_content)}" +
+            ";readback_pointer_sha256={pointer_sha}" +
             ";readback_inventory_sha256={admitted.digest}", "", nil)
     if admitted.digest != published_digest:
+        # Lockless publication can let a peer that observed the same prior
+        # pointer atomically replace CURRENT between our write and readback.
+        # Only a fully verified same- or newer-generation inventory at a
+        # changed pointer is retryable as superseded; invalid blobs, tampered
+        # pointers, unchanged pointers, direct readback callers, and older
+        # rollbacks still fail closed.
+        val pointer_changed = expected_pointer_digest == "" or pointer_sha != expected_pointer_digest
+        if published_generation >= 0 and pointer_changed:
+            if val readback_inv = admitted.inventory:
+                val readback_generation = readback_inv.generation
+                if readback_generation >= published_generation:
+                    val superseded = if readback_generation > published_generation:
+                        "publish-superseded-by-newer-generation"
+                    else:
+                        "publish-cursor-superseded"
+                    scv_admission_telemetry_record_retry_v1(1)
+                    return CompileSourceInventoryReadV1(false,
+                        "inventory-publication-digest-mismatch" +
+                        ";published_inventory_sha256={published_digest}" +
+                        ";expected_pointer_sha256={expected_pointer_digest}" +
+                        ";readback_pointer_sha256={pointer_sha}" +
+                        ";readback_inventory_sha256={admitted.digest}" +
+                        ";published_generation={published_generation}" +
+                        ";readback_generation={readback_generation}" +
+                        ";{superseded}", "", None)
         return CompileSourceInventoryReadV1(false,
             "inventory-publication-digest-mismatch" +
             ";published_inventory_sha256={published_digest}" +
             ";expected_pointer_sha256={expected_pointer_digest}" +
-            ";readback_pointer_sha256={sha256_text(pointer_content)}" +
+            ";readback_pointer_sha256={pointer_sha}" +
             ";readback_inventory_sha256={admitted.digest}", "", nil)
     admitted
 

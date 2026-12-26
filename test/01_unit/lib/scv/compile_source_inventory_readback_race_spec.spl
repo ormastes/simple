@@ -1,0 +1,176 @@
+# Focused regression spec for SCV inventory publication readback race.
+# Bug: scv_inventory_publication_readback_race_2026-12-26
+#
+# When two `simple` commands publish inventory generations concurrently in the
+# same project folder, the losing writer's post-write readback can see a valid
+# same- or newer-generation pointer written by the peer between
+# `file_atomic_write(CURRENT)` and the readback. The readback must classify
+# that valid concurrent write as superseded so lockless refresh retries cleanly,
+# while still failing closed on corrupt, missing, tampered, unchanged-pointer,
+# direct-reader, or rolled-back generations.
+use std.spec.*
+use std.common.crypto.sha256.{sha256_text}
+use std.io_runtime.{file_read}
+use compiler.driver.scv.compile_source_inventory.{
+    CompileSourceInventoryV1,
+    CompileSourceInventoryReadV1,
+    compile_source_inventory_apply_event_v1,
+    compile_source_inventory_digest_v1,
+    compile_source_inventory_git_event_v1,
+    compile_source_inventory_publication_readback_result_v1,
+    scv_admission_telemetry_reset_v1,
+    scv_admission_telemetry_snapshot_v1
+}
+
+val HEAD_A = "0123456789abcdef0123456789abcdef01234567"
+
+# Mirror of inventory_events.spl:compiler_inventory_publication_superseded_v1
+# (verified against the source file below so this unit spec avoids pulling the
+# full compiler_entrypoint closure).
+fn is_superseded_reason(reason: text) -> bool:
+    reason.ends_with("publish-cursor-superseded") or
+        reason.ends_with("publish-superseded-by-newer-generation")
+
+fn make_inventory(generation: i64, path: text, body: text) -> CompileSourceInventoryV1:
+    val base = CompileSourceInventoryV1(1, generation - 1, [])
+    val changed = compile_source_inventory_apply_event_v1(
+        base, compile_source_inventory_git_event_v1("create", path, body))
+    changed.inventory!
+
+fn make_cursor_pointer(digest: text, generation: i64) -> text:
+    "{digest}\nsimple-compile-event-cursor-v1\ngit_head={HEAD_A}\nfilesystem_rows=0\nfilesystem_digest={sha256_text(\"\")}\ninventory_digest={digest}\ninventory_generation={generation}"
+
+describe "SCV inventory publication readback race":
+    it "matches the superseded classifier and caller wiring":
+        val events_src = file_read("src/app/compiler_entrypoint/inventory_events.spl")
+        expect(events_src).to_contain("fn compiler_inventory_publication_superseded_v1(reason: text) -> bool:")
+        expect(events_src).to_contain("reason.ends_with(\"publish-cursor-superseded\")")
+        expect(events_src).to_contain("reason.ends_with(\"publish-superseded-by-newer-generation\")")
+        expect(events_src).to_contain("if compiler_inventory_publication_superseded_v1(inventory.reason):")
+        val inv_src = file_read("src/compiler/80.driver/scv/compile_source_inventory.spl")
+        expect(inv_src).to_contain(
+            "compile_source_inventory_publication_readback_result_v1(\n" +
+            "        admitted, pointer_content, published_digest, expected_pointer_digest,\n" +
+            "        inventory.generation)")
+        expect(inv_src).to_contain(
+            "compile_source_inventory_publication_readback_result_v1(\n" +
+            "        admitted, pointer_content, published_digest, expected_pointer_digest)")
+
+    it "classifies a valid same-generation peer overwrite on first publish as publish-cursor-superseded":
+        val inv_a = make_inventory(1, "src/a.spl", "export fn a(): 1\n")
+        val inv_b = make_inventory(1, "src/b.spl", "export fn b(): 2\n")
+        val digest_a = compile_source_inventory_digest_v1(inv_a)
+        val digest_b = compile_source_inventory_digest_v1(inv_b)
+        val empty_ptr_sha = sha256_text("")
+        val ptr_b = make_cursor_pointer(digest_b, 1)
+        val admitted_b = CompileSourceInventoryReadV1(true, "ok", digest_b, Some(inv_b))
+        scv_admission_telemetry_reset_v1()
+        val before = scv_admission_telemetry_snapshot_v1()
+        val readback = compile_source_inventory_publication_readback_result_v1(
+            admitted_b, ptr_b, digest_a, empty_ptr_sha, 1)
+        val after = scv_admission_telemetry_snapshot_v1()
+        expect(readback.valid).to_equal(false)
+        expect(readback.reason).to_contain("inventory-publication-digest-mismatch;")
+        expect(readback.reason).to_contain("published_inventory_sha256={digest_a}")
+        expect(readback.reason).to_contain("expected_pointer_sha256={empty_ptr_sha}")
+        expect(readback.reason).to_contain("readback_pointer_sha256={sha256_text(ptr_b)}")
+        expect(readback.reason).to_contain("readback_inventory_sha256={digest_b}")
+        expect(readback.reason).to_contain("published_generation=1")
+        expect(readback.reason).to_contain("readback_generation=1")
+        expect(readback.reason.ends_with(";publish-cursor-superseded")).to_equal(true)
+        expect(is_superseded_reason(readback.reason)).to_equal(true)
+        expect(after.retries).to_equal(before.retries + 1)
+
+    it "classifies a valid newer-generation peer overwrite as publish-superseded-by-newer-generation":
+        val inv_a = make_inventory(1, "src/a.spl", "export fn a(): 1\n")
+        val inv_b = make_inventory(2, "src/b.spl", "export fn b(): 2\n")
+        val digest_a = compile_source_inventory_digest_v1(inv_a)
+        val digest_b = compile_source_inventory_digest_v1(inv_b)
+        val empty_ptr_sha = sha256_text("")
+        val ptr_b = make_cursor_pointer(digest_b, 2)
+        val admitted_b = CompileSourceInventoryReadV1(true, "ok", digest_b, Some(inv_b))
+        val readback = compile_source_inventory_publication_readback_result_v1(
+            admitted_b, ptr_b, digest_a, empty_ptr_sha, 1)
+        expect(readback.valid).to_equal(false)
+        expect(readback.reason).to_contain("inventory-publication-digest-mismatch;")
+        expect(readback.reason).to_contain("published_inventory_sha256={digest_a}")
+        expect(readback.reason).to_contain("readback_inventory_sha256={digest_b}")
+        expect(readback.reason).to_contain("published_generation=1")
+        expect(readback.reason).to_contain("readback_generation=2")
+        expect(readback.reason.ends_with(";publish-superseded-by-newer-generation")).to_equal(true)
+        expect(is_superseded_reason(readback.reason)).to_equal(true)
+
+    it "accepts a valid readback matching the published digest":
+        val inv_a = make_inventory(1, "src/a.spl", "export fn a(): 1\n")
+        val digest_a = compile_source_inventory_digest_v1(inv_a)
+        val ptr_a = make_cursor_pointer(digest_a, 1)
+        val admitted_a = CompileSourceInventoryReadV1(true, "ok", digest_a, Some(inv_a))
+        val readback = compile_source_inventory_publication_readback_result_v1(
+            admitted_a, ptr_a, digest_a, sha256_text(""), 1)
+        expect(readback.valid).to_equal(true)
+        expect(readback.digest).to_equal(digest_a)
+
+    it "fails closed on a valid older-generation rollback without marking it superseded":
+        val inv_old = make_inventory(1, "src/old.spl", "export fn old(): 1\n")
+        val inv_new = make_inventory(2, "src/new.spl", "export fn new(): 2\n")
+        val digest_old = compile_source_inventory_digest_v1(inv_old)
+        val digest_new = compile_source_inventory_digest_v1(inv_new)
+        val empty_ptr_sha = sha256_text("")
+        val ptr_old = make_cursor_pointer(digest_old, 1)
+        val admitted_old = CompileSourceInventoryReadV1(true, "ok", digest_old, Some(inv_old))
+        val readback = compile_source_inventory_publication_readback_result_v1(
+            admitted_old, ptr_old, digest_new, empty_ptr_sha, 2)
+        expect(readback.valid).to_equal(false)
+        expect(readback.reason).to_contain("inventory-publication-digest-mismatch;")
+        expect(readback.reason).to_contain("published_inventory_sha256={digest_new}")
+        expect(readback.reason).to_contain("readback_inventory_sha256={digest_old}")
+        expect(is_superseded_reason(readback.reason)).to_equal(false)
+
+    it "fails closed when the pointer digest still equals expected_pointer_digest":
+        val inv_a = make_inventory(1, "src/a.spl", "export fn a(): 1\n")
+        val inv_b = make_inventory(1, "src/b.spl", "export fn b(): 2\n")
+        val digest_a = compile_source_inventory_digest_v1(inv_a)
+        val digest_b = compile_source_inventory_digest_v1(inv_b)
+        val ptr_b = make_cursor_pointer(digest_b, 1)
+        val admitted_b = CompileSourceInventoryReadV1(true, "ok", digest_b, Some(inv_b))
+        val readback = compile_source_inventory_publication_readback_result_v1(
+            admitted_b, ptr_b, digest_a, sha256_text(ptr_b), 1)
+        expect(readback.valid).to_equal(false)
+        expect(readback.reason).to_contain("inventory-publication-digest-mismatch;")
+        expect(readback.reason).to_contain("readback_inventory_sha256={digest_b}")
+        expect(is_superseded_reason(readback.reason)).to_equal(false)
+
+    it "fails closed on invalid or corrupt generation readback":
+        val digest_a = sha256_text("published-a")
+        val peer_c = sha256_text("peer-corrupt-target")
+        val invalid = CompileSourceInventoryReadV1(false, "inventory-generation-invalid", "", None)
+        val readback = compile_source_inventory_publication_readback_result_v1(
+            invalid, peer_c, digest_a, sha256_text(""), 1)
+        expect(readback.valid).to_equal(false)
+        expect(readback.reason).to_contain(
+            "inventory-publication-readback-invalid:inventory-generation-invalid")
+        expect(is_superseded_reason(readback.reason)).to_equal(false)
+
+    it "fails closed on a tampered non-digest CURRENT pointer":
+        val digest_a = sha256_text("published-a")
+        val invalid = CompileSourceInventoryReadV1(false, "inventory-pointer-invalid", "", None)
+        val readback = compile_source_inventory_publication_readback_result_v1(
+            invalid, "tampered-not-a-sha256", digest_a, sha256_text(""), 1)
+        expect(readback.valid).to_equal(false)
+        expect(readback.reason).to_contain(
+            "inventory-publication-readback-invalid:inventory-pointer-invalid")
+        expect(is_superseded_reason(readback.reason)).to_equal(false)
+
+    it "preserves strict mismatch for direct readback callers without published_generation":
+        val inv_b = make_inventory(2, "src/b.spl", "export fn b(): 2\n")
+        val digest_a = sha256_text("published-a")
+        val digest_b = compile_source_inventory_digest_v1(inv_b)
+        val ptr_b = make_cursor_pointer(digest_b, 2)
+        val admitted_b = CompileSourceInventoryReadV1(true, "ok", digest_b, Some(inv_b))
+        val readback = compile_source_inventory_publication_readback_result_v1(
+            admitted_b, ptr_b, digest_a, sha256_text(""))
+        expect(readback.valid).to_equal(false)
+        expect(readback.reason).to_contain("inventory-publication-digest-mismatch;")
+        expect(readback.reason).to_contain("published_inventory_sha256={digest_a}")
+        expect(readback.reason).to_contain("readback_inventory_sha256={digest_b}")
+        expect(is_superseded_reason(readback.reason)).to_equal(false)
