@@ -11,9 +11,10 @@ use std.common.encoding.sfnt_kern.{sfnt_blob_kern_face_info, sfnt_kern_face_pair
 use std.common.encoding.utf8.{text_codepoints}
 use std.common.math.math.{math_pow}
 use std.skia.entity.font.{sk_default_vector_font_path, sk_load_cached_font_bytes, sk_extract_ttc_face_blob}
-use std.skia.entity.geometry.{SkRect}
+use std.skia.entity.geometry.{SkPoint, SkRect}
 use std.skia.entity.matrix.{Matrix3x3}
-use std.skia.entity.path.{SkPath, sk_path_new}
+use std.skia.entity.enums.{SkPathFillType}
+use std.skia.entity.path.{SkPath, SkPathSegment, sk_path_new, sk_segment_move, sk_segment_line, sk_segment_quad, sk_segment_close}
 
 val _TAG_HEAD: u32 = 1751474532u32
 val _TAG_HHEA: u32 = 1751672161u32
@@ -361,7 +362,7 @@ fn _sfnt_measure_and_build_path(font_blob: [u8], content: text, origin_x: f64, o
     val baseline_y = if baseline_origin: origin_y else: origin_y + asc_px
     val kern_info = if apply_kern: sfnt_blob_kern_face_info(face.font.blob) else: []
     var pen_x = origin_x
-    var path = sk_path_new()
+    var segments: [SkPathSegment] = []
     var min_x = origin_x
     var max_x = origin_x
     var min_y = baseline_y - asc_px
@@ -388,7 +389,7 @@ fn _sfnt_measure_and_build_path(font_blob: [u8], content: text, origin_x: f64, o
                     val cmd = outline.commands[oi]
                     if cmd.verb == SFNT_GLYF_CLOSE:
                         if emit_path:
-                            path = path.close()
+                            segments.push(sk_segment_close())
                     else:
                         val px1 = pen_x + cmd.x1 * scale
                         val py1 = baseline_y - cmd.y1 * scale
@@ -405,10 +406,10 @@ fn _sfnt_measure_and_build_path(font_blob: [u8], content: text, origin_x: f64, o
                             if py1 > max_y: max_y = py1
                         if cmd.verb == SFNT_GLYF_MOVE:
                             if emit_path:
-                                path = path.move_to(px1, py1)
+                                segments.push(sk_segment_move(SkPoint(x: px1, y: py1)))
                         elif cmd.verb == SFNT_GLYF_LINE:
                             if emit_path:
-                                path = path.line_to(px1, py1)
+                                segments.push(sk_segment_line(SkPoint(x: px1, y: py1)))
                         elif cmd.verb == SFNT_GLYF_QUAD:
                             val px2 = pen_x + cmd.x2 * scale
                             val py2 = baseline_y - cmd.y2 * scale
@@ -417,7 +418,7 @@ fn _sfnt_measure_and_build_path(font_blob: [u8], content: text, origin_x: f64, o
                             if py2 < min_y: min_y = py2
                             if py2 > max_y: max_y = py2
                             if emit_path:
-                                path = path.quad_to(px1, py1, px2, py2)
+                                segments.push(sk_segment_quad(SkPoint(x: px1, y: py1), SkPoint(x: px2, y: py2)))
                     oi = oi + 1
             case None: ()
         pen_x = pen_x + adv_px
@@ -441,7 +442,7 @@ fn _sfnt_measure_and_build_path(font_blob: [u8], content: text, origin_x: f64, o
         units_per_em: face.units_per_em,
         bounds: SkRect(left: min_x - origin_x, top: top_rel - baseline_y, right: max_x - origin_x, bottom: bot_rel - baseline_y)
     )
-    (metrics, path)
+    (metrics, SkPath(fill_type: SkPathFillType.Winding, segments: segments))
 
 # Measure TrueType/SFNT text bounds and advance width in pixels.
 # reason: low-level Skia/Engine2D font parity boundary takes raw pixel f64 font_size
