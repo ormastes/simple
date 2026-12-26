@@ -3233,6 +3233,54 @@ impl MirLowering:
                     return self.lower_expr_for_slot(operand, target_type)
         if plain: self.lower_plain_operand_v1(operand) else: self.lower_expr(operand)
 
+    me unwrap_trait_peer_hir_type_v1(candidate: HirType) -> HirType?:
+        var unwrapped = candidate
+        match unwrapped.kind:
+            case HirTypeKind.Ref(inner, _): unwrapped = inner
+            case _: ()
+        if self.slot_holds_trait_array_v1(unwrapped):
+            return Some(unwrapped)
+        None
+
+    me trait_peer_hir_type_v1(expr: HirExpr) -> HirType?:
+        """Recover a peer's HirType when it directly or recursively holds a
+        `[Trait]` / `[Trait?]` / `[[Trait]]` / `Dict<K, Trait>` container."""
+        if val declared = self.receiver_declared_type(expr):
+            if val matched = self.unwrap_trait_peer_hir_type_v1(declared):
+                return Some(matched)
+        if val inferred = self.enum_match_expr_type(expr):
+            if val matched = self.unwrap_trait_peer_hir_type_v1(inferred):
+                return Some(matched)
+        if val container_read = self.declared_container_read_type(expr):
+            if val matched = self.unwrap_trait_peer_hir_type_v1(container_read):
+                return Some(matched)
+        None
+
+    me trait_peer_hir_type_for_local_v1(expr: HirExpr, local: LocalId) -> HirType?:
+        if val local_ty = self.find_local_hir_type(local.id):
+            if val matched = self.unwrap_trait_peer_hir_type_v1(local_ty):
+                return Some(matched)
+        self.trait_peer_hir_type_v1(expr)
+
+    me lower_trait_peer_operand_v1(operand: HirExpr, peer_type: HirType?, plain: bool) -> LocalId:
+        """Lower a binary `==`/`!=` operand beside a `[Trait]` / `[Trait?]` /
+        `[[Trait]]` / `Dict<K, Trait>` peer so untyped mixed literals (and
+        branches/blocks/concats yielding them) box concrete elements into trait
+        objects using the peer's element type."""
+        if val target_type = peer_type:
+            val is_literal_carrier = match operand.kind:
+                case HirExprKind.ArrayLit(_, _) | HirExprKind.ArrayRepeat(_, _, _) | HirExprKind.DictLit(_, _, _) | HirExprKind.TupleLit(_) | HirExprKind.If(_, _, _) | HirExprKind.IfChain(_, _) | HirExprKind.MatchCase(_, _) | HirExprKind.Block(_) | HirExprKind.Binary(HirBinOp.Add, _, _) | HirExprKind.NullCoalesce(_, _):
+                    true
+                case HirExprKind.Call(_, _, _):
+                    hir_is_some_call_v1(operand)
+                case _: false
+            if is_literal_carrier:
+                val lowered = self.lower_expr_for_slot(operand, target_type)
+                if self.find_local_hir_type(lowered.id).is_none():
+                    self.remember_local_hir_type(lowered.id, target_type, 0, 0)
+                return lowered
+        if plain: self.lower_plain_operand_v1(operand) else: self.lower_expr(operand)
+
     me lower_concat_operand_v1(operand: HirExpr, beside_u64_array: bool, plain: bool) -> LocalId:
         """An operand of a binary operator. The literal in `xs + [1u64]` or
         `[1u64] + xs` with `xs: [u64]` is stored as raw words, like `xs`."""
@@ -9981,6 +10029,10 @@ impl MirLowering:
         if val slot = slot_element:
             if self.is_scalar_optional_type(slot) or self.is_text_optional_type_v1(slot) or self.native_trait_value_type(slot):
                 elem_type = MirType.i64()
+                inferred_element_hir = slot
+                observed_element_hir = true
+                complete_element_hir = true
+            elif self.slot_holds_trait_array_v1(slot):
                 inferred_element_hir = slot
                 observed_element_hir = true
                 complete_element_hir = true
