@@ -194,10 +194,16 @@ class PumpLateAnswers:
     # Called in this batch.
     used: bool
 
+# The service's function that makes the session of a new slot. An object, so
+# that the shell can keep what the function reaches: a service may enter the
+# new session in a list that only this function holds.
+class PumpSessionMaker:
+    make: fn(i64) -> SvcSession
+
 class PumpCore:
     service_id: text
     limits: SvcLimits
-    new_session: fn(i64) -> SvcSession
+    maker: PumpSessionMaker
     conns: [PumpConn]
     # First free slot; the chain goes through PumpConn.next_free.
     free_head: i64
@@ -230,7 +236,7 @@ class PumpCore:
     late: PumpLateAnswers
 
     static fn new(service_id: text, limits: SvcLimits, new_session: fn(i64) -> SvcSession) -> PumpCore:
-        PumpCore(service_id: service_id, limits: limits, new_session: new_session,
+        PumpCore(service_id: service_id, limits: limits, maker: PumpSessionMaker(make: new_session),
             conns: [], free_head: -1, touched: [], grew: false, accept_fd: -1, due_floor: 0, due_known: false, looks: 0, active: 0, next_serial: 1, ops: [], draining: false, memory_full: false,
             denial_second: 0, denials: 0, suppressed: 0, passwords: PasswordPoolCore.new(0, 0, 1),
             late: PumpLateAnswers(give: \_conn_id, _job, _answer, _now: (), used: false))
@@ -328,7 +334,7 @@ class PumpCore:
             self._touch(reused)
             return reused
         val slot = self.conns.len()
-        val factory = self.new_session
+        val factory = self.maker.make
         self.grew = true
         self.conns.push(PumpConn(active: false, conn_id: 0, parent_id: 0, listener_id: 0, kind: 0,
             children: 0, peer: [], host: [], principal: [], reason: [],
@@ -723,10 +729,10 @@ class PumpCore:
                     conn.established = true
                     conn.set_principal(principal)
                     conn.activity_ms = now_ms
-                    self._audit(conn.peer_addr(), principal, "auth", "ok", "")
+                    self._audit_login(conn_id, conn.peer_addr(), principal, "ok", "")
                 case SvcAction.AuthFailed(principal):
                     conn.auth_failures = conn.auth_failures + 1
-                    self._audit(conn.peer_addr(), principal, "auth", "denied", "attempt {conn.auth_failures}")
+                    self._audit_login(conn_id, conn.peer_addr(), principal, "denied", "attempt {conn.auth_failures}")
                     if conn.auth_failures >= self.limits.max_auth_attempts:
                         self._close_soon(conn_id, "max_auth_attempts", now_ms)
 
@@ -801,6 +807,10 @@ class PumpCore:
     me _audit(peer_addr: text, principal: text, action: text, outcome: text, reason: text):
         self.ops.push(PumpOp.Audit(SvcAuditEvent(service: self.service_id, peer_addr: peer_addr,
             principal: principal, action: action, target: "", outcome: outcome, reason: reason)))
+
+    me _audit_login(conn_id: i64, peer_addr: text, principal: text, outcome: text, reason: text):
+        self.ops.push(PumpOp.AuditLogin(conn_id, SvcAuditEvent(service: self.service_id, peer_addr: peer_addr,
+            principal: principal, action: "auth", target: "", outcome: outcome, reason: reason)))
 
     me _deny(peer_addr: text, principal: text, action: text, reason: text, now_ms: i64):
         val second = now_ms / 1000
