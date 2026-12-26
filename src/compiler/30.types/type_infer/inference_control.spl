@@ -596,6 +596,7 @@ impl HmInferContext:
         var stopped_at = 0
         while stmt_idx < stmts.len():
             val stmt: HirStmt = stmts[stmt_idx]
+            val stmt_narrowing_depth = self.narrowing.scopes.len()
             if stmt.span.line > 0: self.statement_span = Some(stmt.span)
             match self.infer_stmt(stmt):
                 case Ok(stmt_ty):
@@ -608,7 +609,18 @@ impl HmInferContext:
                         case _: false
                 case Err(raw_error):
                     val e = type_error_at_v1(raw_error, stmt.span)
-                    if not self.option_census: return Err(e)
+                    if not self.option_census:
+                        val keep_going = match stmt.kind:
+                            case Expr(_): e.message().contains("error[SPL-PAT-001]")
+                            case _: false
+                        if keep_going:
+                            while self.narrowing.scopes.len() > stmt_narrowing_depth:
+                                self.narrowing.pop_scope()
+                            self.level = level
+                            self.error(e)
+                            stmt_idx = stmt_idx + 1
+                            continue
+                        return Err(e)
                     # The rest of the block is read for the two counted
                     # optional warnings only; its other findings are dropped.
                     if stopped_by.is_none():

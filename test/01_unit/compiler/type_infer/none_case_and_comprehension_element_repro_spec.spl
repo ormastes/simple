@@ -1,0 +1,114 @@
+# @cover src/compiler/30.types/type_infer/inference_control.spl
+# @cover src/compiler/30.types/type_infer/inference_expr.spl
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/expression_components.spl
+# Bug: doc/08_tracking/bug/db/none_case_and_comprehension_element_pattern_not_reported_2026-12-24.sdn
+"""
+Reproducer spec for SPL-PAT-001 on:
+1. `case None:` over plain non-optional scrutinees (`text`, `i64`, `for ch in text`, `for ch in [text]`)
+2. `if val Some(v) = all[0]:` where `all = [for x in xs: x]` over plain `text`, `[text]`, `[i64]`
+3. All three patterns in `test/fixtures/repro/bugclose_r1/none_case_on_plain_value.spl`
+"""
+use std.spec.*
+use std.nogc_sync_mut.io_runtime.{file_read}
+use compiler.common.config.{Logger}
+use compiler.core.parser.{parser_has_errors}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.driver.hir_typecheck_consumer_v1.{collect_module_typecheck_receipt_v1}
+use compiler.driver.driver_types.{TypecheckPassSeverity}
+
+fn spl_pat_001_errors(name: text, src: text) -> [text]:
+    val parsed = parse_full_frontend(src, name + ".spl", name, Logger(level: 0))
+    expect(parser_has_errors()).to_equal(false)
+    var lowering = HirLowering.with_filename(name + ".spl")
+    val hir = lowering.lower_module(parsed)
+    val receipt = collect_module_typecheck_receipt_v1(name, hir, TypecheckPassSeverity.Advisory)
+    var out: [text] = []
+    for err in receipt.errors:
+        if err.contains("SPL-PAT-001"):
+            out.push(err)
+    out
+
+describe "SPL-PAT-001 for case None and comprehension elements repro":
+    it "reports all three patterns in test/fixtures/repro/bugclose_r1/none_case_on_plain_value.spl":
+        val src = file_read("test/fixtures/repro/bugclose_r1/none_case_on_plain_value.spl")
+        expect(src.len() > 0).to_equal(true)
+        val errs = spl_pat_001_errors("none_case_on_plain_value", src)
+        expect(errs.len()).to_equal(3)
+        expect(errs[0]).to_contain("pattern `None` expects Option<T>")
+        expect(errs[1]).to_contain("pattern `None` expects Option<T>")
+        expect(errs[2]).to_contain("pattern `Some(_)` expects Option<T>")
+
+    it "reports SPL-PAT-001 for case None on text and i64 parameters":
+        val src_text = """fn f(s: text) -> i64:
+    match s:
+        case None: 1
+        case _: 0
+"""
+        val errs_text = spl_pat_001_errors("none_text_param", src_text)
+        expect(errs_text.len()).to_equal(1)
+        expect(errs_text[0]).to_contain("pattern `None` expects Option<T>, found 'text'")
+
+        val src_i64 = """fn f(n: i64) -> i64:
+    match n:
+        case None: 1
+        case _: 0
+"""
+        val errs_i64 = spl_pat_001_errors("none_i64_param", src_i64)
+        expect(errs_i64.len()).to_equal(1)
+        expect(errs_i64[0]).to_contain("pattern `None` expects Option<T>, found 'i64'")
+
+    it "reports SPL-PAT-001 for case None on for-loop elements of text and [text]":
+        val src_for_text = """fn f(s: text) -> i64:
+    for ch in s:
+        match ch:
+            case None: return 1
+            case _: pass
+    0
+"""
+        val errs1 = spl_pat_001_errors("none_for_text", src_for_text)
+        expect(errs1.len()).to_equal(1)
+        expect(errs1[0]).to_contain("pattern `None` expects Option<T>")
+
+        val src_for_list = """fn f(xs: [text]) -> i64:
+    for ch in xs:
+        match ch:
+            case None: return 1
+            case _: pass
+    0
+"""
+        val errs2 = spl_pat_001_errors("none_for_list_text", src_for_list)
+        expect(errs2.len()).to_equal(1)
+        expect(errs2[0]).to_contain("pattern `None` expects Option<T>")
+
+    it "reports SPL-PAT-001 for if val Some(v) on comprehension elements over text, [text], and [i64]":
+        val src_str = """fn f(s: text) -> i64:
+    val all = [for x in s: x]
+    if val Some(v) = all[0]:
+        return 1
+    0
+"""
+        val errs_str = spl_pat_001_errors("comp_str", src_str)
+        expect(errs_str.len()).to_equal(1)
+        expect(errs_str[0]).to_contain("pattern `Some(_)` expects Option<T>")
+
+        val src_lstr = """fn f(xs: [text]) -> i64:
+    val all = [for x in xs: x]
+    if val Some(v) = all[0]:
+        return 1
+    0
+"""
+        val errs_lstr = spl_pat_001_errors("comp_lstr", src_lstr)
+        expect(errs_lstr.len()).to_equal(1)
+        expect(errs_lstr[0]).to_contain("pattern `Some(_)` expects Option<T>")
+
+        val src_li64 = """fn f(xs: [i64]) -> i64:
+    val all = [for x in xs: x]
+    if val Some(v) = all[0]:
+        return 1
+    0
+"""
+        val errs_li64 = spl_pat_001_errors("comp_li64", src_li64)
+        expect(errs_li64.len()).to_equal(1)
+        expect(errs_li64[0]).to_contain("pattern `Some(_)` expects Option<T>, found 'i64'")
