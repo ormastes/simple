@@ -1,0 +1,260 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# A large style sheet is read once and kept (style/kept_sheet.spl). A page drawn with
+# the kept sheet has to look like the same page drawn without it, whatever pages were
+# drawn before, and no page may get the rules of another one.
+# @cover src/lib/gc_async_mut/gpu/browser_engine/style/kept_sheet.spl 60%
+
+use std.spec
+use std.gc_async_mut.gpu.browser_engine.style.kept_sheet.{
+    web_sheet_split, web_kept_sheets_drop, web_kept_sheet_counts, web_kept_sheet_bytes, web_kept_page_rules, _first_that_stays,
+    web_selection_rules_set}
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d, simple_web_layout_render_html_pixels_engine2d_at_time,
+    web_document_cache_drain}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{parse_html}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core_selectors.{
+    selection_css_rules_now, selection_css_rules_set_from_html}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core_css_rules.{
+    simple_web_configure_media_preferences, simple_web_layout_css_extract_cache_misses,
+    simple_web_layout_css_extract_cache_hits}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core_rule_index.{dict_key_index_count}
+
+# Over 16 KB, so that it is kept. What a box looks like depends on the class of the
+# page's own box (.red and .blue set the variable), on the root element, on the
+# width, on the media preferences, and on generated content.
+fn sheet(box: text) -> text:
+    var filler: [text] = []
+    for i in 0..500:
+        filler.push(".unused-{i} .deep {{ color: #123456; margin: {i}px; }}")
+    r":root { --base: #808080; } body { margin: 0; background: #ffffff; } " +
+        r".red { --box: #ff0000; } .blue { --box: #0000ff; } " +
+        r".box { width: " + box + r"; height: 20px; background: var(--box, var(--base)); } " +
+        r".mark::before { content: ''; display: block; width: 10px; height: 10px; background: #00ff00; } " +
+        r"@media (max-width: 100px) { .box { height: 40px; } } " +
+        r"@media (prefers-color-scheme: dark) { body { background: #000000; } } " +
+        r"[data-kind=wide] .box { width: 60px; } " + filler.join(" ") + r" .end { color: #000000; }"
+
+fn page(css: text, root: text, body: text) -> text:
+    "<!DOCTYPE html><html" + root + "><head><title>x</title><style>" + css + "</style></head><body>" + body + "</body></html>"
+
+fn draw(html: text, w: i32) -> [u32]:
+    web_document_cache_drain()
+    simple_web_layout_render_html_pixels_engine2d(html, w, 60, "software")
+
+# The word "template" sends the same page down the ordinary path.
+fn plain(html: text) -> text:
+    html.replace("</body>", "<i id='template'></i></body>")
+
+fn count_of(pixels: [u32], color: u32) -> i64:
+    var n = 0
+    for p in pixels:
+        if p == color:
+            n = n + 1
+    n
+
+describe "a kept style sheet":
+    it "draws every page as the ordinary path does, in any order":
+        val css = sheet("40px")
+        val pages = [
+            page(css, "", "<div class='box red'></div>"),
+            page(css, "", "<div class='box blue'></div>"),
+            page(css, "", "<div class='box'></div>"),
+            page(css, " style='--base: #00ffff'", "<div class='box'></div>"),
+            page(css, " data-kind='wide'", "<div class='box'></div>"),
+            page(css, "", "<div class='mark'></div>"),
+            page(sheet("44px"), "", "<div class='box red'></div>")]
+        var wanted: [[u32]] = []
+        for p in pages:
+            expect(web_sheet_split(p).found).to_equal(true)
+            expect(web_sheet_split(plain(p)).found).to_equal(false)
+            wanted.push(draw(plain(p), 120))
+        # The pages do look different, or the comparison below would say nothing.
+        expect(count_of(wanted[0], 0xFFFF0000u32)).to_equal(800)
+        expect(count_of(wanted[1], 0xFF0000FFu32)).to_equal(800)
+        expect(count_of(wanted[2], 0xFF808080u32)).to_equal(800)
+        expect(count_of(wanted[3], 0xFF00FFFFu32)).to_equal(800)
+        expect(count_of(wanted[4], 0xFF808080u32)).to_equal(1200)
+        expect(count_of(wanted[5], 0xFF00FF00u32)).to_equal(100)
+        expect(count_of(wanted[6], 0xFFFF0000u32)).to_equal(880)
+        web_kept_sheets_drop()
+        for at in [0, 1, 2, 3, 4, 5, 6, 0, 6, 1, 5, 3, 2, 4]:
+            expect("{at} {draw(pages[at], 120) == wanted[at]}").to_equal("{at} true")
+
+    it "draws panels, heights, keyframes and selected text as the ordinary path does":
+        val css = sheet("40px").replace(" .end {{", " @keyframes grow {{ from {{ width: 10px; }} to {{ width: 90px; }} }} " +
+            ".grow {{ height: 20px; background: #ff0000; animation: grow 1s linear infinite; }} " +
+            ".pick::selection {{ background: #ff00ff; color: #ffff00; }} .end {{")
+        # A panel in a page without any style sheet is stretched to the bottom.
+        val panel = page(css, "", "<div class='widget-panel box red' style='height:20px'>x</div>")
+        val wanted = draw(plain(panel), 120)
+        expect(count_of(wanted, 0xFFFF0000u32)).to_be_less_than(801)
+        expect(draw(panel, 120) == wanted).to_equal(true)
+        val high = page(css, "", "<div class='box blue' style='height:33px'></div>")
+        expect(draw(high, 120) == draw(plain(high), 120)).to_equal(true)
+        val grow = page(css, "", "<div class='grow'></div>")
+        web_document_cache_drain()
+        val half = simple_web_layout_render_html_pixels_engine2d_at_time(grow, 120, 60, "software", 500)
+        web_document_cache_drain()
+        val half_plain = simple_web_layout_render_html_pixels_engine2d_at_time(plain(grow), 120, 60, "software", 500)
+        expect(count_of(half_plain, 0xFFFF0000u32)).to_equal(1000)
+        expect(half == half_plain).to_equal(true)
+        # Both ways of a page set the same rules for selected text, and the next page none.
+        selection_css_rules_set_from_html(panel)
+        val rules = selection_css_rules_now().len()
+        expect(rules).to_equal(1)
+        web_selection_rules_set(panel)
+        expect(selection_css_rules_now().len()).to_equal(rules)
+        expect(selection_css_rules_now()[0].bg).to_equal(0xFFFF00FFu32)
+        web_selection_rules_set(page("p {{ color: red; }}", "", "<p>x</p>"))
+        expect(selection_css_rules_now().len()).to_equal(0)
+
+    it "takes the root attributes from where the style reader takes them":
+        val css = sheet("40px")
+        val body = "</style></head><body><div class='box'></div></body></html>"
+        # The first `<head` stands before the root element, or inside its attributes.
+        for form in ["<!DOCTYPE html><head><html style='--base: COLOR'><style>", "<!DOCTYPE html><html data-x='<head' style='--base: COLOR'><head><style>"]:
+            web_kept_sheets_drop()
+            val red = form.replace("COLOR", "#ff0000") + css + body
+            val blue = form.replace("COLOR", "#0000ff") + css + body
+            expect(draw(red, 120) == draw(plain(red), 120)).to_equal(true)
+            expect(draw(blue, 120) == draw(plain(blue), 120)).to_equal(true)
+            expect(draw(blue, 120) == draw(red, 120)).to_equal(false)
+
+    it "holds a bounded number of bytes when pages choose their own names":
+        web_kept_sheets_drop()
+        val _p = draw(page(sheet("40px"), "", "<div class='box red'></div>"), 120)
+        # 500 rules: more than their letters, less than the limit.
+        expect(web_kept_sheet_bytes()).to_be_greater_than(100000)
+        expect(web_kept_sheet_bytes()).to_be_less_than(33554432)
+        val mb = 1048576
+        # All fit; only the youngest fit; none fits beside a large one; never over 32 sets.
+        expect(_first_that_stays([10 * mb, 10 * mb], 10 * mb)).to_equal(0)
+        expect(_first_that_stays([10 * mb, 10 * mb, 10 * mb], 10 * mb)).to_equal(1)
+        expect(_first_that_stays([1, 30 * mb], 10 * mb)).to_equal(2)
+        expect(_first_that_stays([1, 1], 32 * mb)).to_equal(2)
+        expect(_first_that_stays([], 32 * mb)).to_equal(0)
+        expect(_first_that_stays([1 as i64; 32], 1)).to_equal(1)
+
+    it "drops the oldest rules of real pages when the bytes are used up":
+        # A set counts its names, so a page with a long name fills the limit fast.
+        val css = sheet("40px")
+        web_kept_sheets_drop()
+        for n in 0..4:
+            val split = web_sheet_split(page(css, "", "<p>{n}</p>"))
+            var nodes = parse_html(split.page)
+            nodes[nodes.len() - 1].class_attr = "n{n}" + "x".repeat(12000000)
+            val _r = web_kept_page_rules(split.page, split, nodes, 120, 60)
+            expect(web_kept_sheet_bytes()).to_be_less_than(33554433)
+        expect(web_kept_sheet_counts()[1]).to_equal(2)
+        web_kept_sheets_drop()
+
+    it "keeps rules apart by width and by media preferences":
+        val html = page(sheet("40px"), "", "<div class='box red'></div>")
+        web_kept_sheets_drop()
+        expect(count_of(draw(html, 120), 0xFFFF0000u32)).to_equal(800)
+        expect(count_of(draw(html, 90), 0xFFFF0000u32)).to_equal(1600)
+        expect(count_of(draw(html, 120), 0xFFFF0000u32)).to_equal(800)
+        val _dark = simple_web_configure_media_preferences("dark", "no-preference")
+        val dark = draw(html, 120)
+        val _light = simple_web_configure_media_preferences("light", "no-preference")
+        expect(count_of(dark, 0xFF000000u32)).to_be_greater_than(5000)
+        expect(count_of(draw(html, 120), 0xFF000000u32)).to_equal(0)
+
+    it "reads a sheet once for pages that differ only in their text":
+        val css = sheet("40px")
+        web_kept_sheets_drop()
+        val before = web_kept_sheet_counts()
+        for n in 0..5:
+            val _p = draw(page(css, "", "<div class='box red'>{n}</div>"), 120)
+        val after = web_kept_sheet_counts()
+        expect(after[2] - before[2]).to_equal(1)
+        expect(after[3] - before[3]).to_equal(1)
+
+    it "keeps rules apart by the height of the window":
+        val css = sheet("40px").replace(" .end {{", " @media (min-height: 50px) {{ .box {{ width: 70px; }} }} .end {{")
+        val html = page(css, "", "<div class='box red'></div>")
+        web_kept_sheets_drop()
+        for h in [60, 40, 60]:
+            web_document_cache_drain()
+            val got = simple_web_layout_render_html_pixels_engine2d(html, 120, h, "software")
+            expect(count_of(got, 0xFFFF0000u32)).to_equal(if h == 60: 1400 else: 800)
+
+    it "reads nothing again for a page whose only change is a name that the sheet does not mention":
+        val css = sheet("40px")
+        web_kept_sheets_drop()
+        val _first = draw(page(css, "", "<div class='box red' id='row-1'></div>"), 120)
+        val reads = simple_web_layout_css_extract_cache_misses()
+        val hits = simple_web_layout_css_extract_cache_hits()
+        for n in 2..6:
+            val html = page(css, "", "<div class='box red' id='row-{n}'></div>")
+            expect(count_of(draw(html, 120), 0xFFFF0000u32)).to_equal(800)
+        expect(simple_web_layout_css_extract_cache_misses()).to_equal(reads)
+        # An extraction past the cache would count as neither.
+        expect(simple_web_layout_css_extract_cache_hits() - hits).to_equal(4)
+
+    it "checks a sheet that is not whole only once":
+        web_kept_sheets_drop()
+        val html = page(sheet("40px") + " /* } */ .z {{ color: red; }}", "", "<p>x</p>")
+        val before = web_kept_sheet_counts()[4]
+        for n in 0..4:
+            expect(web_sheet_split(html.replace("<p>x</p>", "<p>{n}</p>")).found).to_equal(false)
+        expect(web_kept_sheet_counts()[4] - before).to_equal(1)
+
+    it "holds no more than four sheets and still draws the first one right":
+        web_kept_sheets_drop()
+        val first = page(sheet("40px"), "", "<div class='box red'></div>")
+        expect(count_of(draw(first, 120), 0xFFFF0000u32)).to_equal(800)
+        for n in 41..47:
+            val got = draw(page(sheet("{n}px"), "", "<div class='box red'></div>"), 120)
+            expect(count_of(got, 0xFFFF0000u32)).to_equal(n * 20)
+        expect(web_kept_sheet_counts()[0]).to_equal(4)
+        expect(count_of(draw(first, 120), 0xFFFF0000u32)).to_equal(800)
+        web_kept_sheets_drop()
+        expect(web_kept_sheet_counts()[0] + web_kept_sheet_counts()[1]).to_equal(0)
+
+    it "leaves pages of any other form to the ordinary path":
+        val css = sheet("40px")
+        val good = page(css, "", "<p>x</p>")
+        val split = web_sheet_split(good)
+        expect(split.found).to_equal(true)
+        expect(split.page.contains("unused")).to_equal(false)
+        expect(split.page.contains("<p>x</p>")).to_equal(true)
+        # The largest sheet that is kept; one more byte is in the list below.
+        expect(web_sheet_split(page(" ".repeat(262144 - css.byte_len()) + css, "", "<p>x</p>")).found).to_equal(true)
+        for other in [
+            page(css, "", "<style>p {{ color: red; }}</style>"),
+            page(css, "", "<STYLE>p {{ color: red; }}</STYLE>"),
+            page(css, "", "p::before"),
+            page(css, "", "@keyframes a"),
+            page(css, "", "/* x"),
+            page(css + " .open {{ color: red;", "", "<p>x</p>"),
+            page(css + " /* open", "", "<p>x</p>"),
+            page(css + "</STYLE> .a {{ color: red; }}", "", "<p>x</p>"),
+            page(css + " .a {{ content: '<template>'; }}", "", "<p>x</p>"),
+            page(css + " .a {{ content: '<html style=x>'; }}", "", "<p>x</p>"),
+            page(css + " @keyframes a {{ to {{ width: 9px; }} /* }} */ .z {{ color: red; }}", "", "<p>}}</p>"),
+            page(" ".repeat(262145 - css.byte_len()) + css, "", "<p>x</p>"),
+            page(css + " .a {{ color: red; }} }}", "", "<p>x</p>"),
+            page(css + " .a {{ {{ color: red; }}", "", "<p>x</p>"),
+            page(css + " .a {{ x:before, }}", "", "<p>x</p>"),
+            page(css + " /*/ .a {{ color: red; }}", "", "<p>x</p>"),
+            page(css, "", "::selection"),
+            page("p {{ color: red; }}", "", "<p>x</p>"),
+            good.replace("<title>x</title>", "<title>x"),
+            good.replace("<title>x</title>", "<title>/*</title>"),
+            good.replace("<title>x</title>", "<!--"),
+            good.replace("<title>x</title>", "<script>"),
+            good.replace("<style>", "<style media='print'>")]:
+            expect(web_sheet_split(other).found).to_equal(false)
+
+    it "asks the table for a selector name and not every name before it":
+        var d: Dict<text, i32> = {}
+        d["a"] = 0
+        d["c"] = 2
+        # "b" stands in the list but not in the table: finding it means that all names
+        # were searched, which made a sheet with n names cost n * n steps.
+        expect(dict_key_index_count(d, ["a", "b", "c"], "b", 3)).to_equal(-1)
+        expect(dict_key_index_count(d, ["a", "b", "c"], "c", 3)).to_equal(2)
+        # A table that does not know its last name does not work: search the list.
+        expect(dict_key_index_count(d, ["a", "b", "x"], "b", 3)).to_equal(1)
+        expect(dict_key_index_count(d, [], "b", 0)).to_equal(-1)

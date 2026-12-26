@@ -13,7 +13,7 @@ use std.nogc_sync_mut.ui.host_frame_clock.{default_frame_clock}
 use std.gc_async_mut.gpu.engine2d.css_opacity_group.{css_opacity_group_surface_id}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_engine.{web_html_layout_tree, web_styles_with_painted_percent_padding, layout_sparse_blocks}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{layout_device_scale, box_device_dx_any}
-use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{HNode, HtmlChildIndex, SelectorContext, build_selector_context, hnode_apply_attr_in_place, hnode_toggle_class_in_place, hnode_set_style_prop_in_place, hnode_set_text_in_place}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{HNode, HtmlChildIndex, SelectorContext, build_selector_context, hnode_apply_attr_in_place, hnode_toggle_class_in_place, hnode_set_style_prop_in_place, hnode_set_text_in_place, parse_html_with_generated}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core.{SparseStylePatchResult, recompute_sparse_node_styles, simple_web_prune_unmatched_rule_css_vars}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_layout.{_html_draw_ir_rebuild_node_commands, _html_draw_ir_doc_bottom_y, _html_draw_ir_image_index_by_uri, _html_draw_ir_k1_extra_w}
 # `min_i64` is defined in several closure modules and the native import map leaves the
@@ -81,6 +81,9 @@ use std.gc_async_mut.gpu.browser_engine.style.animation.{
     browser_css_animation_capacity_available
 }
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core_css_rules.{filter_rules_for_dom}
+use std.gc_async_mut.gpu.browser_engine.style.kept_sheet.{
+    web_sheet_split, web_kept_page_rules, web_no_page_rules
+}
 export filter_rules_for_dom
 export SimpleWebCssLayoutBox, SimpleWebCssHitSnapshot
 export simple_web_last_layout_hit_snapshot, simple_web_last_layout_hit_boxes
@@ -1280,16 +1283,23 @@ fn _simple_web_layout_compose_document(
     # surrounding phase trace: the clock is read only when `_phase_on`, so an
     # untraced render pays nothing for them.
     val _pp_t0 = if _phase_on: default_frame_clock().now_micros() else: 0
-    val nodes = parse_html(html)
+    val split = web_sheet_split(html)
+    val nodes = if split.found: parse_html_with_generated(split.page, split.sheet.generated) else: parse_html(html)
     val _pp_t1 = if _phase_on: default_frame_clock().now_micros() else: 0
     # Pass every parameter explicitly. An omitted trailing default was
     # observed taking a non-default value in the freestanding SimpleOS kernel
     # build (the `trace_stages` receipt fired from this call site even though
     # the only trace-enabled caller never ran), so this render path does not
     # rely on default-argument materialization.
-    val own_rules = extract_css_vw(simple_web_prune_unmatched_rule_css_vars(html, nodes), width, false, height)
+    # The place of the kept rules; rules from outside the page are never kept with it.
+    val use_kept = split.found and extra_rules.group_parts.len() == 0
+    val page_rules = if use_kept: web_kept_page_rules(html, split, nodes, width, height) else: web_no_page_rules()
+    val own_rules = if use_kept:
+        page_rules.rules
+    else:
+        extract_css_vw(simple_web_prune_unmatched_rule_css_vars(html, nodes), width, false, height)
     val _pp_t2 = if _phase_on: default_frame_clock().now_micros() else: 0
-    val rules = Rules(
+    val rules = if extra_rules.group_parts.len() == 0: own_rules else: Rules(
         group_parts: extra_rules.group_parts + own_rules.group_parts,
         group_specificities: extra_rules.group_specificities + own_rules.group_specificities,
         decls: extra_rules.decls + own_rules.decls,
@@ -1379,11 +1389,12 @@ fn _simple_web_layout_compose_document(
     var solid_material_nodes: [i32] = []
     if _phase_on:
         print "[web-phase] phase=style_start elapsed_ms={(default_frame_clock().now_micros() - render_start_us) / 1000}"
-    val filtered_rules = filter_rules_for_dom(rules, nodes)
-    val base_styles = compute_styles_with_material(
+    val filtered_rules = if use_kept: page_rules.filtered else: filter_rules_for_dom(rules, nodes)
+    val page_buckets = if use_kept: page_rules.buckets else: build_rule_buckets(filtered_rules, false)
+    val base_styles = compute_styles_with_buckets(
         nodes, filtered_rules, child_index, false, vector_fonts,
         material_entries, material_counts,
-        cpu_material_nodes, solid_material_nodes, width, height)
+        cpu_material_nodes, solid_material_nodes, width, height, page_buckets)
     if _phase_on:
         print "[web-phase] phase=style_end elapsed_ms={(default_frame_clock().now_micros() - render_start_us) / 1000}"
         # Cascade- and font-memo effectiveness, same level gate as the phase
@@ -1395,7 +1406,7 @@ fn _simple_web_layout_compose_document(
             " ovf_memo_misses={overflow_triple_memo_misses()}"
         print "[web-phase] font_measure {font_measure_probe_report()}"
     var styles = base_styles
-    val animation_registry = _simple_web_extract_keyframes(html)
+    val animation_registry = if split.found: split.sheet.keyframes else: _simple_web_extract_keyframes(html)
     var animation_schedule = _SimpleWebAnimationSchedule(
         animation_end_ms: -1,
         animation_next_ms: -1
