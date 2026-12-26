@@ -1,0 +1,186 @@
+# @cover src/lib/common/contracts/orchestration/worker_auto_registration_v1.spl
+use std.spec.*
+use std.common.crypto.sha256.sha256_text
+use std.common.contracts.orchestration.worker_auto_registration_v1.*
+
+fn _sample_caps() -> WorkerCapabilitiesV1:
+    WorkerCapabilitiesV1(
+        os_name: "linux",
+        arch: "x86_64",
+        runtime_class: "podman-rootless",
+        cpu_capacity_millis: 16000,
+        mem_capacity_mib: 65536,
+        gpu_summary: "none",
+        max_concurrent_launches: 4,
+        package_version: "1.0.0-rc.1",
+        package_digest: sha256_text("pkg-1.0.0-rc.1")
+    )
+
+fn _sample_grant() -> WorkerEnrollmentGrantV1:
+    WorkerEnrollmentGrantV1(
+        grant_id: "grant-001",
+        worker_id: "amd-32thread-128gb",
+        expected_host_key_fp: "SHA256:AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdefg",
+        controller_id: "xeon-controller",
+        controller_generation: 1,
+        issued_at_unix_ms: 1700000000000,
+        expires_at_unix_ms: 1700003600000,
+        allowed_os: "linux",
+        allowed_arch: "x86_64",
+        allowed_runtime_class: "podman-rootless",
+        authorized_principals: ["bob", "alice"]
+    )
+
+describe "worker auto-registration contracts V1":
+    it "pins Plan §6 liveness and reconnect timing constants":
+        expect(WORKER_HEARTBEAT_INTERVAL_MS_V1).to_equal(15000)
+        expect(WORKER_STALE_AFTER_MS_V1).to_equal(45000)
+        expect(WORKER_PLACEMENT_LEASE_MS_V1).to_equal(60000)
+        expect(WORKER_RECONNECT_MIN_MS_V1).to_equal(1000)
+        expect(WORKER_RECONNECT_MAX_MS_V1).to_equal(60000)
+        expect(WORKER_CHANNEL_PROTOCOL_VERSION_V1).to_equal(1)
+        expect(WORKER_GATEWAY_COMMAND_V1).to_equal("worker-channel-v1")
+
+    it "validates host key fingerprints, nonces, and roster states":
+        expect(worker_host_key_fp_valid_v1("SHA256:AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdefg")).to_equal(true)
+        expect(worker_host_key_fp_valid_v1("MD5:aa:bb")).to_equal(false)
+        expect(worker_host_key_fp_valid_v1("SHA256:short")).to_equal(false)
+        expect(worker_host_key_fp_valid_v1("SHA256:bad space here 123456")).to_equal(false)
+        expect(worker_nonce_valid_v1("nonce_0123456789abcdef")).to_equal(true)
+        expect(worker_nonce_valid_v1("short")).to_equal(false)
+        expect(worker_nonce_valid_v1("bad nonce with spaces 1234")).to_equal(false)
+        for st in ["Local", "Ready", "Busy", "Stale", "Draining", "Revoked", "Unreachable"]:
+            expect(worker_roster_state_valid_v1(st)).to_equal(true)
+        expect(worker_roster_state_valid_v1("Unknown")).to_equal(false)
+
+    it "round-trips enrollment grants with canonical digest verification":
+        val enc = worker_enrollment_grant_encode_v1(_sample_grant()).unwrap()
+        val dec = worker_enrollment_grant_decode_v1(enc).unwrap()
+        expect(dec.grant_id).to_equal("grant-001")
+        expect(dec.worker_id).to_equal("amd-32thread-128gb")
+        expect(dec.authorized_principals.len()).to_equal(2)
+        expect(dec.authorized_principals[0]).to_equal("alice")
+        expect(dec.authorized_principals[1]).to_equal("bob")
+        # Tampering invalidates the digest.
+        val tampered = enc.replace("amd-32thread-128gb", "other-worker")
+        expect(worker_enrollment_grant_decode_v1(tampered).unwrap_err()).to_equal("worker-grant-digest-mismatch")
+        # Expiry must exceed issuance.
+        var bad = _sample_grant()
+        bad.expires_at_unix_ms = bad.issued_at_unix_ms
+        expect(worker_enrollment_grant_finalize_v1(bad).unwrap_err()).to_equal("worker-grant-expiry-invalid")
+
+    it "round-trips hello, ack, and heartbeat messages and rejects invalid inputs":
+        val hello = WorkerChannelHelloV1(
+            protocol_version: 1,
+            worker_id: "amd-32thread-128gb",
+            boot_id: "boot-aaa-1",
+            controller_id: "xeon-controller",
+            controller_generation: 2,
+            session_nonce: "session-nonce-0001",
+            host_key_fp: "SHA256:AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdefg",
+            grant_id: "grant-001",
+            capabilities: _sample_caps()
+        )
+        val hello_enc = worker_channel_hello_encode_v1(hello).unwrap()
+        val hello_dec = worker_channel_hello_decode_v1(hello_enc).unwrap()
+        expect(hello_dec.boot_id).to_equal("boot-aaa-1")
+        expect(hello_dec.controller_generation).to_equal(2)
+        expect(hello_dec.capabilities.cpu_capacity_millis).to_equal(16000)
+        var bad_hello = hello
+        bad_hello.protocol_version = 99
+        expect(worker_channel_hello_validate_v1(bad_hello).unwrap_err()).to_equal("worker-hello-protocol-unsupported")
+
+        val ack = WorkerChannelAckV1(
+            ok: true, status: "enrolled", code: "",
+            worker_id: "amd-32thread-128gb", controller_id: "xeon-controller",
+            controller_generation: 2, session_nonce: "session-nonce-0001",
+            heartbeat_interval_ms: WORKER_HEARTBEAT_INTERVAL_MS_V1,
+            stale_after_ms: WORKER_STALE_AFTER_MS_V1,
+            placement_lease_ms: WORKER_PLACEMENT_LEASE_MS_V1
+        )
+        val ack_dec = worker_channel_ack_decode_v1(worker_channel_ack_encode_v1(ack)).unwrap()
+        expect(ack_dec.ok).to_equal(true)
+        expect(ack_dec.stale_after_ms).to_equal(45000)
+
+        val hb = WorkerHeartbeatV1(
+            worker_id: "amd-32thread-128gb", boot_id: "boot-aaa-1",
+            session_nonce: "session-nonce-0001", controller_generation: 2,
+            seq: 1, active_launches: 1, cpu_reserved_millis: 2000,
+            mem_reserved_mib: 4096, free_slots: 3
+        )
+        val hb_dec = worker_heartbeat_decode_v1(worker_heartbeat_encode_v1(hb).unwrap()).unwrap()
+        expect(hb_dec.seq).to_equal(1)
+        expect(hb_dec.free_slots).to_equal(3)
+        var bad_hb = hb
+        bad_hb.seq = 0
+        expect(worker_heartbeat_validate_v1(bad_hb).unwrap_err()).to_equal("worker-heartbeat-seq-invalid")
+
+    it "redacts roster entries and strictly rejects leaked listenAddr/token fields":
+        val reply = WorkerRosterReplyV1(
+            controller_id: "xeon-controller",
+            controller_generation: 1,
+            principal: "alice",
+            entries: [WorkerRosterEntryV1(
+                worker_id: "amd-32thread-128gb",
+                state: "Ready",
+                os_name: "linux",
+                arch: "x86_64",
+                cpu_capacity_millis: 16000,
+                mem_capacity_mib: 65536,
+                runtime_class: "podman-rootless",
+                gpu_summary: "none",
+                free_slots: 4,
+                max_slots: 4,
+                last_seen_age_ms: 5000,
+                lease_verified: true,
+                reason: ""
+            )]
+        )
+        val enc = worker_roster_reply_encode_v1(reply)
+        expect(enc.contains("listenAddr")).to_equal(false)
+        expect(enc.contains("token")).to_equal(false)
+        val dec = worker_roster_reply_decode_v1(enc).unwrap()
+        expect(dec.entries.len()).to_equal(1)
+        expect(dec.entries[0].state).to_equal("Ready")
+        val leaked = enc.replace("reason: \"\"", "reason: \"\", listenAddr: \"127.0.0.1:9999\"")
+        expect(worker_roster_reply_decode_v1(leaked).is_err()).to_equal(true)
+        val leaked_tok = enc.replace("reason: \"\"", "reason: \"\", token: \"secret\"")
+        expect(worker_roster_reply_decode_v1(leaked_tok).is_err()).to_equal(true)
+
+    it "computes bounded jittered reconnect backoff in [1000, 60000] ms":
+        for attempt in [0, 1, 2, 3, 4, 5, 6, 20]:
+            for seed in [-100, 0, 1, 20, 40, 999]:
+                val delay = worker_reconnect_backoff_ms_v1(attempt, seed)
+                expect(delay >= WORKER_RECONNECT_MIN_MS_V1).to_equal(true)
+                expect(delay <= WORKER_RECONNECT_MAX_MS_V1).to_equal(true)
+        # Attempt 0 with zero jitter (seed 20 -> pct 0) equals 1000ms.
+        expect(worker_reconnect_backoff_ms_v1(0, 20)).to_equal(1000)
+        # Attempt 2 with zero jitter equals 4000ms.
+        expect(worker_reconnect_backoff_ms_v1(2, 20)).to_equal(4000)
+        # Attempt 10 caps at 60000ms.
+        expect(worker_reconnect_backoff_ms_v1(10, 20)).to_equal(60000)
+
+    it "builds strict pinned outbound SSH argv with forwarding disabled":
+        val argv = worker_outbound_ssh_argv_v1(
+            "orchestrator.server.home.arpa", 22, "worker-svc",
+            "/var/lib/simple/worker/id_ed25519",
+            "/var/lib/simple/worker/known_hosts",
+            "orchestrator-gateway",
+            "/opt/simple/bin/simple-orchestrator"
+        ).unwrap()
+        expect(argv.contains("BatchMode=yes")).to_equal(true)
+        expect(argv.contains("StrictHostKeyChecking=yes")).to_equal(true)
+        expect(argv.contains("ClearAllForwardings=yes")).to_equal(true)
+        expect(argv.contains("ForwardAgent=no")).to_equal(true)
+        expect(argv.contains("ForwardX11=no")).to_equal(true)
+        expect(argv.contains("IdentityAgent=none")).to_equal(true)
+        expect(argv.contains("IdentitiesOnly=yes")).to_equal(true)
+        expect(argv.contains("UpdateHostKeys=no")).to_equal(true)
+        expect(argv.contains("orchestrator.server.home.arpa")).to_equal(true)
+        expect(argv[argv.len() - 1]).to_equal("/opt/simple/bin/simple-orchestrator worker-channel-v1")
+        # Unsafe inputs fail closed.
+        expect(worker_outbound_ssh_argv_v1("bad host", 22, "worker-svc", "/a/k", "/a/h", "alias", "/opt/bin").is_err()).to_equal(true)
+        expect(worker_outbound_ssh_argv_v1("orch.home.arpa", 0, "worker-svc", "/a/k", "/a/h", "alias", "/opt/bin").unwrap_err()).to_equal("worker-ssh-port-invalid")
+        expect(worker_outbound_ssh_argv_v1("orch.home.arpa", 22, "-evil", "/a/k", "/a/h", "alias", "/opt/bin").unwrap_err()).to_equal("worker-ssh-user-invalid")
+        expect(worker_outbound_ssh_argv_v1("orch.home.arpa", 22, "worker-svc", "../k", "/a/h", "alias", "/opt/bin").unwrap_err()).to_equal("worker-ssh-identity-path-invalid")
+        expect(worker_outbound_ssh_argv_v1("orch.home.arpa", 22, "worker-svc", "/a/k", "/a/../h", "alias", "/opt/bin").unwrap_err()).to_equal("worker-ssh-known-hosts-path-invalid")
