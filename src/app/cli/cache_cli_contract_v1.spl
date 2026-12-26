@@ -1,0 +1,296 @@
+#![allow(primitive_api)] # CLI cache control flags, resolved execution policy, and report contract mirror explicit typed scalars
+# Pure CLI cache controls contract & mode/standalone/sandbox policy (v1).
+#
+# Additive, opt-in contract implementing Design §8 & §10 (T10/T15):
+#   doc/05_design/compiled_libs_shared_interp_jit_cache_2026-12-26.md
+#
+# Zero imports, zero direct rt_env_*/rt_process_* calls, zero edits to
+# existing release/1.0.0 CLI routes.
+
+pub enum CliCacheSubcommandV1:
+    None
+    Explain
+    Warm
+    Stats
+    Verify
+
+pub enum CliCacheModeV1:
+    ReadWrite
+    ReadOnly
+    Off
+
+pub enum CliRequestedEngineV1:
+    Auto
+    Interp
+    Jit
+    Native
+
+pub struct CliCacheFlagsV1:
+    subcommand: CliCacheSubcommandV1
+    cache_mode: CliCacheModeV1
+    requested_engine: CliRequestedEngineV1
+    no_compile_guard: bool
+    strict_verify: bool
+    as_json: bool
+    target_path: text
+
+pub struct CliCacheExecutionContextV1:
+    is_standalone: bool
+    is_restricted_web: bool
+    jit_provider_available: bool
+    has_program_args: bool
+    installed_packages_enabled: bool
+
+pub struct CliCacheResolvedPolicyV1:
+    effective_engine: text
+    artifact_format: text
+    allow_disposable_cache: bool
+    allow_cache_writes: bool
+    use_installed_packages: bool
+    allow_scv_authority: bool
+    allow_host_native_fallback: bool
+    no_compile_guard: bool
+    strict_verify: bool
+    refused_reason: text
+
+pub struct CliCacheReportV1:
+    requested: text
+    actual: text
+    artifact: text
+    tier: text
+    source_authority: text
+    source_bytes_hashed: i64
+    parser_calls: i64
+    lowering_calls: i64
+    codegen_calls: i64
+    entry_calls: i64
+    fallback: bool
+    miss_reason: text
+
+fn _subcommand_is_none(subcommand: CliCacheSubcommandV1) -> bool:
+    match subcommand:
+        case CliCacheSubcommandV1.None: true
+        case _: false
+
+fn _parse_subcommand(raw: text) -> Result<CliCacheSubcommandV1, text>:
+    if raw == "explain":
+        return Ok(CliCacheSubcommandV1.Explain)
+    if raw == "warm":
+        return Ok(CliCacheSubcommandV1.Warm)
+    if raw == "stats":
+        return Ok(CliCacheSubcommandV1.Stats)
+    if raw == "verify":
+        return Ok(CliCacheSubcommandV1.Verify)
+    Err("unknown cache subcommand: " + raw)
+
+fn _parse_cache_mode(raw: text) -> Result<CliCacheModeV1, text>:
+    if raw == "read-write":
+        return Ok(CliCacheModeV1.ReadWrite)
+    if raw == "read-only":
+        return Ok(CliCacheModeV1.ReadOnly)
+    if raw == "off":
+        return Ok(CliCacheModeV1.Off)
+    Err("unknown cache mode: " + raw)
+
+fn _parse_engine(raw: text) -> Result<CliRequestedEngineV1, text>:
+    if raw == "auto":
+        return Ok(CliRequestedEngineV1.Auto)
+    if raw == "interp":
+        return Ok(CliRequestedEngineV1.Interp)
+    if raw == "jit":
+        return Ok(CliRequestedEngineV1.Jit)
+    if raw == "native":
+        return Ok(CliRequestedEngineV1.Native)
+    Err("unknown engine: " + raw)
+
+fn _is_script_like_path(raw: text) -> bool:
+    raw.ends_with(".spl") or raw.contains("/") or raw.contains("\\")
+
+fn _escape_quoted_text(value: text) -> text:
+    value.replace("\\", "\\\\")
+        .replace("\"", "\\\"")
+        .replace("\r", "\\r")
+        .replace("\n", "\\n")
+        .replace("\t", "\\t")
+
+fn _bool_text(value: bool) -> text:
+    if value: "true" else: "false"
+
+pub fn cli_cache_parse_flags_v1(args: [text]) -> Result<CliCacheFlagsV1, text>:
+    """Parse CLI cache subcommands and flags, stopping at `--` and failing closed on unknown values."""
+    var subcommand = CliCacheSubcommandV1.None
+    var cache_mode = CliCacheModeV1.ReadWrite
+    var requested_engine = CliRequestedEngineV1.Auto
+    var no_compile_guard = false
+    var strict_verify = false
+    var as_json = false
+    var target_path = ""
+    var i = 0
+    while i < args.len():
+        val tok = args[i]
+        if tok == "--":
+            break
+        elif tok == "cache" and _subcommand_is_none(subcommand) and target_path == "":
+            i = i + 1
+            if i >= args.len() or args[i] == "--":
+                return Err("missing cache subcommand")
+            match _parse_subcommand(args[i]):
+                case Ok(parsed): subcommand = parsed
+                case Err(err): return Err(err)
+        elif tok.starts_with("--cache="):
+            match _parse_cache_mode(tok[8:]):
+                case Ok(parsed): cache_mode = parsed
+                case Err(err): return Err(err)
+        elif tok == "--cache":
+            return Err("missing value for --cache=")
+        elif tok == "--cache-no-compile-guard":
+            no_compile_guard = true
+        elif tok == "--strict":
+            strict_verify = true
+        elif tok.starts_with("--engine="):
+            match _parse_engine(tok[9:]):
+                case Ok(parsed): requested_engine = parsed
+                case Err(err): return Err(err)
+        elif tok == "--engine":
+            return Err("missing value for --engine=")
+        elif tok == "--json":
+            as_json = true
+        elif tok.starts_with("-"):
+            # Unrelated CLI flags belong to the enclosing command.
+            i = i
+        elif _subcommand_is_none(subcommand) and target_path == "":
+            if tok == "explain" or tok == "warm" or tok == "stats" or tok == "verify":
+                match _parse_subcommand(tok):
+                    case Ok(parsed): subcommand = parsed
+                    case Err(err): return Err(err)
+            elif _is_script_like_path(tok):
+                target_path = tok
+            else:
+                return Err("unknown cache subcommand: " + tok)
+        elif target_path == "":
+            target_path = tok
+        i = i + 1
+    Ok(CliCacheFlagsV1(
+        subcommand: subcommand,
+        cache_mode: cache_mode,
+        requested_engine: requested_engine,
+        no_compile_guard: no_compile_guard,
+        strict_verify: strict_verify,
+        as_json: as_json,
+        target_path: target_path
+    ))
+
+pub fn cli_cache_resolve_execution_mode_v1(
+    flags: CliCacheFlagsV1,
+    ctx: CliCacheExecutionContextV1
+) -> Result<CliCacheResolvedPolicyV1, text>:
+    """Resolve effective execution engine, artifact format, cache write, and authority policy."""
+    val allow_disposable_cache = match flags.cache_mode:
+        case CliCacheModeV1.ReadWrite: true
+        case CliCacheModeV1.ReadOnly: true
+        case CliCacheModeV1.Off: false
+    val allow_cache_writes = match flags.cache_mode:
+        case CliCacheModeV1.ReadWrite: true
+        case CliCacheModeV1.ReadOnly: false
+        case CliCacheModeV1.Off: false
+    val use_installed_packages = ctx.installed_packages_enabled
+    val allow_scv_authority = (not ctx.is_standalone) and (not ctx.is_restricted_web)
+
+    var effective_engine = "interp"
+    var artifact_format = "interp_unit"
+    var allow_host_native_fallback = false
+
+    match flags.requested_engine:
+        case CliRequestedEngineV1.Jit:
+            if ctx.is_restricted_web:
+                return Err("restricted web script refuses explicit jit engine")
+            if not ctx.jit_provider_available:
+                return Err("explicit jit engine requested but jit provider is unavailable")
+            if ctx.has_program_args:
+                return Err("explicit jit engine does not support program arguments")
+            effective_engine = "jit"
+            artifact_format = "relocatable_function"
+            allow_host_native_fallback = false
+        case CliRequestedEngineV1.Native:
+            if ctx.is_restricted_web:
+                return Err("restricted web script refuses explicit native engine")
+            effective_engine = "native"
+            artifact_format = "native_object"
+            allow_host_native_fallback = false
+        case CliRequestedEngineV1.Interp:
+            effective_engine = "interp"
+            artifact_format = if ctx.is_restricted_web: "jir_smf" else: "interp_unit"
+            allow_host_native_fallback = false
+        case CliRequestedEngineV1.Auto:
+            if ctx.is_restricted_web:
+                effective_engine = "interp"
+                artifact_format = "jir_smf"
+                allow_host_native_fallback = false
+            elif ctx.has_program_args:
+                effective_engine = "interp"
+                artifact_format = "interp_unit"
+                allow_host_native_fallback = false
+            elif ctx.jit_provider_available:
+                effective_engine = "auto"
+                artifact_format = "smf"
+                allow_host_native_fallback = true
+            else:
+                effective_engine = "interp"
+                artifact_format = "interp_unit"
+                allow_host_native_fallback = false
+
+    Ok(CliCacheResolvedPolicyV1(
+        effective_engine: effective_engine,
+        artifact_format: artifact_format,
+        allow_disposable_cache: allow_disposable_cache,
+        allow_cache_writes: allow_cache_writes,
+        use_installed_packages: use_installed_packages,
+        allow_scv_authority: allow_scv_authority,
+        allow_host_native_fallback: allow_host_native_fallback,
+        no_compile_guard: flags.no_compile_guard,
+        strict_verify: flags.strict_verify,
+        refused_reason: ""
+    ))
+
+pub fn cli_cache_render_report_v1(report: CliCacheReportV1, as_json: bool) -> text:
+    """Render a cache execution receipt as SDN by default, or properly escaped JSON when requested."""
+    val req = _escape_quoted_text(report.requested)
+    val act = _escape_quoted_text(report.actual)
+    val art = _escape_quoted_text(report.artifact)
+    val tier = _escape_quoted_text(report.tier)
+    val auth = _escape_quoted_text(report.source_authority)
+    val miss = _escape_quoted_text(report.miss_reason)
+    val fb = _bool_text(report.fallback)
+    if as_json:
+        val json_lines = [
+            "{",
+            "  \"requested\": \"" + req + "\",",
+            "  \"actual\": \"" + act + "\",",
+            "  \"artifact\": \"" + art + "\",",
+            "  \"tier\": \"" + tier + "\",",
+            "  \"source_authority\": \"" + auth + "\",",
+            "  \"source_bytes_hashed\": " + report.source_bytes_hashed.to_text() + ",",
+            "  \"parser_calls\": " + report.parser_calls.to_text() + ",",
+            "  \"lowering_calls\": " + report.lowering_calls.to_text() + ",",
+            "  \"codegen_calls\": " + report.codegen_calls.to_text() + ",",
+            "  \"entry_calls\": " + report.entry_calls.to_text() + ",",
+            "  \"fallback\": " + fb + ",",
+            "  \"miss_reason\": \"" + miss + "\"",
+            "}"
+        ]
+        return json_lines.join("\n") + "\n"
+    val sdn_lines = [
+        "requested: \"" + req + "\"",
+        "actual: \"" + act + "\"",
+        "artifact: \"" + art + "\"",
+        "tier: \"" + tier + "\"",
+        "source_authority: \"" + auth + "\"",
+        "source_bytes_hashed: " + report.source_bytes_hashed.to_text(),
+        "parser_calls: " + report.parser_calls.to_text(),
+        "lowering_calls: " + report.lowering_calls.to_text(),
+        "codegen_calls: " + report.codegen_calls.to_text(),
+        "entry_calls: " + report.entry_calls.to_text(),
+        "fallback: " + fb,
+        "miss_reason: \"" + miss + "\""
+    ]
+    sdn_lines.join("\n") + "\n"
