@@ -12565,7 +12565,7 @@ impl MirLowering:
                 None
             case _: None
 
-    me lower_lambda_value_for_type(lam: HirExpr, declared: HirType?, runtime_any_abi: bool = false, param_records: [text] = [], erased_opt_ret_inner: HirType? = None, erased_opt_ret_auto: bool = false, self_symbol_id: i64 = -1) -> MirOperand?:
+    me lower_lambda_value_for_type(lam: HirExpr, declared: HirType?, runtime_any_abi: bool = false, param_records: [text] = [], erased_opt_ret_inner: HirType? = None, erased_opt_ret_auto: bool = false, self_symbol_id: i64 = -1, any_result_passes: bool = false) -> MirOperand?:
         if runtime_any_abi and declared != None:
             self.error_fatal("lambda cannot combine declared and contextual tagged ABI authority", Some(lam.span))
             return None
@@ -13168,7 +13168,10 @@ impl MirLowering:
                                         if hir_type_is_erased_opt_scalar_v1(det_tail):
                                             result = lw.encode_erased_scalar_opt_arg_v1(result, body, [], Some(det_tail))
                         case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char:
-                            result = lw.decode_erased_word_v1(lw.option_scalar_payload_of(result), return_type, true)
+                            if any_result_passes:
+                                result = lw.decode_any_result_word_v1(result, return_type)
+                            else:
+                                result = lw.decode_erased_word_v1(lw.option_scalar_payload_of(result), return_type, true)
                         case HirTypeKind.Any | HirTypeKind.TypeParam(_, _):
                             # A lambda lifted for `fn(.., C) -> C` (walker
                             # callbacks) returns into a tagged slot: box the
@@ -13634,15 +13637,23 @@ impl MirLowering:
         if actual_ret_opt == None:
             return None
         val actual_ret: HirType = actual_ret_opt.unwrap()
-        # A result read back as a tagged word is not adapted here: the
-        # adapter would only move the mismatch from the argument to the result.
-        if actual_ret.kind == HirTypeKind.Any:
-            return None
         # The adapter takes the slot's parameter types; an unresolved one
         # (Infer, Error) would only trade the raw word for a lowering error.
         if not lambda_abi_type_resolved(expected_fn_type):
             return None
+        # Every `any` parameter under a typed slot is adapted, text and records
+        # too: a loop, index, keys() or split() text is a raw char* (see
+        # direct_tagged_text_indices), and only the adapter's direct call tags
+        # it. A function whose result is `any` is adapted only where the slot's
+        # result is an integer or a bool, which the adapter decodes. In every
+        # other slot it is handed over as it is. That includes f64: the function
+        # boxes a float as its last step, the caller still finds the number in
+        # the float register, and a decoding adapter doubled the cost of a call.
         var needs_adapt = false
+        if actual_ret.kind == HirTypeKind.Any:
+            match self.callable_slot_result_type_v1(expected_fn_type).kind:
+                case HirTypeKind.Int(_, _) | HirTypeKind.Bool: needs_adapt = true
+                case _: return None
         var pi = 0
         while pi < expected_params.len():
             if actual_params[pi].kind == HirTypeKind.Any and expected_params[pi].kind != HirTypeKind.Any:
@@ -13662,7 +13673,42 @@ impl MirLowering:
             ai = ai + 1
         val adapter_body = HirExpr(kind: HirExprKind.Call(arg_value, adapter_args, []), has_type_: true, type_: actual_ret, span: arg_value.span)
         val adapter = HirExpr(kind: HirExprKind.Lambda(adapter_params, adapter_body, []), has_type_: false, type_: expected_fn_type, span: arg_value.span)
-        self.lower_lambda_value_for_type(adapter, Some(expected_fn_type))
+        self.lower_lambda_value_for_type(adapter, Some(expected_fn_type), false, [], None, false, -1, actual_ret.kind == HirTypeKind.Any)
+
+    me decode_any_result_word_v1(word: LocalId, target: MirType) -> LocalId:
+        """The integer or bool in the word a function with an `any` result gave
+        to its adapter for a typed function slot. Nothing stops here: such a
+        function may return anything and the caller may ignore it. An immediate
+        integer is shifted in line; a wide-integer box is read by
+        decode_runtime_value, which leaves every other heap word as it is."""
+        if target.kind != MirTypeKind.I64:
+            return self.decode_runtime_value(word, target)
+        var b = self.builder
+        val tag = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(word), mir_operand_const_int(7), MirType.i64())
+        val boxed = b.emit_binop(MirBinOp.Ne, mir_operand_copy(tag), mir_operand_const_int(0), MirType.bool())
+        val boxed_block = b.new_block(Some("any_result_boxed"))
+        val immediate_block = b.new_block(Some("any_result_immediate"))
+        val merge_block = b.new_block(Some("any_result_merge"))
+        val result = b.new_temp(MirType.i64())
+        b.terminate_if(mir_operand_copy(boxed), boxed_block, immediate_block)
+        b.switch_to_block(boxed_block)
+        self.builder = b
+        val wide = self.decode_runtime_value(word, target)
+        var b_wide = self.builder
+        b_wide.emit_copy(result, wide)
+        b_wide.terminate_goto(merge_block)
+        b_wide.switch_to_block(immediate_block)
+        val shifted = b_wide.emit_binop(MirBinOp.Shr, mir_operand_copy(word), mir_operand_const_int(3), MirType.i64())
+        b_wide.emit_copy(result, shifted)
+        b_wide.terminate_goto(merge_block)
+        b_wide.switch_to_block(merge_block)
+        self.builder = b_wide
+        result
+
+    me callable_slot_result_type_v1(fn_type: HirType) -> HirType:
+        match fn_type.kind:
+            case HirTypeKind.Function(_, ret, _): ret
+            case _: fn_type
 
     me adapt_erased_typeparam_callable_local_v1(arg_value: HirExpr, expected_fn_type: HirType) -> LocalId?:
         """Materialize `adapt_erased_typeparam_callable_arg_v1` as a `LocalId`
