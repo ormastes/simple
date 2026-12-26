@@ -6,7 +6,8 @@
 # `constraints` and `index` records appear only for tables that have any.
 #
 # Log: `#puredb-wal-v2|<image sha256>|<sha256 of what precedes it>`, then one
-# `TX|<length>|<sha256>|<operations>` line per transaction. The header's own
+# `TX|<length>|<sha256>|<operations>|<length>` line per transaction (earlier
+# 4-field lines without the trailing length are still read). The header's own
 # checksum separates a damaged log, which must not be opened, from one left
 # behind by a crash between publishing a new image and removing the old log,
 # whose transactions the image already contains.
@@ -514,15 +515,22 @@ fn _wal_frame(store: _PureStore, mark: i64) -> text:
             ops.push("Y" + owner + "|" + entry.pos.to_text())
     _wal_line(ops)
 
-# One transaction as it stands in the log.
+# One transaction as it stands in the log. The trailing length repeats the
+# payload length after the payload so a lost sector that wipes the start of
+# an earlier line and joins it with this one cannot hide that two lines were
+# joined.
 fn _wal_line(ops: [text]) -> text:
     val payload = _pdb_escape_fast(ops.join("\n"))
-    "TX|" + payload.byte_len().to_text() + "|" + sha256_text(payload) + "|" + payload + "\n"
+    val len_text = payload.byte_len().to_text()
+    "TX|" + len_text + "|" + sha256_text(payload) + "|" + payload + "|" + len_text + "\n"
 
-# Operations of one frame line, or None when it is not intact.
+# Operations of one frame line, or None when it is not intact. Accepts both
+# the 5-field format with trailing length and earlier 4-field lines.
 fn _wal_frame_ops(line: text) -> [text]?:
     val parts = line.split("|")
-    if parts.len() != 4 or parts[0] != "TX":
+    if (parts.len() != 4 and parts.len() != 5) or parts[0] != "TX":
+        return None
+    if parts.len() == 5 and parts[4] != parts[1]:
         return None
     val declared = _pdb_v2_decimal_length(parts[1])
     if declared.is_none() or parts[3].byte_len() != declared.unwrap() or sha256_text(parts[3]) != parts[2]:
