@@ -267,6 +267,9 @@ case " $* " in
     elif [ "${PHASE_SKIPPED_FULL_INVENTORY:-0}" = 1 ] && \
        [ "${1:-}" = test/01_unit/compiler/fixture_test.spl ]; then
       echo '{"success":true,"spec":{"success":true,"total_passed":0,"total_failed":0,"total_skipped":1,"total_pending":0,"total_duration_ms":0,"groups":[],"files":[]},"spl_doctest":null,"sdoctest":null}'
+    elif [ "${PHASE_ZERO_EXECUTED_JSON:-0}" = 1 ] && \
+       { [ "${1:-}" = "${PHASE_LOADER_ORACLE:?}" ] || [ "${1:-}" = test/01_unit/compiler/fixture_test.spl ]; }; then
+      echo '{"success":true,"spec":{"success":true,"total_passed":0,"total_failed":0,"total_skipped":0,"total_pending":0,"total_duration_ms":0,"groups":[],"files":[]},"spl_doctest":null,"sdoctest":null}'
     else
       echo '{"success":true,"spec":{"success":true,"total_passed":1,"total_failed":0,"total_skipped":0,"total_pending":0,"total_duration_ms":0,"groups":[],"files":[]},"spl_doctest":null,"sdoctest":null}'
     fi
@@ -755,5 +758,112 @@ PHASE_TOOL="$tmp/tool" BOOTSTRAP_VERIFY_NATIVE_INTERNAL_TIMEOUT=600 \
 grep -Fq 'task=compiler_cli_build|result=FAIL|status=90' \
   "$tmp/stage4-snapshot-tampered-work/summary.env" ||
   fail "Stage4 compiler snapshot mutation was not rejected after build"
+
+# Zero-executed terminal JSON (exit 0, success=true, all counters 0) must
+# fail closed with status=92 and retained zero counts on both focused and
+# repository inventory rows.
+: >"$tmp/executions"
+status=0
+PATH="$tmp/bin:$PATH" PHASE_ZERO_EXECUTED_JSON=1 \
+PHASE_INVOCATIONS="$tmp/invocations" PHASE_EXECUTIONS="$tmp/executions" \
+PHASE_TOOL="$tmp/tool" BOOTSTRAP_VERIFY_NATIVE_INTERNAL_TIMEOUT=600 \
+  sh "$root/scripts/bootstrap/bootstrap-phase-verification.shs" \
+    --phase=stage4 --compiler="$compiler" --compiler-sha256="$compiler_sha" \
+    --strategy=full --hash-policy=canonical --source-root="$tmp/source" \
+    --runtime-path="$tmp/runtime" --work-root="$tmp/zero-executed-json-work" \
+    --timeout-seconds=30 || status=$?
+[ "$status" -ne 0 ] || fail "zero-executed terminal JSON was admitted"
+grep -E '^task=loader_interpreter_tests\|result=FAIL\|status=92\|.*\|executed=0\|passed=0\|failed=0\|skipped=0$' \
+  "$tmp/zero-executed-json-work/summary.env" >/dev/null ||
+  fail "zero-executed loader row did not fail with status=92 and retained zero counts"
+awk -F '\t' '$1 ~ /fixture_test[.]spl$/ && $2 == "FAIL" && $3 == 92 && \
+  $4 == 0 && $5 == 0 && $6 == 0 && $7 == 0 { found=1 } END { exit !found }' \
+  "$tmp/zero-executed-json-work/logs/repository_full_tests.inventory.tsv" ||
+  fail "zero-executed repository row did not fail with status=92 and retained zero counts"
+
+# Stage3 provenance negative controls: every missing, non-canonical,
+# cross-phase, symlinked, or forged provenance input must fail closed before
+# any tool execution occurs.
+: >"$tmp/executions"
+mkdir -p "$tmp/stage3-prov"
+cat >"$tmp/stage3-prov/forged.manifest" <<EOF
+schema=simple-bootstrap-stage3-provenance-v6
+status=pass
+stage3_sha256=$compiler_sha
+output_sha256=$compiler_sha
+EOF
+ln -s "$tmp/stage3-prov/forged.manifest" "$tmp/stage3-prov/link.manifest"
+
+check_stage3_rejected() {
+  case_name=$1
+  expected_msg=$2
+  shift 2
+  err_log="$tmp/stage3-prov/$case_name.err"
+  status=0
+  PATH="$tmp/bin:$PATH" PHASE_INVOCATIONS="$tmp/invocations" \
+  PHASE_EXECUTIONS="$tmp/executions" PHASE_TOOL="$tmp/tool" \
+    sh "$root/scripts/bootstrap/bootstrap-phase-verification.shs" "$@" \
+    >"$tmp/stage3-prov/$case_name.out" 2>"$err_log" || status=$?
+  [ "$status" -ne 0 ] || fail "Stage3 provenance negative control '$case_name' was admitted"
+  grep -Fq -- "$expected_msg" "$err_log" ||
+    fail "Stage3 provenance negative control '$case_name' lacked expected diagnostic '$expected_msg'"
+  [ ! -s "$tmp/executions" ] ||
+    fail "Stage3 provenance negative control '$case_name' executed tools"
+}
+
+check_stage3_rejected missing-provenance \
+  'Stage3 requires admitted provenance' \
+  --phase=stage3 --compiler="$compiler" --compiler-sha256="$compiler_sha" \
+  --strategy=full --hash-policy=canonical --source-root="$tmp/source" \
+  --runtime-path="$tmp/runtime" --work-root="$tmp/stage3-prov/missing" \
+  --timeout-seconds=30
+
+check_stage3_rejected temporary-policy \
+  'Stage3 requires canonical provenance' \
+  --phase=stage3 --stage3-provenance="$tmp/stage3-prov/forged.manifest" \
+  --compiler="$compiler" --compiler-sha256="$compiler_sha" \
+  --strategy=full --hash-policy=temporary --source-root="$tmp/source" \
+  --runtime-path="$tmp/runtime" --work-root="$tmp/stage3-prov/temporary" \
+  --timeout-seconds=30
+
+check_stage3_rejected cross-phase-stage4 \
+  '--stage3-provenance is stage3-only' \
+  --phase=stage4 --stage3-provenance="$tmp/stage3-prov/forged.manifest" \
+  --compiler="$compiler" --compiler-sha256="$compiler_sha" \
+  --strategy=full --hash-policy=canonical --source-root="$tmp/source" \
+  --runtime-path="$tmp/runtime" --work-root="$tmp/stage3-prov/stage4-flag" \
+  --timeout-seconds=30
+
+check_stage3_rejected native-exec-stage4 \
+  '--test-execution=native is stage3-only' \
+  --phase=stage4 --test-execution=native \
+  --compiler="$compiler" --compiler-sha256="$compiler_sha" \
+  --strategy=full --hash-policy=canonical --source-root="$tmp/source" \
+  --runtime-path="$tmp/runtime" --work-root="$tmp/stage3-prov/stage4-native" \
+  --timeout-seconds=30
+
+check_stage3_rejected absent-provenance-file \
+  'invalid Stage3 provenance file' \
+  --phase=stage3 --stage3-provenance="$tmp/stage3-prov/does-not-exist.manifest" \
+  --compiler="$compiler" --compiler-sha256="$compiler_sha" \
+  --strategy=full --hash-policy=canonical --source-root="$tmp/source" \
+  --runtime-path="$tmp/runtime" --work-root="$tmp/stage3-prov/absent" \
+  --timeout-seconds=30
+
+check_stage3_rejected symlink-provenance \
+  'invalid Stage3 provenance file' \
+  --phase=stage3 --stage3-provenance="$tmp/stage3-prov/link.manifest" \
+  --compiler="$compiler" --compiler-sha256="$compiler_sha" \
+  --strategy=full --hash-policy=canonical --source-root="$tmp/source" \
+  --runtime-path="$tmp/runtime" --work-root="$tmp/stage3-prov/symlink" \
+  --timeout-seconds=30
+
+check_stage3_rejected forged-manifest \
+  'Stage3 provenance is not current' \
+  --phase=stage3 --stage3-provenance="$tmp/stage3-prov/forged.manifest" \
+  --compiler="$compiler" --compiler-sha256="$compiler_sha" \
+  --strategy=full --hash-policy=canonical --source-root="$tmp/source" \
+  --runtime-path="$tmp/runtime" --work-root="$tmp/stage3-prov/forged" \
+  --timeout-seconds=30
 
 echo 'bootstrap_phase_command_owner_test: PASS'
