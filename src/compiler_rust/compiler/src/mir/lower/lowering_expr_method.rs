@@ -1425,7 +1425,34 @@ impl<'a> MirLowerer<'a> {
             let key_reg = self.box_runtime_key_by_hir_type(raw_key_reg, args[0].ty)?;
 
             let raw_value_reg = self.lower_expr(&args[1])?;
-            let value_reg = if !value_is_heap && args[1].ty == TypeId::U64 {
+            let dict_float_bits = self
+                .type_registry
+                .and_then(|tr| tr.get(receiver.ty))
+                .and_then(|ty| match ty {
+                    crate::hir::HirType::Dict { value: TypeId::F32, .. } => Some(-32i64),
+                    crate::hir::HirType::Dict { value: TypeId::F64, .. } => Some(-64i64),
+                    _ => None,
+                });
+            let value_reg = if let (Some(bits), true) = (
+                dict_float_bits,
+                args[1].ty == TypeId::ANY && self.signed_word_lane,
+            ) {
+                self.with_func(|func, current_block| {
+                    let bits_reg = func.new_vreg();
+                    let boxed = func.new_vreg();
+                    let block = func.block_mut(current_block).unwrap();
+                    block.instructions.push(MirInst::ConstInt {
+                        dest: bits_reg,
+                        value: bits,
+                    });
+                    block.instructions.push(MirInst::Call {
+                        dest: Some(boxed),
+                        target: crate::mir::effects::CallTarget::from_name("rt_any_cast_float_checked"),
+                        args: vec![raw_value_reg, bits_reg],
+                    });
+                    boxed
+                })?
+            } else if !value_is_heap && args[1].ty == TypeId::U64 {
                 self.box_u64_runtime_value(raw_value_reg)?
             } else if !value_is_heap && needs_int_boxing(args[1].ty) {
                 self.with_func(|func, current_block| {

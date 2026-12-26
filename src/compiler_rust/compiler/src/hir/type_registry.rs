@@ -113,6 +113,9 @@ pub struct TypeRegistry {
     const_generic_bindings: HashMap<TypeId, HashMap<String, i64>>,
     /// Declared integer values for enum variants (`A = 5, B, C = 9` -> `5, 6, 9`).
     enum_variant_int_values: HashMap<TypeId, HashMap<String, i64>>,
+    /// Explicit enum variant discriminants (`enum E: A = 5, B, C = 9`), keyed by
+    /// enum name -> (variant name -> declared integer value).
+    enum_explicit_discriminants: HashMap<String, HashMap<String, i64>>,
 }
 
 impl TypeRegistry {
@@ -126,6 +129,7 @@ impl TypeRegistry {
             merged_enum_ids: std::collections::HashSet::new(),
             const_generic_bindings: HashMap::new(),
             enum_variant_int_values: HashMap::new(),
+            enum_explicit_discriminants: HashMap::new(),
         };
 
         // Register built-in types
@@ -354,6 +358,19 @@ impl TypeRegistry {
         self.merged_enum_ids.insert(id);
     }
 
+    /// Record explicit integer discriminants for `enum_name` (`variant = value`).
+    /// Bug: doc/08_tracking/bug/db/seed_enum_as_int_wrong_in_both_lanes_2026-12-25.sdn
+    pub fn record_enum_discriminants(&mut self, enum_name: String, values: Vec<(String, i64)>) {
+        let map = self.enum_explicit_discriminants.entry(enum_name).or_default();
+        for (variant, val) in values {
+            map.insert(variant, val);
+        }
+    }
+
+    fn explicit_discriminant(&self, enum_name: &str, variant: &str) -> Option<i64> {
+        self.enum_explicit_discriminants.get(enum_name)?.get(variant).copied()
+    }
+
     /// #6953: discriminant of `variant` in its OWNING enum -- the enum `ty`
     /// is (through shared/optional pointers), else the enum registered as
     /// `enum_name` (or its last path segment). `None` when neither resolves to
@@ -450,7 +467,10 @@ impl TypeRegistry {
 
     fn declared_index_through(&self, ty: TypeId, variant: &str, depth: u8) -> Option<i64> {
         match self.types.get(&ty)? {
-            HirType::Enum { variants, .. } if !self.merged_enum_ids.contains(&ty) => {
+            HirType::Enum { name, variants, .. } if !self.merged_enum_ids.contains(&ty) => {
+                if let Some(explicit) = self.explicit_discriminant(name, variant) {
+                    return Some(explicit);
+                }
                 simple_runtime::value::declared_variant_discriminant(variants.iter().map(|(name, _)| name.as_str()), variant)
                     .map(i64::from)
             }

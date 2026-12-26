@@ -582,6 +582,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_any_cast_int",
     "rt_any_cast_int_checked",
     "rt_any_cast_float_checked",
+    "rt_char_to_string",
     // The final value of a `&mut` parameter, from the callee to its caller.
     "rt_mut_param_set",
     "rt_mut_param_take",

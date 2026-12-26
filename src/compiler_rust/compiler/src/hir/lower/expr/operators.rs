@@ -980,7 +980,11 @@ impl Lowerer {
         // launder it into an interpreter fallback (exec_core.rs
         // `jit_failure_must_propagate`).
         // Bug: optional_as_cast_yields_zero_2026_11_09.
-        if ctx.unsafe_depth == 0 && Self::is_numeric_type_id(target) && self.is_optional_source_type(expr_hir.ty) {
+        // Bug: seed_jit_cast_to_bool_of_text_and_float_wrong_2026-12-24.
+        if ctx.unsafe_depth == 0
+            && (Self::is_numeric_type_id(target) || target == TypeId::BOOL)
+            && self.is_optional_source_type(expr_hir.ty)
+        {
             return Err(LowerError::OptionalCast {
                 target: self.type_display_name(target),
             });

@@ -1442,6 +1442,35 @@ impl Lowerer {
         if !declarations.contains(&names) {
             declarations.push(names);
         }
+        // Record explicit integer discriminants (`A = 5, B, C = 9`).
+        let mut next = 0i64;
+        let mut explicit = Vec::with_capacity(e.variants.len());
+        let mut has_explicit = false;
+        for v in &e.variants {
+            let val = match &v.discriminant {
+                Some(simple_parser::ast::Expr::Integer(n)) => {
+                    has_explicit = true;
+                    *n
+                }
+                Some(simple_parser::ast::Expr::Unary {
+                    op: simple_parser::ast::UnaryOp::Neg,
+                    operand,
+                }) => {
+                    if let simple_parser::ast::Expr::Integer(n) = operand.as_ref() {
+                        has_explicit = true;
+                        -*n
+                    } else {
+                        next
+                    }
+                }
+                _ => next,
+            };
+            explicit.push((v.name.clone(), val));
+            next = val.wrapping_add(1);
+        }
+        if has_explicit {
+            self.module.types.record_enum_discriminants(e.name.clone(), explicit);
+        }
     }
 
     /// The field names, in declaration order, that named arguments of

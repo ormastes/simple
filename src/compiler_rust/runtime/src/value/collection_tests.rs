@@ -437,6 +437,29 @@ fn test_any_cast_int_text_is_code_point() {
     assert_eq!(super::rt_any_cast_int(RuntimeValue::from_int(-7)), -7);
     assert_eq!(super::rt_any_cast_int(RuntimeValue::from_bool(true)), 1);
     assert_eq!(super::rt_any_cast_int(RuntimeValue::from_float(2.9)), 2);
+    assert_eq!(super::rt_any_cast_int_checked(RuntimeValue::from_char('A'), 64), 65);
+    assert_eq!(super::rt_any_cast_int_checked(crate::value::rt_enum_new(999, 5, RuntimeValue::NIL), 64), 5);
+}
+
+#[test]
+fn test_any_cast_and_unbox_float_checked_and_char_to_string() {
+    assert_eq!(super::rt_any_cast_float_checked(RuntimeValue::from_int(7), 64), 7.0);
+    assert_eq!(super::rt_any_cast_float_checked(RuntimeValue::from_float(2.5), 64), 2.5);
+    assert_eq!(super::rt_any_cast_float_checked(RuntimeValue::from_bool(true), 64), 1.0);
+    assert_eq!(super::rt_any_cast_float_checked(RuntimeValue::from_bool(false), 64), 0.0);
+    assert_eq!(super::rt_any_cast_float_checked(RuntimeValue::from_u64(42), 32).as_float(), 42.0);
+    assert_eq!(super::rt_any_cast_float_checked(RuntimeValue::from_int(7), -64).as_float(), 7.0);
+    assert_eq!(super::rt_any_cast_float_checked(RuntimeValue::from_float(3.25), -64).as_float(), 3.25);
+
+    let u = unsafe { super::rt_string_new(b"u".as_ptr(), 1) };
+    assert_eq!(super::rt_char_to_string(u).to_raw(), u.to_raw());
+    let from_char = super::rt_char_to_string(RuntimeValue::from_char('é'));
+    assert_eq!(super::rt_string_len(from_char), 2);
+    let from_raw = super::rt_char_to_string(RuntimeValue::from_raw(66));
+    assert_eq!(super::rt_string_len(from_raw), 1);
+    assert_eq!(unsafe { *super::rt_string_data(from_raw) }, b'B');
+    assert!(!RuntimeValue::truthy(unsafe { super::rt_string_new(b"".as_ptr(), 0) }));
+    assert!(RuntimeValue::truthy(u));
 }
 
 #[test]

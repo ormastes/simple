@@ -8044,9 +8044,11 @@ pub extern "C" fn rt_any_cast_int(value: RuntimeValue) -> i64 {
 }
 
 /// `v as <int>` where `v` is text or `any`. Text must be exactly one character
-/// and gives its code point; other text is the interpreter's type error.
-/// `target` is the width of the integer type, negative for an unsigned one.
+/// and gives its code point; other text and `nil` are the interpreter's type
+/// error. `target` is the width of the integer type, negative for an unsigned
+/// one.
 /// Bug: doc/08_tracking/bug/db/text_cast_to_int_differs_by_lane_2026-12-25.sdn
+/// Bug: doc/08_tracking/bug/db/nil_as_int_does_not_stop_in_compiled_lanes_2026-12-25.sdn
 /// Twin: `src/runtime/runtime_native.c`.
 #[no_mangle]
 pub extern "C" fn rt_any_cast_int_checked(value: RuntimeValue, target: i64) -> i64 {
@@ -8058,6 +8060,12 @@ pub extern "C" fn rt_any_cast_int_checked(value: RuntimeValue, target: i64) -> i
             target.unsigned_abs()
         );
         std::process::exit(1);
+    }
+    if let Some(ch) = value.as_char() {
+        return ch as i64;
+    }
+    if value.heap_type() == Some(HeapObjectType::Enum) {
+        return crate::value::rt_enum_discriminant(value);
     }
     if value.heap_type() != Some(HeapObjectType::String) {
         return rt_any_to_int(value);
@@ -8097,6 +8105,9 @@ pub extern "C" fn rt_any_cast_float_checked(value: RuntimeValue, bits: i64) -> R
     if let Some(u) = value.as_heap_u64() {
         return RuntimeValue::from_float(u as f64);
     }
+    if let Some(i) = value.as_heap_i64() {
+        return RuntimeValue::from_float(i as f64);
+    }
     if value.is_int() {
         return RuntimeValue::from_float(value.as_int() as f64);
     }
@@ -8123,6 +8134,23 @@ pub extern "C" fn rt_any_cast_float_checked(value: RuntimeValue, bits: i64) -> R
     std::process::exit(1);
 }
 
+/// Convert a `char`-typed runtime value to a single-character UTF-8 string.
+/// Accepts the current seed representation (1-char heap string), an ADR-005
+/// `TAG_SPECIAL` char box, or a raw Unicode scalar value.
+/// Bug: doc/08_tracking/bug/db/seed_jit_char_result_and_conversions_wrong_2026-12-25.sdn
+/// Twin: `src/runtime/runtime_native.c`.
+#[no_mangle]
+pub extern "C" fn rt_char_to_string(value: RuntimeValue) -> RuntimeValue {
+    if value.heap_type() == Some(HeapObjectType::String) {
+        return value;
+    }
+    if let Some(ch) = value.as_char() {
+        let mut buf = [0u8; 4];
+        let s = ch.encode_utf8(&mut buf);
+        return unsafe { rt_string_new(s.as_ptr(), s.len() as u64) };
+    }
+    rt_char_from_code(value.to_raw() as i64)
+}
 thread_local! {
     /// Final values of `&mut` parameters, by parameter position.
     static MUT_PARAM_VALUES: std::cell::RefCell<Vec<Option<RuntimeValue>>> = const { std::cell::RefCell::new(Vec::new()) };

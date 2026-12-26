@@ -394,7 +394,10 @@ impl<'a> MirLowerer<'a> {
             // representation-aware helper only when both operands are known
             // text. Keep identity (`is`), ANY dispatch, and all other types on
             // their existing paths.
-            if matches!(op, BinOp::Eq | BinOp::NotEq) && left.ty == TypeId::STRING && right.ty == TypeId::STRING {
+            if matches!(op, BinOp::Eq | BinOp::NotEq)
+                && matches!(left.ty, TypeId::STRING | TypeId::CHAR)
+                && matches!(right.ty, TypeId::STRING | TypeId::CHAR)
+            {
                 // Todo 1125: an operand only this comparison holds (a fresh
                 // string or fresh-text call result) dies here; the result is
                 // a bool, so nothing can alias it. JIT release lane only.
@@ -487,7 +490,9 @@ impl<'a> MirLowerer<'a> {
             // Only use string concat when at least one operand is known STRING.
             // ANY-typed operands (untyped fn params) do not reach here for Add —
             // they are handled above. Sub/Mul always emit BinOp.
-            let is_string_add = op == BinOp::Add && (left.ty == TypeId::STRING || right.ty == TypeId::STRING);
+            let is_string_add = op == BinOp::Add
+                && (matches!(left.ty, TypeId::STRING | TypeId::CHAR)
+                    || matches!(right.ty, TypeId::STRING | TypeId::CHAR));
             let is_array_add = op == BinOp::Add
                 && self
                     .type_registry
@@ -803,14 +808,84 @@ impl<'a> MirLowerer<'a> {
             (source_reg, inner.ty)
         };
 
-        // Text that is not exactly one character is no integer. The checked
-        // entry stops with the interpreter's report; the plain decode answered
-        // 0, or parsed "123". Text and `any` share it, because `char_at` is
-        // ANY-typed.
+        // `n as char` on the seed JIT lane: construct the same 1-character
+        // UTF-8 heap string that character literals and `s[i]` carry while
+        // SIMPLE_CHAR_LITERAL_LEXER is off, so `print (66 as char)` and
+        // `(67 as char) == 'C'` agree with the interpreter.
+        // Bug: doc/08_tracking/bug/db/seed_jit_char_result_and_conversions_wrong_2026-12-25.sdn
+        if target == TypeId::CHAR
+            && self.signed_word_lane
+            && matches!(
+                inner.ty,
+                TypeId::I8
+                    | TypeId::I16
+                    | TypeId::I32
+                    | TypeId::I64
+                    | TypeId::U8
+                    | TypeId::U16
+                    | TypeId::U32
+                    | TypeId::U64
+            )
+        {
+            return self.with_func(|func, current_block| {
+                let code = if inner.ty == TypeId::I64 {
+                    source_reg
+                } else {
+                    let widened = func.new_vreg();
+                    func.block_mut(current_block).unwrap().instructions.push(MirInst::Cast {
+                        dest: widened,
+                        source: source_reg,
+                        from_ty: inner.ty,
+                        to_ty: TypeId::I64,
+                    });
+                    widened
+                };
+                let dest = func.new_vreg();
+                func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
+                    dest: Some(dest),
+                    target: crate::mir::CallTarget::from_name("rt_char_from_code"),
+                    args: vec![code],
+                });
+                dest
+            });
+        }
+
+        // Enum value cast to integer: read its declared discriminant via
+        // `rt_enum_discriminant`, not the heap pointer bits. Option<T> is
+        // excluded here (already rejected outside `unsafe` in HIR and
+        // unwrapped above inside `unsafe`).
+        // Bug: doc/08_tracking/bug/db/seed_enum_as_int_wrong_in_both_lanes_2026-12-25.sdn
+        let is_non_option_enum = self
+            .type_registry
+            .is_some_and(|tr| matches!(tr.get(from_ty), Some(HirType::Enum { name, .. }) if name != "Option"));
+        let (source_reg, from_ty) = if is_non_option_enum && Self::int_cast_target_code(target).is_some() {
+            let disc = self.with_func(|func, current_block| {
+                let dest = func.new_vreg();
+                func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
+                    dest: Some(dest),
+                    target: crate::mir::CallTarget::from_name("rt_enum_discriminant"),
+                    args: vec![source_reg],
+                });
+                dest
+            })?;
+            (disc, TypeId::I64)
+        } else {
+            (source_reg, from_ty)
+        };
+
+        // Text that is not exactly one character is no integer, and `nil` is
+        // never an integer. The checked entry stops with the interpreter's
+        // report; `char` shares it because character literals carry 1-char
+        // strings on the seed lane (and `rt_any_cast_int_checked` also accepts
+        // ADR-005 `TAG_SPECIAL` char boxes).
         // Bug: doc/08_tracking/bug/db/text_cast_to_int_differs_by_lane_2026-12-25.sdn
+        // Bug: doc/08_tracking/bug/db/nil_as_int_does_not_stop_in_compiled_lanes_2026-12-25.sdn
+        // Bug: doc/08_tracking/bug/db/seed_jit_char_as_int_gives_address_2026-12-25.sdn
         let checked_target = Self::int_cast_target_code(target).filter(|_| {
             self.signed_word_lane
-                && (from_ty == TypeId::STRING || from_ty == TypeId::ANY && !Self::is_raw_literal_typed_any(inner))
+                && (from_ty == TypeId::STRING
+                    || from_ty == TypeId::CHAR
+                    || from_ty == TypeId::ANY && !Self::is_raw_literal_typed_any(inner))
         });
         let (source_reg, from_ty) = if let Some(code) = checked_target {
             let decoded = self.with_func(|func, current_block| {
@@ -836,6 +911,52 @@ impl<'a> MirLowerer<'a> {
             } else {
                 (source_reg, from_ty)
             }
+        } else {
+            (source_reg, from_ty)
+        };
+
+        // `v as f64`/`f32` on the seed JIT lane where `v` is `any`, `text`, or
+        // `char`: route through `rt_any_cast_float_checked` so ints, floats,
+        // and bools (1.0/0.0) convert cleanly while text and nil stop with the
+        // interpreter's type error (instead of multiplying by 1.0 or reading
+        // the first byte).
+        // Bug: doc/08_tracking/bug/db/seed_any_cast_to_f64_accepts_text_and_nil_2026-12-25.sdn
+        // Bug: doc/08_tracking/bug/db/text_cast_to_int_differs_by_lane_2026-12-25.sdn
+        let checked_float_bits = if self.signed_word_lane
+            && (from_ty == TypeId::STRING
+                || from_ty == TypeId::CHAR
+                || (from_ty == TypeId::ANY && !Self::is_raw_literal_typed_any(inner)))
+        {
+            match target {
+                TypeId::F32 => Some(32i64),
+                TypeId::F64 => Some(64i64),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let (source_reg, from_ty) = if let Some(bits) = checked_float_bits {
+            let decoded = self.with_func(|func, current_block| {
+                let bits_reg = func.new_vreg();
+                let boxed = func.new_vreg();
+                let dest = func.new_vreg();
+                let block = func.block_mut(current_block).unwrap();
+                block.instructions.push(MirInst::ConstInt {
+                    dest: bits_reg,
+                    value: bits,
+                });
+                block.instructions.push(MirInst::Call {
+                    dest: Some(boxed),
+                    target: crate::mir::CallTarget::from_name("rt_any_cast_float_checked"),
+                    args: vec![source_reg, bits_reg],
+                });
+                block.instructions.push(MirInst::UnboxFloat {
+                    dest,
+                    value: boxed,
+                });
+                dest
+            })?;
+            (decoded, TypeId::F64)
         } else {
             (source_reg, from_ty)
         };
@@ -1269,11 +1390,16 @@ impl<'a> MirLowerer<'a> {
         // `<special:15>`). Build the one-code-point UTF-8 string directly;
         // the runtime helper also rejects invalid Unicode scalar values.
         if ty == TypeId::CHAR {
+            let helper = if self.signed_word_lane {
+                "rt_char_to_string"
+            } else {
+                "rt_char_from_code"
+            };
             return self.with_func(|func, current_block| {
                 let dest = func.new_vreg();
                 func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
                     dest: Some(dest),
-                    target: crate::mir::CallTarget::from_name("rt_char_from_code"),
+                    target: crate::mir::CallTarget::from_name(helper),
                     args: vec![reg],
                 });
                 dest

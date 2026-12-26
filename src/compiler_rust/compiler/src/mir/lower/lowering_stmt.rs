@@ -1808,6 +1808,28 @@ impl<'a> MirLowerer<'a> {
                                 });
                                 unboxed
                             })?
+                        } else if is_tagged_val && target_is_float && ty == TypeId::ANY {
+                            let bits = if target.ty == TypeId::F32 { -32i64 } else { -64i64 };
+                            self.with_func(|func, current_block| {
+                                let bits_reg = func.new_vreg();
+                                let boxed = func.new_vreg();
+                                let unboxed = func.new_vreg();
+                                let block = func.block_mut(current_block).unwrap();
+                                block.instructions.push(MirInst::ConstInt {
+                                    dest: bits_reg,
+                                    value: bits,
+                                });
+                                block.instructions.push(MirInst::Call {
+                                    dest: Some(boxed),
+                                    target: CallTarget::from_name("rt_any_cast_float_checked"),
+                                    args: vec![val_reg, bits_reg],
+                                });
+                                block.instructions.push(MirInst::UnboxFloat {
+                                    dest: unboxed,
+                                    value: boxed,
+                                });
+                                unboxed
+                            })?
                         } else if is_tagged_val && target_is_float {
                             self.with_func(|func, current_block| {
                                 let unboxed = func.new_vreg();

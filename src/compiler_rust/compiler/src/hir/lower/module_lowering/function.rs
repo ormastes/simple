@@ -279,6 +279,12 @@ impl Lowerer {
         if expected == TypeId::BOOL && is_numeric_type(found) {
             return true;
         }
+        // While SIMPLE_CHAR_LITERAL_LEXER is off, single-char literals like
+        // `'q'` are lowered as TypeId::STRING. Admit STRING where CHAR is
+        // declared so `fn mk() -> char: return 'q'` lowers cleanly.
+        if expected == TypeId::CHAR && found == TypeId::STRING {
+            return true;
+        }
         match (
             self.module.types.get(expected),
             self.module.types.get(found),
@@ -1989,7 +1995,7 @@ impl Lowerer {
         // return and the JIT trapped (SIGILL) on the first call, e.g.
         // `cuda_font_atlas_composite_ptx()`. Bug:
         // doc/08_tracking/bug/cuda_available_reexport_ambiguity_drops_jit_2026-11-30.md
-        if declared_return_type == Some(TypeId::STRING) {
+        if matches!(declared_return_type, Some(TypeId::STRING | TypeId::CHAR)) {
             if let Some(tail @ ast::Node::Expression(ast::Expr::String(_) | ast::Expr::TypedString(_, _))) =
                 effective_body.statements.last()
             {

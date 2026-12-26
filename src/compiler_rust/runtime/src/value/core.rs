@@ -619,8 +619,10 @@ impl RuntimeValue {
             tags::TAG_FLOAT => self.as_float() != 0.0,
             tags::TAG_SPECIAL => self.payload() == tags::SPECIAL_TRUE,
             tags::TAG_HEAP => {
+                if self.heap_type() == Some(HeapObjectType::String) {
+                    return super::collections::rt_string_len(self) > 0;
+                }
                 // Heap objects are truthy if they exist
-                // For arrays/strings, should check if empty
                 !self.as_heap_ptr().is_null()
             }
             _ => false,
