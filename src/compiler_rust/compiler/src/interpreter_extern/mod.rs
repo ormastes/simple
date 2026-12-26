@@ -1497,6 +1497,18 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("rt_list_dir_recursive", file_io::rt_list_dir_recursive);
     insert_simple!("rt_dns_lookup", interpreter_native_net::rt_dns_lookup_interp);
     insert_simple!(
+        "rt_dns_lookup_cancel",
+        interpreter_native_net::rt_dns_lookup_cancel_interp
+    );
+    insert_simple!(
+        "rt_dns_lookup_poll",
+        interpreter_native_net::rt_dns_lookup_poll_interp
+    );
+    insert_simple!(
+        "rt_dns_lookup_start",
+        interpreter_native_net::rt_dns_lookup_start_interp
+    );
+    insert_simple!(
         "rt_dyn_torch_tensor_from_bits_1d",
         torch::rt_dyn_torch_tensor_from_bits_1d
     );
@@ -1960,6 +1972,14 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("rt_io_tcp_bind", interpreter_native_net::rt_io_tcp_bind_interp);
     insert_simple!("rt_io_tcp_close", interpreter_native_net::rt_io_tcp_close_interp);
     insert_simple!("rt_io_tcp_connect", interpreter_native_net::rt_io_tcp_connect_interp);
+    insert_simple!(
+        "rt_io_tcp_connect_poll",
+        interpreter_native_net::rt_io_tcp_connect_poll_interp
+    );
+    insert_simple!(
+        "rt_io_tcp_connect_start",
+        interpreter_native_net::rt_io_tcp_connect_start_interp
+    );
     insert_simple!(
         "rt_io_tcp_connect_timeout",
         interpreter_native_net::rt_io_tcp_connect_timeout_interp

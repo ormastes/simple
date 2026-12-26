@@ -1695,6 +1695,8 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_io_tcp_accept_timeout", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_io_tcp_bind", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_io_tcp_connect", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_io_tcp_connect_poll", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_io_tcp_connect_start", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_io_tcp_connect_timeout", &[I64, I64], &[I64]),
     // rt_io_tcp_read(fd: i64, size: i64) -> array_ptr: i64
     RuntimeFuncSpec::new("rt_io_tcp_read", &[I64, I64], &[I64]),
@@ -3181,6 +3183,9 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_random_randint", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_random_uniform", &[F64, F64], &[F64]),
     RuntimeFuncSpec::new("rt_dns_lookup", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_dns_lookup_cancel", &[I64], &[I8]),
+    RuntimeFuncSpec::new("rt_dns_lookup_poll", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_dns_lookup_start", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_dns_lookup_timeout_ms", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_interp_cstr", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_string_parse_int", &[I64], &[I64]),

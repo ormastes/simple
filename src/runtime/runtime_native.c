@@ -27114,6 +27114,59 @@ int64_t rt_io_tcp_connect_timeout(int64_t addr_val, int64_t ms) {
     return (int64_t)fd;
 }
 
+/* Non-blocking TCP connect: start returns a non-blocking fd >= 0 (even when
+ * already connected or EINPROGRESS/EINTR) or -1 on immediate failure. The caller
+ * owns the returned fd and drives completion with rt_io_tcp_connect_poll(fd),
+ * which returns 0=Pending, 1=Connected, -1=Failed without blocking or closing. */
+int64_t rt_io_tcp_connect_start(int64_t addr_val) {
+    struct sockaddr_in socket_address;
+    if (rt_io_addr_arg(addr_val, &socket_address) < 0) return -1;
+    int fd = rt_io_socket_cloexec(AF_INET, SOCK_STREAM);
+    if (fd < 0) return -1;
+    int original_flags = fcntl(fd, F_GETFL, 0);
+    if (original_flags < 0 || fcntl(fd, F_SETFL, original_flags | O_NONBLOCK) != 0) {
+        close(fd);
+        return -1;
+    }
+    int connected = connect(fd, (struct sockaddr*)&socket_address,
+                            sizeof(socket_address));
+    if (connected != 0 && errno != EINPROGRESS
+#if !defined(_WIN32)
+        && errno != EINTR
+#endif
+    ) {
+        close(fd);
+        return -1;
+    }
+    return (int64_t)fd;
+}
+
+int64_t rt_io_tcp_connect_poll(int64_t fd) {
+    if (fd < 0 || fd > 2147483647) return -1;
+    struct pollfd pfd;
+    memset(&pfd, 0, sizeof(pfd));
+    pfd.fd = (int)fd;
+    pfd.events = POLLOUT;
+    int ready = poll(&pfd, 1, 0);
+    if (ready == 0) return 0;
+    if (ready < 0) {
+#if !defined(_WIN32)
+        if (errno == EINTR) return 0;
+#endif
+        return -1;
+    }
+    if (pfd.revents & POLLNVAL) return -1;
+    if ((pfd.revents & (POLLOUT | POLLERR | POLLHUP)) == 0) return 0;
+    int socket_error = 0;
+    socklen_t error_length = sizeof(socket_error);
+    if (getsockopt((int)fd, SOL_SOCKET, SO_ERROR, &socket_error, &error_length) != 0 ||
+        socket_error != 0) {
+        return -1;
+    }
+    if (pfd.revents & POLLERR) return -1;
+    return 1;
+}
+
 int64_t rt_io_tcp_read(int64_t fd, int64_t size) {
     if (size < 0) return rt_core_nil();
     RtCoreArray* ca;
@@ -27648,12 +27701,24 @@ int64_t rt_io_udp_recv_from(int64_t fd, int64_t size) {
 typedef struct {
     atomic_int refs;
     atomic_int done;
+    int64_t handle;
     char host[1024];
     char joined[4096];
     size_t used;
 } RtDnsJob;
 
 SPL_BSS_SECTION("spl_dns") static atomic_int rt_dns_in_flight = 0;
+SPL_BSS_SECTION("spl_dns") static RtDnsJob* rt_dns_slots[RT_DNS_MAX_IN_FLIGHT];
+SPL_BSS_SECTION("spl_dns") static uint32_t rt_dns_next_gen = 0;
+static atomic_flag rt_dns_slots_lock = ATOMIC_FLAG_INIT;
+
+static void rt_dns_slots_acquire(void) {
+    while (atomic_flag_test_and_set_explicit(&rt_dns_slots_lock, memory_order_acquire)) {}
+}
+
+static void rt_dns_slots_release(void) {
+    atomic_flag_clear_explicit(&rt_dns_slots_lock, memory_order_release);
+}
 
 static void rt_dns_job_release(RtDnsJob* job) {
     if (atomic_fetch_sub(&job->refs, 1) == 1) free(job);
@@ -27760,6 +27825,111 @@ int64_t rt_dns_lookup_timeout_ms(int64_t hostname_value, int64_t timeout_ms) {
 
 int64_t rt_dns_lookup(int64_t hostname_value) {
     return rt_dns_lookup_timeout_ms(hostname_value, RT_DNS_LOOKUP_TIMEOUT_MS);
+}
+
+/* Non-blocking DNS lookup: returns handle > 0 immediately, or -1 on invalid
+ * hostname, thread failure, or pool exhaustion (RT_DNS_MAX_IN_FLIGHT). */
+int64_t rt_dns_lookup_start(int64_t hostname_value) {
+    char host_buf[1024];
+    const char* host = rt_text_cstr_into(hostname_value, host_buf, sizeof(host_buf));
+    if (!host || host[0] == '\0') return -1;
+#if defined(_WIN32)
+    if (!InitOnceExecuteOnce(&ws_compat_init_once, ws_compat_init_cb, NULL, NULL)) return -1;
+#endif
+    if (atomic_fetch_add(&rt_dns_in_flight, 1) >= RT_DNS_MAX_IN_FLIGHT) {
+        atomic_fetch_sub(&rt_dns_in_flight, 1);
+        return -1;
+    }
+    RtDnsJob* job = (RtDnsJob*)rt_oom_calloc("dns lookup start", 1, sizeof(RtDnsJob));
+    size_t host_len = strlen(host);
+    memcpy(job->host, host, host_len + 1);
+    atomic_init(&job->refs, 2);
+    atomic_init(&job->done, 0);
+
+#if defined(_WIN32)
+    HANDLE thread = CreateThread(NULL, 0, rt_dns_job_thread, job, 0, NULL);
+    int created = thread ? 0 : -1;
+    if (thread) CloseHandle(thread);
+#else
+    pthread_t thread;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    int created = pthread_create(&thread, &attr, rt_dns_job_thread, job);
+    pthread_attr_destroy(&attr);
+#endif
+    if (created != 0) {
+        atomic_fetch_sub(&rt_dns_in_flight, 1);
+        free(job);
+        return -1;
+    }
+
+    int slot = -1;
+    int64_t handle = -1;
+    rt_dns_slots_acquire();
+    for (int i = 0; i < RT_DNS_MAX_IN_FLIGHT; i++) {
+        if (!rt_dns_slots[i]) {
+            uint32_t gen = (++rt_dns_next_gen) & 0x00ffffffu;
+            if (gen == 0) gen = (++rt_dns_next_gen) & 0x00ffffffu;
+            handle = ((int64_t)gen << 8) | (int64_t)(i + 1);
+            job->handle = handle;
+            rt_dns_slots[i] = job;
+            slot = i;
+            break;
+        }
+    }
+    rt_dns_slots_release();
+    if (slot < 0) {
+        rt_dns_job_release(job);
+        return -1;
+    }
+    return handle;
+}
+
+/* Poll a non-blocking DNS handle without waiting. Returns nil while pending;
+ * once finished returns comma-separated numeric addresses (or "" on failure /
+ * invalid / cancelled handle) and releases the handle slot. */
+int64_t rt_dns_lookup_poll(int64_t handle) {
+    int slot = (int)((handle & 0xff) - 1);
+    if (handle <= 0 || slot < 0 || slot >= RT_DNS_MAX_IN_FLIGHT) {
+        return rt_string_new(NULL, 0);
+    }
+    RtDnsJob* finished = NULL;
+    int pending = 0;
+    rt_dns_slots_acquire();
+    RtDnsJob* job = rt_dns_slots[slot];
+    if (job && job->handle == handle) {
+        if (atomic_load_explicit(&job->done, memory_order_acquire)) {
+            rt_dns_slots[slot] = NULL;
+            finished = job;
+        } else {
+            pending = 1;
+        }
+    }
+    rt_dns_slots_release();
+    if (pending) return rt_core_nil();
+    if (!finished) return rt_string_new(NULL, 0);
+    int64_t out = rt_string_new((const uint8_t*)finished->joined, (uint64_t)finished->used);
+    rt_dns_job_release(finished);
+    return out;
+}
+
+/* Cancel a non-blocking DNS handle without blocking on the resolver thread.
+ * Returns true if the handle was active and released, false otherwise. */
+bool rt_dns_lookup_cancel(int64_t handle) {
+    int slot = (int)((handle & 0xff) - 1);
+    if (handle <= 0 || slot < 0 || slot >= RT_DNS_MAX_IN_FLIGHT) return false;
+    RtDnsJob* cancelled = NULL;
+    rt_dns_slots_acquire();
+    RtDnsJob* job = rt_dns_slots[slot];
+    if (job && job->handle == handle) {
+        rt_dns_slots[slot] = NULL;
+        cancelled = job;
+    }
+    rt_dns_slots_release();
+    if (!cancelled) return false;
+    rt_dns_job_release(cancelled);
+    return true;
 }
 
 #if defined(_WIN32)

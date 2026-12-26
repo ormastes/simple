@@ -126,21 +126,47 @@ fn _interp_value_lt(a: Value, b: Value, unsigned_int: bool) -> bool:
         case _:
             false
 
-fn _interp_sorted_values(elements: [Value], unsigned_int: bool) -> [Value]:
+fn _interp_unit_extract_payloads(elements: [Value], unit_id: text) -> [Value]?:
+    var payloads: [Value] = []
+    for el in elements:
+        match el:
+            case Value.Struct(id, fields):
+                if id != unit_id:
+                    return None
+                val present_fields: Dict<text, Value> = fields
+                if val v = present_fields.get("value"):
+                    payloads.push(v)
+                else:
+                    return None
+            case _:
+                return None
+    Some(payloads)
+
+fn _interp_sorted_values_by_key(elements: [Value], keys: [Value], unsigned_int: bool) -> [Value]:
     val n = elements.len()
     if n <= 16:
         var out: [Value] = []
-        for el in elements:
+        var out_keys: [Value] = []
+        var ei = 0
+        while ei < n:
+            val el = elements[ei]
+            val key = keys[ei]
             var j = out.len()
             out.push(el)
-            while j > 0 and _interp_value_lt(el, out[j - 1], unsigned_int):
+            out_keys.push(key)
+            while j > 0 and _interp_value_lt(key, out_keys[j - 1], unsigned_int):
                 out[j] = out[j - 1]
+                out_keys[j] = out_keys[j - 1]
                 j = j - 1
             out[j] = el
+            out_keys[j] = key
+            ei = ei + 1
         return out
     # Stable O(N log N) bottom-up merge sort for larger arrays.
     var src = _interp_copy_values(elements)
     var dst = _interp_copy_values(elements)
+    var src_keys = _interp_copy_values(keys)
+    var dst_keys = _interp_copy_values(keys)
     var width: i64 = 1
     while width < n:
         var left: i64 = 0
@@ -151,27 +177,37 @@ fn _interp_sorted_values(elements: [Value], unsigned_int: bool) -> [Value]:
             var j = mid
             var k = left
             while i < mid and j < right:
-                if _interp_value_lt(src[j], src[i], unsigned_int):
+                if _interp_value_lt(src_keys[j], src_keys[i], unsigned_int):
                     dst[k] = src[j]
+                    dst_keys[k] = src_keys[j]
                     j = j + 1
                 else:
                     dst[k] = src[i]
+                    dst_keys[k] = src_keys[i]
                     i = i + 1
                 k = k + 1
             while i < mid:
                 dst[k] = src[i]
+                dst_keys[k] = src_keys[i]
                 i = i + 1
                 k = k + 1
             while j < right:
                 dst[k] = src[j]
+                dst_keys[k] = src_keys[j]
                 j = j + 1
                 k = k + 1
             left = left + width + width
         val tmp = src
         src = dst
         dst = tmp
+        val tmp_keys = src_keys
+        src_keys = dst_keys
+        dst_keys = tmp_keys
         width = width * 2
     src
+
+fn _interp_sorted_values(elements: [Value], unsigned_int: bool) -> [Value]:
+    _interp_sorted_values_by_key(elements, elements, unsigned_int)
 
 fn _interp_copy_values(elements: [Value]) -> [Value]:
     var out: [Value] = []
@@ -274,29 +310,32 @@ fn _interp_value_order_kind(v: Value) -> i64:
 fn _interp_minmax_refused(method: text, span: Span) -> Result<Value, BackendError>:
     Err(BackendError.runtime_error("array.{method}() over an element type without an order (integer, float and text elements have one); write the loop", Some(span)))
 
-fn _interp_minmax_value(elements: [Value], method: text, unsigned: bool, span: Span) -> Result<Value, BackendError>:
+fn _interp_minmax_values_by_key(elements: [Value], keys: [Value], method: text, unsigned: bool, span: Span) -> Result<Value, BackendError>:
     """A `T?`, as `first` and `last` (decision 45). A word above the i64 range
     is a negative `Value.Int`: `unsigned` orders it as a u64."""
     if elements.len() == 0:
         return Ok(backend_value_option_v1(None))
-    val first_kind = _interp_value_order_kind(elements[0])
+    val first_kind = _interp_value_order_kind(keys[0])
     if first_kind == 0:
         return _interp_minmax_refused(method, span)
     val find_max = method == "max"
-    var best = elements[0]
+    var best_idx = 0
     var i = 1
     while i < elements.len():
-        val cur = elements[i]
-        val cur_kind = _interp_value_order_kind(cur)
+        val cur_key = keys[i]
+        val cur_kind = _interp_value_order_kind(cur_key)
         if cur_kind == 0:
             return _interp_minmax_refused(method, span)
         if cur_kind != first_kind:
             return Err(BackendError.type_error("array.{method}() requires homogeneous orderable elements; write the loop", Some(span)))
-        val better = if find_max: _interp_value_lt(best, cur, unsigned) else: _interp_value_lt(cur, best, unsigned)
+        val better = if find_max: _interp_value_lt(keys[best_idx], cur_key, unsigned) else: _interp_value_lt(cur_key, keys[best_idx], unsigned)
         if better:
-            best = cur
+            best_idx = i
         i = i + 1
-    Ok(interp_read_option(best))
+    Ok(interp_read_option(elements[best_idx]))
+
+fn _interp_minmax_value(elements: [Value], method: text, unsigned: bool, span: Span) -> Result<Value, BackendError>:
+    _interp_minmax_values_by_key(elements, elements, method, unsigned, span)
 
 fn interp_type_is_optional(t: HirType) -> bool:
     match t.kind:
@@ -1892,8 +1931,22 @@ impl InterpreterBackendImpl:
                         self.write_back(receiver, out, ctx, span)?
                         return Ok(out)
                     case "sorted" | "sort":
-                        val unsigned_elems = self.receiver_array_elem_is_unsigned(receiver, ctx)
-                        val out = backend_value_array_v1(_interp_sorted_values(elements, unsigned_elems))
+                        var sorted_out: [Value]? = None
+                        if elements.len() > 0:
+                            match elements[0]:
+                                case Value.Struct(unit_id, _):
+                                    if val unit_field = self.unit_field_type_v1(unit_id, ctx):
+                                        if val keys = _interp_unit_extract_payloads(elements, unit_id):
+                                            val unsigned_unit = match unit_field.kind:
+                                                case HirTypeKind.Int(_, signed): not signed
+                                                case _: false
+                                            sorted_out = Some(_interp_sorted_values_by_key(elements, keys, unsigned_unit))
+                                case _: ()
+                        val out = match sorted_out:
+                            case Some(ordered): backend_value_array_v1(ordered)
+                            case None:
+                                val unsigned_elems = self.receiver_array_elem_is_unsigned(receiver, ctx)
+                                backend_value_array_v1(_interp_sorted_values(elements, unsigned_elems))
                         if method_name == "sort":
                             self.write_back(receiver, out, ctx, span)?
                         return Ok(out)
@@ -2203,12 +2256,32 @@ impl InterpreterBackendImpl:
                             if self.receiver_array_elem_is_optional(receiver, ctx):
                                 return _interp_minmax_refused(method_name, span)
                             ctx.env.mark_array_accessor("min")
+                            if elements.len() > 0:
+                                match elements[0]:
+                                    case Value.Struct(unit_id, _):
+                                        if val unit_field = self.unit_field_type_v1(unit_id, ctx):
+                                            if val keys = _interp_unit_extract_payloads(elements, unit_id):
+                                                val unsigned_unit = match unit_field.kind:
+                                                    case HirTypeKind.Int(_, signed): not signed
+                                                    case _: false
+                                                return _interp_minmax_values_by_key(elements, keys, method_name, unsigned_unit, span)
+                                    case _: ()
                             return _interp_minmax_value(elements, method_name, self.receiver_array_elem_is_unsigned(receiver, ctx), span)
                     case "max":
                         if a.len() == 0:
                             if self.receiver_array_elem_is_optional(receiver, ctx):
                                 return _interp_minmax_refused(method_name, span)
                             ctx.env.mark_array_accessor("max")
+                            if elements.len() > 0:
+                                match elements[0]:
+                                    case Value.Struct(unit_id, _):
+                                        if val unit_field = self.unit_field_type_v1(unit_id, ctx):
+                                            if val keys = _interp_unit_extract_payloads(elements, unit_id):
+                                                val unsigned_unit = match unit_field.kind:
+                                                    case HirTypeKind.Int(_, signed): not signed
+                                                    case _: false
+                                                return _interp_minmax_values_by_key(elements, keys, method_name, unsigned_unit, span)
+                                    case _: ()
                             return _interp_minmax_value(elements, method_name, self.receiver_array_elem_is_unsigned(receiver, ctx), span)
                     case "all_truthy":
                         if a.len() == 0:
