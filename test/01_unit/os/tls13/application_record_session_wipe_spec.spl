@@ -1,0 +1,88 @@
+# Focused regression spec for TLS 1.3 application-record receive payload ownership and frame wiping.
+# Covers bug: simpleos_tls_session_hands_over_zeros_2026-12-24 (PR #259 / af86b78b).
+# Excludes the 16KiB AES-GCM fragmentation loop from application_record_session_v1_spec.spl so it
+# completes quickly under the seed interpreter.
+use std.spec
+use os.tls13.application_record_session_v1.{
+    Tls13ApplicationRecordSessionV1,
+    Tls13ApplicationSessionStatusV1,
+    Tls13ApplicationIngressStatusV1
+}
+use os.tls13.handshake13.{CIPHER_AES_128_GCM_SHA256, CIPHER_CHACHA20_POLY1305_SHA256}
+use os.tls13.record13.{RecordKey, record13_encrypt_for_suite}
+use os.tls13.server_types.{Tls13ServerContext}
+use std.common.net.tls_application_record_stream_v1.{TLS_APPLICATION_DATA_TYPE_V1}
+
+fn _fill(value: u8, count: i64) -> [u8]:
+    var out: [u8] = []
+    var index: i64 = 0
+    while index < count:
+        out.push(value)
+        index = index + 1
+    out
+
+fn _context(cipher_suite: u16 = CIPHER_AES_128_GCM_SHA256) -> Tls13ServerContext:
+    val key_length = if cipher_suite == CIPHER_CHACHA20_POLY1305_SHA256: 32 else: 16
+    Tls13ServerContext(
+        cipher_suite: cipher_suite,
+        named_group: 29u16,
+        server_random: _fill(1u8, 32),
+        server_keyshare_pub: _fill(2u8, 32),
+        client_app_key: _fill(3u8, key_length),
+        client_app_iv: _fill(4u8, 12),
+        server_app_key: _fill(5u8, key_length),
+        server_app_iv: _fill(6u8, 12),
+        client_seq: 0u64,
+        server_seq: 0u64
+    )
+
+fn _client_record(sequence: u64, content_type: u8, plaintext: [u8]) -> [u8]:
+    record13_encrypt_for_suite(
+        CIPHER_AES_128_GCM_SHA256,
+        RecordKey(key: _fill(3u8, 16), iv: _fill(4u8, 12)),
+        sequence, content_type, plaintext)
+
+describe "TLS 1.3 application record session payload ownership and wiping":
+    it "preserves decrypted plaintext bytes in delivered frames instead of zeroing them":
+        var session = Tls13ApplicationRecordSessionV1.from_context(_context()).unwrap()
+        val first_record = _client_record(0u64, TLS_APPLICATION_DATA_TYPE_V1.to_u8(), [1u8, 2u8])
+        val split = first_record.len() as u64 / 2u64
+        val partial = session.ingest(first_record.slice(0u64, split))
+        expect(partial.status).to_equal(Tls13ApplicationIngressStatusV1.NeedMore)
+        expect(partial.plaintext_frames.len()).to_equal(0u64)
+        val complete = session.ingest(
+            first_record.slice(split, first_record.len()) +
+            _client_record(1u64, TLS_APPLICATION_DATA_TYPE_V1.to_u8(), [3u8, 4u8]))
+        expect(complete.status).to_equal(Tls13ApplicationIngressStatusV1.Authenticated)
+        expect(complete.plaintext_frames).to_equal([[1u8, 2u8], [3u8, 4u8]])
+        expect(complete.authenticated_record_count).to_equal(2i64)
+
+    it "wipes prior coalesced plaintext frames in place on tamper and clears keys directly":
+        var coalesced = Tls13ApplicationRecordSessionV1.from_context(_context()).unwrap()
+        var forged_second = _client_record(1u64, TLS_APPLICATION_DATA_TYPE_V1.to_u8(), [7u8, 8u8])
+        val forged_last = forged_second.len() - 1u64
+        forged_second[forged_last] = forged_second[forged_last] ^ 1u8
+        val rejected = coalesced.ingest(
+            _client_record(0u64, TLS_APPLICATION_DATA_TYPE_V1.to_u8(), [6u8, 9u8]) + forged_second)
+        expect(rejected.status).to_equal(Tls13ApplicationIngressStatusV1.AuthenticationFailed)
+        expect(coalesced.status).to_equal(Tls13ApplicationSessionStatusV1.Failed)
+        expect(coalesced.client_key.key.len()).to_equal(0u64)
+        expect(coalesced.client_key.iv.len()).to_equal(0u64)
+        expect(coalesced.last_rejected_plaintext_nonzero_byte_count).to_equal(0i64)
+
+    it "wipes prior coalesced plaintext frames on UnexpectedContentType":
+        var unexpected = Tls13ApplicationRecordSessionV1.from_context(_context()).unwrap()
+        val res = unexpected.ingest(
+            _client_record(0u64, TLS_APPLICATION_DATA_TYPE_V1.to_u8(), [11u8, 12u8]) +
+            _client_record(1u64, 21u8, [0u8, 0u8]))
+        expect(res.status).to_equal(Tls13ApplicationIngressStatusV1.UnexpectedContentType)
+        expect(unexpected.last_rejected_plaintext_nonzero_byte_count).to_equal(0i64)
+
+    it "wipes prior coalesced plaintext frames on trailing data after close_notify":
+        var trailing = Tls13ApplicationRecordSessionV1.from_context(_context()).unwrap()
+        val coalesced = (
+            _client_record(0u64, TLS_APPLICATION_DATA_TYPE_V1.to_u8(), [11u8, 12u8]) +
+            _client_record(1u64, 21u8, [1u8, 0u8]) +
+            _client_record(2u64, TLS_APPLICATION_DATA_TYPE_V1.to_u8(), [13u8]))
+        expect(trailing.ingest(coalesced).status).to_equal(Tls13ApplicationIngressStatusV1.Malformed)
+        expect(trailing.last_rejected_plaintext_nonzero_byte_count).to_equal(0i64)
