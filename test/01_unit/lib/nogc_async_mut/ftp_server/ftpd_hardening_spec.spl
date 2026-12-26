@@ -10,7 +10,10 @@ use std.spec.*
 use std.common.crypto.secure_memory.{secure_zero_u8_slots}
 use std.common.text_bytes.{text_to_bytes}
 use std.nogc_async_mut.ftp.data_channel.{fifo_wipe}
-use std.nogc_async_mut.ftp.server.{ftpd_limits_default, ftpd_pump}
+use std.nogc_async_mut.ftp.server.{FTPD_CONFIG_KEYS, ftpd_late_handler, ftpd_limits_default, ftpd_password_pool_config, ftpd_pump}
+use std.nogc_async_mut.ftp.server_shared.{FtpVerdict, ftp_verdict_of_password}
+use std.nogc_async_mut.net_service.config.{svc_config_parse}
+use std.nogc_async_mut.net_service.password_pool.{PasswordAnswer}
 use std.nogc_async_mut.net_service.program.{svc_program_lifecycle}
 use std.nogc_async_mut.net_service.pump_types.{SvcChildPhase}
 use std.nogc_async_mut.service.byte_fifo.{ByteFifo}
@@ -143,3 +146,110 @@ describe "ftpd hardening":
         val final_out = if after.contains("426 "): after else: client.tick(0)
         expect(final_out).to_contain("426 ")
         expect(world.find("/last_look.txt")).to_equal(-1)
+
+    it "declares password pool keys in FTPD_CONFIG_KEYS":
+        for key in ["password_workers", "password_memory_mib", "password_waiting_per_worker", "password_deadline_ms"]:
+            expect(FTPD_CONFIG_KEYS.contains(key)).to_equal(true)
+
+    it "aborts a cancelled data connection without close grace":
+        val world = FakeWorld.new()
+        val client = fake_client(fake_shared(world, false), 0, "127.0.0.1")
+        client.login("alice")
+        client.say("TYPE I")
+        client.passive()
+        client.say("STOR cancel_now.txt")
+        client.data_open("127.0.0.1:41000")
+        client.data_bytes("part")
+        expect(client.say("ABOR")).to_equal("")
+        client.data_tick()
+        expect(client.did("abort aborted")).to_equal(true)
+        expect(client.did("close aborted")).to_equal(false)
+
+    it "validates password pool configuration keys and defaults":
+        val base = "listen: [\"127.0.0.1:21\"]\n"
+        val def_cfg = svc_config_parse(base, FTPD_CONFIG_KEYS).unwrap()
+        val def_pool = ftpd_password_pool_config(def_cfg).unwrap()
+        expect([def_pool.workers, def_pool.memory_mib, def_pool.waiting_per_worker, def_pool.deadline_ms]).to_equal([0, 512, 4, 5000])
+        val custom_cfg = svc_config_parse(base + "password_workers: 2\npassword_memory_mib: 256\npassword_waiting_per_worker: 8\npassword_deadline_ms: 9000\n", FTPD_CONFIG_KEYS).unwrap()
+        val custom = ftpd_password_pool_config(custom_cfg).unwrap()
+        expect([custom.workers, custom.memory_mib, custom.waiting_per_worker, custom.deadline_ms]).to_equal([2, 256, 8, 9000])
+        for bad in ["password_workers: -1", "password_memory_mib: 64", "password_waiting_per_worker: 0", "password_deadline_ms: 500"]:
+            val bad_cfg = svc_config_parse(base + bad + "\n", FTPD_CONFIG_KEYS).unwrap()
+            expect(ftpd_password_pool_config(bad_cfg).is_err()).to_equal(true)
+
+    it "maps PasswordAnswer variants and routes WorkerEnded to record_cancelled for address only":
+        expect(ftp_verdict_of_password(PasswordAnswer.Match)).to_equal(FtpVerdict.Match)
+        expect(ftp_verdict_of_password(PasswordAnswer.NoMatch)).to_equal(FtpVerdict.NoMatch)
+        expect(ftp_verdict_of_password(PasswordAnswer.Damaged)).to_equal(FtpVerdict.NoMatch)
+        expect(ftp_verdict_of_password(PasswordAnswer.Busy)).to_equal(FtpVerdict.Busy)
+        expect(ftp_verdict_of_password(PasswordAnswer.Unavailable)).to_equal(FtpVerdict.Unavailable)
+        expect(ftp_verdict_of_password(PasswordAnswer.WorkerEnded)).to_equal(FtpVerdict.WorkerEnded)
+        expect(ftp_verdict_of_password(PasswordAnswer.NoResult)).to_equal(FtpVerdict.NoResult)
+        val world = FakeWorld.new()
+        val shared = fake_shared(world, false)
+        shared.use_pool = true
+        val client = fake_client(shared, 0, "127.0.0.9")
+        client.say("USER alice")
+        expect(client.say("PASS pw-alice")).to_equal("")
+        expect(client.did("checkpw 1 ")).to_equal(true)
+        expect(world.verify_calls).to_equal(0)
+        client.acts.clear()
+        val on_password = client.control.on_password
+        client.take(on_password(1, PasswordAnswer.WorkerEnded, client.now))
+        expect(client.out.slice(0, 3)).to_equal("421")
+        expect(world.saves).to_equal(1)
+        # Address is delayed by record_cancelled; account name is NOT delayed from another address.
+        expect(shared.throttle.delay_ms("127.0.0.9", "other", client.now) > 0).to_equal(true)
+        expect(shared.throttle.delay_ms("127.0.0.8", "alice", client.now)).to_equal(0)
+
+    it "handles pool Match, Busy retry without immediate resubmit, and late WorkerEnded":
+        val world = FakeWorld.new()
+        val shared = fake_shared(world, false)
+        shared.use_pool = true
+        val client = fake_client(shared, 0, "127.0.0.1")
+        client.say("USER alice")
+        expect(client.say("PASS pw-alice")).to_equal("")
+        expect(client.did("checkpw 1 ")).to_equal(true)
+        # Busy must wait 100 ms without immediately emitting CheckPassword again.
+        client.acts.clear()
+        val on_password = client.control.on_password
+        client.take(on_password(1, PasswordAnswer.Busy, client.now))
+        expect(client.did("checkpw")).to_equal(false)
+        expect(client.did("deadline 1000100")).to_equal(true)
+        expect(client.tick(100)).to_equal("")
+        expect(client.did("checkpw 2 ")).to_equal(true)
+        client.take(on_password(2, PasswordAnswer.Match, client.now))
+        expect(client.out.slice(0, 3)).to_equal("230")
+        expect(client.did("auth alice")).to_equal(true)
+        # Late WorkerEnded routes through ftpd_late_handler and counts against address only.
+        val late = ftpd_late_handler(shared)
+        val ghost = fake_client(shared, 2, "127.0.0.5")
+        ghost.say("USER ghost")
+        ghost.say("PASS nope")
+        expect(ghost.did("checkpw 3 ")).to_equal(true)
+        ghost.close("peer_closed")
+        late(999, 3, PasswordAnswer.WorkerEnded, ghost.now)
+        expect(shared.throttle.delay_ms("127.0.0.5", "other", ghost.now) > 0).to_equal(true)
+        expect(shared.throttle.delay_ms("127.0.0.6", "ghost", ghost.now)).to_equal(0)
+
+    it "parses PASS directly from raw bytes and rejects invalid UTF-8 and control bytes":
+        val sc = shared_conn(fake_shared(FakeWorld.new(), false))
+        val on_bytes = sc.session.on_bytes
+        on_bytes("USER alice\r\n".bytes(), 1000000)
+        val bad_utf8: [u8] = [80u8, 65u8, 83u8, 83u8, 32u8, 0xFFu8, 0xFEu8, 13u8, 10u8]
+        val r_utf8 = on_bytes(bad_utf8, 1000000)
+        expect(r_utf8.len()).to_equal(1)
+        expect(nonzero_count(sc.conn.password.buf)).to_equal(0)
+        expect(nonzero_count(sc.conn.input.buf)).to_equal(0)
+        val bad_ctrl: [u8] = [80u8, 65u8, 83u8, 83u8, 32u8, 97u8, 0u8, 98u8, 13u8, 10u8]
+        val r_ctrl = on_bytes(bad_ctrl, 1000000)
+        expect(r_ctrl.len()).to_equal(1)
+        expect(nonzero_count(sc.conn.password.buf)).to_equal(0)
+        # Valid PASS with leading/trailing spaces is copied directly without stripping.
+        val shared_space = fake_shared(FakeWorld.new(), false)
+        shared_space.use_pool = true
+        val sc2 = shared_conn(shared_space)
+        val ob2 = sc2.session.on_bytes
+        ob2("USER alice\r\nPASS  pw \r\n".bytes(), 1000000)
+        expect(sc2.conn.password.len()).to_equal(4)
+        expect(sc2.conn.password.peek(4)).to_equal([32u8, 112u8, 119u8, 32u8])

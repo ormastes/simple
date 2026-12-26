@@ -70,18 +70,32 @@ val POLL_GONE: i64 = 8248                                   # POLLRDHUP|POLLHUP|
 @unsafe(reason: "asks once, without waiting, for the state of one held socket", capabilities: [ffi, raw_ptr])
 extern fn poll(descriptors: i64, count: u64, timeout_ms: i32) -> i32
 
-@unsafe(reason: "fills one private pollfd and frees it", capabilities: [ffi, raw_ptr])
-fn _peer_left(fd: i64) -> bool:
-    val memory = malloc(8u64)
+@unsafe(reason: "fills one caller-owned pollfd without allocating per call", capabilities: [ffi, raw_ptr])
+fn _peer_left_in(fd: i64, memory: i64) -> bool:
     if memory == 0:
         return true
     volatile_write_u32(memory, fd)
     volatile_write_u16(memory + 4, 8192)
     volatile_write_u16(memory + 6, 0)
     val ready = poll(memory, 1u64, 0i32)
-    val gone = ready < 0 or (volatile_read_u16(memory + 6) & POLL_GONE) != 0
+    ready < 0 or (volatile_read_u16(memory + 6) & POLL_GONE) != 0
+
+@unsafe(reason: "fills one private pollfd and frees it", capabilities: [ffi, raw_ptr])
+fn _peer_left(fd: i64) -> bool:
+    val memory = malloc(8u64)
+    if memory == 0:
+        return true
+    val gone = _peer_left_in(fd, memory)
     free(memory)
     gone
+
+class _PollScratch:
+    memory: i64
+
+@unsafe(reason: "owns one 8-byte pollfd buffer reused for the server lifetime", capabilities: [ffi, raw_ptr])
+fn _make_peer_left() -> fn(i64) -> bool:
+    val scratch = _PollScratch(memory: malloc(8u64))
+    \fd: _peer_left_in(fd, scratch.memory)
 
 fn _listed(entry: ConfinedEntry) -> FtpListEntry:
     val kind = match entry.kind:
@@ -255,10 +269,15 @@ class LinuxFiles:
     fn free_bytes() -> i64:
         if self.statfs_buf == 0:
             return 0
-        if fstatfs(self.file as i32, self.statfs_buf) == 0:
-            volatile_read_u64(self.statfs_buf + 8) * volatile_read_u64(self.statfs_buf + 32)
-        else:
-            0
+        if fstatfs(self.file as i32, self.statfs_buf) != 0:
+            return 0
+        val bsize = volatile_read_u64(self.statfs_buf + 8)
+        val bavail = volatile_read_u64(self.statfs_buf + 32)
+        if bsize <= 0 or bavail <= 0:
+            return 0
+        if bavail > 9223372036854775807 / bsize:
+            return 9223372036854775807
+        bsize * bavail
 
     @unsafe(reason: "releases the home descriptor", capabilities: [ffi])
     me close_home():
@@ -310,6 +329,16 @@ pub fn ftp_peer_left(fd: i64) -> bool:
     return false
     @end
 
+# Returns a peer-left predicate backed by a single reused 8-byte pollfd buffer.
+# @allow(primitive_api) reason: a descriptor of the service pump and a plain answer.
+pub fn ftp_make_peer_left() -> fn(i64) -> bool:
+    @when(os="linux"):
+    unsafe(capabilities: [ffi, raw_ptr]):
+        return _make_peer_left()
+    @else:
+    return \_fd: false
+    @end
+
 # A host without a confined implementation serves nothing: every login fails.
 @when(os="linux"):
 @else:
@@ -333,4 +362,4 @@ fn _no_files() -> FtpFiles:
     )
 @end
 
-export FtpFiles, ftp_host_files, ftp_peer_left, ftp_name_reserved
+export FtpFiles, ftp_host_files, ftp_peer_left, ftp_make_peer_left, ftp_name_reserved
