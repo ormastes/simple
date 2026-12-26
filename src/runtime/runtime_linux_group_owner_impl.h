@@ -437,24 +437,58 @@ fail:
 #endif
 }
 
+static int rt_lg_is_stack_marker_entry(const char *entry, size_t len) {
+    static const char hidden[] = "_SIMPLE_STACK_SET=";
+    return entry && len >= sizeof(hidden) - 1 &&
+        memcmp(entry, hidden, sizeof(hidden) - 1) == 0;
+}
+
+static char **rt_lg_filter_stack_marker_environ(char *const *source) {
+    size_t count = 0;
+    while (source && source[count]) {
+        if (count >= SIZE_MAX / sizeof(char*) - 1) {
+            errno = ENOMEM;
+            return NULL;
+        }
+        count++;
+    }
+    char **filtered = (char**)malloc((count + 1) * sizeof(*filtered));
+    if (!filtered) {
+        errno = ENOMEM;
+        return NULL;
+    }
+    size_t out = 0;
+    for (size_t i = 0; i < count; i++) {
+        size_t len = strlen(source[i]);
+        if (!rt_lg_is_stack_marker_entry(source[i], len))
+            filtered[out++] = source[i];
+    }
+    filtered[out] = NULL;
+    return filtered;
+}
+
 static char **rt_lg_copy_environment(SplArray *values) {
     int64_t count = values ? rt_array_len(values) : -1;
     if (count < 0 || count > 4096) return NULL;
     char **result = calloc((size_t)count + 1, sizeof(char*));
     if (!result) return NULL;
+    size_t out = 0;
     for (int64_t i = 0; i < count; i++) {
         int64_t item = rt_array_get(values, i);
         int64_t len = rt_string_len(item);
         const uint8_t *data = rt_string_data(item);
         if (!data || len < 3 || len > 65535 || memchr(data, 0, (size_t)len) ||
             !memchr(data, '=', (size_t)len)) goto fail;
-        result[i] = malloc((size_t)len + 1);
-        if (!result[i]) goto fail;
-        memcpy(result[i], data, (size_t)len); result[i][len] = 0;
+        if (rt_lg_is_stack_marker_entry((const char *)data, (size_t)len)) continue;
+        result[out] = malloc((size_t)len + 1);
+        if (!result[out]) goto fail;
+        memcpy(result[out], data, (size_t)len); result[out][len] = 0;
+        out++;
     }
+    result[out] = NULL;
     return result;
 fail:
-    for (int64_t i = 0; i < count; i++) free(result[i]);
+    for (size_t i = 0; i < out; i++) free(result[i]);
     free(result); return NULL;
 }
 
@@ -1026,6 +1060,7 @@ static SplArray *rt_lg_launch_broker_mode_v2(const char *program_data, uint64_t 
     char program[4096], expected[65];
     int64_t argc = 0; int copy_error = 0;
     char **argv = NULL;
+    char **broker_envp = NULL;
     int image = -1, pipefd[2] = {-1, -1};
     int stream_in=-1,stream_out=-1,stream_directory=-1;
     if (!rt_lg_copy_text(program_data, program_len, program, sizeof(program)) ||
@@ -1072,6 +1107,13 @@ static SplArray *rt_lg_launch_broker_mode_v2(const char *program_data, uint64_t 
             goto done;
         }
     }
+    broker_envp = rt_lg_filter_stack_marker_environ(environ);
+    if (!broker_envp) {
+        answer[1] = ENOMEM;
+        if(stream_generation>0)(void)rt_process_stream_launch_not_started_v2(stream_generation,
+            stream_root,root_len,stream_identity,identity_len);
+        goto done;
+    }
     pid_t intermediate;
     if(broker_scope>=0) {
 #if defined(SYS_clone3) && defined(CLONE_INTO_CGROUP)
@@ -1097,7 +1139,7 @@ static SplArray *rt_lg_launch_broker_mode_v2(const char *program_data, uint64_t 
                 if(dup2(stream_in,4)<0||dup2(stream_out,5)<0||
                    syscall(SYS_close_range,6U,~0U,0U)!=0||!rt_lg_deadline_live_v2(launch_deadline))_exit(126);
             } else if(syscall(SYS_close_range,4U,~0U,0U)!=0)_exit(126);
-            syscall(SYS_execveat, 3, "", argv, environ, AT_EMPTY_PATH);
+            syscall(SYS_execveat, 3, "", argv, broker_envp, AT_EMPTY_PATH);
             _exit(127);
         }
         if (broker <= 0 || write(pipefd[1], &broker, sizeof(broker)) != sizeof(broker))
@@ -1130,6 +1172,7 @@ done:
     if (pipefd[0] >= 0) close(pipefd[0]);
     if (pipefd[1] >= 0) close(pipefd[1]);
     if (image >= 0) close(image);
+    free(broker_envp);
     owned_adapter_free_argv(argv, argc);
     return owned_adapter_values(answer, 2);
 }
