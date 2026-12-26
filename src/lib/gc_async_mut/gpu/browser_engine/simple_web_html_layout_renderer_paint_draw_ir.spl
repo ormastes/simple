@@ -761,15 +761,23 @@ fn _html_draw_ir_shaped_pen_csv(
         pens_csv = if pens_csv == "": q.to_text() else: pens_csv + "," + q.to_text()
     pens_csv
 
+fn _html_draw_ir_text_with_hit_rect(cmd: DrawIrCommand, st: Style) -> DrawIrCommand:
+    var out = cmd
+    if not out.hit_rect.present:
+        val hit_w = if out.width > 0: out.width else: style_text_advance(st) * (text_codepoint_len(out.text_value) as i32)
+        val hit_h = if out.height > 0: out.height else: style_line_h(st)
+        out.hit_rect = draw_ir_rect_bounds(out.x, out.y, hit_w, hit_h)
+    out
+
 fn _html_draw_ir_resolved_text_command(
     nodes: [HNode], i: i32, node: HNode, st: Style, cid: text,
     tx: i32, ty: i32, txt: text, computed_style: [DrawIrStyleProp],
     clip_rect: DrawIrRect, vector_fonts: bool
 ) -> DrawIrCommand:
     if not vector_fonts:
-        return draw_ir_text_styled_clipped(
+        return _html_draw_ir_text_with_hit_rect(draw_ir_text_styled_clipped(
             cid, tx, ty, txt, _html_text_fill_color(st), computed_style, clip_rect
-        )
+        ), st)
     val fkey = "{st.font_family}\t{st.bold}\t{st.font_style_italic}"
     val metric_family = if _draw_ir_fam_memo.has(fkey):
         _draw_ir_fam_memo[fkey]
@@ -793,9 +801,9 @@ fn _html_draw_ir_resolved_text_command(
     if can_memo and _resolved_text_memo_idx.has(rkey):
         val mi = _resolved_text_memo_idx[rkey]
         if not _resolved_text_memo_valid[mi]:
-            return draw_ir_text_styled_clipped(
+            return _html_draw_ir_text_with_hit_rect(draw_ir_text_styled_clipped(
                 cid, tx, ty, txt, _html_text_fill_color(st), computed_style, clip_rect
-            )
+            ), st)
         val merged = _html_draw_ir_merge_text_props(computed_style, _resolved_text_memo_props[mi])
         var cmd = draw_ir_text_styled_clipped(
             cid, tx, ty + _resolved_text_memo_dy[mi], txt, _html_text_fill_color(st), merged, clip_rect
@@ -805,7 +813,7 @@ fn _html_draw_ir_resolved_text_command(
         cmd.advance_widths = _resolved_text_memo_adv[mi]
         if _resolved_text_memo_shaped[mi]:
             cmd.glyph_run = _resolved_text_memo_grun[mi]
-        return cmd
+        return _html_draw_ir_text_with_hit_rect(cmd, st)
     # Compose-stage font resolve (round 13 target C). This is the SECOND
     # `resolve_font_metrics_with_language` per #text node -- style resolves the
     # same family/size over the node's metric text during the cascade
@@ -831,9 +839,9 @@ fn _html_draw_ir_resolved_text_command(
     # doc/08_tracking/bug/web_drawir_advances_staged_per_byte_kills_render_2026-09-12.md.
     var cp_advances = _html_draw_ir_codepoint_advances(txt, metrics.advances)
     if cp_advances.len() == 0:
-        return draw_ir_text_styled_clipped(
+        return _html_draw_ir_text_with_hit_rect(draw_ir_text_styled_clipped(
             cid, tx, ty, txt, _html_text_fill_color(st), computed_style, clip_rect
-        )
+        ), st)
     # letter-spacing follows EVERY codepoint (the last one too), word-spacing
     # each space; same fold as layout's `resolved_font_advances`.
     var run_width = metrics.width
@@ -883,9 +891,9 @@ fn _html_draw_ir_resolved_text_command(
             _resolved_text_memo_grun.push(glyph_run)
             _resolved_text_memo_dy.push(0)
             _resolved_text_memo_props.push([])
-        return draw_ir_text_styled_clipped(
+        return _html_draw_ir_text_with_hit_rect(draw_ir_text_styled_clipped(
             cid, tx, ty, txt, _html_text_fill_color(st), computed_style, clip_rect
-        )
+        ), st)
     var tail_props: [DrawIrStyleProp] = [
         draw_ir_style_prop("font-family", metrics.family),
         draw_ir_style_prop("font-identity", metrics.identity),
@@ -996,7 +1004,7 @@ fn _html_draw_ir_resolved_text_command(
     resolved.advance_widths = cp_advances
     if shaped_run:
         resolved.glyph_run = glyph_run
-    resolved
+    _html_draw_ir_text_with_hit_rect(resolved, st)
 
 # `background-gradient-radial-geometry`: the resolved CSS radial gradient
 # (centre, radii, paint rect) as Q10 px offsets from the command origin
@@ -2805,7 +2813,7 @@ fn _html_draw_ir_input_text_command_from_plan(
     val glyph_advance = input_text_glyph_advance(node, st)
     if glyph_advance != style_text_advance(st):
         props.push(draw_ir_style_prop("bitmap-glyph-advance", "{glyph_advance}"))
-    draw_ir_text_styled_clipped(
+    _html_draw_ir_text_with_hit_rect(draw_ir_text_styled_clipped(
         _html_draw_ir_component_id(node, i) + "_value",
         plan.baseline_x,
         plan.baseline_y,
@@ -2816,7 +2824,7 @@ fn _html_draw_ir_input_text_command_from_plan(
             plan.clip.x0, plan.clip.y0,
             plan.clip.x1 - plan.clip.x0, plan.clip.y1 - plan.clip.y0
         )
-    )
+    ), st)
 
 # The static value of a text field or button-type `<input>` on the vector-font
 # lane. Chrome 159 shapes it like any other text: real per-glyph advances at
@@ -3010,17 +3018,21 @@ fn _html_draw_ir_input_label_pen_milli(nodes: [HNode], styles: [Style], bw: [i32
 fn _html_draw_ir_overlay_rect(
     component_id: text, rect: ClipRect, color: u32, clip: ClipRect
 ) -> DrawIrCommand:
-    draw_ir_rect_clipped(
+    val rw = rect.x1 - rect.x0
+    val rh = rect.y1 - rect.y0
+    var cmd = draw_ir_rect_clipped(
         component_id,
         rect.x0,
         rect.y0,
-        rect.x1 - rect.x0,
-        rect.y1 - rect.y0,
+        rw,
+        rh,
         color,
         draw_ir_rect_bounds(
             clip.x0, clip.y0, clip.x1 - clip.x0, clip.y1 - clip.y0
         )
     )
+    cmd.hit_rect = draw_ir_rect_bounds(rect.x0, rect.y0, rw, rh)
+    cmd
 
 # --- Replaced media painting -------------------------------------------------
 # Chrome paints three of the media elements even with no media loaded: an

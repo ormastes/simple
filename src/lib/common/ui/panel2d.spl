@@ -343,6 +343,56 @@ fn panel_hit_forest(panels: [Panel2D]) -> DrawIrHitForest:
     than mutated in place so the result is engine-agnostic."""
     panel_hit_forest_with_text(panels, _panel_no_text_extents)
 
+fn _panel_try_scroll_node(p: Panel2D, target_node: i64, delta: i32) -> (Panel2D, bool, bool):
+    if draw_ir_node_id(p.id) == target_node:
+        if p.has_scroll:
+            val before = p.scroll_offset
+            val next = panel_scroll_by(p, delta)
+            return (next, true, next.scroll_offset != before)
+        return (p, false, false)
+    var updated_children: [Panel2D] = []
+    var found_scrollable = false
+    var did_scroll = false
+    var i = 0
+    val n = p.children.len()
+    while i < n:
+        val child = p.children[i]
+        if not found_scrollable:
+            val res = _panel_try_scroll_node(child, target_node, delta)
+            updated_children.push(res.0)
+            if res.1:
+                found_scrollable = true
+                did_scroll = res.2
+        else:
+            updated_children.push(child)
+        i = i + 1
+    if not found_scrollable:
+        return (p, false, false)
+    var out = p
+    out.children = updated_children
+    (out, true, did_scroll)
+
+fn _panels_try_scroll_node(panels: [Panel2D], target_node: i64, delta: i32) -> ([Panel2D], bool, bool):
+    var updated: [Panel2D] = []
+    var found_scrollable = false
+    var did_scroll = false
+    var i = 0
+    val n = panels.len()
+    while i < n:
+        val p = panels[i]
+        if not found_scrollable:
+            val res = _panel_try_scroll_node(p, target_node, delta)
+            updated.push(res.0)
+            if res.1:
+                found_scrollable = true
+                did_scroll = res.2
+        else:
+            updated.push(p)
+        i = i + 1
+    if not found_scrollable:
+        return (panels, false, false)
+    (updated, true, did_scroll)
+
 fn panel_dispatch_pointer_with_text(panels: [Panel2D], event: PointerEvent2D, listeners: [EventListener2D], measure_fn: fn(text, i32, i32, text) -> PanelTextExtents) -> PanelDispatchResult:
     """Resolve `event` against the panel set's hit forest using `measure_fn`."""
     val forest = panel_hit_forest_with_text(panels, measure_fn)
@@ -354,22 +404,17 @@ fn panel_dispatch_pointer_with_text(panels: [Panel2D], event: PointerEvent2D, li
     var out_panels = panels
     var scrolled = false
     if event.kind == POINTER_WHEEL and hit.primary != -1 and not outcome.default_prevented:
-        # ancestor_path root is always the batch group == the top-level
-        # panel owning the hit (leaf parent chains terminate at the group).
-        val root_node = hit.ancestor_path[0]
-        var updated: [Panel2D] = []
-        var i = 0
-        val n = panels.len()
-        while i < n:
-            var p = panels[i]
-            if p.has_scroll and draw_ir_node_id(p.id) == root_node:
-                val before = p.scroll_offset
-                p = panel_scroll_by(p, event.delta_y)
-                if p.scroll_offset != before:
-                    scrolled = true
-            updated.push(p)
-            i = i + 1
-        out_panels = updated
+        # Walk hit.ancestor_path innermost-to-outermost so the nearest
+        # scrollable ancestor panel owns the wheel scroll.
+        var idx = hit.ancestor_path.len() - 1
+        while idx >= 0:
+            val res = _panels_try_scroll_node(out_panels, hit.ancestor_path[idx], event.delta_y)
+            if res.1:
+                out_panels = res.0
+                scrolled = res.2
+                idx = -1
+            else:
+                idx = idx - 1
 
     var target_name = ""
     if hit.primary != -1 and forest.node_names.contains_key(hit.primary):
@@ -391,9 +436,9 @@ fn panel_dispatch_pointer(panels: [Panel2D], event: PointerEvent2D, listeners: [
     """Resolve `event` against the panel set's hit forest and run the full
     capture -> target -> bubble dispatch (hit_stack + event_route — nothing
     reimplemented). A POINTER_WHEEL event whose hit resolves inside a
-    scrollable top-level panel scrolls that panel by delta_y (clamped via
-    panel_scroll_by) unless a listener prevented default; the updated panel
-    set is returned in `panels`."""
+    scrollable panel scrolls the nearest scrollable ancestor panel by
+    delta_y (clamped via panel_scroll_by) unless a listener prevented
+    default; the updated panel set is returned in `panels`."""
     panel_dispatch_pointer_with_text(panels, event, listeners, _panel_no_text_extents)
 
 fn taskbar_panel(model: TaskbarModel, width: i32, slot_w: i32, height: i32) -> Panel2D:
