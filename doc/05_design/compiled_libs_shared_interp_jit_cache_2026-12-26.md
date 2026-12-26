@@ -398,7 +398,3 @@ Start with Linux x86-64 and a working Cranelift composition. Qualify Linux AArch
 ## 12. Definition of done
 
 A clean host installs compiled libraries, runs the same script from two unrelated directories and executes previously compiled JIT code in a fresh process. Independent counters prove which stages were skipped. Editing one consumed input changes the result exactly as a clean run would. Removing every disposable cache changes startup cost only.
-</USER_REQUEST>
-<ADDITIONAL_METADATA>
-The current local time is: 2026-12-26T15:06:41+09:00.
-</ADDITIONAL_METADATA>
