@@ -1,8 +1,8 @@
 # Typed HIR ownership facts: the existing MIR OwnershipFlow is the sole solver.
 use compiler.common.diagnostics.span.{Span}
-use compiler.hir.hir_definitions.{HirExpr, HirExprKind, HirFunction, HirStruct, HirClass, HirConst, HirIfArm}
+use compiler.hir.hir_definitions.{HirExpr, HirExprKind, HirEnumPayload, HirFunction, HirStruct, HirClass, HirConst, HirIfArm}
 use compiler.hir.hir_function_lookup.{hir_functions_by_symbol_number_v1}
-use compiler.hir.hir_types.{HirType, HirTypeKind, HirModule, SymbolId}
+use compiler.hir.hir_types.{HirType, HirTypeKind, HirModule, SymbolId, SymbolKind}
 use compiler.hir.hir_operators.{HirBinOp}
 use compiler.semantics.param_effects.imported_effect_receipts.{ownership_contract_type_identity_v1}
 use compiler.semantics.param_effects.ownership_contract_budget.{OwnershipContractBudgetV1}
@@ -63,13 +63,15 @@ pub class HirOwnershipFactsV1:
     exclusive_loans: [bool]
     effects: Dict<i64, [text]>
     parameter_names: Dict<i64, [text]>
+    constructor_required: Dict<i64, [bool]>
+    constructor_nongeneric: Dict<i64, bool>
 
     static fn create(limit: i64, effects: Dict<i64, [text]>, names: Dict<i64, [text]>, module: HirModule,
             declarations: HirOwnershipDeclarationsV1) -> HirOwnershipFactsV1:
         HirOwnershipFactsV1(module: module, declarations: declarations, type_budget: OwnershipContractBudgetV1(remaining: limit, exhausted: false), flow: OwnershipFlow.create(), points: {0: []}, edges: {0: []},
             spans: {}, errors: [], current: 0, next_block: 1, next_point: 0,
             work: 0, limit: limit, depth: 0, loops: [], fields: {}, locals: {}, local_types: {}, short_params: {}, active_loans: [], exclusive_loans: [],
-            effects: effects, parameter_names: names)
+            effects: effects, parameter_names: names, constructor_required: {}, constructor_nongeneric: {})
 
     me type_known(type_: HirType, span: Span) -> bool:
         val identity = ownership_contract_type_identity_v1(self.module, type_, self.type_budget)
@@ -300,7 +302,20 @@ fn _hir_ownership_resolve_expr_type_impl_v1(mut facts: HirOwnershipFactsV1, expr
                                     if f.name == field_name: return Some(f.type_)
                     case _: pass
             return None
-        case HirExprKind.Call(callee, _, type_args):
+        case HirExprKind.EnumLit(enum_ty, variant, payload):
+            if hir_type_ownership_is_known(enum_ty):
+                return Some(enum_ty)
+            if variant == "Some":
+                if val p = payload:
+                    match p:
+                        case HirEnumPayload.Tuple(values):
+                            if values.len() == 1:
+                                if val inner_ty = _hir_ownership_resolve_expr_type_impl_v1(facts, values[0], depth + 1):
+                                    if hir_type_ownership_is_known(inner_ty):
+                                        return Some(HirType(kind: HirTypeKind.Optional(inner_ty), span: expr.span))
+                        case _: pass
+            return None
+        case HirExprKind.Call(callee, call_args, type_args):
             if type_args.len() == 0:
                 match callee.kind:
                     case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _):
@@ -308,6 +323,28 @@ fn _hir_ownership_resolve_expr_type_impl_v1(mut facts: HirOwnershipFactsV1, expr
                             val fn_decl: HirFunction = facts.declarations.functions[sym.id]
                             if hir_type_ownership_is_known(fn_decl.return_type):
                                 return Some(fn_decl.return_type)
+                        if facts.declarations.structs.has(sym.id):
+                            val st_decl: HirStruct = facts.declarations.structs[sym.id]
+                            if st_decl.type_params.len() == 0:
+                                return Some(HirType(kind: HirTypeKind.Named(sym, []), span: expr.span))
+                        if facts.declarations.classes.has(sym.id):
+                            val cl_decl: HirClass = facts.declarations.classes[sym.id]
+                            if cl_decl.type_params.len() == 0:
+                                return Some(HirType(kind: HirTypeKind.Named(sym, []), span: expr.span))
+                        if facts.constructor_nongeneric.contains_key(sym.id):
+                            return Some(HirType(kind: HirTypeKind.Named(sym, []), span: expr.span))
+                        if call_args.len() == 1:
+                            var callee_name = ""
+                            match callee.kind:
+                                case HirExprKind.NamedVar(_, nm): callee_name = nm
+                                case HirExprKind.Var(s):
+                                    if facts.module.symbols.symbols.contains_key(s.id):
+                                        callee_name = facts.module.symbols.symbols[s.id].name
+                                case _: pass
+                            if callee_name == "Some":
+                                if val inner_ty = _hir_ownership_resolve_expr_type_impl_v1(facts, call_args[0].value, depth + 1):
+                                    if hir_type_ownership_is_known(inner_ty):
+                                        return Some(HirType(kind: HirTypeKind.Optional(inner_ty), span: expr.span))
                         if facts.module.symbols.symbols.contains_key(sym.id):
                             val sym_info = facts.module.symbols.symbols[sym.id]
                             if val st = sym_info.type_:

@@ -472,6 +472,41 @@ fn interp_enum_struct_variant_field_names(pat_type: HirType, val_type_identity: 
         if mf.len() > 0: return mf
     []
 
+fn _interp_unit_int_suffix_type_v1(suffix: text, span: Span) -> HirType?:
+    match suffix:
+        case "i8": Some(HirType(kind: HirTypeKind.Int(8, true), span: span))
+        case "i16": Some(HirType(kind: HirTypeKind.Int(16, true), span: span))
+        case "i32": Some(HirType(kind: HirTypeKind.Int(32, true), span: span))
+        case "i64": Some(HirType(kind: HirTypeKind.Int(64, true), span: span))
+        case "u8": Some(HirType(kind: HirTypeKind.Int(8, false), span: span))
+        case "u16": Some(HirType(kind: HirTypeKind.Int(16, false), span: span))
+        case "u32": Some(HirType(kind: HirTypeKind.Int(32, false), span: span))
+        case "u64": Some(HirType(kind: HirTypeKind.Int(64, false), span: span))
+        case _: None
+
+fn _interp_unit_float_suffix_type_v1(suffix: text, span: Span) -> HirType?:
+    match suffix:
+        case "f32": Some(HirType(kind: HirTypeKind.Float(32), span: span))
+        case "f64": Some(HirType(kind: HirTypeKind.Float(64), span: span))
+        case _: None
+
+fn _interp_unit_unsuffixed_lit_kind_v1(expr: HirExpr) -> i64:
+    """1 = unsuffixed int literal, 2 = unsuffixed float literal, 0 = other."""
+    match expr.kind:
+        case HirExprKind.IntLit(_, suf):
+            if suf.is_none(): 1 else: 0
+        case HirExprKind.FloatLit(_, suf) | HirExprKind.FloatLexeme(_, suf):
+            if suf.is_none(): 2 else: 0
+        case HirExprKind.Unary(op, sub):
+            if op == HirUnaryOp.Neg: _interp_unit_unsuffixed_lit_kind_v1(sub) else: 0
+        case _: 0
+
+fn _interp_unit_hir_type_concrete_v1(t: HirType) -> bool:
+    if t == None: return false
+    match t.kind:
+        case HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Any | HirTypeKind.TypeParam(_, _) | HirTypeKind.Projection(_, _): false
+        case _: true
+
 fn hir_type_is_unsigned_v1(type_: HirType) -> bool:
     match type_.kind:
         case HirTypeKind.Int(_, signed): not signed
@@ -805,12 +840,213 @@ impl InterpreterBackendImpl:
         Ok(Value.Enum(type_identity, variant, no_payload))
 
     fn unit_cast_operand_v1(v: Value, target: HirType, ctx: EvalContext) -> Value:
-        """`d as i64` of a `unit`/`newtype` value reads its field, as `d.value`
-        does (decision 48); any other value stays as it is."""
-        match target.kind:
-            case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Str: ()
-            case _: return v
-        if self.unit_field_type_of_value_v1(v, ctx).is_some(): self.unit_word_v1(v) else: v
+        """`d as i64` (or `w as Underlying`) of a `unit`/`newtype` value reads
+        its field, as `d.value` does (decision 48); any other value stays as it is."""
+        if val field_type = self.unit_field_type_of_value_v1(v, ctx):
+            val scalar_target = match target.kind:
+                case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Str: true
+                case _: false
+            if scalar_target or self.interp_hir_types_equal_v1(field_type, target, ctx, 0):
+                return self.unit_word_v1(v)
+        v
+
+    fn interp_hir_types_equal_v1(a: HirType, b: HirType, ctx: EvalContext, depth: i64) -> bool:
+        """Exact structural HirType equality for unit cast admission (decision 48 point 3)."""
+        if depth > 32 or a == None or b == None:
+            return false
+        match (a.kind, b.kind):
+            case (HirTypeKind.Int(b1, s1), HirTypeKind.Int(b2, s2)): b1 == b2 and s1 == s2
+            case (HirTypeKind.Float(b1), HirTypeKind.Float(b2)): b1 == b2
+            case (HirTypeKind.Bool, HirTypeKind.Bool): true
+            case (HirTypeKind.Char, HirTypeKind.Char): true
+            case (HirTypeKind.Str, HirTypeKind.Str): true
+            case (HirTypeKind.Unit, HirTypeKind.Unit): true
+            case (HirTypeKind.Never, HirTypeKind.Never): true
+            case (HirTypeKind.Named(sym1, args1), HirTypeKind.Named(sym2, args2)):
+                if args1.len() != args2.len():
+                    return false
+                val id1 = interp_hir_type_identity(a, ctx)
+                val id2 = interp_hir_type_identity(b, ctx)
+                val same_head = sym1.id == sym2.id or (id1 != "" and id1 == id2)
+                if not same_head:
+                    return false
+                var idx = 0
+                while idx < args1.len():
+                    if not self.interp_hir_types_equal_v1(args1[idx], args2[idx], ctx, depth + 1):
+                        return false
+                    idx = idx + 1
+                true
+            case (HirTypeKind.Array(e1, _), HirTypeKind.Array(e2, _)):
+                self.interp_hir_types_equal_v1(e1, e2, ctx, depth + 1)
+            case (HirTypeKind.Slice(e1), HirTypeKind.Slice(e2)):
+                self.interp_hir_types_equal_v1(e1, e2, ctx, depth + 1)
+            case (HirTypeKind.Tuple(es1), HirTypeKind.Tuple(es2)):
+                if es1.len() != es2.len():
+                    return false
+                var idx = 0
+                while idx < es1.len():
+                    if not self.interp_hir_types_equal_v1(es1[idx], es2[idx], ctx, depth + 1):
+                        return false
+                    idx = idx + 1
+                true
+            case (HirTypeKind.Dict(k1, v1), HirTypeKind.Dict(k2, v2)):
+                self.interp_hir_types_equal_v1(k1, k2, ctx, depth + 1) and self.interp_hir_types_equal_v1(v1, v2, ctx, depth + 1)
+            case (HirTypeKind.Optional(e1), HirTypeKind.Optional(e2)):
+                self.interp_hir_types_equal_v1(e1, e2, ctx, depth + 1)
+            case (HirTypeKind.Result(ok1, err1), HirTypeKind.Result(ok2, err2)):
+                self.interp_hir_types_equal_v1(ok1, ok2, ctx, depth + 1) and self.interp_hir_types_equal_v1(err1, err2, ctx, depth + 1)
+            case _: false
+
+    fn interp_resolve_unit_cast_operand_type_v1(inner: HirExpr, ctx: EvalContext, depth: i64) -> HirType?:
+        """Resolve exact static HirType of `inner` (preserving integer/float widths)."""
+        if depth > 16:
+            return None
+        match inner.kind:
+            case HirExprKind.IntLit(_, suf):
+                if val s = suf:
+                    return _interp_unit_int_suffix_type_v1(s, inner.span)
+                return None
+            case HirExprKind.FloatLit(_, suf) | HirExprKind.FloatLexeme(_, suf):
+                if val s = suf:
+                    return _interp_unit_float_suffix_type_v1(s, inner.span)
+                return None
+            case HirExprKind.BoolLit(_): return Some(HirType(kind: HirTypeKind.Bool, span: inner.span))
+            case HirExprKind.CharLit(_): return Some(HirType(kind: HirTypeKind.Char, span: inner.span))
+            case HirExprKind.StringLit(_, _): return Some(HirType(kind: HirTypeKind.Str, span: inner.span))
+            case HirExprKind.UnitLit: return Some(HirType(kind: HirTypeKind.Unit, span: inner.span))
+            case HirExprKind.Unary(op, sub):
+                if op == HirUnaryOp.Neg:
+                    return self.interp_resolve_unit_cast_operand_type_v1(sub, ctx, depth + 1)
+                if op == HirUnaryOp.Not:
+                    return Some(HirType(kind: HirTypeKind.Bool, span: inner.span))
+            case HirExprKind.StructLit(ty, _):
+                if _interp_unit_hir_type_concrete_v1(ty):
+                    return Some(ty)
+            case HirExprKind.EnumLit(ty, _, _):
+                if _interp_unit_hir_type_concrete_v1(ty):
+                    return Some(ty)
+            case HirExprKind.TupleLit(elems):
+                var elem_tys: [HirType] = []
+                for el in elems:
+                    val et_opt = self.interp_resolve_unit_cast_operand_type_v1(el, ctx, depth + 1)
+                    if et_opt.is_none():
+                        match el.kind:
+                            case HirExprKind.IntLit(_, None):
+                                elem_tys.push(HirType(kind: HirTypeKind.Int(64, true), span: el.span))
+                            case HirExprKind.FloatLit(_, None) | HirExprKind.FloatLexeme(_, None):
+                                elem_tys.push(HirType(kind: HirTypeKind.Float(64), span: el.span))
+                            case _:
+                                return None
+                    else:
+                        elem_tys.push(et_opt.unwrap())
+                return Some(HirType(kind: HirTypeKind.Tuple(elem_tys), span: inner.span))
+            case HirExprKind.Call(callee, _, type_args):
+                if type_args.len() == 0:
+                    val csym_id = match callee.kind:
+                        case HirExprKind.NamedVar(id, _) | HirExprKind.Var(id): id.id
+                        case _: -1
+                    if csym_id >= 0:
+                        if val decl_sym = ctx.module.symbols.get_symbol_raw(csym_id):
+                            if decl_sym.kind == SymbolKind.Struct or decl_sym.kind == SymbolKind.Class:
+                                return Some(HirType(kind: HirTypeKind.Named(SymbolId(id: csym_id), []), span: inner.span))
+            case _: ()
+        if val resolved = self.resolve_expr_hir_type(inner, ctx):
+            if _interp_unit_hir_type_concrete_v1(resolved):
+                return Some(resolved)
+        None
+
+    fn interp_value_matches_hir_type_v1(v: Value, expected: HirType, ctx: EvalContext, depth: i64) -> bool:
+        """Runtime value-shape check against any underlying HirType (scalars, structs, enums, arrays, tuples, dicts, optionals, results)."""
+        if depth > 32 or expected == None:
+            return false
+        match expected.kind:
+            case HirTypeKind.Int(_, _):
+                match v:
+                    case Value.Int(_): true
+                    case _: false
+            case HirTypeKind.Float(_):
+                match v:
+                    case Value.Float(_): true
+                    case _: false
+            case HirTypeKind.Bool:
+                match v:
+                    case Value.Bool(_): true
+                    case _: false
+            case HirTypeKind.Char:
+                match v:
+                    case Value.Char(_): true
+                    case Value.String(s): interp_single_char_code_point(s).is_some()
+                    case _: false
+            case HirTypeKind.Str:
+                match v:
+                    case Value.String(_): true
+                    case _: false
+            case HirTypeKind.Unit:
+                match v:
+                    case Value.Unit | Value.Nil: true
+                    case _: false
+            case HirTypeKind.Named(_, _):
+                val expected_id = interp_hir_type_identity(expected, ctx)
+                val expected_bare = interp_hir_type_name(expected, ctx)
+                # Object before Struct (stage4 struct-shadow guard).
+                match v:
+                    case Value.Object(_):
+                        val vid = interp_value_type_identity(v, ctx)
+                        vid == expected_id or (not expected_id.contains("\u001f") and vid.split("\u001f")[0] == expected_bare)
+                    case Value.Struct(stype, _):
+                        stype == expected_id or (not expected_id.contains("\u001f") and stype.split("\u001f")[0] == expected_bare)
+                    case Value.Enum(eid, _, _):
+                        eid == expected_id or (not expected_id.contains("\u001f") and eid.split("\u001f")[0] == expected_bare)
+                    case Value.Option(_): expected_bare == "Option"
+                    case Value.Result(_, _): expected_bare == "Result"
+                    case _: false
+            case HirTypeKind.Array(elem_ty, _) | HirTypeKind.Slice(elem_ty):
+                match v:
+                    case Value.Array(elems):
+                        for el in elems:
+                            if not self.interp_value_matches_hir_type_v1(el, elem_ty, ctx, depth + 1):
+                                return false
+                        true
+                    case _: false
+            case HirTypeKind.Tuple(slot_tys):
+                match v:
+                    case Value.Tuple(elems):
+                        if elems.len() != slot_tys.len():
+                            return false
+                        var idx = 0
+                        while idx < slot_tys.len():
+                            if not self.interp_value_matches_hir_type_v1(elems[idx], slot_tys[idx], ctx, depth + 1):
+                                return false
+                            idx = idx + 1
+                        true
+                    case _: false
+            case HirTypeKind.Dict(_, val_ty):
+                match v:
+                    case Value.Dict(entries):
+                        for entry_v in entries.values():
+                            if not self.interp_value_matches_hir_type_v1(entry_v, val_ty, ctx, depth + 1):
+                                return false
+                        true
+                    case _: false
+            case HirTypeKind.Optional(inner_ty):
+                match v:
+                    case Value.Nil: true
+                    case Value.Option(opt):
+                        if val inner_v = opt:
+                            return self.interp_value_matches_hir_type_v1(inner_v, inner_ty, ctx, depth + 1)
+                        true
+                    case _: false
+            case HirTypeKind.Result(ok_ty, err_ty):
+                match v:
+                    case Value.Result(ok, err):
+                        if val ok_v = ok:
+                            return self.interp_value_matches_hir_type_v1(ok_v, ok_ty, ctx, depth + 1)
+                        if val err_v = err:
+                            return self.interp_value_matches_hir_type_v1(err_v, err_ty, ctx, depth + 1)
+                        false
+                    case _: false
+            case HirTypeKind.Any: true
+            case _: false
 
     fn unit_field_type_v1(type_identity: text, ctx: EvalContext) -> HirType?:
         """Type of the field of a struct declared as a `unit` or `newtype`,
@@ -944,9 +1180,42 @@ impl InterpreterBackendImpl:
             case _: v
 
     fn eval_cast_to_unit_v1(inner: HirExpr, field_type: HirType, target: HirType, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
-        """`v as Port` builds the record from `v as i64` and checks its range."""
-        val payload = self.eval_cast(inner, field_type, ctx, span)?
-        self.unit_value_v1(payload, field_type, interp_hir_type_name(target, ctx), interp_hir_type_identity(target, ctx), span)
+        """`v as T` for unit/newtype `T` (decision 48 point 3): allowed only for
+        `T` itself, another unit with the exact same underlying type, or a value
+        of the exact underlying type of `T`, followed by its range check."""
+        val target_name = interp_hir_type_name(target, ctx)
+        val target_identity = interp_hir_type_identity(target, ctx)
+        val operand = self.eval_expr(inner, ctx)?
+        if val op_unit_field = self.unit_field_type_of_value_v1(operand, ctx):
+            val op_identity = interp_value_type_identity(operand, ctx)
+            if op_identity == target_identity:
+                return Ok(operand)
+            if not self.interp_hir_types_equal_v1(op_unit_field, field_type, ctx, 0):
+                val src_name = op_identity.split("\u001f")[0]
+                return Err(BackendError.type_error("cannot cast unit `{src_name}` to unit `{target_name}`: underlying types differ", Some(span)))
+            val extracted = self.unit_word_v1(operand)
+            return self.unit_value_v1(extracted, field_type, target_name, target_identity, span)
+        val lit_kind = _interp_unit_unsuffixed_lit_kind_v1(inner)
+        if lit_kind == 1:
+            val expects_int = match field_type.kind:
+                case HirTypeKind.Int(_, _): true
+                case _: false
+            if not expects_int:
+                return Err(BackendError.type_error("cannot cast integer literal to unit `{target_name}`: operand type does not match underlying type", Some(span)))
+            return self.unit_value_v1(operand, field_type, target_name, target_identity, span)
+        if lit_kind == 2:
+            val expects_float = match field_type.kind:
+                case HirTypeKind.Float(_): true
+                case _: false
+            if not expects_float:
+                return Err(BackendError.type_error("cannot cast float literal to unit `{target_name}`: operand type does not match underlying type", Some(span)))
+            return self.unit_value_v1(operand, field_type, target_name, target_identity, span)
+        if val op_ty = self.interp_resolve_unit_cast_operand_type_v1(inner, ctx, 0):
+            if not self.interp_hir_types_equal_v1(op_ty, field_type, ctx, 0):
+                return Err(BackendError.type_error("cannot cast value to unit `{target_name}`: operand type does not match underlying type", Some(span)))
+        if not self.interp_value_matches_hir_type_v1(operand, field_type, ctx, 0):
+            return Err(BackendError.type_error("cannot cast {operand.type_name()} to unit `{target_name}`: operand type does not match underlying type", Some(span)))
+        self.unit_value_v1(operand, field_type, target_name, target_identity, span)
 
     fn unit_value_v1(payload: Value, field_type: HirType, unit_name: text, identity: text, span: Span) -> Result<Value, BackendError>:
         """The unit value whose field is `payload`, after its range check."""

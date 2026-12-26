@@ -1,11 +1,20 @@
 # Target-independent typed HIR adapter to the common ownership CFG solver.
-use compiler.hir.hir_types.{HirModule}
-use compiler.hir.hir_definitions.{HirFunction}
+use compiler.hir.hir_types.{HirModule, HirSymbol, HirTypeKind, SymbolKind}
+use compiler.hir.hir_definitions.{HirFunction, HirStruct, HirClass, HirField}
 use compiler.semantics.param_effects.imported_effect_receipts.{verified_imported_effect_contracts_v1}
 use compiler.semantics.param_effects.ownership_source_authority.{ownership_direct_effect_errors_v1, ownership_hir_input_work_v1}
 use compiler.hir.ownership_types.{hir_type_is_short_candidate, hir_type_ownership_is_known}
 use compiler.borrow.borrow_check.hir_ownership_facts.{HirOwnershipDeclarationsV1, HirOwnershipFactsV1}
 use compiler.borrow.borrow_check.hir_ownership_cfg.{hir_ownership_block_v1}
+
+fn _hir_ownership_field_required_v1(field: HirField) -> bool:
+    if field.has_default:
+        return false
+    if field.type_ != None:
+        match field.type_.kind:
+            case HirTypeKind.Optional(_): return false
+            case _: pass
+    true
 
 pub fn check_hir_ownership_module_v1(module: HirModule, work_limit: i64 = 1000000) -> [text]:
     val errors = check_hir_ownership_with_live_providers_v1(module, work_limit, {})
@@ -33,6 +42,8 @@ pub(package) fn check_hir_ownership_with_live_providers_v1(module: HirModule,
         return ["NOGC-HIR-001: ownership contracts do not cover every local function"]
     var effects: Dict<i64, [text]> = {}
     var names: Dict<i64, [text]> = {}
+    var constructor_required: Dict<i64, [bool]> = {}
+    var constructor_nongeneric: Dict<i64, bool> = {}
     var row = 0
     while row < module.nogc_param_effect_symbol_ids.len():
         if row >= available_work:
@@ -57,6 +68,44 @@ pub(package) fn check_hir_ownership_with_live_providers_v1(module: HirModule,
                 return ["NOGC-HIR-001: ownership parameter metadata budget exhausted"]
             parameter_names.push(param.name)
         names[function.symbol.id] = parameter_names
+    for raw_struct in module.structs.values():
+        val st: HirStruct = raw_struct
+        if effects.contains_key(st.symbol.id):
+            return ["NOGC-HIR-001: duplicate ownership contract identity"]
+        var field_names: [text] = []
+        var field_effects: [text] = []
+        var field_required: [bool] = []
+        for field in st.fields:
+            metadata_work = metadata_work + 1
+            if metadata_work >= available_work / 4:
+                return ["NOGC-HIR-001: ownership parameter metadata budget exhausted"]
+            field_names.push(field.name)
+            field_effects.push("consume")
+            field_required.push(_hir_ownership_field_required_v1(field))
+        effects[st.symbol.id] = field_effects
+        names[st.symbol.id] = field_names
+        constructor_required[st.symbol.id] = field_required
+        if st.type_params.len() == 0:
+            constructor_nongeneric[st.symbol.id] = true
+    for raw_class in module.classes.values():
+        val cl: HirClass = raw_class
+        if effects.contains_key(cl.symbol.id):
+            return ["NOGC-HIR-001: duplicate ownership contract identity"]
+        var field_names: [text] = []
+        var field_effects: [text] = []
+        var field_required: [bool] = []
+        for field in cl.fields:
+            metadata_work = metadata_work + 1
+            if metadata_work >= available_work / 4:
+                return ["NOGC-HIR-001: ownership parameter metadata budget exhausted"]
+            field_names.push(field.name)
+            field_effects.push("consume")
+            field_required.push(_hir_ownership_field_required_v1(field))
+        effects[cl.symbol.id] = field_effects
+        names[cl.symbol.id] = field_names
+        constructor_required[cl.symbol.id] = field_required
+        if cl.type_params.len() == 0:
+            constructor_nongeneric[cl.symbol.id] = true
     val imports = verified_imported_effect_contracts_v1(module, providers, available_work / 4)
     if imports.incomplete:
         return ["NOGC-HIR-001: imported ownership contract budget exhausted; analysis incomplete"]
@@ -65,6 +114,55 @@ pub(package) fn check_hir_ownership_with_live_providers_v1(module: HirModule,
             return ["NOGC-HIR-001: imported ownership contract collides with a local identity"]
         effects[contract.consumer_symbol] = contract.effects
         names[contract.consumer_symbol] = contract.names
+    for key in module.symbols.symbols.keys():
+        val symbol: HirSymbol = module.symbols.symbols[key]
+        if symbol.id.id != key: continue
+        if symbol.kind != SymbolKind.Struct and symbol.kind != SymbolKind.Class: continue
+        if effects.contains_key(key): continue
+        val owner = symbol.defining_module ?? ""
+        if owner == "" or not providers.contains_key(owner): continue
+        val provider: HirModule = providers[owner]
+        var matched_fields: [HirField] = []
+        var matched_count = 0
+        var matched_nongeneric = false
+        if symbol.kind == SymbolKind.Struct:
+            for raw_st in provider.structs.values():
+                val st: HirStruct = raw_st
+                metadata_work = metadata_work + 1
+                if metadata_work >= available_work / 4:
+                    return ["NOGC-HIR-001: ownership parameter metadata budget exhausted"]
+                if not st.is_public: continue
+                if symbol.name == st.name or symbol.name == owner + "." + st.name:
+                    matched_count = matched_count + 1
+                    matched_fields = st.fields
+                    matched_nongeneric = st.type_params.len() == 0
+        else:
+            for raw_cl in provider.classes.values():
+                val cl: HirClass = raw_cl
+                metadata_work = metadata_work + 1
+                if metadata_work >= available_work / 4:
+                    return ["NOGC-HIR-001: ownership parameter metadata budget exhausted"]
+                if not cl.is_public: continue
+                if symbol.name == cl.name or symbol.name == owner + "." + cl.name:
+                    matched_count = matched_count + 1
+                    matched_fields = cl.fields
+                    matched_nongeneric = cl.type_params.len() == 0
+        if matched_count == 1:
+            var field_names: [text] = []
+            var field_effects: [text] = []
+            var field_required: [bool] = []
+            for field in matched_fields:
+                metadata_work = metadata_work + 1
+                if metadata_work >= available_work / 4:
+                    return ["NOGC-HIR-001: ownership parameter metadata budget exhausted"]
+                field_names.push(field.name)
+                field_effects.push("consume")
+                field_required.push(_hir_ownership_field_required_v1(field))
+            effects[key] = field_effects
+            names[key] = field_names
+            constructor_required[key] = field_required
+            if matched_nongeneric:
+                constructor_nongeneric[key] = true
     if module.functions.len() == 0: return []
     # HirOwnershipDeclarationsV1.of_module reads each declaration once.
     metadata_work = (metadata_work + module.constants.len() + module.structs.len()
@@ -80,6 +178,8 @@ pub(package) fn check_hir_ownership_with_live_providers_v1(module: HirModule,
         val function: HirFunction = raw_function
         if function.is_extern: continue
         val facts = HirOwnershipFactsV1.create(quota, effects, names, module, declarations)
+        facts.constructor_required = constructor_required
+        facts.constructor_nongeneric = constructor_nongeneric
         for param in function.params:
             facts.locals[param.symbol.id] = true
             if hir_type_ownership_is_known(param.type_):
