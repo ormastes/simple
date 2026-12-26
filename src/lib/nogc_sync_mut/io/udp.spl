@@ -89,11 +89,9 @@ class UdpSocket with Close:
             return Err(IoError(kind: IoErrorKind.Other, message: "socket is closed", source: None))
         if size < 0 or size > 65535:
             return Err(IoError(kind: IoErrorKind.Other, message: "UDP receive size must be 0..65535", source: None))
-        val result = unsafe(capabilities: [ffi]):
-            rt_io_udp_recv_from(self.fd, size)
-        if result == nil:
-            return Err(IoError(kind: IoErrorKind.Other, message: "recv_from failed", source: None))
-        Ok(result)
+        if val datagram = io_udp_recv_from(self.fd, size):
+            return Ok(datagram)
+        Err(IoError(kind: IoErrorKind.Other, message: "recv_from failed", source: None))
 
     @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in send_to", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
     pub fn send_to(data: [u8], addr: text) -> Result<i64, IoError>:
@@ -280,10 +278,35 @@ class UdpSocket with Close:
 # SFFI Functions
 # ============================================================================
 
-@unsafe(reason: "raw UDP descriptor; negative sentinel means bind failed", capabilities: [ffi])
-extern fn rt_io_udp_bind(addr: text) -> i64
+# The one place that takes a received datagram apart.
+# The C runtime returns a registered runtime tuple. Native code reads `.0`/`.1`
+# of an extern's tuple as inline words and gets that tuple's header instead of
+# its slots; the interpreter hands over a language tuple. rt_tuple_get reads the
+# real slot in both, and the result is built as a language tuple. Bug:
+# doc/08_tracking/bug/native_extern_runtime_tuple_result_reads_header_words_2026-12-15.md
 @unsafe(reason: "raw UDP receive writes one bounded runtime buffer; nil means provider failure or no datagram", capabilities: [ffi])
 extern fn rt_io_udp_recv_from(fd: i64, size: i64) -> ([u8], text)?
+@unsafe(reason: "validate the runtime-owned datagram tuple before slot access", capabilities: [ffi])
+extern fn rt_tuple_len(tuple: ([u8], text)) -> i64
+@unsafe(reason: "read an in-range slot of the validated datagram tuple", capabilities: [ffi])
+extern fn rt_tuple_get<T>(tuple: ([u8], text), index: i64) -> T
+
+# One datagram and its sender; None when none is there or the receive failed.
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in io_udp_recv_from", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+# @allow(primitive_api) reason: thin rt_io_udp_recv_from SFFI ABI leaf
+pub fn io_udp_recv_from(fd: i64, size: i64) -> ([u8], text)?:
+    val received = unsafe(capabilities: [ffi]):
+        rt_io_udp_recv_from(fd, size)
+    if val raw = received:
+        val arity = unsafe(capabilities: [ffi]): rt_tuple_len(raw)
+        if arity != 2: return None
+        val data = unsafe(capabilities: [ffi]): rt_tuple_get<[u8]>(raw, 0)
+        val sender = unsafe(capabilities: [ffi]): rt_tuple_get<text>(raw, 1)
+        return Some((data, sender))
+    None
+
+@unsafe(reason: "raw UDP descriptor; negative sentinel means bind failed", capabilities: [ffi])
+extern fn rt_io_udp_bind(addr: text) -> i64
 @unsafe(reason: "raw UDP send borrows packed bytes for the call; negative result means provider failure", capabilities: [ffi])
 extern fn rt_io_udp_send_to(fd: i64, data: [u8], addr: text) -> i64
 @unsafe(reason: "raw UDP descriptor and foreign address parse; false means connect failed", capabilities: [ffi])
