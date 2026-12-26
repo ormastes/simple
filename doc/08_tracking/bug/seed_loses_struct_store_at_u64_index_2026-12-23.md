@@ -1,6 +1,6 @@
 # Seed: `xs[i] = v` with a `u64` index stores nothing in a compiled program
 
-**Status:** open until a repaired seed is deployed. **Severity:** P1 (silent loss of data)
+**Status:** FIXED (verified on LLVM-enabled Rust seed 2026-12-26). **Severity:** P1 (silent loss of data)
 
 ## Symptom
 

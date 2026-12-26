@@ -1,0 +1,97 @@
+# @req bug seed_nil_beside_scalar_join_typed_as_scalar_2026-12-23
+# @tag: unit, compiler, llvm
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/control.rs
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_expr_control.rs
+# @cover src/compiler_rust/type/src/checker_infer.rs
+"""
+# Prevention: `compile --native` (Cranelift and LLVM) keeps nil and scalars apart in value joins
+
+Prevents regression of `seed_nil_beside_scalar_join_typed_as_scalar_2026-12-23`
+in native compiled executables built via `compile --native --backend=cranelift`
+and `compile --native --backend=llvm` (complementing the JIT/interpreter/.smf
+coverage in `seed_nil_beside_scalar_join_spec.spl`).
+"""
+
+use std.spec.{describe, it, expect, step, skip}
+use std.nogc_sync_mut.io.process_ops.{shell}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+
+val DIR = "test/fixtures/compiler/optional_scalar_join/"
+
+val VALUES = """let -1 3 3 -1
+return -1 3
+chain -1 3 -1 3 3
+first -1 3 4
+middle 3 -1 4
+last 3 4 -1
+dense 3 -1 5 6 -1
+block -1 3 4
+optional -1 3 3
+option -1 3 3
+float 9.5 2.5 3.5
+bool true false
+u8 1 200
+loop 2 3 3
+panic arm 4
+same 41 2 -1 3 3
+exit=0
+"""
+
+fn runner() -> text:
+    "SIMPLE_RUST_SEED_WARNING=0 \"" + (self_exe_path() ?? "missing") + "\""
+
+fn compile_and_run_native(backend: text, name: text) -> text:
+    val bin = "build/test/optional_scalar_join_" + backend + "_" + name + ".bin"
+    val compile_out = shell(
+        "mkdir -p build/test && rm -f " + bin + " && " +
+        runner() + " compile --native --backend=" + backend + " " + DIR + name + ".spl -o " + bin + " 2>&1; echo \"compile_exit=$?\""
+    ).stdout
+    if compile_out.contains("without the 'llvm' cargo feature"):
+        return "NO_LLVM"
+    if not compile_out.contains("compile_exit=0"):
+        return compile_out
+    val run_out = shell(bin + " 2>&1; echo \"exit=$?\"").stdout
+    "compiled\n" + run_out
+
+fn compile_native_only(backend: text, name: text) -> text:
+    val bin = "build/test/optional_scalar_join_" + backend + "_" + name + ".bin"
+    shell(
+        "mkdir -p build/test && rm -f " + bin + " && " +
+        runner() + " compile --native --backend=" + backend + " " + DIR + name + ".spl -o " + bin + " 2>&1; echo \"exit=$?\""
+    ).stdout
+
+describe "native compile (Cranelift and LLVM) for plain scalar beside nil joins":
+    it "keeps nil and the scalar value apart under compile --native --backend=cranelift":
+        step("Compile and execute values.spl and if_val.spl with Cranelift")
+        expect(compile_and_run_native("cranelift", "values")).to_equal("compiled\n" + VALUES)
+        expect(compile_and_run_native("cranelift", "if_val")).to_equal("compiled\nif val -1 3\nexit=0\n")
+
+    it "keeps nil and the scalar value apart under compile --native --backend=llvm":
+        step("Compile and execute values.spl and if_val.spl with LLVM")
+        val out_values = compile_and_run_native("llvm", "values")
+        if out_values == "NO_LLVM":
+            skip("llvm native optional scalar join values", "seed built without the 'llvm' cargo feature")
+            return
+        expect(out_values).to_equal("compiled\n" + VALUES)
+        expect(compile_and_run_native("llvm", "if_val")).to_equal("compiled\nif val -1 3\nexit=0\n")
+
+    it "refuses unchecked scalar use and mismatched arm classes under compile --native --backend=llvm":
+        step("Compile refused fixtures with --native --backend=llvm and check diagnostics")
+        val num_out = compile_native_only("llvm", "read_as_number")
+        if num_out.contains("without the 'llvm' cargo feature"):
+            skip("llvm native optional scalar join refusals", "seed built without the 'llvm' cargo feature")
+            return
+        expect(num_out).to_contain("i64?")
+        expect(num_out.contains("got")).to_equal(false)
+        expect(num_out).to_contain("exit=1")
+
+        val cls_out = compile_native_only("llvm", "other_class")
+        expect(cls_out).to_contain("value arms disagree")
+        expect(cls_out.contains("got")).to_equal(false)
+        expect(cls_out).to_contain("exit=1")
+
+        for name in ["nil_into_i64", "nil_into_bool", "nil_into_argument"]:
+            val out = compile_native_only("llvm", name)
+            expect(out).to_contain("one arm of its value is `nil`")
+            expect(out.contains("got")).to_equal(false)
+            expect(out).to_contain("exit=1")
