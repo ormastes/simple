@@ -111,10 +111,13 @@ pub class ServicePump:
     drain_announced: bool
     # Its core is also core.passwords.
     password_workers: PasswordPool
+    # Optional caller-supplied keep hook run inside _end_scope() between
+    # event_end_start and event_end_finish. Must not allocate and must remain
+    # immutable after construction.
+    has_keep_hook: bool
+    keep_hook: fn(EventReclaim) -> ()
 
-    # `new_session(slot)` is called once per connection slot, the first time
-    # the slot is used; `on_open` then starts every connection that gets it.
-    static fn new(service_id: text, limits: SvcLimits, lifecycle: ServerLifecycleV1, new_session: fn(i64) -> SvcSession) -> ServicePump:
+    static fn _create(service_id: text, limits: SvcLimits, lifecycle: ServerLifecycleV1, new_session: fn(i64) -> SvcSession, has_keep_hook: bool, keep_hook: fn(EventReclaim) -> ()) -> ServicePump:
         ServicePump(core: PumpCore.new(service_id, limits, new_session), lifecycle: lifecycle,
             driver: IoDriver.new(),
             reclaim: EventReclaim.new(_budget_bytes(limits, 0)),
@@ -123,7 +126,34 @@ pub class ServicePump:
             dial_op: [], dial_parent: [], dial_kind: [], next_listener_id: 1,
             start_wall_ms: current_time_ms(), start_mono_ms: time_now_nanos() / 1000000,
             error_note: [], unsynced: [], unwritten: false, audit_fault: false, audit_note: [], fd_slot: [], full_keep: (env_get_nilable("SIMPLE_NET_SERVICE_FULL_KEEP") ?? "") == "1",
-            drain_announced: true, password_workers: PasswordPool.none())
+            drain_announced: true, password_workers: PasswordPool.none(),
+            has_keep_hook: has_keep_hook, keep_hook: keep_hook)
+
+    # `new_session(slot)` is called once per connection slot, the first time
+    # the slot is used; `on_open` then starts every connection that gets it.
+    static fn new(service_id: text, limits: SvcLimits, lifecycle: ServerLifecycleV1, new_session: fn(i64) -> SvcSession) -> ServicePump:
+        ServicePump._create(service_id, limits, lifecycle, new_session, false, \_reclaim: ())
+
+    # Like `new`, plus one caller-supplied `keep_hook` run inside _end_scope()
+    # between event_end_start and event_end_finish. It must allocate nothing and
+    # keep only the caller's small changed/delta containers via event_end_keep.
+    #
+    # Decoupled store pattern: sessions created by `new_session(slot)` must hold
+    # no reference or closure reaching an external store. Instead, each slot owns
+    # a small reusable request/answer box; `on_bytes` fills the request box, the
+    # service handles it outside session closures and writes the answer back, and
+    # `keep_hook` keeps only the service's small delta containers. Touched slots
+    # then never walk the store, so event-end cost stays O(1) in stored rows.
+    static fn new_with_keep(service_id: text, limits: SvcLimits, lifecycle: ServerLifecycleV1, new_session: fn(i64) -> SvcSession, keep_hook: fn(EventReclaim) -> ()) -> ServicePump:
+        ServicePump._create(service_id, limits, lifecycle, new_session, true, keep_hook)
+
+    # Preallocates up to `count` connection slots (capped at max_connections)
+    # and proves the event scope root before the first request, so steady-state
+    # batches never trigger a full walk from `core.grew` or first-event proof.
+    me preallocate_slots(count: i64):
+        self.core.preallocate_slots(count)
+        if not self.reclaim.root_proven and self.reclaim.functional:
+            self._end_scope()
 
     # What one session of the service keeps for itself at most, beside the
     # queues of its connection. Call it before listen(): without it a server
@@ -383,6 +413,9 @@ pub class ServicePump:
                 while k < self.core.touched.len():
                     event_end_keep(self.reclaim, self.core.conns[self.core.touched[k]])
                     k = k + 1
+                if self.has_keep_hook:
+                    val keep = self.keep_hook
+                    keep(self.reclaim)
             event_end_finish(self.reclaim)
         self.core.clear_touched()
         self.core.late.used = false
