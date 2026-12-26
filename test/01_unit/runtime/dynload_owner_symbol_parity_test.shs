@@ -1,0 +1,31 @@
+#!/bin/sh
+# When runtime_dynload is linked, runtime_native is compiled with
+# SIMPLE_RUNTIME_DYNLOAD_OWNER and drops its fallback definitions. Every
+# function dropped that way must be defined by runtime_dynload; otherwise each
+# native program that references it fails to link.
+#   sh test/01_unit/runtime/dynload_owner_symbol_parity_test.shs
+# Env: CC (default clang), NM (default llvm-nm).
+set -eu
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+cc=${CC:-clang}
+nm=${NM:-llvm-nm}
+work=$(mktemp -d "${TMPDIR:-/tmp}/dynload_parity.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+
+defined() { "$nm" --defined-only --extern-only "$1" | tr -d '\r' | awk '$2 != "U" && $NF ~ /^_?(rt|spl)_/ { sub(/^_rt_/, "rt_", $NF); print $NF }' | LC_ALL=C sort -u; }
+compile() { out=$1; src=$2; shift 2; "$cc" -w -O0 -DSIMPLE_CORE_C_STANDALONE=1 -c "$root/src/runtime/$src" -I "$root/src/runtime" -I "$root/src/runtime/platform" -o "$work/$out.o" "$@"; defined "$work/$out.o" > "$work/$out.txt"; }
+
+compile alone runtime_native.c
+compile owned runtime_native.c -DSIMPLE_RUNTIME_DYNLOAD_OWNER=1
+compile dynload runtime_dynload.c
+
+LC_ALL=C comm -23 "$work/alone.txt" "$work/owned.txt" > "$work/dropped.txt"
+count=$(wc -l < "$work/dropped.txt" | tr -d ' ')
+[ "$count" -gt 0 ] || { echo "FAIL: the owner macro drops nothing; this test checks nothing"; exit 1; }
+missing=$(LC_ALL=C comm -23 "$work/dropped.txt" "$work/dynload.txt")
+if [ -n "$missing" ]; then
+    echo "FAIL: dropped by runtime_native, not defined by runtime_dynload:"
+    echo "$missing"
+    exit 1
+fi
+echo "PASS: runtime_dynload defines all $count dropped functions"

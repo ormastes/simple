@@ -38,6 +38,8 @@ extern fn spl_dlclose(handle: i64) -> i64
 extern fn spl_wffi_call_i64(fptr: i64, args: [i64], nargs: i64) -> i64
 @unsafe(reason: "bytes-in foreign call ABI", capabilities: [ffi, raw_ptr])
 extern fn spl_wffi_call_i64_with_bytes(fptr: i64, prefix_args: [i64], bytes: [u8], offset: i64, length: i64, suffix_args: [i64]) -> i64
+@unsafe(reason: "packed-byte storage query; contract: -1 when the array is not packed bytes", capabilities: [ffi, raw_ptr])
+extern fn rt_array_bytes_basis_len(data: [u8]) -> i64
 extern fn rt_text_to_bytes(s: text) -> [u8]
 extern fn rt_bytes_to_text(bytes: [u8]) -> text?
 @unsafe(reason: "constructs runtime-owned packed byte array from host slice", capabilities: [ffi, raw_ptr])
@@ -636,6 +638,29 @@ fn _vulkan_pack_u8_prefix(data: [u8], byte_count: i64) -> [u8]?:
     packed.write_span(data, 0, 0, byte_count)
     packed
 
+@unsafe(reason: "bytes-in provider call; hands over packed storage only", capabilities: [ffi, raw_ptr])
+fn _vk_call_with_bytes(what: text, fptr: i64, prefix: [i64], data: [u8], byte_count: i64, suffix: [i64]) -> i64:
+    """Call a provider function with the first `byte_count` bytes of `data`.
+
+    spl_wffi_call_i64_with_bytes accepts packed byte storage only and answers
+    0 without a message for any other array. A native `[u8]` may be a generic
+    array, so such an array is packed first; a packed one is passed as it is,
+    without a copy. The interpreter keeps its own array form.
+    """
+    if byte_count <= 0:
+        return 0
+    if gpu_sffi_uses_interpreter_array_abi() or rt_array_bytes_basis_len(data) >= byte_count:
+        return spl_wffi_call_i64_with_bytes(fptr, prefix, data, 0, byte_count, suffix)
+    val packed_opt = _vulkan_pack_u8_prefix(data, byte_count)
+    if not packed_opt.?:
+        print "[vulkan-sffi] {what}: cannot pack {byte_count} of {data.len()} bytes; provider not called"
+        return 0
+    val packed = packed_opt.unwrap()
+    if rt_array_bytes_basis_len(packed) < byte_count:
+        print "[vulkan-sffi] {what}: byte array is not packed after packing; provider not called"
+        return 0
+    spl_wffi_call_i64_with_bytes(fptr, prefix, packed, 0, byte_count, suffix)
+
 @unsafe(reason: "pack [i64] records into raw little-endian i64 storage for raw Vulkan ABI", capabilities: [ffi, raw_ptr])
 fn _vulkan_pack_i64_raw(values: [i64]) -> i64:
     val count = values.len().to_i64()
@@ -656,7 +681,7 @@ fn _vulkan_copy_to_buffer_abi(handle: i64, data: [u8], offset: i64) -> bool:
         val byte_count = data.len().to_i64()
         if byte_count == 0:
             return _vk_call4(_fp_vk_copy_to_buffer_raw, handle, 0, 0, offset) == 1
-        return spl_wffi_call_i64_with_bytes(_fp_vk_copy_to_buffer_raw, [handle], data, 0, byte_count, [offset]) == 1
+        return _vk_call_with_bytes("copy_to_buffer", _fp_vk_copy_to_buffer_raw, [handle], data, byte_count, [offset]) == 1
     if gpu_sffi_uses_interpreter_array_abi():
         return rt_vulkan_copy_to_buffer(handle, data, offset)
     val byte_count = data.len().to_i64()
@@ -710,7 +735,7 @@ fn _vulkan_compile_spirv_abi(spirv_bytes: [u8]) -> i64:
         val byte_count = spirv_bytes.len().to_i64()
         if byte_count < 20:
             return 0
-        return spl_wffi_call_i64_with_bytes(_fp_vk_compile_spirv_raw, [], spirv_bytes, 0, byte_count, [])
+        return _vk_call_with_bytes("compile_spirv", _fp_vk_compile_spirv_raw, [], spirv_bytes, byte_count, [])
     if gpu_sffi_uses_interpreter_array_abi():
         return rt_vulkan_compile_spirv(spirv_bytes)
     val byte_count = spirv_bytes.len().to_i64()
@@ -728,7 +753,7 @@ fn _vulkan_push_constants_abi(cmd: i64, pipe: i64, data: [u8]) -> bool:
         val byte_count = data.len().to_i64()
         if byte_count <= 0:
             return false
-        return spl_wffi_call_i64_with_bytes(_fp_vk_push_constants_raw, [cmd, pipe], data, 0, byte_count, []) == 1
+        return _vk_call_with_bytes("push_constants", _fp_vk_push_constants_raw, [cmd, pipe], data, byte_count, []) == 1
     if gpu_sffi_uses_interpreter_array_abi():
         return rt_vulkan_push_constants(cmd, pipe, data)
     val byte_count = data.len().to_i64()
@@ -1218,8 +1243,8 @@ fn vulkan_sffi_create_compute_pipeline(shader_module: i64, entry_point: text, pu
         val elen = eb.len().to_i64()
         if elen <= 0:
             return 0
-        return spl_wffi_call_i64_with_bytes(
-            _fp_vk_create_compute_pipeline_raw, [shader_module], eb, 0, elen, [push_constant_size])
+        return _vk_call_with_bytes(
+            "create_compute_pipeline", _fp_vk_create_compute_pipeline_raw, [shader_module], eb, elen, [push_constant_size])
     if gpu_sffi_uses_interpreter_array_abi():
         return rt_vulkan_create_compute_pipeline(
             shader_module, entry_point, push_constant_size)
@@ -2306,7 +2331,7 @@ pub fn vulkan_sffi_copy_to_buffer_prefix(handle: i64, data: [u8], byte_count: i6
         offset > 9223372036854775807 - byte_count):
         return false
     if _vk_provider_ensure():
-        return spl_wffi_call_i64_with_bytes(_fp_vk_copy_to_buffer_raw, [handle], data, 0, byte_count, [offset]) == 1
+        return _vk_call_with_bytes("copy_to_buffer", _fp_vk_copy_to_buffer_raw, [handle], data, byte_count, [offset]) == 1
     if gpu_sffi_uses_interpreter_array_abi():
         if byte_count != data.len().to_i64():
             return false
