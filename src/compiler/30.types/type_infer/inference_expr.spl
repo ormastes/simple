@@ -180,10 +180,11 @@ impl HmInferContext:
                         match then_result:
                             case Ok(then_ty):
                                 if not then_terminates:
-                                    self.note_option_branch_v1(then_, then_ty, expected)
-                                    match self.subsume(then_ty, expected):
-                                        case Err(e): return Err(e)
-                                        case _: pass
+                                    if not self.branch_float_literal_takes_declared(then_, expected):
+                                        self.note_option_branch_v1(then_, then_ty, expected)
+                                        match self.subsume(then_ty, expected):
+                                            case Err(e): return Err(e)
+                                            case _: pass
                                 if else_.?:
                                     # Push narrowing scope with negated facts for else-branch
                                     self.narrowing.push_scope()
@@ -205,7 +206,7 @@ impl HmInferContext:
 
                                     match else_result:
                                         case Ok(else_ty):
-                                            if else_terminates:
+                                            if else_terminates or self.branch_float_literal_takes_declared(else_.unwrap(), expected):
                                                 Ok(())
                                             else:
                                                 self.note_option_branch_v1(else_.unwrap(), else_ty, expected)
@@ -246,8 +247,9 @@ impl HmInferContext:
                         case Ok(found_arm_ty): found_arm_ty
                         case Err(e): return Err(e)
                     if not arm_terminates:
-                        self.note_option_branch_v1(typed_arm.then_, arm_ty, expected)
-                        self.subsume(arm_ty, expected)?
+                        if not self.branch_float_literal_takes_declared(typed_arm.then_, expected):
+                            self.note_option_branch_v1(typed_arm.then_, arm_ty, expected)
+                            self.subsume(arm_ty, expected)?
                         var arm_path: [NarrowingFact] = []
                         for fact in false_facts:
                             arm_path = arm_path.push(fact)
@@ -271,8 +273,9 @@ impl HmInferContext:
                         case Ok(found_else_ty): found_else_ty
                         case Err(e): return Err(e)
                     if not else_terminates:
-                        self.note_option_branch_v1(else_block, else_ty, expected)
-                        self.subsume(else_ty, expected)?
+                        if not self.branch_float_literal_takes_declared(else_block, expected):
+                            self.note_option_branch_v1(else_block, else_ty, expected)
+                            self.subsume(else_ty, expected)?
                         surviving_paths = surviving_paths.push(false_facts)
                 else:
                     surviving_paths = surviving_paths.push(false_facts)
@@ -320,6 +323,8 @@ impl HmInferContext:
                                                             return Err(e)
                                                         case _: pass
                                                 case _: pass
+                                        if not checked_tail and self.branch_float_literal_takes_declared(typed_arm.body, expected):
+                                            checked_tail = true
                                         if not checked_tail:
                                             self.note_option_branch_v1(typed_arm.body, arm_type, expected)
                                             match self.subsume(arm_type, expected):
@@ -450,6 +455,16 @@ impl HmInferContext:
             case _:
                 self._subsume_fallback(expr, expected)
 
+    me float_slot_takes_declared(declared: HirType) -> bool:
+        val slot: HirType = self.resolve(declared)
+        match slot.kind:
+            case HirTypeKind.Float(_): true
+            case Optional(payload):
+                match self.resolve(payload).kind:
+                    case HirTypeKind.Float(_): true
+                    case _: false
+            case _: false
+
     me float_literal_takes_declared(e: HirExpr, declared: HirType) -> bool:
         """A plain float literal (also negated) where a float, or an optional
         float, is declared: the literal is that float (decision 13)."""
@@ -460,16 +475,12 @@ impl HmInferContext:
             case FloatLit(_, None): true
             case FloatLexeme(_, None): true
             case _: false
-        if not plain:
-            return false
-        val slot: HirType = self.resolve(declared)
-        match slot.kind:
-            case HirTypeKind.Float(_): true
-            case Optional(payload):
-                match self.resolve(payload).kind:
-                    case HirTypeKind.Float(_): true
-                    case _: false
-            case _: false
+        plain and self.float_slot_takes_declared(declared)
+
+    me branch_float_literal_takes_declared(block: HirBlock, declared: HirType) -> bool:
+        """A branch whose value is a plain float literal (or nested if/match of
+        them) where a float, or an optional float, is declared."""
+        block.has and self.array_bare_float_literal(block.value) and self.float_slot_takes_declared(declared)
 
     fn array_elem_scalar_name(ty: HirType) -> text:
         """Spelling of a primitive element type, "" for anything else."""
@@ -565,17 +576,50 @@ impl HmInferContext:
             case FloatLexeme(_, None): 2
             case _: 0
 
+    fn array_bare_float_literal(e: HirExpr) -> bool:
+        """A bare float literal (also negated), or a block/if/match whose arms
+        all end in one (HIR converts each arm against the element slot)."""
+        val inner_kind = match e.kind:
+            case Unary(HirUnaryOp.Neg, operand): operand.kind
+            case _: e.kind
+        match inner_kind:
+            case FloatLit(_, None): true
+            case FloatLexeme(_, None): true
+            case Block(block):
+                block.has and self.array_bare_float_literal(block.value)
+            case If(_, then_, else_):
+                if val other = else_:
+                    return then_.has and other.has and self.array_bare_float_literal(then_.value) and self.array_bare_float_literal(other.value)
+                false
+            case IfChain(arms, else_):
+                if val other = else_:
+                    if arms.len() == 0 or not (other.has and self.array_bare_float_literal(other.value)):
+                        return false
+                    for arm in arms:
+                        if not (arm.then_.has and self.array_bare_float_literal(arm.then_.value)):
+                            return false
+                    return true
+                false
+            case MatchCase(_, arms):
+                if arms.len() == 0:
+                    return false
+                for arm in arms:
+                    if not (arm.body.has and self.array_bare_float_literal(arm.body.value)):
+                        return false
+                true
+            case _: false
+
     fn array_bare_literal_class(e: HirExpr) -> i64:
-        """1 a bare integer literal, 2 a bare float literal (also negated), 0
-        anything else. `200 * 2` is not bare: HIR's range check and native
-        code's conversion see bare literals only."""
+        """1 a bare integer literal, 2 a bare float literal (also negated or
+        arms of an if/match), 0 anything else. `200 * 2` is not bare: HIR's
+        range check and native code's conversion see bare literals only."""
+        if self.array_bare_float_literal(e):
+            return 2
         val inner_kind = match e.kind:
             case Unary(HirUnaryOp.Neg, operand): operand.kind
             case _: e.kind
         match inner_kind:
             case IntLit(_, None): 1
-            case FloatLit(_, None): 2
-            case FloatLexeme(_, None): 2
             case _: 0
 
     fn array_literal_class(e: HirExpr) -> i64:
@@ -1579,7 +1623,7 @@ impl HmInferContext:
                                         # subsume stays silent after this
                                         # diagnostic.
                                         Ok(declared)
-                                    elif self.float_literal_takes_declared(v, declared) or self.array_literal_takes_declared(v, declared, true):
+                                    elif self.float_literal_takes_declared(v, declared) or (self.array_bare_float_literal(v) and self.float_slot_takes_declared(declared)) or self.array_literal_takes_declared(v, declared, true):
                                         Ok(declared)
                                     elif self.report_array_elem_crossing("return", v.span, value_ty, declared):
                                         Ok(declared)
