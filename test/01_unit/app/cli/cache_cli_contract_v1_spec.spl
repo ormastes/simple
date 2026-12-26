@@ -1,0 +1,458 @@
+# Unit specs for pure CLI cache controls contract v1 (Design §8 & §10, T10/T15).
+
+use std.spec.*
+use app.cli.cache_cli_contract_v1.*
+
+fn _base_ctx() -> CliCacheExecutionContextV1:
+    CliCacheExecutionContextV1(
+        is_standalone: false,
+        is_restricted_web: false,
+        jit_provider_available: true,
+        has_program_args: false,
+        installed_packages_enabled: true
+    )
+
+fn _sample_report(miss_reason: text) -> CliCacheReportV1:
+    CliCacheReportV1(
+        requested: "jit",
+        actual: "jit",
+        artifact: "relocatable_function",
+        tier: "user",
+        source_authority: "pinned_scv",
+        source_bytes_hashed: 0,
+        parser_calls: 0,
+        lowering_calls: 0,
+        codegen_calls: 0,
+        entry_calls: 1,
+        fallback: false,
+        miss_reason: miss_reason
+    )
+
+fn _subcmd_name(sub: CliCacheSubcommandV1) -> text:
+    match sub:
+        case CliCacheSubcommandV1.None: "none"
+        case CliCacheSubcommandV1.Explain: "explain"
+        case CliCacheSubcommandV1.Warm: "warm"
+        case CliCacheSubcommandV1.Stats: "stats"
+        case CliCacheSubcommandV1.Verify: "verify"
+
+fn _mode_name(mode: CliCacheModeV1) -> text:
+    match mode:
+        case CliCacheModeV1.ReadWrite: "read-write"
+        case CliCacheModeV1.ReadOnly: "read-only"
+        case CliCacheModeV1.Off: "off"
+
+fn _engine_name(eng: CliRequestedEngineV1) -> text:
+    match eng:
+        case CliRequestedEngineV1.Auto: "auto"
+        case CliRequestedEngineV1.Interp: "interp"
+        case CliRequestedEngineV1.Jit: "jit"
+        case CliRequestedEngineV1.Native: "native"
+
+describe "cache_cli_contract_v1 flag parsing":
+    it "returns safe defaults for empty args":
+        val res = cli_cache_parse_flags_v1([])
+        match res:
+            case Ok(flags):
+                expect(_subcmd_name(flags.subcommand)).to_equal("none")
+                expect(_mode_name(flags.cache_mode)).to_equal("read-write")
+                expect(_engine_name(flags.requested_engine)).to_equal("auto")
+                expect(flags.no_compile_guard).to_equal(false)
+                expect(flags.strict_verify).to_equal(false)
+                expect(flags.as_json).to_equal(false)
+                expect(flags.target_path).to_equal("")
+            case Err(err):
+                expect(err).to_equal("unexpected error")
+
+    it "parses explain, warm, stats, and verify subcommands directly and with cache prefix":
+        val r_explain = cli_cache_parse_flags_v1(["explain", "./report.spl"])
+        match r_explain:
+            case Ok(flags):
+                expect(_subcmd_name(flags.subcommand)).to_equal("explain")
+                expect(flags.target_path).to_equal("./report.spl")
+            case Err(err):
+                expect(err).to_equal("unexpected error")
+
+        val r_warm = cli_cache_parse_flags_v1(["cache", "warm", "./report.spl", "--engine=jit", "--cache-no-compile-guard"])
+        match r_warm:
+            case Ok(flags):
+                expect(_subcmd_name(flags.subcommand)).to_equal("warm")
+                expect(_engine_name(flags.requested_engine)).to_equal("jit")
+                expect(flags.no_compile_guard).to_equal(true)
+                expect(flags.target_path).to_equal("./report.spl")
+            case Err(err):
+                expect(err).to_equal("unexpected error")
+
+        val r_stats = cli_cache_parse_flags_v1(["stats", "--json"])
+        match r_stats:
+            case Ok(flags):
+                expect(_subcmd_name(flags.subcommand)).to_equal("stats")
+                expect(flags.as_json).to_equal(true)
+            case Err(err):
+                expect(err).to_equal("unexpected error")
+
+        val r_verify = cli_cache_parse_flags_v1(["cache", "verify", "--strict"])
+        match r_verify:
+            case Ok(flags):
+                expect(_subcmd_name(flags.subcommand)).to_equal("verify")
+                expect(flags.strict_verify).to_equal(true)
+            case Err(err):
+                expect(err).to_equal("unexpected error")
+
+    it "parses all cache modes and engine values":
+        for pair in [["read-write", "read-write"], ["read-only", "read-only"], ["off", "off"]]:
+            val res = cli_cache_parse_flags_v1(["--cache=" + pair[0], "report.spl"])
+            match res:
+                case Ok(flags):
+                    expect(_mode_name(flags.cache_mode)).to_equal(pair[1])
+                    expect(flags.target_path).to_equal("report.spl")
+                case Err(err):
+                    expect(err).to_equal("unexpected error")
+
+        for pair in [["auto", "auto"], ["interp", "interp"], ["jit", "jit"], ["native", "native"]]:
+            val res = cli_cache_parse_flags_v1(["--engine=" + pair[0], "sub\\script.spl"])
+            match res:
+                case Ok(flags):
+                    expect(_engine_name(flags.requested_engine)).to_equal(pair[1])
+                    expect(flags.target_path).to_equal("sub\\script.spl")
+                case Err(err):
+                    expect(err).to_equal("unexpected error")
+
+    it "stops parsing flags and subcommands at --":
+        val r_after_target = cli_cache_parse_flags_v1([
+            "./report.spl", "--", "--cache=bogus", "--engine=bogus", "--json", "--strict", "purge"
+        ])
+        match r_after_target:
+            case Ok(flags):
+                expect(_subcmd_name(flags.subcommand)).to_equal("none")
+                expect(_mode_name(flags.cache_mode)).to_equal("read-write")
+                expect(_engine_name(flags.requested_engine)).to_equal("auto")
+                expect(flags.as_json).to_equal(false)
+                expect(flags.strict_verify).to_equal(false)
+                expect(flags.target_path).to_equal("./report.spl")
+            case Err(err):
+                expect(err).to_equal("unexpected error")
+
+        val r_leading = cli_cache_parse_flags_v1(["--", "explain", "--cache=invalid"])
+        match r_leading:
+            case Ok(flags):
+                expect(_subcmd_name(flags.subcommand)).to_equal("none")
+                expect(_mode_name(flags.cache_mode)).to_equal("read-write")
+                expect(flags.target_path).to_equal("")
+            case Err(err):
+                expect(err).to_equal("unexpected error")
+
+    it "fails closed on unknown cache mode, unknown engine, missing values, and unknown subcommand":
+        val bad_cache = cli_cache_parse_flags_v1(["--cache=unsafe", "./report.spl"])
+        match bad_cache:
+            case Ok(_): expect("expected error").to_equal("got ok")
+            case Err(err): expect(err).to_contain("unknown cache mode")
+
+        val empty_cache = cli_cache_parse_flags_v1(["--cache="])
+        match empty_cache:
+            case Ok(_): expect("expected error").to_equal("got ok")
+            case Err(err): expect(err).to_contain("unknown cache mode")
+
+        val missing_cache = cli_cache_parse_flags_v1(["--cache"])
+        match missing_cache:
+            case Ok(_): expect("expected error").to_equal("got ok")
+            case Err(err): expect(err).to_contain("missing value for --cache=")
+
+        val bad_engine = cli_cache_parse_flags_v1(["--engine=wasm", "./report.spl"])
+        match bad_engine:
+            case Ok(_): expect("expected error").to_equal("got ok")
+            case Err(err): expect(err).to_contain("unknown engine")
+
+        val empty_engine = cli_cache_parse_flags_v1(["--engine="])
+        match empty_engine:
+            case Ok(_): expect("expected error").to_equal("got ok")
+            case Err(err): expect(err).to_contain("unknown engine")
+
+        val missing_engine = cli_cache_parse_flags_v1(["--engine"])
+        match missing_engine:
+            case Ok(_): expect("expected error").to_equal("got ok")
+            case Err(err): expect(err).to_contain("missing value for --engine=")
+
+        val bad_sub_prefixed = cli_cache_parse_flags_v1(["cache", "purge"])
+        match bad_sub_prefixed:
+            case Ok(_): expect("expected error").to_equal("got ok")
+            case Err(err): expect(err).to_contain("unknown cache subcommand")
+
+        val bad_sub_bare = cli_cache_parse_flags_v1(["purge"])
+        match bad_sub_bare:
+            case Ok(_): expect("expected error").to_equal("got ok")
+            case Err(err): expect(err).to_contain("unknown cache subcommand")
+
+        val missing_sub = cli_cache_parse_flags_v1(["cache"])
+        match missing_sub:
+            case Ok(_): expect("expected error").to_equal("got ok")
+            case Err(err): expect(err).to_contain("missing cache subcommand")
+
+        val missing_sub_sep = cli_cache_parse_flags_v1(["cache", "--", "explain"])
+        match missing_sub_sep:
+            case Ok(_): expect("expected error").to_equal("got ok")
+            case Err(err): expect(err).to_contain("missing cache subcommand")
+
+describe "cache_cli_contract_v1 execution mode policy (T10/T15)":
+    it "forces jir_smf and blocks host native fallback for restricted web scripts":
+        val ctx = CliCacheExecutionContextV1(
+            is_standalone: false,
+            is_restricted_web: true,
+            jit_provider_available: true,
+            has_program_args: false,
+            installed_packages_enabled: true
+        )
+        val auto_flags = CliCacheFlagsV1(
+            subcommand: CliCacheSubcommandV1.None,
+            cache_mode: CliCacheModeV1.ReadWrite,
+            requested_engine: CliRequestedEngineV1.Auto,
+            no_compile_guard: false,
+            strict_verify: false,
+            as_json: false,
+            target_path: "./web.spl"
+        )
+        match cli_cache_resolve_execution_mode_v1(auto_flags, ctx):
+            case Ok(policy):
+                expect(policy.effective_engine).to_equal("interp")
+                expect(policy.artifact_format).to_equal("jir_smf")
+                expect(policy.allow_host_native_fallback).to_equal(false)
+                expect(policy.allow_scv_authority).to_equal(false)
+                expect(policy.refused_reason).to_equal("")
+            case Err(err):
+                expect(err).to_equal("unexpected error")
+
+        val jit_flags = CliCacheFlagsV1(
+            subcommand: CliCacheSubcommandV1.None,
+            cache_mode: CliCacheModeV1.ReadWrite,
+            requested_engine: CliRequestedEngineV1.Jit,
+            no_compile_guard: false,
+            strict_verify: false,
+            as_json: false,
+            target_path: "./web.spl"
+        )
+        match cli_cache_resolve_execution_mode_v1(jit_flags, ctx):
+            case Ok(_): expect("expected refusal").to_equal("got ok")
+            case Err(err): expect(err).to_contain("restricted web")
+
+        val native_flags = CliCacheFlagsV1(
+            subcommand: CliCacheSubcommandV1.None,
+            cache_mode: CliCacheModeV1.ReadWrite,
+            requested_engine: CliRequestedEngineV1.Native,
+            no_compile_guard: false,
+            strict_verify: false,
+            as_json: false,
+            target_path: "./web.spl"
+        )
+        match cli_cache_resolve_execution_mode_v1(native_flags, ctx):
+            case Ok(_): expect("expected refusal").to_equal("got ok")
+            case Err(err): expect(err).to_contain("restricted web")
+
+    it "forbids native fallback for explicit interp":
+        val flags = CliCacheFlagsV1(
+            subcommand: CliCacheSubcommandV1.None,
+            cache_mode: CliCacheModeV1.ReadWrite,
+            requested_engine: CliRequestedEngineV1.Interp,
+            no_compile_guard: false,
+            strict_verify: false,
+            as_json: false,
+            target_path: "./app.spl"
+        )
+        match cli_cache_resolve_execution_mode_v1(flags, _base_ctx()):
+            case Ok(policy):
+                expect(policy.effective_engine).to_equal("interp")
+                expect(policy.artifact_format).to_equal("interp_unit")
+                expect(policy.allow_host_native_fallback).to_equal(false)
+                expect(policy.allow_scv_authority).to_equal(true)
+            case Err(err):
+                expect(err).to_equal("unexpected error")
+
+    it "fails closed for explicit jit when provider is unavailable or program args are present":
+        val jit_flags = CliCacheFlagsV1(
+            subcommand: CliCacheSubcommandV1.None,
+            cache_mode: CliCacheModeV1.ReadWrite,
+            requested_engine: CliRequestedEngineV1.Jit,
+            no_compile_guard: true,
+            strict_verify: true,
+            as_json: false,
+            target_path: "./hot.spl"
+        )
+        val no_provider_ctx = CliCacheExecutionContextV1(
+            is_standalone: false,
+            is_restricted_web: false,
+            jit_provider_available: false,
+            has_program_args: false,
+            installed_packages_enabled: true
+        )
+        match cli_cache_resolve_execution_mode_v1(jit_flags, no_provider_ctx):
+            case Ok(_): expect("expected refusal").to_equal("got ok")
+            case Err(err): expect(err).to_contain("jit provider")
+
+        val args_ctx = CliCacheExecutionContextV1(
+            is_standalone: false,
+            is_restricted_web: false,
+            jit_provider_available: true,
+            has_program_args: true,
+            installed_packages_enabled: true
+        )
+        match cli_cache_resolve_execution_mode_v1(jit_flags, args_ctx):
+            case Ok(_): expect("expected refusal").to_equal("got ok")
+            case Err(err): expect(err).to_contain("program arguments")
+
+        match cli_cache_resolve_execution_mode_v1(jit_flags, _base_ctx()):
+            case Ok(policy):
+                expect(policy.effective_engine).to_equal("jit")
+                expect(policy.artifact_format).to_equal("relocatable_function")
+                expect(policy.allow_host_native_fallback).to_equal(false)
+                expect(policy.no_compile_guard).to_equal(true)
+                expect(policy.strict_verify).to_equal(true)
+            case Err(err):
+                expect(err).to_equal("unexpected error")
+
+    it "disables scv authority for standalone scripts":
+        val ctx = CliCacheExecutionContextV1(
+            is_standalone: true,
+            is_restricted_web: false,
+            jit_provider_available: true,
+            has_program_args: false,
+            installed_packages_enabled: true
+        )
+        val flags = CliCacheFlagsV1(
+            subcommand: CliCacheSubcommandV1.None,
+            cache_mode: CliCacheModeV1.ReadWrite,
+            requested_engine: CliRequestedEngineV1.Auto,
+            no_compile_guard: false,
+            strict_verify: false,
+            as_json: false,
+            target_path: "/tmp/loose.spl"
+        )
+        match cli_cache_resolve_execution_mode_v1(flags, ctx):
+            case Ok(policy):
+                expect(policy.effective_engine).to_equal("auto")
+                expect(policy.artifact_format).to_equal("smf")
+                expect(policy.allow_scv_authority).to_equal(false)
+                expect(policy.allow_host_native_fallback).to_equal(true)
+            case Err(err):
+                expect(err).to_equal("unexpected error")
+
+    it "keeps auto on interp without native fallback when program args are present":
+        val ctx = CliCacheExecutionContextV1(
+            is_standalone: false,
+            is_restricted_web: false,
+            jit_provider_available: true,
+            has_program_args: true,
+            installed_packages_enabled: true
+        )
+        val flags = CliCacheFlagsV1(
+            subcommand: CliCacheSubcommandV1.None,
+            cache_mode: CliCacheModeV1.ReadWrite,
+            requested_engine: CliRequestedEngineV1.Auto,
+            no_compile_guard: false,
+            strict_verify: false,
+            as_json: false,
+            target_path: "./cli.spl"
+        )
+        match cli_cache_resolve_execution_mode_v1(flags, ctx):
+            case Ok(policy):
+                expect(policy.effective_engine).to_equal("interp")
+                expect(policy.artifact_format).to_equal("interp_unit")
+                expect(policy.allow_host_native_fallback).to_equal(false)
+            case Err(err):
+                expect(err).to_equal("unexpected error")
+
+    it "handles --cache=off and --cache=read-only while preserving installed packages":
+        val off_flags = CliCacheFlagsV1(
+            subcommand: CliCacheSubcommandV1.None,
+            cache_mode: CliCacheModeV1.Off,
+            requested_engine: CliRequestedEngineV1.Auto,
+            no_compile_guard: false,
+            strict_verify: false,
+            as_json: false,
+            target_path: "./app.spl"
+        )
+        match cli_cache_resolve_execution_mode_v1(off_flags, _base_ctx()):
+            case Ok(policy):
+                expect(policy.allow_disposable_cache).to_equal(false)
+                expect(policy.allow_cache_writes).to_equal(false)
+                expect(policy.use_installed_packages).to_equal(true)
+            case Err(err):
+                expect(err).to_equal("unexpected error")
+
+        val no_pkg_ctx = CliCacheExecutionContextV1(
+            is_standalone: false,
+            is_restricted_web: false,
+            jit_provider_available: true,
+            has_program_args: false,
+            installed_packages_enabled: false
+        )
+        match cli_cache_resolve_execution_mode_v1(off_flags, no_pkg_ctx):
+            case Ok(policy):
+                expect(policy.use_installed_packages).to_equal(false)
+            case Err(err):
+                expect(err).to_equal("unexpected error")
+
+        val ro_flags = CliCacheFlagsV1(
+            subcommand: CliCacheSubcommandV1.None,
+            cache_mode: CliCacheModeV1.ReadOnly,
+            requested_engine: CliRequestedEngineV1.Auto,
+            no_compile_guard: false,
+            strict_verify: false,
+            as_json: false,
+            target_path: "./app.spl"
+        )
+        match cli_cache_resolve_execution_mode_v1(ro_flags, _base_ctx()):
+            case Ok(policy):
+                expect(policy.allow_disposable_cache).to_equal(true)
+                expect(policy.allow_cache_writes).to_equal(false)
+                expect(policy.use_installed_packages).to_equal(true)
+            case Err(err):
+                expect(err).to_equal("unexpected error")
+
+        val rw_flags = CliCacheFlagsV1(
+            subcommand: CliCacheSubcommandV1.None,
+            cache_mode: CliCacheModeV1.ReadWrite,
+            requested_engine: CliRequestedEngineV1.Auto,
+            no_compile_guard: false,
+            strict_verify: false,
+            as_json: false,
+            target_path: "./app.spl"
+        )
+        match cli_cache_resolve_execution_mode_v1(rw_flags, _base_ctx()):
+            case Ok(policy):
+                expect(policy.allow_disposable_cache).to_equal(true)
+                expect(policy.allow_cache_writes).to_equal(true)
+                expect(policy.use_installed_packages).to_equal(true)
+            case Err(err):
+                expect(err).to_equal("unexpected error")
+
+describe "cache_cli_contract_v1 report rendering":
+    it "renders SDN by default when as_json is false":
+        val out = cli_cache_render_report_v1(_sample_report(""), false)
+        expect(out.starts_with("{")).to_equal(false)
+        expect(out).to_contain("requested: \"jit\"")
+        expect(out).to_contain("actual: \"jit\"")
+        expect(out).to_contain("artifact: \"relocatable_function\"")
+        expect(out).to_contain("tier: \"user\"")
+        expect(out).to_contain("source_authority: \"pinned_scv\"")
+        expect(out).to_contain("source_bytes_hashed: 0")
+        expect(out).to_contain("parser_calls: 0")
+        expect(out).to_contain("lowering_calls: 0")
+        expect(out).to_contain("codegen_calls: 0")
+        expect(out).to_contain("entry_calls: 1")
+        expect(out).to_contain("fallback: false")
+        expect(out).to_contain("miss_reason: \"\"")
+
+    it "renders properly escaped JSON only when as_json is true":
+        val tricky = "path\\a \"quoted\"\rline\nnext\tend"
+        val out = cli_cache_render_report_v1(_sample_report(tricky), true)
+        expect(out.starts_with("{\n")).to_equal(true)
+        expect(out.trim().ends_with("}")).to_equal(true)
+        expect(out).to_contain("\"requested\": \"jit\",")
+        expect(out).to_contain("\"source_bytes_hashed\": 0,")
+        expect(out).to_contain("\"entry_calls\": 1,")
+        expect(out).to_contain("\"fallback\": false,")
+        expect(out).to_contain("\"miss_reason\": \"path\\\\a \\\"quoted\\\"\\rline\\nnext\\tend\"")
+
+    it "escapes special characters in SDN string fields too":
+        val tricky = "a\\b \"c\"\r\n\td"
+        val out = cli_cache_render_report_v1(_sample_report(tricky), false)
+        expect(out).to_contain("miss_reason: \"a\\\\b \\\"c\\\"\\r\\n\\td\"")
