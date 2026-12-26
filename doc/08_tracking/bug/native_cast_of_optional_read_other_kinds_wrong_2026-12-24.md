@@ -1,6 +1,6 @@
 # Native: a cast of `xs.last()` is still wrong for enums, texts and unit types
 
-**Status:** open
+**Status:** verification_pending (source fixed; pending rebuilt Stage 2/3/4 self-hosted compiler native replay)
 **Severity:** P1, silent wrong value
 **Found:** 2026-12-24 in review 146, native LLVM, linux aarch64; the same before and after the repair of `native_cast_of_optional_read_gives_discriminant_2026-12-24`
 
