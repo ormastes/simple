@@ -21,6 +21,8 @@ use compiler.frontend.frontend.{parse_full_frontend}
 use compiler.core.parser.{parser_has_errors, parser_get_errors}
 use compiler.hir.hir_lowering.types.{HirLowering}
 use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
 use compiler.backend.interpreter.{InterpreterBackendImpl}
 use compiler.backend.backend_types.*
 use test.helpers.native_program_run.{native_program_output}
@@ -39,6 +41,29 @@ fn go_interpret(source: text) -> text:
         case Ok(BackendResult.Value(Value.String(s))): s
         case Ok(_): "other"
         case Err(e): "err: " + e.message
+
+fn let_binding_type_tag(source: text, target_name: text) -> text:
+    val ast = parse_full_frontend(source, "tag.spl", "tag", Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var hir_lowering = HirLowering.with_filename("tag.spl")
+    val hir = hir_lowering.lower_module(ast)
+    for k, f in hir.functions:
+        if f.name == "main":
+            for st in f.body.stmts:
+                match st.kind:
+                    case HirStmtKind.Let(local, stmt_ty, _):
+                        if val sym = hir.symbols.get_symbol_raw(local.id):
+                            if sym.name == target_name:
+                                return match stmt_ty.kind:
+                                    case HirTypeKind.Optional(inner):
+                                        match inner.kind:
+                                            case HirTypeKind.Int(bits, signed): (if signed: "i" else: "u") + bits.to_text() + "?"
+                                            case _: "other?"
+                                    case HirTypeKind.Infer(_, _): "infer"
+                                    case _: "other"
+                    case _: ()
+    "missing"
 
 val REPRO_INTERP = """
 fn first<V>(o: V?) -> V?:
@@ -106,6 +131,53 @@ fn main():
     print "{((b ?? 0u8) + 1u8) as i64} {((i8v ?? 0i8) + 1i8) as i64} {((miss ?? 0i32) + 1i32) as i64} {(wide ?? 0) + 1} {((first(Some(18446744073709551615u64)) ?? 0u64) >> 60u64) as i64}"
 """
 
+val NAMED_INTERP = """
+fn pick<A, B>(a: A?, b: B?) -> A?:
+    a
+
+fn def_pick<A, B>(a: A? = None, b: B? = None) -> B?:
+    b
+
+fn main() -> text:
+    val p = pick(b: Some("ok"), a: Some(2147483647i32))
+    val d = def_pick(b: Some(2147483647i32))
+    "{((p ?? 0i32) + 1i32) as i64} {((d ?? 0i32) + 1i32) as i64}"
+"""
+
+val NAMED_NATIVE = """
+fn pick<A, B>(a: A?, b: B?) -> A?:
+    a
+
+fn def_pick<A, B>(a: A? = None, b: B? = None) -> B?:
+    b
+
+fn main():
+    val p = pick(b: Some("ok"), a: Some(2147483647i32))
+    val d = def_pick(b: Some(2147483647i32))
+    print "{((p ?? 0i32) + 1i32) as i64} {((d ?? 0i32) + 1i32) as i64}"
+"""
+
+val MISMATCH_CONSTRUCTOR_SRC = """
+fn first<V>(o: V?) -> V?:
+    o
+
+fn main():
+    val arr_i32 = first([2147483647i32])
+    val arr_u64 = first([18446744073709551615u64])
+"""
+
+val NAMED_SWAP_SRC = """
+fn pick<A, B>(a: A?, b: B?) -> A?:
+    a
+
+fn same<V>(a: V?, b: V?) -> V?:
+    a
+
+fn main():
+    val swapped = pick(b: Some(2147483647i32), a: Some("ok"))
+    val conflict = same(Some(2147483647i32), Some(1u64))
+"""
+
 describe "generic optional preserves integer width and sign":
     it "wraps i32 and shifts u64 unsigned on the HIR interpreter":
         step("Run the generic_optional_narrow reproducer through HIR lowering and the HIR interpreter")
@@ -114,6 +186,18 @@ describe "generic optional preserves integer width and sign":
     it "preserves u8, i8, None fallback, inline coalesce, and wide i64 on the HIR interpreter":
         step("Run additional generic optional width cases on the HIR interpreter")
         expect(go_interpret(EXTRA_INTERP)).to_equal("0 -128 1 2147483648 15")
+
+    it "does not cross-match Optional against Array type constructors":
+        step("Verify first([i32]) and first([u64]) stay uninferred instead of binding V=i32 or V=u64")
+        expect(let_binding_type_tag(MISMATCH_CONSTRUCTOR_SRC, "arr_i32")).to_equal("infer")
+        expect(let_binding_type_tag(MISMATCH_CONSTRUCTOR_SRC, "arr_u64")).to_equal("infer")
+
+    it "maps named arguments to declared slots and rejects conflicting bindings":
+        step("Verify swapped named args and conflicting type-param bindings do not mis-infer i32?")
+        expect(let_binding_type_tag(NAMED_SWAP_SRC, "swapped")).to_equal("infer")
+        expect(let_binding_type_tag(NAMED_SWAP_SRC, "conflict")).to_equal("infer")
+        step("Verify named and defaulted generic calls wrap i32 on the HIR interpreter")
+        expect(go_interpret(NAMED_INTERP)).to_equal("-2147483648 -2147483648")
 
     if host_os() != "linux":
         skip("wraps i32 and shifts u64 unsigned on LLVM native", "the link line uses Linux linker flags")
@@ -125,3 +209,7 @@ describe "generic optional preserves integer width and sign":
         it "preserves u8, i8, None fallback, inline coalesce, and wide i64 on LLVM native":
             step("Compile and run additional generic optional width cases via LLVM native")
             expect(native_program_output(EXTRA_NATIVE, "generic_optional_int_width_extra")).to_equal("0 -128 1 2147483648 15\n")
+
+        it "wraps named and defaulted generic calls on LLVM native":
+            step("Compile and run named and defaulted generic optional calls via LLVM native")
+            expect(native_program_output(NAMED_NATIVE, "generic_optional_int_width_named")).to_equal("-2147483648 -2147483648\n")
