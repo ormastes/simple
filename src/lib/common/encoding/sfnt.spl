@@ -670,21 +670,32 @@ fn _sfnt_face_spec_hash(spec: text) -> i64:
         at = at - 1
     -1
 
-# A bundled variable font at a weight is `<path>@wght=<1..1000>`. The suffix is
-# part of the face's name everywhere (candidate list, identity, caches), so two
-# weights of one file can never share metrics or glyphs. Position of the `@`,
-# or -1 when `spec` carries no weight.
+# A face spec is `<path>`, `<path>#<index>` for a face of a collection,
+# `<path>@wght=<1..1000>` for a weight of a variable font, or
+# `<path>#<index>@wght=<weight>` for both. The suffixes are part of the face's
+# name everywhere (candidate list, identity, caches), so two faces or weights of
+# one file never share metrics or glyphs.
+# Position of the `@`, or -1 when `spec` carries no weight. Counts bytes from
+# the end, like `_sfnt_face_spec_hash`.
 fn _sfnt_face_spec_weight_at(spec: text) -> i64:
-    val at = spec.index_of("@wght=")
-    if at <= 0: return -1
-    val digits = spec.byte_len() - at - 6
-    if digits < 1 or digits > 4: return -1
-    var pos = at + 6
-    while pos < spec.byte_len():
+    var pos: i64 = spec.byte_len() - 1
+    var digits: i64 = 0
+    while pos >= 0 and digits < 5:
         val ch = spec.byte_at(pos)
-        if ch < 48 or ch > 57: return -1
-        pos = pos + 1
+        if ch < 48 or ch > 57: break
+        digits = digits + 1
+        pos = pos - 1
+    if digits < 1 or digits > 4 or pos < 6: return -1
+    val at = pos - 5
+    # "@wght=" byte by byte: a slice could cut a character that is not ASCII.
+    if spec.byte_at(at) != 64 or spec.byte_at(at + 1) != 119 or spec.byte_at(at + 2) != 103: return -1
+    if spec.byte_at(at + 3) != 104 or spec.byte_at(at + 4) != 116 or spec.byte_at(at + 5) != 61: return -1
     at
+
+# `spec` without its weight: the path, with the index if it has one.
+fn _sfnt_face_spec_without_weight(spec: text) -> text:
+    val at = _sfnt_face_spec_weight_at(spec)
+    if at < 0: spec else: spec.slice(0, at)
 
 # The weight a face spec asks for, 0 when it names the file's default face.
 # reason: a face spec is text and a CSS weight a plain number.
@@ -699,29 +710,30 @@ pub fn font_face_spec_weight(spec: text) -> i64:
         pos = pos + 1
     if value > 1000: 0 else: value
 
+# `spec` at another weight; an index stays.
 # reason: a face spec is text and a CSS weight a plain number.
 @allow(primitive_api)
-pub fn font_face_spec_with_weight(path: text, weight: i64) -> text:
-    font_face_spec_path(path) + "@wght=" + weight.to_text()
+pub fn font_face_spec_with_weight(spec: text, weight: i64) -> text:
+    _sfnt_face_spec_without_weight(spec) + "@wght=" + weight.to_text()
 
-# reason: parses the "<path>#<index>" face spec shared with the engine2d font cache
+# reason: parses the face spec shared with the engine2d font cache
 @allow(primitive_api)
 pub fn font_face_spec_path(spec: text) -> text:
-    val weight_at = _sfnt_face_spec_weight_at(spec)
-    if weight_at > 0: return spec.slice(0, weight_at)
-    val hash = _sfnt_face_spec_hash(spec)
-    if hash < 0: return spec
-    spec.slice(0, hash)
+    val face = _sfnt_face_spec_without_weight(spec)
+    val hash = _sfnt_face_spec_hash(face)
+    if hash < 0: return face
+    face.slice(0, hash)
 
-# reason: parses the "<path>#<index>" face spec shared with the engine2d font cache
+# reason: parses the face spec shared with the engine2d font cache
 @allow(primitive_api)
 pub fn font_face_spec_index(spec: text) -> i64:
-    val hash = _sfnt_face_spec_hash(spec)
+    val face = _sfnt_face_spec_without_weight(spec)
+    val hash = _sfnt_face_spec_hash(face)
     if hash < 0: return 0
     var value: i64 = 0
     var at = hash + 1
-    while at < spec.byte_len():
-        value = value * 10 + (spec.byte_at(at) - 48)
+    while at < face.byte_len():
+        value = value * 10 + (face.byte_at(at) - 48)
         if value > 4096: return -1
         at = at + 1
     value
