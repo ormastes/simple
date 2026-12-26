@@ -10,16 +10,16 @@
 # - Resilient: Work with partial/broken code
 # - Thread-safe: Multiple queries can run concurrently
 
-import compiler.common.dependency.symbol.{DepSymbolTable}
-import compiler.frontend.treesitter_types.{ParseError}
+use compiler.common.dependency.symbol.{DepSymbolTable}
+use compiler.frontend.treesitter_types.{ParseError}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read}
 # Local LSP edit type (no lib.common.report.emitter.lsp module exists)
 struct LspTextEdit:
     range: Range
     new_text: text
-import app.io  # For file I/O functions
 
-use query_types.*
-use query_helpers.*
+use compiler.tools.query_types.*
+use compiler.tools.query_helpers.*
 
 
 # --- Compiler Query Context ---
@@ -68,6 +68,7 @@ class CompilerQueryContext:
         self.cached_types.remove(file_path)
         self.cached_diagnostics.remove(file_path)
         self.file_mtimes.remove(file_path)
+        invalidate_extracted_symbols(file_path)
 
     # Check if cache is valid for a file
     fn is_cache_valid(file_path: text) -> bool:
@@ -89,7 +90,7 @@ class CompilerQueryContext:
 
         # Parse file
         val source = file_read(file_path)
-        val result = parse_source(source, file_path)
+        val result = query_parse_source(source, file_path)
 
         # Update cache
         match result:
@@ -103,12 +104,12 @@ class CompilerQueryContext:
 
     # Parse source text (not from file)
     fn parse_source_text(source: text, file_path: text) -> Result<AST, ParseError>:
-        parse_source(source, file_path)
+        query_parse_source(source, file_path)
 
     # --- QuerySymbol Resolution ---
 
     # Get symbol table for a file
-    me get_symbol_table(file_path: text) -> Result<DepSymbolTable, Error>:
+    me get_symbol_table(file_path: text) -> Result<DepSymbolTable, text>:
         # Check cache
         if self.is_cache_valid(file_path) and self.cached_symbols.contains(file_path):
             return Ok(self.cached_symbols[file_path])
@@ -116,16 +117,16 @@ class CompilerQueryContext:
         # Parse first
         val ast_result = self.parse_file(file_path)
         if not ast_result.is_ok():
-            return Err(Error("Failed to parse file"))
+            return Err("Failed to parse file")
 
         val ast = match ast_result:
             Ok(value):
                 value
             Err(_):
-                return Err(Error("Failed to parse file"))
+                return Err("Failed to parse file")
 
         # Build symbol table
-        val symbol_table = build_symbol_table(ast)
+        val symbol_table = query_build_symbol_table(ast)
 
         # Cache result
         self.cached_symbols[file_path] = symbol_table
@@ -304,7 +305,7 @@ class CompilerQueryContext:
         # 3. Imported modules
         # 4. Struct/enum members (if in member access context)
 
-        val completions = []
+        var completions: [Completion] = []
 
         # Add visible symbols
         for sym in scope_v2.visible_symbols:
@@ -386,7 +387,7 @@ class CompilerQueryContext:
     # --- Document Symbols ---
 
     # Get all symbols in a document (for outline view)
-    fn document_symbols(file_path: text) -> [QuerySymbol]:
+    me document_symbols(file_path: text) -> [QuerySymbol]:
         val symbol_table_result = self.get_symbol_table(file_path)
         if not symbol_table_result.is_ok():
             return []
@@ -399,7 +400,7 @@ class CompilerQueryContext:
         extract_all_symbols(symbol_table)
 
     # Get all symbols in a document with scoped visibility metadata
-    fn document_symbols_v2(file_path: text) -> [QuerySymbolV2]:
+    me document_symbols_v2(file_path: text) -> [QuerySymbolV2]:
         val symbol_table_result = self.get_symbol_table(file_path)
         if not symbol_table_result.is_ok():
             return []
@@ -414,12 +415,12 @@ class CompilerQueryContext:
     # --- Workspace Symbols ---
 
     # Search for symbols across the workspace
-    fn workspace_symbols(query: text) -> [QuerySymbol]:
+    me workspace_symbols(query: text) -> [QuerySymbol]:
         # Get all source files in project
         val files = find_source_files(self.project_root)
 
         # Search each file for matching symbols
-        var matches = []
+        var matches: [QuerySymbol] = []
         for file in files:
             val symbols = self.document_symbols(file)
             for symbol in symbols:
@@ -427,7 +428,7 @@ class CompilerQueryContext:
                     matches.push(symbol)
 
         # Rank results by match quality
-        matches.sort_by(\a, b: rank_symbol_match(a, query) - rank_symbol_match(b, query))
+        matches = matches.sort_by(\a, b: rank_symbol_match(a, query) - rank_symbol_match(b, query))
 
         # Limit to top 100 results
         if matches.len() > 100:
@@ -436,7 +437,7 @@ class CompilerQueryContext:
             matches
 
     # Search for symbols across the workspace with scoped visibility metadata
-    fn workspace_symbols_v2(query: text) -> [QuerySymbolV2]:
+    me workspace_symbols_v2(query: text) -> [QuerySymbolV2]:
         val files = find_source_files(self.project_root)
 
         var matches: [QuerySymbolV2] = []
@@ -446,7 +447,7 @@ class CompilerQueryContext:
                 if symbol_matches_query(symbol.name, query):
                     matches.push(symbol)
 
-        matches.sort_by(\a, b: rank_symbol_match_v2(a, query) - rank_symbol_match_v2(b, query))
+        matches = matches.sort_by(\a, b: rank_symbol_match_v2(a, query) - rank_symbol_match_v2(b, query))
 
         if matches.len() > 100:
             matches[0:100]
@@ -597,7 +598,7 @@ class CompilerQueryContext:
         # Find functions called within this function's body
         val file_path = item.location.file
         val symbol_table_result = self.get_symbol_table(file_path)
-        if not symbol_table_result.ok.?:
+        if not symbol_table_result.is_ok():
             return []
 
         val table = match symbol_table_result:
@@ -654,8 +655,8 @@ class CompilerQueryContext:
         var supertypes: [TypeHierarchyItem] = []
 
         for file in all_files:
-            if io.file_exists(file):
-                val content = io.file_read(file)
+            if file_exists(file):
+                val content = file_read(file)
                 # Look for "impl TraitName for item.name" patterns
                 if content.contains("impl ") and content.contains(item.name):
                     val symbol_table_result = self.get_symbol_table(file)
@@ -681,8 +682,8 @@ class CompilerQueryContext:
         var subtypes: [TypeHierarchyItem] = []
 
         for file in all_files:
-            if io.file_exists(file):
-                val content = io.file_read(file)
+            if file_exists(file):
+                val content = file_read(file)
                 # Look for "impl item.name for TypeName" patterns
                 if content.contains("impl {item.name}"):
                     val symbol_table_result = self.get_symbol_table(file)
@@ -708,7 +709,7 @@ class CompilerQueryContext:
 
     fn semantic_tokens_full(file_path: text) -> [SemanticToken]:
         val symbol_table_result = self.get_symbol_table(file_path)
-        if not symbol_table_result.ok.?:
+        if not symbol_table_result.is_ok():
             return []
 
         val table = match symbol_table_result:
@@ -773,7 +774,7 @@ class CompilerQueryContext:
 
     fn inlay_hints(file_path: text, range_val: Range) -> [InlayHint]:
         val symbol_table_result = self.get_symbol_table(file_path)
-        if not symbol_table_result.ok.?:
+        if not symbol_table_result.is_ok():
             return []
 
         val table = match symbol_table_result:
@@ -840,10 +841,10 @@ class CompilerQueryContext:
 
     fn format_document(file_path: text) -> [LspTextEdit]:
         # Read file and apply basic formatting: normalize indentation and trailing whitespace
-        if not io.file_exists(file_path):
+        if not file_exists(file_path):
             return []
 
-        val content = io.file_read(file_path)
+        val content = file_read(file_path)
         val lines = content.split("\n")
         var edits: [LspTextEdit] = []
 
@@ -862,3 +863,5 @@ class CompilerQueryContext:
             line_num = line_num + 1
 
         edits
+
+export CompilerQueryContext, LspTextEdit

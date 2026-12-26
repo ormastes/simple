@@ -247,6 +247,62 @@ pub fn mime_charset_text(data: [u8], charset: text) -> text:
 pub fn mime_qp_decode(data: text) -> text:
     base_encoding_bytes_to_text(mime_qp_decode_bytes(data, false))
 
+# True when `src` carries any non-whitespace byte after its first '=' padding
+# run (concatenated padded base64 pieces such as "QQ==QQ==" or "QQ==\r\nQQ==").
+fn _mime_has_after_padding(src: [u8]) -> bool:
+    val n = src.len()
+    var i = 0
+    while i < n:
+        if (src[i] as i64) == 61:
+            i = i + 1
+            while i < n:
+                val c = src[i] as i64
+                if c == 61 or c == 32 or c == 9 or c == 10 or c == 13:
+                    i = i + 1
+                else:
+                    return true
+            return false
+        i = i + 1
+    false
+
+# Decodes a MIME base64 body or RFC 2047 B-word piece by piece. Some mailers
+# pad each line or segment with '=' before concatenating ("QQ==QQ==" or
+# "QQ==\r\nQQ=="), whereas RFC 4648 base64_decode_bytes stops at the first '='.
+# Each piece ends after its '=' padding run (ignoring whitespace inside the
+# padding run), and decoded raw bytes are joined before charset decoding so
+# multi-byte characters split across pieces remain intact.
+fn _mime_base64_decode_bytes(data: text) -> [u8]:
+    val src = base_encoding_text_to_bytes(data)
+    if not _mime_has_after_padding(src):
+        return base64_decode_bytes(data)
+    val n = src.len()
+    var out: [u8] = []
+    var piece: [u8] = []
+    var i = 0
+    while i < n:
+        val b = src[i] as i64
+        if b == 61:
+            piece.push(61u8)
+            i = i + 1
+            while i < n:
+                val c = src[i] as i64
+                if c == 61 or c == 32 or c == 9 or c == 10 or c == 13:
+                    i = i + 1
+                else:
+                    break
+            for byte in base64_decode_bytes(base_encoding_bytes_to_text(piece)):
+                out.push(byte)
+            piece = []
+        elif b < 128:
+            piece.push(src[i])
+            i = i + 1
+        else:
+            i = i + 1
+    if piece.len() > 0:
+        for byte in base64_decode_bytes(base_encoding_bytes_to_text(piece)):
+            out.push(byte)
+    out
+
 # Decodes every RFC 2047 encoded-word ("=?charset?B|Q?payload?=") in a header
 # value. Whitespace between two adjacent encoded-words is dropped (§6.2); text
 # that only looks like an encoded-word is kept verbatim.
@@ -280,7 +336,7 @@ pub fn mime_decode_header(value: text) -> text:
         val payload = value.substring(q1 + 3, q1 + 3 + end_rel)
         pos = q1 + 3 + end_rel + 2
         if kind == "B":
-            out = out + mime_charset_text(base64_decode_bytes(payload), charset)
+            out = out + mime_charset_text(_mime_base64_decode_bytes(payload), charset)
             prev_encoded = true
         elif kind == "Q":
             out = out + mime_charset_text(mime_qp_decode_bytes(payload, true), charset)
@@ -506,7 +562,7 @@ fn _mime_leaves(entity: text, depth: i64) -> [MimePart]:
         filename = mime_header_param(ctype, "name")
     var decoded = body
     if encoding == "base64":
-        decoded = mime_charset_text(base64_decode_bytes(body), charset)
+        decoded = mime_charset_text(_mime_base64_decode_bytes(body), charset)
     elif encoding == "quoted-printable":
         decoded = mime_charset_text(mime_qp_decode_bytes(body, false), charset)
     elif charset == "iso-8859-1" or charset == "latin1":

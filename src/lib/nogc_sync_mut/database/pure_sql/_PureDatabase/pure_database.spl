@@ -7,7 +7,7 @@
 use std.io_runtime.{file_delete, file_append_text, file_read_bytes_at, file_rename, file_size_signed, file_read_text_at_nullable}
 use std.nogc_sync_mut.sosix.fs_v1.{file_sync, dir_sync}
 use std.nogc_sync_mut.io.file_ops.{
-    file_exists, file_read, file_read_bytes, file_atomic_write, file_lock, file_unlock
+    file_exists, file_read, file_read_bytes, file_atomic_write_text_durable, file_lock, file_unlock
 }
 use std.database.sql.types.{DbValue, DbRow, DbError}
 use std.common.crypto.sha256.{sha256_text}
@@ -336,7 +336,7 @@ fn _wal_append(path: text, image_sha: text, bytes: i64, in_use: bool, frame: tex
             file_sync(wal_path) and dir_sync(_parent_dir(wal_path))
     else:
         # A log left over from before the current image.
-        written = _wal_put_aside(path, image_sha) and file_atomic_write(wal_path, _wal_header(image_sha) + frame) and dir_sync(_parent_dir(wal_path))
+        written = _wal_put_aside(path, image_sha) and file_atomic_write_text_durable(wal_path, _wal_header(image_sha) + frame).is_ok() and dir_sync(_parent_dir(wal_path))
     if written:
         return _PureLogAppend(written: true, bytes: _file_bytes(wal_path))
     # Take a refused transaction back that reopening would find. One cut
@@ -370,7 +370,7 @@ class _PureImagePut:
 # lock held; `in_use` as for _wal_append.
 fn _image_put(path: text, image: text, before: text, in_use: bool) -> _PureImagePut:
     val wal_path = path + ".wal"
-    val renamed = file_atomic_write(path, image)
+    val renamed = file_atomic_write_text_durable(path, image).is_ok()
     val durable = renamed and dir_sync(_parent_dir(path))
     if durable and file_exists(wal_path) and (in_use or _wal_put_aside(path, before)):
         file_delete(wal_path)
@@ -576,7 +576,7 @@ class PureDatabase:
         if lines.len() < 2:
             return
         lines[0] = _wal_header(self._image_sha256).trim()
-        if file_atomic_write(wal_path, lines.join("\n")):
+        if file_atomic_write_text_durable(wal_path, lines.join("\n")).is_ok():
             dir_sync(_parent_dir(wal_path))
             self._wal_old_header = false
             self._wal_bytes = _file_bytes(wal_path)
