@@ -1357,8 +1357,9 @@ fn real_main() {
     let sandbox_start = std::time::Instant::now();
     if let Some(sandbox_config) = parse_sandbox_config(&args) {
         if let Err(e) = apply_sandbox(&sandbox_config) {
-            eprintln!("warning: {}", e);
-            eprintln!("Continuing without full sandboxing...");
+            eprintln!("error: {}", e);
+            eprintln!("Refusing to run without requested sandboxing.");
+            std::process::exit(1);
         }
         metrics.record(simple_driver::StartupPhase::SandboxSetup, sandbox_start.elapsed());
     }
