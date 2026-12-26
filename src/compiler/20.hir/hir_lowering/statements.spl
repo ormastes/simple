@@ -2512,12 +2512,29 @@ impl HirLowering:
             return known
         match hir_binding_transparent_kind(source.kind):
             case HirExprKind.IntLit(_, _): return HirType(kind: HirTypeKind.Int(64, true), span: source.span)
-            case HirExprKind.FloatLit(_, _) | HirExprKind.FloatLexeme(_, _): return HirType(kind: HirTypeKind.Float(64), span: source.span)
+            case HirExprKind.FloatLit(_, suffix) | HirExprKind.FloatLexeme(_, suffix):
+                val f_bits = if suffix == Some("f32"): 32 else: 64
+                return HirType(kind: HirTypeKind.Float(f_bits), span: source.span)
             case HirExprKind.StringLit(_, _): return HirType(kind: HirTypeKind.Str, span: source.span)
             case HirExprKind.BoolLit(_): return HirType(kind: HirTypeKind.Bool, span: source.span)
             case HirExprKind.CharLit(_): return HirType(kind: HirTypeKind.Char, span: source.span)
             case HirExprKind.ArrayLit(elements, _):
-                val element: HirType = if elements.len() > 0: self.written_value_type(elements[0]) else: unknown
+                var element: HirType = if elements.len() > 0: self.written_value_type(elements[0]) else: unknown
+                match element.kind:
+                    case HirTypeKind.Float(first_bits):
+                        var ei = 1
+                        while ei < elements.len():
+                            val el_expr: HirExpr = elements[ei]
+                            if el_expr.kind != HirExprKind.NilLit:
+                                val el_ty = self.written_value_type(el_expr)
+                                val el_ok = match el_ty.kind:
+                                    case HirTypeKind.Float(eb): eb == first_bits
+                                    case _: false
+                                if not el_ok:
+                                    element = unknown
+                                    break
+                            ei = ei + 1
+                    case _: ()
                 return HirType(kind: HirTypeKind.Array(element, None), span: source.span)
             case HirExprKind.ArrayRepeat(element, _, _):
                 return HirType(kind: HirTypeKind.Array(self.written_value_type(element), None), span: source.span)
@@ -2533,6 +2550,21 @@ impl HirLowering:
                     val (first_key, first_value) = entries[0]
                     held_key = self.written_value_type(first_key)
                     held = self.written_value_type(first_value)
+                    match held.kind:
+                        case HirTypeKind.Float(first_dbits):
+                            var di = 1
+                            while di < entries.len():
+                                val dv_expr: HirExpr = entries[di].1
+                                if dv_expr.kind != HirExprKind.NilLit:
+                                    val dv_ty = self.written_value_type(dv_expr)
+                                    val dv_ok = match dv_ty.kind:
+                                        case HirTypeKind.Float(db): db == first_dbits
+                                        case _: false
+                                    if not dv_ok:
+                                        held = unknown
+                                        break
+                                di = di + 1
+                        case _: ()
                 return HirType(kind: HirTypeKind.Dict(held_key, held), span: source.span)
             case HirExprKind.StructLit(literal_type, _): return literal_type
             case HirExprKind.Call(callee, _, _):
@@ -2727,7 +2759,7 @@ impl HirLowering:
 
     # `a = [3, 4]` for a variable or field declared as an array of floats, and
     # `x = 4` / `x += 1` for one declared f32 / f64.
-    fn float_slot_assigned_v1(target: HirExpr, op: HirAssignOp?, value: HirExpr) -> HirExpr:
+    me float_slot_assigned_v1(target: HirExpr, op: HirAssignOp?, value: HirExpr) -> HirExpr:
         match target.kind:
             case HirExprKind.Field(base, name, _):
                 val field_ty = self.binding_field_type(base.kind, name, target.span)
@@ -2752,6 +2784,10 @@ impl HirLowering:
                         if self.local_annotation_provenance.contains_key(indexed_sym.id) and self.local_annotation_provenance[indexed_sym.id]:
                             indexed_type = self.symbols.get_symbol_type_raw(indexed_sym.id)
                     case _: ()
+                if indexed_type.is_none():
+                    val written_indexed = self.written_value_type(indexed)
+                    if not binding_type_is_unknown(written_indexed):
+                        indexed_type = Some(written_indexed)
                 if val container = indexed_type:
                     match container.kind:
                         case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):

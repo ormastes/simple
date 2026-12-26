@@ -29,6 +29,7 @@ use compiler.mir._MirLowering.global_initializer_guard.*
 use compiler.mir._MirLowering.script_main_v1.*
 use compiler.mir._MirLowering.provider_metadata.{mir_provider_callable_identity}
 use compiler.hir.hir_types.*
+use compiler.hir.hir_operators.{hir_i64_to_f32_exact_f64_v1}
 use compiler.hir.hir_kind_carrier.{hir_type_kind_discriminant}
 use compiler.hir.hir_definitions.*
 use compiler.hir.ownership_types.{hir_type_requires_move, hir_type_is_short_candidate, hir_type_ownership_is_known}
@@ -864,9 +865,10 @@ pub fn hir_float_collection_literal(value: HirExpr, declared: HirType) -> HirExp
     boxed as tagged ints and read back as floats. Recurses through nested
     literals; every other expression is returned unchanged."""
     match declared.kind:
-        case HirTypeKind.Float(_):
+        case HirTypeKind.Float(bits):
             if val int_value = hir_unsuffixed_int_literal_value(value):
-                return HirExpr(kind: HirExprKind.FloatLit(int_value.to_f64(), None), has_type_: true, type_: declared, span: value.span)
+                val float_val = if bits == 32: hir_i64_to_f32_exact_f64_v1(int_value) else: int_value.to_f64()
+                return HirExpr(kind: HirExprKind.FloatLit(float_val, None), has_type_: true, type_: declared, span: value.span)
         case HirTypeKind.Array(element, _):
             match value.kind:
                 case HirExprKind.ArrayLit(elements, literal_type):
@@ -4355,7 +4357,8 @@ impl MirLowering:
         the Float form: a float-typed MirConstValue.Int is a bit pattern (the
         backends iconst+bitcast it, see cl_scalar_const_plan), never 1.0."""
         match ty.kind:
-            case MirTypeKind.F32 | MirTypeKind.F64: MirConstValue.Float(value.to_f64())
+            case MirTypeKind.F32: MirConstValue.Float(hir_i64_to_f32_exact_f64_v1(value))
+            case MirTypeKind.F64: MirConstValue.Float(value.to_f64())
             case _: MirConstValue.Int(value)
 
     fn is_scalar_optional_type(declared: HirType) -> bool:
@@ -4768,7 +4771,8 @@ impl MirLowering:
         if val coerced_int_value = hir_unsuffixed_int_literal_value(value):
             var b = self.builder
             val result = b.new_temp(float_type)
-            b.emit_const(result, MirConstValue.Float(coerced_int_value.to_f64()), float_type)
+            val float_val = if float_type.kind == MirTypeKind.F32: hir_i64_to_f32_exact_f64_v1(coerced_int_value) else: coerced_int_value.to_f64()
+            b.emit_const(result, MirConstValue.Float(float_val), float_type)
             self.builder = b
             Some(result)
         else:

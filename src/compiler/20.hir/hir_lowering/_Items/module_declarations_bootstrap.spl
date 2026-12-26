@@ -600,6 +600,34 @@ impl HirLowering:
                     method_type = self.declared_callable_type(method, owner_context)
                 val declared_method = self.symbols.define(symbol_name, symbol_kind, method_type, method.span, decl_visibility, false, mod_name)
                 self.record_call_arity_row(declared_method.id, method, not method.is_static)
+                if impl_.type_params.len() > 0 and method.type_params.len() == 0 and not self.registering_import_symbols:
+                    val saved_impl_tp = self.prescan_type_parameters
+                    self.prescan_type_parameters = {}
+                    self.symbols.push_scope(ScopeKind.Impl)
+                    for impl_tp in impl_.type_params:
+                        val lowered_tp = self.lower_type_param(impl_tp)
+                        self.prescan_type_parameters[lowered_tp.symbol.id] = HirType(
+                            kind: HirTypeKind.TypeParam(lowered_tp.name, lowered_tp.bounds),
+                            span: lowered_tp.span)
+                    var generic_params: [HirType] = []
+                    val saved_any_depth = self.written_any_unsafe_depth
+                    self.written_any_unsafe_depth = saved_any_depth + 1
+                    var gpi = 0
+                    if not method.is_static and method.params.len() > 0:
+                        val first_gp: Param = method.params[0]
+                        if first_gp.name == "self" or first_gp.name == "me":
+                            gpi = 1
+                    while gpi < method.params.len():
+                        val gp: Param = method.params[gpi]
+                        if gp.has_type_:
+                            generic_params.push(self.lower_type(gp.type_))
+                        else:
+                            generic_params.push(HirType(kind: HirTypeKind.Error, span: gp.span))
+                        gpi = gpi + 1
+                    self.written_any_unsafe_depth = saved_any_depth
+                    self.symbols.pop_scope()
+                    self.prescan_type_parameters = saved_impl_tp
+                    self.generic_impl_method_params_v1[declared_method.id] = generic_params
                 if method.is_mutable and not method.is_static:
                     self.mutable_method_symbols[declared_method.id] = true
                     if owner_name != "":
