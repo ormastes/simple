@@ -21,10 +21,15 @@ use app.ui.web.web_access.{ui_web_bound_origins, ui_web_origin_refusal, ui_web_n
 use app.ui.test_api.handler.{handle_test_request}
 use app.ui.test_api.mount.{test_api_matches, test_api_open_refusal, test_api_refused_response, dispatch_and_format}
 use std.io_runtime.{file_exists, read_file}
+use std.nogc_sync_mut.io.file_ops.{file_modified_time}
+use std.nogc_sync_mut.io_runtime.{file_size}
 use std.common.net.http_core.{MAX_BODY_SIZE, body_decision}
 
 val TUI_WEB_MAX_HEADERS: i64 = 128
 val TUI_WEB_MAX_HEADER_BYTES: i64 = 65536
+
+fn tui_web_file_stat_changed(prev_mtime: i64, prev_size: i64, cur_mtime: i64, cur_size: i64) -> bool:
+    cur_mtime <= 0 or cur_mtime != prev_mtime or cur_size != prev_size
 
 fn escape_json_string(value: text) -> text:
     var out = ""
@@ -56,6 +61,8 @@ class TuiWebServer:
     backend: TuiWebBackend
     file_path: text
     last_file_content: text
+    last_file_mtime: i64
+    last_file_size: i64
 
     static fn new(file_path: text, port: i32) -> Result<TuiWebServer, text>:
         return TuiWebServer.new_with_access_store_path(file_path, port, "")
@@ -88,16 +95,21 @@ class TuiWebServer:
                     Ok(_):
                         pass_dn
 
-                val content = if file_exists(file_path):
+                val exists = file_exists(file_path)
+                val content = if exists:
                     read_file(file_path)
                 else:
                     ""
+                val init_mtime = if exists: file_modified_time(file_path) else: 0
+                val init_size = if exists: file_size(file_path) else: 0
                 return Ok(TuiWebServer(
                     port: port,
                     session: session,
                     backend: backend,
                     file_path: file_path,
-                    last_file_content: content
+                    last_file_content: content,
+                    last_file_mtime: init_mtime,
+                    last_file_size: init_size
                 ))
 
     fn start():
@@ -228,6 +240,13 @@ class TuiWebServer:
         """Check if the .ui.sdn file has changed and reload if so."""
         if not file_exists(self.file_path):
             return
+
+        val cur_mtime = file_modified_time(self.file_path)
+        val cur_size = file_size(self.file_path)
+        if not tui_web_file_stat_changed(self.last_file_mtime, self.last_file_size, cur_mtime, cur_size):
+            return
+        self.last_file_mtime = cur_mtime
+        self.last_file_size = cur_size
 
         val current_content = read_file(self.file_path)
         if current_content != self.last_file_content:

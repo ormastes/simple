@@ -19,8 +19,10 @@
 #   exit_code=-1
 #   start_time=1234567890
 
+use std.common.base_encoding.utilities.{validated_utf8_bytes_to_text_linear}
 use std.common.text_advanced.{escape_json}
 use std.fs.{file_read_text, file_write_text, file_exists, mkdir_p, list_dir}
+use std.nogc_sync_mut.io_runtime.{file_read_bytes_at, file_size}
 use std.cli.log_modes.{parse_log_options, log_options_help, render_progress}
 use std.log.{error}
 use app.io.mod.{process_spawn_async, process_is_running, process_wait, process_kill}
@@ -31,6 +33,33 @@ use std.io_runtime.{get_args}
 val TASK_DIR = ".build/task_daemon/tasks"
 val OUTPUT_DIR = ".build/task_daemon/outputs"
 val COUNTER_FILE = ".build/task_daemon/next_id"
+val TASK_OUTPUT_TAIL_BYTES: i64 = 2000
+
+fn task_read_output_tail(path: text, max_bytes: i64) -> text:
+    """Read at most the last `max_bytes` bytes of `path`, skipping a split leading UTF-8 sequence."""
+    if max_bytes <= 0 or not file_exists(path):
+        return ""
+    val size = file_size(path)
+    if size <= 0:
+        return ""
+    val offset = if size > max_bytes: size - max_bytes else: 0
+    val want = if size > max_bytes: max_bytes else: size
+    val raw = file_read_bytes_at(path, offset, want)
+    if raw.is_none():
+        return ""
+    val bytes = raw.unwrap()
+    var start = 0
+    if offset > 0:
+        while start < bytes.len() and start < 3:
+            val b = bytes[start].to_i64()
+            if b >= 128 and b <= 191:
+                start = start + 1
+            else:
+                break
+    val tail = if start > 0: bytes[start:] else: bytes
+    match validated_utf8_bytes_to_text_linear(tail):
+        Ok(decoded): decoded
+        Err(_): ""
 
 fn ensure_dirs():
     mkdir_p(TASK_DIR)
@@ -169,13 +198,8 @@ fn cmd_status(args: [text]):
     val exit_code = read_task_field(tid, "exit_code")
     val command = read_task_field(tid, "command")
 
-    var output = ""
     val out_file = OUTPUT_DIR + "/" + tid + ".out"
-    if file_exists(out_file):
-        output = file_read_text(out_file) ?? ""
-        # Limit output to last 2000 chars
-        if output.len() > 2000:
-            output = output.substring(output.byte_len() - 2000)
+    val output = task_read_output_tail(out_file, TASK_OUTPUT_TAIL_BYTES)
 
     if status == "completed" or status == "failed":
         print "-- " + command + " (exit: " + exit_code + ") --"
