@@ -9,6 +9,7 @@
 # and bytes in place; a channel is kept by the session of its slot.
 
 use std.common.account.{AccountStore, account_find, account_verify_password}
+use std.common.crypto.secure_memory.{secure_zero_u8_slots}
 use std.common.net.peer_address.{peer_limit_key}
 use std.nogc_async_mut.ftp.data_channel.{FtpChannel, fifo_text}
 use std.nogc_async_mut.ftp.server_files.{FtpFiles, ftp_host_files, ftp_make_peer_left}
@@ -44,6 +45,7 @@ pub val FTP_ROLE: text = "ftp"
 # Unavailable the check was never started: the attempt goes back to the throttle.
 # NoResult was started, but nobody knows the answer: it does not count.
 # WorkerEnded was started and its worker died or timed out: counts against the address only.
+# Damaged means the stored verifier could not be parsed: audit for operators, reply like NoMatch.
 pub enum FtpVerdict:
     Match
     NoMatch
@@ -51,13 +53,13 @@ pub enum FtpVerdict:
     Unavailable
     NoResult
     WorkerEnded
+    Damaged
 
 pub fn ftp_verdict_of_password(answer: PasswordAnswer) -> FtpVerdict:
     match answer:
         case PasswordAnswer.Match: FtpVerdict.Match
         case PasswordAnswer.NoMatch: FtpVerdict.NoMatch
-        # Never expose damaged verifier status to the client.
-        case PasswordAnswer.Damaged: FtpVerdict.NoMatch
+        case PasswordAnswer.Damaged: FtpVerdict.Damaged
         case PasswordAnswer.Busy: FtpVerdict.Busy
         case PasswordAnswer.Unavailable: FtpVerdict.Unavailable
         case PasswordAnswer.WorkerEnded: FtpVerdict.WorkerEnded
@@ -168,6 +170,9 @@ pub class FtpServerShared:
         match check(self.jobs, name, password):
             case FtpCheck.Queued: return FtpLogin.Checking
             case FtpCheck.Done(verdict):
+                var pw_copy = password
+                if pw_copy.len() > 0:
+                    val _wiped = secure_zero_u8_slots(pw_copy)
                 val result = self.answered(self.jobs, verdict, now_ms + (time_now_nanos() - start) / 1000000)
                 self.verify_free_ms = now_ms + 2 * ((time_now_nanos() - start) / 1000000)
                 return result
@@ -223,6 +228,7 @@ pub class FtpServerShared:
         val row = self._row_of(job)
         if row < 0:
             return FtpLogin.Unchecked
+        val peer_addr = fifo_text(self.pending[row].peer)
         val client = fifo_text(self.pending[row].client)
         val name = fifo_text(self.pending[row].name)
         self._end_check(row)
@@ -240,6 +246,13 @@ pub class FtpServerShared:
                 self.throttle.record_cancelled(client, now_ms)
                 val save = self.save_throttle
                 return if save(self.throttle, now_ms): FtpLogin.Unchecked else: FtpLogin.Broken
+            case FtpVerdict.Damaged:
+                # Alert operators in the audit log without exposing verifier
+                # content or status to the client; count and reply like NoMatch.
+                val store = self.audit
+                store(SvcAuditEvent(service: "ftpd", peer_addr: peer_addr, principal: name, action: "auth", target: "",
+                    outcome: "error", reason: "damaged password verifier"))
+                return if self._count(client, name, false, now_ms): FtpLogin.Refused else: FtpLogin.Broken
             case FtpVerdict.NoMatch: return if self._count(client, name, false, now_ms): FtpLogin.Refused else: FtpLogin.Broken
             case FtpVerdict.Match:
                 if not self._count(client, name, true, now_ms):
