@@ -87,6 +87,62 @@ pub fn native_build_parse_sharding_debug_admitted_v1(args: [text], allow_phased_
     """
     native_build_parse_sharding_arg_v1(args) == "1" and allow_phased_debug_env == "1"
 
+# reason: CLI flag + environment predicate enforcing file -> obj default and fail-closed phased debug gate
+@allow(primitive_api)
+pub fn native_build_phased_route_debug_gate_v1(
+    args: [text],
+    file_workers_env: text,
+    hir_sharding_env: text,
+    mir_sharding_env: text,
+    allow_phased_debug_env: text
+) -> text:
+    """Return "" when the requested build route is admitted, or a diagnostic when blocked.
+
+    Default file -> obj / bin / smf routes (including --emit-smf) and direct
+    single-unit SIMPLE_FILE_WORKERS=0 builds with HIR/MIR sharding disabled are
+    admitted. Phased/sharded debug routes (--build-mode=phased,
+    --compile-mode=shard, --parse-sharding, or SIMPLE_FILE_WORKERS=0 with
+    SIMPLE_HIR_SHARDING=1 / SIMPLE_MIR_SHARDING=1) fail closed unless
+    SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1.
+    """
+    if allow_phased_debug_env == "1":
+        return ""
+    var index = 0
+    while index < args.len():
+        val arg = args[index]
+        if arg == "--build-mode":
+            if index + 1 < args.len() and args[index + 1] == "phased":
+                return "refused: --build-mode=phased is debug-only and requires SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 (default build is file -> obj)"
+            index = index + 2
+            continue
+        if arg == "--compile-mode":
+            if index + 1 < args.len() and args[index + 1] == "shard":
+                return "refused: --compile-mode=shard is debug-only and requires SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 (default build is file -> obj)"
+            index = index + 2
+            continue
+        if native_build_is_value_consuming_flag(arg):
+            index = index + 2
+            continue
+        if arg == "--build-mode=phased":
+            return "refused: --build-mode=phased is debug-only and requires SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 (default build is file -> obj)"
+        if arg == "--compile-mode=shard":
+            return "refused: --compile-mode=shard is debug-only and requires SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 (default build is file -> obj)"
+        index = index + 1
+    if native_build_parse_sharding_arg_v1(args) == "1":
+        return "refused: --parse-sharding is debug-only and requires SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 (default build is file -> obj)"
+    val fw = if file_workers_env == "": "1" else: file_workers_env
+    val hir_enabled = hir_sharding_env == "1"
+    val mir_enabled = mir_sharding_env == "1"
+    if fw == "0" and (hir_enabled or mir_enabled):
+        val which = if hir_enabled and mir_enabled:
+            "SIMPLE_HIR_SHARDING=1 and SIMPLE_MIR_SHARDING=1"
+        elif hir_enabled:
+            "SIMPLE_HIR_SHARDING=1"
+        else:
+            "SIMPLE_MIR_SHARDING=1"
+        return "refused: SIMPLE_FILE_WORKERS=0 with {which} selects the phased HIR/MIR route, which is debug-only and requires SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 (default build is file -> obj)"
+    ""
+
 # reason: CLI flag + environment predicate shared by shard/file-worker scheduling and specs
 @allow(primitive_api)
 pub fn native_build_emit_entry_object_requested_v1(args: [text], emit_object_env: text) -> bool:

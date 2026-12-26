@@ -1,0 +1,89 @@
+"""
+# Native-Build File-to-Obj Default & Fail-Closed Phased Debug Gate Specification
+
+Verifies:
+1. Default `file -> obj` / `bin` / `smf` routes (including `--emit-smf`) are admitted.
+2. Direct single-unit `SIMPLE_FILE_WORKERS=0` builds with HIR/MIR sharding disabled are admitted.
+3. `--build-mode=phased`, `--compile-mode=shard`, `--parse-sharding`, and
+   `SIMPLE_FILE_WORKERS=0` with `SIMPLE_HIR_SHARDING=1` / `SIMPLE_MIR_SHARDING=1`
+   fail closed unless `SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1`.
+4. `native_build_parse_closure_file_workers_default_v1` defaults unset/empty
+   `SIMPLE_FILE_WORKERS` to `"1"` while preserving explicit values.
+"""
+
+use std.spec.{describe, it, expect}
+use app.cli.native_build_output_plan.{native_build_phased_route_debug_gate_v1}
+use app.cli.native_build_parse_closure_owner.{native_build_parse_closure_file_workers_default_v1}
+
+describe "native-build file -> obj default policy":
+    it "admits default file -> obj, bin, and smf routes including --emit-smf":
+        expect(native_build_phased_route_debug_gate_v1(
+            ["--entry", "src/app/cli/main.spl", "-o", "build/app"], "", "", "", "")).to_equal("")
+        expect(native_build_phased_route_debug_gate_v1(
+            ["--entry", "src/app/cli/main.spl", "--emit-object", "-o", "build/app.o"], "1", "0", "0", "")).to_equal("")
+        expect(native_build_phased_route_debug_gate_v1(
+            ["--entry", "src/app/cli/main.spl", "--emit-smf", "-o", "build/app"], "", "0", "0", "0")).to_equal("")
+        expect(native_build_phased_route_debug_gate_v1(
+            ["--entry", "src/app/cli/main.spl", "--mode", "dynload", "--emit-smf"], "1", "", "", "")).to_equal("")
+        expect(native_build_phased_route_debug_gate_v1(
+            ["--entry", "src/app/cli/main.spl", "--output", "--build-mode=phased"], "", "", "", "")).to_equal("")
+        expect(native_build_phased_route_debug_gate_v1(
+            ["--entry", "src/app/cli/main.spl", "--output", "--compile-mode=shard"], "", "", "", "")).to_equal("")
+        expect(native_build_phased_route_debug_gate_v1(
+            ["--entry", "src/app/cli/main.spl", "--build-mode", "--compile-mode=shard"], "", "", "", "")).to_equal("")
+        expect(native_build_phased_route_debug_gate_v1(
+            ["--entry", "src/app/cli/main.spl", "--compile-mode", "--build-mode=phased"], "", "", "", "")).to_equal("")
+        expect(native_build_phased_route_debug_gate_v1(
+            ["--entry", "src/app/cli/main.spl", "--output", "--parse-sharding"], "", "", "", "")).to_equal("")
+
+    it "admits direct single-unit SIMPLE_FILE_WORKERS=0 when HIR and MIR sharding are disabled":
+        expect(native_build_phased_route_debug_gate_v1(
+            ["--entry", "src/app/cli/main.spl", "-o", "build/unit.a"], "0", "0", "0", "")).to_equal("")
+        expect(native_build_phased_route_debug_gate_v1(
+            ["--entry", "src/app/cli/main.spl", "-o", "build/unit.a"], "0", "", "", "")).to_equal("")
+        expect(native_build_phased_route_debug_gate_v1(
+            ["--entry", "src/app/cli/main.spl", "--emit-smf"], "0", "0", "0", "0")).to_equal("")
+
+    it "refuses phased and sharded debug routes when SIMPLE_ALLOW_PHASED_DEBUG_BUILD is unset or 0":
+        expect(native_build_phased_route_debug_gate_v1(
+            ["--build-mode=phased", "--entry", "main.spl"], "", "", "", "")).to_contain("--build-mode=phased")
+        expect(native_build_phased_route_debug_gate_v1(
+            ["--build-mode", "phased", "--entry", "main.spl"], "1", "0", "0", "0")).to_contain("SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1")
+        expect(native_build_phased_route_debug_gate_v1(
+            ["--compile-mode=shard", "--entry", "main.spl"], "", "", "", "")).to_contain("--compile-mode=shard")
+        expect(native_build_phased_route_debug_gate_v1(
+            ["--compile-mode", "shard", "--entry", "main.spl"], "1", "0", "0", "0")).to_contain("SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1")
+        expect(native_build_phased_route_debug_gate_v1(
+            ["--parse-sharding", "--entry", "main.spl"], "", "", "", "")).to_contain("--parse-sharding")
+        expect(native_build_phased_route_debug_gate_v1(
+            ["--parse-sharding=1", "--entry", "main.spl"], "1", "0", "0", "0")).to_contain("SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1")
+        expect(native_build_phased_route_debug_gate_v1(
+            ["--entry", "main.spl"], "0", "1", "0", "")).to_contain("SIMPLE_HIR_SHARDING=1")
+        expect(native_build_phased_route_debug_gate_v1(
+            ["--entry", "main.spl"], "0", "0", "1", "0")).to_contain("SIMPLE_MIR_SHARDING=1")
+        expect(native_build_phased_route_debug_gate_v1(
+            ["--entry", "main.spl"], "0", "1", "1", "")).to_contain("SIMPLE_HIR_SHARDING=1 and SIMPLE_MIR_SHARDING=1")
+
+    it "allows phased and sharded debug routes when SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1":
+        expect(native_build_phased_route_debug_gate_v1(
+            ["--build-mode=phased", "--entry", "main.spl"], "", "", "", "1")).to_equal("")
+        expect(native_build_phased_route_debug_gate_v1(
+            ["--build-mode", "phased", "--entry", "main.spl"], "0", "1", "1", "1")).to_equal("")
+        expect(native_build_phased_route_debug_gate_v1(
+            ["--compile-mode=shard", "--entry", "main.spl"], "", "", "", "1")).to_equal("")
+        expect(native_build_phased_route_debug_gate_v1(
+            ["--compile-mode", "shard", "--entry", "main.spl"], "0", "0", "1", "1")).to_equal("")
+        expect(native_build_phased_route_debug_gate_v1(
+            ["--parse-sharding", "--entry", "main.spl"], "", "", "", "1")).to_equal("")
+        expect(native_build_phased_route_debug_gate_v1(
+            ["--entry", "main.spl"], "0", "1", "0", "1")).to_equal("")
+        expect(native_build_phased_route_debug_gate_v1(
+            ["--entry", "main.spl"], "0", "0", "1", "1")).to_equal("")
+        expect(native_build_phased_route_debug_gate_v1(
+            ["--entry", "main.spl"], "0", "1", "1", "1")).to_equal("")
+
+    it "defaults unset or empty SIMPLE_FILE_WORKERS to 1 in parse closure owner":
+        expect(native_build_parse_closure_file_workers_default_v1("")).to_equal("1")
+        expect(native_build_parse_closure_file_workers_default_v1("1")).to_equal("1")
+        expect(native_build_parse_closure_file_workers_default_v1("0")).to_equal("0")
+        expect(native_build_parse_closure_file_workers_default_v1("2")).to_equal("2")
