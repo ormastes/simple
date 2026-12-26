@@ -4,7 +4,7 @@ use compiler.driver.unit_identity.{UnitIdentity, unit_identity_encode}
 use compiler.driver.cache.action_key.{interface_digest_of_source}
 use compiler.driver.cache.compile_options_hash.{compile_options_hash_to_bytes, smf_compile_options_identity_hash_v1}
 use compiler.driver.watcher.smf_manifest.{smf_manifest_host_abi_digest, smf_effective_target_triple_v1, update_smf_manifest_entry}
-use std.io_runtime.{is_file}
+use std.io_runtime.{is_file, env_get_opt, env_set, env_remove_process}
 use std.nogc_sync_mut.io.process_ops.{eprint}
 # Driver AOT SMF and self-contained outputs.
 
@@ -70,6 +70,18 @@ fn smf_log_trace(log: Logger, message: text):
 fn smf_log_info(log: Logger, message: text):
     if log.level >= 4:
         print "[INFO] {message}"
+
+fn _smf_restore_native_target_env(prev_target: text?):
+    if val saved = prev_target:
+        val _ = env_set("SIMPLE_NATIVE_BUILD_TARGET", saved)
+    else:
+        val _ = env_remove_process("SIMPLE_NATIVE_BUILD_TARGET")
+
+fn _smf_resolve_build_target_v1(option_target: text) -> text:
+    val trimmed = option_target.trim()
+    if trimmed != "":
+        return trimmed
+    (env_get_opt("SIMPLE_NATIVE_BUILD_TARGET") ?? "").trim()
 
 fn smf_render_launch_metadata(target: Target) -> text:
     "simple_launch_metadata:\n" +
@@ -199,6 +211,17 @@ impl CompilerDriver:
         (smf_staged_parts_v1.spl). Staged batches and MIR shards call it before
         releasing their MIR; collect_smf_bytes records whatever is still held.
         Returns "" or the first module's compile error."""
+        val requested_target = self.ctx.options.native_target.trim()
+        if requested_target == "":
+            return self._smf_record_module_parts_inner_v1(names)
+        val prev_target = env_get_opt("SIMPLE_NATIVE_BUILD_TARGET")
+        if not env_set("SIMPLE_NATIVE_BUILD_TARGET", requested_target):
+            return "AOT compile error: could not export SIMPLE_NATIVE_BUILD_TARGET={requested_target}"
+        val err = self._smf_record_module_parts_inner_v1(names)
+        _smf_restore_native_target_env(prev_target)
+        err
+
+    me _smf_record_module_parts_inner_v1(names: [text]) -> text:
         val ctx: CompileContext = self.ctx
         val backend_name = ctx.options.backend
         val opt_level = compileoptions_effective_mir_opt_level(ctx.options)
@@ -265,7 +288,8 @@ impl CompilerDriver:
         if module_count == 0:
             return Err(CompileResult.CodegenError(
                 "SMF compile produced no MIR modules; nothing to package"))
-        val target = Target.of_build(ctx.options.native_target)
+        val effective_native_target = _smf_resolve_build_target_v1(ctx.options.native_target)
+        val target = Target.of_build(effective_native_target)
         val mode = smf_effective_output_mode_v1(ctx.options.smf_output_mode, target)
         if mode != ctx.options.smf_output_mode:
             eprint("warning: this SMF holds code only and cannot be run: Mach-O objects are not converted to a loadable image yet")
@@ -309,7 +333,7 @@ impl CompilerDriver:
         if ctx.options.input_files.len() > 0:
             identity_source = file_read_text(smf_entry_source_input_v1(ctx.options.input_files))
         val identity_bytes = smf_unit_identity_bytes_v1(
-            identity_source, ctx.options.native_target, ctx.options.profile, ctx.options.allowed_families)
+            identity_source, effective_native_target, ctx.options.profile, ctx.options.allowed_families)
         # .simple_meta kind 2: the compile-options identity every SMF cache
         # validator (validate_smf, smf_cache, object_provider) checks; absent,
         # each of them refuses the artifact.

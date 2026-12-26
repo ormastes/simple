@@ -1,0 +1,140 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/80.driver/driver_aot_smf_output.spl
+# @cover src/compiler/80.driver/driver_api_compile_single.spl
+# @cover src/compiler/80.driver/smf_writer.spl
+"""
+# Reproducer: SMF image emission uses requested --target arch/OS instead of host
+
+Reproducer for smf_image_uses_host_not_build_target_2026-12-25:
+Compiling a module to SMF with an explicit non-host target must compile the
+object for that target and stamp the SMF header, launch metadata, and unit
+identity with the requested target arch and OS rather than the host platform.
+"""
+use std.spec.{describe, it, expect, after_each}
+use std.spec.step
+use std.io_runtime.{dir_create_all, dir_remove_all, file_read_bytes_result, env_get_opt, host_arch}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+use compiler.driver.driver.{compiler_driver_create, compiler_driver_run_compile}
+use compiler.driver.driver_api_compile_single.{compile_to_smf_with_options}
+use compiler.backend.linker.smf_enums.{Platform, Arch}
+use compiler.backend.linker.smf_header.{smf_header_from_bytes}
+use compiler.backend.linker.smf_meta.{smf_meta_unit_identity_text}
+
+val REPRO_SRC: text = "fn main() -> i64:\n    0\n"
+
+var repro_dirs: [text] = []
+
+fn _repro_dir(tag: text) -> text:
+    val dir = "build/test/smf_target_repro_{getpid()}_{tag}"
+    dir_create_all(dir)
+    repro_dirs.push(dir)
+    dir
+
+fn _cross_arch_name() -> text:
+    val h = host_arch()
+    if h == "aarch64" or h == "arm64":
+        "x86_64"
+    else:
+        "aarch64"
+
+fn _cross_arch_enum() -> Arch:
+    if _cross_arch_name() == "x86_64":
+        Arch.X86_64
+    else:
+        Arch.Aarch64
+
+fn _bytes_contain_ascii(haystack: [u8], needle: text) -> bool:
+    val pat = needle.bytes()
+    if pat.len() == 0:
+        return true
+    if haystack.len() < pat.len():
+        return false
+    var i: i64 = 0
+    val limit = haystack.len() - pat.len()
+    while i <= limit:
+        var matched = true
+        var j: i64 = 0
+        while j < pat.len():
+            if haystack[i + j] != pat[j]:
+                matched = false
+                break
+            j = j + 1
+        if matched:
+            return true
+        i = i + 1
+    false
+
+describe "smf_image_uses_host_not_build_target_2026-12-25 reproducer":
+    after_each:
+        for dir in repro_dirs:
+            val _ = dir_remove_all(dir)
+        repro_dirs = []
+
+    it "compiles a cross-arch Linux SMF image stamped with the requested target arch":
+        step("compile minimal program via compile_to_smf_with_options targeting non-host arch")
+        val target_arch = _cross_arch_name()
+        val triple = "{target_arch}-unknown-linux-gnu"
+        val dir = _repro_dir("cross_linux")
+        val src_path = "{dir}/hello.spl"
+        val smf_path = "{dir}/hello.smf"
+        expect(file_atomic_write(src_path, REPRO_SRC)).to_equal(true)
+        val env_before = env_get_opt("SIMPLE_NATIVE_BUILD_TARGET")
+
+        val compiled = compile_to_smf_with_options(
+            src_path, smf_path, "llvm", 0, false, false, false, "dev", [], triple)
+        expect(compiled).to_equal(Ok(smf_path))
+        expect(env_get_opt("SIMPLE_NATIVE_BUILD_TARGET")).to_equal(env_before)
+
+        if compiled.is_ok():
+            val bytes = file_read_bytes_result(smf_path).unwrap()
+            val header = smf_header_from_bytes(bytes).unwrap()
+            expect(header.platform).to_equal(Platform.Linux.to_u8())
+            expect(header.arch).to_equal(_cross_arch_enum().to_u8())
+            expect(header.is_executable()).to_equal(true)
+            expect(_bytes_contain_ascii(bytes, "target_os: \"linux\"")).to_equal(true)
+            expect(_bytes_contain_ascii(bytes, "target_arch: \"{target_arch}\"")).to_equal(true)
+
+            val identity = smf_meta_unit_identity_text(bytes).unwrap()
+            expect(identity).to_contain(triple)
+
+    it "compiles a cross-OS and cross-arch FreeBSD SMF image with target platform and arch":
+        step("compile minimal program via compile_to_smf_with_options targeting non-host FreeBSD triple")
+        val target_arch = _cross_arch_name()
+        val triple = "{target_arch}-unknown-freebsd"
+        val dir = _repro_dir("cross_freebsd")
+        val src_path = "{dir}/hello_bsd.spl"
+        val smf_path = "{dir}/hello_bsd.smf"
+        expect(file_atomic_write(src_path, REPRO_SRC)).to_equal(true)
+
+        val compiled = compile_to_smf_with_options(
+            src_path, smf_path, "llvm", 0, false, false, false, "dev", [], triple)
+        expect(compiled).to_equal(Ok(smf_path))
+
+        if compiled.is_ok():
+            val bytes = file_read_bytes_result(smf_path).unwrap()
+            val header = smf_header_from_bytes(bytes).unwrap()
+            expect(header.platform).to_equal(Platform.FreeBSD.to_u8())
+            expect(header.arch).to_equal(_cross_arch_enum().to_u8())
+            expect(header.is_executable()).to_equal(true)
+            expect(_bytes_contain_ascii(bytes, "target_os: \"freebsd\"")).to_equal(true)
+            expect(_bytes_contain_ascii(bytes, "target_arch: \"{target_arch}\"")).to_equal(true)
+
+    it "compiles a cross-arch SMF image from an arch-only target shorthand":
+        step("compile minimal program via compile_to_smf_with_options targeting non-host arch shorthand")
+        val target_arch = _cross_arch_name()
+        val dir = _repro_dir("cross_short")
+        val src_path = "{dir}/hello_short.spl"
+        val smf_path = "{dir}/hello_short.smf"
+        expect(file_atomic_write(src_path, REPRO_SRC)).to_equal(true)
+
+        val compiled = compile_to_smf_with_options(
+            src_path, smf_path, "llvm", 0, false, false, false, "dev", [], target_arch)
+        expect(compiled).to_equal(Ok(smf_path))
+
+        if compiled.is_ok():
+            val bytes = file_read_bytes_result(smf_path).unwrap()
+            val header = smf_header_from_bytes(bytes).unwrap()
+            expect(header.arch).to_equal(_cross_arch_enum().to_u8())
+            expect(header.is_executable()).to_equal(true)
+            expect(_bytes_contain_ascii(bytes, "target_arch: \"{target_arch}\"")).to_equal(true)
