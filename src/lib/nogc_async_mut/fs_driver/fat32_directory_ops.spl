@@ -14,6 +14,16 @@ fn _fat32_dir_entry(record: Fat32DirRecord) -> DirEntry:
         is_dir: (record.attr & FAT32_ATTR_DIRECTORY) != 0u8,
         size: record.size.to_i64())
 
+fn _fat32_chain_eq(a: [u32], b: [u32]) -> bool:
+    if a.len() != b.len():
+        return false
+    var i = 0
+    while i < a.len():
+        if a[i] != b[i]:
+            return false
+        i = i + 1
+    true
+
 impl Fat32Core:
     # --- Directory entry scanning ---
 
@@ -90,57 +100,125 @@ impl Fat32Core:
 
     # --- Directory images ---
 
+    me fn _follow_dir_chain(dir_cluster: u32) -> Result<[u32], text>:
+        if self._dir_img_valid and self._dir_img_cluster == dir_cluster:
+            return Ok(self._dir_img_chain)
+        self.follow_chain(dir_cluster)
+
     me fn _read_dir_image(chain: [u32]) -> Result<[u8], text>:
-        """A copy of all bytes of a directory: later writes do not change it, and
-        a change of it does not reach the cluster cache. FAT32 limits a directory
-        to 65536 entries."""
+        """Cached bytes of the active directory, updated in place by
+        `_write_dir_range` and `_grow_dir_image`. Callers treat the returned
+        buffer as read-only and copy any slice they need across a write. FAT32
+        limits a directory to 65536 entries."""
         val cluster_bytes = (self.bytes_per_sector * self.sectors_per_cluster).to_i64()
         if chain.len() == 0:
             return Err("FAT32 directory has no clusters")
         if chain.len() * cluster_bytes > FAT32_MAX_DIRECTORY_BYTES and chain.len() > 1:
             return Err("FAT32 directory is larger than the format allows")
-        if chain.len() == 1:
-            val only = self.read_cluster(chain[0])?
-            return Ok(only.slice(0, only.len()))
+        if self._dir_img_valid and self._dir_img_cluster == chain[0] and _fat32_chain_eq(self._dir_img_chain, chain):
+            return Ok(self._dir_img_bytes)
         var image: [u8] = _fat32_packed_buffer(chain.len() * cluster_bytes)
         for cluster in chain:
             val data = self.read_cluster(cluster)?
             for byte in data:
                 image.push(byte)
-        Ok(image)
+        self._dir_img_cluster = chain[0]
+        self._dir_img_chain = chain.slice(0, chain.len())
+        self._dir_img_bytes = image
+        self._dir_img_valid = true
+        Ok(self._dir_img_bytes)
+
+    me fn _grow_dir_image(chain: [u32], added: u32, empty: [u8]) -> Result<[u32], text>:
+        """Link `added` (zeroed with `empty`) to the end of directory `chain`
+        and extend the active directory image cache in memory without re-reading
+        earlier clusters."""
+        val had_cache = self._dir_img_valid and self._dir_img_cluster == chain[0] and _fat32_chain_eq(self._dir_img_chain, chain)
+        var cached_bytes: [u8] = if had_cache: self._dir_img_bytes else: []
+        self.write_cluster(added, empty)?
+        self._order_writes()?
+        self.write_fat_entry(chain[chain.len() - 1], added)?
+        self._save_free_count()
+        self.invalidate_dentry_cache()
+        var next_chain = chain.slice(0, chain.len())
+        next_chain.push(added)
+        if had_cache:
+            for byte in empty:
+                cached_bytes.push(byte)
+            self._dir_img_cluster = next_chain[0]
+            self._dir_img_chain = next_chain.slice(0, next_chain.len())
+            self._dir_img_bytes = cached_bytes
+            self._dir_img_valid = true
+        Ok(next_chain)
 
     me fn _write_dir_range(chain: [u32], offset: i64, bytes: [u8]) -> Result<(), text>:
         """Write `bytes` at `offset` of a directory, one sector at a time in
-        rising order. Only the sectors that change are written."""
+        rising order. Only the sectors that change are written. Uses and
+        updates the active directory image cache in place when it matches."""
         val sector_bytes = self.bytes_per_sector.to_i64()
         val cluster_bytes = sector_bytes * self.sectors_per_cluster.to_i64()
         if offset < 0 or bytes.len() > chain.len() * cluster_bytes - offset:
             return Err("FAT32 directory write outside the directory")
+        val has_dir_cache = self._dir_img_valid and self._dir_img_cluster == chain[0] and _fat32_chain_eq(self._dir_img_chain, chain)
         var done: i64 = 0
         while done < bytes.len():
             val at = offset + done
-            val cluster = chain[(at / cluster_bytes).to_i32()]
+            val cluster_idx = at / cluster_bytes
+            val cluster = chain[cluster_idx.to_i32()]
             val in_cluster = at % cluster_bytes
             val first = in_cluster - in_cluster % sector_bytes
-            var data = self.read_cluster(cluster)?
-            var next = in_cluster
-            while done < bytes.len() and next < first + sector_bytes:
-                data[next] = bytes[done]
-                next = next + 1
-                done = done + 1
+            val base_in_img = cluster_idx * cluster_bytes
             var sector: [u8] = _fat32_packed_buffer(sector_bytes)
-            var i = first
-            while i < first + sector_bytes:
-                sector.push(data[i])
-                i = i + 1
+            var fallback_cluster: [u8] = []
+            val start_done = done
+            if has_dir_cache:
+                var i = first
+                while i < first + sector_bytes:
+                    if i >= in_cluster and done < bytes.len():
+                        sector.push(bytes[done])
+                        done = done + 1
+                    else:
+                        sector.push(self._dir_img_bytes[base_in_img + i])
+                    i = i + 1
+            else:
+                var data = self.read_cluster(cluster)?
+                var next = in_cluster
+                while done < bytes.len() and next < first + sector_bytes:
+                    data[next] = bytes[done]
+                    next = next + 1
+                    done = done + 1
+                var i = first
+                while i < first + sector_bytes:
+                    sector.push(data[i])
+                    i = i + 1
+                fallback_cluster = data
             val lba = self.cluster_to_sector(cluster) + (first / sector_bytes).to_u64()
             val written = self._device_write_sector(lba, sector)
             if written.is_err() or not written.unwrap():
                 # It can be written after all, so an old copy must not answer.
                 self._drop_cluster_cache()
                 return Err("failed to write directory sector")
-            if self._cluster_cache_lookup(cluster).len() > 0:
-                self._cluster_cache_put(cluster, data)
+            if has_dir_cache:
+                var img = self._dir_img_bytes
+                var wi = start_done
+                var pos = at
+                while wi < done:
+                    img[pos] = bytes[wi]
+                    wi = wi + 1
+                    pos = pos + 1
+                self._dir_img_bytes = img
+                val cached_c = self._cluster_cache_lookup(cluster)
+                if cached_c.len() > 0:
+                    var updated_c = cached_c
+                    var ci = first
+                    while ci < first + sector_bytes:
+                        updated_c[ci] = sector[ci - first]
+                        ci = ci + 1
+                    self._cluster_cache_put(cluster, updated_c)
+            else:
+                if self._dir_img_valid and self._dir_img_chain.contains(cluster):
+                    self._drop_dir_image_cache()
+                if self._cluster_cache_lookup(cluster).len() > 0:
+                    self._cluster_cache_put(cluster, fallback_cluster)
         Ok(())
 
     me fn _order_writes() -> Result<(), text>:
@@ -157,7 +235,7 @@ impl Fat32Core:
 
     me fn _find_record(dir_cluster: u32, name: text) -> Result<Fat32DirRecord, text>:
         """The entry with this long or short name. `at_end` means there is none."""
-        val chain = self.follow_chain(dir_cluster)?
+        val chain = self._follow_dir_chain(dir_cluster)?
         val image = self._read_dir_image(chain)?
         var record = fat32_next_record(image, 0)
         while not record.at_end:
@@ -171,7 +249,7 @@ impl Fat32Core:
             return Err("filesystem not mounted")
         if self._dcache_valid and self._dcache_cluster == dir_cluster:
             return Ok(self._dcache_entries)
-        val chain = self.follow_chain(dir_cluster)?
+        val chain = self._follow_dir_chain(dir_cluster)?
         val image = self._read_dir_image(chain)?
         var entries: [DirEntry] = []
         var record = fat32_next_record(image, 0)

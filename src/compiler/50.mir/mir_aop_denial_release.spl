@@ -1,0 +1,1341 @@
+# MIR AOP Denial Release — Live Owned Value Cleanup on Denying Advice Exits
+#
+# Plans and emits cleanup on `aop_denied_*` exit paths so a function left early
+# by a denying advice (at entry, before a call instruction, or at a field
+# access) releases every owned value provably live and unescaped at that site,
+# without freeing the returned Err value, anything read by pending `defer`
+# cleanup, anything already released, or anything that already escaped.
+
+use compiler.mir.mir_instructions.*
+use compiler.mir.mir_instruction_support.{MirCallOrigin}
+use compiler.mir.mir_types.{MirConstValue, MirType, MirTypeKind, MirSignature, MirLocal, LocalKind}
+
+# ============================================================================
+# Fresh-Struct Callee Summary (Module / Program Scope)
+# ============================================================================
+
+pub struct AopFreshCalleesV1:
+    names: Dict<text, bool>
+
+pub fn aop_fresh_callees_empty_v1() -> AopFreshCalleesV1:
+    AopFreshCalleesV1(names: {})
+
+fn _dr_norm_callee(name: text) -> text:
+    name.replace("::", ".")
+
+fn _dr_has_fresh_callee(fresh: Dict<text, bool>, name: text) -> bool:
+    if name == "":
+        return false
+    fresh.contains_key(name) or fresh.contains_key(_dr_norm_callee(name))
+
+fn _dr_is_aop_block(blk: MirBlock) -> bool:
+    val lbl = blk.label ?? ""
+    lbl.starts_with("aop_denied_") or lbl.starts_with("aop_deny_rel_")
+
+fn _dr_block_successors(term: MirTerminator) -> [i64]:
+    match term:
+        case MirTerminator.Goto(target): [target.id]
+        case MirTerminator.If(_, then_, else_): [then_.id, else_.id]
+        case MirTerminator.Switch(_, targets, default):
+            var out: [i64] = []
+            for sc in targets: out.push(sc.target.id)
+            out.push(default.id)
+            out
+        case MirTerminator.CallTerminator(_, _, _, normal, unwind, _, _):
+            if val u = unwind: [normal.id, u.id] else: [normal.id]
+        case _: []
+
+fn _dr_operand_local(op: MirOperand) -> i64:
+    match op.kind:
+        case MirOperandKind.Copy(loc): loc.id
+        case MirOperandKind.Move(loc): loc.id
+        case _: -1
+
+fn _dr_call_callee_name(kind: MirInstKind) -> text:
+    match kind:
+        case MirInstKind.Call(_, callee, _):
+            match callee.kind:
+                case MirOperandKind.Const(MirConstValue.Str(name), _): name
+                case _: ""
+        case _: ""
+
+fn _dr_inst_def_local(kind: MirInstKind) -> i64:
+    match kind:
+        case MirInstKind.Const(d, _, _): d.id
+        case MirInstKind.Copy(d, _): d.id
+        case MirInstKind.Move(d, _): d.id
+        case MirInstKind.TransferOut(d, _, _, _, _, _): d.id
+        case MirInstKind.TransferIn(d, _, _, _): d.id
+        case MirInstKind.AcquireSnapshot(d, _): d.id
+        case MirInstKind.CommitUpdates(dest, _, _):
+            if val d = dest: d.id else: -1
+        case MirInstKind.BinOp(d, _, _, _): d.id
+        case MirInstKind.UnaryOp(d, _, _): d.id
+        case MirInstKind.CheckedBinOp(d, _, _, _): d.id
+        case MirInstKind.Alloc(d, _): d.id
+        case MirInstKind.Load(d, _): d.id
+        case MirInstKind.GetElementPtr(d, _, _): d.id
+        case MirInstKind.LoadGlobal(d, _): d.id
+        case MirInstKind.Aggregate(d, _, _): d.id
+        case MirInstKind.GetField(d, _, _): d.id
+        case MirInstKind.Cast(d, _, _): d.id
+        case MirInstKind.Bitcast(d, _, _): d.id
+        case MirInstKind.Call(dest, _, _):
+            if val d = dest: d.id else: -1
+        case MirInstKind.CallIndirect(dest, _, _, _):
+            if val d = dest: d.id else: -1
+        case MirInstKind.Intrinsic(dest, _, _):
+            if val d = dest: d.id else: -1
+        case _: -1
+
+fn _dr_inst_clonable(kind: MirInstKind) -> bool:
+    match kind:
+        case MirInstKind.Const(_, _, _): true
+        case MirInstKind.Copy(_, _): true
+        case MirInstKind.Move(_, _): true
+        case MirInstKind.BinOp(_, _, _, _): true
+        case MirInstKind.UnaryOp(_, _, _): true
+        case MirInstKind.Cast(_, _, _): true
+        case MirInstKind.Bitcast(_, _, _): true
+        case MirInstKind.GetField(_, _, _): true
+        case MirInstKind.Load(_, _): true
+        case MirInstKind.Call(_, _, _): true
+        case MirInstKind.Nop: true
+        case _: false
+
+fn _dr_collect_operand_uses(op: MirOperand, mut out: Dict<i64, bool>):
+    val lid = _dr_operand_local(op)
+    if lid >= 0: out[lid] = true
+
+fn _dr_collect_inst_uses(kind: MirInstKind, mut out: Dict<i64, bool>):
+    match kind:
+        case MirInstKind.Copy(_, src): out[src.id] = true
+        case MirInstKind.Move(_, src): out[src.id] = true
+        case MirInstKind.TransferOut(_, src, _, _, _, _): out[src.id] = true
+        case MirInstKind.FreezeRegion(loc): out[loc.id] = true
+        case MirInstKind.AcquireSnapshot(_, src): out[src.id] = true
+        case MirInstKind.CommitUpdates(_, base, updates):
+            out[base.id] = true
+            out[updates.id] = true
+        case MirInstKind.Drop(loc): out[loc.id] = true
+        case MirInstKind.BinOp(_, _, l, r):
+            _dr_collect_operand_uses(l, out)
+            _dr_collect_operand_uses(r, out)
+        case MirInstKind.CheckedBinOp(_, _, l, r):
+            _dr_collect_operand_uses(l, out)
+            _dr_collect_operand_uses(r, out)
+        case MirInstKind.UnaryOp(_, _, op): _dr_collect_operand_uses(op, out)
+        case MirInstKind.Cast(_, op, _): _dr_collect_operand_uses(op, out)
+        case MirInstKind.Bitcast(_, op, _): _dr_collect_operand_uses(op, out)
+        case MirInstKind.GetField(_, base, _): _dr_collect_operand_uses(base, out)
+        case MirInstKind.SetField(base, _, value):
+            _dr_collect_operand_uses(base, out)
+            _dr_collect_operand_uses(value, out)
+        case MirInstKind.Load(_, ptr): _dr_collect_operand_uses(ptr, out)
+        case MirInstKind.Store(ptr, value):
+            _dr_collect_operand_uses(ptr, out)
+            _dr_collect_operand_uses(value, out)
+        case MirInstKind.GetElementPtr(_, base, indices):
+            _dr_collect_operand_uses(base, out)
+            for idx_op in indices: _dr_collect_operand_uses(idx_op, out)
+        case MirInstKind.Call(_, callee, args):
+            _dr_collect_operand_uses(callee, out)
+            for a in args: _dr_collect_operand_uses(a, out)
+        case MirInstKind.CallIndirect(_, ptr, args, _):
+            _dr_collect_operand_uses(ptr, out)
+            for a in args: _dr_collect_operand_uses(a, out)
+        case MirInstKind.Intrinsic(_, _, args):
+            for a in args: _dr_collect_operand_uses(a, out)
+        case MirInstKind.StoreGlobal(_, value): _dr_collect_operand_uses(value, out)
+        case MirInstKind.Aggregate(_, _, ops):
+            for a in ops: _dr_collect_operand_uses(a, out)
+        case MirInstKind.DecisionProbe(_, _, res, _, _, _):
+            _dr_collect_operand_uses(res, out)
+        case MirInstKind.ConditionProbe(_, _, _, _, res, _, _, _):
+            _dr_collect_operand_uses(res, out)
+        case _: ()
+
+fn _dr_is_fresh_struct_producer(func: MirFunction, known_fresh: Dict<text, bool>) -> bool:
+    if func.blocks.len() == 0:
+        return false
+    var def_counts: Dict<i64, i64> = {}
+    var copy_src: Dict<i64, i64> = {}
+    var fresh_roots: Dict<i64, bool> = {}
+    var ret_locals: [i64] = []
+    for block in func.blocks:
+        if _dr_is_aop_block(block):
+            continue
+        for inst in block.instructions:
+            val d = _dr_inst_def_local(inst.kind)
+            if d >= 0:
+                def_counts[d] = (def_counts.get(d) ?? 0) + 1
+            match inst.kind:
+                case MirInstKind.Copy(dest, src):
+                    copy_src[dest.id] = src.id
+                case MirInstKind.Move(dest, src):
+                    copy_src[dest.id] = src.id
+                case MirInstKind.Aggregate(dest, kind, _):
+                    match kind:
+                        case AggregateKind.Struct(_) | AggregateKind.Tuple:
+                            fresh_roots[dest.id] = true
+                        case _: ()
+                case MirInstKind.Call(Some(dest), _, _):
+                    val cname = _dr_call_callee_name(inst.kind)
+                    if _dr_has_fresh_callee(known_fresh, cname):
+                        fresh_roots[dest.id] = true
+                case _: ()
+        match block.terminator:
+            case MirTerminator.Ret(Some(op)):
+                val lid = _dr_operand_local(op)
+                if lid < 0:
+                    return false
+                ret_locals.push(lid)
+            case MirTerminator.Ret(None):
+                return false
+            case _: ()
+    if ret_locals.len() == 0:
+        return false
+    var returned_chain: Dict<i64, bool> = {}
+    for rl in ret_locals:
+        var cur = rl
+        var steps = 0
+        var reached_fresh = false
+        while steps < 16:
+            steps = steps + 1
+            if (def_counts.get(cur) ?? 0) != 1:
+                break
+            returned_chain[cur] = true
+            if fresh_roots.contains_key(cur):
+                reached_fresh = true
+                break
+            if copy_src.contains_key(cur):
+                cur = copy_src[cur]
+            else:
+                break
+        if not reached_fresh:
+            return false
+    for block in func.blocks:
+        if _dr_is_aop_block(block):
+            continue
+        for inst in block.instructions:
+            var uses: Dict<i64, bool> = {}
+            _dr_collect_inst_uses(inst.kind, uses)
+            var touches = false
+            for u in uses.keys():
+                if returned_chain.contains_key(u):
+                    touches = true
+                    break
+            if not touches:
+                continue
+            val safe = match inst.kind:
+                case MirInstKind.Copy(d, _): returned_chain.contains_key(d.id)
+                case MirInstKind.Move(d, _): returned_chain.contains_key(d.id)
+                case MirInstKind.GetField(_, _, _): true
+                case MirInstKind.SetField(_, _, value):
+                    val vid = _dr_operand_local(value)
+                    not returned_chain.contains_key(vid)
+                case MirInstKind.Call(_, _, _):
+                    _dr_call_callee_name(inst.kind).starts_with("__simple_field_access|")
+                case _: false
+            if not safe:
+                return false
+    true
+
+pub fn aop_fresh_struct_callees_v1(modules: [MirModule]) -> AopFreshCalleesV1:
+    var known: Dict<text, bool> = {}
+    var round = 0
+    while round < 4:
+        round = round + 1
+        var added = false
+        for mir_mod in modules:
+            for func in mir_mod.functions.values():
+                if _dr_has_fresh_callee(known, func.name):
+                    continue
+                if _dr_is_fresh_struct_producer(func, known):
+                    known[func.name] = true
+                    val norm = _dr_norm_callee(func.name)
+                    if norm != func.name:
+                        known[norm] = true
+                    added = true
+        if not added:
+            break
+    AopFreshCalleesV1(names: known)
+
+# ============================================================================
+# CFG Helpers (Dominators, Paths, Clone Regions)
+# ============================================================================
+
+fn _dr_compute_dominators(func: MirFunction, by_id: Dict<i64, MirBlock>) -> Dict<i64, Dict<i64, bool>>:
+    val entry_id = func.entry_block.id
+    var reachable: [i64] = []
+    var reach_set: Dict<i64, bool> = {}
+    if by_id.contains_key(entry_id):
+        reachable.push(entry_id)
+        reach_set[entry_id] = true
+    var ri = 0
+    while ri < reachable.len():
+        val bid = reachable[ri]
+        ri = ri + 1
+        val blk: MirBlock = by_id[bid]
+        for succ in _dr_block_successors(blk.terminator):
+            if by_id.contains_key(succ) and not reach_set.contains_key(succ):
+                reach_set[succ] = true
+                reachable.push(succ)
+    var preds: Dict<i64, [i64]> = {}
+    for bid in reachable: preds[bid] = []
+    for bid in reachable:
+        val blk: MirBlock = by_id[bid]
+        for succ in _dr_block_successors(blk.terminator):
+            if reach_set.contains_key(succ):
+                var plist: [i64] = preds[succ]
+                plist.push(bid)
+                preds[succ] = plist
+    var dom: Dict<i64, Dict<i64, bool>> = {}
+    for bid in reachable:
+        if bid == entry_id:
+            dom[bid] = {entry_id: true}
+        else:
+            var all_map: Dict<i64, bool> = {}
+            for r in reachable: all_map[r] = true
+            dom[bid] = all_map
+    var changed = true
+    while changed:
+        changed = false
+        for bid in reachable:
+            if bid == entry_id: continue
+            val plist: [i64] = preds[bid]
+            if plist.len() == 0: continue
+            val first_dom: Dict<i64, bool> = dom[plist[0]]
+            var inter: Dict<i64, bool> = {}
+            for cand in first_dom.keys():
+                var in_all = true
+                var pi = 1
+                while pi < plist.len():
+                    val pd: Dict<i64, bool> = dom[plist[pi]]
+                    if not pd.contains_key(cand):
+                        in_all = false
+                        break
+                    pi = pi + 1
+                if in_all: inter[cand] = true
+            inter[bid] = true
+            val old_dom: Dict<i64, bool> = dom[bid]
+            if inter.len() != old_dom.len():
+                dom[bid] = inter
+                changed = true
+    dom
+
+fn _dr_build_preds(func: MirFunction) -> Dict<i64, [i64]>:
+    var preds: Dict<i64, [i64]> = {}
+    for block in func.blocks: preds[block.id.id] = []
+    for block in func.blocks:
+        for succ in _dr_block_successors(block.terminator):
+            if preds.contains_key(succ):
+                var pl: [i64] = preds[succ]
+                pl.push(block.id.id)
+                preds[succ] = pl
+    preds
+
+fn _dr_precedes_denial(def_bid: i64, def_idx: i64, denial_bid: i64, denial_idx: i64, denial_dom: Dict<i64, bool>) -> bool:
+    if def_bid < 0:
+        return false
+    if def_bid == denial_bid:
+        return def_idx < denial_idx
+    denial_dom.contains_key(def_bid)
+
+fn _dr_between_blocks(start_bid: i64, end_bid: i64, by_id: Dict<i64, MirBlock>, preds: Dict<i64, [i64]>) -> Dict<i64, bool>:
+    var mid: Dict<i64, bool> = {}
+    if start_bid == end_bid:
+        return mid
+    var fwd: Dict<i64, bool> = {start_bid: true}
+    var fq: [i64] = [start_bid]
+    var fi = 0
+    while fi < fq.len():
+        val cur = fq[fi]
+        fi = fi + 1
+        if cur == end_bid or not by_id.contains_key(cur):
+            continue
+        for s in _dr_block_successors(by_id[cur].terminator):
+            if not fwd.contains_key(s):
+                fwd[s] = true
+                fq.push(s)
+    var bwd: Dict<i64, bool> = {end_bid: true}
+    var bq: [i64] = [end_bid]
+    var bi = 0
+    while bi < bq.len():
+        val cur = bq[bi]
+        bi = bi + 1
+        if cur == start_bid or not preds.contains_key(cur):
+            continue
+        for p in preds[cur]:
+            if not bwd.contains_key(p):
+                bwd[p] = true
+                bq.push(p)
+    for bid in fwd.keys():
+        if bid != start_bid and bid != end_bid and bwd.contains_key(bid):
+            mid[bid] = true
+    mid
+
+# ============================================================================
+# Release Site Discovery (Categories A1..A4 + Category B)
+# ============================================================================
+
+struct AopReleaseRegionSiteV1:
+    key_local: i64
+    def_block_id: i64
+    def_inst_idx: i64
+    header_block_id: i64
+    header_inst_idx: i64
+    release_block_id: i64
+    done_block_id: i64
+
+struct AopSingleCallReleaseV1:
+    target_local: i64
+    inst: MirInst
+
+struct AopFreshBirthReleaseV1:
+    local_id: i64
+    kind: i64          # 1 = struct/tuple (guarded rt_free), 2 = string (rt_string_free), 3 = array (rt_array_free)
+    inner_fields: [i64]
+
+struct AopDenialReleasePlanV1:
+    region_sites: [AopReleaseRegionSiteV1]
+    single_calls: [AopSingleCallReleaseV1]
+    fresh_births: [AopFreshBirthReleaseV1]
+
+struct AopDenialChainStateV1:
+    chain_block_id: BlockId
+    chain_label: text
+    chain_insts: [MirInst]
+    next_local: i64
+    next_block: i64
+    slots: [MirLocal]
+    new_blocks: [MirBlock]
+
+fn _dr_collect_region_blocks(site: AopReleaseRegionSiteV1, by_id: Dict<i64, MirBlock>) -> [i64]:
+    var region: [i64] = [site.release_block_id]
+    var seen: Dict<i64, bool> = {site.release_block_id: true}
+    var hit_done = false
+    var qi = 0
+    while qi < region.len():
+        val bid = region[qi]
+        qi = qi + 1
+        if not by_id.contains_key(bid):
+            return []
+        val blk: MirBlock = by_id[bid]
+        for inst in blk.instructions:
+            if not _dr_inst_clonable(inst.kind):
+                return []
+        val succs = match blk.terminator:
+            case MirTerminator.Goto(t): [t.id]
+            case MirTerminator.If(_, t, e): [t.id, e.id]
+            case _: return []
+        for s in succs:
+            if s == site.done_block_id:
+                hit_done = true
+            elif not seen.contains_key(s):
+                seen[s] = true
+                region.push(s)
+    if not hit_done: [] else: region
+
+fn _dr_region_touches_cleanup(site: AopReleaseRegionSiteV1, region: [i64], by_id: Dict<i64, MirBlock>, cleanup_used: Dict<i64, bool>) -> bool:
+    if cleanup_used.len() == 0:
+        return false
+    var defined: Dict<i64, bool> = {}
+    val hblk: MirBlock = by_id[site.header_block_id]
+    var hi = site.header_inst_idx
+    while hi < hblk.instructions.len():
+        val d = _dr_inst_def_local(hblk.instructions[hi].kind)
+        if d >= 0: defined[d] = true
+        hi = hi + 1
+    var uses: Dict<i64, bool> = {}
+    for bid in region:
+        val blk: MirBlock = by_id[bid]
+        for inst in blk.instructions:
+            val d = _dr_inst_def_local(inst.kind)
+            if d >= 0: defined[d] = true
+            _dr_collect_inst_uses(inst.kind, uses)
+    for u in uses.keys():
+        if u != site.key_local and not defined.contains_key(u) and cleanup_used.contains_key(u):
+            return true
+    false
+
+fn _dr_region_external_uses(site: AopReleaseRegionSiteV1, region: [i64], by_id: Dict<i64, MirBlock>, mut out: Dict<i64, bool>):
+    var defined: Dict<i64, bool> = {}
+    val hblk: MirBlock = by_id[site.header_block_id]
+    var hi = site.header_inst_idx
+    while hi < hblk.instructions.len():
+        val d = _dr_inst_def_local(hblk.instructions[hi].kind)
+        if d >= 0: defined[d] = true
+        _dr_collect_inst_uses(hblk.instructions[hi].kind, out)
+        hi = hi + 1
+    for bid in region:
+        val blk: MirBlock = by_id[bid]
+        for inst in blk.instructions:
+            val d = _dr_inst_def_local(inst.kind)
+            if d >= 0: defined[d] = true
+            var umap: Dict<i64, bool> = {}
+            _dr_collect_inst_uses(inst.kind, umap)
+            for u in umap.keys():
+                if not defined.contains_key(u):
+                    out[u] = true
+
+fn _dr_pick_live_region_site(sites: [AopReleaseRegionSiteV1], denial_bid: i64, denial_idx: i64,
+        denial_dom: Dict<i64, bool>, by_id: Dict<i64, MirBlock>, preds: Dict<i64, [i64]>,
+        cleanup_used: Dict<i64, bool>) -> AopReleaseRegionSiteV1?:
+    if sites.len() == 0:
+        return None
+    val def_bid = sites[0].def_block_id
+    val def_idx = sites[0].def_inst_idx
+    if not _dr_precedes_denial(def_bid, def_idx, denial_bid, denial_idx, denial_dom):
+        return None
+    var header_set: Dict<i64, bool> = {}
+    var already_released = false
+    for site in sites:
+        header_set[site.header_block_id] = true
+        if site.header_block_id == denial_bid and site.header_inst_idx < denial_idx:
+            already_released = true
+        elif site.header_block_id == def_bid and site.header_inst_idx >= def_idx and denial_bid != def_bid:
+            already_released = true
+    if already_released:
+        return None
+    if denial_bid != def_bid:
+        val mid = _dr_between_blocks(def_bid, denial_bid, by_id, preds)
+        for mb in mid.keys():
+            if header_set.contains_key(mb):
+                return None
+    var picked_idx = -1
+    for si in 0..sites.len():
+        if sites[si].header_block_id == denial_bid and sites[si].header_inst_idx >= denial_idx:
+            picked_idx = si
+            break
+    if picked_idx < 0 and by_id.contains_key(denial_bid):
+        var fvis: Dict<i64, bool> = {def_bid: true}
+        var fq: [i64] = []
+        for s in _dr_block_successors(by_id[denial_bid].terminator):
+            if not fvis.contains_key(s):
+                fvis[s] = true
+                fq.push(s)
+        var fi = 0
+        while fi < fq.len() and picked_idx < 0:
+            val cur = fq[fi]
+            fi = fi + 1
+            if header_set.contains_key(cur):
+                for si in 0..sites.len():
+                    if sites[si].header_block_id == cur:
+                        picked_idx = si
+                        break
+            elif by_id.contains_key(cur):
+                for s in _dr_block_successors(by_id[cur].terminator):
+                    if not fvis.contains_key(s):
+                        fvis[s] = true
+                        fq.push(s)
+    if picked_idx < 0:
+        return None
+    val chosen = sites[picked_idx]
+    val region = _dr_collect_region_blocks(chosen, by_id)
+    if region.len() == 0:
+        return None
+    if _dr_region_touches_cleanup(chosen, region, by_id, cleanup_used):
+        return None
+    Some(chosen)
+
+fn _dr_is_standalone_release_callee(name: text) -> bool:
+    name == "rt_rc_release_value" or name == "rt_array_free" or name == "rt_string_free" or name == "rt_string_release_fresh"
+
+fn _dr_is_fresh_string_callee(name: text) -> bool:
+    name == "rt_strcat_tagged" or name == "rt_string_new" or name == "rt_array_join_any" or name == "rt_char_from_code"
+
+fn _dr_is_fresh_array_callee(name: text) -> bool:
+    name == "rt_array_new" or name == "rt_byte_array_new" or name == "rt_array_copy"
+
+fn _dr_is_borrowing_string_callee(name: text) -> bool:
+    name == "rt_string_len" or name == "rt_string_char_count" or name == "rt_text_eq_any" or
+        name == "rt_string_starts_with" or name == "rt_string_ends_with" or name == "rt_string_contains" or
+        name == "rt_string_find" or name == "rt_string_index_of" or name == "rt_strcat_tagged"
+
+fn aop_plan_denial_releases_v1(func: MirFunction, denial_block_id: i64, denial_index: i64,
+        cleanup_used: Dict<i64, bool>, fresh_callees: AopFreshCalleesV1) -> AopDenialReleasePlanV1:
+    if denial_block_id == func.entry_block.id and denial_index == 0:
+        return AopDenialReleasePlanV1(region_sites: [], single_calls: [], fresh_births: [])
+    var by_id: Dict<i64, MirBlock> = {}
+    for block in func.blocks: by_id[block.id.id] = block
+    val dom = _dr_compute_dominators(func, by_id)
+    if not dom.contains_key(denial_block_id):
+        return AopDenialReleasePlanV1(region_sites: [], single_calls: [], fresh_births: [])
+    val denial_dom: Dict<i64, bool> = dom[denial_block_id]
+    val preds = _dr_build_preds(func)
+
+    # Index single-definition locals, copy/move edges, and bitcast sources across non-AOP blocks.
+    var def_counts: Dict<i64, i64> = {}
+    var def_bid_map: Dict<i64, i64> = {}
+    var def_idx_map: Dict<i64, i64> = {}
+    var bitcast_src: Dict<i64, i64> = {}
+    var copy_edges_from: Dict<i64, [i64]> = {}
+    var copy_edges_to: Dict<i64, [i64]> = {}
+    for block in func.blocks:
+        if _dr_is_aop_block(block):
+            continue
+        var ii = 0
+        for inst in block.instructions:
+            val d = _dr_inst_def_local(inst.kind)
+            if d >= 0:
+                def_counts[d] = (def_counts.get(d) ?? 0) + 1
+                def_bid_map[d] = block.id.id
+                def_idx_map[d] = ii
+            match inst.kind:
+                case MirInstKind.Bitcast(dest, op, _):
+                    val sid = _dr_operand_local(op)
+                    if sid >= 0: bitcast_src[dest.id] = sid
+                case MirInstKind.Copy(dest, src):
+                    var fl: [i64] = copy_edges_from.get(src.id) ?? []
+                    fl.push(dest.id)
+                    copy_edges_from[src.id] = fl
+                    var tl: [i64] = copy_edges_to.get(dest.id) ?? []
+                    tl.push(src.id)
+                    copy_edges_to[dest.id] = tl
+                case MirInstKind.Move(dest, src):
+                    var fl: [i64] = copy_edges_from.get(src.id) ?? []
+                    fl.push(dest.id)
+                    copy_edges_from[src.id] = fl
+                    var tl: [i64] = copy_edges_to.get(dest.id) ?? []
+                    tl.push(src.id)
+                    copy_edges_to[dest.id] = tl
+                case _: ()
+            ii = ii + 1
+
+    # Track every local managed by Category A (even if already released earlier)
+    # and every block nested inside an outer release region.
+    var a_tracked: Dict<i64, bool> = {}
+    var nested_blocks: Dict<i64, bool> = {}
+
+    # --- Category A1: obj_scope_release ---
+    var tok_def_block: Dict<i64, i64> = {}
+    for block in func.blocks:
+        if _dr_is_aop_block(block):
+            continue
+        if (block.label ?? "") == "obj_unscoped_probe":
+            match block.terminator:
+                case MirTerminator.Goto(done_id):
+                    if by_id.contains_key(done_id.id) and (by_id[done_id.id].label ?? "") == "obj_unscoped_done":
+                        var ii = block.instructions.len() - 1
+                        while ii >= 0:
+                            match block.instructions[ii].kind:
+                                case MirInstKind.Copy(dest, _):
+                                    tok_def_block[dest.id] = done_id.id
+                                    break
+                                case _: ()
+                            ii = ii - 1
+                case _: ()
+            # Mark ONLY the exact probed source local via BitOr(word, 1) -> bitcast_src[word].
+            for pinst in block.instructions:
+                match pinst.kind:
+                    case MirInstKind.BinOp(_, MirBinOp.BitOr, left, _):
+                        val word_lid = _dr_operand_local(left)
+                        if word_lid >= 0:
+                            a_tracked[word_lid] = true
+                            if bitcast_src.contains_key(word_lid):
+                                a_tracked[bitcast_src[word_lid]] = true
+                    case _: ()
+    var a1_order: [i64] = []
+    var a1_by_tok: Dict<i64, [AopReleaseRegionSiteV1]> = {}
+    for block in func.blocks:
+        if _dr_is_aop_block(block):
+            continue
+        match block.terminator:
+            case MirTerminator.If(_, rel_id, done_id):
+                if by_id.contains_key(rel_id.id) and by_id.contains_key(done_id.id):
+                    if (by_id[rel_id.id].label ?? "") == "obj_scope_release" and (by_id[done_id.id].label ?? "") == "obj_scope_release_done":
+                        if block.instructions.len() >= 3:
+                            val k = block.instructions.len() - 3
+                            if _dr_call_callee_name(block.instructions[k].kind) == "rt_object_release_ok":
+                                match block.instructions[k].kind:
+                                    case MirInstKind.Call(Some(_), _, args):
+                                        if args.len() == 1:
+                                            val tok_id = _dr_operand_local(args[0])
+                                            if tok_id >= 0 and tok_def_block.contains_key(tok_id):
+                                                val site = AopReleaseRegionSiteV1(
+                                                    key_local: tok_id,
+                                                    def_block_id: tok_def_block[tok_id],
+                                                    def_inst_idx: -1,
+                                                    header_block_id: block.id.id,
+                                                    header_inst_idx: k,
+                                                    release_block_id: rel_id.id,
+                                                    done_block_id: done_id.id
+                                                )
+                                                val reg = _dr_collect_region_blocks(site, by_id)
+                                                for rbid in reg: nested_blocks[rbid] = true
+                                                _dr_region_external_uses(site, reg, by_id, a_tracked)
+                                                a_tracked[tok_id] = true
+                                                if not a1_by_tok.contains_key(tok_id):
+                                                    a1_order.push(tok_id)
+                                                    a1_by_tok[tok_id] = [site]
+                                                else:
+                                                    var lst: [AopReleaseRegionSiteV1] = a1_by_tok[tok_id]
+                                                    lst.push(site)
+                                                    a1_by_tok[tok_id] = lst
+                                    case _: ()
+            case _: ()
+
+    # --- Category A2: param_copy_free_check ---
+    var a2_order: [i64] = []
+    var a2_by_word: Dict<i64, [AopReleaseRegionSiteV1]> = {}
+    for block in func.blocks:
+        if _dr_is_aop_block(block):
+            continue
+        if (block.label ?? "") == "param_copy_free_check" and block.instructions.len() >= 1:
+            match block.terminator:
+                case MirTerminator.If(_, free_id, done_id):
+                    if by_id.contains_key(free_id.id) and by_id.contains_key(done_id.id):
+                        if (by_id[free_id.id].label ?? "") == "param_copy_free" and (by_id[done_id.id].label ?? "") == "param_copy_free_done":
+                            match block.instructions[0].kind:
+                                case MirInstKind.BinOp(_, MirBinOp.Ne, left, _):
+                                    val copy_word = _dr_operand_local(left)
+                                    if copy_word >= 0 and (def_counts.get(copy_word) ?? 0) == 1:
+                                        val site = AopReleaseRegionSiteV1(
+                                            key_local: copy_word,
+                                            def_block_id: def_bid_map[copy_word],
+                                            def_inst_idx: def_idx_map[copy_word],
+                                            header_block_id: block.id.id,
+                                            header_inst_idx: 0,
+                                            release_block_id: free_id.id,
+                                            done_block_id: done_id.id
+                                        )
+                                        val reg = _dr_collect_region_blocks(site, by_id)
+                                        for rbid in reg: nested_blocks[rbid] = true
+                                        nested_blocks[block.id.id] = true
+                                        _dr_region_external_uses(site, reg, by_id, a_tracked)
+                                        a_tracked[copy_word] = true
+                                        if bitcast_src.contains_key(copy_word):
+                                            a_tracked[bitcast_src[copy_word]] = true
+                                        if not a2_by_word.contains_key(copy_word):
+                                            a2_order.push(copy_word)
+                                            a2_by_word[copy_word] = [site]
+                                        else:
+                                            var lst: [AopReleaseRegionSiteV1] = a2_by_word[copy_word]
+                                            lst.push(site)
+                                            a2_by_word[copy_word] = lst
+                                case _: ()
+                case _: ()
+
+    # --- Category A3: top-level ret_struct_free and ret_wrapped_free ---
+    var a3_order: [i64] = []
+    var a3_by_local: Dict<i64, [AopReleaseRegionSiteV1]> = {}
+    for block in func.blocks:
+        if _dr_is_aop_block(block) or nested_blocks.contains_key(block.id.id):
+            continue
+        match block.terminator:
+            case MirTerminator.If(_, free_id, done_id):
+                if by_id.contains_key(free_id.id) and by_id.contains_key(done_id.id):
+                    val flbl = by_id[free_id.id].label ?? ""
+                    val dlbl = by_id[done_id.id].label ?? ""
+                    if flbl == "ret_struct_free" and dlbl == "ret_struct_free_done" and block.instructions.len() >= 9:
+                        val k = block.instructions.len() - 9
+                        match block.instructions[k].kind:
+                            case MirInstKind.Bitcast(_, src_op, _):
+                                val target = _dr_operand_local(src_op)
+                                if target >= 0:
+                                    a_tracked[target] = true
+                                    val site = AopReleaseRegionSiteV1(
+                                        key_local: target,
+                                        def_block_id: def_bid_map.get(target) ?? -1,
+                                        def_inst_idx: def_idx_map.get(target) ?? -1,
+                                        header_block_id: block.id.id,
+                                        header_inst_idx: k,
+                                        release_block_id: free_id.id,
+                                        done_block_id: done_id.id
+                                    )
+                                    val reg = _dr_collect_region_blocks(site, by_id)
+                                    for rbid in reg: nested_blocks[rbid] = true
+                                    _dr_region_external_uses(site, reg, by_id, a_tracked)
+                                    if (def_counts.get(target) ?? 0) == 1:
+                                        if not a3_by_local.contains_key(target):
+                                            a3_order.push(target)
+                                            a3_by_local[target] = [site]
+                                        else:
+                                            var lst: [AopReleaseRegionSiteV1] = a3_by_local[target]
+                                            lst.push(site)
+                                            a3_by_local[target] = lst
+                            case _: ()
+                    elif flbl == "ret_wrapped_free" and dlbl == "ret_wrapped_free_done" and block.instructions.len() >= 5:
+                        val k = block.instructions.len() - 5
+                        if _dr_call_callee_name(block.instructions[k].kind) == "rt_enum_payload":
+                            match block.instructions[k].kind:
+                                case MirInstKind.Call(_, _, args):
+                                    if args.len() == 1:
+                                        val target = _dr_operand_local(args[0])
+                                        if target >= 0:
+                                            a_tracked[target] = true
+                                            val site = AopReleaseRegionSiteV1(
+                                                key_local: target,
+                                                def_block_id: def_bid_map.get(target) ?? -1,
+                                                def_inst_idx: def_idx_map.get(target) ?? -1,
+                                                header_block_id: block.id.id,
+                                                header_inst_idx: k,
+                                                release_block_id: free_id.id,
+                                                done_block_id: done_id.id
+                                            )
+                                            val reg = _dr_collect_region_blocks(site, by_id)
+                                            for rbid in reg: nested_blocks[rbid] = true
+                                            _dr_region_external_uses(site, reg, by_id, a_tracked)
+                                            if (def_counts.get(target) ?? 0) == 1:
+                                                if not a3_by_local.contains_key(target):
+                                                    a3_order.push(target)
+                                                    a3_by_local[target] = [site]
+                                                else:
+                                                    var lst: [AopReleaseRegionSiteV1] = a3_by_local[target]
+                                                    lst.push(site)
+                                                    a3_by_local[target] = lst
+                                case _: ()
+            case _: ()
+
+    # Mark any arrrel_*/tarrrel_* targets as A-tracked (and skip nested blocks for A4).
+    for block in func.blocks:
+        val lbl = block.label ?? ""
+        if lbl.starts_with("arrrel_") or lbl.starts_with("tarrrel_"):
+            nested_blocks[block.id.id] = true
+            for inst in block.instructions:
+                _dr_collect_inst_uses(inst.kind, a_tracked)
+
+    # --- Category A4: standalone rt_rc_release_value / rt_array_free / rt_string_free / rt_string_release_fresh ---
+    var a4_order: [i64] = []
+    var a4_sites: Dict<i64, [(i64, i64, MirInst)]> = {}
+    for block in func.blocks:
+        if _dr_is_aop_block(block) or nested_blocks.contains_key(block.id.id):
+            continue
+        var ii = 0
+        for inst in block.instructions:
+            val cname = _dr_call_callee_name(inst.kind)
+            if _dr_is_standalone_release_callee(cname):
+                match inst.kind:
+                    case MirInstKind.Call(_, _, args):
+                        if args.len() >= 1:
+                            val target = _dr_operand_local(args[0])
+                            if target >= 0:
+                                a_tracked[target] = true
+                                if (def_counts.get(target) ?? 0) == 1:
+                                    if not a4_sites.contains_key(target):
+                                        a4_order.push(target)
+                                        a4_sites[target] = [(block.id.id, ii, inst)]
+                                    else:
+                                        var lst: [(i64, i64, MirInst)] = a4_sites[target]
+                                        lst.push((block.id.id, ii, inst))
+                                        a4_sites[target] = lst
+                    case _: ()
+            ii = ii + 1
+
+    # Pick live region sites (A3 temps first, then A1 locals, then A2 param copies).
+    var live_regions: [AopReleaseRegionSiteV1] = []
+    var a2_live: [AopReleaseRegionSiteV1] = []
+    for cw in a2_order:
+        if val picked = _dr_pick_live_region_site(a2_by_word[cw], denial_block_id, denial_index, denial_dom, by_id, preds, cleanup_used):
+            a2_live.push(picked)
+    var a1_live: [AopReleaseRegionSiteV1] = []
+    for tok_id in a1_order:
+        if val picked = _dr_pick_live_region_site(a1_by_tok[tok_id], denial_block_id, denial_index, denial_dom, by_id, preds, cleanup_used):
+            a1_live.push(picked)
+    var a3_live: [AopReleaseRegionSiteV1] = []
+    for tgt in a3_order:
+        if val picked = _dr_pick_live_region_site(a3_by_local[tgt], denial_block_id, denial_index, denial_dom, by_id, preds, cleanup_used):
+            a3_live.push(picked)
+    var ri = a3_live.len() - 1
+    while ri >= 0:
+        live_regions.push(a3_live[ri])
+        ri = ri - 1
+    ri = a1_live.len() - 1
+    while ri >= 0:
+        live_regions.push(a1_live[ri])
+        ri = ri - 1
+    ri = a2_live.len() - 1
+    while ri >= 0:
+        live_regions.push(a2_live[ri])
+        ri = ri - 1
+
+    # Pick live standalone single-call releases (A4).
+    var live_single_calls: [AopSingleCallReleaseV1] = []
+    var si_idx = a4_order.len() - 1
+    while si_idx >= 0:
+        val target = a4_order[si_idx]
+        si_idx = si_idx - 1
+        if cleanup_used.contains_key(target):
+            continue
+        val def_bid = def_bid_map[target]
+        val def_idx = def_idx_map[target]
+        if not _dr_precedes_denial(def_bid, def_idx, denial_block_id, denial_index, denial_dom):
+            continue
+        val sites: [(i64, i64, MirInst)] = a4_sites[target]
+        var rel_blocks: Dict<i64, bool> = {}
+        var already_rel = false
+        for s in sites:
+            rel_blocks[s.0] = true
+            if s.0 == denial_block_id and s.1 < denial_index:
+                already_rel = true
+            elif s.0 == def_bid and s.1 > def_idx and denial_block_id != def_bid:
+                already_rel = true
+        if already_rel:
+            continue
+        if denial_block_id != def_bid:
+            val mid = _dr_between_blocks(def_bid, denial_block_id, by_id, preds)
+            for mb in mid.keys():
+                if rel_blocks.contains_key(mb):
+                    already_rel = true
+                    break
+        if already_rel:
+            continue
+        var chosen_inst: MirInst? = None
+        for s in sites:
+            if s.0 == denial_block_id and s.1 >= denial_index:
+                chosen_inst = Some(s.2)
+                break
+        if not chosen_inst.? and by_id.contains_key(denial_block_id):
+            var fvis: Dict<i64, bool> = {def_bid: true}
+            var fq: [i64] = []
+            for succ in _dr_block_successors(by_id[denial_block_id].terminator):
+                if not fvis.contains_key(succ):
+                    fvis[succ] = true
+                    fq.push(succ)
+            var fi = 0
+            while fi < fq.len() and not chosen_inst.?:
+                val cur = fq[fi]
+                fi = fi + 1
+                if rel_blocks.contains_key(cur):
+                    for s in sites:
+                        if s.0 == cur:
+                            chosen_inst = Some(s.2)
+                            break
+                elif by_id.contains_key(cur):
+                    for succ in _dr_block_successors(by_id[cur].terminator):
+                        if not fvis.contains_key(succ):
+                            fvis[succ] = true
+                            fq.push(succ)
+        if val cinst = chosen_inst:
+            var extra_ok = true
+            match cinst.kind:
+                case MirInstKind.Call(_, _, args):
+                    var ai = 1
+                    while ai < args.len():
+                        val alid = _dr_operand_local(args[ai])
+                        if alid >= 0:
+                            if (def_counts.get(alid) ?? 0) != 1 or not _dr_precedes_denial(def_bid_map[alid], def_idx_map[alid], denial_block_id, denial_index, denial_dom):
+                                extra_ok = false
+                                break
+                        ai = ai + 1
+                case _: ()
+            if extra_ok:
+                live_single_calls.push(AopSingleCallReleaseV1(target_local: target, inst: cinst))
+
+    # Propagate `a_tracked` through single-def Copy/Move aliases so Category B
+    # never double-frees a birth local whose copy is already managed by Category A.
+    var prop_changed = true
+    var prop_rounds = 0
+    while prop_changed and prop_rounds < 8:
+        prop_changed = false
+        prop_rounds = prop_rounds + 1
+        for lid in a_tracked.keys():
+            for dst in copy_edges_from.get(lid) ?? []:
+                if (def_counts.get(dst) ?? 0) == 1 and not a_tracked.contains_key(dst):
+                    a_tracked[dst] = true
+                    prop_changed = true
+            for src in copy_edges_to.get(lid) ?? []:
+                if (def_counts.get(src) ?? 0) == 1 and not a_tracked.contains_key(src):
+                    a_tracked[src] = true
+                    prop_changed = true
+
+    # --- Category B: Unescaped fresh births not tracked by Category A ---
+    var cand_locals: [i64] = []
+    var cand_kinds: Dict<i64, i64> = {}
+    var cand_struct_ops: Dict<i64, [i64]> = {}
+    for block in func.blocks:
+        if _dr_is_aop_block(block):
+            continue
+        var ii = 0
+        for inst in block.instructions:
+            val d = _dr_inst_def_local(inst.kind)
+            if d >= 0 and (def_counts.get(d) ?? 0) == 1 and not a_tracked.contains_key(d):
+                if _dr_precedes_denial(block.id.id, ii, denial_block_id, denial_index, denial_dom):
+                    var bkind = 0
+                    match inst.kind:
+                        case MirInstKind.Aggregate(_, akind, ops):
+                            match akind:
+                                case AggregateKind.Struct(_) | AggregateKind.Tuple:
+                                    bkind = 1
+                                    var op_lids: [i64] = []
+                                    for op in ops: op_lids.push(_dr_operand_local(op))
+                                    cand_struct_ops[d] = op_lids
+                                case AggregateKind.Array(_):
+                                    bkind = 3
+                                case _: ()
+                        case MirInstKind.Call(Some(_), _, _):
+                            val cname = _dr_call_callee_name(inst.kind)
+                            if cname != "":
+                                if _dr_has_fresh_callee(fresh_callees.names, cname):
+                                    bkind = 1
+                                elif _dr_is_fresh_string_callee(cname):
+                                    bkind = 2
+                                elif _dr_is_fresh_array_callee(cname):
+                                    bkind = 3
+                        case _: ()
+                    if bkind > 0:
+                        cand_locals.push(d)
+                        cand_kinds[d] = bkind
+            ii = ii + 1
+
+    var live_births: [AopFreshBirthReleaseV1] = []
+    var struct_only_in_agg: Dict<i64, i64> = {}
+    for birth_lid in cand_locals:
+        val bkind = cand_kinds[birth_lid]
+        val def_bid = def_bid_map[birth_lid]
+        val def_idx = def_idx_map[birth_lid]
+        val mid_blocks = _dr_between_blocks(def_bid, denial_block_id, by_id, preds)
+        var region_bids: [i64] = [def_bid]
+        for mb in mid_blocks.keys(): region_bids.push(mb)
+        if denial_block_id != def_bid: region_bids.push(denial_block_id)
+        var aliases: Dict<i64, bool> = {birth_lid: true}
+        var a_changed = true
+        var a_rounds = 0
+        while a_changed and a_rounds < 8:
+            a_changed = false
+            a_rounds = a_rounds + 1
+            for rbid in region_bids:
+                val rblk: MirBlock = by_id[rbid]
+                val lo = if rbid == def_bid: def_idx + 1 else: 0
+                val hi = if rbid == denial_block_id: denial_index else: rblk.instructions.len()
+                var idx = lo
+                while idx < hi:
+                    match rblk.instructions[idx].kind:
+                        case MirInstKind.Copy(dst, src):
+                            if aliases.contains_key(src.id) and not aliases.contains_key(dst.id):
+                                aliases[dst.id] = true
+                                a_changed = true
+                        case MirInstKind.Move(dst, src):
+                            if aliases.contains_key(src.id) and not aliases.contains_key(dst.id):
+                                aliases[dst.id] = true
+                                a_changed = true
+                        case MirInstKind.Bitcast(dst, op, _) | MirInstKind.Cast(dst, op, _):
+                            val src_id = _dr_operand_local(op)
+                            if src_id >= 0 and aliases.contains_key(src_id) and not aliases.contains_key(dst.id):
+                                aliases[dst.id] = true
+                                a_changed = true
+                        case _: ()
+                    idx = idx + 1
+        var skip_birth = false
+        for a in aliases.keys():
+            if a_tracked.contains_key(a) or cleanup_used.contains_key(a):
+                skip_birth = true
+                break
+        if skip_birth:
+            continue
+        var escaped = false
+        var sole_agg_dest = -1
+        var agg_escape_count = 0
+        for rbid in region_bids:
+            val rblk: MirBlock = by_id[rbid]
+            val lo = if rbid == def_bid: def_idx + 1 else: 0
+            val hi = if rbid == denial_block_id: denial_index else: rblk.instructions.len()
+            var idx = lo
+            while idx < hi:
+                val inst = rblk.instructions[idx]
+                var uses: Dict<i64, bool> = {}
+                _dr_collect_inst_uses(inst.kind, uses)
+                var touches = false
+                for u in uses.keys():
+                    if aliases.contains_key(u):
+                        touches = true
+                        break
+                if touches:
+                    val safe = match inst.kind:
+                        case MirInstKind.Copy(_, _): true
+                        case MirInstKind.Move(_, _): true
+                        case MirInstKind.Bitcast(_, _, _): true
+                        case MirInstKind.Cast(_, _, _): true
+                        case MirInstKind.GetField(_, _, _): true
+                        case MirInstKind.SetField(_, _, value):
+                            not aliases.contains_key(_dr_operand_local(value))
+                        case MirInstKind.Call(_, _, _):
+                            val cname = _dr_call_callee_name(inst.kind)
+                            cname.starts_with("__simple_field_access|") or (bkind == 2 and _dr_is_borrowing_string_callee(cname))
+                        case _: false
+                    if not safe:
+                        match inst.kind:
+                            case MirInstKind.Aggregate(agg_d, AggregateKind.Struct(_), _):
+                                if bkind == 1 and cand_kinds.contains_key(agg_d.id):
+                                    agg_escape_count = agg_escape_count + 1
+                                    sole_agg_dest = agg_d.id
+                                else:
+                                    escaped = true
+                            case _:
+                                escaped = true
+                        if escaped:
+                            break
+                idx = idx + 1
+            if escaped:
+                break
+            if rbid != denial_block_id:
+                match rblk.terminator:
+                    case MirTerminator.Ret(Some(op)):
+                        if aliases.contains_key(_dr_operand_local(op)):
+                            escaped = true
+                    case MirTerminator.CallTerminator(_, callee, args, _, _, _, _):
+                        if aliases.contains_key(_dr_operand_local(callee)):
+                            escaped = true
+                        for aop in args:
+                            if aliases.contains_key(_dr_operand_local(aop)):
+                                escaped = true
+                    case _: ()
+            if escaped:
+                break
+        if escaped:
+            continue
+        if agg_escape_count > 0:
+            if agg_escape_count == 1 and sole_agg_dest >= 0:
+                struct_only_in_agg[birth_lid] = sole_agg_dest
+            continue
+        live_births.push(AopFreshBirthReleaseV1(local_id: birth_lid, kind: bkind, inner_fields: []))
+
+    var final_births: [AopFreshBirthReleaseV1] = []
+    var bi = live_births.len() - 1
+    while bi >= 0:
+        val b = live_births[bi]
+        bi = bi - 1
+        var inners: [i64] = []
+        if b.kind == 1 and cand_struct_ops.contains_key(b.local_id):
+            val op_lids: [i64] = cand_struct_ops[b.local_id]
+            var fi = 0
+            while fi < op_lids.len():
+                val olid = op_lids[fi]
+                if olid >= 0 and (struct_only_in_agg.get(olid) ?? -1) == b.local_id:
+                    inners.push(fi)
+                fi = fi + 1
+        final_births.push(AopFreshBirthReleaseV1(local_id: b.local_id, kind: b.kind, inner_fields: inners))
+
+    AopDenialReleasePlanV1(
+        region_sites: live_regions,
+        single_calls: live_single_calls,
+        fresh_births: final_births
+    )
+
+# ============================================================================
+# Release Emission on Denial Exit Chain
+# ============================================================================
+
+fn _dr_temp(id: i64, type_: MirType) -> MirLocal:
+    MirLocal(id: LocalId(id: id), name: None, type_: type_, kind: LocalKind.Temp, is_ghost: false)
+
+fn _dr_remap_local(loc: LocalId, lmap: Dict<i64, LocalId>) -> LocalId:
+    if lmap.contains_key(loc.id): lmap[loc.id] else: loc
+
+fn _dr_remap_operand(op: MirOperand, lmap: Dict<i64, LocalId>) -> MirOperand:
+    match op.kind:
+        case MirOperandKind.Copy(loc):
+            if lmap.contains_key(loc.id): MirOperand(..op, kind: MirOperandKind.Copy(lmap[loc.id])) else: op
+        case MirOperandKind.Move(loc):
+            if lmap.contains_key(loc.id): MirOperand(..op, kind: MirOperandKind.Move(lmap[loc.id])) else: op
+        case _: op
+
+fn _dr_remap_inst(inst: MirInst, lmap: Dict<i64, LocalId>) -> MirInst:
+    val new_kind = match inst.kind:
+        case MirInstKind.Const(d, v, t): MirInstKind.Const(_dr_remap_local(d, lmap), v, t)
+        case MirInstKind.Copy(d, s): MirInstKind.Copy(_dr_remap_local(d, lmap), _dr_remap_local(s, lmap))
+        case MirInstKind.Move(d, s): MirInstKind.Move(_dr_remap_local(d, lmap), _dr_remap_local(s, lmap))
+        case MirInstKind.BinOp(d, op, l, r):
+            MirInstKind.BinOp(_dr_remap_local(d, lmap), op, _dr_remap_operand(l, lmap), _dr_remap_operand(r, lmap))
+        case MirInstKind.UnaryOp(d, op, x):
+            MirInstKind.UnaryOp(_dr_remap_local(d, lmap), op, _dr_remap_operand(x, lmap))
+        case MirInstKind.Cast(d, x, t):
+            MirInstKind.Cast(_dr_remap_local(d, lmap), _dr_remap_operand(x, lmap), t)
+        case MirInstKind.Bitcast(d, x, t):
+            MirInstKind.Bitcast(_dr_remap_local(d, lmap), _dr_remap_operand(x, lmap), t)
+        case MirInstKind.GetField(d, b, f):
+            MirInstKind.GetField(_dr_remap_local(d, lmap), _dr_remap_operand(b, lmap), f)
+        case MirInstKind.Load(d, p):
+            MirInstKind.Load(_dr_remap_local(d, lmap), _dr_remap_operand(p, lmap))
+        case MirInstKind.Call(dest, callee, args):
+            val nd = if val d = dest: Some(_dr_remap_local(d, lmap)) else: None
+            var nargs: [MirOperand] = []
+            for a in args: nargs.push(_dr_remap_operand(a, lmap))
+            MirInstKind.Call(nd, _dr_remap_operand(callee, lmap), nargs)
+        case _: inst.kind
+    MirInst(kind: new_kind, span: None)
+
+fn _dr_remap_block_id(bid: BlockId, bmap: Dict<i64, BlockId>) -> BlockId:
+    if bmap.contains_key(bid.id): bmap[bid.id] else: bid
+
+fn _dr_remap_terminator(term: MirTerminator, lmap: Dict<i64, LocalId>, bmap: Dict<i64, BlockId>) -> MirTerminator:
+    match term:
+        case MirTerminator.Goto(t): MirTerminator.Goto(_dr_remap_block_id(t, bmap))
+        case MirTerminator.If(c, t, e):
+            MirTerminator.If(_dr_remap_operand(c, lmap), _dr_remap_block_id(t, bmap), _dr_remap_block_id(e, bmap))
+        case _: term
+
+fn _dr_emit_guarded_struct_free(target_local: LocalId, inner_fields: [i64],
+        init_state: AopDenialChainStateV1) -> AopDenialChainStateV1:
+    var state = init_state
+    val word = LocalId(id: state.next_local)
+    val untag_mask = LocalId(id: state.next_local + 1)
+    val untagged = LocalId(id: state.next_local + 2)
+    val zero = LocalId(id: state.next_local + 3)
+    val non_null = LocalId(id: state.next_local + 4)
+    val special_mask = LocalId(id: state.next_local + 5)
+    val special_bits = LocalId(id: state.next_local + 6)
+    val tag_ok = LocalId(id: state.next_local + 7)
+    val should_free = LocalId(id: state.next_local + 8)
+    val untagged_ptr = LocalId(id: state.next_local + 9)
+    state.next_local = state.next_local + 10
+    val ptr_i8 = MirType.ptr(MirType(kind: MirTypeKind.I8), false)
+    state.slots.push(_dr_temp(word.id, MirType.i64()))
+    state.slots.push(_dr_temp(untag_mask.id, MirType.i64()))
+    state.slots.push(_dr_temp(untagged.id, MirType.i64()))
+    state.slots.push(_dr_temp(zero.id, MirType.i64()))
+    state.slots.push(_dr_temp(non_null.id, MirType.bool()))
+    state.slots.push(_dr_temp(special_mask.id, MirType.i64()))
+    state.slots.push(_dr_temp(special_bits.id, MirType.i64()))
+    state.slots.push(_dr_temp(tag_ok.id, MirType.bool()))
+    state.slots.push(_dr_temp(should_free.id, MirType.bool()))
+    state.slots.push(_dr_temp(untagged_ptr.id, ptr_i8))
+
+    state.chain_insts.push(MirInst(kind: MirInstKind.Bitcast(word, MirOperand(kind: MirOperandKind.Copy(target_local)), MirType.i64()), span: None))
+    state.chain_insts.push(MirInst(kind: MirInstKind.Const(untag_mask, MirConstValue.Int(-8), MirType.i64()), span: None))
+    state.chain_insts.push(MirInst(kind: MirInstKind.BinOp(untagged, MirBinOp.BitAnd, MirOperand(kind: MirOperandKind.Copy(word)), MirOperand(kind: MirOperandKind.Copy(untag_mask))), span: None))
+    state.chain_insts.push(MirInst(kind: MirInstKind.Const(zero, MirConstValue.Int(0), MirType.i64()), span: None))
+    state.chain_insts.push(MirInst(kind: MirInstKind.BinOp(non_null, MirBinOp.Ne, MirOperand(kind: MirOperandKind.Copy(untagged)), MirOperand(kind: MirOperandKind.Copy(zero))), span: None))
+    state.chain_insts.push(MirInst(kind: MirInstKind.Const(special_mask, MirConstValue.Int(6), MirType.i64()), span: None))
+    state.chain_insts.push(MirInst(kind: MirInstKind.BinOp(special_bits, MirBinOp.BitAnd, MirOperand(kind: MirOperandKind.Copy(word)), MirOperand(kind: MirOperandKind.Copy(special_mask))), span: None))
+    state.chain_insts.push(MirInst(kind: MirInstKind.BinOp(tag_ok, MirBinOp.Eq, MirOperand(kind: MirOperandKind.Copy(special_bits)), MirOperand(kind: MirOperandKind.Copy(zero))), span: None))
+    state.chain_insts.push(MirInst(kind: MirInstKind.BinOp(should_free, MirBinOp.BitAnd, MirOperand(kind: MirOperandKind.Copy(non_null)), MirOperand(kind: MirOperandKind.Copy(tag_ok))), span: None))
+
+    val free_id = BlockId(id: state.next_block)
+    val done_id = BlockId(id: state.next_block + 1)
+    state.next_block = state.next_block + 2
+    state.new_blocks.push(MirBlock(
+        id: state.chain_block_id,
+        label: Some(state.chain_label),
+        instructions: state.chain_insts,
+        terminator: MirTerminator.If(MirOperand(kind: MirOperandKind.Copy(should_free)), free_id, done_id)
+    ))
+
+    var inner_state = AopDenialChainStateV1(
+        chain_block_id: free_id,
+        chain_label: "aop_deny_rel_{free_id.id}",
+        chain_insts: [],
+        next_local: state.next_local,
+        next_block: state.next_block,
+        slots: state.slots,
+        new_blocks: state.new_blocks
+    )
+    for fi in inner_fields:
+        val inner_word = LocalId(id: inner_state.next_local)
+        inner_state.next_local = inner_state.next_local + 1
+        inner_state.slots.push(_dr_temp(inner_word.id, MirType.i64()))
+        inner_state.chain_insts.push(MirInst(kind: MirInstKind.GetField(inner_word, MirOperand(kind: MirOperandKind.Copy(target_local)), fi), span: None))
+        inner_state = _dr_emit_guarded_struct_free(inner_word, [], inner_state)
+    val free_type = MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+        params: [ptr_i8], return_type: MirType.unit(), is_variadic: false, params_known: true)))
+    val free_fn = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_free"), free_type), call_origin: MirCallOrigin.Runtime)
+    inner_state.chain_insts.push(MirInst(kind: MirInstKind.Cast(untagged_ptr, MirOperand(kind: MirOperandKind.Copy(untagged)), ptr_i8), span: None))
+    inner_state.chain_insts.push(MirInst(kind: MirInstKind.Call(None, free_fn, [MirOperand(kind: MirOperandKind.Copy(untagged_ptr))]), span: None))
+    inner_state.new_blocks.push(MirBlock(
+        id: inner_state.chain_block_id,
+        label: Some(inner_state.chain_label),
+        instructions: inner_state.chain_insts,
+        terminator: MirTerminator.Goto(done_id)
+    ))
+    AopDenialChainStateV1(
+        chain_block_id: done_id,
+        chain_label: "aop_denied_rel_done_{done_id.id}",
+        chain_insts: [],
+        next_local: inner_state.next_local,
+        next_block: inner_state.next_block,
+        slots: inner_state.slots,
+        new_blocks: inner_state.new_blocks
+    )
+
+fn aop_emit_denial_releases_v1(plan: AopDenialReleasePlanV1, by_id: Dict<i64, MirBlock>,
+        local_types: Dict<i64, MirType>, init_state: AopDenialChainStateV1) -> AopDenialChainStateV1:
+    var state = init_state
+    for site in plan.region_sites:
+        val region = _dr_collect_region_blocks(site, by_id)
+        if region.len() == 0:
+            continue
+        val hblk: MirBlock = by_id[site.header_block_id]
+        var lmap: Dict<i64, LocalId> = {}
+        var hi = site.header_inst_idx
+        while hi < hblk.instructions.len():
+            val d = _dr_inst_def_local(hblk.instructions[hi].kind)
+            if d >= 0 and not lmap.contains_key(d):
+                val nl = LocalId(id: state.next_local)
+                state.next_local = state.next_local + 1
+                lmap[d] = nl
+                val lt = if local_types.contains_key(d): local_types[d] else: MirType.i64()
+                state.slots.push(_dr_temp(nl.id, lt))
+            hi = hi + 1
+        for rbid in region:
+            val rblk: MirBlock = by_id[rbid]
+            for rinst in rblk.instructions:
+                val d = _dr_inst_def_local(rinst.kind)
+                if d >= 0 and not lmap.contains_key(d):
+                    val nl = LocalId(id: state.next_local)
+                    state.next_local = state.next_local + 1
+                    lmap[d] = nl
+                    val lt = if local_types.contains_key(d): local_types[d] else: MirType.i64()
+                    state.slots.push(_dr_temp(nl.id, lt))
+        val next_chain_id = BlockId(id: state.next_block)
+        state.next_block = state.next_block + 1
+        var bmap: Dict<i64, BlockId> = {site.done_block_id: next_chain_id}
+        for rbid in region:
+            val nb = BlockId(id: state.next_block)
+            state.next_block = state.next_block + 1
+            bmap[rbid] = nb
+        hi = site.header_inst_idx
+        while hi < hblk.instructions.len():
+            state.chain_insts.push(_dr_remap_inst(hblk.instructions[hi], lmap))
+            hi = hi + 1
+        val header_term = _dr_remap_terminator(hblk.terminator, lmap, bmap)
+        state.new_blocks.push(MirBlock(
+            id: state.chain_block_id,
+            label: Some(state.chain_label),
+            instructions: state.chain_insts,
+            terminator: header_term
+        ))
+        for rbid in region:
+            val rblk: MirBlock = by_id[rbid]
+            var cinsts: [MirInst] = []
+            for rinst in rblk.instructions:
+                cinsts.push(_dr_remap_inst(rinst, lmap))
+            val cterm = _dr_remap_terminator(rblk.terminator, lmap, bmap)
+            val nb = bmap[rbid]
+            state.new_blocks.push(MirBlock(id: nb, label: Some("aop_deny_rel_{nb.id}"), instructions: cinsts, terminator: cterm))
+        state.chain_block_id = next_chain_id
+        state.chain_label = "aop_denied_rel_done_{next_chain_id.id}"
+        state.chain_insts = []
+
+    for sc in plan.single_calls:
+        var lmap: Dict<i64, LocalId> = {}
+        val d = _dr_inst_def_local(sc.inst.kind)
+        if d >= 0:
+            val nl = LocalId(id: state.next_local)
+            state.next_local = state.next_local + 1
+            lmap[d] = nl
+            val lt = if local_types.contains_key(d): local_types[d] else: MirType.i64()
+            state.slots.push(_dr_temp(nl.id, lt))
+        state.chain_insts.push(_dr_remap_inst(sc.inst, lmap))
+
+    for birth in plan.fresh_births:
+        if birth.kind == 1:
+            state = _dr_emit_guarded_struct_free(LocalId(id: birth.local_id), birth.inner_fields, state)
+        elif birth.kind == 2:
+            val str_free_ty = MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+                params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false, params_known: true)))
+            val str_free_fn = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_string_free"), str_free_ty), call_origin: MirCallOrigin.Runtime)
+            val unused = LocalId(id: state.next_local)
+            state.next_local = state.next_local + 1
+            state.slots.push(_dr_temp(unused.id, MirType.i64()))
+            state.chain_insts.push(MirInst(kind: MirInstKind.Call(Some(unused), str_free_fn, [MirOperand(kind: MirOperandKind.Copy(LocalId(id: birth.local_id)))]), span: None))
+        elif birth.kind == 3:
+            val arr_free_ty = MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+                params: [MirType.i64()], return_type: MirType.unit(), is_variadic: false, params_known: true)))
+            val arr_free_fn = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_array_free"), arr_free_ty), call_origin: MirCallOrigin.Runtime)
+            state.chain_insts.push(MirInst(kind: MirInstKind.Call(None, arr_free_fn, [MirOperand(kind: MirOperandKind.Copy(LocalId(id: birth.local_id)))]), span: None))
+    state
+
+export AopFreshCalleesV1, aop_fresh_callees_empty_v1, aop_fresh_struct_callees_v1
+export AopReleaseRegionSiteV1, AopSingleCallReleaseV1, AopFreshBirthReleaseV1, AopDenialReleasePlanV1
+export AopDenialChainStateV1, aop_plan_denial_releases_v1, aop_emit_denial_releases_v1

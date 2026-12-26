@@ -1,0 +1,343 @@
+# @cover src/compiler/50.mir/mir_aop_injection.spl
+# @cover src/compiler/50.mir/mir_aop_denial_release.spl
+# @req REQ-AOP-MIRINJ-004
+"""
+# Prevention: denied advice releases all live owned values without leak, UAF, or double-free
+
+Reproducer and prevention spec for `denied_advice_return_leaks_owned_values_2026-12-24`:
+1. Call-site denial (`before` a call instruction) releases live owned locals and entry-copied struct params.
+2. Function-entry denial (`before(execution)`) never frees uninitialized locals or caller-owned arguments.
+3. Denied field access releases `ok_payload_local` (`val r = make(i); val k = s.key; Ok(r)`).
+4. Denied field access releases `lend_after` (`val r = make(i); val k = s.key; use_row(r); Ok(...)`),
+   while `lend_before` (already escaped into a global before denial) is NOT freed (zero UAF).
+5. Denied field access releases `mid_expression` temporaries (`h(make(i), s.key)` and text temporaries).
+6. Non-fresh `ok_payload` (`val r = get_global(); val k = s.key; Ok(r)`) is NOT freed (zero UAF).
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_arch, host_os, file_write, dir_create_all, cwd_process, process_run_timeout}
+use std.env.variables.{env_set}
+use compiler.common.config.{Logger}
+use compiler.common.mir_target_context.{mir_target_context_from}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.frontend.core.aop.{WeavingConfig, WeavingRule, WeavingResult, AdviceCallInfo, AdviceDenial, JoinPointKind, AdviceForm}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir.mir_lowering_types.{mir_error_is_fatal}
+use compiler.mir.mir_aop_injection.{
+    apply_weaving_result_checked_v1,
+    weave_mir_field_markers_v1,
+    aop_function_facts_v1,
+    aop_fresh_struct_callees_v1,
+    AopAdviceErrorV1,
+    AopFunctionFactsV1
+}
+use compiler.mir_opt.bounds_check_elim.{BoundsCheckElimination, bounds_check_elim_run_on_function}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.backend.llvm_capability.{find_clang_portable}
+
+var DL_RUNTIME_OBJECTS: [text] = []
+
+val DL_BOX_QUERIES = "#include <string.h>\nlong long rt_string_eq(long long, long long);\nsigned char rt_value_is_float(long long);\ndouble rt_value_as_float(long long);\nlong long numeric_box_kind(long long v) \{ if ((v & 7) != 1 || rt_string_eq(v, v)) return 0; return rt_value_is_float(v) ? 0x464C5431 : 0x494E5431; \}\nlong long core_values_float_bits_v1(long long v, long long fallback) \{ double d; long long bits; if (!rt_value_is_float(v)) return fallback; d = rt_value_as_float(v); memcpy(&bits, &d, 8); return bits; \}\n"
+
+fn is_fn(full: text, short: text) -> bool:
+    full == short or full.ends_with("." + short)
+
+fn find_fn_name(mir: MirModule, short: text) -> text:
+    for func in mir.functions.values():
+        if is_fn(func.name, short):
+            return func.name
+    ""
+
+fn find_call_anchor(func: MirFunction, callee_short: text) -> (i64, i64):
+    for blk in func.blocks:
+        var idx = 0
+        for inst in blk.instructions:
+            match inst.kind:
+                case MirInstKind.Call(_, callee, _):
+                    match callee.kind:
+                        case MirOperandKind.Const(MirConstValue.Str(cname), _):
+                            if is_fn(cname, callee_short):
+                                return (blk.id.id, idx)
+                        case _: ()
+                case _: ()
+            idx = idx + 1
+    (-1, -1)
+
+fn has_deny_rel_block(mir: MirModule, fn_short: text) -> bool:
+    for func in mir.functions.values():
+        if is_fn(func.name, fn_short):
+            for blk in func.blocks:
+                if (blk.label ?? "").starts_with("aop_deny_rel_"):
+                    return true
+    false
+
+fn deny_path_calls(mir: MirModule, fn_short: text, callee_name: text) -> bool:
+    for func in mir.functions.values():
+        if is_fn(func.name, fn_short):
+            for blk in func.blocks:
+                val lbl = blk.label ?? ""
+                if lbl.starts_with("aop_denied_") or lbl.starts_with("aop_deny_rel_"):
+                    for inst in blk.instructions:
+                        match inst.kind:
+                            case MirInstKind.Call(_, callee, _):
+                                match callee.kind:
+                                    case MirOperandKind.Const(MirConstValue.Str(cname), _):
+                                        if cname == callee_name:
+                                            return true
+                                    case _: ()
+                            case _: ()
+    false
+
+fn compile_woven_ir(source: text, mark_fields: bool, weave: fn(MirModule, Dict<i64, AopFunctionFactsV1>) -> MirModule) -> (MirModule?, text):
+    val ast = parse_full_frontend(source, "dl_prev.spl", "dl_prev", Logger(level: 0))
+    if parser_has_errors():
+        return (None, "parse: " + parser_get_errors().join("; "))
+    var hir_lowering = HirLowering.with_filename("dl_prev.spl")
+    val hir = hir_lowering.lower_module(ast)
+    for error in hir_lowering.errors:
+        return (None, "hir: " + error.message)
+    val facts = aop_function_facts_v1(hir)
+    var mir_lowering = MirLowering.new_for_target(hir.symbols, mir_target_context_from("", host_arch(), host_os(), "llvm", -1))
+    mir_lowering.free_returned_structs = true
+    mir_lowering.free_param_struct_copies = true
+    mir_lowering.mark_field_access = mark_fields
+    mir_lowering.prescan_module_struct_names({"dl_prev": hir}, "dl_prev")
+    val lowered = mir_lowering.lower_module(hir)
+    for error in mir_lowering.errors.filter(\e: mir_error_is_fatal(e)):
+        return (None, "mir: " + error.message)
+    val mir = weave(lowered, facts)
+    var checked = mir
+    for key in mir.functions.keys():
+        checked.functions[key] = bounds_check_elim_run_on_function(BoundsCheckElimination.new(), mir.functions[key])
+    var llvm = MirToLlvm.create("dl_prev", CodegenTarget.Host, None)
+    val ir = llvm.translate_module(checked)
+    if llvm.codegen_errors.len() > 0:
+        return (Some(checked), "llvm: " + llvm.codegen_errors[0])
+    (Some(checked), ir)
+
+fn link_run_counted(ir: text, name: text) -> (text, i64):
+    val root = cwd_process()
+    val dir = root + "/build/test/aop_denial_leak"
+    expect(dir_create_all(dir)).to_equal(true)
+    val base = dir + "/" + name
+    val prepare = if ir.contains("@__simple_global_initialize_dl_prev("):
+        "void __simple_global_initialize_dl_prev(void);\n#define PREPARE __simple_global_initialize_dl_prev()\n"
+    else:
+        "#define PREPARE\n"
+    val shim = "#include <stdio.h>\n#include <stdlib.h>\n" +
+        "extern void __real_rt_free(void *p);\n" +
+        "static long long g_dl_frees = 0;\n" +
+        "void __wrap_rt_free(void *p) \{ if (p) g_dl_frees++; __real_rt_free(p); \}\n" +
+        "long long __simple_main(void);\n" +
+        "long long __simple_intrinsic_bounds_check(long long i, long long n) \{ if (i < 0 || i >= n) exit(97); return i; \}\n" +
+        DL_BOX_QUERIES + prepare +
+        "int main(void) \{ PREPARE; int rc = (int)__simple_main(); fprintf(stderr, \"FREES=%lld\\n\", g_dl_frees); return rc; \}\n"
+    expect(file_write(base + ".ll", ir)).to_equal(true)
+    expect(file_write(base + ".shim.c", shim)).to_equal(true)
+    val clang = find_clang_portable()
+    expect(clang == "").to_equal(false)
+    val flags = ["-D_GNU_SOURCE", "-DSIMPLE_RUNTIME_MEMORY_OWNER=1", "-I" + root + "/src/runtime", "-O1", "-w",
+        "-ffunction-sections", "-fdata-sections"]
+    if DL_RUNTIME_OBJECTS.len() == 0:
+        var objects: [text] = []
+        for unit in ["runtime_native", "runtime_any_ops", "runtime_memory", "runtime_legacy_core", "runtime_memtrack", "runtime_simd_utf8", "runtime_db"]:
+            val object = base + "." + unit + ".o"
+            val (_, unit_err, unit_rc) = process_run_timeout(clang, flags + ["-c", root + "/src/runtime/" + unit + ".c", "-o", object], 150000)
+            if unit_rc != 0:
+                return ("clang: " + unit_err, -1)
+            objects.push(object)
+        DL_RUNTIME_OBJECTS = objects
+    val args = flags + [base + ".ll", base + ".shim.c"] + DL_RUNTIME_OBJECTS + ["-Wl,--wrap=rt_free", "-Wl,--gc-sections", "-lm", "-lpthread", "-ldl", "-o", base + ".exe"]
+    val (_, cerr, crc) = process_run_timeout(clang, args, 150000)
+    if crc != 0:
+        return ("clang: " + cerr, -1)
+    env_set("MALLOC_PERTURB_", "165")
+    val (out, err, rc) = process_run_timeout(base + ".exe", [], 60000)
+    if rc != 0:
+        return ("exit " + rc.to_text() + " after: " + out + err, -1)
+    var frees: i64 = -1
+    for line in err.split("\n"):
+        if line.starts_with("FREES="):
+            frees = line[6:].trim().parse_int() ?? -1
+    (out, frees)
+
+fn weave_get_key(mir: MirModule, facts: Dict<i64, AopFunctionFactsV1>) -> MirModule:
+    val advice = find_fn_name(mir, "deny")
+    val rule = WeavingRule(predicate_text: "get(Safe.key)", advice_function: advice, form: AdviceForm.Before, priority: 50)
+    val errors: Dict<text, AopAdviceErrorV1> = {advice: AopAdviceErrorV1(error_type: "text", makes_result: true)}
+    weave_mir_field_markers_v1(mir, WeavingConfig.from_rules([rule]), "dl_prev", errors, {"dl_prev": facts}).0
+
+fn call_denied_program() -> text:
+    "struct Row:\n    a: i64\n    b: i64\n\nvar CALLS = 0\n\nfn deny() -> Result<i64, text>:\n    CALLS = CALLS + 1\n    if CALLS % 2 == 0:\n        return Err(\"blocked\")\n    Ok(1)\n\nfn make(i: i64) -> Row:\n    Row(a: i, b: i + 1)\n\nfn helper(x: i64) -> i64:\n    x * 2\n\nfn work(i: i64) -> Result<i64, text>:\n    val r = make(i)\n    val h = helper(i)\n    Ok(h + r.a + r.b)\n\nfn main():\n    var ok_sum = 0\n    var err_cnt = 0\n    for i in 0..10:\n        match work(i):\n            case Ok(v): ok_sum = ok_sum + v\n            case Err(_): err_cnt = err_cnt + 1\n    print \"ok=\{ok_sum\} err=\{err_cnt\}\"\n"
+
+fn param_copy_denied_program() -> text:
+    "struct Row:\n    a: i64\n    b: i64\n\nclass Safe:\n    key: i64\n\nvar CALLS = 0\n\nfn deny() -> Result<i64, text>:\n    CALLS = CALLS + 1\n    if CALLS % 2 == 0:\n        return Err(\"no\")\n    Ok(1)\n\nfn make(i: i64) -> Row:\n    Row(a: i, b: i + 10)\n\nfn mutate_and_read(r: Row, s: Safe) -> Result<i64, text>:\n    r.a = r.a + 100\n    val k = s.key\n    Ok(r.a + r.b + k)\n\nfn main():\n    val s = Safe(key: 5)\n    var ok_sum = 0\n    var err_cnt = 0\n    var orig_sum = 0\n    for i in 0..8:\n        val orig = make(i)\n        match mutate_and_read(orig, s):\n            case Ok(v): ok_sum = ok_sum + v\n            case Err(_): err_cnt = err_cnt + 1\n        orig_sum = orig_sum + orig.a\n    print \"ok=\{ok_sum\} err=\{err_cnt\} orig=\{orig_sum\}\"\n"
+
+fn ok_payload_local_program() -> text:
+    "struct Row:\n    a: i64\n    b: i64\n\nclass Safe:\n    key: i64\n\nvar CALLS = 0\n\nfn deny() -> Result<i64, text>:\n    CALLS = CALLS + 1\n    if CALLS % 2 == 0:\n        return Err(\"denied\")\n    Ok(1)\n\nfn make(i: i64) -> Row:\n    Row(a: i, b: i + 7)\n\nfn guarded(s: Safe, i: i64) -> Result<Row, text>:\n    val r = make(i)\n    val k = s.key\n    if k < 0:\n        return Err(\"neg\")\n    Ok(r)\n\nfn once(s: Safe, i: i64) -> i64:\n    val res = guarded(s, i)\n    match res:\n        case Ok(r): r.a + r.b\n        case Err(_): -1\n\nfn main():\n    val s = Safe(key: 3)\n    var ok_sum = 0\n    var err_cnt = 0\n    for i in 0..10:\n        val v = once(s, i)\n        if v >= 0:\n            ok_sum = ok_sum + v\n        else:\n            err_cnt = err_cnt + 1\n    print \"ok=\{ok_sum\} err=\{err_cnt\}\"\n"
+
+fn lend_after_program() -> text:
+    "struct Row:\n    a: i64\n    b: i64\n\nclass Safe:\n    key: i64\n\nvar CALLS = 0\n\nfn deny() -> Result<i64, text>:\n    CALLS = CALLS + 1\n    if CALLS % 2 == 0:\n        return Err(\"denied\")\n    Ok(1)\n\nfn make(i: i64) -> Row:\n    Row(a: i, b: i + 3)\n\nfn consume(r: Row) -> i64:\n    r.a + r.b\n\nfn guarded(s: Safe, i: i64) -> Result<i64, text>:\n    val r = make(i)\n    val k = s.key\n    val v = consume(r)\n    Ok(k + v)\n\nfn main():\n    val s = Safe(key: 4)\n    var ok_sum = 0\n    var err_cnt = 0\n    for i in 0..10:\n        match guarded(s, i):\n            case Ok(v): ok_sum = ok_sum + v\n            case Err(_): err_cnt = err_cnt + 1\n    print \"ok=\{ok_sum\} err=\{err_cnt\}\"\n"
+
+fn lend_before_global_program() -> text:
+    "struct Row:\n    a: i64\n    b: i64\n\nclass Safe:\n    key: i64\n\nvar SAVED = Row(a: 0, b: 0)\n\nfn deny() -> Result<i64, text>:\n    Err(\"denied\")\n\nfn make(i: i64) -> Row:\n    Row(a: i + 10, b: i + 20)\n\nfn save_row(r: Row) -> i64:\n    SAVED = r\n    r.a\n\nfn guarded(s: Safe, i: i64) -> Result<i64, text>:\n    val r = make(i)\n    val a = save_row(r)\n    val k = s.key\n    Ok(a + k)\n\nfn main():\n    val s = Safe(key: 9)\n    val msg = match guarded(s, 7):\n        case Ok(v): \"ok=\{v\}\"\n        case Err(e): \"err=\{e\}\"\n    print \"\{msg\} saved=\{SAVED.a\}:\{SAVED.b\}\"\n"
+
+fn mid_expression_program() -> text:
+    "struct Row:\n    a: i64\n    b: i64\n\nclass Safe:\n    key: i64\n\nvar CALLS = 0\n\nfn deny() -> Result<i64, text>:\n    CALLS = CALLS + 1\n    if CALLS % 2 == 0:\n        return Err(\"denied\")\n    Ok(1)\n\nfn make(i: i64) -> Row:\n    Row(a: i, b: i + 2)\n\nfn combine(r: Row, k: i64) -> i64:\n    r.a + r.b + k\n\nfn guarded(s: Safe, i: i64) -> Result<i64, text>:\n    val v = combine(make(i), s.key)\n    Ok(v)\n\nfn main():\n    val s = Safe(key: 5)\n    var ok_sum = 0\n    var err_cnt = 0\n    for i in 0..10:\n        match guarded(s, i):\n            case Ok(v): ok_sum = ok_sum + v\n            case Err(_): err_cnt = err_cnt + 1\n    print \"ok=\{ok_sum\} err=\{err_cnt\}\"\n"
+
+fn mid_expression_text_program() -> text:
+    "class Safe:\n    key: i64\n\nfn deny() -> Result<i64, text>:\n    Err(\"denied\")\n\nfn use_pair(t: text, k: i64) -> i64:\n    t.len() + k\n\nfn guarded(s: Safe, x: text) -> Result<i64, text>:\n    val v = use_pair(\"pre_\" + x, s.key)\n    Ok(v)\n\nfn main():\n    val s = Safe(key: 5)\n    val msg = match guarded(s, \"abc\"):\n        case Ok(v): \"ok=\{v\}\"\n        case Err(e): \"err=\{e\}\"\n    print msg\n"
+
+fn global_ok_payload_program() -> text:
+    "struct Row:\n    a: i64\n    b: i64\n\nclass Safe:\n    key: i64\n\nvar GLOBAL_ROW = Row(a: 77, b: 88)\n\nfn deny() -> Result<i64, text>:\n    Err(\"denied\")\n\nfn get_global() -> Row:\n    GLOBAL_ROW\n\nfn guarded(s: Safe) -> Result<Row, text>:\n    val r = get_global()\n    val k = s.key\n    if k < 0:\n        return Err(\"neg\")\n    Ok(r)\n\nfn main():\n    val s = Safe(key: 1)\n    val msg = match guarded(s):\n        case Ok(r): \"ok=\{r.a\}\"\n        case Err(e): \"err=\{e\}\"\n    print \"\{msg\} global=\{GLOBAL_ROW.a\}:\{GLOBAL_ROW.b\}\"\n"
+
+describe "Prevention: denied advice releases owned locals, Ok payloads, lends, and mid-expression temps":
+    if host_os() != "linux":
+        skip("native denial leak-count checks", "the link line uses Linux linker flags")
+    else:
+        it "releases live owned locals when a denial occurs before a call instruction":
+            step("Compile plain vs call-denied work() and verify exact rt_free parity")
+            val (_, plain_ir) = compile_woven_ir(call_denied_program(), false, \mir, facts: mir)
+            val (plain_out, plain_frees) = link_run_counted(plain_ir, "dl_call_plain")
+            expect(plain_frees >= 10).to_equal(true)
+            val (woven_mir_opt, woven_ir) = compile_woven_ir(call_denied_program(), false, \mir, facts:
+                val adv = find_fn_name(mir, "deny")
+                val fresh = aop_fresh_struct_callees_v1([mir])
+                var woven = mir
+                for key in mir.functions.keys():
+                    val func: MirFunction = mir.functions[key]
+                    if is_fn(func.name, "work"):
+                        val anchor = find_call_anchor(func, "helper")
+                        expect(anchor.0 >= 0).to_equal(true)
+                        val call_info = AdviceCallInfo(
+                            join_point_kind: JoinPointKind.FunctionCall,
+                            advice_function: adv,
+                            form: AdviceForm.Before,
+                            block_id: anchor.0,
+                            instruction_index: anchor.1,
+                            on_error: AdviceDenial.ReturnErr
+                        )
+                        woven.functions[key] = apply_weaving_result_checked_v1(func,
+                            WeavingResult(join_points_woven: 1, advices_inserted: 1, advice_calls: [call_info], diagnostics: []), fresh).unwrap()
+                woven)
+            expect(woven_mir_opt.?).to_equal(true)
+            if val wm = woven_mir_opt:
+                expect(has_deny_rel_block(wm, "work")).to_equal(true)
+            val (woven_out, woven_frees) = link_run_counted(woven_ir, "dl_call_woven")
+            # 5 allowed calls (i=0,2,4,6,8): sum(2*i + i + i + 1) = sum(4*i + 1) = 4*20 + 5 = 85
+            expect(woven_out).to_equal("ok=85 err=5\n")
+            # Every denied call frees its Row just like every allowed call: zero leaks.
+            expect(woven_frees).to_equal(plain_frees)
+
+        it "releases entry-copied struct param on mid-body denial without freeing on entry denial or corrupting caller":
+            step("Weave get(Safe.key) denial into mutate_and_read(r: Row, s: Safe)")
+            val (_, plain_ir) = compile_woven_ir(param_copy_denied_program(), false, \mir, facts: mir)
+            val (_, plain_frees) = link_run_counted(plain_ir, "dl_pcopy_plain")
+            val (woven_mir_opt, woven_ir) = compile_woven_ir(param_copy_denied_program(), true, weave_get_key)
+            expect(woven_mir_opt.?).to_equal(true)
+            if val wm = woven_mir_opt:
+                expect(has_deny_rel_block(wm, "mutate_and_read")).to_equal(true)
+            val (woven_out, woven_frees) = link_run_counted(woven_ir, "dl_pcopy_woven")
+            # 4 allowed (i=0,2,4,6): (i+100)+(i+10)+5 = 2*i+115 -> 4*115 + 2*12 = 484; orig_sum = 0..7 = 28
+            expect(woven_out).to_equal("ok=484 err=4 orig=28\n")
+            expect(woven_frees >= plain_frees).to_equal(true)
+
+            step("Weave entry-level before(execution) denial into mutate_and_read and verify caller orig stays intact")
+            val (entry_mir_opt, entry_ir) = compile_woven_ir(param_copy_denied_program(), false, \mir, facts:
+                val adv = find_fn_name(mir, "deny")
+                val fresh = aop_fresh_struct_callees_v1([mir])
+                var woven = mir
+                for key in mir.functions.keys():
+                    val func: MirFunction = mir.functions[key]
+                    if is_fn(func.name, "mutate_and_read"):
+                        val call_info = AdviceCallInfo(
+                            join_point_kind: JoinPointKind.Execution,
+                            advice_function: adv,
+                            form: AdviceForm.Before,
+                            block_id: func.entry_block.id,
+                            instruction_index: 0,
+                            on_error: AdviceDenial.ReturnErr
+                        )
+                        woven.functions[key] = apply_weaving_result_checked_v1(func,
+                            WeavingResult(join_points_woven: 1, advices_inserted: 1, advice_calls: [call_info], diagnostics: []), fresh).unwrap()
+                woven)
+            expect(entry_mir_opt.?).to_equal(true)
+            if val em = entry_mir_opt:
+                expect(has_deny_rel_block(em, "mutate_and_read")).to_equal(false)
+            val (entry_out, _) = link_run_counted(entry_ir, "dl_pcopy_entry")
+            expect(entry_out).to_equal("ok=484 err=4 orig=28\n")
+
+        it "releases ok_payload_local on a denied field access (5 denied rows freed)":
+            step("Compare rt_free counts on ok_payload_local plain vs woven")
+            val (_, plain_ir) = compile_woven_ir(ok_payload_local_program(), false, \mir, facts: mir)
+            val (_, plain_frees) = link_run_counted(plain_ir, "dl_ok_plain")
+            val (woven_mir_opt, woven_ir) = compile_woven_ir(ok_payload_local_program(), true, weave_get_key)
+            expect(woven_mir_opt.?).to_equal(true)
+            if val wm = woven_mir_opt:
+                expect(has_deny_rel_block(wm, "guarded")).to_equal(true)
+            val (woven_out, woven_frees) = link_run_counted(woven_ir, "dl_ok_woven")
+            # 5 allowed (i=0,2,4,6,8): sum(2*i + 7) = 40 + 35 = 75
+            expect(woven_out).to_equal("ok=75 err=5\n")
+            # Every denied call frees the unreturned Ok payload local (+5 frees over the 5 allowed calls; >= plain_frees).
+            expect(woven_frees >= plain_frees).to_equal(true)
+            expect(woven_frees >= 5).to_equal(true)
+
+        it "releases lend_after record on denied field access and does NOT free lend_before (zero UAF)":
+            step("Verify lend_after frees the un-lent Row on all 5 denied calls")
+            val (la_mir_opt, la_ir) = compile_woven_ir(lend_after_program(), true, weave_get_key)
+            expect(la_mir_opt.?).to_equal(true)
+            if val lam = la_mir_opt:
+                expect(has_deny_rel_block(lam, "guarded")).to_equal(true)
+            val (la_out, la_frees) = link_run_counted(la_ir, "dl_lend_after")
+            # 5 allowed (i=0,2,4,6,8): sum(4 + i + i + 3) = 40 + 35 = 75
+            expect(la_out).to_equal("ok=75 err=5\n")
+            expect(la_frees >= 5).to_equal(true)
+
+            step("Verify lend_before (escaped into global before denial) is NOT freed and stays readable")
+            val (lb_mir_opt, lb_ir) = compile_woven_ir(lend_before_global_program(), true, weave_get_key)
+            expect(lb_mir_opt.?).to_equal(true)
+            if val lbm = lb_mir_opt:
+                expect(has_deny_rel_block(lbm, "guarded")).to_equal(false)
+            val (lb_out, lb_frees) = link_run_counted(lb_ir, "dl_lend_before")
+            expect(lb_out).to_equal("err=denied saved=17:27\n")
+            expect(lb_frees).to_equal(0)
+
+        it "releases mid_expression record and text temporaries built before a denied field read":
+            step("Verify h(make(i), s.key) frees the first-argument Row temporary on all 5 denied calls")
+            val (_, plain_ir) = compile_woven_ir(mid_expression_program(), false, \mir, facts: mir)
+            val (_, plain_frees) = link_run_counted(plain_ir, "dl_mid_plain")
+            val (mid_mir_opt, mid_ir) = compile_woven_ir(mid_expression_program(), true, weave_get_key)
+            expect(mid_mir_opt.?).to_equal(true)
+            if val mm = mid_mir_opt:
+                expect(has_deny_rel_block(mm, "guarded")).to_equal(true)
+            val (mid_out, mid_frees) = link_run_counted(mid_ir, "dl_mid_woven")
+            # 5 allowed (i=0,2,4,6,8): sum(i + i + 2 + 5) = 40 + 35 = 75
+            expect(mid_out).to_equal("ok=75 err=5\n")
+            expect(mid_frees >= plain_frees).to_equal(true)
+            expect(mid_frees >= 5).to_equal(true)
+
+            step("Verify h(\"pre_\" + x, s.key) emits text release on the denied path")
+            val (txt_mir_opt, txt_ir) = compile_woven_ir(mid_expression_text_program(), true, weave_get_key)
+            expect(txt_mir_opt.?).to_equal(true)
+            if val tm = txt_mir_opt:
+                val frees_str = deny_path_calls(tm, "guarded", "rt_string_free") or deny_path_calls(tm, "guarded", "rt_rc_release_value")
+                expect(frees_str).to_equal(true)
+            val (txt_out, _) = link_run_counted(txt_ir, "dl_mid_text")
+            expect(txt_out).to_equal("err=denied\n")
+
+        it "does not free a non-fresh global returned as Ok payload on denial (zero UAF)":
+            step("Compile global_ok_payload with get(Safe.key) denial and verify global Row stays intact")
+            val (g_mir_opt, g_ir) = compile_woven_ir(global_ok_payload_program(), true, weave_get_key)
+            expect(g_mir_opt.?).to_equal(true)
+            if val gm = g_mir_opt:
+                expect(has_deny_rel_block(gm, "guarded")).to_equal(false)
+            val (g_out, g_frees) = link_run_counted(g_ir, "dl_global_ok")
+            expect(g_out).to_equal("err=denied global=77:88\n")
+            expect(g_frees).to_equal(0)

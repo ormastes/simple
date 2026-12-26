@@ -1,0 +1,164 @@
+# @cover src/lib/nogc_async_mut/fs_driver/fat32_directory_ops.spl
+# @cover src/lib/nogc_async_mut/fs_driver/fat32_dir_ops.spl
+# @cover src/lib/nogc_async_mut/fs_driver/fat32_core.spl
+# @req REQ-LIB-FAT32-DIR-CACHE-001
+"""
+# FAT32 Active Directory Image Cache Specification
+
+Reproducer and prevention spec for `fat32_directory_memory_use_2026-12-24`:
+1. Creating many files in one directory (spanning multiple directory clusters)
+   updates the cached directory image in memory instead of re-reading the entire
+   directory cluster chain from disk O(N^2) times.
+2. Cache stays coherent across create, unlink, slot reuse, rename, replace,
+   mkdir, rmdir, sync(), and disk write failures, matching a fresh remount.
+"""
+
+use std.spec.{describe, it, expect}
+use std.fs_driver.block_device.{BlockDevice}
+use std.fs_driver.fat32_core.{Fat32Core}
+
+val DC_FAT: i64 = 32
+val DC_DATA: i64 = 36
+val DC_SECTORS: i64 = 512
+
+var _dc_sectors: [[u8]] = []
+var _dc_data_reads: i64 = 0
+var _dc_fail_next_dir_write: bool = false
+
+fn _dc_put_u32(data: [u8], off: i64, value: i64) -> [u8]:
+    var out = data
+    for i in 0..4:
+        out[off + i] = ((value >> (i * 8)) & 0xFF).to_u8()
+    out
+
+class DcCountingDevice:
+    id: i64
+
+impl BlockDevice for DcCountingDevice:
+    me fn read_sector(lba: u64) -> Result<[u8], text>:
+        val idx = lba.to_i64()
+        if idx >= DC_DATA:
+            _dc_data_reads = _dc_data_reads + 1
+        Ok(_dc_sectors[idx])
+
+    me fn write_sector(lba: u64, data: [u8]) -> Result<bool, text>:
+        val idx = lba.to_i64()
+        if _dc_fail_next_dir_write and idx >= DC_DATA:
+            _dc_fail_next_dir_write = false
+            return Err("injected directory sector write error")
+        _dc_sectors[idx] = data
+        Ok(true)
+
+    fn sector_size() -> u32:
+        512u32
+
+    me fn flush() -> Result<bool, text>:
+        Ok(true)
+
+fn _dc_format() -> Fat32Core:
+    _dc_data_reads = 0
+    _dc_fail_next_dir_write = false
+    var zero: [u8] = []
+    while zero.len() < 512:
+        zero.push(0u8)
+    var fresh: [[u8]] = []
+    while fresh.len() < DC_SECTORS:
+        fresh.push(zero)
+    var boot = zero
+    boot[12] = 2u8    # 512 bytes/sector
+    boot[13] = 1u8    # 1 sector/cluster -> 16 directory entries per cluster
+    boot[14] = 32u8   # 32 reserved sectors
+    boot[16] = 2u8    # 2 FATs
+    boot = _dc_put_u32(_dc_put_u32(_dc_put_u32(boot, 32, DC_SECTORS), 36, 2), 44, 2)
+    boot[510] = 0x55u8
+    boot[511] = 0xAAu8
+    fresh[0] = boot
+    fresh[DC_FAT] = _dc_put_u32(_dc_put_u32(_dc_put_u32(zero, 0, 0x0FFFFFF8), 4, 0x0FFFFFFF), 8, 0x0FFFFFFF)
+    fresh[DC_FAT + 2] = fresh[DC_FAT]
+    _dc_sectors = fresh
+    var core = Fat32Core.new(DcCountingDevice(id: 1))
+    expect(core.mount().is_ok()).to_equal(true)
+    core
+
+fn _dc_remount() -> Fat32Core:
+    var core = Fat32Core.new(DcCountingDevice(id: 2))
+    expect(core.mount().is_ok()).to_equal(true)
+    core
+
+describe "FAT32 active directory image cache":
+    it "creates 80 files across 5 directory clusters without O(N^2) directory re-reads":
+        var core = _dc_format()
+        _dc_data_reads = 0
+        var i = 0
+        while i < 80:
+            val name = "/F{i}.TXT"
+            val h = core.create_file(name)
+            expect(h.is_ok()).to_equal(true)
+            expect(core.close(h.unwrap()).is_ok()).to_equal(true)
+            i = i + 1
+        # Only the initial read of root cluster 2 is needed; growing to 5 clusters
+        # and placing/closing all 80 entries updates the in-memory image without
+        # re-reading earlier clusters O(N^2) times.
+        expect(_dc_data_reads <= 2).to_equal(true)
+        # Directory chain actually grew to 5 clusters (80 entries * 32B = 2560B = 5 * 512B).
+        val chain = core.follow_chain(core.root_cluster).unwrap()
+        expect(chain.len()).to_equal(5)
+        # Fresh remount sees all 80 files identically.
+        var fresh = _dc_remount()
+        val entries = fresh.read_dir_entries(fresh.root_cluster).unwrap()
+        expect(entries.len()).to_equal(80)
+        expect(fresh.find_entry_in_dir(fresh.root_cluster, "F0.TXT").is_ok()).to_equal(true)
+        expect(fresh.find_entry_in_dir(fresh.root_cluster, "F79.TXT").is_ok()).to_equal(true)
+
+    it "keeps directory cache coherent across unlink, slot reuse, rename, replace, mkdir, and rmdir":
+        var core = _dc_format()
+        var i = 0
+        while i < 20:
+            val h = core.create_file("/A{i}.TXT").unwrap()
+            expect(core.close(h).is_ok()).to_equal(true)
+            i = i + 1
+        expect(core.unlink("/A5.TXT").is_ok()).to_equal(true)
+        expect(core.unlink("/A15.TXT").is_ok()).to_equal(true)
+        expect(core.find_entry_in_dir(core.root_cluster, "A5.TXT").is_err()).to_equal(true)
+        # Creating a new file reuses a deleted slot and stays visible immediately.
+        val hn = core.create_file("/REUSE.TXT").unwrap()
+        expect(core.close(hn).is_ok()).to_equal(true)
+        expect(core.find_entry_in_dir(core.root_cluster, "REUSE.TXT").is_ok()).to_equal(true)
+        # Same-directory rename and replace.
+        expect(core.rename("/A0.TXT", "/REN0.TXT").is_ok()).to_equal(true)
+        expect(core.find_entry_in_dir(core.root_cluster, "A0.TXT").is_err()).to_equal(true)
+        expect(core.find_entry_in_dir(core.root_cluster, "REN0.TXT").is_ok()).to_equal(true)
+        expect(core.replace("/A1.TXT", "/A2.TXT").is_ok()).to_equal(true)
+        expect(core.find_entry_in_dir(core.root_cluster, "A1.TXT").is_err()).to_equal(true)
+        expect(core.find_entry_in_dir(core.root_cluster, "A2.TXT").is_ok()).to_equal(true)
+        # Subdirectory mkdir, populate, unlink, rmdir.
+        expect(core.mkdir("/SUB").is_ok()).to_equal(true)
+        val hs = core.create_file("/SUB/X.TXT").unwrap()
+        expect(core.close(hs).is_ok()).to_equal(true)
+        expect(core.unlink("/SUB/X.TXT").is_ok()).to_equal(true)
+        expect(core.rmdir("/SUB").is_ok()).to_equal(true)
+        expect(core.find_entry_in_dir(core.root_cluster, "SUB").is_err()).to_equal(true)
+        # Remount matches in-memory state.
+        var fresh = _dc_remount()
+        val live_names = core.read_dir_entries(core.root_cluster).unwrap().len()
+        val disk_names = fresh.read_dir_entries(fresh.root_cluster).unwrap().len()
+        expect(live_names).to_equal(disk_names)
+        expect(disk_names).to_equal(18)
+
+    it "invalidates directory image cache on sync and on disk write failure":
+        var core = _dc_format()
+        val h1 = core.create_file("/KEEP.TXT").unwrap()
+        expect(core.close(h1).is_ok()).to_equal(true)
+        # Sync drops the cached image so the next lookup reads from disk.
+        expect(core.sync().is_ok()).to_equal(true)
+        val reads_before_sync_lookup = _dc_data_reads
+        expect(core.find_entry_in_dir(core.root_cluster, "KEEP.TXT").is_ok()).to_equal(true)
+        expect(_dc_data_reads > reads_before_sync_lookup).to_equal(true)
+        # Inject a write failure on create_file; cache must be dropped and entry must not appear.
+        _dc_fail_next_dir_write = true
+        val failed = core.create_file("/FAIL.TXT")
+        expect(failed.is_err()).to_equal(true)
+        val reads_before_err_lookup = _dc_data_reads
+        expect(core.find_entry_in_dir(core.root_cluster, "FAIL.TXT").is_err()).to_equal(true)
+        expect(_dc_data_reads > reads_before_err_lookup).to_equal(true)
+        expect(core.find_entry_in_dir(core.root_cluster, "KEEP.TXT").is_ok()).to_equal(true)
