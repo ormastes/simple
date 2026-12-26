@@ -3242,7 +3242,33 @@ GPU_CALL4(int64_t, rt_vulkan_readback_u32_checksum, SIMPLE_GPU_BACKEND_VULKAN, "
 GPU_CALL1(int8_t, rt_vulkan_select_device, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_select_device", 0, int64_t)
 GPU_CALL0(int64_t, rt_vulkan_selected_device_driver_identity, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_selected_device_driver_identity", rt_string_new(NULL, 0))
 GPU_CALL0(int64_t, rt_vulkan_selected_device_driver_identity_hash, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_selected_device_driver_identity_hash", 0)
-GPU_CALL1(int64_t, rt_vulkan_selected_device_identity_v1, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_selected_device_identity_v1", rt_string_new(NULL, 0), int64_t)
+/* Provider returns a C string pointer whose backing memory could vanish once the
+ * pin is released (unload/reload), so copy it while pinned into a per-thread
+ * runtime-owned buffer. Valid until this thread's next call; 256 bytes fits
+ * "v1:<hex>:<hex>" with ample room. Matches runtime_native.c's const char* ABI. */
+#if defined(_MSC_VER) && !defined(__clang__)
+#define SIMPLE_GPU_THREAD_LOCAL __declspec(thread)
+#else
+#define SIMPLE_GPU_THREAD_LOCAL _Thread_local
+#endif
+const char *rt_vulkan_selected_device_identity_v1(int64_t expected_token) {
+    typedef const char *(*Fn)(int64_t);
+    static SIMPLE_GPU_THREAD_LOCAL char identity_copy[256];
+    SimpleGpuCallPinV1 pin;
+    const char *identity;
+    if (!simple_gpu_call_acquire_v1(SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_selected_device_identity_v1", &pin))
+        return "";
+    identity = ((Fn)pin.symbol)(expected_token);
+    if (identity) {
+        strncpy(identity_copy, identity, sizeof(identity_copy) - 1);
+        identity_copy[sizeof(identity_copy) - 1] = '\0';
+    } else {
+        identity_copy[0] = '\0';
+    }
+    simple_gpu_call_release_v1(&pin);
+    return identity ? identity_copy : "";
+}
+#undef SIMPLE_GPU_THREAD_LOCAL
 GPU_CALL0(int64_t, rt_vulkan_selected_device_name, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_selected_device_name", rt_string_new(NULL, 0))
 GPU_CALL0(int64_t, rt_vulkan_selected_device_type, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_selected_device_type", rt_string_new(NULL, 0))
 GPU_CALL5(int8_t, rt_vulkan_set_scissor, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_set_scissor", 0, int64_t, int64_t, int64_t, int64_t, int64_t)
