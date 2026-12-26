@@ -1274,6 +1274,8 @@ impl HirLowering:
                     param.type_, param.type_name, param.array_element_name, imported_module_name))
             elif imported_untyped_param_is_any_v1(callable, param):
                 params.push(HirType(kind: HirTypeKind.Any, span: param.span))
+            elif val default_ty = imported_default_param_hir_type_v1(callable, param):
+                params.push(default_ty)
             else:
                 self.written_any_unsafe_depth = saved_written_any_depth
                 return None
@@ -1301,10 +1303,13 @@ impl HirLowering:
             val param: ModuleSurfaceParam = callable.params[param_idx]
             param_idx = param_idx + 1
             if not param.has_type_:
-                if not imported_untyped_param_is_any_v1(callable, param):
-                    return None
-                param_types = param_types.push(HirType(kind: HirTypeKind.Any, span: param.span))
-                continue
+                if imported_untyped_param_is_any_v1(callable, param):
+                    param_types = param_types.push(HirType(kind: HirTypeKind.Any, span: param.span))
+                    continue
+                if val default_ty = imported_default_param_hir_type_v1(callable, param):
+                    param_types = param_types.push(default_ty)
+                    continue
+                return None
             param_types = param_types.push(self.imported_surface_type_projected(
                 param.type_, param.type_name, param.array_element_name, imported_module_name))
         val return_type = if callable.has_return_type:
@@ -1827,10 +1832,27 @@ impl HirLowering:
 
 fn imported_untyped_param_is_any_v1(callable: ModuleSurfaceCallable, param: ModuleSurfaceParam) -> bool:
     """Whether the declaring module types this unannotated parameter `any`
-    (`lower_param`). With a default it takes the default's type, which the
-    surface does not carry; a receiver takes its owner; a function that only
+    (`lower_param`). With a default it takes the default's type (carried on
+    the surface when settled); a receiver takes its owner; a function that only
     calls its parameter gives it a function type. These stay unknown."""
     not callable.is_extern and not callable.calls_unannotated_param_v1 and not param.has_type_ and not param.has_default and param.name != "self" and param.name != "me"
+
+fn imported_default_param_hir_type_v1(callable: ModuleSurfaceCallable, param: ModuleSurfaceParam) -> HirType?:
+    """Concrete type carried on the module surface for an unannotated
+    defaulted parameter (`pub fn k(value, n = 5)`). Never returns `Infer`: an
+    unsettled default (`""`, e.g. `= nil` or a call) stays `None` so importers
+    keep the signature unknown."""
+    if callable.is_extern or callable.calls_unannotated_param_v1 or param.has_type_ or not param.has_default:
+        return None
+    if param.name == "self" or param.name == "me":
+        return None
+    match param.default_type_name:
+        case "i64": Some(HirType(kind: HirTypeKind.Int(64, true), span: param.span))
+        case "f64": Some(HirType(kind: HirTypeKind.Float(64), span: param.span))
+        case "text": Some(HirType(kind: HirTypeKind.Str, span: param.span))
+        case "bool": Some(HirType(kind: HirTypeKind.Bool, span: param.span))
+        case "char": Some(HirType(kind: HirTypeKind.Char, span: param.span))
+        case _: None
 
 
 # A bound erases only for a builtin trait spelling (the set the local

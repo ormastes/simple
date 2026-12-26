@@ -435,11 +435,45 @@ fn _surface_field_is_optional(ty: Type) -> bool:
             val named = parser_type_kind_named_name(ty.kind)
             named == "Option" or (named.starts_with("has_") and named.len() > 4)
 
+fn _surface_param_default_type_name_v1(expr: Expr) -> text:
+    """Flat scalar type name for an unannotated parameter default that
+    `lower_param` / `lowered_const_value_type` settles identically without
+    retaining the expression body. Unsettled forms (`nil`, calls, identifiers,
+    composites, suffixed float lexemes) return "" so importers fail closed."""
+    match expr.kind:
+        case ExprKind.IntLit(_): "i64"
+        case ExprKind.FloatLit(_): "f64"
+        case ExprKind.FloatLexeme(lexeme):
+            if lexeme.ends_with("f32") or lexeme.ends_with("f64"): "" else: "f64"
+        case ExprKind.StringLit(_, _): "text"
+        case ExprKind.BoolLit(_): "bool"
+        case ExprKind.Unary(op, operand):
+            val un_op: UnaryOp = op
+            val un_operand: Expr = operand
+            match un_op:
+                case UnaryOp.Neg:
+                    match un_operand.kind:
+                        case ExprKind.IntLit(_): "i64"
+                        case ExprKind.FloatLit(_): "f64"
+                        case ExprKind.FloatLexeme(lexeme):
+                            if lexeme.ends_with("f32") or lexeme.ends_with("f64"): "" else: "f64"
+                        case _: ""
+                case UnaryOp.BitNot:
+                    match un_operand.kind:
+                        case ExprKind.IntLit(_): "i64"
+                        case _: ""
+                case _: ""
+        case _: ""
+
 fn module_surface_callable_from_function(function_: ParserFunction) -> ModuleSurfaceCallable:
     var params: [ModuleSurfaceParam] = []
     for raw_param in function_.params:
         # ANY-transport hazard sweep round 3: annotated rebind.
         val param: Param = raw_param
+        val default_tname = if param.has_default and not param.has_type_:
+            _surface_param_default_type_name_v1(param.default)
+        else:
+            ""
         params = params.push(ModuleSurfaceParam(
             name: param.name,
             has_type_: param.has_type_,
@@ -449,7 +483,8 @@ fn module_surface_callable_from_function(function_: ParserFunction) -> ModuleSur
             has_default: param.has_default,
             is_mutable: param.is_mutable,
             span: param.span,
-            is_mut_ref: parser_type_kind_reference_is_mutable(param.type_.kind)
+            is_mut_ref: parser_type_kind_reference_is_mutable(param.type_.kind),
+            default_type_name: default_tname
         ))
     ModuleSurfaceCallable(
         name: function_.name,
@@ -857,8 +892,39 @@ pub fn module_surface_from_owner(
             # Compatibility for parser producers without the compact header
             # index.
             module_surface_callable_from_function(function_)
-        # The compact header carries no body.
+        # The compact header carries no body or parameter default expressions.
         callable.calls_unannotated_param_v1 = module_surface_calls_unannotated_param_v1(function_)
+        if callable.params.len() == function_.params.len():
+            var has_untyped_default = false
+            for raw_sp in function_.params:
+                val sp: Param = raw_sp
+                if sp.has_default and not sp.has_type_:
+                    has_untyped_default = true
+                    break
+            if has_untyped_default:
+                var rebuilt_params: [ModuleSurfaceParam] = []
+                var pi = 0
+                while pi < callable.params.len():
+                    val existing_p: ModuleSurfaceParam = callable.params[pi]
+                    val src_p: Param = function_.params[pi]
+                    val dtname = if src_p.has_default and not src_p.has_type_:
+                        _surface_param_default_type_name_v1(src_p.default)
+                    else:
+                        existing_p.default_type_name
+                    rebuilt_params = rebuilt_params.push(ModuleSurfaceParam(
+                        name: existing_p.name,
+                        has_type_: existing_p.has_type_,
+                        type_: existing_p.type_,
+                        type_name: existing_p.type_name,
+                        array_element_name: existing_p.array_element_name,
+                        has_default: existing_p.has_default,
+                        is_mutable: existing_p.is_mutable,
+                        span: existing_p.span,
+                        is_mut_ref: existing_p.is_mut_ref,
+                        default_type_name: dtname
+                    ))
+                    pi = pi + 1
+                callable.params = rebuilt_params
         if name == "tiles" or name == "gemm_region" or name == "gemm_region_ready" or
                 name == "gemm_region_two_slot_ready" or name == "gemm_region_two_slot_ready_cpu":
             callable.cooperative_tile_literal_defaults_v1 = cooperative_tile_literal_rows_v1(source.module_name, function_)

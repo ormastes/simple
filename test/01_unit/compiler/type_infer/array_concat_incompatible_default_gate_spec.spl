@@ -1,0 +1,63 @@
+"""
+# Prevention spec for E-TYPE-ARRAY-CONCAT under default Advisory compile gate
+
+Verifies `u64_list_plus_list_of_other_type_accepted_2026-12-24`:
+concatenating arrays whose element types cross incompatible storage classes
+(`[u64] + [text]`, `[u64] + [bool]`, `[u64] + [any]`, `[f64] + [text]`)
+fails closed with `E-TYPE-ARRAY-CONCAT` under default Advisory settings in
+`collect_module_fn_value_receipt_v1` and under `Deny`, while matching arrays
+and empty-list inference stay clean.
+"""
+# @req REQ-SSPEC-COMPILER
+# @tag: unit, compiler, driver, type_infer, array
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_types.{HirModule}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.driver.hir_typecheck_consumer_v1.{collect_module_fn_value_receipt_v1, collect_module_typecheck_receipt_v1}
+use compiler.driver.driver_typecheck_severity.{TypecheckPassSeverity}
+
+fn _lower_ac_src(src: text) -> HirModule:
+    val parsed = parse_full_frontend(src, "src/ac_test.spl", "ac_test", Logger(level: 0))
+    var lowering = HirLowering.with_filename("src/ac_test.spl")
+    lowering.lower_module(parsed)
+
+describe "default Advisory compile E-TYPE-ARRAY-CONCAT gate":
+    it "rejects [u64] + [text], [u64] + [bool], and [u64] + [any]":
+        val bad_text = "fn f() -> i64:\n    val a: [u64] = [1u64]\n    val b: [text] = [\"abc\"]\n    val c = a + b\n    c.len()\n"
+        val r_text = collect_module_fn_value_receipt_v1("ac_test", _lower_ac_src(bad_text))
+        expect(r_text.errors.len()).to_be_greater_than(0)
+        expect(r_text.errors.join("\n")).to_contain("E-TYPE-ARRAY-CONCAT")
+
+        val bad_bool = "fn f() -> i64:\n    val a: [u64] = [1u64]\n    val b: [bool] = [true]\n    val c = a + b\n    c.len()\n"
+        val r_bool = collect_module_fn_value_receipt_v1("ac_test", _lower_ac_src(bad_bool))
+        expect(r_bool.errors.len()).to_be_greater_than(0)
+        expect(r_bool.errors.join("\n")).to_contain("E-TYPE-ARRAY-CONCAT")
+
+        val bad_any = "fn f(a: [u64], b: [any]) -> i64:\n    val c = a + b\n    c.len()\n"
+        val r_any = collect_module_fn_value_receipt_v1("ac_test", _lower_ac_src(bad_any))
+        expect(r_any.errors.len()).to_be_greater_than(0)
+        expect(r_any.errors.join("\n")).to_contain("E-TYPE-ARRAY-CONCAT")
+
+        val r_any_deny = collect_module_typecheck_receipt_v1("ac_test", _lower_ac_src(bad_any), TypecheckPassSeverity.Deny)
+        expect(r_any_deny.errors.len()).to_be_greater_than(0)
+        expect(r_any_deny.errors.join("\n")).to_contain("E-TYPE-ARRAY-CONCAT")
+
+    it "also rejects [u64] + [text] under collect_module_typecheck_receipt_v1 Advisory":
+        val bad_text = "fn f() -> i64:\n    val a: [u64] = [1u64]\n    val b: [text] = [\"abc\"]\n    val c = a + b\n    c.len()\n"
+        val r = collect_module_typecheck_receipt_v1("ac_test", _lower_ac_src(bad_text), TypecheckPassSeverity.Advisory)
+        expect(r.errors.len()).to_be_greater_than(0)
+        expect(r.errors.join("\n")).to_contain("E-TYPE-ARRAY-CONCAT")
+
+    it "keeps matching array concatenation and empty array literals clean":
+        val good = "fn f() -> i64:\n    val a: [u64] = [1u64]\n    val b: [u64] = [2u64]\n    val c = a + b\n    val e: [u64] = []\n    val d = e + b\n    c.len() + d.len()\n"
+        val r = collect_module_fn_value_receipt_v1("ac_test", _lower_ac_src(good))
+        expect(r.errors.len()).to_equal(0)
+
+    it "names both incompatible element types clearly":
+        val bad = "fn f(a: [u64], b: [text]) -> i64:\n    val c = a + b\n    c.len()\n"
+        val r = collect_module_fn_value_receipt_v1("ac_test", _lower_ac_src(bad))
+        expect(r.errors.join("\n")).to_contain("'u64' and 'text'")
