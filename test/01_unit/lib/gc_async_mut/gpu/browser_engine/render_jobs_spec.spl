@@ -1,0 +1,170 @@
+# Purpose and audience: executable specification for the browser engine render-job runner.
+# @cover src/lib/gc_async_mut/gpu/browser_engine/render_jobs.spl
+
+"""
+Feature: render_jobs job-list parsing, provenance checks, and ARGB output
+Category: browser_engine / render_jobs
+Status: Active
+
+Verifies numeric byte-by-byte validation, job-line parsing, overflow guards,
+Vulkan device provenance rules (including Vulkan device-composited glass),
+ARGB8888 encoding, and rendering a minimal page job to an output file on the
+cpu and raster lanes.
+"""
+
+use std.spec.*
+use std.io_runtime.{
+    dir_create_all, dir_remove_all, file_write, file_exists, file_delete,
+    file_read_bytes_i64, getpid
+}
+use std.gc_async_mut.gpu.browser_engine.render_jobs.{
+    RjJob, RjFrame,
+    rj_is_number, rj_parse, rj_argb_bytes, rj_is_uniform, rj_not_vulkan, rj_run
+}
+
+fn _rj_tmp_dir() -> text:
+    "build/tmp_render_jobs_spec_{getpid()}"
+
+describe "render_jobs numeric validation and job parsing":
+    it "checks every byte of a numeric render job field":
+        expect(rj_is_number("0")).to_equal(true)
+        expect(rj_is_number("1")).to_equal(true)
+        expect(rj_is_number("640")).to_equal(true)
+        expect(rj_is_number("999999999")).to_equal(true)
+        expect(rj_is_number("")).to_equal(false)
+        expect(rj_is_number("1000000000")).to_equal(false)
+        expect(rj_is_number("-1")).to_equal(false)
+        expect(rj_is_number("12a")).to_equal(false)
+        expect(rj_is_number("a12")).to_equal(false)
+        expect(rj_is_number("12.5")).to_equal(false)
+        expect(rj_is_number(" 5")).to_equal(false)
+        expect(rj_is_number("5 ")).to_equal(false)
+
+    it "parses valid cpu, vulkan, and raster jobs":
+        val cpu = rj_parse(" page.html | 320 | 240 | 2 | 150 | cpu | out.argb ")
+        expect(cpu.problem).to_equal("")
+        expect(cpu.page).to_equal("page.html")
+        expect(cpu.width).to_equal(320)
+        expect(cpu.height).to_equal(240)
+        expect(cpu.scale).to_equal(2)
+        expect(cpu.time_ms).to_equal(150)
+        expect(cpu.lane).to_equal("cpu")
+        expect(cpu.out).to_equal("out.argb")
+
+        val vk = rj_parse("p.html|64|48|1|0|vulkan|v.argb")
+        expect(vk.problem).to_equal("")
+        expect(vk.lane).to_equal("vulkan")
+
+        val raster = rj_parse("p.html|64|48|1|0|raster|r.argb")
+        expect(raster.problem).to_equal("")
+        expect(raster.lane).to_equal("raster")
+
+    it "rejects malformed lines, empty page, non-numeric fields, bad dimensions, overflows, and invalid lanes":
+        expect(rj_parse("only|three|fields").problem).to_contain("want 7 fields")
+        expect(rj_parse("   |64|48|1|0|cpu|o.argb").problem).to_equal("no page file")
+        expect(rj_parse("p.html|64x|48|1|0|cpu|o.argb").problem).to_equal("field 1 is not a whole number")
+        expect(rj_parse("p.html|64|48.0|1|0|cpu|o.argb").problem).to_equal("field 2 is not a whole number")
+        expect(rj_parse("p.html|64|48|-1|0|cpu|o.argb").problem).to_equal("field 3 is not a whole number")
+        expect(rj_parse("p.html|64|48|1|10ms|cpu|o.argb").problem).to_equal("field 4 is not a whole number")
+        expect(rj_parse("p.html|0|48|1|0|cpu|o.argb").problem).to_equal("width, height and scale must be at least 1")
+        expect(rj_parse("p.html|64|0|1|0|cpu|o.argb").problem).to_equal("width, height and scale must be at least 1")
+        expect(rj_parse("p.html|64|48|0|0|cpu|o.argb").problem).to_equal("width, height and scale must be at least 1")
+        expect(rj_parse("p.html|1000000|48|3000|0|cpu|o.argb").problem).to_equal("scaled frame size overflows i32")
+        expect(rj_parse("p.html|64|1000000|3000|0|cpu|o.argb").problem).to_equal("scaled frame size overflows i32")
+        expect(rj_parse("p.html|64|48|1|0|metal|o.argb").problem).to_equal("unknown lane metal")
+        expect(rj_parse("p.html|64|48|2|0|raster|o.argb").problem).to_equal("the raster lane has no scale and no time")
+        expect(rj_parse("p.html|64|48|1|50|raster|o.argb").problem).to_equal("the raster lane has no scale and no time")
+        expect(rj_parse("p.html|64|48|1|0|cpu|").problem).to_equal("no output file")
+
+describe "render_jobs ARGB encoding and Vulkan provenance":
+    it "encodes ARGB8888 header and big-endian A,R,G,B pixel bytes":
+        val px: [u32] = [0xFF112233u32, 0x80AABBCCu32]
+        val bytes = rj_argb_bytes(2, 1, px)
+        val header = "ARGB8888 2 1\n".bytes()
+        val hlen = header.len()
+        expect(bytes.len()).to_equal(hlen + 8)
+        expect(bytes[hlen] as i64).to_equal(0xFF)
+        expect(bytes[hlen + 1] as i64).to_equal(0x11)
+        expect(bytes[hlen + 2] as i64).to_equal(0x22)
+        expect(bytes[hlen + 3] as i64).to_equal(0x33)
+        expect(bytes[hlen + 4] as i64).to_equal(0x80)
+        expect(bytes[hlen + 5] as i64).to_equal(0xAA)
+        expect(bytes[hlen + 6] as i64).to_equal(0xBB)
+        expect(bytes[hlen + 7] as i64).to_equal(0xCC)
+
+    it "detects uniform versus varied pixel buffers":
+        val empty_px: [u32] = []
+        expect(rj_is_uniform(empty_px)).to_equal(true)
+        expect(rj_is_uniform([0xFF000000u32, 0xFF000000u32])).to_equal(true)
+        expect(rj_is_uniform([0xFF000000u32, 0xFFFFFFFFu32])).to_equal(false)
+
+    it "accepts proven Vulkan frames including Vulkan device glass and rejects CPU fallbacks":
+        val good = RjFrame(
+            pixels: [], resolved: "vulkan", source: "device_readback",
+            handle: 11, identity: 22, degraded: false, material: "none"
+        )
+        expect(rj_not_vulkan(good)).to_equal("")
+
+        val vk_glass = RjFrame(
+            pixels: [], resolved: "vulkan", source: "device_readback",
+            handle: 11, identity: 22, degraded: false, material: "vulkan-device-composited-material"
+        )
+        expect(rj_not_vulkan(vk_glass)).to_equal("")
+
+        val fallback = RjFrame(
+            pixels: [], resolved: "software", source: "device_readback",
+            handle: 11, identity: 22, degraded: false, material: "none"
+        )
+        expect(rj_not_vulkan(fallback)).to_equal("FALLBACK resolved=software")
+
+        val cpu_src = RjFrame(
+            pixels: [], resolved: "vulkan", source: "software_fallback",
+            handle: 11, identity: 22, degraded: false, material: "none"
+        )
+        expect(rj_not_vulkan(cpu_src)).to_equal("FALLBACK source=software_fallback")
+
+        val unproven = RjFrame(
+            pixels: [], resolved: "vulkan", source: "device_readback",
+            handle: 0, identity: 22, degraded: false, material: "none"
+        )
+        expect(rj_not_vulkan(unproven)).to_equal("UNPROVEN handle=0 identity=22")
+
+        val cpu_glass = RjFrame(
+            pixels: [], resolved: "vulkan", source: "device_readback",
+            handle: 11, identity: 22, degraded: false, material: "cpu-composited-material"
+        )
+        expect(rj_not_vulkan(cpu_glass)).to_equal("PARTLY-CPU material=cpu-composited-material")
+
+describe "render_jobs page rendering":
+    it "renders a minimal HTML page to an ARGB8888 output file on cpu and raster lanes":
+        val tmp_dir = _rj_tmp_dir()
+        val _ = dir_create_all(tmp_dir)
+        val page_path = tmp_dir + "/minimal.html"
+        val cpu_out = tmp_dir + "/minimal_cpu.argb"
+        val raster_out = tmp_dir + "/minimal_raster.argb"
+        val html = r"<!doctype html><html><body style='margin:0;background:#102030'><div style='width:8px;height:6px;background:#e04020'></div></body></html>"
+        expect(file_write(page_path, html)).to_equal(true)
+
+        val cpu_job = rj_parse("{page_path}|16|12|1|0|cpu|{cpu_out}")
+        expect(cpu_job.problem).to_equal("")
+        expect(rj_run(cpu_job)).to_equal(true)
+        expect(file_exists(cpu_out)).to_equal(true)
+        val cpu_bytes = file_read_bytes_i64(cpu_out)
+        val header_len = "ARGB8888 16 12\n".bytes().len()
+        expect(cpu_bytes.len()).to_equal(header_len + 16 * 12 * 4)
+
+        val raster_job = rj_parse("{page_path}|16|12|1|0|raster|{raster_out}")
+        expect(raster_job.problem).to_equal("")
+        expect(rj_run(raster_job)).to_equal(true)
+        expect(file_exists(raster_out)).to_equal(true)
+        val raster_bytes = file_read_bytes_i64(raster_out)
+        expect(raster_bytes.len()).to_equal(header_len + 16 * 12 * 4)
+
+        # Running a failing job deletes stale output and writes no new output.
+        val missing_job = rj_parse(tmp_dir + "/does_not_exist.html|16|12|1|0|cpu|" + cpu_out)
+        expect(rj_run(missing_job)).to_equal(false)
+        expect(file_exists(cpu_out)).to_equal(false)
+
+        val _ = file_delete(raster_out)
+        val _ = file_delete(page_path)
+        val _ = dir_remove_all(tmp_dir)
