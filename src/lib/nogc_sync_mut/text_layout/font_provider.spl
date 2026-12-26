@@ -2,7 +2,7 @@ use std.nogc_sync_mut.sffi.io.{dir_create_all, file_exists, file_read_bytes}
 use std.nogc_sync_mut.io.stderr_ops.{stderr_write}
 use std.common.encoding.sfnt.{font_face_spec_path}
 use std.common.encoding.font_registry.{selected_font_asset_candidates}
-use std.nogc_sync_mut.encoding.font_registry_io.{selected_font_asset_physical_path}
+use std.nogc_sync_mut.encoding.font_registry_io.{selected_font_asset_face_spec, selected_font_asset_physical_path}
 use std.common.encoding.sfnt_kern.{sfnt_blob_x_height_units}
 
 # `rt_process_run_timeout` is declared here rather than imported through
@@ -545,9 +545,21 @@ fn _browser_host_face_variant(face: text, bold: bool, italic: bool) -> text:
 # synthesised.
 @allow(primitive_api)  # reason: font bold-weight routing flag in the web-style domain
 pub fn browser_font_family_for_weight(family: text, bold: bool) -> text:
-    if not bold:
-        return family
+    _browser_font_family_at_weight(family, bold, if bold: 700 else: 400)
+
+# `weight` is the exact CSS weight for a face that has a weight axis; faces
+# that come as separate files know only regular and bold.
+fn _browser_font_family_at_weight(family: text, bold: bool, weight: i32) -> text:
     if family.starts_with("__simple_font_face__|"):
+        return family
+    if not bold and weight == 400:
+        return family
+    val bundled = browser_resolve_font_family(family).bundled
+    if bundled != "":
+        val physical = selected_font_asset_physical_path(bundled)
+        val spec = selected_font_asset_face_spec(physical, weight as i64)
+        return if spec == physical: family else: "__simple_font_face__|" + spec + "|" + family
+    if not bold:
         return family
     # The SAME per-name resolution as `browser_font_candidates_for_family`, so
     # the bold face is the bold of the typeface the regular run resolved to.
@@ -577,13 +589,32 @@ pub fn browser_font_family_for_weight(family: text, bold: bool) -> text:
 # the default serif face applies); a host with no italic face gets exactly the
 # weight-only routing, so bold-italic degrades to bold, not regular.
 pub fn browser_font_family_for_style(family: text, bold: bool, italic: bool) -> text:
+    browser_font_family_for_css_weight(family, bold, 0, italic)
+
+# Which face of a family that has only 400 and 700 a CSS weight takes, by CSS
+# Fonts 4 font matching: 400 to 500 look for 400 before going up, below 400
+# goes down and then up (400), above 500 goes up and then down (700).
+# reason: a CSS weight is a plain number.
+@allow(primitive_api)
+pub fn browser_css_weight_picks_bold(weight: i32) -> bool:
+    weight > 500
+
+# As above with the authored weight: 1 to 1000, or 0 when only `bold` is known.
+# A weight that would pick the other face than `bold` says is stale (a UA rule changed
+# `bold` after it was inherited) and `bold` wins.
+# reason: family name, style flags and the numeric weight are the web-style domain.
+@allow(primitive_api)
+pub fn browser_font_family_for_css_weight(family: text, bold: bool, css_weight: i32, italic: bool) -> text:
+    val by_flag: i32 = if bold: 700 else: 400
+    val weight: i32 = if css_weight > 0 and browser_css_weight_picks_bold(css_weight) == bold: css_weight else: by_flag
     if not italic:
-        return browser_font_family_for_weight(family, bold)
+        return _browser_font_family_at_weight(family, bold, weight)
     if family.starts_with("__simple_font_face__|"):
         return family
     val resolved = browser_resolve_font_family(family)
     if resolved.bundled != "":
-        return family
+        # No bundled family has an italic face here; the weight still applies.
+        return _browser_font_family_at_weight(family, bold, weight)
     if resolved.face != "":
         val variant = _browser_host_face_variant(resolved.face, bold, true)
         if variant == "":
@@ -708,7 +739,9 @@ fn _browser_bundled_physical_path(resolved: BrowserResolvedFamily) -> text:
         return ""
     val physical = selected_font_asset_physical_path(resolved.bundled)
     _browser_note_bundled_font_file(physical)
-    physical
+    # Undecorated family means normal weight, which is not every file's default:
+    # Nunito[wght]'s is 200.
+    selected_font_asset_face_spec(physical, 400)
 
 # Bundled font files looked for so far, the families (directories) already
 # reported, and the lines printed. Bounded by the bundled families per asset
