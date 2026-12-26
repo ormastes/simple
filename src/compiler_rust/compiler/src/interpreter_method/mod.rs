@@ -960,7 +960,17 @@ pub(crate) fn evaluate_method_call(
             if let Some(func) = functions.get(method).cloned() {
                 // A bare-name call spelled `m.f()`: same visibility rule.
                 crate::interpreter::interpreter_call::gate_private_call(&func.name, &func)?;
-                return exec_function(&func, args, env, functions, classes, enums, impl_methods, None);
+                return crate::interpreter::interpreter_call::run_with_aop(
+                    &func,
+                    env,
+                    functions,
+                    classes,
+                    enums,
+                    impl_methods,
+                    |env, functions, classes| {
+                        exec_function(&func, args, env, functions, classes, enums, impl_methods, None)
+                    },
+                );
             }
             if classes.contains_key(method) {
                 return instantiate_class(method, args, env, functions, classes, enums, impl_methods);
@@ -1039,15 +1049,25 @@ pub(crate) fn evaluate_method_call(
                 // it does not make a private fn visible.
                 crate::interpreter::interpreter_call::gate_private_call(&def.name, def)?;
                 let mut captured_env_clone = Env::clone(captured_env);
-                return exec_function_with_captured_env(
+                return crate::interpreter::interpreter_call::run_with_aop(
                     def,
-                    args,
                     env,
-                    &mut captured_env_clone,
                     functions,
                     classes,
                     enums,
                     impl_methods,
+                    |env, functions, classes| {
+                        exec_function_with_captured_env(
+                            def,
+                            args,
+                            env,
+                            &mut captured_env_clone,
+                            functions,
+                            classes,
+                            enums,
+                            impl_methods,
+                        )
+                    },
                 );
             }
             if let Value::Constructor { class_name } = &func_val {
@@ -1109,15 +1129,25 @@ pub(crate) fn evaluate_method_call(
                 };
                 if let Some(Value::Function { def, captured_env, .. }) = lookup(&format!("{class_name}__{method}")) {
                     let mut captured_env_clone = Env::clone(&captured_env);
-                    return exec_function_with_captured_env(
+                    return crate::interpreter::interpreter_call::run_with_aop(
                         &def,
-                        args,
                         env,
-                        &mut captured_env_clone,
                         functions,
                         classes,
                         enums,
                         impl_methods,
+                        |env, functions, classes| {
+                            exec_function_with_captured_env(
+                                &def,
+                                args,
+                                env,
+                                &mut captured_env_clone,
+                                functions,
+                                classes,
+                                enums,
+                                impl_methods,
+                            )
+                        },
                     );
                 }
             }

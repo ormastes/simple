@@ -102,6 +102,15 @@ pub(crate) fn register_module_advice(
     register_advice_inner(decl, functions, true)
 }
 
+/// Register a module-level `on pc{...}` rule with an already-resolved advice
+/// function (e.g., resolved against the declaring module's owner/bindings).
+pub(crate) fn register_module_advice_fn(
+    decl: &AopAdvice,
+    declared: Arc<FunctionDef>,
+) -> Result<(), CompileError> {
+    register_advice_with_fn(decl, declared, true)
+}
+
 fn register_advice_inner(
     decl: &AopAdvice,
     functions: &HashMap<String, Arc<FunctionDef>>,
@@ -116,6 +125,14 @@ fn register_advice_inner(
                 .with_help("define the advice function before the `on pc{...} use ...` declaration"),
         ));
     };
+    register_advice_with_fn(decl, declared, module_level)
+}
+
+fn register_advice_with_fn(
+    decl: &AopAdvice,
+    declared: Arc<FunctionDef>,
+    module_level: bool,
+) -> Result<(), CompileError> {
     let text = pointcut_text(decl);
     let predicate = crate::predicate_parser::parse_predicate(&text).map_err(|e| {
         CompileError::semantic_with_context(
@@ -134,8 +151,8 @@ fn register_advice_inner(
         if module_level
             && rules.iter().any(|r| {
                 r.module_level
+                    && Arc::ptr_eq(&r.declared, &declared)
                     && r.origin_caller == origin_caller
-                    && r.advice == decl.interceptor
                     && r.advice_type == decl.advice_type
                     && r.predicate_text == text
                     && r.priority == priority
@@ -234,7 +251,11 @@ fn matching_advice(func: &FunctionDef, kind: AdviceType) -> Vec<(String, Arc<Fun
         let rules = cell.borrow();
         let mut matched: Vec<&AdviceRule> = rules
             .iter()
-            .filter(|r| r.advice_type == kind && r.advice != func.name && r.predicate.matches(&ctx))
+            .filter(|r| {
+                r.advice_type == kind
+                    && !std::ptr::eq(r.declared.as_ref(), func)
+                    && r.predicate.matches(&ctx)
+            })
             .collect();
         matched.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.order.cmp(&b.order)));
         matched
@@ -363,7 +384,14 @@ fn run_kind(
         let origin_caller = pinned.then_some(declared_caller);
         let use_owned_call =
             module_level && super::function_exec::function_module_owner(&advice_fn).is_some();
+        struct InAdviceGuard;
+        impl Drop for InAdviceGuard {
+            fn drop(&mut self) {
+                IN_ADVICE.with(|c| *c.borrow_mut() = false);
+            }
+        }
         IN_ADVICE.with(|c| *c.borrow_mut() = true);
+        let _in_advice = InAdviceGuard;
         let outcome = if use_owned_call {
             super::function_exec::exec_function_with_values(
                 &advice_fn,
@@ -386,7 +414,7 @@ fn run_kind(
                 impl_methods,
             )
         };
-        IN_ADVICE.with(|c| *c.borrow_mut() = false);
+        drop(_in_advice);
         let advice_value = outcome?;
         if kind == AdviceType::Before && is_err_result(&advice_value) {
             if returns_result(func) {

@@ -271,6 +271,7 @@ fn is_top_level_statement(item: &Node) -> bool {
     matches!(
         item,
         Node::Assignment(_)
+            | Node::AopAdvice(_)
             | Node::If(_)
             | Node::For(_)
             | Node::While(_)
@@ -2642,7 +2643,12 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
             // so the call path can run it. Previously listed in the no-op arm
             // below, which is why no advice ever executed.
             Node::AopAdvice(advice) => {
-                super::interpreter_call::aop_runtime::register_module_advice(advice, &functions)?;
+                let declared = resolve_advice_function(&advice.interceptor, statement_owner.as_ref(), &functions);
+                if let Some(declared) = declared {
+                    super::interpreter_call::aop_runtime::register_module_advice_fn(advice, declared)?;
+                } else {
+                    super::interpreter_call::aop_runtime::register_module_advice(advice, &functions)?;
+                }
             }
             Node::MultiUse(_)
             | Node::CommonUseStmt(_)
@@ -2772,6 +2778,44 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
 }
 
 /// True when `main` explicitly declares a unit return type (`()` or `Nil`).
+fn resolve_advice_function(
+    interceptor: &str,
+    declaring_owner: Option<&Arc<str>>,
+    functions: &HashMap<String, Arc<FunctionDef>>,
+) -> Option<Arc<FunctionDef>> {
+    let owner = declaring_owner
+        .cloned()
+        .unwrap_or_else(|| Arc::from("<entry>"));
+    let find_owned = |target_owner: &str, target_name: &str| -> Option<Arc<FunctionDef>> {
+        FUNCTION_OVERLOADS.with(|cell| {
+            cell.borrow().get(target_name).and_then(|cands| {
+                FUNCTION_MODULE_OWNER.with(|owners| {
+                    let owners = owners.borrow();
+                    cands
+                        .iter()
+                        .find(|cand| {
+                            owners
+                                .get(&(Arc::as_ptr(cand) as usize))
+                                .is_some_and(|o| o.as_ref() == target_owner)
+                        })
+                        .cloned()
+                })
+            })
+        })
+    };
+    if let Some(found) = find_owned(&owner, interceptor) {
+        return Some(found);
+    }
+    if let Some((bound_owner, bound_name)) =
+        crate::interpreter::owner_bindings(&owner).and_then(|b| b.get(interceptor).map(std::borrow::Cow::into_owned))
+    {
+        if let Some(found) = find_owned(&bound_owner, &bound_name) {
+            return Some(found);
+        }
+    }
+    functions.get(interceptor).cloned()
+}
+
 fn main_declares_unit_return(main_func: &FunctionDef) -> bool {
     match &main_func.return_type {
         Some(Type::Tuple(elems)) => elems.is_empty(),

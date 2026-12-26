@@ -159,3 +159,144 @@ fn main() -> i64:
         );
     }
 }
+
+#[test]
+fn stateless_advice_module_runs_exactly_once() {
+    let counter = r#"var hits: i64 = 0
+
+pub fn bump():
+    hits = hits + 1
+
+pub fn get_hits() -> i64:
+    hits
+"#;
+    // Stateless module: no var/let/const of its own, only imports `bump` and declares advice.
+    let stateless_guard = r#"use interp_program_advice.counter.{bump}
+
+pub fn note():
+    bump()
+
+on pc{ execution(* read_secret(..)) } use note before priority 10
+"#;
+    let main_src = r#"use interp_program_advice.counter.{get_hits}
+use interp_program_advice.stateless_guard.{note}
+use interp_program_advice.vault.{read_secret}
+
+fn main() -> i64:
+    val v = read_secret()
+    v * 10 + get_hits()
+"#;
+    let files = [
+        ("counter.spl", counter),
+        ("stateless_guard.spl", stateless_guard),
+        ("vault.spl", VAULT),
+    ];
+    assert_eq!(run_with_files(true, &files, main_src), Ok(71), "flattened loader");
+    assert_eq!(run_with_files(false, &files, main_src), Ok(71), "runtime use loader");
+}
+
+#[test]
+fn two_distinct_modules_with_identical_pointcut_name_and_priority_both_run() {
+    let counter = r#"var total: i64 = 0
+
+pub fn add(n: i64):
+    total = total + n
+
+pub fn get_total() -> i64:
+    total
+"#;
+    let guard_a = r#"use interp_program_advice.counter.{add}
+
+pub fn note():
+    add(1)
+
+on pc{ execution(* read_secret(..)) } use note before priority 10
+"#;
+    let guard_b = r#"use interp_program_advice.counter.{add}
+
+pub fn note():
+    add(10)
+
+on pc{ execution(* read_secret(..)) } use note before priority 10
+"#;
+    let main_src = r#"use interp_program_advice.counter.{get_total}
+use interp_program_advice.guard_a
+use interp_program_advice.guard_b
+use interp_program_advice.vault.{read_secret}
+
+fn main() -> i64:
+    val _ = read_secret()
+    get_total()
+"#;
+    let files = [
+        ("counter.spl", counter),
+        ("guard_a.spl", guard_a),
+        ("guard_b.spl", guard_b),
+        ("vault.spl", VAULT),
+    ];
+    assert_eq!(run_with_files(true, &files, main_src), Ok(11), "flattened loader");
+    assert_eq!(run_with_files(false, &files, main_src), Ok(11), "runtime use loader");
+}
+
+#[test]
+fn same_named_function_in_entry_does_not_hijack_other_module_advice() {
+    let counter = r#"var tag: i64 = 0
+
+pub fn set_tag(n: i64):
+    tag = tag + n
+
+pub fn get_tag() -> i64:
+    tag
+"#;
+    let guard = r#"use interp_program_advice.counter.{set_tag}
+
+fn note():
+    set_tag(7)
+
+pub fn touch() -> i64:
+    0
+
+on pc{ execution(* read_secret(..)) } use note before priority 10
+"#;
+    // Entry defines its own same-named `note()` that must NOT hijack guard's `note()`.
+    let main_src = r#"use interp_program_advice.counter.{set_tag, get_tag}
+use interp_program_advice.guard.{touch}
+use interp_program_advice.vault.{read_secret}
+
+fn note():
+    set_tag(99)
+
+fn main() -> i64:
+    val _ = touch()
+    val _ = read_secret()
+    get_tag()
+"#;
+    let files = [
+        ("counter.spl", counter),
+        ("guard.spl", guard),
+        ("vault.spl", VAULT),
+    ];
+    assert_eq!(run_with_files(true, &files, main_src), Ok(7), "flattened loader");
+    assert_eq!(run_with_files(false, &files, main_src), Ok(7), "runtime use loader");
+}
+
+#[test]
+fn qualified_module_call_honors_before_err_denial() {
+    let main_src = r#"use interp_program_advice.guard.{seen}
+use interp_program_advice.vault
+
+fn main() -> i64:
+    val a = vault.read_secret()
+    val s1 = seen()
+    val denied = match vault.open_door():
+        case Ok(_): 0
+        case Err(e):
+            if e == "no entry": 1 else: 9
+    val p = vault.plain()
+    val s2 = seen()
+    a * 10000 + s1 * 1000 + denied * 100 + p * 10 + s2
+"#;
+    let files = [("guard.spl", GUARD), ("vault.spl", VAULT)];
+    assert_eq!(run_with_files(true, &files, main_src), Ok(71131), "flattened loader");
+    assert_eq!(run_with_files(false, &files, main_src), Ok(71131), "runtime use loader");
+}

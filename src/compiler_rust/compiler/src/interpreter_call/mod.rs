@@ -1005,7 +1005,7 @@ pub(crate) fn module_functions(
 /// dispatch, `Value::Function` dispatch, and P5 flat dispatch) so cross-module
 /// advice cannot be bypassed by overload resolution or qualified calls.
 #[allow(clippy::too_many_arguments)]
-fn run_with_aop(
+pub(crate) fn run_with_aop(
     func: &FunctionDef,
     env: &mut Env,
     functions: &mut HashMap<String, Arc<FunctionDef>>,
@@ -2908,16 +2908,18 @@ pub(crate) fn evaluate_call(
                         // Qualifying a private fn does not make it visible.
                         gate_private_call(&def.name, &def)?;
                         let mut captured_env_clone = Env::clone(&captured_env);
-                        return core::exec_function_with_captured_env(
-                            &def,
-                            args,
-                            env,
-                            &mut captured_env_clone,
-                            functions,
-                            classes,
-                            enums,
-                            impl_methods,
-                        );
+                        return run_with_aop(&def, env, functions, classes, enums, impl_methods, |env, functions, classes| {
+                            core::exec_function_with_captured_env(
+                                &def,
+                                args,
+                                env,
+                                &mut captured_env_clone,
+                                functions,
+                                classes,
+                                enums,
+                                impl_methods,
+                            )
+                        });
                     }
                     if let Value::Constructor { class_name } = func_val {
                         if let Some(ns_class_def) =
@@ -3126,21 +3128,25 @@ pub(crate) fn evaluate_call(
             if let Some(func) = caller_bound_function(field, functions) {
                 // A bare-name call spelled `m.f()`: same visibility rule.
                 gate_private_call(&func.name, &func)?;
-                return core::exec_function(&func, args, env, functions, classes, enums, impl_methods, None);
+                return run_with_aop(&func, env, functions, classes, enums, impl_methods, |env, functions, classes| {
+                    core::exec_function(&func, args, env, functions, classes, enums, impl_methods, None)
+                });
             } else if classes.contains_key(field) {
                 return core::instantiate_class(field, args, env, functions, classes, enums, impl_methods);
             } else if let Some(Value::Function { def, captured_env, .. }) = env.get(field).cloned() {
                 let mut captured_env_clone = Env::clone(&captured_env);
-                return core::exec_function_with_captured_env(
-                    &def,
-                    args,
-                    env,
-                    &mut captured_env_clone,
-                    functions,
-                    classes,
-                    enums,
-                    impl_methods,
-                );
+                return run_with_aop(&def, env, functions, classes, enums, impl_methods, |env, functions, classes| {
+                    core::exec_function_with_captured_env(
+                        &def,
+                        args,
+                        env,
+                        &mut captured_env_clone,
+                        functions,
+                        classes,
+                        enums,
+                        impl_methods,
+                    )
+                });
             }
 
             // Cross-module fallback for FieldAccess: the module-qualified class
