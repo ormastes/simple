@@ -1,0 +1,102 @@
+# @cover src/compiler/80.driver/driver_entry_closure_core.spl
+# @req REQ-TODO-1414
+"""
+Regression and prevention tests for TODO #1414:
+- `_driver_module_aliases` preserves coverage wrapper `authored_path` and stripped
+  `content` across every alias in BOTH `entry_closure=true` and `entry_closure=false`
+- Non-wrapper sources and malformed coverage headers keep original `path` and content
+- Missing imports fail closed with `NotFound` while authored modules under a root resolve
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_get, env_set, file_write}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use compiler.driver.driver_source_loading.{
+    _driver_module_aliases,
+    _driver_resolve_source_root_entry_import_from_v1,
+    SourceRootResolutionV1
+}
+
+describe "entry-closure authored identity and missing imports (todo:1414)":
+    it "preserves coverage wrapper authored_path and stripped content across all aliases when entry_closure=true":
+        val key = "SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE"
+        val prev = env_get(key) ?? ""
+        val _on = env_set(key, "1")
+        val aliases = _driver_module_aliases(
+            "/tmp/simple_cov_fixture.spl",
+            "# simple-coverage-source: src/compiler/10.frontend/core/sample.spl\nfn sample() -> i64: 7\n",
+            "compiler.frontend.core.sample"
+        )
+        val _restore = env_set(key, prev)
+
+        expect(aliases.len()).to_be_greater_than(1)
+        var saw_core_alias = false
+        for alias in aliases:
+            expect(alias.path).to_equal("/tmp/simple_cov_fixture.spl")
+            expect(alias.authored_path).to_equal("src/compiler/10.frontend/core/sample.spl")
+            expect(alias.content).to_equal("fn sample() -> i64: 7\n")
+            if alias.module_name == "compiler.core.sample":
+                saw_core_alias = true
+        expect(saw_core_alias).to_equal(true)
+
+    it "preserves spipe_wrapped coverage identity when entry_closure=false":
+        val key = "SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE"
+        val prev = env_get(key) ?? ""
+        val _off = env_set(key, "0")
+        val aliases = _driver_module_aliases(
+            "/tmp/spipe_wrapped_sample.spl",
+            "# simple-coverage-source: src/product/sample.spl\nfn wrapped() -> i64: 9\n",
+            "product.sample"
+        )
+        val _restore = env_set(key, prev)
+
+        expect(aliases.len()).to_equal(1)
+        expect(aliases[0].authored_path).to_equal("src/product/sample.spl")
+        expect(aliases[0].content).to_equal("fn wrapped() -> i64: 9\n")
+
+    it "keeps original path and content for non-wrappers and malformed coverage headers":
+        val key = "SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE"
+        val prev = env_get(key) ?? ""
+        val _on = env_set(key, "1")
+        val plain = _driver_module_aliases(
+            "/tmp/plain_fixture.spl",
+            "# simple-coverage-source: src/product/not_a_wrapper.spl\nfn plain() -> i64: 1\n",
+            "product.plain"
+        )
+        val malformed = _driver_module_aliases(
+            "/tmp/simple_cov_bad.spl",
+            "# simple-coverage-source: src/product/bad.spl   \nfn bad() -> i64: 2\n",
+            "product.bad"
+        )
+        val _restore = env_set(key, prev)
+
+        expect(plain.len()).to_be_greater_than(0)
+        expect(plain[0].authored_path).to_equal("/tmp/plain_fixture.spl")
+        expect(plain[0].content).to_start_with("# simple-coverage-source:")
+        expect(malformed.len()).to_be_greater_than(0)
+        expect(malformed[0].authored_path).to_equal("/tmp/simple_cov_bad.spl")
+        expect(malformed[0].content).to_start_with("# simple-coverage-source:")
+
+    it "resolves authored modules under a source root and fails closed on missing imports":
+        val root = secure_temp_dir(get_temp_dir(), "entry-closure-miss-").unwrap()
+        expect(dir_create_all(root + "/pkg")).to_equal(true)
+        val authored = root + "/pkg/present.spl"
+        expect(file_write(authored, "pub fn ok() -> i64: 1\n")).to_equal(true)
+
+        val found = _driver_resolve_source_root_entry_import_from_v1("pkg.present", [root], root)
+        val missing = _driver_resolve_source_root_entry_import_from_v1("pkg.definitely_missing_xyz", [root], root)
+        val _cleanup = dir_remove_all(root)
+
+        var resolved_path = ""
+        var is_missing = false
+        match found:
+            case SourceRootResolutionV1.Found(p): resolved_path = p
+            case _: fail("expected pkg.present to resolve")
+        match missing:
+            case SourceRootResolutionV1.Found(p): fail("missing import unexpectedly resolved to {p}")
+            case SourceRootResolutionV1.Missing: is_missing = true
+            case SourceRootResolutionV1.Ambiguous(reason): fail("missing import unexpectedly ambiguous: {reason}")
+        expect(resolved_path).to_end_with("/pkg/present.spl")
+        expect(is_missing).to_equal(true)
