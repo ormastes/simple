@@ -368,6 +368,7 @@ long_mode_entry:
  * vector.
  */
 .align 16
+.global _fault_stubs
 _fault_stubs:
 .set vector, 0
 .rept 256
@@ -381,6 +382,7 @@ _fault_stubs:
 .endr
 
 .align 16
+.global _fault_handler
 _fault_handler:
     pushq %rax
     leaq .harden_text_probe_target(%rip), %rax

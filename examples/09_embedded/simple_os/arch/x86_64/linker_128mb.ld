@@ -66,6 +66,7 @@ SECTIONS
     /* Initialized data */
     .data ALIGN(4K) :
     {
+        __data_start = .;
         *(.data)
         *(.data.*)
     }
