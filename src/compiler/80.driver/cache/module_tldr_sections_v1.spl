@@ -47,6 +47,130 @@ fn _tldr_is_generic_fn_v1(decl: text) -> bool:
     val paren = decl.index_of("(")
     lt > 0 and (paren < 0 or lt < paren)
 
+fn _tldr_where_clause_complete_v1(clause: text) -> bool:
+    if clause == "" or clause.ends_with(","):
+        return false
+    val n = clause.byte_len()
+    var angle = 0
+    var paren = 0
+    var bracket = 0
+    var quote = 0
+    var escaped = false
+    var prev_b = -1
+    var seg_start = 0
+    var i = 0
+    while i <= n:
+        val at_end = i == n
+        val b = if at_end: 0 else: clause.byte_at(i)
+        if not at_end and quote != 0:
+            if escaped:
+                escaped = false
+            elif b == 92:
+                escaped = true
+            elif b == quote:
+                quote = 0
+            prev_b = b
+            i = i + 1
+            continue
+        if at_end or (b == 44 and angle == 0 and paren == 0 and bracket == 0):
+            val seg = clause.substring(seg_start, i).trim()
+            val colon = seg.index_of(":")
+            if colon <= 0 or seg.substring(colon + 1, seg.byte_len()).trim() == "":
+                return false
+            seg_start = i + 1
+        elif b == 34 or b == 39:
+            quote = b
+        elif b == 60:
+            angle = angle + 1
+        elif b == 62 and prev_b != 45:
+            angle = angle - 1
+            if angle < 0:
+                return false
+        elif b == 40:
+            paren = paren + 1
+        elif b == 41:
+            paren = paren - 1
+            if paren < 0:
+                return false
+        elif b == 91:
+            bracket = bracket + 1
+        elif b == 93:
+            bracket = bracket - 1
+            if bracket < 0:
+                return false
+        prev_b = b
+        i = i + 1
+    quote == 0 and angle == 0 and paren == 0 and bracket == 0
+
+fn _tldr_is_complete_generic_impl_v1(decl: text) -> bool:
+    val clean = module_tldr_strip_line_comment_v1(decl).trim()
+    if not clean.starts_with("impl<") or not clean.ends_with(":"):
+        return false
+    val body = clean.substring(0, clean.byte_len() - 1).trim()
+    val n = body.byte_len()
+    var angle = 0
+    var paren = 0
+    var bracket = 0
+    var quote = 0
+    var escaped = false
+    var prev_b = -1
+    var after_head_pos = -1
+    var i = 4
+    while i < n:
+        val b = body.byte_at(i)
+        if quote != 0:
+            if escaped:
+                escaped = false
+            elif b == 92:
+                escaped = true
+            elif b == quote:
+                quote = 0
+            prev_b = b
+            i = i + 1
+            continue
+        if b == 34 or b == 39:
+            quote = b
+        elif b == 60:
+            angle = angle + 1
+        elif b == 62 and prev_b != 45:
+            angle = angle - 1
+            if angle < 0:
+                return false
+            if angle == 0 and paren == 0 and bracket == 0 and after_head_pos < 0:
+                after_head_pos = i + 1
+        elif b == 40:
+            paren = paren + 1
+        elif b == 41:
+            paren = paren - 1
+            if paren < 0:
+                return false
+        elif b == 91:
+            bracket = bracket + 1
+        elif b == 93:
+            bracket = bracket - 1
+            if bracket < 0:
+                return false
+        prev_b = b
+        i = i + 1
+    if quote != 0 or angle != 0 or paren != 0 or bracket != 0 or after_head_pos <= 4:
+        return false
+    val rest = body.substring(after_head_pos, n).trim()
+    if rest == "" or rest == "where" or rest.ends_with(" where") or rest.starts_with("where "):
+        return false
+    val w = rest.index_of(" where ")
+    if w >= 0:
+        val clause = rest.substring(w + 7, rest.byte_len()).trim()
+        return _tldr_where_clause_complete_v1(clause)
+    true
+
+# Classifies a visibility-stripped top-level source header as an `impl` or
+# `extend` block, including complete single-line generic `impl<...>` headers.
+# reason: single raw declaration header string has no domain wrapper type
+@allow(primitive_api)
+pub fn module_tldr_is_impl_decl_v1(decl: text) -> bool:
+    decl.starts_with("impl ") or decl.starts_with("extend ") or
+        _tldr_is_complete_generic_impl_v1(decl)
+
 pub fn module_tldr_section_kind_v1(line: text) -> text:
     """Section kind for one top-level source line; "" when it starts no section."""
     if line == "" or line.starts_with(" ") or line.starts_with("\t") or line.starts_with("#"):
@@ -68,7 +192,7 @@ pub fn module_tldr_section_kind_v1(line: text) -> text:
         return "type"
     if decl.starts_with("val ") or decl.starts_with("const "):
         return "const"
-    if decl.starts_with("impl ") or decl.starts_with("extend "):
+    if module_tldr_is_impl_decl_v1(decl):
         return "impl"
     if _tldr_is_generic_fn_v1(decl):
         return "generic"
@@ -722,7 +846,7 @@ fn _tldr_stub_source_or_reason_v1(rows: [text]) -> (text, text):
 pub fn module_tldr_stub_source_with_reason_v1(rows: [text]) -> (text, text):
     _tldr_stub_source_or_reason_v1(rows)
 
-export module_tldr_section_kind_v1, module_tldr_sections_of_source_v1, module_tldr_sections_of_lines_v1, module_tldr_sections_of_lines_fast_v1, module_tldr_split_lines_v1, module_tldr_block_at_v1
+export module_tldr_is_impl_decl_v1, module_tldr_section_kind_v1, module_tldr_sections_of_source_v1, module_tldr_sections_of_lines_v1, module_tldr_sections_of_lines_fast_v1, module_tldr_split_lines_v1, module_tldr_block_at_v1
 export module_tldr_paren_delta_v1, module_tldr_scan_triple_state_v1, module_tldr_strip_pub_v1
 export module_tldr_sections_render_v1, module_tldr_sections_parse_v1
 export module_tldr_fn_decl_v1, module_tldr_strip_line_comment_v1

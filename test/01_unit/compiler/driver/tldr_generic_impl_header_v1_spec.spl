@@ -1,0 +1,55 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-ASPECT-TLDR-AW1
+# @cover src/compiler/80.driver/cache/module_tldr_sections_v1.spl
+# @cover src/compiler/80.driver/cache/tldr_summary_v1.spl
+"""
+Focused unit spec verifying that single-line generic `impl<...>` block headers
+(e.g. `impl<T> Hash for Option<T> where T: Hash:`,
+`impl<T1, T2> Hash for (T1, T2) where T1: Hash, T2: Hash:`,
+`impl<V: Vector> Mask<V>:`) are recognized as impl sections in TLDR summaries
+and emit valid interface stubs, while malformed/unclosed generic impl headers,
+unsupported `extend<...>` headers, and `impl_`/`extend_` identifiers remain
+fail-closed.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.driver.cache.tldr_summary_v1.{tldr_summary_entries_v1}
+use compiler.driver.cache.module_tldr_sections_v1.{
+    module_tldr_is_impl_decl_v1,
+    module_tldr_stub_source_with_reason_v1
+}
+
+describe "TLDR generic impl<...> header recognition":
+    it "emits valid impl stubs for generic impl blocks with bodies stripped":
+        val src = "impl<T> Hash for Option<T> where T: Hash:\n    fn hash() -> i64:\n        hash_option(self)\n\nimpl<T1, T2> Hash for (T1, T2) where T1: Hash, T2: Hash:\n    fn hash() -> i64:\n        hash_tuple2(self)\n\nimpl<V: Vector> Mask<V>:\n    fn any() -> bool:\n        false\n\nimpl<T: Into<i64>, E> Hash for Result<T, E> where T: Hash, E: Hash:\n    fn hash() -> i64:\n        0\n"
+        val rows = tldr_summary_entries_v1("probe.generic_impl", src)
+        val (stub, reason) = module_tldr_stub_source_with_reason_v1(rows)
+        expect(reason).to_equal("")
+        expect(stub).to_contain("impl<T> Hash for Option<T> where T: Hash:\n    fn hash() -> i64:\n        pass")
+        expect(stub).to_contain("impl<T1, T2> Hash for (T1, T2) where T1: Hash, T2: Hash:\n    fn hash() -> i64:\n        pass")
+        expect(stub).to_contain("impl<V: Vector> Mask<V>:\n    fn any() -> bool:\n        pass")
+        expect(stub).to_contain("impl<T: Into<i64>, E> Hash for Result<T, E> where T: Hash, E: Hash:\n    fn hash() -> i64:\n        pass")
+
+    it "keeps unclosed, multiline, incomplete where, extend<...>, and underscore-prefixed names fail-closed":
+        expect(module_tldr_is_impl_decl_v1("impl<T")).to_equal(false)
+        expect(module_tldr_is_impl_decl_v1("extend<T> Foo:")).to_equal(false)
+        expect(module_tldr_is_impl_decl_v1("impl_helper():")).to_equal(false)
+        expect(module_tldr_is_impl_decl_v1("extend_list():")).to_equal(false)
+        expect(module_tldr_is_impl_decl_v1("impl<T> Foo:")).to_equal(true)
+        expect(module_tldr_is_impl_decl_v1("extend Foo:")).to_equal(true)
+        expect(module_tldr_is_impl_decl_v1("impl<T1, T2> Hash for (T1, T2) where T1: Hash, T2:")).to_equal(false)
+        expect(module_tldr_is_impl_decl_v1("impl<T> Foo where:")).to_equal(false)
+
+        val neg_cases: [(text, text)] = [
+            ("unclosed", "impl<T\n    fn hash() -> i64:\n        0\n"),
+            ("multi", "impl<T,\n    E> Hash for Result<T, E>:\n    fn hash() -> i64:\n        0\n"),
+            ("comment_gt", "impl<T, # >\n    E> Hash for Result<T, E>:\n    fn f() -> i64:\n        1\n"),
+            ("nested_generic", "impl<T: Into<i64>,\n    E> Hash for Result<T, E>:\n    fn f() -> i64:\n        1\n"),
+            ("split_where", "impl<T> Hash for Option<T>\n    where T: Hash:\n    fn hash() -> i64:\n        1\n"),
+            ("incomplete_where", "impl<T1, T2> Hash for (T1, T2) where T1:\n    Hash, T2: Hash:\n    fn hash() -> i64:\n        1\n")
+        ]
+        for pair in neg_cases:
+            val rows = tldr_summary_entries_v1("probe." + pair.0, pair.1)
+            val (stub, reason) = module_tldr_stub_source_with_reason_v1(rows)
+            expect(pair.0 + ":" + stub).to_equal(pair.0 + ":")
+            expect(pair.0 + ":" + reason).to_equal(pair.0 + ":fallback-row")
