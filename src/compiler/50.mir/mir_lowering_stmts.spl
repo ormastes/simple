@@ -4378,7 +4378,20 @@ impl MirLowering:
 
     fn slot_types_literals_v1(declared: HirType) -> bool:
         """Whether a literal in a slot of this type is stored by the declared type."""
-        self.slot_holds_list_v1(declared) or self.has_narrow_integer_elements(declared) or self.slot_holds_function_v1(declared) or self.slot_holds_wrapper_v1(declared)
+        self.slot_holds_list_v1(declared) or self.has_narrow_integer_elements(declared) or self.slot_holds_function_v1(declared) or self.slot_holds_wrapper_v1(declared) or self.slot_holds_any_key_dict_v1(declared)
+
+    fn slot_holds_any_key_dict_v1(declared: HirType) -> bool:
+        """Whether a Dict<any, V> literal can stand in a slot of this type."""
+        match declared.kind:
+            case HirTypeKind.Dict(dk, dv): dk.kind == HirTypeKind.Any or self.slot_holds_any_key_dict_v1(dv)
+            case HirTypeKind.Optional(inner) | HirTypeKind.Array(inner, _) | HirTypeKind.Slice(inner): self.slot_holds_any_key_dict_v1(inner)
+            case HirTypeKind.Result(ok_t, err_t): self.slot_holds_any_key_dict_v1(ok_t) or self.slot_holds_any_key_dict_v1(err_t)
+            case HirTypeKind.Tuple(slots):
+                for slot in slots:
+                    if self.slot_holds_any_key_dict_v1(slot):
+                        return true
+                false
+            case _: false
 
     fn slot_holds_wrapper_v1(declared: HirType) -> bool:
         """Whether `Some(p)`, `Ok(p)` or `Err(p)` can stand in a literal for this slot."""
@@ -4477,7 +4490,7 @@ impl MirLowering:
                 return joined
             case HirExprKind.NullCoalesce(_, _) | HirExprKind.Call(_, _, _):
                 if self.slot_holds_list_v1(declared): return self.list_payload_value_v1(value, declared)
-                if self.slot_holds_function_v1(declared): return self.function_wrapper_value_v1(value, declared)
+                if self.slot_holds_function_v1(declared) or self.slot_holds_any_key_dict_v1(declared): return self.function_wrapper_value_v1(value, declared)
             case _: ()
         match declared.kind:
             case HirTypeKind.Function(_, _, _):
@@ -4988,7 +5001,7 @@ impl MirLowering:
         an untyped lambda, which is right for integers."""
         val caller = self.outside_function_body
         self.outside_function_body = true
-        val typed: HirExpr = if self.slot_holds_function_v1(declared): self.int_slot_value_v1(value, declared) else: value
+        val typed: HirExpr = if self.slot_holds_function_v1(declared) or self.slot_holds_any_key_dict_v1(declared): self.int_slot_value_v1(value, declared) else: value
         # `val G = if c: K else: nil` is a `T?` whose arms make the option.
         val plain = if hir_type_is_scalar_option_v1(declared): self.lower_expr_for_slot(typed, declared) else: self.lower_expr(typed)
         val lowered = self.module_slot_value_v1(plain, declared)
@@ -5355,11 +5368,6 @@ impl MirLowering:
             value = hir_float_collection_literal(source_value, declared)
             value = self.int_slot_value_v1(value, declared)
             value = array_literal_for_slot_v1(value, declared)
-            match (declared.kind, value.kind):
-                case (HirTypeKind.Dict(dk, _), HirExprKind.DictLit(entries, _, dv)):
-                    if dk.kind == HirTypeKind.Any:
-                        value = HirExpr(kind: HirExprKind.DictLit(entries, dk, dv), has_type_: value.has_type_, type_: value.type_, span: value.span)
-                case _: ()
         if value != None and declared != None:
             if val float_literal = self.lower_literal_for_typed_slot(value, declared):
                 return float_literal
