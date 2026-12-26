@@ -19,11 +19,13 @@ use std.http_server.types.{
 }
 use std.http_server.compression.{compress_response}
 use std.http_server.error.{HttpServerError}
+use std.http_server.protocol_handler.{ProtocolKind, protocol_from_alpn}
 use std.http_server.response.{build_error, build_not_found, build_phase_response, response_for_method, with_default_security_headers}
 use std.http_server.h2_connection.{H2Connection, H1_COUNTED_FROM_BYTES, H2_MAX_ANSWER_BYTES}
 use std.http_server.send_queue.{SendQueue}
 use std.http.h2.h2_preface.{h2_validate_preface, H2_CONNECTION_PREFACE_LEN}
 use std.http_server.worker_wire.{
+    PendingTlsHandshake,
     TlsSessionState,
     is_dynamic_handler,
     worker_static_file_route,
@@ -31,6 +33,7 @@ use std.http_server.worker_wire.{
     tls_decrypt_record,
     tls_encrypt_record
 }
+use std.nogc_async_mut.io.tls_handshake.{TlsHandshakeStep}
 use std.common.net.tls_application_record_stream_v1.{
     TLS_MAX_FRAGMENT_LENGTH_V1,
     tls_application_record_sequence_can_advance_v1,
@@ -87,6 +90,9 @@ impl Worker:
         elif typ == OP_SEND:
             if not self._finish_send(fd, result, now):
                 return
+            if self.tls_handshakes.contains_key(fd):
+                self._handle_tls_handshake_send_complete(fd, now)
+                return
             # Check if there's a pending sendfile for this fd
             val file_path = worker_sendfile_open_path_for_pending(self.sendfile_pending, fd)
             if file_path.len() > 0:
@@ -138,11 +144,16 @@ impl Worker:
     pub(package) me handle_recv(fd: i64, raw_bytes: [u8], now: i64):
         """Handle data received on a connection.
 
+        When a TLS handshake is in flight for this fd, raw bytes advance the
+        incremental TlsServerHandshake state machine without blocking the worker.
         When a TLS session exists for this fd, raw bytes are accumulated in the
         shared TlsApplicationRecordStreamV1, complete TLS records are decrypted with tls_decrypt_record,
         and the plaintext is fed to the connection parser. Partial records are
         held in the accumulator until the next recv completes them.
         """
+        if self.tls_handshakes.contains_key(fd):
+            self._handle_tls_handshake_recv(fd, raw_bytes, now)
+            return
         if self.ws_connections.contains_key(fd) and not self.tls_sessions.contains_key(fd):
             self.receive_websocket(fd, raw_bytes, now)
             return
@@ -244,9 +255,12 @@ impl Worker:
             self.tls_sessions[fd] = session
             if plaintext_all.len() == 0:
                 # No complete records yet — keep reading
-                val op = self.driver.submit_recv_raw(fd, 8192)
-                self.op_to_fd[op] = fd
-                self.op_type[op] = OP_RECV
+                if self.h2_connections.contains_key(fd):
+                    self._receive_h2(fd)
+                else:
+                    val op = self.driver.submit_recv_raw(fd, 8192)
+                    self.op_to_fd[op] = fd
+                    self.op_type[op] = OP_RECV
                 return
             if self.h2_connections.contains_key(fd):
                 self.handle_h2_recv(fd, plaintext_all, now)
@@ -362,6 +376,93 @@ impl Worker:
             ConnectionAction.Error(status, msg):
                 self.send_error(fd, status, msg, now)
 
+    me _handle_tls_handshake_recv(fd: i64, raw_bytes: [u8], now: i64):
+        """Advance an in-flight non-blocking TLS 1.2 handshake with newly received bytes."""
+        if not self.tls_handshakes.contains_key(fd):
+            return
+        var pending = self.tls_handshakes[fd]
+        self.tls_handshakes.remove(fd)
+        if now >= pending.deadline.value:
+            self.tls_handshakes[fd] = pending
+            self.close_tls_handshake(fd)
+            return
+        var hs = pending.handshake
+        val step = hs.advance(raw_bytes)
+        pending.handshake = hs
+        match step:
+            TlsHandshakeStep.NeedMore(out_bytes):
+                self.tls_handshakes[fd] = pending
+                if out_bytes.len() > 0:
+                    self._send_raw_bytes(fd, out_bytes, false, now)
+                else:
+                    val recv_op = self.driver.submit_recv_raw(fd, 8192)
+                    self.op_to_fd[recv_op] = fd
+                    self.op_type[recv_op] = OP_RECV
+            TlsHandshakeStep.Completed(state, out_bytes, trailing_rx):
+                pending.completed_state = Some(state)
+                pending.trailing_rx = trailing_rx
+                self.tls_handshakes[fd] = pending
+                if out_bytes.len() > 0:
+                    self._send_raw_bytes(fd, out_bytes, false, now)
+                else:
+                    self._handle_tls_handshake_send_complete(fd, now)
+            TlsHandshakeStep.Failed(_err, alert_bytes):
+                self.tls_handshakes[fd] = pending
+                if alert_bytes.len() > 0:
+                    self._send_raw_bytes(fd, alert_bytes, true, now)
+                else:
+                    self.close_tls_handshake(fd)
+
+    me _handle_tls_handshake_send_complete(fd: i64, now: i64):
+        """Continue or finalize a non-blocking TLS handshake after an outbound flight finishes."""
+        if not self.tls_handshakes.contains_key(fd):
+            return
+        val pending = self.tls_handshakes[fd]
+        match pending.completed_state:
+            Some(state):
+                val trailing_rx = pending.trailing_rx
+                self.tls_handshakes.remove(fd)
+                if self.active_count > 0:
+                    self.active_count = self.active_count - 1
+                val keys = match state.session_keys:
+                    Some(session_keys): session_keys
+                    None:
+                        self.close_client(fd)
+                        return
+                val kind = protocol_from_alpn(state.alpn)
+                match kind:
+                    ProtocolKind.Unsupported:
+                        self.close_client(fd)
+                        return
+                    _:
+                        pass_dn
+                self.tls_sessions[fd] = TlsSessionState(
+                    keys: keys,
+                    cipher_suite: state.cipher_suite,
+                    client_seq: state.client_seq,
+                    server_seq: state.server_seq
+                )
+                self.tls_rx_streams[fd] = tls_application_record_stream_new_v1(state.client_seq)
+                if trailing_rx.len() > 0:
+                    match kind:
+                        ProtocolKind.Http1:
+                            self.track_h1_connection(fd, now)
+                            self.handle_recv(fd, trailing_rx, now)
+                        ProtocolKind.Http2:
+                            self.handle_h2_accept(fd, now)
+                            self.handle_recv(fd, trailing_rx, now)
+                        ProtocolKind.Unsupported:
+                            self.close_client(fd)
+                else:
+                    self.dispatch_by_alpn(state.alpn, fd, now)
+            None:
+                if now >= pending.deadline.value:
+                    self.close_tls_handshake(fd)
+                    return
+                val recv_op = self.driver.submit_recv_raw(fd, 8192)
+                self.op_to_fd[recv_op] = fd
+                self.op_type[recv_op] = OP_RECV
+
     me _send_bytes(fd: i64, bytes: [u8], close_after: bool, now: i64):
         """Send `bytes` after all that waits on this connection.
 
@@ -374,6 +475,10 @@ impl Worker:
             if wire.len() == 0:
                 self.close_wire_connection(fd)
                 return
+        self._send_raw_bytes(fd, wire, close_after, now)
+
+    me _send_raw_bytes(fd: i64, wire: [u8], close_after: bool, now: i64):
+        """Queue pre-framed wire bytes on `fd` without additional TLS record sealing."""
         if self.send_queues.contains_key(fd):
             var waiting = self.send_queues[fd]
             if waiting.file.left > 0:
@@ -500,7 +605,9 @@ impl Worker:
 
     pub(package) me close_wire_connection(fd: i64):
         """Close the active protocol owner without leaking TLS/H2 state."""
-        if self.ws_connections.contains_key(fd):
+        if self.tls_handshakes.contains_key(fd):
+            self.close_tls_handshake(fd)
+        elif self.ws_connections.contains_key(fd):
             self.close_websocket(fd)
         elif self.h2_connections.contains_key(fd):
             self.close_h2_connection(fd)
@@ -708,7 +815,7 @@ impl Worker:
         """Return bounded read-only ownership counts after cancellation/close."""
         WorkerResourceSnapshot(
             active_count: self.active_count,
-            active_connections: self.connections.len() + self.h2_connections.len() + self.ws_connections.len(),
+            active_connections: self.connections.len() + self.h2_connections.len() + self.ws_connections.len() + self.tls_handshakes.len(),
             h2_connections: self.h2_connections.len(),
             ws_connections: self.ws_connections.len(),
             pending_operations: self.op_to_fd.len(),

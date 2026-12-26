@@ -3,17 +3,26 @@
 # This module contains no worker lifecycle or mutable connection owner. It is
 # imported by the canonical Worker owner for bounded protocol transformations.
 
+use std.common.types.{Timestamp}
 use std.io.net_backend.{NetBackendCapabilities, net_backend_static_file_route}
 use std.http_server.types.{HttpResponseData}
 use std.http_server.response.{build_error}
 use std.http_server.range.{find_header}
 use std.http_server.send_queue.{SEND_PIECE_BYTES}
 use std.nogc_sync_mut.io_runtime.{file_read_bytes_at}
-use std.nogc_async_mut.io.tls_common.{TlsSessionKeys}
+use std.nogc_async_mut.io.tls_common.{TlsHandshakeState, TlsSessionKeys}
+use std.nogc_async_mut.io.tls_handshake.{TlsServerHandshake}
 use std.nogc_async_mut.io.tls12_gcm_record.{
     tls12_gcm_open_record, tls12_gcm_seal_alert, tls12_gcm_seal_record,
     build_gcm_explicit_nonce_hex, build_aead_aad_hex
 }
+
+pub(package) class PendingTlsHandshake:
+    """In-flight non-blocking TLS 1.2 handshake owned by a Worker."""
+    pub(package) handshake: TlsServerHandshake
+    pub(package) deadline: Timestamp
+    pub(package) completed_state: TlsHandshakeState?
+    pub(package) trailing_rx: [u8]
 
 pub(package) struct TlsSessionState:
     """Per-connection TLS session keys and sequence counters.
@@ -107,7 +116,7 @@ pub(package) fn tls_seal_alert_record(level: u8, description: u8, session: TlsSe
     tls12_gcm_seal_alert([level, description], session.keys.server_write_key, session.keys.server_write_iv, session.server_seq)
 
 # Strict same-package surface consumed by worker_owner and its extension.
-export TlsSessionState
+export PendingTlsHandshake, TlsSessionState
 export is_dynamic_handler, worker_static_file_route
 export worker_static_file_fallback_response, worker_sendfile_open_path_for_pending
 export worker_static_file_start_response
