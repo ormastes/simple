@@ -1,0 +1,77 @@
+"""
+Prevention spec for direct_spawn_stages_only_x86_64_elf_2026-12-24.
+Verifies stage_user_elf64 and stage_user_process_image_for_scheduler accept
+ARM64 and RISC-V64 ELF64 executables for their matching architecture and
+reject mismatched machine types.
+"""
+use std.spec.{describe, it, expect}
+use os.kernel.hal.arch_context.{Architecture}
+use os.kernel.loader.elf_loader.{stage_user_elf64, staged_x86_64_entry}
+use os.kernel.loader.process_image.{stage_user_process_image_for_scheduler}
+
+fn _push_u16(buf: [u8], value: i64) -> [u8]:
+    var out = buf
+    out.push((value & 0xFF).to_u8())
+    out.push(((value >> 8) & 0xFF).to_u8())
+    out
+
+fn _push_u32(buf: [u8], value: i64) -> [u8]:
+    var out = _push_u16(buf, value)
+    out = _push_u16(out, value >> 16)
+    out
+
+fn _push_u64(buf: [u8], value: i64) -> [u8]:
+    var out = _push_u32(buf, value)
+    out = _push_u32(out, value >> 32)
+    out
+
+fn _minimal_elf64(machine: i64, entry: i64) -> [u8]:
+    var out: [u8] = [0x7F.to_u8(), 0x45.to_u8(), 0x4C.to_u8(), 0x46.to_u8(), 2u8, 1u8, 1u8, 0u8]
+    while out.len() < 16:
+        out.push(0u8)
+    out = _push_u16(out, 2)         # ET_EXEC
+    out = _push_u16(out, machine)   # e_machine
+    out = _push_u32(out, 1)         # EV_CURRENT
+    out = _push_u64(out, entry)     # e_entry
+    out = _push_u64(out, 64)        # e_phoff
+    out = _push_u64(out, 0)         # e_shoff
+    out = _push_u32(out, 0)         # e_flags
+    out = _push_u16(out, 64)        # e_ehsize
+    out = _push_u16(out, 56)        # e_phentsize
+    out = _push_u16(out, 1)         # e_phnum
+    out = _push_u16(out, 0)         # e_shentsize
+    out = _push_u16(out, 0)         # e_shnum
+    out = _push_u16(out, 0)         # e_shstrndx
+    out = _push_u32(out, 1)         # PT_LOAD
+    out = _push_u32(out, 5)         # PF_R | PF_X
+    out = _push_u64(out, 0x80)      # p_offset
+    out = _push_u64(out, entry)     # p_vaddr
+    out = _push_u64(out, entry)     # p_paddr
+    out = _push_u64(out, 4)         # p_filesz
+    out = _push_u64(out, 4)         # p_memsz
+    out = _push_u64(out, 0x1000)    # p_align
+    while out.len() < 0x80:
+        out.push(0u8)
+    out.push(0xD6.to_u8())
+    out.push(0x5F.to_u8())
+    out.push(0x03.to_u8())
+    out.push(0xC0.to_u8())
+    out
+
+describe "stage_user_process_image_for_scheduler arch selection":
+    it "stages ARM64 (EM_AARCH64=183) ELF64 for Architecture.Arm64":
+        val elf = _minimal_elf64(183, 0x40000000)
+        expect(stage_user_elf64(elf, Architecture.Arm64)).to_equal(1)
+        expect(staged_x86_64_entry()).to_equal(0x40000000u64)
+        expect(stage_user_process_image_for_scheduler("/bin/arm", elf, Architecture.Arm64, [], [])).to_equal(1)
+
+    it "stages RISC-V64 (EM_RISCV=243) ELF64 for Architecture.Riscv64":
+        val elf = _minimal_elf64(243, 0x40000000)
+        expect(stage_user_elf64(elf, Architecture.Riscv64)).to_equal(1)
+        expect(staged_x86_64_entry()).to_equal(0x40000000u64)
+        expect(stage_user_process_image_for_scheduler("/bin/rv64", elf, Architecture.Riscv64, [], [])).to_equal(1)
+
+    it "rejects mismatched machine ELF64 with -4 / -8":
+        val arm_elf = _minimal_elf64(183, 0x40000000)
+        expect(stage_user_elf64(arm_elf, Architecture.X86_64)).to_equal(-4)
+        expect(stage_user_process_image_for_scheduler("/bin/arm", arm_elf, Architecture.X86_64, [], [])).to_equal(-8)
