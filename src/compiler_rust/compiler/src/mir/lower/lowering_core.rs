@@ -1838,6 +1838,75 @@ impl<'a> MirLowerer<'a> {
         tree(registry, fields, &deep)
     }
 
+    /// True when `ty` is a builtin container whose read-only query methods
+    /// cannot mutate user structs or fields.
+    pub(super) fn is_builtin_container(&self, ty: TypeId) -> bool {
+        self.type_registry.is_some_and(|registry| {
+            matches!(
+                registry.get(ty),
+                Some(
+                    crate::hir::HirType::Array { .. }
+                        | crate::hir::HirType::Dict { .. }
+                        | crate::hir::HirType::String
+                )
+            )
+        })
+    }
+
+    /// True when values of type `ty` can transitively hold a value of type `target`.
+    /// Memoized per type registry in `stored_array_reach_memo`.
+    /// Conservative on `TypeId::ANY`, unknown types, and `Mixin`/`Promise` containers.
+    pub(super) fn type_reaches(&self, ty: TypeId, target: TypeId) -> bool {
+        if ty == TypeId::ANY || target == TypeId::ANY || !ty.is_known() || !target.is_known() {
+            return true;
+        }
+        let Some(registry) = self.type_registry else {
+            return true;
+        };
+        if let Some(hit) = self.stored_array_reach_memo.borrow().get(&(ty, target)) {
+            return *hit;
+        }
+        let mut seen = HashSet::new();
+        let mut stack = vec![ty];
+        let mut hit = false;
+        while let Some(t) = stack.pop() {
+            if !seen.insert(t) {
+                continue;
+            }
+            if t == TypeId::ANY || !t.is_known() {
+                hit = true;
+                break;
+            }
+            let inner: Vec<TypeId> = match registry.get(t) {
+                Some(crate::hir::HirType::Struct { fields, .. })
+                | Some(crate::hir::HirType::Mixin { fields, .. }) => fields.iter().map(|(_, f)| *f).collect(),
+                Some(crate::hir::HirType::Enum { variants, .. }) => {
+                    variants.iter().flat_map(|(_, v)| v.iter().flatten().copied()).collect()
+                }
+                Some(crate::hir::HirType::Array { element, .. }) => vec![*element],
+                Some(crate::hir::HirType::Dict { key, value }) => vec![*key, *value],
+                Some(crate::hir::HirType::Tuple(items)) | Some(crate::hir::HirType::Union { variants: items }) => {
+                    items.clone()
+                }
+                Some(crate::hir::HirType::LabeledTuple(items)) => items.iter().map(|(_, t)| *t).collect(),
+                Some(crate::hir::HirType::Pointer { inner, .. })
+                | Some(crate::hir::HirType::Promise { inner }) => vec![*inner],
+                Some(crate::hir::HirType::Any | crate::hir::HirType::Unknown) | None => {
+                    hit = true;
+                    break;
+                }
+                _ => Vec::new(),
+            };
+            if inner.contains(&target) {
+                hit = true;
+                break;
+            }
+            stack.extend(inner);
+        }
+        self.stored_array_reach_memo.borrow_mut().insert((ty, target), hit);
+        hit
+    }
+
     /// `true` when `copy_if_value_type` copies a value of type `ty`: a
     /// declared `struct` with a concrete, non-empty field list.
     pub(super) fn copies_as_value_struct(&self, ty: TypeId) -> bool {

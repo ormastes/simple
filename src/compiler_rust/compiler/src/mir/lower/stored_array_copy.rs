@@ -3491,40 +3491,7 @@ impl<'a> MirLowerer<'a> {
             Some(HirType::ExternClass { .. }) => true,
             _ => false,
         };
-        // Memoized per type registry (cleared where it is set), not per function.
-        let reach_memo = &self.stored_array_reach_memo;
-        let reaches = |ty: TypeId, c: TypeId| -> bool {
-            if let Some(hit) = reach_memo.borrow().get(&(ty, c)) {
-                return *hit;
-            }
-            let mut seen = HashSet::new();
-            let mut stack = vec![ty];
-            let mut hit = false;
-            while let Some(t) = stack.pop() {
-                if !seen.insert(t) {
-                    continue;
-                }
-                let inner: Vec<TypeId> = match registry.get(t) {
-                    Some(HirType::Struct { fields, .. }) => fields.iter().map(|(_, f)| *f).collect(),
-                    Some(HirType::Enum { variants, .. }) => {
-                        variants.iter().flat_map(|(_, v)| v.iter().flatten().copied()).collect()
-                    }
-                    Some(HirType::Array { element, .. }) => vec![*element],
-                    Some(HirType::Dict { key, value }) => vec![*key, *value],
-                    Some(HirType::Tuple(items)) | Some(HirType::Union { variants: items }) => items.clone(),
-                    Some(HirType::LabeledTuple(items)) => items.iter().map(|(_, t)| *t).collect(),
-                    Some(HirType::Pointer { inner, .. }) => vec![*inner],
-                    _ => Vec::new(),
-                };
-                if inner.contains(&c) {
-                    hit = true;
-                    break;
-                }
-                stack.extend(inner);
-            }
-            reach_memo.borrow_mut().insert((ty, c), hit);
-            hit
-        };
+        let reaches = |ty: TypeId, c: TypeId| self.type_reaches(ty, c);
         let summary = &self.borrow_summary;
         let ro = |callee: &str, pos: usize, nargs: usize| summary.reads_param_only(callee, pos, nargs);
         let callee_param = |callee: &str, pos: usize| -> Option<(&[HirStmt], usize)> {

@@ -3107,11 +3107,15 @@ impl<'a> MirLowerer<'a> {
                     let summary = &self.borrow_summary;
                     let root_captured = super::array_move::place_root_local_pub(iterable)
                         .is_some_and(|r| self.array_move_sites.captured_locals.contains(&r));
-                    super::array_move::stmts_may_change_place_with_captures(
+                    let reaches = |ty: crate::hir::TypeId, target: crate::hir::TypeId| self.type_reaches(ty, target);
+                    let is_builtin_container = |ty: crate::hir::TypeId| self.is_builtin_container(ty);
+                    super::array_move::stmts_may_change_place_with_reaches(
                         body,
                         iterable,
                         &|callee, pos, nargs| summary.reads_param_only(callee, pos, nargs),
                         root_captured,
+                        Some(&reaches),
+                        Some(&is_builtin_container),
                     )
                 };
                 let entry_snapshot = if body_may_change_iterable {
@@ -3397,10 +3401,21 @@ impl<'a> MirLowerer<'a> {
                 // Stage 2 SEGVs were that miss
                 // (doc/08_tracking/bug/seed_for_in_struct_copy_shallow_release_stage2_segv_2026-12-12.md).
                 let elide_for_struct_copy = !self.copies_as_value_struct(element_ty)
-                    || !pattern_local.is_some_and(|p| {
+                    || !(pattern_local.is_some_and(|p| {
                         let may_be_value_struct = |ty: crate::hir::TypeId| self.may_copy_as_value_struct(ty);
                         super::array_move::stmts_write_through_local(body, p, &may_be_value_struct)
                             || super::array_move::stmts_call_method_on_local(body, p, &may_be_value_struct)
+                    }) || {
+                        let summary = &self.borrow_summary;
+                        super::array_move::stmts_may_write_struct_via_alias(
+                            body,
+                            iterable,
+                            element_ty,
+                            *pattern_local,
+                            &|callee, pos, nargs| summary.reads_param_only(callee, pos, nargs),
+                            &|ty, target| self.type_reaches(ty, target),
+                            &|ty| self.is_builtin_container(ty),
+                        )
                     });
 
                 // Load current index and get element
