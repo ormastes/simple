@@ -5131,6 +5131,8 @@ public static class Stage3MaterializedConsumer {
         IntPtr security, uint disposition, uint flags, IntPtr template);
     [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
     static extern uint GetFileAttributesW(string p);
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern bool DeleteFileW(string p);
     [DllImport("kernel32.dll", SetLastError=true)]
     static extern bool GetFileInformationByHandle(SafeFileHandle h, out Info info);
     [DllImport("kernel32.dll", SetLastError=true)]
@@ -5187,8 +5189,10 @@ public static class Stage3MaterializedConsumer {
                     throw new IOException("publication.source-not-regular");
                 using (var parent = Open(Path.GetDirectoryName(destination), true, 0)) {
                     var dir = Identity(parent);
-                    if ((dir.Attributes & 0x410u) != 0x10u || src.Volume != dir.Volume)
-                        throw new IOException("publication.parent-or-volume");
+                    if ((dir.Attributes & 0x410u) != 0x10u)
+                        throw new IOException("publication.parent-or-volume:parent-not-plain-directory:attrs=0x" + dir.Attributes.ToString("X"));
+                    if (src.Volume != dir.Volume)
+                        throw new IOException("publication.parent-or-volume:cross-volume:src=0x" + src.Volume.ToString("X") + ":dst=0x" + dir.Volume.ToString("X"));
                     bool replace = false;
                     uint attrs = GetFileAttributesW(NativePath(destination));
                     int error = Marshal.GetLastWin32Error();
@@ -6137,8 +6141,41 @@ public static class Stage3MaterializedConsumer {
             foreach (string generated in generatedAuthorities) CheckGeneratedAuthority(root, generated, held);
             if (Fingerprint(policyHandle) != policyIdentity) throw new IOException("policy.changed");
             Tick();
-            File.WriteAllText(Environment.GetEnvironmentVariable("STAGE3_RESULT"), result, new UTF8Encoding(false));
-            PublishSnapshot(Environment.GetEnvironmentVariable("STAGE3_RESULT"), Environment.GetEnvironmentVariable("STAGE3_OUTPUT"));
+            string outputPath = Environment.GetEnvironmentVariable("STAGE3_OUTPUT");
+            string resultPath = Environment.GetEnvironmentVariable("STAGE3_RESULT");
+            if (!String.IsNullOrEmpty(resultPath)) {
+                File.WriteAllText(resultPath, result, new UTF8Encoding(false));
+                PublishSnapshot(resultPath, outputPath);
+            } else {
+                // Stage the snapshot as a sibling of STAGE3_OUTPUT so the
+                // atomic same-volume FILE_RENAME_INFO rename never fails when
+                // TMPDIR / /tmp resides on a different Windows drive letter.
+                // Staging happens only after AuditTree and Inventory finish,
+                // so no temporary file exists during the source tree audit.
+                string outputFull = Path.GetFullPath(outputPath);
+                string outputDir = Path.GetDirectoryName(outputFull);
+                if (String.IsNullOrEmpty(outputDir)) throw new IOException("publication.output-parent-missing");
+                string sibling = Path.Combine(outputDir, ".stage3-snapshot." + System.Diagnostics.Process.GetCurrentProcess().Id + "." + Guid.NewGuid().ToString("N") + ".tmp");
+                bool createdTemp = false;
+                try {
+                    var publishHeld = new List<SafeFileHandle>();
+                    try {
+                        Parents(sibling, false, publishHeld);
+                        using (var fh = CreateFileW(NativePath(sibling), 0x40000000u, 0, IntPtr.Zero, 1, 0x80u, IntPtr.Zero)) {
+                            if (fh.IsInvalid) { fh.Dispose(); throw Error("publication.stage-create"); }
+                            createdTemp = true;
+                            using (var fs = new FileStream(fh, FileAccess.Write)) {
+                                byte[] bytes = new UTF8Encoding(false).GetBytes(result);
+                                fs.Write(bytes, 0, bytes.Length);
+                            }
+                        }
+                    } finally { foreach (var h in publishHeld) h.Dispose(); }
+                    PublishSnapshot(sibling, outputFull);
+                    createdTemp = false;
+                } finally {
+                    if (createdTemp) DeleteFileW(NativePath(sibling));
+                }
+            }
 
         } finally { watchdog.Dispose(); if (policyStream != null) policyStream.Dispose(); foreach (var h in held) h.Dispose(); }
     }
@@ -6211,11 +6248,11 @@ bootstrap_stage3_materialized_git_state() (
     STAGE3_ROOT=$(cygpath -aw "$root") || exit 1
     STAGE3_ROOT_B64=$(printf %s "$root" | base64 -w0) || exit 1
     STAGE3_RECEIPT=$(cygpath -aw "$receipt") || exit 1
-    STAGE3_RESULT=$(cygpath -aw "$work/result") || exit 1
+    unset STAGE3_RESULT
     STAGE3_OUTPUT=$(cygpath -aw "$output") || exit 1
     STAGE3_GIT=$(cygpath -aw "$(command -v git)") || exit 1
     STAGE3_SH=$(cygpath -aw /usr/bin/sh.exe) || exit 1
-    export STAGE3_ROOT STAGE3_ROOT_B64 STAGE3_RECEIPT STAGE3_RESULT STAGE3_OUTPUT STAGE3_GIT STAGE3_SH
+    export STAGE3_ROOT STAGE3_ROOT_B64 STAGE3_RECEIPT STAGE3_OUTPUT STAGE3_GIT STAGE3_SH
     # The C# watchdog budget (MaxMillis) must win the race against this outer
     # kill: a too-tight timeout here reports a healthy, still-walking consumer
     # as a generic bind failure. Unset -> the native ceiling (1200s). The old
