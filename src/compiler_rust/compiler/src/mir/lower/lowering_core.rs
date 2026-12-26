@@ -5785,7 +5785,21 @@ impl<'a> MirLowerer<'a> {
 
         // Apply AOP weaving if there are advice declarations (#1000-1050)
         if !hir.aop_advices.is_empty() {
-            let weaving_config = crate::weaving::WeavingConfig::from_hir_advices(&hir.aop_advices);
+            let is_hir_result_type = |ty: TypeId| {
+                matches!(
+                    hir.types.get(ty),
+                    Some(crate::hir::HirType::Enum { name, .. })
+                        if name == "Result" || name.ends_with("::Result")
+                )
+            };
+            let result_returning_advices: std::collections::HashSet<String> = module
+                .functions
+                .iter()
+                .filter(|f| is_hir_result_type(f.return_type) || f.return_type == TypeId::ANY)
+                .map(|f| f.name.clone())
+                .collect();
+            let weaving_config = crate::weaving::WeavingConfig::from_hir_advices(&hir.aop_advices)
+                .with_result_returning_advices(result_returning_advices);
             let weaver = crate::weaving::Weaver::new(weaving_config);
 
             let mut total_join_points = 0;
@@ -5793,7 +5807,8 @@ impl<'a> MirLowerer<'a> {
             let mut all_diagnostics = Vec::new();
 
             for func in &mut module.functions {
-                let result = weaver.weave_function(func);
+                let target_returns_result = is_hir_result_type(func.return_type);
+                let result = weaver.weave_function_with_result_info(func, target_returns_result);
                 total_join_points += result.join_points_woven;
                 total_advices += result.advices_inserted;
                 all_diagnostics.extend(result.diagnostics);

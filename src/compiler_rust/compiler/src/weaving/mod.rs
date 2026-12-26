@@ -49,6 +49,7 @@ mod tests {
             after_error_advices: Vec::new(),
             around_advices: Vec::new(),
             security_advice_plans: Vec::new(),
+            result_returning_advices: Default::default(),
         };
         let weaver = Weaver::new(config);
 
@@ -205,6 +206,7 @@ mod tests {
             after_error_advices: Vec::new(),
             around_advices: Vec::new(),
             security_advice_plans: Vec::new(),
+            result_returning_advices: Default::default(),
         };
 
         let weaver = Weaver::new(config);
@@ -256,6 +258,7 @@ mod tests {
             after_error_advices: Vec::new(),
             around_advices: Vec::new(),
             security_advice_plans: Vec::new(),
+            result_returning_advices: Default::default(),
         };
 
         let weaver = Weaver::new(config);
@@ -347,6 +350,7 @@ mod tests {
             after_error_advices: Vec::new(),
             around_advices: vec![rule],
             security_advice_plans: vec![plan],
+            result_returning_advices: Default::default(),
         };
 
         let weaver = Weaver::new(config);
@@ -440,6 +444,7 @@ mod tests {
             after_error_advices: Vec::new(),
             around_advices: vec![rule],
             security_advice_plans: vec![plan],
+            result_returning_advices: Default::default(),
         };
         let weaver = Weaver::new(config);
         let mut func = MirFunction::new("test_fn".to_string(), TypeId::I64, Visibility::Public);
@@ -506,6 +511,7 @@ mod tests {
             after_error_advices: Vec::new(),
             around_advices: Vec::new(),
             security_advice_plans: Vec::new(),
+            result_returning_advices: Default::default(),
         };
 
         let weaver = Weaver::new(config);
@@ -582,6 +588,7 @@ mod tests {
             after_error_advices: Vec::new(),
             around_advices: Vec::new(),
             security_advice_plans: Vec::new(),
+            result_returning_advices: Default::default(),
         };
 
         let weaver = Weaver::new(config);
@@ -613,6 +620,7 @@ mod tests {
             after_error_advices: vec![error_rule],
             around_advices: Vec::new(),
             security_advice_plans: Vec::new(),
+            result_returning_advices: Default::default(),
         };
 
         let weaver = Weaver::new(config);
@@ -665,6 +673,7 @@ mod tests {
             after_error_advices: vec![error_rule],
             around_advices: Vec::new(),
             security_advice_plans: Vec::new(),
+            result_returning_advices: Default::default(),
         };
 
         let weaver = Weaver::new(config);
@@ -693,6 +702,7 @@ mod tests {
             after_error_advices: Vec::new(),
             around_advices: Vec::new(),
             security_advice_plans: Vec::new(),
+            result_returning_advices: Default::default(),
         };
 
         let weaver = Weaver::new(config);
@@ -724,6 +734,7 @@ mod tests {
             after_error_advices: Vec::new(),
             around_advices: Vec::new(),
             security_advice_plans: Vec::new(),
+            result_returning_advices: Default::default(),
         };
 
         let weaver = Weaver::new(config);
@@ -753,6 +764,7 @@ mod tests {
             after_error_advices: Vec::new(),
             around_advices: Vec::new(),
             security_advice_plans: Vec::new(),
+            result_returning_advices: Default::default(),
         };
 
         let weaver = Weaver::new(config);
@@ -789,6 +801,7 @@ mod tests {
             after_error_advices: Vec::new(),
             around_advices: Vec::new(),
             security_advice_plans: Vec::new(),
+            result_returning_advices: Default::default(),
         };
 
         let weaver = Weaver::new(config);
@@ -818,6 +831,7 @@ mod tests {
             after_error_advices: Vec::new(),
             around_advices: Vec::new(),
             security_advice_plans: Vec::new(),
+            result_returning_advices: Default::default(),
         };
 
         let weaver = Weaver::new(config);
@@ -851,6 +865,7 @@ mod tests {
             after_error_advices: Vec::new(),
             around_advices: Vec::new(),
             security_advice_plans: Vec::new(),
+            result_returning_advices: Default::default(),
         };
 
         let weaver = Weaver::new(config);

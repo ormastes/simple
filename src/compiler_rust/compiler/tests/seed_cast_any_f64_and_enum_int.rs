@@ -86,6 +86,9 @@ fn any_as_f64_emits_checked_helper_and_stops_on_text_and_nil_in_jit() {
         let src = match case.as_str() {
             "str_f64" => "fn box_any(v: any) -> any:\n    v\nfn main() -> i64:\n    val v = box_any(\"q\")\n    val f = v as f64\n    return 0\n",
             "nil_f64" => "fn box_any(v: any) -> any:\n    v\nfn main() -> i64:\n    val v = box_any(nil)\n    val f = v as f64\n    return 0\n",
+            "direct_ab_f64" => "fn main() -> i64:\n    val f = \"ab\" as f64\n    return 0\n",
+            "direct_ab_f32" => "fn main() -> i64:\n    val f = \"ab\" as f32\n    return 0\n",
+            "direct_q_f64" => "fn main() -> i64:\n    val f = \"q\" as f64\n    return 0\n",
             other => panic!("unexpected child case: {other}"),
         };
         let _ = run_jit(src);
@@ -103,6 +106,9 @@ fn any_as_f64_emits_checked_helper_and_stops_on_text_and_nil_in_jit() {
     for (case, expected_msg) in [
         ("str_f64", "cannot cast str to f64"),
         ("nil_f64", "cannot cast nil to f64"),
+        ("direct_ab_f64", "cannot cast str to f64"),
+        ("direct_ab_f32", "cannot cast str to f32"),
+        ("direct_q_f64", "cannot cast str to f64"),
     ] {
         let out = std::process::Command::new(&exe)
             .arg("--exact")

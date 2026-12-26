@@ -97,6 +97,7 @@ pub struct WeavingConfig {
     pub after_error_advices: Vec<WeavingRule>,
     pub around_advices: Vec<WeavingRule>,
     pub security_advice_plans: Vec<SecurityAdvicePlan>,
+    pub result_returning_advices: std::collections::HashSet<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -117,6 +118,7 @@ impl WeavingConfig {
             after_error_advices: Vec::new(),
             around_advices: Vec::new(),
             security_advice_plans: Vec::new(),
+            result_returning_advices: std::collections::HashSet::new(),
         }
     }
 
@@ -142,6 +144,7 @@ impl WeavingConfig {
             after_error_advices: Vec::new(),
             around_advices,
             security_advice_plans: Vec::new(),
+            result_returning_advices: std::collections::HashSet::new(),
         }
     }
 
@@ -176,6 +179,7 @@ impl WeavingConfig {
             after_error_advices,
             around_advices,
             security_advice_plans: Vec::new(),
+            result_returning_advices: std::collections::HashSet::new(),
         }
     }
 
@@ -187,6 +191,14 @@ impl WeavingConfig {
     pub fn with_security_advice_plans(mut self, plans: Vec<SecurityAdvicePlan>) -> Self {
         self.security_advice_plans = plans;
         self.enabled = self.enabled || !self.security_advice_plans.is_empty();
+        self
+    }
+
+    pub fn with_result_returning_advices(
+        mut self,
+        result_returning_advices: std::collections::HashSet<String>,
+    ) -> Self {
+        self.result_returning_advices = result_returning_advices;
         self
     }
 

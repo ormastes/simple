@@ -1002,17 +1002,16 @@ impl<'a> MirLowerer<'a> {
             (source_reg, from_ty)
         };
 
-        // `v as f64`/`f32` on the seed JIT lane where `v` is `any`, `text`, or
-        // `char`: route through `rt_any_cast_float_checked` so ints, floats,
-        // and bools (1.0/0.0) convert cleanly while text and nil stop with the
+        // `v as f64`/`f32` where `v` is `any`, `text`, or `char`: route
+        // through `rt_any_cast_float_checked` so ints, floats, and bools
+        // (1.0/0.0) convert cleanly while text and nil stop with the
         // interpreter's type error (instead of multiplying by 1.0 or reading
         // the first byte).
         // Bug: doc/08_tracking/bug/db/seed_any_cast_to_f64_accepts_text_and_nil_2026-12-25.sdn
         // Bug: doc/08_tracking/bug/db/text_cast_to_int_differs_by_lane_2026-12-25.sdn
-        let checked_float_bits = if self.signed_word_lane
-            && (from_ty == TypeId::STRING
-                || from_ty == TypeId::CHAR
-                || (from_ty == TypeId::ANY && !Self::is_raw_literal_typed_any(inner)))
+        let checked_float_bits = if from_ty == TypeId::STRING
+            || from_ty == TypeId::CHAR
+            || (from_ty == TypeId::ANY && !Self::is_raw_literal_typed_any(inner))
         {
             match target {
                 TypeId::F32 => Some(32i64),
@@ -1048,63 +1047,36 @@ impl<'a> MirLowerer<'a> {
             (source_reg, from_ty)
         };
 
-        // `v as <numeric>` with `v: any`: the source is a tagged word, and
-        // `MirInst::Cast` converts raw bits (`v as f64` with `v = 3` answered
-        // 24.0). For a float target the value may be an int or a float box, so
-        // promote through the run-time dispatched `v * 1.0` and decode the
-        // float; for an integer target decode the tagged integer.
+        // `v as <integer>` with `v: any`: the source is a tagged word, and
+        // `MirInst::Cast` converts raw bits. Decode through `rt_any_cast_int`.
         let (source_reg, from_ty) = if from_ty == TypeId::ANY
             && !Self::is_raw_literal_typed_any(inner)
             && Self::is_native_scalar(target)
             && target != TypeId::BOOL
             && target != TypeId::CHAR
+            && !matches!(target, TypeId::F32 | TypeId::F64)
         {
-            if matches!(target, TypeId::F32 | TypeId::F64) {
-                let bits = if target == TypeId::F32 { 32 } else { 64 };
-                let decoded = self.with_func(|func, current_block| {
-                    let bits_reg = func.new_vreg();
-                    let boxed = func.new_vreg();
-                    let decoded = func.new_vreg();
-                    let block = func.block_mut(current_block).unwrap();
-                    block.instructions.push(MirInst::ConstInt {
-                        dest: bits_reg,
-                        value: bits,
-                    });
-                    block.instructions.push(MirInst::Call {
-                        dest: Some(boxed),
-                        target: crate::mir::CallTarget::from_name("rt_any_cast_float_checked"),
-                        args: vec![source_reg, bits_reg],
-                    });
-                    block.instructions.push(MirInst::UnboxFloat {
-                        dest: decoded,
-                        value: boxed,
-                    });
-                    decoded
-                })?;
-                (decoded, TypeId::F64)
-            } else {
-                // Integer target: decode through `rt_any_cast_int`, not
-                // `UnboxInt`. `rt_value_unbox_int` passes a heap value through
-                // verbatim, so an `any` holding a heap-boxed FLOAT cast to the
-                // box address (`41.75 as i64` == 4244870612817). `rt_any_cast_int`
-                // truncates a float and is otherwise the same tag-aware decode
-                // (tagged int, true/false -> 1/0, wide int).
-                // doc/08_tracking/bug/jit_any_float_cast_to_int_reads_heap_word_2026-11-13.md
-                // Text takes the CAST contract (one code point -> that code
-                // point), NOT `rt_any_to_int`'s `.to_i64()` parse: `char_at`
-                // is ANY-typed, so `s.char_at(i) as i64` parsed "6" to 6.
-                // doc/08_tracking/bug/char_at_as_i64_parses_digit_jit_ppm_header_2026-11-23.md
-                let decoded = self.with_func(|func, current_block| {
-                    let dest = func.new_vreg();
-                    func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
-                        dest: Some(dest),
-                        target: crate::mir::CallTarget::from_name("rt_any_cast_int"),
-                        args: vec![source_reg],
-                    });
-                    dest
-                })?;
-                (decoded, TypeId::I64)
-            }
+            // Integer target: decode through `rt_any_cast_int`, not
+            // `UnboxInt`. `rt_value_unbox_int` passes a heap value through
+            // verbatim, so an `any` holding a heap-boxed FLOAT cast to the
+            // box address (`41.75 as i64` == 4244870612817). `rt_any_cast_int`
+            // truncates a float and is otherwise the same tag-aware decode
+            // (tagged int, true/false -> 1/0, wide int).
+            // doc/08_tracking/bug/jit_any_float_cast_to_int_reads_heap_word_2026-11-13.md
+            // Text takes the CAST contract (one code point -> that code
+            // point), NOT `rt_any_to_int`'s `.to_i64()` parse: `char_at`
+            // is ANY-typed, so `s.char_at(i) as i64` parsed "6" to 6.
+            // doc/08_tracking/bug/char_at_as_i64_parses_digit_jit_ppm_header_2026-11-23.md
+            let decoded = self.with_func(|func, current_block| {
+                let dest = func.new_vreg();
+                func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
+                    dest: Some(dest),
+                    target: crate::mir::CallTarget::from_name("rt_any_cast_int"),
+                    args: vec![source_reg],
+                });
+                dest
+            })?;
+            (decoded, TypeId::I64)
         } else {
             (source_reg, from_ty)
         };
