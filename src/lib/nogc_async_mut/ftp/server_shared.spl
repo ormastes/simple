@@ -20,6 +20,7 @@ use std.nogc_async_mut.net_service.password_pool.{PasswordAnswer}
 use std.nogc_async_mut.net_service.pump_core.{PUMP_DENIALS_PER_SECOND}
 use std.nogc_async_mut.service.byte_fifo.{ByteFifo}
 use std.nogc_sync_mut.io.crypto_sffi.{random_hex}
+use std.nogc_async_mut.net_service.tls.{TlsEngineConfig}
 
 # @allow(primitive_api) reason: port numbers and one switch, checked where the configuration is read.
 pub struct FtpServerOptions:
@@ -29,6 +30,9 @@ pub struct FtpServerOptions:
     stall_ms: i64
     max_upload_bytes: i64                                   # 0 = no limit
     min_free_bytes: i64
+    tls_cert_path: text
+    tls_key_path: text
+    tls_required: bool
 
 # A login that has to wait longer than this for the throttle is refused.
 val LOGIN_HOLD_MS: i64 = 5000
@@ -106,6 +110,8 @@ pub class FtpServerShared:
     new_files: fn(i64) -> FtpFiles
     peer_left: fn(i64) -> bool                              # descriptor of a control connection; has its client closed it?
     use_pool: bool                                          # true: route PASS checks to pump PasswordPool
+    tls_config: TlsEngineConfig?                            # server TLS identity for AUTH TLS / PROT P
+    tls_required: bool                                      # refuse cleartext USER/PASS (534) and PROT C (534)
     channels: [FtpChannel]                                  # by slot, see make_room
     pending: [FtpPending]
     jobs: i64                                               # number of the last job
@@ -127,10 +133,21 @@ pub class FtpServerShared:
             new_files: \slot: ftp_host_files(slot, run_id),
             peer_left: ftp_make_peer_left(),
             use_pool: false,
+            tls_config: None,
+            tls_required: options.tls_required,
             channels: [], pending: _no_checks(), jobs: 0, waiting: 0, verify_free_ms: 0, failures_max: 6,
             away_second: 0, away: 0, away_untold: 0)
         _servers.push(made)
         made
+
+    me set_tls(config: TlsEngineConfig, required: bool):
+        self.tls_config = Some(config)
+        self.tls_required = required
+
+    fn tls_enabled() -> bool:
+        match self.tls_config:
+            case Some(_): true
+            case _: false
 
     # Decides one login attempt, or hands it to the checker as job self.jobs.
     # The throttle is asked first; a refusal by it runs no check. A guess

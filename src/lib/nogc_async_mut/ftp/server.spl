@@ -20,6 +20,7 @@ use std.nogc_async_mut.net_service.password_pool.{PasswordAnswer, PasswordPoolCo
 use std.nogc_async_mut.net_service.pump.{ServicePump}
 use std.nogc_sync_mut.io.crypto_sffi.{random_hex}
 use std.nogc_sync_mut.sosix.secret_file_v1.{secret_file_create_v1, secret_file_read_text_v1}
+use std.nogc_async_mut.net_service.tls.{TlsEngineConfig}
 
 # Service keys beside the common ones (net_service.config).
 pub val FTPD_CONFIG_KEYS: [text] = [
@@ -54,7 +55,7 @@ fn _passive_range(value: text) -> Result<FtpServerOptions, text>:
     if first < 1024 or last < first:
         return Err("passive_ports must be a range like \"50000-50100\", from port 1024 up")
     Ok(FtpServerOptions(passive_first: first, passive_last: last, active_mode: false, stall_ms: 0,
-        max_upload_bytes: 0, min_free_bytes: 0))
+        max_upload_bytes: 0, min_free_bytes: 0, tls_cert_path: "", tls_key_path: "", tls_required: false))
 
 fn _number(config: SvcConfig, key: text, fallback: text, least: i64) -> Result<i64, text>:
     val value = ftp_decimal_text(config.extra[key] ?? fallback, 4611686018427387904)
@@ -70,14 +71,19 @@ pub fn ftpd_options(config: SvcConfig, accounts: AccountStore) -> Result<FtpServ
             usable = usable + 1
     if usable == 0:
         return Err("no account has the role {FTP_ROLE}, so nobody could log in")
-    if config.tls_required or config.tls_cert_path != "":
-        return Err("TLS is configured but this server does not support it yet")
+    if config.tls_required and (config.tls_cert_path == "" or config.tls_key_path == ""):
+        return Err("tls.required needs tls.cert and tls.key")
+    if (config.tls_cert_path == "") != (config.tls_key_path == ""):
+        return Err("keys tls.cert and tls.key must be set together")
     for addr in config.listen:
         if addr.starts_with("["):
             return Err("cannot listen on {addr}: the native runtime has no IPv6 yet")
-        if not config.allow_cleartext and not _is_loopback(addr):
-            return Err("{addr} is not a loopback address; passwords would be readable on the way (tls.allow_cleartext: true permits it)")
+        if not config.allow_cleartext and not config.tls_required and not _is_loopback(addr):
+            return Err("{addr} is not a loopback address; passwords would be readable on the way (tls.required: true or tls.allow_cleartext: true permits it)")
     var options = _passive_range(config.extra["passive_ports"] ?? "50000-50100")?
+    options.tls_cert_path = config.tls_cert_path
+    options.tls_key_path = config.tls_key_path
+    options.tls_required = config.tls_required
     val active = config.extra["active_mode"] ?? "false"
     if active != "true" and active != "false":
         return Err("active_mode must be true or false")
@@ -108,12 +114,20 @@ pub fn ftpd_late_handler(shared: FtpServerShared) -> fn(i64, i64, PasswordAnswer
     val server_id = shared.id
     \_conn_id, job, answer, now_ms: ftp_server(server_id).late(job, ftp_verdict_of_password(answer), now_ms)
 
+# @allow(primitive_api) reason: explicit FTPS setup helper taking cert/key file paths and required flag
+pub fn ftpd_enable_tls(shared: FtpServerShared, cert_path: text, key_path: text, required: bool) -> Result<(), text>:
+    """Loads the server TLS identity for explicit FTPS (AUTH TLS / PROT P)."""
+    val cfg = TlsEngineConfig.server(cert_path, key_path, ["ftp"])?
+    shared.set_tls(cfg, required)
+    Ok(())
+
 pub fn ftpd_warnings(config: SvcConfig) -> [text]:
     """What the operator should know at every start."""
     var out: [text] = []
-    for addr in config.listen:
-        if not _is_loopback(addr):
-            out.push("{addr} is served without encryption: passwords and files can be read on the way")
+    if not config.tls_required:
+        for addr in config.listen:
+            if not _is_loopback(addr):
+                out.push("{addr} is served without encryption: passwords and files can be read on the way")
     out
 
 pub fn ftpd_shared(options: FtpServerOptions, accounts: AccountStore, throttle_path: text) -> FtpServerShared:
@@ -170,4 +184,4 @@ pub fn ftpd_pump(shared: FtpServerShared, limits: SvcLimits, lifecycle: ServerLi
     pump.sessions_hold(FTPD_SESSION_HOLD_BYTES)
     pump
 
-export FTPD_CONFIG_KEYS, ftpd_options, ftpd_password_pool_config, ftpd_late_handler, ftpd_warnings, ftpd_limits, ftpd_limits_default, ftpd_shared, ftpd_load_throttle, ftpd_pump
+export FTPD_CONFIG_KEYS, ftpd_options, ftpd_password_pool_config, ftpd_late_handler, ftpd_enable_tls, ftpd_warnings, ftpd_limits, ftpd_limits_default, ftpd_shared, ftpd_load_throttle, ftpd_pump

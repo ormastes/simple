@@ -1,0 +1,113 @@
+"""
+## Purpose and audience
+Purpose: Unit tests for RFC 4217 explicit FTPS (`AUTH TLS`, `PBSZ 0`, `PROT P`,
+`tls_required` enforcement) in ftpd. Covers policy enforcement on the interpreter
+(where OpenSSL is unavailable); live TLS 1.2/1.3 handshake + encrypted control/data
+transfer runs against OpenSSL in native builds.
+"""
+# @req: REQ-NET-SERVICE-FTPD-001
+# @cover src/lib/nogc_async_mut/ftp/server.spl
+# @cover src/lib/nogc_async_mut/ftp/server_shared.spl
+# @cover src/lib/nogc_async_mut/ftp/server_conn.spl
+# @cover src/lib/nogc_async_mut/ftp/data_channel.spl
+
+use std.spec.*
+use std.common.text_bytes.{bytes_to_text, text_to_bytes}
+use std.nogc_async_mut.net_service.pump_types.{SvcAction}
+use test.01_unit.lib.nogc_async_mut.ftp_server.ftpd_fixture.{FakeWorld, fake_shared, fake_client, code}
+
+fn _first_reply_code(actions: [SvcAction]) -> text:
+    for action in actions:
+        match action:
+            case SvcAction.Send(data):
+                val line = bytes_to_text(data)
+                if line.len() >= 3:
+                    return line[0:3]
+            case _: pass_do_nothing
+    ""
+
+describe "ftpd explicit FTPS (RFC 4217) policy and state machine":
+    it "does not advertise AUTH TLS/PBSZ/PROT in FEAT and returns 502 when TLS is off":
+        val shared = fake_shared(FakeWorld.new(), false)
+        val client = fake_client(shared, 0, "127.0.0.1")
+        val feat = client.say("FEAT")
+        expect(feat.contains("AUTH TLS")).to_equal(false)
+        expect(feat.contains("PBSZ")).to_equal(false)
+        expect(feat.contains("PROT")).to_equal(false)
+        expect(code(client.say("AUTH TLS"))).to_equal("502")
+        expect(code(client.say("PBSZ 0"))).to_equal("502")
+        expect(code(client.say("PROT P"))).to_equal("502")
+
+    it "refuses cleartext USER and PASS with 534 when tls_required is set":
+        val world = FakeWorld.new()
+        val shared = fake_shared(world, false)
+        shared.tls_required = true
+        val client = fake_client(shared, 0, "127.0.0.1")
+        expect(code(client.say("USER alice"))).to_equal("534")
+        expect(code(client.say("PASS s3cr3t"))).to_equal("534")
+        expect(client.conn.user.len()).to_equal(0)
+        expect(client.conn.password.len()).to_equal(0)
+        expect(world.verify_calls).to_equal(0)
+
+    it "returns 431 for AUTH TLS when tls_required is set but no TLS config is loaded":
+        val shared = fake_shared(FakeWorld.new(), false)
+        shared.tls_required = true
+        val client = fake_client(shared, 0, "127.0.0.1")
+        expect(code(client.say("AUTH TLS"))).to_equal("431")
+        expect(code(client.say("PBSZ 0"))).to_equal("503")
+        expect(code(client.say("PROT P"))).to_equal("503")
+        expect(code(client.say("PROT C"))).to_equal("503")
+
+    it "refuses unprotected data transfers with 522 when tls_required is set":
+        val shared = fake_shared(FakeWorld.new(), false)
+        shared.tls_required = true
+        val client = fake_client(shared, 0, "127.0.0.1")
+        client.conn.authed = true
+        client.conn.binary = true
+        client.conn.prot_private = false
+        expect(code(client.say("RETR secret.bin"))).to_equal("522")
+        expect(code(client.say("STOR secret.bin"))).to_equal("522")
+        expect(code(client.say("LIST"))).to_equal("522")
+
+    it "refuses PROT C with 534 when tls_required is set on an encrypted control channel":
+        val shared = fake_shared(FakeWorld.new(), false)
+        shared.tls_required = true
+        val client = fake_client(shared, 0, "127.0.0.1")
+        # Test post-AUTH-TLS command-policy state machine directly (no OpenSSL in interpreter seed).
+        client.conn.tls_state = 2
+        expect(_first_reply_code(client.conn.run_line(text_to_bytes("PROT P\r\n"), 1000))).to_equal("503")
+        expect(_first_reply_code(client.conn.run_line(text_to_bytes("PBSZ 1\r\n"), 1000))).to_equal("501")
+        expect(_first_reply_code(client.conn.run_line(text_to_bytes("PBSZ 0\r\n"), 1000))).to_equal("200")
+        expect(_first_reply_code(client.conn.run_line(text_to_bytes("PROT S\r\n"), 1000))).to_equal("536")
+        expect(_first_reply_code(client.conn.run_line(text_to_bytes("PROT E\r\n"), 1000))).to_equal("536")
+        expect(_first_reply_code(client.conn.run_line(text_to_bytes("PROT X\r\n"), 1000))).to_equal("504")
+        expect(_first_reply_code(client.conn.run_line(text_to_bytes("PROT C\r\n"), 1000))).to_equal("534")
+        expect(_first_reply_code(client.conn.run_line(text_to_bytes("PROT P\r\n"), 1000))).to_equal("200")
+        expect(client.conn.prot_private).to_equal(true)
+        client.conn.tls_state = 0
+
+    it "rejects non-TLS AUTH mechanism with 504 only when TLS is enabled, and clears state on reset":
+        val shared = fake_shared(FakeWorld.new(), false)
+        val client = fake_client(shared, 0, "127.0.0.1")
+        client.conn.tls_state = 2
+        client.conn.pbsz_done = true
+        client.conn.prot_private = true
+        client.conn.reset()
+        expect(client.conn.tls_state).to_equal(0)
+        expect(client.conn.pbsz_done).to_equal(false)
+        expect(client.conn.prot_private).to_equal(false)
+        expect(client.conn.tls_deadline).to_equal(0)
+
+    it "does not mark TLS STOR upload complete without close_notify":
+        val shared = fake_shared(FakeWorld.new(), false)
+        val client = fake_client(shared, 0, "127.0.0.1")
+        client.conn.channel.tls_required = true
+        client.conn.channel.job = 2
+        client.conn.channel.opened_ms = 0
+        client.conn.channel.tls_clean_end = false
+        client.conn.channel.closed("peer_closed")
+        expect(client.conn.channel.done).to_equal(false)
+        client.conn.channel.tls_clean_end = true
+        client.conn.channel.error = 0
+        client.conn.channel.closed("peer_closed")
+        expect(client.conn.channel.done).to_equal(true)

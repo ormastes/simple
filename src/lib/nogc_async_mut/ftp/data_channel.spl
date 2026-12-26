@@ -14,6 +14,12 @@ use std.nogc_async_mut.io.time_ops.{current_time_ms}
 use std.nogc_async_mut.net_service.pump_types.{SvcAction}
 use std.nogc_async_mut.service.byte_fifo.{ByteFifo}
 use std.nogc_sync_mut.fs_driver.error.{FsError}
+use std.nogc_async_mut.net_service.tls.{TlsEngine, TlsEngineConfig, TlsRead, TlsState, MAX_FEED_BYTES}
+
+val DATA_TLS_OFF: i64 = 0
+val DATA_TLS_HANDSHAKING: i64 = 1
+val DATA_TLS_OPEN: i64 = 2
+val DATA_TLS_HANDSHAKE_MS: i64 = 10000
 
 pub val FTP_JOB_NONE: i64 = 0
 pub val FTP_JOB_RETR: i64 = 1
@@ -80,15 +86,30 @@ pub class FtpChannel:
     done: bool
     error: i64
     bytes: i64
+    tls: TlsEngine
+    tls_config: TlsEngineConfig?
+    tls_state: i64
+    tls_required: bool
+    tls_clean_end: bool
 
     static fn new(files: FtpFiles, stall_ms: i64, max_file_bytes: i64, min_free_bytes: i64) -> FtpChannel:
         FtpChannel(files: files, path: ByteFifo.with_capacity(FTP_PATH_BYTES), control_peer: ByteFifo.with_capacity(128),
             key: 0, serial: 0, listener_id: -1, port: 0, active: false, connected: false,
             conn_id: 0, opened_ms: 0, active_ms: 0, armed_ms: 0, stall_ms: stall_ms, max_file_bytes: max_file_bytes,
-            min_free_bytes: min_free_bytes, already: 0, cancel: false, job: FTP_JOB_NONE, done: false, error: FTP_DATA_OK, bytes: 0)
+            min_free_bytes: min_free_bytes, already: 0, cancel: false, job: FTP_JOB_NONE, done: false, error: FTP_DATA_OK, bytes: 0,
+            tls: TlsEngine.unused(), tls_config: None, tls_state: DATA_TLS_OFF, tls_required: false, tls_clean_end: false)
+
+    me configure_tls(config: TlsEngineConfig?, required: bool):
+        self.tls_config = config
+        self.tls_required = required
 
     # Ends the present use: the data connection, if any, closes itself.
     me reset():
+        self.tls.release()
+        self.tls_config = None
+        self.tls_state = DATA_TLS_OFF
+        self.tls_required = false
+        self.tls_clean_end = false
         self.files_abandon()
         self.path.clear()
         self.key = 0
@@ -141,6 +162,18 @@ pub class FtpChannel:
         self.opened_ms = now_ms
         # The limits here decide, not a shorter idle timeout of the service.
         var out = [SvcAction.ReceiveSize(DATA_READ_BYTES), SvcAction.IdleTimeout(self.stall_ms + FTP_DATA_WAIT_MS)]
+        if self.tls_required:
+            match self.tls_config:
+                case Some(cfg):
+                    match self.tls.renew(cfg):
+                        case Err(_): return [SvcAction.Close("tls unavailable")]
+                        case Ok(_):
+                            self.tls_state = DATA_TLS_HANDSHAKING
+                            out.push(SvcAction.PauseRead(false))
+                            out.push(SvcAction.SetDeadline(now_ms + DATA_TLS_HANDSHAKE_MS))
+                            return out
+                case None:
+                    return [SvcAction.Close("tls unavailable")]
         if self.job == FTP_JOB_NONE:
             out.push(SvcAction.PauseRead(true))
             out.push(SvcAction.SetDeadline(now_ms + FTP_DATA_WAIT_MS))
@@ -152,18 +185,27 @@ pub class FtpChannel:
     # Input stays paused while sending: a client that shuts its sending side
     # must not look like one that left.
     me start(now_ms: i64) -> [SvcAction]:
+        if self.tls_state == DATA_TLS_HANDSHAKING:
+            return [SvcAction.SetDeadline(self.opened_ms + DATA_TLS_HANDSHAKE_MS)]
         self.opened_ms = 0
         self.active_ms = now_ms
         self.armed_ms = now_ms
         if self.job == FTP_JOB_STOR:
             return [SvcAction.SetDeadline(now_ms + self.stall_ms), SvcAction.PauseRead(false)]
-        [SvcAction.SetDeadline(now_ms + self.stall_ms), SvcAction.PauseRead(true), self.next_action()]
+        var out = [SvcAction.SetDeadline(now_ms + self.stall_ms), SvcAction.PauseRead(true)]
+        for action in self.next_actions():
+            out.push(action)
+        out
 
     # The control connection woke this one, no command came in time, or the
     # transfer has to show that bytes still move.
     me woken(now_ms: i64) -> [SvcAction]:
         if self.cancel:
             return [SvcAction.Abort("aborted")]
+        if self.tls_state == DATA_TLS_HANDSHAKING:
+            if now_ms >= self.opened_ms + DATA_TLS_HANDSHAKE_MS:
+                return [SvcAction.Abort("tls handshake timeout")]
+            return [SvcAction.SetDeadline(self.opened_ms + DATA_TLS_HANDSHAKE_MS)]
         if self.opened_ms > 0 and self.job != FTP_JOB_NONE:
             return self.start(now_ms)
         if self.opened_ms > 0 and now_ms >= self.opened_ms + FTP_DATA_WAIT_MS:
@@ -182,24 +224,44 @@ pub class FtpChannel:
         self.active_ms = now_ms
         if self.cancel:
             return [SvcAction.Abort("aborted")]
-        if queued == 0: [self.next_action()] else: []
+        if self.tls_state == DATA_TLS_HANDSHAKING:
+            return []
+        if queued == 0: self.next_actions() else: []
 
     # The next block, or the end of the connection once the peer's system took
     # everything. Closing earlier would leave the rest to the pump's grace time.
-    me next_action() -> SvcAction:
+    me next_actions() -> [SvcAction]:
         match self.next_block():
             case Ok(block):
                 if block.len() == 0:
                     self.done = true
-                    return SvcAction.Close("transfer complete")
+                    if self.tls_state == DATA_TLS_OPEN:
+                        val _c = self.tls.close()
+                        val alert = self.tls.take_cipher_out()
+                        if alert.len() > 0:
+                            return [SvcAction.Send(alert), SvcAction.Close("transfer complete")]
+                    return [SvcAction.Close("transfer complete")]
                 self.bytes = self.bytes + block.len()
-                SvcAction.Send(block)
+                if self.tls_state == DATA_TLS_OPEN:
+                    match self.tls.write_plain(block):
+                        case Err(_):
+                            self.error = FTP_DATA_BROKEN
+                            return [SvcAction.Abort("tls write error")]
+                        case Ok(accepted):
+                            if accepted != block.len():
+                                self.error = FTP_DATA_BROKEN
+                                return [SvcAction.Abort("tls write incomplete")]
+                            val cipher = self.tls.take_cipher_out()
+                            if cipher.len() > 0:
+                                return [SvcAction.Send(cipher)]
+                            return []
+                [SvcAction.Send(block)]
             case Err(FsError.Transient(_)):
                 self.error = FTP_DATA_TRANSIENT
-                SvcAction.Close("temporary read error")
+                [SvcAction.Close("temporary read error")]
             case Err(_):
                 self.error = FTP_DATA_LOCAL
-                SvcAction.Close("local read error")
+                [SvcAction.Close("local read error")]
 
     me next_block() -> Result<[u8], FsError>:
         if self.job == FTP_JOB_RETR:
@@ -228,6 +290,8 @@ pub class FtpChannel:
         self.active_ms = now_ms
         if self.cancel:
             return [SvcAction.Abort("aborted")]
+        if self.tls_state != DATA_TLS_OFF:
+            return self.received_tls(data, now_ms)
         if self.job != FTP_JOB_STOR or self.error != FTP_DATA_OK:
             return [SvcAction.Close("unexpected data")]
         self.error = self.keep(data)
@@ -235,6 +299,81 @@ pub class FtpChannel:
             return [SvcAction.Close("local write error")]
         self.bytes = self.bytes + data.len()
         []
+
+    me received_tls(data: [u8], now_ms: i64) -> [SvcAction]:
+        var out: [SvcAction] = []
+        var at = 0
+        while at < data.len():
+            val take = if data.len() - at > MAX_FEED_BYTES: MAX_FEED_BYTES else: data.len() - at
+            val chunk = if at == 0 and take == data.len(): data else: data[at:at + take]
+            match self.tls.feed(chunk):
+                case Err(_):
+                    val alert = self.tls.take_cipher_out()
+                    if alert.len() > 0:
+                        out.push(SvcAction.Send(alert))
+                    self.error = FTP_DATA_BROKEN
+                    self.tls.release()
+                    out.push(SvcAction.Close("tls error"))
+                    return out
+                case Ok(_): pass_do_nothing
+            val cipher = self.tls.take_cipher_out()
+            if cipher.len() > 0:
+                out.push(SvcAction.Send(cipher))
+            at = at + take
+        if self.tls_state == DATA_TLS_HANDSHAKING:
+            match self.tls.state():
+                case TlsState.Open:
+                    self.tls_state = DATA_TLS_OPEN
+                    if self.job != FTP_JOB_NONE:
+                        for action in self.start(now_ms):
+                            out.push(action)
+                    elif self.opened_ms > 0:
+                        out.push(SvcAction.PauseRead(true))
+                        out.push(SvcAction.SetDeadline(now_ms + FTP_DATA_WAIT_MS))
+                case TlsState.Failed(_):
+                    self.error = FTP_DATA_BROKEN
+                    self.tls.release()
+                    out.push(SvcAction.Close("tls handshake failed"))
+                    return out
+                case TlsState.Closed:
+                    self.error = FTP_DATA_BROKEN
+                    self.tls.release()
+                    out.push(SvcAction.Close("tls closed"))
+                    return out
+                case _: return out
+        if self.tls_state == DATA_TLS_OPEN:
+            while true:
+                match self.tls.read_plain(DATA_READ_BYTES):
+                    case Ok(TlsRead.Bytes(plain)):
+                        if self.job != FTP_JOB_STOR or self.error != FTP_DATA_OK:
+                            out.push(SvcAction.Close("unexpected data"))
+                            return out
+                        self.error = self.keep(plain)
+                        if self.error != FTP_DATA_OK:
+                            out.push(SvcAction.Close("local write error"))
+                            return out
+                        self.bytes = self.bytes + plain.len()
+                    case Ok(TlsRead.CleanEnd):
+                        self.tls_clean_end = true
+                        if self.job == FTP_JOB_STOR and self.error == FTP_DATA_OK and not self.cancel:
+                            self.done = true
+                        val _c = self.tls.close()
+                        val alert = self.tls.take_cipher_out()
+                        if alert.len() > 0:
+                            out.push(SvcAction.Send(alert))
+                        out.push(SvcAction.Close("peer_closed"))
+                        return out
+                    case Ok(TlsRead.NoneNow):
+                        break
+                    case Err(_):
+                        val alert = self.tls.take_cipher_out()
+                        if alert.len() > 0:
+                            out.push(SvcAction.Send(alert))
+                        self.error = FTP_DATA_BROKEN
+                        self.tls.release()
+                        out.push(SvcAction.Close("tls error"))
+                        return out
+        out
 
     # Writes one block if the limits allow it.
     me keep(data: [u8]) -> i64:
@@ -255,7 +394,7 @@ pub class FtpChannel:
     # from a client that died but still closed its socket (RFC 959 stream mode).
     me closed(reason: text):
         if self.job == FTP_JOB_STOR and self.opened_ms == 0 and self.error == FTP_DATA_OK and not self.cancel and
-            reason == "peer_closed":
+            reason == "peer_closed" and (not self.tls_required or self.tls_clean_end):
             self.done = true
         if not self.done and self.error == FTP_DATA_OK:
             self.error = FTP_DATA_BROKEN
