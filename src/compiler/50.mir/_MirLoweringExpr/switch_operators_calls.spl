@@ -6062,23 +6062,53 @@ impl MirLowering:
         result
 
     me enum_slot_extraction_arms(arms: [HirMatchArm]) -> bool:
-        """True for the two-arm shape HIR `enum_payload_extract` builds:
+        """True for the synthetic two-arm shape HIR `enum_payload_extract` builds:
         `case V(.., __mp_enum_slot, ..): __mp_enum_slot` / `case _: nil`."""
         if arms.len() != 2: return false
+        val hit: HirMatchArm = arms[0]
         val miss: HirMatchArm = arms[1]
+        if hit.has_guard or miss.has_guard: return false
         match miss.pattern.kind:
             case HirPatternKind.Wildcard: ()
             case _: return false
-        if not miss.body.has: return false
+        if not miss.body.has or not miss.body.stmts.is_empty(): return false
         match miss.body.value.kind:
             case HirExprKind.NilLit: ()
             case _: return false
-        val hit: HirMatchArm = arms[0]
-        if not hit.body.has: return false
+        if not hit.body.has or not hit.body.stmts.is_empty(): return false
         match hit.body.value.kind:
             case HirExprKind.Var(slot_sym):
                 if val slot_def = self.symbols.get_symbol_raw(slot_sym.id):
-                    return slot_def.name == "__mp_enum_slot"
+                    if slot_def.declaration_modifier_v1 != "synthetic_enum_slot":
+                        return false
+                    match hit.pattern.kind:
+                        case HirPatternKind.Enum(_, _, payload):
+                            if val data = payload:
+                                var bound_count = 0
+                                match data:
+                                    case HirPatternPayload.Tuple(parts):
+                                        for raw_part in parts:
+                                            val part: HirPattern = raw_part
+                                            match part.kind:
+                                                case HirPatternKind.Wildcard: ()
+                                                case HirPatternKind.Binding(bound_sym, mutable):
+                                                    if mutable or bound_sym.id != slot_sym.id:
+                                                        return false
+                                                    bound_count = bound_count + 1
+                                                case _: return false
+                                    case HirPatternPayload.Struct(fields):
+                                        for pair in fields:
+                                            val part: HirPattern = pair.1
+                                            match part.kind:
+                                                case HirPatternKind.Wildcard: ()
+                                                case HirPatternKind.Binding(bound_sym, mutable):
+                                                    if mutable or bound_sym.id != slot_sym.id:
+                                                        return false
+                                                    bound_count = bound_count + 1
+                                                case _: return false
+                                return bound_count == 1
+                            return false
+                        case _: return false
                 return false
             case _: return false
 
