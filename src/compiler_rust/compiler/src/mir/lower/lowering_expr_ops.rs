@@ -829,6 +829,13 @@ impl<'a> MirLowerer<'a> {
                 dest
             })?;
             (decoded, TypeId::I64)
+        } else if self.signed_word_lane && from_ty == TypeId::CHAR {
+            if let Some(code) = Self::int_cast_target_code(target) {
+                let decoded = self.lower_char_to_int_cast(source_reg, code)?;
+                (decoded, TypeId::I64)
+            } else {
+                (source_reg, from_ty)
+            }
         } else {
             (source_reg, from_ty)
         };
@@ -921,6 +928,126 @@ impl<'a> MirLowerer<'a> {
             }
             _ => None,
         }
+    }
+
+    /// Decode a `char` register to an `i64` Unicode scalar value.
+    ///
+    /// In the seed, a `char` slot holds either a raw Unicode scalar code point
+    /// (`65 as char`, `0..=0x10FFFF`) or a heap-allocated one-character
+    /// `RuntimeValue` string (`'A'`, pointer word `> 0x10FFFF`). Raw code
+    /// points such as `65` (`0x41`) carry `TAG_HEAP` in their low bits, so
+    /// calling `rt_any_cast_int_checked` unconditionally would dereference an
+    /// invalid address; passing the slot straight to `MirInst::Cast` would
+    /// return the string's heap address. Keep values `<= 0x10FFFF` untouched
+    /// and decode only words `> 0x10FFFF` through `rt_any_cast_int_checked`.
+    /// Bug: doc/08_tracking/bug/db/seed_jit_char_as_int_gives_address_2026-12-25.sdn
+    fn lower_char_to_int_cast(&mut self, source_reg: VReg, target_code: i64) -> MirLowerResult<VReg> {
+        let temp_local_index = self.with_func(|func, _| {
+            let index = func.params.len() + func.locals.len();
+            func.locals.push(MirLocal {
+                name: format!("__char_int_cast_{}", index),
+                ty: TypeId::I64,
+                kind: LocalKind::Local,
+                is_ghost: false,
+            });
+            index
+        })?;
+
+        let (decode_block, merge_block) = self.with_func(|func, current_block| {
+            let wide_reg = func.new_vreg();
+            let store_addr = func.new_vreg();
+            let max_scalar = func.new_vreg();
+            let is_boxed = func.new_vreg();
+            let decode_block = func.new_block();
+            let merge_block = func.new_block();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::Cast {
+                dest: wide_reg,
+                source: source_reg,
+                from_ty: TypeId::CHAR,
+                to_ty: TypeId::I64,
+            });
+            block.instructions.push(MirInst::LocalAddr {
+                dest: store_addr,
+                local_index: temp_local_index,
+            });
+            block.instructions.push(MirInst::Store {
+                addr: store_addr,
+                value: wide_reg,
+                ty: TypeId::I64,
+            });
+            block.instructions.push(MirInst::ConstInt {
+                dest: max_scalar,
+                value: 0x10FFFF,
+            });
+            block.instructions.push(MirInst::BinOp {
+                dest: is_boxed,
+                op: BinOp::Gt,
+                left: wide_reg,
+                right: max_scalar,
+            });
+            block.terminator = Terminator::Branch {
+                cond: is_boxed,
+                then_block: decode_block,
+                else_block: merge_block,
+            };
+            (decode_block, merge_block)
+        })?;
+
+        self.set_current_block(decode_block)?;
+        self.with_func(|func, current_block| {
+            let load_addr = func.new_vreg();
+            let boxed_val = func.new_vreg();
+            let code_reg = func.new_vreg();
+            let decoded = func.new_vreg();
+            let store_addr = func.new_vreg();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::LocalAddr {
+                dest: load_addr,
+                local_index: temp_local_index,
+            });
+            block.instructions.push(MirInst::Load {
+                dest: boxed_val,
+                addr: load_addr,
+                ty: TypeId::I64,
+            });
+            block.instructions.push(MirInst::ConstInt {
+                dest: code_reg,
+                value: target_code,
+            });
+            block.instructions.push(MirInst::Call {
+                dest: Some(decoded),
+                target: crate::mir::CallTarget::from_name("rt_any_cast_int_checked"),
+                args: vec![boxed_val, code_reg],
+            });
+            block.instructions.push(MirInst::LocalAddr {
+                dest: store_addr,
+                local_index: temp_local_index,
+            });
+            block.instructions.push(MirInst::Store {
+                addr: store_addr,
+                value: decoded,
+                ty: TypeId::I64,
+            });
+        })?;
+        self.finalize_block_jump(merge_block)?;
+
+        self.set_current_block(merge_block)?;
+        self.with_func(|func, current_block| {
+            let load_addr = func.new_vreg();
+            let result = func.new_vreg();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::LocalAddr {
+                dest: load_addr,
+                local_index: temp_local_index,
+            });
+            block.instructions.push(MirInst::Load {
+                dest: result,
+                addr: load_addr,
+                ty: TypeId::I64,
+            });
+            result
+        })
     }
 
     /// Target argument of `rt_any_cast_int_checked`: the width, negative for
