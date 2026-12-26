@@ -164,6 +164,7 @@ val _BROWSER_PUMP_FLUSH_ROUND_LIMIT: i32 = 8
 val _BROWSER_AGENT_RECEIPT_MAX: i32 = 64
 val _BROWSER_VM_LOG_MAX: i32 = 64
 val _BROWSER_ELEMENT_SCROLL_MAX: i32 = 256
+val _BROWSER_HISTORY_OP_QUEUE_MAX: i64 = 256
 
 fn _simple_callback_is_dom_independent(source: text) -> bool:
     """True when a Simple callback only schedules or cancels timers.
@@ -2733,6 +2734,9 @@ impl BrowserSession:
         var steps = 0
         while steps < BROWSER_PUMP_MAX_STEPS:
             var step_ms = current_time_ms
+            if val Some(draining_state) = self.runtime_state:
+                if draining_state.drain_dom_callable_listener_ops():
+                    self.runtime_state = Some(draining_state)
             val due = self._next_timer_step_ms()
             if due >= 0 and due < current_time_ms:
                 step_ms = due
@@ -2812,10 +2816,12 @@ impl BrowserSession:
                         Some(self._capture_runtime_tx_snapshot())
                     else:
                         None
+            val prev_anim_phase = _browser_css_anim_track_phase_sum(self.css_anim_event_tracks)
             val fx_ran = self._tick_css_effects_to(self.monotonic_time_ms)
+            val anim_phase_moved = _browser_css_anim_track_phase_sum(self.css_anim_event_tracks) != prev_anim_phase
             step_ran = step_ran + fx_ran
             ran = ran + step_ran
-            if is_final_step or step_ran <= 0:
+            if is_final_step or (step_ran <= 0 and not anim_phase_moved):
                 break
             steps = steps + 1
         if pending_js_flush:
@@ -2899,22 +2905,96 @@ impl BrowserSession:
                 val due = task.due_at_ms()
                 if not task.is_animation_frame and due >= 0 and (earliest < 0 or due < earliest):
                     earliest = due
-        for tr in self.css_transitions:
-            if not tr.fired_start and self._css_fx_event_wanted("transitionstart"):
-                val start_due = tr.start_time_ms + tr.delay_ms
-                if start_due >= 0 and (earliest < 0 or start_due < earliest):
-                    earliest = start_due
-            if not tr.fired_end:
-                val due = tr.end_ms()
-                if due >= 0 and (earliest < 0 or due < earliest):
-                    earliest = due
+        for ev in self.pending_css_fx_events:
+            if self._css_fx_event_wanted(ev.event_type):
+                if earliest < 0 or self.monotonic_time_ms < earliest:
+                    earliest = self.monotonic_time_ms
+                break
+        if self.css_transitions.len() > 0:
+            val want_tr_run = self._css_fx_event_wanted("transitionrun")
+            val want_tr_start = self._css_fx_event_wanted("transitionstart")
+            for tr in self.css_transitions:
+                if not tr.fired_run and want_tr_run:
+                    val run_due = if tr.start_time_ms < self.monotonic_time_ms: self.monotonic_time_ms else: tr.start_time_ms
+                    if run_due >= 0 and (earliest < 0 or run_due < earliest):
+                        earliest = run_due
+                if not tr.fired_start and want_tr_start:
+                    val raw_start = tr.start_time_ms + tr.delay_ms
+                    val start_due = if raw_start < self.monotonic_time_ms: self.monotonic_time_ms else: raw_start
+                    if start_due >= 0 and (earliest < 0 or start_due < earliest):
+                        earliest = start_due
+                if not tr.fired_end:
+                    val due = tr.end_ms()
+                    if due >= 0 and (earliest < 0 or due < earliest):
+                        earliest = due
         if self._script_animation_events_pending() and (earliest < 0 or self.monotonic_time_ms < earliest):
             earliest = self.monotonic_time_ms
-        for inst in self.css_animation_instances:
-            val due = browser_css_animation_end_mono_ms(inst, self.animation_start_time_ms)
-            if due >= 0 and (inst.script or not self.fired_animation_end_keys.contains_key(_browser_anim_end_key(inst))):
-                if earliest < 0 or due < earliest:
-                    earliest = due
+        val has_keyframes = self._html_has_keyframes()
+        if self.css_animation_instances.len() > 0:
+            val want_anim_start = if has_keyframes: self._css_fx_event_wanted("animationstart") else: false
+            val want_anim_iter = if has_keyframes: self._css_fx_event_wanted("animationiteration") else: false
+            var track_j: i64 = 0
+            var tracks_aligned = true
+            for inst in self.css_animation_instances:
+                val due = browser_css_animation_end_mono_ms(inst, self.animation_start_time_ms)
+                if due >= 0 and (inst.script or not self.fired_animation_end_keys.contains_key(_browser_anim_end_key(inst))):
+                    if earliest < 0 or due < earliest:
+                        earliest = due
+                if (has_keyframes and not inst.script and inst.transition.len() == 0 and
+                    inst.name != "" and inst.duration_ms > 0):
+                    val cur_j = track_j
+                    track_j = track_j + 1
+                    var phase: i64 = -1
+                    if (tracks_aligned and cur_j < self.css_anim_event_tracks.len() and
+                        self.css_anim_event_tracks[cur_j].target_key == inst.target_key and
+                        self.css_anim_event_tracks[cur_j].name == inst.name):
+                        phase = self.css_anim_event_tracks[cur_j].phase
+                    else:
+                        tracks_aligned = false
+                        var ti: i64 = self.css_anim_event_tracks.len() - 1
+                        while ti >= 0:
+                            val tr = self.css_anim_event_tracks[ti]
+                            if tr.target_key == inst.target_key and tr.name == inst.name:
+                                phase = tr.phase
+                                break
+                            ti = ti - 1
+                    if not self._is_host_frame_key(inst.target_key) and (want_anim_start or want_anim_iter):
+                        if phase != -2:
+                            val total_ms = browser_css_animation_total_ms(inst)
+                            val start_mono = self.animation_start_time_ms + inst.start_time_ms
+                            if phase == -1:
+                                if inst.paused:
+                                    if want_anim_start and inst.paused_elapsed_ms - inst.delay_ms >= 0:
+                                        if earliest < 0 or self.monotonic_time_ms < earliest:
+                                            earliest = self.monotonic_time_ms
+                                else:
+                                    val can_iterate = total_ms < 0 or total_ms > inst.duration_ms
+                                    if want_anim_start or (want_anim_iter and can_iterate):
+                                        val raw_start = start_mono + inst.delay_ms
+                                        val start_due = if raw_start < self.monotonic_time_ms: self.monotonic_time_ms else: raw_start
+                                        if start_due >= 0 and (earliest < 0 or start_due < earliest):
+                                            earliest = start_due
+                            elif not inst.paused and want_anim_iter:
+                                val next_active = (phase + 1) * inst.duration_ms
+                                if total_ms < 0 or next_active < total_ms:
+                                    val raw_iter = start_mono + inst.delay_ms + next_active
+                                    val iter_due = if raw_iter < self.monotonic_time_ms: self.monotonic_time_ms else: raw_iter
+                                    if iter_due >= 0 and (earliest < 0 or iter_due < earliest):
+                                        earliest = iter_due
+        if has_keyframes and self.css_anim_event_tracks.len() > 0 and self._css_fx_event_wanted("animationcancel"):
+            for tr in self.css_anim_event_tracks:
+                if tr.phase >= 0:
+                    var still_live = false
+                    for inst in self.css_animation_instances:
+                        if (not inst.script and inst.transition.len() == 0 and
+                            inst.name != "" and inst.duration_ms > 0 and
+                            tr.target_key == inst.target_key and tr.name == inst.name):
+                            still_live = true
+                            break
+                    if not still_live:
+                        if earliest < 0 or self.monotonic_time_ms < earliest:
+                            earliest = self.monotonic_time_ms
+                        break
         earliest
 
     fn next_script_timer_due_ms() -> i64:
@@ -3987,7 +4067,10 @@ impl BrowserSession:
                         norm_type == "change" or norm_type == "keydown" or
                         norm_type == "keypress" or norm_type == "keyup"
                     )
-                    if has_listener or has_default_dom_behavior:
+                    val has_inline = _browser_dom_has_inline_event_handler(
+                        self.current_dom, norm_type
+                    )
+                    if has_listener or has_default_dom_behavior or has_inline:
                         val _ = self.publish_dom_snapshot(
                             self.current_dom, false, Some(state_to_check),
                             false, false
@@ -5115,6 +5198,7 @@ impl BrowserSession:
         )
 
     me render(width: i32, height: i32) -> BeRenderResult:
+        self._note_viewport_size(width, height)
         var renderer = BrowserRenderer.create(width, height)
         val html = self.render_html_document()
         self.prepare_css_animation_instances_with_html(width, html)
@@ -5859,6 +5943,7 @@ impl BrowserSession:
         self.css_animation_reconcile_epoch_ms = 0
         self.css_animation_reset_descendants = true
         self.css_animation_viewport_width = -1
+        self.css_animation_viewport_height = -1
         self.css_transitions = []
         self.last_layout_snapshots = []
         self.last_layout_idx_by_nid = {}
@@ -6120,6 +6205,11 @@ impl BrowserSession:
                 else:
                     raw_href
                 if href.len() > 0:
+                    val was_history_state_op = (
+                        navigation_mode == "pushState" or
+                        navigation_mode == "replaceState"
+                    )
+                    var saved_prior_state = JsValue.Undefined
                     var next_href = old_url
                     var history_entry_state = JsValue.Null
                     var history_departing_state = JsValue.Undefined
@@ -6230,6 +6320,7 @@ impl BrowserSession:
                         val prior_state = state.runtime.get_host_property(
                             state.history_id, "__simple_prior_state"
                         )
+                        saved_prior_state = prior_state
                         state.runtime.set_host_property(
                             state.history_id, "__simple_departing_state",
                             JsValue.Undefined
@@ -6277,6 +6368,29 @@ impl BrowserSession:
                         self._append_warning(
                             "CSP sandbox blocked top navigation"
                         )
+                    if was_history_state_op and navigation_mode == "":
+                        var restore_state = saved_prior_state
+                        if strict_equals(restore_state, JsValue.Undefined):
+                            restore_state = state.runtime.get_host_property(
+                                state.history_id, "__simple_prior_state"
+                            )
+                        state.runtime.set_host_property(
+                            state.history_id, "__simple_departing_state",
+                            JsValue.Undefined
+                        )
+                        state.runtime.set_host_property(
+                            state.history_id, "__simple_prior_state",
+                            JsValue.Undefined
+                        )
+                        if not strict_equals(restore_state, JsValue.Undefined):
+                            state.runtime.set_host_property(
+                                state.history_id, "state", restore_state
+                            )
+                        if not history_loading:
+                            _browser_sync_history_length_to(
+                                state, self.history.len(), self.current_index
+                            )
+                            self._publish_history_length()
                     self.current_url = next_href
                     if (
                         navigation_mode == "pushState" or
@@ -7102,6 +7216,10 @@ impl BrowserSession:
         for inst in self.css_animation_instances:
             if inst.script and inst.due_ms >= 0 and now_ms - self.animation_start_time_ms >= inst.due_ms:
                 script_due = true
+        if events.len() > 0:
+            if val Some(draining_state) = self.runtime_state:
+                if draining_state.drain_dom_callable_listener_ops():
+                    self.runtime_state = Some(draining_state)
         var ran: i64 = 0
         for ev in events:
             if not self._css_fx_event_wanted(ev.event_type):
@@ -7171,12 +7289,22 @@ impl BrowserSession:
 
     fn _css_fx_event_wanted(event_type: text) -> bool:
         # The rare start/iteration/cancel types cost a full DOM dispatch each;
-        # skip them unless a live DOM listener is registered for that type.
+        # skip them unless a live DOM listener or inline on<event> handler is
+        # registered for that type.
         if event_type == "animationend" or event_type == "transitionend":
             return true
         if val Some(state) = self.runtime_state:
-            return state.has_event_type_listener(event_type)
-        false
+            if state.has_event_type_listener(event_type):
+                return true
+            val norm = normalize_dom_event_type(event_type)
+            val ops = state.runtime.interpreter.pending_host_event_ops
+            val types = state.runtime.interpreter.pending_host_event_types
+            var oi = 0
+            while oi < ops.len() and oi < types.len():
+                if ops[oi] == "add" and types[oi] == norm:
+                    return true
+                oi = oi + 1
+        _browser_dom_has_inline_event_handler(self.current_dom, event_type)
 
     me _queue_css_transition_cancels(prev: [CssTransitionState], next: [CssTransitionState], now_ms: i64):
         # A running transition that the restyle replaced or dropped before its
@@ -7310,7 +7438,14 @@ impl BrowserSession:
             JsValue.Object(queue_id):
                 match state.runtime.get_host_property(queue_id, "n"):
                     JsValue.Number(n):
-                        return n.to_i64()
+                        if n != n or n <= 0.0:
+                            return 0
+                        if n >= _BROWSER_HISTORY_OP_QUEUE_MAX.to_f64():
+                            return _BROWSER_HISTORY_OP_QUEUE_MAX
+                        val count = n.to_i64()
+                        if count > _BROWSER_HISTORY_OP_QUEUE_MAX:
+                            return _BROWSER_HISTORY_OP_QUEUE_MAX
+                        return count
                     _:
                         pass_dn
             _:
@@ -7330,6 +7465,8 @@ impl BrowserSession:
         match state.runtime.get_host_property(state.history_id, "__simple_ops"):
             JsValue.Object(queue_id):
                 val i = self._queued_history_op_count(state)
+                if i >= _BROWSER_HISTORY_OP_QUEUE_MAX:
+                    return
                 state.runtime.set_host_property(queue_id, "m{i}", JsValue.String(v: mode))
                 state.runtime.set_host_property(queue_id, "u{i}", JsValue.String(v: url))
                 state.runtime.set_host_property(queue_id, "s{i}", entry_state)
@@ -7342,9 +7479,13 @@ impl BrowserSession:
     me _apply_queued_history_ops(state: BrowserRuntimeState) -> bool:
         """Apply the pushState/replaceState calls the history shim queued, in
         call order. Returns whether any call was queued."""
-        val count = self._queued_history_op_count(state)
-        if count <= 0:
+        val raw_count = self._queued_history_op_count(state)
+        if raw_count <= 0:
             return false
+        val count = if raw_count > _BROWSER_HISTORY_OP_QUEUE_MAX:
+            _BROWSER_HISTORY_OP_QUEUE_MAX
+        else:
+            raw_count
         match state.runtime.get_host_property(state.history_id, "__simple_ops"):
             JsValue.Object(queue_id):
                 state.runtime.set_host_property(queue_id, "n", JsValue.Number(v: 0.0))
@@ -7356,6 +7497,9 @@ impl BrowserSession:
                 state.runtime.set_host_property(
                     state.history_id, "__simple_departing_state", JsValue.Undefined
                 )
+                var any_applied = false
+                var any_blocked = false
+                var last_applied_state = JsValue.Undefined
                 var i: i64 = 0
                 while i < count:
                     var mode = ""
@@ -7365,20 +7509,55 @@ impl BrowserSession:
                         _:
                             pass_dn
                     if mode == "pushState" or mode == "replaceState":
-                        self._apply_history_op(
-                            state, mode,
-                            state.runtime.get_host_property(queue_id, "u{i}"),
-                            state.runtime.get_host_property(queue_id, "s{i}"),
-                            departing
+                        state.runtime.set_host_property(
+                            queue_id, "m{i}", JsValue.Undefined
                         )
-                        if mode == "pushState":
-                            departing = JsValue.Undefined
+                        val op_url = state.runtime.get_host_property(queue_id, "u{i}")
+                        val op_state = state.runtime.get_host_property(queue_id, "s{i}")
+                        val op_valid = _browser_validate_history_op_url(
+                            self.document_url, self.current_url,
+                            self.csp_sandbox_policy.allow_top_navigation,
+                            op_url
+                        ).is_ok()
+                        self._apply_history_op(
+                            state, mode, op_url, op_state, departing
+                        )
+                        if op_valid:
+                            any_applied = true
+                            last_applied_state = state.runtime.get_host_property(
+                                state.history_id, "state"
+                            )
+                            if mode == "pushState":
+                                departing = JsValue.Undefined
+                            elif not strict_equals(departing, JsValue.Undefined):
+                                departing = last_applied_state
+                        else:
+                            any_blocked = true
+                            if mode == "replaceState" and not strict_equals(departing, JsValue.Undefined):
+                                departing = if any_applied:
+                                    last_applied_state
+                                else:
+                                    state.runtime.get_host_property(
+                                        state.history_id, "__simple_prior_state"
+                                    )
                     i = i + 1
-                # A blocked later call restores the state these calls left.
-                state.runtime.set_host_property(
-                    state.history_id, "__simple_prior_state",
-                    state.runtime.get_host_property(state.history_id, "state")
-                )
+                if not strict_equals(departing, JsValue.Undefined):
+                    state.runtime.set_host_property(
+                        state.history_id, "__simple_departing_state", departing
+                    )
+                # Only update __simple_prior_state when a queued op actually
+                # committed; otherwise keep the pre-turn state so a blocked
+                # final op does not leak unreverted optimistic history.state.
+                if any_applied:
+                    state.runtime.set_host_property(
+                        state.history_id, "__simple_prior_state",
+                        last_applied_state
+                    )
+                if any_blocked and not (self.active_load.is_some() or self.is_loading):
+                    _browser_sync_history_length_to(
+                        state, self.history.len(), self.current_index
+                    )
+                    self._publish_history_length()
             _:
                 pass_dn
         true
@@ -7390,34 +7569,20 @@ impl BrowserSession:
         """One same-document pushState/replaceState: validate the URL against
         the document (same origin, <= 8192 bytes), move the location, then
         add or rewrite the entry and file its state."""
-        val document_url = self.document_url
-        var candidate = document_url
-        var valid = true
-        var raw = ""
-        var has_url = true
-        match url_val:
-            JsValue.String(s):
-                raw = s
-            JsValue.Null:
-                raw = "null"
-            JsValue.Undefined:
-                has_url = false
-            _:
-                valid = false
-        if valid and has_url:
-            match normalize_script_navigation_reference_url(document_url, raw):
-                Ok(resolved):
-                    candidate = resolved
-                Err(_):
-                    valid = false
-        val origin = url_origin(document_url)
-        if (not valid or origin == "" or url_origin(candidate) != origin or
-            text_to_bytes(candidate).len() > 8192):
-            self._append_warning("invalid history URL blocked")
-            return
-        if candidate != self.current_url and not self.csp_sandbox_policy.allow_top_navigation:
-            self._append_warning("CSP sandbox blocked top navigation")
-            return
+        val candidate = match _browser_validate_history_op_url(
+            self.document_url, self.current_url,
+            self.csp_sandbox_policy.allow_top_navigation,
+            url_val
+        ):
+            Ok(valid_url): valid_url
+            Err(warning_msg):
+                self._append_warning(warning_msg)
+                if not (self.active_load.is_some() or self.is_loading):
+                    _browser_sync_history_length_to(
+                        state, self.history.len(), self.current_index
+                    )
+                    self._publish_history_length()
+                return
         val entry_state = if _js_is_undefined(state_val): JsValue.Null else: state_val
         self.current_url = candidate
         self.document_url = candidate
@@ -7564,6 +7729,13 @@ impl BrowserSession:
         self.viewport_width = width
         self.viewport_height = height
         self.viewport_media_change_pending = true
+        self.layout_readback_dirty = true
+        if self.css_animation_viewport_width >= 0:
+            self._mark_css_animation_reconcile(false)
+        else:
+            self.css_animation_reconcile_pending = true
+        self.css_animation_viewport_width = -1
+        self.css_animation_viewport_height = -1
 
     me _write_runtime_viewport():
         if val Some(state) = self.runtime_state:
@@ -7587,6 +7759,8 @@ impl BrowserSession:
         if self.viewport_media_change_pending:
             self.viewport_media_change_pending = false
             self._write_runtime_viewport()
+            if self.layout_readback_active and self.layout_readback_dirty:
+                self._ensure_layout_readback_published()
             if self.csp_sandbox_policy.allow_scripts:
                 if val Some(state) = self.runtime_state:
                     var runtime = state.runtime
@@ -7744,6 +7918,69 @@ fn _browser_script_animation(fields: [text], target_key: text) -> BrowserCssAnim
 
 fn _browser_css_fx_node_event(node_id: i64, event_type: text, name: text, elapsed_ms: i64) -> CssFxEvent:
     CssFxEvent(target_key: "", node_id: node_id, event_type: event_type, name: name, elapsed_ms: elapsed_ms)
+
+fn _browser_css_anim_track_phase_sum(tracks: [CssAnimEventTrack]) -> i64:
+    var total: i64 = tracks.len() * 1000
+    for tr in tracks:
+        total = total + tr.phase
+    total
+
+fn _browser_sync_history_length_to(
+    state: BrowserRuntimeState, history_len: i64, current_index: i32
+):
+    state.runtime.set_host_property(
+        state.history_id, "length",
+        JsValue.Number(v: history_len.to_f64())
+    )
+    state.runtime.set_host_property(
+        state.history_id, "__simple_index",
+        JsValue.Number(v: current_index.to_f64())
+    )
+
+fn _browser_validate_history_op_url(
+    document_url: text, current_url: text, allow_top_navigation: bool,
+    url_val: JsValue
+) -> Result<text, text>:
+    var candidate = document_url
+    var valid = true
+    var raw = ""
+    var has_url = true
+    match url_val:
+        JsValue.String(s):
+            raw = s
+        JsValue.Null:
+            raw = "null"
+        JsValue.Undefined:
+            has_url = false
+        _:
+            valid = false
+    if valid and has_url:
+        match normalize_script_navigation_reference_url(document_url, raw):
+            Ok(resolved):
+                candidate = resolved
+            Err(_):
+                valid = false
+    val origin = url_origin(document_url)
+    if (not valid or origin == "" or url_origin(candidate) != origin or
+        text_to_bytes(candidate).len() > 8192):
+        return Err("invalid history URL blocked")
+    if candidate != current_url and not allow_top_navigation:
+        return Err("CSP sandbox blocked top navigation")
+    Ok(candidate)
+
+fn _browser_dom_has_inline_event_handler(root: BeDomNode, event_type: text) -> bool:
+    val norm = normalize_dom_event_type(event_type)
+    if norm == "":
+        return false
+    _browser_dom_has_inline_event_attr(root, "on" + norm)
+
+fn _browser_dom_has_inline_event_attr(node: BeDomNode, attr_name: text) -> bool:
+    if be_dom_get_attr(node, attr_name) != "":
+        return true
+    for child in node.children:
+        if _browser_dom_has_inline_event_attr(child, attr_name):
+            return true
+    false
 
 fn _browser_set_obj_str(mut runtime: JsRuntime, obj_id: i64, key: text, val_text: text):
     runtime.set_host_property(obj_id, key, JsValue.String(v: val_text))
