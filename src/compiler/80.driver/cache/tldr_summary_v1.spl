@@ -153,6 +153,53 @@ fn _tldr_count_v1(s: text, ch: text) -> i64:
         i = i + 1
     n
 
+# Scans one attribute line updating open `(` and `[` depth.
+# Strips `#` comments outside quotes and rejects cross-line plain quotes,
+# triple-quoted strings (`"""` / `'''`), and negative delimiter depths so the
+# caller can fail closed. Returns `(trimmed_clean, paren, bracket, bad_delim, has_multi_or_triple_str)`.
+fn _tldr_scan_attr_line_v1(s: text, paren: i64, bracket: i64) -> (text, i64, i64, bool, bool):
+    val n = s.byte_len()
+    var p = paren
+    var br = bracket
+    var q = 0
+    var esc = false
+    var cut = n
+    var bad_delim = false
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i)
+        if q != 0:
+            if esc:
+                esc = false
+            elif b == 92:
+                esc = true
+            elif b == q:
+                q = 0
+        else:
+            if b == 35:
+                cut = i
+                break
+            elif (b == 34 or b == 39) and i + 2 < n and s.byte_at(i + 1) == b and s.byte_at(i + 2) == b:
+                return ("", p, br, false, true)
+            elif b == 34 or b == 39:
+                q = b
+            elif b == 40:
+                p = p + 1
+            elif b == 41:
+                p = p - 1
+                if p < 0:
+                    bad_delim = true
+            elif b == 91:
+                br = br + 1
+            elif b == 93:
+                br = br - 1
+                if br < 0:
+                    bad_delim = true
+        i = i + 1
+    if q != 0:
+        return (s.substring(0, cut).trim(), p, br, bad_delim, true)
+    (s.substring(0, cut).trim(), p, br, bad_delim, false)
+
 fn _tldr_header_unbalanced_v1(kind: text, header_scan: text) -> bool:
     if _tldr_count_v1(header_scan, "(") > _tldr_count_v1(header_scan, ")"):
         return true
@@ -332,22 +379,77 @@ pub fn tldr_summary_entries_v1(module_id: text, source: text) -> [text]:
                     triple_in_section = in_section_block
                     triple_fallback_noted = false
             continue
+        var line_triple_noted = false
         if has_triple and line.contains("\"\"\""):
             in_triple_str = _tldr_scan_triple_state_v1(line, false)
             if in_triple_str:
                 out = _tldr_note_fallback_v1(module_id, "multiline-string", out)
                 triple_in_section = false
                 triple_fallback_noted = true
+                line_triple_noted = true
         if line.starts_with("@"):
             in_section_block = false
-            val attr_trimmed = line.trim()
-            if attr_trimmed == "@end" or attr_trimmed == "@else" or attr_trimmed == "@else:" or
-                    (attr_trimmed.starts_with("@when(") and attr_trimmed.ends_with(":")) or
-                    (attr_trimmed.starts_with("@elif(") and attr_trimmed.ends_with(":")):
-                out = _tldr_note_fallback_v1(module_id, "conditional:" + attr_trimmed, out)
+            val (first_part, p0, br0, bad0, multi0) = _tldr_scan_attr_line_v1(line, 0, 0)
+            var attr_buf = first_part
+            var attr_paren = p0
+            var attr_bracket = br0
+            var attr_multiline = false
+            var attr_aborted = false
+            if multi0:
+                if not line_triple_noted:
+                    out = _tldr_note_fallback_v1(module_id, "multiline-string", out)
+                    if in_triple_str:
+                        triple_in_section = false
+                        triple_fallback_noted = true
+                attrs = []
+                attr_aborted = true
+            elif bad0:
+                out = _tldr_note_fallback_v1(module_id, "unclosed-attr", out)
+                attrs = []
+                attr_aborted = true
+            while not attr_aborted and not in_triple_str and (attr_paren > 0 or attr_bracket > 0):
+                if li >= line_count:
+                    out = _tldr_note_fallback_v1(module_id, "unclosed-attr", out)
+                    attrs = []
+                    attr_aborted = true
+                    break
+                val cont_raw = lines[li]
+                li = li + 1
+                attr_multiline = true
+                val (cont_part, p1, br1, bad1, multi1) = _tldr_scan_attr_line_v1(cont_raw, attr_paren, attr_bracket)
+                if multi1:
+                    if has_triple and cont_raw.contains("\"\"\""):
+                        in_triple_str = _tldr_scan_triple_state_v1(cont_raw, in_triple_str)
+                    out = _tldr_note_fallback_v1(module_id, "multiline-string", out)
+                    if in_triple_str:
+                        triple_in_section = false
+                        triple_fallback_noted = true
+                    attrs = []
+                    attr_aborted = true
+                    break
+                if bad1:
+                    out = _tldr_note_fallback_v1(module_id, "unclosed-attr", out)
+                    attrs = []
+                    attr_aborted = true
+                    break
+                attr_paren = p1
+                attr_bracket = br1
+                if cont_part != "":
+                    if attr_buf.ends_with("(") or attr_buf.ends_with("[") or cont_part.starts_with(")") or cont_part.starts_with("]"):
+                        attr_buf = attr_buf + cont_part
+                    else:
+                        attr_buf = attr_buf + " " + cont_part
+            if attr_aborted or in_triple_str:
                 attrs = []
                 continue
-            attrs.push(attr_trimmed)
+            if attr_buf == "@end" or attr_buf == "@else" or attr_buf == "@else:" or
+                    (attr_buf.starts_with("@when(") and attr_buf.ends_with(":")) or
+                    (attr_buf.starts_with("@elif(") and attr_buf.ends_with(":")) or
+                    (attr_multiline and attr_buf.starts_with("@cfg(")):
+                out = _tldr_note_fallback_v1(module_id, "conditional:" + attr_buf, out)
+                attrs = []
+                continue
+            attrs.push(attr_buf)
             continue
         val is_plain_pub = line.starts_with("pub ")
         val after_pub = module_tldr_strip_pub_v1(line)

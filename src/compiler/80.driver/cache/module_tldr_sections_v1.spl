@@ -752,6 +752,50 @@ fn _tldr_impl_with_bodies(block: text) -> text:
             out.push("        pass")
     out.join("\n")
 
+# Splits a `cfg=` attribute list on `;` only outside quotes, `(...)`, and `[...]`.
+fn _tldr_split_cfg_attrs_v1(cfg: text) -> [text]:
+    var attrs: [text] = []
+    val n = cfg.byte_len()
+    var q = 0
+    var esc = false
+    var paren = 0
+    var bracket = 0
+    var seg_start = 0
+    var i = 0
+    while i < n:
+        val b = cfg.byte_at(i)
+        if q != 0:
+            if esc:
+                esc = false
+            elif b == 92:
+                esc = true
+            elif b == q:
+                q = 0
+        else:
+            if b == 34 or b == 39:
+                q = b
+            elif b == 40:
+                paren = paren + 1
+            elif b == 41:
+                if paren > 0:
+                    paren = paren - 1
+            elif b == 91:
+                bracket = bracket + 1
+            elif b == 93:
+                if bracket > 0:
+                    bracket = bracket - 1
+            elif b == 59 and paren == 0 and bracket == 0:
+                val seg = cfg.substring(seg_start, i)
+                if seg != "":
+                    attrs.push(seg)
+                seg_start = i + 1
+        i = i + 1
+    if seg_start < n:
+        val tail = cfg.substring(seg_start, n)
+        if tail != "":
+            attrs.push(tail)
+    attrs
+
 # The interface stub source of a summary and "", or "" and the reason it must
 # fail closed: fallback-row, malformed-decl, untyped-fn, split-return-header
 # or cfg-conditional.
@@ -786,15 +830,9 @@ fn _tldr_stub_source_or_reason_v1(rows: [text]) -> (text, text):
             return ("", "split-return-header")
         if cfg != "":
             # Attributes are joined with ";", which can also occur inside an
-            # attribute's own text (`@unsafe(reason: "...ABI; false is ...")`,
-            # dir_ops.spl). Every attribute starts with "@": a piece that does
-            # not belongs to the previous attribute.
-            var attrs: [text] = []
-            for piece in cfg.split(";"):
-                if piece.starts_with("@") or attrs.len() == 0:
-                    attrs.push(piece)
-                else:
-                    attrs[attrs.len() - 1] = attrs[attrs.len() - 1] + ";" + piece
+            # attribute's own text (`@unsafe(reason: "...ABI;@note; false ...")`).
+            # Split only at top-level `;` outside quotes, `(...)`, and `[...]`.
+            val attrs = _tldr_split_cfg_attrs_v1(cfg)
             for attr in attrs:
                 if attr == "@else" or attr == "@else:" or attr == "@end" or
                         attr.starts_with("@when(") or attr.starts_with("@elif("):
