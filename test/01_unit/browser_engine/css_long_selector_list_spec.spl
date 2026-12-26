@@ -1,0 +1,101 @@
+"""
+## Purpose and audience
+Rules whose selector list, or the list inside `:is()`, `:where()`, `:not()`,
+`:has()`, `An+B of S`, or `@supports selector(...)`, has more than 16 entries.
+They used to be dropped whole: the panel rule of the liquid and glass themes
+has 18. Readers: maintainers of selector matching. Every colour was read from
+Chromium 45.8.2 of Electron on the same pages.
+"""
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_core_selectors.spl
+# @cover src/lib/gc_async_mut/gpu/browser_engine/style/supports.spl
+use std.spec
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core.{
+    simple_web_layout_debug_selector_parse_equivalence,
+    simple_web_layout_debug_style_by_id
+}
+use std.gc_async_mut.gpu.browser_engine.style.supports.{eval_supports_query}
+
+# `.c1, .c2, ... .cN`
+fn ll_classes(n: i32) -> text:
+    var parts: [text] = []
+    var i: i32 = 1
+    while i <= n:
+        parts.push(".c" + i.to_text())
+        i = i + 1
+    parts.join(", ")
+
+# `#t` starts green; `before` + N classes + `after` paints it red.
+fn ll_page(before: text, n: i32, after: text, body: text) -> text:
+    "<html><head><style>div\{background-color:#00ff00}" + before + ll_classes(n) + after +
+        "\{background-color:#ff0000}</style></head><body>" + body + "</body></html>"
+
+# "red" when the rule applies to #t, "green" when not.
+fn ll_color(before: text, n: i32, after: text, body: text) -> text:
+    val html = ll_page(before, n, after, body)
+    val verdict = simple_web_layout_debug_selector_parse_equivalence(html, 0 - 1)
+    if not verdict.starts_with("ok "):
+        return verdict
+    val argb = simple_web_layout_debug_style_by_id(html, "t", "background_color")
+    if argb == "4294901760":
+        return "red"
+    if argb == "4278255360":
+        return "green"
+    argb
+
+fn ll_div(cls: text) -> text:
+    "<div id=t class='" + cls + "'>x</div>"
+
+# A long `:is()` must keep the specificity of its best option: the class rule
+# after it wins over `:is(<17 classes>)`, not over `:is(<17 classes>, #t)`.
+fn ll_specificity(tail: text) -> text:
+    val html = "<html><head><style>:is(" + ll_classes(17) + tail +
+        ")\{background-color:#ff0000}.k\{background-color:#00ff00}</style></head><body>" +
+        "<div id=t class='c17 k'>x</div></body></html>"
+    val argb = simple_web_layout_debug_style_by_id(html, "t", "background_color")
+    if argb == "4294901760": "red" else: "green"
+
+fn ll_supports(head: text, n: i32, tail: text) -> bool:
+    eval_supports_query("selector(" + head + ll_classes(n) + tail + ")")
+
+describe "a rule with a long selector list":
+    it "applies to its first, 16th, 17th and last selector":
+        expect(ll_color("", 16, "", ll_div("c16"))).to_equal("red")
+        expect(ll_color("", 17, "", ll_div("c1"))).to_equal("red")
+        expect(ll_color("", 17, "", ll_div("c17"))).to_equal("red")
+        expect(ll_color("", 18, "", ll_div("c18"))).to_equal("red")
+        expect(ll_color("", 46, "", ll_div("c46"))).to_equal("red")
+        expect(ll_color("", 300, "", ll_div("c300"))).to_equal("red")
+        expect(ll_color("", 46, "", ll_div("c47"))).to_equal("green")
+
+describe "a long list inside a functional pseudo-class":
+    it "works in :is() and :where()":
+        expect(ll_color("div:is(", 17, ")", ll_div("c17"))).to_equal("red")
+        expect(ll_color("div:is(", 23, ")", ll_div("c1"))).to_equal("red")
+        expect(ll_color("div:is(", 23, ")", ll_div("c24"))).to_equal("green")
+        expect(ll_color("div:is(", 23, ") ", ll_div("c23"))).to_equal("red")
+        expect(ll_color("#t:where(", 17, ")", ll_div("c17"))).to_equal("red")
+
+    it "works in :not()":
+        expect(ll_color("div:not(", 17, ")", ll_div("other"))).to_equal("red")
+        expect(ll_color("div:not(", 17, ")", ll_div("c17"))).to_equal("green")
+
+    it "works in :has()":
+        expect(ll_color("div:has(", 17, ")", "<div id=t><p class=c17>x</p></div>")).to_equal("red")
+        expect(ll_color("div:has(", 17, ")", "<div id=t><p class=c18>x</p></div>")).to_equal("green")
+
+    it "works in :nth-child(An+B of S)":
+        expect(ll_color("div:nth-child(1 of ", 17, ")", "<p>a</p>" + ll_div("c17"))).to_equal("red")
+        expect(ll_color("div:nth-child(1 of ", 17, ")", "<p class=c2>a</p>" + ll_div("c17"))).to_equal("green")
+
+    it "keeps the specificity of the best option":
+        expect(ll_specificity("")).to_equal("green")
+        expect(ll_specificity(", #t")).to_equal("red")
+
+describe "@supports selector()":
+    it "accepts long lists":
+        expect(ll_supports("", 16, "")).to_equal(true)
+        expect(ll_supports("", 17, "")).to_equal(true)
+        expect(ll_supports("", 46, "")).to_equal(true)
+        expect(ll_supports(":is(", 17, ")")).to_equal(true)
+        expect(ll_supports(":not(", 40, ")")).to_equal(true)
+        expect(ll_supports("", 20, ",")).to_equal(false)
