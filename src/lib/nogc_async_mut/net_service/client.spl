@@ -365,8 +365,20 @@ pub class NetClient:
                 self._fail(i, NetErrorKind.Timeout, "no answer from {op.host.shown()}:{op.port}")
             else:
                 self._fail(i, NetErrorKind.Refused, "{op.host.shown()}:{op.port} refused the connection or cannot be reached")
-        elif result < 0 or (op.kind == OP_WRITE and result == 0):
+        elif result < 0:
             self._fail(i, NetErrorKind.Closed, "the connection was reset")
+        elif op.kind == OP_WRITE and result == 0:
+            val fd = self._fd_of(op.conn)
+            val alive = if fd < 0: false else: match probe_tcp_peer(fd):
+                case TcpPeerProbe.Closed: false
+                case TcpPeerProbe.Unsupported: false
+                case _: true
+            if alive and op.deadline_ms > _now_ms():
+                self._send_next(i)
+            elif not alive:
+                self._fail(i, NetErrorKind.Closed, "the connection was reset")
+            else:
+                self._fail(i, NetErrorKind.Timeout, "the time was up")
         elif op.kind == OP_READ:
             op.data.put(self.driver.poll_recv_bytes(index))
             op.state = NetStep.Done
@@ -397,6 +409,20 @@ pub class NetClient:
         op.next_address = op.next_address + 1
         op.main_op = self.driver.submit_connect_timeout("{address}:{op.port}", if share > 0: share else: 1)
 
+    me _install_socket(fd: i64, host_bytes: [u8], address: i64, port: i64) -> i64:
+        var s = 0
+        while s < self.sockets.len() and self.sockets[s].conn != 0:
+            s = s + 1
+        if s == self.sockets.len():
+            self.sockets.push(NetSocket(conn: 0, fd: -1, host: NetBytes(buf: []), address: 0, port: 0))
+        val id = self._next_id(s)
+        self.sockets[s].conn = id
+        self.sockets[s].fd = fd
+        self.sockets[s].host.put(host_bytes)
+        self.sockets[s].address = address
+        self.sockets[s].port = port
+        id
+
     me _connected(i: i64, fd: i64):
         val op = self.ops[i]
         if not io_tcp_set_nonblocking(fd, true):
@@ -404,17 +430,7 @@ pub class NetClient:
             self._fail(i, NetErrorKind.Refused, "the new socket cannot be used")
             return
         io_tcp_set_nodelay(fd, true)
-        var s = 0
-        while s < self.sockets.len() and self.sockets[s].conn != 0:
-            s = s + 1
-        if s == self.sockets.len():
-            self.sockets.push(NetSocket(conn: 0, fd: -1, host: NetBytes(buf: []), address: 0, port: 0))
-        self.sockets[s].conn = self._next_id(s)
-        self.sockets[s].fd = fd
-        self.sockets[s].host.put(op.host.buf)
-        self.sockets[s].address = op.addresses[op.next_address - 1]
-        self.sockets[s].port = op.port
-        op.conn = self.sockets[s].conn
+        op.conn = self._install_socket(fd, op.host.buf, op.addresses[op.next_address - 1], op.port)
         op.state = NetStep.Done
 
     # Asks the next name server, on a socket of its own: a new port and a new
@@ -532,6 +548,57 @@ pub class NetClient:
     me take_descriptor(conn: i64) -> i64:
         self._forget(conn)
 
+    # Adopts an already-connected TCP descriptor (e.g. from take_descriptor or
+    # accept) into this client. On Err, the caller keeps ownership of `fd`.
+    # On Ok(conn), this client owns `fd` until close(conn), shutdown(), or
+    # take_descriptor(conn). `peer_addr` may be "" or IPv4 "a.b.c.d:port".
+    me adopt_descriptor(fd: i64, peer_addr: text) -> Result<i64, NetError>:
+        if self.ended:
+            return Err(NetError(kind: NetErrorKind.Closed, message: "the client was shut down"))
+        if fd < 0:
+            return Err(NetError(kind: NetErrorKind.Invalid, message: "invalid descriptor: {fd}"))
+        var host = ""
+        var address: i64 = 0
+        var port: i64 = 0
+        if peer_addr != "":
+            var cidx: i64 = -1
+            var pi: i64 = 0
+            val pbytes = peer_addr.bytes()
+            while pi < pbytes.len():
+                if (pbytes[pi] as i64) == 58:
+                    cidx = pi
+                pi = pi + 1
+            if cidx <= 0 or cidx >= pbytes.len() - 1:
+                return Err(NetError(kind: NetErrorKind.Invalid, message: "not a peer address: {peer_addr}"))
+            host = peer_addr[0:cidx]
+            val port_text = peer_addr[cidx + 1:]
+            var parsed_port: i64 = 0
+            for b in port_text.bytes():
+                val d = b.to_i64() - 48
+                if d < 0 or d > 9 or parsed_port > 65535:
+                    return Err(NetError(kind: NetErrorKind.Invalid, message: "not a peer address: {peer_addr}"))
+                parsed_port = parsed_port * 10 + d
+            if not net_is_ipv4(host) or parsed_port < 1 or parsed_port > 65535:
+                return Err(NetError(kind: NetErrorKind.Invalid, message: "not a peer address: {peer_addr}"))
+            address = net_ipv4_number(host)
+            port = parsed_port
+        var all = 0
+        for socket in self.sockets:
+            if socket.conn != 0:
+                if socket.fd == fd:
+                    return Err(NetError(kind: NetErrorKind.Invalid, message: "descriptor {fd} is already owned"))
+                all = all + 1
+        for op in self.ops:
+            if op.kind == OP_CONNECT and op.state == NetStep.Pending:
+                all = all + 1
+        if all >= self.limits.max_connections:
+            return Err(NetError(kind: NetErrorKind.Limit, message: "too many connections: {all}"))
+        if not io_tcp_set_nonblocking(fd, true):
+            return Err(NetError(kind: NetErrorKind.Refused, message: "the adopted socket cannot be used"))
+        io_tcp_set_nodelay(fd, true)
+        self.driver.cancel_fd(fd)
+        Ok(self._install_socket(fd, host.bytes(), address, port))
+
     me _forget(conn: i64) -> i64:
         val fd = self._fd_of(conn)
         if fd < 0: return -1
@@ -595,6 +662,8 @@ pub class NetClient:
     fn peer_addr(conn: i64) -> text:
         if self._fd_of(conn) < 0: return ""
         val socket = self.sockets[conn % NET_SLOT_SPAN]
+        if socket.port == 0 and socket.address == 0 and socket.host.buf.len() == 0:
+            return ""
         "{net_ipv4_text(socket.address)}:{socket.port}"
 
     fn is_open(conn: i64) -> bool:
