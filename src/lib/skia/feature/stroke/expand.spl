@@ -19,6 +19,7 @@
 # curved inputs — correctness is guaranteed for straight-segment paths.
 
 use std.common.math.special.{sqrt_f64}
+use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_array}
 use std.skia.entity.path.{SkPath, SkPathSegment, SkPathVerb, sk_path_new}
 use std.skia.entity.geometry.{SkPoint}
 use std.skia.entity.enums.{SkPathFillType}
@@ -346,6 +347,8 @@ fn _build_edges(chords: [(f64, f64, f64, f64)], half_w: f64) -> [_OffsetEdge]:
 # Outline under construction
 # ============================================================================
 
+val _EMPTY_EXPAND_POINTS: [SkPoint] = []
+
 class _Outline:
     """Grows in place. `SkPath.line_to` returns a new path with a copy of all
     segments, which made a stroke cost the square of its points."""
@@ -358,7 +361,7 @@ class _Outline:
         self.segments.push(SkPathSegment(verb: SkPathVerb.Line, pts: [SkPoint(x: x, y: y)], weight: 0.0))
 
     me close():
-        self.segments.push(SkPathSegment(verb: SkPathVerb.Close, pts: [], weight: 0.0))
+        self.segments.push(SkPathSegment(verb: SkPathVerb.Close, pts: _EMPTY_EXPAND_POINTS, weight: 0.0))
 
 # ============================================================================
 # Join construction
@@ -768,7 +771,14 @@ fn expand_stroke(input: SkPath, params: StrokeParams) -> SkPath:
                         _expand_closed_contour(out, edges, con.chords, params)
                     else:
                         _expand_open_contour(out, edges, con.chords, params)
+                unsafe(capabilities: [ffi]):
+                    heap_release_sole_array(edges)
+                    heap_release_sole_array(con.chords)
             None:
                 pass_do_nothing
         ci = ci + 1
+    # Compiled code frees no array by itself; both lists are local to this call.
+    unsafe(capabilities: [ffi]):
+        heap_release_sole_array(contours)
+        heap_release_sole_array(flat)
     SkPath(fill_type: SkPathFillType.Winding, segments: out.segments)

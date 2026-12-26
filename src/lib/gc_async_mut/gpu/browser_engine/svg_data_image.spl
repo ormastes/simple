@@ -1,0 +1,281 @@
+# SVG pictures from `data:image/svg+xml` URLs, for CSS backgrounds and <img>.
+#
+# The URL carries the whole document, so nothing is fetched. A picture is
+# drawn by the static-SVG codec (`std.skia.feature.codec.svg_render`) at the
+# device size it is painted at, once per picture and size, and kept in a
+# bounded cache. A broken, unsupported or too large document yields no pixels
+# and its reason (`svg_data_image_last_error`); the painter then draws nothing,
+# never a part of the picture, and one warning per document says so. The limits
+# count work, not time, so the same document ends the same way on every run.
+#
+# The painter names a picture by its raster key, `svg-raster:<w>x<h>:<url>`.
+# The key says everything needed to draw it again, so an evicted picture is
+# redrawn and never lost.
+
+use std.common.types.{Count}
+use std.common.web.data_url.{BrowserDataUrl, browser_data_url_decode}
+use std.skia.feature.codec.svg_render.{SvgImage, SvgIntrinsicSize, decode_svg_to_argb_sized, svg_intrinsic_size}
+
+# The codec takes 256 KiB; fully percent-encoded that is three times as long.
+val SVG_DATA_IMAGE_MAX_URL_BYTES: i64 = 786432
+val SVG_DATA_IMAGE_MAX_PIXELS: i64 = 2097152
+val SVG_DATA_IMAGE_CACHE_ENTRIES: i64 = 64
+# Shared by pixels and key text (4 bytes count as one pixel): 16 MiB in all.
+val SVG_DATA_IMAGE_CACHE_PIXELS: i64 = 4194304
+val SVG_DATA_IMAGE_SIZES_BYTES: i64 = 4194304
+val SVG_DATA_IMAGE_WARNINGS: i64 = 32
+val SVG_DATA_IMAGE_KEY_PREFIX: text = "svg-raster:"
+
+struct SvgDataImage:
+    """One drawn picture. `pixels` is straight-alpha ARGB; empty with
+    `error` set when the picture must not be drawn."""
+    key: text
+    width: i32
+    height: i32
+    pixels: [u32]
+    error: text
+
+struct SvgDataImageSize:
+    """The picture's own size; every field 0 when unusable."""
+    uri: text
+    width_milli: i64
+    height_milli: i64
+    ratio_w_milli: i64
+    ratio_h_milli: i64
+    error: text
+
+var _svg_cache: [SvgDataImage] = []
+var _svg_sizes: [SvgDataImageSize] = []
+var _svg_draw_count: i64 = 0
+var _svg_last_error: text = ""
+# Documents already warned about, as "<reason>|<length>|<start of the URL>".
+var _svg_warned: [text] = []
+var _svg_warnings: i64 = 0
+var _svg_lowering: bool = false
+
+# reason: the painter's on/off switch, saved and restored around each render;
+# std.common.types.Enabled is a heap class, so every call would leave an object.
+# @allow(primitive_api)
+pub fn svg_data_image_lowering_set(on: bool):
+    """Allow the painter to emit raster keys. Only a caller that hands the
+    keys' pixels to the engine may switch this on: to any other executor the
+    image command is unresolved, which voids its whole frame."""
+    _svg_lowering = on
+
+# reason: reads the switch above, once per element with a picture.
+# @allow(primitive_api)
+pub fn svg_data_image_lowering() -> bool:
+    _svg_lowering
+
+pub fn svg_data_image_last_error() -> text:
+    _svg_last_error
+
+pub fn svg_data_image_warning_count() -> Count:
+    """Warnings printed since start."""
+    Count(value: _svg_warnings)
+
+# One line per refused document, not one per size or frame. After
+# SVG_DATA_IMAGE_WARNINGS documents it stays silent, so a page cannot flood
+# the output or grow the list.
+fn _svg_refused(uri: text, reason: text):
+    _svg_last_error = reason
+    if _svg_warned.len() >= SVG_DATA_IMAGE_WARNINGS:
+        return
+    val end: i64 = if uri.byte_len() < 160: uri.byte_len() else: 160
+    val mark = "{reason}|{uri.byte_len()}|{uri.slice(0, end)}"
+    for known in _svg_warned:  # cpu-lane-loop-ok: bounded by SVG_DATA_IMAGE_WARNINGS
+        if known == mark:
+            return
+    _svg_warned.push(mark)
+    _svg_warnings += 1
+    eprint("[svg-image] picture not drawn: {reason} (data URL of {uri.byte_len()} bytes)")
+
+pub fn svg_data_image_draw_count() -> Count:
+    """Pictures drawn since start (cache misses)."""
+    Count(value: _svg_draw_count)
+
+pub fn svg_data_image_cache_len() -> Count:
+    Count(value: _svg_cache.len())
+
+pub fn svg_data_image_cache_clear():
+    _svg_cache = []
+    _svg_sizes = []
+    _svg_last_error = ""
+
+# reason: a yes/no test of a URL, used only as a condition.
+# @allow(primitive_api)
+pub fn svg_data_image_is_uri(uri: text) -> bool:
+    if uri.byte_len() < 19:
+        return false
+    val head = uri.slice(0, 19).lower()
+    if not head.starts_with("data:image/svg+xml"):
+        return false
+    head.ends_with(",") or head.ends_with(";")
+
+fn _svg_raster_key(uri: text, width: i32, height: i32) -> text:
+    "{SVG_DATA_IMAGE_KEY_PREFIX}{width}x{height}:{uri}"
+
+# reason: a yes/no test per image command of a frame, used only as a condition.
+# @allow(primitive_api)
+pub fn svg_data_image_is_key(key: text) -> bool:
+    key.starts_with(SVG_DATA_IMAGE_KEY_PREFIX)
+
+fn _svg_document(uri: text) -> [u8]:
+    if uri.byte_len() > SVG_DATA_IMAGE_MAX_URL_BYTES:
+        return []
+    match browser_data_url_decode(uri):
+        case Some(doc): doc.body
+        case None: []
+
+pub fn svg_data_image_size(uri: text) -> SvgDataImageSize:
+    for known in _svg_sizes:  # cpu-lane-loop-ok: bounded by SVG_DATA_IMAGE_CACHE_ENTRIES
+        if known.uri == uri:
+            return known
+    var size = SvgDataImageSize(uri: uri, width_milli: 0, height_milli: 0,
+        ratio_w_milli: 0, ratio_h_milli: 0, error: "SVG URL is malformed or too long")
+    val doc = _svg_document(uri)
+    if doc.len() > 0:
+        match svg_intrinsic_size(doc):
+            case Ok(own):
+                size = SvgDataImageSize(uri: uri, width_milli: own.width_milli,
+                    height_milli: own.height_milli, ratio_w_milli: own.ratio_w_milli,
+                    ratio_h_milli: own.ratio_h_milli, error: "")
+            case Err(reason):
+                size.error = reason
+    if size.error != "":
+        _svg_refused(uri, size.error)
+    if uri.byte_len() <= SVG_DATA_IMAGE_MAX_URL_BYTES:
+        _svg_size_store(size)
+    size
+
+fn _svg_size_store(size: SvgDataImageSize):
+    var total: i64 = size.uri.byte_len()
+    for kept in _svg_sizes:  # cpu-lane-loop-ok: bounded by SVG_DATA_IMAGE_CACHE_ENTRIES
+        total += kept.uri.byte_len()
+    var drop: i64 = 0
+    while drop < _svg_sizes.len() and (
+        _svg_sizes.len() - drop >= SVG_DATA_IMAGE_CACHE_ENTRIES or total > SVG_DATA_IMAGE_SIZES_BYTES
+    ):
+        total -= _svg_sizes[drop].uri.byte_len()
+        drop += 1
+    if drop > 0:
+        _svg_sizes = _svg_sizes.slice(drop, _svg_sizes.len())
+    _svg_sizes.push(size)
+
+fn _svg_scaled_px(length: i64, num: i64, den: i64) -> i32:
+    val px = (length * num * 2 + den) / (den * 2)
+    if px < 1: 1 else: (if px > 1000000: 1000000 else: px as i32)
+
+fn _svg_milli_px(milli: i64) -> i32:
+    val px = (milli + 500) / 1000
+    if px < 1: 1 else: px as i32
+
+# reason: the layout's own signed i32 px (0 = auto, a negative area draws
+# nothing); std.common.types has no pixel type.
+# @allow(primitive_api)
+pub fn svg_data_image_tile(size: SvgDataImageSize, css_w: i32, css_h: i32, area_w: i32, area_h: i32) -> [i32]:
+    """[width, height] in px of one background tile (CSS Backgrounds 3,
+    default sizing): `css_w`/`css_h` are the declared size, 0 = auto. [] when
+    there is nothing to draw. With only a viewBox, auto sizes like `contain`
+    (Chromium: a 16x16 viewBox in an 80x50 area is 50x50)."""
+    if size.error != "" or area_w <= 0 or area_h <= 0:
+        return []
+    if css_w > 0 and css_h > 0:
+        return [css_w, css_h]
+    val rw = size.ratio_w_milli
+    val rh = size.ratio_h_milli
+    val has_ratio = rw > 0 and rh > 0
+    if css_w > 0:
+        if has_ratio:
+            return [css_w, _svg_scaled_px(css_w as i64, rh, rw)]
+        return [css_w, if size.height_milli > 0: _svg_milli_px(size.height_milli) else: area_h]
+    if css_h > 0:
+        if has_ratio:
+            return [_svg_scaled_px(css_h as i64, rw, rh), css_h]
+        return [if size.width_milli > 0: _svg_milli_px(size.width_milli) else: area_w, css_h]
+    val own_w = size.width_milli
+    val own_h = size.height_milli
+    if own_w > 0 and own_h > 0:
+        return [_svg_milli_px(own_w), _svg_milli_px(own_h)]
+    if not has_ratio:
+        return [if own_w > 0: _svg_milli_px(own_w) else: area_w, if own_h > 0: _svg_milli_px(own_h) else: area_h]
+    if own_w > 0:
+        return [_svg_milli_px(own_w), _svg_scaled_px(own_w, rh, rw * 1000)]
+    if own_h > 0:
+        return [_svg_scaled_px(own_h, rw, rh * 1000), _svg_milli_px(own_h)]
+    if (area_w as i64) * rh <= (area_h as i64) * rw:
+        return [area_w, _svg_scaled_px(area_w as i64, rh, rw)]
+    [_svg_scaled_px(area_h as i64, rw, rh), area_h]
+
+fn _svg_draw(key: text, uri: text, width: i32, height: i32) -> SvgDataImage:
+    var image = SvgDataImage(key: key, width: width, height: height, pixels: [], error: "SVG URL is malformed or too long")
+    val doc = _svg_document(uri)
+    if doc.len() == 0:
+        return image
+    match decode_svg_to_argb_sized(doc, width as i64, height as i64, SVG_DATA_IMAGE_MAX_PIXELS):
+        case Ok(drawn):
+            image.pixels = drawn.pixels
+            image.error = ""
+        case Err(reason):
+            image.error = reason
+    image
+
+# In pixels: the entries of the [u32] array, plus the key's UTF-8 bytes at 4 per pixel.
+fn _svg_cost(image: SvgDataImage) -> i64:
+    val pixel_count: i64 = image.pixels.len()
+    val key_bytes: i64 = image.key.byte_len()
+    pixel_count + key_bytes / 4
+
+fn _svg_cache_store(image: SvgDataImage):
+    var total: i64 = _svg_cost(image)
+    for kept in _svg_cache:  # cpu-lane-loop-ok: bounded by SVG_DATA_IMAGE_CACHE_ENTRIES
+        total += _svg_cost(kept)
+    var drop: i64 = 0
+    # Oldest first, until the count and the size budget both hold.
+    while drop < _svg_cache.len() and (
+        _svg_cache.len() - drop >= SVG_DATA_IMAGE_CACHE_ENTRIES or total > SVG_DATA_IMAGE_CACHE_PIXELS
+    ):
+        total -= _svg_cost(_svg_cache[drop])
+        drop += 1
+    if drop > 0:
+        _svg_cache = _svg_cache.slice(drop, _svg_cache.len())
+    _svg_cache.push(image)
+
+# reason: signed i32 px extents as in SvgDataImage; bad ones are refused with a
+# reason, not converted. std.common.types has no pixel type.
+# @allow(primitive_api)
+pub fn svg_data_image_resolve(uri: text, width: i32, height: i32) -> SvgDataImage:
+    """The picture at exactly `width` x `height` device px. A refused picture
+    is cached too, so a bad document costs one parse, not one per frame."""
+    val key = _svg_raster_key(uri, width, height)
+    for known in _svg_cache:  # cpu-lane-loop-ok: bounded by SVG_DATA_IMAGE_CACHE_ENTRIES
+        if known.key == key:
+            return known
+    val image = _svg_draw(key, uri, width, height)
+    _svg_draw_count += 1
+    if image.error != "":
+        _svg_refused(uri, image.error)
+    if uri.byte_len() <= SVG_DATA_IMAGE_MAX_URL_BYTES:
+        _svg_cache_store(image)
+    image
+
+pub fn svg_data_image_resolve_key(key: text) -> SvgDataImage:
+    val none = SvgDataImage(key: key, width: 0, height: 0, pixels: [], error: "not an SVG raster key")
+    if not svg_data_image_is_key(key):
+        return none
+    val head_len = SVG_DATA_IMAGE_KEY_PREFIX.byte_len()
+    # "<w>x<h>:" is at most 10 bytes: both sides are capped at 4096.
+    val dims_end = key.slice(head_len, key.byte_len()).index_of(":")
+    if dims_end < 3 or dims_end > 9:
+        return none
+    val dims = key.slice(head_len, head_len + dims_end).split("x")
+    if dims.len() != 2:
+        return none
+    val w = dims[0].to_i64()
+    val h = dims[1].to_i64()
+    if w < 1 or h < 1 or w > 4096 or h > 4096:
+        return none
+    svg_data_image_resolve(key.slice(head_len + dims_end + 1, key.byte_len()), w as i32, h as i32)
+
+export SvgDataImage
+export SvgDataImageSize
