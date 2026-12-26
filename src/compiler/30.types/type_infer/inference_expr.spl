@@ -17,7 +17,7 @@
 
 use compiler.types.type_infer.inference_control.*
 use compiler.hir.hir.*
-use compiler.hir.hir_definitions.{HirExpr, HirParam, HirStruct, HirClass, HirEnum, HirVariant, HirVariantKind, HirField, HirConst, HirFunction}
+use compiler.hir.hir_definitions.{HirExpr, HirParam, HirStruct, HirClass, HirEnum, HirVariant, HirVariantKind, HirField, HirConst, HirFunction, HirCompClause}
 use compiler.hir.hir_types.{HirModule}
 use compiler.hir.hir_exists_places_v1.*
 use compiler.frontend.core.lexer.*
@@ -2479,6 +2479,46 @@ impl HmInferContext:
                 self.value_unused = true
                 match self.infer_block(for_body):
                     case Ok(_): Ok(HirType(kind: HirTypeKind.Unit, span: span))
+                    case Err(e): Err(e)
+
+            case Comprehension(comp_kind, body_expr, clauses):
+                val comp_env_mark = self.env_mark()
+                for raw_clause in clauses:
+                    val clause: HirCompClause = raw_clause
+                    match clause.kind:
+                        case For(loop_var, iter):
+                            match self.synthesize_expr(iter):
+                                case Ok(iter_ty):
+                                    val resolved_iter = self.resolve(iter_ty)
+                                    val iter_elem_ty = match resolved_iter.kind:
+                                        case Array(elem, _): elem
+                                        case Slice(elem): elem
+                                        case Str: HirType(kind: HirTypeKind.Str, span: clause.span)
+                                        case _: self.fresh_var(clause.span)
+                                    self.bind_mono(loop_var.id.to_text(), iter_elem_ty)
+                                case Err(e):
+                                    self.env_unwind(comp_env_mark)
+                                    return Err(e)
+                        case If(cond):
+                            match self.infer_bool_condition(cond, cond.span, false):
+                                case Err(e):
+                                    self.env_unwind(comp_env_mark)
+                                    return Err(e)
+                                case _: pass
+                val body_res = self.synthesize_expr(body_expr)
+                self.env_unwind(comp_env_mark)
+                match body_res:
+                    case Ok(elem_ty):
+                        val resolved_elem = self.resolve(elem_ty)
+                        match comp_kind:
+                            case Dict:
+                                match resolved_elem.kind:
+                                    case Tuple(parts) if parts.len() == 2:
+                                        Ok(HirType(kind: HirTypeKind.Dict(parts[0], parts[1]), span: span))
+                                    case _:
+                                        Ok(HirType(kind: HirTypeKind.Dict(self.fresh_var(span), self.fresh_var(span)), span: span))
+                            case _:
+                                Ok(HirType(kind: HirTypeKind.Array(resolved_elem, None), span: span))
                     case Err(e): Err(e)
 
             # Target-neutral @cfg/@when select: every arm is inferred

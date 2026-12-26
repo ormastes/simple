@@ -1,0 +1,104 @@
+# @cover src/compiler/30.types/type_infer/inference_control.spl
+# @cover src/compiler/30.types/type_infer/inference_expr.spl
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/expression_components.spl
+# Bug: doc/08_tracking/bug/db/none_case_and_comprehension_element_pattern_not_reported_2026-12-24.sdn
+"""
+Prevention spec ensuring zero false positives for:
+- `case None:` on real Option/optional scrutinees (`text?`, `i64?`, `Option<i64>`)
+- `case None:` on user enums that define their own `None` variant
+- `case None:` on nil-guard narrowed optional locals
+- `if val Some(v)` on comprehension elements whose element type is optional (`[i64?]`, `[for x in xs: Some(x)]`)
+- `if val Some(v)` on comprehension elements over an untyped parameter
+- `case None:` on a user enum without a `None` variant still reports SPL-PAT-001
+"""
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.core.parser.{parser_has_errors}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.driver.hir_typecheck_consumer_v1.{collect_module_typecheck_receipt_v1}
+use compiler.driver.driver_types.{TypecheckPassSeverity}
+
+fn spl_pat_001_errors(name: text, src: text) -> [text]:
+    val parsed = parse_full_frontend(src, name + ".spl", name, Logger(level: 0))
+    expect(parser_has_errors()).to_equal(false)
+    var lowering = HirLowering.with_filename(name + ".spl")
+    val hir = lowering.lower_module(parsed)
+    val receipt = collect_module_typecheck_receipt_v1(name, hir, TypecheckPassSeverity.Advisory)
+    var out: [text] = []
+    for err in receipt.errors:
+        if err.contains("SPL-PAT-001"):
+            out.push(err)
+    out
+
+describe "SPL-PAT-001 case None and comprehension element prevention":
+    it "allows case None on genuine optional scrutinees":
+        val src = """fn f(a: text?, b: i64?) -> i64:
+    val x = match a:
+        case None: 0
+        case Some(_): 1
+    val y = match b:
+        case None: 0
+        case Some(v): v
+    x + y
+"""
+        expect(spl_pat_001_errors("opt_none_ok", src).len()).to_equal(0)
+
+    it "allows if val Some(v) on comprehension elements of optional type":
+        val src = """fn f(xs: [i64?], ys: [i64]) -> i64:
+    val copied = [for x in xs: x]
+    val wrapped = [for y in ys: Some(y)]
+    var total = 0
+    if val Some(a) = copied[0]:
+        total = total + a
+    if val Some(b) = wrapped[0]:
+        total = total + b
+    total
+"""
+        expect(spl_pat_001_errors("comp_opt_ok", src).len()).to_equal(0)
+
+    it "allows case None on a user enum that declares its own None variant":
+        val src = """enum Mode:
+    None
+    Fast
+
+fn f(m: Mode) -> i64:
+    match m:
+        case None: 0
+        case Fast: 1
+"""
+        expect(spl_pat_001_errors("user_enum_none_ok", src).len()).to_equal(0)
+
+    it "reports SPL-PAT-001 for case None on a user enum without a None variant":
+        val src = """enum Color:
+    Red
+    Green
+
+fn f(c: Color) -> i64:
+    match c:
+        case None: 0
+        case _: 1
+"""
+        val errs = spl_pat_001_errors("user_enum_no_none", src)
+        expect(errs.len()).to_equal(1)
+        expect(errs[0]).to_contain("pattern `None` expects Option<T>, found enum 'Color'")
+
+    it "allows case None after a nil guard narrows an optional local":
+        val src = """fn f(x: text?) -> i64:
+    if x == nil:
+        return 0
+    match x:
+        case None: 0
+        case Some(_): 1
+"""
+        expect(spl_pat_001_errors("none_after_nil_guard", src).len()).to_equal(0)
+
+    it "allows comprehension over an untyped parameter with Some pattern":
+        val src = """fn f(xs) -> i64:
+    val all = [for x in xs: x]
+    if val Some(v) = all[0]:
+        return 1
+    0
+"""
+        expect(spl_pat_001_errors("comp_untyped_ok", src).len()).to_equal(0)
