@@ -153,6 +153,44 @@ int main(void) {
     assert(atomic_load(&rt_dns_in_flight) == RT_DNS_MAX_IN_FLIGHT);
     atomic_store(&rt_dns_in_flight, saved_in_flight);
 
+    /* 9. Non-blocking DNS start for hostname "localhost" returns immediately (< 50 ms)
+     *    and never blocks the caller while resolving in the background. */
+    int64_t l0 = now_ms();
+    int64_t lh = rt_dns_lookup_start(make_text("localhost"));
+    int64_t lstart_ms = now_ms() - l0;
+    assert(lh > 0);
+    assert(lstart_ms < 50);
+    int64_t lres = rt_core_nil();
+    int64_t ldeadline = now_ms() + 2000;
+    while (lres == rt_core_nil() && now_ms() < ldeadline) {
+        int64_t p0 = now_ms();
+        lres = rt_dns_lookup_poll(lh);
+        assert(now_ms() - p0 < 50);
+        if (lres == rt_core_nil()) {
+            struct timespec ts = {0, 1000000};
+            nanosleep(&ts, NULL);
+        }
+    }
+    assert(lres != rt_core_nil());
+    /* Consumed handle must not stay pending. */
+    assert(rt_dns_lookup_cancel(lh) == false);
+
+    /* 10. Non-blocking TCP connect poll never blocks even on an unaccepted/pending socket. */
+    int64_t p_listener = rt_io_tcp_bind(make_text("127.0.0.1:0"));
+    assert(p_listener >= 0);
+    int64_t p_addr = rt_io_tcp_local_addr(p_listener);
+    assert(p_addr != rt_core_nil());
+    int64_t p_t0 = now_ms();
+    int64_t p_fd = rt_io_tcp_connect_start(p_addr);
+    assert(p_fd >= 0);
+    assert(now_ms() - p_t0 < 50);
+    int64_t p_t1 = now_ms();
+    int64_t p_state = rt_io_tcp_connect_poll(p_fd);
+    assert(now_ms() - p_t1 < 50);
+    assert(p_state == 0 || p_state == 1);
+    assert(rt_io_tcp_close(p_fd));
+    assert(rt_io_tcp_close(p_listener));
+
     printf("PASS rt_nonblocking_connect_dns_selfcheck\n");
     return 0;
 }

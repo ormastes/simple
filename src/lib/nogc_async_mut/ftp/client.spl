@@ -133,6 +133,7 @@ pub class FtpClient:
     _dial: FtpDial
     _dns_handle: i64
     _dns_port: i64
+    _dns_until: i64
     _addr: text                                # as the caller gave it
     _peer_addr: text
     _greeting: text
@@ -172,7 +173,7 @@ pub class FtpClient:
         """For begin_connect(). `addr` is `host[:port]`; `timeout_ms` bounds
         every wait for the server."""
         FtpClient(
-            control: FtpControl.over(TcpStream.from_accepted_fd(-1), timeout_ms), _data: FtpDataChannel.closed(), _dial: FtpDial.new(), _dns_handle: -1, _dns_port: 0,
+            control: FtpControl.over(TcpStream.from_accepted_fd(-1), timeout_ms), _data: FtpDataChannel.closed(), _dial: FtpDial.new(), _dns_handle: -1, _dns_port: 0, _dns_until: 0,
             _addr: addr, _peer_addr: "", _greeting: "", _announced: false, _user: "", _password_bytes: [], _password_wipes: 0, _feature_lines: [], _directory: "/", _use_epsv: false,
             _is_ready: false, _login_until: 0, _login_left_ms: 0, _stage: FtpStage.Rest, _stopping: false, _withdrawn: false,
             _too_late: false, _undecided: false, _transfer: FtpTransfer.Idle, _purpose: FtpPurpose.List, _verb: "", _path: "", _way_back: "",
@@ -270,6 +271,7 @@ pub class FtpClient:
             self._dns_handle = -1
             self._dns_port = 0
             val _cancelled = host_dns_lookup_cancel(handle)
+        self._dns_until = 0
         self._dial.close()
 
     me close():
@@ -612,16 +614,22 @@ pub class FtpClient:
                         return Err(FsError.NotFound)
                     self._dns_handle = handle
                     self._dns_port = port
+                    self._dns_until = time_now_monotonic_ms() + self.control.timeout_ms
                     return Ok(FtpTurn.Waiting)
                 val polled = host_dns_lookup_poll(self._dns_handle)
                 if val joined = polled:
                     self._dns_handle = -1
+                    self._dns_until = 0
                     self._peer_addr = _first_ipv4_peer(joined, self._dns_port)
                     self._dns_port = 0
                     if self._peer_addr == "":
                         self.control.detail = "no address for the server"
                         return Err(FsError.NotFound)
                 else:
+                    if time_now_monotonic_ms() >= self._dns_until:
+                        self._cancel_pending_dial()
+                        self.control.detail = "no address within {ftp_wait_text(self.control.timeout_ms)}"
+                        return Err(ftp_timeout_error())
                     return Ok(FtpTurn.Waiting)
             self._dial.start(self._peer_addr, self.control.timeout_ms)
         match self._dial.poll():
