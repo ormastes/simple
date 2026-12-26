@@ -1,6 +1,6 @@
 # `GLYPH_RGB_SHA256=pending` is not the first blocker for showcase cells 4/5/6
 
-Status: OPEN (P2) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
+Status: VERIFICATION_PENDING (P2) — 2026-12-26 o6-qemu-ci-fw-fpga: self-test (12063 files), contract (3/3), and hosted_wm_capture_evidence_spec (2/2) PASS on thor; live X11 glyph calibration awaits DISPLAY/Xvfb/xdotool/ImageMagick + Stage-4 builder
 Status re-verified 2026-08-17 by source inspection (triage shard 01).
 and none was invented.
 
