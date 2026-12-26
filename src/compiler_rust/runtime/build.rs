@@ -268,7 +268,10 @@ fn runtime_symbol_declaration(
 mod declaration_tests {
     // Cargo does not run build-script unit tests. Execute via:
     // sh scripts/check/check-runtime-symbol-declarations.shs
-    use super::{runtime_signature_scan, runtime_symbol_alias, runtime_symbol_declaration};
+    use super::{
+        macos_deployment_target_or_default, runtime_signature_scan, runtime_symbol_alias,
+        runtime_symbol_declaration,
+    };
 
     #[test]
     fn struct_allocator_i64_machine_signature_keeps_pointer_return() {
@@ -283,6 +286,55 @@ mod declaration_tests {
             "pub fn __simple_runtime_symbol_rt_struct_alloc(size: i64) -> *mut u8;"
         );
     }
+
+    #[test]
+    fn macos_deployment_target_defaults_to_11_0_and_validates_format() {
+        assert_eq!(macos_deployment_target_or_default(None), "11.0");
+        assert_eq!(macos_deployment_target_or_default(Some("")), "11.0");
+        assert_eq!(macos_deployment_target_or_default(Some("  \t\n ")), "11.0");
+        assert_eq!(macos_deployment_target_or_default(Some("15.0")), "15.0");
+        assert_eq!(macos_deployment_target_or_default(Some(" 15.0 ")), "15.0");
+        assert_eq!(macos_deployment_target_or_default(Some("15.4.1")), "15.4.1");
+        assert_eq!(macos_deployment_target_or_default(Some("26.5")), "26.5");
+        assert_eq!(macos_deployment_target_or_default(Some("15")), "11.0");
+        assert_eq!(macos_deployment_target_or_default(Some("15.0.1.2")), "11.0");
+        assert_eq!(macos_deployment_target_or_default(Some("9.0")), "11.0");
+        assert_eq!(macos_deployment_target_or_default(Some("15.256")), "11.0");
+        assert_eq!(macos_deployment_target_or_default(Some("-fobjc-arc")), "11.0");
+    }
+}
+
+const DEFAULT_MACOS_DEPLOYMENT_TARGET: &str = "11.0";
+
+fn macos_deployment_target_or_default(raw: Option<&str>) -> String {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return DEFAULT_MACOS_DEPLOYMENT_TARGET.to_string();
+    };
+    if is_valid_macos_deployment_target(trimmed) {
+        trimmed.to_string()
+    } else {
+        DEFAULT_MACOS_DEPLOYMENT_TARGET.to_string()
+    }
+}
+
+fn is_valid_macos_deployment_target(version: &str) -> bool {
+    let parts: Vec<&str> = version.split('.').collect();
+    if !matches!(parts.len(), 2 | 3) {
+        return false;
+    }
+    if !parts
+        .iter()
+        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    let Ok(major) = parts[0].parse::<u16>() else {
+        return false;
+    };
+    if major < 10 {
+        return false;
+    }
+    parts[1..].iter().all(|part| part.parse::<u8>().is_ok())
 }
 
 fn canonical_runtime_symbol_declaration(
@@ -614,12 +666,14 @@ fn compile_c_runtime_sources() {
     // private to this Rust crate: cocoa_dynload_owner.rs supplies the public
     // rt_cocoa_* exports from the cdylib. A native-all archive must not carry
     // a second public Cocoa provider.
+    println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
     if env::var("CARGO_CFG_TARGET_OS").unwrap_or_default() == "macos" {
         let cocoa = runtime_c_dir.join("hosted_cocoa.c");
         if cocoa.exists() {
             // LLVM 23 emits objc_msgSendClass$... references for this file;
             // those class dispatch stubs are unresolved when rustc links its
-            // macOS 11 cdylib. Xcode Clang emits the supported dispatch ABI.
+            // macOS cdylib against an older deployment target. Xcode Clang
+            // emits the supported dispatch ABI.
             let apple_clang = Command::new("xcrun")
                 .args(["--find", "clang"])
                 .output()
@@ -629,10 +683,13 @@ fn compile_c_runtime_sources() {
                 .expect("xcrun returned a non-UTF-8 compiler path");
             let apple_clang = apple_clang.trim();
             assert!(!apple_clang.is_empty(), "xcrun returned an empty compiler path");
+            let deployment_target = macos_deployment_target_or_default(
+                env::var("MACOSX_DEPLOYMENT_TARGET").ok().as_deref(),
+            );
             let mut objc = cc::Build::new();
             objc.opt_level(2).warnings(false).cargo_metadata(false);
             objc.compiler(apple_clang);
-            objc.flag("-mmacosx-version-min=11.0");
+            objc.flag(&format!("-mmacosx-version-min={deployment_target}"));
             // New upstream Clang can emit objc_msgSendClass selector stubs
             // that the installed Apple linker cannot synthesize. Use ordinary
             // libobjc calls so the bootstrap's Clang and SDK can differ.
