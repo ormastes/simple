@@ -1,0 +1,216 @@
+# @cover src/compiler/20.hir/hir_lowering/lambda_variable_signature.spl
+# @cover src/compiler/20.hir/hir_lowering/_Items/module_build.spl
+# @cover src/compiler/50.mir/_MirLowering/module_lowering.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# Module variable with lambda initializer assigned from another function
+
+Reproducer and prevention spec for:
+`module_variable_with_lambda_initializer_cannot_be_assigned_native_2026-12-24`
+
+Verifies HIR inference, HIR interpreter execution, MIR lowering, and LLVM IR
+generation for:
+1. Annotated `var G: fn(i64) -> i64 = \\k: 0` reassigned by `G = \\k: k + n`
+   in a file that defines `fn main()` (previously died with MIR error
+   `assignment target has no local binding`).
+2. Unannotated `var G = \\k: 0` reassigned by `G = \\k: k + n` in another
+   function (previously refused because the function type of `G` was not
+   settled across module functions).
+3. Non-integer types (`text`, `f64`), reassignment to a named function, and
+   reassignment inside a conditional / method.
+4. Negative / refusal cases: conflicting types, arity mismatch, and unknown
+   parameter type are still refused with `[E-HIR-LAMBDA-VARIABLE-001]`.
+"""
+
+# @tag:unit
+# @tag:compiler
+# @tag:mir
+# @tag:lambda
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+struct ModVarCompileResult:
+    parse_error: text
+    hir_errors: [text]
+    mir_errors: [text]
+    llvm_errors: [text]
+    static_names: [text]
+    has_mutable_g_static: bool
+    store_global_count: i64
+    load_global_count: i64
+    llvm_ir: text
+
+fn compile_modvar(src: text, mod_name: text) -> ModVarCompileResult:
+    val file = mod_name + ".spl"
+    val parsed = parse_full_frontend(src, file, mod_name, Logger(level: 0))
+    if parser_has_errors():
+        return ModVarCompileResult(
+            parse_error: parser_get_errors().join("; "),
+            hir_errors: [],
+            mir_errors: [],
+            llvm_errors: [],
+            static_names: [],
+            has_mutable_g_static: false,
+            store_global_count: 0,
+            load_global_count: 0,
+            llvm_ir: ""
+        )
+    var hir_lowering = HirLowering.with_filename(file)
+    val hir = hir_lowering.lower_module(parsed)
+    var hir_errs: [text] = []
+    for err in hir_lowering.errors:
+        hir_errs = hir_errs.push(err.message)
+    if hir_errs.len() > 0:
+        return ModVarCompileResult(
+            parse_error: "",
+            hir_errors: hir_errs,
+            mir_errors: [],
+            llvm_errors: [],
+            static_names: [],
+            has_mutable_g_static: false,
+            store_global_count: 0,
+            load_global_count: 0,
+            llvm_ir: ""
+        )
+    var mir_lowering = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    val mir = mir_lowering.lower_module(hir)
+    var mir_errs: [text] = []
+    for err in mir_lowering.errors:
+        mir_errs = mir_errs.push(err.message)
+    var static_names: [text] = []
+    var has_mutable_g = false
+    for st in mir.statics.values():
+        static_names = static_names.push(st.name)
+        if st.is_mutable and (st.name == "G" or st.name.ends_with("__G") or st.name.ends_with("_G")):
+            has_mutable_g = true
+    var store_count = 0
+    var load_count = 0
+    for func in mir.functions.values():
+        for block in func.blocks:
+            for inst in block.instructions:
+                match inst.kind:
+                    case MirInstKind.StoreGlobal(_, _): store_count = store_count + 1
+                    case MirInstKind.LoadGlobal(_, _): load_count = load_count + 1
+                    case _: ()
+    var llvm = MirToLlvm.create(mod_name, CodegenTarget.X86_64, None)
+    val ir = llvm.translate_module(mir)
+    ModVarCompileResult(
+        parse_error: "",
+        hir_errors: hir_errs,
+        mir_errors: mir_errs,
+        llvm_errors: llvm.codegen_errors,
+        static_names: static_names,
+        has_mutable_g_static: has_mutable_g,
+        store_global_count: store_count,
+        load_global_count: load_count,
+        llvm_ir: ir
+    )
+
+fn interp_modvar(src: text, mod_name: text) -> text:
+    val file = mod_name + ".spl"
+    val parsed = parse_full_frontend(src, file, mod_name, Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var hir_lowering = HirLowering.with_filename(file)
+    val hir = hir_lowering.lower_module(parsed)
+    for err in hir_lowering.errors:
+        return "hir: " + err.message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(BackendResult.Value(Value.Int(n))): n.to_text()
+        case Ok(_): "other"
+        case Err(e): "error: " + e.message
+
+describe "module variable initialized with a lambda and reassigned":
+    it "lowers annotated var G: fn(i64) -> i64 = \\k: 0 with main and assignment in another fn":
+        val src = "var G: fn(i64) -> i64 = \\k: 0\nfn put(n: i64):\n    G = \\k: k + n\nfn main() -> text:\n    val a = G(1)\n    put(4)\n    val b = G(1)\n    \"\{a\} \{b\}\"\n"
+        val r = compile_modvar(src, "modvar_lam_annotated_i64")
+        expect(r.parse_error).to_equal("")
+        expect(r.hir_errors.len()).to_equal(0)
+        expect(r.mir_errors.join(" | ")).to_equal("")
+        expect(r.llvm_errors.join(" | ")).to_equal("")
+        expect(r.has_mutable_g_static).to_equal(true)
+        expect(r.store_global_count).to_be_greater_than(1)
+        expect(r.load_global_count).to_be_greater_than(1)
+        expect(r.llvm_ir.contains("@g_undeclared_")).to_equal(false)
+        expect(r.llvm_ir).to_contain("@rt_closure_new")
+        expect(r.llvm_ir).to_contain("@rt_closure_func_ptr")
+        expect(interp_modvar(src, "modvar_lam_annotated_i64_int")).to_equal("0 5")
+
+    it "infers and lowers unannotated var G = \\k: 0 reassigned from another fn":
+        val src = "var G = \\k: 0\nfn put(n: i64):\n    G = \\k: k + n\nfn main() -> text:\n    val a = G(1)\n    put(4)\n    val b = G(1)\n    \"\{a\} \{b\}\"\n"
+        val r = compile_modvar(src, "modvar_lam_inferred_i64")
+        expect(r.parse_error).to_equal("")
+        expect(r.hir_errors.len()).to_equal(0)
+        expect(r.mir_errors.join(" | ")).to_equal("")
+        expect(r.llvm_errors.join(" | ")).to_equal("")
+        expect(r.has_mutable_g_static).to_equal(true)
+        expect(r.store_global_count).to_be_greater_than(1)
+        expect(r.load_global_count).to_be_greater_than(1)
+        expect(r.llvm_ir.contains("@g_undeclared_")).to_equal(false)
+        expect(r.llvm_ir).to_contain("@rt_closure_new")
+        expect(r.llvm_ir).to_contain("@rt_closure_func_ptr")
+        expect(interp_modvar(src, "modvar_lam_inferred_i64_int")).to_equal("0 5")
+
+    it "infers and lowers unannotated text and annotated f64 module lambda variables":
+        val src_txt = "var G = \\s: s + \"a\"\nfn put(p: text):\n    G = \\s: p + s\nfn main() -> text:\n    val a = G(\"x\")\n    put(\"y\")\n    val b = G(\"x\")\n    \"\{a\} \{b\}\"\n"
+        val rt = compile_modvar(src_txt, "modvar_lam_inferred_text")
+        expect(rt.parse_error).to_equal("")
+        expect(rt.hir_errors.len()).to_equal(0)
+        expect(rt.mir_errors.join(" | ")).to_equal("")
+        expect(rt.llvm_errors.join(" | ")).to_equal("")
+        expect(rt.has_mutable_g_static).to_equal(true)
+        expect(rt.llvm_ir.contains("@g_undeclared_")).to_equal(false)
+        expect(interp_modvar(src_txt, "modvar_lam_inferred_text_int")).to_equal("xa yx")
+
+        val src_f64 = "var G: fn(f64) -> f64 = \\x: x * 2.0\nfn put():\n    G = \\x: x + 0.5\nfn main() -> text:\n    val a = G(1.5)\n    put()\n    val b = G(1.5)\n    \"\{a\} \{b\}\"\n"
+        val rf = compile_modvar(src_f64, "modvar_lam_annotated_f64")
+        expect(rf.parse_error).to_equal("")
+        expect(rf.hir_errors.len()).to_equal(0)
+        expect(rf.mir_errors.join(" | ")).to_equal("")
+        expect(rf.llvm_errors.join(" | ")).to_equal("")
+        expect(rf.has_mutable_g_static).to_equal(true)
+        expect(rf.llvm_ir.contains("@g_undeclared_")).to_equal(false)
+        expect(interp_modvar(src_f64, "modvar_lam_annotated_f64_int")).to_equal("3.0 2.0")
+
+    it "infers module lambda variable type from assignment of a named function":
+        val src = "var G = \\k: k\nfn dbl(x: i64) -> i64:\n    x * 2\nfn put():\n    G = dbl\nfn main() -> text:\n    val a = G(3)\n    put()\n    val b = G(3)\n    \"\{a\} \{b\}\"\n"
+        val r = compile_modvar(src, "modvar_lam_named_assign")
+        expect(r.parse_error).to_equal("")
+        expect(r.hir_errors.len()).to_equal(0)
+        expect(r.mir_errors.join(" | ")).to_equal("")
+        expect(r.llvm_errors.join(" | ")).to_equal("")
+        expect(r.has_mutable_g_static).to_equal(true)
+        expect(interp_modvar(src, "modvar_lam_named_assign_int")).to_equal("3 6")
+
+    it "refuses conflicting types, arity mismatches, and unknown signatures with E-HIR-LAMBDA-VARIABLE-001":
+        val bad_ret = compile_modvar("var G = \\k: 0\nfn put():\n    G = \\k: \"bad\"\nfn main():\n    val x = G(1)\n", "modvar_lam_bad_ret")
+        expect(bad_ret.hir_errors.len()).to_be_greater_than(0)
+        expect(bad_ret.hir_errors[0]).to_contain("[E-HIR-LAMBDA-VARIABLE-001]")
+
+        val bad_annot = compile_modvar("var G: fn(i64) -> i64 = \\k: 0\nfn put():\n    G = \\k: \"bad\"\nfn main():\n    val x = G(1)\n", "modvar_lam_bad_annot")
+        expect(bad_annot.hir_errors.len()).to_be_greater_than(0)
+        expect(bad_annot.hir_errors[0]).to_contain("[E-HIR-LAMBDA-VARIABLE-001]")
+
+        val unknown_sig = compile_modvar("var G = \\k: 0\nfn put():\n    G = \\k: 1\nfn main():\n    put()\n", "modvar_lam_unknown")
+        expect(unknown_sig.hir_errors.len()).to_be_greater_than(0)
+        expect(unknown_sig.hir_errors[0]).to_contain("[E-HIR-LAMBDA-VARIABLE-001]")
+
+        val bad_arity = compile_modvar("var G = \\k: 0\nfn put():\n    G = \\a, b: a + b\nfn main():\n    val x = G(1)\n", "modvar_lam_bad_arity")
+        expect(bad_arity.hir_errors.len()).to_be_greater_than(0)
+        expect(bad_arity.hir_errors[0]).to_contain("[E-HIR-LAMBDA-VARIABLE-001]")

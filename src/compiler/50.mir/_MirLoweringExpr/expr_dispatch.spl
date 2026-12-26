@@ -5734,6 +5734,7 @@ impl MirLowering:
         var nominal_label = ""
         var enum_owner = -1
         var enum_instance: HirType? = None
+        var compound_inner: HirType? = None
         var option_type = HirType(kind: HirTypeKind.Error, span: Span.empty())
         match self.find_local_hir_type(local.id):
             case Some(found):
@@ -5758,12 +5759,36 @@ impl MirLowering:
                                 case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _): inner_kind = 6
                                 case HirTypeKind.Any: inner_kind = 7
                                 case HirTypeKind.Char: inner_kind = 8
+                                case HirTypeKind.Result(_, _):
+                                    inner_kind = 9
+                                    compound_inner = Some(inner)
+                                case HirTypeKind.Tuple(_):
+                                    inner_kind = 10
+                                    compound_inner = Some(inner)
+                                case HirTypeKind.Optional(_):
+                                    inner_kind = 11
+                                    compound_inner = Some(inner)
+                                case HirTypeKind.Unit:
+                                    inner_kind = 5
+                                    nominal_label = "()"
                                 case _: ()
                         case _: ()
             case None: ()
         if inner_kind == 0:
             return None
         val bare = not debug
+        if inner_kind == 9 or inner_kind == 10 or inner_kind == 11:
+            # Optional Result<T, E>, optional tuple (T1, T2, ...), or nested
+            # optional T??: branch on rt_is_none first so None renders cleanly
+            # without dereferencing the payload, and unwrap + render inside the
+            # Some arm matching standalone Result / tuple / Optional rendering.
+            # Bug: native_optional_tuple_or_result_list_prints_placeholder_2026-12-26
+            val compound_absent = self.scalar_optional_is_none_v1(local)
+            var b_compound = self.builder
+            val compound_present = b_compound.emit_unary(MirUnaryOp.Not, mir_operand_copy(compound_absent), MirType.bool())
+            self.builder = b_compound
+            val compound_payload_kind = if inner_kind == 9: 8 elif inner_kind == 10: 9 else: 10
+            return Some(mir_operand_copy(self.render_option_by_presence(compound_present, local, compound_payload_kind, bare, "", -1, compound_inner)))
         if inner_kind == 8:
             # A `char?` Option handle holds RT_CHAR, a raw code point, or (with
             # the lexer gate OFF) a 1-char text handle. Unwrap and decode inside
@@ -6297,14 +6322,32 @@ impl MirLowering:
             # What slot_text knows no text for, but the option form did, prints
             # through the runtime. rt_to_string of a text is that same text, so
             # an `Any` is copied: the loop frees what it appended.
+            # Because `item != 3` and `rt_enum_id(item) != 1`, `item` is a bare
+            # non-Option value even when the declared element is nested `T??`,
+            # so peel all Optional layers down to the innermost bare type.
+            var peel_done = false
+            while not peel_done:
+                match bare_type.kind:
+                    case HirTypeKind.Optional(peeled_inner): bare_type = peeled_inner
+                    case _: peel_done = true
             var by_runtime = false
             var is_any = false
-            var is_option_again = false
+            var bare_tuple_elems: [HirType] = []
+            var is_bare_tuple = false
+            var bare_result_ok = HirType(kind: HirTypeKind.Error, span: Span.empty())
+            var bare_result_err = HirType(kind: HirTypeKind.Error, span: Span.empty())
+            var is_bare_result = false
             match bare_type.kind:
                 case HirTypeKind.Any: is_any = true
                 case HirTypeKind.Dict(_, _): by_runtime = true
                 case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_): by_runtime = not self.enum_payload_element_renderable_v1(bare_type)
-                case HirTypeKind.Optional(_): is_option_again = true
+                case HirTypeKind.Tuple(elems):
+                    is_bare_tuple = true
+                    bare_tuple_elems = elems
+                case HirTypeKind.Result(ok_t, err_t):
+                    is_bare_result = true
+                    bare_result_ok = ok_t
+                    bare_result_err = err_t
                 case _: ()
             var bare_text = LocalId(id: -1)
             if by_runtime or is_any:
@@ -6314,8 +6357,13 @@ impl MirLowering:
                     val empty = self.emit_interpolation_segment("")
                     bare_text = self.emit_interpolation_concat(empty, mir_operand_copy(bare_text))
                     self.emit_text_temp_free(empty.id)
-            elif is_option_again:
-                bare_text = self.emit_interpolation_segment("<?>")
+            elif is_bare_tuple:
+                bare_text = self.render_tuple_from_word_v1(item, bare_tuple_elems, true)
+            elif is_bare_result:
+                if self.hir_type_mentions_type_param(bare_type, self.symbols):
+                    bare_text = self.emit_interpolation_segment("<result>")
+                else:
+                    bare_text = self.render_result_interp_text_v1(item, bare_result_ok, bare_result_err)
             else:
                 bare_text = self.render_enum_payload_slot_text(item, bare_type, true)
             self.fresh_text_temps[bare_text.id] = false
@@ -6854,6 +6902,146 @@ impl MirLowering:
         val payload = payload_res ?? local
         self.render_option_by_presence(present, payload, 0, bare, "")
 
+    me render_tuple_from_word_v1(tuple_word: LocalId, elem_hir_types: [HirType], debug: bool) -> LocalId:
+        """Fresh tagged `(e0, e1, ...)` of a native heap tuple word
+        (rt_alloc(N*8) of verbatim 64-bit slots) using its declared HIR element
+        types. Never dereferences an empty `()` tuple word. Used by optional
+        tuple rendering and `[Tuple?]` list rendering so present tuples match
+        standalone tuple rendering rather than printing `<tuple>` or `<?>`.
+        Bug: native_optional_tuple_or_result_list_prints_placeholder_2026-12-26"""
+        if elem_hir_types.len() == 0:
+            return self.emit_interpolation_segment("()")
+        var acc = self.emit_interpolation_segment("(")
+        var i = 0
+        while i < elem_hir_types.len():
+            if i > 0:
+                val sep = self.emit_interpolation_segment(", ")
+                val with_sep = self.emit_interpolation_concat(acc, mir_operand_copy(sep))
+                self.emit_text_temp_free(acc.id)
+                self.emit_text_temp_free(sep.id)
+                acc = with_sep
+            val elem_hir: HirType = elem_hir_types[i]
+            var elem_text = LocalId(id: -1)
+            match elem_hir.kind:
+                case HirTypeKind.Unit:
+                    elem_text = self.emit_interpolation_segment("()")
+                case HirTypeKind.Int(bits, signed):
+                    val int_mir = self.lower_type(elem_hir)
+                    var b_int = self.builder
+                    val raw_int = b_int.emit_get_field(mir_operand_copy(tuple_word), i, int_mir)
+                    if signed:
+                        val wide = if bits == 64: raw_int else: b_int.emit_cast(mir_operand_copy(raw_int), MirType.i64())
+                        self.builder = b_int
+                        elem_text = self.emit_interp_raw_render(wide, "rt_raw_i64_to_string", MirType.i64()) ?? self.emit_interpolation_segment("<?>")
+                    else:
+                        val uwide = if bits == 64: raw_int else: b_int.emit_cast(mir_operand_copy(raw_int), MirType(kind: MirTypeKind.U64))
+                        self.builder = b_int
+                        elem_text = self.emit_interp_raw_render(uwide, "rt_raw_u64_to_string", MirType.i64()) ?? self.emit_interpolation_segment("<?>")
+                case HirTypeKind.Float(bits):
+                    val flt_mir = if bits == 32: MirType.f32() else: MirType.f64()
+                    var b_flt = self.builder
+                    val raw_flt = b_flt.emit_get_field(mir_operand_copy(tuple_word), i, flt_mir)
+                    val as_f64 = if bits == 32: b_flt.emit_cast(mir_operand_copy(raw_flt), MirType.f64()) else: raw_flt
+                    self.builder = b_flt
+                    elem_text = self.emit_interp_raw_render(as_f64, if bits == 32: "rt_raw_f32_to_string" else: "rt_raw_f64_to_string", MirType.f64()) ?? self.emit_interpolation_segment("<?>")
+                case HirTypeKind.Bool:
+                    var b_bool = self.builder
+                    val raw_bool = b_bool.emit_get_field(mir_operand_copy(tuple_word), i, MirType.bool())
+                    self.builder = b_bool
+                    elem_text = self.emit_interp_raw_render(raw_bool, "rt_raw_bool_to_string", MirType.i64()) ?? self.emit_interpolation_segment("<?>")
+                case HirTypeKind.Char:
+                    var b_ch = self.builder
+                    val raw_ch = b_ch.emit_get_field(mir_operand_copy(tuple_word), i, MirType(kind: MirTypeKind.Char))
+                    val wide_ch = b_ch.emit_cast(mir_operand_copy(raw_ch), MirType.i64())
+                    self.builder = b_ch
+                    elem_text = self.emit_interp_raw_render(wide_ch, "rt_char_from_code", MirType.i64()) ?? self.emit_interpolation_segment("<?>")
+                case HirTypeKind.Str:
+                    var b_str = self.builder
+                    val raw_str = b_str.emit_get_field(mir_operand_copy(tuple_word), i, MirType(kind: MirTypeKind.Opaque("str")))
+                    self.builder = b_str
+                    val empty = self.emit_interpolation_segment("")
+                    elem_text = self.emit_interpolation_concat(empty, mir_operand_copy(raw_str))
+                    self.emit_text_temp_free(empty.id)
+                case HirTypeKind.Tuple(nested_elems):
+                    var b_tup = self.builder
+                    val nested_word = b_tup.emit_get_field(mir_operand_copy(tuple_word), i, MirType.i64())
+                    self.builder = b_tup
+                    elem_text = self.render_tuple_from_word_v1(nested_word, nested_elems, debug)
+                case HirTypeKind.Result(ok_t, err_t):
+                    if self.hir_type_mentions_type_param(elem_hir, self.symbols):
+                        elem_text = self.emit_interpolation_segment("<result>")
+                    else:
+                        var b_res = self.builder
+                        val res_word = b_res.emit_get_field(mir_operand_copy(tuple_word), i, MirType.i64())
+                        self.builder = b_res
+                        elem_text = self.render_result_interp_text_v1(res_word, ok_t, err_t)
+                case HirTypeKind.Optional(_):
+                    var b_opt = self.builder
+                    val opt_word = b_opt.emit_get_field(mir_operand_copy(tuple_word), i, MirType.i64())
+                    self.builder = b_opt
+                    self.option_value_locals[opt_word.id] = true
+                    self.remember_local_hir_type(opt_word.id, elem_hir, 2, 0)
+                    if val opt_op = self.render_optional_interp_operand(opt_word, debug):
+                        match opt_op.kind:
+                            case MirOperandKind.Copy(l):
+                                elem_text = l
+                            case MirOperandKind.Move(l):
+                                elem_text = l
+                            case _: ()
+                case HirTypeKind.Named(_, _):
+                    val enum_owner = self.interp_enum_owner_id(elem_hir)
+                    if enum_owner >= 0:
+                        var b_en = self.builder
+                        val en_word = b_en.emit_get_field(mir_operand_copy(tuple_word), i, MirType.i64())
+                        self.builder = b_en
+                        elem_text = self.render_enum_interp_text(en_word, enum_owner, Some(elem_hir))
+                    else:
+                        val lbl = self.nominal_interp_label(elem_hir)
+                        elem_text = self.emit_interpolation_segment(if lbl != "": lbl else: "<?>")
+                case HirTypeKind.Array(arr_elem, _) | HirTypeKind.Slice(arr_elem):
+                    var b_arr = self.builder
+                    val arr_word = b_arr.emit_get_field(mir_operand_copy(tuple_word), i, MirType.i64())
+                    self.builder = b_arr
+                    var arr_is_opt = false
+                    match arr_elem.kind:
+                        case HirTypeKind.Optional(_): arr_is_opt = true
+                        case _: ()
+                    if arr_is_opt and self.enum_payload_element_renderable_v1(arr_elem):
+                        elem_text = self.render_enum_payload_array_elements_v1(arr_word, arr_elem)
+                    else:
+                        var arr_done: Dict<i64, bool> = {}
+                        self.emit_enum_name_registrations_of_type_v1(elem_hir, arr_done)
+                        elem_text = self.emit_interp_raw_render(arr_word, "rt_to_string", MirType.i64()) ?? self.emit_interpolation_segment("<?>")
+                case HirTypeKind.Dict(_, _):
+                    var b_dict = self.builder
+                    val dict_word = b_dict.emit_get_field(mir_operand_copy(tuple_word), i, MirType.i64())
+                    self.builder = b_dict
+                    var dict_done: Dict<i64, bool> = {}
+                    self.emit_enum_name_registrations_of_type_v1(elem_hir, dict_done)
+                    elem_text = self.emit_interp_raw_render(dict_word, "rt_to_string", MirType.i64()) ?? self.emit_interpolation_segment("<?>")
+                case HirTypeKind.Any:
+                    var b_any = self.builder
+                    val any_word = b_any.emit_get_field(mir_operand_copy(tuple_word), i, MirType.i64())
+                    self.builder = b_any
+                    val any_raw = self.emit_interp_raw_render(any_word, "rt_value_to_string", MirType.i64()) ?? self.emit_interpolation_segment("<?>")
+                    self.fresh_text_temps[any_raw.id] = false
+                    val any_empty = self.emit_interpolation_segment("")
+                    elem_text = self.emit_interpolation_concat(any_empty, mir_operand_copy(any_raw))
+                    self.emit_text_temp_free(any_empty.id)
+                case _: ()
+            if elem_text.id < 0:
+                elem_text = self.emit_interpolation_segment("<?>")
+            val with_elem = self.emit_interpolation_concat(acc, mir_operand_copy(elem_text))
+            self.emit_text_temp_free(acc.id)
+            self.emit_text_temp_free(elem_text.id)
+            acc = with_elem
+            i = i + 1
+        val close = self.emit_interpolation_segment(")")
+        val closed = self.emit_interpolation_concat(acc, mir_operand_copy(close))
+        self.emit_text_temp_free(acc.id)
+        self.emit_text_temp_free(close.id)
+        closed
+
     me render_option_by_presence(present: LocalId, payload: LocalId, payload_kind: i64, bare: bool, label: text, enum_owner: i64 = -1, enum_instance: HirType? = None) -> LocalId:
         """Fresh tagged `Option::Some(<payload>)` when `present`, else
         `Option::None`. payload_kind: 0 = the payload word is text, 1 = a
@@ -6864,8 +7052,11 @@ impl MirLowering:
         rt_raw_f32_to_string (TODO 889), 6 = a user-enum Optional (symbol
         `enum_owner`): the rt_unwrap_or_self payload rendered as its variant
         (render_enum_interp_text), 7 = a `char?` Optional: rt_unwrap_or_self
-        decoded as MirTypeKind.Char and rendered via rt_char_from_code. All are
-        rendered in the Some arm.
+        decoded as MirTypeKind.Char and rendered via rt_char_from_code,
+        8 = a `Result<T, E>?` Optional (`enum_instance` carries Result),
+        9 = a `(T1, T2, ...)?` Optional (`enum_instance` carries Tuple),
+        10 = a nested `T??` Optional (`enum_instance` carries inner Optional).
+        All are rendered in the Some arm.
         `bare` (plain `{x}`, owner decision 2026-12-05): the payload alone
         when present, `nil` when absent; `{x:?}` passes bare=false. The payload is still copied
         into a fresh string, so freeing the result never frees the stored
@@ -6884,6 +7075,50 @@ impl MirLowering:
             val label_text = self.emit_interpolation_segment(label)
             payload_text = mir_operand_copy(label_text)
             payload_text_id = label_text.id
+        elif payload_kind == 8:
+            val res_word = self.option_payload_or_self(payload)
+            var res_rendered = LocalId(id: -1)
+            if val res_hir = enum_instance:
+                match res_hir.kind:
+                    case HirTypeKind.Result(ok_t, err_t):
+                        if self.hir_type_mentions_type_param(res_hir, self.symbols):
+                            res_rendered = self.emit_interpolation_segment("<result>")
+                        else:
+                            res_rendered = self.render_result_interp_text_v1(res_word, ok_t, err_t)
+                    case _: ()
+            if res_rendered.id < 0:
+                res_rendered = self.emit_interpolation_segment("<result>")
+            payload_text = mir_operand_copy(res_rendered)
+            payload_text_id = res_rendered.id
+        elif payload_kind == 9:
+            val tup_word = self.option_payload_or_self(payload)
+            var tup_rendered = LocalId(id: -1)
+            if val tup_hir = enum_instance:
+                match tup_hir.kind:
+                    case HirTypeKind.Tuple(elems):
+                        tup_rendered = self.render_tuple_from_word_v1(tup_word, elems, not bare)
+                    case _: ()
+            if tup_rendered.id < 0:
+                tup_rendered = self.emit_interpolation_segment("<tuple>")
+            payload_text = mir_operand_copy(tup_rendered)
+            payload_text_id = tup_rendered.id
+        elif payload_kind == 10:
+            val inner_word = self.option_payload_or_self(payload)
+            var inner_rendered = LocalId(id: -1)
+            if val inner_opt_hir = enum_instance:
+                self.option_value_locals[inner_word.id] = true
+                self.remember_local_hir_type(inner_word.id, inner_opt_hir, 2, 0)
+                if val inner_op = self.render_optional_interp_operand(inner_word, not bare):
+                    match inner_op.kind:
+                        case MirOperandKind.Copy(l):
+                            inner_rendered = l
+                        case MirOperandKind.Move(l):
+                            inner_rendered = l
+                        case _: ()
+            if inner_rendered.id < 0:
+                inner_rendered = self.emit_interpolation_segment("<?>")
+            payload_text = mir_operand_copy(inner_rendered)
+            payload_text_id = inner_rendered.id
         elif payload_kind == 6:
             val enum_unwrap_fn = MirOperand(kind: MirOperandKind.Const(
                 MirConstValue.Str("rt_unwrap_or_self"),

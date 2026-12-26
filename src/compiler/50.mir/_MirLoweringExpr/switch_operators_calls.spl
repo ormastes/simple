@@ -4228,17 +4228,34 @@ impl MirLowering:
                 self.fresh_text_temps[any_local.id] = true
                 print_opt_text = any_local
         elif arg_is_aggregate:
-            self.emit_enum_name_registrations_v1(arg_local)
-            val to_string_op = MirOperand(kind: MirOperandKind.Const(
-                MirConstValue.Str("rt_to_string"),
-                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)))
-            ), call_origin: MirCallOrigin.Runtime)
-            var b_agg = self.builder
-            val agg_res = b_agg.emit_call(to_string_op, [mir_operand_copy(arg_local)], MirType.i64())
-            self.builder = b_agg
-            if val agg_local = agg_res:
-                print_arg = mir_operand_copy(agg_local)
-                self.mark_runtime_value_local(agg_local.id)
+            var opt_arr_handled = false
+            if val arr_hir = self.find_local_hir_type(arg_local.id):
+                match arr_hir.kind:
+                    case HirTypeKind.Array(elem, _) | HirTypeKind.Slice(elem):
+                        var is_opt_elem = false
+                        match elem.kind:
+                            case HirTypeKind.Optional(_): is_opt_elem = true
+                            case _: ()
+                        if is_opt_elem and self.enum_payload_element_renderable_v1(elem):
+                            val opt_arr_str = self.render_enum_payload_array_elements_v1(arg_local, elem)
+                            print_arg = mir_operand_copy(opt_arr_str)
+                            self.mark_tagged_text_local(opt_arr_str.id)
+                            self.fresh_text_temps[opt_arr_str.id] = true
+                            print_opt_text = opt_arr_str
+                            opt_arr_handled = true
+                    case _: ()
+            if not opt_arr_handled:
+                self.emit_enum_name_registrations_v1(arg_local)
+                val to_string_op = MirOperand(kind: MirOperandKind.Const(
+                    MirConstValue.Str("rt_to_string"),
+                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)))
+                ), call_origin: MirCallOrigin.Runtime)
+                var b_agg = self.builder
+                val agg_res = b_agg.emit_call(to_string_op, [mir_operand_copy(arg_local)], MirType.i64())
+                self.builder = b_agg
+                if val agg_local = agg_res:
+                    print_arg = mir_operand_copy(agg_local)
+                    self.mark_runtime_value_local(agg_local.id)
         elif arg_is_numeric or arg_is_bool or arg_is_float:
             val raw_render_fn = if arg_is_bool: "rt_raw_bool_to_string" elif arg_is_f32: "rt_raw_f32_to_string" elif arg_is_float: "rt_raw_f64_to_string" else: "rt_raw_i64_to_string"
             val num_op = MirOperand(kind: MirOperandKind.Const(
