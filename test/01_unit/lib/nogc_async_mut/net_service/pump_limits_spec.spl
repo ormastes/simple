@@ -211,6 +211,7 @@ fn count_ops(ops: [PumpOp], name: text) -> i64:
             case PumpOp.Dial(_, _, _, _): "dial"
             case PumpOp.Audit(_): "audit"
             case PumpOp.AuditLogin(_, _): "audit"
+            case PumpOp.AuditWaiting(_): "audit"
         if found == name:
             n = n + 1
     n
@@ -221,6 +222,7 @@ fn audit_reasons(ops: [PumpOp]) -> [text]:
         match op:
             case PumpOp.Audit(event): out.push("{event.action}/{event.outcome}/{event.reason}")
             case PumpOp.AuditLogin(_, event): out.push("{event.action}/{event.outcome}/{event.reason}")
+            case PumpOp.AuditWaiting(event): out.push("{event.action}/{event.outcome}/{event.reason}")
             case _: pass_do_nothing
     out
 
@@ -239,7 +241,8 @@ describe "PumpCore connection limits":
         var core = new_core()
         var i = 1
         while i <= 4:
-            core.accepted(1, 0, 0, "10.0.0.{i}:1", "10.0.0.9:22", 0)
+            val conn = core.accepted(1, 0, 0, "10.0.0.{i}:1", "10.0.0.9:22", 0)
+            core.received(conn, [65u8], 0)
             i = i + 1
         core.take_ops()
         expect(core.accepted(1, 0, 0, "10.0.0.7:1", "10.0.0.9:22", 0)).to_equal(0)
@@ -249,13 +252,17 @@ describe "PumpCore connection limits":
 
     it "makes no new place when the memory budget is used up, but gives a free one again":
         var core = new_core()
-        expect(core.accepted(1, 0, 0, "10.0.0.1:1", "l", 0)).to_equal(id(1))
+        val first = core.accepted(1, 0, 0, "10.0.0.1:1", "l", 0)
+        expect(first).to_equal(id(1))
+        core.received(first, [65u8], 0)
         core.memory_full = true
         core.take_ops()
         expect(core.accepted(1, 0, 0, "10.0.0.2:1", "l", 0)).to_equal(0)
         expect(audit_reasons(core.take_ops())).to_equal(["open/denied/memory_budget"])
         core.finish(id(1), "test", 0)
-        expect(core.accepted(1, 0, 0, "10.0.0.2:1", "l", 0) > 0).to_equal(true)
+        val second = core.accepted(1, 0, 0, "10.0.0.2:1", "l", 0)
+        expect(second > 0).to_equal(true)
+        core.received(second, [65u8], 0)
         # Below the budget again: new places are made as before.
         expect(core.accepted(1, 0, 0, "10.0.0.3:1", "l", 0)).to_equal(0)
         core.memory_full = false

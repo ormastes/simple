@@ -29,8 +29,9 @@ use std.common.contracts.execution.simpleos_server_v1.{
 use std.common.text_ascii.{text_from_bytes_pure}
 use std.nogc_async_mut.io.driver.{IoDriver, IO_REFUSED, IO_LISTENER_OVER}
 use std.nogc_async_mut.io.tcp_backend.{
-    tcp_backend_accept, tcp_backend_bind, tcp_backend_close, tcp_backend_local_addr,
-    tcp_backend_set_nodelay, tcp_backend_set_nonblocking
+    tcp_backend_accept, tcp_backend_bind_fd, tcp_backend_close, tcp_backend_listen,
+    tcp_backend_local_addr, tcp_backend_set_nodelay, tcp_backend_set_nonblocking,
+    tcp_backend_set_reuseaddr, tcp_backend_socket_create
 }
 use std.nogc_async_mut.io.time_ops.{current_time_ms, time_now_nanos, sleep_ms}
 use std.nogc_async_mut.net_service.audit.{svc_audit, svc_audit_is_open, svc_audit_waiting, svc_audit_sync, svc_audit_lost, svc_audit_tell_lost}
@@ -247,7 +248,11 @@ pub class ServicePump:
         if state != ServerLifecycleState.Ready and state != ServerLifecycleState.Draining:
             return Err("service is not running")
         self._wait(timeout_ms)
+        val budget = self.reclaim.budget_bytes
+        val retained = self.reclaim.retained_bytes()
         self.core.memory_full = self.reclaim.functional and self.reclaim.over_budget()
+        if self.budget_reported and budget > 0 and retained * 4 < budget * 3:
+            self.budget_reported = false
         self.batch_began = event_begin(self.reclaim)
         val count = self._run_scoped(max_events)
         self.core.worked(self.round_ms, self.now_ms(), self.renewed)
@@ -256,6 +261,11 @@ pub class ServicePump:
             val message = text_from_bytes_pure(self.error_note)
             self.error_note.clear()
             return Err(message)
+        val post_retained = self.reclaim.retained_bytes()
+        if self.budget_reported and budget > 0 and post_retained * 4 < budget * 3:
+            self.budget_reported = false
+        if self.reclaim.functional and budget > 0 and post_retained > 2 * budget:
+            return Err("retained memory exceeded hard ceiling ({post_retained / 1048576} > {2 * budget / 1048576} MB)")
         if self.reclaim.functional and not self.health_reported and not self.reclaim.reclaims():
             self.health_reported = true
             return Err("memory is no longer reclaimed: restart the service")
@@ -457,7 +467,9 @@ pub class ServicePump:
         while i < count:
             if self._receives(i):
                 val slot = self._slot_of_fd(self.driver.poll_fd(i))
-                self.core.stash(self.core.conns[slot].sock_conn, self.driver.poll_recv_bytes(i))
+                val conn_id = self.core.conns[slot].sock_conn
+                if not self.core.stash(conn_id, self.driver.poll_recv_bytes(i)):
+                    self.core.finish(conn_id, "receive_overflow", self.now_ms())
             i = i + 1
         self.driver.drop_recv_bytes()
         true
@@ -576,6 +588,11 @@ pub class ServicePump:
                             case Err(message):
                                 self.unwritten = true
                                 self._entry_lost(message)
+                    case PumpOp.AuditWaiting(event):
+                        match svc_audit_waiting(event, current_time_ms()):
+                            # Slot 0 triggers end-of-round sync without closing a connection on failure.
+                            case Ok(_): self.unsynced.push(0)
+                            case Err(message): self._entry_lost(message)
             ops = self.core.take_ops()
 
     # Told once until an entry is stored again.
@@ -632,8 +649,14 @@ pub class ServicePump:
 
     # Returns the row of the new listener, or -1.
     me _open_listener(parent_id: i64, addr: text, kind: i64) -> i64:
-        val fd = tcp_backend_bind(addr)
+        val family = if addr.contains("["): 1 else: 0
+        val fd = tcp_backend_socket_create(family)
         if fd < 0:
+            return -1
+        tcp_backend_set_reuseaddr(fd, true)
+        val backlog = if self.core.limits.max_connections > 128: self.core.limits.max_connections else: 128
+        if not tcp_backend_bind_fd(fd, addr) or not tcp_backend_listen(fd, backlog):
+            tcp_backend_close(fd)
             return -1
         var index = 0
         while index < self.listeners.len() and (self.listeners[index].active or self.listeners[index].accept_op != 0):
@@ -819,6 +842,9 @@ pub class ServicePump:
             tcp_backend_close(fd)
             return false
         val slot = conn_id % PUMP_SLOT_SPAN
+        if self.core.conns[slot].sock_conn != 0:
+            # The slot held an evicted connection whose Drop op has not run yet.
+            self._drop_socket(self.core.conns[slot].sock_conn)
         self.core.conns[slot].sock_conn = conn_id
         self.core.conns[slot].sock_fd = fd
         self._set_slot_of_fd(fd, slot)
