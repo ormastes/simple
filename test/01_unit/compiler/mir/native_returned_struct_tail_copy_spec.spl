@@ -1,0 +1,224 @@
+# @cover src/compiler/50.mir/_MirLowering/function_lowering.spl
+# Partial reproducer for native_returned_struct_is_not_copied_2026-12-26:
+# implicit tail returns of value structs from alias-yielding expressions
+# (module var, field, match arm, unwrap) must allocate a fresh struct copy
+# instead of handing back the holder's pointer directly. Fresh struct literals
+# must NOT emit a redundant copy.
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.mir.mir.*
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.borrow.borrow_check.mod.{check_mir_module}
+use compiler.common.config.{Logger}
+
+fn count_struct_aggregates(fn_val: MirFunction) -> i64:
+    var count = 0
+    for blk in fn_val.blocks:
+        for inst in blk.instructions:
+            match inst.kind:
+                case MirInstKind.Aggregate(_, kind, _):
+                    match kind:
+                        case AggregateKind.Struct(_):
+                            count = count + 1
+                        case _: ()
+                case _: ()
+    count
+
+fn find_mir_fn(src: text, fn_name: text) -> MirFunction?:
+    val mod_ast = parse_full_frontend(src, "ret_struct_copy.spl", "ret_struct_copy", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("ret_struct_copy.spl")
+    val hir = hir_lowering.lower_module(mod_ast)
+    val context = driver_mir_target_context(driver_core_compile_options_default())
+    var mir_lowering = MirLowering.new_for_target(hir.symbols, context)
+    val mir = mir_lowering.lower_module(hir)
+    for err in mir_lowering.errors:
+        if err.fatal:
+            print "FATAL: {err.message}"
+            return None
+    for fn_val in mir.functions.values():
+        if fn_val.name == fn_name or fn_val.name.ends_with("::" + fn_name) or fn_val.name.ends_with("." + fn_name):
+            return Some(fn_val)
+    print "FN_NOT_FOUND: {fn_name}"
+    None
+
+fn lower_fn_ret_copies_struct(src: text, fn_name: text) -> bool:
+    if val fn_val = find_mir_fn(src, fn_name):
+        var ret_id: i64 = -1
+        for blk in fn_val.blocks:
+            match blk.terminator:
+                case MirTerminator.Ret(Some(op)):
+                    match op.kind:
+                        case MirOperandKind.Copy(id) | MirOperandKind.Move(id):
+                            ret_id = id.id
+                        case _: ()
+                case _: ()
+        if ret_id >= 0:
+            # Follow Load(ret, slot) <- Store(slot, agg) emitted by copy_struct_value_recursive.
+            var tracked_ids: [i64] = [ret_id]
+            var step = 0
+            while step < 3:
+                var added: [i64] = []
+                for b2 in fn_val.blocks:
+                    for inst in b2.instructions:
+                        match inst.kind:
+                            case MirInstKind.Aggregate(dest, kind, _):
+                                match kind:
+                                    case AggregateKind.Struct(_):
+                                        if tracked_ids.contains(dest.id):
+                                            return true
+                                    case _: ()
+                            case MirInstKind.Load(dest, src_op):
+                                if tracked_ids.contains(dest.id):
+                                    match src_op.kind:
+                                        case MirOperandKind.Copy(slot) | MirOperandKind.Move(slot):
+                                            if not tracked_ids.contains(slot.id):
+                                                added.push(slot.id)
+                                        case _: ()
+                            case MirInstKind.Store(dst_op, val_op):
+                                match dst_op.kind:
+                                    case MirOperandKind.Copy(slot) | MirOperandKind.Move(slot):
+                                        if tracked_ids.contains(slot.id):
+                                            match val_op.kind:
+                                                case MirOperandKind.Copy(val_id) | MirOperandKind.Move(val_id):
+                                                    if not tracked_ids.contains(val_id.id):
+                                                        added.push(val_id.id)
+                                                case _: ()
+                                    case _: ()
+                            case _: ()
+                for id in added:
+                    tracked_ids.push(id)
+                step = step + 1
+        print "NO_COPY for {fn_val.name} (struct_aggs={count_struct_aggregates(fn_val)})"
+    false
+
+val FIXTURE = """
+struct Box:
+    xs: [i64]
+    n: i64
+
+fn fresh() -> Box:
+    Box(xs: [], n: 0)
+
+var plain: Box = fresh()
+var held: Box? = Some(fresh())
+
+fn from_plain() -> Box:
+    plain
+
+fn from_match() -> Box:
+    match held:
+        case Some(b): b
+        case None: fresh()
+
+fn from_unwrap() -> Box:
+    held.unwrap()
+
+class Keep:
+    b: Box
+    o: Box?
+    fn field() -> Box:
+        self.b
+    fn opt() -> Box:
+        match self.o:
+            case Some(b): b
+            case None: fresh()
+
+fn make_and_tweak() -> Box:
+    var b = Box(xs: [], n: 0)
+    b.n = 42
+    b
+
+fn make_from_call() -> Box:
+    var b = fresh()
+    b.n = 7
+    b
+
+fn relay(x: Box) -> Box:
+    x
+
+fn bump_param(x: Box) -> Box:
+    x.n = x.n + 1
+    x
+
+var stashed_count: i64 = 0
+fn touch(x: Box):
+    stashed_count = stashed_count + x.n
+
+fn escaped_local() -> Box:
+    var b = Box(xs: [], n: 0)
+    touch(b)
+    b
+
+unit Dist: i64
+
+fn unit_relay(d: Dist) -> Dist:
+    d
+
+fn keep_relay(k: Keep) -> Keep:
+    k
+"""
+
+fn lower_strict_mir(src: text, fn_name: text) -> (MirFunction?, i64):
+    val mod_ast = parse_full_frontend(src, "ret_struct_strict.spl", "ret_struct_strict", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("ret_struct_strict.spl")
+    val hir = hir_lowering.lower_module(mod_ast)
+    val context = driver_mir_target_context(driver_core_compile_options_default())
+    var mir_lowering = MirLowering.new_for_target(hir.symbols, context)
+    mir_lowering.nogc_strict = true
+    val mir = mir_lowering.lower_module(hir)
+    for err in mir_lowering.errors:
+        if err.fatal:
+            print "STRICT_FATAL: {err.message}"
+            return (None, -1)
+    val borrow_errs = check_mir_module(mir)
+    var found: MirFunction? = None
+    for fn_val in mir.functions.values():
+        if fn_val.name == fn_name or fn_val.name.ends_with("::" + fn_name) or fn_val.name.ends_with("." + fn_name):
+            found = Some(fn_val)
+    (found, borrow_errs.len())
+
+describe "MIR lowering: implicit tail return copies held value structs":
+    it "copies module variable on tail return":
+        expect(lower_fn_ret_copies_struct(FIXTURE, "from_plain")).to_equal(true)
+
+    it "copies class field on tail return":
+        expect(lower_fn_ret_copies_struct(FIXTURE, "field")).to_equal(true)
+
+    it "copies match-held struct on tail return":
+        expect(lower_fn_ret_copies_struct(FIXTURE, "from_match")).to_equal(true)
+
+    it "copies unwrap-held struct on tail return":
+        expect(lower_fn_ret_copies_struct(FIXTURE, "from_unwrap")).to_equal(true)
+
+    it "copies optional class field match on tail return":
+        expect(lower_fn_ret_copies_struct(FIXTURE, "opt")).to_equal(true)
+
+    it "does not redundantly copy a freshly constructed struct literal":
+        val fv = find_mir_fn(FIXTURE, "fresh")
+        expect(fv.is_some()).to_equal(true)
+        expect(count_struct_aggregates(fv.unwrap())).to_equal(1)
+
+    it "does not double-copy a fresh local builder or entry-copied by-value struct param":
+        for name in ["make_and_tweak", "make_from_call", "relay", "bump_param"]:
+            val fv = find_mir_fn(FIXTURE, name)
+            expect(fv.is_some()).to_equal(true)
+            expect(count_struct_aggregates(fv.unwrap())).to_equal(1)
+
+    it "still copies an escaped local struct on tail return":
+        expect(lower_fn_ret_copies_struct(FIXTURE, "escaped_local")).to_equal(true)
+
+    it "does not copy class or unit tail returns":
+        val kv = find_mir_fn(FIXTURE, "keep_relay")
+        expect(kv.is_some()).to_equal(true)
+        expect(count_struct_aggregates(kv.unwrap())).to_equal(0)
+        val dv = find_mir_fn(FIXTURE, "unit_relay")
+        expect(dv.is_some()).to_equal(true)
+        expect(count_struct_aggregates(dv.unwrap())).to_equal(0)
+
+    it "skips tail copy under nogc_strict with zero borrow errors":
+        val res = lower_strict_mir(FIXTURE, "make_and_tweak")
+        expect(res.0.is_some()).to_equal(true)
+        expect(count_struct_aggregates(res.0.unwrap())).to_equal(1)
+        expect(res.1).to_equal(0)

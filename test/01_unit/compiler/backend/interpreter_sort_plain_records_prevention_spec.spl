@@ -1,0 +1,127 @@
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# Prevention for sort_of_plain_records_leaves_the_order_unchanged_2026-12-26:
+# records and classes declaring __lt__ are ordered by it in sort(), sorted(),
+# min(), and max(); bool and char arrays sort in order; empty arrays stay empty.
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.backend.backend_types.{BackendResult, Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn run_sort_prev(src: text) -> text:
+    val module = parse_full_frontend(src, "sort_plain_prev.spl", "sort_plain_prev", Logger(level: 0))
+    var lowering = HirLowering.with_filename("sort_plain_prev.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(_): "other"
+        case Err(e): "err:" + e.message
+
+describe "HIR interpreter: ordered records, classes, bools, and chars":
+    it "orders structs declaring __lt__ in sort(), sorted(), min(), and max()":
+        val src = """
+struct Pt:
+    x: i64
+    y: i64
+
+impl Pt:
+    fn __lt__(other: Pt) -> bool:
+        self.x < other.x
+
+fn main() -> i64:
+    var ps = [Pt(x: 9, y: 1), Pt(x: 4, y: 2), Pt(x: 5, y: 3)]
+    val qs = ps.sorted()
+    val lo = ps.min()!
+    val hi = ps.max()!
+    val orig = ps[0].x
+    ps.sort()
+    orig * 100000 + qs[0].x * 10000 + ps[0].x * 1000 + ps[1].x * 100 + lo.x * 10 + hi.x
+"""
+        expect(run_sort_prev(src)).to_equal("int:944549")
+
+    it "orders classes declaring __lt__ in sort(), sorted(), min(), and max()":
+        val src = """
+class Item:
+    score: i64
+
+impl Item:
+    fn __lt__(other: Item) -> bool:
+        self.score < other.score
+
+fn main() -> i64:
+    var xs = [Item(score: 7), Item(score: 2), Item(score: 5)]
+    val ys = xs.sorted()
+    val lo = xs.min()!
+    val hi = xs.max()!
+    xs.sort()
+    ys[0].score * 10000 + xs[0].score * 1000 + xs[2].score * 100 + lo.score * 10 + hi.score
+"""
+        expect(run_sort_prev(src)).to_equal("int:22727")
+
+    it "orders bool and char arrays in sort() and sorted()":
+        val bool_src = """
+fn main() -> i64:
+    var bs = [true, false, true, false]
+    val qs = bs.sorted()
+    bs.sort()
+    val b0 = if bs[0]: 1 else: 0
+    val b1 = if bs[1]: 1 else: 0
+    val b2 = if bs[2]: 1 else: 0
+    val b3 = if bs[3]: 1 else: 0
+    val q0 = if qs[0]: 1 else: 0
+    val q3 = if qs[3]: 1 else: 0
+    b0 * 100000 + b1 * 10000 + b2 * 1000 + b3 * 100 + q0 * 10 + q3
+"""
+        expect(run_sort_prev(bool_src)).to_equal("int:1101")
+        val char_src = """
+fn main() -> i64:
+    var cs = ['c', 'a', 'b']
+    val qs = cs.sorted()
+    cs.sort()
+    if cs[0] == 'a' and cs[1] == 'b' and cs[2] == 'c' and qs[0] == 'a' and qs[2] == 'c': 1 else: 0
+"""
+        expect(run_sort_prev(char_src)).to_equal("int:1")
+
+    it "orders more than 16 records with __lt__ stably (preserves tie order by tag)":
+        val src = """
+struct Entry:
+    key: i64
+    tag: i64
+
+impl Entry:
+    fn __lt__(other: Entry) -> bool:
+        self.key < other.key
+
+fn main() -> i64:
+    var xs: [Entry] = []
+    var i = 18
+    while i >= 1:
+        xs.push(Entry(key: i % 5, tag: 100 - i))
+        i = i - 1
+    xs.sort()
+    var ok = 1
+    var k = 1
+    while k < xs.len():
+        if xs[k].key < xs[k - 1].key:
+            ok = 0
+        if xs[k].key == xs[k - 1].key and xs[k].tag < xs[k - 1].tag:
+            ok = 0
+        k = k + 1
+    ok
+"""
+        expect(run_sort_prev(src)).to_equal("int:1")
+
+    it "allows empty record arrays without error":
+        val src = """
+struct Pt:
+    x: i64
+
+fn main() -> i64:
+    var ps: [Pt] = []
+    val qs = ps.sorted()
+    ps.sort()
+    qs.len() + ps.len()
+"""
+        expect(run_sort_prev(src)).to_equal("int:0")
