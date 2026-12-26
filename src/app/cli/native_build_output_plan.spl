@@ -58,17 +58,20 @@ pub fn native_build_parse_sharding_arg_v1(args: [text]) -> text:
 
     Environment-based parse-sharding control was removed: default builds
     return "" (file -> obj default, keeping HIR worker sizing enabled without
-    spawning parse shards). Only explicit --parse-sharding / --parse-sharding=1
-    enables parse shards, and --no-parse-sharding / --parse-sharding=0 returns "0".
+    spawning parse shards). Only explicit --parse-sharding / --parse-sharding=1 /
+    --parse-sharding=true enables parse shards, and --no-parse-sharding /
+    --parse-sharding=0 returns "0". Scanning stops at "--".
     """
     var selected = ""
     var index = 0
     while index < args.len():
         val arg = args[index]
+        if arg == "--":
+            break
         if native_build_is_value_consuming_flag(arg) and index + 1 < args.len():
             index = index + 2
             continue
-        if arg == "--parse-sharding" or arg == "--parse-sharding=1":
+        if arg == "--parse-sharding" or arg == "--parse-sharding=1" or arg == "--parse-sharding=true":
             selected = "1"
         elif arg == "--no-parse-sharding" or arg == "--parse-sharding=0":
             selected = "0"
@@ -85,7 +88,75 @@ pub fn native_build_parse_sharding_debug_admitted_v1(args: [text], allow_phased_
     (bug stage2_parse_shard_child_av_large_closure_2026-11-02). Without
     SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1, parse-shard fan-out fails closed to 0.
     """
-    native_build_parse_sharding_arg_v1(args) == "1" and allow_phased_debug_env == "1"
+    native_build_parse_sharding_arg_v1(args) == "1" and allow_phased_debug_env.trim() == "1"
+
+# reason: CLI flag + environment predicate enforcing file -> obj default and fail-closed phased debug gate
+@allow(primitive_api)
+pub fn native_build_phased_route_debug_gate_v1(
+    args: [text],
+    file_workers_env: text,
+    hir_sharding_env: text,
+    mir_sharding_env: text,
+    allow_phased_debug_env: text
+) -> text:
+    """Return "" when the requested build route is admitted, or a diagnostic when blocked.
+
+    Default file -> obj / bin / smf routes (including --emit-smf) and direct
+    single-unit SIMPLE_FILE_WORKERS=0 builds with BOTH SIMPLE_HIR_SHARDING=0 and
+    SIMPLE_MIR_SHARDING=0 are admitted. Phased/sharded debug routes
+    (--build-mode=phased, --compile-mode=shard, --parse-sharding[=1|=true],
+    explicit SIMPLE_HIR_SHARDING=1 / SIMPLE_MIR_SHARDING=1 regardless of
+    SIMPLE_FILE_WORKERS, SIMPLE_FILE_WORKERS=0 with unset/non-zero HIR/MIR
+    sharding, and SIMPLE_MIR_SHARDING=0 with unset/non-zero HIR sharding which
+    skips the file-worker pool into phased HIR shards) fail closed unless
+    SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1.
+    """
+    if allow_phased_debug_env.trim() == "1":
+        return ""
+    var index = 0
+    while index < args.len():
+        val arg = args[index]
+        if arg == "--":
+            break
+        if arg == "--build-mode":
+            if index + 1 < args.len() and args[index + 1] == "phased":
+                return "refused: --build-mode=phased is debug-only and requires SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 (default build is file -> obj)"
+            index = index + 2
+            continue
+        if arg == "--compile-mode":
+            if index + 1 < args.len() and args[index + 1] == "shard":
+                return "refused: --compile-mode=shard is debug-only and requires SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 (default build is file -> obj)"
+            index = index + 2
+            continue
+        if native_build_is_value_consuming_flag(arg):
+            index = index + 2
+            continue
+        if arg == "--build-mode=phased":
+            return "refused: --build-mode=phased is debug-only and requires SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 (default build is file -> obj)"
+        if arg == "--compile-mode=shard":
+            return "refused: --compile-mode=shard is debug-only and requires SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 (default build is file -> obj)"
+        index = index + 1
+    if native_build_parse_sharding_arg_v1(args) == "1":
+        return "refused: --parse-sharding is debug-only and requires SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 (default build is file -> obj)"
+    val fw_raw = file_workers_env.trim()
+    val fw = if fw_raw == "": "1" else: fw_raw
+    val hir = hir_sharding_env.trim()
+    val mir = mir_sharding_env.trim()
+    if hir == "1" or mir == "1":
+        val which = if hir == "1" and mir == "1":
+            "SIMPLE_HIR_SHARDING=1 and SIMPLE_MIR_SHARDING=1"
+        elif hir == "1":
+            "SIMPLE_HIR_SHARDING=1"
+        else:
+            "SIMPLE_MIR_SHARDING=1"
+        return "refused: {which} selects the phased HIR/MIR route, which is debug-only and requires SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 (default build is file -> obj)"
+    if fw == "0":
+        if hir != "0" or mir != "0":
+            return "refused: SIMPLE_FILE_WORKERS=0 requires both SIMPLE_HIR_SHARDING=0 and SIMPLE_MIR_SHARDING=0 for direct single-unit builds (otherwise it selects the phased HIR/MIR route, which is debug-only and requires SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1)"
+        return ""
+    if mir == "0" and hir != "0":
+        return "refused: SIMPLE_MIR_SHARDING=0 without SIMPLE_HIR_SHARDING=0 skips the file -> obj worker pool into phased HIR shards, which is debug-only and requires SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 (default build is file -> obj)"
+    ""
 
 # reason: CLI flag + environment predicate shared by shard/file-worker scheduling and specs
 @allow(primitive_api)
