@@ -1,0 +1,79 @@
+# @req REQ-SSPEC-LIB
+# Unit spec for read-only shard merge and pre-listed sidecar verification.
+
+use std.spec.{describe, it, expect}
+use std.nogc_async_mut.sosix.workaround_host.{workaround_host_mkdir, workaround_host_temp_dir,
+    workaround_host_publish, workaround_host_read}
+use std.nogc_sync_mut.database.bug.{Bug, BugSeverity, BugStatus, create_bug_database,
+    load_bug_database_checked, merge_bug_database_shards_readonly_checked}
+use std.nogc_sync_mut.database.core.{SdnDatabase}
+use std.nogc_sync_mut.database.csm_seal.{csm_load_body, csm_load_body_with_sidecars}
+use std.nogc_sync_mut.io.dir_ops.{dir_list}
+
+fn _ro_bug(id: text) -> Bug:
+    Bug(id: id, severity: BugSeverity.P2, status: BugStatus.Open,
+        title: "ro fixture {id}",
+        description: ["readonly merge test"],
+        file: "src/probe.spl", line: 1,
+        reproducible_by: "test/01_unit/lib/database/bug_db_shards_readonly_spec.spl",
+        fix_strategy: [], investigation_log: [],
+        created_at: "2026-12-26", updated_at: "2026-12-26", valid: true)
+
+fn _ro_root() -> text:
+    expect(workaround_host_mkdir("build/test-artifacts")).to_equal(true)
+    val root = workaround_host_temp_dir("build/test-artifacts", "bug-ro-").unwrap()
+    expect(workaround_host_mkdir(root + "/doc/08_tracking/bug/db")).to_equal(true)
+    val path = root + "/doc/08_tracking/bug/bug_db.sdn"
+    var legacy = create_bug_database(path)
+    expect(legacy.add_bug(_ro_bug("b_legacy"))).to_equal(true)
+    expect(legacy.save()).to_equal(true)
+    var writable = load_bug_database_checked(path).unwrap()
+    expect(writable.add_bug(_ro_bug("b_shard"))).to_equal(true)
+    expect(writable.save()).to_equal(true)
+    root
+
+describe "merge_bug_database_shards_readonly_checked":
+    it "loads legacy and shard bugs and refuses save":
+        val root = _ro_root()
+        val path = root + "/doc/08_tracking/bug/bug_db.sdn"
+        val base = SdnDatabase.load_snapshot(path, false).unwrap()
+        var ro = merge_bug_database_shards_readonly_checked(base, path).unwrap()
+        expect(ro.get_bug("b_legacy").?).to_equal(true)
+        expect(ro.get_bug("b_shard").?).to_equal(true)
+        expect(ro.get_bug("b_missing").?).to_equal(false)
+        expect(ro.add_bug(_ro_bug("b_new"))).to_equal(true)
+        expect(ro.save()).to_equal(false)
+
+    it "rejects a tampered shard and matches csm_load_body_with_sidecars":
+        val root = _ro_root()
+        val path = root + "/doc/08_tracking/bug/bug_db.sdn"
+        val sdir = root + "/doc/08_tracking/bug/db"
+        val shard_path = sdir + "/b_shard.sdn"
+        val orig = workaround_host_read(shard_path, 1048576).unwrap()
+        var sidecars: [text] = []
+        for e in dir_list(sdir) ?? []:
+            if e.starts_with("b_shard.") and e.ends_with(".csm"):
+                sidecars.push(sdir + "/" + e)
+        expect(csm_load_body_with_sidecars(shard_path, orig, sidecars).?).to_equal(true)
+        expect(csm_load_body(shard_path, orig).?).to_equal(true)
+        expect(workaround_host_publish(shard_path, orig + "\n# tamper\n")).to_equal(true)
+        val tampered = workaround_host_read(shard_path, 1048576).unwrap()
+        expect(csm_load_body_with_sidecars(shard_path, tampered, sidecars).?).to_equal(false)
+        val base = SdnDatabase.load_snapshot(path, false).unwrap()
+        expect(merge_bug_database_shards_readonly_checked(base, path).is_err()).to_equal(true)
+
+    it "honors tombstones and rejects foreign row ids":
+        val root = _ro_root()
+        val path = root + "/doc/08_tracking/bug/bug_db.sdn"
+        val sdir = root + "/doc/08_tracking/bug/db"
+        var tomb = SdnDatabase.new(sdir + "/b_legacy.sdn")
+        expect(tomb.save()).to_equal(true)
+        val base = SdnDatabase.load_snapshot(path, false).unwrap()
+        val ro = merge_bug_database_shards_readonly_checked(base, path).unwrap()
+        expect(ro.get_bug("b_legacy").?).to_equal(false)
+        expect(ro.get_bug("b_shard").?).to_equal(true)
+        var foreign = create_bug_database(sdir + "/b_wrong.sdn")
+        expect(foreign.add_bug(_ro_bug("b_shard"))).to_equal(true)
+        expect(foreign.save()).to_equal(true)
+        val base2 = SdnDatabase.load_snapshot(path, false).unwrap()
+        expect(merge_bug_database_shards_readonly_checked(base2, path).is_err()).to_equal(true)

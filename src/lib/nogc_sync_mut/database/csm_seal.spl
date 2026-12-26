@@ -218,8 +218,7 @@ pub fn csm_strip_legacy_header(content: text) -> text:
     if nl < 0: return content
     content.substring(nl + 1)
 
-fn _csm_verify_core(path: text, content: text, raw: [u8], use_raw: bool) -> CsmVerdict:
-    val sidecars = csm_list(path)
+fn _csm_verify_with_sidecars(path: text, content: text, raw: [u8], use_raw: bool, sidecars: [text]) -> CsmVerdict:
     if sidecars.len() == 0:
         if content.starts_with(CSM_LEGACY_PREFIX):
             if _csm_legacy_ok(content, raw, use_raw):
@@ -233,6 +232,9 @@ fn _csm_verify_core(path: text, content: text, raw: [u8], use_raw: bool) -> CsmV
         return CsmVerdict(state: CSM_CORRUPT, algo: algo, detail: why)
     CsmVerdict(state: CSM_MERGED_UNSEALED, algo: "", detail: "{sidecars.len()} .csm seals beside {path}; run reseal")
 
+fn _csm_verify_core(path: text, content: text, raw: [u8], use_raw: bool) -> CsmVerdict:
+    _csm_verify_with_sidecars(path, content, raw, use_raw, csm_list(path))
+
 # Classify `content` (the exact text of data file `path`).
 pub fn csm_verify(path: text, content: text) -> CsmVerdict:
     _csm_verify_core(path, content, [], false)
@@ -241,10 +243,7 @@ pub fn csm_verify(path: text, content: text) -> CsmVerdict:
 pub fn csm_verify_bytes(path: text, raw: [u8], content: text) -> CsmVerdict:
     _csm_verify_core(path, content, raw, true)
 
-# Loader entry point: the usable body of `content`, or nil when the file must be
-# rejected. Non-fatal diagnostics (legacy / merged) are printed.
-pub fn csm_load_body(path: text, content: text) -> text?:
-    val verdict = csm_verify(path, content)
+fn _csm_body_for_verdict(path: text, content: text, verdict: CsmVerdict) -> text?:
     if verdict.state == CSM_OK:
         return csm_strip_legacy_header(content)
     if verdict.state == CSM_MERGED_UNSEALED:
@@ -262,6 +261,16 @@ pub fn csm_load_body(path: text, content: text) -> text?:
         _csm_warn(verdict.detail)
         return csm_legacy_body(content)
     nil
+
+# Loader entry point: the usable body of `content`, or nil when the file must be
+# rejected. Non-fatal diagnostics (legacy / merged) are printed.
+pub fn csm_load_body(path: text, content: text) -> text?:
+    _csm_body_for_verdict(path, content, csm_verify(path, content))
+
+# Same as `csm_load_body`, using a pre-listed sidecar set for `path` so batch
+# loaders over a large shard directory scan the directory once instead of O(N^2).
+pub fn csm_load_body_with_sidecars(path: text, content: text, sidecars: [text]) -> text?:
+    _csm_body_for_verdict(path, content, _csm_verify_with_sidecars(path, content, [], false, sidecars))
 
 
 fn _csm_warn(msg: text):

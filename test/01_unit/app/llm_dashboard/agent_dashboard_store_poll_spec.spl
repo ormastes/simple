@@ -1,0 +1,103 @@
+# Executable specification for AgentDashboardStore.poll and AgentTree.update_from_event.
+# Covers agent_dashboard_poll_calls_missing_update_from_event_2026-12-24.
+# @req REQ-SSPEC-APP
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{dir_create, dir_remove, file_write, file_append_text, env_get, getpid}
+use app.llm_dashboard.data.store.{AgentDashboardStore}
+use app.llm_dashboard.data.agent_tree.{AgentTree}
+use app.llm_dashboard.data.jsonl_parser.{DashboardEvent}
+use app.llm_dashboard.data.types.{LLMProvider, AgentActivity}
+
+fn _tmp_root(name: text) -> text:
+    val base = env_get("TMPDIR") ?? "/tmp"
+    "{base}/simple_agent_dashboard_store_{name}_{getpid()}"
+
+describe "AgentDashboardStore.poll":
+    it "processes an appended assistant event and increments total_events":
+        val root = _tmp_root("assistant")
+        val proj = "{root}/proj"
+        val transcript = "{proj}/a.jsonl"
+        dir_remove(root, true)
+        dir_create(root, true)
+        dir_create(proj, true)
+        file_write(transcript, "")
+
+        var store = AgentDashboardStore.with_dir(root)
+        store.poll()
+        expect(store.total_events).to_equal(0)
+
+        val line = "{\"type\":\"assistant\",\"timestamp\":100,\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"cache_read_input_tokens\":2,\"cache_creation_input_tokens\":1}}\n"
+        file_append_text(transcript, line)
+        store.poll()
+        expect(store.total_events).to_equal(1)
+        expect(store.tree.agent_count()).to_equal(1)
+        expect(store.total_cache_reads).to_equal(2)
+        expect(store.total_cache_creates).to_equal(1)
+
+        dir_remove(root, true)
+
+    it "skips unknown lines without incrementing total_events":
+        val root = _tmp_root("unknown")
+        val proj = "{root}/proj"
+        val transcript = "{proj}/a.jsonl"
+        dir_remove(root, true)
+        dir_create(root, true)
+        dir_create(proj, true)
+        file_write(transcript, "")
+
+        var store = AgentDashboardStore.with_dir(root)
+        store.poll()
+        file_append_text(transcript, "not-json\n")
+        store.poll()
+        expect(store.total_events).to_equal(0)
+        expect(store.tree.agent_count()).to_equal(0)
+
+        dir_remove(root, true)
+
+describe "AgentTree.update_from_event":
+    it "tracks session start, tool call, spawn, tokens, end, and error":
+        var tree = AgentTree.new()
+        tree.update_from_event(DashboardEvent.SessionStart("s1", "gemini-2.5-pro", "gemini", 10))
+        expect(tree.agent_count()).to_equal(1)
+        match tree.get_agent("s1"):
+            case Some(agent):
+                expect(agent.model).to_equal("gemini-2.5-pro")
+                expect(agent.last_active).to_equal(10)
+            case None:
+                expect(false).to_equal(true)
+
+        tree.update_from_event(DashboardEvent.ToolCall("s1", "Read", ["a.spl"], 20))
+        tree.update_from_event(DashboardEvent.AgentSpawn("s1", "c1", "helper", "work", 30))
+        expect(tree.agent_count()).to_equal(2)
+        expect(tree.depth_of("c1")).to_equal(1)
+
+        tree.update_from_event(DashboardEvent.AssistantMessage("s1", 10, 20, 3, 4, 40))
+        match tree.get_agent("s1"):
+            case Some(agent):
+                expect(agent.input_tokens).to_equal(10)
+                expect(agent.output_tokens).to_equal(20)
+                expect(agent.cache_read_tokens).to_equal(3)
+                expect(agent.cache_create_tokens).to_equal(4)
+                expect(agent.last_active).to_equal(40)
+            case None:
+                expect(false).to_equal(true)
+
+        tree.update_from_event(DashboardEvent.SessionEnd("s1", 50))
+        match tree.get_agent("s1"):
+            case Some(agent):
+                expect(agent.activity).to_equal(AgentActivity.Finished)
+                expect(agent.last_active).to_equal(50)
+            case None:
+                expect(false).to_equal(true)
+
+        tree.update_from_event(DashboardEvent.Error("s1", "boom", 60))
+        match tree.get_agent("s1"):
+            case Some(agent):
+                expect(agent.activity).to_equal(AgentActivity.Error("boom"))
+                expect(agent.last_active).to_equal(60)
+            case None:
+                expect(false).to_equal(true)
+
+        tree.update_from_event(DashboardEvent.SessionEnd("missing", 70))
+        expect(tree.agent_count()).to_equal(2)

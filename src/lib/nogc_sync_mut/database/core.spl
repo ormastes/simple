@@ -22,7 +22,7 @@
 use nogc_sync_mut.database.atomic (FileLock, atomic_write, atomic_write_exclusive, atomic_read)
 use std.convert (try_parse_int, try_parse_i32)
 
-use std.nogc_sync_mut.database.csm_seal.{csm_load_body, csm_seal_add, csm_seal_prune, csm_writer_algo}
+use std.nogc_sync_mut.database.csm_seal.{csm_load_body, csm_load_body_with_sidecars, csm_seal_add, csm_seal_prune, csm_writer_algo}
 use nogc_sync_mut.database.wal (WriteAheadLog, WalEntry, WalEntryType, wal_payload_to_row)
 use nogc_sync_mut.database.db_metrics (DbMetrics)
 # Minimal StringId definition (avoids external dependency during bootstrap)
@@ -539,6 +539,12 @@ class SdnDatabase:
         SdnDatabase.load_snapshot(path, false)
 
     static fn load_snapshot(path: text, retain: bool) -> SdnDatabase?:
+        SdnDatabase._load_snapshot_inner(path, retain, [], false)
+
+    static fn load_snapshot_with_sidecars(path: text, retain: bool, sidecars: [text]) -> SdnDatabase?:
+        SdnDatabase._load_snapshot_inner(path, retain, sidecars, true)
+
+    static fn _load_snapshot_inner(path: text, retain: bool, sidecars: [text], use_prelisted: bool) -> SdnDatabase?:
         if not file_exists(path):
             return None
 
@@ -555,7 +561,10 @@ class SdnDatabase:
         var content: text = raw_content
         # Sidecar seal (<stem>.<algo>_<hex>.csm): fail-CLOSED on CORRUPT, and on
         # MISSING for policy-listed files. See database/csm_seal.spl.
-        val sealed_body = csm_load_body(path, raw_content)
+        val sealed_body = if use_prelisted:
+            csm_load_body_with_sidecars(path, raw_content, sidecars)
+        else:
+            csm_load_body(path, raw_content)
         if sealed_body == nil:
             return None
         content = sealed_body ?? raw_content
