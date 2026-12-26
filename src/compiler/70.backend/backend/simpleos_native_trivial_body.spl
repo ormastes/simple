@@ -534,6 +534,19 @@ pub fn simpleos_body_is_trivial_constant(insns: [text]) -> bool:
         return true
     simpleos_riscv_body_is_trivial_constant(insns)
 
+val SIMPLEOS_OBJDUMP_RT_FILTER_AWK: text = "BEGIN { s = \"endbr64 endbr32 ret retq retl retw leave leaveq leavel nop nopq nopl nopw nopb hlt push pushq pushl pushw pop popq popl popw mov movq movl movw movb movabs movabsq xor xorq xorl xorw xorb movz movn c.ret c.nop jr c.jr jalr sd sw sh sb fsd fsw c.sdsp c.swsp c.sd c.sw ld lw lwu lh lhu lb lbu fld flw c.ldsp c.lwsp c.ld c.lw li c.li lui c.lui mv c.mv neg not sext.w zext.b zext.h zext.w sext.b sext.h addi addiw andi ori xori slli srli srai slliw srliw sraiw c.addi c.addiw c.andi c.slli c.srli c.srai c.addi16sp c.addi4spn add addw sub subw and or sll srl sra sllw srlw sraw c.add c.sub c.and c.or c.xor c.addw c.subw\"; n = split(s, a, \" \"); for (i = 1; i <= n; i++) ok[a[i]] = 1 } { line = $0; sub(/^[ \\t]+/, \"\", line); sub(/[ \\t]+$/, \"\", line); if (line ~ />:$/ && line ~ / </) { sym = line; while ((p = index(sym, \"<\")) > 0) sym = substr(sym, p + 1); p = index(sym, \">\"); if (p > 0) sym = substr(sym, 1, p - 1); if (sym ~ /^rt_/) { in_rt = 1; skip = 0; print line } else { in_rt = 0; skip = 0 } next } if (!in_rt || skip) next; if (line ~ /^Disassembly/ || line ~ /file format/) next; p = index(line, \":\"); if (p == 0) next; rest = substr(line, p + 1); p2 = index(rest, \":\"); if (p2 > 0) rest = substr(rest, 1, p2 - 1); gsub(/\\t/, \" \", rest); sub(/^ +/, \"\", rest); if (rest == \"\") next; n = split(rest, toks, / +/); head = 1; while (head <= n && (toks[head] == \"data16\" || toks[head] == \"data32\" || toks[head] == \"addr16\" || toks[head] == \"addr32\" || toks[head] == \"cs\" || toks[head] == \"ds\" || toks[head] == \"es\" || toks[head] == \"fs\" || toks[head] == \"gs\" || toks[head] == \"ss\")) head++; if (head > n) { print line; next } if (toks[head] in ok) { print line; next } print \"0:\\t__nontrivial__\"; skip = 1 }"
+
+fn simpleos_objdump_rt_disassembly(objdump: text, obj: text) -> (text, i64):
+    # Filter non-rt_* sections and skip bodies after their first non-trivial
+    # mnemonic before handing lines to the interpreter. Every skipped mnemonic
+    # is rejected by both trivial-body analyzers, so the verdict is unchanged.
+    if host_os() != "windows":
+        val (fdis, _ferr, fcode) = process_run("sh", ["-c", "\"$1\" -d -r --no-show-raw-insn \"$2\" 2>/dev/null | awk \"$3\"", "_", objdump, obj, SIMPLEOS_OBJDUMP_RT_FILTER_AWK])
+        if fcode == 0:
+            return (fdis, 0)
+    val (dis, _derr, dcode) = process_run(objdump, ["-d", "-r", "--no-show-raw-insn", obj])
+    (dis, dcode)
+
 pub fn simpleos_trivial_body_rt_symbols(objects: [text]) -> [text]:
     """Defined `rt_*` whose body only sets up a frame and returns a constant.
 
@@ -567,27 +580,29 @@ pub fn simpleos_trivial_body_rt_symbols(objects: [text]) -> [text]:
         # unknown-mnemonic fail-safe classifies the whole body as real work.
         # That is exactly right: a body carrying a relocation references a
         # link-time address, and the nil stubs this guard hunts never do.
-        val (dis, _derr, dcode) = process_run(objdump, ["-d", "-r", "--no-show-raw-insn", obj])
+        val (dis, dcode) = simpleos_objdump_rt_disassembly(objdump, obj)
         if dcode != 0:
             continue
         var sym = ""
+        var in_rt = false
         var body: [text] = []
         for raw in dis.split("\n"):
             val line = raw.trim()
             if line.ends_with(">:") and line.contains(" <"):
-                if sym.starts_with("rt_") and not seen.has(sym) and simpleos_body_is_trivial_constant(body):
+                if in_rt and not seen.has(sym) and simpleos_body_is_trivial_constant(body):
                     seen[sym] = true
                     out.push(sym)
                 sym = simpleos_objdump_symbol_name(line)
+                in_rt = sym.starts_with("rt_")
                 body = []
                 continue
-            if sym == "":
+            if not in_rt:
                 continue
             val insn = simpleos_objdump_normalized_insn(line)
             if insn == "":
                 continue
             body.push(insn)
-        if sym.starts_with("rt_") and not seen.has(sym) and simpleos_body_is_trivial_constant(body):
+        if in_rt and not seen.has(sym) and simpleos_body_is_trivial_constant(body):
             seen[sym] = true
             out.push(sym)
     out
