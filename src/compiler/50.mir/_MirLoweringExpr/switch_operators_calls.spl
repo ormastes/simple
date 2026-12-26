@@ -8854,13 +8854,28 @@ impl MirLowering:
         # a template TypeParam against an already-specialized argument here.
         val generic_payload = self.is_generic_enum_constructor_owner(enum_key)
         var lowered_payload_values: [LocalId] = []
+        var lit_option_contextual_inner: HirType? = None
         var payload_index = 0
         while payload_index < payload_values.len():
             val value: HirExpr = payload_values[payload_index]
-            val maybe_adapted = self.lower_enum_constructor_slot_v1(payload_key, payload_index, not generic_payload, enum_key, value, value.span, "{enum_key}.{variant}")
-            if maybe_adapted == None:
-                return self.builder.emit_const_int(0)
-            lowered_payload_values.push(maybe_adapted.unwrap())
+            var contextual_opt_slot: HirType? = None
+            if generic_payload and payload_values.len() == 1 and self.enum_bare_of(enum_key) == "Option" and variant == "Some":
+                if val expected_owner = expected_enum_hir:
+                    match expected_owner.kind:
+                        case HirTypeKind.Optional(some_inner):
+                            if not self.hir_type_mentions_type_param(some_inner, self.symbols) and self.enum_payload_needs_contextual_inner_v1(some_inner, value):
+                                contextual_opt_slot = Some(some_inner)
+                        case _: ()
+            if val contextual_inner = contextual_opt_slot:
+                val lowered_ctx = self.lower_declared_enum_payload_expression(contextual_inner, value)
+                val decoded_ctx = self.decode_scalar_call_arm_v1(lowered_ctx, [], None, true)
+                lit_option_contextual_inner = self.explicit_some_payload_hir_type(decoded_ctx, value)
+                lowered_payload_values.push(decoded_ctx)
+            else:
+                val maybe_adapted = self.lower_enum_constructor_slot_v1(payload_key, payload_index, not generic_payload, enum_key, value, value.span, "{enum_key}.{variant}")
+                if maybe_adapted == None:
+                    return self.builder.emit_const_int(0)
+                lowered_payload_values.push(maybe_adapted.unwrap())
             payload_index = payload_index + 1
         val rt_id_key = if self.enum_runtime_id_index_q.has(enum_key): enum_key else: enum_name
         # Self call before the take keeps the window copy-free.
@@ -8920,7 +8935,15 @@ impl MirLowering:
         self.builder = b2
         if val r = result:
             val tagged = self.tag_enum_construct_result(r)
-            self.remember_local_hir_type(tagged.id, type_, 0, 0)
+            if enum_name == "Option" and variant == "Some":
+                if val inner_ctx = lit_option_contextual_inner:
+                    self.remember_local_hir_type(tagged.id, HirType(
+                        kind: HirTypeKind.Optional(inner_ctx), span: type_.span
+                    ), 2, 0)
+                else:
+                    self.remember_local_hir_type(tagged.id, type_, 0, 0)
+            else:
+                self.remember_local_hir_type(tagged.id, type_, 0, 0)
             if enum_name == "Option":
                 self.option_value_locals[tagged.id] = true
             return tagged
@@ -9193,10 +9216,22 @@ impl MirLowering:
             val arg0_value: HirExpr = payload_values[0]
             val arg0_span: Span = arg0_value.span
             val untyped_owner = if metadata_owner != "": metadata_owner else: enum_name
-            val maybe_payload_local = self.lower_enum_constructor_slot_v1(metadata_key, 0, typed_slots, untyped_owner, arg0_value, arg0_span, metadata_key)
-            if maybe_payload_local == None:
-                return self.builder.emit_const_int(0)
-            payload_local = maybe_payload_local.unwrap()
+            var expected_option_inner: HirType? = None
+            if not typed_slots and self.enum_bare_of(enum_name) == "Option" and variant == "Some":
+                if val expected_owner = expected_enum_hir:
+                    match expected_owner.kind:
+                        case HirTypeKind.Optional(some_inner):
+                            if not self.hir_type_mentions_type_param(some_inner, self.symbols) and self.enum_payload_needs_contextual_inner_v1(some_inner, arg0_value):
+                                expected_option_inner = Some(some_inner)
+                        case _: ()
+            if val contextual_inner = expected_option_inner:
+                val lowered_ctx = self.lower_declared_enum_payload_expression(contextual_inner, arg0_value)
+                payload_local = self.decode_scalar_call_arm_v1(lowered_ctx, [], None, true)
+            else:
+                val maybe_payload_local = self.lower_enum_constructor_slot_v1(metadata_key, 0, typed_slots, untyped_owner, arg0_value, arg0_span, metadata_key)
+                if maybe_payload_local == None:
+                    return self.builder.emit_const_int(0)
+                payload_local = maybe_payload_local.unwrap()
             # The payload of a scalar option or result is the plain word; of any
             # other one it is the word as it is.
             var scalar_slot: HirType? = None
@@ -9211,7 +9246,7 @@ impl MirLowering:
             if val slot_type = scalar_slot:
                 if hir_type_is_plain_scalar(slot_type) and self.local_is_list_element_word_v1(payload_local):
                     payload_local = self.decode_erased_word_v1(payload_local, self.lower_type(slot_type), true)
-            if enum_name == "Option" and variant == "Some":
+            if self.enum_bare_of(enum_name) == "Option" and variant == "Some":
                 option_payload_type = self.explicit_some_payload_hir_type(payload_local, arg0_value)
                 if self.option_payload_is_any_v1(option_payload_type) and not self.local_is_list_element_word_v1(payload_local):
                     # Decoded above: the option holds the plain word of its declared type.
