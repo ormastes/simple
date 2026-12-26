@@ -22,7 +22,7 @@ use compiler.backend.backend_types.*
 use compiler.backend.env.{EvalContext, ResolvedBinding}
 use compiler.backend.interpreter.{InterpreterBackendImpl, hir_block_needs_scope, interp_enum_discriminant_raw, interp_hir_expr_block_discriminant, interp_hir_expr_unsigned, interp_hir_expr_unsigned_ctx, interp_int_to_f64, interp_trace_enabled, interp_u64_to_text, resolve_sym_name}
 use compiler.backend.interpreter_binop.{interp_mixed_order, interp_repeat_text, interp_u64_order}
-use compiler.backend.interpreter_optional.{interp_is_accessor_call, interp_is_option, interp_open_accessor, interp_open_number, interp_open_operand, interp_open_scalar, interp_read_accessor, interp_read_option, interp_absent, interp_hir_type_name, enum_pattern_takes_present_v1}
+use compiler.backend.interpreter_optional.{interp_goes_to_optional_place, interp_is_accessor_call, interp_is_option, interp_mark_opens_element, interp_open_accessor, interp_open_number, interp_open_operand, interp_open_scalar, interp_present_inner, interp_read_accessor, interp_read_option, interp_absent, interp_hir_type_name, enum_pattern_takes_present_v1}
 use compiler.hir.presence_tested_symbols_v1.{hir_option_method_name_v1}
 use compiler.backend.interpreter_places.{interp_string_segments, interp_receiver_is_temporary, interp_changed_base, interp_opened_base, interp_with_base, interp_receiver_write_back_enter, interp_receiver_write_back_exit, interp_hir_expr_with_kind, interp_end_element_base, interp_is_last_call}
 use compiler.backend.interpreter_place_args.{interp_pure_or_lit_arg}
@@ -1450,7 +1450,20 @@ impl InterpreterBackendImpl:
         val sv = match scrutinee.kind:
             case HirExprKind.ExistsCheck(_): self.eval_let_init(-1, scrutinee.type_, scrutinee, false, ctx)?
             case _: self.eval_expr(scrutinee, ctx)?
+        val sv_present = match sv:
+            case Value.Option(sv_inner): sv_inner.is_some()
+            case _: false
         val sv_not_absent = not interp_absent(sv)
+        # `match xs.pop():` over a `[T]` array: a literal, binding or guarded
+        # arm sees the element (decision 21), a `None` / `Some(x)` arm the
+        # option. Only an option scrutinee pays for the test.
+        var elem_sv = sv
+        var elem_seen = false
+        if interp_is_option(sv) and interp_is_accessor_call(scrutinee):
+            if interp_mark_opens_element(ctx.env.take_array_accessor()):
+                elem_seen = true
+                if sv_present:
+                    elem_sv = interp_present_inner(sv)
         for arm in arms:
             val arm_t: HirMatchArm = arm
             val enum_mismatch = match arm_t.pattern.kind:
@@ -1481,16 +1494,32 @@ impl InterpreterBackendImpl:
                 case HirPatternKind.Enum(_type, _variant, payload): not payload.?
                 case _: false
             if no_bind_pat:
-                var hit = self.pattern_binds(arm_t.pattern, sv, ctx, span)?
+                val no_bind_sv = match arm_t.pattern.kind:
+                    case HirPatternKind.Literal(_): elem_sv
+                    case _: sv
+                var hit = self.pattern_binds(arm_t.pattern, no_bind_sv, ctx, span)?
                 if hit and arm_t.has_guard:
                     val guard_val: Value = self.eval_expr(arm_t.guard, ctx)?
                     hit = guard_val.is_truthy()
                 if hit:
                     return self.eval_block_mode(arm_t.body, ctx, discard)
             else:
+                var bind_sv = sv
+                if elem_seen:
+                    match arm_t.pattern.kind:
+                        case HirPatternKind.Binding(bind_sym, _):
+                            # `case None` (see above) keeps the option. On an
+                            # empty array elem_sv is the absent option still: a
+                            # bare name takes it without a stop, as on the seed.
+                            # A name that the arm tests or hands to a `T?`
+                            # place keeps the option too (decision 21).
+                            if resolve_sym_name(bind_sym, ctx) != "None" and not interp_goes_to_optional_place(bind_sym.id, ctx):
+                                bind_sv = elem_sv
+                        case HirPatternKind.Or(_): bind_sv = elem_sv
+                        case _: ()
                 ctx.env.push_scope()
                 var hit = false
-                match self.pattern_binds(arm_t.pattern, sv, ctx, span):
+                match self.pattern_binds(arm_t.pattern, bind_sv, ctx, span):
                     case Ok(matched): hit = matched
                     case Err(err):
                         ctx.env.pop_scope()

@@ -159,9 +159,19 @@ fn interp_read_accessor(found: Value, ctx: EvalContext) -> Value:
     match found:
         case Value.Nil: ctx.env.take_array_accessor()
         case Value.Option(found_inner):
-            if found_inner.is_none(): ctx.env.take_array_accessor()
+            if found_inner.is_none():
+                ctx.env.take_array_accessor()
+            else:
+                ctx.env.mark_array_accessor("some")
         case _: ()
     interp_read_option(found)
+
+fn interp_mark_opens_element(marked: text) -> bool:
+    """Whether the accessor mark is that of an element of a `[T]` array, which
+    a literal or binding match arm sees opened: not a stored Some of a `[T?]`
+    array ("some"), whose arms see the option. A stored nil or None has no
+    mark (interp_read_accessor)."""
+    marked != "" and marked != "some"
 
 fn interp_is_option(v: Value) -> bool:
     match v:
@@ -299,6 +309,54 @@ fn interp_add_field_tables(module: HirModule, mut names: Dict<text, [text]>, mut
                 case HirVariantKind.Tuple(slots): payloads["{e.name}::{v.name}"] = slots
                 case HirVariantKind.Struct(fields): payloads["{e.name}::{v.name}"] = fields.map(\f: f.type_)
                 case HirVariantKind.Unit: ()
+
+fn interp_open_plain_element(e: HirExpr, v: Value, ctx: EvalContext) -> Result<Value, BackendError>:
+    """For the option `v` just evaluated from `e` in a place that needs an
+    integer (a range bound, a repeat count): the element when `e` is a direct
+    `pop`, `first` or `last` of a `[T]` array (decision 21), stopping on an
+    empty array. Any other option as it is: an element of a `[T?]` array is
+    no integer, as on the seed."""
+    if interp_is_accessor_call(e) and interp_mark_opens_element(ctx.env.take_array_accessor()):
+        return interp_open_element(e, v)
+    Ok(v)
+
+fn interp_open_present_element(v: Value, ctx: EvalContext) -> Value:
+    """The element of a present `[T]` accessor result just evaluated; an absent
+    one (an empty array) and any other value as they are, so a `None` or
+    wildcard arm still takes it and no literal arm does."""
+    match v:
+        case Value.Option(inner):
+            if inner.is_none(): return v
+            if not interp_mark_opens_element(ctx.env.take_array_accessor()): return v
+            interp_present_inner(v)
+        case _: v
+
+fn interp_open_match_temp(init: HirExpr, v: Value, ctx: EvalContext) -> Value:
+    """The temp of a match lowered to an if-chain: the element of a present
+    `[T]` accessor result, so literal and range arms test it. The option is
+    kept beside it for a name arm that is tested; a temp that is not opened
+    hides the option of an outer match."""
+    var opened = v
+    if interp_is_accessor_call(init): opened = interp_open_present_element(v, ctx)
+    if interp_is_option(v) and not interp_is_option(opened):
+        ctx.env.define("__mp_scrutinee?", v)
+    elif ctx.env.has_binding("__mp_scrutinee?"):
+        ctx.env.define("__mp_scrutinee?", Value.Nil)
+    opened
+
+fn interp_match_name_value(symbol_id: i64, init: HirExpr, v: Value, ctx: EvalContext) -> Value:
+    """`case n:` of a match lowered to an if-chain is `val n = <temp>`. A name
+    that the arm tests or hands to a `T?` place keeps the option of the
+    accessor (decision 21); any other name and any other let keep `v`."""
+    match init.kind:
+        case HirExprKind.Var(source):
+            if resolve_sym_name(source, ctx) != "__mp_scrutinee": return v
+            match ctx.env.resolve_binding_peek("__mp_scrutinee?").value:
+                case Some(whole):
+                    if interp_is_option(whole) and interp_goes_to_optional_place(symbol_id, ctx): return whole
+                case None: ()
+            v
+        case _: v
 
 fn interp_hir_type_name(t: HirType, ctx: EvalContext) -> text:
     match t.kind:

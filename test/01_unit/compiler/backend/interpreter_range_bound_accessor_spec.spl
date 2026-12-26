@@ -1,0 +1,72 @@
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# Bug: interp_range_bound_accessor_stops_2026-12-24
+"""
+`for i in 0..xs.pop():` over a `[T]` array, HIR interpreter: the bound is the
+element (decision 21). Before, the three places that read a range bound
+(bounded `for`, a range value, an open `for`) took the option the accessor
+answers and stopped with "range bounds must be integers", also on a non-empty
+array. The start is opened before the end is evaluated.
+The first four examples expect the answers of the Rust seed interpreter
+(release 03346e3afad) for the same programs. The others are written decisions:
+an empty array stops (the seed reads its nil as 0); the seed runs no open range
+at all (`for i in 1..:` gives nothing there), so an accessor start is held to
+the answer of an integer start; an `[i64?]` element stays an option and is no
+bound, where the seed refuses the program.
+"""
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn rb_run(src: text) -> text:
+    val module = parse_full_frontend(src, "rb_main.spl", "rb_main", Logger(level: 0))
+    var lowering = HirLowering.with_filename("rb_main.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): "str:" + s
+        case Ok(_): "other"
+        case Err(e): "err:" + e.message
+
+describe "HIR interpreter: a range bound from an array accessor":
+    it "for i in 0..xs.pop() on a non-empty array; last, first and an inclusive end":
+        expect(rb_run("fn main() -> text:\n    var out = \"\"\n    var xs: [i64] = [1, 2, 3]\n    var es: [i64] = []\n    var ys: [i64] = [10, 20, 30, 40, 50]\n    var ts: [text] = [\"a\", \"b\"]\n    for i in 0..xs.pop():\n        out = out + i.to_text()\n    out")).to_equal("str:012")
+        expect(rb_run("fn main() -> text:\n    var out = \"\"\n    var xs: [i64] = [1, 2, 3]\n    var ys: [i64] = [5, 2]\n    var es: [i64] = []\n    for i in 0..xs.pop():\n        out = out + i.to_text()\n    out = out + \"|{{xs.len()}}\"\n    out")).to_equal("str:012|2")
+        expect(rb_run("fn main() -> text:\n    var out = \"\"\n    var xs: [i64] = [1, 2, 3]\n    var es: [i64] = []\n    var ys: [i64] = [10, 20, 30, 40, 50]\n    var ts: [text] = [\"a\", \"b\"]\n    for i in 0..xs.last():\n        out = out + i.to_text()\n    out")).to_equal("str:012")
+        expect(rb_run("fn main() -> text:\n    var out = \"\"\n    var xs: [i64] = [1, 2, 3]\n    var es: [i64] = []\n    var ys: [i64] = [10, 20, 30, 40, 50]\n    var ts: [text] = [\"a\", \"b\"]\n    for i in 0..=xs.pop():\n        out = out + i.to_text()\n    out")).to_equal("str:0123")
+        expect(rb_run("fn main() -> text:\n    var out = \"\"\n    var xs: [i64] = [1, 2, 3]\n    var es: [i64] = []\n    var ys: [i64] = [10, 20, 30, 40, 50]\n    var ts: [text] = [\"a\", \"b\"]\n    for i in xs.first()..4:\n        out = out + i.to_text()\n    out")).to_equal("str:123")
+        expect(rb_run("fn main() -> text:\n    var out = \"\"\n    var xs: [i64] = [1, 2, 3]\n    var es: [i64] = []\n    var os: [i64?] = [Some(1), Some(3)]\n    var ns: [i64?] = [Some(1), None]\n    for i in 0..xs.pop() + 1:\n        out = out + i.to_text()\n    out")).to_equal("str:0123")
+        expect(rb_run("fn main() -> text:\n    var out = \"\"\n    var xs: [i64] = [1, 2, 3]\n    var es: [i64] = []\n    var os: [i64?] = [Some(1), Some(3)]\n    var ns: [i64?] = [Some(1), None]\n    for i in 0..xs.pop():\n        for j in 0..xs.len():\n            out = out + j.to_text()\n    out")).to_equal("str:010101")
+    it "both bounds are accessors: the start is read first":
+        expect(rb_run("fn main() -> text:\n    var out = \"\"\n    var xs: [i64] = [1, 2, 3]\n    var es: [i64] = []\n    var ys: [i64] = [10, 20, 30, 40, 50]\n    var ts: [text] = [\"a\", \"b\"]\n    for i in xs.first()..xs.last():\n        out = out + i.to_text()\n    out")).to_equal("str:12")
+        expect(rb_run("fn main() -> text:\n    var out = \"\"\n    var xs: [i64] = [1, 2, 3]\n    var ys: [i64] = [5, 2]\n    var es: [i64] = []\n    for i in ys.pop()..ys.pop():\n        out = out + i.to_text()\n    out = out + \"|{{ys.len()}}\"\n    out")).to_equal("str:234|0")
+        expect(rb_run("fn main() -> text:\n    var out = \"\"\n    var xs: [i64] = [1, 2, 3]\n    var ys: [i64] = [5, 2]\n    var es: [i64] = []\n    for i in xs.first()..xs.pop():\n        out = out + i.to_text()\n    out = out + \"|{{xs.len()}}\"\n    out")).to_equal("str:12|2")
+        expect(rb_run("fn main() -> text:\n    var out = \"\"\n    var xs: [i64] = [1, 2, 3]\n    var ys: [i64] = [5, 2]\n    var es: [i64] = []\n    for i in ys.pop()..=ys.pop():\n        out = out + i.to_text()\n    out")).to_equal("str:2345")
+        expect(rb_run("fn main() -> text:\n    var out = \"\"\n    var xs: [i64] = [1, 2, 3]\n    var es: [i64] = []\n    var os: [i64?] = [Some(1), Some(3)]\n    var ns: [i64?] = [Some(1), None]\n    for i in xs.pop()..xs.pop():\n        out = out + i.to_text()\n    out = out + \"|\"\n    out")).to_equal("str:|")
+    it "a range value and a comprehension":
+        expect(rb_run("fn main() -> text:\n    var out = \"\"\n    var xs: [i64] = [1, 2, 3]\n    var es: [i64] = []\n    var ys: [i64] = [10, 20, 30, 40, 50]\n    var ts: [text] = [\"a\", \"b\"]\n    val r = 0..xs.pop()\n    for i in r:\n        out = out + i.to_text()\n    out")).to_equal("str:012")
+        expect(rb_run("fn main() -> text:\n    var out = \"\"\n    var xs: [i64] = [1, 2, 3]\n    var es: [i64] = []\n    var os: [i64?] = [Some(1), Some(3)]\n    var ns: [i64?] = [Some(1), None]\n    val z = [i * 2 for i in 0..xs.pop()]\n    out = \"{{z.len()}}\"\n    out")).to_equal("str:3")
+        expect(rb_run("fn main() -> text:\n    var out = \"\"\n    var xs: [i64] = [1, 2, 3]\n    var es: [i64] = []\n    var os: [i64?] = [Some(1), Some(3)]\n    var ns: [i64?] = [Some(1), None]\n    val z = [i for i in xs.first()..4]\n    out = \"{{z.len()}}\"\n    out")).to_equal("str:3")
+        expect(rb_run("fn main() -> text:\n    var out = \"\"\n    var xs: [i64] = [1, 2, 3]\n    var ys: [i64] = [5, 2]\n    var es: [i64] = []\n    val z = [i for i in ys.pop()..ys.pop()]\n    out = \"{{z.len()}}|{{ys.len()}}\"\n    out")).to_equal("str:3|0")
+    it "plain integer bounds are unchanged":
+        expect(rb_run("fn main() -> text:\n    var out = \"\"\n    var xs: [i64] = [1, 2, 3]\n    var es: [i64] = []\n    var os: [i64?] = [Some(1), Some(3)]\n    var ns: [i64?] = [Some(1), None]\n    val n = 3\n    for i in 0..n:\n        out = out + i.to_text()\n    out")).to_equal("str:012")
+        expect(rb_run("fn main() -> text:\n    var out = \"\"\n    var xs: [i64] = [1, 2, 3]\n    var es: [i64] = []\n    var os: [i64?] = [Some(1), Some(3)]\n    var ns: [i64?] = [Some(1), None]\n    for i in 1..=3:\n        out = out + i.to_text()\n    out")).to_equal("str:123")
+        expect(rb_run("fn main() -> text:\n    var out = \"\"\n    var xs: [i64] = [1, 2, 3]\n    var es: [i64] = []\n    var os: [i64?] = [Some(1), Some(3)]\n    var ns: [i64?] = [Some(1), None]\n    val p = xs.pop()\n    for i in 0..p:\n        out = out + i.to_text()\n    out")).to_equal("str:012")
+    it "an empty array stops in each place: bounded for, range value, open for (not the seed's nil read as 0)":
+        expect(rb_run("fn main() -> text:\n    var out = \"\"\n    var xs: [i64] = [1, 2, 3]\n    var es: [i64] = []\n    var ys: [i64] = [10, 20, 30, 40, 50]\n    var ts: [text] = [\"a\", \"b\"]\n    for i in 0..es.pop():\n        out = out + i.to_text()\n    out = out + \"|\"\n    out")).to_equal("err:pop on empty array")
+        expect(rb_run("fn main() -> text:\n    var out = \"\"\n    var xs: [i64] = [1, 2, 3]\n    var es: [i64] = []\n    var ys: [i64] = [10, 20, 30, 40, 50]\n    var ts: [text] = [\"a\", \"b\"]\n    for i in es.first()..2:\n        out = out + i.to_text()\n    out = out + \"|\"\n    out")).to_equal("err:first on empty array")
+        expect(rb_run("fn main() -> text:\n    var out = \"\"\n    var xs: [i64] = [1, 2, 3]\n    var es: [i64] = []\n    var os: [i64?] = [Some(1), Some(3)]\n    var ns: [i64?] = [Some(1), None]\n    val z = [i for i in 0..es.pop()]\n    out = \"{{z.len()}}\"\n    out")).to_equal("err:pop on empty array")
+        expect(rb_run("fn main() -> text:\n    var out = \"\"\n    var xs: [i64] = [1, 2, 3]\n    var es: [i64] = []\n    var os: [i64?] = [Some(1), Some(3)]\n    var ns: [i64?] = [Some(1), None]\n    for i in es.first()..:\n        if i > 3:\n            break\n        out = out + i.to_text()\n    out")).to_equal("err:first on empty array")
+    it "an open range from an accessor counts from the element, as from an integer":
+        expect(rb_run("fn main() -> text:\n    var out = \"\"\n    var xs: [i64] = [1, 2, 3]\n    var os: [i64?] = [Some(1), Some(3)]\n    for i in 1..:\n        if i > 3:\n            break\n        out = out + i.to_text()\n    out")).to_equal("str:123")
+        expect(rb_run("fn main() -> text:\n    var out = \"\"\n    var xs: [i64] = [1, 2, 3]\n    var os: [i64?] = [Some(1), Some(3)]\n    for i in xs.first()..:\n        out = out + i.to_text()\n        if i >= 3:\n            break\n    out")).to_equal("str:123")
+        expect(rb_run("fn main() -> text:\n    var out = \"\"\n    var xs: [i64] = [1, 2, 3]\n    var es: [i64] = []\n    var os: [i64?] = [Some(1), Some(3)]\n    var ns: [i64?] = [Some(1), None]\n    for i in xs.first()..:\n        if i > 3:\n            break\n        out = out + i.to_text()\n    out")).to_equal("str:123")
+    it "an element that is itself an option follows decision 34 (present opens, absent stops)":
+        expect(rb_run("fn main() -> text:\n    var out = \"\"\n    var xs: [i64] = [1, 2, 3]\n    var es: [i64] = []\n    var os: [i64?] = [Some(1), Some(3)]\n    var ns: [i64?] = [Some(1), None]\n    for i in 0..os.pop():\n        out = out + i.to_text()\n    out")).to_equal("str:012")
+        expect(rb_run("fn main() -> text:\n    var out = \"\"\n    var xs: [i64] = [1, 2, 3]\n    var es: [i64] = []\n    var os: [i64?] = [Some(1), Some(3)]\n    var ns: [i64?] = [Some(1), None]\n    for i in 0..ns.pop():\n        out = out + i.to_text()\n    out = out + \"|\"\n    out")).to_equal("err:unwrap called on None")
+        expect(rb_run("fn main() -> text:\n    var out = \"\"\n    var xs: [i64] = [1, 2, 3]\n    var es: [i64] = []\n    var os: [i64?] = [Some(1), Some(3)]\n    var ns: [i64?] = [Some(1), None]\n    val p: i64? = Some(3)\n    for i in 0..p:\n        out = out + i.to_text()\n    out")).to_equal("str:012")
