@@ -12,8 +12,8 @@
 #
 # Canonical tool sets (--tools):
 #   mcp           : simple_mcp_server, simple_lsp_mcp_server, serial_mcp, t32_mcp, t32_lsp_mcp
-#   core          : simple_mcp_server, simple_lsp_mcp_server, simple_test_runner,
-#                   simple_build_runner, simple_interpreter
+#   core          : simple_mcp_server, simple_lsp_mcp_server, simple-lsp,
+#                   simple_test_runner, simple_build_runner, simple_interpreter
 #   caret         : caret, caret_suite, cs
 #   devhub        : devhub
 #   caret_devhub  : caret, caret_suite, cs, devhub
@@ -26,9 +26,9 @@
 #                   libsimple_tooling_kernel, libsimple_smux
 #   macos_sandbox : macos_sandbox_worker, macos_sandbox_host
 #   all           : real in-tree SDK/core/MCP/extended/ide_libs
-#                   (simple_mcp_server, simple_lsp_mcp_server, simple_test_runner,
-#                    simple_build_runner, simple_interpreter, spm, simple_lint,
-#                    simple_doc_coverage, serial_mcp, sj,
+#                   (simple_mcp_server, simple_lsp_mcp_server, simple-lsp,
+#                    simple_test_runner, simple_build_runner, simple_interpreter,
+#                    spm, simple_lint, simple_doc_coverage, serial_mcp, sj,
 #                    cmm_lsp, t32_mcp, t32_lsp_mcp, t32_cli + ide_libs; excludes
 #                    moved split-repo apps such as llm_caret, browser, ide,
 #                    devhub, dev_server, which remain available via explicit
@@ -42,7 +42,7 @@ DEFAULT_SOURCE_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd -P)
 
 ALL_PLATFORMS="linux-x86_64 linux-aarch64 linux-riscv64 windows-x86_64 windows-aarch64 windows-x86_64-msvc darwin-arm64 darwin-x86_64 freebsd-x86_64 freebsd-aarch64 freebsd-riscv64"
 MCP_TOOLS="simple_mcp_server,simple_lsp_mcp_server,serial_mcp,t32_mcp,t32_lsp_mcp"
-CORE_TOOLS="simple_mcp_server,simple_lsp_mcp_server,simple_test_runner,simple_build_runner,simple_interpreter,spm"
+CORE_TOOLS="simple_mcp_server,simple_lsp_mcp_server,simple-lsp,simple_test_runner,simple_build_runner,simple_interpreter,spm"
 CARET_TOOLS="caret,caret_suite,cs"
 DEVHUB_TOOLS="devhub"
 CARET_DEVHUB_TOOLS="caret,caret_suite,cs,devhub"
@@ -50,7 +50,7 @@ IDE_LIB_TOOLS="libsimple_editor,libsimple_gui,libsimple_skia,libsimple_tooling_k
 CARET_SUITE_TOOLS="caret_suite,cs"
 CARET_SUITE_FULL_TOOLS="caret,caret_suite,cs,smux,ide,editor,svim,devhub,spm,simple_browser,$IDE_LIB_TOOLS"
 MACOS_SANDBOX_TOOLS="macos_sandbox_worker,macos_sandbox_host"
-ALL_TOOLS="simple_mcp_server,simple_lsp_mcp_server,simple_test_runner,simple_build_runner,simple_interpreter,spm,simple_lint,simple_doc_coverage,serial_mcp,sj,cmm_lsp,t32_mcp,t32_lsp_mcp,t32_cli,$IDE_LIB_TOOLS"
+ALL_TOOLS="simple_mcp_server,simple_lsp_mcp_server,simple-lsp,simple_test_runner,simple_build_runner,simple_interpreter,spm,simple_lint,simple_doc_coverage,serial_mcp,sj,cmm_lsp,t32_mcp,t32_lsp_mcp,t32_cli,$IDE_LIB_TOOLS"
 
 usage() {
   cat <<'EOF'
@@ -274,6 +274,11 @@ resolve_tool() {
     simple_lsp_mcp_server)
       TOOL_ENTRY="src/app/simple_lsp_mcp/main.spl"
       TOOL_KIND="mcp"
+      ;;
+    simple-lsp|simple_lsp_server)
+      # `simple lsp` launches this sibling executable directly instead of compiling ~780 modules from source.
+      TOOL_ENTRY="src/app/lsp/main.spl"
+      TOOL_KIND="lsp"
       ;;
     simple_test_runner)
       TOOL_ENTRY="src/app/test_runner_new/main.spl"
@@ -749,6 +754,10 @@ run_selftest() {
     resolve_tool "${_pair%%:*}" && [ "$TOOL_ENTRY" = "${_pair#*:}" ] && [ "$TOOL_KIND" = cli ] || {
       echo "SELFTEST FAIL: ${_pair%%:*} must build ${_pair#*:} (got ${TOOL_ENTRY:-none})" >&2; exit 1; }
   done
+  case ",$ALL_TOOLS," in *,simple-lsp,*) ;; *) echo "SELFTEST FAIL: simple-lsp missing from ALL_TOOLS" >&2; exit 1 ;; esac
+  case ",$CORE_TOOLS," in *,simple-lsp,*) ;; *) echo "SELFTEST FAIL: simple-lsp missing from CORE_TOOLS" >&2; exit 1 ;; esac
+  resolve_tool simple-lsp && [ "$TOOL_ENTRY" = "src/app/lsp/main.spl" ] && [ "$TOOL_KIND" = lsp ] || {
+    echo "SELFTEST FAIL: simple-lsp must build src/app/lsp/main.spl as lsp (got ${TOOL_ENTRY:-none}/${TOOL_KIND:-none})" >&2; exit 1; }
   for _pair in windows-mingw:windows_main windows-msvc:windows_main linux:main; do
     (T_FAMILY=${_pair%%:*}; resolve_tool simple_build_runner; [ "$TOOL_ENTRY" = "src/app/buildrunner/${_pair#*:}.spl" ]) || {
       echo "SELFTEST FAIL: simple_build_runner for ${_pair%%:*} is not built from ${_pair#*:}.spl" >&2; exit 1; }
@@ -763,6 +772,7 @@ run_selftest() {
   printf '%s\n' "$_dry_lin" | grep -Fq 'LIBRARY_UNITS=0' || { echo "SELFTEST FAIL: missing linux LIBRARY_UNITS=0 default" >&2; exit 1; }
   printf '%s\n' "$_dry_lin" | grep -Fq 'TOOL_ARTIFACT=simple_mcp_server' || { echo "SELFTEST FAIL: missing simple_mcp_server" >&2; exit 1; }
   printf '%s\n' "$_dry_lin" | grep -Fq 'TOOL_ARTIFACT=simple_lsp_mcp_server' || { echo "SELFTEST FAIL: missing simple_lsp_mcp_server" >&2; exit 1; }
+  printf '%s\n' "$_dry_lin" | grep -Fq 'TOOL_ARTIFACT=simple-lsp' || { echo "SELFTEST FAIL: missing simple-lsp" >&2; exit 1; }
   printf '%s\n' "$_dry_lin" | grep -Fq 'TOOL_ARTIFACT=simple_test_runner' || { echo "SELFTEST FAIL: missing simple_test_runner" >&2; exit 1; }
   _dry_fw0_err=0
   sh "$0" --platform linux-x86_64 --compiler /bin/true --out "$_st_tmp/fw0-refused" --tools core --file-workers=0 --dry-run >/dev/null 2>&1 || _dry_fw0_err=$?
@@ -788,7 +798,7 @@ run_selftest() {
   _dry_mac=$(sh "$0" --platform darwin-arm64 --compiler /bin/true --out "$_st_tmp/mac" --tools all --dry-run)
   printf '%s\n' "$_dry_mac" | grep -Fq 'TARGET_TRIPLE=aarch64-apple-darwin' || { echo "SELFTEST FAIL: missing darwin-arm64 triple" >&2; exit 1; }
   for _in_tree_art in \
-    simple_mcp_server simple_lsp_mcp_server simple_test_runner simple_build_runner \
+    simple_mcp_server simple_lsp_mcp_server simple-lsp simple_test_runner simple_build_runner \
     simple_interpreter spm serial_mcp sj cmm_lsp t32_mcp t32_lsp_mcp t32_cli \
     libsimple_editor.a libsimple_gui.a libsimple_skia.a libsimple_tooling_kernel.a libsimple_smux.a; do
     printf '%s\n' "$_dry_mac" | grep -Fqx "TOOL_ARTIFACT=$_in_tree_art" || {
@@ -995,7 +1005,7 @@ EOF
   grep -Fqx 'tool_ok_count: 2' "$_end" && grep -Fqx 'tool_fail_count: 0' "$_end" &&
     grep -Fqx 'tool_total_count: 2' "$_end" && grep -Fqx 'overall_status: ok' "$_end" || {
     echo "SELFTEST FAIL: completed receipt must report 2 of 2 tools, ok" >&2; exit 1; }
-  echo "PASS — cross-compile-platform-tools selftest (11 platforms, 19 in-tree tools/libs in all + opt-in presets + dry-run + darwin env + per-tool receipt verified)"
+  echo "PASS — cross-compile-platform-tools selftest (11 platforms, 20 in-tree tools/libs in all + opt-in presets + dry-run + darwin env + per-tool receipt verified)"
   exit 0
 }
 
