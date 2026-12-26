@@ -987,6 +987,12 @@ pub(super) fn process_imports_and_assignments(
                     impl_methods,
                 )?;
             }
+            Node::AopAdvice(advice) => {
+                if !in_entry_unit {
+                    let funcs = init_functions.view(local_functions);
+                    crate::interpreter::interpreter_call::aop_runtime::register_module_advice(advice, funcs)?;
+                }
+            }
             Node::ExportUseStmt(export_stmt) => {
                 init_classes_cache = None;
                 process_export_stmt(

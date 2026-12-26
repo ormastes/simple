@@ -1498,6 +1498,7 @@ fn is_flattened_owned_statement(node: &Node) -> bool {
     match node {
         Node::Expression(Expr::String(_)) => false,
         Node::Assignment(_)
+        | Node::AopAdvice(_)
         | Node::If(_)
         | Node::For(_)
         | Node::While(_)

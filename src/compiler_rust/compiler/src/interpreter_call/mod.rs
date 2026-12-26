@@ -999,6 +999,37 @@ pub(crate) fn module_functions(
 /// `namespace.name(args)` for a module `namespace`; `None` when it is none
 /// (`module_functions`).
 #[allow(clippy::too_many_arguments)]
+/// Execute a resolved function call with AOP `before` / `after_*` interception.
+///
+/// Shared by every user-function call path (`m.f()`, P4 overload/import-bound
+/// dispatch, `Value::Function` dispatch, and P5 flat dispatch) so cross-module
+/// advice cannot be bypassed by overload resolution or qualified calls.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_with_aop(
+    func: &FunctionDef,
+    env: &mut Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+    impl_methods: &ImplMethods,
+    run: impl FnOnce(
+        &mut Env,
+        &mut HashMap<String, Arc<FunctionDef>>,
+        &mut HashMap<String, Arc<ClassDef>>,
+    ) -> Result<Value, CompileError>,
+) -> Result<Value, CompileError> {
+    if core::aop_runtime::has_advice() {
+        if let Some(denial) = core::aop_runtime::run_before(func, env, functions, classes, enums, impl_methods)? {
+            return Ok(denial);
+        }
+        let result = run(env, functions, classes)?;
+        core::aop_runtime::run_after(func, &result, env, functions, classes, enums, impl_methods)?;
+        Ok(result)
+    } else {
+        run(env, functions, classes)
+    }
+}
+
 pub(crate) fn call_module_function(
     namespace: &str,
     name: &str,
@@ -1015,7 +1046,11 @@ pub(crate) fn call_module_function(
     // A bare-name call spelled `m.f()`: same visibility rule.
     gate_private_call(&candidates[0].name, &candidates[0])?;
     if candidates.len() == 1 {
-        return core::exec_function(&candidates[0], args, env, functions, classes, enums, impl_methods, None).map(Some);
+        let func = &candidates[0];
+        return run_with_aop(func, env, functions, classes, enums, impl_methods, |env, functions, classes| {
+            core::exec_function(func, args, env, functions, classes, enums, impl_methods, None)
+        })
+        .map(Some);
     }
     let (values, places) = core::evaluate_arguments_with_places(args, env, functions, classes, enums, impl_methods)?;
     // The values are in the order of the call, so named ones do not rank.
@@ -1035,17 +1070,19 @@ pub(crate) fn call_module_function(
                 .cloned()
         })
         .unwrap_or_else(|| Arc::clone(&candidates[0]));
-    core::exec_function_with_values_and_writeback(
-        &func,
-        values,
-        places,
-        args,
-        env,
-        functions,
-        classes,
-        enums,
-        impl_methods,
-    )
+    run_with_aop(&func, env, functions, classes, enums, impl_methods, |env, functions, classes| {
+        core::exec_function_with_values_and_writeback(
+            &func,
+            values,
+            places,
+            args,
+            env,
+            functions,
+            classes,
+            enums,
+            impl_methods,
+        )
+    })
     .map(Some)
 }
 
@@ -1890,7 +1927,11 @@ pub(crate) fn call_value_as_callable_once(
             // only at flat-function dispatch misses nested functions entirely.
             let intercept = core::aop_runtime::has_advice();
             if intercept {
-                core::aop_runtime::run_before(&def, env, functions, classes, enums, impl_methods)?;
+                if let Some(denial) =
+                    core::aop_runtime::run_before(&def, env, functions, classes, enums, impl_methods)?
+                {
+                    return Ok(Some(denial));
+                }
             }
             let result = match pre.take() {
                 Some((values, places)) => core::exec_function_with_values_and_captured_env(
@@ -2187,17 +2228,19 @@ pub(crate) fn evaluate_identifier_user_call(
                 // name), not the call-site spelling.
                 gate_private_call(&func.name, &func)?;
                 let dsl = (!env.is_local(name)).then(|| bdd::begin_spec_dsl_def(&func)).flatten();
-                let call_res = core::exec_function_with_values_and_writeback(
-                    &func,
-                    evaluated_args,
-                    arg_places,
-                    args,
-                    env,
-                    functions,
-                    classes,
-                    enums,
-                    impl_methods,
-                );
+                let call_res = run_with_aop(&func, env, functions, classes, enums, impl_methods, |env, functions, classes| {
+                    core::exec_function_with_values_and_writeback(
+                        &func,
+                        evaluated_args,
+                        arg_places,
+                        args,
+                        env,
+                        functions,
+                        classes,
+                        enums,
+                        impl_methods,
+                    )
+                });
                 return bdd::finish_spec_dsl_def(args, dsl, call_res);
             }
             // Own-module definitions first: `FUNCTION_OVERLOADS` is keyed by
@@ -2331,17 +2374,19 @@ pub(crate) fn evaluate_identifier_user_call(
                     );
                 }
                 let dsl = (!env.is_local(name)).then(|| bdd::begin_spec_dsl_def(&func)).flatten();
-                let call_res = core::exec_function_with_values_and_writeback(
-                    &func,
-                    evaluated_args,
-                    arg_places,
-                    args,
-                    env,
-                    functions,
-                    classes,
-                    enums,
-                    impl_methods,
-                );
+                let call_res = run_with_aop(&func, env, functions, classes, enums, impl_methods, |env, functions, classes| {
+                    core::exec_function_with_values_and_writeback(
+                        &func,
+                        evaluated_args,
+                        arg_places,
+                        args,
+                        env,
+                        functions,
+                        classes,
+                        enums,
+                        impl_methods,
+                    )
+                });
                 return bdd::finish_spec_dsl_def(args, dsl, call_res);
             }
             pre_evaluated = Some((evaluated_args, arg_places));
@@ -2462,14 +2507,7 @@ pub(crate) fn evaluate_identifier_user_call(
             ),
             None => core::exec_function(&func, args, env, functions, classes, enums, impl_methods, None),
         };
-        let call_res = if has_advice {
-            core::aop_runtime::run_before(&func, env, functions, classes, enums, impl_methods)?;
-            let result = run(env, functions, classes)?;
-            core::aop_runtime::run_after(&func, &result, env, functions, classes, enums, impl_methods)?;
-            Ok(result)
-        } else {
-            run(env, functions, classes)
-        };
+        let call_res = run_with_aop(&func, env, functions, classes, enums, impl_methods, run);
         return bdd::finish_spec_dsl_def(args, dsl, call_res);
     }
 
@@ -2870,16 +2908,18 @@ pub(crate) fn evaluate_call(
                         // Qualifying a private fn does not make it visible.
                         gate_private_call(&def.name, &def)?;
                         let mut captured_env_clone = Env::clone(&captured_env);
-                        return core::exec_function_with_captured_env(
-                            &def,
-                            args,
-                            env,
-                            &mut captured_env_clone,
-                            functions,
-                            classes,
-                            enums,
-                            impl_methods,
-                        );
+                        return run_with_aop(&def, env, functions, classes, enums, impl_methods, |env, functions, classes| {
+                            core::exec_function_with_captured_env(
+                                &def,
+                                args,
+                                env,
+                                &mut captured_env_clone,
+                                functions,
+                                classes,
+                                enums,
+                                impl_methods,
+                            )
+                        });
                     }
                     if let Value::Constructor { class_name } = func_val {
                         if let Some(ns_class_def) =
@@ -3088,21 +3128,25 @@ pub(crate) fn evaluate_call(
             if let Some(func) = caller_bound_function(field, functions) {
                 // A bare-name call spelled `m.f()`: same visibility rule.
                 gate_private_call(&func.name, &func)?;
-                return core::exec_function(&func, args, env, functions, classes, enums, impl_methods, None);
+                return run_with_aop(&func, env, functions, classes, enums, impl_methods, |env, functions, classes| {
+                    core::exec_function(&func, args, env, functions, classes, enums, impl_methods, None)
+                });
             } else if classes.contains_key(field) {
                 return core::instantiate_class(field, args, env, functions, classes, enums, impl_methods);
             } else if let Some(Value::Function { def, captured_env, .. }) = env.get(field).cloned() {
                 let mut captured_env_clone = Env::clone(&captured_env);
-                return core::exec_function_with_captured_env(
-                    &def,
-                    args,
-                    env,
-                    &mut captured_env_clone,
-                    functions,
-                    classes,
-                    enums,
-                    impl_methods,
-                );
+                return run_with_aop(&def, env, functions, classes, enums, impl_methods, |env, functions, classes| {
+                    core::exec_function_with_captured_env(
+                        &def,
+                        args,
+                        env,
+                        &mut captured_env_clone,
+                        functions,
+                        classes,
+                        enums,
+                        impl_methods,
+                    )
+                });
             }
 
             // Cross-module fallback for FieldAccess: the module-qualified class

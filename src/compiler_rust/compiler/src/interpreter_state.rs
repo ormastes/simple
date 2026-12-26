@@ -1872,6 +1872,9 @@ pub fn clear_interpreter_state() {
     crate::interpreter::interpreter_call::clear_plain_method_self_writes();
     CURRENT_EXEC_MODULE.with(|cell| *cell.borrow_mut() = None);
 
+    // Clear AOP advice rules
+    crate::interpreter::interpreter_call::aop_runtime::clear_advice();
+
     // Clear DI singletons
     DI_SINGLETONS.with(|cell| cell.borrow_mut().clear());
 
