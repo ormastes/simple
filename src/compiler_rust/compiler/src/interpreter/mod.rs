@@ -31,6 +31,7 @@ pub(crate) use interpreter_state::{
     debug_call_stack_snapshot, field_access_debug_enabled, note_enum_payload_function, note_enum_payload_function_opt,
 };
 pub use interpreter_state::{
+    UNLISTED_SELECTIVE_IMPORT_TAG,
     flatten_statement_owner_marker,
     tag_flattened_statement_carrier,
     check_execution_limit,
@@ -80,6 +81,7 @@ pub(crate) use interpreter_state::{
     FLATTEN_MODULE_OWNER_ATTR_PREFIX, FLATTEN_STATEMENT_OWNER_MARKER_PREFIX, tag_function_module_owner, report_globals_census, owned_globals_snapshot,
     owned_global, owned_global_present, owner_has_globals, steal_owned_global, set_owned_global, seed_owner_globals, is_flattened_owner, FLATTENED_OWNERS,
     reset_owned_globals_from_initial, owner_bindings, owner_glob_sources, record_owner_binding, record_owner_binding_layer, record_owner_glob_binding,
+    record_selective_import_source, lexical_exec_owner, is_bound_imported_global, check_unlisted_selective_global,
     reset_eval_unit_functions, note_eval_unit_function, note_active_eval_owner, is_active_eval_owner,
     GENERIC_TYPE_BINDINGS, GenericTypeBindingsGuard, PendingCallGenerics, PendingCallGenericsGuard,
     push_method_call_generics, push_method_call_generics_with_method, take_pending_call_generics,

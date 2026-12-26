@@ -1924,7 +1924,16 @@ fn try_assign_module_global_index(
         let owner = crate::interpreter::CURRENT_EXEC_MODULE
             .with(|cell| cell.borrow().clone())
             .unwrap_or_else(|| Arc::from("<entry>"));
-        crate::interpreter::set_owned_global(&owner, container_name, updated, false);
+        let (target_owner, target_name) = if crate::interpreter::owned_global(&owner, container_name).is_some() {
+            (owner, container_name.to_string())
+        } else if let Some((bound_owner, bound_name)) = crate::interpreter::owner_bindings(&owner)
+            .and_then(|b| b.get(container_name).map(std::borrow::Cow::into_owned))
+        {
+            (bound_owner, bound_name)
+        } else {
+            (owner, container_name.to_string())
+        };
+        crate::interpreter::set_owned_global(&target_owner, &target_name, updated, false);
         if env.scope().is_some() {
             env.refresh_scope(crate::interpreter::owned_globals_snapshot());
         }
@@ -2253,8 +2262,12 @@ pub(crate) fn exec_assignment(
         None
     };
     if let Expr::Identifier(name) = &assign.target {
+        if !env.is_local(name) {
+            crate::interpreter::check_unlisted_selective_global(name, env)?;
+        }
         // Check if this is a first-time assignment (implicit declaration)
-        let is_first_assignment = !env.contains_key(name);
+        let is_first_assignment =
+            !env.contains_key(name) && !crate::interpreter::is_bound_imported_global(name, env);
 
         let is_const = CONST_NAMES.with(|cell| cell.borrow().contains(name));
         if is_const {
@@ -2480,6 +2493,9 @@ pub(crate) fn exec_assignment(
         crate::interpreter::interpreter_call::note_receiver_field_replacement(&assign.target, env, Some(&value));
         // Get the object name (must be an identifier for now)
         if let Expr::Identifier(obj_name) = receiver.as_ref() {
+            if !env.is_local(obj_name) {
+                crate::interpreter::check_unlisted_selective_global(obj_name, env)?;
+            }
             if forward_field_setter(obj_name, field, &value, env, functions, classes, enums, impl_methods)? {
                 return Ok(Control::Next);
             }
@@ -3024,6 +3040,9 @@ pub(crate) fn exec_assignment(
 
         // Case 1: Plain identifier: arr[i] = value
         if let Expr::Identifier(container_name) = receiver.as_ref() {
+            if !env.is_local(container_name) {
+                crate::interpreter::check_unlisted_selective_global(container_name, env)?;
+            }
             // Same-file module variables live in both the evaluation env and
             // MODULE_GLOBALS. Identifier reads deliberately treat
             // MODULE_GLOBALS as authoritative for a non-local binding (see

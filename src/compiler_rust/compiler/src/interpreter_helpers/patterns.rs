@@ -1332,22 +1332,37 @@ pub(crate) fn handle_method_call_with_self_update(
 /// pre-write value. An unknown executing module is the entry script, whose
 /// store is `"<entry>"`.
 pub(crate) fn sync_flat_global(name: &str, value: &Value) {
-    let present = crate::interpreter::MODULE_GLOBALS.with(|cell| cell.borrow().contains_key(name));
-    if !present {
-        return;
-    }
-    crate::interpreter::MODULE_GLOBALS.with(|cell| {
-        cell.borrow_mut().insert(name.to_string(), value.clone());
-    });
     // No executing module = the entry script's own top-level code (incl. a
-    // spec `it` block), whose functions own the `"<entry>"` store. Skipping
-    // it left that store at the value the frame's last call-out published,
-    // so every later write was invisible to the entry script's functions.
-    // `create == false`: only a name already global in that store is written.
+    // spec `it` block), whose functions own the `"<entry>"` store. Follow an
+    // explicit or glob import binding when the executing module does not own
+    // `name` itself so top-level writes to listed/aliased imported globals
+    // reach the defining module's store.
     let owner = crate::interpreter::CURRENT_EXEC_MODULE
         .with(|cell| cell.borrow().clone())
         .unwrap_or_else(|| std::sync::Arc::from("<entry>"));
-    crate::interpreter::set_owned_global(&owner, name, value.clone(), false);
+    let (target_owner, target_name) = if crate::interpreter::owned_global(&owner, name).is_some() {
+        (owner, name.to_string())
+    } else if let Some((bound_owner, bound_name)) = crate::interpreter::owner_bindings(&owner)
+        .and_then(|b| b.get(name).map(std::borrow::Cow::into_owned))
+    {
+        (bound_owner, bound_name)
+    } else {
+        (owner, name.to_string())
+    };
+    let owned_present = crate::interpreter::owned_global(&target_owner, &target_name).is_some();
+    let flat_present = crate::interpreter::MODULE_GLOBALS.with(|cell| cell.borrow().contains_key(name));
+    if !flat_present && !owned_present {
+        return;
+    }
+    crate::interpreter::MODULE_GLOBALS.with(|cell| {
+        let mut globals = cell.borrow_mut();
+        globals.insert(name.to_string(), value.clone());
+        if target_name != name && globals.contains_key(&target_name) {
+            globals.insert(target_name.clone(), value.clone());
+        }
+    });
+    // `create == false`: only a name already global in that store is written.
+    crate::interpreter::set_owned_global(&target_owner, &target_name, value.clone(), false);
 }
 
 /// Park the global stores' copies of a module-global array and drop the frame's

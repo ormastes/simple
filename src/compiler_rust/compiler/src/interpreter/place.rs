@@ -96,6 +96,9 @@ pub(crate) fn resolve_place(
 ) -> Result<Option<Place>, CompileError> {
     match expr {
         Expr::Identifier(name) => {
+            if !env.is_local(name) {
+                crate::interpreter::check_unlisted_selective_global(name, env)?;
+            }
             if env.contains_key(name) {
                 Ok(Some(Place {
                     root: name.clone(),

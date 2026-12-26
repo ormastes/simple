@@ -2849,6 +2849,7 @@ impl Lowerer {
         super::validation::validate_no_duplicate_impl_methods(ast_module)?;
         // Same-named globals of different flattened modules get owner-exact
         // symbols before any registration (see `flatten_global_owner.rs`).
+        self.flatten_all_global_owners = super::flatten_global_owner::all_global_owners(&ast_module.items);
         self.flatten_const_literals = super::flatten_global_owner::const_literal_census(&ast_module.items);
         let qualified = self.qualify_flattened_globals(ast_module);
         let ast_module: &Module = qualified.as_ref().unwrap_or(ast_module);
@@ -3429,6 +3430,7 @@ impl Lowerer {
         super::validation::validate_no_duplicate_impl_methods(ast_module)?;
         // Same-named globals of different flattened modules get owner-exact
         // symbols before any registration (see `flatten_global_owner.rs`).
+        self.flatten_all_global_owners = super::flatten_global_owner::all_global_owners(&ast_module.items);
         self.flatten_const_literals = super::flatten_global_owner::const_literal_census(&ast_module.items);
         let qualified = self.qualify_flattened_globals(ast_module);
         let ast_module: &Module = qualified.as_ref().unwrap_or(ast_module);

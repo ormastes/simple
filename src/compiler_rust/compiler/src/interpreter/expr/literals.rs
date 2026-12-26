@@ -320,6 +320,9 @@ pub(super) fn eval_literal_expr(
             if let Some(enum_name) = crate::interpreter::block_enum_uninitialized_named(env, name) {
                 return Err(crate::interpreter::block_enum_uninitialized_error(enum_name));
             }
+            if !env.is_local(name) {
+                crate::interpreter::check_unlisted_selective_global(name, env)?;
+            }
             // Imported globals can change during a nested call, so refresh only
             // bindings with exact owner provenance at the point of each read.
             if let Some(val) = env.get(name) {
@@ -394,6 +397,13 @@ pub(super) fn eval_literal_expr(
                             .unwrap_or_else(|| Arc::from("<entry>"));
                         if let Some(live) = crate::interpreter::owned_global(&owner, name) {
                             return Ok(Some(live));
+                        }
+                        if let Some((target_owner, target_name)) = crate::interpreter::owner_bindings(&owner)
+                            .and_then(|b| b.get(name).map(std::borrow::Cow::into_owned))
+                        {
+                            if let Some(live) = crate::interpreter::owned_global(&target_owner, &target_name) {
+                                return Ok(Some(live));
+                            }
                         }
                     }
                     let live = MODULE_GLOBALS.with(|cell| cell.borrow().get(name).cloned());
@@ -488,6 +498,18 @@ pub(super) fn eval_literal_expr(
                 }));
             }
             // Check module-level globals (for functions accessing module-level let mut variables)
+            if env.scope().is_none() {
+                let owner = crate::interpreter::CURRENT_EXEC_MODULE
+                    .with(|cell| cell.borrow().clone())
+                    .unwrap_or_else(|| Arc::from("<entry>"));
+                if let Some((target_owner, target_name)) = crate::interpreter::owner_bindings(&owner)
+                    .and_then(|b| b.get(name).map(std::borrow::Cow::into_owned))
+                {
+                    if let Some(live) = crate::interpreter::owned_global(&target_owner, &target_name) {
+                        return Ok(Some(live));
+                    }
+                }
+            }
             let global_val = MODULE_GLOBALS.with(|cell| cell.borrow().get(name).cloned());
             if let Some(val) = global_val {
                 return Ok(Some(val));

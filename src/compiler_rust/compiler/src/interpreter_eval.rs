@@ -424,6 +424,9 @@ pub(crate) fn record_resolved_import_binding(importer: &str, local_name: &str, s
     }
     let importer: Arc<str> = Arc::from(importer);
     let glob = local_name == "*";
+    if !glob {
+        crate::interpreter::record_selective_import_source(Arc::clone(&importer), Arc::clone(&source_owner));
+    }
     for (local_name, binding) in entries {
         if glob {
             crate::interpreter::record_owner_glob_binding(Arc::clone(&importer), local_name, binding);
@@ -2282,33 +2285,34 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                                 // Group import: use module.{Item1, Item2}
                                 // Only add the specified items to env
                                 if let Value::Dict(exports) = &value {
+                                    if let Some(owner) = &source_owner {
+                                        crate::interpreter::record_selective_import_source(
+                                            Arc::from("<entry>"),
+                                            Arc::clone(owner),
+                                        );
+                                    }
                                     // The entry's own import: bind each named item to its declaring
                                     // module under `<entry>`, the owner a call from the entry resolves
                                     // through (`use m.{Name}` of an enum several modules declare,
                                     // or of a class an already-loaded module's enum shares the
-                                    // name with).
+                                    // name with, or of a module global written at entry scope).
                                     let mut bind_entry = |local: &str, source_name: &str, imported: &Value| -> Result<(), CompileError> {
                                         bind_trait(local, imported);
-                                        let binds = match imported {
-                                            Value::EnumType { .. } => true,
-                                            Value::Constructor { .. } => true,
-                                            // A named free-function import binds for
-                                            // import-bound call resolution, exactly like
-                                            // the flattened lane's import-binding
-                                            // markers: without it an entry-level
-                                            // selective import fell to the
-                                            // first-registered tie-break, which is
-                                            // registration-order dependent. Bug:
-                                            // seed_overload_owner_flattened_param_order_dependent_rejection_2026-12-06.
-                                            Value::Function { .. } => true,
-                                            _ => false,
-                                        };
-                                        if let (Some(owner), true) = (&source_owner, binds) {
-                                            selective.bind(local, owner, imported)?;
+                                        if let Some(owner) = &source_owner {
+                                            let binds_selective_fn = matches!(
+                                                imported,
+                                                Value::EnumType { .. } | Value::Constructor { .. } | Value::Function { .. }
+                                            );
+                                            if binds_selective_fn {
+                                                selective.bind(local, owner, imported)?;
+                                            }
+                                            let resolved_binding = crate::interpreter::owner_bindings(owner)
+                                                .and_then(|b| b.get(source_name).map(std::borrow::Cow::into_owned))
+                                                .unwrap_or_else(|| (Arc::clone(owner), source_name.to_owned()));
                                             crate::interpreter::record_owner_binding(
                                                 Arc::from("<entry>"),
                                                 local.to_owned(),
-                                                (Arc::clone(owner), source_name.to_owned()),
+                                                resolved_binding,
                                             );
                                         }
                                         Ok(())
@@ -2404,6 +2408,16 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                                         }
                                         if let Value::Function { def, .. } = export_value {
                                             crate::interpreter::insert_global_fn(&mut functions, name.clone(), Arc::clone(def));
+                                        }
+                                        if let Some(owner) = &source_owner {
+                                            let binding = crate::interpreter::owner_bindings(owner)
+                                                .and_then(|b| b.get(name).map(std::borrow::Cow::into_owned))
+                                                .unwrap_or_else(|| (Arc::clone(owner), name.clone()));
+                                            crate::interpreter::record_owner_glob_binding(
+                                                Arc::from("<entry>"),
+                                                name.clone(),
+                                                binding,
+                                            );
                                         }
                                         bind_trait(name, export_value);
                                         let export_value = live_flattened_export(
