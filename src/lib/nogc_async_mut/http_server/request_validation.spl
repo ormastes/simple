@@ -33,6 +33,8 @@ use std.security.audit_log.{log_security_event}
 
 val MAX_HEADER_SIZE: i64 = 8192
 val MAX_URI_SIZE: i64 = 8192
+val MAX_HEADER_COUNT: i64 = 100
+val MAX_TOTAL_HEADER_BYTES: i64 = 65536
 
 # ============================================================================
 # Handler
@@ -112,11 +114,26 @@ pub fn contains_crlf(input: text) -> bool:
         return true
     false
 
+fn _contains_forbidden_ctrl(input: text) -> bool:
+    """True when text contains C0 control bytes (other than HTAB) or DEL."""
+    val n = input.byte_len()
+    var i = 0
+    while i < n:
+        val code = input.byte_at(i).to_i64()
+        if (code < 32 and code != 9) or code == 127:
+            return true
+        i = i + 1
+    false
+
 pub fn validate_headers(headers: [(text, text)]) -> text:
-    """Validate all headers for size and content.
+    """Validate all headers for count, total bytes, per-header size, and content.
 
     Returns empty string if valid, or error reason if invalid.
     """
+    if headers.len() > MAX_HEADER_COUNT:
+        return "too many headers: ({headers.len()})"
+
+    var total_bytes: i64 = 0
     for header in headers:
         val name = header.0
         val value = header.1
@@ -131,6 +148,10 @@ pub fn validate_headers(headers: [(text, text)]) -> text:
         if contains_crlf(name) or contains_crlf(value):
             return "CRLF injection in header: {name}"
 
+        # Reject C0 control bytes (except HTAB) and DEL.
+        if _contains_forbidden_ctrl(name) or _contains_forbidden_ctrl(value):
+            return "control character in header: {name}"
+
         # Check header value size
         if value.len() > MAX_HEADER_SIZE:
             return "header too large: {name} ({value.len()} bytes)"
@@ -138,6 +159,10 @@ pub fn validate_headers(headers: [(text, text)]) -> text:
         # Check header name size
         if name.len() > MAX_HEADER_SIZE:
             return "header name too large: ({name.len()} bytes)"
+
+        total_bytes = total_bytes + name.byte_len() + value.byte_len()
+        if total_bytes > MAX_TOTAL_HEADER_BYTES:
+            return "total header bytes too large: ({total_bytes} bytes)"
 
     ""
 

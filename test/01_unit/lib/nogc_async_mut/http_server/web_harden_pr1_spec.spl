@@ -1,0 +1,264 @@
+"""PR 1 regression specs for async HTTP server hardening and memory bounds.
+
+Covers:
+- RateLimitStore bounded eviction under peer flood & zero-budget fail-closed
+- ResponseCache total-byte bound & oversized entry rejection
+- MiddlewarePipeline priority ordering & short-circuit across repeated runs
+- access_log sanitization against CR/LF/control/ESC log injection
+- HttpRequestParser request-line token/control rejection & oversized head cap
+- request_validation total header count, total bytes, and C0/DEL rejection
+- h2_request_headers C0/DEL rejection (HTAB allowed)
+- H2Connection SETTINGS/WINDOW_UPDATE RFC 9113 bounds
+- simple_web_server CLI strict loopback validation
+"""
+
+use std.spec
+use std.http_server.types.{
+    HttpRequestData, HttpResponseData, ServerConfig, Phase, PhaseResult,
+    default_server_config, default_response_data
+}
+use std.http_server.rate_limit.{RateLimitConfig, RateLimitStore, rate_limit_handler}
+use std.http_server.response_cache.{ResponseCache}
+use std.http_server.middleware.{MiddlewarePipeline}
+use std.http_server.access_log.{format_log_entry, format_log_entry_with_status}
+use std.http_server.parser.{HttpRequestParser}
+use std.http_server.request_validation.{validate_headers}
+use std.http_server.response.{with_default_security_headers}
+use std.http_server.h2_request_headers.{h2_validate_request_headers}
+use std.http_server.h2_connection.{H2Connection}
+use std.common.hpack.encoder.{HpackHeader}
+use std.http.h2.h2_frame.{
+    H2Frame, H2SettingsFrame, H2Setting, H2WindowUpdateFrame,
+    H2_SETTINGS_MAX_FRAME_SIZE, H2_SETTINGS_INITIAL_WINDOW_SIZE
+}
+use app.simple_web_server.cli.{parse_hosted_web_cli}
+
+fn _make_req(method: text, path: text, peer: text, headers: [(text, text)]) -> HttpRequestData:
+    HttpRequestData(
+        method: method,
+        path: path,
+        query: "",
+        version: "HTTP/1.1",
+        headers: headers,
+        body: "",
+        params: {},
+        peer_addr: peer
+    )
+
+fn _status_of(result: PhaseResult) -> i64:
+    match result:
+        PhaseResult.Error(code, _): code
+        PhaseResult.Respond(code, _, _, _): code
+        _: 0
+
+fn _h2_valid_headers() -> [HpackHeader]:
+    [
+        HpackHeader(name: ":method", value: "GET"),
+        HpackHeader(name: ":scheme", value: "https"),
+        HpackHeader(name: ":path", value: "/"),
+        HpackHeader(name: ":authority", value: "example.com")
+    ]
+
+describe "web hardening PR 1":
+    it "fails closed when rate limit budget is zero or negative":
+        val cfg = RateLimitConfig(
+            requests_per_window: 0,
+            window_ms: 60000,
+            burst_size: 0,
+            exempt_paths: []
+        )
+        var store = RateLimitStore.new()
+        val status = _status_of(rate_limit_handler(
+            _make_req("GET", "/", "198.51.100.1", []),
+            default_server_config(),
+            cfg,
+            store
+        ))
+        expect(status).to_equal(429)
+
+    it "keeps RateLimitStore bounded under a unique-peer flood":
+        val cfg = RateLimitConfig(
+            requests_per_window: 5,
+            window_ms: 60000,
+            burst_size: 0,
+            exempt_paths: []
+        )
+        var store = RateLimitStore.with_max_peers(4)
+        var i = 0
+        while i < 12:
+            val peer = "10.0.0.{i}"
+            val _ = rate_limit_handler(
+                _make_req("GET", "/", peer, []),
+                default_server_config(),
+                cfg,
+                store
+            )
+            i = i + 1
+        expect(store.peers.len()).to_equal(4)
+        expect(store.tokens.len()).to_equal(4)
+        expect(store.last_refill_ms.len()).to_equal(4)
+        expect(store.find_peer("10.0.0.11") >= 0).to_equal(true)
+        # Updating an existing peer works in place and enforces the limit
+        expect(_status_of(rate_limit_handler(_make_req("GET", "/", "10.0.0.11", []), default_server_config(), cfg, store))).to_equal(0)
+        expect(_status_of(rate_limit_handler(_make_req("GET", "/", "10.0.0.11", []), default_server_config(), cfg, store))).to_equal(0)
+        expect(_status_of(rate_limit_handler(_make_req("GET", "/", "10.0.0.11", []), default_server_config(), cfg, store))).to_equal(0)
+        expect(_status_of(rate_limit_handler(_make_req("GET", "/", "10.0.0.11", []), default_server_config(), cfg, store))).to_equal(0)
+        expect(_status_of(rate_limit_handler(_make_req("GET", "/", "10.0.0.11", []), default_server_config(), cfg, store))).to_equal(429)
+
+    it "rejects oversized entries in ResponseCache without exceeding default byte cap":
+        var cache = ResponseCache.create(128)
+        cache.put("/keep", "small", 5, 1)
+        # 20 MiB declared size exceeds the 16 MiB default byte budget
+        cache.put("/huge", "x", 20 * 1024 * 1024, 2)
+        expect(cache.get("/huge")).to_be_nil()
+        expect(cache.get("/keep")).to_equal(Some("small"))
+
+        var bounded = ResponseCache.create_bounded(10, 10)
+        bounded.put("/a", "123456", 6, 1)
+        bounded.put("/b", "123456", 6, 2)
+        expect(bounded.get("/a")).to_be_nil()
+        expect(bounded.get("/b")).to_equal(Some("123456"))
+        expect(bounded.current_bytes).to_equal(6)
+        bounded.invalidate("/b")
+        expect(bounded.current_bytes).to_equal(0)
+
+    it "caps oversized single-chunk HTTP/1 head before UTF-8 conversion":
+        var p = HttpRequestParser.with_limits(64, 4, 64, 1024)
+        val huge_no_end = "GET /" + "a".repeat(1024)
+        val res = p.feed(huge_no_end)
+        expect(res.is_err()).to_equal(true)
+        expect(p.error_message).to_start_with("431")
+
+    it "sanitizes control characters and quotes in access logs":
+        val req = _make_req(
+            "GET",
+            "/ok\r\n127.0.0.1 \"FAKE\x1b[31m",
+            "192.0.2.1\n",
+            []
+        )
+        val line = format_log_entry(req)
+        val line_status = format_log_entry_with_status(req, 200, 5)
+        expect(line.contains("\n")).to_equal(false)
+        expect(line.contains("\r")).to_equal(false)
+        expect(line.contains("\x1b")).to_equal(false)
+        expect(line_status.contains("\n")).to_equal(false)
+        expect(line_status.contains("\r")).to_equal(false)
+        expect(line_status.contains("\x1b")).to_equal(false)
+
+    it "rejects invalid method tokens and control chars in HTTP/1 request line":
+        var p1 = HttpRequestParser.new()
+        expect(p1.feed("G\tET / HTTP/1.1\r\nHost: a\r\n\r\n").is_err()).to_equal(true)
+
+        var p2 = HttpRequestParser.new()
+        expect(p2.feed("BAD/METHOD / HTTP/1.1\r\nHost: a\r\n\r\n").is_err()).to_equal(true)
+
+        var p3 = HttpRequestParser.new()
+        expect(p3.feed("GET /ok?a=1\nX:2 HTTP/1.1\r\nHost: a\r\n\r\n").is_err()).to_equal(true)
+
+        var p4 = HttpRequestParser.new()
+        expect(p4.feed("GET /ok\r/bad HTTP/1.1\r\nHost: a\r\n\r\n").is_err()).to_equal(true)
+
+    it "rejects oversized header count, total bytes, and C0/DEL in request_validation":
+        var many: [(text, text)] = []
+        var i = 0
+        while i < 101:
+            many.push(("X-H-{i}", "v"))
+            i = i + 1
+        expect(validate_headers(many) != "").to_equal(true)
+
+        val big_val = "a".repeat(8000)
+        var bulky: [(text, text)] = []
+        var j = 0
+        while j < 10:
+            bulky.push(("X-B-{j}", big_val))
+            j = j + 1
+        expect(validate_headers(bulky) != "").to_equal(true)
+
+        expect(validate_headers([("X-Ctrl", "ok\x01bad")]) != "").to_equal(true)
+        expect(validate_headers([("X-Del", "ok\x7fbad")]) != "").to_equal(true)
+        expect(validate_headers([("X-Tab", "ok\tgood")])).to_equal("")
+
+    it "rejects C0 control bytes and DEL in HTTP/2 request header values":
+        var bad1 = _h2_valid_headers()
+        bad1.push(HpackHeader(name: "x-test", value: "a\x01b"))
+        expect(h2_validate_request_headers(bad1).valid).to_equal(false)
+
+        var bad2 = _h2_valid_headers()
+        bad2.push(HpackHeader(name: "x-test", value: "a\x0bb"))
+        expect(h2_validate_request_headers(bad2).valid).to_equal(false)
+
+        var bad3 = _h2_valid_headers()
+        bad3.push(HpackHeader(name: "x-test", value: "a\x7fb"))
+        expect(h2_validate_request_headers(bad3).valid).to_equal(false)
+
+        var good_tab = _h2_valid_headers()
+        good_tab.push(HpackHeader(name: "x-test", value: "a\tb"))
+        expect(h2_validate_request_headers(good_tab).valid).to_equal(true)
+
+    it "rejects invalid HTTP/2 SETTINGS_MAX_FRAME_SIZE and negative INITIAL_WINDOW_SIZE":
+        var c1 = H2Connection.new(10, "127.0.0.1:1234", 0)
+        val _ = c1.dispatch_frame(H2Frame.Settings(H2SettingsFrame(
+            flags: 0,
+            settings: [H2Setting(identifier: H2_SETTINGS_MAX_FRAME_SIZE, value: 100)]
+        )))
+        expect(c1.goaway_sent).to_equal(true)
+
+        var c2 = H2Connection.new(11, "127.0.0.1:1234", 0)
+        val _ = c2.dispatch_frame(H2Frame.Settings(H2SettingsFrame(
+            flags: 0,
+            settings: [H2Setting(identifier: H2_SETTINGS_MAX_FRAME_SIZE, value: 20000000)]
+        )))
+        expect(c2.goaway_sent).to_equal(true)
+
+        var c3 = H2Connection.new(12, "127.0.0.1:1234", 0)
+        val _ = c3.dispatch_frame(H2Frame.Settings(H2SettingsFrame(
+            flags: 0,
+            settings: [H2Setting(identifier: H2_SETTINGS_INITIAL_WINDOW_SIZE, value: -1)]
+        )))
+        expect(c3.goaway_sent).to_equal(true)
+
+    it "rejects zero or negative HTTP/2 WINDOW_UPDATE increments":
+        var c0 = H2Connection.new(20, "127.0.0.1:1234", 0)
+        val _ = c0.dispatch_frame(H2Frame.WindowUpdate(H2WindowUpdateFrame(
+            stream_id: 0,
+            increment: 0
+        )))
+        expect(c0.goaway_sent).to_equal(true)
+
+    it "strictly validates loopback hosts before allowing plaintext in simple_web_server CLI":
+        expect(parse_hosted_web_cli(["--listen", "127.0.0.1:8080"]).valid()).to_equal(true)
+        expect(parse_hosted_web_cli(["--listen", "localhost:8080"]).valid()).to_equal(true)
+        expect(parse_hosted_web_cli(["--listen", "[::1]:8080"]).valid()).to_equal(true)
+        expect(parse_hosted_web_cli(["--listen", "127.foo.example.com:8080"]).valid()).to_equal(false)
+        expect(parse_hosted_web_cli(["--listen", "127.0.0.1.evil.com:8080"]).valid()).to_equal(false)
+        expect(parse_hosted_web_cli(["--listen", "127.999.0.1:8080"]).valid()).to_equal(false)
+
+    it "preserves middleware priority order across repeated runs":
+        var pipeline = MiddlewarePipeline.new()
+        pipeline.add(Phase.Read, 10, "low", \req, cfg: PhaseResult.Continue)
+        pipeline.add(Phase.Read, 50, "mid", \req, cfg: PhaseResult.Error(403, "mid"))
+        pipeline.add(Phase.Read, 100, "high", \req, cfg: PhaseResult.Continue)
+        val req = _make_req("GET", "/", "127.0.0.1", [])
+        val cfg = default_server_config()
+        expect(_status_of(pipeline.run_phase(Phase.Read, req, cfg))).to_equal(403)
+        pipeline.add(Phase.Read, 200, "highest", \req, cfg: PhaseResult.Error(429, "top"))
+        expect(_status_of(pipeline.run_phase(Phase.Read, req, cfg))).to_equal(429)
+
+    it "applies default security headers without duplicating handler overrides":
+        var resp = default_response_data(200, "OK", "hello")
+        resp.headers.push(("X-Frame-Options", "SAMEORIGIN"))
+        val secured = with_default_security_headers(resp, true)
+        var frame_count = 0
+        var hsts_count = 0
+        var nosniff_count = 0
+        for h in secured.headers:
+            if h.0.lower() == "x-frame-options":
+                frame_count = frame_count + 1
+                expect(h.1).to_equal("SAMEORIGIN")
+            if h.0.lower() == "strict-transport-security":
+                hsts_count = hsts_count + 1
+            if h.0.lower() == "x-content-type-options":
+                nosniff_count = nosniff_count + 1
+        expect(frame_count).to_equal(1)
+        expect(hsts_count).to_equal(1)
+        expect(nosniff_count).to_equal(1)
