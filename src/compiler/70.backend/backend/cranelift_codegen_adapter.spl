@@ -32,7 +32,9 @@ use compiler.common.dependency.visibility.{Visibility}
 use std.nogc_sync_mut.sffi.codegen.*
 use compiler.mir.mir_instruction_support.{mir_operand_const_int}
 use compiler.backend.common.mir_inst_variant_name.{mir_instkind_variant_name}
-use compiler.backend.jit_extern_resolution.{jit_module_extern_errors, jit_callee_names, jit_refused_import_errors, jit_i64_entry_error}
+use compiler.backend.jit_extern_resolution.{
+    jit_module_extern_errors, jit_callee_names, jit_refused_import_errors, jit_i64_entry_error,
+    jit_modules_extern_errors, jit_modules_callee_names, jit_modules_refused_import_errors}
 use std.nogc_sync_mut.io.file_ops.{file_delete}
 use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
 use std.nogc_async_mut.io.time_ops.{time_now_unix_micros}
@@ -447,6 +449,134 @@ pub fn cranelift_jit_run_main(module: MirModule) -> Result<i64, text>:
     if entry == 0:
         cranelift_free_module(cl_module)
         return Err("E-JIT-ENTRY: no native address for main of {module.name}")
+    val result = cranelift_call_function_ptr(entry, 0, 0)
+    cranelift_free_module(cl_module)
+    Ok(result)
+
+fn declare_multi_module_jit_statics(cl_module: i64, modules: [MirModule]) -> ([Dict<i64, CraneliftGlobalBinding>], bool):
+    # Declare each non-external static once by its owner-qualified link name
+    # (`__simple_global_{static_.name}`), then map every module's local
+    # `SymbolId.id` (both defining and external declarations) to that shared
+    # data handle. This avoids SymbolId collisions across separately lowered
+    # MIR modules while linking cross-module statics directly in-module.
+    var data_by_name: Dict<text, i64> = {}
+    for module in modules:
+        for static_ in mir_module_statics_sorted(module):
+            if static_.is_external:
+                continue
+            if data_by_name.has(static_.name):
+                continue
+            if not cranelift_static_init_supported(static_):
+                print "[cranelift] unsupported module static '{static_.name}' (non-scalar type or non-const init)"
+                return ([], false)
+            val initial_bits = cranelift_static_init_bits_value(static_)
+            val name = "__simple_global_{static_.name}"
+            val alignment = cranelift_static_alignment(static_)
+            if alignment <= 0:
+                print "[cranelift] invalid module static alignment for '{name}': {static_.alignment}"
+                return ([], false)
+            val handle = cranelift_declare_global_data_with_metadata(
+                cl_module, name, mir_type_to_cl(static_.type_), initial_bits,
+                cranelift_static_linkage(static_), alignment)
+            if handle == 0:
+                print "[cranelift] declare_global_data failed for '{name}'"
+                return ([], false)
+            data_by_name[static_.name] = handle
+
+    var per_module: [Dict<i64, CraneliftGlobalBinding>] = []
+    for module in modules:
+        var handles: Dict<i64, CraneliftGlobalBinding> = {}
+        for static_ in mir_module_statics_sorted(module):
+            if not data_by_name.has(static_.name):
+                print "[cranelift] unbound module static '{static_.name}' in '{module.name}'"
+                return ([], false)
+            handles[static_.symbol.id] = CraneliftGlobalBinding(
+                data_handle: data_by_name[static_.name], accessor_handle: 0)
+        per_module.push(handles)
+    (per_module, true)
+
+pub fn cranelift_jit_run_modules(modules: [MirModule]) -> Result<i64, text>:
+    """Link and execute a multi-module MIR closure in one host JIT module.
+
+    The entry module is `modules[modules.len() - 1]` (matching
+    `ordered_jit_mir_modules_v1`). All non-`main` functions and all statics
+    across the closure are declared and linked together before finalize;
+    non-entry `main` functions are skipped so only the entry's `main` runs."""
+    if modules.len() == 0:
+        return Err("E-JIT-MODULE: no modules provided for JIT execution")
+    if modules.len() == 1:
+        return cranelift_jit_run_main(modules[0])
+
+    val refusals = jit_modules_extern_errors(modules)
+    if refusals.len() > 0:
+        return Err(refusals.join("; "))
+    val entry_module = modules[modules.len() - 1]
+    val entry_error = jit_i64_entry_error(entry_module)
+    if entry_error != "":
+        return Err(entry_error)
+
+    val cl_module = cranelift_new_module(entry_module.name, CL_TARGET_HOST)
+    if cl_module == 0:
+        return Err("E-JIT-MODULE: the Cranelift provider refused a host JIT module for {entry_module.name}")
+    val (per_module_globals, statics_ok) = declare_multi_module_jit_statics(cl_module, modules)
+    if not statics_ok:
+        cranelift_free_module(cl_module)
+        return Err("E-JIT-STATICS: failed to declare statics for JIT closure ending in {entry_module.name}")
+
+    cl_import_ledger_begin(cl_module, jit_modules_callee_names(modules, MirCallOrigin.Foreign))
+    var func_handles: Dict<text, i64> = {}
+    var mi = 0
+    while mi < modules.len():
+        val is_entry = mi == modules.len() - 1
+        for func in mir_module_functions_sorted(modules[mi]):
+            if func.name == "main" and not is_entry:
+                continue
+            if func_handles.has(func.name):
+                if func.is_comdat:
+                    continue
+                val _ignored = cl_import_ledger_end()
+                cranelift_free_module(cl_module)
+                return Err("E-JIT-DUPLICATE-SYMBOL: {func.name} (module {modules[mi].name})")
+            val emit_name = cl_function_emit_name(func.name)
+            val sig = build_signature(func.signature, is_entry and func.name == "main")
+            val handle = cranelift_declare_function(cl_module, emit_name, sig, cranelift_function_linkage(func))
+            func_handles[func.name] = handle
+        mi = mi + 1
+
+    var compiled_funcs: Dict<text, bool> = {}
+    var failed_function = ""
+    mi = 0
+    while mi < modules.len() and failed_function == "":
+        val is_entry = mi == modules.len() - 1
+        val module_globals = per_module_globals[mi]
+        for func in mir_module_functions_sorted(modules[mi]):
+            if func.name == "main" and not is_entry:
+                continue
+            if compiled_funcs.has(func.name):
+                continue
+            compiled_funcs[func.name] = true
+            if not compile_function(cl_module, func, func_handles, module_globals, true):
+                failed_function = func.name
+                break
+        mi = mi + 1
+
+    val ledger = cl_import_ledger_end()
+    var unbound: [text] = ledger.abi_errors
+    for refusal in jit_modules_refused_import_errors(modules, ledger.refused):
+        unbound = unbound.push(refusal)
+    if unbound.len() > 0:
+        cranelift_free_module(cl_module)
+        return Err(unbound.join("; "))
+    if failed_function != "":
+        cranelift_free_module(cl_module)
+        return Err("E-JIT-COMPILE: failed to compile function {failed_function}")
+    if cranelift_finalize_module(cl_module) == 0:
+        cranelift_free_module(cl_module)
+        return Err("E-JIT-FINALIZE: the Cranelift provider rejected {entry_module.name}")
+    val entry = cranelift_get_function_ptr(cl_module, cl_function_emit_name("main"))
+    if entry == 0:
+        cranelift_free_module(cl_module)
+        return Err("E-JIT-ENTRY: no native address for main of {entry_module.name}")
     val result = cranelift_call_function_ptr(entry, 0, 0)
     cranelift_free_module(cl_module)
     Ok(result)
