@@ -1,4 +1,5 @@
-use app.llm_dashboard.data.types.{AgentNode, LLMProvider}
+use app.llm_dashboard.data.types.{AgentActivity, AgentNode, LLMProvider, provider_from_text}
+use app.llm_dashboard.data.jsonl_parser.{DashboardEvent, event_to_activity}
 
 pub class AgentTree:
     agents: {text: AgentNode}
@@ -67,5 +68,61 @@ pub class AgentTree:
         val node = AgentNode.new(agent_id, provider, model)
         self.agents[agent_id] = node
         node
+
+    me update_from_event(event: DashboardEvent):
+        """Update agent state and token totals from a parsed dashboard event."""
+        match event:
+            DashboardEvent.SessionStart(session_id, model, provider_name, timestamp):
+                val provider = provider_from_text(provider_name)
+                var node = self.ensure_agent(session_id, provider, model)
+                if provider_name != "":
+                    node.provider = provider
+                if model != "":
+                    node.model = model
+                node.last_active = timestamp
+                self.agents[session_id] = node
+            DashboardEvent.ToolCall(agent_id, tool_name, args, timestamp):
+                var node = self.ensure_agent(agent_id, LLMProvider.Claude, "")
+                node.activity = event_to_activity(event)
+                node.last_active = timestamp
+                self.agents[agent_id] = node
+            DashboardEvent.AgentSpawn(parent_id, child_id, description, prompt, timestamp):
+                var parent = self.ensure_agent(parent_id, LLMProvider.Claude, "")
+                parent.activity = AgentActivity.SubAgentSpawn(child_id)
+                parent.last_active = timestamp
+                self.agents[parent_id] = parent
+                var child = self.ensure_agent(child_id, LLMProvider.Claude, "")
+                child.parent_id = parent_id
+                self.agents[child_id] = child
+            DashboardEvent.AssistantMessage(agent_id, input_tokens, output_tokens, cache_read, cache_create, timestamp):
+                var node = self.ensure_agent(agent_id, LLMProvider.Claude, "")
+                node.activity = AgentActivity.Thinking
+                node.input_tokens = node.input_tokens + input_tokens
+                node.output_tokens = node.output_tokens + output_tokens
+                node.cache_read_tokens = node.cache_read_tokens + cache_read
+                node.cache_create_tokens = node.cache_create_tokens + cache_create
+                node.last_active = timestamp
+                self.agents[agent_id] = node
+            DashboardEvent.UserMessage(agent_id, timestamp):
+                var node = self.ensure_agent(agent_id, LLMProvider.Claude, "")
+                node.last_active = timestamp
+                self.agents[agent_id] = node
+            DashboardEvent.SessionEnd(session_id, timestamp):
+                match self.get_agent(session_id):
+                    case Some(existing):
+                        var updated = existing
+                        updated.activity = AgentActivity.Finished
+                        updated.last_active = timestamp
+                        self.agents[session_id] = updated
+                    case None: pass_dn
+            DashboardEvent.Error(agent_id, message, timestamp):
+                match self.get_agent(agent_id):
+                    case Some(existing):
+                        var updated = existing
+                        updated.activity = AgentActivity.Error(message)
+                        updated.last_active = timestamp
+                        self.agents[agent_id] = updated
+                    case None: pass_dn
+            _: pass_dn
 
 export AgentTree

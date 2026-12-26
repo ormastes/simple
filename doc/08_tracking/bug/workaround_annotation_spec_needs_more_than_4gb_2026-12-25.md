@@ -1,5 +1,7 @@
 # workaround_annotation_format_spec has no result within 4 GB (2026-12-25)
 
+Status: verification_pending
+
 `test/01_unit/app/bug/workaround_annotation_format_spec.spl`, run alone on the Rust
 seed (`SIMPLE_JIT_SPEC_ENTRY=1 simple run <spec>`) under a memory limit of 4 GB:
 

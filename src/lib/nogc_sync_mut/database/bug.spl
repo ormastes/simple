@@ -31,7 +31,7 @@ use nogc_sync_mut.database.atomic.{FileLock}
 use nogc_sync_mut.database.wal.{WalEntryType, wal_entry_from_line, wal_entry_to_line}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_exists, file_read_regular_no_follow_bounded}
 use std.io_runtime.{read_file_text_result}
-use std.nogc_sync_mut.database.csm_seal.{csm_verify, csm_load_body, csm_strip_legacy_header, csm_seal_add, csm_seal_prune, csm_writer_algo, CSM_MISSING, CSM_CORRUPT}
+use std.nogc_sync_mut.database.csm_seal.{csm_verify, csm_load_body, csm_load_body_with_sidecars, csm_strip_legacy_header, csm_seal_add, csm_seal_prune, csm_writer_algo, CSM_MISSING, CSM_CORRUPT}
 use nogc_sync_mut.database.checker.{DbIssue, check_duplicate_ids, check_valid_column,
     check_required_fields, check_empty_required, check_file_refs, check_enum_values, check_orphan_refs}
 use std.common.database.bug_tokens.{
@@ -74,7 +74,7 @@ export BugSeverity, BugStatus, Bug, BugStats, BugDatabase
 export BugFixClaim, bug_fix_claim_columns
 export BugVerifiedFixEvidenceV1, BugVerifiedFixOrdinalV1, BugVerifiedFixHistoryV1, bug_lifecycle_snapshot_v1
 export load_bug_database, load_bug_database_checked
-export merge_bug_database_shards_checked, bug_database_from_sdn
+export merge_bug_database_shards_checked, merge_bug_database_shards_readonly_checked, bug_database_from_sdn
 export bug_shard_dir, create_bug_database
 export severity_to_string, parse_severity
 export status_to_string, parse_status, bug_to_row
@@ -176,7 +176,17 @@ fn _bug_is_misplaced_log_row(cur_table: text, trimmed: text) -> bool:
 # `bug_investigation_logs` after `.csm` verification so the frozen file stays
 # untouched on disk.
 fn _bug_load_sdn_checked(path: text, retain: bool) -> SdnDatabase?:
-    if val Some(fast) = SdnDatabase.load_snapshot(path, retain):
+    _bug_load_sdn_checked_inner(path, retain, [], false)
+
+fn _bug_load_sdn_checked_with_sidecars(path: text, retain: bool, sidecars: [text]) -> SdnDatabase?:
+    _bug_load_sdn_checked_inner(path, retain, sidecars, true)
+
+fn _bug_load_sdn_checked_inner(path: text, retain: bool, sidecars: [text], use_prelisted: bool) -> SdnDatabase?:
+    val fast_opt = if use_prelisted:
+        SdnDatabase.load_snapshot_with_sidecars(path, retain, sidecars)
+    else:
+        SdnDatabase.load_snapshot(path, retain)
+    if val Some(fast) = fast_opt:
         return Some(fast)
     if not file_exists(path):
         return None
@@ -189,7 +199,10 @@ fn _bug_load_sdn_checked(path: text, retain: bool) -> SdnDatabase?:
         case Err(_): return None
     if raw_content == "":
         return None
-    val sealed_body = csm_load_body(path, raw_content)
+    val sealed_body = if use_prelisted:
+        csm_load_body_with_sidecars(path, raw_content, sidecars)
+    else:
+        csm_load_body(path, raw_content)
     if sealed_body.is_none():
         return None
     val normalized = (sealed_body ?? raw_content).replace("\r\n", "\n")
@@ -286,18 +299,32 @@ pub fn merge_bug_database_shards_checked(mut db: SdnDatabase, path: text) -> Res
     When `path` itself is a single shard (`.../db/<id>.sdn`), keep only that
     shard in memory instead of scanning sibling shards.
     """
+    _merge_bug_database_shards_inner(db, path, true)
+
+pub fn merge_bug_database_shards_readonly_checked(mut db: SdnDatabase, path: text) -> Result<BugDatabase, text>:
+    """Merge checked shards for read-only lookup without write-baseline copies.
+
+    Enforces the exact same seal, table, column, tombstone, and row-id checks
+    as `merge_bug_database_shards_checked`, while skipping raw shard snapshot
+    retention and per-bug save-baseline serialization.
+    """
+    _merge_bug_database_shards_inner(db, path, false)
+
+fn _merge_bug_database_shards_inner(mut db: SdnDatabase, path: text, retain: bool) -> Result<BugDatabase, text>:
     val shard_dir = bug_shard_dir(path)
     if _bug_is_single_shard_path(path):
         val observed = _bug_single_shard_observed(db, path)?
-        return Ok(BugDatabase(db: db, shard_dir: shard_dir, shard_baseline: _bug_shard_contents(db, shard_dir), shard_observed: observed))
+        val baseline = if retain: _bug_shard_contents(db, shard_dir) else: {}
+        return Ok(BugDatabase(db: db, shard_dir: shard_dir, shard_baseline: baseline, shard_observed: observed, readonly: not retain))
     if not is_dir(shard_dir):
         return Ok(bug_database_from_sdn(db))
-    val observed = _bug_merge_shards(db, shard_dir)?
-    Ok(BugDatabase(db: db, shard_dir: shard_dir, shard_baseline: _bug_shard_contents(db, shard_dir), shard_observed: observed))
+    val observed = _bug_merge_shards(db, shard_dir, retain)?
+    val baseline = if retain: _bug_shard_contents(db, shard_dir) else: {}
+    Ok(BugDatabase(db: db, shard_dir: shard_dir, shard_baseline: baseline, shard_observed: observed, readonly: not retain))
 
 # Wrap an in-memory SdnDatabase in single-file mode (fixtures, snapshots).
 pub fn bug_database_from_sdn(db: SdnDatabase) -> BugDatabase:
-    BugDatabase(db: db, shard_dir: "", shard_baseline: {}, shard_observed: {})
+    BugDatabase(db: db, shard_dir: "", shard_baseline: {}, shard_observed: {}, readonly: false)
 
 # ============================================================================
 # Per-bug shards — doc/05_design/infra/tracking/bug_db_shards.md
@@ -510,12 +537,37 @@ fn _bug_single_shard_observed(mut db: SdnDatabase, path: text) -> Result<Dict<te
     observed[id] = _BugShardSnapshot(sdn: db._published_snapshot, wal: db._snapshot_wal)
     Ok(observed)
 
+fn _bug_index_sidecars(entries: [text], shard_dir: text) -> Dict<text, [text]>:
+    var by_stem: Dict<text, [text]> = {}
+    for entry in entries:
+        val base = _bug_basename(entry)
+        if not base.ends_with(".csm"):
+            continue
+        val without_csm = base.substring(0, base.byte_len() - 4)
+        var dot = -1
+        var i = 0
+        while i < without_csm.byte_len():
+            if without_csm.byte_at(i) == 46:
+                dot = i
+            i = i + 1
+        if dot <= 0:
+            continue
+        val stem = without_csm.substring(0, dot)
+        val tag = without_csm.substring(dot + 1)
+        if tag.contains("_"):
+            var list: [text] = if by_stem.contains_key(stem): by_stem[stem] else: []
+            list.push(shard_dir + "/" + base)
+            by_stem[stem] = list
+    by_stem
+
 # Keep the physical snapshot that produced each shard's rows, alongside
 # the separate logical baseline used to decide which bugs are dirty.
-fn _bug_merge_shards(mut db: SdnDatabase, shard_dir: text) -> Result<Dict<text, _BugShardSnapshot>, text>:
+fn _bug_merge_shards(mut db: SdnDatabase, shard_dir: text, retain: bool) -> Result<Dict<text, _BugShardSnapshot>, text>:
     var observed: Dict<text, _BugShardSnapshot> = {}
+    val entries = dir_list_or_empty(shard_dir)
+    val sidecars_by_stem = _bug_index_sidecars(entries, shard_dir)
     var names: [text] = []
-    for entry in dir_list_or_empty(shard_dir):
+    for entry in entries:
         val base = _bug_basename(entry)
         if base.ends_with(".sdn"):
             names.push(base)
@@ -526,9 +578,16 @@ fn _bug_merge_shards(mut db: SdnDatabase, shard_dir: text) -> Result<Dict<text, 
         val id = name.slice(0, name.byte_len() - 4)
         shard_ids[id] = true
     _bug_remove_rows_batch(db, shard_ids)
+    # Accumulate incoming shard rows into flat per-table lists so merging
+    # thousands of shards does not clone/replace db.tables[tname] per shard.
+    var staged_names: [text] = []
+    var staged_cols: [[text]] = []
+    var staged_rows: [[SdnRow]] = []
+    var staged_idx: Dict<text, i64> = {}
     for name in names:
         val id = name.slice(0, name.byte_len() - 4)
-        val shard_opt = _bug_load_sdn_checked(bug_shard_path(shard_dir, id), true)
+        val sidecars: [text] = if sidecars_by_stem.contains_key(id): sidecars_by_stem[id] else: []
+        val shard_opt = _bug_load_sdn_checked_with_sidecars(bug_shard_path(shard_dir, id), retain, sidecars)
         val shard = match shard_opt:
             case Some(value): value
             case None:
@@ -536,7 +595,8 @@ fn _bug_merge_shards(mut db: SdnDatabase, shard_dir: text) -> Result<Dict<text, 
                 if conflict != "":
                     return Err("bug shard {name}: {conflict}")
                 return Err("bug shard {name}: unreadable, corrupt or stale #sdn-crc32 seal")
-        observed[id] = _BugShardSnapshot(sdn: shard._published_snapshot, wal: shard._snapshot_wal)
+        if retain:
+            observed[id] = _BugShardSnapshot(sdn: shard._published_snapshot, wal: shard._snapshot_wal)
         for (tname, t) in shard.tables:
             val typed: SdnTable = t
             if not allowed_tables.contains(tname):
@@ -545,14 +605,28 @@ fn _bug_merge_shards(mut db: SdnDatabase, shard_dir: text) -> Result<Dict<text, 
                 val rid = _bug_row_id(row)
                 if rid != id:
                     return Err("bug shard {name}: row id '{rid}' does not match the shard id (duplicate or misplaced bug row)")
-            var target: SdnTable = if db.tables.contains_key(tname): db.tables[tname] else: SdnTable.new(tname, typed.columns)
-            if target.columns != typed.columns:
+            if not staged_idx.contains_key(tname):
+                val existing_cols = if db.tables.contains_key(tname): db.tables[tname].columns else: typed.columns
+                if existing_cols != typed.columns:
+                    return Err("bug shard {name}: columns of {tname} differ from the legacy table")
+                val slot = staged_names.len()
+                staged_idx[tname] = slot
+                staged_names.push(tname)
+                staged_cols.push(existing_cols)
+                staged_rows.push([])
+            val slot = staged_idx[tname]
+            if staged_cols[slot] != typed.columns:
                 return Err("bug shard {name}: columns of {tname} differ from the legacy table")
-            var rows = target.rows
             for row in typed.rows:
-                rows.push(row)
-            target.rows = rows
-            db.tables[tname] = target
+                staged_rows[slot].push(row)
+    var s = 0
+    while s < staged_names.len():
+        val tname = staged_names[s]
+        var target: SdnTable = if db.tables.contains_key(tname): db.tables[tname] else: SdnTable.new(tname, staged_cols[s])
+        for row in staged_rows[s]:
+            target.rows.push(row)
+        db.tables[tname] = target
+        s = s + 1
     for name in allowed_tables:
         if db.tables.contains_key(name):
             var table: SdnTable = db.tables[name]
@@ -686,6 +760,7 @@ class BugDatabase:
     shard_dir: text                    # "" => single-file mode
     shard_baseline: Dict<text, text>   # bug id -> logical rows at load
     shard_observed: Dict<text, _BugShardSnapshot>
+    readonly: bool
 
     fn available_bug_tables() -> [text]:
         var tables: [text] = []
@@ -1296,6 +1371,8 @@ class BugDatabase:
         self.db.unstorable_cell()
 
     me _save(only_bug: BugIdV1?) -> bool:
+        if self.readonly:
+            return false
         if self.shard_dir == "":
             if only_bug.is_none():
                 return self.db.save()
