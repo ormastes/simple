@@ -1093,49 +1093,6 @@ EOF
 
   # 4. Tar symlink/hardlink safety: allow internal relative symlinks outside bin/,
   # reject escaping/absolute/bin/root-targeting/chained/traversing symlinks & hardlinks.
-  mkdir -p "$_st/tar-ok/pkg/bin" "$_st/tar-ok/pkg/src/app" "$_st/tar-ok/pkg/examples/10_tooling/trace32_tools/cmm_lsp"
-  make_mock_bin "$_st/tar-ok/pkg/bin/simple" "stage4"
-  ln -s "../../examples/10_tooling/trace32_tools/cmm_lsp" "$_st/tar-ok/pkg/src/app/cmm_lsp"
-  (cd "$_st/tar-ok" && tar -czf "$_st/ok-rel-symlink.tar.gz" pkg)
-  validate_tar_safety "$_st/ok-rel-symlink.tar.gz" >/dev/null 2>&1 || {
-    echo "SELFTEST FAIL: rejected benign internal relative symlink outside bin/" >&2
-    exit 1
-  }
-
-  mkdir -p "$_st/tar-esc/pkg/src/app"
-  ln -s "../../../etc/passwd" "$_st/tar-esc/pkg/src/app/escape"
-  (cd "$_st/tar-esc" && tar -czf "$_st/bad-esc-symlink.tar.gz" pkg)
-  if validate_tar_safety "$_st/bad-esc-symlink.tar.gz" >/dev/null 2>&1; then
-    echo "SELFTEST FAIL: accepted escaping symlink" >&2
-    exit 1
-  fi
-
-  mkdir -p "$_st/tar-abs/pkg/src/app"
-  ln -s "/etc/passwd" "$_st/tar-abs/pkg/src/app/abs"
-  (cd "$_st/tar-abs" && tar -czf "$_st/bad-abs-symlink.tar.gz" pkg)
-  if validate_tar_safety "$_st/bad-abs-symlink.tar.gz" >/dev/null 2>&1; then
-    echo "SELFTEST FAIL: accepted absolute symlink" >&2
-    exit 1
-  fi
-
-  mkdir -p "$_st/tar-bin/pkg/bin" "$_st/tar-bin/pkg/other"
-  printf 'x\n' > "$_st/tar-bin/pkg/other/simple"
-  ln -s "../other/simple" "$_st/tar-bin/pkg/bin/simple"
-  (cd "$_st/tar-bin" && tar -czf "$_st/bad-bin-symlink.tar.gz" pkg)
-  if validate_tar_safety "$_st/bad-bin-symlink.tar.gz" >/dev/null 2>&1; then
-    echo "SELFTEST FAIL: accepted symlink inside bin/" >&2
-    exit 1
-  fi
-
-  mkdir -p "$_st/tar-tobin/pkg/bin" "$_st/tar-tobin/pkg/src"
-  printf 'x\n' > "$_st/tar-tobin/pkg/bin/simple"
-  ln -s "../bin/simple" "$_st/tar-tobin/pkg/src/link"
-  (cd "$_st/tar-tobin" && tar -czf "$_st/bad-tobin-symlink.tar.gz" pkg)
-  if validate_tar_safety "$_st/bad-tobin-symlink.tar.gz" >/dev/null 2>&1; then
-    echo "SELFTEST FAIL: accepted symlink targeting bin/" >&2
-    exit 1
-  fi
-
   mkdir -p "$_st/tar-hl/pkg"
   printf 'x\n' > "$_st/tar-hl/pkg/a"
   ln "$_st/tar-hl/pkg/a" "$_st/tar-hl/pkg/b"
@@ -1145,13 +1102,73 @@ EOF
     exit 1
   fi
 
-  mkdir -p "$_st/tar-chain/pkg/src" "$_st/tar-chain/pkg/other"
-  ln -s "../other/b" "$_st/tar-chain/pkg/src/a"
-  ln -s "../src/x" "$_st/tar-chain/pkg/other/b"
-  (cd "$_st/tar-chain" && tar -czf "$_st/bad-chain-symlink.tar.gz" pkg)
-  if validate_tar_safety "$_st/bad-chain-symlink.tar.gz" >/dev/null 2>&1; then
-    echo "SELFTEST FAIL: accepted chained symlink" >&2
-    exit 1
+  _st_symlinks=1
+  printf 'x\n' > "$_st/symlink-probe-target"
+  if ! host_symlink "$_st/symlink-probe-target" "$_st/symlink-probe-link"; then
+    if [ "$(host_os 2>/dev/null || printf unknown)" = "windows" ]; then
+      _st_symlinks=0
+    else
+      echo "SELFTEST FAIL: host_symlink failed on non-windows host" >&2
+      exit 1
+    fi
+  fi
+
+  if [ "$_st_symlinks" -eq 1 ]; then
+    mkdir -p "$_st/tar-ok/pkg/bin" "$_st/tar-ok/pkg/src/app" "$_st/tar-ok/pkg/examples/10_tooling/trace32_tools/cmm_lsp"
+    make_mock_bin "$_st/tar-ok/pkg/bin/simple" "stage4"
+    host_symlink "../../examples/10_tooling/trace32_tools/cmm_lsp" "$_st/tar-ok/pkg/src/app/cmm_lsp"
+    (cd "$_st/tar-ok" && tar -czf "$_st/ok-rel-symlink.tar.gz" pkg)
+    validate_tar_safety "$_st/ok-rel-symlink.tar.gz" >/dev/null 2>&1 || {
+      echo "SELFTEST FAIL: rejected benign internal relative symlink outside bin/" >&2
+      exit 1
+    }
+
+    mkdir -p "$_st/tar-esc/pkg/src/app" "$_st/tar-esc/etc"
+    printf 'x\n' > "$_st/tar-esc/etc/passwd"
+    host_symlink "../../../etc/passwd" "$_st/tar-esc/pkg/src/app/escape"
+    (cd "$_st/tar-esc" && tar -czf "$_st/bad-esc-symlink.tar.gz" pkg)
+    if validate_tar_safety "$_st/bad-esc-symlink.tar.gz" >/dev/null 2>&1; then
+      echo "SELFTEST FAIL: accepted escaping symlink" >&2
+      exit 1
+    fi
+
+    mkdir -p "$_st/tar-abs/pkg/src/app"
+    printf 'x\n' > "$_st/tar-abs/outside"
+    _st_abs_target="$(cd "$_st/tar-abs" && pwd)/outside"
+    host_symlink "$_st_abs_target" "$_st/tar-abs/pkg/src/app/abs"
+    (cd "$_st/tar-abs" && tar -czf "$_st/bad-abs-symlink.tar.gz" pkg)
+    if validate_tar_safety "$_st/bad-abs-symlink.tar.gz" >/dev/null 2>&1; then
+      echo "SELFTEST FAIL: accepted absolute symlink" >&2
+      exit 1
+    fi
+
+    mkdir -p "$_st/tar-bin/pkg/bin" "$_st/tar-bin/pkg/other"
+    printf 'x\n' > "$_st/tar-bin/pkg/other/simple"
+    host_symlink "../other/simple" "$_st/tar-bin/pkg/bin/simple"
+    (cd "$_st/tar-bin" && tar -czf "$_st/bad-bin-symlink.tar.gz" pkg)
+    if validate_tar_safety "$_st/bad-bin-symlink.tar.gz" >/dev/null 2>&1; then
+      echo "SELFTEST FAIL: accepted symlink inside bin/" >&2
+      exit 1
+    fi
+
+    mkdir -p "$_st/tar-tobin/pkg/bin" "$_st/tar-tobin/pkg/src"
+    printf 'x\n' > "$_st/tar-tobin/pkg/bin/simple"
+    host_symlink "../bin/simple" "$_st/tar-tobin/pkg/src/link"
+    (cd "$_st/tar-tobin" && tar -czf "$_st/bad-tobin-symlink.tar.gz" pkg)
+    if validate_tar_safety "$_st/bad-tobin-symlink.tar.gz" >/dev/null 2>&1; then
+      echo "SELFTEST FAIL: accepted symlink targeting bin/" >&2
+      exit 1
+    fi
+
+    mkdir -p "$_st/tar-chain/pkg/src" "$_st/tar-chain/pkg/other"
+    printf 'x\n' > "$_st/tar-chain/pkg/src/x"
+    host_symlink "../src/x" "$_st/tar-chain/pkg/other/b"
+    host_symlink "../other/b" "$_st/tar-chain/pkg/src/a"
+    (cd "$_st/tar-chain" && tar -czf "$_st/bad-chain-symlink.tar.gz" pkg)
+    if validate_tar_safety "$_st/bad-chain-symlink.tar.gz" >/dev/null 2>&1; then
+      echo "SELFTEST FAIL: accepted chained symlink" >&2
+      exit 1
+    fi
   fi
 
   echo "PASS — deploy-gh-rc-local selftest (SHA-256 verified, PHASE=1/seed rejected, partial tools fallback, tampered digest fail-closed, tar symlink/hardlink checks)"
