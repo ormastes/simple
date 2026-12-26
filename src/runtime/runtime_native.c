@@ -1039,6 +1039,40 @@ SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_jit_entry_count(int64_t handle, int64_t m
     (void)handle; (void)module_id; (void)function_index;
     return -1;
 }
+/* Non-sandboxed JIT entries (tiered_jit.spl, jit_*_mixed.spl,
+   tiered_jit_manager.spl): refuse cleanly when no JIT provider is linked,
+   keeping W^X and baremetal/core-C builds linkable with non-JIT fallback. */
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_jit_create(void) {
+    return -1;
+}
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_jit_create_for_target(int64_t arch) {
+    (void)arch;
+    return -1;
+}
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_jit_backend_name(int64_t handle) {
+    (void)handle;
+    return spl_jit_sandbox_unavailable();
+}
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_jit_compile_source(int64_t handle, int64_t source) {
+    (void)handle; (void)source;
+    return spl_jit_sandbox_unavailable();
+}
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_jit_call_i64(int64_t handle, int64_t name, int64_t arg) {
+    (void)handle; (void)name; (void)arg;
+    return -1;
+}
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_jit_call_void(int64_t handle, int64_t name) {
+    (void)handle; (void)name;
+    return -1;
+}
+SPL_HOSTED_UNAVAILABLE_WEAK bool rt_jit_has_function(int64_t handle, int64_t name) {
+    (void)handle; (void)name;
+    return false;
+}
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_jit_cleanup(int64_t handle) {
+    (void)handle;
+    return -1;
+}
 
 #undef SPL_HOSTED_UNAVAILABLE_WEAK
 
