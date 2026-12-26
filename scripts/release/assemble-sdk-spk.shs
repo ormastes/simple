@@ -597,26 +597,45 @@ assemble_sdk() {
       fail_refuse "missing capability cap_runtime_stdlib: no libbackend_* library under --backends-dir '$_backends_dir'"
     _backends_source_revision="unknown"
     _backends_rev_seen=""
+    _backends_has_unknown=0
     _backends_status_files=$(find "$_backends_dir" -type f -name STATUS | LC_ALL=C sort)
     if [ -n "$_backends_status_files" ]; then
       _old_ifs=$IFS
+      _had_noglob=0
+      case $- in *f*) _had_noglob=1 ;; esac
+      set -f
       IFS='
 '
       for _bsf in $_backends_status_files; do
-        _b_revs=$(sed -n 's/^source_revision=[[:space:]]*//p' "$_bsf" | tr -d ' \t\r' | tr 'A-F' 'a-f' | sed '/^$/d' | sort -u)
-        for _b_rev in $_b_revs; do
-          if [ "$_b_rev" != "unknown" ]; then
-            if [ -n "$_backends_rev_seen" ] && [ "$_backends_rev_seen" != "$_b_rev" ]; then
-              IFS=$_old_ifs
-              fail_refuse "conflicting backend source_revision values in STATUS files under --backends-dir '$_backends_dir' ('$_backends_rev_seen' vs '$_b_rev')"
-            fi
-            _backends_rev_seen="$_b_rev"
+        _b_raw_lines=$(sed -n 's/^source_revision=//p' "$_bsf" | tr -d ' \t\r' | LC_ALL=C tr 'A-F' 'a-f' | LC_ALL=C sort -u)
+        if [ -z "$_b_raw_lines" ]; then
+          _backends_has_unknown=1
+        else
+          if LC_ALL=C grep -Eq '^source_revision=[[:space:]]*$' "$_bsf"; then
+            _backends_has_unknown=1
           fi
-        done
+          for _b_rev in $_b_raw_lines; do
+            [ -n "$_b_rev" ] || continue
+            if [ "$_b_rev" = "unknown" ]; then
+              _backends_has_unknown=1
+            else
+              if [ -n "$_backends_rev_seen" ] && [ "$_backends_rev_seen" != "$_b_rev" ]; then
+                IFS=$_old_ifs
+                [ "$_had_noglob" -eq 1 ] || set +f
+                fail_refuse "conflicting backend source_revision values in STATUS files under --backends-dir '$_backends_dir' ('$_backends_rev_seen' vs '$_b_rev')"
+              fi
+              _backends_rev_seen="$_b_rev"
+            fi
+          done
+        fi
       done
       IFS=$_old_ifs
+      [ "$_had_noglob" -eq 1 ] || set +f
     fi
     if [ -n "$_backends_rev_seen" ]; then
+      if [ "$_backends_has_unknown" -eq 1 ]; then
+        fail_refuse "incomplete backend library provenance: --backends-dir '$_backends_dir' mixes declared source_revision '$_backends_rev_seen' with missing or unknown STATUS entries"
+      fi
       _backends_source_revision="$_backends_rev_seen"
       if [ "$_backends_source_revision" != "$_source_revision" ]; then
         fail_refuse "backend library source_revision mismatch: STATUS declares '$_backends_source_revision' but SDK source_revision is '$_source_revision'"
@@ -1011,6 +1030,14 @@ EOF
     echo "SELFTEST FAIL: be_match: expected backends_source_revision: $_sha" >&2; exit 1; }
   st_assemble "backend library source_revision mismatch" "$_st_tmp/tools" --backends-dir "$_st_tmp/be_mismatch"
   st_assemble "conflicting backend source_revision" "$_st_tmp/tools" --backends-dir "$_st_tmp/be_conflict"
+  mkdir -p "$_st_tmp/be_mixed_files/a" "$_st_tmp/be_mixed_files/b" "$_st_tmp/be_mixed_single/simple-backends-1-linux-x86_64"
+  printf 'so\n' > "$_st_tmp/be_mixed_files/a/libbackend_c-x86_64-unknown-linux-gnu-v1.so"
+  printf 'source_revision=%s\nbackend_c=ok\n' "$_sha" > "$_st_tmp/be_mixed_files/a/STATUS"
+  printf 'backend_wasm=ok\n' > "$_st_tmp/be_mixed_files/b/STATUS"
+  st_assemble "incomplete backend library provenance" "$_st_tmp/tools" --backends-dir "$_st_tmp/be_mixed_files"
+  printf 'so\n' > "$_st_tmp/be_mixed_single/simple-backends-1-linux-x86_64/libbackend_c-x86_64-unknown-linux-gnu-v1.so"
+  printf 'source_revision=%s\nsource_revision=unknown\nbackend_c=ok\n' "$_sha" > "$_st_tmp/be_mixed_single/simple-backends-1-linux-x86_64/STATUS"
+  st_assemble "incomplete backend library provenance" "$_st_tmp/tools" --backends-dir "$_st_tmp/be_mixed_single"
   st_assemble "no libbackend_* library under" "$_st_tmp/tools" --backends-dir "$_st_tmp/be_none"
   # A STATUS file alone is not a runtime library.
   mkdir -p "$_st_tmp/lib_status/backends"; printf 'backend_c=failed\n' > "$_st_tmp/lib_status/backends/STATUS"
