@@ -4132,6 +4132,12 @@ impl Lowerer {
                 ctx.add_local("$with_resource".to_string(), resource_ty, Mutability::Immutable);
 
                 // Call __enter__
+                let enter_ret_ty = self.method_return_type_marking_guess(resource_ty, "__enter__");
+                let enter_ty = if enter_ret_ty != TypeId::VOID {
+                    enter_ret_ty
+                } else {
+                    resource_ty
+                };
                 let enter_call = HirExpr {
                     kind: HirExprKind::MethodCall {
                         receiver: Box::new(HirExpr {
@@ -4143,7 +4149,7 @@ impl Lowerer {
                         dispatch: DispatchMode::Dynamic,
                         generic_args: vec![],
                     },
-                    ty: resource_ty, // __enter__ returns self or similar type
+                    ty: enter_ty,
                 };
 
                 let mut stmts = vec![HirStmt::Let {
@@ -4155,10 +4161,10 @@ impl Lowerer {
                 // Optional binding: with resource as name
                 if let Some(name) = &with_stmt.name {
                     let name_idx = ctx.locals.len();
-                    ctx.add_local(name.clone(), resource_ty, Mutability::Immutable);
+                    ctx.add_local(name.clone(), enter_ty, Mutability::Immutable);
                     stmts.push(HirStmt::Let {
                         local_index: name_idx,
-                        ty: resource_ty,
+                        ty: enter_ty,
                         value: Some(enter_call),
                     });
                 } else {
