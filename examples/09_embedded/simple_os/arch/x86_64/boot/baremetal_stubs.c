@@ -1160,6 +1160,11 @@ char *strcat(char *dst, const char *src)
     return dst;
 }
 
+#define SIMPLEOS_STRING_PINNED 0x80
+
+/* Shared empty string object (immortal; refused by rt_string_free). */
+static RuntimeValue _shared_empty_string = 0;
+
 RuntimeValue rt_string_new(RuntimeValue data, RuntimeValue len_val)
 {
     /* Parameters are raw (untagged) per the Rust runtime ABI.
@@ -1172,11 +1177,9 @@ RuntimeValue rt_string_new(RuntimeValue data, RuntimeValue len_val)
        runtime. Text is immutable and never reclaimed here, so a poll loop that
        evaluates "" would otherwise exhaust the heap while idle. The object must
        come from _heap: _is_heap_string_val classifies text by that range (and
-       knows the letters above). Two
-       CPUs racing on first use at worst leave one extra object. */
-    static RuntimeValue shared_empty;
+       knows the letters above). */
     if (len == 0) {
-        RuntimeValue seen = __atomic_load_n(&shared_empty, __ATOMIC_ACQUIRE);
+        RuntimeValue seen = __atomic_load_n(&_shared_empty_string, __ATOMIC_ACQUIRE);
         if (seen) return seen;
     }
     RuntimeString *s = (RuntimeString *)rt_object_alloc(sizeof(RuntimeString) + (size_t)len + 1);
@@ -1188,7 +1191,16 @@ RuntimeValue rt_string_new(RuntimeValue data, RuntimeValue len_val)
     const char *src = (const char *)(uintptr_t)data;
     if (src && len > 0) __builtin_memcpy(s->data, src, (size_t)len);
     s->data[len] = '\0';
-    if (len == 0) __atomic_store_n(&shared_empty, ENCODE_PTR(s), __ATOMIC_RELEASE);
+    if (len == 0) {
+        RuntimeValue expected = 0;
+        RuntimeValue encoded = ENCODE_PTR(s);
+        if (!__atomic_compare_exchange_n(&_shared_empty_string, &expected, encoded,
+                                         0, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
+            free(s);
+            return expected;
+        }
+        return encoded;
+    }
     return ENCODE_PTR(s);
 }
 
@@ -1561,8 +1573,17 @@ RuntimeValue rt_strcat_tagged(RuntimeValue a, RuntimeValue b)
 
 int64_t rt_string_free(RuntimeValue value)
 {
-    (void)value;
-    return 0;
+    if (!IS_HEAP(value)) return 0;
+    if (value == __atomic_load_n(&_shared_empty_string, __ATOMIC_ACQUIRE)) return 0;
+    void *p = DECODE_PTR(value);
+    if (is_text_letter(p)) return 0;
+    if (!simpleos_reclaim_block(&_heap_state, p)) return 0;
+    if (!_is_heap_string_val(value)) return 0;
+    RuntimeString *s = (RuntimeString *)p;
+    if (s->hdr.gc_flags & SIMPLEOS_STRING_PINNED) return 0;
+    s->hdr.type = 0;
+    free(p);
+    return 1;
 }
 
 RuntimeValue rt_is_int(RuntimeValue val);
@@ -1574,7 +1595,13 @@ RuntimeValue rt_value_to_string(RuntimeValue val)
     /* 2. Heap object (string, array, map) */
     if (IS_HEAP(val)) {
         HeapHeader *h = OBJECT_OF(val);
-        if (h && h->object_type == HEAP_STRING) return val;
+        if (h && h->object_type == HEAP_STRING) {
+            /* Return a fresh copy for len > 1 so a compiler-emitted rt_string_free
+             * on an interpolation temporary never frees a caller's live string.
+             * Empty and 1-byte strings resolve to immortal shared/letter objects. */
+            RuntimeString *s = (RuntimeString *)h;
+            return rt_string_new((RuntimeValue)(uintptr_t)s->data, (RuntimeValue)s->len);
+        }
         if (h && h->object_type == HEAP_ARRAY) return rt_string_from_cstr("<array>");
         if (h && h->object_type == HEAP_MAP) return rt_string_from_cstr("<map>");
         if (simpleos_reclaim_block(&_heap_state, DECODE_PTR(val))) return rt_string_from_cstr("<object>");
@@ -17953,10 +17980,23 @@ int64_t rt_x86_64_native_gui_process_render(void)
 #endif /* __x86_64__ || __i386__ */
 
 RuntimeValue rt_string_new(RuntimeValue data, RuntimeValue len_val);
+static RuntimeValue _rt_string_new_literal_pinned(RuntimeValue data, RuntimeValue len_val)
+{
+    RuntimeValue v = rt_string_new(data, len_val);
+    if (IS_HEAP(v)) {
+        void *p = DECODE_PTR(v);
+        if (!is_text_letter(p) && simpleos_reclaim_block(&_heap_state, p)) {
+            ((RuntimeString *)p)->hdr.gc_flags |= SIMPLEOS_STRING_PINNED;
+        }
+    }
+    return v;
+}
 /* The desktop kernel evaluates more literals than the default 4096 slots hold, and
  * one that finds no slot is copied to the heap on every evaluation, for good. */
 #define TEXT_LITERAL_CACHE_SIZE 65536u
+#define rt_string_new _rt_string_new_literal_pinned
 #include "../../common/boot/baremetal_text_literal_cache.h"
+#undef rt_string_new
 
 /* ===================================================================
  * Fail-open stub rescues: rt_* symbols the WM guest actually calls that

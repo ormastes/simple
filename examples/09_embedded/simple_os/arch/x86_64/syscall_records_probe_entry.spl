@@ -1,0 +1,255 @@
+# Programs of the desktop make the same system calls over and over: what the kernel's
+# heap holds afterwards. Judged by test/03_system/os/syscall_records/syscall_records.shs.
+extern fn serial_println(msg: text)
+extern fn rt_x86_tss_init() -> i64
+extern fn rt_heap_aux_live_bytes() -> i64
+extern fn rt_heap_registry_count() -> i64
+
+use os.kernel.abi.desktop_launch_shim.{desktop_run_program, spl_slice_settle}
+use os.kernel.abi.syscall_shim.{shim_init, g_shim_scheduler, g_shim_ipc}
+use os.kernel.abi.syscall_shim_ipc.{
+    spl_handle_notification_create, spl_handle_notification_destroy, spl_handle_notification_signal, spl_handle_notification_wait,
+    spl_handle_notification_wait_any
+}
+use os.kernel.abi.syscall_shim_process.{spl_handle_get_parent_pid, spl_handle_signal, spl_handle_wait}
+use os.kernel.abi.syscall_shim_file.{spl_handle_pledge, spl_handle_unveil}
+use os.kernel.arch.x86_64.arch_init.{arch_x86_64_early_init}
+use os.kernel.boot.mmio.{mmio_disable_test_mode}
+use os.kernel.boot.mmio_hardware.{boot_kernel_end}
+use os.kernel.fd_table.{fd_activate_task}
+use os.kernel.hal.arch_context.{Architecture}
+use os.kernel.ipc.ipc.{IpcManager}
+use os.kernel.loader.desktop_boot_pouch_v1.{desktop_boot_context_publish_v1}
+use os.kernel.loader.desktop_program_launch_v1.{desktop_program_launch_v1}
+use os.kernel.loader.executable_source.{_set_synthetic_vfs_file_for_test}
+use os.kernel.loader.kernel_start.{kernel_start_program}
+use os.kernel.loader.spawn_recipes.{SPAWN_RECIPE_NONE, SPAWN_RECIPE_BOOT_EVERY_RIGHT}
+use os.apps.shell.shell_pipe.{execute_pipeline}
+use os.kernel.log.klog.{KernelLog}
+use os.kernel.memory.pmm.{pmm_init_identity_range, g_pmm}
+use os.kernel.memory.vmm.{vmm_init}
+use os.kernel.scheduler.scheduler.{Scheduler}
+use os.kernel.types.capability_types.{CapabilityKind, CapabilitySet, CapabilityToken}
+use os.kernel.types.task_types.{BlockReason, TaskId, TaskState}
+
+val STARTED: text = "/sys/apps/started"
+
+fn _elf(code: [u8]) -> [u8]:
+    """One page of code at 0x40000000."""
+    val size = code.len().to_u8()
+    var out: [u8] = [
+        0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        2, 0, 62, 0, 1, 0, 0, 0, 0, 0, 0, 0x40, 0, 0, 0, 0,          # entry
+        64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 64, 0, 56, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+        1, 0, 0, 0, 5, 0, 0, 0, 0x80, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0x40, 0, 0, 0, 0, 0, 0, 0, 0x40, 0, 0, 0, 0,
+        size, 0, 0, 0, 0, 0, 0, 0, size, 0, 0, 0, 0, 0, 0, 0,
+        0, 0x10, 0, 0, 0, 0, 0, 0
+    ]
+    while out.len() < 0x80:
+        out.push(0)
+    for b in code:
+        out.push(b)
+    out
+
+fn _own_id(times: u64) -> [u8]:
+    """Its answer is its own id."""
+    [
+        0xBB, (times & 255).to_u8(), ((times >> 8) & 255).to_u8(), ((times >> 16) & 255).to_u8(), 0,  # mov ebx, times
+        0xB8, 4, 0, 0, 0, 0x0F, 0x05,                                # again: getpid
+        0xFF, 0xCB, 0x75, 0xF5,                                      # dec ebx; jnz again
+        0x89, 0xC7, 0x31, 0xC0, 0x0F, 0x05, 0x0F, 0x0B               # exit(answer)
+    ]
+
+fn _processors(times: u64) -> [u8]:
+    """Asks how many processors there are. The answer is 1, and only the handler says so."""
+    [
+        0xBB, (times & 255).to_u8(), ((times >> 8) & 255).to_u8(), ((times >> 16) & 255).to_u8(), 0,
+        0xBF, 1, 0, 0, 0, 0xB8, 95, 0, 0, 0, 0x0F, 0x05,             # again: sysinfo(1)
+        0xFF, 0xCB, 0x75, 0xF0,
+        0x89, 0xC7, 0x31, 0xC0, 0x0F, 0x05, 0x0F, 0x0B
+    ]
+
+fn _starts_another() -> [u8]:
+    """Its answer is the id of the program it started by path (call 13)."""
+    var code: [u8] = [
+        0xBF, 0x27, 0, 0, 0x40, 0xBE, STARTED.len().to_u8(), 0, 0, 0, 0xBA, 2, 0, 0, 0,   # path, length, priority
+        0x45, 0x31, 0xD2, 0x45, 0x31, 0xC0, 0x45, 0x31, 0xC9,
+        0xB8, 13, 0, 0, 0, 0x0F, 0x05,
+        0x89, 0xC7, 0x31, 0xC0, 0x0F, 0x05, 0x0F, 0x0B                                    # exit(answer)
+    ]
+    for b in STARTED.bytes(): code.push(b)
+    code
+
+fn _every_right(id: i64) -> bool:
+    val task = g_shim_scheduler.get_task(TaskId(id: id as u64))
+    task.is_some() and not task.unwrap().capabilities.is_pledged
+
+fn _who_gets_every_right():
+    """A start by the kernel with the recipe of the boot, one without, and one by a program."""
+    _set_synthetic_vfs_file_for_test(STARTED, _elf(_own_id(1)))
+    val named = kernel_start_program(STARTED, [], 2, SPAWN_RECIPE_BOOT_EVERY_RIGHT)
+    val unnamed = kernel_start_program(STARTED, [], 2, SPAWN_RECIPE_NONE)
+    val made = desktop_program_launch_v1(
+        "/sys/apps/probe", _elf(_starts_another()), Architecture.X86_64, g_shim_scheduler, g_shim_ipc)
+    g_shim_scheduler = made.scheduler
+    g_shim_ipc = made.ipc
+    val by_program = desktop_run_program(made.pid as u64)
+    serial_println("[records] every-right named={named > 0} {_every_right(named)} unnamed={unnamed > 0} {_every_right(unnamed)} program={by_program > 0} {_every_right(by_program)}")
+
+fn _rights_of(id: i64) -> text:
+    val task = g_shim_scheduler.get_task(TaskId(id: id as u64))
+    if task.is_none(): return "none"
+    val rights = task.unwrap().capabilities
+    "{rights.is_pledged}/{rights.caps.len()}"
+
+fn _pipeline():
+    """The shell's own pipeline of two programs. They get the ids after the last start."""
+    val last = kernel_start_program(STARTED, [], 2, SPAWN_RECIPE_NONE)
+    execute_pipeline([STARTED, STARTED])
+    serial_println("[records] pipeline before={_rights_of(last)} first={_rights_of(last + 1)} second={_rights_of(last + 2)}")
+
+fn _run(name: text, times: u64, code: [u8]):
+    val made = desktop_program_launch_v1(
+        "/sys/apps/probe", _elf(code), Architecture.X86_64, g_shim_scheduler, g_shim_ipc)
+    g_shim_scheduler = made.scheduler
+    g_shim_ipc = made.ipc
+    if made.pid <= 0:
+        serial_println("[records] no program")
+        return
+    val bytes = rt_heap_aux_live_bytes()
+    val objects = rt_heap_registry_count()
+    val answer = desktop_run_program(made.pid as u64)
+    val more = rt_heap_aux_live_bytes() - bytes
+    val left = rt_heap_registry_count() - objects
+    # The id of a program differs each time.
+    val right = if name == "own-id": answer == made.pid as i64 else: answer == 1
+    serial_println("[records] {name} times={times} right={right} answer={answer} bytes={more} objects={left}")
+
+fn _wait_and_wake(times: u64):
+    """Calls 26 (wait) and 25 (signal) for the desktop task: it blocks, and is woken again."""
+    val id = spl_handle_notification_create(0, 0, 0, 0, 0, 0) as u64
+    val pid = g_shim_scheduler.get_current().id
+    val bytes = rt_heap_aux_live_bytes()
+    val objects = rt_heap_registry_count()
+    var right = id != 0
+    var i = 0u64
+    while i < times:
+        if spl_handle_notification_wait(id, 0, 0, 0, 0, 0) != 0 or spl_slice_settle(pid) != 1: right = false
+        spl_handle_notification_signal(id, 1, 0, 0, 0, 0)
+        if spl_slice_settle(pid) != 0: right = false
+        i = i + 1
+    val more = rt_heap_aux_live_bytes() - bytes
+    val left = rt_heap_registry_count() - objects
+    serial_println("[records] wait-wake times={times} right={right} bytes={more} objects={left}")
+    spl_handle_notification_destroy(id, 0, 0, 0, 0, 0)
+
+fn _call(number: u64) -> i64:
+    val pid = g_shim_scheduler.get_current().id
+    match number:
+        case 3: spl_handle_wait(999999, 1, 0, 0, 0, 0)
+        case 7: spl_handle_signal(999999, 0, 0, 0, 0, 0)
+        case 9: spl_handle_get_parent_pid(0, 0, 0, 0, 0, 0)
+        case 29:
+            val answer = spl_handle_notification_wait_any(1, 0, 0, 0, 1, 0)
+            spl_slice_settle(pid)
+            answer
+        case 40: spl_handle_pledge(0, 0, 0, 0, 0, 0)
+        case 41: spl_handle_unveil(0, 0, 0, 0, 0, 0)
+        case _: -1
+
+fn _may(path_right: text) -> bool:
+    g_shim_ipc.cap_manager.check_file_access(g_shim_scheduler.get_current(), "/x", path_right)
+
+fn _single_calls():
+    """What one call leaves. 41 and 40 come last: they take rights of the desktop task."""
+    val before = "{_may("r")} {_may("w")}"
+    for number in [3u64, 7, 9, 29, 41, 40]:
+        val first = _call(number)
+        val bytes = rt_heap_aux_live_bytes()
+        var i = 0
+        while i < 1000:
+            _call(number)
+            i = i + 1
+        serial_println("[records] call={number} answer={first} left={(rt_heap_aux_live_bytes() - bytes) / 1000}")
+        if number == 41: serial_println("[records] rights before={before} unveiled={_may("r")} {_may("w")}")
+    serial_println("[records] rights pledged={_may("r")} {_may("w")}")
+
+fn _set(first: u64) -> CapabilitySet:
+    CapabilitySet(caps: [
+        CapabilityToken(kind: CapabilityKind.FileRead(path_prefix: ""), generation: 1, owner: first, token_id: 90001, parent_token_id: 0, depth: 0),
+        CapabilityToken(kind: CapabilityKind.FileWrite(path_prefix: ""), generation: 1, owner: first, token_id: 90002, parent_token_id: 0, depth: 0)
+    ], is_pledged: false)
+
+fn _file_rights(task: u64) -> text:
+    val id = TaskId(id: task)
+    "{g_shim_ipc.cap_manager.check_file_access(id, "/x", "r")} {g_shim_ipc.cap_manager.check_file_access(id, "/x", "w")}"
+
+fn _task_line(id: TaskId) -> text:
+    val slot = g_shim_scheduler._find_slot(id)
+    "{g_shim_scheduler.tasks[slot].unwrap().isolation.sandboxed} {g_shim_scheduler.tasks[slot].unwrap().schedule.home_cpu}"
+
+fn _two_tasks():
+    """What one task gives up, another one keeps that began with the same rights."""
+    val both = _set(90001)
+    for task in [90001u64, 90002, 90003]:
+        g_shim_ipc.cap_manager.init_task(TaskId(id: task), both)
+    g_shim_ipc.cap_manager.unveil(TaskId(id: 90002), "/", "r")
+    g_shim_ipc.cap_manager.pledge(TaskId(id: 90003), [])
+    serial_println("[records] same set: first={_file_rights(90001)} unveiled={_file_rights(90002)} pledged={_file_rights(90003)}")
+    # A program that calls 41 and then 40, started by the desktop task.
+    val before = _file_rights(g_shim_scheduler.get_current().id)
+    val made = desktop_program_launch_v1(
+        "/sys/apps/probe", _elf([0xB8, 41, 0, 0, 0, 0x0F, 0x05, 0x50, 0xB8, 40, 0, 0, 0, 0x0F, 0x05, 0x5F, 0x01, 0xC7, 0x31, 0xC0, 0x0F, 0x05, 0x0F, 0x0B]),
+        Architecture.X86_64, g_shim_scheduler, g_shim_ipc)
+    g_shim_scheduler = made.scheduler
+    g_shim_ipc = made.ipc
+    val answer = desktop_run_program(made.pid as u64)
+    serial_println("[records] starter: answer={answer} before={before} after={_file_rights(g_shim_scheduler.get_current().id)}")
+    # A fork takes the schedule of its parent.
+    val other = desktop_program_launch_v1(
+        "/sys/apps/probe", _elf(_own_id(1)), Architecture.X86_64, g_shim_scheduler, g_shim_ipc)
+    g_shim_scheduler = other.scheduler
+    g_shim_ipc = other.ipc
+    val parent = TaskId(id: other.pid as u64)
+    val child = g_shim_scheduler.clone_task(parent)
+    if child.id == 0:
+        serial_println("[records] no fork")
+        return
+    val was = _task_line(parent)
+    g_shim_scheduler.restrict_isolation(child, false, 5, 1u32)
+    g_shim_scheduler.tasks[g_shim_scheduler._find_slot(child)]!.schedule.home_cpu = 7
+    g_shim_scheduler.block_task(child, BlockReason.Notification(id: 1))
+    val state = match g_shim_scheduler.tasks[g_shim_scheduler._find_slot(parent)].unwrap().state:
+        case TaskState.Ready: "ready"
+        case _: "changed"
+    serial_println("[records] fork: parent before={was} after={_task_line(parent)} {state} child={_task_line(child)}")
+
+fn _start():
+    mmio_disable_test_mode()
+    arch_x86_64_early_init()
+    if not pmm_init_identity_range(0x80000000, 0x100000, boot_kernel_end()):
+        serial_println("[records] no memory")
+        return
+    vmm_init(g_pmm, 0)
+    rt_x86_tss_init()
+    val desk = desktop_boot_context_publish_v1(Scheduler.new_bootstrap(), IpcManager.new())
+    if desk.is_none():
+        serial_println("[records] no desktop task")
+        return
+    shim_init(desk.unwrap().scheduler, desk.unwrap().ipc, KernelLog.new(16))
+    fd_activate_task(g_shim_scheduler.get_current().id)
+    # The first of each also makes what the kernel keeps for good.
+    for times in [1u64, 1000, 1001000]:
+        _run("own-id", times, _own_id(times))
+        _run("processors", times, _processors(times))
+    for times in [1u64, 100, 1100]:
+        _wait_and_wake(times)
+    _who_gets_every_right()
+    _pipeline()
+    _two_tasks()
+    _single_calls()
+    serial_println("[records] end")
+    while true:
+        pass_dn

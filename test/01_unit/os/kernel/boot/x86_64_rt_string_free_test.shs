@@ -1,0 +1,143 @@
+#!/bin/sh
+# Verifies safe rt_string_free and copying rt_value_to_string extracted from
+# examples/09_embedded/simple_os/arch/x86_64/boot/baremetal_stubs.c.
+set -eu
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../../../.." && pwd)
+cd "${1:-$root}"
+work=$(mktemp -d "${TMPDIR:-/tmp}/x86-rt-string-free.XXXXXX")
+trap 'rm -rf "$work"' EXIT HUP INT TERM
+
+S=examples/09_embedded/simple_os/arch/x86_64/boot/baremetal_stubs.c
+common=examples/09_embedded/simple_os/arch/common
+
+extract_fn() {
+    sig=$1
+    awk -v s="$sig" '
+        !on && $0 ~ s && $0 !~ /;[ \t]*$/ { on = 1 }
+        on { print }
+        on && /^}/ { exit }
+    ' "$S" > "$work/fn"
+    [ -s "$work/fn" ] || { echo "FAIL pattern not found in $S: $sig" >&2; exit 1; }
+    cat "$work/fn"
+}
+
+{
+    cat <<'HDR'
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include "simpleos_reclaim_heap.h"
+
+typedef int64_t RuntimeValue;
+#define TAG_MASK   7ULL
+#define TAG_INT    0ULL
+#define TAG_HEAP   1ULL
+#define TAG_SPEC   3ULL
+#define ENCODE_INT(i) ((RuntimeValue)((uint64_t)(i) << 3))
+#define ENCODE_PTR(p) ((RuntimeValue)((uint64_t)(uintptr_t)(p) | TAG_HEAP))
+#define DECODE_PTR(v) ((void *)((uint64_t)(v) & ~TAG_MASK))
+#define IS_INT(v)     (((uint64_t)(v) & TAG_MASK) == TAG_INT)
+#define IS_HEAP(v)    (((uint64_t)(v) & TAG_MASK) == TAG_HEAP)
+#define HAS_HEADER(v) IS_HEAP(v)
+#define NIL_VALUE     ((RuntimeValue)3)
+#define TRUE_VALUE    ((RuntimeValue)11)
+#define FALSE_VALUE   ((RuntimeValue)19)
+#define HEAP_STRING   1
+#define HEAP_ARRAY    2
+#define HEAP_MAP      3
+
+typedef struct {
+    union {
+        uint32_t type;
+        struct {
+            uint8_t  object_type;
+            uint8_t  gc_flags;
+            uint16_t reserved;
+        };
+    };
+    uint32_t size;
+} HeapHeader;
+
+typedef struct {
+    HeapHeader hdr;
+    uint64_t   len;
+    char       data[];
+} RuntimeString;
+
+typedef struct {
+    HeapHeader    hdr;
+    uint64_t      len;
+    uint64_t      cap;
+    RuntimeValue *items;
+} RuntimeArray;
+
+#include "boot/baremetal_text_letters.h"
+
+#define SIMPLEOS_STRING_PINNED 0x80
+static unsigned char _heap[256 * 1024] __attribute__((aligned(16)));
+static SimpleosReclaimHeap _heap_state = { _heap, sizeof(_heap), 0, NULL, { NULL }, 0, 0, 0 };
+static RuntimeValue _shared_empty_string = 0;
+
+static void rt_heap_exhausted(size_t bytes) { (void)bytes; abort(); }
+
+#define malloc os_malloc
+#define free os_free
+static void *os_malloc(size_t sz) { return simpleos_reclaim_alloc(&_heap_state, sz); }
+static void os_free(void *p) { simpleos_reclaim_free(&_heap_state, p); }
+static void *rt_object_alloc(size_t bytes) {
+    void *p = os_malloc(bytes);
+    if (p) simpleos_reclaim_mark_object(&_heap_state, p);
+    return p;
+}
+int64_t rt_heap_registry_count(void) { return (int64_t)_heap_state.objects; }
+int64_t rt_heap_aux_live_bytes(void) { return (int64_t)(_heap_state.live_bytes - _heap_state.object_bytes); }
+
+static int simpleos_is_wide_unsigned(RuntimeValue v) { (void)v; return 0; }
+RuntimeValue rt_is_int(RuntimeValue v) { return IS_INT(v) ? 1 : 0; }
+static RuntimeValue rt_value_as_int(RuntimeValue v) { return v >> 3; }
+static HeapHeader *OBJECT_OF(RuntimeValue v) {
+    if (!IS_HEAP(v)) return NULL;
+    void *p = DECODE_PTR(v);
+    if (is_text_letter(p)) return (HeapHeader *)p;
+    return simpleos_reclaim_block(&_heap_state, p) ? (HeapHeader *)p : NULL;
+}
+static RuntimeValue rt_raw_u64_to_string(RuntimeValue raw) { (void)raw; return NIL_VALUE; }
+static RuntimeValue _int_to_string(int64_t n) { (void)n; return NIL_VALUE; }
+HDR
+    extract_fn '^RuntimeValue rt_string_new\('
+    extract_fn '^RuntimeValue rt_string_from_cstr\('
+    extract_fn '^static int _is_in_baremetal_heap\('
+    extract_fn '^static int _is_heap_string_val\('
+    extract_fn '^int64_t rt_string_free\('
+    extract_fn '^RuntimeValue rt_value_to_string\('
+    extract_fn '^static RuntimeValue _rt_string_new_literal_pinned\('
+    printf '#define TEXT_LITERAL_CACHE_SIZE 65536u\n'
+    printf '#define rt_string_new _rt_string_new_literal_pinned\n'
+    printf '#include "boot/baremetal_text_literal_cache.h"\n'
+    printf '#undef rt_string_new\n'
+    cat "$root/test/01_unit/os/kernel/boot/x86_64_rt_string_free_test.c"
+} > "$work/test.c"
+
+if [ -n "${CC:-}" ]; then
+    CC_BIN="$CC"
+elif command -v clang >/dev/null 2>&1; then
+    CC_BIN=clang
+elif command -v gcc >/dev/null 2>&1; then
+    CC_BIN=gcc
+else
+    CC_BIN=cc
+fi
+SANITIZE_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all"
+if ! printf 'int main(void){return 0;}\n' | "$CC_BIN" -x c - $SANITIZE_FLAGS -o "$work/probe" 2>/dev/null; then
+    if printf 'int main(void){return 0;}\n' | "$CC_BIN" -x c - -fsanitize=undefined -fno-sanitize-recover=all -o "$work/probe" 2>/dev/null; then
+        SANITIZE_FLAGS="-fsanitize=undefined -fno-sanitize-recover=all"
+    else
+        SANITIZE_FLAGS=""
+    fi
+fi
+
+"$CC_BIN" -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-function \
+    $SANITIZE_FLAGS -I"$common" "$work/test.c" -o "$work/test"
+ASAN_OPTIONS=detect_leaks=0 "$work/test"
