@@ -1,9 +1,9 @@
 # The DirectX host mirror keeps old pixels after a damaged readback
 
 **Bug ID:** `directx_damage_mirror_loses_changed_rows_2026-12-23`
-**Status:** open (P1)
+**Status:** verification_pending (P1)
 **Created:** 2026-12-23
-**Updated:** 2026-12-23
+**Updated:** 2026-12-26
 **File:** `src/lib/gc_async_mut/gpu/engine2d/backend_directx.spl`
 **Reproducible by:** `test/01_unit/lib/gpu/engine2d/directx_damage_mirror_spec.spl`
 **Shard:** `doc/08_tracking/bug/db/directx_damage_mirror_loses_changed_rows_2026-12-23.sdn`
@@ -25,6 +25,7 @@ code writes through the field; the interpreter still takes the mirror, writes an
 
 - `directx_damage_mirror_spec.spl`, native Windows program (rc.71 with the local workaround patches): 0 of 2
   cases pass before the fix (the old colour is still there), 2 of 2 after it.
+- `directx_damage_mirror_spec.spl`, Windows x86_64 seed (`--mode=interpreter`, source `4b545a5caf7ca8b06624cf24cf2285aebaa50131`, seed sha256 `9fe7046adce7afbb88b8e664f325a12eaabf7f2f2d53144136904ad00d4c4f4d`): 4 of 4 cases pass (exit 0, 4.4s) on 2026-12-26.
 
 ## Remaining
 
