@@ -1,0 +1,30 @@
+#!/bin/sh
+# Verifies large/negative 64-bit indexes do not truncate into valid uint32_t bounds
+# in x86_64 boot primitives.c text accessors.
+set -eu
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../../../.." && pwd)
+cd "$root"
+work=$(mktemp -d "${TMPDIR:-/tmp}/x86-large-index.XXXXXX")
+trap 'rm -rf "$work"' EXIT HUP INT TERM
+
+P=examples/09_embedded/simple_os/arch/x86_64/boot/primitives.c
+common=examples/09_embedded/simple_os/arch/common
+{
+    printf '#include <stdint.h>\n#include <stddef.h>\n#include "baremetal_runtime.h"\n'
+    printf 'extern RuntimeValue rt_string_from_cstr(const char *s);\n'
+    for f in string_byte_at string_char_at string_char_code rt_text_find; do
+        awk -v n="$f" '
+            !on && $0 ~ ("^(RuntimeValue|int64_t) " n "\\(") && $0 !~ /;$/ { on = 1 }
+            on { print }
+            on && /^}/ { exit }
+        ' "$P" > "$work/fn"
+        [ -s "$work/fn" ] || { echo "FAIL $f not found in $P" >&2; exit 1; }
+        cat "$work/fn"
+    done
+} > "$work/owner.c"
+
+"${CC:-clang}" -std=gnu11 -O1 -g -Wall -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -I"$common" "$work/owner.c" test/01_unit/os/kernel/boot/x86_64_large_index_contract_test.c \
+    -o "$work/test"
+ASAN_OPTIONS=detect_leaks=0 "$work/test"

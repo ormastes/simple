@@ -1,0 +1,109 @@
+#!/bin/sh
+# Host-native execution of the x86_64 boot network frame-length checks (all 11
+# frames from test/03_system/os/frame_lengths/check.c) against the real
+# _vnet_handle_frame / _vnet_handle_ipv4 / _vnet_handle_icmp /
+# _vnet_handle_tcp / _tcp_rx_available bodies from baremetal_stubs.c.
+# Used on non-x86_64 hosts (e.g. linux_aarch64) where qemu-x86_64 is absent.
+set -eu
+
+HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+ROOT=$(CDPATH= cd -- "$HERE/../../../.." && pwd -P)
+BOOT="$ROOT/examples/09_embedded/simple_os/arch/x86_64/boot"
+SOURCE=${SOURCE:-$BOOT/baremetal_stubs.c}
+work=$(mktemp -d "${TMPDIR:-/tmp}/x86-frame-lengths-host.XXXXXX")
+trap 'rm -rf "$work"' EXIT HUP INT TERM
+
+# Stub only x86-only port/serial/barrier intrinsics so the unmodified network
+# code compiles and executes natively on any architecture.
+cat > "$work/source.c" <<'EOF'
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+#include <stdio.h>
+static inline void outb(uint16_t p, uint8_t v) { (void)p; (void)v; }
+static inline uint8_t inb(uint16_t p) { (void)p; return 0x20; }
+static inline void outw(uint16_t p, uint16_t v) { (void)p; (void)v; }
+static inline uint16_t inw(uint16_t p) { (void)p; return 0; }
+static inline void outl(uint16_t p, uint32_t v) { (void)p; (void)v; }
+static inline uint32_t inl(uint16_t p) { (void)p; return 0; }
+static inline void rt_load_barrier(void) { __asm__ volatile("" ::: "memory"); }
+static inline void rt_store_barrier(void) { __asm__ volatile("" ::: "memory"); }
+static inline void rt_memory_barrier(void) { __asm__ volatile("" ::: "memory"); }
+static inline void serial_putchar(char c) { (void)c; }
+static inline void serial_puts(const char *s) { (void)s; }
+static inline void serial_put_hex(uint64_t v) { (void)v; }
+static inline void serial_put_dec(int64_t v) { (void)v; }
+static inline void _serial_puts_impl(const char *s) { (void)s; }
+static inline void *nvme_alloc_aligned(size_t sz, size_t al) { (void)sz; (void)al; return NULL; }
+static inline void rt_pause(void) {}
+#define _vnet_send_frame _vnet_send_frame_real
+EOF
+
+# Extract the real virtio-net/IP/ICMP/ARP/TCP definitions from baremetal_stubs.c
+# (skipping PCI enumeration _vnet_init between lines 4609..4959).
+awk '
+    (NR >= 3915 && NR <= 4608) || (NR >= 4951 && NR <= 5362) { print }
+' "$SOURCE" | sed \
+    -e 's/__asm__ volatile("pause" ::: "memory")/((void)0)/g' \
+    -e 's/static int _vnet_send_frame_real(/static int _vnet_send_frame(/g' \
+    >> "$work/source.c"
+
+# Replace only the baremetal x86_64 _start syscall stub with standard main().
+cat > "$work/harness.c" <<'EOF'
+#include "source.c"
+static uint8_t memory[16384];
+static void put16(uint8_t *at, int value) { at[0] = (uint8_t)(value >> 8); at[1] = (uint8_t)value; }
+static void arrive(int protocol, int size, int ip_header, int total, int tcp_header, int flags)
+{
+    memset(memory, 0xEE, sizeof memory);
+    memset(memory, 0, (size_t)size);
+    put16(memory + 12, ETH_P_IP);
+    uint8_t *ip = memory + 14, *data = ip + 20;
+    ip[0] = (uint8_t)(0x40 | ip_header / 4);
+    put16(ip + 2, total);
+    ip[9] = (uint8_t)protocol;
+    ip[12] = 10; ip[14] = 2; ip[15] = 2;
+    memcpy(ip + 16, _vnet.our_ip, 4);
+    if (protocol == 1) data[0] = ICMP_ECHO_REQ;
+    else {
+        put16(data, 4000); put16(data + 2, 22);
+        data[12] = (uint8_t)(tcp_header / 4 << 4); data[13] = (uint8_t)flags;
+    }
+    _vnet_handle_frame(memory, (uint16_t)size);
+}
+static int bytes(int size, int ip_header, int total, int tcp_header, int flags)
+{
+    memset(&_sockets[0], 0, sizeof _sockets[0]);
+    _sockets[0].in_use = 1; _sockets[0].state = TCP_ESTABLISHED;
+    _sockets[0].local_port = 22; _sockets[0].remote_port = 4000;
+    arrive(6, size, ip_header, total, tcp_header, flags);
+    return (int)_tcp_rx_available(0) + (_sockets[0].state == TCP_ESTABLISHED ? 0 : 1000);
+}
+static int answered(int size, int total)
+{
+    uint32_t before = _vnet.icmp_replies;
+    arrive(1, size, 20, total, 0, 0);
+    return (int)(_vnet.icmp_replies - before);
+}
+int main(void)
+{
+    _vnet.our_ip[0] = 10; _vnet.our_ip[2] = 2; _vnet.our_ip[3] = 15;
+    if (bytes(60, 20, 44, 20, TCP_ACK) != 4) return 1;
+    if (bytes(1514, 20, 1500, 20, TCP_ACK) != 1460) return 2;
+    if (bytes(60, 20, 9000, 20, TCP_ACK) != 0) return 3;
+    if (bytes(60, 20, 47, 20, TCP_ACK) != 0) return 4;
+    if (bytes(60, 16, 44, 20, TCP_ACK) != 0) return 5;
+    if (bytes(60, 20, 44, 16, TCP_ACK) != 0) return 6;
+    if (bytes(60, 20, 44, 28, TCP_ACK | TCP_FIN) != 0) return 7;
+    if (bytes(60, 20, 19, 20, TCP_ACK | TCP_FIN) != 0) return 8;
+    if (answered(60, 46) != 1) return 9;
+    if (answered(60, 1400) != 0) return 10;
+    if (answered(60, 24) != 0) return 11;
+    puts("PASS: 11 frames (host ASan+UBSan)");
+    return 0;
+}
+EOF
+
+"${CC:-clang}" -std=gnu11 -O1 -g -w -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -I"$work" "$work/harness.c" -o "$work/check"
+ASAN_OPTIONS=detect_leaks=0 "$work/check"
