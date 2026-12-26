@@ -1,4 +1,5 @@
 use std.nogc_sync_mut.sffi.io.{dir_create_all, file_exists, file_read_bytes}
+use std.nogc_sync_mut.io.stderr_ops.{stderr_write}
 use std.common.encoding.sfnt.{font_face_spec_path}
 use std.common.encoding.font_registry.{selected_font_asset_candidates}
 use std.nogc_sync_mut.encoding.font_registry_io.{selected_font_asset_physical_path}
@@ -704,7 +705,44 @@ fn browser_bundled_font_path_for_family(family: text) -> text:
 fn _browser_bundled_physical_path(resolved: BrowserResolvedFamily) -> text:
     if resolved.bundled == "":
         return ""
-    selected_font_asset_physical_path(resolved.bundled)
+    val physical = selected_font_asset_physical_path(resolved.bundled)
+    _browser_note_bundled_font_file(physical)
+    physical
+
+# Bundled font files looked for so far, the families (directories) already
+# reported, and the lines printed. Bounded by the bundled families per asset
+# root.
+var _browser_font_files_checked: Dict<text, bool> = {}
+var _browser_font_dirs_reported: Dict<text, bool> = {}
+var _browser_font_warnings: [text] = []
+
+# A family named by the page but without its file is drawn with a substitute
+# face, which moves every line of text. Say so once per family; what is drawn
+# does not change.
+fn _browser_note_bundled_font_file(physical: text):
+    if physical == "":
+        return
+    if _browser_font_files_checked.contains_key(physical):
+        return
+    _browser_font_files_checked[physical] = true
+    if file_exists(physical):
+        return
+    val parts = physical.replace("\\", "/").split("/")
+    var family_dir = ""
+    var k: i64 = 0
+    while k + 1 < parts.len():  # cpu-lane-loop-ok: the directories of ONE font path
+        family_dir = family_dir + parts[k] + "/"
+        k = k + 1
+    if _browser_font_dirs_reported.contains_key(family_dir):
+        return
+    _browser_font_dirs_reported[family_dir] = true
+    val line = "warning: bundled font file not found, text uses a substitute face: " + physical + " (asset root: SIMPLE_ASSET_ROOT)"
+    _browser_font_warnings.push(line)
+    stderr_write(line + "\n")
+
+# The missing-font lines printed so far, oldest first.
+pub fn browser_missing_font_warnings() -> [text]:
+    _browser_font_warnings
 
 fn browser_font_face_family_value(family: text, source_url: text) -> text:
     val source = browser_font_face_local_source_path(source_url)

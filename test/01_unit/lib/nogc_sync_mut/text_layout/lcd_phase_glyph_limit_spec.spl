@@ -1,0 +1,101 @@
+"""
+# Quarter-pixel glyph cells are bounded
+
+**Category:** Text layout / Font renderer
+
+Text at quarter-pixel positions keeps up to three more pictures of each glyph.
+They are shared by all renderers and live as long as the program. A window
+manager shows titles with any characters, so without a limit the store grows for
+as long as new characters appear.
+"""
+
+"""
+Traceability: REQ-TEXT-LAYOUT-PHASE-CELLS-001 — the store of quarter-pixel glyph cells has a limit and dropping it changes no pixel.
+"""
+# @tag: unit, text_layout, font
+# @cover src/lib/nogc_sync_mut/text_layout/font_renderer.spl 1%
+use std.spec.*
+use std.nogc_sync_mut.text_layout.font_renderer.{FontRenderer, font_render_config_default_for_size, lcd_phase_glyph_count, _lcd_phase_glyph_limit_for_test}
+
+val PHASE_FACE = "assets/fonts/google-fonts/ofl/nunito/Nunito[wght].ttf"
+
+fn _staged(content: text) -> FontRenderer:
+    var r = FontRenderer.new()
+    assert_true(r.try_load_runtime_ttf(PHASE_FACE))
+    r.set_lcd_text(true)
+    r.set_lcd_a8(true, true)
+    r.stage_text_with_advances_configured(content, r.measure_text_advances(content, 14), 0xff000000u32, font_render_config_default_for_size(14))
+    r
+
+# Position, size and all atlas pixels of the staged run in one number.
+fn _digest(content: text) -> i64:
+    val r = _staged(content)
+    var h: i64 = 7
+    for q in r.staged_quads:
+        h = (h * 31 + (q.codepoint as i64) + (q.dst_x as i64) * 7 + (q.dst_y as i64) * 11 + (q.width as i64) * 13 + (q.height as i64) * 17) % 1000000007
+        var row: i64 = 0
+        while row < q.height as i64:
+            var col: i64 = 0
+            while col < q.width as i64:
+                h = (h * 31 + (r.atlas_live.pixels[((q.atlas_y as i64) + row) * 1024 + (q.atlas_x as i64) + col] as i64)) % 1000000007
+                col = col + 1
+            row = row + 1
+    h
+
+describe "quarter-pixel glyph cells":
+    it "never hold more than the limit":
+        _lcd_phase_glyph_limit_for_test(5)
+        val lines: [text] = ["File Browser", "Terminal", "Quick jumps vex", "0123456789"]
+        var most: i64 = 0
+        for line in lines:
+            _staged(line)
+            if lcd_phase_glyph_count() > most:
+                most = lcd_phase_glyph_count()
+        _lcd_phase_glyph_limit_for_test(0)
+        expect(most).to_be_greater_than(0)
+        expect(most).to_be_less_than(6)
+
+    it "draw the same pixels after they were dropped":
+        _lcd_phase_glyph_limit_for_test(0)
+        val roomy = _digest("File Browser")
+        _lcd_phase_glyph_limit_for_test(2)
+        val tight = _digest("File Browser")
+        _lcd_phase_glyph_limit_for_test(0)
+        expect(tight).to_equal(roomy)
+
+    it "reuses resident atlas slots on a reused renderer after eviction":
+        _lcd_phase_glyph_limit_for_test(4)
+        var r = FontRenderer.new()
+        assert_true(r.try_load_runtime_ttf(PHASE_FACE))
+        r.set_lcd_text(true)
+        r.set_lcd_a8(true, true)
+        val cfg = font_render_config_default_for_size(14)
+        val adv_fb = r.measure_text_advances("File Browser", 14)
+        val adv_term = r.measure_text_advances("Terminal", 14)
+        r.stage_text_with_advances_configured("File Browser", adv_fb, 0xff000000u32, cfg)
+        var first_slots: [i64] = []
+        for q in r.staged_quads:
+            first_slots.push((q.atlas_x as i64) * 4096 + (q.atlas_y as i64))
+        expect(first_slots.len()).to_be_greater_than(0)
+        # Force phase-cache evictions on the same renderer.
+        r.stage_text_with_advances_configured("Terminal", adv_term, 0xff000000u32, cfg)
+        val entries_after_both = r.atlas_codepoints.len()
+        # Repeatedly alternate the two strings: each pass evicts the shared
+        # phase cache, but every glyph is already resident in r's atlas and
+        # must reuse its existing slot without growing atlas_codepoints.
+        var round: i64 = 0
+        while round < 6:
+            r.stage_text_with_advances_configured("File Browser", adv_fb, 0xff000000u32, cfg)
+            var cur_slots: [i64] = []
+            for q in r.staged_quads:
+                cur_slots.push((q.atlas_x as i64) * 4096 + (q.atlas_y as i64))
+            expect(cur_slots.len()).to_equal(first_slots.len())
+            var i: i64 = 0
+            while i < first_slots.len():
+                expect(cur_slots[i]).to_equal(first_slots[i])
+                i = i + 1
+            r.stage_text_with_advances_configured("Terminal", adv_term, 0xff000000u32, cfg)
+            round = round + 1
+        val entries_final = r.atlas_codepoints.len()
+        _lcd_phase_glyph_limit_for_test(0)
+        expect(entries_final).to_equal(entries_after_both)
