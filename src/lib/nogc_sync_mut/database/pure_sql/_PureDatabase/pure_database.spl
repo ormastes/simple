@@ -400,6 +400,10 @@ class PureDatabase:
     _wal_bytes: i64
     _wal_in_use: bool
     _wal_old_header: bool
+    # True when the active log contains PureLogWriterV1 key-addressed writes:
+    # PureLogWriterV1 owns its own folding, so a plain open() must not fold
+    # behind it and invalidate the writer.
+    _wal_has_log_writer: bool
     # What was said about a last line of the log that was dropped, else "".
     _dropped: text
     _observed: _PureSelectRun?
@@ -409,7 +413,7 @@ class PureDatabase:
             _path: "", is_open: true, _store: _store_new(), _prepared: {},
             _last_changes: 0, _auto_checkpoint: true, _needs_image: false,
             _in_transaction: false, _txn_mark: 0, _txn_needs_image: false,
-            _image_identity: "", _image_sha256: "", _written_identity: "", _wal_bytes: 0, _wal_in_use: false, _wal_old_header: false, _dropped: "",
+            _image_identity: "", _image_sha256: "", _written_identity: "", _wal_bytes: 0, _wal_in_use: false, _wal_old_header: false, _wal_has_log_writer: false, _dropped: "",
             _observed: None
         ))
 
@@ -428,8 +432,9 @@ class PureDatabase:
         db._load()?
         # Fold a log that nobody folded, so that not every start replays it.
         # A commit folds at one threshold; twice that is no writer at work, whose
-        # handle the new image would make stale.
-        if auto_checkpoint and db._wal_in_use and db._wal_bytes >= 2 * _wal_fold_threshold(_file_bytes(path)):
+        # handle the new image would make stale. A log written by PureLogWriterV1
+        # is folded only by that writer or an explicit checkpoint().
+        if auto_checkpoint and db._wal_in_use and not db._wal_has_log_writer and db._wal_bytes >= 2 * _wal_fold_threshold(_file_bytes(path)):
             if db._persist_within(0).is_err() and not db._is_current():
                 # The files are not the ones that were read: another handle was
                 # faster, or the new image is there but not known to be durable.
@@ -509,11 +514,7 @@ class PureDatabase:
             return Ok(())
         if self._needs_image:
             return self._persist()
-        self._append_to_wal()?
-        if self._should_fold_wal():
-            # The commit is already durable; folding is retried after the next.
-            val folded = self._persist()
-        Ok(())
+        self._append_to_wal_and_maybe_fold()
 
     # Lock out other handles and check that the files are still the ones this
     # handle's rows came from. Returns the lock to release.
@@ -523,17 +524,10 @@ class PureDatabase:
     me _persist() -> Result<(), DbError>:
         self._persist_within(10)
 
-    # `lock_seconds` is how long to wait for the commit lock.
-    me _persist_within(lock_seconds: i64) -> Result<(), DbError>:
-        # Whatever a schema statement accepted must load again.
-        val problem = _schema_problem(self._store)
-        if problem != "":
-            return Err(_refused("CHECKPOINT", "schema cannot be stored: " + problem))
-        val image = _image_of(self._store, true)
-        val lock = _lock_files_within(self._path, self._image_identity, self._wal_bytes, "CHECKPOINT", lock_seconds)?
+    # Writes a prepared image while the caller holds the commit lock.
+    me _persist_image_locked(image: text) -> Result<(), DbError>:
         self._renew_wal_header()
         val put = _image_put(self._path, image, self._image_sha256, self._wal_in_use)
-        file_unlock(lock)
         if put.renamed:
             self._image_sha256 = put.sha256
             self._written_identity = put.identity
@@ -546,7 +540,29 @@ class PureDatabase:
             return Err(DbError.ConnectionFailed(path: self._path, message: "failed to persist pure database"))
         self._wal_in_use = false
         self._wal_old_header = false
+        self._wal_has_log_writer = false
         self._settle()
+        Ok(())
+
+    # Builds and writes a new image while the caller holds the commit lock.
+    me _persist_locked() -> Result<(), DbError>:
+        val problem = _schema_problem(self._store)
+        if problem != "":
+            return Err(_refused("CHECKPOINT", "schema cannot be stored: " + problem))
+        val image = _image_of(self._store, true)
+        self._persist_image_locked(image)
+
+    # `lock_seconds` is how long to wait for the commit lock.
+    me _persist_within(lock_seconds: i64) -> Result<(), DbError>:
+        # Whatever a schema statement accepted must load again.
+        val problem = _schema_problem(self._store)
+        if problem != "":
+            return Err(_refused("CHECKPOINT", "schema cannot be stored: " + problem))
+        val image = _image_of(self._store, true)
+        val lock = _lock_files_within(self._path, self._image_identity, self._wal_bytes, "CHECKPOINT", lock_seconds)?
+        val persisted = self._persist_image_locked(image)
+        file_unlock(lock)
+        persisted?
         for table in self._store.tables: _table_compact(table)
         Ok(())
 
@@ -565,17 +581,27 @@ class PureDatabase:
             self._wal_old_header = false
             self._wal_bytes = _file_bytes(wal_path)
 
-    me _append_to_wal() -> Result<(), DbError>:
+    # Hold one commit lock across both WAL append and the immediate post-commit
+    # fold so a single commit larger than the fold limit cannot let an open()
+    # interleave and leave this writer stale.
+    me _append_to_wal_and_maybe_fold() -> Result<(), DbError>:
         val frame = _wal_frame(self._store, 0)
         val lock = self._lock_current("COMMIT")?
         self._renew_wal_header()
         val outcome = _wal_append(self._path, self._image_sha256, self._wal_bytes, self._wal_in_use, frame)
-        file_unlock(lock)
         self._wal_bytes = outcome.bytes
         if not outcome.written:
+            file_unlock(lock)
             return Err(DbError.ConnectionFailed(path: self._path, message: "failed to append pure database WAL transaction"))
         self._wal_in_use = true
         self._settle()
+        var folded_ok = false
+        if self._should_fold_wal():
+            # The commit is already durable; folding is retried after the next.
+            folded_ok = self._persist_locked().is_ok()
+        file_unlock(lock)
+        if folded_ok:
+            for table in self._store.tables: _table_compact(table)
         Ok(())
 
     me _load() -> Result<(), DbError>:
@@ -608,6 +634,7 @@ class PureDatabase:
     # acknowledged transactions and must not pass for a shorter history.
     me _replay_wal() -> text:
         val wal_path = self._path + ".wal"
+        self._wal_has_log_writer = false
         self._wal_bytes = _file_bytes(wal_path)
         if self._wal_bytes == 0:
             return ""
@@ -683,6 +710,8 @@ class PureDatabase:
                 # The line after a refused transaction takes it back.
                 val refused = i + 1 < complete and lines[i + 1] == _WAL_VOID
                 for op in ops:
+                    if op.starts_with("D|"):
+                        self._wal_has_log_writer = true
                     if op != "" and not refused:
                         val problem = _wal_apply(self._store, op)
                         if problem != "":

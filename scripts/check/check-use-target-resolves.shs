@@ -167,39 +167,31 @@ done
 #   CLASS \t path:line \t module-path \t member
 # and, on the LAST line, `#COUNT <n>` -- the number of use targets examined,
 # which is the non-vacuity witness. Everything else goes to stderr.
+#
+# `run_awk_scanner <work_dir> <files_txt> [only_file] [mat_file]`
+#   When `only_file` is non-empty, Pass 1 still builds the full module index
+#   from `files_txt`, while Pass 2 only parses the files listed in `only_file`.
+#   When `mat_file` is non-empty, Pass 3 checks that every target file it needs
+#   is listed in `mat_file`; if any are missing, it emits `#NEED <path>` lines
+#   and exits so the caller can materialize them in one batch and re-run.
 # ---------------------------------------------------------------------------
-scan_tree() {
-    st_root=$1
-    ( cd "$st_root" 2>/dev/null || exit 0
-      # Owned .spl files only. Vendored trees are excluded per CLAUDE.md's
-      # Owned-Code Scope. `git ls-files` when available (respects the index and
-      # is far faster); plain find otherwise, so fixtures without a git repo
-      # still work.
-      if [ -d .git ] && command -v git >/dev/null 2>&1; then
-          git -c core.quotePath=false ls-files -- 'src/*.spl' 'src/**/*.spl' 'test/*.spl' 'test/**/*.spl' 2>/dev/null
-      else
-          find src test -name '*.spl' -type f 2>/dev/null
-      fi |
-      grep -v '/vendor/' |
-      LC_ALL=C sort
-    ) > "$TMP/files.txt" 2>/dev/null
-
-    [ -s "$TMP/files.txt" ] || { echo "#COUNT 0"; return 0; }
-    st_missing=0
-    while IFS= read -r st_path; do
-        [ -f "$st_root/$st_path" ] || { echo "#ERROR tracked source is not materialized: $st_path"; st_missing=1; break; }
-    done < "$TMP/files.txt"
-    [ "$st_missing" -eq 0 ] || { echo "#COUNT 0"; return 0; }
-    # `src/app/<name>` entries that are symlinks: the loader resolves
-    # `app.<name>.*` to the link target. Targets only, their uses are not read.
-    ( cd "$st_root" || exit 0
-      for st_a in cmm_lsp:cmm_lsp t32_lsp_mcp:t32_lsp_mcp mcp_t32:t32_mcp t32_cli:t32_cli; do
-          st_d=examples/10_tooling/trace32_tools/${st_a#*:}
-          [ -d "$st_d" ] && find "$st_d" -name '*.spl' -type f | sed "s|^|@app.${st_a%%:*} $st_d |"
-      done ) >> "$TMP/files.txt"
-
-    ( cd "$st_root" || exit 0
-      awk '
+run_awk_scanner() {
+    ras_root=$1; ras_files=$2; ras_only=${3:-}; ras_mat=${4:-}
+    ( cd "$ras_root" || exit 0
+      awk -v ONLY_FILE="$ras_only" -v MAT_FILE="$ras_mat" '
+      BEGIN {
+          USE_ONLY = (ONLY_FILE != "")
+          if (USE_ONLY) {
+              while ((getline _op < ONLY_FILE) > 0) if (_op != "") ONLY[_op] = 1
+              close(ONLY_FILE)
+          }
+          USE_MAT = (MAT_FILE != "")
+          if (USE_MAT) {
+              while ((getline _mp < MAT_FILE) > 0) if (_mp != "") MAT[_mp] = 1
+              close(MAT_FILE)
+          }
+          NMISS = 0
+      }
       # ---- module key derivation -------------------------------------------
       function keyify(p,   k) {
           k = p
@@ -298,12 +290,18 @@ scan_tree() {
 
       END {
           # ---- pass 2: collect every `use` record --------------------------
-          for (i = 1; i <= NFILES; i++) resolvefile(FILES[i])
+          for (i = 1; i <= NFILES; i++) {
+              if (!USE_ONLY || (FILES[i] in ONLY)) resolvefile(FILES[i])
+          }
           # ---- pass 3: read ONLY the files something imports from ----------
           # Reading all ~15k owned files to build a token table is quadratic in
           # memory and never finished on this tree; the member test only ever
           # consults an import TARGET, so only targets are read.
           for (f in NEED) scanfile(f)
+          if (NMISS > 0) {
+              for (f in MISS) printf("#NEED %s\n", f)
+              exit 0
+          }
           # ---- pass 4: classify --------------------------------------------
           for (i = 1; i <= NREC; i++) classify(i)
           printf("#COUNT %d\n", CHECKED)
@@ -311,6 +309,10 @@ scan_tree() {
 
       function scanfile(p,   line, n, j, t, kw, nm, mod, fl, nc, C, ci) {
           if (p in SCANNED) return
+          if (USE_MAT && !(p in MAT)) {
+              if (!(p in MISS)) { MISS[p] = 1; NMISS++ }
+              return
+          }
           SCANNED[p] = 1
           while ((getline line < p) > 0) {
               # declarations
@@ -485,6 +487,10 @@ scan_tree() {
       }
 
       function resolvefile(p,   line, lno, buf, start, mod, members, n, j, s) {
+          if (USE_MAT && !(p in MAT)) {
+              if (!(p in MISS)) { MISS[p] = 1; NMISS++ }
+              return
+          }
           buf = ""; lno = 0; start = 0; intri = 0
           while ((getline line < p) > 0) {
               lno++
@@ -640,8 +646,41 @@ scan_tree() {
               emit("MEMBER_MISSING", p, lno, mod, nm)
           }
       }
-      ' "$TMP/files.txt" /dev/null 2>/dev/null
+      ' "$ras_files" /dev/null 2>/dev/null
     )
+}
+
+scan_tree() {
+    st_root=$1
+    ( cd "$st_root" 2>/dev/null || exit 0
+      # Owned .spl files only. Vendored trees are excluded per CLAUDE.md's
+      # Owned-Code Scope. `git ls-files` when available (respects the index and
+      # is far faster); plain find otherwise, so fixtures without a git repo
+      # still work.
+      if [ -d .git ] && command -v git >/dev/null 2>&1; then
+          git -c core.quotePath=false ls-files -- 'src/*.spl' 'src/**/*.spl' 'test/*.spl' 'test/**/*.spl' 2>/dev/null
+      else
+          find src test -name '*.spl' -type f 2>/dev/null
+      fi |
+      grep -v '/vendor/' |
+      LC_ALL=C sort
+    ) > "$TMP/files.txt" 2>/dev/null
+
+    [ -s "$TMP/files.txt" ] || { echo "#COUNT 0"; return 0; }
+    st_missing=0
+    while IFS= read -r st_path; do
+        [ -f "$st_root/$st_path" ] || { echo "#ERROR tracked source is not materialized: $st_path"; st_missing=1; break; }
+    done < "$TMP/files.txt"
+    [ "$st_missing" -eq 0 ] || { echo "#COUNT 0"; return 0; }
+    # `src/app/<name>` entries that are symlinks: the loader resolves
+    # `app.<name>.*` to the link target. Targets only, their uses are not read.
+    ( cd "$st_root" || exit 0
+      for st_a in cmm_lsp:cmm_lsp t32_lsp_mcp:t32_lsp_mcp mcp_t32:t32_mcp t32_cli:t32_cli; do
+          st_d=examples/10_tooling/trace32_tools/${st_a#*:}
+          [ -d "$st_d" ] && find "$st_d" -name '*.spl' -type f | sed "s|^|@app.${st_a%%:*} $st_d |"
+      done ) >> "$TMP/files.txt"
+
+    run_awk_scanner "$st_root" "$TMP/files.txt" "" ""
 }
 
 # Run a scan and split it into an offender list + a checked count.
@@ -667,30 +706,350 @@ normalize_enforced() {
     ' "$1" | LC_ALL=C sort -u > "$2"
 }
 
-# export_rev <repo> <rev> <dest>: the committed .spl files the scanner reads,
-# never the working copy. A blob-filtered clone gets its blobs in one fetch.
-export_rev() {
-    er_abs=$3
-    mkdir -p "$er_abs" || return 1
-    git -C "$1" -c core.quotePath=false ls-tree -r "$2" -- src test examples/10_tooling/trace32_tools > "$er_abs.tree" 2>/dev/null || return 1
-    awk -F'\t' '$2 ~ /\.spl$/ && $2 !~ /\/vendor\// && $1 ~ / blob / { print $2 > P; split($1, a, " "); print a[3] > O }
-        ' P="$er_abs.paths" O="$er_abs.oids" "$er_abs.tree"
-    [ -s "$er_abs.paths" ] || return 1
-    er_rem=$(git -C "$1" config --get-regexp '^remote\..*\.promisor$' 2>/dev/null |
+# list_rev_tree <repo> <rev> <prefix>: build the module path index and ls-tree
+# metadata for committed owned `.spl` regular files without checking them out.
+list_rev_tree() {
+    lrt_repo=$1; lrt_rev=$2; lrt_pre=$3
+    git -C "$lrt_repo" -c core.quotePath=false ls-tree -r "$lrt_rev" -- src test examples/10_tooling/trace32_tools > "$lrt_pre.raw" 2>/dev/null || return 1
+    awk -F'\t' '
+      $1 ~ /^100[0-9][0-9][0-9] blob / && $2 ~ /\.spl$/ && $2 !~ /\/vendor\// {
+          p = $2
+          print $0 > TREE
+          if (p ~ /^(src|test)\//) {
+              print p > OWN
+          } else if (p ~ /^examples\/10_tooling\/trace32_tools\/cmm_lsp\//) {
+              print "@app.cmm_lsp examples/10_tooling/trace32_tools/cmm_lsp " p > ALIAS
+          } else if (p ~ /^examples\/10_tooling\/trace32_tools\/t32_lsp_mcp\//) {
+              print "@app.t32_lsp_mcp examples/10_tooling/trace32_tools/t32_lsp_mcp " p > ALIAS
+          } else if (p ~ /^examples\/10_tooling\/trace32_tools\/t32_mcp\//) {
+              print "@app.mcp_t32 examples/10_tooling/trace32_tools/t32_mcp " p > ALIAS
+          } else if (p ~ /^examples\/10_tooling\/trace32_tools\/t32_cli\//) {
+              print "@app.t32_cli examples/10_tooling/trace32_tools/t32_cli " p > ALIAS
+          }
+      }
+    ' TREE="$lrt_pre.tree" OWN="$lrt_pre.own.unsorted" ALIAS="$lrt_pre.alias" "$lrt_pre.raw"
+    [ -f "$lrt_pre.own.unsorted" ] || : > "$lrt_pre.own.unsorted"
+    [ -f "$lrt_pre.alias" ] || : > "$lrt_pre.alias"
+    [ -f "$lrt_pre.tree" ] || : > "$lrt_pre.tree"
+    LC_ALL=C sort "$lrt_pre.own.unsorted" > "$lrt_pre.own"
+    cat "$lrt_pre.own" "$lrt_pre.alias" > "$lrt_pre.files"
+    [ -s "$lrt_pre.tree" ]
+}
+
+# materialize_rev_paths <repo> <tree_file> <want_paths> <dest_dir> <mat_file>
+# Checks out ONLY the requested paths (that are not already in <mat_file>) from
+# the commit's ls-tree metadata in one batch. Handles promisor repos in one fetch.
+materialize_rev_paths() {
+    mrp_repo=$1; mrp_tree=$2; mrp_want=$3; mrp_dest=$4; mrp_mat=$5
+    mkdir -p "$mrp_dest" || return 1
+    [ -f "$mrp_mat" ] || : > "$mrp_mat"
+    LC_ALL=C sort -u "$mrp_want" | LC_ALL=C comm -23 - "$mrp_mat" > "$mrp_dest.pending"
+    [ -s "$mrp_dest.pending" ] || return 0
+    awk -F'\t' '
+      NR == FNR { want[$0] = 1; next }
+      ($2 in want) {
+          print $0 > BT
+          print $2 > BP
+          split($1, a, " "); print a[3] > BO
+      }
+    ' BT="$mrp_dest.batch.tree" BP="$mrp_dest.batch.paths" BO="$mrp_dest.batch.oids" \
+      "$mrp_dest.pending" "$mrp_tree"
+    [ -s "$mrp_dest.batch.paths" ] || return 0
+    mrp_rem=$(git -C "$mrp_repo" config --get-regexp '^remote\..*\.promisor$' 2>/dev/null |
         awk '$2 == "true" { sub(/^remote\./, "", $1); sub(/\.promisor$/, "", $1); print $1; exit }')
-    if [ -n "$er_rem" ]; then
-        LC_ALL=C sort -u "$er_abs.oids" > "$er_abs.want"
-        git -C "$1" cat-file --batch-all-objects --unordered --batch-check='%(objectname)' 2>/dev/null |
-            LC_ALL=C sort -u | LC_ALL=C comm -23 "$er_abs.want" - > "$er_abs.missing"
-        if [ -s "$er_abs.missing" ]; then
-            git -C "$1" -c fetch.negotiationAlgorithm=noop fetch "$er_rem" --no-tags --no-write-fetch-head \
-                --recurse-submodules=no --filter=blob:none --quiet --stdin < "$er_abs.missing" >&2 || return 1
+    if [ -n "$mrp_rem" ]; then
+        LC_ALL=C sort -u "$mrp_dest.batch.oids" > "$mrp_dest.batch.want"
+        git -C "$mrp_repo" cat-file --batch-all-objects --unordered --batch-check='%(objectname)' 2>/dev/null |
+            LC_ALL=C sort -u | LC_ALL=C comm -23 "$mrp_dest.batch.want" - > "$mrp_dest.batch.missing"
+        if [ -s "$mrp_dest.batch.missing" ]; then
+            git -C "$mrp_repo" -c fetch.negotiationAlgorithm=noop fetch "$mrp_rem" --no-tags --no-write-fetch-head \
+                --recurse-submodules=no --filter=blob:none --quiet --stdin < "$mrp_dest.batch.missing" >&2 || return 1
         fi
     fi
-    GIT_INDEX_FILE="$er_abs.index" git -C "$1" -c core.sparseCheckout=false read-tree "$2" 2>/dev/null || return 1
-    GIT_INDEX_FILE="$er_abs.index" git -C "$1" -c core.sparseCheckout=false -c core.autocrlf=false \
-        checkout-index --prefix="$er_abs/" --stdin < "$er_abs.paths" 2>/dev/null || return 1
-    [ "$(find "$er_abs" ! -type d | wc -l)" -eq "$(wc -l < "$er_abs.paths")" ]
+    rm -f "$mrp_dest.index"
+    GIT_INDEX_FILE="$mrp_dest.index" git -C "$mrp_repo" -c core.sparseCheckout=false update-index --index-info < "$mrp_dest.batch.tree" 2>/dev/null || return 1
+    GIT_INDEX_FILE="$mrp_dest.index" git -C "$mrp_repo" -c core.sparseCheckout=false -c core.autocrlf=false \
+        checkout-index --prefix="$mrp_dest/" --stdin < "$mrp_dest.batch.paths" 2>/dev/null || return 1
+    cat "$mrp_mat" "$mrp_dest.batch.paths" | LC_ALL=C sort -u > "$mrp_mat.next"
+    mv -f "$mrp_mat.next" "$mrp_mat"
+    return 0
+}
+
+# scan_rev_subset <repo> <tree_prefix> <only_file> <co_dir> <out_file>
+# Runs the exact scanner on ONLY the importers in <only_file>, materializing
+# only the target files (and transitive wildcard re-exports) they actually touch.
+scan_rev_subset() {
+    srs_repo=$1; srs_pre=$2; srs_only=$3; srs_co=$4; srs_out=$5
+    rm -rf "$srs_co" "$srs_co.mat"
+    mkdir -p "$srs_co" || return 1
+    : > "$srs_co.mat"
+    materialize_rev_paths "$srs_repo" "$srs_pre.tree" "$srs_only" "$srs_co" "$srs_co.mat" || return 1
+    srs_wave=0
+    while [ "$srs_wave" -lt 16 ]; do
+        srs_wave=$(( srs_wave + 1 ))
+        run_awk_scanner "$srs_co" "$srs_pre.files" "$srs_only" "$srs_co.mat" > "$TMP/raw.txt" 2>/dev/null
+        sed -n 's/^#NEED //p' "$TMP/raw.txt" > "$srs_co.need"
+        if [ -s "$srs_co.need" ]; then
+            materialize_rev_paths "$srs_repo" "$srs_pre.tree" "$srs_co.need" "$srs_co" "$srs_co.mat" || return 1
+            continue
+        fi
+        break
+    done
+    if [ -s "$srs_co.need" ]; then
+        RS_COUNT=0
+        RS_ERROR="exceeded materialization wave limit"
+        : > "$srs_out"
+        return 0
+    fi
+    RS_COUNT=$(sed -n 's/^#COUNT //p' "$TMP/raw.txt" | tail -1)
+    RS_ERROR=$(sed -n 's/^#ERROR //p' "$TMP/raw.txt" | head -1)
+    [ -n "${RS_COUNT:-}" ] || RS_COUNT=0
+    grep -v '^#COUNT ' "$TMP/raw.txt" | grep -v '^#ERROR ' | grep -v '^#NEED ' | LC_ALL=C sort -u > "$srs_out"
+}
+
+# find_affected_importers <repo> <rev> <base_rev> <tree_prefix> <changed_file> <out_file>
+# Computes every owned .spl file at <rev> that could have a new unresolvable
+# import: every changed file that exists at <rev>, plus every unchanged file
+# that imports a changed/deleted/moved module whose surface shrank (including
+# through __init__.spl siblings, relative dot imports, or transitive wildcard
+# re-export facades).
+find_affected_importers() {
+    fai_repo=$1; fai_rev=$2; fai_base=$3; fai_pre=$4; fai_chg=$5; fai_out=$6
+    fai_d="$TMP/fai"
+    rm -rf "$fai_d" && mkdir -p "$fai_d" || return 1
+
+    LC_ALL=C sort -u "$fai_chg" > "$fai_d/all_changed"
+    LC_ALL=C comm -12 "$fai_d/all_changed" "$fai_pre.own" > "$fai_d/cand"
+    LC_ALL=C comm -23 "$fai_d/all_changed" "$fai_pre.own" > "$fai_d/deleted"
+    : > "$fai_d/frontier"
+    : > "$fai_d/seen_targets"
+    : > "$fai_d/seen_pats"
+
+    # Determine which changed files can actually break an unchanged importer:
+    #   - Deleted files (always).
+    #   - Added files only if they could shadow an existing module key
+    #     (__init__.spl shadowing mod.spl, or a same-stem/same-dir module).
+    #   - Modified files ONLY if they lost at least one identifier word or a
+    #     wildcard re-export line between <base_rev> and <rev>. Since the
+    #     enforced classes (MODULE_MISSING / MEMBER_MISSING) are monotonic in
+    #     the target's word set and wildcard re-export set, a file that loses
+    #     neither cannot break any unchanged importer.
+    cat "$fai_d/deleted" > "$fai_d/frontier.raw"
+    git -C "$fai_repo" -c core.quotePath=false diff --no-renames --name-status "$fai_base" "$fai_rev" \
+        -- 'src/*.spl' 'test/*.spl' 'examples/10_tooling/trace32_tools/*.spl' 2>/dev/null |
+        awk -F'\t' '$2 !~ /\/vendor\// { print $1 "\t" $2 }' > "$fai_d/status"
+    while IFS='	' read -r fai_st fai_p; do
+        case "$fai_st" in
+            A*)
+                case "$fai_p" in
+                    */__init__.spl) echo "$fai_p" >> "$fai_d/frontier.raw" ;;
+                esac
+                ;;
+            M*)
+                # Check if fai_p lost any word token or wildcard re-export line.
+                git -C "$fai_repo" show "$fai_rev:$fai_p" > "$fai_d/new.tmp" 2>/dev/null || continue
+                git -C "$fai_repo" show "$fai_base:$fai_p" > "$fai_d/old.tmp" 2>/dev/null || continue
+                fai_lost=$(awk '
+                  function wildline(l) {
+                      sub(/#.*$/, "", l)
+                      if (l ~ /^[ \t]*export[ \t]+[*{].*[ \t]from[ \t]+[A-Za-z_.]/) return 1
+                      if (l ~ /^[ \t]*((pub|export)[ \t]+)?(use[ \t]+)?(lazy[ \t]+)?[A-Za-z_.][A-Za-z_0-9.]*(\*|\{[ \t]*\*[ \t]*\})[ \t]*$/ &&
+                          l ~ /^[ \t]*(pub[ \t]+use|export|use)[ \t]/) return 1
+                      return 0
+                  }
+                  NR == FNR {
+                      n = split($0, W, /[^A-Za-z_0-9]+/)
+                      for (i = 1; i <= n; i++) if (W[i] != "") new_w[W[i]] = 1
+                      if (wildline($0)) new_wild[$0] = 1
+                      next
+                  }
+                  {
+                      n = split($0, W, /[^A-Za-z_0-9]+/)
+                      for (i = 1; i <= n; i++) if (W[i] != "" && !(W[i] in new_w)) { print "1"; exit }
+                      if (wildline($0) && !($0 in new_wild)) { print "1"; exit }
+                  }
+                ' "$fai_d/new.tmp" "$fai_d/old.tmp")
+                [ -n "$fai_lost" ] && echo "$fai_p" >> "$fai_d/frontier.raw"
+                ;;
+        esac
+    done < "$fai_d/status"
+    LC_ALL=C sort -u "$fai_d/frontier.raw" > "$fai_d/frontier"
+
+    # If no target surface shrank (only new files or additive/non-breaking edits),
+    # no unchanged importer can break -- skip repo-wide git grep completely!
+    if [ ! -s "$fai_d/frontier" ]; then
+        LC_ALL=C sort -u "$fai_d/cand" | LC_ALL=C comm -12 - "$fai_pre.own" > "$fai_out"
+        return 0
+    fi
+
+    # In a blob-filtered promisor clone, fetch missing blobs once before git grep.
+    fai_rem=$(git -C "$fai_repo" config --get-regexp '^remote\..*\.promisor$' 2>/dev/null |
+        awk '$2 == "true" { sub(/^remote\./, "", $1); sub(/\.promisor$/, "", $1); print $1; exit }')
+    if [ -n "$fai_rem" ]; then
+        awk -F'\t' '{ split($1, a, " "); print a[3] }' "$fai_pre.tree" | LC_ALL=C sort -u > "$fai_d/want"
+        git -C "$fai_repo" cat-file --batch-all-objects --unordered --batch-check='%(objectname)' 2>/dev/null |
+            LC_ALL=C sort -u | LC_ALL=C comm -23 "$fai_d/want" - > "$fai_d/missing"
+        if [ -s "$fai_d/missing" ]; then
+            git -C "$fai_repo" -c fetch.negotiationAlgorithm=noop fetch "$fai_rem" --no-tags --no-write-fetch-head \
+                --recurse-submodules=no --filter=blob:none --quiet --stdin < "$fai_d/missing" >&2 || return 1
+        fi
+    fi
+
+    # For deleted files only, also catch multi-line `use parent.{\n submod\n}`
+    # where the deleted submodule basename appears on a continuation line.
+    if [ -s "$fai_d/deleted" ]; then
+        awk '
+          {
+              b = $0; sub(/^.*\//, "", b); sub(/\.spl$/, "", b)
+              if (b != "" && b != "__init__" && b != "mod") print b
+          }
+        ' "$fai_d/deleted" | LC_ALL=C sort -u > "$fai_d/del_pats"
+        if [ -s "$fai_d/del_pats" ]; then
+            git -C "$fai_repo" -c core.quotePath=false grep -l -w -F -f "$fai_d/del_pats" "$fai_rev" -- 'src/*.spl' 'test/*.spl' 2>/dev/null |
+                sed "s|^$fai_rev:||" | grep -v '/vendor/' >> "$fai_d/cand"
+        fi
+    fi
+
+    fai_hop=0
+    while [ -s "$fai_d/frontier" ] && [ "$fai_hop" -lt 8 ]; do
+        fai_hop=$(( fai_hop + 1 ))
+        cat "$fai_d/seen_targets" "$fai_d/frontier" | LC_ALL=C sort -u > "$fai_d/seen_targets.next"
+        mv -f "$fai_d/seen_targets.next" "$fai_d/seen_targets"
+
+        # Derive module stems (for repo-wide git grep), sibling files (for
+        # __init__.spl surface and mod.spl bare imports), and init dirs (for
+        # relative dot imports like `use ..{sym}`).
+        awk '
+          NR == FNR {
+              own[$0] = 1
+              d = $0; sub(/\/[^\/]*$/, "", d)
+              dir_list[d] = (d in dir_list ? dir_list[d] "\n" $0 : $0)
+              next
+          }
+          function add_dir_stem(d,   seg) {
+              seg = d; sub(/^.*\//, "", seg)
+              if (seg != "" && seg != "src" && seg != "test") {
+                  print seg > PATS
+                  if (seg ~ /^[0-9]+\./) {
+                      sub(/^[0-9]+\./, "", seg)
+                      if (seg != "") print seg > PATS
+                  }
+              }
+              if (d == "examples/10_tooling/trace32_tools/cmm_lsp") print "cmm_lsp" > PATS
+              else if (d == "examples/10_tooling/trace32_tools/t32_lsp_mcp") print "t32_lsp_mcp" > PATS
+              else if (d == "examples/10_tooling/trace32_tools/t32_mcp") print "mcp_t32" > PATS
+              else if (d == "examples/10_tooling/trace32_tools/t32_cli") print "t32_cli" > PATS
+          }
+          {
+              p = $0
+              d = p; sub(/\/[^\/]*$/, "", d)
+              b = p; sub(/^.*\//, "", b); sub(/\.spl$/, "", b)
+              if (b == "__init__") {
+                  add_dir_stem(d)
+                  print d > INITDIRS
+                  if (d in dir_list) {
+                      n = split(dir_list[d], S, "\n")
+                      for (i = 1; i <= n; i++) {
+                          if (S[i] != "") {
+                              print S[i] > EXTRA_CAND
+                              print S[i] > NEXT_FRONT
+                          }
+                      }
+                  }
+              } else if (b == "mod") {
+                  add_dir_stem(d)
+                  if (d in dir_list) {
+                      n = split(dir_list[d], S, "\n")
+                      for (i = 1; i <= n; i++) if (S[i] != "") print S[i] > EXTRA_CAND
+                  }
+              } else if (b != "") {
+                  print b > PATS
+                  if (index(b, ".") > 0) {
+                      lead = b; sub(/\..*$/, "", lead)
+                      if (lead != "") print lead > PATS
+                  }
+              }
+          }
+        ' PATS="$fai_d/pats.raw" EXTRA_CAND="$fai_d/extra_cand" NEXT_FRONT="$fai_d/next_front.raw" \
+          INITDIRS="$fai_d/init_dirs" "$fai_pre.own" "$fai_d/frontier"
+
+        [ -f "$fai_d/pats.raw" ] || : > "$fai_d/pats.raw"
+        [ -f "$fai_d/extra_cand" ] || : > "$fai_d/extra_cand"
+        [ -f "$fai_d/next_front.raw" ] || : > "$fai_d/next_front.raw"
+        [ -f "$fai_d/init_dirs" ] || : > "$fai_d/init_dirs"
+
+        # Any descendant of a changed __init__.spl dir with a relative dot import.
+        if [ -s "$fai_d/init_dirs" ]; then
+            LC_ALL=C sort -u "$fai_d/init_dirs" | while IFS= read -r fai_id; do
+                git -C "$fai_repo" -c core.quotePath=false grep -l -E '(^|[[:space:]])use[[:space:]]+\.+' "$fai_rev" -- "$fai_id" 2>/dev/null |
+                    sed "s|^$fai_rev:||" | grep -v '/vendor/'
+            done >> "$fai_d/extra_cand"
+        fi
+
+        LC_ALL=C sort -u "$fai_d/pats.raw" | LC_ALL=C comm -23 - "$fai_d/seen_pats" > "$fai_d/pats"
+        cat "$fai_d/seen_pats" "$fai_d/pats" | LC_ALL=C sort -u > "$fai_d/seen_pats.next"
+        mv -f "$fai_d/seen_pats.next" "$fai_d/seen_pats"
+
+        : > "$fai_d/matched"
+        if [ -s "$fai_d/pats" ]; then
+            # Chunk patterns (80 per regex) and match ONLY use/export lines so
+            # unrelated identifiers in code/comments never trigger false scans.
+            # Check that the stem appears in the MODULE PATH (before `{`/`(`)
+            # and detect ONLY genuine wildcard re-exports (`use ...*` or
+            # `export * from ...`) for the next frontier hop.
+            awk '
+              {
+                  s = $0
+                  gsub(/[][.^$*+?()|{}\\]/, "\\\\&", s)
+                  if (s == "") next
+                  buf = (buf == "" ? s : buf "|" s)
+                  cnt++
+                  if (cnt >= 80) { print buf; buf = ""; cnt = 0 }
+              }
+              END { if (buf != "") print buf }
+            ' "$fai_d/pats" > "$fai_d/chunks"
+            while IFS= read -r fai_alt; do
+                [ -n "$fai_alt" ] || continue
+                fai_re="^[[:space:]]*((pub|export)[[:space:]]+)?(use|export)[[:space:]].*[^A-Za-z0-9_]($fai_alt)([^A-Za-z0-9_]|$)"
+                git -C "$fai_repo" -c core.quotePath=false grep -E "$fai_re" "$fai_rev" -- 'src/*.spl' 'test/*.spl' 2>/dev/null |
+                    awk -v rev="$fai_rev:" -v patre="(^|[^A-Za-z0-9_])($fai_alt)([^A-Za-z0-9_]|$)" \
+                        -v M="$fai_d/matched" -v F="$fai_d/next_front.raw" '
+                      index($0, rev) == 1 {
+                          rest = substr($0, length(rev) + 1)
+                          c = index(rest, ":")
+                          if (c <= 1) next
+                          path = substr(rest, 1, c - 1)
+                          if (path ~ /\/vendor\//) next
+                          line = substr(rest, c + 1)
+                          sub(/#.*$/, "", line)
+                          # Only inspect the module path portion (before `{`/`(`)
+                          # unless this is `export * from M`.
+                          modpart = line
+                          if (modpart ~ /^[ \t]*export[ \t]+[*{].*[ \t]from[ \t]+/) {
+                              sub(/^.*[ \t]from[ \t]+/, "", modpart)
+                          } else {
+                              sub(/[{(].*$/, "", modpart)
+                          }
+                          if (modpart !~ patre) next
+                          print path >> M
+                          if ((line ~ /^[ \t]*((pub|export)[ \t]+)?use[ \t]+/ && line ~ /\*/) ||
+                              (line ~ /^[ \t]*export[ \t]+[*{].*[ \t]from[ \t]+/)) {
+                              print path >> F
+                          }
+                      }
+                    '
+            done < "$fai_d/chunks"
+        fi
+
+        cat "$fai_d/cand" "$fai_d/extra_cand" "$fai_d/matched" | LC_ALL=C sort -u |
+            LC_ALL=C comm -12 - "$fai_pre.own" > "$fai_d/cand.next"
+        mv -f "$fai_d/cand.next" "$fai_d/cand"
+
+        LC_ALL=C sort -u "$fai_d/next_front.raw" | LC_ALL=C comm -23 - "$fai_d/seen_targets" > "$fai_d/frontier"
+        rm -f "$fai_d/pats.raw" "$fai_d/extra_cand" "$fai_d/next_front.raw" "$fai_d/init_dirs" "$fai_d/chunks"
+    done
+
+    cp "$fai_d/cand" "$fai_out"
 }
 
 # delta_scan <repo> <rev> <base>: prints the verdict, returns the exit status.
@@ -698,20 +1057,29 @@ delta_scan() {
     ds_new=$(git -C "$1" rev-parse --verify --quiet "$2^{commit}") &&
         ds_mb=$(git -C "$1" merge-base "$3" "$ds_new" 2>/dev/null) || {
         echo "ERROR — nothing was checked (no merge base of $2 and $3)"; return 2; }
-    ds_n=$(git -C "$1" diff --name-only "$ds_mb" "$ds_new" -- 'src/*.spl' 'test/*.spl' | wc -l | tr -d ' ')
-    ds_all=$(git -C "$1" diff --name-only "$ds_mb" "$ds_new" | wc -l | tr -d ' ')
+    ds_all=$(git -C "$1" -c core.quotePath=false diff --name-only "$ds_mb" "$ds_new" | wc -l | tr -d ' ')
     if [ "$ds_all" -eq 0 ]; then
         echo "ERROR — nothing was checked (range changes 0 files)"; return 2
     fi
-    if [ "$ds_n" -eq 0 ]; then
+    git -C "$1" -c core.quotePath=false diff --no-renames --name-only "$ds_mb" "$ds_new" \
+        -- 'src/*.spl' 'test/*.spl' 'examples/10_tooling/trace32_tools/*.spl' |
+        grep -v '/vendor/' | LC_ALL=C sort -u > "$TMP/ds.changed"
+    if [ ! -s "$TMP/ds.changed" ]; then
         echo "PASS — $ds_all changed file(s) checked, none is .spl source under src/ or test/, 0 new"; return 0
     fi
-    rm -rf "$TMP/dn" "$TMP/db"
-    export_rev "$1" "$ds_new" "$TMP/dn" || {
+    rm -rf "$TMP/dn" "$TMP/db" "$TMP/dn.co" "$TMP/db.co"
+    list_rev_tree "$1" "$ds_new" "$TMP/dn" || {
         echo "ERROR — nothing was checked (cannot read committed sources of $ds_new)"; return 2; }
-    run_scan "$TMP/dn" "$TMP/dn.txt"
-    if [ -n "$RS_ERROR" ] || [ "$RS_COUNT" -eq 0 ]; then
-        echo "ERROR — nothing was checked (${RS_ERROR:-0 use targets found})"; return 2
+    find_affected_importers "$1" "$ds_new" "$ds_mb" "$TMP/dn" "$TMP/ds.changed" "$TMP/dn.only" || {
+        echo "ERROR — nothing was checked (cannot resolve affected importers of $ds_new)"; return 2; }
+    if [ ! -s "$TMP/dn.only" ]; then
+        echo "PASS — 0 use(s) checked, 0 new, 0 unlisted one(s) already at the merge base $(printf %.11s "$ds_mb")"
+        return 0
+    fi
+    scan_rev_subset "$1" "$TMP/dn" "$TMP/dn.only" "$TMP/dn.co" "$TMP/dn.txt" || {
+        echo "ERROR — nothing was checked (cannot scan committed sources of $ds_new)"; return 2; }
+    if [ -n "$RS_ERROR" ]; then
+        echo "ERROR — nothing was checked ($RS_ERROR)"; return 2
     fi
     ds_c=$RS_COUNT
     normalize_enforced "$TMP/dn.txt" "$TMP/dn.key"
@@ -720,17 +1088,21 @@ delta_scan() {
     LC_ALL=C comm -23 "$TMP/dn.key" "$TMP/dn.base" > "$TMP/dn.new"
     ds_pre=0
     if [ -s "$TMP/dn.new" ]; then
-        export_rev "$1" "$ds_mb" "$TMP/db" || {
+        list_rev_tree "$1" "$ds_mb" "$TMP/db" || {
             echo "ERROR — nothing was checked (cannot read committed sources of $ds_mb)"; return 2; }
-        run_scan "$TMP/db" "$TMP/db.txt"
-        if [ -n "$RS_ERROR" ] || [ "$RS_COUNT" -eq 0 ]; then
-            echo "ERROR — nothing was checked (merge base: ${RS_ERROR:-0 use targets found})"; return 2
+        cut -f2 "$TMP/dn.new" | LC_ALL=C sort -u | LC_ALL=C comm -12 - "$TMP/db.own" > "$TMP/db.only"
+        if [ -s "$TMP/db.only" ]; then
+            scan_rev_subset "$1" "$TMP/db" "$TMP/db.only" "$TMP/db.co" "$TMP/db.txt" || {
+                echo "ERROR — nothing was checked (cannot scan committed sources of $ds_mb)"; return 2; }
+            if [ -n "$RS_ERROR" ]; then
+                echo "ERROR — nothing was checked (merge base: $RS_ERROR)"; return 2
+            fi
+            normalize_enforced "$TMP/db.txt" "$TMP/db.key"
+            ds_pre=$(wc -l < "$TMP/dn.new" | tr -d ' ')
+            LC_ALL=C comm -23 "$TMP/dn.new" "$TMP/db.key" > "$TMP/dn.delta"
+            mv -f "$TMP/dn.delta" "$TMP/dn.new"
+            ds_pre=$(( ds_pre - $(wc -l < "$TMP/dn.new") ))
         fi
-        normalize_enforced "$TMP/db.txt" "$TMP/db.key"
-        ds_pre=$(wc -l < "$TMP/dn.new" | tr -d ' ')
-        LC_ALL=C comm -23 "$TMP/dn.new" "$TMP/db.key" > "$TMP/dn.delta"
-        mv -f "$TMP/dn.delta" "$TMP/dn.new"
-        ds_pre=$(( ds_pre - $(wc -l < "$TMP/dn.new") ))
     fi
     ds_k=$(wc -l < "$TMP/dn.new" | tr -d ' ')
     if [ "$ds_k" -ne 0 ]; then
@@ -1020,18 +1392,30 @@ EOF
     }
     git -C "$G" init -q 2>/dev/null; echo n > "$G/notes.txt"
     echo 'pub fn one() -> i64: 1' > "$G/src/app/a/x.spl"
+    echo 'pub fn deep_fn() -> i64: 2' > "$G/src/app/a/impl.spl"
+    echo 'export use app.a.impl.*' > "$G/src/app/a/facade.spl"
     printf 'use app.a.x.{one}\nuse app.a.gone.{old_debt}\n' > "$G/src/app/b/y.spl"
+    echo 'use app.a.facade.{deep_fn}' > "$G/src/app/b/user.spl"
     st_0=$(st_c base)
     echo '# text' > "$G/src/app/b/día.spl"; host_symlink y.spl "$G/src/app/b/link.spl"
     echo 'use app.a.x.{one}' > "$G/src/app/b/z.spl"; st_1=$(st_c clean)
+    echo '# touched' >> "$G/src/app/b/y.spl"; st_1b=$(st_c touched_debt)
+    git -C "$G" checkout -q "$st_1" 2>/dev/null
     echo 'use app.a.x.{never_written}' > "$G/src/app/b/z.spl"; st_2=$(st_c newbad)
     git -C "$G" checkout -q "$st_1" 2>/dev/null
     git -C "$G" mv src/app/a/x.spl src/app/a/x2.spl; st_3=$(st_c moved)
+    git -C "$G" checkout -q "$st_1" 2>/dev/null
+    echo 'pub fn two() -> i64: 2' > "$G/src/app/a/x.spl"; st_5=$(st_c renamed_sym)
+    git -C "$G" checkout -q "$st_1" 2>/dev/null
+    echo 'pub fn other_fn() -> i64: 2' > "$G/src/app/a/impl.spl"; st_6=$(st_c facade_sym)
     git -C "$G" checkout -q "$st_1" 2>/dev/null; echo m >> "$G/notes.txt"; st_4=$(st_c notes)
     echo 'use app.a.dirty.{q}' > "$G/src/app/b/z.spl"
-    st_d "old debt" 0 "0 new, 1 unlisted" "$st_1" "$st_0"
+    st_d "old debt (unchanged)" 0 "0 new" "$st_1" "$st_0"
+    st_d "old debt (modified)" 0 "0 new, 1 unlisted" "$st_1b" "$st_0"
     st_d "new missing member" 1 never_written "$st_2" "$st_0"
     st_d "moved module" 1 "app.a.x" "$st_3" "$st_0"
+    st_d "renamed symbol under unchanged importer" 1 "one" "$st_5" "$st_0"
+    st_d "removed symbol behind wildcard facade" 1 "deep_fn" "$st_6" "$st_0"
     st_d "no source change" 0 "1 changed file" "$st_4" "$st_1"
     st_d "empty range" 2 "nothing was checked" "$st_1" "$st_1"
     st_d "unknown base" 2 "nothing was checked" "$st_1" no-such-rev

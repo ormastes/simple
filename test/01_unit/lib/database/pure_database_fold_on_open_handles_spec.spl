@@ -13,6 +13,7 @@ use std.spec.{describe, it, expect}
 use std.database.sql.types.{DbValue}
 use std.io_runtime.{file_exists, file_size_signed, getpid, time_now_unix_micros, process_run}
 use std.nogc_sync_mut.io.file_ops.{file_read, file_atomic_write, file_lock, file_unlock}
+use std.database.pure_sql.{PureLogWriterV1}
 use nogc_sync_mut.database.pure_sql._PureDatabase.pure_database.{PureDatabase, _wal_fold_threshold}
 
 fn _new_dir(tag: text) -> text:
@@ -115,3 +116,50 @@ describe "PureDatabase fold on open":
         expect(_wal_fold_threshold(52428800)).to_equal(52428800)
         # The log of a very large image does not grow for ever.
         expect(_wal_fold_threshold(10737418240)).to_equal(67108864)
+
+    it "folds a single commit larger than the threshold under one commit lock without leaving the writer stale":
+        # Open 1 regression: a single commit larger than 2x the fold limit must
+        # append and fold while holding one commit lock so no open() can
+        # interleave between append and fold and make the writer stale.
+        val dir = _new_dir("single_large_commit")
+        val path = dir + "/a.sdb"
+        var writer = _build(path, 1)
+        val huge_value = "h" + "z".repeat(40000)
+        expect(_put(writer, "k0", huge_value)).to_equal(true)
+        # Fold completed before commit_wal() released the lock.
+        expect(_log_bytes(path)).to_equal(0)
+
+        var reader = PureDatabase.open(path).unwrap()
+        expect(_value(reader, "k0") == huge_value).to_equal(true)
+
+        # The writer stays current and its next commit succeeds.
+        expect(_put(writer, "k0", "after_huge")).to_equal(true)
+        var again = PureDatabase.open(path).unwrap()
+        expect(_value(again, "k0")).to_equal("after_huge")
+        _remove(dir)
+
+    it "does not fold on plain open when PureLogWriterV1 wrote the log past twice the threshold":
+        # Open 2 regression: PureLogWriterV1 folds only when its caller asks.
+        # Even when its WAL grows past 2x the fold limit, a plain open() must
+        # read the log without folding it behind the writer.
+        val dir = _new_dir("log_writer_open")
+        val path = dir + "/a.sdb"
+        val _ = _build(path, 1)
+        var log = PureLogWriterV1.open(path, "t", 0).unwrap()
+        val payload = "w".repeat(8000)
+        for at in 0..6:
+            log.commit([[DbValue.Text(value: "k0"), DbValue.Text(value: "lw{at}_{payload}")]], []).unwrap()
+        val wal_before = _log_bytes(path)
+        expect(wal_before).to_be_greater_than(2 * _wal_fold_threshold(file_size_signed(path)))
+
+        var reader = PureDatabase.open(path).unwrap()
+        expect(_value(reader, "k0").starts_with("lw5_")).to_equal(true)
+        expect(_log_bytes(path)).to_equal(wal_before)
+
+        # The PureLogWriterV1 handle is still valid and can commit and fold.
+        log.commit([[DbValue.Text(value: "k0"), DbValue.Text(value: "lw_after")]], []).unwrap()
+        var after = PureDatabase.open(path).unwrap()
+        expect(_value(after, "k0")).to_equal("lw_after")
+        log.fold().unwrap()
+        expect(_log_bytes(path)).to_equal(0)
+        _remove(dir)
