@@ -1,0 +1,416 @@
+"""
+Regression spec for W-MEM1: per-function working-data release in MIR lowering.
+
+Verifies that `MirLowering.release_per_function_working_data_v1()`:
+1. Clears `MirBuilder` per-function buffers and per-function `MirLowering`
+   caches/AST handles that `reset_function_local_tracking()` previously missed.
+2. Preserves module-level declarations, globals, types, `vm_reported`,
+   `collection_literal_ordinals`, and already-lowered `MirFunction` entries
+   in `builder.module.functions` without aliasing loss.
+3. Actually executes between functions during multi-function module lowering
+   and leaves zero stale per-function working buffers at module exit.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.common.diagnostics.span.{Span}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_definitions.{HirBlock, HirExpr, HirExprKind}
+use compiler.hir.hir_types.{SymbolId, SymbolTable, HirType, HirTypeKind}
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_types.{LocalId, BlockId, MirType}
+use compiler.mir.mir_instructions.{MirFunction, MirSignature, MirBlock, MirTerminator}
+
+fn make_dummy_span() -> Span:
+    Span(start: 1, end: 2, line: 1, col: 1, length: 1, file: "probe.spl")
+
+fn make_dummy_fn(sym_id: i64, name: text) -> MirFunction:
+    val entry = MirBlock(
+        id: BlockId.entry(),
+        label: Some("entry"),
+        instructions: [],
+        terminator: MirTerminator.Ret(None)
+    )
+    MirFunction(
+        symbol: SymbolId.new(sym_id),
+        name: name,
+        signature: MirSignature(params: [], return_type: MirType.unit(), is_variadic: false),
+        locals: [],
+        blocks: [entry],
+        entry_block: BlockId.entry(),
+        span: Span.empty(),
+        generic_params: [],
+        is_generic_template: false,
+        specialization_of: None,
+        type_bindings: {},
+        layout_phase: None,
+        is_kernel: false,
+        gpu_target: "",
+        gpu_backend_order: "",
+        is_export_c: false,
+        export_name: "",
+        has_fast_math: false,
+        unroll_factor: 0,
+        pipeline_ii: 0,
+        memory_banks: 0
+    )
+
+describe "MIR per-function working-data release":
+    it "clears missed per-function builder buffers and scratch caches while preserving module state":
+        var lowering = MirLowering.new(SymbolTable.new())
+
+        # Populate module-level state that MUST survive release.
+        lowering.current_module_id = "probe.mod"
+        lowering.global_symbol_ids[10] = true
+        lowering.struct_field_order["probe.mod::Pair"] = ["a", "b"]
+        lowering.vm_reported["probe.spl:4:5"] = true
+        lowering.collection_literal_ordinals["ast://probe.mod/f/array-membership"] = 2
+        val existing_fn = make_dummy_fn(100, "already_lowered")
+        var bldr_seed = lowering.builder
+        var mod_seed = bldr_seed.module
+        var fns_seed = mod_seed.functions
+        fns_seed[existing_fn.symbol] = existing_fn
+        mod_seed.functions = fns_seed
+        bldr_seed.module = mod_seed
+        # Populate per-function builder buffers that end_function() leaves pinned.
+        bldr_seed.current_function = Some(existing_fn)
+        bldr_seed.next_local_id = 42
+        bldr_seed.next_block_id = 9
+        bldr_seed.locals = [MirLocal(
+            id: LocalId(id: 0), name: Some("tmp"), type_: MirType.i64(),
+            kind: LocalKind.Temp, is_ghost: false,
+            short_borrow: false, short_mutable: false, short_boundary: -1
+        )]
+        bldr_seed.blocks = [MirBlock(
+            id: BlockId.entry(), label: Some("entry"), instructions: [],
+            terminator: MirTerminator.Unreachable
+        )]
+        bldr_seed.instructions = [MirInst(kind: MirInstKind.Nop, span: None)]
+        bldr_seed.current_span = Some(make_dummy_span())
+        bldr_seed.enum_semantic_recording = true
+        bldr_seed.enum_semantic_site_indices = [0]
+        bldr_seed.enum_semantic_term_nodes = [1]
+        bldr_seed.enum_semantic_site_overflow = true
+        bldr_seed.mut_ref_param_ptrs = [LocalId(id: 1)]
+        bldr_seed.mut_ref_param_values = [LocalId(id: 2)]
+        lowering.builder = bldr_seed
+
+        # Populate per-function MirLowering fields (both existing and previously missed).
+        val dummy_expr = HirExpr(kind: HirExprKind.UnitLit, has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: Span.empty()), span: make_dummy_span())
+        val dummy_block = HirBlock(stmts: [], value: dummy_expr, has: false, span: make_dummy_span())
+        lowering.bind_local(7, LocalId(id: 70))
+        lowering.struct_value_syms[70] = "probe.mod::Pair"
+        lowering.collection_literal_operands[70] = [(LocalId(id: 1), LocalId(id: 2))]
+        lowering.fresh_tuple_keys = [LocalId(id: 3)]
+        lowering.erased_callback_record_bindings["T"] = "probe.mod::Pair"
+        lowering.loop_stack = [(BlockId.entry(), BlockId.entry())]
+        lowering.unsafe_depth = 2
+        lowering.lambda_bindings[1] = dummy_expr
+        lowering.lambda_capture_snapshot[1] = {7: LocalId(id: 70)}
+        lowering.lambda_scope_body = [dummy_block]
+        lowering.array_move_let_symbols[7] = true
+        lowering.array_borrow_body = Some(dummy_block)
+        lowering.accessor_tests_body = Some(dummy_block)
+        lowering.accessor_tests_known = true
+        lowering.accessor_tested_syms[7] = true
+        lowering.accessor_plain_sites["site"] = true
+        lowering.array_literal_move_syms[7] = true
+        lowering.array_release_syms[7] = 1
+        lowering.array_release_owned[7] = true
+        lowering.array_lit_owned[7] = true
+        lowering.array_release_inner_syms[7] = [0]
+        lowering.array_overwrite_syms[7] = true
+        lowering.push_copy_let_syms[7] = true
+        lowering.push_chain_copy_depth = 3
+        lowering.push_chain_copied = true
+        lowering.last_struct_value_copy_local = 11
+        lowering.last_array_value_copy_local = 12
+        lowering.param_copy_lend_planned[7] = 1
+        lowering.param_copy_lend_confirmed[7] = 1
+        lowering.param_copy_lend_layout[7] = "Pair"
+        lowering.param_copy_lend_bad[7] = true
+        lowering.param_copy_bind_lets[7] = 8
+        lowering.literal_bind_params[7] = 8
+        lowering.arg_temp_enabled = true
+        lowering.lit_arg_temp_enabled = true
+        lowering.element_alias_lines[7] = 99
+        lowering.mut_param_syms[7] = true
+        lowering.element_alias_places[7] = dummy_expr
+        lowering.element_alias_changed[7] = 5
+        lowering.literal_object_release_syms[7] = true
+        lowering.literal_object_owned_field_plan[7] = ["a"]
+        lowering.last_literal_object_local = 13
+        lowering.last_literal_object_owned_indices = [0]
+        lowering.last_literal_object_owned_names = ["a"]
+        lowering.factory_object_release_syms[7] = "make_pair"
+        lowering.object_lend_expected[7] = 2
+        lowering.object_lend_confirmed[7] = 1
+        lowering.object_release_emitted_syms[7] = true
+        lowering.object_release_revoked_syms[7] = true
+        lowering.literal_object_dest_locals[70] = true
+        lowering.current_fresh_object_symbol = 7
+        lowering.object_borrow_proof_syms[7] = true
+        lowering.object_lend_symbol[7] = 7
+        lowering.object_lend_skipped[7] = 1
+        lowering.object_temp_enabled = true
+        lowering.object_temp_suppress = true
+        lowering.plain_literal_object_symbols[70] = 7
+        lowering.plain_object_factory_locals[70] = "make_pair"
+        lowering.returned_struct_release_frame_loops = [1]
+        lowering.vm_stmt_match_keys["probe.spl:1:1"] = true
+        lowering.mcdc_active_tokens = [LocalId(id: 5)]
+        lowering.mcdc_active_decision_semantic = "cond"
+        lowering.mir_tag_probe_active_function = "fn_a"
+        lowering.mir_tag_probe_pending_site = "param:0"
+        lowering.mir_tag_probe_pending_caller_disc = 3
+        lowering.type_transport_owner = "fn_a"
+        lowering.type_transport_context = "body"
+        lowering.type_transport_param_index = 0
+        lowering.type_transport_caller_disc = 3
+        lowering.current_rti_consumer_params = ["T"]
+        lowering.verification_default_symbols = [7]
+        lowering.verification_default_indices = [0]
+        lowering.verification_default_depth = 1
+
+        lowering.release_per_function_working_data_v1()
+
+        # Builder per-function state is released.
+        expect(lowering.builder.current_function).to_be_nil()
+        expect(lowering.builder.next_local_id).to_equal(0)
+        expect(lowering.builder.next_block_id).to_equal(1)
+        expect(lowering.builder.locals.len()).to_equal(0)
+        expect(lowering.builder.blocks.len()).to_equal(0)
+        expect(lowering.builder.instructions.len()).to_equal(0)
+        expect(lowering.builder.current_span).to_be_nil()
+        expect(lowering.builder.enum_semantic_recording).to_equal(false)
+        expect(lowering.builder.enum_semantic_site_indices.len()).to_equal(0)
+        expect(lowering.builder.enum_semantic_term_nodes.len()).to_equal(0)
+        expect(lowering.builder.enum_semantic_site_overflow).to_equal(false)
+        expect(lowering.builder.mut_ref_param_ptrs.len()).to_equal(0)
+        expect(lowering.builder.mut_ref_param_values.len()).to_equal(0)
+
+        # Existing local tracking AND previously missed per-function state are cleared.
+        expect(lowering.find_local(7).id).to_equal(-1)
+        expect(lowering.struct_value_syms.len()).to_equal(0)
+        expect(lowering.collection_literal_operands.len()).to_equal(0)
+        expect(lowering.fresh_tuple_keys.len()).to_equal(0)
+        expect(lowering.erased_callback_record_bindings.len()).to_equal(0)
+        expect(lowering.loop_stack.len()).to_equal(0)
+        expect(lowering.unsafe_depth).to_equal(0)
+        expect(lowering.lambda_bindings.len()).to_equal(0)
+        expect(lowering.lambda_capture_snapshot.len()).to_equal(0)
+        expect(lowering.lambda_scope_body.len()).to_equal(0)
+        expect(lowering.array_move_let_symbols.len()).to_equal(0)
+        expect(lowering.array_borrow_body).to_be_nil()
+        expect(lowering.accessor_tests_body).to_be_nil()
+        expect(lowering.accessor_tests_known).to_equal(false)
+        expect(lowering.accessor_tested_syms.len()).to_equal(0)
+        expect(lowering.accessor_plain_sites.len()).to_equal(0)
+        expect(lowering.array_literal_move_syms.len()).to_equal(0)
+        expect(lowering.array_release_syms.len()).to_equal(0)
+        expect(lowering.array_release_owned.len()).to_equal(0)
+        expect(lowering.array_lit_owned.len()).to_equal(0)
+        expect(lowering.array_release_inner_syms.len()).to_equal(0)
+        expect(lowering.array_overwrite_syms.len()).to_equal(0)
+        expect(lowering.push_copy_let_syms.len()).to_equal(0)
+        expect(lowering.push_chain_copy_depth).to_equal(0)
+        expect(lowering.push_chain_copied).to_equal(false)
+        expect(lowering.last_struct_value_copy_local).to_equal(-1)
+        expect(lowering.last_array_value_copy_local).to_equal(-1)
+        expect(lowering.param_copy_lend_planned.len()).to_equal(0)
+        expect(lowering.param_copy_lend_confirmed.len()).to_equal(0)
+        expect(lowering.param_copy_lend_layout.len()).to_equal(0)
+        expect(lowering.param_copy_lend_bad.len()).to_equal(0)
+        expect(lowering.param_copy_bind_lets.len()).to_equal(0)
+        expect(lowering.literal_bind_params.len()).to_equal(0)
+        expect(lowering.arg_temp_enabled).to_equal(false)
+        expect(lowering.lit_arg_temp_enabled).to_equal(false)
+        expect(lowering.element_alias_lines.len()).to_equal(0)
+        expect(lowering.mut_param_syms.len()).to_equal(0)
+        expect(lowering.element_alias_places.len()).to_equal(0)
+        expect(lowering.element_alias_changed.len()).to_equal(0)
+        expect(lowering.literal_object_release_syms.len()).to_equal(0)
+        expect(lowering.literal_object_owned_field_plan.len()).to_equal(0)
+        expect(lowering.last_literal_object_local).to_equal(-1)
+        expect(lowering.last_literal_object_owned_indices.len()).to_equal(0)
+        expect(lowering.last_literal_object_owned_names.len()).to_equal(0)
+        expect(lowering.factory_object_release_syms.len()).to_equal(0)
+        expect(lowering.object_lend_expected.len()).to_equal(0)
+        expect(lowering.object_lend_confirmed.len()).to_equal(0)
+        expect(lowering.object_release_emitted_syms.len()).to_equal(0)
+        expect(lowering.object_release_revoked_syms.len()).to_equal(0)
+        expect(lowering.literal_object_dest_locals.len()).to_equal(0)
+        expect(lowering.current_fresh_object_symbol).to_equal(-1)
+        expect(lowering.object_borrow_proof_syms.len()).to_equal(0)
+        expect(lowering.object_lend_symbol.len()).to_equal(0)
+        expect(lowering.object_lend_skipped.len()).to_equal(0)
+        expect(lowering.object_temp_enabled).to_equal(false)
+        expect(lowering.object_temp_suppress).to_equal(false)
+        expect(lowering.plain_literal_object_symbols.len()).to_equal(0)
+        expect(lowering.plain_object_factory_locals.len()).to_equal(0)
+        expect(lowering.returned_struct_release_frame_loops.len()).to_equal(0)
+        expect(lowering.vm_stmt_match_keys.len()).to_equal(0)
+        expect(lowering.mcdc_active_tokens.len()).to_equal(0)
+        expect(lowering.mcdc_active_decision_semantic).to_equal("")
+        expect(lowering.mir_tag_probe_active_function).to_equal("")
+        expect(lowering.mir_tag_probe_pending_site).to_equal("")
+        expect(lowering.mir_tag_probe_pending_caller_disc).to_equal(-2)
+        expect(lowering.type_transport_owner).to_equal("")
+        expect(lowering.type_transport_context).to_equal("")
+        expect(lowering.type_transport_param_index).to_equal(-1)
+        expect(lowering.type_transport_caller_disc).to_equal(-2)
+        expect(lowering.current_rti_consumer_params.len()).to_equal(0)
+        expect(lowering.verification_default_symbols.len()).to_equal(0)
+        expect(lowering.verification_default_indices.len()).to_equal(0)
+        expect(lowering.verification_default_depth).to_equal(0)
+
+        # Module-level state and previously lowered functions MUST remain intact.
+        expect(lowering.current_module_id).to_equal("probe.mod")
+        expect(lowering.global_symbol_ids.contains(10)).to_equal(true)
+        expect(lowering.struct_field_order.contains("probe.mod::Pair")).to_equal(true)
+        expect(lowering.vm_reported.contains("probe.spl:4:5")).to_equal(true)
+        expect(lowering.collection_literal_ordinals["ast://probe.mod/f/array-membership"]).to_equal(2)
+        expect(lowering.builder.module.functions.len()).to_equal(1)
+        val kept = lowering.builder.module.functions[existing_fn.symbol]
+        expect(kept.name).to_equal("already_lowered")
+        expect(kept.blocks.len()).to_equal(1)
+
+    it "releases per-function state after lowering a multi-function module while preserving all MIR":
+        val source = """
+val BASE: i64 = 10
+var COUNTER: i64 = 1
+
+struct Pair:
+    a: i64
+    b: i64
+
+fn helper(x: i64) -> i64:
+    val p = Pair(a: x, b: BASE)
+    val bump = \v: v + p.a + p.b
+    val arr = [1, 2, 3]
+    val res = if arr.len() > 0:
+        bump(COUNTER)
+    else:
+        0
+    res
+
+fn caller(y: i64) -> i64:
+    val h = helper(y)
+    COUNTER = h
+    h + BASE
+"""
+        val parsed = parse_full_frontend(source, "multi_fn_release.spl", "multi_fn_release.spl", Logger(level: 0))
+        var hir_lowering = HirLowering.with_filename("multi_fn_release.spl")
+        val hir = hir_lowering.lower_module(parsed)
+        expect(hir_lowering.errors.len()).to_equal(0)
+
+        var mir_lowering = MirLowering.new(hir.symbols)
+        val mir = mir_lowering.lower_module(hir)
+        expect(mir_lowering.errors.len()).to_equal(0)
+
+        # Both functions and module-level globals/types remain intact in lowered MIR.
+        var found_helper = false
+        var found_caller = false
+        var helper_blocks = 0
+        var caller_blocks = 0
+        var helper_locals = 0
+        var caller_locals = 0
+        for mir_fn in mir.functions.values():
+            if mir_fn.name.ends_with("helper"):
+                found_helper = true
+                helper_blocks = mir_fn.blocks.len()
+                helper_locals = mir_fn.locals.len()
+            elif mir_fn.name.ends_with("caller"):
+                found_caller = true
+                caller_blocks = mir_fn.blocks.len()
+                caller_locals = mir_fn.locals.len()
+        expect(found_helper).to_equal(true)
+        expect(found_caller).to_equal(true)
+        expect(helper_blocks).to_be_greater_than(0)
+        expect(caller_blocks).to_be_greater_than(0)
+        expect(helper_locals).to_be_greater_than(0)
+        expect(caller_locals).to_be_greater_than(0)
+        expect(mir.constants.len()).to_be_greater_than(0)
+        expect(mir.statics.len()).to_be_greater_than(0)
+        expect(mir.types.len()).to_be_greater_than(0)
+
+        # Per-function builder buffers and AST/HIR/local scratch are empty after lowering.
+        expect(mir_lowering.builder.current_function).to_be_nil()
+        expect(mir_lowering.builder.locals.len()).to_equal(0)
+        expect(mir_lowering.builder.blocks.len()).to_equal(0)
+        expect(mir_lowering.builder.instructions.len()).to_equal(0)
+        expect(mir_lowering.local_symbol_ids.len()).to_equal(0)
+        expect(mir_lowering.lambda_bindings.len()).to_equal(0)
+        expect(mir_lowering.lambda_scope_body.len()).to_equal(0)
+        expect(mir_lowering.array_borrow_body).to_be_nil()
+        expect(mir_lowering.accessor_tests_body).to_be_nil()
+        expect(mir_lowering.collection_literal_operands.len()).to_equal(0)
+        expect(mir_lowering.fresh_tuple_keys.len()).to_equal(0)
+        expect(mir_lowering.vm_stmt_match_keys.len()).to_equal(0)
+
+    it "clears working data between individual lower_module_emit_fn_v1 calls without losing earlier functions":
+        val source = """
+val SHIFT: i64 = 3
+
+fn first_fn(x: i64) -> i64:
+    val doubled = x + x
+    doubled + SHIFT
+
+fn second_fn(y: i64) -> i64:
+    val tripled = y + y + y
+    tripled + SHIFT
+"""
+        val parsed = parse_full_frontend(source, "between_fns.spl", "between_fns.spl", Logger(level: 0))
+        var hir_lowering = HirLowering.with_filename("between_fns.spl")
+        val hir = hir_lowering.lower_module(parsed)
+        expect(hir_lowering.errors.len()).to_equal(0)
+
+        val fns = hir.functions.values()
+        expect(fns.len()).to_equal(2)
+
+        var mir_lowering = MirLowering.new(hir.symbols)
+        mir_lowering.symbols = hir.symbols
+        mir_lowering.current_module_id = "between_fns"
+        val const_vals = hir.constants.values()
+        for c in const_vals:
+            mir_lowering.lower_const(c)
+        for c in const_vals:
+            mir_lowering.lower_static(c)
+
+        mir_lowering.lower_module_emit_fn_v1(hir, fns[0], None, false, false, 0)
+        expect(mir_lowering.errors.len()).to_equal(0)
+        expect(mir_lowering.builder.module.functions.len()).to_equal(1)
+        # Immediately after the FIRST function finishes, builder buffers and
+        # per-function caches are already released.
+        expect(mir_lowering.builder.locals.len()).to_equal(0)
+        expect(mir_lowering.builder.blocks.len()).to_equal(0)
+        expect(mir_lowering.builder.instructions.len()).to_equal(0)
+        expect(mir_lowering.lambda_scope_body.len()).to_equal(0)
+        expect(mir_lowering.array_borrow_body).to_be_nil()
+        expect(mir_lowering.accessor_tests_body).to_be_nil()
+        expect(mir_lowering.local_symbol_ids.len()).to_equal(0)
+
+        # The first function's stored MIR remains intact.
+        val first_mir = mir_lowering.builder.module.functions[fns[0].symbol]
+        val first_blocks_before = first_mir.blocks.len()
+        val first_locals_before = first_mir.locals.len()
+        expect(first_blocks_before).to_be_greater_than(0)
+        expect(first_locals_before).to_be_greater_than(0)
+
+        mir_lowering.lower_module_emit_fn_v1(hir, fns[1], None, false, false, 1)
+        expect(mir_lowering.errors.len()).to_equal(0)
+        expect(mir_lowering.builder.module.functions.len()).to_equal(2)
+        expect(mir_lowering.builder.locals.len()).to_equal(0)
+        expect(mir_lowering.builder.blocks.len()).to_equal(0)
+        expect(mir_lowering.builder.instructions.len()).to_equal(0)
+
+        # Both lowered functions remain intact with unchanged block/local counts.
+        val first_mir_after = mir_lowering.builder.module.functions[fns[0].symbol]
+        val second_mir = mir_lowering.builder.module.functions[fns[1].symbol]
+        expect(first_mir_after.blocks.len()).to_equal(first_blocks_before)
+        expect(first_mir_after.locals.len()).to_equal(first_locals_before)
+        expect(second_mir.blocks.len()).to_be_greater_than(0)
+        expect(second_mir.locals.len()).to_be_greater_than(0)
