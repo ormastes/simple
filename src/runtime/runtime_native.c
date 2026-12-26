@@ -10529,14 +10529,33 @@ int64_t rt_any_cast_int(int64_t value) {
 }
 
 /* `v as <int>` where `v` is text or `any`: text must be exactly one character,
- * other text is the interpreter's type error (exit 1). `target` is the width of
- * the integer type, negative for an unsigned one.
+ * other text and `nil` are the interpreter's type error (exit 1). `target` is
+ * the width of the integer type, negative for an unsigned one.
  * Twin: Rust runtime value/collections.rs. */
 int64_t rt_any_cast_int_checked(int64_t value, int64_t target) {
     if (rt_value_is_nil(value)) {
         fprintf(stderr, "error: semantic: type mismatch: cannot cast nil to %c%d\n",
                 target < 0 ? 'u' : 'i', (int)(target < 0 ? -target : target));
         exit(1);
+    }
+    if (rt_core_is_special(value)) {
+        uint64_t sp = rt_core_special_payload(value);
+        if ((sp & ~0x1FFFFFULL) == (1ULL << 40)) {
+            return (int64_t)(sp & 0x1FFFFFULL);
+        }
+    }
+    RtCoreEnum* e = rt_core_as_enum(value);
+    if (e) {
+        if (e->enum_id == 1u) {
+            fprintf(stderr, "error: semantic: type mismatch: cannot cast an optional `T?` to %c%d\n",
+                    target < 0 ? 'u' : 'i', (int)(target < 0 ? -target : target));
+            exit(1);
+        }
+        return (int64_t)e->discriminant;
+    }
+    if (target == -64 && rt_value_is_float(value)) {
+        double f = rt_value_as_float(value);
+        return f >= 0.0 ? (int64_t)(uint64_t)f : (int64_t)f;
     }
     RtCoreString* s = rt_core_as_string(value);
     if (!s) return rt_any_to_int(value);
@@ -10586,6 +10605,34 @@ int64_t rt_any_cast_float_checked(int64_t value, int64_t bits) {
     exit(1);
 }
 
+/* Convert a `char`-typed runtime value to an owned single-character UTF-8 string.
+ * Always copies strings via rt_string_new so callers may safely free the result.
+ * Twin: Rust runtime value/collections.rs. */
+int64_t rt_char_to_string(int64_t value) {
+    if (rt_value_is_nil(value)) return rt_core_from_special(RT_VALUE_SPECIAL_NIL);
+    RtCoreString* s = rt_core_as_string(value);
+    if (s) return rt_string_new((const uint8_t*)s->data, (uint64_t)s->len);
+    if (rt_core_is_special(value)) {
+        uint64_t sp = rt_core_special_payload(value);
+        if ((sp & ~0x1FFFFFULL) == (1ULL << 40)) {
+            return rt_char_from_code((int64_t)(sp & 0x1FFFFFULL));
+        }
+        return rt_core_from_special(RT_VALUE_SPECIAL_NIL);
+    }
+    uint64_t raw = (uint64_t)value;
+    if (rt_core_is_int(value) && raw <= 0x10FFFFULL) {
+        return rt_char_from_code((int64_t)raw);
+    }
+    uint64_t tag = raw & RT_VALUE_TAG_MASK;
+    if ((tag == RT_VALUE_TAG_FLOAT || tag == RT_VALUE_TAG_HEAP) &&
+        !rt_core_as_array(value) && !rt_core_as_dict(value) && !rt_core_as_enum(value) &&
+        !rt_core_as_heap_float(value) && !rt_core_as_heap_int(value) &&
+        !rt_core_as_heap_uint(value) && !rt_core_as_closure(value) &&
+        raw <= 0x10FFFFULL) {
+        return rt_char_from_code((int64_t)raw);
+    }
+    return rt_core_from_special(RT_VALUE_SPECIAL_NIL);
+}
 /* Final values of `&mut` parameters, by parameter position: the callee leaves
  * them right before it returns, the caller takes them before any other call.
  * Twin: Rust runtime value/collections.rs. */

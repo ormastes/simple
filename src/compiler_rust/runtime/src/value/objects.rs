@@ -1150,8 +1150,10 @@ pub extern "C" fn rt_enum_id(value: RuntimeValue) -> i64 {
 /// Check if an enum value has the expected discriminant
 #[no_mangle]
 pub extern "C" fn rt_enum_check_discriminant(value: RuntimeValue, expected: i64) -> bool {
-    get_typed_ptr::<RuntimeEnum>(value, HeapObjectType::Enum)
-        .is_some_and(|p| unsafe { (*p).discriminant as i64 == expected })
+    get_typed_ptr::<RuntimeEnum>(value, HeapObjectType::Enum).is_some_and(|p| unsafe {
+        let disc = (*p).discriminant;
+        disc as i64 == expected || (expected < 0 && disc as i32 as i64 == expected)
+    })
 }
 
 /// Check an enum's runtime identity and discriminant.
@@ -1162,7 +1164,8 @@ pub extern "C" fn rt_enum_check_discriminant(value: RuntimeValue, expected: i64)
 pub extern "C" fn rt_enum_check_variant(value: RuntimeValue, expected_enum_id: i64, expected_discriminant: i64) -> bool {
     get_typed_ptr::<RuntimeEnum>(value, HeapObjectType::Enum).is_some_and(|p| unsafe {
         let actual_enum_id = (*p).enum_id as i64;
-        (*p).discriminant as i64 == expected_discriminant
+        let disc = (*p).discriminant;
+        (disc as i64 == expected_discriminant || (expected_discriminant < 0 && disc as i32 as i64 == expected_discriminant))
             && (expected_enum_id == 0 || actual_enum_id == 0 || actual_enum_id == expected_enum_id)
     })
 }

@@ -268,7 +268,7 @@ const LANGUAGE_RUNTIME: &[&str] = &[
     "rt_array_range", "rt_array_reduce", "rt_array_remove", "rt_array_repeat", "rt_array_reverse",
     "rt_array_reversed", "rt_array_set", "rt_array_set_len_known_text", "rt_array_set_text", "rt_array_sort",
     "rt_array_sort_desc", "rt_array_sorted", "rt_array_sum", "rt_array_take", "rt_array_unique", "rt_array_zip",
-    "rt_byte_array_new", "rt_char_from_code", "rt_closure_func_ptr", "rt_closure_get_capture", "rt_closure_new",
+    "rt_byte_array_new", "rt_char_from_code", "rt_char_to_string", "rt_closure_func_ptr", "rt_closure_get_capture", "rt_closure_new",
     "rt_closure_set_capture", "rt_contains", "rt_cstring_to_text", "rt_dict_clear", "rt_dict_contains", "rt_dict_copy",
     "rt_dict_entries", "rt_dict_free", "rt_dict_get", "rt_dict_get_i64_raw", "rt_dict_insert", "rt_dict_keys",
     "rt_dict_len", "rt_dict_new", "rt_dict_remove", "rt_dict_set", "rt_dict_set_i64_raw", "rt_dict_values",

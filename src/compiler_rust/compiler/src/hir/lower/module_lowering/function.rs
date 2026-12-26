@@ -988,12 +988,23 @@ impl Lowerer {
         Err(LowerError::TypeMismatch { expected, found })
     }
 
+    /// While SIMPLE_CHAR_LITERAL_LEXER is off, `'q'` is parsed as a 1-char
+    /// string literal. Admit only that exact literal at `-> char` return sites
+    /// instead of opening `STRING -> CHAR` in global `hir_types_compatible`.
+    pub(crate) fn is_single_char_literal_for_char(&self, expected: TypeId, expr: &HirExpr) -> bool {
+        expected == TypeId::CHAR
+            && expr.ty == TypeId::STRING
+            && matches!(&expr.kind, HirExprKind::String(s) if s.chars().count() == 1)
+    }
+
     fn validate_implicit_return_type(&self, body: &[HirStmt], expected: TypeId, ctx: &FunctionContext) -> LowerResult<()> {
         match body.last() {
             Some(HirStmt::Expr(expr)) => {
                 self.reject_array_element_mismatch(expected, expr, "the return value")?;
                 self.reject_closure_early_return_mismatch(expected, expr, "the return value", ctx)?;
-                self.validate_declared_return_type(expected, expr.ty)?;
+                if !self.is_single_char_literal_for_char(expected, expr) {
+                    self.validate_declared_return_type(expected, expr.ty)?;
+                }
                 self.reject_out_of_range_return_literal(expected, expr)
             }
             Some(HirStmt::If {
@@ -1994,6 +2005,12 @@ impl Lowerer {
                 effective_body.statements.last()
             {
                 self.value_tail_match = Some(tail as *const ast::Node as usize);
+            }
+        } else if declared_return_type == Some(TypeId::CHAR) {
+            if let Some(tail @ ast::Node::Expression(ast::Expr::String(s))) = effective_body.statements.last() {
+                if s.chars().count() == 1 {
+                    self.value_tail_match = Some(tail as *const ast::Node as usize);
+                }
             }
         }
         // A bare name that is the implicit return value of a function whose

@@ -8044,9 +8044,11 @@ pub extern "C" fn rt_any_cast_int(value: RuntimeValue) -> i64 {
 }
 
 /// `v as <int>` where `v` is text or `any`. Text must be exactly one character
-/// and gives its code point; other text is the interpreter's type error.
-/// `target` is the width of the integer type, negative for an unsigned one.
+/// and gives its code point; other text and `nil` are the interpreter's type
+/// error. `target` is the width of the integer type, negative for an unsigned
+/// one.
 /// Bug: doc/08_tracking/bug/db/text_cast_to_int_differs_by_lane_2026-12-25.sdn
+/// Bug: doc/08_tracking/bug/db/nil_as_int_does_not_stop_in_compiled_lanes_2026-12-25.sdn
 /// Twin: `src/runtime/runtime_native.c`.
 #[no_mangle]
 pub extern "C" fn rt_any_cast_int_checked(value: RuntimeValue, target: i64) -> i64 {
@@ -8058,6 +8060,25 @@ pub extern "C" fn rt_any_cast_int_checked(value: RuntimeValue, target: i64) -> i
             target.unsigned_abs()
         );
         std::process::exit(1);
+    }
+    if let Some(ch) = value.as_char() {
+        return ch as i64;
+    }
+    if value.heap_type() == Some(HeapObjectType::Enum) {
+        if crate::value::rt_enum_id(value) == crate::value::objects::OPTION_ENUM_ID as i64 {
+            crate::sandbox_exit::before_fatal();
+            eprintln!(
+                "error: semantic: type mismatch: cannot cast an optional `T?` to {}{}",
+                if target < 0 { 'u' } else { 'i' },
+                target.unsigned_abs()
+            );
+            std::process::exit(1);
+        }
+        return crate::value::rt_enum_discriminant(value);
+    }
+    if target == -64 && value.is_float() {
+        let f = value.as_float();
+        return if f >= 0.0 { f as u64 as i64 } else { f as i64 };
     }
     if value.heap_type() != Some(HeapObjectType::String) {
         return rt_any_to_int(value);
@@ -8097,6 +8118,9 @@ pub extern "C" fn rt_any_cast_float_checked(value: RuntimeValue, bits: i64) -> R
     if let Some(u) = value.as_heap_u64() {
         return RuntimeValue::from_float(u as f64);
     }
+    if let Some(i) = value.as_heap_i64() {
+        return RuntimeValue::from_float(i as f64);
+    }
     if value.is_int() {
         return RuntimeValue::from_float(value.as_int() as f64);
     }
@@ -8123,6 +8147,40 @@ pub extern "C" fn rt_any_cast_float_checked(value: RuntimeValue, bits: i64) -> R
     std::process::exit(1);
 }
 
+/// Convert a `char`-typed runtime value to a single-character UTF-8 string.
+/// Accepts the current seed representation (1-char heap string), an ADR-005
+/// `TAG_SPECIAL` char box, or a raw Unicode scalar value.
+/// Bug: doc/08_tracking/bug/db/seed_jit_char_result_and_conversions_wrong_2026-12-25.sdn
+/// Twin: `src/runtime/runtime_native.c`.
+#[no_mangle]
+pub extern "C" fn rt_char_to_string(value: RuntimeValue) -> RuntimeValue {
+    if value.is_nil() {
+        return RuntimeValue::NIL;
+    }
+    if value.heap_type() == Some(HeapObjectType::String) {
+        // Always return an owned handle (shared cache for len <= 1, fresh
+        // allocation for multi-byte UTF-8) so callers such as `is_string_add`
+        // may safely Drop the result without freeing a live char binding.
+        return unsafe { rt_string_new(rt_string_data(value), rt_string_len(value) as u64) };
+    }
+    if let Some(ch) = value.as_char() {
+        let mut buf = [0u8; 4];
+        let s = ch.encode_utf8(&mut buf);
+        return unsafe { rt_string_new(s.as_ptr(), s.len() as u64) };
+    }
+    let raw = value.to_raw();
+    if value.is_int() && raw <= 0x10FFFF {
+        return rt_char_from_code(raw as i64);
+    }
+    if (value.tag() == super::tags::TAG_FLOAT || value.tag() == super::tags::TAG_HEAP)
+        && value.heap_type().is_none()
+        && raw <= 0x10FFFF
+    {
+        // Defensive fallback for an untagged raw Unicode scalar code point.
+        return rt_char_from_code(raw as i64);
+    }
+    RuntimeValue::NIL
+}
 thread_local! {
     /// Final values of `&mut` parameters, by parameter position.
     static MUT_PARAM_VALUES: std::cell::RefCell<Vec<Option<RuntimeValue>>> = const { std::cell::RefCell::new(Vec::new()) };
