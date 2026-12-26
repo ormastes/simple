@@ -526,6 +526,45 @@ fn store_last(container: &mut Value, projection: &Projection, value: Value) -> b
     }
 }
 
+/// Return `(class_name, field_name)` if `place` writes directly to a field of
+/// a `unit` / `newtype` value (`is_record_unit_class`). Inspects only the base
+/// of the final `Projection::Field`, so replacing a unit-typed field on an
+/// ordinary struct (`l.len = Dist(6)`) returns `None` while mutating the unit
+/// itself (`l.len.value = 6`) returns `Some(("Dist", "value"))`.
+pub(crate) fn find_unit_field_write_target(env: &Env, place: &Place) -> Option<(String, String)> {
+    let (last, prefix) = place.projections.split_last()?;
+    let Projection::Field(field) = last else {
+        return None;
+    };
+    let mut current = env.get(&place.root)?.clone();
+    for projection in prefix {
+        current = match (&current, projection) {
+            (Value::ClassInstance(instance), Projection::Field(name)) => instance.field(name)?,
+            (Value::Array(items), Projection::Index(index)) => {
+                items.get_value(normalize_index(items.len(), index)?)?
+            }
+            (Value::ByteArray(bytes), Projection::Index(index)) => {
+                let idx = normalize_index(bytes.len(), index)?;
+                Value::UInt {
+                    value: u64::from(bytes[idx]),
+                    width: 8,
+                }
+            }
+            _ => step_ref(&current, projection)?.clone(),
+        };
+    }
+    match current {
+        Value::ClassInstance(inst) if crate::interpreter_unit::is_record_unit_class(inst.class()) => {
+            Some((inst.class().to_string(), field.clone()))
+        }
+        Value::Object { class, .. } if crate::interpreter_unit::is_record_unit_class(&class) => {
+            Some((class, field.clone()))
+        }
+        Value::Unit { family, suffix, .. } => Some((family.unwrap_or(suffix), field.clone())),
+        _ => None,
+    }
+}
+
 /// Write `value` through `place`.
 ///
 /// Returns `true` when the write landed, `false` when the path does not resolve

@@ -30,6 +30,22 @@ use crate::interpreter_unit::{
 };
 use simple_runtime::debug;
 
+fn check_unit_field_write(class_name: &str, field: &str) -> Result<(), CompileError> {
+    if crate::interpreter_unit::is_record_unit_class(class_name) {
+        return Err(CompileError::semantic(format!(
+            "[W-UNIT-WRITE] cannot write field `{field}` of unit/newtype `{class_name}` in place (a write in place skips constraint checks); store a new value, `p = {class_name}(...)`"
+        )));
+    }
+    Ok(())
+}
+
+fn checked_write_place(env: &mut Env, place: &super::place::Place, value: Value) -> Result<bool, CompileError> {
+    if let Some((class_name, field)) = super::place::find_unit_field_write_target(env, place) {
+        check_unit_field_write(&class_name, &field)?;
+    }
+    Ok(super::place::write_place(env, place, value))
+}
+
 /// Apply a binding's declared type to its value so later operations see the
 /// static type rather than the evaluated literal's default `i64`.
 ///
@@ -2077,7 +2093,7 @@ fn write_rebound_place(
     if let Some(place) = super::place::resolve_place(target, env, functions, classes, enums, impl_methods)? {
         super::place::refuse_shared_call_root(env, &place)?;
         let value = coerce_store_at_place_init(env, &place, value, classes, None);
-        if super::place::write_place(env, &place, value) {
+        if checked_write_place(env, &place, value)? {
             return Ok(Control::Next);
         }
     }
@@ -2470,6 +2486,10 @@ pub(crate) fn exec_assignment(
             if let Some(obj_val) = env.remove(obj_name).map(Value::into_option_payload) {
                 match obj_val {
                     Value::ClassInstance(instance) => {
+                        if let Err(err) = check_unit_field_write(instance.class(), field) {
+                            env.insert(obj_name.clone(), Value::ClassInstance(instance));
+                            return Err(err);
+                        }
                         let value = coerce_to_declared_field_init(
                             instance.class(),
                             field,
@@ -2481,6 +2501,10 @@ pub(crate) fn exec_assignment(
                         env.insert(obj_name.clone(), Value::ClassInstance(instance));
                     }
                     Value::Object { class, mut fields } => {
+                        if let Err(err) = check_unit_field_write(&class, field) {
+                            env.insert(obj_name.clone(), Value::Object { class, fields });
+                            return Err(err);
+                        }
                         {
                             let bf_check = Value::Object {
                                 class: class.clone(),
@@ -2494,6 +2518,13 @@ pub(crate) fn exec_assignment(
                         let value = coerce_to_declared_field_init(&class, field, value, classes, Some(&assign.value));
                         Arc::make_mut(&mut fields).insert(field.clone(), value);
                         env.insert(obj_name.clone(), Value::Object { class, fields });
+                    }
+                    Value::Unit { value: uv, suffix, family } => {
+                        let unit_name = family.clone().unwrap_or_else(|| suffix.clone());
+                        env.insert(obj_name.clone(), Value::Unit { value: uv, suffix, family });
+                        return Err(CompileError::semantic(format!(
+                            "[W-UNIT-WRITE] cannot write field `{field}` of unit/newtype `{unit_name}` in place (a write in place skips constraint checks); store a new value, `p = {unit_name}(...)`"
+                        )));
                     }
                     other => {
                         env.insert(obj_name.clone(), other);
@@ -2515,6 +2546,7 @@ pub(crate) fn exec_assignment(
                 if let Some(obj_val) = global_obj.map(Value::into_option_payload) {
                     match obj_val {
                         Value::ClassInstance(instance) => {
+                            check_unit_field_write(instance.class(), field)?;
                             let value = coerce_to_declared_field_init(
                                 instance.class(),
                                 field,
@@ -2530,6 +2562,7 @@ pub(crate) fn exec_assignment(
                             Ok(Control::Next)
                         }
                         Value::Object { class, mut fields } => {
+                            check_unit_field_write(&class, field)?;
                             {
                                 let bf_check = Value::Object {
                                     class: class.clone(),
@@ -2549,6 +2582,12 @@ pub(crate) fn exec_assignment(
                                     .insert(obj_name.clone(), Value::Object { class, fields });
                             });
                             Ok(Control::Next)
+                        }
+                        Value::Unit { suffix, family, .. } => {
+                            let unit_name = family.unwrap_or(suffix);
+                            Err(CompileError::semantic(format!(
+                                "[W-UNIT-WRITE] cannot write field `{field}` of unit/newtype `{unit_name}` in place (a write in place skips constraint checks); store a new value, `p = {unit_name}(...)`"
+                            )))
                         }
                         _ => {
                             let ctx = ErrorContext::new()
@@ -2611,6 +2650,7 @@ pub(crate) fn exec_assignment(
                     }
                     match items[idx].clone() {
                         Value::ClassInstance(instance) => {
+                            check_unit_field_write(instance.class(), field)?;
                             let value = coerce_to_declared_field_init(
                                 instance.class(),
                                 field,
@@ -2624,11 +2664,18 @@ pub(crate) fn exec_assignment(
                             Ok(Control::Next)
                         }
                         Value::Object { class, mut fields } => {
+                            check_unit_field_write(&class, field)?;
                             let value = coerce_to_declared_field_init(&class, field, value, classes, Some(&assign.value));
                             Arc::make_mut(&mut fields).insert(field.clone(), value);
                             items[idx] = Value::Object { class, fields };
                             env.insert(array_name.clone(), Value::Array(values));
                             Ok(Control::Next)
+                        }
+                        Value::Unit { suffix, family, .. } => {
+                            let unit_name = family.unwrap_or(suffix);
+                            Err(CompileError::semantic(format!(
+                                "[W-UNIT-WRITE] cannot write field `{field}` of unit/newtype `{unit_name}` in place (a write in place skips constraint checks); store a new value, `p = {unit_name}(...)`"
+                            )))
                         }
                         other => {
                             let ctx = ErrorContext::new()
@@ -2657,7 +2704,7 @@ pub(crate) fn exec_assignment(
                             ],
                         };
                         let value = coerce_store_at_place_init(env, &place, value, classes, Some(&assign.value));
-                        if super::place::write_place(env, &place, value) {
+                        if checked_write_place(env, &place, value)? {
                             return Ok(Control::Next);
                         }
                     }
@@ -2681,7 +2728,7 @@ pub(crate) fn exec_assignment(
                     super::place::resolve_place(&assign.target, env, functions, classes, enums, impl_methods)?
                 {
                     let value = coerce_store_at_place_init(env, &place, value, classes, Some(&assign.value));
-                    if super::place::write_place(env, &place, value) {
+                    if checked_write_place(env, &place, value)? {
                         return Ok(Control::Next);
                     }
                 }
@@ -2737,6 +2784,10 @@ pub(crate) fn exec_assignment(
                                     // reference (SIMPLE_INTERP_CLASS_REF carrier): mutate
                                     // the instance in place so every alias observes it.
                                     Value::ClassInstance(inner_inst) => {
+                                        if let Err(err) = check_unit_field_write(inner_inst.class(), field) {
+                                            env.insert(obj_name.clone(), Value::Object { class, fields });
+                                            return Err(err);
+                                        }
                                         let value = coerce_to_declared_field_init(
                                             inner_inst.class(),
                                             field,
@@ -2747,6 +2798,13 @@ pub(crate) fn exec_assignment(
                                         inner_inst.set_field(field.clone(), value);
                                         env.insert(obj_name.clone(), Value::Object { class, fields });
                                         Ok(Control::Next)
+                                    }
+                                    Value::Unit { suffix, family, .. } => {
+                                        let unit_name = family.unwrap_or(suffix);
+                                        env.insert(obj_name.clone(), Value::Object { class, fields });
+                                        Err(CompileError::semantic(format!(
+                                            "[W-UNIT-WRITE] cannot write field `{field}` of unit/newtype `{unit_name}` in place (a write in place skips constraint checks); store a new value, `p = {unit_name}(...)`"
+                                        )))
                                     }
                                     _ => {
                                         let ctx = ErrorContext::new()
@@ -2778,6 +2836,7 @@ pub(crate) fn exec_assignment(
                             let inner_val = instance.field(inner_field);
                             let result = match inner_val {
                                 Some(Value::ClassInstance(inner_inst)) => {
+                                    check_unit_field_write(inner_inst.class(), field)?;
                                     let value = coerce_to_declared_field_init(
                                         inner_inst.class(),
                                         field,
@@ -2792,6 +2851,7 @@ pub(crate) fn exec_assignment(
                                     class: inner_class,
                                     fields: inner_fields,
                                 }) => {
+                                    check_unit_field_write(&inner_class, field)?;
                                     let mut inner_fields = inner_fields;
                                     let value = coerce_to_declared_field_init(
                                         &inner_class,
@@ -2809,6 +2869,12 @@ pub(crate) fn exec_assignment(
                                         },
                                     );
                                     Ok(Control::Next)
+                                }
+                                Some(Value::Unit { suffix, family, .. }) => {
+                                    let unit_name = family.unwrap_or(suffix);
+                                    Err(CompileError::semantic(format!(
+                                        "[W-UNIT-WRITE] cannot write field `{field}` of unit/newtype `{unit_name}` in place (a write in place skips constraint checks); store a new value, `p = {unit_name}(...)`"
+                                    )))
                                 }
                                 Some(_) => {
                                     let ctx = ErrorContext::new()
@@ -2863,7 +2929,7 @@ pub(crate) fn exec_assignment(
                     super::place::resolve_place(&assign.target, env, functions, classes, enums, impl_methods)?
                 {
                     let value = coerce_store_at_place_init(env, &place, value, classes, Some(&assign.value));
-                    if super::place::write_place(env, &place, value) {
+                    if checked_write_place(env, &place, value)? {
                         return Ok(Control::Next);
                     }
                 }
@@ -2884,7 +2950,7 @@ pub(crate) fn exec_assignment(
                 super::place::resolve_place(&assign.target, env, functions, classes, enums, impl_methods)?
             {
                 let value = coerce_store_at_place_init(env, &place, value, classes, Some(&assign.value));
-                if super::place::write_place(env, &place, value) {
+                if checked_write_place(env, &place, value)? {
                     return Ok(Control::Next);
                 }
             }
@@ -2926,7 +2992,7 @@ pub(crate) fn exec_assignment(
                 super::place::resolve_place(&assign.target, env, functions, classes, enums, impl_methods)?
             {
                 super::place::refresh_module_global_root(env, &place.root);
-                if super::place::write_place(env, &place, value) {
+                if checked_write_place(env, &place, value)? {
                     return Ok(Control::Next);
                 }
                 let ctx = ErrorContext::new()
@@ -3641,7 +3707,7 @@ pub(crate) fn exec_assignment(
                     super::place::resolve_place(receiver, env, functions, classes, enums, impl_methods)?
                 {
                     place.projections.push(super::place::Projection::Index(index_val));
-                    if super::place::write_place(env, &place, value) {
+                    if checked_write_place(env, &place, value)? {
                         return Ok(Control::Next);
                     }
                 }
@@ -3671,7 +3737,7 @@ pub(crate) fn exec_assignment(
                     super::place::resolve_place(receiver, env, functions, classes, enums, impl_methods)?
                 {
                     place.projections.push(super::place::Projection::Index(index_val));
-                    if super::place::write_place(env, &place, value) {
+                    if checked_write_place(env, &place, value)? {
                         return Ok(Control::Next);
                     }
                 }
@@ -3702,7 +3768,7 @@ pub(crate) fn exec_assignment(
                 super::place::resolve_place(receiver, env, functions, classes, enums, impl_methods)?
             {
                 place.projections.push(super::place::Projection::Index(index_val));
-                if super::place::write_place(env, &place, value) {
+                if checked_write_place(env, &place, value)? {
                     return Ok(Control::Next);
                 }
             }
@@ -3937,7 +4003,7 @@ fn augmented_through_place(
         None => rhs_value,
     };
     let new_value = coerce_store_at_place(env, &place, new_value, classes);
-    if super::place::write_place(env, &place, new_value) {
+    if checked_write_place(env, &place, new_value)? {
         return Ok(Some(Control::Next));
     }
     let ctx = ErrorContext::new()
@@ -4125,6 +4191,10 @@ pub(crate) fn exec_augmented_assignment(
             if let Some(obj_val) = env.remove(obj_name).map(Value::into_option_payload) {
                 match obj_val {
                     Value::Object { class, mut fields } => {
+                        if let Err(err) = check_unit_field_write(&class, field) {
+                            env.insert(obj_name.clone(), Value::Object { class, fields });
+                            return Err(err);
+                        }
                         let new_value = if let Some(op) = bin_op {
                             let current = fields
                                 .get(field)
@@ -4153,6 +4223,10 @@ pub(crate) fn exec_augmented_assignment(
                         Ok(Control::Next)
                     }
                     Value::ClassInstance(instance) => {
+                        if let Err(err) = check_unit_field_write(instance.class(), field) {
+                            env.insert(obj_name.clone(), Value::ClassInstance(instance));
+                            return Err(err);
+                        }
                         let new_value = if let Some(op) = bin_op {
                             let current = instance
                                 .field(field)
@@ -4178,6 +4252,13 @@ pub(crate) fn exec_augmented_assignment(
                         env.insert(obj_name.clone(), Value::ClassInstance(instance));
                         Ok(Control::Next)
                     }
+                    Value::Unit { value: uv, suffix, family } => {
+                        let unit_name = family.clone().unwrap_or_else(|| suffix.clone());
+                        env.insert(obj_name.clone(), Value::Unit { value: uv, suffix, family });
+                        Err(CompileError::semantic(format!(
+                            "[W-UNIT-WRITE] cannot write field `{field}` of unit/newtype `{unit_name}` in place (a write in place skips constraint checks); store a new value, `p = {unit_name}(...)`"
+                        )))
+                    }
                     other => {
                         env.insert(obj_name.clone(), other);
                         let ctx = ErrorContext::new()
@@ -4194,6 +4275,7 @@ pub(crate) fn exec_augmented_assignment(
                 if let Some(obj_val) = global_obj.map(Value::into_option_payload) {
                     match obj_val {
                         Value::Object { class, mut fields } => {
+                            check_unit_field_write(&class, field)?;
                             let new_value = if let Some(op) = bin_op {
                                 let current = fields
                                     .get(field)
@@ -4225,6 +4307,7 @@ pub(crate) fn exec_augmented_assignment(
                             Ok(Control::Next)
                         }
                         Value::ClassInstance(instance) => {
+                            check_unit_field_write(instance.class(), field)?;
                             let new_value = if let Some(op) = bin_op {
                                 let current = instance
                                     .field(field)
@@ -4252,6 +4335,12 @@ pub(crate) fn exec_augmented_assignment(
                                     .insert(obj_name.clone(), Value::ClassInstance(instance));
                             });
                             Ok(Control::Next)
+                        }
+                        Value::Unit { suffix, family, .. } => {
+                            let unit_name = family.unwrap_or(suffix);
+                            Err(CompileError::semantic(format!(
+                                "[W-UNIT-WRITE] cannot write field `{field}` of unit/newtype `{unit_name}` in place (a write in place skips constraint checks); store a new value, `p = {unit_name}(...)`"
+                            )))
                         }
                         _ => {
                             let ctx = ErrorContext::new()
