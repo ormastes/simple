@@ -12,6 +12,8 @@
 #
 # Pure: value inputs only, zero extern fn, zero host I/O.
 
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+
 pub struct JitWitnessVersionV1:
     value: i64
 
@@ -227,11 +229,34 @@ pub struct EntryDescriptorV1:
     section_offset: i64
     bounded_extent: i64
     section_size: i64
+    alignment: i64
     signature_digest: text
     calling_convention: text
     invocation_abi: text
     init_symbols: [text]
     offset_zero_proven: bool
+
+pub struct ObjectSectionSpanV1:
+    name: text
+    offset: i64
+    size: i64
+    executable: bool
+
+pub struct RelocationRecordV1:
+    section_name: text
+    offset: i64
+    width: i64
+    kind: text
+    target_symbol: text
+
+pub struct ExecutableObjectContractV1:
+    payload_sha256: text
+    payload_byte_len: i64
+    entry: EntryDescriptorV1
+    sections: [ObjectSectionSpanV1]
+    relocations: [RelocationRecordV1]
+    unresolved_strong_symbols: [text]
+    required_cpu_features: [text]
 
 pub struct JitPersistentArtifactWitnessV2:
     action_digest: text
@@ -266,6 +291,7 @@ pub struct ExecutionCacheReceiptV1:
     parser_calls: i64
     lowering_calls: i64
     codegen_calls: i64
+    init_calls: i64
     entry_calls: i64
     entry_returned: bool
     fallback: bool
@@ -292,10 +318,19 @@ pub fn jit_entry_descriptor_validate_v1(
         return Err("entry descriptor bounded_extent must be positive")
     if desc.section_size <= 0:
         return Err("entry descriptor section_size must be positive")
+    if desc.alignment <= 0:
+        return Err("entry descriptor alignment must be positive")
+    if (desc.alignment & (desc.alignment - 1)) != 0:
+        return Err("entry descriptor alignment must be a power of two")
+    if desc.section_offset % desc.alignment != 0:
+        return Err("entry descriptor section_offset must be aligned to alignment")
     if desc.section_offset > desc.section_size or desc.bounded_extent > desc.section_size - desc.section_offset:
         return Err("entry descriptor range exceeds section bounds")
     if desc.section_offset == 0 and not desc.offset_zero_proven:
         return Err("entry descriptor offset 0 requires offset_zero_proven")
+    for sym in desc.init_symbols:
+        if sym.trim() == "":
+            return Err("entry descriptor init_symbols must not contain blank entries")
     Ok(desc)
 
 fn _text_lists_equal_v1(left: [text], right: [text]) -> bool:
@@ -323,6 +358,8 @@ fn _entry_descriptors_equal_v1(
     if left.bounded_extent != right.bounded_extent:
         return false
     if left.section_size != right.section_size:
+        return false
+    if left.alignment != right.alignment:
         return false
     if left.signature_digest != right.signature_digest:
         return false
@@ -433,11 +470,17 @@ pub fn execution_cache_receipt_validate_v1(
         return Err("execution cache receipt lowering_calls must be non-negative")
     if receipt.codegen_calls < 0:
         return Err("execution cache receipt codegen_calls must be non-negative")
+    if receipt.init_calls < 0:
+        return Err("execution cache receipt init_calls must be non-negative")
     if receipt.entry_calls < 0:
         return Err("execution cache receipt entry_calls must be non-negative")
     if receipt.fallback:
         if receipt.failure_phase == ExecutionFailurePhaseV1.PostEntry:
             return Err("execution cache receipt cannot fall back after PostEntry failure")
+        if receipt.failure_phase == ExecutionFailurePhaseV1.None:
+            return Err("execution cache receipt cannot fall back with failure_phase == None")
+        if receipt.init_calls > 0:
+            return Err("execution cache receipt cannot fall back after init_calls > 0")
         if receipt.entry_calls > 0:
             return Err("execution cache receipt cannot fall back after entry_calls > 0")
     if (receipt.actual == "jit" or receipt.actual == "native") and not receipt.fallback:
@@ -453,7 +496,7 @@ pub fn execution_cache_receipt_validate_v1(
     Ok(receipt)
 
 pub fn execution_cache_receipt_render_sdn_v1(receipt: ExecutionCacheReceiptV1) -> text:
-    var out = "execution_cache_receipt |requested, actual, artifact, tier, source_authority, source_bytes_hashed, dependency_replay, payload_verified, parser_calls, lowering_calls, codegen_calls, entry_calls, entry_returned, fallback, failure_phase|\n"
+    var out = "execution_cache_receipt |requested, actual, artifact, tier, source_authority, source_bytes_hashed, dependency_replay, payload_verified, parser_calls, lowering_calls, codegen_calls, init_calls, entry_calls, entry_returned, fallback, failure_phase|\n"
     out = out + "    " + _jit_sdn_quote(receipt.requested) + ", "
     out = out + _jit_sdn_quote(receipt.actual) + ", "
     out = out + _jit_sdn_quote(receipt.artifact) + ", "
@@ -465,13 +508,87 @@ pub fn execution_cache_receipt_render_sdn_v1(receipt: ExecutionCacheReceiptV1) -
     out = out + "{receipt.parser_calls}, "
     out = out + "{receipt.lowering_calls}, "
     out = out + "{receipt.codegen_calls}, "
+    out = out + "{receipt.init_calls}, "
     out = out + "{receipt.entry_calls}, "
     out = out + "{receipt.entry_returned}, "
     out = out + "{receipt.fallback}, "
     out = out + _jit_sdn_quote(execution_failure_phase_name_v1(receipt.failure_phase)) + "\n"
     out
 
+fn _find_object_section_v1(sections: [ObjectSectionSpanV1], name: text) -> ObjectSectionSpanV1?:
+    for sec in sections:
+        if sec.name == name:
+            return Some(sec)
+    None
+
+pub fn jit_executable_object_validate_v1(
+    obj: ExecutableObjectContractV1,
+    host_cpu_features: [text]
+) -> Result<text, text>:
+    if not sha256_lower_hex_valid(obj.payload_sha256):
+        return Err("executable object requires valid 64-char lower-hex payload_sha256")
+    if obj.payload_byte_len <= 0:
+        return Err("executable object payload_byte_len must be positive")
+    jit_entry_descriptor_validate_v1(obj.entry)?
+    if obj.sections.len() == 0:
+        return Err("executable object requires at least one section")
+    var i = 0
+    while i < obj.sections.len():
+        val sec = obj.sections[i]
+        if sec.name.trim() == "":
+            return Err("executable object section requires non-empty name")
+        if sec.offset < 0:
+            return Err("executable object section offset must be non-negative: {sec.name}")
+        if sec.size <= 0:
+            return Err("executable object section size must be positive: {sec.name}")
+        if sec.offset > obj.payload_byte_len or sec.size > obj.payload_byte_len - sec.offset:
+            return Err("executable object section exceeds payload_byte_len: {sec.name}")
+        var j = i + 1
+        while j < obj.sections.len():
+            val other = obj.sections[j]
+            if sec.name == other.name:
+                return Err("executable object has duplicate section name: {sec.name}")
+            if other.offset >= 0 and other.size > 0 and other.offset <= obj.payload_byte_len and other.size <= obj.payload_byte_len - other.offset:
+                val sec_end = sec.offset + sec.size
+                val other_end = other.offset + other.size
+                if sec.offset < other_end and other.offset < sec_end:
+                    return Err("executable object sections overlap: {sec.name} and {other.name}")
+            j = j + 1
+        i = i + 1
+    val entry_sec_opt = _find_object_section_v1(obj.sections, obj.entry.section_name)
+    if entry_sec_opt.is_none():
+        return Err("executable object missing entry section: {obj.entry.section_name}")
+    val entry_sec = entry_sec_opt.unwrap()
+    if entry_sec.size != obj.entry.section_size:
+        return Err("executable object entry section size mismatch: {obj.entry.section_name}")
+    if not entry_sec.executable:
+        return Err("executable object entry section must be executable: {obj.entry.section_name}")
+    for rel in obj.relocations:
+        if rel.section_name.trim() == "":
+            return Err("executable object relocation requires non-empty section_name")
+        if rel.kind.trim() == "":
+            return Err("executable object relocation requires non-empty kind")
+        if rel.target_symbol.trim() == "":
+            return Err("executable object relocation requires non-empty target_symbol")
+        if rel.offset < 0:
+            return Err("executable object relocation offset must be non-negative")
+        if rel.width <= 0:
+            return Err("executable object relocation width must be positive")
+        val rel_sec_opt = _find_object_section_v1(obj.sections, rel.section_name)
+        if rel_sec_opt.is_none():
+            return Err("executable object relocation references missing section: {rel.section_name}")
+        val rel_sec = rel_sec_opt.unwrap()
+        if rel.offset > rel_sec.size or rel.width > rel_sec.size - rel.offset:
+            return Err("executable object relocation exceeds section bounds: {rel.section_name}")
+    if obj.unresolved_strong_symbols.len() > 0:
+        return Err("executable object has unresolved strong symbols")
+    if not _cpu_features_subset_v1(obj.required_cpu_features, host_cpu_features):
+        return Err("executable object requires missing host cpu feature")
+    Ok(obj.payload_sha256)
+
 export EntryDescriptorV1, jit_entry_descriptor_validate_v1
+export ObjectSectionSpanV1, RelocationRecordV1, ExecutableObjectContractV1
+export jit_executable_object_validate_v1
 export JitPersistentArtifactWitnessV2, jit_persistent_witness_admit_v2
 export ExecutionFailurePhaseV1, ExecutionCacheReceiptV1
 export execution_failure_phase_name_v1
