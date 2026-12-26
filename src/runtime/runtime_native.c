@@ -10533,6 +10533,11 @@ int64_t rt_any_cast_int(int64_t value) {
  * the integer type, negative for an unsigned one.
  * Twin: Rust runtime value/collections.rs. */
 int64_t rt_any_cast_int_checked(int64_t value, int64_t target) {
+    if (rt_value_is_nil(value)) {
+        fprintf(stderr, "error: semantic: type mismatch: cannot cast nil to %c%d\n",
+                target < 0 ? 'u' : 'i', (int)(target < 0 ? -target : target));
+        exit(1);
+    }
     RtCoreString* s = rt_core_as_string(value);
     if (!s) return rt_any_to_int(value);
     if (spl_utf8_well_formed((const uint8_t*)s->data, (size_t)s->len) &&
@@ -10544,11 +10549,13 @@ int64_t rt_any_cast_int_checked(int64_t value, int64_t target) {
     exit(1);
 }
 
-/* `v as f64` / `v as f32` where `v` is `any`: accepts float, signed/unsigned
- * int (including heap-boxed wide u64), and bool (1.0/0.0). Text and nil stop
- * with the interpreter's type error (exit 1).
+/* `v as f64` / `v as f32` where `v` is `any`:
+ * - bits > 0 (32/64, explicit cast): accepts float, wide u64, signed int, bool.
+ * - bits < 0 (-32/-64, implicit scalar slot): accepts float, wide u64, signed int;
+ *   stops on bool/str/nil with exit 1.
  * Twin: Rust runtime value/collections.rs. */
 int64_t rt_any_cast_float_checked(int64_t value, int64_t bits) {
+    int allow_bool = bits > 0;
     if (rt_value_is_float(value)) {
         return rt_value_float(rt_value_as_float(value));
     }
@@ -10563,17 +10570,19 @@ int64_t rt_any_cast_float_checked(int64_t value, int64_t bits) {
     if (rt_core_is_int(value)) {
         return rt_value_float((double)rt_core_as_int(value));
     }
-    if (rt_value_is_bool(value)) {
+    if (allow_bool && rt_value_is_bool(value)) {
         return rt_value_float(rt_value_as_bool(value) ? 1.0 : 0.0);
     }
     const char* kind = "any";
     if (rt_value_is_nil(value)) {
         kind = "nil";
+    } else if (rt_value_is_bool(value)) {
+        kind = "bool";
     } else if (rt_core_as_string(value)) {
         kind = "str";
     }
-    fprintf(stderr, "error: semantic: type mismatch: cannot cast %s to f%d\n",
-            kind, (int)(bits < 0 ? -bits : bits));
+    fprintf(stderr, "error: semantic: type mismatch: cannot %s %s to f%d\n",
+            allow_bool ? "cast" : "convert", kind, (int)(bits < 0 ? -bits : bits));
     exit(1);
 }
 

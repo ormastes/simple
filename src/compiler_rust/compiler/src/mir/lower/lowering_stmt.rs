@@ -1562,6 +1562,31 @@ impl<'a> MirLowerer<'a> {
                                         });
                                         boxed
                                     })?
+                                } else if value.ty == TypeId::ANY
+                                    && matches!(
+                                        self.type_registry.and_then(|tr| tr.get(receiver.ty)),
+                                        Some(HirType::Dict {
+                                            value: TypeId::F32 | TypeId::F64,
+                                            ..
+                                        })
+                                    )
+                                {
+                                    let bits = if recv_elem_ty == Some(TypeId::F32) { -32 } else { -64 };
+                                    self.with_func(|func, current_block| {
+                                        let bits_reg = func.new_vreg();
+                                        let checked = func.new_vreg();
+                                        let block = func.block_mut(current_block).unwrap();
+                                        block.instructions.push(MirInst::ConstInt {
+                                            dest: bits_reg,
+                                            value: bits,
+                                        });
+                                        block.instructions.push(MirInst::Call {
+                                            dest: Some(checked),
+                                            target: crate::mir::CallTarget::from_name("rt_any_cast_float_checked"),
+                                            args: vec![val_reg, bits_reg],
+                                        });
+                                        checked
+                                    })?
                                 } else {
                                     val_reg
                                 }
