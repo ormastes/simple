@@ -110,7 +110,7 @@ describe "Windows Stage 2 compiler-test cache resume workflow":
             "cache=\"$root/x86_64-pc-windows-msvc/cache\"; " +
             "mkdir -p \"$cache/hir\"; " +
             "echo old > \"$cache/hir/old.obj\"; " +
-            "touch -d '2020-01-01 00:00:00 UTC' \"$cache/hir/old.obj\" \"$cache/hir\" \"$cache\"; " +
+            "touch -t 202001010000 \"$cache/hir/old.obj\" \"$cache/hir\" \"$cache\"; " +
             "touch \"$root/.restored-fallback-marker\"; " +
             "out=\"$work/github_output\"; : > \"$out\"; " +
             "block=$(awk '/name: Stage Stage 2 compiler-test cache for save/\{s=1;next\} s&&/^        run: \\|/\{r=1;next\} r&&/^      - name:/\{exit\} r\{sub(/^          /,\"\"); print\}' .github/workflows/windows-build.yml); " +
@@ -125,13 +125,38 @@ describe "Windows Stage 2 compiler-test cache resume workflow":
             "cache=\"$root/x86_64-pc-windows-msvc/cache\"; " +
             "mkdir -p \"$cache/hir\"; " +
             "echo old > \"$cache/hir/old.obj\"; " +
-            "touch -d '2020-01-01 00:00:00 UTC' \"$root/.restored-fallback-marker\"; " +
+            "touch -t 202001010000 \"$root/.restored-fallback-marker\"; " +
             "touch \"$cache/hir/old.obj\"; " +
             "out=\"$work/github_output\"; : > \"$out\"; " +
             "block=$(awk '/name: Stage Stage 2 compiler-test cache for save/\{s=1;next\} s&&/^        run: \\|/\{r=1;next\} r&&/^      - name:/\{exit\} r\{sub(/^          /,\"\"); print\}' .github/workflows/windows-build.yml); " +
             "(cd \"$work\" && GITHUB_OUTPUT=\"$out\" bash -c \"$block\") >/dev/null; " +
             "cat \"$out\""
         expect(shell(save_script)).to_equal("has_cache=true")
+
+    it "creates the fallback marker only on cross-SHA cache restores":
+        val fallback_restore =
+            "set -eu; " +
+            "work=$(mktemp -d); trap 'rm -rf \"$work\"' EXIT; " +
+            "host_root=\"$work/host\"; bootstrap_out=\"$work/pinned/.simple/storage/build/bootstrap\"; " +
+            "src=\"$host_root/build/bootstrap/stage2-compiler-tests-cache/x86_64-pc-windows-msvc/cache/hir\"; " +
+            "mkdir -p \"$src\" \"$bootstrap_out\"; echo done > \"$src/mod.done\"; " +
+            "block=$(awk '/^          restored_stage2_cache=/\{s=1\} s&&/^          cd \"\\$pinned\"/\{exit\} s\{sub(/^          /,\"\"); print\}' .github/workflows/windows-build.yml); " +
+            "host_root=\"$host_root\" bootstrap_out=\"$bootstrap_out\" STAGE2_CACHE_MATCHED_KEY=\"Windows-X64-windows-stage2-tests-msvc-oldsha-1-1\" CURRENT_GITHUB_SHA=\"newsha\" bash -e -c \"$block\" >/dev/null; " +
+            "test -f \"$bootstrap_out/stage2-compiler-tests/.restored-fallback-marker\"; " +
+            "echo MARKER_CREATED"
+        expect(shell(fallback_restore)).to_equal("MARKER_CREATED")
+
+        val same_sha_restore =
+            "set -eu; " +
+            "work=$(mktemp -d); trap 'rm -rf \"$work\"' EXIT; " +
+            "host_root=\"$work/host\"; bootstrap_out=\"$work/pinned/.simple/storage/build/bootstrap\"; " +
+            "src=\"$host_root/build/bootstrap/stage2-compiler-tests-cache/x86_64-pc-windows-msvc/cache/hir\"; " +
+            "mkdir -p \"$src\" \"$bootstrap_out\"; echo done > \"$src/mod.done\"; " +
+            "block=$(awk '/^          restored_stage2_cache=/\{s=1\} s&&/^          cd \"\\$pinned\"/\{exit\} s\{sub(/^          /,\"\"); print\}' .github/workflows/windows-build.yml); " +
+            "host_root=\"$host_root\" bootstrap_out=\"$bootstrap_out\" STAGE2_CACHE_MATCHED_KEY=\"Windows-X64-windows-stage2-tests-msvc-newsha-1-1\" CURRENT_GITHUB_SHA=\"newsha\" bash -e -c \"$block\" >/dev/null; " +
+            "test ! -e \"$bootstrap_out/stage2-compiler-tests/.restored-fallback-marker\"; " +
+            "echo NO_MARKER"
+        expect(shell(same_sha_restore)).to_equal("NO_MARKER")
 
     it "restores a staged platform cache into the pinned bootstrap_out root":
         val restore_script =
@@ -142,7 +167,7 @@ describe "Windows Stage 2 compiler-test cache resume workflow":
             "mkdir -p \"$src\" \"$bootstrap_out\"; " +
             "echo done > \"$src/mod.done\"; " +
             "block=$(awk '/^          restored_stage2_cache=/\{s=1\} s&&/^          cd \"\\$pinned\"/\{exit\} s\{sub(/^          /,\"\"); print\}' .github/workflows/windows-build.yml); " +
-            "host_root=\"$host_root\" bootstrap_out=\"$bootstrap_out\" bash -c \"$block\" >/dev/null; " +
+            "host_root=\"$host_root\" bootstrap_out=\"$bootstrap_out\" bash -e -c \"$block\" >/dev/null; " +
             "test -f \"$bootstrap_out/stage2-compiler-tests/x86_64-pc-windows-msvc/cache/compiler-tools/stage2/sha1/id1/full-cli/hir/unit-resume-v1/prod1/mod.done\"; " +
             "echo RESTORED"
         expect(shell(restore_script)).to_equal("RESTORED")
