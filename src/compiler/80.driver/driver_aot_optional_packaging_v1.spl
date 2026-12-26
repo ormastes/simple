@@ -28,7 +28,7 @@ use std.common.cache_host_authority_v1.{
     cache_host_close_temp_v1, cache_host_close_root_v1}
 use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
 use std.io_runtime.{
-    file_copy, file_delete, file_exists, file_hash_sha256_or_empty,
+    cwd, file_copy, file_delete, file_exists, file_hash_sha256_or_empty,
     file_write_exact}
 use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove}
 use std.nogc_sync_mut.io.file_ops.{
@@ -137,13 +137,55 @@ fn driver_native_entry_object_receipt_barrier_v1(root: CacheRootAuthorityV1,
         reason = "entry-object-original-receipt-close-failed"
     reason
 
+fn _driver_entry_object_is_abs_root_v1(dir: text) -> bool:
+    if dir.starts_with("/"):
+        return true
+    if dir.len() >= 3 and dir.substring(1, 3) == ":/":
+        val ch = dir.substring(0, 1)
+        return (ch >= "A" and ch <= "Z") or (ch >= "a" and ch <= "z")
+    false
+
+# Anchor relative parent directories to cwd without lexically collapsing `..`
+# so cache_host_open_root_v1 keeps enforcing absolute, no-follow, no-traversal
+# root opening for both relative and absolute entry-object paths.
+fn _driver_entry_object_root_dir_v1(path: text) -> text:
+    if path == "":
+        return ""
+    val raw_parent = dirname(path).replace("\\", "/")
+    if raw_parent == "":
+        return ""
+    if _driver_entry_object_is_abs_root_v1(raw_parent):
+        return raw_parent
+    var clean_parts: [text] = []
+    for part in raw_parent.split("/"):
+        if part == "" or part == ".":
+            continue
+        if part == "..":
+            return ""
+        if clean_parts.len() == 0 and part.len() >= 2 and part.substring(1, 2) == ":":
+            val drive = part.substring(0, 1)
+            if (drive >= "A" and drive <= "Z") or (drive >= "a" and drive <= "z"):
+                return ""
+        clean_parts = clean_parts.push(part)
+    var base = cwd().replace("\\", "/")
+    while base.len() > 1 and base.ends_with("/"):
+        if base.len() == 3 and base.substring(1, 3) == ":/":
+            break
+        base = base.substring(0, base.len() - 1)
+    if not _driver_entry_object_is_abs_root_v1(base):
+        return ""
+    if clean_parts.len() == 0:
+        return base
+    val sep = if base.ends_with("/"): "" else: "/"
+    base + sep + clean_parts.join("/")
+
 # reason: preserves existing driver_aot_native_output entry-object copy API
 @allow(primitive_api)
 pub fn driver_native_entry_object_copy_v1(source_path: text, requested_path: text,
     expected_digest: text, expected_size: i64, original_capsule_identity: text
 ) -> Result<text, text>:
-    val source_parent = if dirname(source_path) == "": "." else: dirname(source_path)
-    val requested_parent = if dirname(requested_path) == "": "." else: dirname(requested_path)
+    val source_parent = _driver_entry_object_root_dir_v1(source_path)
+    val requested_parent = _driver_entry_object_root_dir_v1(requested_path)
     val source_root = cache_host_open_root_v1(source_parent)
     if not cache_host_root_valid_v1(source_root): return Err("entry-object-source-root-unavailable")
     val destination_root = cache_host_open_root_v1(requested_parent)
@@ -169,7 +211,7 @@ pub fn driver_native_entry_object_copy_v1(source_path: text, requested_path: tex
     else:
         Err(receipt_reason)
     if result.is_ok():
-        if source_path == requested_path:
+        if source_parent == requested_parent and basename(source_path) == basename(requested_path):
             result = driver_native_entry_object_stream_v1(source, None, expected_size, expected_digest)
         else:
             val temp = cache_host_secure_temp_v1(destination_root)
