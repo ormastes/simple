@@ -1,0 +1,117 @@
+# @cover scripts/release/assemble-sdk-spk.shs
+# @req REQ-SSPEC-UNIT
+"""
+# assemble-sdk-spk derives cap_loader from payload presence and emits compiler_source
+
+Reproducer for `sdk_assemble_spk_hardcodes_cap_loader_and_lacks_compiler_source_2026-12-25`:
+`scripts/release/assemble-sdk-spk.shs` must not hardcode `cap_loader: embedded:loader`
+when `simple_smf_run` is absent from the SDK payload, and must emit `compiler_source`
+in `SDK_INVENTORY.sdn` distinguishing `stage2` vs `self-compiled` producer binaries.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+
+val WORK_DIR = "build/test/assemble_sdk_spk_repro"
+
+fn _run_shell(script: text) -> (text, i64):
+    val (stdout, stderr, code) = process_run("sh", ["-eu", "-c", script])
+    (stdout + stderr, code)
+
+describe "assemble-sdk-spk cap_loader and compiler_source reproducer":
+    it "does not hardcode cap_loader: embedded:loader when simple_smf_run is absent and emits compiler_source":
+        step("Assemble an unwaived SDK without simple_smf_run using a phase 4 compiler")
+        val cmd = """
+set -eu
+ROOT="$PWD"
+TMP="$ROOT/build/test/assemble_sdk_spk_repro/absent_smf"
+rm -rf "$TMP"
+mkdir -p "$TMP/repo/src/lib/core" "$TMP/repo/src/runtime" "$TMP/repo/tools/counterpart/sdk/c" "$TMP/repo/scripts/check" "$TMP/lib/core" "$TMP/bin" "$TMP/tools" "$TMP/out"
+cp "$ROOT/LICENSE" "$TMP/repo/LICENSE"
+cp "$ROOT/THIRD_PARTY_NOTICES.md" "$TMP/repo/THIRD_PARTY_NOTICES.md"
+cp "$ROOT/scripts/check_release_payload.shs" "$TMP/repo/scripts/check_release_payload.shs"
+printf 'int rt;\n' > "$TMP/repo/src/runtime/runtime.c"
+printf 'int cp;\n' > "$TMP/repo/src/runtime/counterpart_abi_runtime.c"
+printf 'int cp;\n' > "$TMP/repo/tools/counterpart/sdk/c/simple_counterpart_abi.h"
+printf 'src/lib/core/hello.spl|quiet\n' > "$TMP/repo/scripts/check/private_import_baseline.txt"
+printf 'pub fn hello() -> text:\n    "ok"\n' > "$TMP/repo/src/lib/core/hello.spl"
+printf 'rt-v1\n' > "$TMP/lib/core/libsimple_rt.a"
+printf '#!/bin/sh\necho "Simple Language v1.0.0-rc.77"\n' > "$TMP/bin/simple"
+printf '#!/bin/sh\necho "buildrunner --scv-session FILE"\n' > "$TMP/bin/simple_build_runner"
+printf '#!/bin/sh\necho "Simple Test Runner v1.0.0"\n' > "$TMP/bin/simple_test_runner"
+printf '#!/bin/sh\necho "spm 1.0.0"\n' > "$TMP/bin/spm"
+cp "$TMP/bin/simple" "$TMP/tools/simple_lint"
+cp "$TMP/bin/simple" "$TMP/tools/simple_doc_coverage"
+chmod +x "$TMP/bin/"* "$TMP/tools/"*
+sh "$ROOT/scripts/release/assemble-sdk-spk.shs" \
+  --version "1.0.0-rc.77" \
+  --platform "linux-x86_64" \
+  --variant "release" \
+  --phase "4" \
+  --source-revision "0123456789abcdef0123456789abcdef01234567" \
+  --compiler "$TMP/bin/simple" \
+  --build-runner "$TMP/bin/simple_build_runner" \
+  --test-runner "$TMP/bin/simple_test_runner" \
+  --spm "$TMP/bin/spm" \
+  --tools-dir "$TMP/tools" \
+  --lib-dir "$TMP/lib" \
+  --source-root "$TMP/repo" \
+  --out-dir "$TMP/out"
+"""
+        val (out, code) = _run_shell(cmd)
+        expect(code).to_equal(0)
+
+        val inv = file_read(WORK_DIR + "/absent_smf/out/simple-sdk-1.0.0-rc.77-linux-x86_64.inventory.sdn") ?? ""
+        _run_shell("rm -rf build/test/assemble_sdk_spk_repro/absent_smf")
+        expect(inv).to_contain("cap_loader: none\n")
+        expect(inv.contains("cap_loader: embedded:loader")).to_equal(false)
+        expect(inv).to_contain("compiler_source: self-compiled\n")
+
+    it "emits cap_loader: bin/simple_smf_run when packaged and compiler_source: stage2 for phase 2":
+        step("Assemble an SDK with simple_smf_run present and phase 2 compiler")
+        val cmd = """
+set -eu
+ROOT="$PWD"
+TMP="$ROOT/build/test/assemble_sdk_spk_repro/present_smf"
+rm -rf "$TMP"
+mkdir -p "$TMP/repo/src/lib/core" "$TMP/repo/src/runtime" "$TMP/repo/tools/counterpart/sdk/c" "$TMP/repo/scripts/check" "$TMP/lib/core" "$TMP/bin" "$TMP/tools" "$TMP/out"
+cp "$ROOT/LICENSE" "$TMP/repo/LICENSE"
+cp "$ROOT/THIRD_PARTY_NOTICES.md" "$TMP/repo/THIRD_PARTY_NOTICES.md"
+cp "$ROOT/scripts/check_release_payload.shs" "$TMP/repo/scripts/check_release_payload.shs"
+printf 'int rt;\n' > "$TMP/repo/src/runtime/runtime.c"
+printf 'int cp;\n' > "$TMP/repo/src/runtime/counterpart_abi_runtime.c"
+printf 'int cp;\n' > "$TMP/repo/tools/counterpart/sdk/c/simple_counterpart_abi.h"
+printf 'src/lib/core/hello.spl|quiet\n' > "$TMP/repo/scripts/check/private_import_baseline.txt"
+printf 'pub fn hello() -> text:\n    "ok"\n' > "$TMP/repo/src/lib/core/hello.spl"
+printf 'rt-v1\n' > "$TMP/lib/core/libsimple_rt.a"
+printf '#!/bin/sh\necho "Simple Language v1.0.0-rc.77"\n' > "$TMP/bin/simple"
+printf '#!/bin/sh\necho "buildrunner --scv-session FILE"\n' > "$TMP/bin/simple_build_runner"
+printf '#!/bin/sh\necho "Simple Test Runner v1.0.0"\n' > "$TMP/bin/simple_test_runner"
+printf '#!/bin/sh\necho "spm 1.0.0"\n' > "$TMP/bin/spm"
+cp "$TMP/bin/simple" "$TMP/tools/simple_lint"
+cp "$TMP/bin/simple" "$TMP/tools/simple_doc_coverage"
+cp "$TMP/bin/simple" "$TMP/tools/simple_smf_run"
+chmod +x "$TMP/bin/"* "$TMP/tools/"*
+sh "$ROOT/scripts/release/assemble-sdk-spk.shs" \
+  --version "1.0.0-rc.77" \
+  --platform "linux-x86_64" \
+  --variant "release" \
+  --phase "2" \
+  --source-revision "0123456789abcdef0123456789abcdef01234567" \
+  --compiler "$TMP/bin/simple" \
+  --build-runner "$TMP/bin/simple_build_runner" \
+  --test-runner "$TMP/bin/simple_test_runner" \
+  --spm "$TMP/bin/spm" \
+  --tools-dir "$TMP/tools" \
+  --lib-dir "$TMP/lib" \
+  --source-root "$TMP/repo" \
+  --out-dir "$TMP/out"
+"""
+        val (out, code) = _run_shell(cmd)
+        expect(code).to_equal(0)
+
+        val inv = file_read(WORK_DIR + "/present_smf/out/simple-sdk-1.0.0-rc.77-linux-x86_64.inventory.sdn") ?? ""
+        _run_shell("rm -rf build/test/assemble_sdk_spk_repro/present_smf")
+        expect(inv).to_contain("cap_loader: bin/simple_smf_run\n")
+        expect(inv).to_contain("compiler_source: stage2\n")

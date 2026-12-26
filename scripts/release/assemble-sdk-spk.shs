@@ -50,7 +50,9 @@ Optional:
   --stdlib-id <id>               Stdlib identifier (default: core-<version>)
   --source-revision <40-hex>     Source commit SHA (default: git rev-parse HEAD in source-root)
   --producer-digest <64-hex>     Producer digest (default: SHA-256 of compiler binary)
+  --compiler-source <source>     Compiler provenance (stage1|stage2|stage3|stage4|self-compiled; default: <compiler-dir>/COMPILER_SOURCE or derived from phase)
   --optional-tools-pin <tag>     Optional tools pin tag (default: none)
+  --cap-loader <value>           Override cap_loader token (default: bin/simple_smf_run[.exe] if packaged, waived:without-smf-run if waived, else none)
   --cap-spm <value>              Override cap_spm token (e.g. embedded:simple-spm)
   --cap-scv-local <value>        Override cap_scv_local token (default: embedded:buildrunner-scv)
   --cap-check-fmt-lint-doc <val> Override cap_check_fmt_lint_doc token (default: embedded:cli)
@@ -203,6 +205,32 @@ check_non_seed_phase() {
   esac
 }
 
+normalize_and_check_compiler_source() {
+  _ncs_raw=$(printf '%s' "$1" | tr -d ' \t\r\n')
+  _ncs_lower=$(printf '%s' "$_ncs_raw" | tr 'A-Z' 'a-z')
+  case "$_ncs_lower" in
+    ''|none|missing|unknown|*seed*)
+      fail_refuse "seed or invalid compiler_source '$_ncs_raw' cannot be branded as profile: sdk"
+      ;;
+    stage1|stage2|stage3|stage4|self-compiled)
+      printf '%s\n' "$_ncs_lower"
+      ;;
+    *)
+      fail_refuse "unsupported compiler_source '$_ncs_raw' (expected stage1, stage2, stage3, stage4, or self-compiled)"
+      ;;
+  esac
+}
+
+derive_compiler_source_from_phase() {
+  _dcs_phase=$(printf '%s' "$1" | tr -d ' \t\r\n' | tr 'A-Z' 'a-z')
+  case "$_dcs_phase" in
+    1|phase1|stage1) echo "stage1" ;;
+    2|phase2|stage2) echo "stage2" ;;
+    3|4|phase3|phase4|stage3|stage4|stage5) echo "self-compiled" ;;
+    *) fail_refuse "cannot derive compiler_source from phase '$1' (pass --compiler-source explicitly)" ;;
+  esac
+}
+
 tar_bin() {
   if [ "$(host_os 2>/dev/null || echo unknown)" = "windows" ] && [ -x "/c/Windows/System32/tar.exe" ]; then
     printf '%s\n' "/c/Windows/System32/tar.exe"
@@ -249,6 +277,8 @@ assemble_sdk() {
   _cap_doctor_override=$5
   _probe_mode=$6
   _backends_dir=$7
+  _compiler_source=$8
+  _cap_loader_override=$9
 
   [ -n "$_version" ] || { echo "assemble-sdk-spk: --version is required" >&2; exit 2; }
   _triple=$(platform_triple "$_platform" 2>/dev/null || true)
@@ -296,6 +326,16 @@ assemble_sdk() {
   fi
   [ -n "$_phase" ] || _phase="4"
   check_non_seed_phase "$_phase"
+
+  if [ -n "$_compiler_dir" ] && [ -f "$_compiler_dir/COMPILER_SOURCE" ]; then
+    _dir_compiler_source=$(normalize_and_check_compiler_source "$(cat "$_compiler_dir/COMPILER_SOURCE")")
+    [ -n "$_compiler_source" ] || _compiler_source="$_dir_compiler_source"
+  fi
+  if [ -n "$_compiler_source" ]; then
+    _compiler_source=$(normalize_and_check_compiler_source "$_compiler_source")
+  else
+    _compiler_source=$(derive_compiler_source_from_phase "$_phase")
+  fi
 
   # Reject obvious seed sidecar files or embedded Rust seed banner
   if [ -f "${_compiler}.seed-rev" ] || [ -f "${_compiler}.seed-features" ]; then
@@ -517,7 +557,10 @@ assemble_sdk() {
   chmod +x "$_pkg/bin/simple_test_runner${_exe}"
   # The slim compiler finds these commands as executables beside it.
   for _opt in simple_lint simple_smf_run simple_doc_coverage; do
-    if [ -n "$_tools_dir" ] && _opt_src=$(discover_file "$_tools_dir/$_opt${_exe}" "$_tools_dir/bin/$_opt${_exe}"); then
+    if _opt_src=$(discover_file \
+      "${_tools_dir:+$_tools_dir/$_opt${_exe}}" \
+      "${_tools_dir:+$_tools_dir/bin/$_opt${_exe}}" \
+      "${_compiler_dir:+$_compiler_dir/bin/$_opt${_exe}}"); then
       cp "$_opt_src" "$_pkg/bin/$_opt${_exe}"
       chmod +x "$_pkg/bin/$_opt${_exe}"
     fi
@@ -605,6 +648,35 @@ assemble_sdk() {
   _cap_build_runner="bin/simple_build_runner${_exe}"
   _cap_test_runner="bin/simple_test_runner${_exe}"
 
+  _has_smf_run=0
+  if [ -f "$_pkg/bin/simple_smf_run${_exe}" ] && [ -s "$_pkg/bin/simple_smf_run${_exe}" ]; then
+    _has_smf_run=1
+  fi
+  if [ -n "$_cap_loader_override" ]; then
+    _cap_loader=$(printf '%s' "$_cap_loader_override" | tr -d '\r\n')
+    case "$(printf '%s' "$_cap_loader" | tr 'A-Z' 'a-z')" in
+      '') fail_refuse "invalid --cap-loader: empty value" ;;
+      none|missing) ;;
+      waived:*)
+        if [ "$_has_smf_run" -eq 1 ]; then
+          fail_refuse "cap_loader '$_cap_loader' contradicts packaged bin/simple_smf_run${_exe}"
+        fi
+        ;;
+      *:*) ;;
+      *)
+        [ -e "$_pkg/$_cap_loader" ] || \
+          fail_refuse "declared cap_loader path '$_cap_loader' is absent from SDK payload"
+        ;;
+    esac
+  elif [ "$_has_smf_run" -eq 1 ]; then
+    _cap_loader="bin/simple_smf_run${_exe}"
+  elif [ -f "$SCRIPT_DIR/qualify-sdk-install.shs" ] && \
+       [ "$(sh "$SCRIPT_DIR/qualify-sdk-install.shs" --smf-run-waiver "$_version" 2>/dev/null || true)" = "--without-smf-run" ]; then
+    _cap_loader="waived:without-smf-run"
+  else
+    _cap_loader="none"
+  fi
+
   cat > "$_pkg/SDK_INVENTORY.sdn" <<EOF
 schema: simple-sdk-inventory/1
 product_id: simple-sdk
@@ -616,6 +688,7 @@ abi: $_abi
 tier: $_tier
 variant: $_variant
 phase: $_phase
+compiler_source: $_compiler_source
 runtime_abi: $_runtime_abi
 stdlib_id: $_stdlib_id
 source_revision: $_source_revision
@@ -624,7 +697,7 @@ host_prerequisites: $_prereqs
 optional_tools_pin: $_optional_tools_pin
 cap_compiler: $_cap_compiler
 cap_interpreter: embedded:simple-interp
-cap_loader: embedded:loader
+cap_loader: $_cap_loader
 cap_runtime_stdlib: $_cap_runtime_stdlib
 cap_build_runner: $_cap_build_runner
 cap_test_runner: $_cap_test_runner
@@ -758,6 +831,12 @@ EOF
   }
   grep -Fq 'cap_scv_local: embedded:buildrunner-scv' "$_top/SDK_INVENTORY.sdn" || {
     echo "SELFTEST FAIL: missing cap_scv_local in SDK_INVENTORY.sdn" >&2; exit 1;
+  }
+  grep -Fxq 'cap_loader: none' "$_top/SDK_INVENTORY.sdn" || {
+    echo "SELFTEST FAIL: expected cap_loader: none when simple_smf_run is absent on unwaived version" >&2; exit 1;
+  }
+  grep -Fxq 'compiler_source: self-compiled' "$_top/SDK_INVENTORY.sdn" || {
+    echo "SELFTEST FAIL: expected compiler_source: self-compiled for phase 4" >&2; exit 1;
   }
   _hello="$_top/src/lib/core/hello.spl"
   _want_row="src/lib/core/hello.spl|sha256_$(host_sha256_file "$_hello")|$(wc -c < "$_hello" | tr -d ' ')"
@@ -902,7 +981,35 @@ EOF
   cmp -s "$_st_tmp/win/libunwind.dll" "$_st_tmp/inspect_win/simple-sdk-1.0.0-rc.77-windows-x86_64/bin/libunwind.dll" || {
     echo "SELFTEST FAIL: libunwind.dll was not packaged next to simple.exe" >&2; exit 1; }
 
-  echo "PASS — assemble-sdk-spk selftest (valid SDK passed; lib/ from backends archive; Windows libunwind.dll packaged or refused; missing required tools, lib/, build_runner/SCV and seed binary/phase rejected)"
+  # 9. cap_loader derived from payload presence / waiver, and compiler_source provenance emitted.
+  mkdir -p "$_st_tmp/tools_smf" "$_st_tmp/out_smf" "$_st_tmp/out_waived"
+  cp "$_st_tmp/tools/"* "$_st_tmp/tools_smf/"
+  cp "$_st_tmp/bin/simple-ok" "$_st_tmp/tools_smf/simple_smf_run"
+  sh "$0" --version "1.0.0-rc.77" --platform linux-x86_64 --phase 2 --source-revision "$_sha" \
+    --compiler "$_st_tmp/bin/simple-ok" --build-runner "$_st_tmp/bin/build_runner-ok" \
+    --test-runner "$_st_tmp/bin/test_runner-ok" --spm "$_st_tmp/bin/spm-ok" \
+    --tools-dir "$_st_tmp/tools_smf" --lib-dir "$_st_tmp/lib" \
+    --source-root "$_st_tmp/repo" --out-dir "$_st_tmp/out_smf" >/dev/null
+  grep -Fxq "cap_loader: bin/simple_smf_run" "$_st_tmp/out_smf/simple-sdk-1.0.0-rc.77-linux-x86_64.inventory.sdn" || {
+    echo "SELFTEST FAIL: expected cap_loader: bin/simple_smf_run when simple_smf_run is packaged" >&2; exit 1; }
+  grep -Fxq "compiler_source: stage2" "$_st_tmp/out_smf/simple-sdk-1.0.0-rc.77-linux-x86_64.inventory.sdn" || {
+    echo "SELFTEST FAIL: expected compiler_source: stage2 for phase 2" >&2; exit 1; }
+
+  sh "$0" --version "1.0.0-rc.2" --platform linux-x86_64 --phase 4 --compiler-source stage2 --source-revision "$_sha" \
+    --compiler "$_st_tmp/bin/simple-ok" --build-runner "$_st_tmp/bin/build_runner-ok" \
+    --test-runner "$_st_tmp/bin/test_runner-ok" --spm "$_st_tmp/bin/spm-ok" \
+    --tools-dir "$_st_tmp/tools" --lib-dir "$_st_tmp/lib" \
+    --source-root "$_st_tmp/repo" --out-dir "$_st_tmp/out_waived" >/dev/null
+  grep -Fxq "cap_loader: waived:without-smf-run" "$_st_tmp/out_waived/simple-sdk-1.0.0-rc.2-linux-x86_64.inventory.sdn" || {
+    echo "SELFTEST FAIL: expected cap_loader: waived:without-smf-run on waived rc.2 without simple_smf_run" >&2; exit 1; }
+  grep -Fxq "compiler_source: stage2" "$_st_tmp/out_waived/simple-sdk-1.0.0-rc.2-linux-x86_64.inventory.sdn" || {
+    echo "SELFTEST FAIL: expected explicit --compiler-source stage2 override" >&2; exit 1; }
+
+  st_assemble "seed or invalid compiler_source" "$_st_tmp/tools" --lib-dir "$_st_tmp/lib" --compiler-source rust-seed
+  st_assemble "declared cap_loader path" "$_st_tmp/tools" --lib-dir "$_st_tmp/lib" --cap-loader bin/no_such_loader
+  st_assemble "contradicts packaged bin/simple_smf_run" "$_st_tmp/tools_smf" --lib-dir "$_st_tmp/lib" --cap-loader waived:without-smf-run
+
+  echo "PASS — assemble-sdk-spk selftest (valid SDK passed; cap_loader & compiler_source derived; lib/ from backends archive; Windows libunwind.dll packaged or refused; missing required tools, lib/, build_runner/SCV and seed binary/phase/source rejected)"
 }
 
 VERSION=""
@@ -930,6 +1037,8 @@ CAP_CFLD_OVERRIDE=""
 CAP_DOCTOR_OVERRIDE=""
 PROBE_MODE="auto"
 BACKENDS_DIR=""
+COMPILER_SOURCE=""
+CAP_LOADER_OVERRIDE=""
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -953,6 +1062,8 @@ while [ "$#" -gt 0 ]; do
     --source-revision=*) SOURCE_REVISION=${1#*=}; shift ;;
     --producer-digest) PRODUCER_DIGEST=${2:?}; shift 2 ;;
     --producer-digest=*) PRODUCER_DIGEST=${1#*=}; shift ;;
+    --compiler-source) COMPILER_SOURCE=${2:?}; shift 2 ;;
+    --compiler-source=*) COMPILER_SOURCE=${1#*=}; shift ;;
     --optional-tools-pin) OPTIONAL_TOOLS_PIN=${2:?}; shift 2 ;;
     --optional-tools-pin=*) OPTIONAL_TOOLS_PIN=${1#*=}; shift ;;
     --compiler) COMPILER=${2:?}; shift 2 ;;
@@ -975,6 +1086,8 @@ while [ "$#" -gt 0 ]; do
     --source-root=*) SOURCE_ROOT=${1#*=}; shift ;;
     --out-dir) OUT_DIR=${2:?}; shift 2 ;;
     --out-dir=*) OUT_DIR=${1#*=}; shift ;;
+    --cap-loader) CAP_LOADER_OVERRIDE=${2:?}; shift 2 ;;
+    --cap-loader=*) CAP_LOADER_OVERRIDE=${1#*=}; shift ;;
     --cap-spm) CAP_SPM_OVERRIDE=${2:?}; shift 2 ;;
     --cap-spm=*) CAP_SPM_OVERRIDE=${1#*=}; shift ;;
     --cap-scv-local) CAP_SCV_OVERRIDE=${2:?}; shift 2 ;;
@@ -995,4 +1108,5 @@ assemble_sdk \
   "$SOURCE_REVISION" "$PRODUCER_DIGEST" "$OPTIONAL_TOOLS_PIN" \
   "$COMPILER" "$COMPILER_DIR" "$TOOLS_DIR" "$BUILD_RUNNER" "$TEST_RUNNER" \
   "$SPM" "$LIB_DIR" "$STDLIB_DIR" "$SOURCE_ROOT" "$OUT_DIR" \
-  "$CAP_SPM_OVERRIDE" "$CAP_SCV_OVERRIDE" "$CAP_CFLD_OVERRIDE" "$CAP_DOCTOR_OVERRIDE" "$PROBE_MODE" "$BACKENDS_DIR"
+  "$CAP_SPM_OVERRIDE" "$CAP_SCV_OVERRIDE" "$CAP_CFLD_OVERRIDE" "$CAP_DOCTOR_OVERRIDE" "$PROBE_MODE" "$BACKENDS_DIR" \
+  "$COMPILER_SOURCE" "$CAP_LOADER_OVERRIDE"
