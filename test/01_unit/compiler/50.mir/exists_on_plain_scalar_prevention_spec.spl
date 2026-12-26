@@ -1,0 +1,73 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @tag: unit, compiler, mir
+"""
+# MIR lowering: `.?` on plain scalar values is always true
+
+Prevention spec for `exists_check_on_plain_number_is_false_for_three_2026-12-25`:
+Verifies that `x.?` on a statically non-optional primitive scalar (`i64`, `u8`,
+`f64`, `bool`) never emits a runtime `rt_is_some` / `rt_is_present` call (which
+misreads raw word `3` as the nil sentinel) in return, `val: bool`, or condition
+position, while optional (`i64?`) and `text` operands keep their runtime checks.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+
+fn count_runtime_presence_calls(source: text, target: text) -> i64:
+    val log = Logger(level: 0)
+    val ast = parse_full_frontend(source, "app/prev.spl", "app.prev", log)
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.prev"] = ast
+    val sources = [SourceFile(path: "app/prev.spl", content: source, module_name: "app.prev")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hl = hirlowering_for_module("app.prev", surfaces)
+    val hir = hl.lower_module(ast)
+    if hl.errors.len() > 0:
+        return -1
+    var ml = MirLowering.new(hir.symbols)
+    val mir = ml.lower_module(hir, [])
+    if ml.errors.len() > 0:
+        return -2
+    var count = 0
+    for function in mir.functions.values():
+        if function.name == target or function.name.ends_with(".{target}"):
+            for block in function.blocks:
+                for instruction in block.instructions:
+                    match instruction.kind:
+                        case MirInstKind.Call(_, callee, _):
+                            match callee.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                    if name == "rt_is_some" or name == "rt_is_present":
+                                        count = count + 1
+                                case _: ()
+                        case _: ()
+    count
+
+describe "exists check on plain scalar values":
+    it "emits no runtime presence call for plain i64, u8, f64, and bool returns":
+        val src = "fn of_i64(a: i64) -> bool: a.?\nfn of_u8(a: u8) -> bool: a.?\nfn of_f64(a: f64) -> bool: a.?\nfn of_bool(a: bool) -> bool: a.?\n"
+        expect(count_runtime_presence_calls(src, "of_i64")).to_equal(0)
+        expect(count_runtime_presence_calls(src, "of_u8")).to_equal(0)
+        expect(count_runtime_presence_calls(src, "of_f64")).to_equal(0)
+        expect(count_runtime_presence_calls(src, "of_bool")).to_equal(0)
+
+    it "emits no runtime presence call for plain scalar in if condition or bool binding":
+        val src = "fn if_i64(a: i64) -> i64:\n    if a.?:\n        return 1\n    0\n\nfn val_bool(a: i64) -> bool:\n    val ok: bool = a.?\n    ok\n"
+        expect(count_runtime_presence_calls(src, "if_i64")).to_equal(0)
+        expect(count_runtime_presence_calls(src, "val_bool")).to_equal(0)
+
+    it "keeps runtime presence call for optional i64? and plain text":
+        val src = "fn of_opt(a: i64?) -> bool: a.?\nfn of_text(a: text) -> bool: a.?\n"
+        expect(count_runtime_presence_calls(src, "of_opt")).to_equal(1)
+        expect(count_runtime_presence_calls(src, "of_text")).to_equal(1)
