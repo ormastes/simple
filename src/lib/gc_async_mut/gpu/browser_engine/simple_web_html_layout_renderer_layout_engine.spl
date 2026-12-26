@@ -2624,6 +2624,7 @@ fn grid_item_placements(
             definite_column >= 0 and definite_row >= 0 and
             definite_row < grid_row_capacity and
             definite_column + definite_column_span <= grid_column_count and
+            not definite_style.position_absolute and
             not simple_web_style_hot_is_display_none(computed_style_hot_from(definite_style))
         ):
             if definite_row + definite_row_span > grid_row_capacity:
@@ -2642,6 +2643,14 @@ fn grid_item_placements(
         if simple_web_style_hot_is_display_none(computed_style_hot_from(grid_child_style)):
             if nodes[grid_child].tag == "::marker" and grid_child_style.display == "marker":
                 g_lay_saw_marker = true
+            placements.push(-1)
+            placements.push(-1)
+            placements.push(-1)
+            placements.push(-1)
+            grid_child = child_index.next_sibling[grid_child]
+            continue
+        if grid_child_style.position_absolute:
+            # Out of flow: takes no cell (CSS Grid 9).
             placements.push(-1)
             placements.push(-1)
             placements.push(-1)
@@ -2751,7 +2760,7 @@ fn grid_item_line_extents(
     var c = child_index.first_child[i]
     while c >= 0:  # cpu-lane-loop-ok: one pass over a grid's children during layout, never on a paint path
         val cst = styles[c]
-        if not simple_web_style_hot_is_display_none(computed_style_hot_from(cst)):
+        if not cst.position_absolute and not simple_web_style_hot_is_display_none(computed_style_hot_from(cst)):
             var column_start = grid_placement_start(cst.grid_column)
             var column_span = grid_placement_span(cst.grid_column)
             var row_start = grid_placement_start(cst.grid_row)
@@ -2792,6 +2801,130 @@ fn grid_template_auto_track_count(raw: text) -> i32:
             return 0
         n = n + 1
     if has_auto and n > 1: n else: 0
+
+# The two edges, from the container's padding edge, between which an absolutely
+# positioned child of a grid is placed on one axis (CSS Grid 9): the grid lines
+# it names, else (`auto`, a `span`, or a line the grid does not have) the
+# padding edge. `start` and `end` are 0-based lines, -1 for auto; `lead` is
+# where the first track starts, `pad_size` the size of the padding box.
+fn grid_absolute_area_edges(sizes: [i32], track_count: i32, gap: i32, lead: i32, start: i32, end: i32, pad_size: i32) -> [i32]:
+    var from_edge = 0
+    var to_edge = pad_size
+    if start >= 0 and start < track_count:
+        from_edge = lead + grid_track_offset(sizes, gap, start)
+    elif start == track_count and track_count > 0:
+        from_edge = lead + grid_track_span_size(sizes, gap, 0, track_count)
+    if end > 0 and end <= track_count:
+        to_edge = lead + grid_track_span_size(sizes, gap, 0, end)
+    if to_edge < from_edge:
+        to_edge = from_edge
+    [from_edge, to_edge]
+
+# The 0-based end line of a normalized `grid-column` / `grid-row` with a start
+# line and an end (`2 / 4`, `2 / span 2`); -1 when the end is auto.
+fn grid_absolute_end_line(raw: text) -> i32:
+    val start = grid_placement_start(raw)
+    val parts = raw.split("/")
+    if start < 0 or parts.len() < 2:
+        return -1
+    val tail = parts[1].trim()
+    if tail == "" or tail == "auto":
+        return -1
+    start + grid_placement_span(raw)
+
+# Whole px of `milli`, halves up.
+fn grid_static_round_px(milli: i64) -> i32:
+    val shifted = milli + 500
+    val q = shifted / 1000
+    if shifted < 0 and q * 1000 != shifted: (q - 1) as i32 else: q as i32
+
+# Milli-px the static position of an out-of-flow grid child moves into the
+# free space `free_milli` of the static-position rectangle.
+fn grid_static_align_milli(align: text, free_milli: i64) -> i64:
+    if align == "center":
+        return free_milli / 2
+    if align == "end" or align == "flex-end" or align == "self-end" or align == "right":
+        return free_milli
+    0
+
+# Places the absolutely positioned and fixed children of grid `i`, whose outer
+# height is final. They take no cell (CSS Grid 9). The containing block is the
+# padding box of a positioned grid, or the area of the lines the child names;
+# with both insets of an axis auto the child is aligned in that box, or in the
+# content box of a grid that is not its containing block (Chromium 148).
+# ponytail: track fractions are dropped for a child that names grid lines.
+fn grid_place_absolute_children(
+    nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, i: i32, st: Style,
+    x: i32, y: i32, iw: i32, grid_height: i32,
+    grid_res: GridColumnResolution, grid_rows: [i32], row_count: i32,
+    column_lead: i32, column_gap: i32,
+    viewport_w: i32, viewport_h: i32, origin_frac: i32
+):
+    val pad_w = iw + st.pad_l + st.pad_r
+    val pad_h = grid_height - st.border_t - st.border_b
+    val content_h = pad_h - st.pad_t - st.pad_b
+    var c = child_index.first_child[i]
+    while c >= 0:  # cpu-lane-loop-ok: one pass over a grid's children during layout, never on a paint path
+        val raw = styles[c]
+        if raw.position_absolute and not simple_web_style_hot_is_display_none(computed_style_hot_from(raw)):
+            val grid_is_cb = if raw.position_fixed: style_establishes_fixed_containing_block(st) else: style_establishes_abs_containing_block(st)
+            var area_x = 0
+            var area_y = 0
+            var area_w = pad_w
+            var area_h = pad_h
+            if grid_is_cb:
+                var column_start = grid_placement_start(raw.grid_column)
+                var column_end = grid_absolute_end_line(raw.grid_column)
+                var row_start = grid_placement_start(raw.grid_row)
+                var row_end = grid_absolute_end_line(raw.grid_row)
+                val area = _grid_area_rect_index(grid_res.area_rects, raw.grid_area)
+                if area >= 0:
+                    column_start = grid_res.area_rects[area].col_start
+                    column_end = column_start + grid_res.area_rects[area].col_span
+                    row_start = grid_res.area_rects[area].row_start
+                    row_end = row_start + grid_res.area_rects[area].row_span
+                val x_edges = grid_absolute_area_edges(grid_res.columns_layout.sizes, grid_res.column_count, column_gap, st.pad_l + column_lead, column_start, column_end, pad_w)
+                val y_edges = grid_absolute_area_edges(grid_rows, row_count, st.row_gap_px, st.pad_t, row_start, row_end, pad_h)
+                area_x = x_edges[0]
+                area_w = x_edges[1] - x_edges[0]
+                area_y = y_edges[0]
+                area_h = y_edges[1] - y_edges[0]
+            val cst = if grid_is_cb: style_with_resolved_percent_insets(raw, area_w, area_h) else: abs_percent_inset_style_cb(nodes, styles, i, c, st, raw, iw, content_h, viewport_w, viewport_h, [], [])
+            # The placement helpers add the parent's padding to a width.
+            val containing_w = if grid_is_cb: area_w - st.pad_l - st.pad_r else: abs_cb_containing_width(styles, i, st, cst, iw, viewport_w, [])
+            val containing_h = if grid_is_cb: area_h else: abs_cb_containing_height(styles, i, st, cst, iw, content_h, viewport_h, [], [])
+            val static_x = cst.left_auto and not cst.right_inset_set()
+            val static_y = cst.top_auto and not cst.bottom_inset_set()
+            val margin_st = style_with_resolved_percent_margins(cst, containing_w + st.pad_l + st.pad_r, 0)
+            val absolute_w = absolute_outer_width(nodes, styles, child_index, c, st, nodes[c], cst, containing_w)
+            val margin_basis = containing_w + st.pad_l + st.pad_r
+            var shift_x_milli: i64 = 0
+            if static_x:
+                val box_w = if grid_is_cb: area_w else: iw
+                val w_frac = if cst.width_px == 0 and not cst.width_zero: flex_item_text_frac_delta_milli_px(nodes, styles, child_index, c, cst, absolute_w) else: 0
+                val free_w = ((box_w - absolute_w - absolute_margin_l(margin_st, margin_basis) - absolute_margin_r(margin_st, margin_basis)) as i64) * 1000 - (w_frac as i64)
+                val justify = grid_item_justify(st, cst)
+                val start_justify = if justify == "stretch" and st.direction_rtl: "right" else: justify
+                shift_x_milli = grid_static_align_milli(start_justify, free_w)
+                if not grid_is_cb:
+                    shift_x_milli = shift_x_milli + (st.pad_l as i64) * 1000
+            val shift_x = grid_static_round_px(shift_x_milli)
+            val shift_x_err = (shift_x_milli - (shift_x as i64) * 1000) as i32
+            val resolved_cst = absolute_child_style(st, cst, containing_w, containing_h, nodes[c].tag)
+            val ax = absolute_child_x(nodes, styles, child_index, c, x + area_x, st, nodes[c], cst, containing_w, viewport_w) + shift_x
+            val ay = absolute_child_y(nodes, styles, c, y + area_y, st, nodes[c], margin_st, containing_h, viewport_h)
+            val abs_xy = absolute_box_snap(nodes, styles, child_index, c, cst, ax, ay, absolute_w, st, containing_w, (box_line_start_err_at(i) as i32) + shift_x_err, absolute_parent_y_frac(nodes, i, origin_frac), false, item_outer_frac_milli(nodes, styles, resolved_cst, resolved_cst.border_box))
+            val placed = layout_with_style(nodes, styles, child_index, c, abs_xy[0], abs_xy[1], absolute_w, viewport_w, viewport_h, [], [], [], [], [], [], [], resolved_cst)
+            abs_parent_cb_right_anchor_device_dx(nodes, c, cst, st)
+            val abs_bottom_moved = _adjust_abs_bottom_auto_height(nodes, styles, child_index, c, cst, st, iw, viewport_h, containing_h, false, [], [], [])
+            if static_y:
+                val box_h = if grid_is_cb: area_h else: content_h
+                val free_h = ((box_h - placed.height - absolute_margin_t(margin_st) - absolute_margin_b(margin_st)) as i64) * 1000
+                val shift_y = grid_static_round_px(grid_static_align_milli(effective_item_align(st, cst), free_h)) + (if grid_is_cb: 0 else: st.pad_t)
+                if shift_y != 0:
+                    val aligned = offset_layout_subtree(child_index, c, 0, shift_y, [], [])
+            abs_fixed_placed_record(nodes.len() as i32, c, cst, [], [])
+        c = child_index.next_sibling[c]
 
 # Column sizes of a template with `auto` tracks (CSS Grid 12.4-12.7, Chrome
 # 159). An `auto` track or a bare `Nfr` track starts at the widest automatic
@@ -5436,6 +5569,12 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 grid_placement_index = grid_placement_index + 4
                 grid_child = child_index.next_sibling[grid_child]
                 continue
+            if grid_child_style.position_absolute:
+                # Out of flow: placed once the grid has its height
+                # (`grid_place_absolute_children`).
+                grid_placement_index = grid_placement_index + 4
+                grid_child = child_index.next_sibling[grid_child]
+                continue
             val grid_row = grid_placements[grid_placement_index]
             val grid_column = grid_placements[grid_placement_index + 1]
             val grid_row_span = grid_placements[grid_placement_index + 2]
@@ -5880,7 +6019,11 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
         if st.height_px > 0:
             grid_height = css_outer_height(node, st, grid_definite_h) + cursor_advance_px(origin_frac, grid_def_frac)
         lay_set_bh(i, grid_height)
-        val grid_abs_moved = _adjust_positioned_container_abs_bottom_children(styles, child_index, i, st, content_height_limit, grid_height, [], [])
+        grid_place_absolute_children(
+            nodes, styles, child_index, i, st, x, y, iw, grid_height,
+            grid_res, grid_rows, max_grid_row, grid_column_lead, grid_column_gap,
+            viewport_w, viewport_h, origin_frac
+        )
         val grid_placed = relative_layout_result(
             child_index, i, st, [], [], [], [],
             [], [], [],
