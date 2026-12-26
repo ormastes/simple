@@ -414,7 +414,7 @@ fn lab_route_execute(req: HttpRequest) -> HttpResponse:
     val source = _lab_json_text_field(req.body, "source")
     val mode_override = _lab_json_text_field(req.body, "mode")
 
-    if source.len() > LAB_CONFIG.max_cell_bytes:
+    if source.byte_len() > LAB_CONFIG.max_cell_bytes:
         return _lab_error(HttpStatus.PayloadTooLarge, "cell source exceeds max size ({LAB_CONFIG.max_cell_bytes} bytes)")
     if not LAB_STATE.has_cell(idx, cell_id) and LAB_STATE.sessions[idx].cells.len() >= LAB_CONFIG.max_cells_per_session:
         return _lab_error(HttpStatus.BadRequest, "too many cells in session (max {LAB_CONFIG.max_cells_per_session})")
@@ -423,9 +423,10 @@ fn lab_route_execute(req: HttpRequest) -> HttpResponse:
     val result: CellResult = LAB_STATE.session_mgr.execute_cell(session_id, source, cell_id, mode_override)
     val stdout_capped = lab_truncate_with_marker(result.stdout_delta, LAB_CONFIG.max_output_bytes)
 
-    val stream_frame = "{\"type\":\"stream\",\"cell_id\":\"{cell_id}\",\"text\":\"{escape_json_string(stdout_capped)}\"}"
+    val safe_cell_id = escape_json_string(cell_id)
+    val stream_frame = "{\"type\":\"stream\",\"cell_id\":\"{safe_cell_id}\",\"text\":\"{escape_json_string(stdout_capped)}\"}"
     val ok_text = if result.is_ok(): "true" else: "false"
-    val status_frame = "{\"type\":\"status\",\"cell_id\":\"{cell_id}\",\"ok\":{ok_text},\"error\":\"{escape_json_string(result.error)}\"}"
+    val status_frame = "{\"type\":\"status\",\"cell_id\":\"{safe_cell_id}\",\"ok\":{ok_text},\"error\":\"{escape_json_string(result.error)}\"}"
     LAB_STATE.push_event(idx, stream_frame)
     LAB_STATE.push_event(idx, status_frame)
 
@@ -837,6 +838,9 @@ class LabServer:
                         running = false
 
     me handle_connection(stream: TcpStream):
+        if stream.set_read_timeout(Some(15000)).is_err() or stream.set_write_timeout(Some(15000)).is_err():
+            val _c0 = stream.close()
+            return
         match parse_request_with_limits(stream, MAX_REQUEST_LINE, MAX_HEADER_COUNT, MAX_HEADER_LINE, LAB_CONFIG.max_body_bytes):
             Ok(req):
                 if req.method == HttpMethod.Get and _lab_is_ws_events_path(req.path):
