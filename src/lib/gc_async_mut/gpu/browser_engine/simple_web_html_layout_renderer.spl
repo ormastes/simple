@@ -17,6 +17,8 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundati
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core.{SparseStylePatchResult, recompute_sparse_node_styles, simple_web_prune_unmatched_rule_css_vars, compute_styles_with_buckets}
 use std.gc_async_mut.gpu.browser_engine.simple_web_interaction_state.{simple_web_interaction_armed, simple_web_interaction_take}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_layout.{_html_draw_ir_rebuild_node_commands, _html_draw_ir_doc_bottom_y, _html_draw_ir_image_index_by_uri, _html_draw_ir_k1_extra_w}
+use common.ui.draw_ir_round_clip.{DRAW_IR_ROUND_CLIP, draw_ir_round_clip_map, draw_ir_round_clip_value, draw_ir_round_clip_with}
+use std.gc_async_mut.gpu.browser_engine.simple_web_round_clip.{simple_web_round_clip_commands, simple_web_round_clip_node_commands}
 # `min_i64` is defined in several closure modules and the native import map leaves the
 # bare call unresolved even with an explicit import (doc/08_tracking/bug/
 # native_project_ambiguous_bare_name_ignores_explicit_import_2026-10-20.md); compare inline.
@@ -824,7 +826,8 @@ fn _simple_web_backdrop_root_split(
                 prop.key == "border-top-left-radius" or
                 prop.key == "border-top-right-radius" or
                 prop.key == "border-bottom-right-radius" or
-                prop.key == "border-bottom-left-radius"
+                prop.key == "border-bottom-left-radius" or
+                prop.key == DRAW_IR_ROUND_CLIP
             ):
                 backdrop_props.push(prop)
             rest.push(prop)
@@ -855,6 +858,10 @@ fn _simple_web_draw_ir_translate_command(
     translated.clip_rect = draw_ir_rect_translate(
         translated.clip_rect, dx, dy
     )
+    val round_clip = draw_ir_round_clip_value(translated.computed_style)
+    if round_clip != "":
+        translated.computed_style = draw_ir_round_clip_with(
+            translated.computed_style, draw_ir_round_clip_map(round_clip, 1, dx, dy))
     translated
 
 fn _simple_web_layout_compose_retained(
@@ -1103,7 +1110,7 @@ fn _simple_web_layout_compose_retained(
         nodes, paint_styles, boxes, clip_cache
     )
     val widget_mode = simple_web_layout_uses_legacy_widget_chrome(html)
-    val (commands, command_owner_nodes) = _html_draw_ir_commands(
+    val (laid_commands, command_owner_nodes) = _html_draw_ir_commands(
         nodes, paint_styles, boxes, raw_boxes, width, height, vector_fonts,
         input_hit_build.target_keys, overlay, visible_nodes, images, clip_cache,
         element_scrolled.selected_index,
@@ -1111,6 +1118,9 @@ fn _simple_web_layout_compose_retained(
         element_scrolled.state.max_top,
         widget_mode,
         widget_chrome_text_active(nodes, widget_mode, width, height)
+    )
+    val commands = simple_web_round_clip_commands(
+        laid_commands, command_owner_nodes, nodes, paint_styles, boxes, clip_cache
     )
     val canvas_color = _simple_web_layout_canvas_base(html, nodes, styles)
     val canvas = _html_draw_ir_canvas_command(width, height, canvas_color)
@@ -2812,11 +2822,11 @@ fn simple_web_layout_apply_sparse_updates(
     val image_index_by_uri = _html_draw_ir_image_index_by_uri(images)
     # cpu-lane-loop-ok: rebuilds DrawIR commands only for sparse paint-dirty nodes; bound is paint_dirty.len()
     for u in paint_dirty:
-        val new_cmds = _html_draw_ir_rebuild_node_commands(
+        val new_cmds = simple_web_round_clip_node_commands(_html_draw_ir_rebuild_node_commands(
             nodes, styles, next_boxes, width, height, prev.vector_fonts,
             images, image_index_by_uri, clip_cache, cache.doc_bottom_y,
             cache.has_any_fixed, cache.has_any_lang, u
-        )
+        ), u, nodes, styles, next_boxes, clip_cache)
         var old_slots: [i32] = []
         var sl = cache.owner_head[u]
         # cpu-lane-loop-ok: walks intrusive command-slot list for one dirty node; bound is that node's emitted command count

@@ -1,0 +1,254 @@
+# Purpose and audience: executable specification evidence for the Engine2D maintainers.
+# @req REQ-SSPEC-UNIT
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_round_clip.spl 60%
+# @tag: unit, engine2d, clip, border-radius, damage
+#
+# Rounded `overflow: hidden` on whole pages, CPU lane: a page without one keeps
+# its draw commands, only commands at a corner carry `round-clip`, and a frame
+# repainted in a damaged area equals the full frame byte for byte.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{time_now_unix_micros}
+use common.ui.draw_ir.{
+    DRAW_IR_BACKEND_CPU, DrawIrBatch, DrawIrCommand, DrawIrComposition,
+    draw_ir_batch, draw_ir_composition, draw_ir_embedding_config, draw_ir_rect}
+use common.ui.draw_ir_round_clip.{draw_ir_round_clip_map, draw_ir_round_clip_value, draw_ir_round_clip_with}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{simple_web_layout_render_html_draw_ir}
+use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{
+    engine2d_draw_ir_adv_composition, engine2d_draw_ir_not_applied,
+    engine2d_draw_ir_prepare_damage_plan,
+    engine2d_draw_ir_render_composition_damaged,
+    engine2d_draw_ir_render_composition_damaged_with_images,
+    engine2d_draw_ir_render_prepared_damage_plan_with_images}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+
+val PAGES_W: i32 = 320
+val PAGES_H: i32 = 220
+
+fn pages__html(body: text) -> text:
+    r"<!DOCTYPE html><html><head><style>html,body{margin:0;padding:0;background:#24507a}div{position:absolute;box-sizing:border-box}</style></head><body>" + body + "</body></html>"
+
+fn pages__window(radius: text, content: text) -> text:
+    "<div style='left:40px;top:30px;width:200px;height:140px;overflow:hidden;border-radius:" + radius + "'>" + content + "</div>"
+
+fn pages__fill() -> text:
+    "<div style='left:0;top:0;width:200px;height:140px;background:#f4f4f4'></div>"
+
+fn pages__rows() -> text:
+    var out = ""
+    var i = 0
+    while i < 14:
+        val color = if i % 2 == 0: "#ffffff" else: "#dfe9f7"
+        out = out + "<div style='left:0;top:{i * 10}px;width:200px;height:10px;background:" + color + "'></div>"
+        i = i + 1
+    out
+
+fn pages__marked(composition: DrawIrComposition) -> i64:
+    var n: i64 = 0
+    for batch in composition.batches:
+        for command in batch.commands:
+            if draw_ir_round_clip_value(command.computed_style) != "":
+                n = n + 1
+    n
+
+fn pages__count(composition: DrawIrComposition) -> i64:
+    var n: i64 = 0
+    for batch in composition.batches:
+        n = n + batch.commands.len()
+    n
+
+# The same commands without the property: what the page drew before it existed.
+fn pages__square(composition: DrawIrComposition) -> DrawIrComposition:
+    var out = composition
+    var batches: [DrawIrBatch] = []
+    for batch in composition.batches:
+        var b = batch
+        var commands: [DrawIrCommand] = []
+        for command in batch.commands:
+            var c = command
+            c.computed_style = draw_ir_round_clip_with(command.computed_style, "")
+            commands.push(c)
+        b.commands = commands
+        batches.push(b)
+    out.batches = batches
+    out
+
+fn pages__full(html: text) -> [u32]:
+    val engine = Engine2D.create_with_backend(PAGES_W, PAGES_H, "cpu")
+    val result = engine2d_draw_ir_adv_composition(
+        engine, simple_web_layout_render_html_draw_ir(html, PAGES_W, PAGES_H), false)
+    result.pixels + []
+
+# The frame of `before`, then `after` repainted in `damage` [x, y, w, h] only.
+fn pages__repainted(before: text, after: text, damage: [i64]) -> [u32]:
+    val engine = Engine2D.create_with_backend(PAGES_W, PAGES_H, "cpu")
+    val seeded = engine2d_draw_ir_adv_composition(
+        engine, simple_web_layout_render_html_draw_ir(before, PAGES_W, PAGES_H), false)
+    if seeded.pixels.len() == 0:
+        return []
+    val outcome = engine2d_draw_ir_render_composition_damaged(
+        engine, simple_web_layout_render_html_draw_ir(after, PAGES_W, PAGES_H), damage, true)
+    if outcome.unsupported_kinds != "none":
+        print "[pages] unsupported: " + outcome.unsupported_kinds
+        return []
+    outcome.readback.pixels + []
+
+fn pages__different(a: [u32], b: [u32]) -> i64:
+    if a.len() != b.len() or a.len() != (PAGES_W * PAGES_H) as i64:
+        return -1
+    var n: i64 = 0
+    var i = 0
+    while i < a.len():
+        if a[i] != b[i]:
+            n = n + 1
+        i = i + 1
+    n
+
+# Pixels that are wrong after `after` was repainted over the frame of an empty
+# page in `damage` only: inside it the full frame of `after` counts, outside
+# it the empty page. A repaint that paints nothing is wrong everywhere inside.
+fn pages__wrong(after: text, damage: [i64]) -> i64:
+    val empty = pages__html("")
+    val got = pages__repainted(empty, after, damage)
+    val old = pages__full(empty)
+    val full = pages__full(after)
+    if got.len() != full.len() or old.len() != full.len() or full.len() != (PAGES_W * PAGES_H) as i64:
+        return -1
+    var n: i64 = 0
+    var changed: i64 = 0
+    var i = 0
+    while i < full.len():
+        val x = i % PAGES_W
+        val y = i / PAGES_W
+        val inside = x >= damage[0] and x < damage[0] + damage[2] and y >= damage[1] and y < damage[1] + damage[3]
+        val want = if inside: full[i] else: old[i]
+        if got[i] != want:
+            n = n + 1
+        if inside and full[i] != old[i]:
+            changed = changed + 1
+        i = i + 1
+    if changed == 0:
+        return -2
+    n
+
+fn pages__frame_us(composition: DrawIrComposition) -> i64:
+    val engine = Engine2D.create_with_backend(PAGES_W, PAGES_H, "cpu")
+    var best: i64 = -1
+    var i = 0
+    while i < 30:
+        val t0 = time_now_unix_micros()
+        val result = engine2d_draw_ir_adv_composition(engine, composition, false)
+        val dt = time_now_unix_micros() - t0
+        if result.pixels.len() > 0 and (best < 0 or dt < best):
+            best = dt
+        i = i + 1
+    best
+
+describe "rounded overflow clip on whole pages":
+    it "leaves a page without a rounded clip alone":
+        val plain = simple_web_layout_render_html_draw_ir(
+            pages__html(pages__window("0", pages__rows())), PAGES_W, PAGES_H)
+        expect(pages__count(plain) > 14).to_equal(true)
+        expect(pages__marked(plain)).to_equal(0)
+        val rounded_only = simple_web_layout_render_html_draw_ir(
+            pages__html("<div style='left:9px;top:9px;width:90px;height:90px;border-radius:20px;background:#ffffff'>" + pages__rows() + "</div>"), PAGES_W, PAGES_H)
+        expect(pages__marked(rounded_only)).to_equal(0)
+
+    it "marks only the commands that reach a corner":
+        # Rows of 10 px, radius 24: three rows at the top, three below;
+        # one more each side may count for the 1 px margin.
+        val page = simple_web_layout_render_html_draw_ir(
+            pages__html(pages__window("24px", pages__rows())), PAGES_W, PAGES_H)
+        val marked = pages__marked(page)
+        expect(marked >= 6 and marked <= 8).to_equal(true)
+
+    it "cuts the corner and keeps the inside":
+        val pixels = pages__full(pages__html(pages__window("24px", pages__fill())))
+        expect(pixels[30 * 320 + 40]).to_equal(0xFF24507Au32)
+        expect(pixels[169 * 320 + 239]).to_equal(0xFF24507Au32)
+        expect(pixels[100 * 320 + 140]).to_equal(0xFFF4F4F4u32)
+
+    it "clamps asymmetric border-top and border-bottom-right-radius to the padding box":
+        # 20x20 border-box with border-top:10px leaves a 20x10 padding box;
+        # border-bottom-right-radius:15px must clamp to 10 without OOB indexing.
+        val box = "<div style='left:40px;top:30px;width:20px;height:20px;border-top:10px solid #111111;border-bottom-right-radius:15px;overflow:hidden'><div style='left:0;top:0;width:20px;height:20px;background:#f4f4f4'></div></div>"
+        val pixels = pages__full(pages__html(box))
+        expect(pixels[49 * 320 + 59]).to_equal(0xFF24507Au32)
+        expect(pixels[45 * 320 + 42]).to_equal(0xFFF4F4F4u32)
+
+    it "repaints a sibling over the corner like a full frame":
+        val window = pages__window("24px", pages__fill())
+        val before = pages__html(window + "<div style='left:30px;top:20px;width:40px;height:40px;background:rgba(30,200,30,0.6)'></div>")
+        val after = pages__html(window + "<div style='left:30px;top:20px;width:40px;height:40px;background:rgba(200,30,30,0.6)'></div>")
+        val full = pages__full(after)
+        expect(pages__different(pages__full(before), full) > 0).to_equal(true)
+        expect(pages__different(pages__repainted(before, after, [30, 20, 40, 40]), full)).to_equal(0)
+        # The sibling itself is not cut: it covers the window's corner tip.
+        expect(full[30 * 320 + 40] != 0xFF24507Au32).to_equal(true)
+        expect(full[30 * 320 + 40]).to_equal(full[22 * 320 + 32])
+
+    it "admits round-clip rects in damaged and prepared-damage replay preflight":
+        val bg = draw_ir_rect("bg", 0, 0, PAGES_W, PAGES_H, 0xFF24507Au32)
+        var child = draw_ir_rect("child", 40, 30, 80, 80, 0xFFC82020u32)
+        child.computed_style = draw_ir_round_clip_with([], "1,40,30,200,140,24,24,24,24")
+        var translucent = draw_ir_rect("overlay", 40, 30, 80, 80, 0x8020C820u32)
+        translucent.computed_style = draw_ir_round_clip_with([], "1,40,30,200,140,24,24,24,24")
+        val emb = draw_ir_embedding_config("surface", "root", 0, 0, PAGES_W, PAGES_H, 0, 1000, false)
+        val seed_comp = draw_ir_composition("rc-seed", "rc-scene", DRAW_IR_BACKEND_CPU, [draw_ir_batch("rc-b0", DRAW_IR_BACKEND_CPU, emb, [bg])])
+        val comp = draw_ir_composition("rc-after", "rc-scene", DRAW_IR_BACKEND_CPU, [draw_ir_batch("rc-b1", DRAW_IR_BACKEND_CPU, emb, [bg, child, translucent])])
+        val full_eng = Engine2D.create_with_backend(PAGES_W, PAGES_H, "cpu")
+        val full = engine2d_draw_ir_adv_composition(full_eng, comp, false).pixels + []
+        expect(full[30 * 320 + 40]).to_equal(0xFF24507Au32)
+        expect(full[60 * 320 + 70] != 0xFF24507Au32).to_equal(true)
+        val dmg: [i64] = [40, 30, 80, 80]
+        val eng1 = Engine2D.create_with_backend(PAGES_W, PAGES_H, "cpu")
+        engine2d_draw_ir_adv_composition(eng1, seed_comp, false)
+        val damaged = engine2d_draw_ir_render_composition_damaged_with_images(eng1, comp, [], dmg, true)
+        expect(damaged.unsupported_kinds).to_equal("none")
+        expect(damaged.readback.source != "preflight_rejected").to_equal(true)
+        expect(pages__different(damaged.readback.pixels + [], full)).to_equal(0)
+        val eng2 = Engine2D.create_with_backend(PAGES_W, PAGES_H, "cpu")
+        engine2d_draw_ir_adv_composition(eng2, seed_comp, false)
+        val plan = engine2d_draw_ir_prepare_damage_plan(comp, dmg, PAGES_W, PAGES_H, "round-clip-rev-2")
+        expect(plan.valid).to_equal(true)
+        val prepared = engine2d_draw_ir_render_prepared_damage_plan_with_images(eng2, plan, [], "round-clip-rev-2", true)
+        expect(prepared.unsupported_kinds).to_equal("none")
+        expect(prepared.readback.source != "preflight_rejected").to_equal(true)
+        expect(pages__different(prepared.readback.pixels + [], full)).to_equal(0)
+
+    it "repaints a damaged area that ends inside a corner":
+        val page = pages__html(pages__window("24px", pages__rows()))
+        expect(pages__wrong(page, [45, 33, 9, 7])).to_equal(0)
+        # Inside one row, where the full frame's rows end within the corner.
+        expect(pages__wrong(page, [42, 41, 11, 5])).to_equal(0)
+        expect(pages__wrong(page, [220, 150, 20, 20])).to_equal(0)
+
+    it "repaints nested clips like a full frame":
+        val inner = "<div style='left:0;top:0;width:120px;height:90px;overflow:hidden;border-radius:40px'><div style='left:0;top:0;width:120px;height:90px;background:#30a050'></div></div>"
+        val page = pages__html(pages__window("24px", inner))
+        expect(pages__wrong(page, [40, 30, 50, 50])).to_equal(0)
+
+    it "repaints glass in the corner like a full frame":
+        # Damage larger than the glass and its blur reach.
+        val glass = "<div style='left:0;top:0;width:60px;height:60px;background:rgba(255,255,255,0.1);backdrop-filter:blur(8px)'></div>"
+        val page = pages__html(pages__window("24px", pages__fill() + glass))
+        expect(pages__wrong(page, [0, 0, 160, 150])).to_equal(0)
+
+    it "names a frame that a device backend draws with square corners":
+        val page = simple_web_layout_render_html_draw_ir(
+            pages__html(pages__window("24px", pages__rows())), PAGES_W, PAGES_H)
+        expect(engine2d_draw_ir_not_applied(page.batches, "vulkan")).to_equal("round-clip not applied")
+        expect(engine2d_draw_ir_not_applied(page.batches, "cpu")).to_equal("")
+        expect(engine2d_draw_ir_not_applied(pages__square(page).batches, "vulkan")).to_equal("")
+        expect(pages__count(pages__square(page))).to_equal(pages__count(page))
+
+    it "moves and scales the clip with its command":
+        expect(draw_ir_round_clip_map("3,10,20,30,40,5,6,7,8;4,1,2,3,4,0,0,1,0", 2, 1, 5)).to_equal("3,21,45,60,80,10,12,14,16;4,3,9,6,8,0,0,2,0")
+
+    it "reports the time per frame of a list in a rounded window":
+        val page = simple_web_layout_render_html_draw_ir(
+            pages__html(pages__window("24px", pages__rows())), PAGES_W, PAGES_H)
+        val cut = pages__frame_us(page)
+        val square = pages__frame_us(pages__square(page))
+        print "[pages] list frame, best of 30: rounded clip {cut} us, without {square} us"
+        expect(cut > 0 and square > 0).to_equal(true)
