@@ -371,6 +371,19 @@ impl TypeRegistry {
         self.enum_explicit_discriminants.get(enum_name)?.get(variant).copied()
     }
 
+    /// True if `ty` is a non-Option enum with any negative explicit discriminant.
+    pub fn enum_has_negative_discriminant(&self, ty: TypeId) -> bool {
+        let Some(HirType::Enum { name, .. }) = self.types.get(&ty) else {
+            return false;
+        };
+        if name == "Option" {
+            return false;
+        }
+        self.enum_explicit_discriminants
+            .get(name)
+            .is_some_and(|map| map.values().any(|&v| v < 0))
+    }
+
     /// #6953: discriminant of `variant` in its OWNING enum -- the enum `ty`
     /// is (through shared/optional pointers), else the enum registered as
     /// `enum_name` (or its last path segment). `None` when neither resolves to
@@ -419,20 +432,26 @@ impl TypeRegistry {
         }
         let mut agreed: Option<i64> = None;
         for (id, ty) in &self.types {
-            let HirType::Enum { variants, .. } = ty else {
+            let HirType::Enum { name, variants, .. } = ty else {
                 continue;
             };
-            let Some(index) =
-                simple_runtime::value::declared_variant_discriminant(variants.iter().map(|(name, _)| name.as_str()), variant)
-            else {
-                continue;
+            let index = if let Some(explicit) = self.explicit_discriminant(name, variant) {
+                explicit
+            } else {
+                let Some(pos) = simple_runtime::value::declared_variant_discriminant(
+                    variants.iter().map(|(vname, _)| vname.as_str()),
+                    variant,
+                ) else {
+                    continue;
+                };
+                i64::from(pos)
             };
             if self.merged_enum_ids.contains(id) {
                 return None;
             }
             match agreed {
-                Some(prior) if prior != i64::from(index) => return None,
-                _ => agreed = Some(i64::from(index)),
+                Some(prior) if prior != index => return None,
+                _ => agreed = Some(index),
             }
         }
         agreed

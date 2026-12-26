@@ -452,12 +452,25 @@ fn test_any_cast_and_unbox_float_checked_and_char_to_string() {
     assert_eq!(super::rt_any_cast_float_checked(RuntimeValue::from_float(3.25), -64).as_float(), 3.25);
 
     let u = unsafe { super::rt_string_new(b"u".as_ptr(), 1) };
-    assert_eq!(super::rt_char_to_string(u).to_raw(), u.to_raw());
+    let u_copy = super::rt_char_to_string(u);
+    assert_eq!(super::rt_string_len(u_copy), 1);
+    assert_eq!(unsafe { *super::rt_string_data(u_copy) }, b'u');
+    // Multi-byte UTF-8 must allocate a fresh owned handle so dropping the
+    // conversion result never frees the caller's live char string.
+    let e_src = unsafe { super::rt_string_new("é".as_ptr(), 2) };
+    let e_copy = super::rt_char_to_string(e_src);
+    assert_ne!(e_copy.to_raw(), e_src.to_raw());
+    assert_eq!(super::rt_string_len(e_copy), 2);
+    super::rt_string_free(e_copy);
+    assert_eq!(super::rt_string_len(e_src), 2);
     let from_char = super::rt_char_to_string(RuntimeValue::from_char('é'));
     assert_eq!(super::rt_string_len(from_char), 2);
     let from_raw = super::rt_char_to_string(RuntimeValue::from_raw(66));
     assert_eq!(super::rt_string_len(from_raw), 1);
     assert_eq!(unsafe { *super::rt_string_data(from_raw) }, b'B');
+    assert!(super::rt_char_to_string(RuntimeValue::NIL).is_nil());
+    let big_u64_f = RuntimeValue::from_float(12_000_000_000_000_000_000.0);
+    assert_eq!(super::rt_any_cast_int_checked(big_u64_f, -64) as u64, 12_000_000_000_000_000_000u64);
     assert!(!RuntimeValue::truthy(unsafe { super::rt_string_new(b"".as_ptr(), 0) }));
     assert!(RuntimeValue::truthy(u));
 }

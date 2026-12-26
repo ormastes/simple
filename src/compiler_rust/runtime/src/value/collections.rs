@@ -8065,7 +8065,20 @@ pub extern "C" fn rt_any_cast_int_checked(value: RuntimeValue, target: i64) -> i
         return ch as i64;
     }
     if value.heap_type() == Some(HeapObjectType::Enum) {
+        if crate::value::rt_enum_id(value) == crate::value::objects::OPTION_ENUM_ID as i64 {
+            crate::sandbox_exit::before_fatal();
+            eprintln!(
+                "error: semantic: type mismatch: cannot cast an optional `T?` to {}{}",
+                if target < 0 { 'u' } else { 'i' },
+                target.unsigned_abs()
+            );
+            std::process::exit(1);
+        }
         return crate::value::rt_enum_discriminant(value);
+    }
+    if target == -64 && value.is_float() {
+        let f = value.as_float();
+        return if f >= 0.0 { f as u64 as i64 } else { f as i64 };
     }
     if value.heap_type() != Some(HeapObjectType::String) {
         return rt_any_to_int(value);
@@ -8141,15 +8154,32 @@ pub extern "C" fn rt_any_cast_float_checked(value: RuntimeValue, bits: i64) -> R
 /// Twin: `src/runtime/runtime_native.c`.
 #[no_mangle]
 pub extern "C" fn rt_char_to_string(value: RuntimeValue) -> RuntimeValue {
+    if value.is_nil() {
+        return RuntimeValue::NIL;
+    }
     if value.heap_type() == Some(HeapObjectType::String) {
-        return value;
+        // Always return an owned handle (shared cache for len <= 1, fresh
+        // allocation for multi-byte UTF-8) so callers such as `is_string_add`
+        // may safely Drop the result without freeing a live char binding.
+        return unsafe { rt_string_new(rt_string_data(value), rt_string_len(value) as u64) };
     }
     if let Some(ch) = value.as_char() {
         let mut buf = [0u8; 4];
         let s = ch.encode_utf8(&mut buf);
         return unsafe { rt_string_new(s.as_ptr(), s.len() as u64) };
     }
-    rt_char_from_code(value.to_raw() as i64)
+    let raw = value.to_raw();
+    if value.is_int() && raw <= 0x10FFFF {
+        return rt_char_from_code(raw as i64);
+    }
+    if (value.tag() == super::tags::TAG_FLOAT || value.tag() == super::tags::TAG_HEAP)
+        && value.heap_type().is_none()
+        && raw <= 0x10FFFF
+    {
+        // Defensive fallback for an untagged raw Unicode scalar code point.
+        return rt_char_from_code(raw as i64);
+    }
+    RuntimeValue::NIL
 }
 thread_local! {
     /// Final values of `&mut` parameters, by parameter position.

@@ -96,21 +96,27 @@ pub fn compile_cast<M: Module>(
             || from_ty == TypeId::F64
             || matches!(builder.func.dfg.value_type(src_val), types::F32 | types::F64))
     {
-        let fval = if builder.func.dfg.value_type(src_val) == types::I64 {
+        let src_clif_ty = builder.func.dfg.value_type(src_val);
+        let fval = if src_clif_ty == types::I64 {
             builder.ins().bitcast(types::F64, MemFlags::new(), src_val)
+        } else if src_clif_ty == types::I32 && from_ty == TypeId::F32 {
+            builder.ins().bitcast(types::F32, MemFlags::new(), src_val)
         } else {
             src_val
         };
-        let zero_f = if builder.func.dfg.value_type(fval) == types::F32 {
-            builder.ins().f32const(0.0)
-        } else {
-            builder.ins().f64const(0.0)
-        };
-        let non_zero = builder
-            .ins()
-            .fcmp(cranelift_codegen::ir::condcodes::FloatCC::NotEqual, fval, zero_f);
-        ctx.vreg_values.insert(dest, non_zero);
-        return Ok(());
+        let fval_ty = builder.func.dfg.value_type(fval);
+        if fval_ty.is_float() {
+            let zero_f = if fval_ty == types::F32 {
+                builder.ins().f32const(0.0)
+            } else {
+                builder.ins().f64const(0.0)
+            };
+            let non_zero = builder
+                .ins()
+                .fcmp(cranelift_codegen::ir::condcodes::FloatCC::NotEqual, fval, zero_f);
+            ctx.vreg_values.insert(dest, non_zero);
+            return Ok(());
+        }
     }
 
     if runtime_integer_cast_requires_decode(from_ty, to_ty) {

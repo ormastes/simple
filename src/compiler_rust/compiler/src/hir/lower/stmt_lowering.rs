@@ -3163,7 +3163,13 @@ impl Lowerer {
                     // seed_lowering_error_names_entry_file_not_defining_module_2026-11-26
                     self.reject_array_element_mismatch(ctx.return_type, &expr, "the return value")
                         .and_then(|()| self.reject_closure_early_return_mismatch(ctx.return_type, &expr, "the return value", ctx))
-                        .and_then(|()| self.validate_declared_return_type(ctx.return_type, expr.ty))
+                        .and_then(|()| {
+                            if self.is_single_char_literal_for_char(ctx.return_type, &expr) {
+                                Ok(())
+                            } else {
+                                self.validate_declared_return_type(ctx.return_type, expr.ty)
+                            }
+                        })
                         .and_then(|()| {
                             if self.guarded_return_place(v, ctx) {
                                 Ok(())

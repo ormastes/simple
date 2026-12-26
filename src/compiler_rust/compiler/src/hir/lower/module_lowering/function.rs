@@ -279,12 +279,6 @@ impl Lowerer {
         if expected == TypeId::BOOL && is_numeric_type(found) {
             return true;
         }
-        // While SIMPLE_CHAR_LITERAL_LEXER is off, single-char literals like
-        // `'q'` are lowered as TypeId::STRING. Admit STRING where CHAR is
-        // declared so `fn mk() -> char: return 'q'` lowers cleanly.
-        if expected == TypeId::CHAR && found == TypeId::STRING {
-            return true;
-        }
         match (
             self.module.types.get(expected),
             self.module.types.get(found),
@@ -994,12 +988,23 @@ impl Lowerer {
         Err(LowerError::TypeMismatch { expected, found })
     }
 
+    /// While SIMPLE_CHAR_LITERAL_LEXER is off, `'q'` is parsed as a 1-char
+    /// string literal. Admit only that exact literal at `-> char` return sites
+    /// instead of opening `STRING -> CHAR` in global `hir_types_compatible`.
+    pub(crate) fn is_single_char_literal_for_char(&self, expected: TypeId, expr: &HirExpr) -> bool {
+        expected == TypeId::CHAR
+            && expr.ty == TypeId::STRING
+            && matches!(&expr.kind, HirExprKind::String(s) if s.chars().count() == 1)
+    }
+
     fn validate_implicit_return_type(&self, body: &[HirStmt], expected: TypeId, ctx: &FunctionContext) -> LowerResult<()> {
         match body.last() {
             Some(HirStmt::Expr(expr)) => {
                 self.reject_array_element_mismatch(expected, expr, "the return value")?;
                 self.reject_closure_early_return_mismatch(expected, expr, "the return value", ctx)?;
-                self.validate_declared_return_type(expected, expr.ty)?;
+                if !self.is_single_char_literal_for_char(expected, expr) {
+                    self.validate_declared_return_type(expected, expr.ty)?;
+                }
                 self.reject_out_of_range_return_literal(expected, expr)
             }
             Some(HirStmt::If {
@@ -1995,11 +2000,17 @@ impl Lowerer {
         // return and the JIT trapped (SIGILL) on the first call, e.g.
         // `cuda_font_atlas_composite_ptx()`. Bug:
         // doc/08_tracking/bug/cuda_available_reexport_ambiguity_drops_jit_2026-11-30.md
-        if matches!(declared_return_type, Some(TypeId::STRING | TypeId::CHAR)) {
+        if declared_return_type == Some(TypeId::STRING) {
             if let Some(tail @ ast::Node::Expression(ast::Expr::String(_) | ast::Expr::TypedString(_, _))) =
                 effective_body.statements.last()
             {
                 self.value_tail_match = Some(tail as *const ast::Node as usize);
+            }
+        } else if declared_return_type == Some(TypeId::CHAR) {
+            if let Some(tail @ ast::Node::Expression(ast::Expr::String(s))) = effective_body.statements.last() {
+                if s.chars().count() == 1 {
+                    self.value_tail_match = Some(tail as *const ast::Node as usize);
+                }
             }
         }
         // A bare name that is the implicit return value of a function whose
