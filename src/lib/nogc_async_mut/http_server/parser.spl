@@ -240,7 +240,12 @@ class HttpRequestParser:
                         return Ok(consumed)
                     val head_end = self.find_head_end()
                     val cut = if head_end < 0: self.raw.len() else: head_end
-                    val piece = self.take_raw(cut - self.raw_pos)
+                    val piece_len = cut - self.raw_pos
+                    val max_head_bytes = self.max_request_line.to_i64() + 2 + self.max_header_count.to_i64() * (self.max_header_line.to_i64() + 2) + 4
+                    val buffered_head_bytes = (self.buffer.byte_len() - self.buf_pos) + self.rx_pending_bytes
+                    if piece_len > max_head_bytes or (head_end < 0 and buffered_head_bytes + piece_len > max_head_bytes):
+                        return Err(self.fail("431 Request header fields too large"))
+                    val piece = self.take_raw(piece_len)
                     val fragment = match self.head_text(piece):
                         Some(value): value
                         None: return Err(self.fail("400 Request head is not UTF-8"))
@@ -711,9 +716,19 @@ class HttpRequestParser:
 
     me parse_request_line(line: text) -> bool:
         """Parse 'METHOD /path HTTP/1.1' line."""
+        # Reject any C0 control byte (including bare CR, LF, HTAB, NUL) or DEL.
+        val llen = line.byte_len()
+        var li = 0
+        while li < llen:
+            val code = line.byte_at(li)
+            if code < 32u8 or code == 127u8:
+                self.error_message = "400 Invalid control character in request line"
+                self.state = ParseState.Error
+                return false
+            li = li + 1
         # Exactly METHOD SP target SP version, as the sync server requires.
         val parts = line.split(" ")
-        if parts.len() != 3 or parts[0] == "" or parts[1] == "" or line.contains("\t"):
+        if parts.len() != 3 or parts[0] == "" or parts[1] == "" or not http1_header_name_is_token(parts[0]):
             self.error_message = "Malformed request line: {line}"
             self.state = ParseState.Error
             return false

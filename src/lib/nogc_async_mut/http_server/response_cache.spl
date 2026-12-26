@@ -8,6 +8,8 @@ and file I/O on repeated requests for the same static file path.
 Each worker owns its own cache — no cross-thread synchronization.
 """
 
+val DEFAULT_RESPONSE_CACHE_MAX_BYTES: i64 = 16777216
+
 class CacheEntry:
     response_bytes: text
     content_length: i64
@@ -19,13 +21,29 @@ class ResponseCache:
     max_entries: i64
     total_hits: i64
     total_misses: i64
+    max_bytes: i64 = DEFAULT_RESPONSE_CACHE_MAX_BYTES
+    current_bytes: i64 = 0
 
     static fn create(max_entries: i64) -> ResponseCache:
         return ResponseCache(
             entries: {},
             max_entries: max_entries,
             total_hits: 0,
-            total_misses: 0
+            total_misses: 0,
+            max_bytes: DEFAULT_RESPONSE_CACHE_MAX_BYTES,
+            current_bytes: 0
+        )
+
+    static fn create_bounded(max_entries: i64, max_bytes: i64) -> ResponseCache:
+        val bounded_entries = if max_entries < 0: 0 else: max_entries
+        val bounded_bytes = if max_bytes < 0: 0 else: max_bytes
+        return ResponseCache(
+            entries: {},
+            max_entries: bounded_entries,
+            total_hits: 0,
+            total_misses: 0,
+            max_bytes: bounded_bytes,
+            current_bytes: 0
         )
 
     me get(path: text) -> text?:
@@ -41,27 +59,43 @@ class ResponseCache:
         return None
 
     me put(path: text, response_bytes: text, content_length: i64, now: i64):
-        if self.max_entries <= 0:
+        if self.max_entries <= 0 or self.max_bytes <= 0:
             return
-        if not self.entries.contains_key(path) and self.entries.len() >= self.max_entries:
+        val wire_len = response_bytes.byte_len()
+        val entry_bytes = if content_length > wire_len: content_length else: wire_len
+        if entry_bytes > self.max_bytes:
+            return
+        if self.entries.contains_key(path):
+            self.invalidate(path)
+        while self.entries.len() >= self.max_entries or self.current_bytes + entry_bytes > self.max_bytes:
+            if self.entries.len() == 0:
+                return
             self.evict_oldest()
         self.entries[path] = CacheEntry(
             response_bytes: response_bytes,
-            content_length: content_length,
+            content_length: entry_bytes,
             timestamp: now,
             hit_count: 0
         )
+        self.current_bytes = self.current_bytes + entry_bytes
 
     me invalidate(path: text):
-        self.entries.remove(path)
+        if self.entries.contains_key(path):
+            val old = self.entries[path]
+            self.current_bytes = self.current_bytes - old.content_length
+            if self.current_bytes < 0:
+                self.current_bytes = 0
+            self.entries.remove(path)
 
     me clear():
         self.entries = {}
+        self.current_bytes = 0
 
     me evict_oldest():
         var oldest_path = ""
-        var oldest_ts = 9999999999
-        var oldest_hits = 9999999999
+        var oldest_ts: i64 = 0
+        var oldest_hits: i64 = 0
+        var oldest_bytes: i64 = 0
         var found = false
         for entry in self.entries:
             val e = entry.1
@@ -69,8 +103,12 @@ class ResponseCache:
                 oldest_path = entry.0
                 oldest_ts = e.timestamp
                 oldest_hits = e.hit_count
+                oldest_bytes = e.content_length
                 found = true
         if found:
+            self.current_bytes = self.current_bytes - oldest_bytes
+            if self.current_bytes < 0:
+                self.current_bytes = 0
             self.entries.remove(oldest_path)
 
     me hit_rate() -> f64:

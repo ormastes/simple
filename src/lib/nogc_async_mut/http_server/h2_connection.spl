@@ -690,9 +690,12 @@ class H2Connection:
             if s.identifier == H2_SETTINGS_MAX_CONCURRENT_STREAMS:
                 self.peer_max_concurrent_streams = s.value
             elif s.identifier == H2_SETTINGS_INITIAL_WINDOW_SIZE:
+                if s.value < 0 or s.value > H2_MAX_WINDOW:
+                    self.queue_goaway(self.last_stream_id, H2_ERR_FLOW_CONTROL_ERROR)
+                    return
                 val delta = s.value - self.peer_initial_window_size
                 self.peer_initial_window_size = s.value
-                var too_large = s.value > H2_MAX_WINDOW
+                var too_large = false
                 for sid in self.streams.keys():
                     var stream = self.streams[sid]
                     self.streams.remove(sid)
@@ -703,6 +706,9 @@ class H2Connection:
                     self.queue_goaway(self.last_stream_id, H2_ERR_FLOW_CONTROL_ERROR)
                     return
             elif s.identifier == H2_SETTINGS_MAX_FRAME_SIZE:
+                if s.value < 16384 or s.value > 16777215:
+                    self.queue_goaway(self.last_stream_id, H2_ERR_PROTOCOL_ERROR)
+                    return
                 self.peer_max_frame_size = s.value
             idx = idx + 1
 
@@ -761,6 +767,12 @@ class H2Connection:
 
     me handle_window_update(wf: H2WindowUpdateFrame):
         """Process a WINDOW_UPDATE frame (connection or stream level)."""
+        if wf.increment <= 0:
+            if wf.stream_id == 0:
+                self.queue_goaway(self.last_stream_id, H2_ERR_PROTOCOL_ERROR)
+            else:
+                self._refuse_stream(wf.stream_id, H2_ERR_PROTOCOL_ERROR)
+            return
         if self.idle.gives_back(wf.stream_id, wf.increment):
             self.idle.take_back()
         if wf.stream_id == 0:
