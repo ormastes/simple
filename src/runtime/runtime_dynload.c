@@ -3242,6 +3242,7 @@ GPU_CALL4(int64_t, rt_vulkan_readback_u32_checksum, SIMPLE_GPU_BACKEND_VULKAN, "
 GPU_CALL1(int8_t, rt_vulkan_select_device, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_select_device", 0, int64_t)
 GPU_CALL0(int64_t, rt_vulkan_selected_device_driver_identity, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_selected_device_driver_identity", rt_string_new(NULL, 0))
 GPU_CALL0(int64_t, rt_vulkan_selected_device_driver_identity_hash, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_selected_device_driver_identity_hash", 0)
+GPU_CALL1(int64_t, rt_vulkan_selected_device_identity_v1, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_selected_device_identity_v1", rt_string_new(NULL, 0), int64_t)
 GPU_CALL0(int64_t, rt_vulkan_selected_device_name, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_selected_device_name", rt_string_new(NULL, 0))
 GPU_CALL0(int64_t, rt_vulkan_selected_device_type, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_selected_device_type", rt_string_new(NULL, 0))
 GPU_CALL5(int8_t, rt_vulkan_set_scissor, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_set_scissor", 0, int64_t, int64_t, int64_t, int64_t, int64_t)
