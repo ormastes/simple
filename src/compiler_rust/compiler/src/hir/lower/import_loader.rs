@@ -2755,7 +2755,7 @@ impl Lowerer {
         let mut own_consts: Option<super::module_lowering::ConstLiteralCensus> = None;
         for item in items {
             let Node::Function(f) = item else { continue };
-            let direct_import = self.should_import_symbol(&f.name, target);
+            let direct_import = self.dependency_import_depth == 0 && self.should_import_symbol(&f.name, target);
             let qualified = (!prefix.is_empty()).then(|| format!("{}.{}", prefix, f.name));
             let short_qualified = path_segments
                 .last()
@@ -2770,11 +2770,30 @@ impl Lowerer {
                     .as_ref()
                     .is_some_and(|mp| functions.values().any(|v| v == mp))
             });
+            let primary_mangled: Option<String> = self
+                .qualified_import_functions
+                .as_ref()
+                .and_then(|functions| qualified.as_ref().and_then(|q| functions.get(q)).cloned())
+                .or_else(|| mangled_by_path_mapped.then(|| mangled_by_path.clone()).flatten());
+            let key_conflicts_with_other_module = |mangled: Option<&String>| -> bool {
+                match (primary_mangled.as_ref(), mangled) {
+                    (Some(pm), Some(m)) => pm != m,
+                    _ => false,
+                }
+            };
             let qualified_mapped = mangled_by_path_mapped
                 || self.qualified_import_functions.as_ref().is_some_and(|functions| {
                     qualified.as_ref().is_some_and(|q| functions.contains_key(q))
-                        || short_qualified.as_ref().is_some_and(|sq| functions.contains_key(sq))
-                        || alias_qualified.iter().any(|aq| functions.contains_key(aq))
+                        || short_qualified.as_ref().is_some_and(|sq| {
+                            functions
+                                .get(sq)
+                                .is_some_and(|m| !key_conflicts_with_other_module(Some(m)))
+                        })
+                        || alias_qualified.iter().any(|aq| {
+                            functions
+                                .get(aq)
+                                .is_some_and(|m| !key_conflicts_with_other_module(Some(m)))
+                        })
                 });
             if !direct_import && !qualified_mapped {
                 continue;
@@ -2789,47 +2808,59 @@ impl Lowerer {
                     .and_then(|functions| functions.get(&f.name))
                     .cloned()
                 {
-                    self.merge_fn_param_signature_rows(mangled.clone(), &type_row, &opt_row, &trait_row);
-                    param_keys.push(mangled);
+                    if !key_conflicts_with_other_module(Some(&mangled)) {
+                        self.merge_fn_param_signature_rows(mangled.clone(), &type_row, &opt_row, &trait_row);
+                        param_keys.push(mangled);
+                    }
                 }
             }
             if let Some(q) = qualified.clone() {
-                self.merge_fn_param_signature_rows(q.clone(), &type_row, &opt_row, &trait_row);
-                param_keys.push(q.clone());
-                if let Some(mangled) = self
+                let q_mangled = self
                     .qualified_import_functions
                     .as_ref()
                     .and_then(|functions| functions.get(&q))
-                    .cloned()
-                {
-                    self.merge_fn_param_signature_rows(mangled.clone(), &type_row, &opt_row, &trait_row);
-                    param_keys.push(mangled);
+                    .cloned();
+                if !key_conflicts_with_other_module(q_mangled.as_ref()) {
+                    self.merge_fn_param_signature_rows(q.clone(), &type_row, &opt_row, &trait_row);
+                    param_keys.push(q.clone());
+                    if let Some(mangled) = q_mangled {
+                        self.merge_fn_param_signature_rows(mangled.clone(), &type_row, &opt_row, &trait_row);
+                        param_keys.push(mangled);
+                    }
                 }
             }
             if let Some(short_key) = short_qualified.filter(|sq| qualified.as_deref() != Some(sq.as_str())) {
-                self.merge_fn_param_signature_rows(short_key.clone(), &type_row, &opt_row, &trait_row);
-                param_keys.push(short_key.clone());
-                if let Some(mangled) = self
+                let short_mangled = self
                     .qualified_import_functions
                     .as_ref()
                     .and_then(|functions| functions.get(&short_key))
-                    .cloned()
-                {
-                    self.merge_fn_param_signature_rows(mangled.clone(), &type_row, &opt_row, &trait_row);
-                    param_keys.push(mangled);
+                    .cloned();
+                let dep_safe = self.dependency_import_depth == 0
+                    || (primary_mangled.is_some() && short_mangled == primary_mangled);
+                if dep_safe && !key_conflicts_with_other_module(short_mangled.as_ref()) {
+                    self.merge_fn_param_signature_rows(short_key.clone(), &type_row, &opt_row, &trait_row);
+                    param_keys.push(short_key.clone());
+                    if let Some(mangled) = short_mangled {
+                        self.merge_fn_param_signature_rows(mangled.clone(), &type_row, &opt_row, &trait_row);
+                        param_keys.push(mangled);
+                    }
                 }
             }
             for aq in alias_qualified {
-                self.merge_fn_param_signature_rows(aq.clone(), &type_row, &opt_row, &trait_row);
-                param_keys.push(aq.clone());
-                if let Some(mangled) = self
+                let aq_mangled = self
                     .qualified_import_functions
                     .as_ref()
                     .and_then(|functions| functions.get(&aq))
-                    .cloned()
-                {
-                    self.merge_fn_param_signature_rows(mangled.clone(), &type_row, &opt_row, &trait_row);
-                    param_keys.push(mangled);
+                    .cloned();
+                let dep_safe = self.dependency_import_depth == 0
+                    || (primary_mangled.is_some() && aq_mangled == primary_mangled);
+                if dep_safe && !key_conflicts_with_other_module(aq_mangled.as_ref()) {
+                    self.merge_fn_param_signature_rows(aq.clone(), &type_row, &opt_row, &trait_row);
+                    param_keys.push(aq.clone());
+                    if let Some(mangled) = aq_mangled {
+                        self.merge_fn_param_signature_rows(mangled.clone(), &type_row, &opt_row, &trait_row);
+                        param_keys.push(mangled);
+                    }
                 }
             }
             if mangled_by_path_mapped {

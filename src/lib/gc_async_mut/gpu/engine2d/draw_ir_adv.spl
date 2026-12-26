@@ -47,8 +47,9 @@ use std.gc_async_mut.gpu.engine2d.backend.{Engine2DReadback, engine2d_readback, 
 use std.gc_async_mut.text_layout.font_renderer.{FontRenderBatch}
 use std.nogc_sync_mut.text_layout.font_advance_layout.{font_advances_codepoint_arity}
 use std.nogc_sync_mut.text_layout.font_types.{FONT_RENDER_MAX_SIZE_PX}
-use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_u32_array}
+use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_array, heap_release_sole_u32_array}
 use std.common.encoding.utf8.{text_codepoints, char_from_codepoint}
+use std.gc_async_mut.gpu.engine2d.glass_draw_log.{engine2d_glass_draw_log_add}
 use std.gc_async_mut.gpu.engine2d.draw_ir_glass_material.{
     Engine2dGlassExecutionResult,
     Engine2dGlassMaterialConfig,
@@ -1140,6 +1141,7 @@ fn _engine2d_draw_ir_render_glass_material(engine: Engine2D, command: DrawIrComm
     )
     val device_execution = eng.draw_ir_apply_glass_material(config)
     if device_execution.applied:
+        engine2d_glass_draw_log_add(device_execution.execution_target, command.component_id, glass_x, glass_y, glass_w, glass_h, realized_blur, radius)
         return Engine2dDrawIrGlassOutcome(
             engine: eng, composited: true, execution: device_execution)
     if device_execution.failure_reason == "device-glass-state-unknown":
@@ -1176,6 +1178,7 @@ fn _engine2d_draw_ir_render_glass_material(engine: Engine2D, command: DrawIrComm
         return Engine2dDrawIrGlassOutcome(
             engine: eng, composited: false, execution: unavailable)
     eng.draw_image(glass_x, glass_y, glass_w, glass_h, pixels)
+    engine2d_glass_draw_log_add("cpu-scalar-glass-v1", command.component_id, glass_x, glass_y, glass_w, glass_h, realized_blur, radius)
     if glass_frames_sole:
         # `pixels` is the filter's fresh `output`; these backends'
         # `draw_image` copies its rows into the surface and keeps nothing.
@@ -1482,7 +1485,7 @@ fn _engine2d_draw_ir_render_box(engine: Engine2D, command: DrawIrCommand, x: i32
     if glass.composited:
         if shadow_admitted:
             eng = engine2d_draw_ir_render_typed_inset_shadows(
-                eng, typed_shadows.layers, x, y, w, h, effective_corners)
+                eng, typed_shadows.layers, x, y, w, h, effective_corners, style)
         eng = _engine2d_draw_ir_render_borders(
             eng, style, x, y, w, h, radius, effective_corners, typed_nonuniform)
         eng = _engine2d_draw_ir_render_outline(eng, style, x, y, w, h)
@@ -1696,7 +1699,7 @@ fn _engine2d_draw_ir_render_box(engine: Engine2D, command: DrawIrCommand, x: i32
     if paint_decor:
         if shadow_admitted:
             eng = engine2d_draw_ir_render_typed_inset_shadows(
-                eng, typed_shadows.layers, x, y, w, h, effective_corners)
+                eng, typed_shadows.layers, x, y, w, h, effective_corners, style)
         eng = _engine2d_draw_ir_render_borders(eng, style, x, y, w, h, radius, effective_corners, typed_nonuniform)
         eng = _engine2d_draw_ir_render_outline(eng, style, x, y, w, h)
     Engine2dDrawIrBoxOutcome(
@@ -2753,77 +2756,47 @@ class Engine2dDrawIrSpatialIndex:
 val ENGINE2D_DRAW_IR_INDEX_CELL_PX: i64 = 256
 val ENGINE2D_DRAW_IR_INDEX_MAX_ENTRIES: i32 = 1048576
 
-struct Engine2dOcclusionProof:
+# reason: internal occlusion proof state exported only for draw_ir_occlusion_proof_spec.
+# @allow(primitive_api)
+pub struct Engine2dOcclusionProof:
     covered: bool
     remaining: i32
     overflowed: bool
 
-struct Engine2dClippedImage:
+struct Engine2dImageDamage:
     handled: bool
     valid: bool
     x: i32
     y: i32
     width: i32
     height: i32
-    pixels: [u32]
 
-fn _engine2d_draw_ir_materialize_image_damage(
-    image: Engine2dResolvedDrawIrImage, x: i32, y: i32,
+fn _engine2d_draw_ir_image_damage(
+    x: i32, y: i32,
     command: DrawIrCommand, active_clip: DrawIrRect,
     offset_x: i32, offset_y: i32
-) -> Engine2dClippedImage:
+) -> Engine2dImageDamage:
     if (not active_clip.present or command.width <= 0 or
         command.height <= 0):
-        return Engine2dClippedImage(
+        return Engine2dImageDamage(
             handled: false, valid: false, x: x, y: y,
-            width: 0, height: 0, pixels: [])
+            width: 0, height: 0)
     var clip = draw_ir_rect_intersection(
         draw_ir_rect_bounds(x, y, command.width, command.height), active_clip)
     if command.clip_rect.present:
         clip = draw_ir_rect_intersection(
             clip, draw_ir_rect_translate(command.clip_rect, offset_x, offset_y))
     if clip.width <= 0 or clip.height <= 0:
-        return Engine2dClippedImage(
+        return Engine2dImageDamage(
             handled: true, valid: false, x: clip.x, y: clip.y,
-            width: 0, height: 0, pixels: [])
+            width: 0, height: 0)
     if clip.width == command.width and clip.height == command.height:
-        return Engine2dClippedImage(
+        return Engine2dImageDamage(
             handled: false, valid: false, x: x, y: y,
-            width: 0, height: 0, pixels: [])
-    val destination_x = clip.x - x
-    val destination_y = clip.y - y
-    # Preallocate the exact crop size: the previous per-pixel push() built the
-    # buffer through amortized growth, recopying every boxed element on each
-    # capacity doubling. The i64 area guard keeps the absurd-size case on the
-    # old push path (which would fail the same allocation either way).
-    val crop_area = clip.width.to_i64() * clip.height.to_i64()
-    var cropped: [u32] = []
-    val preallocated = crop_area > 0 and crop_area <= 2147483647
-    if preallocated:
-        cropped = [0u32; crop_area.to_i32()]
-    var row = 0
-    var write_at = 0
-    while row < clip.height:
-        var col = 0
-        while col < clip.width:
-            val source_x = (
-                (destination_x + col).to_i64() * image.width.to_i64() /
-                command.width.to_i64()).to_i32()
-            val source_y = (
-                (destination_y + row).to_i64() * image.height.to_i64() /
-                command.height.to_i64()).to_i32()
-            if preallocated:
-                cropped[write_at] = image.pixels[
-                    source_y * image.width + source_x]
-                write_at += 1
-            else:
-                cropped.push(image.pixels[
-                    source_y * image.width + source_x])
-            col += 1
-        row += 1
-    Engine2dClippedImage(
+            width: 0, height: 0)
+    Engine2dImageDamage(
         handled: true, valid: true, x: clip.x, y: clip.y,
-        width: clip.width, height: clip.height, pixels: cropped)
+        width: clip.width, height: clip.height)
 
 # True when a stretched picture's own clip shows at most a quarter of it, or when
 # the whole is past what a backend scales. Otherwise the backend scales the whole
@@ -2861,7 +2834,10 @@ fn _engine2d_draw_ir_plain_fill(mut command: DrawIrCommand) -> bool:
         return false
     not (command.fractional_geometry.is_some() or draw_ir_command_has_unsupported_v4_state(command))
 
-fn _engine2d_draw_ir_exact_plain_bounds(
+# reason: internal pixel rectangle and command index helper of the occlusion
+# proof, public only so that its spec can import it.
+# @allow(primitive_api)
+pub fn _engine2d_draw_ir_exact_plain_bounds(
     mut command: DrawIrCommand, offset_x: i32, offset_y: i32,
     mut active_clip: DrawIrRect, viewport_w: i32, viewport_h: i32
 ) -> DrawIrRect:
@@ -2884,7 +2860,7 @@ fn _engine2d_draw_ir_exact_plain_bounds(
     bounds
 
 fn _engine2d_draw_ir_prove_rect_covered_slice(
-    commands: [DrawIrCommand], tile_items: [i32], use_indices: bool,
+    commands: [DrawIrCommand], tile_items: [i32],
     start_index: i64, end_index: i64, mut target: DrawIrRect,
     offset_x: i32, offset_y: i32, mut active_clip: DrawIrRect,
     viewport_w: i32, viewport_h: i32, budget: i32
@@ -2898,7 +2874,7 @@ fn _engine2d_draw_ir_prove_rect_covered_slice(
     var index = start_index
     while index < end_index:
         # `commands[at]` in place: a `val` of it is a copy of the command.
-        val at: i64 = if use_indices: tile_items[index].to_i64() else: index
+        val at: i64 = tile_items[index].to_i64()
         if commands[at].? == None:
             index += 1
             continue
@@ -2938,28 +2914,28 @@ fn _engine2d_draw_ir_prove_rect_covered_slice(
                         ix1, intersection.y, target_x1 - ix1,
                         intersection.height)
                     val top_proof = _engine2d_draw_ir_prove_rect_covered_slice(
-                        commands, tile_items, use_indices, index + 1, end_index,
+                        commands, tile_items, index + 1, end_index,
                         top, offset_x, offset_y, active_clip,
                         viewport_w, viewport_h, remaining)
                     if not top_proof.covered:
                         return top_proof
                     remaining = top_proof.remaining
                     val bottom_proof = _engine2d_draw_ir_prove_rect_covered_slice(
-                        commands, tile_items, use_indices, index + 1, end_index,
+                        commands, tile_items, index + 1, end_index,
                         bottom, offset_x, offset_y, active_clip,
                         viewport_w, viewport_h, remaining)
                     if not bottom_proof.covered:
                         return bottom_proof
                     remaining = bottom_proof.remaining
                     val left_proof = _engine2d_draw_ir_prove_rect_covered_slice(
-                        commands, tile_items, use_indices, index + 1, end_index,
+                        commands, tile_items, index + 1, end_index,
                         left, offset_x, offset_y, active_clip,
                         viewport_w, viewport_h, remaining)
                     if not left_proof.covered:
                         return left_proof
                     remaining = left_proof.remaining
                     val right_proof = _engine2d_draw_ir_prove_rect_covered_slice(
-                        commands, tile_items, use_indices, index + 1, end_index,
+                        commands, tile_items, index + 1, end_index,
                         right, offset_x, offset_y, active_clip,
                         viewport_w, viewport_h, remaining)
                     if not right_proof.covered:
@@ -2971,23 +2947,44 @@ fn _engine2d_draw_ir_prove_rect_covered_slice(
     Engine2dOcclusionProof(
         covered: false, remaining: budget, overflowed: false)
 
-fn _engine2d_draw_ir_prove_rect_covered(
-    commands: [DrawIrCommand], start_index: i64, mut target: DrawIrRect,
-    offset_x: i32, offset_y: i32, mut active_clip: DrawIrRect,
-    viewport_w: i32, viewport_h: i32, budget: i32
-) -> Engine2dOcclusionProof:
-    _engine2d_draw_ir_prove_rect_covered_slice(
-        commands, [], false, start_index, commands.len(), target,
-        offset_x, offset_y, active_clip, viewport_w, viewport_h, budget)
+# Only an opaque plain fill can hide a command. Listing them once keeps the
+# proofs from testing every command again for every fill.
+# reason: internal pixel rectangle and command index helper of the occlusion
+# proof, public only so that its spec can import it.
+# @allow(primitive_api)
+pub fn _engine2d_draw_ir_occluders(commands: [DrawIrCommand]) -> [i32]:
+    var occluders: [i32] = []
+    var index: i32 = 0
+    for command in commands:
+        if (_engine2d_draw_ir_plain_fill(command) and
+            ((command.color >> 24) & 0xFFu32) == 0xFFu32):
+            occluders.push(index)
+        index = index + 1
+    occluders
 
-fn _engine2d_draw_ir_prove_rect_covered_indexed(
+# The first listed fill painted after `command_index`; earlier ones lie below.
+# reason: internal pixel rectangle and command index helper of the occlusion
+# proof, public only so that its spec can import it.
+# @allow(primitive_api)
+pub fn _engine2d_draw_ir_next_occluder(
+    occluders: [i32], from_position: i64, command_index: i64
+) -> i64:
+    var position = from_position
+    while position < occluders.len() and occluders[position].to_i64() <= command_index:
+        position = position + 1
+    position
+
+# reason: internal pixel rectangle and command index helper of the occlusion
+# proof, public only so that its spec can import it.
+# @allow(primitive_api)
+pub fn _engine2d_draw_ir_prove_rect_covered_indexed(
     commands: [DrawIrCommand], tile_items: [i32],
     start_index: i64, end_index: i64, mut target: DrawIrRect,
     offset_x: i32, offset_y: i32, mut active_clip: DrawIrRect,
     viewport_w: i32, viewport_h: i32, budget: i32
 ) -> Engine2dOcclusionProof:
     _engine2d_draw_ir_prove_rect_covered_slice(
-        commands, tile_items, true, start_index, end_index, target,
+        commands, tile_items, start_index, end_index, target,
         offset_x, offset_y, active_clip, viewport_w, viewport_h, budget)
 
 fn _engine2d_draw_ir_command_geometry(command: DrawIrCommand,
@@ -3703,42 +3700,9 @@ class _Engine2dDrawIrLoopState:
                         self.unsupported_kinds = _engine2d_draw_ir_note_unsupported_kind(
                             self.unsupported_kinds, "image-css-background")
                 else:
-                    val alpha_blend_req = blend_images or _engine2d_draw_ir_style_value(command.computed_style, "blend-mode") == "alpha"
-                    # A stretched picture may be far larger than the part its own clip
-                    # shows (a shadow's edge is one pixel, repeated). Then only that part is
-                    # scaled, also when the whole frame is painted.
-                    val shown = if not active_clip.present and _engine2d_draw_ir_stretch_is_mostly_hidden(
-                            command, images[image_index].width, images[image_index].height,
-                            self.engine.backend_name() == "baremetal"):
-                        draw_ir_rect_translate(command.clip_rect, offset_x, offset_y)
-                    else:
-                        active_clip
-                    val clipped = _engine2d_draw_ir_materialize_image_damage(
-                        images[image_index], x, y, command, shown,
-                        offset_x, offset_y)
-                    if clipped.valid:
-                        if alpha_blend_req and not _engine2d_draw_ir_image_is_opaque(images[image_index]):
-                            self.engine.draw_image_blend(
-                                clipped.x, clipped.y, clipped.width,
-                                clipped.height, clipped.pixels)
-                        else:
-                            self.engine.draw_image(
-                                clipped.x, clipped.y, clipped.width,
-                                clipped.height, clipped.pixels)
-                        val target = self.engine.backend_name()
-                        if target == "baremetal" or target == "software":
-                            # The crop is a fresh array that only this call holds,
-                            # and the CPU targets have read it by now.
-                            unsafe(capabilities: [ffi]):
-                                heap_release_sole_u32_array(clipped.pixels)
-                    elif not clipped.handled:
-                        if alpha_blend_req and not _engine2d_draw_ir_image_is_opaque(images[image_index]):
-                            if command.width == images[image_index].width and command.height == images[image_index].height:
-                                self.engine.draw_image_blend(x, y, images[image_index].width, images[image_index].height, images[image_index].pixels)
-                            else:
-                                self.engine.draw_image_scaled_blend(x, y, command.width, command.height, images[image_index].width, images[image_index].height, images[image_index].pixels)
-                        else:
-                            self.engine.draw_image_scaled(x, y, command.width, command.height, images[image_index].width, images[image_index].height, images[image_index].pixels)
+                    self.draw_resolved_image(
+                        images[image_index], command, x, y, offset_x, offset_y,
+                        blend_images, active_clip)
                     self.rendered = self.rendered + 1
             else:
                 self.skipped = self.skipped + 1
@@ -3910,6 +3874,84 @@ class _Engine2dDrawIrLoopState:
 
     # reason: destination pixel origin and Draw IR offsets, as execute_valid_command.
     # @allow(primitive_api)
+    me draw_resolved_image(
+        image: Engine2dResolvedDrawIrImage, command: DrawIrCommand,
+        x: i32, y: i32, offset_x: i32, offset_y: i32,
+        blend_images: bool, active_clip: DrawIrRect
+    ):
+        """Paint one host-pixel image command. `image` is a parameter because
+        binding the list entry to a local copies the whole window image."""
+        val alpha_blend_req = blend_images or _engine2d_draw_ir_style_value(command.computed_style, "blend-mode") == "alpha"
+        # A stretched picture may be far larger than the part its own clip
+        # shows (a shadow's edge is one pixel, repeated). Then only that part is
+        # scaled, also when the whole frame is painted.
+        val shown = if not active_clip.present and _engine2d_draw_ir_stretch_is_mostly_hidden(
+                command, image.width, image.height,
+                self.engine.backend_name() == "baremetal"):
+            draw_ir_rect_translate(command.clip_rect, offset_x, offset_y)
+        else:
+            active_clip
+        val clipped = _engine2d_draw_ir_image_damage(
+            x, y, command, shown, offset_x, offset_y)
+        if clipped.valid:
+            val destination_x = clipped.x - x
+            val destination_y = clipped.y - y
+            # Preallocate the exact crop size: the previous per-pixel push() built the
+            # buffer through amortized growth, recopying every boxed element on each
+            # capacity doubling. The i64 area guard keeps the absurd-size case on the
+            # old push path (which would fail the same allocation either way).
+            # Cropped here and not in a helper that returns the array: such a
+            # call copies the whole window image for its parameter.
+            val crop_area = clipped.width.to_i64() * clipped.height.to_i64()
+            var cropped: [u32] = []
+            val preallocated = crop_area > 0 and crop_area <= 2147483647
+            if preallocated:
+                cropped = [0u32; crop_area.to_i32()]
+            var row = 0
+            var write_at = 0
+            while row < clipped.height:
+                var col = 0
+                while col < clipped.width:
+                    val source_x = (
+                        (destination_x + col).to_i64() * image.width.to_i64() /
+                        command.width.to_i64()).to_i32()
+                    val source_y = (
+                        (destination_y + row).to_i64() * image.height.to_i64() /
+                        command.height.to_i64()).to_i32()
+                    if preallocated:
+                        cropped[write_at] = image.pixels[
+                            source_y * image.width + source_x]
+                        write_at += 1
+                    else:
+                        cropped.push(image.pixels[
+                            source_y * image.width + source_x])
+                    col += 1
+                row += 1
+            if alpha_blend_req and not _engine2d_draw_ir_image_is_opaque(image):
+                self.engine.draw_image_blend(
+                    clipped.x, clipped.y, clipped.width,
+                    clipped.height, cropped)
+            else:
+                self.engine.draw_image(
+                    clipped.x, clipped.y, clipped.width,
+                    clipped.height, cropped)
+            val target = self.engine.backend_name()
+            if target == "baremetal" or target == "software":
+                # The crop is a fresh array that only this method holds,
+                # and the CPU targets have read it by now.
+                unsafe(capabilities: [ffi]):
+                    heap_release_sole_u32_array(cropped)
+        elif not clipped.handled:
+            if alpha_blend_req and not _engine2d_draw_ir_image_is_opaque(image):
+                if command.width == image.width and command.height == image.height:
+                    self.engine.draw_image_blend(x, y, image.width, image.height, image.pixels)
+                else:
+                    self.engine.draw_image_scaled_blend(x, y, command.width, command.height, image.width, image.height, image.pixels)
+            else:
+                self.engine.draw_image_scaled(x, y, command.width, command.height, image.width, image.height, image.pixels)
+
+    # reason: destination pixel origin and Draw IR offsets, as execute_valid_command.
+    # @allow(primitive_api)
     me draw_device_layer_image(
         image: Engine2dResolvedDrawIrImage, command: DrawIrCommand,
         x: i32, y: i32, offset_x: i32, offset_y: i32, active_clip: DrawIrRect
@@ -3967,9 +4009,16 @@ fn _engine2d_draw_ir_render_command_plan(engine: Engine2D, command_plan: Engine2
     var eng = engine
     eng.set_lcd_text(lcd_enabled)
     var state = _Engine2dDrawIrLoopState.create(eng, css_background_pixel_work_budget)
+    val occluders: [i32] = if prove_occlusion:
+        _engine2d_draw_ir_occluders(command_plan.commands)
+    else:
+        []
+    var next_occluder: i64 = 0
     var command_index: i64 = 0
     for command in command_plan.commands:
         val current_index = command_index
+        next_occluder = _engine2d_draw_ir_next_occluder(
+            occluders, next_occluder, current_index)
         val command_weight = if command_plan.logical_weights.len() == 0:
             1
         else:
@@ -3981,8 +4030,9 @@ fn _engine2d_draw_ir_render_command_plan(engine: Engine2D, command_plan: Engine2
             command, offset_x, offset_y, active_clip,
             state.surface_fb_w, state.surface_fb_h)
         if prove_occlusion and exact_bounds.present:
-            val proof = _engine2d_draw_ir_prove_rect_covered(
-                command_plan.commands, current_index + 1, exact_bounds,
+            val proof = _engine2d_draw_ir_prove_rect_covered_indexed(
+                command_plan.commands, occluders, next_occluder,
+                occluders.len(), exact_bounds,
                 offset_x, offset_y, active_clip,
                 state.surface_fb_w, state.surface_fb_h,
                 ENGINE2D_DRAW_IR_OCCLUSION_PROOF_BUDGET)
@@ -3993,6 +4043,8 @@ fn _engine2d_draw_ir_render_command_plan(engine: Engine2D, command_plan: Engine2
         state.execute_valid_command(
             command, command_weight, offset_x, offset_y, images,
             blend_images, metal_device_glass_required, active_clip, lcd_enabled)
+    unsafe(capabilities: [ffi]):
+        heap_release_sole_array(occluders)
     state.to_outcome()
 
 fn _engine2d_draw_ir_find_full_tile_barrier(
@@ -4414,8 +4466,7 @@ fn _engine2d_draw_ir_render_batch_embedded(engine: Engine2D, batch: DrawIrBatch,
         val seed_readback = _engine2d_read_pixels_region(
             eng, embedding.x - parent_padding, embedding.y - parent_padding,
             delta_width, delta_height)
-        val seed = seed_readback.pixels
-        if seed.len() != delta_width.to_i64() * delta_height.to_i64():
+        if seed_readback.pixels.len() != delta_width.to_i64() * delta_height.to_i64():
             return _engine2d_draw_ir_render_outcome(
                 eng, 0, batch.commands.len().to_i32(),
                 "parent-material-seed-unavailable", 0)
@@ -4428,7 +4479,14 @@ fn _engine2d_draw_ir_render_batch_embedded(engine: Engine2D, batch: DrawIrBatch,
                     "parent-material-offscreen-unavailable:{reason}", 0)
             Ok(child):
                 var delta = child
-                delta.draw_image(0, 0, delta_width, delta_height, seed)
+                # The CPU targets draw one after the other, so the child uses
+                # the parent's font renderer. Its own would need a new glyph
+                # atlas for every window and repaint.
+                val cpu_parent = eng.backend_name() == "baremetal" or eng.backend_name() == "software"
+                if cpu_parent:
+                    eng.ensure_font_renderer()
+                    delta.adopt_font_owner(eng.font_owner)
+                delta.draw_image(0, 0, delta_width, delta_height, seed_readback.pixels)
                 val inner = _engine2d_draw_ir_render_commands(
                     delta, batch.commands, parent_padding, parent_padding, images, true,
                     batch.backend_target == "metal", draw_ir_no_rect(),
@@ -4446,6 +4504,14 @@ fn _engine2d_draw_ir_render_batch_embedded(engine: Engine2D, batch: DrawIrBatch,
                 val composited = eng.draw_ir_composite_readback(
                     embedding.x, embedding.y, embedding.width,
                     embedding.height, child_core_readback, embedding_opacity)
+                if cpu_parent:
+                    val _lent_fonts = delta.take_font_owner()
+                    # Each array was made in this branch, and the CPU parent
+                    # has read it: nothing else holds them.
+                    unsafe(capabilities: [ffi]):
+                        heap_release_sole_u32_array(seed_readback.pixels)
+                        heap_release_sole_u32_array(child_readback.pixels)
+                        heap_release_sole_u32_array(child_core)
                 delta.shutdown()
                 if not composited:
                     return _engine2d_draw_ir_render_outcome(
@@ -6354,3 +6420,8 @@ export engine2d_draw_ir_render_composition_damaged
 export engine2d_draw_ir_render_composition_damaged_with_images
 export engine2d_draw_ir_render_composition_damaged_deferred_cpu_with_images
 export engine2d_resolved_draw_ir_image
+export Engine2dOcclusionProof
+export _engine2d_draw_ir_exact_plain_bounds
+export _engine2d_draw_ir_occluders
+export _engine2d_draw_ir_next_occluder
+export _engine2d_draw_ir_prove_rect_covered_indexed

@@ -1,0 +1,272 @@
+# @cover src/lib/gc_async_mut/gpu/engine2d/draw_ir_adv.spl 2%
+
+"""
+## Purpose and audience
+The occlusion proof lists the opaque fills once and skips those that miss the
+target. This spec keeps the proof it replaced, which tested every later command
+for every fill, and requires the same answer for random command lists: covered,
+remaining budget and overflow. For reviewers of occlusion changes.
+## Operator workflow
+Run it natively. A failure prints the number of the first list that differs.
+## Compatibility and limitations
+Geometry only; `draw_ir_tiled_occlusion_spec` checks counters and pixels.
+"""
+# @manual_section: DrawIR occlusion proof
+
+use std.spec.{describe, it, expect}
+use common.ui.draw_ir.{
+    DrawIrCommand, DrawIrRect, DrawIrStyleProp,
+    draw_ir_rect, draw_ir_no_rect, draw_ir_rect_bounds,
+    draw_ir_rect_intersection, draw_ir_fractional_geometry, draw_ir_style_prop
+}
+use std.gpu.engine2d.draw_ir_adv.{
+    Engine2dOcclusionProof,
+    _engine2d_draw_ir_exact_plain_bounds, _engine2d_draw_ir_occluders,
+    _engine2d_draw_ir_next_occluder, _engine2d_draw_ir_prove_rect_covered_indexed
+}
+
+# The proof before the change, unchanged.
+fn reference_proof(
+    commands: [DrawIrCommand], tile_items: [i32], use_indices: bool,
+    start_index: i64, end_index: i64, target: DrawIrRect,
+    offset_x: i32, offset_y: i32, active_clip: DrawIrRect,
+    viewport_w: i32, viewport_h: i32, budget: i32
+) -> Engine2dOcclusionProof:
+    if target.width <= 0 or target.height <= 0:
+        return Engine2dOcclusionProof(
+            covered: true, remaining: budget, overflowed: false)
+    if budget <= 0:
+        return Engine2dOcclusionProof(
+            covered: false, remaining: 0, overflowed: true)
+    var index = start_index
+    while index < end_index:
+        val command = if use_indices:
+            commands[tile_items[index]]
+        else:
+            commands[index]
+        if command.? == None:
+            index += 1
+            continue
+        if ((command.color >> 24) & 0xFFu32) == 0xFFu32:
+            val occluder = _engine2d_draw_ir_exact_plain_bounds(
+                command, offset_x, offset_y, active_clip,
+                viewport_w, viewport_h)
+            if occluder.present:
+                val intersection = draw_ir_rect_intersection(target, occluder)
+                if intersection.width > 0 and intersection.height > 0:
+                    var remaining = budget - 1
+                    val target_x1 = target.x + target.width
+                    val target_y1 = target.y + target.height
+                    val ix1 = intersection.x + intersection.width
+                    val iy1 = intersection.y + intersection.height
+                    val top = draw_ir_rect_bounds(
+                        target.x, target.y, target.width,
+                        intersection.y - target.y)
+                    val bottom = draw_ir_rect_bounds(
+                        target.x, iy1, target.width, target_y1 - iy1)
+                    val left = draw_ir_rect_bounds(
+                        target.x, intersection.y,
+                        intersection.x - target.x, intersection.height)
+                    val right = draw_ir_rect_bounds(
+                        ix1, intersection.y, target_x1 - ix1,
+                        intersection.height)
+                    val top_proof = reference_proof(
+                        commands, tile_items, use_indices, index + 1, end_index,
+                        top, offset_x, offset_y, active_clip,
+                        viewport_w, viewport_h, remaining)
+                    if not top_proof.covered:
+                        return top_proof
+                    remaining = top_proof.remaining
+                    val bottom_proof = reference_proof(
+                        commands, tile_items, use_indices, index + 1, end_index,
+                        bottom, offset_x, offset_y, active_clip,
+                        viewport_w, viewport_h, remaining)
+                    if not bottom_proof.covered:
+                        return bottom_proof
+                    remaining = bottom_proof.remaining
+                    val left_proof = reference_proof(
+                        commands, tile_items, use_indices, index + 1, end_index,
+                        left, offset_x, offset_y, active_clip,
+                        viewport_w, viewport_h, remaining)
+                    if not left_proof.covered:
+                        return left_proof
+                    remaining = left_proof.remaining
+                    val right_proof = reference_proof(
+                        commands, tile_items, use_indices, index + 1, end_index,
+                        right, offset_x, offset_y, active_clip,
+                        viewport_w, viewport_h, remaining)
+                    if not right_proof.covered:
+                        return right_proof
+                    return Engine2dOcclusionProof(
+                        covered: true, remaining: right_proof.remaining,
+                        overflowed: false)
+        index += 1
+    Engine2dOcclusionProof(
+        covered: false, remaining: budget, overflowed: false)
+
+class Dice:
+    state: i64
+
+    # 0 up to, not including, `sides`
+    me roll(sides: i64) -> i64:
+        self.state = self.state * 48271 % 2147483647
+        self.state / 7 % sides
+
+class Tally:
+    proofs: i64
+    covered: i64
+    overflowed: i64
+    partial: i64
+    different: i64
+    first_different_list: i64
+
+fn random_command(mut dice: Dice) -> DrawIrCommand:
+    var x = dice.roll(40).to_i32() - 6
+    var y = dice.roll(40).to_i32() - 6
+    var width = dice.roll(36).to_i32() - 2
+    var height = dice.roll(36).to_i32() - 2
+    val shape = dice.roll(24)
+    if shape == 0:      # the whole surface
+        x = 0
+        y = 0
+        width = 32
+        height = 32
+    elif shape < 7:     # columns and rows that cover only together
+        x = (dice.roll(4) * 8).to_i32()
+        y = 0
+        width = 8
+        height = 32
+    elif shape == 7:    # near the end of i32
+        x = 2147483600
+        width = 100
+    elif shape == 8:
+        x = -2147483600
+        width = 2147483640
+    elif shape == 9:
+        width = 2147483647
+        height = 2147483647
+    val paint = dice.roll(8)
+    val color = if paint == 0: 0x802563EBu32
+        elif paint == 1: 0xFE2563EBu32
+        elif paint == 2: 0x002563EBu32
+        else: 0xFF2563EBu32
+    var command = draw_ir_rect("r", x, y, width, height, color)
+    val extra = dice.roll(20)
+    if extra == 0:
+        command.computed_style = [draw_ir_style_prop("border-radius", "6px")]
+    elif extra == 1:
+        command.computed_style = [draw_ir_style_prop("opacity", "0.5")]
+    elif extra == 2:
+        command.clip_rect = draw_ir_rect_bounds(4, 4, 9, 9)
+    elif extra == 3:
+        command.kind = "text"
+    elif extra == 4:
+        command.fractional_geometry = Some(draw_ir_fractional_geometry(0.5, 0.5, 8.5, 8.5))
+    elif extra == 5:
+        command.raster_policy = "analytic"
+    command
+
+fn random_clip(mut dice: Dice) -> DrawIrRect:
+    val pick = dice.roll(4)
+    if pick < 2:
+        return draw_ir_no_rect()
+    if pick == 2:
+        return draw_ir_rect_bounds(0, 0, 32, 32)
+    draw_ir_rect_bounds(
+        dice.roll(30).to_i32() - 4, dice.roll(30).to_i32() - 4,
+        dice.roll(30).to_i32(), dice.roll(30).to_i32())
+
+fn compare(mut tally: Tally, list_number: i64, budget: i32,
+           before: Engine2dOcclusionProof, after: Engine2dOcclusionProof):
+    tally.proofs = tally.proofs + 1
+    if before.covered:
+        tally.covered = tally.covered + 1
+        # two or more fills cover it only together
+        if budget - before.remaining > 1:
+            tally.partial = tally.partial + 1
+    if before.overflowed:
+        tally.overflowed = tally.overflowed + 1
+    if (before.covered != after.covered or before.remaining != after.remaining or
+        before.overflowed != after.overflowed):
+        if tally.different == 0:
+            tally.first_different_list = list_number
+        tally.different = tally.different + 1
+
+# Both proofs for every fill of `lists` random lists, over the whole list and
+# over a random tile of it.
+fn compare_random_lists(seed: i64, lists: i64) -> Tally:
+    var dice = Dice(state: seed)
+    var tally = Tally(proofs: 0, covered: 0, overflowed: 0, partial: 0,
+        different: 0, first_different_list: -1)
+    var list_number: i64 = 0
+    while list_number < lists:
+        var commands: [DrawIrCommand] = []
+        val count = 2 + dice.roll(if list_number % 8 == 0: 90 else: 14)
+        while commands.len() < count:
+            commands.push(random_command(dice))
+        val clip = random_clip(dice)
+        val offset_x = dice.roll(9).to_i32() - 4
+        val offset_y = dice.roll(9).to_i32() - 4
+        # The renderer passes 64; a small budget reaches the overflow answer.
+        val budget: i32 = if dice.roll(2) == 0: 64 else: dice.roll(8).to_i32()
+        val occluders = _engine2d_draw_ir_occluders(commands)
+        var next: i64 = 0
+        var index: i64 = 0
+        while index < commands.len():
+            next = _engine2d_draw_ir_next_occluder(occluders, next, index)
+            val target = _engine2d_draw_ir_exact_plain_bounds(
+                commands[index], offset_x, offset_y, clip, 32, 32)
+            if target.present:
+                compare(tally, list_number, budget,
+                    reference_proof(commands, [], false, index + 1,
+                        commands.len(), target, offset_x, offset_y, clip,
+                        32, 32, budget),
+                    _engine2d_draw_ir_prove_rect_covered_indexed(
+                        commands, occluders, next, occluders.len(), target,
+                        offset_x, offset_y, clip, 32, 32, budget))
+            index = index + 1
+        var tile: [i32] = []
+        index = 0
+        while index < commands.len():
+            if dice.roll(3) > 0:
+                tile.push(index.to_i32())
+            index = index + 1
+        index = 0
+        while index < tile.len():
+            val target = _engine2d_draw_ir_exact_plain_bounds(
+                commands[tile[index]], offset_x, offset_y, clip, 32, 32)
+            if target.present:
+                compare(tally, list_number, budget,
+                    reference_proof(commands, tile, true, index + 1, tile.len(),
+                        target, offset_x, offset_y, clip, 32, 32, budget),
+                    _engine2d_draw_ir_prove_rect_covered_indexed(
+                        commands, tile, index + 1, tile.len(), target,
+                        offset_x, offset_y, clip, 32, 32, budget))
+            index = index + 1
+        list_number = list_number + 1
+    tally
+
+fn covered_by_new_proof(commands: [DrawIrCommand], index: i64) -> bool:
+    val occluders = _engine2d_draw_ir_occluders(commands)
+    val target = _engine2d_draw_ir_exact_plain_bounds(
+        commands[index], 0, 0, draw_ir_no_rect(), 32, 32)
+    _engine2d_draw_ir_prove_rect_covered_indexed(
+        commands, occluders, _engine2d_draw_ir_next_occluder(occluders, 0, index),
+        occluders.len(), target, 0, 0, draw_ir_no_rect(), 32, 32, 64).covered
+
+describe "DrawIR occlusion proof":
+    it "answers as the old proof on random lists":
+        val tally = compare_random_lists(20261223, 3000)
+        expect(tally.first_different_list).to_equal(-1)
+        expect(tally.different).to_equal(0)
+        # The lists must reach every kind of answer.
+        expect(tally.covered > 100).to_equal(true)
+        expect(tally.partial > 20).to_equal(true)
+        expect(tally.overflowed > 0).to_equal(true)
+        expect(tally.covered < tally.proofs).to_equal(true)
+
+    it "never hides a fill behind one painted before it":
+        val under = draw_ir_rect("under", 0, 0, 32, 32, 0xFF2563EBu32)
+        val top = draw_ir_rect("top", 4, 4, 8, 8, 0xFFDC2626u32)
+        expect(covered_by_new_proof([under, top], 1)).to_equal(false)
+        expect(covered_by_new_proof([top, under], 0)).to_equal(true)

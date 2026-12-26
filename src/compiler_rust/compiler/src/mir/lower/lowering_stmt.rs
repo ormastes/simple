@@ -3103,17 +3103,60 @@ impl<'a> MirLowerer<'a> {
                             .type_registry
                             .and_then(|registry| registry.get(iterable.ty))
                             .is_some_and(|ty| matches!(ty, HirType::Array { .. })));
-                let body_may_change_iterable = self.block_array_release && iterable_is_array_place && {
+                // Determine element type up front so entry snapshots of
+                // value-struct arrays can also snapshot each struct element
+                // when the loop body may mutate element fields through a
+                // second holder (protecting both turn 0 and later turns).
+                let element_ty = if let Some(registry) = self.type_registry {
+                    let arr_ty = list_items_field.map(|(_, fty)| fty).unwrap_or(iterable.ty);
+                    if let Some(crate::hir::HirType::Array { element, .. }) = registry.get(arr_ty) {
+                        *element
+                    } else {
+                        crate::hir::TypeId::ANY
+                    }
+                } else {
+                    crate::hir::TypeId::ANY
+                };
+                let can_snapshot_for_array =
+                    (self.block_array_release || self.snapshot_captured_arrays) && self.struct_releases;
+                let struct_alias_write = self.copies_as_value_struct(element_ty) && {
                     let summary = &self.borrow_summary;
-                    let root_captured = super::array_move::place_root_local_pub(iterable)
-                        .is_some_and(|r| self.array_move_sites.captured_locals.contains(&r));
-                    super::array_move::stmts_may_change_place_with_captures(
+                    let global_reaches = |target: crate::hir::TypeId| self.global_may_reach_type(target);
+                    let is_shareable = |ty: crate::hir::TypeId| self.is_shareable_ref_type(ty);
+                    super::array_move::stmts_may_write_struct_via_alias(
                         body,
                         iterable,
+                        element_ty,
+                        *pattern_local,
                         &|callee, pos, nargs| summary.reads_param_only(callee, pos, nargs),
-                        root_captured,
+                        &|ty, target| self.type_reaches(ty, target),
+                        &|ty| self.is_builtin_container(ty),
+                        Some(&global_reaches),
+                        Some(&is_shareable),
                     )
                 };
+                let body_may_change_iterable = can_snapshot_for_array && iterable_is_array_place && {
+                    struct_alias_write || {
+                        let summary = &self.borrow_summary;
+                        let root_captured = super::array_move::place_root_local_pub(iterable)
+                            .is_some_and(|r| self.array_move_sites.captured_locals.contains(&r));
+                        let reaches = |ty: crate::hir::TypeId, target: crate::hir::TypeId| self.type_reaches(ty, target);
+                        let is_builtin_container = |ty: crate::hir::TypeId| self.is_builtin_container(ty);
+                        let global_reaches = |target: crate::hir::TypeId| self.global_may_reach_type(target);
+                        let is_shareable = |ty: crate::hir::TypeId| self.is_shareable_ref_type(ty);
+                        super::array_move::stmts_may_change_place_with_reaches(
+                            body,
+                            iterable,
+                            &|callee, pos, nargs| summary.reads_param_only(callee, pos, nargs),
+                            root_captured,
+                            Some(&reaches),
+                            Some(&is_builtin_container),
+                            Some(&global_reaches),
+                            Some(&is_shareable),
+                        )
+                    }
+                };
+                let snapshot_struct_elements = body_may_change_iterable && struct_alias_write;
                 let entry_snapshot = if body_may_change_iterable {
                     Some(self.with_func(|func, current_block| {
                         let dest = func.new_vreg();
@@ -3146,6 +3189,9 @@ impl<'a> MirLowerer<'a> {
                 });
                 let collection_reg = entry_snapshot.unwrap_or(collection_reg);
                 if let Some(snapshot) = entry_snapshot {
+                    if snapshot_struct_elements {
+                        self.emit_snapshot_struct_elements(snapshot, element_ty)?;
+                    }
                     self.for_entry_snapshots.push((snapshot, self.lambda_frames.len()));
                 }
 
@@ -3320,16 +3366,6 @@ impl<'a> MirLowerer<'a> {
                         .and_then(|registry| registry.get(iterable.ty))
                         .is_some_and(|ty| matches!(ty, HirType::Array { .. }));
 
-                // Determine element type for unboxing after IndexGet
-                let element_ty = if let Some(registry) = self.type_registry {
-                    if let Some(crate::hir::HirType::Array { element, .. }) = registry.get(iterable.ty) {
-                        *element
-                    } else {
-                        crate::hir::TypeId::ANY
-                    }
-                } else {
-                    crate::hir::TypeId::ANY
-                };
                 let needs_int_unbox = matches!(
                     element_ty,
                     crate::hir::TypeId::I8
@@ -3396,12 +3432,13 @@ impl<'a> MirLowerer<'a> {
                 // `d[k]` (directly, or returned to a caller) misses. Both
                 // Stage 2 SEGVs were that miss
                 // (doc/08_tracking/bug/seed_for_in_struct_copy_shallow_release_stage2_segv_2026-12-12.md).
-                let elide_for_struct_copy = !self.copies_as_value_struct(element_ty)
-                    || !pattern_local.is_some_and(|p| {
+                let elide_for_struct_copy = snapshot_struct_elements
+                    || !self.copies_as_value_struct(element_ty)
+                    || !(pattern_local.is_some_and(|p| {
                         let may_be_value_struct = |ty: crate::hir::TypeId| self.may_copy_as_value_struct(ty);
                         super::array_move::stmts_write_through_local(body, p, &may_be_value_struct)
                             || super::array_move::stmts_call_method_on_local(body, p, &may_be_value_struct)
-                    });
+                    }) || struct_alias_write);
 
                 // Load current index and get element
                 let element = self.with_func(|func, current_block| {
@@ -4610,6 +4647,129 @@ impl<'a> MirLowerer<'a> {
                 ty: TypeId::STRING,
             });
         })
+    }
+
+    /// Copy every value-struct element of a `for`-loop entry `snapshot` array
+    /// in place (`snapshot[j] = copy_if_value_type(snapshot[j], element_ty)`)
+    /// so later in-place field mutations through `place` or a second holder of
+    /// its container cannot alter either the current or a later turn's value.
+    fn emit_snapshot_struct_elements(&mut self, snapshot: VReg, element_ty: TypeId) -> MirLowerResult<()> {
+        let (len_reg, snap_idx_local, header_id, body_id, done_id) = self.with_func(|func, current_block| {
+            let len_reg = func.new_vreg();
+            let zero = func.new_vreg();
+            let snap_idx_local = func.params.len() + func.locals.len();
+            func.locals.push(crate::mir::function::MirLocal {
+                name: format!("__for_snap_idx_{snap_idx_local}"),
+                ty: TypeId::I64,
+                kind: crate::mir::effects::LocalKind::Local,
+                is_ghost: false,
+            });
+            let idx_addr = func.new_vreg();
+            let header_id = func.new_block();
+            let body_id = func.new_block();
+            let done_id = func.new_block();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::Call {
+                dest: Some(len_reg),
+                target: CallTarget::from_name("rt_array_len"),
+                args: vec![snapshot],
+            });
+            block.instructions.push(MirInst::ConstInt { dest: zero, value: 0 });
+            block.instructions.push(MirInst::LocalAddr {
+                dest: idx_addr,
+                local_index: snap_idx_local,
+            });
+            block.instructions.push(MirInst::Store {
+                addr: idx_addr,
+                value: zero,
+                ty: TypeId::I64,
+            });
+            block.terminator = Terminator::Jump(header_id);
+            (len_reg, snap_idx_local, header_id, body_id, done_id)
+        })?;
+
+        self.set_current_block(header_id)?;
+        self.with_func(|func, current_block| {
+            let addr = func.new_vreg();
+            let cur = func.new_vreg();
+            let cond = func.new_vreg();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::LocalAddr {
+                dest: addr,
+                local_index: snap_idx_local,
+            });
+            block.instructions.push(MirInst::Load {
+                dest: cur,
+                addr,
+                ty: TypeId::I64,
+            });
+            block.instructions.push(MirInst::BinOp {
+                dest: cond,
+                op: BinOp::Lt,
+                left: cur,
+                right: len_reg,
+            });
+            block.terminator = Terminator::Branch {
+                cond,
+                then_block: body_id,
+                else_block: done_id,
+            };
+        })?;
+
+        self.set_current_block(body_id)?;
+        let (cur_reg, raw_elem) = self.with_func(|func, current_block| {
+            let addr = func.new_vreg();
+            let cur = func.new_vreg();
+            let raw = func.new_vreg();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::LocalAddr {
+                dest: addr,
+                local_index: snap_idx_local,
+            });
+            block.instructions.push(MirInst::Load {
+                dest: cur,
+                addr,
+                ty: TypeId::I64,
+            });
+            block.instructions.push(MirInst::Call {
+                dest: Some(raw),
+                target: CallTarget::from_name("rt_array_get"),
+                args: vec![snapshot, cur],
+            });
+            (cur, raw)
+        })?;
+        let copied_elem = self.copy_if_value_type(raw_elem, element_ty)?;
+        self.with_func(|func, current_block| {
+            let one = func.new_vreg();
+            let next = func.new_vreg();
+            let addr = func.new_vreg();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::Call {
+                dest: None,
+                target: CallTarget::from_name("rt_array_set"),
+                args: vec![snapshot, cur_reg, copied_elem],
+            });
+            block.instructions.push(MirInst::ConstInt { dest: one, value: 1 });
+            block.instructions.push(MirInst::BinOp {
+                dest: next,
+                op: BinOp::Add,
+                left: cur_reg,
+                right: one,
+            });
+            block.instructions.push(MirInst::LocalAddr {
+                dest: addr,
+                local_index: snap_idx_local,
+            });
+            block.instructions.push(MirInst::Store {
+                addr,
+                value: next,
+                ty: TypeId::I64,
+            });
+            block.terminator = Terminator::Jump(header_id);
+        })?;
+
+        self.set_current_block(done_id)?;
+        Ok(())
     }
 
     fn emit_for_snapshot_releases(&mut self, from: usize) -> MirLowerResult<()> {

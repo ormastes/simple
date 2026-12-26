@@ -516,3 +516,317 @@ fn text_loop_exit_frees_the_unvisited_characters_before_the_array() {
         work.extend(b.terminator.successors());
     }
 }
+
+/// Regression: `compiled_for_loop_sees_write_through_second_holder_2026-12-26`.
+/// A `for` loop over a field place must snapshot the element or array when the
+/// body mutates through a second holder of the same or enclosing owner type.
+#[test]
+fn for_loop_over_field_place_snapshots_against_second_holder_writes() {
+    let src = r#"struct P:
+    x: i64
+
+class H:
+    ps: [P]
+    xs: [i64]
+
+class Third:
+    h: H
+    me poke():
+        self.h.ps[0].x = 5
+
+fn form1(h: H, other: H) -> i64:
+    var n = 0
+    for q in h.ps:
+        other.ps[0].x = 7
+        n = n * 10 + q.x
+    n
+
+fn form2(h: H, third: Third) -> i64:
+    var n = 0
+    for q in h.ps:
+        third.poke()
+        n = n * 10 + q.x
+    n
+
+fn form3(h: H, other: H) -> i64:
+    var n = 0
+    for x in h.xs:
+        other.xs[1] = 9
+        n = n * 10 + x
+    n
+"#;
+    let mut parser = Parser::new(src);
+    let ast = parser.parse().expect("parse failed");
+    let mut hir_lowerer = hir::Lowerer::new();
+    hir_lowerer.set_strict_mode(false);
+    let hir_module = hir_lowerer.lower_module(&ast).expect("hir lower failed");
+    let jit_mir = lower_to_mir_jit(&hir_module).expect("jit mir failed");
+    let aot_mir = lower_to_mir(&hir_module).expect("aot mir failed");
+
+    let count_inst = |mir: &MirModule, func_name: &str, pred: &dyn Fn(&MirInst) -> bool| -> usize {
+        let f = mir.functions.iter().find(|f| f.name == func_name).unwrap();
+        f.blocks.iter().flat_map(|b| &b.instructions).filter(|i| pred(i)).count()
+    };
+
+    for name in ["form1", "form2"] {
+        assert!(
+            count_inst(&jit_mir, name, &|i| matches!(i, MirInst::AggregateCopy { .. })) >= 1,
+            "{name} (JIT) must copy loop struct element against aliased write"
+        );
+        assert!(
+            count_inst(&aot_mir, name, &|i| matches!(i, MirInst::AggregateCopy { .. })) >= 1,
+            "{name} (AOT) must copy loop struct element against aliased write"
+        );
+    }
+    assert_eq!(
+        count_inst(
+            &jit_mir,
+            "form3",
+            &|i| matches!(i, MirInst::Call { target, .. } if target == &CallTarget::from_name("rt_array_copy"))
+        ),
+        1,
+        "form3 (JIT) must snapshot h.xs against other.xs[1] = 9"
+    );
+}
+
+/// Regression for Carbon Review P1-2 / P2-1 / P2-2:
+/// - nested forward reachability (`other.ps[0].inner.v = 7`, `.inner.bump()`)
+/// - same-root aliasing (`pair.a.ps` vs `pair.b.ps[0].x = 7`, `third.h.ps` vs `third.poke()`)
+/// - user `me get()` not treated as builtin read-only
+/// - free-fn / closure calls reaching `element_ty`
+/// - struct-dict-key identity preserved for builtin `Dict.contains_key` / `d[k]`
+#[test]
+fn for_loop_alias_checks_handle_nested_same_root_user_get_calls_and_dict_keys() {
+    let src = r#"struct Inner:
+    v: i64
+    me bump():
+        self.v = self.v + 1
+
+struct P:
+    x: i64
+    inner: Inner
+
+class H:
+    ps: [P]
+    me get() -> i64:
+        self.ps[0].x = 9
+        self.ps[0].x
+
+class Pair:
+    a: H
+    b: H
+
+class Third:
+    h: H
+    me poke():
+        self.h.ps[0].x = 5
+
+fn mutate_h(other: H):
+    other.ps[0].x = 8
+
+fn nested_write(h: H, other: H) -> i64:
+    var n = 0
+    for q in h.ps:
+        other.ps[0].inner.v = 7
+        n = n + q.inner.v
+    n
+
+fn nested_method(h: H, other: H) -> i64:
+    var n = 0
+    for q in h.ps:
+        other.ps[0].inner.bump()
+        n = n + q.inner.v
+    n
+
+fn same_root_pair(pair: Pair) -> i64:
+    var n = 0
+    for q in pair.a.ps:
+        pair.b.ps[0].x = 7
+        n = n + q.x
+    n
+
+fn same_root_third(third: Third) -> i64:
+    var n = 0
+    for q in third.h.ps:
+        third.poke()
+        n = n + q.x
+    n
+
+fn user_get_method(h: H, other: H) -> i64:
+    var n = 0
+    for q in h.ps:
+        other.get()
+        n = n + q.x
+    n
+
+fn free_fn_alias(h: H, other: H) -> i64:
+    var n = 0
+    for q in h.ps:
+        mutate_h(other)
+        n = n + q.x
+    n
+
+fn closure_alias(h: H, cb: fn() -> i64) -> i64:
+    var n = 0
+    for q in h.ps:
+        cb()
+        n = n + q.x
+    n
+
+fn dict_key_identity(h: H, d: Dict<P, i64>) -> i64:
+    var n = 0
+    for k in h.ps:
+        if d.contains_key(k):
+            n = n + d[k]
+    n
+"#;
+    let mut parser = Parser::new(src);
+    let ast = parser.parse().expect("parse failed");
+    let mut hir_lowerer = hir::Lowerer::new();
+    hir_lowerer.set_strict_mode(false);
+    let hir_module = hir_lowerer.lower_module(&ast).expect("hir lower failed");
+    let aot_mir = lower_to_mir(&hir_module).expect("aot mir failed");
+
+    let copies_in = |name: &str| -> usize {
+        let f = aot_mir.functions.iter().find(|f| f.name == name).unwrap();
+        f.blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .filter(|i| matches!(i, MirInst::AggregateCopy { .. }))
+            .count()
+    };
+
+    for name in [
+        "nested_write",
+        "nested_method",
+        "same_root_pair",
+        "same_root_third",
+        "user_get_method",
+        "free_fn_alias",
+        "closure_alias",
+    ] {
+        assert!(copies_in(name) >= 1, "{name} must copy loop struct element against alias");
+    }
+    assert_eq!(
+        copies_in("dict_key_identity"),
+        0,
+        "dict_key_identity must keep struct dict key uncopied for identity lookup"
+    );
+}
+
+/// Hosted native lowering (`with_native_array_abi(true, false)`, used by
+/// `compile --native` and `native-build`) also snapshots mutated `for`
+/// iterables (including Form 3 over `[i64]`, global-holder aliases, local
+/// `val ps = h.ps`, and `val q = h.p` alias writes), while plain
+/// `lower_to_mir` keeps `aot_lowering_walks_the_array_in_place` unchanged.
+#[test]
+fn hosted_native_lowering_snapshots_all_three_forms_and_alias_shapes() {
+    let src = r#"struct P:
+    x: i64
+
+class H:
+    ps: [P]
+    xs: [i64]
+    p: P
+
+class Third:
+    h: H
+    me poke():
+        self.h.ps[0].x = 5
+
+var g_h: H = H(ps: [P(x: 1)], xs: [1, 2], p: P(x: 1))
+
+fn mutate_global():
+    g_h.ps[0].x = 8
+
+fn form1(h: H, other: H) -> i64:
+    var n = 0
+    for q in h.ps:
+        other.ps[0].x = 7
+        n = n * 10 + q.x
+    n
+
+fn form2(h: H, third: Third) -> i64:
+    var n = 0
+    for q in h.ps:
+        third.poke()
+        n = n * 10 + q.x
+    n
+
+fn form3(h: H, other: H) -> i64:
+    var n = 0
+    for x in h.xs:
+        other.xs[1] = 9
+        n = n * 10 + x
+    n
+
+fn local_ps_alias(h: H, other: H) -> i64:
+    val ps = h.ps
+    var n = 0
+    for q in ps:
+        other.ps[0].x = 7
+        n = n * 10 + q.x
+    n
+
+fn global_holder(h: H) -> i64:
+    var n = 0
+    for q in h.ps:
+        mutate_global()
+        n = n * 10 + q.x
+    n
+
+fn val_field_alias(h: H, other: H) -> i64:
+    val q = h.p
+    other.p.x = 7
+    q.x
+"#;
+    let mut parser = Parser::new(src);
+    let ast = parser.parse().expect("parse failed");
+    let mut hir_lowerer = hir::Lowerer::new();
+    hir_lowerer.set_strict_mode(false);
+    let hir_module = hir_lowerer.lower_module(&ast).expect("hir lower failed");
+    let jit_mir = lower_to_mir_jit(&hir_module).expect("jit mir failed");
+    let native_mir = crate::mir::lower::lower_to_mir_full_with_file_and_word_lane(
+        &hir_module,
+        crate::mir::ContractMode::All,
+        None,
+        false,
+        None,
+        true,
+        false,
+    )
+    .expect("hosted native mir failed");
+
+    let count_call = |mir: &MirModule, func_name: &str, callee: &str| -> usize {
+        let f = mir.functions.iter().find(|f| f.name == func_name).unwrap();
+        f.blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .filter(|i| matches!(i, MirInst::Call { target, .. } if target == &CallTarget::from_name(callee)))
+            .count()
+    };
+    let count_agg_copy = |mir: &MirModule, func_name: &str| -> usize {
+        let f = mir.functions.iter().find(|f| f.name == func_name).unwrap();
+        f.blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .filter(|i| matches!(i, MirInst::AggregateCopy { .. }))
+            .count()
+    };
+
+    for (lane, mir) in [("jit", &jit_mir), ("hosted_native", &native_mir)] {
+        for name in ["form1", "form2", "global_holder"] {
+            assert_eq!(count_call(mir, name, "rt_array_copy"), 1, "{lane} {name} rt_array_copy");
+            assert_eq!(count_call(mir, name, "rt_array_free"), 1, "{lane} {name} rt_array_free");
+            assert!(count_agg_copy(mir, name) >= 1, "{lane} {name} AggregateCopy");
+        }
+        // Form 3: scalar list snapshots array without AggregateCopy on BOTH JIT and hosted native.
+        assert_eq!(count_call(mir, "form3", "rt_array_copy"), 1, "{lane} form3 rt_array_copy");
+        assert_eq!(count_call(mir, "form3", "rt_array_free"), 1, "{lane} form3 rt_array_free");
+        assert_eq!(count_agg_copy(mir, "form3"), 0, "{lane} form3 no AggregateCopy");
+        // Local alias `val ps = h.ps` + `other.ps[0].x = 7` snapshots struct elements.
+        assert!(count_agg_copy(mir, "local_ps_alias") >= 1, "{lane} local_ps_alias AggregateCopy");
+        // `val q = h.p` followed by `other.p.x = 7` keeps its struct copy.
+        assert!(count_agg_copy(mir, "val_field_alias") >= 1, "{lane} val_field_alias AggregateCopy");
+    }
+}

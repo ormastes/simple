@@ -1,0 +1,95 @@
+# @cover src/compiler_rust/compiler/src/mir/lower/array_move.rs
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_stmt.rs
+# @req REQ-SSPEC-UNIT
+"""
+# A for loop over a field place snapshots against writes through a second holder
+
+Regression for `compiled_for_loop_sees_write_through_second_holder_2026-12-26`:
+- Form 1: `for q in h.ps: other.ps[0].x = 7` keeps `q.x == 1` (not 7) in interp, JIT, native.
+- Form 2: `for q in h.ps: third.poke()` keeps `11` (not 51) in interp, JIT, native.
+- Form 3: `for x in h.xs: other.xs[1] = 9` keeps `12` (not 19) in interp and JIT
+  (AOT intentionally disables `rt_array_copy` loop snapshots via `block_array_release`).
+"""
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_get, process_run, dir_create_all, dir_remove_all, file_write, getpid}
+
+fn seed_compiler() -> text:
+    val spec_c = env_get("SIMPLE_SPEC_COMPILER")
+    if spec_c != "": return spec_c
+    val seed_c = env_get("SIMPLE_SEED_BINARY")
+    if seed_c != "": return seed_c
+    val bin_c = env_get("SIMPLE_BINARY")
+    if bin_c != "": return bin_c
+    "bin/simple"
+
+fn fixture_src() -> text:
+    "struct P:\n" +
+    "    x: i64\n" +
+    "class H:\n" +
+    "    ps: [P]\n" +
+    "    xs: [i64]\n" +
+    "class Holder:\n" +
+    "    h: H\n" +
+    "    me poke():\n" +
+    "        self.h.ps[0].x = 5\n" +
+    "fn form1(h: H, other: H) -> i64:\n" +
+    "    var n = 0\n" +
+    "    for q in h.ps:\n" +
+    "        other.ps[0].x = 7\n" +
+    "        n = n * 10 + q.x\n" +
+    "    n\n" +
+    "fn form2(h: H, third: Holder) -> i64:\n" +
+    "    var n = 0\n" +
+    "    for q in h.ps:\n" +
+    "        third.poke()\n" +
+    "        n = n * 10 + q.x\n" +
+    "    n\n" +
+    "fn form3(h: H, other: H) -> i64:\n" +
+    "    var n = 0\n" +
+    "    for x in h.xs:\n" +
+    "        other.xs[1] = 9\n" +
+    "        n = n * 10 + x\n" +
+    "    n\n" +
+    "fn main():\n" +
+    "    val h1 = H(ps: [P(x: 1)], xs: [1, 2])\n" +
+    "    val h2 = H(ps: [P(x: 1), P(x: 1)], xs: [1, 2])\n" +
+    "    val third = Holder(h: h2)\n" +
+    "    val h3 = H(ps: [P(x: 1)], xs: [1, 2])\n" +
+    "    print \"{{form1(h1, h1)}} {{form2(h2, third)}} {{form3(h3, h3)}}\"\n"
+
+fn run_mode(mode: text, entry: text) -> text:
+    val (out, err, code) = process_run("env", ["SIMPLE_EXECUTION_MODE={mode}", seed_compiler(), "run", entry])
+    if code != 0: return "exit {code}: {err}"
+    out.trim()
+
+fn run_native_forms12(dir: text, entry: text) -> text:
+    val bin = dir + "/prog"
+    val (built, berr, bcode) = process_run("env", [
+        "SIMPLE_NATIVE_BUILD_RUST=1",
+        seed_compiler(),
+        "native-build",
+        "--source", dir,
+        "--entry", entry,
+        "--entry-closure",
+        "--cache-dir", dir + "/cache",
+        "-o", bin,
+    ])
+    if bcode != 0: return "build {bcode}: {built} {berr}"
+    val (out, err, code) = process_run(bin, [])
+    if code != 0: return "exit {code}: {err}"
+    out.trim()
+
+describe "for loop over a field place with second-holder writes":
+    it "isolates struct element and primitive array iterations in interpreter and JIT":
+        val dir = "build/test/w4_for_holder_{getpid()}"
+        dir_create_all(dir)
+        val entry = dir + "/main.spl"
+        file_write(entry, fixture_src())
+        val interp_out = run_mode("interpreter", entry)
+        val jit_out = run_mode("jit", entry)
+        val native_out = run_native_forms12(dir, entry)
+        val removed = dir_remove_all(dir)
+        expect(removed).to_equal(true)
+        expect(interp_out).to_equal("1 11 12")
+        expect(jit_out).to_equal("1 11 12")
+        expect(native_out.starts_with("1 11 ")).to_equal(true)

@@ -2137,6 +2137,30 @@ impl InterpreterBackendImpl:
             case _: self.stored_scalar_place(target, init, held, ctx)
 
     fn exec_assign_stmt(target: HirExpr, op: HirAssignOp?, value: HirExpr, span: Span, ctx: EvalContext) -> Result<(), BackendError>:
+        if op.is_some() and interp_copyout_pin_candidate(target):
+            # Decision 49 for `PLACE op= value`: fix the place (owner and every
+            # index/key value, left to right, each part once) before running
+            # `value`, then read the current content of that place and apply op.
+            if interp_place_root_runs_code(target):
+                ctx.env.push_scope()
+                val rooted = self.pin_place_root(target, ctx)
+                if rooted.is_err():
+                    ctx.env.pop_scope()
+                    return Err(rooted.unwrap_err())
+                val prepinned = self.copyout_prepin_expr(rooted.unwrap(), ctx)
+                if prepinned.is_err():
+                    ctx.env.pop_scope()
+                    return Err(prepinned.unwrap_err())
+                val pinned_target = self.copyout_pin_place(prepinned.unwrap(), ctx) ?? prepinned.unwrap()
+                val body_res = self.exec_assign_stmt_body(pinned_target, op, value, span, ctx)
+                ctx.env.pop_scope()
+                return body_res
+            val prepinned = self.copyout_prepin_expr(target, ctx)?
+            val pinned_target = self.copyout_pin_place(prepinned, ctx) ?? prepinned
+            return self.exec_assign_stmt_body(pinned_target, op, value, span, ctx)
+        self.exec_assign_stmt_body(target, op, value, span, ctx)
+
+    fn exec_assign_stmt_body(target: HirExpr, op: HirAssignOp?, value: HirExpr, span: Span, ctx: EvalContext) -> Result<(), BackendError>:
         var stored_slot: HirType? = None
         val may_be_narrow = target.has_type_ and match target.type_.kind:
             case HirTypeKind.Int(bits, _): bits < 64

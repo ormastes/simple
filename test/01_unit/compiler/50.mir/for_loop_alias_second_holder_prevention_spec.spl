@@ -1,0 +1,210 @@
+# @bug compiled_for_loop_sees_write_through_second_holder_2026-12-26
+# @cover src/compiler_rust/compiler/src/mir/lower/array_move.rs
+# @req REQ-SSPEC-UNIT
+"""
+## Purpose and audience
+Prevention spec for `compiled_for_loop_sees_write_through_second_holder_2026-12-26`.
+For compiler maintainers.
+
+Covers adjacent second-holder aliasing shapes beyond the three minimal
+reproducer forms on both JIT and native (`compile --native`) lanes:
+- mutating a later struct element (`other.ps[1].x = 7`) on turn 0;
+- two-hop transitive third-object holders (`D -> C -> H`);
+- nested value-struct field writes through an alias (`other.ps[0].inner.v = 9`);
+- local array alias (`val ps = h.ps; for q in ps: other.ps[0].x = 7`);
+- container-only alias mutations (`other.xs.pop()`, `other.ps[0] = P(...)`);
+- module-global holder mutated via a zero-argument helper;
+- `val q = h.p` read followed by `other.p.x = 7`;
+- early `return` out of an alias-snapshotted `for` loop.
+
+## Operator workflow
+bin/simple test test/01_unit/compiler/50.mir/for_loop_alias_second_holder_prevention_spec.spl
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_create_exclusive}
+use std.io_runtime.{getpid, time_now_unix_micros}
+use std.env.variables.{env_get}
+
+val RUN_TIMEOUT_MS: i64 = 120000
+val RUN_MAX_OUT: i64 = 1048576
+
+val PREVENTION_SRC = "struct Inner:\n"
+    + "    v: i64\n"
+    + "\n"
+    + "struct P:\n"
+    + "    x: i64\n"
+    + "    inner: Inner\n"
+    + "\n"
+    + "class H:\n"
+    + "    ps: [P]\n"
+    + "    xs: [i64]\n"
+    + "    p: P\n"
+    + "\n"
+    + "class C:\n"
+    + "    h: H\n"
+    + "\n"
+    + "class D:\n"
+    + "    c: C\n"
+    + "    me touch_both():\n"
+    + "        self.c.h.ps[0].x = 5\n"
+    + "        self.c.h.ps[1].x = 6\n"
+    + "\n"
+    + "var g_h: H = H(ps: [P(x: 1, inner: Inner(v: 1))], xs: [1, 2], p: P(x: 1, inner: Inner(v: 1)))\n"
+    + "\n"
+    + "fn poke_global():\n"
+    + "    g_h.ps[0].x = 8\n"
+    + "\n"
+    + "fn later_elem(h: H, other: H) -> i64:\n"
+    + "    var n = 0\n"
+    + "    for q in h.ps:\n"
+    + "        other.ps[1].x = 7\n"
+    + "        n = n * 10 + q.x\n"
+    + "    n\n"
+    + "\n"
+    + "fn two_hop(h: H, d: D) -> i64:\n"
+    + "    var n = 0\n"
+    + "    for q in h.ps:\n"
+    + "        d.touch_both()\n"
+    + "        n = n * 10 + q.x\n"
+    + "    n\n"
+    + "\n"
+    + "fn nested_val(h: H, other: H) -> i64:\n"
+    + "    var n = 0\n"
+    + "    for q in h.ps:\n"
+    + "        other.ps[0].inner.v = 9\n"
+    + "        n = n * 10 + q.inner.v\n"
+    + "    n\n"
+    + "\n"
+    + "fn local_ps(h: H, other: H) -> i64:\n"
+    + "    val ps = h.ps\n"
+    + "    var n = 0\n"
+    + "    for q in ps:\n"
+    + "        other.ps[0].x = 7\n"
+    + "        n = n * 10 + q.x\n"
+    + "    n\n"
+    + "\n"
+    + "fn alias_pop(h: H, other: H) -> i64:\n"
+    + "    var n = 0\n"
+    + "    for x in h.xs:\n"
+    + "        other.xs.pop()\n"
+    + "        n = n * 10 + x\n"
+    + "    n\n"
+    + "\n"
+    + "fn alias_replace(h: H, other: H) -> i64:\n"
+    + "    var n = 0\n"
+    + "    for q in h.ps:\n"
+    + "        other.ps[0] = P(x: 9, inner: Inner(v: 9))\n"
+    + "        n = n * 10 + q.x\n"
+    + "    n\n"
+    + "\n"
+    + "fn global_alias(h: H) -> i64:\n"
+    + "    var n = 0\n"
+    + "    for q in h.ps:\n"
+    + "        poke_global()\n"
+    + "        n = n * 10 + q.x\n"
+    + "    n\n"
+    + "\n"
+    + "fn val_field(h: H, other: H) -> i64:\n"
+    + "    val q = h.p\n"
+    + "    other.p.x = 7\n"
+    + "    q.x\n"
+    + "\n"
+    + "fn early_ret(h: H, other: H) -> i64:\n"
+    + "    for q in h.ps:\n"
+    + "        other.ps[0].x = 7\n"
+    + "        return q.x\n"
+    + "    0\n"
+    + "\n"
+    + "fn make_h(xs: [i64], ps: [P]) -> H:\n"
+    + "    H(ps: ps, xs: xs, p: P(x: 1, inner: Inner(v: 1)))\n"
+    + "\n"
+    + "fn main() -> i64:\n"
+    + "    val h1 = make_h([1, 2], [P(x: 1, inner: Inner(v: 1)), P(x: 2, inner: Inner(v: 2))])\n"
+    + "    val a1 = later_elem(h1, h1)\n"
+    + "    val h2 = make_h([1, 2], [P(x: 1, inner: Inner(v: 1)), P(x: 2, inner: Inner(v: 2))])\n"
+    + "    val a2 = two_hop(h2, D(c: C(h: h2)))\n"
+    + "    val h3 = make_h([1, 2], [P(x: 1, inner: Inner(v: 3))])\n"
+    + "    val a3 = nested_val(h3, h3)\n"
+    + "    val h4 = make_h([1, 2], [P(x: 1, inner: Inner(v: 1))])\n"
+    + "    val a4 = local_ps(h4, h4)\n"
+    + "    val h5 = make_h([1, 2, 3], [P(x: 1, inner: Inner(v: 1))])\n"
+    + "    val a5 = alias_pop(h5, h5)\n"
+    + "    val h6 = make_h([1, 2], [P(x: 1, inner: Inner(v: 1)), P(x: 2, inner: Inner(v: 2))])\n"
+    + "    val a6 = alias_replace(h6, h6)\n"
+    + "    g_h = make_h([1, 2], [P(x: 1, inner: Inner(v: 1))])\n"
+    + "    val a7 = global_alias(g_h)\n"
+    + "    val h8 = make_h([1, 2], [P(x: 1, inner: Inner(v: 1))])\n"
+    + "    val a8 = val_field(h8, h8)\n"
+    + "    val h9 = make_h([1, 2], [P(x: 4, inner: Inner(v: 1))])\n"
+    + "    val a9 = early_ret(h9, h9)\n"
+    + "    print \"\{a1\} \{a2\} \{a3\} \{a4\} \{a5\} \{a6\} \{a7\} \{a8\} \{a9\}\"\n"
+    + "    0\n"
+
+fn compiler_bin() -> text:
+    val chosen = env_get("SIMPLE_EVIDENCE_COMPILER_BIN") ?? ""
+    if chosen.len() > 0:
+        return chosen
+    self_exe_path() ?? ""
+
+fn make_temp_dir(tag: text) -> text:
+    val base = get_temp_dir().replace("\\", "/")
+    "{base}/simple_for_alias_prev_{tag}_{getpid()}_{time_now_unix_micros()}"
+
+fn run_jit(source: text) -> (text, i64):
+    val dir = make_temp_dir("jit")
+    val path = "{dir}/main.spl"
+    if not dir_create_all(dir):
+        return ("dir_create_failed", -1001)
+    if not file_create_exclusive(path, source):
+        val _rm = dir_remove_all(dir)
+        return ("file_create_failed", -1002)
+    val (out, err, code) = process_run_bounded(compiler_bin(), [path], RUN_TIMEOUT_MS, RUN_MAX_OUT)
+    val _rm = dir_remove_all(dir)
+    if code != 0:
+        return ("{out}{err}", code)
+    (out.trim(), code)
+
+fn run_native(source: text) -> (text, i64):
+    val dir = make_temp_dir("native")
+    val path = "{dir}/main.spl"
+    val bin = "{dir}/prev_bin"
+    if not dir_create_all(dir):
+        return ("dir_create_failed", -1001)
+    if not file_create_exclusive(path, source):
+        val _rm = dir_remove_all(dir)
+        return ("file_create_failed", -1002)
+    val (bout, berr, bcode) = process_run_bounded(
+        compiler_bin(),
+        ["compile", path, "--native", "-o", bin],
+        RUN_TIMEOUT_MS,
+        RUN_MAX_OUT,
+    )
+    if bcode != 0:
+        val _rm = dir_remove_all(dir)
+        return ("compile --native failed: {bout}{berr}", bcode)
+    val (out, err, code) = process_run_bounded(bin, [], RUN_TIMEOUT_MS, RUN_MAX_OUT)
+    val _rm = dir_remove_all(dir)
+    if code != 0:
+        return ("{out}{err}", code)
+    (out.trim(), code)
+
+# @manual_section: primary
+describe "for loop alias snapshot prevention across transitive, nested, and global holders":
+    it "preserves entry snapshots across all prevention shapes on the JIT lane":
+        step("Verify compiler binary is available")
+        expect(compiler_bin().len() > 0).to_equal(true)
+        step("Run all 9 prevention alias shapes through the JIT lane")
+        val (out, code) = run_jit(PREVENTION_SRC)
+        expect(code).to_equal(0)
+        expect(out).to_equal("12 12 3 1 123 12 1 1 4")
+
+    it "preserves entry snapshots across all prevention shapes on the native lane":
+        step("Compile and execute all 9 prevention alias shapes natively")
+        val (out, code) = run_native(PREVENTION_SRC)
+        expect(code).to_equal(0)
+        expect(out).to_equal("12 12 3 1 123 12 1 1 4")
