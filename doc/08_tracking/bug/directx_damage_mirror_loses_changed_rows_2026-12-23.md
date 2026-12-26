@@ -25,7 +25,7 @@ code writes through the field; the interpreter still takes the mirror, writes an
 
 - `directx_damage_mirror_spec.spl`, native Windows program (rc.71 with the local workaround patches): 0 of 2
   cases pass before the fix (the old colour is still there), 2 of 2 after it.
-- `directx_damage_mirror_spec.spl`, Windows x86_64 seed (`--mode=interpreter`, source `4b545a5caf7ca8b06624cf24cf2285aebaa50131`, seed sha256 `9fe7046adce7afbb88b8e664f325a12eaabf7f2f2d53144136904ad00d4c4f4d`): 4 of 4 cases pass (exit 0, 4.4s) on 2026-12-26.
+- `directx_damage_mirror_spec.spl`, Windows x86_64 seed (`--mode=interpreter`, source `4b545a5caf7ca8b06624cf24cf2285aebaa50131`, seed sha256 `9fe7046adce7afbb88b8e664f325a12eaabf7f2f2d53144136904ad00d4c4f4d`): 4 of 4 cases pass (exit 0, 4.4s) on 2026-12-26 (2 regression cases for clipping and empty/undersized patches were added after the rc.71 run).
 
 ## Remaining
 
