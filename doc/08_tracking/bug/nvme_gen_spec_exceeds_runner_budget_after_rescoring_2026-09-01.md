@@ -1,6 +1,6 @@
 # Three nvme_gen_* specs exceed the test-runner per-file budget
 
-Status: wait-verify
+Status: verification_pending (2026-12-26 ARM64 thor: nvme_gen_budget_prevention_spec 6/6, seed_timeout_directive_spec 1/1, task_pool_fail_closed_check TASK POOL CLOSED OK; awaiting admitted Stage 3 self-hosted native compiler re-run of nvme_gen_status_code_reporting_spec.spl)
 Scope: `test/03_system/app/nvme_firmware/generated/` (generated; do not hand-edit).
 Owner of the fix: whoever owns the binding set in `src/app/nvme_spec_import/obligations.spl`.
 
