@@ -1445,6 +1445,9 @@ impl NativeProjectBuilder {
         }
 
         let cached_count = cached_objects.len();
+        // `slice_index` is only needed to compute dirty-set cache keys above;
+        // release the closure-wide interface graph before compilation starts.
+        drop(slice_index);
         if rust_trace {
             eprintln!(
                 "[native-rust-trace] step 4 dirty set: cached={} to_compile={} use_incremental={} in {:.3}s",
@@ -1494,16 +1497,15 @@ impl NativeProjectBuilder {
         } else {
             self.compile_entries_sequential(&to_compile, &temp_dir_path, &canonical_entry, &imports)
         };
+        drop(to_compile);
         if self.config.parallel {
             rayon::broadcast(|_| {
                 compiler::clear_thread_local_compile_worker();
-                crate::interpreter::clear_parsed_source_cache();
-                crate::mem_trace::release_thread_heap();
+                compiler::clear_thread_local_compile_caches();
             });
         }
         compiler::clear_thread_local_compile_worker();
-        crate::interpreter::clear_parsed_source_cache();
-        crate::mem_trace::release_thread_heap();
+        compiler::clear_thread_local_compile_caches();
         crate::mem_trace::snapshot("native-build: after compile");
         let compile_time = compile_start.elapsed();
         if rust_trace {

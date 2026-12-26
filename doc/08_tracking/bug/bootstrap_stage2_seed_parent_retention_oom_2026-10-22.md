@@ -1,7 +1,7 @@
 # Bug: seed native-build parent retains ~28 MiB per compiled file; Windows stage2 OOMs on 32 GiB hosts
 
 Date: 2026-10-22
-Status: open
+Status: verification_pending
 Lane: work/phase1-mcp-redeploy-20261021 (fresh worktree on origin/release_phase3, base 3b02fed6a0c)
 Host: DESKTOP-5A4V03J, Windows 10 / Git Bash, x86_64-pc-windows-gnu, 12 CPUs, 33,195,332 KiB RAM
 Producer: phase-1 seed (Rust, nightly-2026-09-15, cranelift), `native-build --mode dynload --entry src/app/cli/bootstrap_main.spl`
