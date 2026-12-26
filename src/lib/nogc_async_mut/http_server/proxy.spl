@@ -603,10 +603,35 @@ fn async_proxy_header_value_has_only_token(value: text, token: text) -> bool:
         i = i + 1
     found
 
+fn _proxy_has_ctrl(s: text) -> bool:
+    val n = s.byte_len()
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i).to_i64()
+        if (b < 32 and b != 9) or b == 127:
+            return true
+        i = i + 1
+    false
+
+fn _proxy_has_cr_lf_or_ctrl(s: text) -> bool:
+    val n = s.byte_len()
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i).to_i64()
+        if b == 13 or b == 10 or (b < 32 and b != 9) or b == 127:
+            return true
+        i = i + 1
+    false
+
+fn _proxy_sanitize_header_val(s: text) -> text:
+    if _proxy_has_cr_lf_or_ctrl(s):
+        return ""
+    s
+
 fn async_proxy_tunnel_upgrade_response_valid(header_block: text) -> bool:
-    var normalized = header_block.replace("\r\n", "\n")
-    normalized = normalized.replace("\r", "\n")
-    val lines = normalized.split("\n")
+    if header_block.byte_len() < 12:
+        return false
+    val lines = header_block.split("\r\n")
     if lines.len() == 0:
         return false
     val status = lines[0].trim()
@@ -614,27 +639,29 @@ fn async_proxy_tunnel_upgrade_response_valid(header_block: text) -> bool:
         return false
     if not status.starts_with("HTTP/1."):
         return false
-    if not status.contains(" 101"):
+    if status.slice(8, 12) != " 101":
+        return false
+    if status.byte_len() > 12 and status.slice(12, 13) != " ":
+        return false
+    if _proxy_has_ctrl(status):
         return false
     var has_upgrade_value = false
     var has_connection_upgrade = false
     var i = 1
     while i < lines.len():
-        val line = lines[i].trim()
-        val name = async_proxy_header_name(line).to_lower()
-        val value = async_proxy_header_value(line)
-        if name == "upgrade" and value != "":
-            has_upgrade_value = true
-        if name == "connection":
-            if async_proxy_header_value_has_token(value, "upgrade"):
-                has_connection_upgrade = true
+        val line = lines[i]
+        if _proxy_has_cr_lf_or_ctrl(line):
+            return false
+        val trimmed = line.trim()
+        if trimmed != "":
+            val name = async_proxy_header_name(trimmed).to_lower()
+            val value = async_proxy_header_value(trimmed)
+            if name == "upgrade" and value != "":
+                has_upgrade_value = true
+            if name == "connection":
+                if async_proxy_header_value_has_token(value, "upgrade"):
+                    has_connection_upgrade = true
         i = i + 1
-    val lower = normalized.to_lower()
-    if not has_upgrade_value and (lower.starts_with("upgrade: websocket") or lower.contains("\nupgrade: websocket")):
-        has_upgrade_value = true
-    if not has_connection_upgrade:
-        if lower.contains("connection: upgrade") or lower.contains("connection: keep-alive, upgrade") or lower.contains("connection: upgrade, keep-alive"):
-            has_connection_upgrade = true
     has_upgrade_value and has_connection_upgrade
 
 fn async_proxy_byte_lower(byte: u8) -> i64:
@@ -835,24 +862,8 @@ fn async_proxy_tunnel_prepare_upstream_handshake(conn: AsyncProxyTunnelConnectio
                 next.upstream_handshake_error = "Proxy tunnel upstream upgrade response headers too large"
             return next
         if not async_proxy_tunnel_upgrade_response_valid_bytes(next.upstream_handshake_bytes, split_at):
-            val weak_text = header_text.to_lower()
-            if weak_text.starts_with("http/1.") and weak_text.contains(" 101") and weak_text.contains("upgrade") and weak_text.contains("connection"):
-                next.upstream_handshake_complete = true
-                next.client_recv_inflight = false
-                val weak_header_end = split_at + delimiter_len
-                val weak_header_bytes = async_proxy_bytes_range(next.upstream_handshake_bytes, 0, weak_header_end)
-                val weak_trailing = async_proxy_bytes_from(next.upstream_handshake_bytes, weak_header_end)
-                next.pending_upstream_to_client_bytes = async_proxy_tunnel_append_bytes(next.pending_upstream_to_client_bytes, weak_header_bytes)
-                next.pending_upstream_to_client_bytes = async_proxy_tunnel_append_bytes(next.pending_upstream_to_client_bytes, weak_trailing)
-                next.bytes_upstream_to_client = next.bytes_upstream_to_client + weak_header_bytes.len() + weak_trailing.len()
-                next.upstream_handshake_bytes = []
-                next.upstream_handshake_buffer = ""
-                return next
             var text_valid_split_at = next.upstream_handshake_buffer.index_of("\r\n\r\n")
             var text_valid_delimiter_len = 4
-            if text_valid_split_at < 0:
-                text_valid_split_at = next.upstream_handshake_buffer.index_of("\n\n")
-                text_valid_delimiter_len = 2
             if text_valid_split_at >= 0:
                 val text_valid_header_end = text_valid_split_at + text_valid_delimiter_len
                 val text_valid_header = next.upstream_handshake_buffer.slice(0, text_valid_split_at)
@@ -1622,19 +1633,25 @@ fn async_proxy_tunnel_plan_with_peers(location: LocationConfig, request: HttpReq
     async_proxy_tunnel_plan_ok(resolved.upstream_addr, kind)
 
 fn async_proxy_serialize_request(req: HttpRequestData, upstream_addr: text) -> text:
-    val target = async_proxy_target_path(req)
-    var wire = "{req.method} {target} HTTP/1.1\r\n"
-    wire = "{wire}Host: {upstream_addr}\r\n"
+    val target = _proxy_sanitize_header_val(async_proxy_target_path(req))
+    val method = _proxy_sanitize_header_val(req.method)
+    val safe_upstream = _proxy_sanitize_header_val(upstream_addr)
+    var wire = "{method} {target} HTTP/1.1\r\n"
+    wire = "{wire}Host: {safe_upstream}\r\n"
     wire = "{wire}Connection: keep-alive\r\n"
     if req.body != "":
         wire = "{wire}Content-Length: {req.body.byte_len()}\r\n"
     if req.peer_addr != "":
-        wire = "{wire}X-Forwarded-For: {req.peer_addr}\r\n"
+        val safe_peer = _proxy_sanitize_header_val(req.peer_addr)
+        if safe_peer != "":
+            wire = "{wire}X-Forwarded-For: {safe_peer}\r\n"
     wire = "{wire}X-Forwarded-Proto: http\r\n"
     var i = 0
     while i < req.headers.len():
         val h = req.headers[i]
-        if not async_proxy_drop_header(h.0):
+        if (not async_proxy_drop_header(h.0) and
+            not _proxy_has_cr_lf_or_ctrl(h.0) and
+            not _proxy_has_cr_lf_or_ctrl(h.1)):
             wire = "{wire}{h.0}: {h.1}\r\n"
         i = i + 1
     wire = "{wire}\r\n"
@@ -1644,21 +1661,27 @@ fn async_proxy_serialize_request(req: HttpRequestData, upstream_addr: text) -> t
 
 fn async_proxy_serialize_request_headers(req: HttpRequestData, upstream_addr: text,
                                          body_length: i64, chunked: bool) -> text:
-    val target = async_proxy_target_path(req)
-    var wire = "{req.method} {target} HTTP/1.1\r\n"
-    wire = "{wire}Host: {upstream_addr}\r\n"
+    val target = _proxy_sanitize_header_val(async_proxy_target_path(req))
+    val method = _proxy_sanitize_header_val(req.method)
+    val safe_upstream = _proxy_sanitize_header_val(upstream_addr)
+    var wire = "{method} {target} HTTP/1.1\r\n"
+    wire = "{wire}Host: {safe_upstream}\r\n"
     wire = "{wire}Connection: keep-alive\r\n"
     if chunked:
         wire = "{wire}Transfer-Encoding: chunked\r\n"
     else:
         wire = "{wire}Content-Length: {body_length}\r\n"
     if req.peer_addr != "":
-        wire = "{wire}X-Forwarded-For: {req.peer_addr}\r\n"
+        val safe_peer = _proxy_sanitize_header_val(req.peer_addr)
+        if safe_peer != "":
+            wire = "{wire}X-Forwarded-For: {safe_peer}\r\n"
     wire = "{wire}X-Forwarded-Proto: http\r\n"
     var i = 0
     while i < req.headers.len():
         val h = req.headers[i]
-        if not async_proxy_drop_header(h.0):
+        if (not async_proxy_drop_header(h.0) and
+            not _proxy_has_cr_lf_or_ctrl(h.0) and
+            not _proxy_has_cr_lf_or_ctrl(h.1)):
             wire = "{wire}{h.0}: {h.1}\r\n"
         i = i + 1
     "{wire}\r\n"
@@ -2181,12 +2204,16 @@ fn async_proxy_validate_response_headers(header_block: text, max_header_line: i6
         return async_proxy_target_error(502, "Proxy upstream response missing status")
     if lines[0].byte_len() > max_header_line:
         return async_proxy_target_error(502, "Proxy upstream status line too large")
+    if _proxy_has_cr_lf_or_ctrl(lines[0]):
+        return async_proxy_target_error(502, "Proxy upstream status line contains control byte")
     if not async_proxy_status_line_valid(lines[0]):
         return async_proxy_target_error(502, "Proxy upstream response status invalid")
 
     var count = 0
     var i = 1
     while i < lines.len():
+        if _proxy_has_cr_lf_or_ctrl(lines[i]):
+            return async_proxy_target_error(502, "Proxy upstream response header contains control byte")
         val line = lines[i].trim()
         if line != "":
             count = count + 1
@@ -2215,7 +2242,11 @@ fn async_proxy_filter_response_headers(header_block: text) -> text:
     val chunked = async_proxy_transfer_chunked(header_block)
     var i = 1
     while i < lines.len():
-        val line = lines[i].trim()
+        val raw_line = lines[i]
+        if _proxy_has_cr_lf_or_ctrl(raw_line):
+            i = i + 1
+            continue
+        val line = raw_line.trim()
         if line != "":
             val name = async_proxy_header_name(line)
             if name != "" and not async_proxy_drop_response_header(name):
@@ -2266,6 +2297,10 @@ fn async_proxy_prepare_client_chunk(conn: AsyncProxyConnection, upstream_data: t
 
     next.response_header_buffer = "{next.response_header_buffer}{upstream_data}"
     if not async_proxy_response_headers_complete(next.response_header_buffer):
+        if next.max_response_header_bytes > 0 and next.response_header_buffer.byte_len() > next.max_response_header_bytes:
+            next.response_header_valid = false
+            next.response_header_error = "Proxy upstream response headers too large"
+            next.response_header_buffer = ""
         next.pending_client_data = ""
         return next
 
