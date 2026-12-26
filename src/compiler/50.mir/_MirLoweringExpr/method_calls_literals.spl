@@ -3221,12 +3221,12 @@ impl MirLowering:
                             self.runtime_elem_value_type[array_cat_local.id] = element
                         case _: ()
             var elem_struct_recorded = false
-            val left_elem_syms = self.array_element_struct_syms.get(metadata_source.id)
-            if left_elem_syms != None:
-                val les = left_elem_syms ?? ""
-                if les != "":
-                    self.array_element_struct_syms[array_cat_local.id] = les
-                    elem_struct_recorded = true
+            var les = self.array_element_struct_syms.get(metadata_source.id) ?? ""
+            if les == "":
+                les = self.array_hof_element_record_owner(metadata_source)
+            if les != "":
+                self.array_element_struct_syms[array_cat_local.id] = les
+                elem_struct_recorded = true
             if not elem_struct_recorded:
                 if val elem_hir = resolved_element:
                     match elem_hir.kind:
@@ -3841,32 +3841,47 @@ impl MirLowering:
         # extent: the new array may be shorter or empty. As in array-copy
         # lowering, keep HirType aggregates inside this owner's metadata.
         self.copy_local_hir_type_metadata(receiver_local.id, result.id)
-        var index = 0
-        while index < self.local_hir_type_ids.len():
+        var copied_elem_hir: HirType? = None
+        var index = self.local_hir_type_ids.len() - 1
+        while index >= 0:
             if self.local_hir_type_ids[index] == result.id:
-                val source_type: HirType = self.local_hir_type_values[index]
+                var source_type: HirType = self.local_hir_type_values[index]
+                match source_type.kind:
+                    case HirTypeKind.Ref(inner_src, _): source_type = inner_src
+                    case _: ()
                 match source_type.kind:
                     case HirTypeKind.Array(element, _):
                         self.local_hir_type_values[index] = HirType(
                             kind: HirTypeKind.Array(element, None), span: source_type.span)
+                        copied_elem_hir = Some(element)
                     case HirTypeKind.Slice(element):
                         self.local_hir_type_values[index] = HirType(
                             kind: HirTypeKind.Array(element, None), span: source_type.span)
+                        copied_elem_hir = Some(element)
                     case _: ()
                 break
-            index = index + 1
-        if val element_type = self.noted_runtime_elem_type(receiver_local):
-            self.runtime_elem_value_type[result.id] = element_type
-        elif val array_type = self.local_mir_type_of(receiver_local):
-            match array_type.kind:
-                case MirTypeKind.Array(element, _):
-                    self.runtime_elem_value_type[result.id] = element
-                case MirTypeKind.Slice(element):
-                    self.runtime_elem_value_type[result.id] = element
-                case _: ()
-        val element_owner = self.array_element_struct_syms.get(receiver_local.id)
-        if (element_owner ?? "") != "":
-            self.array_element_struct_syms[result.id] = element_owner ?? ""
+            index = index - 1
+        if self.inferred_array_elem_state.contains(receiver_local.id):
+            self.inferred_array_elem_state[result.id] = self.inferred_array_elem_state[receiver_local.id]
+        val noted_elem = self.noted_runtime_elem_type(receiver_local)
+        if val elem_hir = copied_elem_hir:
+            self.note_enum_array_element_metadata_v1(result.id, elem_hir)
+        if val element_type = noted_elem:
+            if not self.runtime_elem_value_type.contains(result.id) or element_type.kind != MirTypeKind.I64:
+                self.runtime_elem_value_type[result.id] = element_type
+        elif not self.runtime_elem_value_type.contains(result.id):
+            if val array_type = self.local_mir_type_of(receiver_local):
+                match array_type.kind:
+                    case MirTypeKind.Array(element, _):
+                        self.runtime_elem_value_type[result.id] = element
+                    case MirTypeKind.Slice(element):
+                        self.runtime_elem_value_type[result.id] = element
+                    case _: ()
+        var element_owner = self.array_element_struct_syms.get(receiver_local.id) ?? ""
+        if element_owner == "":
+            element_owner = self.array_hof_element_record_owner(receiver_local)
+        if element_owner != "":
+            self.array_element_struct_syms[result.id] = element_owner
 
     me receiver_declared_or_result_type(receiver: HirExpr, receiver_local: LocalId) -> HirType?:
         """Declared type of a variable receiver, else the remembered HIR type
@@ -7967,12 +7982,14 @@ impl MirLowering:
                         if val copied_array = self.maybe_copy_array_value(unresolved_receiver_local, copy_type, true):
                             return copied_array
                     if method == "map" and args.len() == 1:
+                        self.note_array_hof_receiver_hir_v1(receiver, unresolved_receiver_local)
                         match self.optional_element_callback_v1(unresolved_receiver_local, args[0].value).kind:
                             case Lambda(map_params, map_body, _):
                                 if map_params.len() == 1:
                                     return self.lower_array_map(unresolved_receiver_local, self.hof_elem_type_v1(receiver, unresolved_receiver_local), map_params, map_body)
                             case _: ()
                     if method == "filter" and args.len() == 1:
+                        self.note_array_hof_receiver_hir_v1(receiver, unresolved_receiver_local)
                         if val typed_filter = self.try_lower_array_f64_filter_v1(unresolved_receiver_local, args[0].value):
                             return typed_filter
                         val filter_elem_type = self.hof_elem_type_v1(receiver, unresolved_receiver_local)
@@ -8000,6 +8017,7 @@ impl MirLowering:
                     # The 0-arg SIMD `Mask.any()` keeps its own dispatch: this
                     # arm requires the one closure argument.
                     if (method == "any" or method == "all") and args.len() == 1:
+                        self.note_array_hof_receiver_hir_v1(receiver, unresolved_receiver_local)
                         val any_all_elem_type = self.hof_elem_type_v1(receiver, unresolved_receiver_local)
                         if self.hof_elem_needs_type_v1(any_all_elem_type) and self.hof_callback_in_place_v1(args[0].value, 1):
                             return self.lower_array_any_all(unresolved_receiver_local, any_all_elem_type, args[0].value, None, method == "any")
@@ -10111,6 +10129,15 @@ impl MirLowering:
             )))
         ), call_origin: MirCallOrigin.Runtime)
 
+    me note_array_hof_receiver_hir_v1(receiver: HirExpr, arr: LocalId):
+        """Ensure an array HOF receiver local has its declared element HIR
+        metadata attached when it was only available on the HIR receiver expr."""
+        if self.find_local_hir_type(arr.id).is_none():
+            if val rec_elem_hir = self.builtin_array_elem_hir_type(receiver, arr):
+                self.remember_local_hir_type(arr.id, HirType(kind: HirTypeKind.Array(rec_elem_hir, None), span: receiver.span), 0, 0)
+                if not self.array_element_struct_syms.has(arr.id):
+                    self.note_enum_array_element_metadata_v1(arr.id, rec_elem_hir)
+
     me hof_elem_is_tuple_v1(elem_type: MirType) -> bool:
         """True for a non-string tuple element. `Str` lowers to
         `Tuple([Ptr(U8), U64])`, which is a string, not a native tuple pointer."""
@@ -10649,6 +10676,11 @@ impl MirLowering:
         val result_arr = new_call ?? b_new.new_temp(array_type)
         self.builder = b_new
         self.note_resized_array_metadata(arr, result_arr)
+        if elem_type.kind != MirTypeKind.I64:
+            if not self.runtime_elem_value_type.contains(result_arr.id):
+                self.runtime_elem_value_type[result_arr.id] = elem_type
+            elif self.runtime_elem_value_type[result_arr.id].kind == MirTypeKind.I64:
+                self.runtime_elem_value_type[result_arr.id] = elem_type
 
         var b_init = self.builder
         val counter = b_init.new_local(None, loop_ty, LocalKind.Var)
@@ -10683,8 +10715,12 @@ impl MirLowering:
 
         var pred_raw: LocalId = 0
         if val inline_predicate = in_place:
-            val inline_elem = self.decode_runtime_value(elem_word, elem_type)
-            self.hof_remember_inline_tuple_hir_v1(arr, inline_elem, elem_type)
+            val inline_owner = self.array_hof_element_record_owner(arr)
+            val is_pointer_elem = inline_owner != "" or self.hof_element_is_pointer_word_v1(arr, elem_type)
+            val inline_elem = if is_pointer_elem and self.mir_type_is_integer(elem_type): elem_word else: self.decode_runtime_value(elem_word, elem_type)
+            if inline_owner != "":
+                self.struct_value_syms[inline_elem.id] = inline_owner
+            self.hof_remember_inline_element_hir_v1(arr, inline_elem, elem_type)
             pred_raw = self.hof_inline_predicate_v1(inline_predicate, inline_elem)
         elif has_pred_value:
             pred_raw = self.emit_function_value_call(pred_value, [mir_operand_copy(elem_raw)],
