@@ -68,6 +68,22 @@ fn instance_method_checks_arity_and_respects_defaults_and_self() {
         "class Box:\n    var base: i64 = 0\n    fn add(a: i64, b: i64 = 5) -> i64:\n        self.base + a + b\nfn main() -> i64:\n    var bx = Box(base: 0)\n    bx.add(1) + bx.add(1, 2)\n",
     )
     .expect("valid method default calls should lower");
+
+    parse_and_lower_lenient(
+        "class Box:\n    var base: i64 = 0\n    fn add(a: i64, b: i64 = 5) -> i64:\n        self.base + a + b\nfn main() -> i64:\n    var bx = Box(base: 0)\n    Box.add(bx, 1, 2)\n",
+    )
+    .expect("unbound instance method call with explicit self should lower");
+
+    let err_unbound_many = parse_and_lower_lenient(
+        "class Box:\n    var base: i64 = 0\n    fn add(a: i64, b: i64 = 5) -> i64:\n        self.base + a + b\nfn main() -> i64:\n    var bx = Box(base: 0)\n    Box.add(bx, 1, 2, 3)\n",
+    )
+    .expect_err("unbound instance method call with too many args must fail");
+    assert!(
+        err_unbound_many
+            .to_string()
+            .contains("accepts at most 2 argument(s), but 3 were provided"),
+        "unexpected error: {err_unbound_many}"
+    );
 }
 
 #[test]

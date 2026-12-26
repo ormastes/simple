@@ -370,25 +370,39 @@ impl Lowerer {
         if args.iter().all(|arg| arg.name.is_none()) {
             let owner_bare = class_name.rsplit('.').next().unwrap_or(class_name);
             let bare_key = format!("{owner_bare}.{method}");
+            let is_static = self.static_method_names.contains(&qualified_name)
+                || self.static_method_names.contains(&bare_key);
             let params = self.fn_param_defaults.get(&qualified_name)
                 .or_else(|| self.global_method_param_defaults.as_ref().and_then(|defs| defs.get(&qualified_name)))
                 .or_else(|| self.fn_param_defaults.get(&bare_key))
                 .or_else(|| self.global_method_param_defaults.as_ref().and_then(|defs| defs.get(&bare_key)))
                 .cloned();
-            if let Some(ref params) = params {
-                self.fill_omitted_default_args(&qualified_name, params, &mut args_hir, ctx)?;
+            if is_static {
+                if let Some(ref params) = params {
+                    self.fill_omitted_default_args(&qualified_name, params, &mut args_hir, ctx)?;
+                }
             }
             let names = self.method_param_names.get(&qualified_name)
                 .or_else(|| self.method_param_names.get(&bare_key));
             if let Some(names) = names.filter(|n| !n.is_empty()) {
                 let has_spread = args.iter().any(|a| matches!(a.value, ast::Expr::Spread(_)));
-                Self::check_positional_call_arity(
-                    &qualified_name,
-                    names,
-                    params.as_deref(),
-                    args_hir.len(),
-                    has_spread,
-                )?;
+                let provided_len = if is_static {
+                    Some(args_hir.len())
+                } else if !args_hir.is_empty() {
+                    // Unbound instance method call (`T.m(recv, ...)`): first arg is `self`.
+                    Some(args_hir.len() - 1)
+                } else {
+                    None
+                };
+                if let Some(provided_len) = provided_len {
+                    Self::check_positional_call_arity(
+                        &qualified_name,
+                        names,
+                        params.as_deref(),
+                        provided_len,
+                        has_spread,
+                    )?;
+                }
             }
         } else if !args.iter().any(|arg| matches!(arg.value, ast::Expr::Spread(_))) {
             let owner = class_name.rsplit('.').next().unwrap_or(class_name).to_string();

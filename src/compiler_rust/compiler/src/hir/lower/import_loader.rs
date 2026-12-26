@@ -2553,16 +2553,18 @@ impl Lowerer {
             // aliases private. A load on behalf of the module being lowered
             // (its own `use`, or a facade re-export it requested) must still
             // bind them. Idempotent when the cached load already did.
-            if self.dependency_import_depth == 0 {
-                let mut aliases = Vec::new();
-                Self::aliased_import_pairs(target, &mut aliases);
+            if self.dependency_import_depth == 0 || self.qualified_import_functions.is_some() {
                 if let Some(imported_module) = parsed_imported_module(&resolved.path) {
-                    if !aliases.is_empty() {
-                        let previous_selection = std::mem::replace(&mut self.private_extern_selection, private_selection);
-                        self.materialize_import_aliases(&imported_module.items, target, &resolved.path);
-                        self.private_extern_selection = previous_selection;
+                    if self.dependency_import_depth == 0 {
+                        let mut aliases = Vec::new();
+                        Self::aliased_import_pairs(target, &mut aliases);
+                        if !aliases.is_empty() {
+                            let previous_selection = std::mem::replace(&mut self.private_extern_selection, private_selection);
+                            self.materialize_import_aliases(&imported_module.items, target, &resolved.path);
+                            self.private_extern_selection = previous_selection;
+                        }
                     }
-                    self.record_top_level_qualified_fn_param_rows(&imported_module.items, target, module_path);
+                    self.record_top_level_qualified_fn_param_rows(&imported_module.items, target, module_path, &resolved.path);
                 }
             }
             return Ok(());
@@ -2689,8 +2691,8 @@ impl Lowerer {
                     }
                 }
             }
-            if self.dependency_import_depth == 0 {
-                self.record_top_level_qualified_fn_param_rows(&imported_module.items, target, module_path);
+            if self.dependency_import_depth == 0 || self.qualified_import_functions.is_some() {
+                self.record_top_level_qualified_fn_param_rows(&imported_module.items, target, module_path, &resolved.path);
             }
 
             if imported_count == 0 && resolved.path.file_name().is_some_and(|name| name == "__init__.spl") {
@@ -2734,25 +2736,52 @@ impl Lowerer {
         items: &[Node],
         target: &ImportTarget,
         module_path: &ModulePath,
+        declaration_file: &Path,
     ) {
-        let prefix = module_path.segments.join(".");
+        let effective_path = Self::resolve_import_target_module_path(module_path, target).filter(|candidate| {
+            declaration_file
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|stem| candidate.segments.last().map(String::as_str) == Some(stem))
+        });
+        let path_segments: &[String] = effective_path
+            .as_ref()
+            .map(|p| p.segments.as_slice())
+            .unwrap_or(&module_path.segments);
+        let prefix = path_segments.join(".");
+        let mangled_prefix = path_segments.join("__");
+        let mut aliases = Vec::new();
+        Self::aliased_import_pairs(target, &mut aliases);
+        let mut own_consts: Option<super::module_lowering::ConstLiteralCensus> = None;
         for item in items {
             let Node::Function(f) = item else { continue };
             let direct_import = self.should_import_symbol(&f.name, target);
             let qualified = (!prefix.is_empty()).then(|| format!("{}.{}", prefix, f.name));
-            let short_qualified = module_path
-                .segments
+            let short_qualified = path_segments
                 .last()
                 .map(|short| format!("{}.{}", short, f.name));
-            let qualified_mapped = self.qualified_import_functions.as_ref().is_some_and(|functions| {
-                qualified.as_ref().is_some_and(|q| functions.contains_key(q))
-                    || short_qualified.as_ref().is_some_and(|sq| functions.contains_key(sq))
+            let alias_qualified: Vec<String> = aliases
+                .iter()
+                .map(|(_, alias)| format!("{}.{}", alias, f.name))
+                .collect();
+            let mangled_by_path = (!mangled_prefix.is_empty()).then(|| format!("{}__{}", mangled_prefix, f.name));
+            let mangled_by_path_mapped = self.qualified_import_functions.as_ref().is_some_and(|functions| {
+                mangled_by_path
+                    .as_ref()
+                    .is_some_and(|mp| functions.values().any(|v| v == mp))
             });
+            let qualified_mapped = mangled_by_path_mapped
+                || self.qualified_import_functions.as_ref().is_some_and(|functions| {
+                    qualified.as_ref().is_some_and(|q| functions.contains_key(q))
+                        || short_qualified.as_ref().is_some_and(|sq| functions.contains_key(sq))
+                        || alias_qualified.iter().any(|aq| functions.contains_key(aq))
+                });
             if !direct_import && !qualified_mapped {
                 continue;
             }
             let (type_row, opt_row, trait_row) =
                 Self::imported_param_rows_with_traits(&f.params, &Self::collect_trait_names(items));
+            let mut param_keys: Vec<String> = Vec::new();
             if direct_import && !self.own_declared_function_names.contains(&f.name) {
                 if let Some(mangled) = self
                     .qualified_import_functions
@@ -2760,30 +2789,74 @@ impl Lowerer {
                     .and_then(|functions| functions.get(&f.name))
                     .cloned()
                 {
-                    self.merge_fn_param_signature_rows(mangled, &type_row, &opt_row, &trait_row);
+                    self.merge_fn_param_signature_rows(mangled.clone(), &type_row, &opt_row, &trait_row);
+                    param_keys.push(mangled);
                 }
             }
-            if let Some(q) = qualified {
+            if let Some(q) = qualified.clone() {
                 self.merge_fn_param_signature_rows(q.clone(), &type_row, &opt_row, &trait_row);
+                param_keys.push(q.clone());
                 if let Some(mangled) = self
                     .qualified_import_functions
                     .as_ref()
                     .and_then(|functions| functions.get(&q))
                     .cloned()
                 {
-                    self.merge_fn_param_signature_rows(mangled, &type_row, &opt_row, &trait_row);
+                    self.merge_fn_param_signature_rows(mangled.clone(), &type_row, &opt_row, &trait_row);
+                    param_keys.push(mangled);
                 }
-                if let Some(short_key) = short_qualified.filter(|sq| sq != &q) {
-                    self.merge_fn_param_signature_rows(short_key.clone(), &type_row, &opt_row, &trait_row);
-                    if let Some(mangled) = self
-                        .qualified_import_functions
-                        .as_ref()
-                        .and_then(|functions| functions.get(&short_key))
-                        .cloned()
-                    {
-                        self.merge_fn_param_signature_rows(mangled, &type_row, &opt_row, &trait_row);
-                    }
+            }
+            if let Some(short_key) = short_qualified.filter(|sq| qualified.as_deref() != Some(sq.as_str())) {
+                self.merge_fn_param_signature_rows(short_key.clone(), &type_row, &opt_row, &trait_row);
+                param_keys.push(short_key.clone());
+                if let Some(mangled) = self
+                    .qualified_import_functions
+                    .as_ref()
+                    .and_then(|functions| functions.get(&short_key))
+                    .cloned()
+                {
+                    self.merge_fn_param_signature_rows(mangled.clone(), &type_row, &opt_row, &trait_row);
+                    param_keys.push(mangled);
                 }
+            }
+            for aq in alias_qualified {
+                self.merge_fn_param_signature_rows(aq.clone(), &type_row, &opt_row, &trait_row);
+                param_keys.push(aq.clone());
+                if let Some(mangled) = self
+                    .qualified_import_functions
+                    .as_ref()
+                    .and_then(|functions| functions.get(&aq))
+                    .cloned()
+                {
+                    self.merge_fn_param_signature_rows(mangled.clone(), &type_row, &opt_row, &trait_row);
+                    param_keys.push(mangled);
+                }
+            }
+            if mangled_by_path_mapped {
+                if let Some(mp) = mangled_by_path {
+                    self.merge_fn_param_signature_rows(mp.clone(), &type_row, &opt_row, &trait_row);
+                    param_keys.push(mp);
+                }
+            }
+            let census = own_consts.get_or_insert_with(|| super::module_lowering::const_literal_census(items));
+            let defaults = self.resolve_imported_call_site_defaults(
+                items,
+                census,
+                Some(declaration_file),
+                &f.params,
+            );
+            let names: Vec<String> = if f.params.iter().any(|p| p.variadic) {
+                Vec::new()
+            } else {
+                f.params.iter().map(|p| p.name.clone()).collect()
+            };
+            for key in param_keys {
+                self.fn_param_defaults
+                    .entry(key.clone())
+                    .or_insert_with(|| defaults.clone());
+                self.fn_param_names
+                    .entry(key)
+                    .or_insert_with(|| names.clone());
             }
         }
     }

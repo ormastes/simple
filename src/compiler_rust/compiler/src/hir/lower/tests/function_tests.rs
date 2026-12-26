@@ -1136,3 +1136,169 @@ fn probe(tr: Runner, o: Soft?) -> i64:
         "tr.run_trait(o) must narrow to Soft even when Backend is not imported"
     );
 }
+
+#[test]
+fn module_call_binds_named_args_and_defaults_in_separate_compilation_lane() {
+    use crate::hir::{HirExprKind, HirStmt};
+    use crate::module_resolver::ModuleResolver;
+    use simple_parser::Parser;
+
+    const FIVE: &str = r#"
+const DEFAULT_B: i64 = 7
+
+pub fn pair(a: i64, b: i64) -> i64:
+    a * 10 + b
+
+pub fn opt(a: i64, b: i64 = 7) -> i64:
+    a * 10 + b
+
+pub fn opt_const(a: i64, b: i64 = DEFAULT_B) -> i64:
+    a * 10 + b
+
+pub fn triple(a: i64, b: i64 = 2, c: i64 = 3) -> i64:
+    a * 100 + b * 10 + c
+"#;
+
+    let lower_separate = |modules: &[(&str, &str)], main: &str, use_map: HashMap<String, String>| {
+        crate::fs_probe::clear_fs_probe_cache();
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let pkg = src.join("pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+        for (name, source) in modules {
+            std::fs::write(pkg.join(format!("{name}.spl")), source).unwrap();
+        }
+        let main_path = pkg.join("main.spl");
+        std::fs::write(&main_path, main).unwrap();
+        let ast = Parser::new(main).parse().map_err(|e| format!("parse: {e}"))?;
+        let resolver = ModuleResolver::new(dir.path().to_path_buf(), src);
+        let mut lowerer = Lowerer::with_module_resolver(resolver, main_path);
+        lowerer.set_strict_mode(false);
+        lowerer.set_lenient_types(true);
+        lowerer.set_qualified_import_functions(Arc::new(use_map));
+        lowerer.lower_module(&ast).map_err(|e| format!("{e}"))
+    };
+
+    let call_int_args = |module: &crate::hir::HirModule, fn_name: &str| -> Vec<i64> {
+        let f = module
+            .functions
+            .iter()
+            .find(|f| f.name == fn_name)
+            .unwrap_or_else(|| panic!("missing fn {fn_name}"));
+        for stmt in &f.body {
+            if let HirStmt::Expr(expr) | HirStmt::Return(Some(expr)) = stmt {
+                if let HirExprKind::Call { args, .. } = &expr.kind {
+                    return args
+                        .iter()
+                        .map(|a| match a.kind {
+                            HirExprKind::Integer(v) => v,
+                            ref other => panic!("expected integer arg in {fn_name}, got {other:?}"),
+                        })
+                        .collect();
+                }
+            }
+        }
+        panic!("no Call stmt found in {fn_name}: {:?}", f.body);
+    };
+
+    let five_map = HashMap::from([
+        ("five.pair".to_string(), "pkg__five__pair".to_string()),
+        ("five.opt".to_string(), "pkg__five__opt".to_string()),
+        ("five.opt_const".to_string(), "pkg__five__opt_const".to_string()),
+        ("five.triple".to_string(), "pkg__five__triple".to_string()),
+    ]);
+    let mod_five = lower_separate(
+        &[("five", FIVE)],
+        r#"use pkg.five
+
+fn c_pair() -> i64:
+    five.pair(b: 2, a: 1)
+
+fn c_opt() -> i64:
+    five.opt(1)
+
+fn c_opt_const() -> i64:
+    five.opt_const(1)
+
+fn c_triple() -> i64:
+    five.triple(c: 8, a: 4)
+"#,
+        five_map.clone(),
+    )
+    .expect("separate use pkg.five must lower");
+    assert_eq!(call_int_args(&mod_five, "c_pair"), vec![1, 2]);
+    assert_eq!(call_int_args(&mod_five, "c_opt"), vec![1, 7]);
+    assert_eq!(call_int_args(&mod_five, "c_opt_const"), vec![1, 7]);
+    assert_eq!(call_int_args(&mod_five, "c_triple"), vec![4, 2, 8]);
+
+    let alias_map = HashMap::from([
+        ("f.pair".to_string(), "pkg__five__pair".to_string()),
+        ("f.opt".to_string(), "pkg__five__opt".to_string()),
+    ]);
+    let mod_alias = lower_separate(
+        &[("five", FIVE)],
+        r#"use pkg.five as f
+
+fn c_pair() -> i64:
+    f.pair(b: 2, a: 1)
+
+fn c_opt() -> i64:
+    f.opt(1)
+"#,
+        alias_map,
+    )
+    .expect("separate use pkg.five as f must lower");
+    assert_eq!(call_int_args(&mod_alias, "c_pair"), vec![1, 2]);
+    assert_eq!(call_int_args(&mod_alias, "c_opt"), vec![1, 7]);
+
+    let facade_map = HashMap::from([
+        ("facade.pair".to_string(), "pkg__five__pair".to_string()),
+        ("facade.opt".to_string(), "pkg__five__opt".to_string()),
+    ]);
+    let mod_facade = lower_separate(
+        &[
+            ("five", FIVE),
+            ("facade", "export use pkg.five.{pair, opt}\n"),
+        ],
+        r#"use pkg.facade
+
+fn c_pair() -> i64:
+    facade.pair(b: 2, a: 1)
+
+fn c_opt() -> i64:
+    facade.opt(1)
+"#,
+        facade_map,
+    )
+    .expect("separate use pkg.facade must lower");
+    assert_eq!(call_int_args(&mod_facade, "c_pair"), vec![1, 2]);
+    assert_eq!(call_int_args(&mod_facade, "c_opt"), vec![1, 7]);
+
+    assert!(
+        lower_separate(
+            &[("five", FIVE)],
+            "use pkg.five\nfn main() -> i64:\n    five.pair(a: 1)\n",
+            five_map.clone(),
+        )
+        .is_err(),
+        "missing required named arg must fail in separate compilation"
+    );
+    assert!(
+        lower_separate(
+            &[("five", FIVE)],
+            "use pkg.five\nfn main() -> i64:\n    five.pair(a: 1, c: 2)\n",
+            five_map.clone(),
+        )
+        .is_err(),
+        "unknown named arg must fail in separate compilation"
+    );
+    assert!(
+        lower_separate(
+            &[("five", FIVE)],
+            "use pkg.five\nfn main() -> i64:\n    five.pair(1, 2, 3)\n",
+            five_map,
+        )
+        .is_err(),
+        "excess positional arg must fail in separate compilation"
+    );
+}
