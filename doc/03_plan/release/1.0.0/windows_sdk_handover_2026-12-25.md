@@ -22,7 +22,7 @@ gate adds a fix, a review and at least one more run.
 | 3 | New tools release | Not started | Dispatch `platform-wide-tools-rc.yml` as in item 3, when no other run waits (TODO 1596) |
 | 4 | SDK release | Blocked by 2 and 3 | Dispatch `sdk-release.yml` |
 | 5 | Download test on Windows | Blocked by 4 | See item 5 below |
-| 6 | Second review of the README and logo changes (#18849, #18906) | Partly done | Look at the logo and the rendered page (TODO 1599) |
+| 6 | Second review of the README and logo changes (#18849, #18906) | Complete | Logo and rendered page reviewed 2026-12-26; no findings (TODO 1599) |
 
 ## Owner decisions (2026-12-25)
 
@@ -129,8 +129,12 @@ first. None was waiting or running at 09:40 KST on 2026-12-26.
 
 ## Item 6: README and logo
 
-The README changes were read again and every local link in them exists. The logo files and the
-rendered page were not looked at.
+The README changes were read again and every local link in them exists. On 2026-12-26,
+the second review inspected `assets/brand/simple-iceman.svg` directly and used Playwright
+Chromium to view both the standalone SVG and the rendered `release/1.0.0#readme` page.
+The logo is intact and legible; the centered logo, title, tagline, four-badge row, links,
+and Quick Start content render without clipping, overlap, or broken-image placeholders.
+No P0/P1 or other review findings remain.
 
 ## Parked work
 
