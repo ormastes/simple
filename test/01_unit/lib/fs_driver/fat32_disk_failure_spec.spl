@@ -260,6 +260,36 @@ describe "FAT32 on a disk that fails":
                     val left = [_df_content(again, "/A.TXT"), _df_content(again, target)]
                     expect(left.contains(1065)).to_equal(true)
 
+    it "never says clean in the FAT that a mount reads when the other FAT does not":
+        # The clean mark is bit 3 of byte 7. A write fails before or after it
+        # reached the disk; only the last step can fail in a change that reports success.
+        for change in ["replace", "rename"]:
+            var seen = 0
+            for kind in [1, 2]:
+                for at in 0..16:
+                    val _made = _df_two_files()
+                    _df_add_fs_info()
+                    var core = _df_mount()
+                    val target = if change == "replace": "/SUB/B.TXT" else: "/SUB/C.TXT"
+                    _df_break(kind, at)
+                    val outcome = if change == "replace": core.replace("/A.TXT", target) else: core.rename("/A.TXT", target)
+                    _df_good_again()
+                    val read_first = (_df_sectors[DF_FAT][7] & 8u8) != 0u8
+                    val other = (_df_sectors[DF_FAT + 2][7] & 8u8) != 0u8
+                    expect("{change} {kind} {at}: {read_first and not other}").to_equal("{change} {kind} {at}: false")
+                    if outcome.is_ok() and not read_first:
+                        # Done but not clean: the next mount notices, searches and notes it.
+                        seen = seen + 1
+                        var again = _df_mount()
+                        expect(again._no_rename_marks).to_equal(true)
+                        expect(_df_content(again, target)).to_equal(1065)
+                        expect(_df_content(again, "/A.TXT")).to_equal(-1)
+            # 3 for the clean mark: the other FAT with each kind, and the first one when
+            # its write is lost. replace: 8 more, freeing the two old clusters in both FATs
+            # with each kind. rename: 1 more, the old name's deletion that did reach the disk.
+            val expected = if change == "replace": 11 else: 4
+            expect("{change} {seen}").to_equal("{change} {expected}")
+
     it "blocks changes when it cannot see whether a rename was cut":
         for bad in [DF_FAT, DF_DATA + 1]:
             var core = _df_two_files()
