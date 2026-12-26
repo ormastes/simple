@@ -24,9 +24,21 @@ use compiler.mir.mir_aop_injection.{
     aop_facts_of_v1,
     aop_denials_v1,
     weave_mir_attr_sites_v1,
+    weave_mir_attr_sites_with_matches_v1,
     weave_mir_field_markers_v1,
+    weave_mir_field_markers_with_matches_v1,
     aop_predicate_reads_fields_v1
 }
+use compiler.driver.driver_aop_match_report_v1.{
+    AopDeclaredRuleRecordV1,
+    AopUnitMatchReportV1,
+    aop_advice_form_canonical_v1,
+    aop_advice_form_name_v1,
+    aop_rule_match_key_v1,
+    aop_unmatched_advice_warnings_v1
+}
+use compiler.mir.mir_layout.{mir_layout_canonical_module_name}
+use std.nogc_sync_mut.io.process_ops.{eprint}
 use compiler.mir.mir_debug_trace_injection.{inject_debug_trace}
 use compiler.mdsoc.weaving.weaving_config.{
     weavingconfig_from_hir_advices
@@ -162,6 +174,7 @@ impl CompilerDriver:
                 self.ctx.add_error("[AOP] E-AOP-FACTS-UNKNOWN: the function attributes of module '{mod_name}' are not available, so rule '{attribute_rule}' cannot be decided")
                 continue
             var woven_functions: Dict<SymbolId, MirFunction> = {}
+            var mod_matches: Dict<text, i64> = self.ctx.aop_module_rule_matches_v1.get(mod_name) ?? {}
             for func in mir_module.functions.values():
                 val short_name = _aop_short_func_name_v1(func.name, mod_name)
                 if _aop_is_advice_function_v1(func.name, short_name, all_rules):
@@ -176,6 +189,13 @@ impl CompilerDriver:
                         case Ok(woven_func):
                             woven_functions[func.symbol] = woven_func
                             aop_weave_accounting_add(result.advices_inserted)
+                            for applied in calls:
+                                val match_key = aop_rule_match_key_v1(
+                                    applied.advice_function,
+                                    aop_advice_form_name_v1(applied.form),
+                                    applied.predicate_text)
+                                mod_matches[match_key] = (mod_matches[match_key] ?? 0) + 1
+                                self.ctx.aop_program_rule_matches_v1[match_key] = (self.ctx.aop_program_rule_matches_v1[match_key] ?? 0) + 1
                         case Err(message):
                             self.ctx.add_error(message)
                             woven_functions[func.symbol] = func
@@ -184,7 +204,7 @@ impl CompilerDriver:
                 for diag in result.diagnostics:
                     if diag.is_error():
                         self.ctx.add_error("[AOP] {diag.message}")
-                    elif diag.is_warning():
+                    elif diag.is_warning() and not diag.message.ends_with("was never applied"):
                         self.ctx.warnings.push("[AOP] {diag.message}")
             val pre_woven = MirModule(
                 mir_module.name,
@@ -200,16 +220,82 @@ impl CompilerDriver:
                 mir_module.xray_ring_wrap
             )
             val attr_woven = if marked:
-                weave_mir_field_markers_v1(pre_woven, config, mod_name, self.ctx.aop_advice_errors_saved, facts)
+                weave_mir_field_markers_with_matches_v1(pre_woven, config, mod_name, self.ctx.aop_advice_errors_saved, facts)
             else:
-                weave_mir_attr_sites_v1(pre_woven, config, mod_name, self.ctx.aop_advice_errors_saved, facts)
+                weave_mir_attr_sites_with_matches_v1(pre_woven, config, mod_name, self.ctx.aop_advice_errors_saved, facts)
+            for applied in attr_woven.2:
+                val match_key = aop_rule_match_key_v1(
+                    applied.advice_function,
+                    aop_advice_form_name_v1(applied.form),
+                    applied.predicate_text)
+                mod_matches[match_key] = (mod_matches[match_key] ?? 0) + 1
+                self.ctx.aop_program_rule_matches_v1[match_key] = (self.ctx.aop_program_rule_matches_v1[match_key] ?? 0) + 1
             for attr_diag in attr_woven.1:
                 if attr_diag.is_error():
                     self.ctx.add_error("[AOP] {attr_diag.message}")
                 elif attr_diag.is_warning():
                     self.ctx.warnings.push("[AOP] {attr_diag.message}")
+            self.ctx.aop_module_rule_matches_v1[mod_name] = mod_matches
             self.ctx.mir_modules[mod_name] = attr_woven.0
+        # Whole-program (non-staged, non-sharded) weaving has seen every module
+        # in the program, so unmatched advice rules can be warned right away.
+        # Staged codegen emits once all batches finish; MIR shards emit in the
+        # coordinator / link worker after aggregating every unit's sidecar.
+        if not self.native_staged_codegen.active and self.native_staged_codegen.shard_queue == "":
+            self.emit_aop_unmatched_advice_warnings_v1()
         log_build_progress("aop_weave", "modules", self.ctx.mir_modules.len(), self.ctx.mir_modules.len(), "all", 1, 1, 0, 0, "complete")
+
+    fn aop_declared_rule_records_v1() -> [AopDeclaredRuleRecordV1]:
+        if self.ctx.hir_aop_advice_records_saved.len() >= self.ctx.hir_aop_advices_saved.len():
+            return self.ctx.hir_aop_advice_records_saved
+        var records: [AopDeclaredRuleRecordV1] = []
+        for idx in 0..self.ctx.hir_aop_advices_saved.len():
+            if idx < self.ctx.hir_aop_advice_records_saved.len():
+                records.push(self.ctx.hir_aop_advice_records_saved[idx])
+            else:
+                val advice = self.ctx.hir_aop_advices_saved[idx]
+                records.push(AopDeclaredRuleRecordV1(
+                    declaring_module: advice.aspect_module,
+                    declaring_path: "",
+                    advice_function: advice.advice_function,
+                    form: aop_advice_form_canonical_v1(advice.form),
+                    predicate_text: advice.predicate_text
+                ))
+        records
+
+    me emit_aop_unmatched_advice_warnings_v1():
+        if self.ctx.aop_unmatched_warnings_emitted_v1:
+            return
+        val declared = self.aop_declared_rule_records_v1()
+        if declared.len() == 0:
+            return
+        val warnings = aop_unmatched_advice_warnings_v1(declared, self.ctx.aop_program_rule_matches_v1)
+        for warning in warnings:
+            self.ctx.warnings.push(warning)
+            eprint(warning)
+        self.ctx.aop_unmatched_warnings_emitted_v1 = true
+
+    fn build_aop_unit_match_report_v1(module_name: text, source_path: text) -> AopUnitMatchReportV1:
+        val declared = self.aop_declared_rule_records_v1()
+        val canon_mod = if module_name != "": mir_layout_canonical_module_name(module_name) else: ""
+        var own_rules: [AopDeclaredRuleRecordV1] = []
+        for rule in declared:
+            val matches_path = source_path != "" and rule.declaring_path != "" and rule.declaring_path == source_path
+            val matches_mod = module_name != "" and rule.declaring_module != "" and (
+                rule.declaring_module == module_name or
+                (canon_mod != "" and mir_layout_canonical_module_name(rule.declaring_module) == canon_mod))
+            if matches_path or matches_mod:
+                own_rules.push(rule)
+        var counts: Dict<text, i64> = {}
+        if module_name != "" and self.ctx.aop_module_rule_matches_v1.contains_key(module_name):
+            val row = self.ctx.aop_module_rule_matches_v1[module_name]
+            for key in row.keys():
+                counts[key] = (counts[key] ?? 0) + (row[key] ?? 0)
+        elif canon_mod != "" and self.ctx.aop_module_rule_matches_v1.contains_key(canon_mod):
+            val row = self.ctx.aop_module_rule_matches_v1[canon_mod]
+            for key in row.keys():
+                counts[key] = (counts[key] ?? 0) + (row[key] ?? 0)
+        AopUnitMatchReportV1(declared_rules: own_rules, match_counts: counts)
 
     me apply_debug_trace():
         # Post-mir_opt instrumentation stage; every pipeline reaches it once.

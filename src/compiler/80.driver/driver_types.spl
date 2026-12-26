@@ -79,6 +79,7 @@ use compiler.frontend.frontend_advisory_preprocess_port_v1.{
     FrontendAdvisoryPreprocessPolicyV1}
 use compiler.driver.demand_mir_integration.{DemandMirIntegrationInputV1}
 use compiler.driver.driver_aop_advice_targets.{aop_advice_targets_v1}
+use compiler.driver.driver_aop_match_report_v1.{AopDeclaredRuleRecordV1, aop_advice_form_canonical_v1}
 use compiler.mir.mir_aop_injection.{AopAdviceErrorV1, AopFunctionFactsV1, aop_function_facts_v1, aop_predicate_reads_fields_v1}
 use compiler.mir._MirLowering.module_lowering.{mir_layout_canonical_module_name}
 use compiler.mir.admission.mir_admission_v1.{MirAdmissionV1}
@@ -483,9 +484,15 @@ class CompileContext:
     hir_module_count_value: i64
     # AOP advices captured from HIR before evict_hir() so weave_aop still sees them.
     hir_aop_advices_saved: [HirAopAdvice] = []
+    # Index-aligned rule records with declaring module/path for unmatched-advice warnings.
+    hir_aop_advice_records_saved: [AopDeclaredRuleRecordV1] = []
     # The rules in that list. A worker loads the advice module again for each
     # of its units, and a module can stand under two keys; a rule counts once.
     hir_aop_rules_saved: Dict<text, bool> = {}
+    # Accumulated rule match counts across woven modules/batches, and per-module counts.
+    aop_program_rule_matches_v1: Dict<text, i64> = {}
+    aop_module_rule_matches_v1: Dict<text, Dict<text, i64>> = {}
+    aop_unmatched_warnings_emitted_v1: bool = false
     # Error type of each saved advice function that returns a Result.
     aop_advice_errors_saved: Dict<text, AopAdviceErrorV1> = {}
     # MIR of this build has a marker at every field access.
@@ -1603,14 +1610,30 @@ class CompileContext:
 
     me save_aop_advices(hir_name: text):
         val advices = self.aop_advices_of(hir_name)
+        val mod_obj: HirModule = self.hir_modules[hir_name]
         for i in 0..advices.len():
             val advice = advices[i]
             # The path is the module that declares the rule: one module can be
             # here under two names. The index is the place in it.
-            val rule = "{self.hir_modules[hir_name].path}:{advice.advice_function}#{i}:{advice.form}:{advice.priority}:{advice.predicate_text}"
+            val rule = "{mod_obj.path}:{advice.advice_function}#{i}:{advice.form}:{advice.priority}:{advice.predicate_text}"
             if not self.hir_aop_rules_saved.contains_key(rule):
                 self.hir_aop_rules_saved[rule] = true
                 self.hir_aop_advices_saved.push(advice)
+                val decl_mod = if mod_obj.name != "":
+                    mod_obj.name
+                elif advice.aspect_module != "":
+                    advice.aspect_module
+                elif hir_name != "":
+                    hir_name
+                else:
+                    mod_obj.path
+                self.hir_aop_advice_records_saved.push(AopDeclaredRuleRecordV1(
+                    declaring_module: decl_mod,
+                    declaring_path: mod_obj.path,
+                    advice_function: advice.advice_function,
+                    form: aop_advice_form_canonical_v1(advice.form),
+                    predicate_text: advice.predicate_text
+                ))
 
     # True when the program has get/set rules: lowering then marks every field
     # access. MIR taken from an archive has no marks, so weaving refuses it.

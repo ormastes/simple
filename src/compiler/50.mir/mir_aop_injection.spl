@@ -1266,7 +1266,8 @@ fn mir_collect_attr_site_calls_v1(func: MirFunction, module_name: text, attr_sit
                         advice_function: rule.advice_function,
                         form: rule.form,
                         block_id: slot.0,
-                        instruction_index: slot.1
+                        instruction_index: slot.1,
+                        predicate_text: rule.predicate_text
                     ))
     calls
 
@@ -1333,13 +1334,14 @@ pub fn aop_denials_v1(calls: [AdviceCallInfo], func: MirFunction, module: text, 
         resolved.push(AdviceCallInfo(..call, on_error: on_error))
     resolved
 
-fn weave_mir_attr_sites_v1(mir_mod: MirModule, config: WeavingConfig, module: text = "",
+pub fn weave_mir_attr_sites_with_matches_v1(mir_mod: MirModule, config: WeavingConfig, module: text = "",
         advice_errors: Dict<text, AopAdviceErrorV1> = {},
-        facts: Dict<text, Dict<i64, AopFunctionFactsV1>> = {}) -> (MirModule, [WeavingDiagnostic]):
+        facts: Dict<text, Dict<i64, AopFunctionFactsV1>> = {}) -> (MirModule, [WeavingDiagnostic], [AdviceCallInfo]):
     if not config.enabled or mir_mod.attr_sites.len() == 0:
-        return (mir_mod, [])
+        return (mir_mod, [], [])
     var woven_functions: Dict<SymbolId, MirFunction> = {}
     var diags: [WeavingDiagnostic] = []
+    var applied_calls: [AdviceCallInfo] = []
     for func in mir_mod.functions.values():
         val calls = aop_denials_v1(mir_collect_attr_site_calls_v1(func, mir_mod.name, mir_mod.attr_sites, config,
             aop_facts_of_v1(facts, module, func.symbol).attributes), func, module, advice_errors, facts)
@@ -1351,6 +1353,8 @@ fn weave_mir_attr_sites_v1(mir_mod: MirModule, config: WeavingConfig, module: te
                 case Ok(wf):
                     woven_functions[func.symbol] = wf
                     aop_weave_accounting_add(calls.len())
+                    for c in calls:
+                        applied_calls.push(c)
                 case Err(msg):
                     diags.push(WeavingDiagnostic.error(msg))
                     woven_functions[func.symbol] = func
@@ -1367,7 +1371,13 @@ fn weave_mir_attr_sites_v1(mir_mod: MirModule, config: WeavingConfig, module: te
         mir_mod.initializer_plan_v1,
         mir_mod.xray_ring_wrap
     )
-    (updated, diags)
+    (updated, diags, applied_calls)
+
+fn weave_mir_attr_sites_v1(mir_mod: MirModule, config: WeavingConfig, module: text = "",
+        advice_errors: Dict<text, AopAdviceErrorV1> = {},
+        facts: Dict<text, Dict<i64, AopFunctionFactsV1>> = {}) -> (MirModule, [WeavingDiagnostic]):
+    val res = weave_mir_attr_sites_with_matches_v1(mir_mod, config, module, advice_errors, facts)
+    (res.0, res.1)
 
 # ============================================================================
 # Field-Access Markers (MirLowering.note_field_access_v1 -> get/set)
@@ -1461,17 +1471,19 @@ fn mir_marked_field_calls_v1(func: MirFunction, module_name: text, rules: [Weavi
                 calls.push(AdviceCallInfo(
                     join_point_kind: if write: JoinPointKind.FieldSet else: JoinPointKind.FieldGet,
                     advice_function: rule.advice_function, form: rule.form,
-                    block_id: block.id.id, instruction_index: slot))
+                    block_id: block.id.id, instruction_index: slot,
+                    predicate_text: rule.predicate_text))
     (calls, errors)
 
-# Every marker of the module replaced by the advice its access selects.
-pub fn weave_mir_field_markers_v1(mir_mod: MirModule, config: WeavingConfig, module: text,
-        advice_errors: Dict<text, AopAdviceErrorV1>, facts: Dict<text, Dict<i64, AopFunctionFactsV1>>) -> (MirModule, [WeavingDiagnostic]):
+# Every marker of the module replaced by the advice its access selects, plus applied calls.
+pub fn weave_mir_field_markers_with_matches_v1(mir_mod: MirModule, config: WeavingConfig, module: text,
+        advice_errors: Dict<text, AopAdviceErrorV1>, facts: Dict<text, Dict<i64, AopFunctionFactsV1>>) -> (MirModule, [WeavingDiagnostic], [AdviceCallInfo]):
     var rules: [WeavingRule] = []
     for rule in weavingconfig_all_rules(config):
         if aop_predicate_reads_fields_v1(rule.predicate_text): rules.push(rule)
     var woven_functions: Dict<SymbolId, MirFunction> = {}
     var diags: [WeavingDiagnostic] = []
+    var applied_calls: [AdviceCallInfo] = []
     for func in mir_mod.functions.values():
         var woven = func
         # Advice that reads the field itself must not call itself. Its full
@@ -1486,11 +1498,19 @@ pub fn weave_mir_field_markers_v1(mir_mod: MirModule, config: WeavingConfig, mod
                     case Ok(result):
                         woven = result
                         aop_weave_accounting_add(calls.len())
+                        for c in calls:
+                            applied_calls.push(c)
                     case Err(message): diags.push(WeavingDiagnostic.error(message))
         var blocks: [MirBlock] = []
         for block in woven.blocks:
             blocks.push(MirBlock(..block, instructions: block.instructions.filter(\inst: _mir_field_marker_of(inst).len() == 0)))
         woven_functions[func.symbol] = MirFunction(..woven, blocks: blocks)
-    (MirModule(..mir_mod, functions: woven_functions), diags)
+    (MirModule(..mir_mod, functions: woven_functions), diags, applied_calls)
 
-export mir_collect_attr_site_calls_v1, weave_mir_attr_sites_v1, apply_weaving_result_verified
+# Every marker of the module replaced by the advice its access selects.
+pub fn weave_mir_field_markers_v1(mir_mod: MirModule, config: WeavingConfig, module: text,
+        advice_errors: Dict<text, AopAdviceErrorV1>, facts: Dict<text, Dict<i64, AopFunctionFactsV1>>) -> (MirModule, [WeavingDiagnostic]):
+    val res = weave_mir_field_markers_with_matches_v1(mir_mod, config, module, advice_errors, facts)
+    (res.0, res.1)
+
+export mir_collect_attr_site_calls_v1, weave_mir_attr_sites_v1, weave_mir_attr_sites_with_matches_v1, weave_mir_field_markers_with_matches_v1, apply_weaving_result_verified

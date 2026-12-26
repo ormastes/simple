@@ -1,0 +1,259 @@
+# Program-wide AOP unmatched-advice tracking, sidecar codec, and ledger/cache aggregation.
+#
+# A user-declared `on pc{...} use fn ...` advice rule whose pointcut matches zero
+# functions / field accesses across the whole program protects nothing (e.g. a
+# typo in the target function name or a renamed function). In whole-program and
+# staged-codegen builds the driver aggregates matches across all modules/batches
+# before warning; in per-file / MIR-shard builds each worker records a sidecar
+# containing ONLY the rules declared by that unit (`R`) and the per-rule match
+# counts observed in that unit (`M`), which the coordinator / link worker and
+# incremental cache restore aggregate across every unit of the program.
+
+use std.io_runtime.{file_exists, file_read, file_delete, dir_create_all}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
+use std.common.crypto.sha256.{sha256_text}
+use compiler.frontend.core.aop.{AdviceForm}
+
+pub struct AopDeclaredRuleRecordV1:
+    declaring_module: text
+    declaring_path: text
+    advice_function: text
+    form: text
+    predicate_text: text
+
+pub struct AopUnitMatchReportV1:
+    declared_rules: [AopDeclaredRuleRecordV1]
+    match_counts: Dict<text, i64>
+
+pub fn aop_advice_form_canonical_v1(form: text) -> text:
+    val trimmed = form.trim()
+    if trimmed == "after-success":
+        return "after_success"
+    if trimmed == "after-error":
+        return "after_error"
+    if trimmed == "":
+        return "before"
+    trimmed
+
+pub fn aop_advice_form_name_v1(form: AdviceForm) -> text:
+    match form:
+        case AdviceForm.Before: "before"
+        case AdviceForm.AfterSuccess: "after_success"
+        case AdviceForm.AfterError: "after_error"
+        case AdviceForm.Around: "around"
+
+fn _aop_escape_field_v1(value: text) -> text:
+    value
+        .replace("\\", "\\\\")
+        .replace("\t", "\\t")
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+
+fn _aop_unescape_field_v1(value: text) -> text:
+    var out: [text] = []
+    var i = 0
+    val n = value.byte_len()
+    while i < n:
+        val ch = value.substring(i, i + 1)
+        if ch == "\\" and i + 1 < n:
+            val next = value.substring(i + 1, i + 2)
+            if next == "t":
+                out.push("\t")
+                i = i + 2
+                continue
+            elif next == "n":
+                out.push("\n")
+                i = i + 2
+                continue
+            elif next == "r":
+                out.push("\r")
+                i = i + 2
+                continue
+            elif next == "\\":
+                out.push("\\")
+                i = i + 2
+                continue
+        out.push(ch)
+        i = i + 1
+    out.join("")
+
+pub fn aop_rule_match_key_v1(advice_function: text, form: text, predicate_text: text) -> text:
+    val canon_form = aop_advice_form_canonical_v1(form)
+    "{_aop_escape_field_v1(advice_function)}|{_aop_escape_field_v1(canon_form)}|{_aop_escape_field_v1(predicate_text)}"
+
+pub fn aop_declared_rule_key_v1(rule: AopDeclaredRuleRecordV1) -> text:
+    aop_rule_match_key_v1(rule.advice_function, rule.form, rule.predicate_text)
+
+pub fn aop_declared_rule_identity_v1(rule: AopDeclaredRuleRecordV1) -> text:
+    "{_aop_escape_field_v1(rule.declaring_module)}|{_aop_escape_field_v1(rule.declaring_path)}|{aop_declared_rule_key_v1(rule)}"
+
+pub fn aop_unmatched_advice_warning_text_v1(rule: AopDeclaredRuleRecordV1) -> text:
+    val mod_label = if rule.declaring_module != "":
+        rule.declaring_module
+    elif rule.declaring_path != "":
+        rule.declaring_path
+    else:
+        "<unknown>"
+    val form_label = aop_advice_form_canonical_v1(rule.form)
+    "[AOP] W-AOP-UNMATCHED-ADVICE: advice rule '{rule.predicate_text}' ({form_label} {rule.advice_function}) in module '{mod_label}' matched no function in the program"
+
+pub fn aop_unmatched_advice_warnings_v1(
+    declared_rules: [AopDeclaredRuleRecordV1],
+    match_counts: Dict<text, i64>
+) -> [text]:
+    var warnings: [text] = []
+    var seen: Dict<text, bool> = {}
+    for rule in declared_rules:
+        val identity = aop_declared_rule_identity_v1(rule)
+        if seen.contains_key(identity):
+            continue
+        seen[identity] = true
+        val key = aop_declared_rule_key_v1(rule)
+        val count = match_counts[key] ?? 0
+        if count <= 0:
+            warnings.push(aop_unmatched_advice_warning_text_v1(rule))
+    warnings
+
+pub fn aop_unit_match_report_empty_v1() -> AopUnitMatchReportV1:
+    AopUnitMatchReportV1(declared_rules: [], match_counts: {})
+
+pub fn aop_unit_match_report_encode_v1(report: AopUnitMatchReportV1) -> text:
+    if report.declared_rules.len() == 0 and report.match_counts.len() == 0:
+        return ""
+    var lines: [text] = ["aop-matches-v1"]
+    var seen_rules: Dict<text, bool> = {}
+    for rule in report.declared_rules:
+        val id = aop_declared_rule_identity_v1(rule)
+        if seen_rules.contains_key(id):
+            continue
+        seen_rules[id] = true
+        lines.push("R\t{_aop_escape_field_v1(rule.declaring_module)}\t{_aop_escape_field_v1(rule.declaring_path)}\t{_aop_escape_field_v1(rule.advice_function)}\t{_aop_escape_field_v1(aop_advice_form_canonical_v1(rule.form))}\t{_aop_escape_field_v1(rule.predicate_text)}")
+    for key in report.match_counts.keys():
+        val count = report.match_counts[key] ?? 0
+        if count > 0:
+            lines.push("M\t{_aop_escape_field_v1(key)}\t{count}")
+    if lines.len() == 1:
+        return ""
+    lines.join("\n") + "\n"
+
+pub fn aop_unit_match_report_decode_v1(content: text) -> AopUnitMatchReportV1:
+    if content == "":
+        return aop_unit_match_report_empty_v1()
+    val lines = content.split("\n")
+    if lines.len() == 0 or lines[0] != "aop-matches-v1":
+        return aop_unit_match_report_empty_v1()
+    var declared: [AopDeclaredRuleRecordV1] = []
+    var counts: Dict<text, i64> = {}
+    var idx = 1
+    while idx < lines.len():
+        val line = lines[idx]
+        idx = idx + 1
+        if line == "":
+            continue
+        val fields = line.split("\t")
+        if fields.len() == 6 and fields[0] == "R":
+            declared.push(AopDeclaredRuleRecordV1(
+                declaring_module: _aop_unescape_field_v1(fields[1]),
+                declaring_path: _aop_unescape_field_v1(fields[2]),
+                advice_function: _aop_unescape_field_v1(fields[3]),
+                form: aop_advice_form_canonical_v1(_aop_unescape_field_v1(fields[4])),
+                predicate_text: _aop_unescape_field_v1(fields[5])
+            ))
+        elif fields.len() == 3 and fields[0] == "M":
+            val key = _aop_unescape_field_v1(fields[1])
+            val n = fields[2].to_int() ?? 0
+            if key != "" and n > 0:
+                counts[key] = (counts[key] ?? 0) + n
+    AopUnitMatchReportV1(declared_rules: declared, match_counts: counts)
+
+pub fn aop_aggregate_unit_match_reports_v1(reports: [AopUnitMatchReportV1]) -> [text]:
+    var all_declared: [AopDeclaredRuleRecordV1] = []
+    var total_counts: Dict<text, i64> = {}
+    for report in reports:
+        for rule in report.declared_rules:
+            all_declared.push(rule)
+        for key in report.match_counts.keys():
+            val n = report.match_counts[key] ?? 0
+            if n > 0:
+                total_counts[key] = (total_counts[key] ?? 0) + n
+    aop_unmatched_advice_warnings_v1(all_declared, total_counts)
+
+pub fn aop_ledger_matches_path_v1(queue: text, module_name: text) -> text:
+    if queue == "" or module_name == "":
+        return ""
+    "{queue}/{sha256_text(module_name)}.aop_matches"
+
+pub fn aop_cache_matches_path_v1(inc_dir: text, source_path: text) -> text:
+    if inc_dir == "" or source_path == "":
+        return ""
+    "{inc_dir}/aop_matches/{sha256_text(source_path)}.aop_matches"
+
+pub fn aop_reuse_parent_dir_v1(reuse_path: text) -> text:
+    val normalized = reuse_path.replace("\\", "/")
+    val slash = normalized.last_index_of("/")
+    if slash > 0:
+        return normalized.substring(0, slash)
+    ""
+
+pub fn aop_ledger_matches_write_v1(queue: text, module_name: text, report: AopUnitMatchReportV1):
+    val path = aop_ledger_matches_path_v1(queue, module_name)
+    if path == "":
+        return
+    val encoded = aop_unit_match_report_encode_v1(report)
+    if encoded == "":
+        if file_exists(path):
+            val _rm = file_delete(path)
+        return
+    val _ok = file_atomic_write(path, encoded)
+
+pub fn aop_ledger_matches_copy_v1(src_path: text, dst_path: text):
+    if src_path == "" or dst_path == "" or not file_exists(src_path):
+        return
+    val parent = aop_reuse_parent_dir_v1(dst_path)
+    if parent != "":
+        val _mk = dir_create_all(parent)
+    val _ok = file_atomic_write(dst_path, file_read(src_path))
+
+pub fn aop_cache_matches_sync_from_ledger_v1(inc_dir: text, source_path: text, mir_queue: text, ledger_name: text):
+    val src_path = aop_ledger_matches_path_v1(mir_queue, ledger_name)
+    val dst_path = aop_cache_matches_path_v1(inc_dir, source_path)
+    if dst_path == "":
+        return
+    if src_path != "" and file_exists(src_path):
+        aop_ledger_matches_copy_v1(src_path, dst_path)
+    elif file_exists(dst_path):
+        val _rm = file_delete(dst_path)
+
+pub fn aop_ledger_unmatched_warnings_v1(queue: text, module_names: [text]) -> [text]:
+    if queue == "" or module_names.len() == 0:
+        return []
+    var reports: [AopUnitMatchReportV1] = []
+    for name in module_names:
+        val path = aop_ledger_matches_path_v1(queue, name)
+        if path != "" and file_exists(path):
+            reports.push(aop_unit_match_report_decode_v1(file_read(path)))
+    if reports.len() == 0:
+        return []
+    aop_aggregate_unit_match_reports_v1(reports)
+
+pub fn aop_cache_unmatched_warnings_v1(inc_dir: text, source_paths: [text]) -> [text]:
+    if inc_dir == "" or source_paths.len() == 0:
+        return []
+    var reports: [AopUnitMatchReportV1] = []
+    for src in source_paths:
+        val path = aop_cache_matches_path_v1(inc_dir, src)
+        if path != "" and file_exists(path):
+            reports.push(aop_unit_match_report_decode_v1(file_read(path)))
+    if reports.len() == 0:
+        return []
+    aop_aggregate_unit_match_reports_v1(reports)
+
+export AopDeclaredRuleRecordV1, AopUnitMatchReportV1
+export aop_advice_form_canonical_v1, aop_advice_form_name_v1
+export aop_rule_match_key_v1, aop_declared_rule_key_v1, aop_declared_rule_identity_v1
+export aop_unmatched_advice_warning_text_v1, aop_unmatched_advice_warnings_v1
+export aop_unit_match_report_empty_v1, aop_unit_match_report_encode_v1, aop_unit_match_report_decode_v1
+export aop_aggregate_unit_match_reports_v1
+export aop_ledger_matches_path_v1, aop_cache_matches_path_v1, aop_reuse_parent_dir_v1
+export aop_ledger_matches_write_v1, aop_ledger_matches_copy_v1, aop_cache_matches_sync_from_ledger_v1
+export aop_ledger_unmatched_warnings_v1, aop_cache_unmatched_warnings_v1

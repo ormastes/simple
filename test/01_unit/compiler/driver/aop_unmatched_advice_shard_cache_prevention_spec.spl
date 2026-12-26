@@ -1,0 +1,143 @@
+# Prevention spec for bug:
+#   advice_that_matches_no_function_is_silent_2026-12-24
+#
+# Pins multi-unit per-file worker aggregation via MIR shard `.aop_matches`
+# sidecars, incremental cache persistence & restoration for reused units,
+# stale-rule eviction when a rule module is edited while a target unit is
+# cached, and zero sidecar output for non-AOP builds.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_exists, dir_create_all, dir_remove_all, getpid}
+use compiler.driver.driver_aop_match_report_v1.{
+    AopDeclaredRuleRecordV1,
+    AopUnitMatchReportV1,
+    aop_rule_match_key_v1,
+    aop_unit_match_report_empty_v1,
+    aop_unit_match_report_encode_v1,
+    aop_unit_match_report_decode_v1,
+    aop_aggregate_unit_match_reports_v1,
+    aop_ledger_matches_path_v1,
+    aop_cache_matches_path_v1,
+    aop_ledger_matches_write_v1,
+    aop_ledger_matches_copy_v1,
+    aop_cache_matches_sync_from_ledger_v1,
+    aop_ledger_unmatched_warnings_v1,
+    aop_cache_unmatched_warnings_v1
+}
+
+fn rule(mod_name: text, path: text, fn_name: text, form: text, pred: text) -> AopDeclaredRuleRecordV1:
+    AopDeclaredRuleRecordV1(
+        declaring_module: mod_name,
+        declaring_path: path,
+        advice_function: fn_name,
+        form: form,
+        predicate_text: pred
+    )
+
+describe "AOP unmatched advice multi-unit shard and cache aggregation":
+    it "aggregates matches across separate file-worker units via ledger sidecars":
+        val root = "/tmp/simple_c26_aop_ledger_{getpid()}"
+        val _rm0 = dir_remove_all(root)
+        val _mk = dir_create_all(root)
+
+        val r_matched = rule("sec.guard", "sec/guard.spl", "sec.guard.audit", "before", "execution(* read_secret(..))")
+        val r_unmatched = rule("sec.guard", "sec/guard.spl", "sec.guard.audit", "before", "execution(* dead_secret(..))")
+        val k_matched = aop_rule_match_key_v1("sec.guard.audit", "before", "execution(* read_secret(..))")
+
+        # Worker 1 compiles sec.guard: owns both R declarations, 0 local matches.
+        aop_ledger_matches_write_v1(root, "sec.guard", AopUnitMatchReportV1(
+            declared_rules: [r_matched, r_unmatched],
+            match_counts: {}
+        ))
+        # Worker 2 compiles app.vault: owns no R declarations, matches read_secret once.
+        aop_ledger_matches_write_v1(root, "app.vault", AopUnitMatchReportV1(
+            declared_rules: [],
+            match_counts: {k_matched: 1}
+        ))
+
+        val warns = aop_ledger_unmatched_warnings_v1(root, ["sec.guard", "app.vault"])
+        val _rm1 = dir_remove_all(root)
+
+        expect(warns.len()).to_equal(1)
+        expect(warns[0]).to_contain("execution(* dead_secret(..))")
+        expect(warns[0]).to_contain("sec.guard")
+
+    it "preserves match counts for cached units across incremental builds and detects renamed targets":
+        val root = "/tmp/simple_c26_aop_cache_{getpid()}"
+        val _rm0 = dir_remove_all(root)
+        val ledger1 = "{root}/mir1"
+        val ledger2 = "{root}/mir2"
+        val ledger3 = "{root}/mir3"
+        val inc_dir = "{root}/inc"
+        val _mk1 = dir_create_all(ledger1)
+        val _mk2 = dir_create_all(ledger2)
+        val _mk3 = dir_create_all(ledger3)
+        val _mk4 = dir_create_all(inc_dir)
+
+        val r_open = rule("sec.guard", "sec/guard.spl", "sec.guard.audit", "before", "execution(* open(..))")
+        val k_open = aop_rule_match_key_v1("sec.guard.audit", "before", "execution(* open(..))")
+
+        # Build 1: guard declares r_open, vault matches r_open.
+        aop_ledger_matches_write_v1(ledger1, "sec.guard", AopUnitMatchReportV1(declared_rules: [r_open], match_counts: {}))
+        aop_ledger_matches_write_v1(ledger1, "app.vault", AopUnitMatchReportV1(declared_rules: [], match_counts: {k_open: 2}))
+        expect(aop_ledger_unmatched_warnings_v1(ledger1, ["sec.guard", "app.vault"]).len()).to_equal(0)
+
+        # Persist Build 1 sidecars into incremental cache.
+        aop_cache_matches_sync_from_ledger_v1(inc_dir, "sec/guard.spl", ledger1, "sec.guard")
+        aop_cache_matches_sync_from_ledger_v1(inc_dir, "app/vault.spl", ledger1, "app.vault")
+
+        # Build 2: BOTH units restored from cache (e.g. fast-restore or link-only).
+        aop_ledger_matches_copy_v1(aop_cache_matches_path_v1(inc_dir, "sec/guard.spl"), aop_ledger_matches_path_v1(ledger2, "sec.guard"))
+        aop_ledger_matches_copy_v1(aop_cache_matches_path_v1(inc_dir, "app/vault.spl"), aop_ledger_matches_path_v1(ledger2, "app.vault"))
+        expect(aop_ledger_unmatched_warnings_v1(ledger2, ["sec.guard", "app.vault"]).len()).to_equal(0)
+        expect(aop_cache_unmatched_warnings_v1(inc_dir, ["sec/guard.spl", "app/vault.spl"]).len()).to_equal(0)
+
+        # Build 3: sec.guard reused from cache, app.vault rebuilt after renaming `open` -> `open_v2` (0 matches).
+        aop_ledger_matches_copy_v1(aop_cache_matches_path_v1(inc_dir, "sec/guard.spl"), aop_ledger_matches_path_v1(ledger3, "sec.guard"))
+        aop_ledger_matches_write_v1(ledger3, "app.vault", aop_unit_match_report_empty_v1())
+        val warns3 = aop_ledger_unmatched_warnings_v1(ledger3, ["sec.guard", "app.vault"])
+        expect(warns3.len()).to_equal(1)
+        expect(warns3[0]).to_contain("execution(* open(..))")
+        expect(warns3[0]).to_contain("sec.guard")
+
+        # Sync Build 3 into cache -> fast-restore cache check now also reports the unmatched rule.
+        aop_cache_matches_sync_from_ledger_v1(inc_dir, "sec/guard.spl", ledger3, "sec.guard")
+        aop_cache_matches_sync_from_ledger_v1(inc_dir, "app/vault.spl", ledger3, "app.vault")
+        val cache_warns = aop_cache_unmatched_warnings_v1(inc_dir, ["sec/guard.spl", "app/vault.spl"])
+        val _rm1 = dir_remove_all(root)
+
+        expect(cache_warns.len()).to_equal(1)
+        expect(cache_warns[0]).to_contain("execution(* open(..))")
+
+    it "does not resurrect a deleted rule from a reused target unit cache when the rule module is edited":
+        val r_new = rule("sec.guard", "sec/guard.spl", "sec.guard.audit", "before", "execution(* renamed_typo(..))")
+        val k_old = aop_rule_match_key_v1("sec.guard.audit", "before", "execution(* old_fn(..))")
+
+        # Unit A (rebuilt) now declares ONLY r_new; Unit B (cached) only carries M for k_old, never R for A.
+        val unit_a = AopUnitMatchReportV1(declared_rules: [r_new], match_counts: {})
+        val unit_b = AopUnitMatchReportV1(declared_rules: [], match_counts: {k_old: 1})
+        val warns = aop_aggregate_unit_match_reports_v1([unit_a, unit_b])
+
+        expect(warns.len()).to_equal(1)
+        expect(warns[0]).to_contain("execution(* renamed_typo(..))")
+        expect(warns[0]).to_contain("sec.guard")
+
+    it "writes no sidecar for non-AOP units and round-trips special characters cleanly":
+        expect(aop_unit_match_report_encode_v1(aop_unit_match_report_empty_v1())).to_equal("")
+
+        val root = "/tmp/simple_c26_aop_empty_{getpid()}"
+        val _rm0 = dir_remove_all(root)
+        val _mk = dir_create_all(root)
+        aop_ledger_matches_write_v1(root, "plain.mod", aop_unit_match_report_empty_v1())
+        expect(file_exists(aop_ledger_matches_path_v1(root, "plain.mod"))).to_equal(false)
+        val _rm1 = dir_remove_all(root)
+
+        val r = rule("pkg.sub", "pkg/sub.spl", "pkg.sub.check", "after-success", "execution(* foo(..)) & attr(role)")
+        val k = aop_rule_match_key_v1("pkg.sub.check", "after_success", "execution(* foo(..)) & attr(role)")
+        val encoded = aop_unit_match_report_encode_v1(AopUnitMatchReportV1(declared_rules: [r], match_counts: {k: 3}))
+        val decoded = aop_unit_match_report_decode_v1(encoded)
+        expect(decoded.declared_rules.len()).to_equal(1)
+        expect(decoded.declared_rules[0].declaring_module).to_equal("pkg.sub")
+        expect(decoded.declared_rules[0].form).to_equal("after_success")
+        expect(decoded.declared_rules[0].predicate_text).to_equal("execution(* foo(..)) & attr(role)")
+        expect(decoded.match_counts[k] ?? 0).to_equal(3)
