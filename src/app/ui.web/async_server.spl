@@ -14,7 +14,7 @@ use nogc_sync_mut.ui.session.{UISession}
 use nogc_sync_mut.ui.access_store.{ui_access_store_runtime_open, ui_access_store_runtime_open_with_override}
 use common.ui.event.{process_event}
 use app.ui.web.html.{generate_html_page}
-use app.ui.web.ws_handler.{is_ws_upgrade_request}
+use app.ui.web.ws_handler.{is_ws_upgrade_request, escape_json_string}
 use app.ui.test_api.handler.{handle_test_request}
 use app.ui.test_api.mount.{test_api_matches, test_api_refused_response, dispatch_and_format}
 use app.ui.web.ui_routes.{dispatch_ui_route, ui_web_request_authorized}
@@ -22,6 +22,8 @@ use app.ui.web.tls_serve_loop.{ConnStream}
 use app.ui.web.web_access.{UiWebAccess, ui_web_gate_response, ui_web_refused, ui_web_login_page_response, ui_web_no_body}
 use app.ui.web.auth_params.{ui_web_content_length, ui_web_body_exceeds_unauth_limit, ui_web_request_body_status, ui_web_json_security_headers, ui_web_html_security_headers, ui_web_request_head_status}
 use std.io_runtime.{file_exists, read_file}
+use std.nogc_sync_mut.io.file_ops.{file_modified_time}
+use std.nogc_sync_mut.io_runtime.{file_size}
 
 extern fn rt_time_ms() -> i64
 
@@ -295,9 +297,13 @@ class AsyncWebServer:
 # =========================================================================
 
 fn file_watcher_loop(file_path: text, event_channel: BoundedChannel<UIEvent>):
-    """Periodically check file for changes and push FileChanged events."""
+    """Periodically check file stat (mtime + size) for changes and push FileChanged events."""
     var last_content = ""
+    var last_mtime: i64 = 0
+    var last_size: i64 = 0
     if file_exists(file_path):
+        last_mtime = file_modified_time(file_path)
+        last_size = file_size(file_path)
         last_content = read_file(file_path)
 
     loop:
@@ -306,6 +312,13 @@ fn file_watcher_loop(file_path: text, event_channel: BoundedChannel<UIEvent>):
         val path = file_path
         if not file_exists(path):
             continue
+
+        val cur_mtime = file_modified_time(path)
+        val cur_size = file_size(path)
+        if cur_mtime > 0 and cur_mtime == last_mtime and cur_size == last_size:
+            continue
+        last_mtime = cur_mtime
+        last_size = cur_size
 
         val current = read_file(path)
         if current != last_content:
@@ -361,10 +374,10 @@ fn http_response(status: i32, content_type: text, body: text) -> text:
 
 pub fn async_state_to_json(mut state: UIState) -> text:
     var json = "{"
-    json = "{json}\"mode\": \"{state.mode_name()}\","
-    json = "{json}\"focused_id\": \"{state.focused_id}\","
-    json = "{json}\"title\": \"{state.tree.title_text()}\","
-    json = "{json}\"theme\": \"{state.tree.theme_name()}\""
+    json = "{json}\"mode\": \"{escape_json_string(state.mode_name())}\","
+    json = "{json}\"focused_id\": \"{escape_json_string(state.focused_id)}\","
+    json = "{json}\"title\": \"{escape_json_string(state.tree.title_text())}\","
+    json = "{json}\"theme\": \"{escape_json_string(state.tree.theme_name())}\""
     json = "{json}}"
     return json
 
