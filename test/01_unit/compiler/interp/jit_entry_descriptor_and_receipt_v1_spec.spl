@@ -1,0 +1,526 @@
+# Executable unit specification for EntryDescriptorV1, JitPersistentArtifactWitnessV2,
+# ExecutionCacheReceiptV1, and InterpreterPackageRetainedLoadV1.
+# @req REQ-COMPILER-JIT-WITNESS-V1
+
+use std.spec.{describe, it, expect, step}
+use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
+use compiler.interp.execution.jit_cache_witness_v1.{
+    JitEngineKindV1, JitIrProofKindV1, JitAdmissionStatusV1,
+    EntryDescriptorV1, JitPersistentArtifactWitnessV2,
+    ExecutionFailurePhaseV1, ExecutionCacheReceiptV1,
+    jit_entry_descriptor_validate_v1,
+    jit_persistent_witness_admit_v2,
+    execution_failure_phase_name_v1,
+    execution_cache_receipt_validate_v1,
+    execution_cache_receipt_render_sdn_v1
+}
+use compiler.hir.import_materialization.state.{ImportSnapshotIdentityV1}
+use compiler.driver.cache.package_archive_types.{
+    PackageArchiveMemberReceiptV1, PackageArchiveReceiptV1,
+    package_archive_receipt_canonical_fields_v1
+}
+use compiler.driver.cache.package_archive_cache.{PackageArchiveLoadV1}
+use compiler.driver.cache.package_index_route.{
+    PackageArchiveAdmissionV1, PackageIndexRouteV1
+}
+use compiler.interp.load_facade.interpreter_load_facade_v1.{
+    PackageCommandResolutionV1,
+    InterpreterRetainedSectionV1,
+    InterpreterPackageRetainedLoadV1,
+    interpreter_load_package_retained_v1
+}
+
+val DIGEST_A = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+val DIGEST_B = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+val DIGEST_C = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+
+fn sample_entry() -> EntryDescriptorV1:
+    EntryDescriptorV1(
+        entry_role: "main",
+        symbol_name: "_simple_fn_add",
+        section_name: ".text",
+        section_offset: 16,
+        bounded_extent: 64,
+        section_size: 128,
+        signature_digest: "sig-sha256-1111",
+        calling_convention: "sysv64",
+        invocation_abi: "simple_v1",
+        init_symbols: ["_init_a"],
+        offset_zero_proven: false
+    )
+
+fn sample_witness_v2() -> JitPersistentArtifactWitnessV2:
+    JitPersistentArtifactWitnessV2(
+        action_digest: DIGEST_A,
+        mir_identity: "mir-fn-add-v1",
+        function_id: "fn_add",
+        specialization_key: "i64,i64->i64",
+        dependency_digest: DIGEST_B,
+        provider_build: "cranelift-build-2026-12-26",
+        target_triple: "x86_64-unknown-linux-gnu",
+        abi_hash: "abi-sha256-2222",
+        cpu_features: ["sse4.2", "avx2"],
+        guard_schema: "guard-v1",
+        payload_sha256: DIGEST_C,
+        opt_tier: JitEngineKindV1.FastJit,
+        proof_kind: JitIrProofKindV1.TypedMirVerified,
+        entry: sample_entry()
+    )
+
+fn sample_hit_receipt() -> ExecutionCacheReceiptV1:
+    ExecutionCacheReceiptV1(
+        requested: "jit",
+        actual: "jit",
+        artifact: "cache/fn_add.jit",
+        tier: "fast_jit",
+        source_authority: "pinned_snapshot",
+        source_bytes_hashed: 256,
+        dependency_replay: "fresh",
+        payload_verified: true,
+        parser_calls: 0,
+        lowering_calls: 0,
+        codegen_calls: 0,
+        entry_calls: 1,
+        entry_returned: true,
+        fallback: false,
+        failure_phase: ExecutionFailurePhaseV1.None
+    )
+
+fn signed_receipt(variant_digest: text) -> PackageArchiveReceiptV1:
+    val member = PackageArchiveMemberReceiptV1(
+        name: "bytecode",
+        offset: 0u64,
+        extent: 4u64,
+        payload_digest: DIGEST_C
+    )
+    val unsigned = PackageArchiveReceiptV1(
+        package_key: "pkg.sample",
+        action_key: DIGEST_A,
+        archive_digest: DIGEST_B,
+        normalized_metadata_digest: DIGEST_A,
+        producer_identity: "producer-1",
+        producer_digest: DIGEST_A,
+        variant_digest: variant_digest,
+        dependency_interface_digests: [],
+        members: [member],
+        receipt_digest: ""
+    )
+    val canonical = package_archive_receipt_canonical_fields_v1(unsigned)
+    PackageArchiveReceiptV1(
+        package_key: unsigned.package_key,
+        action_key: unsigned.action_key,
+        archive_digest: unsigned.archive_digest,
+        normalized_metadata_digest: unsigned.normalized_metadata_digest,
+        producer_identity: unsigned.producer_identity,
+        producer_digest: unsigned.producer_digest,
+        variant_digest: unsigned.variant_digest,
+        dependency_interface_digests: unsigned.dependency_interface_digests,
+        members: unsigned.members,
+        receipt_digest: sha256_text(canonical)
+    )
+
+describe "EntryDescriptorV1 validation":
+    it "accepts valid non-zero offset and proven zero offset descriptors":
+        step("Validate non-zero offset")
+        expect(jit_entry_descriptor_validate_v1(sample_entry()).is_ok()).to_equal(true)
+
+        step("Validate offset 0 only when offset_zero_proven is true")
+        val base = sample_entry()
+        val zero_ok = EntryDescriptorV1(
+            entry_role: base.entry_role, symbol_name: base.symbol_name,
+            section_name: base.section_name, section_offset: 0,
+            bounded_extent: 64, section_size: 64,
+            signature_digest: base.signature_digest,
+            calling_convention: base.calling_convention,
+            invocation_abi: base.invocation_abi,
+            init_symbols: base.init_symbols,
+            offset_zero_proven: true
+        )
+        expect(jit_entry_descriptor_validate_v1(zero_ok).is_ok()).to_equal(true)
+
+    it "rejects unproven zero offset and empty string fields":
+        val base = sample_entry()
+        val zero_unproven = EntryDescriptorV1(
+            entry_role: base.entry_role, symbol_name: base.symbol_name,
+            section_name: base.section_name, section_offset: 0,
+            bounded_extent: 16, section_size: 64,
+            signature_digest: base.signature_digest,
+            calling_convention: base.calling_convention,
+            invocation_abi: base.invocation_abi,
+            init_symbols: base.init_symbols,
+            offset_zero_proven: false
+        )
+        expect(jit_entry_descriptor_validate_v1(zero_unproven).is_err()).to_equal(true)
+
+        val empty_role = EntryDescriptorV1(
+            entry_role: " ", symbol_name: base.symbol_name,
+            section_name: base.section_name, section_offset: base.section_offset,
+            bounded_extent: base.bounded_extent, section_size: base.section_size,
+            signature_digest: base.signature_digest,
+            calling_convention: base.calling_convention,
+            invocation_abi: base.invocation_abi,
+            init_symbols: base.init_symbols,
+            offset_zero_proven: base.offset_zero_proven
+        )
+        expect(jit_entry_descriptor_validate_v1(empty_role).is_err()).to_equal(true)
+
+        val empty_sym = EntryDescriptorV1(
+            entry_role: base.entry_role, symbol_name: "",
+            section_name: base.section_name, section_offset: base.section_offset,
+            bounded_extent: base.bounded_extent, section_size: base.section_size,
+            signature_digest: base.signature_digest,
+            calling_convention: base.calling_convention,
+            invocation_abi: base.invocation_abi,
+            init_symbols: base.init_symbols,
+            offset_zero_proven: base.offset_zero_proven
+        )
+        expect(jit_entry_descriptor_validate_v1(empty_sym).is_err()).to_equal(true)
+
+        val empty_sec = EntryDescriptorV1(
+            entry_role: base.entry_role, symbol_name: base.symbol_name,
+            section_name: "", section_offset: base.section_offset,
+            bounded_extent: base.bounded_extent, section_size: base.section_size,
+            signature_digest: base.signature_digest,
+            calling_convention: base.calling_convention,
+            invocation_abi: base.invocation_abi,
+            init_symbols: base.init_symbols,
+            offset_zero_proven: base.offset_zero_proven
+        )
+        expect(jit_entry_descriptor_validate_v1(empty_sec).is_err()).to_equal(true)
+
+        val empty_sig = EntryDescriptorV1(
+            entry_role: base.entry_role, symbol_name: base.symbol_name,
+            section_name: base.section_name, section_offset: base.section_offset,
+            bounded_extent: base.bounded_extent, section_size: base.section_size,
+            signature_digest: "",
+            calling_convention: base.calling_convention,
+            invocation_abi: base.invocation_abi,
+            init_symbols: base.init_symbols,
+            offset_zero_proven: base.offset_zero_proven
+        )
+        expect(jit_entry_descriptor_validate_v1(empty_sig).is_err()).to_equal(true)
+
+        val empty_cc = EntryDescriptorV1(
+            entry_role: base.entry_role, symbol_name: base.symbol_name,
+            section_name: base.section_name, section_offset: base.section_offset,
+            bounded_extent: base.bounded_extent, section_size: base.section_size,
+            signature_digest: base.signature_digest,
+            calling_convention: "",
+            invocation_abi: base.invocation_abi,
+            init_symbols: base.init_symbols,
+            offset_zero_proven: base.offset_zero_proven
+        )
+        expect(jit_entry_descriptor_validate_v1(empty_cc).is_err()).to_equal(true)
+
+        val empty_abi = EntryDescriptorV1(
+            entry_role: base.entry_role, symbol_name: base.symbol_name,
+            section_name: base.section_name, section_offset: base.section_offset,
+            bounded_extent: base.bounded_extent, section_size: base.section_size,
+            signature_digest: base.signature_digest,
+            calling_convention: base.calling_convention,
+            invocation_abi: "",
+            init_symbols: base.init_symbols,
+            offset_zero_proven: base.offset_zero_proven
+        )
+        expect(jit_entry_descriptor_validate_v1(empty_abi).is_err()).to_equal(true)
+
+    it "rejects negative offsets, non-positive sizes, and overflow-prone bounds":
+        val base = sample_entry()
+        val neg_off = EntryDescriptorV1(
+            entry_role: base.entry_role, symbol_name: base.symbol_name,
+            section_name: base.section_name, section_offset: -1,
+            bounded_extent: 16, section_size: 64,
+            signature_digest: base.signature_digest,
+            calling_convention: base.calling_convention,
+            invocation_abi: base.invocation_abi,
+            init_symbols: base.init_symbols,
+            offset_zero_proven: true
+        )
+        expect(jit_entry_descriptor_validate_v1(neg_off).is_err()).to_equal(true)
+
+        val zero_ext = EntryDescriptorV1(
+            entry_role: base.entry_role, symbol_name: base.symbol_name,
+            section_name: base.section_name, section_offset: 8,
+            bounded_extent: 0, section_size: 64,
+            signature_digest: base.signature_digest,
+            calling_convention: base.calling_convention,
+            invocation_abi: base.invocation_abi,
+            init_symbols: base.init_symbols,
+            offset_zero_proven: false
+        )
+        expect(jit_entry_descriptor_validate_v1(zero_ext).is_err()).to_equal(true)
+
+        val zero_size = EntryDescriptorV1(
+            entry_role: base.entry_role, symbol_name: base.symbol_name,
+            section_name: base.section_name, section_offset: 8,
+            bounded_extent: 8, section_size: 0,
+            signature_digest: base.signature_digest,
+            calling_convention: base.calling_convention,
+            invocation_abi: base.invocation_abi,
+            init_symbols: base.init_symbols,
+            offset_zero_proven: false
+        )
+        expect(jit_entry_descriptor_validate_v1(zero_size).is_err()).to_equal(true)
+
+        val off_gt_size = EntryDescriptorV1(
+            entry_role: base.entry_role, symbol_name: base.symbol_name,
+            section_name: base.section_name, section_offset: 200,
+            bounded_extent: 8, section_size: 128,
+            signature_digest: base.signature_digest,
+            calling_convention: base.calling_convention,
+            invocation_abi: base.invocation_abi,
+            init_symbols: base.init_symbols,
+            offset_zero_proven: false
+        )
+        expect(jit_entry_descriptor_validate_v1(off_gt_size).is_err()).to_equal(true)
+
+        val overflow_ext = EntryDescriptorV1(
+            entry_role: base.entry_role, symbol_name: base.symbol_name,
+            section_name: base.section_name, section_offset: 16,
+            bounded_extent: 9223372036854775807, section_size: 128,
+            signature_digest: base.signature_digest,
+            calling_convention: base.calling_convention,
+            invocation_abi: base.invocation_abi,
+            init_symbols: base.init_symbols,
+            offset_zero_proven: false
+        )
+        expect(jit_entry_descriptor_validate_v1(overflow_ext).is_err()).to_equal(true)
+
+describe "JitPersistentArtifactWitnessV2 admission":
+    it "admits exact match when proof, entry, host cpu features, and payload hash verify":
+        val w = sample_witness_v2()
+        val host = ["sse4.2", "avx2", "bmi2"]
+        val res = jit_persistent_witness_admit_v2(w, w, host, DIGEST_C)
+        expect(res.is_ok()).to_equal(true)
+        expect(res.unwrap()).to_equal(JitAdmissionStatusV1.Admitted)
+
+    it "rejects non-TypedMirVerified proof with rejected_invalid_proof":
+        val w = sample_witness_v2()
+        val advisory = JitPersistentArtifactWitnessV2(
+            action_digest: w.action_digest, mir_identity: w.mir_identity,
+            function_id: w.function_id, specialization_key: w.specialization_key,
+            dependency_digest: w.dependency_digest, provider_build: w.provider_build,
+            target_triple: w.target_triple, abi_hash: w.abi_hash,
+            cpu_features: w.cpu_features, guard_schema: w.guard_schema,
+            payload_sha256: w.payload_sha256, opt_tier: w.opt_tier,
+            proof_kind: JitIrProofKindV1.AdvisoryProfileOnly, entry: w.entry
+        )
+        val r = jit_persistent_witness_admit_v2(w, advisory, w.cpu_features, DIGEST_C)
+        expect(r.is_err()).to_equal(true)
+        expect(r.unwrap_err()).to_equal("rejected_invalid_proof")
+
+        val no_proof = JitPersistentArtifactWitnessV2(
+            action_digest: w.action_digest, mir_identity: w.mir_identity,
+            function_id: w.function_id, specialization_key: w.specialization_key,
+            dependency_digest: w.dependency_digest, provider_build: w.provider_build,
+            target_triple: w.target_triple, abi_hash: w.abi_hash,
+            cpu_features: w.cpu_features, guard_schema: w.guard_schema,
+            payload_sha256: w.payload_sha256, opt_tier: w.opt_tier,
+            proof_kind: JitIrProofKindV1.None, entry: w.entry
+        )
+        val r2 = jit_persistent_witness_admit_v2(no_proof, no_proof, w.cpu_features, DIGEST_C)
+        expect(r2.is_err()).to_equal(true)
+        expect(r2.unwrap_err()).to_equal("rejected_invalid_proof")
+
+    it "rejects mismatched witness fields, missing cpu feature, invalid entry, and bad payload hash":
+        val w = sample_witness_v2()
+
+        val bad_dep = JitPersistentArtifactWitnessV2(
+            action_digest: w.action_digest, mir_identity: w.mir_identity,
+            function_id: w.function_id, specialization_key: w.specialization_key,
+            dependency_digest: DIGEST_A, provider_build: w.provider_build,
+            target_triple: w.target_triple, abi_hash: w.abi_hash,
+            cpu_features: w.cpu_features, guard_schema: w.guard_schema,
+            payload_sha256: w.payload_sha256, opt_tier: w.opt_tier,
+            proof_kind: w.proof_kind, entry: w.entry
+        )
+        expect(jit_persistent_witness_admit_v2(w, bad_dep, w.cpu_features, DIGEST_C).is_err()).to_equal(true)
+
+        val bad_tier = JitPersistentArtifactWitnessV2(
+            action_digest: w.action_digest, mir_identity: w.mir_identity,
+            function_id: w.function_id, specialization_key: w.specialization_key,
+            dependency_digest: w.dependency_digest, provider_build: w.provider_build,
+            target_triple: w.target_triple, abi_hash: w.abi_hash,
+            cpu_features: w.cpu_features, guard_schema: w.guard_schema,
+            payload_sha256: w.payload_sha256, opt_tier: JitEngineKindV1.OptimizedJit,
+            proof_kind: w.proof_kind, entry: w.entry
+        )
+        expect(jit_persistent_witness_admit_v2(w, bad_tier, w.cpu_features, DIGEST_C).is_err()).to_equal(true)
+
+        val empty_guard = JitPersistentArtifactWitnessV2(
+            action_digest: w.action_digest, mir_identity: w.mir_identity,
+            function_id: w.function_id, specialization_key: w.specialization_key,
+            dependency_digest: w.dependency_digest, provider_build: w.provider_build,
+            target_triple: w.target_triple, abi_hash: w.abi_hash,
+            cpu_features: w.cpu_features, guard_schema: "",
+            payload_sha256: w.payload_sha256, opt_tier: w.opt_tier,
+            proof_kind: w.proof_kind, entry: w.entry
+        )
+        expect(jit_persistent_witness_admit_v2(empty_guard, empty_guard, w.cpu_features, DIGEST_C).is_err()).to_equal(true)
+
+        val bad_entry_syms = EntryDescriptorV1(
+            entry_role: w.entry.entry_role, symbol_name: w.entry.symbol_name,
+            section_name: w.entry.section_name, section_offset: w.entry.section_offset,
+            bounded_extent: w.entry.bounded_extent, section_size: w.entry.section_size,
+            signature_digest: w.entry.signature_digest,
+            calling_convention: w.entry.calling_convention,
+            invocation_abi: w.entry.invocation_abi,
+            init_symbols: ["_init_other"],
+            offset_zero_proven: w.entry.offset_zero_proven
+        )
+        val bad_entry_w = JitPersistentArtifactWitnessV2(
+            action_digest: w.action_digest, mir_identity: w.mir_identity,
+            function_id: w.function_id, specialization_key: w.specialization_key,
+            dependency_digest: w.dependency_digest, provider_build: w.provider_build,
+            target_triple: w.target_triple, abi_hash: w.abi_hash,
+            cpu_features: w.cpu_features, guard_schema: w.guard_schema,
+            payload_sha256: w.payload_sha256, opt_tier: w.opt_tier,
+            proof_kind: w.proof_kind, entry: bad_entry_syms
+        )
+        expect(jit_persistent_witness_admit_v2(w, bad_entry_w, w.cpu_features, DIGEST_C).is_err()).to_equal(true)
+
+        val missing_cpu = ["sse4.2"]
+        expect(jit_persistent_witness_admit_v2(w, w, missing_cpu, DIGEST_C).is_err()).to_equal(true)
+
+        expect(jit_persistent_witness_admit_v2(w, w, w.cpu_features, DIGEST_A).is_err()).to_equal(true)
+        expect(jit_persistent_witness_admit_v2(w, w, w.cpu_features, "").is_err()).to_equal(true)
+
+describe "ExecutionCacheReceiptV1 validation and SDN rendering":
+    it "accepts honest jit cache hit under no_compile_guard":
+        val r = sample_hit_receipt()
+        expect(execution_cache_receipt_validate_v1(r, true).is_ok()).to_equal(true)
+        val sdn = execution_cache_receipt_render_sdn_v1(r)
+        expect(sdn).to_contain("execution_cache_receipt |requested, actual, artifact, tier, source_authority, source_bytes_hashed, dependency_replay, payload_verified, parser_calls, lowering_calls, codegen_calls, entry_calls, entry_returned, fallback, failure_phase|")
+        expect(sdn).to_contain("\"none\"")
+        expect(sdn).to_contain("\"cache/fn_add.jit\"")
+
+    it "rejects negative counters, post-entry fallback, dishonest hits, and no_compile_guard violations":
+        val neg_bytes = ExecutionCacheReceiptV1(
+            requested: "jit", actual: "jit", artifact: "a", tier: "fast_jit",
+            source_authority: "pinned", source_bytes_hashed: -1,
+            dependency_replay: "fresh", payload_verified: true,
+            parser_calls: 0, lowering_calls: 0, codegen_calls: 0,
+            entry_calls: 1, entry_returned: true, fallback: false,
+            failure_phase: ExecutionFailurePhaseV1.None
+        )
+        expect(execution_cache_receipt_validate_v1(neg_bytes, false).is_err()).to_equal(true)
+
+        val post_entry_fb = ExecutionCacheReceiptV1(
+            requested: "jit", actual: "interpreter", artifact: "a", tier: "fast_jit",
+            source_authority: "pinned", source_bytes_hashed: 10,
+            dependency_replay: "fresh", payload_verified: true,
+            parser_calls: 0, lowering_calls: 0, codegen_calls: 0,
+            entry_calls: 0, entry_returned: false, fallback: true,
+            failure_phase: ExecutionFailurePhaseV1.PostEntry
+        )
+        expect(execution_cache_receipt_validate_v1(post_entry_fb, false).is_err()).to_equal(true)
+
+        val entered_then_fb = ExecutionCacheReceiptV1(
+            requested: "jit", actual: "interpreter", artifact: "a", tier: "fast_jit",
+            source_authority: "pinned", source_bytes_hashed: 10,
+            dependency_replay: "fresh", payload_verified: true,
+            parser_calls: 0, lowering_calls: 0, codegen_calls: 0,
+            entry_calls: 1, entry_returned: false, fallback: true,
+            failure_phase: ExecutionFailurePhaseV1.PreEntry
+        )
+        expect(execution_cache_receipt_validate_v1(entered_then_fb, false).is_err()).to_equal(true)
+
+        val pre_entry_fb = ExecutionCacheReceiptV1(
+            requested: "jit", actual: "interpreter", artifact: "a", tier: "fast_jit",
+            source_authority: "pinned", source_bytes_hashed: 10,
+            dependency_replay: "fresh", payload_verified: false,
+            parser_calls: 0, lowering_calls: 0, codegen_calls: 0,
+            entry_calls: 0, entry_returned: false, fallback: true,
+            failure_phase: ExecutionFailurePhaseV1.PreEntry
+        )
+        expect(execution_cache_receipt_validate_v1(pre_entry_fb, true).is_ok()).to_equal(true)
+        expect(execution_failure_phase_name_v1(ExecutionFailurePhaseV1.PreEntry)).to_equal("pre_entry")
+        expect(execution_failure_phase_name_v1(ExecutionFailurePhaseV1.PostEntry)).to_equal("post_entry")
+
+        val unverified_hit = ExecutionCacheReceiptV1(
+            requested: "native", actual: "native", artifact: "a.smf", tier: "aot",
+            source_authority: "pinned", source_bytes_hashed: 10,
+            dependency_replay: "fresh", payload_verified: false,
+            parser_calls: 0, lowering_calls: 0, codegen_calls: 0,
+            entry_calls: 1, entry_returned: true, fallback: false,
+            failure_phase: ExecutionFailurePhaseV1.None
+        )
+        expect(execution_cache_receipt_validate_v1(unverified_hit, false).is_err()).to_equal(true)
+
+        val codegen_hit = ExecutionCacheReceiptV1(
+            requested: "jit", actual: "jit", artifact: "a.jit", tier: "fast_jit",
+            source_authority: "pinned", source_bytes_hashed: 10,
+            dependency_replay: "fresh", payload_verified: true,
+            parser_calls: 0, lowering_calls: 0, codegen_calls: 1,
+            entry_calls: 1, entry_returned: true, fallback: false,
+            failure_phase: ExecutionFailurePhaseV1.None
+        )
+        expect(execution_cache_receipt_validate_v1(codegen_hit, false).is_err()).to_equal(true)
+
+        val zero_entry_hit = ExecutionCacheReceiptV1(
+            requested: "jit", actual: "jit", artifact: "a.jit", tier: "fast_jit",
+            source_authority: "pinned", source_bytes_hashed: 10,
+            dependency_replay: "fresh", payload_verified: true,
+            parser_calls: 0, lowering_calls: 0, codegen_calls: 0,
+            entry_calls: 0, entry_returned: false, fallback: false,
+            failure_phase: ExecutionFailurePhaseV1.None
+        )
+        expect(execution_cache_receipt_validate_v1(zero_entry_hit, false).is_err()).to_equal(true)
+
+        val guarded_parse = ExecutionCacheReceiptV1(
+            requested: "jit", actual: "interpreter", artifact: "a.jit", tier: "interpreter",
+            source_authority: "pinned", source_bytes_hashed: 10,
+            dependency_replay: "fresh", payload_verified: false,
+            parser_calls: 1, lowering_calls: 0, codegen_calls: 0,
+            entry_calls: 0, entry_returned: false, fallback: true,
+            failure_phase: ExecutionFailurePhaseV1.PreEntry
+        )
+        expect(execution_cache_receipt_validate_v1(guarded_parse, true).is_err()).to_equal(true)
+        expect(execution_cache_receipt_validate_v1(guarded_parse, false).is_ok()).to_equal(true)
+
+describe "InterpreterPackageRetainedLoadV1 fail-closed contracts":
+    it "retains section bytes and sha256 digest via sha256_u8_hex":
+        val payload: [u8] = [0x41u8, 0x42u8, 0x43u8]
+        val digest = sha256_u8_hex(payload)
+        expect(digest.len()).to_equal(64)
+        val retained = InterpreterRetainedSectionV1("bytecode", payload, digest)
+        expect(retained.name).to_equal("bytecode")
+        expect(retained.bytes.len()).to_equal(3)
+        expect(retained.sha256).to_equal(digest)
+
+    it "fails closed on invalid snapshot, resolver, route, variant, and missing archive":
+        val snap = ImportSnapshotIdentityV1("rev-1", DIGEST_A, DIGEST_B)
+        val bad_snap = ImportSnapshotIdentityV1("", DIGEST_A, DIGEST_B)
+        val res = PackageCommandResolutionV1(DIGEST_A, "gen-1", DIGEST_B)
+        val bad_res = PackageCommandResolutionV1("", "gen-1", DIGEST_B)
+        val receipt_ok = signed_receipt(DIGEST_B)
+        val receipt_other = signed_receipt(DIGEST_C)
+        val adm_ok = PackageArchiveAdmissionV1(
+            "pkg.sample", ["pkg.sample.mod"], [], "missing.archive",
+            PackageArchiveLoadV1(true, "ok", false, "missing.archive", Some(receipt_ok)))
+        val adm_other = PackageArchiveAdmissionV1(
+            "pkg.sample", ["pkg.sample.mod"], [], "missing.archive",
+            PackageArchiveLoadV1(true, "ok", false, "missing.archive", Some(receipt_other)))
+        val route_ok = PackageIndexRouteV1(true, "ok", [], [], [], [adm_ok])
+        val route_other = PackageIndexRouteV1(true, "ok", [], [], [], [adm_other])
+        val route_bad = PackageIndexRouteV1(false, "bad-index", [], [], [], [])
+
+        val e1 = interpreter_load_package_retained_v1(route_ok, bad_snap, res, "nonexistent-cas", ["bytecode"])
+        expect(e1.is_err()).to_equal(true)
+        expect(e1.unwrap_err().code).to_equal("IL1001")
+
+        val e2 = interpreter_load_package_retained_v1(route_ok, snap, bad_res, "nonexistent-cas", ["bytecode"])
+        expect(e2.is_err()).to_equal(true)
+        expect(e2.unwrap_err().code).to_equal("IL1002")
+
+        val e3 = interpreter_load_package_retained_v1(route_bad, snap, res, "nonexistent-cas", ["bytecode"])
+        expect(e3.is_err()).to_equal(true)
+        expect(e3.unwrap_err().code).to_equal("IL1003")
+
+        val e4 = interpreter_load_package_retained_v1(route_other, snap, res, "nonexistent-cas", ["bytecode"])
+        expect(e4.is_err()).to_equal(true)
+        expect(e4.unwrap_err().code).to_equal("IL1005")
+
+        val e5 = interpreter_load_package_retained_v1(route_ok, snap, res, "nonexistent-cas", ["bytecode"])
+        expect(e5.is_err()).to_equal(true)
+        expect(e5.unwrap_err().code).to_equal("IL1004")

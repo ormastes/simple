@@ -1,0 +1,112 @@
+# Executable unit specification for SmfCachedOutcomeV1 classification and pre-entry honesty.
+# @req RB-LOAD-01
+
+use std.spec.{describe, it, expect, step}
+use compiler.common.driver_core_types.{CompileResult}
+use compiler.driver.driver_api_interpret.{
+    SmfCachedOutcomeV1,
+    smf_cached_classify_outcome_v1,
+    smf_cached_result_falls_back_v1
+}
+use compiler.interp.execution.jit_cache_witness_v1.{
+    ExecutionFailurePhaseV1,
+    ExecutionCacheReceiptV1,
+    execution_cache_receipt_validate_v1
+}
+
+describe "SmfCachedOutcomeV1 pre-entry vs post-entry classification":
+    it "classifies SMF load failures as PreEntryMiss matching legacy fallback":
+        val err = CompileResult.RuntimeError("SMF execution failed: missing SMF path")
+        expect(smf_cached_result_falls_back_v1(err)).to_equal(true)
+        match smf_cached_classify_outcome_v1(err):
+            case SmfCachedOutcomeV1.PreEntryMiss(message):
+                expect(message).to_equal("SMF execution failed: missing SMF path")
+            case _:
+                expect("expected PreEntryMiss").to_equal("")
+
+    it "classifies CodegenError as PreEntryRefused matching legacy fallback":
+        val err = CompileResult.CodegenError("no lane available")
+        expect(smf_cached_result_falls_back_v1(err)).to_equal(true)
+        match smf_cached_classify_outcome_v1(err):
+            case SmfCachedOutcomeV1.PreEntryRefused(message):
+                expect(message).to_equal("no lane available")
+            case _:
+                expect("expected PreEntryRefused").to_equal("")
+
+    it "classifies Success and non-pre-entry errors as ProgramOutcome without fallback":
+        val ok_val = CompileResult.Success(Some("42"))
+        expect(smf_cached_result_falls_back_v1(ok_val)).to_equal(false)
+        match smf_cached_classify_outcome_v1(ok_val):
+            case SmfCachedOutcomeV1.ProgramOutcome(inner):
+                expect(inner.is_success()).to_equal(true)
+            case _:
+                expect("expected ProgramOutcome for Success").to_equal("")
+
+        val ok_none = CompileResult.Success(None)
+        expect(smf_cached_result_falls_back_v1(ok_none)).to_equal(false)
+        match smf_cached_classify_outcome_v1(ok_none):
+            case SmfCachedOutcomeV1.ProgramOutcome(inner):
+                expect(inner.is_success()).to_equal(true)
+            case _:
+                expect("expected ProgramOutcome for Success(None)").to_equal("")
+
+        val user_rt = CompileResult.RuntimeError("division by zero")
+        expect(smf_cached_result_falls_back_v1(user_rt)).to_equal(false)
+        match smf_cached_classify_outcome_v1(user_rt):
+            case SmfCachedOutcomeV1.ProgramOutcome(inner):
+                match inner:
+                    case CompileResult.RuntimeError(msg):
+                        expect(msg).to_equal("division by zero")
+                    case _:
+                        expect("expected inner RuntimeError").to_equal("")
+            case _:
+                expect("expected ProgramOutcome for user RuntimeError").to_equal("")
+
+        val parse_err = CompileResult.ParseError(["unexpected token"])
+        expect(smf_cached_result_falls_back_v1(parse_err)).to_equal(false)
+        match smf_cached_classify_outcome_v1(parse_err):
+            case SmfCachedOutcomeV1.ProgramOutcome(_):
+                expect(parse_err.is_success()).to_equal(false)
+            case _:
+                expect("expected ProgramOutcome for ParseError").to_equal("")
+
+    it "integrates pre-entry fallback honesty with ExecutionCacheReceiptV1":
+        step("PreEntryMiss before entry allows fallback")
+        val pre_receipt = ExecutionCacheReceiptV1(
+            requested: "native",
+            actual: "interpreter",
+            artifact: "build/smf/demo.smf",
+            tier: "interpreter",
+            source_authority: "pinned_manifest",
+            source_bytes_hashed: 64,
+            dependency_replay: "fresh",
+            payload_verified: false,
+            parser_calls: 0,
+            lowering_calls: 0,
+            codegen_calls: 0,
+            entry_calls: 0,
+            entry_returned: false,
+            fallback: true,
+            failure_phase: ExecutionFailurePhaseV1.PreEntry
+        )
+        expect(execution_cache_receipt_validate_v1(pre_receipt, true).is_ok()).to_equal(true)
+
+        step("ProgramOutcome after entry forbids fallback")
+        val post_receipt = ExecutionCacheReceiptV1(
+            requested: "native",
+            actual: "interpreter",
+            artifact: "build/smf/demo.smf",
+            tier: "interpreter",
+            source_authority: "pinned_manifest",
+            source_bytes_hashed: 64,
+            dependency_replay: "fresh",
+            payload_verified: true,
+            parser_calls: 0,
+            lowering_calls: 0,
+            codegen_calls: 0,
+            entry_calls: 1,
+            entry_returned: false,
+            fallback: true,
+            failure_phase: ExecutionFailurePhaseV1.PostEntry
+        )
+        expect(execution_cache_receipt_validate_v1(post_receipt, false).is_err()).to_equal(true)
