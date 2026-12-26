@@ -3276,6 +3276,39 @@ impl MirLowering:
                                 case _:
                                     val _ = self.lower_expr(value)
                             return
+                        # Decision 49 for `PLACE op= value`: fix the place
+                        # (owner and index/key value, left to right, each part
+                        # once) BEFORE evaluating `value`; then read the
+                        # current content of that place and apply `op`.
+                        var pre_place_kind: i64 = 0
+                        var pre_place_base: LocalId = 0
+                        var pre_place_index: LocalId = 0
+                        if op.?:
+                            match target.kind:
+                                case Field(f_base, _, _):
+                                    pre_place_base = self.option_record_receiver_payload_v1(f_base, self.lower_expr(f_base))
+                                    pre_place_kind = 2
+                                case Index(i_base, i_idx):
+                                    var idx_is_range = false
+                                    match i_idx.kind:
+                                        case HirExprKind.Range(_, _, _, _): idx_is_range = true
+                                        case _: ()
+                                    var idx_is_optional_elem = false
+                                    if val elem_ty = self.declared_container_read_type(target):
+                                        match elem_ty.kind:
+                                            case HirTypeKind.Optional(_): idx_is_optional_elem = true
+                                            case _: ()
+                                    if not idx_is_range and not idx_is_optional_elem:
+                                        pre_place_base = self.lower_expr(i_base)
+                                        if self.local_is_runtime_dict(pre_place_base):
+                                            pre_place_index = self.lower_dict_key(i_idx, Some(i_base))
+                                            pre_place_kind = 3
+                                        else:
+                                            var raw_pre_idx = self.lower_plain_operand_v1(i_idx)
+                                            pre_place_index = self.option_payload_for_int_sink(
+                                                raw_pre_idx, HirType(kind: HirTypeKind.Int(64, true), span: i_idx.span))
+                                            pre_place_kind = 1
+                                case _: ()
                         val declared_list = self.declared_list_target_v1(target)
                         val stored = self.declared_list_assigned_v1(target, self.int_assigned_value_v1(target, value))
                         var packed_literal: LocalId? = None
@@ -3286,7 +3319,7 @@ impl MirLowering:
                         val lowered_value: LocalId = packed_literal ?? typed_lambda ?? self.lower_assigned_value_v1(target, op.?, stored)
                         val operand_value: LocalId = if op.?: self.open_operand_v1(stored, lowered_value) else: lowered_value
                         val value_local: LocalId = self.list_of_typed_array_v1(stored.kind, operand_value, list_slot) ?? operand_value
-                        self.lower_assign(target, op, value_local, stored.kind)
+                        self.lower_assign_with_fixed_place_v1(target, op, value_local, stored.kind, pre_place_kind, pre_place_base, pre_place_index)
                         if val list_local = declared_list:
                             if self.find_local_hir_type(value_local.id).is_none():
                                 # `[1u64]` shows its kind in the MIR type only; the kind before it is no longer true.
@@ -3969,6 +4002,11 @@ impl MirLowering:
 
     me lower_assign(target: HirExpr, op: HirAssignOp?, value_local: LocalId, value_kind: HirExprKind):
         """Lower assignment."""
+        self.lower_assign_with_fixed_place_v1(target, op, value_local, value_kind, 0, LocalId(id: 0), LocalId(id: 0))
+
+    me lower_assign_with_fixed_place_v1(target: HirExpr, op: HirAssignOp?, value_local: LocalId, value_kind: HirExprKind,
+            pre_place_kind: i64, pre_place_base: LocalId, pre_place_index: LocalId):
+        """Lower assignment, reusing a place fixed before RHS evaluation."""
         match target.kind:
             case Var(symbol):
                 self.lower_assign_var(mir_stmt_symbol_id_value(symbol), op, value_local, target.span, value_kind)
@@ -4005,7 +4043,10 @@ impl MirLowering:
                 self.warn_element_alias_write_v1(target)
                 self.note_container_write_v1(target, target.span.line)
                 # A `T?` record receiver stores into the record, not its Option box.
-                val receiver: LocalId = self.option_record_receiver_payload_v1(base, self.lower_expr(base))
+                val receiver: LocalId = if pre_place_kind == 2:
+                    pre_place_base
+                else:
+                    self.option_record_receiver_payload_v1(base, self.lower_expr(base))
                 var rhs_value = value_local
                 # Bitfield-ness is probed with the pure predicate pair (no MIR
                 # emitted) so the compound read can be routed to the packed
@@ -4128,7 +4169,13 @@ impl MirLowering:
                 if val element_op = op:
                     if self.lower_optional_element_compound_v1(target, element_op, value_local, value_kind):
                         return
-                val receiver: LocalId = self.lower_expr(base)
+                val base_is_pure_place = match base.kind:
+                    case Var(_) | NamedVar(_, _): true
+                    case _: false
+                val receiver: LocalId = if pre_place_kind == 1 or pre_place_kind == 3:
+                    if base_is_pure_place: self.lower_expr(base) else: pre_place_base
+                else:
+                    self.lower_expr(base)
                 # Dict handles insert via rt_dict_set with a tagged key, NOT the
                 # raw rt_array_set/GEP path below (which treats the string key as
                 # an element offset). Mirrors the dict getter in expr_dispatch.
@@ -4138,7 +4185,7 @@ impl MirLowering:
                     # runs exactly once (same rule as the array arm below).
                     # A key read ends the block, so the text is looked up first.
                     val shared_text: LocalId? = if op.is_none() and self.local_is_str(value_local): text_read_handle_v1(self.builder.instructions, value_local) else: None
-                    val dict_key = self.lower_dict_key(index, Some(base))
+                    val dict_key = if pre_place_kind == 3: pre_place_index else: self.lower_dict_key(index, Some(base))
                     val made_key = self.take_tuple_key_v1(dict_key)
                     var dict_value = value_local
                     if not op.?:
@@ -4200,9 +4247,12 @@ impl MirLowering:
                     self.builder = b_dset
                     self.release_unused_tuple_key_v1(receiver, count_before, made_key)
                     return
-                var index_local: LocalId = self.lower_plain_operand_v1(index)
-                index_local = self.option_payload_for_int_sink(
-                    index_local, HirType(kind: HirTypeKind.Int(64, true), span: index.span))
+                var index_local: LocalId = if pre_place_kind == 1:
+                    pre_place_index
+                else:
+                    self.option_payload_for_int_sink(
+                        self.lower_plain_operand_v1(index),
+                        HirType(kind: HirTypeKind.Int(64, true), span: index.span))
                 if self.current_gpu_lowering_caps.uses_raw_buffer_params:
                     if val receiver_type = self.local_mir_type_of(receiver):
                         match receiver_type.kind:

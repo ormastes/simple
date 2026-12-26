@@ -38,6 +38,13 @@ use std.nogc_sync_mut.io.math.{
     math_floor, math_log, math_log10, math_log2, math_sinh, math_tanh
 }
 
+fn _interp_method_is_mutating_v1(method_name: text) -> bool:
+    match method_name:
+        case "push" | "append" | "pop" | "insert" | "remove" | "clear" |
+                "extend" | "merge" | "__plus_merge__" | "reverse" | "sort" |
+                "set" | "fill" | "write_span" | "fill_span" | "delete": true
+        case _: false
+
 var _interp_range_array_alloc_count: i64 = 0
 
 fn _interp_value_to_f64(v: Value) -> f64?:
@@ -1744,6 +1751,19 @@ impl InterpreterBackendImpl:
                     if method_name == "len": return Ok(backend_value_int_v1(entries.len()))
                     if method_name == "is_empty": return Ok(backend_value_bool_v1(entries.len() == 0))
                 case _: ()
+        # Pin module-level indices on the receiver place before arguments run
+        # (Decision 49: place fixed first, left to right, each part once;
+        # arguments run second; place content read and mutated third).
+        val um_pin: HirExpr? = match recv:
+            case Value.Struct(_, _) | Value.Array(_) | Value.Dict(_) | Value.Object(_):
+                if interp_copyout_pin_candidate(receiver): self.copyout_pin_place(receiver, ctx) else: None
+            case _:
+                if method_name == "__plus_merge__" and interp_copyout_pin_candidate(receiver):
+                    self.copyout_pin_place(receiver, ctx)
+                else:
+                    None
+        if val pinned_recv = um_pin:
+            receiver = pinned_recv
         # Checked before the argument array below is built, so the desugared
         # `x = x + y` costs no allocation beyond what `+` itself makes.
         if n_args == 1:
@@ -1755,10 +1775,6 @@ impl InterpreterBackendImpl:
                         # A user-written array `xs.merge(ys)`: extend, as MIR does.
                         return self.eval_desugared_plus_merge(receiver, recv, args[0].value, ctx, span)
                     case _: ()
-        # Capture a struct place before a later argument can change its index.
-        val um_pin: HirExpr? = match recv:
-            case Value.Struct(_, _): self.copyout_pin_place(receiver, ctx)
-            case _: None
         var um_pargs: [HirCallArg] = []
         var um_i = 0
         var a: [Value] = []
@@ -1784,7 +1800,8 @@ impl InterpreterBackendImpl:
                     case _: ()
             um_i = um_i + 1
         val um_kept = self.xfer_release(um_xfer, ctx)
-        recv = self.receiver_after_args(um_pin ?? receiver, recv, args, um_xfer, ctx)
+        val um_mutating = _interp_method_is_mutating_v1(method_name)
+        recv = self.receiver_after_args_checked(receiver, recv, args, um_xfer, um_mutating, ctx)?
         match recv:
             case Value.String(s):
                 # `s[a:b]` cuts by code point; `s.slice(a, b)` below by byte.
@@ -2847,20 +2864,27 @@ impl InterpreterBackendImpl:
         if interp_is_option(recv):
             return self.eval_desugared_plus_merge(receiver, interp_open_operand(recv, span)?, addend, ctx, span)
         val other = interp_open_operand(self.eval_expr(addend, ctx)?, addend.span)?
+        var cur_recv = recv
+        if not interp_pure_or_lit_arg(addend) and self.copyout_place_kind(receiver, ctx) != 0:
+            val refreshed = self.eval_expr(receiver, ctx)?
+            val deref_refreshed: Value = match refreshed:
+                case Value.Ref(_, _): self.deref_value(refreshed, ctx)
+                case _: refreshed
+            cur_recv = if interp_is_option(deref_refreshed): interp_open_operand(deref_refreshed, span)? else: deref_refreshed
         var add_owner = ""
-        match recv:
+        match cur_recv:
             case Value.Object(ov): add_owner = ctx.env.store.class_name_of(ov.handle)
             case Value.Struct(stype, _): add_owner = stype
             case _: ()
-        var sum = recv
+        var sum = cur_recv
         if add_owner != "":
-            val add_args: [Value] = [recv, other]
+            val add_args: [Value] = [cur_recv, other]
             if val add_res = self.call_method_by_key("{add_owner}::__add__", add_args, ctx):
                 sum = add_res?
             else:
                 return Err(BackendError.type_error("invalid operands for + ({add_owner.split("\u001f")[0]} has no __add__)", Some(span)))
         else:
-            val scalar_sum = self.eval_binop(HirBinOp.Add, recv, other, span, interp_hir_expr_unsigned(receiver), interp_hir_expr_unsigned(addend))
+            val scalar_sum = self.eval_binop(HirBinOp.Add, cur_recv, other, span, interp_hir_expr_unsigned(receiver), interp_hir_expr_unsigned(addend))
             sum = interp_wrap_narrow_result(scalar_sum, hir_expr_wrap_code(receiver))?
             if val slot = self.resolve_assign_slot_type(receiver, ctx):
                 sum = interp_check_scalar_place_v1(sum, slot, "assignment target", span)?
@@ -2914,6 +2938,8 @@ impl InterpreterBackendImpl:
                     return Some(interp_hir_expr_with_kind(ix, HirExprKind.IntLit(iv, None)))
                 case Value.String(sv):
                     return Some(interp_hir_expr_with_kind(ix, HirExprKind.StringLit(sv, None)))
+                case Value.Bool(bv):
+                    return Some(interp_hir_expr_with_kind(ix, HirExprKind.BoolLit(bv)))
                 case _: ()
         None
 
@@ -2962,30 +2988,38 @@ impl InterpreterBackendImpl:
         None
 
     fn receiver_after_args(place: HirExpr, recv: Value, args: [HirCallArg], xfer: [text], ctx: EvalContext) -> Value:
+        match self.receiver_after_args_checked(place, recv, args, xfer, false, ctx):
+            case Ok(v): v
+            case Err(_): recv
+
+    fn receiver_after_args_checked(place: HirExpr, recv: Value, args: [HirCallArg], xfer: [text], propagate_err: bool, ctx: EvalContext) -> Result<Value, BackendError>:
         """The receiver as the arguments left it. Lists, dictionaries and
         structs are values here, so what an argument changed in the receiver is
         only seen by reading its place again. Text keeps the value it had, as
-        in native code."""
+        in native code. When `propagate_err` is true (mutating builtin method),
+        an invalidated place (e.g. an index now out of bounds) stops with that
+        error before the method runs (Decision 49)."""
         if xfer.len() > 0 and xfer[0] != "":
-            return recv
+            return Ok(recv)
         var runs_code = false
         for arg in args:
             if not interp_pure_or_lit_arg(arg.value):
                 runs_code = true
         if not runs_code:
-            return recv
+            return Ok(recv)
         match recv:
-            case Value.Array(_) | Value.Dict(_) | Value.Struct(_, _): ()
-            case _: return recv
+            case Value.Array(_) | Value.Dict(_) | Value.Struct(_, _) | Value.Object(_): ()
+            case _: return Ok(recv)
         if self.copyout_place_kind(place, ctx) == 0:
-            return recv
+            return Ok(recv)
         match self.eval_expr(place, ctx):
             case Ok(now):
                 val current: Value = match now:
                     case Value.Ref(_, _): self.deref_value(now, ctx)
                     case _: now
-                if current.type_name() == recv.type_name(): current else: recv
-            case Err(_): recv
+                if current.type_name() == recv.type_name(): Ok(current) else: Ok(recv)
+            case Err(e):
+                if propagate_err: Err(e) else: Ok(recv)
 
     fn copyout_prepin_place(e: HirExpr, ctx: EvalContext) -> Result<HirExpr, BackendError>:
         """`e` with each call-computed index on its Field/Index chain (not a
