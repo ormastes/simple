@@ -1,0 +1,71 @@
+# Purpose and audience: what an ordinary account can reach by enrolling a device, and what a host certificate may name.
+# @req REQ-SSOD-HARDENING-LOGIN
+# plan: doc/03_plan/os/services/simpleos_advanced_services_plan_2026-12-22.md (decision D3)
+
+use std.spec.{describe, it, expect}
+use std.common.contracts.security.authority_v1.{PrincipalId}
+use std.common.contracts.security.authority_descriptor_v1.{AuthorityDescriptorV1, EnrollmentReceiptV1}
+use std.common.contracts.security.provider_v1.{KeyPurpose}
+use std.common.crypto.ed25519.{ed25519_pubkey, pure_ed25519_sign}
+use std.nogc_sync_mut.security.providers.registry_v1.{domain_separated_payload}
+use std.nogc_sync_mut.security.ssod.enrollment_service_v1.{approve_pending_enrollment, begin_device_enrollment, complete_device_enrollment, enrollment_challenge_bytes}
+use std.nogc_sync_mut.security.ssod.ssod_server_v1.{SsodServerV1}
+
+val _T: i64 = 1800000000
+val _SEED = [7u8; 32]
+
+fn _server() -> SsodServerV1:
+    var srv = SsodServerV1.new("corp.local", "https://sso.corp.local", [1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32],
+        "sso.corp.local", ["https://caret.corp.local"]).unwrap()
+    for name in ["alice", "bob", "boss"]: srv.store.register_principal(name)
+    srv
+
+fn _authority(srv: SsodServerV1) -> AuthorityDescriptorV1:
+    var authority = srv.descriptor(0, _T + 1000000)
+    authority.policy_verify_pubkey_hex = "07".repeat(32)
+    authority
+
+# A device of alice, up to the place where it waits for an approval, or is approved at once.
+fn _enrolled(mut srv: SsodServerV1, approved: bool) -> EnrollmentReceiptV1:
+    val key = ed25519_pubkey(_SEED)
+    val alice = srv.store.create_session("alice", "dev", "test", _T * 1000, 1000000).unwrap()
+    val begun = begin_device_enrollment(srv.store, _authority(srv), alice, 1, key, "laptop", _T, 300).unwrap()
+    val proof = pure_ed25519_sign(_SEED, key, domain_separated_payload(KeyPurpose.DeviceEnrollment, enrollment_challenge_bytes(begun)))
+    complete_device_enrollment(srv.store, _authority(srv), begun.tx_id, key, proof, approved, _T).unwrap()
+
+describe "enrolling a device of ssod":
+    it "ends nobody's session while the device waits for an approval":
+        var srv = _server()
+        val bob = srv.store.create_session("bob", "dev", "test", _T * 1000, 1000000).unwrap()
+        val waiting = _enrolled(srv, false)
+        expect(waiting.trust_revision).to_equal(1)
+        expect(srv.store.holds_session_v1(bob, 1, _T)).to_equal(true)
+        # The approval is another person's, and changes who is trusted.
+        expect(approve_pending_enrollment(srv.store, waiting, PrincipalId(value: "boss"), _T).unwrap().trust_revision).to_equal(2)
+        expect(srv.store.holds_session_v1(bob, 1, _T)).to_equal(false)
+
+    it "raises the revision for a device that is approved at once":
+        var srv = _server()
+        expect(_enrolled(srv, true).trust_revision).to_equal(2)
+
+    it "asks the store and not the caller's copy whether the session lives":
+        val key = ed25519_pubkey(_SEED)
+        for change in ["none", "revoked", "forgotten", "another account", "a later end"]:
+            var srv = _server()
+            var copy = srv.store.create_session("alice", "dev", "test", _T * 1000, 1000000).unwrap()
+            val id = copy.session_id.value
+            if change == "revoked": expect(srv.store.revoke_session(id)).to_equal(true)
+            if change == "forgotten": srv.store.prune_expired_v1((_T + 1000000) * 1000)
+            if change == "another account": copy.principal = PrincipalId(value: "bob")
+            if change == "a later end": copy.expires_at_ms = copy.expires_at_ms + 1000
+            val begun = begin_device_enrollment(srv.store, _authority(srv), copy, 1, key, "laptop", _T, 300)
+            expect("{change} {begun.is_ok()} {srv.store.challenges.len()}").to_equal(if change == "none": "none true 1" else: "{change} false 0")
+
+describe "a host certificate of ssod":
+    it "names no host with a separator of the signed form, and none without a name":
+        var srv = _server()
+        val before = srv.store.next_serial
+        for names in [["a,b"], ["a|b"], [""], ["a", ""], ["a", "b,c"]]:
+            expect(srv.ssh_ca.issue_host_certificate(srv.store, [9u8; 32], names, _T, 60).unwrap_err()).to_contain("hostname")
+        expect(srv.store.next_serial).to_equal(before)
+        expect(srv.ssh_ca.issue_host_certificate(srv.store, [9u8; 32], ["a", "b"], _T, 60).unwrap().principals).to_equal(["a", "b"])
