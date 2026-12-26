@@ -30,7 +30,7 @@ use compiler.core.ast.{
     STMT_ASSIGN, STMT_COMPOUND_ASSIGN, STMT_VAL_DECL, STMT_VAR_DECL,
     STMT_LAZY_VAL_DECL, STMT_DEFER, STMT_ERRDEFER, STMT_EXPR, STMT_RETURN, STMT_FOR, STMT_STATIC_FOR, STMT_WHILE,
     STMT_BIND, STMT_LABELED_LOOP, DECL_FN, DECL_VAL, DECL_VAR, DECL_LAZY_VAL,
-    stmt_get_tag, stmt_get_expr, stmt_get_body, stmt_get_name, stmt_get_span,
+    stmt_get_tag, stmt_get_expr, stmt_get_body, stmt_get_name, stmt_get_type, stmt_get_span,
     elif_new, stmt_assign_stmt, stmt_if_stmt, stmt_put_before, stmt_var_decl,
     arm_get_binding, decl_count, decl_get_tag, decl_get_name, decl_get_body,
     decl_get_param_names, decl_get_param_muts, decl_get_param_types
@@ -41,7 +41,7 @@ use compiler.core.ast_traversal.{
     flat_arm_child_exprs, flat_arm_child_stmts
 }
 use compiler.core.tokens.{TOK_PLUS}
-use compiler.core.types.{TYPE_ARRAY_I64, TYPE_ARRAY_TEXT, TYPE_ARRAY_BOOL, TYPE_ARRAY_ANY, is_array_generic_tag}
+use compiler.core.types.{TYPE_ANY, TYPE_GENERIC_ERASED, TYPE_ARRAY_I64, TYPE_ARRAY_TEXT, TYPE_ARRAY_BOOL, TYPE_ARRAY_ANY, is_array_generic_tag}
 use compiler.frontend.core._AstExpr.nodes.{
     expr_owner_args, expr_owner_extra, expr_owner_int, expr_owner_left, expr_owner_right, expr_owner_str, expr_owner_tag,
     EXPR_ARRAY_LIT, EXPR_ASSIGN, EXPR_AWAIT, EXPR_BINARY, EXPR_BLOCK, EXPR_CALL, EXPR_COMPOUND_ASSIGN,
@@ -265,7 +265,12 @@ class SumOwnerScan:
                 self.declare_names(name)
             else:
                 val origin = if sum_is_new_list(e): ListOwner.Own else: ListOwner.Unknown
-                self.declare(name, origin, sum_may_be_list(e), sum_is_new_list(e))
+                val type_tag = stmt_get_type(s)
+                val may_be_list = if type_tag > 0 and type_tag != TYPE_ANY and type_tag != TYPE_GENERIC_ERASED:
+                    sum_type_is_list(type_tag)
+                else:
+                    self.expr_may_be_list(e)
+                self.declare(name, origin, may_be_list, sum_is_new_list(e))
         elif tag == STMT_ASSIGN or tag == STMT_COMPOUND_ASSIGN:
             val values = stmt_get_body(s)
             if values.len() > 0: self.assign(e, values[0], values[0])
@@ -291,6 +296,15 @@ class SumOwnerScan:
             for child in flat_stmt_child_exprs(s): self.expression(child)
             self.statements(flat_stmt_child_stmts(s))
             self.arms(flat_stmt_child_arms(s))
+
+    fn expr_may_be_list(e: i64) -> bool:
+        if e < 0: return true
+        if expr_owner_tag(e) == EXPR_IDENT:
+            val src = expr_owner_str(e)
+            if self.listed.contains(src):
+                return self.listed[src]
+            return true
+        sum_may_be_list(e)
 
     me result(e: i64):
         """The value of a statement is dropped or is the result of the function; neither holds a list for later."""
