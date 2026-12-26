@@ -15,6 +15,7 @@ use compiler.driver.scv.compile_source_inventory_core.{
     CompileSourceInventoryV1, compile_source_inventory_path_valid_v1,
     compile_source_inventory_digest_v1
 }
+use std.common.fs.host_path.{host_is_windows_host, host_path_canonical_for}
 use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded}
 use std.io_runtime.{dir_exists, file_exists}
 use compiler.driver.driver_build.native_entry_closure_receipt.{native_entry_closure_root_valid_v1}
@@ -50,9 +51,7 @@ fn native_full_inventory_requires_cold_index_v1(
 fn native_cold_entry_windows_absolute_v1(path: text) -> bool:
     path.starts_with("\\\\") or (path.byte_len() >= 2 and path.substring(1, 2) == ":")
 
-# Drive/UNC spellings become SCV's plain forward-slash form ("" if they carry
-# ./.. components); every other spelling is returned unchanged.
-fn native_cold_entry_plain_spelling_v1(path: text) -> text:
+fn native_cold_entry_plain_spelling_for_v1(path: text, platform: text) -> text:
     if native_cold_entry_windows_absolute_v1(path):
         val plain = compile_source_inventory_plain_checkout_v1(path)
         # Drive letters are case-insensitive: _getcwd may say c:\ while argv
@@ -60,24 +59,36 @@ fn native_cold_entry_plain_spelling_v1(path: text) -> text:
         if plain.len() >= 2 and plain.substring(1, 2) == ":":
             return plain.substring(0, 1).upper() + plain.substring(1, plain.byte_len())
         return plain
-    path
+    # Off Windows, '\' is a legal POSIX filename byte and stays untouched.
+    # On Windows, convert relative separators to SCV's forward-slash form.
+    host_path_canonical_for(path, platform)
 
-# THE checkout/snapshot spelling -> repository-relative identity mapping.
-# Every cold-path spelling that must open the frozen tree (the entry AND the
-# closure source roots) goes through this one function, so a file is never
-# admitted under both `<snapshot>/src/...` and the live `src/...` spelling.
-fn native_cold_snapshot_identity_v1(
-    snapshot_root: text, checkout_root: text, path: text
+# Drive/UNC spellings become SCV's plain forward-slash form ("" if they carry
+# ./.. components); on Windows relative backslashes convert to forward slashes
+# while POSIX paths preserve literal backslash bytes.
+fn native_cold_entry_plain_spelling_v1(path: text) -> text:
+    val platform = if host_is_windows_host(): "windows" else: "linux"
+    native_cold_entry_plain_spelling_for_v1(path, platform)
+
+# Explicit-platform seam for THE checkout/snapshot spelling -> repository-
+# relative identity mapping. Every cold-path spelling that must open the frozen
+# tree (the entry AND the closure source roots) goes through this one function,
+# so a file is never admitted under both `<snapshot>/src/...` and live `src/...`.
+fn native_cold_snapshot_identity_for_v1(
+    snapshot_root: text, checkout_root: text, path: text, platform: text
 ) -> Result<text, text>:
     if snapshot_root == "" or snapshot_root.ends_with("/") or
             checkout_root == "" or checkout_root.ends_with("/"):
         return Err("cold-entry-source-identity-invalid")
-    # Windows: the cwd reads back as C:\... while argv carries C:/..., so
-    # compare both in the plain forward-slash spelling SCV already uses.
-    val checkout = native_cold_entry_plain_spelling_v1(checkout_root)
-    var identity = native_cold_entry_plain_spelling_v1(path)
-    val snapshot = native_cold_entry_plain_spelling_v1(snapshot_root)
+    # Windows: the cwd reads back as C:\... while argv carries C:/..., and
+    # relative entries may carry '\' (e.g. src\main.spl). Compare all in SCV's
+    # plain forward-slash spelling; keep literal '\' untouched off Windows.
+    val checkout = native_cold_entry_plain_spelling_for_v1(checkout_root, platform)
+    var identity = native_cold_entry_plain_spelling_for_v1(path, platform)
+    val snapshot = native_cold_entry_plain_spelling_for_v1(snapshot_root, platform)
     if checkout == "" or identity == "" or snapshot == "":
+        return Err("cold-entry-source-identity-invalid")
+    if identity == snapshot or identity == checkout:
         return Err("cold-entry-source-identity-invalid")
     if identity.starts_with(snapshot + "/"):
         identity = identity.substring(snapshot.byte_len() + 1, identity.byte_len())
@@ -89,18 +100,43 @@ fn native_cold_snapshot_identity_v1(
         identity = identity.substring(2, identity.byte_len())
     while identity.len() > 1 and identity.ends_with("/"):
         identity = identity.substring(0, identity.byte_len() - 1)
+    for segment in identity.split("/"):
+        if segment == "" or segment == "." or segment == "..":
+            return Err("cold-entry-source-identity-invalid")
     Ok(identity)
+
+fn native_cold_snapshot_identity_v1(
+    snapshot_root: text, checkout_root: text, path: text
+) -> Result<text, text>:
+    val platform = if host_is_windows_host(): "windows" else: "linux"
+    native_cold_snapshot_identity_for_v1(snapshot_root, checkout_root, path, platform)
+
+fn native_cold_entry_snapshot_path_for_v1(
+    snapshot_root: text, checkout_root: text, requested_entry: text, platform: text
+) -> Result<text, text>:
+    val identity = native_cold_snapshot_identity_for_v1(
+        snapshot_root, checkout_root, requested_entry, platform)?
+    if not compile_source_inventory_path_valid_v1(identity) or
+            not identity.ends_with(".spl"):
+        return Err("cold-entry-source-identity-invalid")
+    Ok("{snapshot_root}/{identity}")
 
 # Cold entry closure must open the same frozen source named by the SCV
 # inventory. Preserve the caller's logical entry separately for module lookup.
 fn native_cold_entry_snapshot_path_v1(
     snapshot_root: text, checkout_root: text, requested_entry: text
 ) -> Result<text, text>:
-    val identity = native_cold_snapshot_identity_v1(
-        snapshot_root, checkout_root, requested_entry)?
-    if not compile_source_inventory_path_valid_v1(identity) or
-            not identity.ends_with(".spl"):
-        return Err("cold-entry-source-identity-invalid")
+    val platform = if host_is_windows_host(): "windows" else: "linux"
+    native_cold_entry_snapshot_path_for_v1(
+        snapshot_root, checkout_root, requested_entry, platform)
+
+fn native_cold_source_root_snapshot_path_for_v1(
+    snapshot_root: text, checkout_root: text, root: text, platform: text
+) -> Result<text, text>:
+    val identity = native_cold_snapshot_identity_for_v1(
+        snapshot_root, checkout_root, root, platform)?
+    if not native_entry_closure_root_valid_v1(identity):
+        return Err("cold-source-root-identity-invalid")
     Ok("{snapshot_root}/{identity}")
 
 # A closure source root (`src/app`, a file root, or an already-frozen
@@ -111,11 +147,9 @@ fn native_cold_entry_snapshot_path_v1(
 fn native_cold_source_root_snapshot_path_v1(
     snapshot_root: text, checkout_root: text, root: text
 ) -> Result<text, text>:
-    val identity = native_cold_snapshot_identity_v1(
-        snapshot_root, checkout_root, root)?
-    if not native_entry_closure_root_valid_v1(identity):
-        return Err("cold-source-root-identity-invalid")
-    Ok("{snapshot_root}/{identity}")
+    val platform = if host_is_windows_host(): "windows" else: "linux"
+    native_cold_source_root_snapshot_path_for_v1(
+        snapshot_root, checkout_root, root, platform)
 
 # Rebase every closure root the frozen tree contains. A root with no frozen
 # copy (outside the inventory families) holds no file that could also be
@@ -277,5 +311,8 @@ export NATIVE_FULL_INVENTORY_MAX_SOURCES_V1
 export NativeFullInventorySourcesV1, FrozenTraceEntryV1
 export native_full_inventory_select_v1, native_full_inventory_source_paths_v1
 export native_full_inventory_requires_cold_index_v1
-export native_cold_snapshot_identity_v1
-export native_cold_entry_snapshot_path_v1, native_cold_source_root_snapshot_path_v1, native_cold_source_roots_snapshot_v1
+export native_cold_entry_plain_spelling_for_v1
+export native_cold_snapshot_identity_v1, native_cold_snapshot_identity_for_v1
+export native_cold_entry_snapshot_path_v1, native_cold_entry_snapshot_path_for_v1
+export native_cold_source_root_snapshot_path_v1, native_cold_source_root_snapshot_path_for_v1
+export native_cold_source_roots_snapshot_v1
