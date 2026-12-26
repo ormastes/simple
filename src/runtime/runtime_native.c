@@ -5222,9 +5222,10 @@ void (__cdecl *rt_win_set_binary_stdio_ptr)(void) = rt_win_set_binary_stdio_ctor
 #endif
 
 /* The readers answer nil for a file that cannot be opened; no memory for the
- * stream is not that. */
+ * stream is not that. How much was asked for is not known (FILE may be opaque):
+ * the message names the buffer. */
 static FILE* rt_fopen_checked(FILE* f) {
-    if (!f && errno == ENOMEM) rt_oom_panic("file open", sizeof(FILE));
+    if (!f && errno == ENOMEM) rt_oom_panic("file open", BUFSIZ);
     return f;
 }
 
