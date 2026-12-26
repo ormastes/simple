@@ -11949,6 +11949,8 @@ impl MirLowering:
         var hir_elements: [HirType] = []
         var hir_elements_complete = true
         var hir_elements_inferred = false
+        var hir_elements_inferred_unsafe = false
+        var hir_elements_have_optional = false
         var hir_elements_have_word = false
         var slot_elem_idx = 0
         for elem in elements:
@@ -11973,6 +11975,9 @@ impl MirLowering:
                 if val elem_hir = self.find_local_hir_type(local.id):
                     match elem_hir.kind:
                         case HirTypeKind.Infer(_, _) | HirTypeKind.Error: hir_elements_complete = false
+                        case HirTypeKind.Optional(_):
+                            hir_elements_have_optional = true
+                            hir_elements = hir_elements.push(elem_hir)
                         case _: hir_elements = hir_elements.push(elem_hir)
                 else:
                     # A bare literal registers no type.
@@ -11990,6 +11995,9 @@ impl MirLowering:
                             # needed, or `t.1` reads the word as a plain integer.
                             val plain_type = self.local_mir_type_of(local) ?? MirType.unit()
                             hir_elements_inferred = true
+                            val inferred_i64_unproven = plain_type.kind == MirTypeKind.I64 and not self.static_scalar_locals.contains(local.id)
+                            if inferred_i64_unproven or self.is_runtime_value_local(local.id) or self.option_value_locals.contains(local.id) or self.option_none_locals.contains(local.id) or self.nil_locals.contains(local.id) or self.tagged_text_locals.contains(local.id) or self.bitfield_value_syms.contains(local.id) or self.exists_scalar_word_locals.contains(local.id) or self.untyped_result_ctor_locals.contains(local.id) or self.runtime_array_locals.contains(local.id) or self.runtime_dict_locals.contains(local.id) or self.struct_value_syms.contains(local.id):
+                                hir_elements_inferred_unsafe = true
                             if self.mir_type_is_str(plain_type):
                                 hir_elements = hir_elements.push(HirType(kind: HirTypeKind.Str, span: elem.span))
                             else:
@@ -12031,7 +12039,8 @@ impl MirLowering:
 
         val tuple_type = MirType(kind: MirTypeKind.Tuple(types))
         val tuple_local = self.builder.emit_aggregate(AggregateKind.Tuple, operands, tuple_type)
-        if hir_elements_complete and elements.len() > 0 and (hir_elements_have_word or not hir_elements_inferred):
+        val keep_inferred_optional_tuple = hir_elements_have_optional and not hir_elements_inferred_unsafe
+        if hir_elements_complete and elements.len() > 0 and (hir_elements_have_word or not hir_elements_inferred or keep_inferred_optional_tuple):
             self.remember_local_hir_type(tuple_local.id, HirType(kind: HirTypeKind.Tuple(hir_elements), span: elements[0].span), 0, 0)
         tuple_local
 
