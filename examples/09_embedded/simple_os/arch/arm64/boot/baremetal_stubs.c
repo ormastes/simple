@@ -3549,7 +3549,20 @@ S2(rt_result_ok) S2(rt_result_err) S1(rt_result_is_ok) S1(rt_result_is_err)
 S1(rt_result_unwrap) S2(rt_result_unwrap_or)
 
 S1(rt_weak_ref) S1(rt_weak_deref) S2(rt_closure_call) S1(rt_closure_bind)
-S2(rt_collection_remove)
+/* list.remove(i) and dict.remove(k) of a receiver whose kind the compiler does
+ * not know. The index is tagged; array removes by decoded index (NIL if not an
+ * integer), map returns the removed value (NIL if missing, nil key, or other). */
+RuntimeValue rt_collection_remove(RuntimeValue receiver, RuntimeValue key)
+{
+    if (!IS_HEAP(receiver)) return NIL_VALUE;
+    HeapHeader *h = (HeapHeader *)DECODE_PTR(receiver);
+    if (!h) return NIL_VALUE;
+    if (h->type == HEAP_ARRAY)
+        return IS_INT(key) ? rt_array_remove(receiver, DECODE_INT(key)) : NIL_VALUE;
+    if (h->type == HEAP_MAP && !IS_NIL(key))
+        return rt_map_remove(receiver, key);
+    return NIL_VALUE;
+}
 
 /* MMIO — use RAW addresses (not DECODE_INT) to match x86_64 convention.
  * Simple code passes MMIO addresses as raw u64 values. */
@@ -8438,9 +8451,7 @@ int64_t rt_pool_safepoint(void)
  * x86_64 freestanding backends; heap layouts match this file's
  * RuntimeString/RuntimeArray/RuntimeEnum ABI. Integer extern arguments arrive
  * raw (untagged), `text`/any arguments arrive tagged — the convention used by
- * every function above. Where the hosted twin deliberately traps
- * (rt_collection_remove), the S-macro trap list below is used instead of a
- * silent fake.
+ * every function above.
  * ------------------------------------------------------------------------- */
 
 /* Interned string-literal ctor: codegen emits rt_string_new_literal for every
