@@ -197,8 +197,32 @@ impl MirLowering:
         val name = "__simple_trait_eq_" + sha256_text(self.current_module_id + "\n" + implementation.concrete_owner)
         self.define_word_eq_function_v1(name, "", "", None, Some(implementation))
 
-    me define_word_eq_function_v1(name: text, table_key: text, short: text, body_instance: HirType?, record: NativeTraitImplementation?) -> text:
-        """Emit `name` once: the `==` of `record`, else of the enum `table_key`."""
+    me struct_eq_function_v1(layout_key: text) -> text:
+        """Emit (on first demand) and return the module-local structural equality
+        thunk name `__struct_eq_<hash>` for a recursive struct/class layout."""
+        val name = "__struct_eq_" + sha256_text(self.current_module_id + "\n" + layout_key).substring(0, 16)
+        self.define_word_eq_function_v1(name, "", "", None, None, layout_key)
+
+    me emit_struct_eq_thunk_body_v1(left: LocalId, right: LocalId, layout_key: text) -> LocalId:
+        """Body of a recursive struct/class structural equality thunk."""
+        var b_in = self.builder
+        var typed_l = left
+        var typed_r = right
+        if val valid_sym = self.struct_symbol_for_layout_key(layout_key):
+            val st = MirType(kind: MirTypeKind.Struct(self.canonical_mir_type_symbol(valid_sym)))
+            typed_l = b_in.emit_bitcast(mir_operand_copy(left), st)
+            typed_r = b_in.emit_bitcast(mir_operand_copy(right), st)
+        self.builder = b_in
+        self.struct_value_syms[typed_l.id] = layout_key
+        self.struct_value_syms[typed_r.id] = layout_key
+        val equal = self.lower_struct_structural_eq(typed_l, typed_r, layout_key, ["__body__" + layout_key, layout_key])
+        var b = self.builder
+        val word = b.emit_cast(mir_operand_copy(equal), MirType.i64())
+        self.builder = b
+        word
+
+    me define_word_eq_function_v1(name: text, table_key: text, short: text, body_instance: HirType?, record: NativeTraitImplementation?, struct_key: text = "") -> text:
+        """Emit `name` once: the `==` of `struct_key`, else `record`, else the enum `table_key`."""
         for existing in self.native_trait_thunks:
             if existing.name == name: return name
         val signature = word_eq_signature_v1()
@@ -277,7 +301,12 @@ impl MirLowering:
                 case LocalKind.Arg(1): right_arg = local.id
                 case _: ()
         self.builder = builder
-        val eq_word = if val implementation = record: self.emit_record_eq_body_v1(left_arg, right_arg, implementation) else: self.emit_enum_eq_body_v1(left_arg, right_arg, table_key, short, body_instance)
+        val eq_word = if struct_key != "":
+            self.emit_struct_eq_thunk_body_v1(left_arg, right_arg, struct_key)
+        elif val implementation = record:
+            self.emit_record_eq_body_v1(left_arg, right_arg, implementation)
+        else:
+            self.emit_enum_eq_body_v1(left_arg, right_arg, table_key, short, body_instance)
         var done = self.builder
         done.set_terminator(MirTerminator.Ret(Some(mir_operand_copy(eq_word))))
         val function = done.end_function()

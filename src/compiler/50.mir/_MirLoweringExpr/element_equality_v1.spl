@@ -17,6 +17,7 @@ use compiler.mir._MirLowering.native_trait_registration.*
 use compiler.mir._MirLowering.native_trait_conversion.*
 use compiler.mir._MirLoweringExpr.expr_dispatch.*
 use compiler.mir._MirLoweringExpr.enum_payload_structural_eq_v1.*
+use compiler.mir._MirLoweringExpr.enum_payload_type_identity.{mir_hir_type_is_symbol_free}
 
 fn hir_type_is_array_v1(type_: HirType) -> bool:
     match type_.kind:
@@ -265,28 +266,77 @@ impl MirLowering:
 
     me array_field_typed_element_v1(layout: text, index: i64, declared: HirType) -> HirType?:
         """The element type of an array field that needs `lower_typed_array_eq_v1`,
-        in this module's symbols. None keeps the runtime comparison: for a type
-        that contains itself (the comparison is written out in place), and for a
+        in this module's symbols. None keeps the runtime comparison: for a
         nested type whose owner this module cannot name."""
         var element = declared
         match declared.kind:
             case HirTypeKind.Array(inner, _) | HirTypeKind.Slice(inner): element = inner
             case _: return None
+        val same_mod = self.layout_of_this_module_v1(layout)
         match element.kind:
             case HirTypeKind.Named(symbol, arguments):
                 val owner = self.struct_field_ownership_key_at(layout, index)
-                if owner == "" and self.layout_of_this_module_v1(layout) and self.native_trait_value_type(element):
+                if owner == "" and same_mod and self.native_trait_value_type(element):
                     return Some(element)
-                if owner == "" or self.layout_contains_itself_v1(owner, []):
+                if owner == "" and not same_mod:
                     return None
-                if not self.symbol_matches_ownership_key(symbol.id, owner):
-                    if arguments.len() != 0:
-                        return None
-                    element = self.rebind_named_type_owner(element, owner)
+                if owner != "":
+                    if not self.symbol_matches_ownership_key(symbol.id, owner):
+                        if arguments.len() != 0:
+                            return None
+                        element = self.rebind_named_type_owner(element, owner)
             case _:
-                if not self.hir_type_is_plain_tuple_v1(element):
+                if not self.hir_type_is_plain_tuple_v1(element) and not same_mod and not mir_hir_type_is_symbol_free(element):
                     return None
         if self.element_needs_typed_eq_v1(element): Some(element) else: None
+
+    me hir_type_mentions_recursive_layout_v1(type_: HirType, same_mod: bool, outer: [text]) -> bool:
+        """True if `type_` reaches any struct/class layout already in `outer` or
+        forming a cycle. Uses current-module symbols only when `same_mod`."""
+        match type_.kind:
+            case HirTypeKind.Named(sym, _):
+                if not same_mod:
+                    return false
+                val target = self.enum_eq_resolve_struct_key_v1(sym)
+                if target != "" and self.struct_field_order.has(self.declared_struct_layout_key(target)):
+                    return self.struct_eq_is_recursive_v1(target, outer)
+                false
+            case HirTypeKind.Array(inner, _) | HirTypeKind.Slice(inner) | HirTypeKind.Optional(inner):
+                self.hir_type_mentions_recursive_layout_v1(inner, same_mod, outer)
+            case HirTypeKind.Dict(key_t, val_t):
+                self.hir_type_mentions_recursive_layout_v1(key_t, same_mod, outer) or self.hir_type_mentions_recursive_layout_v1(val_t, same_mod, outer)
+            case HirTypeKind.Result(ok_t, err_t):
+                self.hir_type_mentions_recursive_layout_v1(ok_t, same_mod, outer) or self.hir_type_mentions_recursive_layout_v1(err_t, same_mod, outer)
+            case HirTypeKind.Tuple(members):
+                for member in members:
+                    if self.hir_type_mentions_recursive_layout_v1(member, same_mod, outer):
+                        return true
+                false
+            case _: false
+
+    me struct_eq_is_recursive_v1(owner: text, outer: [text]) -> bool:
+        """True when comparing `owner` structurally can reach `owner` or any
+        recursive struct/class cycle (directly or via Option/Array/Dict/Tuple/Result)."""
+        val layout = self.declared_struct_layout_key(owner)
+        if outer.contains(layout):
+            return true
+        self.provider_layout_demand_v1(owner)
+        val next_outer = outer + [layout]
+        val owners = self.struct_field_type_ownership_key.get(layout) ?? []
+        val declared_types = self.struct_field_hir_type.get(layout) ?? []
+        val same_mod = self.layout_of_this_module_v1(layout)
+        val field_count = if owners.len() > declared_types.len(): owners.len() else: declared_types.len()
+        var fi = 0
+        while fi < field_count:
+            val inner_owner = if fi < owners.len(): owners[fi] else: ""
+            if inner_owner != "" and inner_owner != "__no_struct_element__":
+                if self.struct_eq_is_recursive_v1(inner_owner, next_outer):
+                    return true
+            elif same_mod and fi < declared_types.len():
+                if self.hir_type_mentions_recursive_layout_v1(declared_types[fi], true, next_outer):
+                    return true
+            fi = fi + 1
+        false
 
     me layout_contains_itself_v1(owner: text, outer: [text]) -> bool:
         val layout = self.declared_struct_layout_key(owner)
