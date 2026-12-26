@@ -1,0 +1,57 @@
+# Repro for while_val_over_builtin_read_of_optionals_stops_at_first_none_no_warning_2026-12-24
+#
+# Ruling on decision 38, point 2, item 6:
+# `while val w = <read>` over one of the 8 built-in reads (`last`, `first`,
+# `pop`, `get`, `find`, `min`, `max` on a list or `d.get` on a dict) whose
+# element/value type is optional (`T?`) stops at the first `None` while
+# elements may remain, and must emit a counted HIR warning
+# `[W-WHILE-VAL-OPT-READ]` without changing lowering behaviour.
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+
+fn while_val_opt_warnings(source: text) -> [text]:
+    val ast = parse_full_frontend(source, "wv_repro.spl", "wv_repro", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("wv_repro.spl")
+    val _hir = hir_lowering.lower_module(ast)
+    expect(hir_lowering.errors.len()).to_equal(0)
+    var matched: [text] = []
+    for msg in hir_lowering.diagnostic_messages:
+        if msg.contains("[W-WHILE-VAL-OPT-READ]"):
+            matched.push(msg)
+    matched
+
+describe "W-WHILE-VAL-OPT-READ repro":
+    it "warns on while val w = xs.pop() over [i64?]":
+        val src = "fn drain(xs: [i64?]) -> i64:\n    var total = 0\n    while val w = xs.pop():\n        total = total + w\n    total\n"
+        val ws = while_val_opt_warnings(src)
+        expect(ws.len()).to_equal(1)
+        expect(ws[0]).to_contain("[W-WHILE-VAL-OPT-READ]")
+        expect(ws[0]).to_contain("`pop`")
+        expect(ws[0]).to_contain("list of optionals")
+
+    it "warns on all seven built-in list reads over [i64?]":
+        val cases = [
+            ("last", "fn f(xs: [i64?]) -> i64:\n    var n = 0\n    while val w = xs.last():\n        n = n + w\n        break\n    n\n"),
+            ("first", "fn f(xs: [i64?]) -> i64:\n    var n = 0\n    while val w = xs.first():\n        n = n + w\n        break\n    n\n"),
+            ("pop", "fn f(xs: [i64?]) -> i64:\n    var n = 0\n    while val w = xs.pop():\n        n = n + w\n    n\n"),
+            ("get", "fn f(xs: [i64?]) -> i64:\n    var i = 0\n    while val w = xs.get(i):\n        i = i + 1\n    i\n"),
+            ("find", "fn f(xs: [i64?]) -> i64:\n    var n = 0\n    while val w = xs.find(\\x: true):\n        n = n + 1\n        break\n    n\n"),
+            ("min", "fn f(xs: [i64?]) -> i64:\n    var n = 0\n    while val w = xs.min():\n        n = n + 1\n        break\n    n\n"),
+            ("max", "fn f(xs: [i64?]) -> i64:\n    var n = 0\n    while val w = xs.max():\n        n = n + 1\n        break\n    n\n")
+        ]
+        for (method, src) in cases:
+            val ws = while_val_opt_warnings(src)
+            expect(ws.len()).to_equal(1)
+            expect(ws[0]).to_contain("`{method}`")
+
+    it "warns on d.get(k) over Dict<text, i64?>":
+        val src = "fn f(d: Dict<text, i64?>, k: text) -> i64:\n    var n = 0\n    while val w = d.get(k):\n        n = n + w\n        break\n    n\n"
+        val ws = while_val_opt_warnings(src)
+        expect(ws.len()).to_equal(1)
+        expect(ws[0]).to_contain("[W-WHILE-VAL-OPT-READ]")
+        expect(ws[0]).to_contain("`get`")
+        expect(ws[0]).to_contain("dict of optionals")

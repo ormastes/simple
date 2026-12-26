@@ -467,6 +467,129 @@ impl HirLowering:
         self.warning(msg, span)
         true
 
+    fn _hir_block_is_single_break_v1(block: HirBlock) -> bool:
+        if block.stmts.len() == 0 and block.has:
+            return match block.value.kind:
+                case HirExprKind.Break(_, _): true
+                case _: false
+        if block.stmts.len() == 1 and not block.has:
+            return match block.stmts[0].kind:
+                case HirStmtKind.Expr(expr):
+                    match expr.kind:
+                        case HirExprKind.Break(_, _): true
+                        case _: false
+                case _: false
+        false
+
+    fn _hir_if_has_single_break_else_v1(expr: HirExpr) -> bool:
+        match expr.kind:
+            case HirExprKind.If(_, _, else_opt):
+                if val else_block = else_opt:
+                    self._hir_block_is_single_break_v1(else_block)
+                else:
+                    false
+            case HirExprKind.IfChain(arms, else_opt):
+                if arms.len() == 1:
+                    if val else_block = else_opt:
+                        return self._hir_block_is_single_break_v1(else_block)
+                false
+            case _: false
+
+    fn _hir_match_is_while_val_some_v1(expr: HirExpr) -> HirExpr?:
+        match expr.kind:
+            case HirExprKind.MatchCase(scrutinee, arms):
+                if arms.len() == 2 and self._hir_block_is_single_break_v1(arms[1].body):
+                    val arm0_is_some = match arms[0].pattern.kind:
+                        case HirPatternKind.Enum(_, variant, _): variant == "Some"
+                        case _: false
+                    val arm1_is_wild = match arms[1].pattern.kind:
+                        case HirPatternKind.Wildcard: true
+                        case _: false
+                    if arm0_is_some and arm1_is_wild:
+                        return Some(scrutinee)
+            case _: ()
+        None
+
+    fn _while_val_optional_read_expr_v1(hir_cond: HirExpr, ast_body: Block, hir_body: HirBlock) -> HirExpr?:
+        """Return the lowered read expression of a desugared `while val w = <read>:`
+        (or `while val Some(w) = <read>:`) loop; None for all other `while` loops."""
+        val is_true = match hir_cond.kind:
+            case HirExprKind.BoolLit(flag): flag
+            case _: false
+        if not is_true:
+            return None
+        if ast_body.stmts.len() == 2 and ast_body.stmts[0].bind_optional_payload:
+            var has_break_else = false
+            if hir_body.stmts.len() == 1 and hir_body.has:
+                has_break_else = self._hir_if_has_single_break_else_v1(hir_body.value)
+            elif hir_body.stmts.len() == 2 and not hir_body.has:
+                match hir_body.stmts[1].kind:
+                    case HirStmtKind.Expr(if_expr):
+                        has_break_else = self._hir_if_has_single_break_else_v1(if_expr)
+                    case _: ()
+            if has_break_else and hir_body.stmts.len() >= 1:
+                match hir_body.stmts[0].kind:
+                    case HirStmtKind.Let(_, _, init_expr):
+                        match init_expr.kind:
+                            case HirExprKind.ExistsCheck(inner): return Some(inner)
+                            case _: return Some(init_expr)
+                    case _: ()
+        if ast_body.stmts.len() == 1:
+            if hir_body.stmts.len() == 0 and hir_body.has:
+                return self._hir_match_is_while_val_some_v1(hir_body.value)
+            if hir_body.stmts.len() == 1 and not hir_body.has:
+                match hir_body.stmts[0].kind:
+                    case HirStmtKind.Expr(match_expr):
+                        return self._hir_match_is_while_val_some_v1(match_expr)
+                    case _: ()
+        None
+
+    me warn_while_val_optional_read_v1(hir_cond: HirExpr, ast_body: Block, hir_body: HirBlock, span: Span):
+        """W-WHILE-VAL-OPT-READ (decision 38, point 2, item 6): a built-in read
+        (last, first, pop, get, find, min, max on a list; get on a dict) over a
+        container of optionals returns flat `T?`, so `while val w = <read>`
+        stops at the first `None` element while elements remain. Counted
+        warning only, no change of behaviour."""
+        val read_opt = self._while_val_optional_read_expr_v1(hir_cond, ast_body, hir_body)
+        if not read_opt.?:
+            return
+        val read_expr: HirExpr = read_opt ?? hir_cond
+        val read_kind = hir_binding_transparent_kind(read_expr.kind)
+        match read_kind:
+            case HirExprKind.MethodCall(receiver, method, _, _):
+                val container: HirType = if receiver.has_type_:
+                    receiver.type_
+                else:
+                    self.binding_source_type(receiver)
+                var is_builtin_read = false
+                var element_type = HirType(kind: HirTypeKind.Error, span: span)
+                var container_label = ""
+                match container.kind:
+                    case HirTypeKind.Array(elem, _) | HirTypeKind.Slice(elem):
+                        if ["last", "first", "pop", "get", "find", "min", "max"].contains(method):
+                            is_builtin_read = true
+                            element_type = elem
+                            container_label = "list"
+                    case HirTypeKind.Dict(_, val_ty):
+                        if method == "get":
+                            is_builtin_read = true
+                            element_type = val_ty
+                            container_label = "dict"
+                    case _: ()
+                if not is_builtin_read:
+                    return
+                val is_optional_elem = match element_type.kind:
+                    case HirTypeKind.Optional(_): true
+                    case _: false
+                if not is_optional_elem:
+                    return
+                val msg = "[W-WHILE-VAL-OPT-READ] `while val` over `{method}` on a {container_label} of optionals stops at the first `None` while elements may remain; drain with `while not xs.is_empty()` or check key/bounds explicitly (line {span.line}, col {span.col})"
+                for seen in self.diagnostic_messages:
+                    if seen.contains(msg):
+                        return
+                self.warning(msg, span)
+            case _: ()
+
     # The narrow integer type of `left op right`, Error when it has none.
     me narrow_int_result_type(op: HirBinOp, left: HirExpr, right: HirExpr) -> HirType:
         val unknown = HirType(kind: HirTypeKind.Error, span: left.span)
@@ -3959,6 +4082,7 @@ impl HirLowering:
                 val hir_cond = self.lower_hir_expr(cond)
                 self.check_char_condition(hir_cond)
                 val hir_body = self.discarded_block_v1(self.lower_hir_block(body))
+                self.warn_while_val_optional_read_v1(hir_cond, body, hir_body, s.span)
                 self.loop_depth = self.loop_depth - 1
                 HirStmtKind.Expr(HirExpr(
                     kind: HirExprKind.While(hir_cond, hir_body, None),
