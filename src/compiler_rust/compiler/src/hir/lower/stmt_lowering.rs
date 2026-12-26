@@ -2831,6 +2831,22 @@ impl Lowerer {
                 }
 
                 if let ast::ast::Expr::FieldAccess { receiver, field } = assign_target {
+                    if let super::type_registration::UnitKind::Unit(unit_name) =
+                        self.unit_kind_of_expr(receiver, ctx)
+                    {
+                        return Err(LowerError::Unsupported(format!(
+                            "[W-UNIT-WRITE] cannot write field `{field}` of unit/newtype `{unit_name}` in place (a write in place skips constraint checks); store a new value, `p = {unit_name}(...)`"
+                        )));
+                    }
+                    if field == "value" && !self.record_unit_scalars.is_empty() {
+                        if let Ok(recv_hir) = self.lower_expr(receiver, ctx) {
+                            if Self::is_scalar_type(self.module.types.get(recv_hir.ty)) {
+                                return Err(LowerError::Unsupported(
+                                    "[W-UNIT-WRITE] cannot write field `value` of unit/newtype in place (a write in place skips constraint checks); store a new value, `p = T(...)`".to_string(),
+                                ));
+                            }
+                        }
+                    }
                     if compound_assign_binop(assign.op).is_none() {
                         if let Some(setter) = self.setter_forward_name(receiver, field, ctx) {
                             let call = ast::ast::Expr::MethodCall {

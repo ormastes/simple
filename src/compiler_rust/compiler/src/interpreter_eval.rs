@@ -822,6 +822,12 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
     if let Some(message) = crate::impl_duplicate_check::find_duplicate_impl_method(items) {
         return Err(CompileError::semantic(message));
     }
+    if let Some(message) = crate::impl_duplicate_check::find_duplicate_top_level_function(items) {
+        return Err(CompileError::semantic(message));
+    }
+    if let Some(message) = crate::impl_duplicate_check::find_unit_me_method(items) {
+        return Err(CompileError::semantic(message));
+    }
     if let Some(message) = crate::hir::lower::option_pattern_shape_diag::check_interpreter_option_shapes(items) {
         return Err(CompileError::semantic(message));
     }
@@ -951,6 +957,9 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                             continue;
                         }
                     }
+                }
+                if (f.is_abstract || f.body.statements.is_empty()) && functions.contains_key(&f.name) {
+                    continue;
                 }
                 let func = Arc::new(f.clone());
                 // This is the only registration pass exercised by the

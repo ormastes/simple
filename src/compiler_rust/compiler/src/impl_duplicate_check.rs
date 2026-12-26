@@ -4,9 +4,9 @@
 //! signature used to compile and run silently, the call binding to whichever
 //! definition registered last.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use simple_parser::ast::{FunctionDef, Node};
+use simple_parser::ast::{FunctionDef, Node, Type};
 
 fn signature_key(owner: &str, trait_name: &Option<String>, m: &FunctionDef) -> String {
     let params: Vec<String> = m.params.iter().map(|p| format!("{:?}", p.ty)).collect();
@@ -41,10 +41,176 @@ pub fn find_duplicate_impl_method(items: &[Node]) -> Option<String> {
     None
 }
 
+fn canonical_type_str(ty: &Type, generic_map: &HashMap<&str, String>) -> String {
+    match ty {
+        Type::Simple(name) => generic_map
+            .get(name.as_str())
+            .cloned()
+            .unwrap_or_else(|| name.clone()),
+        Type::Generic { name, args } => {
+            let head = generic_map
+                .get(name.as_str())
+                .cloned()
+                .unwrap_or_else(|| name.clone());
+            let inner: Vec<String> = args.iter().map(|a| canonical_type_str(a, generic_map)).collect();
+            format!("{head}<{}>", inner.join(","))
+        }
+        Type::Optional(inner) => format!("{}?", canonical_type_str(inner, generic_map)),
+        Type::Array { element, size } => match size {
+            Some(_) => format!("[{};_]", canonical_type_str(element, generic_map)),
+            None => format!("[{}]", canonical_type_str(element, generic_map)),
+        },
+        Type::Tuple(items) => {
+            let inner: Vec<String> = items.iter().map(|a| canonical_type_str(a, generic_map)).collect();
+            format!("({})", inner.join(","))
+        }
+        Type::Function { params, ret } => {
+            let ps: Vec<String> = params.iter().map(|p| canonical_type_str(p, generic_map)).collect();
+            let r = ret
+                .as_deref()
+                .map(|t| canonical_type_str(t, generic_map))
+                .unwrap_or_default();
+            format!("fn({})->{r}", ps.join(","))
+        }
+        Type::Capability { capability, inner } => {
+            format!("{capability:?}:{}", canonical_type_str(inner, generic_map))
+        }
+        other => format!("{other:?}"),
+    }
+}
+
+fn top_level_fn_param_sig(f: &FunctionDef) -> String {
+    let mut generic_map: HashMap<&str, String> = HashMap::new();
+    for (idx, gp) in f.generic_params.iter().enumerate() {
+        generic_map.insert(gp.as_str(), format!("$T{idx}"));
+    }
+    let params: Vec<String> = f
+        .params
+        .iter()
+        .map(|p| match &p.ty {
+            Some(ty) => canonical_type_str(ty, &generic_map),
+            None => "_".to_string(),
+        })
+        .collect();
+    params.join(",")
+}
+
+/// First duplicate top-level `fn` in `items` sharing `(owner, name, canonical_param_types)`.
+///
+/// Mirrors the pure-Simple frontend (`module_assembly.spl`):
+/// - Bodyless forward declarations (`is_abstract || body.statements.is_empty()`) are skipped.
+/// - Inactive host `@cfg(...)` arch variants and functions carrying `@cfg`/`@when` attributes
+///   are skipped so platform-conditional variants never false-positive.
+/// - Flattened modules carry `FLATTEN_MODULE_OWNER_ATTR_PREFIX`; functions from distinct owners
+///   stay isolated (entry items default to `"<entry>"`).
+/// - Generic type parameters are alpha-normalized by declaration order (`$T0`, `$T1`, ...).
+/// - Different-signature overloads remain allowed.
+pub fn find_duplicate_top_level_function(items: &[Node]) -> Option<String> {
+    let mut seen: HashMap<(String, String, String), usize> = HashMap::new();
+    for item in items {
+        let Node::Function(f) = item else { continue };
+        if f.is_abstract || f.body.statements.is_empty() {
+            continue;
+        }
+        if crate::pipeline::cfg_strip::fn_inactive_cfg_arch_for_host(&f.attributes) {
+            continue;
+        }
+        if f.attributes.iter().any(|a| a.name == "cfg" || a.name == "when") {
+            continue;
+        }
+        let owner = f
+            .attributes
+            .iter()
+            .find_map(|a| {
+                a.name
+                    .strip_prefix(crate::interpreter::FLATTEN_MODULE_OWNER_ATTR_PREFIX)
+                    .map(|raw| raw.to_string())
+            })
+            .unwrap_or_else(|| "<entry>".to_string());
+        let key = (owner, f.name.clone(), top_level_fn_param_sig(f));
+        if let Some(first_line) = seen.insert(key, f.span.line) {
+            return Some(format!(
+                "function `{}` is defined twice with the same parameter types: line {} and line {}; remove or rename one",
+                f.name, first_line, f.span.line
+            ));
+        }
+    }
+    None
+}
+
+fn impl_target_base_name(ty: &Type) -> Option<&str> {
+    match ty {
+        Type::Simple(name) | Type::Generic { name, .. } => Some(name.as_str()),
+        _ => None,
+    }
+}
+
+/// Reject `me` methods declared on a `unit`, `newtype`, or `unit family`
+/// (Decision 2026-12-25 Option A: units/newtypes are never mutated in place).
+pub fn find_unit_me_method(items: &[Node]) -> Option<String> {
+    let mut unit_names: HashSet<String> = HashSet::new();
+    for item in items {
+        match item {
+            Node::Unit(u) => {
+                unit_names.insert(u.name.clone());
+            }
+            Node::Newtype(nt) => {
+                unit_names.insert(nt.name.clone());
+            }
+            Node::UnitFamily(uf) => {
+                unit_names.insert(uf.name.clone());
+            }
+            _ => {}
+        }
+    }
+    if unit_names.is_empty() {
+        return None;
+    }
+    for item in items {
+        match item {
+            Node::Impl(block) => {
+                let Some(owner) = impl_target_base_name(&block.target_type) else {
+                    continue;
+                };
+                if !unit_names.contains(owner) {
+                    continue;
+                }
+                for m in &block.methods {
+                    if !m.is_static
+                        && (m.is_me_method || m.params.first().is_some_and(|p| p.name == "me"))
+                    {
+                        return Some(format!(
+                            "[W-UNIT-WRITE] cannot declare `me` method `{}` on unit/newtype `{}` (a write in place skips constraint checks); store a new value, `p = {}(...)`",
+                            m.name, owner, owner
+                        ));
+                    }
+                }
+            }
+            Node::Extend(ext) => {
+                if !unit_names.contains(&ext.target_type) {
+                    continue;
+                }
+                for m in &ext.methods {
+                    if !m.is_static
+                        && (m.is_me_method || m.params.first().is_some_and(|p| p.name == "me"))
+                    {
+                        return Some(format!(
+                            "[W-UNIT-WRITE] cannot declare `me` method `{}` on unit/newtype `{}` (a write in place skips constraint checks); store a new value, `p = {}(...)`",
+                            m.name, ext.target_type, ext.target_type
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::let_literal_mismatch;
-    use super::find_duplicate_impl_method;
+    use super::{find_duplicate_impl_method, find_duplicate_top_level_function, find_unit_me_method};
     use simple_parser::Parser;
 
     fn check(src: &str) -> Option<String> {
@@ -88,6 +254,58 @@ mod tests {
     fn differently_typed_overloads_are_not_duplicates() {
         let src = "class A:\n    v: i64\nimpl A:\n    fn put(x: i64) -> i64:\n        x\nimpl A:\n    fn put(x: text) -> i64:\n        1\n";
         assert!(check(src).is_none());
+    }
+
+    #[test]
+    fn duplicate_top_level_functions_detected_with_generic_alpha_equivalence() {
+        let dup = Parser::new("pub fn pick(code: i64) -> i64:\n    100 + code\npub fn pick(code: i64) -> i64:\n    200 + code\n")
+            .parse()
+            .expect("parse dup");
+        assert!(find_duplicate_top_level_function(&dup.items).unwrap().contains("`pick`"));
+
+        let alpha = Parser::new("fn id<T>(x: T) -> T:\n    x\nfn id<U>(x: U) -> U:\n    x\n")
+            .parse()
+            .expect("parse alpha");
+        assert!(find_duplicate_top_level_function(&alpha.items).unwrap().contains("`id`"));
+
+        let swapped = Parser::new("fn pair<T, U>(a: T, b: U) -> i64:\n    1\nfn pair<A, B>(a: B, b: A) -> i64:\n    2\n")
+            .parse()
+            .expect("parse swapped");
+        assert!(find_duplicate_top_level_function(&swapped.items).is_none());
+
+        let overload = Parser::new("fn pick(x: i64) -> i64:\n    x\nfn pick(x: text) -> i64:\n    1\n")
+            .parse()
+            .expect("parse overload");
+        assert!(find_duplicate_top_level_function(&overload.items).is_none());
+
+        let fwd = Parser::new("fn pick(code: i64) -> i64:\n    100 + code\npub fn pick(code: i64) -> i64\n")
+            .parse()
+            .expect("parse fwd");
+        assert!(find_duplicate_top_level_function(&fwd.items).is_none());
+    }
+
+    #[test]
+    fn unit_and_newtype_me_methods_are_rejected() {
+        let bad_unit = Parser::new("unit Dist: i64 as dd\nimpl Dist:\n    me bump():\n        self.value = self.value + 1\n")
+            .parse()
+            .expect("parse bad unit");
+        let msg = find_unit_me_method(&bad_unit.items).unwrap();
+        assert!(msg.contains("W-UNIT-WRITE") && msg.contains("p = Dist(...)"), "msg={msg}");
+
+        let ok_unit = Parser::new("unit Dist: i64 as dd\nimpl Dist:\n    fn read() -> i64:\n        self.value\n")
+            .parse()
+            .expect("parse ok unit");
+        assert!(find_unit_me_method(&ok_unit.items).is_none());
+
+        let bad_nt = Parser::new("newtype Tag = i64\nimpl Tag:\n    me reset():\n        self.value = 0\n")
+            .parse()
+            .expect("parse bad newtype");
+        assert!(find_unit_me_method(&bad_nt.items).unwrap().contains("Tag"));
+
+        let ok_struct = Parser::new("struct Box:\n    value: i64\nimpl Box:\n    me bump():\n        self.value = self.value + 1\n")
+            .parse()
+            .expect("parse ok struct");
+        assert!(find_unit_me_method(&ok_struct.items).is_none());
     }
 }
 

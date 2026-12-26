@@ -342,6 +342,9 @@ pub(super) fn register_definitions(
     for item in ordered_items {
         match item {
             Node::Function(f) => {
+                if (f.is_abstract || f.body.statements.is_empty()) && local_functions.contains_key(&f.name) {
+                    continue;
+                }
                 let arc_f = Arc::new(f.clone());
                 record_function_owner(&arc_f, module_ident.as_ref());
                 local_functions.insert(f.name.clone(), Arc::clone(&arc_f));

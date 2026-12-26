@@ -103,6 +103,13 @@ fn evaluate_module_exports_body(
         }
     }
 
+    if let Some(message) = crate::impl_duplicate_check::find_duplicate_top_level_function(items) {
+        return Err(CompileError::semantic(message));
+    }
+    if let Some(message) = crate::impl_duplicate_check::find_unit_me_method(items) {
+        return Err(CompileError::semantic(message));
+    }
+
     // First pass: register functions and types
     register_definitions(
         items,
