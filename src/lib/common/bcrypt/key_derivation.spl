@@ -22,38 +22,30 @@ fn blowfish_init_state() -> [[i64]]:
     var s3 = BLOWFISH_S3_INIT
     [p_array, s0, s1, s2, s3]
 
+# Blowfish F-function (Feistel function) taking S-boxes directly to avoid
+# copying or wrapping S-box arrays on every round.
+# reason: positional bcrypt key derivation API
+fn blowfish_f_raw(x: i64, s0: [i64], s1: [i64], s2: [i64], s3: [i64]) -> i64:
+    # Split x into 4 bytes
+    val a = extract_byte(x, 0)
+    val b = extract_byte(x, 1)
+    val c = extract_byte(x, 2)
+    val d = extract_byte(x, 3)
+
+    # F = ((S0[a] + S1[b]) XOR S2[c]) + S3[d]
+    val temp1 = u32_add(s0[a], s1[b])
+    val temp2 = u32_xor(temp1, s2[c])
+    u32_add(temp2, s3[d])
+
 # Blowfish F-function (Feistel function)
 # Takes 32-bit input and S-boxes, returns 32-bit output
 fn blowfish_f(x: i64, s_boxes: [[i64]]) -> i64:
-    var s0 = s_boxes[0]
-    var s1 = s_boxes[1]
-    var s2 = s_boxes[2]
-    var s3 = s_boxes[3]
+    blowfish_f_raw(x, s_boxes[0], s_boxes[1], s_boxes[2], s_boxes[3])
 
-    # Split x into 4 bytes
-    var a = extract_byte(x, 0)
-    var b = extract_byte(x, 1)
-    var c = extract_byte(x, 2)
-    var d = extract_byte(x, 3)
-
-    # F = ((S0[a] + S1[b]) XOR S2[c]) + S3[d]
-    var s0_val = s0[a]
-    var s1_val = s1[b]
-    var s2_val = s2[c]
-    var s3_val = s3[d]
-
-    var temp1 = u32_add(s0_val, s1_val)
-    var temp2 = u32_xor(temp1, s2_val)
-    var result = u32_add(temp2, s3_val)
-    result
-
-# Blowfish encryption of one 64-bit block
+# Blowfish encryption of one 64-bit block taking P-array and S-boxes directly.
 # Returns tuple: (left32, right32)
 # reason: positional bcrypt key derivation API
-fn blowfish_encrypt_block(left: i64, right: i64, state: [[i64]]) -> [i64]:
-    var p_array = state[0]
-    var s_boxes = [state[1], state[2], state[3], state[4]]
-
+fn blowfish_encrypt_block_raw(left: i64, right: i64, p_array: [i64], s0: [i64], s1: [i64], s2: [i64], s3: [i64]) -> [i64]:
     var l = left
     var r = right
 
@@ -61,33 +53,31 @@ fn blowfish_encrypt_block(left: i64, right: i64, state: [[i64]]) -> [i64]:
     var round = 0
     while round < BLOWFISH_ROUNDS:
         l = u32_xor(l, p_array[round])
-        var f_result = blowfish_f(l, s_boxes)
+        val f_result = blowfish_f_raw(l, s0, s1, s2, s3)
         r = u32_xor(r, f_result)
 
         # Swap L and R
-        var temp = l
+        val temp = l
         l = r
         r = temp
 
         round = round + 1
 
-    # Undo last swap
-    var temp = l
-    l = r
-    r = temp
+    # Undo last swap (L = r, R = l), then final XORs: L ^= P[17], R ^= P[16]
+    val final_l = u32_xor(r, p_array[17])
+    val final_r = u32_xor(l, p_array[16])
 
-    # Final XORs
-    r = u32_xor(r, p_array[16])
-    l = u32_xor(l, p_array[17])
+    [final_l, final_r]
 
-    [l, r]
-
-# Blowfish decryption of one 64-bit block (for completeness)
+# Blowfish encryption of one 64-bit block
+# Returns tuple: (left32, right32)
 # reason: positional bcrypt key derivation API
-fn blowfish_decrypt_block(left: i64, right: i64, state: [[i64]]) -> [i64]:
-    var p_array = state[0]
-    var s_boxes = [state[1], state[2], state[3], state[4]]
+fn blowfish_encrypt_block(left: i64, right: i64, state: [[i64]]) -> [i64]:
+    blowfish_encrypt_block_raw(left, right, state[0], state[1], state[2], state[3], state[4])
 
+# Blowfish decryption of one 64-bit block taking P-array and S-boxes directly.
+# reason: positional bcrypt key derivation API
+fn blowfish_decrypt_block_raw(left: i64, right: i64, p_array: [i64], s0: [i64], s1: [i64], s2: [i64], s3: [i64]) -> [i64]:
     var l = left
     var r = right
 
@@ -97,11 +87,11 @@ fn blowfish_decrypt_block(left: i64, right: i64, state: [[i64]]) -> [i64]:
 
     var round = BLOWFISH_ROUNDS - 1
     while round >= 0:
-        var temp = l
+        val temp = l
         l = r
         r = temp
 
-        var f_result = blowfish_f(l, s_boxes)
+        val f_result = blowfish_f_raw(l, s0, s1, s2, s3)
         r = u32_xor(r, f_result)
         l = u32_xor(l, p_array[round])
 
@@ -109,44 +99,80 @@ fn blowfish_decrypt_block(left: i64, right: i64, state: [[i64]]) -> [i64]:
 
     [l, r]
 
+# Blowfish decryption of one 64-bit block (for completeness)
+# reason: positional bcrypt key derivation API
+fn blowfish_decrypt_block(left: i64, right: i64, state: [[i64]]) -> [i64]:
+    blowfish_decrypt_block_raw(left, right, state[0], state[1], state[2], state[3], state[4])
+
 # ============================================================================
 # BLOWFISH KEY SCHEDULE
 # ============================================================================
 
-# Expand key into P-array and S-boxes
-fn blowfish_expand_key(key_bytes: [i64], state: [[i64]]) -> [[i64]]:
-    var p_array = state[0]
-    var s0 = state[1]
-    var s1 = state[2]
-    var s2 = state[3]
-    var s3 = state[4]
+# Big-endian 32-bit word from 4 salt bytes starting at pos, cycling the salt.
+fn salt_word_at(salt_bytes: [i64], pos: i64) -> i64:
+    val n = salt_bytes.len()
+    var word = 0
+    var j = 0
+    while j < 4:
+        word = u32_or(u32_shl(word, 8), salt_bytes[(pos + j) % n])
+        j = j + 1
+    word
+
+# Shared ExpandKey core operating on detached P-array and S-box locals with
+# zero per-block heap allocations (no wrapper state arrays, no S-box copies,
+# no [l, r] pair allocations).
+# reason: positional bcrypt key derivation API
+fn blowfish_expand_core(key_bytes: [i64], salt_bytes: [i64], use_salt: bool, p_in: [i64], s0_in: [i64], s1_in: [i64], s2_in: [i64], s3_in: [i64]) -> [[i64]]:
+    var p_array = p_in
+    var s0 = s0_in
+    var s1 = s1_in
+    var s2 = s2_in
+    var s3 = s3_in
 
     # XOR key bytes into P-array (cycling through key if necessary)
-    var key_len = key_bytes.len()
+    val key_len = key_bytes.len()
     var key_pos = 0
     var i = 0
     while i < BLOWFISH_P_ARRAY_SIZE:
         var key_word = 0
         var j = 0
         while j < 4:
-            var key_byte = key_bytes[key_pos]
-            key_word = u32_or(u32_shl(key_word, 8), key_byte)
+            key_word = u32_or(u32_shl(key_word, 8), key_bytes[key_pos])
             key_pos = (key_pos + 1) % key_len
             j = j + 1
         p_array[i] = u32_xor(p_array[i], key_word)
         i = i + 1
 
-    # Encrypt all-zero string to initialize P and S
+    # Encrypt all-zero block (or XOR running block with salt words) to replace P and S
+    val salt_len = salt_bytes.len()
+    var salt_pos = 0
     var left = 0
     var right = 0
 
     # Update P-array
     i = 0
     while i < BLOWFISH_P_ARRAY_SIZE:
-        var temp_state = [p_array, s0, s1, s2, s3]
-        var encrypted = blowfish_encrypt_block(left, right, temp_state)
-        left = encrypted[0]
-        right = encrypted[1]
+        if use_salt:
+            # XOR the next two salt words into the running block (OpenBSD
+            # Blowfish_expandstate). Before 2026-12-15 the salt word REPLACED
+            # the block, which is not bcrypt and failed the published KAT vectors.
+            left = u32_xor(left, salt_word_at(salt_bytes, salt_pos))
+            salt_pos = (salt_pos + 4) % salt_len
+            right = u32_xor(right, salt_word_at(salt_bytes, salt_pos))
+            salt_pos = (salt_pos + 4) % salt_len
+
+        var l = left
+        var r = right
+        var round = 0
+        while round < BLOWFISH_ROUNDS:
+            l = u32_xor(l, p_array[round])
+            r = u32_xor(r, blowfish_f_raw(l, s0, s1, s2, s3))
+            val temp = l
+            l = r
+            r = temp
+            round = round + 1
+        left = u32_xor(r, p_array[17])
+        right = u32_xor(l, p_array[16])
         p_array[i] = left
         p_array[i + 1] = right
         i = i + 2
@@ -161,10 +187,24 @@ fn blowfish_expand_key(key_bytes: [i64], state: [[i64]]) -> [[i64]]:
         # stale S-box entries under array value semantics.
         i = 0
         while i < BLOWFISH_S_BOX_SIZE:
-            var temp_state = [p_array, s0, s1, s2, s3]
-            var encrypted = blowfish_encrypt_block(left, right, temp_state)
-            left = encrypted[0]
-            right = encrypted[1]
+            if use_salt:
+                left = u32_xor(left, salt_word_at(salt_bytes, salt_pos))
+                salt_pos = (salt_pos + 4) % salt_len
+                right = u32_xor(right, salt_word_at(salt_bytes, salt_pos))
+                salt_pos = (salt_pos + 4) % salt_len
+
+            var l = left
+            var r = right
+            var round = 0
+            while round < BLOWFISH_ROUNDS:
+                l = u32_xor(l, p_array[round])
+                r = u32_xor(r, blowfish_f_raw(l, s0, s1, s2, s3))
+                val temp = l
+                l = r
+                r = temp
+                round = round + 1
+            left = u32_xor(r, p_array[17])
+            right = u32_xor(l, p_array[16])
             if box_idx == 0:
                 s0[i] = left
                 s0[i + 1] = right
@@ -182,104 +222,24 @@ fn blowfish_expand_key(key_bytes: [i64], state: [[i64]]) -> [[i64]]:
         box_idx = box_idx + 1
 
     [p_array, s0, s1, s2, s3]
+
+# Expand key into P-array and S-boxes
+fn blowfish_expand_key(key_bytes: [i64], state: [[i64]]) -> [[i64]]:
+    val no_salt: [i64] = []
+    blowfish_expand_core(key_bytes, no_salt, false, state[0], state[1], state[2], state[3], state[4])
 
 # ============================================================================
 # EKSBLOWFISH - Expensive Key Schedule
 # ============================================================================
 
-# Big-endian 32-bit word from 4 salt bytes starting at pos, cycling the salt.
-fn salt_word_at(salt_bytes: [i64], pos: i64) -> i64:
-    val n = salt_bytes.len()
-    var word = 0
-    var j = 0
-    while j < 4:
-        word = u32_or(u32_shl(word, 8), salt_bytes[(pos + j) % n])
-        j = j + 1
-    word
-
 # Expand key with salt (Eksblowfish modification)
 # reason: positional bcrypt key derivation API
 fn eksblowfish_expand_key_with_salt(key_bytes: [i64], salt_bytes: [i64], state: [[i64]]) -> [[i64]]:
-    var p_array = state[0]
-    var s0 = state[1]
-    var s1 = state[2]
-    var s2 = state[3]
-    var s3 = state[4]
+    blowfish_expand_core(key_bytes, salt_bytes, true, state[0], state[1], state[2], state[3], state[4])
 
-    # XOR key into P-array (same as Blowfish)
-    var key_len = key_bytes.len()
-    var key_pos = 0
-    var i = 0
-    while i < BLOWFISH_P_ARRAY_SIZE:
-        var key_word = 0
-        var j = 0
-        while j < 4:
-            var key_byte = key_bytes[key_pos]
-            key_word = u32_or(u32_shl(key_word, 8), key_byte)
-            key_pos = (key_pos + 1) % key_len
-            j = j + 1
-        p_array[i] = u32_xor(p_array[i], key_word)
-        i = i + 1
-
-    # Encrypt with salt instead of zeros
-    var salt_len = salt_bytes.len()
-    var salt_pos = 0
-    var left = 0
-    var right = 0
-
-    # Update P-array with salt
-    i = 0
-    while i < BLOWFISH_P_ARRAY_SIZE:
-        # XOR the next two salt words into the running block (OpenBSD
-        # Blowfish_expandstate). Before 2026-12-15 the salt word REPLACED the
-        # block, which is not bcrypt and failed the published KAT vectors.
-        left = u32_xor(left, salt_word_at(salt_bytes, salt_pos))
-        salt_pos = (salt_pos + 4) % salt_len
-        right = u32_xor(right, salt_word_at(salt_bytes, salt_pos))
-        salt_pos = (salt_pos + 4) % salt_len
-
-        var temp_state = [p_array, s0, s1, s2, s3]
-        var encrypted = blowfish_encrypt_block(left, right, temp_state)
-        left = encrypted[0]
-        right = encrypted[1]
-        p_array[i] = left
-        p_array[i + 1] = right
-        i = i + 2
-
-    # Update S-boxes with salt
-    var box_idx = 0
-    while box_idx < 4:
-        # Live in-place update, as in blowfish_expand_key.
-        i = 0
-        while i < BLOWFISH_S_BOX_SIZE:
-            left = u32_xor(left, salt_word_at(salt_bytes, salt_pos))
-            salt_pos = (salt_pos + 4) % salt_len
-            right = u32_xor(right, salt_word_at(salt_bytes, salt_pos))
-            salt_pos = (salt_pos + 4) % salt_len
-
-            var temp_state = [p_array, s0, s1, s2, s3]
-            var encrypted = blowfish_encrypt_block(left, right, temp_state)
-            left = encrypted[0]
-            right = encrypted[1]
-            if box_idx == 0:
-                s0[i] = left
-                s0[i + 1] = right
-            if box_idx == 1:
-                s1[i] = left
-                s1[i + 1] = right
-            if box_idx == 2:
-                s2[i] = left
-                s2[i + 1] = right
-            if box_idx == 3:
-                s3[i] = left
-                s3[i + 1] = right
-            i = i + 2
-
-        box_idx = box_idx + 1
-
-    [p_array, s0, s1, s2, s3]
-
-# Perform Eksblowfish key setup with cost factor
+# Perform Eksblowfish key setup with cost factor.
+# Owns P-array and the four S-boxes directly for the full schedule so memory
+# stays O(1) across all 2^cost rounds in no-GC native builds.
 fn eksblowfish_setup(password: text, salt_bytes: [i64], cost: i64) -> [[i64]]:
     # Standard bcrypt key: the password's UTF-8 bytes, at most 72, followed by
     # a NUL terminator (OpenBSD bcrypt_hashpass / $2b$).
@@ -290,22 +250,109 @@ fn eksblowfish_setup(password: text, salt_bytes: [i64], cost: i64) -> [[i64]]:
         key_bytes.push(pw_bytes[k])
         k = k + 1
     key_bytes.push(0)
-    var state = blowfish_init_state()
 
-    # Initial expansion with key and salt
-    state = eksblowfish_expand_key_with_salt(key_bytes, salt_bytes, state)
+    var p_array = BLOWFISH_P_INIT
+    var s0 = BLOWFISH_S0_INIT
+    var s1 = BLOWFISH_S1_INIT
+    var s2 = BLOWFISH_S2_INIT
+    var s3 = BLOWFISH_S3_INIT
 
-    # Repeat 2^cost times
+    # 1 initial salted expansion followed by 2^cost pairs of (key, salt) expansions
     var rounds = 1
-    var i = 0
-    while i < cost:
+    var r_i = 0
+    while r_i < cost:
         rounds = rounds * 2
-        i = i + 1
+        r_i = r_i + 1
 
-    var round = 0
-    while round < rounds:
-        state = blowfish_expand_key(key_bytes, state)
-        state = blowfish_expand_key(salt_bytes, state)
-        round = round + 1
+    val total_steps = 1 + rounds * 2
+    val key_len = key_bytes.len()
+    val salt_len = salt_bytes.len()
+    var step_idx = 0
+    while step_idx < total_steps:
+        val use_salt = step_idx == 0
+        val use_key = (step_idx == 0) or ((step_idx % 2) == 1)
+        val cur_key_len = if use_key: key_len else: salt_len
 
-    state
+        var key_pos = 0
+        var i = 0
+        while i < BLOWFISH_P_ARRAY_SIZE:
+            var key_word = 0
+            var j = 0
+            while j < 4:
+                val key_byte = if use_key: key_bytes[key_pos] else: salt_bytes[key_pos]
+                key_word = u32_or(u32_shl(key_word, 8), key_byte)
+                key_pos = (key_pos + 1) % cur_key_len
+                j = j + 1
+            p_array[i] = u32_xor(p_array[i], key_word)
+            i = i + 1
+
+        var salt_pos = 0
+        var left = 0
+        var right = 0
+
+        # Update P-array in place
+        i = 0
+        while i < BLOWFISH_P_ARRAY_SIZE:
+            if use_salt:
+                left = u32_xor(left, salt_word_at(salt_bytes, salt_pos))
+                salt_pos = (salt_pos + 4) % salt_len
+                right = u32_xor(right, salt_word_at(salt_bytes, salt_pos))
+                salt_pos = (salt_pos + 4) % salt_len
+
+            var l = left
+            var r = right
+            var round = 0
+            while round < BLOWFISH_ROUNDS:
+                l = u32_xor(l, p_array[round])
+                r = u32_xor(r, blowfish_f_raw(l, s0, s1, s2, s3))
+                val temp = l
+                l = r
+                r = temp
+                round = round + 1
+            left = u32_xor(r, p_array[17])
+            right = u32_xor(l, p_array[16])
+            p_array[i] = left
+            p_array[i + 1] = right
+            i = i + 2
+
+        # Update S-boxes in place
+        var box_idx = 0
+        while box_idx < 4:
+            i = 0
+            while i < BLOWFISH_S_BOX_SIZE:
+                if use_salt:
+                    left = u32_xor(left, salt_word_at(salt_bytes, salt_pos))
+                    salt_pos = (salt_pos + 4) % salt_len
+                    right = u32_xor(right, salt_word_at(salt_bytes, salt_pos))
+                    salt_pos = (salt_pos + 4) % salt_len
+
+                var l = left
+                var r = right
+                var round = 0
+                while round < BLOWFISH_ROUNDS:
+                    l = u32_xor(l, p_array[round])
+                    r = u32_xor(r, blowfish_f_raw(l, s0, s1, s2, s3))
+                    val temp = l
+                    l = r
+                    r = temp
+                    round = round + 1
+                left = u32_xor(r, p_array[17])
+                right = u32_xor(l, p_array[16])
+                if box_idx == 0:
+                    s0[i] = left
+                    s0[i + 1] = right
+                if box_idx == 1:
+                    s1[i] = left
+                    s1[i + 1] = right
+                if box_idx == 2:
+                    s2[i] = left
+                    s2[i + 1] = right
+                if box_idx == 3:
+                    s3[i] = left
+                    s3[i + 1] = right
+                i = i + 2
+            box_idx = box_idx + 1
+
+        step_idx = step_idx + 1
+
+    [p_array, s0, s1, s2, s3]
