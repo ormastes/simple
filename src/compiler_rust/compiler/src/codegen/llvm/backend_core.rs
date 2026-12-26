@@ -869,24 +869,74 @@ impl LlvmBackend {
             );
         }
 
-        if module_ir.global_init_strings.is_empty()
-            && module_ir.global_init_arrays.is_empty()
-            && module_ir.global_init_functions.is_empty()
-            && module_ir.global_init_structs.is_empty()
-        {
-            return Ok(());
-        }
-
         let m = self.module.borrow();
         let Some(m) = m.as_ref() else {
             return Ok(());
         };
+        let init_name = crate::codegen::common_backend::module_init_symbol(self.module_prefix.as_deref());
+
+        // Collect defined 0-arg `__module_init_*_dynamic` helpers already emitted
+        // into this LLVM module so the owner `__module_init_<prefix>` calls them
+        // (matching Cranelift's `find_dynamic_init_func_ids` and the linker's
+        // deduplication in `order_module_init_symbols`).
+        let is_callable_dynamic_init = |name: &str, f: &inkwell::values::FunctionValue<'static>| -> bool {
+            name != init_name && f.count_basic_blocks() > 0 && f.count_params() == 0
+        };
+        let mut dynamic_init_fns: Vec<inkwell::values::FunctionValue<'static>> = Vec::new();
+        let mut seen_dyn_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+        if let Some(mod_name) = module_ir.name.as_deref() {
+            let entry_dyn = crate::codegen::common_backend::make_module_init_dynamic_name(mod_name);
+            if let Some(f) = m.get_function(&entry_dyn) {
+                if is_callable_dynamic_init(&entry_dyn, &f) && seen_dyn_names.insert(entry_dyn) {
+                    dynamic_init_fns.push(f);
+                }
+            }
+        }
+        if let Some(f) = m.get_function("__module_init_dynamic") {
+            if is_callable_dynamic_init("__module_init_dynamic", &f)
+                && seen_dyn_names.insert("__module_init_dynamic".to_string())
+            {
+                dynamic_init_fns.push(f);
+            }
+        }
+        let mut other_dyn_names: Vec<String> = Vec::new();
+        let mut func_opt = m.get_first_function();
+        while let Some(f) = func_opt {
+            if let Ok(name) = f.get_name().to_str() {
+                if name.starts_with("__module_init_")
+                    && name.ends_with("_dynamic")
+                    && name != init_name
+                    && !name.contains("_dynamic_optional_")
+                    && !seen_dyn_names.contains(name)
+                    && is_callable_dynamic_init(name, &f)
+                {
+                    other_dyn_names.push(name.to_string());
+                }
+            }
+            func_opt = f.get_next_function();
+        }
+        other_dyn_names.sort();
+        for name in other_dyn_names {
+            if seen_dyn_names.insert(name.clone()) {
+                if let Some(f) = m.get_function(&name) {
+                    dynamic_init_fns.push(f);
+                }
+            }
+        }
+
+        if module_ir.global_init_strings.is_empty()
+            && module_ir.global_init_arrays.is_empty()
+            && module_ir.global_init_functions.is_empty()
+            && module_ir.global_init_structs.is_empty()
+            && dynamic_init_fns.is_empty()
+        {
+            return Ok(());
+        }
+
         let ctx = self.context_ref();
         let builder = ctx.create_builder();
         let i64_type = self.runtime_int_type();
         let ptr_type = ctx.ptr_type(AddressSpace::default());
-
-        let init_name = crate::codegen::common_backend::module_init_symbol(self.module_prefix.as_deref());
 
         let void_type = ctx.void_type();
         let fn_type = void_type.fn_type(&[], false);
@@ -1278,6 +1328,13 @@ impl LlvmBackend {
                 }
                 store_to_global(global_name, struct_pi)?;
             }
+        }
+
+        for dyn_fn in &dynamic_init_fns {
+            // Pass empty call name "" — LLVM rejects non-empty names on void-returning calls.
+            builder
+                .build_call(*dyn_fn, &[], "")
+                .map_err(|e| crate::error::factory::llvm_build_failed("call dynamic module init", &e))?;
         }
 
         builder
@@ -2659,5 +2716,137 @@ mod module_init_layout_tests {
             let backend = LlvmBackend::new(target).unwrap();
             assert_eq!(backend.runtime_int_type().get_bit_width(), 64, "{arch}-simpleos");
         }
+    }
+
+    #[test]
+    fn llvm_module_init_calls_defined_dynamic_init_with_and_without_static_inits() {
+        use crate::mir::CallTarget;
+
+        let make_side_effect_dyn_init = |mir: &mut MirModule, name: &str| {
+            mir.extern_fn_names.insert("ext_dyn_hook".to_string());
+            let mut hook = MirFunction::new("ext_dyn_hook".to_string(), T::I64, Visibility::Public);
+            hook.blocks.clear();
+            mir.functions.push(hook);
+            let mut dyn_fn = MirFunction::new(name.to_string(), T::VOID, Visibility::Public);
+            dyn_fn.blocks[0].instructions.push(MirInst::Call {
+                dest: Some(VReg(0)),
+                target: CallTarget::Pure("ext_dyn_hook".to_string()),
+                args: vec![],
+            });
+            dyn_fn.blocks[0].terminator = Terminator::Return(None);
+            mir.functions.push(dyn_fn);
+        };
+
+        let owner_init_body = |ir: &str, owner: &str| -> String {
+            let header = format!("define void @{owner}()");
+            let start = ir.find(&header).unwrap_or_else(|| panic!("missing {header}:\n{ir}"));
+            let rest = &ir[start..];
+            let end = rest.find("\n}\n").map(|i| i + 3).unwrap_or(rest.len());
+            rest[..end].to_string()
+        };
+
+        // Case 1: static string init + defined `__module_init_mod_a_dynamic` (the
+        // exact pattern left uncalled when linker skips `*_dynamic` under an owner).
+        let mut backend = LlvmBackend::new(Target::parse("x86_64-pc-windows-msvc").unwrap()).unwrap();
+        backend.module_prefix = Some("mod_a".to_string());
+        let mut mir = MirModule::new();
+        mir.name = Some("mod_a".to_string());
+        mir.globals.push(("G_STR".to_string(), T::ANY, false));
+        mir.local_globals.insert("G_STR".to_string());
+        mir.global_init_strings.insert("G_STR".to_string(), "hello".to_string());
+        make_side_effect_dyn_init(&mut mir, "__module_init_mod_a_dynamic");
+        backend.compile(&mir).unwrap();
+        let ir = backend.get_ir().unwrap();
+        let body = owner_init_body(&ir, "__module_init_mod_a");
+        assert!(
+            body.contains("@__module_init_mod_a_dynamic()") || body.contains("@ext_dyn_hook()"),
+            "owner init must invoke __module_init_mod_a_dynamic (directly or inlined):\n{body}"
+        );
+        backend.verify().unwrap();
+
+        // Case 2: only `__module_init_mod_b_dynamic` (no static global inits).
+        let mut backend2 = LlvmBackend::new(Target::parse("x86_64-pc-windows-msvc").unwrap()).unwrap();
+        backend2.module_prefix = Some("mod_b".to_string());
+        let mut mir2 = MirModule::new();
+        mir2.name = Some("mod_b".to_string());
+        make_side_effect_dyn_init(&mut mir2, "__module_init_mod_b_dynamic");
+        backend2.compile(&mir2).unwrap();
+        let ir2 = backend2.get_ir().unwrap();
+        let body2 = owner_init_body(&ir2, "__module_init_mod_b");
+        assert!(
+            body2.contains("@__module_init_mod_b_dynamic()") || body2.contains("@ext_dyn_hook()"),
+            "owner init must invoke __module_init_mod_b_dynamic (directly or inlined):\n{body2}"
+        );
+        backend2.verify().unwrap();
+    }
+
+    #[test]
+    fn llvm_module_init_handles_dynamic_suffix_prefix_and_skips_extern_decl() {
+        use crate::mir::CallTarget;
+
+        let owner_init_body = |ir: &str, owner: &str| -> String {
+            let header = format!("define void @{owner}()");
+            let start = ir.find(&header).unwrap_or_else(|| panic!("missing {header}:\n{ir}"));
+            let rest = &ir[start..];
+            let end = rest.find("\n}\n").map(|i| i + 3).unwrap_or(rest.len());
+            rest[..end].to_string()
+        };
+
+        // Case 1: module_prefix itself ends with `_dynamic`. Owner init must call
+        // `__module_init_doc_coverage_dynamic_dynamic` and MUST NOT call itself.
+        let mut backend = LlvmBackend::new(Target::parse("x86_64-pc-windows-msvc").unwrap()).unwrap();
+        backend.module_prefix = Some("doc_coverage_dynamic".to_string());
+        let mut mir = MirModule::new();
+        mir.name = Some("doc_coverage_dynamic".to_string());
+        mir.extern_fn_names.insert("ext_dyn_hook".to_string());
+        let mut hook = MirFunction::new("ext_dyn_hook".to_string(), T::I64, Visibility::Public);
+        hook.blocks.clear();
+        mir.functions.push(hook);
+        let mut dyn_fn = MirFunction::new(
+            "__module_init_doc_coverage_dynamic_dynamic".to_string(),
+            T::VOID,
+            Visibility::Public,
+        );
+        dyn_fn.blocks[0].instructions.push(MirInst::Call {
+            dest: Some(VReg(0)),
+            target: CallTarget::Pure("ext_dyn_hook".to_string()),
+            args: vec![],
+        });
+        dyn_fn.blocks[0].terminator = Terminator::Return(None);
+        mir.functions.push(dyn_fn);
+        backend.compile(&mir).unwrap();
+        let ir = backend.get_ir().unwrap();
+        let body = owner_init_body(&ir, "__module_init_doc_coverage_dynamic");
+        assert!(
+            body.contains("@__module_init_doc_coverage_dynamic_dynamic()") || body.contains("@ext_dyn_hook()"),
+            "inner _dynamic_dynamic init must be invoked:\n{body}"
+        );
+        assert!(
+            !body.contains("call i64 @__module_init_doc_coverage_dynamic()")
+                && !body.contains("call void @__module_init_doc_coverage_dynamic()"),
+            "owner init must not recurse into itself:\n{body}"
+        );
+        backend.verify().unwrap();
+
+        // Case 2: extern-only declaration (0 basic blocks) must NOT be called.
+        let mut backend2 = LlvmBackend::new(Target::parse("x86_64-pc-windows-msvc").unwrap()).unwrap();
+        backend2.module_prefix = Some("mod_ext".to_string());
+        let mut mir2 = MirModule::new();
+        mir2.name = Some("mod_ext".to_string());
+        mir2.globals.push(("G_STR".to_string(), T::ANY, false));
+        mir2.local_globals.insert("G_STR".to_string());
+        mir2.global_init_strings.insert("G_STR".to_string(), "ok".to_string());
+        mir2.extern_fn_names.insert("__module_init_other_dynamic".to_string());
+        let mut ext_dyn = MirFunction::new("__module_init_other_dynamic".to_string(), T::VOID, Visibility::Public);
+        ext_dyn.blocks.clear();
+        mir2.functions.push(ext_dyn);
+        backend2.compile(&mir2).unwrap();
+        let ir2 = backend2.get_ir().unwrap();
+        let body2 = owner_init_body(&ir2, "__module_init_mod_ext");
+        assert!(
+            !body2.contains("@__module_init_other_dynamic()"),
+            "extern-only __module_init_*_dynamic declaration must not be called:\n{body2}"
+        );
+        backend2.verify().unwrap();
     }
 }
