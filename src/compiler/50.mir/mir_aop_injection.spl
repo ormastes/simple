@@ -7,6 +7,15 @@ use compiler.mir.mir_instructions.*
 use compiler.mir.mir_instruction_support.{MirCallOrigin}
 use compiler.mir.mir_json.{serialize_mir_function}
 use compiler.mir.mir_types.{MirConstValue, MirType, MirTypeKind, MirSignature, MirLocal, LocalKind}
+use compiler.mir.mir_aop_denial_release.{
+    AopFreshCalleesV1,
+    aop_fresh_callees_empty_v1,
+    aop_fresh_struct_callees_v1,
+    AopDenialReleasePlanV1,
+    AopDenialChainStateV1,
+    aop_plan_denial_releases_v1,
+    aop_emit_denial_releases_v1
+}
 use compiler.hir.hir_types.{SymbolId, HirModule, HirType, HirTypeKind, HirAttrAccessV1, hir_attr_access_kind_name_v1}
 use compiler.frontend.core.aop.{MirBlockInfo, InstructionInfo, WeavingResult, AdviceCallInfo, AdviceDenial, JoinPointKind, AdviceForm, WeavingConfig, WeavingRule, WeavingDiagnostic, weavingconfig_all_rules, AopTargetContext, aop_pointcut_matches_target, aop_is_semantic_artifact_attr}
 use compiler.frontend.core.aop_predicate_parser.{extract_selectors}
@@ -299,14 +308,6 @@ fn _advice_defer_err_local(func: MirFunction) -> LocalId:
                 return slot.id
     LocalId(id: -1)
 
-struct _AdviceScopeReleaseSite:
-    tok_id: i64
-    def_block_id: i64
-    header_block_id: i64
-    header_inst_idx: i64
-    release_block_id: i64
-    done_block_id: i64
-
 fn _advice_block_successors(term: MirTerminator) -> [i64]:
     match term:
         case MirTerminator.Goto(target): [target.id]
@@ -325,40 +326,6 @@ fn _advice_operand_local(op: MirOperand) -> i64:
         case MirOperandKind.Copy(loc): loc.id
         case MirOperandKind.Move(loc): loc.id
         case _: -1
-
-fn _advice_inst_def_local(kind: MirInstKind) -> i64:
-    match kind:
-        case MirInstKind.Const(d, _, _): d.id
-        case MirInstKind.Copy(d, _): d.id
-        case MirInstKind.Move(d, _): d.id
-        case MirInstKind.BinOp(d, _, _, _): d.id
-        case MirInstKind.UnaryOp(d, _, _): d.id
-        case MirInstKind.Cast(d, _, _): d.id
-        case MirInstKind.Bitcast(d, _, _): d.id
-        case MirInstKind.GetField(d, _, _): d.id
-        case MirInstKind.Load(d, _): d.id
-        case MirInstKind.Call(dest, _, _):
-            if val d = dest: d.id else: -1
-        case MirInstKind.CallIndirect(dest, _, _, _):
-            if val d = dest: d.id else: -1
-        case MirInstKind.Intrinsic(dest, _, _):
-            if val d = dest: d.id else: -1
-        case _: -1
-
-fn _advice_inst_clonable(kind: MirInstKind) -> bool:
-    match kind:
-        case MirInstKind.Const(_, _, _): true
-        case MirInstKind.Copy(_, _): true
-        case MirInstKind.Move(_, _): true
-        case MirInstKind.BinOp(_, _, _, _): true
-        case MirInstKind.UnaryOp(_, _, _): true
-        case MirInstKind.Cast(_, _, _): true
-        case MirInstKind.Bitcast(_, _, _): true
-        case MirInstKind.GetField(_, _, _): true
-        case MirInstKind.Load(_, _): true
-        case MirInstKind.Call(_, _, _): true
-        case MirInstKind.Nop: true
-        case _: false
 
 fn _advice_collect_operand_uses(op: MirOperand, mut out: Dict<i64, bool>):
     val lid = _advice_operand_local(op)
@@ -424,337 +391,17 @@ fn _advice_locals_used_in_cleanup(func: MirFunction, cleanup_begin: i64, cleanup
                 queue.push(succ)
     used
 
-fn _advice_compute_dominators(func: MirFunction, by_id: Dict<i64, MirBlock>) -> Dict<i64, Dict<i64, bool>>:
-    val entry_id = func.entry_block.id
-    var reachable: [i64] = []
-    var reach_set: Dict<i64, bool> = {}
-    if by_id.contains_key(entry_id):
-        reachable.push(entry_id)
-        reach_set[entry_id] = true
-    var ri = 0
-    while ri < reachable.len():
-        val bid = reachable[ri]
-        ri = ri + 1
-        val blk: MirBlock = by_id[bid]
-        for succ in _advice_block_successors(blk.terminator):
-            if by_id.contains_key(succ) and not reach_set.contains_key(succ):
-                reach_set[succ] = true
-                reachable.push(succ)
-    var preds: Dict<i64, [i64]> = {}
-    for bid in reachable: preds[bid] = []
-    for bid in reachable:
-        val blk: MirBlock = by_id[bid]
-        for succ in _advice_block_successors(blk.terminator):
-            if reach_set.contains_key(succ):
-                var plist: [i64] = preds[succ]
-                plist.push(bid)
-                preds[succ] = plist
-    var dom: Dict<i64, Dict<i64, bool>> = {}
-    for bid in reachable:
-        if bid == entry_id:
-            dom[bid] = {entry_id: true}
-        else:
-            var all_map: Dict<i64, bool> = {}
-            for r in reachable: all_map[r] = true
-            dom[bid] = all_map
-    var changed = true
-    while changed:
-        changed = false
-        for bid in reachable:
-            if bid == entry_id: continue
-            val plist: [i64] = preds[bid]
-            if plist.len() == 0: continue
-            val first_dom: Dict<i64, bool> = dom[plist[0]]
-            var inter: Dict<i64, bool> = {}
-            for cand in first_dom.keys():
-                var in_all = true
-                var pi = 1
-                while pi < plist.len():
-                    val pd: Dict<i64, bool> = dom[plist[pi]]
-                    if not pd.contains_key(cand):
-                        in_all = false
-                        break
-                    pi = pi + 1
-                if in_all: inter[cand] = true
-            inter[bid] = true
-            val old_dom: Dict<i64, bool> = dom[bid]
-            if inter.len() != old_dom.len():
-                dom[bid] = inter
-                changed = true
-    dom
-
-fn _advice_call_callee_name(kind: MirInstKind) -> text:
-    match kind:
-        case MirInstKind.Call(_, callee, _):
-            match callee.kind:
-                case MirOperandKind.Const(MirConstValue.Str(name), _): name
-                case _: ""
-        case _: ""
-
-fn _advice_find_scope_release_sites(func: MirFunction, by_id: Dict<i64, MirBlock>) -> [_AdviceScopeReleaseSite]:
-    var tok_def_block: Dict<i64, i64> = {}
-    for block in func.blocks:
-        if (block.label ?? "") == "obj_unscoped_probe":
-            match block.terminator:
-                case MirTerminator.Goto(done_id):
-                    if by_id.contains_key(done_id.id) and (by_id[done_id.id].label ?? "") == "obj_unscoped_done":
-                        var ii = block.instructions.len() - 1
-                        while ii >= 0:
-                            match block.instructions[ii].kind:
-                                case MirInstKind.Copy(dest, _):
-                                    tok_def_block[dest.id] = done_id.id
-                                    break
-                                case _: ()
-                            ii = ii - 1
-                case _: ()
-    if tok_def_block.len() == 0:
-        return []
-    var sites: [_AdviceScopeReleaseSite] = []
-    for block in func.blocks:
-        match block.terminator:
-            case MirTerminator.If(_, rel_id, done_id):
-                if by_id.contains_key(rel_id.id) and by_id.contains_key(done_id.id):
-                    if (by_id[rel_id.id].label ?? "") == "obj_scope_release" and (by_id[done_id.id].label ?? "") == "obj_scope_release_done":
-                        if block.instructions.len() >= 3:
-                            val k = block.instructions.len() - 3
-                            if _advice_call_callee_name(block.instructions[k].kind) == "rt_object_release_ok":
-                                match block.instructions[k].kind:
-                                    case MirInstKind.Call(Some(_), _, args):
-                                        if args.len() == 1:
-                                            val tok_id = _advice_operand_local(args[0])
-                                            if tok_id >= 0 and tok_def_block.contains_key(tok_id):
-                                                sites.push(_AdviceScopeReleaseSite(
-                                                    tok_id: tok_id,
-                                                    def_block_id: tok_def_block[tok_id],
-                                                    header_block_id: block.id.id,
-                                                    header_inst_idx: k,
-                                                    release_block_id: rel_id.id,
-                                                    done_block_id: done_id.id
-                                                ))
-                                    case _: ()
-            case _: ()
-    sites
-
-fn _advice_collect_region_blocks(site: _AdviceScopeReleaseSite, by_id: Dict<i64, MirBlock>) -> [i64]:
-    """Return all block ids in [release_block_id .. done_block_id) or [] if not cleanly clonable."""
-    var region: [i64] = [site.release_block_id]
-    var seen: Dict<i64, bool> = {site.release_block_id: true}
-    var hit_done = false
-    var qi = 0
-    while qi < region.len():
-        val bid = region[qi]
-        qi = qi + 1
-        if not by_id.contains_key(bid):
-            return []
-        val blk: MirBlock = by_id[bid]
-        for inst in blk.instructions:
-            if not _advice_inst_clonable(inst.kind):
-                return []
-        val succs = match blk.terminator:
-            case MirTerminator.Goto(t): [t.id]
-            case MirTerminator.If(_, t, e): [t.id, e.id]
-            case _: return []
-        for s in succs:
-            if s == site.done_block_id:
-                hit_done = true
-            elif not seen.contains_key(s):
-                seen[s] = true
-                region.push(s)
-    if not hit_done: [] else: region
-
-fn _advice_region_touches_cleanup(site: _AdviceScopeReleaseSite, region: [i64], by_id: Dict<i64, MirBlock>, cleanup_used: Dict<i64, bool>) -> bool:
-    if cleanup_used.len() == 0:
-        return false
-    var defined: Dict<i64, bool> = {}
-    val hblk: MirBlock = by_id[site.header_block_id]
-    var hi = site.header_inst_idx
-    while hi < hblk.instructions.len():
-        val d = _advice_inst_def_local(hblk.instructions[hi].kind)
-        if d >= 0: defined[d] = true
-        hi = hi + 1
-    var uses: Dict<i64, bool> = {}
-    for bid in region:
-        val blk: MirBlock = by_id[bid]
-        for inst in blk.instructions:
-            val d = _advice_inst_def_local(inst.kind)
-            if d >= 0: defined[d] = true
-            _advice_collect_inst_uses(inst.kind, uses)
-    for u in uses.keys():
-        if u != site.tok_id and not defined.contains_key(u) and cleanup_used.contains_key(u):
-            return true
-    false
-
-fn _advice_find_live_release_sites(func: MirFunction, denial_block_id: i64, denial_index: i64,
-        cleanup_used: Dict<i64, bool>) -> [_AdviceScopeReleaseSite]:
-    if denial_block_id == func.entry_block.id and denial_index == 0:
-        return []
-    var by_id: Dict<i64, MirBlock> = {}
-    for block in func.blocks: by_id[block.id.id] = block
-    val all_sites = _advice_find_scope_release_sites(func, by_id)
-    if all_sites.len() == 0:
-        return []
-    val dom = _advice_compute_dominators(func, by_id)
-    if not dom.contains_key(denial_block_id):
-        return []
-    val denial_dom: Dict<i64, bool> = dom[denial_block_id]
-    # Build predecessor map across all blocks for backward reachability check.
-    var preds: Dict<i64, [i64]> = {}
-    for block in func.blocks: preds[block.id.id] = []
-    for block in func.blocks:
-        for succ in _advice_block_successors(block.terminator):
-            if preds.contains_key(succ):
-                var pl: [i64] = preds[succ]
-                pl.push(block.id.id)
-                preds[succ] = pl
-    # Group sites by tok_id in deterministic order.
-    var tok_order: [i64] = []
-    var by_tok: Dict<i64, [_AdviceScopeReleaseSite]> = {}
-    for site in all_sites:
-        if not by_tok.contains_key(site.tok_id):
-            tok_order.push(site.tok_id)
-            by_tok[site.tok_id] = [site]
-        else:
-            var lst: [_AdviceScopeReleaseSite] = by_tok[site.tok_id]
-            lst.push(site)
-            by_tok[site.tok_id] = lst
-    var live: [_AdviceScopeReleaseSite] = []
-    for tok_id in tok_order:
-        val sites: [_AdviceScopeReleaseSite] = by_tok[tok_id]
-        val def_bid = sites[0].def_block_id
-        # 1. Creation block must dominate the denial block.
-        if not denial_dom.contains_key(def_bid):
-            continue
-        # 2. Must not already be released on any path from def_bid to (denial_block_id, denial_index).
-        var header_set: Dict<i64, bool> = {}
-        var already_released = false
-        for site in sites:
-            header_set[site.header_block_id] = true
-            if site.header_block_id == denial_block_id and site.header_inst_idx < denial_index:
-                already_released = true
-            elif site.header_block_id == def_bid and denial_block_id != def_bid:
-                already_released = true
-        if already_released:
-            continue
-        if denial_block_id != def_bid:
-            var bvis: Dict<i64, bool> = {denial_block_id: true, def_bid: true}
-            var bq: [i64] = []
-            for p in preds[denial_block_id]:
-                if not bvis.contains_key(p):
-                    bvis[p] = true
-                    bq.push(p)
-            var bi = 0
-            while bi < bq.len():
-                val cur = bq[bi]
-                bi = bi + 1
-                if header_set.contains_key(cur):
-                    already_released = true
-                    break
-                for p in preds[cur]:
-                    if not bvis.contains_key(p):
-                        bvis[p] = true
-                        bq.push(p)
-        if already_released:
-            continue
-        # 3. At least one release site for tok_id must be reachable after (denial_block_id, denial_index)
-        #    without crossing back through def_bid.
-        var picked_idx = -1
-        for si in 0..sites.len():
-            if sites[si].header_block_id == denial_block_id and sites[si].header_inst_idx >= denial_index:
-                picked_idx = si
-                break
-        if picked_idx < 0 and by_id.contains_key(denial_block_id):
-            var fvis: Dict<i64, bool> = {def_bid: true}
-            var fq: [i64] = []
-            for s in _advice_block_successors(by_id[denial_block_id].terminator):
-                if not fvis.contains_key(s):
-                    fvis[s] = true
-                    fq.push(s)
-            var fi = 0
-            while fi < fq.len() and picked_idx < 0:
-                val cur = fq[fi]
-                fi = fi + 1
-                if header_set.contains_key(cur):
-                    for si in 0..sites.len():
-                        if sites[si].header_block_id == cur:
-                            picked_idx = si
-                            break
-                elif by_id.contains_key(cur):
-                    for s in _advice_block_successors(by_id[cur].terminator):
-                        if not fvis.contains_key(s):
-                            fvis[s] = true
-                            fq.push(s)
-        if picked_idx < 0:
-            continue
-        val chosen = sites[picked_idx]
-        # 4. Region must be cleanly clonable and not used by defer cleanup.
-        val region = _advice_collect_region_blocks(chosen, by_id)
-        if region.len() == 0:
-            continue
-        if _advice_region_touches_cleanup(chosen, region, by_id, cleanup_used):
-            continue
-        live.push(chosen)
-    # Reverse order: release innermost / most recently bound locals first.
-    var rev: [_AdviceScopeReleaseSite] = []
-    var ri = live.len() - 1
-    while ri >= 0:
-        rev.push(live[ri])
-        ri = ri - 1
-    rev
-
-fn _advice_remap_local(loc: LocalId, lmap: Dict<i64, LocalId>) -> LocalId:
-    if lmap.contains_key(loc.id): lmap[loc.id] else: loc
-
-fn _advice_remap_operand(op: MirOperand, lmap: Dict<i64, LocalId>) -> MirOperand:
-    match op.kind:
-        case MirOperandKind.Copy(loc):
-            if lmap.contains_key(loc.id): MirOperand(..op, kind: MirOperandKind.Copy(lmap[loc.id])) else: op
-        case MirOperandKind.Move(loc):
-            if lmap.contains_key(loc.id): MirOperand(..op, kind: MirOperandKind.Move(lmap[loc.id])) else: op
-        case _: op
-
-fn _advice_remap_inst(inst: MirInst, lmap: Dict<i64, LocalId>) -> MirInst:
-    val new_kind = match inst.kind:
-        case MirInstKind.Const(d, v, t): MirInstKind.Const(_advice_remap_local(d, lmap), v, t)
-        case MirInstKind.Copy(d, s): MirInstKind.Copy(_advice_remap_local(d, lmap), _advice_remap_local(s, lmap))
-        case MirInstKind.Move(d, s): MirInstKind.Move(_advice_remap_local(d, lmap), _advice_remap_local(s, lmap))
-        case MirInstKind.BinOp(d, op, l, r):
-            MirInstKind.BinOp(_advice_remap_local(d, lmap), op, _advice_remap_operand(l, lmap), _advice_remap_operand(r, lmap))
-        case MirInstKind.UnaryOp(d, op, x):
-            MirInstKind.UnaryOp(_advice_remap_local(d, lmap), op, _advice_remap_operand(x, lmap))
-        case MirInstKind.Cast(d, x, t):
-            MirInstKind.Cast(_advice_remap_local(d, lmap), _advice_remap_operand(x, lmap), t)
-        case MirInstKind.Bitcast(d, x, t):
-            MirInstKind.Bitcast(_advice_remap_local(d, lmap), _advice_remap_operand(x, lmap), t)
-        case MirInstKind.GetField(d, b, f):
-            MirInstKind.GetField(_advice_remap_local(d, lmap), _advice_remap_operand(b, lmap), f)
-        case MirInstKind.Load(d, p):
-            MirInstKind.Load(_advice_remap_local(d, lmap), _advice_remap_operand(p, lmap))
-        case MirInstKind.Call(dest, callee, args):
-            val nd = if val d = dest: Some(_advice_remap_local(d, lmap)) else: None
-            var nargs: [MirOperand] = []
-            for a in args: nargs.push(_advice_remap_operand(a, lmap))
-            MirInstKind.Call(nd, _advice_remap_operand(callee, lmap), nargs)
-        case _: inst.kind
-    MirInst(kind: new_kind, span: None)
-
-fn _advice_remap_block_id(bid: BlockId, bmap: Dict<i64, BlockId>) -> BlockId:
-    if bmap.contains_key(bid.id): bmap[bid.id] else: bid
-
-fn _advice_remap_terminator(term: MirTerminator, lmap: Dict<i64, LocalId>, bmap: Dict<i64, BlockId>) -> MirTerminator:
-    match term:
-        case MirTerminator.Goto(t): MirTerminator.Goto(_advice_remap_block_id(t, bmap))
-        case MirTerminator.If(c, t, e):
-            MirTerminator.If(_advice_remap_operand(c, lmap), _advice_remap_block_id(t, bmap), _advice_remap_block_id(e, bmap))
-        case _: term
-
 # Call `advice_fn_name` before instruction `index` of block `block_id`. When it
-# returns Err the rest of the function does not run: live owned locals are
-# released, pending defers run when the function has a defer cleanup region,
-# then the function returns that Err (or stops when it has no such error to return).
-fn inject_denying_advice(func: MirFunction, block_id: i64, index: i64, advice_fn_name: text, on_error: AdviceDenial) -> MirFunction:
-    _inject_denying_advice_labeled(func, block_id, index, advice_fn_name, on_error, "aop_allowed_")
+# returns Err the rest of the function does not run: live owned locals and
+# unescaped fresh values are released, pending defers run when the function has
+# a defer cleanup region, then the function returns that Err (or stops when it
+# has no such error to return).
+fn inject_denying_advice(func: MirFunction, block_id: i64, index: i64, advice_fn_name: text, on_error: AdviceDenial,
+        fresh_callees: AopFreshCalleesV1 = aop_fresh_callees_empty_v1()) -> MirFunction:
+    _inject_denying_advice_labeled(func, block_id, index, advice_fn_name, on_error, "aop_allowed_", fresh_callees)
 
-fn _inject_denying_advice_labeled(func: MirFunction, block_id: i64, index: i64, advice_fn_name: text, on_error: AdviceDenial, rest_label_prefix: text) -> MirFunction:
+fn _inject_denying_advice_labeled(func: MirFunction, block_id: i64, index: i64, advice_fn_name: text, on_error: AdviceDenial,
+        rest_label_prefix: text, fresh_callees: AopFreshCalleesV1 = aop_fresh_callees_empty_v1()) -> MirFunction:
     var next_block = 0
     for block in func.blocks:
         if block.id.id >= next_block: next_block = block.id.id + 1
@@ -784,7 +431,7 @@ fn _inject_denying_advice_labeled(func: MirFunction, block_id: i64, index: i64, 
         cur_next_local = err_slot.id + 1
     var cur_next_block = next_block + 2
     val cleanup_used = if run_cleanup: _advice_locals_used_in_cleanup(func, cleanup_begin, cleanup_end) else: {}
-    val live_releases = if returns_err: _advice_find_live_release_sites(func, block_id, index, cleanup_used) else: []
+    val release_plan = if returns_err: aop_plan_denial_releases_v1(func, block_id, index, cleanup_used, fresh_callees) else: AopDenialReleasePlanV1(region_sites: [], single_calls: [], fresh_births: [])
     val advice = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str(advice_fn_name),
         MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)))),
         call_origin: MirCallOrigin.Source)
@@ -831,59 +478,19 @@ fn _inject_denying_advice_labeled(func: MirFunction, block_id: i64, index: i64, 
     # A caller frees the box of a Result it drops, so it must not get one that
     # the advice keeps.
     val err_value = if renews: renewed else: result
-    var chain_block_id = deny_id
-    var chain_label = "aop_denied_{deny_id.id}"
-    var chain_insts: [MirInst] = if renews: [_advice_runtime_i64_call("rt_enum_payload", text_word, result), _advice_new_err_call(renewed, text_word)] else: []
-    # Release every owned local provably live at (block_id, index) before exiting.
-    for site in live_releases:
-        val region = _advice_collect_region_blocks(site, by_id)
-        if region.len() == 0: continue
-        val hblk: MirBlock = by_id[site.header_block_id]
-        var lmap: Dict<i64, LocalId> = {}
-        var hi = site.header_inst_idx
-        while hi < hblk.instructions.len():
-            val d = _advice_inst_def_local(hblk.instructions[hi].kind)
-            if d >= 0 and not lmap.contains_key(d):
-                val nl = LocalId(id: cur_next_local)
-                cur_next_local = cur_next_local + 1
-                lmap[d] = nl
-                val lt = if local_types.contains_key(d): local_types[d] else: MirType.i64()
-                slots.push(_advice_temp(nl.id, lt))
-            hi = hi + 1
-        for rbid in region:
-            val rblk: MirBlock = by_id[rbid]
-            for rinst in rblk.instructions:
-                val d = _advice_inst_def_local(rinst.kind)
-                if d >= 0 and not lmap.contains_key(d):
-                    val nl = LocalId(id: cur_next_local)
-                    cur_next_local = cur_next_local + 1
-                    lmap[d] = nl
-                    val lt = if local_types.contains_key(d): local_types[d] else: MirType.i64()
-                    slots.push(_advice_temp(nl.id, lt))
-        val next_chain_id = BlockId(id: cur_next_block)
-        cur_next_block = cur_next_block + 1
-        var bmap: Dict<i64, BlockId> = {site.done_block_id: next_chain_id}
-        for rbid in region:
-            val nb = BlockId(id: cur_next_block)
-            cur_next_block = cur_next_block + 1
-            bmap[rbid] = nb
-        hi = site.header_inst_idx
-        while hi < hblk.instructions.len():
-            chain_insts.push(_advice_remap_inst(hblk.instructions[hi], lmap))
-            hi = hi + 1
-        val header_term = _advice_remap_terminator(hblk.terminator, lmap, bmap)
-        new_blocks.push(MirBlock(id: chain_block_id, label: Some(chain_label), instructions: chain_insts, terminator: header_term))
-        for rbid in region:
-            val rblk: MirBlock = by_id[rbid]
-            var cinsts: [MirInst] = []
-            for rinst in rblk.instructions:
-                cinsts.push(_advice_remap_inst(rinst, lmap))
-            val cterm = _advice_remap_terminator(rblk.terminator, lmap, bmap)
-            val nb = bmap[rbid]
-            new_blocks.push(MirBlock(id: nb, label: Some("aop_deny_rel_{nb.id}"), instructions: cinsts, terminator: cterm))
-        chain_block_id = next_chain_id
-        chain_label = "aop_denied_rel_done_{next_chain_id.id}"
-        chain_insts = []
+    val init_insts: [MirInst] = if renews: [_advice_runtime_i64_call("rt_enum_payload", text_word, result), _advice_new_err_call(renewed, text_word)] else: []
+    # Release every owned local and unescaped fresh value provably live at (block_id, index).
+    val after_rel = aop_emit_denial_releases_v1(release_plan, by_id, local_types, AopDenialChainStateV1(
+        chain_block_id: deny_id,
+        chain_label: "aop_denied_{deny_id.id}",
+        chain_insts: init_insts,
+        next_local: cur_next_local,
+        next_block: cur_next_block,
+        slots: slots,
+        new_blocks: new_blocks
+    ))
+    var chain_insts = after_rel.chain_insts
+    var out_blocks = after_rel.new_blocks
     val denial = if run_cleanup:
         chain_insts.push(MirInst(kind: MirInstKind.Copy(err_slot, err_value), span: None))
         MirTerminator.Goto(BlockId(id: cleanup_begin))
@@ -891,8 +498,8 @@ fn _inject_denying_advice_labeled(func: MirFunction, block_id: i64, index: i64, 
         MirTerminator.Ret(Some(MirOperand(kind: MirOperandKind.Copy(err_value))))
     else:
         MirTerminator.Abort("advice {advice_fn_name} denied {func.name}")
-    new_blocks.push(MirBlock(id: chain_block_id, label: Some(chain_label), instructions: chain_insts, terminator: denial))
-    MirFunction(..func, blocks: new_blocks, locals: slots)
+    out_blocks.push(MirBlock(id: after_rel.chain_block_id, label: Some(after_rel.chain_label), instructions: chain_insts, terminator: denial))
+    MirFunction(..func, blocks: out_blocks, locals: after_rel.slots)
 
 # ============================================================================
 # Around Advice Injection
@@ -981,15 +588,15 @@ pub struct StaticAspectPlacementV1:
     before: bool
     on_error: AdviceDenial = AdviceDenial.Ignored
 
-impl Placement for StaticAspectPlacementV1:
-    fn apply(func: MirFunction) -> Result<MirFunction, text>:
+impl StaticAspectPlacementV1:
+    fn apply_with_fresh_v1(func: MirFunction, fresh_callees: AopFreshCalleesV1) -> Result<MirFunction, text>:
         val validated = _validate_static_placement_v1(func, self)?
         if self.on_error != AdviceDenial.Ignored:
             if self.kind == AspectPlacementKindV1.Before:
-                return Ok(inject_denying_advice(func, func.entry_block.id, 0, self.advice_function, self.on_error))
+                return Ok(inject_denying_advice(func, func.entry_block.id, 0, self.advice_function, self.on_error, fresh_callees))
             if self.kind == AspectPlacementKindV1.AtInstruction:
                 val anchor = if self.before: self.instruction_index else: self.instruction_index + 1
-                return Ok(inject_denying_advice(func, self.block_id, anchor, self.advice_function, self.on_error))
+                return Ok(inject_denying_advice(func, self.block_id, anchor, self.advice_function, self.on_error, fresh_callees))
             if self.kind == AspectPlacementKindV1.AfterSuccess:
                 val returns_result = _mir_func_returns_result(func)
                 var woven = if returns_result: _mir_split_result_returns(func) else: func
@@ -999,7 +606,7 @@ impl Placement for StaticAspectPlacementV1:
                         ret_anchors.push((block.id.id, block.instructions.len()))
                 val rest_prefix = if returns_result: "aop_ok_allowed_" else: "aop_allowed_"
                 for anchor in ret_anchors:
-                    woven = _inject_denying_advice_labeled(woven, anchor.0, anchor.1, self.advice_function, self.on_error, rest_prefix)
+                    woven = _inject_denying_advice_labeled(woven, anchor.0, anchor.1, self.advice_function, self.on_error, rest_prefix, fresh_callees)
                 return Ok(woven)
             if self.kind == AspectPlacementKindV1.AfterError:
                 val returns_result = _mir_func_returns_result(func)
@@ -1013,7 +620,7 @@ impl Placement for StaticAspectPlacementV1:
                     if match_err:
                         err_anchors.push((block.id.id, block.instructions.len()))
                 for anchor in err_anchors:
-                    woven = _inject_denying_advice_labeled(woven, anchor.0, anchor.1, self.advice_function, self.on_error, "aop_err_allowed_")
+                    woven = _inject_denying_advice_labeled(woven, anchor.0, anchor.1, self.advice_function, self.on_error, "aop_err_allowed_", fresh_callees)
                 return Ok(woven)
         match self.kind:
             case AspectPlacementKindV1.Before:
@@ -1027,6 +634,10 @@ impl Placement for StaticAspectPlacementV1:
                     self.instruction_index, self.advice_function, self.before))
             case AspectPlacementKindV1.Around:
                 Err("AOP-E-PLACEMENT: around/proceed is not implemented")
+
+impl Placement for StaticAspectPlacementV1:
+    fn apply(func: MirFunction) -> Result<MirFunction, text>:
+        self.apply_with_fresh_v1(func, aop_fresh_callees_empty_v1())
 
 pub fn aspect_static_placement_v1(call: AdviceCallInfo) -> Result<StaticAspectPlacementV1, text>:
     if call.form == AdviceForm.Around:
@@ -1094,7 +705,8 @@ fn _instruction_placement_precedes_v1(a: StaticAspectPlacementV1,
     not a.before and b.before
 
 pub fn apply_weaving_result_checked_v1(func: MirFunction,
-        result: WeavingResult) -> Result<MirFunction, text>:
+        result: WeavingResult,
+        fresh_callees: AopFreshCalleesV1 = aop_fresh_callees_empty_v1()) -> Result<MirFunction, text>:
     var placements: [StaticAspectPlacementV1] = []
     for call in result.advice_calls:
         val placement = aspect_static_placement_v1(call)?
@@ -1115,15 +727,15 @@ pub fn apply_weaving_result_checked_v1(func: MirFunction,
             instructions[at] = placement
         i = i - 1
     var woven = func
-    for placement in instructions: woven = placement.apply(woven)?
+    for placement in instructions: woven = placement.apply_with_fresh_v1(woven, fresh_callees)?
     # Exit appends preserve source order, and cannot shift an original anchor.
     for placement in placements:
         if placement.kind == AspectPlacementKindV1.AfterSuccess or placement.kind == AspectPlacementKindV1.AfterError:
-            woven = placement.apply(woven)?
+            woven = placement.apply_with_fresh_v1(woven, fresh_callees)?
     i = placements.len() - 1
     while i >= 0:
         if placements[i].kind == AspectPlacementKindV1.Before:
-            woven = placements[i].apply(woven)?
+            woven = placements[i].apply_with_fresh_v1(woven, fresh_callees)?
         i = i - 1
     Ok(woven)
 
@@ -1336,9 +948,11 @@ pub fn aop_denials_v1(calls: [AdviceCallInfo], func: MirFunction, module: text, 
 
 pub fn weave_mir_attr_sites_with_matches_v1(mir_mod: MirModule, config: WeavingConfig, module: text = "",
         advice_errors: Dict<text, AopAdviceErrorV1> = {},
-        facts: Dict<text, Dict<i64, AopFunctionFactsV1>> = {}) -> (MirModule, [WeavingDiagnostic], [AdviceCallInfo]):
+        facts: Dict<text, Dict<i64, AopFunctionFactsV1>> = {},
+        fresh_callees: AopFreshCalleesV1 = aop_fresh_callees_empty_v1()) -> (MirModule, [WeavingDiagnostic], [AdviceCallInfo]):
     if not config.enabled or mir_mod.attr_sites.len() == 0:
         return (mir_mod, [], [])
+    val eff_fresh = if fresh_callees.names.len() > 0: fresh_callees else: aop_fresh_struct_callees_v1([mir_mod])
     var woven_functions: Dict<SymbolId, MirFunction> = {}
     var diags: [WeavingDiagnostic] = []
     var applied_calls: [AdviceCallInfo] = []
@@ -1349,7 +963,7 @@ pub fn weave_mir_attr_sites_with_matches_v1(mir_mod: MirModule, config: WeavingC
             woven_functions[func.symbol] = func
         else:
             val wr = WeavingResult(join_points_woven: calls.len(), advices_inserted: calls.len(), advice_calls: calls, diagnostics: [])
-            match apply_weaving_result_checked_v1(func, wr):
+            match apply_weaving_result_checked_v1(func, wr, eff_fresh):
                 case Ok(wf):
                     woven_functions[func.symbol] = wf
                     aop_weave_accounting_add(calls.len())
@@ -1477,10 +1091,12 @@ fn mir_marked_field_calls_v1(func: MirFunction, module_name: text, rules: [Weavi
 
 # Every marker of the module replaced by the advice its access selects, plus applied calls.
 pub fn weave_mir_field_markers_with_matches_v1(mir_mod: MirModule, config: WeavingConfig, module: text,
-        advice_errors: Dict<text, AopAdviceErrorV1>, facts: Dict<text, Dict<i64, AopFunctionFactsV1>>) -> (MirModule, [WeavingDiagnostic], [AdviceCallInfo]):
+        advice_errors: Dict<text, AopAdviceErrorV1>, facts: Dict<text, Dict<i64, AopFunctionFactsV1>>,
+        fresh_callees: AopFreshCalleesV1 = aop_fresh_callees_empty_v1()) -> (MirModule, [WeavingDiagnostic], [AdviceCallInfo]):
     var rules: [WeavingRule] = []
     for rule in weavingconfig_all_rules(config):
         if aop_predicate_reads_fields_v1(rule.predicate_text): rules.push(rule)
+    val eff_fresh = if fresh_callees.names.len() > 0: fresh_callees else: aop_fresh_struct_callees_v1([mir_mod])
     var woven_functions: Dict<SymbolId, MirFunction> = {}
     var diags: [WeavingDiagnostic] = []
     var applied_calls: [AdviceCallInfo] = []
@@ -1494,7 +1110,7 @@ pub fn weave_mir_field_markers_with_matches_v1(mir_mod: MirModule, config: Weavi
             if found.0.len() > 0:
                 val calls = aop_denials_v1(found.0, func, module, advice_errors, facts)
                 match apply_weaving_result_checked_v1(func, WeavingResult(join_points_woven: calls.len(),
-                        advices_inserted: calls.len(), advice_calls: calls, diagnostics: [])):
+                        advices_inserted: calls.len(), advice_calls: calls, diagnostics: []), eff_fresh):
                     case Ok(result):
                         woven = result
                         aop_weave_accounting_add(calls.len())
@@ -1513,4 +1129,4 @@ pub fn weave_mir_field_markers_v1(mir_mod: MirModule, config: WeavingConfig, mod
     val res = weave_mir_field_markers_with_matches_v1(mir_mod, config, module, advice_errors, facts)
     (res.0, res.1)
 
-export mir_collect_attr_site_calls_v1, weave_mir_attr_sites_v1, weave_mir_attr_sites_with_matches_v1, weave_mir_field_markers_with_matches_v1, apply_weaving_result_verified
+export mir_collect_attr_site_calls_v1, weave_mir_attr_sites_v1, weave_mir_attr_sites_with_matches_v1, weave_mir_field_markers_with_matches_v1, apply_weaving_result_verified, AopFreshCalleesV1, aop_fresh_callees_empty_v1, aop_fresh_struct_callees_v1
