@@ -29,11 +29,15 @@ use compiler.driver.scv.source_witness_v1.{
     scv_pin_and_verify_snapshot_v1, scv_release_pin_v1
 }
 use compiler.driver.cache.execution_cache_adapter_v1.{
+    EXECUTION_CACHE_MAX_PAYLOAD_BYTES_V1,
+    EXECUTION_CACHE_LOCK_STALE_MICROS_V1,
     ExecutionCacheModeV1, ExecutionCacheProbeReceiptV1,
     ExecutionCachePublishRequestV1, ExecutionCachePublishResultV1,
-    ExecutionCacheProbeRequestV1,
+    ExecutionCacheProbeRequestV1, ExecutionCacheExplainReportV1,
     execution_cache_candidate_index_path_v1,
-    execution_cache_publish_l2_v1, execution_cache_probe_v1
+    execution_cache_candidate_index_lock_path_v1,
+    execution_cache_publish_l2_v1, execution_cache_probe_v1,
+    execution_cache_explain_v1, execution_cache_explain_render_sdn_v1
 }
 
 fn _temp_base(tag: text) -> text:
@@ -533,5 +537,260 @@ describe "execution_cache_adapter_v1":
         expect(probe.wrote_cache).to_equal(false)
         expect(file_exists("{base}/b/.simple/build-cache")).to_equal(false)
         expect(file_exists("{l2}/quarantine")).to_equal(false)
+
+        dir_remove_all(base)
+
+    it "rejects oversized payload before writing any L1/L2 blob or lockfile":
+        val base = _temp_base("oversize")
+        val ws = "{base}/work"
+        val l1 = "{ws}/.simple/build-cache"
+        val l2 = "{base}/user-l2"
+        dir_create_all(ws)
+        dir_create_all(l1)
+        dir_create_all(l2)
+        val src_bytes = text_to_utf8_bytes(_sample_source())
+        val src_hex = sha256_u8_hex(src_bytes)
+        val std_util_d = sha256_text("fn util_value(): 42")
+        val tr = TierRouter(workspace_root: ws, l1_root: l1, l2_root: l2, memo: {})
+        # Build an 8 MiB + 1 byte string quickly via doubling.
+        var big = "a"
+        var step_i: i64 = 0
+        while step_i < 23:
+            big = big + big
+            step_i = step_i + 1
+        big = big + "z"
+        expect(big.byte_len()).to_equal(EXECUTION_CACHE_MAX_PAYLOAD_BYTES_V1 + 1)
+
+        val pub_res = execution_cache_publish_l2_v1(ExecutionCachePublishRequestV1(
+            mode: ExecutionCacheModeV1.ReadWrite,
+            router: tr,
+            key: _sample_key(src_hex),
+            probes: _sample_probes(std_util_d),
+            dependency_digests: [std_util_d],
+            specialization_key: "jit-arg-i64",
+            payload: big,
+            producer_digest: "producer-k4-v1",
+            allowed_roots: ["workspace", "stdlib"]
+        ))
+        expect(pub_res.published).to_equal(false)
+        expect(pub_res.wrote_cache).to_equal(false)
+        expect(pub_res.error_reason).to_equal("payload-too-large")
+        expect(dir_list(l1).len()).to_equal(0)
+        expect(dir_list(l2).len()).to_equal(0)
+        expect(file_exists(execution_cache_candidate_index_path_v1(l2))).to_equal(false)
+        expect(file_exists(execution_cache_candidate_index_lock_path_v1(l2))).to_equal(false)
+
+        dir_remove_all(base)
+
+    it "T11: enforces candidate-index-v1.lock contention, stale-lock recovery, and error-path release":
+        val base = _temp_base("t11_lock")
+        val ws = "{base}/work"
+        val l1 = "{ws}/.simple/build-cache"
+        val l2 = "{base}/user-l2"
+        dir_create_all(ws)
+        cas_open(l1)
+        cas_open(l2)
+        val src_bytes = text_to_utf8_bytes(_sample_source())
+        val src_hex = sha256_u8_hex(src_bytes)
+        val std_util_d = sha256_text("fn util_value(): 42")
+        val tr = TierRouter(workspace_root: ws, l1_root: l1, l2_root: l2, memo: {})
+        val lock_path = execution_cache_candidate_index_lock_path_v1(l2)
+        val req = ExecutionCachePublishRequestV1(
+            mode: ExecutionCacheModeV1.ReadWrite,
+            router: tr,
+            key: _sample_key(src_hex),
+            probes: _sample_probes(std_util_d),
+            dependency_digests: [std_util_d],
+            specialization_key: "jit-arg-i64",
+            payload: "compiled-payload-lock",
+            producer_digest: "producer-k4-v1",
+            allowed_roots: ["workspace", "stdlib"]
+        )
+
+        # Active lock held by current live PID with fresh timestamp blocks publish.
+        val now_us = time_now_unix_micros()
+        expect(file_write_exact(lock_path, "pid={getpid()}\ncreated_us={now_us}\ntoken=active-holder\n")).to_equal(true)
+        val busy_res = execution_cache_publish_l2_v1(req)
+        expect(busy_res.published).to_equal(false)
+        expect(busy_res.wrote_cache).to_equal(false)
+        expect(busy_res.error_reason).to_equal("candidate-index-lock-busy")
+        expect(file_exists(lock_path)).to_equal(true)
+        expect(file_exists(execution_cache_candidate_index_path_v1(l2))).to_equal(false)
+
+        # Malformed lockfile fails closed without clobbering.
+        expect(file_write_exact(lock_path, "corrupt-lock-contents")).to_equal(true)
+        val bad_lock_res = execution_cache_publish_l2_v1(req)
+        expect(bad_lock_res.published).to_equal(false)
+        expect(bad_lock_res.wrote_cache).to_equal(false)
+        expect(bad_lock_res.error_reason).to_equal("candidate-index-lock-busy")
+        expect(file_exists(lock_path)).to_equal(true)
+
+        # Stale lock by age is recovered and lockfile is released on success.
+        val stale_us = now_us - EXECUTION_CACHE_LOCK_STALE_MICROS_V1 - 1000000
+        expect(file_write_exact(lock_path, "pid={getpid()}\ncreated_us={stale_us}\ntoken=stale-age\n")).to_equal(true)
+        val recovered_age = execution_cache_publish_l2_v1(req)
+        expect(recovered_age.published).to_equal(true)
+        expect(recovered_age.wrote_cache).to_equal(true)
+        expect(file_exists(lock_path)).to_equal(false)
+        expect(file_exists(execution_cache_candidate_index_path_v1(l2))).to_equal(true)
+
+        # Stale lock by dead PID is recovered and lockfile is released on success.
+        val fresh_us = time_now_unix_micros()
+        expect(file_write_exact(lock_path, "pid=99999999\ncreated_us={fresh_us}\ntoken=dead-pid\n")).to_equal(true)
+        val req2 = ExecutionCachePublishRequestV1(
+            mode: ExecutionCacheModeV1.ReadWrite,
+            router: tr,
+            key: _sample_key(src_hex),
+            probes: _sample_probes(std_util_d),
+            dependency_digests: [std_util_d],
+            specialization_key: "jit-arg-i64-v2",
+            payload: "compiled-payload-lock-v2",
+            producer_digest: "producer-k4-v1",
+            allowed_roots: ["workspace", "stdlib"]
+        )
+        val recovered_pid = execution_cache_publish_l2_v1(req2)
+        expect(recovered_pid.published).to_equal(true)
+        expect(recovered_pid.wrote_cache).to_equal(true)
+        expect(file_exists(lock_path)).to_equal(false)
+
+        # Error path under lock (corrupt candidate-index-v1.bin) still releases lockfile.
+        expect(file_write_exact(execution_cache_candidate_index_path_v1(l2), "CORRUPT-INDEX")).to_equal(true)
+        val err_res = execution_cache_publish_l2_v1(req)
+        expect(err_res.published).to_equal(false)
+        expect(err_res.wrote_cache).to_equal(false)
+        expect(err_res.error_reason).to_equal("candidate-index-corrupt")
+        expect(file_exists(lock_path)).to_equal(false)
+
+        dir_remove_all(base)
+
+    it "explains execution cache decisions read-only with zero writes and renders SDN":
+        val base = _temp_base("explain")
+        val (_tr_a, ws_a, l2, std_util_d, src_bytes, pub_res) = _publish_baseline(base, "explain")
+        expect(pub_res.published).to_equal(true)
+        dir_remove_all(ws_a)
+
+        val frozen = scv_snapshot_file_v2("report.spl", src_bytes)
+        val snap = scv_snapshot_freeze_v2(
+            "declared-source-files-v2", [frozen], ["report.spl"], 1, 1, "complete", []
+        ).unwrap()
+        val handle = scv_pin_and_verify_snapshot_v1(snap, "owner-exp", "machine_local", "gen-1").unwrap()
+
+        # Pass ReadWrite mode + non-existent L1 dir: explain MUST force ReadOnly (zero writes).
+        val ws_b = "{base}/explain-b"
+        val l1_b = "{ws_b}/.simple/build-cache"
+        val tr_b = TierRouter(workspace_root: ws_b, l1_root: l1_b, l2_root: l2, memo: {})
+        val hit_report = execution_cache_explain_v1(ExecutionCacheProbeRequestV1(
+            mode: ExecutionCacheModeV1.ReadWrite,
+            router: tr_b,
+            key: _sample_key(sha256_u8_hex(src_bytes)),
+            expected_producer_digest: "producer-k4-v1",
+            allowed_roots: ["workspace", "stdlib"],
+            visible_modules: _sample_visible(std_util_d),
+            expected_dependency_digests: [std_util_d],
+            specialization_key: "jit-arg-i64",
+            diagnostic_origin: "/tmp/explain-b/report.spl",
+            no_compile_guard: true,
+            pinned_snapshot: Some(handle),
+            pinned_source_path: "report.spl",
+            source_bytes: None,
+            file_ast: Some(_sample_ast(src_bytes)),
+            origin_map: Some(SourceOriginMapV1(
+                virtual_origin: "pkg://demo/report.spl",
+                logical_package_id: "demo",
+                logical_module_name: "report",
+                current_display_path: "/tmp/explain-b/report.spl",
+                current_working_dir: "/tmp/explain-b"
+            ))
+        ))
+        expect(hit_report.mode).to_equal("read_write")
+        expect(hit_report.search_tiers.len()).to_equal(2)
+        expect(hit_report.search_tiers[0]).to_equal("l1")
+        expect(hit_report.search_tiers[1]).to_equal("l2")
+        expect(hit_report.hit).to_equal(true)
+        expect(hit_report.decision).to_equal("hit")
+        expect(hit_report.tier).to_equal("l2")
+        expect(hit_report.source_authority).to_equal("pinned_scv")
+        expect(hit_report.source_bytes_hashed).to_equal(0)
+        expect(hit_report.candidate_count).to_equal(1)
+        expect(hit_report.rebound_display_path).to_equal("/tmp/explain-b/report.spl")
+        expect(hit_report.miss_reason).to_equal("")
+        expect(hit_report.reusable_parse).to_equal(true)
+        expect(hit_report.reusable_semantic).to_equal(true)
+        expect(hit_report.reusable_executable).to_equal(true)
+        expect(hit_report.wrote_cache).to_equal(false)
+        expect(file_exists(l1_b)).to_equal(false)
+
+        val hit_sdn = execution_cache_explain_render_sdn_v1(hit_report)
+        expect(hit_sdn).to_contain("execution_cache_explain_v1:")
+        expect(hit_sdn).to_contain("mode: \"read_write\"")
+        expect(hit_sdn).to_contain("search_tiers: [\"l1\", \"l2\"]")
+        expect(hit_sdn).to_contain("decision: \"hit\"")
+        expect(hit_sdn).to_contain("source_authority: \"pinned_scv\"")
+        expect(hit_sdn).to_contain("source_bytes_hashed: 0")
+        expect(hit_sdn).to_contain("candidate_count: 1")
+        expect(hit_sdn).to_contain("rebound_display_path: \"/tmp/explain-b/report.spl\"")
+        expect(hit_sdn).to_contain("wrote_cache: false")
+
+        # Miss explain on shadowed module still reports candidate_count == 1 and miss reason.
+        var vis_shadow = _sample_visible(std_util_d)
+        vis_shadow["workspace:util"] = sha256_text("fn util_value(): 999\n")
+        val miss_report = execution_cache_explain_v1(ExecutionCacheProbeRequestV1(
+            mode: ExecutionCacheModeV1.ReadOnly,
+            router: tr_b,
+            key: _sample_key(sha256_u8_hex(src_bytes)),
+            expected_producer_digest: "producer-k4-v1",
+            allowed_roots: ["workspace", "stdlib"],
+            visible_modules: vis_shadow,
+            expected_dependency_digests: [std_util_d],
+            specialization_key: "jit-arg-i64",
+            diagnostic_origin: "/tmp/explain-b/report.spl",
+            no_compile_guard: false,
+            pinned_snapshot: None,
+            pinned_source_path: "",
+            source_bytes: Some(src_bytes),
+            file_ast: None,
+            origin_map: None
+        ))
+        expect(miss_report.mode).to_equal("read_only")
+        expect(miss_report.hit).to_equal(false)
+        expect(miss_report.decision).to_equal("miss")
+        expect(miss_report.source_authority).to_equal("disk_bytes")
+        expect(miss_report.source_bytes_hashed).to_equal(src_bytes.len())
+        expect(miss_report.candidate_count).to_equal(1)
+        expect(miss_report.miss_reason).to_contain("probe-mismatch:")
+        expect(miss_report.wrote_cache).to_equal(false)
+        val miss_sdn = execution_cache_explain_render_sdn_v1(miss_report)
+        expect(miss_sdn).to_contain("decision: \"miss\"")
+        expect(miss_sdn).to_contain("probe-mismatch:")
+
+        # Off mode explain reports empty search_tiers and zero candidates.
+        val off_report = execution_cache_explain_v1(ExecutionCacheProbeRequestV1(
+            mode: ExecutionCacheModeV1.Off,
+            router: tr_b,
+            key: _sample_key(sha256_u8_hex(src_bytes)),
+            expected_producer_digest: "producer-k4-v1",
+            allowed_roots: ["workspace", "stdlib"],
+            visible_modules: _sample_visible(std_util_d),
+            expected_dependency_digests: [std_util_d],
+            specialization_key: "jit-arg-i64",
+            diagnostic_origin: "/tmp/explain-b/report.spl",
+            no_compile_guard: false,
+            pinned_snapshot: None,
+            pinned_source_path: "",
+            source_bytes: None,
+            file_ast: None,
+            origin_map: None
+        ))
+        expect(off_report.mode).to_equal("off")
+        expect(off_report.search_tiers.len()).to_equal(0)
+        expect(off_report.hit).to_equal(false)
+        expect(off_report.decision).to_equal("miss")
+        expect(off_report.candidate_count).to_equal(0)
+        expect(off_report.miss_reason).to_equal("cache-disabled")
+        expect(off_report.wrote_cache).to_equal(false)
+        val off_sdn = execution_cache_explain_render_sdn_v1(off_report)
+        expect(off_sdn).to_contain("search_tiers: []")
+        expect(off_sdn).to_contain("miss_reason: \"cache-disabled\"")
+        expect(file_exists(l1_b)).to_equal(false)
 
         dir_remove_all(base)

@@ -1,0 +1,387 @@
+# Executable unit specification for Wave 3 TieredJitManager persistent probe,
+# honest profile promotion admission, and safe generation retirement.
+# @req REQ-COMPILER-JIT-WITNESS-V1
+
+use std.spec.{describe, it, expect, step}
+use compiler.interp.execution.tiered_jit.{TieredJitConfig, JitTier, FunctionProfile, jit_var_optimization_facts_none}
+use compiler.interp.execution.tiered_jit_manager.{TieredJitManager, PersistentCandidateAdmissionV1}
+use compiler.interp.execution.jit_cache_witness_v1.{
+    JitEngineKindV1, JitIrProofKindV1, JitAdmissionStatusV1,
+    JitGenerationIdV1, JitGenerationCapV1, JitGenerationLedgerV1,
+    EntryDescriptorV1, ObjectSectionSpanV1, RelocationRecordV1,
+    ExecutableObjectContractV1, JitPersistentArtifactWitnessV2,
+    ExecutionFailurePhaseV1, execution_cache_receipt_validate_v1
+}
+
+val DIGEST_A = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+val DIGEST_B = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+val DIGEST_C = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+val DIGEST_D = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+
+fn quiet_config() -> TieredJitConfig:
+    TieredJitConfig(tier1_threshold: 3, tier2_threshold: 10, debug_mode: false)
+
+fn sample_entry() -> EntryDescriptorV1:
+    EntryDescriptorV1(
+        entry_role: "main",
+        symbol_name: "_simple_fn_add",
+        section_name: ".text",
+        section_offset: 16,
+        bounded_extent: 64,
+        section_size: 128,
+        alignment: 16,
+        signature_digest: "sig-sha256-1111",
+        calling_convention: "sysv64",
+        invocation_abi: "simple_v1",
+        init_symbols: ["_init_a"],
+        offset_zero_proven: false
+    )
+
+fn sample_witness(action_digest: text, provider_build: text, proof_kind: JitIrProofKindV1, payload_sha: text) -> JitPersistentArtifactWitnessV2:
+    JitPersistentArtifactWitnessV2(
+        action_digest: action_digest,
+        mir_identity: "mir-fn-add-v1",
+        function_id: "fn_add",
+        specialization_key: "i64,i64->i64",
+        dependency_digest: DIGEST_B,
+        provider_build: provider_build,
+        target_triple: "x86_64-pc-windows-msvc",
+        abi_hash: "abi-sha256-2222",
+        cpu_features: ["sse4.2", "avx2"],
+        guard_schema: "guard-v1",
+        payload_sha256: payload_sha,
+        opt_tier: JitEngineKindV1.FastJit,
+        proof_kind: proof_kind,
+        entry: sample_entry()
+    )
+
+fn sample_object(payload_sha: text, text_offset: i64, entry: EntryDescriptorV1) -> ExecutableObjectContractV1:
+    ExecutableObjectContractV1(
+        payload_sha256: payload_sha,
+        payload_byte_len: text_offset + 192,
+        entry: entry,
+        sections: [
+            ObjectSectionSpanV1(name: ".text", offset: text_offset, size: 128, executable: true),
+            ObjectSectionSpanV1(name: ".rodata", offset: text_offset + 128, size: 64, executable: false)
+        ],
+        relocations: [
+            RelocationRecordV1(
+                section_name: ".text",
+                offset: 32,
+                width: 4,
+                kind: "R_X86_64_PC32",
+                target_symbol: "_simple_const_table"
+            )
+        ],
+        unresolved_strong_symbols: [],
+        required_cpu_features: ["sse4.2"]
+    )
+
+describe "TieredJitManager probe_persistent_candidate_v1":
+    it "returns an honest non-executed admission without creating the JIT engine":
+        step("Probe matching persistent witness and object contract under no_compile_guard")
+        var m = TieredJitManager.create(quiet_config())
+        val expected = sample_witness(DIGEST_A, "cranelift-2026-12", JitIrProofKindV1.TypedMirVerified, DIGEST_C)
+        val obj = sample_object(DIGEST_C, 0, sample_entry())
+        val host = ["sse4.2", "avx2", "bmi2"]
+
+        val res = m.probe_persistent_candidate_v1("fn_add", expected, expected, obj, host, true)
+        expect(res.is_ok()).to_equal(true)
+        val admission: PersistentCandidateAdmissionV1 = res.unwrap()
+        expect(admission.admitted).to_equal(true)
+        expect(admission.action_digest).to_equal(DIGEST_A)
+        expect(admission.provider_build).to_equal("cranelift-2026-12")
+        expect(admission.function_id).to_equal("fn_add")
+        expect(admission.opt_tier).to_equal(JitEngineKindV1.FastJit)
+        expect(admission.entry_symbol).to_equal("_simple_fn_add")
+        expect(admission.jit_creations_after).to_equal(0)
+        expect(admission.no_compile_guard).to_equal(true)
+        val receipt = admission.receipt
+        expect(receipt.requested).to_equal("jit")
+        expect(receipt.actual).to_equal("none")
+        expect(receipt.tier).to_equal("fast_jit")
+        expect(receipt.source_authority).to_equal("persistent_witness_metadata_only")
+        expect(receipt.payload_verified).to_equal(false)
+        expect(receipt.parser_calls).to_equal(0)
+        expect(receipt.lowering_calls).to_equal(0)
+        expect(receipt.codegen_calls).to_equal(0)
+        expect(receipt.init_calls).to_equal(0)
+        expect(receipt.entry_calls).to_equal(0)
+        expect(receipt.entry_returned).to_equal(false)
+        expect(receipt.fallback).to_equal(false)
+        expect(receipt.failure_phase).to_equal(ExecutionFailurePhaseV1.None)
+        expect(receipt.source_bytes_hashed).to_equal(0)
+        expect(execution_cache_receipt_validate_v1(receipt, true).is_ok()).to_equal(true)
+        expect(m.jit_created()).to_equal(false)
+        expect(m.jit_creation_count()).to_equal(0)
+        expect(m.has_compile_failed("fn_add")).to_equal(false)
+        expect(m.persistent_failure_for_v1(DIGEST_A, "cranelift-2026-12").is_none()).to_equal(true)
+
+        # Aot tier must report requested="native" and actual="none" (never hardcoded "jit")
+        val aot_w = JitPersistentArtifactWitnessV2(
+            action_digest: expected.action_digest,
+            mir_identity: expected.mir_identity,
+            function_id: expected.function_id,
+            specialization_key: expected.specialization_key,
+            dependency_digest: expected.dependency_digest,
+            provider_build: expected.provider_build,
+            target_triple: expected.target_triple,
+            abi_hash: expected.abi_hash,
+            cpu_features: expected.cpu_features,
+            guard_schema: expected.guard_schema,
+            payload_sha256: expected.payload_sha256,
+            opt_tier: JitEngineKindV1.Aot,
+            proof_kind: expected.proof_kind,
+            entry: expected.entry
+        )
+        val aot_res = m.probe_persistent_candidate_v1("fn_add", aot_w, aot_w, obj, host, true)
+        expect(aot_res.is_ok()).to_equal(true)
+        val aot_adm = aot_res.unwrap()
+        expect(aot_adm.receipt.requested).to_equal("native")
+        expect(aot_adm.receipt.tier).to_equal("aot")
+        expect(aot_adm.receipt.actual).to_equal("none")
+        expect(aot_adm.receipt.entry_calls).to_equal(0)
+        m.cleanup()
+
+    it "fails closed pre-entry without creating JIT or poisoning the bare function name":
+        step("Reject invalid proof, misaligned object section, missing CPU feature, and mismatched contract entry")
+        var m = TieredJitManager.create(quiet_config())
+        val host = ["sse4.2", "avx2"]
+        val expected = sample_witness(DIGEST_A, "prov-1", JitIrProofKindV1.TypedMirVerified, DIGEST_C)
+        val bad_proof = sample_witness(DIGEST_A, "prov-1", JitIrProofKindV1.AdvisoryProfileOnly, DIGEST_C)
+        val good_obj = sample_object(DIGEST_C, 0, sample_entry())
+
+        val r_proof = m.probe_persistent_candidate_v1("fn_add", expected, bad_proof, good_obj, host, true)
+        expect(r_proof.is_err()).to_equal(true)
+        expect(r_proof.unwrap_err()).to_contain("rejected_invalid_proof")
+        expect(r_proof.unwrap_err()).to_contain("no_compile_guard")
+        expect(m.jit_creation_count()).to_equal(0)
+        expect(m.has_compile_failed("fn_add")).to_equal(false)
+        val f1 = m.persistent_failure_for_v1(DIGEST_A, "prov-1")
+        expect(f1.is_some()).to_equal(true)
+        expect(f1.unwrap()).to_contain("E-JIT-PERSISTENT-PRE-ENTRY")
+
+        # Misaligned entry section offset must fail pre-entry
+        val misaligned_obj = sample_object(DIGEST_C, 8, sample_entry())
+        val r_align = m.probe_persistent_candidate_v1("fn_add", expected, expected, misaligned_obj, host, true)
+        expect(r_align.is_err()).to_equal(true)
+        expect(r_align.unwrap_err()).to_contain("aligned")
+        expect(m.jit_creation_count()).to_equal(0)
+
+        # Missing host CPU feature fails pre-entry
+        val r_cpu = m.probe_persistent_candidate_v1("fn_add", expected, expected, good_obj, ["sse4.2"], false)
+        expect(r_cpu.is_err()).to_equal(true)
+        expect(r_cpu.unwrap_err()).to_contain("cpu feature")
+        expect(m.jit_creation_count()).to_equal(0)
+
+        # Object entry descriptor mismatch against admitted witness fails pre-entry
+        val other_entry = EntryDescriptorV1(
+            entry_role: "main",
+            symbol_name: "_simple_fn_other",
+            section_name: ".text",
+            section_offset: 16,
+            bounded_extent: 64,
+            section_size: 128,
+            alignment: 16,
+            signature_digest: "sig-sha256-1111",
+            calling_convention: "sysv64",
+            invocation_abi: "simple_v1",
+            init_symbols: ["_init_a"],
+            offset_zero_proven: false
+        )
+        val mismatched_obj = sample_object(DIGEST_C, 0, other_entry)
+        val r_entry = m.probe_persistent_candidate_v1("fn_add", expected, expected, mismatched_obj, host, true)
+        expect(r_entry.is_err()).to_equal(true)
+        expect(r_entry.unwrap_err()).to_contain("entry descriptor mismatch")
+        expect(m.jit_creation_count()).to_equal(0)
+
+        # Blank function name fails pre-entry WITHOUT poisoning the valid witness key
+        val fresh_expected = sample_witness(DIGEST_D, "prov-fresh", JitIrProofKindV1.TypedMirVerified, DIGEST_C)
+        val r_blank = m.probe_persistent_candidate_v1("   ", fresh_expected, fresh_expected, good_obj, host, true)
+        expect(r_blank.is_err()).to_equal(true)
+        expect(r_blank.unwrap_err()).to_contain("empty function name")
+        expect(m.persistent_failure_for_v1(DIGEST_D, "prov-fresh").is_none()).to_equal(true)
+        expect(m.jit_creation_count()).to_equal(0)
+
+        # Mismatched requested name vs witness function_id fails closed WITHOUT poisoning witness key
+        val r_fn_mismatch = m.probe_persistent_candidate_v1("wrong_fn", fresh_expected, fresh_expected, good_obj, host, true)
+        expect(r_fn_mismatch.is_err()).to_equal(true)
+        expect(r_fn_mismatch.unwrap_err()).to_contain("does not match witness function_id")
+        expect(m.persistent_failure_for_v1(DIGEST_D, "prov-fresh").is_none()).to_equal(true)
+        expect(m.has_compile_failed("wrong_fn")).to_equal(false)
+        expect(m.has_compile_failed("fn_add")).to_equal(false)
+        expect(m.jit_creation_count()).to_equal(0)
+        m.cleanup()
+
+    it "keys failures by action_digest:provider_build and clears only the requested provider":
+        step("Record failures across multiple actions and providers, including colon-bearing provider id")
+        var m = TieredJitManager.create(quiet_config())
+        val host = ["sse4.2", "avx2"]
+        val obj = sample_object(DIGEST_C, 0, sample_entry())
+
+        val w_p1_a = sample_witness(DIGEST_A, "cranelift:v1", JitIrProofKindV1.TypedMirVerified, DIGEST_C)
+        val w_p1_b = sample_witness(DIGEST_B, "cranelift:v1", JitIrProofKindV1.TypedMirVerified, DIGEST_C)
+        val w_p2_a = sample_witness(DIGEST_A, "v1", JitIrProofKindV1.TypedMirVerified, DIGEST_C)
+        val bad_p = sample_witness(DIGEST_A, "cranelift:v1", JitIrProofKindV1.None, DIGEST_C)
+
+        expect(m.probe_persistent_candidate_v1("fn_add", w_p1_a, bad_p, obj, host, true).is_err()).to_equal(true)
+        expect(m.probe_persistent_candidate_v1("fn_add", w_p1_b, bad_p, obj, host, true).is_err()).to_equal(true)
+        expect(m.probe_persistent_candidate_v1("fn_add", w_p2_a, bad_p, obj, host, true).is_err()).to_equal(true)
+
+        expect(m.persistent_failure_for_v1(DIGEST_A, "cranelift:v1").is_some()).to_equal(true)
+        expect(m.persistent_failure_for_v1(DIGEST_B, "cranelift:v1").is_some()).to_equal(true)
+        expect(m.persistent_failure_for_v1(DIGEST_A, "v1").is_some()).to_equal(true)
+
+        # Clearing "v1" must NOT clear "cranelift:v1"
+        m.clear_persistent_failures_for_provider_v1("v1")
+        expect(m.persistent_failure_for_v1(DIGEST_A, "v1").is_none()).to_equal(true)
+        expect(m.persistent_failure_for_v1(DIGEST_A, "cranelift:v1").is_some()).to_equal(true)
+        expect(m.persistent_failure_for_v1(DIGEST_B, "cranelift:v1").is_some()).to_equal(true)
+
+        # Valid hit clears the stale failure for that exact (action_digest, provider_build)
+        val hit = m.probe_persistent_candidate_v1("fn_add", w_p1_a, w_p1_a, obj, host, true)
+        expect(hit.is_ok()).to_equal(true)
+        expect(m.persistent_failure_for_v1(DIGEST_A, "cranelift:v1").is_none()).to_equal(true)
+        expect(m.persistent_failure_for_v1(DIGEST_B, "cranelift:v1").is_some()).to_equal(true)
+
+        m.clear_persistent_failures_for_provider_v1("cranelift:v1")
+        expect(m.persistent_failure_for_v1(DIGEST_B, "cranelift:v1").is_none()).to_equal(true)
+        expect(m.jit_creation_count()).to_equal(0)
+
+        # Length-prefixed key prevents ("a:b", "c") vs ("a", "b:c") collisions
+        val w_ab_c = sample_witness("a:b", "c", JitIrProofKindV1.TypedMirVerified, DIGEST_C)
+        val w_a_bc = sample_witness("a", "b:c", JitIrProofKindV1.TypedMirVerified, DIGEST_C)
+        val bad_none = sample_witness("a:b", "c", JitIrProofKindV1.None, DIGEST_C)
+        expect(m.probe_persistent_candidate_v1("fn_add", w_ab_c, bad_none, obj, host, true).is_err()).to_equal(true)
+        expect(m.persistent_failure_for_v1("a:b", "c").is_some()).to_equal(true)
+        expect(m.persistent_failure_for_v1("a", "b:c").is_none()).to_equal(true)
+        expect(m.probe_persistent_candidate_v1("fn_add", w_a_bc, bad_none, obj, host, true).is_err()).to_equal(true)
+        expect(m.persistent_failure_for_v1("a:b", "c").is_some()).to_equal(true)
+        expect(m.persistent_failure_for_v1("a", "b:c").is_some()).to_equal(true)
+        m.clear_persistent_failures_for_provider_v1("c")
+        expect(m.persistent_failure_for_v1("a:b", "c").is_none()).to_equal(true)
+        expect(m.persistent_failure_for_v1("a", "b:c").is_some()).to_equal(true)
+        m.clear_persistent_failures_for_provider_v1("b:c")
+        expect(m.persistent_failure_for_v1("a", "b:c").is_none()).to_equal(true)
+        m.cleanup()
+
+    it "clears persistent failure entries during cleanup":
+        var m = TieredJitManager.create(quiet_config())
+        val expected = sample_witness(DIGEST_D, "prov-clean", JitIrProofKindV1.TypedMirVerified, DIGEST_C)
+        val bad = sample_witness(DIGEST_D, "prov-clean", JitIrProofKindV1.None, DIGEST_C)
+        val obj = sample_object(DIGEST_C, 0, sample_entry())
+        expect(m.probe_persistent_candidate_v1("fn_add", expected, bad, obj, ["sse4.2", "avx2"], true).is_err()).to_equal(true)
+        expect(m.persistent_failure_for_v1(DIGEST_D, "prov-clean").is_some()).to_equal(true)
+        m.cleanup()
+        expect(m.persistent_failure_for_v1(DIGEST_D, "prov-clean").is_none()).to_equal(true)
+
+describe "TieredJitManager admit_profile_promotion_v1":
+    it "derives JitIrProofKindV1 honestly from profile.typed_mir":
+        var m = TieredJitManager.create(quiet_config())
+        # Unknown function -> None proof
+        expect(m.admit_profile_promotion_v1("missing", JitEngineKindV1.FastJit)).to_equal(JitAdmissionStatusV1.RejectedInvalidProof)
+        expect(m.admit_profile_promotion_v1("missing", JitEngineKindV1.Interpreter)).to_equal(JitAdmissionStatusV1.Admitted)
+
+        # Registered function with legacy true hint still records typed_mir: false
+        m.register_function_with_hotspot_facts("unverified_fn", "fn unverified_fn(x: i64) -> i64:\n    x\n", true, true)
+        expect(m.admit_profile_promotion_v1("unverified_fn", JitEngineKindV1.FastJit)).to_equal(JitAdmissionStatusV1.RejectedInvalidProof)
+        expect(m.admit_profile_promotion_v1("unverified_fn", JitEngineKindV1.OptimizedJit)).to_equal(JitAdmissionStatusV1.RejectedInvalidProof)
+        expect(m.admit_profile_promotion_v1("unverified_fn", JitEngineKindV1.Interpreter)).to_equal(JitAdmissionStatusV1.Admitted)
+
+        # Profile with typed_mir: true admits under cap and rejects when cap is full
+        m.profiles["verified_fn"] = FunctionProfile(
+            name: "verified_fn",
+            call_count: 10,
+            tier: JitTier.Interpreted,
+            compile_time_ms: 0.0,
+            source: "fn verified_fn(x: i64) -> i64:\n    x\n",
+            typed_mir: true,
+            safe_deopt: true,
+            hotspot_specialized_source: "",
+            hotspot_semantic_proof: false,
+            var_facts: jit_var_optimization_facts_none()
+        )
+        expect(m.admit_profile_promotion_v1("verified_fn", JitEngineKindV1.FastJit)).to_equal(JitAdmissionStatusV1.Admitted)
+        expect(m.admit_profile_promotion_v1("verified_fn", JitEngineKindV1.OptimizedJit)).to_equal(JitAdmissionStatusV1.Admitted)
+
+        m.generation_ledger = JitGenerationLedgerV1(
+            active_generation: JitGenerationIdV1(value: 1),
+            live_count: JitGenerationCapV1(value: 1),
+            max_live_generations: JitGenerationCapV1(value: 1),
+            total_created: JitGenerationCapV1(value: 1)
+        )
+        expect(m.admit_profile_promotion_v1("verified_fn", JitEngineKindV1.FastJit)).to_equal(JitAdmissionStatusV1.RejectedGenerationCap)
+        expect(m.admit_profile_promotion_v1("unverified_fn", JitEngineKindV1.FastJit)).to_equal(JitAdmissionStatusV1.RejectedInvalidProof)
+        m.cleanup()
+
+describe "TieredJitManager retire_generation_v1":
+    it "refuses retirement with active frames, unknown/future gen_id, or empty ledger and retires cleanly when drained":
+        var m = TieredJitManager.create(quiet_config())
+        m.generation_ledger = JitGenerationLedgerV1(
+            active_generation: JitGenerationIdV1(value: 2),
+            live_count: JitGenerationCapV1(value: 2),
+            max_live_generations: JitGenerationCapV1(value: 4),
+            total_created: JitGenerationCapV1(value: 2)
+        )
+
+        val r_zero = m.retire_generation_v1(0, 0)
+        expect(r_zero.is_err()).to_equal(true)
+        expect(m.get_generation_ledger().live_count.value).to_equal(2)
+
+        val r_future = m.retire_generation_v1(3, 0)
+        expect(r_future.is_err()).to_equal(true)
+        expect(r_future.unwrap_err()).to_contain("E-JIT-GENERATION-UNKNOWN")
+        expect(m.get_generation_ledger().live_count.value).to_equal(2)
+
+        val r_neg_frames = m.retire_generation_v1(1, -1)
+        expect(r_neg_frames.is_err()).to_equal(true)
+        expect(m.get_generation_ledger().live_count.value).to_equal(2)
+
+        val r_active = m.retire_generation_v1(1, 2)
+        expect(r_active.is_err()).to_equal(true)
+        expect(r_active.unwrap_err()).to_contain("E-JIT-GENERATION-ACTIVE")
+        expect(m.get_generation_ledger().live_count.value).to_equal(2)
+
+        val r_ok1 = m.retire_generation_v1(1, 0)
+        expect(r_ok1.is_ok()).to_equal(true)
+        expect(r_ok1.unwrap().live_count.value).to_equal(1)
+        expect(m.get_generation_ledger().live_count.value).to_equal(1)
+
+        # Double-retire of gen_id 1 must be rejected without decrementing live_count
+        val r_dup = m.retire_generation_v1(1, 0)
+        expect(r_dup.is_err()).to_equal(true)
+        expect(r_dup.unwrap_err()).to_contain("E-JIT-GENERATION-ALREADY-RETIRED")
+        expect(m.get_generation_ledger().live_count.value).to_equal(1)
+
+        val r_ok2 = m.retire_generation_v1(2, 0)
+        expect(r_ok2.is_ok()).to_equal(true)
+        expect(r_ok2.unwrap().live_count.value).to_equal(0)
+
+        val r_empty = m.retire_generation_v1(2, 0)
+        expect(r_empty.is_err()).to_equal(true)
+        expect(r_empty.unwrap_err()).to_contain("E-JIT-GENERATION-ALREADY-RETIRED")
+        expect(m.get_generation_ledger().live_count.value).to_equal(0)
+
+        # Empty ledger guard for an unretired generation id
+        m.generation_ledger = JitGenerationLedgerV1(
+            active_generation: JitGenerationIdV1(value: 3),
+            live_count: JitGenerationCapV1(value: 0),
+            max_live_generations: JitGenerationCapV1(value: 4),
+            total_created: JitGenerationCapV1(value: 3)
+        )
+        val r_zero_live = m.retire_generation_v1(3, 0)
+        expect(r_zero_live.is_err()).to_equal(true)
+        expect(r_zero_live.unwrap_err()).to_contain("E-JIT-GENERATION-EMPTY")
+
+        # cleanup() resets retired_generations so fresh generation 1 can retire again
+        m.cleanup()
+        m.generation_ledger = JitGenerationLedgerV1(
+            active_generation: JitGenerationIdV1(value: 1),
+            live_count: JitGenerationCapV1(value: 1),
+            max_live_generations: JitGenerationCapV1(value: 4),
+            total_created: JitGenerationCapV1(value: 1)
+        )
+        val r_after_cleanup = m.retire_generation_v1(1, 0)
+        expect(r_after_cleanup.is_ok()).to_equal(true)
+        expect(r_after_cleanup.unwrap().live_count.value).to_equal(0)
+        m.cleanup()
