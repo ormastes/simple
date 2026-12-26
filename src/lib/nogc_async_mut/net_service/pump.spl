@@ -61,6 +61,9 @@ class PumpListener:
     accept_op: i64
     addr: [u8]
 
+fn _budget_bytes(limits: SvcLimits, session_bytes: i64) -> i64:
+    limits.max_connections * (limits.max_send_queue_bytes + 2 * PUMP_RECV_MAX_BYTES + session_bytes) + PUMP_RETAINED_SLACK_BYTES
+
 fn _peer_addr_of(fd: i64) -> text:
     match TcpStream.from_accepted_fd(fd).peer_addr():
         case Ok(addr): addr
@@ -77,6 +80,9 @@ pub class ServicePump:
     # The event scope was renewed within the round.
     renewed: bool
     health_reported: bool
+    # Bytes that the service's sessions hold, for each connection.
+    session_bytes: i64
+    budget_reported: bool
     listeners: [PumpListener]
     dial_op: [i64]
     dial_parent: [i64]
@@ -98,23 +104,30 @@ pub class ServicePump:
     # `new_session(slot)` is called once per connection slot, the first time
     # the slot is used; `on_open` then starts every connection that gets it.
     static fn new(service_id: text, limits: SvcLimits, lifecycle: ServerLifecycleV1, new_session: fn(i64) -> SvcSession) -> ServicePump:
-        val slot_bytes = limits.max_send_queue_bytes + 2 * PUMP_RECV_MAX_BYTES
         ServicePump(core: PumpCore.new(service_id, limits, new_session), lifecycle: lifecycle,
             driver: IoDriver.new(),
-            reclaim: EventReclaim.new(limits.max_connections * slot_bytes + PUMP_RETAINED_SLACK_BYTES),
-            batch_began: false, round_ms: 0, renewed: false, health_reported: false,
+            reclaim: EventReclaim.new(_budget_bytes(limits, 0)),
+            batch_began: false, round_ms: 0, renewed: false, health_reported: false, session_bytes: 0, budget_reported: false,
             listeners: [],
             dial_op: [], dial_parent: [], dial_kind: [], next_listener_id: 1,
             start_wall_ms: current_time_ms(), start_mono_ms: time_now_nanos() / 1000000,
             error_note: [], fd_slot: [], full_keep: (env_get_nilable("SIMPLE_NET_SERVICE_FULL_KEEP") ?? "") == "1",
             drain_announced: true, password_workers: PasswordPool.none())
 
+    # What one session of the service keeps for itself at most, beside the
+    # queues of its connection. Call it before listen(): without it a server
+    # with many connections meets its memory budget early.
+    me sessions_hold(bytes: i64):
+        self.session_bytes = bytes
+        self.reclaim.budget_bytes = _budget_bytes(self.core.limits, bytes)
+
     # Wall time at start plus monotonic progress: never steps.
     fn now_ms() -> i64:
         self.start_wall_ms + time_now_nanos() / 1000000 - self.start_mono_ms
 
-    # False: memory is not being reclaimed (the runtime cannot, a step failed
-    # or the budget is exceeded). A long-lived service should then be restarted.
+    # False: memory is not being reclaimed (the runtime cannot or a step
+    # failed), or the budget is used up. In the first case a long-lived service
+    # should be restarted; in the second it goes on without new places.
     fn memory_healthy() -> bool:
         self.reclaim.healthy()
 
@@ -172,6 +185,15 @@ pub class ServicePump:
             i = i + 1
         ""
 
+    # Told once, when the memory budget is used up; "" otherwise. From then on a
+    # connection is only accepted into a place that was in use before, so strangers
+    # who open connections can neither end the server nor take its memory.
+    me budget_trouble() -> text:
+        if not self.core.memory_full or self.budget_reported:
+            return ""
+        self.budget_reported = true
+        "memory for connections is used up ({self.reclaim.retained_bytes() / 1048576} of {self.reclaim.budget_bytes / 1048576} MB, {self.core.conns.len()} places of max_connections {self.core.limits.max_connections}): no more places are made"
+
     # Processes at most `max_events` completions, waiting up to `timeout_ms`
     # (sooner when a deadline is due). Returns the number processed. Err means
     # the service must stop or repair: it is not running, an audit entry could
@@ -182,6 +204,7 @@ pub class ServicePump:
         if state != ServerLifecycleState.Ready and state != ServerLifecycleState.Draining:
             return Err("service is not running")
         self._wait(timeout_ms)
+        self.core.memory_full = self.reclaim.functional and self.reclaim.over_budget()
         self.batch_began = event_begin(self.reclaim)
         val count = self._run_scoped(max_events)
         self.core.worked(self.round_ms, self.now_ms(), self.renewed)
@@ -190,7 +213,7 @@ pub class ServicePump:
             val message = text_from_bytes_pure(self.error_note)
             self.error_note.clear()
             return Err(message)
-        if self.reclaim.functional and not self.health_reported and not self.reclaim.healthy():
+        if self.reclaim.functional and not self.health_reported and not self.reclaim.reclaims():
             self.health_reported = true
             return Err("memory is no longer reclaimed: restart the service")
         Ok(count)
@@ -243,8 +266,8 @@ pub class ServicePump:
             now = self.now_ms()
             self._complete(i, now)
             self._perform(now)
-            self._checkpoint()
             i = i + 1
+            self._checkpoint(i, count)
         # The driver looks at 64 descriptors at most and takes them in turn.
         self.core.passwords.all_seen = count < max_events and count < 64
         # Answers first: a check that is finished counts, also when the login
@@ -329,20 +352,50 @@ pub class ServicePump:
         self.batch_began = false
 
     # Between two completions: a batch that allocated much (a key
-    # derivation) ends its scope early and opens the next.
-    me _checkpoint():
+    # derivation) ends its scope early and opens the next. The results from
+    # `next` to `count` are not served yet.
+    me _checkpoint(next: i64, count: i64):
         if not self.batch_began:
             if self.reclaim.root_proven or not self.reclaim.functional:
                 return
             # First batch of this pump: prove the root, then start reclaiming.
+            if not self._stash_unread(next, count):
+                return
             self._end_scope()
             self.renewed = true
             self.batch_began = event_begin(self.reclaim)
             return
-        if event_over_high_water(self.reclaim, PUMP_SCOPE_HIGH_WATER_BYTES):
+        if event_over_high_water(self.reclaim, PUMP_SCOPE_HIGH_WATER_BYTES) and self._stash_unread(next, count):
             self._end_scope()
             self.renewed = true
             self.batch_began = event_begin(self.reclaim)
+
+    # Before a scope ends in the middle of a round: received blocks that nobody
+    # has read yet would survive it and then never be freed, one for each client
+    # that sent something. They move into the buffers their connections have for
+    # held input; `received` serves them from there when their turn comes.
+    # False when one belongs to no connection (a password worker's answer): the
+    # scope then goes on until that result is served, a few results later.
+    me _stash_unread(next: i64, count: i64) -> bool:
+        var i = next
+        while i < count:
+            if self.driver.poll_recv_bytes(i).len() > 0 and not self._receives(i):
+                return false
+            i = i + 1
+        i = next
+        while i < count:
+            if self._receives(i):
+                val slot = self._slot_of_fd(self.driver.poll_fd(i))
+                self.core.stash(self.core.conns[slot].sock_conn, self.driver.poll_recv_bytes(i))
+            i = i + 1
+        self.driver.drop_recv_bytes()
+        true
+
+    # Whether result `index` is the receive of a connection with room for it.
+    fn _receives(index: i64) -> bool:
+        val slot = self._slot_of_fd(self.driver.poll_fd(index))
+        slot >= 0 and self.core.conns[slot].sock_conn != 0 and
+            self.core.conns[slot].sock_recv == self.driver.poll_id(index) and self.core.conns[slot].held.len() == 0
 
     # Stops accepting; open connections continue.
     me begin_drain():

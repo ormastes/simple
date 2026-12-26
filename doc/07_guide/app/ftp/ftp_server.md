@@ -108,3 +108,6 @@ tls:
   an entry of the connection service itself is lost (a connection refused by a
   limit, a login that succeeded) or memory is no longer reclaimed: run it under a
   supervisor that restarts it.
+- When the memory budget for connections is used up, the server goes on with the
+  places it has made and makes no more until memory falls, in practice until it is
+  restarted. It says so in one line: "memory for connections is used up".

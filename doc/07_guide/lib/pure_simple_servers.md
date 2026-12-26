@@ -204,6 +204,12 @@ is the header of that file, the rules for a service are in section 4.1b of
   one address share them: raise `waiting_per_worker` for such a network.
 - What each answer means for the client and the throttle is in the table of
   4.1b.
+- The memory budget of a pump covers the queues of `max_connections` places and
+  64 MB. A service whose sessions hold more says how much each one may hold
+  (`pump.sessions_hold(bytes)`, before `listen`). Over the budget the server goes
+  on: a free place is used again, no new one is made (`memory_budget` in the audit
+  log), one line tells it. A free place keeps its memory, so in practice this
+  lasts until a restart.
 - When logins stop with Unavailable, look for `action=password_worker` in the
   audit log. "it made a system call that is not allowed (SIGSYS)" after an
   update of the C library means that the list in
