@@ -9,7 +9,6 @@
 
 use std.common.crypto.secure_memory.{secure_zero_u8_slots}
 use std.common.ftp.data_addr.{ftp_data_addr_admitted, ftp_epsv_parse, ftp_pasv_parse}
-use std.common.net.peer_address.{addr_port_split}
 use std.common.ftp.listing.{FtpEntryKind, FtpListEntry, ftp_mlsd_line_parse, ftp_time_parse}
 use std.common.ftp.path.{ftp_path_resolve, ftp_path_unquote}
 use std.common.ftp.reply.{FtpReply, ftp_reply_text}
@@ -21,8 +20,7 @@ use std.nogc_async_mut.ftp.client_channel.{
 use std.nogc_async_mut.ftp.client_errors.{ftp_error_is_timeout, ftp_reply_error, ftp_timeout_error, ftp_wait_text}
 use std.nogc_async_mut.ftp.client_listing.{FTP_MAX_LISTING_BYTES, FTP_MAX_LISTING_LINES, FtpListingReader}
 use std.nogc_async_mut.remote_fs.remote_steps.{remote_nap}
-use std.nogc_sync_mut.fs_driver.error.{FsError}
-use std.nogc_sync_mut.io.host_dns.{host_dns_lookup_start, host_dns_lookup_poll, host_dns_lookup_cancel}
+use std.nogc_sync_mut.fs_driver.error.{FsError, errno_of}
 use std.nogc_sync_mut.io.tcp.{TcpStream}
 use std.nogc_sync_mut.time_prim.{time_now_monotonic_ms, time_now_unix_micros}
 
@@ -51,14 +49,6 @@ fn _split_addr_host_port(addr: text) -> (text, i64):
     if host == "" or port < 1:
         return ("", -1)
     (host, port)
-
-fn _first_ipv4_peer(joined: text, port: i64) -> text:
-    # The TCP owner dials IPv4 literals only; take the first such address.
-    for found in joined.split(","):
-        val candidate = found.trim()
-        if candidate != "" and addr_port_split("{candidate}:{port}").is_ok():
-            return "{candidate}:{port}"
-    ""
 
 fn _is_positive(reply: FtpReply) -> bool:
     reply.code / 100 == 2
@@ -131,9 +121,7 @@ pub class FtpClient:
     control: FtpControl
     _data: FtpDataChannel
     _dial: FtpDial
-    _dns_handle: i64
-    _dns_port: i64
-    _dns_until: i64
+    _dial_started: bool
     _addr: text                                # as the caller gave it
     _peer_addr: text
     _greeting: text
@@ -173,7 +161,7 @@ pub class FtpClient:
         """For begin_connect(). `addr` is `host[:port]`; `timeout_ms` bounds
         every wait for the server."""
         FtpClient(
-            control: FtpControl.over(TcpStream.from_accepted_fd(-1), timeout_ms), _data: FtpDataChannel.closed(), _dial: FtpDial.new(), _dns_handle: -1, _dns_port: 0, _dns_until: 0,
+            control: FtpControl.over(TcpStream.from_accepted_fd(-1), timeout_ms), _data: FtpDataChannel.closed(), _dial: FtpDial.new(), _dial_started: false,
             _addr: addr, _peer_addr: "", _greeting: "", _announced: false, _user: "", _password_bytes: [], _password_wipes: 0, _feature_lines: [], _directory: "/", _use_epsv: false,
             _is_ready: false, _login_until: 0, _login_left_ms: 0, _stage: FtpStage.Rest, _stopping: false, _withdrawn: false,
             _too_late: false, _undecided: false, _transfer: FtpTransfer.Idle, _purpose: FtpPurpose.List, _verb: "", _path: "", _way_back: "",
@@ -266,12 +254,7 @@ pub class FtpClient:
         self._password_bytes = []
 
     me _cancel_pending_dial():
-        if self._dns_handle >= 0:
-            val handle = self._dns_handle
-            self._dns_handle = -1
-            self._dns_port = 0
-            val _cancelled = host_dns_lookup_cancel(handle)
-        self._dns_until = 0
+        self._dial_started = false
         self._dial.close()
 
     me close():
@@ -599,46 +582,28 @@ pub class FtpClient:
         if self._stopping:
             self._cancel_pending_dial()
             return Err(FsError.Interrupted)
-        if self._peer_addr == "":
+        if not self._dial_started:
             val (host, port) = _split_addr_host_port(self._addr)
             if host == "" or port < 1:
                 self.control.detail = "no address for the server"
                 return Err(FsError.NotFound)
-            if addr_port_split("{host}:{port}").is_ok():
-                self._peer_addr = "{host}:{port}"
-            else:
-                if self._dns_handle < 0:
-                    val handle = host_dns_lookup_start(host)
-                    if handle <= 0:
-                        self.control.detail = "no address for the server"
-                        return Err(FsError.NotFound)
-                    self._dns_handle = handle
-                    self._dns_port = port
-                    self._dns_until = time_now_monotonic_ms() + self.control.timeout_ms
-                    return Ok(FtpTurn.Waiting)
-                val polled = host_dns_lookup_poll(self._dns_handle)
-                if val joined = polled:
-                    self._dns_handle = -1
-                    self._dns_until = 0
-                    self._peer_addr = _first_ipv4_peer(joined, self._dns_port)
-                    self._dns_port = 0
-                    if self._peer_addr == "":
-                        self.control.detail = "no address for the server"
-                        return Err(FsError.NotFound)
-                else:
-                    if time_now_monotonic_ms() >= self._dns_until:
-                        self._cancel_pending_dial()
-                        self.control.detail = "no address within {ftp_wait_text(self.control.timeout_ms)}"
-                        return Err(ftp_timeout_error())
-                    return Ok(FtpTurn.Waiting)
-            self._dial.start(self._peer_addr, self.control.timeout_ms)
+            self._dial.start("{host}:{port}", self.control.timeout_ms)
+            self._dial_started = true
         match self._dial.poll():
             case Err(error):
-                self.control.detail = if ftp_error_is_timeout(error): "no connection within {ftp_wait_text(self.control.timeout_ms)}" else: "connection refused"
+                self._dial_started = false
+                if errno_of(error) == errno_of(FsError.NotFound):
+                    self.control.detail = "no address for the server"
+                elif ftp_error_is_timeout(error):
+                    self.control.detail = "no connection within {ftp_wait_text(self.control.timeout_ms)}"
+                else:
+                    self.control.detail = "connection refused"
                 return Err(error)
             case Ok(turn):
                 if not ftp_is_done(turn):
                     return Ok(turn)
+        self._dial_started = false
+        self._peer_addr = self._dial.peer_addr()
         self.control = FtpControl.over(self._dial.stream, self.control.timeout_ms)
         self.control.expect_replies(1, self.control.timeout_ms)
         self._stage = FtpStage.Greeting
