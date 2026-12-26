@@ -1,0 +1,39 @@
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/mod.rs
+# @cover src/compiler_rust/compiler/src/hir/lower/import_loader.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Each form of a constructor through a module alias
+
+Prevention for seed_native_module_alias_constructor_2026-12-22: named arguments out of
+order, arguments by position, no arguments, the class as a parameter type, a function of
+the same module. A name that is taken here is refused, never bound to the other class.
+"""
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{process_run, dir_create_all, dir_remove_all, getpid}
+
+val FIXTURES = "test/fixtures/compiler/seed_module_alias_constructor"
+
+fn build_and_run(name: text) -> text:
+    """What the program prints, or the build's own refusal."""
+    val dir = "build/test/seed_module_alias_constructor_prevention_spec_{getpid()}"
+    if not dir_create_all(dir): return "cannot create {dir}"
+    # The seed's own per-file lowering, as in a Stage 2 build.
+    val (log, err, built) = process_run("env", ["SIMPLE_NATIVE_BUILD_RUST=1", simple_binary(), "native-build", "--backend", "cranelift",
+        "--source", ".", "--entry", "{FIXTURES}/{name}.spl", "--entry-closure", "--cache-dir", dir + "/cache", "-o", dir + "/program"])
+    var result = "build {built}: {log}{err}"
+    if built == 0:
+        val (out, run_err, code) = process_run(dir + "/program", [])
+        result = if code == 0: out.trim() else: "exit {code}: {run_err}"
+    val removed = dir_remove_all(dir)
+    if not removed: return "cannot remove {dir}"
+    result
+
+describe "constructors through a module alias":
+    it "puts every argument into its field":
+        expect(build_and_run("forms")).to_equal("2 5 7 10 none 3")
+
+    it "refuses a name that another class has here":
+        val result = build_and_run("taken_name")
+        expect(result.starts_with("build 0")).to_equal(false)
+        expect(result).to_contain("cannot construct `g.Point` through the module import `g`")
