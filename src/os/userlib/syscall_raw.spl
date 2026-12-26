@@ -2,10 +2,14 @@
 #
 # Register convention:
 # - x86_64: rax = id, rdi/rsi/rdx/r10/r8 = args, result in rax
+# - x86 (i686): eax = id, ebx/ecx/edx/esi/edi = args, int 0x80, result in eax
 # - riscv64: a7 = id, a0-a4 = args, result in a0
 # - riscv32: a7 = id, a0-a4 = args, result in a0
 @cfg(x86_64)
 extern fn rt_x86_syscall(id: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64) -> i64
+
+@cfg(x86)
+extern fn rt_x86_32_trigger_int80(id: u32, arg0: u32, arg1: u32, arg2: u32, arg3: u32, arg4: u32, arg5: u32) -> i32
 
 @cfg(arm64)
 extern fn simpleos_syscall(id: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64) -> i64
@@ -39,6 +43,24 @@ fn syscall(id: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64) -> i6
     # real instruction. Restore the inline asm here once the compiler lowers
     # `asm volatile:` correctly in the freestanding build.
     rt_x86_syscall(id, arg0, arg1, arg2, arg3, arg4)
+
+@cfg(x86)
+fn syscall(id: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64) -> i64:
+    # Raise int 0x80 via the x86_32 C-ABI stub (eax=id, ebx/ecx/edx/esi/edi=args).
+    val result32 = rt_x86_32_trigger_int80(
+        id as u32,
+        arg0 as u32,
+        arg1 as u32,
+        arg2 as u32,
+        arg3 as u32,
+        arg4 as u32,
+        0u32
+    ) as u32
+    # Zero-extend pointers (bit 31 set); sign-extend small negative errnos (-1..-255).
+    if result32 > 0xFFFFFF00u32:
+        (result32 as i32) as i64
+    else:
+        result32 as u64 as i64
 
 @cfg(arm64)
 fn syscall(id: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64) -> i64:

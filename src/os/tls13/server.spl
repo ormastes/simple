@@ -48,11 +48,22 @@ val CIPHER_AES_128_GCM_SHA256: u16       = 0x1301
 val CIPHER_AES_256_GCM_SHA384: u16       = 0x1302
 val CIPHER_CHACHA20_POLY1305_SHA256: u16 = 0x1303
 
-# HandshakeType bytes (local copies — handshake13 keeps the canonical defs).
+# HandshakeType / ContentType bytes (local copies — handshake13 keeps the canonical defs).
 val HS_SERVER_HELLO: u8         = 2
 val HS_ENCRYPTED_EXTENSIONS: u8 = 8
+val TLS_CONTENT_ALERT: u8       = 0x15
 val TLS_CONTENT_HANDSHAKE: u8   = 0x16
+val TLS_ALERT_LEVEL_FATAL: u8   = 0x02
 val TLS_MAX_RECORD_PAYLOAD: u64 = 18432
+
+# TLS 1.3 fatal alert description codes (RFC 8446 §6.2, RFC 7301 §3.2).
+val TLS_ALERT_UNEXPECTED_MESSAGE: u8      = 10
+val TLS_ALERT_HANDSHAKE_FAILURE: u8       = 40
+val TLS_ALERT_DECODE_ERROR: u8            = 50
+val TLS_ALERT_DECRYPT_ERROR: u8           = 51
+val TLS_ALERT_PROTOCOL_VERSION: u8        = 70
+val TLS_ALERT_INTERNAL_ERROR: u8          = 80
+val TLS_ALERT_NO_APPLICATION_PROTOCOL: u8 = 120
 
 # ServerHello extension type bytes (RFC 8446 §4.2)
 val EXT_SUPPORTED_VERSIONS: u16 = 43
@@ -114,6 +125,32 @@ fn _send_all_record(socket_fd: i64, record: [u8]) -> bool:
                 sent = sent + wrote
     true
 
+pub fn tls13_alert_code_for_reason(reason: text) -> u8:
+    """Map a server handshake refusal reason to its RFC 8446 / RFC 7301 alert code."""
+    match reason:
+        case "no_application_protocol" | "missing_application_protocol":
+            TLS_ALERT_NO_APPLICATION_PROTOCOL
+        case "not_tls13" | "unsupported_record_version":
+            TLS_ALERT_PROTOCOL_VERSION
+        case "no_shared_cipher_suite" | "hrr_not_implemented_server_side" | "unsupported_named_group" | "server_key_exchange_failed":
+            TLS_ALERT_HANDSHAKE_FAILURE
+        case "malformed_client_hello" | "invalid_record_length" | "incomplete_client_hello_record" | "expected_client_hello" | "expected_handshake_record":
+            TLS_ALERT_DECODE_ERROR
+        case "client_finished_verify_failed" | "client_finished_decrypt_failed":
+            TLS_ALERT_DECRYPT_ERROR
+        case "client_finished_not_handshake" | "client_finished_unexpected_message":
+            TLS_ALERT_UNEXPECTED_MESSAGE
+        case _:
+            TLS_ALERT_INTERNAL_ERROR
+
+pub fn tls13_build_fatal_alert_record(alert_code: u8) -> [u8]:
+    """Build a plaintext TLS fatal alert record: [0x15, 0x03, 0x03, 0x00, 0x02, fatal, code]."""
+    [TLS_CONTENT_ALERT, 0x03u8, 0x03u8, 0x00u8, 0x02u8, TLS_ALERT_LEVEL_FATAL, alert_code]
+
+fn _send_fatal_alert(socket_fd: i64, reason: text):
+    val alert_code = tls13_alert_code_for_reason(reason)
+    val _ = _send_all_record(socket_fd, tls13_build_fatal_alert_record(alert_code))
+
 fn _send_server_flight(socket_fd: i64, material: Tls13ServerHandshakeMaterial) -> text:
     if not _send_all_record(socket_fd, material.server_hello_record):
         return "server_hello_send_failed"
@@ -165,7 +202,9 @@ fn tls13_accept(socket_fd: i64, server_config: Tls13ServerConfig) -> Tls13Accept
     val ch_record = rt_tls13_recv_record(socket_fd)
     val ch_result = validate_client_hello_record_sh(ch_record)
     if ch_result.is_err():
-        return Tls13AcceptResult.Failed(ch_result.err().unwrap())
+        val ch_reason = ch_result.err().unwrap()
+        _send_fatal_alert(socket_fd, ch_reason)
+        return Tls13AcceptResult.Failed(ch_reason)
     val prep = prepare_server_handshake_from_client_hello_record(
         ch_result.unwrap(),
         server_config,
@@ -174,6 +213,7 @@ fn tls13_accept(socket_fd: i64, server_config: Tls13ServerConfig) -> Tls13Accept
     )
     match prep:
         case Tls13ServerHandshakeResult.Failed(reason):
+            _send_fatal_alert(socket_fd, reason)
             Tls13AcceptResult.Failed(reason)
         case Tls13ServerHandshakeResult.Prepared(material):
             val send_error = _send_server_flight(socket_fd, material)
