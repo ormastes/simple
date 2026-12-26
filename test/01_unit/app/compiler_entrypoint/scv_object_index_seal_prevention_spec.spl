@@ -1,0 +1,39 @@
+# Prevention spec for bug:scv_object_index_unsealed_accepted_after_seal_delete_2026-12-19
+# Verifies that sealed .scv/meta/object_index.sdn round-trips cleanly via
+# csm_write_sealed/csm_load_body, corrupted content fails closed, Windows
+# separators are normalized, and unrelated unsealed generic .sdn DBs stay loadable.
+use std.spec.*
+use std.io_runtime.{env_get, dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_write}
+use std.nogc_sync_mut.database.csm_seal.{
+    csm_load_body, csm_policy_listed, csm_verify, csm_write_sealed,
+    CSM_OK, CSM_CORRUPT, CSM_MISSING
+}
+
+val OBJ_IDX_BODY: text = "objects |id, kind, path, size, valid|\n    a, chunks, .scv/objects/chunks/a, 1, true\n"
+
+describe "scv object_index.sdn seal prevention":
+    it "loads a properly sealed object_index.sdn and rejects tampered content":
+        val base = (env_get("TMPDIR") ?? "/tmp") + "/scv-oi-seal-prevention"
+        dir_remove_all(base)
+        dir_create_all(base + "/.scv/meta")
+        val path = base + "/.scv/meta/object_index.sdn"
+        expect(csm_write_sealed(path, OBJ_IDX_BODY)).to_equal(true)
+        expect(csm_verify(path, OBJ_IDX_BODY).state).to_equal(CSM_OK)
+        expect(csm_load_body(path, OBJ_IDX_BODY) ?? "").to_equal(OBJ_IDX_BODY)
+        val tampered = OBJ_IDX_BODY.replace("true", "false")
+        expect(csm_verify(path, tampered).state).to_equal(CSM_CORRUPT)
+        expect(csm_load_body(path, tampered)).to_be_nil()
+        dir_remove_all(base)
+
+    it "normalizes Windows separators and preserves unrelated unsealed DB loading":
+        expect(csm_policy_listed("C:\\repo\\.scv\\meta\\object_index.sdn")).to_equal(true)
+        expect(csm_policy_listed("other/meta/object_index.sdn")).to_equal(false)
+        val base = (env_get("TMPDIR") ?? "/tmp") + "/scv-oi-seal-unrelated"
+        dir_remove_all(base)
+        dir_create_all(base)
+        val generic = base + "/generic.sdn"
+        file_write(generic, "rows |id|\n    x\n")
+        expect(csm_verify(generic, "rows |id|\n    x\n").state).to_equal(CSM_MISSING)
+        expect(csm_load_body(generic, "rows |id|\n    x\n") ?? "").to_equal("rows |id|\n    x\n")
+        dir_remove_all(base)

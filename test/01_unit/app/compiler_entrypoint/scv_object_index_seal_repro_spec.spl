@@ -1,0 +1,36 @@
+# Reproducer for bug:scv_object_index_unsealed_accepted_after_seal_delete_2026-12-19
+# Verifies that deleting the .csm sidecar beside .scv/meta/object_index.sdn
+# makes csm_load_body fail closed (None) and csm_policy_listed return true,
+# even outside any checkout containing config/check/sdn_seal_policy.sdn.
+use std.spec.*
+use std.io_runtime.{env_get, dir_create_all, dir_remove_all, file_delete}
+use std.nogc_sync_mut.io.file_ops.{file_write}
+use std.nogc_sync_mut.database.csm_seal.{
+    csm_load_body, csm_policy_listed, csm_seal, csm_verify, csm_list,
+    CSM_OK, CSM_MISSING
+}
+
+val OBJ_IDX_BODY: text = "objects |id, kind, path, size, valid|\n    a, chunks, .scv/objects/chunks/a, 1, true\n"
+
+describe "scv object_index.sdn seal-delete reproducer":
+    it "rejects unedited and edited object_index.sdn after deleting its .csm outside a checkout":
+        val base = (env_get("TMPDIR") ?? "/tmp") + "/scv-oi-seal-repro"
+        dir_remove_all(base)
+        dir_create_all(base + "/.scv/meta")
+        val path = base + "/.scv/meta/object_index.sdn"
+        file_write(path, OBJ_IDX_BODY)
+        expect(csm_seal(path, OBJ_IDX_BODY, "xxh3")).to_equal(true)
+        expect(csm_verify(path, OBJ_IDX_BODY).state).to_equal(CSM_OK)
+        for sidecar in csm_list(path):
+            file_delete(sidecar)
+        expect(csm_verify(path, OBJ_IDX_BODY).state).to_equal(CSM_MISSING)
+        expect(csm_policy_listed(path)).to_equal(true)
+        expect(csm_load_body(path, OBJ_IDX_BODY)).to_be_nil()
+        val edited = OBJ_IDX_BODY.replace("true", "false")
+        expect(csm_load_body(path, edited)).to_be_nil()
+        dir_remove_all(base)
+
+    it "marks relative and nested object_index.sdn paths as seal-required":
+        expect(csm_policy_listed(".scv/meta/object_index.sdn")).to_equal(true)
+        expect(csm_policy_listed("./.scv/meta/object_index.sdn")).to_equal(true)
+        expect(csm_load_body(".scv/meta/object_index.sdn", OBJ_IDX_BODY)).to_be_nil()

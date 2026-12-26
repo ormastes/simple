@@ -1,0 +1,60 @@
+# Prevention spec for bug:scv_fallback_spec_premise_stale_after_auto_cold_init_2026-12-19
+# Pins the current contract: an outside-root entry under
+# SIMPLE_SCV_STRICT_COLD_ENTRY=1 refuses alias capture with
+# SOURCE_ROOT_SNAPSHOT_MISSING, and valid checkout entries auto cold-init to
+# frozen snapshot roots (no fallback env needed).
+use std.spec.*
+use std.io_runtime.{env_get, env_set, dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_write}
+use app.io._CliCompile.native_build_closure.{
+    _native_build_entry_closure,
+    native_build_closure_source_roots_v1,
+    native_build_closure_snapshot_root_v1
+}
+
+describe "scv auto cold-init and strict refusal prevention":
+    it "fails closed with SOURCE_ROOT_SNAPSHOT_MISSING for strict outside-root entries":
+        val base = (env_get("TMPDIR") ?? "/tmp") + "/scv-auto-cold-init-prevention"
+        dir_remove_all(base)
+        dir_create_all(base)
+        val entry = base + "/entry.spl"
+        file_write(entry, "fn main():\n    0\n")
+        val prev_strict = env_get("SIMPLE_SCV_STRICT_COLD_ENTRY") ?? ""
+        val prev_fb = env_get("SIMPLE_SCV_FREEZE_FALLBACK") ?? ""
+        val prev_mcdc = env_get("SIMPLE_MCDC_MODE") ?? ""
+        env_set("SIMPLE_SCV_STRICT_COLD_ENTRY", "1")
+        env_set("SIMPLE_SCV_FREEZE_FALLBACK", "")
+        env_set("SIMPLE_MCDC_MODE", "")
+        val closure = _native_build_entry_closure(entry, [base])
+        val roots = native_build_closure_source_roots_v1(entry, [base])
+        env_set("SIMPLE_SCV_STRICT_COLD_ENTRY", prev_strict)
+        env_set("SIMPLE_SCV_FREEZE_FALLBACK", prev_fb)
+        env_set("SIMPLE_MCDC_MODE", prev_mcdc)
+        dir_remove_all(base)
+        expect(closure).to_equal([])
+        expect(roots.unwrap_err()).to_equal("SOURCE_ROOT_SNAPSHOT_MISSING")
+
+    it "auto cold-inits a complete checkout fixture and publishes Ok source roots":
+        val prev_strict = env_get("SIMPLE_SCV_STRICT_COLD_ENTRY") ?? ""
+        val prev_fb = env_get("SIMPLE_SCV_FREEZE_FALLBACK") ?? ""
+        val prev_mcdc = env_get("SIMPLE_MCDC_MODE") ?? ""
+        env_set("SIMPLE_SCV_STRICT_COLD_ENTRY", "")
+        env_set("SIMPLE_SCV_FREEZE_FALLBACK", "")
+        env_set("SIMPLE_MCDC_MODE", "")
+        val roots_arg = [
+            "test/fixtures/native_build_closure",
+            "test/fixtures/native_build_closure/src/lib",
+            "test/fixtures/native_build_closure/src/os",
+            "test/fixtures/native_build_closure/src"
+        ]
+        val closure = _native_build_entry_closure(
+            "test/fixtures/native_build_closure/entry.spl", roots_arg)
+        val snap = native_build_closure_snapshot_root_v1()
+        val roots = native_build_closure_source_roots_v1(
+            "test/fixtures/native_build_closure/entry.spl", roots_arg)
+        env_set("SIMPLE_SCV_STRICT_COLD_ENTRY", prev_strict)
+        env_set("SIMPLE_SCV_FREEZE_FALLBACK", prev_fb)
+        env_set("SIMPLE_MCDC_MODE", prev_mcdc)
+        expect(snap).to_contain("build/scv/snapshots/")
+        expect(closure.len()).to_equal(9)
+        expect(roots.is_ok()).to_equal(true)

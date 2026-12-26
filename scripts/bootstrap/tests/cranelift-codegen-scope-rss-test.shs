@@ -3,27 +3,60 @@
 # (bug stage2_cranelift_codegen_scope_default_off_2026-11-07).
 #
 # Builds a synthetic project of N modules with <compiler> native-build
-# --backend=cranelift on the codegen-only route (MIR for every module first,
-# then one serial codegen pass, as a bootstrap MIR shard worker does) and
-# samples the compiler's RSS against the number of objects written. With no
-# collector, an unscoped codegen keeps every module's scratch (~13-17 MiB per
-# module measured on the run-14 Stage 2 candidate), so RSS climbs linearly.
-# With the default per-module scope the slope is near zero.
+# --backend=cranelift --runtime-bundle core-c-bootstrap on the canonical
+# file -> obj route (SIMPLE_FILE_WORKERS=1) and samples the compiler's RSS
+# against the number of objects written. With no collector, an unscoped codegen
+# keeps every module's scratch (~13-17 MiB per module measured on the run-14
+# Stage 2 candidate), so RSS climbs linearly. With the default per-module scope
+# the slope is near zero.
+#
+# The legacy in-process serial route (SIMPLE_FILE_WORKERS=0
+# SIMPLE_NATIVE_STAGED_CODEGEN_BATCH=0) is disabled by default and requires
+# explicit opt-in via --legacy-phased-debug with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1.
 #
 # Run it under a memory cap, one at a time:
 #   systemd-run --user --scope -p MemoryMax=40G \
 #     sh scripts/bootstrap/tests/cranelift-codegen-scope-rss-test.shs <compiler> [N] [max_mib_per_module]
+#   SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 \
+#     sh scripts/bootstrap/tests/cranelift-codegen-scope-rss-test.shs --legacy-phased-debug <compiler> [N] [max_mib_per_module]
 #
 # Verdict (last line of stdout):
 #   PASS  — <n> objects, slope <s> MiB/module <= <max>        exit 0
 #   FAIL  — <n> objects, slope <s> MiB/module > <max>         exit 1
 #   ERROR — nothing was checked (<reason>)                    exit 2
 set -u
-compiler=${1:-}
-modules=${2:-40}
-max_slope=${3:-5}
+legacy_phased_debug=0
+compiler=""
+modules=""
+max_slope=""
+pos=0
+for arg in "$@"; do
+  case "$arg" in
+    --legacy-phased-debug)
+      legacy_phased_debug=1 ;;
+    --*)
+      echo "ERROR — nothing was checked (unknown option: '$arg')"
+      exit 2 ;;
+    *)
+      pos=$((pos + 1))
+      case "$pos" in
+        1) compiler=$arg ;;
+        2) modules=$arg ;;
+        3) max_slope=$arg ;;
+        *)
+          echo "ERROR — nothing was checked (unexpected argument: '$arg')"
+          exit 2 ;;
+      esac ;;
+  esac
+done
+modules=${modules:-40}
+max_slope=${max_slope:-5}
 functions=40
 repo=$(cd "$(dirname "$0")/../../.." && pwd)
+if [ "$legacy_phased_debug" = 1 ] && [ "${SIMPLE_ALLOW_PHASED_DEBUG_BUILD:-0}" != "1" ]; then
+  echo "ERROR — nothing was checked (--legacy-phased-debug requires SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1)"
+  exit 2
+fi
 if [ -z "$compiler" ] || [ ! -x "$compiler" ]; then
   echo "ERROR — nothing was checked (compiler not executable: '$compiler')"
   exit 2
@@ -75,18 +108,52 @@ done
   echo "main()"
 } >>"$proj/src/main.spl"
 
+sample_rss_kib() {
+  root_pid=$1
+  if [ "$legacy_phased_debug" = 1 ]; then
+    awk '/^VmRSS:/ {print $2}' "/proc/$root_pid/status" 2>/dev/null
+    return
+  fi
+  ps -eo pid=,ppid=,rss= 2>/dev/null | awk -v root="$root_pid" '
+    function add_tree(p,    n, i, kids) {
+      if (seen[p]) return
+      seen[p] = 1
+      total += rss[p]
+      if (p in children) {
+        n = split(children[p], kids, " ")
+        for (i = 1; i <= n; i++) add_tree(kids[i])
+      }
+    }
+    { rss[$1] = $3 + 0; children[$2] = children[$2] " " $1 }
+    END {
+      if (root in rss) add_tree(root)
+      if (total > 0) print total
+    }
+  '
+}
+
 (
   cd "$proj" || exit 125
-  HOME=$work/home TMPDIR=$work/tmp LC_ALL=C SIMPLE_NO_DEPRECATED_WARNINGS=1 \
-    SIMPLE_FILE_WORKERS=0 SIMPLE_NATIVE_STAGED_CODEGEN_BATCH=0 SIMPLE_PROJECT_ROOT="$repo" \
-    exec "$compiler" native-build src/main.spl --backend=cranelift --low-memory \
-    --cache-dir "$work/cache" --threads 1 -o "$work/a.out" >"$work/log" 2>&1
+  if [ "$legacy_phased_debug" = 1 ]; then
+    HOME=$work/home TMPDIR=$work/tmp LC_ALL=C SIMPLE_NO_DEPRECATED_WARNINGS=1 \
+      SIMPLE_FILE_WORKERS=0 SIMPLE_NATIVE_STAGED_CODEGEN_BATCH=0 \
+      SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 SIMPLE_PROJECT_ROOT="$repo" \
+      exec "$compiler" native-build src/main.spl --backend=cranelift \
+      --runtime-bundle core-c-bootstrap --low-memory \
+      --cache-dir "$work/cache" --threads 1 -o "$work/a.out" >"$work/log" 2>&1
+  else
+    HOME=$work/home TMPDIR=$work/tmp LC_ALL=C SIMPLE_NO_DEPRECATED_WARNINGS=1 \
+      SIMPLE_FILE_WORKERS=1 SIMPLE_PROJECT_ROOT="$repo" \
+      exec "$compiler" native-build src/main.spl --backend=cranelift \
+      --runtime-bundle core-c-bootstrap --low-memory \
+      --cache-dir "$work/cache" --threads 1 -o "$work/a.out" >"$work/log" 2>&1
+  fi
 ) &
 pid=$!
 : >"$work/rss"
 while kill -0 "$pid" 2>/dev/null; do
   objs=$(find "$work/cache" -name 'aot-*.o' 2>/dev/null | wc -l)
-  kib=$(awk '/^VmRSS:/ {print $2}' "/proc/$pid/status" 2>/dev/null)
+  kib=$(sample_rss_kib "$pid")
   [ -n "$kib" ] && printf '%s %s\n' "$objs" "$kib" >>"$work/rss"
   sleep 1
 done
@@ -97,8 +164,9 @@ if [ "$rc" -ne 0 ]; then
   echo "ERROR — nothing was checked (native-build exit $rc)"
   exit 2
 fi
-# Only the top-level process is sampled, so codegen must have run in it.
-if ! grep -q 'concurrency=1 (serial lane in this process' "$work/log"; then
+# In legacy in-process debug mode only the top-level process is sampled, so
+# codegen must have run serially in it.
+if [ "$legacy_phased_debug" = 1 ] && ! grep -q 'concurrency=1 (serial lane in this process' "$work/log"; then
   echo "ERROR — nothing was checked (codegen did not run serially in the sampled process)"
   exit 2
 fi
