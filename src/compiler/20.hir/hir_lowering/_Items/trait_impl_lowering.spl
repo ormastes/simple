@@ -507,15 +507,20 @@ impl HirLowering:
         var method_return_is_optional: Dict<text, bool> = {}
         val previous_self_type = self.current_method_self_type
         val previous_self_symbol_id = self.current_method_self_symbol_id
-        self.current_method_self_type = Some(type_)
-        self.current_method_self_symbol_id = match type_.kind:
+        val impl_owner_id = match type_.kind:
             case Named(owner_symbol, _): owner_symbol.id
             case _: -1
+        val owner_is_unit = self.hir_is_unit_type_symbol_raw_v1(impl_owner_id)
+        self.current_method_self_type = Some(type_)
+        self.current_method_self_symbol_id = impl_owner_id
         for name in impl_.methods.keys():
             val fn_ = impl_.methods[name]
             val primitive_method_name = hir_primitive_impl_method_name(
                 self.symbols, type_, trait_, has_trait, self.module_filename, name)
             var hir_fn = self.lower_function(fn_, primitive_method_name, type_params)
+            if owner_is_unit and hir_fn.is_mutable and not hir_fn.is_static:
+                val unit_owner_name = self.symbols.symbol_display_name(SymbolId(id: impl_owner_id), impl_owner_name)
+                self.report_unit_write_v1("unit/newtype `{unit_owner_name}` cannot declare `me {name}()` because units are never mutated in place: store a new value, p = {unit_owner_name}(...)", hir_fn.span)
             # #158 Phase B: same rule as the trait tier above -- an impl for a
             # type with type parameter(s) makes every method a template.
             if type_params.len() > 0:
@@ -627,6 +632,9 @@ impl HirLowering:
                                 )
                                 self.copy_call_arity_row(default_fn.symbol.id, concrete_symbol.id)
                                 if default_fn.is_mutable and default_fn.is_method and not default_fn.is_static:
+                                    if owner_is_unit:
+                                        val unit_owner_name = self.symbols.symbol_display_name(SymbolId(id: impl_owner_id), impl_owner_name)
+                                        self.report_unit_write_v1("unit/newtype `{unit_owner_name}` cannot inherit `me {default_fn.name}()` from trait `{trait_name}` because units are never mutated in place: store a new value, p = {unit_owner_name}(...)", impl_.span)
                                     self.mutable_method_symbols[concrete_symbol.id] = true
                                     match type_.kind:
                                         case Named(owner_symbol, _):

@@ -1,0 +1,130 @@
+# @cover src/compiler/20.hir/hir_lowering/types.spl
+# @cover src/compiler/20.hir/hir_lowering/_Items/trait_impl_lowering.spl
+# @cover src/compiler/20.hir/hir_lowering/statements.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# Unit and newtype values must not be mutated in place
+
+Reproducer for `native_unit_write_in_place_reaches_other_copies_2026-12-25`
+(Decision 2026-12-25, Option A): a `unit` or `newtype` value is never changed
+in place because doing so reaches other copies natively and bypasses its
+constraint check.
+
+Refused by default with `[W-UNIT-WRITE]` (error; `SIMPLE_UNIT_WRITE_CHECK=warning`
+warns, `off` silences), naming the cure `store a new value, p = T(...)`:
+- field write on a plain param (`d.value = 6`)
+- `me` method in an `impl` of a `unit`/`newtype` (`me bump()`)
+- inherited trait default `me` method on a `unit`/`newtype`
+- field write through an outer struct (`l.len.value = 6`)
+- compound field write (`d.value += 1`)
+- write on a `mut` param, a `var` local, `arr[0].value = 6`, `get_dist().value = 6`
+- same rules for `newtype`
+
+Allowed:
+- replacing the whole unit binding (`d = Dist(value: 6)`)
+- replacing a unit field on an ordinary struct (`l.len = Dist(value: 6)`)
+- plain `fn` methods in an `impl` of a `unit`/`newtype`
+- mutating fields and `me` methods on an ordinary `struct Box: value: i64`
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_set}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+
+fn unit_write_diags(source: text, level: text) -> text:
+    val _before = env_set("SIMPLE_UNIT_WRITE_CHECK", level)
+    val ast = parse_full_frontend(source, "uw.spl", "uw", Logger(level: 0))
+    var lowering = HirLowering.with_filename("uw.spl")
+    lowering.lower_module(ast)
+    val _after = env_set("SIMPLE_UNIT_WRITE_CHECK", "")
+    var out = ""
+    var i = 0
+    while i < lowering.diagnostic_messages.len():
+        val message = lowering.diagnostic_messages[i]
+        if message.contains("[W-UNIT-WRITE]"):
+            val kind = if lowering.diagnostic_recovered[i]: "warning" else: "error"
+            out = out + "{kind}: {message}\n"
+        i = i + 1
+    out
+
+val UNIT_HEADER = "unit Dist: i64\nstruct Leg:\n    len: Dist\n"
+
+describe "in-place writes to unit and newtype values":
+    it "refuses direct field write on a plain parameter":
+        val src = UNIT_HEADER + "fn write(d: Dist) -> i64:\n    d.value = 6\n    d.value\n"
+        val diags = unit_write_diags(src, "")
+        expect(diags).to_contain("error: HIR lowering error in uw.spl: [W-UNIT-WRITE]")
+        expect(diags).to_contain("store a new value, p = Dist(")
+
+    it "refuses a me method in an impl of a unit":
+        val src = UNIT_HEADER + "impl Dist:\n    me bump():\n        self.value = self.value + 1\n"
+        val diags = unit_write_diags(src, "")
+        expect(diags).to_contain("error: HIR lowering error in uw.spl: [W-UNIT-WRITE]")
+        expect(diags).to_contain("cannot declare `me bump()`")
+        expect(diags).to_contain("store a new value, p = Dist(")
+
+    it "refuses writing a unit field through an outer struct":
+        val src = UNIT_HEADER + "fn f():\n    var l = Leg(len: Dist(value: 5))\n    l.len.value = 6\n"
+        val diags = unit_write_diags(src, "")
+        expect(diags).to_contain("error: HIR lowering error in uw.spl: [W-UNIT-WRITE]")
+        expect(diags).to_contain("cannot write field `value`")
+        expect(diags).to_contain("store a new value, p = Dist(")
+
+    it "refuses compound assignment on a unit field":
+        val src = UNIT_HEADER + "fn f(d: Dist):\n    d.value += 1\n"
+        expect(unit_write_diags(src, "")).to_contain("error: HIR lowering error in uw.spl: [W-UNIT-WRITE]")
+
+    it "refuses writes through mut param and var local":
+        val src_mut = UNIT_HEADER + "fn f(mut d: Dist):\n    d.value = 6\n"
+        expect(unit_write_diags(src_mut, "")).to_contain("error: HIR lowering error in uw.spl: [W-UNIT-WRITE]")
+        val src_var = UNIT_HEADER + "fn f():\n    var d = Dist(value: 5)\n    d.value = 6\n"
+        expect(unit_write_diags(src_var, "")).to_contain("error: HIR lowering error in uw.spl: [W-UNIT-WRITE]")
+
+    it "refuses writes through array element and call result (Path 2)":
+        val src_arr = UNIT_HEADER + "fn f(arr: [Dist]):\n    arr[0].value = 6\n"
+        expect(unit_write_diags(src_arr, "")).to_contain("error: HIR lowering error in uw.spl: [W-UNIT-WRITE]")
+        val src_call = UNIT_HEADER + "fn get_dist() -> Dist:\n    Dist(value: 5)\nfn f():\n    get_dist().value = 6\n"
+        expect(unit_write_diags(src_call, "")).to_contain("error: HIR lowering error in uw.spl: [W-UNIT-WRITE]")
+
+    it "refuses field write and me method on a newtype":
+        val src = "newtype Meter = i64\nimpl Meter:\n    me grow():\n        self.value = self.value + 1\nfn f(m: Meter):\n    m.value = 2\n"
+        val diags = unit_write_diags(src, "")
+        expect(diags).to_contain("error: HIR lowering error in uw.spl: [W-UNIT-WRITE]")
+        expect(diags).to_contain("Meter")
+
+    it "refuses an inherited trait default me method on a unit":
+        val src = "unit Tag: i64\ntrait Bumpable:\n    me bump():\n        self.value = self.value + 1\nimpl Bumpable for Tag:\n    pass\n"
+        val diags = unit_write_diags(src, "")
+        expect(diags).to_contain("error: HIR lowering error in uw.spl: [W-UNIT-WRITE]")
+        expect(diags).to_contain("cannot inherit `me bump()`")
+
+    it "supports warning and off opt-outs via SIMPLE_UNIT_WRITE_CHECK":
+        val src = UNIT_HEADER + "fn write(d: Dist):\n    d.value = 6\n"
+        expect(unit_write_diags(src, "warning")).to_contain("warning: HIR lowering warning in uw.spl: [W-UNIT-WRITE]")
+        expect(unit_write_diags(src, "off")).to_equal("")
+
+    it "allows replacing bindings, replacing outer struct fields, plain fn methods, and ordinary structs":
+        val src = """
+unit Dist: i64
+struct Leg:
+    len: Dist
+struct Box:
+    value: i64
+impl Dist:
+    fn doubled(self) -> i64:
+        self.value * 2
+impl Box:
+    me bump():
+        self.value = self.value + 1
+fn ok(b: Box) -> i64:
+    var d = Dist(value: 5)
+    d = Dist(value: 6)
+    var l = Leg(len: d)
+    l.len = Dist(value: 7)
+    b.value = 8
+    d.doubled() + l.len.value + b.value
+"""
+        expect(unit_write_diags(src, "")).to_equal("")
