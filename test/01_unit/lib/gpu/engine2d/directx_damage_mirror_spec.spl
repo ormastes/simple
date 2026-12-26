@@ -1,0 +1,71 @@
+"""DirectX Backend Kept Host Mirror
+
+@tag: gpu, engine2d, directx, damage, present
+@cover src/lib/gc_async_mut/gpu/engine2d/backend_directx.spl 5%
+
+A damaged read returns the kept host mirror with only the changed rects read
+back from the device. Needs no device: the rect that would come from the device
+is handed in.
+"""
+# @req: REQ-SSPEC-UNIT
+
+use std.spec.*
+use std.gc_async_mut.gpu.engine2d.backend_directx.{DirectXBackend}
+
+fn mirror_backend() -> DirectXBackend:
+    var b = DirectXBackend.create()
+    b.w = 8
+    b.h = 4
+    b.damage_mirror = [0xff101010u32; 32]
+    b.damage_mirror_valid = true
+    b
+
+fn count_of(pixels: [u32], colour: u32) -> i64:
+    var n: i64 = 0
+    var i = 0
+    while i < pixels.len():
+        if pixels[i] == colour:
+            n = n + 1
+        i = i + 1
+    n
+
+describe "the kept host mirror of the DirectX backend":
+    it "shows a rect that was read back from the device":
+        var b = mirror_backend()
+        b._write_damage_patch([1u32, 2u32, 3u32, 4u32], 5, 1, 2, 2)
+        expect(b.damage_mirror.len()).to_equal(32)
+        expect(b.damage_mirror[13]).to_equal(1u32)
+        expect(b.damage_mirror[14]).to_equal(2u32)
+        expect(b.damage_mirror[21]).to_equal(3u32)
+        expect(b.damage_mirror[22]).to_equal(4u32)
+        expect(count_of(b.damage_mirror, 0xff101010u32)).to_equal(28)
+
+    it "keeps an earlier rect when a second one follows":
+        var b = mirror_backend()
+        b._write_damage_patch([7u32], 0, 0, 1, 1)
+        b._write_damage_patch([9u32], 7, 3, 1, 1)
+        expect(b.damage_mirror[0]).to_equal(7u32)
+        expect(b.damage_mirror[31]).to_equal(9u32)
+        expect(count_of(b.damage_mirror, 0xff101010u32)).to_equal(30)
+
+    it "clips rects that extend past the mirror edge without wrapping rows":
+        var b = mirror_backend()
+        # 4x2 patch at (6, 0) on 8x4 mirror: only columns 6..7 on rows 0..1 are in bounds.
+        b._write_damage_patch([11u32, 12u32, 13u32, 14u32, 21u32, 22u32, 23u32, 24u32], 6, 0, 4, 2)
+        expect(b.damage_mirror[6]).to_equal(11u32)
+        expect(b.damage_mirror[7]).to_equal(12u32)
+        expect(b.damage_mirror[8]).to_equal(0xff101010u32)
+        expect(b.damage_mirror[14]).to_equal(21u32)
+        expect(b.damage_mirror[15]).to_equal(22u32)
+        expect(b.damage_mirror[16]).to_equal(0xff101010u32)
+        expect(count_of(b.damage_mirror, 0xff101010u32)).to_equal(28)
+
+    it "ignores empty mirrors and undersized patches safely":
+        var empty = DirectXBackend.create()
+        empty.w = 8
+        empty.h = 4
+        empty._write_damage_patch([1u32], 0, 0, 1, 1)
+        expect(empty.damage_mirror.len()).to_equal(0)
+        var b = mirror_backend()
+        b._write_damage_patch([1u32], 0, 0, 2, 2)
+        expect(count_of(b.damage_mirror, 0xff101010u32)).to_equal(32)

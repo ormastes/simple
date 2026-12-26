@@ -43,7 +43,7 @@ use common.gpu.engine2d.scalar_oracle.{
     oracle_fill_const, oracle_copy_span, oracle_src_over_const, oracle_src_over_image, oracle_mask_src_over,
 }
 use std.gc_async_mut.gpu.engine2d_host_clock.{time_now_unix_micros}
-use std.nogc_sync_mut.sffi.host_heap.{heap_arrays_owned_by_value, heap_release_sole_u32_array}
+use std.nogc_sync_mut.sffi.host_heap.{heap_arrays_owned_by_value, heap_release_sole_array, heap_release_sole_u32_array}
 use std.gpu.engine2d.backend_emu.{
     emu_draw_ellipse, emu_draw_ellipse_filled,
     emu_draw_arc, emu_draw_bezier,
@@ -857,7 +857,9 @@ impl RenderBackend for SoftwareBackend:
         # into one local surface that is stored back once: a 2896-row band
         # went from 4.2 s to 5 ms, a clipped 3600 x 3040 one from 239 s.
         val is_interp = heap_arrays_owned_by_value()
-        var buf: [u32] = []
+        # One element, not `[]`: compiled code never uses this local and gives it
+        # back below, and the release leaves empty arrays alone.
+        var buf: [u32] = [0u32]
         if not mask_active and is_interp:
             # Take the field (leave it empty) so `buf` is the only owner and the
             # first span write does not copy the whole surface either.
@@ -933,6 +935,10 @@ impl RenderBackend for SoftwareBackend:
             row = row + 1
         if not mask_active and is_interp:
             self.buf = buf
+        if not is_interp:
+            # Still the fresh element from above: only the interpreter rebinds it.
+            unsafe(capabilities: [ffi]):
+                heap_release_sole_u32_array(buf)
 
     me blit_image(x: i32, y: i32, w: i32, h: i32, pixels: [u32]):
         """Compatibility alias used by SIMD integration tests."""
@@ -1014,8 +1020,6 @@ impl RenderBackend for SoftwareBackend:
         val rect_count = rects.len() / 4
         if rect_count <= 0:
             return self.mirror
-        var mir = self.mirror
-        self.mirror = []
         var r = 0
         while r < rect_count:  # cpu-lane-loop-ok: walks the damage-rect list (4 ints per rect), bounded by rect count, not pixels
             val o = r * 4
@@ -1024,14 +1028,30 @@ impl RenderBackend for SoftwareBackend:
             val rw = rects[o + 2]
             val rh = rects[o + 3]
             if rw > 0 and rh > 0:
-                var row = 0
-                while row < rh:  # cpu-lane-loop-ok: one native write_span memcpy per damaged-rect row
-                    val base = ((ry + row) * self.w + rx).to_i64()
-                    mir.write_span(self.buf, base, base, rw.to_i64())
-                    row = row + 1
+                self._copy_rect_to_mirror(rx, ry, rw, rh)
             r = r + 1
-        self.mirror = mir
         self.mirror
+
+    # One damaged rect of the surface into the already-sized mirror.
+    me _copy_rect_to_mirror(rx: i32, ry: i32, rw: i32, rh: i32):
+        var row = 0
+        if not heap_arrays_owned_by_value():
+            # Compiled: write through the field; a local bound from it would
+            # be a copy of the surface that nothing frees.
+            while row < rh:  # cpu-lane-loop-ok: one native write_span memcpy per damaged-rect row
+                val base = ((ry + row) * self.w + rx).to_i64()
+                self.mirror.write_span(self.buf, base, base, rw.to_i64())
+                row = row + 1
+            return
+        # Interpreter: a span write into a field copies the whole array, so
+        # take the mirror, write, put it back.
+        var mir = self.mirror
+        self.mirror = []
+        while row < rh:  # cpu-lane-loop-ok: one write_span per damaged-rect row
+            val base = ((ry + row) * self.w + rx).to_i64()
+            mir.write_span(self.buf, base, base, rw.to_i64())
+            row = row + 1
+        self.mirror = mir
 
     me invalidate_damage_mirror():
         """Mark the frame-persistent mirror stale; the next damaged read reseeds in place."""
@@ -1418,15 +1438,28 @@ impl RenderBackend for SoftwareBackend:
         # `buf` is public and may be supplied as the source array.  Preserve
         # the emulation path's snapshot-before-write semantics whenever the
         # source shape could cover this framebuffer; other source lengths
-        # cannot alias `self.buf`.
-        var source_pixels = pixels
-        if src_count == self.buf.len().to_i64():
-            var snapshot: [u32] = [0u32; src_count]
-            var source_i: i64 = 0
-            while source_i < src_count:
-                snapshot[source_i] = pixels[source_i]
-                source_i = source_i + 1
-            source_pixels = snapshot
+        # cannot alias `self.buf`. Any other image is read where it is: a
+        # local bound from it would be a copy that nothing frees.
+        if src_count != self.buf.len().to_i64():
+            self._draw_image_scaled_rows(dst_x, dst_y, dst_w, dst_h, src_w, src_h, pixels)
+            return
+        var snapshot: [u32] = [0u32; src_count]
+        snapshot.write_span(pixels, 0, 0, src_count)
+        self._draw_image_scaled_rows(dst_x, dst_y, dst_w, dst_h, src_w, src_h, snapshot)
+        unsafe(capabilities: [ffi]):
+            heap_release_sole_u32_array(snapshot)
+
+    # The rows of one scaled image whose size `draw_image_scaled` has checked.
+    me _draw_image_scaled_rows(dst_x: i32, dst_y: i32, dst_w: i32, dst_h: i32, src_w: i32, src_h: i32, source_pixels: [u32]):
+        var dy0_64: i64 = 0
+        if dst_y < 0:
+            dy0_64 = 0 - dst_y.to_i64()
+        var dy1_64 = dst_h.to_i64()
+        val surface_end = self.h.to_i64() - dst_y.to_i64()
+        if dy1_64 > surface_end:
+            dy1_64 = surface_end
+        if dy0_64 >= dy1_64:
+            return
 
         # Precompute horizontal nearest-neighbour indices once and stream one
         # reusable row through draw_image.  The emulation path materialized
@@ -1438,17 +1471,6 @@ impl RenderBackend for SoftwareBackend:
         while dx < dst_w:
             src_x[dx] = (dx.to_i64() * src_w.to_i64() / dst_w.to_i64()) as i32
             dx = dx + 1
-        var dy0_64: i64 = 0
-        if dst_y < 0:
-            dy0_64 = 0 - dst_y.to_i64()
-        var dy1_64 = dst_h.to_i64()
-        val surface_end = self.h.to_i64() - dst_y.to_i64()
-        if dy1_64 > surface_end:
-            dy1_64 = surface_end
-        if dy0_64 < 0: dy0_64 = 0
-        if dy1_64 > dst_h.to_i64(): dy1_64 = dst_h.to_i64()
-        if dy0_64 >= dy1_64:
-            return
         var dy = dy0_64 as i32
         var last_sy: i32 = -1
         while dy < (dy1_64 as i32):
@@ -1462,6 +1484,10 @@ impl RenderBackend for SoftwareBackend:
                 last_sy = sy
             self.draw_image(dst_x, dst_y + dy, dst_w, 1, row_pixels)
             dy = dy + 1
+        # Both are fresh here and `draw_image` copies its pixels.
+        unsafe(capabilities: [ffi]):
+            heap_release_sole_u32_array(row_pixels)
+            heap_release_sole_array(src_x)
 
     me draw_triangle_outline(x1: i32, y1: i32, x2: i32, y2: i32, x3: i32, y3: i32, color: u32, thickness: i32):
         emu_draw_triangle_outline(self, x1, y1, x2, y2, x3, y3, color, thickness)
@@ -1959,13 +1985,18 @@ impl SoftwareBackend:
             self._fill_prov_large
         if provider != KERNEL_PROVIDER_SCALAR: 1 else: 0
 
-    me _sw_ensure_fill_memo(count: i32, color: u32, lookups: i64) -> [u32]:
-        var cached = self._fill_memo_span
-        if cached.len() < count or cached[0] != color:
-            cached = [color; count]
-            self._fill_memo_span = cached
-            self._fill_memo_lookups = lookups
-        cached
+    # Makes `_fill_memo_span` start with `count` pixels of `color`. Callers
+    # pass the field on: a local bound from it would be a copy of the row that
+    # nothing frees.
+    me _sw_ensure_fill_memo(count: i32, color: u32, lookups: i64):
+        if self._fill_memo_span.len() >= count and self._fill_memo_span[0] == color:
+            return
+        # The field is the only holder: it is set here alone and its readers
+        # copy it into the surface before they return.
+        unsafe(capabilities: [ffi]):
+            heap_release_sole_u32_array(self._fill_memo_span)
+        self._fill_memo_span = [color; count]
+        self._fill_memo_lookups = lookups
 
     me sw_fill_raw_span(offset: i32, raw_count: i32, color: u32):
         val count = _span_safe_count(self.buf.len(), offset, raw_count)
@@ -1978,8 +2009,8 @@ impl SoftwareBackend:
             # Fill directly into self.buf without per-scanline span_batch_new(1)
             # or [0u32; count] scratch allocations.
             if count >= 32:
-                val cached = self._sw_ensure_fill_memo(count, color, lookups)
-                self.sw_buf_write_span(cached, offset as i64, 0, count as i64)
+                self._sw_ensure_fill_memo(count, color, lookups)
+                self.sw_buf_write_span(self._fill_memo_span, offset as i64, 0, count as i64)
                 return
             var simd_i = 0
             while simd_i < count:
@@ -2037,8 +2068,8 @@ impl SoftwareBackend:
                 record_simd_fill_hit()
                 hit_row = hit_row + 1
             self.simd_batch_hits = self.simd_batch_hits + lookups * ((end_y - start_y) as i64)
-            val cached = self._sw_ensure_fill_memo(count, color, lookups)
-            self._sw_write_rect_rows(cached, start_x, start_y, end_y, count)
+            self._sw_ensure_fill_memo(count, color, lookups)
+            self._sw_write_rect_rows(self._fill_memo_span, start_x, start_y, end_y, count)
             return
         # A fresh local the borrowing `me` call only lends: released at the
         # list end (todo 878). A `var span: [u32] = []` later aliased to
