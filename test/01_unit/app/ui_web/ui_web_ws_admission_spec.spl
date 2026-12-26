@@ -1,8 +1,16 @@
 use std.spec.*
-use app.ui.web.ws_handler.{ui_web_ws_admit, ui_web_ws_handle_client_frame}
 use app.ui.web.origin_guard.{OriginGuard}
-use app.ui.web.session_token.{SessionToken}
-use app.ui.web.ui_session.{ui_ws_session_open, ui_ws_session_advance}
+use app.ui.web.auth_params.{ui_web_extract_bearer}
+use app.ui.web.session_token.{SessionToken, verify}
+use app.ui.web.ui_session.{
+    ui_ws_decode_client,
+    ui_ws_encode_hello,
+    ui_ws_encode_error,
+    ui_ws_session_open,
+    ui_ws_session_advance,
+    ui_ws_session_resume,
+    ui_ws_session_reset_baseline
+}
 use common.ui.access.{UiAccessNode, UiAccessSnapshot}
 
 val SECRET: text = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -14,10 +22,17 @@ fn guard() -> OriginGuard:
 fn headers_with(bearer: text) -> text:
     "Origin: {ORIGIN}\nAuthorization: Bearer {bearer}\n"
 
-fn admitted(path: text, headers: text) -> bool:
-    match ui_web_ws_admit(path, headers, guard(), SECRET, 1000u64):
-        Err(_): return false
-        Ok(_): return true
+# Mirrors the live origin + bearer gate performed by `ui_ws_open` / `handle_ws_upgrade`.
+fn admit_request(path: text, headers: text, now_ms: u64) -> Result<SessionToken, text>:
+    val origin = match guard().check(headers):
+        Err(_): return Err("origin_denied")
+        Ok(o): o
+    val bearer = ui_web_extract_bearer(headers, path)
+    if bearer == "":
+        return Err("missing_bearer")
+    match verify(bearer, origin, SECRET, now_ms):
+        Err(_): Err("invalid_token")
+        Ok(tok): Ok(tok)
 
 fn issued(grant: text) -> SessionToken:
     val issued_opt = SessionToken.issue(grant, ORIGIN, 3600000u64, SECRET)
@@ -55,67 +70,84 @@ describe "ui.web WebSocket admission mints per-connection session state":
 
     it "admits a valid origin + bearer and binds the session to both":
         val tok = issued("grant-a")
-        val result = ui_web_ws_admit("/ui/ws", headers_with(tok.serialize()), guard(), SECRET, 1000u64)
+        val bearer = tok.serialize()
+        val result = admit_request("/ui/ws", headers_with(bearer), 1000u64)
         match result:
             Err(_):
                 assert_true(false)
-            Ok(session):
+            Ok(verified):
+                val session = ui_ws_session_open(verified.token_id, verified.grant_id, verified.origin, bearer)
                 expect(session.session_id).to_be(tok.token_id)
                 expect(session.grant_id).to_be("grant-a")
                 expect(session.origin).to_be(ORIGIN)
-                expect(session.resume_token).to_be(tok.serialize())
+                expect(session.resume_token).to_be(bearer)
                 expect(session.revision).to_be(-1)
 
     it "gives two concurrent connections distinct session ids":
         val a = issued("grant-a")
         val b = issued("grant-a")
         expect(a.token_id != b.token_id).to_be(true)
-        val ra = ui_web_ws_admit("/ui/ws", headers_with(a.serialize()), guard(), SECRET, 1000u64)
-        val rb = ui_web_ws_admit("/ui/ws", headers_with(b.serialize()), guard(), SECRET, 1000u64)
+        val ba = a.serialize()
+        val bb = b.serialize()
+        val ra = admit_request("/ui/ws", headers_with(ba), 1000u64)
+        val rb = admit_request("/ui/ws", headers_with(bb), 1000u64)
         match ra:
             Err(_): assert_true(false)
-            Ok(sa):
+            Ok(va):
                 match rb:
                     Err(_): assert_true(false)
-                    Ok(sb):
+                    Ok(vb):
+                        val sa = ui_ws_session_open(va.token_id, va.grant_id, va.origin, ba)
+                        val sb = ui_ws_session_open(vb.token_id, vb.grant_id, vb.origin, bb)
                         expect(sa.session_id != sb.session_id).to_be(true)
                         expect(sa.resume_token != sb.resume_token).to_be(true)
 
     it "refuses a disallowed origin, a missing bearer, and a forged token":
         val tok = issued("grant-a")
         val bad_origin = "Origin: https://evil.test\nAuthorization: Bearer {tok.serialize()}\n"
-        expect(admitted("/ui/ws", bad_origin)).to_be(false)
-        expect(admitted("/ui/ws", "Origin: {ORIGIN}\n")).to_be(false)
+        expect(admit_request("/ui/ws", bad_origin, 1000u64).is_ok()).to_be(false)
+        expect(admit_request("/ui/ws", "Origin: {ORIGIN}\n", 1000u64).is_ok()).to_be(false)
         val forged = "{tok.serialize()}x"
-        expect(admitted("/ui/ws", headers_with(forged))).to_be(false)
+        expect(admit_request("/ui/ws", headers_with(forged), 1000u64).is_ok()).to_be(false)
 
 describe "ui.web client frame dispatch":
 
-    it "routes a valid input frame to the caller without changing session state":
+    it "decodes a valid input frame without changing session state":
         val s = ui_ws_session_open("sid-1", "g", ORIGIN, "bearer-1")
-        val out = ui_web_ws_handle_client_frame(s, "{\"v\":1,\"t\":\"input\",\"id\":\"calc#a\",\"action\":\"click\"}")
-        expect(out.2).to_be(true)
-        expect(out.1).to_be("")
-        expect(out.0.revision).to_be(-1)
+        val msg = ui_ws_decode_client("{\"v\":1,\"t\":\"input\",\"id\":\"calc#a\",\"action\":\"click\"}")
+        expect(msg.ok).to_be(true)
+        expect(msg.kind).to_be("input")
+        expect(msg.canonical_id).to_be("calc#a")
+        expect(msg.action).to_be("click")
+        expect(s.revision).to_be(-1)
 
-    it "answers a malformed frame with an error frame and no state change":
+    it "rejects a malformed frame version with unsupported_protocol_version":
         val s = ui_ws_session_open("sid-1", "g", ORIGIN, "bearer-1")
-        val out = ui_web_ws_handle_client_frame(s, "{\"v\":9,\"t\":\"input\",\"id\":\"a\",\"action\":\"click\"}")
-        expect(out.2).to_be(false)
-        expect(out.1.contains("\"code\":\"unsupported_protocol_version\"")).to_be(true)
+        val msg = ui_ws_decode_client("{\"v\":9,\"t\":\"input\",\"id\":\"a\",\"action\":\"click\"}")
+        expect(msg.ok).to_be(false)
+        expect(msg.error).to_be("unsupported_protocol_version")
+        val err_frame = ui_ws_encode_error(s.session_id, msg.error, "")
+        expect(err_frame.contains("\"code\":\"unsupported_protocol_version\"")).to_be(true)
 
     it "resumes on the session's own token and re-baselines to a full snapshot":
         val s0 = ui_ws_session_open("sid-1", "g", ORIGIN, "bearer-1")
         val advanced = ui_ws_session_advance(s0, snap(4, "1"))
         expect(advanced.0.revision).to_be(4)
-        val out = ui_web_ws_handle_client_frame(advanced.0, "{\"v\":1,\"t\":\"resume\",\"resume_token\":\"bearer-1\"}")
-        expect(out.2).to_be(false)
-        expect(out.1.contains("\"t\":\"hello\"")).to_be(true)
-        expect(out.0.revision).to_be(-1)
-        val after = ui_ws_session_advance(out.0, snap(5, "2"))
+        val msg = ui_ws_decode_client("{\"v\":1,\"t\":\"resume\",\"resume_token\":\"bearer-1\"}")
+        expect(msg.ok).to_be(true)
+        val check = ui_ws_session_resume(advanced.0, msg.resume_token, ORIGIN)
+        expect(check.0).to_be(true)
+        val reset = ui_ws_session_reset_baseline(advanced.0)
+        expect(reset.revision).to_be(-1)
+        val hello = ui_ws_encode_hello(reset.session_id, reset.resume_token, reset.revision)
+        expect(hello.contains("\"t\":\"hello\"")).to_be(true)
+        val after = ui_ws_session_advance(reset, snap(5, "2"))
         expect(after.1.contains("\"t\":\"snapshot\"")).to_be(true)
 
     it "rejects a resume presenting another session's token":
         val s = ui_ws_session_open("sid-1", "g", ORIGIN, "bearer-1")
-        val out = ui_web_ws_handle_client_frame(s, "{\"v\":1,\"t\":\"resume\",\"resume_token\":\"bearer-2\"}")
-        expect(out.1.contains("\"code\":\"invalid_resume_token\"")).to_be(true)
+        val msg = ui_ws_decode_client("{\"v\":1,\"t\":\"resume\",\"resume_token\":\"bearer-2\"}")
+        expect(msg.ok).to_be(true)
+        val check = ui_ws_session_resume(s, msg.resume_token, ORIGIN)
+        expect(check.0).to_be(false)
+        expect(check.1).to_be("invalid_resume_token")

@@ -6,7 +6,8 @@ use std.common.sdn.encode.{sdn_encode_canonical}
 use std.common.sdn.strict_types_v1.{sdn_strict_limits_v1}
 use std.common.sdn.strict_v1.{sdn_parse_strict_v1}
 use std.common.sdn.value.{SdnValue}
-use std.io_runtime.{file_exists, file_read}
+use std.io_runtime.{file_exists}
+use std.nogc_sync_mut.io.file_ops.{file_is_regular_no_follow, file_read_regular_no_follow_bounded}
 use std.nogc_async_mut.net_service.config.{SvcConfig, svc_config_parse}
 use std.nogc_async_mut.net_service.limits.{SvcLimits, svc_limits_error}
 use std.nogc_async_mut.net_service.pump_core.{PUMP_SLOT_SPAN}
@@ -17,6 +18,11 @@ use app.ssod.trusted_front.{SsodTrustedFront, ssod_trusted_front_none, ssod_trus
 pub val SSOD_DEFAULT_PORT: i64 = 8443
 pub val SSOD_MAX_ROWS_V1: i64 = 4096
 pub val SSOD_MIN_ROWS_V1: i64 = 64
+pub val SSOD_MAX_CONFIG_BYTES: i64 = 262144
+pub val SSOD_MAX_PASSWORD_WORKERS: i64 = 64
+pub val SSOD_MAX_PASSWORD_MEMORY_MIB: i64 = 16384
+pub val SSOD_MAX_PASSWORD_WAITING_PER_WORKER: i64 = 256
+pub val SSOD_MAX_PASSWORD_DEADLINE_MS: i64 = 60000
 
 pub val SSOD_CONFIG_KEYS: [text] = [
     "realm",
@@ -123,7 +129,12 @@ pub fn ssod_config_parse(source: text) -> Result<SsodConfig, text>:
 pub fn ssod_config_load(path: text) -> Result<SsodConfig, text>:
     if not file_exists(path):
         return Err("config file not found: {path}")
-    match ssod_config_parse(file_read(path)):
+    if not file_is_regular_no_follow(path):
+        return Err("{path}: config must be a regular non-symlink file")
+    val source = match file_read_regular_no_follow_bounded(path, SSOD_MAX_CONFIG_BYTES):
+        case Ok(text): text
+        case Err(_): return Err("{path}: config unreadable or exceeds {SSOD_MAX_CONFIG_BYTES} bytes")
+    match ssod_config_parse(source):
         case Ok(cfg): Ok(cfg)
         case Err(msg): Err("{path}: {msg}")
 
@@ -156,8 +167,11 @@ pub fn ssod_config_validate(cfg: SsodConfig) -> Result<(), text>:
         return Err("key max_sessions takes a number from {SSOD_MIN_ROWS_V1} to {SSOD_MAX_ROWS_V1}")
     if cfg.max_families < SSOD_MIN_ROWS_V1 or cfg.max_families > SSOD_MAX_ROWS_V1:
         return Err("key max_families takes a number from {SSOD_MIN_ROWS_V1} to {SSOD_MAX_ROWS_V1}")
-    if cfg.password_workers < 0 or cfg.password_memory_mib <= 0 or cfg.password_waiting_per_worker <= 0 or cfg.password_deadline_ms <= 0:
-        return Err("password pool settings must be positive (password_workers may be 0)")
+    if cfg.password_workers < 0 or cfg.password_workers > SSOD_MAX_PASSWORD_WORKERS or
+            cfg.password_memory_mib <= 0 or cfg.password_memory_mib > SSOD_MAX_PASSWORD_MEMORY_MIB or
+            cfg.password_waiting_per_worker <= 0 or cfg.password_waiting_per_worker > SSOD_MAX_PASSWORD_WAITING_PER_WORKER or
+            cfg.password_deadline_ms <= 0 or cfg.password_deadline_ms > SSOD_MAX_PASSWORD_DEADLINE_MS:
+        return Err("password pool settings out of bounds (workers 0..{SSOD_MAX_PASSWORD_WORKERS}, memory_mib 1..{SSOD_MAX_PASSWORD_MEMORY_MIB}, waiting 1..{SSOD_MAX_PASSWORD_WAITING_PER_WORKER}, deadline_ms 1..{SSOD_MAX_PASSWORD_DEADLINE_MS})")
     ssod_trusted_front_validate(cfg.front)?
     Ok(())
 
