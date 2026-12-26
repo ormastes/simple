@@ -1,6 +1,7 @@
 # Complete-body read-only HM/frontend/visibility consumer shared by retained
 # driver and owned archive leases. No CompileContext/driver orchestration.
 use compiler.hir.hir_types.{HirModule}
+use compiler.hir.return_type_interface_v1.{rti_declared_return_v1}
 use compiler.driver.driver_typecheck_severity.{TypecheckPassSeverity}
 use compiler.types.type_infer_types.{HmInferContext, HmProjectTypeLayerV1, TypeInferError}
 use compiler.hir.hir.{HirType, HirTypeKind}
@@ -131,12 +132,11 @@ fn _span_key_v1(t: HirType) -> text:
 
 # Bootstrap HIR lowering (SIMPLE_BOOTSTRAP) erases a declared return such as
 # `-> fn()` to the builtin i64 return ABI, stamped with the FUNCTION's span
-# (bootstrap_builtin_return_type in declaration_lowering.spl); a written
-# `-> i64` keeps its annotation span. HM checks the body against that erased
-# slot, so `return some_fn` reads as fn-value-into-i64. That is an artifact of
-# the lowering, not a data slot the program wrote: key those returns so the
-# mandatory gate leaves them at pass severity (bug
-# bootstrap_erased_fn_return_trips_fn_value_gate_2026-12-16).
+# (bootstrap_builtin_return_type in declaration_lowering.spl). Non-extern
+# written `-> i64` returns also take that ABI span, so consult
+# `rti_declared_return_v1` to recover the written declaration: only returns
+# whose declared type is NOT a plain data slot are exempt from the mandatory
+# fn-value gate (bug bootstrap_erased_fn_return_trips_fn_value_gate_2026-12-16).
 pub fn bootstrap_erased_return_keys_v1(m: HirModule) -> Dict<text, bool>:
     var keys: Dict<text, bool> = {}
     for f in m.functions.values():
@@ -144,7 +144,9 @@ pub fn bootstrap_erased_return_keys_v1(m: HirModule) -> Dict<text, bool>:
             case HirTypeKind.Int(bits, signed):
                 val fn_key = "{f.span.start}:{f.span.end}:{f.span.line}:{f.span.col}"
                 if bits == 64 and signed and _span_key_v1(f.return_type) == fn_key:
-                    keys[fn_key] = true
+                    val declared = rti_declared_return_v1(m, f)
+                    if not typecheck_type_is_plain_data_v1(declared):
+                        keys[fn_key] = true
             case _: pass
     keys
 

@@ -468,3 +468,49 @@ describe "text accumulator release (TODO 510)":
         expect(tar_site_reachable(successors, sites, 7, 0, 0)).to_equal(true)
         expect(successors.get(0) ?? []).to_equal([1])
         expect(successors.get(1) ?? []).to_equal([2])
+
+    it "keeps succ_of list lengths invariant across repeated forward, backward, cyclic, and unreachable queries":
+        # Prevention for text_accum_release_walk_grows_cfg_2026-12-24:
+        # `var work = succ_of.get(block_id) ?? []` mutated the graph's own
+        # successor list natively, growing linearly forward and exponentially
+        # backward. Verify every block's successor list length and contents
+        # remain invariant across repeated queries in both orders and with cycles.
+        var succ_of: Dict<i64, [i64]> = {}
+        var expected_lens: Dict<i64, i64> = {}
+        var b = 0
+        while b < 12:
+            if b < 11:
+                succ_of[b] = [b + 1]
+                expected_lens[b] = 1
+            else:
+                # Back edge forming a cycle back to block 2.
+                succ_of[b] = [2]
+                expected_lens[b] = 1
+            b = b + 1
+        # Unreachable island block 20 -> 21.
+        succ_of[20] = [21]
+        expected_lens[20] = 1
+        succ_of[21] = []
+        expected_lens[21] = 0
+        val sites = [TarSite(block_id: 11, index: 2, local_id: 9)]
+        # Backward order (exponential growth trigger in the buggy version).
+        var q = 11
+        while q >= 0:
+            expect(tar_site_reachable(succ_of, sites, 9, q, 0)).to_equal(true)
+            q = q - 1
+        # Forward order + unreachable island queries.
+        q = 0
+        while q < 12:
+            expect(tar_site_reachable(succ_of, sites, 9, q, 0)).to_equal(true)
+            q = q + 1
+        expect(tar_site_reachable(succ_of, sites, 9, 20, 0)).to_equal(false)
+        expect(tar_site_reachable(succ_of, sites, 9, 21, 0)).to_equal(false)
+        # Every successor list must retain its exact original length and edges.
+        b = 0
+        while b < 12:
+            val edges = succ_of.get(b) ?? []
+            expect(edges.len()).to_equal(expected_lens[b])
+            expect(edges[0]).to_equal(if b < 11: b + 1 else: 2)
+            b = b + 1
+        expect((succ_of.get(20) ?? []).len()).to_equal(1)
+        expect((succ_of.get(21) ?? []).len()).to_equal(0)
