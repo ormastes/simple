@@ -245,6 +245,20 @@ describe "PumpCore connection limits":
         core.finish(id(2), "test", 0)
         expect(core.accepted(1, 0, 0, "10.0.0.7:1", "10.0.0.9:22", 0)).to_equal(5 * PUMP_SLOT_SPAN + 1)
 
+    it "makes no new place when the memory budget is used up, but gives a free one again":
+        var core = new_core()
+        expect(core.accepted(1, 0, 0, "10.0.0.1:1", "l", 0)).to_equal(id(1))
+        core.memory_full = true
+        core.take_ops()
+        expect(core.accepted(1, 0, 0, "10.0.0.2:1", "l", 0)).to_equal(0)
+        expect(audit_reasons(core.take_ops())).to_equal(["open/denied/memory_budget"])
+        core.finish(id(1), "test", 0)
+        expect(core.accepted(1, 0, 0, "10.0.0.2:1", "l", 0) > 0).to_equal(true)
+        # Below the budget again: new places are made as before.
+        expect(core.accepted(1, 0, 0, "10.0.0.3:1", "l", 0)).to_equal(0)
+        core.memory_full = false
+        expect(core.accepted(1, 0, 0, "10.0.0.3:1", "l", 0) > 0).to_equal(true)
+
     it "bounds the audit entries a connection flood can cause and reports the rest":
         var core = new_core()
         core.accepted(1, 0, 0, "10.0.0.1:1", "l", 0)
@@ -406,6 +420,41 @@ describe "PumpCore data flow":
         expect(_log.contains("bytes 1 3")).to_equal(false)
         core.tick(11)
         expect(_log.contains("bytes 1 3")).to_equal(true)
+
+    it "serves input that was put by in the middle of a round once, when its result comes or before":
+        var core = new_core()
+        core.accepted(1, 0, 0, "10.0.0.1:1", "l", 0)
+        core.accepted(1, 0, 0, "10.0.0.2:1", "l", 0)
+        _log.clear()
+        core.stash(id(1), [70u8, 1u8, 2u8])
+        core.stash(id(2), [70u8, 1u8])
+        expect(_log).to_equal([])
+        core.received(id(1), [], 1)
+        # A finished write of the same client can come first.
+        core.settle(id(2), 1)
+        core.received(id(2), [], 1)
+        expect(_log).to_equal(["bytes 1 3", "bytes 2 2"])
+        # Both read on.
+        core.received(id(1), [70u8], 2)
+        expect(_log.len()).to_equal(3)
+
+    it "reads nothing more from a paused client while its input is put by":
+        var core = new_core()
+        core.accepted(1, 0, 0, "10.0.0.1:1", "l", 0)
+        core.received(id(1), [80u8], 1)
+        core.take_ops()
+        # The one receive that was in flight fills the whole buffer.
+        core.stash(id(1), [70u8; 65536])
+        core.received(id(1), [], 1)
+        core.settle(id(1), 2)
+        expect(core.conns[0].held.len()).to_equal(65536)
+        for op in core.take_ops():
+            match op:
+                case PumpOp.Recv(_, _): fail("asked for more input")
+                case _: pass_do_nothing
+        # More than the buffer is refused, never added.
+        core.stash(id(1), [70u8])
+        expect(core.conns[0].held.len()).to_equal(65536)
 
     it "closes after max_auth_attempts failures and audits each":
         var core = new_core()
