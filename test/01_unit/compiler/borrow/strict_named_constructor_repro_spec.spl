@@ -1,0 +1,99 @@
+# @cover src/compiler/55.borrow/borrow_check/hir_ownership.spl
+# @cover src/compiler/55.borrow/borrow_check/hir_ownership_expr.spl
+# @cover src/compiler/55.borrow/borrow_check/hir_ownership_facts.spl
+# @req AC-OWN-01
+"""Repro spec for `strict_nogc_refuses_constructor_with_named_argument_2026-12-24`.
+
+In `@no_gc(strict)` mode, struct and class constructor calls with named
+arguments (`Point(x: 4)`, `Cell(y: 9)`, reordered named args, default/optional
+fields, imported constructors) must bind cleanly to exact field slots and
+consume owning field arguments without false NOGC-HIR-001 rejections.
+"""
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_modes.{CompileMode}
+use compiler.common.driver_core_types.{SourceFile, driver_core_compile_options_default}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_types.{HirModule}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{ModuleSurfacesByName}
+use compiler.driver.driver_hir_pipeline_support.{driver_admit_nogc_param_effects_v1}
+use compiler.driver.driver_types.{CompileContext}
+use compiler.borrow.borrow_check.hir_ownership.{check_hir_ownership_module_v1, check_hir_ownership_with_live_providers_v1}
+use compiler.semantics.param_effects.ownership_source_authority.{ownership_provider_index_v1}
+use test.helpers.module_surface_owner_fixture.{module_surfaces_from_test_modules}
+
+fn _lower_strict_module(source: text, name: text) -> HirModule:
+    val path = "testdata/{name}.spl"
+    val parsed = parse_full_frontend(source, path, name, Logger(level: 0))
+    expect(parsed.nogc_strict).to_equal(true)
+    val row = SourceFile(path: path, content: source, module_name: name)
+    var modules: Dict<text, ParserModule> = {}
+    modules[name] = parsed
+    val registry = module_surfaces_from_test_modules(modules, [row]).unwrap()
+    var lowering = HirLowering.with_filename(path)
+    lowering.module_surfaces = registry
+    val lowered = lowering.lower_module(parsed)
+    expect(lowering.errors.len()).to_equal(0)
+    var options = driver_core_compile_options_default()
+    options.mode = CompileMode.Interpret
+    val ctx = CompileContext.create(options)
+    ctx.hir_modules[name] = lowered
+    ctx.validation_module_array = [lowered]
+    driver_admit_nogc_param_effects_v1(ctx, registry.surfaces)
+    expect(ctx.error_count_value).to_equal(0)
+    ctx.hir_modules[name]
+
+fn _strict_import_check(provider_src: text, consumer_src: text) -> [text]:
+    val p_parsed = parse_full_frontend(provider_src, "ctor_provider.spl", "ctor_provider", Logger(level: 0))
+    val c_parsed = parse_full_frontend(consumer_src, "ctor_consumer.spl", "ctor_consumer", Logger(level: 0))
+    val sources = [
+        SourceFile(path: "ctor_provider.spl", content: provider_src, module_name: "ctor_provider"),
+        SourceFile(path: "ctor_consumer.spl", content: consumer_src, module_name: "ctor_consumer")
+    ]
+    val registry = module_surfaces_from_test_modules({"ctor_provider": p_parsed, "ctor_consumer": c_parsed}, sources).unwrap()
+    var p_low = HirLowering.with_filename("ctor_provider.spl")
+    p_low.module_surfaces = registry
+    val p_hir = p_low.lower_module(p_parsed)
+    expect(p_low.errors.len()).to_equal(0)
+    var c_low = HirLowering.with_filename("ctor_consumer.spl")
+    c_low.module_surfaces = registry
+    val c_hir = c_low.lower_module(c_parsed)
+    expect(c_low.errors.len()).to_equal(0)
+    var options = driver_core_compile_options_default()
+    options.mode = CompileMode.Interpret
+    val ctx = CompileContext.create(options)
+    ctx.hir_modules = {"ctor_provider": p_hir, "ctor_consumer": c_hir}
+    ctx.validation_module_array = [p_hir, c_hir]
+    driver_admit_nogc_param_effects_v1(ctx, registry.surfaces)
+    expect(ctx.error_count_value).to_equal(0)
+    val providers = ownership_provider_index_v1(ctx.validation_module_array, ctx.nogc_source_authorities, 1000000)
+    expect(providers.errors.len()).to_equal(0)
+    check_hir_ownership_with_live_providers_v1(ctx.hir_modules["ctor_consumer"], 1000000, providers.modules)
+
+describe "strict @no_gc(strict) named constructor arguments (repro)":
+    it "accepts the exact bugclose_c1 repro fixture strict_named_constructor.spl":
+        val source = file_read("test/fixtures/repro/bugclose_c1/strict_named_constructor.spl")
+        val module = _lower_strict_module(source, "strict_named_ctor_fixture")
+        expect(check_hir_ownership_module_v1(module).join("\n")).to_equal("")
+
+    it "accepts named, positional, reordered, and mixed struct and class constructors":
+        val src = "@no_gc(strict)\nstruct Pair:\n    x: i64\n    y: i64\n\nclass Cell:\n    a: i64\n    b: i64 = 10\n    opt: i64?\n\nfn make_pair(n: i64) -> Pair:\n    Pair(x: n, y: n + 1)\n\nfn main() -> i64:\n    val p1 = Pair(x: 1, y: 2)\n    val p2 = Pair(y: 4, x: 3)\n    val p3 = Pair(5, y: 6)\n    val p4 = Pair(7, 8)\n    val p5 = make_pair(9)\n    val c1 = Cell(a: 1)\n    val c2 = Cell(a: 2, b: 3)\n    val c3 = Cell(a: 4, opt: Some(5))\n    p1.x + p2.y + p3.x + p4.y + p5.x + c1.a + c2.b + c3.a\n"
+        val module = _lower_strict_module(src, "strict_named_ctor_forms")
+        expect(check_hir_ownership_module_v1(module).join("\n")).to_equal("")
+
+    it "consumes an owning field argument in a named constructor and detects use-after-move":
+        val ok_src = "@no_gc(strict)\nstruct Holder:\n    values: [i64]\n\nfn main() -> i64:\n    val owner = [4, 5]\n    val h = Holder(values: owner)\n    h.values[0]\n"
+        val ok_mod = _lower_strict_module(ok_src, "strict_named_ctor_move_ok")
+        expect(check_hir_ownership_module_v1(ok_mod).join("\n")).to_equal("")
+        val bad_src = "@no_gc(strict)\nstruct Holder:\n    values: [i64]\n\nfn main() -> i64:\n    val owner = [4, 5]\n    val h = Holder(values: owner)\n    owner[0]\n"
+        val bad_mod = _lower_strict_module(bad_src, "strict_named_ctor_move_bad")
+        expect(check_hir_ownership_module_v1(bad_mod).join("\n")).to_contain("Use of moved value")
+
+    it "accepts imported public struct and class constructors with named arguments":
+        val provider = "@no_gc(strict)\npub struct Point:\n    x: i64\n    y: i64\n\npub class Box:\n    n: i64\n"
+        val consumer = "@no_gc(strict)\nuse ctor_provider.{Point, Box}\n\nfn main() -> i64:\n    val p = Point(y: 2, x: 1)\n    val b = Box(n: 3)\n    p.x + b.n\n"
+        expect(_strict_import_check(provider, consumer).join("\n")).to_equal("")

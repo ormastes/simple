@@ -1,4 +1,5 @@
 # Ordered typed-HIR expression events. Unmodeled strict ownership fails closed.
+use compiler.common.diagnostics.span.{Span}
 use compiler.hir.hir_definitions.{HirExpr, HirExprKind, HirCallArg, HirEnumPayload, HirIfArm}
 use compiler.hir.hir_types.{MethodResolution}
 use compiler.borrow.borrow_check.borrow_graph.{Place, PlaceBase}
@@ -92,7 +93,7 @@ fn hir_ownership_argument_v1(mut facts: HirOwnershipFactsV1, value: HirExpr, eff
         hir_ownership_expr_v1(facts, value, false)
 
 fn hir_ownership_call_args_v1(facts: HirOwnershipFactsV1, symbol: i64,
-        args: [HirCallArg], receiver: HirExpr?):
+        args: [HirCallArg], receiver: HirExpr?, call_span: Span):
     val saved_loans = facts.active_loans.len()
     var start_position = 0
     if val value = receiver:
@@ -101,7 +102,7 @@ fn hir_ownership_call_args_v1(facts: HirOwnershipFactsV1, symbol: i64,
         val recv_effect = if recv_effects.len() > 0: recv_effects[0] else: ""
         hir_ownership_argument_v1(facts, value, recv_effect)
         start_position = 1
-    hir_ownership_call_args_impl_v1(facts, symbol, args, start_position)
+    hir_ownership_call_args_impl_v1(facts, symbol, args, start_position, call_span)
     var restored_places: [Place] = []
     var restored_modes: [bool] = []
     var index = 0
@@ -113,29 +114,48 @@ fn hir_ownership_call_args_v1(facts: HirOwnershipFactsV1, symbol: i64,
     facts.exclusive_loans = restored_modes
 
 fn hir_ownership_call_args_impl_v1(facts: HirOwnershipFactsV1, symbol: i64,
-        args: [HirCallArg], start_position: i64):
+        args: [HirCallArg], start_position: i64, call_span: Span):
     var effects: [text] = []
     var names: [text] = []
+    val has_signature = facts.parameter_names.contains_key(symbol)
     if facts.effects.contains_key(symbol): effects = facts.effects[symbol]
-    if facts.parameter_names.contains_key(symbol): names = facts.parameter_names[symbol]
+    if has_signature: names = facts.parameter_names[symbol]
     var position = start_position
+    var saw_named = false
     var seen: Dict<i64, bool> = {}
     for argument in args:
         var slot = position
         if argument.has_name:
+            saw_named = true
             slot = -1
-            var index = 0
+            var match_count = 0
+            var index = start_position
             while index < names.len():
                 if not facts.reserve(argument.value.span): return
-                if names[index] == argument.name: slot = index
+                if names[index] == argument.name:
+                    slot = index
+                    match_count = match_count + 1
                 index = index + 1
-        if slot < 0 or seen.contains_key(slot):
+            if match_count != 1:
+                slot = -1
+        elif saw_named:
+            slot = -1
+        if slot < start_position or seen.contains_key(slot) or (has_signature and slot >= names.len()):
             facts.reject(argument.value.span, "call argument cannot bind one exact ownership contract slot")
             return
         seen[slot] = true
         val effect = if slot < effects.len(): effects[slot] else: ""
         hir_ownership_argument_v1(facts, argument.value, effect)
         position = position + 1
+    if facts.constructor_required.contains_key(symbol):
+        val required = facts.constructor_required[symbol]
+        var req_idx = start_position
+        while req_idx < required.len():
+            if not facts.reserve(call_span): return
+            if required[req_idx] and not seen.contains_key(req_idx):
+                facts.reject(call_span, "call argument cannot bind one exact ownership contract slot")
+                return
+            req_idx = req_idx + 1
 
 pub fn hir_ownership_expr_v1(facts: HirOwnershipFactsV1, expr: HirExpr, transfer: bool):
     if facts.current < 0 or facts.errors.len() > 0: return
@@ -244,11 +264,11 @@ fn hir_ownership_expr_impl_v1(facts: HirOwnershipFactsV1, expr: HirExpr, transfe
             if symbol < 0:
                 facts.reject(expr.span, "indirect callable lacks checked ownership identity")
             else:
-                hir_ownership_call_args_v1(facts, symbol, args, None)
+                hir_ownership_call_args_v1(facts, symbol, args, None, expr.span)
         case HirExprKind.MethodCall(receiver, _, args, resolution):
-            hir_ownership_call_args_v1(facts, hir_ownership_method_symbol_v1(resolution), args, Some(receiver))
+            hir_ownership_call_args_v1(facts, hir_ownership_method_symbol_v1(resolution), args, Some(receiver), expr.span)
         case HirExprKind.StaticCall(_, _, args, resolution):
-            hir_ownership_call_args_v1(facts, hir_ownership_method_symbol_v1(resolution), args, None)
+            hir_ownership_call_args_v1(facts, hir_ownership_method_symbol_v1(resolution), args, None, expr.span)
         case HirExprKind.ExistsCheck(value) | HirExprKind.TypeTest(value, _):
             hir_ownership_expr_v1(facts, value, false)
         case HirExprKind.Cast(value, _) | HirExprKind.As(value, _) | HirExprKind.ConvertCall(value, _):

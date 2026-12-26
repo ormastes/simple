@@ -1,0 +1,116 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/70.backend/backend/interpreter_optional.spl
+# @cover src/compiler/10.frontend/core/interpreter/eval.spl
+# @req REQ-SSPEC-UNIT
+"""Prevention spec for `unit_cast_between_different_underlying_types_accepted_2026-12-25`.
+
+Guards exact-type acceptance (same-width integers/floats, same-underlying unit-to-unit,
+same-unit identity, constrained units with matching underlying type, unwrapping non-scalar
+newtypes back to their underlying type) and refusal of bool/text/scalar mismatches.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.frontend.core.interpreter.mod.{core_interpret}
+use compiler.frontend.core.interpreter.value.{val_to_text}
+use compiler.frontend.core.interpreter.eval.{eval_get_error}
+
+val UNITS: text = r"""
+unit Dist: i64
+unit Len: i64
+unit Small: i32
+unit Big: u64
+unit Gain: f32
+unit Flag: bool
+unit Port: i64 as pt in 1..=65535
+unit SmallPort: u16 as spt in 1..=65535
+newtype Label = text
+struct Point:
+    x: i64
+newtype WrapPoint = Point
+newtype WrapPoint2 = Point
+"""
+
+fn hir_interp(source: text) -> text:
+    val module = parse_full_frontend(source, "unit_cast_prev.spl", "unit_cast_prev", Logger(level: 0))
+    var lowering = HirLowering.with_filename("unit_cast_prev.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(BackendResult.Value(Value.Int(n))): "{n}"
+        case Ok(_): "other"
+        case Err(e): "ERR:" + e.message
+
+fn core_interp(source: text) -> text:
+    val result = core_interpret(source + "\n", "unit_cast_prev_core.spl")
+    val err = eval_get_error()
+    if err != "": "ERR:" + err else: val_to_text(result)
+
+fn mir_refusal(source: text) -> text:
+    val module = parse_full_frontend(source, "unit_cast_prev_mir.spl", "unit_cast_prev_mir", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("unit_cast_prev_mir.spl")
+    val hir = hir_lowering.lower_module(module)
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val _mir = mir_lowering.lower_module(hir)
+    for error in mir_lowering.errors:
+        if error.fatal:
+            return error.message
+    ""
+
+describe "unit cast exact underlying type boundaries (prevention)":
+    it "accepts exact-width scalar and same-underlying unit-to-unit casts":
+        val prog = UNITS + r"""
+fn check_exact(s: i32, b: u64, g: f32) -> text:
+    val d = 4 as Dist
+    val l = d as Len
+    val sm = s as Small
+    val bg = b as Big
+    val gn = g as Gain
+    val fl = true as Flag
+    val lb = "ok" as Label
+    val p1 = Point(x: 5) as WrapPoint
+    val p2 = p1 as WrapPoint2
+    val unwrapped = p2 as Point
+    "{l as i64} {sm as i32} {bg as u64} {gn as f32} {fl as bool} {lb as text} {unwrapped.x}"
+
+fn main() -> text:
+    check_exact(7, 9, 1.5)
+"""
+        expect(hir_interp(prog)).to_equal("4 7 9 1.5 true ok 5")
+        expect(mir_refusal(prog)).to_equal("")
+        expect(core_interp("unit Dist: i64\nunit Len: i64\n((4 as Dist) as Len) as i64")).to_equal("4")
+
+    it "enforces range checks when casting between same-underlying units into a constrained unit":
+        val ok_prog = UNITS + "\nfn main() -> text:\n    val p = (80 as Dist) as Port\n    \"\{p as i64\}\"\n"
+        val oob_prog = UNITS + "\nfn main() -> text:\n    val p = (70000 as Dist) as Port\n    \"\{p as i64\}\"\n"
+        val mismatch_prog = UNITS + "\nfn main() -> text:\n    val p = (80 as Dist) as SmallPort\n    \"\{p as i64\}\"\n"
+        expect(hir_interp(ok_prog)).to_equal("80")
+        expect(hir_interp(oob_prog)).to_contain("SPL-UNIT-005")
+        expect(hir_interp(mismatch_prog)).to_contain("ERR:cannot cast unit `Dist` to unit `SmallPort`: underlying types differ")
+        expect(mir_refusal(mismatch_prog)).to_contain("underlying types differ")
+        expect(core_interp("unit Dist: i64 as dd\nunit SmallPort: u16 as spt in 1..=65535\nDist(80) as SmallPort")).to_contain("ERR:cannot cast unit `Dist` to unit `SmallPort`: underlying types differ")
+
+    it "refuses bool, text, and integer cross-casts into mismatched units":
+        val bool_to_int = UNITS + "\nfn main() -> i64:\n    val d = true as Dist\n    0\n"
+        val int_to_bool = UNITS + "\nfn main() -> i64:\n    val f = 1 as Flag\n    0\n"
+        val int_to_text = UNITS + "\nfn main() -> i64:\n    val l = 1 as Label\n    0\n"
+        val text_to_int = UNITS + "\nfn main() -> i64:\n    val d = \"4\" as Dist\n    0\n"
+        expect(hir_interp(bool_to_int)).to_contain("ERR:")
+        expect(mir_refusal(bool_to_int)).to_contain("does not match underlying type")
+        expect(core_interp("unit Dist: i64\nval b = true\nb as Dist")).to_contain("ERR:cannot cast value to unit `Dist`")
+        expect(hir_interp(int_to_bool)).to_contain("ERR:")
+        expect(mir_refusal(int_to_bool)).to_contain("does not match underlying type")
+        expect(core_interp("unit Flag: bool\n1 as Flag")).to_contain("ERR:cannot cast value to unit `Flag`")
+        expect(hir_interp(int_to_text)).to_contain("ERR:")
+        expect(mir_refusal(int_to_text)).to_contain("does not match underlying type")
+        expect(core_interp("newtype Label = text\n1 as Label")).to_contain("ERR:cannot cast value to unit `Label`")
+        expect(hir_interp(text_to_int)).to_contain("ERR:")
+        expect(mir_refusal(text_to_int)).to_contain("does not match underlying type")
+        expect(core_interp("unit Dist: i64\nval s = \"4\"\ns as Dist")).to_contain("ERR:cannot cast value to unit `Dist`")

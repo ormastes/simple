@@ -1,0 +1,75 @@
+# @cover src/compiler/55.borrow/borrow_check/hir_ownership.spl
+# @cover src/compiler/55.borrow/borrow_check/hir_ownership_expr.spl
+# @req AC-OWN-01
+"""Prevention spec for `strict_nogc_refuses_constructor_with_named_argument_2026-12-24`.
+
+Verifies that strict ownership checking still fails closed on invalid
+constructor argument bindings: unknown field names, duplicate named fields,
+positional+named collisions, positional arguments after named arguments,
+excess positional arguments, missing required fields, and moving a short-view
+parameter into a constructor field.
+"""
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_modes.{CompileMode}
+use compiler.common.driver_core_types.{SourceFile, driver_core_compile_options_default}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_types.{HirModule}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.driver.driver_hir_pipeline_support.{driver_admit_nogc_param_effects_v1}
+use compiler.driver.driver_types.{CompileContext}
+use compiler.borrow.borrow_check.hir_ownership.{check_hir_ownership_module_v1}
+use test.helpers.module_surface_owner_fixture.{module_surfaces_from_test_modules}
+
+fn _strict_ownership_errors(body: text, name: text) -> text:
+    val path = "testdata/{name}.spl"
+    val source = "@no_gc(strict)\n" + body
+    val parsed = parse_full_frontend(source, path, name, Logger(level: 0))
+    val row = SourceFile(path: path, content: source, module_name: name)
+    var modules: Dict<text, ParserModule> = {}
+    modules[name] = parsed
+    val registry = module_surfaces_from_test_modules(modules, [row]).unwrap()
+    var lowering = HirLowering.with_filename(path)
+    lowering.module_surfaces = registry
+    val lowered = lowering.lower_module(parsed)
+    var options = driver_core_compile_options_default()
+    options.mode = CompileMode.Interpret
+    val ctx = CompileContext.create(options)
+    ctx.hir_modules[name] = lowered
+    ctx.validation_module_array = [lowered]
+    driver_admit_nogc_param_effects_v1(ctx, registry.surfaces)
+    if ctx.error_count_value > 0:
+        return ctx.errors.join("\n")
+    check_hir_ownership_module_v1(ctx.hir_modules[name]).join("\n")
+
+describe "strict @no_gc(strict) constructor slot validation (prevention)":
+    it "rejects an unknown field name in a struct or class constructor":
+        val s_err = _strict_ownership_errors("struct Point:\n    x: i64\n\nfn main() -> i64:\n    val p = Point(z: 4)\n    0\n", "ctor_unknown_struct")
+        expect(s_err).to_contain("cannot bind one exact ownership contract slot")
+        val c_err = _strict_ownership_errors("class Cell:\n    x: i64\n\nfn main() -> i64:\n    val c = Cell(missing: 4)\n    0\n", "ctor_unknown_class")
+        expect(c_err).to_contain("cannot bind one exact ownership contract slot")
+
+    it "rejects duplicate named field arguments and positional+named collisions":
+        val dup_err = _strict_ownership_errors("struct Point:\n    x: i64\n\nfn main() -> i64:\n    val p = Point(x: 1, x: 2)\n    0\n", "ctor_dup_named")
+        expect(dup_err).to_contain("cannot bind one exact ownership contract slot")
+        val mix_err = _strict_ownership_errors("struct Pair:\n    x: i64\n    y: i64\n\nfn main() -> i64:\n    val p = Pair(1, x: 2)\n    0\n", "ctor_dup_pos_named")
+        expect(mix_err).to_contain("cannot bind one exact ownership contract slot")
+
+    it "rejects positional arguments after named arguments":
+        val err = _strict_ownership_errors("struct Pair:\n    x: i64\n    y: i64\n\nfn main() -> i64:\n    val p = Pair(y: 2, 1)\n    0\n", "ctor_pos_after_named")
+        expect(err).to_contain("cannot bind one exact ownership contract slot")
+
+    it "rejects excess arguments and missing required fields (arity mismatch)":
+        val extra_err = _strict_ownership_errors("struct Point:\n    x: i64\n\nfn main() -> i64:\n    val p = Point(1, 2)\n    0\n", "ctor_too_many")
+        expect(extra_err).to_contain("cannot bind one exact ownership contract slot")
+        val miss_err = _strict_ownership_errors("struct Pair:\n    x: i64\n    y: i64\n\nfn main() -> i64:\n    val p = Pair(x: 1)\n    0\n", "ctor_missing_required")
+        expect(miss_err).to_contain("cannot bind one exact ownership contract slot")
+        val empty_err = _strict_ownership_errors("class Cell:\n    x: i64\n\nfn main() -> i64:\n    val c = Cell()\n    0\n", "ctor_missing_class")
+        expect(empty_err).to_contain("cannot bind one exact ownership contract slot")
+
+    it "rejects moving a short-view parameter into a named constructor field":
+        val err = _strict_ownership_errors("struct Holder:\n    values: [i64]\n\nfn wrap(xs: [i64]) -> i64:\n    val h = Holder(values: xs)\n    h.values[0]\n\nfn main() -> i64:\n    0\n", "ctor_short_transfer")
+        expect(err.len() > 0).to_equal(true)
+        expect(err).to_contain("NOGC-")
