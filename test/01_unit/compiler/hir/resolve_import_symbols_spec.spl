@@ -11,6 +11,8 @@ use compiler.hir.hir_definitions.*
 use compiler.frontend.frontend.{parse_full_frontend}
 use compiler.common.config.{Logger}
 use compiler.hir.hir_lowering.module_surface.{ModuleSurfacesByName}
+use compiler.hir.hir_lowering.module_surface_types.{ModuleSurfaceExportCategoryV1, ModuleSurfaceExportSelectionStateV1}
+use compiler.hir.hir_lowering.module_surface_selected_exports_v1.{module_surface_selected_export_lookup_v1}
 use compiler.frontend.parser_types.{ParserModule}
 use compiler.common.driver_core_types.{SourceFile}
 use test.helpers.module_surface_owner_fixture.{module_surfaces_from_test_modules}
@@ -361,10 +363,16 @@ describe "resolve_import_symbols 2-pass import resolver":
             SourceFile(path: "amb/second.spl", content: owner_source, module_name: "amb.second"),
             SourceFile(path: "amb/__init__.spl", content: facade_source, module_name: "amb.__init__")
         ])
-        expect(result.is_err()).to_equal(true)
-        expect(result.unwrap_err()).to_contain("ambiguous facade export")
+        expect(result.is_ok()).to_equal(true)
+        val surfaces = result.unwrap()
+        val facade_idx = surfaces.index_by_name["amb.__init__"]
+        val selection = module_surface_selected_export_lookup_v1(
+            surfaces, facade_idx, ModuleSurfaceExportCategoryV1.Function, "duplicate")
+        expect(selection.state).to_equal(ModuleSurfaceExportSelectionStateV1.Ambiguous)
+        expect(surfaces.surfaces[facade_idx].semantic_cacheable).to_equal(false)
+        expect(surfaces.surfaces[facade_idx].export_origins.contains_key("duplicate")).to_equal(false)
 
-    it "uses generated facade provenance when sibling owners are ambiguous":
+    it "does not let generated comment hints override ambiguous sibling owners":
         val log = make_logger()
         val owner_source = "pub fn file_exists() -> bool:\n    true\npub fn file_append() -> bool:\n    true"
         val facade_source = "# Re-exported from file_ops.spl\nexport file_exists\n# Re-exported from file_ops.spl\nexport file_append"
@@ -382,9 +390,11 @@ describe "resolve_import_symbols 2-pass import resolver":
         ])
         expect(result.is_ok()).to_equal(true)
         val surfaces = result.unwrap()
-        val origin = surfaces.surfaces[surfaces.index_by_name["hint.io"]].export_origins["file_append"]
-        expect(origin.owner_module).to_equal("hint.io.file_ops")
-        expect(origin.resolution_kind).to_equal("generated-comment")
+        val facade_idx = surfaces.index_by_name["hint.io"]
+        val selection = module_surface_selected_export_lookup_v1(
+            surfaces, facade_idx, ModuleSurfaceExportCategoryV1.Function, "file_append")
+        expect(selection.state).to_equal(ModuleSurfaceExportSelectionStateV1.Ambiguous)
+        expect(surfaces.surfaces[facade_idx].export_origins.contains_key("file_append")).to_equal(false)
 
     it "deduplicates slash variants through one canonical physical path":
         val log = make_logger()
@@ -561,19 +571,21 @@ describe "resolve_import_symbols 2-pass import resolver":
     it "keeps a complete module alias when that module exists":
         # The preceding item fallback must not steal a valid complete module
         # path and reinterpret `provider` as an exported item of `alias`.
+        # Place consumer outside `alias.*` so directory-package sibling sharing
+        # does not prebind `alias.provider.orig` independently of the alias import.
         val log = make_logger()
         val provider_source = "pub fn orig(x: i64) -> i64:\n    x + 1"
         val consumer_source = "use alias.provider as p\nfn main() -> i64:\n    p.orig(1)"
         val provider = parse_full_frontend(provider_source, "alias.provider", "alias.provider", log)
-        val consumer = parse_full_frontend(consumer_source, "alias.consumer", "alias.consumer", log)
+        val consumer = parse_full_frontend(consumer_source, "alias_caller.consumer", "alias_caller.consumer", log)
         var modules: Dict<text, ParserModule> = {}
         modules["alias.provider"] = provider
-        modules["alias.consumer"] = consumer
+        modules["alias_caller.consumer"] = consumer
         val surfaces = resolve_import_symbols_spec_build_surfaces(modules, [
             SourceFile(path: "alias/provider.spl", content: provider_source, module_name: "alias.provider"),
-            SourceFile(path: "alias/consumer.spl", content: consumer_source, module_name: "alias.consumer")
+            SourceFile(path: "alias_caller/consumer.spl", content: consumer_source, module_name: "alias_caller.consumer")
         ])
-        var lowering = hirlowering_for_module("alias.consumer", surfaces)
+        var lowering = hirlowering_for_module("alias_caller.consumer", surfaces)
         val hir = lowering.lower_module(consumer)
         expect(lowering.errors.len()).to_equal(0)
         expect(hir.symbols.lookup("p") != nil).to_equal(true)
@@ -596,9 +608,14 @@ describe "resolve_import_symbols 2-pass import resolver":
             SourceFile(path: "src/app/io/mod_stub.spl", content: owner_source, module_name: "app.io.mod_stub"),
             SourceFile(path: "src/app/io/mod.spl", content: facade_source, module_name: "app.io.mod")
         ])
-        expect(result.is_err()).to_be(true)
-        if result.is_err():
-            expect(result.unwrap_err()).to_contain("ambiguous facade export")
+        expect(result.is_ok()).to_be(true)
+        val surfaces = result.unwrap()
+        val facade_idx = surfaces.index_by_name["app.io.mod"]
+        val selection = module_surface_selected_export_lookup_v1(
+            surfaces, facade_idx, ModuleSurfaceExportCategoryV1.Function, "context_generate")
+        expect(selection.state).to_equal(ModuleSurfaceExportSelectionStateV1.Ambiguous)
+        expect(surfaces.surfaces[facade_idx].semantic_cacheable).to_equal(false)
+        expect(surfaces.surfaces[facade_idx].export_origins.contains_key("context_generate")).to_equal(false)
 
     it "pins root environment exports to env_ops instead of compatibility stubs":
         val log = make_logger()
@@ -648,7 +665,7 @@ describe "resolve_import_symbols 2-pass import resolver":
         expect(root_surface.export_origins["process_run_timeout"].owner_module).to_equal("root.io.process_ops")
         expect(root_surface.export_origins["process_wait"].owner_module).to_equal("root.io.process_ops")
 
-    it "accepts explanatory text after a generated provenance filename":
+    it "does not let generated comment hints with explanatory text override ambiguous sibling owners":
         val log = make_logger()
         val owner_source = "pub fn shell() -> bool:\n    true"
         val facade_source = "# Re-exported from file_shell.spl. Mutation stays elsewhere.\nexport shell"
@@ -666,8 +683,11 @@ describe "resolve_import_symbols 2-pass import resolver":
         ])
         expect(result.is_ok()).to_equal(true)
         val surfaces = result.unwrap()
-        val origin = surfaces.surfaces[surfaces.index_by_name["hinted.io"]].export_origins["shell"]
-        expect(origin.owner_module).to_equal("hinted.io.file_shell")
+        val facade_idx = surfaces.index_by_name["hinted.io"]
+        val selection = module_surface_selected_export_lookup_v1(
+            surfaces, facade_idx, ModuleSurfaceExportCategoryV1.Function, "shell")
+        expect(selection.state).to_equal(ModuleSurfaceExportSelectionStateV1.Ambiguous)
+        expect(surfaces.surfaces[facade_idx].export_origins.contains_key("shell")).to_equal(false)
 
     it "resolves a file facade against its same-named sibling directory":
         val log = make_logger()
