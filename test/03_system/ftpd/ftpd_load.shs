@@ -53,7 +53,17 @@ PY
     python3 -I "$work/peer.py" "$port" "$work" "$1" >"$work/peer.out" 2>&1; rc=$?; said=$(tail -1 "$work/peer.out"); return $rc
 }
 
-"$bin" account --name bob --home "$home" --password-file "$work/pw" >"$work/accounts.sdn" 2>"$work/log" || { echo "ERROR — nothing was checked (no account)"; cat "$work/log"; exit 2; }
+account_entry() {
+    "$bin" account --name "$1" --home "$home" --password-file "$work/pw" 2>"$work/log" | sed -n 's/^{accounts: \[\(.*\)\], version: 1}$/\1/p'
+}
+acct_entries="$(account_entry bob)" || { echo "ERROR — nothing was checked (no account)"; cat "$work/log"; exit 2; }
+[ -n "$acct_entries" ] || { echo "ERROR — nothing was checked (no account entry)"; cat "$work/log"; exit 2; }
+for i in 0 1 2 3 4 5; do
+    entry="$(account_entry "bob$i")" || { echo "ERROR — nothing was checked (no account bob$i)"; cat "$work/log"; exit 2; }
+    [ -n "$entry" ] || { echo "ERROR — nothing was checked (no account entry bob$i)"; cat "$work/log"; exit 2; }
+    acct_entries="$acct_entries, $entry"
+done
+printf '{accounts: [%s], version: 1}\n' "$acct_entries" >"$work/accounts.sdn"
 cat >"$work/ftpd.sdn" <<SDN
 listen: ["127.0.0.1:0"]
 state_dir: "$work"
@@ -133,15 +143,17 @@ print('%d of 30 whole in %d ms, %d in at the first try, %d times 421 %s' % (sum(
 PY
 item $? "30 clients at once, 4 MB up and down each" "$said"
 
-# ---- multi-IP concurrent logins: spread across 6 loopback addresses so
-# per-address _free_check does not serialize them; exercises parallel PasswordPool workers.
+# ---- multi-IP concurrent logins: spread across 6 loopback addresses with 6
+# distinct accounts (bob0..bob5) so per-(client, name) _free_check does not
+# serialize them; exercises parallel PasswordPool workers.
 peer 127.0.0.10 <<'PY'
 good = []; why = []; away = []
 def one(n):
-    addr = '127.0.0.%d' % (10 + (n % 6))
+    idx = n % 6
+    addr = '127.0.0.%d' % (10 + idx)
     try:
         f = ftplib.FTP(source_address=(addr, 0)); f.connect('127.0.0.1', port, timeout=120)
-        f.login('bob', word); f.pwd(); f.quit()
+        f.login('bob%d' % idx, word); f.pwd(); f.quit()
         good.append(True)
     except ftplib.error_temp as e:
         if str(e).startswith('421 Too many logins'): away.append(n)
@@ -150,9 +162,9 @@ def one(n):
 t = time.time(); all = [threading.Thread(target=one, args=(n,)) for n in range(30)]
 [x.start() for x in all]; [x.join() for x in all]
 took = (time.time() - t) * 1000
-print('%d of 30 across 6 IPs in %d ms, %d times 421 %s' % (sum(good), took, len(away), why[:1])); sys.exit(0 if sum(good) == 30 and len(away) == 0 else 1)
+print('%d of 30 across 6 IPs/accounts in %d ms, %d times 421 %s' % (sum(good), took, len(away), why[:1])); sys.exit(0 if sum(good) == 30 and len(away) == 0 else 1)
 PY
-item $? "30 concurrent logins across 6 addresses (parallel PasswordPool)" "$said"
+item $? "30 concurrent logins across 6 addresses/accounts (parallel PasswordPool)" "$said"
 
 # ---- logins given up by the client: they cost the server next to nothing and
 # keep nothing. Every password check leaves one audit entry, written before the
