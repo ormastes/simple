@@ -217,7 +217,9 @@ fn main() -> i64:
     p.push(2).push(3).push(4)
     q.len() * 10 + p.len()
 "#;
-    assert_parity("todo_1001_unbound_push_chain", src, 22);
+    // seed_chained_list_change_loses_the_second_2026-12-26: chaining mutating
+    // list methods mutates the receiver place in place across every step.
+    assert_parity("todo_1001_unbound_push_chain", src, 34);
 }
 
 #[test]
@@ -231,7 +233,9 @@ fn main() -> i64:
     val r = push_ret(q)
     q.len() * 10 + r.len()
 "#;
-    assert_parity("todo_1001_returned_push_chain", src, 23);
+    // seed_chained_list_change_loses_the_second_2026-12-26: chaining mutating
+    // list methods mutates the receiver place in place across every step.
+    assert_parity("todo_1001_returned_push_chain", src, 33);
 }
 
 #[test]

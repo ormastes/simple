@@ -331,9 +331,9 @@ fn bound_push_result_copies_exactly_when_the_copy_is_released() {
         // Elements the block-end release does not cover.
         ("fn f(p: [text]) -> i64:\n    var s = p.push(\"x\")\n    s.push(\"y\")\n    s.len()\n".into(), 0),
         ("fn f(p: [[i64]]) -> i64:\n    var s = p.push([1])\n    s.push([2])\n    s.len()\n".into(), 0),
-        // Todo #1001: a discarded unbound scalar push chain copies once and
-        // frees the throwaway copy immediately (p keeps only its own push).
-        ("fn f(p: [i64]) -> i64:\n    p.push(1).push(2)\n    p.len()\n".into(), 1),
+        // seed_chained_list_change_loses_the_second_2026-12-26: a discarded
+        // unbound push chain mutates `p` in place with zero copies/frees.
+        ("fn f(p: [i64]) -> i64:\n    p.push(1).push(2)\n    p.len()\n".into(), 0),
         // Write-back keeps 0 copies (linear loop).
         ("fn f(n: i64) -> i64:\n    var r: [i64] = []\n    var i = 0\n    while i < n:\n        r = r.push(i)\n        r = r.push(i).push(i)\n        i = i + 1\n    r.len()\n".into(), 0),
         // Field stores never copy a push result: same slot through an index
@@ -349,11 +349,11 @@ fn bound_push_result_copies_exactly_when_the_copy_is_released() {
         // A lane with no block-end release never copies.
         assert_eq!(copies_in(&lower(src, false), "f"), 0, "non-JIT: {src}");
     }
-    // Todo #1001: a returned unbound scalar push chain copies once so `p`
-    // keeps only its own push; the caller receives the copy (0 frees inside f).
+    // seed_chained_list_change_loses_the_second_2026-12-26: a returned unbound
+    // push chain mutates `p` in place with zero copies/frees inside f.
     let ret_chain = "fn f(p: [i64]) -> [i64]:\n    p.push(1).push(2)\n";
     let ret_mir = lower(ret_chain, true);
-    assert_eq!((copies_in(&ret_mir, "f"), frees_in(&ret_mir, "f")), (1, 0), "{ret_chain}");
+    assert_eq!((copies_in(&ret_mir, "f"), frees_in(&ret_mir, "f")), (0, 0), "{ret_chain}");
     assert_eq!(copies_in(&lower(ret_chain, false), "f"), 0, "non-JIT: {ret_chain}");
     // The uncopied `result` of `hp` is the caller's own buffer: `hp` is not a
     // fresh-array factory, so its caller frees nothing.

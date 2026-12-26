@@ -370,6 +370,45 @@ pub(super) fn eval_call_expr(
             )? {
                 return Ok(Some(presence));
             }
+            if matches!(receiver.as_ref(), Expr::MethodCall { .. })
+                && crate::interpreter::interpreter_helpers::patterns::ARRAY_MUTATING_METHODS
+                    .contains(&method.as_str())
+            {
+                if let Some(place_base) =
+                    crate::interpreter::interpreter_helpers::patterns::chained_array_mutator_place(receiver)
+                {
+                    let mut root = place_base;
+                    while let Expr::FieldAccess { receiver: inner, .. } = root {
+                        root = inner.as_ref();
+                    }
+                    if let Expr::Identifier(root_name) = root {
+                        let root_val = env.get(root_name).cloned().or_else(|| {
+                            crate::interpreter::MODULE_GLOBALS
+                                .with(|cell| cell.borrow().get(root_name).cloned())
+                        });
+                        let is_target = if matches!(place_base, Expr::FieldAccess { .. }) {
+                            matches!(root_val, Some(Value::Object { .. } | Value::ClassInstance(_)))
+                        } else {
+                            matches!(root_val, Some(Value::Array(_) | Value::ByteArray(_)))
+                        };
+                        if is_target {
+                            let (result, updated_self) =
+                                crate::interpreter::interpreter_helpers::patterns::handle_method_call_with_self_update(
+                                    expr,
+                                    env,
+                                    functions,
+                                    classes,
+                                    enums,
+                                    impl_methods,
+                                )?;
+                            if let Some((name, new_val)) = updated_self {
+                                env.insert(name, new_val);
+                            }
+                            return Ok(Some(result));
+                        }
+                    }
+                }
+            }
             if let Expr::Identifier(var_name) = receiver.as_ref() {
                 // MECALL-OWNED (2026-08-22): expression-context twin of the
                 // statement fast path in interpreter_helpers::patterns. When the
@@ -425,11 +464,11 @@ pub(super) fn eval_call_expr(
                 // `evaluate_expr`, which lands back here, so routing Dict
                 // through the same call would recurse forever too.
                 // doc/08_tracking/bug/interpreter_identifier_array_mutator_in_expression_clones_2026-09-12.md
-                if matches!(env.get(var_name), Some(Value::Array(_)))
+                if matches!(env.get(var_name), Some(Value::Array(_) | Value::ByteArray(_)))
                     && crate::interpreter::interpreter_helpers::patterns::ARRAY_MUTATING_METHODS
                         .contains(&method.as_str())
                 {
-                    let (result, _updated_self) =
+                    let (result, updated_self) =
                         crate::interpreter::interpreter_helpers::patterns::handle_method_call_with_self_update(
                             expr,
                             env,
@@ -438,12 +477,9 @@ pub(super) fn eval_call_expr(
                             enums,
                             impl_methods,
                         )?;
-                    // No further write-back needed: the kernel above already
-                    // mutated the env slot's Arc in place (local receiver) or
-                    // synced MODULE_GLOBALS itself (non-local receiver) —
-                    // exactly like its statement-context callers
-                    // (interpreter/node_exec.rs, interpreter/block_exec.rs)
-                    // consume it.
+                    if let Some((name, new_val)) = updated_self {
+                        env.insert(name, new_val);
+                    }
                     return Ok(Some(result));
                 }
                 // Use the self-update variant to get both result and updated self
