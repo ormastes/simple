@@ -1,0 +1,53 @@
+# @tag:unix
+"""
+## Purpose and audience
+Reproducer check for simpleos_x86_64_link_leaves_out_boot_files_2026-12-24:
+links all 12 real x86_64 SimpleOS boot objects alongside auto_stubs.o and an
+entry stub calling the 7 functions that previously came from omitted boot files
+or weak nil stubs, verifying ld.lld succeeds and every symbol resolves to a
+strong T definition in the linked ELF.
+Needs `sh`, `clang`, `ld.lld`, and `nm`.
+"""
+# @cover src/compiler/70.backend/backend/simpleos_native_linkers.spl
+# bug: doc/08_tracking/bug/db/simpleos_x86_64_link_leaves_out_boot_files_2026-12-24.sdn
+
+use std.spec
+use std.spec.step
+use std.nogc_sync_mut.io.process_ops.{shell}
+
+val WORK = "build/x86_64_boot_link_reproducer_spec"
+val BOOT_DIR = "examples/09_embedded/simple_os/arch/x86_64/boot"
+val LD_SCRIPT = "examples/09_embedded/simple_os/arch/x86_64/linker.ld"
+
+describe "SimpleOS x86_64 boot archive link":
+    it "links all 12 real boot objects plus auto_stubs.o with strong T definitions for all 7 regression symbols":
+        step("given all 12 x86_64 boot objects, auto_stubs.o, and a kernel calling the 7 regression symbols when linked with ld.lld then exit_code is 0 and every symbol is T")
+        val asm_files = ["crt0.s", "context_switch.s", "enter_user_first.s", "syscall_entry.s", "ap_trampoline.s"]
+        val c_files = ["baremetal_stubs.c", "baremetal_boot_stdout.c", "runtime_service_owners.c",
+                       "freestanding_value_registry.c", "type_stubs.c", "primitives.c", "rt_extras.c"]
+        val want = ["rt_x86_64_context_switch", "rt_x86_enter_user_first", "kernel_syscall_entry_asm",
+                    "rt_text_find", "ptr_add", "rt_slice_text_bytes", "rt_stdout_write"]
+        val setup = shell("rm -rf {WORK} && mkdir -p {WORK}")
+        expect(setup.exit_code).to_equal(0)
+        var obj_args = ""
+        for name in asm_files:
+            val res = shell("clang --target=x86_64-unknown-none-elf -c {BOOT_DIR}/{name} -o {WORK}/{name}.o")
+            expect(res.exit_code).to_equal(0)
+            obj_args = obj_args + " {WORK}/{name}.o"
+        for name in c_files:
+            val res = shell("clang --target=x86_64-unknown-none-elf -ffreestanding -fno-builtin -fno-stack-protector -mno-red-zone -mcmodel=kernel -I {BOOT_DIR} -c {BOOT_DIR}/{name} -o {WORK}/{name}.o")
+            expect(res.exit_code).to_equal(0)
+            obj_args = obj_args + " {WORK}/{name}.o"
+        val auto_res = shell("clang --target=x86_64-unknown-none-elf -ffreestanding -fno-builtin -fno-stack-protector -mno-red-zone -mcmodel=kernel -I {BOOT_DIR} -c {BOOT_DIR}/auto_stubs.c -o {WORK}/auto_stubs.o")
+        expect(auto_res.exit_code).to_equal(0)
+        var calls = ".text\n.globl spl_start\n.type spl_start, @function\nspl_start:\n"
+        for sym in want:
+            calls = calls + "    call {sym}\n"
+        calls = calls + "    ret\n"
+        val calls_res = shell("cat > {WORK}/calls.s << 'ASM'\n{calls}ASM\nclang --target=x86_64-unknown-none-elf -c {WORK}/calls.s -o {WORK}/calls.o")
+        expect(calls_res.exit_code).to_equal(0)
+        val link_res = shell("ld.lld -T {LD_SCRIPT} -nostdlib --gc-sections -o {WORK}/kernel.elf {obj_args} {WORK}/calls.o {WORK}/auto_stubs.o")
+        expect(link_res.exit_code).to_equal(0)
+        for sym in want:
+            val nm_res = shell("nm {WORK}/kernel.elf | awk '$2 == \"T\" && $3 == \"{sym}\" {{ print $3, $2 }}'")
+            expect(nm_res.stdout.trim()).to_equal(sym + " T")
