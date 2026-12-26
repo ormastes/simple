@@ -151,6 +151,17 @@ int main(void) {
     for (int i = 0; i < 4; i++) CHECK(rt_array_push(tagged, rt_value_int(vals[i])), "push tagged %d", i);
     check_storage(tagged, "tagged");
 
+    /* 4b. Tagged array with boxed wide integers (HeapInt) */
+    SplArray* heap_ints = rt_array_new(2);
+    CHECK(heap_ints != NULL, "alloc heap_ints");
+    int64_t big_u = (int64_t)((1ULL << 62) | 0xF8ULL);
+    int64_t big_i = -(1LL << 62) + 24;
+    CHECK(rt_array_push(heap_ints, rt_value_u64(big_u)), "push wide u64");
+    CHECK(rt_array_push(heap_ints, rt_value_int_wide(big_i)), "push wide i64");
+    CHECK(rt_array_u8_index_checked(heap_ints, 0) == 0xF8, "wide u64 index 0");
+    CHECK(rt_array_u8_index_checked(heap_ints, 1) == 24, "wide i64 index 1");
+    CHECK(rt_array_u8_index_checked(heap_ints, -1) == 24, "wide i64 index -1");
+
     /* 5. Empty array and NULL handle */
     SplArray* empty = rt_byte_array_new(0);
     CHECK(empty != NULL, "alloc empty");

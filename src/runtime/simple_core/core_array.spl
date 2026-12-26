@@ -66,6 +66,10 @@ extern fn scope_read_numeric_bound_v1() -> i64
 extern fn scope_read_string_bound_v1() -> i64
 @unsafe(reason: "registry-validated borrowed text byte or length projection; contract: bounded scoped read with explicit fuel", capabilities: [ffi])
 extern fn scope_read_string_scalar_v1(value: i64, index: i64, fuel: i64) -> i64
+@unsafe(reason: "delegate out-of-bounds diagnostic and exit to core_array_bounds", capabilities: [ffi])
+extern fn __simple_intrinsic_bounds_check(index: i64, len: i64) -> i64
+@unsafe(reason: "stop native execution after an out-of-bounds index", capabilities: [ffi])
+extern fn rt_exit(code: i64) -> i64
 
 @when(os="linux"):
 @when(arch="aarch64"):
@@ -89,8 +93,6 @@ extern fn core_runtime_allocation_generation_cancel_v1(address: i64, claimed: i6
 extern fn core_runtime_allocation_generation_finish_v1(address: i64, claimed: i64) -> bool
 @unsafe(reason: "stop without running cleanup if registry lock ownership is lost", capabilities: [ffi])
 extern fn _exit(code: i32)
-@unsafe(reason: "delegate out-of-bounds diagnostic and exit to core_array_bounds", capabilities: [ffi])
-extern fn __simple_intrinsic_bounds_check(index: i64, len: i64) -> i64
 @end
 @end
 
@@ -879,20 +881,24 @@ fn core_array_u8_index_checked_value(array: i64, index: i64) -> i64:
     if not valid or items == 0 or len <= 0:
         unsafe(capabilities: [ffi]):
             __simple_intrinsic_bounds_check(index, 0)
-            _exit(1)
+            val _ = rt_exit(1)
         return 0
     val slot = if index < 0: len + index else: index
     if slot < 0 or slot >= len:
         unsafe(capabilities: [ffi]):
             __simple_intrinsic_bounds_check(index, len)
-            _exit(1)
+            val _ = rt_exit(1)
         return 0
     val flags = array_flags(array)
     if (flags & 8) != 0:
         return _sffi_core_array_load_u8(items, slot)
     if (flags & 16) != 0:
         return _sffi_core_array_load_i64(items, slot * 8) & 255
-    (_sffi_core_array_load_i64(items, slot * 8) >> 3) & 255
+    val word = _sffi_core_array_load_i64(items, slot * 8)
+    if (word & 7) == 1:
+        unsafe(capabilities: [ffi]):
+            return rt_value_as_u64(word) & 255
+    (word >> 3) & 255
 
 fn core_array_u8_set_value(array: i64, index: i64, value: i64) -> i8:
     if array_is_valid(array) < 1:
