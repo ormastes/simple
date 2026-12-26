@@ -1,0 +1,68 @@
+# @req: REQ-COMP-MIR-CFG-TARGET-SELECT-001
+# bug: doc/08_tracking/bug/db/seed_cfg_condition_without_architecture_ignored_2026-12-24.sdn
+"""
+Reproducer spec for `seed_cfg_condition_without_architecture_ignored_2026-12-24`:
+`@cfg(baremetal)`, `@cfg(linux)`, `@cfg(feature=x)`, and `@cfg(<arch>)` on `enum`
+must select exactly the active variant instead of keeping both definitions.
+
+The Rust seed behavior is verified by
+`seed_cfg_nonarch_types_spacing_and_unknown_words` in
+`src/compiler_rust/parser/tests/when_block_conformance.rs`; this spec runs the
+pure-Simple preprocessor on the same cases and pins that Rust regression test.
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.file_ops.{file_read_text}
+use std.nogc_sync_mut.io_runtime.{env_get, env_set}
+use compiler.frontend.core.parser_preprocessor.{_pp_preprocess_conditionals_target_receipted_v1}
+
+# Single-line literals with escapes so an older seed running this spec never
+# treats a `@cfg` line inside triple quotes as an attribute of this file.
+val BAREMETAL_SRC = "@cfg(baremetal)\nfn part() -> i64: 1\n@cfg(not(baremetal))\nfn part() -> i64: 2\n"
+val LINUX_SRC = "@cfg(linux)\nfn part() -> i64: 10\n@cfg(not(linux))\nfn part() -> i64: 20\n"
+val FEATURE_SRC = "@cfg(feature=x)\nfn part() -> i64: 100\n@cfg(not(feature=x))\nfn part() -> i64: 200\n"
+val ENUM_SRC = "@cfg(riscv64)\nenum Kind:\n    Riscv\n@cfg(not(riscv64))\nenum Kind:\n    Other\n"
+
+fn pp(source: text, os: text, arch: text) -> text:
+    val result = _pp_preprocess_conditionals_target_receipted_v1(source, os, arch)
+    if result.is_err(): "ERR:" + result.unwrap_err() else: result.unwrap().source
+
+describe "seed_cfg_condition_without_architecture_ignored repro":
+    it "selects baremetal vs not(baremetal) on functions":
+        val on_linux = pp(BAREMETAL_SRC, "linux", "aarch64")
+        expect(on_linux).to_contain("fn part() -> i64: 2")
+        expect(on_linux.contains("fn part() -> i64: 1")).to_equal(false)
+        val on_none = pp(BAREMETAL_SRC, "none", "riscv64")
+        expect(on_none).to_contain("fn part() -> i64: 1")
+        expect(on_none.contains("fn part() -> i64: 2")).to_equal(false)
+
+    it "selects linux vs not(linux) on functions":
+        val on_linux = pp(LINUX_SRC, "linux", "aarch64")
+        expect(on_linux).to_contain("fn part() -> i64: 10")
+        expect(on_linux.contains("fn part() -> i64: 20")).to_equal(false)
+        val on_win = pp(LINUX_SRC, "windows", "x86_64")
+        expect(on_win).to_contain("fn part() -> i64: 20")
+        expect(on_win.contains("fn part() -> i64: 10")).to_equal(false)
+
+    it "selects feature=x vs not(feature=x) from SIMPLE_FEATURES":
+        val old_features = env_get("SIMPLE_FEATURES")
+        env_set("SIMPLE_FEATURES", "")
+        val off = pp(FEATURE_SRC, "linux", "x86_64")
+        env_set("SIMPLE_FEATURES", "other, x")
+        val on = pp(FEATURE_SRC, "linux", "x86_64")
+        env_set("SIMPLE_FEATURES", old_features)
+        expect(off).to_contain("fn part() -> i64: 200")
+        expect(off.contains("fn part() -> i64: 100")).to_equal(false)
+        expect(on).to_contain("fn part() -> i64: 100")
+        expect(on.contains("fn part() -> i64: 200")).to_equal(false)
+
+    it "selects architecture @cfg on enum definitions":
+        val on_arm = pp(ENUM_SRC, "linux", "aarch64")
+        expect(on_arm).to_contain("Other")
+        expect(on_arm.contains("Riscv")).to_equal(false)
+        val on_rv = pp(ENUM_SRC, "linux", "riscv64")
+        expect(on_rv).to_contain("Riscv")
+        expect(on_rv.contains("Other")).to_equal(false)
+
+    it "pins the Rust seed regression test in when_block_conformance.rs":
+        val tests = file_read_text("src/compiler_rust/parser/tests/when_block_conformance.rs")
+        expect(tests).to_contain("fn seed_cfg_nonarch_types_spacing_and_unknown_words()")

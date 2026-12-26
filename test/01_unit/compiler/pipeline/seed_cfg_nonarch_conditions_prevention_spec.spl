@@ -1,0 +1,74 @@
+# @req: REQ-COMP-MIR-CFG-TARGET-SELECT-001
+# bug: doc/08_tracking/bug/db/seed_cfg_condition_without_architecture_ignored_2026-12-24.sdn
+"""
+Prevention spec for `seed_cfg_condition_without_architecture_ignored_2026-12-24`:
+covers `@cfg` on `struct` and `class`, spaced single-quoted `@cfg(os = 'x')`,
+unknown words in `@cfg` and `@when` (fail closed), and line-count preservation.
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.file_ops.{file_read_text}
+use compiler.frontend.core.parser_preprocessor.{_pp_preprocess_conditionals_target_receipted_v1}
+
+val STRUCT_SRC = "@cfg(x86_64)\nstruct Shape:\n    x: i64\n@cfg(not(x86_64))\nstruct Shape:\n    y: i64\n"
+val CLASS_SRC = "@cfg(linux)\nclass Holder:\n    linux_field: i64\n@cfg(not(linux))\nclass Holder:\n    other_field: i64\n"
+val SPACED_OK_SRC = "@cfg(os = 'linux')\nfn part() -> i64: 7\n@cfg(not(os = 'linux'))\nfn part() -> i64: 8\n"
+val SPACED_BAD_SRC = "@cfg(os = 'x')\nfn part() -> i64: 9\n"
+val CFG_UNKNOWN_SRC = "@cfg(no_such_word)\nfn part() -> i64: 1\n@cfg(not(no_such_word))\nfn part() -> i64: 2\n"
+val WHEN_UNKNOWN_SRC = "@when(bogus_word):\nfn a() -> i64: 1\n@else:\nfn a() -> i64: 2\n@end\n"
+val WHEN_NOT_UNKNOWN_SRC = "@when(not(bogus_word)):\nfn a() -> i64: 1\n@end\n"
+val WHEN_OR_UNKNOWN_SRC = "@when(true or bogus_word):\nfn a() -> i64: 1\n@end\n"
+
+fn pp(source: text, os: text, arch: text) -> text:
+    val result = _pp_preprocess_conditionals_target_receipted_v1(source, os, arch)
+    if result.is_err(): "ERR:" + result.unwrap_err() else: result.unwrap().source
+
+describe "seed_cfg_condition_without_architecture_ignored prevention":
+    it "selects @cfg on struct and class and preserves line count":
+        val struct_x86 = pp(STRUCT_SRC, "linux", "x86_64")
+        expect(struct_x86.split("\n").len()).to_equal(STRUCT_SRC.split("\n").len())
+        expect(struct_x86).to_contain("x: i64")
+        expect(struct_x86.contains("y: i64")).to_equal(false)
+
+        val struct_arm = pp(STRUCT_SRC, "linux", "aarch64")
+        expect(struct_arm).to_contain("y: i64")
+        expect(struct_arm.contains("x: i64")).to_equal(false)
+
+        val class_linux = pp(CLASS_SRC, "linux", "x86_64")
+        expect(class_linux.split("\n").len()).to_equal(CLASS_SRC.split("\n").len())
+        expect(class_linux).to_contain("linux_field: i64")
+        expect(class_linux.contains("other_field: i64")).to_equal(false)
+
+        val class_win = pp(CLASS_SRC, "windows", "x86_64")
+        expect(class_win).to_contain("other_field: i64")
+        expect(class_win.contains("linux_field: i64")).to_equal(false)
+
+    it "parses spaced single-quoted @cfg(os = 'linux') and rejects unknown OS in @cfg(os = 'x')":
+        val ok_linux = pp(SPACED_OK_SRC, "linux", "x86_64")
+        expect(ok_linux).to_contain("fn part() -> i64: 7")
+        expect(ok_linux.contains("fn part() -> i64: 8")).to_equal(false)
+
+        val ok_win = pp(SPACED_OK_SRC, "windows", "x86_64")
+        expect(ok_win).to_contain("fn part() -> i64: 8")
+        expect(ok_win.contains("fn part() -> i64: 7")).to_equal(false)
+
+        val bad = pp(SPACED_BAD_SRC, "linux", "x86_64")
+        expect(bad).to_start_with("ERR:")
+        expect(bad).to_contain("x")
+
+    it "fails closed on unknown words in @cfg and @when":
+        val cfg_bad = pp(CFG_UNKNOWN_SRC, "linux", "x86_64")
+        expect(cfg_bad).to_start_with("ERR:")
+        expect(cfg_bad).to_contain("no_such_word")
+
+        for src in [WHEN_UNKNOWN_SRC, WHEN_NOT_UNKNOWN_SRC, WHEN_OR_UNKNOWN_SRC]:
+            val when_bad = pp(src, "linux", "x86_64")
+            expect(when_bad).to_start_with("ERR:")
+            expect(when_bad).to_contain("bogus_word")
+
+    it "keeps all sub-cases verified in the Rust seed test":
+        val tests = file_read_text("src/compiler_rust/parser/tests/when_block_conformance.rs")
+        expect(tests).to_contain("fn seed_cfg_nonarch_types_spacing_and_unknown_words()")
+        expect(tests).to_contain("baremetal")
+        expect(tests).to_contain("SIMPLE_FEATURES")
+        expect(tests).to_contain("os = 'x'")
+        expect(tests).to_contain("bogus_word")
