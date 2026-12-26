@@ -1053,15 +1053,54 @@ pub(crate) fn accessor_binding<'a>(node: &'a Node, tail: &[Node]) -> Option<Acce
 }
 
 /// A place that can be read twice: a name, its fields, an index by a name or
-/// a literal.
+/// a literal, or a slice of such a place with plain bounds.
 fn is_plain_place(expr: &Expr) -> bool {
     match expr {
         Expr::Identifier(_) => true,
         Expr::FieldAccess { receiver, .. } => is_plain_place(receiver),
         Expr::Index { receiver, index } => {
-            is_plain_place(receiver) && (matches!(index.as_ref(), Expr::Integer(_)) || is_plain_place(index))
+            is_plain_place(receiver)
+                && (matches!(index.as_ref(), Expr::Integer(_))
+                    || is_plain_place(index)
+                    || is_plain_range(index))
+        }
+        Expr::Slice {
+            receiver,
+            start,
+            end,
+            step,
+        } => {
+            is_plain_place(receiver)
+                && start.as_deref().map_or(true, is_plain_bound)
+                && end.as_deref().map_or(true, is_plain_bound)
+                && step.as_deref().map_or(true, is_plain_bound)
         }
         _ => false,
+    }
+}
+
+fn is_plain_range(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Range { start, end, .. }
+            if start.as_deref().map_or(true, is_plain_bound)
+                && end.as_deref().map_or(true, is_plain_bound)
+    )
+}
+
+fn is_plain_bound(expr: &Expr) -> bool {
+    match expr {
+        Expr::Integer(_) => true,
+        Expr::Unary {
+            op: ast::UnaryOp::Neg,
+            operand,
+        } => is_plain_bound(operand),
+        Expr::Binary { op, left, right } => {
+            matches!(op, ast::BinOp::Add | ast::BinOp::Sub | ast::BinOp::Mul)
+                && is_plain_bound(left)
+                && is_plain_bound(right)
+        }
+        other => is_plain_place(other),
     }
 }
 
