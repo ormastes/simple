@@ -1,0 +1,211 @@
+# Rounded `overflow: hidden`, as Chromium's CPU raster applies it: every draw is
+# scaled by the clip's coverage on its own, so two draws over one edge pixel
+# cover it twice, and a backdrop blur reads content that is already cut.
+#
+# The value of the `round-clip` style property is "node,x,y,w,h,tl,tr,br,bl"
+# (px, the space of the command's clip_rect), nested clips joined with ";",
+# outer first. `node` is the clipping element, for the transform pass.
+# A command that carries it touches a corner; the straight edges stay with
+# clip_rect. This module holds the pure part: which blocks, which coverage,
+# which colour. Leaf module, no libm.
+use std.gc_async_mut.gpu.engine2d.helpers.rrect_coverage.{engine2d_rrect_corner_coverage}
+
+fn _rcl_max(a: i32, b: i32) -> i32:
+    if a > b: a else: b
+
+fn _rcl_min(a: i32, b: i32) -> i32:
+    if a < b: a else: b
+
+# The clips of a property value moved by (dx, dy): 8 numbers each, x0, y0, x1,
+# y1, tl, tr, br, bl. A malformed clip is left out.
+# @allow(primitive_api): device-px geometry
+pub fn engine2d_round_clip_parse(value: text, dx: i32, dy: i32) -> [i32]:
+    var out: [i32] = []
+    for part in value.split(";"):
+        val words = part.split(",")
+        if words.len() == 9:
+            var n: [i32] = []
+            var w = 1
+            while w < 9:
+                val v = words[w].parse_i64() ?? 0
+                n.push(v as i32)
+                w = w + 1
+            if n[2] > 0 and n[3] > 0:
+                out.push(n[0] + dx)
+                out.push(n[1] + dy)
+                out.push(n[0] + dx + n[2])
+                out.push(n[1] + dy + n[3])
+                var k = 4
+                while k < 8:
+                    out.push(_rcl_max(n[k], 0))
+                    k = k + 1
+    out
+
+# The corner blocks of all clips cut to the area [x0, y0, x1, y1]: 4 numbers
+# each, x, y, w, h. Blocks of nested clips may overlap.
+# @allow(primitive_api): device-px geometry
+pub fn engine2d_round_clip_blocks(clips: [i32], area: [i32]) -> [i32]:
+    var out: [i32] = []
+    var c = 0
+    while c + 7 < clips.len():
+        var i = 0
+        while i < 4:
+            val r = clips[c + 4 + i]
+            if r > 0:
+                val bx = if i == 1 or i == 2: clips[c + 2] - r else: clips[c]
+                val by = if i >= 2: clips[c + 3] - r else: clips[c + 1]
+                val x0 = _rcl_max(bx, area[0])
+                val y0 = _rcl_max(by, area[1])
+                val x1 = _rcl_min(bx + r, area[2])
+                val y1 = _rcl_min(by + r, area[3])
+                if x1 > x0 and y1 > y0:
+                    out.push(x0)
+                    out.push(y0)
+                    out.push(x1 - x0)
+                    out.push(y1 - y0)
+            i = i + 1
+        c = c + 8
+    out
+
+# Coverage tables of all clips one after another (engine2d_rrect_corner_coverage).
+# @allow(primitive_api): raw coverage table
+pub fn engine2d_round_clip_tables(clips: [i32]) -> [i32]:
+    var out: [i32] = []
+    var c = 0
+    while c + 7 < clips.len():
+        val radii = [clips[c + 4], clips[c + 5], clips[c + 6], clips[c + 7]]
+        for v in engine2d_rrect_corner_coverage([clips[c], clips[c + 1], clips[c + 2], clips[c + 3]], radii, radii):
+            out.push(v)
+        c = c + 8
+    out
+
+# Coverage 0..255 of block `b` of `blocks`: the product of all clips, rounded
+# as Skia does. A pixel an earlier block holds gives 255, so it is cut once.
+# @allow(primitive_api): raw coverage table
+pub fn engine2d_round_clip_coverage(clips: [i32], tables: [i32], blocks: [i32], b: i32) -> [i32]:
+    val bx = blocks[b * 4]
+    val by = blocks[b * 4 + 1]
+    val bw = blocks[b * 4 + 2]
+    val bh = blocks[b * 4 + 3]
+    var out: [i32] = [255; bw * bh]
+    var c = 0
+    var at = 0
+    while c + 7 < clips.len():
+        var i = 0
+        while i < 4:
+            val r = clips[c + 4 + i]
+            if r > 0:
+                val cx = if i == 1 or i == 2: clips[c + 2] - r else: clips[c]
+                val cy = if i >= 2: clips[c + 3] - r else: clips[c + 1]
+                val x0 = _rcl_max(bx, cx)
+                val x1 = _rcl_min(bx + bw, cx + r)
+                val y1 = _rcl_min(by + bh, cy + r)
+                var y = _rcl_max(by, cy)
+                while y < y1:
+                    var x = x0
+                    while x < x1:
+                        val v = tables[at + (y - cy) * r + x - cx]
+                        val o = (y - by) * bw + x - bx
+                        val p = out[o] * v + 128
+                        out[o] = (p + (p >> 8)) >> 8
+                        x = x + 1
+                    y = y + 1
+                at = at + r * r
+            i = i + 1
+        c = c + 8
+    var e = 0
+    while e < b:
+        val x0 = _rcl_max(bx, blocks[e * 4])
+        val x1 = _rcl_min(bx + bw, blocks[e * 4] + blocks[e * 4 + 2])
+        val y1 = _rcl_min(by + bh, blocks[e * 4 + 1] + blocks[e * 4 + 3])
+        var y = _rcl_max(by, blocks[e * 4 + 1])
+        while y < y1:
+            var x = x0
+            while x < x1:
+                out[(y - by) * bw + x - bx] = 255
+                x = x + 1
+            y = y + 1
+        e = e + 1
+    out
+
+# Channel c of alpha a, premultiplied, and back (rounded).
+fn _rcl_premul(c: i64, a: i64) -> i64:
+    if a == 255: c else: (c * a + 127) / 255
+
+fn _rcl_straight(c: i64, a: i64) -> i64:
+    if a == 255:
+        return c
+    if a <= 0:
+        return 0
+    val v = (c * 255 + a / 2) / a
+    if v > 255: 255 else: v
+
+fn _rcl_pack(a: i64, r: i64, g: i64, b: i64) -> u32:
+    val v = (a << 24) | (_rcl_straight(r, a) << 16) | (_rcl_straight(g, a) << 8) | _rcl_straight(b, a)
+    v as u32
+
+# One solid fill of `color` over `before`, cut by `cover` (empty: not cut), in
+# Chromium's rounding: the premultiplied colour and its alpha are scaled by
+# cover + 1, then composited src-over. Pixels are straight-alpha ARGB.
+# @allow(primitive_api): packed ARGB pixels
+pub fn engine2d_round_clip_fill(before: [u32], color: u32, cover: [i32]) -> [u32]:
+    val c = color as i64
+    val a = (c >> 24) & 255
+    val r = _rcl_premul((c >> 16) & 255, a)
+    val g = _rcl_premul((c >> 8) & 255, a)
+    val b = _rcl_premul(c & 255, a)
+    val cut = cover.len() == before.len()
+    var out = before + []
+    var i = 0
+    while i < out.len():
+        val k = if cut: cover[i] as i64 + 1 else: 256
+        if k > 1:
+            val d = out[i] as i64
+            val da = (d >> 24) & 255
+            val sa = (a * k) >> 8
+            val inv = 256 - sa
+            val na = sa + ((da * inv) >> 8)
+            val nr = ((r * k) >> 8) + ((_rcl_premul((d >> 16) & 255, da) * inv) >> 8)
+            val ng = ((g * k) >> 8) + ((_rcl_premul((d >> 8) & 255, da) * inv) >> 8)
+            val nb = ((b * k) >> 8) + ((_rcl_premul(d & 255, da) * inv) >> 8)
+            out[i] = _rcl_pack(na, nr, ng, nb)
+        i = i + 1
+    out
+
+# A block before and after one draw, cut by `cover`. A pixel that a solid fill
+# of `color` explains is filled again in Chromium's rounding; any other changed
+# pixel is mixed, at most 1 level off for opaque content. Decided per pixel and
+# never per block: a damaged area cuts the block, and its repaint must give the
+# bytes of the full frame.
+# @allow(primitive_api): packed ARGB pixels
+pub fn engine2d_round_clip_apply(before: [u32], after: [u32], color: u32, cover: [i32]) -> [u32]:
+    val solid = engine2d_round_clip_fill(before, color, [])
+    val filled = engine2d_round_clip_fill(before, color, cover)
+    var out = after + []
+    var i = 0
+    while i < out.len():
+        val k = cover[i] as i64
+        if k == 0:
+            out[i] = before[i]
+        elif k < 255 and before[i] != after[i] and solid[i] == after[i]:
+            out[i] = filled[i]
+        elif k < 255 and before[i] != after[i]:
+            val d = before[i] as i64
+            val s = after[i] as i64
+            val da = (d >> 24) & 255
+            val sa = (s >> 24) & 255
+            val q = 255 - k
+            val na = (sa * k + da * q + 127) / 255
+            val nr = (_rcl_premul((s >> 16) & 255, sa) * k + _rcl_premul((d >> 16) & 255, da) * q + 127) / 255
+            val ng = (_rcl_premul((s >> 8) & 255, sa) * k + _rcl_premul((d >> 8) & 255, da) * q + 127) / 255
+            val nb = (_rcl_premul(s & 255, sa) * k + _rcl_premul(d & 255, da) * q + 127) / 255
+            out[i] = _rcl_pack(na, nr, ng, nb)
+        i = i + 1
+    out
+
+export engine2d_round_clip_parse
+export engine2d_round_clip_blocks
+export engine2d_round_clip_tables
+export engine2d_round_clip_coverage
+export engine2d_round_clip_fill
+export engine2d_round_clip_apply
