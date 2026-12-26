@@ -1,0 +1,674 @@
+"""
+# Candidate Index v1 & TierRouter L2 Fail-Closed Specification
+
+Tests:
+1. TierRouter fail-closed L2 backfill failure -> Miss (corrupt L2 blob, corrupt pre-existing L1 blob, L1 index conflict)
+2. TierRouter verified L2 publish roundtrip, L2Unavailable, ClosureIncomplete (missing artifact, invalid action/artifact digest, action digest mismatch), and Conflict
+3. CandidateKeyV1 path-independence, empty field rejection, absolute path rejection
+4. CandidateIndexV1 8-variant bound, action_digest dedup, and pure encode/decode roundtrip + fail-closed decode (truncation, trailing, duplicate bucket/action, vcnt > 8, leading-zero nat)
+5. Allowed-root containment enforcement (`..`, POSIX `/`, Windows `\\`, drive letter, unlisted root role)
+6. Internal manifest digest binding (tampered semantic_digest, action_digest, artifact_digest), producer_digest verification, dependency digest verification, and Windows/POSIX separator normalization on negative probes
+7. All 5 Key Conformance Vectors A-E from the cross-directory candidate reuse design
+"""
+
+use std.spec.*
+use std.crypto.sha256.{sha256_text}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use compiler.driver.cache.cas_store.{
+    ResultManifest, cas_open, cas_put, cas_has, result_manifest_put
+}
+use compiler.driver.cache.action_index.action_index.{CacheNamespace, action_index_put}
+use compiler.driver.cache.tier_router.tier_router.{
+    TierRouter, TierLookupResult, TierL2PublishResult,
+    tier_router_lookup, tier_router_publish_l2, result_manifest_digest
+}
+use compiler.driver.cache.candidate_index_v1.{
+    CANDIDATE_INDEX_MAX_VARIANTS_V1, CANDIDATE_INDEX_HEADER_V1,
+    CandidateKeyV1, ResolutionProbeV1, CandidateManifestV1, CandidateIndexV1,
+    CandidateIndexBucketV1,
+    CandidateReplayStatusV1, CandidateReplayRequestV1, CandidateReplayResultV1,
+    candidate_key_digest_v1, candidate_parse_digest_v1, candidate_semantic_digest_v1,
+    candidate_executable_digest_v1, candidate_manifest_build_v1,
+    candidate_index_empty_v1, candidate_index_variants_v1, candidate_index_insert_v1,
+    candidate_index_encode_v1, candidate_index_decode_v1,
+    candidate_replay_v1, candidate_index_replay_v1
+}
+
+extern fn rt_file_write_text(path: text, content: text) -> bool
+extern fn rt_getpid() -> i64
+extern fn rt_time_now_unix_micros() -> i64
+
+fn fresh_router(tag: text) -> TierRouter:
+    val base = "{get_temp_dir().replace("\\", "/")}/j2_cand_spec_{tag}_{rt_getpid()}_{rt_time_now_unix_micros()}"
+    val l1 = "{base}/ws/.simple/build-cache"
+    val l2 = "{base}/l2"
+    cas_open(l1)
+    cas_open(l2)
+    TierRouter(workspace_root: "{base}/ws", l1_root: l1, l2_root: l2, memo: {})
+
+fn fresh_router_with_l2(tag: text, l2_root: text) -> TierRouter:
+    val base = "{get_temp_dir().replace("\\", "/")}/j2_cand_spec_{tag}_{rt_getpid()}_{rt_time_now_unix_micros()}"
+    val l1 = "{base}/ws/.simple/build-cache"
+    cas_open(l1)
+    if l2_root != "":
+        cas_open(l2_root)
+    TierRouter(workspace_root: "{base}/ws", l1_root: l1, l2_root: l2_root, memo: {})
+
+fn make_manifest(action_digest: text, artifacts: [text], fp: text) -> ResultManifest:
+    ResultManifest(
+        action_digest: action_digest,
+        result_kind: "jit_object",
+        artifact_digests: artifacts,
+        output_fingerprint: fp,
+        dependency_manifest: "dep-{action_digest}",
+        producer_schema: 2
+    )
+
+fn baseline_key() -> CandidateKeyV1:
+    CandidateKeyV1(
+        source_digest: sha256_text("fn main(): helper()"),
+        language: "simple",
+        parser_profile: "default-v1",
+        entry_role: "script",
+        trust_domain: "machine_local",
+        artifact_kind: "jit_object"
+    )
+
+fn baseline_probes(std_helper_digest: text) -> [ResolutionProbeV1]:
+    [
+        ResolutionProbeV1(
+            root_role: "workspace",
+            module_name: "local/helper",
+            resolved: false,
+            content_digest: ""
+        ),
+        ResolutionProbeV1(
+            root_role: "stdlib",
+            module_name: "helper",
+            resolved: true,
+            content_digest: std_helper_digest
+        )
+    ]
+
+fn baseline_visible(std_helper_digest: text) -> Dict<text, text>:
+    var m: Dict<text, text> = {}
+    m["stdlib:helper"] = std_helper_digest
+    m
+
+fn status_name(s: CandidateReplayStatusV1) -> text:
+    match s:
+        case CandidateReplayStatusV1.Matched: "Matched"
+        case CandidateReplayStatusV1.ProbeMismatch(_): "ProbeMismatch"
+        case CandidateReplayStatusV1.SpecializationMismatch(_): "SpecializationMismatch"
+        case CandidateReplayStatusV1.AllowedRootViolation(_): "AllowedRootViolation"
+        case CandidateReplayStatusV1.PayloadTampered(_): "PayloadTampered"
+        case CandidateReplayStatusV1.KeyMismatch(_): "KeyMismatch"
+        case CandidateReplayStatusV1.InvalidManifest(_): "InvalidManifest"
+
+describe "TierRouter L2 fail-closed backfill and verified publish":
+    it "returns Miss and skips memo when L2 backfill fails due to corrupt L2 blob":
+        val tr = fresh_router("corrupt-backfill")
+        val act = sha256_text("act-corrupt-bf")
+        val art = cas_put(tr.l2_root, "verified-bytes")
+        val m = make_manifest(act, [art], "fp-bf")
+        expect(result_manifest_put(tr.l2_root, act, m)).to_equal(true)
+        action_index_put(tr.l2_root, CacheNamespace.MachineLocal, act, result_manifest_digest(m))
+        val blob_path = "{tr.l2_root}/cas/sha256/{art.substring(0, 2)}/{art.substring(2, art.len())}"
+        expect(rt_file_write_text(blob_path, "TAMPERED")).to_equal(true)
+
+        val res = tier_router_lookup(tr, CacheNamespace.MachineLocal, act)
+        val tag = match res:
+            case TierLookupResult.Miss: "Miss"
+            case TierLookupResult.HitL1(_): "HitL1"
+            case TierLookupResult.HitL2Backfilled(_): "HitL2Backfilled"
+        expect(tag).to_equal("Miss")
+        expect(tr.memo.has("machine_local:{act}")).to_equal(false)
+        expect(cas_has(tr.l1_root, art)).to_equal(false)
+
+    it "returns Miss when a pre-existing L1 blob is corrupt during backfill":
+        val tr = fresh_router("corrupt-preexisting-l1")
+        val act = sha256_text("act-corrupt-l1-bf")
+        val art_l2 = cas_put(tr.l2_root, "good-shared-bytes")
+        val art_l1 = cas_put(tr.l1_root, "good-shared-bytes")
+        expect(art_l1).to_equal(art_l2)
+        val m = make_manifest(act, [art_l2], "fp-l1-corrupt")
+        expect(result_manifest_put(tr.l2_root, act, m)).to_equal(true)
+        action_index_put(tr.l2_root, CacheNamespace.MachineLocal, act, result_manifest_digest(m))
+        val l1_blob_path = "{tr.l1_root}/cas/sha256/{art_l1.substring(0, 2)}/{art_l1.substring(2, art_l1.len())}"
+        expect(rt_file_write_text(l1_blob_path, "CORRUPT-L1-BYTES")).to_equal(true)
+
+        val res = tier_router_lookup(tr, CacheNamespace.MachineLocal, act)
+        val tag = match res:
+            case TierLookupResult.Miss: "Miss"
+            case TierLookupResult.HitL1(_): "HitL1"
+            case TierLookupResult.HitL2Backfilled(_): "HitL2Backfilled"
+        expect(tag).to_equal("Miss")
+        expect(tr.memo.has("machine_local:{act}")).to_equal(false)
+
+    it "returns Miss when L1 already has a conflicting action index entry during backfill":
+        val tr = fresh_router("conflict-backfill")
+        val act = sha256_text("act-bf-conflict")
+        val a1 = cas_put(tr.l1_root, "l1-bytes")
+        val a2 = cas_put(tr.l2_root, "l2-bytes")
+        val m1 = make_manifest(act, [a1], "fp-l1")
+        val m2 = make_manifest(act, [a2], "fp-l2")
+        action_index_put(tr.l1_root, CacheNamespace.MachineLocal, act, result_manifest_digest(m1))
+        expect(result_manifest_put(tr.l2_root, act, m2)).to_equal(true)
+        action_index_put(tr.l2_root, CacheNamespace.MachineLocal, act, result_manifest_digest(m2))
+
+        val res = tier_router_lookup(tr, CacheNamespace.MachineLocal, act)
+        val tag = match res:
+            case TierLookupResult.Miss: "Miss"
+            case TierLookupResult.HitL1(_): "HitL1"
+            case TierLookupResult.HitL2Backfilled(_): "HitL2Backfilled"
+        expect(tag).to_equal("Miss")
+        expect(tr.memo.has("machine_local:{act}")).to_equal(false)
+
+    it "publishes verified L1 artifacts into L2 and allows cross-workspace backfill":
+        val tr_a = fresh_router("pub-l2-src")
+        val act = sha256_text("act-l2-pub")
+        val art = cas_put(tr_a.l1_root, "cross-ws-object")
+        val m = make_manifest(act, [art], "fp-l2-pub")
+        val pub_res = tier_router_publish_l2(tr_a, act, m)
+        val pub_tag = match pub_res:
+            case TierL2PublishResult.PublishedL2: "PublishedL2"
+            case TierL2PublishResult.L2Unavailable: "L2Unavailable"
+            case TierL2PublishResult.ClosureIncomplete: "ClosureIncomplete"
+            case TierL2PublishResult.Conflict(_, _): "Conflict"
+        expect(pub_tag).to_equal("PublishedL2")
+
+        val tr_b = fresh_router_with_l2("pub-l2-dst", tr_a.l2_root)
+        expect(cas_has(tr_b.l1_root, art)).to_equal(false)
+        val look = tier_router_lookup(tr_b, CacheNamespace.MachineLocal, act)
+        val fp = match look:
+            case TierLookupResult.HitL2Backfilled(hm): hm.output_fingerprint
+            case _: ""
+        expect(fp).to_equal("fp-l2-pub")
+        expect(cas_has(tr_b.l1_root, art)).to_equal(true)
+
+    it "fails closed with L2Unavailable, ClosureIncomplete, invalid digest, mismatch, and Conflict":
+        val tr_no_l2 = fresh_router_with_l2("unavail", "")
+        val act0 = sha256_text("act-unavail")
+        val a0 = cas_put(tr_no_l2.l1_root, "bytes-0")
+        val m0 = make_manifest(act0, [a0], "fp-0")
+        val r_unavail = tier_router_publish_l2(tr_no_l2, act0, m0)
+        val unavail_tag = match r_unavail:
+            case TierL2PublishResult.L2Unavailable: "L2Unavailable"
+            case _: "Other"
+        expect(unavail_tag).to_equal("L2Unavailable")
+
+        val tr = fresh_router("pub-errors")
+        # Invalid / non-hex action_digest rejected.
+        val r_bad_act = tier_router_publish_l2(tr, "not-a-sha256", make_manifest("not-a-sha256", [a0], "fp-bad"))
+        val bad_act_tag = match r_bad_act:
+            case TierL2PublishResult.ClosureIncomplete: "ClosureIncomplete"
+            case _: "Other"
+        expect(bad_act_tag).to_equal("ClosureIncomplete")
+
+        # Empty action_digest rejected.
+        val r_empty_act = tier_router_publish_l2(tr, "", make_manifest("", [a0], "fp-empty"))
+        val empty_act_tag = match r_empty_act:
+            case TierL2PublishResult.ClosureIncomplete: "ClosureIncomplete"
+            case _: "Other"
+        expect(empty_act_tag).to_equal("ClosureIncomplete")
+
+        # m.action_digest != action_digest rejected.
+        val act_a = sha256_text("act-mismatch-a")
+        val act_b = sha256_text("act-mismatch-b")
+        val a_ok = cas_put(tr.l1_root, "ok-bytes")
+        val r_mismatch = tier_router_publish_l2(tr, act_a, make_manifest(act_b, [a_ok], "fp-mm"))
+        val mismatch_tag = match r_mismatch:
+            case TierL2PublishResult.ClosureIncomplete: "ClosureIncomplete"
+            case _: "Other"
+        expect(mismatch_tag).to_equal("ClosureIncomplete")
+
+        # Non-hex artifact digest rejected.
+        val act_bad_art = sha256_text("act-bad-art")
+        val r_bad_art = tier_router_publish_l2(tr, act_bad_art, make_manifest(act_bad_art, ["BAD-ART-DIGEST"], "fp-ba"))
+        val bad_art_tag = match r_bad_art:
+            case TierL2PublishResult.ClosureIncomplete: "ClosureIncomplete"
+            case _: "Other"
+        expect(bad_art_tag).to_equal("ClosureIncomplete")
+
+        # Missing artifact in CAS rejected.
+        val act_miss = sha256_text("act-missing-art")
+        val m_missing = make_manifest(act_miss, ["0000000000000000000000000000000000000000000000000000000000000000"], "fp-miss")
+        val r_inc = tier_router_publish_l2(tr, act_miss, m_missing)
+        val inc_tag = match r_inc:
+            case TierL2PublishResult.ClosureIncomplete: "ClosureIncomplete"
+            case _: "Other"
+        expect(inc_tag).to_equal("ClosureIncomplete")
+
+        # Conflict rejected without overwriting existing L2 entry.
+        val act_conflict = sha256_text("act-l2-conflict")
+        val a1 = cas_put(tr.l1_root, "ver-1")
+        val a2 = cas_put(tr.l1_root, "ver-2")
+        val m1 = make_manifest(act_conflict, [a1], "fp-1")
+        val m2 = make_manifest(act_conflict, [a2], "fp-2")
+        val r1 = tier_router_publish_l2(tr, act_conflict, m1)
+        val r1_ok = match r1:
+            case TierL2PublishResult.PublishedL2: true
+            case _: false
+        expect(r1_ok).to_equal(true)
+        val r2 = tier_router_publish_l2(tr, act_conflict, m2)
+        val r2_conflict = match r2:
+            case TierL2PublishResult.Conflict(existing, attempted): existing != attempted
+            case _: false
+        expect(r2_conflict).to_equal(true)
+
+describe "CandidateKeyV1 validation and path independence":
+    it "produces a stable 64-hex digest and rejects empty or absolute-path fields":
+        val k = baseline_key()
+        val d1 = candidate_key_digest_v1(k) ?? ""
+        val d2 = candidate_key_digest_v1(k) ?? ""
+        expect(d1.len()).to_equal(64)
+        expect(d1).to_equal(d2)
+
+        val empty_lang = CandidateKeyV1(
+            source_digest: k.source_digest, language: "", parser_profile: k.parser_profile,
+            entry_role: k.entry_role, trust_domain: k.trust_domain, artifact_kind: k.artifact_kind
+        )
+        expect(candidate_key_digest_v1(empty_lang) ?? "INVALID").to_equal("INVALID")
+
+        val posix_abs = CandidateKeyV1(
+            source_digest: "/work/a/main.spl", language: k.language, parser_profile: k.parser_profile,
+            entry_role: k.entry_role, trust_domain: k.trust_domain, artifact_kind: k.artifact_kind
+        )
+        expect(candidate_key_digest_v1(posix_abs) ?? "INVALID").to_equal("INVALID")
+
+        val win_abs = CandidateKeyV1(
+            source_digest: k.source_digest, language: k.language, parser_profile: "C:\\profiles\\p",
+            entry_role: k.entry_role, trust_domain: k.trust_domain, artifact_kind: k.artifact_kind
+        )
+        expect(candidate_key_digest_v1(win_abs) ?? "INVALID").to_equal("INVALID")
+
+        val traversal = CandidateKeyV1(
+            source_digest: k.source_digest, language: k.language, parser_profile: k.parser_profile,
+            entry_role: "../escape", trust_domain: k.trust_domain, artifact_kind: k.artifact_kind
+        )
+        expect(candidate_key_digest_v1(traversal) ?? "INVALID").to_equal("INVALID")
+
+describe "CandidateIndexV1 bounded retention and pure codec":
+    it "caps variants at 8 per candidate key, dedups by action_digest, and evicts oldest":
+        val k = baseline_key()
+        val key_digest = candidate_key_digest_v1(k) ?? ""
+        val std_d = sha256_text("fn helper(): 1")
+        val probes = baseline_probes(std_d)
+        var idx = candidate_index_empty_v1()
+        var i: i64 = 0
+        while i < 10:
+            val m = candidate_manifest_build_v1(
+                k, probes, [std_d], "spec-{i}", "payload-{i}", "producer-v1", ["workspace", "stdlib"]
+            )
+            match m:
+                case Some(manifest):
+                    idx = candidate_index_insert_v1(idx, manifest)
+                case None:
+                    assert_true(false)
+            i = i + 1
+        val retained = candidate_index_variants_v1(idx, key_digest)
+        expect(retained.len()).to_equal(CANDIDATE_INDEX_MAX_VARIANTS_V1)
+        expect(retained[0].specialization_key).to_equal("spec-2")
+        expect(retained[7].specialization_key).to_equal("spec-9")
+
+        val dup = candidate_manifest_build_v1(
+            k, probes, [std_d], "spec-4", "payload-4", "producer-v1", ["workspace", "stdlib"]
+        )
+        match dup:
+            case Some(manifest):
+                idx = candidate_index_insert_v1(idx, manifest)
+            case None:
+                assert_true(false)
+        val after_dup = candidate_index_variants_v1(idx, key_digest)
+        expect(after_dup.len()).to_equal(8)
+        expect(after_dup[7].specialization_key).to_equal("spec-4")
+
+    it "round-trips through pure encode/decode and rejects malformed canonical inputs":
+        val k = baseline_key()
+        val key_digest = candidate_key_digest_v1(k) ?? ""
+        val std_d = sha256_text("fn helper(): 42")
+        val probes = baseline_probes(std_d)
+        val m = match candidate_manifest_build_v1(
+            k, probes, [std_d], "spec-codec", "payload-codec", "prod-1", ["workspace", "stdlib"]
+        ):
+            case Some(manifest): manifest
+            case None:
+                assert_true(false)
+                return
+        var idx = candidate_index_insert_v1(candidate_index_empty_v1(), m)
+        val encoded = candidate_index_encode_v1(idx)
+        val decoded = candidate_index_decode_v1(encoded)
+        val decoded_count = match decoded:
+            case Some(didx):
+                val vs = candidate_index_variants_v1(didx, key_digest)
+                if vs.len() == 1 and vs[0].specialization_key == "spec-codec":
+                    vs[0].probes.len()
+                else:
+                    -1
+            case None: -1
+        expect(decoded_count).to_equal(2)
+
+        # Truncated and trailing garbage must fail closed.
+        val truncated = encoded.substring(0, encoded.len() - 4)
+        expect(candidate_index_decode_v1(truncated) == None).to_equal(true)
+        expect(candidate_index_decode_v1(encoded + "X") == None).to_equal(true)
+        expect(candidate_index_decode_v1("not-an-index") == None).to_equal(true)
+
+        # Leading-zero nat (e.g. "01;" for bucket count) must fail closed.
+        val hdr = "{CANDIDATE_INDEX_HEADER_V1.len()}:{CANDIDATE_INDEX_HEADER_V1}"
+        expect(candidate_index_decode_v1("{hdr}00;") == None).to_equal(true)
+        expect(candidate_index_decode_v1("{hdr}01;{key_digest.len()}:{key_digest}0;") == None).to_equal(true)
+
+        # vcnt > 8 must fail closed.
+        val over_idx = CandidateIndexV1(buckets: [
+            CandidateIndexBucketV1(
+                candidate_key_digest: key_digest,
+                variants: [m, m, m, m, m, m, m, m, m]
+            )
+        ])
+        expect(candidate_index_decode_v1(candidate_index_encode_v1(over_idx)) == None).to_equal(true)
+
+        # Duplicate action_digest in one bucket must fail closed.
+        val dup_action_idx = CandidateIndexV1(buckets: [
+            CandidateIndexBucketV1(
+                candidate_key_digest: key_digest,
+                variants: [m, m]
+            )
+        ])
+        expect(candidate_index_decode_v1(candidate_index_encode_v1(dup_action_idx)) == None).to_equal(true)
+
+        # Duplicate bucket key must fail closed.
+        val dup_bucket_idx = CandidateIndexV1(buckets: [
+            CandidateIndexBucketV1(candidate_key_digest: key_digest, variants: [m]),
+            CandidateIndexBucketV1(candidate_key_digest: key_digest, variants: [m])
+        ])
+        expect(candidate_index_decode_v1(candidate_index_encode_v1(dup_bucket_idx)) == None).to_equal(true)
+
+describe "CandidateReplayV1 allowed-root containment and integrity binding":
+    it "rejects probes with parent traversal, absolute paths, or unlisted root roles":
+        val k = baseline_key()
+        val key_digest = candidate_key_digest_v1(k) ?? ""
+        val std_d = sha256_text("fn helper(): 7")
+        val bad_traversal = [ResolutionProbeV1(root_role: "workspace", module_name: "../secret", resolved: true, content_digest: std_d)]
+        val bad_abs = [ResolutionProbeV1(root_role: "workspace", module_name: "/etc/passwd", resolved: true, content_digest: std_d)]
+        val bad_role = [ResolutionProbeV1(root_role: "external", module_name: "mod", resolved: true, content_digest: std_d)]
+        val vis = baseline_visible(std_d)
+
+        match candidate_manifest_build_v1(k, bad_traversal, [std_d], "s0", "p0", "prod", ["workspace"]):
+            case Some(m):
+                val r = candidate_replay_v1(m, CandidateReplayRequestV1(
+                    expected_key_digest: key_digest, expected_producer_digest: "prod",
+                    diagnostic_origin: "/tmp/b", allowed_roots: ["workspace"],
+                    visible_modules: vis, expected_dependency_digests: [std_d],
+                    specialization_key: "s0", payload: "p0"
+                ))
+                expect(status_name(r.status)).to_equal("AllowedRootViolation")
+                expect(r.reusable_parse).to_equal(false)
+            case None:
+                assert_true(false)
+
+        match candidate_manifest_build_v1(k, bad_abs, [std_d], "s0", "p0", "prod", ["workspace"]):
+            case Some(m):
+                val r = candidate_replay_v1(m, CandidateReplayRequestV1(
+                    expected_key_digest: key_digest, expected_producer_digest: "prod",
+                    diagnostic_origin: "/tmp/b", allowed_roots: ["workspace"],
+                    visible_modules: vis, expected_dependency_digests: [std_d],
+                    specialization_key: "s0", payload: "p0"
+                ))
+                expect(status_name(r.status)).to_equal("AllowedRootViolation")
+            case None:
+                assert_true(false)
+
+        match candidate_manifest_build_v1(k, bad_role, [std_d], "s0", "p0", "prod", ["workspace", "external"]):
+            case Some(m):
+                val r = candidate_replay_v1(m, CandidateReplayRequestV1(
+                    expected_key_digest: key_digest, expected_producer_digest: "prod",
+                    diagnostic_origin: "/tmp/b", allowed_roots: ["workspace"],
+                    visible_modules: vis, expected_dependency_digests: [std_d],
+                    specialization_key: "s0", payload: "p0"
+                ))
+                expect(status_name(r.status)).to_equal("AllowedRootViolation")
+            case None:
+                assert_true(false)
+
+    it "rejects tampered semantic_digest, action_digest, artifact_digest, producer mismatch, and dep mismatch":
+        val k = baseline_key()
+        val key_digest = candidate_key_digest_v1(k) ?? ""
+        val std_d = sha256_text("fn helper(): 11")
+        val probes = baseline_probes(std_d)
+        val allowed = ["workspace", "stdlib"]
+        val m = match candidate_manifest_build_v1(
+            k, probes, [std_d], "s0", "p0", "producer-1", allowed
+        ):
+            case Some(manifest): manifest
+            case None:
+                assert_true(false)
+                return
+
+        val req = CandidateReplayRequestV1(
+            expected_key_digest: key_digest,
+            expected_producer_digest: "producer-1",
+            diagnostic_origin: "/tmp/b",
+            allowed_roots: allowed,
+            visible_modules: baseline_visible(std_d),
+            expected_dependency_digests: [std_d],
+            specialization_key: "s0",
+            payload: "p0"
+        )
+
+        # Tampered semantic_digest.
+        val bad_sem = CandidateManifestV1(
+            candidate_key_digest: m.candidate_key_digest, probes: m.probes,
+            dependency_digests: m.dependency_digests, action_digest: m.action_digest,
+            semantic_digest: sha256_text("forged-semantic"), parse_digest: m.parse_digest,
+            specialization_key: m.specialization_key, artifact_digest: m.artifact_digest,
+            payload_sha256: m.payload_sha256, producer_digest: m.producer_digest,
+            allowed_roots: m.allowed_roots
+        )
+        val r_sem = candidate_replay_v1(bad_sem, req)
+        expect(status_name(r_sem.status)).to_equal("InvalidManifest")
+        expect(r_sem.reusable_parse).to_equal(false)
+
+        # Tampered action_digest.
+        val bad_act = CandidateManifestV1(
+            candidate_key_digest: m.candidate_key_digest, probes: m.probes,
+            dependency_digests: m.dependency_digests, action_digest: sha256_text("forged-action"),
+            semantic_digest: m.semantic_digest, parse_digest: m.parse_digest,
+            specialization_key: m.specialization_key, artifact_digest: m.artifact_digest,
+            payload_sha256: m.payload_sha256, producer_digest: m.producer_digest,
+            allowed_roots: m.allowed_roots
+        )
+        val r_act = candidate_replay_v1(bad_act, req)
+        expect(status_name(r_act.status)).to_equal("InvalidManifest")
+        expect(r_act.reusable_parse).to_equal(false)
+
+        # Tampered artifact_digest.
+        val bad_art = CandidateManifestV1(
+            candidate_key_digest: m.candidate_key_digest, probes: m.probes,
+            dependency_digests: m.dependency_digests, action_digest: m.action_digest,
+            semantic_digest: m.semantic_digest, parse_digest: m.parse_digest,
+            specialization_key: m.specialization_key, artifact_digest: sha256_text("forged-artifact"),
+            payload_sha256: m.payload_sha256, producer_digest: m.producer_digest,
+            allowed_roots: m.allowed_roots
+        )
+        val r_art = candidate_replay_v1(bad_art, req)
+        expect(status_name(r_art.status)).to_equal("InvalidManifest")
+        expect(r_art.reusable_parse).to_equal(false)
+
+        # Mismatched expected_producer_digest.
+        val req_bad_prod = CandidateReplayRequestV1(
+            expected_key_digest: key_digest, expected_producer_digest: "producer-2",
+            diagnostic_origin: "/tmp/b", allowed_roots: allowed,
+            visible_modules: baseline_visible(std_d), expected_dependency_digests: [std_d],
+            specialization_key: "s0", payload: "p0"
+        )
+        expect(status_name(candidate_replay_v1(m, req_bad_prod).status)).to_equal("InvalidManifest")
+
+        # Empty expected_producer_digest.
+        val req_empty_prod = CandidateReplayRequestV1(
+            expected_key_digest: key_digest, expected_producer_digest: "",
+            diagnostic_origin: "/tmp/b", allowed_roots: allowed,
+            visible_modules: baseline_visible(std_d), expected_dependency_digests: [std_d],
+            specialization_key: "s0", payload: "p0"
+        )
+        expect(status_name(candidate_replay_v1(m, req_empty_prod).status)).to_equal("InvalidManifest")
+
+        # Mismatched expected_dependency_digests.
+        val req_bad_dep = CandidateReplayRequestV1(
+            expected_key_digest: key_digest, expected_producer_digest: "producer-1",
+            diagnostic_origin: "/tmp/b", allowed_roots: allowed,
+            visible_modules: baseline_visible(std_d), expected_dependency_digests: [sha256_text("other-dep")],
+            specialization_key: "s0", payload: "p0"
+        )
+        val r_dep = candidate_replay_v1(m, req_bad_dep)
+        expect(status_name(r_dep.status)).to_equal("ProbeMismatch")
+        expect(r_dep.reusable_parse).to_equal(true)
+        expect(r_dep.reusable_semantic).to_equal(false)
+
+    it "normalizes Windows backslashes and POSIX slashes when checking negative probes":
+        val k = baseline_key()
+        val key_digest = candidate_key_digest_v1(k) ?? ""
+        val std_d = sha256_text("fn helper(): 5")
+        val shadow_d = sha256_text("fn helper(): 666")
+        val probes = baseline_probes(std_d)
+        val allowed = ["workspace", "stdlib"]
+        val m = match candidate_manifest_build_v1(
+            k, probes, [std_d], "s0", "p0", "producer-1", allowed
+        ):
+            case Some(manifest): manifest
+            case None:
+                assert_true(false)
+                return
+
+        var vis_win = baseline_visible(std_d)
+        vis_win["workspace:local\\helper"] = shadow_d
+        val r = candidate_replay_v1(m, CandidateReplayRequestV1(
+            expected_key_digest: key_digest, expected_producer_digest: "producer-1",
+            diagnostic_origin: "C:\\tmp\\b", allowed_roots: allowed,
+            visible_modules: vis_win, expected_dependency_digests: [std_d],
+            specialization_key: "s0", payload: "p0"
+        ))
+        expect(status_name(r.status)).to_equal("ProbeMismatch")
+        expect(r.reusable_parse).to_equal(true)
+        expect(r.reusable_semantic).to_equal(false)
+
+describe "CandidateIndexV1 Key Conformance Vectors A-E":
+    it "satisfies Vectors A, B, C, D, and E":
+        val k = baseline_key()
+        val key_digest = candidate_key_digest_v1(k) ?? ""
+        val std_d = sha256_text("fn helper(): 100")
+        val shadow_d = sha256_text("fn helper(): 999")
+        val probes_r = baseline_probes(std_d)
+        val payload_a = "native-jit-bytes-vec-a"
+        val allowed = ["workspace", "stdlib"]
+
+        # Vector A: original root /work/a with S, P, R, D baseline.
+        val m_a = match candidate_manifest_build_v1(
+            k, probes_r, [std_d], "jit-arg-i64", payload_a, "producer-1", allowed
+        ):
+            case Some(m): m
+            case None:
+                assert_true(false)
+                return
+        var idx = candidate_index_insert_v1(candidate_index_empty_v1(), m_a)
+        val res_a = candidate_index_replay_v1(idx, CandidateReplayRequestV1(
+            expected_key_digest: key_digest,
+            expected_producer_digest: "producer-1",
+            diagnostic_origin: "/work/a",
+            allowed_roots: allowed,
+            visible_modules: baseline_visible(std_d),
+            expected_dependency_digests: [std_d],
+            specialization_key: "jit-arg-i64",
+            payload: payload_a
+        ))
+        expect(status_name(res_a.status)).to_equal("Matched")
+        expect(res_a.reusable_parse).to_equal(true)
+        expect(res_a.reusable_semantic).to_equal(true)
+        expect(res_a.reusable_executable).to_equal(true)
+        expect(res_a.diagnostic_origin).to_equal("/work/a")
+
+        # Vector B: moved tree /tmp/b (/work/a deleted), same S, P, R, D -> all 3 digests equal A, origin differs.
+        val res_b = candidate_index_replay_v1(idx, CandidateReplayRequestV1(
+            expected_key_digest: key_digest,
+            expected_producer_digest: "producer-1",
+            diagnostic_origin: "/tmp/b",
+            allowed_roots: allowed,
+            visible_modules: baseline_visible(std_d),
+            expected_dependency_digests: [std_d],
+            specialization_key: "jit-arg-i64",
+            payload: payload_a
+        ))
+        expect(status_name(res_b.status)).to_equal("Matched")
+        expect(res_b.parse_digest).to_equal(res_a.parse_digest)
+        expect(res_b.semantic_digest).to_equal(res_a.semantic_digest)
+        expect(res_b.executable_digest).to_equal(res_a.executable_digest)
+        expect(res_b.diagnostic_origin).to_equal("/tmp/b")
+        expect(res_b.diagnostic_origin != res_a.diagnostic_origin).to_equal(true)
+
+        # Vector C: new root /tmp/b with S, P, R2, D2 (earlier negative probe now resolves to shadowed sibling).
+        var vis_c = baseline_visible(std_d)
+        vis_c["workspace:local/helper"] = shadow_d
+        val res_c = candidate_index_replay_v1(idx, CandidateReplayRequestV1(
+            expected_key_digest: key_digest,
+            expected_producer_digest: "producer-1",
+            diagnostic_origin: "/tmp/b",
+            allowed_roots: allowed,
+            visible_modules: vis_c,
+            expected_dependency_digests: [shadow_d, std_d],
+            specialization_key: "jit-arg-i64",
+            payload: payload_a
+        ))
+        expect(status_name(res_c.status)).to_equal("ProbeMismatch")
+        expect(res_c.reusable_parse).to_equal(true)
+        expect(res_c.reusable_semantic).to_equal(false)
+        expect(res_c.reusable_executable).to_equal(false)
+        expect(res_c.parse_digest).to_equal(res_a.parse_digest)
+
+        val probes_r2 = [
+            ResolutionProbeV1(root_role: "workspace", module_name: "local/helper", resolved: true, content_digest: shadow_d),
+            ResolutionProbeV1(root_role: "stdlib", module_name: "helper", resolved: true, content_digest: std_d)
+        ]
+        val m_c = match candidate_manifest_build_v1(
+            k, probes_r2, [shadow_d, std_d], "jit-arg-i64", "native-jit-bytes-vec-c", "producer-1", allowed
+        ):
+            case Some(m): m
+            case None:
+                assert_true(false)
+                return
+        expect(m_c.parse_digest).to_equal(m_a.parse_digest)
+        expect(m_c.semantic_digest != m_a.semantic_digest).to_equal(true)
+        expect(m_c.artifact_digest != m_a.artifact_digest).to_equal(true)
+
+        # Vector D: new root /tmp/b with S, P, R, D, changed JIT type arg -> same script semantics, specialization differs.
+        val res_d = candidate_index_replay_v1(idx, CandidateReplayRequestV1(
+            expected_key_digest: key_digest,
+            expected_producer_digest: "producer-1",
+            diagnostic_origin: "/tmp/b",
+            allowed_roots: allowed,
+            visible_modules: baseline_visible(std_d),
+            expected_dependency_digests: [std_d],
+            specialization_key: "jit-arg-f64",
+            payload: payload_a
+        ))
+        expect(status_name(res_d.status)).to_equal("SpecializationMismatch")
+        expect(res_d.reusable_parse).to_equal(true)
+        expect(res_d.reusable_semantic).to_equal(true)
+        expect(res_d.reusable_executable).to_equal(false)
+        expect(res_d.semantic_digest).to_equal(res_a.semantic_digest)
+        expect(res_d.specialization_key != res_a.specialization_key).to_equal(true)
+
+        # Vector E: original root same action as A, modified native payload -> payload validation refuses it.
+        val res_e = candidate_index_replay_v1(idx, CandidateReplayRequestV1(
+            expected_key_digest: key_digest,
+            expected_producer_digest: "producer-1",
+            diagnostic_origin: "/work/a",
+            allowed_roots: allowed,
+            visible_modules: baseline_visible(std_d),
+            expected_dependency_digests: [std_d],
+            specialization_key: "jit-arg-i64",
+            payload: "native-jit-bytes-TAMPERED"
+        ))
+        expect(status_name(res_e.status)).to_equal("PayloadTampered")
+        expect(res_e.reusable_parse).to_equal(true)
+        expect(res_e.reusable_semantic).to_equal(true)
+        expect(res_e.reusable_executable).to_equal(false)

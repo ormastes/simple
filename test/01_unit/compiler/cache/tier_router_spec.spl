@@ -2,147 +2,181 @@
 # Tier Router Specification
 
 **Category:** Infrastructure
-**Plan:** doc/03_plan/compiler/cache/c0_schema_freeze_2026-08-09.md
 **Design:** doc/05_design/compiler/semantic_incremental_build_cache_aop_formal_2026-08-09.md §14.2
 
 ## Overview
 
-Tests for the process -> workspace -> machine -> remote-main tier router:
-exact-key lookup, tier fallthrough with read-through backfill, and the
-process-level single-flight guard.
+Tests for the L1 workspace -> L2 machine TierRouter:
+exact-key lookup, L2 read-through backfill, fail-closed backfill failure,
+verified L2 publication, closure rejection, and conflict detection.
 """
 
 use std.spec.*
-use compiler.driver.cache.cas_store.{ResultManifest, result_manifest_put}
-use compiler.driver.cache.tier_router.tier_router.{
-    TierRoots, tier_roots_open, tier_router_lookup, tier_router_publish_workspace,
-    tier_router_process_get, tier_router_process_put,
-    tier_router_begin_single_flight, tier_router_end_single_flight, tier_router_is_in_flight
+use std.crypto.sha256.{sha256_text}
+use compiler.driver.cache.cas_store.{
+    ResultManifest, cas_open, cas_put, cas_get, cas_has,
+    result_manifest_put
 }
-use compiler.driver.cache.action_index.action_index.{action_index_put, ActionIndexPutOutcome}
+use compiler.driver.cache.action_index.action_index.{CacheNamespace, action_index_put}
+use compiler.driver.cache.tier_router.tier_router.{
+    TierRouter, TierLookupResult, TierPublishResult, TierL2PublishResult,
+    tier_router_open, tier_router_lookup, tier_router_publish,
+    tier_router_publish_l2, result_manifest_digest
+}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
 
 extern fn rt_dir_create_all(path: text) -> bool
-extern fn rt_time_now_unix_micros() -> i64
+extern fn rt_file_write_text(path: text, content: text) -> bool
 extern fn rt_getpid() -> i64
+extern fn rt_time_now_unix_micros() -> i64
 
-fn fresh_roots() -> TierRoots:
-    val base = "build/tmp/tier_router_spec/{rt_getpid()}-{rt_time_now_unix_micros()}"
-    val roots = TierRoots(
-        workspace_index_root: "{base}/workspace/actions/workspace/ws1",
-        workspace_cas_root: "{base}/workspace",
-        machine_index_root: "{base}/machine/actions/machine/repo1/user1",
-        machine_cas_root: "{base}/machine"
-    )
-    rt_dir_create_all(roots.workspace_index_root)
-    rt_dir_create_all(roots.machine_index_root)
-    tier_roots_open(roots)
-    roots
+fn fresh_router(tag: text) -> TierRouter:
+    val base = "{get_temp_dir().replace("\\", "/")}/cache_tier_router_j2_{tag}_{rt_getpid()}_{rt_time_now_unix_micros()}"
+    val l1 = "{base}/ws/.simple/build-cache"
+    val l2 = "{base}/l2"
+    cas_open(l1)
+    cas_open(l2)
+    TierRouter(workspace_root: "{base}/ws", l1_root: l1, l2_root: l2, memo: {})
 
-fn sample_manifest(tag: text) -> ResultManifest:
+fn fresh_router_with_l2(tag: text, l2_root: text) -> TierRouter:
+    val base = "{get_temp_dir().replace("\\", "/")}/cache_tier_router_j2_{tag}_{rt_getpid()}_{rt_time_now_unix_micros()}"
+    val l1 = "{base}/ws/.simple/build-cache"
+    cas_open(l1)
+    if l2_root != "":
+        cas_open(l2_root)
+    TierRouter(workspace_root: "{base}/ws", l1_root: l1, l2_root: l2_root, memo: {})
+
+fn sample_manifest(action_digest: text, artifact_digests: [text], fp: text) -> ResultManifest:
     ResultManifest(
-        action_digest: "action-digest-{tag}",
+        action_digest: action_digest,
         result_kind: "interpreter_module",
-        artifact_digests: ["artifact-{tag}-1", "artifact-{tag}-2"],
-        output_fingerprint: "fingerprint-{tag}",
-        dependency_manifest: "dep-manifest-{tag}",
-        aop_group_roots: [],
-        block_manifest_root: "",
-        diagnostics_digest: "",
+        artifact_digests: artifact_digests,
+        output_fingerprint: fp,
+        dependency_manifest: "dep-{action_digest}",
         producer_schema: 2
     )
 
 describe "tier_router_lookup exact-key fallthrough":
-    it "is a miss when nothing exists at any tier":
-        val roots = fresh_roots()
-        val result = tier_router_lookup(roots, "no-such-action-digest", nil)
-        expect(result.found).to_equal(false)
-        expect(result.tier).to_equal("miss")
+    it "returns Miss when nothing exists at L1 or L2":
+        val tr = fresh_router("miss")
+        val res = tier_router_lookup(tr, CacheNamespace.WorkspaceLocal, "no-such-action")
+        val is_miss = match res:
+            case TierLookupResult.Miss: true
+            case _: false
+        expect(is_miss).to_equal(true)
 
-    it "an entry seeded ONLY at the workspace tier (process tier untouched) is found at 'workspace'":
-        # Seed workspace directly, bypassing tier_router_publish_workspace's
-        # process-cache warm-up, so this genuinely exercises the L1 tier
-        # rather than the L0 process cache that a publish call also fills.
-        val roots = fresh_roots()
-        val manifest = sample_manifest("A")
-        val digest = result_manifest_put(roots.workspace_cas_root, manifest)
-        action_index_put(roots.workspace_index_root, manifest.action_digest, digest)
-        val result = tier_router_lookup(roots, manifest.action_digest, nil)
-        expect(result.found).to_equal(true)
-        expect(result.tier).to_equal("workspace")
-        expect(result.result_manifest_digest).to_equal(digest)
+    it "hits L1 after publish and memoizes subsequent lookups":
+        val tr = fresh_router("l1hit")
+        val art = cas_put(tr.l1_root, "payload-l1")
+        val m = sample_manifest("act-l1", [art], "fp-l1")
+        val pub_res = tier_router_publish(tr, CacheNamespace.WorkspaceLocal, "act-l1", m)
+        val published = match pub_res:
+            case TierPublishResult.Published: true
+            case _: false
+        expect(published).to_equal(true)
+        val hit = tier_router_lookup(tr, CacheNamespace.WorkspaceLocal, "act-l1")
+        val hit_digest = match hit:
+            case TierLookupResult.HitL1(hm): hm.action_digest
+            case _: ""
+        expect(hit_digest).to_equal("act-l1")
 
-    it "a SECOND lookup for the same key hits the process tier (backfilled by the first lookup)":
-        val roots = fresh_roots()
-        val manifest = sample_manifest("B")
-        val digest = result_manifest_put(roots.workspace_cas_root, manifest)
-        action_index_put(roots.workspace_index_root, manifest.action_digest, digest)
-        val first = tier_router_lookup(roots, manifest.action_digest, nil)
-        expect(first.tier).to_equal("workspace")
-        val second = tier_router_lookup(roots, manifest.action_digest, nil)
-        expect(second.tier).to_equal("process")
-        expect(second.result_manifest_digest).to_equal(first.result_manifest_digest)
+    it "never matches a different action digest":
+        val tr = fresh_router("exact")
+        val art = cas_put(tr.l1_root, "payload-exact")
+        val m = sample_manifest("act-exact", [art], "fp-exact")
+        tier_router_publish(tr, CacheNamespace.WorkspaceLocal, "act-exact", m)
+        val miss = tier_router_lookup(tr, CacheNamespace.WorkspaceLocal, "act-exact-other")
+        val is_miss = match miss:
+            case TierLookupResult.Miss: true
+            case _: false
+        expect(is_miss).to_equal(true)
 
-    it "an entry seeded ONLY at the machine tier is found at 'machine' and backfills workspace + process":
-        val roots = fresh_roots()
-        val manifest = sample_manifest("M")
-        val digest = result_manifest_put(roots.machine_cas_root, manifest)
-        action_index_put(roots.machine_index_root, manifest.action_digest, digest)
-        val first = tier_router_lookup(roots, manifest.action_digest, nil)
-        expect(first.tier).to_equal("machine")
-        # Backfilled into workspace: a fresh lookup after clearing process
-        # would now hit workspace, but process is warmer, so the very next
-        # lookup already reflects the backfill via 'process'.
-        val second = tier_router_lookup(roots, manifest.action_digest, nil)
-        expect(second.tier).to_equal("process")
-        expect(second.result_manifest_digest).to_equal(digest)
+    it "hits L2 and backfills into L1 so the second lookup hits L1":
+        val tr = fresh_router("l2backfill")
+        val art = cas_put(tr.l2_root, "payload-l2")
+        val m = sample_manifest("act-l2", [art], "fp-l2")
+        expect(result_manifest_put(tr.l2_root, "act-l2", m)).to_equal(true)
+        action_index_put(tr.l2_root, CacheNamespace.MachineLocal, "act-l2", result_manifest_digest(m))
+        expect(cas_has(tr.l1_root, art)).to_equal(false)
 
-    it "a lookup for a DIFFERENT action_digest never matches an unrelated stored entry (exact-key only)":
-        val roots = fresh_roots()
-        val manifest = sample_manifest("C")
-        val digest = result_manifest_put(roots.workspace_cas_root, manifest)
-        action_index_put(roots.workspace_index_root, manifest.action_digest, digest)
-        val result = tier_router_lookup(roots, "action-digest-C-nomatch", nil)
-        expect(result.found).to_equal(false)
+        val first = tier_router_lookup(tr, CacheNamespace.MachineLocal, "act-l2")
+        val first_tag = match first:
+            case TierLookupResult.HitL2Backfilled(hm): "l2:{hm.action_digest}"
+            case TierLookupResult.HitL1(_): "l1"
+            case TierLookupResult.Miss: "miss"
+        expect(first_tag).to_equal("l2:act-l2")
+        expect(cas_has(tr.l1_root, art)).to_equal(true)
 
-describe "tier_router single-flight guard":
-    it "begin succeeds for a key not currently in flight":
-        val ok = tier_router_begin_single_flight("single-flight-key-1")
-        expect(ok).to_equal(true)
-        expect(tier_router_is_in_flight("single-flight-key-1")).to_equal(true)
-        tier_router_end_single_flight("single-flight-key-1")
+        val second_router = TierRouter(workspace_root: tr.workspace_root, l1_root: tr.l1_root, l2_root: tr.l2_root, memo: {})
+        val second = tier_router_lookup(second_router, CacheNamespace.MachineLocal, "act-l2")
+        val second_tag = match second:
+            case TierLookupResult.HitL1(hm): "l1:{hm.action_digest}"
+            case TierLookupResult.HitL2Backfilled(_): "l2"
+            case TierLookupResult.Miss: "miss"
+        expect(second_tag).to_equal("l1:act-l2")
 
-    it "a reentrant begin for the SAME in-flight key is refused, not silently allowed":
-        tier_router_begin_single_flight("single-flight-key-2")
-        val reentrant = tier_router_begin_single_flight("single-flight-key-2")
-        expect(reentrant).to_equal(false)
-        tier_router_end_single_flight("single-flight-key-2")
+    it "fails closed with Miss when L2 artifact is corrupt during backfill":
+        val tr = fresh_router("l2corrupt")
+        val art = cas_put(tr.l2_root, "payload-corrupt-l2")
+        val m = sample_manifest("act-l2-corrupt", [art], "fp-corrupt")
+        expect(result_manifest_put(tr.l2_root, "act-l2-corrupt", m)).to_equal(true)
+        action_index_put(tr.l2_root, CacheNamespace.MachineLocal, "act-l2-corrupt", result_manifest_digest(m))
+        val blob_path = "{tr.l2_root}/cas/sha256/{art.substring(0, 2)}/{art.substring(2, art.len())}"
+        expect(rt_file_write_text(blob_path, "CORRUPTED")).to_equal(true)
 
-    it "after end, the same key can begin again":
-        tier_router_begin_single_flight("single-flight-key-3")
-        tier_router_end_single_flight("single-flight-key-3")
-        val again = tier_router_begin_single_flight("single-flight-key-3")
-        expect(again).to_equal(true)
-        tier_router_end_single_flight("single-flight-key-3")
+        val res = tier_router_lookup(tr, CacheNamespace.MachineLocal, "act-l2-corrupt")
+        val is_miss = match res:
+            case TierLookupResult.Miss: true
+            case _: false
+        expect(is_miss).to_equal(true)
+        expect(tr.memo.has("machine_local:act-l2-corrupt")).to_equal(false)
 
-describe "tier_router process tier":
-    it "process_put then process_get round-trips":
-        tier_router_process_put("process-key-1", "process-digest-1")
-        val got = tier_router_process_get("process-key-1")
-        val digest_or_empty = match got:
-            case Some(digest):
-                digest
-            case None:
-                ""
-        expect(digest_or_empty).to_equal("process-digest-1")
+describe "tier_router_publish and tier_router_publish_l2":
+    it "detects conflicting L1 publishes under the same action digest":
+        val tr = fresh_router("conflict-l1")
+        val a1 = cas_put(tr.l1_root, "one")
+        val a2 = cas_put(tr.l1_root, "two")
+        val m1 = sample_manifest("act-conflict", [a1], "fp-1")
+        val m2 = sample_manifest("act-conflict", [a2], "fp-2")
+        val r1 = tier_router_publish(tr, CacheNamespace.WorkspaceLocal, "act-conflict", m1)
+        val ok1 = match r1:
+            case TierPublishResult.Published: true
+            case _: false
+        expect(ok1).to_equal(true)
+        val r2 = tier_router_publish(tr, CacheNamespace.WorkspaceLocal, "act-conflict", m2)
+        val conflict2 = match r2:
+            case TierPublishResult.Conflict(existing, attempted): existing != attempted
+            case _: false
+        expect(conflict2).to_equal(true)
 
-describe "tier_router publish conflict":
-    it "publishing two different manifests under the same action_digest quarantines, never overwrites":
-        val roots = fresh_roots()
-        val m1 = sample_manifest("D")
-        val outcome1 = tier_router_publish_workspace(roots, m1.action_digest, m1)
-        expect(outcome1 == ActionIndexPutOutcome.Stored).to_equal(true)
+    it "publishes verified artifacts from L1 to L2 and serves another workspace":
+        val tr1 = fresh_router("pub-l2-a")
+        val act_shared = sha256_text("act-shared")
+        val art = cas_put(tr1.l1_root, "shared-l2-artifact")
+        val m = sample_manifest(act_shared, [art], "fp-shared")
+        val pub_l2 = tier_router_publish_l2(tr1, act_shared, m)
+        val l2_ok = match pub_l2:
+            case TierL2PublishResult.PublishedL2: true
+            case _: false
+        expect(l2_ok).to_equal(true)
+        expect(cas_has(tr1.l2_root, art)).to_equal(true)
 
-        var m2 = sample_manifest("D")
-        m2.output_fingerprint = "fingerprint-D-CHANGED"
-        val outcome2 = tier_router_publish_workspace(roots, m1.action_digest, m2)
-        expect(outcome2 == ActionIndexPutOutcome.ConflictQuarantined).to_equal(true)
+        val tr2 = fresh_router_with_l2("pub-l2-b", tr1.l2_root)
+        expect(cas_has(tr2.l1_root, art)).to_equal(false)
+        val lookup = tier_router_lookup(tr2, CacheNamespace.MachineLocal, act_shared)
+        val got = match lookup:
+            case TierLookupResult.HitL2Backfilled(hm): hm.output_fingerprint
+            case _: ""
+        expect(got).to_equal("fp-shared")
+        expect(cas_has(tr2.l1_root, art)).to_equal(true)
+
+    it "returns L2Unavailable when l2_root is empty":
+        val tr = fresh_router_with_l2("pub-l2-unavail", "")
+        val act_no_l2 = sha256_text("act-no-l2")
+        val art = cas_put(tr.l1_root, "only-l1")
+        val m = sample_manifest(act_no_l2, [art], "fp-no-l2")
+        val res = tier_router_publish_l2(tr, act_no_l2, m)
+        val is_unavail = match res:
+            case TierL2PublishResult.L2Unavailable: true
+            case _: false
+        expect(is_unavail).to_equal(true)
