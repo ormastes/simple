@@ -19,6 +19,7 @@ use std.common.net.http_core.{body_decision}
 use std.http_server.response.{serialize_response}
 use std.http_server.types.{HttpResponseData}
 use std.common.web.html_escape.{html_escape}
+use std.common.text_bytes.{text_to_bytes}
 use std.common.markdown.render.{render_markdown_line_html}
 use app.portal.git_repo.{
     RepoInfo, TreeEntry, CommitEntry,
@@ -42,6 +43,8 @@ use std.io_runtime.{env_get, time_now_unix_micros}
 val PUBLIC_ROOT = "src/app/portal/public"
 val COMMITS_PAGE_SIZE: i64 = 30
 val MAX_REQUEST_BODY: i32 = 16384
+val PORTAL_MAX_HEADERS: i64 = 128
+val PORTAL_MAX_HEADER_BYTES: i64 = 65536
 val SESSION_COOKIE_NAME = "portal_session"
 
 fn default_repo_root() -> text:
@@ -129,6 +132,9 @@ impl PortalServer:
                             print "Accept error: {e}"
 
     fn handle_connection(stream: TcpStream):
+        if stream.set_read_timeout(Some(15000)).is_err() or stream.set_write_timeout(Some(15000)).is_err():
+            val _ = stream.close()
+            return
         match stream.read_line_bounded(8192):
             Err(_):
                 val _ = stream.close()
@@ -138,11 +144,19 @@ impl PortalServer:
                 val raw_path = parsed.1
                 var fields: [(text, text)] = []
                 var headers_raw = ""
+                var header_count: i64 = 0
+                var header_bytes: i64 = 0
                 loop:
                     match stream.read_line_bounded(8192):
                         Ok(header_line):
                             if header_line.trim() == "":
                                 break
+                            header_count = header_count + 1
+                            header_bytes = header_bytes + text_to_bytes(header_line).len() + 1
+                            if header_count > PORTAL_MAX_HEADERS or header_bytes > PORTAL_MAX_HEADER_BYTES:
+                                val _ = stream.write_text(_finalize(_error_response(431, _status_reason(431), "Request headers too large.")))
+                                val _ = stream.close()
+                                return
                             headers_raw = headers_raw + header_line + "\n"
                             val colon = header_line.index_of(":")
                             if colon > 0:
@@ -515,13 +529,27 @@ fn _html_ok(body: text, content_type: text) -> HttpResponseData:
         chunked: false
     )
 
+fn _sanitize_disposition_filename(filename: text) -> text:
+    var out = ""
+    val n = filename.byte_len()
+    var i = 0
+    while i < n:
+        val b = filename.byte_at(i).to_i64()
+        if b >= 32 and b < 127 and b != 34 and b != 92 and b != 59:
+            out = out + filename.slice(i, i + 1)
+        else:
+            out = out + "_"
+        i = i + 1
+    if out == "": "download" else: out
+
 fn _raw_response(content: text, filename: text) -> HttpResponseData:
+    val safe_name = _sanitize_disposition_filename(filename)
     HttpResponseData(
         status: 200,
         reason: "OK",
         headers: [
             ("Content-Type", "application/octet-stream"),
-            ("Content-Disposition", "attachment; filename=\"{filename}\""),
+            ("Content-Disposition", "attachment; filename=\"{safe_name}\""),
             ("Server", "SimplePortal")
         ],
         body: content,
@@ -595,14 +623,19 @@ fn _logout_response() -> HttpResponseData:
     )
 
 fn _status_reason(status: i64) -> text:
-    if status == 200: return "OK"
-    if status == 400: return "Bad Request"
-    if status == 404: return "Not Found"
-    if status == 405: return "Method Not Allowed"
-    if status == 413: return "Content Too Large"
-    if status == 500: return "Internal Server Error"
-    if status == 501: return "Not Implemented"
-    "Error"
+    match status:
+        200: "OK"
+        302: "Found"
+        400: "Bad Request"
+        404: "Not Found"
+        405: "Method Not Allowed"
+        413: "Content Too Large"
+        429: "Too Many Requests"
+        431: "Request Header Fields Too Large"
+        500: "Internal Server Error"
+        501: "Not Implemented"
+        503: "Service Unavailable"
+        _: "Error"
 
 fn _finalize(resp: HttpResponseData) -> text:
     var out = resp

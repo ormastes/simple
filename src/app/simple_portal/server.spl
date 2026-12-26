@@ -6,6 +6,8 @@ use std.http_server.response.{
     build_html, build_json, build_text, serialize_response
 }
 use std.http_server.types.{HttpResponseData}
+use std.common.web.html_escape.{html_escape}
+use std.common.text_bytes.{text_to_bytes}
 use std.json.builder.{escape_json}
 use std.common.crypto.constant_time.{constant_time_compare}
 use std.common.crypto.sha256.{sha256_text}
@@ -20,6 +22,9 @@ use app.simple_portal.content_db.{
 use std.io_runtime.{file_exists, read_file_text_result}
 use std.io_runtime.{env_get, file_write}
 use std.nogc_sync_mut.io.dir_ops.{dir_create}
+
+val SIMPLE_PORTAL_MAX_HEADERS: i64 = 128
+val SIMPLE_PORTAL_MAX_HEADER_BYTES: i64 = 65536
 
 var g_simple_portal_run_seq: i64 = 0
 
@@ -68,6 +73,9 @@ class SimplePortalServer:
                             print "Accept error: {e}"
 
     fn handle_connection(stream: TcpStream):
+        if stream.set_read_timeout(Some(15000)).is_err() or stream.set_write_timeout(Some(15000)).is_err():
+            val _ = stream.close()
+            return
         match stream.read_line_bounded(8192):
             Err(_):
                 val _ = stream.close()
@@ -77,11 +85,19 @@ class SimplePortalServer:
                 val path = parsed.1
                 var headers = ""
                 var fields: [(text, text)] = []
+                var header_count: i64 = 0
+                var header_bytes: i64 = 0
                 loop:
                     match stream.read_line_bounded(8192):
                         Ok(header_line):
                             if header_line.trim() == "":
                                 break
+                            header_count = header_count + 1
+                            header_bytes = header_bytes + text_to_bytes(header_line).len() + 1
+                            if header_count > SIMPLE_PORTAL_MAX_HEADERS or header_bytes > SIMPLE_PORTAL_MAX_HEADER_BYTES:
+                                val _ = stream.write_text(self._error("Request headers too large", 431))
+                                val _ = stream.close()
+                                return
                             headers = headers + header_line + "\n"
                             val colon = header_line.index_of(":")
                             if colon > 0:
@@ -118,7 +134,7 @@ class SimplePortalServer:
         if method != "GET" and method != "HEAD" and method != "POST":
             return self._method_not_allowed(clean_path)
 
-        if body.length() > self.max_body_bytes:
+        if body.byte_len() > self.max_body_bytes:
             return self._finalize(_build_error(413, "Request entity too large"), false, true)
 
         if clean_path.starts_with("/static/"):
@@ -347,7 +363,7 @@ fn _add_response_header(resp: HttpResponseData, name: text, value: text) -> Http
 fn _build_error(status: i64, message: text) -> HttpResponseData:
     val reason = _status_reason(status)
     val body = "<html><head><title>{status} {reason}</title></head>" +
-               "<body><h1>{status} {reason}</h1><p>{message}</p>" +
+               "<body><h1>{status} {reason}</h1><p>{html_escape(message)}</p>" +
                "<hr><p>SimpleServer</p></body></html>"
     HttpResponseData(
         status: status,
@@ -375,6 +391,7 @@ fn _status_reason(status: i64) -> text:
         404: "Not Found"
         405: "Method Not Allowed"
         413: "Request Entity Too Large"
+        431: "Request Header Fields Too Large"
         500: "Internal Server Error"
         501: "Not Implemented"
         _: "Error"

@@ -46,11 +46,37 @@ pub fn process_command(session: UISession, cmd: text) -> text:
         "ping":
             return "{\"status\": \"pong\"}\n"
         _:
-            return "{\"error\": \"unknown command: {command_name}\"}\n"
+            return "{\"error\": \"unknown command: {escape_json(command_name)}\"}\n"
 
 # =========================================================================
 # JSON Helpers
 # =========================================================================
+
+fn escape_json(s: text) -> text:
+    val n = s.byte_len()
+    var parts: [text] = []
+    var span_start = 0
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i).to_i64()
+        var repl = ""
+        if b == 34: repl = "\\\""
+        elif b == 92: repl = "\\\\"
+        elif b == 10: repl = "\\n"
+        elif b == 13: repl = "\\r"
+        elif b == 9: repl = "\\t"
+        elif b < 32 or b == 127: repl = " "
+        if repl != "":
+            if i > span_start:
+                parts.push(s.slice(span_start, i))
+            parts.push(repl)
+            span_start = i + 1
+        i = i + 1
+    if span_start == 0:
+        return s
+    if span_start < n:
+        parts.push(s.slice(span_start, n))
+    parts.join("")
 
 fn _state_json(session: UISession) -> text:
     """Serialize session state to JSON."""
@@ -61,9 +87,9 @@ fn _state_json(session: UISession) -> text:
     val surfaces = session.surfaces
     val surface_count = surfaces.surface_count()
     var json = "{"
-    json = "{json}\"mode\": \"{mode}\","
-    json = "{json}\"focused\": \"{focused}\","
-    json = "{json}\"viewport\": \"{vp.describe()}\","
+    json = "{json}\"mode\": \"{escape_json(mode)}\","
+    json = "{json}\"focused\": \"{escape_json(focused)}\","
+    json = "{json}\"viewport\": \"{escape_json(vp.describe())}\","
     json = "{json}\"surface_count\": {surface_count}"
     json = "{json}}\n"
     return json
@@ -76,7 +102,7 @@ fn _changes_json(session: UISession, count: i32) -> text:
     for desc in changes:
         val sep = if first: "" else: ","
         first = false
-        items = "{items}{sep}\"{desc}\""
+        items = "{items}{sep}\"{escape_json(desc)}\""
     return "{\"changes\": [{items}]}\n"
 
 fn _extract_json_field(json: text, field: text) -> text:
@@ -145,6 +171,9 @@ impl CLISocketServer:
 
     fn _handle_client(stream: TcpStream):
         """Handle a single client connection with NDJSON protocol."""
+        if stream.set_read_timeout(Some(15000)).is_err() or stream.set_write_timeout(Some(15000)).is_err():
+            val _ = stream.close()
+            return
         loop:
             match stream.read_line_bounded(8192):
                 Ok(line):
