@@ -1,0 +1,115 @@
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/expression_core.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# Reject inexact integer literal fallbacks on `f32?` coalesce (`o ?? <int_lit>`)
+
+Reproducer and prevention spec for:
+`f32_optional_inexact_integer_fallback_rounded_natively_2026-12-24`
+
+By decisions 13 and 26, a plain integer literal enters an `f32` only when `f32`
+holds it exactly (at most 24 significant bits). An inexact integer literal like
+`16777217` or `-16777217` as the RHS fallback of `o ?? <int_lit>` when `o: f32?`
+must fail HIR lowering with `E-HIR-F32-LITERAL` instead of silently differing
+between interpreter (`16777217`) and native (`16777216`).
+"""
+
+# @tag:unit
+# @tag:compiler
+# @tag:hir
+
+use std.spec.{describe, it, expect, step}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn f32_opt_hir_error(body: text) -> text:
+    val source = "fn probe() -> i64:\n" + body + "\n"
+    val ast = parse_full_frontend(source, "f32_opt_fb.spl", "f32_opt_fb", Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var lowering = HirLowering.with_filename("f32_opt_fb.spl")
+    val _ = lowering.lower_module(ast)
+    for err in lowering.errors:
+        return err.message
+    ""
+
+fn f32_opt_interp(source: text) -> text:
+    val ast = parse_full_frontend(source, "f32_opt_interp.spl", "f32_opt_interp", Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var lowering = HirLowering.with_filename("f32_opt_interp.spl")
+    val hir = lowering.lower_module(ast)
+    for err in lowering.errors:
+        return "hir: " + err.message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): n.to_text()
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "other"
+        case Err(e): "error: " + e.message
+
+fn f32_opt_mir_errors(source: text) -> text:
+    val ast = parse_full_frontend(source, "f32_opt_mir.spl", "f32_opt_mir", Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var hir_lowering = HirLowering.with_filename("f32_opt_mir.spl")
+    val hir = hir_lowering.lower_module(ast)
+    for err in hir_lowering.errors:
+        return "hir: " + err.message
+    var mir_lowering = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    val _ = mir_lowering.lower_module(hir)
+    for err in mir_lowering.errors:
+        return "mir: " + err.message
+    ""
+
+describe "f32? coalesce integer literal fallback":
+    it "rejects inexact integer literal 16777217 on empty f32? with E-HIR-F32-LITERAL":
+        step("Reproducer from doc/08_tracking/bug/f32_optional_inexact_integer_fallback_rounded_natively_2026-12-24.md")
+        val err = f32_opt_hir_error("    val o: f32? = None\n    val v = o ?? 16777217\n    v as i64")
+        expect(err).to_contain("E-HIR-F32-LITERAL")
+
+    it "rejects negated and parenthesized inexact integer literals on f32?":
+        step("Negative and parenthesized literals with >24 significant bits fail at HIR lowering")
+        expect(f32_opt_hir_error("    val o: f32? = None\n    val v = o ?? -16777217\n    v as i64")).to_contain("E-HIR-F32-LITERAL")
+        expect(f32_opt_hir_error("    val o: f32? = None\n    val v = o ?? (16777217)\n    v as i64")).to_contain("E-HIR-F32-LITERAL")
+        expect(f32_opt_hir_error("    val o: f32? = None\n    val v = o ?? 33554434\n    v as i64")).to_contain("E-HIR-F32-LITERAL")
+        expect(f32_opt_hir_error("    val o: f32? = Some(1.0)\n    val v = o ?? 16777217\n    v as i64")).to_contain("E-HIR-F32-LITERAL")
+
+    it "accepts exact f32 integer literal fallbacks in HIR, interpreter, and MIR":
+        step("0, 42, 16777216, -16777216, and 16777218 all have <=24 significant bits")
+        val src = "fn exact_all() -> text:\n" +
+            "    val o: f32? = None\n" +
+            "    val a = (o ?? 16777216) as i64\n" +
+            "    val b = (o ?? 0) as i64\n" +
+            "    val c = (o ?? -16777216) as i64\n" +
+            "    val d = (o ?? 42) as i64\n" +
+            "    val e = (o ?? 16777218) as i64\n" +
+            "    \"\{a\} \{b\} \{c\} \{d\} \{e\}\"\n" +
+            "fn main() -> text:\n" +
+            "    exact_all()\n"
+        expect(f32_opt_interp(src)).to_equal("16777216 0 -16777216 42 16777218")
+        expect(f32_opt_mir_errors(src)).to_equal("")
+
+    it "keeps exact f32? fallback arithmetic in f32":
+        step("((o ?? 16777216) + 1.0) rounds in f32 to 16777216")
+        val src = "fn main() -> i64:\n" +
+            "    val o: f32? = None\n" +
+            "    ((o ?? 16777216) + 1.0) as i64\n"
+        expect(f32_opt_interp(src)).to_equal("16777216")
+        expect(f32_opt_mir_errors(src)).to_equal("")
+
+    it "still allows f64? integer fallback and explicit f64 fallback on f32?":
+        step("f64 holds 16777217 exactly; typed f64 fallback widens f32? to f64")
+        expect(f32_opt_hir_error("    val o: f64? = None\n    val v = o ?? 16777217\n    v as i64")).to_equal("")
+        expect(f32_opt_hir_error("    val o: f32? = None\n    val d: f64 = 16777217.0\n    val v = o ?? d\n    v as i64")).to_equal("")

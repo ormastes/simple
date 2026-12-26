@@ -1,6 +1,6 @@
 # An integer literal that f32 cannot hold is rounded natively as the fallback of an `f32?`
 
-**Status:** OPEN (P2)
+**Status:** FIXED (P2, 2026-12-26 rel100-lane-c27, `2e7975c9c8`, `test/01_unit/compiler/20.hir/f32_optional_inexact_int_fallback_spec.spl`)
 **Found:** 2026-12-24, review 101 of `work/rel100-f32-literal-c21f`
 
 ## What is wrong

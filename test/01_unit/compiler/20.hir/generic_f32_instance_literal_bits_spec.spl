@@ -1,0 +1,237 @@
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/call_arity.spl
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/expression_core.spl
+# @cover src/compiler/20.hir/hir_lowering/statements.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# Generic `f32` constructor slots and generic call return typing
+
+Reproducer and prevention spec for:
+`generic_f32_instance_keeps_f64_literal_bits_2026-12-24`
+
+1. `Bx<f32>(v: 0.1)` (and positional `Bx<f32>(0.1)`, generic class `CBx<f32>(v: 0.1)`,
+   field write `b.v = 0.1`, explicit turbofish `idt<f32>(0.1)`) substitutes `T -> f32`
+   and rounds plain literals to `f32` rather than keeping `f64` bits.
+2. `idt(g) + 0.1` and `idt(h) == 0.1` with `fn idt<T>(x: T) -> T` infer return
+   type `f32` from the `f32` argument so arithmetic and comparisons run as `f32`.
+"""
+
+# @tag:unit
+# @tag:compiler
+# @tag:hir
+
+use std.spec.{describe, it, expect, step}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir_opt.mod.{optimize_module, OptLevel}
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend_types.*
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn gf_interp(source: text) -> text:
+    val ast = parse_full_frontend(source, "gf.spl", "gf", Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var lowering = HirLowering.with_filename("gf.spl")
+    val hir = lowering.lower_module(ast)
+    for err in lowering.errors:
+        return "hir: " + err.message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(BackendResult.Value(Value.Int(n))): n.to_text()
+        case Ok(_): "other"
+        case Err(e): "error: " + e.message
+
+fn gf_hir_error(source: text) -> text:
+    val ast = parse_full_frontend(source, "gf_err.spl", "gf_err", Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var lowering = HirLowering.with_filename("gf_err.spl")
+    val _ = lowering.lower_module(ast)
+    for err in lowering.errors:
+        return err.message
+    ""
+
+fn gf_mir_errors(source: text) -> text:
+    val ast = parse_full_frontend(source, "gf_mir.spl", "gf_mir", Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var hir_lowering = HirLowering.with_filename("gf_mir.spl")
+    val hir = hir_lowering.lower_module(ast)
+    for err in hir_lowering.errors:
+        return "hir: " + err.message
+    var mir_lowering = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    val _ = mir_lowering.lower_module(hir)
+    for err in mir_lowering.errors:
+        return "mir: " + err.message
+    ""
+
+fn gf_llvm_ir(source: text, name: text) -> text:
+    val ast = parse_full_frontend(source, name + ".spl", name, Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var hir_lowering = HirLowering.with_filename(name + ".spl")
+    val hir = hir_lowering.lower_module(ast)
+    for err in hir_lowering.errors:
+        return "hir: " + err.message
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val mir = optimize_module(mir_lowering.lower_module(hir), OptLevel.NoOpt)
+    for err in mir_lowering.errors:
+        return "mir: " + err.message
+    var llvm = MirToLlvm.create(name, CodegenTarget.Host, None)
+    val ir = llvm.translate_module(mir)
+    if llvm.codegen_errors.len() > 0:
+        return "llvm: " + llvm.codegen_errors[0]
+    ir
+
+fn gf_ir_fn_body(ir: text, fn_header: text) -> text:
+    val start = ir.index_of(fn_header)
+    if start < 0:
+        return ""
+    val rest = ir.substring(start, ir.byte_len())
+    val end = rest.index_of("\n}\n")
+    if end < 0:
+        return rest
+    rest.substring(0, end)
+
+val GF_STRUCT_PROG = "struct Bx<T>:\n" +
+    "    v: T\n" +
+    "\n" +
+    "class CBx<T>:\n" +
+    "    v: T\n" +
+    "\n" +
+    "fn tenth() -> f32:\n" +
+    "    0.1\n" +
+    "\n" +
+    "fn yes(c: bool) -> i64:\n" +
+    "    if c:\n" +
+    "        return 1\n" +
+    "    0\n" +
+    "\n" +
+    "fn bx_named_eq() -> bool:\n" +
+    "    val b = Bx<f32>(v: 0.1)\n" +
+    "    b.v == 0.1 and b.v == tenth()\n" +
+    "\n" +
+    "fn bx_pos_eq() -> bool:\n" +
+    "    val b = Bx<f32>(0.1)\n" +
+    "    b.v == 0.1 and b.v == tenth()\n" +
+    "\n" +
+    "fn cbx_eq() -> bool:\n" +
+    "    val c = CBx<f32>(v: 0.1)\n" +
+    "    c.v == 0.1 and c.v == tenth()\n" +
+    "\n" +
+    "fn bx_assign_eq() -> bool:\n" +
+    "    var b = Bx<f32>(v: 0.5)\n" +
+    "    b.v = 0.1\n" +
+    "    b.v == 0.1 and b.v == tenth()\n" +
+    "\n" +
+    "fn bx_f32_arith() -> i64:\n" +
+    "    val b = Bx<f32>(v: 16777216.0)\n" +
+    "    (b.v + 1.0) as i64\n" +
+    "\n" +
+    "fn bx_f64_control() -> i64:\n" +
+    "    val b = Bx<f64>(v: 16777216.0)\n" +
+    "    (b.v + 1.0) as i64\n" +
+    "\n" +
+    "fn main() -> text:\n" +
+    "    \"\{yes(bx_named_eq())\} \{yes(bx_pos_eq())\} \{yes(cbx_eq())\} \{yes(bx_assign_eq())\} \{bx_f32_arith()\} \{bx_f64_control()\}\"\n"
+
+val GF_IDT_PROG = "fn idt<T>(x: T) -> T:\n" +
+    "    x\n" +
+    "\n" +
+    "fn tenth() -> f32:\n" +
+    "    0.1\n" +
+    "\n" +
+    "fn yes(c: bool) -> i64:\n" +
+    "    if c:\n" +
+    "        return 1\n" +
+    "    0\n" +
+    "\n" +
+    "fn idt_eq() -> bool:\n" +
+    "    val h: f32 = 0.1\n" +
+    "    idt(h) == 0.1 and 0.1 == idt(h) and idt(h) == tenth()\n" +
+    "\n" +
+    "fn idt_arith() -> i64:\n" +
+    "    val g: f32 = 16777216.0\n" +
+    "    (idt(g) + 1.0) as i64\n" +
+    "\n" +
+    "fn idt_arith_lhs() -> i64:\n" +
+    "    val g: f32 = 16777216.0\n" +
+    "    (1.0 + idt(g)) as i64\n" +
+    "\n" +
+    "fn idt_nested() -> i64:\n" +
+    "    val g: f32 = 16777216.0\n" +
+    "    (idt(idt(g)) + 1.0) as i64\n" +
+    "\n" +
+    "fn idt_turbofish() -> bool:\n" +
+    "    idt<f32>(0.1) == 0.1 and idt<f32>(0.1) == tenth()\n" +
+    "\n" +
+    "fn idt_f64_control() -> i64:\n" +
+    "    val d: f64 = 16777216.0\n" +
+    "    (idt(d) + 1.0) as i64\n" +
+    "\n" +
+    "pub fn answer(k: i64) -> i64:\n" +
+    "    if k == 0:\n" +
+    "        return yes(idt_eq())\n" +
+    "    if k == 1:\n" +
+    "        return idt_arith()\n" +
+    "    if k == 2:\n" +
+    "        return idt_arith_lhs()\n" +
+    "    if k == 3:\n" +
+    "        return idt_nested()\n" +
+    "    if k == 4:\n" +
+    "        return yes(idt_turbofish())\n" +
+    "    if k == 5:\n" +
+    "        return idt_f64_control()\n" +
+    "    -1\n" +
+    "\n" +
+    "fn main() -> text:\n" +
+    "    \"\{answer(0)\} \{answer(1)\} \{answer(2)\} \{answer(3)\} \{answer(4)\} \{answer(5)\}\"\n"
+
+describe "generic f32 constructor and generic call return typing":
+    it "rounds literals entering Bx<f32> struct/class slots to f32 in interpreter and MIR":
+        step("Bx<f32>(v: 0.1), positional Bx<f32>(0.1), CBx<f32>(v: 0.1), field assign, and f32 arithmetic")
+        expect(gf_interp(GF_STRUCT_PROG)).to_equal("1 1 1 1 16777216 16777217")
+        expect(gf_mir_errors(GF_STRUCT_PROG)).to_equal("")
+
+    it "infers f32 return type for idt(g) + 1.0 and idt(h) == 0.1 in interpreter and MIR":
+        step("fn idt<T>(x: T) -> T preserves f32 literal coercion and arithmetic")
+        expect(gf_interp(GF_IDT_PROG)).to_equal("1 16777216 16777216 16777216 1 16777217")
+        expect(gf_mir_errors(GF_IDT_PROG)).to_equal("")
+
+    it "emits fptrunc-to-float and fadd float in LLVM IR for Bx<f32> and idt(g)":
+        step("Verify native LLVM IR truncates 0.1 to float in Bx<f32> and idt(h)==0.1 and performs fadd float for idt(g)+1.0")
+        val struct_ir = gf_llvm_ir(GF_STRUCT_PROG, "gf_struct")
+        val bx_named_ir = gf_ir_fn_body(struct_ir, "define i1 @gf_struct.bx_named_eq(")
+        val bx_arith_ir = gf_ir_fn_body(struct_ir, "define i64 @gf_struct.bx_f32_arith(")
+        expect(bx_named_ir).to_contain("fptrunc double")
+        expect(bx_named_ir).to_contain("to float")
+        expect(bx_arith_ir).to_contain("fadd float")
+
+        val idt_ir = gf_llvm_ir(GF_IDT_PROG, "gf_idt")
+        val idt_eq_ir = gf_ir_fn_body(idt_ir, "define i1 @gf_idt.idt_eq(")
+        val idt_arith_ir = gf_ir_fn_body(idt_ir, "define i64 @gf_idt.idt_arith(")
+        val idt_arith_lhs_ir = gf_ir_fn_body(idt_ir, "define i64 @gf_idt.idt_arith_lhs(")
+        val idt_nested_ir = gf_ir_fn_body(idt_ir, "define i64 @gf_idt.idt_nested(")
+        expect(idt_eq_ir).to_contain("fptrunc double")
+        expect(idt_arith_ir).to_contain("fadd float")
+        expect(idt_arith_lhs_ir).to_contain("fadd float")
+        expect(idt_nested_ir).to_contain("fadd float")
+
+    it "rejects inexact integer literals in Bx<f32> and beside idt(g)":
+        step("E-HIR-F32-LITERAL fires for 16777217 in generic f32 slots and beside idt(g)")
+        val bx_bad = "struct Bx<T>:\n    v: T\nfn main() -> i64:\n    val b = Bx<f32>(v: 16777217)\n    b.v as i64\n"
+        val idt_bad = "fn idt<T>(x: T) -> T:\n    x\nfn main() -> i64:\n    val g: f32 = 1.0\n    (idt(g) + 16777217) as i64\n"
+        expect(gf_hir_error(bx_bad)).to_contain("E-HIR-F32-LITERAL")
+        expect(gf_hir_error(idt_bad)).to_contain("E-HIR-F32-LITERAL")

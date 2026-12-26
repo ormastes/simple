@@ -1,6 +1,6 @@
 # A free function called as a method on a scalar does not resolve
 
-**Status:** open
+**Status:** fixed (2026-12-26 rel100-lane-c27, `2e7975c9c8`, `test/01_unit/compiler/50.mir/scalar_option_ufcs_free_fn_spec.spl`)
 **Severity:** P2
 **Found:** 2026-12-25
 

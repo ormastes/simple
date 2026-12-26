@@ -963,6 +963,122 @@ impl MirLowering:
         self.builder = b_unit
         Some(unit_local)
 
+    me ufcs_free_fn_takes_optional_v1(method: text, explicit_arg_count: i64) -> bool:
+        """True when a free function in scope named `method` takes an Optional
+        as its first parameter and accepts `explicit_arg_count` extra arguments.
+        Used so `x.abs()` on `i64?` with `fn abs(o: i64?)` in scope hands `abs`
+        the option itself instead of unwrapping `x` to `i64`."""
+        val func_id = self.symbols.lookup_function(method) ?? SymbolId(id: -1)
+        if func_id.id < 0:
+            return false
+        val param_types = self.resolved_call_hir_param_types(func_id)
+        if param_types.len() < explicit_arg_count + 1:
+            return false
+        match param_types[0].kind:
+            case HirTypeKind.Optional(_): true
+            case _: false
+
+    fn ufcs_scalar_or_option_param_matches_v1(recv_type: HirType, param_type: HirType) -> bool:
+        """Strict type match between a scalar/Str/Optional receiver and a free
+        function's first parameter for Unresolved UFCS fallback."""
+        match recv_type.kind:
+            case HirTypeKind.Error | HirTypeKind.Infer(_, _): return false
+            case _: ()
+        match param_type.kind:
+            case HirTypeKind.TypeParam(_, _) | HirTypeKind.Any:
+                return match recv_type.kind:
+                    case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.Str | HirTypeKind.Optional(_): true
+                    case _: false
+            case _: ()
+        match (recv_type.kind, param_type.kind):
+            case (HirTypeKind.Int(rb, rs), HirTypeKind.Int(pb, ps)): rb == pb and rs == ps
+            case (HirTypeKind.Float(rb), HirTypeKind.Float(pb)): rb == pb
+            case (HirTypeKind.Bool, HirTypeKind.Bool): true
+            case (HirTypeKind.Char, HirTypeKind.Char): true
+            case (HirTypeKind.Str, HirTypeKind.Str): true
+            case (HirTypeKind.Optional(r_inner), HirTypeKind.Optional(p_inner)):
+                match p_inner.kind:
+                    case HirTypeKind.TypeParam(_, _) | HirTypeKind.Any | HirTypeKind.Infer(_, _): true
+                    case _: hir_types_equal(r_inner, p_inner)
+            case _: false
+
+    me ufcs_receiver_scalar_or_option_type_v1(receiver: HirExpr, receiver_local: LocalId, fallback_type: HirType?) -> HirType?:
+        """Recover a concrete scalar, text, or Optional HIR type for an
+        Unresolved method receiver; None for untyped or non-scalar values."""
+        if val opt_inner = self.option_inner_hir_type_for_local(receiver, receiver_local):
+            return Some(HirType(kind: HirTypeKind.Optional(opt_inner), span: receiver.span))
+        if val fb = fallback_type:
+            match fb.kind:
+                case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.Str | HirTypeKind.Optional(_):
+                    return Some(fb)
+                case _: ()
+        if val decl = self.receiver_declared_or_result_type(receiver, receiver_local):
+            match decl.kind:
+                case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.Str | HirTypeKind.Optional(_):
+                    return Some(decl)
+                case _: ()
+        if self.local_is_str(receiver_local) or self.local_hir_type_is_str(receiver_local):
+            return Some(HirType(kind: HirTypeKind.Str, span: receiver.span))
+        if self.is_runtime_value_local(receiver_local.id) or self.local_is_runtime_array(receiver_local) or self.local_is_runtime_dict(receiver_local) or self.option_value_locals.contains(receiver_local.id) or self.struct_value_syms.contains(receiver_local.id) or self.nil_locals.contains(receiver_local.id):
+            return None
+        if val mir_ty = self.local_mir_type_of(receiver_local):
+            match mir_ty.kind:
+                case MirTypeKind.I64: return Some(HirType(kind: HirTypeKind.Int(64, true), span: receiver.span))
+                case MirTypeKind.I32: return Some(HirType(kind: HirTypeKind.Int(32, true), span: receiver.span))
+                case MirTypeKind.I16: return Some(HirType(kind: HirTypeKind.Int(16, true), span: receiver.span))
+                case MirTypeKind.I8: return Some(HirType(kind: HirTypeKind.Int(8, true), span: receiver.span))
+                case MirTypeKind.U64: return Some(HirType(kind: HirTypeKind.Int(64, false), span: receiver.span))
+                case MirTypeKind.U32: return Some(HirType(kind: HirTypeKind.Int(32, false), span: receiver.span))
+                case MirTypeKind.U16: return Some(HirType(kind: HirTypeKind.Int(16, false), span: receiver.span))
+                case MirTypeKind.U8: return Some(HirType(kind: HirTypeKind.Int(8, false), span: receiver.span))
+                case MirTypeKind.F64: return Some(HirType(kind: HirTypeKind.Float(64), span: receiver.span))
+                case MirTypeKind.F32: return Some(HirType(kind: HirTypeKind.Float(32), span: receiver.span))
+                case MirTypeKind.Bool: return Some(HirType(kind: HirTypeKind.Bool, span: receiver.span))
+                case MirTypeKind.Char: return Some(HirType(kind: HirTypeKind.Char, span: receiver.span))
+                case _: ()
+        None
+
+    me try_lower_unresolved_scalar_or_option_ufcs_v1(receiver: HirExpr, receiver_local: LocalId, method: text, args: [HirCallArg], fallback_type: HirType?, wb_kind: i64, wb_base: LocalId, wb_index: LocalId, wb_field_idx: i64) -> LocalId?:
+        """Lower an Unresolved `x.f(args)` as UFCS `f(x, args)` for a scalar,
+        text, or Optional receiver AFTER all builtin methods and scalar trait
+        methods have had first chance (free_function_as_method_of_scalar_unresolved_2026-12-25)."""
+        val func_id = self.symbols.lookup_function(method) ?? SymbolId(id: -1)
+        if func_id.id < 0:
+            return None
+        val param_types = self.resolved_call_hir_param_types(func_id)
+        if param_types.len() < args.len() + 1:
+            return None
+        val recv_hir_opt = self.ufcs_receiver_scalar_or_option_type_v1(receiver, receiver_local, fallback_type)
+        if recv_hir_opt == None:
+            return None
+        val recv_hir = recv_hir_opt.unwrap()
+        if not self.ufcs_scalar_or_option_param_matches_v1(recv_hir, param_types[0]):
+            return None
+        var recv_arg = receiver_local
+        match param_types[0].kind:
+            case HirTypeKind.Optional(_):
+                recv_arg = self.ensure_option_handle(receiver_local, param_types[0])
+            case HirTypeKind.TypeParam(_, _) | HirTypeKind.Any:
+                if not self.is_runtime_value_local(receiver_local.id) and not self.option_value_locals.contains(receiver_local.id):
+                    recv_arg = self.box_runtime_value(receiver_local)
+            case _: ()
+        val ufcs_pack = self.build_args_from_receiver_with_writebacks_v1(recv_arg, args, param_types, func_id)
+        val func_operand = self.symbol_to_operand(func_id)
+        val return_type = self.resolved_call_return_type(func_id)
+        val final_args = self.pad_trailing_default_args(func_operand, ufcs_pack.operands)
+        var b = self.builder
+        val result = b.emit_call(func_operand, final_args, return_type)
+        self.builder = b
+        self.emit_method_writeback(wb_kind, wb_base, wb_index, wb_field_idx, receiver_local)
+        self.emit_mut_ref_primitive_writebacks_v1(ufcs_pack.writebacks)
+        if val result_local = result:
+            self.remember_call_hir_return(result_local, func_id)
+            return Some(result_local)
+        var b_unit = self.builder
+        val unit_local = b_unit.emit_const_int(0)
+        self.builder = b_unit
+        Some(unit_local)
+
     me method_receiver_is_option(receiver: HirExpr, local: LocalId) -> bool:
         if self.local_is_runtime_array(local):
             return false
@@ -4074,7 +4190,7 @@ impl MirLowering:
             # `x.to_string()` on an `i64?` is a method of the number; a function
             # `show(x: i64?)` called as `x.show()` gets the option.
             val number_receiver = self.opened_number_v1(receiver)
-            if number_receiver.is_some() and self.symbols.lookup_function(method).is_none():
+            if number_receiver.is_some() and not self.ufcs_free_fn_takes_optional_v1(method, args.len()):
                 val number: HirExpr = number_receiver.unwrap()
                 return self.lower_method_call(number, method, args, resolution, static_receiver_name_hint, static_receiver_symbol_hint, bracket_slice)
         self.refuse_struct_key_generic_method_v1(receiver, method, resolution)
@@ -8016,6 +8132,10 @@ impl MirLowering:
                         scalar_receiver_type_fallback, "", true, unresolved_receiver_local,
                         wb_kind, wb_base, wb_index, wb_field_idx, wb_receiver):
                     return scalar_res
+                if val scalar_ufcs_res = self.try_lower_unresolved_scalar_or_option_ufcs_v1(
+                        receiver, unresolved_receiver_local, method, args,
+                        scalar_receiver_type_fallback, wb_kind, wb_base, wb_index, wb_field_idx):
+                    return scalar_ufcs_res
                 self.reject_unresolved_method_call_v1(receiver, method, "runtime-fallback", self.unresolved_method_lookup_detail_v1(method, unresolved_struct_name ?? "", declared_record_owner))
 
     me try_lower_scalar_trait_method_v1(receiver: HirExpr, method: text, args: [HirCallArg],

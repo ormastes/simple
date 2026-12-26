@@ -290,6 +290,11 @@ impl HirLowering:
                     case _: ()
                 # A left side of unknown type decides nothing: the fallback
                 # alone must not narrow `(d.get("k") ?? g) * 1.0` to f32.
+            case HirExprKind.Call(_, _, _):
+                # `idt(g) + 0.1` / `idt(h) == 0.1` for `fn idt<T>(x: T) -> T`:
+                # infer the call's bound f32 return type from its arguments
+                # (generic_f32_instance_keeps_f64_literal_bits_2026-12-24).
+                return self.binding_generic_call_number_v1(other.kind, direct)
             case _: ()
         direct
 
@@ -1005,7 +1010,12 @@ impl HirLowering:
                                     case HirTypeKind.TypeParam(name, _): name == binder
                                     case _: false
                                 if binds:
-                                    val actual: HirType = self.hir_arg_inferred_type_for_static_call(arg.value)
+                                    var actual: HirType = self.hir_arg_inferred_type_for_static_call(arg.value)
+                                    if binding_type_is_unknown(actual):
+                                        match arg.value.kind:
+                                            case HirExprKind.Call(_, _, _):
+                                                actual = self.binding_generic_call_number_v1(arg.value.kind, actual)
+                                            case _: ()
                                     if binding_type_is_unknown(actual):
                                         return known
                                     if not binding_type_is_unknown(bound) and not hir_types_equal(bound, actual):
@@ -2713,7 +2723,17 @@ impl HirLowering:
     fn float_slot_assigned_v1(target: HirExpr, op: HirAssignOp?, value: HirExpr) -> HirExpr:
         match target.kind:
             case HirExprKind.Field(base, name, _):
-                return hir_float_slot_stored_v1(value, self.binding_field_type(base.kind, name, target.span), op.?, self)
+                val field_ty = self.binding_field_type(base.kind, name, target.span)
+                var assigned_val = value
+                if not op.? and not assigned_val.has_type_:
+                    match field_ty.kind:
+                        case HirTypeKind.Float(bits):
+                            if bits == 32:
+                                val lit_class = self.plain_number_literal_class_v1(assigned_val.kind)
+                                if lit_class == 1 or lit_class == 2:
+                                    assigned_val = HirExpr(kind: HirExprKind.Cast(assigned_val, field_ty), has_type_: true, type_: field_ty, span: assigned_val.span)
+                        case _: ()
+                return hir_float_slot_stored_v1(assigned_val, field_ty, op.?, self)
             case HirExprKind.NamedVar(sym, _) | HirExprKind.Var(sym):
                 if self.local_annotation_provenance.contains_key(sym.id) and self.local_annotation_provenance[sym.id]:
                     if val declared_type = self.symbols.get_symbol_type_raw(sym.id):
