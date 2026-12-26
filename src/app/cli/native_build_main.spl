@@ -731,6 +731,16 @@ pub fn native_build_strict_stub_violation(strict_no_stub: bool, stdout: text, st
 fn native_build_frontend_cache_dir_arg(args: [text]) -> text:
     native_build_frontend_cache_dir_for_v1(args, env_get("SIMPLE_CACHE_SCOPE") ?? "")
 
+pub fn native_build_effective_frontend_cache_dir_for_v1(args: [text], lane: text, explicit_dir: text) -> text:
+    val trimmed = explicit_dir.trim()
+    if trimmed != "":
+        return trimmed
+    native_build_frontend_cache_dir_for_v1(args, lane)
+
+pub fn native_build_effective_frontend_cache_dir_v1(args: [text]) -> text:
+    native_build_effective_frontend_cache_dir_for_v1(
+        args, env_get("SIMPLE_CACHE_SCOPE") ?? "", env_get("SIMPLE_FRONTEND_CACHE_DIR") ?? "")
+
 pub fn native_build_frontend_cache_dir_for_v1(args: [text], lane: text) -> text:
     val lane_name = if lane == "": "default" else: lane
     var i = 0
@@ -852,7 +862,7 @@ pub fn native_build_try_preclosure_warm_v1(raw_args: [text]) -> i64:
         env_set("SIMPLE_SCV_MODE", "native")
     env_set("SIMPLE_BINARY", simple_bin)
     env_set("SIMPLE_BIN", simple_bin)
-    val frontend_cache_dir = native_build_frontend_cache_dir_arg(args)
+    val frontend_cache_dir = native_build_effective_frontend_cache_dir_v1(args)
     if frontend_cache_dir != "":
         env_set("SIMPLE_FRONTEND_CACHE_DIR", frontend_cache_dir)
     val policy = match environment_variant_policy_handoff_prepare_v1(args):
@@ -1287,7 +1297,9 @@ fn native_build_shard_threads(args: [text], budget_kb: i64, live_default: bool =
     val threads = native_build_requested_shard_threads(args, live_budget_kb)
     if threads <= 1:
         return 0
-    val capped = shard_threads_mem_cap(threads, budget_kb)
+    val measured_peak = process_peak_rss_kb()
+    val parent_peak = if measured_peak > 0: measured_peak else: -1
+    val capped = shard_threads_mem_cap(threads, budget_kb, parent_peak)
     if capped <= 1:
         return 0
     capped
@@ -3969,9 +3981,11 @@ fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout
         hir_disabled_by == "" and hir_count < 2 and shard_pool_clamp_workers(file_worker_pool_addressable_budget_kb_v1(shard_worker_estimate_kib_v1(pool_hir_kb, native_build_recorded_worker_peaks_v1(args), shard_mem_available_kb_from_field(env_get("SIMPLE_HIR_SHARD_WORKER_KB") ?? "")), file_worker_pool_host_pointer_bits_v1())) in [0, 1], file_worker_pool_host_pointer_bits_v1())
     val serial_low_memory = native_file_worker_single_unit_low_memory_admitted_from_env_v1(
         parallel, hir_disabled_by)
+    val measured_parent_peak = process_peak_rss_kb()
     val serial_memory = refusal != "" and not serial_low_memory and file_worker_pool_serial_memory_admits_v1(
         hir_count, mir_parallel, admit_requested, hir_disabled_by,
-        admit_avail_kb, if pool_hir_kb > pool_mir_kb: pool_hir_kb else: pool_mir_kb)
+        admit_avail_kb, if pool_hir_kb > pool_mir_kb: pool_hir_kb else: pool_mir_kb,
+        measured_parent_peak)
     if serial_memory:
         print "[file-worker] WARNING: pool admits {parallel} worker(s) under the tree headroom (hir_workers={hir_count} mir_workers={mir_parallel}); raw free memory covers one worker + coordinator, degrading to 1 serial worker (RSS guard authoritative)"
     if serial_low_memory or serial_memory:
@@ -4958,7 +4972,7 @@ fn _run_native_build_worker_request_v1(
     # A grouped request has one private result file owned by the compiler
     # child. It must never enter the ordinary warm-artifact or parse/HIR shard
     # paths: those paths assume one linked binary and can restore a stale one.
-    val frontend_cache_dir = native_build_frontend_cache_dir_arg(args)
+    val frontend_cache_dir = native_build_effective_frontend_cache_dir_v1(args)
     val grouped_result = env_get("SIMPLE_NATIVE_GROUP_RESULT") ?? ""
     if grouped_result != "":
         if file_exists(grouped_result) and not file_delete(grouped_result):
@@ -5838,7 +5852,7 @@ pub fn native_build_coordinator_prepublish_closure_v1(worker_args: [text],
             eprint "error: " + policy_reason
             return false
     match native_build_closure_publish_once_v1(worker_args,
-            native_build_frontend_cache_dir_arg(worker_args), policy.handoff.policy_digest,
+            native_build_effective_frontend_cache_dir_v1(worker_args), policy.handoff.policy_digest,
             simple_bin, library_policy.mode, None, "", fanout_publish_required):
         case Ok(_): true
         case Err(reason):
@@ -5871,10 +5885,7 @@ pub fn native_build_closure_ensure_published_for_shards_v1(args: [text]) -> bool
     val publish_needed = (args.contains("--entry-closure") and not tldr_enabled) or fanout_needs
     if not publish_needed:
         return true
-    val cache_dir = if native_build_frontend_cache_dir_arg(args) != "":
-        native_build_frontend_cache_dir_arg(args)
-    else:
-        env_get("SIMPLE_FRONTEND_CACHE_DIR") ?? ""
+    val cache_dir = native_build_effective_frontend_cache_dir_v1(args)
     if cache_dir == "":
         # A plain `simple native-build hello.spl -o hello` (no --cache-dir, no
         # SIMPLE_NATIVE_BUILD_CACHE_DIR) binds no frontend cache dir. Skipping
@@ -6135,7 +6146,8 @@ impl CompileInvoker for NativeFileUnitProcessInvokerV1:
         val old_rc_raw_graph = native_build_env_saved_v1("SIMPLE_RC_RAW_GRAPH")
         if (env_get("SIMPLE_RC_RAW_GRAPH") ?? "") == "":
             env_set("SIMPLE_RC_RAW_GRAPH", "1")
-        val unit_pool_workers = native_file_worker_plan_batch_v1("", self.spec, []).worker_count
+        val unit_pool_workers = native_file_worker_live_count_v1(
+            self.spec, env_get_nullable("SIMPLE_NATIVE_FILE_WORKERS") ?? "")
         env_set(NATIVE_FILE_WORKER_UNIT_ENV_V1, "1")
         env_set("SIMPLE_NATIVE_FILE_WORKERS", "{unit_pool_workers}")
         # File-scoped front end: the unit parses only its pick and resolves

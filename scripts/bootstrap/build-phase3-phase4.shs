@@ -1407,7 +1407,31 @@ run_stage3_step() {
   s3_version_out=$("$s3_out" --version) || return $?
   printf '%s\n' "$s3_version_out" | grep -Eq '^Simple v[^[:space:]]+$' || return $?
   run_stage3_hello "$s3_label" "$s3_out" "$s3_dir" || return $?
+  cleanup_ephemeral_tmp_dir "$s3_dir/tmp"
   echo "=== [$s3_label] PASS ($s3_out) ==="
+}
+
+# Clone immutable content-addressed cache trees without multiplying multi-GB
+# disk usage: APFS clone on macOS, CoW reflink on btrfs/xfs, hardlinks on ext4
+# (cache entries are published via atomic temp-file + rename), else deep copy.
+copy_cache_tree_efficient() {
+  _ccte_src=$1
+  _ccte_dst=$2
+  [ -d "$_ccte_src" ] || return 1
+  if cp -cR "$_ccte_src" "$_ccte_dst" 2>/dev/null; then return 0; fi
+  rm -rf "$_ccte_dst" 2>/dev/null || true
+  if cp --reflink=always -a "$_ccte_src" "$_ccte_dst" 2>/dev/null; then return 0; fi
+  rm -rf "$_ccte_dst" 2>/dev/null || true
+  if cp -al "$_ccte_src" "$_ccte_dst" 2>/dev/null; then return 0; fi
+  rm -rf "$_ccte_dst" 2>/dev/null || true
+  cp -R -p "$_ccte_src" "$_ccte_dst" 2>/dev/null
+}
+
+cleanup_ephemeral_tmp_dir() {
+  _cetd_dir=$1
+  [ "${SIMPLE_KEEP_SHARD_LEDGERS:-0}" = "1" ] && return 0
+  [ -n "$_cetd_dir" ] && [ -d "$_cetd_dir" ] || return 0
+  rm -rf "$_cetd_dir"/* 2>/dev/null || true
 }
 
 run_stage4_backend_dynlibs() {
@@ -1716,6 +1740,8 @@ run_p4a_debug_spy() {
   }
 
   printf 'PASS\n' > "$p4a_status_file"
+  cleanup_ephemeral_tmp_dir "$P4_DIR/cli-debug/tmp"
+  cleanup_ephemeral_tmp_dir "$P4_DIR/dynlibs-debug/tmp"
   echo "=== [P4a] PASS (G-P4A-DYN-SPY-SANITY) ==="
 }
 
@@ -1742,16 +1768,15 @@ run_p4b_release() {
     "$P4_DIR/dynlibs-release/tmp" "$P4_DIR/dynlibs-release/cache/frontend" "$P4_DIR/dynlibs-release/cache/hir" \
     "$P4_DIR/tools-cache/frontend" "$P4_DIR/tools-cache/hir" "$LOG_DIR"
 
-  # Reuse P4a's frontend and HIR caches across P4b CLI and Stage-5 tools (same P3B producer).
+  # Reuse P4a's frontend and HIR caches across P4b CLI and Stage-5 tools (same P3B producer)
+  # via CoW clone / hardlinks to avoid multiplying multi-GB cache storage on Linux.
   if [ -d "$P4_DIR/cli-debug/cache" ]; then
     for _dst_cache in "$P4_DIR/cli-release/cache" "$P4_DIR/tools-cache"; do
       if [ -d "$P4_DIR/cli-debug/cache/frontend" ] && rmdir "$_dst_cache/frontend" 2>/dev/null; then
-        cp -cR "$P4_DIR/cli-debug/cache/frontend" "$_dst_cache/frontend" 2>/dev/null || \
-          cp -R -p "$P4_DIR/cli-debug/cache/frontend" "$_dst_cache/frontend" 2>/dev/null || true
+        copy_cache_tree_efficient "$P4_DIR/cli-debug/cache/frontend" "$_dst_cache/frontend" || true
       fi
       if [ -d "$P4_DIR/cli-debug/cache/hir" ] && rmdir "$_dst_cache/hir" 2>/dev/null; then
-        cp -cR "$P4_DIR/cli-debug/cache/hir" "$_dst_cache/hir" 2>/dev/null || \
-          cp -R -p "$P4_DIR/cli-debug/cache/hir" "$_dst_cache/hir" 2>/dev/null || true
+        copy_cache_tree_efficient "$P4_DIR/cli-debug/cache/hir" "$_dst_cache/hir" || true
         rm -rf "$_dst_cache/hir"/queue-* \
                "$_dst_cache/hir"/mir-queue-* \
                "$_dst_cache/hir/mir-run-latest" \
@@ -2056,8 +2081,11 @@ case "$PHASE" in
       [ -z "$p3b_special" ] || { echo 'ERROR: P3b cache must contain only regular files and directories' >&2; exit 2; }
       mkdir -p "$(dirname -- "$BUILD_ROOT")"
       mkdir -- "$BUILD_ROOT"
-      mkdir -p "$P3B_DIR/cache"
-      cp -R -p "$p3b_cache_source/." "$P3B_DIR/cache/"
+      mkdir -p "$P3B_DIR"
+      copy_cache_tree_efficient "$p3b_cache_source" "$P3B_DIR/cache" || {
+        mkdir -p "$P3B_DIR/cache"
+        cp -R -p "$p3b_cache_source/." "$P3B_DIR/cache/"
+      }
     fi
     run_stage3_step "P3b" "$P3A_BIN" "$P3B_DIR" "$P3B_BIN" "stage3-b"
     [ "$(bootstrap_stage3_hash_file "$P3A_BIN")" = "$P3A_SHA256" ] || { echo 'ERROR: P3a changed during build' >&2; exit 2; }
