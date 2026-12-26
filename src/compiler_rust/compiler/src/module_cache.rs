@@ -55,6 +55,11 @@ pub const PARSED_SOURCE_CACHE_COMPILE_MAX_DEFAULT: usize = 24;
 /// Retention limit for `PROBE_SOURCE_CACHE`; `SIMPLE_PROBE_SOURCE_CACHE_MAX`
 /// overrides, `0` means unbounded.
 pub const PROBE_SOURCE_CACHE_MAX_DEFAULT: usize = 4096;
+/// Retention limit for `PROBE_SOURCE_CACHE` on persistent native-compile
+/// worker threads. `SIMPLE_PROBE_SOURCE_CACHE_MAX` overrides when set; kept
+/// small because up to `N_threads` workers stay live across the whole build
+/// and each entry retains a whole source file string (`Arc<String>`).
+pub const PROBE_SOURCE_CACHE_COMPILE_MAX_DEFAULT: usize = 64;
 /// Retention limit for `PATH_KEY_CACHE`; `SIMPLE_PATH_KEY_CACHE_MAX`
 /// overrides, `0` means unbounded.
 pub const PATH_KEY_CACHE_MAX_DEFAULT: usize = 16384;
@@ -76,6 +81,16 @@ pub fn parsed_source_cache_compile_max() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
     *N.get_or_init(|| {
         limit_from_env("SIMPLE_PARSED_SOURCE_CACHE_MAX", PARSED_SOURCE_CACHE_COMPILE_MAX_DEFAULT)
+    })
+}
+
+/// Limit a native-compile worker should set on its thread-local
+/// `PROBE_SOURCE_CACHE`: the env override when present, else the modest
+/// compile-phase default.
+pub fn probe_source_cache_compile_max() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        limit_from_env("SIMPLE_PROBE_SOURCE_CACHE_MAX", PROBE_SOURCE_CACHE_COMPILE_MAX_DEFAULT)
     })
 }
 
