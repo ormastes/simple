@@ -1,0 +1,54 @@
+# @cover src/compiler/20.hir/hir_lowering/_Items/module_callable_types.spl
+# @req REQ-SSPEC-UNIT
+"""
+# A tuple returned by a function without a written result type, run natively
+
+`fn question(name: text, qtype: i64): (name, qtype)` was a dynamic function: the caller took
+the tuple pointer for a tagged word, printed an address for a text member and died when the
+tuple went through a list. A function without any `return` or `?` now has the tuple type of its
+tail for callers in the same file, when every element type is
+known where it is declared. A function with a `return` is as before (a compile error).
+The expected lines are those of the interpreter.
+Bug: `native_undeclared_return_tuple_shifted_2026-12-24`. A caller in another module still
+reads the result dynamically (the row's own program): the row is open for that.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{file_read, host_os}
+use test.helpers.native_program_run.{native_program_output}
+use test.helpers.native_modules_run.{native_modules_output}
+
+val DIR = "test/fixtures/compiler/undeclared_tuple_return/"
+val KINDS = "ints 1 3 7\nmixed d.e 5 2.5 true\npushed a.b 1 0.5 false\nwide 18446744073709551615 5\nrec pt 3 1.5\nopt 4 none\nopt2 9 t\nnested 8 in in 2.5 true\nlits k 7 1.5 false\nbound n 42 3\ncast 3.0 c\njoined xk\n"
+val FLOW = "log dropped\nlog kept\nlog listed\npairs kept 2 listed 3 2\nsummed pos 9\n"
+val METHODS = "method m 7\nstatic s 0 2.5\ncalls itself r 3\nops 7 q? true -3\n"
+val IMPORTED = "index 3 4\nparts 5 6\nstored 7 8\n"
+val TAGGED = "kinds null boolean number string array \nvalues boolean true number 2.5 string s\nany boolean number null\n"
+val REFUSED = "hir: untyped function returns a value"
+
+describe "A tuple from a function without a written result type, native":
+    if host_os() != "linux":
+        skip("reads the members by their types", "the link line uses Linux linker flags")
+    else:
+        it "reads every kind of member, destructured, indexed, from a list and joined":
+            step("Compile and run the fixture, then compare the text")
+            expect(native_program_output(file_read(DIR + "kinds.spl"), "undeclared_tuple_return_kinds")).to_equal(KINDS)
+        it "types a function with statements before the tail, also when its result is dropped":
+            step("Compile and run the fixture, then compare the text")
+            expect(native_program_output(file_read(DIR + "flow.spl"), "undeclared_tuple_return_flow")).to_equal(FLOW)
+        it "types a method, a static method, a function that calls itself and operators":
+            step("Compile and run the fixture, then compare the text")
+            expect(native_program_output(file_read(DIR + "methods.spl"), "undeclared_tuple_return_methods")).to_equal(METHODS)
+        it "reads tagged pairs of different member types, also through `any`":
+            step("Compile and run the fixture, then compare the text")
+            expect(native_program_output(file_read(DIR + "tagged.spl"), "undeclared_tuple_return_tagged")).to_equal(TAGGED)
+        it "leaves a function with a `return` as it was: the compiler asks for a written result type":
+            step("Compile each fixture; the compiler asks for a written result type")
+            expect(native_program_output(file_read(DIR + "with_return.spl"), "undeclared_tuple_return_with_return")).to_contain(REFUSED)
+            expect(native_program_output(file_read(DIR + "differ.spl"), "undeclared_tuple_return_differ")).to_contain(REFUSED)
+            expect(native_program_output(file_read(DIR + "local_return.spl"), "undeclared_tuple_return_local")).to_contain(REFUSED)
+            expect(native_program_output(file_read(DIR + "shadow.spl"), "undeclared_tuple_return_shadow")).to_contain(REFUSED)
+        it "reads the integer members of an imported tail tuple as before":
+            step("Compile and run the two modules; text members of an imported tuple are the open part of the row")
+            expect(native_modules_output(["pkg.lib", "pkg.app"], [file_read(DIR + "lib.spl"), file_read(DIR + "app.spl")], "undeclared_tuple_return_imported")).to_equal(IMPORTED)
