@@ -9,22 +9,54 @@ MallocGuardEdges so a premature free shows up as a wrong value
 Set SIMPLE_NATIVE_COMPILER to an admitted self-hosted compiler.
 """
 use std.spec.*
-use std.io_runtime.{env_get, process_run_timeout, dir_create_all, getpid, time_now_unix_micros}
+use std.platform.{is_windows}
+use std.io_runtime.{env_get, env_set_process, env_remove_process, file_exists, process_run_timeout, dir_create_all, getpid, time_now_unix_micros}
+
+fn _restore_env(name: text, previous: text?):
+    match previous:
+        case Some(value): env_set_process(name, value)
+        case None: env_remove_process(name)
 
 describe "native text RC stage 3 (arrays and lifted lambdas)":
     it "keeps elements alive past their array and counts lambda holders":
         val compiler = env_get("SIMPLE_NATIVE_COMPILER") ?? ""
         expect(compiler.len()).to_be_greater_than(0)
-        val directory = "build/test/native_rc_level3_{getpid()}_{time_now_unix_micros()}"
-        val output = directory + "/probe"
-        expect(dir_create_all(directory)).to_equal(true)
-        val (build_out, build_err, build_code) = process_run_timeout("env", ["SIMPLE_NATIVE_TEXT_RC=3",
-            "SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1", compiler,
-            "native-build", "--backend", "llvm", "--threads", "1",
-            "-o", output,
-            "test/fixtures/native_rc_level3/main.spl"
-        ], 360000)
-        expect(build_code).to_equal(0)
-        val (native_out, native_err, native_code) = process_run_timeout("env", ["MallocScribble=1", "MallocGuardEdges=1", "./" + output], 60000)
-        expect(native_code).to_equal(0)
-        expect(native_out).to_equal("array born=2 keep=2 row 6\nafter-death bad=0\nlambda-return bad=0\nlambda-push bad=0 len=500 3\n")
+        if compiler.len() > 0:
+            val directory = "build/test/native_rc_level3_{getpid()}_{time_now_unix_micros()}"
+            val output = directory + "/probe"
+            expect(dir_create_all(directory)).to_equal(true)
+            var build_code: i32 = 1
+            var native_out = ""
+            var native_code: i32 = 1
+            if is_windows():
+                val prev_rc = env_get("SIMPLE_NATIVE_TEXT_RC")
+                val prev_wp = env_get("SIMPLE_BOOTSTRAP_WHOLE_PROGRAM")
+                env_set_process("SIMPLE_NATIVE_TEXT_RC", "3")
+                env_set_process("SIMPLE_BOOTSTRAP_WHOLE_PROGRAM", "1")
+                val (b_out, b_err, b_code) = process_run_timeout(compiler, [
+                    "native-build", "--backend", "llvm", "--threads", "1",
+                    "-o", output,
+                    "test/fixtures/native_rc_level3/main.spl"
+                ], 360000)
+                _restore_env("SIMPLE_NATIVE_TEXT_RC", prev_rc)
+                _restore_env("SIMPLE_BOOTSTRAP_WHOLE_PROGRAM", prev_wp)
+                build_code = b_code
+                expect(build_code).to_equal(0)
+                val run_bin = if file_exists(output + ".exe"): output + ".exe" else: output
+                val (n_out, n_err, n_code) = process_run_timeout(run_bin, [], 60000)
+                native_out = n_out
+                native_code = n_code
+            else:
+                val (b_out, b_err, b_code) = process_run_timeout("env", ["SIMPLE_NATIVE_TEXT_RC=3",
+                    "SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1", compiler,
+                    "native-build", "--backend", "llvm", "--threads", "1",
+                    "-o", output,
+                    "test/fixtures/native_rc_level3/main.spl"
+                ], 360000)
+                build_code = b_code
+                expect(build_code).to_equal(0)
+                val (n_out, n_err, n_code) = process_run_timeout("env", ["MallocScribble=1", "MallocGuardEdges=1", "./" + output], 60000)
+                native_out = n_out
+                native_code = n_code
+            expect(native_code).to_equal(0)
+            expect(native_out).to_equal("array born=2 keep=2 row 6\nafter-death bad=0\nlambda-return bad=0\nlambda-push bad=0 len=500 3\n")

@@ -39,8 +39,82 @@ git_before="$tmp/git-state-before.env"
 tool_before="$tmp/tool-authority-before.txt"
 archive="$tmp/archive"
 # Production receipts bind a canonicalized tool path. Keep the fixture equally
-# strict rather than inheriting user PATH components that may be symlinks.
+# strict rather than inheriting arbitrary user PATH components that may be
+# symlinks, while still adding canonical dirs for required tools outside
+# /usr/bin (e.g., rustc/cargo in ~/.cargo/bin and Windows toolchain dirs).
+add_canonical_path_dir() {
+  _dir=$1
+  [ -n "$_dir" ] && [ -d "$_dir" ] || return 0
+  _canon=$(CDPATH= cd -- "$_dir" && pwd -P) || return 0
+  case ":$path:" in
+    *":$_canon:"*) ;;
+    *) path="${path:+$path:}$_canon" ;;
+  esac
+}
 path=/usr/bin
+case "$(uname -s 2>/dev/null || echo unknown)" in
+  MINGW*|MSYS*|CYGWIN*)
+    # Include discovered cargo/rustc bin dir first (falling back to CARGO_HOME/HOME).
+    for _tool in rustc cargo; do
+      _resolved=$(command -v "$_tool" 2>/dev/null || true)
+      if [ -n "$_resolved" ]; then
+        add_canonical_path_dir "$(dirname -- "$_resolved")"
+      fi
+    done
+    [ -n "${CARGO_HOME:-}" ] && add_canonical_path_dir "$CARGO_HOME/bin"
+    [ -n "${HOME:-}" ] && add_canonical_path_dir "$HOME/.cargo/bin"
+    # Pick a runnable clang directory (avoid broken MSYS2 clang.exe).
+    _cc_found=0
+    if [ -n "${CC_x86_64_pc_windows_gnullvm:-}" ] &&
+       "$CC_x86_64_pc_windows_gnullvm" --version >/dev/null 2>&1; then
+      add_canonical_path_dir "$(dirname -- "$CC_x86_64_pc_windows_gnullvm")"
+      _cc_found=1
+    fi
+    if [ "$_cc_found" = 0 ]; then
+      _clang=$(command -v clang 2>/dev/null || true)
+      if [ -n "$_clang" ] && "$_clang" --target=x86_64-w64-windows-gnu --version >/dev/null 2>&1; then
+        add_canonical_path_dir "$(dirname -- "$_clang")"
+        _cc_found=1
+      fi
+    fi
+    if [ "$_cc_found" = 0 ]; then
+      for _cand in /c/dev/tool/llvm-mingw-*/bin/clang.exe /c/dev/install/clang+llvm-*/bin/clang.exe; do
+        if [ -x "$_cand" ] && "$_cand" --target=x86_64-w64-windows-gnu --version >/dev/null 2>&1; then
+          add_canonical_path_dir "$(dirname -- "$_cand")"
+          _cc_found=1
+          break
+        fi
+      done
+    fi
+    for _tool in ld ar ranlib sha256sum shasum openssl; do
+      if ! PATH="$path" command -v "$_tool" >/dev/null 2>&1; then
+        _resolved=$(command -v "$_tool" 2>/dev/null || true)
+        if [ -n "$_resolved" ]; then
+          add_canonical_path_dir "$(dirname -- "$_resolved")"
+        fi
+      fi
+    done
+    # Native Windows Cargo launch supervisor requires python3 (or python) on PATH
+    # even when /proc/self/stat is readable under MSYS2/Git Bash.
+    for _py in python3 python; do
+      if ! PATH="$path" command -v "$_py" >/dev/null 2>&1; then
+        _resolved=$(command -v "$_py" 2>/dev/null || true)
+        if [ -n "$_resolved" ] && "$_resolved" --version >/dev/null 2>&1; then
+          add_canonical_path_dir "$(dirname -- "$_resolved")"
+          break
+        fi
+      fi
+    done
+    ;;
+  *)
+    for _tool in rustc cargo clang ld ar ranlib; do
+      if ! PATH="$path" command -v "$_tool" >/dev/null 2>&1; then
+        _resolved=$(command -v "$_tool" 2>/dev/null || true)
+        [ -n "$_resolved" ] && add_canonical_path_dir "$(dirname -- "$_resolved")"
+      fi
+    done
+    ;;
+esac
 bootstrap_stage3_source_snapshot "$source_before" "$fixture"
 bootstrap_stage3_git_state "$fixture" "$git_before"
 bootstrap_stage3_tool_authority_snapshot "$tool_before" "$path" "$fixture"
@@ -55,6 +129,11 @@ bootstrap_stage3_tool_authority_snapshot "$tool_before" "$path" "$fixture"
   echo '}'
 } >"$tmp/lineage-function.sh"
 . "$tmp/lineage-function.sh"
+
+# The production lineage block reads "$root" (the admitted repo root); bind it
+# to the fixture repo so stale-drift rejection and fresh acceptance inspect the
+# fixture rather than scanning the host checkout.
+root=$fixture
 
 printf 'source drift\n' >>"$fixture/src/compiler/marker.spl"
 if (check_resume_lineage); then
