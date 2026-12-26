@@ -1,0 +1,323 @@
+# @cover src/lib/nogc_sync_mut/script_cache/bg_cache_builder.spl 85%
+# @cover src/lib/nogc_sync_mut/script_cache/packed_lib_builder.spl 85%
+"""
+Script Cache Policy Parity, Payload SHA-256 Verification, and Strict Member Reuse Spec.
+
+Verifies:
+1. Format resolution parity between `script_cache_resolve_format_v1` and canonical
+   `script_compile_resolve_format` across target kinds, `pack_libraries`, and
+   unconditional hostile web-page isolation to `jir_smf`.
+2. `payload_sha256` and optional `producer_digest` recording on publish/promote and
+   fail-closed `payload_digest_mismatch` rejection on tampering or truncation even
+   when the 4-byte magic header remains intact, plus legacy `.meta.sdn` compatibility.
+3. Strict per-module member reuse in `packed_lib_builder`: companion `.meta.sdn` must
+   exist and match `module_name`, `module_sha256`, `target_triple`, `abi_version`,
+   `dep_digest`, `producer_digest`, and actual file `payload_sha256`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_exists, file_delete, file_write, read_file_text, getpid, host_os}
+use std.nogc_sync_mut.io.file_ops.{file_write_bytes}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.common.script_host.script_compile_config.{
+    ScriptArtifactFormat,
+    ScriptCompileTargetKind,
+    ScriptCompileConfig,
+    script_compile_resolve_format
+}
+use std.nogc_sync_mut.script_cache.bg_cache_builder.{
+    ScriptCachePolicy,
+    ScriptCacheArtifactSpec,
+    script_cache_resolve_format_v1,
+    script_cache_sha256_bytes_v1,
+    script_cache_render_meta_sdn_v1,
+    script_cache_publish_artifact_v1,
+    script_cache_promote_staged_v1,
+    script_cache_lookup_v1,
+    script_cache_artifact_path,
+    script_cache_meta_path
+}
+use std.nogc_sync_mut.script_cache.packed_lib_builder.{
+    PackedLibModuleInput,
+    packed_lib_default_policy,
+    script_lib_pack_lsm_v1,
+    script_lib_mod_meta_path
+}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+
+val TMP_ROOT: text = get_temp_dir().replace("\\", "/")
+
+var _p_compile_calls: i64 = 0
+
+fn _p_reset():
+    _p_compile_calls = 0
+
+fn _p_root(tag: text) -> text:
+    "{TMP_ROOT}/simple_sc_parity_spec_" + getpid().to_text() + "_" + tag
+
+fn _p_policy(cache_dir: text, fmt: text, pack_libs: bool) -> ScriptCachePolicy:
+    ScriptCachePolicy(
+        artifact_format: fmt,
+        pack_libraries: pack_libs,
+        background: true,
+        cache_dir: cache_dir,
+        leaf_script_bg_min_runs: 2,
+        max_bg_workers: 2,
+        web_hostile_format: "jir_smf"
+    )
+
+fn _p_cfg(fmt: ScriptArtifactFormat, pack_libs: bool) -> ScriptCompileConfig:
+    ScriptCompileConfig(
+        artifact_format: fmt,
+        pack_libraries: pack_libs,
+        background: true,
+        cache_dir: ".build/script_cache",
+        leaf_script_bg_min_runs: 2,
+        max_bg_workers: 2,
+        web_hostile_format: "jir_smf",
+        source: "test"
+    )
+
+fn _p_spec(key: text, target_kind: text) -> ScriptCacheArtifactSpec:
+    ScriptCacheArtifactSpec(
+        key: key,
+        target_kind: target_kind,
+        format: "",
+        source_path: "src/" + key + ".spl",
+        source_sha256: "src_sha_" + key,
+        dep_digest: "dep_v1",
+        target_triple: "x86_64-unknown-linux-gnu",
+        abi_version: "1",
+        elapsed_ms: 10
+    )
+
+fn _p_smf_bytes(b4: u8, b5: u8, b6: u8, b7: u8) -> [u8]:
+    [83u8, 77u8, 70u8, 0u8, b4, b5, b6, b7]
+
+fn _p_mock_compile(mod_in: PackedLibModuleInput, out_smf_path: text) -> i64:
+    _p_compile_calls = _p_compile_calls + 1
+    val tag = (mod_in.module_name.byte_at(0) & 255).to_u8()
+    val payload: [u8] = _p_smf_bytes(1u8, _p_compile_calls.to_u8(), tag, 9u8)
+    if file_write_bytes(out_smf_path, payload):
+        return 0
+    1
+
+describe "script cache policy parity":
+    it "matches canonical script_compile_resolve_format across all target kinds and pack_libraries":
+        val os_name = host_os()
+        val is_simpleos = os_name == "simpleos"
+
+        val auto_packed_pol = _p_policy("/tmp/unused", "auto", true)
+        val auto_packed_cfg = _p_cfg(ScriptArtifactFormat.Auto, true)
+        expect(script_cache_resolve_format_v1(auto_packed_pol, "trusted_library")).to_equal(
+            script_compile_resolve_format(auto_packed_cfg, ScriptCompileTargetKind.TrustedLibrary, os_name, is_simpleos))
+        expect(script_cache_resolve_format_v1(auto_packed_pol, "leaf_script")).to_equal(
+            script_compile_resolve_format(auto_packed_cfg, ScriptCompileTargetKind.TrustedLeafScript, os_name, is_simpleos))
+        expect(script_cache_resolve_format_v1(auto_packed_pol, "hostile_web_page")).to_equal(
+            script_compile_resolve_format(auto_packed_cfg, ScriptCompileTargetKind.HostileWebPage, os_name, is_simpleos))
+
+        val auto_unpacked_pol = _p_policy("/tmp/unused", "auto", false)
+        val auto_unpacked_cfg = _p_cfg(ScriptArtifactFormat.Auto, false)
+        expect(script_cache_resolve_format_v1(auto_unpacked_pol, "trusted_library")).to_equal(
+            script_compile_resolve_format(auto_unpacked_cfg, ScriptCompileTargetKind.TrustedLibrary, os_name, is_simpleos))
+        expect(script_cache_resolve_format_v1(auto_unpacked_pol, "trusted_library")).to_equal("smf")
+
+        val smf_pol = _p_policy("/tmp/unused", "smf", true)
+        val smf_cfg = _p_cfg(ScriptArtifactFormat.Smf, true)
+        expect(script_cache_resolve_format_v1(smf_pol, "trusted_library")).to_equal(
+            script_compile_resolve_format(smf_cfg, ScriptCompileTargetKind.TrustedLibrary, os_name, is_simpleos))
+        expect(script_cache_resolve_format_v1(smf_pol, "leaf_script")).to_equal(
+            script_compile_resolve_format(smf_cfg, ScriptCompileTargetKind.TrustedLeafScript, os_name, is_simpleos))
+
+        val dyn_pol = _p_policy("/tmp/unused", "dynlib", false)
+        val dyn_cfg = _p_cfg(ScriptArtifactFormat.Dynlib, false)
+        expect(script_cache_resolve_format_v1(dyn_pol, "trusted_library")).to_equal(
+            script_compile_resolve_format(dyn_cfg, ScriptCompileTargetKind.TrustedLibrary, os_name, is_simpleos))
+        expect(script_cache_resolve_format_v1(dyn_pol, "leaf_script")).to_equal(
+            script_compile_resolve_format(dyn_cfg, ScriptCompileTargetKind.TrustedLeafScript, os_name, is_simpleos))
+
+    it "unconditionally forces hostile_web_page to jir_smf even when dynlib or smf is requested":
+        var dyn_pol = _p_policy("/tmp/unused", "dynlib", true)
+        expect(script_cache_resolve_format_v1(dyn_pol, "hostile_web_page")).to_equal("jir_smf")
+        expect(script_cache_resolve_format_v1(dyn_pol, "hostile_web_page", "dynlib")).to_equal("jir_smf")
+        expect(script_cache_resolve_format_v1(dyn_pol, "hostile_web_page", "smf")).to_equal("jir_smf")
+        expect(script_cache_resolve_format_v1(dyn_pol, "hostile_web_page", "lsm")).to_equal("jir_smf")
+
+        dyn_pol.web_hostile_format = "dynlib"
+        expect(script_cache_resolve_format_v1(dyn_pol, "hostile_web_page")).to_equal("jir_smf")
+        expect(script_cache_resolve_format_v1(dyn_pol, "hostile_web_page", "auto")).to_equal("jir_smf")
+
+describe "script cache payload sha256 verification":
+    it "records payload_sha256 and producer_digest and rejects intact-magic tampering and truncation":
+        val root = _p_root("payload")
+        dir_remove_all(root)
+        val policy = _p_policy(root, "smf", true)
+        val spec = _p_spec("verified_mod", "leaf_script")
+        val orig_bytes = _p_smf_bytes(1u8, 2u8, 3u8, 4u8)
+        val expected_sha = script_cache_sha256_bytes_v1(orig_bytes)
+        expect(expected_sha.byte_len()).to_equal(64)
+
+        val pub_res = script_cache_publish_artifact_v1(policy, spec, orig_bytes, "prod_v1")
+        expect(pub_res.status).to_equal("published")
+
+        val meta_text = read_file_text(pub_res.meta_path)
+        expect(meta_text).to_contain("payload_sha256: \"" + expected_sha + "\"")
+        expect(meta_text).to_contain("producer_digest: \"prod_v1\"")
+
+        val ok_hit = script_cache_lookup_v1(policy, spec, expected_sha, "prod_v1")
+        expect(ok_hit.hit).to_equal(true)
+        expect(ok_hit.reason).to_equal("ok")
+
+        # Producer mismatch fails closed
+        val bad_prod = script_cache_lookup_v1(policy, spec, expected_sha, "prod_v2")
+        expect(bad_prod.hit).to_equal(false)
+        expect(bad_prod.reason).to_equal("meta_mismatch")
+
+        # Flip payload byte while keeping SMF\0 magic intact -> payload_digest_mismatch
+        file_write_bytes(pub_res.artifact_path, _p_smf_bytes(1u8, 2u8, 3u8, 99u8))
+        val tampered = script_cache_lookup_v1(policy, spec)
+        expect(tampered.hit).to_equal(false)
+        expect(tampered.reason).to_equal("payload_digest_mismatch")
+
+        # Truncate to valid 4-byte magic only -> payload_digest_mismatch
+        file_write_bytes(pub_res.artifact_path, [83u8, 77u8, 70u8, 0u8])
+        val truncated = script_cache_lookup_v1(policy, spec)
+        expect(truncated.hit).to_equal(false)
+        expect(truncated.reason).to_equal("payload_digest_mismatch")
+
+        # Legacy meta without payload_sha256 stays compatible unless expected_payload_sha256 is supplied
+        file_write_bytes(pub_res.artifact_path, orig_bytes)
+        val legacy_meta = script_cache_render_meta_sdn_v1(spec, "smf")
+        expect(file_write(pub_res.meta_path, legacy_meta)).to_equal(true)
+        expect(script_cache_lookup_v1(policy, spec).hit).to_equal(true)
+        val wrong_expected = script_cache_lookup_v1(policy, spec, "0000000000000000000000000000000000000000000000000000000000000000")
+        expect(wrong_expected.hit).to_equal(false)
+        expect(wrong_expected.reason).to_equal("payload_digest_mismatch")
+
+        dir_remove_all(root)
+
+describe "packed library strict member reuse":
+    it "reuses cached member only when companion meta matches all axes and payload sha256":
+        _p_reset()
+        val root = _p_root("member_reuse")
+        dir_remove_all(root)
+        var policy = packed_lib_default_policy(root)
+        policy.artifact_format = "smf"
+        val mods = [
+            PackedLibModuleInput(module_name: "pkg/one", source_path: "one.spl", module_sha256: "sha_one_v1", obj_path: "")
+        ]
+
+        val r1 = script_lib_pack_lsm_v1(
+            policy, "strict_lib", mods, "",
+            "abi_1", "x86_64-unknown-linux-gnu",
+            _p_mock_compile, "dep_1", "prod_1")
+        expect(r1.ok).to_equal(true)
+        expect(r1.rebuilt_modules).to_equal(1)
+        expect(r1.reused_modules).to_equal(0)
+        expect(_p_compile_calls).to_equal(1)
+
+        val cached_smf = r1.module_entries[0].cached_smf_path
+        val mod_meta = script_lib_mod_meta_path(cached_smf)
+        expect(file_exists(mod_meta)).to_equal(true)
+        val meta_text = read_file_text(mod_meta)
+        expect(meta_text).to_contain("module_name: \"pkg/one\"")
+        expect(meta_text).to_contain("module_sha256: \"sha_one_v1\"")
+        expect(meta_text).to_contain("target_triple: \"x86_64-unknown-linux-gnu\"")
+        expect(meta_text).to_contain("abi_version: \"abi_1\"")
+        expect(meta_text).to_contain("dep_digest: \"dep_1\"")
+        expect(meta_text).to_contain("producer_digest: \"prod_1\"")
+        expect(meta_text).to_contain("payload_sha256: \"")
+
+        # Exact match -> cache hit (0 compiles)
+        _p_reset()
+        val r_hit = script_lib_pack_lsm_v1(
+            policy, "strict_lib", mods, "",
+            "abi_1", "x86_64-unknown-linux-gnu",
+            _p_mock_compile, "dep_1", "prod_1")
+        expect(r_hit.ok).to_equal(true)
+        expect(r_hit.reused_modules).to_equal(1)
+        expect(r_hit.rebuilt_modules).to_equal(0)
+        expect(_p_compile_calls).to_equal(0)
+
+        # ABI mismatch -> rebuilt
+        _p_reset()
+        val r_abi = script_lib_pack_lsm_v1(
+            policy, "strict_lib", mods, "",
+            "abi_2", "x86_64-unknown-linux-gnu",
+            _p_mock_compile, "dep_1", "prod_1")
+        expect(r_abi.ok).to_equal(true)
+        expect(r_abi.rebuilt_modules).to_equal(1)
+        expect(r_abi.reused_modules).to_equal(0)
+        expect(_p_compile_calls).to_equal(1)
+
+        # Target triple mismatch -> rebuilt
+        _p_reset()
+        val r_triple = script_lib_pack_lsm_v1(
+            policy, "strict_lib", mods, "",
+            "abi_2", "aarch64-unknown-linux-gnu",
+            _p_mock_compile, "dep_1", "prod_1")
+        expect(r_triple.ok).to_equal(true)
+        expect(r_triple.rebuilt_modules).to_equal(1)
+        expect(r_triple.reused_modules).to_equal(0)
+        expect(_p_compile_calls).to_equal(1)
+
+        # Dep digest mismatch -> rebuilt
+        _p_reset()
+        val r_dep = script_lib_pack_lsm_v1(
+            policy, "strict_lib", mods, "",
+            "abi_2", "aarch64-unknown-linux-gnu",
+            _p_mock_compile, "dep_2", "prod_1")
+        expect(r_dep.ok).to_equal(true)
+        expect(r_dep.rebuilt_modules).to_equal(1)
+        expect(r_dep.reused_modules).to_equal(0)
+        expect(_p_compile_calls).to_equal(1)
+
+        # Producer digest mismatch -> rebuilt
+        _p_reset()
+        val r_prod = script_lib_pack_lsm_v1(
+            policy, "strict_lib", mods, "",
+            "abi_2", "aarch64-unknown-linux-gnu",
+            _p_mock_compile, "dep_2", "prod_2")
+        expect(r_prod.ok).to_equal(true)
+        expect(r_prod.rebuilt_modules).to_equal(1)
+        expect(r_prod.reused_modules).to_equal(0)
+        expect(_p_compile_calls).to_equal(1)
+
+        # Intact SMF\0 magic with tampered payload bytes -> rebuilt
+        file_write_bytes(cached_smf, _p_smf_bytes(9u8, 9u8, 9u8, 9u8))
+        _p_reset()
+        val r_payload = script_lib_pack_lsm_v1(
+            policy, "strict_lib", mods, "",
+            "abi_2", "aarch64-unknown-linux-gnu",
+            _p_mock_compile, "dep_2", "prod_2")
+        expect(r_payload.ok).to_equal(true)
+        expect(r_payload.rebuilt_modules).to_equal(1)
+        expect(r_payload.reused_modules).to_equal(0)
+        expect(_p_compile_calls).to_equal(1)
+
+        # Missing companion .meta.sdn -> rebuilt
+        file_delete(mod_meta)
+        _p_reset()
+        val r_no_meta = script_lib_pack_lsm_v1(
+            policy, "strict_lib", mods, "",
+            "abi_2", "aarch64-unknown-linux-gnu",
+            _p_mock_compile, "dep_2", "prod_2")
+        expect(r_no_meta.ok).to_equal(true)
+        expect(r_no_meta.rebuilt_modules).to_equal(1)
+        expect(r_no_meta.reused_modules).to_equal(0)
+        expect(_p_compile_calls).to_equal(1)
+
+        # Tampered module_name in companion .meta.sdn -> rebuilt
+        val tampered_meta = read_file_text(mod_meta).replace("module_name: \"pkg/one\"", "module_name: \"pkg/other\"")
+        expect(file_write(mod_meta, tampered_meta)).to_equal(true)
+        _p_reset()
+        val r_mod_name = script_lib_pack_lsm_v1(
+            policy, "strict_lib", mods, "",
+            "abi_2", "aarch64-unknown-linux-gnu",
+            _p_mock_compile, "dep_2", "prod_2")
+        expect(r_mod_name.ok).to_equal(true)
+        expect(r_mod_name.rebuilt_modules).to_equal(1)
+        expect(r_mod_name.reused_modules).to_equal(0)
+        expect(_p_compile_calls).to_equal(1)
+
+        dir_remove_all(root)
