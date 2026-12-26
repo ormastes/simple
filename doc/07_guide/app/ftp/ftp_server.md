@@ -14,6 +14,10 @@ active_mode: false
 stall_timeout_ms: 60000
 max_upload_bytes: 0
 min_free_bytes: 104857600
+password_workers: 0
+password_memory_mib: 512
+password_waiting_per_worker: 4
+password_deadline_ms: 5000
 auth:
   accounts: "/etc/simple/accounts.sdn"
 audit:
@@ -72,17 +76,26 @@ tls:
   beside the audit log. Only its owner can read it, and it can be deleted.
 - Exit codes: 0 stopped in order, 1 failed (a supervisor may start it again), 2 wrong
   command line, 3 configuration, accounts, stop file or root refused.
-- Not meant for many users yet: a login holds the whole server for about 0.4 s
-  while the password is checked, transfers of other clients included. Checks use
-  at most half of the time, and a login waits 20 s at most. When a check
-  takes 0.37 s, about 27 logins started in the same moment fit into that time; the
-  others get 421 and have to come back. On an overloaded host a check takes
-  longer, and so does the login of everybody. The wait after a check goes by the
-  clock, so a check that has to wait for a processor is paid twice: by its own
-  login and by the next one. One run on an overloaded host had good logins of 13
-  to 27 s; their cause was not measured, and they did not come back in 60 logins
-  (slowest 3.2 s, at most 0.41 s without these waits). This ends with the password
-  pool: worker processes for the checks are the next step, and replace that wait.
+- Password checks run off the event-loop thread in jailed `PasswordPool` worker
+  processes (`password_workers`: `0` = auto `processors - 1`, capped by
+  `password_memory_mib / 96`; defaults `0`, `512` MiB min `96`,
+  `password_waiting_per_worker: 4` min `1`, `password_deadline_ms: 5000` min `1000`).
+  Each worker handles one Argon2id check at a time without stalling transfers or
+  other clients; one check runs at a time per client address and per account name.
+  When workers spawn, `PR_SET_DUMPABLE=0` is enabled so `/proc/<pid>/fd` is hidden
+  from non-root inspection.
+- If a password worker dies or times out (`WorkerEnded`), the attempt counts
+  against the client address only (`record_cancelled`), never the account. If a
+  stored verifier cannot be parsed (`Damaged`), the client receives the same
+  `530 Login incorrect` and throttle penalty as a wrong password while the audit
+  log records `outcome=error reason=damaged password verifier` (no verifier or
+  password bytes).
+- `PASS` lines are parsed directly from raw bytes (`handle_pass_line`) without
+  allocating an immutable `text` copy of the password, and temporary secret byte
+  buffers are volatile-wiped in place (`secure_zero_u8_slots` / `fill_span`).
+- `ftpd` reports its per-session retained memory bound (`sessions_hold(32768)`)
+  to `ServicePump` so the connection memory budget includes `FtpConn`,
+  `FtpChannel`, and `LinuxFiles` state.
 - Accounts are confined to their home. Symbolic links inside it are refused.
 - A file replaced by an upload keeps its mode, not its owner or group: both become
   those of the server, so 0640 then opens it to the server's group. A new file gets

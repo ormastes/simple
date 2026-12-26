@@ -180,7 +180,7 @@ describe "ftpd hardening":
     it "maps PasswordAnswer variants and routes WorkerEnded to record_cancelled for address only":
         expect(ftp_verdict_of_password(PasswordAnswer.Match)).to_equal(FtpVerdict.Match)
         expect(ftp_verdict_of_password(PasswordAnswer.NoMatch)).to_equal(FtpVerdict.NoMatch)
-        expect(ftp_verdict_of_password(PasswordAnswer.Damaged)).to_equal(FtpVerdict.NoMatch)
+        expect(ftp_verdict_of_password(PasswordAnswer.Damaged)).to_equal(FtpVerdict.Damaged)
         expect(ftp_verdict_of_password(PasswordAnswer.Busy)).to_equal(FtpVerdict.Busy)
         expect(ftp_verdict_of_password(PasswordAnswer.Unavailable)).to_equal(FtpVerdict.Unavailable)
         expect(ftp_verdict_of_password(PasswordAnswer.WorkerEnded)).to_equal(FtpVerdict.WorkerEnded)
@@ -253,3 +253,18 @@ describe "ftpd hardening":
         ob2("USER alice\r\nPASS  pw \r\n".bytes(), 1000000)
         expect(sc2.conn.password.len()).to_equal(4)
         expect(sc2.conn.password.peek(4)).to_equal([32u8, 112u8, 119u8, 32u8])
+
+    it "audits PasswordAnswer.Damaged for operators while replying 530 identically to NoMatch":
+        val world = FakeWorld.new()
+        val shared = fake_shared(world, false)
+        shared.use_pool = true
+        val client = fake_client(shared, 0, "127.0.0.10")
+        client.say("USER alice")
+        expect(client.say("PASS any-secret-pw")).to_equal("")
+        client.acts.clear()
+        val on_password = client.control.on_password
+        client.take(on_password(1, PasswordAnswer.Damaged, client.now))
+        expect(client.out).to_equal("530 Login incorrect\r\n")
+        expect(world.audited("auth alice  error damaged password verifier")).to_equal(true)
+        expect(world.audited("any-secret-pw")).to_equal(false)
+        expect(shared.throttle.delay_ms("127.0.0.10", "alice", client.now) > 0).to_equal(true)
