@@ -17,7 +17,7 @@ use compiler.driver.driver_unit_profile.{unit_profile_apply, unit_profile_drain_
 use compiler.types.units.unit_ops.{unit_op_take_warnings}
 use compiler.core.unit_constraint.{unit_constraint_drain_conflicts_for}
 use compiler.semantics.must_use_discard.{must_use_discard_scan_module}
-use compiler.common.must_use_policy.{must_use_finding_severity}
+use compiler.common.must_use_policy.{must_use_finding_severity, MUST_USE_CODE_TEMP_MUTATION}
 use std.nogc_async_mut.io.env_ops.{env_get}
 
 # The only values a typecheck body lease may retain. No HIR/type/symbol roots.
@@ -397,7 +397,11 @@ pub fn collect_module_typecheck_receipt_v1(
         scan_modules[name] = m
     val use_severity = must_use_finding_severity(script_mode)
     for finding in must_use_discard_scan_module(scan_modules, name, []):
-        val umsg = "[must-use {finding.code}] {name}: in `{finding.function}`: value of `{finding.callee}` is discarded; consume it, or write `_ = {finding.callee}(...)`"
+        val is_temp_mut = finding.code == MUST_USE_CODE_TEMP_MUTATION
+        val umsg = if is_temp_mut:
+            "[must-use {finding.code}] {name}: in `{finding.function}`: mutating method `{finding.callee}` on a temporary value is lost; bind it to a `var`, or write `_ = ...`"
+        else:
+            "[must-use {finding.code}] {name}: in `{finding.function}`: value of `{finding.callee}` is discarded; consume it, or write `_ = {finding.callee}(...)`"
         out = out.push(umsg)
         match severity:
             case TypecheckPassSeverity.Advisory:
@@ -405,7 +409,9 @@ pub fn collect_module_typecheck_receipt_v1(
             case TypecheckPassSeverity.Warn:
                 warnings.push(umsg)
             case TypecheckPassSeverity.Deny:
-                if use_severity == "error":
+                if is_temp_mut:
+                    warnings.push(umsg)
+                elif use_severity == "error":
                     errors.push(umsg)
                 else:
                     warnings.push(umsg)

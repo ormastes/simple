@@ -7942,6 +7942,8 @@ impl MirLowering:
                         val any_all_lambda_operand = self.lower_lambda_value(self.optional_element_callback_v1(unresolved_receiver_local, args[0].value), false, [self.hof_element_param_v1(unresolved_receiver_local)])
                         if val any_all_lam_op = any_all_lambda_operand:
                             return self.lower_array_any_all(unresolved_receiver_local, any_all_elem_type, args[0].value, Some(any_all_lam_op), method == "any")
+                    if method == "count":
+                        return self.lower_array_count_call_v1(receiver, unresolved_receiver_local, args, receiver.span)
                     if method == "fold" and args.len() == 2:
                         val fold_elem_type = self.hof_elem_type_v1(receiver, unresolved_receiver_local)
                         var fold_arg_is_lambda = false
@@ -10613,6 +10615,129 @@ impl MirLowering:
         b_exit.switch_to_block(exit_block)
         self.builder = b_exit
         answer
+
+    me lower_array_count_arg_is_non_function_v1(arg: HirExpr) -> bool:
+        match arg.kind:
+            case IntLit(_, _) | FloatLit(_, _) | StringLit(_, _) | BoolLit(_) | CharLit(_) | UnitLit | NilLit:
+                return true
+            case ArrayLit(_, _) | ArrayRepeat(_, _, _) | TupleLit(_) | DictLit(_, _, _) | SetLit(_, _):
+                return true
+            case StructLit(_, _) | EnumLit(_, _, _):
+                return true
+            case Lambda(_, _, _):
+                return false
+            case _: ()
+        if arg.has_type_:
+            match arg.type_.kind:
+                case HirTypeKind.Function(_, _, _): return false
+                case HirTypeKind.Any | HirTypeKind.TypeParam(_, _) | HirTypeKind.Infer(_, _) | HirTypeKind.Error: return false
+                case _: return true
+        false
+
+    me lower_array_count_call_v1(receiver: HirExpr, arr: LocalId, args: [HirCallArg], span: Span) -> LocalId:
+        if args.len() != 1:
+            return self.builtin_extra_fail_closed("type error: count takes a predicate function; pass a function such as `\\x: x == value`", Some(span))
+        val pred_expr = args[0].value
+        if self.lower_array_count_arg_is_non_function_v1(pred_expr):
+            return self.builtin_extra_fail_closed("type error: count takes a predicate function, not a value; pass a function such as `\\x: x == value`", Some(pred_expr.span))
+        val count_elem_type = self.hof_elem_type_v1(receiver, arr)
+        var pred_is_lambda = false
+        match pred_expr.kind:
+            case Lambda(_, _, _): pred_is_lambda = true
+            case _: ()
+        if pred_is_lambda:
+            if self.hof_elem_needs_type_v1(count_elem_type) and self.hof_callback_in_place_v1(pred_expr, 1):
+                return self.lower_array_count_v1(arr, count_elem_type, pred_expr, None, 0, false)
+            if self.hof_float_lambda_returns_v1(pred_expr, count_elem_type):
+                return self.hof_return_refused_v1("count", pred_expr)
+            val count_lambda_operand = self.lower_lambda_value(self.optional_element_callback_v1(arr, pred_expr), false, [self.hof_element_param_v1(arr)])
+            if val count_lam_op = count_lambda_operand:
+                return self.lower_array_count_v1(arr, count_elem_type, pred_expr, Some(count_lam_op), 0, false)
+        val pred_local = self.lower_expr(pred_expr)
+        if self.local_is_str(pred_local) or self.local_is_runtime_array(pred_local) or self.local_is_runtime_dict(pred_local) or self.local_is_proven_numeric_scalar(pred_local) or (self.struct_value_syms.get(pred_local.id) ?? "") != "":
+            return self.builtin_extra_fail_closed("type error: count takes a predicate function, not a value; pass a function such as `\\x: x == value`", Some(pred_expr.span))
+        self.lower_array_count_v1(arr, count_elem_type, pred_expr, None, pred_local, true)
+
+    me lower_array_count_v1(arr: LocalId, elem_type: MirType, predicate: HirExpr, lifted: MirOperand?, pred_value: LocalId, has_pred_value: bool) -> LocalId:
+        """Lower `arr.count(\\x: pred)` / `arr.count(pred_fn)` for a runtime array."""
+        val loop_ty = MirType.i64()
+
+        var pred_target: MirOperand? = None
+        if val lam_op = lifted:
+            pred_target = Some(self.hof_closure_target_v1(lam_op, "count"))
+
+        var b_len = self.builder
+        val len_call = b_len.emit_call(self.rt_array_len_operand(), [mir_operand_copy(arr)], MirType.i64())
+        val len_local = len_call ?? b_len.new_temp(MirType.i64())
+        self.builder = b_len
+
+        var b_init = self.builder
+        val total = b_init.new_local(None, loop_ty, LocalKind.Var)
+        val zero = b_init.new_temp(loop_ty)
+        b_init.emit_const(zero, MirConstValue.Int(0), loop_ty)
+        b_init.emit_copy(total, zero)
+        val counter = b_init.new_local(None, loop_ty, LocalKind.Var)
+        b_init.emit_copy(counter, zero)
+        val one = b_init.new_temp(loop_ty)
+        b_init.emit_const(one, MirConstValue.Int(1), loop_ty)
+        self.builder = b_init
+
+        var b_blocks = self.builder
+        val cond_block = b_blocks.new_block(Some("count_cond"))
+        val body_block = b_blocks.new_block(Some("count_body"))
+        val hit_block = b_blocks.new_block(Some("count_hit"))
+        val inc_block = b_blocks.new_block(Some("count_inc"))
+        val exit_block = b_blocks.new_block(Some("count_exit"))
+        self.builder = b_blocks
+
+        var b_goto = self.builder
+        b_goto.terminate_goto(cond_block)
+        b_goto.switch_to_block(cond_block)
+        self.builder = b_goto
+
+        var b_cond = self.builder
+        val cond_result = b_cond.emit_binop(MirBinOp.Lt, mir_operand_copy(counter), mir_operand_copy(len_local), MirType.bool())
+        b_cond.terminate_if(mir_operand_copy(cond_result), body_block, exit_block)
+        b_cond.switch_to_block(body_block)
+        self.builder = b_cond
+
+        var pred_raw: LocalId = 0
+        if has_pred_value:
+            val elem_raw = self.hof_element_at_v1(arr, counter, elem_type)
+            pred_raw = self.emit_function_value_call(pred_value, [mir_operand_copy(elem_raw)],
+                MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false, params_known: false), MirType.i64())
+        elif val target = pred_target:
+            val elem_raw = self.hof_element_at_v1(arr, counter, elem_type)
+            pred_raw = self.hof_callback_call_v1(lifted.unwrap(), target, [mir_operand_copy(elem_raw)])
+        else:
+            pred_raw = self.hof_inline_predicate_v1(predicate, self.hof_inline_element_v1(arr, counter, elem_type))
+
+        var b_call = self.builder
+        val zero_pred = b_call.emit_const_int(0)
+        val matched = b_call.emit_binop(MirBinOp.Ne, mir_operand_copy(pred_raw), mir_operand_copy(zero_pred), MirType.bool())
+        b_call.terminate_if(mir_operand_copy(matched), hit_block, inc_block)
+        b_call.switch_to_block(hit_block)
+        self.builder = b_call
+
+        var b_hit = self.builder
+        val next_total = b_hit.emit_binop(MirBinOp.Add, mir_operand_copy(total), mir_operand_copy(one), loop_ty)
+        b_hit.emit_copy(total, next_total)
+        b_hit.terminate_goto(inc_block)
+        self.builder = b_hit
+
+        var b_inc = self.builder
+        b_inc.switch_to_block(inc_block)
+        val incremented = b_inc.emit_binop(MirBinOp.Add, mir_operand_copy(counter), mir_operand_copy(one), loop_ty)
+        b_inc.emit_copy(counter, incremented)
+        self.builder = b_inc
+        var b_back = self.builder
+        b_back.terminate_goto(cond_block)
+        self.builder = b_back
+
+        var b_exit = self.builder
+        b_exit.switch_to_block(exit_block)
+        self.builder = b_exit
+        total
 
     me fold_needs_types_v1(arr: LocalId, init: LocalId, elem_type: MirType) -> bool:
         """The accumulator or the element is no plain integer: the word ABI of a

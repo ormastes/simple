@@ -134,10 +134,32 @@ impl InterpreterBackendImpl:
     fn eval_binop_dunder(op: HirBinOp, left: Value, right: Value, ctx: EvalContext) -> Result<Value, BackendError>?:
         var owner = ""
         match left:
-            case Value.Object(ov): owner = ctx.env.store.class_name_of(ov.handle)
+            case Value.Object(ov):
+                val stored = ctx.env.store.class_name_of(ov.handle)
+                owner = if stored != "": stored else: ov.class_name
             case Value.Struct(stype, _): owner = stype
+            case Value.Enum(identity, _, _):
+                val ename = left.type_name()
+                owner = if ctx.env.has_same_named_types and ctx.env.same_named_types.has(ename): identity else: ename
             case _: return None
         if owner == "":
+            return None
+        if op == HirBinOp.Eq:
+            if interp_absent(right):
+                return None
+            val eq_args: [Value] = [left, right]
+            return self.call_method_by_key("{owner}::__eq__", eq_args, ctx)
+        if op == HirBinOp.NotEq:
+            if interp_absent(right):
+                return None
+            val ne_args: [Value] = [left, right]
+            if val ne_res = self.call_method_by_key("{owner}::__ne__", ne_args, ctx):
+                return Some(ne_res)
+            if val eq_res = self.call_method_by_key("{owner}::__eq__", ne_args, ctx):
+                match eq_res:
+                    case Ok(Value.Bool(eq_b)): return Some(Ok(Value.Bool(not eq_b)))
+                    case Ok(other): return Some(Ok(Value.Bool(not other.is_truthy())))
+                    case Err(err): return Some(Err(err))
             return None
         val dunder = self.binop_method_name_v1(op)
         if dunder == "":
@@ -332,6 +354,9 @@ impl InterpreterBackendImpl:
             case Value.Object(_) | Value.Struct(_, _):
                 if val on_units = self.eval_unit_binop_v1(op_t, left, right, left_unsigned, right_unsigned, ctx, span):
                     return on_units
+                if val dunder_res = self.eval_binop_dunder(op_t, left, right, ctx):
+                    return dunder_res
+            case Value.Enum(_, _, _):
                 if val dunder_res = self.eval_binop_dunder(op_t, left, right, ctx):
                     return dunder_res
             case _:
