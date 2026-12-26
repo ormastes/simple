@@ -125,6 +125,12 @@ pub(super) fn is_pointer_identity_callee(callee: &str) -> bool {
             | "native_build_parse_closure_stage_end_v1"
             | "hir_phase_memo_promote_raw"
             | "hir_phase_memo_promote_roots"
+            | "hir_phase_memo_promote_global_caches"
+            | "promote_phase_memo_transient_owners"
+            | "module_surface_promote_roots"
+            | "module_surface_promote"
+            | "module_surface_promote_fields"
+            | "module_surface_manifest_roots_v1"
             | "_sffi_mir_store_adopt_function"
             | "_sffi_mir_store_adopt_text"
             | "_mir_store_promote"
@@ -141,6 +147,33 @@ pub(super) fn is_pointer_identity_callee(callee: &str) -> bool {
             | "rt_rc_share_fresh_value"
             | "rt_free"
     )
+}
+
+/// Transient-promotion carrier enums whose payloads must keep the caller's
+/// live heap handle identity (never `rt_array_copy` / `rt_dict_copy` /
+/// value-struct copy) so `rt_transient_heap_promote` retains the real owner
+/// rather than a throwaway clone freed at scope end.
+pub(super) fn is_pointer_identity_carrier_enum(name: &str) -> bool {
+    let base = name.split('<').next().unwrap_or(name);
+    let tail = ["::", ".", "__"]
+        .iter()
+        .filter_map(|sep| base.rsplit_once(sep).map(|(_, suffix)| suffix))
+        .min_by_key(|suffix| suffix.len())
+        .unwrap_or(base);
+    matches!(tail, "HirPhaseMemoRoot" | "ModuleSurfaceRoot")
+}
+
+/// Match a constructor call of a transient-promotion carrier enum under any
+/// HIR/mangled spelling (`HirPhaseMemoRoot.Ints`, `HirPhaseMemoRoot::Ints`,
+/// `...__HirPhaseMemoRoot_dot_Ints`, `ModuleSurfaceRoot.*`, etc.).
+pub(super) fn is_pointer_identity_carrier_ctor(callee: &str) -> bool {
+    let base = callee.split('$').next().unwrap_or(callee);
+    let owner = base
+        .rsplit_once("_dot_")
+        .or_else(|| base.rsplit_once("::"))
+        .or_else(|| base.rsplit_once('.'))
+        .map(|(head, _)| head);
+    owner.is_some_and(is_pointer_identity_carrier_enum)
 }
 
 #[derive(Clone, Copy)]
@@ -257,6 +290,7 @@ pub(super) struct StoredArrayCopyPlanner<'p> {
     alias_origins: HashMap<usize, (usize, Vec<Pat>)>,
     /// True when `Call(func, args)` of result type `ty` is a user enum variant constructor.
     pub enum_ctor: &'p dyn Fn(TypeId, &HirExpr) -> bool,
+    pub is_pointer_identity_enum: &'p dyn Fn(TypeId) -> bool,
     /// Store sites per source local (pass 1), numbered in walk order.
     pub stores: std::collections::HashMap<usize, Vec<usize>>,
     /// The next store site (both passes walk the same sites in order) and,
@@ -647,8 +681,16 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         // handles in place, so neither their arguments nor `[owner]` carrier literals may plan
         // private copies.
         let pointer_identity_call = match &e.kind {
-            HirExprKind::Call { func, .. } if !is_wrap_ctor(func) && !(self.enum_ctor)(e.ty, func) => {
-                matches!(&func.kind, HirExprKind::Global(callee) if is_pointer_identity_callee(callee))
+            HirExprKind::Call { func, .. } => {
+                if (self.is_pointer_identity_enum)(e.ty)
+                    || matches!(&func.kind, HirExprKind::Global(callee) if is_pointer_identity_carrier_ctor(callee))
+                {
+                    true
+                } else if !is_wrap_ctor(func) && !(self.enum_ctor)(e.ty, func) {
+                    matches!(&func.kind, HirExprKind::Global(callee) if is_pointer_identity_callee(callee))
+                } else {
+                    false
+                }
             }
             HirExprKind::MethodCall { method, .. } => is_pointer_identity_callee(method),
             _ => false,
@@ -3754,6 +3796,11 @@ impl<'a> MirLowerer<'a> {
             local_tys,
             alias_origins: Default::default(),
             enum_ctor: &|ty, func| self.is_enum_variant_ctor_call(ty, func),
+            is_pointer_identity_enum: &|ty| {
+                registry
+                    .get_type_name(ty)
+                    .is_some_and(is_pointer_identity_carrier_enum)
+            },
             stores: Default::default(),
             site: 0,
             cur: 0,
