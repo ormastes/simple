@@ -71,57 +71,100 @@ class RateLimitConfig:
 # Token Bucket Store
 # ============================================================================
 
-class RateLimitStore:
-    """Per-peer token bucket state using parallel arrays.
+val DEFAULT_MAX_RATE_LIMIT_PEERS: i64 = 16384
 
-    Index i in each array corresponds to the same peer.
+class RateLimitStore:
+    """Per-peer token bucket state using bounded parallel arrays.
+
+    Index i in each array corresponds to the same peer. `peer_index` provides
+    O(1) lookup while preserving `peers`/`tokens`/`last_refill_ms` layout.
     """
     peers: [text]
     tokens: [i64]
     last_refill_ms: [i64]
+    max_peers: i64 = DEFAULT_MAX_RATE_LIMIT_PEERS
+    peer_index: Dict<text, i64> = {}
 
     static fn new() -> RateLimitStore:
-        """Create an empty store."""
-        RateLimitStore(peers: [], tokens: [], last_refill_ms: [])
+        """Create an empty store with default peer capacity."""
+        RateLimitStore(
+            peers: [],
+            tokens: [],
+            last_refill_ms: [],
+            max_peers: DEFAULT_MAX_RATE_LIMIT_PEERS,
+            peer_index: {}
+        )
+
+    static fn with_max_peers(max_peers: i64) -> RateLimitStore:
+        """Create an empty store capped at `max_peers` distinct keys."""
+        val bounded = if max_peers < 0: 0 else: max_peers
+        RateLimitStore(
+            peers: [],
+            tokens: [],
+            last_refill_ms: [],
+            max_peers: bounded,
+            peer_index: {}
+        )
 
     fn find_peer(peer_addr: text) -> i64:
         """Find the index for a peer, or -1 if not found."""
-        var i = 0
-        while i < self.peers.len():
-            if self.peers[i] == peer_addr:
-                return i
-            i = i + 1
+        if self.peer_index.contains_key(peer_addr):
+            val idx = self.peer_index[peer_addr]
+            if idx >= 0 and idx < self.peers.len() and self.peers[idx] == peer_addr:
+                return idx
+        if self.peer_index.len() != self.peers.len():
+            var i = 0
+            while i < self.peers.len():
+                if self.peers[i] == peer_addr:
+                    return i
+                i = i + 1
         -1
 
+    me _find_eviction_slot() -> i64:
+        """Pick the stalest peer slot (lowest last_refill_ms)."""
+        if self.peers.len() == 0:
+            return -1
+        var oldest_idx = 0
+        var oldest_ms = self.last_refill_ms[0]
+        var i = 1
+        while i < self.peers.len():
+            if self.last_refill_ms[i] < oldest_ms:
+                oldest_ms = self.last_refill_ms[i]
+                oldest_idx = i
+            i = i + 1
+        oldest_idx
+
     me add_peer(peer_addr: text, initial_tokens: i64, now_ms: i64):
-        """Register a new peer with initial tokens."""
+        """Register a new peer with initial tokens, evicting the oldest if full."""
+        if self.max_peers <= 0:
+            return
+        if self.peers.len() >= self.max_peers:
+            val evict_idx = self._find_eviction_slot()
+            if evict_idx < 0:
+                return
+            val evicted_peer = self.peers[evict_idx]
+            if self.peer_index.contains_key(evicted_peer):
+                self.peer_index.remove(evicted_peer)
+            self.peers[evict_idx] = peer_addr
+            self.tokens[evict_idx] = initial_tokens
+            self.last_refill_ms[evict_idx] = now_ms
+            self.peer_index[peer_addr] = evict_idx
+            return
+        val idx = self.peers.len()
         self.peers.push(peer_addr)
         self.tokens.push(initial_tokens)
         self.last_refill_ms.push(now_ms)
+        self.peer_index[peer_addr] = idx
 
     me set_tokens(index: i64, value: i64):
-        """Update token count for a peer at the given index."""
-        var new_tokens: [i64] = []
-        var i = 0
-        while i < self.tokens.len():
-            if i == index:
-                new_tokens.push(value)
-            else:
-                new_tokens.push(self.tokens[i])
-            i = i + 1
-        self.tokens = new_tokens
+        """Update token count for a peer at the given index in O(1)."""
+        if index >= 0 and index < self.tokens.len():
+            self.tokens[index] = value
 
     me set_last_refill(index: i64, value: i64):
-        """Update last refill timestamp for a peer at the given index."""
-        var new_times: [i64] = []
-        var i = 0
-        while i < self.last_refill_ms.len():
-            if i == index:
-                new_times.push(value)
-            else:
-                new_times.push(self.last_refill_ms[i])
-            i = i + 1
-        self.last_refill_ms = new_times
+        """Update last refill timestamp for a peer at the given index in O(1)."""
+        if index >= 0 and index < self.last_refill_ms.len():
+            self.last_refill_ms[index] = value
 
 # ============================================================================
 # Client Identity (trusted-proxy aware)
@@ -188,6 +231,15 @@ pub fn rate_limit_handler(request: HttpRequestData,
     val peer = _rate_limit_client_key(request.peer_addr, request.headers, server_config.trusted_proxies)
     val now_ms = _http_time_now_ms()
     val max_tokens = config.requests_per_window + config.burst_size
+    if max_tokens <= 0:
+        val event = SecurityEvent.RateLimitHit(peer: peer, path: request.path)
+        val entry = AuditEntry.new(
+            event: event,
+            correlation_id: "",
+            module_path: "http_server.rate_limit"
+        )
+        log_security_event(entry, AuditConfig.default())
+        return PhaseResult.Error(429, "Rate limit exceeded")
 
     val idx = store.find_peer(peer)
 
@@ -196,15 +248,26 @@ pub fn rate_limit_handler(request: HttpRequestData,
         store.add_peer(peer, max_tokens - 1, now_ms)
         return PhaseResult.Continue
 
-    # Refill tokens based on elapsed time.
+    # Refill tokens based on elapsed time without i64 overflow.
     # Guard window_ms > 0 to avoid division by zero on misconfiguration;
     # a zero window is treated as "no refill" (maximum restriction).
     val elapsed = now_ms - store.last_refill_ms[idx]
+    if elapsed < 0:
+        store.set_last_refill(idx, now_ms)
     val refill_rate = config.requests_per_window
-    val refill_tokens = if config.window_ms > 0:
-        (elapsed * refill_rate) / config.window_ms
-    else:
-        0
+    var refill_tokens: i64 = 0
+    if elapsed > 0 and config.window_ms > 0 and refill_rate > 0:
+        val whole_windows = elapsed / config.window_ms
+        val rem_elapsed = elapsed % config.window_ms
+        if whole_windows >= max_tokens or whole_windows > max_tokens / refill_rate:
+            refill_tokens = max_tokens
+        else:
+            val from_whole = whole_windows * refill_rate
+            val from_rem = if rem_elapsed > 0 and refill_rate <= 9223372036854775807 / rem_elapsed:
+                (rem_elapsed * refill_rate) / config.window_ms
+            else:
+                (rem_elapsed / config.window_ms) * refill_rate
+            refill_tokens = if from_rem > max_tokens - from_whole: max_tokens else: from_whole + from_rem
 
     if refill_tokens > 0:
         val current = store.tokens[idx]

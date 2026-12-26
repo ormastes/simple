@@ -58,15 +58,30 @@ class MiddlewareEntry:
 class MiddlewarePipeline:
     """Ordered pipeline of middleware handlers grouped by phase.
 
-    Handlers within a phase run in descending priority order
-    (highest priority first). Any handler returning Respond or
-    Error short-circuits the pipeline.
+    Handlers within a phase are pre-sorted in descending priority order on
+    `add()` so `run_phase()` never allocates or sorts per request.
     """
     entries: [MiddlewareEntry]
+    post_accept_entries: [MiddlewareEntry] = []
+    pre_read_entries: [MiddlewareEntry] = []
+    read_entries: [MiddlewareEntry] = []
+    rewrite_entries: [MiddlewareEntry] = []
+    access_entries: [MiddlewareEntry] = []
+    content_entries: [MiddlewareEntry] = []
+    log_entries: [MiddlewareEntry] = []
 
     static fn new() -> MiddlewarePipeline:
         """Create an empty pipeline."""
-        MiddlewarePipeline(entries: [])
+        MiddlewarePipeline(
+            entries: [],
+            post_accept_entries: [],
+            pre_read_entries: [],
+            read_entries: [],
+            rewrite_entries: [],
+            access_entries: [],
+            content_entries: [],
+            log_entries: []
+        )
 
     me add(phase: Phase, priority: i64, name: text,
            handler: fn(HttpRequestData, ServerConfig) -> PhaseResult):
@@ -85,6 +100,31 @@ class MiddlewarePipeline:
             handler: handler
         )
         self.entries.push(entry)
+        match phase:
+            Phase.PostAccept:
+                self.post_accept_entries = insert_by_priority(self.post_accept_entries, entry)
+            Phase.PreRead:
+                self.pre_read_entries = insert_by_priority(self.pre_read_entries, entry)
+            Phase.Read:
+                self.read_entries = insert_by_priority(self.read_entries, entry)
+            Phase.Rewrite:
+                self.rewrite_entries = insert_by_priority(self.rewrite_entries, entry)
+            Phase.Access:
+                self.access_entries = insert_by_priority(self.access_entries, entry)
+            Phase.Content:
+                self.content_entries = insert_by_priority(self.content_entries, entry)
+            Phase.Log:
+                self.log_entries = insert_by_priority(self.log_entries, entry)
+
+    fn _bucket_for_phase(phase: Phase) -> [MiddlewareEntry]:
+        match phase:
+            Phase.PostAccept: self.post_accept_entries
+            Phase.PreRead: self.pre_read_entries
+            Phase.Read: self.read_entries
+            Phase.Rewrite: self.rewrite_entries
+            Phase.Access: self.access_entries
+            Phase.Content: self.content_entries
+            Phase.Log: self.log_entries
 
     fn run_phase(phase: Phase, request: HttpRequestData,
                  config: ServerConfig) -> PhaseResult:
@@ -101,11 +141,18 @@ class MiddlewarePipeline:
         Returns:
             Continue if all passed, or the first short-circuit result
         """
-        # Collect handlers for this phase, sorted by priority desc
-        var phase_handlers: [MiddlewareEntry] = []
-        for entry in self.entries:
-            if phase_matches(entry.phase, phase):
-                phase_handlers = insert_by_priority(phase_handlers, entry)
+        var phase_handlers = self._bucket_for_phase(phase)
+        if phase_handlers.len() == 0 and self.entries.len() > 0:
+            val indexed = (
+                self.post_accept_entries.len() + self.pre_read_entries.len() +
+                self.read_entries.len() + self.rewrite_entries.len() +
+                self.access_entries.len() + self.content_entries.len() +
+                self.log_entries.len()
+            )
+            if indexed == 0:
+                for entry in self.entries:
+                    if phase_matches(entry.phase, phase):
+                        phase_handlers = insert_by_priority(phase_handlers, entry)
 
         for entry in phase_handlers:
             val result = entry.handler(request, config)
