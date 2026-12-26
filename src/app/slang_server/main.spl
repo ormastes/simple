@@ -32,6 +32,8 @@ use std.gc_async_mut.slang.entrypoints.openai.api_server.{slang_api_dispatch}
 use std.gc_async_mut.slang.entrypoints.openai.serving_stream.{serve_stream, slang_http_response, SLANG_MAX_RESPONSE_BYTES}
 use std.nogc_sync_mut.io.tcp.{TcpStream}
 use std.gc_async_mut.slang.engine.llm_engine.{engine_set_n_ctx_text, engine_preload}
+use std.common.net.peer_address.{peer_is_loopback}
+use std.nogc_sync_mut.io.privdrop_v1.{privdrop_is_root_v1}
 use std.io_runtime.{get_args}
 
 # Handlers are plain function pointers, so the configured model root is held
@@ -74,7 +76,31 @@ fn _arg_value(args: [text], prefix: text, fallback: text) -> text:
             return a.slice(prefix.byte_len(), a.byte_len())
     fallback
 
+fn slang_validate_plaintext_host(host: text) -> Result<(), text>:
+    if not peer_is_loopback(host):
+        return Err("--plaintext-development requires a literal loopback --host (127.0.0.0/8 or ::1), got '{host}'")
+    Ok(())
+
+fn slang_parse_port(raw: text) -> Result<i32, text>:
+    val n = raw.byte_len()
+    if n == 0 or n > 5:
+        return Err("--port must be an integer between 1 and 65535, got '{raw}'")
+    var value: i64 = 0
+    var i = 0
+    while i < n:
+        val b = raw.byte_at(i).to_i64()
+        if b < 48 or b > 57:
+            return Err("--port must be an integer between 1 and 65535, got '{raw}'")
+        value = value * 10 + (b - 48)
+        i = i + 1
+    if value < 1 or value > 65535:
+        return Err("--port must be an integer between 1 and 65535, got '{raw}'")
+    Ok(value.to_i32())
+
 fn main():
+    if privdrop_is_root_v1():
+        print "Error: slang_server refuses to run as root"
+        return
     val args = get_args()
     var plaintext = false
     for a in args:
@@ -82,9 +108,11 @@ fn main():
             plaintext = true
     SLANG_MODEL_ROOT = _arg_value(args, "--models=", "models")
     val host = _arg_value(args, "--host=", "127.0.0.1")
-    var port = pure_text_to_i64(_arg_value(args, "--port=", "8721")).to_i32()
-    if port <= 0:
-        port = 8721
+    val port = match slang_parse_port(_arg_value(args, "--port=", "8721")):
+        Ok(value): value
+        Err(reason):
+            print "Error: {reason}"
+            return
     val n_ctx = _arg_value(args, "--n-ctx=", "")
     if n_ctx != "" and not engine_set_n_ctx_text(n_ctx):
         print "Error: --n-ctx must be a positive integer, got '{n_ctx}'"
@@ -104,6 +132,11 @@ fn main():
     if not plaintext:
         print "Error: pass --plaintext-development explicitly; production startup requires TLS"
         return
+    match slang_validate_plaintext_host(host):
+        Err(reason):
+            print "Error: {reason}"
+            return
+        Ok(_): pass
 
     # Connections are handled on one thread each, so the model has to be
     # resident before the first accept (see engine_preload). Each in-flight

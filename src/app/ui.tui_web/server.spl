@@ -23,6 +23,9 @@ use app.ui.test_api.mount.{test_api_matches, test_api_open_refusal, test_api_ref
 use std.io_runtime.{file_exists, read_file}
 use std.common.net.http_core.{MAX_BODY_SIZE, body_decision}
 
+val TUI_WEB_MAX_HEADERS: i64 = 128
+val TUI_WEB_MAX_HEADER_BYTES: i64 = 65536
+
 fn escape_json_string(value: text) -> text:
     var out = ""
     var i = 0
@@ -140,6 +143,8 @@ class TuiWebServer:
 
                 # Read remaining headers
                 var headers = ""
+                var header_count: i64 = 0
+                var header_bytes: i64 = 0
                 var is_ws = false
                 var fields: [(text, text)] = []
                 loop:
@@ -147,6 +152,11 @@ class TuiWebServer:
                         Ok(header_line):
                             if header_line.trim() == "":
                                 break
+                            header_count = header_count + 1
+                            header_bytes = header_bytes + header_line.byte_len() + 1
+                            if header_count > TUI_WEB_MAX_HEADERS or header_bytes > TUI_WEB_MAX_HEADER_BYTES:
+                                stream.write_text(http_response(431, "text/plain", "Headers too large"))
+                                return
                             headers = "{headers}{header_line}\n"
                             if header_line.contains("Upgrade: websocket"):
                                 is_ws = true
@@ -290,6 +300,7 @@ fn http_response(status: i32, content_type: text, body: text) -> text:
         404: "Not Found"
         405: "Method Not Allowed"
         413: "Content Too Large"
+        431: "Request Header Fields Too Large"
         500: "Internal Server Error"
         501: "Not Implemented"
         _: "OK"
@@ -308,10 +319,10 @@ fn http_response(status: i32, content_type: text, body: text) -> text:
 
 fn _state_to_json(mut state: UIState) -> text:
     var json = "{"
-    json = "{json}\"mode\": \"{state.mode_name()}\","
-    json = "{json}\"focused_id\": \"{state.focused_id}\","
-    json = "{json}\"title\": \"{state.tree.title_text()}\","
-    json = "{json}\"theme\": \"{state.tree.theme_name()}\""
+    json = "{json}\"mode\": \"{escape_json_string(state.mode_name())}\","
+    json = "{json}\"focused_id\": \"{escape_json_string(state.focused_id)}\","
+    json = "{json}\"title\": \"{escape_json_string(state.tree.title_text())}\","
+    json = "{json}\"theme\": \"{escape_json_string(state.tree.theme_name())}\""
     json = "{json}}"
     return json
 
@@ -325,7 +336,7 @@ fn _widgets_to_json(state: UIState) -> text:
             val sep = if first: "" else: ","
             first = false
             val summary = widget.widget_summary()
-            items = "{items}{sep}{\"id\": \"{id}\", \"summary\": \"{summary}\"}"
+            items = "{items}{sep}{\"id\": \"{escape_json_string(id)}\", \"summary\": \"{escape_json_string(summary)}\"}"
     return "[{items}]"
 
 # =========================================================================
