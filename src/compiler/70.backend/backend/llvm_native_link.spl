@@ -10,7 +10,8 @@ use compiler.backend.simpleos_native_trivial_body.{simpleos_body_is_trivial_cons
 use compiler.backend.simpleos_native_guards.{simpleos_check_no_forbidden_allocators, simpleos_check_no_fabricated_rt_stubs, simpleos_elf_weak_empty_names_v1}
 use compiler.backend.simpleos_native_linkers.{link_simpleos_x86_64_external}
 use compiler.backend.llvm_capability.{find_nm_portable, find_archive_portable}
-use compiler.backend.linker.archive_parser.{ar_check_magic, ar_check_thin_magic}
+use compiler.backend.linker.archive_parser.{ar_check_magic, ar_check_thin_magic, ar_parse, ar_member_data}
+use compiler.backend.linker.coff.coff_import.{coff_is_short_import}
 use compiler.backend.linker.coff.coff_object.{coff_scan_symbols_only, coff_weak_external_bodies, CoffWeakExternalBody}
 use compiler.backend.runtime_compiler.{find_c_compiler, _is_msvc_cc}
 use std.nogc_async_mut.io.env_ops.{host_os}
@@ -38,16 +39,14 @@ use std.nogc_sync_mut.io_runtime.{process_run, file_exists, file_read_bytes_resu
 #   legitimately absent at compile time and those links run their own
 #   fabricated-stub ratchet (simpleos_check_no_fabricated_rt_stubs).
 # - MSVC toolchains are skipped rather than misparsed.
-# - COFF objects (any host, 2026-12-25) are never judged by nm sizes: COFF
-#   records none and llvm-nm prints 0 for every symbol, which accused every
-#   real SPL_WEAK runtime function of a Windows cross link. Each weak external
-#   is judged by the body of its default symbol
-#   (hosted_coff_weak_body_is_fabricated).
-#   Not covered: COFF members of an archive input still go through nm, where
-#   every weak one is refused (fail closed, not sound). Also not refused: a
-#   body that only traps. LLVM gives an ARM64 COFF function with no
-#   instructions `brk #1`, the same bytes as a real `__builtin_trap()` body;
-#   a call to it stops loudly instead of returning garbage.
+# - COFF objects and regular COFF archives (any host) are never judged by nm
+#   sizes: COFF records none and llvm-nm prints 0 for every symbol, which
+#   accused every real SPL_WEAK runtime function of a Windows cross link. Each
+#   weak external and weak COMDAT code function (selectany / linkonce_odr) is
+#   judged by its body (hosted_coff_weak_body_is_fabricated), including x86
+#   nop/int3, ARM64 nop/brk #1, ARM32 Thumb nop/nop.w/bkpt/trap, and cut-off
+#   padding.
+#   Not covered: thin archives (`!<thin>\n`) still go through nm (fail closed).
 #   Nor a weak DATA symbol with no bytes before alignment padding: the zero
 #   padding of a data section is the same bytes as real zero-initialised weak
 #   data, so refusing it would refuse that too.
@@ -86,9 +85,10 @@ pub fn hosted_coff_weak_body_is_fabricated(body: CoffWeakExternalBody) -> bool:
 
     - default symbol in a section, extent 0: a definition with no bytes of
       its own (nothing before the next symbol or the section end): fabricated.
-    - default symbol in a code section whose extent is padding only (x86 nop
-      and int3, ARM64 nop): LLVM gives a function with no instructions one
-      nop on COFF, so this is the same empty definition: fabricated.
+    - default symbol in a code section whose extent is padding or trap filler
+      only (x86 nop/int3, ARM64 nop/brk #1, ARM32 Thumb nop/nop.w/bkpt/trap,
+      or cut-off padding): LLVM gives a function with no instructions a single
+      nop or trap on COFF, so this is the same empty definition: fabricated.
     - default symbol in a section, any other extent > 0: a real weak function
       or datum.
     - default symbol absolute or undefined: a weak REFERENCE. The object
@@ -212,31 +212,70 @@ pub fn hosted_check_no_fabricated_extern_definitions(user_objects: [text], entry
                 match file_read_bytes_result(obj):
                     case Ok(obj_bytes):
                         # Regular and thin archives can have arbitrary file names.
-                        archive_input = ar_check_magic(obj_bytes) or ar_check_thin_magic(obj_bytes)
-                        match coff_scan_symbols_only(obj_bytes):
-                            case Ok(coff_syms):
-                                # COFF records no symbol sizes: nm prints 0 for every
-                                # symbol, so each weak external is judged here by the
-                                # body of its default symbol instead.
-                                match coff_weak_external_bodies(obj_bytes, coff_syms):
-                                    case Ok(weak_bodies):
+                        val regular_archive = ar_check_magic(obj_bytes)
+                        archive_input = regular_archive or ar_check_thin_magic(obj_bytes)
+                        if regular_archive:
+                            match ar_parse(obj_bytes):
+                                case Ok(reader):
+                                    var archive_fabricated: [text] = []
+                                    var coff_member_count = 0
+                                    var all_members_coff = true
+                                    for member in reader.members:
+                                        if member.name == "" or member.name.starts_with("/"):
+                                            continue
+                                        val mbytes = ar_member_data(reader, member)
+                                        if coff_is_short_import(mbytes):
+                                            coff_member_count = coff_member_count + 1
+                                            continue
+                                        match coff_scan_symbols_only(mbytes):
+                                            case Ok(member_syms):
+                                                coff_member_count = coff_member_count + 1
+                                                match coff_weak_external_bodies(mbytes, member_syms):
+                                                    case Ok(weak_bodies):
+                                                        for weak_body in weak_bodies:
+                                                            if hosted_coff_weak_body_is_fabricated(weak_body):
+                                                                var detail = ""
+                                                                if weak_body.shared_with != "":
+                                                                    detail = "; its COFF default symbol has no bytes of its own before {weak_body.shared_with}"
+                                                                elif weak_body.filler_only:
+                                                                    detail = "; its COFF default symbol holds {weak_body.extent} byte(s) of padding and no instruction"
+                                                                archive_fabricated.push("{weak_body.name} (weak empty definition in {obj}({member.name}){detail})")
+                                                    case Err(reason):
+                                                        return Err("native link refused: cannot judge the weak externals of {obj}({member.name}): {reason}")
+                                            case Err(_):
+                                                all_members_coff = false
+                                                break
+                                    if all_members_coff and coff_member_count > 0:
                                         coff_judged = true
-                                        for weak_body in weak_bodies:
-                                            if hosted_coff_weak_body_is_fabricated(weak_body):
-                                                var detail = ""
-                                                if weak_body.shared_with != "":
-                                                    detail = "; its COFF default symbol has no bytes of its own before {weak_body.shared_with}"
-                                                elif weak_body.filler_only:
-                                                    detail = "; its COFF default symbol holds {weak_body.extent} byte(s) of padding and no instruction"
-                                                fabricated.push("{weak_body.name} (weak empty definition in {obj}{detail})")
-                                    case Err(reason):
-                                        return Err("native link refused: cannot judge the weak externals of {obj}: {reason}")
-                            case Err(_):
-                                ()
+                                        for item in archive_fabricated:
+                                            fabricated.push(item)
+                                case Err(_):
+                                    ()
+                        elif not archive_input:
+                            match coff_scan_symbols_only(obj_bytes):
+                                case Ok(coff_syms):
+                                    # COFF records no symbol sizes: nm prints 0 for every
+                                    # symbol, so each weak external is judged here by the
+                                    # body of its default symbol instead.
+                                    match coff_weak_external_bodies(obj_bytes, coff_syms):
+                                        case Ok(weak_bodies):
+                                            coff_judged = true
+                                            for weak_body in weak_bodies:
+                                                if hosted_coff_weak_body_is_fabricated(weak_body):
+                                                    var detail = ""
+                                                    if weak_body.shared_with != "":
+                                                        detail = "; its COFF default symbol has no bytes of its own before {weak_body.shared_with}"
+                                                    elif weak_body.filler_only:
+                                                        detail = "; its COFF default symbol holds {weak_body.extent} byte(s) of padding and no instruction"
+                                                    fabricated.push("{weak_body.name} (weak empty definition in {obj}{detail})")
+                                        case Err(reason):
+                                            return Err("native link refused: cannot judge the weak externals of {obj}: {reason}")
+                                case Err(_):
+                                    ()
                     case Err(read_error):
                         if platform == "linux":
                             return Err("native link refused: cannot inspect input {obj}: {read_error}")
-                if coff_judged and not archive_input:
+                if coff_judged:
                     continue
                 if not nm_probed:
                     nm = find_nm_portable()

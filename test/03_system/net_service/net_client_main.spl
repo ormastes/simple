@@ -1,0 +1,752 @@
+# Native checks of the network client (std.nogc_async_mut.net_service.client)
+# against servers in the same process and, when its port is given, against
+# pump_echo_main. Usage: net_client_main [connects=10000] [echo port]
+# Exit 0 = all passed, 1 = a check failed, 3 = none failed, but the machine was
+# too busy to judge some time limits. Compile it: under `simple run` the seed's sockets are
+# never reported as readable, so nothing here can pass. The address that never answers is a listener with a
+# backlog of 0 whose queue is full: it drops further requests (Linux).
+# @req: REQ-NET-SERVICE-BASE-001
+
+use std.nogc_async_mut.io.driver.{IoDriver}
+use std.nogc_async_mut.io.tcp_backend.{tcp_backend_bind, tcp_backend_local_addr, tcp_backend_close, tcp_backend_set_nonblocking}
+use std.nogc_async_mut.io.time_ops.{time_now_nanos, sleep_ms}
+use std.nogc_async_mut.io.udp.{AsyncUdpSocket}
+use std.nogc_async_mut.dns.build.{dns_serialize_wire_bytes}
+use std.nogc_async_mut.dns.parse.{dns_parse_wire_response}
+use std.nogc_async_mut.dns.query.{dns_get_message_header, dns_get_message_questions, dns_get_header_id, dns_get_question_name}
+use std.nogc_async_mut.dns.types.{DNS_TYPE_A, DNS_CLASS_IN, dns_create_header, dns_create_question, dns_create_rr, dns_create_message}
+use std.nogc_async_mut.net_service.client.{
+    NetClient, NetConn, NetStep, NetErrorKind, NetError, NetTarget, net_wait, net_connect_wait,
+    net_client_limits_default, net_target_plain
+}
+use std.nogc_async_mut.service.event_reclaim.{EventReclaim, event_begin, event_end}
+use std.nogc_sync_mut.io.udp.{UdpSocket}
+use std.nogc_sync_mut.sffi.tcp.{io_tcp_socket_create, io_tcp_bind_fd, io_tcp_listen, io_tcp_local_addr}
+use std.io_runtime.{list_dir, file_read, file_read_raw_text_nullable}
+use std.sffi.cli_args.{cli_get_args}
+
+var failed = 0
+var checked = 0
+var not_judged = 0
+
+fn item(ok: bool, name: text, detail: text):
+    checked = checked + 1
+    if ok:
+        print "ok   {name} ({detail})"
+    else:
+        failed = failed + 1
+        print "FAIL {name} ({detail})"
+
+# A check with a time limit. `right` holds or fails on any machine. `in_time` is
+# elapsed time: it counts only when the control beside it, which runs none of the
+# client's code, showed a calm machine. Else there is no judgement, and the
+# program ends with 3: neither passed nor failed.
+fn timed_item(right: bool, in_time: bool, calm: bool, name: text, detail: text):
+    if right and not calm:
+        checked = checked + 1
+        not_judged = not_judged + 1
+        print "not judged {name} ({detail})"
+    else:
+        item(right and in_time, name, detail)
+
+fn now_ms() -> i64:
+    time_now_nanos() / 1000000
+
+fn open_fds() -> i64:
+    list_dir("/proc/self/fd").len()
+
+fn rss_kb() -> i64:
+    for line in file_read("/proc/self/status").split("\n"):
+        if line.starts_with("VmRSS:"):
+            return line.replace("VmRSS:", "").replace("kB", "").trim().to_int() ?? 0
+    0
+
+fn port_of(addr: text) -> i64:
+    addr.split(":")[1].to_int() ?? 0
+
+fn kind_name(kind: NetErrorKind) -> text:
+    match kind:
+        case NetErrorKind.Refused: "refused"
+        case NetErrorKind.NameNotFound: "name"
+        case NetErrorKind.Timeout: "timeout"
+        case NetErrorKind.Tls: "tls"
+        case NetErrorKind.Closed: "closed"
+        case NetErrorKind.Cancelled: "cancelled"
+        case NetErrorKind.Limit: "limit"
+        case NetErrorKind.StaleHandle: "stale"
+        case NetErrorKind.Invalid: "invalid"
+
+fn outcome(client: NetClient, handle: i64) -> text:
+    match client.result(handle):
+        case Ok(_): "ok"
+        case Err(error): kind_name(error.kind)
+
+# The connection of a connect that must succeed; says why when it did not.
+fn opened(client: NetClient, handle: i64) -> i64:
+    match client.result_connect(handle):
+        case Ok(conn): conn
+        case Err(error): panic("a connect that must succeed: {kind_name(error.kind)}, {error.message}")
+
+# This thread's nanoseconds [on a processor, ready but waiting for one] (Linux).
+fn thread_times() -> [i64]:
+    val line = file_read_raw_text_nullable("/proc/thread-self/schedstat") ?? ""
+    val n = line.byte_len() as i64
+    var i: i64 = 0
+    var run_ns: i64 = 0
+    while i < n:
+        val b = line.byte_at(i) as i64
+        if b < 48 or b > 57:
+            break
+        run_ns = run_ns * 10 + (b - 48)
+        i = i + 1
+    while i < n and (line.byte_at(i) as i64) == 32:
+        i = i + 1
+    var wait_ns: i64 = 0
+    while i < n:
+        val b = line.byte_at(i) as i64
+        if b < 48 or b > 57:
+            break
+        wait_ns = wait_ns * 10 + (b - 48)
+        i = i + 1
+    [run_ns, wait_ns]
+
+val CALM_LATE_MS: i64 = 50
+val CALM_EMPTY_STEP_US: i64 = 2000
+
+# The control of a time limit: a bare sleep of the same length just before and
+# just after, and this thread's wait for a processor in between.
+class TimeControl:
+    ms: i64
+    late: [i64]
+    waited: i64
+
+    static fn before(ms: i64) -> TimeControl:
+        val late = late_ms(ms)
+        TimeControl(ms: ms, late: [late], waited: thread_times()[1])
+
+    me after():
+        self.waited = (thread_times()[1] - self.waited) / 1000000
+        self.late.push(late_ms(self.ms))
+
+    fn calm() -> bool:
+        self.late[0] <= CALM_LATE_MS and self.late[1] <= CALM_LATE_MS
+
+    fn shown() -> text:
+        "bare sleeps of {self.ms} ms woke {self.late} ms late, {self.waited} ms wait for a processor"
+
+fn late_ms(ms: i64) -> i64:
+    val t = now_ms()
+    sleep_ms(ms)
+    now_ms() - t - ms
+
+# Longest single step in microseconds until the operation ended, as
+# [processor time, elapsed time without the wait for a processor, the same
+# elapsed time with no step in it]. The first shows long computing, the second a
+# call that blocks as well, the third what the machine alone adds: its control.
+# The steps get no time to wait and the pause between them is ours: a machine
+# with much to do wakes a waiting program late, and that is not the time of the
+# step.
+fn longest_step(client: NetClient, handle: i64) -> [i64]:
+    var busy = 0
+    var gone = 0
+    var empty = 0
+    var pending = true
+    while pending:
+        val e = time_now_nanos()
+        val idle = thread_times()
+        val idle_after = thread_times()
+        val alone = (time_now_nanos() - e - (idle_after[1] - idle[1])) / 1000
+        if alone > empty: empty = alone
+        val t = time_now_nanos()
+        val before = thread_times()
+        pending = client.step(handle, 0) == NetStep.Pending
+        val after = thread_times()
+        val took = (time_now_nanos() - t - (after[1] - before[1])) / 1000
+        val used = (after[0] - before[0]) / 1000
+        if used > busy: busy = used
+        if took > gone: gone = took
+        if pending: sleep_ms(2)
+    [busy, gone, empty]
+
+# The 5 ms limit of a step. Processor time counts every time. Elapsed time may be
+# spoilt by a loaded machine, so it has three tries: a call that blocks does so in
+# each of them.
+fn step_limit(client: NetClient, target: NetTarget, name: text):
+    var busy: [i64] = []
+    var most = 0
+    var gone: [i64] = []
+    var empty: [i64] = []
+    var calm = true
+    var tries = 0
+    while tries < 3:
+        tries = tries + 1
+        val longest = longest_step(client, client.begin_connect(target).unwrap())
+        busy.push(longest[0])
+        if longest[0] > most: most = longest[0]
+        gone.push(longest[1])
+        empty.push(longest[2])
+        if longest[2] > CALM_EMPTY_STEP_US: calm = false
+        if longest[1] <= 5000: tries = 3
+    timed_item(most <= 5000, gone[gone.len() - 1] <= 5000, calm,
+        "no step of {name} takes more than 5 ms", "processor {busy} us, elapsed {gone} us; without a step {empty} us")
+    wait_limit(client, target, name)
+
+# A step that may wait 3 ms does so once: half of the steps of a silent
+# operation end within 4 ms. Two waits in a step, or a limit rounded up, make
+# every step longer; a late wake-up only some.
+fn wait_limit(client: NetClient, target: NetTarget, name: text):
+    val handle = client.begin_connect(target).unwrap()
+    var steps = 0
+    var slow = 0
+    var slow_sleeps = 0
+    var longest = 0
+    var pending = true
+    while pending:
+        val t = time_now_nanos()
+        pending = client.step(handle, 3) == NetStep.Pending
+        val took = (time_now_nanos() - t) / 1000
+        steps = steps + 1
+        if took > 4000: slow = slow + 1
+        if took > longest: longest = took
+        # The control: a bare sleep of the same length beside each step.
+        val s = time_now_nanos()
+        sleep_ms(3)
+        if time_now_nanos() - s > 4000000: slow_sleeps = slow_sleeps + 1
+    timed_item(steps > 20, slow * 2 < steps, slow_sleeps * 4 < steps, "a step of {name} waits once, and not longer than it may",
+        "{slow} of {steps} steps over 4 ms, longest {longest} us; {slow_sleeps} of as many bare sleeps")
+
+# One accepted connection of `listener`, or -1.
+fn take_peer(driver: IoDriver, listener: i64) -> i64:
+    val op = driver.submit_accept(listener)
+    val n = driver.poll_count(8, 1000)
+    if n > 0 and driver.poll_id(0) == op: driver.poll_result(0) else: -1
+
+# A long-running program: everything that lives longer than one round hangs off
+# this object, and each round runs in a memory scope.
+class LoopRoot:
+    reclaim: EventReclaim
+    client: NetClient
+    server: IoDriver
+    live: i64
+    port: i64
+    good: i64
+    # What one piece of stepped_round leaves for the next.
+    name: text
+    refused: i64
+    handle: i64
+    conn: i64
+    peer: i64
+
+fn scoped_round(root: LoopRoot) -> i64:
+    val began = event_begin(root.reclaim)
+    val done = one_round(root)
+    event_end(root.reclaim, began, root)
+    done
+
+# The same with every call in a scope of its own, and all that is handed to the
+# client made in the scope of that call: a caller does this without noticing.
+fn stepped_round(root: LoopRoot):
+    var piece = 0
+    while piece < 11:
+        val began = event_begin(root.reclaim)
+        one_piece(root, piece)
+        event_end(root.reclaim, began, root)
+        piece = piece + 1
+
+fn one_piece(root: LoopRoot, piece: i64) -> i64:
+    val client = root.client
+    if piece == 1 or piece == 4 or piece == 7 or piece == 9:
+        net_wait(client, root.handle)
+    elif piece == 0:
+        root.handle = client.begin_connect(net_target_plain("{root.name}host", root.port, 2000)).unwrap()
+    elif piece == 2:
+        root.conn = client.result_connect(root.handle).unwrap()
+        root.peer = take_peer(root.server, root.live)
+        root.server.release_completions()
+    elif piece == 3:
+        root.handle = client.begin_write(root.conn, "ping {root.port}".bytes(), 2000).unwrap()
+    elif piece == 5:
+        client.result_write(root.handle)
+        root.server.submit_send_bytes(root.peer, "pong".bytes())
+        root.server.poll_count(8, 1000)
+        root.server.release_completions()
+    elif piece == 6:
+        root.handle = client.begin_read(root.conn, 10, 2000).unwrap()
+    elif piece == 8:
+        val answer = client.result_read(root.handle)
+        if client.peer_addr(root.conn) == "127.0.0.1:{root.port}" and answer.is_ok() and answer.unwrap() == "pong".bytes():
+            root.good = root.good + 1
+        client.close(root.conn)
+        tcp_backend_close(root.peer)
+        # Nothing listens at port 1: a failure keeps its message.
+        root.handle = client.begin_connect(net_target_plain("{root.name}host", 1, 2000)).unwrap()
+    else:
+        match client.result_connect(root.handle):
+            case Ok(conn): client.close(conn)
+            case Err(error): root.refused = root.refused + (if error.message.contains("host:1 "): 1 else: 0)
+    0
+
+# Connects, sends "ping", reads "pong", closes.
+fn one_round(root: LoopRoot) -> i64:
+    val client = root.client
+    val h = client.begin_connect(net_target_plain("127.0.0.1", root.port, 2000)).unwrap()
+    net_wait(client, h)
+    val made = client.result_connect(h)
+    if made.is_err(): return 0
+    val conn = made.unwrap()
+    val peer = take_peer(root.server, root.live)
+    val w = client.begin_write(conn, "ping".bytes(), 2000).unwrap()
+    net_wait(client, w)
+    client.result_write(w)
+    root.server.submit_send_bytes(peer, "pong".bytes())
+    root.server.poll_count(8, 1000)
+    val r = client.begin_read(conn, 10, 2000).unwrap()
+    net_wait(client, r)
+    val answer = client.result_read(r)
+    if answer.is_ok() and answer.unwrap() == "pong".bytes(): root.good = root.good + 1
+    client.close(conn)
+    tcp_backend_close(peer)
+    root.server.release_completions()
+    1
+
+# The name server of the test. Answers one question by its first label:
+#   gone    no such name
+#   forged  first an answer from another address, one with a wrong id and one to another question, then the right one
+#   two     two addresses, nothing listens at the first
+#   silent  nothing
+fn serve_name(socket: UdpSocket, name: text):
+    match socket.recv_from(512):
+        case Err(_): print "FAIL the name server got no question for {name}"
+        case Ok(pair):
+            val question = dns_parse_wire_response(pair.0).message
+            val id = dns_get_header_id(dns_get_message_header(question))
+            val asked = dns_get_question_name(dns_get_message_questions(question)[0])
+            if name == "silent": return
+            if name == "gone":
+                socket.send_to(name_answer(id, asked, 3, []), pair.1)
+                return
+            if name == "forged":
+                # From an address nobody asked, with the right id and name.
+                val stranger = UdpSocket.bind("127.0.0.1:0").unwrap()
+                stranger.send_to(name_answer(id, asked, 0, ["127.0.0.9"]), pair.1)
+                stranger.close()
+                socket.send_to(name_answer((id + 1) % 65536, asked, 0, ["127.0.0.9"]), pair.1)
+                socket.send_to(name_answer(id, "other.test", 0, ["127.0.0.9"]), pair.1)
+            socket.send_to(name_answer(id, asked, 0, if name == "two": ["127.0.0.2", "127.0.0.1"] else: ["127.0.0.1"]), pair.1)
+
+fn name_answer(id: i64, name: text, rcode: i64, addresses: [text]) -> [u8]:
+    var records: [(text, i64, i64, i64, text)] = []
+    for address in addresses:
+        records.push(dns_create_rr(name, DNS_TYPE_A, DNS_CLASS_IN, 60, address))
+    dns_serialize_wire_bytes(dns_create_message(dns_create_header(id, 1, 0, 1, 0, 1, 1, rcode, 1, records.len(), 0, 0),
+        [dns_create_question(name, DNS_TYPE_A, DNS_CLASS_IN)], records, [], []))
+
+# 20 connections to the echo server on the service pump, all in one client:
+# each sends 300,000 bytes and reads them back at the same time.
+fn against_pump(port: i64):
+    var client = NetClient.standalone(net_client_limits_default())
+    client.limits.max_connections_per_host = 20
+    client.limits.max_operations = 100
+    # The driver opens its event descriptor with the first operation, for good.
+    val before = open_fds()
+    val first = client.begin_connect(net_target_plain("localhost", port, 5000)).unwrap()
+    net_wait(client, first)
+    client.close(opened(client, first))
+    val base = open_fds()
+    item(base == before + 1, "the driver of a new client keeps one descriptor of its own", "{before}, then {base}")
+    var greeted = 0
+    var block: [u8] = []
+    while block.len() < 300000: block.push((block.len() % 251) as u8)
+    var conns: [i64] = []
+    var reads: [i64] = []
+    var writes: [i64] = []
+    var counts: [i64] = []
+    while conns.len() < 20:
+        val h = client.begin_connect(net_target_plain("localhost", port, 5000)).unwrap()
+        net_wait(client, h)
+        val conn = opened(client, h)
+        val hello = client.begin_write(conn, "MIRROR\n".bytes(), 5000).unwrap()
+        net_wait(client, hello)
+        client.result_write(hello)
+        val ready = client.begin_read(conn, 3, 5000).unwrap()
+        net_wait(client, ready)
+        val greeting = client.result_read(ready)
+        if greeting.is_ok() and greeting.unwrap() == "GO\n".bytes(): greeted = greeted + 1
+        conns.push(conn)
+        writes.push(client.begin_write(conn, block, 60000).unwrap())
+        reads.push(client.begin_read(conn, 65536, 60000).unwrap())
+        counts.push(0)
+    item(greeted == 20, "the first bytes from the service are its greeting GO, before the mirrored ones", "{greeted} of 20")
+    var wrong = 0
+    var ended = 0
+    var open = 20
+    while open > 0 and ended == 0:
+        var k = 0
+        while k < 20:
+            if reads[k] != 0:
+                if client.state(reads[k]) == NetStep.Pending:
+                    client.step(reads[k], 1)
+                else:
+                    match client.result_read(reads[k]):
+                        case Err(error):
+                            print "read {k}: {error.message}"
+                            ended = ended + 1
+                        case Ok(data):
+                            if data.len() == 0: ended = ended + 1
+                            for byte in data:
+                                if byte.to_i64() != (counts[k] % 251): wrong = wrong + 1
+                                counts[k] = counts[k] + 1
+                    if counts[k] >= block.len():
+                        reads[k] = 0
+                        open = open - 1
+                    elif ended == 0:
+                        reads[k] = client.begin_read(conns[k], 65536, 60000).unwrap()
+            k = k + 1
+    var sent = 0
+    for w in writes:
+        net_wait(client, w)
+        val done = client.result_write(w)
+        if done.is_ok(): sent = sent + done.unwrap()
+    for conn in conns: client.close(conn)
+    item(open == 0 and wrong == 0 and sent == 6000000, "20 connections to the service pump, 300,000 bytes each way at once", "{open} unfinished, {wrong} wrong bytes, {sent} sent")
+    item(open_fds() == base, "and no descriptor left", "{open_fds()} of {base}")
+    client.shutdown()
+    item(open_fds() == before, "after shutdown not even that of the driver", "{open_fds()} of {before}")
+
+fn main() -> i64:
+    val args = cli_get_args()
+    val many = if args.len() > 1: args[1].to_int() ?? 10000 else: 10000
+    var server = IoDriver.new()
+    val live = tcp_backend_bind("127.0.0.1:0")
+    val port = port_of(tcp_backend_local_addr(live) ?? "")
+    val deaf = io_tcp_socket_create(0)
+    io_tcp_bind_fd(deaf, "127.0.0.1:0")
+    io_tcp_listen(deaf, 0)
+    val deaf_port = port_of(io_tcp_local_addr(deaf) ?? "")
+    var client = NetClient.standalone(net_client_limits_default())
+    var fill = 0
+    var full = false
+    while not full and fill < 8:
+        val h = client.begin_connect(net_target_plain("127.0.0.1", deaf_port, 300)).unwrap()
+        net_wait(client, h)
+        full = client.result_connect(h).is_err()
+        if not full: fill = fill + 1
+    item(full, "the full listener does not answer", "{fill} accepted before")
+
+    # 1. A connection, both directions, a write that needs many sends.
+    var h = client.begin_connect(net_target_plain("127.0.0.1", port, 2000)).unwrap()
+    net_wait(client, h)
+    val conn = opened(client, h)
+    var peer = take_peer(server, live)
+    item(client.is_open(conn) and client.peer_addr(conn) == "127.0.0.1:{port}" and peer >= 0, "connects", client.peer_addr(conn))
+    item(outcome(client, h) == "stale", "a result is handed over once", outcome(client, h))
+    var block: [u8] = []
+    while block.len() < 1048576: block.push((block.len() % 251) as u8)
+    tcp_backend_set_nonblocking(peer, true)
+    val w = client.begin_write(conn, block, 5000).unwrap()
+    item(client.begin_write(conn, [1u8], 5000).is_err(), "a second write beside the first is refused", "")
+    var got = 0
+    var right = true
+    val end = now_ms() + 5000
+    while got < block.len() and now_ms() < end:
+        client.step(w, 1)
+        val r = server.submit_recv_raw(peer, 30000)
+        var n = server.poll_count(8, 1)
+        var i = 0
+        while i < n:
+            val part = server.poll_recv_bytes(i)
+            for byte in part:
+                if byte.to_i64() != got % 251: right = false
+                got = got + 1
+            i = i + 1
+        if n == 0: server.cancel(r)
+    val wrote = client.result_write(w)
+    item(got == 1048576 and right and wrote.is_ok() and wrote.unwrap() == 1048576, "a write of 1 MB arrives whole at a slow reader", "{got} bytes")
+    var r = client.begin_read(conn, 100, 2000).unwrap()
+    server.submit_send_bytes(peer, "hello".bytes())
+    server.poll_count(8, 100)
+    net_wait(client, r)
+    item(client.result_read(r).unwrap() == "hello".bytes(), "reads", "5 bytes")
+
+    # A write that ends early: written() is what the peer gets, not more or less.
+    var big: [u8] = []
+    while big.len() < 8000000: big.push(7u8)
+    val stuck = client.begin_write(conn, big, 300)
+    if stuck.is_ok(): item(false, "a write over the limit is refused", "")
+    client.limits.max_write_bytes = 8000000
+    val part_write = client.begin_write(conn, big, 300).unwrap()
+    val write_step = longest_step(client, part_write)
+    item(write_step[0] <= 5000, "no step of an 8 MB write computes longer than 5 ms", "processor {write_step[0]} us, elapsed {write_step[1]} us")
+    val told = client.written(part_write)
+    var reached = 0
+    var quiet = 0
+    while quiet < 3:
+        val rr = server.submit_recv_raw(peer, 65536)
+        if server.poll_count(8, 50) > 0:
+            reached = reached + server.poll_result(0)
+            quiet = 0
+        else:
+            server.cancel(rr)
+            quiet = quiet + 1
+    item(outcome(client, part_write) == "timeout" and told > 0 and told < 8000000 and told == reached, "a write that ran out of time says exactly what went out", "{told} told, {reached} arrived")
+    val none = client.begin_write(conn, "x".bytes(), 1000).unwrap()
+    client.cancel(none)
+    item(client.written(none) == 0 and client.state(none) == NetStep.Failed, "a write cancelled before any step sent nothing", "{client.written(none)}")
+
+    # A cancelled read loses nothing.
+    r = client.begin_read(conn, 100, 5000).unwrap()
+    client.step(r, 1)
+    server.submit_send_bytes(peer, "late".bytes())
+    server.poll_count(8, 100)
+    client.cancel(r)
+    r = client.begin_read(conn, 100, 1000).unwrap()
+    net_wait(client, r)
+    val late = client.result_read(r)
+    item(late.is_ok() and late.unwrap() == "late".bytes(), "bytes that came before a read was cancelled go to the next read", "")
+
+    # A read and a write under way together.
+    r = client.begin_read(conn, 100, 5000).unwrap()
+    val beside = client.begin_write(conn, "abc".bytes(), 1000).unwrap()
+    while client.state(beside) == NetStep.Pending: client.step(r, 5)
+    item(client.state(beside) == NetStep.Done and client.state(r) == NetStep.Pending and client.result_write(beside).unwrap() == 3, "one step moves both, state() tells them apart", "")
+    client.cancel(r)
+    server.submit_recv_raw(peer, 100)
+    server.poll_count(8, 100)
+
+    # 2. Time limits and the end of a connection.
+    var control = TimeControl.before(300)
+    var t0 = now_ms()
+    r = client.begin_read(conn, 100, 300).unwrap()
+    net_wait(client, r)
+    var took = now_ms() - t0
+    control.after()
+    timed_item(outcome(client, r) == "timeout" and took >= 290, took < 600, control.calm(), "a read without data ends at its time limit", "{took} ms of 300; {control.shown()}")
+    r = client.begin_read(conn, 100, 2000).unwrap()
+    tcp_backend_close(peer)
+    net_wait(client, r)
+    val rest = client.result_read(r)
+    item(rest.is_ok() and rest.unwrap().len() == 0, "the end of input is an empty read", "")
+    val open_read = client.begin_read(conn, 100, 2000)
+    client.close(conn)
+    item(not client.is_open(conn) and client.begin_read(conn, 100, 100).is_err(), "a closed connection takes nothing", "")
+    # A peer that closes with unread bytes resets the connection.
+    h = client.begin_connect(net_target_plain("127.0.0.1", port, 2000)).unwrap()
+    net_wait(client, h)
+    val broken = opened(client, h)
+    peer = take_peer(server, live)
+    net_wait(client, client.begin_write(broken, "unread".bytes(), 1000).unwrap())
+    r = client.begin_read(broken, 100, 5000).unwrap()
+    client.step(r, 20)
+    control = TimeControl.before(300)
+    t0 = now_ms()
+    tcp_backend_close(peer)
+    net_wait(client, r)
+    took = now_ms() - t0
+    control.after()
+    timed_item(outcome(client, r) == "closed", took < 1000, control.calm(), "a reset ends a read at once, not at its time limit and not as the end of input", "{took} ms of 5000, {outcome(client, r)}; {control.shown()}")
+    client.close(broken)
+    val base = open_fds()
+
+    # 3. An address that never answers: no step takes long, cancel is at once.
+    control = TimeControl.before(1000)
+    t0 = now_ms()
+    h = client.begin_connect(net_target_plain("127.0.0.1", deaf_port, 1000)).unwrap()
+    val begin_took = now_ms() - t0
+    net_wait(client, h)
+    took = now_ms() - t0
+    control.after()
+    timed_item(outcome(client, h) == "timeout" and took >= 990, took < 1500 and begin_took <= 5, control.calm(), "a silent address ends at the time limit", "{took} ms of 1000, begun in {begin_took} ms, {outcome(client, h)}; {control.shown()}")
+    step_limit(client, net_target_plain("127.0.0.1", deaf_port, 1000), "a connect")
+    h = client.begin_connect(net_target_plain("127.0.0.1", deaf_port, 60000)).unwrap()
+    client.step(h, 5)
+    val c0 = time_now_nanos()
+    client.cancel(h)
+    val cancel_us = (time_now_nanos() - c0) / 1000
+    item(outcome(client, h) == "cancelled" and cancel_us <= 5000 and client.step(h, 5) == NetStep.Failed, "cancel returns at once", "{cancel_us} us")
+    item(open_fds() == base, "neither leaves a descriptor", "{open_fds()} of {base}")
+    val gone = tcp_backend_bind("127.0.0.1:0")
+    val gone_port = port_of(tcp_backend_local_addr(gone) ?? "")
+    tcp_backend_close(gone)
+    h = client.begin_connect(net_target_plain("127.0.0.1", gone_port, 2000)).unwrap()
+    net_wait(client, h)
+    item(outcome(client, h) == "refused", "refused", outcome(client, h))
+
+    # 4. Names.
+    val names = UdpSocket.bind("127.0.0.1:0").unwrap()
+    names.set_read_timeout(Some(2000))
+    val mute = UdpSocket.bind("127.0.0.1:0").unwrap()
+    client.name_servers = [names.local_addr().unwrap()]
+    for case_name in ["plain", "forged", "two", "gone"]:
+        h = client.begin_connect(net_target_plain("{case_name}.test", port, 1500)).unwrap()
+        client.step(h, 1)
+        serve_name(names, case_name)
+        net_wait(client, h)
+        val said = outcome(client, h)
+        if case_name == "gone":
+            item(said == "name", "a name that does not exist", said)
+        else:
+            var at = ""
+            if said == "ok":
+                val c = opened(client, h)
+                at = client.peer_addr(c)
+                client.close(c)
+                tcp_backend_close(take_peer(server, live))
+            item(at == "127.0.0.1:{port}", "name server case '{case_name}'", "{said} {at}")
+    client.name_servers = [mute.local_addr().unwrap(), names.local_addr().unwrap()]
+    t0 = now_ms()
+    h = client.begin_connect(net_target_plain("second.test", port, 6000)).unwrap()
+    while now_ms() - t0 < 2100: client.step(h, 5)
+    serve_name(names, "plain")
+    net_wait(client, h)
+    item(outcome(client, h) == "ok", "the next name server is asked when one is silent", "{now_ms() - t0} ms")
+    match client.result_connect(h):
+        case Ok(c):
+            client.close(c)
+            tcp_backend_close(take_peer(server, live))
+        case Err(_): pass_do_nothing
+    client.name_servers = [mute.local_addr().unwrap()]
+    control = TimeControl.before(700)
+    t0 = now_ms()
+    h = client.begin_connect(net_target_plain("silent.test", port, 700)).unwrap()
+    net_wait(client, h)
+    took = now_ms() - t0
+    control.after()
+    timed_item(outcome(client, h) == "timeout" and took >= 690, took < 1200, control.calm(), "one time limit covers the name lookup too", "{took} ms of 700, {outcome(client, h)}; {control.shown()}")
+    # Long enough for the second question, which a step sends after 2 s.
+    step_limit(client, net_target_plain("silent.test", port, 2300), "a name lookup")
+    h = client.begin_connect(net_target_plain("silent.test", port, 60000)).unwrap()
+    client.step(h, 5)
+    client.cancel(h)
+    h = client.begin_connect(net_target_plain("localhost", port, 1000)).unwrap()
+    net_wait(client, h)
+    match client.result_connect(h):
+        case Ok(c):
+            item(client.peer_addr(c) == "127.0.0.1:{port}", "localhost needs no name server", client.peer_addr(c))
+            client.close(c)
+            tcp_backend_close(take_peer(server, live))
+        case Err(error): item(false, "localhost needs no name server", error.message)
+    names.close()
+    mute.close()
+    item(open_fds() == base, "no lookup leaves a descriptor", "{open_fds()} of {base}")
+
+    # 5. Limits.
+    var limits = net_client_limits_default()
+    limits.max_connections = 3
+    limits.max_connections_per_host = 2
+    var small = NetClient.standalone(limits)
+    small.begin_connect(net_target_plain("127.0.0.1", deaf_port, 60000))
+    small.begin_connect(net_target_plain("127.0.0.1", deaf_port, 60000))
+    val third = small.begin_connect(net_target_plain("127.0.0.1", deaf_port, 60000))
+    val other = small.begin_connect(net_target_plain("127.0.0.2", deaf_port, 60000))
+    val fifth = small.begin_connect(net_target_plain("127.0.0.3", deaf_port, 60000))
+    item(third.is_err() and other.is_ok() and fifth.is_err(), "limits per host and in all", "")
+    small.shutdown()
+    item(small.begin_connect(net_target_plain("", 1, 1)).is_err() and small.begin_connect(net_target_plain("a", 0, 1)).is_err() and
+        small.begin_connect(net_target_plain("a", 1, 0)).is_err(), "targets that are none are refused", "")
+
+    # 6. A caller that blocks.
+    match net_connect_wait(net_target_plain("127.0.0.1", port, 1000)):
+        case Err(error): item(false, "NetConn", error.message)
+        case Ok(opened):
+            var line = opened
+            peer = take_peer(server, live)
+            line.write("ping".bytes(), 1000)
+            r = server.submit_recv(peer, 10)
+            server.poll_count(8, 1000)
+            val heard = server.poll_data(0)
+            server.submit_send_bytes(peer, "pong".bytes())
+            server.poll_count(8, 100)
+            val answer = line.read(10, 1000)
+            item(heard == "ping" and answer.is_ok() and answer.unwrap() == "pong".bytes(), "NetConn writes and reads", heard)
+            line.close()
+            tcp_backend_close(peer)
+    item(open_fds() == base, "NetConn.close leaves nothing", "{open_fds()} of {base}")
+
+    # Clients that come and go, each with a connection, an open read, and a
+    # connect that has not ended.
+    var refused = 0
+    for k in 0..100:
+        val short_lived = NetClient.standalone(net_client_limits_default())
+        h = short_lived.begin_connect(net_target_plain("127.0.0.1", port, 2000)).unwrap()
+        net_wait(short_lived, h)
+        val its = opened(short_lived, h)
+        val left_open = short_lived.begin_read(its, 10, 2000).unwrap()
+        val unfinished = short_lived.begin_connect(net_target_plain("127.0.0.1", deaf_port, 2000)).unwrap()
+        short_lived.step(unfinished, 1)
+        short_lived.shutdown()
+        short_lived.shutdown()
+        if outcome(short_lived, left_open) == "cancelled" and outcome(short_lived, unfinished) == "cancelled" and not short_lived.is_open(its) and short_lived.begin_connect(net_target_plain("127.0.0.1", port, 2000)).is_err(): refused = refused + 1
+        tcp_backend_close(take_peer(server, live))
+    item(refused == 100 and open_fds() == base, "100 clients shut down in the middle of their work leave no descriptor", "{refused} ended, descriptors {open_fds()} of {base}")
+
+    # A client on the driver of another owner closes its own socket only.
+    val guest = NetClient.new(server, net_client_limits_default())
+    h = guest.begin_connect(net_target_plain("127.0.0.1", deaf_port, 2000)).unwrap()
+    val with_guest = open_fds()
+    guest.shutdown()
+    val guest_told = outcome(guest, h)
+    val timer = server.submit_timeout(1)
+    val ended = server.poll_count(8, 1000)
+    item(guest_told == "cancelled" and with_guest == base + 1 and open_fds() == base and ended == 1 and server.poll_id(0) == timer,
+        "a client shut down on the driver of another owner closes its socket and not the driver", "{guest_told}, descriptors {with_guest}, then {open_fds()} of {base}, {ended} ended")
+    server.release_completions()
+
+    # 7. Many connections one after the other.
+    var good = 0
+    var i = 0
+    var rss_start = 0
+    while i < many:
+        if i == many / 10: rss_start = rss_kb()
+        h = client.begin_connect(net_target_plain("127.0.0.1", port, 2000)).unwrap()
+        net_wait(client, h)
+        match client.result_connect(h):
+            case Ok(c):
+                client.close(c)
+                good = good + 1
+            case Err(_): pass_do_nothing
+        tcp_backend_close(take_peer(server, live))
+        i = i + 1
+    item(good == many and open_fds() == base, "{many} connections one after the other", "{good} good, descriptors {open_fds()} of {base}, tables {client.ops.len()} and {client.sockets.len()}")
+    print "info memory {rss_start} kB after a tenth of them, {rss_kb()} kB at the end, without an event scope"
+
+    val root = LoopRoot(reclaim: EventReclaim.new(33554432), client: client, server: server, live: live, port: port, good: 0,
+        name: "local", refused: 0, handle: 0, conn: 0, peer: -1)
+    var kept = 0
+    i = 0
+    while i < many:
+        if i == many / 10:
+            rss_start = rss_kb()
+            kept = root.reclaim.retained_objects()
+        scoped_round(root)
+        i = i + 1
+    # Counted before rss_kb: that reads a file and leaves its own 131 texts here.
+    kept = root.reclaim.retained_objects() - kept
+    val grown = rss_kb() - rss_start
+    item(root.good == many and root.reclaim.healthy() and open_fds() == base, "{many} times connect, write, read and close in a memory scope", "{root.good} good, healthy {root.reclaim.healthy()}, descriptors {open_fds()} of {base}")
+    # Counted, not measured: a limit in bytes per round hides a small leak.
+    item(kept == 0, "no list or text stays from them", "{kept} after a tenth of them")
+    item(grown < 1024, "less than 1 MB stays from them all", "{grown} kB after a tenth of them")
+    root.good = 0
+    i = 0
+    var bytes = 0
+    while i < many:
+        if i == many / 10:
+            kept = root.reclaim.retained_objects()
+            bytes = root.reclaim.retained_bytes()
+        stepped_round(root)
+        i = i + 1
+    kept = root.reclaim.retained_objects() - kept
+    bytes = root.reclaim.retained_bytes() - bytes
+    item(root.good == many and root.refused == many, "{many} rounds with each call in a scope of its own", "{root.good} good, {root.refused} refused as they must")
+    item(kept == 0 and bytes == 0, "nothing stays from them either", "{kept} lists and texts, {bytes} bytes in lists after a tenth of them")
+
+    if args.len() > 2: against_pump(args[2].to_int() ?? 0)
+
+    if failed > 0:
+        print "FAIL — {checked} item(s) checked, {failed} failed"
+        return 1
+    if not_judged > 0:
+        print "NOT JUDGED — {checked} item(s) checked, 0 failed, {not_judged} without a judgement: the machine was not calm"
+        return 3
+    print "PASS — {checked} item(s) checked"
+    0

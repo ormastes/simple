@@ -117,6 +117,135 @@ var _free_worker_slots: [i64] = []
 var _next_worker_slot: i64 = 0
 val _worker_registry_mutex: i64 = mutex_raw_create()
 
+val BG_SUPERVISE_INTERVAL_MS: i64 = 100
+val BG_SUPERVISE_POLL_STEP_MS: i64 = 10
+var _bg_supervisors: Dict<i64, _BgSupervisorState> = {}
+var _free_bg_supervisor_slots: [i64] = []
+var _next_bg_supervisor_slot: i64 = 0
+val _bg_supervisor_registry_mutex: i64 = mutex_raw_create()
+val _bg_rpc_mutex: i64 = mutex_raw_create()
+
+class _BgSupervisorState:
+    server: HttpServer
+    cmd_ch: Channel
+    reply_ch: Channel
+
+fn _bg_supervisor_entry(slot_id: i64):
+    if not mutex_raw_lock(_bg_supervisor_registry_mutex):
+        return
+    if not _bg_supervisors.contains_key(slot_id):
+        mutex_raw_unlock(_bg_supervisor_registry_mutex)
+        return
+    var state = _bg_supervisors[slot_id]
+    mutex_raw_unlock(_bg_supervisor_registry_mutex)
+    _bg_supervisor_loop(state)
+
+fn _bg_supervisor_thread_main(slot_id: i64, _unused: i64) -> i64:
+    _bg_supervisor_entry(slot_id)
+    0
+
+fn _bg_supervisor_loop(state: _BgSupervisorState):
+    var srv = state.server
+    val cmd_ch = state.cmd_ch
+    val reply_ch = state.reply_ch
+    var elapsed_ms: i64 = 0
+    var active = true
+    while active:
+        var handling = true
+        while handling:
+            val cmd_opt: text? = cmd_ch.try_recv()
+            if val cmd = cmd_opt:
+                if cmd == "stop":
+                    srv.stop()
+                    val refused = if srv.listener_refused: "1" else: "0"
+                    val h1 = if srv.h1_live_evidence: "1" else: "0"
+                    reply_ch.send("stopped|{srv.left_open}|{refused}|{h1}|{srv.evidence_identity}")
+                    active = false
+                    handling = false
+                elif cmd == "cancel":
+                    srv.cancel_requested = true
+                    srv.stop_workers(srv.control_channels)
+                    srv.mark_workers_stopped()
+                    srv.supervisor.stop()
+                    srv.running = false
+                    val refused = if srv.listener_refused: "1" else: "0"
+                    val h1 = if srv.h1_live_evidence: "1" else: "0"
+                    reply_ch.send("cancelled|{srv.left_open}|{refused}|{h1}|{srv.evidence_identity}")
+                    active = false
+                    handling = false
+                elif cmd == "status":
+                    val ready = if srv.is_ready(): "1" else: "0"
+                    val has_work = if srv._has_work(): "1" else: "0"
+                    val refused = if srv.listener_refused: "1" else: "0"
+                    val h1 = if srv.h1_live_evidence: "1" else: "0"
+                    reply_ch.send("status|{ready}|{has_work}|{srv.left_open}|{refused}|{h1}|{srv.evidence_identity}")
+                elif cmd == "begin_drain":
+                    match srv.begin_drain(srv.generation):
+                        Ok(_): reply_ch.send("ok")
+                        Err(e): reply_ch.send("err|{e}")
+                elif cmd == "poll_drain":
+                    val drained = if srv.poll_drain(): "1" else: "0"
+                    val refused = if srv.listener_refused: "1" else: "0"
+                    val h1 = if srv.h1_live_evidence: "1" else: "0"
+                    reply_ch.send("drain|{drained}|{srv.left_open}|{refused}|{h1}|{srv.evidence_identity}")
+                elif cmd == "read_reports":
+                    var i = 0
+                    while i < srv.status_channels.len():
+                        srv._read_reports(i)
+                        i = i + 1
+                    val h1 = if srv.h1_live_evidence: "1" else: "0"
+                    reply_ch.send("reports|{h1}|{srv.evidence_identity}")
+                elif cmd.starts_with("supervise "):
+                    val now_ms = cmd.slice(10, cmd.byte_len()).to_int() ?? _http_time_now_ms()
+                    srv.supervise(now_ms)
+                    val ready = if srv.is_ready(): "1" else: "0"
+                    val refused = if srv.listener_refused: "1" else: "0"
+                    val h1 = if srv.h1_live_evidence: "1" else: "0"
+                    reply_ch.send("supervised|{ready}|{srv.left_open}|{refused}|{h1}|{srv.evidence_identity}")
+            else:
+                handling = false
+        if not active:
+            break
+        if elapsed_ms >= BG_SUPERVISE_INTERVAL_MS:
+            elapsed_ms = 0
+            srv.supervise(_http_time_now_ms())
+        unsafe(capabilities: [ffi]):
+            spl_thread_sleep(BG_SUPERVISE_POLL_STEP_MS)
+        elapsed_ms = elapsed_ms + BG_SUPERVISE_POLL_STEP_MS
+
+fn spawn_bg_supervisor(state: _BgSupervisorState) -> (i64, i64):
+    if not mutex_raw_lock(_bg_supervisor_registry_mutex):
+        return (0, -1)
+    var slot = -1
+    if _free_bg_supervisor_slots.len() > 0:
+        val free_index = _free_bg_supervisor_slots.len() - 1
+        slot = _free_bg_supervisor_slots[free_index]
+        _free_bg_supervisor_slots.pop()
+    else:
+        if _next_bg_supervisor_slot < 0 or _next_bg_supervisor_slot >= MAX_HTTP_SERVER_WORKERS:
+            mutex_raw_unlock(_bg_supervisor_registry_mutex)
+            return (0, -1)
+        slot = _next_bg_supervisor_slot
+        _next_bg_supervisor_slot = _next_bg_supervisor_slot + 1
+    _bg_supervisors[slot] = state
+    mutex_raw_unlock(_bg_supervisor_registry_mutex)
+
+    val handle = thread_spawn_with_i64_args_id(slot, 0, \s, u: _bg_supervisor_thread_main(s, u))
+    if handle <= 0:
+        release_bg_supervisor_slot(slot)
+        return (0, -1)
+    (handle, slot)
+
+fn release_bg_supervisor_slot(slot: i64):
+    if slot < 0:
+        return
+    if not mutex_raw_lock(_bg_supervisor_registry_mutex):
+        return
+    if _bg_supervisors.contains_key(slot):
+        _bg_supervisors.remove(slot)
+        _free_bg_supervisor_slots.push(slot)
+    mutex_raw_unlock(_bg_supervisor_registry_mutex)
+
 fn worker_thread_entry(slot_id: i64):
     """Thread entry point. Runs the worker stored at slot_id."""
     # The registry is the only state shared by parent and worker domains.
@@ -136,8 +265,9 @@ fn release_worker_slot(slot: i64):
     nothing of it runs after a runtime error."""
     if not mutex_raw_lock(_worker_registry_mutex):
         return
-    _workers.remove(slot)
-    _free_worker_slots.push(slot)
+    if _workers.contains_key(slot):
+        _workers.remove(slot)
+        _free_worker_slots.push(slot)
     mutex_raw_unlock(_worker_registry_mutex)
 
 fn _worker_thread_main(slot: i64, _unused: i64) -> i64:
@@ -240,6 +370,10 @@ class HttpServer:
     restarted_at: [i64]
     restart_refusal_said: bool
     left_open: i64
+    bg_supervisor_handle: i64
+    bg_supervisor_slot: i64
+    bg_cmd_ch: Channel?
+    bg_reply_ch: Channel?
 
     static fn new(config: ServerConfig) -> HttpServer:
         """Create server from a ServerConfig."""
@@ -273,7 +407,11 @@ class HttpServer:
             watches: [],
             restarted_at: [],
             restart_refusal_said: false,
-            left_open: 0
+            left_open: 0,
+            bg_supervisor_handle: 0,
+            bg_supervisor_slot: -1,
+            bg_cmd_ch: None,
+            bg_reply_ch: None
         )
 
     static fn from_config_file(path: text) -> Result<HttpServer, HttpServerError>:
@@ -393,7 +531,116 @@ class HttpServer:
                 return Err(error)
             Ok(_): pass
 
+        if self.config.auto_supervise:
+            self._start_bg_supervisor()
+
         Ok(())
+
+    me _start_bg_supervisor():
+        val cmd_ch = channel_new()
+        val reply_ch = channel_new()
+        val snapshot = HttpServer(
+            config: self.config,
+            workers: self.workers,
+            control_channels: self.control_channels,
+            supervisor: self.supervisor,
+            running: self.running,
+            handler_registry: self.handler_registry,
+            bound: self.bound,
+            draining: self.draining,
+            drain_complete: self.drain_complete,
+            drained_workers: self.drained_workers,
+            status_channels: self.status_channels,
+            listener_refused: self.listener_refused,
+            worker_started: self.worker_started,
+            closed: self.closed,
+            cancel_requested: self.cancel_requested,
+            generation: self.generation,
+            worker_reservations: self.worker_reservations,
+            queue_bytes_reserved: self.queue_bytes_reserved,
+            result_reservations: self.result_reservations,
+            bind_identity: self.bind_identity,
+            probe_identity: self.probe_identity,
+            evidence_identity: self.evidence_identity,
+            h2_live_evidence: self.h2_live_evidence,
+            h1_live_evidence: self.h1_live_evidence,
+            watches: self.watches,
+            restarted_at: self.restarted_at,
+            restart_refusal_said: self.restart_refusal_said,
+            left_open: self.left_open,
+            bg_supervisor_handle: 0,
+            bg_supervisor_slot: -1,
+            bg_cmd_ch: None,
+            bg_reply_ch: None
+        )
+        val state = _BgSupervisorState(server: snapshot, cmd_ch: cmd_ch, reply_ch: reply_ch)
+        val (handle, slot) = spawn_bg_supervisor(state)
+        if handle > 0:
+            self.bg_supervisor_handle = handle
+            self.bg_supervisor_slot = slot
+            self.bg_cmd_ch = Some(cmd_ch)
+            self.bg_reply_ch = Some(reply_ch)
+        else:
+            cmd_ch.close()
+            reply_ch.close()
+
+    fn _bg_rpc(cmd: text) -> text?:
+        if self.bg_supervisor_handle <= 0:
+            return None
+        val cmd_ch = self.bg_cmd_ch ?? return None
+        val reply_ch = self.bg_reply_ch ?? return None
+        if not mutex_raw_lock(_bg_rpc_mutex):
+            return None
+        if ThreadHandle(handle: self.bg_supervisor_handle, joined: false, tagged_result: true).is_done():
+            mutex_raw_unlock(_bg_rpc_mutex)
+            return None
+        cmd_ch.send(cmd)
+        var answer: text? = None
+        while answer.is_none():
+            answer = reply_ch.try_recv()
+            if answer.is_none():
+                if ThreadHandle(handle: self.bg_supervisor_handle, joined: false, tagged_result: true).is_done():
+                    answer = reply_ch.try_recv()
+                    break
+                unsafe(capabilities: [ffi]):
+                    spl_thread_sleep(1)
+        mutex_raw_unlock(_bg_rpc_mutex)
+        answer
+
+    me _sync_bg_tail(parts: [text], left_idx: i64):
+        if parts.len() > left_idx:
+            self.left_open = parts[left_idx].to_int() ?? self.left_open
+        if parts.len() > left_idx + 1:
+            self.listener_refused = parts[left_idx + 1] == "1"
+        if parts.len() > left_idx + 2:
+            self.h1_live_evidence = parts[left_idx + 2] == "1"
+        if parts.len() > left_idx + 3:
+            self.evidence_identity = parts.slice(left_idx + 3, parts.len()).join("|")
+
+    me _stop_bg_supervisor(mode: text) -> bool:
+        if self.bg_supervisor_handle <= 0:
+            return false
+        val handle = self.bg_supervisor_handle
+        val slot = self.bg_supervisor_slot
+        val reply = self._bg_rpc(mode)
+        var thread = ThreadHandle(handle: handle, joined: false, tagged_result: true)
+        val _joined = thread.join()
+        release_bg_supervisor_slot(slot)
+        if val cmd_ch = self.bg_cmd_ch:
+            cmd_ch.close()
+        if val reply_ch = self.bg_reply_ch:
+            reply_ch.close()
+        self.bg_supervisor_handle = 0
+        self.bg_supervisor_slot = -1
+        self.bg_cmd_ch = None
+        self.bg_reply_ch = None
+        for watch in self.watches:
+            release_worker_slot(watch.slot)
+        if val line = reply:
+            val parts = line.split("|")
+            self._sync_bg_tail(parts, 1)
+            return true
+        false
 
     me _start_worker(index: i64) -> Result<(), HttpServerError>:
         """Starts the first worker of this number, or another one for it."""
@@ -466,6 +713,22 @@ class HttpServer:
         if not self.running:
             return
 
+        if self.bg_supervisor_handle > 0:
+            val stopped_by_bg = self._stop_bg_supervisor("stop")
+            if not stopped_by_bg:
+                self.stop_workers(self.control_channels)
+                print "[SimpleServer] Stopped"
+            self.mark_workers_stopped()
+            self.supervisor.stop()
+            self.running = false
+            self.bound = false
+            self.draining = false
+            self.drain_complete = true
+            self.worker_reservations = 0
+            self.queue_bytes_reserved = 0
+            self.result_reservations = 0
+            return
+
         self.begin_drain(self.generation)
         val drain_start = _http_time_now_ms()
         val drain_deadline = drain_start + self.config.drain_timeout_ms
@@ -494,6 +757,14 @@ class HttpServer:
             return Err(HttpServerError.Internal("server generation mismatch"))
         if self.draining:
             return Ok(())
+        if self.bg_supervisor_handle > 0:
+            val reply = self._bg_rpc("begin_drain")
+            if val line = reply:
+                if line.starts_with("err|"):
+                    return Err(HttpServerError.Internal(line.slice(4, line.byte_len())))
+            self.draining = true
+            self.drain_complete = false
+            return Ok(())
         for ch in self.control_channels:
             ch.send("drain")
         self.draining = true
@@ -502,6 +773,15 @@ class HttpServer:
 
     me poll_drain() -> bool:
         if not self.draining:
+            return false
+        if self.bg_supervisor_handle > 0:
+            val reply = self._bg_rpc("poll_drain")
+            if val line = reply:
+                val parts = line.split("|")
+                if parts.len() > 1:
+                    self.drain_complete = parts[1] == "1"
+                self._sync_bg_tail(parts, 2)
+                return self.drain_complete
             return false
         var i = 0
         while i < self.status_channels.len():
@@ -522,7 +802,12 @@ class HttpServer:
             return Err(HttpServerError.Internal("server generation mismatch"))
         if self.running:
             self.cancel_requested = true
-            self.stop_workers(self.control_channels)
+            if self.bg_supervisor_handle > 0:
+                val cancelled_by_bg = self._stop_bg_supervisor("cancel")
+                if not cancelled_by_bg:
+                    self.stop_workers(self.control_channels)
+            else:
+                self.stop_workers(self.control_channels)
             self.mark_workers_stopped()
             self.supervisor.stop()
             self.running = false
@@ -564,6 +849,24 @@ class HttpServer:
         """Block until all workers exit. They do so without stop() only when
         the event loop refuses their listener: then listener_error() says it.
         A worker that fails is started again meanwhile."""
+        if self.bg_supervisor_handle > 0:
+            var waiting = true
+            while waiting:
+                val reply = self._bg_rpc("status")
+                if val line = reply:
+                    val parts = line.split("|")
+                    self._sync_bg_tail(parts, 3)
+                    val has_work = parts.len() > 2 and parts[2] == "1"
+                    if not has_work:
+                        waiting = false
+                else:
+                    waiting = false
+                if waiting:
+                    unsafe(capabilities: [ffi]):
+                        spl_thread_sleep(100)
+            val _stopped = self._stop_bg_supervisor("cancel")
+            self.mark_workers_stopped()
+            return
         while self._has_work():
             self.supervise(_http_time_now_ms())
             unsafe(capabilities: [ffi]):
@@ -581,8 +884,14 @@ class HttpServer:
     pub me supervise(now_ms: i64):
         """Cleans up after each worker that a runtime error ended, and starts
         another one, at most 10 in 60 seconds: more does not stop the server, it
-        waits. wait() does it; a program that does not call wait() calls this
-        about once a second."""
+        waits. Runs automatically in the background while started unless
+        config.auto_supervise is false; manual calls are also safe."""
+        if self.bg_supervisor_handle > 0:
+            val reply = self._bg_rpc("supervise {now_ms}")
+            if val line = reply:
+                val parts = line.split("|")
+                self._sync_bg_tail(parts, 2)
+            return
         var again = false
         for index in 0..self.watches.len():
             if self.workers[index].is_alive:
@@ -644,6 +953,12 @@ class HttpServer:
 
     fn sockets_left_open() -> i64:
         """Sockets of failed workers that nobody closed, at least."""
+        if self.bg_supervisor_handle > 0:
+            val reply = self._bg_rpc("status")
+            if val line = reply:
+                val parts = line.split("|")
+                if parts.len() > 3:
+                    return parts[3].to_int() ?? self.left_open
         self.left_open
 
     me _next_report(index: i64) -> text?:
@@ -678,6 +993,13 @@ class HttpServer:
     fn listener_error() -> text:
         """Why the server takes no new connections although nobody stopped it,
         "" when it does. Known after wait()."""
+        if self.bg_supervisor_handle > 0:
+            val reply = self._bg_rpc("status")
+            if val line = reply:
+                val parts = line.split("|")
+                if parts.len() > 4 and parts[4] == "1":
+                    return "the event loop refuses the listener"
+                return ""
         if self.listener_refused: "the event loop refuses the listener" else: ""
 
     fn is_running() -> bool:
@@ -691,6 +1013,14 @@ class HttpServer:
         self.closed
 
     fn is_ready() -> bool:
+        if self.bg_supervisor_handle > 0:
+            if not self.running or not self.bound or self.draining:
+                return false
+            val reply = self._bg_rpc("status")
+            if val line = reply:
+                val parts = line.split("|")
+                return parts.len() > 1 and parts[1] == "1"
+            return false
         self.running and self.bound and not self.draining and
         self.workers.len() == self.config.worker_count and
         self.worker_reservations == self.workers.len() and
@@ -723,10 +1053,19 @@ class HttpServer:
         """Return only protocols backed by this ready generation and live probe."""
         if not self.is_ready() or self.probe_identity == "" or self.evidence_identity == "":
             return []
-        var i = 0
-        while i < self.status_channels.len():
-            self._read_reports(i)
-            i = i + 1
+        if self.bg_supervisor_handle > 0:
+            val reply = self._bg_rpc("read_reports")
+            if val line = reply:
+                val parts = line.split("|")
+                if parts.len() > 1:
+                    self.h1_live_evidence = parts[1] == "1"
+                if parts.len() > 2:
+                    self.evidence_identity = parts.slice(2, parts.len()).join("|")
+        else:
+            var i = 0
+            while i < self.status_channels.len():
+                self._read_reports(i)
+                i = i + 1
         simpleos_http_capability_manifests_configured(
             self.config.tls_enabled, self.h1_live_evidence, self.h2_live_evidence,
             self.probe_identity, self.evidence_identity,

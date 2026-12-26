@@ -1,6 +1,7 @@
 # An `if`/`else` statement is refused when its branches end in text and bool
 
-Status: OPEN (the one place it stopped the bootstrap is rewritten). Found 2026-12-26.
+Status: VERIFICATION PENDING. Found 2026-12-26. The type rule was repaired the same day in
+`af3e1a26ed1`; a native build by a Stage 2 that contains the repair has not run.
 
 The type check gives an `if`/`else` one type even where nobody reads the value. When one
 branch ends in a call that returns `text` and the other in a call that returns `bool`, a
@@ -32,6 +33,6 @@ and 3 of the Linux lane in ladder run 51820843056: the phase 1 compiler could no
 its own source. That function is now written without the `else`; the example above compiles
 in that form.
 
-**Proposed fix (not started):** do not join the branch types of an `if` in statement
-position. Start at `case If` in `src/compiler/30.types/type_infer/inference_expr.spl`. The
-check must stay for an `if` whose value is returned or bound.
+**Repair (`af3e1a26ed1`):** the branch types of an `if` or `match` whose value is dropped are no
+longer joined; a value that is bound, returned or passed on is still checked. Test:
+`test/01_unit/compiler/type_infer/statement_branches_not_joined_spec.spl`.

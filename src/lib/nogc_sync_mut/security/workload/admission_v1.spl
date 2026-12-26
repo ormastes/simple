@@ -15,7 +15,7 @@ use std.common.contracts.security.authority_v1.{
     SessionId
 }
 use std.common.crypto.sha256.{sha256_text}
-use std.nogc_sync_mut.security.ssod.authority_store_v1.{AuthorityStoreV1, SSOD_LEDGER_FULL_V1}
+use std.nogc_sync_mut.security.ssod.authority_store_v1.{AuthorityStoreV1, SSOD_LEDGER_FULL_V1, SSOD_MAX_LEASE_MS_V1, SSOD_MAX_OPERATIONS_V1}
 
 pub val DEFAULT_AGENT_CREDENTIAL_TTL_MS: i64 = 900000
 
@@ -108,7 +108,19 @@ pub fn admit_workload_execution(
             policy_revision: store.policy_revision
         ))
 
+    # Before the ledger, for a repeat too: its row is kept until the lease has ended.
+    if intent.max_lease_ms <= 0 or intent.max_lease_ms > SSOD_MAX_LEASE_MS_V1:
+        return Err(AuthorizationDenialV1(
+            code: "INVALID_LEASE_TTL",
+            reason: "max_lease_ms must be positive and at most {SSOD_MAX_LEASE_MS_V1}, which is 366 days",
+            operation: intent.operation,
+            resource: intent.workspace_root,
+            policy_revision: store.policy_revision
+        ))
+
     # Idempotency check: same operation_id + intent_digest returns prior permit id; different digest rejects.
+    if store.operation_ledger.len() as i64 >= SSOD_MAX_OPERATIONS_V1:
+        store.drop_ended_operations_v1()
     val intent_digest = sha256_text("{principal}|{intent.host_audience}|{intent.workspace_root}|{intent.environment_digest}|{intent.operation}")
     match store.lookup_idempotent_op(intent.operation_id, intent_digest):
         Err(msg):
@@ -123,8 +135,9 @@ pub fn admit_workload_execution(
             match existing_opt:
                 Some(existing_permit_id):
                     var lease_ttl = intent.max_lease_ms
-                    if intent.is_agent_workload and (lease_ttl <= 0 or lease_ttl > DEFAULT_AGENT_CREDENTIAL_TTL_MS):
+                    if intent.is_agent_workload and lease_ttl > DEFAULT_AGENT_CREDENTIAL_TTL_MS:
                         lease_ttl = DEFAULT_AGENT_CREDENTIAL_TTL_MS
+                    store.renew_operation_v1(intent.operation_id, lease_ttl)
                     return Ok(ExecutionPermitV1(
                         permit_id: existing_permit_id,
                         operation: intent.operation,
@@ -150,19 +163,11 @@ pub fn admit_workload_execution(
         ))
 
     var ttl = intent.max_lease_ms
-    if ttl <= 0:
-        return Err(AuthorizationDenialV1(
-            code: "INVALID_LEASE_TTL",
-            reason: "max_lease_ms must be positive",
-            operation: intent.operation,
-            resource: intent.workspace_root,
-            policy_revision: store.policy_revision
-        ))
     if intent.is_agent_workload and ttl > DEFAULT_AGENT_CREDENTIAL_TTL_MS:
         ttl = DEFAULT_AGENT_CREDENTIAL_TTL_MS
 
     val pid = store.next_id("permit")
-    store.record_idempotent_op(intent.operation_id, intent_digest, pid)
+    store.record_leased_op_v1(intent.operation_id, intent_digest, pid, ttl)
     Ok(ExecutionPermitV1(
         permit_id: pid,
         operation: intent.operation,

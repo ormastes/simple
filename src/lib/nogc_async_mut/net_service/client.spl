@@ -1,0 +1,713 @@
+#![allow(primitive_api)] # handles, descriptors, milliseconds and byte counts of the client interface
+# The way out: every client connects, reads and writes through NetClient
+# (doc/03_plan/os/services/network_in_library_plan_2026-12-23.md, 2B).
+#
+#     var client = NetClient.standalone(net_client_limits_default())
+#     val h = client.begin_connect(net_target_plain("ftp.example.org", 21, 10000))?
+#     while client.step(h, 5) == NetStep.Pending: draw_the_window()
+#     val conn = client.result_connect(h)?
+#
+# begin_* starts one operation and returns its handle; nothing waits. step
+# waits at most `budget_ms` for something to happen and lets EVERY operation
+# of the client go on, not only that of the handle. Each operation has one
+# deadline; for a connect it covers the name lookup and all addresses.
+# result_connect, result_resolve, result_read and result_write hand the result
+# over once; afterwards the handle is stale. result(), state() and written()
+# only look, and never poll. cancel and close return at once.
+#
+# What is certain after a failure, a time limit or a cancel:
+# - write: written() is exactly what the system took; nothing is sent later.
+#   0 means the peer never saw a byte of it. More than 0 says nothing about
+#   what the peer has read.
+# - read: no byte is lost. What had not been handed over is still in the
+#   socket, and the next begin_read gets it. A read that is Done and whose
+#   result nobody takes IS lost.
+# - close: bytes of writes that are Done are still delivered, then the end of
+#   input. Unless the peer sent something that was never read: the system then
+#   resets the connection, and what is on its way may be lost. Read first.
+#
+# The limits are those of one client: net_connect_wait makes a client for each
+# connection, so nothing limits their number. The limit per host compares the
+# host as written: a name, its address, other case and a final dot count apart.
+#
+# A caller that may block uses net_connect_wait and NetConn.
+#
+# One poller per driver: step polls the client's driver and drops what does
+# not belong to the client. Where another owner polls (a server's pump), that
+# owner offers each completion to completed() and never calls step. It offers
+# all completions of a poll before it calls cancel, close or shutdown: one not
+# offered by then is lost. The bytes of such a write were sent but are missing in
+# written(), and the socket of such a connect stays open.
+#
+# A client that is no longer needed is ended with shutdown(). standalone() makes
+# a driver for the client alone, which has a descriptor of its own; shutdown()
+# closes that too, and nothing else does. new() uses the driver of another owner
+# (a pump), which shutdown() leaves alone; that owner closes it.
+#
+# Memory: native code does not free what a call allocated and dropped, so a
+# loop around the client grows with every operation. A long-running program
+# puts each round of its loop into a scope of std.nogc_async_mut.service
+# .event_reclaim: event_begin first, event_end last, in one function that
+# returns an i64. The root given to event_end holds the EventReclaim, this
+# client and all else that outlives the round. A server on the service pump
+# has that scope already: there the client hangs off the pump's root. Example:
+# test/03_system/net_service/net_client_main.spl, LoopRoot. A scope frees what
+# the root no longer reaches, but only what was made in that scope. So the client
+# keeps nothing it is given: hosts, data and messages are copied into buffers
+# of its rows, which are used again, and results are new copies. Begin, step and
+# take the result in whatever scopes you like. A row keeps room for the largest
+# write or read it had.
+#
+# Secrets: the caller may wipe its own list as soon as begin_write returned. The
+# client overwrites its copy when the operation ended; the copies the driver
+# made for sending stay.
+#
+# Addresses are IPv4 only, as the runtime's sockets are. Names are taken from
+# /etc/hosts, else asked of the servers in /etc/resolv.conf.
+#
+# A name can lead ANYWHERE, also to 127.0.0.1, 10.0.0.0/8 or 169.254.0.0/16:
+# whoever owns the name decides. begin_connect dials what it is told. Where the
+# host comes from somebody else and such addresses are forbidden, use
+# begin_resolve, check every address, and begin_connect to the ADDRESS checked,
+# never to the name again.
+#
+# An answer counts only with the id, the name and the type of the question, on
+# the socket of that question, which is connected to the server asked. Then all
+# its A records are taken, whatever name they carry. Nothing is signed: who can
+# read the way to the name server can forge the answer. TLS will tell.
+
+use std.common.text_bytes.{bytes_to_text}
+use std.nogc_async_mut.io.driver.{IoDriver}
+use std.nogc_async_mut.io.file_ops.{file_read_text}
+use std.nogc_async_mut.io.time_ops.{time_now_nanos}
+use std.nogc_async_mut.net_service.client_resolve.{
+    NetAnswer, net_is_ipv4, net_ipv4_number, net_ipv4_text, net_local_names, net_name_servers, net_name_valid,
+    net_query_id, net_query_bytes, net_read_answer
+}
+use std.nogc_async_mut.net_service.client_types.{
+    NetStep, NetErrorKind, NetError, NetSecurity, NetTarget, NetClientLimits,
+    net_client_limits_default, net_target_plain
+}
+use std.nogc_sync_mut.io.udp.{UdpSocket}
+use std.nogc_sync_mut.sffi.tcp.{io_tcp_close, io_tcp_set_nodelay, io_tcp_set_nonblocking}
+
+# Handles and connection ids are `serial * span + slot`; a serial is never
+# used twice, so an old one matches nothing.
+val NET_SLOT_SPAN: i64 = 65536
+val NET_COMPLETIONS_PER_STEP: i64 = 64
+# Time for one name server before the next is asked; each is asked twice.
+val NET_NAME_SERVER_MS: i64 = 2000
+val NET_NAME_ROUNDS: i64 = 2
+val NET_ANSWER_MAX_BYTES: i64 = 4096
+val NET_WAIT_STEP_MS: i64 = 1000
+# The driver copies the span of a write that is not the whole list, once for each
+# try, however little the socket takes.
+val NET_WRITE_SPAN_BYTES: i64 = 65536
+
+val OP_FREE: i64 = 0
+val OP_CONNECT: i64 = 1
+val OP_READ: i64 = 2
+val OP_WRITE: i64 = 3
+val OP_RESOLVE: i64 = 4
+
+# Bytes copied into one list that is used again, so nothing of the caller's is
+# kept and nothing is left behind.
+class NetBytes:
+    buf: [u8]
+
+    me put(data: [u8]):
+        self.wipe()
+        # Not extend: the interpreter refuses the bytes of a text there.
+        while self.buf.len() < data.len():
+            self.buf.push(data[self.buf.len()])
+
+    me wipe():
+        if self.buf.len() > 0: self.buf.fill_span(0, self.buf.len(), 0u8)
+        self.buf.clear()
+
+    fn copy() -> [u8]:
+        self.buf[0:self.buf.len()]
+
+    fn shown() -> text:
+        bytes_to_text(self.buf)
+
+class NetOp:
+    handle: i64
+    kind: i64
+    state: NetStep
+    error_kind: NetErrorKind
+    message: NetBytes
+    deadline_ms: i64
+    conn: i64
+    # Operations of the driver; 0: none.
+    main_op: i64
+    timer_op: i64
+    # What a write sends, or what a read got.
+    data: NetBytes
+    written: i64
+    # connect
+    host: NetBytes
+    port: i64
+    # as net_ipv4_number has them
+    addresses: [i64]
+    next_address: i64
+    # name lookup
+    servers: [text]
+    asked: i64
+    query_id: i64
+    udp_fd: i64
+
+class NetSocket:
+    # 0: free
+    conn: i64
+    fd: i64
+    host: NetBytes
+    address: i64
+    port: i64
+
+pub class NetClient:
+    driver: IoDriver
+    limits: NetClientLimits
+    # "a.b.c.d:port" of the name servers; empty: those of /etc/resolv.conf.
+    name_servers: [text]
+    # shutdown() closes the driver.
+    owns_driver: bool
+    # The servers of /etc/resolv.conf, and the text they were read from.
+    system_servers: [text]
+    system_text: text
+    ops: [NetOp]
+    sockets: [NetSocket]
+    next_serial: i64
+    ended: bool
+
+    # On the driver of another owner, who also closes it.
+    static fn new(driver: IoDriver, limits: NetClientLimits) -> NetClient:
+        _net_client_of(driver, limits, false)
+
+    # With a driver of its own. End it with shutdown().
+    static fn standalone(limits: NetClientLimits) -> NetClient:
+        _net_client_of(IoDriver.new(), limits, true)
+
+    # ---- begin ----
+
+    me begin_connect(target: NetTarget) -> Result<i64, NetError>:
+        val plain = match target.security:
+            case NetSecurity.Plain: true
+            case NetSecurity.Tls(_, _, _): false
+        if not plain:
+            return Err(NetError(kind: NetErrorKind.Tls, message: "TLS is not available in this client yet"))
+        if target.port < 1 or target.port > 65535 or not _host_ok(target.host, target.timeout_ms):
+            return Err(NetError(kind: NetErrorKind.Invalid, message: "not a target: {target.host}:{target.port}"))
+        val wanted = target.host.bytes()
+        var all = 0
+        var same = 0
+        for socket in self.sockets:
+            if socket.conn != 0:
+                all = all + 1
+                if socket.host.buf == wanted: same = same + 1
+        for op in self.ops:
+            if op.kind == OP_CONNECT and op.state == NetStep.Pending:
+                all = all + 1
+                if op.host.buf == wanted: same = same + 1
+        if all >= self.limits.max_connections or same >= self.limits.max_connections_per_host:
+            return Err(NetError(kind: NetErrorKind.Limit, message: "too many connections: {all}, {same} of them to {target.host}"))
+        val i = self._new_op(OP_CONNECT, 0, target.timeout_ms)?
+        self.ops[i].port = target.port
+        self._find(i, target.host)
+        Ok(self.ops[i].handle)
+
+    # Only the addresses of a name.
+    me begin_resolve(host: text, timeout_ms: i64) -> Result<i64, NetError>:
+        if not _host_ok(host, timeout_ms):
+            return Err(NetError(kind: NetErrorKind.Invalid, message: "not a host: {host}"))
+        val i = self._new_op(OP_RESOLVE, 0, timeout_ms)?
+        self._find(i, host)
+        Ok(self.ops[i].handle)
+
+    me _find(i: i64, host: text):
+        self.ops[i].host.put(host.bytes())
+        if net_is_ipv4(host):
+            self.ops[i].addresses.push(net_ipv4_number(host))
+        else:
+            for address in net_local_names(host):
+                self.ops[i].addresses.push(net_ipv4_number(address))
+        if self.ops[i].addresses.len() > 0:
+            self._found(i)
+        else:
+            for server in self._servers():
+                self.ops[i].servers.push(server)
+            self._ask(i)
+
+    # Read again for each lookup, but kept only when the file has changed.
+    me _servers() -> [text]:
+        if self.name_servers.len() > 0: return self.name_servers
+        val content = file_read_text("/etc/resolv.conf")
+        if content != self.system_text:
+            self.system_text = content
+            self.system_servers = net_name_servers(content)
+        self.system_servers
+
+    # The addresses are known.
+    me _found(i: i64):
+        if self.ops[i].kind == OP_RESOLVE:
+            self.ops[i].state = NetStep.Done
+        else:
+            self._dial(i)
+
+    # At most one read of a connection at a time.
+    me begin_read(conn: i64, max_bytes: i64, timeout_ms: i64) -> Result<i64, NetError>:
+        val fd = self._free_socket(conn, OP_READ, timeout_ms)?
+        if max_bytes < 1:
+            return Err(NetError(kind: NetErrorKind.Invalid, message: "a read of {max_bytes} bytes"))
+        val i = self._new_op(OP_READ, conn, timeout_ms)?
+        val size = if max_bytes > self.limits.max_read_bytes: self.limits.max_read_bytes else: max_bytes
+        self.ops[i].main_op = self.driver.submit_recv_raw(fd, size)
+        Ok(self.ops[i].handle)
+
+    # Sends all of `data`, which is copied: the caller's list is free at once.
+    # At most one write of a connection at a time. A write that failed or was
+    # cancelled may have sent a part: the connection is of no use then.
+    me begin_write(conn: i64, data: [u8], timeout_ms: i64) -> Result<i64, NetError>:
+        self._free_socket(conn, OP_WRITE, timeout_ms)?
+        if data.len() < 1 or data.len() > self.limits.max_write_bytes:
+            return Err(NetError(kind: NetErrorKind.Limit, message: "a write of {data.len()} bytes, at most {self.limits.max_write_bytes}"))
+        val i = self._new_op(OP_WRITE, conn, timeout_ms)?
+        self.ops[i].data.put(data)
+        self._send_next(i)
+        Ok(self.ops[i].handle)
+
+    # ---- progress ----
+
+    me step(handle: i64, budget_ms: i64) -> NetStep:
+        var i = self._op(handle)
+        if i < 0: return NetStep.Failed
+        if self.ops[i].state != NetStep.Pending: return self.ops[i].state
+        var wait = if budget_ms > 0: budget_ms else: 0
+        val now = _now_ms()
+        for op in self.ops:
+            if op.state == NetStep.Pending and op.kind != OP_FREE and op.deadline_ms - now < wait:
+                wait = if op.deadline_ms > now: op.deadline_ms - now else: 0
+        val count = self.driver.poll_count(NET_COMPLETIONS_PER_STEP, wait)
+        var c = 0
+        while c < count:
+            self.completed(c)
+            c = c + 1
+        self.driver.release_completions()
+        self._expire()
+        i = self._op(handle)
+        if i < 0: NetStep.Failed else: self.ops[i].state
+
+    # Takes completion `index` of the driver's last poll. False: not an
+    # operation of this client.
+    me completed(index: i64) -> bool:
+        val id = self.driver.poll_id(index)
+        if id <= 0: return false
+        var i = 0
+        while i < self.ops.len():
+            val op = self.ops[i]
+            if op.kind != OP_FREE and op.state == NetStep.Pending:
+                if op.timer_op == id:
+                    # This name server did not answer in time.
+                    op.timer_op = 0
+                    self._ask(i)
+                    return true
+                if op.main_op == id:
+                    op.main_op = 0
+                    self._main_done(i, index)
+                    return true
+            i = i + 1
+        false
+
+    me _main_done(i: i64, index: i64):
+        val op = self.ops[i]
+        val result = self.driver.poll_result(index)
+        if op.udp_fd >= 0:
+            self._answer(i, self.driver.poll_recv_bytes(index))
+        elif op.kind == OP_CONNECT:
+            if result >= 0:
+                self._connected(i, result)
+            elif op.next_address < op.addresses.len() and op.deadline_ms > _now_ms():
+                self._dial(i)
+            elif self.driver.poll_flags(index) == 1:
+                self._fail(i, NetErrorKind.Timeout, "no answer from {op.host.shown()}:{op.port}")
+            else:
+                self._fail(i, NetErrorKind.Refused, "{op.host.shown()}:{op.port} refused the connection or cannot be reached")
+        elif result < 0 or (op.kind == OP_WRITE and result == 0):
+            self._fail(i, NetErrorKind.Closed, "the connection was reset")
+        elif op.kind == OP_READ:
+            op.data.put(self.driver.poll_recv_bytes(index))
+            op.state = NetStep.Done
+        else:
+            op.written = op.written + result
+            if op.written >= op.data.buf.len():
+                op.data.wipe()
+                op.state = NetStep.Done
+            else:
+                self._send_next(i)
+
+    me _send_next(i: i64):
+        val op = self.ops[i]
+        val left = op.data.buf.len() - op.written
+        op.main_op = self.driver.submit_send_span(self._fd_of(op.conn), op.data.buf, op.written,
+            if left > NET_WRITE_SPAN_BYTES: NET_WRITE_SPAN_BYTES else: left)
+
+    # Connects to the next address. A silent one gets its share of the time
+    # that is left, not all of it.
+    me _dial(i: i64):
+        val op = self.ops[i]
+        val left = op.deadline_ms - _now_ms()
+        val share = left / (op.addresses.len() - op.next_address)
+        val address = net_ipv4_text(op.addresses[op.next_address])
+        op.next_address = op.next_address + 1
+        op.main_op = self.driver.submit_connect_timeout("{address}:{op.port}", if share > 0: share else: 1)
+
+    me _connected(i: i64, fd: i64):
+        val op = self.ops[i]
+        if not io_tcp_set_nonblocking(fd, true):
+            io_tcp_close(fd)
+            self._fail(i, NetErrorKind.Refused, "the new socket cannot be used")
+            return
+        io_tcp_set_nodelay(fd, true)
+        var s = 0
+        while s < self.sockets.len() and self.sockets[s].conn != 0:
+            s = s + 1
+        if s == self.sockets.len():
+            self.sockets.push(NetSocket(conn: 0, fd: -1, host: NetBytes(buf: []), address: 0, port: 0))
+        self.sockets[s].conn = self._next_id(s)
+        self.sockets[s].fd = fd
+        self.sockets[s].host.put(op.host.buf)
+        self.sockets[s].address = op.addresses[op.next_address - 1]
+        self.sockets[s].port = op.port
+        op.conn = self.sockets[s].conn
+        op.state = NetStep.Done
+
+    # Asks the next name server, on a socket of its own: a new port and a new
+    # id for each question, and only that server can answer.
+    me _ask(i: i64):
+        val op = self.ops[i]
+        self._end_lookup(i)
+        val left = op.deadline_ms - _now_ms()
+        if left <= 0:
+            self._fail(i, NetErrorKind.Timeout, "no name server answered for {op.host.shown()}")
+            return
+        if op.asked >= op.servers.len() * NET_NAME_ROUNDS:
+            self._fail(i, NetErrorKind.NameNotFound, "no name server could tell the address of {op.host.shown()}")
+            return
+        val server = op.servers[op.asked % op.servers.len()]
+        op.asked = op.asked + 1
+        op.query_id = net_query_id()
+        op.timer_op = self.driver.submit_timeout(if left < NET_NAME_SERVER_MS: left else: NET_NAME_SERVER_MS)
+        if op.query_id < 0: return
+        match UdpSocket.bind("0.0.0.0:0"):
+            case Err(_): return
+            case Ok(socket):
+                op.udp_fd = socket.fd
+                # A wake-up without a datagram must not block in the receive.
+                socket.set_nonblocking(true)
+                # Connected: from here on the kernel drops what others send to this
+                # port; what came before is stopped by id and name alone. A new
+                # socket takes one datagram at once, so nothing waits. Without the
+                # connect nothing is asked and nothing is received: a server that
+                # cannot be reached is left when the timer ends.
+                if socket.connect(server).is_ok():
+                    socket.send(net_query_bytes(op.query_id, op.host.shown()))
+                    op.main_op = self.driver.submit_udp_recv(op.udp_fd, NET_ANSWER_MAX_BYTES)
+
+    me _answer(i: i64, data: [u8]):
+        val op = self.ops[i]
+        match net_read_answer(data, op.query_id, op.host.shown()):
+            case NetAnswer.Ignore:
+                op.main_op = self.driver.submit_udp_recv(op.udp_fd, NET_ANSWER_MAX_BYTES)
+            case NetAnswer.ServerFailed:
+                self._ask(i)
+            case NetAnswer.NoSuchName:
+                self._fail(i, NetErrorKind.NameNotFound, "there is no address for {op.host.shown()}")
+            case NetAnswer.Addresses(list):
+                self._end_lookup(i)
+                op.addresses.clear()
+                for address in list:
+                    op.addresses.push(net_ipv4_number(address))
+                self._found(i)
+
+    me _end_lookup(i: i64):
+        val op = self.ops[i]
+        if op.timer_op != 0: self.driver.cancel(op.timer_op)
+        if op.udp_fd >= 0:
+            self.driver.cancel_fd(op.udp_fd)
+            UdpSocket(fd: op.udp_fd, open: true).close()
+            op.main_op = 0
+        op.timer_op = 0
+        op.udp_fd = -1
+
+    me _expire():
+        val now = _now_ms()
+        var i = 0
+        while i < self.ops.len():
+            if self.ops[i].kind != OP_FREE and self.ops[i].state == NetStep.Pending and self.ops[i].deadline_ms <= now:
+                self._stop(i, NetErrorKind.Timeout, "the time was up")
+            i = i + 1
+
+    # Ends a pending operation, whatever it waits for.
+    me _stop(i: i64, kind: NetErrorKind, message: text):
+        self._end_lookup(i)
+        if self.ops[i].main_op != 0:
+            self.driver.cancel(self.ops[i].main_op)
+            self.ops[i].main_op = 0
+        self._fail(i, kind, message)
+
+    me _fail(i: i64, kind: NetErrorKind, message: text):
+        self._end_lookup(i)
+        self.ops[i].state = NetStep.Failed
+        self.ops[i].error_kind = kind
+        self.ops[i].message.put(message.bytes())
+        self.ops[i].data.wipe()
+
+    # ---- end ----
+
+    me cancel(handle: i64):
+        val i = self._op(handle)
+        if i >= 0 and self.ops[i].state == NetStep.Pending:
+            self._stop(i, NetErrorKind.Cancelled, "cancelled")
+
+    # Never waits for the peer.
+    me close(conn: i64):
+        val fd = self._forget(conn)
+        if fd >= 0: io_tcp_close(fd)
+
+    # Ends the client: cancels what runs, closes every connection, and the driver
+    # if it is the client's own. Nothing can begin afterwards. Never waits; a
+    # second call does nothing.
+    me shutdown():
+        if self.ended: return
+        self.ended = true
+        var i = 0
+        while i < self.ops.len():
+            if self.ops[i].kind != OP_FREE and self.ops[i].state == NetStep.Pending:
+                self._stop(i, NetErrorKind.Cancelled, "the client was shut down")
+            i = i + 1
+        i = 0
+        while i < self.sockets.len():
+            if self.sockets[i].conn != 0: self.close(self.sockets[i].conn)
+            i = i + 1
+        if self.owns_driver: self.driver.close()
+
+    # Hands the descriptor of a connection over; the client forgets it. -1:
+    # no such connection. For the pump, which owns its own connections.
+    me take_descriptor(conn: i64) -> i64:
+        self._forget(conn)
+
+    me _forget(conn: i64) -> i64:
+        val fd = self._fd_of(conn)
+        if fd < 0: return -1
+        var i = 0
+        while i < self.ops.len():
+            if self.ops[i].kind != OP_FREE and self.ops[i].conn == conn and self.ops[i].state == NetStep.Pending:
+                self._stop(i, NetErrorKind.Closed, "the connection was closed")
+            i = i + 1
+        self.driver.cancel_fd(fd)
+        self.sockets[conn % NET_SLOT_SPAN].conn = 0
+        self.sockets[conn % NET_SLOT_SPAN].fd = -1
+        self.sockets[conn % NET_SLOT_SPAN].host.wipe()
+        fd
+
+    # ---- results ----
+
+    fn result(handle: i64) -> Result<(), NetError>:
+        val i = self._op(handle)
+        if i < 0:
+            return Err(NetError(kind: NetErrorKind.StaleHandle, message: "no such operation"))
+        if self.ops[i].state == NetStep.Failed:
+            return Err(NetError(kind: self.ops[i].error_kind, message: self.ops[i].message.shown()))
+        if self.ops[i].state == NetStep.Pending:
+            return Err(NetError(kind: NetErrorKind.Invalid, message: "the operation has not ended"))
+        Ok(())
+
+    # Failed for a stale handle.
+    fn state(handle: i64) -> NetStep:
+        val i = self._op(handle)
+        if i < 0: NetStep.Failed else: self.ops[i].state
+
+    # Bytes of a write the system has taken so far, also when it failed; ask
+    # before result_write. -1: no such write.
+    fn written(handle: i64) -> i64:
+        val i = self._op(handle)
+        if i < 0 or self.ops[i].kind != OP_WRITE: -1 else: self.ops[i].written
+
+    me result_resolve(handle: i64) -> Result<[text], NetError>:
+        val i = self._taken(handle, OP_RESOLVE)?
+        var out: [text] = []
+        for address in self.ops[i].addresses:
+            out.push(net_ipv4_text(address))
+        Ok(out)
+
+    # The id of the new connection.
+    me result_connect(handle: i64) -> Result<i64, NetError>:
+        val i = self._taken(handle, OP_CONNECT)?
+        Ok(self.ops[i].conn)
+
+    # Empty: the peer has finished sending.
+    me result_read(handle: i64) -> Result<[u8], NetError>:
+        val i = self._taken(handle, OP_READ)?
+        val data = self.ops[i].data.copy()
+        self.ops[i].data.wipe()
+        Ok(data)
+
+    me result_write(handle: i64) -> Result<i64, NetError>:
+        val i = self._taken(handle, OP_WRITE)?
+        Ok(self.ops[i].written)
+
+    fn peer_addr(conn: i64) -> text:
+        if self._fd_of(conn) < 0: return ""
+        val socket = self.sockets[conn % NET_SLOT_SPAN]
+        "{net_ipv4_text(socket.address)}:{socket.port}"
+
+    fn is_open(conn: i64) -> bool:
+        self._fd_of(conn) >= 0
+
+    # ---- tables ----
+
+    # The row of an ended operation of this kind, which gets free; its fields
+    # stay as they are until the next begin.
+    me _taken(handle: i64, kind: i64) -> Result<i64, NetError>:
+        val i = self._op(handle)
+        if i >= 0 and self.ops[i].kind != kind:
+            return Err(NetError(kind: NetErrorKind.Invalid, message: "the result of another kind of operation"))
+        val pending = i >= 0 and self.ops[i].state == NetStep.Pending
+        val outcome = self.result(handle)
+        if i >= 0 and not pending: self.ops[i].kind = OP_FREE
+        match outcome:
+            case Err(error): Err(error)
+            case Ok(_): Ok(i)
+
+    fn _op(handle: i64) -> i64:
+        val slot = handle % NET_SLOT_SPAN
+        if handle <= 0 or slot >= self.ops.len() or self.ops[slot].handle != handle or self.ops[slot].kind == OP_FREE:
+            return -1
+        slot
+
+    fn _fd_of(conn: i64) -> i64:
+        val slot = conn % NET_SLOT_SPAN
+        if conn <= 0 or slot >= self.sockets.len() or self.sockets[slot].conn != conn:
+            return -1
+        self.sockets[slot].fd
+
+    me _next_id(slot: i64) -> i64:
+        val id = self.next_serial * NET_SLOT_SPAN + slot
+        self.next_serial = self.next_serial + 1
+        id
+
+    # The descriptor when an operation of `kind` may begin on `conn`.
+    fn _free_socket(conn: i64, kind: i64, timeout_ms: i64) -> Result<i64, NetError>:
+        val fd = self._fd_of(conn)
+        if fd < 0:
+            return Err(NetError(kind: NetErrorKind.Closed, message: "no such connection"))
+        if timeout_ms < 1:
+            return Err(NetError(kind: NetErrorKind.Invalid, message: "a time limit of {timeout_ms} ms"))
+        for op in self.ops:
+            if op.kind == kind and op.conn == conn and op.state == NetStep.Pending:
+                return Err(NetError(kind: NetErrorKind.Limit, message: "the last one has not ended"))
+        Ok(fd)
+
+    # A free row, a new one, or that of the oldest ended operation whose
+    # result nobody took.
+    me _new_op(kind: i64, conn: i64, timeout_ms: i64) -> Result<i64, NetError>:
+        if self.ended:
+            return Err(NetError(kind: NetErrorKind.Closed, message: "the client was shut down"))
+        var row = -1
+        var i = 0
+        while i < self.ops.len() and row < 0:
+            if self.ops[i].kind == OP_FREE: row = i
+            i = i + 1
+        if row < 0 and self.ops.len() < self.limits.max_operations and self.ops.len() < NET_SLOT_SPAN:
+            row = self.ops.len()
+            self.ops.push(NetOp(handle: 0, kind: OP_FREE, state: NetStep.Failed, error_kind: NetErrorKind.Invalid, message: NetBytes(buf: []),
+                deadline_ms: 0, conn: 0, main_op: 0, timer_op: 0, data: NetBytes(buf: []), written: 0,
+                host: NetBytes(buf: []), port: 0, addresses: [], next_address: 0, servers: [], asked: 0, query_id: -1, udp_fd: -1))
+        if row < 0:
+            i = 0
+            while i < self.ops.len():
+                if self.ops[i].state != NetStep.Pending and (row < 0 or self.ops[i].handle < self.ops[row].handle):
+                    row = i
+                i = i + 1
+            # Its connection would stay open with nobody knowing the id.
+            if row >= 0 and self.ops[row].kind == OP_CONNECT and self.ops[row].state == NetStep.Done:
+                self.close(self.ops[row].conn)
+        if row < 0:
+            return Err(NetError(kind: NetErrorKind.Limit, message: "{self.ops.len()} operations have not ended"))
+        val op = self.ops[row]
+        op.handle = self._next_id(row)
+        op.kind = kind
+        op.state = NetStep.Pending
+        op.deadline_ms = _now_ms() + timeout_ms
+        op.conn = conn
+        op.main_op = 0
+        op.timer_op = 0
+        op.data.wipe()
+        op.written = 0
+        op.addresses.clear()
+        op.next_address = 0
+        op.servers.clear()
+        op.asked = 0
+        op.udp_fd = -1
+        Ok(row)
+
+fn _net_client_of(driver: IoDriver, limits: NetClientLimits, owns_driver: bool) -> NetClient:
+    NetClient(driver: driver, limits: limits, name_servers: [], owns_driver: owns_driver,
+        system_servers: [], system_text: "", ops: [], sockets: [],
+        next_serial: 1, ended: false)
+
+fn _host_ok(host: text, timeout_ms: i64) -> bool:
+    timeout_ms > 0 and (net_is_ipv4(host) or net_name_valid(host))
+
+fn _now_ms() -> i64:
+    time_now_nanos() / 1000000
+
+# ---- for callers that may block ----
+
+# The one loop that waits.
+pub fn net_wait(client: NetClient, handle: i64) -> Result<(), NetError>:
+    while client.step(handle, NET_WAIT_STEP_MS) == NetStep.Pending:
+        pass_do_nothing
+    client.result(handle)
+
+# One connection with a client of its own, from net_connect_wait. close() ends the
+# client with shutdown(): around a client from new() the driver stays open.
+pub class NetConn:
+    client: NetClient
+    conn: i64
+
+    # Empty: the peer has finished sending.
+    me read(max_bytes: i64, timeout_ms: i64) -> Result<[u8], NetError>:
+        val handle = self.client.begin_read(self.conn, max_bytes, timeout_ms)?
+        net_wait(self.client, handle)
+        self.client.result_read(handle)
+
+    me write(data: [u8], timeout_ms: i64) -> Result<i64, NetError>:
+        val handle = self.client.begin_write(self.conn, data, timeout_ms)?
+        net_wait(self.client, handle)
+        self.client.result_write(handle)
+
+    fn peer_addr() -> text:
+        self.client.peer_addr(self.conn)
+
+    me close():
+        self.client.shutdown()
+
+pub fn net_connect_wait(target: NetTarget) -> Result<NetConn, NetError>:
+    val client = NetClient.standalone(net_client_limits_default())
+    val begun = client.begin_connect(target)
+    if begun.is_ok():
+        val handle = begun.unwrap()
+        net_wait(client, handle)
+        val connected = client.result_connect(handle)
+        match connected:
+            case Ok(conn): return Ok(NetConn(client: client, conn: conn))
+            case Err(error):
+                client.shutdown()
+                return Err(error)
+    client.shutdown()
+    Err(begun.unwrap_err())
+
+export NetClient, NetConn, net_wait, net_connect_wait
+export NetStep, NetErrorKind, NetError, NetSecurity, NetTarget, NetClientLimits
+export net_client_limits_default, net_target_plain

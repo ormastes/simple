@@ -54,3 +54,16 @@ describe "SimpleOS x86_64 kernel entry":
             case Err(message): expect("link failed: " + message).to_equal("linked")
         val names = shell("nm {output} | awk '$3 == \"spl_start\" || $3 == \"os.probe._start\" {{ print $1 }}' | sort -u | wc -l | tr -d ' \\n'")
         expect(names.stdout).to_equal("1")
+
+    it "links the boot function that a kernel calls, not a stub that answers nil":
+        # One from each boot file that was left out; ptr_add also has a weak stub in auto_stubs.c.
+        val called = ["rt_x86_64_context_switch", "rt_x86_enter_user_first", "kernel_syscall_entry_asm", "rt_text_find", "ptr_add", "rt_slice_text_bytes", "rt_stdout_write"]
+        val calls = called.map(\name: "    call {name}\n").join("")
+        val made = shell("mkdir -p {WORK} && cat > {WORK}/calls.s << 'ASM'\n.text\n.globl spl_start\n.type spl_start, @function\nspl_start:\n{calls}    ret\nASM\nclang --target=x86_64-unknown-none-elf -c -o {WORK}/calls.o {WORK}/calls.s")
+        expect(made.exit_code).to_equal(0)
+        val output = WORK + "/calls.elf"
+        match link_simpleos_x86_64_external([WORK + "/calls.o"], output):
+            case Ok(path): expect(path).to_equal(output)
+            case Err(message): expect("link failed: " + message).to_equal("linked")
+        for name in called:
+            expect(shell("nm {output} | awk '$3 == \"{name}\" {{ print $3, $2 }}'").stdout.trim()).to_equal(name + " T")

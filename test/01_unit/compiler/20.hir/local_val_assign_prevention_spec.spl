@@ -1,0 +1,44 @@
+# @cover src/compiler/20.hir/hir_lowering/statements.spl
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/expression_core.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: local `var`, shadowing, and container/class mutation through `val` still work
+
+Companion prevention spec for `assignment_to_local_val_accepted_both_lanes_2026-12-24`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.{BackendResult, Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn lv_prev_run(source: text, mod_name: text) -> text:
+    val ast = parse_full_frontend(source, mod_name + ".spl", mod_name, Logger(level: 0))
+    var lowering = HirLowering.with_filename(mod_name + ".spl")
+    val hir = lowering.lower_module(ast)
+    if lowering.errors.len() > 0:
+        return "hir: " + lowering.errors[0].message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): "ok:{n}"
+        case Ok(_): "ok:other"
+        case Err(e): "err:" + e.message
+
+describe "Local val immutability preserves valid mutable bindings":
+    it "allows direct, compound, plus-merge, and tuple assignments to local var":
+        step("var supports =, +=, x = x + k, and tuple destructuring assignment")
+        val src = "fn f(i: i64) -> i64:\n    var x = 5\n    x = 6 + i\n    x += 2\n    x = x + 1\n    var a = 0\n    var b = 0\n    (a, b) = (x, 10)\n    a + b\nfn main() -> i64:\n    f(3)\n"
+        expect(lv_prev_run(src, "local_var_ok")).to_equal("ok:22")
+
+    it "allows an inner var to shadow an outer val":
+        step("Inner var named x may be reassigned while outer val x stays untouched")
+        val src = "fn f() -> i64:\n    val x = 100\n    var out = 0\n    if true:\n        var x = 1\n        x = 5\n        out = x\n    x + out\nfn main() -> i64:\n    f()\n"
+        expect(lv_prev_run(src, "local_var_shadow")).to_equal("ok:105")
+
+    it "allows element and class-field mutation through a val reference":
+        step("val array element write, dict entry write, and class field write remain valid")
+        val src = "class Box:\n    v: i64\nfn f() -> i64:\n    val xs = [1, 2]\n    xs[0] = 10\n    val d = {\"a\": 3}\n    d[\"a\"] = 20\n    val b = Box(v: 4)\n    b.v = 30\n    xs[0] + d[\"a\"] + b.v\nfn main() -> i64:\n    f()\n"
+        expect(lv_prev_run(src, "local_val_interior_mut")).to_equal("ok:60")

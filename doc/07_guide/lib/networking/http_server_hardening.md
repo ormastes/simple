@@ -59,13 +59,18 @@ complete, terminate TLS/H2 at a mature edge proxy and expose these servers on
 private HTTP/1.1 only. See the assessment:
 `doc/01_research/local/simple_enterprise_suite_assessment_2026-08-14.md` §3.
 
-A runtime error in a handler ends its worker. The async server starts another one
-and closes the connections of the failed one; those clients get no answer. This
-happens in `wait()`. A program that does not call `wait()` calls
-`server.supervise(current_time_ms())` about once a second. A program that calls
-neither gets no new worker. After 10 restarts in 60 seconds the next one waits. The
-call waits until the new worker is ready, at most 30 seconds; when that start fails,
-the next call sees it. `is_ready()` is false while a worker is missing.
+A runtime error in a handler ends its worker. By default (`auto_supervise = true`
+in `ServerConfig`), `start()` runs a background supervisor thread that reads worker
+socket reports, closes the connections of a failed worker (those clients get no
+answer), and starts another worker automatically — even when the program calls
+neither `wait()` nor `supervise()`. `stop()` and `cancel()` cleanly stop and join
+the background supervisor thread together with all current workers. Callers that
+need deterministic manual supervision (for example with synthetic timestamps in
+tests) may set `config.auto_supervise = false` and call `wait()` or
+`server.supervise(now_ms)` directly. After 10 restarts in 60 seconds the next one
+waits. Each restart waits until the new worker is ready, at most 30 seconds; when
+that start fails, the next supervision pass sees it. `is_ready()` is false while a
+worker is missing.
 
 This works in the interpreter only. In a native program such an error ends the whole
 process, so run a native server under something that starts it again, for example a

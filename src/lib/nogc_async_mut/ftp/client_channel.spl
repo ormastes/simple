@@ -4,10 +4,12 @@
 # Every wait is bounded all the same: a reply by one absolute deadline, a data
 # transfer by the time without progress and by a least rate.
 
+use std.common.crypto.secure_memory.{secure_zero_u8_slots}
 use std.common.ftp.command.{ftp_command_render}
 use std.common.ftp.reply.{FtpReply, FtpReplyReader, ftp_reply_text}
-use std.common.ftp.wire_text.{ftp_display_text}
+use std.common.ftp.wire_text.{FTP_MAX_LINE_BYTES, ftp_display_text, ftp_text_line_safe}
 use std.common.io.types.{IoError}
+use std.common.text_bytes.{text_to_bytes}
 use std.nogc_async_mut.ftp.client_errors.{ftp_reply_error, ftp_reply_says_absent, ftp_reset_error, ftp_timeout_error, ftp_wait_text}
 use std.nogc_async_mut.io.driver.{TcpPeerProbe, probe_tcp_peer}
 use std.nogc_sync_mut.fs_driver.error.{FsError}
@@ -70,19 +72,45 @@ fn _peer_has_closed(stream: TcpStream) -> bool:
         case TcpPeerProbe.Unsupported: true
         case _: false
 
+# Render one command directly into a wipeable [u8] buffer without allocating an
+# intermediate `text` holding the secret argument.
+fn _render_command_bytes(verb: text, argument: [u8]) -> Result<[u8], text>:
+    if not ftp_text_line_safe(verb):
+        return Err("command text holds a line break or NUL")
+    for b in argument:
+        val c = b as i64
+        if c == 0 or c == 10 or c == 13:
+            return Err("command text holds a line break or NUL")
+    val verb_bytes = text_to_bytes(verb)
+    val line_len = if argument.len() == 0: verb_bytes.len() else: verb_bytes.len() + 1 + argument.len()
+    if line_len > FTP_MAX_LINE_BYTES:
+        return Err("command line is longer than {FTP_MAX_LINE_BYTES} bytes")
+    var out: [u8] = []
+    for b in verb_bytes:
+        out.push(b)
+    if argument.len() > 0:
+        out.push(32u8)
+        for b in argument:
+            out.push(b)
+    out.push(13u8)
+    out.push(10u8)
+    Ok(out)
+
 # Sends what fits of data[at:]; 0 when nothing does at the moment.
-fn _send_some(stream: TcpStream, data: [u8], at: i64) -> Result<i64, FsError>:
+fn _send_some(stream: TcpStream, data: [u8], at: i64, secret: bool) -> Result<i64, FsError>:
     val end = if data.len() - at > _PIECE_BYTES: at + _PIECE_BYTES else: data.len()
-    match _write_piece(stream, data, at, end):
+    match _write_piece(stream, data, at, end, secret):
         case Ok(count): Ok(count)
         # A full buffer and a lost connection look the same here.
         case Err(_): if _peer_has_closed(stream): Err(ftp_reset_error()) else: Ok(0)
 
-fn _write_piece(stream: TcpStream, data: [u8], at: i64, end: i64) -> Result<i64, IoError>:
+fn _write_piece(stream: TcpStream, data: [u8], at: i64, end: i64, secret: bool) -> Result<i64, IoError>:
     if at == 0 and end == data.len():
         return stream.write(data)
-    val piece = data[at:end]
+    var piece = data[at:end]
     val sent = stream.write(piece)
+    if secret and piece.len() > 0:
+        val _wiped = secure_zero_u8_slots(piece)
     ftp_release_chunk(piece)
     sent
 
@@ -135,6 +163,8 @@ pub class FtpControl:
     _reader: FtpReplyReader
     _surplus: [u8]                             # bytes that came after the last reply
     _unsent: [u8]                              # the command on its way out, from _sent on
+    _unsent_secret: bool                       # _unsent holds a PASS line and must be wiped in-place
+    _secret_wipes: i64                         # count of verified in-place wipes of _unsent
     _sent: i64
     _dropped: i64                              # replies to skip before the one that is waited for
     _wait_ms: i64                              # time for the reply that is waited for
@@ -148,17 +178,28 @@ pub class FtpControl:
 
     static fn over(stream: TcpStream, timeout_ms: i64) -> FtpControl:
         FtpControl(
-            stream: stream, _reader: FtpReplyReader.new(), _surplus: [], _unsent: [], _sent: 0, _dropped: 0, _wait_ms: timeout_ms,
-            _until: 0, _hurried: false, timeout_ms: timeout_ms, detail: "", _argument: "", _is_secret: false, absent: false
+            stream: stream, _reader: FtpReplyReader.new(), _surplus: [], _unsent: [], _unsent_secret: false, _secret_wipes: 0,
+            _sent: 0, _dropped: 0, _wait_ms: timeout_ms, _until: 0, _hurried: false, timeout_ms: timeout_ms,
+            detail: "", _argument: "", _is_secret: false, absent: false
         )
 
     fn is_open() -> bool:
         self.stream.is_open()
 
+    me _clear_unsent():
+        if self._unsent_secret and self._unsent.len() > 0:
+            val report = secure_zero_u8_slots(self._unsent)
+            if report.verified():
+                self._secret_wipes = self._secret_wipes + 1
+        self._unsent = []
+        self._unsent_secret = false
+
     me close():
         self.stream.close()
+        if self._is_secret and self._surplus.len() > 0:
+            val _wiped = secure_zero_u8_slots(self._surplus)
         self._surplus = []
-        self._unsent = []
+        self._clear_unsent()
         self._dropped = 0
 
     # The peer broke the protocol or the connection; nothing sent on it later
@@ -181,12 +222,16 @@ pub class FtpControl:
 
     me ask(verb: text, argument: text) -> Result<(), FsError>:
         """Start a command; its reply is the next that poll() finds."""
+        if verb == "PASS":
+            var pw = text_to_bytes(argument)
+            val result = self.ask_secret(verb, pw)
+            if pw.len() > 0:
+                val _wiped = secure_zero_u8_slots(pw)
+            return result
+        self._clear_unsent()
         self.absent = false
         self._sent = 0
         self._argument = argument
-        if verb == "PASS":
-            self._argument = ""
-            self._is_secret = true
         if not self.is_open():
             self.detail = "not connected"
             return Err(FsError.StaleHandle)
@@ -196,6 +241,29 @@ pub class FtpControl:
                 Err(FsError.InvalidArg)
             case Ok(bytes):
                 self._unsent = bytes
+                self._unsent_secret = false
+                self._wait_from_now(self.timeout_ms)
+                Ok(())
+
+    me ask_secret(verb: text, argument: [u8]) -> Result<(), FsError>:
+        """Start a command whose argument is secret bytes (such as PASS). Builds
+        the wire line directly in a wipeable [u8] buffer and wipes it in-place
+        once flushed, withdrawn, or closed."""
+        self._clear_unsent()
+        self.absent = false
+        self._sent = 0
+        self._argument = ""
+        self._is_secret = true
+        if not self.is_open():
+            self.detail = "not connected"
+            return Err(FsError.StaleHandle)
+        match _render_command_bytes(verb, argument):
+            case Err(why):
+                self.detail = why
+                Err(FsError.InvalidArg)
+            case Ok(bytes):
+                self._unsent = bytes
+                self._unsent_secret = true
                 self._wait_from_now(self.timeout_ms)
                 Ok(())
 
@@ -204,7 +272,7 @@ pub class FtpControl:
         its way. Half a command cannot be taken back: that closes."""
         if self._unsent.len() == 0:
             return false
-        self._unsent = []
+        self._clear_unsent()
         if self._sent > 0:
             self.close()
         true
@@ -258,7 +326,7 @@ pub class FtpControl:
             return Err(FsError.StaleHandle)
         if self._unsent.len() == 0:
             return Ok(FtpTurn.Done)
-        match _send_some(self.stream, self._unsent, self._sent):
+        match _send_some(self.stream, self._unsent, self._sent, self._unsent_secret):
             case Err(error): Err(self.fail("connection lost while sending a command", error))
             case Ok(count):
                 if count == 0:
@@ -266,7 +334,7 @@ pub class FtpControl:
                 self._sent = self._sent + count
                 if self._sent < self._unsent.len():
                     return Ok(FtpTurn.Working)
-                self._unsent = []
+                self._clear_unsent()
                 self._wait_from_now(self.timeout_ms)
                 Ok(FtpTurn.Done)
 
@@ -303,6 +371,8 @@ pub class FtpControl:
                 if part.len() == 0:
                     return Err(self.fail("server closed the connection", ftp_reset_error()))
                 val over = self._feed(part)
+                if self._is_secret:
+                    val _wiped = secure_zero_u8_slots(part)
                 ftp_release_chunk(part)
                 if over:
                     return self._reply_over()
@@ -410,6 +480,6 @@ pub class FtpDataChannel:
 
     me write(data: [u8], at: i64) -> Result<i64, FsError>:
         """Send some of data[at:]; how much, 0 when the peer has no room now."""
-        val sent = _send_some(self.stream, data, at)?
+        val sent = _send_some(self.stream, data, at, false)?
         self._progress(sent)?
         Ok(sent)

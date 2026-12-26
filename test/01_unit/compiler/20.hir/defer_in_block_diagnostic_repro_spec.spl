@@ -1,0 +1,63 @@
+# @cover src/compiler/10.frontend/core/parser_stmts.spl
+# @cover src/compiler/10.frontend/_FlatAstBridge/convert_nodes.spl
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/expression_support.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Nested `defer` emits a clear placement diagnostic with source location
+
+Reproducer for `defer_in_block_refused_with_unresolved_name_message_2026-12-24`:
+`defer` inside a `for` loop body, an `if` block (taken or untaken), or a lambda
+body must report that `defer` is allowed only at the top level of a function
+body with the file and line/column of the `defer`, never leaking the internal
+marker `unresolved name: __defer_unsupported_placement__ at :0:0`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+
+fn lower_errors(source: text, filename: text) -> [text]:
+    val ast = parse_full_frontend(source, filename, "defer_repro", Logger(level: 0))
+    var lowering = HirLowering.with_filename(filename)
+    val _ = lowering.lower_module(ast)
+    var msgs: [text] = []
+    for err in lowering.errors:
+        msgs.push(err.message)
+    msgs
+
+describe "Nested defer diagnostic quality":
+    it "reports placement diagnostic with real file and line for defer inside a for body":
+        step("Reproduce the bug report program with defer inside a for loop")
+        val src = "var T = 0\nfn mark(d: i64):\n    T = T * 10 + d\nfn g(i: i64) -> Result<i64, text>:\n    if i % 2 == 1:\n        return Err(\"q\")\n    Ok(i)\nfn f(i: i64) -> Result<i64, text>:\n    defer:\n        mark(1)\n    for j in 0..2:\n        defer:\n            mark(2)\n        val k = g(i * j)?\n    Ok(0)\n"
+        val errs = lower_errors(src, "loop_defer_inside.spl")
+        expect(errs.len()).to_be_greater_than(0)
+        val joined = errs.join("\n")
+        expect(joined).to_contain("`defer` is allowed only at the top level of a function body")
+        expect(joined).to_contain("loop_defer_inside.spl:12:")
+        expect(joined.contains("__defer_unsupported_placement__")).to_equal(false)
+        expect(joined.contains("unresolved name:")).to_equal(false)
+        expect(joined.contains(":0:0")).to_equal(false)
+
+    it "reports placement diagnostic with location for defer inside an if block":
+        step("Both taken and untaken if blocks report the clear defer diagnostic")
+        val src = "fn cleanup():\n    0\nfn f(cond: bool) -> i64:\n    if false:\n        defer:\n            cleanup()\n    0\n"
+        val errs = lower_errors(src, "defer_in_if_not_taken.spl")
+        expect(errs.len()).to_be_greater_than(0)
+        val joined = errs.join("\n")
+        expect(joined).to_contain("`defer` is allowed only at the top level of a function body")
+        expect(joined).to_contain("defer_in_if_not_taken.spl:5:")
+        expect(joined.contains("__defer_unsupported_placement__")).to_equal(false)
+        expect(joined.contains(":0:0")).to_equal(false)
+
+    it "reports placement diagnostic with location for defer inside a lambda body":
+        step("Block-bodied lambda containing defer reports the clear defer diagnostic")
+        val src = "fn cleanup():\n    0\nfn f() -> i64:\n    val g = \\x:\n        defer:\n            cleanup()\n        x + 1\n    g(1)\n"
+        val errs = lower_errors(src, "lambda_own_defer.spl")
+        expect(errs.len()).to_be_greater_than(0)
+        val joined = errs.join("\n")
+        expect(joined).to_contain("`defer` is allowed only at the top level of a function body")
+        expect(joined).to_contain("lambda_own_defer.spl:5:")
+        expect(joined.contains("__defer_unsupported_placement__")).to_equal(false)
+        expect(joined.contains(":0:0")).to_equal(false)

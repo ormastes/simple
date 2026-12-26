@@ -2609,6 +2609,8 @@ impl MirLowering:
                             self.local_mir_type_of(init_local) ?? mir_type
                         else if self.local_is_bool(init_local):
                             self.local_mir_type_of(init_local) ?? mir_type
+                        else if self.local_is_char_v1(init_local):
+                            self.local_mir_type_of(init_local) ?? mir_type
                         else if self.local_is_tuple(init_local):
                             self.local_mir_type_of(init_local) ?? mir_type
                         else if let_type_is_unannotated and (self.local_mir_type_of(init_local) ?? MirType.unit()).kind == MirTypeKind.U64:
@@ -2695,6 +2697,8 @@ impl MirLowering:
                             # A bitfield-only word keeps the old alias: its copy
                             # SIGSEGVs on the field write (recorded in that bug doc).
                             self.bind_local(symbol_value_id, init_local)
+                            if let_type_present:
+                                self.settle_generic_let_type_v1(init_local, let_type_value)
                         else:
                             # Bug #186: array-typed place-read local-alias fix
                             # (maybe_copy_array_value, sibling to #177's struct
@@ -4113,7 +4117,9 @@ impl MirLowering:
                             match dict_type.kind:
                                 case HirTypeKind.Dict(_, slot):
                                     self.check_result_slot_payload_records(value_local, slot, "Result dict value", target.span)
-                                    dict_value = self.option_payload_for_slot_v1(assigned_expression_v1(value_kind, target.span), value_local, slot)
+                                    if slot.kind == HirTypeKind.Char:
+                                        dict_value = self.coerce_local_to_char_v1(dict_value, target.span)
+                                    dict_value = self.option_payload_for_slot_v1(assigned_expression_v1(value_kind, target.span), dict_value, slot)
                                 case _: ()
                     if op.?:
                         # Bug jit_struct_field_compound_assign_loads_zero: the
@@ -4259,6 +4265,12 @@ impl MirLowering:
                     self.builder = b_amove
                     elem_value = amove_local
                 if op.is_none():
+                    if val arr_hir = self.receiver_declared_or_result_type(base, receiver):
+                        match arr_hir.kind:
+                            case HirTypeKind.Array(arr_elem, _) | HirTypeKind.Slice(arr_elem):
+                                if arr_elem.kind == HirTypeKind.Char:
+                                    elem_value = self.coerce_local_to_char_v1(elem_value, target.span)
+                            case _: ()
                     if val float_literal = self.packed_f64_int_literal_v1(receiver, value_kind):
                         elem_value = float_literal
                     elif self.array_receiver_is_u64_v1(receiver):
@@ -5270,7 +5282,32 @@ impl MirLowering:
         when inference did not establish the expression's result type.
         doc/08_tracking/bug/optional_scalar_runtime_classified_three_becomes_none_2026-10-11.md"""
         var value = source_value
-        if source_value != None and declared != None:
+        if value != None and declared != None:
+            match declared.kind:
+                case HirTypeKind.Char:
+                    return self.lower_expr_for_char_slot_v1(value)
+                case HirTypeKind.Tuple(declared_elems):
+                    match value.kind:
+                        case HirExprKind.TupleLit(lit_elems):
+                            if lit_elems.len() == declared_elems.len():
+                                var has_char_elem = false
+                                for de in declared_elems:
+                                    if de.kind == HirTypeKind.Char:
+                                        has_char_elem = true
+                                if has_char_elem:
+                                    return self.lower_tuple_lit(lit_elems, declared_elems)
+                        case _: ()
+                case HirTypeKind.Optional(opt_char_inner):
+                    if opt_char_inner.kind == HirTypeKind.Char:
+                        match value.kind:
+                            case HirExprKind.CharLit(ch_opt):
+                                return self.emit_char_const_v1(ch_opt as i64)
+                            case HirExprKind.StringLit(s_opt, None):
+                                if val cp_opt = mir_single_scalar_code_point(s_opt):
+                                    return self.emit_char_const_v1(cp_opt)
+                            case _: ()
+                case _: ()
+        if value != None and declared != None:
             value = hir_float_collection_literal(source_value, declared)
             value = self.int_slot_value_v1(value, declared)
             value = array_literal_for_slot_v1(value, declared)

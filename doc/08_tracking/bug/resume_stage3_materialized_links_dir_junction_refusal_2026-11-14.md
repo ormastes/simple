@@ -1,5 +1,6 @@
 # resume-stage3 materialized-links consumer refuses dir-junction links (publication.parent-or-volume)
 
+Status: verification-pending
 Date: 2026-11-14
 Lane: work/release-1.0.0-mcp-local (MSVC), tips e71d18538bb / 3a99130752c
 Related: candidate_hir_typekind_escapes_codec_visitor_2026-11-14.md (#9071),
@@ -97,3 +98,48 @@ Blocks the entire MSVC stage3/stage4 resume lane on Windows hosts whose tree
 contains the t32 application directory links (i.e. every release/1.0.0
 worktree), which blocks the downstream native MCP rebuild + deploy for the
 three-client configuration work queued behind it.
+
+## 2026-12-26 Forensic Root-Cause Correction & Fix Addendum
+
+Lane: `work/win-stage3-junction` (Windows x86_64 host with `C:` temp and `D:` repo/output).
+
+### Actual root cause
+
+1. `Stage3MaterializedConsumer.PublishSnapshot` (`scripts/check/lib/bootstrap-stage3/authority.shs`)
+   does **not** republish materialized links; it is a read-only consumer whose sole
+   `PublishSnapshot` call publishes the computed git-state snapshot
+   (`STAGE3_RESULT` -> `STAGE3_OUTPUT`).
+2. `Stage3MaterializedConsumer` already validates `kind=directory` NTFS junctions
+   (`IO_REPARSE_TAG_MOUNT_POINT` = `0xA0000003`) against non-reparse targets inside
+   the repo root (volume + file index match), skips descending into them in
+   `AuditTree`, and excludes them in `Inventory`.
+3. A directory-junction parent on `STAGE3_OUTPUT` fails earlier in
+   `Parents(destination, false, held)` with `ancestor.reparse:<candidate>`, **not**
+   `publication.parent-or-volume`.
+4. `bootstrap_stage3_materialized_git_state` staged `STAGE3_RESULT` inside
+   `mktemp -d "${TMPDIR:-/tmp}/stage3-consumer.XXXXXX"`. When `${TMPDIR:-/tmp}`
+   resides on a different Windows drive letter (e.g. `C:\`) than `STAGE3_OUTPUT`
+   (e.g. `D:\`), `PublishSnapshot` hits `src.Volume != dir.Volume` and throws the
+   exact `publication.parent-or-volume` exception. Reproduced verbatim on a real
+   `src/app/t32_demo` NTFS junction + `alias_file` hardlink fixture materialized by
+   `scripts/setup/materialize-symlinks-windows.shs`.
+
+### Fix
+
+- `bootstrap_stage3_materialized_git_state` now unsets `STAGE3_RESULT` instead of
+  pointing it into `${TMPDIR:-/tmp}`.
+- When `STAGE3_RESULT` is unset, `Stage3MaterializedConsumer.Run()` stages the
+  snapshot bytes as a unique sibling file in `Path.GetDirectoryName(outputPath)`
+  only **after** `AuditTree` and `Inventory` complete, verifies `Parents()` on the
+  sibling path before exclusive `CREATE_NEW` creation, publishes via the existing
+  strict same-volume atomic `PublishSnapshot`, and cleans up the temp file on
+  failure via `DeleteFileW`.
+- `PublishSnapshot` keeps the `publication.parent-or-volume` prefix and all
+  strict checks intact while distinguishing `:parent-not-plain-directory:attrs=...`
+  from `:cross-volume:src=...:dst=...`.
+
+### Remaining blocker for closure
+
+Needs a live resumed MSVC Stage 3 replay (`resume-stage3-from-admitted.sh` after
+full Stage 2 admission) to verify end-to-end closure. The separate owner ask for
+a `--stop-after-admission` flag remains open as a workflow enhancement.

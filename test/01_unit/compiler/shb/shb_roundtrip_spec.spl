@@ -8,7 +8,7 @@ use std.spec.{describe, it, expect, step}
 use std.io_runtime.{file_read_bytes, mkdir_p, getpid}
 use compiler.shb.shb_reader.{ShbReader}
 use compiler.shb.shb_string_table.{ShbStringTable}
-use compiler.shb.shb_types.{ShbModuleInterface, ShbFnEntry, ShbParam, ShbStructEntry, ShbFieldEntry, ShbClassEntry, ShbMethodRef, ShbEnumEntry, ShbTraitEntry, ShbReexportEntry, ShbTypeLayoutEntry, ShbDependencyEntry, shb_module_interface_new, SHB_FLAG_PUB, SHB_FLAG_ASYNC}
+use compiler.shb.shb_types.{ShbModuleInterface, ShbFnEntry, ShbParam, ShbStructEntry, ShbFieldEntry, ShbClassEntry, ShbMethodRef, ShbEnumEntry, ShbTraitEntry, ShbReexportEntry, ShbTypeLayoutEntry, ShbDependencyEntry, shb_module_interface_new, SHB_FLAG_PUB, SHB_FLAG_ASYNC, SHB_FLAG_MUTABLE, SHB_FLAG_STATIC}
 use compiler.shb.shb_extractor.{shb_primitive_layouts}
 use compiler.shb.shb_writer.{shb_write}
 
@@ -23,10 +23,10 @@ fn written(name: text, iface: ShbModuleInterface) -> [u8]:
 fn full_module() -> ShbModuleInterface:
     var m = shb_module_interface_new(101, 202)
     m.functions = [ShbFnEntry(name: "add", params: [ShbParam(name: "a", type_name: "i64"), ShbParam(name: "b", type_name: "text")], return_type: "i64", flags: SHB_FLAG_PUB), ShbFnEntry(name: "load", params: [], return_type: "", flags: SHB_FLAG_PUB | SHB_FLAG_ASYNC)]
-    m.structs = [ShbStructEntry(name: "Point", fields: [ShbFieldEntry(name: "x", type_name: "f64", flags: SHB_FLAG_PUB), ShbFieldEntry(name: "y", type_name: "f32", flags: 0)], flags: SHB_FLAG_PUB)]
-    m.classes = [ShbClassEntry(name: "Counter", fields: [ShbFieldEntry(name: "value", type_name: "i64", flags: SHB_FLAG_PUB)], methods: [ShbMethodRef(name: "inc"), ShbMethodRef(name: "get")], flags: SHB_FLAG_PUB)]
+    m.structs = [ShbStructEntry(name: "Point", fields: [ShbFieldEntry(name: "x", type_name: "f64", flags: SHB_FLAG_PUB), ShbFieldEntry(name: "y", type_name: "f32", flags: 0)], methods: [ShbMethodRef(name: "scale", params: [ShbParam(name: "k", type_name: "f64")], return_type: "Point", flags: SHB_FLAG_PUB)], flags: SHB_FLAG_PUB)]
+    m.classes = [ShbClassEntry(name: "Counter", fields: [ShbFieldEntry(name: "value", type_name: "i64", flags: SHB_FLAG_PUB)], methods: [ShbMethodRef(name: "inc", params: [ShbParam(name: "by", type_name: "i64")], return_type: "", flags: SHB_FLAG_PUB | SHB_FLAG_MUTABLE), ShbMethodRef(name: "get", params: [], return_type: "i64", flags: SHB_FLAG_PUB)], flags: SHB_FLAG_PUB)]
     m.enums = [ShbEnumEntry(name: "Color", variants: ["Red", "Green"], flags: SHB_FLAG_PUB)]
-    m.traits = [ShbTraitEntry(name: "Show", methods: ["show", "debug"], flags: SHB_FLAG_PUB)]
+    m.traits = [ShbTraitEntry(name: "Show", methods: [ShbMethodRef(name: "show", params: [ShbParam(name: "fmt", type_name: "text")], return_type: "text", flags: SHB_FLAG_PUB), ShbMethodRef(name: "debug", params: [], return_type: "text", flags: SHB_FLAG_PUB | SHB_FLAG_STATIC)], flags: SHB_FLAG_PUB)]
     m.reexports = [ShbReexportEntry(symbol_name: "sort", source_module: "std.array")]
     m.type_layouts = [ShbTypeLayoutEntry(type_name: "Point", size: 16, alignment: 8, flags: 3)]
     m.dependencies = [ShbDependencyEntry(module_path: "std.text", interface_hash: -7)]
@@ -42,9 +42,9 @@ describe "the .shb string table":
         expect(table.size()).to_equal(11)
 
 describe "a written .shb file":
-    it "starts with SHB NUL, version 3.0, and a section table of 8 offsets at byte 64":
+    it "starts with SHB NUL, version 4.0, and a section table of 8 offsets at byte 64":
         val bytes = written("header", shb_module_interface_new(101, 202))
-        expect(bytes[0..6]).to_equal([83u8, 72u8, 66u8, 0u8, 3u8, 0u8])  # older files may hold offset 0 for every name, and no types
+        expect(bytes[0..6]).to_equal([83u8, 72u8, 66u8, 0u8, 4u8, 0u8])  # older files may lack text types or method signatures
         expect(bytes[8]).to_equal(101u8)
         expect(bytes[16]).to_equal(202u8)
         expect(bytes[32]).to_equal(8u8)
@@ -70,14 +70,14 @@ describe "a written .shb file":
         expect("{load.name} {load.params.len()} [{load.return_type}] {load.flags}").to_equal("load 0 [] 3")
         step("Structs and classes")
         val s = m.structs[0]
-        expect("{s.name} {s.fields[0].name}:{s.fields[0].type_name}:{s.fields[0].flags} {s.fields[1].name}:{s.fields[1].type_name}:{s.fields[1].flags} {s.flags}").to_equal("Point x:f64:1 y:f32:0 1")
+        expect("{s.name} {s.fields[0].name}:{s.fields[0].type_name}:{s.fields[0].flags} {s.fields[1].name}:{s.fields[1].type_name}:{s.fields[1].flags} {s.methods[0].name}({s.methods[0].params[0].name}:{s.methods[0].params[0].type_name})->{s.methods[0].return_type} {s.flags}").to_equal("Point x:f64:1 y:f32:0 scale(k:f64)->Point 1")
         val c = m.classes[0]
-        expect("{c.name} {c.fields[0].name}:{c.fields[0].type_name} {c.methods[0].name} {c.methods[1].name} {c.flags}").to_equal("Counter value:i64 inc get 1")
+        expect("{c.name} {c.fields[0].name}:{c.fields[0].type_name} {c.methods[0].name}({c.methods[0].params[0].name}:{c.methods[0].params[0].type_name}):{c.methods[0].flags} {c.methods[1].name}()->{c.methods[1].return_type}:{c.methods[1].flags} {c.flags}").to_equal("Counter value:i64 inc(by:i64):9 get()->i64:1 1")
         step("Enums, traits and reexports")
         expect(m.enums[0].name).to_equal("Color")
         expect(m.enums[0].variants).to_equal(["Red", "Green"])
         expect(m.traits[0].name).to_equal("Show")
-        expect(m.traits[0].methods).to_equal(["show", "debug"])
+        expect("{m.traits[0].methods[0].name}({m.traits[0].methods[0].params[0].name}:{m.traits[0].methods[0].params[0].type_name})->{m.traits[0].methods[0].return_type} {m.traits[0].methods[1].name}()->{m.traits[0].methods[1].return_type}:{m.traits[0].methods[1].flags}").to_equal("show(fmt:text)->text debug()->text:17")
         expect(m.reexports[0].symbol_name + " " + m.reexports[0].source_module).to_equal("sort std.array")
         step("Type layouts and dependencies")
         val l = m.type_layouts[0]

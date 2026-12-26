@@ -151,11 +151,11 @@ val _SECTOR: i64 = 512
 # disk, and nobody was told that its change is made. A disk that lost a sector
 # later looks the same, so whoever drops the line says so (_wal_dropped). The hole
 # begins with the line or a sector and ends with a sector or the file, and no
-# other line stood behind it; other zeros are damage to a confirmed line. Not
-# seen: a hole over the end of the line before that also begins in or before its
-# "TX|<length>|". Both lines are then dropped, and that is said as well. Refused
-# although nobody was told of its change: a frame whose sync failed, with its VOID
-# line, when a hole then covers the end of the frame.
+# other line stood behind it; other zeros are damage to a confirmed line. A hole
+# over the end of an earlier line joins two lines; even when it also covers that
+# line's "TX|<length>|" prefix, the trailing length of the following frame, any
+# embedded "TX|" after `start`, or a trailing "\0VOID\n" detects the join and
+# refuses the log instead of dropping confirmed changes.
 fn _wal_torn_at(wal_path: text) -> i64:
     val size = _file_bytes(wal_path)
     # Only as much of the end as holds the last line.
@@ -189,17 +189,29 @@ fn _wal_torn_at(wal_path: text) -> i64:
             if val Some(line) = _file_text_from(wal_path, from + start, last - start):
                 if _wal_frame_ops(line).is_some():
                     return -1
+        val line_len = last + 1 - start
+        val trailer_whole = _wal_trailer_whole(wal_path, from, bytes, start, last)
+        if trailer_whole > 0 and line_len != trailer_whole:
+            return _WAL_ZEROED
+        if _wal_has_embedded_tx(bytes, start, last) or _wal_ends_with_void(bytes, start, last):
+            return _WAL_ZEROED
         val head = (_file_text_from(wal_path, from + start, if last - start < 24: last - start else: 24) ?? "").split("|")
         if head.len() >= 3 and head[0] == "TX":
             if val Some(length) = _pdb_v2_decimal_length(head[1]):
-                # TX|<length>|<64 digits>|<payload> and the end of the line.
-                val whole = head[1].byte_len() + length + 70
+                # TX|<length>|<64 digits>|<payload>[|<length>] and the end of the line.
+                val whole_v2 = head[1].byte_len() + length + 70
+                val whole_v3 = whole_v2 + head[1].byte_len() + 1
                 # Zeros over the end of a line hide that another one follows.
-                if last + 1 - start > whole:
-                    return _WAL_ZEROED
-                # Cut short, whatever it holds; the caller sees that by its end.
-                if bytes[last] != 10 and last + 1 - start < whole:
-                    return -1
+                if bytes[last] == 10:
+                    val expected = if trailer_whole > 0: whole_v3 else: whole_v2
+                    if line_len > expected:
+                        return _WAL_ZEROED
+                else:
+                    if line_len > whole_v3:
+                        return _WAL_ZEROED
+                    # Cut short, whatever it holds; the caller sees that by its end.
+                    if line_len < whole_v2:
+                        return -1
         # One hole excuses every other zero of the line: it was not on the disk
         # as a whole, and what else is wrong with it does not matter.
         # Zeros from the beginning of the line may begin inside a sector.
@@ -207,6 +219,40 @@ fn _wal_torn_at(wal_path: text) -> i64:
             return from + start
         return _WAL_ZEROED
     -1
+
+# Reads a trailing `|<length>` from bytes[start..last] (where bytes[last] == 10).
+# Returns the total line length (including "\n") of a 5-part TX frame, or -1.
+fn _wal_trailer_whole(wal_path: text, from: i64, bytes: [u8], start: i64, last: i64) -> i64:
+    if bytes[last] != 10 or last <= start + 2:
+        return -1
+    var bar = last - 1
+    var digits: i64 = 0
+    while bar > start and digits < 10 and bytes[bar] >= 48 and bytes[bar] <= 57:
+        bar = bar - 1
+        digits = digits + 1
+    if digits == 0 or bytes[bar] != 124:
+        return -1
+    val tail_len_text = _file_text_from(wal_path, from + bar + 1, digits) ?? ""
+    if val Some(length) = _pdb_v2_decimal_length(tail_len_text):
+        return length + 2 * digits + 71
+    -1
+
+# A valid TX frame never contains "TX|" after its own beginning because "|" in
+# payloads is escaped as "%7C". Finding "TX|" after `start` proves a second
+# frame starts inside this line (two lines were joined by zeros over "\n").
+fn _wal_has_embedded_tx(bytes: [u8], start: i64, last: i64) -> bool:
+    var at = start + 1
+    while at + 2 <= last:
+        if bytes[at] == 84 and bytes[at + 1] == 88 and bytes[at + 2] == 124:
+            return true
+        at = at + 1
+    false
+
+# Zeros over the newline before a VOID line join the frame with VOID\n.
+fn _wal_ends_with_void(bytes: [u8], start: i64, last: i64) -> bool:
+    last - start >= 5 and bytes[last] == 10 and bytes[last - 1] == 68 and
+        bytes[last - 2] == 73 and bytes[last - 3] == 79 and bytes[last - 4] == 86 and
+        bytes[last - 5] == 0
 
 # The bytes from `begin` to before `behind` can be what a disk did not write.
 fn _is_hole(begin: i64, behind: i64, size: i64) -> bool:
@@ -623,7 +669,10 @@ class PureDatabase:
             return _wal_refused(wal_path, _wal_last_line(wal_path))
         if tail != "":
             # Longer than a whole frame, so not cut short: its end is damaged.
-            if _wal_frame_ops(tail.slice(0, tail.byte_len() - 1)).is_some():
+            # A trailing "|" right after a 4-part frame is a 5-part frame cut
+            # before its trailer, not a corrupted newline of a 4-part frame.
+            val before_end = tail.slice(0, tail.byte_len() - 1)
+            if not (tail.ends_with("|") and before_end.split("|").len() == 4) and _wal_frame_ops(before_end).is_some():
                 return _wal_refused(wal_path, complete + 1)
             self._needs_image = true
         if dropped < self._wal_bytes:

@@ -1,0 +1,272 @@
+"""
+## Purpose and audience
+Purpose: Reproducer for `ftp_download_file_without_size_has_no_limit_2026-12-24` — verifies
+that `ftp_download_file_limited` enforces a caller-provided max-bytes limit even when the
+FTP server reports no SIZE (including streaming servers), cleans up `.ftp-part-*`, and
+leaves existing local files untouched on failure.
+"""
+# @req: REQ-SIMPLEOS-ADV-FTP
+# @cover src/lib/nogc_async_mut/ftp/client_files.spl
+
+use std.spec.*
+use std.common.text_bytes.{bytes_to_text, text_to_bytes}
+use std.nogc_async_mut.ftp.client.{FtpClient}
+use std.nogc_async_mut.ftp.client_files.{
+    FTP_DEFAULT_MAX_DOWNLOAD_BYTES, ftp_download_file, ftp_download_file_limited
+}
+use std.nogc_async_mut.io.driver.{TcpPeerProbe, probe_tcp_peer}
+use std.nogc_sync_mut.fs_driver.error.{FsError, errno_of}
+use std.nogc_sync_mut.io.dir_ops.{dir_list, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read_text, file_write_text, secure_temp_dir}
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+
+fn _has_input(stream: TcpStream) -> bool:
+    match probe_tcp_peer(stream.fd):
+        case TcpPeerProbe.Alive: false
+        case _: true
+
+# Minimal single-threaded loopback FTP server driven from client.cancelled().
+class LimitFakeFtp:
+    listener: TcpListener
+    control: [TcpStream]
+    passive: [TcpListener]
+    data: [TcpStream]
+    typed: text
+    offers: text
+    report_size: i64             # >= 0 replies 213 <size>; < 0 refuses SIZE
+    payload: text
+    stream_forever: bool
+    stream_chunks_sent: i64
+
+    static fn new(report_size: i64, payload: text, stream_forever: bool) -> LimitFakeFtp:
+        val offers = if report_size >= 0: " EPSV\r\n SIZE" else: " EPSV"
+        LimitFakeFtp(
+            listener: TcpListener.bind("127.0.0.1:0").unwrap(),
+            control: [], passive: [], data: [], typed: "",
+            offers: offers, report_size: report_size, payload: payload,
+            stream_forever: stream_forever, stream_chunks_sent: 0
+        )
+
+    fn addr() -> text:
+        self.listener.local_addr().unwrap()
+
+    me say(line: text):
+        if self.control.len() > 0:
+            self.control[0].write_all(text_to_bytes("{line}\r\n"))
+
+    me close_all():
+        for s in self.data:
+            s.close()
+        self.data = []
+        for l in self.passive:
+            l.close()
+        self.passive = []
+        for c in self.control:
+            c.close()
+        self.control = []
+        self.listener.close()
+
+    me open_port() -> i64:
+        for s in self.data:
+            s.close()
+        self.data = []
+        for l in self.passive:
+            l.close()
+        val waiting = TcpListener.bind("127.0.0.1:0").unwrap()
+        self.passive = [waiting]
+        waiting.local_addr().unwrap().split(":")[1].to_int() ?? 0
+
+    me serve():
+        if self.control.len() == 0:
+            match self.listener.accept_timeout(1):
+                case Err(_): return
+                case Ok(stream):
+                    self.control = [stream]
+                    self.say("220 limit-fake")
+        if self.passive.len() > 0 and self.data.len() == 0:
+            match self.passive[0].accept_timeout(1):
+                case Err(_): pass
+                case Ok(stream):
+                    self.data = [stream]
+                    self.passive[0].close()
+                    self.passive = []
+        if self.stream_forever and self.data.len() > 0:
+            val chunk = text_to_bytes("A".repeat(4096))
+            match self.data[0].write(chunk):
+                case Ok(n):
+                    if n > 0:
+                        self.stream_chunks_sent = self.stream_chunks_sent + 1
+                case Err(_):
+                    self.data[0].close()
+                    self.data = []
+                    self.say("426 aborted")
+        if self.control.len() > 0 and _has_input(self.control[0]):
+            match self.control[0].read(4096):
+                case Err(_): return
+                case Ok(part):
+                    if part.len() == 0:
+                        return
+                    self.typed = self.typed + bytes_to_text(part)
+        val lines = self.typed.split("\r\n")
+        self.typed = lines[lines.len() - 1]
+        for i in 0..lines.len() - 1:
+            self.answer(lines[i])
+
+    me answer(line: text):
+        val verb = line.split(" ")[0]
+        match verb:
+            case "USER": self.say("331 password")
+            case "PASS": self.say("230 in")
+            case "FEAT": self.say("211-Features:\r\n{self.offers}\r\n211 End")
+            case "TYPE": self.say("200 binary")
+            case "PWD": self.say("257 \"/\" is current")
+            case "NOOP": self.say("200 ok")
+            case "QUIT": self.say("221 bye")
+            case "SIZE":
+                if self.report_size >= 0:
+                    self.say("213 {self.report_size}")
+                else:
+                    self.say("502 SIZE unsupported")
+            case "EPSV":
+                val port = self.open_port()
+                self.say("229 Extended (|||{port}|)")
+            case "RETR":
+                if self.passive.len() > 0 and self.data.len() == 0:
+                    match self.passive[0].accept_timeout(50):
+                        case Err(_): pass
+                        case Ok(stream):
+                            self.data = [stream]
+                            self.passive[0].close()
+                            self.passive = []
+                self.say("150 go")
+                if not self.stream_forever and self.data.len() > 0:
+                    if self.payload != "":
+                        self.data[0].write_all(text_to_bytes(self.payload))
+                    self.data[0].close()
+                    self.data = []
+                    self.say("226 sent")
+            case _: self.say("502 unknown")
+
+fn _connected_client(server: LimitFakeFtp) -> FtpClient:
+    val client = FtpClient.unconnected(server.addr(), 5000)
+    client.cancelled = \:
+        server.serve()
+        false
+    client.begin_connect().unwrap()
+    client._wait().unwrap()
+    client.login("u", "p").unwrap()
+    client
+
+fn _has_temp_part(dir_path: text) -> bool:
+    for name in dir_list(dir_path):
+        if name.starts_with(".ftp-part-"):
+            return true
+    false
+
+describe "ftp_download_file_limited":
+    it "rejects a negative byte limit with InvalidArg before opening a transfer":
+        val server = LimitFakeFtp.new(-1, "hello", false)
+        val client = _connected_client(server)
+        val tmp = secure_temp_dir("/tmp", "ftp-lim-neg-").unwrap()
+        val dst = "{tmp}/out.bin"
+        val res = ftp_download_file_limited(client, "/f", dst, true, -1)
+        expect(res.is_err()).to_equal(true)
+        expect(errno_of(res.unwrap_err())).to_equal(errno_of(FsError.InvalidArg))
+        expect(file_exists(dst)).to_equal(false)
+        client.close()
+        server.close_all()
+        dir_remove_all(tmp)
+
+    it "stops with TooLarge when server omits SIZE and sends more than max_bytes":
+        val server = LimitFakeFtp.new(-1, "X".repeat(200), false)
+        val client = _connected_client(server)
+        val tmp = secure_temp_dir("/tmp", "ftp-lim-over-").unwrap()
+        val dst = "{tmp}/out.bin"
+        val res = ftp_download_file_limited(client, "/big", dst, true, 64)
+        expect(res.is_err()).to_equal(true)
+        expect(errno_of(res.unwrap_err())).to_equal(errno_of(FsError.TooLarge))
+        expect(client.last_error()).to_contain("64 bytes")
+        expect(file_exists(dst)).to_equal(false)
+        expect(_has_temp_part(tmp)).to_equal(false)
+        client.close()
+        server.close_all()
+        dir_remove_all(tmp)
+
+    it "aborts an unbounded streaming server without SIZE and keeps existing local file intact":
+        val server = LimitFakeFtp.new(-1, "", true)
+        val client = _connected_client(server)
+        val tmp = secure_temp_dir("/tmp", "ftp-lim-inf-").unwrap()
+        val dst = "{tmp}/existing.txt"
+        expect(file_write_text(dst, "keep-me")).to_equal(true)
+        val res = ftp_download_file_limited(client, "/endless", dst, true, 8192)
+        expect(res.is_err()).to_equal(true)
+        expect(errno_of(res.unwrap_err())).to_equal(errno_of(FsError.TooLarge))
+        expect(file_read_text(dst)).to_equal("keep-me")
+        expect(_has_temp_part(tmp)).to_equal(false)
+        client.close()
+        server.close_all()
+        dir_remove_all(tmp)
+
+    it "succeeds when server omits SIZE and sends exactly max_bytes":
+        val server = LimitFakeFtp.new(-1, "exact-bytes", false)
+        val client = _connected_client(server)
+        val tmp = secure_temp_dir("/tmp", "ftp-lim-eq-").unwrap()
+        val dst = "{tmp}/exact.txt"
+        val res = ftp_download_file_limited(client, "/exact", dst, true, 11)
+        expect(res.is_ok()).to_equal(true)
+        expect(res.unwrap()).to_equal(11)
+        expect(file_read_text(dst)).to_equal("exact-bytes")
+        expect(_has_temp_part(tmp)).to_equal(false)
+        client.close()
+        server.close_all()
+        dir_remove_all(tmp)
+
+    it "allows empty file at max_bytes 0 and rejects 1-byte file at max_bytes 0":
+        val empty_srv = LimitFakeFtp.new(-1, "", false)
+        val empty_cli = _connected_client(empty_srv)
+        val tmp = secure_temp_dir("/tmp", "ftp-lim-zero-").unwrap()
+        val dst_ok = "{tmp}/empty.bin"
+        val ok_res = ftp_download_file_limited(empty_cli, "/empty", dst_ok, true, 0)
+        expect(ok_res.is_ok()).to_equal(true)
+        expect(ok_res.unwrap()).to_equal(0)
+        empty_cli.close()
+        empty_srv.close_all()
+
+        val one_srv = LimitFakeFtp.new(-1, "z", false)
+        val one_cli = _connected_client(one_srv)
+        val dst_bad = "{tmp}/one.bin"
+        val bad_res = ftp_download_file_limited(one_cli, "/one", dst_bad, true, 0)
+        expect(bad_res.is_err()).to_equal(true)
+        expect(errno_of(bad_res.unwrap_err())).to_equal(errno_of(FsError.TooLarge))
+        expect(file_exists(dst_bad)).to_equal(false)
+        one_cli.close()
+        one_srv.close_all()
+        dir_remove_all(tmp)
+
+    it "rejects immediately with TooLarge when server SIZE exceeds max_bytes":
+        val server = LimitFakeFtp.new(500, "Y".repeat(500), false)
+        val client = _connected_client(server)
+        val tmp = secure_temp_dir("/tmp", "ftp-lim-size-").unwrap()
+        val dst = "{tmp}/sized.bin"
+        val res = ftp_download_file_limited(client, "/sized", dst, true, 100)
+        expect(res.is_err()).to_equal(true)
+        expect(errno_of(res.unwrap_err())).to_equal(errno_of(FsError.TooLarge))
+        expect(file_exists(dst)).to_equal(false)
+        expect(_has_temp_part(tmp)).to_equal(false)
+        client.close()
+        server.close_all()
+        dir_remove_all(tmp)
+
+    it "preserves backwards-compatible ftp_download_file with a positive default cap":
+        expect(FTP_DEFAULT_MAX_DOWNLOAD_BYTES > 0).to_equal(true)
+        val server = LimitFakeFtp.new(-1, "compat-ok", false)
+        val client = _connected_client(server)
+        val tmp = secure_temp_dir("/tmp", "ftp-lim-compat-").unwrap()
+        val dst = "{tmp}/compat.txt"
+        val res = ftp_download_file(client, "/compat", dst, true)
+        expect(res.is_ok()).to_equal(true)
+        expect(res.unwrap()).to_equal(9)
+        expect(file_read_text(dst)).to_equal("compat-ok")
+        client.close()
+        server.close_all()
+        dir_remove_all(tmp)

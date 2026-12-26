@@ -12,6 +12,7 @@ use std.nogc_sync_mut.io.crypto_sffi.random_hex
 use std.common.crypto.constant_time.{constant_time_compare}
 use std.nogc_sync_mut.security.ssod.ssod_secrets_v1.{ssod_refresh_shared_v1, ssod_secret_digest_v1}
 use std.nogc_sync_mut.security.ssod.ssod_tables_v1.{RefreshFamilyRecordV1, SsodFamilyTableV1, SsodLimitsV1, SsodLinesV1, SsodSessionTableV1, ssod_small_limits_v1}
+use std.nogc_sync_mut.security.ssod.operation_ends_v1.{OperationEndsV1}
 use std.common.contracts.security.authority_v1.{
     AuthenticatedSessionV1,
     DeviceId,
@@ -35,6 +36,13 @@ val _MAX_LINKS: i64 = 4096
 pub val SSOD_MAX_OPERATIONS_V1: i64 = 65536
 # How the error of lookup_idempotent_op begins then.
 pub val SSOD_LEDGER_FULL_V1 = "SSOD_LEDGER_FULL"
+# So long an operation is remembered at least, as a revocation is: a repeat after a
+# weekend is still recognised.
+val _OPERATION_SEC: i64 = 604800
+# The longest lease that is accepted, 366 days. A longer one would hold its row for ever.
+pub val SSOD_MAX_LEASE_MS_V1: i64 = 31622400000
+# So many ended operations go at a time, so that no request waits for all of them.
+val _OPERATIONS_AT_ONCE: i64 = 256
 
 # Between December 2026, before the first release of this server, and the year
 # 9999. A clock that was never set would make tokens of any age valid again, and
@@ -146,6 +154,12 @@ pub class AuthorityStoreV1:
     revoked_until: Dict<text, i64>
     revoked_fingerprints: [text]
     operation_ledger: Dict<text, text>
+    # When each of them ends, in time_without_steps_v1. One without an end is from
+    # before there were ends, or from a store that never saw a clock, and stays.
+    operation_ends: OperationEndsV1
+    # The database has, or gets with the next save, rows that an older ssod cannot read.
+    @allow(primitive_api)  # Yes or no; the row "meta" says it.
+    timed_rows: bool
     # Keys of the database rows that differ from the saved ones. Every change
     # of a field above must mark its row, or it is not saved.
     changed: Dict<text, bool>
@@ -210,6 +224,8 @@ pub class AuthorityStoreV1:
             revoked_until: {},
             revoked_fingerprints: [],
             operation_ledger: {},
+            operation_ends: OperationEndsV1.new(),
+            timed_rows: false,
             changed: {},
             lasting: true,
             clock_seen_sec: 0,
@@ -244,6 +260,8 @@ pub class AuthorityStoreV1:
         self.revoked_until = {}
         self.revoked_fingerprints = []
         self.operation_ledger = {}
+        self.operation_ends = OperationEndsV1.new()
+        self.timed_rows = false
         self.changed.clear()
         self.lasting = true
         self.clock_seen_sec = 0
@@ -522,6 +540,16 @@ pub class AuthorityStoreV1:
             return Err("unknown session")
         Ok(_copy_session_snapshot_v1(self.session_rows.at(session_id)))
 
+    # Whether `session` is live. The caller's copy can predate a revocation; what is
+    # held here decides.
+    @allow(primitive_api)  # Yes or no; Unix seconds.
+    pub fn holds_session_v1(session: AuthenticatedSessionV1, generation: i64, now_sec: i64) -> bool:
+        if not self.session_rows.contains_key(session.session_id.value):
+            return false
+        val live = self.session_rows.at(session.session_id.value)
+        session.is_active_at(now_sec * 1000, generation, self.policy_revision) and live.principal.value == session.principal.value and
+            live.expires_at_ms == session.expires_at_ms and live.is_active_at(now_sec * 1000, generation, self.policy_revision)
+
     # SSOD sessions use a fresh 128-bit opaque suffix. The caller receives
     # the proposed row for signing; only this owner can publish it, after the
     # synchronous preflight succeeds. Ordinary create_session keeps its ABI.
@@ -738,7 +766,36 @@ pub class AuthorityStoreV1:
             return Err("idempotent operation_id reused with different intent digest")
         Ok(Some(result_id))
 
+    # Forgets operations that have ended, some at a time: a server calls it with
+    # every request. Without one that has ended it looks at a single number.
+    pub me drop_ended_operations_v1():
+        if self.clock_seen_sec == 0: return
+        for op_id in self.operation_ends.take_ended(self.time_without_steps_v1(self.clock_seen_sec), _OPERATIONS_AT_ONCE):
+            self.operation_ledger.remove(op_id)
+            self.mark_v1("timed/" + op_id)
+
+    # A recorded operation was given a lease of that length from now on: it is
+    # remembered at least until the lease has ended.
+    @allow(primitive_api)  # Milliseconds, as max_lease_ms of the intent.
+    pub me renew_operation_v1(op_id: text, lease_ms: i64):
+        if not self.operation_ends.has(op_id): return
+        val before = self.operation_ends.end_of(op_id)
+        self.operation_ends.extend(op_id, self._operation_end(lease_ms))
+        if self.operation_ends.end_of(op_id) != before: self.mark_v1("timed/" + op_id)
+
+    fn _operation_end(lease_ms: i64) -> i64:
+        val lease_sec = (lease_ms + 999) / 1000
+        self.time_without_steps_v1(self.clock_seen_sec) + SSOD_CLOCK_BACK_SEC_V1 +
+            (if lease_sec > _OPERATION_SEC: lease_sec else: _OPERATION_SEC)
+
     pub me record_idempotent_op(op_id: text, intent_digest: text, result_id: text):
+        self.record_leased_op_v1(op_id, intent_digest, result_id, 0)
+
+    # The same for an operation with a lease of that length, which is not negative
+    # and at most SSOD_MAX_LEASE_MS_V1. The lease counts from the time that the store
+    # has seen, so a program with long leases shows it the clock first.
+    @allow(primitive_api)  # Milliseconds, as max_lease_ms of the intent.
+    pub me record_leased_op_v1(op_id: text, intent_digest: text, result_id: text, lease_ms: i64):
         val known = self.operation_ledger.contains_key(op_id)
         self.operation_ledger[op_id] = "{intent_digest}|{result_id}"
         val count = self.operation_ledger.len() as i64
@@ -747,4 +804,11 @@ pub class AuthorityStoreV1:
         if not known and count * 4 >= SSOD_MAX_OPERATIONS_V1 * 3 and count % 1024 == 0:
             self.note_v1("operations-high", "", "{count} of at most {SSOD_MAX_OPERATIONS_V1} operations are recorded")
             eprint("authority store: {count} operations are recorded; at {SSOD_MAX_OPERATIONS_V1} every new one is refused")
-        self.mark_v1("operation/" + op_id)
+        # One that was recorded without an end keeps its row as it is.
+        if self.clock_seen_sec > 0 and (not known or self.operation_ends.has(op_id)):
+            self.operation_ends.extend(op_id, self._operation_end(lease_ms))
+            # In one save with the row.
+            if not self.timed_rows:
+                self.timed_rows = true
+                self.mark_v1("meta")
+        self.mark_v1((if self.operation_ends.has(op_id): "timed/" else: "operation/") + op_id)

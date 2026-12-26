@@ -528,34 +528,17 @@ fn _glob_match(pattern: text, value: text) -> bool:
 var global_registry: AspectRegistry? = None
 var global_weaver: AspectWeaver? = None
 
-# Seal the global registry so that disable_unsafe and unregister_unsafe become no-ops.
-# Called by init_aop after security aspects have been registered.
-# Not pub — only the init path may seal the registry.
-fn _seal_registry():
-    if global_registry.is_some():
-        match global_registry:
-            case Some(reg):
-                var sealed_reg = reg
-                sealed_reg.sealed = true
-                global_registry = Some(sealed_reg)
-            case None:
-                pass_do_nothing
-
 pub fn init_aop(config: AopConfig):
-    # SECURITY: only initialize once. Re-initialization would wipe all registered security aspects.
-    if global_registry.is_some():
+    # SECURITY: only initialize once. The seal is the mark: nothing else sets it,
+    # and a registry that exists only because something registered early still
+    # has to be sealed. What was registered before stays.
+    var reg = get_registry()
+    if reg.sealed:
         return
-    # SECURITY: a global write is not visible to callees until return — build
-    # local, publish once. Routing through get_registry()/_seal_registry() here
-    # made them observe the stale `None`, so the registry was never sealed and
-    # security aspects stayed removable.
-    var reg = AspectRegistry.empty()
-    global_registry = Some(reg)
-    global_weaver = Some(AspectWeaver.with_registry(reg))
-    # Seal after creation so security aspects registered immediately after cannot be removed.
-    var sealed_reg = reg
-    sealed_reg.sealed = true
-    global_registry = Some(sealed_reg)
+    # SECURITY: a global write is not visible to callees until return — change a
+    # local registry, publish once. Sealed, security aspects cannot be removed.
+    reg.sealed = true
+    _publish_registry(reg)
 
 pub fn get_registry() -> AspectRegistry:
     if global_registry.is_none():
@@ -571,11 +554,21 @@ pub fn get_weaver() -> AspectWeaver:
         case Some(weaver): weaver
         case None: AspectWeaver.with_registry(get_registry())
 
+# get_registry() hands out a copy, and the shared weaver holds one of its own:
+# change a local registry, then publish it to both.
+fn _publish_registry(reg: AspectRegistry):
+    global_registry = Some(reg)
+    global_weaver = Some(AspectWeaver.with_registry(reg))
+
 pub fn register_aspect(aspect: Aspect):
-    get_registry().register(aspect)
+    var reg = get_registry()
+    reg.register(aspect)
+    _publish_registry(reg)
 
 pub fn register_around_advice(adv: AroundAdvice):
-    get_registry().register_around(adv)
+    var reg = get_registry()
+    reg.register_around(adv)
+    _publish_registry(reg)
 
 pub fn wrap_call<T>(name: text, func: fn() -> T) -> Result<T, text>:
     get_weaver().wrap(JoinPoint.FunctionCall(name), func)

@@ -2066,6 +2066,9 @@ fn convert_flat_pattern(pat_eid: i64) -> Pattern:
 fn defer_unsupported_marker(span: Span) -> Stmt:
     Stmt(kind: StmtKind.Expr(Expr(kind: ExprKind.Ident("__defer_unsupported_placement__"), span: span)), span: span)
 
+fn errdefer_unsupported_marker(span: Span) -> Stmt:
+    Stmt(kind: StmtKind.Expr(Expr(kind: ExprKind.Ident("__errdefer_unsupported__"), span: span)), span: span)
+
 # Per-function stack of pending top-level `defer` replay statements, in
 # encounter (registration) order. Reset/saved-and-restored around each
 # `convert_decl_fn` call so nested function-like conversions (if any reuse
@@ -2189,8 +2192,8 @@ fn defer_try_replay(operand: Expr, expr_id: i64, span: Span) -> Expr:
 pub fn convert_flat_stmt_in_list(idx: i64, is_top_level: bool) -> [Stmt]:
     val tag = stmt_get_tag(idx)
     if tag == STMT_DEFER:
+        val d_span = flat_stmt_span(idx)
         if is_top_level:
-            val d_span = make_span()
             val d_body = stmt_get_body(idx)
             if d_body.len() > 0:
                 # Block-form `defer:` -- convert each body statement (in its
@@ -2208,21 +2211,23 @@ pub fn convert_flat_stmt_in_list(idx: i64, is_top_level: bool) -> [Stmt]:
                 g_pending_defers.push(d_group)
             else:
                 val d_expr = convert_flat_expr(stmt_get_expr(idx))
-                g_pending_defers.push([Stmt(kind: StmtKind.Expr(d_expr), span: d_span)])
+                val d_expr_span = if d_expr.span.line > 0: d_expr.span else: d_span
+                g_pending_defers.push([Stmt(kind: StmtKind.Expr(d_expr), span: d_expr_span)])
             return [defer_state_assign(g_pending_defers.len() - g_pending_defer_base, d_span)]
         else:
-            return [defer_unsupported_marker(make_span())]
+            return [defer_unsupported_marker(d_span)]
     elif tag == STMT_ERRDEFER:
         # errdefer (run-only-on-error) semantics are not implemented on the
         # native path at all yet — refuse loudly everywhere, top-level or not.
-        return [defer_unsupported_marker(make_span())]
+        return [errdefer_unsupported_marker(flat_stmt_span(idx))]
     elif tag == STMT_RETURN:
         if g_pending_defers.len() == g_pending_defer_base:
             return [convert_flat_stmt(idx)]
+        val ret_span = flat_stmt_span(idx)
         val expression_id = stmt_get_expr(idx)
         if expression_id >= 0:
-            return defer_return_replay(convert_flat_expr(expression_id), idx, make_span())
-        return defer_return_replay(None, idx, make_span())
+            return defer_return_replay(convert_flat_expr(expression_id), idx, ret_span)
+        return defer_return_replay(None, idx, ret_span)
     else:
         return [convert_flat_stmt(idx)]
 
@@ -2567,12 +2572,14 @@ fn convert_flat_stmt(idx: i64) -> Stmt:
             ))
             mi = mi + 1
         return Stmt(kind: StmtKind.Expr(Expr(kind: ExprKind.MatchCase(m_scrut, m_arms), span: span)), span: span)
-    elif tag == STMT_DEFER or tag == STMT_ERRDEFER:
+    elif tag == STMT_DEFER:
         # Defensive catch-all: any call site that didn't route through
         # `convert_flat_stmt_in_list` (see above) — e.g. a future/unaudited
         # nested-body loop — must never silently drop a defer. Refuse loudly
         # instead of falling through to the generic NilLit no-op below.
         return defer_unsupported_marker(span)
+    elif tag == STMT_ERRDEFER:
+        return errdefer_unsupported_marker(span)
     else:
         # Generic "we don't know what this stmt node kind is" fallback --
         # mirrors the convert_flat_expr fallback above; see
@@ -2777,10 +2784,10 @@ fn convert_decl_fn(idx: i64) -> ParserFunction:
                                 replay_index = replay_index + 1
                         case _:
                             stmts.push(cleanup_if)
-                            stmts.push(defer_unsupported_marker(make_span()))
+                            stmts.push(defer_unsupported_marker(tail.span))
                 else:
                     stmts.push(cleanup_if)
-                    stmts.push(defer_unsupported_marker(make_span()))
+                    stmts.push(defer_unsupported_marker(span))
             else:
                 stmts.push(cleanup_if)
                 for statement in defer_replay_stmts(span):

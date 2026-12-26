@@ -1,0 +1,105 @@
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+# @cover src/compiler/70.backend/backend/interpreter_places.spl
+# @cover src/compiler/70.backend/backend/interpreter.spl
+# @cover src/compiler/70.backend/backend/interpreter_optional.spl
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# @cover src/compiler/70.backend/backend/env.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Interpreter rejects unchecked `list` elements at every typed scalar place
+
+Reproducer for `interpreter_list_element_unchecked_at_typed_place_2026-12-24`:
+a `list` element has no static scalar kind, so the self-hosted HIR interpreter
+must check the runtime value at declared bindings, typed parameters, struct/class
+fields, typed variable assignments (`s = d[0]`), and compound assignments
+(`s += e`, `s = s + e`).
+"""
+
+use std.spec.{describe, it, expect, step}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.{BackendResult, Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn tp_run(source: text) -> text:
+    val ast = parse_full_frontend(source, "tp.spl", "tp", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("tp.spl")
+    val hir = hir_lowering.lower_module(ast)
+    for error in hir_lowering.errors:
+        return "hir: " + error.message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): "ok:" + s
+        case Ok(BackendResult.Value(Value.Int(n))): "ok:{n}"
+        case Ok(_): "ok:other"
+        case Err(e): "err:" + e.message
+
+val TP_HEADER = "struct Pt:\n    x: i64\nstruct FlagBox:\n    b: bool\nclass Holder:\n    n: i64\nfn take_i64(x: i64) -> i64:\n    x\nfn take_bool(b: bool) -> bool:\n    b\nfn take_f64(f: f64) -> f64:\n    f\n"
+
+describe "Typed scalar places reject wrong-kind list elements":
+    it "stops on a typed binding initialized from a list element":
+        step("Declared i64 binding rejects float, bool, text, list, struct, and nil")
+        for elem in ["4.5", "true", "\"ab\"", "[1, 2]", "Pt(x: 7)"]:
+            val src = TP_HEADER + "fn run(d: list) -> text:\n    val n: i64 = d[0]\n    \"\{n\}\"\nfn main() -> text:\n    run([" + elem + "])\n"
+            expect(tp_run(src)).to_contain("is declared as i64")
+        val i_nil = TP_HEADER + "fn run(d: list) -> text:\n    val n: i64 = d[0]\n    \"\{n\}\"\nfn main() -> text:\n    run([nil])\n"
+        expect(tp_run(i_nil)).to_equal("err:unwrap called on None")
+        step("Declared bool binding rejects integer and nil")
+        val b_int = TP_HEADER + "fn run(d: list) -> text:\n    val b: bool = d[0]\n    \"\{b\}\"\nfn main() -> text:\n    run([5])\n"
+        expect(tp_run(b_int)).to_contain("is declared as bool")
+        val b_nil = TP_HEADER + "fn run(d: list) -> text:\n    val b: bool = d[0]\n    \"\{b\}\"\nfn main() -> text:\n    run([nil])\n"
+        expect(tp_run(b_nil)).to_equal("err:unwrap called on None")
+        step("Declared f64 binding rejects bool")
+        val f_bool = TP_HEADER + "fn run(d: list) -> text:\n    val f: f64 = d[0]\n    \"\{f\}\"\nfn main() -> text:\n    run([true])\n"
+        expect(tp_run(f_bool)).to_equal("err:exit")
+
+    it "stops on a typed parameter receiving a wrong-kind list element":
+        step("i64 parameter rejects float, bool, list, struct, and nil")
+        for elem in ["4.5", "true", "[1, 2]", "Pt(x: 7)"]:
+            val src = TP_HEADER + "fn run(d: list) -> text:\n    val r = take_i64(d[0])\n    \"\{r\}\"\nfn main() -> text:\n    run([" + elem + "])\n"
+            expect(tp_run(src)).to_contain("is declared as i64")
+        val p_nil = TP_HEADER + "fn run(d: list) -> text:\n    val r = take_i64(d[0])\n    \"\{r\}\"\nfn main() -> text:\n    run([nil])\n"
+        expect(tp_run(p_nil)).to_equal("err:unwrap called on None")
+        step("bool parameter rejects integer")
+        val b_src = TP_HEADER + "fn run(d: list) -> text:\n    val r = take_bool(d[0])\n    \"\{r\}\"\nfn main() -> text:\n    run([5])\n"
+        expect(tp_run(b_src)).to_contain("is declared as bool")
+        step("f64 parameter rejects bool")
+        val f_src = TP_HEADER + "fn run(d: list) -> text:\n    val r = take_f64(d[0])\n    \"\{r\}\"\nfn main() -> text:\n    run([true])\n"
+        expect(tp_run(f_src)).to_equal("err:exit")
+
+    it "stops on a struct or class field constructed or assigned from a wrong-kind list element":
+        step("Struct constructor checks declared scalar field")
+        for elem in ["4.5", "true", "[1, 2]"]:
+            val src = TP_HEADER + "fn run(d: list) -> text:\n    val p = Pt(x: d[0])\n    \"\{p.x\}\"\nfn main() -> text:\n    run([" + elem + "])\n"
+            expect(tp_run(src)).to_contain("is declared as i64")
+        val f_nil = TP_HEADER + "fn run(d: list) -> text:\n    val p = Pt(x: d[0])\n    \"\{p.x\}\"\nfn main() -> text:\n    run([nil])\n"
+        expect(tp_run(f_nil)).to_equal("err:unwrap called on None")
+        val fb_src = TP_HEADER + "fn run(d: list) -> text:\n    val f = FlagBox(b: d[0])\n    \"\{f.b\}\"\nfn main() -> text:\n    run([5])\n"
+        expect(tp_run(fb_src)).to_contain("is declared as bool")
+        step("Class constructor and field assignment check declared scalar field")
+        val c_ctor = TP_HEADER + "fn run(d: list) -> text:\n    val h = Holder(n: d[0])\n    \"\{h.n\}\"\nfn main() -> text:\n    run([4.5])\n"
+        expect(tp_run(c_ctor)).to_contain("is declared as i64")
+        val c_assign = TP_HEADER + "fn run(d: list) -> text:\n    val h = Holder(n: 1)\n    h.n = d[0]\n    \"\{h.n\}\"\nfn main() -> text:\n    run([4.5])\n"
+        expect(tp_run(c_assign)).to_contain("is declared as i64")
+        val c_compound = TP_HEADER + "fn run(d: list) -> text:\n    val h = Holder(n: 1)\n    h.n += d[0]\n    \"\{h.n\}\"\nfn main() -> text:\n    run([4.5])\n"
+        expect(tp_run(c_compound)).to_contain("is declared as i64")
+
+    it "stops on variable assignment `s = d[0]` and compound assignment `s += e` with wrong kind":
+        step("var s = 0; s = d[0] rejects float, bool, list, struct, and nil")
+        for elem in ["4.5", "true", "[1, 2]", "Pt(x: 7)"]:
+            val src = TP_HEADER + "fn run(d: list) -> text:\n    var s = 0\n    s = d[0]\n    \"\{s\}\"\nfn main() -> text:\n    run([" + elem + "])\n"
+            expect(tp_run(src)).to_contain("is declared as i64")
+        val s_nil = TP_HEADER + "fn run(d: list) -> text:\n    var s = 0\n    s = d[0]\n    \"\{s\}\"\nfn main() -> text:\n    run([nil])\n"
+        expect(tp_run(s_nil)).to_equal("err:unwrap called on None")
+        step("var b = false; b = d[0] rejects integer")
+        val b_assign = TP_HEADER + "fn run(d: list) -> text:\n    var b = false\n    b = d[0]\n    \"\{b\}\"\nfn main() -> text:\n    run([5])\n"
+        expect(tp_run(b_assign)).to_contain("is declared as bool")
+        step("for e in d: s += e and s = s + e reject float element")
+        val sum_plus_eq = TP_HEADER + "fn run(d: list) -> text:\n    var s = 0\n    for e in d:\n        s += e\n    \"\{s\}\"\nfn main() -> text:\n    run([1, 4.5])\n"
+        expect(tp_run(sum_plus_eq)).to_contain("is declared as i64")
+        val sum_merge = TP_HEADER + "fn run(d: list) -> text:\n    var s = 0\n    for e in d:\n        s = s + e\n    \"\{s\}\"\nfn main() -> text:\n    run([1, 4.5])\n"
+        expect(tp_run(sum_merge)).to_contain("is declared as i64")

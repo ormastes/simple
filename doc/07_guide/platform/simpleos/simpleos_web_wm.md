@@ -17,13 +17,13 @@ Current runtime identity:
 
 The standard entry is:
 
-- [examples/06_io/ui/web_wm.spl](../../../examples/06_io/ui/web_wm.spl)
+- [examples/06_io/ui/web_wm.spl](../../../../examples/06_io/ui/web_wm.spl)
 
 That entry routes into:
 
-- [src/app/ui.web/server.spl](../../../src/app/ui.web/server.spl)
-- [src/app/ui.web/html.spl](../../../src/app/ui.web/html.spl)
-- [src/app/ui.web/ws_handler.spl](../../../src/app/ui.web/ws_handler.spl)
+- [src/app/ui.web/server.spl](../../../../src/app/ui.web/server.spl)
+- [src/app/ui.web/html.spl](../../../../src/app/ui.web/html.spl)
+- [src/app/ui.web/ws_handler.spl](../../../../src/app/ui.web/ws_handler.spl)
 
 ---
 
@@ -80,7 +80,7 @@ Theme flow:
    `<style>` blocks and resolves CSS variables before pixel rendering
 
 For the full theme/token architecture, see
-[stitch_simple_os_theme.md](../theme/stitch_simple_os_theme.md).
+[stitch_simple_os_theme.md](../../ui/stitch_simple_os_theme.md).
 
 ---
 
@@ -139,6 +139,6 @@ Expected non-fatal noise:
 
 ## Related Tooling
 
-- [tooling/wm_compare.md](../tooling/wm_compare.md)
-- [tooling/wm_ui_snapshot.md](../tooling/wm_ui_snapshot.md)
+- [wm_compare.md](../../app/ui/wm_compare.md)
+- [wm_ui_snapshot.md](../../app/ui/wm_ui_snapshot.md)
 - [platform/simpleos_dev_guide.md](simpleos_dev_guide.md)

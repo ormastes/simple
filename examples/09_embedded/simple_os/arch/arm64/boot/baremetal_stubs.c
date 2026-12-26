@@ -827,6 +827,9 @@ RuntimeValue rt_len(RuntimeValue v)
     return 0;
 }
 
+/* DECODE_INT turns a negative number into a large positive one. */
+static int64_t decode_index(RuntimeValue idx) { return (int64_t)idx >> 3; }
+
 RuntimeValue rt_index_get(RuntimeValue v, RuntimeValue idx)
 {
     if (!IS_HEAP(v)) return NIL_VALUE;
@@ -842,11 +845,14 @@ RuntimeValue rt_index_get(RuntimeValue v, RuntimeValue idx)
          * "" for every char, FAT32 _parse_short_name yielded "." for every
          * dirent, and the /CLANG.ELF open scanned zero entries (NotFound). */
         if (!IS_INT(idx)) return NIL_VALUE;
-        return rt_string_char_at(v, (RuntimeValue)DECODE_INT(idx));
+        int64_t i = decode_index(idx);
+        if (i < 0) i += (int64_t)((RuntimeString *)h)->len;
+        return rt_string_char_at(v, (RuntimeValue)i);
     }
     if (h->type == HEAP_ARRAY) {
-        int64_t i = DECODE_INT(idx);
+        int64_t i = decode_index(idx);
         RuntimeArray *a = (RuntimeArray *)h;
+        if (i < 0) i += (int64_t)a->len;
         if (i < 0 || (uint64_t)i >= a->len) return NIL_VALUE;
         return a->items[i];
     }
@@ -860,8 +866,9 @@ RuntimeValue rt_index_set(RuntimeValue v, RuntimeValue idx, RuntimeValue val)
     HeapHeader *h = (HeapHeader *)DECODE_PTR(v);
     if (!h) return NIL_VALUE;
     if (h->type == HEAP_ARRAY) {
-        int64_t i = DECODE_INT(idx);
+        int64_t i = decode_index(idx);
         RuntimeArray *a = (RuntimeArray *)h;
+        if (i < 0) i += (int64_t)a->len;
         if (i < 0 || (uint64_t)i >= a->len) return NIL_VALUE;
         a->items[i] = arm_string_pin(val);
         return val;
@@ -2509,14 +2516,16 @@ RuntimeValue rt_array_pop(RuntimeValue arr) {
 RuntimeValue rt_array_get(RuntimeValue arr, RuntimeValue idx) {
     if (!IS_HEAP(arr)) return NIL_VALUE; RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
     if (!a || a->hdr.type != HEAP_ARRAY || !_arm64_arr_has_items(a)) return NIL_VALUE;
-    int64_t i = (int64_t)idx; if (i < 0 || (uint64_t)i >= a->len) return NIL_VALUE;
+    int64_t i = (int64_t)idx; if (i < 0) i += (int64_t)a->len;
+    if (i < 0 || (uint64_t)i >= a->len) return NIL_VALUE;
     return a->items[i];
 }
 
 RuntimeValue rt_array_set(RuntimeValue arr, RuntimeValue idx, RuntimeValue val) {
     if (!IS_HEAP(arr)) return NIL_VALUE; RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
     if (!a || a->hdr.type != HEAP_ARRAY || !_arm64_arr_has_items(a)) return NIL_VALUE;
-    int64_t i = (int64_t)idx; if (i < 0 || (uint64_t)i >= a->len) return NIL_VALUE;
+    int64_t i = (int64_t)idx; if (i < 0) i += (int64_t)a->len;
+    if (i < 0 || (uint64_t)i >= a->len) return NIL_VALUE;
     a->items[i] = arm_string_pin(val); return val;
 }
 
@@ -3540,7 +3549,20 @@ S2(rt_result_ok) S2(rt_result_err) S1(rt_result_is_ok) S1(rt_result_is_err)
 S1(rt_result_unwrap) S2(rt_result_unwrap_or)
 
 S1(rt_weak_ref) S1(rt_weak_deref) S2(rt_closure_call) S1(rt_closure_bind)
-S2(rt_collection_remove)
+/* list.remove(i) and dict.remove(k) of a receiver whose kind the compiler does
+ * not know. The index is tagged; array removes by decoded index (NIL if not an
+ * integer), map returns the removed value (NIL if missing, nil key, or other). */
+RuntimeValue rt_collection_remove(RuntimeValue receiver, RuntimeValue key)
+{
+    if (!IS_HEAP(receiver)) return NIL_VALUE;
+    HeapHeader *h = (HeapHeader *)DECODE_PTR(receiver);
+    if (!h) return NIL_VALUE;
+    if (h->type == HEAP_ARRAY)
+        return IS_INT(key) ? rt_array_remove(receiver, DECODE_INT(key)) : NIL_VALUE;
+    if (h->type == HEAP_MAP && !IS_NIL(key))
+        return rt_map_remove(receiver, key);
+    return NIL_VALUE;
+}
 
 /* MMIO — use RAW addresses (not DECODE_INT) to match x86_64 convention.
  * Simple code passes MMIO addresses as raw u64 values. */
@@ -5054,6 +5076,7 @@ static RuntimeValue arm_virtio_blk_request(uint32_t type, uint64_t lba,
     }
     g_arm_virtio_blk_dma_failed = 1;
     mmio[0x070U / 4U] |= 128U; /* FAILED */
+    __asm__ volatile("dsb sy" ::: "memory");
     return (RuntimeValue)0xffffffffULL;
 }
 
@@ -5796,8 +5819,10 @@ RuntimeValue simpleos_fat32_read_path_array(const char *path, int64_t path_len)
     return ENCODE_PTR(a);
 }
 
+RuntimeValue rt_arm_array_len_u32(RuntimeValue arr);
 int64_t rt_bytes_u8_at(RuntimeValue arr, int64_t idx)
 {
+    if (idx < 0) idx += (int64_t)rt_arm_array_len_u32(arr);
     if (idx < 0) return 0;
     return (int64_t)(uint64_t)rt_arm_array_get_byte_u32(arr, (RuntimeValue)(uint64_t)idx);
 }
@@ -7050,13 +7075,20 @@ static int64_t arm64_svc_file_read(uint64_t fd_v, uint64_t buf_va, uint64_t coun
     if (!g_svc_fds[fd].bounce) {
         if (g_svc_fds[fd].size == 0 || g_svc_fds[fd].size > SVC_FAT_BOUNCE_MAX)
             return -27; /* EFBIG — not a file this lane reads */
-        g_svc_fds[fd].bounce = (uint8_t *)malloc(g_svc_fds[fd].size);
+        /* free takes back only blocks of at least LARGE_ALLOC_MIN. */
+        uint32_t alloc_size = g_svc_fds[fd].size < LARGE_ALLOC_MIN
+            ? LARGE_ALLOC_MIN : g_svc_fds[fd].size;
+        g_svc_fds[fd].bounce = (uint8_t *)malloc(alloc_size);
         if (!g_svc_fds[fd].bounce) return -12;
         uint32_t got = _simpleos_read_chain(g_svc_fds[fd].cluster,
                                             g_svc_fds[fd].size,
                                             g_svc_fds[fd].bounce,
                                             g_svc_fds[fd].size);
-        if (got != g_svc_fds[fd].size) return -5;
+        if (got != g_svc_fds[fd].size) {
+            free(g_svc_fds[fd].bounce); /* the next read tries again */
+            g_svc_fds[fd].bounce = 0;
+            return -5;
+        }
     }
     uint64_t w = svc_user_memcpy_to(buf_va, g_svc_fds[fd].bounce + g_svc_fds[fd].offset, n);
     g_svc_fds[fd].offset += (uint32_t)w;
@@ -7069,12 +7101,12 @@ static int64_t arm64_svc_file_write(uint64_t fd_v, uint64_t buf_va, uint64_t cou
     if (fd_v >= SVC_MAX_FDS) return -9; /* validate before narrowing */
     int fd = (int)fd_v;
     if (fd < 3 || fd >= SVC_MAX_FDS || !svc_fd_visible(fd)) return -9;
+    int ri = g_svc_fds[fd].ram_index;
+    if (ri >= 0 && !g_svc_fds[fd].writable) return -9; /* opened read-only */
     if (count == 0) return 0;
     if (!arm64_user_range_accessible(buf_va, count, 0)) return -14;
     if (g_svc_fds[fd].grant_root) return svc_fat32_grant_write(fd, buf_va, count);
-    int ri = g_svc_fds[fd].ram_index;
     if (ri < 0) return -30; /* EROFS — image files are read-only here */
-    if (!g_svc_fds[fd].writable) return -9;
     uint32_t offset = g_svc_fds[fd].append ? g_svc_ram_files[ri].size : g_svc_fds[fd].offset;
     if (offset > SVC_RAM_FILE_MAX || count > SVC_RAM_FILE_MAX - offset) return -27;
     uint32_t old_size = g_svc_ram_files[ri].size;
@@ -7136,8 +7168,8 @@ static int64_t arm64_svc_file_ftruncate(uint64_t fd_v, uint64_t size_v)
     if (fd < 3 || fd >= SVC_MAX_FDS || !svc_fd_visible(fd)) return -9;
     int ri = g_svc_fds[fd].ram_index;
     if (ri < 0) return -30; /* EROFS — image files are read-only here */
-    if (size_v > SVC_RAM_FILE_MAX) return -27; /* EFBIG */
     if (!g_svc_fds[fd].writable) return -9;
+    if (size_v > SVC_RAM_FILE_MAX) return -27; /* EFBIG */
     uint32_t old = g_svc_ram_files[ri].size;
     if (size_v > old)
         __builtin_memset(g_svc_ram_files[ri].ram + old, 0, size_v - old);
@@ -7220,9 +7252,9 @@ static int64_t arm64_svc_file_fcntl(uint64_t fd_v, uint64_t cmd_v, uint64_t arg)
 {
     if (fd_v >= SVC_MAX_FDS) return -9; /* validate before narrowing */
     int fd = (int)fd_v;
+    if (fd < 3 || fd >= SVC_MAX_FDS || !svc_fd_visible(fd)) return -9;
     if (cmd_v > INT32_MAX) return -22;
     int cmd = (int)cmd_v;
-    if (fd < 3 || fd >= SVC_MAX_FDS || !svc_fd_visible(fd)) return -9;
     if (cmd == 3) return g_svc_fds[fd].writable |
         (g_svc_fds[fd].append ? SVC_O_APPEND : 0); /* F_GETFL */
     /* This boot table stores FD_CLOEXEC for callers. The standalone payload
@@ -8419,9 +8451,7 @@ int64_t rt_pool_safepoint(void)
  * x86_64 freestanding backends; heap layouts match this file's
  * RuntimeString/RuntimeArray/RuntimeEnum ABI. Integer extern arguments arrive
  * raw (untagged), `text`/any arguments arrive tagged — the convention used by
- * every function above. Where the hosted twin deliberately traps
- * (rt_collection_remove), the S-macro trap list below is used instead of a
- * silent fake.
+ * every function above.
  * ------------------------------------------------------------------------- */
 
 /* Interned string-literal ctor: codegen emits rt_string_new_literal for every
@@ -9315,12 +9345,7 @@ int64_t rt_unwrap_or_self(int64_t value)
 
 int64_t rt_is_interpreter_runtime(void) { return 0; }
 
-int64_t __simple_intrinsic_bounds_check(int64_t index, int64_t len)
-{
-    if (index < 0) return 0;
-    if (len > 0 && index >= len) return len - 1;
-    return index;
-}
+#include "../../common/boot/baremetal_index_stop.h"
 
 int64_t __simple_rt_string_byte_at(int64_t str, int64_t index)
 {

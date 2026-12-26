@@ -18,7 +18,7 @@ use std.common.net.peer_address.{addr_port_split}
 use std.common.text_bytes.{text_to_bytes}
 use std.nogc_async_mut.ftp.data_channel.{
     FtpChannel, fifo_set, fifo_text, fifo_wipe, FTP_JOB_RETR, FTP_JOB_STOR, FTP_JOB_LIST, FTP_JOB_NLST, FTP_JOB_MLSD,
-    FTP_JOB_NONE, FTP_DATA_OK, FTP_DATA_BROKEN, FTP_DATA_LOCAL, FTP_DATA_FULL, FTP_DATA_TOO_BIG,
+    FTP_JOB_NONE, FTP_DATA_OK, FTP_DATA_BROKEN, FTP_DATA_LOCAL, FTP_DATA_FULL, FTP_DATA_TOO_BIG, FTP_DATA_TRANSIENT,
     FTP_DATA_WAIT_MS, FTP_PATH_BYTES
 }
 use std.nogc_async_mut.ftp.server_files.{ftp_name_reserved}
@@ -37,6 +37,7 @@ val WAIT_TRANSFER: i64 = 3
 val WAIT_PUBLISH: i64 = 4
 val WAIT_LAST_LOOK: i64 = 5
 val WAIT_CHECK: i64 = 6
+val WAIT_DRAIN_QUIT: i64 = 7
 
 # Commands sent ahead of their turn; more closes the connection.
 val INPUT_BYTES: i64 = 8192
@@ -54,6 +55,10 @@ val CONNECT_TIMEOUT_MS: i64 = 1000
 # upload replaces a file only when the control connection is still there after
 # this time. The timer is the session's own; other connections go on.
 val PUBLISH_WAIT_MS: i64 = 100
+# After a transfer finishes with 226 during a server stop, wait briefly for the
+# client to send QUIT before sending 421: busybox ftpput loses a 421 that
+# arrives in the same read as 226 and exits with 1.
+val DRAIN_QUIT_WAIT_MS: i64 = 2000
 
 fn _reply(code: i64, words: text) -> SvcAction:
     SvcAction.Send(text_to_bytes("{code} {words}\r\n"))
@@ -64,6 +69,8 @@ fn _denied(error: FsError) -> SvcAction:
         case FsError.AlreadyExists: _reply(550, "Already exists")
         case FsError.Busy: _reply(550, "Directory not empty")
         case FsError.NoSpace: _reply(452, "No space left")
+        case FsError.TooLarge: _reply(552, "File too large")
+        case FsError.Transient(_): _reply(450, "File temporarily unavailable")
         case FsError.InvalidArg: _reply(553, "Name not allowed")
         case FsError.IoError(code): _reply(451, "Local error")
         case _: _reply(550, "Permission denied")
@@ -105,6 +112,7 @@ class FtpConn:
     extended_reply: bool                                    # the open passive command was EPSV
     port_tries: i64
     passive_until: i64
+    drain_until: i64
     leaving: bool
     draining: bool
 
@@ -117,7 +125,7 @@ class FtpConn:
             password: ByteFifo.with_capacity(PASSWORD_BYTES), authed: false, held: false, failures: 0, login_until: 0, job: 0,
             cwd: ByteFifo.with_capacity(FTP_PATH_BYTES), rename_from: ByteFifo.with_capacity(FTP_PATH_BYTES),
             restart: 0, in_place: false, binary: false, extended_only: false, extended_reply: false, port_tries: 0, passive_until: 0,
-            leaving: false, draining: false)
+            drain_until: 0, leaving: false, draining: false)
 
     fn shared() -> FtpServerShared:
         ftp_server(self.server)
@@ -149,6 +157,7 @@ class FtpConn:
         self.extended_reply = false
         self.port_tries = 0
         self.passive_until = 0
+        self.drain_until = 0
         self.leaving = false
         self.draining = false
         self.owner = self.channel
@@ -242,7 +251,14 @@ class FtpConn:
             self.wait = WAIT_LAST_LOOK
             return [SvcAction.SetDeadline(now_ms)]
         elif self.wait == WAIT_LAST_LOOK:
-            out = self.end_job()
+            out = self.end_job(now_ms)
+        elif self.wait == WAIT_DRAIN_QUIT:
+            if now_ms < self.drain_until:
+                return [SvcAction.SetDeadline(self.drain_until)]
+            self.wait = WAIT_NONE
+            self.drain_until = 0
+            self.leaving = true
+            return [_reply(421, "The server is stopping"), SvcAction.Close("drain")]
         elif burst and self.passive_until > 0 and now_ms >= self.passive_until:
             # Only the burst was due, the clock is later: the pump decides.
             return [SvcAction.SetDeadline(self.passive_until)]
@@ -303,10 +319,17 @@ class FtpConn:
         if self.draining and self.wait == WAIT_NONE and not self.leaving:
             self.leaving = true
             return [_reply(421, "The server is stopping"), SvcAction.Close("drain")]
-        while self.wait == WAIT_NONE and not self.leaving:
+        while (self.wait == WAIT_NONE or self.wait == WAIT_DRAIN_QUIT) and not self.leaving:
             val end = self.line_end()
             if end < 0 or end > FTP_MAX_LINE_BYTES + 1:
                 if end >= 0 or self.input.len() > FTP_MAX_LINE_BYTES + 1:
+                    if self.wait == WAIT_DRAIN_QUIT:
+                        self.wait = WAIT_NONE
+                        self.drain_until = 0
+                        self.leaving = true
+                        out.push(_reply(421, "The server is stopping"))
+                        out.push(SvcAction.Close("drain"))
+                        return out
                     if not self.overlong:
                         out.push(_reply(500, "Command line too long"))
                     self.overlong = end < 0
@@ -323,6 +346,20 @@ class FtpConn:
             if self.overlong:
                 self.overlong = false
                 continue
+            if self.wait == WAIT_DRAIN_QUIT:
+                self.wait = WAIT_NONE
+                self.drain_until = 0
+                self.leaving = true
+                match ftp_command_parse(line):
+                    case Ok(command):
+                        if command.0 == "QUIT":
+                            out.push(_reply(221, "Goodbye"))
+                            out.push(SvcAction.Close("quit"))
+                            return out
+                    case Err(_): pass_do_nothing
+                out.push(_reply(421, "The server is stopping"))
+                out.push(SvcAction.Close("drain"))
+                return out
             for action in self.run_line(line, now_ms):
                 out.push(action)
         out
@@ -654,11 +691,13 @@ class FtpConn:
         match self.resolve(argument):
             case Err(error): self.refuse(error, "rename", argument)
             case Ok(path):
-                val found = self.entry(path)
-                if path == "/" or found.is_err():
+                if path == "/":
                     return [_reply(550, "No such file or directory")]
-                fifo_set(self.rename_from, path)
-                [_reply(350, "Send RNTO")]
+                match self.entry(path):
+                    case Err(error): self.refuse(error, "rename", argument)
+                    case Ok(_):
+                        fifo_set(self.rename_from, path)
+                        [_reply(350, "Send RNTO")]
 
     fn rename_target(argument: text) -> [SvcAction]:
         if self.rename_from.len() == 0:
@@ -929,7 +968,7 @@ class FtpConn:
         if self.channel.connected and not received:
             return [SvcAction.Wake(self.channel.conn_id)]
         self.channel.done = false
-        var out = self.end_job()
+        var out = self.end_job(now_ms)
         for action in self.process(now_ms):
             out.push(action)
         out
@@ -940,7 +979,7 @@ class FtpConn:
             self.wait = WAIT_PUBLISH
             val replaces = self.entry(fifo_text(self.channel.path)).is_ok()
             return [SvcAction.SetDeadline(if replaces: now_ms + PUBLISH_WAIT_MS else: now_ms)]
-        self.end_job()
+        self.end_job(now_ms)
 
     fn audit_incomplete(why: text):
         val job = self.channel.job
@@ -948,7 +987,7 @@ class FtpConn:
             self.audit(if job == FTP_JOB_STOR: "write" else: "read", fifo_text(self.channel.path), "error",
                 "{why}, {self.channel.bytes} bytes")
 
-    me end_job() -> [SvcAction]:
+    me end_job(now_ms: i64) -> [SvcAction]:
         self.wait = WAIT_NONE
         val channel = self.channel
         # Asked at the last moment: after a busy spell of the server the end of
@@ -967,6 +1006,7 @@ class FtpConn:
                 elif channel.cancel: _reply(426, "Transfer aborted")
                 elif channel.error == FTP_DATA_FULL: _reply(452, "No space left")
                 elif channel.error == FTP_DATA_TOO_BIG: _reply(552, "Larger than this server accepts")
+                elif channel.error == FTP_DATA_TRANSIENT: _reply(450, "File temporarily unavailable")
                 elif channel.error == FTP_DATA_LOCAL: _reply(451, "Local error")
                 else: _reply(426, "Data connection broke")
             self.audit_incomplete("incomplete")
@@ -982,7 +1022,12 @@ class FtpConn:
                 case Err(error):
                     self.audit(action, path, "error", "not published")
                     return self.drop_with(_denied(error))
-        self.drop_with(_reply(226, "Transfer complete"))
+        var out = self.drop_with(_reply(226, "Transfer complete"))
+        if self.draining:
+            self.wait = WAIT_DRAIN_QUIT
+            self.drain_until = now_ms + DRAIN_QUIT_WAIT_MS
+            out.push(SvcAction.SetDeadline(self.drain_until))
+        out
 
 # Host of `host:port`, "" when malformed. A dual-stack listener reports an
 # IPv4 client as ::ffff:a.b.c.d; it speaks PASV and PORT, so give it a.b.c.d.

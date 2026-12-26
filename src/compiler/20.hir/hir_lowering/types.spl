@@ -120,6 +120,10 @@ class HirLowering:
     # from a revision/frozen handle is E_FROZEN_ALIAS.
     immutable_view_symbols: Dict<i64, text> = {}
     immutable_view_inner_types: Dict<i64, text> = {}
+    # Local `val` bindings (`StmtKind.Val`, `val (a, b) = ...`, `if val`).
+    # Direct reassignment (`x = ...`, `x += ...`, `x = x + ...`, `(x, y) = ...`)
+    # is rejected in HIR lowering across both interpreter and native lanes.
+    immutable_val_symbols: Dict<i64, bool> = {}
     # `mut` parameters whose replacement (`r = v`) needs a word (decision 44):
     # W-MUT-PARAM-REPLACE. The caller does not see it, or, for a dictionary,
     # an older name of it does; `replaced_dict_params` holds those places.
@@ -348,6 +352,9 @@ class HirLowering:
     # Locals bound to a placeholder callback (`val f = _1 + 1`): not a value
     # for a place whose type is not a function (is_placeholder_callback).
     placeholder_callback_symbols: {i64: bool}
+    # Locals bound to an explicit lambda (`val f = \x: x + 1`): same check
+    # (is_function_value), distinct diagnostic from placeholder callbacks.
+    lambda_value_symbols: {i64: bool}
     # Set of every enum-variant short name declared in this compilation
     # (populated up-front in module_lowering pre-scan, parallel to
     # struct_field_order_by_name). Used by lower_pattern to keep a bare
@@ -882,6 +889,8 @@ class HirLowering:
     current_trait_assoc_names: [text] = []
     # Written destination for an ordinary function's explicit returns.
     contextual_integer_return_type: HirType? = None
+    # Any declared return type of the enclosing function or annotated lambda.
+    declared_return_type: HirType? = None
     # Symbol ids below this one belong outside the closure being lowered; 0
     # outside every closure.
     closure_first_symbol_id: i64 = 0
@@ -1052,6 +1061,7 @@ fn hirlowering_new_with_diagnostics(errors: [LoweringError], diagnostic_messages
         local_tuple_types: empty_local_tuple_types,
         nested_fn_param_names: {},
         placeholder_callback_symbols: {},
+        lambda_value_symbols: {},
         enum_variant_names: empty_enum_variant_names,
         enum_unit_pattern_names: empty_enum_unit_pattern_names,
         generic_enum_constructor_owners: {},
@@ -1636,6 +1646,8 @@ impl HirLowering:
     me validate_contextual_integer_return(value: HirExpr):
         if val declared = self.contextual_integer_return_type:
             self.validate_contextual_integer_slot(value, declared)
+        elif val ret_type = self.declared_return_type:
+            val _ = self.refuse_placeholder_callback_slot(value, ret_type, "the return type")
 
     me lower_hir_contextual_integer_initializer(value: Expr, declared: HirType) -> HirExpr:
         match value.kind:
@@ -1649,6 +1661,19 @@ impl HirLowering:
                             val lowered = self.lower_hir_expr(value)
                             self.staged_lambda_integer_return_type = saved
                             return lowered
+                    case _: ()
+            case ExprKind.ArrayLit(elements):
+                # Explicit `[any]` / `list` keeps mixed integer/float elements
+                # in their original kinds rather than promoting integers to floats.
+                match declared.kind:
+                    case HirTypeKind.Array(elem_ty, _) | HirTypeKind.Slice(elem_ty):
+                        match elem_ty.kind:
+                            case HirTypeKind.Any:
+                                var raw_elements: [HirExpr] = []
+                                for elem_expr in elements:
+                                    raw_elements = raw_elements.push(self.lower_hir_expr(elem_expr))
+                                return HirExpr(kind: HirExprKind.ArrayLit(raw_elements, Some(elem_ty)), has_type_: true, type_: declared, span: value.span)
+                            case _: ()
                     case _: ()
             case _: ()
         val lowered = hir_float_slot_literal_v1(self.lower_hir_expr(value), declared, self)

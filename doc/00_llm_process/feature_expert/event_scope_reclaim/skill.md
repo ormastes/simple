@@ -52,6 +52,12 @@ the pump as root; no other code ends or checkpoints that scope (exit list item
 10 in `test/03_system/net_service/net_service_exit.shs` pins it, because a
 generic root has no identity `event_end` could compare natively).
 
+- A scope that ends in the middle of a round keeps everything the driver still
+  holds. Results that nobody has read yet must leave the driver first
+  (`_stash_unread`), or their blocks are never freed. Proof:
+  `test/03_system/net_service/net_service_budget.shs`.
+- `val kept = self.block` and then freeing `kept` leaves the block: give the field
+  itself to `heap_release_sole_u8_array`, then assign `[]`.
 - The wait for readiness runs before `event_begin` (`IoDriver.wait_ready`,
   allocates nothing); inside the scope the driver is polled with timeout 0.
 - Connections are slots that are reused: queues are `ByteFifo`, peer and

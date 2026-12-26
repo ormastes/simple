@@ -3345,7 +3345,26 @@ impl Lowerer {
             // doc/08_tracking/bug/numeric_builtins_hardcode_i64_result_type_2026-08-10.md
             "abs" | "min" | "max" | "sqrt" | "floor" | "ceil" | "pow" => {
                 let args_hir = self.lower_call_args(args, ctx)?;
-                let ret_ty = Self::numeric_builtin_result_ty(&args_hir);
+                let ret_ty = if matches!(name, "min" | "max")
+                    && !args_hir.is_empty()
+                    && args_hir.iter().all(|a| {
+                        matches!(
+                            a.ty,
+                            TypeId::U8 | TypeId::U16 | TypeId::U32 | TypeId::U64
+                        )
+                    }) {
+                    if args_hir.iter().any(|a| a.ty == TypeId::U64) {
+                        TypeId::U64
+                    } else if args_hir.iter().any(|a| a.ty == TypeId::U32) {
+                        TypeId::U32
+                    } else if args_hir.iter().any(|a| a.ty == TypeId::U16) {
+                        TypeId::U16
+                    } else {
+                        TypeId::U8
+                    }
+                } else {
+                    Self::numeric_builtin_result_ty(&args_hir)
+                };
                 Ok(Some(HirExpr {
                     kind: HirExprKind::BuiltinCall {
                         name: name.to_string(),

@@ -1,0 +1,64 @@
+use std.spec
+use std.nogc_async_mut.io.env_ops.{host_os as async_env_host_os, host_arch, os_value_is_windows, env_get_nullable, env_set, env_unset}
+use std.nogc_sync_mut.io.env_ops.{host_os as sync_env_host_os}
+use std.nogc_sync_mut.rt_path_prims.{host_os as rt_host_os}
+use std.sffi.platform.{platform_name_raw}
+use std.nogc_sync_mut.io_runtime.{file_read}
+
+# Prevention spec for windows_host_os_depends_on_os_env_variable_2026-12-25 (TODO 1598):
+# Ensures env_ops.host_os() uses the runtime platform name rather than mutable
+# OS env state, agrees with rt_path_prims.host_os() under spoofed/empty/unset
+# OS values, keeps os_value_is_windows() intact for pure-value callers, and
+# keeps host_arch() working on Windows when OS is unset.
+
+fn restore_os_env(saved: text?):
+    if saved == nil:
+        env_unset("OS")
+    else:
+        env_set("OS", saved!)
+
+fn check_os_override_ignored(override_val: text):
+    val saved_os = env_get_nullable("OS")
+    val expected = rt_host_os()
+    val set_ok = env_set("OS", override_val)
+    val observed_async = async_env_host_os()
+    val observed_sync = sync_env_host_os()
+    restore_os_env(saved_os)
+
+    expect(set_ok).to_equal(true)
+    expect(observed_async).to_equal(expected)
+    expect(observed_sync).to_equal(expected)
+
+describe "env_ops host_os runtime parity prevention":
+    it "ignores forged and empty OS environment values":
+        check_os_override_ignored("")
+        check_os_override_ignored("Linux")
+        check_os_override_ignored("Darwin")
+        check_os_override_ignored("FreeBSD")
+        check_os_override_ignored("Windows_NT")
+
+    it "keeps host_arch non-empty on this host when OS is unset":
+        val saved_os = env_get_nullable("OS")
+        val unset_ok = env_unset("OS")
+        val arch = host_arch()
+        val os_name = async_env_host_os()
+        val rt_os = rt_host_os()
+        restore_os_env(saved_os)
+
+        expect(unset_ok).to_equal(true)
+        expect(os_name).to_equal(rt_os)
+        expect(arch.len() > 0).to_equal(true)
+
+    it "preserves pure os_value_is_windows helper semantics":
+        expect(os_value_is_windows(nil)).to_equal(false)
+        expect(os_value_is_windows("")).to_equal(false)
+        expect(os_value_is_windows("Windows_NT")).to_equal(true)
+        expect(os_value_is_windows("wInDoWs")).to_equal(true)
+        expect(os_value_is_windows("Linux")).to_equal(false)
+
+    it "pins env_ops.spl to query platform_name_raw for host_os":
+        val src = file_read("src/lib/nogc_async_mut/io/env_ops.spl")
+        expect(src.contains(r"use std.sffi.platform.{platform_name_raw}")).to_equal(true)
+        expect(src.contains("platform_name_raw()")).to_equal(true)
+        expect(src.contains("env_get_opt(\"OS\")")).to_equal(false)
+        expect(src.contains("_env_is_windows_platform()")).to_equal(true)

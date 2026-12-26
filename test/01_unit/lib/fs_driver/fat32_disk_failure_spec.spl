@@ -98,9 +98,9 @@ fn _df_format() -> Fat32Core:
     var zero: [u8] = []
     while zero.len() < _df_size:
         zero.push(0u8)
-    _df_sectors = []
-    while _df_sectors.len() < DF_SECTORS:
-        _df_sectors.push(zero)
+    var fresh: [[u8]] = []
+    while fresh.len() < DF_SECTORS:
+        fresh.push(zero)
     var boot = zero
     boot[12] = (_df_size / 256).to_u8()
     boot[13] = 1u8
@@ -109,9 +109,10 @@ fn _df_format() -> Fat32Core:
     boot = _df_put(_df_put(_df_put(boot, 32, DF_SECTORS), 36, 2), 44, 2)
     boot[510] = 0x55u8
     boot[511] = 0xAAu8
-    _df_sectors[0] = boot
-    _df_sectors[DF_FAT] = _df_put(_df_put(_df_put(zero, 0, 0x0FFFFFF8), 4, 0x0FFFFFFF), 8, 0x0FFFFFFF)
-    _df_sectors[DF_FAT + 2] = _df_sectors[DF_FAT]
+    fresh[0] = boot
+    fresh[DF_FAT] = _df_put(_df_put(_df_put(zero, 0, 0x0FFFFFF8), 4, 0x0FFFFFFF), 8, 0x0FFFFFFF)
+    fresh[DF_FAT + 2] = fresh[DF_FAT]
+    _df_sectors = fresh
     _df_mount()
 
 fn _df_write(mut core: Fat32Core, path: text, size: i64, byte: u8):
@@ -206,6 +207,17 @@ fn _df_kind(error: FsError) -> text:
         case FsError.Corrupt: "damaged"
         case _: "other"
 
+fn _df_used_in(table: i64, cluster: i64) -> bool:
+    val at = cluster * 4
+    _df_sectors[table].slice(at, at + 4) != [0u8, 0u8, 0u8, 0u8]
+
+fn _df_free_in_first_only() -> i64:
+    # The first cluster that is free in the first table and used in the second.
+    for cluster in 2..128:
+        if _df_used_in(DF_FAT + 2, cluster) and not _df_used_in(DF_FAT, cluster):
+            return cluster
+    -1
+
 fn _df_missing(error: FsError) -> bool:
     match error:
         case FsError.NotFound: true
@@ -259,6 +271,36 @@ describe "FAT32 on a disk that fails":
                     var again = _df_mount()
                     val left = [_df_content(again, "/A.TXT"), _df_content(again, target)]
                     expect(left.contains(1065)).to_equal(true)
+
+    it "never says clean in the FAT that a mount reads when the other FAT does not":
+        # The clean mark is bit 3 of byte 7. A write fails before or after it
+        # reached the disk; only the last step can fail in a change that reports success.
+        for change in ["replace", "rename"]:
+            var seen = 0
+            for kind in [1, 2]:
+                for at in 0..16:
+                    val _made = _df_two_files()
+                    _df_add_fs_info()
+                    var core = _df_mount()
+                    val target = if change == "replace": "/SUB/B.TXT" else: "/SUB/C.TXT"
+                    _df_break(kind, at)
+                    val outcome = if change == "replace": core.replace("/A.TXT", target) else: core.rename("/A.TXT", target)
+                    _df_good_again()
+                    val read_first = (_df_sectors[DF_FAT][7] & 8u8) != 0u8
+                    val other = (_df_sectors[DF_FAT + 2][7] & 8u8) != 0u8
+                    expect("{change} {kind} {at}: {read_first and not other}").to_equal("{change} {kind} {at}: false")
+                    if outcome.is_ok() and not read_first:
+                        # Done but not clean: the next mount notices, searches and notes it.
+                        seen = seen + 1
+                        var again = _df_mount()
+                        expect(again._no_rename_marks).to_equal(true)
+                        expect(_df_content(again, target)).to_equal(1065)
+                        expect(_df_content(again, "/A.TXT")).to_equal(-1)
+            # 3 for the clean mark: the other FAT with each kind, and the first one when
+            # its write is lost. replace: 8 more, freeing the two old clusters in both FATs
+            # with each kind. rename: 1 more, the old name's deletion that did reach the disk.
+            val expected = if change == "replace": 11 else: 4
+            expect("{change} {seen}").to_equal("{change} {expected}")
 
     it "blocks changes when it cannot see whether a rename was cut":
         for bad in [DF_FAT, DF_DATA + 1]:
@@ -729,6 +771,43 @@ describe "FAT32 on a disk that fails":
                     expect(_df_content(later, "/NEW.TXT")).to_equal(3000078)
                     write = write + 1
                 expect(finished).to_equal(true)
+
+    it "uses a cluster again that a cut left free in the first table only":
+        # The power goes between the two tables while a cluster is freed. The
+        # next file must get that cluster, and both tables must agree again.
+        for change in ["delete", "truncate"]:
+            var write = 0
+            var finished = false
+            var differed = false
+            while not finished and write < 40:
+                var core = _df_format()
+                _df_write(core, "/KEEP.TXT", 600, 75u8)
+                _df_write(core, "/A.TXT", 1600, 65u8)
+                core = _df_mount()
+                if change == "delete":
+                    _df_left = write
+                    val _deleted = core.unlink("/A.TXT")
+                else:
+                    val handle = core.open("/A.TXT").unwrap()
+                    _df_left = write
+                    val _shorter = core.truncate(handle, 10)
+                finished = _df_left > 0
+                _df_good_again()
+                val cluster = _df_free_in_first_only()
+                var after = _df_mount()
+                _df_write(after, "/NEW.TXT", 1600, 78u8)
+                after = _df_mount()
+                expect(_df_same(after, "/NEW.TXT", 1600, 78u8)).to_equal(true)
+                expect(_df_same(after, "/KEEP.TXT", 600, 75u8)).to_equal(true)
+                expect(_df_content(after, "/A.TXT") == -1 or _df_same(after, "/A.TXT", 1600, 65u8) or
+                    (change == "truncate" and _df_same(after, "/A.TXT", 10, 65u8))).to_equal(true)
+                if cluster >= 0:
+                    differed = true
+                    expect(_df_used_in(DF_FAT, cluster)).to_equal(true)
+                    expect(_df_sectors[DF_FAT + 2] == _df_sectors[DF_FAT]).to_equal(true)
+                write = write + 1
+            expect(finished).to_equal(true)
+            expect(differed).to_equal(true)
 
     it "writes through an open handle to its own file after a failed replace":
         for kind in 0..5:

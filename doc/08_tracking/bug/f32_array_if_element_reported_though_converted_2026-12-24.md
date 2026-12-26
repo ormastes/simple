@@ -1,6 +1,6 @@
 # An if expression as element of an [f32] literal is reported though its value is right
 
-**Status:** OPEN (P3)
+**Status:** FIXED (P3) — 2026-12-26 (lane L9, `src/compiler/30.types/type_infer/inference_expr.spl`)
 
 `fn a7(c: bool) -> [f32]: return [(if c: 3 else: 4), 6]` gives the right f32 values on both lanes
 (fixture `test/fixtures/compiler/int_literal_float_slot/branches.spl`), but a default build prints

@@ -1,6 +1,6 @@
 # A compiled lookup of an integer in a `[f64]` built from integers finds nothing
 
-- Status: open
+- Status: fixed (2026-12-26)
 - Severity: P2 (wrong value, no message)
 - Found: 2026-12-24, macOS arm64, LLVM. Not platform specific.
 

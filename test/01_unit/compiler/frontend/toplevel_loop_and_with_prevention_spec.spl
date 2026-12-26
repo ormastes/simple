@@ -1,0 +1,82 @@
+# @cover src/compiler/10.frontend/core/_ParserDecls/enum_module_body.spl
+# @cover src/compiler/10.frontend/core/parser_stmts.spl
+# Bug: doc/08_tracking/bug/db/toplevel_loop_and_with_refused_2026-12-23.sdn
+"""
+Prevention spec for top-level `loop:` and `with ... as r:`:
+- top-level `break` and `continue` remain errors
+- `val x = loop: ...` (loop-as-expression) remains an error
+- `with` as an ordinary identifier at module level is untouched
+- `continue` inside a top-level `loop:` works cleanly
+"""
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.{HirModule}
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn parse_errors(name: text, src: text) -> [text]:
+    val _parsed = parse_full_frontend(src, name, name, Logger(level: 0))
+    if parser_has_errors(): parser_get_errors() else: []
+
+fn run_single(name: text, src: text) -> text:
+    val parsed = parse_full_frontend(src, name + ".spl", name, Logger(level: 0))
+    if parser_has_errors():
+        return "parse_error: " + parser_get_errors().join("; ")
+    var lowering = HirLowering.with_filename(name + ".spl")
+    val hir = lowering.lower_module(parsed)
+    if lowering.errors.len() > 0:
+        var msgs: [text] = []
+        for e in lowering.errors:
+            msgs.push(e.message)
+        return "hir_error: " + msgs.join("; ")
+    val none: Dict<text, HirModule> = {}
+    match InterpreterBackendImpl.new().interpret_hir_module_with_live_providers(hir, none, {name: hir}):
+        case Ok(BackendResult.Value(Value.Int(n))): "{n}"
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(BackendResult.Value(v)): "{v}"
+        case Ok(_): "no value"
+        case Err(e):
+            "runtime_error: " + e.message
+
+describe "top-level loop: and with prevention":
+    it "still rejects bare top-level break as a parse error":
+        val errs = parse_errors("top_break.spl", "break\nfn main() -> i64: 0\n")
+        expect(errs.len() > 0).to_equal(true)
+
+    it "still rejects bare top-level continue as a parse error":
+        val errs = parse_errors("top_continue.spl", "continue\nfn main() -> i64: 0\n")
+        expect(errs.len() > 0).to_equal(true)
+
+    it "still rejects loop-as-expression in val initializer":
+        val errs = parse_errors("loop_expr.spl", "fn main() -> i64:\n    val x = loop:\n        break 1\n    x\n")
+        expect(errs.len() > 0).to_equal(true)
+        expect(errs.join(" ")).to_contain("loop-as-expression")
+
+    it "supports continue and break inside a top-level loop:":
+        val src = """var i = 0
+var sum = 0
+loop:
+    i = i + 1
+    if i == 2:
+        continue
+    sum = sum + i
+    if i == 4:
+        break
+
+fn main() -> i64:
+    sum
+"""
+        expect(run_single("top_loop_continue", src)).to_equal("8")
+
+    it "does not hijack ordinary identifier uses of with at module level":
+        val src = """var with = 10
+with = with + 5
+
+fn main() -> i64:
+    with
+"""
+        expect(run_single("top_with_ident", src)).to_equal("15")
