@@ -89,9 +89,9 @@ pub extern "C" fn rt_semaphore_try_acquire(sem: RuntimeValue) -> i64 {
 
     unsafe {
         let inner = &*(*sem_ptr).inner;
-        let mut count = match inner.count.try_lock() {
-            Ok(g) => g,
-            Err(_) => return 0,
+        let mut count = match inner.count.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
         };
         if *count > 0 {
             *count -= 1;

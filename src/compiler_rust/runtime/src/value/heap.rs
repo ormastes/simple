@@ -788,20 +788,48 @@ pub extern "C" fn rt_heap_set_external_ptr_checker(checker: usize) {
     EXTERNAL_HEAP_PTR_CHECKER.store(checker, std::sync::atomic::Ordering::Release);
 }
 
-pub(super) fn try_read_registered_object_meta(addr: usize, expected_kind: HeapObjectType) -> Option<u32> {
+pub(super) enum HeapMetaRead {
+    Found(u32),
+    NotFound,
+    Busy,
+}
+
+const HEAP_META_TRY_LOCK_ATTEMPTS: usize = 64;
+
+pub(super) fn try_read_registered_object_meta_v2(addr: usize, expected_kind: HeapObjectType) -> HeapMetaRead {
     if addr < MIN_VALID_HEAP_ADDR || addr & 0x7 != 0 {
-        return None;
+        return HeapMetaRead::NotFound;
     }
     let shard = heap_registry_shard(addr);
-    let registry = shard.set.try_lock().ok()?;
-    if !registry.contains(&addr) {
-        return None;
+    for attempt in 0..HEAP_META_TRY_LOCK_ATTEMPTS {
+        match shard.set.try_lock() {
+            Ok(registry) => {
+                if !registry.contains(&addr) {
+                    return HeapMetaRead::NotFound;
+                }
+                let header = unsafe { &*(addr as *const HeapHeader) };
+                if header.object_type != expected_kind {
+                    return HeapMetaRead::NotFound;
+                }
+                return HeapMetaRead::Found(header.size);
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                std::hint::spin_loop();
+                if (attempt & 7) == 7 {
+                    std::thread::yield_now();
+                }
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => return HeapMetaRead::NotFound,
+        }
     }
-    let header = unsafe { &*(addr as *const HeapHeader) };
-    if header.object_type != expected_kind {
-        return None;
+    HeapMetaRead::Busy
+}
+
+pub(super) fn try_read_registered_object_meta(addr: usize, expected_kind: HeapObjectType) -> Option<u32> {
+    match try_read_registered_object_meta_v2(addr, expected_kind) {
+        HeapMetaRead::Found(size) => Some(size),
+        HeapMetaRead::NotFound | HeapMetaRead::Busy => None,
     }
-    Some(header.size)
 }
 
 #[inline]
