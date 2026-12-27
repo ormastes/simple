@@ -1,0 +1,227 @@
+# @req REQ-RV32-AGGREGATE-SLOT-001
+# @cover src/compiler/70.backend/backend/native/isel_riscv32.spl
+"""
+Executable evidence for riscv32_native_isel_aggregate_field_slot_width_2026-12-23:
+1. Aggregate field accesses in isel_riscv32 use uniform 8-byte slots
+   (RV32_AGGREGATE_SLOT_SIZE = 8), matching the LLVM 32-bit backend contract.
+2. Narrow field writes populate both the low 32-bit word (offset + 0) and the
+   upper 32-bit extension word (offset + 4: sign-extended for signed narrow
+   types, zero-extended via x0 for unsigned/pointer/bool).
+3. Boundary offsets where offset <= 2047 but offset + 4 > 2047 materialize the
+   slot base address safely without overflowing RV32's signed 12-bit immediate.
+4. 64-bit field accesses (i64, u64, f64) are explicitly rejected by
+   rv32_module_wide_field_rejections instead of silently truncating their
+   upper 32 bits.
+"""
+
+use std.spec.*
+
+use compiler.mir.mir_data.*
+use compiler.backend.native.isel_riscv32.{isel_module_riscv32, RV32_WORD_SIZE, RV32_AGGREGATE_SLOT_SIZE, rv32_module_wide_field_rejections}
+use compiler.backend.native.mach_inst.{MachBlock, Operand, RV_OP_ADD, RV_OP_LI, RV_OP_LW, RV_OP_SRA, RV_OP_SW, RV_X0, reg_id, operand_get_reg}
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_types.{SymbolId}
+
+fn _wrap_rv32_func(name: text, ret_type: MirType, locals: [MirLocal], insts: [MirInst]) -> MirModule:
+    val entry = MirBlock(
+        id: BlockId.new(0),
+        label: Some("entry"),
+        instructions: insts,
+        terminator: MirTerminator.Ret(Some(MirOperand(kind: MirOperandKind.Copy(LocalId(id: 0)))))
+    )
+    val func = MirFunction(
+        symbol: SymbolId.new(0),
+        name: name,
+        signature: MirSignature(params: [], return_type: ret_type, is_variadic: false),
+        locals: locals,
+        blocks: [entry],
+        entry_block: BlockId.new(0),
+        span: Span(start: 0, end: 0, line: 1, col: 1),
+        generic_params: [],
+        is_generic_template: false,
+        specialization_of: nil,
+        type_bindings: {}
+    )
+    var functions: Dict<SymbolId, MirFunction> = {}
+    functions[SymbolId.new(0)] = func
+    MirModule(name: name, functions: functions, statics: {}, constants: {}, types: {})
+
+fn _mem_offset(op: Operand) -> i64:
+    match op.kind:
+        case Mem(_, offset): offset
+        case _: -1
+
+fn _nth_sw_offset(block: MachBlock, nth: i64) -> i64:
+    var seen = 0
+    for inst in block.insts:
+        if inst.opcode == RV_OP_SW:
+            if seen == nth:
+                return _mem_offset(inst.operands[1])
+            seen = seen + 1
+    -1
+
+fn _nth_sw_val_reg(block: MachBlock, nth: i64) -> i64:
+    var seen = 0
+    for inst in block.insts:
+        if inst.opcode == RV_OP_SW:
+            if seen == nth:
+                return reg_id(operand_get_reg(inst.operands[0]))
+            seen = seen + 1
+    -1
+
+fn _nth_lw_offset(block: MachBlock, nth: i64) -> i64:
+    var seen = 0
+    for inst in block.insts:
+        if inst.opcode == RV_OP_LW:
+            if seen == nth:
+                return _mem_offset(inst.operands[1])
+            seen = seen + 1
+    -1
+
+fn _has_opcode(block: MachBlock, opcode: i64) -> bool:
+    for inst in block.insts:
+        if inst.opcode == opcode:
+            return true
+    false
+
+fn _has_li_imm(block: MachBlock, imm: i64) -> bool:
+    for inst in block.insts:
+        if inst.opcode == RV_OP_LI:
+            match inst.operands[1].kind:
+                case Imm(value):
+                    if value == imm:
+                        return true
+                case _: ()
+    false
+
+describe "RISC-V 32 native ISel aggregate field slot width":
+    it "uses 8-byte aggregate slots while preserving 4-byte RV32 native word size":
+        step("Verify RV32_AGGREGATE_SLOT_SIZE == 8 and RV32_WORD_SIZE == 4")
+        expect(RV32_WORD_SIZE).to_equal(4)
+        expect(RV32_AGGREGATE_SLOT_SIZE).to_equal(8)
+
+    it "sign-extends signed i32 SetField into upper 32-bit word of 8-byte slot":
+        step("Lower signed i32 GetField and SetField and verify 8-byte stride and SRA sign extension")
+        val i32_t = MirType(kind: MirTypeKind.I32)
+        val locals = [
+            MirLocal(id: LocalId(id: 0), name: Some("_return"), type_: i32_t, kind: LocalKind.Return),
+            MirLocal(id: LocalId(id: 1), name: Some("base"), type_: i32_t, kind: LocalKind.Temp),
+            MirLocal(id: LocalId(id: 2), name: Some("val_i32"), type_: i32_t, kind: LocalKind.Temp)
+        ]
+        val mod = _wrap_rv32_func("rv32_signed_slot", i32_t, locals, [
+            MirInst(kind: MirInstKind.Const(LocalId(id: 1), MirConstValue.Int(4096), i32_t), span: nil),
+            MirInst(kind: MirInstKind.Const(LocalId(id: 2), MirConstValue.Int(-5), i32_t), span: nil),
+            MirInst(kind: MirInstKind.SetField(MirOperand(kind: MirOperandKind.Copy(LocalId(id: 1))), 2, MirOperand(kind: MirOperandKind.Copy(LocalId(id: 2)))), span: nil),
+            MirInst(kind: MirInstKind.GetField(LocalId(id: 0), MirOperand(kind: MirOperandKind.Copy(LocalId(id: 1))), 2), span: nil)
+        ])
+        expect(rv32_module_wide_field_rejections(mod).len()).to_equal(0)
+        val entry = isel_module_riscv32(mod).functions[0].blocks[1]
+        expect(_nth_sw_offset(entry, 0)).to_equal(16)
+        expect(_nth_sw_offset(entry, 1)).to_equal(20)
+        expect(_has_li_imm(entry, 31)).to_equal(true)
+        expect(_has_opcode(entry, RV_OP_SRA)).to_equal(true)
+        expect(_nth_lw_offset(entry, 0)).to_equal(16)
+
+    it "zero-extends unsigned u32 SetField into upper 32-bit word via x0":
+        step("Lower unsigned u32 SetField and verify upper word stores RV_X0 at offset + 4")
+        val u32_t = MirType(kind: MirTypeKind.U32)
+        val locals = [
+            MirLocal(id: LocalId(id: 0), name: Some("_return"), type_: u32_t, kind: LocalKind.Return),
+            MirLocal(id: LocalId(id: 1), name: Some("base"), type_: u32_t, kind: LocalKind.Temp),
+            MirLocal(id: LocalId(id: 2), name: Some("val_u32"), type_: u32_t, kind: LocalKind.Temp)
+        ]
+        val mod = _wrap_rv32_func("rv32_unsigned_slot", u32_t, locals, [
+            MirInst(kind: MirInstKind.Const(LocalId(id: 1), MirConstValue.Int(4096), u32_t), span: nil),
+            MirInst(kind: MirInstKind.Const(LocalId(id: 2), MirConstValue.Int(99), u32_t), span: nil),
+            MirInst(kind: MirInstKind.SetField(MirOperand(kind: MirOperandKind.Copy(LocalId(id: 1))), 5, MirOperand(kind: MirOperandKind.Copy(LocalId(id: 2)))), span: nil),
+            MirInst(kind: MirInstKind.GetField(LocalId(id: 0), MirOperand(kind: MirOperandKind.Copy(LocalId(id: 1))), 5), span: nil)
+        ])
+        expect(rv32_module_wide_field_rejections(mod).len()).to_equal(0)
+        val entry = isel_module_riscv32(mod).functions[0].blocks[1]
+        expect(_nth_sw_offset(entry, 0)).to_equal(40)
+        expect(_nth_sw_offset(entry, 1)).to_equal(44)
+        expect(_nth_sw_val_reg(entry, 1)).to_equal(RV_X0)
+        expect(_has_opcode(entry, RV_OP_SRA)).to_equal(false)
+        expect(_nth_lw_offset(entry, 0)).to_equal(40)
+
+    it "handles imm12 boundary field 255 directly and materializes field 256":
+        step("Verify field 255 uses direct 2040/2044 offsets and field 256 materializes 2048")
+        val u32_t = MirType(kind: MirTypeKind.U32)
+        val locals = [
+            MirLocal(id: LocalId(id: 0), name: Some("_return"), type_: u32_t, kind: LocalKind.Return),
+            MirLocal(id: LocalId(id: 1), name: Some("base"), type_: u32_t, kind: LocalKind.Temp),
+            MirLocal(id: LocalId(id: 2), name: Some("val_u32"), type_: u32_t, kind: LocalKind.Temp)
+        ]
+        val mod = _wrap_rv32_func("rv32_boundary_slot", u32_t, locals, [
+            MirInst(kind: MirInstKind.Const(LocalId(id: 1), MirConstValue.Int(4096), u32_t), span: nil),
+            MirInst(kind: MirInstKind.Const(LocalId(id: 2), MirConstValue.Int(7), u32_t), span: nil),
+            MirInst(kind: MirInstKind.SetField(MirOperand(kind: MirOperandKind.Copy(LocalId(id: 1))), 255, MirOperand(kind: MirOperandKind.Copy(LocalId(id: 2)))), span: nil),
+            MirInst(kind: MirInstKind.SetField(MirOperand(kind: MirOperandKind.Copy(LocalId(id: 1))), 256, MirOperand(kind: MirOperandKind.Copy(LocalId(id: 2)))), span: nil)
+        ])
+        val entry = isel_module_riscv32(mod).functions[0].blocks[1]
+        expect(_nth_sw_offset(entry, 0)).to_equal(2040)
+        expect(_nth_sw_offset(entry, 1)).to_equal(2044)
+        expect(_has_li_imm(entry, 2048)).to_equal(true)
+        expect(_nth_sw_offset(entry, 2)).to_equal(0)
+        expect(_nth_sw_offset(entry, 3)).to_equal(4)
+        expect(_has_opcode(entry, RV_OP_ADD)).to_equal(true)
+
+    it "rejects i64, u64, and f64 GetField and SetField instead of silently truncating":
+        step("Verify rv32_module_wide_field_rejections catches every 64-bit field read and write")
+        val i32_t = MirType(kind: MirTypeKind.I32)
+        val i64_t = MirType(kind: MirTypeKind.I64)
+        val u64_t = MirType(kind: MirTypeKind.U64)
+        val f64_t = MirType(kind: MirTypeKind.F64)
+
+        val get_i64_mod = _wrap_rv32_func("get_i64_field", i64_t, [
+            MirLocal(id: LocalId(id: 0), name: Some("_return"), type_: i64_t, kind: LocalKind.Return),
+            MirLocal(id: LocalId(id: 1), name: Some("base"), type_: i32_t, kind: LocalKind.Temp)
+        ], [
+            MirInst(kind: MirInstKind.GetField(LocalId(id: 0), MirOperand(kind: MirOperandKind.Copy(LocalId(id: 1))), 1), span: nil)
+        ])
+        val get_i64_rej = rv32_module_wide_field_rejections(get_i64_mod)
+        expect(get_i64_rej.len()).to_equal(1)
+        expect(get_i64_rej[0]).to_contain("get_i64_field")
+        expect(get_i64_rej[0]).to_contain("GetField")
+        expect(get_i64_rej[0]).to_contain("64-bit")
+
+        val set_u64_mod = _wrap_rv32_func("set_u64_field", i32_t, [
+            MirLocal(id: LocalId(id: 0), name: Some("_return"), type_: i32_t, kind: LocalKind.Return),
+            MirLocal(id: LocalId(id: 1), name: Some("base"), type_: i32_t, kind: LocalKind.Temp),
+            MirLocal(id: LocalId(id: 2), name: Some("wide"), type_: u64_t, kind: LocalKind.Temp)
+        ], [
+            MirInst(kind: MirInstKind.SetField(MirOperand(kind: MirOperandKind.Copy(LocalId(id: 1))), 3, MirOperand(kind: MirOperandKind.Copy(LocalId(id: 2)))), span: nil)
+        ])
+        val set_u64_rej = rv32_module_wide_field_rejections(set_u64_mod)
+        expect(set_u64_rej.len()).to_equal(1)
+        expect(set_u64_rej[0]).to_contain("set_u64_field")
+        expect(set_u64_rej[0]).to_contain("SetField")
+
+        val get_f64_mod = _wrap_rv32_func("get_f64_field", f64_t, [
+            MirLocal(id: LocalId(id: 0), name: Some("_return"), type_: f64_t, kind: LocalKind.Return),
+            MirLocal(id: LocalId(id: 1), name: Some("base"), type_: i32_t, kind: LocalKind.Temp)
+        ], [
+            MirInst(kind: MirInstKind.GetField(LocalId(id: 0), MirOperand(kind: MirOperandKind.Copy(LocalId(id: 1))), 0), span: nil)
+        ])
+        val get_f64_rej = rv32_module_wide_field_rejections(get_f64_mod)
+        expect(get_f64_rej.len()).to_equal(1)
+        expect(get_f64_rej[0]).to_contain("get_f64_field")
+
+        val set_const_i64_mod = _wrap_rv32_func("set_const_i64_field", i32_t, [
+            MirLocal(id: LocalId(id: 0), name: Some("_return"), type_: i32_t, kind: LocalKind.Return),
+            MirLocal(id: LocalId(id: 1), name: Some("base"), type_: i32_t, kind: LocalKind.Temp)
+        ], [
+            MirInst(kind: MirInstKind.SetField(MirOperand(kind: MirOperandKind.Copy(LocalId(id: 1))), 2, MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(1), i64_t))), span: nil)
+        ])
+        expect(rv32_module_wide_field_rejections(set_const_i64_mod).len()).to_equal(1)
+
+    it "does not reject scalar i64 functions that have no aggregate field accesses":
+        step("Verify scalar i64 control module remains accepted")
+        val i64_t = MirType(kind: MirTypeKind.I64)
+        val scalar_mod = _wrap_rv32_func("scalar_i64", i64_t, [
+            MirLocal(id: LocalId(id: 0), name: Some("_return"), type_: i64_t, kind: LocalKind.Return)
+        ], [
+            MirInst(kind: MirInstKind.Const(LocalId(id: 0), MirConstValue.Int(42), i64_t), span: nil)
+        ])
+        expect(rv32_module_wide_field_rejections(scalar_mod).len()).to_equal(0)
+        expect(isel_module_riscv32(scalar_mod).functions.len()).to_equal(1)
