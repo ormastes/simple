@@ -2198,6 +2198,9 @@ pub(crate) fn cross_module_layout_fingerprint(result: &imports::ImportMapResult)
             fp = fold_unordered(fp, hash_one(&("borrowed-kind", name, result.borrowed_params.value_kinds.get(name))));
         }
     }
+    for (k, v) in result.borrowed_params.methods.iter() {
+        fp = fold_unordered(fp, hash_one(&("borrowed-method", k, v)));
+    }
     for (k, v) in result.readonly_params.iter() {
         fp = fold_unordered(fp, hash_one(&("readonly", k, v)));
     }

@@ -11842,3 +11842,115 @@ fn core_c_cache_inputs_cover_the_crypto_headers() {
     }
     assert!(seen.len() >= 2, "only {seen:?} checked");
 }
+
+/// Bug: `seed_native_mut_reference_to_aliased_struct_stops_2026-12-25`
+/// The import map decides each `&mut` parameter's kind in the callee's own
+/// module, so type aliases (including chained aliases, array aliases, and
+/// imported/re-exported aliases) and colliding struct/class names across
+/// modules resolve accurately without relying on a flat bare-name table.
+#[test]
+fn build_import_map_resolves_borrowed_param_kind_in_callee_module() {
+    use crate::hir::lower::BorrowedParam;
+
+    let temp = tempfile::tempdir().unwrap();
+    let src = temp.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+
+    let mod_a = src.join("mod_a.spl");
+    let mod_b = src.join("mod_b.spl");
+    let mod_c = src.join("mod_c.spl");
+    let facade = src.join("facade.spl");
+
+    let mod_a_src = r#"
+pub struct Slot:
+    n: i64
+
+pub struct Item:
+    v: i64
+
+pub type P = Slot
+pub type Q = P
+pub type IntList = [i64]
+
+pub fn turn_alias(s: &mut P):
+    s = Slot(n: s.n + 1)
+
+pub fn turn_chain(s: &mut Q):
+    s = Slot(n: s.n + 2)
+
+pub fn push_alias(xs: &mut IntList):
+    xs.push(1)
+
+pub fn turn_item_struct(it: &mut Item):
+    it = Item(v: it.v + 1)
+"#;
+    let mod_b_src = r#"
+pub class Item:
+    v: i64
+
+pub type C = Item
+
+pub fn turn_item_class(it: &mut Item):
+    it = Item(v: it.v + 1)
+
+pub fn turn_class_alias(it: &mut C):
+    it = Item(v: it.v + 1)
+"#;
+    let facade_src = "export use mod_a.{P}\n";
+    let mod_c_src = r#"
+use mod_a.{Slot as LocalSlot}
+use facade.{P}
+
+pub fn turn_imported_alias(s: &mut LocalSlot):
+    s.n = s.n + 1
+
+pub fn turn_facade_alias(s: &mut P):
+    s.n = s.n + 1
+"#;
+
+    fs::write(&mod_a, mod_a_src).unwrap();
+    fs::write(&mod_b, mod_b_src).unwrap();
+    fs::write(&facade, facade_src).unwrap();
+    fs::write(&mod_c, mod_c_src).unwrap();
+
+    let file_sources = vec![
+        (mod_a, mod_a_src.to_string()),
+        (mod_b, mod_b_src.to_string()),
+        (facade, facade_src.to_string()),
+        (mod_c, mod_c_src.to_string()),
+    ];
+    let result = super::imports::build_import_map(&file_sources, &[src.clone()], &src);
+
+    assert_eq!(
+        result.borrowed_params.functions.get("mod_a__turn_alias"),
+        Some(&vec![Some(BorrowedParam::InPlace)])
+    );
+    assert_eq!(
+        result.borrowed_params.functions.get("mod_a__turn_chain"),
+        Some(&vec![Some(BorrowedParam::InPlace)])
+    );
+    assert_eq!(
+        result.borrowed_params.functions.get("mod_a__push_alias"),
+        Some(&vec![Some(BorrowedParam::InPlace)])
+    );
+    assert_eq!(
+        result.borrowed_params.functions.get("mod_a__turn_item_struct"),
+        Some(&vec![Some(BorrowedParam::InPlace)])
+    );
+    assert_eq!(
+        result.borrowed_params.functions.get("mod_b__turn_item_class"),
+        Some(&vec![Some(BorrowedParam::WriteBack)])
+    );
+    assert_eq!(
+        result.borrowed_params.functions.get("mod_b__turn_class_alias"),
+        Some(&vec![Some(BorrowedParam::WriteBack)])
+    );
+    assert_eq!(
+        result.borrowed_params.functions.get("mod_c__turn_imported_alias"),
+        Some(&vec![Some(BorrowedParam::InPlace)])
+    );
+    assert_eq!(
+        result.borrowed_params.functions.get("mod_c__turn_facade_alias"),
+        Some(&vec![Some(BorrowedParam::InPlace)])
+    );
+}

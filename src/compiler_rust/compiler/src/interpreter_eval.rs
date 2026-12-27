@@ -284,6 +284,13 @@ fn is_top_level_statement(item: &Node) -> bool {
     )
 }
 
+fn record_immutable_module_global(owner: Option<&Arc<str>>, name: &str) {
+    let owner = owner.cloned().unwrap_or_else(|| Arc::from("<entry>"));
+    crate::interpreter::IMMUTABLE_MODULE_GLOBALS.with(|cell| {
+        cell.borrow_mut().insert((owner, name.to_string()));
+    });
+}
+
 fn record_flattened_global(owner: Option<&Arc<str>>, name: String, value: Value) {
     MODULE_GLOBALS.with(|cell| {
         cell.borrow_mut().insert(name.clone(), value.clone());
@@ -1908,6 +1915,9 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                             if pending_flattened_global_owner.is_some() {
                                 global_views.foreign_written.push(name.clone());
                             }
+                            if !let_stmt.mutability.is_mutable() {
+                                record_immutable_module_global(pending_flattened_global_owner.as_ref(), &name);
+                            }
                             record_flattened_global(pending_flattened_global_owner.as_ref(), name, value.clone());
                         }
                     }
@@ -1926,6 +1936,7 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                     if pending_flattened_global_owner.is_some() {
                         global_views.foreign_written.push(const_stmt.name.clone());
                     }
+                    record_immutable_module_global(pending_flattened_global_owner.as_ref(), &const_stmt.name);
                     record_flattened_global(
                         pending_flattened_global_owner.as_ref(),
                         const_stmt.name.clone(),
@@ -1950,6 +1961,9 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                     );
                     if pending_flattened_global_owner.is_some() {
                         global_views.foreign_written.push(static_stmt.name.clone());
+                    }
+                    if !static_stmt.mutability.is_mutable() {
+                        record_immutable_module_global(pending_flattened_global_owner.as_ref(), &static_stmt.name);
                     }
                     record_flattened_global(
                         pending_flattened_global_owner.as_ref(),

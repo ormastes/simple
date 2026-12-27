@@ -87,6 +87,10 @@ pub(crate) enum BorrowedParam {
     /// A type parameter of the function.
     Generic,
     List,
+    /// Decided in the callee's module: a value struct or list written in place.
+    InPlace,
+    /// Decided in the callee's module: written back via `rt_mut_param_set`/`take`.
+    WriteBack,
     /// A type with this name: struct, class, enum, number, ...
     Named(String),
     Other,
@@ -98,9 +102,12 @@ pub(crate) struct BorrowedParams {
     /// By the mangled name of the function; only functions that have one. A call
     /// through a module's name (`m.f(x)`) finds its row only here.
     pub functions: HashMap<String, Vec<Option<BorrowedParam>>>,
+    /// By the mangled name of the method (`prefix__Owner_dot_method`), excluding
+    /// `self`; only methods that have a `&mut` user parameter.
+    pub methods: HashMap<String, Vec<Option<BorrowedParam>>>,
     /// Is a type a value struct? Without the names that are a struct in one
-    /// module and a class in another. The caller of `f(p: &mut Pair)` need not
-    /// import `Pair`.
+    /// module and a class in another. Retained as a fallback when a callee's
+    /// borrowed type could not be resolved in its defining module.
     pub value_kinds: HashMap<String, bool>,
 }
 

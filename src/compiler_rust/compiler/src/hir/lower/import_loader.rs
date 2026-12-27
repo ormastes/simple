@@ -1401,11 +1401,23 @@ impl Lowerer {
                         Some((type_row, opt_row, trait_row))
                     })?
                 });
-                let borrowed = items.iter().find_map(|item| match item {
-                    Node::Function(f) if f.name == original_name => {
-                        Some(Self::borrowed_param_row(&f.params, &f.generic_params))
-                    }
-                    _ => None,
+                let project_borrowed = self
+                    .qualified_import_functions
+                    .as_ref()
+                    .and_then(|m| m.get(&alias_name))
+                    .and_then(|target| {
+                        self.project_borrowed_params
+                            .as_ref()
+                            .and_then(|p| p.functions.get(target))
+                    })
+                    .cloned();
+                let borrowed = project_borrowed.or_else(|| {
+                    items.iter().find_map(|item| match item {
+                        Node::Function(f) if f.name == original_name => {
+                            Some(Self::borrowed_param_row(&f.params, &f.generic_params))
+                        }
+                        _ => None,
+                    })
                 });
                 if let Some(row) = borrowed.or_else(|| self.fn_param_borrowed.get(&original_name).cloned()) {
                     if !self.own_declared_function_names.contains(&alias_name) {
@@ -1445,7 +1457,10 @@ impl Lowerer {
                     self.extern_fn_names.insert(alias_name.clone());
                 }
                 if self.pure_functions.contains(&original_name) {
-                    self.pure_functions.insert(alias_name);
+                    self.pure_functions.insert(alias_name.clone());
+                }
+                if self.immutable_globals.contains(&original_name) {
+                    self.immutable_globals.insert(alias_name);
                 }
             }
         }
@@ -1820,7 +1835,23 @@ impl Lowerer {
                             })
                             .or_insert(ufcs_sig);
                         let fn_ty = self.module.types.register(HirType::Function { params, ret: ret_ty });
-                        let imported_borrowed = Self::borrowed_param_row(&func_def.params, &func_def.generic_params);
+                        let mangled_for_borrowed = (self.dependency_import_depth == 0)
+                            .then(|| {
+                                self.qualified_import_functions
+                                    .as_ref()
+                                    .and_then(|functions| functions.get(&func_def.name))
+                                    .cloned()
+                            })
+                            .flatten();
+                        let imported_borrowed = mangled_for_borrowed
+                            .as_ref()
+                            .and_then(|mangled| {
+                                self.project_borrowed_params
+                                    .as_ref()
+                                    .and_then(|p| p.functions.get(mangled))
+                            })
+                            .cloned()
+                            .unwrap_or_else(|| Self::borrowed_param_row(&func_def.params, &func_def.generic_params));
                         if imported_borrowed.iter().any(Option::is_some) {
                             self.fn_type_borrowed_params.insert(fn_ty, imported_borrowed.clone());
                         }
@@ -1831,12 +1862,7 @@ impl Lowerer {
                             self.merge_fn_param_signature_rows(func_def.name.clone(), &type_row, &opt_row, &trait_row);
                             self.fn_param_borrowed.insert(func_def.name.clone(), imported_borrowed.clone());
                             if self.dependency_import_depth == 0 {
-                                if let Some(mangled) = self
-                                    .qualified_import_functions
-                                    .as_ref()
-                                    .and_then(|functions| functions.get(&func_def.name))
-                                    .cloned()
-                                {
+                                if let Some(mangled) = mangled_for_borrowed {
                                     self.record_imported_readonly_params(&func_def.name, &mangled);
                                     self.fn_param_borrowed.insert(mangled.clone(), imported_borrowed);
                                     self.merge_fn_param_signature_rows(mangled, &type_row, &opt_row, &trait_row);
@@ -1890,6 +1916,21 @@ impl Lowerer {
                             TypeId::ANY
                         };
                         self.globals.insert(const_stmt.name.clone(), ty);
+                        self.immutable_globals.insert(const_stmt.name.clone());
+                        imported_count += 1;
+                    }
+                }
+                Node::Static(static_stmt) => {
+                    if self.should_import_symbol(&static_stmt.name, target) {
+                        let ty = if let Some(ref t) = static_stmt.ty {
+                            self.resolve_type(t).unwrap_or(TypeId::ANY)
+                        } else {
+                            self.resolve_imported_global_init_type(Some(&static_stmt.value), &items[..item_idx])
+                        };
+                        self.globals.insert(static_stmt.name.clone(), ty);
+                        if matches!(static_stmt.mutability, simple_parser::ast::Mutability::Immutable) {
+                            self.immutable_globals.insert(static_stmt.name.clone());
+                        }
                         imported_count += 1;
                     }
                 }
@@ -1904,6 +1945,9 @@ impl Lowerer {
                             } else {
                                 self.resolve_imported_global_init_type(let_stmt.value.as_ref(), &items[..item_idx])
                             };
+                            if matches!(let_stmt.mutability, simple_parser::ast::Mutability::Immutable) {
+                                self.immutable_globals.insert(n.clone());
+                            }
                             self.globals.insert(n, ty);
                             imported_count += 1;
                         }

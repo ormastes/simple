@@ -1938,7 +1938,17 @@ impl Lowerer {
             _ => row,
         };
         self.method_param_names.insert(key.clone(), row);
-        let borrowed = Self::borrowed_param_row(user_params, &[]);
+        let borrowed = self
+            .qualified_import_functions
+            .as_ref()
+            .and_then(|m| m.get(&key))
+            .and_then(|mangled| {
+                self.project_borrowed_params
+                    .as_ref()
+                    .and_then(|p| p.methods.get(mangled))
+            })
+            .cloned()
+            .unwrap_or_else(|| Self::borrowed_param_row(user_params, &[]));
         let borrowed = match self.method_param_borrowed.get(&key) {
             Some(existing) if *existing != borrowed => Vec::new(),
             _ => borrowed,

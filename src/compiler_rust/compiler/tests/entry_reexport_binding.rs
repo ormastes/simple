@@ -148,3 +148,65 @@ fn plain_use_beats_a_reexport_of_the_same_name() {
         assert_eq!(jit(&source), Ok(222), "jit: {imports}");
     }
 }
+
+/// Decision 31 (`seed_two_explicit_imports_of_one_name_last_wins_silently_2026-12-24`):
+/// two explicit `use` lines naming different definitions of one function in the
+/// entry file or in an imported module, or two `export use` lines in an imported
+/// module, must be refused instead of letting the last one win silently.
+fn load_entry_with_extra(extra: &[(&str, &str)], entry_src: &str) -> Result<(), String> {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let src = dir.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    for (name, body) in FILES.iter().chain(extra.iter()) {
+        fs::write(src.join(name), body).unwrap();
+    }
+    let main = src.join("main.spl");
+    fs::write(&main, entry_src).unwrap();
+    interpreter::clear_module_cache();
+    interpreter::clear_interpreter_state();
+    simple_compiler::pipeline::module_loader::load_module_with_imports(&main, &mut HashSet::new())
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+#[test]
+fn two_explicit_imports_of_different_functions_are_refused() {
+    for imports in [
+        "use one.{pick}\nuse two.{pick}",
+        "use two.{pick}\nuse one.{pick}",
+        "use one.{pick as chosen}\nuse two.{pick as chosen}",
+        "use one.{pick}\nuse facade.{pick}",
+    ] {
+        let source = entry(imports, if imports.contains("chosen") { "chosen" } else { "pick" });
+        let err = load_entry_with_extra(&[], &source).expect_err(imports);
+        assert!(err.contains("ambiguous import of `"), "{imports}: {err}");
+    }
+
+    // Two explicit imports inside an imported helper module.
+    let helper = "use one.{pick}\nuse two.{pick}\n\npub fn helper() -> i64:\n    pick(1)\n";
+    let main = "use helper.{helper}\n\nfn main() -> i64:\n    helper()\n";
+    let err = load_entry_with_extra(&[("helper.spl", helper)], main).expect_err("imported use conflict");
+    assert!(err.contains("ambiguous import of `pick`"), "{err}");
+
+    // Two explicit re-exports inside an imported facade module.
+    let bad_facade = "export use one.{pick}\nexport use two.{pick}\n";
+    for main_use in ["use bad_facade.{pick}", "use bad_facade.*"] {
+        let main = format!("{main_use}\n\nfn main() -> i64:\n    pick(1)\n");
+        let err = load_entry_with_extra(&[("bad_facade.spl", bad_facade)], &main).expect_err(main_use);
+        assert!(err.contains("ambiguous import of `pick`"), "{main_use}: {err}");
+    }
+}
+
+#[test]
+fn diamond_reexport_and_distinct_aliases_stay_valid() {
+    for imports in [
+        "use two.{pick}\nuse facade.{pick}",
+        "use facade.{pick}\nuse facade2.{pick}",
+        "use two.{pick}\nuse two.{pick}",
+        "use one.{pick as p1}\nuse two.{pick}",
+    ] {
+        let source = entry(imports, "pick");
+        assert_eq!(interpreted(&source), Ok(222), "interpreter: {imports}");
+        assert_eq!(jit(&source), Ok(222), "jit: {imports}");
+    }
+}

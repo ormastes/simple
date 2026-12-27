@@ -11,7 +11,7 @@ use crate::error::CompileError;
 use crate::value::Value;
 use simple_parser::ast::{Expr, FStringPart, Pattern, Type};
 
-use super::{Classes, Enums, ImplMethods, BLOCK_SCOPED_ENUMS, GLOBAL_ENUMS, MODULE_GLOBALS};
+use super::{Classes, Enums, Env, ImplMethods, BLOCK_SCOPED_ENUMS, CONST_NAMES, GLOBAL_ENUMS, IMMUTABLE_MODULE_GLOBALS, MODULE_GLOBALS};
 
 fn pattern_enum_name_matches(pattern_name: &str, value_name: &str) -> bool {
     if pattern_name == "_" || pattern_name == value_name || matches!(pattern_name, "Option" | "Result") {
@@ -133,6 +133,18 @@ pub(super) fn match_sequence_pattern(
     classes: &Classes,
     is_tuple: bool,
 ) -> Result<bool, CompileError> {
+    match_sequence_pattern_inner(value, patterns, bindings, enums, classes, is_tuple, None)
+}
+
+fn match_sequence_pattern_inner(
+    value: &Value,
+    patterns: &[Pattern],
+    bindings: &mut HashMap<String, Value>,
+    enums: &Enums,
+    classes: &Classes,
+    is_tuple: bool,
+    env: Option<&Env>,
+) -> Result<bool, CompileError> {
     // A `T?` tuple/array value (`fn pair() -> (i64, i64)?`, `Some((3, 4))`,
     // `Some([1, 2])`) is wrapped in `Option::Some(...)` on the interpreter
     // while flat on the JIT. Peel one Option::Some layer so `case (a, b):`
@@ -181,7 +193,7 @@ pub(super) fn match_sequence_pattern(
 
         // Match patterns before rest
         for (pat, val) in before_rest.iter().zip(values.iter()) {
-            if !pattern_matches(pat, val, bindings, enums, classes)? {
+            if !pattern_matches_inner(pat, val, bindings, enums, classes, env, false)? {
                 return Ok(false);
             }
         }
@@ -189,7 +201,7 @@ pub(super) fn match_sequence_pattern(
         // Match patterns after rest (from the end)
         for (i, pat) in after_rest.iter().enumerate() {
             let val_idx = values.len() - after_rest.len() + i;
-            if !pattern_matches(pat, &values[val_idx], bindings, enums, classes)? {
+            if !pattern_matches_inner(pat, &values[val_idx], bindings, enums, classes, env, false)? {
                 return Ok(false);
             }
         }
@@ -216,7 +228,7 @@ pub(super) fn match_sequence_pattern(
         }
 
         for (pat, val) in patterns.iter().zip(values.iter()) {
-            if !pattern_matches(pat, val, bindings, enums, classes)? {
+            if !pattern_matches_inner(pat, val, bindings, enums, classes, env, false)? {
                 return Ok(false);
             }
         }
@@ -343,12 +355,124 @@ fn describe_callable(value: &Value) -> String {
 /// to match and is recorded, and the arm errors if it then does not match at
 /// all. An alternative that does match (`case W(I8 | f):`, `case W(I8) | _:`)
 /// still wins, as at the top level.
+/// Resolve a capitalized/SCREAMING_SNAKE bare match arm name to an immutable
+/// module-level constant in `env`. Lowercase names and locally-shadowed names
+/// return `None` so they remain ordinary bindings.
+/// Bug: `seed_match_arm_named_constant_takes_every_value_2026-12-25`
+fn resolve_match_constant(name: &str, env: Option<&Env>) -> Option<Value> {
+    if !crate::pattern_case_naming::case_name_is_spelled_like_a_variant(name) {
+        return None;
+    }
+    let is_const_owner = |owner: &str, source_name: &str| {
+        IMMUTABLE_MODULE_GLOBALS.with(|cell| {
+            cell.borrow()
+                .iter()
+                .any(|(o, n)| o.as_ref() == owner && n == source_name)
+        })
+    };
+    let accept_value = |val: Value| (!is_callable_or_type_value(&val)).then_some(val);
+    if let Some(env) = env {
+        if env.is_local(name) {
+            return None;
+        }
+        if let Some((owner, source_name)) = env.global_binding(name) {
+            if is_const_owner(&owner, &source_name) {
+                return crate::interpreter::owned_global(&owner, &source_name).and_then(accept_value);
+            }
+            return None;
+        }
+        if env.scope().is_none() {
+            let owner = crate::interpreter::CURRENT_EXEC_MODULE
+                .with(|cell| cell.borrow().clone())
+                .unwrap_or_else(|| std::sync::Arc::from("<entry>"));
+            if is_const_owner(&owner, name) {
+                if let Some(val) = crate::interpreter::owned_global(&owner, name).and_then(accept_value) {
+                    return Some(val);
+                }
+            }
+            if let Some((target_owner, target_name)) = crate::interpreter::owner_bindings(&owner)
+                .and_then(|b| b.get(name).map(std::borrow::Cow::into_owned))
+            {
+                if is_const_owner(&target_owner, &target_name) {
+                    if let Some(val) =
+                        crate::interpreter::owned_global(&target_owner, &target_name).and_then(accept_value)
+                    {
+                        return Some(val);
+                    }
+                }
+                return None;
+            }
+            // Also check glob imports into the executing module.
+            for glob_owner in crate::interpreter::owner_glob_sources(&owner) {
+                if is_const_owner(&glob_owner, name) {
+                    if let Some(val) = crate::interpreter::owned_global(&glob_owner, name).and_then(accept_value) {
+                        return Some(val);
+                    }
+                }
+            }
+            return None;
+        }
+        // Inside a function frame with a GlobalScope: check the frame's own
+        // module owner, its explicit bindings, and its glob sources.
+        if let Some(scope) = env.scope() {
+            let owner = scope.owner();
+            if is_const_owner(owner, name) {
+                if let Some(val) = crate::interpreter::owned_global(owner, name).and_then(accept_value) {
+                    return Some(val);
+                }
+            }
+            for glob_owner in crate::interpreter::owner_glob_sources(owner) {
+                if is_const_owner(&glob_owner, name) {
+                    if let Some(val) = crate::interpreter::owned_global(&glob_owner, name).and_then(accept_value) {
+                        return Some(val);
+                    }
+                }
+            }
+        }
+        return None;
+    }
+    // Direct unit-test callers without an Env: consult entry-module constants or CONST_NAMES.
+    if is_const_owner("<entry>", name) {
+        if let Some(val) = crate::interpreter::owned_global("<entry>", name).and_then(accept_value) {
+            return Some(val);
+        }
+    }
+    if CONST_NAMES.with(|cell| cell.borrow().contains(name)) {
+        return MODULE_GLOBALS
+            .with(|cell| cell.borrow().get(name).cloned())
+            .and_then(accept_value);
+    }
+    None
+}
+
 pub(crate) fn match_arm_matches(
     pattern: &Pattern,
     value: &Value,
     bindings: &mut HashMap<String, Value>,
     enums: &Enums,
     classes: &Classes,
+) -> Result<bool, CompileError> {
+    match_arm_matches_with_env_opt(pattern, value, bindings, enums, classes, None)
+}
+
+pub(crate) fn match_arm_matches_in_env(
+    pattern: &Pattern,
+    value: &Value,
+    bindings: &mut HashMap<String, Value>,
+    enums: &Enums,
+    classes: &Classes,
+    env: &Env,
+) -> Result<bool, CompileError> {
+    match_arm_matches_with_env_opt(pattern, value, bindings, enums, classes, Some(env))
+}
+
+fn match_arm_matches_with_env_opt(
+    pattern: &Pattern,
+    value: &Value,
+    bindings: &mut HashMap<String, Value>,
+    enums: &Enums,
+    classes: &Classes,
+    env: Option<&Env>,
 ) -> Result<bool, CompileError> {
     // An arm with a real catch-all alternative (`case _ | I8:`, `case f | I8:`)
     // still matches anything.
@@ -362,7 +486,7 @@ pub(crate) fn match_arm_matches(
         }
     }
     let guard = MatchArmModeGuard::enter();
-    let matched = pattern_matches(pattern, value, bindings, enums, classes)?;
+    let matched = pattern_matches_inner(pattern, value, bindings, enums, classes, env, true)?;
     if !matched {
         if let Some((sub, payload)) = guard.take_refusal() {
             return Err(callable_scrutinee_error(
@@ -392,6 +516,18 @@ pub(crate) fn pattern_matches(
     bindings: &mut HashMap<String, Value>,
     enums: &Enums,
     classes: &Classes,
+) -> Result<bool, CompileError> {
+    pattern_matches_inner(pattern, value, bindings, enums, classes, None, false)
+}
+
+fn pattern_matches_inner(
+    pattern: &Pattern,
+    value: &Value,
+    bindings: &mut HashMap<String, Value>,
+    enums: &Enums,
+    classes: &Classes,
+    env: Option<&Env>,
+    top_level: bool,
 ) -> Result<bool, CompileError> {
     // Pattern matching is unchanged by the reference-semantics class carrier
     // (class_instance_reference_storage_2026-11-03.md): a `Value::ClassInstance`
@@ -454,16 +590,14 @@ pub(crate) fn pattern_matches(
                         let _ = payload;
                         return Ok(variant == name);
                     }
+                    // Before refusing as an unknown variant, check whether `name` is
+                    // a known module constant (e.g. `val DEFAULT_COLOR = Color.Red`).
+                    if MATCH_ARM_MODE.with(|m| m.get()) {
+                        if let Some(const_val) = resolve_match_constant(name, env) {
+                            return Ok(orig.nullable_eq(&const_val));
+                        }
+                    }
                     // See doc/08_tracking/bug/case_bare_ident_is_irrefutable_binding_2026-08-01.md
-                    //
-                    // The value IS an enum, its definition IS known, `name` is
-                    // NOT one of its variants, and `name` is spelled like a
-                    // variant/const. Binding here is what silently swallowed
-                    // every later arm (including `case _:`). Refuse, matching
-                    // the JIT/native lane's refusal in
-                    // `hir/lower/stmt_lowering.rs` -- the two engines must agree,
-                    // or the `[jit-fallback]` path just reroutes the program
-                    // into the same wrong answer.
                     if !enum_def.variants.is_empty()
                         && crate::pattern_case_naming::case_name_is_spelled_like_a_variant(name)
                     {
@@ -475,6 +609,26 @@ pub(crate) fn pattern_matches(
                              binding was really intended."
                         )));
                     }
+                }
+            }
+            if MATCH_ARM_MODE.with(|m| m.get())
+                && crate::pattern_case_naming::case_name_is_spelled_like_a_variant(name)
+            {
+                if let Some(const_val) = resolve_match_constant(name, env) {
+                    return Ok(orig.nullable_eq(&const_val));
+                }
+                if top_level {
+                    // Capitalized / SCREAMING_SNAKE arm name that is neither a
+                    // variant of the matched enum nor a known module constant:
+                    // refuse, matching the JIT/native HIR lane.
+                    // Bug: seed_match_arm_named_constant_takes_every_value_2026-12-25
+                    return Err(CompileError::Semantic(format!(
+                        "`case {name}:` is not a known constant or variant, so it would be an \
+                         irrefutable BINDING that matches every remaining value and makes \
+                         every later arm (including `case _:`) unreachable. Declare `{name}` \
+                         as a module constant (`val`/`const`), qualify an enum variant, or \
+                         use a lowercase name if a binding was really intended."
+                    )));
                 }
             }
             // Normal identifier pattern - bind the value
@@ -671,7 +825,7 @@ pub(crate) fn pattern_matches(
                 return match payload {
                     None => Ok(true),
                     Some(patterns) if patterns.len() == 1 => {
-                        pattern_matches(&patterns[0], value, bindings, enums, classes)
+                        pattern_matches_inner(&patterns[0], value, bindings, enums, classes, env, false)
                     }
                     _ => Ok(false),
                 };
@@ -737,7 +891,7 @@ pub(crate) fn pattern_matches(
                         crate::interpreter::note_enum_payload_function("match-arm", ve, vv, 0, vp.as_ref());
                         if patterns.len() == 1 {
                             // Single payload - match directly
-                            if pattern_matches(&patterns[0], vp.as_ref(), bindings, enums, classes)? {
+                            if pattern_matches_inner(&patterns[0], vp.as_ref(), bindings, enums, classes, env, false)? {
                                 return Ok(true);
                             }
                         } else {
@@ -746,7 +900,7 @@ pub(crate) fn pattern_matches(
                                 if patterns.len() == values.len() {
                                     let mut all_match = true;
                                     for (pat, val) in patterns.iter().zip(values.iter()) {
-                                        if !pattern_matches(pat, val, bindings, enums, classes)? {
+                                        if !pattern_matches_inner(pat, val, bindings, enums, classes, env, false)? {
                                             all_match = false;
                                             break;
                                         }
@@ -774,7 +928,7 @@ pub(crate) fn pattern_matches(
                 {
                     if let Some(inner) = value_payload {
                         if matches!(inner.as_ref(), Value::Enum { .. }) {
-                            return pattern_matches(pattern, inner.as_ref(), bindings, enums, classes);
+                            return pattern_matches_inner(pattern, inner.as_ref(), bindings, enums, classes, env, top_level);
                         }
                     }
                 }
@@ -799,7 +953,7 @@ pub(crate) fn pattern_matches(
                     return match payload {
                         None => Ok(true),
                         Some(patterns) if patterns.len() == 1 => {
-                            pattern_matches(&patterns[0], value, bindings, enums, classes)
+                            pattern_matches_inner(&patterns[0], value, bindings, enums, classes, env, false)
                         }
                         _ => Ok(false),
                     };
@@ -840,7 +994,7 @@ pub(crate) fn pattern_matches(
                                 let mut all_match = true;
                                 for (pat, field_name) in patterns.iter().zip(field_names.iter()) {
                                     if let Some(field_val) = obj_fields.get(*field_name) {
-                                        if !pattern_matches(pat, field_val, &mut temp_bindings, enums, classes)? {
+                                        if !pattern_matches_inner(pat, field_val, &mut temp_bindings, enums, classes, env, false)? {
                                             all_match = false;
                                             break;
                                         }
@@ -901,7 +1055,7 @@ pub(crate) fn pattern_matches(
             if enum_name == "Option" && variant == "Some" && !matches!(value, Value::Enum { .. } | Value::Nil) {
                 if let Some(patterns) = payload {
                     if patterns.len() == 1 {
-                        return pattern_matches(&patterns[0], value, bindings, enums, classes);
+                        return pattern_matches_inner(&patterns[0], value, bindings, enums, classes, env, false);
                     }
                 }
             }
@@ -909,8 +1063,8 @@ pub(crate) fn pattern_matches(
             Ok(false)
         }
 
-        Pattern::Tuple(patterns) => match_sequence_pattern(value, patterns, bindings, enums, classes, true),
-        Pattern::Array(patterns) => match_sequence_pattern(value, patterns, bindings, enums, classes, false),
+        Pattern::Tuple(patterns) => match_sequence_pattern_inner(value, patterns, bindings, enums, classes, true, env),
+        Pattern::Array(patterns) => match_sequence_pattern_inner(value, patterns, bindings, enums, classes, false, env),
 
         Pattern::Struct { name, fields } => {
             if let Value::Object {
@@ -931,7 +1085,7 @@ pub(crate) fn pattern_matches(
                     }
                     for (field_name, field_pat) in fields {
                         if let Some(field_val) = obj_fields.get(field_name) {
-                            if !pattern_matches(field_pat, field_val, bindings, enums, classes)? {
+                            if !pattern_matches_inner(field_pat, field_val, bindings, enums, classes, env, false)? {
                                 return Ok(false);
                             }
                         } else {
@@ -952,7 +1106,7 @@ pub(crate) fn pattern_matches(
                 .then(|| MATCH_ARM_REFUSAL.with(|r| r.borrow().clone()));
             for pat in patterns {
                 let mut temp_bindings = HashMap::new();
-                if pattern_matches(pat, orig, &mut temp_bindings, enums, classes)? {
+                if pattern_matches_inner(pat, orig, &mut temp_bindings, enums, classes, env, top_level)? {
                     if let Some(saved) = saved_refusal {
                         MATCH_ARM_REFUSAL.with(|r| *r.borrow_mut() = saved);
                     }
@@ -977,7 +1131,7 @@ pub(crate) fn pattern_matches(
             };
 
             if type_matches {
-                pattern_matches(pattern, orig, bindings, enums, classes)
+                pattern_matches_inner(pattern, orig, bindings, enums, classes, env, top_level)
             } else {
                 Ok(false)
             }
@@ -2386,7 +2540,10 @@ main = classify(0) + 10 * classify(5) + 100 * classify(42) + 1000 * classify(100
             payload: Some(vec![Pattern::Identifier("f".to_string())]),
         };
         assert!(match_arm_matches(&some_f, &ctor, &mut bindings, &enums, &classes).unwrap());
-        assert!(match_arm_matches(&pattern, &Value::Int(2), &mut bindings, &enums, &classes).unwrap());
+        // An unknown capitalized arm over plain data (`case I8:` on an i64 when `I8` is
+        // not a declared constant) is now refused instead of silently binding every value
+        // (seed_match_arm_named_constant_takes_every_value_2026-12-25).
+        assert!(match_arm_matches(&pattern, &Value::Int(2), &mut bindings, &enums, &classes).is_err());
         assert!(pattern_matches(&Pattern::Identifier("Handler".to_string()), &ctor, &mut bindings, &enums, &classes).unwrap());
     }
 

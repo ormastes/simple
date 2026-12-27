@@ -1,0 +1,45 @@
+# Reproducer spec for seed_match_arm_named_constant_takes_every_value_2026-12-25
+#
+# Verifies that `match x` with bare named module constants (`case A:` / `A:`,
+# on locals and fields, and imported constants) compares against the constant
+# value rather than binding every value on the first arm in both interpreter
+# and strict JIT lanes.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, file_exists, env_set}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.env.variables.{env_get}
+
+describe "Seed match arm named constant reproducer":
+    it "resolves known module constants in HIR and interpreter match arms":
+        val stmt_rs = file_read("src/compiler_rust/compiler/src/hir/lower/stmt_lowering.rs")
+        val control_rs = file_read("src/compiler_rust/compiler/src/hir/lower/expr/control.rs")
+        val interp_rs = file_read("src/compiler_rust/compiler/src/interpreter_patterns.rs")
+        expect(stmt_rs).to_contain("self.resolve_match_const_pattern(name)")
+        expect(control_rs).to_contain("pub(crate) fn resolve_match_const_pattern")
+        expect(interp_rs).to_contain("fn resolve_match_constant")
+
+    it "matches val A: u32 = 2 and val B: u32 = 3 by value in interpreter and JIT when SIMPLE_SEED_BIN is given":
+        val seed_bin = env_get("SIMPLE_SEED_BIN") ?? ""
+        if seed_bin != "":
+            expect(file_exists(seed_bin)).to_equal(true)
+            val program = "val A: u32 = 2\nval B: u32 = 3\nfn f(x: u32) -> i64:\n    match x:\n        case A: 10\n        case B: 20\n        case _: 30\nfn g(x: u32) -> i64:\n    match x:\n        A: 1\n        B: 2\n        _: 3\nfn main():\n    print(f(1u32).to_string() + \",\" + f(2u32).to_string() + \",\" + f(3u32).to_string() + \"|\" + g(1u32).to_string() + \",\" + g(2u32).to_string() + \",\" + g(3u32).to_string())\n"
+            val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+            val prev_mode = env_get("SIMPLE_EXECUTION_MODE") ?? ""
+            val prev_strict = env_get("SIMPLE_JIT_STRICT_ALL") ?? ""
+            env_set("SIMPLE_RUST_SEED_WARNING", "0")
+            env_set("SIMPLE_EXECUTION_MODE", "interpreter")
+            val (i_out, i_err, i_code) = process_run_bounded(seed_bin, ["-c", program], 30000, 65536)
+            env_set("SIMPLE_EXECUTION_MODE", "jit")
+            env_set("SIMPLE_JIT_STRICT_ALL", "1")
+            val (j_out, j_err, j_code) = process_run_bounded(seed_bin, ["-c", program], 30000, 65536)
+            env_set("SIMPLE_RUST_SEED_WARNING", prev_warn)
+            env_set("SIMPLE_EXECUTION_MODE", prev_mode)
+            env_set("SIMPLE_JIT_STRICT_ALL", prev_strict)
+            expect(i_code).to_equal(0)
+            expect(i_out.trim()).to_equal("30,10,20|3,1,2")
+            expect(j_code).to_equal(0)
+            expect(j_out.trim()).to_equal("30,10,20|3,1,2")
+        else:
+            val test_rs = file_read("src/compiler_rust/compiler/tests/match_const_pattern.rs")
+            expect(test_rs).to_contain("fn match_arm_named_u32_constants_compares_in_interpreter_and_jit()")

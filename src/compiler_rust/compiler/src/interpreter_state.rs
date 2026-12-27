@@ -1176,6 +1176,11 @@ thread_local! {
     pub(crate) static ACTOR_INBOX: RefCell<Option<Arc<Mutex<mpsc::Receiver<Message>>>>> = const { RefCell::new(None) };
     pub(crate) static ACTOR_OUTBOX: RefCell<Option<mpsc::SyncSender<Message>>> = const { RefCell::new(None) };
     pub(crate) static CONST_NAMES: RefCell<std::collections::HashSet<String>> = RefCell::new(std::collections::HashSet::new());
+    /// Immutable module-level bindings (`const`, `val`, immutable `static`) keyed
+    /// by `(owner, name)`. Used by `match` arms to distinguish module constants
+    /// from mutable module `var`s and function-local bindings.
+    pub(crate) static IMMUTABLE_MODULE_GLOBALS: RefCell<std::collections::HashSet<(Arc<str>, String)>> =
+        RefCell::new(std::collections::HashSet::new());
     /// Immutable variables tracked by naming pattern (lowercase without underscore suffix)
     /// These cannot be reassigned but support functional update with ->
     pub(crate) static IMMUTABLE_VARS: RefCell<std::collections::HashSet<String>> = RefCell::new(std::collections::HashSet::new());
@@ -2047,6 +2052,7 @@ pub fn clear_interpreter_state() {
     // Clear variable tracking
     MOVED_VARS.with(|cell| cell.borrow_mut().clear());
     CONST_NAMES.with(|cell| cell.borrow_mut().clear());
+    IMMUTABLE_MODULE_GLOBALS.with(|cell| cell.borrow_mut().clear());
     IMMUTABLE_VARS.with(|cell| cell.borrow_mut().clear());
     EXTERN_FUNCTIONS.with(|cell| cell.borrow_mut().clear());
     EXTERN_LINK_NAMES.with(|cell| *cell.borrow_mut() = ExternLinks::default());
@@ -2666,6 +2672,7 @@ interpreter_thread_state! {
     interface_bindings: HashMap<String, String> = INTERFACE_BINDINGS,
     generic_type_bindings: HashMap<String, Type> = GENERIC_TYPE_BINDINGS,
     const_names: std::collections::HashSet<String> = CONST_NAMES,
+    immutable_module_globals: std::collections::HashSet<(Arc<str>, String)> = IMMUTABLE_MODULE_GLOBALS,
     immutable_vars: std::collections::HashSet<String> = IMMUTABLE_VARS,
     extern_functions: std::collections::HashSet<String> = EXTERN_FUNCTIONS,
     extern_link_names: ExternLinks = EXTERN_LINK_NAMES,

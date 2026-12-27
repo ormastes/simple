@@ -1060,7 +1060,7 @@ pub(super) fn exec_block_closure_into(
                 for arm in &match_stmt.arms {
                     crate::interpreter::check_pattern_uninitialized_block_enum(&arm.pattern, local_env)?;
                     let mut bindings = std::collections::HashMap::new();
-                    if crate::interpreter::interpreter_patterns::match_arm_matches(&arm.pattern, &subject, &mut bindings, enums, classes)? {
+                    if crate::interpreter::interpreter_patterns::match_arm_matches_in_env(&arm.pattern, &subject, &mut bindings, enums, classes, local_env)? {
                         if let Some(guard) = &arm.guard {
                             let mut guard_env = local_env.clone();
                             for (name, value) in &bindings {
@@ -2036,7 +2036,7 @@ fn exec_block_closure_mut_inner<'a>(
                 for arm in &match_stmt.arms {
                     crate::interpreter::check_pattern_uninitialized_block_enum(&arm.pattern, local_env)?;
                     let mut bindings = std::collections::HashMap::new();
-                    if crate::interpreter::interpreter_patterns::match_arm_matches(&arm.pattern, &subject, &mut bindings, enums, classes)? {
+                    if crate::interpreter::interpreter_patterns::match_arm_matches_in_env(&arm.pattern, &subject, &mut bindings, enums, classes, local_env)? {
                         if let Some(guard) = &arm.guard {
                             let mut guard_env = local_env.clone();
                             for (name, value) in &bindings {
