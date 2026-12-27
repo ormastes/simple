@@ -1,0 +1,287 @@
+# Prevention spec for bug:spm_noarch_reinstall_keeps_removed_files_2026-12-25
+# Verifies cleanup safety invariants on noarch reinstall:
+# 1. User-modified files that the new release dropped are NOT deleted.
+# 2. Unrecorded user files are NOT deleted.
+# 3. Directories (even if emptied of dropped files) are NEVER removed.
+# 4. Legacy receipts with empty sha256 digests do NOT trigger blind deletion.
+
+use std.spec.*
+use app.pkg.tools_gh.{
+    SplitRepoInstallV1,
+    SplitRepoReleaseRequest,
+    TOOLS_INSTALL_RECEIPT_FILE,
+    ToolsInstallResult,
+    compute_file_sha256,
+    download_and_install_split_repo_release,
+    tools_tar_command
+}
+use app.spm.prerelease_policy.{SpmPrereleaseModeV1}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_is_real_no_follow, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read, file_write, secure_temp_dir}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+
+fn _unwrap_text(r: Result<text, text>) -> text:
+    match r:
+        case Ok(v): v
+        case Err(e):
+            expect("unexpected Err: {e}").to_equal("")
+            ""
+
+fn _unwrap_split_installed(r: Result<SplitRepoInstallV1, text>) -> ToolsInstallResult:
+    match r:
+        case Ok(SplitRepoInstallV1.Installed(res)): res
+        case Ok(SplitRepoInstallV1.NotPublished(reason)):
+            expect("unexpected NotPublished: {reason}").to_equal("")
+            ToolsInstallResult(
+                status: "", repo: "", tag: "", version: "", bundle: "", platform: "",
+                variant: "", asset_name: "", archive_url: "", archive_sha256: "",
+                install_dir: "", receipt_path: "", installed: [], dry_run: false
+            )
+        case Err(e):
+            expect("unexpected Err: {e}").to_equal("")
+            ToolsInstallResult(
+                status: "", repo: "", tag: "", version: "", bundle: "", platform: "",
+                variant: "", asset_name: "", archive_url: "", archive_sha256: "",
+                install_dir: "", receipt_path: "", installed: [], dry_run: false
+            )
+
+fn _pack_noarch_spk(tmp: text, folder: text, archive_name: text) -> (text, text):
+    val archive_path = tmp + "/" + archive_name
+    val (_, _, rc) = process_run(tools_tar_command(), ["-czf", archive_path, "-C", tmp + "/src", folder])
+    expect(rc).to_equal(0)
+    val sha = _unwrap_text(compute_file_sha256(archive_path))
+    val sha_path = archive_path + ".sha256"
+    file_write(sha_path, "{sha}  {archive_name}\n")
+    (archive_path, sha_path)
+
+describe "spm noarch reinstall cleanup safety invariants":
+    it "preserves user-modified files, unrecorded files, and directories while removing only unchanged dropped files":
+        dir_create_all("build/test-tmp")
+        val tmp = _unwrap_text(secure_temp_dir("build/test-tmp", "spm-noarch-safe-"))
+
+        val v1_folder = "safe-pkg-1.0.0-noarch"
+        val v1_root = tmp + "/src/" + v1_folder
+        dir_create_all(v1_root + "/src/obsolete_dir")
+        file_write(v1_root + "/package.sdn", "name: safe-pkg\nversion: 1.0.0\n")
+        file_write(v1_root + "/src/obsolete_dir/unchanged.spl", "pub fn old() -> i64:\n    1\n")
+        file_write(v1_root + "/src/modified_by_user.spl", "pub fn orig() -> i64:\n    2\n")
+        val (v1_archive, v1_sha) = _pack_noarch_spk(tmp, v1_folder, "safe-pkg-1.0.0-noarch.spk")
+
+        val pkg_base = tmp + "/packages"
+        val _ = _unwrap_split_installed(download_and_install_split_repo_release(SplitRepoReleaseRequest(
+            repo: "ormastes/simple-safe",
+            package_id: "safe-pkg",
+            archive_prefix: "safe-pkg",
+            supports_noarch_spk: true,
+            tag: "v1.0.0",
+            version: "1.0.0",
+            platform: "linux-x86_64",
+            variant: "release",
+            tool_names: [],
+            install_dir: "",
+            package_install_dir: pkg_base,
+            cache_dir: tmp + "/cache",
+            github_cli: "",
+            local_archive: v1_archive,
+            local_sha256_file: v1_sha,
+            dry_run: false,
+            force: false,
+            channel_mode: SpmPrereleaseModeV1.Allow
+        )))
+
+        val pkg_dest = pkg_base + "/safe-pkg"
+        # User edits one recorded file and adds an unrecorded local file.
+        file_write(pkg_dest + "/src/modified_by_user.spl", "pub fn orig() -> i64:\n    999\n")
+        file_write(pkg_dest + "/src/local_user_note.txt", "keep me\n")
+
+        # v2 ships only package.sdn and src/fresh.spl.
+        val v2_folder = "safe-pkg-2.0.0-noarch"
+        val v2_root = tmp + "/src/" + v2_folder
+        dir_create_all(v2_root + "/src")
+        file_write(v2_root + "/package.sdn", "name: safe-pkg\nversion: 2.0.0\n")
+        file_write(v2_root + "/src/fresh.spl", "pub fn fresh() -> i64:\n    3\n")
+        val (v2_archive, v2_sha) = _pack_noarch_spk(tmp, v2_folder, "safe-pkg-2.0.0-noarch.spk")
+
+        val _ = _unwrap_split_installed(download_and_install_split_repo_release(SplitRepoReleaseRequest(
+            repo: "ormastes/simple-safe",
+            package_id: "safe-pkg",
+            archive_prefix: "safe-pkg",
+            supports_noarch_spk: true,
+            tag: "v2.0.0",
+            version: "2.0.0",
+            platform: "linux-x86_64",
+            variant: "release",
+            tool_names: [],
+            install_dir: "",
+            package_install_dir: pkg_base,
+            cache_dir: tmp + "/cache",
+            github_cli: "",
+            local_archive: v2_archive,
+            local_sha256_file: v2_sha,
+            dry_run: false,
+            force: false,
+            channel_mode: SpmPrereleaseModeV1.Allow
+        )))
+
+        # Unchanged dropped file is removed.
+        expect(file_exists(pkg_dest + "/src/obsolete_dir/unchanged.spl")).to_equal(false)
+        # Directory itself is NEVER removed.
+        expect(dir_is_real_no_follow(pkg_dest + "/src/obsolete_dir")).to_equal(true)
+        # User-modified file is preserved intact.
+        expect(file_exists(pkg_dest + "/src/modified_by_user.spl")).to_equal(true)
+        expect(file_read(pkg_dest + "/src/modified_by_user.spl")).to_contain("999")
+        # Unrecorded user file is preserved intact.
+        expect(file_exists(pkg_dest + "/src/local_user_note.txt")).to_equal(true)
+        # New file is installed.
+        expect(file_exists(pkg_dest + "/src/fresh.spl")).to_equal(true)
+
+        dir_remove_all(tmp)
+
+    it "does not delete files from legacy receipts that lack valid sha256 digests":
+        dir_create_all("build/test-tmp")
+        val tmp = _unwrap_text(secure_temp_dir("build/test-tmp", "spm-noarch-legacy-"))
+        val pkg_base = tmp + "/packages"
+        val pkg_dest = pkg_base + "/legacy-pkg"
+        dir_create_all(pkg_dest + "/src")
+        file_write(pkg_dest + "/src/legacy_only.spl", "pub fn legacy() -> i64:\n    7\n")
+        # Simulate pre-fix receipt with empty sha256 string.
+        val legacy_receipt = "{archive_sha256: \"0000\", archive_url: \"file://old\", asset_name: \"legacy-pkg-1.0.0-noarch.spk\", bundle: \"noarch-spk\", install_dir: \"" + pkg_dest + "\", platform: noarch, repo: \"ormastes/simple-legacy\", schema: \"simple-pkg-tools-install/1\", tag: \"v1.0.0\", tools: [{name: \"src/legacy_only.spl\", path: \"" + pkg_dest + "/src/legacy_only.spl\", sha256: \"\"}], variant: release, version: \"1.0.0\"}\n"
+        file_write(pkg_dest + "/" + TOOLS_INSTALL_RECEIPT_FILE, legacy_receipt)
+
+        val v2_folder = "legacy-pkg-2.0.0-noarch"
+        val v2_root = tmp + "/src/" + v2_folder
+        dir_create_all(v2_root + "/src")
+        file_write(v2_root + "/package.sdn", "name: legacy-pkg\nversion: 2.0.0\n")
+        val (v2_archive, v2_sha) = _pack_noarch_spk(tmp, v2_folder, "legacy-pkg-2.0.0-noarch.spk")
+
+        val _ = _unwrap_split_installed(download_and_install_split_repo_release(SplitRepoReleaseRequest(
+            repo: "ormastes/simple-legacy",
+            package_id: "legacy-pkg",
+            archive_prefix: "legacy-pkg",
+            supports_noarch_spk: true,
+            tag: "v2.0.0",
+            version: "2.0.0",
+            platform: "linux-x86_64",
+            variant: "release",
+            tool_names: [],
+            install_dir: "",
+            package_install_dir: pkg_base,
+            cache_dir: tmp + "/cache",
+            github_cli: "",
+            local_archive: v2_archive,
+            local_sha256_file: v2_sha,
+            dry_run: false,
+            force: false,
+            channel_mode: SpmPrereleaseModeV1.Allow
+        )))
+
+        # Legacy unhashed entry must NOT be blindly deleted.
+        expect(file_exists(pkg_dest + "/src/legacy_only.spl")).to_equal(true)
+        expect(file_exists(pkg_dest + "/package.sdn")).to_equal(true)
+
+        dir_remove_all(tmp)
+
+    it "never traverses symlink parent dirs, symlink leaves, or control-byte paths and refuses overwriting symlinks":
+        dir_create_all("build/test-tmp")
+        val tmp = _unwrap_text(secure_temp_dir("build/test-tmp", "spm-noarch-sym-"))
+        val outside = tmp + "/outside"
+        dir_create_all(outside)
+        val victim_path = outside + "/victim.spl"
+        val leaf_victim_path = outside + "/leaf_victim.spl"
+        file_write(victim_path, "pub fn victim() -> i64:\n    42\n")
+        file_write(leaf_victim_path, "pub fn leaf() -> i64:\n    77\n")
+        val victim_sha = _unwrap_text(compute_file_sha256(victim_path))
+        val leaf_sha = _unwrap_text(compute_file_sha256(leaf_victim_path))
+
+        val pkg_base = tmp + "/packages"
+        val pkg_dest = pkg_base + "/sym-pkg"
+        dir_create_all(pkg_dest + "/src")
+        val (_, _, ln_dir_rc) = process_run("ln", ["-s", outside, pkg_dest + "/src/linked_dir"])
+        expect(ln_dir_rc).to_equal(0)
+        val (_, _, ln_leaf_rc) = process_run("ln", ["-s", leaf_victim_path, pkg_dest + "/src/linked_leaf.spl"])
+        expect(ln_leaf_rc).to_equal(0)
+        # Real file containing a control byte (TAB 0x09) in its name so the
+        # receipt control-byte guard is proven causally (without the guard it
+        # would be deleted because its SHA-256 matches).
+        val ctrl_path = pkg_dest + "/src/bad\tname.spl"
+        file_write(ctrl_path, "pub fn ctrl() -> i64:\n    11\n")
+        val ctrl_sha = _unwrap_text(compute_file_sha256(ctrl_path))
+
+        # Craft prior receipt naming the symlinked parent path, symlinked leaf,
+        # and the control-byte path, all with exact matching SHA-256.
+        val crafted_receipt = "{archive_sha256: \"0000\", archive_url: \"file://old\", asset_name: \"sym-pkg-1.0.0-noarch.spk\", bundle: \"noarch-spk\", install_dir: \"" + pkg_dest + "\", platform: noarch, repo: \"ormastes/simple-sym\", schema: \"simple-pkg-tools-install/1\", tag: \"v1.0.0\", tools: [{name: \"src/linked_dir/victim.spl\", path: \"" + pkg_dest + "/src/linked_dir/victim.spl\", sha256: \"" + victim_sha + "\"}, {name: \"src/linked_leaf.spl\", path: \"" + pkg_dest + "/src/linked_leaf.spl\", sha256: \"" + leaf_sha + "\"}, {name: \"src/bad\\tname.spl\", path: \"" + pkg_dest + "/src/bad\\tname.spl\", sha256: \"" + ctrl_sha + "\"}], variant: release, version: \"1.0.0\"}\n"
+        file_write(pkg_dest + "/" + TOOLS_INSTALL_RECEIPT_FILE, crafted_receipt)
+
+        # v2 drops all three paths and installs only package.sdn.
+        val v2_folder = "sym-pkg-2.0.0-noarch"
+        val v2_root = tmp + "/src/" + v2_folder
+        dir_create_all(v2_root + "/src")
+        file_write(v2_root + "/package.sdn", "name: sym-pkg\nversion: 2.0.0\n")
+        val (v2_archive, v2_sha) = _pack_noarch_spk(tmp, v2_folder, "sym-pkg-2.0.0-noarch.spk")
+
+        val _ = _unwrap_split_installed(download_and_install_split_repo_release(SplitRepoReleaseRequest(
+            repo: "ormastes/simple-sym",
+            package_id: "sym-pkg",
+            archive_prefix: "sym-pkg",
+            supports_noarch_spk: true,
+            tag: "v2.0.0",
+            version: "2.0.0",
+            platform: "linux-x86_64",
+            variant: "release",
+            tool_names: [],
+            install_dir: "",
+            package_install_dir: pkg_base,
+            cache_dir: tmp + "/cache",
+            github_cli: "",
+            local_archive: v2_archive,
+            local_sha256_file: v2_sha,
+            dry_run: false,
+            force: false,
+            channel_mode: SpmPrereleaseModeV1.Allow
+        )))
+
+        # Outside files must NEVER be deleted through symlinked parent or leaf,
+        # and control-byte paths must be rejected by _is_safe_noarch_rel_path.
+        expect(file_exists(victim_path)).to_equal(true)
+        expect(file_exists(leaf_victim_path)).to_equal(true)
+        expect(file_exists(ctrl_path)).to_equal(true)
+
+        # v3 attempts to write over the pre-existing symlink at src/linked_leaf.spl:
+        # install must refuse instead of following the symlink to leaf_victim_path.
+        val v3_folder = "sym-pkg-3.0.0-noarch"
+        val v3_root = tmp + "/src/" + v3_folder
+        dir_create_all(v3_root + "/src")
+        file_write(v3_root + "/package.sdn", "name: sym-pkg\nversion: 3.0.0\n")
+        file_write(v3_root + "/src/linked_leaf.spl", "pub fn clobber() -> i64:\n    0\n")
+        val (v3_archive, v3_sha) = _pack_noarch_spk(tmp, v3_folder, "sym-pkg-3.0.0-noarch.spk")
+
+        val v3_res = download_and_install_split_repo_release(SplitRepoReleaseRequest(
+            repo: "ormastes/simple-sym",
+            package_id: "sym-pkg",
+            archive_prefix: "sym-pkg",
+            supports_noarch_spk: true,
+            tag: "v3.0.0",
+            version: "3.0.0",
+            platform: "linux-x86_64",
+            variant: "release",
+            tool_names: [],
+            install_dir: "",
+            package_install_dir: pkg_base,
+            cache_dir: tmp + "/cache",
+            github_cli: "",
+            local_archive: v3_archive,
+            local_sha256_file: v3_sha,
+            dry_run: false,
+            force: false,
+            channel_mode: SpmPrereleaseModeV1.Allow
+        ))
+        var refused_overwrite = false
+        match v3_res:
+            case Err(msg):
+                if msg.contains("non-regular"):
+                    refused_overwrite = true
+            case _: ()
+        expect(refused_overwrite).to_equal(true)
+        expect(file_read(leaf_victim_path)).to_contain("77")
+
+        dir_remove_all(tmp)
