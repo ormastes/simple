@@ -1150,9 +1150,16 @@ pub fn rt_mem_snapshot_open(args: &[Value]) -> Result<Value, CompileError> {
                     0o600,
                 )
             };
+            let open_err = if fd < 0 { Some(std::io::Error::last_os_error()) } else { None };
             unsafe { libc::close(parent_fd) };
             if fd < 0 {
-                return Ok(Value::Int(-1));
+                return Ok(Value::Int(
+                    if open_err.as_ref().is_some_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists) {
+                        -2
+                    } else {
+                        -1
+                    },
+                ));
             }
             unsafe { std::fs::File::from_raw_fd(fd) }
         };
@@ -5142,4 +5149,40 @@ pub fn rt_file_open_under_root_read_v1(args: &[Value]) -> Result<Value, CompileE
     let result = unsafe { simple_runtime::value::rt_file_open_under_root_read_v1(
         values[0] as *const u8, values[1], values[2] as *const u8, values[3]) };
     Ok(Value::Int(result))
+}
+
+#[cfg(all(test, unix))]
+mod mem_snapshot_eexist_tests {
+    use super::*;
+
+    #[test]
+    fn rt_mem_snapshot_open_returns_minus_two_on_eexist_and_minus_one_on_other_errors() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("snapshot.log");
+        let path_str = target.to_string_lossy().to_string();
+
+        let first = rt_mem_snapshot_open(&[Value::text(path_str.clone())])
+            .expect("first open ok")
+            .as_int()
+            .expect("int handle");
+        assert!(first >= 0, "expected valid handle, got {first}");
+        let closed = rt_mem_snapshot_close(&[Value::Int(first)])
+            .expect("close ok")
+            .as_int()
+            .expect("int close");
+        assert_eq!(closed, 1);
+
+        let dup = rt_mem_snapshot_open(&[Value::text(path_str)])
+            .expect("second open ok")
+            .as_int()
+            .expect("int code");
+        assert_eq!(dup, -2, "existing snapshot file must return -2 (EEXIST)");
+
+        let missing = dir.path().join("missing_dir").join("snapshot.log");
+        let missing_code = rt_mem_snapshot_open(&[Value::text(missing.to_string_lossy().to_string())])
+            .expect("missing parent ok")
+            .as_int()
+            .expect("int code");
+        assert_eq!(missing_code, -1, "non-EEXIST failure must return -1");
+    }
 }

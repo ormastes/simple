@@ -1,0 +1,31 @@
+# @cover src/compiler_rust/compiler/src/interpreter/node_exec.rs
+# @cover src/compiler_rust/compiler/src/hir/lower/stmt_lowering.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Reproducer: stored nil or None read by last()/first()/pop() into a plain i64 place stops
+
+Bug: seed_absent_element_into_plain_place_does_not_stop_2026-12-24
+"""
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{process_run}
+
+fn run_snippet_stops(mode: text, code: text, expect_sub: text) -> bool:
+    val (out, err, code_rc) = process_run("env", ["SIMPLE_EXECUTION_MODE={mode}", simple_binary(), "-c", code])
+    val combined = "{out}\n{err}"
+    val has_passed = out.contains("passed")
+    code_rc != 0 and (not has_passed) and combined.contains(expect_sub)
+
+describe "absent element into plain place reproducer":
+    it "stops for typed [i64?] holding nil or None read via last, first, and pop in both engines":
+        for mode in ["interpret", "jit"]:
+            for stored in ["nil", "None"]:
+                for read_op in ["last", "first", "pop"]:
+                    val src = "fn main():\n    var xs: [i64?] = [" + stored + "]\n    val p: i64 = xs." + read_op + "()\n    print \"passed\"\n"
+                    expect(run_snippet_stops(mode, src, "E1003")).to_equal(true)
+
+    it "stops at runtime for untyped [nil] read via last, first, and pop into a plain i64 place":
+        for mode in ["interpret", "jit"]:
+            for read_op in ["last", "first", "pop"]:
+                val src = "fn read_elem(xs: any):\n    val p: i64 = xs." + read_op + "()\n    print \"passed\"\nfn main():\n    var xs: [i64?] = [nil]\n    read_elem(xs)\n"
+                expect(run_snippet_stops(mode, src, "{read_op}: element is None")).to_equal(true)

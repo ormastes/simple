@@ -21,7 +21,7 @@ impl<'a> MirLowerer<'a> {
             // unconditionally), breaking bounds-guarded checks such as
             // `i < args.len() and args[i] == ...` under `SIMPLE_COVERAGE=1`.
             self.lower_short_circuit_logical(op, left, right)
-        } else if matches!(op, BinOp::Eq | BinOp::NotEq)
+        } else if matches!(op, BinOp::Eq | BinOp::Is | BinOp::NotEq)
             && ((matches!(right.kind, HirExprKind::Nil)
                 && (self.is_tagged_optional_slot(left.ty) || left.ty == TypeId::ANY))
                 || (matches!(left.kind, HirExprKind::Nil)
@@ -30,13 +30,15 @@ impl<'a> MirLowerer<'a> {
             // OPTIONAL-VS-NIL COMPARISON. A tagged `T?` slot may hold either the
             // nil sentinel or a canonical `Option::None` (typed `Dict.get` builds
             // a real Option since 9d21958ee39). A word compare against the
-            // sentinel only saw the former, so `d.get(k) == nil` was false and
-            // `!= nil` true on a miss -- the pure-Simple HIR SymbolTable then
-            // returned a garbage id for every fresh struct name ("own struct has
-            // a stale declaration"). Use the same presence predicate as `??`.
+            // sentinel only saw the former, so `d.get(k) == nil` and
+            // `d.get(k) is nil` were false and `!= nil` true on a miss -- the
+            // pure-Simple HIR SymbolTable then returned a garbage id for every
+            // fresh struct name ("own struct has a stale declaration"). Use the
+            // same presence predicate as `??` (Decision 53: `is nil` matches
+            // `== nil` across every lane).
             let value_expr = if matches!(right.kind, HirExprKind::Nil) { left } else { right };
             let value_reg = self.lower_expr(value_expr)?;
-            let predicate = if op == BinOp::Eq { "rt_is_none" } else { "rt_is_some" };
+            let predicate = if matches!(op, BinOp::Eq | BinOp::Is) { "rt_is_none" } else { "rt_is_some" };
             self.with_func(|func, current_block| {
                 let dest = func.new_vreg();
                 let block = func.block_mut(current_block).unwrap();
@@ -47,7 +49,7 @@ impl<'a> MirLowerer<'a> {
                 });
                 dest
             })
-        } else if matches!(op, BinOp::Eq | BinOp::NotEq)
+        } else if matches!(op, BinOp::Eq | BinOp::Is | BinOp::NotEq)
             && ((matches!(right.kind, HirExprKind::Nil) && matches!(left.ty, TypeId::F32 | TypeId::F64))
                 || (matches!(left.kind, HirExprKind::Nil) && matches!(right.ty, TypeId::F32 | TypeId::F64)))
         {
@@ -69,18 +71,19 @@ impl<'a> MirLowerer<'a> {
             };
             let value_reg = self.lower_expr(value_expr)?;
             let sentinel_reg = self.lower_float_expr(f64::from_bits(3))?;
+            let float_op = if op == BinOp::Is { BinOp::Eq } else { op };
             self.with_func(|func, current_block| {
                 let dest = func.new_vreg();
                 let block = func.block_mut(current_block).unwrap();
                 block.instructions.push(MirInst::BinOp {
                     dest,
-                    op,
+                    op: float_op,
                     left: value_reg,
                     right: sentinel_reg,
                 });
                 dest
             })
-        } else if matches!(op, BinOp::Eq | BinOp::NotEq)
+        } else if matches!(op, BinOp::Eq | BinOp::Is | BinOp::NotEq)
             && ((matches!(right.kind, HirExprKind::Nil) && self.is_unboxed_non_optional_scalar(left.ty))
                 || (matches!(left.kind, HirExprKind::Nil) && self.is_unboxed_non_optional_scalar(right.ty)))
         {

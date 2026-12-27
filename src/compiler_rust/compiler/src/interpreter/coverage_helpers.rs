@@ -419,6 +419,7 @@ impl CondProbe<'_> {
                 self.eval(right, env, functions, classes, enums, impl_methods)
             }
             _ => {
+                let _clear = super::push_expected_target_type(None);
                 let value = evaluate_expr(expr, env, functions, classes, enums, impl_methods)?;
                 let result = super::interpreter_control::is_condition_present(expr, &value);
                 simple_runtime::coverage::coverage_record_condition(

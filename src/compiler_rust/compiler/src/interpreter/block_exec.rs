@@ -378,14 +378,26 @@ fn reject_empty_accessor_binding(
     classes: &mut HashMap<String, Arc<ClassDef>>,
     enums: &Enums,
     impl_methods: &ImplMethods,
-) -> Result<(), CompileError> {
+) -> Result<Option<String>, CompileError> {
     use crate::hir::lower::{
         accessor_binding, accessor_binding_with_oracle, collection_element_is_optional_ast_type, is_optional_ast_type,
         AccessorBinding, OptionalPlaceOracle,
     };
+    let mut tested_let_name: Option<String> = None;
+    if let simple_parser::ast::Node::Let(let_stmt) = stmt {
+        if let Some(AccessorBinding::Tested(_)) = accessor_binding(stmt, tail) {
+            let pat = match &let_stmt.pattern {
+                simple_parser::ast::Pattern::Typed { pattern, .. } => pattern.as_ref(),
+                other => other,
+            };
+            if let simple_parser::ast::Pattern::Identifier(n) | simple_parser::ast::Pattern::MutIdentifier(n) = pat {
+                tested_let_name = Some(n.clone());
+            }
+        }
+    }
     // Without its tail every such binding must exist: this finds the receiver.
     let Some(AccessorBinding::MustExist { receiver, method }) = accessor_binding(stmt, &[]) else {
-        return Ok(());
+        return Ok(tested_let_name);
     };
     // A receiver that is no value (a type or module name) is the binding's own
     // business, and so is its error.
@@ -395,7 +407,7 @@ fn reject_empty_accessor_binding(
         _ => false,
     };
     if !empty {
-        return Ok(());
+        return Ok(tested_let_name);
     }
 
     struct InterpOptionalPlaceOracle<'a> {
@@ -638,6 +650,35 @@ fn reject_empty_accessor_binding(
                 _ => false,
             }
         }
+
+        fn assign_target_is_plain_non_optional(&self, target: &Expr) -> bool {
+            match target {
+                Expr::FieldAccess { .. } => self.resolve_place_type(target).is_some_and(|ty| {
+                    !is_optional_ast_type(&ty)
+                        && !matches!(ty, Type::Simple(ref n) if matches!(n.as_str(), "any" | "Any"))
+                }),
+                Expr::Identifier(name) => {
+                    if let Some(ty) = self
+                        .env
+                        .declared_slot_type(name)
+                        .cloned()
+                        .or_else(|| super::global_declared_slot_type(self.env, name))
+                    {
+                        let resolved = super::resolve_declared_type_alias(&ty);
+                        return !is_optional_ast_type(&resolved)
+                            && !matches!(resolved, Type::Simple(ref n) if matches!(n.as_str(), "any" | "Any"));
+                    }
+                    match self.env.get(name) {
+                        Some(val) => {
+                            !val.is_nil_like()
+                                && !matches!(val, Value::Enum { enum_name, .. } if enum_name == "Option")
+                        }
+                        None => false,
+                    }
+                }
+                _ => false,
+            }
+        }
     }
 
     let oracle = InterpOptionalPlaceOracle {
@@ -653,7 +694,7 @@ fn reject_empty_accessor_binding(
     ) {
         return Err(CompileError::semantic(format!("{method} on empty array")));
     }
-    Ok(())
+    Ok(tested_let_name)
 }
 
 fn exec_block_statements_body(
@@ -666,7 +707,7 @@ fn exec_block_statements_body(
 ) -> Result<Control, CompileError> {
     for (i, stmt) in block.statements.iter().enumerate() {
         super::interpreter_state::set_current_node_span(stmt.span().map(Into::into));
-        reject_empty_accessor_binding(
+        let tested_let = reject_empty_accessor_binding(
             stmt,
             &block.statements[..i],
             &block.statements[i + 1..],
@@ -677,7 +718,14 @@ fn exec_block_statements_body(
             enums,
             impl_methods,
         )?;
-        match exec_node(stmt, env, functions, classes, enums, impl_methods)? {
+        let ctrl = exec_node(stmt, env, functions, classes, enums, impl_methods)?;
+        if let Some(name) = tested_let {
+            env.set_declared_slot_type(
+                &name,
+                Some(Type::Optional(Box::new(Type::Simple("any".to_string())))),
+            );
+        }
+        match ctrl {
             Control::Next => {}
             flow @ (Control::Return(_) | Control::Break(..) | Control::Continue(_)) => {
                 return Ok(flow);
@@ -976,7 +1024,7 @@ fn exec_block_fn_statements_body(
                 .map(super::resolve_declared_type_alias)
                 .as_ref()
                 .is_some_and(crate::hir::lower::is_optional_ast_type);
-            reject_empty_accessor_binding(
+            let tested_let = reject_empty_accessor_binding(
                 stmt,
                 &block.statements[..i],
                 &block.statements[i + 1..],
@@ -987,7 +1035,14 @@ fn exec_block_fn_statements_body(
                 enums,
                 impl_methods,
             )?;
-            exec_node(stmt, env, functions, classes, enums, impl_methods)?
+            let ctrl = exec_node(stmt, env, functions, classes, enums, impl_methods)?;
+            if let Some(name) = tested_let {
+                env.set_declared_slot_type(
+                    &name,
+                    Some(Type::Optional(Box::new(Type::Simple("any".to_string())))),
+                );
+            }
+            ctrl
         };
         match node_ctrl {
             Control::Next => {}

@@ -732,6 +732,7 @@ pub(super) fn eval_op_expr(
             let mut pre_evaluated: Option<(Value, Value)> = None;
             match op {
                 BinOp::AndSuspend => {
+                    let _clear = crate::interpreter::push_expected_target_type(None);
                     let left_val = evaluate_expr(left, env, functions, classes, enums, impl_methods)?;
                     let left_result = is_condition_present(left, &left_val);
 
@@ -747,6 +748,7 @@ pub(super) fn eval_op_expr(
                     return Ok(Some(Value::Bool(right_result)));
                 }
                 BinOp::OrSuspend => {
+                    let _clear = crate::interpreter::push_expected_target_type(None);
                     let left_val = evaluate_expr(left, env, functions, classes, enums, impl_methods)?;
                     let left_result = is_condition_present(left, &left_val);
 
@@ -762,6 +764,7 @@ pub(super) fn eval_op_expr(
                     return Ok(Some(Value::Bool(right_result)));
                 }
                 BinOp::And | BinOp::Or if crate::interpreter::is_coverage_enabled() => {
+                    let _clear = crate::interpreter::push_expected_target_type(None);
                     // A standalone `and`/`or` is its own decision; record its
                     // operands as conditions. Same short-circuit semantics.
                     return crate::interpreter::eval_and_or_decision(
@@ -775,6 +778,7 @@ pub(super) fn eval_op_expr(
                     .map(Some);
                 }
                 BinOp::And => {
+                    let _clear = crate::interpreter::push_expected_target_type(None);
                     let left_val = evaluate_expr(left, env, functions, classes, enums, impl_methods)?;
                     if !is_condition_present(left, &left_val) {
                         return Ok(Some(Value::Bool(false)));
@@ -783,6 +787,7 @@ pub(super) fn eval_op_expr(
                     return Ok(Some(Value::Bool(is_condition_present(right, &right_val))));
                 }
                 BinOp::Or => {
+                    let _clear = crate::interpreter::push_expected_target_type(None);
                     let left_val = evaluate_expr(left, env, functions, classes, enums, impl_methods)?;
                     if is_condition_present(left, &left_val) {
                         return Ok(Some(Value::Bool(true)));
@@ -791,6 +796,7 @@ pub(super) fn eval_op_expr(
                     return Ok(Some(Value::Bool(is_condition_present(right, &right_val))));
                 }
                 BinOp::ShiftRight | BinOp::ShiftLeft | BinOp::Compose => {
+                    let _clear = crate::interpreter::push_expected_target_type(None);
                     // Compose operators: f >> g → \__c0..: g(f(__c0..)),
                     // f << g → \__c0..: f(g(__c0..)). The lambda takes what the
                     // inner function takes (todo 1126).
@@ -834,6 +840,7 @@ pub(super) fn eval_op_expr(
                     pre_evaluated = Some((left_val, right_val));
                 }
                 BinOp::PipeForward => {
+                    let _clear = crate::interpreter::push_expected_target_type(None);
                     // Pipe forward: x |> f → f(x), x |> f(a) → f(x, a)
                     // Must intercept BEFORE evaluating right side to prepend left as first arg
                     let left_val = evaluate_expr(left, env, functions, classes, enums, impl_methods)?;
@@ -978,10 +985,12 @@ pub(super) fn eval_op_expr(
 
             let (mut left_val, mut right_val) = match pre_evaluated {
                 Some(values) => values,
-                None if !matches!(left.as_ref(), Expr::Float(_)) && !matches!(right.as_ref(), Expr::Float(_)) => (
-                    evaluate_expr(left, env, functions, classes, enums, impl_methods)?,
-                    evaluate_expr(right, env, functions, classes, enums, impl_methods)?,
-                ),
+                None if !matches!(left.as_ref(), Expr::Float(_)) && !matches!(right.as_ref(), Expr::Float(_)) => {
+                    let _g = crate::interpreter::push_expected_target_type(None);
+                    let lv = evaluate_expr(left, env, functions, classes, enums, impl_methods)?;
+                    let rv = evaluate_expr(right, env, functions, classes, enums, impl_methods)?;
+                    (lv, rv)
+                }
                 None => {
                     // An untyped float literal beside an `f32` operand takes the
                     // `f32` width, matching HIR literal typing on the JIT/native
@@ -1007,6 +1016,7 @@ pub(super) fn eval_op_expr(
                         let _g = crate::interpreter::push_expected_target_type(f32_expected());
                         evaluate_expr(left, env, functions, classes, enums, impl_methods)?
                     } else {
+                        let _g = crate::interpreter::push_expected_target_type(None);
                         evaluate_expr(left, env, functions, classes, enums, impl_methods)?
                     };
                     let left_now_f32 = left_is_f32 || matches!(left_val, Value::Float32(_));
@@ -1014,6 +1024,7 @@ pub(super) fn eval_op_expr(
                         let _g = crate::interpreter::push_expected_target_type(f32_expected());
                         evaluate_expr(right, env, functions, classes, enums, impl_methods)?
                     } else {
+                        let _g = crate::interpreter::push_expected_target_type(None);
                         evaluate_expr(right, env, functions, classes, enums, impl_methods)?
                     };
                     (left_val, right_val)
@@ -2170,7 +2181,12 @@ pub(super) fn eval_op_expr(
                 }
             }
 
-            let val = evaluate_expr(operand, env, functions, classes, enums, impl_methods)?;
+            let val = if matches!(op, UnaryOp::Neg) {
+                evaluate_expr(operand, env, functions, classes, enums, impl_methods)?
+            } else {
+                let _clear = crate::interpreter::push_expected_target_type(None);
+                evaluate_expr(operand, env, functions, classes, enums, impl_methods)?
+            };
 
             // Check for unit type safety
             if let Value::Unit { value, suffix, family } = &val {

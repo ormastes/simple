@@ -500,7 +500,23 @@ pub(crate) fn instantiate_class_with_def(
         if arg.name.is_none() && matches!(&arg.value, simple_parser::ast::Expr::StructSpread(_)) {
             continue;
         }
-        let val = evaluate_expr(&arg.value, env, functions, classes, enums, impl_methods)?;
+        let target_field_ty = if let Some(name) = &arg.name {
+            class_def.fields.iter().find(|f| &f.name == name).map(|f| &f.ty)
+        } else {
+            let mut probe = positional_idx;
+            while probe < class_def.fields.len()
+                && named_fields.contains(class_def.fields[probe].name.as_str())
+            {
+                probe += 1;
+            }
+            class_def.fields.get(probe).map(|f| &f.ty)
+        }
+        .map(crate::interpreter::resolve_declared_type_alias)
+        .filter(|ty| matches!(ty, Type::Simple(n) if n == "bool") || matches!(ty, Type::Array { .. }));
+        let val = {
+            let _field_target = crate::interpreter::push_expected_target_type(target_field_ty);
+            evaluate_expr(&arg.value, env, functions, classes, enums, impl_methods)?
+        };
         if let Some(name) = &arg.name {
             if !fields.contains_key(name) {
                 // E1012 - Undefined Field

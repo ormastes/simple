@@ -1030,6 +1030,7 @@ pub(crate) trait OptionalPlaceOracle {
     fn method_arg_is_optional(&self, receiver: &Expr, method: &str, arg_idx: usize, arg_name: Option<&str>) -> bool;
     fn struct_field_is_optional(&self, struct_name: &str, field_name: &str) -> bool;
     fn assign_target_is_optional(&self, target: &Expr) -> bool;
+    fn assign_target_is_plain_non_optional(&self, target: &Expr) -> bool;
 }
 
 pub(crate) fn is_optional_ast_type(ty: &ast::Type) -> bool {
@@ -1071,6 +1072,35 @@ pub(crate) fn accessor_binding_with_oracle<'a>(
     tail_is_return: bool,
     oracle: Option<&dyn OptionalPlaceOracle>,
 ) -> Option<AccessorBinding<'a>> {
+    if let Node::Assignment(stmt) = node {
+        if stmt.op != ast::AssignOp::Assign {
+            return None;
+        }
+        let Expr::MethodCall {
+            receiver, method, args, ..
+        } = &stmt.value
+        else {
+            return None;
+        };
+        if !args.is_empty() || !matches!(method.as_str(), "pop" | "first" | "last") {
+            return None;
+        }
+        if !matches!(&stmt.target, Expr::Identifier(_) | Expr::FieldAccess { .. }) {
+            return None;
+        }
+        if !is_plain_place(receiver) {
+            return None;
+        }
+        if let Some(oracle) = oracle {
+            if !oracle.assign_target_is_plain_non_optional(&stmt.target) {
+                return None;
+            }
+        }
+        return Some(AccessorBinding::MustExist {
+            receiver: receiver.as_ref(),
+            method: method.as_str(),
+        });
+    }
     let Node::Let(stmt) = node else { return None };
     let Some(Expr::MethodCall { receiver, method, args, .. }) = &stmt.value else { return None };
     if !args.is_empty() || !matches!(method.as_str(), "pop" | "first" | "last") {
@@ -1700,6 +1730,21 @@ impl OptionalPlaceOracle for HirOptionalPlaceOracle<'_> {
                     _ => false,
                 }
             }),
+            _ => false,
+        }
+    }
+
+    fn assign_target_is_plain_non_optional(&self, target: &Expr) -> bool {
+        match target {
+            Expr::Identifier(_) | Expr::FieldAccess { .. } => self
+                .resolve_ast_place_type(target)
+                .is_some_and(|ty| {
+                    !self.lowerer.is_optional_source_type(ty)
+                        && !matches!(
+                            self.lowerer.module.types.get(ty),
+                            None | Some(HirType::Any) | Some(HirType::Nil) | Some(HirType::Void)
+                        )
+                }),
             _ => false,
         }
     }
@@ -2385,10 +2430,27 @@ impl Lowerer {
             }
             let is_last = index + 1 == block.statements.len();
             ctx.in_tail_block = block_is_tail && is_last && matches!(node, Node::If(_) | Node::Match(_));
+            let tail_float_return = block_is_tail
+                && is_last
+                && matches!(node, Node::Expression(_))
+                && (matches!(ctx.return_type, TypeId::F32 | TypeId::F64)
+                    || matches!(
+                        self.option_payload(ctx.return_type)
+                            .or_else(|| self.optional_enum_payload_inner(ctx.return_type)),
+                        Some(TypeId::F32 | TypeId::F64)
+                    ));
+            let prev_tail_expected = if tail_float_return {
+                Some(std::mem::replace(&mut self.expected_target_type, Some(ctx.return_type)))
+            } else {
+                None
+            };
             let lowered = match statement_owner.take() {
                 Some(owner) => self.lower_node_as_owner(node, owner, ctx),
                 None => self.lower_node(node, ctx),
             };
+            if let Some(prev) = prev_tail_expected {
+                self.expected_target_type = prev;
+            }
             ctx.in_tail_block = block_is_tail;
             stmts.extend(lowered?);
             // `val alias = subject` of a presence-guarded local proves `alias`
@@ -2575,6 +2637,80 @@ impl Lowerer {
             }),
         };
         Some((narrowed_let, view_idx))
+    }
+
+    /// Runtime stop when an untyped/erased `xs.last()` / `first()` / `pop()`
+    /// yields an absent element (`nil` / `None`) into a plain non-optional
+    /// declared place (bug seed_absent_element_into_plain_place_does_not_stop_2026-12-24).
+    fn guard_absent_accessor_into_plain(
+        &self,
+        value: HirExpr,
+        rhs_ast: &Expr,
+        slot_ty: TypeId,
+        ctx: &mut FunctionContext,
+    ) -> HirExpr {
+        let Expr::MethodCall { method, args, .. } = rhs_ast else {
+            return value;
+        };
+        if !args.is_empty() || !matches!(method.as_str(), "last" | "first" | "pop") {
+            return value;
+        }
+        if self.is_optional_source_type(slot_ty)
+            || matches!(
+                self.module.types.get(slot_ty),
+                None | Some(HirType::Any) | Some(HirType::Nil) | Some(HirType::Void) | Some(HirType::Bool)
+            )
+        {
+            return value;
+        }
+        if !matches!(value.ty, TypeId::ANY | TypeId::NIL) {
+            return value;
+        }
+        let val_ty = value.ty;
+        let tmp_idx = ctx.add_local("$accessor_elem".to_string(), TypeId::ANY, Mutability::Immutable);
+        let tmp_read = HirExpr {
+            kind: HirExprKind::Local(tmp_idx),
+            ty: TypeId::ANY,
+        };
+        let is_none = HirExpr {
+            kind: HirExprKind::BuiltinCall {
+                name: "rt_is_none".to_string(),
+                args: vec![tmp_read.clone()],
+            },
+            ty: TypeId::BOOL,
+        };
+        let panic_stmt = HirStmt::If {
+            condition: is_none,
+            then_block: vec![HirStmt::Expr(HirExpr {
+                kind: HirExprKind::BuiltinCall {
+                    name: "rt_panic".to_string(),
+                    args: vec![HirExpr {
+                        kind: HirExprKind::String(format!("{method}: element is None")),
+                        ty: TypeId::STRING,
+                    }],
+                },
+                ty: TypeId::NIL,
+            })],
+            else_block: None,
+            span: None,
+        };
+        HirExpr {
+            kind: HirExprKind::LetIn {
+                local_idx: tmp_idx,
+                value: Box::new(value),
+                body: Box::new(HirExpr {
+                    kind: HirExprKind::Block(vec![
+                        panic_stmt,
+                        HirStmt::Expr(HirExpr {
+                            kind: HirExprKind::Local(tmp_idx),
+                            ty: val_ty,
+                        }),
+                    ]),
+                    ty: val_ty,
+                }),
+            },
+            ty: val_ty,
+        }
     }
 
     /// `if a.len() == 0: panic("pop on empty array")` before a binding that
@@ -3063,19 +3199,25 @@ impl Lowerer {
                     // `val a = x` under a presence guard binds the payload
                     // (the alias inherits the narrowing); `val a: T? = x`
                     // keeps the Option.
-                    Some(match explicit_target_ty {
-                        Some(slot) if self.is_optional_source_type(slot) => self.narrowed_value_for_slot(lowered?, slot, ctx),
+                    let val = match explicit_target_ty {
+                        Some(slot) if self.is_optional_source_type(slot) => {
+                            let val = self.narrowed_value_for_slot(lowered?, slot, ctx);
+                            self.coerce_numeric_for_float_slot(val, slot)
+                        }
                         _ => {
                             let value = Self::narrowed_payload_read(lowered?, ctx);
                             if ctx.tested_accessor_lets.contains(&(let_stmt as *const ast::LetStmt as usize)) {
                                 self.array_accessor_as_optional(value)
                             } else if let Some(slot) = explicit_target_ty {
-                                self.narrowed_value_for_slot(value, slot, ctx)
+                                let value = self.narrowed_value_for_slot(value, slot, ctx);
+                                let value = self.coerce_numeric_for_float_slot(value, slot);
+                                self.guard_absent_accessor_into_plain(value, v, slot, ctx)
                             } else {
                                 value
                             }
                         }
-                    })
+                    };
+                    Some(val)
                 } else {
                     None
                 };
@@ -3609,13 +3751,50 @@ impl Lowerer {
                         self.expected_target_type = prev_expected;
                         lowered?
                     }
-                    // `flag = opt.?` on a `bool` place stores the test, not the
-                    // `T?` value whose nil word 3 reads back as true.
-                    None if target.ty == TypeId::BOOL
-                        && compound_assign_binop(assign.op).is_none()
-                        && matches!(assign.value, Expr::ExistsCheck(_)) =>
+                    // `flag = opt.?` or `flag = if c: opt.? else: false` on a
+                    // `bool` place stores the presence test, not the `T?` value
+                    // whose nil word 3 reads back as true.
+                    None if target.ty == TypeId::BOOL && compound_assign_binop(assign.op).is_none() => {
+                        if matches!(assign.value, Expr::ExistsCheck(_)) {
+                            self.lower_condition(&assign.value, ctx)?
+                        } else {
+                            let prev_expected = std::mem::replace(&mut self.expected_target_type, Some(TypeId::BOOL));
+                            let lowered = self.lower_expr(&assign.value, ctx);
+                            self.expected_target_type = prev_expected;
+                            lowered?
+                        }
+                    }
+                    None if compound_assign_binop(assign.op).is_none()
+                        && (matches!(target.ty, TypeId::F32 | TypeId::F64)
+                            || matches!(
+                                self.option_payload(target.ty)
+                                    .or_else(|| self.optional_enum_payload_inner(target.ty)),
+                                Some(TypeId::F32 | TypeId::F64)
+                            )
+                            || match self.module.types.get(target.ty) {
+                                Some(HirType::Dict { value, .. }) => {
+                                    matches!(*value, TypeId::F32 | TypeId::F64)
+                                        || matches!(
+                                            self.option_payload(*value)
+                                                .or_else(|| self.optional_enum_payload_inner(*value)),
+                                            Some(TypeId::F32 | TypeId::F64)
+                                        )
+                                }
+                                Some(HirType::Tuple(elems)) => elems.iter().any(|e| {
+                                    matches!(*e, TypeId::F32 | TypeId::F64)
+                                        || matches!(
+                                            self.option_payload(*e)
+                                                .or_else(|| self.optional_enum_payload_inner(*e)),
+                                            Some(TypeId::F32 | TypeId::F64)
+                                        )
+                                }),
+                                _ => false,
+                            }) =>
                     {
-                        self.lower_condition(&assign.value, ctx)?
+                        let prev_expected = std::mem::replace(&mut self.expected_target_type, Some(target.ty));
+                        let lowered = self.lower_expr(&assign.value, ctx);
+                        self.expected_target_type = prev_expected;
+                        lowered?
                     }
                     None => self.lower_expr(&assign.value, ctx)?,
                 };
@@ -3626,6 +3805,8 @@ impl Lowerer {
                 };
                 let value = if compound_assign_binop(assign.op).is_none() {
                     let value = self.narrowed_value_for_slot(value, target.ty, ctx);
+                    let value = self.coerce_numeric_for_float_slot(value, target.ty);
+                    let value = self.guard_absent_accessor_into_plain(value, &assign.value, target.ty, ctx);
                     self.coerce_array_store(&target, value, ctx)?
                 } else {
                     value

@@ -70,7 +70,7 @@ fn float_literal(integer: i128, target: TypeId) -> f64 {
     }
 }
 
-fn convert_element(value: HirExpr, target: TypeId) -> HirExpr {
+pub(super) fn convert_element(value: HirExpr, target: TypeId) -> HirExpr {
     if !matches!(target, TypeId::F32 | TypeId::F64) {
         return value;
     }
@@ -240,6 +240,54 @@ impl Lowerer {
             )));
         }
         Ok(convert_element(value, target))
+    }
+
+    pub(in crate::hir::lower) fn coerce_numeric_for_float_slot(
+        &self,
+        expr: HirExpr,
+        slot_ty: TypeId,
+    ) -> HirExpr {
+        if matches!(slot_ty, TypeId::F32 | TypeId::F64) {
+            if integer_width(expr.ty).is_some()
+                || (matches!(expr.ty, TypeId::F32 | TypeId::F64) && expr.ty != slot_ty)
+            {
+                return convert_element(expr, slot_ty);
+            }
+            return expr;
+        }
+        let opt_inner = self
+            .option_payload(slot_ty)
+            .or_else(|| self.optional_enum_payload_inner(slot_ty));
+        if let Some(inner @ (TypeId::F32 | TypeId::F64)) = opt_inner {
+            if let HirExprKind::Call { func, mut args } = expr.kind {
+                if args.len() == 1
+                    && matches!(
+                        &func.kind,
+                        HirExprKind::Global(name) if name == "Some" || name == "Option::Some"
+                    )
+                {
+                    let arg = args.remove(0);
+                    let converted = self.coerce_numeric_for_float_slot(arg, inner);
+                    return HirExpr {
+                        kind: HirExprKind::Call {
+                            func,
+                            args: vec![converted],
+                        },
+                        ty: expr.ty,
+                    };
+                }
+                return HirExpr {
+                    kind: HirExprKind::Call { func, args },
+                    ty: expr.ty,
+                };
+            }
+            if integer_width(expr.ty).is_some()
+                || (matches!(expr.ty, TypeId::F32 | TypeId::F64) && expr.ty != inner)
+            {
+                return convert_element(expr, inner);
+            }
+        }
+        expr
     }
 
     pub(in crate::hir::lower) fn coerce_array_store(

@@ -230,16 +230,40 @@ impl Lowerer {
         function: &HirExpr,
         args: &[ast::Argument],
     ) -> LowerResult<Vec<Option<TypeId>>> {
-        if !args.iter().any(|arg| matches!(arg.value, Expr::Array(_) | Expr::ArrayRepeat { .. }))
-            || args.iter().any(|arg| matches!(arg.value, Expr::Spread(_)))
-        {
+        if args.iter().any(|arg| matches!(arg.value, Expr::Spread(_))) {
             return Ok(Vec::new());
         }
         let fn_ty = self.global_fn_value_type(function).unwrap_or(function.ty);
         let Some(HirType::Function { params, .. }) = self.module.types.get(fn_ty) else { return Ok(Vec::new()) };
-        let target = |i: usize| params.get(i).copied().filter(|t| matches!(self.module.types.get(*t), Some(HirType::Array { .. })));
+        let is_float_or_opt_float = |t: TypeId| {
+            matches!(t, TypeId::F32 | TypeId::F64)
+                || matches!(
+                    self.option_payload(t).or_else(|| self.optional_enum_payload_inner(t)),
+                    Some(TypeId::F32 | TypeId::F64)
+                )
+        };
+        let target = |i: usize| {
+            params.get(i).copied().filter(|t| {
+                *t == TypeId::BOOL
+                    || is_float_or_opt_float(*t)
+                    || matches!(self.module.types.get(*t), Some(HirType::Array { .. }))
+            })
+        };
         if args.iter().all(|arg| arg.name.is_none()) {
-            return Ok((0..args.len()).map(target).collect());
+            let targets: Vec<Option<TypeId>> = (0..args.len())
+                .map(|i| {
+                    let t = target(i)?;
+                    if t == TypeId::BOOL
+                        || is_float_or_opt_float(t)
+                        || matches!(args[i].value, Expr::Array(_) | Expr::ArrayRepeat { .. })
+                    {
+                        Some(t)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            return Ok(targets);
         }
         let (Expr::Identifier(name), HirExprKind::Global(symbol)) = (callee, &function.kind) else { return Ok(Vec::new()) };
         let names = self.fn_param_names.get(symbol).or_else(|| {
@@ -251,7 +275,16 @@ impl Lowerer {
         let Some(names) = names else { return Ok(Vec::new()) };
         let mut by_source = vec![None; args.len()];
         for (i, slot) in Self::named_call_slots(name, names, args, std::iter::repeat(()))?.into_iter().enumerate() {
-            if let Some((source, ())) = slot { by_source[source] = target(i); }
+            if let Some((source, ())) = slot {
+                if let Some(t) = target(i) {
+                    if t == TypeId::BOOL
+                        || is_float_or_opt_float(t)
+                        || matches!(args[source].value, Expr::Array(_) | Expr::ArrayRepeat { .. })
+                    {
+                        by_source[source] = Some(t);
+                    }
+                }
+            }
         }
         Ok(by_source)
     }
@@ -1294,7 +1327,7 @@ impl Lowerer {
         args: &[ast::Argument],
         ctx: &mut FunctionContext,
     ) -> LowerResult<HirExpr> {
-        let _ = self.expected_target_type.take();
+        let call_expected_target = self.expected_target_type.take();
         let orig_callee = callee;
         let callee = match callee {
             Expr::GenericInst { expr, .. } => expr.as_ref(),
@@ -1356,7 +1389,29 @@ impl Lowerer {
                         kind: HirExprKind::Global(name.clone()),
                         ty: TypeId::ANY,
                     });
-                    let args_hir = self.lower_call_args(args, ctx)?;
+                    let expected_some_float_inner = if name == "Some" {
+                        call_expected_target
+                            .and_then(|ty| {
+                                self.option_payload(ty)
+                                    .or_else(|| self.optional_enum_payload_inner(ty))
+                            })
+                            .filter(|inner| matches!(*inner, TypeId::F32 | TypeId::F64))
+                    } else {
+                        None
+                    };
+                    let mut args_hir = if let Some(inner) = expected_some_float_inner {
+                        let prev = std::mem::replace(&mut self.expected_target_type, Some(inner));
+                        let lowered = self.lower_call_args(args, ctx);
+                        self.expected_target_type = prev;
+                        lowered?
+                    } else {
+                        self.lower_call_args(args, ctx)?
+                    };
+                    if let Some(inner) = expected_some_float_inner {
+                        if let Some(arg) = args_hir.pop() {
+                            args_hir.push(self.coerce_numeric_for_float_slot(arg, inner));
+                        }
+                    }
                     // Keep an already-known function or nominal record payload
                     // on Some, including record variables and call results.
                     // Otherwise `Some(owned)` binds ANY and a later field read
@@ -1687,11 +1742,17 @@ impl Lowerer {
                         let param_tys = param_tys.clone();
                         out.push(self.lower_lambda_with_param_types(params, body, *capture_all, ctx, &param_tys)?);
                     }
-                    (Expr::Array(_) | Expr::ArrayRepeat { .. }, _) if array_targets.get(i).copied().flatten().is_some() => {
-                        let saved = std::mem::replace(&mut self.expected_target_type, array_targets[i]);
+                    (_, _) if array_targets.get(i).copied().flatten().is_some() => {
+                        let target_ty = array_targets[i];
+                        let saved = std::mem::replace(&mut self.expected_target_type, target_ty);
                         let result = self.lower_expr(&arg.value, ctx);
                         self.expected_target_type = saved;
-                        out.push(result?);
+                        let lowered = result?;
+                        let lowered = match target_ty {
+                            Some(slot) => self.coerce_numeric_for_float_slot(lowered, slot),
+                            None => lowered,
+                        };
+                        out.push(lowered);
                     }
                     _ => out.push(self.lower_expr(&arg.value, ctx)?),
                 }

@@ -4357,7 +4357,7 @@ impl<'a> MirLowerer<'a> {
                 {
                     return true;
                 }
-                if matches!(op, BinOp::Eq | BinOp::NotEq) {
+                if matches!(op, BinOp::Eq | BinOp::Is | BinOp::NotEq) {
                     let nil_other = if matches!(right.kind, HirExprKind::Nil) {
                         Some(left.as_ref())
                     } else if matches!(left.kind, HirExprKind::Nil) {
