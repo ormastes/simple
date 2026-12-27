@@ -309,32 +309,41 @@ describe "A5 representation manifest reaches actual compiler consumers":
         val source = fixture_valid_boundary_v1()
         val path = "src/app/representation_codec.spl"
         val module_name = "fixture_pkg.representation_codec"
-        val module = lower_representation_fixture_v1(source, path, module_name)
+        val parsed = parse_full_frontend(source, path, path, Logger(level: 0))
+        var lowering = HirLowering.with_filename(path)
+        val module: HirModule = lowering.lower_module(parsed)
+        expect(lowering.errors.len()).to_equal(0)
+        expect(module.representation_declarations.len()).to_be_greater_than(0)
         expect(hir_module_encode_reason(module)).to_equal("")
         val encoded = hir_module_encode(module)
         expect(encoded != "").to_be(true)
-        val decoded = hir_module_decode(encoded)
-        expect(decoded != nil).to_be(true)
-        var restored = decoded.unwrap()
-        expect(hir_module_encode(restored)).to_equal(encoded)
-        expect(restored.representation_declarations.len()).to_equal(module.representation_declarations.len())
+        val decoded_unbound = hir_module_decode(encoded)
+        expect(decoded_unbound != nil).to_be(true)
+        val restored_unbound = decoded_unbound.unwrap()
+        expect(hir_module_encode(restored_unbound)).to_equal(encoded)
+        expect(restored_unbound.representation_declarations.len()).to_equal(module.representation_declarations.len())
 
-        # Fresh post-decode invocation binding admits valid context...
+        # Unbound decoded HIR must fail closed before post-decode invocation binding.
+        val prebind_receipt = collect_module_representation_receipt_v1(
+            module_name, restored_unbound, AssuranceStrictness.Critical)
+        assert_representation_diagnostics_v1(prebind_receipt, "E-MC-REP-002", true)
+
+        # Fresh post-decode invocation binding on an independent decode admits valid context...
         val valid_ctx = representation_source_context_v1(
             fixture_representation_project_v1(), module_logical_name_from_path(path),
             sha256_text(source))
-        var admitted = restored
-        admitted.representation_declarations = representation_bind_hir_v1(restored, valid_ctx)
+        var admitted = hir_module_decode(encoded).unwrap()
+        admitted.representation_declarations = representation_bind_hir_v1(admitted, valid_ctx)
         val admitted_receipt = collect_module_representation_receipt_v1(
             module_name, admitted, AssuranceStrictness.Critical)
         expect(admitted_receipt.errors.len()).to_equal(0)
 
-        # ...and rejects missing or stale invocation context.
+        # ...and rejects missing or stale invocation context on fresh decodes.
         val missing_ctx = representation_source_context_v1(
             representation_context_from_project_v1("", REPRESENTATION_PROJECT_PATH),
             module_logical_name_from_path(path), sha256_text(source))
-        var unbound = restored
-        unbound.representation_declarations = representation_bind_hir_v1(restored, missing_ctx)
+        var unbound = hir_module_decode(encoded).unwrap()
+        unbound.representation_declarations = representation_bind_hir_v1(unbound, missing_ctx)
         val missing_receipt = collect_module_representation_receipt_v1(
             module_name, unbound, AssuranceStrictness.Critical)
         assert_representation_diagnostics_v1(missing_receipt, "E-MC-REP-002", true)
@@ -342,8 +351,8 @@ describe "A5 representation manifest reaches actual compiler consumers":
         val stale_ctx = representation_source_context_v1(
             fixture_representation_project_v1(), module_logical_name_from_path(path),
             sha256_text(source + "# stale\n"))
-        var stale = restored
-        stale.representation_declarations = representation_bind_hir_v1(restored, stale_ctx)
+        var stale = hir_module_decode(encoded).unwrap()
+        stale.representation_declarations = representation_bind_hir_v1(stale, stale_ctx)
         val stale_receipt = collect_module_representation_receipt_v1(
             module_name, stale, AssuranceStrictness.Critical)
         assert_representation_diagnostics_v1(stale_receipt, "E-MC-REP-004", true)

@@ -1156,7 +1156,28 @@ impl CompilerDriver:
                         error_index = error_index + 1
                     if module == nil and errors.len() == 0:
                         infrastructure_error = "HIR shard lowering returned no module"
+        # Capture raw pre-representation warnings and pre-encode raw unbound
+        # representation declarations before representation_bind_module_facts_v1
+        # mutates nested fields in place (source_binding.spl).
+        var cache_warnings: [text] = []
+        # One complete-body encode per registered module, shared by the parser
+        # transaction store and the body archive below (both run in this same
+        # owned scope, on the same unchanged module). Before, each publication
+        # re-encoded: 3 encodes per module
+        # (stage2_hir_registration_reencode_timeout_2026-10-16). Scratch of this
+        # scope; never retained past the transaction.
+        var registration_body: HirEncodedBodyV1? = None
+        var raw_representation_body_ready = false
         if errors.len() == 0 and infrastructure_error == "":
+            for message in warnings:
+                cache_warnings.push(message)
+            if not cached and module.representation_declarations.len() > 0:
+                if (env_get("SIMPLE_HIR_CODEC_ROUNDTRIP")) == "1":
+                    val round_trip = hir_codec_roundtrip_selfcheck(module)
+                    log_compiler_message_v1(hir_codec_roundtrip_line(round_trip, source.path), self.ctx.options.diagnostics_to_stderr)
+                    module = round_trip.module
+                registration_body = Some(hir_encoded_body_v1(module))
+                raw_representation_body_ready = true
             module.representation_declarations = representation_bind_module_facts_v1(
                 representation_contexts, source.module_name, module)
             val representation_receipt = collect_module_representation_receipt_v1(
@@ -1168,15 +1189,8 @@ impl CompilerDriver:
             print_gate_warnings_v1(source.module_name, tc_receipt.warnings)
             for message in tc_receipt.warnings: warnings.push(message)
             for message in tc_receipt.errors: errors.push(message)
-        # One complete-body encode per registered module, shared by the parser
-        # transaction store and the body archive below (both run in this same
-        # owned scope, on the same unchanged module). Before, each publication
-        # re-encoded: 3 encodes per module
-        # (stage2_hir_registration_reencode_timeout_2026-10-16). Scratch of this
-        # scope; never retained past the transaction.
-        var registration_body: HirEncodedBodyV1? = None
         if errors.len() == 0 and infrastructure_error == "":
-            if not cached and (env_get("SIMPLE_HIR_CODEC_ROUNDTRIP")) == "1":
+            if not cached and not raw_representation_body_ready and (env_get("SIMPLE_HIR_CODEC_ROUNDTRIP")) == "1":
                 val round_trip = hir_codec_roundtrip_selfcheck(module)
                 log_compiler_message_v1(hir_codec_roundtrip_line(round_trip, source.path), self.ctx.options.diagnostics_to_stderr)
                 module = round_trip.module
@@ -1201,7 +1215,8 @@ impl CompilerDriver:
                     # classify a missing binding using another module's reason.
                     infrastructure_error = "HIR shard parser binding unavailable for {source.path}"
                 else:
-                    registration_body = Some(hir_encoded_body_v1(module))
+                    if not raw_representation_body_ready:
+                        registration_body = Some(hir_encoded_body_v1(module))
                     # Default shard route: hand the body to a second scope
                     # (driver_hir_shard_stage_v1) so the store's decode and
                     # self-check do not stack on this scope's parse AST and
@@ -1218,7 +1233,7 @@ impl CompilerDriver:
                     if not staged_store:
                         if val body = registration_body:
                             stored = hir_cache_store_encoded_in_owned_scope(
-                                transaction_cache_key, body, warnings, parser_record,
+                                transaction_cache_key, body, cache_warnings, parser_record,
                                 self.ctx.options.library_mode)
                     if not stored and not staged_store:
                         # Every refusal -- codec, storage cap, or an I/O
@@ -1244,7 +1259,7 @@ impl CompilerDriver:
                 var produced_input = input
                 produced_input.module_name = module.name
                 val archived = if val body = registration_body:
-                    hir_body_archive_store_encoded_in_owned_scope_v1(produced_input, body, warnings)
+                    hir_body_archive_store_encoded_in_owned_scope_v1(produced_input, body, cache_warnings)
                 else:
                     Err("HIR shard archive encoded snapshot unavailable")
                 if archived.is_err():
@@ -1282,6 +1297,7 @@ impl CompilerDriver:
             return driver_hir_failed_shard_receipt_v1(-1)
         val errors_owned = rt_transient_heap_promote(errors)
         val warnings_owned = rt_transient_heap_promote(warnings)
+        val cache_warnings_owned = rt_transient_heap_promote(cache_warnings)
         val failure_owned = infrastructure_error == "" or rt_transient_heap_promote(infrastructure_error)
         val aspect_owned = aspect_semantic.is_none() or rt_transient_heap_promote(aspect_semantic)
         val abi_owned = rt_transient_heap_promote(abi_receipt)
@@ -1302,7 +1318,7 @@ impl CompilerDriver:
         if archive_input.is_some():
             actual_lowering.lowered_trait_count_value = 0
         hir_cache_clear_last_warnings()
-        if not (errors_owned and warnings_owned and failure_owned and abi_owned and memos_owned and frontend_owned and
+        if not (errors_owned and warnings_owned and cache_warnings_owned and failure_owned and abi_owned and memos_owned and frontend_owned and
                 cache_reason_owned and archive_owned and cfg_owned and aspect_owned):
             val ended = driver_abort_reverse_reference_parse_scope_v1(reverse_token)
             # Partial root promotion cannot authorize another task in this
@@ -1319,7 +1335,7 @@ impl CompilerDriver:
         # lowering scratch of this transaction are reclaimed.
         if staged_store:
             stored = driver_hir_shard_stage_publish_v1(hir_shard_queue_dir_v1(), source.path,
-                transaction_cache_key, warnings, self.ctx.options.library_mode)
+                transaction_cache_key, cache_warnings, self.ctx.options.library_mode)
             if not stored:
                 store_refused_codec = true
         # These context allocations happen AFTER scratch reclamation.
