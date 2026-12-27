@@ -1,0 +1,197 @@
+# @cover src/compiler/00.common/runtime_value_v1.spl
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# @cover src/compiler/70.backend/backend/interpreter_expr.spl
+# @cover src/compiler/70.backend/backend/interpreter_places.spl
+# @req REQ-SSPEC-UNIT
+# Bug: selfhosted_interpreter_refuses_tuple_dict_key_2026-12-24
+"""
+Prevention spec for `selfhosted_interpreter_refuses_tuple_dict_key_2026-12-24`:
+Verifies `Value.Tuple` dict key encoding/decoding in `backend_dict_key_encode_v1`
+and `backend_dict_key_decode_v1` as well as full self-hosted HIR interpreter
+execution of `test/fixtures/compiler/tuple_equality/tuple_dict_keys.spl` and
+focused positive/negative scenarios (nested tuples, empty tuples, mixed types,
+structs/enums/arrays/options inside tuples, dict literals, `.keys()`, `.items()`,
+`.contains_key()`, `.set()`, `.remove()`, overwrite, `+=`, and unhashable/absent
+negative controls).
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.{
+    BackendResult, Value, EnumPayloadValue,
+    backend_dict_key_encode_v1, backend_dict_key_decode_v1
+}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn run_interp(name: text, src: text) -> text:
+    val module = parse_full_frontend(src, name + ".spl", name, Logger(level: 0))
+    var lowering = HirLowering.with_filename(name + ".spl")
+    val hir = lowering.lower_module(module)
+    if lowering.errors.len() > 0:
+        return "hir:" + lowering.errors[0].message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(BackendResult.Value(Value.String(s))): "str:" + s
+        case Ok(BackendResult.Value(Value.Bool(b))): if b: "bool:true" else: "bool:false"
+        case Ok(_): "other"
+        case Err(e): "err:" + e.message
+
+describe "tuple dictionary key codec (backend_dict_key_encode_v1 / decode_v1)":
+    it "round-trips empty, flat, mixed, and nested tuples":
+        val backend = InterpreterBackendImpl.new()
+        val empty_t = Value.Tuple([])
+        val enc_empty = backend_dict_key_encode_v1(empty_t)
+        expect(enc_empty.is_some()).to_equal(true)
+        expect(backend.values_equal(backend_dict_key_decode_v1(enc_empty.unwrap()), empty_t)).to_equal(true)
+
+        val pair_t = Value.Tuple([Value.Int(1), Value.String("a")])
+        val enc_pair = backend_dict_key_encode_v1(pair_t)
+        expect(enc_pair.is_some()).to_equal(true)
+        expect(backend.values_equal(backend_dict_key_decode_v1(enc_pair.unwrap()), pair_t)).to_equal(true)
+
+        val mixed_t = Value.Tuple([Value.Bool(true), Value.Float(1.5), Value.Int(200)])
+        val enc_mixed = backend_dict_key_encode_v1(mixed_t)
+        expect(enc_mixed.is_some()).to_equal(true)
+        expect(backend.values_equal(backend_dict_key_decode_v1(enc_mixed.unwrap()), mixed_t)).to_equal(true)
+
+        val nested_t = Value.Tuple([Value.Tuple([Value.Int(1), Value.String("a")]), Value.Int(2)])
+        val enc_nested = backend_dict_key_encode_v1(nested_t)
+        expect(enc_nested.is_some()).to_equal(true)
+        expect(backend.values_equal(backend_dict_key_decode_v1(enc_nested.unwrap()), nested_t)).to_equal(true)
+
+        # -0.0 and +0.0 normalize to the same key encoding
+        val pos_zero = Value.Tuple([Value.Float(0.0), Value.Int(1)])
+        val neg_zero = Value.Tuple([Value.Float(-0.0), Value.Int(1)])
+        expect(backend_dict_key_encode_v1(pos_zero)).to_equal(backend_dict_key_encode_v1(neg_zero))
+
+    it "round-trips tuples carrying struct, enum, array, and option members":
+        val backend = InterpreterBackendImpl.new()
+        var sfields: Dict<text, Value> = {}
+        sfields["id"] = Value.Int(4)
+        val struct_t = Value.Tuple([Value.Struct("Sid", sfields), Value.Int(1)])
+        val enc_s = backend_dict_key_encode_v1(struct_t)
+        expect(enc_s.is_some()).to_equal(true)
+        expect(backend.values_equal(backend_dict_key_decode_v1(enc_s.unwrap()), struct_t)).to_equal(true)
+
+        val enum_t = Value.Tuple([
+            Value.Enum("Shape", "Circle", Some(EnumPayloadValue.Tuple([Value.Int(4)]))),
+            Value.Int(1)
+        ])
+        val enc_e = backend_dict_key_encode_v1(enum_t)
+        expect(enc_e.is_some()).to_equal(true)
+        expect(backend.values_equal(backend_dict_key_decode_v1(enc_e.unwrap()), enum_t)).to_equal(true)
+
+        val arr_opt_t = Value.Tuple([
+            Value.Array([Value.Int(2), Value.Int(4)]),
+            Value.Option(Some(Value.String("n4"))),
+            Value.Option(None)
+        ])
+        val enc_ao = backend_dict_key_encode_v1(arr_opt_t)
+        expect(enc_ao.is_some()).to_equal(true)
+        expect(backend.values_equal(backend_dict_key_decode_v1(enc_ao.unwrap()), arr_opt_t)).to_equal(true)
+
+    it "keeps tuple key encodings disjoint from tab-prefixed text, int, and struct keys":
+        val tup_enc = backend_dict_key_encode_v1(Value.Tuple([Value.Int(1)])).unwrap()
+        val tab_text_enc = backend_dict_key_encode_v1(Value.String(tup_enc)).unwrap()
+        expect(tup_enc != tab_text_enc).to_equal(true)
+        expect(backend_dict_key_decode_v1(tab_text_enc).is_string()).to_equal(true)
+        expect(backend_dict_key_decode_v1(tup_enc).is_tuple()).to_equal(true)
+
+    it "rejects NaN floats and unhashable dict members inside tuples":
+        val nan_val = 0.0 / 0.0
+        expect(backend_dict_key_encode_v1(Value.Tuple([Value.Float(nan_val)])).is_none()).to_equal(true)
+        val nested_dict: Dict<text, Value> = {}
+        expect(backend_dict_key_encode_v1(Value.Tuple([Value.Dict(nested_dict)])).is_none()).to_equal(true)
+        expect(backend_dict_key_encode_v1(Value.Option(None)).is_none()).to_equal(true)
+
+describe "self-hosted HIR interpreter tuple dictionary keys":
+    it "executes the full tuple_dict_keys.spl fixture cleanly":
+        val fixture_src = file_read("test/fixtures/compiler/tuple_equality/tuple_dict_keys.spl")
+        expect(fixture_src.len() > 0).to_equal(true)
+        expect(run_interp("tuple_dict_keys_fixture", fixture_src)).to_equal("int:0")
+
+    it "handles dict literals, overwrite, +=, .keys(), .items(), .contains_key(), .set(), and .remove()":
+        val src = """fn main() -> text:
+    val lit = {(1, "a"): 10, (2, "b"): 20}
+    var out = "{lit[(1, \"a\")]}|{lit.contains_key((2, \"b\"))}|{lit.contains_key((2, \"c\"))}"
+    var d: Dict<(i64, text), i64> = {}
+    d[(1, "x")] = 10
+    d[(2, "y")] = 30
+    d[(1, "x")] = 11
+    d[(1, "x")] += 5
+    d.set((3, "z"), 40)
+    var ksum = ""
+    for k in d.keys():
+        ksum = ksum + "{k.0}:{k.1}={d[k]};"
+    var pairs = ""
+    for (k, v) in d:
+        pairs = pairs + "{k.0}{k.1}={v};"
+    var single = ""
+    for e in d:
+        single = single + "{e.0.0}:{e.1};"
+    d.remove((2, "y"))
+    "{out}|{ksum}|{pairs}|{single}|{d.len()}:{d.contains_key((2, \"y\"))}:{d.contains_key((3, \"z\"))}"
+"""
+        expect(run_interp("tuple_ops", src)).to_equal("str:10|true|false|1:x=16;2:y=30;3:z=40;|1x=16;2y=30;3z=40;|1:16;2:30;3:40;|2:false:true")
+
+    it "handles nested tuples, structs, enums, arrays, options, and mixed float/bool keys":
+        val src = """struct Sid:
+    id: i64
+
+enum Shape:
+    Circle(r: i64)
+    Named(name: text)
+
+fn main() -> text:
+    var nested: Dict<((i64, text), i64), i64> = {}
+    nested[((1, "a"), 2)] = 7
+    var nk = ""
+    for k in nested.keys():
+        val inner = k.0
+        nk = "{inner.0}:{inner.1}:{k.1}"
+    var structs: Dict<(Sid, i64), i64> = {}
+    structs[(Sid(id: 4), 1)] = 9
+    var shapes: Dict<(Shape, i64), i64> = {}
+    shapes[(Shape.Circle(4), 1)] = 11
+    shapes[(Shape.Named("ok"), 2)] = 12
+    var lists: Dict<([i64], text?), i64> = {}
+    lists[([1, 2], Some("hi"))] = 13
+    lists[([1, 2], None)] = 14
+    var mixed: Dict<(bool, f64, i64), i64> = {}
+    mixed[(true, 1.5, 200)] = 15
+    mixed[(false, 0.0, 1)] = 16
+    val left = {(1, 2): "v", (3, 4): "w"}
+    val right = {(3, 4): "w", (1, 2): "v"}
+    "{nested.contains(((1, \"a\"), 2))}|{nk}|{structs[(Sid(id: 4), 1)]}|{shapes[(Shape.Circle(4), 1)]}:{shapes[(Shape.Named(\"ok\"), 2)]}|{lists[([1, 2], Some(\"hi\"))]}:{lists[([1, 2], None)]}|{mixed[(true, 1.5, 200)]}:{mixed[(false, -0.0, 1)]}|{left == right}"
+"""
+        expect(run_interp("tuple_rich_members", src)).to_equal("str:true|1:a:2|9|11:12|13:14|15:16|true")
+
+    it "rejects missing tuple keys, absent optional tuple keys, and NaN tuple keys":
+        val missing_src = """fn main() -> i64:
+    val d = {(1, 2): 10}
+    d[(9, 9)]
+"""
+        expect(run_interp("tuple_missing", missing_src)).to_contain("dict key not found")
+
+        val absent_src = """fn none_key() -> (i64, i64)?:
+    None
+
+fn main() -> bool:
+    var d: Dict<(i64, i64), i64> = {}
+    d[(1, 2)] = 5
+    d.contains(none_key())
+"""
+        expect(run_interp("tuple_absent", absent_src)).to_contain("dictionary key is absent")
+
+        val nan_src = """fn main() -> i64:
+    val nan = 0.0 / 0.0
+    var d: Dict<(f64, i64), i64> = {}
+    d[(nan, 1)] = 5
+    0
+"""
+        expect(run_interp("tuple_nan", nan_src)).to_start_with("err:")

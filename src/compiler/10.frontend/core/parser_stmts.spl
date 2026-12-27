@@ -415,21 +415,49 @@ fn try_parse_bare_ident_string_call() -> (bool, i64):
         return (false, 0)
     val bc_arg = parse_expr()
     var bc_args: [i64] = []
+    var bc_arg_names: [text] = []
     bc_args.push(bc_arg)
-    # Handle comma-separated additional arguments: `describe "name", fn(): ...`
+    bc_arg_names.push("")
+    # Handle comma-separated additional arguments, including named arguments
+    # before a trailing colon-block:
+    #   `describe "name", fn(): ...`
+    #   `it "is parsed", tag: ["only-compiled"]:`
+    #   `describe "name", ["only-compiled"]:`
+    #   `foo "name", opt:`  (positional ident `opt` followed by `:\n <block>`)
     while par_kind_get() == TOK_COMMA:
         parser_advance()
         if par_kind_get() == TOK_COLON:
             break
+        var bc_arg_name = ""
+        if par_kind_get() == TOK_IDENT:
+            val na_name = par_text_get()
+            val na_snap = lex_snapshot_save()
+            val (na_tok_n, na_tok_t) = parser_tok_save()
+            parser_advance()
+            var is_named_arg = false
+            if par_kind_get() == TOK_COLON:
+                parser_advance()
+                val after_colon = par_kind_get()
+                if after_colon != TOK_NEWLINE and after_colon != TOK_DEDENT and after_colon != TOK_EOF:
+                    is_named_arg = true
+            if is_named_arg:
+                lex_snapshot_commit(na_snap)
+                bc_arg_name = na_name
+            else:
+                lex_snapshot_rollback(na_snap)
+                parser_tok_restore(na_tok_n, na_tok_t)
         val next_arg = parse_expr()
         bc_args.push(next_arg)
+        bc_arg_names.push(bc_arg_name)
     lex_snapshot_commit(bc_snap)
     # Preserve the same source-character coordinate convention as postfix
     # spans. Consumers needing UTF-8 byte offsets convert against the source.
     # See sspec_parser_missing_source_spans_2026-10-11.md.
     val bc_ident_span = flat_span_new(bc_start, bc_end, bc_line, bc_col)
     val bc_call_span = flat_span_new(bc_start, lex_token_start_get(), bc_line, bc_col)
-    (true, expr_call(expr_ident(bc_name, bc_ident_span), bc_args, bc_call_span))
+    val bc_call = expr_call(expr_ident(bc_name, bc_ident_span), bc_args, bc_call_span)
+    expr_call_args_set(bc_call, bc_args, bc_arg_names)
+    (true, bc_call)
 
 # ===== Bare `expect` statement =====
 #
@@ -687,6 +715,8 @@ fn parse_trailing_colon_block_arg(call_expr: i64) -> i64:
     expr_mark_colon_block(lambda_idx)
     var cb_args = expr_get_args(call_expr)
     var cb_names = expr_get_arg_names(call_expr)
+    while cb_names.len() < cb_args.len():
+        cb_names.push("")
     cb_args.push(lambda_idx)
     cb_names.push("")
     expr_call_args_set(call_expr, cb_args, cb_names)
