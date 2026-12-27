@@ -47,3 +47,12 @@ f28's failure (`runtime_c_compile_pool_v1.spl` importing `cpu_count_checked` fro
 - `test/01_unit/hardware/riscv_common/riscv_formal_lib_overlay_spec.spl`: `5/5 PASS` (interpreter mode, ARM64).
 - `test/01_unit/os/riscv_formal_overlay_regression_spec.spl`: `3/3 PASS` (interpreter mode, ARM64).
 - Disposition: `wait-verify` (still gated on Phase 3-to-Phase-3 self-hosted bootstrap and RV64 QEMU verification).
+
+## W15-RISCV Verification (2026-12-27, linux_aarch64_thor, `d79c435f3f6`)
+
+- `test/01_unit/hardware/riscv_common/riscv_formal_lib_overlay_spec.spl`: `5/5 PASS` (`72595ms`, `peak_rss=1014536KiB`) on `FRESH_SIMPLE phase3-a`.
+- `scripts/check/check-riscv-fpga-sidecar-contract.shs` (`SIMPLE_BIN=phase3-a`): `PASS` (`8/8` self-test + `2` board bundles checked).
+- `scripts/check/check-riscv-formal-dual-track.shs --self-test`: `PASS`.
+- **Live blocker found:** `scripts/check/check-riscv-formal-dual-track.shs` fails because `src/verification/riscv_product/riscv_product.byl` (outside W15-RISCV scope) lacks `formal_flow = "rvfi+sby"` (still has `formal_gate = "rvfi+sby"`).
+- `test/01_unit/os/riscv_formal_overlay_regression_spec.spl`: hit pre-#21672 bogus `[E-RETURN-TYPE]` on `FRESH_SIMPLE` (`98391ms`) and `timeout -k 5 180` (`RC=124`) on `rc.87`.
+- Disposition: `verification_pending`.
