@@ -86,12 +86,13 @@ fn gss_all_substitutable(ts: [HirType], name: text) -> bool:
     true
 
 fn gss_type_substitutable(t: HirType, name: text) -> bool:
-    """`name` is absent, bare, or under array element / generic named type-arg positions: the shapes `gss_subst_type` rewrites."""
+    """`name` is absent, bare, or under array/tuple/named positions: the shapes `gss_subst_type` rewrites."""
     if not gss_mentions(t, name):
         return true
     match t.kind:
         case HirTypeKind.TypeParam(_, _): true
         case HirTypeKind.Array(e, _): gss_type_substitutable(e, name)
+        case HirTypeKind.Tuple(es): gss_all_substitutable(es, name)
         case HirTypeKind.Named(_, targs): gss_all_substitutable(targs, name)
         case _: false
 
@@ -103,6 +104,13 @@ fn gss_subst_type(t: HirType, name: text, st: HirType) -> HirType:
             t
         case HirTypeKind.Array(e, size):
             HirType(kind: HirTypeKind.Array(gss_subst_type(e, name, st), size), span: t.span)
+        case HirTypeKind.Tuple(es):
+            if not gss_any_mentions(es, name):
+                return t
+            var next_es: [HirType] = []
+            for e in es:
+                next_es = next_es.push(gss_subst_type(e, name, st))
+            HirType(kind: HirTypeKind.Tuple(next_es), span: t.span)
         case HirTypeKind.Named(sym, targs):
             if targs.len() == 0 or not gss_any_mentions(targs, name):
                 return t
@@ -317,6 +325,11 @@ fn gss_clone_function(fn_: HirFunction, spec_symbol: SymbolId, spec_name: text, 
             param.type_ = sub_named
             ids = ids.push(param.symbol.id)
             id_types = id_types.push(sub_named)
+        elif gss_mentions(param.type_, tp_name) and gss_type_substitutable(param.type_, tp_name):
+            val sub_comp = gss_subst_type(param.type_, tp_name, st)
+            param.type_ = sub_comp
+            ids = ids.push(param.symbol.id)
+            id_types = id_types.push(sub_comp)
         params = params.push(param)
         index = index + 1
     var type_params: [HirTypeParam] = []
@@ -404,12 +417,18 @@ impl MirLowering:
                         return Some(HirType(kind: prim, span: value.span))
                     return None
                 return Some(HirType(kind: HirTypeKind.Float(64), span: value.span))
+            case HirExprKind.Unary(HirUnaryOp.Neg, neg_inner):
+                return self.generic_spec_static_type_v1(neg_inner)
             case HirExprKind.StringLit(_, _): return Some(HirType(kind: HirTypeKind.Str, span: value.span))
             case HirExprKind.BoolLit(_): return Some(HirType(kind: HirTypeKind.Bool, span: value.span))
             case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _):
                 val local = self.find_local(symbol.id)
                 if local.id >= 0:
                     if val known = self.find_local_hir_type(local.id): return Some(known)
+                    if self.struct_value_syms.contains(local.id):
+                        val rec_sym = self.symbols.lookup_or_invalid(layout_key_bare_name(self.struct_value_syms[local.id]))
+                        if rec_sym.is_valid():
+                            return Some(HirType(kind: HirTypeKind.Named(rec_sym, []), span: value.span))
             case HirExprKind.ArrayLit(elements, _):
                 if elements.len() == 0: return None
                 val first = self.generic_spec_static_type_v1(elements[0])
@@ -431,6 +450,9 @@ impl MirLowering:
 
     me generic_spec_arg_holds_v1(value: HirExpr, type_: HirType) -> bool:
         """Proof that an argument without a written type, such as a lambda parameter, holds `type_`."""
+        if val static_t = self.generic_spec_static_type_v1(value):
+            if gss_same_struct(static_t, type_):
+                return true
         val local = match value.kind:
             case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _): self.find_local(symbol.id)
             case _: LocalId(id: -1)
@@ -492,13 +514,20 @@ impl MirLowering:
         if same_name_count != 1:
             return ("", no_skip)
         val may_compare = gss_may_compare(fn_.body, module_functions)
-        # Static type of every argument that is a value struct, or an array of one where the body compares.
+        var tp_names: [text] = []
+        for tp in fn_.type_params:
+            tp_names = tp_names.push(tp.name)
+        # Static type of every argument that is a value struct, or an array/tuple/generic-enum of one where the body compares.
         var arg_has: [bool] = []
         var arg_types: [HirType] = []
+        var tuple_param_names: [text] = []
+        var tuple_param_types: [HirType] = []
+        var tuple_param_has: [bool] = []
         for arg in args:
             if arg.has_name:
                 return ("", no_skip)
-            val of_array = may_compare and gss_array_of_param(fn_.params[arg_has.len()].type_) != ""
+            val param_t: HirType = fn_.params[arg_has.len()].type_
+            val of_array = may_compare and gss_array_of_param(param_t) != ""
             val known: HirType? = if of_array: self.generic_spec_array_arg_elem_v1(arg.value) elif may_compare: self.generic_spec_compared_type_v1(arg.value) else: self.generic_spec_arg_type_v1(arg.value)
             if val known_type = known:
                 arg_has = arg_has.push(true)
@@ -506,7 +535,27 @@ impl MirLowering:
             else:
                 arg_has = arg_has.push(false)
                 arg_types = arg_types.push(fn_.return_type)
-        # Pass 1: the one `T` bound to a value struct (or generic container/enum when comparing); any second binding refuses.
+            var t_name = ""
+            var t_type = fn_.return_type
+            var t_has = false
+            if may_compare:
+                match param_t.kind:
+                    case HirTypeKind.Tuple(_):
+                        if val arg_static = self.generic_spec_static_type_v1(arg.value):
+                            val matched_map = self.bind_struct_type_params(param_t, arg_static, tp_names, {})
+                            if matched_map.len() == 1:
+                                for mname in tp_names:
+                                    if matched_map.has(mname):
+                                        val cand_st: HirType = matched_map[mname]
+                                        if gss_type_substitutable(param_t, mname) and (self.rsf_value_struct_layout_key_v1(cand_st) != "" or self.native_trait_signature_type_key(cand_st) != ""):
+                                            t_name = mname
+                                            t_type = cand_st
+                                            t_has = true
+                    case _: ()
+            tuple_param_names = tuple_param_names.push(t_name)
+            tuple_param_types = tuple_param_types.push(t_type)
+            tuple_param_has = tuple_param_has.push(t_has)
+        # Pass 1: the one `T` bound to a value struct (or generic container/enum/tuple when comparing); any second binding refuses.
         var tp_name = ""
         var st: HirType = fn_.return_type
         var found = false
@@ -537,13 +586,22 @@ impl MirLowering:
                     found = true
                 elif pname != tp_name or not gss_same_struct(bound_type, st):
                     return ("", no_skip)
+            elif tuple_param_has[index]:
+                val tname = tuple_param_names[index]
+                val ttype = tuple_param_types[index]
+                if not found:
+                    tp_name = tname
+                    st = ttype
+                    found = true
+                elif tname != tp_name or not gss_same_struct(ttype, st):
+                    return ("", no_skip)
             index = index + 1
         if not found:
             return ("", no_skip)
         for tp in fn_.type_params:
             if tp.name == tp_name and tp.bounds.len() > 0:
                 return ("", no_skip)
-        # Pass 2: every `T`-declared parameter holds that struct. A `[T]` or `Box<T>` parameter then holds that wrapper of it (one
+        # Pass 2: every `T`-declared parameter holds that struct. A `[T]`, `(T, ..)` or `Box<T>` parameter then holds that wrapper of it (one
         # `T` per call); no other parameter mentions `T`.
         var indices: [i64] = []
         index = 0
@@ -569,6 +627,9 @@ impl MirLowering:
                     if not gss_same_struct(inner_bound, st):
                         return ("", no_skip)
                 else:
+                    return ("", no_skip)
+            elif may_compare and gss_mentions(param.type_, tp_name) and gss_type_substitutable(param.type_, tp_name):
+                if not tuple_param_has[index] or tuple_param_names[index] != tp_name or not gss_same_struct(tuple_param_types[index], st):
                     return ("", no_skip)
             elif gss_mentions(param.type_, tp_name):
                 return ("", no_skip)
@@ -637,6 +698,21 @@ impl MirLowering:
                 return Some(self.generic_spec_fns[index].return_type)
             index = index + 1
         None
+
+    me generic_spec_param_types_v1(link: text) -> [HirType]:
+        """Substituted parameter types of the clone published as `link`."""
+        var out: [HirType] = []
+        if link == "":
+            return out
+        var index = 0
+        while index < self.generic_spec_call_names.len():
+            if self.generic_spec_call_names[index] == link:
+                val clone_fn = self.generic_spec_fns[index]
+                for param in clone_fn.params:
+                    out = out.push(param.type_)
+                return out
+            index = index + 1
+        out
 
     me generic_spec_call_kind_v1(expr: HirExpr) -> i64:
         """Scan-time shape of a direct call of a generic free fn that may be redirected to a clone: 1 = returns

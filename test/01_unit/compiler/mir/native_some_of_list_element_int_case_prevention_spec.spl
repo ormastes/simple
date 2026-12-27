@@ -1,0 +1,78 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Matching Some(literal) on list elements prevents cross-tag collisions (prevention)
+
+Prevention for `native_some_of_list_element_misses_int_case_2026-12-24`:
+Verifies `Some(false)` does not collide with `Some(0)`, `Some(1)` does not
+collide with `Some(8)`, negative ints `Some(-1)`, floats `Some(1.5)`, strings
+`Some("a")`, empty list `None`, and plain typed `i64?` `Some(8)` matching
+`Some(8)` rather than `Some(1)`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val SOME_LIST_INT_PREV_PROGRAM = r"""enum Pair:
+    P(i64, i64)
+
+fn classify_pair(pair: Pair) -> text:
+    match pair:
+        case Pair.P(-1, x): "neg:{x}"
+        case Pair.P(1, x): "pos:{x}"
+        case Pair.P(_, x): "other:{x}"
+
+fn classify_idx(d: list) -> text:
+    val p = Some(d[0])
+    match p:
+        case Some(true): "T"
+        case Some(false): "F"
+        case Some(0): "0"
+        case Some(1): "1"
+        case Some(-1): "N"
+        case Some(1.5): "D"
+        case Some("a"): "A"
+        case Some(_): "s"
+        case None: "n"
+
+fn classify_first(d: list) -> text:
+    val p = d.first()
+    match p:
+        case Some(true): "T"
+        case Some(false): "F"
+        case Some(0): "0"
+        case Some(1): "1"
+        case Some(-1): "N"
+        case Some(1.5): "D"
+        case Some("a"): "A"
+        case Some(_): "s"
+        case None: "n"
+
+fn main() -> i64:
+    val r1 = classify_idx([true]) + classify_idx([false]) + classify_idx([0]) + classify_idx([1]) + classify_idx([-1]) + classify_idx([1.5]) + classify_idx(["a"]) + classify_idx([8]) + classify_idx(["b"])
+    val r2 = classify_first([true]) + classify_first([false]) + classify_first([0]) + classify_first([1]) + classify_first([-1]) + classify_first([1.5]) + classify_first(["a"]) + classify_first([8]) + classify_first([])
+    val plain8: i64? = Some(8)
+    val plain1: i64? = Some(1)
+    val p8 = match plain8:
+        case Some(1): "wrong"
+        case Some(8): "ok8"
+        case _: "other"
+    val p1 = match plain1:
+        case Some(1): "ok1"
+        case Some(8): "wrong"
+        case _: "other"
+    val mp = "{classify_pair(Pair.P(-1, 42))},{classify_pair(Pair.P(1, 7))},{classify_pair(Pair.P(0, 9))}"
+    print "{r1} {r2} {p8} {p1} {mp}"
+    0
+"""
+
+describe "Matching Some(literal) on list elements (prevention, native)":
+    if host_os() != "linux":
+        skip("distinguishes bool/0, 1/8, negative ints, floats, strings, None, and plain i64?", "the link line uses Linux linker flags")
+    else:
+        it "distinguishes bool/0, 1/8, negative ints, floats, strings, None, and plain i64?":
+            step("Compile and run cross-tag collision prevention cases natively")
+            val out = native_program_output(SOME_LIST_INT_PREV_PROGRAM, "some_list_int_prev")
+            expect(out.trim()).to_equal("TF01NDAss TF01NDAsn ok8 ok1 neg:42,pos:7,other:9")

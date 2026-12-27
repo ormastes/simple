@@ -1,6 +1,6 @@
 # Native: `case Some(1)` misses the 1 when the option holds a `list` element
 
-**Status:** OPEN (P1, silent wrong value)
+**Status:** FIXED (2026-12-27, W11-C + wave2d2) — `emit_deep_literal_test` in `src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl` now compares tagged `Any`/erased-`T` payload slots against tagged RuntimeValue representations (including negative integers, floats, bools without 0/false collision, and guarded strings). Verified natively via `test/01_unit/compiler/mir/native_some_of_list_element_int_case_repro_spec.spl` and `test/01_unit/compiler/mir/native_some_of_list_element_int_case_prevention_spec.spl`.
 **Date:** 2026-12-24
 
 ```

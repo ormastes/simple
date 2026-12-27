@@ -1,6 +1,6 @@
 # Native: the payload of a generic enum has no fixed form inside a generic function
 
-**Status:** OPEN (P1, silent wrong value)
+**Status:** FIXED (2026-12-27, wave2d2) — encoded concrete scalar `Result<T, E>` and generic user enum (`Hold<T>`) payloads at the erased generic call boundary (`encode_erased_scalar_result_arg_v1`, `encode_erased_generic_enum_arg_v1` in `src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl`), marked matched bare-`T` payload bindings as `runtime_value_locals`, and tracked scalar `T` bindings from Result/generic-enum args in `remember_erased_scalar_call_result`. Verified natively via `test/01_unit/compiler/mir/native_generic_enum_payload_returned_repro_spec.spl` and `test/01_unit/compiler/mir/native_generic_enum_payload_returned_prevention_spec.spl`.
 **Date:** 2026-12-23
 
 A `T` bound in `match` from the payload of an enum is the plain word, because the constructor stores a scalar plain. Every other `T`

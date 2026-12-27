@@ -1,0 +1,76 @@
+# @cover src/compiler/50.mir/_MirLowering/generic_struct_spec_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Five forms of == / != on type parameters compare by value natively (repro)
+
+Reproducer for `native_generic_equality_forms_still_by_address_2026-12-24`:
+Covers all five reported shapes:
+1. Suffixed-literal tuple against local: `eq(t, (1u8, 2u8))`
+2. Type parameter inside tuple parameter: `fn pair_eq<T>(a: (T, i64), b: (T, i64)) -> bool: a == b`
+3. Lambda over unannotated tuple array: `xs.filter(\p: eq(p, (1, "a"))).len()`
+4. `xs[i] != x` in recursive generic with `[T]` parameter (records and tuples)
+5. Generic enum `Box<T>` with record payload: `fn same<T>(a: Box<T>, b: Box<T>) -> bool: a == b`
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os, file_read}
+use test.helpers.native_program_run.{native_program_output}
+
+val GENERIC_EQ_FORMS_REPRO_PROGRAM = r"""struct P:
+    x: i64
+    name: text
+
+enum Box<T>:
+    One(T)
+    Items([T])
+    Empty
+
+fn eq<T>(a: T, b: T) -> bool:
+    a == b
+
+fn pair_eq<T>(a: (T, i64), b: (T, i64)) -> bool:
+    a == b
+
+fn find_rec<T>(xs: [T], i: i64, x: T) -> i64:
+    if i >= xs.len():
+        return -1
+    if xs[i] != x:
+        return find_rec(xs, i + 1, x)
+    i
+
+fn same<T>(a: Box<T>, b: Box<T>) -> bool:
+    a == b
+
+fn main() -> i64:
+    val t: (u8, u8) = (1u8, 2u8)
+    val f1 = eq(t, (1u8, 2u8))
+    val p1 = P(x: 1, name: "a")
+    val p2 = P(x: 1, name: "a")
+    val f2 = pair_eq((p1, 9), (p2, 9))
+    val xs = [(1, "a"), (2, "b"), (1, "a")]
+    val f3 = xs.filter(\p: eq(p, (1, "a"))).len()
+    val ps = [P(x: 1, name: "a"), P(x: 2, name: "b")]
+    val f4_rec = find_rec(ps, 0, P(x: 2, name: "b"))
+    val f4_tup = find_rec(xs, 0, (2, "b"))
+    val ba: Box<P> = Box.One(P(x: 1, name: "a"))
+    val bb: Box<P> = Box.One(P(x: 1, name: "a"))
+    val bc: Box<P> = Box.One(P(x: 2, name: "a"))
+    print "f1:{f1} f2:{f2} f3:{f3} f4:{f4_rec} {f4_tup} f5:{same(ba, bb)} {same(ba, bc)}"
+    0
+"""
+
+describe "Generic equality forms compare by value (repro, native)":
+    if host_os() != "linux":
+        skip("compares all five generic equality forms by value", "the link line uses Linux linker flags")
+    else:
+        it "compares all five generic equality forms by value":
+            step("Compile and execute all five forms natively")
+            val out = native_program_output(GENERIC_EQ_FORMS_REPRO_PROGRAM, "generic_eq_forms_repro")
+            expect(out.trim()).to_equal("f1:true f2:true f3:2 f4:1 1 f5:true false")
+
+        it "matches interpreter output on generic_enum_equality.spl fixture":
+            step("Compile and execute test/fixtures/repro/rel100_c21f_c/generic_enum_equality.spl natively")
+            val out = native_program_output(file_read("test/fixtures/repro/rel100_c21f_c/generic_enum_equality.spl"), "generic_enum_equality_fixture")
+            expect(out.trim()).to_equal("true false true")
