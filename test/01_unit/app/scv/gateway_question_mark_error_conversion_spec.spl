@@ -1,0 +1,125 @@
+# @cover src/app/scv/gateway_publish_config_v2.spl
+# @cover src/app/scv/gateway_publish_service_v2.spl
+# @cover src/app/llm_caret/workbench/remote_pane_view_v1.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Unit spec: SCV gateway v2 and Caret remote pane `?` error conversions
+
+Verifies `caret_gateway_question_mark_passes_parser_error_2026-12-25`:
+- `scv_gateway_publish_config_parse_v2` converts `SdnStrictIssueV1` from
+  `sdn_parse_strict_bytes_v1` into `Err("GatewayPublishConfigSyntax")` (`text`).
+- `_scv_gateway_publish_wire_decode_v2` (via `scv_gateway_publish_handle_v2`)
+  converts `SdnStrictIssueV1` into `Err("GatewayPublishSyntax")` (`text`) and
+  returns `400 BadRequest` (`gateway_invalid_request`).
+- `caret_remote_pane_display_v1` in `remote_pane_view_v1.spl` converts
+  `CodecError` from `bytes_to_text_checked` into `Err("caret-remote-pane-display-utf8")`
+  (`text`) rather than propagating a struct error through `?`.
+- Lowering and checking all three repaired files in default mode (`SIMPLE_BOOTSTRAP=0`,
+  `SIMPLE_BOOTSTRAP_STAGE3=0`) emits zero `[E-RETURN-TYPE]` or `[W-RETURN-TYPE]`
+  findings, while the unpatched `?` struct-to-text propagation shape is rejected with
+  `error[E1003] [E-RETURN-TYPE] (?)`.
+"""
+
+# @tag: unit, scv, llm_caret, return_type
+
+use std.spec.{describe, it, expect}
+use app.scv.gateway_publish_config_v2.{scv_gateway_publish_config_parse_v2}
+use app.scv.gateway_publish_service_v2.{scv_gateway_publish_handle_v2}
+use app.scv.gateway_github_v1.{
+    ScvGithubReadKindV1, ScvGithubReadResultV1, ScvGithubVerificationV1
+}
+use std.common.encoding.external_text.{bytes_to_text_checked, CodecErrorKind}
+use std.nogc_sync_mut.http_server.types.{HttpRequest, HttpStatus, HttpMethod}
+use std.nogc_sync_mut.io.file_ops.{file_read_text}
+use std.nogc_async_mut.io.env_ops.{env_set}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.driver.hir_typecheck_consumer_v1.{collect_module_fn_value_receipt_v1}
+
+fn _convert_pane_display_bytes_v1(display: [u8]) -> Result<text, text>:
+    val decoded = match bytes_to_text_checked(display):
+        case Ok(text_value): text_value
+        case Err(_): return Err("caret-remote-pane-display-utf8")
+    Ok(decoded)
+
+describe "SCV gateway v2 and Caret remote pane error conversions":
+    it "converts strict SDN parse errors to text GatewayPublishConfigSyntax in scv_gateway_publish_config_parse_v2":
+        val unclosed = "version: \"unterminated\n".bytes()
+        val parsed = scv_gateway_publish_config_parse_v2(unclosed)
+        expect(parsed.is_err()).to_equal(true)
+        val err_code: text = parsed.unwrap_err()
+        expect(err_code).to_equal("GatewayPublishConfigSyntax")
+
+        val invalid_utf8: [u8] = [0xffu8, 0xfeu8]
+        val bad_utf8 = scv_gateway_publish_config_parse_v2(invalid_utf8)
+        expect(bad_utf8.is_err()).to_equal(true)
+        expect(bad_utf8.unwrap_err()).to_equal("GatewayPublishConfigSyntax")
+
+    it "rejects malformed strict SDN wire bodies with 400 gateway_invalid_request in scv_gateway_publish_handle_v2":
+        val valid_cfg = "version: 2\nrepository: repo-42\nlisten_host: 127.0.0.1\nlisten_port: 24321\n" +
+            "bearer_token_env: SCV_GATEWAY_TOKEN\ngithub_host: github.com\ngithub_owner: simple-org\n" +
+            "github_repository: simple-repo\ngithub_repository_id: \"4242\"\n" +
+            "remote: \"https://github.com/simple-org/simple-repo\"\nsource_root: /srv/scv/repository\n" +
+            "scratch_parent: /var/tmp/scv-publish\noutbox_root: /var/lib/scv/publish-outbox\n" +
+            "principal_id: scv-service\nbase_ref: refs/heads/main\n" +
+            "allow_prepare: true\nallow_reconcile: true\nallow_topic_publish: false\n"
+        val cfg = scv_gateway_publish_config_parse_v2(valid_cfg.bytes()).unwrap()
+        val tok = "abcdefghijklmnopqrstuvwxyz012345"
+        val bad_http = HttpRequest(method: HttpMethod.Post, path: "/scv/v2/publish", query: "",
+            headers: [("Authorization", "Bearer " + tok), ("Content-Type", "application/sdn")],
+            body: "version: [unclosed")
+        val stub_read = \_p, rreq:
+            Ok(ScvGithubReadResultV1(repository_id: "repo-42",
+                github_repository_id: "4242", kind: ScvGithubReadKindV1.Ref,
+                selector: rreq.selector, oid: "1".repeat(40), tree_oid: "",
+                parents: [], blob: [], requests: 1u64,
+                verification: ScvGithubVerificationV1.RefOidFieldMatched))
+        val resp = scv_gateway_publish_handle_v2(cfg.gateway, cfg.policy, tok, bad_http, stub_read, \: false)
+        expect(resp.status).to_equal(HttpStatus.BadRequest)
+        expect(resp.body).to_contain("gateway_invalid_request")
+
+    it "converts CodecError from bytes_to_text_checked into text caret-remote-pane-display-utf8":
+        val ok_bytes: [u8] = [79u8, 75u8, 92u8, 120u8, 48u8, 48u8, 10u8]
+        expect(_convert_pane_display_bytes_v1(ok_bytes).unwrap()).to_equal("OK\\x00\n")
+
+        val bad_bytes: [u8] = [0xffu8, 0xfeu8]
+        val raw_err = bytes_to_text_checked(bad_bytes).unwrap_err()
+        expect(raw_err.kind).to_equal(CodecErrorKind.InvalidUtf8)
+        val converted = _convert_pane_display_bytes_v1(bad_bytes)
+        expect(converted.is_err()).to_equal(true)
+        expect(converted.unwrap_err()).to_equal("caret-remote-pane-display-utf8")
+
+    it "verifies all 3 repaired files lower cleanly with zero E-RETURN-TYPE findings and rejects struct-to-text ? propagation":
+        env_set("SIMPLE_BOOTSTRAP", "0")
+        env_set("SIMPLE_BOOTSTRAP_STAGE3", "0")
+        val checks = [
+            ("src/app/scv/gateway_publish_config_v2.spl", "sdn_parse_strict_bytes_v1(bytes, limits)?", "GatewayPublishConfigSyntax"),
+            ("src/app/scv/gateway_publish_service_v2.spl", "sdn_parse_strict_bytes_v1(body, limits)?", "GatewayPublishSyntax"),
+            ("src/app/llm_caret/workbench/remote_pane_view_v1.spl", "bytes_to_text_checked(display)?", "caret-remote-pane-display-utf8")
+        ]
+        var findings: [text] = []
+        for item in checks:
+            val src = file_read_text(item.0)
+            expect(src.len()).to_be_greater_than(0)
+            expect(src.contains(item.1)).to_equal(false)
+            expect(src).to_contain(item.2)
+            var lowering = HirLowering.with_filename(item.0)
+            val hir = lowering.lower_module(parse_and_build_module(src, item.0))
+            expect(hir.functions.len()).to_be_greater_than(0)
+            val receipt = collect_module_fn_value_receipt_v1(item.0, hir)
+            for msg in receipt.errors + receipt.warnings:
+                if msg.contains("[E-RETURN-TYPE]") or msg.contains("[W-RETURN-TYPE]"):
+                    findings.push(msg)
+        expect(findings).to_equal([])
+
+        val repro_src = "struct SdnStrictIssueV1:\n    code: text\nstruct CodecError:\n    reason: text\nfn parse_sdn() -> Result<i64, SdnStrictIssueV1>: Err(SdnStrictIssueV1(code: \"syntax\"))\nfn decode_utf8() -> Result<text, CodecError>: Err(CodecError(reason: \"utf8\"))\nfn bad_cfg() -> Result<i64, text>:\n    Ok(parse_sdn()?)\nfn bad_pane() -> Result<text, text>:\n    Ok(decode_utf8()?)\nfn good_cfg() -> Result<i64, text>:\n    val v = match parse_sdn():\n        case Ok(x): x\n        case Err(_): return Err(\"GatewayPublishConfigSyntax\")\n    Ok(v)\nfn good_pane() -> Result<text, text>:\n    val t = match decode_utf8():\n        case Ok(x): x\n        case Err(_): return Err(\"caret-remote-pane-display-utf8\")\n    Ok(t)\n"
+        var repro_lowering = HirLowering.with_filename("repro_qm.spl")
+        val repro_hir = repro_lowering.lower_module(parse_and_build_module(repro_src, "repro_qm.spl"))
+        val repro_receipt = collect_module_fn_value_receipt_v1("repro_qm", repro_hir)
+        expect(repro_receipt.warnings.len()).to_equal(0)
+        expect(repro_receipt.errors.len()).to_equal(2)
+        expect(repro_receipt.errors[0]).to_contain("error[E1003] [E-RETURN-TYPE] (?)")
+        expect(repro_receipt.errors[0]).to_contain("`SdnStrictIssueV1` leaves function `bad_cfg` where `text` is declared")
+        expect(repro_receipt.errors[1]).to_contain("error[E1003] [E-RETURN-TYPE] (?)")
+        expect(repro_receipt.errors[1]).to_contain("`CodecError` leaves function `bad_pane` where `text` is declared")
