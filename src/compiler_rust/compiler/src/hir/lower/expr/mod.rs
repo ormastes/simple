@@ -3422,6 +3422,33 @@ impl Lowerer {
             Some(HirType::Char) => Some(&["char", "Char"]),
             Some(HirType::Int { .. }) => Some(&["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "int", "Int"]),
             Some(HirType::Float { .. }) => Some(&["f32", "f64", "float", "Float"]),
+            // Builtin `Result` and `Option` receivers must never borrow a
+            // same-named user method's return type (e.g. `W.unwrap_or -> i64`
+            // typing `Result<i64, text>.unwrap_or(9)` as raw `i64` while
+            // runtime `rt_unwrap_or_value` returns a tagged RuntimeValue).
+            // Bug: seed_jit_result_unwrap_or_wrong_when_a_type_declares_unwrap_or_2026-12-24
+            Some(HirType::Enum { name, .. }) if name == "Result" => Some(&["Result"]),
+            Some(HirType::Enum { name, .. }) if name == "Option" => Some(&["Option"]),
+            Some(HirType::Pointer { kind: PointerKind::Shared, .. })
+                if matches!(
+                    method,
+                    "unwrap"
+                        | "unwrap_or"
+                        | "unwrap_err"
+                        | "expect"
+                        | "is_some"
+                        | "is_none"
+                        | "is_ok"
+                        | "is_err"
+                        | "map"
+                        | "and_then"
+                        | "or_else"
+                        | "or"
+                        | "ok_or"
+                ) =>
+            {
+                Some(&["Option"])
+            }
             _ => None,
         };
         let owner_applies = |name: &str| match builtin_owners {
@@ -5030,7 +5057,12 @@ impl Lowerer {
                 // JIT yet (optional_boxint_scalar_inner excludes u64), so
                 // retyping it would regress `d.get(k) ?? 0` arithmetic.
                 "get" if dict_kv.is_some_and(|(_, v)| v != TypeId::U64) && hir_args.len() == 1 => {
-                    Some(self.module.types.register_optional(dict_kv.map(|(_, v)| v).unwrap()))
+                    let v = dict_kv.map(|(_, v)| v).unwrap();
+                    Some(if self.is_optional_source_type(v) {
+                        v
+                    } else {
+                        self.module.types.register_optional(v)
+                    })
                 }
                 "get" | "remove" | "get_or" => Some(dict_kv.map(|(_, v)| v).unwrap_or(TypeId::ANY)),
                 "insert" | "set" | "put" | "clear" => Some(TypeId::VOID),

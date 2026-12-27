@@ -280,21 +280,20 @@ pub fn compile_cast<M: Module>(
         let src_ty = builder.func.dfg.value_type(src_val);
         if src_ty == target_ty {
             src_val
-        } else {
-            match target_ty {
-                types::I8 | types::I16 | types::I32 => builder.ins().ireduce(target_ty, src_val),
-                types::I64 => match src_ty {
-                    types::I8 | types::I16 | types::I32 => {
-                        if from_signed {
-                            builder.ins().sextend(types::I64, src_val)
-                        } else {
-                            builder.ins().uextend(types::I64, src_val)
-                        }
-                    }
-                    _ => src_val,
-                },
-                _ => src_val,
+        } else if src_ty.is_int() {
+            if target_ty.bits() < src_ty.bits() {
+                builder.ins().ireduce(target_ty, src_val)
+            } else if target_ty.bits() > src_ty.bits() {
+                if from_signed {
+                    builder.ins().sextend(target_ty, src_val)
+                } else {
+                    builder.ins().uextend(target_ty, src_val)
+                }
+            } else {
+                src_val
             }
+        } else {
+            src_val
         }
     } else {
         // Default: just copy the value
