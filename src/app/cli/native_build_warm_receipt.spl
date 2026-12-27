@@ -765,6 +765,12 @@ pub fn native_build_warm_receipt_cache_reset_v1():
         _warm_rt_walk_memo_ref_s_v1 = 0
         _warm_tool_digest_memo_key_v1 = ""
         _warm_tool_digest_memo_val_v1 = ""
+        _warm_rt_proc_root_v2 = ""
+        _warm_rt_proc_ref_s_v2 = 0
+        _warm_rt_proc_dig_v2 = ""
+        _warm_rt_proc_paths_v2 = []
+        _warm_rt_proc_sizes_v2 = []
+        _warm_rt_proc_mtimes_v2 = []
 
 fn _warm_open_snapshot_reader_raw(
     snapshot_root: text, generation_key: text, expected_inventory_digest: text
@@ -1065,9 +1071,19 @@ fn _warm_rt_win_proc_memo_store_v2(root: text, ref_s: i64, dig: text, paths: [te
     _warm_rt_proc_sizes_v2 = sizes
     _warm_rt_proc_mtimes_v2 = mtimes
 
+fn _warm_rt_win_content_tree_digest_v2(sorted_paths: [text]) -> text:
+    var rows: [text] = []
+    for path in sorted_paths:
+        val digest = file_hash_sha256_or_empty(path)
+        if not _warm_valid_digest(digest):
+            return ""
+        rows.push(path + "\t" + digest)
+    _warm_digest_text(rows.join("\n"))
+
 fn _warm_rt_win_stat_memo_try_v2(root: text, sorted_paths: [text], memo_path: text, ref_s: i64) -> (text, [text]):
     if sorted_paths.len() == 0:
         return ("", [])
+    var live_content_dig = ""
     if (_warm_rt_proc_root_v2 == root and _warm_rt_proc_ref_s_v2 > 0 and
             _warm_valid_digest(_warm_rt_proc_dig_v2) and
             _warm_rt_proc_paths_v2.len() == sorted_paths.len() and
@@ -1086,7 +1102,10 @@ fn _warm_rt_win_stat_memo_try_v2(root: text, sorted_paths: [text], memo_path: te
                 break
             pi = pi + 1
         if pm:
-            return (_warm_rt_proc_dig_v2, [])
+            # Verify live content tree digest instead of trusting size + whole-second mtime.
+            live_content_dig = _warm_rt_win_content_tree_digest_v2(sorted_paths)
+            if _warm_valid_digest(live_content_dig) and live_content_dig == _warm_rt_proc_dig_v2:
+                return (_warm_rt_proc_dig_v2, [])
     if memo_path != "":
         val seal = (file_read_nullable(memo_path + ".sha256") ?? "").trim()
         val body = file_read_nullable(memo_path) ?? ""
@@ -1123,8 +1142,11 @@ fn _warm_rt_win_stat_memo_try_v2(root: text, sorted_paths: [text], memo_path: te
                         hit_mtimes.push(want_mt)
                         di = di + 1
                     if dm:
-                        _warm_rt_win_proc_memo_store_v2(root, d_ref, d_dig, sorted_paths, hit_sizes, hit_mtimes)
-                        return (d_dig, [])
+                        if live_content_dig == "":
+                            live_content_dig = _warm_rt_win_content_tree_digest_v2(sorted_paths)
+                        if _warm_valid_digest(live_content_dig) and live_content_dig == d_dig:
+                            _warm_rt_win_proc_memo_store_v2(root, d_ref, d_dig, sorted_paths, hit_sizes, hit_mtimes)
+                            return (d_dig, [])
     var cur_rows: [text] = []
     for p in sorted_paths:
         val (sline, _mt_s) = _warm_rt_win_stat_line_v2(p)
@@ -1239,6 +1261,9 @@ fn _warm_rt_walk_memo_try_v1(walk_key: text) -> text:
                 file_size_raw(p) != saved_sz or file_modified_time(p) != saved_mt):
             return ""
         pi = pi + 1
+    val live_walk_dig = _warm_rt_win_content_tree_digest_v2(_warm_rt_walk_memo_paths_v1)
+    if not _warm_valid_digest(live_walk_dig) or live_walk_dig != _warm_rt_walk_memo_val_v1:
+        return ""
     _warm_rt_walk_memo_val_v1
 
 fn _warm_rt_walk_memo_store_from_walk_v1(
@@ -1359,6 +1384,9 @@ fn _warm_rt_walk_disk_try_one_v3(
         if want_mt > max_mt:
             max_mt = want_mt
         fi = fi + 1
+    val live_disk_dig = _warm_rt_win_content_tree_digest_v2(hit_paths)
+    if not _warm_valid_digest(live_disk_dig) or live_disk_dig != d_dig:
+        return ""
     if transient_array_scope_state_v1() == 0 and not transient_session_heap_live_v1():
         _warm_rt_walk_memo_key_v1 = walk_key
         _warm_rt_walk_memo_val_v1 = d_dig

@@ -1352,6 +1352,7 @@ fn _compiler_inventory_content_scan_cached_v1(
         var live_mtime_s: i64 = 0
         var stat_matched_racy = false
         val is_regular = if clock_ok: file_is_regular_no_follow(absolute) else: false
+        var live_digest_opt: text? = None
         if clock_ok and is_regular:
             live_size = file_size(absolute)
             if live_size >= 0 and live_size == entry.byte_count:
@@ -1361,8 +1362,13 @@ fn _compiler_inventory_content_scan_cached_v1(
                     if win_stat_cache_entry_settled_v1(
                             cached, entry.content_digest, entry.byte_count,
                             live_size, live_mtime_s, scan_started_ns):
-                        stat_skipped_count = stat_skipped_count + 1
-                        continue
+                        # Validate live content digest instead of trusting size + whole-second mtime:
+                        # same-size edits preserving an old mtime (e.g. touch -t) must still emit
+                        # a modify event and evict the stale stat cache row.
+                        live_digest_opt = file_hash_sha256(absolute)
+                        if live_digest_opt.is_some() and live_digest_opt! == entry.content_digest:
+                            stat_skipped_count = stat_skipped_count + 1
+                            continue
                     if (live_mtime_s > 0 and
                             cached.byte_count == entry.byte_count and
                             cached.content_digest == entry.content_digest and
@@ -1371,7 +1377,7 @@ fn _compiler_inventory_content_scan_cached_v1(
         hashed_count = hashed_count + 1
         if stat_matched_racy:
             racy_hashed_count = racy_hashed_count + 1
-        val digest = file_hash_sha256(absolute)
+        val digest = if live_digest_opt.is_some(): live_digest_opt else: file_hash_sha256(absolute)
         if digest.is_some() and digest! == entry.content_digest:
             if cache_root != "" and clock_ok and is_regular and live_size >= 0 and live_mtime_s > 0:
                 cache_entries[path] = WinStatCacheEntryV1(

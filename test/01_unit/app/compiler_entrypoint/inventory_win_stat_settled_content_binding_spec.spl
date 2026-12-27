@@ -1,0 +1,103 @@
+# @tag: unit, app, compiler_entrypoint, scv
+# @cover src/app/compiler_entrypoint/inventory_events.spl
+# Tracks: native_build_other_memos_trust_size_and_mtime_seconds_2026-12-25
+# @req REQ-SSPEC-UNIT
+"""
+# Windows inventory stat cache settled content-binding spec (Item 10)
+
+Verifies that `_compiler_inventory_content_scan_cached_v1` in
+`src/app/compiler_entrypoint/inventory_events.spl` validates the live content
+digest even when a file is outside the 2-second racy-clean window (settled) and
+its size + whole-second mtime match the cached row (`touch -t`).
+"""
+
+use std.spec.{describe, it, expect, step, fail}
+use std.common.crypto.sha256.{sha256_text}
+use std.io_runtime.{dir_create_all, file_write, process_run}
+use std.nogc_sync_mut.io_runtime.{dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir_raw}
+use compiler.driver.scv.compile_source_inventory.{
+    CompileSourceInventoryEntryV1,
+    compile_source_inventory_git_event_v1
+}
+use app.compiler_entrypoint.inventory_events.{
+    compiler_inventory_content_changes_cached_v1
+}
+use app.compiler_entrypoint.inventory_win_stat_cache.{
+    win_stat_cache_read_v1
+}
+
+describe "Windows inventory stat cache content binding for settled entries (item 10)":
+    it "detects a same-size edit with preserved old whole-second mtime and evicts the stale cache entry":
+        val root = secure_temp_dir_raw(".", ".win-stat-settled-item10-")
+        if root == "":
+            fail("could not create temp directory")
+            return
+        val cache_root = root + "/build/scv"
+        if not dir_create_all(root + "/src") or not dir_create_all(cache_root + "/compile-events"):
+            dir_remove_all(root)
+            fail("could not create fixture directories")
+            return
+
+        val rel = "src/settled_probe.spl"
+        val abs = root + "/" + rel
+        val v1_text = "val item10_value = 111\n"
+        val v2_text = "val item10_value = 222\n"
+        expect(v1_text.len()).to_equal(v2_text.len())
+        if not file_write(abs, v1_text):
+            dir_remove_all(root)
+            fail("could not write initial fixture source")
+            return
+        val _t1 = process_run("touch", ["-t", "202001010000", abs])
+
+        val ev = compile_source_inventory_git_event_v1("create", rel, v1_text)
+        val entry = CompileSourceInventoryEntryV1(
+            source_identity: rel,
+            content_digest: ev.content_digest,
+            semantic_digest: ev.semantic_digest,
+            export_digest: ev.export_digest,
+            initializer_digest: ev.initializer_digest,
+            provider_digest: ev.provider_digest,
+            byte_count: ev.byte_count
+        )
+
+        step("prime win-stat-cache.v1 and confirm unchanged settled file hits cleanly")
+        val prime = compiler_inventory_content_changes_cached_v1(
+            root, cache_root, ["src"], [entry], [])
+        expect(prime.is_ok()).to_equal(true)
+        if prime.is_ok():
+            expect(prime.unwrap().events.len()).to_equal(0)
+            expect(prime.unwrap().cache_written).to_equal(true)
+
+        val clean_hit = compiler_inventory_content_changes_cached_v1(
+            root, cache_root, ["src"], [entry], [])
+        expect(clean_hit.is_ok()).to_equal(true)
+        if clean_hit.is_ok():
+            val res_hit = clean_hit.unwrap()
+            expect(res_hit.events.len()).to_equal(0)
+            expect(res_hit.cache_loaded).to_equal(true)
+            expect(res_hit.stat_skipped_count).to_equal(1)
+
+        step("overwrite settled file with same byte length and identical old whole-second mtime")
+        expect(file_write(abs, v2_text)).to_equal(true)
+        val _t2 = process_run("touch", ["-t", "202001010000", abs])
+
+        val after_edit = compiler_inventory_content_changes_cached_v1(
+            root, cache_root, ["src"], [entry], [])
+        expect(after_edit.is_ok()).to_equal(true)
+        if after_edit.is_ok():
+            val res_edit = after_edit.unwrap()
+            expect(res_edit.stat_skipped_count).to_equal(0)
+            expect(res_edit.hashed_count).to_equal(1)
+            expect(res_edit.events.len()).to_equal(1)
+            if res_edit.events.len() == 1:
+                expect(res_edit.events[0].source_identity).to_equal(rel)
+                expect(res_edit.events[0].operation).to_equal("modify")
+                expect(res_edit.events[0].content_digest).to_equal(sha256_text(v2_text))
+
+        step("verify stale entry was evicted from persisted win-stat-cache.v1")
+        val after_cache = win_stat_cache_read_v1(cache_root)
+        expect(after_cache.valid).to_equal(true)
+        expect(after_cache.entries.has(rel)).to_equal(false)
+
+        dir_remove_all(root)

@@ -16,7 +16,7 @@
 
 use std.common.crypto.sha512.{sha512_bytes, sha512_family_iv, sha512_family_block, sha512_family_absorb,
     sha512_family_words_to_bytes}
-use std.common.crypto.secure_memory.{secure_zero_u8_slots, secure_zero_i64_slots}
+use std.common.crypto.secure_memory.{secure_zero_u8_slots, secure_zero_i64_slots, secure_zero_u64_slots}
 use std.common.crypto.constant_time.{black_box, constant_time_compare_bytes}
 use std.common.crypto.ed25519_field.{
     Fe25519, _fe_to_smalllimb, _smalllimb_to_fe,
@@ -24,7 +24,11 @@ use std.common.crypto.ed25519_field.{
     fe_reduce, fe_from_bytes, fe_to_bytes, fe_neg, fe_is_negative,
     fe_pow2252m3, _fe_sqrt_m1, _ed25519_d, _ed25519_2d,
     _x25519_fe_add, _x25519_fe_add_raw, _x25519_fe_sub,
-    _x25519_fe_sub_raw, _x25519_fe_neg, _x25519_fe_mul, _x25519_fe_sq
+    _x25519_fe_sub_raw, _x25519_fe_neg, _x25519_fe_mul, _x25519_fe_sq,
+    _x25519_fe_zero_at, _x25519_fe_one_at, _x25519_fe_copy_at,
+    _x25519_fe_add_raw_at, _x25519_fe_add_at, _x25519_fe_sub_raw_at,
+    _x25519_fe_sub_at, _x25519_fe_neg_at, _x25519_fe_mul_at,
+    _x25519_fe_sq_at, _x25519_fe_load_fe_at, _x25519_fe_store_fe_at
 }
 use std.common.crypto.ed25519_scalar.{
     _sc_L, _bytes_to_limbs32, _limbs32_to_bytes, _sc_sub_L,
@@ -286,27 +290,97 @@ fn _ct_eq_u64_small(a: u64, b: u64) -> u64:
     val diff = a ^ b
     ((diff - 1u64) >> 63) & 1u64
 
-fn _small_ed_point_select_16_ct(table: [SmallEdPoint], digit: u64) -> SmallEdPoint:
-    """Select a fixed-window entry without indexing by secret material."""
-    var selected = table[0]
+# Flat workspace layout for zero-allocation constant-time scalar multiplication:
+#   0..640   : 16 table entries * 4 coords (X,Y,Z,T) * 10 limbs
+#   640..680 : acc (X=640, Y=650, Z=660, T=670)
+#   680..720 : sel (X=680, Y=690, Z=700, T=710)
+#   720..730 : two_d
+#   730..830 : 10 scratch field slots (S0=730 .. S9=820)
+
+fn _ed_point_identity_ws(mut ws: [u64], base: i64):
+    _x25519_fe_zero_at(ws, base)
+    _x25519_fe_one_at(ws, base + 10)
+    _x25519_fe_one_at(ws, base + 20)
+    _x25519_fe_zero_at(ws, base + 30)
+
+fn _ed_point_load_ws(mut ws: [u64], base: i64, p: EdPoint):
+    _x25519_fe_load_fe_at(ws, base, p.x)
+    _x25519_fe_load_fe_at(ws, base + 10, p.y)
+    _x25519_fe_load_fe_at(ws, base + 20, p.z)
+    _x25519_fe_load_fe_at(ws, base + 30, p.t)
+
+fn _ed_point_add_ws(mut ws: [u64], dst_base: i64, p1_base: i64, p2_base: i64, two_d_off: i64):
+    val x1 = p1_base
+    val y1 = p1_base + 10
+    val z1 = p1_base + 20
+    val t1 = p1_base + 30
+    val x2 = p2_base
+    val y2 = p2_base + 10
+    val z2 = p2_base + 20
+    val t2 = p2_base + 30
+    # S0=730, S1=740, S2=750(a), S3=760(b), S4=770(c), S5=780(dd),
+    # S6=790(e), S7=800(f), S8=810(g), S9=820(h)
+    _x25519_fe_sub_at(ws, 730, y1, x1)
+    _x25519_fe_sub_at(ws, 740, y2, x2)
+    _x25519_fe_mul_at(ws, 750, 730, 740)
+    _x25519_fe_add_at(ws, 730, y1, x1)
+    _x25519_fe_add_at(ws, 740, y2, x2)
+    _x25519_fe_mul_at(ws, 760, 730, 740)
+    _x25519_fe_mul_at(ws, 730, t1, t2)
+    _x25519_fe_mul_at(ws, 770, 730, two_d_off)
+    _x25519_fe_mul_at(ws, 730, z1, z2)
+    _x25519_fe_add_at(ws, 780, 730, 730)
+    _x25519_fe_sub_at(ws, 790, 760, 750)
+    _x25519_fe_sub_at(ws, 800, 780, 770)
+    _x25519_fe_add_at(ws, 810, 780, 770)
+    _x25519_fe_add_at(ws, 820, 760, 750)
+    _x25519_fe_mul_at(ws, dst_base, 790, 800)
+    _x25519_fe_mul_at(ws, dst_base + 10, 810, 820)
+    _x25519_fe_mul_at(ws, dst_base + 20, 800, 810)
+    _x25519_fe_mul_at(ws, dst_base + 30, 790, 820)
+
+fn _ed_point_double_ws(mut ws: [u64], p_base: i64):
+    val x = p_base
+    val y = p_base + 10
+    val z = p_base + 20
+    val t = p_base + 30
+    # S0=730(a), S1=740(b), S2=750(z_sq), S3=760(c), S4=770(d),
+    # S5=780(x+y), S6=790(e), S7=800(g), S8=810(f), S9=820(h)
+    _x25519_fe_sq_at(ws, 730, x)
+    _x25519_fe_sq_at(ws, 740, y)
+    _x25519_fe_sq_at(ws, 750, z)
+    _x25519_fe_add_at(ws, 760, 750, 750)
+    _x25519_fe_neg_at(ws, 770, 730)
+    _x25519_fe_add_raw_at(ws, 780, x, y)
+    _x25519_fe_sq_at(ws, 790, 780)
+    _x25519_fe_sub_raw_at(ws, 790, 790, 730)
+    _x25519_fe_sub_raw_at(ws, 790, 790, 740)
+    _x25519_fe_add_raw_at(ws, 800, 770, 740)
+    _x25519_fe_sub_raw_at(ws, 810, 800, 760)
+    # RFC 8032 / EFD dbl-2008-hwcd: H = D - B.
+    _x25519_fe_sub_raw_at(ws, 820, 770, 740)
+    _x25519_fe_mul_at(ws, x, 790, 810)
+    _x25519_fe_mul_at(ws, y, 800, 820)
+    _x25519_fe_mul_at(ws, z, 810, 800)
+    _x25519_fe_mul_at(ws, t, 790, 820)
+
+fn _ed_point_select_16_ct_ws(mut ws: [u64], dst_base: i64, digit: u64):
+    """Select a fixed-window entry into dst_base without secret indexing or allocation."""
+    var k: i64 = 0
+    while k < 40:
+        ws[dst_base + k] = ws[k]
+        k = k + 1
     var idx: u64 = 1
     while idx < 16:
         val choose = _ct_eq_u64_small(digit, idx)
-        selected = _small_ed_point_cselect(selected, table[idx], choose)
+        val mask: u64 = 0 - choose
+        val src_base: i64 = (idx as i64) * 40
+        k = 0
+        while k < 40:
+            val cur = ws[dst_base + k]
+            ws[dst_base + k] = cur ^ (mask & (cur ^ ws[src_base + k]))
+            k = k + 1
         idx = idx + 1
-    selected
-
-fn _small_ed_point_table_16(base: SmallEdPoint, two_d_small: [u64]) -> [SmallEdPoint]:
-    var table: [SmallEdPoint] = []
-    table.push(_small_ed_point_identity())
-    var current = base
-    table.push(current)
-    var idx: u64 = 2
-    while idx < 16:
-        current = _ed_point_add_small_with_2d_small(p1: current, p2: base, two_d_small: two_d_small)
-        table.push(current)
-        idx = idx + 1
-    table
 
 fn ed_scalar_mul(scalar: [u8], p: EdPoint) -> EdPoint:
     """Constant-time four-bit-window scalar multiplication: scalar * P.
@@ -314,23 +388,39 @@ fn ed_scalar_mul(scalar: [u8], p: EdPoint) -> EdPoint:
     The loop count, doubling count, addition count, and table scan are
     independent of the scalar value.  Each table selection visits all sixteen
     entries and uses XOR-mask point selection rather than a secret index or
-    branch.
+    branch. All intermediate field and point states live in one flat workspace
+    array so no heap objects are allocated inside the window loop.
     """
-    val p_small = _ed_point_to_small(p)
-    val two_d_small = _fe_to_smalllimb(_ed25519_2d())
-    val table = _small_ed_point_table_16(p_small, two_d_small)
-    var acc = _small_ed_point_identity()
+    var ws: [u64] = [0u64; 830]
+    _x25519_fe_load_fe_at(ws, 720, _ed25519_2d())
+    _ed_point_identity_ws(ws, 0)
+    _ed_point_load_ws(ws, 40, p)
+    var tidx: i64 = 2
+    while tidx < 16:
+        _ed_point_add_ws(ws, tidx * 40, (tidx - 1) * 40, 40, 720)
+        tidx = tidx + 1
+    _ed_point_identity_ws(ws, 640)
     var window: i64 = 63
     while window >= 0:
-        acc = _small_ed_point_double4(acc)
+        _ed_point_double_ws(ws, 640)
+        _ed_point_double_ws(ws, 640)
+        _ed_point_double_ws(ws, 640)
+        _ed_point_double_ws(ws, 640)
         val window_u = window.to_u64()
         val byte_idx = window_u / 2
         val bit_offset = (window_u & 1) * 4
         val digit = (scalar[byte_idx].to_u64() >> bit_offset) & 0xF
-        val selected = _small_ed_point_select_16_ct(table, digit)
-        acc = _ed_point_add_small_with_2d_small(acc, selected, two_d_small)
+        _ed_point_select_16_ct_ws(ws, 680, digit)
+        _ed_point_add_ws(ws, 640, 640, 680, 720)
         window = window - 1
-    _small_ed_point_to_ed(acc)
+    val out = EdPoint(
+        x: _x25519_fe_store_fe_at(ws, 640),
+        y: _x25519_fe_store_fe_at(ws, 650),
+        z: _x25519_fe_store_fe_at(ws, 660),
+        t: _x25519_fe_store_fe_at(ws, 670)
+    )
+    val _ws_wiped = secure_zero_u64_slots(ws)
+    out
 
 fn ed_scalar_mul_basepoint(scalar: [u8]) -> EdPoint:
     ed_scalar_mul(scalar, _ed25519_base_point())

@@ -1,0 +1,95 @@
+# @tag: unit, cli, native_build
+# @cover src/app/cli/native_build_warm_receipt.spl
+# Tracks: native_build_other_memos_trust_size_and_mtime_seconds_2026-12-25
+# @req REQ-SSPEC-UNIT
+"""
+# Warm runtime source Windows stat/walk memo content-binding spec (Item 8)
+
+Verifies that the Windows runtime source stat memo (`_warm_rt_win_stat_memo_try_v2`)
+and walk memos in `src/app/cli/native_build_warm_receipt.spl` validate the live
+content tree digest rather than trusting `(size, mtime_seconds)` alone:
+replacing a settled `src/runtime/runtime.c` with different bytes of the exact
+same length and identical whole-second mtime (`touch -t`) MUST change the
+computed link identity without resetting in-process or on-disk memos.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{
+    dir_create_all, dir_remove_all, env_get_opt, env_set,
+    file_read, file_write, getpid, process_run
+}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.env.variables.{env_unset}
+use app.cli.native_build_warm_receipt.{
+    native_build_link_identity_v1,
+    native_build_warm_receipt_cache_reset_v1
+}
+
+fn _restore_env(name: text, saved: text?):
+    if val prev = saved:
+        env_set(name, prev)
+    else:
+        env_unset(name)
+
+describe "warm runtime source Windows stat memo content binding (item 8)":
+    it "invalidates in-process and on-disk runtime walk/stat memos on same-size same-second edits without cache reset":
+        val root = "{get_temp_dir()}/nb_rt_win_memo_item8_{getpid()}"
+        val _rm0 = dir_remove_all(root)
+        val rt_dir = "{root}/src/runtime"
+        val cache_dir = "{root}/cache"
+        val machine_cache = "{root}/machine_cache"
+        expect(dir_create_all(rt_dir)).to_equal(true)
+        expect(dir_create_all(cache_dir)).to_equal(true)
+        expect(dir_create_all(machine_cache)).to_equal(true)
+
+        val rt_file = "{rt_dir}/runtime.c"
+        val body_v1 = r"int rt_item8_probe(void) { return 11; }" + "\n"
+        val body_v2 = r"int rt_item8_probe(void) { return 22; }" + "\n"
+        expect(body_v1.len()).to_equal(body_v2.len())
+        expect(file_write(rt_file, body_v1)).to_equal(true)
+        val _t1 = process_run("touch", ["-t", "202001010000", rt_file])
+        val _td1 = process_run("touch", ["-t", "202001010000", rt_dir])
+
+        val saved_proj = env_get_opt("SIMPLE_PROJECT_ROOT")
+        val saved_cache = env_get_opt("SIMPLE_CACHE")
+        val saved_walk_disk = env_get_opt("SIMPLE_WARM_RT_WALK_DISK_MEMO")
+        env_set("SIMPLE_PROJECT_ROOT", root)
+        env_set("SIMPLE_CACHE", machine_cache)
+        env_set("SIMPLE_WARM_RT_WALK_DISK_MEMO", "1")
+        native_build_warm_receipt_cache_reset_v1()
+
+        val args = ["--cache-dir", cache_dir, "--entry", "src/app/cli/main.spl"]
+        step("compute initial link identity and verify stability across warm hit")
+        val id_first = native_build_link_identity_v1(args)
+        val id_repeat = native_build_link_identity_v1(args)
+
+        step("overwrite runtime.c with identical byte length and identical whole-second mtime without resetting caches")
+        expect(file_write(rt_file, body_v2)).to_equal(true)
+        val _t2 = process_run("touch", ["-t", "202001010000", rt_file])
+        val _td2 = process_run("touch", ["-t", "202001010000", rt_dir])
+        val id_after_ram = native_build_link_identity_v1(args)
+
+        step("reset in-process memo and verify on-disk walk memo also rejects stale digest after same-size same-second edit")
+        native_build_warm_receipt_cache_reset_v1()
+        val id_after_disk = native_build_link_identity_v1(args)
+
+        _restore_env("SIMPLE_PROJECT_ROOT", saved_proj)
+        _restore_env("SIMPLE_CACHE", saved_cache)
+        _restore_env("SIMPLE_WARM_RT_WALK_DISK_MEMO", saved_walk_disk)
+        native_build_warm_receipt_cache_reset_v1()
+        val _rm1 = dir_remove_all(root)
+
+        expect(id_first.len()).to_be_greater_than(0)
+        expect(id_repeat).to_equal(id_first)
+        expect(id_after_ram.len()).to_be_greater_than(0)
+        expect(id_after_ram != id_first).to_equal(true)
+        expect(id_after_disk).to_equal(id_after_ram)
+
+    it "validates live content digest inside _warm_rt_win_stat_memo_try_v2 before accepting stat hits":
+        step("verify _warm_rt_win_stat_memo_try_v2 checks _warm_rt_win_content_tree_digest_v2 for both RAM and disk hits")
+        val src = file_read("src/app/cli/native_build_warm_receipt.spl") ?? ""
+        expect(src.len()).to_be_greater_than(0)
+        expect(src).to_contain("fn _warm_rt_win_content_tree_digest_v2(sorted_paths: [text]) -> text:")
+        expect(src).to_contain("live_content_dig = _warm_rt_win_content_tree_digest_v2(sorted_paths)")
+        expect(src).to_contain("live_content_dig == _warm_rt_proc_dig_v2")
+        expect(src).to_contain("live_content_dig == d_dig")
