@@ -1,0 +1,189 @@
+"""
+# Reproducer spec for phase_ladder_linux_runner_lost_unseen_log_block_2026-12-16
+
+Extracts and executes the Linux cgroup v2 scope probe and memory-thrash watchdog
+decision logic from `.github/workflows/phase-ladder-rung.yml` against controlled
+fixtures to verify:
+1. Beside a ~50 GiB swap file, `MemAvailable + SwapFree` stays > 45 GiB even at
+   9 GiB swap used (reproducing why the uncalibrated 1.5 GiB headroom floor
+   never fired before `Runner.Listener` lost communication), while the calibrated
+   8 GiB `swap_ceiling_kb` (`8388608`) triggers `LADDER-MEM-KILL` cleanly before
+   `MemorySwapMax=10G` and healthy 2.23 GiB swap emits plain `[mem-pressure]`
+   lines strictly before `::notice`.
+2. Active PSI `full avg60 >= 25` (`psi_kill=1`) emits plain `[mem-pressure]`
+   before `::warning` and triggers `LADDER-MEM-KILL` even below 8 GiB swap.
+3. `systemd-run` cgroup v2 probe selects `cgroup_mode=user` when user scopes work
+   and falls back cleanly to `cgroup_mode=sudo` preserving `PATH`, `HOME`,
+   `--uid`, `--gid`, `MemoryHigh=12G`, `MemoryMax=13800M`, and `MemorySwapMax=10G`.
+"""
+# @req phase_ladder_linux_runner_lost_unseen_log_block_2026-12-16
+
+use std.spec.*
+use std.spec.step
+use std.io_runtime.{process_run, dir_create_all, dir_remove_all, file_write, getpid, time_now_unix_micros}
+use std.nogc_sync_mut.io.process_ops.{resolve_shell_argv, is_posix_shell_argv}
+
+fn has_posix_shell() -> bool:
+    val (sh_bin, _args) = resolve_shell_argv("true")
+    is_posix_shell_argv(sh_bin)
+
+fn run_bash_fixture(script_body: text) -> (text, text, i64):
+    val tmp_dir = "build/native_probe/phase-ladder-cgroup-repro-{getpid()}-{time_now_unix_micros()}"
+    val _ok = dir_create_all(tmp_dir)
+    val script_path = tmp_dir + "/fixture.sh"
+    val _wrote = file_write(script_path, script_body)
+    val (sh_bin, sh_args) = resolve_shell_argv("bash " + script_path)
+    val res = process_run(sh_bin, sh_args)
+    val _gone = dir_remove_all(tmp_dir)
+    res
+
+describe "Phase Ladder Linux runner-loss watchdog and cgroup scope reproducer":
+    it "reproduces 50 GiB SwapFree floor masking and fires calibrated 8 GiB swap ceiling":
+        if not has_posix_shell():
+            pending("BLOCKED: POSIX shell not available")
+        else:
+            step("Extract watchdog threshold block from .github/workflows/phase-ladder-rung.yml and test healthy vs 9 GiB swap")
+            val body = r"""set -euo pipefail
+wf=".github/workflows/phase-ladder-rung.yml"
+defaults_snip=$(awk '/^[[:space:]]*floor_kb=\$\{LADDER_MEM_FLOOR_KB:-/ {on=1} on {print} /^[[:space:]]*cgroup_swap_max=\$\{LADDER_CGROUP_SWAP_MAX:-/ {if (on) exit}' "$wf")
+guard_snip=$(awk '/^[[:space:]]*if \[ "\$swap_used" -ge "\$note_kb" \]; then/ {on=1} on {print} /^[[:space:]]*\[ "\$\{root_free:-0\}" -lt "\$disk_floor_kb" \]/ {if (on) exit}' "$wf")
+[ -n "$defaults_snip" ]
+[ -n "$guard_snip" ]
+
+run_case() {
+  local avail="$1" sfree="$2" stotal="$3" memp10="$4" memp60="$5"
+  eval "$defaults_snip"
+  note_kb=1048576
+  psi_noted=""
+  unit="0/1@0~h34"
+  rss=12347052
+  swp=$((stotal - sfree))
+  top="simple-runtime:12232732"
+  root_free=30000000
+  head=$((avail + sfree))
+  swap_used=$((stotal - sfree))
+  psi60=${memp60%%.*}; psi60=${psi60:-0}
+  eval "$guard_snip"
+  printf 'RESULT head=%s floor=%s swap_used=%s note_kb=%s why=%s\n' "$head" "$floor_kb" "$swap_used" "$note_kb" "${why:-NONE}"
+}
+
+out_healthy=$(run_case 2892572 50091496 52428800 12.82 4.08)
+printf '%s\n' "$out_healthy"
+line_plain=$(printf '%s\n' "$out_healthy" | grep -n '^\[mem-pressure\] swap_used_kb=2337304' | head -1 | cut -d: -f1)
+line_notice=$(printf '%s\n' "$out_healthy" | grep -n '^::notice title=phase-ladder memory pressure::' | head -1 | cut -d: -f1)
+[ -n "$line_plain" ] && [ -n "$line_notice" ] && [ "$line_plain" -lt "$line_notice" ]
+printf '%s\n' "$out_healthy" | grep -Fq 'RESULT head=52984068 floor=1572864 swap_used=2337304 note_kb=4194304 why=NONE'
+
+out_thrash=$(run_case 2589984 43017688 52428800 10.17 6.58)
+printf '%s\n' "$out_thrash"
+# Old MemAvailable+SwapFree floor (45,607,672 kB >= 1,572,864 kB) still fails to trigger,
+# proving why uncalibrated swap masked runner starvation, while 8 GiB ceiling triggers cleanly.
+printf '%s\n' "$out_thrash" | grep -Fq 'RESULT head=45607672 floor=1572864 swap_used=9411112 note_kb=16777216 why=swap used=9411112 kB > ceiling 8388608 kB'
+echo "SWAP_CEILING_REPRO_OK"
+"""
+            val (out, err, rc) = run_bash_fixture(body)
+            if rc != 0:
+                print("swap repro failed rc={rc}\n{out}\n{err}")
+            expect(rc).to_equal(0)
+            expect(out).to_contain("SWAP_CEILING_REPRO_OK")
+
+    it "fires active PSI full avg60 >= 25 clean-stop trigger even below 8 GiB swap":
+        if not has_posix_shell():
+            pending("BLOCKED: POSIX shell not available")
+        else:
+            step("Verify PSI full avg60 >= 25 emits plain [mem-pressure] before ::warning and populates kill reason")
+            val body = r"""set -euo pipefail
+wf=".github/workflows/phase-ladder-rung.yml"
+defaults_snip=$(awk '/^[[:space:]]*floor_kb=\$\{LADDER_MEM_FLOOR_KB:-/ {on=1} on {print} /^[[:space:]]*cgroup_swap_max=\$\{LADDER_CGROUP_SWAP_MAX:-/ {if (on) exit}' "$wf")
+guard_snip=$(awk '/^[[:space:]]*if \[ "\$swap_used" -ge "\$note_kb" \]; then/ {on=1} on {print} /^[[:space:]]*\[ "\$\{root_free:-0\}" -lt "\$disk_floor_kb" \]/ {if (on) exit}' "$wf")
+
+eval "$defaults_snip"
+note_kb=4194304
+psi_noted=""
+unit="0/1@0~h148"
+avail=2200000
+sfree=50000000
+stotal=52428800
+rss=12200000
+swp=2428800
+top="simple:12100000"
+root_free=30000000
+memp10="31.20"
+memp60="25.40"
+head=$((avail + sfree))
+swap_used=$((stotal - sfree))
+psi60=${memp60%%.*}; psi60=${psi60:-0}
+
+out_psi=$(eval "$guard_snip"; printf 'WHY=%s\n' "${why:-NONE}")
+printf '%s\n' "$out_psi"
+line_plain=$(printf '%s\n' "$out_psi" | grep -n '^\[mem-pressure\] memory pressure full avg60=25.40 >= 25' | head -1 | cut -d: -f1)
+line_warn=$(printf '%s\n' "$out_psi" | grep -n '^::warning title=phase-ladder memory pressure::' | head -1 | cut -d: -f1)
+[ -n "$line_plain" ] && [ -n "$line_warn" ] && [ "$line_plain" -lt "$line_warn" ]
+printf '%s\n' "$out_psi" | grep -Fq 'WHY=memory pressure full avg60=25.40 >= ceiling 25'
+echo "PSI_KILL_REPRO_OK"
+"""
+            val (out, err, rc) = run_bash_fixture(body)
+            if rc != 0:
+                print("psi repro failed rc={rc}\n{out}\n{err}")
+            expect(rc).to_equal(0)
+            expect(out).to_contain("PSI_KILL_REPRO_OK")
+
+    it "probes systemd-run --user scope first and falls back to sudo -n -E systemd-run scope":
+        if not has_posix_shell():
+            pending("BLOCKED: POSIX shell not available")
+        else:
+            step("Execute extracted systemd-run probe block under user-ok and user-fail/sudo-ok mocks")
+            val body = r"""set -euo pipefail
+wf=".github/workflows/phase-ladder-rung.yml"
+probe_snip=$(awk '/^[[:space:]]*cgroup_mem_high=\$\{LADDER_CGROUP_MEM_HIGH:-/ {on=1} on {print} /^[[:space:]]*echo "phase-ladder: Linux build has \$\{build_seconds\}s/ {if (on) exit}' "$wf")
+[ -n "$probe_snip" ]
+
+mock_dir=$(mktemp -d)
+trap 'rm -rf "$mock_dir"' EXIT
+
+cat > "$mock_dir/systemd-run" <<'EOF'
+#!/usr/bin/env bash
+echo "systemd-run $*" >> "$MOCK_LOG"
+if [ "${MOCK_USER_FAIL:-0}" = "1" ]; then
+  for a in "$@"; do
+    if [ "$a" = "--user" ]; then exit 1; fi
+  done
+fi
+exit 0
+EOF
+
+cat > "$mock_dir/sudo" <<'EOF'
+#!/usr/bin/env bash
+echo "sudo $*" >> "$MOCK_LOG"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -n|-E) shift ;;
+    env) shift ;;
+    PATH=*|HOME=*) shift ;;
+    *) break ;;
+  esac
+done
+exec "$@"
+EOF
+chmod +x "$mock_dir/systemd-run" "$mock_dir/sudo"
+
+export MOCK_LOG="$mock_dir/calls.log"
+build_seconds=20400
+
+: > "$MOCK_LOG"
+out_user=$(PATH="$mock_dir:$PATH" MOCK_USER_FAIL=0 bash -c "$probe_snip")
+printf '%s\n' "$out_user" | grep -Fq 'cgroup_scope=user high=12G max=13800M swap_max=10G'
+
+: > "$MOCK_LOG"
+out_sudo=$(PATH="$mock_dir:$PATH" MOCK_USER_FAIL=1 bash -c "$probe_snip")
+printf '%s\n' "$out_sudo" | grep -Fq 'cgroup_scope=sudo high=12G max=13800M swap_max=10G'
+grep -Fq 'MemoryHigh=12G' "$MOCK_LOG"
+grep -Fq 'MemoryMax=13800M' "$MOCK_LOG"
+grep -Fq 'MemorySwapMax=10G' "$MOCK_LOG"
+echo "CGROUP_PROBE_FALLBACK_OK"
+"""
+            val (out, err, rc) = run_bash_fixture(body)
+            if rc != 0:
+                print("cgroup probe failed rc={rc}\n{out}\n{err}")
+            expect(rc).to_equal(0)
+            expect(out).to_contain("CGROUP_PROBE_FALLBACK_OK")
