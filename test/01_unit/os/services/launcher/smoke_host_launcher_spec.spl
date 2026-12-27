@@ -1,0 +1,60 @@
+# @cover src/app/liquid_showcase/wm_real_app_launcher.spl 70%
+# @cover src/os/sosix/host/host_process_launch_adapter.spl 75%
+"""
+# Host WM Real App Launcher SOSIX Smoke Specification
+
+Verifies that `HostWmAppRuntime` boots and launches Dock applications (including
+Simple Browser `/sys/apps/simple_browser` and SCI-projected Dock apps) through
+the single shared SimpleOS launcher (`os.services.launcher.*`) and SOSIX
+`host_process_launch_adapter.spl`, with zero `host_launcher_service.spl` fork.
+"""
+# @req: REQ-SOSIX-HOST-WM-APP-LAUNCH-001
+
+use std.spec
+use std.io_runtime.{file_exists}
+use os.sosix.process_launch_runtime_v1.{SOSIX_SYNTHETIC_PID_BASE_V1}
+use os.services.launcher.launcher.{
+    launcher_get_app_count,
+    launcher_get_running_app_count,
+    launcher_get_process_app_id_for_pid
+}
+use app.liquid_showcase.wm_real_app_launcher.{
+    HostWmAppRuntime,
+    wm_default_dock_launch_specs
+}
+
+describe "Host WM SOSIX-mediated shared launcher runtime":
+    it "deletes host_launcher_service.spl and drives all 10 Dock apps through shared launcher + SOSIX":
+        # @req: REQ-SOSIX-HOST-WM-APP-LAUNCH-001
+        expect(file_exists("src/os/services/launcher/host_launcher_service.spl")).to_be(false)
+        expect(wm_default_dock_launch_specs().len()).to_equal(10)
+
+        var rt = HostWmAppRuntime.create(
+            false,
+            [false, true, false, false, false, false, false, false, false, false]
+        )
+        expect(rt.launcher_ready).to_be(true)
+        expect(rt.sci_projection_status).to_equal("SCI_LAUNCHER_OK")
+        expect(rt.last_launch_wire_ok).to_be(true)
+        expect(launcher_get_app_count()).to_be_greater_than(14)
+
+        val browser_pid = rt.slot_pids[1]
+        expect(browser_pid >= SOSIX_SYNTHETIC_PID_BASE_V1).to_be(true)
+        expect(launcher_get_process_app_id_for_pid(browser_pid)).to_equal("/sys/apps/simple_browser")
+
+        # Launch SCI-projected Dock slot 4 (System Monitor) & seeded slot 6 (Calculator)
+        val sysmon_pid = rt.launch_dock_slot(4)
+        expect(sysmon_pid > browser_pid).to_be(true)
+        expect(launcher_get_process_app_id_for_pid(sysmon_pid)).to_equal("/sys/apps/system_monitor")
+
+        val calc_pid = rt.launch_dock_slot(6)
+        expect(calc_pid > sysmon_pid).to_be(true)
+        expect(launcher_get_process_app_id_for_pid(calc_pid)).to_equal("/sys/apps/calculator")
+        expect(launcher_get_running_app_count()).to_equal(3)
+
+        # Close all launched slots and verify shared launcher reaps them cleanly
+        rt.close_dock_slot(1)
+        rt.close_dock_slot(4)
+        rt.close_dock_slot(6)
+        expect(launcher_get_running_app_count()).to_equal(0)
+        rt.shutdown()

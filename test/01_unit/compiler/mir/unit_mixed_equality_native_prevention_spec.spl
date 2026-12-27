@@ -1,0 +1,112 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/70.backend/backend/interpreter_optional.spl
+# @cover src/compiler/70.backend/backend/interpreter_binop.spl
+# @req REQ-SSPEC-UNIT
+"""
+Prevention spec for `native_two_different_units_compare_equal_2026-12-24` and
+`native_unit_compared_with_number_ends_program_2026-12-24` (Decision 48).
+
+Verifies that `==` and `!=` between two distinct units/newtypes or between a
+unit/newtype and a scalar (`i64`, `f64`, `bool`, `text`, `char`) or inside
+`Option` (`Some(Mark(5)) == Some(Wide(value: 5))`) evaluate to `false` / `true`
+without crashing across native LLVM, HIR interpreter, and core interpreter,
+while emitting `W-UNIT-EQ-MIXED` advisories and refusing cross-type `<`/`<=`/`>`/`>=`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.frontend.core.interpreter.mod.{core_interpret}
+use compiler.frontend.core.interpreter.value.{val_to_text}
+use compiler.frontend.core.interpreter.eval.{eval_get_error}
+use test.helpers.native_program_run.{native_program_output}
+
+val DECLS: text =
+    "unit Dist: i64\n" +
+    "unit Wide: i64\n" +
+    "unit Ratio: f64\n" +
+    "unit Scale: f64\n" +
+    "unit Flag: bool\n" +
+    "newtype Mark = i64\n" +
+    "newtype Name = text\n"
+
+val PROBE_FN: text = r"""
+fn probe(m: Mark, d: Dist, w: Wide, r: Ratio, sc: Scale, f: Flag, nm: Name) -> text:
+    val cross_units = "{d == w} {d != w} {m == w} {m != d} {r == sc} {r != sc}"
+    val with_scalars = "{m == 5} {5 == m} {m != 5} {d == 5} {r == 1.5} {f == true} {nm == "ab"} {nm != "ab"}"
+    val same_units = "{m == Mark(5)} {d == Dist(value: 5)} {r == Ratio(value: 1.5)} {f == Flag(value: true)} {nm == Name("ab")}"
+    "{cross_units} | {with_scalars} | {same_units}"
+"""
+
+val WANTED_PROBE: text = "false true false true false true | false false true false false false false true | true true true true true"
+
+fn hir_eval(source: text) -> text:
+    val module = parse_full_frontend(source, "unit_eq_prev.spl", "unit_eq_prev", Logger(level: 0))
+    var lowering = HirLowering.with_filename("unit_eq_prev.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "other"
+        case Err(e): "ERR:" + e.message
+
+fn mir_check(source: text) -> (i64, text):
+    val module = parse_full_frontend(source, "unit_eq_mir.spl", "unit_eq_mir", Logger(level: 0))
+    var hl = HirLowering.with_filename("unit_eq_mir.spl")
+    val hir = hl.lower_module(module)
+    var ml = MirLowering.new(hir.symbols)
+    val _mir = ml.lower_module(hir)
+    var advisories = 0
+    for adv in ml.mir_advisories:
+        if adv.message.starts_with("W-UNIT-EQ-MIXED"):
+            advisories = advisories + 1
+    var fatal_err = ""
+    for err in ml.errors:
+        if err.fatal and fatal_err == "":
+            fatal_err = err.message
+    (advisories, fatal_err)
+
+describe "Prevention: Decision 48 cross-unit and unit-vs-scalar equality boundaries":
+    it "evaluates cross-unit and unit-vs-scalar == and != identically in the HIR interpreter, including Optional wrappers":
+        val src = DECLS + PROBE_FN + "\nfn main() -> text:\n    probe(Mark(5), Dist(value: 5), Wide(value: 5), Ratio(value: 1.5), Scale(value: 1.5), Flag(value: true), Name(\"ab\"))\n"
+        expect(hir_eval(src)).to_equal(WANTED_PROBE)
+        val opt_src = DECLS + "\nfn main() -> text:\n    val om: Mark? = Some(Mark(5))\n    val ow: Wide? = Some(Wide(value: 5))\n    val oi: i64? = Some(5)\n    val om2: Mark? = Some(Mark(5))\n    \"\{om == ow\} \{om != ow\} \{om == oi\} \{om != oi\} \{om == om2\}\"\n"
+        expect(hir_eval(opt_src)).to_equal("false true false true true")
+
+    it "counts W-UNIT-EQ-MIXED sites and refuses mixed ordering operators in MIR":
+        val src = DECLS + PROBE_FN + "\nfn main() -> i64:\n    val _ = probe(Mark(5), Dist(value: 5), Wide(value: 5), Ratio(value: 1.5), Scale(value: 1.5), Flag(value: true), Name(\"ab\"))\n    0\n"
+        val (adv_count, err) = mir_check(src)
+        expect(err).to_equal("")
+        expect(adv_count).to_equal(14)
+        val (_, ord_num_err) = mir_check(DECLS + "\nfn main() -> i64:\n    val m = Mark(5)\n    if m < 6: return 1\n    0\n")
+        expect(ord_num_err).to_contain("a unit has no `__lt__` with this operand; use `.value`")
+        val (_, ord_unit_err) = mir_check(DECLS + "\nfn main() -> i64:\n    val d = Dist(value: 5)\n    val w = Wide(value: 5)\n    if d <= w: return 1\n    0\n")
+        expect(ord_unit_err).to_contain("a unit has no `__le__` with this operand; use `.value`")
+
+    it "matches in the core interpreter":
+        val cdecl = "newtype Mark = i64\nunit Dist: i64\nunit Wide: i64\n"
+        val cases = [
+            ("Dist(5) == Wide(5)", "false"),
+            ("Dist(5) != Wide(5)", "true"),
+            ("Mark(5) == Dist(5)", "false"),
+            ("Mark(5) == 5", "false"),
+            ("Mark(5) != 5", "true"),
+            ("Dist(5) == Dist(5)", "true")]
+        for (expr_src, want) in cases:
+            val res = core_interpret(cdecl + expr_src + "\n", "unit_eq_core.spl")
+            expect(eval_get_error()).to_equal("")
+            expect(val_to_text(res)).to_equal(want)
+
+    if host_os() != "linux":
+        skip("runs cross-unit and unit-vs-scalar == and != natively without abnormal termination", "the link line uses Linux linker flags")
+    else:
+        it "runs cross-unit and unit-vs-scalar == and != natively without abnormal termination":
+            val src = DECLS + PROBE_FN + "\nfn main() -> i64:\n    print probe(Mark(5), Dist(value: 5), Wide(value: 5), Ratio(value: 1.5), Scale(value: 1.5), Flag(value: true), Name(\"ab\"))\n    0\n"
+            expect(native_program_output(src, "unit_mixed_eq_prev_native")).to_equal(WANTED_PROBE + "\n")

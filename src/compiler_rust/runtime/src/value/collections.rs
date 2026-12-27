@@ -4430,6 +4430,10 @@ fn transient_heap_children(value: RuntimeValue) -> Option<Vec<RuntimeValue>> {
             let ptr = get_typed_ptr::<RuntimeEnum>(value, HeapObjectType::Enum)?;
             unsafe { Some(vec![(*ptr).payload]) }
         }
+        HeapObjectType::Unit => {
+            let ptr = get_typed_ptr::<super::heap::HeapUnit>(value, HeapObjectType::Unit)?;
+            unsafe { Some(vec![(*ptr).inner_tagged_val]) }
+        }
         _ => Some(Vec::new()),
     }
 }
@@ -4449,6 +4453,7 @@ pub(crate) fn free_transient_heap(value: RuntimeValue) {
             HeapObjectType::Object
             | HeapObjectType::Closure
             | HeapObjectType::Enum
+            | HeapObjectType::Unit
             | HeapObjectType::Float
             | HeapObjectType::UInt
             | HeapObjectType::Int,
@@ -4733,6 +4738,7 @@ fn free_transient_objects(objects: &[RuntimeValue]) {
                 HeapObjectType::Array | HeapObjectType::Tuple | HeapObjectType::Dict => true,
                 HeapObjectType::Object
                 | HeapObjectType::Enum
+                | HeapObjectType::Unit
                 | HeapObjectType::Float
                 | HeapObjectType::UInt
                 | HeapObjectType::Int => std::alloc::Layout::from_size_align((*ptr).size as usize, 8).is_ok(),
@@ -5728,7 +5734,13 @@ pub extern "C" fn rt_len(value: RuntimeValue) -> i64 {
 /// Get a pointer to the string data
 #[no_mangle]
 #[inline(never)] // a mixed link redirects this symbol to the C owner
-pub extern "C" fn rt_string_data(string: RuntimeValue) -> *const u8 {
+pub extern "C" fn rt_string_data(mut string: RuntimeValue) -> *const u8 {
+    for _ in 0..32 {
+        let Some((_, inner)) = string.as_heap_unit() else {
+            break;
+        };
+        string = inner;
+    }
     let str_ptr = as_typed_ptr!(string, HeapObjectType::String, RuntimeString, std::ptr::null());
     unsafe { str_ptr.add(1) as *const u8 }
 }
@@ -5746,7 +5758,13 @@ pub extern "C" fn rt_string_data(string: RuntimeValue) -> *const u8 {
 /// sites, GPU entry names, interpreter extern shims) reads it immediately.
 /// See doc/08_tracking/bug/rt_interp_cstr_built_name_unterminated_runtime_path_2026-11-26.md
 #[no_mangle]
-pub extern "C" fn rt_interp_cstr(value: RuntimeValue) -> *const u8 {
+pub extern "C" fn rt_interp_cstr(mut value: RuntimeValue) -> *const u8 {
+    for _ in 0..32 {
+        let Some((_, inner)) = value.as_heap_unit() else {
+            break;
+        };
+        value = inner;
+    }
     let Some(str_ptr) = get_typed_ptr::<RuntimeString>(value, HeapObjectType::String) else {
         return value.to_raw() as usize as *const u8;
     };
@@ -5850,14 +5868,21 @@ pub extern "C" fn rt_any_add(left: RuntimeValue, right: RuntimeValue) -> Runtime
     if any_binop_is_float(left, right) {
         return RuntimeValue::from_float(any_as_f64(left) + any_as_f64(right));
     }
+    let left_u = left.as_heap_u64();
+    let right_u = right.as_heap_u64();
+    if left_u.is_some() || right_u.is_some() {
+        let ul = left_u.unwrap_or_else(|| left.as_int() as u64);
+        let ur = right_u.unwrap_or_else(|| right.as_int() as u64);
+        return RuntimeValue::from_u64(ul.wrapping_add(ur));
+    }
 
-    RuntimeValue::from_int(left.as_int() + right.as_int())
+    RuntimeValue::from_int(left.as_int().wrapping_add(right.as_int()))
 }
 
 /// Proven tagged-value addition, independent of the legacy rt_any_add ABI.
-/// heap_type/as_heap_i64 validate this lane's registry before dereferencing.
-/// Heap headers belong to their selected runtime; C and Rust pointers must
-/// never be exchanged merely because their low tag bits agree.
+/// heap_type/as_heap_i64/as_heap_u64 validate this lane's registry before
+/// dereferencing. Heap headers belong to their selected runtime; C and Rust
+/// pointers must never be exchanged merely because their low tag bits agree.
 #[no_mangle]
 pub extern "C" fn rt_tagged_add(left: RuntimeValue, right: RuntimeValue) -> RuntimeValue {
     if left.heap_type() == Some(HeapObjectType::String)
@@ -5878,18 +5903,44 @@ pub extern "C" fn rt_tagged_add(left: RuntimeValue, right: RuntimeValue) -> Runt
     };
     let lhs = signed(left);
     let rhs = signed(right);
-    if let (Some(lhs), Some(rhs)) = (lhs, rhs) {
-        let sum = lhs.wrapping_add(rhs);
+    let left_u = left.as_heap_u64();
+    let right_u = right.as_heap_u64();
+    let left_int = lhs.is_some() || left_u.is_some();
+    let right_int = rhs.is_some() || right_u.is_some();
+    if left_int && right_int {
+        if left_u.is_some() || right_u.is_some() {
+            let ul = left_u.unwrap_or_else(|| lhs.unwrap() as u64);
+            let ur = right_u.unwrap_or_else(|| rhs.unwrap() as u64);
+            let sum_u = ul.wrapping_add(ur);
+            let boxed = RuntimeValue::from_u64(sum_u);
+            if boxed.as_heap_u64() == Some(sum_u) {
+                return boxed;
+            }
+            tagged_add_fail("rt_tagged_add: lossless unsigned integer boxing failed");
+        }
+        let sum = lhs.unwrap().wrapping_add(rhs.unwrap());
         let boxed = RuntimeValue::from_int(sum);
         if signed(boxed) == Some(sum) {
             return boxed;
         }
         tagged_add_fail("rt_tagged_add: lossless integer boxing failed");
     }
-    if (lhs.is_some() || left.is_float()) && (rhs.is_some() || right.is_float()) {
-        let lhs = if left.is_float() { left.as_float() } else { lhs.unwrap() as f64 };
-        let rhs = if right.is_float() { right.as_float() } else { rhs.unwrap() as f64 };
-        let sum = lhs + rhs;
+    if (left_int || left.is_float()) && (right_int || right.is_float()) {
+        let lhs_f = if left.is_float() {
+            left.as_float()
+        } else if let Some(u) = left_u {
+            u as f64
+        } else {
+            lhs.unwrap() as f64
+        };
+        let rhs_f = if right.is_float() {
+            right.as_float()
+        } else if let Some(u) = right_u {
+            u as f64
+        } else {
+            rhs.unwrap() as f64
+        };
+        let sum = lhs_f + rhs_f;
         let boxed = RuntimeValue::from_float(sum);
         if boxed.is_float() && boxed.as_float().to_bits() == sum.to_bits() {
             return boxed;
@@ -5917,13 +5968,34 @@ fn any_binop_is_float(left: RuntimeValue, right: RuntimeValue) -> bool {
 }
 
 /// Decode an ANY operand numerically for the float lane: floats as-is,
-/// tagged ints promoted to f64.
+/// unsigned `HeapUInt` promoted with full unsigned magnitude, signed ints as f64.
 #[inline]
 fn any_as_f64(v: RuntimeValue) -> f64 {
     if v.is_float() {
         v.as_float()
+    } else if let Some(u) = v.as_heap_u64() {
+        u as f64
     } else {
         v.as_int() as f64
+    }
+}
+
+#[inline]
+fn any_is_u64_operand_pair(left: RuntimeValue, right: RuntimeValue) -> bool {
+    left.as_heap_u64().is_some() || right.as_heap_u64().is_some()
+}
+
+#[inline]
+fn any_as_u64(v: RuntimeValue) -> u64 {
+    v.as_heap_u64().unwrap_or_else(|| v.as_int() as u64)
+}
+
+#[inline]
+fn any_box_u64(v: u64) -> RuntimeValue {
+    if v <= (i64::MAX >> 3) as u64 {
+        RuntimeValue::from_int(v as i64)
+    } else {
+        RuntimeValue::from_u64(v)
     }
 }
 
@@ -5938,6 +6010,9 @@ pub extern "C" fn rt_any_sub(left: RuntimeValue, right: RuntimeValue) -> Runtime
     if any_binop_is_float(left, right) {
         return RuntimeValue::from_float(any_as_f64(left) - any_as_f64(right));
     }
+    if any_is_u64_operand_pair(left, right) {
+        return any_box_u64(any_as_u64(left).wrapping_sub(any_as_u64(right)));
+    }
     RuntimeValue::from_int(left.as_int().wrapping_sub(right.as_int()))
 }
 
@@ -5949,6 +6024,9 @@ pub extern "C" fn rt_any_mul(left: RuntimeValue, right: RuntimeValue) -> Runtime
     }
     if any_binop_is_float(left, right) {
         return RuntimeValue::from_float(any_as_f64(left) * any_as_f64(right));
+    }
+    if any_is_u64_operand_pair(left, right) {
+        return any_box_u64(any_as_u64(left).wrapping_mul(any_as_u64(right)));
     }
     RuntimeValue::from_int(left.as_int().wrapping_mul(right.as_int()))
 }
@@ -5963,6 +6041,14 @@ pub extern "C" fn rt_any_div(left: RuntimeValue, right: RuntimeValue) -> Runtime
     if any_binop_is_float(left, right) {
         return RuntimeValue::from_float(any_as_f64(left) / any_as_f64(right));
     }
+    if any_is_u64_operand_pair(left, right) {
+        let r = any_as_u64(right);
+        if r == 0 {
+            report_div_zero_under_jit(0);
+            return RuntimeValue::from_int(0);
+        }
+        return any_box_u64(any_as_u64(left) / r);
+    }
     if right.as_int() == 0 {
         report_div_zero_under_jit(0);
     }
@@ -5975,10 +6061,43 @@ pub extern "C" fn rt_any_mod(left: RuntimeValue, right: RuntimeValue) -> Runtime
     if any_binop_is_float(left, right) {
         return RuntimeValue::from_float(any_as_f64(left) % any_as_f64(right));
     }
+    if any_is_u64_operand_pair(left, right) {
+        let r = any_as_u64(right);
+        if r == 0 {
+            report_div_zero_under_jit(1);
+            return RuntimeValue::from_int(0);
+        }
+        return any_box_u64(any_as_u64(left) % r);
+    }
     if right.as_int() == 0 {
         report_div_zero_under_jit(1);
     }
     RuntimeValue::from_int(left.as_int().checked_rem(right.as_int()).unwrap_or(0))
+}
+
+#[inline]
+fn any_ordered_cmp(left: RuntimeValue, right: RuntimeValue) -> Option<std::cmp::Ordering> {
+    if ((left.to_raw() | right.to_raw()) & super::tags::TAG_MASK) != 0
+        && left.heap_type() == Some(HeapObjectType::String)
+        && right.heap_type() == Some(HeapObjectType::String)
+    {
+        return Some(super::sffi::rt_value_compare(left, right).cmp(&0));
+    }
+    if any_binop_is_float(left, right) {
+        return any_as_f64(left).partial_cmp(&any_as_f64(right));
+    }
+    let left_u = left.as_heap_u64().is_some();
+    let right_u = right.as_heap_u64().is_some();
+    if left_u || right_u {
+        if !left_u && left.as_int() < 0 {
+            return Some(std::cmp::Ordering::Less);
+        }
+        if !right_u && right.as_int() < 0 {
+            return Some(std::cmp::Ordering::Greater);
+        }
+        return Some(any_as_u64(left).cmp(&any_as_u64(right)));
+    }
+    Some(left.as_int().cmp(&right.as_int()))
 }
 
 /// Ordered comparisons for `any OP any`. Return raw i64 0/1 (NOT tag-boxed):
@@ -5986,34 +6105,28 @@ pub extern "C" fn rt_any_mod(left: RuntimeValue, right: RuntimeValue) -> Runtime
 /// matching every other comparison lowering.
 #[no_mangle]
 pub extern "C" fn rt_any_lt(left: RuntimeValue, right: RuntimeValue) -> i64 {
-    if any_binop_is_float(left, right) {
-        return i64::from(any_as_f64(left) < any_as_f64(right));
-    }
-    i64::from(left.as_int() < right.as_int())
+    i64::from(matches!(any_ordered_cmp(left, right), Some(std::cmp::Ordering::Less)))
 }
 
 #[no_mangle]
 pub extern "C" fn rt_any_gt(left: RuntimeValue, right: RuntimeValue) -> i64 {
-    if any_binop_is_float(left, right) {
-        return i64::from(any_as_f64(left) > any_as_f64(right));
-    }
-    i64::from(left.as_int() > right.as_int())
+    i64::from(matches!(any_ordered_cmp(left, right), Some(std::cmp::Ordering::Greater)))
 }
 
 #[no_mangle]
 pub extern "C" fn rt_any_le(left: RuntimeValue, right: RuntimeValue) -> i64 {
-    if any_binop_is_float(left, right) {
-        return i64::from(any_as_f64(left) <= any_as_f64(right));
-    }
-    i64::from(left.as_int() <= right.as_int())
+    i64::from(matches!(
+        any_ordered_cmp(left, right),
+        Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
+    ))
 }
 
 #[no_mangle]
 pub extern "C" fn rt_any_ge(left: RuntimeValue, right: RuntimeValue) -> i64 {
-    if any_binop_is_float(left, right) {
-        return i64::from(any_as_f64(left) >= any_as_f64(right));
-    }
-    i64::from(left.as_int() >= right.as_int())
+    i64::from(matches!(
+        any_ordered_cmp(left, right),
+        Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
+    ))
 }
 
 /// Shared body for the `is_*` character-class predicates.
@@ -8137,7 +8250,18 @@ pub extern "C" fn rt_to_int_dynamic(value: RuntimeValue) -> i64 {
 /// PNG. Only valid for a value KNOWN to be tagged (a raw i64 with low bits 0
 /// would be shifted). Twin: `src/runtime/runtime_native.c`.
 #[no_mangle]
-pub extern "C" fn rt_any_to_int(value: RuntimeValue) -> i64 {
+pub extern "C" fn rt_any_to_int(mut value: RuntimeValue) -> i64 {
+    for depth in 0..32 {
+        let Some((uid, inner)) = value.as_heap_unit() else {
+            break;
+        };
+        if (uid & crate::value::heap::UNIT_TYPE_ID_NONSCALAR_BIT) != 0 || depth == 31 {
+            crate::sandbox_exit::before_fatal();
+            eprintln!("error: semantic: type mismatch: cannot cast unit to i64");
+            std::process::exit(1);
+        }
+        value = inner;
+    }
     if value.heap_type() == Some(HeapObjectType::String) {
         return rt_string_to_int(value);
     }
@@ -8184,7 +8308,22 @@ pub extern "C" fn rt_any_cast_int(value: RuntimeValue) -> i64 {
 /// Bug: doc/08_tracking/bug/db/nil_as_int_does_not_stop_in_compiled_lanes_2026-12-25.sdn
 /// Twin: `src/runtime/runtime_native.c`.
 #[no_mangle]
-pub extern "C" fn rt_any_cast_int_checked(value: RuntimeValue, target: i64) -> i64 {
+pub extern "C" fn rt_any_cast_int_checked(mut value: RuntimeValue, target: i64) -> i64 {
+    for depth in 0..32 {
+        let Some((uid, inner)) = value.as_heap_unit() else {
+            break;
+        };
+        if (uid & crate::value::heap::UNIT_TYPE_ID_NONSCALAR_BIT) != 0 || depth == 31 {
+            crate::sandbox_exit::before_fatal();
+            eprintln!(
+                "error: semantic: type mismatch: cannot cast unit to {}{}",
+                if target < 0 { 'u' } else { 'i' },
+                target.unsigned_abs()
+            );
+            std::process::exit(1);
+        }
+        value = inner;
+    }
     if value.is_nil() {
         crate::sandbox_exit::before_fatal();
         eprintln!(
@@ -8198,7 +8337,8 @@ pub extern "C" fn rt_any_cast_int_checked(value: RuntimeValue, target: i64) -> i
         return ch as i64;
     }
     if value.heap_type() == Some(HeapObjectType::Enum) {
-        if crate::value::rt_enum_id(value) == crate::value::objects::OPTION_ENUM_ID as i64 {
+        let eid = crate::value::rt_enum_id(value);
+        if eid == crate::value::objects::OPTION_ENUM_ID as i64 {
             crate::sandbox_exit::before_fatal();
             eprintln!(
                 "error: semantic: type mismatch: cannot cast an optional `T?` to {}{}",
@@ -8243,8 +8383,24 @@ pub extern "C" fn rt_any_cast_int_checked(value: RuntimeValue, target: i64) -> i
 /// - doc/08_tracking/bug/db/seed_jit_any_into_f64_scalar_reads_zero_2026-12-25.sdn
 /// Twin: `src/runtime/runtime_native.c`.
 #[no_mangle]
-pub extern "C" fn rt_any_cast_float_checked(value: RuntimeValue, bits: i64) -> RuntimeValue {
+pub extern "C" fn rt_any_cast_float_checked(mut value: RuntimeValue, bits: i64) -> RuntimeValue {
     let allow_bool = bits > 0;
+    for depth in 0..32 {
+        let Some((uid, inner)) = value.as_heap_unit() else {
+            break;
+        };
+        if (uid & crate::value::heap::UNIT_TYPE_ID_NONSCALAR_BIT) != 0 || depth == 31 {
+            let verb = if allow_bool { "cast" } else { "convert" };
+            crate::sandbox_exit::before_fatal();
+            eprintln!(
+                "error: semantic: type mismatch: cannot {} unit to f{}",
+                verb,
+                bits.unsigned_abs()
+            );
+            std::process::exit(1);
+        }
+        value = inner;
+    }
     if value.is_float() {
         return RuntimeValue::from_float(value.as_float());
     }
@@ -9835,9 +9991,14 @@ pub extern "C" fn rt_array_concat(a: RuntimeValue, b: RuntimeValue) -> RuntimeVa
             (*dst).len = total;
             return result;
         }
-        // Two word arrays share a raw copy only when both hold integers or both
+        // Two word arrays share a raw copy only when both hold integers of the
+        // same signedness (`LAZY_WORDS` `[i64]` vs unsigned `[u64]`) or both
         // hold doubles; a mix is rebuilt element by element below.
-        if a_words && b_words && (*arr_a).is_f64_packed() == (*arr_b).is_f64_packed() {
+        if a_words
+            && b_words
+            && (*arr_a).is_f64_packed() == (*arr_b).is_f64_packed()
+            && (*arr_a).is_lazy_words() == (*arr_b).is_lazy_words()
+        {
             let total = len_a + len_b;
             let result = array_new_uninit_u64_like(total.max(1), (*arr_a).header.gc_flags | (*arr_b).header.gc_flags);
             if result.is_nil() {

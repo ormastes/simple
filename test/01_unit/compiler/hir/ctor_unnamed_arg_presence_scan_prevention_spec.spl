@@ -1,0 +1,179 @@
+# @cover src/compiler/20.hir/presence_tested_symbols_v1.spl
+# @cover src/compiler/20.hir/hir_definitions.spl
+# @req REQ-SSPEC-COMPILER
+"""
+Prevention spec for ctor_unnamed_argument_paired_by_index_in_presence_scan_2026-12-24:
+- `hir_optional_use_symbols_v1` must pair each unnamed constructor argument with
+  the next declared field not claimed by a named argument (and give `..base`
+  spread arguments no field), matching `constructor_argument_fields_v1` and MIR
+  `lower_struct_construct`.
+- When `val v = xs.get(0)` is passed positionally after named arguments
+  (`S(b: 1, v)`, `T(c: 4, a: 2, v)`) or after a spread (`S(..base, v)`) into an
+  optional field, `v` must be marked as used in an optional place.
+- Control: when named arguments claim the optional field (`S(a: Some(7), v)`),
+  the unnamed argument `v` lands on plain `b: i64` and must stay unmarked.
+"""
+
+use std.spec.{describe, it, expect, step}
+use compiler.common.config.{Logger}
+use compiler.common.diagnostics.span.{Span}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_types.{HirType, HirTypeKind}
+use compiler.hir.hir_definitions.{
+    HirModule, HirCallArg, HirExpr, HirExprKind, constructor_argument_fields_v1
+}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.presence_tested_symbols_v1.{hir_optional_use_symbols_v1}
+
+fn struct_field_names(hir: HirModule) -> Dict<text, [text]>:
+    var out: Dict<text, [text]> = {}
+    for s in hir.structs.values():
+        var ns: [text] = []
+        for field in s.fields:
+            ns.push(field.name)
+        out[s.name] = ns
+    out
+
+fn struct_field_types(hir: HirModule) -> Dict<text, [HirType]>:
+    var out: Dict<text, [HirType]> = {}
+    for s in hir.structs.values():
+        var ts: [HirType] = []
+        for field in s.fields:
+            ts.push(field.type_)
+        out[s.name] = ts
+    out
+
+fn has_symbol_named(hir: HirModule, marks: Dict<i64, bool>, target_name: text) -> bool:
+    for sym_id in marks.keys():
+        if marks[sym_id]:
+            if val sym = hir.symbols.get_symbol_raw(sym_id):
+                if sym.name == target_name:
+                    return true
+    false
+
+fn dummy_int_expr() -> HirExpr:
+    val sp = Span.empty()
+    val ty = HirType(kind: HirTypeKind.Int(64, true), span: sp)
+    HirExpr(kind: HirExprKind.IntLit(1, None), has_type_: true, type_: ty, span: sp)
+
+fn dummy_spread_expr() -> HirExpr:
+    val sp = Span.empty()
+    val ty = HirType(kind: HirTypeKind.Int(64, true), span: sp)
+    val inner = dummy_int_expr()
+    HirExpr(
+        kind: HirExprKind.Range(None, Some(inner), false, None),
+        has_type_: true,
+        type_: ty,
+        span: sp
+    )
+
+describe "unnamed constructor argument pairing in HIR presence scan (prevention)":
+    it "marks v optional when placed positionally behind a named plain field S(b: 1, v)":
+        step("Lower S(b: 1, v) where S.a is i64? and S.b is i64")
+        val src =
+            "struct S:\n" +
+            "    a: i64?\n" +
+            "    b: i64\n" +
+            "fn behind_named(xs: [i64]) -> S:\n" +
+            "    val v = xs.get(0)\n" +
+            "    S(b: 1, v)\n"
+        val parsed = parse_full_frontend(src, "ctor_presence_named.spl", "ctor_presence_named", Logger(level: 0))
+        var hl = HirLowering.with_filename("ctor_presence_named.spl")
+        val hir = hl.lower_module(parsed)
+        expect(hl.errors.len()).to_equal(0)
+        val fnames = struct_field_names(hir)
+        val ftypes = struct_field_types(hir)
+        var checked = false
+        for f in hir.functions.values():
+            if f.name == "behind_named":
+                checked = true
+                val marks = hir_optional_use_symbols_v1(f.body, f.return_type, hir.symbols, fnames, ftypes, {})
+                expect(has_symbol_named(hir, marks, "v")).to_equal(true)
+        expect(checked).to_equal(true)
+
+    it "marks v optional when placed positionally behind two out-of-order named fields T(c: 4, a: 2, v)":
+        step("Lower T(c: 4, a: 2, v) where T.b is the unclaimed middle i64? field")
+        val src =
+            "struct T:\n" +
+            "    a: i64\n" +
+            "    b: i64?\n" +
+            "    c: i64\n" +
+            "fn behind_two_named(xs: [i64]) -> T:\n" +
+            "    val v = xs.get(0)\n" +
+            "    T(c: 4, a: 2, v)\n"
+        val parsed = parse_full_frontend(src, "ctor_presence_two.spl", "ctor_presence_two", Logger(level: 0))
+        var hl = HirLowering.with_filename("ctor_presence_two.spl")
+        val hir = hl.lower_module(parsed)
+        expect(hl.errors.len()).to_equal(0)
+        val fnames = struct_field_names(hir)
+        val ftypes = struct_field_types(hir)
+        var checked = false
+        for f in hir.functions.values():
+            if f.name == "behind_two_named":
+                checked = true
+                val marks = hir_optional_use_symbols_v1(f.body, f.return_type, hir.symbols, fnames, ftypes, {})
+                expect(has_symbol_named(hir, marks, "v")).to_equal(true)
+        expect(checked).to_equal(true)
+
+    it "marks v optional when placed positionally behind a spread S(..base, v)":
+        step("Lower S(..base, v) where ..base claims no positional slot and v lands on S.a: i64?")
+        val src =
+            "struct S:\n" +
+            "    a: i64?\n" +
+            "    b: i64\n" +
+            "fn behind_spread(xs: [i64], base: S) -> S:\n" +
+            "    val v = xs.get(0)\n" +
+            "    S(..base, v)\n"
+        val parsed = parse_full_frontend(src, "ctor_presence_spread.spl", "ctor_presence_spread", Logger(level: 0))
+        var hl = HirLowering.with_filename("ctor_presence_spread.spl")
+        val hir = hl.lower_module(parsed)
+        expect(hl.errors.len()).to_equal(0)
+        val fnames = struct_field_names(hir)
+        val ftypes = struct_field_types(hir)
+        var checked = false
+        for f in hir.functions.values():
+            if f.name == "behind_spread":
+                checked = true
+                val marks = hir_optional_use_symbols_v1(f.body, f.return_type, hir.symbols, fnames, ftypes, {})
+                expect(has_symbol_named(hir, marks, "v")).to_equal(true)
+        expect(checked).to_equal(true)
+
+    it "leaves v unmarked when named arguments claim the optional field and v lands on plain b":
+        step("Lower control S(a: Some(7), v) where v fills plain S.b: i64")
+        val src =
+            "struct S:\n" +
+            "    a: i64?\n" +
+            "    b: i64\n" +
+            "fn plain_control(xs: [i64]) -> S:\n" +
+            "    val v = xs.get(0)\n" +
+            "    S(a: Some(7), v)\n"
+        val parsed = parse_full_frontend(src, "ctor_presence_ctrl.spl", "ctor_presence_ctrl", Logger(level: 0))
+        var hl = HirLowering.with_filename("ctor_presence_ctrl.spl")
+        val hir = hl.lower_module(parsed)
+        expect(hl.errors.len()).to_equal(0)
+        val fnames = struct_field_names(hir)
+        val ftypes = struct_field_types(hir)
+        var checked = false
+        for f in hir.functions.values():
+            if f.name == "plain_control":
+                checked = true
+                val marks = hir_optional_use_symbols_v1(f.body, f.return_type, hir.symbols, fnames, ftypes, {})
+                expect(has_symbol_named(hir, marks, "v")).to_equal(false)
+        expect(checked).to_equal(true)
+
+    it "assigns unclaimed declared fields in order across named, spread, and unnamed arguments":
+        step("Verify constructor_argument_fields_v1 field mapping directly")
+        val sp = Span.empty()
+        val args = [
+            HirCallArg(has_name: false, name: "", value: dummy_spread_expr(), span: sp),
+            HirCallArg(has_name: true, name: "c", value: dummy_int_expr(), span: sp),
+            HirCallArg(has_name: false, name: "", value: dummy_int_expr(), span: sp),
+            HirCallArg(has_name: false, name: "", value: dummy_int_expr(), span: sp)
+        ]
+        val mapped = constructor_argument_fields_v1(args, ["a", "b", "c"])
+        expect(mapped.len()).to_equal(4)
+        expect(mapped[0]).to_equal("")
+        expect(mapped[1]).to_equal("c")
+        expect(mapped[2]).to_equal("a")
+        expect(mapped[3]).to_equal("b")

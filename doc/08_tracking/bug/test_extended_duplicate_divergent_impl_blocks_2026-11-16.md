@@ -1,6 +1,6 @@
 # test_extended: 33 methods declared in divergent duplicate impl blocks across five modules — stage2 candidate rejects the ambiguity; owner merge decision needed (2026-11-16)
 
-**Status:** OPEN (owner decision required: per-method winner or merge plan)
+Status: CLOSED (2026-12-27)
 **Area:** src/lib/nogc_sync_mut/database/test_extended/ (database.spl, queries.spl, tracking.spl, runs.spl, core_helpers.spl — all declare `impl TestDatabaseExtended`)
 **Evidence:** manual tool build of `src/app/mcp/main.spl` with the admitted
 stage2 compiler (pinned-c189f67185e1, receipt-authorized lineage): MIR phase

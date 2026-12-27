@@ -1,0 +1,90 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @req REQ-SSPEC-COMPILER
+"""
+Prevention spec for `native_fold_compound_accumulator_wrong_2026-12-24`:
+Native `fold` with tuple, optional, or dictionary accumulators lowers as a typed
+loop variable so text, float, bool, unsigned, struct, and dictionary accumulators
+preserve exact runtime types across lists, slices, and empty receivers, while
+preserving early-exit integer folds and refusing early-exit text/dict folds.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val TUPLE_AND_OPTIONAL_ACC_SRC = r"""struct Stat:
+    count: i64
+    weight: f64
+
+fn main() -> i64:
+    val words: [text] = ["x", "yz", "w"]
+    val t1 = words.fold((0, "h:"), \a, s: (a.0 + s.len(), a.1 + s))
+    val nums: [f64] = [1.25, 2.75, 4.0]
+    val t2 = nums.fold((0.0, 0, true), \a, v: (a.0 + v, a.1 + 1, a.2 and v > 1.0))
+    val ints: [i64] = [2, 5, 3]
+    val t3 = ints.fold((Stat(count: 0, weight: 0.5), 10u64), \a, n: (Stat(count: a.0.count + n, weight: a.0.weight + (n as f64)), a.1 + (n as u64)))
+    val s0: text? = None
+    val first_nonempty = ["", "ok", "later"].fold(s0, \a, x: if a == None and x.len() > 0: Some(x) else: a)
+    val empty_words: [text] = []
+    val empty_opt = empty_words.fold(s0, \a, x: if a == None: Some(x) else: a)
+    val f0: f64? = None
+    val max_f = [1.5, 4.5, 2.0].fold(f0, \a, x:
+        match a:
+            case Some(m):
+                if x > m: Some(x) else: Some(m)
+            case None:
+                Some(x)
+    )
+    print "tuples {t1.0} {t1.1} | {t2.0} {t2.1} {t2.2} | {t3.0.count} {t3.0.weight} {t3.1}"
+    print "opts {first_nonempty ?? "none"} {empty_opt ?? "none"} {max_f ?? -1.0}"
+    0
+"""
+
+val DICT_ACC_AND_EARLY_INT_SRC = r"""fn try_sum(xs: [i64]) -> i64:
+    val r = xs.fold(Some(10), \a, x: Some(a? + x))
+    r ?? -1
+
+fn main() -> i64:
+    val scale = 10
+    val d0: Dict<text, i64> = {}
+    val d = ["a", "bb", "ccc"].fold(d0, \a, k:
+        var next = a
+        next[k] = k.len() * scale
+        next
+    )
+    val di0: Dict<i64, text> = {}
+    val di = [1, 2, 3][0..2].fold(di0, \a, k:
+        var next = a
+        next[k] = "v{k}"
+        next
+    )
+    print "dicts {d.len()} {d["a"]} {d["bb"]} {d["ccc"]} | {di.len()} {di[1]} {di[2]} | {try_sum([1, 2, 3])}"
+    0
+"""
+
+val EARLY_TEXT_REFUSED_SRC = r"""fn main() -> i64:
+    val r = ["a", "b"].fold((0, "z"), \a, x:
+        if x == "b":
+            return a
+        (a.0 + 1, a.1 + x)
+    )
+    print "{r.0} {r.1}"
+    0
+"""
+
+describe "native fold compound accumulator prevention":
+    if host_os() == "linux":
+        it "folds into tuple and optional accumulators with text, float, bool, u64, and struct payloads":
+            expect(native_program_output(TUPLE_AND_OPTIONAL_ACC_SRC, "fold_compound_prev_tup_opt")).to_equal(
+                "tuples 4 h:xyzw | 8.0 3 true | 10 10.5 20\nopts ok none 4.5\n"
+            )
+
+        it "folds into dictionary accumulators over lists and slices and preserves integer early-exit folds":
+            expect(native_program_output(DICT_ACC_AND_EARLY_INT_SRC, "fold_compound_prev_dict_int")).to_equal(
+                "dicts 3 10 20 30 | 2 v1 v2 | 16\n"
+            )
+
+        it "refuses an early-leaving callback when a compound start value carries text":
+            expect(native_program_output(EARLY_TEXT_REFUSED_SRC, "fold_compound_prev_refused")).to_start_with(
+                "mir: unsupported in stage2: array.fold() with a `return` or `?` in the callback and a start value with text or a dictionary"
+            )

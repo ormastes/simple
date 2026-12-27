@@ -1018,12 +1018,17 @@ pub fn rt_string_len(value: i64) -> i64:
 # Check registered_string_ptr before reading any header word, matching
 # runtime_native.c:rt_core_as_string.
 pub fn rt_string_data(value: i64) -> i64:
-    val reg = registered_string_ptr(value)
-    val ptr = if reg > 0: string_ptr(value) else: 0
+    var cur = value
+    var depth = 0
+    while depth < 32 and (cur & 7) == 1 and (cur & -8) >= 4096 and tagged_numeric_kind(cur) == 0x554E5431:
+        cur = _sffi_core_string_spl_load_i64(cur & -8, 16)
+        depth = depth + 1
+    val reg = registered_string_ptr(cur)
+    val ptr = if reg > 0: string_ptr(cur) else: 0
     if ptr > 0:
         return string_data_ptr_value(ptr)
-    if value > 65535:
-        return value
+    if cur > 65535:
+        return cur
     return 0
 
 # Interpolation borrows the same NUL-terminated storage as rt_string_data.
@@ -1842,8 +1847,13 @@ fn runtime_integer_matches(value: i64, expected: i64) -> i64:
         return if signed >= 0 and expected >= 0 and signed == expected: 1 else: 0
     if (value & 7) == 1:
         val ptr = value & -8
-        if ptr >= 4096 and (core_simple_heap_kind_v1(ptr)) == 0x55494E54:
-            return if _sffi_core_string_spl_load_i64(ptr, 8) == expected: 1 else: 0
+        if ptr >= 4096:
+            val kind = core_simple_heap_kind_v1(ptr)
+            if kind == 0x55494E54:
+                return if _sffi_core_string_spl_load_i64(ptr, 8) == expected: 1 else: 0
+            if kind == 0x494E5431:
+                val wide_signed = _sffi_core_string_spl_load_i64(ptr, 8)
+                return if wide_signed >= 0 and expected >= 0 and wide_signed == expected: 1 else: 0
     return 0
 
 # Packed floats own their bits, while tagged arrays contain runtime values.
@@ -1870,6 +1880,14 @@ fn rt_native_eq_inner(left: i64, right: i64, depth: i64) -> i64:
     # visited-pair tracking only if cyclic structural equality is required.
     if depth >= 64:
         return 0
+    val left_unit = if (left & 7) == 1 and (left & -8) >= 4096 and tagged_numeric_kind(left) == 0x554E5431: 1 else: 0
+    val right_unit = if (right & 7) == 1 and (right & -8) >= 4096 and tagged_numeric_kind(right) == 0x554E5431: 1 else: 0
+    if left_unit > 0 or right_unit > 0:
+        if left_unit < 1 or right_unit < 1:
+            return 0
+        if _sffi_core_string_spl_load_i64(left & -8, 8) != _sffi_core_string_spl_load_i64(right & -8, 8):
+            return 0
+        return rt_native_eq_inner(_sffi_core_string_spl_load_i64(left & -8, 16), _sffi_core_string_spl_load_i64(right & -8, 16), depth + 1)
     val left_float = tagged_float_valid(left)
     val right_float = tagged_float_valid(right)
     if left_float or right_float:
@@ -1879,15 +1897,19 @@ fn rt_native_eq_inner(left: i64, right: i64, depth: i64) -> i64:
             return if rt_value_as_float(left) == rt_value_as_float(right): 1 else: 0
     val left_uint = if (left & 7) == 1 and (left & -8) >= 4096 and (core_simple_heap_kind_v1(left & -8)) == 0x55494E54: 1 else: 0
     val right_uint = if (right & 7) == 1 and (right & -8) >= 4096 and (core_simple_heap_kind_v1(right & -8)) == 0x55494E54: 1 else: 0
+    val left_wint = if (left & 7) == 1 and (left & -8) >= 4096 and (core_simple_heap_kind_v1(left & -8)) == 0x494E5431: 1 else: 0
+    val right_wint = if (right & 7) == 1 and (right & -8) >= 4096 and (core_simple_heap_kind_v1(right & -8)) == 0x494E5431: 1 else: 0
     if left_uint > 0 or right_uint > 0:
         if left_uint > 0 and right_uint > 0:
             return if _sffi_core_string_spl_load_i64(left & -8, 8) == _sffi_core_string_spl_load_i64(right & -8, 8): 1 else: 0
-        if left_uint > 0 and (right & 7) == 0:
-            val signed_right = right >> 3
-            return if signed_right >= 0 and _sffi_core_string_spl_load_i64(left & -8, 8) >= 0 and _sffi_core_string_spl_load_i64(left & -8, 8) == signed_right: 1 else: 0
-        if right_uint > 0 and (left & 7) == 0:
-            val signed_left = left >> 3
-            return if signed_left >= 0 and _sffi_core_string_spl_load_i64(right & -8, 8) >= 0 and signed_left == _sffi_core_string_spl_load_i64(right & -8, 8): 1 else: 0
+        if left_uint > 0 and ((right & 7) == 0 or right_wint > 0):
+            val signed_right = if right_wint > 0: _sffi_core_string_spl_load_i64(right & -8, 8) else: right >> 3
+            val u_left = _sffi_core_string_spl_load_i64(left & -8, 8)
+            return if signed_right >= 0 and u_left >= 0 and u_left == signed_right: 1 else: 0
+        if right_uint > 0 and ((left & 7) == 0 or left_wint > 0):
+            val signed_left = if left_wint > 0: _sffi_core_string_spl_load_i64(left & -8, 8) else: left >> 3
+            val u_right = _sffi_core_string_spl_load_i64(right & -8, 8)
+            return if signed_left >= 0 and u_right >= 0 and signed_left == u_right: 1 else: 0
         return 0
     val left_disc = _sffi_core_string_rt_enum_discriminant(left)
     val right_disc = _sffi_core_string_rt_enum_discriminant(right)
@@ -2460,6 +2482,8 @@ pub fn rt_to_string(value: i64) -> i64:
     if ptr > 0:
         return value
     val numeric_kind = tagged_numeric_kind(value)
+    if numeric_kind == 0x554E5431:
+        return rt_to_string(_sffi_core_string_spl_load_i64(value & -8, 16))
     if numeric_kind == 0x494E5431:
         return rt_raw_i64_to_string(_sffi_core_string_rt_value_as_int(value))
     if numeric_kind == 0x55494E54:

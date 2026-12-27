@@ -1,6 +1,6 @@
 # Native: an array literal becomes empty when an element raises a type advisory
 
-**Status:** OPEN (P1)
+Status: CLOSED (2026-12-27)
 **Date:** 2026-12-24
 
 ```

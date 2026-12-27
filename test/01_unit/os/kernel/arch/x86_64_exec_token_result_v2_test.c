@@ -47,6 +47,36 @@ int main(void) {
     assert(rt_x86_exec_token_cancel(4, 5, 0x6000) == 1 && _bare_exec_mode == 0);
     assert(rt_x86_exec_token_take_result_v2(4, 5, 0x6000, &out) == 0);
 
+    /* Top-level complete/cancel must clear stale bare heap bounds so the next
+     * exec-token program does not inherit the previous program's heap range.
+     * Nested spawns preserve the parent's heap bounds until _bare_spawn_pop. */
+    _bare_spawn_depth = 0;
+    _user_heap_base = 0x9000000000ULL;
+    _user_heap_cur  = 0x9000004000ULL;
+    _user_heap_end  = 0x9000010000ULL;
+    assert(rt_x86_exec_token_install(7, 1, 0x7000) == 1);
+    assert(_user_heap_base == 0x9000000000ULL); /* install preserves heap initialized before it */
+    _x86_exec_token_complete_result(0);
+    assert(_user_heap_base == 0 && _user_heap_cur == 0 && _user_heap_end == 0);
+    assert(rt_x86_exec_token_take_result_v2(7, 1, 0x7000, &out) == 1 && out == 0);
+
+    _user_heap_base = 0x9000000000ULL;
+    _user_heap_cur  = 0x9000004000ULL;
+    _user_heap_end  = 0x9000010000ULL;
+    assert(rt_x86_exec_token_install(8, 1, 0x8000) == 1);
+    assert(rt_x86_exec_token_cancel(8, 1, 0x8000) == 1);
+    assert(_user_heap_base == 0 && _user_heap_cur == 0 && _user_heap_end == 0);
+
+    _bare_spawn_depth = 1;
+    _user_heap_base = 0x9000000000ULL;
+    _user_heap_cur  = 0x9000004000ULL;
+    _user_heap_end  = 0x9000010000ULL;
+    assert(rt_x86_exec_token_install(9, 1, 0x9000) == 1);
+    _x86_exec_token_complete_result(0);
+    assert(_user_heap_base == 0x9000000000ULL && _user_heap_cur == 0x9000004000ULL && _user_heap_end == 0x9000010000ULL);
+    assert(rt_x86_exec_token_take_result_v2(9, 1, 0x9000, &out) == 1 && out == 0);
+    _bare_spawn_depth = 0;
+
     /* Exercise the bounded owner slot and exact raw-read function used by
      * Simple. No host-only free hides the target's bump-allocator behavior. */
     uint64_t first_slot = 0;

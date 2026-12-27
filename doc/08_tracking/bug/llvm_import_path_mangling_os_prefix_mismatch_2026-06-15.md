@@ -174,3 +174,7 @@ the line-245 call), and is outside this mangling fix's locus.
 ## Verification Update (2026-12-18, Carbon Wave A Lane Q1, WSL2 ubuntu-p2 x86_64)
 
 - Verified live in WSL `ubuntu-p2` (`x86_64`, `ef51cbf6`): `check-simpleos-riscv64-wm-render-smoke-opensbi.shs --selftest` (`30` fixtures OK), `scripts/os/build-simpleos-riscv64-hello-kernel.shs` built `kernel.elf` (32472B) + `kernel.Image` (12336B) and booted OpenSBI v1.7 (`Next Address: 0x0000000080200000`, `S-mode`) in `qemu-system-riscv64`, and `unresolved_symbol_alias_fails_closed_spec` (`2/2`), `rv64_real_runtime_link_contract_spec` (`2/2`), `simpleos_riscv_link_no_gcc_spec` (`2/2`) passed. Full RV64 Stage-4 WM link (`qmp_w3_stage4`) remains pending; status stays `verification_pending`.
+
+## Verification Update (2026-12-27, Wave 14 Lane C14-C, linux_aarch64_thor)
+
+- `FRESH_SIMPLE` (`phase3-a`, `sha256=e20aa7ff2f7a7c5149fe6e2a2561536ff281a491af5f98daeefe632f97c658cf`, `1727048299f`): `simpleos_qualified_to_bare_defsym_spec.spl` hit `timeout -k 5 180` (`RC=124`). `llc` 23.1.8 on thor exposes `riscv32`/`riscv64`/`x86`/`x86-64`, but `qmp_w3_stage4` (`C-blocked-cargo-stage4`, root owner `src/compiler_rust/compiler/src/pipeline/native_project/imports.rs`) remains open; status stays `verification_pending`.

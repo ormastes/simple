@@ -1,6 +1,6 @@
 # Native: a declared `list` with `u64` numbers gives addresses
 
-**Status:** open
+**Status:** FIXED (2026-12-27)
 **Severity:** P1, silent wrong value
 **Found:** 2026-12-24 on release 8b0380f9ed8 (after #20364), native LLVM
 

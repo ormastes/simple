@@ -1,0 +1,47 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @req REQ-SSPEC-COMPILER
+"""
+Prevention spec for `native_u64_list_map_after_slice_or_filter_zero_2026-12-24`.
+
+Verifies packed `[u64]` slice and filter result chaining into `map`, `filter`,
+`any`, `all`, and `fold` across negative slice bounds, empty slices, captured
+wide `u64` thresholds (`>= 2^63`), and function/dict-sourced `[u64]` values.
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+describe "Prevention: native packed [u64] map/filter/fold after slice or filter":
+    if host_os() != "linux":
+        skip("preserves wide u64 elements across chained slices, filters, maps, and folds", "the link line uses Linux linker flags")
+    else:
+        it "preserves wide u64 elements across negative-bound slices, empty slices, dict values, and captured thresholds":
+            val src = r"""fn source_u64() -> [u64]:
+    [1152921504606846976u64, 7u64, 9223372036854775808u64, 100u64, 18446744073709551615u64]
+
+fn main() -> i64:
+    val big = source_u64()
+    val pivot = 9223372036854775807u64
+    val tail_mapped = big[2..5].map(\x: x - 1u64)
+    val hi_mapped = big[0..5].filter(\x: x > pivot).map(\x: x - pivot)
+    val empty_mapped = big[2..2].map(\x: x + 1u64)
+    val empty_filtered = big[1..4].filter(\x: x < 5u64).map(\x: x + 9u64)
+    val d: Dict<text, [u64]> = {"k": big}
+    val dict_chain = d["k"][0..4].filter(\x: x >= 100u64).map(\x: x / 2u64)
+    val folded = big[0..4].filter(\x: x < pivot).fold(0u64, \acc, x: acc + x)
+    print "tail {tail_mapped.len()} {tail_mapped[0]} {tail_mapped[1]} {tail_mapped[2]}"
+    print "hi {hi_mapped.len()} {hi_mapped[0]} {hi_mapped[1]}"
+    print "empty {empty_mapped.len()} {empty_filtered.len()}"
+    print "dict {dict_chain.len()} {dict_chain[0]} {dict_chain[1]} {dict_chain[2]}"
+    print "fold {folded}"
+    0
+"""
+            val wanted =
+                "tail 3 9223372036854775807 99 18446744073709551614\n" +
+                "hi 2 1 9223372036854775808\n" +
+                "empty 0 0\n" +
+                "dict 3 576460752303423488 4611686018427387904 50\n" +
+                "fold 1152921504606847083\n"
+            expect(native_program_output(src, "packed_u64_slice_filter_map_prev")).to_equal(wanted)

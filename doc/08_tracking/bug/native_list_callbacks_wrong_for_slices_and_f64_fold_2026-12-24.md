@@ -1,6 +1,6 @@
 # Native: `map` / `filter` on a slice, and `fold` on `[f64]`, are wrong for some element types
 
-**Status:** verification pending (needs a rebuilt Phase 3 binary)
+**Status:** CLOSED (2026-12-27)
 **Severity:** P1, silent wrong value and one crash
 **Found:** 2026-12-24 in review 136, native LLVM, the same on release 8b0380f9ed8
 

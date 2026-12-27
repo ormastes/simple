@@ -1937,10 +1937,112 @@ impl HmInferContext:
     fn _type_field_known_v1(key: text) -> bool:
         self.declared_type_fields.contains_key(key) or self.project_layer.declared_type_fields.contains_key(key)
 
-    fn _type_field_at_v1(key: text) -> HirType:
+    fn _foreign_field_sym_name_v1(lookup_key: text) -> text:
+        if self.declared_type_field_sym_names.contains_key(lookup_key):
+            return self.declared_type_field_sym_names[lookup_key]
+        if self.project_layer.declared_type_field_sym_names.contains_key(lookup_key):
+            return self.project_layer.declared_type_field_sym_names[lookup_key]
+        ""
+
+    fn _foreign_field_sym_owner_v1(lookup_key: text) -> text:
+        if self.declared_type_field_sym_owners.contains_key(lookup_key):
+            return self.declared_type_field_sym_owners[lookup_key]
+        if self.project_layer.declared_type_field_sym_owners.contains_key(lookup_key):
+            return self.project_layer.declared_type_field_sym_owners[lookup_key]
+        ""
+
+    fn _find_local_type_sym_v1(fowner: text, fname: text) -> i64:
+        if fname == "":
+            return -1
+        var fallback_id: i64 = -1
+        var fallback_count: i64 = 0
+        for (raw_id, local_name) in self.symbol_names:
+            if local_name != fname:
+                continue
+            val local_owner = if self.symbol_owners.contains_key(raw_id): self.symbol_owners[raw_id] else: ""
+            if fowner != "" and local_owner == fowner:
+                return raw_id
+            val local_kind = if self.symbol_kinds.contains_key(raw_id): self.symbol_kinds[raw_id] else: ""
+            if local_kind == "struct" or local_kind == "class" or local_kind == "enum" or local_kind == "trait":
+                fallback_id = raw_id
+                fallback_count = fallback_count + 1
+        if fallback_count == 1:
+            return fallback_id
+        -1
+
+    me _rebase_foreign_type_v1(owner: text, ty: HirType) -> HirType:
+        match ty.kind:
+            case HirTypeKind.Array(elem, size):
+                HirType(kind: HirTypeKind.Array(self._rebase_foreign_type_v1(owner, elem), size), span: ty.span)
+            case HirTypeKind.Slice(elem):
+                HirType(kind: HirTypeKind.Slice(self._rebase_foreign_type_v1(owner, elem)), span: ty.span)
+            case HirTypeKind.Dict(k, v):
+                HirType(kind: HirTypeKind.Dict(self._rebase_foreign_type_v1(owner, k), self._rebase_foreign_type_v1(owner, v)), span: ty.span)
+            case HirTypeKind.Ref(inner, is_mut):
+                HirType(kind: HirTypeKind.Ref(self._rebase_foreign_type_v1(owner, inner), is_mut), span: ty.span)
+            case HirTypeKind.Ptr(inner, is_mut):
+                HirType(kind: HirTypeKind.Ptr(self._rebase_foreign_type_v1(owner, inner), is_mut), span: ty.span)
+            case HirTypeKind.Optional(inner):
+                HirType(kind: HirTypeKind.Optional(self._rebase_foreign_type_v1(owner, inner)), span: ty.span)
+            case HirTypeKind.Result(ok_ty, err_ty):
+                HirType(kind: HirTypeKind.Result(self._rebase_foreign_type_v1(owner, ok_ty), self._rebase_foreign_type_v1(owner, err_ty)), span: ty.span)
+            case HirTypeKind.Tuple(elems):
+                var rebased: [HirType] = []
+                for e in elems:
+                    rebased = rebased.push(self._rebase_foreign_type_v1(owner, e))
+                HirType(kind: HirTypeKind.Tuple(rebased), span: ty.span)
+            case HirTypeKind.Union(members):
+                var rebased: [HirType] = []
+                for m in members:
+                    rebased = rebased.push(self._rebase_foreign_type_v1(owner, m))
+                HirType(kind: HirTypeKind.Union(rebased), span: ty.span)
+            case HirTypeKind.Function(params, ret, effects):
+                var rebased_params: [HirType] = []
+                for p in params:
+                    rebased_params = rebased_params.push(self._rebase_foreign_type_v1(owner, p))
+                HirType(kind: HirTypeKind.Function(rebased_params, self._rebase_foreign_type_v1(owner, ret), effects), span: ty.span)
+            case HirTypeKind.Projection(base, assoc_name):
+                HirType(kind: HirTypeKind.Projection(self._rebase_foreign_type_v1(owner, base), assoc_name), span: ty.span)
+            case HirTypeKind.DynTrait(trait_sym):
+                val lookup_key = "{owner}::{trait_sym.id}"
+                val fname = self._foreign_field_sym_name_v1(lookup_key)
+                val fowner = self._foreign_field_sym_owner_v1(lookup_key)
+                val local_id = self._find_local_type_sym_v1(fowner, fname)
+                if local_id >= 0:
+                    HirType(kind: HirTypeKind.DynTrait(SymbolId(id: local_id)), span: ty.span)
+                else:
+                    self.fresh_var(ty.span)
+            case HirTypeKind.Named(foreign_sym, args):
+                var rebased_args: [HirType] = []
+                for a in args:
+                    rebased_args = rebased_args.push(self._rebase_foreign_type_v1(owner, a))
+                val lookup_key = "{owner}::{foreign_sym.id}"
+                val fname = self._foreign_field_sym_name_v1(lookup_key)
+                if fname == "Option" and rebased_args.len() == 1:
+                    return HirType(kind: HirTypeKind.Optional(rebased_args[0]), span: ty.span)
+                if fname == "Result" and rebased_args.len() == 2:
+                    return HirType(kind: HirTypeKind.Result(rebased_args[0], rebased_args[1]), span: ty.span)
+                val fowner = self._foreign_field_sym_owner_v1(lookup_key)
+                val local_id = self._find_local_type_sym_v1(fowner, fname)
+                if local_id >= 0:
+                    HirType(kind: HirTypeKind.Named(SymbolId(id: local_id), rebased_args), span: ty.span)
+                else:
+                    self.fresh_var(ty.span)
+            case _: ty
+
+    me _type_field_at_v1(key: text) -> HirType:
         if self.declared_type_fields.contains_key(key):
-            return self.declared_type_fields[key]
-        self.project_layer.declared_type_fields[key]
+            val is_foreign = self.declared_type_field_foreign.contains_key(key) and self.declared_type_field_foreign[key]
+            val raw_local = self.declared_type_fields[key]
+            if not is_foreign:
+                return raw_local
+            val parts = key.split("::")
+            val owner = if parts.len() >= 1: parts[0] else: ""
+            return self._rebase_foreign_type_v1(owner, raw_local)
+        val raw_ty = self.project_layer.declared_type_fields[key]
+        val parts = key.split("::")
+        val owner = if parts.len() >= 1: parts[0] else: ""
+        self._rebase_foreign_type_v1(owner, raw_ty)
 
     me _record_module_owner_aliases(module: HirModule):
         val by_name = hm_canonical_owner_text(module.name)
@@ -2030,6 +2132,52 @@ impl HmInferContext:
                     val v2: HirVariant = raw_v2
                     self.declared_enum_variants["{by_path}::{enum_name}::{v2.name}"] = true
 
+    me _record_foreign_field_type_syms_v1(module: HirModule, mod_owner: text, owner: text, by_path: text, ty: HirType):
+        match ty.kind:
+            case HirTypeKind.Array(elem, _):
+                self._record_foreign_field_type_syms_v1(module, mod_owner, owner, by_path, elem)
+            case HirTypeKind.Slice(elem):
+                self._record_foreign_field_type_syms_v1(module, mod_owner, owner, by_path, elem)
+            case HirTypeKind.Dict(k, v):
+                self._record_foreign_field_type_syms_v1(module, mod_owner, owner, by_path, k)
+                self._record_foreign_field_type_syms_v1(module, mod_owner, owner, by_path, v)
+            case HirTypeKind.Ref(inner, _) | HirTypeKind.Ptr(inner, _) | HirTypeKind.Optional(inner):
+                self._record_foreign_field_type_syms_v1(module, mod_owner, owner, by_path, inner)
+            case HirTypeKind.Result(ok_ty, err_ty):
+                self._record_foreign_field_type_syms_v1(module, mod_owner, owner, by_path, ok_ty)
+                self._record_foreign_field_type_syms_v1(module, mod_owner, owner, by_path, err_ty)
+            case HirTypeKind.Tuple(elems):
+                for e in elems:
+                    self._record_foreign_field_type_syms_v1(module, mod_owner, owner, by_path, e)
+            case HirTypeKind.Union(members):
+                for m in members:
+                    self._record_foreign_field_type_syms_v1(module, mod_owner, owner, by_path, m)
+            case HirTypeKind.Function(params, ret, _):
+                for p in params:
+                    self._record_foreign_field_type_syms_v1(module, mod_owner, owner, by_path, p)
+                self._record_foreign_field_type_syms_v1(module, mod_owner, owner, by_path, ret)
+            case HirTypeKind.Projection(base, _):
+                self._record_foreign_field_type_syms_v1(module, mod_owner, owner, by_path, base)
+            case HirTypeKind.DynTrait(trait_sym):
+                if val sym = module.symbols.get_symbol_raw(trait_sym.id):
+                    val sym_owner = hm_module_symbol_owner(module, trait_sym.id, mod_owner)
+                    self.declared_type_field_sym_names["{owner}::{trait_sym.id}"] = sym.name
+                    self.declared_type_field_sym_owners["{owner}::{trait_sym.id}"] = sym_owner
+                    if by_path != "" and by_path != owner:
+                        self.declared_type_field_sym_names["{by_path}::{trait_sym.id}"] = sym.name
+                        self.declared_type_field_sym_owners["{by_path}::{trait_sym.id}"] = sym_owner
+            case HirTypeKind.Named(ref_sym, args):
+                if val sym = module.symbols.get_symbol_raw(ref_sym.id):
+                    val sym_owner = hm_module_symbol_owner(module, ref_sym.id, mod_owner)
+                    self.declared_type_field_sym_names["{owner}::{ref_sym.id}"] = sym.name
+                    self.declared_type_field_sym_owners["{owner}::{ref_sym.id}"] = sym_owner
+                    if by_path != "" and by_path != owner:
+                        self.declared_type_field_sym_names["{by_path}::{ref_sym.id}"] = sym.name
+                        self.declared_type_field_sym_owners["{by_path}::{ref_sym.id}"] = sym_owner
+                for a in args:
+                    self._record_foreign_field_type_syms_v1(module, mod_owner, owner, by_path, a)
+            case _: pass
+
     me _register_owner_field_aliases(module: HirModule, sym_id: i64, type_name: text, field_name: text, field_ty: HirType, include_local_sym_ids: bool = true):
         if type_name == "" or field_name == "":
             return
@@ -2040,14 +2188,22 @@ impl HmInferContext:
             self.declared_type_fields["{sym_id}::{field_name}"] = field_ty
         val mod_owner = hm_module_owner_name(module)
         val owner = hm_module_symbol_owner(module, sym_id, mod_owner)
-        self.declared_type_fields["{owner}::{type_name}::{field_name}"] = field_ty
+        val owner_key = "{owner}::{type_name}::{field_name}"
+        self.declared_type_fields[owner_key] = field_ty
+        self.declared_type_field_foreign[owner_key] = not include_local_sym_ids
         val by_path = hm_canonical_owner_text(module.path)
+        var alias_path = ""
         if by_path != "" and by_path != owner:
             var explicit_owner = ""
             if val sym = module.symbols.get_symbol_raw(sym_id):
                 explicit_owner = hm_symbol_explicit_owner(sym)
             if explicit_owner == "":
-                self.declared_type_fields["{by_path}::{type_name}::{field_name}"] = field_ty
+                alias_path = by_path
+                val path_key = "{by_path}::{type_name}::{field_name}"
+                self.declared_type_fields[path_key] = field_ty
+                self.declared_type_field_foreign[path_key] = not include_local_sym_ids
+        if not include_local_sym_ids:
+            self._record_foreign_field_type_syms_v1(module, mod_owner, owner, alias_path, field_ty)
 
     me register_module_type_methods_with_traits(module: HirModule, project_trait_methods: Dict<text, [text]>):
         val _pending = self._register_module_type_methods_pending_impl_v1(module, project_trait_methods, true)

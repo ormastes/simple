@@ -1,0 +1,95 @@
+# @cover src/compiler/30.types/type_infer/inference_control.spl
+# @req REQ-SSPEC-UNIT
+"""
+Prevention spec for `typecheck_assign_to_narrowed_module_optional_rejected_2026-12-24`:
+Plain reassignment (`slot = Some(v)`, `slot = None`, `slot = nil`, `slot = maybe()`)
+to a module-level `var slot: T?` after a nil/presence guard (`is_none()`, `== nil`,
+`is_some()`, `!= nil`) compares against the declared optional type `T?` rather than
+the narrowed `T`, including on the real `reverse_reference_facts.spl` module, while
+still flagging genuine `T? -> T` unguarded assignments with `E-OPTION-UNGUARDED-ASSIGN`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_types.{HirModule}
+use compiler.driver.hir_typecheck_consumer_v1.{HirTypecheckReceiptV1, collect_module_fn_value_receipt_v1}
+use compiler.common.config.{Logger}
+
+fn check_module_source(mod_name: text, mod_path: text, src: text) -> HirTypecheckReceiptV1:
+    val parsed = parse_full_frontend(src, mod_path, mod_name, Logger(level: 0))
+    var lowering = HirLowering.with_filename(mod_path)
+    val hir: HirModule = lowering.lower_module(parsed)
+    collect_module_fn_value_receipt_v1(mod_name, hir)
+
+fn unguarded_assign_count(receipt: HirTypecheckReceiptV1) -> i64:
+    var count = 0
+    for err in receipt.errors:
+        if err.contains("E-OPTION-UNGUARDED-ASSIGN"):
+            count = count + 1
+    count
+
+val NARROWED_REASSIGN_FORMS = r"""class Batch:
+    token: i64
+    sealed: bool
+
+var g_batch: Batch? = None
+var g_count: i64? = None
+
+fn next_batch(tok: i64) -> Batch?:
+    if tok > 0: Some(Batch(token: tok, sealed: false)) else: None
+
+fn seal_after_is_none(tok: i64) -> bool:
+    if g_batch.is_none():
+        return false
+    val cur: Batch = g_batch.unwrap()
+    cur.sealed = true
+    g_batch = Some(cur)
+    g_batch = next_batch(tok)
+    g_batch = None
+    true
+
+fn reset_in_positive_guards():
+    if g_batch.is_some():
+        g_batch = Some(Batch(token: 2, sealed: true))
+    if g_count != nil:
+        val n: i64 = g_count.unwrap()
+        g_count = Some(n + 1)
+        g_count = nil
+"""
+
+val NEGATIVE_CONTROLS = r"""class Batch:
+    token: i64
+
+var g_opt: Batch? = None
+var g_plain: Batch = Batch(token: 0)
+
+fn maybe_batch() -> Batch?:
+    None
+
+fn bad_assign_to_non_optional_global():
+    g_plain = maybe_batch()
+
+fn bad_assign_unguarded_optional_global_to_plain_local(b: Batch):
+    var held: Batch = b
+    held = g_opt
+"""
+
+describe "narrowed optional module variable reassignment prevention":
+    it "accepts reverse_reference_facts.spl without E-OPTION-UNGUARDED-ASSIGN":
+        val src = file_read("src/compiler/00.common/cache/reverse_reference_facts.spl")
+        val receipt = check_module_source(
+            "compiler.common.cache.reverse_reference_facts",
+            "src/compiler/00.common/cache/reverse_reference_facts.spl",
+            src
+        )
+        expect(unguarded_assign_count(receipt)).to_equal(0)
+
+    it "accepts Some, None, nil, and T?-returning call reassignments across negative and positive presence guards":
+        val receipt = check_module_source("narrowed_forms", "narrowed_forms.spl", NARROWED_REASSIGN_FORMS)
+        expect(receipt.errors.join("|")).to_equal("")
+
+    it "still rejects assigning T? to a non-optional module or local variable":
+        val receipt = check_module_source("negative_controls", "negative_controls.spl", NEGATIVE_CONTROLS)
+        expect(unguarded_assign_count(receipt)).to_equal(2)

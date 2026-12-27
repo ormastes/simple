@@ -309,11 +309,12 @@ const LANGUAGE_RUNTIME: &[&str] = &[
     "rt_typed_bytes_u8_push", "rt_typed_f64_at", "rt_typed_f64_push", "rt_typed_f64_set",
     "rt_float_array_extend", "rt_float_array_numeric_input", "rt_typed_f64_store_type_trap", "rt_typed_words_i64_at", "rt_typed_words_i64_push", "rt_typed_words_i64_set",
     "rt_typed_words_u32_at", "rt_typed_words_u32_push", "rt_typed_words_u32_set", "rt_typed_words_u64_at",
-    "rt_typed_words_u64_push", "rt_typed_words_u64_set", "rt_unwrap_or_self", "rt_value_as_bool", "rt_value_as_float",
-    "rt_value_as_int", "rt_value_as_u64", "rt_value_bool", "rt_value_compare", "rt_value_eq", "rt_value_float",
-    "rt_value_format_string", "rt_value_int", "rt_value_is_array", "rt_value_is_bool", "rt_value_is_float", "rt_value_is_int",
-    "rt_value_is_nil", "rt_value_nil", "rt_value_raw_i64", "rt_value_to_string", "rt_value_truthy", "rt_value_u64",
-    "rt_value_unbox_int",
+    "rt_typed_words_u64_push", "rt_typed_words_u64_set", "rt_unit_inner", "rt_unit_type_id", "rt_unwrap_or_self",
+    "rt_value_as_bool", "rt_value_as_float", "rt_value_as_int", "rt_value_as_u64", "rt_value_bool", "rt_value_compare",
+    "rt_value_eq", "rt_value_float", "rt_value_format_string", "rt_value_int", "rt_value_is_array", "rt_value_is_bool",
+    "rt_value_is_float", "rt_value_is_int", "rt_value_is_nil", "rt_value_is_u64", "rt_value_is_unit", "rt_value_nil",
+    "rt_value_raw_i64", "rt_value_to_string", "rt_value_truthy", "rt_value_u64", "rt_value_u64_compact",
+    "rt_value_unbox_int", "rt_value_unit",
 ];
 
 fn is_language_runtime(name: &str) -> bool {

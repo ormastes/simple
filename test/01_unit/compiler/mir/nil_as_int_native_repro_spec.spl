@@ -1,0 +1,66 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/runtime/runtime_native.c
+# @req REQ-SSPEC-COMPILER
+"""
+Reproducer spec for `nil_as_int_does_not_stop_in_compiled_lanes_2026-12-25`.
+
+Verifies that casting `nil` behind an unannotated parameter to any signed or
+unsigned integer width (`i64`, `i32`, `i16`, `i8`, `u64`, `u32`, `u16`, `u8`)
+stops with a non-zero exit code and `cannot cast nil to <type>` in native code,
+while valid integer and boolean inputs succeed.
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_build, native_program_run_case}
+
+val NIL_CAST_PROG: text = r"""extern fn native_program_case() -> i64
+
+fn as_i64(x) -> i64: x as i64
+fn as_i32(x) -> i32: x as i32
+fn as_i16(x) -> i16: x as i16
+fn as_i8(x) -> i8: x as i8
+fn as_u64(x) -> u64: x as u64
+fn as_u32(x) -> u32: x as u32
+fn as_u16(x) -> u16: x as u16
+fn as_u8(x) -> u8: x as u8
+
+fn main() -> i64:
+    val c = native_program_case()
+    if c == 0:
+        print "{as_i64(7)} {as_i32(-12)} {as_u8(200)} {as_u64(42)}"
+        return 0
+    if c == 1: print "{as_i64(nil)}"
+    if c == 2: print "{as_i32(nil)}"
+    if c == 3: print "{as_i16(nil)}"
+    if c == 4: print "{as_i8(nil)}"
+    if c == 5: print "{as_u64(nil)}"
+    if c == 6: print "{as_u32(nil)}"
+    if c == 7: print "{as_u16(nil)}"
+    if c == 8: print "{as_u8(nil)}"
+    0
+"""
+
+describe "Reproducer: nil behind unannotated parameter cast to integer stops natively":
+    if host_os() != "linux":
+        skip("stops on nil cast across all integer widths", "the link line uses Linux linker flags")
+    else:
+        it "builds the multi-width cast fixture and runs non-nil inputs":
+            expect(native_program_build(NIL_CAST_PROG, "nil_as_int_repro")).to_equal("")
+            expect(native_program_run_case("nil_as_int_repro", 0)).to_equal("7 -12 200 42\n")
+
+        it "stops with non-zero exit and cannot cast nil to <type> for every signed and unsigned integer width":
+            val cases = [
+                (1, "cannot cast nil to i64"),
+                (2, "cannot cast nil to i32"),
+                (3, "cannot cast nil to i16"),
+                (4, "cannot cast nil to i8"),
+                (5, "cannot cast nil to u64"),
+                (6, "cannot cast nil to u32"),
+                (7, "cannot cast nil to u16"),
+                (8, "cannot cast nil to u8")]
+            for (c, msg) in cases:
+                val out = native_program_run_case("nil_as_int_repro", c)
+                expect(out).to_start_with("exit ")
+                expect(out).to_contain(msg)

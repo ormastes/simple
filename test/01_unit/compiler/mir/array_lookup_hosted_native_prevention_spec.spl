@@ -1,0 +1,61 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/builtin_method_extras.spl
+# @req REQ-SSPEC-COMPILER
+"""
+Prevention spec for `native_array_last_index_of_has_unresolved_hosted_2026-12-25`.
+
+Guards hosted native `last_index_of` and `has` across scalar, float, unsigned,
+and text arrays after mutation (`push`, `pop`), slicing, negative values,
+duplicate runs at start/middle/end, and float/wide-integer value boundaries.
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+describe "Prevention: hosted native array last_index_of and has edge cases":
+    if host_os() != "linux":
+        skip("handles mutated arrays, slices, and float-vs-int boundaries", "the link line uses Linux linker flags")
+    else:
+        it "tracks duplicate runs, mutations, and slices across i64, u64, u8, bool, and text":
+            val src = r"""fn main():
+    var xs: [i64] = [-5, 0, -5, 9, 0, -5]
+    xs.push(9)
+    val _ = xs.pop()
+    val sl = xs[1..5]
+    val us: [u64] = [7u64, 18446744073709551615u64, 7u64, 1152921504606846976u64]
+    val bs: [u8] = [0u8, 255u8, 0u8]
+    val flags: [bool] = [false, true, false]
+    val ts: [text] = ["", "ab", "", "cd", "ab"]
+    val empty: [i64] = []
+    print "i64 {xs.last_index_of(-5)} {xs.last_index_of(0)} {xs.last_index_of(9)} {xs.last_index_of(42)} {xs.has(-5)} {xs.has(42)}"
+    print "slice {sl.last_index_of(0)} {sl.last_index_of(-5)} {sl.has(9)} {sl.has(7)}"
+    print "u64 {us.last_index_of(7u64)} {us.last_index_of(18446744073709551615u64)} {us.has(1152921504606846976u64)} {us.has(8u64)}"
+    print "u8 {bs.last_index_of(0u8)} {bs.has(255u8)} {bs.has(1u8)}"
+    print "bool {flags.last_index_of(false)} {flags.last_index_of(true)} {flags.has(true)}"
+    print "text {ts.last_index_of(\"\")} {ts.last_index_of(\"ab\")} {ts.has(\"\")} {ts.has(\"zz\")}"
+    print "empty {empty.last_index_of(0)} {empty.has(0)}"
+"""
+            val wanted =
+                "i64 5 4 3 -1 true false\n" +
+                "slice 3 1 true false\n" +
+                "u64 2 1 true false\n" +
+                "u8 2 true false\n" +
+                "bool 2 1 true\n" +
+                "text 2 4 true false\n" +
+                "empty -1 false\n"
+            expect(native_program_output(src, "array_lookup_hosted_prev_kinds")).to_equal(wanted)
+
+        it "preserves exact float-vs-integer needle comparison in has and last_index_of":
+            val src = r"""fn main():
+    val fs: [f64] = [1.0, 2.5, 1.0, 9007199254740992.0]
+    val f32s: [f32] = [1.0f32, 3.5f32, 1.0f32]
+    print "f64_int {fs.last_index_of(1)} {fs.has(1)} {fs.has(2)} {fs.last_index_of(2)}"
+    print "f64_wide {fs.has(9007199254740992)} {fs.has(9007199254740993)} {fs.last_index_of(9007199254740992)} {fs.last_index_of(9007199254740993)}"
+    print "f32 {f32s.last_index_of(1.0f32)} {f32s.has(3.5f32)} {f32s.has(2.0f32)}"
+"""
+            val wanted =
+                "f64_int 2 true false -1\n" +
+                "f64_wide true false 3 -1\n" +
+                "f32 2 true false\n"
+            expect(native_program_output(src, "array_lookup_hosted_prev_floats")).to_equal(wanted)

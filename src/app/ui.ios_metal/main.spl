@@ -2,20 +2,30 @@
 # iOS Pure-Simple Metal Application Entrypoint
 #
 # Supports:
-#   --demo                 Run deterministic Linux-host HostSimulatedNoMetal self-check
-#   --script "<steps>"     Run custom scripted UIKit/MTKView/UITouch/IME sequence
-#   --width N --height N   Override initial surface dimensions (default 390x844)
-#   Native iOS entry       When is_ios() without --demo/--script,
-#                          pumps UIKit/MTKView bridge until WillTerminate.
+#   --file <app.ui.sdn>        Load any declarative Simple UI app on iPhone/iPad
+#   --device <preset>          iphone | iphone_se | iphone_pro_max | ipad | ipad_mini | ipad_pro_11 | ipad_pro_13 | ipad_split_half
+#   --orientation <mode>       portrait | landscape (default: portrait)
+#   --export-ppm <path.ppm>    Export rendered frame for visual verification
+#   --demo                     Run deterministic self-check
+#   --script "<steps>"         Run custom scripted UIKit/MTKView/UITouch/IME sequence
+#   --width N --height N       Override explicit surface dimensions
 
 use app.io.cli_ops.{cli_get_args}
 use std.nogc_sync_mut.env.platform.{is_ios}
-use app.ui.ios_metal.app.{IosMetalApp, IosMetalRunReport}
+use app.ui.ios_metal.app.{
+    IosDevicePreset,
+    IosMetalApp,
+    IosMetalRunReport,
+    ios_device_preset,
+    ios_device_preset_insets
+}
 use app.ui.ios_metal.native_bridge.{
     IosNativeEvent,
     ios_default_demo_script,
     ios_script_parse
 }
+use common.ui.ios.types.{IosDisplayMetrics, IosMetalPresentationMode}
+use common.ui.ios.lifecycle.{IosLifecycleEvent}
 
 fn _parse_flag_value(args: [text], flag: text, default_val: text) -> text:
     var i: i64 = 0
@@ -35,17 +45,65 @@ fn _has_flag(args: [text], flag: text) -> bool:
             return true
     false
 
+fn _find_positional_ui_file(args: [text]) -> text:
+    for a in args:
+        if a.ends_with(".ui.sdn"):
+            return a
+    ""
+
 pub fn run_ios_metal_with_args(args: [text]) -> i64:
-    """Execute the iOS Metal app shell in --demo, --script, or native iOS mode."""
-    val width = _parse_flag_value(args, "--width", "390").to_i64()
-    val height = _parse_flag_value(args, "--height", "844").to_i64()
-    val w = if width > 0: width.to_i32() else: 390
-    val h = if height > 0: height.to_i32() else: 844
+    """Execute the iOS Metal app shell for a `.ui.sdn` app, preset, --demo, or --script."""
+    if _has_flag(args, "--help") or _has_flag(args, "-h"):
+        print "Simple iOS Metal App Runner (iPhone & iPad)"
+        print "Usage: simple ui ios [app.ui.sdn] [--device iphone|ipad|ipad_pro_11|ipad_split_half|iphone_se] [--orientation portrait|landscape] [--export-ppm out.ppm]"
+        return 0
+
+    val device_arg = _parse_flag_value(args, "--device", "")
+    val orient_arg = _parse_flag_value(args, "--orientation", "portrait").trim().lower()
+    val landscape = orient_arg == "landscape"
+    val file_flag = _parse_flag_value(args, "--file", "")
+    val ui_file = if file_flag != "": file_flag else: _find_positional_ui_file(args)
+    val export_ppm = _parse_flag_value(args, "--export-ppm", "")
+
+    val explicit_w = _parse_flag_value(args, "--width", "").to_i64()
+    val explicit_h = _parse_flag_value(args, "--height", "").to_i64()
+
+    val has_preset = device_arg != "" or ui_file != ""
+    val preset = ios_device_preset(if device_arg != "": device_arg else: "iphone", landscape)
+
+    val w: i32 = if explicit_w > 0:
+        explicit_w.to_i32()
+    elif has_preset:
+        preset.width_pt.to_i32()
+    else:
+        390
+
+    val h: i32 = if explicit_h > 0:
+        explicit_h.to_i32()
+    elif has_preset:
+        preset.height_pt.to_i32()
+    else:
+        844
 
     val script_text = _parse_flag_value(args, "--script", "")
     val demo_mode = _has_flag(args, "--demo") or (script_text == "" and not is_ios())
 
-    val app_res = IosMetalApp.create_headless_demo(w, h)
+    val app_res = if ui_file != "":
+        val effective_preset = IosDevicePreset(
+            name: preset.name,
+            width_pt: w.to_i64(),
+            height_pt: h.to_i64(),
+            scale_factor: preset.scale_factor,
+            refresh_hz: preset.refresh_hz,
+            cutout: preset.cutout,
+            landscape: landscape
+        )
+        IosMetalApp.from_ui_file(ui_file, effective_preset, true, 1)
+    elif device_arg != "":
+        IosMetalApp.create_for_preset(preset, true, "Simple iOS Metal ({preset.name})", 1)
+    else:
+        IosMetalApp.create_headless_demo(w, h)
+
     var app = match app_res:
         Ok(a): a
         Err(e):
@@ -54,17 +112,45 @@ pub fn run_ios_metal_with_args(args: [text]) -> i64:
 
     val events: [IosNativeEvent] = if script_text != "":
         ios_script_parse(script_text)
+    elif ui_file != "" or device_arg != "":
+        val preset_insets = ios_device_preset_insets(preset, 0)
+        [
+            IosNativeEvent.Lifecycle(event: IosLifecycleEvent.WillFinishLaunching),
+            IosNativeEvent.Lifecycle(event: IosLifecycleEvent.DidFinishLaunching),
+            IosNativeEvent.Lifecycle(event: IosLifecycleEvent.DidBecomeActive),
+            IosNativeEvent.Lifecycle(
+                event: IosLifecycleEvent.SurfaceAttached(
+                    native_layer_handle: 2001,
+                    width_px: w.to_i64(),
+                    height_px: h.to_i64(),
+                    scale_factor: 1,
+                    presentation_mode: IosMetalPresentationMode.MtkView
+                )
+            ),
+            IosNativeEvent.Lifecycle(
+                event: IosLifecycleEvent.DisplayMetricsChanged(
+                    metrics: IosDisplayMetrics(width_pt: w.to_i64(), height_pt: h.to_i64(), scale_factor: 1, refresh_hz: preset.refresh_hz)
+                )
+            ),
+            IosNativeEvent.Insets(insets: preset_insets),
+            IosNativeEvent.DisplayLinkTick(frame_time_ns: 16666666)
+        ]
     elif demo_mode:
         ios_default_demo_script(w.to_i64(), h.to_i64(), 1)
     else:
         ios_default_demo_script(w.to_i64(), h.to_i64(), 1)
 
     val run_res = app.run_script(events)
+    val ppm_ok = if export_ppm != "": app.export_last_frame_ppm(export_ppm) else: false
     app.shutdown()
 
     match run_res:
         Ok(rep):
             print "ios_metal_status: ok"
+            print "device_preset: {preset.name}"
+            print "device_class: {rep.device_class.to_wire()}"
+            print "orientation: {if landscape: \"landscape\" else: \"portrait\"}"
+            print "viewport_pt: {w}x{h}"
             print "provenance: {rep.provenance_label}"
             print "frames_rendered: {rep.frames_rendered}"
             print "frames_skipped: {rep.frames_skipped}"
@@ -72,6 +158,8 @@ pub fn run_ios_metal_with_args(args: [text]) -> i64:
             print "nav_pattern: {rep.nav_pattern}"
             print "checksum: {rep.checksum}"
             print "input_text: {rep.input_text}"
+            if export_ppm != "":
+                print "ppm_exported: {if ppm_ok: export_ppm else: \"failed\"}"
             if rep.frames_rendered <= 0:
                 return 1
             0

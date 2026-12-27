@@ -2482,22 +2482,44 @@ void rt_invlpg(spl_u64 addr) {
  * across current aarch64 cores generally). */
 #define AARCH64_DCACHE_LINE_SIZE 64ULL
 
+static spl_u64 aarch64_dcache_line_size(void) {
+    spl_u64 ctr;
+    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    return 4ULL << ((ctr >> 16) & 0xfULL);
+}
+
 void rt_arm64_dcache_clean_range(spl_i64 addr, spl_i64 size) {
-    spl_u64 line = (spl_u64)addr & ~(AARCH64_DCACHE_LINE_SIZE - 1ULL);
-    spl_u64 end = ((spl_u64)addr + (spl_u64)size + AARCH64_DCACHE_LINE_SIZE - 1ULL) & ~(AARCH64_DCACHE_LINE_SIZE - 1ULL);
-    while (line < end) {
-        __asm__ volatile("dc cvac, %0" ::"r"(line) : "memory");
-        line = line + AARCH64_DCACHE_LINE_SIZE;
+    /* Clean AND invalidate to PoC (dc civac + dsb sy) so zeroed DMA pages
+     * leave no dirty cache lines before uncached/device access. */
+    if (size <= 0) return;
+    spl_u64 step = aarch64_dcache_line_size();
+    spl_u64 mask = step - 1ULL;
+    spl_u64 uaddr = (spl_u64)addr;
+    spl_u64 usize = (spl_u64)size;
+    spl_u64 line = uaddr & ~mask;
+    spl_u64 span = usize + (uaddr - line);
+    if (span < usize) return;
+    spl_u64 off = 0;
+    while (off < span) {
+        __asm__ volatile("dc civac, %0" ::"r"(line + off) : "memory");
+        off = off + step;
     }
     __asm__ volatile("dsb sy" ::: "memory");
 }
 
 void rt_arm64_dcache_invalidate_range(spl_i64 addr, spl_i64 size) {
-    spl_u64 line = (spl_u64)addr & ~(AARCH64_DCACHE_LINE_SIZE - 1ULL);
-    spl_u64 end = ((spl_u64)addr + (spl_u64)size + AARCH64_DCACHE_LINE_SIZE - 1ULL) & ~(AARCH64_DCACHE_LINE_SIZE - 1ULL);
-    while (line < end) {
-        __asm__ volatile("dc ivac, %0" ::"r"(line) : "memory");
-        line = line + AARCH64_DCACHE_LINE_SIZE;
+    if (size <= 0) return;
+    spl_u64 step = aarch64_dcache_line_size();
+    spl_u64 mask = step - 1ULL;
+    spl_u64 uaddr = (spl_u64)addr;
+    spl_u64 usize = (spl_u64)size;
+    spl_u64 line = uaddr & ~mask;
+    spl_u64 span = usize + (uaddr - line);
+    if (span < usize) return;
+    spl_u64 off = 0;
+    while (off < span) {
+        __asm__ volatile("dc ivac, %0" ::"r"(line + off) : "memory");
+        off = off + step;
     }
     __asm__ volatile("dsb sy" ::: "memory");
 }

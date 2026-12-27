@@ -1234,6 +1234,58 @@ fn returned(a: [f64]) -> f64?:
         }
     }
 
+    /// Direct `a.first() ?? 0.0`, `a.last() ?? 0.0`, `a.pop() ?? 0.0`,
+    /// `.unwrap()`, `.unwrap_or(0.0)`, `.expect("e")`, `if val`, and `while val`
+    /// on `[f64]` allocate neither a boxed float nor an Option per call and
+    /// never invoke boxing `rt_array_{first,last,pop}`.
+    /// Bug: seed_jit_float_accessor_default_leaks_box_2026-12-24
+    #[test]
+    fn f64_array_accessor_coalesce_unwrap_and_expect_allocate_no_box() {
+        for method in ["first", "last", "pop"] {
+            let src = format!(
+                "
+fn with_coalesce(a: [f64]) -> f64:
+    var b = a
+    b.{method}() ?? 9.0
+
+fn with_unwrap(a: [f64]) -> f64:
+    var b = a
+    b.{method}().unwrap()
+
+fn with_unwrap_or(a: [f64]) -> f64:
+    var b = a
+    b.{method}().unwrap_or(9.0)
+
+fn with_expect(a: [f64]) -> f64:
+    var b = a
+    b.{method}().expect(\"empty\")
+
+fn with_if_val(a: [f64]) -> f64:
+    var b = a
+    if val x = b.{method}(): x else: 9.0
+"
+            );
+            for func in ["with_coalesce", "with_unwrap", "with_unwrap_or", "with_if_val"] {
+                assert_eq!(counts(&src, func), (0, 0, 0, 0, 0), "{method} / {func}");
+            }
+            // `with_expect` lowers its dead `else` branch via `nil.expect(msg)`
+            // (which emits `rt_is_some(nil)` + `rt_unwrap_or_self(nil)` + `rt_panic`),
+            // so `readers == 2` on the trap path, while all allocations stay 0.
+            let (some, boxed, pack, _, unpack) = counts(&src, "with_expect");
+            assert_eq!((some, boxed, pack, unpack), (0, 0, 0, 0), "{method} / with_expect");
+            let mir = crate::mir::lower_to_mir(&parse_and_lower(&src)).expect("mir lowering");
+            let boxing = format!("rt_array_{method}");
+            assert!(
+                !mir.functions
+                    .iter()
+                    .flat_map(|f| &f.blocks)
+                    .flat_map(|b| &b.instructions)
+                    .any(|inst| matches!(inst, MirInst::Call { target, .. } if target.name() == boxing)),
+                "{method} must not call boxing {boxing}"
+            );
+        }
+    }
+
     /// Escapes keep the one-word form: a returned local is packed at the read
     /// that feeds the `return`, and a parameter is unpacked without allocating.
     #[test]

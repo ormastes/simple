@@ -1,0 +1,213 @@
+# Regression spec for cross-module declared_type_fields SymbolId rebasing.
+#
+# When module A declares a struct field whose type references another named type
+# (e.g. EnvAccessPlan.allowed_tools: [EnvToolIdentity]), A's HirType stores A's
+# module-local SymbolId. When module B accesses plan.allowed_tools, that foreign
+# SymbolId must be rebased by (owner, name) into B's local SymbolTable rather
+# than colliding with an unrelated local SymbolId in B (e.g. EnvBoundedOutput).
+
+use std.spec.{describe, it, expect}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.types.type_layout.{LayoutAttr, TypeLayoutKind}
+use compiler.hir.hir_types.{SymbolId, SymbolTable, HirSymbol, SymbolKind, HirType, HirTypeKind, HirModule}
+use compiler.hir.hir_definitions.{HirStruct, HirField, HirExpr, HirExprKind}
+use compiler.types.type_infer_types.{HmInferContext}
+use compiler.types.type_infer.project_type_index_v1.{HmProjectTypeIndexV1}
+use compiler.types.type_infer.inference_control.*
+
+fn _sp() -> Span:
+    Span(start: 0, end: 0, line: 1, col: 1, file: "test.spl", length: 0)
+
+fn _unit_expr() -> HirExpr:
+    HirExpr(
+        kind: HirExprKind.UnitLit,
+        has_type_: false,
+        type_: HirType(kind: HirTypeKind.Unit, span: _sp()),
+        span: _sp(),
+        is_uninit_marker: false
+    )
+
+fn _make_sym(id: i64, name: text, owner: text) -> HirSymbol:
+    HirSymbol(
+        id: SymbolId(id: id),
+        name: name,
+        kind: SymbolKind.Struct,
+        type_: None,
+        scope: 0,
+        span: _sp(),
+        is_public: true,
+        is_mutable: false,
+        defining_module: Some(owner)
+    )
+
+fn _make_foreign_model_module() -> HirModule:
+    # In module "pkg.model":
+    #   SymbolId(10) = EnvToolIdentity (defined in pkg.tool_identity)
+    #   SymbolId(11) = EnvAccessPlan   (defined in pkg.model)
+    #     field allowed_tools: [EnvToolIdentity] -> Array(Named(SymbolId(10)))
+    #     field hidden_secret: UnimportedType    -> Named(SymbolId(12))
+    var syms = SymbolTable.new()
+    syms.symbols[10] = _make_sym(10, "EnvToolIdentity", "pkg.tool_identity")
+    syms.symbols[11] = _make_sym(11, "EnvAccessPlan", "pkg.model")
+    syms.symbols[12] = _make_sym(12, "UnimportedType", "pkg.secret")
+    val elem_ty = HirType(kind: HirTypeKind.Named(SymbolId(id: 10), []), span: _sp())
+    val list_ty = HirType(kind: HirTypeKind.Array(elem_ty, None), span: _sp())
+    val hidden_ty = HirType(kind: HirTypeKind.Named(SymbolId(id: 12), []), span: _sp())
+    val f_tools = HirField(
+        symbol: SymbolId(id: 100),
+        name: "allowed_tools",
+        type_: list_ty,
+        has_default: false,
+        default: _unit_expr(),
+        visibility: Visibility.Public,
+        is_public: true,
+        is_volatile: false,
+        has_bits_attr: false,
+        bits_width: 0,
+        has_fixed_address: false,
+        fixed_address: 0,
+        span: _sp()
+    )
+    val f_hidden = HirField(
+        symbol: SymbolId(id: 101),
+        name: "hidden_secret",
+        type_: hidden_ty,
+        has_default: false,
+        default: _unit_expr(),
+        visibility: Visibility.Public,
+        is_public: true,
+        is_volatile: false,
+        has_bits_attr: false,
+        bits_width: 0,
+        has_fixed_address: false,
+        fixed_address: 0,
+        span: _sp()
+    )
+    val s_plan = HirStruct(
+        symbol: SymbolId(id: 11),
+        name: "EnvAccessPlan",
+        type_params: [],
+        fields: [f_tools, f_hidden],
+        visibility: Visibility.Public,
+        is_public: true,
+        has_doc_comment: false,
+        doc_comment: "",
+        span: _sp(),
+        has_layout_attr: false,
+        layout_attr: LayoutAttr(layout_kind: TypeLayoutKind.Simple, is_packed: false),
+        has_platform_attr: false,
+        platform_has_error: false,
+        platform_has_warning: false,
+        platform_diagnostic_message: "",
+        platform_diagnostic_line: 0,
+        is_generic_template: false,
+        has_specialization_of: false,
+        specialization_of: "",
+        type_bindings: {}
+    )
+    var structs: Dict<SymbolId, HirStruct> = {}
+    structs[SymbolId(id: 11)] = s_plan
+    HirModule(
+        name: "pkg.model",
+        path: "src/pkg/model.spl",
+        imports: [],
+        exports: ["EnvAccessPlan"],
+        domain_blocks: [],
+        symbols: syms,
+        functions: {},
+        gpu_function_targets: {},
+        gpu_function_backend_orders: {},
+        classes: {},
+        structs: structs,
+        enums: {},
+        bitfields: {},
+        traits: {},
+        impls: [],
+        constants: {},
+        static_asserts: [],
+        aop_advices: [],
+        di_bindings: [],
+        arch_rules: [],
+        mock_decls: [],
+        types: []
+    )
+
+fn _make_consumer_ctx() -> HmInferContext:
+    # In module "pkg.executor":
+    #   SymbolId(10) collides! Here id 10 is EnvBoundedOutput (NOT EnvToolIdentity!)
+    #   SymbolId(12) collides! Here id 12 is LocalNoiseStruct (NOT UnimportedType!)
+    #   SymbolId(77) is EnvToolIdentity (defined in pkg.tool_identity)
+    var ctx = HmInferContext.with_builtins()
+    ctx.symbol_names[10] = "EnvBoundedOutput"
+    ctx.symbol_kinds[10] = "struct"
+    ctx.symbol_owners[10] = "pkg.model"
+    ctx.symbol_names[12] = "LocalNoiseStruct"
+    ctx.symbol_kinds[12] = "struct"
+    ctx.symbol_owners[12] = "pkg.executor"
+    ctx.symbol_names[77] = "EnvToolIdentity"
+    ctx.symbol_kinds[77] = "struct"
+    ctx.symbol_owners[77] = "pkg.tool_identity"
+    ctx
+
+describe "foreign declared_type_fields SymbolId rebasing":
+    it "rebases foreign Named field element types via HmProjectTypeIndexV1 without colliding with local SymbolIds":
+        val model_mod = _make_foreign_model_module()
+        var project: Dict<text, HirModule> = {}
+        project["pkg.model"] = model_mod
+        var index = HmProjectTypeIndexV1.new()
+        index.sync_v1(project)
+
+        var ctx = _make_consumer_ctx()
+        ctx.project_layer = index.layer_v1()
+
+        val key = "pkg.model::EnvAccessPlan::allowed_tools"
+        expect(ctx._type_field_known_v1(key)).to_equal(true)
+        val field_ty = ctx._type_field_at_v1(key)
+        var got_sym_id: i64 = -1
+        match field_ty.kind:
+            case HirTypeKind.Array(elem, _):
+                match elem.kind:
+                    case HirTypeKind.Named(sym, _):
+                        got_sym_id = sym.id
+                    case _: pass
+            case _: pass
+        # Must rebase foreign SymbolId(10) -> local SymbolId(77) (EnvToolIdentity),
+        # NOT keep 10 (which is EnvBoundedOutput in the consumer module).
+        expect(got_sym_id).to_equal(77)
+
+    it "turns unimported foreign Named field types into fresh Infer vars instead of aliasing a colliding local SymbolId":
+        val model_mod = _make_foreign_model_module()
+        var project: Dict<text, HirModule> = {}
+        project["pkg.model"] = model_mod
+        var index = HmProjectTypeIndexV1.new()
+        index.sync_v1(project)
+
+        var ctx = _make_consumer_ctx()
+        ctx.project_layer = index.layer_v1()
+
+        val hidden_ty = ctx._type_field_at_v1("pkg.model::EnvAccessPlan::hidden_secret")
+        var is_infer = false
+        match hidden_ty.kind:
+            case HirTypeKind.Infer(_, _): is_infer = true
+            case _: pass
+        expect(is_infer).to_equal(true)
+
+    it "rebases foreign fields registered directly via register_project_type_methods":
+        val model_mod = _make_foreign_model_module()
+        var project: Dict<text, HirModule> = {}
+        project["pkg.model"] = model_mod
+
+        var ctx = _make_consumer_ctx()
+        ctx.register_project_type_methods(project)
+
+        val field_ty = ctx._type_field_at_v1("pkg.model::EnvAccessPlan::allowed_tools")
+        var got_sym_id: i64 = -1
+        match field_ty.kind:
+            case HirTypeKind.Array(elem, _):
+                match elem.kind:
+                    case HirTypeKind.Named(sym, _):
+                        got_sym_id = sym.id
+                    case _: pass
+            case _: pass
+        expect(got_sym_id).to_equal(77)

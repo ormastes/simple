@@ -1,6 +1,6 @@
 # Native: filter/any/all/fold, `op=`, `+` with a literal and a `mut` element of a `[u64]` give wrong values
 
-**Status:** verification pending (needs a rebuilt Phase 3 binary)
+**Status:** CLOSED (2026-12-27)
 **Severity:** P1, silent wrong values, regression against rc.78
 **Found:** 2026-12-24, second look at the packed `[u64]` change
 

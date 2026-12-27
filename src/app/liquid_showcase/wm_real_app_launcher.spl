@@ -12,17 +12,9 @@
 #     -> Simple 2D ONLY (`std.gc_async_mut.gpu.engine2d.*`)
 #     -> {vulkan, metal, cpu, simd}
 
-use std.io_runtime.{env_get, cwd, home, file_exists, file_read, file_write, file_read_bytes, host_arch, host_os, platform_name}
+use std.io_runtime.{env_get, cwd, home, file_exists, file_read, file_write, file_read_bytes, host_arch, host_os}
 use std.nogc_sync_mut.io.dir_ops.{dir_list, is_dir, dir_create_all}
 use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
-use std.nogc_sync_mut.io.process_ops.{
-    process_spawn_async,
-    process_is_running,
-    process_kill,
-    process_poll_exit_v1,
-    process_spawn_environment_overlay_native_v1,
-    process_environment_key_valid_v1
-}
 use std.common.web.html_escape.{html_escape_core}
 use std.common.image.ppm_decode.{decode_ppm_to_argb}
 use common.ui.studio_chrome_v2.{StudioChromePaletteV2}
@@ -50,35 +42,30 @@ use os.hosted.hosted_light_remote_pump.{
     hosted_light_remote_pump_pixels_for_pid,
     hosted_light_remote_pump_close
 }
-use os.services.launcher.program_provider.{
-    program_provider_install_host,
-    program_provider_reset
-}
-use os.services.launcher.host_launcher_service.{
-    launcher_init,
-    launcher_register,
-    launcher_launch,
-    launcher_launch_path_with_args,
-    launcher_note_window_opened,
-    launcher_note_window_closed,
+use os.services.launcher.program_provider.{program_provider_reset}
+use os.services.launcher.launcher.{
     launcher_poll_processes,
-    launcher_terminate,
     launcher_get_app_count,
     launcher_get_running_app_count,
-    launcher_get_process_app_id_for_pid,
-    launcher_find_by_name,
-    launcher_get_pid,
-    launcher_get_app_window_count,
-    launcher_replace_composition_catalog_v1,
-    launcher_composition_app_slot_v1,
-    launcher_dispatch_composition_app_v1,
-    SCI_APP_LAUNCH_OK,
+    launcher_get_process_app_id_for_pid
+}
+use os.services.launcher.launcher_registry.{
     MOD_META,
     MOD_SHIFT
 }
-use os.services.launcher.launcher_app_launch_wire.{
-    encode_launcher_app_launch_v1,
-    decode_launcher_app_launch_v1
+use os.sosix.process_launch_runtime_v1.{sosix_process_launch_reset_backend_v1}
+use os.sosix.host.host_process_launch_adapter.{
+    SosixHostAppRouteV1,
+    SosixHostLaunchAdapterConfig,
+    sosix_host_process_launch_install,
+    sosix_host_is_real_os_pid,
+    sosix_host_spawn_standalone_child_v1
+}
+use os.desktop.wm_app_launch_coordinator.{
+    WmSharedAppCatalogEntry,
+    wm_shared_launcher_bootstrap,
+    wm_shared_launch_entry,
+    wm_shared_close_app_window
 }
 use std.gc_async_mut.gpu.browser_engine.browser_renderer.{
     BrowserRenderer,
@@ -146,12 +133,9 @@ pub struct WmChildClientBridge:
     height: i32
     pixels: [u32]
 
-var _host_next_synthetic_pid: i64 = 4100
 var _host_spawn_external_enabled: bool = false
 var _host_install_root: text = ""
 var _host_bridge_dir: text = ""
-var _host_spawned_pids: [i64] = []
-var _host_spawned_real: [bool] = []
 var _host_bridges: [WmChildClientBridge] = []
 
 extern fn rt_text_to_bytes(value: text) -> [u8]
@@ -474,129 +458,45 @@ pub fn wm_resolve_prebuilt_app_binary(root: text, prebuilt_name: text) -> text:
             return cand
     ""
 
-fn _host_spec_for_sys_path(path: text) -> WmAppLaunchSpec?:
-    val clean = if path.ends_with(".smf"): path.slice(0, path.len() - 4) else: path
+fn _build_sosix_host_routes_and_catalog(
+    root: text,
+    bridge_dir: text
+) -> ([SosixHostAppRouteV1], [WmSharedAppCatalogEntry]):
+    var routes: [SosixHostAppRouteV1] = []
+    var catalog: [WmSharedAppCatalogEntry] = []
     for sp in wm_default_dock_launch_specs():
-        val sp_clean = if sp.simpleos_binary_path.ends_with(".smf"):
-            sp.simpleos_binary_path.slice(0, sp.simpleos_binary_path.len() - 4)
-        else:
-            sp.simpleos_binary_path
-        if sp.simpleos_binary_path == path or sp_clean == clean or sp.host_source_path == path:
-            return Some(sp)
-    None
-
-fn _record_host_pid(pid: i64, real_os_process: bool):
-    _host_spawned_pids.push(pid)
-    _host_spawned_real.push(real_os_process)
-
-fn _is_real_os_pid(pid: u64) -> bool:
-    var i: i64 = 0
-    while i < _host_spawned_pids.len():
-        if _host_spawned_pids[i] == pid.to_i64():
-            return _host_spawned_real[i]
-        i = i + 1
-    false
-
-fn _host_spawn_async_with_env(cmd: text, args: [text], env: {text: text}) -> i64:
-    if cmd == "":
-        return -1
-    if env.len() == 0:
-        return process_spawn_async(cmd, args)
-    val raw_plat = platform_name()
-    val host = if raw_plat == "unknown": host_os() else: raw_plat
-    val is_unix = (host == "linux" or host == "macos" or host == "freebsd" or
-        host == "illumos" or host == "solaris" or host == "openbsd" or host == "netbsd")
-    if not is_unix:
-        if raw_plat != "windows":
-            return -95
-        var assignments: [text] = []
-        for key in env.keys():
-            val value = env[key] ?? ""
-            if not process_environment_key_valid_v1(key) or value.contains("\u{0}"):
-                return -22
-            assignments.push(key + "=" + value)
-        return process_spawn_environment_overlay_native_v1(cmd, args, assignments)
-    if cmd.contains("="):
-        return -22
-    var launch_args: [text] = ["--"]
-    for key in env.keys():
-        if key == "" or key.contains("="):
-            return -22
-        launch_args.push(key + "=" + (env[key] ?? ""))
-    launch_args.push(cmd)
-    for arg in args:
-        launch_args.push(arg)
-    process_spawn_async("/usr/bin/env", launch_args)
-
-fn _host_process_is_alive(pid: i64) -> bool:
-    pid > 0 and process_is_running(pid)
-
-fn _host_provider_spawn_with_args(path: text, args: [text]) -> i64:
-    """Host implementation of SimpleOS `program_provider` spawn hook.
-    Uses `std.nogc_sync_mut.io.process_ops` when external child process mode is
-    active, or allocates a tracked host session PID for in-process real app
-    sessions (Browser, Finder, Terminal, Calculator, etc.)."""
-    if path == "":
-        return -22
-    val maybe_spec = _host_spec_for_sys_path(path)
-    if _host_spawn_external_enabled:
-        if val Some(spec) = maybe_spec:
-            var env: {text: text} = {}
-            env[WM_APP_MODE_ENV] = WM_APP_MODE_CLIENT
-            env["SIMPLE_HOSTED_WM_REMOTE_APPS"] = "1"
-            if _host_bridge_dir != "":
-                val frame_path = _host_bridge_dir + "/slot_" + spec.dock_slot.to_text() + ".ppm"
-                val bridge_path = _host_bridge_dir + "/slot_" + spec.dock_slot.to_text() + ".bridge"
-                env[WM_BRIDGE_FILE_ENV] = bridge_path
-                env[WM_FRAME_FILE_ENV] = frame_path
-                env[WM_EVENT_FILE_ENV] = frame_path + ".event"
-                env[WM_FRAME_SEQ_FILE_ENV] = frame_path + ".seq"
-                env[WM_CLIENT_HOLD_ENV] = "1"
-            val prebuilt = wm_resolve_prebuilt_app_binary(_host_install_root, spec.host_prebuilt_name)
-            if prebuilt != "" and (spec.app_id == "browser" or args.len() > 0):
-                val cpid = _host_spawn_async_with_env(prebuilt, args, env)
-                if cpid > 0:
-                    _record_host_pid(cpid, true)
-                    return cpid
-            val runtime_bin = _host_resolve_simple_runtime(_host_install_root)
-            val src_full = if _host_install_root != "":
-                _host_install_root + "/" + spec.host_source_path
-            else:
-                spec.host_source_path
-            if runtime_bin != "" and file_exists(src_full):
-                var run_args: [text] = ["run", src_full]
-                for a in spec.default_args:
-                    run_args.push(a)
-                for a in args:
-                    run_args.push(a)
-                val cpid = _host_spawn_async_with_env(runtime_bin, run_args, env)
-                if cpid > 0:
-                    _record_host_pid(cpid, true)
-                    return cpid
-    # In-process real Simple app session backed by SimpleOS launcher PID tracking
-    val pid = _host_next_synthetic_pid
-    _host_next_synthetic_pid = _host_next_synthetic_pid + 1
-    _record_host_pid(pid, false)
-    pid
-
-fn _host_provider_spawn(path: text) -> i64:
-    _host_provider_spawn_with_args(path, [])
-
-fn _host_provider_kill(pid: u64, _signum: i32) -> i32:
-    if _is_real_os_pid(pid):
-        if process_kill(pid.to_i64()):
-            return 0
-        return -3
-    0
-
-fn _host_provider_turn(pid: u64) -> i64:
-    if _is_real_os_pid(pid):
-        if _host_process_is_alive(pid.to_i64()):
-            return -11
-        val polled = process_poll_exit_v1(pid.to_i64())
-        return if polled >= 0: polled else: 0
-    # In-process real app session stays alive until its window closes
-    -11
+        val sci_id = _canonical_sci_id_for_spec(sp)
+        val prebuilt = wm_resolve_prebuilt_app_binary(root, sp.host_prebuilt_name)
+        val src_full = if root != "": root + "/" + sp.host_source_path else: sp.host_source_path
+        var bridge_env: [text] = [
+            WM_APP_MODE_ENV + "=" + WM_APP_MODE_CLIENT,
+            "SIMPLE_HOSTED_WM_REMOTE_APPS=1"
+        ]
+        if bridge_dir != "":
+            val frame_path = bridge_dir + "/slot_" + sp.dock_slot.to_text() + ".ppm"
+            val bridge_path = bridge_dir + "/slot_" + sp.dock_slot.to_text() + ".bridge"
+            bridge_env.push(WM_BRIDGE_FILE_ENV + "=" + bridge_path)
+            bridge_env.push(WM_FRAME_FILE_ENV + "=" + frame_path)
+            bridge_env.push(WM_EVENT_FILE_ENV + "=" + frame_path + ".event")
+            bridge_env.push(WM_FRAME_SEQ_FILE_ENV + "=" + frame_path + ".seq")
+            bridge_env.push(WM_CLIENT_HOLD_ENV + "=1")
+        routes.push(SosixHostAppRouteV1(
+            canonical_app_id: sci_id,
+            dock_slot: sp.dock_slot,
+            host_binary_path: prebuilt,
+            host_source_path: src_full,
+            default_args: sp.default_args,
+            bridge_env: bridge_env
+        ))
+        catalog.push(WmSharedAppCatalogEntry(
+            sci_app_id: sci_id,
+            launcher_name: sp.launcher_name,
+            binary_path: sp.simpleos_binary_path,
+            icon_id: sp.icon_id,
+            shortcut_key: sp.shortcut_key,
+            shortcut_mod: sp.shortcut_mod
+        ))
+    (routes, catalog)
 
 # ============================================================================
 # Real Simple Browser Session (Simple Web -> Simple 2D ONLY)
@@ -1080,62 +980,20 @@ pub class HostWmAppRuntime:
         if _host_spawn_external_enabled:
             val _mk = dir_create_all(bdir)
 
-        # 1. Install host program_provider into SimpleOS launcher service
+        # 1. Install Host SOSIX process-launch adapter behind `os.sosix.process_launch_runtime_v1`
         program_provider_reset()
-        program_provider_install_host(
-            _host_provider_spawn,
-            _host_provider_spawn_with_args,
-            _host_provider_kill,
-            _host_provider_turn
-        )
+        val (routes, catalog_entries) = _build_sosix_host_routes_and_catalog(eff_root, bdir)
+        val _sosix_cap = sosix_host_process_launch_install(SosixHostLaunchAdapterConfig(
+            install_root: eff_root,
+            simple_runtime_bin: _host_resolve_simple_runtime(eff_root),
+            spawn_external_processes: _host_spawn_external_enabled,
+            routes: routes
+        ))
 
-        # 2. Initialize SimpleOS launcher registry (15 built-ins) and project
-        #    non-seeded Host WM Dock apps via atomic SCI catalog projection
-        launcher_init()
-        val specs = wm_default_dock_launch_specs()
-        var sci_ids: [text] = []
-        var sci_names: [text] = []
-        var sci_paths: [text] = []
-        var sci_icons: [text] = []
-        var sci_keys: [u32] = []
-        var sci_mods: [u32] = []
-        for sp in specs:
-            if launcher_find_by_name(sp.launcher_name) >= 0:
-                val _upd = launcher_register(
-                    sp.launcher_name,
-                    sp.simpleos_binary_path,
-                    sp.icon_id,
-                    sp.shortcut_key,
-                    sp.shortcut_mod
-                )
-            else:
-                sci_ids.push(_canonical_sci_id_for_spec(sp))
-                sci_names.push(sp.launcher_name)
-                sci_paths.push(sp.simpleos_binary_path)
-                sci_icons.push(sp.icon_id)
-                sci_keys.push(sp.shortcut_key)
-                sci_mods.push(sp.shortcut_mod)
-        val proj_code = launcher_replace_composition_catalog_v1(
-            sci_ids,
-            sci_names,
-            sci_paths,
-            sci_icons,
-            sci_keys,
-            sci_mods,
-            [],
-            []
-        )
-
-        # Verify SimpleAppLaunchV1 wire round-trip for Simple Browser
-        val arena = encode_launcher_app_launch_v1(
-            "/sys/apps/simple_browser",
-            "/sys/apps/simple_browser.smf",
-            "launch",
-            [],
-            []
-        )
-        val decoded = decode_launcher_app_launch_v1(arena.bytes)
-        val wire_ok = arena.ok and decoded.ok and decoded.app_id == "/sys/apps/simple_browser"
+        # 2. Initialize shared SimpleOS <-> Host WM launcher registry & SCI catalog projection
+        val sync_receipt = wm_shared_launcher_bootstrap(catalog_entries)
+        val proj_code = sync_receipt.sci_projection_status
+        val wire_ok = sync_receipt.wire_v1_ok
 
         # 3. Open lightweight remote surface pump when requested or when SIMPLE_HOSTED_WM_REMOTE_APPS=1
         val want_pump = enable_remote_pump or (env_get("SIMPLE_HOSTED_WM_REMOTE_APPS") ?? "") == "1"
@@ -1148,7 +1006,7 @@ pub class HostWmAppRuntime:
         val ide_paths = [
             "src/app/liquid_showcase/wm_desktop_live.spl",
             "src/app/liquid_showcase/wm_real_app_launcher.spl",
-            "src/os/services/launcher/host_launcher_service.spl",
+            "src/os/sosix/process_launch_runtime_v1.spl",
             "src/os/hosted/hosted_light_remote_pump.spl",
             "src/app/hosted_apps/simple_browser_client.spl"
         ]
@@ -1179,71 +1037,50 @@ pub class HostWmAppRuntime:
         rt
 
     me launch_dock_slot(slot: i64) -> u64:
-        """Launch or focus Dock slot `0..9` through SimpleOS SCI consumer /
-        `launcher_launch` + `launcher_note_window_opened` (`DesktopShell` parity)."""
+        """Launch or focus Dock slot `0..9` through the shared SimpleOS <-> Host WM
+        launcher (`wm_shared_launch_entry` -> `os.services.launcher.*` -> `os.sosix.*`)."""
         if slot < 0 or slot >= 10:
             return 0u64
         if self.slot_pids[slot] > 0u64 and self.slot_window_registered[slot]:
             return self.slot_pids[slot]
         val spec = wm_dock_spec_for_slot(slot)
         val sci_id = _canonical_sci_id_for_spec(spec)
-        var pid_i64: i64 = -1
-        if launcher_composition_app_slot_v1(sci_id) >= 0:
-            val dispatched = launcher_dispatch_composition_app_v1(sci_id, spec.default_args)
-            if dispatched.ok and dispatched.status == SCI_APP_LAUNCH_OK:
-                pid_i64 = dispatched.pid
-        if pid_i64 <= 0:
-            val wire_req = encode_launcher_app_launch_v1(
-                sci_id,
-                spec.simpleos_binary_path,
-                "launch",
-                spec.default_args,
-                []
-            )
-            val wire_view = decode_launcher_app_launch_v1(wire_req.bytes)
-            self.last_launch_wire_ok = wire_req.ok and wire_view.ok and wire_view.app_id == sci_id
-            if spec.default_args.len() > 0:
-                pid_i64 = launcher_launch_path_with_args(spec.simpleos_binary_path, spec.default_args)
-            else:
-                pid_i64 = launcher_launch(spec.launcher_name)
-        if pid_i64 <= 0:
-            pid_i64 = launcher_launch_path_with_args(spec.simpleos_binary_path, spec.default_args)
-        if pid_i64 <= 0:
+        val launched = wm_shared_launch_entry(
+            sci_id,
+            spec.launcher_name,
+            spec.simpleos_binary_path,
+            spec.default_args,
+            not self.slot_window_registered[slot]
+        )
+        self.last_launch_wire_ok = launched.wire_v1_ok
+        if launched.pid == 0u64:
             return 0u64
-        val pid = pid_i64.to_u64()
+        val pid = launched.pid
         self.slot_pids[slot] = pid
-        if not self.slot_window_registered[slot]:
-            launcher_note_window_opened(pid)
-            self.slot_window_registered[slot] = true
-        if self.external_spawn_enabled and _is_real_os_pid(pid):
+        self.slot_window_registered[slot] = true
+        if self.external_spawn_enabled and sosix_host_is_real_os_pid(pid):
             _register_client_bridge(slot, pid.to_i64(), spec.app_id, spec.default_w.to_i32(), spec.default_h.to_i32())
         pid
 
     me launch_standalone_binary_for_slot(slot: i64, extra_args: [text]) -> i64:
         """Explicitly spawn the standalone child process (`simple_browser_client.spl`
-        or prebuilt binary) via `SIMPLE_WM_APP_MODE=client` / `HostedRemoteAppPump`."""
-        val prev = _host_spawn_external_enabled
-        _host_spawn_external_enabled = true
+        or prebuilt binary) through SOSIX `ProcessLaunchSpecV1`."""
         if _host_bridge_dir != "":
             val _mk = dir_create_all(_host_bridge_dir)
         val spec = wm_dock_spec_for_slot(slot)
-        val cpid = _host_provider_spawn_with_args(spec.simpleos_binary_path, extra_args)
-        _host_spawn_external_enabled = prev
+        val cpid = sosix_host_spawn_standalone_child_v1(spec.simpleos_binary_path, extra_args)
         if cpid > 0:
             _register_client_bridge(slot, cpid, spec.app_id, spec.default_w.to_i32(), spec.default_h.to_i32())
         cpid
 
     me close_dock_slot(slot: i64):
-        """Notify SimpleOS launcher registry of window close (`DesktopShell` parity)."""
+        """Notify shared SimpleOS <-> Host WM launcher of window close (`DesktopShell` parity)."""
         if slot < 0 or slot >= 10:
             return
         val pid = self.slot_pids[slot]
         if pid > 0u64:
-            if self.slot_window_registered[slot]:
-                launcher_note_window_closed(pid)
-                self.slot_window_registered[slot] = false
-            val _term = launcher_terminate(pid)
-            launcher_poll_processes()
+            wm_shared_close_app_window(pid, self.slot_window_registered[slot], true)
+            self.slot_window_registered[slot] = false
             self.slot_pids[slot] = 0u64
         _deactivate_client_bridge(slot)
 
@@ -1417,6 +1254,7 @@ pub class HostWmAppRuntime:
             i = i + 1
         self.remote_pump = hosted_light_remote_pump_close(self.remote_pump)
         program_provider_reset()
+        sosix_process_launch_reset_backend_v1()
 
 fn _read_source_snippet(root: text, rel_path: text) -> [text]:
     val full = if root != "": root + "/" + rel_path else: rel_path

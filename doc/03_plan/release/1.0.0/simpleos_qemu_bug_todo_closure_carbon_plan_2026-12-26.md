@@ -275,3 +275,10 @@
 | `1246` | verification_pending | P2 | `specs_assert_against_nonexistent_product_paths_2026-08-10` | `simpleos.kernel` | Boot the x86 register wrappers under QEMU. Exercise x86_64 page-table switching and invalidation and verify the x86_32 unavailable path agai |
 | `1367` | verification_pending | P3 | `optional_scalar_unwrap_returns_box_address_baremetal_2026-08-31` | `compiler.backend` | Correct baremetal Cranelift optional scalar unwrap so the result is the payload rather than a box address. Exercise present and absent PCI t |
 | `1397` | verification_pending | P3 | `simpleos_stage3_native_ast_mode_cache_segfault_2026-08-20` | `compiler.driver` | Replay Stage 3 native AST parsing of multiple files in one invocation. Compare parser state with isolated parses and record exit status and  |
+
+## Wave 13–14 Addendum (2026-12-27, `C14-Sync`)
+- See [carbon_remaining_bug_todo_closure_replan_2026-12-27.md](carbon_remaining_bug_todo_closure_replan_2026-12-27.md) for the full Wave 13–14 execution ledger.
+- Merged PRs: `#21621` (DictLit fix), `#21628` (`C14-Seed`, 46 closed), `#21683` (`C14-C`, 3 held SimpleOS P1 notes; `simpleos_x86_64_self_hosted_kernel_link_refused_2026-12-23` closed upstream in `#21670`), `#21687` (`C14-A`, 1 closed + 3 Phase 3a receipts), `#21695` (`C14-B`, 28 closed P1s), and `C14-Sync` (TODO `585` `verification_pending -> open`, 4 `C14-D` receipts, live tallies).
+- Post-Wave-14 live tally (`4,647` shards, `UNPARSED=0`): `3,437 closed`, `539 verification_pending` (`VP_P01=212`), `366 open` (`OPEN_P01=21`), `273 fixed` (`FIXED_P01=67`), `26 blocked`, `5 in_progress`, `1 verification`.
+- TODO DB (`1,344` rows): `886 closed`, `224 open`, `136 blocked`, `98 verification_pending`.
+- Firmware verified present on `thor` for Wave 15 (QEMU RISC-V, ARM, x86): OVMF (`/home/yoon/.local/simpleos-tools/root/usr/share/OVMF/`), AAVMF (`/usr/share/AAVMF/`), and OpenSBI RV64/RV32 (`/home/yoon/.local/simpleos-tools/root/usr/lib/riscv{64,32}-linux-gnu/opensbi/generic/`).

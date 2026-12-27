@@ -1,0 +1,55 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @req REQ-SSPEC-COMPILER
+"""
+Prevention spec for `native_captured_record_field_reads_first_field_2026-12-24`.
+
+Guards lambdas reading non-zero field offsets (`i64`, `f64`, `bool`, `text`,
+nested struct) on captured records across multiple lambdas in one scope,
+text `+` concatenation and interpolation, HOF arguments, `map`, and returned closures.
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+describe "Prevention: captured record non-first field reads across types and closure shapes":
+    if host_os() != "linux":
+        skip("reads non-first scalar, text, and nested fields from captured records natively", "the link line uses Linux linker flags")
+    else:
+        it "reads non-first i64, f64, bool, text, and nested fields across local, passed, mapped, and returned closures":
+            val src = r"""struct Inner:
+    pad: i64
+    tag: text
+
+struct Quad:
+    a: i64
+    b: i64
+    ratio: f64
+    ok: bool
+    label: text
+    inner: Inner
+
+fn apply0(cb: fn() -> text) -> text:
+    cb()
+
+fn make_reader(q: Quad) -> fn(text) -> text:
+    \prefix: prefix + q.label + ":" + q.inner.tag + ":{q.b}"
+
+fn main():
+    val q = Quad(a: 7, b: 9, ratio: 2.5, ok: true, label: "bb", inner: Inner(pad: 1, tag: "zz"))
+    val fb = \: q.b
+    val fr = \: q.ratio
+    val fok = \: q.ok
+    val fjoin = \: "a-" + q.label
+    val finterp = \: "{q.label} {q.b} {q.inner.tag}"
+    val reader = make_reader(q)
+    val mapped = [10, 20].map(\x: x + q.b)
+    print "{fb()} | {fr()} | {fok()} | {fjoin()} | {finterp()}"
+    print "{apply0(\: q.inner.tag + \"-\" + q.label)} | {reader(\"r=\")} | {mapped[0]} {mapped[1]}"
+"""
+            val wanted =
+                "9 | 2.5 | true | a-bb | bb 9 zz\n" +
+                "zz-bb | r=bb:zz:9 | 19 29\n"
+            expect(native_program_output(src, "captured_record_field_prev")).to_equal(wanted)

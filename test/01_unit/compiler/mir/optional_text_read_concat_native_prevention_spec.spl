@@ -1,0 +1,78 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @req REQ-SSPEC-COMPILER
+"""
+Prevention spec for `native_concat_of_text_from_optional_list_read_is_address_2026-12-24`.
+
+Verifies that `+` concatenation on a `text` unwrapped from `[text?]` (`.get(i)`,
+`.first()`, `.last()`, `.pop()`, `xs[i]`) or `Dict<K, text?>` (`.get(k)`) via
+`match`, `if val`, or `??` yields the concatenated text rather than a tagged
+address in hosted native code.
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+describe "Prevention: native + concatenation of text from [text?] and Dict<K, text?>":
+    if host_os() != "linux":
+        skip("concatenates text read from optional list and optional dict natively", "the link line uses Linux linker flags")
+    else:
+        it "concatenates text read from [text?] across get, first, last, pop, index, match, if-val, and coalesce":
+            val src = r"""fn read_list() -> text:
+    val pre = "p:"
+    var xs: [text?] = [None, Some("alpha"), Some(""), Some("beta")]
+    var out: [text] = []
+    match xs.get(1):
+        case Some(w): out.push(pre + w + "!")
+        case None: out.push("none1")
+    match xs.get(0):
+        case Some(w): out.push(pre + w)
+        case None: out.push("none0")
+    match xs.get(2):
+        case Some(w): out.push(pre + w + "end")
+        case None: out.push("none2")
+    match xs.last():
+        case Some(w): out.push("last:" + w)
+        case None: out.push("last:none")
+    match xs.first():
+        case Some(w): out.push("first:" + w)
+        case None: out.push("first:none")
+    if val w = xs.get(3):
+        out.push("ifv:" + w)
+    match xs[1]:
+        case Some(w): out.push("idx:" + w)
+        case None: out.push("idx:none")
+    if val w = xs.pop():
+        out.push("pop:" + w)
+    out.push("coal:" + (xs.get(1) ?? "miss") + ":" + (xs.get(0) ?? "miss") + ":" + (xs.get(9) ?? "oob"))
+    out.join("|")
+
+fn read_dict() -> text:
+    val d: Dict<text, text?> = {"a": Some("one"), "e": Some(""), "n": None}
+    val di: Dict<i64, text?> = {7: Some("seven"), 8: None}
+    var out: [text] = []
+    if val w = d.get("a"):
+        out.push("da:" + w)
+    if val w = d.get("e"):
+        out.push("de:[" + w + "]")
+    match d.get("n"):
+        case Some(w): out.push("dn:" + w)
+        case None: out.push("dn:none")
+    match di.get(7):
+        case Some(w): out.push("i7:" + w)
+        case None: out.push("i7:none")
+    match di.get(8):
+        case Some(w): out.push("i8:" + w)
+        case None: out.push("i8:none")
+    out.join("|")
+
+fn main():
+    print read_list()
+    print read_dict()
+"""
+            val wanted =
+                "p:alpha!|none0|p:end|last:beta|first:none|ifv:beta|idx:alpha|pop:beta|coal:alpha:miss:oob\n" +
+                "da:one|de:[]|dn:none|i7:seven|i8:none\n"
+            expect(native_program_output(src, "opt_text_read_concat_prev")).to_equal(wanted)

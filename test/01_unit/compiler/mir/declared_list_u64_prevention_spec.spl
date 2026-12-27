@@ -1,0 +1,81 @@
+# @cover src/runtime/runtime_native.c
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# Prevention spec for `u64` in dynamic `any` / `list` and zero-overhead packed `[u64]`
+
+Prevention coverage for `native_declared_list_of_u64_prints_address_2026-12-24` (D3(A)):
+1. Mixed signed/unsigned sorting (`.sorted()`), equality, and dynamic float cast (`g[0] as f64`)
+   preserve unsigned `BOXED_U64` magnitude above `2^60` and `2^63`.
+2. Typed `[u64]` hot paths stay 100% unboxed (packed `rt_array_new_with_cap_u64` /
+   `rt_typed_words_u64_push`, zero `rt_value_u64` heap boxes).
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.array_element_program.{ae_native_ir, ae_run}
+
+val PREVENTION_PROGRAM = r"""
+fn cast_any_f64(x) -> f64:
+    x as f64
+
+fn cast_any_u64(x) -> u64:
+    x as u64
+
+fn main():
+    val two63: u64 = 9223372036854775808u64
+    val wide_i64: i64 = 2305843009213693952
+    val neg_wide: i64 = -2305843009213693952
+
+    var nums: list = [two63, neg_wide, 5, wide_i64, -1]
+    val asc = nums.sorted()
+    print "sorted {asc}"
+
+    val f_from_list = nums[0] as f64
+    val f_from_param = cast_any_f64(two63)
+    val u_from_param = cast_any_u64(two63)
+    print "casts {f_from_list > 9.0e18} {f_from_param > 9.0e18} {u_from_param}"
+
+    val packed_w: [u64] = [2305843009213693952u64, two63]
+    val boxed_w: list = [wide_i64, two63]
+    print "eq_wide {packed_w == boxed_w} {two63 == neg_wide}"
+
+    val dyn_big: list = [two63, 18446744073709551615u64, 42u64]
+    val sub_neg = dyn_big[0] - (-1)
+    val div_neg = dyn_big[1] / (-1)
+    val mod_neg = dyn_big[1] % (-2)
+    print "mixed_neg {sub_neg} {div_neg} {mod_neg} {dyn_big[2]}"
+"""
+
+val PREVENTION_WANT = (
+    "sorted [-2305843009213693952, -1, 5, 2305843009213693952, 9223372036854775808]\n" +
+    "casts true true 9223372036854775808\n" +
+    "eq_wide true false\n" +
+    "mixed_neg 9223372036854775809 1 1 42\n"
+)
+
+val TYPED_U64_HOT_PATH = r"""
+fn sum_packed() -> u64:
+    var xs: [u64] = [1u64, 9223372036854775808u64]
+    xs.push(4u64)
+    xs[0] + xs[1] + xs[2]
+
+fn main():
+    print "{sum_packed()}"
+"""
+
+describe "Declared list u64 prevention and packed [u64] hot-path invariance (D3(A))":
+    if host_os() != "linux":
+        skip("orders mixed wide signed/unsigned values and casts BOXED_U64 to f64/u64 unsigned", "the link line uses Linux linker flags")
+    else:
+        it "orders mixed wide signed/unsigned values and casts BOXED_U64 to f64/u64 unsigned":
+            step("Run mixed wide i64 + BOXED_U64 sort, equality, and dynamic cast program natively")
+            expect(ae_run(PREVENTION_PROGRAM, "declared_list_u64_prevention")).to_equal(PREVENTION_WANT)
+
+        it "keeps typed [u64] hot paths unboxed with zero rt_value_u64 boxing calls":
+            step("Inspect LLVM IR of typed [u64] literal, push, and arithmetic")
+            val ir = ae_native_ir(TYPED_U64_HOT_PATH)
+            val body = ir.split("define ").filter(\part: part.contains("sum_packed("))[0]
+            expect(body.contains("@rt_value_u64(")).to_equal(false)
+            expect(ae_run(TYPED_U64_HOT_PATH, "typed_u64_hot_path_zero_box")).to_equal("9223372036854775813\n")

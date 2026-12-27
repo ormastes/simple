@@ -1662,7 +1662,7 @@ impl MirLowering:
                     var layout_key = if self.struct_field_order.has(raw_key): raw_key else: s.name
                     if self.rsf_layout_is_generic_v1(layout_key, s.name):
                         return ""
-                    if custom_primitive_bound_or_key_v1(self.symbols, type_symbol.id, layout_key):
+                    if custom_primitive_bound_or_key_v1(self.symbols, type_symbol.id, layout_key) or self.layout_is_unit_readonly_v1(layout_key):
                         return ""
                     if self.class_type_names.has(layout_key) or self.mir_layout_or_runtime_key_is_enum(layout_key):
                         return ""
@@ -1707,7 +1707,7 @@ impl MirLowering:
                     val layout_key = if self.struct_field_order.has(raw_key): raw_key else: s.name
                     if self.rsf_layout_is_generic_v1(layout_key, s.name):
                         return ""
-                    if custom_primitive_bound_or_key_v1(self.symbols, ctor_sym.id, layout_key):
+                    if custom_primitive_bound_or_key_v1(self.symbols, ctor_sym.id, layout_key) or self.layout_is_unit_readonly_v1(layout_key):
                         return ""
                     if self.class_type_names.has(layout_key) or self.mir_layout_or_runtime_key_is_enum(layout_key) or self.struct_field_order_conflict_warned.contains(layout_key):
                         return ""
@@ -6692,7 +6692,10 @@ impl MirLowering:
             val s: HirSymbol = sym
             if s.kind != SymbolKind.Struct and s.kind != SymbolKind.Class:
                 return -1
-            if am_call_name_intercepted(s.name) or custom_primitive_key_of_symbol_v1(self.symbols, symbol_id, s.name):
+            if am_call_name_intercepted(s.name) or custom_primitive_key_of_symbol_v1(self.symbols, symbol_id, s.name) or self.symbols.lookup_method_in_type_raw(symbol_id, "__unit_mark__").is_some():
+                return -1
+            val rsf_key = self.declared_struct_layout_key(self.composite_layout_key(s))
+            if self.layout_is_unit_readonly_v1(rsf_key) or self.layout_is_unit_readonly_v1(s.name):
                 return -1
             if self.rsf_layout_is_generic_v1(s.name, s.name) or self.mir_layout_or_runtime_key_is_enum(s.name):
                 return -1
@@ -7926,8 +7929,8 @@ impl MirLowering:
         else:
             self.advisory("W-RECORD-ALIAS", "the write at line {written} also changed `{name}` (bound at line {line}), which was read from there; a later release gives `{name}` its own copy", Some(span))
 
-    me rsf_inline_lambda_operand_ok_v1(expr: HirExpr, sid: i64, root_layout: text, lets: Dict<i64, HirStmt>) -> bool:
-        if struct_param_builtin_operand_v1(expr, lets, self.symbols, 0):
+    me rsf_inline_lambda_operand_ok_v1(expr: HirExpr, sid: i64, root_layout: text, lets: Dict<i64, HirStmt>, builtin_for_vars: Dict<i64, bool>) -> bool:
+        if struct_param_builtin_operand_v1(expr, lets, builtin_for_vars, self.symbols, 0):
             return true
         if root_layout != "":
             match expr.kind:
@@ -7946,7 +7949,7 @@ impl MirLowering:
             return true
         if root_layout == "":
             return false
-        val lets = struct_param_let_inits_v1(body_blk)
+        val (lets, builtin_for_vars) = struct_param_let_inits_v1(body_blk)
         var work: [HirNode] = hir_children_of_block(body_blk)
         var index = 0
         while index < work.len():
@@ -7971,19 +7974,22 @@ impl MirLowering:
                                     return false
                                 descend = false
                         case HirExprKind.Binary(_, left, right):
-                            if not self.rsf_inline_lambda_operand_ok_v1(left, sid, root_layout, lets) or not self.rsf_inline_lambda_operand_ok_v1(right, sid, root_layout, lets):
+                            if not self.rsf_inline_lambda_operand_ok_v1(left, sid, root_layout, lets, builtin_for_vars) or not self.rsf_inline_lambda_operand_ok_v1(right, sid, root_layout, lets, builtin_for_vars):
                                 return false
                         case HirExprKind.Unary(_, operand):
-                            if not self.rsf_inline_lambda_operand_ok_v1(operand, sid, root_layout, lets):
+                            if not self.rsf_inline_lambda_operand_ok_v1(operand, sid, root_layout, lets, builtin_for_vars):
                                 return false
                         case HirExprKind.Index(index_base, index_value):
-                            if not self.rsf_inline_lambda_operand_ok_v1(index_base, sid, root_layout, lets) or not self.rsf_inline_lambda_operand_ok_v1(index_value, sid, root_layout, lets):
+                            if not self.rsf_inline_lambda_operand_ok_v1(index_base, sid, root_layout, lets, builtin_for_vars) or not self.rsf_inline_lambda_operand_ok_v1(index_value, sid, root_layout, lets, builtin_for_vars):
                                 return false
                         case HirExprKind.Cast(cast_value, _):
-                            if not self.rsf_inline_lambda_operand_ok_v1(cast_value, sid, root_layout, lets):
+                            if not self.rsf_inline_lambda_operand_ok_v1(cast_value, sid, root_layout, lets, builtin_for_vars):
                                 return false
                         case HirExprKind.If(_, _, _) | HirExprKind.IfChain(_, _) | HirExprKind.While(_, _, _) | HirExprKind.Loop(_, _) | HirExprKind.Block(_):
                             ()
+                        case HirExprKind.For(loop_sym, _, _, _):
+                            if loop_sym.id == sid or not builtin_for_vars.has(loop_sym.id):
+                                return false
                         case HirExprKind.Return(_) | HirExprKind.Break(_, _) | HirExprKind.Continue(_):
                             ()
                         case HirExprKind.MethodCall(receiver, method, _, _):
@@ -8003,7 +8009,7 @@ impl MirLowering:
                                 case HirExprKind.Index(base, index_expr):
                                     if rsf_field_chain_root_v1(base) == sid:
                                         return false
-                                    if not self.rsf_inline_lambda_operand_ok_v1(base, sid, root_layout, lets) or not self.rsf_inline_lambda_operand_ok_v1(index_expr, sid, root_layout, lets):
+                                    if not self.rsf_inline_lambda_operand_ok_v1(base, sid, root_layout, lets, builtin_for_vars) or not self.rsf_inline_lambda_operand_ok_v1(index_expr, sid, root_layout, lets, builtin_for_vars):
                                         return false
                                     match base.kind:
                                         case HirExprKind.Var(_) | HirExprKind.NamedVar(_, _):

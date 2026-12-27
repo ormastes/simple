@@ -1292,6 +1292,12 @@ pub use value::{
     rt_value_float,
     rt_value_int,
     rt_value_u64,
+    rt_value_u64_compact,
+    rt_value_is_u64,
+    rt_value_unit,
+    rt_value_is_unit,
+    rt_unit_type_id,
+    rt_unit_inner,
     // Value type checking
     rt_value_is_array,
     rt_value_is_bool,

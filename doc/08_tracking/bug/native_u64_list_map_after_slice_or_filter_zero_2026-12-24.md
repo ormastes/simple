@@ -1,6 +1,6 @@
 # Native: `map` over a slice or a filter result of a `[u64]` gives 0
 
-**Status:** verification pending (needs a rebuilt Phase 3 binary)
+**Status:** CLOSED (2026-12-27)
 **Severity:** P1, silent wrong values
 **Found:** 2026-12-24
 

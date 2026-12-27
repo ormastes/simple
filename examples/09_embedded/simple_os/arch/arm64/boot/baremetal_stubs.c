@@ -4586,24 +4586,57 @@ RuntimeValue rt_memory_barrier(void)
     return NIL_VALUE;
 }
 
+static uint64_t arm64_dcache_line_size(void)
+{
+    uint64_t ctr;
+    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    return 4ULL << ((ctr >> 16) & 0xfULL);
+}
+
 static void arm64_clean_dcache_range(uint64_t addr, uint64_t size)
 {
-    uint64_t line = addr & ~63ULL;
-    uint64_t end = (addr + size + 63ULL) & ~63ULL;
-    while (line < end) {
-        __asm__ volatile("dc cvac, %0" :: "r"(line) : "memory");
-        line += 64ULL;
+    if (size == 0) return;
+    uint64_t step = arm64_dcache_line_size();
+    uint64_t mask = step - 1ULL;
+    uint64_t line = addr & ~mask;
+    uint64_t span = size + (addr - line);
+    if (span < size) return;
+    uint64_t off = 0;
+    while (off < span) {
+        __asm__ volatile("dc cvac, %0" :: "r"(line + off) : "memory");
+        off += step;
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+static void arm64_clean_invalidate_dcache_range(uint64_t addr, uint64_t size)
+{
+    if (size == 0) return;
+    uint64_t step = arm64_dcache_line_size();
+    uint64_t mask = step - 1ULL;
+    uint64_t line = addr & ~mask;
+    uint64_t span = size + (addr - line);
+    if (span < size) return;
+    uint64_t off = 0;
+    while (off < span) {
+        __asm__ volatile("dc civac, %0" :: "r"(line + off) : "memory");
+        off += step;
     }
     __asm__ volatile("dsb sy" ::: "memory");
 }
 
 static void arm64_invalidate_dcache_range(uint64_t addr, uint64_t size)
 {
-    uint64_t line = addr & ~63ULL;
-    uint64_t end = (addr + size + 63ULL) & ~63ULL;
-    while (line < end) {
-        __asm__ volatile("dc ivac, %0" :: "r"(line) : "memory");
-        line += 64ULL;
+    if (size == 0) return;
+    uint64_t step = arm64_dcache_line_size();
+    uint64_t mask = step - 1ULL;
+    uint64_t line = addr & ~mask;
+    uint64_t span = size + (addr - line);
+    if (span < size) return;
+    uint64_t off = 0;
+    while (off < span) {
+        __asm__ volatile("dc ivac, %0" :: "r"(line + off) : "memory");
+        off += step;
     }
     __asm__ volatile("dsb sy" ::: "memory");
 }
@@ -4969,7 +5002,9 @@ RuntimeValue rt_arm64_virtio_net_rx_frames(void) { return g_arm64_net_rx_frames;
 
 RuntimeValue rt_arm64_dcache_clean_range(RuntimeValue addr, RuntimeValue size)
 {
-    arm64_clean_dcache_range((uint64_t)addr, (uint64_t)size);
+    /* Clean AND invalidate to PoC (dc civac + dsb sy) so zeroed DMA pages
+     * leave no dirty cache lines before uncached/device access. */
+    arm64_clean_invalidate_dcache_range((uint64_t)addr, (uint64_t)size);
     return NIL_VALUE;
 }
 
