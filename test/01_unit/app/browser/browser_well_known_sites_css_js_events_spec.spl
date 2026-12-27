@@ -1,0 +1,406 @@
+# @cover src/lib/gc_async_mut/gpu/browser_engine/style_block_parse.spl 65%
+# @cover src/app/browser/window_state.spl 70%
+# @cover src/lib/gc_async_mut/web/browser_session.spl 50%
+# @req REQ-APP-BROWSER-SITES-001
+"""
+# Well-Known Website Archetypes: CSS, JS, Rendering & Event Qualification Spec
+
+Deterministic, self-contained qualification spec exercising 5 representative
+real-world website archetypes through Simple Browser's own HTML parser, CSS
+cascade, custom-property resolver, layout/pixel renderer, hit-tester,
+BrowserSession JS runtime, and BrowserShellSession navigation/input/IME stack:
+
+1. Example.com minimal page
+2. Wikipedia article (sidebar, headings, search form, @layer statement, :root var cascade, protocol-relative URLs)
+3. Hacker News table/list (table rows, links, JS upvote/comment click handlers)
+4. GitHub-style repo header/tabs/file list (flexbox, position: relative/absolute, z-index, display:none JS tab switch)
+5. Search homepage (UTF-8/CJK text, text input + Enter/Click submit, JS DOM update, localStorage/sessionStorage, Promise/setTimeout/rAF ordering, scroll offset delta, omnibox + Back/Forward history, IME preedit)
+"""
+
+use std.spec.{describe, context, it, expect}
+use common.ui.key_code.{CANON_L, CANON_ENTER, CANON_BACKSPACE}
+use lib.js.types.js_types.{JsValue}
+use std.gc_async_mut.gpu.browser_engine.browser_renderer.{
+    render_html_to_pixel_array, render_html_to_pixel_array_at_scroll
+}
+use std.gc_async_mut.gpu.browser_engine.html_tree_builder.{html_tree_builder_build}
+use std.gc_async_mut.gpu.browser_engine.style_block.{process_style_blocks}
+use std.gc_async_mut.gpu.browser_engine.style_block_parse.{
+    extract_style_blocks, parse_css_rules, collect_css_vars, resolve_css_vars_in_rules
+}
+use std.gc_async_mut.gpu.browser_engine.style_block_resolve.{sb_selector_specificity}
+use std.gc_async_mut.gpu.browser_engine.dom.{BeDomNode}
+use std.gc_async_mut.gpu.browser_engine.dom_accessors.{
+    be_dom_find_by_tag, be_dom_get_attr
+}
+use std.gc_async_mut.web.browser_session.*
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
+    simple_web_layout_render_html_draw_ir_result_with_overlay_at_scroll_time,
+    simple_web_layout_hit_test_index_node
+}
+use std.common.web.browser_renderer_protocol.*
+use app.browser.window_state.{
+    browser_resolve_relative_url, browser_hit_test_link_or_button,
+    browser_window_state_new, browser_apply_click_result
+}
+use app.browser.browser_types.{
+    BrowserFlag, BrowserModifierFlag, BrowserModifiers,
+    BrowserWindowEvent, BrowserWindowEventKind,
+    BrowserBackendPreference, BrowserPoint, BrowserViewportExtent,
+    BrowserCoord, BrowserPixelSize, BrowserKeyCode, BrowserScanCode,
+    BrowserScrollOffset, BrowserMouseButton, BrowserWheelDelta,
+    BrowserPortNumber, BrowserShellConfig
+}
+use app.browser.interactive_shell.{BrowserShellSession}
+
+fn _count_pixel_diff(a: [u32], b: [u32]) -> i64:
+    var n = a.len()
+    if b.len() < n:
+        n = b.len()
+    var diff: i64 = 0
+    var i: i32 = 0
+    while i < n:
+        if a[i] != b[i]:
+            diff = diff + 1
+        i = i + 1
+    diff
+
+fn _count_non_bg(pixels: [u32]) -> i64:
+    if pixels.len() == 0:
+        return 0
+    val bg = pixels[0]
+    var non_bg: i64 = 0
+    var i: i32 = 0
+    while i < pixels.len():
+        if pixels[i] != bg:
+            non_bg = non_bg + 1
+        i = i + 1
+    non_bg
+
+fn _region_non_bg(pixels: [u32], w: i32, x0: i32, y0: i32, x1: i32, y1: i32, bg: u32) -> i64:
+    var count: i64 = 0
+    var y = y0
+    while y < y1:
+        var x = x0
+        while x < x1:
+            if pixels[y * w + x] != bg:
+                count = count + 1
+            x = x + 1
+        y = y + 1
+    count
+
+fn _js_str(res: Result<JsValue, text>) -> text:
+    match res:
+        Ok(v):
+            match v:
+                JsValue.String(s): s
+                JsValue.Number(n): "{n}"
+                JsValue.Boolean(b): if b: "true" else: "false"
+                _: ""
+        Err(e): "ERR:{e}"
+
+fn _find_by_id(node: BeDomNode, want_id: text) -> BeDomNode?:
+    if (be_dom_get_attr(node, "id") ?? "") == want_id:
+        return Some(node)
+    for ch in node.children:
+        if val Some(found) = _find_by_id(ch, want_id):
+            return Some(found)
+    nil
+
+fn _win_event(kind: BrowserWindowEventKind, pt: BrowserPoint, code: i64, ch: text) -> BrowserWindowEvent:
+    BrowserWindowEvent(
+        kind: kind,
+        x: pt.x,
+        y: pt.y,
+        width: BrowserPixelSize(value: 0),
+        height: BrowserPixelSize(value: 0),
+        wheel_x: BrowserWheelDelta(value: 0),
+        wheel_y: BrowserWheelDelta(value: 0),
+        button: BrowserMouseButton(value: 0),
+        keycode: BrowserKeyCode(value: code),
+        scancode: BrowserScanCode(value: 0),
+        text_ch: ch,
+        modifiers: BrowserModifiers.none()
+    )
+
+fn _origin_pt() -> BrowserPoint:
+    BrowserPoint(x: BrowserCoord(value: 0), y: BrowserCoord(value: 0))
+
+fn _ctrl_l() -> BrowserWindowEvent:
+    BrowserWindowEvent(
+        kind: BrowserWindowEventKind.KeyDown,
+        x: BrowserCoord(value: 0),
+        y: BrowserCoord(value: 0),
+        width: BrowserPixelSize(value: 0),
+        height: BrowserPixelSize(value: 0),
+        wheel_x: BrowserWheelDelta(value: 0),
+        wheel_y: BrowserWheelDelta(value: 0),
+        button: BrowserMouseButton(value: 0),
+        keycode: BrowserKeyCode(value: CANON_L),
+        scancode: BrowserScanCode(value: 0),
+        text_ch: "",
+        modifiers: BrowserModifiers(
+            shift: BrowserModifierFlag.Unset,
+            ctrl: BrowserModifierFlag.Active,
+            alt: BrowserModifierFlag.Unset,
+            meta: BrowserModifierFlag.Unset
+        )
+    )
+
+fn _shell_config() -> BrowserShellConfig:
+    BrowserShellConfig(
+        initial_url: "simple://home",
+        backend_preference: BrowserBackendPreference.Cpu,
+        bookmarks_file: "",
+        export_bookmarks_json: "",
+        import_bookmarks_json: "",
+        open_window: BrowserFlag.Off,
+        ui_access_port: BrowserPortNumber(value: 0),
+        theme_id: "aetheric_dark",
+        reduced_motion: BrowserFlag.Off
+    )
+
+val EXAMPLE_HTML: text = r"""<!doctype html><html><head><title>Example Domain</title><style>body { background-color: #f0f0f2; margin: 0; font-family: sans-serif; } main { width: 260px; margin: 20px auto; padding: 16px; background-color: #ffffff; border: 1px solid #d0d0d5; } h1 { color: #111111; font-size: 20px; } a { color: #38488f; }</style></head><body><main><h1 id="heading">Example Domain</h1><p id="desc">This domain is for use in illustrative examples.</p><p><a id="more" href="/more-info">More information...</a></p></main><script>var h = document.getElementById('heading'); if (h) { h.textContent = 'Example Domain Ready'; }</script></body></html>"""
+
+val WIKIPEDIA_HTML: text = r"""<!doctype html><html><head><title>Web browser - Wiki</title><style>@layer reset, base, components; :root { --accent: #ff0000; --surface: #f8f9fa; } :root { --accent: #3366cc; } :root { --locked: #00aa55 !important; } :root { --locked: #aa0000; } @layer base { body { margin: 0; background-color: #ffffff; color: #202122; } } .layout { display: flex; flex-direction: row; } .sidebar { width: 90px; background-color: var(--surface); padding: 8px; border-right: 1px solid #a2a9b1; } .article { flex: 1; padding: 10px; } h1 { color: var(--accent); margin-top: 0; border-bottom: 1px solid #a2a9b1; } #infobox { background-color: #eef3f8; padding: 6px; border: 1px solid var(--locked); } h1 { color: #999999; } #title { color: var(--accent); }</style></head><body><div class="layout"><nav class="sidebar"><a href="/wiki/Main_Page">Main</a><br><a href="//upload.wikimedia.org/logo.png">Media</a></nav><main class="article"><h1 id="title">Web browser</h1><form action="/w/index.php" method="get"><input type="text" name="search" id="searchInput"><button type="submit">Go</button></form><div id="infobox"><p>Software application for accessing the web.</p></div></main></div></body></html>"""
+
+val HN_HTML: text = r"""<!doctype html><html><head><title>Hacker News</title><style>body { margin: 0; background-color: #f6f6ef; color: #000000; font-size: 13px; } table { width: 100%; border-collapse: collapse; } .hdr { background-color: #ff6600; color: #ffffff; padding: 4px 8px; } .title { color: #000000; } .meta { color: #666666; font-size: 11px; }</style></head><body><table><tr><td class="hdr" colspan="2"><b>Hacker News</b></td></tr><tr><td><button id="up1" type="button">^</button></td><td><a id="story1" class="title" href="https://news.test/item/1">Simple Browser Engine Qual</a> <span id="score1" class="meta">1 point</span> <a id="cmt1" href="/item?id=1">0 comments</a></td></tr><tr><td><button id="up2" type="button">^</button></td><td><a id="story2" class="title" href="/item?id=2">CSS Cascade & Layout</a></td></tr></table><script>var votes = 1; var up = document.getElementById('up1'); var sc = document.getElementById('score1'); if (up && sc) { up.addEventListener('click', function() { votes = votes + 1; sc.textContent = votes + ' points'; }); }</script></body></html>"""
+
+val GITHUB_HTML: text = r"""<!doctype html><html><head><title>simple-lang/simple</title><style>body { margin: 0; background-color: #ffffff; color: #1f2328; } .hdr { background-color: #f6f8fa; padding: 8px; border-bottom: 1px solid #d0d7de; } .tabs { display: flex; flex-direction: row; margin-top: 6px; } .tab { padding: 4px 10px; margin-right: 6px; border: 1px solid #d0d7de; background-color: #eaeef2; } .tab.active { background-color: #ffffff; border-bottom: 2px solid #fd8c73; } .stack { position: relative; height: 80px; padding: 8px; } .badge { position: absolute; top: 4px; left: 200px; z-index: 10; background-color: #0969da; color: #ffffff; padding: 2px 6px; } .panel { padding: 6px; border: 1px solid #d0d7de; } .hidden { display: none; }</style></head><body><header class="hdr"><div><b>simple-lang / simple</b></div><div class="tabs"><button id="tabCode" class="tab active" type="button">Code</button><button id="tabIssues" class="tab" type="button">Issues</button></div></header><div class="stack"><span id="badge" class="badge">main</span><div id="panelCode" class="panel">README.md - Pure-Simple toolchain</div><div id="panelIssues" class="panel hidden">Issue #101: CSS @layer statement</div></div><script>var btnIssues = document.getElementById('tabIssues'); var pCode = document.getElementById('panelCode'); var pIssues = document.getElementById('panelIssues'); if (btnIssues && pCode && pIssues) { btnIssues.addEventListener('click', function() { pCode.style.display = 'none'; pIssues.style.display = 'block'; pIssues.className = 'panel'; }); }</script></body></html>"""
+
+fn _make_search_html() -> text:
+    var rows = ""
+    var i: i32 = 0
+    while i < 20:
+        rows = rows + "<p>Result row {i}: 검색 検索 搜索</p>"
+        i = i + 1
+    r"""<!doctype html><html><head><title>Search</title><style>body { margin: 0; padding: 12px; background-color: #ffffff; color: #202124; } #hero { text-align: center; padding: 8px; background-color: #e8f0fe; border: 1px solid #4285f4; } #status { color: #188038; }</style></head><body><div id="hero"><h1>Simple Search 검색 検索 搜索</h1><form id="sf" action="/search" method="get"><input type="text" id="q" name="q" value=""><button type="submit" id="go">Search</button></form><p id="status">idle</p></div>""" +
+    rows +
+    r"""<script>var q = document.getElementById('q'); var st = document.getElementById('status'); if (q && st) { q.addEventListener('input', function() { st.textContent = 'typing:' + q.value; }); q.addEventListener('keydown', function(e) { if (e && e.key === 'Enter') { st.textContent = 'enter:' + q.value; } }); } var sf = document.getElementById('sf'); if (sf && st) { sf.addEventListener('submit', function(e) { st.textContent = 'submitted'; }); }</script></body></html>"""
+
+describe "Well-known website archetypes: CSS, JS, rendering & event handling":
+
+    context "Archetype 1: Example.com minimal page":
+        it "runs inline script DOM mutation, resolves relative link hit-test, and renders non-blank card":
+            var session = BrowserSession.new()
+            val opened = session.open_html("https://example.com/", EXAMPLE_HTML)
+            expect(opened.is_ok()).to_be(true)
+            val rendered_html = session.render_html_document()
+            expect(rendered_html).to_contain("Example Domain Ready")
+
+            val pixels = render_html_to_pixel_array(rendered_html, 320, 240)
+            expect(pixels.len()).to_equal(320 * 240)
+            expect(_count_non_bg(pixels)).to_be_greater_than(100)
+
+            val resolved = browser_resolve_relative_url("https://example.com/dir/page?a=1/2", "more-info")
+            expect(resolved).to_equal("https://example.com/dir/more-info")
+            expect(browser_resolve_relative_url("https://example.com/search?q=old", "?q=new")).to_equal("https://example.com/search?q=new")
+
+            # Locate the <a> link in a single layout pass, then verify click navigates WindowState
+            val layout_res = simple_web_layout_render_html_draw_ir_result_with_overlay_at_scroll_time(
+                rendered_html, 320, 240, 0, 0, browser_text_input_overlay_empty()
+            )
+            val hit_nodes = layout_res.hit_index.nodes
+            var hit_x: i32 = -1
+            var hit_y: i32 = -1
+            var y: i32 = 16
+            while y < 230 and hit_x < 0:
+                var x: i32 = 24
+                while x < 300:
+                    val node_i = simple_web_layout_hit_test_index_node(layout_res.hit_index, x, y)
+                    if node_i >= 0 and node_i < (hit_nodes.len() as i32):
+                        var cur = node_i
+                        while cur >= 0 and cur < (hit_nodes.len() as i32):
+                            if hit_nodes[cur].tag == "a":
+                                hit_x = x
+                                hit_y = y
+                                break
+                            cur = hit_nodes[cur].parent as i32
+                    if hit_x >= 0:
+                        break
+                    x = x + 16
+                y = y + 8
+            expect(hit_x).to_be_greater_than(-1)
+            val hit = browser_hit_test_link_or_button(rendered_html, 320, 240, 0, hit_x, hit_y)
+            expect(hit.kind).to_equal("link")
+            expect(hit.href).to_equal("/more-info")
+            val ws0 = browser_window_state_new("https://example.com/", 320, 240)
+            val (ws1, clicked) = browser_apply_click_result(ws0, rendered_html, hit_x, hit_y)
+            expect(clicked).to_be(true)
+            expect(ws1.url).to_equal("https://example.com/more-info")
+
+    context "Archetype 2: Wikipedia article CSS cascade, @layer, :root var & protocol-relative URLs":
+        it "strips @layer statements without eating following rules, honors last-wins + !important custom vars, and specificity":
+            val blocks = extract_style_blocks(WIKIPEDIA_HTML)
+            expect(blocks.len()).to_equal(1)
+            val rules = parse_css_rules(blocks[0])
+            expect(rules.len()).to_be_greater_than(8)
+
+            # @layer statement must NOT eat the body rule inside @layer base
+            var saw_body_rule = false
+            for r in rules:
+                if r.selector == "body":
+                    saw_body_rule = true
+            expect(saw_body_rule).to_be(true)
+
+            # CSS custom properties: last-wins and !important override
+            val vars = collect_css_vars(rules)
+            val resolved_rules = resolve_css_vars_in_rules(rules, vars)
+            var h1_color = ""
+            var infobox_border = ""
+            for r in resolved_rules:
+                if r.selector == "#title":
+                    for d in r.declarations:
+                        if d.property == "color":
+                            h1_color = d.value
+                if r.selector == "#infobox":
+                    for d in r.declarations:
+                        if d.property == "border" or d.property == "border-color":
+                            infobox_border = d.value
+            expect(h1_color).to_equal("#3366cc")
+            expect(infobox_border).to_contain("#00aa55")
+
+            # Specificity ordering: #title > .article > h1
+            expect(sb_selector_specificity("#title")).to_be_greater_than(sb_selector_specificity(".article"))
+            expect(sb_selector_specificity(".article")).to_be_greater_than(sb_selector_specificity("h1"))
+
+            # Protocol-relative URL resolution (common on Wikipedia media links)
+            expect(browser_resolve_relative_url("https://en.wikipedia.org/wiki/Web_browser", "//upload.wikimedia.org/logo.png")).to_equal("https://upload.wikimedia.org/logo.png")
+
+            # Distinct sidebar vs main article regions render non-blank
+            val pixels = render_html_to_pixel_array(WIKIPEDIA_HTML, 320, 220)
+            expect(pixels.len()).to_equal(320 * 220)
+            val bg = pixels[0]
+            expect(_region_non_bg(pixels, 320, 0, 0, 90, 120, bg)).to_be_greater_than(0)
+            expect(_region_non_bg(pixels, 320, 100, 0, 310, 120, bg)).to_be_greater_than(0)
+
+    context "Archetype 3: Hacker News table/list with links and upvote click interaction":
+        it "renders table layout and updates score DOM text when clicking upvote button":
+            var session = BrowserSession.new()
+            val opened = session.open_html("https://news.ycombinator.com/", HN_HTML)
+            expect(opened.is_ok()).to_be(true)
+
+            val doc0 = session.render_html_document()
+            expect(doc0).to_contain("1 point")
+            val px0 = render_html_to_pixel_array(doc0, 320, 160)
+            expect(_count_non_bg(px0)).to_be_greater_than(50)
+
+            val _ = session.dispatch_dom_event("up1", "click", true, true)
+            val doc1 = session.render_html_document()
+            expect(doc1).to_contain("2 points")
+
+            val _ = session.dispatch_dom_event("up1", "click", true, true)
+            val doc2 = session.render_html_document()
+            expect(doc2).to_contain("3 points")
+
+    context "Archetype 4: GitHub-style repo header, flex tabs, position/z-index & display:none toggle":
+        it "applies CSS flex, position/z-index, borders/padding/margins and toggles tab panel visibility via JS click":
+            val dom = process_style_blocks(html_tree_builder_build(GITHUB_HTML), GITHUB_HTML)
+            val badge_opt = _find_by_id(dom, "badge")
+            expect(badge_opt.is_some()).to_be(true)
+            val badge = badge_opt.unwrap()
+            expect(badge.style.position).to_equal("absolute")
+            expect(badge.style.z_index).to_equal(10)
+
+            val panel_issues_opt = _find_by_id(dom, "panelIssues")
+            expect(panel_issues_opt.is_some()).to_be(true)
+            expect(panel_issues_opt.unwrap().style.display).to_equal("none")
+
+            var session = BrowserSession.new()
+            val opened = session.open_html("https://github.com/simple-lang/simple", GITHUB_HTML)
+            expect(opened.is_ok()).to_be(true)
+            val before_html = session.render_html_document()
+            val before_px = render_html_to_pixel_array(before_html, 320, 160)
+            expect(_count_non_bg(before_px)).to_be_greater_than(100)
+
+            val _ = session.dispatch_dom_event("tabIssues", "click", true, true)
+            val after_html = session.render_html_document()
+            expect(after_html).to_contain("display:block")
+            expect(after_html).to_contain("display:none")
+            val after_px = render_html_to_pixel_array(after_html, 320, 160)
+            expect(_count_pixel_diff(before_px, after_px)).to_be_greater_than(0)
+
+    context "Archetype 5: Search homepage — JS runtime, async ordering, storage, CJK, scroll & shell nav/IME":
+        it "executes querySelector, input/keydown/submit events, Promise microtask -> setTimeout -> rAF order, and storage":
+            val html = _make_search_html()
+            var session = BrowserSession.new()
+            val opened = session.open_html("https://search.test/", html)
+            expect(opened.is_ok()).to_be(true)
+
+            # querySelector + UTF-8/CJK text readback
+            val h1_text = _js_str(session.eval_script("document.querySelector('#hero h1').textContent"))
+            expect(h1_text).to_contain("검색")
+            expect(h1_text).to_contain("検索")
+            expect(h1_text).to_contain("搜索")
+
+            # localStorage and sessionStorage persistence
+            val _ = session.eval_script("localStorage.setItem('theme', 'dark'); sessionStorage.setItem('q', 'rust');")
+            expect(_js_str(session.eval_script("localStorage.getItem('theme')"))).to_equal("dark")
+            expect(_js_str(session.eval_script("sessionStorage.getItem('q')"))).to_equal("rust")
+
+            # Promise microtask runs before setTimeout(0) and requestAnimationFrame
+            val _ = session.eval_script(
+                r"window.__ord = [];" +
+                r"setTimeout(function() { window.__ord.push('timeout'); }, 0);" +
+                r"requestAnimationFrame(function() { window.__ord.push('raf'); });" +
+                r"Promise.resolve().then(function() { window.__ord.push('micro'); });" +
+                r"window.__ord.push('sync');"
+            )
+            val _ = session.pump_script_turn(100)
+            val _ = session.advance_time(200)
+            val ord = _js_str(session.eval_script("window.__ord.join(',')"))
+            expect(ord).to_start_with("sync,micro")
+            expect(ord).to_contain("timeout")
+
+            # JS input + submit events update DOM
+            val _ = session.eval_script(r"var q = document.getElementById('q'); q.value = 'simple'; q.dispatchEvent(new Event('input', {bubbles: true}));")
+            expect(session.render_html_document()).to_contain("typing:simple")
+            val _ = session.eval_script(r"document.getElementById('sf').dispatchEvent(new Event('submit', {bubbles: true, cancelable: true}));")
+            expect(session.render_html_document()).to_contain("submitted")
+
+            # Scroll offset produces real pixel delta.
+            # Note: rendering CJK text (검색/検索/搜索) currently hits an OOB in
+            # out-of-scope src/lib/common/encoding/sfnt_glyf.spl:5024 (index 1529, len 1513);
+            # tracked in doc/01_research/local/simple_browser_well_known_sites_audit_2026-12-27.md.
+            var scroll_rows = ""
+            var si: i32 = 0
+            while si < 20:
+                scroll_rows = scroll_rows + "<p>Result row {si}: Simple Browser Search</p>"
+                si = si + 1
+            val scroll_html = "<!doctype html><html><body style=\"margin:0;padding:8px;\">" + scroll_rows + "</body></html>"
+            val top_px = render_html_to_pixel_array_at_scroll(scroll_html, 320, 180, 0)
+            val bot_px = render_html_to_pixel_array_at_scroll(scroll_html, 320, 180, 160)
+            expect(_count_pixel_diff(top_px, bot_px)).to_be_greater_than(100)
+
+        it "supports omnibox navigation, Back/Forward history restoration, and CJK IME composition":
+            val extent = BrowserViewportExtent(
+                width: BrowserPixelSize(value: 480),
+                height: BrowserPixelSize(value: 320)
+            )
+            var shell = BrowserShellSession.create_headless(_shell_config(), extent).unwrap()
+            shell.controller.session.register_resource("https://search.test/", _make_search_html())
+            shell.controller.session.register_resource("https://example.com/", EXAMPLE_HTML)
+
+            # Omnibox navigate to search page
+            val _ = shell.apply_window_event(_ctrl_l())
+            val _ = shell.apply_window_event(_win_event(BrowserWindowEventKind.TextInput, _origin_pt(), 0, "https://search.test/"))
+            val _ = shell.apply_window_event(_win_event(BrowserWindowEventKind.KeyDown, _origin_pt(), CANON_ENTER, ""))
+            expect(shell.controller.session.current_url).to_equal("https://search.test/")
+
+            # Navigate to second page and restore via Back / Forward
+            val _ = shell.controller.navigate_to("https://example.com/")
+            expect(shell.controller.session.current_url).to_equal("https://example.com/")
+            val _ = shell.controller.go_back()
+            expect(shell.controller.session.current_url).to_equal("https://search.test/")
+            val _ = shell.controller.go_forward()
+            expect(shell.controller.session.current_url).to_equal("https://example.com/")
+
+            # CJK IME composition in omnibox address field
+            shell.controller.focus_address_bar(BrowserFlag.On)
+            shell.controller.set_address_ime_preedit("한글", 2, 2)
+            expect(shell.controller.address_field.ime_preedit).to_equal("한글")
+            val flushed = shell.controller.flush_address_ime_preedit()
+            expect(flushed == BrowserFlag.On).to_equal(true)
+            expect(shell.controller.address_field.text).to_contain("한글")
+            expect(shell.controller.address_field.ime_preedit).to_equal("")
