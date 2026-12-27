@@ -2095,6 +2095,14 @@ impl MirLowering:
     fn m6_in_pointer_identity_context_v1() -> bool:
         self.m6_pointer_identity_depth > 0
 
+    fn m6_is_dead_store_site_v1(expr: HirExpr) -> bool:
+        """Pure read-only query for `m6_dead_store_sites` (safe from `fn` scans;
+        never mutates `object_release_revoked_syms`)."""
+        val sym_id = m6_expr_bare_sym_v1(expr)
+        if sym_id < 0:
+            return false
+        self.m6_dead_store_sites.contains(m6_site_key_v1(sym_id, expr.span))
+
     me m6_store_source_is_dead_movable_v1(expr: HirExpr) -> bool:
         val sym_id = m6_expr_bare_sym_v1(expr)
         if sym_id < 0:
@@ -2482,6 +2490,56 @@ impl MirLowering:
             case HirExprKind.Index(base, _):
                 val base_symbol = am_var_symbol(base)
                 base_symbol >= 0 and self.symbols.symbol_name_scalar_raw(base_symbol) == "__mp_nested_flat"
+            case _: false
+
+    me note_fresh_tuple_destr_v1(symbol_id: i64, init: HirExpr):
+        """Record which array slots of a synthetic `__tuple_destr` binding are
+        provably freshly owned (from a direct `TupleLit` or a call in
+        `m6_fresh_tuple_array_slots`), so unpacking `val/var (px, k) = make(n)`
+        moves the fresh array without copying every element."""
+        if not self.m6_value_ownership_enabled_v1() or self.m6_in_pointer_identity_context_v1():
+            return
+        if symbol_id < 0 or self.symbols.symbol_name_scalar_raw(symbol_id) != "__tuple_destr":
+            return
+        match init.kind:
+            case HirExprKind.TupleLit(elems):
+                if self.m6_value_ownership_enabled_v1():
+                    var flags: [bool] = []
+                    for _ in elems:
+                        flags.push(true)
+                    self.fresh_tuple_destr_slots[symbol_id] = flags
+            case HirExprKind.Call(callee, _, _):
+                var link_name = ""
+                match callee.kind:
+                    case HirExprKind.Var(csym) | HirExprKind.NamedVar(csym, _):
+                        val cname = self.symbols.symbol_name_scalar_raw(csym.id)
+                        if cname != "":
+                            link_name = self.provider_callable_symbol_name(csym, cname).replace("::", ".")
+                    case _: ()
+                if link_name != "" and self.m6_fresh_tuple_array_slots.contains(link_name):
+                    var copied_flags: [bool] = []
+                    for f in self.m6_fresh_tuple_array_slots[link_name]:
+                        copied_flags.push(f)
+                    self.fresh_tuple_destr_slots[symbol_id] = copied_flags
+            case _: ()
+
+    me fresh_tuple_destr_slot_let_v1(init: HirExpr) -> bool:
+        """True (and consumes the slot once) when `init` is `__tuple_destr[i]`
+        for a proven-fresh tuple array slot."""
+        match init.kind:
+            case HirExprKind.Index(base, idx_expr):
+                val base_symbol = am_var_symbol(base)
+                if base_symbol < 0 or not self.fresh_tuple_destr_slots.contains(base_symbol):
+                    return false
+                val slot_i = match idx_expr.kind:
+                    case HirExprKind.IntLit(iv, _): iv
+                    case _: -1
+                var flags = self.fresh_tuple_destr_slots[base_symbol]
+                if slot_i < 0 or slot_i >= flags.len() or not flags[slot_i]:
+                    return false
+                flags[slot_i] = false
+                self.fresh_tuple_destr_slots[base_symbol] = flags
+                true
             case _: false
 
     me approve_array_borrows_v1():
@@ -3308,15 +3366,17 @@ impl MirLowering:
                             # (mir_array_move.spl, Site A) takes that same
                             # path: the handle moves instead of being copied.
                             self.last_array_value_copy_local = -1
+                            self.note_fresh_tuple_destr_v1(symbol_value_id, let_init)
+                            val is_fresh_tuple_slot = self.local_is_runtime_array(init_local) and self.fresh_tuple_destr_slot_let_v1(let_init)
                             val is_push_copy_single = self.push_copy_let_syms.contains(symbol_value_id) and push_chain_depth < 2
                             val listed = if self.symbol_is_reassignable(symbol_value_id): self.list_of_typed_array_v1(let_init.kind, init_local, let_type) else: None
-                            val array_copy = if listed.is_some(): listed else: self.maybe_copy_array_value(init_local, effective_type, is_push_copy_single or (mir_expr_kind_may_alias_place(let_init.kind) and not initializer_is_short and not initializer_moves and not (self.local_is_runtime_array(init_local) and self.array_move_let_skips_copy(symbol_value_id, let_init)) and not self.nested_pattern_slot_let(let_init)))
+                            val array_copy = if listed.is_some(): listed else: self.maybe_copy_array_value(init_local, effective_type, is_push_copy_single or (mir_expr_kind_may_alias_place(let_init.kind) and not initializer_is_short and not initializer_moves and not (self.local_is_runtime_array(init_local) and self.array_move_let_skips_copy(symbol_value_id, let_init)) and not self.nested_pattern_slot_let(let_init) and not is_fresh_tuple_slot))
                             if val array_copy_local = array_copy:
                                 self.last_array_value_copy_local = array_copy_local.id
                                 self.m6_owned_local_array_syms[symbol_value_id] = true
                                 self.bind_local(symbol_value_id, array_copy_local)
                             else:
-                                if self.local_is_runtime_array(init_local) and not mir_expr_kind_may_alias_place(let_init.kind) and not self.nested_pattern_slot_let(let_init):
+                                if self.local_is_runtime_array(init_local) and (is_fresh_tuple_slot or (not mir_expr_kind_may_alias_place(let_init.kind) and not self.nested_pattern_slot_let(let_init))):
                                     self.m6_owned_local_array_syms[symbol_value_id] = true
                                 var b = self.builder
                                 val local = b.new_local(None, effective_type, LocalKind.Var)
@@ -5001,6 +5061,8 @@ impl MirLowering:
                         elem_value = float_literal
                     elif self.array_receiver_is_u64_v1(receiver):
                         elem_value = self.u64_slot_value_v1(elem_value)
+                    elif val arr_opt_elem = self.scalar_optional_element_type(receiver):
+                        elem_value = self.scalar_option_slot_word_v1(elem_value, arr_opt_elem)
                     elif (self.place_is_list_v1(base) or self.local_is_untyped_list_v1(receiver.id)) and self.scalar_option_handle_type_v1(elem_value).is_some():
                         elem_value = self.scalar_option_word_v1(elem_value, false)
                         self.remember_local_hir_type(elem_value.id, HirType(kind: HirTypeKind.Any, span: target.span), 0, 0)

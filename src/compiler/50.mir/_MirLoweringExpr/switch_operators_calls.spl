@@ -1550,6 +1550,66 @@ impl MirLowering:
         self.mark_runtime_value_local(word.id)
         word
 
+    me scalar_option_slot_word_v1(local: LocalId, slot_opt: HirType) -> LocalId:
+        """Store a scalar `T?` element (`Some(7)`, `None`, `opt_var`, or a
+        presence-bit word) into a `[T?]` slot as the same bare tagged word as a
+        literal `7` / `nil` (never an Option enum handle), so `[Some(7)]` and
+        `[7]` have identical element representation for printing, generic reads,
+        and comparison (`native_optional_some_element_unlike_bare_2026-12-23`)."""
+        if not self.is_scalar_optional_type(slot_opt):
+            return local
+        if self.nil_locals.contains(local.id):
+            return local
+        var inner_hir = slot_opt
+        match slot_opt.kind:
+            case HirTypeKind.Optional(inner): inner_hir = inner
+            case _: return local
+        var has_pres = self.presence_word_bit(local.id) >= 0 and not self.option_value_locals.contains(local.id)
+        if has_pres:
+            if val word_ty = self.local_mir_type_of(local):
+                if not self.mir_type_is_integer(word_ty):
+                    has_pres = false
+            else:
+                has_pres = false
+        val is_opt_val = has_pres or self.option_value_locals.contains(local.id) or self.scalar_option_handle_type_v1(local).is_some() or self.local_declared_hir_type_is_optional(local.id)
+        if not is_opt_val:
+            return local
+        val absent = self.scalar_optional_is_none_v1(local)
+        var b = self.builder
+        val some_block = b.new_block(Some("opt_slot_word_some"))
+        val none_block = b.new_block(Some("opt_slot_word_none"))
+        val merge_block = b.new_block(Some("opt_slot_word_merge"))
+        val word = b.new_temp(MirType.i64())
+        b.terminate_if(mir_operand_copy(absent), none_block, some_block)
+        b.switch_to_block(some_block)
+        self.builder = b
+        val inner_mir = self.lower_type(inner_hir)
+        var payload = if has_pres:
+            var bp = self.builder
+            val raw_p = match inner_mir.kind:
+                case MirTypeKind.F64: bp.emit_bitcast(mir_operand_copy(local), MirType.f64())
+                case MirTypeKind.F32:
+                    val f64_p = bp.emit_bitcast(mir_operand_copy(local), MirType.f64())
+                    bp.emit_cast(mir_operand_copy(f64_p), MirType.f32())
+                case MirTypeKind.Bool: bp.emit_cast(mir_operand_copy(local), MirType.bool())
+                case _: bp.emit_cast(mir_operand_copy(local), inner_mir)
+            self.builder = bp
+            raw_p
+        else:
+            self.runtime_option_scalar_payload_for_inner(local, Some(inner_hir), inner_mir)
+        val boxed = self.box_runtime_value(payload)
+        b = self.builder
+        b.emit_copy(word, boxed)
+        b.terminate_goto(merge_block)
+        b.switch_to_block(none_block)
+        val nil_word = b.emit_const_int(3)
+        b.emit_copy(word, nil_word)
+        b.terminate_goto(merge_block)
+        b.switch_to_block(merge_block)
+        self.builder = b
+        self.mark_runtime_value_local(word.id)
+        word
+
     me tagged_word_to_scalar_option_handle_v1(word: LocalId, option_type: HirType) -> LocalId:
         """Inverse of `scalar_option_word_v1` at the return boundary of an
         erased generic function (`same(o)`, `first(o, nil)`, `wrap(o)`):

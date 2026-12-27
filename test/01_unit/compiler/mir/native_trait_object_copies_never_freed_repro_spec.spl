@@ -1,0 +1,119 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/array_move/mir_m6_ownership_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/native_trait_conversion.spl
+"""
+Reproducer spec for `native_trait_object_copies_never_freed_2026-12-23`.
+
+Verifies flat RSS across 200k rounds of:
+1. `val xs: [Area] = [a, a]`, `[sq, sq]`, and `[re, re]` (array of trait copies)
+2. `via(Base(base: 1), i)` (forms.spl `f_trait` trait argument + entry copy)
+3. `val t: Add = Base(base: 1); t.add(i)` (local trait coercion)
+4. `val b: Area = a; b.area()` (local trait-to-trait copy)
+under glibc `M_PERTURB=165`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os, cwd_process, process_run_timeout}
+use test.helpers.native_program_run.{native_program_build}
+
+fn parse_max_rss_kb(stderr_text: text) -> i64:
+    val marker = "Maximum resident set size (kbytes):"
+    if not stderr_text.contains(marker):
+        return -1
+    val tail = stderr_text.split(marker)[1].split("\n")[0].trim()
+    tail.to_int() ?? -1
+
+fn run_rss_case(name: text, src: text) -> (i64, i64, text):
+    val berr = native_program_build(src, name)
+    expect(berr).to_equal("")
+    val exe = cwd_process() + "/build/test/native_program_run/" + name + "/main.exe"
+    val (out, err, rc) = process_run_timeout("/usr/bin/time", ["-v", exe], 60000)
+    (rc, parse_max_rss_kb(err), out.trim())
+
+val EMPTY_200K_SRC = """
+fn main() -> i64:
+    var s = 0
+    for i in 0..200000:
+        s = s + i
+    print "{s}"
+    0
+"""
+
+val TRAIT_ARRAY_AND_COPY_SRC = """
+trait Area:
+    fn area() -> i64
+
+struct Sq:
+    s: i64
+
+class Re:
+    a: i64
+    b: i64
+
+impl Area for Sq:
+    fn area() -> i64: self.s * self.s
+
+impl Area for Re:
+    fn area() -> i64: self.a * self.b
+
+fn main() -> i64:
+    val a: Area = Sq(s: 3)
+    val sq = Sq(s: 4)
+    val re = Re(a: 2, b: 5)
+    var acc = 0
+    for i in 0..200000:
+        val xs: [Area] = [a, a]
+        val ys: [Area] = [sq, sq]
+        val zs: [Area] = [re, re]
+        val b: Area = a
+        acc = acc + xs.len() + ys.len() + zs.len() + b.area()
+    re.a = 7
+    print "{acc} {a.area()} {sq.s} {re.area()}"
+    0
+"""
+
+val TRAIT_VIA_AND_LOCAL_SRC = """
+trait Add:
+    fn add(i: i64) -> i64
+
+struct Base:
+    base: i64
+
+impl Add for Base:
+    fn add(i: i64) -> i64: self.base + i
+
+fn via(r: Add, i: i64) -> i64:
+    r.add(i)
+
+fn main() -> i64:
+    var s1 = 0
+    var s2 = 0
+    for i in 0..200000:
+        s1 = s1 + via(Base(base: 1), i)
+        val t: Add = Base(base: 2)
+        s2 = s2 + t.add(i)
+    print "{s1} {s2}"
+    0
+"""
+
+describe "native trait object copy reclaim (repro)":
+    if host_os() == "linux":
+        it "frees trait-object array copies, local copies, coercions, and borrowing trait calls with flat RSS":
+            val (erc, erss, eout) = run_rss_case("w4p_repro_tr_empty", EMPTY_200K_SRC)
+            expect(erc).to_equal(0)
+            expect(eout).to_equal("19999900000")
+            expect(erss).to_be_greater_than(0)
+
+            val (arc, arss, aout) = run_rss_case("w4p_repro_tr_arr_copy", TRAIT_ARRAY_AND_COPY_SRC)
+            expect(arc).to_equal(0)
+            expect(aout).to_equal("3000000 9 4 35")
+            expect(arss - erss).to_be_less_than(8192)
+
+            val (vrc, vrss, vout) = run_rss_case("w4p_repro_tr_via_local", TRAIT_VIA_AND_LOCAL_SRC)
+            expect(vrc).to_equal(0)
+            expect(vout).to_equal("20000100000 20000300000")
+            expect(vrss - erss).to_be_less_than(8192)
+    else:
+        it "skips Linux /usr/bin/time native RSS check on non-Linux host":
+            expect(host_os() != "linux").to_equal(true)
