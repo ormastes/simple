@@ -198,9 +198,7 @@ function simpleGestureReplies(root, dir, frames) {
   return new Promise((resolve, reject) => {
     execFile(process.env.SIMPLE_BIN || '', ['run', script, framesPath], {
       cwd: root,
-      // The JIT loses widget properties here:
-      // bug jit_ui_session_widget_props_read_back_empty_2026-12-23.
-      env: { ...process.env, SIMPLE_LIB: path.join(root, 'src'), SIMPLE_EXECUTION_MODE: 'interpret' },
+      env: { ...process.env, SIMPLE_LIB: path.join(root, 'src') },
       timeout: 120000,
       maxBuffer: 16 * 1024 * 1024
     }, (error, stdout) => {
