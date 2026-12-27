@@ -1,6 +1,6 @@
 # The memory cost of the summary re-parse isolation is not measured on a Stage 2
 
-- Status: open
+- Status: closed (fixed; measured and inspected on Stage 2 `rc.86` 2026-12-27 — see `doc/08_tracking/evidence/wave4q_stage2_compiler_verification_2026-12-27.md`)
 - Severity: P3
 - Source: the closed row `stage2_parse_shard_segv_named_type_find_2026-11-13`, sections "Native-only risks" and "Memory"
 
