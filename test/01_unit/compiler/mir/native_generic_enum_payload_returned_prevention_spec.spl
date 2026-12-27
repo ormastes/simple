@@ -1,0 +1,80 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Generic enum payload ABI prevention across Err arms, floats, forwarding, and records (native)
+
+Prevention for `native_generic_enum_payload_returned_undecoded_2026-12-23`:
+Verifies Err-arm generic extraction, float arithmetic inside generic enum
+matches, caller-side arithmetic on `res_ok(Ok(2.5))`, generic-to-generic
+forwarding (no double-boxing), bool/text/record payloads, and integer arm
+matching inside generic bodies.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val GENERIC_ENUM_PAYLOAD_PREV_PROGRAM = r"""struct Pt:
+    x: i64
+    y: i64
+
+enum Hold<T>:
+    Full(T)
+    Empty
+
+fn res_ok<T, E>(r: Result<T, E>) -> T:
+    match r:
+        case Ok(x): x
+        case Err(_): panic("err")
+
+fn res_err<T, E>(r: Result<T, E>) -> E:
+    match r:
+        case Ok(_): panic("ok")
+        case Err(e): e
+
+fn hold_dbl<T>(h: Hold<T>, d: T) -> T:
+    match h:
+        case Full(x): x + x
+        case Empty: d
+
+fn hold_or<T>(h: Hold<T>, d: T) -> T:
+    match h:
+        case Full(x): x
+        case Empty: d
+
+fn forward_hold<T>(x: T) -> T:
+    hold_or(Hold.Full(x), x)
+
+fn match_seven<T>(h: Hold<T>) -> text:
+    match h:
+        case Full(x):
+            match x:
+                case 7: "seven"
+                case _: "other"
+        case Empty: "empty"
+
+fn main() -> i64:
+    val rf: Result<f64, text> = Ok(2.5)
+    val re_i: Result<text, i64> = Err(42)
+    val re_f: Result<text, f64> = Err(3.5)
+    val hf: Hold<f64> = Hold.Full(1.5)
+    val hb: Hold<bool> = Hold.Full(true)
+    val ht: Hold<text> = Hold.Full("ok")
+    val hp: Hold<Pt> = Hold.Full(Pt(x: 4, y: 5))
+    val sum_f: f64 = res_ok(rf) + 1.0
+    val p_got = hold_or(hp, Pt(x: 0, y: 0))
+    print "sum:{sum_f} err:{res_err(re_i)} {res_err(re_f)} dbl_f:{hold_dbl(hf, 0.0)}"
+    print "fwd:{forward_hold(19)} {forward_hold(4.5)} bt:{hold_or(hb, false)} {hold_or(ht, "no")} pt:{p_got.x},{p_got.y}"
+    print "m7:{match_seven(Hold.Full(7))} {match_seven(Hold.Full(56))}"
+    0
+"""
+
+describe "Generic enum payload uniform tagged ABI (prevention, native)":
+    if host_os() != "linux":
+        skip("handles Err arms, float ops, forwarding, records, and integer match arms", "the link line uses Linux linker flags")
+    else:
+        it "handles Err arms, float ops, forwarding, records, and integer match arms":
+            step("Compile and execute all prevention shapes natively")
+            val out = native_program_output(GENERIC_ENUM_PAYLOAD_PREV_PROGRAM, "generic_enum_payload_prev")
+            expect(out.trim()).to_equal("sum:3.5 err:42 3.5 dbl_f:3.0\nfwd:19 4.5 bt:true ok pt:4,5\nm7:seven other")

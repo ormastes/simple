@@ -1,0 +1,62 @@
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Generic class local of T field or param prevention (native)
+
+Prevention for `native_generic_class_local_of_field_times_eight_2026-12-26`:
+Covers mutable reassignment (`var v = self.held; v = d`), f64/bool/record
+instantiations, `Any`-typed locals inside generic class methods (which must
+still box), and sibling generic structs (which keep tagged `T` words).
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val CLASS_LOCAL_PREVENTION_PROGRAM = r"""struct Pt:
+    x: i64
+    y: i64
+
+class Cell<T>:
+    held: T
+
+impl Cell<T>:
+    fn reassign_local(d: T) -> T?:
+        var v = self.held
+        v = d
+        Some(v)
+
+    fn any_local_works() -> text:
+        val a: Any = 42
+        "{a}"
+
+struct Box<T>:
+    held: T
+
+impl Box<T>:
+    fn get_local() -> T:
+        val v = self.held
+        v
+
+fn main() -> i64:
+    val ci = Cell<i64>(held: 8)
+    val cf = Cell<f64>(held: 1.5)
+    val cb = Cell<bool>(held: true)
+    val ct = Cell<text>(held: "a")
+    val cp = Cell<Pt>(held: Pt(x: 3, y: 4))
+    val p_out = cp.reassign_local(Pt(x: 7, y: 9)) ?? Pt(x: 0, y: 0)
+    val bi = Box<i64>(held: 12)
+    print "c:{ci.reassign_local(9) ?? -1} {cf.reassign_local(2.5) ?? 0.0} {cb.reassign_local(false) ?? true} {ct.reassign_local("ok") ?? "no"} {p_out.x},{p_out.y}"
+    print "any:{ci.any_local_works()} box:{bi.get_local()}"
+    0
+"""
+
+describe "Generic class local of T field or param (prevention, native)":
+    if host_os() != "linux":
+        skip("keeps reassigned T locals raw while preserving Any and generic struct boxing", "the link line uses Linux linker flags")
+    else:
+        it "keeps reassigned T locals raw while preserving Any and generic struct boxing":
+            step("Compile and run reassignment, f64/bool/text/struct, Any local, and generic struct cases natively")
+            val out = native_program_output(CLASS_LOCAL_PREVENTION_PROGRAM, "class_local_of_field_prev")
+            expect(out.trim()).to_equal("c:9 2.5 false ok 7,9\nany:42 box:12")

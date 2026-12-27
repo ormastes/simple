@@ -2693,12 +2693,24 @@ impl MirLowering:
         var proven = match expression.kind:
             case HirExprKind.TupleLit(_): true
             case _: false
+        var declared_tuple_arity = 0
+        var found_tuple_hir: HirType? = None
         if not proven:
-            if val declared = self.receiver_declared_or_result_type(expression, local):
-                match declared.kind:
-                    case HirTypeKind.Tuple(_): proven = true
+            if val found_declared = self.receiver_declared_or_result_type(expression, local):
+                match found_declared.kind:
+                    case HirTypeKind.Tuple(elements):
+                        proven = true
+                        declared_tuple_arity = elements.len()
+                        found_tuple_hir = Some(found_declared)
                     case HirTypeKind.Infer(_, _): ()
                     case _: return 0
+            elif val fallback_declared = self.enum_match_expr_type(expression):
+                match fallback_declared.kind:
+                    case HirTypeKind.Tuple(elements):
+                        proven = true
+                        declared_tuple_arity = elements.len()
+                        found_tuple_hir = Some(fallback_declared)
+                    case _: ()
         if val type_ = self.local_mir_type_of(local):
             match type_.kind:
                 case MirTypeKind.Tuple(members):
@@ -2707,6 +2719,11 @@ impl MirLowering:
                     match first.kind:
                         case MirTypeKind.Bool | MirTypeKind.Ptr(_, _): return if proven: members.len() else: 0
                         case _: return members.len()
+                case MirTypeKind.I64:
+                    if proven and declared_tuple_arity > 0:
+                        if val ft = found_tuple_hir:
+                            self.remember_local_hir_type(local.id, ft, 0, 0)
+                        return declared_tuple_arity
                 case _: ()
         0
 
@@ -2770,6 +2787,17 @@ impl MirLowering:
             var operand = operands[i]
             if val payload_type = optionals[i]:
                 operand = self.recover_optional_tuple_payload(self.option_payload_or_self(operand), payload_type)
+            else:
+                val op_mir = self.local_mir_type_of(operand) ?? MirType.unit()
+                if op_mir.kind == MirTypeKind.I64:
+                    if val hir_tuple = self.find_local_hir_type(operand.id):
+                        match hir_tuple.kind:
+                            case HirTypeKind.Tuple(elems):
+                                if elems.len() > 0:
+                                    val tuple_mir = self.wrapper_owned_native_tuple_payload_type(hir_tuple) ?? (self.result_try_tuple_payload_type(hir_tuple) ?? self.lower_type(hir_tuple))
+                                    operand = self.recover_result_tuple_payload(operand, tuple_mir)
+                                    self.remember_local_hir_type(operand.id, hir_tuple, 0, 0)
+                            case _: ()
             val symbol = self.symbols.define("__tuple_eq", SymbolKind.Variable, None, span, Visibility.Private, false, None)
             self.bind_local(symbol.id, operand)
             sides.push(HirExpr(kind: HirExprKind.Var(symbol), has_type_: false, type_: unknown, span: span))
