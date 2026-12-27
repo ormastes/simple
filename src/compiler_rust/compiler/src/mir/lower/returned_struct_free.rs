@@ -4194,18 +4194,65 @@ pub(super) fn array_literal_param_moves(
     let Some(leaves) = super::array_move::return_leaves(&def.body) else {
         return moves;
     };
-    let mut deferred_body = has_defer(&def.body) || def.has_suspension;
-    visit_exprs(&def.body, &mut |e| {
-        if matches!(
-            e.kind,
+    fn has_deferred_expr(e: &HirExpr) -> bool {
+        match &e.kind {
             HirExprKind::Lambda { .. }
-                | HirExprKind::GeneratorCreate { .. }
-                | HirExprKind::FutureCreate { .. }
-                | HirExprKind::ActorSpawn { .. }
-        ) {
-            deferred_body = true;
+            | HirExprKind::GeneratorCreate { .. }
+            | HirExprKind::FutureCreate { .. }
+            | HirExprKind::ActorSpawn { .. } => true,
+            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+                stmts.iter().any(has_deferred_stmt)
+            }
+            HirExprKind::LetIn { value, body, .. } => {
+                has_deferred_expr(value) || has_deferred_expr(body)
+            }
+            _ => {
+                let mut children = Vec::new();
+                expr_children(e, &mut children);
+                children.into_iter().any(has_deferred_expr)
+            }
         }
-    });
+    }
+    fn has_deferred_stmt(stmt: &HirStmt) -> bool {
+        match stmt {
+            HirStmt::Defer { .. } => true,
+            HirStmt::If {
+                condition,
+                then_block,
+                else_block,
+                ..
+            } => {
+                has_deferred_expr(condition)
+                    || then_block.iter().any(has_deferred_stmt)
+                    || else_block
+                        .as_ref()
+                        .is_some_and(|b| b.iter().any(has_deferred_stmt))
+            }
+            HirStmt::While {
+                condition,
+                invariants,
+                body,
+                ..
+            } => {
+                has_deferred_expr(condition)
+                    || invariants.iter().any(|c| has_deferred_expr(&c.condition))
+                    || body.iter().any(has_deferred_stmt)
+            }
+            HirStmt::Loop { body, .. } => body.iter().any(has_deferred_stmt),
+            HirStmt::For {
+                iterable,
+                invariants,
+                body,
+                ..
+            } => {
+                has_deferred_expr(iterable)
+                    || invariants.iter().any(|c| has_deferred_expr(&c.condition))
+                    || body.iter().any(has_deferred_stmt)
+            }
+            _ => stmt_direct_exprs(stmt).into_iter().any(has_deferred_expr),
+        }
+    }
+    let deferred_body = def.has_suspension || def.body.iter().any(has_deferred_stmt);
     if deferred_body {
         return moves;
     }
@@ -4226,12 +4273,7 @@ pub(super) fn array_literal_param_moves(
             for el in elems {
                 count(el, i, &mut in_literal);
             }
-            let mut in_body = 0;
-            visit_exprs(&def.body, &mut |e| {
-                if matches!(e.kind, HirExprKind::Local(idx) if idx == i) {
-                    in_body += 1;
-                }
-            });
+            let in_body: usize = def.body.iter().map(|s| count_mentions_stmt(s, i)).sum();
             let last = elems.iter().rposition(|el| {
                 let mut n = 0;
                 count(el, i, &mut n);
@@ -5846,4 +5888,141 @@ fn collect_stmt_temp_structs(
         plan,
     };
     walk.walk_list(&func.body);
+}
+
+#[cfg(test)]
+mod array_literal_param_moves_tests {
+    use super::*;
+    use crate::hir::{ConcurrencyMode, HirContractClause, LocalVar};
+    use simple_parser::ast::{Mutability, Visibility};
+
+    fn make_func(param_ty: TypeId, body: Vec<HirStmt>) -> HirFunction {
+        HirFunction {
+            name: "f".to_string(),
+            span: None,
+            params: vec![LocalVar {
+                name: "x".to_string(),
+                ty: param_ty,
+                type_name_hint: None,
+                trait_dispatch_owner: None,
+                mutability: Mutability::Immutable,
+                borrowed_mut: false,
+                inject: false,
+                is_ghost: false,
+            }],
+            locals: vec![],
+            return_type: TypeId::ANY,
+            body,
+            visibility: Visibility::Public,
+            contract: None,
+            is_pure: false,
+            inject: false,
+            concurrency_mode: ConcurrencyMode::Actor,
+            module_path: String::new(),
+            attributes: vec![],
+            effects: vec![],
+            layout_hint: None,
+            verification_mode: Default::default(),
+            is_ghost: false,
+            is_sync: false,
+            has_suspension: false,
+            generic_params: vec![],
+            generic_bounds: vec![],
+        }
+    }
+
+    #[test]
+    fn array_literal_param_moves_counts_while_invariants_symmetrically_and_rejects_invariant_lambda() {
+        let struct_ty = TypeId::ANY;
+        let x = HirExpr {
+            kind: HirExprKind::Local(0),
+            ty: struct_ty,
+        };
+        let false_lit = HirExpr {
+            kind: HirExprKind::Bool(false),
+            ty: TypeId::BOOL,
+        };
+
+        // Case A: `x` used outside the literal AND also inside a `While` invariant
+        // nested in an `UnsafeBlock` element of the returned array literal.
+        // Symmetric counting sees in_body == 3 > in_literal == 2 and rejects the move.
+        let unsafe_with_inv = HirExpr {
+            kind: HirExprKind::UnsafeBlock {
+                statements: vec![HirStmt::While {
+                    condition: false_lit.clone(),
+                    invariants: vec![HirContractClause {
+                        condition: x.clone(),
+                        message: None,
+                    }],
+                    body: vec![],
+                    simd_requested: false,
+                    span: None,
+                }],
+                capabilities: vec![],
+            },
+            ty: TypeId::I64,
+        };
+        let func_outside_and_inv = make_func(
+            struct_ty,
+            vec![
+                HirStmt::Expr(x.clone()),
+                HirStmt::Return(Some(HirExpr {
+                    kind: HirExprKind::Array(vec![unsafe_with_inv, x.clone()]),
+                    ty: TypeId::ANY,
+                })),
+            ],
+        );
+        let moves_a = array_literal_param_moves(&func_outside_and_inv, &|i| i == 0);
+        assert!(
+            moves_a.is_empty(),
+            "outside mention + invariant mention in literal must not falsely equalize counts"
+        );
+
+        // Case B: a `Lambda` inside an outside `While` invariant capturing `x`
+        // must trip `deferred_body` (and count `in_body > in_literal`) and reject moving `[x]`.
+        let inv_lambda = HirExpr {
+            kind: HirExprKind::Lambda {
+                params: vec![],
+                body: Box::new(x.clone()),
+                captures: vec![0],
+                param_local_indices: vec![],
+            },
+            ty: TypeId::ANY,
+        };
+        let func_inv_lambda = make_func(
+            struct_ty,
+            vec![
+                HirStmt::While {
+                    condition: false_lit,
+                    invariants: vec![HirContractClause {
+                        condition: inv_lambda,
+                        message: None,
+                    }],
+                    body: vec![],
+                    simd_requested: false,
+                    span: None,
+                },
+                HirStmt::Return(Some(HirExpr {
+                    kind: HirExprKind::Array(vec![x.clone()]),
+                    ty: TypeId::ANY,
+                })),
+            ],
+        );
+        let moves_b = array_literal_param_moves(&func_inv_lambda, &|i| i == 0);
+        assert!(
+            moves_b.is_empty(),
+            "lambda inside While invariant must inhibit array_literal_param_moves"
+        );
+
+        // Case C (positive control): `[x, x]` with no outside mentions moves the last element.
+        let func_pair = make_func(
+            struct_ty,
+            vec![HirStmt::Return(Some(HirExpr {
+                kind: HirExprKind::Array(vec![x.clone(), x]),
+                ty: TypeId::ANY,
+            }))],
+        );
+        let moves_c = array_literal_param_moves(&func_pair, &|i| i == 0);
+        assert_eq!(moves_c.len(), 1, "clean [x, x] return must still move last element");
+    }
 }
