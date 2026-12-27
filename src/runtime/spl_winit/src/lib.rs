@@ -355,6 +355,8 @@ struct WindowSlot {
     committed: Vec<u32>,
     committed_w: u32,
     committed_h: u32,
+    frame_mode: FrameMode,
+    chrome_hit_map: ChromeHitMap,
 }
 
 const MAX_DAMAGE_HISTORY: usize = 8;
@@ -401,6 +403,604 @@ fn csd_enabled_from_value(val: Option<&str>) -> bool {
         }
         // Unset resolves to `auto` -> default native host frame ownership.
         None => false,
+    }
+}
+
+// ============================================================================
+// UI-04 Cross-Platform Frame Adapter, Capabilities & ChromeHitMap Contract
+// ============================================================================
+
+pub const FRAME_CAP_API_VERSION: u32 = 1;
+pub const FRAME_CAP_FLAG_INTEGRATED_TITLEBAR: i32 = 1 << 0;
+pub const FRAME_CAP_FLAG_NATIVE_DRAG: i32 = 1 << 1;
+pub const FRAME_CAP_FLAG_NATIVE_RESIZE: i32 = 1 << 2;
+pub const FRAME_CAP_FLAG_REQUIRES_CSD: i32 = 1 << 3;
+pub const FRAME_CAP_FLAG_XDG_DECORATION: i32 = 1 << 4;
+pub const FRAME_CAP_FLAG_EWMH_MOVERESIZE: i32 = 1 << 5;
+const MAX_CHROME_HIT_RECTS: usize = 512;
+
+/// Outer window frame ownership mode (Section 6 of Simple UI cross-platform plan).
+#[repr(i64)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FrameMode {
+    #[default]
+    Auto = 0,
+    Native = 1,
+    Integrated = 2,
+    Client = 3,
+    None = 4,
+}
+
+impl FrameMode {
+    pub fn from_code(code: i64) -> Option<Self> {
+        match code {
+            0 => Some(Self::Auto),
+            1 => Some(Self::Native),
+            2 => Some(Self::Integrated),
+            3 => Some(Self::Client),
+            4 => Some(Self::None),
+            _ => Option::None,
+        }
+    }
+
+    pub fn to_code(self) -> i64 {
+        self as i64
+    }
+}
+
+/// Host-reported frame capabilities, mandatory exclusions, and confirmed frame mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostFrameCapabilities {
+    pub api_version: u32,
+    pub surface_kind: i64,
+    pub supports_integrated_titlebar: bool,
+    pub supports_native_drag: bool,
+    pub supports_native_resize: bool,
+    pub supports_xdg_decoration: bool,
+    pub supports_ewmh_moveresize: bool,
+    pub requires_client_decorations: bool,
+    pub confirmed_frame_mode: FrameMode,
+    pub left_reserved_px: u32,
+    pub right_reserved_px: u32,
+    pub top_reserved_px: u32,
+}
+
+impl HostFrameCapabilities {
+    pub fn flags_bitmask(&self) -> i32 {
+        let mut flags = 0_i32;
+        if self.supports_integrated_titlebar {
+            flags |= FRAME_CAP_FLAG_INTEGRATED_TITLEBAR;
+        }
+        if self.supports_native_drag {
+            flags |= FRAME_CAP_FLAG_NATIVE_DRAG;
+        }
+        if self.supports_native_resize {
+            flags |= FRAME_CAP_FLAG_NATIVE_RESIZE;
+        }
+        if self.requires_client_decorations {
+            flags |= FRAME_CAP_FLAG_REQUIRES_CSD;
+        }
+        if self.supports_xdg_decoration {
+            flags |= FRAME_CAP_FLAG_XDG_DECORATION;
+        }
+        if self.supports_ewmh_moveresize {
+            flags |= FRAME_CAP_FLAG_EWMH_MOVERESIZE;
+        }
+        flags
+    }
+}
+
+/// Resolve outer window `FrameMode` deterministically:
+/// - Explicit `Native`, `Client`, `None` are honored directly.
+/// - Explicit `Integrated` falls back cleanly to `Native` when the host does not support
+///   an integrated titlebar extension area.
+/// - `Auto` honors legacy `SIMPLE_GUI_CSD=0` (`Native`) and `=1` (`Client`), else uses
+///   `Client` only when a Wayland compositor requires client decorations, `Integrated`
+///   when header controls exist on a qualified host (macOS/Win32), or `Native` by default.
+pub fn resolve_frame_mode(
+    requested: FrameMode,
+    has_header_controls: bool,
+    supports_integrated: bool,
+    requires_client_decorations: bool,
+    env_csd: Option<&str>,
+) -> FrameMode {
+    match requested {
+        FrameMode::Native => FrameMode::Native,
+        FrameMode::Client => FrameMode::Client,
+        FrameMode::None => FrameMode::None,
+        FrameMode::Integrated => {
+            if supports_integrated {
+                FrameMode::Integrated
+            } else {
+                FrameMode::Native
+            }
+        }
+        FrameMode::Auto => {
+            if let Some(raw) = env_csd {
+                let norm = raw.trim();
+                if norm == "0"
+                    || norm.eq_ignore_ascii_case("false")
+                    || norm.eq_ignore_ascii_case("off")
+                {
+                    return FrameMode::Native;
+                }
+                if norm == "1"
+                    || norm.eq_ignore_ascii_case("true")
+                    || norm.eq_ignore_ascii_case("on")
+                {
+                    return FrameMode::Client;
+                }
+            }
+            if requires_client_decorations {
+                FrameMode::Client
+            } else if has_header_controls && supports_integrated {
+                FrameMode::Integrated
+            } else {
+                FrameMode::Native
+            }
+        }
+    }
+}
+
+/// Compute `HostFrameCapabilities` for a native surface kind and host state.
+pub fn query_surface_frame_capabilities(
+    surface_kind: i64,
+    requested: FrameMode,
+    has_header_controls: bool,
+    wayland_xdg_decoration: bool,
+    wayland_server_decorated: bool,
+    env_csd: Option<&str>,
+    scale_factor: f64,
+    macos_traffic_light_px: Option<u32>,
+) -> HostFrameCapabilities {
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+    let is_macos = surface_kind == SURFACE_KIND_APPKIT;
+    let is_win32 = surface_kind == SURFACE_KIND_WIN32;
+    let is_wayland = surface_kind == SURFACE_KIND_WAYLAND;
+    let is_x11 = surface_kind == SURFACE_KIND_XLIB;
+
+    let supports_integrated = is_macos || is_win32;
+    let supports_xdg_decoration = is_wayland && wayland_xdg_decoration;
+    let supports_ewmh_moveresize = is_x11;
+    let requires_csd = is_wayland && !wayland_server_decorated;
+    let confirmed = resolve_frame_mode(
+        requested,
+        has_header_controls,
+        supports_integrated,
+        requires_csd,
+        env_csd,
+    );
+
+    let host_owns_buttons = matches!(confirmed, FrameMode::Native | FrameMode::Integrated);
+    let left_reserved_px = if is_macos && host_owns_buttons {
+        macos_traffic_light_px.unwrap_or_else(|| (80.0 * scale).round() as u32)
+    } else {
+        0
+    };
+    let right_reserved_px = if is_win32 && host_owns_buttons {
+        (138.0 * scale).round() as u32
+    } else {
+        0
+    };
+
+    HostFrameCapabilities {
+        api_version: FRAME_CAP_API_VERSION,
+        surface_kind,
+        supports_integrated_titlebar: supports_integrated,
+        supports_native_drag: is_macos || is_win32 || is_wayland || is_x11,
+        supports_native_resize: is_macos || is_win32 || is_wayland || is_x11,
+        supports_xdg_decoration,
+        supports_ewmh_moveresize,
+        requires_client_decorations: requires_csd,
+        confirmed_frame_mode: confirmed,
+        left_reserved_px,
+        right_reserved_px,
+        top_reserved_px: 0,
+    }
+}
+
+/// Canonical hit-routing zones shared across Pure-Simple chrome, Win32 `WM_NCHITTEST`,
+/// Wayland `xdg_toplevel` move/resize, X11 EWMH `_NET_WM_MOVERESIZE`, and macOS titlebars.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TitleBarHitZone {
+    Client,
+    Caption,
+    Close,
+    Minimize,
+    Maximize,
+    ResizeEdge(u8),
+    InteractiveWidget,
+}
+
+impl TitleBarHitZone {
+    pub fn from_wire_code(code: i32) -> Option<Self> {
+        match code {
+            0 => Some(Self::Client),
+            1 => Some(Self::Caption),
+            2 => Some(Self::Close),
+            3 => Some(Self::Minimize),
+            4 => Some(Self::Maximize),
+            5 => Some(Self::InteractiveWidget),
+            101..=108 => Some(Self::ResizeEdge((code - 100) as u8)),
+            _ => Option::None,
+        }
+    }
+
+    pub fn to_wire_code(self) -> i64 {
+        match self {
+            Self::Client => 0,
+            Self::Caption => 1,
+            Self::Close => 2,
+            Self::Minimize => 3,
+            Self::Maximize => 4,
+            Self::InteractiveWidget => 5,
+            Self::ResizeEdge(dir) => 100 + i64::from(dir),
+        }
+    }
+}
+
+/// Half-open `[x, x + width) x [y, y + height)` rectangle in window surface pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChromeHitRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl ChromeHitRect {
+    pub const fn new(x: i32, y: i32, width: i32, height: i32) -> Self {
+        Self { x, y, width, height }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.width <= 0 || self.height <= 0
+    }
+
+    pub fn right(&self) -> i64 {
+        i64::from(self.x) + i64::from(self.width)
+    }
+
+    pub fn bottom(&self) -> i64 {
+        i64::from(self.y) + i64::from(self.height)
+    }
+
+    pub fn contains(&self, px: i32, py: i32) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        let px64 = i64::from(px);
+        let py64 = i64::from(py);
+        px64 >= i64::from(self.x)
+            && px64 < self.right()
+            && py64 >= i64::from(self.y)
+            && py64 < self.bottom()
+    }
+
+    pub fn intersects(&self, other: &Self) -> bool {
+        if self.is_empty() || other.is_empty() {
+            return false;
+        }
+        i64::from(self.x) < other.right()
+            && i64::from(other.x) < self.right()
+            && i64::from(self.y) < other.bottom()
+            && i64::from(other.y) < self.bottom()
+    }
+
+    /// Exact 2D half-open subtraction `self \ blocker` producing up to 4 disjoint rects.
+    pub fn subtract(&self, blocker: &Self) -> Vec<Self> {
+        if self.is_empty() {
+            return Vec::new();
+        }
+        if !self.intersects(blocker) {
+            return vec![*self];
+        }
+        let ax0 = i64::from(self.x);
+        let ay0 = i64::from(self.y);
+        let ax1 = self.right();
+        let ay1 = self.bottom();
+
+        let ix0 = ax0.max(i64::from(blocker.x));
+        let iy0 = ay0.max(i64::from(blocker.y));
+        let ix1 = ax1.min(blocker.right());
+        let iy1 = ay1.min(blocker.bottom());
+
+        let mut pieces = Vec::with_capacity(4);
+        // Top band above intersection
+        if iy0 > ay0 {
+            pieces.push(Self::new(
+                ax0 as i32,
+                ay0 as i32,
+                (ax1 - ax0) as i32,
+                (iy0 - ay0) as i32,
+            ));
+        }
+        // Bottom band below intersection
+        if iy1 < ay1 {
+            pieces.push(Self::new(
+                ax0 as i32,
+                iy1 as i32,
+                (ax1 - ax0) as i32,
+                (ay1 - iy1) as i32,
+            ));
+        }
+        // Middle-left band
+        if ix0 > ax0 && iy1 > iy0 {
+            pieces.push(Self::new(
+                ax0 as i32,
+                iy0 as i32,
+                (ix0 - ax0) as i32,
+                (iy1 - iy0) as i32,
+            ));
+        }
+        // Middle-right band
+        if ix1 < ax1 && iy1 > iy0 {
+            pieces.push(Self::new(
+                ix1 as i32,
+                iy0 as i32,
+                (ax1 - ix1) as i32,
+                (iy1 - iy0) as i32,
+            ));
+        }
+        pieces
+    }
+}
+
+/// Authoritative title-bar & resize hit-map for a window frame revision.
+///
+/// Precedence order is strictly deterministic:
+///   1. Reserved host / client caption buttons (`Close`, `Minimize`, `Maximize`)
+///   2. Interactive (and disabled-but-visible) header widgets (`InteractiveWidget`)
+///   3. Resize edges (`ResizeEdge(1..=8)`)
+///   4. Sanitized blank drag caption rectangles (`Caption`)
+///   5. Client content area (`Client`)
+///
+/// Construction carves every caption button, interactive widget, and resize edge
+/// out of `drag_caption_rects` so interactive widgets and drag caption have ZERO overlap.
+#[derive(Debug, Clone, Default)]
+pub struct ChromeHitMap {
+    pub revision: i64,
+    pub frame_mode: FrameMode,
+    pub caption_buttons: Vec<(TitleBarHitZone, ChromeHitRect)>,
+    pub interactive_widgets: Vec<ChromeHitRect>,
+    pub resize_edges: Vec<(u8, ChromeHitRect)>,
+    pub drag_caption_rects: Vec<ChromeHitRect>,
+}
+
+impl ChromeHitMap {
+    pub fn from_entries(
+        revision: i64,
+        frame_mode: FrameMode,
+        entries: &[(TitleBarHitZone, ChromeHitRect)],
+    ) -> Self {
+        let mut caption_buttons = Vec::new();
+        let mut interactive_widgets = Vec::new();
+        let mut resize_edges = Vec::new();
+        let mut raw_drag_rects = Vec::new();
+
+        for &(zone, rect) in entries {
+            if rect.is_empty() {
+                continue;
+            }
+            match zone {
+                TitleBarHitZone::Close
+                | TitleBarHitZone::Minimize
+                | TitleBarHitZone::Maximize => caption_buttons.push((zone, rect)),
+                TitleBarHitZone::InteractiveWidget => interactive_widgets.push(rect),
+                TitleBarHitZone::ResizeEdge(dir) if (1..=8).contains(&dir) => {
+                    resize_edges.push((dir, rect));
+                }
+                TitleBarHitZone::Caption => raw_drag_rects.push(rect),
+                TitleBarHitZone::Client | TitleBarHitZone::ResizeEdge(_) => {}
+            }
+        }
+
+        // Subtract every non-drag blocker from drag_caption_rects so ZERO overlap can exist.
+        let mut blockers = Vec::with_capacity(
+            caption_buttons.len() + interactive_widgets.len() + resize_edges.len(),
+        );
+        for &(_, r) in &caption_buttons {
+            blockers.push(r);
+        }
+        blockers.extend_from_slice(&interactive_widgets);
+        for &(_, r) in &resize_edges {
+            blockers.push(r);
+        }
+
+        let mut sanitized_drag = raw_drag_rects;
+        for blocker in &blockers {
+            let mut next = Vec::with_capacity(sanitized_drag.len());
+            for drag_r in &sanitized_drag {
+                next.extend(drag_r.subtract(blocker));
+            }
+            sanitized_drag = next;
+        }
+
+        Self {
+            revision,
+            frame_mode,
+            caption_buttons,
+            interactive_widgets,
+            resize_edges,
+            drag_caption_rects: sanitized_drag,
+        }
+    }
+
+    pub fn hit_test(&self, px: i32, py: i32) -> TitleBarHitZone {
+        for &(zone, rect) in &self.caption_buttons {
+            if rect.contains(px, py) {
+                return zone;
+            }
+        }
+        for rect in &self.interactive_widgets {
+            if rect.contains(px, py) {
+                return TitleBarHitZone::InteractiveWidget;
+            }
+        }
+        for &(dir, rect) in &self.resize_edges {
+            if rect.contains(px, py) {
+                return TitleBarHitZone::ResizeEdge(dir);
+            }
+        }
+        for rect in &self.drag_caption_rects {
+            if rect.contains(px, py) {
+                return TitleBarHitZone::Caption;
+            }
+        }
+        TitleBarHitZone::Client
+    }
+
+    /// Verify invariant: zero intersection between `drag_caption_rects` and any
+    /// interactive widget, caption button, or resize edge.
+    pub fn verify_zero_overlap(&self) -> bool {
+        for drag in &self.drag_caption_rects {
+            for (_, btn) in &self.caption_buttons {
+                if drag.intersects(btn) {
+                    return false;
+                }
+            }
+            for widget in &self.interactive_widgets {
+                if drag.intersects(widget) {
+                    return false;
+                }
+            }
+            for (_, edge) in &self.resize_edges {
+                if drag.intersects(edge) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+// ---- Win32 WM_NCHITTEST / DwmDefWindowProc hit-zone adapter -----------------
+pub const WIN32_HTCLIENT: i32 = 1;
+pub const WIN32_HTCAPTION: i32 = 2;
+pub const WIN32_HTMINBUTTON: i32 = 8;
+pub const WIN32_HTMAXBUTTON: i32 = 9;
+pub const WIN32_HTLEFT: i32 = 10;
+pub const WIN32_HTRIGHT: i32 = 11;
+pub const WIN32_HTTOP: i32 = 12;
+pub const WIN32_HTTOPLEFT: i32 = 13;
+pub const WIN32_HTTOPRIGHT: i32 = 14;
+pub const WIN32_HTBOTTOM: i32 = 15;
+pub const WIN32_HTBOTTOMLEFT: i32 = 16;
+pub const WIN32_HTBOTTOMRIGHT: i32 = 17;
+pub const WIN32_HTCLOSE: i32 = 20;
+
+pub fn win32_nchittest_from_zone(zone: TitleBarHitZone) -> i32 {
+    match zone {
+        TitleBarHitZone::Client | TitleBarHitZone::InteractiveWidget => WIN32_HTCLIENT,
+        TitleBarHitZone::Caption => WIN32_HTCAPTION,
+        TitleBarHitZone::Minimize => WIN32_HTMINBUTTON,
+        TitleBarHitZone::Maximize => WIN32_HTMAXBUTTON,
+        TitleBarHitZone::Close => WIN32_HTCLOSE,
+        TitleBarHitZone::ResizeEdge(1) => WIN32_HTTOP,
+        TitleBarHitZone::ResizeEdge(2) => WIN32_HTBOTTOM,
+        TitleBarHitZone::ResizeEdge(3) => WIN32_HTRIGHT,
+        TitleBarHitZone::ResizeEdge(4) => WIN32_HTLEFT,
+        TitleBarHitZone::ResizeEdge(5) => WIN32_HTTOPRIGHT,
+        TitleBarHitZone::ResizeEdge(6) => WIN32_HTTOPLEFT,
+        TitleBarHitZone::ResizeEdge(7) => WIN32_HTBOTTOMRIGHT,
+        TitleBarHitZone::ResizeEdge(8) => WIN32_HTBOTTOMLEFT,
+        TitleBarHitZone::ResizeEdge(_) => WIN32_HTCLIENT,
+    }
+}
+
+/// Resolve a Win32 `WM_NCHITTEST` query: `DwmDefWindowProc` hits (native caption
+/// buttons / Snap layout hover) win first; remaining points consult `ChromeHitMap`
+/// so interactive header widgets receive `HTCLIENT` rather than `HTCAPTION`.
+pub fn resolve_win32_nchittest(
+    dwm_def_window_proc_ht: Option<i32>,
+    hit_map: &ChromeHitMap,
+    local_x: i32,
+    local_y: i32,
+) -> i32 {
+    if let Some(ht) = dwm_def_window_proc_ht {
+        if ht != 0 {
+            return ht;
+        }
+    }
+    win32_nchittest_from_zone(hit_map.hit_test(local_x, local_y))
+}
+
+// ---- Wayland xdg-decoration & X11 EWMH move/resize adapter intents ---------
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaylandDecorationIntent {
+    ServerSide,
+    ClientSide,
+}
+
+pub fn negotiate_wayland_decoration(
+    requested: FrameMode,
+    compositor_supports_ssd: bool,
+    env_csd: Option<&str>,
+) -> WaylandDecorationIntent {
+    let resolved = resolve_frame_mode(
+        requested,
+        false,
+        false,
+        !compositor_supports_ssd,
+        env_csd,
+    );
+    match resolved {
+        FrameMode::Client | FrameMode::None => WaylandDecorationIntent::ClientSide,
+        FrameMode::Native | FrameMode::Integrated | FrameMode::Auto => {
+            if compositor_supports_ssd {
+                WaylandDecorationIntent::ServerSide
+            } else {
+                WaylandDecorationIntent::ClientSide
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostMoveResizeIntent {
+    None,
+    InteractiveMove,
+    InteractiveResize(ResizeDirection),
+}
+
+pub fn host_move_resize_intent_for_zone(zone: TitleBarHitZone) -> HostMoveResizeIntent {
+    match zone {
+        TitleBarHitZone::Caption => HostMoveResizeIntent::InteractiveMove,
+        TitleBarHitZone::ResizeEdge(code) => match resize_direction_from_code(i64::from(code)) {
+            Some(dir) => HostMoveResizeIntent::InteractiveResize(dir),
+            Option::None => HostMoveResizeIntent::None,
+        },
+        _ => HostMoveResizeIntent::None,
+    }
+}
+
+/// X11 EWMH `_NET_WM_MOVERESIZE` direction constants (freedesktop wm-spec 1.5).
+pub const X11_EWMH_MOVERESIZE_SIZE_TOPLEFT: u32 = 0;
+pub const X11_EWMH_MOVERESIZE_SIZE_TOP: u32 = 1;
+pub const X11_EWMH_MOVERESIZE_SIZE_TOPRIGHT: u32 = 2;
+pub const X11_EWMH_MOVERESIZE_SIZE_RIGHT: u32 = 3;
+pub const X11_EWMH_MOVERESIZE_SIZE_BOTTOMRIGHT: u32 = 4;
+pub const X11_EWMH_MOVERESIZE_SIZE_BOTTOM: u32 = 5;
+pub const X11_EWMH_MOVERESIZE_SIZE_BOTTOMLEFT: u32 = 6;
+pub const X11_EWMH_MOVERESIZE_SIZE_LEFT: u32 = 7;
+pub const X11_EWMH_MOVERESIZE_MOVE: u32 = 8;
+
+pub fn x11_ewmh_moveresize_direction(zone: TitleBarHitZone) -> Option<u32> {
+    match zone {
+        TitleBarHitZone::Caption => Some(X11_EWMH_MOVERESIZE_MOVE),
+        TitleBarHitZone::ResizeEdge(1) => Some(X11_EWMH_MOVERESIZE_SIZE_TOP),
+        TitleBarHitZone::ResizeEdge(2) => Some(X11_EWMH_MOVERESIZE_SIZE_BOTTOM),
+        TitleBarHitZone::ResizeEdge(3) => Some(X11_EWMH_MOVERESIZE_SIZE_RIGHT),
+        TitleBarHitZone::ResizeEdge(4) => Some(X11_EWMH_MOVERESIZE_SIZE_LEFT),
+        TitleBarHitZone::ResizeEdge(5) => Some(X11_EWMH_MOVERESIZE_SIZE_TOPRIGHT),
+        TitleBarHitZone::ResizeEdge(6) => Some(X11_EWMH_MOVERESIZE_SIZE_TOPLEFT),
+        TitleBarHitZone::ResizeEdge(7) => Some(X11_EWMH_MOVERESIZE_SIZE_BOTTOMRIGHT),
+        TitleBarHitZone::ResizeEdge(8) => Some(X11_EWMH_MOVERESIZE_SIZE_BOTTOMLEFT),
+        _ => Option::None,
     }
 }
 
@@ -787,6 +1387,8 @@ impl Inner {
                     committed: Vec::new(),
                     committed_w: 0,
                     committed_h: 0,
+                    frame_mode: if csd { FrameMode::Client } else { FrameMode::Native },
+                    chrome_hit_map: ChromeHitMap::default(),
                 },
             );
             self.create_results.insert(req.req_id, wid);
@@ -971,13 +1573,21 @@ fn pump_once(timeout_ms: u64) -> bool {
     })
 }
 
-// ---- macOS activation -------------------------------------------------------
+// ---- macOS activation & frame-mode adapter ----------------------------------
 #[cfg(target_os = "macos")]
-fn apply_macos_csd(window: &Window, csd: bool) {
+fn apply_macos_frame_mode(window: &Window, mode: FrameMode) {
     use objc2::msg_send;
     use objc2::runtime::{AnyObject, Bool};
     use objc2_app_kit::{NSWindowButton, NSWindowStyleMask, NSWindowTitleVisibility};
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    if matches!(mode, FrameMode::None) {
+        window.set_decorations(false);
+        return;
+    }
+    window.set_decorations(true);
+    let fullsize_content = matches!(mode, FrameMode::Client | FrameMode::Integrated);
+    let hide_traffic_lights = matches!(mode, FrameMode::Client);
 
     if let Ok(handle) = window.window_handle() {
         if let RawWindowHandle::AppKit(h) = handle.as_raw() {
@@ -988,15 +1598,17 @@ fn apply_macos_csd(window: &Window, csd: bool) {
                     let cur_mask: usize = msg_send![ns_window, styleMask];
                     let full_size_bit = NSWindowStyleMask::FullSizeContentView.bits();
                     let titled_bit = NSWindowStyleMask::Titled.bits();
-                    let next_mask = if csd {
+                    let next_mask = if fullsize_content {
                         cur_mask | titled_bit | full_size_bit
                     } else {
                         (cur_mask | titled_bit) & !full_size_bit
                     };
                     let _: () = msg_send![ns_window, setStyleMask: next_mask];
-                    let _: () =
-                        msg_send![ns_window, setTitlebarAppearsTransparent: Bool::new(csd)];
-                    let vis = if csd {
+                    let _: () = msg_send![
+                        ns_window,
+                        setTitlebarAppearsTransparent: Bool::new(fullsize_content)
+                    ];
+                    let vis = if fullsize_content {
                         NSWindowTitleVisibility::NSWindowTitleHidden
                     } else {
                         NSWindowTitleVisibility::NSWindowTitleVisible
@@ -1009,18 +1621,71 @@ fn apply_macos_csd(window: &Window, csd: bool) {
                     ] {
                         let b: *mut AnyObject = msg_send![ns_window, standardWindowButton: btn];
                         if !b.is_null() {
-                            let _: () = msg_send![b, setHidden: Bool::new(csd)];
+                            let _: () = msg_send![b, setHidden: Bool::new(hide_traffic_lights)];
                         }
                     }
                     let fs_btn: *mut AnyObject = msg_send![ns_window, standardWindowButton: 7usize];
                     if !fs_btn.is_null() {
-                        let _: () = msg_send![fs_btn, setHidden: Bool::new(csd)];
+                        let _: () = msg_send![fs_btn, setHidden: Bool::new(hide_traffic_lights)];
                     }
                     let _: () = msg_send![ns_window, setHasShadow: Bool::new(true)];
                 }
             }
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+fn apply_macos_csd(window: &Window, csd: bool) {
+    apply_macos_frame_mode(
+        window,
+        if csd {
+            FrameMode::Client
+        } else {
+            FrameMode::Native
+        },
+    );
+}
+
+#[cfg(target_os = "macos")]
+fn query_macos_traffic_light_left_px(window: &Window) -> Option<u32> {
+    use objc2::msg_send;
+    use objc2::runtime::AnyObject;
+    use objc2_app_kit::NSWindowButton;
+    use objc2_foundation::NSRect;
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let Ok(handle) = window.window_handle() else {
+        return Option::None;
+    };
+    let RawWindowHandle::AppKit(h) = handle.as_raw() else {
+        return Option::None;
+    };
+    let ns_view: *mut AnyObject = h.ns_view.as_ptr().cast();
+    unsafe {
+        let ns_window: *mut AnyObject = msg_send![ns_view, window];
+        if ns_window.is_null() {
+            return Option::None;
+        }
+        let zoom_btn: *mut AnyObject =
+            msg_send![ns_window, standardWindowButton: NSWindowButton::NSWindowZoomButton];
+        if zoom_btn.is_null() {
+            return Option::None;
+        }
+        let frame: NSRect = msg_send![zoom_btn, frame];
+        let max_x_pt = frame.origin.x + frame.size.width + 8.0;
+        if max_x_pt > 0.0 && max_x_pt.is_finite() {
+            let px = (max_x_pt * window.scale_factor()).round() as u32;
+            Some(px)
+        } else {
+            Option::None
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn query_macos_traffic_light_left_px(_window: &Window) -> Option<u32> {
+    Option::None
 }
 
 #[cfg(target_os = "macos")]
@@ -2045,9 +2710,14 @@ pub extern "C" fn rt_winit_window_set_ime_purpose(win: i64, purpose: i64) -> i64
 pub extern "C" fn spl_winit_window_set_decorations(window_id: i64, decorated: i64) -> i64 {
     let on = decorated != 0;
     let ok = PUMP.with(|cell| {
-        let borrow = cell.borrow();
-        let Some(slot) = borrow.as_ref().and_then(|ps| ps.inner.windows.get(&window_id)) else {
+        let mut borrow = cell.borrow_mut();
+        let Some(slot) = borrow.as_mut().and_then(|ps| ps.inner.windows.get_mut(&window_id)) else {
             return 0;
+        };
+        slot.frame_mode = if on {
+            FrameMode::Native
+        } else {
+            FrameMode::Client
         };
         #[cfg(target_os = "macos")]
         {
@@ -2073,6 +2743,277 @@ pub extern "C" fn spl_winit_window_set_decorations(window_id: i64, decorated: i6
 #[no_mangle]
 pub extern "C" fn rt_winit_window_set_decorations(window_id: i64, decorated: i64) -> i64 {
     spl_winit_window_set_decorations(window_id, decorated)
+}
+
+fn detect_window_surface_kind(window: &Window) -> i64 {
+    match (window.display_handle(), window.window_handle()) {
+        (Ok(display), Ok(win))
+            if matches!(display.as_raw(), RawDisplayHandle::Xlib(_))
+                && matches!(win.as_raw(), RawWindowHandle::Xlib(_)) =>
+        {
+            SURFACE_KIND_XLIB
+        }
+        (Ok(display), Ok(win))
+            if matches!(display.as_raw(), RawDisplayHandle::Wayland(_))
+                && matches!(win.as_raw(), RawWindowHandle::Wayland(_)) =>
+        {
+            SURFACE_KIND_WAYLAND
+        }
+        (_, Ok(win)) if matches!(win.as_raw(), RawWindowHandle::Win32(_)) => SURFACE_KIND_WIN32,
+        (_, Ok(win)) if matches!(win.as_raw(), RawWindowHandle::AppKit(_)) => SURFACE_KIND_APPKIT,
+        _ => 0,
+    }
+}
+
+fn apply_frame_mode_to_slot(slot: &mut WindowSlot, confirmed: FrameMode) {
+    slot.frame_mode = confirmed;
+    #[cfg(target_os = "macos")]
+    {
+        apply_macos_frame_mode(&slot.window, confirmed);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let native_decorated = matches!(confirmed, FrameMode::Native | FrameMode::Integrated);
+        slot.window.set_decorations(native_decorated);
+        #[cfg(target_os = "windows")]
+        {
+            use winit::platform::windows::WindowExtWindows;
+            slot.window
+                .set_undecorated_shadow(matches!(confirmed, FrameMode::Client));
+        }
+    }
+}
+
+/// Query versioned `HostFrameCapabilities` for a live window handle.
+/// Writes 8 `i32` slots to `out_ptr` (`out_cap_i32 >= 8`):
+///   `[0]` = `api_version` (1)
+///   `[1]` = `flags` bitmask (`FRAME_CAP_FLAG_*`)
+///   `[2]` = `confirmed_frame_mode` (`FrameMode::to_code()`)
+///   `[3]` = `left_reserved_px`
+///   `[4]` = `right_reserved_px`
+///   `[5]` = `top_reserved_px`
+///   `[6]` = `surface_kind`
+///   `[7]` = `0` (reserved)
+/// Returns `1` on success, `0` on invalid window, unknown mode code, null pointer, or small buffer.
+#[no_mangle]
+pub extern "C" fn spl_winit_query_frame_capabilities(
+    window_id: i64,
+    requested_mode: i64,
+    has_header_controls: i64,
+    out_ptr: i64,
+    out_cap_i32: i64,
+) -> i64 {
+    if window_id <= 0 || out_ptr == 0 || out_cap_i32 < 8 {
+        return 0;
+    }
+    let Some(req_mode) = FrameMode::from_code(requested_mode) else {
+        return 0;
+    };
+    let env_csd = std::env::var("SIMPLE_GUI_CSD").ok();
+    let caps = PUMP.with(|cell| {
+        let borrow = cell.borrow();
+        let slot = borrow.as_ref()?.inner.windows.get(&window_id)?;
+        let surf_kind = detect_window_surface_kind(&slot.window);
+        let scale = slot.window.scale_factor();
+        let wayland_ssd = slot.window.is_decorated();
+        let mac_tl = query_macos_traffic_light_left_px(&slot.window);
+        Some(query_surface_frame_capabilities(
+            surf_kind,
+            req_mode,
+            has_header_controls != 0,
+            surf_kind == SURFACE_KIND_WAYLAND,
+            wayland_ssd,
+            env_csd.as_deref(),
+            scale,
+            mac_tl,
+        ))
+    });
+    let Some(caps) = caps else {
+        return 0;
+    };
+    let out_slice =
+        unsafe { std::slice::from_raw_parts_mut(out_ptr as usize as *mut i32, 8usize) };
+    out_slice[0] = caps.api_version as i32;
+    out_slice[1] = caps.flags_bitmask();
+    out_slice[2] = caps.confirmed_frame_mode.to_code() as i32;
+    out_slice[3] = caps.left_reserved_px as i32;
+    out_slice[4] = caps.right_reserved_px as i32;
+    out_slice[5] = caps.top_reserved_px as i32;
+    out_slice[6] = caps.surface_kind as i32;
+    out_slice[7] = 0;
+    1
+}
+
+#[no_mangle]
+pub extern "C" fn rt_winit_query_frame_capabilities(
+    window_id: i64,
+    requested_mode: i64,
+    has_header_controls: i64,
+    out_ptr: i64,
+    out_cap_i32: i64,
+) -> i64 {
+    spl_winit_query_frame_capabilities(
+        window_id,
+        requested_mode,
+        has_header_controls,
+        out_ptr,
+        out_cap_i32,
+    )
+}
+
+/// Resolve and apply a requested `FrameMode` onto a live window handle.
+/// Returns the confirmed `FrameMode` code (`1..=4`), or `0` on invalid window/mode.
+#[no_mangle]
+pub extern "C" fn spl_winit_apply_frame_mode(
+    window_id: i64,
+    requested_mode: i64,
+    has_header_controls: i64,
+) -> i64 {
+    if window_id <= 0 {
+        return 0;
+    }
+    let Some(req_mode) = FrameMode::from_code(requested_mode) else {
+        return 0;
+    };
+    let env_csd = std::env::var("SIMPLE_GUI_CSD").ok();
+    let confirmed = PUMP.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let slot = borrow.as_mut()?.inner.windows.get_mut(&window_id)?;
+        let surf_kind = detect_window_surface_kind(&slot.window);
+        let wayland_ssd = slot.window.is_decorated();
+        let caps = query_surface_frame_capabilities(
+            surf_kind,
+            req_mode,
+            has_header_controls != 0,
+            surf_kind == SURFACE_KIND_WAYLAND,
+            wayland_ssd,
+            env_csd.as_deref(),
+            slot.window.scale_factor(),
+            Option::None,
+        );
+        apply_frame_mode_to_slot(slot, caps.confirmed_frame_mode);
+        Some(caps.confirmed_frame_mode)
+    });
+    match confirmed {
+        Some(mode) => {
+            pump_once(2);
+            mode.to_code()
+        }
+        Option::None => 0,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn rt_winit_apply_frame_mode(
+    window_id: i64,
+    requested_mode: i64,
+    has_header_controls: i64,
+) -> i64 {
+    spl_winit_apply_frame_mode(window_id, requested_mode, has_header_controls)
+}
+
+/// Publish a revisioned `ChromeHitMap` for `window_id` from a flat `i32` array of
+/// 5-tuple records `[zone_code, x, y, width, height]` (`rect_count * 5` `i32`s).
+/// Rejects negative/excessive `rect_count`, invalid zone codes, null pointers when
+/// `rect_count > 0`, and stale revisions (`revision < current`).
+/// Returns `1` on success, `0` on failure.
+#[no_mangle]
+pub extern "C" fn spl_winit_set_chrome_hit_rects(
+    window_id: i64,
+    revision: i64,
+    frame_mode: i64,
+    rects_ptr: i64,
+    rect_count: i64,
+) -> i64 {
+    if window_id <= 0 || revision < 0 || rect_count < 0 || rect_count as usize > MAX_CHROME_HIT_RECTS
+    {
+        return 0;
+    }
+    if rect_count > 0 && rects_ptr == 0 {
+        return 0;
+    }
+    let Some(mode) = FrameMode::from_code(frame_mode) else {
+        return 0;
+    };
+    let count = rect_count as usize;
+    let mut entries = Vec::with_capacity(count);
+    if count > 0 {
+        let raw =
+            unsafe { std::slice::from_raw_parts(rects_ptr as usize as *const i32, count * 5) };
+        for chunk in raw.chunks_exact(5) {
+            let Some(zone) = TitleBarHitZone::from_wire_code(chunk[0]) else {
+                return 0;
+            };
+            entries.push((
+                zone,
+                ChromeHitRect::new(chunk[1], chunk[2], chunk[3], chunk[4]),
+            ));
+        }
+    }
+    let hit_map = ChromeHitMap::from_entries(revision, mode, &entries);
+    let updated = PUMP.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(slot) = borrow
+            .as_mut()
+            .and_then(|ps| ps.inner.windows.get_mut(&window_id))
+        else {
+            return false;
+        };
+        if revision < slot.chrome_hit_map.revision {
+            return false;
+        }
+        slot.chrome_hit_map = hit_map;
+        if mode != FrameMode::Auto && mode != slot.frame_mode {
+            apply_frame_mode_to_slot(slot, mode);
+        }
+        true
+    });
+    if updated {
+        1
+    } else {
+        0
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn rt_winit_set_chrome_hit_rects(
+    window_id: i64,
+    revision: i64,
+    frame_mode: i64,
+    rects_ptr: i64,
+    rect_count: i64,
+) -> i64 {
+    spl_winit_set_chrome_hit_rects(window_id, revision, frame_mode, rects_ptr, rect_count)
+}
+
+/// Hit-test `(x, y)` against the window's active `ChromeHitMap`.
+/// Returns `TitleBarHitZone::to_wire_code()` (`>= 0`), or `-1` on invalid window.
+#[no_mangle]
+pub extern "C" fn spl_winit_hit_test_chrome(window_id: i64, x: i64, y: i64) -> i64 {
+    if window_id <= 0 {
+        return -1;
+    }
+    let Ok(px) = i32::try_from(x) else {
+        return -1;
+    };
+    let Ok(py) = i32::try_from(y) else {
+        return -1;
+    };
+    PUMP.with(|cell| {
+        let borrow = cell.borrow();
+        let Some(slot) = borrow
+            .as_ref()
+            .and_then(|ps| ps.inner.windows.get(&window_id))
+        else {
+            return -1;
+        };
+        slot.chrome_hit_map.hit_test(px, py).to_wire_code()
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn rt_winit_hit_test_chrome(window_id: i64, x: i64, y: i64) -> i64 {
+    spl_winit_hit_test_chrome(window_id, x, y)
 }
 
 #[no_mangle]
@@ -3906,6 +4847,239 @@ mod sffi_contract_tests {
             compute_buffer_age_repair_rect(cur, 4, &history, 800, 600),
             (0, 0, 800, 600)
         );
+    }
+
+    #[test]
+    fn frame_mode_and_platform_capabilities_resolve_with_native_fallback() {
+        // macOS (AppKit): supports Integrated titlebar + preserves scaled left traffic-light reservation
+        let mac_auto_plain = query_surface_frame_capabilities(
+            SURFACE_KIND_APPKIT,
+            FrameMode::Auto,
+            false,
+            false,
+            true,
+            Option::None,
+            2.0,
+            Option::None,
+        );
+        assert!(mac_auto_plain.supports_integrated_titlebar);
+        assert_eq!(mac_auto_plain.confirmed_frame_mode, FrameMode::Native);
+        assert_eq!(mac_auto_plain.left_reserved_px, 160);
+        assert_eq!(mac_auto_plain.right_reserved_px, 0);
+
+        let mac_auto_controls = query_surface_frame_capabilities(
+            SURFACE_KIND_APPKIT,
+            FrameMode::Auto,
+            true,
+            false,
+            true,
+            Option::None,
+            1.0,
+            Some(84),
+        );
+        assert_eq!(mac_auto_controls.confirmed_frame_mode, FrameMode::Integrated);
+        assert_eq!(mac_auto_controls.left_reserved_px, 84);
+
+        // Windows (Win32): Integrated with controls, right caption reservation scaled
+        let win_integrated = query_surface_frame_capabilities(
+            SURFACE_KIND_WIN32,
+            FrameMode::Auto,
+            true,
+            false,
+            true,
+            Option::None,
+            1.5,
+            Option::None,
+        );
+        assert_eq!(win_integrated.confirmed_frame_mode, FrameMode::Integrated);
+        assert_eq!(win_integrated.right_reserved_px, 207);
+        assert_eq!(win_integrated.left_reserved_px, 0);
+
+        // X11: Integrated falls back cleanly to Native + client-space toolbar; EWMH supported
+        let x11_fallback = query_surface_frame_capabilities(
+            SURFACE_KIND_XLIB,
+            FrameMode::Integrated,
+            true,
+            false,
+            true,
+            Option::None,
+            1.0,
+            Option::None,
+        );
+        assert!(!x11_fallback.supports_integrated_titlebar);
+        assert!(x11_fallback.supports_ewmh_moveresize);
+        assert_eq!(x11_fallback.confirmed_frame_mode, FrameMode::Native);
+
+        // Wayland: SSD available -> Native; SSD absent -> requires CSD -> Client
+        let wl_ssd = query_surface_frame_capabilities(
+            SURFACE_KIND_WAYLAND,
+            FrameMode::Auto,
+            true,
+            true,
+            true,
+            Option::None,
+            1.0,
+            Option::None,
+        );
+        assert!(wl_ssd.supports_xdg_decoration);
+        assert!(!wl_ssd.requires_client_decorations);
+        assert_eq!(wl_ssd.confirmed_frame_mode, FrameMode::Native);
+        assert_eq!(
+            negotiate_wayland_decoration(FrameMode::Auto, true, Option::None),
+            WaylandDecorationIntent::ServerSide
+        );
+
+        let wl_csd = query_surface_frame_capabilities(
+            SURFACE_KIND_WAYLAND,
+            FrameMode::Auto,
+            true,
+            false,
+            false,
+            Option::None,
+            1.0,
+            Option::None,
+        );
+        assert!(wl_csd.requires_client_decorations);
+        assert_eq!(wl_csd.confirmed_frame_mode, FrameMode::Client);
+        assert_eq!(
+            negotiate_wayland_decoration(FrameMode::Auto, false, Option::None),
+            WaylandDecorationIntent::ClientSide
+        );
+
+        // Legacy SIMPLE_GUI_CSD=1 and =0 overrides on Auto
+        assert_eq!(
+            resolve_frame_mode(FrameMode::Auto, false, true, false, Some("1")),
+            FrameMode::Client
+        );
+        assert_eq!(
+            resolve_frame_mode(FrameMode::Auto, true, true, true, Some("0")),
+            FrameMode::Native
+        );
+    }
+
+    #[test]
+    fn chrome_hit_map_enforces_precedence_and_zero_widget_drag_overlap() {
+        // Deliberately supply a full-width drag caption rect (0..1000, 0..38) that
+        // overlaps caption buttons, interactive widgets, and top resize edge to prove
+        // ChromeHitMap carves out every blocker and guarantees ZERO overlap.
+        let entries = [
+            (TitleBarHitZone::Caption, ChromeHitRect::new(0, 0, 1000, 38)),
+            (TitleBarHitZone::ResizeEdge(1), ChromeHitRect::new(8, 0, 984, 4)),
+            (TitleBarHitZone::ResizeEdge(6), ChromeHitRect::new(0, 0, 8, 8)),
+            (TitleBarHitZone::Minimize, ChromeHitRect::new(874, 2, 28, 24)),
+            (TitleBarHitZone::Maximize, ChromeHitRect::new(910, 2, 28, 24)),
+            (TitleBarHitZone::Close, ChromeHitRect::new(946, 2, 28, 24)),
+            (TitleBarHitZone::InteractiveWidget, ChromeHitRect::new(16, 6, 240, 28)), // Tabs
+            (TitleBarHitZone::InteractiveWidget, ChromeHitRect::new(264, 6, 224, 28)), // Search
+            (TitleBarHitZone::InteractiveWidget, ChromeHitRect::new(496, 6, 48, 28)), // Disabled Share
+        ];
+        let map = ChromeHitMap::from_entries(7, FrameMode::Client, &entries);
+        assert!(map.verify_zero_overlap());
+
+        // 1. Caption buttons win even at py=3 inside top resize border band!
+        assert_eq!(map.hit_test(950, 3), TitleBarHitZone::Close);
+        assert_eq!(map.hit_test(915, 3), TitleBarHitZone::Maximize);
+        assert_eq!(map.hit_test(880, 3), TitleBarHitZone::Minimize);
+
+        // 2. Interactive (and disabled) header widgets win and NEVER report Caption
+        assert_eq!(map.hit_test(100, 18), TitleBarHitZone::InteractiveWidget);
+        assert_eq!(map.hit_test(320, 18), TitleBarHitZone::InteractiveWidget);
+        assert_eq!(map.hit_test(510, 18), TitleBarHitZone::InteractiveWidget);
+
+        // 3. Resize edges win outside caption buttons & widgets
+        assert_eq!(map.hit_test(2, 2), TitleBarHitZone::ResizeEdge(6));
+        assert_eq!(map.hit_test(600, 2), TitleBarHitZone::ResizeEdge(1));
+
+        // 4. Blank titlebar space resolves to Caption drag
+        assert_eq!(map.hit_test(650, 20), TitleBarHitZone::Caption);
+
+        // 5. Below titlebar resolves to Client
+        assert_eq!(map.hit_test(400, 120), TitleBarHitZone::Client);
+    }
+
+    #[test]
+    fn win32_nchittest_wayland_and_x11_ewmh_intents_map_deterministically() {
+        let entries = [
+            (TitleBarHitZone::Caption, ChromeHitRect::new(0, 0, 800, 38)),
+            (TitleBarHitZone::InteractiveWidget, ChromeHitRect::new(80, 6, 200, 26)),
+            (TitleBarHitZone::ResizeEdge(7), ChromeHitRect::new(792, 592, 8, 8)),
+            (TitleBarHitZone::Close, ChromeHitRect::new(756, 6, 32, 26)),
+        ];
+        let map = ChromeHitMap::from_entries(1, FrameMode::Integrated, &entries);
+
+        // DwmDefWindowProc hit (e.g. Windows 11 Snap layout maximize button) takes top priority
+        assert_eq!(
+            resolve_win32_nchittest(Some(WIN32_HTMAXBUTTON), &map, 700, 12),
+            WIN32_HTMAXBUTTON
+        );
+        // Header widget returns HTCLIENT so Simple receives click/IME rather than HTCAPTION drag
+        assert_eq!(resolve_win32_nchittest(Option::None, &map, 120, 16), WIN32_HTCLIENT);
+        // Empty titlebar returns HTCAPTION
+        assert_eq!(resolve_win32_nchittest(Option::None, &map, 420, 16), WIN32_HTCAPTION);
+        // Resize corner returns HTBOTTOMRIGHT
+        assert_eq!(
+            resolve_win32_nchittest(Option::None, &map, 796, 596),
+            WIN32_HTBOTTOMRIGHT
+        );
+        assert_eq!(resolve_win32_nchittest(Option::None, &map, 760, 12), WIN32_HTCLOSE);
+
+        // Wayland & X11 move/resize intents
+        assert_eq!(
+            host_move_resize_intent_for_zone(TitleBarHitZone::Caption),
+            HostMoveResizeIntent::InteractiveMove
+        );
+        assert_eq!(
+            host_move_resize_intent_for_zone(TitleBarHitZone::ResizeEdge(5)),
+            HostMoveResizeIntent::InteractiveResize(ResizeDirection::NorthEast)
+        );
+        assert_eq!(
+            host_move_resize_intent_for_zone(TitleBarHitZone::InteractiveWidget),
+            HostMoveResizeIntent::None
+        );
+        assert_eq!(
+            x11_ewmh_moveresize_direction(TitleBarHitZone::Caption),
+            Some(X11_EWMH_MOVERESIZE_MOVE)
+        );
+        assert_eq!(
+            x11_ewmh_moveresize_direction(TitleBarHitZone::ResizeEdge(6)),
+            Some(X11_EWMH_MOVERESIZE_SIZE_TOPLEFT)
+        );
+        assert_eq!(
+            x11_ewmh_moveresize_direction(TitleBarHitZone::InteractiveWidget),
+            Option::None
+        );
+    }
+
+    #[test]
+    fn frame_capabilities_and_chrome_hit_ffi_fail_closed_on_invalid_inputs() {
+        let mut out = [0_i32; 8];
+        assert_eq!(
+            spl_winit_query_frame_capabilities(0, 0, 0, out.as_mut_ptr() as i64, 8),
+            0
+        );
+        assert_eq!(
+            spl_winit_query_frame_capabilities(i64::MAX, 0, 0, out.as_mut_ptr() as i64, 8),
+            0
+        );
+        assert_eq!(spl_winit_query_frame_capabilities(1, 0, 0, 0, 8), 0);
+        assert_eq!(
+            spl_winit_query_frame_capabilities(1, 0, 0, out.as_mut_ptr() as i64, 7),
+            0
+        );
+        assert_eq!(
+            spl_winit_query_frame_capabilities(1, 99, 0, out.as_mut_ptr() as i64, 8),
+            0
+        );
+        assert_eq!(spl_winit_apply_frame_mode(i64::MAX, 0, 0), 0);
+        assert_eq!(spl_winit_apply_frame_mode(1, 99, 0), 0);
+        assert_eq!(spl_winit_set_chrome_hit_rects(0, 1, 1, 0, 0), 0);
+        assert_eq!(spl_winit_set_chrome_hit_rects(1, 1, 1, 0, 1), 0);
+        assert_eq!(
+            spl_winit_set_chrome_hit_rects(1, 1, 1, out.as_ptr() as i64, 1000),
+            0
+        );
+        assert_eq!(spl_winit_hit_test_chrome(0, 10, 10), -1);
+        assert_eq!(spl_winit_hit_test_chrome(i64::MAX, 10, 10), -1);
     }
 }
 
