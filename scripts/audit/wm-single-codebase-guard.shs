@@ -90,7 +90,7 @@ if [ "$MODE" != "selftest" ] && [ ! -d "$ROOT" ]; then
   exit 2
 fi
 
-CORE_FORBIDDEN_RE='(os[.]kernel[.]|os[.]drivers[.]framebuffer[.]|os[.]userlib[.]syscall_raw|port_inb|port_outb|serial_println|gui_renderer|GuiRenderer|window_winit|rt_winit_|hosted_backend_|rt_env_get|rt_process_run|detect_os|@when[(]os=|backend_vulkan|backend_metal|backend_cuda|backend_directx|sffi_vulkan|sffi_metal|gpu_ffi)'
+CORE_FORBIDDEN_RE='(os[.]kernel[.]|os[.]drivers[.]framebuffer[.]|os[.]userlib[.]syscall_raw|(^|[^A-Za-z0-9_])(port_inb|port_outb|serial_println|g_vfs_read_file_text|g_vfs_write_file_text|ipc_queue_changes|detect_os|rt_env_get|rt_process_run)([^A-Za-z0-9_]|$)|boot_monotonic_|gui_renderer|GuiRenderer|window_winit|rt_winit_|hosted_backend_|@when[(]os=|backend_vulkan|backend_metal|backend_cuda|backend_directx|sffi_vulkan|sffi_metal|gpu_ffi)'
 L2_FORBIDDEN_RE='(backend_vulkan|backend_metal|sffi_vulkan|sffi_metal)'
 
 strip_and_scan() {
@@ -120,7 +120,7 @@ strip_and_scan() {
       # Strip trailing inline comment outside quotes (best-effort)
       sub(/[ \t]+#.*$/, "", line)
       if (line ~ pat) {
-        if (line ~ /^[ \t]*(use|export[ \t]+use|extern[ \t]+fn|@when\(|.*port_inb|.*port_outb|.*serial_println|.*detect_os|.*rt_env_get|.*rt_process_run|.*rt_winit_|.*GuiRenderer)/) {
+        if (line ~ /^[ \t]*(use|export[ \t]+use|extern[ \t]+fn|@when\()/ || line ~ /(^|[^A-Za-z0-9_])(port_inb|port_outb|serial_println|detect_os|rt_env_get|rt_process_run|g_vfs_read_file_text|g_vfs_write_file_text|ipc_queue_changes)([^A-Za-z0-9_]|$)/ || line ~ /boot_monotonic_|rt_winit_|GuiRenderer/) {
           print rel ":" NR ": FORBIDDEN_WM_LEAK: " t
           bad = 1
         }
@@ -259,6 +259,10 @@ run_guard() {
     src/os/compositor/compositor.spl \
     src/os/compositor/wm_platform_variation.spl \
     src/os/compositor/wm_theme_bootstrap.spl \
+    src/os/desktop/shell.spl \
+    src/os/desktop/_DesktopShell/shell_input_methods.spl \
+    src/os/desktop/_DesktopShell/shell_runtime_methods.spl \
+    src/os/desktop/_DesktopShell/shell_workspace_methods.spl \
     src/os/desktop/wm_main.spl \
     src/lib/nogc_async_mut/wm/sosix_wm_session.spl
   do
@@ -309,10 +313,14 @@ run_guard() {
 
 make_valid_fixture() {
   _dir=$1
-  mkdir -p "$_dir/src/os/compositor" "$_dir/src/os/desktop" "$_dir/src/lib/nogc_async_mut/wm"
+  mkdir -p "$_dir/src/os/compositor" "$_dir/src/os/desktop/_DesktopShell" "$_dir/src/lib/nogc_async_mut/wm"
   printf 'use os.compositor.ps2_port_provider.{ps2_port_provider_read_byte}\n' > "$_dir/src/os/compositor/compositor.spl"
   printf 'pub struct WmPlatformVariation:\n    outer_frame: WmOuterFrameMode\n    initial_2d_backend_hint: text\n    initial_theme_id: text\n    initial_scale_milli: WmScaleMilli\n' > "$_dir/src/os/compositor/wm_platform_variation.spl"
   printf 'pub fn wm_theme_default_id() -> text:\n    "liquid_light"\n' > "$_dir/src/os/compositor/wm_theme_bootstrap.spl"
+  printf 'use os.desktop.shell_sosix_provider.{wm_shell_log_info}\n' > "$_dir/src/os/desktop/shell.spl"
+  printf 'use os.desktop.shell.*\n' > "$_dir/src/os/desktop/_DesktopShell/shell_input_methods.spl"
+  printf 'use os.desktop.shell.*\n' > "$_dir/src/os/desktop/_DesktopShell/shell_runtime_methods.spl"
+  printf 'use os.desktop.shell.*\n' > "$_dir/src/os/desktop/_DesktopShell/shell_workspace_methods.spl"
   printf 'use os.compositor.compositor.{Compositor}\npub fn wm_unified_boot() -> text:\n    "ok"\n' > "$_dir/src/os/desktop/wm_main.spl"
   printf 'use nogc_async_mut.wm.host.{WmHost2d}\n' > "$_dir/src/lib/nogc_async_mut/wm/sosix_wm_session.spl"
   printf 'use std.gc_async_mut.gpu.engine2d.web_facade.{VulkanFrameReceipt}\n' > "$_dir/src/os/compositor/compositor_engine2d.spl"
@@ -369,7 +377,14 @@ run_selftest() {
   _rc=0; run_guard "$_f7" 0 >/dev/null 2>&1 || _rc=$?
   [ "$_rc" -eq 2 ] || { echo "SELFTEST FAIL: missing file expected 2, got $_rc"; return 1; }
 
-  echo "PASS — selftest (7/7 fixtures)"
+  # 8. Kernel/syscall leak in shell.spl -> FAIL (1)
+  _f8="$_tmp/shell_leak"
+  make_valid_fixture "$_f8"
+  printf 'use os.userlib.syscall_raw.{syscall}\n' > "$_f8/src/os/desktop/shell.spl"
+  _rc=0; run_guard "$_f8" 0 >/dev/null 2>&1 || _rc=$?
+  [ "$_rc" -eq 1 ] || { echo "SELFTEST FAIL: shell leak expected 1, got $_rc"; return 1; }
+
+  echo "PASS — selftest (8/8 fixtures)"
   return 0
 }
 
