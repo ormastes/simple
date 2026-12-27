@@ -1647,6 +1647,35 @@ fn evaluate_method_call_inner(
                     const FWD_RECV: &str = "__option_some_fwd_receiver__";
                     let prev = env.insert(FWD_RECV.to_string(), inner_val);
                     let fwd_expr: Box<Expr> = Box::new(Expr::Identifier(FWD_RECV.to_string()));
+                    if let Some(slot) = ufcs_updated_recv {
+                        let forwarded = evaluate_method_call_with_self_update(
+                            &fwd_expr,
+                            method,
+                            args,
+                            env,
+                            functions,
+                            classes,
+                            enums,
+                            impl_methods,
+                        );
+                        match prev {
+                            Some(v) => {
+                                env.insert(FWD_RECV.to_string(), v);
+                            }
+                            None => {
+                                env.remove(FWD_RECV);
+                            }
+                        }
+                        let (result, updated_inner) = forwarded?;
+                        if let Some(new_inner) = updated_inner {
+                            *slot = Some(Value::Enum {
+                                enum_name: "Option".to_string(),
+                                variant: "Some".to_string(),
+                                payload: Some(Box::new(new_inner)),
+                            });
+                        }
+                        return Ok(result);
+                    }
                     let forwarded =
                         evaluate_method_call(&fwd_expr, method, args, env, functions, classes, enums, impl_methods);
                     match prev {
