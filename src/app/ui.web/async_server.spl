@@ -137,7 +137,11 @@ class AsyncWebServer:
                 ASYNC_ACCEPT_ACTIVE_MS
             match listener.accept_timeout(wait_ms):
                 Ok(stream):
-                    self.serve_connection(stream)
+                    val upgraded = self.handle_connection_step(stream)
+                    if val Some(ws_conn) = upgraded:
+                        self.ws_connections.push(ws_conn)
+                    else:
+                        val _closed = stream.close()
                 Err(_):
                     pass_do_nothing("accept idle tick")
 
@@ -197,14 +201,17 @@ class AsyncWebServer:
         self.ws_connections = alive
 
     me serve_connection(stream: TcpStream):
-        """Answer one connection; keep the socket open only on /ui/ws upgrade."""
-        val upgraded = self.handle_connection(stream)
-        if val Some(ws_conn) = upgraded:
-            self.ws_connections.push(ws_conn)
-        else:
-            val closed = stream.close()
+        """Answer one connection and close it, whichever way the handler returned."""
+        self.handle_connection(stream)
+        val _closed = stream.close()
 
-    me handle_connection(stream: TcpStream) -> UiWsConnection?:
+    me handle_connection(stream: TcpStream):
+        """Handle a single incoming connection (blocking WS loop if upgraded)."""
+        if val Some(conn) = self.handle_connection_step(stream):
+            while conn.handle_one_frame():
+                pass_do_nothing("continue reading WebSocket frames")
+
+    me handle_connection_step(stream: TcpStream) -> UiWsConnection?:
         """Handle a single incoming HTTP connection.
 
         HTTP requests get an HTTP response and return None (caller closes).
@@ -390,12 +397,18 @@ fn _async_bytes_to_text(bytes: [u8]) -> Result<text, text>:
 
 fn _async_read_head(stream: TcpStream) -> Result<(text, text, text, bool, text), text>:
     """Read HTTP request head in chunks via read() so subsequent socket writes
-    remain deliverable in both interpreter and compiled runtimes."""
+    remain deliverable in both interpreter and compiled runtimes.
+
+    Enforces the stream's overall read deadline across chunks, rejects
+    truncated/incomplete heads (sep < 0), and validates head/header limits via
+    ui_web_request_head_status (including the 100-header cap)."""
     var raw = ""
     var raw_bytes: [u8] = []
     var attempts = 0
     var head_done = false
     while not head_done and attempts < 64:
+        if not stream.read_deadline_armed():
+            return Err("read deadline exceeded")
         attempts = attempts + 1
         match stream.read(4096):
             Ok(chunk):
@@ -411,17 +424,19 @@ fn _async_read_head(stream: TcpStream) -> Result<(text, text, text, bool, text),
                             if reason != "request_incomplete_utf8": return Err(reason)
                     if raw.contains("\r\n\r\n"):
                         head_done = true
-            Err(_):
-                head_done = true
+            Err(e):
+                return Err(e.message)
     if raw.byte_len() != raw_bytes.len():
         return Err("request_not_utf8")
     if raw == "":
         return Err("empty request")
     val sep = raw.index_of("\r\n\r\n")
-    if sep < 0 and raw.byte_len() >= UI_WEB_MAX_REQUEST_HEAD_BYTES:
-        return Err("request_head_too_large")
-    val head = if sep >= 0: raw.slice(0, sep) else: raw
-    val initial_body = if sep >= 0: raw.slice(sep + 4, raw.byte_len()) else: ""
+    if sep < 0:
+        if raw.byte_len() >= UI_WEB_MAX_REQUEST_HEAD_BYTES:
+            return Err("request_head_too_large")
+        return Err("incomplete_request_head")
+    val head = raw.slice(0, sep)
+    val initial_body = raw.slice(sep + 4, raw.byte_len())
     val head_lines = head.split("\r\n")
     val request_line = if head_lines.len() > 0: head_lines[0] else: ""
     if not ui_web_request_line_allowed(request_line.byte_len()):
@@ -442,13 +457,17 @@ fn _async_read_head(stream: TcpStream) -> Result<(text, text, text, bool, text),
         if is_ws_upgrade_request(headers):
             is_ws = true
         hi = hi + 1
+    if ui_web_request_head_status(request_line, headers) != "ok":
+        return Err("request_head_too_large")
     Ok((method, path, headers, is_ws, initial_body))
 
 fn _read_remaining_body(stream: TcpStream, headers: text, initial_body: text) -> text?:
-    """The whole request body. None: the rest of it did not arrive."""
+    """The whole request body bounded to Content-Length. None: it did not arrive."""
     val content_length = ui_web_content_length(headers)
+    if content_length <= 0:
+        return Some("")
     if content_length <= initial_body.byte_len():
-        return Some(initial_body)
+        return Some(initial_body.slice(0, content_length))
     match stream.read_bytes((content_length - initial_body.byte_len()) as i32):
         Ok(body_data):
             return Some("{initial_body}{body_data}")
