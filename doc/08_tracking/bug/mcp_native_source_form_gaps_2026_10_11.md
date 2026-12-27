@@ -1,6 +1,6 @@
 # MCP native source-form lowering gaps
 
-Status: OPEN (reopened 2026-12-24: `Result.map` and `Result.map_err` with a named function are refused by MIR lowering in the release source and by the admitted Stage 2 of `52511d7e419`; three workarounds are still in `src/app/mcp`). Canonical ID: `mcp_native_source_form_gaps_2026_10_11`.
+Status: VERIFICATION_PENDING (updated 2026-12-27: all 4 compiler source forms including named-fn `Result.map`/`Result.map_err` in `mcp_result_map_fn.spl` verified natively on `p4a-seed-eecfd67a/simple-debug` and 9 unit/integration specs 26/26 PASS in `doc/08_tracking/evidence/w1_parseshard_mcp_abi_p1_2026-12-27.md`; full `src/app/mcp/main.spl` native-build + stdio smoke on admitted Stage 2/P3b and retirement of 3 `WORKAROUND` tags in `src/app/mcp/` remain). Canonical ID: `mcp_native_source_form_gaps_2026_10_11`.
 
 ## Verification Update (2026-12-17, `carbon-p1e`, `CODE_SHA=49326900b35b9c293d641fcecf7052b6625d8faa`)
 
