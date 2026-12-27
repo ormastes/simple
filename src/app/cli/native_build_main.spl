@@ -3245,31 +3245,8 @@ fn _native_build_focused_capsule_shards_run_v1(base: [text], args: [text], allow
     env_set("SIMPLE_MEM_SNAPSHOT_FILE", "")
     env_set("SIMPLE_COMPILER_PHASE_PROFILE_FILE", "")
     env_set("SIMPLE_BUILD_PROGRESS_EVENTS", "")
-    # 0. Parse workers (--parse-shard=i/n): each parses only the modules it
-    #    claims into the front-end parse cache and exits before surfaces
-    #    (driver_source_pipeline_parsing.spl). Ownership is the path-hash /
-    #    claim-queue split, so the cache content is independent of N.
-    val capsule_closure_files = native_build_closure_selected_count_v1()
-    val capsule_small_closure_max = native_build_small_closure_max_v1(
-        env_get("SIMPLE_SHARD_SMALL_CLOSURE_MAX") ?? "")
-    val capsule_small_closure_skip = capsule_closure_files >= 1 and
-        capsule_closure_files <= capsule_small_closure_max and
-        (env_get("SIMPLE_MIR_SELECTIVE") ?? "") != "1"
-    val parse_count = if capsule_small_closure_skip:
-        0
-    else:
-        native_build_shard_count_for_closure_v1(
-            native_build_focused_capsule_parse_shard_count(args),
-            capsule_closure_files, capsule_small_closure_max)
-    if parse_count > 1 and (not allow_mir or not native_bootstrap_stage3_per_file_selected_v1(env_get_nullable(NATIVE_FILE_WORKERS_ENV_V1) ?? NATIVE_PER_FILE_PIPELINE_DEFAULT_V1, env_get(NATIVE_BOOTSTRAP_WHOLE_PROGRAM_ENV_V1) ?? "") or (env_get("SIMPLE_MIR_SHARDING") ?? "") == "0" or native_build_parse_sharding_debug_admitted_v1(args, env_get("SIMPLE_ALLOW_PHASED_DEBUG_BUILD") ?? "")):
-        print "[capsule-shard] parse shards={parse_count}"
-        var parse_base = ["run", "src/app/cli/parse_shard_main.spl"]
-        for i in 2..base.len():
-            parse_base = parse_base.push(base[i])
-        run_parse_shards_with_base(parse_base, parse_count, simple_bin, timeout_ms)
-    # The DEFAULT per-file worker pool (explicit SIMPLE_FILE_WORKERS=0 opts out)
-    # replaces the HIR pass + MIR pass below with one claim-loop pool. A refused
-    # pool returns "fail" (error on stderr); it never continues to the two-pass path.
+    # Strict file -> obj per-file worker pool only (no parse-shard / HIR-shard /
+    # MIR-shard phased routes). A refused pool returns "fail" (error on stderr).
     if allow_mir and native_bootstrap_stage3_per_file_selected_v1(env_get_nullable(NATIVE_FILE_WORKERS_ENV_V1) ?? NATIVE_PER_FILE_PIPELINE_DEFAULT_V1,
             env_get(NATIVE_BOOTSTRAP_WHOLE_PROGRAM_ENV_V1) ?? "") and
             (env_get("SIMPLE_MIR_SHARDING") ?? "") != "0":
@@ -4135,7 +4112,7 @@ fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout
         )
         val fp_policy = direct_fast_path_serial_policy_v1(direct_fast_path_policy_for_unified_pool_v1(),
             dirty_scope_modules, fp_workers, fp_small_max)
-        val can_inline_inproc = native_build_inproc_inline_admitted_v1(total_scope_modules, fp_small_max)
+        val can_inline_inproc = total_scope_modules <= 1 and native_build_inproc_inline_admitted_v1(total_scope_modules, fp_small_max)
         val explicit_pool_force = ((env_get(NATIVE_FILE_WORKERS_ENV_V1) ?? "").trim() == "1" and dirty_scope_modules > 0) or
             (dirty_scope_modules > 0 and not can_inline_inproc)
         val fp_decision = direct_fast_path_unified_decide_v1(fp_req, fp_policy, explicit_pool_force)
@@ -4160,7 +4137,7 @@ fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout
                     val _rm_hir_fp = dir_remove_all(hir_queue)
                     val _rm_mir_fp = dir_remove_all(mir_queue)
                 return ""
-        if not fp_decision.use_worker_pool and fp_decision.route == DIRECT_FAST_PATH_ROUTE_IN_PROCESS_V1:
+        if total_scope_modules <= 1 and not fp_decision.use_worker_pool and fp_decision.route == DIRECT_FAST_PATH_ROUTE_IN_PROCESS_V1:
             print "[file-worker] direct-fast-path route={fp_decision.route} dirty={dirty_scope_modules}/{total_scope_modules}; inline cutoff active"
             native_build_env_restore_v1(NATIVE_FILE_WORKER_HIR_QUEUE_ENV_V1, old_hir_queue)
             if reuse_path != "":
@@ -4441,103 +4418,11 @@ pub fn run_native_file_worker_v1(args: [text]) -> i64:
             single_round_closure: unit_single_round,
             subprocess_fallback: direct_fallback)
         return native_file_unit_worker_loop_v1(direct_invoker, owner, mir_queue, hir_queue)
-    var round: i64 = 0
-    # Phase A: HIR, one claim batch per child, until the HIR ledger is drained.
-    var hir_drained = false
-    while not hir_drained:
-        val child_owner = "{owner}~h{round}"
-        round = round + 1
-        env_set("SIMPLE_HIR_SHARD_QUEUE", hir_queue)
-        env_set("SIMPLE_HIR_SHARD_OWNER", child_owner)
-        env_set("SIMPLE_HIR_SHARD_CLAIM_LIMIT", "{batch}")
-        val hir_start = time_now_monotonic_ms()
-        val pid = native_file_worker_spawn_bound_child_v1(simple_bin, native_file_worker_child_args_v1(args, "--hir-shard={spec}"))
-        val code = native_build_normalize_exit_code(shard_child_wait_bounded_v1("file-worker hir", pid, native_build_timeout_ms(args)))
-        val hir_done = time_now_monotonic_ms()
-        env_set("SIMPLE_HIR_SHARD_CLAIM_LIMIT", "")
-        env_set("SIMPLE_HIR_SHARD_QUEUE", "")
-        env_set("SIMPLE_HIR_SHARD_OWNER", "")
-        val _sealed = hir_shard_recovery_seal(hir_queue, child_owner, native_file_worker_seal_state_v1(code))
-        val claimed = native_file_worker_owner_claims_v1(hir_queue, child_owner)
-        for path in claimed:
-            val passed = native_file_worker_terminal_state_v1(hir_queue, path) == "PASS"
-            val _published = native_file_worker_receipt_publish_v1(hir_queue, NativeFileWorkerReceiptV1(
-                module: path, hir_start_ms: hir_start, hir_done_ms: hir_done, deps_ready_ms: -1, mir_done_ms: -1,
-                obj_done_ms: -1, status: if passed: "OBJECT-PENDING" else: "FAILED", object: ""))
-        if code != 0:
-            native_file_worker_note_error_v1(mir_queue, owner, "HIR child exit={code} claimed={claimed.len()}")
-            return 1
-        hir_drained = claimed.len() == 0 and hir_shard_recovery_unclaimed_count(hir_queue) == 0
-        if claimed.len() == 0 and not hir_drained:
-            native_file_worker_note_error_v1(mir_queue, owner, "HIR child claimed nothing with rows unclaimed")
-            return 1
-    # HIR gate: whole-program HIR needs every module's HIR (P4 removes this wait).
-    # Bounded: the poll expires at NATIVE_FILE_WORKER_HIR_GATE_BUDGET_MS_V1 and
-    # names the ledger count, so a sibling that died mid-claim without a seal
-    # cannot park this worker until the parent's reap timeout.
-    val gate_started_ms = time_now_monotonic_ms()
-    var state = native_file_worker_hir_gate_verdict_v1(
-        native_file_worker_hir_ledger_state_v1(hir_queue), 0, NATIVE_FILE_WORKER_HIR_GATE_BUDGET_MS_V1)
-    var gate_idle_rounds: i64 = 0
-    while state == 0:
-        val gate_sleep = if gate_idle_rounds <= 2: 5 elif gate_idle_rounds <= 8: 15 else: 40
-        gate_idle_rounds = gate_idle_rounds + 1
-        thread_sleep(gate_sleep)
-        state = native_file_worker_hir_gate_verdict_v1(native_file_worker_hir_ledger_state_v1(hir_queue),
-            time_now_monotonic_ms() - gate_started_ms, NATIVE_FILE_WORKER_HIR_GATE_BUDGET_MS_V1)
-    if state == -2:
-        val waited_ms = time_now_monotonic_ms() - gate_started_ms
-        val (ledger_rows, ledger_passed) = native_file_worker_hir_ledger_progress_v1(hir_queue)
-        val gate_reason = "HIR gate deadline: ledger incomplete after {waited_ms}ms (budget {NATIVE_FILE_WORKER_HIR_GATE_BUDGET_MS_V1}ms) passed={ledger_passed}/{ledger_rows}; MIR not admitted"
-        # Cascade: BLOCKED makes every sibling still polling this gate see -1
-        # on its next poll instead of each waiting out its own budget.
-        val _blocked = hir_shard_recovery_block(hir_queue, gate_reason)
-        native_file_worker_note_error_v1(mir_queue, owner, gate_reason)
-        return 1
-    if state < 0:
-        native_file_worker_note_error_v1(mir_queue, owner, "HIR ledger has a non-PASS module; MIR not admitted")
-        return 1
-    # Phase B: MIR + object, one claim batch per child.
-    # Export SIMPLE_NATIVE_FILE_WORKERS with the live worker pool size from `spec`
-    # ("i/n") because `--mir-shard=0/{mir_count}` carries total batch count rather
-    # than concurrent worker count.
-    val phase_b_pool_workers = native_file_worker_plan_batch_v1("", spec, []).worker_count
-    val mir_count = native_file_worker_mir_count_v1(native_file_worker_inventory_rows_v1(hir_queue), batch)
-    var mir_round: i64 = 0
-    var mir_drained = false
-    while not mir_drained:
-        val child_owner = "{owner}{HIR_SHARD_FORK_OWNER_MARK_V1}-m{mir_round}"
-        mir_round = mir_round + 1
-        val old_phase_b_workers = native_build_env_saved_v1("SIMPLE_NATIVE_FILE_WORKERS")
-        env_set("SIMPLE_NATIVE_FILE_WORKERS", "{phase_b_pool_workers}")
-        env_set("SIMPLE_MIR_SHARD_QUEUE", mir_queue)
-        env_set("SIMPLE_MIR_SHARD_OWNER", child_owner)
-        val pid = native_file_worker_spawn_bound_child_v1(simple_bin, native_file_worker_child_args_v1(args, "--mir-shard=0/{mir_count}"))
-        val code = native_build_normalize_exit_code(shard_child_wait_bounded_v1("file-worker mir", pid, native_build_timeout_ms(args)))
-        env_set("SIMPLE_MIR_SHARD_QUEUE", "")
-        env_set("SIMPLE_MIR_SHARD_OWNER", "")
-        native_build_env_restore_v1("SIMPLE_NATIVE_FILE_WORKERS", old_phase_b_workers)
-        val obj_done = time_now_monotonic_ms()
-        val _sealed = hir_shard_recovery_seal(mir_queue, child_owner, native_file_worker_seal_state_v1(code))
-        val claimed = native_file_worker_owner_claims_v1(mir_queue, child_owner)
-        for name in claimed:
-            val passed = native_file_worker_terminal_state_v1(mir_queue, name) == "PASS"
-            val object_path = native_file_worker_object_path_v1(mir_queue, name)
-            val _published = native_file_worker_receipt_publish_v1(mir_queue, NativeFileWorkerReceiptV1(
-                module: name, hir_start_ms: -1, hir_done_ms: -1, deps_ready_ms: -1, mir_done_ms: -1, obj_done_ms: obj_done,
-                status: if passed: "PASS" else: "FAILED", object: if passed: object_path else: ""))
-        if code != 0:
-            native_file_worker_note_error_v1(mir_queue, owner, "MIR child exit={code} claimed={claimed.len()}")
-            return 1
-        val unclaimed = hir_shard_recovery_unclaimed_count(mir_queue)
-        mir_drained = claimed.len() == 0 or unclaimed == 0
-        if claimed.len() == 0 and unclaimed != 0:
-            native_file_worker_note_error_v1(mir_queue, owner, "MIR child claimed nothing with rows unclaimed={unclaimed}")
-            return 1
-    if not hir_shard_recovery_complete(mir_queue, owner):
-        return 1
-    print "[file-worker] done owner={owner} hir_rounds={round} mir_rounds={mir_round}"
-    0
+    val _unused_batch = batch
+    val phased_reason = "refused: phased two-pass HIR->MIR file-worker loop is permanently disabled; only per-file src -> obj unit compilation is supported"
+    eprint "[file-worker] " + phased_reason
+    native_file_worker_note_error_v1(mir_queue, owner, phased_reason)
+    1
 
 # Opt-in SIMPLE_MIR_SHARD_EXPORT_SUMMARIES=1: one process runs through HIR and
 # writes per-module declaration summaries
