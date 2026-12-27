@@ -1,0 +1,54 @@
+# @cover src/runtime/runtime_native.c
+# @req REQ-SSPEC-UNIT
+"""
+Prevention invariants for `native_tuple_key_nan_member_unreachable_2026-12-24`:
+- Tuple keys with NaN members support get, contains, overwrite (len stays 1),
+  non-matching sibling miss, and remove.
+- Nested tuple keys carrying NaN also stay reachable.
+- -0.0 and +0.0 remain one key inside tuple keys.
+- Ordinary tuple `==` keeps IEEE NaN != NaN and -0.0 == 0.0.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+describe "Native tuple dict key NaN and zero semantics prevention":
+    if host_os() != "linux":
+        skip("checks tuple dict key NaN lookup, overwrite, remove, zero folding, and tuple ==", "the link line uses Linux linker flags")
+    else:
+        it "keeps NaN tuple keys reachable and tuple == IEEE-compliant":
+            step("Build and run tuple NaN dict and == prevention program")
+            val src = "fn main() -> i64:\n" +
+                "    val zero = 0.0\n" +
+                "    val nan = zero / zero\n" +
+                "    var pairs: Dict<(f64, i64), i64> = \{\}\n" +
+                "    pairs[(nan, 1)] = 10\n" +
+                "    val g1 = pairs.get((nan, 1)) ?? -1\n" +
+                "    val miss = pairs.contains((nan, 2))\n" +
+                "    pairs[(nan, 1)] = 20\n" +
+                "    val g2 = pairs.get((nan, 1)) ?? -1\n" +
+                "    val len_after_ow = pairs.len()\n" +
+                "    val _rm = pairs.remove((nan, 1))\n" +
+                "    val after_rm = pairs.contains((nan, 1))\n" +
+                "    val len_after_rm = pairs.len()\n" +
+                "    print \"ops \{g1\} \{miss\} \{g2\} \{len_after_ow\} \{after_rm\} \{len_after_rm\}\"\n" +
+                "    var zeros: Dict<(f64, i64), i64> = \{\}\n" +
+                "    zeros[(0.0, 1)] = 5\n" +
+                "    zeros[(-0.0, 1)] = 6\n" +
+                "    val gz = zeros.get((0.0, 1)) ?? -1\n" +
+                "    print \"zero \{zeros.len()\} \{gz\}\"\n" +
+                "    var nested: Dict<((f64, i64), text), i64> = \{\}\n" +
+                "    nested[((nan, 3), \"k\")] = 99\n" +
+                "    val gn = nested.get(((nan, 3), \"k\")) ?? -1\n" +
+                "    print \"nested \{nested.contains(((nan, 3), \"k\"))\} \{gn\} \{nested.len()\}\"\n" +
+                "    val eq_nan = (nan, 1) == (nan, 1)\n" +
+                "    val eq_zero = (0.0, 1) == (-0.0, 1)\n" +
+                "    print \"eq \{eq_nan\} \{eq_zero\}\"\n" +
+                "    0\n"
+            val expected = "ops 10 false 20 1 false 0\n" +
+                "zero 1 6\n" +
+                "nested true 99 1\n" +
+                "eq false true\n"
+            expect(native_program_output(src, "w4g_tuple_nan_prev")).to_equal(expected)

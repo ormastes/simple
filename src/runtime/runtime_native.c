@@ -7337,7 +7337,8 @@ static int rt_core_value_eq_inner(
     int64_t left,
     int64_t right,
     RtCoreEqPair* visited,
-    size_t visited_len);
+    size_t visited_len,
+    int float_bits_eq);
 
 /* `expected` is a raw word from a bytes/u64-packed array, i.e. an UNSIGNED
  * value that may have its top bit set (packed `-1` == 2^64-1). The generic
@@ -7356,11 +7357,13 @@ static int rt_core_generic_int_eq(int64_t value, int64_t expected_raw) {
 }
 
 static int64_t spl_core_slot_value(const RtCoreArray* array, int64_t i);
+static uint64_t rt_core_dict_float_bits(int64_t k);
 static int rt_core_array_eq(
     RtCoreArray* left,
     RtCoreArray* right,
     RtCoreEqPair* visited,
-    size_t visited_len) {
+    size_t visited_len,
+    int float_bits_eq) {
     if (left == right) return 1;
     if (!left || !right || left->len != right->len) return 0;
     for (size_t i = 0; i < visited_len; i++) {
@@ -7375,12 +7378,13 @@ static int rt_core_array_eq(
     int right_u64 = (right->flags & RT_CORE_ARRAY_FLAG_U64_PACKED) != 0;
     if ((left->flags | right->flags) & RT_CORE_ARRAY_FLAG_F64_PACKED) {
         /* Packed f64 on either side: compare element VALUES, exactly as two
-         * boxed arrays compare (NaN is unequal to itself, -0.0 equals 0.0, a
-         * float never equals an integer), never raw words. */
+         * boxed arrays compare (NaN is unequal to itself under IEEE ==, or
+         * bitwise equal when float_bits_eq is set for dict keys; -0.0 equals
+         * 0.0; a float never equals an integer), never raw words. */
         for (int64_t i = 0; i < left->len; i++) {
             int64_t lhs = spl_core_slot_value(left, i);
             int64_t rhs = spl_core_slot_value(right, i);
-            int same = rt_core_value_eq_inner(lhs, rhs, visited, visited_len);
+            int same = rt_core_value_eq_inner(lhs, rhs, visited, visited_len, float_bits_eq);
             if (left->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) spl_core_scratch_float_release(lhs);
             if (right->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) spl_core_scratch_float_release(rhs);
             if (!same) return 0;
@@ -7422,7 +7426,8 @@ static int rt_core_array_eq(
                        ((int64_t*)left->data)[i],
                        ((int64_t*)right->data)[i],
                        visited,
-                       visited_len)) {
+                       visited_len,
+                       float_bits_eq)) {
             return 0;
         }
     }
@@ -7433,15 +7438,17 @@ static int rt_core_enum_eq(
     RtCoreEnum* left,
     RtCoreEnum* right,
     RtCoreEqPair* visited,
-    size_t visited_len) {
+    size_t visited_len,
+    int float_bits_eq) {
     if (!left || !right || left->enum_id != right->enum_id ||
         left->discriminant != right->discriminant) {
         return 0;
     }
     /* Canonical Option (enum_id 1), positional Some = 0: a generic/untyped
      * producer stores a tagged float payload while an explicit typed `Some(x)`
-     * stores raw IEEE-754 bits. Compare both as floats (IEEE `==`) so
-     * `-0.0 == 0.0` is true and `NaN == NaN` is false. Rust twin:
+     * stores raw IEEE-754 bits. Compare both as floats (IEEE `==` for normal
+     * equality, or folded 64-bit bits in dictionary key mode so NaN members
+     * remain findable and -0.0/+0.0 collapse to one key). Rust twin:
      * value/sffi/equality.rs heap_value_eq. */
     if (left->enum_id == 1u && left->discriminant == 0 &&
         (rt_core_is_float(left->payload) || rt_core_is_float(right->payload))) {
@@ -7458,16 +7465,25 @@ static int rt_core_enum_eq(
         } else {
             memcpy(&r, &right->payload, sizeof(r));
         }
+        if (float_bits_eq) {
+            if (l == 0.0) l = 0.0;
+            if (r == 0.0) r = 0.0;
+            uint64_t lb = 0, rb = 0;
+            memcpy(&lb, &l, sizeof(lb));
+            memcpy(&rb, &r, sizeof(rb));
+            return lb == rb;
+        }
         return l == r;
     }
-    return rt_core_value_eq_inner(left->payload, right->payload, visited, visited_len);
+    return rt_core_value_eq_inner(left->payload, right->payload, visited, visited_len, float_bits_eq);
 }
 
 /* Equality for everything that is not an array/enum (identity, float, wide
  * int, special, string). Returns 0/1 when decided, -1 when the operands may be
  * containers and the caller must compare them structurally. */
-static int rt_core_eq_leaf(int64_t left, int64_t right) {
+static int rt_core_eq_leaf(int64_t left, int64_t right, int float_bits_eq) {
     if (left == right) {
+        if (float_bits_eq) return 1;
         /* One handle to a heap-boxed NaN is still unequal to itself, as `==`
          * on f64 is (Rust twin: value_eq_inner). Raw non-heap words keep the
          * identity answer. */
@@ -7475,8 +7491,11 @@ static int rt_core_eq_leaf(int64_t left, int64_t right) {
         return !(same && isnan(same->value));
     }
     if (rt_core_is_float(left) || rt_core_is_float(right)) {
-        return rt_core_is_float(left) && rt_core_is_float(right) &&
-            rt_core_as_float(left) == rt_core_as_float(right);
+        if (!rt_core_is_float(left) || !rt_core_is_float(right)) return 0;
+        if (float_bits_eq) {
+            return rt_core_dict_float_bits(left) == rt_core_dict_float_bits(right);
+        }
+        return rt_core_as_float(left) == rt_core_as_float(right);
     }
     {
         int numeric = spl_core_heap_int_eq(left, right);
@@ -7496,24 +7515,25 @@ static int rt_core_value_eq_inner(
     int64_t left,
     int64_t right,
     RtCoreEqPair* visited,
-    size_t visited_len) {
-    int leaf = rt_core_eq_leaf(left, right);
+    size_t visited_len,
+    int float_bits_eq) {
+    int leaf = rt_core_eq_leaf(left, right, float_bits_eq);
     if (leaf >= 0) return leaf;
     RtCoreArray* left_array = rt_core_as_registered_array(left);
     RtCoreArray* right_array = rt_core_as_registered_array(right);
     if (left_array || right_array) {
-        return rt_core_array_eq(left_array, right_array, visited, visited_len);
+        return rt_core_array_eq(left_array, right_array, visited, visited_len, float_bits_eq);
     }
     RtCoreEnum* left_enum = rt_core_as_registered_enum(left);
     RtCoreEnum* right_enum = rt_core_as_registered_enum(right);
     if (left_enum || right_enum) {
-        return rt_core_enum_eq(left_enum, right_enum, visited, visited_len);
+        return rt_core_enum_eq(left_enum, right_enum, visited, visited_len, float_bits_eq);
     }
     return 0;
 }
 
 int64_t rt_native_eq(int64_t left, int64_t right) {
-    int leaf = rt_core_eq_leaf(left, right);
+    int leaf = rt_core_eq_leaf(left, right, 0);
     if (leaf >= 0) return leaf;
     RtCoreArray* left_array = rt_core_as_registered_array(left);
     RtCoreArray* right_array = rt_core_as_registered_array(right);
@@ -7523,9 +7543,9 @@ int64_t rt_native_eq(int64_t left, int64_t right) {
 
     RtCoreEqPair visited[RT_CORE_EQ_MAX_ARRAY_PAIRS];
     if (left_array || right_array) {
-        return rt_core_array_eq(left_array, right_array, visited, 0);
+        return rt_core_array_eq(left_array, right_array, visited, 0, 0);
     }
-    return rt_core_enum_eq(left_enum, right_enum, visited, 0);
+    return rt_core_enum_eq(left_enum, right_enum, visited, 0, 0);
 }
 
 int64_t rt_value_eq(int64_t left, int64_t right) {
@@ -17962,18 +17982,26 @@ static uint64_t rt_core_dict_hash(RtCoreDict* d, int64_t k, int inserting) {
     return rt_core_dict_mix((uint64_t)k);
 }
 
-/* Key equality for the slot scan. rt_native_eq everywhere EXCEPT float keys,
- * which are compared on the full 64-bit pattern rt_core_dict_float_bits
- * produces rather than by IEEE `==`. Bitwise is what a hash key needs: it is
- * exact (the truncating canon above was not) and it keeps a NaN key findable,
- * which IEEE `==` would not. -0.0/+0.0 stay one key via the fold. */
+/* Key equality for the slot scan. Structural equality everywhere, with floats
+ * (both top-level and inside tuple/array/enum keys) compared on the full
+ * 64-bit pattern rt_core_dict_float_bits produces rather than by IEEE `==`.
+ * Bitwise is what a hash key needs: it is exact and keeps NaN keys (and tuple
+ * keys carrying NaN members) findable, while -0.0/+0.0 stay one key via the
+ * fold and `==` on values keeps IEEE NaN != NaN. */
 static int rt_core_dict_key_eq(int64_t a, int64_t b) {
-    if (a == b) return 1;
-    if (rt_core_is_float(a) || rt_core_is_float(b)) {
-        if (!rt_core_is_float(a) || !rt_core_is_float(b)) return 0;
-        return rt_core_dict_float_bits(a) == rt_core_dict_float_bits(b);
+    int leaf = rt_core_eq_leaf(a, b, 1);
+    if (leaf >= 0) return leaf;
+    RtCoreArray* left_array = rt_core_as_registered_array(a);
+    RtCoreArray* right_array = rt_core_as_registered_array(b);
+    RtCoreEnum* left_enum = rt_core_as_registered_enum(a);
+    RtCoreEnum* right_enum = rt_core_as_registered_enum(b);
+    if (!left_array && !right_array && !left_enum && !right_enum) return 0;
+
+    RtCoreEqPair visited[RT_CORE_EQ_MAX_ARRAY_PAIRS];
+    if (left_array || right_array) {
+        return rt_core_array_eq(left_array, right_array, visited, 0, 1);
     }
-    return rt_native_eq(a, b) != 0;
+    return rt_core_enum_eq(left_enum, right_enum, visited, 0, 1);
 }
 
 /* Reader invalidation never prevents an ordinary dictionary mutation. Zero

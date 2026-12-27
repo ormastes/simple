@@ -1,0 +1,57 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/result_tuple_payload.spl
+# @req REQ-SSPEC-UNIT
+"""
+Prevention invariants for `optional_tuple_with_list_of_tuples_refused_natively_2026-12-24`:
+Covers both Optional and Result tuples carrying lists of tuples, including:
+- `Result<(i64, [i64], [(i64, [i64])]), text>` with `?` propagation and `.unwrap()`
+- `[(text, i64)]` text-bearing tuple elements inside optional and Result tuples
+- Nested tuple elements `[(i64, (i64, [i64]))]` inside optional tuples
+- `for` iteration over the projected list of tuples
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+describe "Optional and Result tuple list-of-tuples prevention":
+    if host_os() != "linux":
+        skip("verifies Result and Optional tuples with list-of-tuples slots natively", "the link line uses Linux linker flags")
+    else:
+        it "supports Result ?, unwrap, text tuple elements, nested tuples, and iteration":
+            step("Build and execute Result and Optional list-of-tuples matrix natively")
+            val src = "fn make_res(ok: bool) -> Result<(i64, [i64], [(i64, [i64])]), text>:\n" +
+                "    if not ok:\n" +
+                "        return Err(\"boom\")\n" +
+                "    Ok((9, [2, 4], [(11, [6, 7]), (12, [8])]))\n" +
+                "fn use_try(ok: bool) -> Result<i64, text>:\n" +
+                "    val t = make_res(ok)?\n" +
+                "    var sum = t[0] + t[1][1]\n" +
+                "    for pair in t[2]:\n" +
+                "        sum = sum + pair.0 + pair.1[0]\n" +
+                "    Ok(sum)\n" +
+                "fn make_text_opt() -> (text, [(text, i64)])?:\n" +
+                "    Some((\"hdr\", [(\"a\", 3), (\"bc\", 4)]))\n" +
+                "fn make_nested_opt() -> (i64, [(i64, (i64, [i64]))])?:\n" +
+                "    Some((1, [(2, (3, [4, 5]))]))\n" +
+                "fn main():\n" +
+                "    match use_try(true):\n" +
+                "        case Ok(v): print \"try_ok \{v\}\"\n" +
+                "        case Err(e): print \"try_err \{e\}\"\n" +
+                "    match use_try(false):\n" +
+                "        case Ok(v): print \"try_ok \{v\}\"\n" +
+                "        case Err(e): print \"try_err \{e\}\"\n" +
+                "    val u = make_res(true).unwrap()\n" +
+                "    print \"unwrap \{u[0]\} \{u[2][0].1[1]\}\"\n" +
+                "    val tp = make_text_opt()\n" +
+                "    if tp != nil:\n" +
+                "        print \"text \{tp[0]\} \{tp[1][0].0\} \{tp[1][1].0\} \{tp[1][1].1\}\"\n" +
+                "    val np = make_nested_opt()\n" +
+                "    if np != nil:\n" +
+                "        print \"nested \{np[0]\} \{np[1][0].0\} \{np[1][0].1.0\} \{np[1][0].1.1[1]\}\"\n"
+            val expected = "try_ok 50\n" +
+                "try_err boom\n" +
+                "unwrap 9 7\n" +
+                "text hdr a bc 4\n" +
+                "nested 1 2 3 5\n"
+            expect(native_program_output(src, "w4g_opt_tuple_list_prev")).to_equal(expected)
