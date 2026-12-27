@@ -835,7 +835,9 @@ bool rt_webgpu_compute_draw(int64_t handle, int32_t op_kind, int32_t x, int32_t 
  * active backend). Uses private names + /alternatename on MSVC and weak
  * symbols elsewhere so any real provider overrides cleanly regardless of link
  * order. All 30 bodies are fail-closed constants matching each extern fn
- * contract (bool -> false, counts/handles -> 0, text -> "", text? -> nil). */
+ * contract (bool -> false, counts/handles -> 0, CUDA/Engine2D status and
+ * transfer + oneAPI malloc_shared -> -3, oneAPI get_device -> -1,
+ * text -> "", text? -> nil). */
 int64_t rt_value_nil(void);
 #if defined(_MSC_VER)
 int64_t core_c_backfill_cuda_shutdown(void) { return -3; }
@@ -924,55 +926,62 @@ SPL_CORE_C_ALT(webgpu_adapter_name)
 SPL_CORE_C_ALT(webgpu_adapter_is_cpu)
 #undef SPL_CORE_C_ALT
 #else
-SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_cuda_shutdown(void) { return -3; }
-SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_engine2d_pack_args_4(int64_t a, int64_t b, int64_t c, int64_t d) {
+#if defined(_WIN32)
+/* PE/COFF weak function definitions fail cross-TU resolution under MinGW/binutils. */
+#define SPL_OPTIONAL_GPU_BACKFILL_WEAK
+#else
+#define SPL_OPTIONAL_GPU_BACKFILL_WEAK SPL_RUST_PEER_WEAK
+#endif
+SPL_OPTIONAL_GPU_BACKFILL_WEAK int64_t rt_cuda_shutdown(void) { return -3; }
+SPL_OPTIONAL_GPU_BACKFILL_WEAK int64_t rt_engine2d_pack_args_4(int64_t a, int64_t b, int64_t c, int64_t d) {
     (void)a; (void)b; (void)c; (void)d; return 0;
 }
-SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_engine2d_pack_args_8(int64_t a, int64_t b, int64_t c, int64_t d,
+SPL_OPTIONAL_GPU_BACKFILL_WEAK int64_t rt_engine2d_pack_args_8(int64_t a, int64_t b, int64_t c, int64_t d,
                                                             int64_t e, int64_t f, int64_t g, int64_t h) {
     (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; return 0;
 }
-SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_engine2d_upload_pixels(int64_t dst, int64_t pixels, int64_t count) {
+SPL_OPTIONAL_GPU_BACKFILL_WEAK int64_t rt_engine2d_upload_pixels(int64_t dst, int64_t pixels, int64_t count) {
     (void)dst; (void)pixels; (void)count; return -3;
 }
-SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_engine2d_download_pixels(int64_t src, int64_t pixels, int64_t byte_size) {
+SPL_OPTIONAL_GPU_BACKFILL_WEAK int64_t rt_engine2d_download_pixels(int64_t src, int64_t pixels, int64_t byte_size) {
     (void)src; (void)pixels; (void)byte_size; return -3;
 }
-SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_engine2d_upload_host_buf(int64_t dst, int64_t host_buf, int64_t byte_size) {
+SPL_OPTIONAL_GPU_BACKFILL_WEAK int64_t rt_engine2d_upload_host_buf(int64_t dst, int64_t host_buf, int64_t byte_size) {
     (void)dst; (void)host_buf; (void)byte_size; return -3;
 }
-SPL_HOSTED_UNAVAILABLE_WEAK bool rt_intel_init(void) { return false; }
-SPL_HOSTED_UNAVAILABLE_WEAK bool rt_intel_shutdown(void) { return false; }
-SPL_HOSTED_UNAVAILABLE_WEAK bool rt_intel_is_available(void) { return false; }
-SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_intel_driver_count(void) { return 0; }
-SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_intel_device_count(void) { return 0; }
-SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_intel_command_list_create(void) { return 0; }
-SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_intel_kernel_create(int64_t module, int64_t name) {
+SPL_OPTIONAL_GPU_BACKFILL_WEAK bool rt_intel_init(void) { return false; }
+SPL_OPTIONAL_GPU_BACKFILL_WEAK bool rt_intel_shutdown(void) { return false; }
+SPL_OPTIONAL_GPU_BACKFILL_WEAK bool rt_intel_is_available(void) { return false; }
+SPL_OPTIONAL_GPU_BACKFILL_WEAK int64_t rt_intel_driver_count(void) { return 0; }
+SPL_OPTIONAL_GPU_BACKFILL_WEAK int64_t rt_intel_device_count(void) { return 0; }
+SPL_OPTIONAL_GPU_BACKFILL_WEAK int64_t rt_intel_command_list_create(void) { return 0; }
+SPL_OPTIONAL_GPU_BACKFILL_WEAK int64_t rt_intel_kernel_create(int64_t module, int64_t name) {
     (void)module; (void)name; return 0;
 }
-SPL_HOSTED_UNAVAILABLE_WEAK bool rt_intel_launch_kernel(int64_t cmd, int64_t kernel, int64_t gx, int64_t gy, int64_t gz) {
+SPL_OPTIONAL_GPU_BACKFILL_WEAK bool rt_intel_launch_kernel(int64_t cmd, int64_t kernel, int64_t gx, int64_t gy, int64_t gz) {
     (void)cmd; (void)kernel; (void)gx; (void)gy; (void)gz; return false;
 }
-SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_intel_mem_alloc(int64_t size) { (void)size; return 0; }
-SPL_HOSTED_UNAVAILABLE_WEAK bool rt_intel_mem_free(int64_t ptr) { (void)ptr; return false; }
-SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_oneapi_device_name(int64_t device) { (void)device; return rt_string_new(NULL, 0); }
-SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_oneapi_device_type(int64_t device) { (void)device; return rt_string_new(NULL, 0); }
-SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_oneapi_device_memory(int64_t device) { (void)device; return 0; }
-SPL_HOSTED_UNAVAILABLE_WEAK bool rt_oneapi_set_device(int64_t device) { (void)device; return false; }
-SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_oneapi_get_device(void) { return -1; }
-SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_oneapi_malloc_shared(int64_t size) { (void)size; return -3; }
-SPL_HOSTED_UNAVAILABLE_WEAK bool rt_oneapi_memcpy_d2h(int64_t dst_data, int64_t src, int64_t size) {
+SPL_OPTIONAL_GPU_BACKFILL_WEAK int64_t rt_intel_mem_alloc(int64_t size) { (void)size; return 0; }
+SPL_OPTIONAL_GPU_BACKFILL_WEAK bool rt_intel_mem_free(int64_t ptr) { (void)ptr; return false; }
+SPL_OPTIONAL_GPU_BACKFILL_WEAK int64_t rt_oneapi_device_name(int64_t device) { (void)device; return rt_string_new(NULL, 0); }
+SPL_OPTIONAL_GPU_BACKFILL_WEAK int64_t rt_oneapi_device_type(int64_t device) { (void)device; return rt_string_new(NULL, 0); }
+SPL_OPTIONAL_GPU_BACKFILL_WEAK int64_t rt_oneapi_device_memory(int64_t device) { (void)device; return 0; }
+SPL_OPTIONAL_GPU_BACKFILL_WEAK bool rt_oneapi_set_device(int64_t device) { (void)device; return false; }
+SPL_OPTIONAL_GPU_BACKFILL_WEAK int64_t rt_oneapi_get_device(void) { return -1; }
+SPL_OPTIONAL_GPU_BACKFILL_WEAK int64_t rt_oneapi_malloc_shared(int64_t size) { (void)size; return -3; }
+SPL_OPTIONAL_GPU_BACKFILL_WEAK bool rt_oneapi_memcpy_d2h(int64_t dst_data, int64_t src, int64_t size) {
     (void)dst_data; (void)src; (void)size; return false;
 }
-SPL_HOSTED_UNAVAILABLE_WEAK bool rt_oneapi_memcpy_h2d(int64_t dst, int64_t src_data, int64_t size) {
+SPL_OPTIONAL_GPU_BACKFILL_WEAK bool rt_oneapi_memcpy_h2d(int64_t dst, int64_t src_data, int64_t size) {
     (void)dst; (void)src_data; (void)size; return false;
 }
-SPL_HOSTED_UNAVAILABLE_WEAK bool rt_oneapi_synchronize(void) { return false; }
-SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_oneapi_get_last_error(void) { return rt_string_new(NULL, 0); }
-SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_opengl_get_last_error(void) { return rt_value_nil(); }
-SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_webgpu_adapter_count(void) { return 0; }
-SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_webgpu_adapter_name(int64_t index) { (void)index; return rt_string_new(NULL, 0); }
-SPL_HOSTED_UNAVAILABLE_WEAK bool rt_webgpu_adapter_is_cpu(int64_t index) { (void)index; return false; }
+SPL_OPTIONAL_GPU_BACKFILL_WEAK bool rt_oneapi_synchronize(void) { return false; }
+SPL_OPTIONAL_GPU_BACKFILL_WEAK int64_t rt_oneapi_get_last_error(void) { return rt_string_new(NULL, 0); }
+SPL_OPTIONAL_GPU_BACKFILL_WEAK int64_t rt_opengl_get_last_error(void) { return rt_value_nil(); }
+SPL_OPTIONAL_GPU_BACKFILL_WEAK int64_t rt_webgpu_adapter_count(void) { return 0; }
+SPL_OPTIONAL_GPU_BACKFILL_WEAK int64_t rt_webgpu_adapter_name(int64_t index) { (void)index; return rt_string_new(NULL, 0); }
+SPL_OPTIONAL_GPU_BACKFILL_WEAK bool rt_webgpu_adapter_is_cpu(int64_t index) { (void)index; return false; }
+#undef SPL_OPTIONAL_GPU_BACKFILL_WEAK
 #endif
 
 /* Real POSIX fd helpers (mirror interpreter_extern/qmp_socket.rs semantics). */
