@@ -409,13 +409,25 @@ impl Lowerer {
         ctx: &mut FunctionContext,
     ) -> LowerResult<HirExpr> {
         self.check_unit_binary(op, left, right, ctx)?;
-        let mut left_hir = self.lower_expr(left, ctx)?;
+        let saved_target = self.expected_target_type.take();
+        let operand_target = if matches!(op, ast::BinOp::And | ast::BinOp::Or) {
+            saved_target
+        } else {
+            None
+        };
+        self.expected_target_type = operand_target;
+        let left_res = self.lower_expr(left, ctx);
+        self.expected_target_type = saved_target;
+        let mut left_hir = left_res?;
         if let (ast::BinOp::Is, Expr::Identifier(name)) = (op, right) {
             if let Some((index, _)) = self.union_member(left_hir.ty, &ast::Type::Simple(name.clone())) {
                 return Ok(Self::union_member_test(&left_hir, index));
             }
         }
-        let mut right_hir = self.lower_expr(right, ctx)?;
+        self.expected_target_type = operand_target;
+        let right_res = self.lower_expr(right, ctx);
+        self.expected_target_type = saved_target;
+        let mut right_hir = right_res?;
         // Compare a guarded sequence to a bare sequence by value. Comparisons
         // with nil and other Option values must still check the original tags.
         if matches!(op, ast::BinOp::Eq | ast::BinOp::NotEq | ast::BinOp::Add) {
@@ -426,11 +438,11 @@ impl Lowerer {
                 right_hir = self.guarded_sequence_read(right_hir, ctx);
             }
         }
-        // `a.last() == nil` tests the Option; a tested binding of an accessor
-        // is compared as `T?` only with an optional.
-        if matches!(op, ast::BinOp::Eq | ast::BinOp::NotEq) && right_hir.ty == TypeId::NIL {
+        // `a.last() == nil` / `a.last() is nil` tests the Option; a tested
+        // binding of an accessor is compared as `T?` only with an optional.
+        if matches!(op, ast::BinOp::Eq | ast::BinOp::Is | ast::BinOp::NotEq) && right_hir.ty == TypeId::NIL {
             left_hir = self.scalar_accessor_as_optional(left_hir);
-        } else if matches!(op, ast::BinOp::Eq | ast::BinOp::NotEq) && left_hir.ty == TypeId::NIL {
+        } else if matches!(op, ast::BinOp::Eq | ast::BinOp::Is | ast::BinOp::NotEq) && left_hir.ty == TypeId::NIL {
             right_hir = self.scalar_accessor_as_optional(right_hir);
         } else if matches!(op, ast::BinOp::Eq | ast::BinOp::NotEq) {
             if self.is_option_type(right_hir.ty) {

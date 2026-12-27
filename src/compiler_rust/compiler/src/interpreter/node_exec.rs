@@ -81,6 +81,32 @@ pub(crate) fn coerce_let_value(value: Value, ty: Option<&Type>, init: Option<&si
     coerce_to_declared_type(value, ty)
 }
 
+fn reject_absent_accessor_into_plain(
+    value: &Value,
+    ty: Option<&Type>,
+    rhs: Option<&Expr>,
+) -> Result<(), CompileError> {
+    let Some(Expr::MethodCall { method, args, .. }) = rhs else {
+        return Ok(());
+    };
+    if !args.is_empty() || !matches!(method.as_str(), "last" | "first" | "pop") {
+        return Ok(());
+    }
+    let Some(ty) = ty else {
+        return Ok(());
+    };
+    let resolved = super::resolve_declared_type_alias(ty);
+    if crate::hir::lower::is_optional_ast_type(&resolved)
+        || matches!(resolved, Type::Simple(ref n) if matches!(n.as_str(), "any" | "Any" | "bool"))
+    {
+        return Ok(());
+    }
+    if value.is_nil_like() {
+        return Err(CompileError::semantic(format!("{method}: element is None")));
+    }
+    Ok(())
+}
+
 /// `val n: i64 = o` and `P(x: o)` with a present `o: i64?` take the payload,
 /// as a parameter does. Not bool, which takes the presence.
 fn open_present_option(value: Value, ty: Option<&Type>) -> Value {
@@ -117,6 +143,9 @@ pub(crate) fn coerce_to_declared_type(value: Value, ty: Option<&Type>) -> Value 
         // (bug: seed_constructor_static_method_no_literal_coercion_2026-07-20).
         Some(Type::Simple(name)) if name == "f64" || name == "f32" => coerce_to_declared_float(value, ty),
         Some(Type::Optional(inner)) if is_float_type(inner) => coerce_to_declared_float(value, ty),
+        Some(Type::Generic { name, args }) if name == "Option" && args.len() == 1 && is_float_type(&args[0]) => {
+            coerce_to_declared_float(value, ty)
+        }
         // A `:symbol` bound into a `text` slot becomes its bare text (the same
         // spelling `.to_text()` produces), so `method_missing(name: text, ...)`
         // interpolates `name` without a leading `:`.
@@ -137,6 +166,31 @@ pub(crate) fn coerce_to_declared_type(value: Value, ty: Option<&Type>) -> Value 
         }
         Some(Type::Array { element, .. }) if has_coercible_slot_type(element) => {
             coerce_to_declared_array(value, element)
+        }
+        Some(Type::Tuple(elem_tys)) => match value {
+            Value::Tuple(items) if items.len() == elem_tys.len() => Value::Tuple(
+                items
+                    .into_iter()
+                    .zip(elem_tys.iter())
+                    .map(|(item, elem_ty)| coerce_to_declared_type(item, Some(elem_ty)))
+                    .collect(),
+            ),
+            other => other,
+        },
+        Some(Type::Generic { name, args })
+            if matches!(name.as_str(), "Dict" | "HashMap") && args.len() == 2 =>
+        {
+            match value {
+                Value::Dict(map) => {
+                    let val_ty = &args[1];
+                    let coerced: indexmap::IndexMap<String, Value> = map
+                        .iter()
+                        .map(|(k, v)| (k.clone(), coerce_to_declared_type(v.clone(), Some(val_ty))))
+                        .collect();
+                    Value::Dict(Arc::new(coerced))
+                }
+                other => other,
+            }
         }
         _ => value,
     }
@@ -191,7 +245,11 @@ pub(crate) fn has_coercible_slot_type(ty: &Type) -> bool {
         match ty {
             Type::Capability { inner, .. } | Type::Optional(inner) => check(inner),
             Type::Array { element: inner, .. } => flat_optional_inner(inner).is_some() || check(inner),
+            Type::Tuple(elems) => elems.iter().any(check),
             Type::Generic { name, args } if name == "Option" && args.len() == 1 => check(&args[0]),
+            Type::Generic { name, args } if matches!(name.as_str(), "Dict" | "HashMap") && args.len() == 2 => {
+                check(&args[1])
+            }
             Type::Simple(name) => matches!(
                 name.as_str(),
                 "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" | "f32" | "f64"
@@ -209,6 +267,7 @@ pub(crate) fn has_coercible_slot_type(ty: &Type) -> bool {
 pub(crate) fn should_record_declared_slot_type(ty: &Type) -> bool {
     let resolved = super::resolve_declared_type_alias(ty);
     has_coercible_slot_type(&resolved)
+        || matches!(&resolved, Type::Simple(name) if matches!(name.as_str(), "bool" | "any" | "Any"))
         || crate::impl_duplicate_check::has_narrow_integer_payload(&resolved)
         || crate::hir::lower::is_optional_ast_type(&resolved)
         || crate::hir::lower::collection_element_is_optional_ast_type(&resolved)
@@ -573,6 +632,20 @@ pub(crate) fn coerce_to_declared_float(value: Value, ty: Option<&Type>) -> Value
             },
             other => coerce_to_declared_float(other, Some(inner)),
         },
+        Some(Type::Generic { name, args }) if name == "Option" && args.len() == 1 && is_float_type(&args[0]) => {
+            match value {
+                Value::Enum {
+                    enum_name,
+                    variant,
+                    payload: Some(payload),
+                } if enum_name == "Option" => Value::Enum {
+                    enum_name,
+                    variant,
+                    payload: Some(Box::new(coerce_to_declared_float(*payload, Some(&args[0])))),
+                },
+                other => coerce_to_declared_float(other, Some(&args[0])),
+            }
+        }
         Some(Type::Simple(name)) if name == "f32" => match value {
             Value::Int(i) => Value::Float32(i as f32),
             Value::UInt { value, .. } => Value::Float32(value as f32),
@@ -1461,6 +1534,7 @@ pub(crate) fn exec_node(
                     ));
                 }
                 // Validate and constrain value based on type annotation
+                reject_absent_accessor_into_plain(&value, type_annotation, let_stmt.value.as_ref())?;
                 let value = open_present_option(value, type_annotation);
                 let value = match type_annotation {
                     // `bool` locals take `.?` presence (see `coerce_to_declared_type`).
@@ -2629,6 +2703,7 @@ pub(crate) fn exec_assignment(
         };
         let value = coerce_to_declared_float(value, declared_f32_ty.as_ref());
         let value = if assign.op == AssignOp::Assign {
+            reject_absent_accessor_into_plain(&value, slot_ty.as_ref(), Some(&assign.value))?;
             coerce_to_declared_type(value, slot_ty.as_ref())
         } else {
             value

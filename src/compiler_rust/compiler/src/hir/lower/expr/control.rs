@@ -1577,8 +1577,18 @@ impl Lowerer {
         if let Some(pattern) = let_pattern {
             return self.lower_if_let_expr(pattern, condition, then_branch, else_branch, ctx);
         }
-        let cond_hir = Box::new(self.lower_condition(condition, ctx)?);
         let saved_target = self.expected_target_type.take();
+        let cond_res = self.lower_condition(condition, ctx);
+        let cond_hir = match cond_res {
+            Ok(hir) => Box::new(hir),
+            Err(e) => {
+                self.expected_target_type = saved_target;
+                return Err(e);
+            }
+        };
+        if saved_target == Some(TypeId::BOOL) {
+            self.expected_target_type = Some(TypeId::BOOL);
+        }
         let base_places = ctx.presence_guarded_places.clone();
         let mut cleared_places = vec![false; base_places.len()];
         let mut then_names = Vec::new();
@@ -2187,8 +2197,18 @@ impl Lowerer {
         ctx: &mut FunctionContext,
     ) -> LowerResult<HirExpr> {
         // Lower the subject once and store in a local variable to avoid re-evaluation
-        let subject_hir = self.lower_subject_for_patterns(subject, arms.iter().map(|a| &a.pattern), false, ctx)?;
-        self.reject_uninferred(&subject_hir, "a match subject", ctx)?;
+        let saved_target = self.expected_target_type.take();
+        let subject_hir = match self.lower_subject_for_patterns(subject, arms.iter().map(|a| &a.pattern), false, ctx) {
+            Ok(hir) => hir,
+            Err(e) => {
+                self.expected_target_type = saved_target;
+                return Err(e);
+            }
+        };
+        if let Err(e) = self.reject_uninferred(&subject_hir, "a match subject", ctx) {
+            self.expected_target_type = saved_target;
+            return Err(e);
+        }
         let subject_ty = subject_hir.ty;
 
         // Create a temporary local to hold the subject value
@@ -2198,7 +2218,12 @@ impl Lowerer {
 
         // Build the chain of If-Else expressions from the arms
         let exhaust_msg = match_exhausted_message(form, arms.first().map(|a| ("first arm", a.span.line)));
-        let if_chain = self.lower_match_arms(subject_idx, subject_ty, arms, &exhaust_msg, form == "expression", ctx)?;
+        if saved_target == Some(TypeId::BOOL) {
+            self.expected_target_type = Some(TypeId::BOOL);
+        }
+        let if_chain = self.lower_match_arms(subject_idx, subject_ty, arms, &exhaust_msg, form == "expression", ctx);
+        self.expected_target_type = saved_target;
+        let if_chain = if_chain?;
         let result_ty = if_chain.ty;
 
         // Wrap in LetIn to store the subject before evaluating the if-else chain
@@ -2241,10 +2266,21 @@ impl Lowerer {
             return self.lower_match_arm_body(&arm.body, ctx);
         }
 
+        let arm_target = self.expected_target_type.take();
+
         // Generate the condition for this pattern
-        self.check_enum_pattern_arity(&arm.pattern, subject_ty)?;
+        if let Err(e) = self.check_enum_pattern_arity(&arm.pattern, subject_ty) {
+            self.expected_target_type = arm_target;
+            return Err(e);
+        }
         self.current_pattern_span = Some((arm.span.line, arm.span.column));
-        let condition = self.lower_pattern_condition(subject_idx, subject_ty, &arm.pattern, ctx)?;
+        let condition = match self.lower_pattern_condition(subject_idx, subject_ty, &arm.pattern, ctx) {
+            Ok(c) => c,
+            Err(e) => {
+                self.expected_target_type = arm_target;
+                return Err(e);
+            }
+        };
 
         // Extract pattern bindings and add them to context
         // This needs to happen after pattern condition but before guard/body
@@ -2256,12 +2292,25 @@ impl Lowerer {
         let binding_stmts = self.build_pattern_binding_stmts(&arm.pattern, subject_idx, subject_ty, &bindings, ctx);
 
         let (final_condition, binding_stmts) =
-            self.lower_match_guard(condition, arm.guard.as_ref(), binding_stmts, ctx)?;
+            match self.lower_match_guard(condition, arm.guard.as_ref(), binding_stmts, ctx) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    self.expected_target_type = arm_target;
+                    return Err(e);
+                }
+            };
 
         // Lower the arm body with bindings in scope (isolated from sibling arms, TODO 1222).
         let after_guard_places = ctx.presence_guarded_places.clone();
         let mut cleared_in_arm = vec![false; after_guard_places.len()];
-        let then_branch = self.lower_match_arm_body(&arm.body, ctx)?;
+        self.expected_target_type = arm_target;
+        let then_branch = match self.lower_match_arm_body(&arm.body, ctx) {
+            Ok(branch) => branch,
+            Err(e) => {
+                self.expected_target_type = arm_target;
+                return Err(e);
+            }
+        };
         super::super::stmt_lowering::record_cleared_places(
             &after_guard_places,
             &ctx.presence_guarded_places,
@@ -2287,9 +2336,12 @@ impl Lowerer {
         // Truncating would cause local_index references in HIR stmts to be out of bounds.
         self.restore_match_bindings(previous_bindings, ctx);
 
-        // Recursively build the else branch from remaining arms
-        let mut else_branch =
-            self.lower_match_arms(subject_idx, subject_ty, remaining_arms, exhaust_msg, value_position, ctx)?;
+        // Recursively build the else branch from remaining arms, restoring
+        // `arm_target` so a call inside an earlier arm cannot wipe it.
+        self.expected_target_type = arm_target;
+        let else_res = self.lower_match_arms(subject_idx, subject_ty, remaining_arms, exhaust_msg, value_position, ctx);
+        self.expected_target_type = arm_target;
+        let mut else_branch = else_res?;
         super::super::stmt_lowering::apply_cleared_places(&mut ctx.presence_guarded_places, &cleared_in_arm);
         // Class 5: a BOTTOM arm — a return-only arm, a bare `nil`, or
         // `panic(...)` (which lowers to `rt_panic` typed `TypeId::NIL`) —
@@ -5069,68 +5121,74 @@ impl Lowerer {
             }
         }
 
+        let saved_target = self.expected_target_type.take();
         let mut block_stmts = Vec::new();
         let mut result_ty = TypeId::NIL;
         let last_index = statements.len() - 1;
 
-        for (index, stmt) in statements.iter().enumerate() {
-            if !ctx.presence_guarded_places.is_empty() {
-                let mut local_bindings = Vec::new();
-                super::super::stmt_lowering::invalidate_presence_guarded_places_in_node(
-                    stmt,
-                    &mut local_bindings,
-                    ctx,
-                    false,
-                );
-            }
-            match stmt {
-                // A tail `if`/`else` STATEMENT is the block's value (MIR
-                // `lower_block_expr` yields it), so the block takes its arms'
-                // value type. Leaving it NIL made an `if` arm like
-                // `if c:\n    if b: f() else: g()\nelse:\n    []` bottom, the
-                // join took `[]`'s default `[i32]`, and every element read was
-                // narrowed to i32 under the JIT (italic font face lost).
-                // doc/08_tracking/bug/jit_if_arm_tail_if_stmt_typed_nil_italic_lost_2026-11-23.md
-                // A tail `match` STATEMENT is the block's value exactly like a tail
-                // `if`: a nested `match` as the only body of an outer match arm
-                // otherwise typed the whole block NIL/ANY, so `files[k].as_str()`
-                // on the bound payload reached codegen with an erased receiver
-                // (CODEGEN-AMBIGUOUS-METHOD).
-                simple_parser::ast::Node::If(_) | simple_parser::ast::Node::Match(_) if index == last_index => {
-                    let lowered = self.lower_node(stmt, ctx)?;
-                    if let Some(ty) = hir_tail_if_value_type(&lowered) {
-                        let (mut types, mut nil) = (Vec::new(), false);
-                        hir_tail_arms(&lowered, &mut types, &mut nil);
-                        result_ty = self.optional_scalar_join(&types, nil).unwrap_or(ty);
+        let block_result = (|| -> LowerResult<HirExpr> {
+            for (index, stmt) in statements.iter().enumerate() {
+                if !ctx.presence_guarded_places.is_empty() {
+                    let mut local_bindings = Vec::new();
+                    super::super::stmt_lowering::invalidate_presence_guarded_places_in_node(
+                        stmt,
+                        &mut local_bindings,
+                        ctx,
+                        false,
+                    );
+                }
+                self.expected_target_type = if index == last_index { saved_target } else { None };
+                match stmt {
+                    // A tail `if`/`else` STATEMENT is the block's value (MIR
+                    // `lower_block_expr` yields it), so the block takes its arms'
+                    // value type. Leaving it NIL made an `if` arm like
+                    // `if c:\n    if b: f() else: g()\nelse:\n    []` bottom, the
+                    // join took `[]`'s default `[i32]`, and every element read was
+                    // narrowed to i32 under the JIT (italic font face lost).
+                    // doc/08_tracking/bug/jit_if_arm_tail_if_stmt_typed_nil_italic_lost_2026-11-23.md
+                    // A tail `match` STATEMENT is the block's value exactly like a tail
+                    // `if`: a nested `match` as the only body of an outer match arm
+                    // otherwise typed the whole block NIL/ANY, so `files[k].as_str()`
+                    // on the bound payload reached codegen with an erased receiver
+                    // (CODEGEN-AMBIGUOUS-METHOD).
+                    simple_parser::ast::Node::If(_) | simple_parser::ast::Node::Match(_) if index == last_index => {
+                        let lowered = self.lower_node(stmt, ctx)?;
+                        if let Some(ty) = hir_tail_if_value_type(&lowered) {
+                            let (mut types, mut nil) = (Vec::new(), false);
+                            hir_tail_arms(&lowered, &mut types, &mut nil);
+                            result_ty = self.optional_scalar_join(&types, nil).unwrap_or(ty);
+                        }
+                        block_stmts.extend(lowered);
                     }
-                    block_stmts.extend(lowered);
+                    simple_parser::ast::Node::Expression(expr) => {
+                        let expr = self.lower_expr(expr, ctx)?;
+                        result_ty = expr.ty;
+                        block_stmts.push(crate::hir::HirStmt::Expr(expr));
+                    }
+                    simple_parser::ast::Node::Return(ret_stmt) => {
+                        // S70 root cause (native-smoke-matrix `match_value_position_return`):
+                        // same class of bug as the single-statement case in
+                        // `lower_match_arm_body` above — a `return <expr>` inside a
+                        // multi-statement do-block/match-arm body must stay a real
+                        // function-level return (`HirStmt::Return`, which MIR turns
+                        // into an actual block `Terminator::Return`), not a plain
+                        // `HirStmt::Expr` that the enclosing if-chain just treats as
+                        // this block's tail value and falls through past.
+                        let (value, ty) = self.lower_return_stmt_in_expr_context(ret_stmt, ctx)?;
+                        result_ty = ty;
+                        block_stmts.push(crate::hir::HirStmt::Return(value));
+                    }
+                    _ => block_stmts.extend(self.lower_node(stmt, ctx)?),
                 }
-                simple_parser::ast::Node::Expression(expr) => {
-                    let expr = self.lower_expr(expr, ctx)?;
-                    result_ty = expr.ty;
-                    block_stmts.push(crate::hir::HirStmt::Expr(expr));
-                }
-                simple_parser::ast::Node::Return(ret_stmt) => {
-                    // S70 root cause (native-smoke-matrix `match_value_position_return`):
-                    // same class of bug as the single-statement case in
-                    // `lower_match_arm_body` above — a `return <expr>` inside a
-                    // multi-statement do-block/match-arm body must stay a real
-                    // function-level return (`HirStmt::Return`, which MIR turns
-                    // into an actual block `Terminator::Return`), not a plain
-                    // `HirStmt::Expr` that the enclosing if-chain just treats as
-                    // this block's tail value and falls through past.
-                    let (value, ty) = self.lower_return_stmt_in_expr_context(ret_stmt, ctx)?;
-                    result_ty = ty;
-                    block_stmts.push(crate::hir::HirStmt::Return(value));
-                }
-                _ => block_stmts.extend(self.lower_node(stmt, ctx)?),
             }
-        }
 
-        Ok(HirExpr {
-            kind: HirExprKind::Block(block_stmts),
-            ty: result_ty,
-        })
+            Ok(HirExpr {
+                kind: HirExprKind::Block(block_stmts),
+                ty: result_ty,
+            })
+        })();
+        self.expected_target_type = saved_target;
+        block_result
     }
 
     /// Lower a `return` statement appearing directly inside an expression
@@ -6306,8 +6364,14 @@ impl Lowerer {
     /// Non-bool return types are unaffected and lower normally, so
     /// `fn f() -> T?: x.?` still yields `T?` per spec.
     pub(crate) fn lower_bool_return_expr(&mut self, expr: &Expr, ctx: &mut FunctionContext) -> LowerResult<HirExpr> {
-        if ctx.return_type == TypeId::BOOL && matches!(expr, Expr::ExistsCheck(_)) {
-            return self.lower_condition(expr, ctx);
+        if ctx.return_type == TypeId::BOOL {
+            if matches!(expr, Expr::ExistsCheck(_)) {
+                return self.lower_condition(expr, ctx);
+            }
+            let saved = std::mem::replace(&mut self.expected_target_type, Some(TypeId::BOOL));
+            let res = self.lower_expr(expr, ctx);
+            self.expected_target_type = saved;
+            return res;
         }
         self.lower_expr(expr, ctx)
     }
@@ -6343,6 +6407,13 @@ impl Lowerer {
     /// (`f().?`) is evaluated exactly once — the presence test and the unwrap
     /// both read the temp.
     pub(super) fn lower_exists_check(&mut self, expr: &Expr, ctx: &mut FunctionContext) -> LowerResult<HirExpr> {
+        if self.expected_target_type == Some(TypeId::BOOL) {
+            let saved = self.expected_target_type.take();
+            let wrapped = Expr::ExistsCheck(Box::new(expr.clone()));
+            let res = self.lower_condition(&wrapped, ctx);
+            self.expected_target_type = saved;
+            return res;
+        }
         let expr_hir = self.lower_expr(expr, ctx)?;
         let subject_ty = expr_hir.ty;
         if matches!(

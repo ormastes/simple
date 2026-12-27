@@ -1,0 +1,58 @@
+# @cover src/compiler_rust/compiler/src/hir/lower/stmt_lowering.rs
+# @cover src/compiler_rust/compiler/src/interpreter/block_exec.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: plain field assignments stop while optional variables, optional fields, and tested loops work
+
+Bug: seed_accessor_assigned_to_plain_variable_unchecked_2026-12-23
+"""
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{process_run}
+
+class Boxed:
+    plain: i64
+    opt: i64?
+
+fn run_code_stop(mode: text, code: text, expected_msg: text) -> bool:
+    val (out, err, code_rc) = process_run("env", ["SIMPLE_EXECUTION_MODE={mode}", simple_binary(), "-c", code])
+    val combined = "{out}\n{err}"
+    code_rc != 0 and combined.contains(expected_msg)
+
+describe "accessor assigned to plain variable prevention":
+    it "allows non-empty pop/first/last into plain variables and fields":
+        var xs: [i64] = [10, 20, 30]
+        var x: i64 = 0
+        var box_obj = Boxed(plain: 0, opt: None)
+        x = xs.first()
+        expect(x).to_equal(10)
+        x = xs.last()
+        expect(x).to_equal(30)
+        box_obj.plain = xs.pop()
+        expect(box_obj.plain).to_equal(30)
+        expect(xs.len()).to_equal(2)
+
+    it "allows empty pop/first/last into optional variables and optional fields":
+        var empty: [i64] = []
+        var opt_var: i64? = Some(5)
+        opt_var = empty.pop()
+        expect(opt_var ?? -1).to_equal(-1)
+        opt_var = empty.first()
+        expect(opt_var ?? -2).to_equal(-2)
+        var box_obj = Boxed(plain: 1, opt: Some(9))
+        box_obj.opt = empty.last()
+        expect(box_obj.opt ?? -3).to_equal(-3)
+
+    it "drains a tested accessor loop cleanly without a false empty-array stop":
+        var xs: [i64] = [3, 4, 5]
+        var sum: i64 = 0
+        var cur = xs.pop()
+        while cur != nil:
+            sum = sum + (cur ?? 0)
+            cur = xs.pop()
+        expect(sum).to_equal(12)
+
+    it "stops when assigning an empty accessor to a plain struct field in both engines":
+        val src = "class Holder:\n    x: i64\nfn main():\n    var xs: [i64] = []\n    var h = Holder(x: 1)\n    h.x = xs.pop()\n    print h.x\n"
+        for mode in ["interpret", "jit"]:
+            expect(run_code_stop(mode, src, "pop on empty array")).to_equal(true)

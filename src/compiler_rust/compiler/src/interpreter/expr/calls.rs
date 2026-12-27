@@ -422,7 +422,7 @@ pub(super) fn eval_call_expr(
                     _ => None,
                 };
                 if let Some(resolved) = owned_call {
-                    let arg_vals = evaluate_call_args(args, env, functions, classes, enums, impl_methods)?;
+                    let arg_vals = evaluate_call_args(&resolved, args, env, functions, classes, enums, impl_methods)?;
                     if let Some(Value::Object { class, fields }) = env.remove(var_name) {
                         let (result, new_self) = exec_resolved_method_with_self_owned_values(
                             &resolved,
@@ -563,7 +563,7 @@ pub(super) fn eval_call_expr(
                         _ => None,
                     };
                     if let Some(resolved) = owned_field_call {
-                        let arg_vals = evaluate_call_args(args, env, functions, classes, enums, impl_methods)?;
+                        let arg_vals = evaluate_call_args(&resolved, args, env, functions, classes, enums, impl_methods)?;
                         let taken = match env.get_mut(var_name) {
                             Some(Value::Object {
                                 fields: parent_fields, ..

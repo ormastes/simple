@@ -273,6 +273,10 @@ impl Lowerer {
     /// bits of an `f64?`.
     pub(super) fn optional_slot_value(&mut self, expr: HirExpr, inner: Option<TypeId>, ctx: &mut FunctionContext) -> HirExpr {
         let mut expr = Self::narrowed_view_retarget(expr, true, ctx);
+        if let Some(f @ (TypeId::F32 | TypeId::F64)) = inner {
+            let opt_ty = self.module.types.register_optional(f);
+            expr = self.coerce_numeric_for_float_slot(expr, opt_ty);
+        }
         if self.yields_array_accessor(&expr) {
             let payload = self.option_payload(expr.ty).unwrap_or(expr.ty);
             let erased = inner.is_none_or(|ty| ty == TypeId::ANY);
@@ -2814,20 +2818,82 @@ impl Lowerer {
         // `cell.with(\x: x * 2.0, 1.25)` on `fn with<T>(f: fn(T) -> T, ..)`
         // decoded a boxed float as an integer.
         let callback_param_types = self.method_callback_types_for_call(&receiver_hir, method, args);
-        let mut hir_args = match callback_param_types {
-            Some(callbacks) => {
+        let method_bool_targets: Option<Vec<bool>> = if !args.iter().any(|a| matches!(a.value, Expr::Spread(_))) {
+            self.module.types.get_type_name(receiver_hir.ty).and_then(|owner| {
+                let key = format!("{owner}.{method}");
+                let bare_owner = owner.split('<').next().unwrap_or(owner);
+                let bare_owner = bare_owner.rsplit('.').next().unwrap_or(bare_owner);
+                let bare_key = format!("{bare_owner}.{method}");
+                let type_names = self
+                    .method_param_type_names
+                    .get(&key)
+                    .or_else(|| self.method_param_type_names.get(&bare_key))?;
+                let opt_slots = self
+                    .method_param_optional_slots
+                    .get(&key)
+                    .or_else(|| self.method_param_optional_slots.get(&bare_key));
+                let param_names = self
+                    .method_param_names
+                    .get(&key)
+                    .or_else(|| self.method_param_names.get(&bare_key));
+                let is_bool_slot = |slot: usize| {
+                    type_names.get(slot).and_then(|n| n.as_deref()) == Some("bool")
+                        && !opt_slots.and_then(|r| r.get(slot)).copied().unwrap_or(false)
+                };
+                let mut targets = vec![false; args.len()];
+                let mut pos = 0usize;
+                for (i, arg) in args.iter().enumerate() {
+                    let slot = match &arg.name {
+                        Some(an) => param_names.and_then(|ns| ns.iter().position(|n| n == an)),
+                        None => {
+                            let s = pos;
+                            pos += 1;
+                            Some(s)
+                        }
+                    };
+                    if let Some(s) = slot {
+                        targets[i] = is_bool_slot(s);
+                    }
+                }
+                targets.iter().any(|&b| b).then_some(targets)
+            })
+        } else {
+            None
+        };
+        let mut hir_args = match (callback_param_types, method_bool_targets) {
+            (Some(callbacks), bool_targets) => {
                 let mut out = Vec::with_capacity(args.len());
                 for (i, arg) in args.iter().enumerate() {
                     match (&arg.value, callbacks.get(i)) {
                         (Expr::Lambda { params, body, capture_all, .. }, Some(Some(param_tys))) => {
                             out.push(self.lower_lambda_with_param_types(params, body, *capture_all, ctx, param_tys)?);
                         }
+                        _ if bool_targets.as_ref().and_then(|t| t.get(i)).copied().unwrap_or(false) => {
+                            let saved = std::mem::replace(&mut self.expected_target_type, Some(TypeId::BOOL));
+                            let res = self.lower_expr(&arg.value, ctx);
+                            self.expected_target_type = saved;
+                            out.push(res?);
+                        }
                         _ => out.push(self.lower_expr(&arg.value, ctx)?),
                     }
                 }
                 out
             }
-            None => self.lower_call_args(args, ctx)?,
+            (None, Some(bool_targets)) => {
+                let mut out = Vec::with_capacity(args.len());
+                for (i, arg) in args.iter().enumerate() {
+                    if bool_targets[i] {
+                        let saved = std::mem::replace(&mut self.expected_target_type, Some(TypeId::BOOL));
+                        let res = self.lower_expr(&arg.value, ctx);
+                        self.expected_target_type = saved;
+                        out.push(res?);
+                    } else {
+                        out.push(self.lower_expr(&arg.value, ctx)?);
+                    }
+                }
+                out
+            }
+            (None, None) => self.lower_call_args(args, ctx)?,
         };
         // Source arguments for the name-keyed per-slot checks; `None` once
         // named arguments have been bound into declared slot order.

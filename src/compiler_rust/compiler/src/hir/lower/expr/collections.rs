@@ -40,7 +40,10 @@ impl Lowerer {
                 self.expected_target_type = elem_target;
                 let hir = self.lower_expr(e, ctx)?;
                 let hir = match elem_target {
-                    Some(slot) => self.narrowed_value_for_slot(hir, slot, ctx),
+                    Some(slot) => {
+                        let hir = self.narrowed_value_for_slot(hir, slot, ctx);
+                        self.coerce_numeric_for_float_slot(hir, slot)
+                    }
                     None => hir,
                 };
                 // A lambda element is function-typed (todo 1109/1110).
@@ -165,7 +168,10 @@ impl Lowerer {
                     None => element,
                 };
                 hir_exprs.push(match flat_opt_inner {
-                    Some(inner) => self.flatten_optional_array_element(element, inner),
+                    Some(inner) => {
+                        let flat = self.flatten_optional_array_element(element, inner);
+                        self.coerce_numeric_for_float_slot(flat, inner)
+                    }
                     None => element,
                 });
             }
@@ -278,7 +284,10 @@ impl Lowerer {
             let hir_value = match elem_target {
                 Some(t @ (TypeId::F32 | TypeId::F64)) => self.float_array_input(hir_value, t, ctx)?,
                 _ => match flat_opt_inner {
-                    Some(inner) => self.flatten_optional_array_element(hir_value, inner),
+                    Some(inner) => {
+                        let flat = self.flatten_optional_array_element(hir_value, inner);
+                        self.coerce_numeric_for_float_slot(flat, inner)
+                    }
                     None => hir_value,
                 },
             };
@@ -848,15 +857,29 @@ impl Lowerer {
                 None => pos_iter.next(),
             };
             if let Some(expr) = provided_expr {
-                // `flag: opt.?` into a `bool` slot is a test, not a value: the
-                // value form is `T?` and its nil word 3 reads back as true.
-                let bool_slot = registry_fields
+                // `flag: opt.?` or `flag: if c: opt.? else: false` into a `bool`
+                // slot is a presence test, not a value: the value form is `T?`
+                // and its nil word 3 reads back as true.
+                let field_expected_ty = registry_fields
                     .as_ref()
-                    .is_some_and(|rf| rf.iter().any(|(f, t)| f == field_name && *t == TypeId::BOOL));
+                    .and_then(|rf| rf.iter().find(|(f, _)| f == field_name))
+                    .map(|(_, t)| *t)
+                    .or_else(|| trusted_field_types.as_ref().and_then(|t| t.get(field_index)).copied());
+                let bool_slot = field_expected_ty == Some(TypeId::BOOL);
                 let value = if bool_slot && matches!(expr, Expr::ExistsCheck(_)) {
                     self.lower_condition(expr, ctx)?
                 } else {
-                    self.lower_expr(expr, ctx)?
+                    let prev_expected = std::mem::replace(
+                        &mut self.expected_target_type,
+                        field_expected_ty.filter(|t| *t != TypeId::ANY && *t != TypeId::VOID),
+                    );
+                    let res = self.lower_expr(expr, ctx);
+                    self.expected_target_type = prev_expected;
+                    res?
+                };
+                let value = match field_expected_ty {
+                    Some(slot) => self.coerce_numeric_for_float_slot(value, slot),
+                    None => value,
                 };
                 let optional_slot = registry_fields
                     .as_ref()
@@ -947,28 +970,44 @@ impl Lowerer {
     /// method path dispatching on the unqualified name `get` instead of
     /// `Dict.get`, so `d.get(k)` diverged from the annotated form too.
     pub(super) fn lower_dict(&mut self, pairs: &[(Expr, Expr)], ctx: &mut FunctionContext) -> LowerResult<HirExpr> {
-        let mut hir_pairs = Vec::new();
-        let value_slot = self.expected_target_type.and_then(|ty| match self.module.types.get(ty) {
-            Some(HirType::Dict { value, .. }) if self.is_optional_source_type(*value) => Some(*value),
+        let saved_target = self.expected_target_type.take();
+        let value_slot = saved_target.and_then(|ty| match self.module.types.get(ty) {
+            Some(HirType::Dict { value, .. }) if *value != TypeId::ANY && *value != TypeId::VOID => Some(*value),
             _ => None,
         });
 
-        for (key, value) in pairs {
-            let key_hir = self.lower_expr(key, ctx)?;
-            let value_hir = self.lower_expr(value, ctx)?;
-            let value_hir = match value_slot {
-                Some(slot) => self.narrowed_value_for_slot(value_hir, slot, ctx),
-                None => value_hir,
-            };
-            hir_pairs.push((key_hir, value_hir));
-        }
+        let result = (|| -> LowerResult<HirExpr> {
+            let mut hir_pairs = Vec::new();
+            for (key, value) in pairs {
+                self.expected_target_type = None;
+                let key_hir = self.lower_expr(key, ctx)?;
+                self.expected_target_type = value_slot;
+                let value_hir = self.lower_expr(value, ctx)?;
+                let value_hir = match value_slot {
+                    Some(slot) => {
+                        let value_hir = if self.is_optional_source_type(slot) {
+                            self.narrowed_value_for_slot(value_hir, slot, ctx)
+                        } else {
+                            value_hir
+                        };
+                        self.coerce_numeric_for_float_slot(value_hir, slot)
+                    }
+                    None => value_hir,
+                };
+                hir_pairs.push((key_hir, value_hir));
+            }
+            self.expected_target_type = None;
 
-        let dict_ty = self.infer_dict_literal_type(&hir_pairs);
+            let dict_ty = self.infer_dict_literal_type(&hir_pairs);
 
-        Ok(HirExpr {
-            kind: HirExprKind::Dict(hir_pairs),
-            ty: dict_ty,
-        })
+            Ok(HirExpr {
+                kind: HirExprKind::Dict(hir_pairs),
+                ty: dict_ty,
+            })
+        })();
+
+        self.expected_target_type = saved_target;
+        result
     }
 
     /// Infer `Dict { key, value }` for a homogeneous dict literal, or `ANY`.

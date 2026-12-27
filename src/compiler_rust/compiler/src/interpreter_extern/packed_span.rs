@@ -230,6 +230,9 @@ mod tests {
 
     #[test]
     fn every_refusal_is_counted() {
+        if !crate::test_helpers::in_isolated_test_process(module_path!(), "every_refusal_is_counted") {
+            return;
+        }
         let before = rt_packed_span_v1_rejected_count_fn(&[]).unwrap().as_int().unwrap();
         let arr = bytes(64);
         let _ = rt_packed_span_v1_resolve_base_fn(&[arr, Value::Int(0), Value::Int(0), Value::Int(0), Value::Int(4)])

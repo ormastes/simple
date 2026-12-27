@@ -178,7 +178,14 @@ pub(super) fn eval_collection_expr(
                 }
                 for field in &class_def.fields {
                     let val = if let Some(default_expr) = &field.default {
-                        let raw = evaluate_expr(default_expr, env, functions, classes, enums, impl_methods)?;
+                        let resolved = crate::interpreter::resolve_declared_type_alias(&field.ty);
+                        let target = (matches!(resolved, Type::Simple(ref n) if n == "bool")
+                            || matches!(resolved, Type::Array { .. }))
+                        .then_some(resolved);
+                        let raw = {
+                            let _field_target = crate::interpreter::push_expected_target_type(target);
+                            evaluate_expr(default_expr, env, functions, classes, enums, impl_methods)?
+                        };
                         crate::interpreter::coerce_to_declared_field_init_of(
                             class_def,
                             &field.name,
@@ -227,7 +234,15 @@ pub(super) fn eval_collection_expr(
 
             // Explicit fields override spread fields
             for (fname, fexpr) in fields {
-                let v = evaluate_expr(fexpr, env, functions, classes, enums, impl_methods)?;
+                let target = class_def
+                    .as_ref()
+                    .and_then(|cd| cd.fields.iter().find(|f| &f.name == fname))
+                    .map(|f| crate::interpreter::resolve_declared_type_alias(&f.ty))
+                    .filter(|ty| matches!(ty, Type::Simple(n) if n == "bool") || matches!(ty, Type::Array { .. }));
+                let v = {
+                    let _field_target = crate::interpreter::push_expected_target_type(target);
+                    evaluate_expr(fexpr, env, functions, classes, enums, impl_methods)?
+                };
                 let v = if let Some(class_def) = class_def.as_ref() {
                     crate::interpreter::coerce_to_declared_field_init_of(class_def, fname, v, Some(fexpr))
                 } else {

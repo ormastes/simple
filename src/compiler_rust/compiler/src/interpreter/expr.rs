@@ -501,7 +501,15 @@ pub(crate) fn evaluate_expr(
         // See `is_condition_present` in `interpreter_control.rs` for the fix
         // at those call sites.
         Expr::ExistsCheck(inner) => {
-            let val = evaluate_expr(inner, env, functions, classes, enums, impl_methods)?;
+            let expected_is_bool = matches!(
+                crate::interpreter::current_expected_target_type()
+                    .map(|ty| crate::interpreter::resolve_declared_type_alias(&ty)),
+                Some(simple_parser::ast::Type::Simple(name)) if name == "bool"
+            );
+            let val = {
+                let _clear_expected = crate::interpreter::push_expected_target_type(None);
+                evaluate_expr(inner, env, functions, classes, enums, impl_methods)?
+            };
             // First unwrap any Option/Result layer (Some/Ok -> payload, None/Err/Nil -> absent).
             // This also makes `opt.?` a pass-through onto the same nilable representation
             // used elsewhere in the interpreter (raw value or Value::Nil).
@@ -532,7 +540,9 @@ pub(crate) fn evaluate_expr(
                         // All other values (numbers, bools, structs, etc.) are present
                         _ => true,
                     };
-                    if is_present {
+                    if expected_is_bool {
+                        Value::Bool(is_present)
+                    } else if is_present {
                         // Nested optional: `Some(None).?` is PRESENT (outer layer
                         // is Some), but unwrapping to the inner `Option::None`
                         // would make every truthiness consumer read it as absent.
@@ -546,7 +556,13 @@ pub(crate) fn evaluate_expr(
                         Value::Nil
                     }
                 }
-                None => Value::Nil,
+                None => {
+                    if expected_is_bool {
+                        Value::Bool(false)
+                    } else {
+                        Value::Nil
+                    }
+                }
             };
             Ok(result)
         }

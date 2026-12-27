@@ -1,0 +1,146 @@
+# @jit_spec_entry
+# @cover src/compiler_rust/compiler/src/interpreter/expr.rs
+# @cover src/compiler_rust/compiler/src/interpreter/expr/ops.rs
+# @cover src/compiler_rust/compiler/src/interpreter/node_exec.rs
+# @cover src/compiler_rust/compiler/src/interpreter_call/core/arg_binding.rs
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/control.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: x.? is bool presence in every bool place while logical ops, comparisons, and untyped places keep exact semantics
+
+Bug: seed_dotq_in_bool_place_reads_payload_2026-12-24
+"""
+use std.spec.{describe, it, expect}
+
+class Receiver:
+    fn take(b: bool) -> bool:
+        b
+
+fn check_true() -> bool:
+    true
+
+fn helper_bool() -> bool:
+    false
+
+fn touch_side() -> i64:
+    1
+
+fn match_bool_ret(k: i64, a: bool?) -> bool:
+    match k:
+        case 1: a.?
+        case _: false
+
+fn match_after_call_arm(k: i64, a: bool?) -> bool:
+    match k:
+        case 1: helper_bool()
+        case 2: a.?
+        case _: false
+
+fn match_multistmt_arm(k: i64, a: bool?) -> bool:
+    match k:
+        case 1:
+            val _ = touch_side()
+            a.?
+        case _: false
+
+fn explicit_ret_if(c: bool, a: bool?) -> bool:
+    return if c: a.? else: false
+
+fn if_with_call_cond(a: bool?) -> bool:
+    val m: bool = if check_true(): a.? else: false
+    m
+
+fn assign_bool(a: bool?) -> bool:
+    var out: bool = false
+    out = a.?
+    out
+
+fn list_bool_presence(a: bool?) -> bool:
+    val bs: [bool] = [a.?, false]
+    bs[0]
+
+fn text_if_arm(c: bool, a: text?) -> bool:
+    val m: bool = if c: a.? else: false
+    m
+
+fn list_if_arm(c: bool, a: [i64]?) -> bool:
+    val m: bool = if c: a.? else: false
+    m
+
+fn undeclared_if_payload(c: bool, a: bool?) -> text:
+    val m = if c: a.? else: false
+    if val v = m: "{v}" else: "-"
+
+fn binder_payload(a: bool?) -> text:
+    if val v = a.?: "{v}" else: "-"
+
+describe "dotq in bool-declared places prevention":
+    it "handles match return, explicit return if, assignment, and [bool] elements":
+        val absent_b: bool? = None
+        expect(match_bool_ret(1, absent_b)).to_equal(false)
+        expect(match_bool_ret(1, Some(false))).to_equal(true)
+        expect(match_bool_ret(2, Some(true))).to_equal(false)
+        expect(explicit_ret_if(true, absent_b)).to_equal(false)
+        expect(explicit_ret_if(true, Some(false))).to_equal(true)
+        expect(assign_bool(absent_b)).to_equal(false)
+        expect(assign_bool(Some(false))).to_equal(true)
+        expect(list_bool_presence(absent_b)).to_equal(false)
+        expect(list_bool_presence(Some(false))).to_equal(true)
+
+    it "handles logical not/and/or over .? in bool-declared places without inverting absent":
+        val absent_b: bool? = None
+        val present_false: bool? = Some(false)
+        val not_absent: bool = not absent_b.?
+        val not_present: bool = not present_false.?
+        val and_absent: bool = absent_b.? and true
+        val and_present: bool = present_false.? and true
+        val or_absent: bool = absent_b.? or false
+        val or_present: bool = present_false.? or false
+        expect(not_absent).to_equal(true)
+        expect(not_present).to_equal(false)
+        expect(and_absent).to_equal(false)
+        expect(and_present).to_equal(true)
+        expect(or_absent).to_equal(false)
+        expect(or_present).to_equal(true)
+
+    it "does not leak bool target into float comparisons, if conditions, sibling match arms, or multi-stmt arms":
+        val absent_b: bool? = None
+        val present_false: bool? = Some(false)
+        val absent_f: f64? = None
+        val zero_f: f64? = Some(0.0)
+        val one_f: f64? = Some(1.0)
+        val eq_zero: bool = (zero_f.? ?? -1.0) == 0.0
+        val eq_one_zero: bool = (one_f.? ?? -1.0) == 0.0
+        val eq_absent: bool = (absent_f.? ?? -1.0) == -1.0
+        expect(eq_zero).to_equal(true)
+        expect(eq_one_zero).to_equal(false)
+        expect(eq_absent).to_equal(true)
+        expect(if_with_call_cond(absent_b)).to_equal(false)
+        expect(if_with_call_cond(present_false)).to_equal(true)
+        expect(match_after_call_arm(2, absent_b)).to_equal(false)
+        expect(match_after_call_arm(2, present_false)).to_equal(true)
+        expect(match_multistmt_arm(1, absent_b)).to_equal(false)
+        expect(match_multistmt_arm(1, present_false)).to_equal(true)
+        val recv = Receiver()
+        expect(recv.take(if check_true(): absent_b.? else: false)).to_equal(false)
+        expect(recv.take(if check_true(): present_false.? else: false)).to_equal(true)
+
+    it "handles Some(empty text) as present and Some(empty list) as absent in bool arms":
+        val empty_list: [i64] = []
+        val absent_t: text? = None
+        val absent_l: [i64]? = None
+        expect(text_if_arm(true, absent_t)).to_equal(false)
+        expect(text_if_arm(true, Some(""))).to_equal(true)
+        expect(text_if_arm(true, Some("a"))).to_equal(true)
+        expect(list_if_arm(true, absent_l)).to_equal(false)
+        expect(list_if_arm(true, Some(empty_list))).to_equal(false)
+        expect(list_if_arm(true, Some([0]))).to_equal(true)
+
+    it "preserves payload semantics for undeclared if bindings and if val binders":
+        val absent_b: bool? = None
+        expect(undeclared_if_payload(true, absent_b)).to_equal("-")
+        expect(undeclared_if_payload(true, Some(false))).to_equal("false")
+        expect(undeclared_if_payload(true, Some(true))).to_equal("true")
+        expect(binder_payload(absent_b)).to_equal("-")
+        expect(binder_payload(Some(false))).to_equal("false")
+        expect(binder_payload(Some(true))).to_equal("true")

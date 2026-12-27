@@ -1453,7 +1453,7 @@ pub(crate) fn try_place_mutation_in_place(
             // see the receiver in place), then the object is MOVED out of its slot
             // so the callee owns it at refcount 1 and `self.f = v` inside the
             // method mutates without copying the field map.
-            let arg_vals = evaluate_call_args(args, env, functions, classes, enums, impl_methods)?;
+            let arg_vals = evaluate_call_args(&resolved, args, env, functions, classes, enums, impl_methods)?;
             let Some(slot) = place::place_slot_mut(env, &target) else {
                 return Ok(None);
             };
@@ -1835,7 +1835,7 @@ fn handle_method_call_with_self_update_inner(
             // doc/08_tracking/bug/bytebuffer_struct_param_mutation_not_persisted_2026-09-01.md.
             if let Value::Object { class, fields } = &inner_result {
                 if let Some(resolved) = resolve_object_method(classes, impl_methods, class, fields, method) {
-                    let eval_args = evaluate_call_args(args, env, functions, classes, enums, impl_methods)?;
+                    let eval_args = evaluate_call_args(&resolved, args, env, functions, classes, enums, impl_methods)?;
                     // The chain threads one mutable identity only when the
                     // inner `me` returned its own self (same field storage) and
                     // the outer call is `me` too. A `me` that returns a NEW
@@ -2166,7 +2166,7 @@ fn handle_method_call_with_self_update_inner(
                     _ => None,
                 };
                 if let Some(resolved) = owned_field_call {
-                    let arg_vals = evaluate_call_args(args, env, functions, classes, enums, impl_methods)?;
+                    let arg_vals = evaluate_call_args(&resolved, args, env, functions, classes, enums, impl_methods)?;
                     let taken = match env.get_mut(parent_name) {
                         Some(Value::Object {
                             fields: parent_fields, ..
@@ -2468,7 +2468,7 @@ fn handle_method_call_with_self_update_inner(
                     // the dict -- linear in the dict, per call. Losing the binding on
                     // an Err is unobservable: TryError unwinds to the enclosing
                     // function boundary and every other CompileError aborts.
-                    let arg_vals = evaluate_call_args(args, env, functions, classes, enums, impl_methods)?;
+                    let arg_vals = evaluate_call_args(&resolved, args, env, functions, classes, enums, impl_methods)?;
                     if let Some(Value::Object { class, fields }) = env.remove(obj_name) {
                         let (result, updated_self) = exec_resolved_method_with_self_owned_values(
                             &resolved,

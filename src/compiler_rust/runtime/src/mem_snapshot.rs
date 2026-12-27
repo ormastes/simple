@@ -88,9 +88,14 @@ pub unsafe extern "C" fn rt_mem_snapshot_open(path_ptr: *const u8, path_len: i64
             | libc::O_CLOEXEC,
         0o600,
     );
+    let open_err = if fd < 0 { Some(std::io::Error::last_os_error()) } else { None };
     libc::close(parent_fd);
     if fd < 0 {
-        return -1;
+        return if open_err.as_ref().is_some_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists) {
+            -2
+        } else {
+            -1
+        };
     }
     let mut stat: libc::stat = std::mem::zeroed();
     if libc::fstat(fd, &mut stat) != 0 || (stat.st_mode & libc::S_IFMT) != libc::S_IFREG {
@@ -190,13 +195,15 @@ mod windows_sink {
         ) -> i32;
     }
 
-    unsafe fn create_without_reparse(path: &str) -> HANDLE {
+    const STATUS_OBJECT_NAME_COLLISION: i32 = 0xC000_0035_u32 as i32;
+
+    unsafe fn create_without_reparse(path: &str) -> Result<HANDLE, i64> {
         // The caller already refused relative/UNC/device/ADS/traversal input.
         // Construct an NT DOS-device local-drive path; never accept one raw.
         let mut name: Vec<u16> = format!("\\??\\{path}").encode_utf16().collect();
         let bytes = match u16::try_from(name.len() * 2) {
             Ok(n) => n,
-            Err(_) => return INVALID_HANDLE_VALUE,
+            Err(_) => return Err(-1),
         };
         let mut unicode = UnicodeString {
             length: bytes,
@@ -229,8 +236,9 @@ mod windows_sink {
             std::ptr::null_mut(),
             0,
         );
+        let io_status = status.status_or_pointer as u32 as i32;
         if result < 0
-            || (status.status_or_pointer as u32 as i32) < 0
+            || io_status < 0
             || status.information != 2
             || handle.is_null()
             || handle == INVALID_HANDLE_VALUE
@@ -238,9 +246,12 @@ mod windows_sink {
             if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
                 CloseHandle(handle);
             }
-            return INVALID_HANDLE_VALUE;
+            if result == STATUS_OBJECT_NAME_COLLISION || io_status == STATUS_OBJECT_NAME_COLLISION {
+                return Err(-2);
+            }
+            return Err(-1);
         }
-        handle
+        Ok(handle)
     }
 
     fn wide(path: &str) -> Vec<u16> {
@@ -335,10 +346,10 @@ mod windows_sink {
         }
         path.push_str(leaf);
         before_create();
-        let handle = create_without_reparse(&path);
-        if handle == INVALID_HANDLE_VALUE {
-            return -1;
-        }
+        let handle = match create_without_reparse(&path) {
+            Ok(handle) => handle,
+            Err(code) => return code,
+        };
         let owner = OwnedHandle::from_raw_handle(handle);
         if GetFileType(handle) != FILE_TYPE_DISK
             || !attributes(handle)
@@ -1116,7 +1127,7 @@ mod tests {
         assert!(fd >= 0);
         assert_eq!(
             unsafe { rt_mem_snapshot_open(bytes.as_ptr(), bytes.len() as i64) },
-            -1
+            -2
         );
         assert_eq!(
             unsafe {
@@ -1174,7 +1185,7 @@ mod tests {
         assert_eq!(rt_mem_snapshot_close(fd), 1);
         assert_eq!(
             unsafe { rt_mem_snapshot_open(bytes.as_ptr(), bytes.len() as i64) },
-            -1
+            -2
         );
 
         let link = dir.path().join("link");
@@ -1183,6 +1194,28 @@ mod tests {
         let linked = linked_target.as_os_str().as_bytes();
         assert_eq!(
             unsafe { rt_mem_snapshot_open(linked.as_ptr(), linked.len() as i64) },
+            -1
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_distinguishes_already_exists_from_other_errors() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("existing.log");
+        std::fs::write(&existing, b"prior\n").unwrap();
+        let existing_bytes = existing.as_os_str().as_bytes();
+        assert_eq!(
+            unsafe { rt_mem_snapshot_open(existing_bytes.as_ptr(), existing_bytes.len() as i64) },
+            -2
+        );
+
+        let missing_parent = dir.path().join("no_such_dir").join("snap.log");
+        let missing_bytes = missing_parent.as_os_str().as_bytes();
+        assert_eq!(
+            unsafe { rt_mem_snapshot_open(missing_bytes.as_ptr(), missing_bytes.len() as i64) },
             -1
         );
     }
