@@ -9031,7 +9031,7 @@ impl MirLowering:
                         if val typed_filter = self.try_lower_array_f64_filter_v1(unresolved_receiver_local, args[0].value):
                             return typed_filter
                         val filter_elem_type = self.hof_elem_type_v1(receiver, unresolved_receiver_local)
-                        if self.hof_elem_needs_type_v1(filter_elem_type) and self.hof_callback_in_place_v1(args[0].value, 1):
+                        if (self.hof_elem_needs_type_v1(filter_elem_type) or self.array_elem_is_bare_type_param_v1(unresolved_receiver_local)) and self.hof_callback_in_place_v1(args[0].value, 1):
                             return self.lower_array_filter_core(unresolved_receiver_local, None, 0, false, false, filter_elem_type, Some(args[0].value))
                         if self.hof_float_lambda_returns_v1(args[0].value, filter_elem_type):
                             return self.hof_return_refused_v1(method, args[0].value)
@@ -9057,7 +9057,7 @@ impl MirLowering:
                     if (method == "any" or method == "all") and args.len() == 1:
                         self.note_array_hof_receiver_hir_v1(receiver, unresolved_receiver_local)
                         val any_all_elem_type = self.hof_elem_type_v1(receiver, unresolved_receiver_local)
-                        if self.hof_elem_needs_type_v1(any_all_elem_type) and self.hof_callback_in_place_v1(args[0].value, 1):
+                        if (self.hof_elem_needs_type_v1(any_all_elem_type) or self.array_elem_is_bare_type_param_v1(unresolved_receiver_local)) and self.hof_callback_in_place_v1(args[0].value, 1):
                             return self.lower_array_any_all(unresolved_receiver_local, any_all_elem_type, args[0].value, None, method == "any")
                         if self.hof_float_lambda_returns_v1(args[0].value, any_all_elem_type):
                             return self.hof_return_refused_v1(method, args[0].value)
@@ -9078,7 +9078,7 @@ impl MirLowering:
                                 self.builtin_array_elem_hir_type(receiver, unresolved_receiver_local), args[0].value, args[1].value):
                                 return named_fold
                         val fold_init_raw = self.lower_expr(args[0].value)
-                        if self.fold_start_is_compound_v1(fold_init_raw):
+                        if self.fold_start_is_compound_v1(fold_init_raw) or self.local_is_bare_type_param_v1(fold_init_raw):
                             val fold_var_callback = self.optional_element_callback_v1(unresolved_receiver_local, args[1].value)
                             if self.fold_callback_stays_v1(fold_var_callback):
                                 return self.lower_array_fold_var_v1(unresolved_receiver_local, fold_elem_type, fold_init_raw, fold_var_callback)
@@ -11566,11 +11566,31 @@ impl MirLowering:
     me array_elem_is_erased_v1(arr: LocalId) -> bool:
         """`arr` is declared `list` or `[T]`: its storage is not known here."""
         if val arr_hir = self.find_local_hir_type(arr.id):
-            match arr_hir.kind:
+            var unwrapped = arr_hir
+            match unwrapped.kind:
+                case HirTypeKind.Ref(inner_ref, _): unwrapped = inner_ref
+                case _: ()
+            match unwrapped.kind:
                 case HirTypeKind.Array(elem, _) | HirTypeKind.Slice(elem):
+                    if self.hir_type_is_bare_type_param(elem):
+                        return true
                     match elem.kind:
-                        case HirTypeKind.Any | HirTypeKind.TypeParam(_, _): return true
+                        case HirTypeKind.Any: return true
                         case _: return false
+                case _: ()
+        false
+
+    me array_elem_is_bare_type_param_v1(arr: LocalId) -> bool:
+        """`arr` is declared `[T]` (or `&[T]` / slice of `T`): each slot reads
+        as a tagged RuntimeValue word of type `T`."""
+        if val arr_hir = self.find_local_hir_type(arr.id):
+            var unwrapped = arr_hir
+            match unwrapped.kind:
+                case HirTypeKind.Ref(inner_ref, _): unwrapped = inner_ref
+                case _: ()
+            match unwrapped.kind:
+                case HirTypeKind.Array(elem, _) | HirTypeKind.Slice(elem):
+                    return self.hir_type_is_bare_type_param(elem)
                 case _: ()
         false
 
@@ -11585,12 +11605,18 @@ impl MirLowering:
         var elem = declared_elem
         if elem.is_none():
             if val arr_hir = self.find_local_hir_type(arr.id):
-                match arr_hir.kind:
+                var unwrapped_arr = arr_hir
+                match unwrapped_arr.kind:
+                    case HirTypeKind.Ref(inner_ref, _): unwrapped_arr = inner_ref
+                    case _: ()
+                match unwrapped_arr.kind:
                     case HirTypeKind.Array(array_elem, _): elem = Some(array_elem)
                     case HirTypeKind.Slice(slice_elem): elem = Some(slice_elem)
                     case _: ()
         if val known = elem:
             val u_known = self.unwrap_unit_hir_type_v1(known)
+            if self.hir_type_is_bare_type_param(u_known):
+                return "rt_index_get"
             match u_known.kind:
                 case HirTypeKind.Any | HirTypeKind.TypeParam(_, _): return "rt_index_get"
                 case HirTypeKind.Infer(_, _) | HirTypeKind.Error: ()
@@ -11703,6 +11729,10 @@ impl MirLowering:
                 case _: ()
             match unwrapped_arr_hir.kind:
                 case HirTypeKind.Array(item_hir, _) | HirTypeKind.Slice(item_hir):
+                    if self.hir_type_is_bare_type_param(item_hir):
+                        self.mark_runtime_value_local(element.id)
+                        self.remember_local_hir_type(element.id, item_hir, 0, 0)
+                        return
                     match item_hir.kind:
                         case HirTypeKind.Named(_, _) | HirTypeKind.Tuple(_) | HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _) | HirTypeKind.Optional(_) | HirTypeKind.Result(_, _):
                             self.remember_local_hir_type(element.id, item_hir, 0, 0)
@@ -11726,9 +11756,11 @@ impl MirLowering:
                 case _: ()
             match unwrapped.kind:
                 case HirTypeKind.Array(item, _) | HirTypeKind.Slice(item):
-                    if self.native_trait_value_type(item):
+                    if self.native_trait_value_type(item) or self.hir_type_is_bare_type_param(item):
                         return true
                     match item.kind:
+                        case HirTypeKind.TypeParam(_, _):
+                            return true
                         case HirTypeKind.Tuple(_):
                             return true
                         case HirTypeKind.Named(item_sym, _):
@@ -12453,7 +12485,7 @@ impl MirLowering:
             case Lambda(_, _, _): pred_is_lambda = true
             case _: ()
         if pred_is_lambda:
-            if self.hof_elem_needs_type_v1(count_elem_type) and self.hof_callback_in_place_v1(pred_expr, 1):
+            if (self.hof_elem_needs_type_v1(count_elem_type) or self.array_elem_is_bare_type_param_v1(arr)) and self.hof_callback_in_place_v1(pred_expr, 1):
                 return self.lower_array_count_v1(arr, count_elem_type, pred_expr, None, 0, false)
             if self.hof_float_lambda_returns_v1(pred_expr, count_elem_type):
                 return self.hof_return_refused_v1("count", pred_expr)
@@ -12553,6 +12585,8 @@ impl MirLowering:
         if (self.struct_value_syms.get(init.id) ?? "") != "" or self.local_is_str(init):
             return true
         if self.local_is_runtime_array(init):
+            return true
+        if self.array_elem_is_bare_type_param_v1(arr):
             return true
         if self.is_runtime_value_local(init.id) or self.option_value_locals.contains(init.id) or self.exists_scalar_word_locals.contains(init.id):
             return false
