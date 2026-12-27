@@ -1,0 +1,156 @@
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @req REQ-SSPEC-UNIT
+"""Regression spec for implicit `if val` / `elif val` / `while val` over
+`Option<Option<T>>` and generic-class dict methods returning `Option<T?>`.
+
+Bugs:
+- native_none_payload_of_if_val_reads_not_nil_2026-12-25
+- native_dict_class_method_option_of_optional_t_undecoded_2026-12-26
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val IF_VAL_NESTED_OPTION_SRC = """
+struct Holder:
+    f: Option<i64?>
+
+struct Rec:
+    x: i64
+
+class Wrap<T>:
+    v: T
+    fn get() -> T:
+        self.v
+
+class Opt<T>:
+    hash: Dict<i64, T>
+    fn oo(k: i64) -> Option<T?>:
+        Some(self.hash.get(k))
+
+class Seq:
+    idx: i64
+    fn next() -> Option<i64?>:
+        val i = self.idx
+        self.idx = i + 1
+        if i == 0: Some(None)
+        elif i == 1: Some(Some(7))
+        else: None
+
+fn opt_nested(k: i64) -> Option<i64?>:
+    if k == 0: None
+    elif k == 1: Some(None)
+    else: Some(Some(k))
+
+fn describe_if_val(o: Option<i64?>) -> text:
+    if val w = o:
+        "{w != nil},{w == nil},{w.is_none()},{w.is_some()}"
+    else:
+        "outer_none"
+
+fn describe_elif_val(o: Option<i64?>) -> text:
+    if false:
+        "dead"
+    elif val w = o:
+        "{w != nil},{w == nil},{w.is_none()},{w.is_some()}"
+    else:
+        "outer_none"
+
+fn describe_opt_i64(o: Opt<i64>, k: i64) -> text:
+    if val a = o.oo(k):
+        if val i = a:
+            "hit:{i}"
+        else:
+            "miss"
+    else:
+        "outer_none"
+
+fn describe_opt_f64(o: Opt<f64>, k: i64) -> text:
+    if val a = o.oo(k):
+        if val v = a:
+            "hit:{v}"
+        else:
+            "miss"
+    else:
+        "outer_none"
+
+fn describe_opt_rec(o: Opt<Rec>, k: i64) -> text:
+    if val a = o.oo(k):
+        if val r = a:
+            "hit:{r.x}"
+        else:
+            "miss"
+    else:
+        "outer_none"
+
+fn main():
+    print "fn0={describe_if_val(opt_nested(0))}"
+    print "fn1={describe_if_val(opt_nested(1))}"
+    print "fn2={describe_if_val(opt_nested(42))}"
+
+    val h = Holder(f: Some(None))
+    if val w = h.f:
+        print "field={w != nil},{w == nil},{w.is_none()},{w.is_some()}"
+    else:
+        print "field=outer_none"
+
+    val xs: [Option<i64?>] = [Some(None)]
+    if val w = xs[0]:
+        print "elem={w != nil},{w == nil},{w.is_none()},{w.is_some()}"
+    else:
+        print "elem=outer_none"
+
+    val box_none = Wrap<Option<i64?>>(v: Some(None))
+    if val w = box_none.get():
+        print "gen={w != nil},{w == nil},{w.is_none()},{w.is_some()}"
+    else:
+        print "gen=outer_none"
+
+    print "elif1={describe_elif_val(opt_nested(1))}"
+    print "elif2={describe_elif_val(opt_nested(9))}"
+
+    var seq = Seq(idx: 0)
+    var parts: [text] = []
+    while val w = seq.next():
+        parts.push("{w != nil},{w == nil},{w.is_none()},{w.is_some()}")
+    print "while={parts.join(\"|\")}"
+
+    val oi = Opt<i64>(hash: {2: 40})
+    print "oi_hit={describe_opt_i64(oi, 2)}"
+    print "oi_miss={describe_opt_i64(oi, 99)}"
+
+    val of = Opt<f64>(hash: {2: 2.5})
+    print "of_hit={describe_opt_f64(of, 2)}"
+    print "of_miss={describe_opt_f64(of, 99)}"
+
+    val ore = Opt<Rec>(hash: {2: Rec(x: 7)})
+    print "or_hit={describe_opt_rec(ore, 2)}"
+    print "or_miss={describe_opt_rec(ore, 99)}"
+"""
+
+describe "if val / elif val / while val over Option<Option<T>> in native code":
+    if host_os() != "linux":
+        skip("detaches outer presence bit inside branch and decodes Opt<T>.oo", "the link line uses Linux linker flags")
+    else:
+        it "detaches outer presence bit inside branch and decodes Opt<T>.oo":
+            val expected = (
+                "fn0=outer_none\n" +
+                "fn1=false,true,true,false\n" +
+                "fn2=true,false,false,true\n" +
+                "field=false,true,true,false\n" +
+                "elem=false,true,true,false\n" +
+                "gen=false,true,true,false\n" +
+                "elif1=false,true,true,false\n" +
+                "elif2=true,false,false,true\n" +
+                "while=false,true,true,false|true,false,false,true\n" +
+                "oi_hit=hit:40\n" +
+                "oi_miss=miss\n" +
+                "of_hit=hit:2.5\n" +
+                "of_miss=miss\n" +
+                "or_hit=hit:7\n" +
+                "or_miss=miss\n"
+            )
+            expect(native_program_output(IF_VAL_NESTED_OPTION_SRC, "if_val_nested_option_native")).to_equal(expected)
