@@ -1,0 +1,340 @@
+# Office Native Host — IME Preedit, Drag Selection & Clipboard Spec
+#
+# Verifies Carbon Plan §7 rollout for Simple Office (Word, Sheets, Slides):
+# - office_native_ime_allowed tracks active text surfaces (true on Word/Sheets/Slides,
+#   false on Launcher/Counter)
+# - GUI_EVT_IME_PREEDIT lifecycle (set, update, UTF-8 byte->cp range, cursor area tracking)
+# - Atomic IME preedit flush on cell switch, focus/app change, click, blur (GUI_EVT_UNFOCUSED),
+#   overflow (GUI_EVT_INPUT_OVERFLOW), Enter, and Tab across Hangul, CJK, and Arabic RTL
+# - Mouse drag selection (down -> move -> up), type-to-replace, Delete/Backspace deletion
+# - OS clipboard R/W wiring for Cmd/Ctrl+C/X/V with paired KEYBOARD+TEXT_INPUT deduplication
+
+use std.spec.{describe, it, expect}
+use app.office.sheets.cell.{cell_display_text}
+use app.office.gui_native_host.{
+    OfficeNativeState,
+    office_native_state_new,
+    office_native_apply_event,
+    office_native_ime_allowed,
+    office_native_ime_cursor_area,
+    office_native_selected_text
+}
+use nogc_sync_mut.ui.gui_renderer.{
+    GuiWindowEvent,
+    GUI_EVT_UNFOCUSED,
+    GUI_EVT_KEYBOARD,
+    GUI_EVT_TEXT_INPUT,
+    GUI_EVT_IME_PREEDIT,
+    GUI_EVT_MOUSE_BUTTON,
+    GUI_EVT_MOUSE_MOVED,
+    GUI_EVT_INPUT_OVERFLOW
+}
+use common.ui.key_code.{
+    CANON_BACKSPACE,
+    CANON_DELETE,
+    CANON_ENTER,
+    CANON_TAB,
+    CANON_UP,
+    CANON_DOWN,
+    CANON_A,
+    CANON_C,
+    CANON_V,
+    CANON_X,
+    CANON_Y,
+    CANON_Z
+}
+
+fn _off_ime(preedit: text, b_start: i64, b_end: i64) -> GuiWindowEvent:
+    GuiWindowEvent(
+        native_id: 11,
+        kind: GUI_EVT_IME_PREEDIT,
+        scancode: 0,
+        keycode: 0,
+        btn: 0,
+        pressed: false,
+        x: 0.0,
+        y: 0.0,
+        text_ch: preedit,
+        ime_cursor_start: b_start,
+        ime_cursor_end: b_end
+    )
+
+fn _off_text(s: text, mods: i64 = 0) -> GuiWindowEvent:
+    GuiWindowEvent(
+        native_id: 12,
+        kind: GUI_EVT_TEXT_INPUT,
+        scancode: 0,
+        keycode: 0,
+        btn: 0,
+        pressed: true,
+        x: 0.0,
+        y: 0.0,
+        mods: mods,
+        text_ch: s
+    )
+
+fn _off_key(keycode: i64, mods: i64 = 0, pressed: bool = true) -> GuiWindowEvent:
+    GuiWindowEvent(
+        native_id: 13,
+        kind: GUI_EVT_KEYBOARD,
+        scancode: 0,
+        keycode: keycode,
+        btn: 0,
+        pressed: pressed,
+        x: 0.0,
+        y: 0.0,
+        mods: mods
+    )
+
+fn _off_mouse(x: f64, y: f64, pressed: bool) -> GuiWindowEvent:
+    GuiWindowEvent(
+        native_id: 14,
+        kind: GUI_EVT_MOUSE_BUTTON,
+        scancode: 0,
+        keycode: 0,
+        btn: 0,
+        pressed: pressed,
+        x: x,
+        y: y
+    )
+
+fn _off_move(x: f64, y: f64) -> GuiWindowEvent:
+    GuiWindowEvent(
+        native_id: 15,
+        kind: GUI_EVT_MOUSE_MOVED,
+        scancode: 0,
+        keycode: 0,
+        btn: 0,
+        pressed: false,
+        x: x,
+        y: y
+    )
+
+describe "Office native host: IME allowed & cursor area tracking":
+
+    it "enables IME on Word/Sheets/Slides and disables it on Launcher/Counter":
+        val launcher = office_native_state_new("launcher", "software")
+        expect(office_native_ime_allowed(launcher)).to_equal(false)
+
+        val counter = office_native_state_new("counter", "software")
+        expect(office_native_ime_allowed(counter)).to_equal(false)
+
+        val word = office_native_state_new("word", "software")
+        expect(office_native_ime_allowed(word)).to_equal(true)
+        val w_area = office_native_ime_cursor_area(word)
+        expect(w_area.0 >= 278).to_equal(true)
+        expect(w_area.1 >= 184).to_equal(true)
+
+        val sheets = office_native_state_new("sheets", "software")
+        expect(office_native_ime_allowed(sheets)).to_equal(true)
+        val s_area = office_native_ime_cursor_area(sheets)
+        expect(s_area.0 >= 102).to_equal(true)
+
+        val slides = office_native_state_new("slides", "software")
+        expect(office_native_ime_allowed(slides)).to_equal(true)
+        val sl_area = office_native_ime_cursor_area(slides)
+        expect(sl_area.0 >= 260).to_equal(true)
+
+describe "Office native host: Sheets IME flush on cell change, Enter, Tab & blur":
+
+    it "flushes Hangul IME preedit and commits cell on Enter, Tab, and cell click":
+        var st = office_native_state_new("sheets", "software")
+        expect(st.sheet_session.selected_ref).to_equal("B2")
+
+        # Compose Korean Hangul in B2 and commit via Tab (advances B2 -> C2)
+        st = office_native_apply_event(st, _off_ime("합계", 0, 6), "").0
+        expect(st.ime_preedit).to_equal("합계")
+        expect(st.ime_cursor_end).to_equal(2)
+
+        st = office_native_apply_event(st, _off_key(CANON_TAB), "").0
+        expect(st.ime_preedit).to_equal("")
+        expect(st.sheet_session.selected_ref).to_equal("C2")
+        expect(cell_display_text(st.sheet_session.sheet.get_cell("B2"))).to_equal("합계")
+
+        # Compose CJK in C2 and click cell A4 (x = 18+52+20=90, y = 138+4*34+10=284)
+        st = office_native_apply_event(st, _off_ime("日本語", 0, 9), "").0
+        expect(st.ime_preedit).to_equal("日本語")
+        st = office_native_apply_event(st, _off_mouse(90.0, 284.0, true), "").0
+        st = office_native_apply_event(st, _off_mouse(90.0, 284.0, false), "").0
+        expect(st.ime_preedit).to_equal("")
+        expect(st.sheet_session.selected_ref).to_equal("A4")
+        expect(cell_display_text(st.sheet_session.sheet.get_cell("C2"))).to_equal("日本語")
+
+        # Compose Arabic RTL in A4, blur flushes into pending_input, Enter commits cell
+        st = office_native_apply_event(st, _off_ime("العربية", 0, 14), "").0
+        val blur_ev = GuiWindowEvent(native_id: 16, kind: GUI_EVT_UNFOCUSED, scancode: 0, keycode: 0, btn: 0, pressed: false, x: 0.0, y: 0.0)
+        st = office_native_apply_event(st, blur_ev, "").0
+        expect(st.ime_preedit).to_equal("")
+        expect(st.sheet_session.pending_input).to_equal("العربية")
+        st = office_native_apply_event(st, _off_key(CANON_ENTER), "").0
+        expect(st.sheet_session.pending_input).to_equal("")
+        expect(cell_display_text(st.sheet_session.sheet.get_cell("A4"))).to_equal("العربية")
+
+describe "Office native host: Word & Slides drag selection, Delete/Backspace & clipboard":
+
+    it "supports Word drag selection, type-to-replace, Delete/Backspace, and IME overflow flush":
+        var st = office_native_state_new("word", "software")
+        # Clear initial text via Cmd+A + Backspace
+        st = office_native_apply_event(st, _off_key(CANON_A, 8), "").0
+        st = office_native_apply_event(st, _off_key(CANON_BACKSPACE), "").0
+        expect(st.word_text).to_equal("")
+
+        st = office_native_apply_event(st, _off_text("hello world"), "").0
+        expect(st.word_text).to_equal("hello world")
+
+        # Word canvas text starts at x = 278, y = 184, char width = 8
+        # Drag cols 6..11 (x = 326..366) -> selects "world"
+        st = office_native_apply_event(st, _off_mouse(326.0, 190.0, true), "").0
+        expect(st.text_dragging).to_equal(true)
+        st = office_native_apply_event(st, _off_move(366.0, 190.0), "").0
+        expect(office_native_selected_text(st)).to_equal("world")
+        st = office_native_apply_event(st, _off_mouse(366.0, 190.0, false), "").0
+        expect(st.text_dragging).to_equal(false)
+
+        # Type-to-replace "world" with Korean "세계"
+        st = office_native_apply_event(st, _off_text("세계"), "").0
+        expect(st.word_text).to_equal("hello 세계")
+
+        # IME preedit flushed cleanly on GUI_EVT_INPUT_OVERFLOW
+        st = office_native_apply_event(st, _off_ime("!", 0, 1), "").0
+        val ov = GuiWindowEvent(native_id: 17, kind: GUI_EVT_INPUT_OVERFLOW, scancode: 0, keycode: 0, btn: 0, pressed: false, x: 0.0, y: 0.0)
+        st = office_native_apply_event(st, ov, "").0
+        expect(st.ime_preedit).to_equal("")
+        expect(st.word_text).to_equal("hello 세계!")
+
+        # UTF-8-safe Backspace deletes "!" then "계" cleanly
+        st = office_native_apply_event(st, _off_key(CANON_BACKSPACE), "").0
+        expect(st.word_text).to_equal("hello 세계")
+        st = office_native_apply_event(st, _off_key(CANON_BACKSPACE), "").0
+        expect(st.word_text).to_equal("hello 세")
+
+    it "wires OS clipboard Cmd/Ctrl+C/X/V on Word and Slides without double-firing TEXT_INPUT":
+        var st = office_native_state_new("slides", "software")
+        # Focus slide title (stage_x + 36 = 260, y = 156)
+        st = office_native_apply_event(st, _off_mouse(260.0, 156.0, true), "").0
+        st = office_native_apply_event(st, _off_mouse(260.0, 156.0, false), "").0
+        expect(st.slide_focus_field).to_equal("title")
+
+        # Select all + Copy
+        st = office_native_apply_event(st, _off_key(CANON_A, 2), "").0
+        val cp_res = office_native_apply_event(st, _off_key(CANON_C, 2), "")
+        st = cp_res.0
+        expect(cp_res.2).to_equal("Quarterly Architecture")
+        # Paired TEXT_INPUT "c" suppressed
+        st = office_native_apply_event(st, _off_text("c"), "").0
+        expect(st.slide_titles[0]).to_equal("Quarterly Architecture")
+
+        # Cut selection
+        val cut_res = office_native_apply_event(st, _off_key(CANON_X, 2), "")
+        st = cut_res.0
+        expect(cut_res.2).to_equal("Quarterly Architecture")
+        expect(st.slide_titles[0]).to_equal("")
+
+        # Paste OS clipboard UTF-8 text (multilingual)
+        st = office_native_apply_event(st, _off_key(CANON_V, 2), "슬라이드 日本語 العربية").0
+        expect(st.slide_titles[0]).to_equal("슬라이드 日本語 العربية")
+        # Paired TEXT_INPUT "v" suppressed
+        st = office_native_apply_event(st, _off_text("v"), "").0
+        expect(st.slide_titles[0]).to_equal("슬라이드 日本語 العربية")
+
+        # Delete selection forward after Cmd+A
+        st = office_native_apply_event(st, _off_key(CANON_A, 8), "").0
+        st = office_native_apply_event(st, _off_key(CANON_DELETE), "").0
+        expect(st.slide_titles[0]).to_equal("")
+
+describe "Office native host: Carbon review regressions (undo/redo, IME flush, Up/Down, KeyUp suppress)":
+
+    it "supports Cmd/Ctrl+Z undo and Shift+Cmd/Ctrl+Z / Cmd+Y redo in Word and Sheets":
+        # Word undo & redo
+        var w = office_native_state_new("word", "software")
+        w = office_native_apply_event(w, _off_key(CANON_A, 8), "").0
+        w = office_native_apply_event(w, _off_key(CANON_BACKSPACE), "").0
+        expect(w.word_text).to_equal("")
+        w = office_native_apply_event(w, _off_text("first"), "").0
+        w = office_native_apply_event(w, _off_text(" second"), "").0
+        expect(w.word_text).to_equal("first second")
+
+        w = office_native_apply_event(w, _off_key(CANON_Z, 8), "").0
+        expect(w.word_text).to_equal("first")
+        # Paired TEXT_INPUT "z" suppressed
+        w = office_native_apply_event(w, _off_text("z"), "").0
+        expect(w.word_text).to_equal("first")
+
+        # Shift+Cmd+Z (mods = 1 | 8 = 9) redoes " second"
+        w = office_native_apply_event(w, _off_key(CANON_Z, 9), "").0
+        expect(w.word_text).to_equal("first second")
+
+        # Undo twice -> "", then Ctrl+Y -> "first"
+        w = office_native_apply_event(w, _off_key(CANON_Z, 2), "").0
+        w = office_native_apply_event(w, _off_key(CANON_Z, 2), "").0
+        expect(w.word_text).to_equal("")
+        w = office_native_apply_event(w, _off_key(CANON_Y, 2), "").0
+        expect(w.word_text).to_equal("first")
+        w = office_native_apply_event(w, _off_text("y"), "").0
+        expect(w.word_text).to_equal("first")
+
+        # Sheets undo & redo (both pending edit and committed cell)
+        var sh = office_native_state_new("sheets", "software")
+        expect(sh.sheet_session.selected_ref).to_equal("B2")
+        expect(cell_display_text(sh.sheet_session.sheet.get_cell("B2"))).to_equal("10")
+        sh = office_native_apply_event(sh, _off_text("50"), "").0
+        expect(sh.sheet_session.pending_input).to_equal("50")
+        sh = office_native_apply_event(sh, _off_key(CANON_ENTER), "").0
+        expect(cell_display_text(sh.sheet_session.sheet.get_cell("B2"))).to_equal("50")
+        sh = office_native_apply_event(sh, _off_key(CANON_Z, 8), "").0
+        expect(cell_display_text(sh.sheet_session.sheet.get_cell("B2"))).to_equal("10")
+        sh = office_native_apply_event(sh, _off_key(CANON_Z, 9), "").0
+        expect(cell_display_text(sh.sheet_session.sheet.get_cell("B2"))).to_equal("50")
+
+    it "flushes non-empty ime_preedit before TEXT_INPUT instead of dropping Korean syllables":
+        var w = office_native_state_new("word", "software")
+        w = office_native_apply_event(w, _off_key(CANON_A, 8), "").0
+        w = office_native_apply_event(w, _off_key(CANON_BACKSPACE), "").0
+        w = office_native_apply_event(w, _off_ime("한", 0, 3), "").0
+        expect(w.ime_preedit).to_equal("한")
+        w = office_native_apply_event(w, _off_text("!"), "").0
+        expect(w.ime_preedit).to_equal("")
+        expect(w.word_text).to_equal("한!")
+
+    it "handles CANON_UP and CANON_DOWN in Word (flushes IME + moves lines) and Sheets (moves row)":
+        var w = office_native_state_new("word", "software")
+        w = office_native_apply_event(w, _off_key(CANON_A, 8), "").0
+        w = office_native_apply_event(w, _off_key(CANON_BACKSPACE), "").0
+        w = office_native_apply_event(w, _off_text("hello\nworld"), "").0
+        # Caret is at end of line 1 ("world", cp 11, col 5); preedit "한" -> flush on UP -> "hello\nworld한", move to line 0 end (cp 5)
+        w = office_native_apply_event(w, _off_ime("한", 0, 3), "").0
+        w = office_native_apply_event(w, _off_key(CANON_UP), "").0
+        expect(w.ime_preedit).to_equal("")
+        expect(w.word_text).to_equal("hello\nworld한")
+        expect(w.text_cursor_cp).to_equal(5)
+
+        # Shift+Down extends selection from line 0 col 5 to line 1 col 5
+        w = office_native_apply_event(w, _off_key(CANON_DOWN, 1), "").0
+        expect(w.text_cursor_cp).to_equal(11)
+        expect(office_native_selected_text(w)).to_equal("\nworld")
+
+        # Sheets: CANON_DOWN moves B2 -> B3, CANON_UP moves B3 -> B2 (flushing IME + committing pending)
+        var sh = office_native_state_new("sheets", "software")
+        expect(sh.sheet_session.selected_ref).to_equal("B2")
+        sh = office_native_apply_event(sh, _off_ime("99", 0, 2), "").0
+        sh = office_native_apply_event(sh, _off_key(CANON_DOWN), "").0
+        expect(sh.ime_preedit).to_equal("")
+        expect(sh.sheet_session.selected_ref).to_equal("B3")
+        expect(cell_display_text(sh.sheet_session.sheet.get_cell("B2"))).to_equal("99")
+        sh = office_native_apply_event(sh, _off_key(CANON_UP), "").0
+        expect(sh.sheet_session.selected_ref).to_equal("B2")
+
+    it "clears suppress_next_text on KeyUp after Cmd+C so subsequent TEXT_INPUT('c') is not swallowed":
+        var w = office_native_state_new("word", "software")
+        w = office_native_apply_event(w, _off_key(CANON_A, 8), "").0
+        w = office_native_apply_event(w, _off_key(CANON_BACKSPACE), "").0
+        w = office_native_apply_event(w, _off_text("abc"), "").0
+        w = office_native_apply_event(w, _off_key(CANON_A, 8), "").0
+        val cp = office_native_apply_event(w, _off_key(CANON_C, 8, true), "")
+        w = cp.0
+        expect(cp.2).to_equal("abc")
+        # KeyUp clears suppress_next_text so immediate TEXT_INPUT("c") is NOT swallowed
+        w = office_native_apply_event(w, _off_key(CANON_C, 0, false), "").0
+        expect(w.suppress_next_text).to_equal("")
+        w = office_native_apply_event(w, _off_text("c"), "").0
+        expect(w.word_text).to_equal("c")
