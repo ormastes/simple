@@ -7,7 +7,15 @@
 # Port of: rust/compiler/src/module_resolver/manifest.rs (301 lines)
 
 
-use compiler.loader.module_resolver.types.{ModuleResolver, DirectoryManifest, Capability}
+use compiler.loader.module_resolver.types.{
+    ModuleResolver, DirectoryManifest, ChildModule, Capability, ModulePath,
+    ManifestAttribute, ManifestImportTarget, CommonUseStmt, ExportUseStmt,
+    AutoImportStmt, directorymanifest_new, directorymanifest_empty, childmodule_new
+}
+use compiler.common.dependency.visibility.{
+    Visibility, DirManifest, ModDecl, SymbolName, ModuleContents, DepSymbol,
+    AccessPolicy, effective_access_policy, dir_effective_visibility
+}
 use compiler.common.error.{CompileError, ErrorContext}
 use std.nogc_sync_mut.io_runtime.{file_read_nullable}
 
@@ -34,15 +42,15 @@ enum Effect:
 
 export Effect, AutoLeanMode
 
-use compiler.loader.module_resolver.fs_probe.{probe_file_exists}
+use compiler.loader.module_resolver.fs_probe.{probe_file_exists, probe_dir_exists}
 
 fn file_exists(path: text) -> bool:
     probe_file_exists(path)
 
 fn file_read_opt(path: text) -> text?:
-    if not probe_file_exists(path):
+    if not probe_file_exists(path) or probe_dir_exists(path):
         return None
-    Some(file_read_nullable(path) ?? "")
+    file_read_nullable(path)
 
 # ============================================================================
 # Manifest Loading
@@ -59,36 +67,28 @@ impl ModuleResolver:
 
         Returns:
         - DirectoryManifest: The parsed manifest
-        - CompileError: If parsing fails
+        - CompileError: If reading or parsing fails
 
         ROBUSTNESS:
         - Returns cached manifest if available
-        - Returns empty manifest if __init__.spl doesn't exist
-        - An existing __init__.spl is an error (see parse_manifest)
+        - Returns empty manifest if __init__.spl does not exist
+        - Returns explicit error if __init__.spl is unreadable or malformed
         """
         val init_path = path_join2(dir_path, "__init__.spl")
 
-        # Check cache
-        # NOTE: `Dict.get()` returns the raw value or nil, NOT a
-        # Some(..)-tagged Option -- `if val Some(x) = d.get(k):` silently
-        # never matches (documented interpreter landmine, see
-        # std.nogc_sync_mut.diag.spl's header comment). The cache above was
-        # silently dead: every call reparsed __init__.spl from scratch.
-        # Under native codegen `.get()` on a HIT also returns a corrupt payload
-        # (`.clone()` on it segfaults); use contains_key + indexed read.
-        # See doc/07_guide/language/dict_native_pitfalls.md
+        # Check cache (contains_key + indexed read avoids Dict.get() Option pitfalls)
         if self.manifests.contains_key(init_path):
             val cached = self.manifests[init_path]
             return Ok(cached.clone())
 
         # If __init__.spl doesn't exist, return empty manifest
-        if not file_exists(init_path):
-            return Ok(DirectoryManifest.empty())
+        if not file_exists(init_path) and not probe_dir_exists(init_path):
+            return Ok(directorymanifest_empty())
 
-        # Read and parse manifest
+        # Read and parse manifest (fail closed on unreadable path or directory)
         val source = match file_read_opt(init_path):
-            Some(content): content
-            None:
+            case Some(content): content
+            case None:
                 return Err(CompileError.io("failed to read file: {init_path}"))
 
         val manifest = self.parse_manifest(source, dir_path)?
@@ -107,25 +107,19 @@ impl ModuleResolver:
         This enforces the capability inheritance rule: child modules can only
         restrict capabilities, not expand them. A child's capabilities must be
         a subset of its parent's capabilities.
-
-        Arguments:
-        - dir_path: Path to the directory containing __init__.spl
-        - parent_capabilities: Capabilities from the parent module (empty = unrestricted)
-
-        Returns:
-        - DirectoryManifest: The loaded manifest
-        - CompileError: If capabilities are invalid
-
-        ROBUSTNESS:
-        - Validates capability inheritance
-        - Returns detailed error message with capability lists
         """
         val manifest = self.load_manifest(dir_path)?
 
         # Validate capability inheritance
         if not manifest.capabilities_are_subset_of(parent_capabilities):
-            val child_caps = manifest.capabilities.map(&:name).join(", ")
-            val parent_caps = parent_capabilities.map(&:name).join(", ")
+            var child_names: [text] = []
+            for c in manifest.capabilities:
+                child_names.push(c.name())
+            var parent_names: [text] = []
+            for c in parent_capabilities:
+                parent_names.push(c.name())
+            val child_caps = child_names.join(", ")
+            val parent_caps = parent_names.join(", ")
 
             return Err(CompileError.semantic_with_context(
                 "capability violation in module `{manifest.name}`: child capabilities [{child_caps}] must be subset of parent [{parent_caps}]",
@@ -134,17 +128,380 @@ impl ModuleResolver:
 
         Ok(manifest)
 
+    me check_child_module_access(dir_path: text, child_name: text) -> bool | CompileError:
+        """Enforce directory manifest visibility for a child module lookup.
+
+        Returns Ok(true) if access is permitted (no manifest, @bypass, or `pub mod`),
+        or Err(CompileError) if the manifest restricts access to `child_name`.
+        """
+        val init_path = path_join2(dir_path, "__init__.spl")
+        if not file_exists(init_path) and not probe_dir_exists(init_path):
+            return Ok(true)
+        val manifest = self.load_manifest(dir_path)?
+        if manifest.is_bypass:
+            return Ok(true)
+        if manifest.is_child_public(child_name):
+            return Ok(true)
+        if manifest.is_child_private(child_name):
+            return Err(CompileError.semantic(
+                "cannot access private child module `{child_name}` in directory `{manifest.name}` ({init_path})"
+            ))
+        if manifest.child_modules.len() > 0:
+            return Err(CompileError.semantic(
+                "cannot access undeclared child module `{child_name}` in directory `{manifest.name}` ({init_path})"
+            ))
+        Ok(true)
+
+    fn effective_visibility(
+        manifest: DirectoryManifest,
+        module_name: text,
+        symbol_name: text,
+        symbol_visibility: Visibility
+    ) -> Visibility:
+        """Compute effective external visibility using the formal visibility model."""
+        if manifest.is_bypass:
+            return symbol_visibility
+        val tracker_manifest = manifest.to_tracker_visibility_manifest()
+        val sym_id = SymbolName.new(symbol_name)
+        var mc = ModuleContents.new()
+        mc.add_symbol(DepSymbol.new(symbol_name, symbol_visibility))
+        dir_effective_visibility(tracker_manifest, module_name, mc, sym_id)
+
     fn parse_manifest(source: text, dir_path: text) -> DirectoryManifest | CompileError:
-        """Always an error: the parsed module keeps no `mod`, `common use`,
-        `auto import` or `requires` declarations, so there is no manifest to
-        read from it. An empty manifest here would mean "no restrictions"."""
-        Err(CompileError.semantic("directory manifests are not supported: cannot read {dir_path}/__init__.spl"))
+        """Parse a __init__.spl directory manifest fail-closed into DirectoryManifest.
+
+        Supports:
+        - `mod <name>` (directory header when first and matching dir name, else private child)
+        - `pub mod <name>` (public child module)
+        - `export use <path>`, `export use a.{X, Y}`, `export use a.*`, `export Foo, Bar`
+        - `common use <path>`, `common use a.{X, Y}`, `common use a.*`
+        - `auto import <path>.<macro>`
+        - `requires [<cap>, ...]`
+        - `use <path>` (validated and ignored for manifest exports)
+        - `#[bypass]` / `@bypass`, `#[no_prelude]` / `@no_prelude`, `#![...]` / `#[...]` / `@...`
+        - `# ...` comments, docstrings, blank lines, and multi-line `{ ... }` groups
+        """
+        val init_path = path_join2(dir_path, "__init__.spl")
+        val dir_name = _dir_basename(dir_path)
+        var attributes: [ManifestAttribute] = []
+        var child_modules: [ChildModule] = []
+        var common_uses: [CommonUseStmt] = []
+        var exports: [ExportUseStmt] = []
+        var auto_imports: [AutoImportStmt] = []
+        var capabilities: [Capability] = []
+        var is_bypass = false
+        var pending_attrs: [ManifestAttribute] = []
+        var header_seen = false
+
+        val normalized = source.replace("\r", "")
+        val raw_lines = normalized.split("\n")
+        val total_lines = raw_lines.len()
+        var idx = 0
+        var in_docstring = false
+
+        while idx < total_lines:
+            val line_num = idx + 1
+            val raw_trimmed = raw_lines[idx].trim()
+
+            # Track triple-quoted module docstrings
+            if in_docstring:
+                if raw_trimmed.contains("\"\"\""):
+                    in_docstring = false
+                idx = idx + 1
+                continue
+
+            if raw_trimmed.starts_with("\"\"\""):
+                val after_open = raw_trimmed.substring(3)
+                if not after_open.contains("\"\"\""):
+                    in_docstring = true
+                idx = idx + 1
+                continue
+
+            val stripped = _strip_manifest_comment(raw_trimmed).trim()
+            if stripped == "":
+                idx = idx + 1
+                continue
+
+            # Inner attribute: `#![...]` applies directly to the directory manifest
+            if stripped.starts_with("#!["):
+                match _parse_bracket_attribute(stripped, true, init_path, line_num):
+                    case Ok(attr):
+                        attributes.push(attr)
+                        if attr.name == "bypass":
+                            is_bypass = true
+                    case Err(err):
+                        return Err(err)
+                idx = idx + 1
+                continue
+
+            # Outer attribute: `#[...]` or `@...`
+            if stripped.starts_with("#["):
+                match _parse_bracket_attribute(stripped, false, init_path, line_num):
+                    case Ok(attr):
+                        pending_attrs.push(attr)
+                    case Err(err):
+                        return Err(err)
+                idx = idx + 1
+                continue
+
+            if stripped.starts_with("@"):
+                match _parse_at_attribute(stripped, init_path, line_num):
+                    case Ok(attr):
+                        pending_attrs.push(attr)
+                    case Err(err):
+                        return Err(err)
+                idx = idx + 1
+                continue
+
+            # Assemble multi-line `{ ... }` statements when a directive opens a brace
+            var stmt = stripped
+            val start_line = line_num
+            if stmt.contains("{") and not stmt.contains("}"):
+                var closed = false
+                while idx + 1 < total_lines and not closed:
+                    idx = idx + 1
+                    val next_part = _strip_manifest_comment(raw_lines[idx].trim()).trim()
+                    if next_part != "":
+                        stmt = stmt + " " + next_part
+                        if next_part.contains("}"):
+                            closed = true
+                if not closed:
+                    return Err(CompileError.semantic(
+                        "malformed directory manifest in {init_path}:{start_line}: unclosed brace in directive '{stripped}'"
+                    ))
+
+            # `pub mod <name>`
+            if stmt == "pub mod" or stmt.starts_with("pub mod "):
+                val mod_name = if stmt.byte_len() > 8: stmt.substring(8).trim() else: ""
+                if not _is_valid_ident(mod_name):
+                    return Err(CompileError.semantic(
+                        "malformed directory manifest in {init_path}:{start_line}: invalid module name '{mod_name}' in '{stmt}'"
+                    ))
+                val (dir_attrs, child_attrs) = _partition_pending_attrs(pending_attrs)
+                for da in dir_attrs:
+                    attributes.push(da)
+                    if da.name == "bypass":
+                        is_bypass = true
+                var child = childmodule_new(mod_name, Visibility.Public)
+                child.attributes = child_attrs
+                child_modules.push(child)
+                pending_attrs = []
+                idx = idx + 1
+                continue
+
+            # `mod <name>`
+            if stmt == "mod" or stmt.starts_with("mod "):
+                val mod_name = if stmt.byte_len() > 4: stmt.substring(4).trim() else: ""
+                if not _is_valid_ident(mod_name):
+                    return Err(CompileError.semantic(
+                        "malformed directory manifest in {init_path}:{start_line}: invalid module name '{mod_name}' in '{stmt}'"
+                    ))
+                if not header_seen and child_modules.is_empty() and mod_name == dir_name:
+                    header_seen = true
+                    for pa in pending_attrs:
+                        attributes.push(pa)
+                        if pa.name == "bypass":
+                            is_bypass = true
+                    pending_attrs = []
+                else:
+                    val (dir_attrs, child_attrs) = _partition_pending_attrs(pending_attrs)
+                    for da in dir_attrs:
+                        attributes.push(da)
+                        if da.name == "bypass":
+                            is_bypass = true
+                    var child = childmodule_new(mod_name, Visibility.Private)
+                    child.attributes = child_attrs
+                    child_modules.push(child)
+                    pending_attrs = []
+                idx = idx + 1
+                continue
+
+            # Flush any pending attributes onto the directory manifest before non-mod statements
+            if pending_attrs.len() > 0:
+                for pa in pending_attrs:
+                    attributes.push(pa)
+                    if pa.name == "bypass":
+                        is_bypass = true
+                pending_attrs = []
+
+            # `export use <spec>`
+            if stmt == "export use" or stmt.starts_with("export use "):
+                val spec = if stmt.byte_len() > 11: stmt.substring(11).trim() else: ""
+                match _parse_use_spec(spec, init_path, start_line, "export use"):
+                    case Ok((mod_path, target)):
+                        exports.push(ExportUseStmt(path: mod_path, target: target))
+                    case Err(err):
+                        return Err(err)
+                idx = idx + 1
+                continue
+
+            # Bare `export <name>, ...` or `export *`
+            if stmt == "export" or stmt.starts_with("export "):
+                val spec = if stmt.byte_len() > 7: stmt.substring(7).trim() else: ""
+                match _parse_bare_export_spec(spec, init_path, start_line):
+                    case Ok(export_stmt):
+                        exports.push(export_stmt)
+                    case Err(err):
+                        return Err(err)
+                idx = idx + 1
+                continue
+
+            # `common use <spec>`
+            if stmt == "common use" or stmt.starts_with("common use "):
+                val spec = if stmt.byte_len() > 11: stmt.substring(11).trim() else: ""
+                match _parse_use_spec(spec, init_path, start_line, "common use"):
+                    case Ok((mod_path, target)):
+                        common_uses.push(CommonUseStmt(path: mod_path, target: target))
+                    case Err(err):
+                        return Err(err)
+                idx = idx + 1
+                continue
+
+            # `auto import <path>.<macro>`
+            if stmt == "auto import" or stmt.starts_with("auto import "):
+                val spec = if stmt.byte_len() > 12: stmt.substring(12).trim() else: ""
+                match _parse_auto_import_spec(spec, init_path, start_line):
+                    case Ok(ai):
+                        auto_imports.push(ai)
+                    case Err(err):
+                        return Err(err)
+                idx = idx + 1
+                continue
+
+            # `requires [<cap>, ...]`
+            if stmt == "requires" or stmt.starts_with("requires "):
+                val spec = if stmt.byte_len() > 9: stmt.substring(9).trim() else: ""
+                match _parse_requires_spec(spec, init_path, start_line):
+                    case Ok(caps):
+                        capabilities = caps
+                    case Err(err):
+                        return Err(err)
+                idx = idx + 1
+                continue
+
+            # Plain `use <spec>` or `pub use <spec>`
+            if stmt == "use" or stmt.starts_with("use "):
+                val spec = if stmt.byte_len() > 4: stmt.substring(4).trim() else: ""
+                match _parse_use_spec(spec, init_path, start_line, "use"):
+                    case Ok(_):
+                        idx = idx + 1
+                        continue
+                    case Err(err):
+                        return Err(err)
+
+            if stmt == "pub use" or stmt.starts_with("pub use "):
+                val spec = if stmt.byte_len() > 8: stmt.substring(8).trim() else: ""
+                match _parse_use_spec(spec, init_path, start_line, "pub use"):
+                    case Ok((mod_path, target)):
+                        exports.push(ExportUseStmt(path: mod_path, target: target))
+                    case Err(err):
+                        return Err(err)
+                idx = idx + 1
+                continue
+
+            # Fail closed on unrecognized or malformed manifest directives
+            return Err(CompileError.semantic(
+                "malformed directory manifest in {init_path}:{start_line}: unexpected directive '{stmt}'"
+            ))
+
+        # Apply any trailing directory-level attributes (e.g. a file with only `#[bypass]`)
+        if pending_attrs.len() > 0:
+            for pa in pending_attrs:
+                attributes.push(pa)
+                if pa.name == "bypass":
+                    is_bypass = true
+
+        Ok(DirectoryManifest(
+            name: dir_name,
+            attributes: attributes,
+            child_modules: child_modules,
+            common_uses: common_uses,
+            exports: exports,
+            auto_imports: auto_imports,
+            capabilities: capabilities,
+            is_bypass: is_bypass,
+            gc_config: None
+        ))
 
 # ============================================================================
-# Capability Validation
+# DirectoryManifest Methods & Capability Validation
 # ============================================================================
 
 impl DirectoryManifest:
+    static fn new(name: text) -> DirectoryManifest:
+        directorymanifest_new(name)
+
+    static fn empty() -> DirectoryManifest:
+        directorymanifest_empty()
+
+    fn is_child_public(name: text) -> bool:
+        for child in self.child_modules:
+            if child.name == name and child.visibility == Visibility.Public:
+                return true
+        false
+
+    fn is_child_private(name: text) -> bool:
+        for child in self.child_modules:
+            if child.name == name and child.visibility != Visibility.Public:
+                return true
+        false
+
+    fn has_attribute(name: text) -> bool:
+        for attr in self.attributes:
+            if attr.name == name:
+                return true
+        false
+
+    fn is_no_prelude() -> bool:
+        self.has_attribute("no_prelude")
+
+    fn access_policy() -> AccessPolicy:
+        effective_access_policy(true, self.is_bypass)
+
+    fn capabilities_are_subset_of(parent: [Capability]) -> bool:
+        if parent.is_empty():
+            return true
+        if self.capabilities.is_empty():
+            return true
+        for cap in self.capabilities:
+            if not parent.contains(cap):
+                return false
+        true
+
+    fn effective_capabilities(parent: [Capability]) -> [Capability]:
+        if self.capabilities.is_empty():
+            return parent
+        if parent.is_empty():
+            return self.capabilities
+        var result: [Capability] = []
+        for cap in self.capabilities:
+            if parent.contains(cap):
+                result.push(cap)
+        result
+
+    fn to_tracker_visibility_manifest() -> DirManifest:
+        var dm = DirManifest.new(self.name)
+        for child in self.child_modules:
+            dm.add_child(ModDecl.new(child.name, child.visibility == Visibility.Public))
+        for export_stmt in self.exports:
+            val sym_names = _target_tracker_symbol_names(export_stmt.target, self.child_modules)
+            for s in sym_names:
+                dm.add_export(SymbolName.new(s))
+        dm
+
+    fn exported_names() -> [text]:
+        var names: [text] = []
+        for export_stmt in self.exports:
+            val found = _target_export_names(export_stmt.target, self.child_modules)
+            for name in found:
+                if not names.contains(name):
+                    names.push(name)
+        for child in self.child_modules:
+            if child.visibility == Visibility.Public:
+                if not names.contains(child.name):
+                    names.push(child.name)
+        names
+
     fn validate_function_effects(
         func_name: text,
         effects: [Effect]
@@ -206,7 +563,7 @@ impl DirectoryManifest:
         None
 
 # ============================================================================
-# Helper Functions (SFFI Wrappers)
+# Helper Functions (Manifest Parser + Path Helpers)
 # ============================================================================
 
 fn path_join2(a: text, b: text) -> text:
@@ -215,6 +572,389 @@ fn path_join2(a: text, b: text) -> text:
         "{a}{b}"
     else:
         "{a}/{b}"
+
+fn _dir_basename(dir_path: text) -> text:
+    var norm = dir_path.replace("\\", "/")
+    while norm.byte_len() > 1 and norm.ends_with("/"):
+        norm = norm.substring(0, norm.byte_len() - 1)
+    if norm == "" or norm == "/":
+        return "unknown"
+    val idx = norm.rfind("/")
+    val base = if idx >= 0: norm.substring(idx + 1) else: norm
+    if base == "":
+        return "unknown"
+    base
+
+fn _is_ident_start(ch: text) -> bool:
+    (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or ch == "_"
+
+fn _is_ident_char(ch: text) -> bool:
+    _is_ident_start(ch) or (ch >= "0" and ch <= "9")
+
+fn _is_valid_ident(s: text) -> bool:
+    if s == "":
+        return false
+    var first = true
+    for ch in s:
+        if first:
+            if not _is_ident_start(ch):
+                return false
+            first = false
+        else:
+            if not _is_ident_char(ch):
+                return false
+    true
+
+fn _is_valid_path_segment(s: text) -> bool:
+    if s == "" or s == ".":
+        return false
+    if s == "crate" or s == "super" or s == "self":
+        return true
+    if _is_valid_ident(s):
+        return true
+    # Allow domain-style or numbered path segments containing digits/underscores/hyphens when valid
+    var has_alnum = false
+    for ch in s:
+        if _is_ident_char(ch) or ch == "-":
+            if _is_ident_char(ch):
+                has_alnum = true
+        else:
+            return false
+    has_alnum
+
+fn _strip_manifest_comment(line: text) -> text:
+    """Strip `# ...` comments outside quotes while preserving leading `#[...]` / `#![...]` attributes."""
+    if line == "":
+        return ""
+    var start_scan = 0
+    if line.starts_with("#![") or line.starts_with("#["):
+        val close = line.index_of("]")
+        if close >= 0:
+            start_scan = close + 1
+        else:
+            return line
+    var in_double = false
+    var in_single = false
+    var escaped = false
+    var i = start_scan
+    val n = line.byte_len()
+    while i < n:
+        val ch = line.substring(i, i + 1)
+        if escaped:
+            escaped = false
+            i = i + 1
+            continue
+        if in_double:
+            if ch == "\\":
+                escaped = true
+            elif ch == "\"":
+                in_double = false
+            i = i + 1
+            continue
+        if in_single:
+            if ch == "\\":
+                escaped = true
+            elif ch == "'":
+                in_single = false
+            i = i + 1
+            continue
+        if ch == "\"":
+            in_double = true
+        elif ch == "'":
+            in_single = true
+        elif ch == "#":
+            return line.substring(0, i)
+        i = i + 1
+    line
+
+fn _parse_attr_body(body: text, init_path: text, line_num: i64, original: text) -> ManifestAttribute | CompileError:
+    val trimmed = body.trim()
+    if trimmed == "":
+        return Err(CompileError.semantic(
+            "malformed directory manifest in {init_path}:{line_num}: empty attribute '{original}'"
+        ))
+    val open_paren = trimmed.index_of("(")
+    if open_paren < 0:
+        if not _is_valid_ident(trimmed):
+            return Err(CompileError.semantic(
+                "malformed directory manifest in {init_path}:{line_num}: invalid attribute '{original}'"
+            ))
+        return Ok(ManifestAttribute(name: trimmed, args: []))
+    if not trimmed.ends_with(")"):
+        return Err(CompileError.semantic(
+            "malformed directory manifest in {init_path}:{line_num}: unclosed attribute arguments in '{original}'"
+        ))
+    val name = trimmed.substring(0, open_paren).trim()
+    if not _is_valid_ident(name):
+        return Err(CompileError.semantic(
+            "malformed directory manifest in {init_path}:{line_num}: invalid attribute name '{name}' in '{original}'"
+        ))
+    val raw_args = trimmed.substring(open_paren + 1, trimmed.byte_len() - 1).trim()
+    var args: [text] = []
+    if raw_args != "":
+        for part in raw_args.split(","):
+            val item = part.trim()
+            if item != "":
+                args.push(item)
+    Ok(ManifestAttribute(name: name, args: args))
+
+fn _parse_bracket_attribute(line: text, is_inner: bool, init_path: text, line_num: i64) -> ManifestAttribute | CompileError:
+    val prefix_len = if is_inner: 3 else: 2
+    if not line.ends_with("]"):
+        return Err(CompileError.semantic(
+            "malformed directory manifest in {init_path}:{line_num}: unclosed attribute '{line}'"
+        ))
+    val body = line.substring(prefix_len, line.byte_len() - 1)
+    _parse_attr_body(body, init_path, line_num, line)
+
+fn _parse_at_attribute(line: text, init_path: text, line_num: i64) -> ManifestAttribute | CompileError:
+    val body = line.substring(1)
+    _parse_attr_body(body, init_path, line_num, line)
+
+fn _partition_pending_attrs(attrs: [ManifestAttribute]) -> ([ManifestAttribute], [ManifestAttribute]):
+    var dir_attrs: [ManifestAttribute] = []
+    var child_attrs: [ManifestAttribute] = []
+    for attr in attrs:
+        if attr.name == "bypass" or attr.name == "no_prelude":
+            dir_attrs.push(attr)
+        else:
+            child_attrs.push(attr)
+    (dir_attrs, child_attrs)
+
+fn _parse_single_or_aliased_item(raw: text, init_path: text, line_num: i64, directive: text) -> ManifestImportTarget | CompileError:
+    val trimmed = raw.trim()
+    if trimmed == "":
+        return Err(CompileError.semantic(
+            "malformed directory manifest in {init_path}:{line_num}: empty item in {directive}"
+        ))
+    if trimmed == "*":
+        return Ok(ManifestImportTarget.Glob)
+    val as_idx = trimmed.index_of(" as ")
+    if as_idx >= 0:
+        val orig = trimmed.substring(0, as_idx).trim()
+        val alias = trimmed.substring(as_idx + 4).trim()
+        if not _is_valid_ident(orig) or not _is_valid_ident(alias):
+            return Err(CompileError.semantic(
+                "malformed directory manifest in {init_path}:{line_num}: invalid alias '{trimmed}' in {directive}"
+            ))
+        return Ok(ManifestImportTarget.Aliased(name: orig, alias: alias))
+    val colon_idx = trimmed.index_of(":")
+    if colon_idx >= 0:
+        val orig = trimmed.substring(0, colon_idx).trim()
+        val alias = trimmed.substring(colon_idx + 1).trim()
+        if not _is_valid_ident(orig) or not _is_valid_ident(alias):
+            return Err(CompileError.semantic(
+                "malformed directory manifest in {init_path}:{line_num}: invalid alias '{trimmed}' in {directive}"
+            ))
+        return Ok(ManifestImportTarget.Aliased(name: orig, alias: alias))
+    if not _is_valid_ident(trimmed):
+        return Err(CompileError.semantic(
+            "malformed directory manifest in {init_path}:{line_num}: invalid identifier '{trimmed}' in {directive}"
+        ))
+    Ok(ManifestImportTarget.Single(name: trimmed))
+
+fn _parse_use_spec(spec: text, init_path: text, line_num: i64, directive: text) -> (ModulePath, ManifestImportTarget) | CompileError:
+    val trimmed = spec.trim()
+    if trimmed == "":
+        return Err(CompileError.semantic(
+            "malformed directory manifest in {init_path}:{line_num}: empty target in '{directive}'"
+        ))
+    if trimmed == "*":
+        return Ok((ModulePath(segments: []), ManifestImportTarget.Glob))
+
+    val brace_idx = trimmed.index_of(".{")
+    if brace_idx >= 0:
+        val close_idx = trimmed.rfind("}")
+        if close_idx <= brace_idx or close_idx != trimmed.byte_len() - 1:
+            return Err(CompileError.semantic(
+                "malformed directory manifest in {init_path}:{line_num}: malformed brace group in '{directive} {trimmed}'"
+            ))
+        val prefix = trimmed.substring(0, brace_idx).trim()
+        val segments = prefix.split(".")
+        if prefix == "" or segments.is_empty():
+            return Err(CompileError.semantic(
+                "malformed directory manifest in {init_path}:{line_num}: missing module path before brace group in '{directive} {trimmed}'"
+            ))
+        for seg in segments:
+            if not _is_valid_path_segment(seg):
+                return Err(CompileError.semantic(
+                    "malformed directory manifest in {init_path}:{line_num}: invalid path segment '{seg}' in '{directive} {trimmed}'"
+                ))
+        val inner = trimmed.substring(brace_idx + 2, close_idx).trim()
+        if inner == "":
+            return Err(CompileError.semantic(
+                "malformed directory manifest in {init_path}:{line_num}: empty brace group in '{directive} {trimmed}'"
+            ))
+        var items: [ManifestImportTarget] = []
+        for raw_item in inner.split(","):
+            val item_trimmed = raw_item.trim()
+            if item_trimmed == "":
+                continue
+            match _parse_single_or_aliased_item(item_trimmed, init_path, line_num, directive):
+                case Ok(t):
+                    items.push(t)
+                case Err(err):
+                    return Err(err)
+        if items.is_empty():
+            return Err(CompileError.semantic(
+                "malformed directory manifest in {init_path}:{line_num}: empty brace group in '{directive} {trimmed}'"
+            ))
+        return Ok((ModulePath(segments: segments), ManifestImportTarget.Group(items: items)))
+
+    if trimmed.contains("{") or trimmed.contains("}"):
+        return Err(CompileError.semantic(
+            "malformed directory manifest in {init_path}:{line_num}: malformed brace syntax in '{directive} {trimmed}'"
+        ))
+
+    val last_dot = trimmed.rfind(".")
+    if last_dot < 0:
+        match _parse_single_or_aliased_item(trimmed, init_path, line_num, directive):
+            case Ok(t):
+                return Ok((ModulePath(segments: []), t))
+            case Err(err):
+                return Err(err)
+
+    val prefix = trimmed.substring(0, last_dot).trim()
+    val tail = trimmed.substring(last_dot + 1).trim()
+    if prefix == "" or tail == "":
+        return Err(CompileError.semantic(
+            "malformed directory manifest in {init_path}:{line_num}: incomplete path '{trimmed}' in '{directive}'"
+        ))
+    val segments = prefix.split(".")
+    for seg in segments:
+        if not _is_valid_path_segment(seg):
+            return Err(CompileError.semantic(
+                "malformed directory manifest in {init_path}:{line_num}: invalid path segment '{seg}' in '{directive} {trimmed}'"
+            ))
+    match _parse_single_or_aliased_item(tail, init_path, line_num, directive):
+        case Ok(t):
+            Ok((ModulePath(segments: segments), t))
+        case Err(err):
+            Err(err)
+
+fn _parse_bare_export_spec(spec: text, init_path: text, line_num: i64) -> ExportUseStmt | CompileError:
+    val trimmed = spec.trim()
+    if trimmed == "":
+        return Err(CompileError.semantic(
+            "malformed directory manifest in {init_path}:{line_num}: empty export statement"
+        ))
+    if trimmed == "*":
+        return Ok(ExportUseStmt(path: ModulePath(segments: []), target: ManifestImportTarget.Glob))
+    if trimmed.contains("."):
+        match _parse_use_spec(trimmed, init_path, line_num, "export"):
+            case Ok((mod_path, target)):
+                return Ok(ExportUseStmt(path: mod_path, target: target))
+            case Err(err):
+                return Err(err)
+    val parts = trimmed.split(",")
+    if parts.len() == 1:
+        match _parse_single_or_aliased_item(parts[0], init_path, line_num, "export"):
+            case Ok(t):
+                return Ok(ExportUseStmt(path: ModulePath(segments: []), target: t))
+            case Err(err):
+                return Err(err)
+    var items: [ManifestImportTarget] = []
+    for raw_item in parts:
+        val item_trimmed = raw_item.trim()
+        if item_trimmed == "":
+            continue
+        match _parse_single_or_aliased_item(item_trimmed, init_path, line_num, "export"):
+            case Ok(t):
+                items.push(t)
+            case Err(err):
+                return Err(err)
+    if items.is_empty():
+        return Err(CompileError.semantic(
+            "malformed directory manifest in {init_path}:{line_num}: empty export list"
+        ))
+    Ok(ExportUseStmt(path: ModulePath(segments: []), target: ManifestImportTarget.Group(items: items)))
+
+fn _parse_auto_import_spec(spec: text, init_path: text, line_num: i64) -> AutoImportStmt | CompileError:
+    val trimmed = spec.trim()
+    val last_dot = trimmed.rfind(".")
+    if last_dot <= 0 or last_dot >= trimmed.byte_len() - 1:
+        return Err(CompileError.semantic(
+            "malformed directory manifest in {init_path}:{line_num}: invalid auto import '{trimmed}'"
+        ))
+    val prefix = trimmed.substring(0, last_dot).trim()
+    val macro_name = trimmed.substring(last_dot + 1).trim()
+    if not _is_valid_ident(macro_name):
+        return Err(CompileError.semantic(
+            "malformed directory manifest in {init_path}:{line_num}: invalid macro name '{macro_name}' in auto import"
+        ))
+    val segments = prefix.split(".")
+    for seg in segments:
+        if not _is_valid_path_segment(seg):
+            return Err(CompileError.semantic(
+                "malformed directory manifest in {init_path}:{line_num}: invalid path segment '{seg}' in auto import"
+            ))
+    Ok(AutoImportStmt(path: ModulePath(segments: segments), macro_name: macro_name))
+
+fn _parse_requires_spec(spec: text, init_path: text, line_num: i64) -> [Capability] | CompileError:
+    val trimmed = spec.trim()
+    if not trimmed.starts_with("[") or not trimmed.ends_with("]"):
+        return Err(CompileError.semantic(
+            "malformed directory manifest in {init_path}:{line_num}: requires expects '[cap, ...]', got '{trimmed}'"
+        ))
+    val inner = trimmed.substring(1, trimmed.byte_len() - 1).trim()
+    var caps: [Capability] = []
+    if inner == "":
+        return Ok(caps)
+    for raw_cap in inner.split(","):
+        val cap_name = raw_cap.trim()
+        if cap_name == "":
+            continue
+        match cap_name:
+            case "pure": caps.push(Capability.Pure)
+            case "io": caps.push(Capability.Io)
+            case "net": caps.push(Capability.Net)
+            case "fs": caps.push(Capability.Fs)
+            case "unsafe": caps.push(Capability.Unsafe)
+            case _:
+                return Err(CompileError.semantic(
+                    "malformed directory manifest in {init_path}:{line_num}: unknown capability '{cap_name}'"
+                ))
+    Ok(caps)
+
+fn _target_export_names(target: ManifestImportTarget, child_modules: [ChildModule]) -> [text]:
+    var out: [text] = []
+    match target:
+        case ManifestImportTarget.Single(name):
+            out.push(name)
+        case ManifestImportTarget.Aliased(_, alias):
+            out.push(alias)
+        case ManifestImportTarget.Group(items):
+            for item in items:
+                val nested = _target_export_names(item, child_modules)
+                for n in nested:
+                    if not out.contains(n):
+                        out.push(n)
+        case ManifestImportTarget.Glob:
+            for child in child_modules:
+                if child.visibility == Visibility.Public:
+                    if not out.contains(child.name):
+                        out.push(child.name)
+    out
+
+fn _target_tracker_symbol_names(target: ManifestImportTarget, child_modules: [ChildModule]) -> [text]:
+    var out: [text] = []
+    match target:
+        case ManifestImportTarget.Single(name):
+            out.push(name)
+        case ManifestImportTarget.Aliased(name, _):
+            out.push(name)
+        case ManifestImportTarget.Group(items):
+            for item in items:
+                val nested = _target_tracker_symbol_names(item, child_modules)
+                for n in nested:
+                    if not out.contains(n):
+                        out.push(n)
+        case ManifestImportTarget.Glob:
+            for child in child_modules:
+                if child.visibility == Visibility.Public:
+                    if not out.contains(child.name):
+                        out.push(child.name)
+    out
 
 # ============================================================================
 # Usage Examples

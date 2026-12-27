@@ -3,9 +3,13 @@
 """
 
 use std.spipe.*
-use compiler.loader.module_resolver.types.{ModuleResolver, ResolvedModule, ModulePath}
+use compiler.loader.module_resolver.types.{
+    ModuleResolver, ResolvedModule, ModulePath,
+    moduleresolver_new, resolvedmodule_directory
+}
 use compiler.loader.module_resolver.manifest
 use compiler.loader.module_resolver.resolution.{normalize_type_segments}
+use compiler.common.dependency.visibility.{Visibility}
 
 describe "type domain resolver normalization":
     it "maps bare single-segment imports into the default type domain":
@@ -32,14 +36,33 @@ describe "type domain resolver normalization":
         expect(segments[1]).to_equal("compiler")
         expect(segments[2]).to_equal("core")
 
-    # No manifest parser exists. The rule that belongs here (`pub mod I64` is
-    # exported through the facade, `mod internal` is not) is in the row
-    # type_domain_resolver_directory_manifest_never_read_2026-12-24.
-    it "refuses a directory manifest instead of reading it as empty":
+    it "exports public children and hides private children through a type-domain facade manifest":
         val resolver = moduleresolver_new("/workspace", "/workspace/src")
         val manifest_source = "mod simple_lang\npub mod I64\npub mod Text\nmod internal\nexport use type.simple_lang.*\n"
         match resolver.parse_manifest(manifest_source, "/workspace/src/type/simple_lang"):
-            Ok(_):
-                fail("a manifest nobody reads was accepted")
-            Err(e):
-                expect("{e}").to_contain("directory manifests are not supported: cannot read /workspace/src/type/simple_lang/__init__.spl")
+            case Err(e):
+                fail("expected valid type-domain facade manifest, got error: {e}")
+            case Ok(manifest):
+                expect(manifest.name).to_equal("simple_lang")
+                expect(manifest.is_child_public("I64")).to_equal(true)
+                expect(manifest.is_child_public("Text")).to_equal(true)
+                expect(manifest.is_child_public("internal")).to_equal(false)
+                expect(manifest.is_child_private("internal")).to_equal(true)
+
+                val resolved = resolvedmodule_directory(
+                    "/workspace/src/type/simple_lang/__init__.spl",
+                    ModulePath(segments: ["type", "simple_lang"]),
+                    Some(manifest)
+                )
+                match resolver.get_exports(resolved):
+                    case Err(e):
+                        fail("expected exports from facade manifest, got error: {e}")
+                    case Ok(exports):
+                        expect(exports.contains("I64")).to_equal(true)
+                        expect(exports.contains("Text")).to_equal(true)
+                        expect(exports.contains("internal")).to_equal(false)
+                        expect(exports.contains("simple_lang")).to_equal(false)
+
+                expect(resolver.effective_visibility(manifest, "I64", "I64", Visibility.Public)).to_equal(Visibility.Public)
+                expect(resolver.effective_visibility(manifest, "Text", "Text", Visibility.Public)).to_equal(Visibility.Public)
+                expect(resolver.effective_visibility(manifest, "internal", "Hidden", Visibility.Public)).to_equal(Visibility.Private)

@@ -374,6 +374,23 @@ fn cli_backend_is_llvm_v1(backend: text) -> bool:
 fn cli_native_compiles_in_process_v1(backend: text, needs_driver: bool) -> bool:
     needs_driver or cli_backend_is_llvm_v1(backend)
 
+# Resolve the default backend for `compile --native` when none is pinned.
+# Mirrors `native-build`'s default (`llvm`) so `--native` compiles in process
+# instead of falling through to the unavailable C subprocess path.
+fn cli_native_default_backend_v1(backend: text, emit: text) -> text:
+    val trimmed = backend.trim()
+    if emit == "native" and (trimmed == "" or trimmed == "auto"):
+        return "llvm"
+    backend
+
+# True when `compile --native` / `--backend=llvm` should run inside the
+# pure-Simple driver in this process rather than spawning a child compiler.
+fn cli_native_uses_in_process_driver_v1(backend: text, emit: text, needs_driver: bool) -> bool:
+    val effective = cli_native_default_backend_v1(backend, emit)
+    if cli_native_compiles_in_process_v1(effective, needs_driver):
+        return true
+    emit == "native" and (effective == "cranelift" or effective == "native")
+
 # Options that the in-process LLVM route does not carry are refused, so that a
 # host executable is never handed over in place of what was asked ("" = carried).
 # --xray validates and carries --target itself (cli_xray_route_error).
@@ -1012,7 +1029,8 @@ pub fn cli_compile(args: [text]) -> i64:
 
     # LLVM and native compilation — route through Pure Simple driver or native pipeline
     if cli_backend_is_llvm_v1(backend) or emit == "native":
-        val route_error = cli_llvm_route_error_v1(backend, lto_explicit, march_explicit, target, emit, coverage_output, xray_enabled)
+        val effective_backend = cli_native_default_backend_v1(backend, emit)
+        val route_error = cli_llvm_route_error_v1(effective_backend, lto_explicit, march_explicit, target, emit, coverage_output, xray_enabled)
         if route_error != "":
             _cli_eprint(route_error)
             return 1
@@ -1020,8 +1038,8 @@ pub fn cli_compile(args: [text]) -> i64:
         if native_format_error != "":
             _cli_eprint(native_format_error)
             return 1
-        if release_optimized and cli_backend_is_llvm_v1(backend):
-            _cli_eprint("note: compile --backend={backend} applies only -O3 of --release-optimized, not ThinLTO or x86-64-v3")
+        if release_optimized and cli_backend_is_llvm_v1(effective_backend):
+            _cli_eprint("note: compile --backend={effective_backend} applies only -O3 of --release-optimized, not ThinLTO or x86-64-v3")
         if not optimization_requested:
             if not debug_explicit:
                 opt_level = cli_native_default_opt_level()
@@ -1031,14 +1049,14 @@ pub fn cli_compile(args: [text]) -> i64:
         var out = output_file
         if out == "":
             out = source_file.replace(".spl", "")
-        # Use Pure Simple compiler driver for all LLVM backends
-        if cli_native_compiles_in_process_v1(backend, coverage_enabled or xray_enabled or mcdc_mode_text != "" or
+        # Use Pure Simple compiler driver in-process for LLVM, Cranelift, and default --native builds
+        if cli_native_uses_in_process_driver_v1(backend, emit, coverage_enabled or xray_enabled or mcdc_mode_text != "" or
                 mcdc_owner_bytes > 0 or mcdc_global_bytes > 0 or layout_optimize):
-            if xray_enabled and backend == "native":
-                return cli_compile_xray_native(source_file, out, output_format, backend, verbose, release, low_memory, opt_level, profile, debug_trace_level, coverage_enabled, mcdc_mode_text, mcdc_owner_bytes, mcdc_global_bytes, target, nogc_require_strict)
+            if xray_enabled and effective_backend == "native":
+                return cli_compile_xray_native(source_file, out, output_format, effective_backend, verbose, release, low_memory, opt_level, profile, debug_trace_level, coverage_enabled, mcdc_mode_text, mcdc_owner_bytes, mcdc_global_bytes, target, nogc_require_strict)
             val pure_native_target = if xray_enabled: cli_xray_native_target(target) else: ""
-            return cli_compile_pure_simple(source_file, out, output_format, backend, verbose, release, low_memory, opt_level, profile, debug_trace_level, coverage_enabled, mcdc_mode_text, mcdc_owner_bytes, mcdc_global_bytes, xray_enabled, pure_native_target, nogc_require_strict, "", layout_optimize, closure_mode, source_dirs)
-        return compile_native_source(source_file, out, verbose, "", false, backend, release, opt_level, use_lto, march_target)
+            return cli_compile_pure_simple(source_file, out, output_format, effective_backend, verbose, release, low_memory, opt_level, profile, debug_trace_level, coverage_enabled, mcdc_mode_text, mcdc_owner_bytes, mcdc_global_bytes, xray_enabled, pure_native_target, nogc_require_strict, "", layout_optimize, closure_mode, source_dirs)
+        return compile_native_source(source_file, out, verbose, "", false, effective_backend, release, opt_level, use_lto, march_target)
 
     if target.starts_with("baremetal-"):
         if mcdc_route_requested:

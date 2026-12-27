@@ -3,20 +3,44 @@ use compiler.driver.driver_api_types.{child_failure_text}
 use compiler.driver.driver_public_shared.{find_simple_binary, clean_child_output, check_compile_delegation_guard, mark_compile_delegated}
 use std.io_runtime.{process_run, file_exists}
 
+pub fn aot_default_native_compile_flags_v1(backend: text) -> [text]:
+    val trimmed = backend.trim()
+    if trimmed == "" or trimmed == "auto":
+        return ["--backend=llvm", "--native"]
+    ["--backend={trimmed}", "--native"]
+
+pub fn aot_c_backend_failure_diagnostic_v1(raw_error: text) -> text:
+    val detail = raw_error.trim()
+    val hint = "the C backend (--backend=c) is unavailable in host-only self-hosted binaries; use --backend=llvm or --backend=cranelift instead"
+    if detail == "":
+        return "C backend compilation failed: {hint}"
+    if detail.contains("--backend=llvm") or detail.contains("--backend=cranelift"):
+        return detail
+    "C backend compilation failed ({detail}): {hint}"
+
 pub fn aot_file(path: text, output: text) -> CompileResult:
-    run_compile_to_path(path, output, ["--native"])
+    aot_llvm_native_file(path, output)
 
 pub fn aot_c_file(path: text, output: text) -> CompileResult:
-    run_compile_to_path(path, output, ["--backend=c"])
+    val result = run_compile_to_path(path, output, ["--backend=c"])
+    match result:
+        case CompileResult.Success(_):
+            result
+        case _:
+            val errors = result.get_errors()
+            val raw = if errors.len() > 0: errors.join("\n") else: ""
+            CompileResult.RuntimeError(aot_c_backend_failure_diagnostic_v1(raw))
 
 pub fn aot_llvm_file(path: text, output: text) -> CompileResult:
     run_compile_to_path(path, output, ["--backend=llvm"])
 
 pub fn aot_llvm_native_file(path: text, output: text) -> CompileResult:
-    run_compile_to_path(path, output, ["--backend=llvm", "--native"])
+    run_compile_to_path(path, output, aot_default_native_compile_flags_v1("llvm"))
 
 pub fn aot_native_file_with_backend(path: text, output: text, backend: text, release: bool, opt_level: i64) -> CompileResult:
-    var flags = ["--backend={backend}", "--native", "--opt-level={opt_level}"]
+    val trimmed = backend.trim()
+    val effective_backend = if trimmed == "" or trimmed == "auto": "llvm" else: trimmed
+    var flags = ["--backend={effective_backend}", "--native", "--opt-level={opt_level}"]
     if release:
         flags = flags.push("--release")
     run_compile_to_path(path, output, flags)

@@ -1,6 +1,6 @@
 # Stage 2 `compile --native` fails and prints an empty error
 
-Status: open, P2. Found 2026-12-23 (linux_aarch64).
+Status: verification_pending, P2. Found 2026-12-23 (linux_aarch64). Fixed in `a581d11f48` (`compile --native` routes in-process to LLVM; explicit `aot_c_file` failures emit non-empty actionable diagnostic suggesting `--backend=llvm` or `--backend=cranelift`); awaiting P4 Stage 2 replay on `test/fixtures/repro/bugclose_c1/plain_main.spl`.
 
 `SIMPLE_LIB=src <Stage 2> compile test/fixtures/repro/bugclose_c1/plain_main.spl --native -o out` returns 1 with `C generation failed` and no reason.
 Expected: rc 0, and the program prints `hi`.
