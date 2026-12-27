@@ -1,7 +1,6 @@
 # Unified memory model plan
 
-- **Date:** 2026-11-14. **Status:** proposal; owner decisions in section 8. No product
-  code changed by this plan.
+- **Date:** 2026-11-14. **Status:** accepted (2026-12-27 via [ADR-009](../../../04_architecture/adr/ADR-009-owner-decisions-memory-model-unit-u64-2026-12-27.md); `OD1–OD11` owner-approved subject to independent Carbon robustness & perf review).
 - **Evidence:** `doc/01_research/compiler/memory_model/engine_memory_model_study_2026-11-14.md`
   ("the study"). Section and P-numbers below refer to it.
 - **Supersedes:** the staging in `doc/05_design/compiler/jit_memory/seed_jit_array_reclamation.md`
@@ -282,6 +281,8 @@ S1 alone does not fix the reported growth: the core interpreter's rows are `[[te
 and module-level overwrites, which need the later M2 slices.
 
 ## 8. Owner decisions needed
+
+> **Accepted (2026-12-27):** Owner approved Rules 1–12 and `OD1–OD11` (alongside `D2(B)` transparent `unit`/`newtype` and `D3(A)` boxed `BOXED_U64` in dynamic `any`, with no CRuby-style `RARRAY_SHARED_ROOT` CoW write barriers on mutable value arrays) in [ADR-009](../../../04_architecture/adr/ADR-009-owner-decisions-memory-model-unit-u64-2026-12-27.md), backed by [memory_model_unit_u64_rust_ruby_comparison_2026-12-27.md](../../../01_research/domain/memory_model_unit_u64_rust_ruby_comparison_2026-12-27.md). Subject to independent Carbon robustness & perf re-review receipt.
 
 Recommendations first; the mapping to the JIT design's D1-D7 is in brackets.
 

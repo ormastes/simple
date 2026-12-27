@@ -1,14 +1,16 @@
 # Memory Design: GC + Manual Cooperation
 
-> **Version:** 2.0
-> **Last Updated:** 2026-01-19
-> **Related:** `doc/03_plan/manual_memory_safety_plan.md`
+> **Version:** 2.1
+> **Last Updated:** 2026-12-27
+> **Related:** `doc/03_plan/manual_memory_safety_plan.md`, `doc/03_plan/compiler/memory_model/unified_memory_model_plan.md`, `doc/04_architecture/adr/ADR-009-owner-decisions-memory-model-unit-u64-2026-12-27.md`
 
 ## Overview
 
-Simple uses a two-domain memory model:
-1. **GC Domain** (default) - Automatic memory management
-2. **Manual Domain** (opt-in) - Explicit ownership control
+Simple uses a **no-GC ownership model by default** across all engines (see [ADR-009](../../../04_architecture/adr/ADR-009-owner-decisions-memory-model-unit-u64-2026-12-27.md) and [unified_memory_model_plan.md](../../../03_plan/compiler/memory_model/unified_memory_model_plan.md)):
+1. **Value kinds (`struct`, `array`, `dict`, `tuple`, `enum`, `Option` payloads)** — independent value semantics; parameters default to read-only short borrows (mutation requires `mut`); move when source is dead, copy + paired deterministic drop only when both live; no CoW write barriers on mutable value arrays.
+2. **Classes (`class`)** — counted, thread-confined, shared mutable references (explicit opt-in via the `class` keyword); `&C` is the opt-in unique form.
+3. **Explicit pointer sigils (Manual Domain)** — `&T`, `*T`, `@T`, `-T`, `+T` below retain their meanings.
+4. **GC Domain (legacy doc section below)** — **Not Implemented** on any engine (see `OD1` in `ADR-009`).
 
 ---
 
@@ -16,16 +18,20 @@ Simple uses a two-domain memory model:
 
 | Syntax | Name | Domain | Ownership | Mutation | Thread-Safe |
 |--------|------|--------|-----------|----------|-------------|
-| `T` | GC Reference | GC | GC-managed | Via `mut` | N/A |
+| `V` (`struct`/`array`/`dict`/`tuple`/`enum`) | Value | Default (no-GC) | Single owner (move-when-dead / copy+drop) | Via `mut` param borrow | Move or deep-copy |
+| `C` (plain `class`) | Class Reference | Default (no-GC) | Counted, shared, thread-confined (`&C` unique) | Shared mutable (mutating calls reach instance) | No (`@C` across threads) |
+| `T` | GC Reference *(Not Implemented)* | GC *(Not Implemented)* | Not implemented (see `ADR-009` `OD1`) | N/A | N/A |
 | `&T` | Unique | Manual | Single owner | Via `mut` | N/A |
 | `*T` | Shared (Rc) | Manual | Ref-counted | Read-only (COW) | No |
 | `@T` | Atomic (Arc) | Manual | Atomic ref-counted | Read-only (COW) | **Yes** |
 | `-T` | Weak | Manual | Non-owning | N/A | Depends |
 | `+T` | Handle | Manual | Pool-managed | Via pool | N/A |
 
-**Note:** `T` resolves to:
-- **GC mode (default):** GC-managed reference
-- **No-GC mode:** `&T` (unique borrowed reference)
+**Note:** `ADR-009` (`OD1`/`OD2`, 2026-12-27) supersedes the legacy GC-default wording below:
+- **No tracing or moving GC is implemented in any engine.** No-GC ownership is the default everywhere.
+- **Value kinds** (`struct`, `array`, `dict`, `tuple`, `enum`) default to read-only short borrows as parameters and independent ownership on share/return.
+- **Plain `class` types** are counted, thread-confined, shared mutable references; `&C` selects unique ownership.
+- **Typed `unit`/`newtype` and `u64`** remain unboxed (`#[repr(transparent)]`-equivalent); only dynamic `any` escapes carry compact `BOXED_UNIT` / `BOXED_U64` header kinds (see `ADR-009`).
 
 **Reference Capabilities:**
 
@@ -41,7 +47,9 @@ Capabilities can combine with pointer types:
 
 ---
 
-## GC Domain (Default)
+## GC Domain (Default) — Not Implemented (`ADR-009` `OD1`)
+
+> **Status (2026-12-27):** **Not Implemented.** No Simple engine implements a tracing or moving garbage collector (there are no stack maps, and tracing GC conflicts with `@noalloc`, FFI, SimpleOS, and JTAG remote payloads). This section is retained for historical reference only; see `ADR-009` and `doc/03_plan/compiler/memory_model/unified_memory_model_plan.md` for the implemented no-GC ownership contract.
 
 ```simple
 # Default: GC-managed allocation
