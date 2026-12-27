@@ -20,3 +20,21 @@
 | `system_cover_gate_reports_791_legacy_feature_specs_as_failures_2026-08-04` | P2 | `verification_pending -> closed` | `test/01_unit/app/test_runner_new/cover_admission_preservation_spec.spl` (3/3 PASS), `test/01_unit/app/test_runner_new/cover_admission_spec.spl` (11/11 PASS) |
 | `test_invocation_fixed_setup_cost_caps_every_sweep_2026-08-17` | P2 | `verification_pending -> closed` | `test/01_unit/app/test_daemon/light_daemon_pinned_bypass_spec.spl` (3/3 PASS), `test/01_unit/app/test_daemon/light_daemon_worker_cache_spec.spl` (4/4 PASS) |
 | `test_single_spec_dir_mcdc_manifest_contract_panic_2026-11-07` | P2 | `verification_pending -> closed` | `test/01_unit/compiler/backend/interpreter_observed_run_extern_binding_spec.spl` (4/4 PASS), `test/01_unit/lib/test_runner_mcdc_manifest_absent_spec.spl` (6/6 PASS) |
+
+## Batch V23+V24 Multi-Spec P2/P3 Verification Closures (2026-12-27, head `ca117906d2`)
+
+| Bug ID | Executed | Verification Result |
+|---|---:|---|
+| `compiler_driver_v1_bootstrap_activation_blocked_on_callable_loader_2026-08-14` | 12 | bootstrap_driver_provider_client_v1 9/9 + cli_compile_driver_provider_wiring 3/3 PASS |
+| `core_purity_runtime_split_blocked_native_const_resolution_2026-07-08` | 9 | imported_module_val_const 7/7 + js_runtime_host_property 1/1 + js_runtime_native_const_cross_module 1/1 PASS |
+| `credential_password_returned_as_unwipeable_text_2026-12-24` | 9 | credential_secret_bytes 4/4 + credential_secret_wipe_source 5/5 PASS |
+| `cross_target_link_no_runtime_2026_10_26` | 31 | cross_target_runtime_entry_plan 5/5 + hosted_c_target_guard 26/26 PASS |
+| `direction_b_simple_run_link_flag_unimplemented_2026-11-29` | 20 | cli_run_link_flag 5/5 + interpreter_core_host_abi 13/13 + interpreter_linked_sffi 2/2 PASS |
+| `doctest_surfaces_registered_but_not_executed_2026-09-19` | 44 | sdoctest_discovery 27/27 + spl_doctest_discovery 17/17 PASS |
+| `len_bounded_byte_scanners_non_ascii_2026_11_14` | 13 | text_len_byte_offset_nonascii 4/4 + scv_config_utf8_order 2/2 + non_ascii_common_scanners 7/7 PASS |
+| `native_build_cold_init_admission_wall_386s_2026-11-07` | 7 | inventory_root_cache 4/4 + scv_admission_visibility_leak_regression 3/3 PASS |
+| `native_build_hir_sigsegv_under_20g_cgroup_cuda_port_closure_2026-11-22` | 5 | frontend_registry_transient_owner 2/2 + transient_untrack_freed_addr_prevention 3/3 PASS |
+| `native_cache_mir_fingerprint_prerequisite_blocked_2026-08-02` | 7 | mir_canonical_fingerprint 6/6 + native_cache_mir_fingerprint_prerequisite 1/1 PASS |
+| `native_closure_walks_bind_dotted_imports_differently_2026_10_20` | 5 | closure_walk_parity 3/3 + required_bare_imports 2/2 PASS |
+| `engine2d_vulkan_swapchain_registry_disconnect_2026-08-11` | 9 | engine_vulkan_window_present 7/7 + vulkan_session_device_metadata 2/2 PASS |
+| `pure_simple_interpreter_has_no_rt_vulkan_binding_2026-12-11` | 3 | interpreter_vulkan_abi 2/2 + vulkan_pure_interpreter_init_prevention 1/1 PASS |
