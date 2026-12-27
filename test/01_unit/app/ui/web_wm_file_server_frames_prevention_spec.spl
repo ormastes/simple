@@ -1,0 +1,46 @@
+"""
+Prevention spec for web_wm_file_server_sends_no_frames_after_the_handshake_2026-12-25.
+
+Verifies that:
+1. run_web_wm is exported from app.ui.web.server.
+2. examples/06_io/ui/web_wm.spl points to the existing examples/06_io/ui/simpleos_web_wm.ui.sdn.
+3. WebServer in wm_mode=true upgrades /ui/ws through dispatch_ui_route and emits
+   the initial snapshot frame after 101 Switching Protocols (and handle_ws_wm_upgrade
+   remains removed from ws_handler.spl).
+"""
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_exists, read_file}
+use app.ui.web.server.{WebServer, run_web_wm}
+use ui_web_login_fixture.{LOGIN_UI_FILE, LOGIN_PORT, login_env, request_text, ws_request, exchange, json_text}
+
+val ORIGIN = "Origin: http://127.0.0.1:18999\r\n"
+
+fn grant_body(start_url: text) -> text:
+    "{\"capability_grant\":\"" + start_url.split("#login=")[1] + "\"}"
+
+describe "web_wm file server frame delivery prevention":
+    it "exports run_web_wm and points examples/06_io/ui/web_wm.spl to an existing UI file":
+        # Importing run_web_wm above verifies it is pub/exported; also inspect example path.
+        val example_src = read_file("examples/06_io/ui/web_wm.spl")
+        expect(example_src).to_contain(r"use app.ui.web.server.{run_web_wm}")
+        expect(example_src).to_contain("examples/06_io/ui/simpleos_web_wm.ui.sdn")
+        expect(file_exists("examples/06_io/ui/simpleos_web_wm.ui.sdn")).to_equal(true)
+        val ws_src = read_file("src/app/ui.web/ws_handler.spl")
+        expect(ws_src.contains("handle_ws_wm_upgrade")).to_equal(false)
+
+    it "sends a non-empty snapshot frame after 101 upgrade on WebServer(wm_mode=true)":
+        login_env()
+        val server = WebServer.new(LOGIN_UI_FILE, LOGIN_PORT, true).unwrap()
+        val login = exchange(request_text("POST", "/ui/login", ORIGIN, grant_body(server.access.start_url())), \far:
+            server.handle_connection(far)
+        )
+        val token = json_text(login, "token").replace("%", "%25").replace(":", "%3A").replace("/", "%2F")
+        expect(token != "").to_equal(true)
+        val ws_reply = exchange(ws_request("{ORIGIN}Sec-WebSocket-Protocol: simple-ui, bearer.{token}\r\n"), \far:
+            server.handle_connection(far)
+        )
+        expect(ws_reply).to_start_with("HTTP/1.1 101")
+        expect(ws_reply).to_contain("Sec-WebSocket-Protocol: simple-ui")
+        val parts = ws_reply.split("\r\n\r\n")
+        expect(parts.len() >= 2).to_equal(true)
+        expect(parts[1]).to_contain("snapshot")
