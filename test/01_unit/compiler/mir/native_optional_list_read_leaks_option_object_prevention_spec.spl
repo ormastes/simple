@@ -1,0 +1,137 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/array_move/mir_m6_ownership_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+"""
+Prevention spec for `native_optional_list_read_leaks_option_object_2026-12-23`.
+
+Verifies:
+1. MIR emits conditional `rt_enum_release_fresh` (`m6_opt_ifne_drop`) for
+   non-escaping bare reads of `[f64?]` and `[i64?]` passed to borrowing `take`.
+2. MIR omits `rt_enum_release_fresh` when the read Option escapes (returned,
+   stored in a list, or passed to a non-borrowing callee).
+3. Native execution under `M_PERTURB=165` preserves generic-pushed Option
+   handles (`result == orig` skips free), `Some(3)` vs `nil`, wide integers,
+   and escaping reads across repeated passes.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.common.mir_target_context.{mir_target_context_from}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
+use test.helpers.native_program_run.{native_program_output, native_program_options}
+
+fn lower_mir(source: text) -> MirModule:
+    val ast = parse_full_frontend(source, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: source, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hl = hirlowering_for_module("app.main", surfaces)
+    val hir = hl.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    val ctx = mir_target_context_from("x86_64-unknown-linux-gnu", "x86_64", "linux", "llvm", 18)
+    var ml = MirLowering.new_for_target(hir.symbols, ctx)
+    ml.use_release_passes(driver_mir_release_passes(native_program_options()))
+    ml.prescan_module_struct_names(providers, "app.main")
+    ml.lower_module(hir)
+
+fn count_calls(mir: MirModule, fn_name: text, callee_wanted: text) -> i64:
+    for f in mir.functions.values():
+        if f.name == fn_name or f.name.ends_with(".{fn_name}") or f.name.ends_with("::{fn_name}"):
+            var n = 0
+            for blk in f.blocks:
+                for inst in blk.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, callee_op, _):
+                            match callee_op.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(cname), _):
+                                    if cname == callee_wanted:
+                                        n = n + 1
+                                case _: ()
+                        case _: ()
+            return n
+    -1
+
+val OPT_PREV_FIXTURE = """
+fn take_borrow(v: i64?) -> i64:
+    v ?? 0
+
+fn stash_opt(v: i64?) -> i64?:
+    v
+
+fn match_bind_opt(o: i64?) -> i64?:
+    match o:
+        case x: x
+
+fn push_raw<T>(xs: [T], v: T):
+    xs.push(v)
+
+fn sum_borrowed(xs: [i64?]) -> i64:
+    var t = 0
+    for x in xs:
+        t = t + take_borrow(x)
+    t
+
+fn sum_f64_borrowed(xs: [f64?]) -> f64:
+    var t = 0.0
+    for x in xs:
+        t = t + (x ?? 0.0)
+    t
+
+fn escape_return_last(xs: [i64?]) -> i64?:
+    var last: i64? = nil
+    for x in xs:
+        last = x
+    last
+
+fn escape_via_callee(xs: [i64?]) -> i64?:
+    var out: i64? = nil
+    for x in xs:
+        out = stash_opt(x)
+    out
+
+fn escape_via_match_bind(xs: [i64?]) -> i64?:
+    var out: i64? = nil
+    for x in xs:
+        out = match_bind_opt(x)
+    out
+
+fn main() -> i64:
+    var xs: [i64?] = [3, nil, Some(7), None, 999999999999]
+    push_raw(xs, Some(888))
+    var acc = 0
+    for r in 0..5:
+        acc = acc + sum_borrowed(xs)
+    val fs: [f64?] = [1.5, nil, Some(2.5), None]
+    val fsum = sum_f64_borrowed(fs)
+    val e1 = escape_return_last(xs) ?? -1
+    val e2 = escape_via_callee(xs) ?? -1
+    val e3 = escape_via_match_bind(xs) ?? -1
+    print "{acc} {fsum} {e1} {e2} {e3}"
+    0
+"""
+
+describe "native optional list read reclaim prevention":
+    it "emits conditional rt_enum_release_fresh for non-escaping reads and omits it on escape":
+        val mir = lower_mir(OPT_PREV_FIXTURE)
+        expect(count_calls(mir, "sum_borrowed", "rt_enum_release_fresh")).to_be_greater_than(0)
+        expect(count_calls(mir, "sum_f64_borrowed", "rt_enum_release_fresh")).to_be_greater_than(0)
+        expect(count_calls(mir, "escape_return_last", "rt_enum_release_fresh")).to_equal(0)
+        expect(count_calls(mir, "escape_via_callee", "rt_enum_release_fresh")).to_equal(0)
+        expect(count_calls(mir, "escape_via_match_bind", "rt_enum_release_fresh")).to_equal(0)
+
+    if host_os() == "linux":
+        it "preserves generic-pushed Option handles, Some(3) vs nil, wide ints, match-bind, and escaping reads under M_PERTURB=165":
+            val out = native_program_output(OPT_PREV_FIXTURE, "w4p_prev_opt_list_safe")
+            expect(out).to_equal("5000000004485 4.0 888 888 888\n")

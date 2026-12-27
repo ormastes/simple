@@ -2806,6 +2806,8 @@ impl MirLowering:
             self.option_record_element_payload_v1(actual_recv, push_value, self.lower_stored_element_v1(actual_recv, push_value))
         if val push_float_literal = self.packed_f64_int_literal_v1(actual_recv, push_value.kind):
             push_val_raw = push_float_literal
+        elif val push_opt_elem = self.scalar_optional_element_type(actual_recv):
+            push_val_raw = self.scalar_option_slot_word_v1(push_val_raw, push_opt_elem)
         elif (self.place_is_list_v1(receiver) or self.local_is_untyped_list_v1(actual_recv.id)) and self.scalar_option_handle_type_v1(push_val_raw).is_some():
             push_val_raw = self.scalar_option_word_v1(push_val_raw, false)
             self.remember_local_hir_type(push_val_raw.id, HirType(kind: HirTypeKind.Any, span: push_value.span), 0, 0)
@@ -2946,6 +2948,8 @@ impl MirLowering:
         var raw_value = self.option_record_element_payload_v1(receiver_local, args[1].value, self.lower_expr(args[1].value))
         if val insert_float_literal = self.packed_f64_int_literal_v1(receiver_local, args[1].value.kind):
             raw_value = insert_float_literal
+        elif val ins_opt_elem = self.scalar_optional_element_type(receiver_local):
+            raw_value = self.scalar_option_slot_word_v1(raw_value, ins_opt_elem)
         elif (self.place_is_list_v1(receiver) or self.local_is_untyped_list_v1(receiver_local.id)) and self.scalar_option_handle_type_v1(raw_value).is_some():
             raw_value = self.scalar_option_word_v1(raw_value, false)
             self.remember_local_hir_type(raw_value.id, HirType(kind: HirTypeKind.Any, span: args[1].value.span), 0, 0)
@@ -10323,6 +10327,54 @@ impl MirLowering:
         if kind != "":
             self.error_fatal("E-JOIN-NON-TEXT: join takes text elements only and this list holds {kind} elements; write `xs.map(\\x: \"\{x\}\").join(sep)`", Some(receiver.span))
 
+    fn expr_is_scalar_literal_v1(expr: HirExpr) -> bool:
+        match expr.kind:
+            case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.FloatLexeme(_, _) | HirExprKind.BoolLit(_) | HirExprKind.CharLit(_):
+                true
+            case HirExprKind.Unary(HirUnaryOp.Neg, inner):
+                self.expr_is_scalar_literal_v1(inner)
+            case _:
+                false
+
+    fn expr_is_scalar_or_some_scalar_v1(expr: HirExpr) -> bool:
+        """True when an unannotated array literal element unambiguously establishes
+        a scalar or scalar-optional element type (never text, struct, class, or
+        arbitrary non-scalar `Some(x)`)."""
+        if self.expr_is_scalar_literal_v1(expr):
+            return true
+        if expr.has_type_:
+            if hir_type_is_plain_scalar(expr.type_) or self.is_scalar_optional_type(expr.type_):
+                return true
+        match expr.kind:
+            case HirExprKind.Call(callee, args, _):
+                var is_some = false
+                match callee.kind:
+                    case HirExprKind.NamedVar(_, cname): is_some = cname == "Some"
+                    case HirExprKind.Var(csym): is_some = self.symbols.symbol_name_scalar_raw(csym.id) == "Some"
+                    case _: ()
+                if is_some and args.len() == 1:
+                    val inner = args[0].value
+                    if self.expr_is_scalar_literal_v1(inner):
+                        return true
+                    if inner.has_type_ and hir_type_is_plain_scalar(inner.type_):
+                        return true
+                    match inner.kind:
+                        case HirExprKind.Var(isym) | HirExprKind.NamedVar(isym, _):
+                            val iloc = self.find_local(isym.id)
+                            if iloc.id >= 0:
+                                if val iht = self.find_local_hir_type(iloc.id):
+                                    return hir_type_is_plain_scalar(iht)
+                        case _: ()
+            case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _):
+                val loc = self.find_local(sym.id)
+                if loc.id >= 0:
+                    if self.scalar_option_handle_type_v1(loc).is_some():
+                        return true
+                    if val ht = self.find_local_hir_type(loc.id):
+                        return hir_type_is_plain_scalar(ht) or self.is_scalar_optional_type(ht)
+            case _: ()
+        false
+
     me lower_array_lit(elements: [HirExpr], element_context: HirType? = None, slot_element: HirType? = None) -> LocalId:
         """Lower array literal. `slot_element` is the element type of the
         slot it fills: `[7, nil]` in a `[i64?]` is an array of options, or a read
@@ -10378,6 +10430,11 @@ impl MirLowering:
             match slot.kind:
                 case HirTypeKind.Infer(_, _) | HirTypeKind.Error: ()
                 case _: elements_are_plain = self.is_plain_accessor_place_v1(slot)
+        var unann_scalar_opt_lit = false
+        if undeclared:
+            for e_chk in elements:
+                if self.expr_is_scalar_or_some_scalar_v1(e_chk):
+                    unann_scalar_opt_lit = true
         for element in elements:
             # A literal inside a `list` is a `list` itself.
             val elem = self.literal_in_list_slot_v1(element, slot_element)
@@ -10428,6 +10485,8 @@ impl MirLowering:
                             if slot_elem_check.kind == HirTypeKind.Any and self.scalar_option_handle_type_v1(local).is_some():
                                 local = self.scalar_option_word_v1(local, false)
                                 self.remember_local_hir_type(local.id, HirType(kind: HirTypeKind.Any, span: elem.span), 0, 0)
+                            elif self.is_scalar_optional_type(slot_elem_check):
+                                local = self.scalar_option_slot_word_v1(local, slot_elem_check)
                             elif slot_elem_check.kind == HirTypeKind.Any:
                                 local = self.box_unit_for_any_v1(local)
                             else:
@@ -10439,6 +10498,16 @@ impl MirLowering:
                 local = self.lower_plain_operand_v1(elem)
             else:
                 local = self.lower_expr(elem)
+                if val inferred_opt_elem = self.scalar_option_handle_type_v1(local):
+                    local = self.scalar_option_slot_word_v1(local, inferred_opt_elem)
+                    self.remember_local_hir_type(local.id, inferred_opt_elem, 0, 0)
+                elif unann_scalar_opt_lit and self.option_none_locals.contains(local.id):
+                    var b_none_slot = self.builder
+                    val nil_word = b_none_slot.emit_const_int(3)
+                    self.builder = b_none_slot
+                    self.nil_locals[nil_word.id] = true
+                    self.mark_runtime_value_local(nil_word.id)
+                    local = nil_word
             if self.fatal_errors_since_v1(errors_before):
                 return self.builder.emit_const_int(0)
             if local == None:
@@ -11295,6 +11364,9 @@ impl MirLowering:
                 if repeat_is_float:
                     value_local = self.f32_slot_local_v1(value_local, slot)
                 elem_type = self.lower_type(slot)
+            elif self.is_scalar_optional_type(slot):
+                value_local = self.scalar_option_slot_word_v1(value_local, slot)
+                elem_type = MirType.i64()
         val count_local = self.lower_expr(count)
         var cb = self.builder
         val count_i64 = cb.emit_cast(mir_operand_copy(count_local), MirType.i64())

@@ -1,0 +1,90 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+"""
+Prevention spec for `native_optional_some_element_unlike_bare_2026-12-23`.
+
+Verifies that storing `Some(v)`, `None`, `opt_var`, or bare values into scalar
+optional lists (`[i64?]`, `[f64?]`, `[bool?]`) via literals, `push`, `insert`,
+index assignment, and array repeat produces identical tagged-word slots for:
+- printing (`"{some}" == "{bare}"`)
+- generic pass-through (`same(some)[i] ?? d`)
+- `Some(3)` vs `None`/`nil` (`3` vs `RT_NIL` = 3)
+- wide ints (`999999999999`), negatives, `0`, `false`
+- `first`, `last`, `get`, `pop`, `remove`, `contains`, `index_of`, `==`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val SOME_ELEM_PREV_FIXTURE = """
+fn same<T>(x: [T]) -> [T]:
+    x
+
+fn main() -> i64:
+    val b_int: [i64?] = [3, nil, 7, -5, 0, 999999999999]
+    val s_int: [i64?] = [Some(3), None, Some(7), Some(-5), Some(0), Some(999999999999)]
+    print "int:{b_int == s_int} {s_int.contains(3)} {s_int.index_of(7)} {same(s_int)[0] ?? 9} {same(s_int)[1] ?? 9} {same(s_int)[5] ?? 9} {b_int} == {s_int}"
+
+    val b_flt: [f64?] = [1.5, nil, 2.5]
+    val s_flt: [f64?] = [Some(1.5), None, Some(2.5)]
+    print "flt:{b_flt == s_flt} {same(s_flt)[0] ?? 0.0} {same(s_flt)[1] ?? 9.5} {b_flt} == {s_flt}"
+
+    val b_boo: [bool?] = [true, false, nil]
+    val s_boo: [bool?] = [Some(true), Some(false), None]
+    print "boo:{b_boo == s_boo} {b_boo} == {s_boo}"
+
+    var m: [i64?] = []
+    val opt42: i64? = Some(42)
+    val optnil: i64? = None
+    m.push(Some(3))
+    m.push(optnil)
+    m.push(opt42)
+    m.insert(1, Some(11))
+    m[2] = Some(99)
+    val f0 = m.first() ?? -1
+    val l0 = m.last() ?? -1
+    val g1 = m.get(1) ?? -1
+    val p0 = m.pop() ?? -1
+    val r0 = m.remove(0) ?? -1
+    print "mut:{f0} {l0} {g1} {p0} {r0} {m}"
+
+    val rep: [i64?] = [Some(7); 3]
+    print "rep:{rep}"
+
+    val unann = [Some(7), None]
+    print "unann:{unann[0] ?? 9} {unann[1] ?? 9} {unann}"
+
+    val unann_txt = [Some("hi"), None]
+    print "txt:{unann_txt[0] ?? \"no\"} {unann_txt[1] ?? \"no\"}"
+
+    val fedge: [f64?] = [Some(0.0), Some(-0.0), None]
+    print "fedge:{fedge[0] ?? 1.0} {fedge[1] ?? 1.0} {fedge[2] ?? 9.5} {fedge}"
+
+    val imax = 9223372036854775807
+    val imin = -9223372036854775807 - 1
+    val iedge: [i64?] = [Some(imax), Some(imin), None]
+    print "iedge:{iedge[0] ?? 0} {iedge[1] ?? 0} {iedge[2] ?? 5}"
+    0
+"""
+
+describe "native optional Some element parity prevention":
+    if host_os() == "linux":
+        it "normalizes Some/None across literals, push, insert, index-set, repeat, and unannotated lists under M_PERTURB=165":
+            val out = native_program_output(SOME_ELEM_PREV_FIXTURE, "w4p_prev_some_elem")
+            expect(out).to_equal(
+                "int:true true 2 3 9 999999999999 [3, nil, 7, -5, 0, 999999999999] == [3, nil, 7, -5, 0, 999999999999]\n" +
+                "flt:true 1.5 9.5 [1.5, nil, 2.5] == [1.5, nil, 2.5]\n" +
+                "boo:true [true, false, nil] == [true, false, nil]\n" +
+                "mut:3 42 11 42 3 [11, 99]\n" +
+                "rep:[7, 7, 7]\n" +
+                "unann:7 9 [7, nil]\n" +
+                "txt:hi no\n" +
+                "fedge:0.0 -0.0 9.5 [0.0, -0.0, nil]\n" +
+                "iedge:9223372036854775807 -9223372036854775808 5\n"
+            )
+    else:
+        it "skips Linux native build check on non-Linux host":
+            expect(host_os() != "linux").to_equal(true)

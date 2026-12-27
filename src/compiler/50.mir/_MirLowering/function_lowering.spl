@@ -900,6 +900,27 @@ impl MirLowering:
         self.accessor_tests_result = fn_.return_type
         self.accessor_tests_known = false
         self.accessor_tested_syms = {}
+        val resolved_function_attr = fn_.func_attr
+        val fn_is_noalloc = (resolved_function_attr.is_no_alloc or resolved_function_attr.is_naked or
+            resolved_function_attr.is_interrupt or resolved_function_attr.is_boot or is_gpu_kernel or
+            self.m6_module_or_target_is_noalloc_v1())
+        val caller_fn_is_no_alloc = self.current_fn_is_no_alloc
+        val caller_m6_ptr_id_depth = self.m6_pointer_identity_depth
+        val caller_m6_dead_sites = self.m6_dead_store_sites
+        val caller_m6_owned_arr_syms = self.m6_owned_local_array_syms
+        val caller_m6_copied_arr_locals = self.m6_copied_array_locals
+        val caller_fresh_tuple_destr_slots = self.fresh_tuple_destr_slots
+        val caller_m6_trait_cast_dests = self.m6_trait_cast_dests
+        self.current_fn_is_no_alloc = fn_is_noalloc
+        self.m6_pointer_identity_depth = if m6_fn_is_pointer_identity_helper_v1(fn_.name): 1 else: 0
+        self.m6_owned_local_array_syms = {}
+        self.m6_copied_array_locals = {}
+        self.fresh_tuple_destr_slots = {}
+        self.m6_trait_cast_dests = {}
+        self.m6_dead_store_sites = if self.m6_value_ownership_enabled_v1():
+            m6_compute_dead_store_sites_v1(fn_, self.symbols)
+        else:
+            {}
         self.compute_array_literal_moves_v1(fn_)
         self.compute_struct_return_releases_v1(fn_)
         self.param_copy_lend_planned = {}
@@ -915,23 +936,6 @@ impl MirLowering:
             print "[mir-lower] real-lower:params {fn_.name}"
         if trace_enabled:
             print "[mir-lower] lower_function:params {fn_.name}"
-        val resolved_function_attr = fn_.func_attr
-        val fn_is_noalloc = (resolved_function_attr.is_no_alloc or resolved_function_attr.is_naked or
-            resolved_function_attr.is_interrupt or resolved_function_attr.is_boot or is_gpu_kernel or
-            self.m6_module_or_target_is_noalloc_v1())
-        val caller_fn_is_no_alloc = self.current_fn_is_no_alloc
-        val caller_m6_ptr_id_depth = self.m6_pointer_identity_depth
-        val caller_m6_dead_sites = self.m6_dead_store_sites
-        val caller_m6_owned_arr_syms = self.m6_owned_local_array_syms
-        val caller_m6_copied_arr_locals = self.m6_copied_array_locals
-        self.current_fn_is_no_alloc = fn_is_noalloc
-        self.m6_pointer_identity_depth = if m6_fn_is_pointer_identity_helper_v1(fn_.name): 1 else: 0
-        self.m6_owned_local_array_syms = {}
-        self.m6_copied_array_locals = {}
-        self.m6_dead_store_sites = if self.m6_value_ownership_enabled_v1():
-            m6_compute_dead_store_sites_v1(fn_, self.symbols)
-        else:
-            {}
         var gpu_kernel_target = ""
         if is_gpu_kernel:
             gpu_kernel_target = normalize_gpu_target_metadata_name(gpu_target)
@@ -1957,6 +1961,8 @@ impl MirLowering:
         self.m6_dead_store_sites = caller_m6_dead_sites
         self.m6_owned_local_array_syms = caller_m6_owned_arr_syms
         self.m6_copied_array_locals = caller_m6_copied_arr_locals
+        self.fresh_tuple_destr_slots = caller_fresh_tuple_destr_slots
+        self.m6_trait_cast_dests = caller_m6_trait_cast_dests
         self.plain_object_factory_locals = caller_plain_factory_locals
         self.last_plain_method_factory_name = caller_last_method_factory_name
         self.last_plain_method_factory_local = caller_last_method_factory_local
@@ -3772,6 +3778,9 @@ impl MirLowering:
         for wlink in self.fresh_wrapped_returns.keys():
             if (self.fresh_wrapped_enum.get(wlink) ?? "") == "Option":
                 fresh_opt_structs[wlink.replace("::", ".")] = true
+        var trait_vtable_syms: Dict<i64, bool> = {}
+        for ts in self.native_trait_tables:
+            trait_vtable_syms[ts.symbol.id] = true
         mir_m6_drop_insertion_v1(
             func,
             class_canon,
@@ -3780,7 +3789,9 @@ impl MirLowering:
             fresh_structs,
             self.m6_fresh_class_returns,
             self.m6_fresh_option_returns,
-            fresh_opt_structs
+            fresh_opt_structs,
+            trait_vtable_syms,
+            self.m6_trait_cast_dests
         )
 
 fn _mir_clo_term_succs(term: MirTerminator) -> [i64]:

@@ -1,0 +1,115 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+# @cover src/compiler/50.mir/array_move/mir_m6_ownership_v1.spl
+"""
+Prevention spec for `native_tuple_destructure_copies_fresh_array_2026-12-22`.
+
+Verifies that tuple-destructure array move elision NEVER violates value
+semantics or aliases shared sources:
+1. `fn f(xs) -> ([i64], i64): (xs, 1)` -> `var (a, k) = f(xs); a[0] = 9` leaves `xs[0]` unchanged.
+2. `fn g(t) -> ([i64], i64): t` -> `var (a, k) = g(t); a[0] = 9` keeps caller copy, leaving `t.0[0]` unchanged.
+3. `val t = (xs, 1); var (a, k) = t; a[0] = 9` keeps caller copy, leaving `t.0[0]` and `xs[0]` unchanged.
+4. `var (a, b) = (xs, xs); a[0] = 99` leaves `b[0]` and `xs[0]` unchanged.
+5. Reassigned-to-global tuple return (`sneaky_global`) keeps caller copy, leaving global unchanged.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.common.mir_target_context.{mir_target_context_from}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
+use test.helpers.native_program_run.{native_program_output, native_program_options}
+
+fn lower_mir(source: text) -> MirModule:
+    val ast = parse_full_frontend(source, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: source, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hl = hirlowering_for_module("app.main", surfaces)
+    val hir = hl.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    val ctx = mir_target_context_from("x86_64-unknown-linux-gnu", "x86_64", "linux", "llvm", 18)
+    var ml = MirLowering.new_for_target(hir.symbols, ctx)
+    ml.use_release_passes(driver_mir_release_passes(native_program_options()))
+    ml.prescan_module_struct_names(providers, "app.main")
+    ml.lower_module(hir)
+
+fn count_calls(mir: MirModule, fn_name: text, callee_wanted: text) -> i64:
+    for f in mir.functions.values():
+        if f.name == fn_name or f.name.ends_with(".{fn_name}") or f.name.ends_with("::{fn_name}"):
+            var n = 0
+            for blk in f.blocks:
+                for inst in blk.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, callee_op, _):
+                            match callee_op.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(cname), _):
+                                    if cname == callee_wanted:
+                                        n = n + 1
+                                case _: ()
+                        case _: ()
+            return n
+    -1
+
+val TUPLE_PREV_FIXTURE = """
+var G_ARR: [i64] = [10, 20, 30]
+
+fn wrap_param(xs: [i64]) -> ([i64], i64):
+    (xs, 1)
+
+fn pass_tuple(t: ([i64], i64)) -> ([i64], i64):
+    t
+
+fn sneaky_global(flag: bool) -> ([i64], i64):
+    var xs: [i64] = [1, 2]
+    if flag:
+        xs = G_ARR
+    (xs, 2)
+
+fn unpack_borrowed_tuple(t: ([i64], i64)) -> i64:
+    var (a, k) = pass_tuple(t)
+    a[0] = 999
+    a[0] + k
+
+fn unpack_sneaky_global() -> i64:
+    var (a, k) = sneaky_global(true)
+    a[0] = 888
+    a[0] + k
+
+fn main() -> i64:
+    var xs: [i64] = [1, 2, 3]
+    var (a, k1) = wrap_param(xs)
+    a[0] = 9
+    val t: ([i64], i64) = (xs, 5)
+    val r_pass = unpack_borrowed_tuple(t)
+    var (b, k2) = t
+    b[0] = 77
+    var (c, d) = (xs, xs)
+    c[0] = 55
+    val r_glob = unpack_sneaky_global()
+    print "{xs[0]}|{a[0]}|{t.0[0]}|{b[0]}|{c[0]}|{d[0]}|{G_ARR[0]}|{r_pass}|{r_glob}"
+    0
+"""
+
+describe "native tuple destructure value-semantics prevention":
+    it "keeps defensive array copy when tuple callee returns a borrowed tuple or reassigned global":
+        val mir = lower_mir(TUPLE_PREV_FIXTURE)
+        expect(count_calls(mir, "unpack_borrowed_tuple", "rt_array_new")).to_be_greater_than(0)
+        expect(count_calls(mir, "unpack_sneaky_global", "rt_array_new")).to_be_greater_than(0)
+
+    if host_os() == "linux":
+        it "preserves independent value semantics for all aliased tuple shapes under M_PERTURB=165":
+            val out = native_program_output(TUPLE_PREV_FIXTURE, "w4p_prev_tup_safe")
+            expect(out).to_equal("1|9|1|77|55|1|10|1004|890\n")
