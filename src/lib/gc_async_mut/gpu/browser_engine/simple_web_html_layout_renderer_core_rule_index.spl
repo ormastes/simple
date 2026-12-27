@@ -542,33 +542,123 @@ fn _i64_rule_lists_from_counts(counts: [i32]) -> [[i64]]:
         i = i + 1
     out
 
+fn _selector_find_top_level_is_where(right: text) -> (i32, i32):
+    val n = right.byte_len()
+    var i: i32 = 0
+    var quote = ""
+    var bracket: i32 = 0
+    var paren: i32 = 0
+    while i < n:
+        val ch = right.substring(i, i + 1)
+        if quote != "":
+            if ch == "\\" and i + 1 < n:
+                i = i + 2
+                continue
+            if ch == quote:
+                quote = ""
+            i = i + 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            i = i + 2
+            continue
+        if ch == "\"" or ch == "'":
+            quote = ch
+            i = i + 1
+            continue
+        if ch == "[":
+            bracket = bracket + 1
+        elif ch == "]" and bracket > 0:
+            bracket = bracket - 1
+        elif bracket == 0:
+            if ch == "(":
+                paren = paren + 1
+            elif ch == ")" and paren > 0:
+                paren = paren - 1
+            elif ch == ":" and paren == 0:
+                if i + 4 <= n and right.substring(i, i + 4).lower() == ":is(":
+                    val close = _selector_paren_close(right, i + 3, n)
+                    if close > i + 3:
+                        return (i + 4, close)
+                elif i + 7 <= n and right.substring(i, i + 7).lower() == ":where(":
+                    val close = _selector_paren_close(right, i + 6, n)
+                    if close > i + 6:
+                        return (i + 7, close)
+        i = i + 1
+    (-1, -1)
+
+fn _selector_bucket_pair_seen(kinds: [text], keys: [text], kind: text, key: text) -> bool:
+    var i = 0
+    while i < kinds.len():
+        if kinds[i] == kind and keys[i] == key:
+            return true
+        i = i + 1
+    false
+
+fn _selector_is_where_branch_buckets_rec(
+    right: text, depth: i32, mut kinds: [text], mut keys: [text]
+) -> bool:
+    val (inner_start, inner_end) = _selector_find_top_level_is_where(right)
+    if inner_start < 0 or inner_end <= inner_start:
+        return false
+    val inner = right.substring(inner_start, inner_end).trim()
+    if inner.len() == 0:
+        return false
+    val branches = split_selector_groups(inner)
+    if branches.len() == 0:
+        return false
+    var bi = 0
+    while bi < branches.len():
+        val branch = branches[bi].trim()
+        if branch.len() > 0:
+            val b_parts = selector_group_generated_parts(selector_group_parts(branch))
+            val b_right = selector_rightmost_part(b_parts)
+            if b_right.len() == 0:
+                return false
+            val b_gen = b_right == "::before" or b_right == "::after"
+            val b_base = if b_gen: b_right else: selector_bucket_base(b_right)
+            val b_kind = if b_gen: "tag" else: selector_bucket_kind_from_base(b_base)
+            val b_key = if b_gen: b_right else: selector_bucket_value_from_base(b_base)
+            if (b_kind == "id" or b_kind == "class" or b_kind == "tag") and b_key.len() > 0:
+                if not _selector_bucket_pair_seen(kinds, keys, b_kind, b_key):
+                    if kinds.len() >= 32:
+                        return false
+                    kinds.push(b_kind)
+                    keys.push(b_key)
+            else:
+                val b_akey = _selector_first_attr_key(b_right)
+                if b_akey.len() > 0:
+                    if not _selector_bucket_pair_seen(kinds, keys, "attr", b_akey):
+                        if kinds.len() >= 32:
+                            return false
+                        kinds.push("attr")
+                        keys.push(b_akey)
+                elif depth < 2:
+                    if not _selector_is_where_branch_buckets_rec(b_right, depth + 1, kinds, keys):
+                        return false
+                else:
+                    return false
+        bi = bi + 1
+    kinds.len() > 0
+
 fn build_rule_buckets(rules: Rules, trace_stages: bool = false) -> RuleBuckets:
-    var bucket_capacity = 0
-    var cr = 0
     val rule_count = rules.group_parts.len()
     if trace_stages:
         print "[layout-trace] bucket_stage=count-start rules={rule_count}"
-    while cr < rule_count:  # cpu-lane-loop-ok: capacity-count pass over the extracted rules to size the bucket arrays; bound is the rule count, once per style invalidation
-        bucket_capacity = bucket_capacity + rules.group_parts[cr].len()
-        cr = cr + 1
-    if trace_stages:
-        print "[layout-trace] bucket_stage=count-ready capacity={bucket_capacity}"
-    var id_keys_raw: [text] = [""; bucket_capacity]
-    var id_counts_raw: [i32] = [0; bucket_capacity]
+    var id_keys_raw: [text] = []
+    var id_counts_raw: [i32] = []
     var id_key_count = 0
-    var class_keys_raw: [text] = [""; bucket_capacity]
-    var class_counts_raw: [i32] = [0; bucket_capacity]
+    var class_keys_raw: [text] = []
+    var class_counts_raw: [i32] = []
     var class_key_count = 0
-    var tag_keys_raw: [text] = [""; bucket_capacity]
-    var tag_counts_raw: [i32] = [0; bucket_capacity]
+    var tag_keys_raw: [text] = []
+    var tag_counts_raw: [i32] = []
     var tag_key_count = 0
-    var attr_keys_raw: [text] = [""; bucket_capacity]
-    var attr_counts_raw: [i32] = [0; bucket_capacity]
+    var attr_keys_raw: [text] = []
+    var attr_counts_raw: [i32] = []
     var attr_key_count = 0
-    var entry_kinds: [i32] = [0; bucket_capacity]
-    var entry_buckets: [i32] = [0; bucket_capacity]
-    var entry_rules: [i32] = [0; bucket_capacity]
-    var entry_count = 0
+    var entry_kinds: [i32] = []
+    var entry_buckets: [i32] = []
+    var entry_rules: [i32] = []
     var fallback_count = 0
     var id_key_dict: Dict<text, i32> = {}
     var class_key_dict: Dict<text, i32> = {}
@@ -593,68 +683,125 @@ fn build_rule_buckets(rules: Rules, trace_stages: bool = false) -> RuleBuckets:
                 var idx = dict_key_index_count(id_key_dict, id_keys_raw, key, id_key_count)
                 if idx < 0:
                     idx = id_key_count
-                    id_keys_raw[idx] = key
+                    id_keys_raw.push(key)
+                    id_counts_raw.push(0)
                     id_key_count = id_key_count + 1
                     id_key_dict[key] = idx
                 id_counts_raw[idx] = id_counts_raw[idx] + 1
-                entry_kinds[entry_count] = 1
-                entry_buckets[entry_count] = idx
-                entry_rules[entry_count] = r
-                entry_count = entry_count + 1
+                entry_kinds.push(1)
+                entry_buckets.push(idx)
+                entry_rules.push(r)
             elif kind == "class" and key.len() > 0:
                 var idx = dict_key_index_count(class_key_dict, class_keys_raw, key, class_key_count)
                 if idx < 0:
                     idx = class_key_count
-                    class_keys_raw[idx] = key
+                    class_keys_raw.push(key)
+                    class_counts_raw.push(0)
                     class_key_count = class_key_count + 1
                     class_key_dict[key] = idx
                 class_counts_raw[idx] = class_counts_raw[idx] + 1
-                entry_kinds[entry_count] = 2
-                entry_buckets[entry_count] = idx
-                entry_rules[entry_count] = r
-                entry_count = entry_count + 1
+                entry_kinds.push(2)
+                entry_buckets.push(idx)
+                entry_rules.push(r)
             elif kind == "tag" and key.len() > 0:
                 var idx = dict_key_index_count(tag_key_dict, tag_keys_raw, key, tag_key_count)
                 if idx < 0:
                     idx = tag_key_count
-                    tag_keys_raw[idx] = key
+                    tag_keys_raw.push(key)
+                    tag_counts_raw.push(0)
                     tag_key_count = tag_key_count + 1
                     tag_key_dict[key] = idx
                 tag_counts_raw[idx] = tag_counts_raw[idx] + 1
-                entry_kinds[entry_count] = 3
-                entry_buckets[entry_count] = idx
-                entry_rules[entry_count] = r
-                entry_count = entry_count + 1
+                entry_kinds.push(3)
+                entry_buckets.push(idx)
+                entry_rules.push(r)
             else:
                 val akey = _selector_first_attr_key(right)
                 if akey.len() > 0:
                     var idx = _dict_key_index_i64(attr_key_dict, attr_keys_raw, akey, attr_key_count)
                     if idx < 0:
                         idx = attr_key_count
-                        attr_keys_raw[idx] = akey
+                        attr_keys_raw.push(akey)
+                        attr_counts_raw.push(0)
                         attr_key_count = attr_key_count + 1
                         attr_key_dict[akey] = idx as i64
                     attr_counts_raw[idx] = attr_counts_raw[idx] + 1
-                    entry_kinds[entry_count] = 5
-                    entry_buckets[entry_count] = idx
-                    entry_rules[entry_count] = r
-                    entry_count = entry_count + 1
+                    entry_kinds.push(5)
+                    entry_buckets.push(idx)
+                    entry_rules.push(r)
                 else:
-                    entry_kinds[entry_count] = 4
-                    entry_buckets[entry_count] = fallback_count
-                    entry_rules[entry_count] = r
-                    entry_count = entry_count + 1
-                    fallback_count = fallback_count + 1
+                    var iw_kinds: [text] = []
+                    var iw_keys: [text] = []
+                    if _selector_is_where_branch_buckets_rec(right, 0, iw_kinds, iw_keys):
+                        var iw_i = 0
+                        while iw_i < iw_kinds.len():
+                            val bkind = iw_kinds[iw_i]
+                            val bkey = iw_keys[iw_i]
+                            if bkind == "id":
+                                var idx = dict_key_index_count(id_key_dict, id_keys_raw, bkey, id_key_count)
+                                if idx < 0:
+                                    idx = id_key_count
+                                    id_keys_raw.push(bkey)
+                                    id_counts_raw.push(0)
+                                    id_key_count = id_key_count + 1
+                                    id_key_dict[bkey] = idx
+                                id_counts_raw[idx] = id_counts_raw[idx] + 1
+                                entry_kinds.push(1)
+                                entry_buckets.push(idx)
+                                entry_rules.push(r)
+                            elif bkind == "class":
+                                var idx = dict_key_index_count(class_key_dict, class_keys_raw, bkey, class_key_count)
+                                if idx < 0:
+                                    idx = class_key_count
+                                    class_keys_raw.push(bkey)
+                                    class_counts_raw.push(0)
+                                    class_key_count = class_key_count + 1
+                                    class_key_dict[bkey] = idx
+                                class_counts_raw[idx] = class_counts_raw[idx] + 1
+                                entry_kinds.push(2)
+                                entry_buckets.push(idx)
+                                entry_rules.push(r)
+                            elif bkind == "tag":
+                                var idx = dict_key_index_count(tag_key_dict, tag_keys_raw, bkey, tag_key_count)
+                                if idx < 0:
+                                    idx = tag_key_count
+                                    tag_keys_raw.push(bkey)
+                                    tag_counts_raw.push(0)
+                                    tag_key_count = tag_key_count + 1
+                                    tag_key_dict[bkey] = idx
+                                tag_counts_raw[idx] = tag_counts_raw[idx] + 1
+                                entry_kinds.push(3)
+                                entry_buckets.push(idx)
+                                entry_rules.push(r)
+                            elif bkind == "attr":
+                                var idx = _dict_key_index_i64(attr_key_dict, attr_keys_raw, bkey, attr_key_count)
+                                if idx < 0:
+                                    idx = attr_key_count
+                                    attr_keys_raw.push(bkey)
+                                    attr_counts_raw.push(0)
+                                    attr_key_count = attr_key_count + 1
+                                    attr_key_dict[bkey] = idx as i64
+                                attr_counts_raw[idx] = attr_counts_raw[idx] + 1
+                                entry_kinds.push(5)
+                                entry_buckets.push(idx)
+                                entry_rules.push(r)
+                            iw_i = iw_i + 1
+                    else:
+                        entry_kinds.push(4)
+                        entry_buckets.push(fallback_count)
+                        entry_rules.push(r)
+                        fallback_count = fallback_count + 1
             g = g + 1
         r = r + 1
-    val id_keys = text_list_prefix(id_keys_raw, id_key_count)
-    val id_counts = i32_list_prefix(id_counts_raw, id_key_count)
-    val class_keys = text_list_prefix(class_keys_raw, class_key_count)
-    val class_counts = i32_list_prefix(class_counts_raw, class_key_count)
-    val tag_keys = text_list_prefix(tag_keys_raw, tag_key_count)
-    val tag_counts = i32_list_prefix(tag_counts_raw, tag_key_count)
-    val attr_keys = text_list_prefix(attr_keys_raw, attr_key_count)
-    val attr_counts = i32_list_prefix(attr_counts_raw, attr_key_count)
+    val entry_count = entry_kinds.len()
+    val id_keys = id_keys_raw
+    val id_counts = id_counts_raw
+    val class_keys = class_keys_raw
+    val class_counts = class_counts_raw
+    val tag_keys = tag_keys_raw
+    val tag_counts = tag_counts_raw
+    val attr_keys = attr_keys_raw
+    val attr_counts = attr_counts_raw
     var id_rules = rule_lists_from_counts(id_counts)
     var id_positions: [i32] = [0; id_counts.len()]
     var class_rules = rule_lists_from_counts(class_counts)

@@ -408,6 +408,51 @@ fn strip_template_blocks(html: text) -> text:
 fn strip_noscript_blocks(html: text) -> text:
     strip_tag_block(html, "noscript")
 
+# reason: primitive text API for HTML meta-refresh extraction matching browser_session_html conventions
+@allow(primitive_api)
+pub fn extract_meta_refresh_url(html: text, base_url: text) -> text:
+    # HTML5 §4.2.5.3 Shared declarative refresh steps: locate the first
+    # `<meta http-equiv="refresh" content="delay; url=...">` and resolve its URL.
+    var pos: i64 = 0
+    val html_len = html.byte_len()
+    while pos < html_len:
+        val open = _find_ascii_case_insensitive(html, "<meta", pos)
+        if open < 0:
+            return ""
+        val after = open + 5
+        if after < html_len:
+            val nb = html.byte_at(after)
+            if nb != 32 and nb != 9 and nb != 10 and nb != 13 and nb != 12 and nb != 47:
+                pos = after
+                continue
+        val close = _browser_html_tag_end(html, after)
+        if close < 0:
+            return ""
+        val tag_body = html.substring(after, close)
+        val http_equiv = extract_attr_value(tag_body, "http-equiv").trim().lower()
+        if http_equiv == "refresh":
+            val content = extract_attr_value(tag_body, "content").trim()
+            val semi = content.index_of(";", 0)
+            if semi >= 0:
+                var rest = content.substring(semi + 1, content.byte_len()).trim()
+                val lower_rest = rest.lower()
+                if lower_rest.starts_with("url="):
+                    rest = rest.substring(4, rest.byte_len()).trim()
+                elif lower_rest.starts_with("url "):
+                    val eq = rest.index_of("=", 0)
+                    if eq >= 0:
+                        rest = rest.substring(eq + 1, rest.byte_len()).trim()
+                val rlen = rest.byte_len()
+                if rlen >= 2:
+                    val first_b = rest.byte_at(0)
+                    val last_b = rest.byte_at(rlen - 1)
+                    if (first_b == 39 and last_b == 39) or (first_b == 34 and last_b == 34):
+                        rest = rest.substring(1, rlen - 1).trim()
+                if rest != "":
+                    return collapse_url_dot_segments(resolve_relative_url(base_url, rest))
+        pos = close + 1
+    ""
+
 fn strip_tag_block(html: text, tag_name: text) -> text:
     val sb = StringBuilder.new()
     var pos: i64 = 0

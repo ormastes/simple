@@ -4637,6 +4637,8 @@ impl BrowserRuntimeState:
             interpreter.host_dom_mutation_generation = 0
             interpreter.host_dom_mutation_dirty = false
         runtime.interpreter = interpreter
+        runtime.enable_dirty_tracking()
+        runtime.clear_dirty_objects()
         self.runtime = runtime
         self.dom_tree_bound = true
         true
@@ -4919,6 +4921,7 @@ impl BrowserRuntimeState:
         interpreter.host_dom_value_snapshots = self.dom_value_snapshots
         interpreter.host_dom_style_snapshots = self.dom_style_snapshots
         runtime.interpreter = interpreter
+        runtime.enable_dirty_tracking()
         self.runtime = runtime
         self.dom_tree_bound = true
         true
@@ -5261,6 +5264,8 @@ impl BrowserRuntimeState:
         val (res, _ctx) = self.sync_dom_with_capability(
             root, identity_index, DomCapabilityContext.new(DomCapabilitySet.all())
         )
+        if res.denied == "":
+            self.runtime.clear_dirty_objects()
         res
 
     me sync_dom_with_capability(
@@ -5276,6 +5281,16 @@ impl BrowserRuntimeState:
                 changed_routes: [],
                 denied: ""
             ), dom_ctx)
+        val dirty_tracking = self.runtime.is_dirty_tracking_active()
+        if dirty_tracking and not self.runtime.has_dirty_objects():
+            return (BrowserDomSyncResult(
+                root: root,
+                changed: false,
+                identity_changed: false,
+                image_source_changed: false,
+                changed_routes: [],
+                denied: ""
+            ), dom_ctx)
         var next_root = root
         var next_alloc_id = _browser_dom_max_id(root) + 1
         var mutation_bytes: i64 = 0
@@ -5283,11 +5298,21 @@ impl BrowserRuntimeState:
         var identity_changed = false
         var changed = false
         var changed_routes: [DomNodeRoute] = []
-        val document_bytes = be_dom_serialize_children(root).len()
+        var document_bytes: i64 = -1
         var index = 0
         while index < self.dom_element_ids.len():
             val element_id = self.dom_element_ids[index]
+            val style_id = self.dom_style_ids[index]
             val attr_id = if index < self.dom_attr_ids.len(): self.dom_attr_ids[index] else: -1
+            if dirty_tracking:
+                val el_dirty = (
+                    self.runtime.is_object_dirty(element_id) or
+                    self.runtime.is_object_dirty(style_id) or
+                    (attr_id >= 0 and self.runtime.is_object_dirty(attr_id))
+                )
+                if not el_dirty:
+                    index = index + 1
+                    continue
             var next_id = _browser_dom_js_text(
                 self.runtime.get_host_property(element_id, "id")
             )
@@ -5368,6 +5393,8 @@ impl BrowserRuntimeState:
                 extra_changed
             )
             if element_changed:
+                if document_bytes < 0:
+                    document_bytes = be_dom_serialize_children(root).len()
                 val prev_id_snap = self.dom_id_snapshots[index]
                 val prev_style_snap = self.dom_style_snapshots[index]
                 val element_bytes = (
@@ -5634,6 +5661,7 @@ class BrowserSession:
     layout_generation: i64
     viewport_scroll_x: i32
     viewport_scroll_y: i32
+    meta_refresh_url: text
 
     static fn new() -> BrowserSession:
         BrowserSession._create(true).unwrap()
@@ -5772,7 +5800,8 @@ class BrowserSession:
             layout_readback_dirty: true,
             layout_generation: 0,
             viewport_scroll_x: 0,
-            viewport_scroll_y: 0
+            viewport_scroll_y: 0,
+            meta_refresh_url: ""
         ))
 
 impl BrowserSession:

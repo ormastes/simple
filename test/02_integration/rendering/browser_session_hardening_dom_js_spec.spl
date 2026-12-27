@@ -7,6 +7,7 @@ use std.spec.*
 use std.gc_async_mut.web.browser_session.{
     BrowserSession, browser_script_type_is_classic_js
 }
+use std.gc_async_mut.web.browser_session_html.{extract_meta_refresh_url}
 use std.gc_async_mut.web.browser_session_loading.*
 use std.gc_async_mut.web.browser_session_runtime.*
 use lib.js.types.js_types.{JsValue}
@@ -97,3 +98,57 @@ describe "BrowserSession HTML5 script filtering, DOM bridge, and JS runtime hard
                 expect("expected string result").to_equal("")
             Err(e):
                 expect("unexpected js error: {e}").to_equal("")
+
+    it "tracks dirty DOM objects without rebuilding on read-only eval_script and syncs targeted mutations":
+        # @req REQ-BROWSER-HARDEN-DOM-JS
+        step("Verify read-only eval_script preserves DOM identity and targeted mutations still sync")
+        var session = BrowserSession.new()
+        val html = """<!DOCTYPE html><html><head><style>
+.card { color: #111111; transition: opacity 200ms ease; }
+</style></head><body>
+<div id="card" class="card">Initial</div>
+<p id="note">Keep</p>
+</body></html>"""
+        expect(session.open_html("https://example.com/dirty-sync", html).is_ok()).to_equal(true)
+        val gen_before = session.dom_generation.value
+        # Read-only eval_script must not bump generation or clobber body DOM
+        match session.eval_script("window.__savedCard = document.getElementById('card'); window.__savedCard ? 'OK' : 'NO'"):
+            Ok(JsValue.String(s)):
+                expect(s).to_equal("OK")
+            _:
+                expect("read-only probe failed").to_equal("")
+        expect(session.dom_generation.value).to_equal(gen_before)
+        # Second read-only eval confirms same JS element object identity survived
+        match session.eval_script("window.__savedCard === document.getElementById('card') ? 'SAME' : 'DIFF'"):
+            Ok(JsValue.String(s)):
+                expect(s).to_equal("SAME")
+            _:
+                expect("identity probe failed").to_equal("")
+        # Targeted mutations (classList, style, attribute, textContent) must still sync back to DOM
+        val mut_res = session.eval_script(
+            "var c = document.getElementById('card'); c.classList.add('active'); c.style.color = '#123456'; c.setAttribute('data-state', 'ready'); c.textContent = 'Updated'; 'DONE'"
+        )
+        expect(mut_res.is_ok()).to_equal(true)
+        expect(session.current_body_html).to_contain("active")
+        expect(session.current_body_html).to_contain("data-state=\"ready\"")
+        expect(session.current_body_html).to_contain("Updated")
+
+    it "extracts and resolves meta http-equiv refresh redirect URLs while ignoring noscript refresh":
+        # @req REQ-BROWSER-HARDEN-DOM-JS
+        step("Verify meta refresh parsing for single/double/unquoted URLs and BrowserSession population")
+        val chromium_stub = "<!DOCTYPE html><html><head><meta http-equiv=\"Refresh\" content=\"0; url='/chromium-projects'\"></head><body></body></html>"
+        expect(extract_meta_refresh_url(chromium_stub, "https://www.chromium.org/")).to_equal(
+            "https://www.chromium.org/chromium-projects"
+        )
+        val unquoted = "<META HTTP-EQUIV=refresh CONTENT=\"5; URL=https://example.org/next\">"
+        expect(extract_meta_refresh_url(unquoted, "https://example.com/")).to_equal(
+            "https://example.org/next"
+        )
+        var session = BrowserSession.new()
+        expect(session.open_html("https://www.chromium.org/", chromium_stub).is_ok()).to_equal(true)
+        expect(session.meta_refresh_url).to_equal("https://www.chromium.org/chromium-projects")
+        # Noscript meta refresh is ignored when scripting is enabled
+        var scripted = BrowserSession.new()
+        val noscript_html = "<!DOCTYPE html><html><head><noscript><meta http-equiv=\"refresh\" content=\"0; url=/nojs\"></noscript></head><body><p>OK</p></body></html>"
+        expect(scripted.open_html("https://example.com/", noscript_html).is_ok()).to_equal(true)
+        expect(scripted.meta_refresh_url).to_equal("")

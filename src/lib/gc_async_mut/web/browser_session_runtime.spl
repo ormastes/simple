@@ -110,7 +110,7 @@ use std.gc_async_mut.web.browser_session_url.{
     url_protocol, url_pathname, url_origin, url_host, url_search, url_hash
 }
 use std.gc_async_mut.web.browser_session_html.{
-    extract_title_text, extract_body_inner_html, own_text,
+    extract_title_text, extract_body_inner_html, extract_meta_refresh_url, own_text,
     html_to_text, escape_html_text,
     strip_script_blocks, strip_template_blocks, strip_noscript_blocks,
     browser_document_resource_plan, bind_render_background_url,
@@ -5005,11 +5005,18 @@ impl BrowserSession:
 
     me _sync_element_scroll_tops_from_js():
         if val Some(state) = self.runtime_state:
+            val dirty_tracking = state.runtime.is_dirty_tracking_active()
+            if dirty_tracking and not state.runtime.has_dirty_objects():
+                return
             var idx: i64 = 0
             while idx < state.dom_element_ids.len():
+                val el_id = state.dom_element_ids[idx]
+                if dirty_tracking and not state.runtime.is_object_dirty(el_id):
+                    idx = idx + 1
+                    continue
                 val id_snap = if idx < state.dom_id_snapshots.len(): state.dom_id_snapshots[idx] else: ""
                 if id_snap != "":
-                    val st_prop = state.runtime.get_host_property(state.dom_element_ids[idx], "scrollTop")
+                    val st_prop = state.runtime.get_host_property(el_id, "scrollTop")
                     match st_prop:
                         JsValue.Number(n):
                             val st_i32 = n.to_i32()
@@ -5457,6 +5464,7 @@ impl BrowserSession:
         self.layout_readback_dirty = true
         self.viewport_scroll_x = 0
         self.viewport_scroll_y = 0
+        self.meta_refresh_url = extract_meta_refresh_url(plan_html, url)
         self.current_title = if initial_title.len() > 0:
             initial_title
         elif url == "about:blank":
@@ -5947,10 +5955,10 @@ impl BrowserSession:
                 pass_dn
 
         # textContent overrides the resolved innerHTML only when a script explicitly set
-        # textContent more recently than innerHTML, or when neither was script-set (the
-        # page-load values are mutually consistent). This stops a stale page-load
-        # textContent from clobbering a freshly script-assigned innerHTML.
-        if text_content_dirty or not inner_html_dirty:
+        # textContent more recently than innerHTML, or when neither was script-set AND
+        # the body host object was mutated (stopping read-only scripts from falsely
+        # comparing serialized textContent against html_to_text and clobbering the DOM).
+        if text_content_dirty or (not inner_html_dirty and (not state.runtime.is_dirty_tracking_active() or state.runtime.is_object_dirty(state.body_id))):
             match text_content_val:
                 JsValue.String(body_text):
                     val rendered_text = escape_html_text(body_text)
@@ -6204,6 +6212,15 @@ impl BrowserSession:
                 JsValue.String(v: "complete")
             )
         if document_changed:
+            if (
+                not self.is_loading and
+                self.active_load.is_none() and
+                self.last_layout_snapshots.len() == 0 and
+                self._html_has_css_fx()
+            ):
+                val base_res = self._compute_current_layout_readback()
+                self.last_layout_snapshots = base_res.snapshots
+                self.last_layout_idx_by_nid = base_res.snapshot_index_by_node_id
             val replace_document = (
                 structural_changed or dom_sync.identity_changed
             )
@@ -6276,6 +6293,10 @@ impl BrowserSession:
             if self.current_title != previous_title:
                 self._advance_ui_access_revision()
         self._sync_element_scroll_tops_from_js()
+        if val Some(clear_state) = self.runtime_state:
+            var cleared = clear_state
+            cleared.runtime.clear_dirty_objects()
+            self.runtime_state = Some(cleared)
         var scroll_changed = false
         if val Some(scroll_state) = self.runtime_state:
             val sx = _browser_dom_js_i32_val(
@@ -6292,9 +6313,12 @@ impl BrowserSession:
                 scroll_changed = true
         if document_changed or scroll_changed:
             self.layout_readback_dirty = true
-        if self.layout_readback_dirty and (self.layout_readback_active or self._html_has_css_fx()):
-            self.layout_readback_active = true
-            self._refresh_layout_and_detect_transitions()
+            if (
+                not self.is_loading and
+                self.active_load.is_none() and
+                (self.layout_readback_active or self._html_has_css_fx())
+            ):
+                self._refresh_layout_and_detect_transitions()
         if submit_pending:
             if val Some(cur_state) = self.runtime_state:
                 cur_state.runtime.set_host_property(
@@ -6340,7 +6364,17 @@ impl BrowserSession:
         self.source_html.contains("@keyframes") or self.current_style_html.contains("@keyframes")
 
     fn _html_has_css_fx() -> bool:
-        self.source_html.contains("transition") or self.current_style_html.contains("transition") or self._html_has_keyframes() or self.css_transitions.len() > 0 or self.css_animation_instances.len() > 0
+        val has_transition = (
+            self.source_html.contains("transition:") or
+            self.source_html.contains("transition :") or
+            self.source_html.contains("transition-property") or
+            self.source_html.contains("transition-duration") or
+            self.current_style_html.contains("transition:") or
+            self.current_style_html.contains("transition :") or
+            self.current_style_html.contains("transition-property") or
+            self.current_style_html.contains("transition-duration")
+        )
+        has_transition or self._html_has_keyframes() or self.css_transitions.len() > 0 or self.css_animation_instances.len() > 0
 
     fn _script_uses_layout(script: text) -> bool:
         script.contains("getComputedStyle") or
@@ -6513,7 +6547,7 @@ impl BrowserSession:
             if self.layout_readback_dirty:
                 self._ensure_layout_readback_published()
             return
-        if self._script_uses_layout(script) or self._html_has_css_fx():
+        if self._script_uses_layout(script):
             self.layout_readback_active = true
             self._ensure_layout_readback_published()
 
@@ -6529,16 +6563,18 @@ impl BrowserSession:
                 self.monotonic_time_ms
             )
             self.css_transitions = next_trs
-            if next_trs.len() != prev_len:
-                val tr_res = self._compute_current_layout_readback()
-                self._publish_layout_readback_to_runtime(tr_res)
-            else:
-                self._publish_layout_readback_to_runtime(raw_res)
+            if self.layout_readback_active:
+                if next_trs.len() != prev_len:
+                    val tr_res = self._compute_current_layout_readback()
+                    self._publish_layout_readback_to_runtime(tr_res)
+                else:
+                    self._publish_layout_readback_to_runtime(raw_res)
         else:
-            self._publish_layout_readback_to_runtime(raw_res)
+            if self.layout_readback_active:
+                self._publish_layout_readback_to_runtime(raw_res)
         self.last_layout_snapshots = raw_res.snapshots
         self.last_layout_idx_by_nid = raw_res.snapshot_index_by_node_id
-        self.layout_readback_dirty = false
+        self.layout_readback_dirty = not self.layout_readback_active
 
     fn _route_for_node_id(nid: i64) -> DomNodeRoute?:
         if nid < 0:

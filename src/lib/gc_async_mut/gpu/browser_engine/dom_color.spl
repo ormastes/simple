@@ -5,6 +5,8 @@
 
 use common.string_builder.{StringBuilder}
 use common.color.css.{parse_hex_color as common_parse_hex_color, named_color as common_named_color}
+use common.math.special.{powf, sin_f64, cos_f64, sqrt_f64, atan2_f64}
+use common.math.cbrt.{cbrt_f64}
 
 pub fn parse_color_value(s: text) -> u32:
     """Parse a color string to a u32 RGBA value.
@@ -48,6 +50,17 @@ pub fn parse_color_value_checked(s: text) -> u32?:
             return shared.to_rgba_u32()
         return None
 
+    # CSS Color 4/5: oklab(), oklch(), color-mix()
+    if lower.starts_with("oklab(") and cleaned.ends_with(")"):
+        val oklab_inner = cleaned.slice(6, cleaned.byte_len() - 1)
+        return _parse_oklab_func_checked(oklab_inner)
+    if lower.starts_with("oklch(") and cleaned.ends_with(")"):
+        val oklch_inner = cleaned.slice(6, cleaned.byte_len() - 1)
+        return _parse_oklch_func_checked(oklch_inner)
+    if lower.starts_with("color-mix(") and cleaned.ends_with(")"):
+        val mix_inner = cleaned.slice(10, cleaned.byte_len() - 1)
+        return _parse_color_mix_func_checked(mix_inner, 0)
+
     # hsl/hsla before rgb so they're matched first
     if lower.starts_with("hsla(") and cleaned.ends_with(")"):
         return parse_hsl_func_checked(cleaned, true)
@@ -64,7 +77,9 @@ pub fn parse_color_value_checked(s: text) -> u32?:
 
     if (
         lower.starts_with("rgb(") or lower.starts_with("rgba(") or
-        lower.starts_with("hsl(") or lower.starts_with("hsla(")
+        lower.starts_with("hsl(") or lower.starts_with("hsla(") or
+        lower.starts_with("oklab(") or lower.starts_with("oklch(") or
+        lower.starts_with("color-mix(")
     ):
         return None
 
@@ -730,3 +745,361 @@ pub fn named_color_to_u32(name: text) -> u32?:
     if val shared = common_named_color(name):
         return shared.to_rgba_u32()
     None
+
+# =========================================================================
+# CSS Color Level 4 / 5: oklab(), oklch(), color-mix()
+# =========================================================================
+
+fn _okcolor_clamp01(v: f64) -> f64:
+    if v <= 0.0: 0.0
+    elif v >= 1.0: 1.0
+    else: v
+
+fn _okcolor_linear_to_srgb(c: f64) -> f64:
+    val clamped = _okcolor_clamp01(c)
+    if clamped <= 0.0031308:
+        12.92 * clamped
+    else:
+        1.055 * powf(clamped, 1.0 / 2.4) - 0.055
+
+fn _okcolor_srgb_to_linear(c: f64) -> f64:
+    val clamped = _okcolor_clamp01(c)
+    if clamped <= 0.04045:
+        clamped / 12.92
+    else:
+        powf((clamped + 0.055) / 1.055, 2.4)
+
+fn _okcolor_channel_u8(v: f64) -> u32:
+    val scaled = _okcolor_clamp01(v) * 255.0 + 0.5
+    var n = scaled as i64
+    if n < 0: n = 0
+    if n > 255: n = 255
+    n.to_u32()
+
+fn _okcolor_pack_rgba(r: u32, g: u32, b: u32, a: u32) -> u32:
+    (r * 16777216u32) + (g * 65536u32) + (b * 256u32) + a
+
+fn _oklab_to_rgba_u32(l_val: f64, a_val: f64, b_val: f64, alpha: u32) -> u32:
+    val l_ = l_val + 0.3963377774 * a_val + 0.2158037573 * b_val
+    val m_ = l_val - 0.1055613458 * a_val - 0.0638541728 * b_val
+    val s_ = l_val - 0.0894841775 * a_val - 1.2914855480 * b_val
+    val l = l_ * l_ * l_
+    val m = m_ * m_ * m_
+    val s = s_ * s_ * s_
+    val lin_r = 4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s
+    val lin_g = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s
+    val lin_b = -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s
+    val sr = _okcolor_channel_u8(_okcolor_linear_to_srgb(lin_r))
+    val sg = _okcolor_channel_u8(_okcolor_linear_to_srgb(lin_g))
+    val sb = _okcolor_channel_u8(_okcolor_linear_to_srgb(lin_b))
+    _okcolor_pack_rgba(sr, sg, sb, alpha)
+
+fn _srgb_u32_to_oklab(rgba: u32) -> (f64, f64, f64):
+    val r = _okcolor_srgb_to_linear((((rgba >> 24) & 0xFFu32) as f64) / 255.0)
+    val g = _okcolor_srgb_to_linear((((rgba >> 16) & 0xFFu32) as f64) / 255.0)
+    val b = _okcolor_srgb_to_linear((((rgba >> 8) & 0xFFu32) as f64) / 255.0)
+    val l = 0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b
+    val m = 0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b
+    val s = 0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b
+    val l_ = cbrt_f64(l)
+    val m_ = cbrt_f64(m)
+    val s_ = cbrt_f64(s)
+    val ol = 0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_
+    val oa = 1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_
+    val ob = 0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_
+    (ol, oa, ob)
+
+fn _okcolor_split_slash(inner: text) -> (bool, text, text):
+    val n = inner.byte_len()
+    var depth = 0
+    var i = 0
+    while i < n:
+        val ch = inner.substring(i, i + 1)
+        if ch == "(":
+            depth = depth + 1
+        elif ch == ")" and depth > 0:
+            depth = depth - 1
+        elif ch == "/" and depth == 0:
+            return (true, inner.substring(0, i).trim(), inner.substring(i + 1, n).trim())
+        i = i + 1
+    (false, inner.trim(), "")
+
+fn _okcolor_split_ws(s: text) -> [text]:
+    var out: [text] = []
+    val n = s.byte_len()
+    var i = 0
+    var depth = 0
+    var start = -1
+    while i < n:
+        val b = s.byte_at(i)
+        if b == 40:
+            if start < 0: start = i
+            depth = depth + 1
+        elif b == 41:
+            if start < 0: start = i
+            if depth > 0: depth = depth - 1
+        elif depth == 0 and (b == 32 or b == 9 or b == 10 or b == 13 or b == 12):
+            if start >= 0:
+                out.push(s.substring(start, i))
+                start = -1
+        else:
+            if start < 0: start = i
+        i = i + 1
+    if start >= 0:
+        out.push(s.substring(start, n))
+    out
+
+fn _okcolor_split_commas(s: text) -> [text]:
+    var out: [text] = []
+    val n = s.byte_len()
+    var i = 0
+    var depth = 0
+    var start = 0
+    while i < n:
+        val ch = s.substring(i, i + 1)
+        if ch == "(":
+            depth = depth + 1
+        elif ch == ")" and depth > 0:
+            depth = depth - 1
+        elif ch == "," and depth == 0:
+            out.push(s.substring(start, i).trim())
+            start = i + 1
+        i = i + 1
+    out.push(s.substring(start, n).trim())
+    out
+
+fn _okcolor_parse_lightness(tok: text) -> (bool, f64):
+    val t = tok.trim().lower()
+    if t == "none":
+        return (true, 0.0)
+    val (ok, v, rest) = css_number_prefix(t)
+    if not ok:
+        return (false, 0.0)
+    if rest == "%":
+        return (true, _okcolor_clamp01(v / 100.0))
+    if rest == "":
+        return (true, _okcolor_clamp01(v))
+    (false, 0.0)
+
+fn _okcolor_parse_ab_or_c(tok: text, pct_scale: f64, non_negative: bool) -> (bool, f64):
+    val t = tok.trim().lower()
+    if t == "none":
+        return (true, 0.0)
+    val (ok, v, rest) = css_number_prefix(t)
+    if not ok:
+        return (false, 0.0)
+    var out = 0.0
+    if rest == "%":
+        out = v * pct_scale / 100.0
+    elif rest == "":
+        out = v
+    else:
+        return (false, 0.0)
+    if non_negative and out < 0.0:
+        out = 0.0
+    (true, out)
+
+fn _okcolor_parse_alpha_opt(has_slash: bool, alpha_str: text) -> u32?:
+    if not has_slash:
+        return Some(255u32)
+    val t = alpha_str.trim().lower()
+    if t == "none":
+        return Some(0u32)
+    if t == "":
+        return None
+    parse_alpha_component_checked(t)
+
+fn _parse_oklab_func_checked(inner: text) -> u32?:
+    if inner.contains(","):
+        return None
+    val (has_slash, body, alpha_str) = _okcolor_split_slash(inner)
+    val toks = _okcolor_split_ws(body)
+    if toks.len() != 3:
+        return None
+    val (l_ok, l_val) = _okcolor_parse_lightness(toks[0])
+    val (a_ok, a_val) = _okcolor_parse_ab_or_c(toks[1], 0.4, false)
+    val (b_ok, b_val) = _okcolor_parse_ab_or_c(toks[2], 0.4, false)
+    if not l_ok or not a_ok or not b_ok:
+        return None
+    val alpha_opt = _okcolor_parse_alpha_opt(has_slash, alpha_str)
+    if alpha_opt.is_none():
+        return None
+    val alpha = alpha_opt ?? 255u32
+    Some(_oklab_to_rgba_u32(l_val, a_val, b_val, alpha))
+
+fn _parse_oklch_func_checked(inner: text) -> u32?:
+    if inner.contains(","):
+        return None
+    val (has_slash, body, alpha_str) = _okcolor_split_slash(inner)
+    val toks = _okcolor_split_ws(body)
+    if toks.len() != 3:
+        return None
+    val (l_ok, l_val) = _okcolor_parse_lightness(toks[0])
+    val (c_ok, c_val) = _okcolor_parse_ab_or_c(toks[1], 0.4, true)
+    val h_tok = toks[2].trim().lower()
+    val (h_ok, h_deg) = if h_tok == "none": (true, 0.0) else: css_hue_degrees_checked(h_tok)
+    if not l_ok or not c_ok or not h_ok:
+        return None
+    val alpha_opt = _okcolor_parse_alpha_opt(has_slash, alpha_str)
+    if alpha_opt.is_none():
+        return None
+    val alpha = alpha_opt ?? 255u32
+    val rad = h_deg * 3.141592653589793 / 180.0
+    val a_val = c_val * cos_f64(rad)
+    val b_val = c_val * sin_f64(rad)
+    Some(_oklab_to_rgba_u32(l_val, a_val, b_val, alpha))
+
+fn _okcolor_parse_mix_stop(part: text, depth: i32) -> (bool, u32, bool, f64):
+    val toks = _okcolor_split_ws(part.trim())
+    if toks.len() == 0 or toks.len() > 2:
+        return (false, 0u32, false, 0.0)
+    var color_tok = toks[0]
+    var has_pct = false
+    var pct = 0.0
+    if toks.len() == 2:
+        val (ok0, v0, r0) = css_number_prefix(toks[0])
+        val (ok1, v1, r1) = css_number_prefix(toks[1])
+        if ok1 and r1 == "%":
+            color_tok = toks[0]
+            has_pct = true
+            pct = v1
+        elif ok0 and r0 == "%":
+            color_tok = toks[1]
+            has_pct = true
+            pct = v0
+        else:
+            return (false, 0u32, false, 0.0)
+    val c_opt = if color_tok.lower().starts_with("color-mix(") and color_tok.ends_with(")"):
+        if depth >= 4:
+            None
+        else:
+            _parse_color_mix_func_checked(color_tok.slice(10, color_tok.byte_len() - 1), depth + 1)
+    else:
+        parse_color_value_checked(color_tok)
+    if c_opt.is_none():
+        return (false, 0u32, false, 0.0)
+    val rgba = c_opt ?? 0u32
+    (true, rgba, has_pct, pct)
+
+fn _okcolor_norm_hue_deg(deg: f64) -> f64:
+    var h = deg
+    while h < 0.0:
+        h = h + 360.0
+    while h >= 360.0:
+        h = h - 360.0
+    h
+
+fn _okcolor_interp_hue(h1_in: f64, h2_in: f64, w1: f64, w2: f64, method: text) -> f64:
+    var h1 = _okcolor_norm_hue_deg(h1_in)
+    var h2 = _okcolor_norm_hue_deg(h2_in)
+    val diff = h2 - h1
+    if method == "longer":
+        if diff > 0.0 and diff < 180.0:
+            h1 = h1 + 360.0
+        elif diff > -180.0 and diff <= 0.0:
+            h2 = h2 + 360.0
+    elif method == "increasing":
+        if h2 < h1:
+            h2 = h2 + 360.0
+    elif method == "decreasing":
+        if h1 < h2:
+            h1 = h1 + 360.0
+    else:
+        # shorter (default)
+        if diff > 180.0:
+            h1 = h1 + 360.0
+        elif diff < -180.0:
+            h2 = h2 + 360.0
+    _okcolor_norm_hue_deg(h1 * w1 + h2 * w2)
+
+fn _parse_color_mix_func_checked(inner: text, depth: i32) -> u32?:
+    if depth > 4:
+        return None
+    val parts = _okcolor_split_commas(inner)
+    if parts.len() != 3:
+        return None
+    val method_toks = _okcolor_split_ws(parts[0].lower())
+    if method_toks.len() < 2 or method_toks[0] != "in":
+        return None
+    val space = method_toks[1]
+    val hue_method = if method_toks.len() >= 3: method_toks[2] else: "shorter"
+    val (ok1, c1, has_p1, raw_p1) = _okcolor_parse_mix_stop(parts[1], depth)
+    val (ok2, c2, has_p2, raw_p2) = _okcolor_parse_mix_stop(parts[2], depth)
+    if not ok1 or not ok2:
+        return None
+    var p1 = raw_p1
+    var p2 = raw_p2
+    if not has_p1 and not has_p2:
+        p1 = 50.0
+        p2 = 50.0
+    elif has_p1 and not has_p2:
+        p2 = 100.0 - p1
+    elif not has_p1 and has_p2:
+        p1 = 100.0 - p2
+    if p1 < 0.0 or p1 > 100.0 or p2 < 0.0 or p2 > 100.0:
+        return None
+    val sum = p1 + p2
+    if sum <= 0.0:
+        return None
+    val alpha_mult = if sum < 100.0: sum / 100.0 else: 1.0
+    val w1 = p1 / sum
+    val w2 = p2 / sum
+
+    val a1 = ((c1 & 0xFFu32) as f64) / 255.0
+    val a2 = ((c2 & 0xFFu32) as f64) / 255.0
+    val a_interp = a1 * w1 + a2 * w2
+    val a_out = _okcolor_clamp01(a_interp * alpha_mult)
+    val a_byte = _okcolor_channel_u8(a_out)
+    if a_interp <= 0.0 or a_byte == 0u32:
+        return Some(0u32)
+
+    if space == "oklab" or space == "oklch":
+        val (l1, oa1, ob1) = _srgb_u32_to_oklab(c1)
+        val (l2, oa2, ob2) = _srgb_u32_to_oklab(c2)
+        val ml = (l1 * a1 * w1 + l2 * a2 * w2) / a_interp
+        if space == "oklab":
+            val ma = (oa1 * a1 * w1 + oa2 * a2 * w2) / a_interp
+            val mb = (ob1 * a1 * w1 + ob2 * a2 * w2) / a_interp
+            return Some(_oklab_to_rgba_u32(ml, ma, mb, a_byte))
+        val ch1 = sqrt_f64(oa1 * oa1 + ob1 * ob1)
+        val ch2 = sqrt_f64(oa2 * oa2 + ob2 * ob2)
+        val mc = (ch1 * a1 * w1 + ch2 * a2 * w2) / a_interp
+        val rad2deg = 180.0 / 3.141592653589793
+        val h1 = atan2_f64(ob1, oa1) * rad2deg
+        val h2 = atan2_f64(ob2, oa2) * rad2deg
+        val mh = if ch1 < 1.0e-6:
+            _okcolor_norm_hue_deg(h2)
+        elif ch2 < 1.0e-6:
+            _okcolor_norm_hue_deg(h1)
+        else:
+            _okcolor_interp_hue(h1, h2, w1, w2, hue_method)
+        val mrad = mh * 3.141592653589793 / 180.0
+        return Some(_oklab_to_rgba_u32(ml, mc * cos_f64(mrad), mc * sin_f64(mrad), a_byte))
+
+    val r1 = (((c1 >> 24) & 0xFFu32) as f64) / 255.0
+    val g1 = (((c1 >> 16) & 0xFFu32) as f64) / 255.0
+    val b1 = (((c1 >> 8) & 0xFFu32) as f64) / 255.0
+    val r2 = (((c2 >> 24) & 0xFFu32) as f64) / 255.0
+    val g2 = (((c2 >> 16) & 0xFFu32) as f64) / 255.0
+    val b2 = (((c2 >> 8) & 0xFFu32) as f64) / 255.0
+    if space == "srgb-linear":
+        val lr = (_okcolor_srgb_to_linear(r1) * a1 * w1 + _okcolor_srgb_to_linear(r2) * a2 * w2) / a_interp
+        val lg = (_okcolor_srgb_to_linear(g1) * a1 * w1 + _okcolor_srgb_to_linear(g2) * a2 * w2) / a_interp
+        val lb = (_okcolor_srgb_to_linear(b1) * a1 * w1 + _okcolor_srgb_to_linear(b2) * a2 * w2) / a_interp
+        return Some(_okcolor_pack_rgba(
+            _okcolor_channel_u8(_okcolor_linear_to_srgb(lr)),
+            _okcolor_channel_u8(_okcolor_linear_to_srgb(lg)),
+            _okcolor_channel_u8(_okcolor_linear_to_srgb(lb)),
+            a_byte
+        ))
+
+    # Default: srgb (also safe fallback for hsl/hwb/lab/lch/xyz)
+    val mr = (r1 * a1 * w1 + r2 * a2 * w2) / a_interp
+    val mg = (g1 * a1 * w1 + g2 * a2 * w2) / a_interp
+    val mb = (b1 * a1 * w1 + b2 * a2 * w2) / a_interp
+    Some(_okcolor_pack_rgba(
+        _okcolor_channel_u8(mr),
+        _okcolor_channel_u8(mg),
+        _okcolor_channel_u8(mb),
+        a_byte
+    ))
