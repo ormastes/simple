@@ -16,7 +16,7 @@ use compiler.frontend.flat_ast_bridge.{flat_pools_dump_all, flat_pools_restore_a
 use compiler.frontend.frontend.{parse_full_frontend}
 use compiler.hir.hir_lowering.types.{HirLowering}
 use compiler.hir.hir_types.{HirModule}
-use compiler.hir.hir_codec.{hir_module_encode, hir_module_encode_reason}
+use compiler.hir.hir_codec.{hir_module_encode, hir_module_encode_reason, hir_module_decode}
 use compiler.driver.hir_typecheck_consumer_v1.{HirTypecheckReceiptV1}
 use compiler.driver.hir_semantic_consumer_v1.{
     collect_module_representation_receipt_v1}
@@ -305,13 +305,50 @@ describe "A5 representation manifest reaches actual compiler consumers":
         expect(stale_raw_count).to_equal(1)
         expect(stale_context_diagnostic_count).to_be_greater_than(0)
 
-    it "refuses lossy HIR and flat-pool snapshots for typed representation metadata":
-        val module = lower_representation_fixture_v1(fixture_valid_boundary_v1(),
-            "src/app/representation_codec.spl", "fixture_pkg.representation_codec")
-        expect(hir_module_encode(module)).to_equal("")
-        expect(hir_module_encode_reason(module)).to_contain("E-MC-REP-004")
+    it "round-trips typed representation metadata through HIR codec while refusing flat-pool snapshots":
+        val source = fixture_valid_boundary_v1()
+        val path = "src/app/representation_codec.spl"
+        val module_name = "fixture_pkg.representation_codec"
+        val module = lower_representation_fixture_v1(source, path, module_name)
+        expect(hir_module_encode_reason(module)).to_equal("")
+        val encoded = hir_module_encode(module)
+        expect(encoded != "").to_be(true)
+        val decoded = hir_module_decode(encoded)
+        expect(decoded != nil).to_be(true)
+        var restored = decoded.unwrap()
+        expect(hir_module_encode(restored)).to_equal(encoded)
+        expect(restored.representation_declarations.len()).to_equal(module.representation_declarations.len())
 
-        val declarations = parse_representation_fixture_v1(fixture_valid_boundary_v1(),
+        # Fresh post-decode invocation binding admits valid context...
+        val valid_ctx = representation_source_context_v1(
+            fixture_representation_project_v1(), module_logical_name_from_path(path),
+            sha256_text(source))
+        var admitted = restored
+        admitted.representation_declarations = representation_bind_hir_v1(restored, valid_ctx)
+        val admitted_receipt = collect_module_representation_receipt_v1(
+            module_name, admitted, AssuranceStrictness.Critical)
+        expect(admitted_receipt.errors.len()).to_equal(0)
+
+        # ...and rejects missing or stale invocation context.
+        val missing_ctx = representation_source_context_v1(
+            representation_context_from_project_v1("", REPRESENTATION_PROJECT_PATH),
+            module_logical_name_from_path(path), sha256_text(source))
+        var unbound = restored
+        unbound.representation_declarations = representation_bind_hir_v1(restored, missing_ctx)
+        val missing_receipt = collect_module_representation_receipt_v1(
+            module_name, unbound, AssuranceStrictness.Critical)
+        assert_representation_diagnostics_v1(missing_receipt, "E-MC-REP-002", true)
+
+        val stale_ctx = representation_source_context_v1(
+            fixture_representation_project_v1(), module_logical_name_from_path(path),
+            sha256_text(source + "# stale\n"))
+        var stale = restored
+        stale.representation_declarations = representation_bind_hir_v1(restored, stale_ctx)
+        val stale_receipt = collect_module_representation_receipt_v1(
+            module_name, stale, AssuranceStrictness.Critical)
+        assert_representation_diagnostics_v1(stale_receipt, "E-MC-REP-004", true)
+
+        val declarations = parse_representation_fixture_v1(source,
             "src/app/representation_flat_pool.spl", "fixture_pkg",
             "fixture_pkg.representation_flat_pool")
         expect(declarations.len()).to_equal(1)

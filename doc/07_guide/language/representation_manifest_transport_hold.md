@@ -1,25 +1,27 @@
-# A5 typed metadata transport follow-up
+# A5 typed metadata transport status
 
-Source candidate date: 2026-10-21. Qualification: UNRUN.
+Source candidate date: 2026-10-21. Updated 2026-12-27 (Lane P0-A).
 
-The existing flat-AST and generated HIR codec could otherwise drop the new
-representation declaration collection. This candidate explicitly refuses
-serialization when the collection contains authority-bearing facts and bumps
-the codec versions. It updates the HIR codec schema generator's opaque-type
-owner and matching refusal projection. It does not claim regeneration.
+The hand-written HIR codec support (`src/compiler/20.hir/hir_codec_support.spl`)
+now implements a bounded canonical tag-`0` wire format for
+`RepresentationDeclarationV1` (including `SymbolComponents`, `declaration_id`,
+`local_symbol_id`, `declaration_span`, `attribute_span`, `owned_intervals`,
+`source_digest`, optional `RepresentationManifestV1`, `metadata_errors`,
+`region_capabilities`, and `requires_manifest`), and HIR codec versions advance
+to `spl-hircodec-v32-representation-declarations-...` /
+`spl-hircodec-canonical-v22-representation-declarations-...`.
+`RepresentationAdmissionV1` remains invocation/policy-specific and is never
+serialized as raw authority; callers re-bind decoded declarations with the
+current invocation context via `representation_bind_hir_v1`.
 
-Concrete remaining work is a typed, bounded codec for declaration components,
-exact source/attribute/owned spans, reviewer/capability arrays, and source
-digest; generated-code regeneration under an admitted engine; cold/warm
-roundtrip and independent stale/truncation negatives; and archive ownership
-transport. Admissions must remain invocation/policy-specific and must not be
-serialized as raw authority.
+Each `Span.file` is encoded via `w.put_text(span.file)` on its own line so
+`hir_cache_snapshot_root_rebind_v1` rebases `declaration_span.file`,
+`attribute_span.file`, and `owned_intervals[i].file` on snapshot-root moves.
+The generated HIR codec (`src/compiler/20.hir/generated/hir_codec.spl`) and its
+`codec_opaque_types()` contract are unchanged; flat-AST pool snapshots
+(`flat_pools_dump_all()`) continue to refuse source-authored representation
+metadata.
 
-Cycle 2 separates observation from authority: ordinary unannotated unsafe
-modules retain their existing body-cache eligibility. The actual HIR unsafe
-nodes supply missing-review diagnostics after fresh lowering and cache decode.
-ABI semantic projection remains available and never supplies an exemption.
-Typed source-authored representation metadata still refuses body transport.
-Measure ordinary and annotated sources with paired baseline/candidate wall time
-and peak RSS before qualification; no timing or memory result has been measured
-in this source-only session.
+Remaining follow-up work: flat-AST pool transport (if desired), archive
+ownership transport, and paired baseline/candidate wall-time and peak-RSS
+qualification on annotated vs ordinary sources.
