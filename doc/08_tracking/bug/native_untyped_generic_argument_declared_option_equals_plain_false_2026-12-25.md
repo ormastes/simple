@@ -1,6 +1,6 @@
 # Native: `same(m, 3)` with a declared `m: i64?` of 3 is false
 
-**Status:** open
+**Status:** verification_pending
 **Severity:** P1
 **Found:** 2026-12-25
 
