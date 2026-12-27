@@ -47,20 +47,25 @@ if grep -n 'Default / phased shard' scripts/bootstrap/*.sh scripts/bootstrap/*.s
   fail "help text still labels phased shard as default"
 else ok; fi
 
-# 3. Live phased paths fail closed without the debug guard.
-for spec in 'bootstrap.shs:\[bootstrap\] --build-mode=phased' 'phase4.shs:\[phase4\] --build-mode=phased' \
-            'build-phase3-phase4.shs:\[build-phase3-phase4\] --compile-mode=shard'; do
-  f=${spec%%:*} msg=${spec#*:}
-  grep -A3 'SIMPLE_ALLOW_PHASED_DEBUG_BUILD:-0}" != 1' "scripts/bootstrap/$f" | grep -q "$msg" && ok ||
-    fail "$f: phased live path is not guarded by SIMPLE_ALLOW_PHASED_DEBUG_BUILD"
+# 3. Phased/shard flags fail closed unconditionally even with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1.
+for spec in \
+  'bootstrap.shs:--dry-run --build-mode=phased' \
+  'phase4.shs:--dry-run --build-mode=phased' \
+  'build-phase3-phase4.shs:--dry-run --phase=p3 --compile-mode=shard'; do
+  f=${spec%%:*} args=${spec#*:}
+  rc=0
+  # shellcheck disable=SC2086
+  SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 sh "scripts/bootstrap/$f" $args >/dev/null 2>&1 || rc=$?
+  [ "$rc" -eq 2 ] && ok || fail "$f: phased/shard mode must fail closed with exit 2 even with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 (got $rc)"
 done
 
-# 4. Stage 3 route selector: 0 refused without the guard, admitted with it.
+# 4. Stage 3 route selector: 0 is unconditionally refused even with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1.
 . scripts/bootstrap/bootstrap-jobs.shs
 ( SIMPLE_FILE_WORKERS=0; export SIMPLE_FILE_WORKERS; bootstrap_select_stage3_file_workers config/bootstrap.sdn ) 2>/dev/null &&
   fail "stage3 SIMPLE_FILE_WORKERS=0 admitted without the debug guard" || ok
 ( SIMPLE_FILE_WORKERS=0 SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1; export SIMPLE_FILE_WORKERS SIMPLE_ALLOW_PHASED_DEBUG_BUILD
-  bootstrap_select_stage3_file_workers config/bootstrap.sdn ) && ok || fail "stage3 debug opt-in refused"
+  bootstrap_select_stage3_file_workers config/bootstrap.sdn ) 2>/dev/null &&
+  fail "stage3 SIMPLE_FILE_WORKERS=0 admitted with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1" || ok
 ( unset SIMPLE_FILE_WORKERS; bootstrap_select_stage3_file_workers config/bootstrap.sdn && [ "$stage3_file_workers" != 0 ] ) && ok ||
   fail "stage3 default route is not per-file"
 
@@ -78,10 +83,10 @@ done
     bootstrap_phase_c_run_tool_build llvm compiler_cli_build producer entry.spl out "$tmp/cache" "$1" 2>"$tmp/err" || st=$?
     printf '%s|%s\n' "$st" "$(cat "$tmp/route" 2>/dev/null || echo none)"; }
   r=$(row 2); [ "$r" = '0|fw=1 mir=unset' ] && echo PASS2 || echo "FAIL2 $r"
-  r=$(row 1); case "$r" in 2\|none) grep -q SIMPLE_ALLOW_PHASED_DEBUG_BUILD "$tmp/err" && echo PASS1 || echo "FAIL1 msg" ;; *) echo "FAIL1 $r" ;; esac
+  r=$(row 1); case "$r" in 2\|none) grep -q 'file -> obj per-file pool' "$tmp/err" && echo PASS1 || echo "FAIL1 msg" ;; *) echo "FAIL1 $r" ;; esac
   r=$(SIMPLE_FILE_WORKERS=0 row 4); case "$r" in 2\|none) echo PASS0 ;; *) echo "FAIL0 $r" ;; esac
   r=$(SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 row 1); case "$r" in 2\|none) echo PASSA ;; *) echo "FAILA $r" ;; esac
-  r=$(SIMPLE_FILE_WORKERS=0 SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 row 1); [ "$r" = '0|fw=0 mir=1' ] && echo PASSD || echo "FAILD $r"
+  r=$(SIMPLE_FILE_WORKERS=0 SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 row 1); case "$r" in 2\|none) echo PASSD ;; *) echo "FAILD $r" ;; esac
 ) >"$tmp/phasec" 2>&1
 for k in 2 1 0 A D; do
   grep -qx "PASS$k" "$tmp/phasec" && ok || fail "phase C row case $k: $(grep "FAIL$k" "$tmp/phasec" || tail -3 "$tmp/phasec")"
@@ -92,4 +97,4 @@ if [ "$fails" -ne 0 ]; then
   exit 1
 fi
 [ "$checked" -gt 0 ] || { echo "ERROR — nothing was checked"; exit 2; }
-echo "PASS — $checked default-build-mode check(s): phase 1-5 default is file -> obj; phased needs SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1"
+echo "PASS — $checked default-build-mode check(s): phase 1-5 enforces file -> obj ONLY; phased HIR/MIR/OBJ permanently refused"

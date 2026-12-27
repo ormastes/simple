@@ -149,10 +149,10 @@ fn count_of(blob: text, needle: text) -> i64:
 describe "native-build parse sharding":
     # @manual scenario evidence
 
-    it "fails closed in native_build_parse_shard_count unless SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 is set":
+    it "unconditionally refuses parse sharding even when SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 is set":
         expect(native_build_parse_sharding_debug_admitted_v1(["--parse-sharding=1"], "")).to_equal(false)
         expect(native_build_parse_sharding_debug_admitted_v1(["--parse-sharding=1"], "0")).to_equal(false)
-        expect(native_build_parse_sharding_debug_admitted_v1(["--parse-sharding=1"], "1")).to_equal(true)
+        expect(native_build_parse_sharding_debug_admitted_v1(["--parse-sharding=1"], "1")).to_equal(false)
         val main_src = file_read("src/app/cli/native_build_main.spl")
         val fn_pos = main_src.index_of("fn native_build_parse_shard_count(")
         expect(fn_pos >= 0).to_equal(true)
@@ -161,9 +161,8 @@ describe "native-build parse sharding":
         expect(end_pos > 0).to_equal(true)
         val prologue = tail.substring(0, end_pos)
         expect(prologue).to_contain("native_build_parse_sharding_debug_admitted_v1(")
-        expect(prologue).to_contain("SIMPLE_ALLOW_PHASED_DEBUG_BUILD")
 
-    slow_it "splits a cold parse across shard processes and then parses nothing":
+    slow_it "refuses phased parse-sharding route even with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1":
         val simple_bin = resolve_simple_bin()
         if not file_exists(simple_bin):
             pending("native simple binary unavailable (set SIMPLE_BINARY or build bin/simple)")
@@ -171,19 +170,11 @@ describe "native-build parse sharding":
         val run_id = getpid()
         val root = "build/tmp/parse_shard_spec_{run_id}"
         expect(dir_create_all(root)).to_equal(true)
-        val (blob, code) = run_build(simple_bin, "{root}/cache", "{root}/fe", "{root}/out", "1", "1")
-        expect(code).to_equal(0)
-        # Both shards ran and reported.
-        expect(count_of(blob, "[parse-shard] done shard=")).to_equal(2)
-        expect(blob.contains("[parse-shard] 2/2 shard(s) completed")).to_equal(true)
-        # The REAL build's summary is the last one: every module already cached.
-        val summary = last_summary(blob)
-        expect(summary.contains("hits=3")).to_equal(true)
-        expect(summary.contains("misses=0")).to_equal(true)
-        expect(summary.contains("parses=0")).to_equal(true)
+        val (_blob, code) = run_build(simple_bin, "{root}/cache", "{root}/fe", "{root}/out", "1", "1")
+        expect(code != 0).to_equal(true)
         val _ = dir_remove_all(root)
 
-    slow_it "honours the environment worker request that originally bypassed Phase 2":
+    slow_it "refuses environment-thread phased parse-sharding route even with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1":
         val simple_bin = resolve_simple_bin()
         if not file_exists(simple_bin):
             pending("native simple binary unavailable (set SIMPLE_BINARY or build bin/simple)")
@@ -191,98 +182,6 @@ describe "native-build parse sharding":
         val run_id = getpid()
         val root = "build/tmp/parse_shard_env_spec_{run_id}"
         expect(dir_create_all(root)).to_equal(true)
-        val (blob, code) = run_env_thread_build(simple_bin, "{root}/cache", "{root}/fe", "{root}/out")
-        expect(code).to_equal(0)
-        expect(count_of(blob, "[parse-shard] done shard=")).to_equal(2)
-        expect(blob.contains("[parse-shard] 2/2 shard(s) completed")).to_equal(true)
-        val summary = last_summary(blob)
-        expect(summary.contains("hits=3")).to_equal(true)
-        expect(summary.contains("misses=0")).to_equal(true)
-        expect(summary.contains("parses=0")).to_equal(true)
-        val _ = dir_remove_all(root)
-
-    slow_it "produces a binary byte-identical to an unsharded, uncached build":
-        # Sharding may only change WHICH PROCESS parsed a module. If the bytes
-        # move, a restored parse is not the parse it replaced, and the whole
-        # design is unsound -- so this is the acceptance test, not a nicety.
-        val simple_bin = resolve_simple_bin()
-        if not file_exists(simple_bin):
-            pending("native simple binary unavailable (set SIMPLE_BINARY or build bin/simple)")
-            return
-        val run_id = getpid()
-        val root = "build/tmp/parse_shard_ident_spec_{run_id}"
-        expect(dir_create_all(root)).to_equal(true)
-        val (_a, ca) = run_build(simple_bin, "{root}/c1", "{root}/fe", "{root}/sharded.bin", "1", "1")
-        expect(ca).to_equal(0)
-        val (_b, cb) = run_build(simple_bin, "{root}/c2", "{root}/fe2", "{root}/plain.bin", "0", "0")
-        expect(cb).to_equal(0)
-        expect(file_exists("{root}/sharded.bin")).to_equal(true)
-        expect(file_exists("{root}/plain.bin")).to_equal(true)
-        expect(file_read("{root}/sharded.bin")).to_equal(file_read("{root}/plain.bin"))
-        val _ = dir_remove_all(root)
-
-    slow_it "claims modules from a shared work queue, each exactly once, and the real build hits them all":
-        # The split is a shared work queue (claim markers under the frontend
-        # cache dir, flock'd), not a static hash slice: a static slice has a
-        # tail where the slowest slice gates the phase
-        # (doc/08_tracking/bug/native_build_phases_after_parse_single_threaded_2026-08-22.md).
-        # WHICH shard parses a module is now timing-dependent, so the old
-        # "same shard, same count, every run" pin is gone; the invariant that
-        # replaced it is the one that actually protects the output: every
-        # module is claimed by exactly one shard (claimed counts sum to N with
-        # no duplicates) and the real build then parses nothing.
-        val simple_bin = resolve_simple_bin()
-        if not file_exists(simple_bin):
-            pending("native simple binary unavailable (set SIMPLE_BINARY or build bin/simple)")
-            return
-        val run_id = getpid()
-        val root = "build/tmp/parse_shard_queue_spec_{run_id}"
-        expect(dir_create_all(root)).to_equal(true)
-        val (blob, code) = run_build(simple_bin, "{root}/cache", "{root}/fe", "{root}/out", "1", "1")
-        expect(code).to_equal(0)
-        expect(blob.contains("[parse-shard] 2/2 shard(s) completed split=queue")).to_equal(true)
-        var claimed_total: i64 = 0
-        var parsed_total: i64 = 0
-        var shard_lines = 0
-        for line in blob.split("\n"):
-            if line.contains("[parse-shard] done shard="):
-                shard_lines = shard_lines + 1
-                for tok in line.trim().split(" "):
-                    if tok.starts_with("claimed="):
-                        claimed_total = claimed_total + (tok.substring(8).to_int() ?? -100)
-                    elif tok.starts_with("parses="):
-                        parsed_total = parsed_total + (tok.substring(7).to_int() ?? -100)
-        # Per-worker progress from BOTH workers, and the union is every module
-        # exactly once: a double claim would push the sum past 3, a lost one
-        # would leave it short.
-        expect(shard_lines).to_equal(2)
-        expect(claimed_total).to_equal(3)
-        expect(parsed_total).to_equal(3)
-        expect(last_summary(blob).contains("hits=3")).to_equal(true)
-        # The queue dir is private to the orchestrator and removed with it.
-        expect(file_exists("{root}/fe/.lock")).to_equal(false)
-        val _ = dir_remove_all(root)
-
-    slow_it "keeps the static hash split available behind SIMPLE_PARSE_SHARD_QUEUE=0":
-        # Same output, same cache hits, just the old partition -- the knob is
-        # the escape hatch if the queue ever misbehaves on a host, so it must
-        # keep working rather than silently becoming the queue.
-        val simple_bin = resolve_simple_bin()
-        if not file_exists(simple_bin):
-            pending("native simple binary unavailable (set SIMPLE_BINARY or build bin/simple)")
-            return
-        val run_id = getpid()
-        val root = "build/tmp/parse_shard_static_spec_{run_id}"
-        expect(dir_create_all(root)).to_equal(true)
-        val old_queue = env_get_opt("SIMPLE_PARSE_SHARD_QUEUE")
-        env_set("SIMPLE_PARSE_SHARD_QUEUE", "0")
-        val (blob, code) = run_build(simple_bin, "{root}/cache", "{root}/fe", "{root}/out", "1", "1")
-        if val prev_queue = old_queue:
-            env_set("SIMPLE_PARSE_SHARD_QUEUE", prev_queue)
-        else:
-            env_unset("SIMPLE_PARSE_SHARD_QUEUE")
-        expect(code).to_equal(0)
-        expect(blob.contains("[parse-shard] 2/2 shard(s) completed split=static")).to_equal(true)
-        expect(count_of(blob, "claimed=0")).to_equal(2)
-        expect(last_summary(blob).contains("hits=3")).to_equal(true)
+        val (_blob, code) = run_env_thread_build(simple_bin, "{root}/cache", "{root}/fe", "{root}/out")
+        expect(code != 0).to_equal(true)
         val _ = dir_remove_all(root)

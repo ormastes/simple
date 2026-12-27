@@ -22,32 +22,22 @@ bootstrap_phase_c_run_tool_build cranelift cli producer entry.spl output cache 8
 [ "$retract_provider_types" = 1 ] || { echo "FAIL provider-type retraction is '$retract_provider_types'"; exit 1; }
 [ -z "${SIMPLE_MIR_SHARDING+x}" ] || { echo 'FAIL SIMPLE_MIR_SHARDING leaked past the tool build'; exit 1; }
 [ -z "${SIMPLE_MIR_RETRACT_PROVIDER_TYPES+x}" ] || { echo 'FAIL SIMPLE_MIR_RETRACT_PROVIDER_TYPES leaked past the tool build'; exit 1; }
-# Debug-only phased route (SIMPLE_FILE_WORKERS=0 with explicit opt-in) enables MIR sharding without leaking it.
-# Set/unset explicitly rather than prefixing the function call (POSIX / macOS bash 3.2 persists prefixes on functions).
+# Phased route (SIMPLE_FILE_WORKERS=0) is permanently refused even with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1.
 SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1
 SIMPLE_FILE_WORKERS=0
-bootstrap_phase_c_run_tool_build cranelift cli producer entry.spl output cache 8
+actual=not-run
+phased_dbg_status=0
+bootstrap_phase_c_run_tool_build cranelift cli producer entry.spl output cache 8 2>/dev/null || phased_dbg_status=$?
 unset SIMPLE_ALLOW_PHASED_DEBUG_BUILD SIMPLE_FILE_WORKERS
-[ "$mir_sharding" = 1 ] || { echo "FAIL phased tool build MIR sharding is '$mir_sharding'"; exit 1; }
-[ "$retract_provider_types" = 1 ] || { echo "FAIL phased provider-type retraction is '$retract_provider_types'"; exit 1; }
-[ -z "${SIMPLE_MIR_SHARDING+x}" ] || { echo 'FAIL phased SIMPLE_MIR_SHARDING leaked past the tool build'; exit 1; }
-[ -z "${SIMPLE_MIR_RETRACT_PROVIDER_TYPES+x}" ] || { echo 'FAIL phased SIMPLE_MIR_RETRACT_PROVIDER_TYPES leaked past the tool build'; exit 1; }
+[ "$actual" = not-run ] && [ "$phased_dbg_status" = 2 ] || { echo "FAIL phased tool build was not refused even with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 (status $phased_dbg_status)"; exit 1; }
 SIMPLE_MIR_SHARDING=0
 SIMPLE_MIR_RETRACT_PROVIDER_TYPES=0
 bootstrap_phase_c_run_tool_build cranelift cli producer entry.spl output cache 8
-[ "$mir_sharding" = 0 ] && [ "$SIMPLE_MIR_SHARDING" = 0 ] || { echo 'FAIL explicit SIMPLE_MIR_SHARDING not honoured/restored'; exit 1; }
+[ "$mir_sharding" = 0 ] && [ "$SIMPLE_MIR_SHARDING" = 0 ] || { echo 'FAIL explicit SIMPLE_MIR_SHARDING=0 not honoured/restored'; exit 1; }
 [ "$retract_provider_types" = 0 ] && [ "$SIMPLE_MIR_RETRACT_PROVIDER_TYPES" = 0 ] || { echo 'FAIL explicit SIMPLE_MIR_RETRACT_PROVIDER_TYPES not honoured/restored'; exit 1; }
 unset SIMPLE_MIR_SHARDING SIMPLE_MIR_RETRACT_PROVIDER_TYPES
 bootstrap_phase_c_run_tool_build cranelift cli producer entry.spl output cache 8
-# Full-tool closures (~3031 MIR modules) split into enough MIR shards that one
-# worker's retained MIR fits beside its own HIR under the 60 GiB compiler_cli_build
-# row cap (run 13: 8 shards, peak ~57 GiB in the app.* codegen shards; the
-# compiler.* shards never reached codegen, so that headroom is unmeasured), and few enough that the repeated
-# ~19 min frontend per shard stays inside the 14400 s row timeout (run 13: 8
-# shards took 10156 s; 12 project to 12400-15200 s). The pin is scoped to the call.
-[ "$mir_count" = "$BOOTSTRAP_PHASE_C_TOOL_MIR_SHARD_COUNT" ] || { echo "FAIL tool build MIR shard count is '$mir_count'"; exit 1; }
-[ "$BOOTSTRAP_PHASE_C_TOOL_MIR_SHARD_COUNT" -ge 8 ] || { echo 'FAIL tool MIR shard count below the run-10 memory bound'; exit 1; }
-[ "$BOOTSTRAP_PHASE_C_TOOL_MIR_SHARD_COUNT" -le 8 ] || { echo 'FAIL tool MIR shard count above the run-13 wall bound (each shard repeats the frontend; 12 exceeds the 14400 s row timeout)'; exit 1; }
+[ "$mir_count" = unset ] || { echo "FAIL file -> obj tool build should leave SIMPLE_MIR_SHARD_COUNT unset, got '$mir_count'"; exit 1; }
 [ -z "${SIMPLE_MIR_SHARD_COUNT+x}" ] || { echo 'FAIL SIMPLE_MIR_SHARD_COUNT leaked past the tool build'; exit 1; }
 SIMPLE_MIR_SHARD_COUNT=3
 bootstrap_phase_c_run_tool_build cranelift cli producer entry.spl output cache 8
@@ -57,32 +47,34 @@ bootstrap_phase_c_run_tool_build cranelift cli producer entry.spl output cache 8
 [ "$actual" = 'fw=1 cli --verification-expect-executable=output producer native-build --entry entry.spl --backend=cranelift --low-memory --mode dynload --entry-closure --runtime-bundle core-c-bootstrap --cache-dir cache --threads 8 -o output' ]
 bootstrap_phase_c_run_tool_build llvm cli producer entry.spl output cache 8
 [ "$actual" = 'fw=1 cli --verification-expect-executable=output producer native-build --entry entry.spl --backend=llvm --low-memory --mode dynload --entry-closure --runtime-bundle core-c-bootstrap --cache-dir cache --threads 8 -o output' ]
-# Default to file -> obj (per-file pool) on every thread count. The phased
-# two-pass shard route (fw=0) is debug-only and requires
-# SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1; without it, both one-thread builds and
-# explicit SIMPLE_FILE_WORKERS=0 are refused without launching.
+# File -> obj is enforced unconditionally; one-thread without single-unit and
+# explicit SIMPLE_FILE_WORKERS=0 are ALWAYS refused even with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1.
 [ -z "${SIMPLE_FILE_WORKERS+x}" ] || { echo 'FAIL SIMPLE_FILE_WORKERS leaked past the tool build'; exit 1; }
 actual=not-run
 one_thread_status=0
 bootstrap_phase_c_run_tool_build cranelift cli producer entry.spl output cache 1 2>/dev/null || one_thread_status=$?
 [ "$actual" = not-run ] && [ "$one_thread_status" = 2 ] && [ "$bootstrap_phase_c_policy_refused" = 1 ] && [ -z "${SIMPLE_FILE_WORKERS+x}" ] ||
-  { echo "FAIL one-thread tool build without debug opt-in was not refused (status $one_thread_status, $actual)"; exit 1; }
+  { echo "FAIL one-thread tool build was not refused (status $one_thread_status, $actual)"; exit 1; }
 SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1
-bootstrap_phase_c_run_tool_build cranelift cli producer entry.spl output cache 1
+actual=not-run
+one_thread_dbg_status=0
+bootstrap_phase_c_run_tool_build cranelift cli producer entry.spl output cache 1 2>/dev/null || one_thread_dbg_status=$?
 unset SIMPLE_ALLOW_PHASED_DEBUG_BUILD
-[ "${actual%% *}" = fw=0 ] && [ "$mir_sharding" = 1 ] && [ -z "${SIMPLE_FILE_WORKERS+x}" ] && [ -z "${SIMPLE_MIR_SHARDING+x}" ] ||
-  { echo 'FAIL one-thread debug-opted tool build did not select the two-pass shard route'; exit 1; }
+[ "$actual" = not-run ] && [ "$one_thread_dbg_status" = 2 ] && [ "$bootstrap_phase_c_policy_refused" = 1 ] ||
+  { echo "FAIL one-thread tool build must still be refused even with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 (status $one_thread_dbg_status)"; exit 1; }
 SIMPLE_FILE_WORKERS=0
 actual=not-run
 phased_status=0
 bootstrap_phase_c_run_tool_build llvm cli producer entry.spl output cache 8 2>/dev/null || phased_status=$?
 [ "$actual" = not-run ] && [ "$phased_status" = 2 ] && [ "$bootstrap_phase_c_policy_refused" = 1 ] && [ "$SIMPLE_FILE_WORKERS" = 0 ] ||
-  { echo "FAIL explicit SIMPLE_FILE_WORKERS=0 without debug opt-in was not refused (status $phased_status, $actual)"; exit 1; }
+  { echo "FAIL explicit SIMPLE_FILE_WORKERS=0 was not refused (status $phased_status, $actual)"; exit 1; }
 SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1
-bootstrap_phase_c_run_tool_build llvm cli producer entry.spl output cache 8
+actual=not-run
+phased_dbg_status=0
+bootstrap_phase_c_run_tool_build llvm cli producer entry.spl output cache 8 2>/dev/null || phased_dbg_status=$?
 unset SIMPLE_ALLOW_PHASED_DEBUG_BUILD
-[ "${actual%% *}" = fw=0 ] && [ "$mir_sharding" = 1 ] && [ "$SIMPLE_FILE_WORKERS" = 0 ] && [ -z "${SIMPLE_MIR_SHARDING+x}" ] ||
-  { echo 'FAIL explicit SIMPLE_FILE_WORKERS=0 with debug opt-in not honoured/restored'; exit 1; }
+[ "$actual" = not-run ] && [ "$phased_dbg_status" = 2 ] && [ "$bootstrap_phase_c_policy_refused" = 1 ] && [ "$SIMPLE_FILE_WORKERS" = 0 ] ||
+  { echo "FAIL explicit SIMPLE_FILE_WORKERS=0 must still be refused even with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 (status $phased_dbg_status)"; exit 1; }
 # Also prove restoration of a distinct caller value after an empty-default fallback:
 SIMPLE_FILE_WORKERS=""
 bootstrap_phase_c_run_tool_build llvm cli producer entry.spl output cache 8

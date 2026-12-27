@@ -33,7 +33,7 @@ Range:
 Phase 4:
   --debug-only         build only the debug compiler (what phase3.shs passes)
   --release-only       skip the debug build
-  --build-mode=file|phased   one process per file (default) | HIR/MIR phased build
+  --build-mode=file          one process per file (file -> obj ONLY; phased HIR/MIR/OBJ is permanently disabled)
   --backend=llvm|cranelift   compiler backend (default llvm)
   --p4-link-mode=one-binary|dynload
                        Phase 4 CLI/tools link mode (default one-binary; Phase 3 stays one-binary)
@@ -210,13 +210,17 @@ while [ "$#" -gt 0 ]; do
     --debug-only) debug_only=1 ;;
     --release-only) release_only=1 ;;
     --build-mode=*) build_mode=${1#*=}
-      case "$build_mode" in file|phased) ;; *) arg_error "--build-mode must be file or phased (got '$build_mode')" ;; esac ;;
+      case "$build_mode" in
+        file) ;;
+        phased) arg_error "--build-mode=phased (phased HIR/MIR/OBJ) is permanently disabled; only file -> obj (--build-mode=file) is supported" ;;
+        *) arg_error "--build-mode must be file (got '$build_mode')" ;;
+      esac ;;
     --compile-mode=*)
       _cm=${1#*=}
       case "$_cm" in
         file) deprecated --compile-mode=file --build-mode=file; build_mode=file ;;
-        shard|phase) deprecated "--compile-mode=$_cm" --build-mode=phased; build_mode=phased ;;
-        *) arg_error "--compile-mode must be file or shard (got '$_cm')" ;;
+        shard|phase) arg_error "--compile-mode=$_cm (phased HIR/MIR/OBJ) is permanently disabled; only file -> obj (--build-mode=file) is supported" ;;
+        *) arg_error "--compile-mode must be file (got '$_cm')" ;;
       esac ;;
     --backend=*) backend=${1#*=}
       case "$backend" in llvm|cranelift) ;; *) arg_error "--backend must be llvm or cranelift (got '$backend')" ;; esac ;;
@@ -778,15 +782,11 @@ write_summary() {
   mv -f "$_ws_tmp" "$_ws_out/summary.sdn" || { rm -f "$_ws_tmp"; return 1; }
 }
 
-if [ "$build_mode" = "file" ]; then
-  echo "[bootstrap] build-mode=file (default file -> obj via simple_build_runner for performance; pass --build-mode=phased with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 only for debug troubleshooting)" >&2
-else
-  if [ "${SIMPLE_ALLOW_PHASED_DEBUG_BUILD:-0}" != 1 ]; then
-    echo "error: [bootstrap] --build-mode=phased (HIR/MIR) is debug-only; the default is file -> obj. Set SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 only to diagnose a phased-only bug." >&2
-    exit 2
-  fi
-  echo "[bootstrap] build-mode=phased (diagnostic phase-based HIR/MIR build enabled)" >&2
+if [ "${SIMPLE_FILE_WORKERS:-1}" = "0" ] || [ "${SIMPLE_HIR_SHARDING:-}" = "1" ] || [ "${SIMPLE_MIR_SHARDING:-}" = "1" ] || [ "${SIMPLE_MIR_SHARD_INTERFACE_HIR:-}" = "1" ]; then
+  echo "error: [bootstrap] SIMPLE_FILE_WORKERS=0 / SIMPLE_HIR_SHARDING=1 / SIMPLE_MIR_SHARDING=1 / SIMPLE_MIR_SHARD_INTERFACE_HIR=1 (phased HIR/MIR/OBJ) are permanently disabled; only file -> obj is supported." >&2
+  exit 2
 fi
+echo "[bootstrap] build-mode=file (file -> obj ONLY; phased HIR/MIR/OBJ is permanently disabled)" >&2
 
 for p in $plan; do
   script="$script_dir/phase$p.shs"

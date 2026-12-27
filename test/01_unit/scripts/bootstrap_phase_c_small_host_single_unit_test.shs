@@ -132,18 +132,14 @@ assert_refused_one_thread_pool() {
   assert_refused_one_thread_pool "$tmp/boundary-refused.log"
 )
 
-# 2b. Boundary with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 uses debug phased route.
+# 2b. Boundary with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 is STILL refused (no phased fallback).
 (
   export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB=12582913
   export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_SOURCE=phase-policy
   export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_BOUND=small-host-one-worker
   export SIMPLE_BOOTSTRAP_RSS_CAP_MODE=enforce
   export SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1
-  run_tool 1 > "$tmp/boundary.log"
-  assert_line 'fixture_file_workers=0' "$tmp/boundary.log"
-  assert_line 'fixture_single=absent' "$tmp/boundary.log"
-  assert_line 'verification_frontend_policy=SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=12582913' "$tmp/boundary.log"
-  assert_no_line 'verification_memory_mode=small-host-single-unit-low-memory' "$tmp/boundary.log"
+  assert_refused_one_thread_pool "$tmp/boundary.log"
 )
 
 # 3. Non-phase-policy cap source does NOT activate small-host single-unit mode.
@@ -155,19 +151,17 @@ assert_refused_one_thread_pool() {
   assert_refused_one_thread_pool "$tmp/nonpolicy-refused.log"
 )
 
-# 3b. Non-phase-policy cap source with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 uses debug phased route.
+# 3b. Non-phase-policy cap source with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 is STILL refused.
 (
   export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB=9684432
   export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_SOURCE=explicit-env
   export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_BOUND=small-host-one-worker
   export SIMPLE_BOOTSTRAP_RSS_CAP_MODE=enforce
   export SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1
-  run_tool 1 > "$tmp/nonpolicy.log"
-  assert_line 'fixture_file_workers=0' "$tmp/nonpolicy.log"
-  assert_line 'fixture_single=absent' "$tmp/nonpolicy.log"
+  assert_refused_one_thread_pool "$tmp/nonpolicy.log"
 )
 
-# 4. Explicit caller SIMPLE_FILE_WORKERS=0 is refused without debug opt-in and preserved.
+# 4. Explicit caller SIMPLE_FILE_WORKERS=0 is unconditionally refused (with or without debug env) and preserved.
 (
   export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB=9684432
   export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_SOURCE=phase-policy
@@ -181,15 +175,15 @@ assert_refused_one_thread_pool() {
     cat "$tmp/optout-refused.log" >&2
     exit 1
   }
-  grep -Fq 'SIMPLE_FILE_WORKERS=0 selects the phased HIR/MIR route, which is debug-only' "$tmp/optout-refused.log" || {
-    echo 'FAIL: missing SIMPLE_FILE_WORKERS=0 debug-only refusal message' >&2
+  grep -Fq 'permanently disabled' "$tmp/optout-refused.log" || {
+    echo 'FAIL: missing SIMPLE_FILE_WORKERS=0 permanent refusal message' >&2
     cat "$tmp/optout-refused.log" >&2
     exit 1
   }
   [ "$SIMPLE_FILE_WORKERS" = 0 ] || { echo 'FAIL: explicit SIMPLE_FILE_WORKERS=0 not restored' >&2; exit 1; }
 )
 
-# 4b. Explicit caller SIMPLE_FILE_WORKERS=0 with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 still wins and is preserved.
+# 4b. Explicit caller SIMPLE_FILE_WORKERS=0 with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 is STILL refused.
 (
   export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB=9684432
   export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_SOURCE=phase-policy
@@ -197,15 +191,16 @@ assert_refused_one_thread_pool() {
   export SIMPLE_BOOTSTRAP_RSS_CAP_MODE=enforce
   export SIMPLE_FILE_WORKERS=0
   export SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1
-  run_tool 1 > "$tmp/optout.log"
-  assert_line 'fixture_file_workers=0' "$tmp/optout.log"
-  assert_line 'fixture_single=absent' "$tmp/optout.log"
+  optout_dbg_rc=0
+  run_tool 1 > "$tmp/optout.log" 2>&1 || optout_dbg_rc=$?
+  [ "$optout_dbg_rc" = 2 ] || {
+    echo "FAIL: expected exit 2 refusal for SIMPLE_FILE_WORKERS=0 with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1, got $optout_dbg_rc" >&2
+    exit 1
+  }
   [ "$SIMPLE_FILE_WORKERS" = 0 ] || { echo 'FAIL: explicit SIMPLE_FILE_WORKERS=0 not restored' >&2; exit 1; }
 )
 
-# 5. All active guard opt-outs prevent small-host single-unit activation:
-#    monitor mode, clamp=0, MIR/HIR sharding=0, HIR cache=0, whole-program=1, unit=1.
-#    (SIMPLE_PARSE_SHARDING env was removed from phase-c-backend-commands.shs.)
+# 5. All active guard opt-outs prevent small-host single-unit activation (and never fall back to phased).
 for guard_pair in \
     SIMPLE_BOOTSTRAP_RSS_CAP_MODE=monitor \
     SIMPLE_SHARD_MEM_CLAMP=0 \
@@ -229,10 +224,7 @@ for guard_pair in \
     export SIMPLE_BOOTSTRAP_RSS_CAP_MODE=enforce
     export "$guard_pair"
     export SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1
-    run_tool 1 > "$tmp/guard.log"
-    assert_line 'fixture_file_workers=0' "$tmp/guard.log"
-    assert_line 'fixture_single=absent' "$tmp/guard.log"
-    assert_no_line 'verification_memory_mode=small-host-single-unit-low-memory' "$tmp/guard.log"
+    assert_refused_one_thread_pool "$tmp/guard.log"
   )
 done
 

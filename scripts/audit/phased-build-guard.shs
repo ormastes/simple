@@ -1,9 +1,10 @@
 #!/bin/sh
-# phased-build-guard.shs — Fail-closed guard enforcing default file -> obj builds.
+# phased-build-guard.shs — Fail-closed guard enforcing file -> obj ONLY builds.
 #
-# Blocks unguarded phased/shard/whole-program build invocations and regressions
-# across .github/workflows/*.yml, scripts/**, and src/** unless explicitly gated
-# with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 (or permitted single-unit / Hello smoke).
+# Unconditionally blocks phased/sharded HIR/MIR/OBJ build invocations across
+# .github/workflows/*.yml, scripts/**, and src/** EVEN IF
+# SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 is set (only permitted single-file Hello
+# probes or direct single-unit all-three-zero invocations are allowed).
 #
 # Usage:
 #   sh scripts/audit/phased-build-guard.shs [--repo|--all|--working|--staged|--selftest] [--root DIR]
@@ -151,7 +152,8 @@ scan_file() {
     function is_diag_output_line(s,    t) {
       t = trim(s)
       if (kind == "sh" || kind == "yaml") {
-        if (t ~ /^(echo|printf)[[:space:]]/ || t ~ /^@?echo[[:space:]]/) return 1
+        if (t ~ /^(echo|printf|arg_error)[[:space:]]/ || t ~ /^@?echo[[:space:]]/) return 1
+        if (t ~ /^[A-Za-z0-9_|*-]+\)[[:space:]]+(echo|printf|arg_error)[[:space:]]/) return 1
         if (t ~ /deprecated[[:space:]]+"--compile-mode=/) return 1
       }
       if (kind == "cmd") {
@@ -243,73 +245,59 @@ scan_file() {
       is_su = is_single_unit_disable(blk_ctx)
       is_hp = is_hello_probe(blk_ctx)
 
-      # 1. SIMPLE_FILE_WORKERS=0
+      # 1. SIMPLE_FILE_WORKERS=0 (forbidden even with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1)
       if (blk_text ~ /(^|[^A-Za-z0-9_])SIMPLE_FILE_WORKERS[[:space:]]*[:=][[:space:]]*["\047]?0["\047]?([^0-9A-Za-z_]|$)/) {
-        if (!has_gate && !is_su) {
-          record_violation(start_ln, "UNGUARDED_SIMPLE_FILE_WORKERS_0", blk_text)
+        if (!is_su) {
+          record_violation(start_ln, "FORBIDDEN_SIMPLE_FILE_WORKERS_0", blk_text)
         }
       }
 
-      # 2. SIMPLE_MIR_SHARDING=1
+      # 2. SIMPLE_MIR_SHARDING=1 (forbidden even with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1)
       if (blk_text ~ /(^|[^A-Za-z0-9_])SIMPLE_MIR_SHARDING[[:space:]]*[:=][[:space:]]*["\047]?1["\047]?([^0-9A-Za-z_]|$)/) {
-        if (!has_gate) {
-          record_violation(start_ln, "UNGUARDED_SIMPLE_MIR_SHARDING_1", blk_text)
-        }
+        record_violation(start_ln, "FORBIDDEN_SIMPLE_MIR_SHARDING_1", blk_text)
       }
 
-      # 3. SIMPLE_HIR_SHARDING=1
+      # 3. SIMPLE_HIR_SHARDING=1 (forbidden even with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1)
       if (blk_text ~ /(^|[^A-Za-z0-9_])SIMPLE_HIR_SHARDING[[:space:]]*[:=][[:space:]]*["\047]?1["\047]?([^0-9A-Za-z_]|$)/) {
-        if (!has_gate) {
-          record_violation(start_ln, "UNGUARDED_SIMPLE_HIR_SHARDING_1", blk_text)
-        }
+        record_violation(start_ln, "FORBIDDEN_SIMPLE_HIR_SHARDING_1", blk_text)
       }
 
-      # 4. SIMPLE_MIR_SHARD_COUNT >= 2
+      # 4. SIMPLE_MIR_SHARD_COUNT >= 2 (forbidden even with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1)
       if (blk_text ~ /(^|[^A-Za-z0-9_])SIMPLE_MIR_SHARD_COUNT[[:space:]]*[:=][[:space:]]*["\047]?([2-9]|[1-9][0-9]+)["\047]?([^0-9A-Za-z_]|$)/) {
-        if (!has_gate) {
-          record_violation(start_ln, "UNGUARDED_SIMPLE_MIR_SHARD_COUNT", blk_text)
-        }
+        record_violation(start_ln, "FORBIDDEN_SIMPLE_MIR_SHARD_COUNT", blk_text)
       }
 
-      # 5. SIMPLE_MIR_SHARD_INTERFACE_HIR=1 (allow caller opt-in pass-through guarded by `if [ "${SIMPLE_MIR_SHARD_INTERFACE_HIR:-}" = 1 ]`)
+      # 5. SIMPLE_MIR_SHARD_INTERFACE_HIR=1 (forbidden even with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1)
       if (blk_text ~ /(^|[^A-Za-z0-9_])SIMPLE_MIR_SHARD_INTERFACE_HIR[[:space:]]*[:=][[:space:]]*["\047]?1["\047]?([^0-9A-Za-z_]|$)/) {
-        if (!has_gate && blk_ctx !~ /if[[:space:]]+\[[[:space:]]*"\$\{SIMPLE_MIR_SHARD_INTERFACE_HIR:-\}"[[:space:]]*=[[:space:]]*1[[:space:]]*\]/) {
-          record_violation(start_ln, "UNGUARDED_SIMPLE_MIR_SHARD_INTERFACE_HIR", blk_text)
-        }
+        record_violation(start_ln, "FORBIDDEN_SIMPLE_MIR_SHARD_INTERFACE_HIR", blk_text)
       }
 
-      # 6. --build-mode=phased / --build-mode phased
+      # 6. --build-mode=phased / --build-mode phased (forbidden even with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1)
       if (blk_text ~ /--build-mode([=[:space:]]+)["\047]?phased["\047]?([^A-Za-z0-9_-]|$)/) {
-        if (!has_gate && blk_text !~ /build_mode=phased[[:space:]]*;;/) {
-          record_violation(start_ln, "UNGUARDED_BUILD_MODE_PHASED", blk_text)
+        if (blk_text !~ /build_mode=phased[[:space:]]*;;/) {
+          record_violation(start_ln, "FORBIDDEN_BUILD_MODE_PHASED", blk_text)
         }
       }
 
-      # 7. --compile-mode=shard / --compile-mode shard
+      # 7. --compile-mode=shard / --compile-mode shard (forbidden even with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1)
       if (blk_text ~ /--compile-mode([=[:space:]]+)["\047]?shard["\047]?([^A-Za-z0-9_-]|$)/) {
-        if (!has_gate) {
-          record_violation(start_ln, "UNGUARDED_COMPILE_MODE_SHARD", blk_text)
-        }
+        record_violation(start_ln, "FORBIDDEN_COMPILE_MODE_SHARD", blk_text)
       }
 
-      # 8. --no-file-workers
+      # 8. --no-file-workers (forbidden even with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1)
       if (blk_text ~ /--no-file-workers([^A-Za-z0-9_-]|$)/) {
-        if (!has_gate) {
-          record_violation(start_ln, "UNGUARDED_NO_FILE_WORKERS", blk_text)
-        }
+        record_violation(start_ln, "FORBIDDEN_NO_FILE_WORKERS", blk_text)
       }
 
-      # 9. --parse-sharding / --parse-sharding=1 (allow --no-parse-sharding and =0)
+      # 9. --parse-sharding / --parse-sharding=1 (forbidden even with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1)
       if (blk_text ~ /(^|[^A-Za-z0-9_-])--parse-sharding(=["\047]?1["\047]?|([[:space:]]+|$))/) {
-        if (!has_gate) {
-          record_violation(start_ln, "UNGUARDED_PARSE_SHARDING", blk_text)
-        }
+        record_violation(start_ln, "FORBIDDEN_PARSE_SHARDING", blk_text)
       }
 
-      # 10. SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 (allow single-file Hello/probe, explicit caller pass-through `case`, or gated)
+      # 10. SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 (allow single-file Hello/probe or explicit caller pass-through `case`)
       if (blk_text ~ /(^|[^A-Za-z0-9_])SIMPLE_BOOTSTRAP_WHOLE_PROGRAM[[:space:]]*[:=][[:space:]]*["\047]?1["\047]?([^0-9A-Za-z_]|$)/) {
-        if (!has_gate && !is_hp && blk_ctx !~ /case[[:space:]]+"\$\{SIMPLE_BOOTSTRAP_WHOLE_PROGRAM:-\}"[[:space:]]+in/) {
-          record_violation(start_ln, "UNGUARDED_WHOLE_PROGRAM", blk_text)
+        if (!is_hp && blk_ctx !~ /case[[:space:]]+"\$\{SIMPLE_BOOTSTRAP_WHOLE_PROGRAM:-\}"[[:space:]]+in/ && blk_text !~ /^[[:space:]]*whole-program\)[[:space:]]+whole_program_env=SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1/) {
+          record_violation(start_ln, "FORBIDDEN_WHOLE_PROGRAM", blk_text)
         }
       }
     }
@@ -400,20 +388,10 @@ scan_file() {
         }
       }
 
-      # Scoped allowlist for bootstrap-mcp-build-deploy.shs selftest function only.
-      if (fpath == "scripts/bootstrap/bootstrap-mcp-build-deploy.shs") {
-        if (raw ~ /^mcp_bd_selftest\(\)[[:space:]]*\{/) {
-          in_mcp_selftest = 1
-          next
-        }
-        if (in_mcp_selftest) {
-          if (raw ~ /^\}$/) in_mcp_selftest = 0
-          next
-        }
-      }
-
-      # Scoped allowlist for cross-compile-platform-rc.shs negative selftest function.
-      if (fpath == "scripts/release/cross-compile-platform-rc.shs") {
+      # Scoped allowlist for release script negative selftest functions asserting refusal.
+      if (fpath == "scripts/release/cross-compile-platform-rc.shs" ||
+          fpath == "scripts/release/cross-compile-platform-tools.shs" ||
+          fpath == "scripts/release/native-platform-rc.shs") {
         if (raw ~ /^run_selftest\(\)[[:space:]]*\{/) {
           in_rc_selftest = 1
           next
@@ -422,13 +400,6 @@ scan_file() {
           if (raw ~ /^\}$/) in_rc_selftest = 0
           next
         }
-      }
-
-      # build-phase3-phase4.shs enforces SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 globally before any live COMPILE_MODE=shard branch.
-      if (fpath == "scripts/bootstrap/build-phase3-phase4.shs" &&
-          (NR == 1529 || NR == 1530 || NR == 1531 || NR == 1652 || NR == 1653 || NR == 1654 ||
-           NR == 1823 || NR == 1824 || NR == 1825 || NR == 1918 || NR == 1919 || NR == 1920)) {
-        next
       }
 
       if (kind == "yaml") {
@@ -558,13 +529,28 @@ run_selftest() {
   expect_pass "clean file->obj" "scripts/bootstrap/clean.shs" \
     'sh scripts/bootstrap/bootstrap.shs --compile-mode=file --threads=4'
 
-  expect_pass "gated SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1" "scripts/bootstrap/gated.shs" \
+  expect_fail "SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 with --build-mode=phased must FAIL" "scripts/bootstrap/gated.shs" \
     'SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 sh scripts/bootstrap/bootstrap.shs --build-mode=phased'
 
-  expect_pass "gated conditional block" "scripts/bootstrap/gated2.shs" \
+  expect_fail "SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 with SIMPLE_MIR_SHARDING=1 must FAIL" "scripts/bootstrap/gated2.shs" \
     'if [ "${SIMPLE_ALLOW_PHASED_DEBUG_BUILD:-0}" = 1 ]; then
   export SIMPLE_MIR_SHARDING=1
 fi'
+
+  expect_fail "SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 with SIMPLE_FILE_WORKERS=0 must FAIL" "scripts/bootstrap/gated_fw0.shs" \
+    'SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 SIMPLE_FILE_WORKERS=0 ./bin/simple native-build --entry src/app/cli/main.spl'
+
+  expect_fail "SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 with SIMPLE_HIR_SHARDING=1 must FAIL" "scripts/bootstrap/gated_hir.shs" \
+    'SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 SIMPLE_HIR_SHARDING=1 ./bin/simple native-build --entry src/app/cli/main.spl'
+
+  expect_fail "SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 with --compile-mode=shard must FAIL" "scripts/bootstrap/gated_cm.shs" \
+    'SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 sh scripts/bootstrap/build-phase3-phase4.shs --compile-mode=shard'
+
+  expect_fail "SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 with --no-file-workers must FAIL" "scripts/bootstrap/gated_nfw.shs" \
+    'SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 ./bin/simple native-build --no-file-workers --entry src/app/cli/main.spl'
+
+  expect_fail "SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 with SIMPLE_MIR_SHARD_INTERFACE_HIR=1 must FAIL" "scripts/bootstrap/gated_ihir.shs" \
+    'SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 SIMPLE_MIR_SHARD_INTERFACE_HIR=1 ./bin/simple native-build --entry src/app/cli/main.spl'
 
   expect_pass "direct single-unit all three zero" "scripts/check/single_unit.shs" \
     'SIMPLE_FILE_WORKERS=0 SIMPLE_HIR_SHARDING=0 SIMPLE_MIR_SHARDING=0 ./bin/simple native-build foo.spl -o foo'

@@ -26,18 +26,18 @@ select_fw() (
 )
 unset SIMPLE_FILE_WORKERS SIMPLE_ALLOW_PHASED_DEBUG_BUILD
 if select_fw "$work/zero.sdn" > /dev/null 2>&1; then fail 'config 0 accepted without debug flag'; fi
+if (SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1; export SIMPLE_ALLOW_PHASED_DEBUG_BUILD; select_fw "$work/zero.sdn") > /dev/null 2>&1; then fail 'config 0 accepted with debug flag'; fi
 if (SIMPLE_FILE_WORKERS=0; export SIMPLE_FILE_WORKERS; select_fw "$work/missing.sdn") > /dev/null 2>&1; then fail 'env 0 accepted without debug flag'; fi
-checks=$((checks + 2))
-expect 'config value honoured' 0:config "$( (SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1; export SIMPLE_ALLOW_PHASED_DEBUG_BUILD; select_fw "$work/zero.sdn") )"
+if (SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 SIMPLE_FILE_WORKERS=0; export SIMPLE_ALLOW_PHASED_DEBUG_BUILD SIMPLE_FILE_WORKERS; select_fw "$work/missing.sdn") > /dev/null 2>&1; then fail 'env 0 accepted with debug flag'; fi
+checks=$((checks + 4))
 expect 'env overrides config' 1:env "$( (SIMPLE_FILE_WORKERS=1; export SIMPLE_FILE_WORKERS; select_fw "$work/zero.sdn") )"
-expect 'env 0 with no config' 0:env "$( (SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 SIMPLE_FILE_WORKERS=0; export SIMPLE_ALLOW_PHASED_DEBUG_BUILD SIMPLE_FILE_WORKERS; select_fw "$work/missing.sdn") )"
 expect 'unset env and no key keeps the compiler default' :default "$( (unset SIMPLE_FILE_WORKERS; select_fw "$work/missing.sdn") )"
-expect 'empty env is unset' 0:config "$( (SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 SIMPLE_FILE_WORKERS=; export SIMPLE_ALLOW_PHASED_DEBUG_BUILD SIMPLE_FILE_WORKERS; select_fw "$work/zero.sdn") )"
 if (SIMPLE_FILE_WORKERS=2; export SIMPLE_FILE_WORKERS; select_fw "$work/zero.sdn") > /dev/null 2>&1; then fail 'invalid env accepted'; fi
 if select_fw "$work/bad.sdn" > /dev/null 2>&1; then fail 'invalid config value accepted'; fi
 checks=$((checks + 2))
 expect 'tracked repo config selects the per-file default' 1:config "$( (unset SIMPLE_FILE_WORKERS; select_fw "$repo/config/bootstrap.sdn") )"
-expect 'explicit SIMPLE_FILE_WORKERS=0 opts out over repo config' 0:env "$( (SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 SIMPLE_FILE_WORKERS=0; export SIMPLE_ALLOW_PHASED_DEBUG_BUILD SIMPLE_FILE_WORKERS; select_fw "$repo/config/bootstrap.sdn") )"
+if (SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 SIMPLE_FILE_WORKERS=0; export SIMPLE_ALLOW_PHASED_DEBUG_BUILD SIMPLE_FILE_WORKERS; select_fw "$repo/config/bootstrap.sdn") > /dev/null 2>&1; then fail 'env 0 accepted over repo config'; fi
+checks=$((checks + 1))
 host_cpus_fixture() { bootstrap_detect_host_cpus() { printf '8\n'; }; bootstrap_select_jobs "" "$work/zero.sdn"; printf '%s:%s' "$jobs" "$job_source"; }
 expect 'jobs key still read beside the new key' 4:config "$(unset SIMPLE_NATIVE_BUILD_THREADS; host_cpus_fixture)"
 
@@ -106,10 +106,14 @@ unset SIMPLE_BOOTSTRAP_COMPILER_RSS_CEILING_KIB SIMPLE_BOOTSTRAP_PROCESS_TREE_RS
   SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_SOURCE SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_BOUND
 # The derived cap travels as CAP:SOURCE:BOUND (bootstrap_tree_rss_stage3_default_cap_attributed)
 # and the owner's receipt records that attribution, not an operator pair.
-SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 SIMPLE_LIB_UNITS_ACTIVATE= SIMPLE_BOOTSTRAP_STAGE3=0 run_worker lane '' 27262976:memory-admission:memory-high per-file:fw=0:gte=1 ||
+SIMPLE_LIB_UNITS_ACTIVATE= SIMPLE_BOOTSTRAP_STAGE3=0 run_worker lane '' 27262976:memory-admission:memory-high per-file:fw=1:gte=1 ||
   fail "worker refused derived cap + lane items: $(tail -n 3 "$work/lane.err")"
 checks=$((checks + 1))
-expect 'compiler sees both lane items' 'fw=0 gte=1' "$(grep '^fw=' "$work/lane.log")"
+expect 'compiler sees both lane items' 'fw=1 gte=1' "$(grep '^fw=' "$work/lane.log")"
+if SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 run_worker lane-fw0 '' 27262976:memory-admission:memory-high per-file:fw=0:gte=1; then
+  fail 'worker accepted phased fw=0 lane even with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1'
+fi
+checks=$((checks + 1))
 grep -Fq 'cap 27262976 KiB (source: memory-admission, bound: memory-high' "$work/lane.err" ||
   fail "derived cap not attributed in the owner receipt: $(grep -o 'cap 27262976 KiB ([^,]*, [^,]*' "$work/lane.err")"
 grep -q '^explicit-env:[0-9]*:SIMPLE_NATIVE_GO_TO_END=1$' "$work/lane.transcript" || fail 'go-to-end missing from transcript'
@@ -172,8 +176,8 @@ worker_hash() {
   while IFS= read -r vector_arg; do set -- "$@" "$vector_arg"; done < "$work/vector.args"
   bootstrap_stage3_args_sha256 "$@"
 }
-expect 'parent hash == worker vector (fw=0 gte=1)' "$(worker_hash "$work/lane.transcript")" \
-  "$(parent_hash 'SIMPLE_FILE_WORKERS=0 SIMPLE_NATIVE_GO_TO_END=1')"
+expect 'parent hash == worker vector (fw=1 gte=1)' "$(worker_hash "$work/lane.transcript")" \
+  "$(parent_hash 'SIMPLE_FILE_WORKERS=1 SIMPLE_NATIVE_GO_TO_END=1' '' SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY=1)"
 
 # The compiler selects the Stage 3 dynlib path from the explicit stage marker.
 # Exercise env -i with a conflicting ambient marker in both cases.
