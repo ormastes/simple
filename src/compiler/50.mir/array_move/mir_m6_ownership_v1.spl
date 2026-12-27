@@ -362,6 +362,8 @@ val M6_DROP_CLOSURE: i64 = 6
 val M6_DROP_CLASS_OBJ: i64 = 7
 val M6_DROP_OPTION_BOX: i64 = 8
 val M6_DROP_STRING: i64 = 9
+val M6_DROP_RECORD: i64 = 10
+val M6_DROP_OPTION_STRUCT: i64 = 11
 
 val M6_EXISTING_FREE_FNS: [text] = [
     "rt_free", "rt_free_deep", "rt_array_free", "rt_array_free_deep",
@@ -406,6 +408,22 @@ val M6_OPTION_BORROW_FNS: [text] = [
     "rt_enum_id", "rt_enum_discriminant", "rt_enum_check_discriminant",
     "rt_enum_check_variant"
 ]
+
+val M6_SCALAR_UNBOX_FNS: [text] = [
+    "rt_value_as_int_wide", "rt_value_as_int", "rt_value_as_float", "rt_value_as_bool"
+]
+
+struct M6MirDef:
+    block_id: i64
+    index: i64
+    kind: i64        # 0=other, 1=const_null_or_nil, 2=copy_move, 3=cast_bitcast, 4=agg_struct, 5=call
+    src_id: i64
+    const_val: i64
+    callee: text
+    is_rt: bool
+    arg0: i64
+    arg2: i64
+    agg_sym: i64
 
 struct M6MirUse:
     block_id: i64
@@ -566,6 +584,233 @@ fn m6_record_use(uses: Dict<i64, [M6MirUse]>, lid: i64, u: M6MirUse) -> Dict<i64
     out[lid] = list
     out
 
+fn m6_record_def(defs: Dict<i64, [M6MirDef]>, lid: i64, d: M6MirDef) -> Dict<i64, [M6MirDef]>:
+    if lid < 0:
+        return defs
+    var out = defs
+    var list = out.get(lid) ?? []
+    list.push(d)
+    out[lid] = list
+    out
+
+fn m6_is_borrowing_arg(borrowing_params: Dict<text, [bool]>, callee: text, arg_pos: i64) -> bool:
+    if arg_pos < 0 or callee == "":
+        return false
+    val norm = callee.replace("::", ".")
+    if not borrowing_params.contains(norm):
+        return false
+    val flags: [bool] = borrowing_params[norm]
+    arg_pos < flags.len() and flags[arg_pos]
+
+fn m6_reachable_without(succ_of: Dict<i64, [i64]>, start_bid: i64, stop_bid: i64) -> Dict<i64, bool>:
+    var seen: Dict<i64, bool> = {}
+    var work: [i64] = []
+    for s in succ_of.get(start_bid) ?? []:
+        if s != stop_bid:
+            work.push(s)
+    var wi = 0
+    while wi < work.len():
+        val cur = work[wi]
+        wi = wi + 1
+        if seen.contains(cur):
+            continue
+        seen[cur] = true
+        for nxt in succ_of.get(cur) ?? []:
+            if nxt != stop_bid and not seen.contains(nxt):
+                work.push(nxt)
+    seen
+
+fn m6_can_reach_avoiding(succ_of: Dict<i64, [i64]>, start_bid: i64, target_bid: i64, avoid_bid: i64) -> bool:
+    var seen: Dict<i64, bool> = {}
+    var work: [i64] = []
+    for s in succ_of.get(start_bid) ?? []:
+        if s != avoid_bid:
+            work.push(s)
+    var wi = 0
+    while wi < work.len():
+        val cur = work[wi]
+        wi = wi + 1
+        if cur == target_bid:
+            return true
+        if seen.contains(cur):
+            continue
+        seen[cur] = true
+        for nxt in succ_of.get(cur) ?? []:
+            if nxt != avoid_bid and not seen.contains(nxt):
+                work.push(nxt)
+    false
+
+fn m6_can_reach_avoiding_set(succ_of: Dict<i64, [i64]>, start_bid: i64, target_bid: i64, avoid_set: Dict<i64, bool>) -> bool:
+    if avoid_set.contains(start_bid):
+        return false
+    var seen: Dict<i64, bool> = {}
+    var work: [i64] = []
+    for s in succ_of.get(start_bid) ?? []:
+        if s == target_bid:
+            return true
+        if not avoid_set.contains(s):
+            work.push(s)
+    var wi = 0
+    while wi < work.len():
+        val cur = work[wi]
+        wi = wi + 1
+        if cur == target_bid:
+            return true
+        if seen.contains(cur):
+            continue
+        seen[cur] = true
+        for nxt in succ_of.get(cur) ?? []:
+            if nxt == target_bid:
+                return true
+            if not avoid_set.contains(nxt) and not seen.contains(nxt):
+                work.push(nxt)
+    false
+
+fn m6_find_loop_safe_drop_point(
+    home: i64,
+    home_def_idx: i64,
+    use_max_idx: Dict<i64, i64>,
+    term_use_blocks: Dict<i64, bool>,
+    home_has_use_before_def: bool,
+    block_ids: [i64],
+    reachable: Dict<i64, bool>,
+    dom: Dict<i64, Dict<i64, bool>>,
+    succ_of: Dict<i64, [i64]>,
+    in_cycle: Dict<i64, bool>,
+    ret_blocks: Dict<i64, bool>
+) -> (i64, i64):
+    """Find a single CFG block `D` (and instruction index `after_idx`, where -1
+    means before inst 0 of `D`) where a value defined at `(home, home_def_idx)`
+    is provably initialized, dead on every subsequent path before `home` redefines
+    it (no UAF), and executed at most once per `home` execution (no double-free)."""
+    if home_has_use_before_def or not reachable.contains(home):
+        return (-1, -1)
+    for ub in use_max_idx.keys():
+        val udom = dom.get(ub) ?? {}
+        if not udom.contains(home):
+            return (-1, -1)
+    val home_in_cycle = in_cycle.contains(home)
+    var best_bid: i64 = -1
+    var best_after: i64 = -1
+    var best_dom_len: i64 = 999999
+    for cand_b in block_ids:
+        if cand_b == home or not reachable.contains(cand_b):
+            continue
+        if term_use_blocks.contains(cand_b):
+            continue
+        val cdom = dom.get(cand_b) ?? {}
+        if not cdom.contains(home):
+            continue
+        if home_in_cycle and ret_blocks.contains(cand_b):
+            continue
+        val after = m6_reachable_without(succ_of, cand_b, home)
+        # Condition 2b: never double-free inside an inner loop before `home` runs again.
+        if after.contains(cand_b):
+            continue
+        # Condition 2a: no use reachable after `cand_b` without passing through `home`.
+        var uaf = false
+        for ub in use_max_idx.keys():
+            if ub != home and after.contains(ub):
+                uaf = true
+                break
+        if uaf:
+            continue
+        # Require full loop/exit coverage so we never pick a one-arm block that leaks on sibling arms.
+        if home_in_cycle:
+            if m6_can_reach_avoiding(succ_of, home, home, cand_b):
+                continue
+        else:
+            var misses_ret = false
+            for rb in ret_blocks.keys():
+                if rb != cand_b and m6_can_reach_avoiding(succ_of, home, rb, cand_b):
+                    misses_ret = true
+                    break
+            if misses_ret:
+                continue
+        val dlen = cdom.len()
+        if best_bid < 0 or dlen < best_dom_len:
+            best_bid = cand_b
+            best_after = if use_max_idx.contains(cand_b): use_max_idx[cand_b] else: -1
+            best_dom_len = dlen
+    (best_bid, best_after)
+
+fn m6_option_struct_payload_uses_ok(
+    proj_root: i64,
+    owner_home: i64,
+    def_count: Dict<i64, i64>,
+    def_sites_of: Dict<i64, [M6MirDef]>,
+    uses: Dict<i64, [M6MirUse]>,
+    dom: Dict<i64, Dict<i64, bool>>,
+    succ_of: Dict<i64, [i64]>,
+    borrowing_params: Dict<text, [bool]>
+) -> (bool, [(i64, i64)]):
+    """Verify that an unwrapped struct payload (`rt_unwrap_or_self` / `rt_enum_payload`)
+    never escapes and return all `(block_id, index)` use sites so the Option + payload
+    drop is placed strictly after the payload's final read. Allows either single-def
+    copies OR an `if val` join binder whose only other def is a mutually-exclusive
+    nil/zero arm dominated by `owner_home` that kills every path from `owner_home`."""
+    if proj_root < 0:
+        return (false, [])
+    var work: [i64] = [proj_root]
+    var seen: Dict<i64, bool> = {}
+    var use_sites: [(i64, i64)] = []
+    var wi = 0
+    while wi < work.len():
+        val cur = work[wi]
+        wi = wi + 1
+        if seen.contains(cur):
+            continue
+        seen[cur] = true
+        if work.len() > 32:
+            return (false, [])
+        for u in uses.get(cur) ?? []:
+            use_sites.push((u.block_id, u.index))
+            if u.is_term:
+                return (false, [])
+            if u.is_copy or u.is_cast:
+                if u.def_id < 0:
+                    return (false, [])
+                val dc = def_count.get(u.def_id) ?? 0
+                if dc == 1:
+                    work.push(u.def_id)
+                elif dc == 2 and owner_home >= 0:
+                    val bdefs = def_sites_of.get(u.def_id) ?? []
+                    if bdefs.len() != 2:
+                        return (false, [])
+                    var matched_self = false
+                    var other_bid: i64 = -1
+                    for bd in bdefs:
+                        if bd.block_id == u.block_id and bd.index == u.index:
+                            matched_self = true
+                        elif bd.kind == 1 and bd.block_id != u.block_id:
+                            other_bid = bd.block_id
+                    if not matched_self or other_bid < 0:
+                        return (false, [])
+                    val u_dom = dom.get(u.block_id) ?? {}
+                    val o_dom = dom.get(other_bid) ?? {}
+                    if not u_dom.contains(owner_home) or not o_dom.contains(owner_home):
+                        return (false, [])
+                    if u_dom.contains(other_bid) or o_dom.contains(u.block_id):
+                        return (false, [])
+                    var kill_set: Dict<i64, bool> = {}
+                    kill_set[u.block_id] = true
+                    kill_set[other_bid] = true
+                    for bu in uses.get(u.def_id) ?? []:
+                        if not (dom.get(bu.block_id) ?? {}).contains(owner_home):
+                            return (false, [])
+                        if m6_can_reach_avoiding_set(succ_of, owner_home, bu.block_id, kill_set):
+                            return (false, [])
+                    work.push(u.def_id)
+                else:
+                    return (false, [])
+            elif u.is_get_field:
+                ()
+            elif not u.is_runtime and m6_is_borrowing_arg(borrowing_params, u.callee, u.arg_pos):
+                ()
+            else:
+                return (false, [])
+    (true, use_sites)
+
 fn m6_non_inplace_prim_use_count(lid: i64, uses: Dict<i64, [M6MirUse]>) -> i64:
     var count: i64 = 0
     for u in uses.get(lid) ?? []:
@@ -595,14 +840,26 @@ fn m6_peel_single_use_chain(
         steps = steps + 1
     cur
 
-fn m6_borrowed_projection_ok(proj_root: i64, def_count: Dict<i64, i64>, uses: Dict<i64, [M6MirUse]>) -> bool:
+fn m6_borrowed_projection_ok(
+    proj_root: i64,
+    owner_home: i64,
+    def_count: Dict<i64, i64>,
+    def_sites_of: Dict<i64, [M6MirDef]>,
+    uses: Dict<i64, [M6MirUse]>,
+    dom: Dict<i64, Dict<i64, bool>>,
+    succ_of: Dict<i64, [i64]>
+) -> (bool, [(i64, i64)]):
     """True when a value read out of a non-escaping container (via GetField,
     rt_array_get, rt_dict_get, rt_unwrap_or_self, rt_enum_payload) only borrows
-    scalars/lengths/bytes and never escapes."""
+    scalars/lengths/bytes and never escapes, returning all `(block_id, index)`
+    use sites so container drops are placed strictly after every projection read.
+    Allows single-def copies or an `if val` join binder whose only other def is a
+    mutually-exclusive nil/zero arm dominated by `owner_home` that kills every path."""
     if proj_root < 0:
-        return false
+        return (false, [])
     var work: [i64] = [proj_root]
     var seen: Dict<i64, bool> = {}
+    var use_sites: [(i64, i64)] = []
     var wi = 0
     while wi < work.len():
         val cur = work[wi]
@@ -611,27 +868,112 @@ fn m6_borrowed_projection_ok(proj_root: i64, def_count: Dict<i64, i64>, uses: Di
             continue
         seen[cur] = true
         if work.len() > 32:
-            return false
+            return (false, [])
         for u in uses.get(cur) ?? []:
+            use_sites.push((u.block_id, u.index))
             if u.is_term:
-                return false
+                return (false, [])
             if u.is_copy or u.is_cast:
                 if u.def_id < 0:
-                    return false
-                work.push(u.def_id)
+                    return (false, [])
+                val dc = def_count.get(u.def_id) ?? 0
+                if dc == 1:
+                    work.push(u.def_id)
+                elif dc == 2 and owner_home >= 0:
+                    val bdefs = def_sites_of.get(u.def_id) ?? []
+                    if bdefs.len() != 2:
+                        return (false, [])
+                    var matched_self = false
+                    var other_bid: i64 = -1
+                    for bd in bdefs:
+                        if bd.block_id == u.block_id and bd.index == u.index:
+                            matched_self = true
+                        elif bd.kind == 1 and bd.block_id != u.block_id:
+                            other_bid = bd.block_id
+                    if not matched_self or other_bid < 0:
+                        return (false, [])
+                    val u_dom = dom.get(u.block_id) ?? {}
+                    val o_dom = dom.get(other_bid) ?? {}
+                    if not u_dom.contains(owner_home) or not o_dom.contains(owner_home):
+                        return (false, [])
+                    if u_dom.contains(other_bid) or o_dom.contains(u.block_id):
+                        return (false, [])
+                    var kill_set: Dict<i64, bool> = {}
+                    kill_set[u.block_id] = true
+                    kill_set[other_bid] = true
+                    for bu in uses.get(u.def_id) ?? []:
+                        if not (dom.get(bu.block_id) ?? {}).contains(owner_home):
+                            return (false, [])
+                        if m6_can_reach_avoiding_set(succ_of, owner_home, bu.block_id, kill_set):
+                            return (false, [])
+                    work.push(u.def_id)
+                else:
+                    return (false, [])
             elif u.is_bounds_check or u.is_pure_scalar_op:
                 ()
+            elif u.is_runtime and M6_SCALAR_UNBOX_FNS.contains(u.callee):
+                ()
             elif u.is_runtime and (u.callee == "rt_interp_cstr" or u.callee == "rt_unwrap_or_self" or u.callee == "rt_enum_payload") and u.arg_count == 1:
-                if u.def_id < 0:
-                    return false
+                if u.def_id < 0 or (def_count.get(u.def_id) ?? 0) != 1:
+                    return (false, [])
                 work.push(u.def_id)
             elif u.is_runtime and (M6_ARRAY_BORROW_FNS.contains(u.callee) or M6_TEXT_BORROW_FNS.contains(u.callee) or M6_OPTION_BORROW_FNS.contains(u.callee)):
                 if u.callee == "rt_slice" or u.callee == "rt_array_concat" or u.callee == "rt_array_copy" or u.callee == "rt_strcat_tagged":
                     # Fresh result is separate; borrowing input is ok
                     ()
             else:
-                return false
-    true
+                return (false, [])
+    (true, use_sites)
+
+fn m6_child_fresh_for_site(
+    child_id: i64,
+    inst_bid: i64,
+    inst_idx: i64,
+    def_block: Dict<i64, i64>,
+    def_index: Dict<i64, i64>,
+    dom: Dict<i64, Dict<i64, bool>>,
+    succ_of: Dict<i64, [i64]>
+) -> bool:
+    """True when single-def `child_id` is dynamically re-allocated before every
+    execution of `(inst_bid, inst_idx)` (never allocated outside an enclosing loop)."""
+    val cb = def_block.get(child_id) ?? -1
+    val ci = def_index.get(child_id) ?? -1
+    if cb < 0 or not (dom.get(inst_bid) ?? {}).contains(cb):
+        return false
+    if cb == inst_bid and ci >= inst_idx:
+        return false
+    not m6_can_reach_avoiding(succ_of, inst_bid, inst_bid, cb)
+
+fn m6_peel_alias_root_any_uses(
+    leaf_id: i64,
+    alias_src_of: Dict<i64, i64>,
+    def_count: Dict<i64, i64>
+) -> i64:
+    """Follow single-def Copy/Move/Cast/Bitcast chain back to its defining local
+    without requiring single use (used for read-only provenance checks like
+    constant scalar or static string literal origins)."""
+    if leaf_id < 0:
+        return -1
+    var cur = leaf_id
+    var steps = 0
+    while cur >= 0 and steps < 16 and (def_count.get(cur) ?? 0) == 1 and alias_src_of.contains(cur):
+        cur = alias_src_of[cur]
+        steps = steps + 1
+    cur
+
+fn m6_op_is_const_scalar(op: MirOperand) -> bool:
+    match op.kind:
+        case MirOperandKind.Const(MirConstValue.Int(_), _) | MirOperandKind.Const(MirConstValue.Float(_), _) | MirOperandKind.Const(MirConstValue.Bool(_), _) | MirOperandKind.Const(MirConstValue.Zero, _):
+            true
+        case _:
+            false
+
+fn m6_op_is_const_str(op: MirOperand) -> bool:
+    match op.kind:
+        case MirOperandKind.Const(MirConstValue.Str(_), _):
+            true
+        case _:
+            false
 
 fn m6_rt_call_i64(name: text, dest: LocalId?, args: [MirOperand], span: Span?) -> MirInst:
     var params: [MirType] = []
@@ -674,14 +1016,20 @@ fn mir_m6_drop_insertion_v1(
     func: MirFunction,
     class_canonical_ids: Dict<i64, bool>,
     fresh_prim_array_links: Dict<text, bool>,
-    borrowing_self_callees: Dict<text, bool>
+    borrowing_params: Dict<text, [bool]>,
+    fresh_struct_links: Dict<text, bool>,
+    fresh_class_links: Dict<text, bool>,
+    fresh_option_links: Dict<text, bool>,
+    fresh_option_struct_links: Dict<text, bool>
 ) -> MirFunction:
     """Insert deterministic drops for sole-holder dicts, fresh arrays, closures,
-    class object literals, and Option boxes not already released."""
+    class object literals/factories, records/units (single-def, if/match joins,
+    and mutable overwrite vars), and Option boxes not already released."""
     if func.blocks.len() == 0 or func.blocks.len() > 256:
         return func
 
     var non_var_locals: Dict<i64, bool> = {}
+    var var_locals: Dict<i64, bool> = {}
     var local_types: Dict<i64, MirType> = {}
     var next_local_id: i64 = 0
     var max_block_id: i64 = 0
@@ -692,23 +1040,32 @@ fn mir_m6_drop_insertion_v1(
         match l.kind:
             case LocalKind.Arg(_) | LocalKind.Return:
                 non_var_locals[l.id.id] = true
+            case LocalKind.Var:
+                var_locals[l.id.id] = true
             case _: ()
 
     var block_ids: [i64] = []
     var succ_of: Dict<i64, [i64]> = {}
+    var ret_blocks: Dict<i64, bool> = {}
     var def_count: Dict<i64, i64> = {}
     var def_block: Dict<i64, i64> = {}
     var def_index: Dict<i64, i64> = {}
+    var def_sites_of: Dict<i64, [M6MirDef]> = {}
     var uses: Dict<i64, [M6MirUse]> = {}
     var copy_edges: [(i64, i64)] = []
     var alias_edges: [(i64, i64)] = []
     var freed_seeds: [i64] = []
     var const_ints: Dict<i64, i64> = {}
+    var const_str_locals: Dict<i64, bool> = {}
+    var prim_scalar_locals: Dict<i64, bool> = {}
+    var boxed_scalar_locals: Dict<i64, bool> = {}
 
     var cand_order: [i64] = []
+    var cand_in_order: Dict<i64, bool> = {}
     var cand_kind: Dict<i64, i64> = {}
     var class_agg_ops: Dict<i64, [i64]> = {}
     var option_payload_of: Dict<i64, i64> = {}
+    var option_variant_of: Dict<i64, i64> = {}
     var closure_fn_ptrs: Dict<i64, i64> = {}
 
     for block in func.blocks:
@@ -723,13 +1080,34 @@ fn mir_m6_drop_insertion_v1(
                     def_count[dest.id] = (def_count.get(dest.id) ?? 0) + 1
                     def_block[dest.id] = bid
                     def_index[dest.id] = idx
+                    var dkind: i64 = 0
+                    var cval: i64 = -1
                     match val_c:
-                        case MirConstValue.Int(iv): const_ints[dest.id] = iv
+                        case MirConstValue.Int(iv):
+                            const_ints[dest.id] = iv
+                            prim_scalar_locals[dest.id] = true
+                            if iv == 0 or iv == 3:
+                                dkind = 1
+                                cval = iv
+                        case MirConstValue.Float(_) | MirConstValue.Bool(_):
+                            prim_scalar_locals[dest.id] = true
+                        case MirConstValue.Zero:
+                            prim_scalar_locals[dest.id] = true
+                            dkind = 1
+                            cval = 0
+                        case MirConstValue.Str(_):
+                            const_str_locals[dest.id] = true
                         case _: ()
+                    def_sites_of = m6_record_def(def_sites_of, dest.id, M6MirDef(
+                        block_id: bid, index: idx, kind: dkind, src_id: -1, const_val: cval,
+                        callee: "", is_rt: false, arg0: -1, arg2: -1, agg_sym: -1))
                 case Copy(dest, src):
                     def_count[dest.id] = (def_count.get(dest.id) ?? 0) + 1
                     def_block[dest.id] = bid
                     def_index[dest.id] = idx
+                    def_sites_of = m6_record_def(def_sites_of, dest.id, M6MirDef(
+                        block_id: bid, index: idx, kind: 2, src_id: src.id, const_val: -1,
+                        callee: "", is_rt: false, arg0: -1, arg2: -1, agg_sym: -1))
                     copy_edges.push((dest.id, src.id))
                     alias_edges.push((dest.id, src.id))
                     uses = m6_record_use(uses, src.id, M6MirUse(
@@ -741,6 +1119,9 @@ fn mir_m6_drop_insertion_v1(
                     def_count[dest.id] = (def_count.get(dest.id) ?? 0) + 1
                     def_block[dest.id] = bid
                     def_index[dest.id] = idx
+                    def_sites_of = m6_record_def(def_sites_of, dest.id, M6MirDef(
+                        block_id: bid, index: idx, kind: 2, src_id: src.id, const_val: -1,
+                        callee: "", is_rt: false, arg0: -1, arg2: -1, agg_sym: -1))
                     copy_edges.push((dest.id, src.id))
                     alias_edges.push((dest.id, src.id))
                     uses = m6_record_use(uses, src.id, M6MirUse(
@@ -753,6 +1134,16 @@ fn mir_m6_drop_insertion_v1(
                     def_block[dest.id] = bid
                     def_index[dest.id] = idx
                     val sid = m6_op_local(op)
+                    var dkind: i64 = if sid >= 0: 3 else: 0
+                    var cval: i64 = -1
+                    if sid < 0:
+                        val civ = m6_op_const_int(op, -1)
+                        if civ == 0 or civ == 3:
+                            dkind = 1
+                            cval = civ
+                    def_sites_of = m6_record_def(def_sites_of, dest.id, M6MirDef(
+                        block_id: bid, index: idx, kind: dkind, src_id: sid, const_val: cval,
+                        callee: "", is_rt: false, arg0: -1, arg2: -1, agg_sym: -1))
                     if sid >= 0:
                         copy_edges.push((dest.id, sid))
                         alias_edges.push((dest.id, sid))
@@ -765,6 +1156,9 @@ fn mir_m6_drop_insertion_v1(
                     def_count[dest.id] = (def_count.get(dest.id) ?? 0) + 1
                     def_block[dest.id] = bid
                     def_index[dest.id] = idx
+                    def_sites_of = m6_record_def(def_sites_of, dest.id, M6MirDef(
+                        block_id: bid, index: idx, kind: 0, src_id: -1, const_val: -1,
+                        callee: "", is_rt: false, arg0: -1, arg2: -1, agg_sym: -1))
                     val lid = m6_op_local(l)
                     val rid = m6_op_local(r)
                     var bop_pure_scalar = true
@@ -775,6 +1169,8 @@ fn mir_m6_drop_insertion_v1(
                         case MirBinOp.BitOr:
                             bop_pure_scalar = false
                         case _: ()
+                    if bop_pure_scalar:
+                        prim_scalar_locals[dest.id] = true
                     for xid in [lid, rid]:
                         uses = m6_record_use(uses, xid, M6MirUse(
                             block_id: bid, index: idx, def_id: dest.id, callee: "", is_runtime: false,
@@ -785,6 +1181,10 @@ fn mir_m6_drop_insertion_v1(
                     def_count[dest.id] = (def_count.get(dest.id) ?? 0) + 1
                     def_block[dest.id] = bid
                     def_index[dest.id] = idx
+                    prim_scalar_locals[dest.id] = true
+                    def_sites_of = m6_record_def(def_sites_of, dest.id, M6MirDef(
+                        block_id: bid, index: idx, kind: 0, src_id: -1, const_val: -1,
+                        callee: "", is_rt: false, arg0: -1, arg2: -1, agg_sym: -1))
                     for xid in [m6_op_local(l), m6_op_local(r)]:
                         uses = m6_record_use(uses, xid, M6MirUse(
                             block_id: bid, index: idx, def_id: dest.id, callee: "", is_runtime: false,
@@ -795,6 +1195,10 @@ fn mir_m6_drop_insertion_v1(
                     def_count[dest.id] = (def_count.get(dest.id) ?? 0) + 1
                     def_block[dest.id] = bid
                     def_index[dest.id] = idx
+                    prim_scalar_locals[dest.id] = true
+                    def_sites_of = m6_record_def(def_sites_of, dest.id, M6MirDef(
+                        block_id: bid, index: idx, kind: 0, src_id: -1, const_val: -1,
+                        callee: "", is_rt: false, arg0: -1, arg2: -1, agg_sym: -1))
                     uses = m6_record_use(uses, m6_op_local(o), M6MirUse(
                         block_id: bid, index: idx, def_id: dest.id, callee: "", is_runtime: false,
                         is_copy: false, is_cast: false, is_get_field: false, is_set_field_base: false,
@@ -804,10 +1208,16 @@ fn mir_m6_drop_insertion_v1(
                     def_count[dest.id] = (def_count.get(dest.id) ?? 0) + 1
                     def_block[dest.id] = bid
                     def_index[dest.id] = idx
+                    def_sites_of = m6_record_def(def_sites_of, dest.id, M6MirDef(
+                        block_id: bid, index: idx, kind: 0, src_id: -1, const_val: -1,
+                        callee: "", is_rt: false, arg0: -1, arg2: -1, agg_sym: -1))
                 case Load(dest, ptr):
                     def_count[dest.id] = (def_count.get(dest.id) ?? 0) + 1
                     def_block[dest.id] = bid
                     def_index[dest.id] = idx
+                    def_sites_of = m6_record_def(def_sites_of, dest.id, M6MirDef(
+                        block_id: bid, index: idx, kind: 0, src_id: -1, const_val: -1,
+                        callee: "", is_rt: false, arg0: -1, arg2: -1, agg_sym: -1))
                     uses = m6_record_use(uses, m6_op_local(ptr), M6MirUse(
                         block_id: bid, index: idx, def_id: dest.id, callee: "", is_runtime: false,
                         is_copy: false, is_cast: false, is_get_field: false, is_set_field_base: false,
@@ -830,6 +1240,9 @@ fn mir_m6_drop_insertion_v1(
                     def_count[dest.id] = (def_count.get(dest.id) ?? 0) + 1
                     def_block[dest.id] = bid
                     def_index[dest.id] = idx
+                    def_sites_of = m6_record_def(def_sites_of, dest.id, M6MirDef(
+                        block_id: bid, index: idx, kind: 0, src_id: -1, const_val: -1,
+                        callee: "", is_rt: false, arg0: -1, arg2: -1, agg_sym: -1))
                     uses = m6_record_use(uses, m6_op_local(base), M6MirUse(
                         block_id: bid, index: idx, def_id: dest.id, callee: "", is_runtime: false,
                         is_copy: false, is_cast: false, is_get_field: true, is_set_field_base: false,
@@ -859,6 +1272,9 @@ fn mir_m6_drop_insertion_v1(
                     def_count[dest.id] = (def_count.get(dest.id) ?? 0) + 1
                     def_block[dest.id] = bid
                     def_index[dest.id] = idx
+                    def_sites_of = m6_record_def(def_sites_of, dest.id, M6MirDef(
+                        block_id: bid, index: idx, kind: 0, src_id: -1, const_val: -1,
+                        callee: "", is_rt: false, arg0: -1, arg2: -1, agg_sym: -1))
                     uses = m6_record_use(uses, m6_op_local(base), M6MirUse(
                         block_id: bid, index: idx, def_id: dest.id, callee: "", is_runtime: false,
                         is_copy: false, is_cast: false, is_get_field: false, is_set_field_base: false,
@@ -875,13 +1291,28 @@ fn mir_m6_drop_insertion_v1(
                     def_block[dest.id] = bid
                     def_index[dest.id] = idx
                     var is_cls_agg = false
+                    var agg_sym_id: i64 = -1
+                    var agg_dkind: i64 = 0
                     match agg_kind:
                         case AggregateKind.Struct(sym):
-                            if class_canonical_ids.contains(sym.id) and not non_var_locals.contains(dest.id):
-                                is_cls_agg = true
-                                cand_kind[dest.id] = M6_DROP_CLASS_OBJ
-                                cand_order.push(dest.id)
+                            agg_sym_id = sym.id
+                            agg_dkind = 4
+                            if not non_var_locals.contains(dest.id):
+                                if class_canonical_ids.contains(sym.id):
+                                    is_cls_agg = true
+                                    cand_kind[dest.id] = M6_DROP_CLASS_OBJ
+                                    if not cand_in_order.contains(dest.id):
+                                        cand_in_order[dest.id] = true
+                                        cand_order.push(dest.id)
+                                else:
+                                    cand_kind[dest.id] = M6_DROP_RECORD
+                                    if not cand_in_order.contains(dest.id):
+                                        cand_in_order[dest.id] = true
+                                        cand_order.push(dest.id)
                         case _: ()
+                    def_sites_of = m6_record_def(def_sites_of, dest.id, M6MirDef(
+                        block_id: bid, index: idx, kind: agg_dkind, src_id: -1, const_val: -1,
+                        callee: "", is_rt: false, arg0: -1, arg2: -1, agg_sym: agg_sym_id))
                     var op_ids: [i64] = []
                     var oi = 0
                     while oi < ops.len():
@@ -901,6 +1332,9 @@ fn mir_m6_drop_insertion_v1(
                         def_count[did] = (def_count.get(did) ?? 0) + 1
                         def_block[did] = bid
                         def_index[did] = idx
+                        def_sites_of = m6_record_def(def_sites_of, did, M6MirDef(
+                            block_id: bid, index: idx, kind: 0, src_id: -1, const_val: -1,
+                            callee: intr_name, is_rt: false, arg0: -1, arg2: -1, agg_sym: -1))
                     val is_bc = intr_name == "bounds_check"
                     var ai = 0
                     while ai < args.len():
@@ -916,6 +1350,9 @@ fn mir_m6_drop_insertion_v1(
                         def_count[did] = (def_count.get(did) ?? 0) + 1
                         def_block[did] = bid
                         def_index[did] = idx
+                        def_sites_of = m6_record_def(def_sites_of, did, M6MirDef(
+                            block_id: bid, index: idx, kind: 0, src_id: -1, const_val: -1,
+                            callee: "", is_rt: false, arg0: -1, arg2: -1, agg_sym: -1))
                     val pid = m6_op_local(ptr_op)
                     var ptr_in_args = false
                     for a in args:
@@ -945,12 +1382,25 @@ fn mir_m6_drop_insertion_v1(
                         ai = ai + 1
                 case Call(dest_opt, callee_op, args):
                     val did = m6_opt_dest_id(dest_opt)
+                    val cname = m6_op_callee_name(callee_op)
+                    val norm_cname = cname.replace("::", ".")
+                    val is_rt = callee_op.call_origin == MirCallOrigin.Runtime and m6_op_local(callee_op) < 0
+                    var call_arg0: i64 = -1
+                    var call_arg2: i64 = -1
+                    if is_rt and cname == "rt_enum_new" and args.len() == 3:
+                        var enum_id_val = m6_op_const_int(args[0], -1)
+                        val eid_loc = m6_op_local(args[0])
+                        if enum_id_val < 0 and eid_loc >= 0 and not non_var_locals.contains(eid_loc) and const_ints.contains(eid_loc):
+                            enum_id_val = const_ints[eid_loc]
+                        call_arg0 = enum_id_val
+                        call_arg2 = m6_op_local(args[2])
                     if did >= 0:
                         def_count[did] = (def_count.get(did) ?? 0) + 1
                         def_block[did] = bid
                         def_index[did] = idx
-                    val cname = m6_op_callee_name(callee_op)
-                    val is_rt = callee_op.call_origin == MirCallOrigin.Runtime and m6_op_local(callee_op) < 0
+                        def_sites_of = m6_record_def(def_sites_of, did, M6MirDef(
+                            block_id: bid, index: idx, kind: 5, src_id: -1, const_val: -1,
+                            callee: cname, is_rt: is_rt, arg0: call_arg0, arg2: call_arg2, agg_sym: -1))
                     val bare_leaf = m6_bare_callee_leaf_v1(cname)
                     if M6_SCOPE_HAZARD_FNS.contains(cname) or M6_SCOPE_HAZARD_FNS.contains(bare_leaf):
                         return func
@@ -963,6 +1413,11 @@ fn mir_m6_drop_insertion_v1(
                         val clo_arg = m6_op_local(args[0])
                         if clo_arg >= 0:
                             closure_fn_ptrs[did] = clo_arg
+                    if is_rt and did >= 0:
+                        if cname == "rt_value_int" or cname == "rt_value_bool":
+                            prim_scalar_locals[did] = true
+                        elif cname == "rt_value_int_wide" or cname == "rt_value_u64_compact" or cname == "rt_value_float":
+                            boxed_scalar_locals[did] = true
                     if did >= 0 and not non_var_locals.contains(did):
                         if is_rt and cname == "rt_dict_new":
                             cand_kind[did] = M6_DROP_DICT_DEEP
@@ -982,18 +1437,30 @@ fn mir_m6_drop_insertion_v1(
                         elif not is_rt and m6_op_local(callee_op) < 0 and fresh_prim_array_links.contains(cname):
                             cand_kind[did] = M6_DROP_ARRAY_SHALLOW
                             cand_order.push(did)
+                        elif not is_rt and m6_op_local(callee_op) < 0 and fresh_struct_links.contains(norm_cname):
+                            cand_kind[did] = M6_DROP_RECORD
+                            cand_order.push(did)
+                        elif not is_rt and m6_op_local(callee_op) < 0 and fresh_class_links.contains(norm_cname):
+                            cand_kind[did] = M6_DROP_CLASS_OBJ
+                            cand_order.push(did)
+                        elif not is_rt and m6_op_local(callee_op) < 0 and fresh_option_struct_links.contains(norm_cname):
+                            cand_kind[did] = M6_DROP_OPTION_STRUCT
+                            cand_order.push(did)
+                        elif not is_rt and m6_op_local(callee_op) < 0 and fresh_option_links.contains(norm_cname):
+                            cand_kind[did] = M6_DROP_OPTION_BOX
+                            cand_order.push(did)
                         elif is_rt and (cname == "rt_closure_new" or cname == "rt_core_closure_new_native_i64_0_v1"):
                             cand_kind[did] = M6_DROP_CLOSURE
                             cand_order.push(did)
-                        elif is_rt and cname == "rt_enum_new" and args.len() == 3:
-                            var enum_id_val = m6_op_const_int(args[0], -1)
-                            val eid_loc = m6_op_local(args[0])
-                            if enum_id_val < 0 and eid_loc >= 0 and const_ints.contains(eid_loc):
-                                enum_id_val = const_ints[eid_loc]
-                            if enum_id_val == 1:
-                                cand_kind[did] = M6_DROP_OPTION_BOX
-                                cand_order.push(did)
-                                option_payload_of[did] = m6_op_local(args[2])
+                        elif is_rt and cname == "rt_enum_new" and args.len() == 3 and call_arg0 == 1:
+                            cand_kind[did] = M6_DROP_OPTION_BOX
+                            cand_order.push(did)
+                            option_payload_of[did] = call_arg2
+                            var var_val = m6_op_const_int(args[1], -1)
+                            val vid_loc = m6_op_local(args[1])
+                            if var_val < 0 and vid_loc >= 0 and not non_var_locals.contains(vid_loc) and const_ints.contains(vid_loc):
+                                var_val = const_ints[vid_loc]
+                            option_variant_of[did] = var_val
                     val cid_loc = m6_op_local(callee_op)
                     if cid_loc >= 0:
                         uses = m6_record_use(uses, cid_loc, M6MirUse(
@@ -1029,6 +1496,10 @@ fn mir_m6_drop_insertion_v1(
                     return func
             idx = idx + 1
 
+        match block.terminator:
+            case MirTerminator.Ret(_):
+                ret_blocks[bid] = true
+            case _: ()
         match m6_term_reads(block.terminator):
             case Some(treads):
                 for tr in treads:
@@ -1041,14 +1512,30 @@ fn mir_m6_drop_insertion_v1(
                 return func
         succ_of[bid] = m6_term_succs(block.terminator)
 
-    if cand_order.len() == 0:
-        return func
+    # Post-scan normalization: only upgrade Copy(dest, src) (`kind == 2`) to
+    # const_null_or_nil (`kind == 1`) once `def_count` is complete across ALL blocks
+    # (prevents nested-`if` merge blocks visited before arm continuations from
+    # misclassifying a multi-def join local as a constant 0/3).
+    var norm_def_sites_of: Dict<i64, [M6MirDef]> = {}
+    for did_k in def_sites_of.keys():
+        var ndefs: [M6MirDef] = []
+        for d in def_sites_of[did_k]:
+            if d.kind == 2 and d.src_id >= 0 and not non_var_locals.contains(d.src_id) and (def_count.get(d.src_id) ?? 0) == 1 and const_ints.contains(d.src_id):
+                val iv = const_ints[d.src_id]
+                if iv == 0 or iv == 3:
+                    ndefs.push(M6MirDef(
+                        block_id: d.block_id, index: d.index, kind: 1, src_id: d.src_id, const_val: iv,
+                        callee: d.callee, is_rt: d.is_rt, arg0: d.arg0, arg2: d.arg2, agg_sym: d.agg_sym))
+                    continue
+            ndefs.push(d)
+        norm_def_sites_of[did_k] = ndefs
+    def_sites_of = norm_def_sites_of
 
     var alias_src_of: Dict<i64, i64> = {}
     for aedge in alias_edges:
         val ad = aedge.0
         val asrc = aedge.1
-        if (def_count.get(ad) ?? 0) == 1 and asrc >= 0:
+        if not non_var_locals.contains(ad) and (def_count.get(ad) ?? 0) == 1 and asrc >= 0:
             alias_src_of[ad] = asrc
 
     # Propagate already_freed across copy/move/cast/bitcast/bitand edges in both directions.
@@ -1074,85 +1561,196 @@ fn mir_m6_drop_insertion_v1(
         if reachable.contains(bid) and m6_can_reach_from_succs(succ_of, bid, bid):
             in_cycle[bid] = true
 
-    # Pass 1: validate containers (CLASS_OBJ, OPTION_BOX, DICT, ARRAY_DEEP) first so
-    # child candidates stored solely into a dropped non-escaping container know whether
-    # their parent is dropped (or claims deep-free ownership over them).
+    # Pass 1: validate single-def containers and records first.
     var approved_kind: Dict<i64, i64> = {}
-    var approved_same_block_after: Dict<i64, i64> = {}
+    var approved_drop_block: Dict<i64, i64> = {}
+    var approved_drop_after: Dict<i64, i64> = {}
+    var approved_home: Dict<i64, i64> = {}
+    var approved_is_join: Dict<i64, bool> = {}
     var claimed_by_deep_parent: Dict<i64, bool> = {}
     var non_escaping_class_objs: Dict<i64, bool> = {}
     var non_escaping_option_boxes: Dict<i64, bool> = {}
 
-    # First check CLASS_OBJ and OPTION_BOX candidates.
-    for root in cand_order:
-        val kind = cand_kind.get(root) ?? M6_DROP_NONE
-        if (kind != M6_DROP_CLASS_OBJ and kind != M6_DROP_OPTION_BOX) or already_freed.contains(root) or (def_count.get(root) ?? 0) != 1:
-            continue
-        val home = def_block.get(root) ?? -1
-        if home < 0 or not reachable.contains(home):
-            continue
-        var aliases: [i64] = [root]
-        var alias_set: Dict<i64, bool> = {}
-        alias_set[root] = true
-        var ok = true
-        var all_same_block = true
-        var last_idx = def_index[root]
-        var ai = 0
-        while ai < aliases.len() and ok:
-            val cur = aliases[ai]
-            ai = ai + 1
-            for u in uses.get(cur) ?? []:
-                if u.block_id != home or u.index <= (def_index.get(cur) ?? -1):
-                    all_same_block = false
-                elif u.index > last_idx:
-                    last_idx = u.index
-                if u.is_term:
-                    ok = false
-                    break
-                if u.is_copy or u.is_cast:
-                    if u.def_id < 0 or (def_count.get(u.def_id) ?? 0) != 1:
-                        ok = false
-                        break
-                    if not alias_set.contains(u.def_id):
-                        alias_set[u.def_id] = true
-                        aliases.push(u.def_id)
-                elif kind == M6_DROP_CLASS_OBJ:
-                    if u.is_set_field_base:
-                        ()
-                    elif u.is_get_field:
-                        if not m6_borrowed_projection_ok(u.def_id, def_count, uses):
-                            ok = false
-                            break
-                        all_same_block = false
-                    elif not u.is_runtime and u.arg_pos == 0 and borrowing_self_callees.contains(u.callee.replace("::", ".")):
-                        # Make sure `cur` isn't also passed in args[1..]
-                        ()
-                    else:
-                        ok = false
-                        break
-                elif kind == M6_DROP_OPTION_BOX:
-                    if u.is_runtime and M6_OPTION_BORROW_FNS.contains(u.callee):
-                        ()
-                    elif u.is_runtime and (u.callee == "rt_enum_payload" or u.callee == "rt_unwrap_or_self"):
-                        if not m6_borrowed_projection_ok(u.def_id, def_count, uses):
-                            ok = false
-                            break
-                        all_same_block = false
-                    else:
-                        ok = false
-                        break
-        if ok:
-            if all_same_block:
-                approved_kind[root] = kind
-                approved_same_block_after[root] = last_idx
-                if kind == M6_DROP_CLASS_OBJ: non_escaping_class_objs[root] = true
-                if kind == M6_DROP_OPTION_BOX: non_escaping_option_boxes[root] = true
-            elif not in_cycle.contains(home):
-                approved_kind[root] = kind
-                if kind == M6_DROP_CLASS_OBJ: non_escaping_class_objs[root] = true
-                if kind == M6_DROP_OPTION_BOX: non_escaping_option_boxes[root] = true
+    # Pass 1a: CLASS_OBJ, OPTION_BOX, OPTION_STRUCT, and RECORD single-def candidates.
+    # Check OPTION_BOX / OPTION_STRUCT before RECORD so `Some(make_p(i))` claims its fresh record payload!
+    for pass_opt_first in [true, false]:
+        for root in cand_order:
+            val raw_kind = cand_kind.get(root) ?? M6_DROP_NONE
+            val is_opt_pass = raw_kind == M6_DROP_CLASS_OBJ or raw_kind == M6_DROP_OPTION_BOX or raw_kind == M6_DROP_OPTION_STRUCT
+            val is_rec_pass = raw_kind == M6_DROP_RECORD
+            if pass_opt_first and not is_opt_pass:
+                continue
+            if not pass_opt_first and not is_rec_pass:
+                continue
+            if already_freed.contains(root) or claimed_by_deep_parent.contains(root) or (def_count.get(root) ?? 0) != 1:
+                continue
+            val home = def_block.get(root) ?? -1
+            if home < 0 or not reachable.contains(home):
+                continue
+            val home_def_idx = def_index[root]
+            # Upgrade `rt_enum_new(1, 0, fresh_record)` -> `M6_DROP_OPTION_STRUCT` candidate!
+            var kind = raw_kind
+            var claimed_opt_payload: i64 = -1
+            if kind == M6_DROP_OPTION_BOX and option_payload_of.contains(root) and (option_variant_of.get(root) ?? -1) == 0:
+                val pay_id = option_payload_of[root]
+                val root_pay = m6_peel_single_use_chain(pay_id, alias_src_of, def_count, uses)
+                if root_pay >= 0 and (cand_kind.get(root_pay) ?? M6_DROP_NONE) == M6_DROP_RECORD and not already_freed.contains(root_pay) and not claimed_by_deep_parent.contains(root_pay) and (def_count.get(root_pay) ?? 0) == 1 and m6_child_fresh_for_site(root_pay, home, home_def_idx, def_block, def_index, dom, succ_of):
+                    kind = M6_DROP_OPTION_STRUCT
+                    claimed_opt_payload = root_pay
 
-    # Next check DICT and ARRAY_DEEP candidates (which may claim fresh array/string children).
+            var aliases: [i64] = [root]
+            var alias_set: Dict<i64, bool> = {}
+            alias_set[root] = true
+            var ok = true
+            var all_same_block = true
+            var last_idx = home_def_idx
+            var use_max_idx: Dict<i64, i64> = {}
+            var term_use_blocks: Dict<i64, bool> = {}
+            var home_use_before_def = false
+            var class_fields_all_borrowed = true
+            var opt_payload_borrowed_all = true
+            var opt_struct_payload_ok = true
+            var ai = 0
+            while ai < aliases.len() and ok:
+                val cur = aliases[ai]
+                ai = ai + 1
+                for u in uses.get(cur) ?? []:
+                    if u.block_id == home and u.index <= home_def_idx:
+                        home_use_before_def = true
+                    if u.block_id != home or u.index <= (def_index.get(cur) ?? -1):
+                        all_same_block = false
+                    elif u.index > last_idx:
+                        last_idx = u.index
+                    val prev_m = use_max_idx.get(u.block_id) ?? -1
+                    if u.index > prev_m:
+                        use_max_idx[u.block_id] = u.index
+                    if u.is_term:
+                        term_use_blocks[u.block_id] = true
+                        ok = false
+                        break
+                    if u.is_copy or u.is_cast:
+                        if u.def_id < 0 or (def_count.get(u.def_id) ?? 0) != 1:
+                            ok = false
+                            break
+                        if not alias_set.contains(u.def_id):
+                            alias_set[u.def_id] = true
+                            aliases.push(u.def_id)
+                    elif kind == M6_DROP_RECORD:
+                        if u.is_get_field:
+                            ()
+                        elif not u.is_runtime and m6_is_borrowing_arg(borrowing_params, u.callee, u.arg_pos):
+                            ()
+                        else:
+                            ok = false
+                            break
+                    elif kind == M6_DROP_CLASS_OBJ:
+                        if u.is_set_field_base:
+                            ()
+                        elif u.is_get_field:
+                            val (pok, psites) = m6_borrowed_projection_ok(u.def_id, home, def_count, def_sites_of, uses, dom, succ_of)
+                            if not pok:
+                                class_fields_all_borrowed = false
+                            else:
+                                for ps in psites:
+                                    val pb = ps.0
+                                    val pi = ps.1
+                                    if pb == home and pi <= home_def_idx:
+                                        home_use_before_def = true
+                                    if pb != home or pi <= u.index:
+                                        all_same_block = false
+                                    elif pi > last_idx:
+                                        last_idx = pi
+                                    val pm2 = use_max_idx.get(pb) ?? -1
+                                    if pi > pm2:
+                                        use_max_idx[pb] = pi
+                        elif not u.is_runtime and m6_is_borrowing_arg(borrowing_params, u.callee, u.arg_pos):
+                            # A borrowing callee may still return/stash an inner field of `h` (e.g. `h.xs`)
+                            # because `rsf_escape_scan_ex_v1` allows `HirExprKind.Field` reads; never free inner fields!
+                            class_fields_all_borrowed = false
+                        else:
+                            ok = false
+                            break
+                    elif kind == M6_DROP_OPTION_BOX:
+                        if u.is_runtime and M6_OPTION_BORROW_FNS.contains(u.callee):
+                            ()
+                        elif u.is_runtime and (u.callee == "rt_enum_payload" or u.callee == "rt_unwrap_or_self"):
+                            val (pok, psites) = m6_borrowed_projection_ok(u.def_id, home, def_count, def_sites_of, uses, dom, succ_of)
+                            if not pok:
+                                opt_payload_borrowed_all = false
+                            else:
+                                for ps in psites:
+                                    val pb = ps.0
+                                    val pi = ps.1
+                                    if pb == home and pi <= home_def_idx:
+                                        home_use_before_def = true
+                                    if pb != home or pi <= u.index:
+                                        all_same_block = false
+                                    elif pi > last_idx:
+                                        last_idx = pi
+                                    val pm2 = use_max_idx.get(pb) ?? -1
+                                    if pi > pm2:
+                                        use_max_idx[pb] = pi
+                        else:
+                            ok = false
+                            break
+                    elif kind == M6_DROP_OPTION_STRUCT:
+                        if u.is_runtime and M6_OPTION_BORROW_FNS.contains(u.callee):
+                            ()
+                        elif u.is_runtime and (u.callee == "rt_enum_payload" or u.callee == "rt_unwrap_or_self"):
+                            val (pok, psites) = m6_option_struct_payload_uses_ok(u.def_id, home, def_count, def_sites_of, uses, dom, succ_of, borrowing_params)
+                            if not pok:
+                                opt_struct_payload_ok = false
+                            else:
+                                for ps in psites:
+                                    val pb = ps.0
+                                    val pi = ps.1
+                                    if pb == home and pi <= home_def_idx:
+                                        home_use_before_def = true
+                                    if pb != home or pi <= home_def_idx:
+                                        all_same_block = false
+                                    elif pi > last_idx:
+                                        last_idx = pi
+                                    val pm2 = use_max_idx.get(pb) ?? -1
+                                    if pi > pm2:
+                                        use_max_idx[pb] = pi
+                        else:
+                            ok = false
+                            break
+            if ok:
+                var final_kind = kind
+                if final_kind == M6_DROP_OPTION_STRUCT and not opt_struct_payload_ok:
+                    # Payload escaped: downgrade to box-only release (never free escaped payload!).
+                    final_kind = M6_DROP_OPTION_BOX
+                    claimed_opt_payload = -1
+                    opt_payload_borrowed_all = false
+                if all_same_block and not home_use_before_def:
+                    approved_kind[root] = final_kind
+                    approved_home[root] = home
+                    approved_drop_block[root] = home
+                    approved_drop_after[root] = last_idx
+                    if final_kind == M6_DROP_CLASS_OBJ and class_fields_all_borrowed: non_escaping_class_objs[root] = true
+                    if final_kind == M6_DROP_OPTION_BOX and opt_payload_borrowed_all: non_escaping_option_boxes[root] = true
+                    if claimed_opt_payload >= 0: claimed_by_deep_parent[claimed_opt_payload] = true
+                else:
+                    val (dbid, dafter) = m6_find_loop_safe_drop_point(
+                        home, home_def_idx, use_max_idx, term_use_blocks, home_use_before_def,
+                        block_ids, reachable, dom, succ_of, in_cycle, ret_blocks)
+                    if dbid >= 0:
+                        approved_kind[root] = final_kind
+                        approved_home[root] = home
+                        approved_drop_block[root] = dbid
+                        approved_drop_after[root] = dafter
+                        if final_kind == M6_DROP_CLASS_OBJ and class_fields_all_borrowed: non_escaping_class_objs[root] = true
+                        if final_kind == M6_DROP_OPTION_BOX and opt_payload_borrowed_all: non_escaping_option_boxes[root] = true
+                        if claimed_opt_payload >= 0: claimed_by_deep_parent[claimed_opt_payload] = true
+                    elif not in_cycle.contains(home):
+                        approved_kind[root] = final_kind
+                        approved_home[root] = home
+                        if final_kind == M6_DROP_CLASS_OBJ and class_fields_all_borrowed: non_escaping_class_objs[root] = true
+                        if final_kind == M6_DROP_OPTION_BOX and opt_payload_borrowed_all: non_escaping_option_boxes[root] = true
+                        if claimed_opt_payload >= 0: claimed_by_deep_parent[claimed_opt_payload] = true
+
+    # Pass 1b: DICT and ARRAY_DEEP candidates (which may claim fresh array/string children).
     for root in cand_order:
         val kind = cand_kind.get(root) ?? M6_DROP_NONE
         if (kind != M6_DROP_DICT_DEEP and kind != M6_DROP_ARRAY_DEEP) or already_freed.contains(root) or (def_count.get(root) ?? 0) != 1:
@@ -1160,12 +1758,17 @@ fn mir_m6_drop_insertion_v1(
         val home = def_block.get(root) ?? -1
         if home < 0 or not reachable.contains(home):
             continue
+        val home_def_idx = def_index[root]
         var aliases: [i64] = [root]
         var alias_set: Dict<i64, bool> = {}
         alias_set[root] = true
         var ok = true
         var all_same_block = true
-        var last_idx = def_index[root]
+        var last_idx = home_def_idx
+        var use_max_idx: Dict<i64, i64> = {}
+        var term_use_blocks: Dict<i64, bool> = {}
+        var home_use_before_def = false
+        var held_in_class_obj = false
         var pushed_children: [i64] = []
         var saw_push = false
         var ai = 0
@@ -1173,11 +1776,17 @@ fn mir_m6_drop_insertion_v1(
             val cur = aliases[ai]
             ai = ai + 1
             for u in uses.get(cur) ?? []:
+                if u.block_id == home and u.index <= home_def_idx:
+                    home_use_before_def = true
                 if u.block_id != home or u.index <= (def_index.get(cur) ?? -1):
                     all_same_block = false
                 elif u.index > last_idx:
                     last_idx = u.index
+                val prev_m = use_max_idx.get(u.block_id) ?? -1
+                if u.index > prev_m:
+                    use_max_idx[u.block_id] = u.index
                 if u.is_term:
+                    term_use_blocks[u.block_id] = true
                     ok = false
                     break
                 if u.is_copy or u.is_cast:
@@ -1189,16 +1798,29 @@ fn mir_m6_drop_insertion_v1(
                         aliases.push(u.def_id)
                 elif u.agg_dest >= 0 and non_escaping_class_objs.contains(u.agg_dest):
                     all_same_block = false
+                    held_in_class_obj = true
                 elif kind == M6_DROP_DICT_DEEP:
                     if u.is_runtime and (u.callee == "rt_dict_len" or u.callee == "rt_len" or u.callee == "rt_dict_contains" or u.callee == "rt_dict_clear") and u.arg_pos == 0:
                         ()
                     elif u.is_runtime and u.callee == "rt_dict_set" and u.arg_pos == 0:
                         ()
                     elif u.is_runtime and u.callee == "rt_dict_get" and u.arg_pos == 0:
-                        if not m6_borrowed_projection_ok(u.def_id, def_count, uses):
+                        val (pok, psites) = m6_borrowed_projection_ok(u.def_id, home, def_count, def_sites_of, uses, dom, succ_of)
+                        if not pok:
                             ok = false
                             break
-                        all_same_block = false
+                        for ps in psites:
+                            val pb = ps.0
+                            val pi = ps.1
+                            if pb == home and pi <= home_def_idx:
+                                home_use_before_def = true
+                            if pb != home or pi <= u.index:
+                                all_same_block = false
+                            elif pi > last_idx:
+                                last_idx = pi
+                            val pm2 = use_max_idx.get(pb) ?? -1
+                            if pi > pm2:
+                                use_max_idx[pb] = pi
                     else:
                         ok = false
                         break
@@ -1210,10 +1832,22 @@ fn mir_m6_drop_insertion_v1(
                     elif u.is_runtime and u.callee == "rt_array_push" and u.arg_pos == 0:
                         saw_push = true
                     elif u.is_runtime and u.callee == "rt_array_get" and u.arg_pos == 0:
-                        if not m6_borrowed_projection_ok(u.def_id, def_count, uses):
+                        val (pok, psites) = m6_borrowed_projection_ok(u.def_id, home, def_count, def_sites_of, uses, dom, succ_of)
+                        if not pok:
                             ok = false
                             break
-                        all_same_block = false
+                        for ps in psites:
+                            val pb = ps.0
+                            val pi = ps.1
+                            if pb == home and pi <= home_def_idx:
+                                home_use_before_def = true
+                            if pb != home or pi <= u.index:
+                                all_same_block = false
+                            elif pi > last_idx:
+                                last_idx = pi
+                            val pm2 = use_max_idx.get(pb) ?? -1
+                            if pi > pm2:
+                                use_max_idx[pb] = pi
                     else:
                         ok = false
                         break
@@ -1221,13 +1855,30 @@ fn mir_m6_drop_insertion_v1(
         if ok and kind == M6_DROP_ARRAY_DEEP:
             if not saw_push:
                 # Empty `[]` buffer only (e.g. `ring: []` on non-escaping class literal): shallow free!
-                if all_same_block:
+                if all_same_block and not held_in_class_obj and not home_use_before_def:
                     approved_kind[root] = M6_DROP_ARRAY_SHALLOW
-                    approved_same_block_after[root] = last_idx
+                    approved_home[root] = home
+                    approved_drop_block[root] = home
+                    approved_drop_after[root] = last_idx
+                elif not held_in_class_obj:
+                    val (dbid, dafter) = m6_find_loop_safe_drop_point(
+                        home, home_def_idx, use_max_idx, term_use_blocks, home_use_before_def,
+                        block_ids, reachable, dom, succ_of, in_cycle, ret_blocks)
+                    if dbid >= 0:
+                        approved_kind[root] = M6_DROP_ARRAY_SHALLOW
+                        approved_home[root] = home
+                        approved_drop_block[root] = dbid
+                        approved_drop_after[root] = dafter
+                    elif not in_cycle.contains(home):
+                        approved_kind[root] = M6_DROP_ARRAY_SHALLOW
+                        approved_home[root] = home
                 elif not in_cycle.contains(home):
                     approved_kind[root] = M6_DROP_ARRAY_SHALLOW
+                    approved_home[root] = home
                 continue
             for block in func.blocks:
+                val inst_bid = block.id.id
+                var inst_idx: i64 = 0
                 for inst in block.instructions:
                     match inst.kind:
                         case Call(_, callee_op, cargs):
@@ -1237,54 +1888,157 @@ fn mir_m6_drop_insertion_v1(
                                 if alias_set.contains(arr_arg):
                                     val root_elem = m6_peel_single_use_chain(elem_arg, alias_src_of, def_count, uses)
                                     val ek = if root_elem >= 0: cand_kind.get(root_elem) ?? M6_DROP_NONE else: M6_DROP_NONE
-                                    if root_elem < 0 or already_freed.contains(root_elem) or (def_count.get(root_elem) ?? 0) != 1 or (ek != M6_DROP_ARRAY_SHALLOW and ek != M6_DROP_ARRAY_SPLIT and ek != M6_DROP_STRING):
+                                    if root_elem < 0 or already_freed.contains(root_elem) or (def_count.get(root_elem) ?? 0) != 1 or (ek != M6_DROP_ARRAY_SHALLOW and ek != M6_DROP_ARRAY_SPLIT and ek != M6_DROP_STRING) or not m6_child_fresh_for_site(root_elem, inst_bid, inst_idx, def_block, def_index, dom, succ_of):
                                         ok = false
                                     else:
                                         pushed_children.push(root_elem)
                         case _: ()
+                    inst_idx = inst_idx + 1
         if ok and kind == M6_DROP_DICT_DEEP:
-            # Claim any fresh single-use array/string values stored directly via rt_dict_set(d, k, v)
+            # Verify EVERY rt_dict_set(d, k, v) key and value is either a claimed fresh single-use child,
+            # a provably primitive scalar, or a constant/literal key (including box_text_identity_v1
+            # literal diamond); otherwise fall back to M6_DROP_DICT_SHALLOW (rt_dict_clear + rt_dict_free_deep)
+            # so borrowed or loop-invariant keys/values (e.g. `obj.name`, outer `s`, reused key `k`) are NEVER freed!
             var all_values_deep_safe = true
             for block in func.blocks:
+                val inst_bid = block.id.id
+                var inst_idx: i64 = 0
                 for inst in block.instructions:
                     match inst.kind:
                         case Call(_, callee_op, cargs):
                             if callee_op.call_origin == MirCallOrigin.Runtime and m6_op_callee_name(callee_op) == "rt_dict_set" and cargs.len() == 3:
                                 val d_arg = m6_op_local(cargs[0])
-                                val v_arg = m6_op_local(cargs[2])
-                                if alias_set.contains(d_arg) and v_arg >= 0:
-                                    val root_v = m6_peel_single_use_chain(v_arg, alias_src_of, def_count, uses)
-                                    val vk = if root_v >= 0: cand_kind.get(root_v) ?? M6_DROP_NONE else: M6_DROP_NONE
-                                    if root_v >= 0 and (vk == M6_DROP_ARRAY_SHALLOW or vk == M6_DROP_ARRAY_SPLIT or vk == M6_DROP_STRING) and not already_freed.contains(root_v) and (def_count.get(root_v) ?? 0) == 1:
-                                        pushed_children.push(root_v)
-                                    elif root_v < 0 or non_var_locals.contains(root_v) or non_var_locals.contains(v_arg):
-                                        # Value may outlive dict (e.g. shared arg/local): clear + shallow free dict!
+                                if alias_set.contains(d_arg):
+                                    # 1. Check value provenance (cargs[2]).
+                                    var v_ok = false
+                                    if m6_op_is_const_scalar(cargs[2]):
+                                        v_ok = true
+                                    else:
+                                        val v_arg = m6_op_local(cargs[2])
+                                        if v_arg >= 0:
+                                            val root_v = m6_peel_single_use_chain(v_arg, alias_src_of, def_count, uses)
+                                            val vk = if root_v >= 0: cand_kind.get(root_v) ?? M6_DROP_NONE else: M6_DROP_NONE
+                                            if root_v >= 0 and not non_var_locals.contains(root_v) and (vk == M6_DROP_ARRAY_SHALLOW or vk == M6_DROP_ARRAY_SPLIT or vk == M6_DROP_STRING) and not already_freed.contains(root_v) and not approved_kind.contains(root_v) and not claimed_by_deep_parent.contains(root_v) and (def_count.get(root_v) ?? 0) == 1 and m6_child_fresh_for_site(root_v, inst_bid, inst_idx, def_block, def_index, dom, succ_of):
+                                                pushed_children.push(root_v)
+                                                v_ok = true
+                                            elif root_v >= 0 and not non_var_locals.contains(root_v) and boxed_scalar_locals.contains(root_v) and (def_count.get(root_v) ?? 0) == 1 and m6_child_fresh_for_site(root_v, inst_bid, inst_idx, def_block, def_index, dom, succ_of):
+                                                v_ok = true
+                                            else:
+                                                val v_orig = m6_peel_alias_root_any_uses(v_arg, alias_src_of, def_count)
+                                                if v_orig >= 0 and not non_var_locals.contains(v_orig) and prim_scalar_locals.contains(v_orig) and (def_count.get(v_orig) ?? 0) == 1:
+                                                    v_ok = true
+                                    if not v_ok:
+                                        all_values_deep_safe = false
+
+                                    # 2. Check key provenance (cargs[1]).
+                                    var k_ok = false
+                                    if m6_op_is_const_scalar(cargs[1]) or m6_op_is_const_str(cargs[1]):
+                                        k_ok = true
+                                    else:
+                                        val k_arg = m6_op_local(cargs[1])
+                                        if k_arg >= 0:
+                                            val root_k = m6_peel_single_use_chain(k_arg, alias_src_of, def_count, uses)
+                                            val kk = if root_k >= 0: cand_kind.get(root_k) ?? M6_DROP_NONE else: M6_DROP_NONE
+                                            if root_k >= 0 and not non_var_locals.contains(root_k) and kk == M6_DROP_STRING and not already_freed.contains(root_k) and not approved_kind.contains(root_k) and not claimed_by_deep_parent.contains(root_k) and (def_count.get(root_k) ?? 0) == 1 and m6_child_fresh_for_site(root_k, inst_bid, inst_idx, def_block, def_index, dom, succ_of):
+                                                pushed_children.push(root_k)
+                                                k_ok = true
+                                            elif root_k >= 0 and not non_var_locals.contains(root_k) and boxed_scalar_locals.contains(root_k) and (def_count.get(root_k) ?? 0) == 1 and m6_child_fresh_for_site(root_k, inst_bid, inst_idx, def_block, def_index, dom, succ_of):
+                                                k_ok = true
+                                            else:
+                                                val k_orig = m6_peel_alias_root_any_uses(k_arg, alias_src_of, def_count)
+                                                if k_orig >= 0 and not non_var_locals.contains(k_orig) and (prim_scalar_locals.contains(k_orig) or const_str_locals.contains(k_orig)) and (def_count.get(k_orig) ?? 0) == 1:
+                                                    k_ok = true
+                                                elif not non_var_locals.contains(k_arg) and (uses.get(k_arg) ?? []).len() == 1:
+                                                    # Recognize `box_text_identity_v1` merge local for a Const(Str) literal key:
+                                                    # every def of `k_arg` is either a dynamically fresh single-use `M6_DROP_STRING`
+                                                    # or an alias of a `Const(Str)` literal, and every loop cycle revisits `kdef_blocks`.
+                                                    val kdefs = def_sites_of.get(k_arg) ?? []
+                                                    if kdefs.len() >= 1:
+                                                        var all_kdefs_lit = true
+                                                        var k_claimed_arms: [i64] = []
+                                                        var kdef_blocks: Dict<i64, bool> = {}
+                                                        for kd in kdefs:
+                                                            kdef_blocks[kd.block_id] = true
+                                                            if (kd.kind == 2 or kd.kind == 3) and kd.src_id >= 0:
+                                                                val k_arm_single = m6_peel_single_use_chain(kd.src_id, alias_src_of, def_count, uses)
+                                                                if k_arm_single >= 0 and not non_var_locals.contains(k_arm_single) and (cand_kind.get(k_arm_single) ?? M6_DROP_NONE) == M6_DROP_STRING and not already_freed.contains(k_arm_single) and not approved_kind.contains(k_arm_single) and not claimed_by_deep_parent.contains(k_arm_single) and (def_count.get(k_arm_single) ?? 0) == 1 and m6_child_fresh_for_site(k_arm_single, kd.block_id, kd.index, def_block, def_index, dom, succ_of):
+                                                                    k_claimed_arms.push(k_arm_single)
+                                                                else:
+                                                                    val k_arm_orig = m6_peel_alias_root_any_uses(kd.src_id, alias_src_of, def_count)
+                                                                    if not (k_arm_orig >= 0 and not non_var_locals.contains(k_arm_orig) and const_str_locals.contains(k_arm_orig) and (def_count.get(k_arm_orig) ?? 0) == 1):
+                                                                        all_kdefs_lit = false
+                                                                        break
+                                                            else:
+                                                                all_kdefs_lit = false
+                                                                break
+                                                        if all_kdefs_lit and not m6_can_reach_avoiding_set(succ_of, inst_bid, inst_bid, kdef_blocks):
+                                                            for kc in k_claimed_arms:
+                                                                pushed_children.push(kc)
+                                                            k_ok = true
+                                    if not k_ok:
                                         all_values_deep_safe = false
                         case _: ()
+                    inst_idx = inst_idx + 1
             val chosen_dict_kind = if all_values_deep_safe: M6_DROP_DICT_DEEP else: M6_DROP_DICT_SHALLOW
-            if all_same_block:
+            var dict_placed = false
+            if all_same_block and not held_in_class_obj and not home_use_before_def:
                 approved_kind[root] = chosen_dict_kind
-                approved_same_block_after[root] = last_idx
-                if chosen_dict_kind == M6_DROP_DICT_DEEP:
-                    for ch in pushed_children:
-                        claimed_by_deep_parent[ch] = true
+                approved_home[root] = home
+                approved_drop_block[root] = home
+                approved_drop_after[root] = last_idx
+                dict_placed = true
+            elif not held_in_class_obj:
+                val (dbid, dafter) = m6_find_loop_safe_drop_point(
+                    home, home_def_idx, use_max_idx, term_use_blocks, home_use_before_def,
+                    block_ids, reachable, dom, succ_of, in_cycle, ret_blocks)
+                if dbid >= 0:
+                    approved_kind[root] = chosen_dict_kind
+                    approved_home[root] = home
+                    approved_drop_block[root] = dbid
+                    approved_drop_after[root] = dafter
+                    dict_placed = true
+                elif not in_cycle.contains(home):
+                    approved_kind[root] = chosen_dict_kind
+                    approved_home[root] = home
+                    dict_placed = true
             elif not in_cycle.contains(home):
                 approved_kind[root] = chosen_dict_kind
-                if chosen_dict_kind == M6_DROP_DICT_DEEP:
-                    for ch in pushed_children:
-                        claimed_by_deep_parent[ch] = true
-        elif ok and kind == M6_DROP_ARRAY_DEEP:
-            if all_same_block:
-                approved_kind[root] = M6_DROP_ARRAY_DEEP
-                approved_same_block_after[root] = last_idx
+                approved_home[root] = home
+                dict_placed = true
+            if dict_placed and chosen_dict_kind == M6_DROP_DICT_DEEP:
                 for ch in pushed_children:
                     claimed_by_deep_parent[ch] = true
+        elif ok and kind == M6_DROP_ARRAY_DEEP:
+            var arr_placed = false
+            if all_same_block and not held_in_class_obj and not home_use_before_def:
+                approved_kind[root] = M6_DROP_ARRAY_DEEP
+                approved_home[root] = home
+                approved_drop_block[root] = home
+                approved_drop_after[root] = last_idx
+                arr_placed = true
+            elif not held_in_class_obj:
+                val (dbid, dafter) = m6_find_loop_safe_drop_point(
+                    home, home_def_idx, use_max_idx, term_use_blocks, home_use_before_def,
+                    block_ids, reachable, dom, succ_of, in_cycle, ret_blocks)
+                if dbid >= 0:
+                    approved_kind[root] = M6_DROP_ARRAY_DEEP
+                    approved_home[root] = home
+                    approved_drop_block[root] = dbid
+                    approved_drop_after[root] = dafter
+                    arr_placed = true
+                elif not in_cycle.contains(home):
+                    approved_kind[root] = M6_DROP_ARRAY_DEEP
+                    approved_home[root] = home
+                    arr_placed = true
             elif not in_cycle.contains(home):
                 approved_kind[root] = M6_DROP_ARRAY_DEEP
+                approved_home[root] = home
+                arr_placed = true
+            if arr_placed:
                 for ch in pushed_children:
                     claimed_by_deep_parent[ch] = true
 
-    # Finally check ARRAY_SHALLOW, ARRAY_SPLIT, CLOSURE, and container-held STRING candidates.
+    # Pass 1c: ARRAY_SHALLOW, ARRAY_SPLIT, CLOSURE, and container-held STRING candidates.
     for root in cand_order:
         val kind = cand_kind.get(root) ?? M6_DROP_NONE
         if (kind != M6_DROP_ARRAY_SHALLOW and kind != M6_DROP_ARRAY_SPLIT and kind != M6_DROP_CLOSURE and kind != M6_DROP_STRING) or already_freed.contains(root) or claimed_by_deep_parent.contains(root) or (def_count.get(root) ?? 0) != 1:
@@ -1292,28 +2046,36 @@ fn mir_m6_drop_insertion_v1(
         val home = def_block.get(root) ?? -1
         if home < 0 or not reachable.contains(home):
             continue
+        val home_def_idx = def_index[root]
         var aliases: [i64] = [root]
         var alias_set: Dict<i64, bool> = {}
         alias_set[root] = true
         var ok = true
         var all_same_block = true
-        var last_idx = def_index[root]
+        var last_idx = home_def_idx
+        var use_max_idx: Dict<i64, i64> = {}
+        var term_use_blocks: Dict<i64, bool> = {}
+        var home_use_before_def = false
         var held_in_container = false
         var ai = 0
         while ai < aliases.len() and ok:
             val cur = aliases[ai]
             ai = ai + 1
             for u in uses.get(cur) ?? []:
+                if u.block_id == home and u.index <= home_def_idx:
+                    home_use_before_def = true
                 if u.block_id != home or u.index <= (def_index.get(cur) ?? -1):
                     all_same_block = false
                 elif u.index > last_idx:
                     last_idx = u.index
+                val prev_m = use_max_idx.get(u.block_id) ?? -1
+                if u.index > prev_m:
+                    use_max_idx[u.block_id] = u.index
                 if u.is_term:
+                    term_use_blocks[u.block_id] = true
                     ok = false
                     break
                 if u.is_copy or u.is_cast:
-                    # Wait: what if `b = Copy t1` and later `b = Copy t3` (reassigned accumulator like `b = b + "cd".bytes()`)?
-                    # If `u.def_id` has `def_count == 2` in `home`, don't follow `u.def_id` unless all reads of `u.def_id` before its next def borrow; fail closed on multi-def unless proven below.
                     if u.def_id < 0 or (def_count.get(u.def_id) ?? 0) != 1:
                         ok = false
                         break
@@ -1334,22 +2096,23 @@ fn mir_m6_drop_insertion_v1(
                     elif kind == M6_DROP_ARRAY_SHALLOW and u.is_runtime and M6_ARRAY_INPLACE_PRIM_FNS.contains(u.callee) and u.arg_pos == 0:
                         ()
                     elif u.is_runtime and u.callee == "rt_array_get" and u.arg_pos == 0:
-                        if kind == M6_DROP_ARRAY_SPLIT and not m6_borrowed_projection_ok(u.def_id, def_count, uses):
-                            ok = false
-                            break
                         if kind == M6_DROP_ARRAY_SPLIT:
-                            # Ensure split array stays alive past last read of its borrowed element
-                            for pu in uses.get(u.def_id) ?? []:
-                                if pu.block_id != home or pu.index <= u.index:
+                            val (pok, psites) = m6_borrowed_projection_ok(u.def_id, home, def_count, def_sites_of, uses, dom, succ_of)
+                            if not pok:
+                                ok = false
+                                break
+                            for ps in psites:
+                                val pb = ps.0
+                                val pi = ps.1
+                                if pb == home and pi <= home_def_idx:
+                                    home_use_before_def = true
+                                if pb != home or pi <= u.index:
                                     all_same_block = false
-                                elif pu.index > last_idx:
-                                    last_idx = pu.index
-                                if pu.is_copy or (pu.is_runtime and pu.callee == "rt_interp_cstr"):
-                                    for ppu in uses.get(pu.def_id) ?? []:
-                                        if ppu.block_id != home or ppu.index <= pu.index:
-                                            all_same_block = false
-                                        elif ppu.index > last_idx:
-                                            last_idx = ppu.index
+                                elif pi > last_idx:
+                                    last_idx = pi
+                                val pm2 = use_max_idx.get(pb) ?? -1
+                                if pi > pm2:
+                                    use_max_idx[pb] = pi
                     else:
                         ok = false
                         break
@@ -1363,6 +2126,9 @@ fn mir_m6_drop_insertion_v1(
                                     all_same_block = false
                                 elif fpu.index > last_idx:
                                     last_idx = fpu.index
+                                val fpm = use_max_idx.get(fpu.block_id) ?? -1
+                                if fpu.index > fpm:
+                                    use_max_idx[fpu.block_id] = fpu.index
                                 if not fpu.is_call_indirect_callee:
                                     ok = false
                                     break
@@ -1373,68 +2139,481 @@ fn mir_m6_drop_insertion_v1(
                     if u.is_runtime and M6_TEXT_BORROW_FNS.contains(u.callee):
                         ()
                     elif u.is_runtime and u.callee == "rt_interp_cstr" and u.arg_count == 1:
-                        if not m6_borrowed_projection_ok(u.def_id, def_count, uses):
+                        val (pok, psites) = m6_borrowed_projection_ok(u.def_id, home, def_count, def_sites_of, uses, dom, succ_of)
+                        if not pok:
                             ok = false
                             break
-                        all_same_block = false
+                        for ps in psites:
+                            val pb = ps.0
+                            val pi = ps.1
+                            if pb == home and pi <= home_def_idx:
+                                home_use_before_def = true
+                            if pb != home or pi <= u.index:
+                                all_same_block = false
+                            elif pi > last_idx:
+                                last_idx = pi
+                            val pm2 = use_max_idx.get(pb) ?? -1
+                            if pi > pm2:
+                                use_max_idx[pb] = pi
                     else:
                         ok = false
                         break
         if ok and (kind != M6_DROP_STRING or held_in_container):
-            if all_same_block and not held_in_container:
+            if all_same_block and not held_in_container and not home_use_before_def:
                 approved_kind[root] = kind
-                approved_same_block_after[root] = last_idx
+                approved_home[root] = home
+                approved_drop_block[root] = home
+                approved_drop_after[root] = last_idx
+            elif not held_in_container:
+                val (dbid, dafter) = m6_find_loop_safe_drop_point(
+                    home, home_def_idx, use_max_idx, term_use_blocks, home_use_before_def,
+                    block_ids, reachable, dom, succ_of, in_cycle, ret_blocks)
+                if dbid >= 0:
+                    approved_kind[root] = kind
+                    approved_home[root] = home
+                    approved_drop_block[root] = dbid
+                    approved_drop_after[root] = dafter
+                elif not in_cycle.contains(home):
+                    approved_kind[root] = kind
+                    approved_home[root] = home
             elif not in_cycle.contains(home):
                 approved_kind[root] = kind
+                approved_home[root] = home
 
-    # Byte/prim array accumulator overwrite pattern (`var b = "ab".bytes(); b = b + "cd".bytes(); b.len()`):
-    # A LocalKind.Var `b` not in `already_freed` whose EVERY definition in `func` is `Copy/Move(src)` from a
-    # single-use `M6_DROP_ARRAY_SHALLOW` temp defined earlier in the same block, and whose EVERY read borrows
-    # (`M6_ARRAY_BORROW_FNS` / `M6_ARRAY_INPLACE_PRIM_FNS`), gets `rt_array_free(b)` before each re-assignment
-    # and before dominated `Ret`s (when its definitions are not inside a loop that outlives `Ret`, or before
-    # re-assignment inside a loop).
+    # Pass 2: Join-local candidates (`if` / `match` joins for RECORD, CLASS_OBJ, OPTION_BOX, OPTION_STRUCT).
+    var fresh_record_or_nil_joins: Dict<i64, [i64]> = {}
+    var fresh_record_or_nil_owner: Dict<i64, i64> = {}
+    var claimed_record_or_nil_joins: Dict<i64, bool> = {}
+    var fresh_join_kind: Dict<i64, i64> = {}
+    var fresh_join_merge: Dict<i64, i64> = {}
+    var fresh_join_roots: Dict<i64, [i64]> = {}
+    var join_cand_ids: [i64] = []
+    for l in func.locals:
+        val jid = l.id.id
+        if non_var_locals.contains(jid) or already_freed.contains(jid) or approved_kind.contains(jid):
+            continue
+        val jdefs = def_sites_of.get(jid) ?? []
+        if jdefs.len() >= 2:
+            join_cand_ids.push(jid)
+
+    # Phase J1: direct Record / Class / Option-Box / Option-Struct joins, plus inner Record-or-nil joins
+    # feeding `ensure_option_handle` (like `val p: Pt? = if c: make_p(i) else: nil`).
+    for join_phase in [1, 2]:
+        for jid in join_cand_ids:
+            if approved_kind.contains(jid) or fresh_record_or_nil_joins.contains(jid):
+                continue
+            val jdefs = def_sites_of.get(jid) ?? []
+            # Identify optional zero/nil init def that strictly dominates all other defs of `jid`.
+            var init_def_idx: i64 = -1
+            var di = 0
+            while di < jdefs.len():
+                val d = jdefs[di]
+                if d.kind == 1:
+                    var doms_all_others = true
+                    var dj = 0
+                    while dj < jdefs.len():
+                        if dj != di:
+                            val od = jdefs[dj]
+                            if od.block_id == d.block_id or not (dom.get(od.block_id) ?? {}).contains(d.block_id):
+                                doms_all_others = false
+                                break
+                        dj = dj + 1
+                    if doms_all_others:
+                        if init_def_idx >= 0:
+                            init_def_idx = -2
+                        else:
+                            init_def_idx = di
+                di = di + 1
+            if init_def_idx == -2:
+                continue
+
+            var arm_blocks: Dict<i64, bool> = {}
+            var arm_block_list: [i64] = []
+            var arm_roots: [i64] = []
+            var arm_rnil_ids: [i64] = []
+            var join_kind: i64 = M6_DROP_NONE
+            var saw_real_arm = false
+            var saw_nil_arm = false
+            var arms_ok = true
+            di = 0
+            while di < jdefs.len() and arms_ok:
+                if di == init_def_idx:
+                    di = di + 1
+                    continue
+                val d = jdefs[di]
+                if not reachable.contains(d.block_id):
+                    di = di + 1
+                    continue
+                if not arm_blocks.contains(d.block_id):
+                    arm_blocks[d.block_id] = true
+                    arm_block_list.push(d.block_id)
+                if d.kind == 1:
+                    saw_nil_arm = true
+                elif d.kind == 4:
+                    val ak = if class_canonical_ids.contains(d.agg_sym): M6_DROP_CLASS_OBJ else: M6_DROP_RECORD
+                    if join_kind == M6_DROP_NONE:
+                        join_kind = ak
+                    elif join_kind != ak:
+                        arms_ok = false
+                    saw_real_arm = true
+                elif d.kind == 5:
+                    val norm_c = d.callee.replace("::", ".")
+                    var ak = M6_DROP_NONE
+                    if d.is_rt and d.callee == "rt_enum_new" and d.arg0 == 1:
+                        ak = M6_DROP_OPTION_BOX
+                    elif not d.is_rt and fresh_struct_links.contains(norm_c):
+                        ak = M6_DROP_RECORD
+                    elif not d.is_rt and fresh_class_links.contains(norm_c):
+                        ak = M6_DROP_CLASS_OBJ
+                    elif not d.is_rt and fresh_option_struct_links.contains(norm_c):
+                        ak = M6_DROP_OPTION_STRUCT
+                    elif not d.is_rt and fresh_option_links.contains(norm_c):
+                        ak = M6_DROP_OPTION_BOX
+                    if ak == M6_DROP_NONE:
+                        arms_ok = false
+                    elif join_kind == M6_DROP_NONE:
+                        join_kind = ak
+                    elif join_kind != ak:
+                        arms_ok = false
+                    saw_real_arm = true
+                elif d.kind == 2 or d.kind == 3:
+                    val sid = d.src_id
+                    if join_phase == 2 and fresh_record_or_nil_joins.contains(sid) and not claimed_record_or_nil_joins.contains(sid) and (fresh_record_or_nil_owner.get(sid) ?? -1) == jid:
+                        if join_kind == M6_DROP_NONE:
+                            join_kind = M6_DROP_OPTION_STRUCT
+                        elif join_kind != M6_DROP_OPTION_STRUCT:
+                            arms_ok = false
+                        for ir in fresh_record_or_nil_joins[sid]:
+                            arm_roots.push(ir)
+                        arm_rnil_ids.push(sid)
+                        saw_real_arm = true
+                    else:
+                        val root_src = m6_peel_single_use_chain(sid, alias_src_of, def_count, uses)
+                        var sk = if root_src >= 0: cand_kind.get(root_src) ?? M6_DROP_NONE else: M6_DROP_NONE
+                        if join_phase == 2 and sk == M6_DROP_OPTION_BOX and root_src >= 0 and option_payload_of.contains(root_src):
+                            val pay_l = option_payload_of[root_src]
+                            val opt_var = option_variant_of.get(root_src) ?? -1
+                            if opt_var != 1 and fresh_record_or_nil_joins.contains(pay_l) and not claimed_record_or_nil_joins.contains(pay_l) and (fresh_record_or_nil_owner.get(pay_l) ?? -1) == jid:
+                                sk = M6_DROP_OPTION_STRUCT
+                                for ir in fresh_record_or_nil_joins[pay_l]:
+                                    arm_roots.push(ir)
+                                arm_rnil_ids.push(pay_l)
+                            elif opt_var == 0:
+                                val rpay = m6_peel_single_use_chain(pay_l, alias_src_of, def_count, uses)
+                                val enum_bid = def_block.get(root_src) ?? d.block_id
+                                val enum_idx = def_index.get(root_src) ?? d.index
+                                if rpay >= 0 and (cand_kind.get(rpay) ?? M6_DROP_NONE) == M6_DROP_RECORD and (def_count.get(rpay) ?? 0) == 1 and not already_freed.contains(rpay) and not approved_kind.contains(rpay) and not claimed_by_deep_parent.contains(rpay) and m6_child_fresh_for_site(rpay, enum_bid, enum_idx, def_block, def_index, dom, succ_of):
+                                    sk = M6_DROP_OPTION_STRUCT
+                                    arm_roots.push(rpay)
+                        val valid_sk = sk == M6_DROP_RECORD or sk == M6_DROP_CLASS_OBJ or sk == M6_DROP_OPTION_BOX or sk == M6_DROP_OPTION_STRUCT
+                        if root_src < 0 or not valid_sk or already_freed.contains(root_src) or approved_kind.contains(root_src) or claimed_by_deep_parent.contains(root_src) or (def_count.get(root_src) ?? 0) != 1 or (def_block.get(root_src) ?? -1) != d.block_id:
+                            arms_ok = false
+                        else:
+                            if join_kind == M6_DROP_NONE:
+                                join_kind = sk
+                            elif join_kind != sk:
+                                arms_ok = false
+                            arm_roots.push(root_src)
+                            saw_real_arm = true
+                else:
+                    arms_ok = false
+                di = di + 1
+            if not arms_ok or not saw_real_arm or arm_block_list.len() < 1:
+                continue
+            # Mutually-exclusive join invariant: no arm def may dominate another arm def
+            # (otherwise it is a sequentially-overwritten `var`, handled by Pass 3b, not a join!).
+            var arm_dom_conflict = false
+            var adi = 0
+            while adi < jdefs.len() and not arm_dom_conflict:
+                if adi != init_def_idx and reachable.contains(jdefs[adi].block_id):
+                    var adj = 0
+                    while adj < jdefs.len():
+                        if adj != adi and adj != init_def_idx and reachable.contains(jdefs[adj].block_id):
+                            if jdefs[adi].block_id == jdefs[adj].block_id or (dom.get(jdefs[adj].block_id) ?? {}).contains(jdefs[adi].block_id):
+                                arm_dom_conflict = true
+                                break
+                        adj = adj + 1
+                adi = adi + 1
+            if arm_dom_conflict:
+                continue
+            if join_phase == 1 and join_kind == M6_DROP_OPTION_STRUCT and not saw_real_arm:
+                continue
+
+            # Find deepest common dominator `b_entry` of all arm blocks.
+            var b_entry: i64 = -1
+            var b_entry_len: i64 = -1
+            val first_dom = dom.get(arm_block_list[0]) ?? {}
+            for cand_e in first_dom.keys():
+                var in_all_arms = true
+                var ai2 = 1
+                while ai2 < arm_block_list.len():
+                    if not (dom.get(arm_block_list[ai2]) ?? {}).contains(cand_e):
+                        in_all_arms = false
+                        break
+                    ai2 = ai2 + 1
+                if in_all_arms:
+                    val elen = (dom.get(cand_e) ?? {}).len()
+                    if elen > b_entry_len:
+                        b_entry = cand_e
+                        b_entry_len = elen
+            if b_entry < 0:
+                continue
+            if init_def_idx >= 0:
+                val init_bid = jdefs[init_def_idx].block_id
+                if not (dom.get(b_entry) ?? {}).contains(init_bid):
+                    continue
+
+            # Find shallowest merge block `merge_bid` strictly after all arms that dominates all uses of `jid`.
+            val juses = uses.get(jid) ?? []
+            if juses.len() == 0:
+                continue
+            var merge_bid: i64 = -1
+            var merge_dom_len: i64 = 999999
+            for mb in block_ids:
+                if not reachable.contains(mb) or arm_blocks.contains(mb) or mb == b_entry:
+                    continue
+                val mdom = dom.get(mb) ?? {}
+                if not mdom.contains(b_entry):
+                    continue
+                # Every read of `jid` must be dominated by `mb`.
+                var doms_all_uses = true
+                for ju in juses:
+                    if not (dom.get(ju.block_id) ?? {}).contains(mb):
+                        doms_all_uses = false
+                        break
+                if not doms_all_uses:
+                    continue
+                # No arm def may be reachable from `mb` without first looping through `b_entry`.
+                val after_m = m6_reachable_without(succ_of, mb, b_entry)
+                var arm_after_m = false
+                for ab in arm_block_list:
+                    if after_m.contains(ab):
+                        arm_after_m = true
+                        break
+                if arm_after_m:
+                    continue
+                # If there is no zero/nil init def, every path from `b_entry` to `mb` must visit an arm def.
+                if init_def_idx < 0:
+                    if m6_can_reach_avoiding_set(succ_of, b_entry, mb, arm_blocks):
+                        continue
+                val mlen = mdom.len()
+                if merge_bid < 0 or mlen < merge_dom_len:
+                    merge_bid = mb
+                    merge_dom_len = mlen
+            if merge_bid < 0:
+                continue
+
+            # Phase 1 special case: inner `Record-or-nil` join feeding `ensure_option_handle`
+            # (uses are ONLY `rt_enum_id`, `BinOp(Eq, jid, 3)`, at most one `Copy/Cast` to one outer local `out_jid`,
+            # and exactly one `rt_enum_new(1, 0, jid)` whose sole use copies/casts into that exact same `out_jid`).
+            if join_phase == 1 and join_kind == M6_DROP_RECORD and saw_nil_arm:
+                var only_option_wrap = true
+                var copy_count: i64 = 0
+                var copy_target: i64 = -1
+                var enum_new_count: i64 = 0
+                var enum_new_dest: i64 = -1
+                for ju in juses:
+                    if ju.is_runtime and ju.callee == "rt_enum_id":
+                        ()
+                    elif ju.is_pure_scalar_op:
+                        ()
+                    elif ju.is_copy or ju.is_cast:
+                        if copy_count >= 1 or ju.def_id < 0:
+                            only_option_wrap = false
+                            break
+                        copy_count = copy_count + 1
+                        copy_target = ju.def_id
+                    elif ju.is_runtime and ju.callee == "rt_enum_new" and ju.arg_pos == 2:
+                        if enum_new_count >= 1 or ju.def_id < 0 or (def_count.get(ju.def_id) ?? 0) != 1 or (cand_kind.get(ju.def_id) ?? M6_DROP_NONE) != M6_DROP_OPTION_BOX or (option_variant_of.get(ju.def_id) ?? -1) == 1:
+                            only_option_wrap = false
+                            break
+                        enum_new_count = enum_new_count + 1
+                        enum_new_dest = ju.def_id
+                    else:
+                        only_option_wrap = false
+                        break
+                if only_option_wrap and enum_new_count == 1 and copy_count <= 1:
+                    val euses = uses.get(enum_new_dest) ?? []
+                    if euses.len() == 1:
+                        val eu = euses[0]
+                        if (eu.is_copy or eu.is_cast) and eu.def_id >= 0 and (copy_count == 0 or eu.def_id == copy_target):
+                            fresh_record_or_nil_joins[jid] = arm_roots
+                            fresh_record_or_nil_owner[jid] = eu.def_id
+                            continue
+
+            # Record valid fresh join even if its consumer is a multi-def `var` overwrite in Pass 3b.
+            if join_kind == M6_DROP_RECORD or join_kind == M6_DROP_OPTION_BOX:
+                fresh_join_kind[jid] = join_kind
+                fresh_join_merge[jid] = merge_bid
+                fresh_join_roots[jid] = arm_roots
+
+            # Validate uses of join local `jid` starting from `home = merge_bid` (`home_def_idx = -1`).
+            var aliases: [i64] = [jid]
+            var alias_set: Dict<i64, bool> = {}
+            alias_set[jid] = true
+            var ok = true
+            var all_in_merge = true
+            var last_idx: i64 = -1
+            var use_max_idx: Dict<i64, i64> = {}
+            var term_use_blocks: Dict<i64, bool> = {}
+            var opt_struct_payload_ok = true
+            var ai = 0
+            while ai < aliases.len() and ok:
+                val cur = aliases[ai]
+                ai = ai + 1
+                for u in uses.get(cur) ?? []:
+                    if u.block_id != merge_bid:
+                        all_in_merge = false
+                    elif u.index > last_idx:
+                        last_idx = u.index
+                    val prev_m = use_max_idx.get(u.block_id) ?? -1
+                    if u.index > prev_m:
+                        use_max_idx[u.block_id] = u.index
+                    if u.is_term:
+                        term_use_blocks[u.block_id] = true
+                        ok = false
+                        break
+                    if u.is_copy or u.is_cast:
+                        if u.def_id < 0 or (def_count.get(u.def_id) ?? 0) != 1:
+                            ok = false
+                            break
+                        if not alias_set.contains(u.def_id):
+                            alias_set[u.def_id] = true
+                            aliases.push(u.def_id)
+                    elif join_kind == M6_DROP_RECORD:
+                        if u.is_get_field:
+                            ()
+                        elif not u.is_runtime and m6_is_borrowing_arg(borrowing_params, u.callee, u.arg_pos):
+                            ()
+                        else:
+                            ok = false
+                            break
+                    elif join_kind == M6_DROP_CLASS_OBJ:
+                        if u.is_set_field_base or u.is_get_field:
+                            ()
+                        elif not u.is_runtime and m6_is_borrowing_arg(borrowing_params, u.callee, u.arg_pos):
+                            ()
+                        else:
+                            ok = false
+                            break
+                    elif join_kind == M6_DROP_OPTION_BOX:
+                        if u.is_runtime and (M6_OPTION_BORROW_FNS.contains(u.callee) or u.callee == "rt_enum_payload" or u.callee == "rt_unwrap_or_self"):
+                            ()
+                        else:
+                            ok = false
+                            break
+                    elif join_kind == M6_DROP_OPTION_STRUCT:
+                        if u.is_runtime and M6_OPTION_BORROW_FNS.contains(u.callee):
+                            ()
+                        elif u.is_runtime and (u.callee == "rt_enum_payload" or u.callee == "rt_unwrap_or_self"):
+                            val (pok, psites) = m6_option_struct_payload_uses_ok(u.def_id, merge_bid, def_count, def_sites_of, uses, dom, succ_of, borrowing_params)
+                            if not pok:
+                                opt_struct_payload_ok = false
+                            else:
+                                for ps in psites:
+                                    val pb = ps.0
+                                    val pi = ps.1
+                                    if not (dom.get(pb) ?? {}).contains(merge_bid) or (pb == merge_bid and pi <= u.index):
+                                        opt_struct_payload_ok = false
+                                        break
+                                    if pb != merge_bid:
+                                        all_in_merge = false
+                                    elif pi > last_idx:
+                                        last_idx = pi
+                                    val pm2 = use_max_idx.get(pb) ?? -1
+                                    if pi > pm2:
+                                        use_max_idx[pb] = pi
+                        else:
+                            ok = false
+                            break
+            if ok:
+                var final_jkind = join_kind
+                if final_jkind == M6_DROP_OPTION_STRUCT and not opt_struct_payload_ok:
+                    final_jkind = M6_DROP_OPTION_BOX
+                var placed = false
+                if all_in_merge and last_idx >= 0:
+                    approved_kind[jid] = final_jkind
+                    approved_home[jid] = merge_bid
+                    approved_drop_block[jid] = merge_bid
+                    approved_drop_after[jid] = last_idx
+                    approved_is_join[jid] = true
+                    if not cand_in_order.contains(jid):
+                        cand_in_order[jid] = true
+                        cand_order.push(jid)
+                    placed = true
+                else:
+                    val (dbid, dafter) = m6_find_loop_safe_drop_point(
+                        merge_bid, -1, use_max_idx, term_use_blocks, false,
+                        block_ids, reachable, dom, succ_of, in_cycle, ret_blocks)
+                    if dbid >= 0:
+                        approved_kind[jid] = final_jkind
+                        approved_home[jid] = merge_bid
+                        approved_drop_block[jid] = dbid
+                        approved_drop_after[jid] = dafter
+                        approved_is_join[jid] = true
+                        if not cand_in_order.contains(jid):
+                            cand_in_order[jid] = true
+                            cand_order.push(jid)
+                        placed = true
+                    elif not in_cycle.contains(merge_bid):
+                        approved_kind[jid] = final_jkind
+                        approved_home[jid] = merge_bid
+                        approved_is_join[jid] = true
+                        if not cand_in_order.contains(jid):
+                            cand_in_order[jid] = true
+                            cand_order.push(jid)
+                        placed = true
+                if placed:
+                    for ar in arm_roots:
+                        claimed_by_deep_parent[ar] = true
+                    for rid in arm_rnil_ids:
+                        claimed_record_or_nil_joins[rid] = true
+
+    # Pass 3: Overwrite-release for mutable `LocalKind.Var` byte/prim arrays, records/units, and scalar Options.
     var accum_overwrite_frees: Dict<i64, Dict<i64, [i64]>> = {}
     var accum_exit_vars: [i64] = []
     var accum_var_home: Dict<i64, i64> = {}
+    # Mutable record / option overwrite-release (saves `old_tmp = vid` before write, releases `old_tmp` after if `old_tmp != vid`).
+    var val_ov_sites: Dict<i64, Dict<i64, [i64]>> = {}
+    var val_ov_kind: Dict<i64, i64> = {}
+    var val_ov_exit_vars: [i64] = []
+    var val_ov_home: Dict<i64, i64> = {}
+    var val_ov_loop_drop_block: Dict<i64, i64> = {}
+    var val_ov_loop_drop_after: Dict<i64, i64> = {}
+
     for l in func.locals:
         val vid = l.id.id
-        var is_var = false
-        match l.kind:
-            case LocalKind.Var: is_var = true
-            case _: ()
-        if not is_var or already_freed.contains(vid) or (def_count.get(vid) ?? 0) < 2:
+        if non_var_locals.contains(vid) or already_freed.contains(vid) or approved_kind.contains(vid) or (def_count.get(vid) ?? 0) < 2:
             continue
-        # Check every write to `vid` is Copy/Move from a single-use M6_DROP_ARRAY_SHALLOW in the same block
-        var var_ok = true
+        # 3a. Existing byte/prim array accumulator overwrite pattern (LocalKind.Var only).
+        var var_ok = var_locals.contains(vid)
         var first_bid: i64 = -1
         var write_sites: [(i64, i64)] = []
-        for block in func.blocks:
-            val bid = block.id.id
-            var seen_init_in_block = first_bid >= 0
-            var idx = 0
-            for inst in block.instructions:
-                match inst.kind:
-                    case Copy(dest, src) | Move(dest, src):
-                        if dest.id == vid:
-                            val root_src = m6_peel_single_use_chain(src.id, alias_src_of, def_count, uses)
-                            val sk = if root_src >= 0: cand_kind.get(root_src) ?? M6_DROP_NONE else: M6_DROP_NONE
-                            if root_src < 0 or sk != M6_DROP_ARRAY_SHALLOW or already_freed.contains(root_src) or approved_kind.contains(root_src) or (def_count.get(root_src) ?? 0) != 1 or (def_block.get(root_src) ?? -1) != bid:
-                                var_ok = false
-                            else:
-                                if first_bid < 0:
-                                    first_bid = bid
+        if var_ok:
+            for block in func.blocks:
+                val bid = block.id.id
+                var idx = 0
+                for inst in block.instructions:
+                    match inst.kind:
+                        case Copy(dest, src) | Move(dest, src):
+                            if dest.id == vid:
+                                val root_src = m6_peel_single_use_chain(src.id, alias_src_of, def_count, uses)
+                                val sk = if root_src >= 0: cand_kind.get(root_src) ?? M6_DROP_NONE else: M6_DROP_NONE
+                                if root_src < 0 or sk != M6_DROP_ARRAY_SHALLOW or already_freed.contains(root_src) or approved_kind.contains(root_src) or (def_count.get(root_src) ?? 0) != 1 or (def_block.get(root_src) ?? -1) != bid:
+                                    var_ok = false
                                 else:
-                                    write_sites.push((bid, idx))
-                                seen_init_in_block = true
-                    case _:
-                        # Any other write to `vid` disqualifies it
-                        match inst.kind:
-                            case Const(d, _, _) | BinOp(d, _, _, _) | CheckedBinOp(d, _, _, _) | UnaryOp(d, _, _) | Cast(d, _, _) | Bitcast(d, _, _) | Alloc(d, _) | Load(d, _) | GetField(d, _, _) | Aggregate(d, _, _) | GetElementPtr(d, _, _) | LoadGlobal(d, _) | GlobalAddr(d, _, _):
-                                if d.id == vid: var_ok = false
-                            case Call(d_opt, _, _) | CallIndirect(d_opt, _, _, _) | Intrinsic(d_opt, _, _):
-                                if m6_opt_dest_id(d_opt) == vid: var_ok = false
-                            case _: ()
-                idx = idx + 1
+                                    if first_bid < 0:
+                                        first_bid = bid
+                                    else:
+                                        write_sites.push((bid, idx))
+                        case _:
+                            match inst.kind:
+                                case Const(d, _, _) | BinOp(d, _, _, _) | CheckedBinOp(d, _, _, _) | UnaryOp(d, _, _) | Cast(d, _, _) | Bitcast(d, _, _) | Alloc(d, _) | Load(d, _) | GetField(d, _, _) | Aggregate(d, _, _) | GetElementPtr(d, _, _) | LoadGlobal(d, _) | GlobalAddr(d, _, _):
+                                    if d.id == vid: var_ok = false
+                                case Call(d_opt, _, _) | CallIndirect(d_opt, _, _, _) | Intrinsic(d_opt, _, _):
+                                    if m6_opt_dest_id(d_opt) == vid: var_ok = false
+                                case _: ()
+                    idx = idx + 1
         if var_ok and first_bid >= 0 and not in_cycle.contains(first_bid):
             for u in uses.get(vid) ?? []:
                 if u.is_term:
@@ -1460,15 +2639,228 @@ fn mir_m6_drop_insertion_v1(
                 accum_overwrite_frees[wbid] = by_idx
             accum_exit_vars.push(vid)
             accum_var_home[vid] = first_bid
+            continue
 
-    if approved_kind.len() == 0 and accum_exit_vars.len() == 0:
+        # 3b. Mutable Record/Unit or Option-Box overwrite-release pattern (`var r = Dist(0); r = Dist(r.value + 1)` / `var w: i64? = nil; w = ...`).
+        val vdefs = def_sites_of.get(vid) ?? []
+        if vdefs.len() < 2:
+            continue
+        # Find unique dominating initial definition `(init_bid, init_idx)`.
+        var init_di: i64 = -1
+        var di = 0
+        while di < vdefs.len():
+            val d = vdefs[di]
+            if reachable.contains(d.block_id):
+                var doms_all = true
+                var dj = 0
+                while dj < vdefs.len():
+                    if dj != di and reachable.contains(vdefs[dj].block_id):
+                        val od = vdefs[dj]
+                        if od.block_id == d.block_id:
+                            if od.index < d.index:
+                                doms_all = false
+                                break
+                        elif not (dom.get(od.block_id) ?? {}).contains(d.block_id):
+                            doms_all = false
+                            break
+                    dj = dj + 1
+                if doms_all:
+                    init_di = di
+                    break
+            di = di + 1
+        if init_di < 0:
+            continue
+        val init_bid = vdefs[init_di].block_id
+        val init_idx = vdefs[init_di].index
+
+        var ov_kind: i64 = M6_DROP_NONE
+        var saw_real_def = false
+        var ov_defs_ok = true
+        var ov_writes: [(i64, i64)] = []
+        var ov_claimed: [i64] = []
+        var write_indices_in_block: Dict<i64, [i64]> = {}
+        di = 0
+        while di < vdefs.len() and ov_defs_ok:
+            val d = vdefs[di]
+            if not reachable.contains(d.block_id):
+                di = di + 1
+                continue
+            var wlist = write_indices_in_block.get(d.block_id) ?? []
+            wlist.push(d.index)
+            write_indices_in_block[d.block_id] = wlist
+            if di != init_di:
+                ov_writes.push((d.block_id, d.index))
+            if d.kind == 1:
+                ()
+            elif d.kind == 4:
+                if class_canonical_ids.contains(d.agg_sym):
+                    ov_defs_ok = false
+                elif ov_kind == M6_DROP_NONE:
+                    ov_kind = M6_DROP_RECORD
+                elif ov_kind != M6_DROP_RECORD:
+                    ov_defs_ok = false
+                saw_real_def = true
+            elif d.kind == 5:
+                val norm_c = d.callee.replace("::", ".")
+                var dk = M6_DROP_NONE
+                if d.is_rt and d.callee == "rt_enum_new" and d.arg0 == 1:
+                    dk = M6_DROP_OPTION_BOX
+                elif not d.is_rt and fresh_struct_links.contains(norm_c):
+                    dk = M6_DROP_RECORD
+                elif not d.is_rt and fresh_option_links.contains(norm_c):
+                    dk = M6_DROP_OPTION_BOX
+                if dk == M6_DROP_NONE:
+                    ov_defs_ok = false
+                elif ov_kind == M6_DROP_NONE:
+                    ov_kind = dk
+                elif ov_kind != dk:
+                    ov_defs_ok = false
+                saw_real_def = true
+            elif d.kind == 2 or d.kind == 3:
+                val root_src = m6_peel_single_use_chain(d.src_id, alias_src_of, def_count, uses)
+                val sk = if root_src >= 0: cand_kind.get(root_src) ?? M6_DROP_NONE else: M6_DROP_NONE
+                val is_fresh_single = root_src >= 0 and (sk == M6_DROP_RECORD or sk == M6_DROP_OPTION_BOX) and not already_freed.contains(root_src) and not approved_kind.contains(root_src) and not claimed_by_deep_parent.contains(root_src) and (def_count.get(root_src) ?? 0) == 1 and (def_block.get(root_src) ?? -1) == d.block_id and (def_index.get(root_src) ?? -1) < d.index
+                val is_fresh_join = root_src >= 0 and fresh_join_kind.contains(root_src) and not already_freed.contains(root_src) and not approved_kind.contains(root_src) and (fresh_join_merge.get(root_src) ?? -1) == d.block_id
+                if is_fresh_single:
+                    if ov_kind == M6_DROP_NONE:
+                        ov_kind = sk
+                    elif ov_kind != sk:
+                        ov_defs_ok = false
+                    ov_claimed.push(root_src)
+                    saw_real_def = true
+                elif is_fresh_join:
+                    val fjk = fresh_join_kind[root_src]
+                    if ov_kind == M6_DROP_NONE:
+                        ov_kind = fjk
+                    elif ov_kind != fjk:
+                        ov_defs_ok = false
+                    for jr in fresh_join_roots.get(root_src) ?? []:
+                        ov_claimed.push(jr)
+                    saw_real_def = true
+                else:
+                    ov_defs_ok = false
+            else:
+                ov_defs_ok = false
+            di = di + 1
+        if not ov_defs_ok or not saw_real_def or ov_writes.len() == 0:
+            continue
+
+        # Verify every read of `vid` is non-escaping and never aliases past an overwrite.
+        var ov_uses_ok = true
+        var ov_use_max: Dict<i64, i64> = {}
+        var ov_term_blocks: Dict<i64, bool> = {}
+        var ov_use_before_init = false
+        for u in uses.get(vid) ?? []:
+            if u.block_id == init_bid and u.index <= init_idx:
+                ov_use_before_init = true
+            val prev_m = ov_use_max.get(u.block_id) ?? -1
+            if u.index > prev_m:
+                ov_use_max[u.block_id] = u.index
+            if u.is_term:
+                ov_term_blocks[u.block_id] = true
+                ov_uses_ok = false
+                break
+            if ov_kind == M6_DROP_RECORD:
+                if u.is_get_field:
+                    ()
+                elif not u.is_runtime and m6_is_borrowing_arg(borrowing_params, u.callee, u.arg_pos):
+                    ()
+                elif u.is_copy or u.is_cast:
+                    # Only allow a same-block single-def temp used strictly before any subsequent write to `vid`.
+                    val tid = u.def_id
+                    if tid < 0 or (def_count.get(tid) ?? 0) != 1:
+                        ov_uses_ok = false
+                        break
+                    var next_w: i64 = 999999999
+                    for wi2 in write_indices_in_block.get(u.block_id) ?? []:
+                        if wi2 > u.index and wi2 < next_w:
+                            next_w = wi2
+                    for tu in uses.get(tid) ?? []:
+                        if tu.block_id != u.block_id or tu.index <= u.index or tu.index >= next_w or tu.is_term:
+                            ov_uses_ok = false
+                            break
+                        val tpm = ov_use_max.get(tu.block_id) ?? -1
+                        if tu.index > tpm:
+                            ov_use_max[tu.block_id] = tu.index
+                        if not tu.is_get_field and not (not tu.is_runtime and m6_is_borrowing_arg(borrowing_params, tu.callee, tu.arg_pos)):
+                            ov_uses_ok = false
+                            break
+                    if not ov_uses_ok:
+                        break
+                else:
+                    ov_uses_ok = false
+                    break
+            elif ov_kind == M6_DROP_OPTION_BOX:
+                if u.is_runtime and (M6_OPTION_BORROW_FNS.contains(u.callee) or u.callee == "rt_enum_payload" or u.callee == "rt_unwrap_or_self"):
+                    ()
+                elif u.is_copy or u.is_cast:
+                    val tid = u.def_id
+                    if tid < 0 or (def_count.get(tid) ?? 0) != 1:
+                        ov_uses_ok = false
+                        break
+                    var next_w: i64 = 999999999
+                    for wi2 in write_indices_in_block.get(u.block_id) ?? []:
+                        if wi2 > u.index and wi2 < next_w:
+                            next_w = wi2
+                    for tu in uses.get(tid) ?? []:
+                        if tu.block_id != u.block_id or tu.index <= u.index or tu.index >= next_w or tu.is_term:
+                            ov_uses_ok = false
+                            break
+                        val tpm = ov_use_max.get(tu.block_id) ?? -1
+                        if tu.index > tpm:
+                            ov_use_max[tu.block_id] = tu.index
+                        if not (tu.is_runtime and (M6_OPTION_BORROW_FNS.contains(tu.callee) or tu.callee == "rt_enum_payload" or tu.callee == "rt_unwrap_or_self")):
+                            ov_uses_ok = false
+                            break
+                    if not ov_uses_ok:
+                        break
+                else:
+                    ov_uses_ok = false
+                    break
+        if not ov_uses_ok or ov_use_before_init:
+            continue
+        # Ensure we can also safely place the final exit drop of `vid`.
+        var ov_loop_dbid: i64 = -1
+        var ov_loop_dafter: i64 = -1
+        if in_cycle.contains(init_bid):
+            # Include all overwrite blocks in `ov_use_max` so final drop is after the last overwrite.
+            for ws in ov_writes:
+                val pm = ov_use_max.get(ws.0) ?? -1
+                if ws.1 > pm:
+                    ov_use_max[ws.0] = ws.1
+            val (dbid, dafter) = m6_find_loop_safe_drop_point(
+                init_bid, init_idx, ov_use_max, ov_term_blocks, ov_use_before_init,
+                block_ids, reachable, dom, succ_of, in_cycle, ret_blocks)
+            if dbid < 0:
+                continue
+            ov_loop_dbid = dbid
+            ov_loop_dafter = dafter
+        for cl in ov_claimed:
+            claimed_by_deep_parent[cl] = true
+        for ws in ov_writes:
+            val wbid = ws.0
+            val widx = ws.1
+            var by_idx = val_ov_sites.get(wbid) ?? {}
+            var lst = by_idx.get(widx) ?? []
+            lst.push(vid)
+            by_idx[widx] = lst
+            val_ov_sites[wbid] = by_idx
+        val_ov_kind[vid] = ov_kind
+        val_ov_home[vid] = init_bid
+        if ov_loop_dbid >= 0:
+            val_ov_loop_drop_block[vid] = ov_loop_dbid
+            val_ov_loop_drop_after[vid] = ov_loop_dafter
+        else:
+            val_ov_exit_vars.push(vid)
+
+    if approved_kind.len() == 0 and accum_exit_vars.len() == 0 and val_ov_kind.len() == 0:
         return func
 
-    # Allocate token locals for CLOSURE (`rt_closure_unscoped`) and CLASS_OBJ (`rt_object_unscoped`).
+    # Allocate token locals for single-def CLOSURE (`rt_closure_unscoped`) and CLASS_OBJ (`rt_object_unscoped`).
     var locals = func.locals
     var token_of: Dict<i64, LocalId> = {}
     for root in cand_order:
-        if approved_kind.contains(root):
+        if approved_kind.contains(root) and not approved_is_join.contains(root):
             val k = approved_kind[root]
             if k == M6_DROP_CLOSURE or k == M6_DROP_CLASS_OBJ:
                 val tok = LocalId(id: next_local_id)
@@ -1476,43 +2868,95 @@ fn mir_m6_drop_insertion_v1(
                 locals.push(MirLocal(id: tok, name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
                 token_of[root] = tok
 
-    # Helper to append drop sequence for `root` (creating small helper blocks only when conditional/loop needed,
-    # or straight-line runtime calls where runtime handles refusal!).
-    # Look:
-    # - `rt_array_free`, `rt_array_free_deep`, `rt_dict_free_deep`, `rt_enum_release_fresh`, `rt_closure_release_fresh`
-    #   ALL check their argument in C and safely return 0 on refusal!
-    # - Wait: for `M6_DROP_CLOSURE`, `rt_closure_release_fresh` checks `closure->transient_scope_id == 0` in C,
-    #   AND we only call it when `tok == 1` (`if tok == 1: rt_closure_release_fresh(root)`).
-    # - For `M6_DROP_CLASS_OBJ`, `rt_free` requires `if rt_object_release_ok(tok) == 1: rt_free((root & -8) as *i8)`.
-    # - For `M6_DROP_DICT_DEEP`, `if rt_dict_free_deep(root) == 0: rt_dict_clear(root); rt_dict_free_deep(root)`.
-    # - For `M6_DROP_ARRAY_SPLIT`, `if rt_array_free_deep(root) == 0: [loop rt_string_free(rt_array_get(root, i))]; rt_array_free(root)`.
-
-    # [S1] Reverse declaration order (LIFO) for exit drops.
+    # [S1] Reverse declaration order (LIFO) for exit drops (deduplicated defensively).
     var exit_roots: [i64] = []
+    var scheduled_roots: Dict<i64, bool> = {}
     var ri = cand_order.len() - 1
     while ri >= 0:
         val root = cand_order[ri]
-        if approved_kind.contains(root) and not approved_same_block_after.contains(root):
+        if approved_kind.contains(root) and not approved_drop_block.contains(root) and not scheduled_roots.contains(root):
+            scheduled_roots[root] = true
             exit_roots.push(root)
         ri = ri - 1
+
+    # Index scheduled drops per block: before inst 0 (`after == -1`) and after inst `idx` (`after >= 0`).
+    var before_block_drops: Dict<i64, [i64]> = {}
+    var after_inst_drops: Dict<i64, Dict<i64, [i64]>> = {}
+    ri = cand_order.len() - 1
+    while ri >= 0:
+        val root = cand_order[ri]
+        if approved_kind.contains(root) and approved_drop_block.contains(root) and not scheduled_roots.contains(root):
+            scheduled_roots[root] = true
+            val dbid = approved_drop_block[root]
+            val dafter = approved_drop_after.get(root) ?? -1
+            if dafter < 0:
+                var blst = before_block_drops.get(dbid) ?? []
+                blst.push(root)
+                before_block_drops[dbid] = blst
+            else:
+                var amap = after_inst_drops.get(dbid) ?? {}
+                var alst = amap.get(dafter) ?? []
+                alst.push(root)
+                amap[dafter] = alst
+                after_inst_drops[dbid] = amap
+        ri = ri - 1
+    # Also index loop-scoped overwrite-var final drops.
+    var before_block_ov_drops: Dict<i64, [i64]> = {}
+    var after_inst_ov_drops: Dict<i64, Dict<i64, [i64]>> = {}
+    for ovid in val_ov_loop_drop_block.keys():
+        val dbid = val_ov_loop_drop_block[ovid]
+        val dafter = val_ov_loop_drop_after.get(ovid) ?? -1
+        if dafter < 0:
+            var blst = before_block_ov_drops.get(dbid) ?? []
+            blst.push(ovid)
+            before_block_ov_drops[dbid] = blst
+        else:
+            var amap = after_inst_ov_drops.get(dbid) ?? {}
+            var alst = amap.get(dafter) ?? []
+            alst.push(ovid)
+            amap[dafter] = alst
+            after_inst_ov_drops[dbid] = amap
 
     var new_blocks: [MirBlock] = []
 
     for block in func.blocks:
         val bid = block.id.id
         val ov_map = accum_overwrite_frees.get(bid) ?? {}
-        # Collect same-block drops in `bid` keyed by `after_index`
-        var same_after: Dict<i64, [i64]> = {}
-        for root in cand_order:
-            if approved_same_block_after.contains(root) and (def_block.get(root) ?? -1) == bid:
-                val aidx = approved_same_block_after[root]
-                var lst = same_after.get(aidx) ?? []
-                lst.push(root)
-                same_after[aidx] = lst
+        val vov_map = val_ov_sites.get(bid) ?? {}
+        val same_after = after_inst_drops.get(bid) ?? {}
+        val same_after_ov = after_inst_ov_drops.get(bid) ?? {}
 
         var cur_bid = BlockId(id: bid)
         var cur_label = block.label
         var cur_insts: [MirInst] = []
+        val start_span = if block.instructions.len() > 0: block.instructions[0].span else: None
+
+        # Emit any loop-safe drops scheduled at the very start of `bid` (before inst 0).
+        for broot in before_block_drops.get(bid) ?? []:
+            val (next_b, next_l, next_is, next_lid, next_bid, added_bs, next_locs) = m6_append_drop_for_root(
+                broot, approved_kind[broot], token_of, cur_bid, cur_label, cur_insts,
+                next_local_id, max_block_id, locals, start_span)
+            cur_bid = next_b
+            cur_label = next_l
+            cur_insts = next_is
+            next_local_id = next_lid
+            max_block_id = next_bid
+            locals = next_locs
+            for ab in added_bs:
+                new_blocks.push(ab)
+        for bovid in before_block_ov_drops.get(bid) ?? []:
+            val (next_b, next_l, next_is, next_lid, next_bid, added_bs, next_locs) = m6_append_drop_for_root(
+                bovid, val_ov_kind[bovid], token_of, cur_bid, cur_label, cur_insts,
+                next_local_id, max_block_id, locals, start_span)
+            cur_bid = next_b
+            cur_label = next_l
+            cur_insts = next_is
+            next_local_id = next_lid
+            max_block_id = next_bid
+            locals = next_locs
+            for ab in added_bs:
+                new_blocks.push(ab)
+
         var idx = 0
         for inst in block.instructions:
             for ov_var in ov_map.get(idx) ?? []:
@@ -1539,8 +2983,53 @@ fn mir_m6_drop_insertion_v1(
                         cur_insts = []
                     else:
                         cur_insts.push(m6_rt_array_free_inst(LocalId(id: ov_var), inst.span))
+
+            # Save old value of any Record/Option overwrite var BEFORE `inst` overwrites it.
+            var saved_old_pairs: [(i64, i64)] = []
+            for vov_var in vov_map.get(idx) ?? []:
+                val old_tmp = LocalId(id: next_local_id)
+                next_local_id = next_local_id + 1
+                val vty = local_types.get(vov_var) ?? MirType.i64()
+                locals.push(MirLocal(id: old_tmp, name: None, type_: vty, kind: LocalKind.Temp, is_ghost: false))
+                cur_insts.push(MirInst(kind: MirInstKind.Copy(old_tmp, LocalId(id: vov_var)), span: inst.span))
+                saved_old_pairs.push((vov_var, old_tmp.id))
+
             cur_insts.push(inst)
-            # Emit creation token capture right after `root`'s defining instruction
+
+            # Release saved old Record/Option value AFTER `inst` if `old_tmp != new_val` (handles self-reassignment safely!).
+            for spair in saved_old_pairs:
+                val vov_var = spair.0
+                val old_id = spair.1
+                val ov_k = val_ov_kind[vov_var]
+                val old_w = LocalId(id: next_local_id)
+                val new_w = LocalId(id: next_local_id + 1)
+                val ne_loc = LocalId(id: next_local_id + 2)
+                next_local_id = next_local_id + 3
+                locals.push(MirLocal(id: old_w, name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
+                locals.push(MirLocal(id: new_w, name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
+                locals.push(MirLocal(id: ne_loc, name: None, type_: MirType.bool(), kind: LocalKind.Temp, is_ghost: false))
+                cur_insts.push(MirInst(kind: MirInstKind.Bitcast(old_w, mir_operand_copy(LocalId(id: old_id)), MirType.i64()), span: inst.span))
+                cur_insts.push(MirInst(kind: MirInstKind.Bitcast(new_w, mir_operand_copy(LocalId(id: vov_var)), MirType.i64()), span: inst.span))
+                cur_insts.push(MirInst(kind: MirInstKind.BinOp(ne_loc, MirBinOp.Ne, mir_operand_copy(old_w), mir_operand_copy(new_w)), span: inst.span))
+                val ov_free_bid = BlockId(id: max_block_id)
+                val ov_cont_bid = BlockId(id: max_block_id + 1)
+                max_block_id = max_block_id + 2
+                new_blocks.push(MirBlock(id: cur_bid, label: cur_label, instructions: cur_insts,
+                    terminator: MirTerminator.If(mir_operand_copy(ne_loc), ov_free_bid, ov_cont_bid)))
+                val (fb, fl, fis, flid, fbid, fadded, flocs) = m6_append_drop_for_root(
+                    old_id, ov_k, token_of, ov_free_bid, Some("m6_ov_val_free"), [],
+                    next_local_id, max_block_id, locals, inst.span)
+                next_local_id = flid
+                max_block_id = fbid
+                locals = flocs
+                for ab in fadded:
+                    new_blocks.push(ab)
+                new_blocks.push(MirBlock(id: fb, label: fl, instructions: fis, terminator: MirTerminator.Goto(ov_cont_bid)))
+                cur_bid = ov_cont_bid
+                cur_label = Some("m6_ov_val_cont")
+                cur_insts = []
+
+            # Emit creation token capture right after `root`'s defining instruction.
             var def_root: i64 = -1
             match inst.kind:
                 case Call(Some(d), _, _):
@@ -1556,16 +3045,41 @@ fn mir_m6_drop_insertion_v1(
                 if rk == M6_DROP_CLOSURE:
                     cur_insts.push(m6_rt_call_i64("rt_closure_unscoped", Some(tok_local), [mir_operand_copy(LocalId(id: def_root))], inst.span))
                 elif rk == M6_DROP_CLASS_OBJ:
+                    # Tag 1 required by rt_object_unscoped (`rt_core_is_heap` checks `(v & 7) == 1`).
                     val word_tmp = LocalId(id: next_local_id)
-                    next_local_id = next_local_id + 1
+                    val mask_m8 = LocalId(id: next_local_id + 1)
+                    val untag_tmp = LocalId(id: next_local_id + 2)
+                    val tag_one = LocalId(id: next_local_id + 3)
+                    val tagged_tmp = LocalId(id: next_local_id + 4)
+                    next_local_id = next_local_id + 5
                     locals.push(MirLocal(id: word_tmp, name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
+                    locals.push(MirLocal(id: mask_m8, name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
+                    locals.push(MirLocal(id: untag_tmp, name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
+                    locals.push(MirLocal(id: tag_one, name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
+                    locals.push(MirLocal(id: tagged_tmp, name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
                     cur_insts.push(MirInst(kind: MirInstKind.Bitcast(word_tmp, mir_operand_copy(LocalId(id: def_root)), MirType.i64()), span: inst.span))
-                    cur_insts.push(m6_rt_call_i64("rt_object_unscoped", Some(tok_local), [mir_operand_copy(word_tmp)], inst.span))
+                    cur_insts.push(MirInst(kind: MirInstKind.Const(mask_m8, MirConstValue.Int(-8), MirType.i64()), span: inst.span))
+                    cur_insts.push(MirInst(kind: MirInstKind.BinOp(untag_tmp, MirBinOp.BitAnd, mir_operand_copy(word_tmp), mir_operand_copy(mask_m8)), span: inst.span))
+                    cur_insts.push(MirInst(kind: MirInstKind.Const(tag_one, MirConstValue.Int(1), MirType.i64()), span: inst.span))
+                    cur_insts.push(MirInst(kind: MirInstKind.BinOp(tagged_tmp, MirBinOp.BitOr, mir_operand_copy(untag_tmp), mir_operand_copy(tag_one)), span: inst.span))
+                    cur_insts.push(m6_rt_call_i64("rt_object_unscoped", Some(tok_local), [mir_operand_copy(tagged_tmp)], inst.span))
 
-            # Emit any same-block drops scheduled right after `idx`
+            # Emit any drops scheduled right after `idx`.
             for sroot in same_after.get(idx) ?? []:
                 val (next_b, next_l, next_is, next_lid, next_bid, added_bs, next_locs) = m6_append_drop_for_root(
                     sroot, approved_kind[sroot], token_of, cur_bid, cur_label, cur_insts,
+                    next_local_id, max_block_id, locals, inst.span)
+                cur_bid = next_b
+                cur_label = next_l
+                cur_insts = next_is
+                next_local_id = next_lid
+                max_block_id = next_bid
+                locals = next_locs
+                for ab in added_bs:
+                    new_blocks.push(ab)
+            for sovid in same_after_ov.get(idx) ?? []:
+                val (next_b, next_l, next_is, next_lid, next_bid, added_bs, next_locs) = m6_append_drop_for_root(
+                    sovid, val_ov_kind[sovid], token_of, cur_bid, cur_label, cur_insts,
                     next_local_id, max_block_id, locals, inst.span)
                 cur_bid = next_b
                 cur_label = next_l
@@ -1592,8 +3106,25 @@ fn mir_m6_drop_insertion_v1(
                 if ahome >= 0 and dom_here.contains(ahome):
                     cur_insts.push(m6_rt_array_free_inst(LocalId(id: avid), end_span))
                 avi = avi - 1
+            var vvi = val_ov_exit_vars.len() - 1
+            while vvi >= 0:
+                val vvid = val_ov_exit_vars[vvi]
+                val vhome = val_ov_home.get(vvid) ?? -1
+                if vhome >= 0 and dom_here.contains(vhome):
+                    val (next_b, next_l, next_is, next_lid, next_bid, added_bs, next_locs) = m6_append_drop_for_root(
+                        vvid, val_ov_kind[vvid], token_of, cur_bid, cur_label, cur_insts,
+                        next_local_id, max_block_id, locals, end_span)
+                    cur_bid = next_b
+                    cur_label = next_l
+                    cur_insts = next_is
+                    next_local_id = next_lid
+                    max_block_id = next_bid
+                    locals = next_locs
+                    for ab in added_bs:
+                        new_blocks.push(ab)
+                vvi = vvi - 1
             for eroot in exit_roots:
-                val ehome = def_block.get(eroot) ?? -1
+                val ehome = approved_home.get(eroot) ?? (def_block.get(eroot) ?? -1)
                 if ehome >= 0 and dom_here.contains(ehome):
                     val (next_b, next_l, next_is, next_lid, next_bid, added_bs, next_locs) = m6_append_drop_for_root(
                         eroot, approved_kind[eroot], token_of, cur_bid, cur_label, cur_insts,
@@ -1610,6 +3141,78 @@ fn mir_m6_drop_insertion_v1(
         new_blocks.push(MirBlock(id: cur_bid, label: cur_label, instructions: cur_insts, terminator: block.terminator))
 
     MirFunction(..func, locals: locals, blocks: new_blocks)
+
+fn m6_rt_call_bool(name: text, dest: LocalId?, args: [MirOperand], span: Span?) -> MirInst:
+    var params: [MirType] = []
+    for _ in args:
+        params.push(MirType.i64())
+    val callee = MirOperand(kind: MirOperandKind.Const(
+        MirConstValue.Str(name),
+        MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: params, return_type: MirType.bool(), is_variadic: false)))
+    ), call_origin: MirCallOrigin.Runtime)
+    MirInst(kind: MirInstKind.Call(dest, callee, args), span: span)
+
+fn m6_append_guarded_rt_free(
+    root_local: LocalId,
+    cur_bid: BlockId,
+    cur_label: text?,
+    cur_insts: [MirInst],
+    next_local_id_in: i64,
+    max_block_id_in: i64,
+    locals_in: [MirLocal],
+    span: Span?,
+    label_prefix: text
+) -> (BlockId, text?, [MirInst], i64, i64, [MirBlock], [MirLocal]):
+    var insts = cur_insts
+    var next_lid = next_local_id_in
+    var next_bid = max_block_id_in
+    var locals = locals_in
+    var added: [MirBlock] = []
+    val free_ptr_ty = MirType.ptr(MirType(kind: MirTypeKind.I8), false)
+    val zero_loc = LocalId(id: next_lid)
+    val mask_m8 = LocalId(id: next_lid + 1)
+    val mask_6 = LocalId(id: next_lid + 2)
+    val word_loc = LocalId(id: next_lid + 3)
+    val untagged_loc = LocalId(id: next_lid + 4)
+    val spec_bits = LocalId(id: next_lid + 5)
+    val non_null = LocalId(id: next_lid + 6)
+    val tag_ok = LocalId(id: next_lid + 7)
+    val can_free = LocalId(id: next_lid + 8)
+    val ptr_loc = LocalId(id: next_lid + 9)
+    next_lid = next_lid + 10
+    locals.push(MirLocal(id: zero_loc, name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
+    locals.push(MirLocal(id: mask_m8, name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
+    locals.push(MirLocal(id: mask_6, name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
+    locals.push(MirLocal(id: word_loc, name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
+    locals.push(MirLocal(id: untagged_loc, name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
+    locals.push(MirLocal(id: spec_bits, name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
+    locals.push(MirLocal(id: non_null, name: None, type_: MirType.bool(), kind: LocalKind.Temp, is_ghost: false))
+    locals.push(MirLocal(id: tag_ok, name: None, type_: MirType.bool(), kind: LocalKind.Temp, is_ghost: false))
+    locals.push(MirLocal(id: can_free, name: None, type_: MirType.bool(), kind: LocalKind.Temp, is_ghost: false))
+    locals.push(MirLocal(id: ptr_loc, name: None, type_: free_ptr_ty, kind: LocalKind.Temp, is_ghost: false))
+
+    insts.push(MirInst(kind: MirInstKind.Const(zero_loc, MirConstValue.Int(0), MirType.i64()), span: span))
+    insts.push(MirInst(kind: MirInstKind.Const(mask_m8, MirConstValue.Int(-8), MirType.i64()), span: span))
+    insts.push(MirInst(kind: MirInstKind.Const(mask_6, MirConstValue.Int(6), MirType.i64()), span: span))
+    insts.push(MirInst(kind: MirInstKind.Bitcast(word_loc, mir_operand_copy(root_local), MirType.i64()), span: span))
+    insts.push(MirInst(kind: MirInstKind.BinOp(untagged_loc, MirBinOp.BitAnd, mir_operand_copy(word_loc), mir_operand_copy(mask_m8)), span: span))
+    insts.push(MirInst(kind: MirInstKind.BinOp(spec_bits, MirBinOp.BitAnd, mir_operand_copy(word_loc), mir_operand_copy(mask_6)), span: span))
+    insts.push(MirInst(kind: MirInstKind.BinOp(non_null, MirBinOp.Ne, mir_operand_copy(untagged_loc), mir_operand_copy(zero_loc)), span: span))
+    insts.push(MirInst(kind: MirInstKind.BinOp(tag_ok, MirBinOp.Eq, mir_operand_copy(spec_bits), mir_operand_copy(zero_loc)), span: span))
+    insts.push(MirInst(kind: MirInstKind.BinOp(can_free, MirBinOp.BitAnd, mir_operand_copy(non_null), mir_operand_copy(tag_ok)), span: span))
+
+    val free_bid = BlockId(id: next_bid)
+    val cont_bid = BlockId(id: next_bid + 1)
+    next_bid = next_bid + 2
+    added.push(MirBlock(id: cur_bid, label: cur_label, instructions: insts,
+        terminator: MirTerminator.If(mir_operand_copy(can_free), free_bid, cont_bid)))
+    val free_insts = [
+        MirInst(kind: MirInstKind.Cast(ptr_loc, mir_operand_copy(untagged_loc), free_ptr_ty), span: span),
+        m6_rt_free_ptr_inst(ptr_loc, span)
+    ]
+    added.push(MirBlock(id: free_bid, label: Some("{label_prefix}_drop"), instructions: free_insts,
+        terminator: MirTerminator.Goto(cont_bid)))
+    (cont_bid, Some("{label_prefix}_drop_done"), [], next_lid, next_bid, added, locals)
 
 fn m6_append_drop_for_root(
     root: i64,
@@ -1642,6 +3245,42 @@ fn m6_append_drop_for_root(
     if kind == M6_DROP_OPTION_BOX:
         insts.push(m6_rt_call_i64("rt_enum_release_fresh", no_dest, [mir_operand_copy(root_local)], span))
         return (cur_bid, cur_label, insts, next_lid, next_bid, added, locals)
+
+    if kind == M6_DROP_OPTION_STRUCT:
+        val pay_loc = LocalId(id: next_lid)
+        val eid_loc = LocalId(id: next_lid + 1)
+        val disc_loc = LocalId(id: next_lid + 2)
+        val has_pay = LocalId(id: next_lid + 3)
+        next_lid = next_lid + 4
+        locals.push(MirLocal(id: pay_loc, name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
+        locals.push(MirLocal(id: eid_loc, name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
+        locals.push(MirLocal(id: disc_loc, name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
+        locals.push(MirLocal(id: has_pay, name: None, type_: MirType.bool(), kind: LocalKind.Temp, is_ghost: false))
+        insts.push(m6_rt_call_i64("rt_enum_payload", Some(pay_loc), [mir_operand_copy(root_local)], span))
+        insts.push(MirInst(kind: MirInstKind.Const(eid_loc, MirConstValue.Int(1), MirType.i64()), span: span))
+        insts.push(MirInst(kind: MirInstKind.Const(disc_loc, MirConstValue.Int(0), MirType.i64()), span: span))
+        insts.push(m6_rt_call_bool("rt_enum_check_variant", Some(has_pay), [mir_operand_copy(root_local), mir_operand_copy(eid_loc), mir_operand_copy(disc_loc)], span))
+        insts.push(m6_rt_call_i64("rt_enum_release_fresh", no_dest, [mir_operand_copy(root_local)], span))
+        val pay_free_bid = BlockId(id: next_bid)
+        val cont_bid = BlockId(id: next_bid + 1)
+        next_bid = next_bid + 2
+        added.push(MirBlock(id: cur_bid, label: cur_label, instructions: insts,
+            terminator: MirTerminator.If(mir_operand_copy(has_pay), pay_free_bid, cont_bid)))
+        val (pb, pl, pis, plid, pbid, padded, plocs) = m6_append_guarded_rt_free(
+            pay_loc, pay_free_bid, Some("m6_opt_struct_pay"), [],
+            next_lid, next_bid, locals, span, "m6_opt_rec")
+        next_lid = plid
+        next_bid = pbid
+        locals = plocs
+        for ab in padded:
+            added.push(ab)
+        added.push(MirBlock(id: pb, label: pl, instructions: pis, terminator: MirTerminator.Goto(cont_bid)))
+        return (cont_bid, Some("m6_opt_struct_done"), [], next_lid, next_bid, added, locals)
+
+    if kind == M6_DROP_RECORD:
+        return m6_append_guarded_rt_free(
+            root_local, cur_bid, cur_label, insts,
+            next_lid, next_bid, locals, span, "m6_rec")
 
     if kind == M6_DROP_STRING:
         insts.push(m6_rt_call_i64("rt_string_free", no_dest, [mir_operand_copy(root_local)], span))
@@ -1757,27 +3396,40 @@ fn m6_append_drop_for_root(
         ], terminator: MirTerminator.Goto(cont_bid)))
         return (cont_bid, Some("m6_closure_drop_done"), [], next_lid, next_bid, added, locals)
 
+    if kind == M6_DROP_CLASS_OBJ and not token_of.contains(root):
+        return m6_append_guarded_rt_free(
+            root_local, cur_bid, cur_label, insts,
+            next_lid, next_bid, locals, span, "m6_class_join")
+
     if kind == M6_DROP_CLASS_OBJ and token_of.contains(root):
         val tok_loc = token_of[root]
         val ok_word = LocalId(id: next_lid)
         val zero_loc = LocalId(id: next_lid + 1)
         val one_loc = LocalId(id: next_lid + 2)
         val mask_loc = LocalId(id: next_lid + 3)
-        val word_loc = LocalId(id: next_lid + 4)
-        val untagged_loc = LocalId(id: next_lid + 5)
-        val non_null = LocalId(id: next_lid + 6)
-        val tok_ok = LocalId(id: next_lid + 7)
-        val can_free = LocalId(id: next_lid + 8)
-        val ptr_loc = LocalId(id: next_lid + 9)
-        next_lid = next_lid + 10
+        val mask_6 = LocalId(id: next_lid + 4)
+        val word_loc = LocalId(id: next_lid + 5)
+        val untagged_loc = LocalId(id: next_lid + 6)
+        val spec_bits = LocalId(id: next_lid + 7)
+        val non_null = LocalId(id: next_lid + 8)
+        val tag_ok = LocalId(id: next_lid + 9)
+        val ptr_ok = LocalId(id: next_lid + 10)
+        val tok_ok = LocalId(id: next_lid + 11)
+        val can_free = LocalId(id: next_lid + 12)
+        val ptr_loc = LocalId(id: next_lid + 13)
+        next_lid = next_lid + 14
         val free_ptr_ty = MirType.ptr(MirType(kind: MirTypeKind.I8), false)
         locals.push(MirLocal(id: ok_word, name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
         locals.push(MirLocal(id: zero_loc, name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
         locals.push(MirLocal(id: one_loc, name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
         locals.push(MirLocal(id: mask_loc, name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
+        locals.push(MirLocal(id: mask_6, name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
         locals.push(MirLocal(id: word_loc, name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
         locals.push(MirLocal(id: untagged_loc, name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
+        locals.push(MirLocal(id: spec_bits, name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
         locals.push(MirLocal(id: non_null, name: None, type_: MirType.bool(), kind: LocalKind.Temp, is_ghost: false))
+        locals.push(MirLocal(id: tag_ok, name: None, type_: MirType.bool(), kind: LocalKind.Temp, is_ghost: false))
+        locals.push(MirLocal(id: ptr_ok, name: None, type_: MirType.bool(), kind: LocalKind.Temp, is_ghost: false))
         locals.push(MirLocal(id: tok_ok, name: None, type_: MirType.bool(), kind: LocalKind.Temp, is_ghost: false))
         locals.push(MirLocal(id: can_free, name: None, type_: MirType.bool(), kind: LocalKind.Temp, is_ghost: false))
         locals.push(MirLocal(id: ptr_loc, name: None, type_: free_ptr_ty, kind: LocalKind.Temp, is_ghost: false))
@@ -1786,11 +3438,15 @@ fn m6_append_drop_for_root(
         insts.push(MirInst(kind: MirInstKind.Const(zero_loc, MirConstValue.Int(0), MirType.i64()), span: span))
         insts.push(MirInst(kind: MirInstKind.Const(one_loc, MirConstValue.Int(1), MirType.i64()), span: span))
         insts.push(MirInst(kind: MirInstKind.Const(mask_loc, MirConstValue.Int(-8), MirType.i64()), span: span))
+        insts.push(MirInst(kind: MirInstKind.Const(mask_6, MirConstValue.Int(6), MirType.i64()), span: span))
         insts.push(MirInst(kind: MirInstKind.Bitcast(word_loc, mir_operand_copy(root_local), MirType.i64()), span: span))
         insts.push(MirInst(kind: MirInstKind.BinOp(untagged_loc, MirBinOp.BitAnd, mir_operand_copy(word_loc), mir_operand_copy(mask_loc)), span: span))
+        insts.push(MirInst(kind: MirInstKind.BinOp(spec_bits, MirBinOp.BitAnd, mir_operand_copy(word_loc), mir_operand_copy(mask_6)), span: span))
         insts.push(MirInst(kind: MirInstKind.BinOp(non_null, MirBinOp.Ne, mir_operand_copy(untagged_loc), mir_operand_copy(zero_loc)), span: span))
+        insts.push(MirInst(kind: MirInstKind.BinOp(tag_ok, MirBinOp.Eq, mir_operand_copy(spec_bits), mir_operand_copy(zero_loc)), span: span))
+        insts.push(MirInst(kind: MirInstKind.BinOp(ptr_ok, MirBinOp.BitAnd, mir_operand_copy(non_null), mir_operand_copy(tag_ok)), span: span))
         insts.push(MirInst(kind: MirInstKind.BinOp(tok_ok, MirBinOp.Eq, mir_operand_copy(ok_word), mir_operand_copy(one_loc)), span: span))
-        insts.push(MirInst(kind: MirInstKind.BinOp(can_free, MirBinOp.BitAnd, mir_operand_copy(non_null), mir_operand_copy(tok_ok)), span: span))
+        insts.push(MirInst(kind: MirInstKind.BinOp(can_free, MirBinOp.BitAnd, mir_operand_copy(ptr_ok), mir_operand_copy(tok_ok)), span: span))
 
         val free_bid = BlockId(id: next_bid)
         val cont_bid = BlockId(id: next_bid + 1)

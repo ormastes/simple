@@ -1,0 +1,107 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/array_move/mir_m6_ownership_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+"""
+Reproducer spec for `native_replaced_record_local_never_freed_2026-12-25`.
+
+Verifies flat RSS across 1M rounds when a mutable record or unit local is
+repeatedly overwritten via constructor (`r = Dist(value: r.value + 1)`),
+call (`r = inc_p(r)`), operator (`sum = sum + one`), and branched assignment.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os, cwd_process, process_run_timeout}
+use test.helpers.native_program_run.{native_program_build}
+
+fn parse_max_rss_kb(stderr_text: text) -> i64:
+    val marker = "Maximum resident set size (kbytes):"
+    if not stderr_text.contains(marker):
+        return -1
+    val tail = stderr_text.split(marker)[1].split("\n")[0].trim()
+    tail.to_int() ?? -1
+
+fn run_rss_case(name: text, src: text) -> (i64, i64, text):
+    val berr = native_program_build(src, name)
+    expect(berr).to_equal("")
+    val exe = cwd_process() + "/build/test/native_program_run/" + name + "/main.exe"
+    val (out, err, rc) = process_run_timeout("/usr/bin/time", ["-v", exe], 60000)
+    (rc, parse_max_rss_kb(err), out.trim())
+
+val EMPTY_1M_SRC = """
+fn main() -> i64:
+    var r = 0
+    for i in 0..1000000:
+        r = r + 1
+    print "{r}"
+    0
+"""
+
+val REPLACED_UNIT_CTOR_SRC = """
+unit Dist: i64
+fn main() -> i64:
+    var r = Dist(value: 0)
+    for i in 0..1000000:
+        r = Dist(value: r.value + 1)
+    print "{r.value}"
+    0
+"""
+
+val REPLACED_STRUCT_CALL_AND_ADD_SRC = """
+struct Pt:
+    x: i64
+    fn __add__(other: Pt) -> Pt:
+        Pt(x: self.x + other.x)
+fn inc_p(p: Pt) -> Pt: Pt(x: p.x + 1)
+fn main() -> i64:
+    var r = Pt(x: 0)
+    var sum = Pt(x: 0)
+    val one = Pt(x: 1)
+    for i in 0..1000000:
+        r = inc_p(r)
+        sum = sum + one
+    print "{r.x} {sum.x}"
+    0
+"""
+
+val REPLACED_VAR_IN_IF_ARMS_SRC = """
+struct Pt:
+    x: i64
+fn make_p(i: i64) -> Pt: Pt(x: i)
+fn main() -> i64:
+    var s = 0
+    for i in 0..1000000:
+        var p = Pt(x: 0)
+        if i % 2 == 0:
+            p = make_p(i)
+        else:
+            p = Pt(x: i)
+        s = s + p.x
+    print "{s}"
+    0
+"""
+
+describe "native replaced record and unit local reclaim (repro)":
+    if host_os() == "linux":
+        it "frees replaced record/unit locals across ctor, call, __add__, and if-arms with flat RSS":
+            val (erc, erss, eout) = run_rss_case("w4n_spec_rep_empty", EMPTY_1M_SRC)
+            expect(erc).to_equal(0)
+            expect(eout).to_equal("1000000")
+            expect(erss).to_be_greater_than(0)
+
+            val (urc, urss, uout) = run_rss_case("w4n_spec_rep_unit", REPLACED_UNIT_CTOR_SRC)
+            expect(urc).to_equal(0)
+            expect(uout).to_equal("1000000")
+            expect(urss - erss).to_be_less_than(8192)
+
+            val (src_rc, src_rss, src_out) = run_rss_case("w4n_spec_rep_struct", REPLACED_STRUCT_CALL_AND_ADD_SRC)
+            expect(src_rc).to_equal(0)
+            expect(src_out).to_equal("1000000 1000000")
+            expect(src_rss - erss).to_be_less_than(8192)
+
+            val (brc, brss, bout) = run_rss_case("w4n_spec_rep_arms", REPLACED_VAR_IN_IF_ARMS_SRC)
+            expect(brc).to_equal(0)
+            expect(bout).to_equal("499999500000")
+            expect(brss - erss).to_be_less_than(8192)
+    else:
+        it "skips Linux /usr/bin/time native RSS check on non-Linux host":
+            expect(host_os() != "linux").to_equal(true)

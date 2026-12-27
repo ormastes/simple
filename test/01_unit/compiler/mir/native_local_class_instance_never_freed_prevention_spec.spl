@@ -1,0 +1,113 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/array_move/mir_m6_ownership_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+"""
+Prevention spec for `native_local_class_instance_never_freed_2026-12-24`.
+
+Verifies:
+1. MIR emits `rt_object_unscoped`, `rt_object_release_ok`, and `rt_free` for
+   a factory-returned class local whose borrowing method is called.
+2. MIR emits zero `rt_free` when the class instance escapes via return, when a
+   callee stores/keeps it, or when the factory returns a cached global.
+3. Escaping class instances survive intact natively under `M_PERTURB=165`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.common.mir_target_context.{mir_target_context_from}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
+use test.helpers.native_program_run.{native_program_output, native_program_options}
+
+fn lower_mir(source: text) -> MirModule:
+    val ast = parse_full_frontend(source, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: source, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hl = hirlowering_for_module("app.main", surfaces)
+    val hir = hl.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    val ctx = mir_target_context_from("x86_64-unknown-linux-gnu", "x86_64", "linux", "llvm", 18)
+    var ml = MirLowering.new_for_target(hir.symbols, ctx)
+    ml.use_release_passes(driver_mir_release_passes(native_program_options()))
+    ml.prescan_module_struct_names(providers, "app.main")
+    ml.lower_module(hir)
+
+fn count_calls(mir: MirModule, fn_name: text, callee_wanted: text) -> i64:
+    for f in mir.functions.values():
+        if f.name == fn_name or f.name.ends_with(".{fn_name}") or f.name.ends_with("::{fn_name}"):
+            var n = 0
+            for blk in f.blocks:
+                for inst in blk.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, callee_op, _):
+                            match callee_op.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(cname), _):
+                                    if cname == callee_wanted:
+                                        n = n + 1
+                                case _: ()
+                        case _: ()
+            return n
+    -1
+
+val CLASS_MIR_FIXTURE = """
+class Counter:
+    n: i64
+    fn twice() -> i64:
+        self.n * 2
+
+class Holder:
+    xs: [i64]
+
+fn make(n: i64) -> Counter:
+    Counter(n: n)
+
+fn extract_xs(h: Holder) -> [i64]:
+    h.xs
+
+fn caller_extract_field() -> i64:
+    val h = Holder(xs: [11, 22, 33])
+    val got = extract_xs(h)
+    got[0] + got[1] + got[2]
+
+fn borrow_loop(k: i64) -> i64:
+    var t = 0
+    for i in 0..k:
+        val c = make(i)
+        t = t + c.twice()
+    t
+
+fn escape_counter(n: i64) -> Counter:
+    val c = make(n)
+    c
+
+fn main() -> i64:
+    val kept = escape_counter(21)
+    print "{borrow_loop(5)} {kept.twice()} {caller_extract_field()}"
+    0
+"""
+
+describe "native local class instance reclaim prevention":
+    it "emits rt_object_unscoped + rt_object_release_ok + rt_free for non-escaping class factory local and omits field/object free on escape":
+        val mir = lower_mir(CLASS_MIR_FIXTURE)
+        expect(count_calls(mir, "borrow_loop", "rt_object_unscoped")).to_equal(1)
+        expect(count_calls(mir, "borrow_loop", "rt_object_release_ok")).to_equal(1)
+        expect(count_calls(mir, "borrow_loop", "rt_free")).to_equal(1)
+        expect(count_calls(mir, "escape_counter", "rt_free")).to_equal(0)
+        expect(count_calls(mir, "caller_extract_field", "rt_array_free_deep")).to_equal(0)
+
+    if host_os() == "linux":
+        it "preserves escaping class instances and callee-extracted inner fields under M_PERTURB=165":
+            val out = native_program_output(CLASS_MIR_FIXTURE, "w4n_prev_class_escape")
+            expect(out).to_equal("20 42 66\n")
