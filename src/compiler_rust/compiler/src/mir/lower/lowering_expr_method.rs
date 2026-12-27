@@ -1377,7 +1377,9 @@ impl<'a> MirLowerer<'a> {
 
         // A typed array's set(index, value) uses the same raw-double write as
         // indexed assignment. Boxing here would allocate a float that a packed
-        // destination immediately unboxes.
+        // destination immediately unboxes. For non-f64-lane typed arrays, box
+        // scalar values consistently with `lower_array_insert` and call
+        // `rt_array_set(array, raw_index, tagged_value)`.
         if let ("set", [index, item]) = (method, args) {
             if self.is_f64_lane_array(receiver.ty) && index.ty == TypeId::I64 && item.ty == TypeId::F64 {
                 let array = self.lower_expr(receiver)?;
@@ -1389,6 +1391,80 @@ impl<'a> MirLowerer<'a> {
                         dest: Some(dest),
                         target: crate::mir::CallTarget::from_name("rt_typed_f64_set"),
                         args: vec![array, index, value],
+                    });
+                    dest
+                });
+            }
+            if self.receiver_is_array(receiver, receiver_local_ty) {
+                let array = self.lower_expr(receiver)?;
+                let idx_reg = self.lower_expr(index)?;
+                let item_lowered = self.lower_expr(item)?;
+                let receiver_elem_ty = [Some(receiver.ty), receiver_local_ty]
+                    .into_iter()
+                    .flatten()
+                    .find_map(|ty| self.type_registry.and_then(|tr| tr.get_array_element(ty)));
+                let receiver_elem_f64 = receiver_elem_ty == Some(TypeId::F64);
+                let item_reg_raw = if receiver_elem_f64 {
+                    self.float_slot_from_int_literal(TypeId::F64, item, item_lowered)?
+                } else {
+                    item_lowered
+                };
+                let item_ty = if item_reg_raw != item_lowered { TypeId::F64 } else { item.ty };
+                let needs_int_boxing = matches!(
+                    item_ty,
+                    TypeId::I8
+                        | TypeId::I16
+                        | TypeId::I32
+                        | TypeId::I64
+                        | TypeId::U8
+                        | TypeId::U16
+                        | TypeId::U32
+                        | TypeId::U64
+                        | TypeId::BOOL
+                );
+                let needs_float_boxing = matches!(item_ty, TypeId::F32 | TypeId::F64);
+                let item_reg = if item_ty == TypeId::U64
+                    && !receiver_elem_ty.is_some_and(Self::is_narrow_int_array_element)
+                {
+                    self.box_u64_runtime_value(item_reg_raw)?
+                } else if item_ty == TypeId::BOOL {
+                    self.box_scalar_for_tagged_slot(TypeId::ANY, item_ty, item_reg_raw)?
+                } else if needs_int_boxing || needs_float_boxing {
+                    let raw_val = if !needs_float_boxing {
+                        match receiver_elem_ty {
+                            Some(elem_ty) if Self::is_narrow_int_array_element(elem_ty) => {
+                                self.narrow_int_for_array_element(elem_ty, item_reg_raw, item_ty)?
+                            }
+                            _ => item_reg_raw,
+                        }
+                    } else {
+                        item_reg_raw
+                    };
+                    self.with_func(|func, current_block| {
+                        let boxed = func.new_vreg();
+                        let block = func.block_mut(current_block).unwrap();
+                        if needs_float_boxing {
+                            block.instructions.push(MirInst::BoxFloat {
+                                dest: boxed,
+                                value: raw_val,
+                            });
+                        } else {
+                            block.instructions.push(MirInst::BoxInt {
+                                dest: boxed,
+                                value: raw_val,
+                            });
+                        }
+                        boxed
+                    })?
+                } else {
+                    item_reg_raw
+                };
+                return self.with_func(|func, current| {
+                    let dest = func.new_vreg();
+                    func.block_mut(current).unwrap().instructions.push(MirInst::Call {
+                        dest: Some(dest),
+                        target: crate::mir::CallTarget::from_name("rt_array_set"),
+                        args: vec![array, idx_reg, item_reg],
                     });
                     dest
                 });

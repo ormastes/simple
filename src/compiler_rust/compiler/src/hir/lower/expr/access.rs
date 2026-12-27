@@ -588,18 +588,40 @@ impl Lowerer {
                     });
                 }
                 // Field not found - treat as no-paren method call
-                // This handles cases like container.resolve where resolve is a method
+                // This handles cases like container.resolve where resolve is a method.
+                // Route through `lower_method_call_on_hir_receiver` so method arity,
+                // default-arg filling, builtin lowering, and declared return types
+                // apply identically to `receiver.method()` (bug
+                // jit_method_name_as_callback_gives_wrong_result_2026-12-25).
                 self.reject_optional_len_method(pre_proj_ty, field)?;
-                Ok(HirExpr {
-                    kind: HirExprKind::MethodCall {
-                        receiver: recv_hir,
-                        method: field.to_string(),
-                        args: vec![],
-                        dispatch: DispatchMode::Dynamic,
-                        generic_args: vec![],
-                    },
-                    ty: TypeId::ANY, // Method return type is unknown at this point
-                })
+                if self.module.types.get_type_name(recv_hir.ty).is_none() {
+                    if let [owner] = candidate_struct_names.as_slice() {
+                        let key = format!("{owner}.{field}");
+                        let bare_owner = owner.split('<').next().unwrap_or(owner);
+                        let bare_owner = bare_owner.rsplit('.').next().unwrap_or(bare_owner);
+                        let bare_key = format!("{bare_owner}.{field}");
+                        let params = self
+                            .fn_param_defaults
+                            .get(&key)
+                            .or_else(|| self.global_method_param_defaults.as_ref().and_then(|defs| defs.get(&key)))
+                            .or_else(|| self.fn_param_defaults.get(&bare_key))
+                            .or_else(|| self.global_method_param_defaults.as_ref().and_then(|defs| defs.get(&bare_key)));
+                        let names = self
+                            .method_param_names
+                            .get(&key)
+                            .or_else(|| self.method_param_names.get(&bare_key));
+                        if let Some(names) = names.filter(|n| !n.is_empty()) {
+                            Self::check_positional_call_arity(
+                                &key,
+                                names,
+                                params.map(Vec::as_slice),
+                                0,
+                                false,
+                            )?;
+                        }
+                    }
+                }
+                self.lower_method_call_on_hir_receiver(*recv_hir, field, &[], &[], None, ctx)
             }
             Err(e) => Err(e),
         }

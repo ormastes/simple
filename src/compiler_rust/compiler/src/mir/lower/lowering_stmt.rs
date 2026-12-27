@@ -1515,7 +1515,12 @@ impl<'a> MirLowerer<'a> {
                             // of raw `3` (`RuntimeValue::NIL`).
                             // Bug: seed_jit_optional_scalar_list_elements_misread_2026-12-23
                             let elem_is_tagged_optional = recv_elem_ty.is_some_and(|t| {
-                                self.slot_holds_tagged_value(t) || self.scalar_option_payload(t).is_some()
+                                self.slot_holds_tagged_value(t)
+                                    || self.scalar_option_payload(t).is_some()
+                                    || self.type_registry.is_some_and(|tr| {
+                                        tr.optional_inner(t).is_some()
+                                            || matches!(tr.get(t), Some(HirType::Enum { name, .. }) if name == "Option")
+                                    })
                             });
                             let elem_is_heap = matches!(
                                 recv_elem_ty,

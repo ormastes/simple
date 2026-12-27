@@ -1,0 +1,54 @@
+# Reproducer spec for seed_any_int_index_store_into_f64_list_converts_2026-12-25
+#
+# Verifies Fable 2026-12-25 decision: `any` never converts an integer implicitly
+# into a `[f64]` array (`f[0] = v`, `f.push(v)`, `f.extend(xs)`, `f.concat(xs)`,
+# and unannotated parameter `fn put(f, v): f[0] = v` all fail with a runtime
+# type error on both the seed interpreter and seed JIT).
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, file_exists, env_set}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.env.variables.{env_get}
+
+describe "Seed any-int store into [f64] reproducer":
+    it "rejects integers behind any in runtime and interpreter float array stores":
+        val rt_coll = file_read("src/compiler_rust/runtime/src/value/collections.rs")
+        val interp_num = file_read("src/compiler_rust/compiler/src/interpreter/numeric_array.rs")
+        val value_rs = file_read("src/compiler_rust/compiler/src/value.rs")
+        expect(rt_coll).to_contain("pub extern \"C\" fn rt_float_array_numeric_input")
+        expect(rt_coll).to_contain("typed_f64_store_type_trap();")
+        expect(interp_num).to_contain("allow_int_widen: bool")
+        expect(value_rs).to_contain("pub enum FloatArrayKind")
+
+    it "traps/errors on any-hidden integer store, push, extend, concat, and unannotated param":
+        val seed_bin = env_get("SIMPLE_SEED_BIN") ?? ""
+        if seed_bin != "":
+            expect(file_exists(seed_bin)).to_equal(true)
+            val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+            val prev_mode = env_get("SIMPLE_EXECUTION_MODE") ?? ""
+            val prev_strict = env_get("SIMPLE_JIT_STRICT_ALL") ?? ""
+            env_set("SIMPLE_RUST_SEED_WARNING", "0")
+            val progs = [
+                "fn main():\n    var f: [f64] = [1.5, 2.5]\n    val v: any = 7\n    f[0] = v\n",
+                "fn main():\n    var f: [f64] = [1.5, 2.5]\n    val v: any = 7\n    f.push(v)\n",
+                "fn main():\n    var f: [f64] = [1.5, 2.5]\n    val xs: [any] = [7]\n    f.extend(xs)\n",
+                "fn main():\n    val f: [f64] = [1.5, 2.5]\n    val xs: [any] = [7]\n    val _ = f.concat(xs)\n",
+                "fn put(f: any, v: any):\n    f[0] = v\nfn main():\n    var f: [f64] = [1.5, 2.5]\n    put(f, 7)\n",
+            ]
+            for prog in progs:
+                env_set("SIMPLE_EXECUTION_MODE", "interpreter")
+                env_set("SIMPLE_JIT_STRICT_ALL", "")
+                val (i_out, i_err, i_code) = process_run_bounded(seed_bin, ["-c", prog], 30000, 65536)
+                env_set("SIMPLE_EXECUTION_MODE", "jit")
+                env_set("SIMPLE_JIT_STRICT_ALL", "1")
+                val (j_out, j_err, j_code) = process_run_bounded(seed_bin, ["-c", prog], 30000, 65536)
+                expect(i_code != 0).to_equal(true)
+                expect((i_out + i_err).contains("float")).to_equal(true)
+                expect(j_code != 0).to_equal(true)
+                expect((j_out + j_err).contains("f64")).to_equal(true)
+            env_set("SIMPLE_RUST_SEED_WARNING", prev_warn)
+            env_set("SIMPLE_EXECUTION_MODE", prev_mode)
+            env_set("SIMPLE_JIT_STRICT_ALL", prev_strict)
+        else:
+            val test_rs = file_read("src/compiler_rust/compiler/tests/seed_cb_f64_opt_p2.rs")
+            expect(test_rs).to_contain("fn b2_any_hidden_int_and_non_float_rejected_in_interpreter()")

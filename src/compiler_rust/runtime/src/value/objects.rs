@@ -1233,11 +1233,17 @@ pub extern "C" fn rt_option_float_bits(value: RuntimeValue) -> i64 {
 /// jit_f64_list_get_some_compare_false_2026-12-09
 #[no_mangle]
 pub extern "C" fn rt_option_float_tagged(value: RuntimeValue) -> RuntimeValue {
+    if value.is_nil() {
+        return RuntimeValue::NIL;
+    }
     if value.is_float() {
         return value;
     }
     if let Some(p) = get_typed_ptr::<RuntimeEnum>(value, HeapObjectType::Enum) {
         if unsafe { (*p).enum_id } == OPTION_ENUM_ID {
+            if rt_is_none(value) {
+                return RuntimeValue::NIL;
+            }
             let payload = unsafe { (*p).payload };
             if (unsafe { (*p).header.reserved } & RT_ENUM_FLAG_RAW_F64_PAYLOAD) != 0 {
                 return RuntimeValue::from_float(f64::from_bits(payload.to_raw()));

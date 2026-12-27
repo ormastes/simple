@@ -2895,9 +2895,21 @@ fn typed_f64_store_type_trap() -> ! {
     std::process::exit(70);
 }
 
-/// Checked conversion at a statically floating array assignment boundary.
+/// Checked float extraction at a statically floating array assignment boundary.
+/// Decided 2026-12-25 (Fable): `any` never converts an integer implicitly; only
+/// a runtime float value is accepted (`v as f64` is required for erased ints).
 #[no_mangle]
 pub extern "C" fn rt_float_array_numeric_input(value: RuntimeValue, bits: i64) -> f64 {
+    if value.is_float() {
+        let f = value.as_float();
+        return if bits == 32 { f64::from(f as f32) } else { f };
+    }
+    typed_f64_store_type_trap();
+}
+
+/// Checked integer-or-float widening for statically typed integer arrays
+/// (`word_hint != 0`) extended into a `[f32]` / `[f64]` array.
+fn float_array_typed_int_input(value: RuntimeValue, bits: i64) -> f64 {
     if value.is_float() {
         let f = value.as_float();
         return if bits == 32 { f64::from(f as f32) } else { f };
@@ -2908,9 +2920,7 @@ pub extern "C" fn rt_float_array_numeric_input(value: RuntimeValue, bits: i64) -
     if let Some(i) = value.as_heap_i64().or_else(|| value.is_int().then(|| value.as_int())) {
         return if bits == 32 { f64::from(i as f32) } else { i as f64 };
     }
-    eprintln!("Runtime error: expected a numeric value for a floating array element.");
-    crate::sandbox_exit::before_fatal();
-    std::process::exit(70);
+    typed_f64_store_type_trap();
 }
 
 /// A packed `[f64]` source extended into a `[u64]` destination (reachable
@@ -3537,10 +3547,20 @@ pub extern "C" fn rt_float_array_extend(
         let floats = (*src_arr).is_f64_packed();
         let words = (*src_arr).is_int_word_packed();
         let bytes = (*src_arr).is_byte_packed();
-        let signed = word_hint < 0 || (word_hint == 0 && (*src_arr).is_lazy_words());
+        // An erased (`any` / `[any]`) source has `word_hint == 0`: only
+        // runtime float elements are accepted; integer lists behind `any` trap.
+        if (words || bytes) && word_hint == 0 {
+            typed_f64_store_type_trap();
+        }
+        let signed = word_hint < 0;
         if !floats && !words && !bytes {
             for i in 0..n as usize {
-                rt_float_array_numeric_input(*(*src_arr).data.add(i), bits);
+                let elem = *(*src_arr).data.add(i);
+                if word_hint != 0 {
+                    float_array_typed_int_input(elem, bits);
+                } else {
+                    rt_float_array_numeric_input(elem, bits);
+                }
             }
         }
         if !rt_array_reserve(dst, n as i64) { return false; }
@@ -3563,6 +3583,8 @@ pub extern "C" fn rt_float_array_extend(
                 } else if words {
                     let word = *src_data.cast::<u64>().add(i);
                     if bits == 32 { (word as f32) as f64 } else { word as f64 }
+                } else if word_hint != 0 {
+                    float_array_typed_int_input(*src_data.add(i), bits)
                 } else {
                     rt_float_array_numeric_input(*src_data.add(i), bits)
                 };
@@ -9574,12 +9596,40 @@ pub extern "C" fn rt_array_reduce(array: RuntimeValue, init: RuntimeValue, closu
     acc
 }
 
+/// Element equality for tagged `rt_array_index_of` / `contains`:
+/// bridges `nil` <-> `Option::None` and bare `x` <-> `Option::Some(x)` (one
+/// layer, including `RT_ENUM_FLAG_RAW_F64_PAYLOAD`) while keeping `rt_value_eq`
+/// strict between unwrapped values (so `Int(1) != Float(1.0)` and
+/// `Some(None) != None`).
+fn array_index_elem_eq(a: RuntimeValue, b: RuntimeValue) -> bool {
+    use super::objects::{
+        rt_is_none, rt_option_float_tagged, rt_unwrap_or_self, RuntimeEnum, OPTION_ENUM_ID,
+        RT_ENUM_FLAG_RAW_F64_PAYLOAD,
+    };
+    use super::sffi::rt_value_eq;
+
+    let is_nil_like = |v: RuntimeValue| v.is_nil() || rt_is_none(v);
+    if is_nil_like(a) || is_nil_like(b) {
+        return is_nil_like(a) && is_nil_like(b);
+    }
+    let unwrap_one_some = |v: RuntimeValue| -> RuntimeValue {
+        if let Some(p) = get_typed_ptr::<RuntimeEnum>(v, HeapObjectType::Enum) {
+            if unsafe { (*p).enum_id } == OPTION_ENUM_ID {
+                if (unsafe { (*p).header.reserved } & RT_ENUM_FLAG_RAW_F64_PAYLOAD) != 0 {
+                    return rt_option_float_tagged(v);
+                }
+                return rt_unwrap_or_self(v);
+            }
+        }
+        v
+    };
+    rt_value_eq(unwrap_one_some(a), unwrap_one_some(b)) != 0
+}
+
 /// Find the index of a value in an array
 /// Returns -1 if not found
 #[no_mangle]
 pub extern "C" fn rt_array_index_of(array: RuntimeValue, value: RuntimeValue) -> i64 {
-    use super::sffi::rt_value_eq;
-
     let arr = as_typed_ptr_packed!(array, HeapObjectType::Array, RuntimeArray, -1);
     unsafe {
         if let Some(doubles) = (*arr).packed_f64s() {
@@ -9593,7 +9643,7 @@ pub extern "C" fn rt_array_index_of(array: RuntimeValue, value: RuntimeValue) ->
         let view = (*arr).tagged_view();
         let slice = &view[..];
         for (i, item) in slice.iter().enumerate() {
-            if rt_value_eq(*item, value) != 0 {
+            if array_index_elem_eq(*item, value) {
                 return i as i64;
             }
         }

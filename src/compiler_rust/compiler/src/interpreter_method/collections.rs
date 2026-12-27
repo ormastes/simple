@@ -414,7 +414,11 @@ pub(crate) fn byte_array_extend(bytes: &mut Vec<u8>, other: &Value) -> Result<Op
 
 /// `concat` on a list of floats: another element is a runtime type error, never
 /// a mixed list. An integer is not converted, as in compiled code.
-pub(crate) fn float_array_concat(arr: &[Value], other: &Value) -> Result<Value, CompileError> {
+pub(crate) fn float_array_concat(
+    arr: &[Value],
+    other: &Value,
+    float_kind: Option<crate::value::FloatArrayKind>,
+) -> Result<Value, CompileError> {
     let items = generic_array_values(other).ok_or_else(not_an_array_argument)?;
     if let Some(wrong) = items.iter().find(|item| !matches!(item, Value::Float(_) | Value::Float32(_))) {
         return Err(CompileError::semantic_with_context(
@@ -423,8 +427,36 @@ pub(crate) fn float_array_concat(arr: &[Value], other: &Value) -> Result<Value, 
         ));
     }
     let mut joined = arr.to_vec();
-    joined.extend(items);
-    Ok(Value::array(joined))
+    match float_kind {
+        Some(kind) => {
+            for item in items {
+                joined.push(kind.check_runtime_float_value(item)?);
+            }
+        }
+        None => joined.extend(items),
+    }
+    Ok(Value::array(crate::value::ArrayData::from(joined).with_float_kind(float_kind)))
+}
+
+/// Element equality for `contains` / `has` / `index_of` / `last_index_of`:
+/// bridges `nil` <-> `Option::None` and bare `x` <-> `Option::Some(x)` (one
+/// layer) while keeping strict `PartialEq` between unwrapped values (so
+/// `Int(1) != Float(1.0)` and `Some(None) != None`).
+fn array_elem_eq(a: &Value, b: &Value) -> bool {
+    if a.is_nil_like() || b.is_nil_like() {
+        return a.is_nil_like() && b.is_nil_like();
+    }
+    a.unwrap_option_payload() == b.unwrap_option_payload()
+}
+
+pub(crate) fn array_push_value_with_float_kind(
+    arr: &[Value],
+    item: Value,
+    float_kind: Option<crate::value::FloatArrayKind>,
+) -> Value {
+    let mut new_arr = arr.to_vec();
+    new_arr.push(item);
+    Value::array(crate::value::ArrayData::from(new_arr).with_float_kind(float_kind))
 }
 
 /// Search in index order without reversing or widening the receiver.
@@ -597,7 +629,7 @@ pub fn handle_array_methods(
         }
         "has" | "contains" => {
             let needle = eval_arg(args, 0, Value::Nil, env, functions, classes, enums, impl_methods)?;
-            Value::Bool(arr.contains(&needle))
+            Value::Bool(arr.iter().any(|item| array_elem_eq(item, &needle)))
         }
         "push" | "append" => {
             let item = eval_arg(args, 0, Value::Nil, env, functions, classes, enums, impl_methods)?;
@@ -844,7 +876,7 @@ pub fn handle_array_methods(
         }
         "index_of" | "last_index_of" => {
             let needle = eval_arg(args, 0, Value::Nil, env, functions, classes, enums, impl_methods)?;
-            array_lookup(method, arr.len(), |i| arr[i] == needle)
+            array_lookup(method, arr.len(), |i| array_elem_eq(&arr[i], &needle))
         }
         "sort" => {
             let mut new_arr = arr.to_vec();

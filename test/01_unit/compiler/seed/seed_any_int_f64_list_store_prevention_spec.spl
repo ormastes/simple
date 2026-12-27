@@ -1,0 +1,36 @@
+# Prevention spec for seed_any_int_index_store_into_f64_list_converts_2026-12-25
+#
+# Prevents regressions on statically typed integer widening into [f64]/[f32],
+# explicit `v as f64`, runtime floats behind `any`, and unannotated float
+# parameter stores across both interpreter and strict seed JIT.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, file_exists, env_set}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.env.variables.{env_get}
+
+describe "Seed any-int store into [f64] prevention":
+    it "widens statically typed integers and accepts explicit casts and runtime floats":
+        val seed_bin = env_get("SIMPLE_SEED_BIN") ?? ""
+        if seed_bin != "":
+            expect(file_exists(seed_bin)).to_equal(true)
+            val prog = "fn put(f: any, v: any):\n    f[0] = v\nfn main():\n    var f: [f64] = [1, 2]\n    val n: i64 = 3\n    f.push(n)\n    f[0] = 4\n    val vi: any = 7\n    f[1] = vi as f64\n    val vf: any = 2.5\n    f.push(vf)\n    put(f, 9.5)\n    print(f[0])\n    print(f[1])\n    print(f[2])\n    print(f[3])\n"
+            val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+            val prev_mode = env_get("SIMPLE_EXECUTION_MODE") ?? ""
+            val prev_strict = env_get("SIMPLE_JIT_STRICT_ALL") ?? ""
+            env_set("SIMPLE_RUST_SEED_WARNING", "0")
+            env_set("SIMPLE_EXECUTION_MODE", "interpreter")
+            val (i_out, _i_err, i_code) = process_run_bounded(seed_bin, ["-c", prog], 30000, 65536)
+            env_set("SIMPLE_EXECUTION_MODE", "jit")
+            env_set("SIMPLE_JIT_STRICT_ALL", "1")
+            val (j_out, _j_err, j_code) = process_run_bounded(seed_bin, ["-c", prog], 30000, 65536)
+            env_set("SIMPLE_RUST_SEED_WARNING", prev_warn)
+            env_set("SIMPLE_EXECUTION_MODE", prev_mode)
+            env_set("SIMPLE_JIT_STRICT_ALL", prev_strict)
+            expect(i_code).to_equal(0)
+            expect(i_out.trim()).to_equal("9.5\n7.0\n3.0\n2.5")
+            expect(j_code).to_equal(0)
+            expect(j_out.trim()).to_equal("9.5\n7.0\n3.0\n2.5")
+        else:
+            val test_rs = file_read("src/compiler_rust/compiler/tests/seed_cb_f64_opt_p2.rs")
+            expect(test_rs).to_contain("fn b2_static_ints_explicit_casts_and_runtime_floats_work_both_engines()")

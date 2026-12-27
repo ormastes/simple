@@ -104,19 +104,68 @@ impl Lowerer {
         })
     }
 
+    /// Inner type `T` of a single-layer optional element type `T?` / `Option<T>`
+    /// (excluding nested `T??` and `any?`).
+    pub(super) fn flat_optional_array_inner(&self, elem_ty: TypeId) -> Option<TypeId> {
+        let inner = self.option_payload(elem_ty)?;
+        if inner == TypeId::ANY || self.option_payload(inner).is_some() {
+            return None;
+        }
+        Some(inner)
+    }
+
+    /// Normalize an element stored into (or searched in) a declared `[T?]`
+    /// array so `Some(x)` is stored bare like `x` and `None` as `nil`
+    /// (bug seed_optional_array_some_element_not_equal_2026-12-23).
+    pub(super) fn flatten_optional_array_element(&mut self, expr: HirExpr, inner_ty: TypeId) -> HirExpr {
+        match expr.kind {
+            HirExprKind::Call { func, mut args }
+                if args.len() == 1
+                    && matches!(&func.kind, HirExprKind::Global(name) if name == "Some" || name == "Option::Some") =>
+            {
+                args.remove(0)
+            }
+            HirExprKind::Global(ref name) if name == "None" || name == "Option::None" => HirExpr {
+                kind: HirExprKind::Nil,
+                ty: TypeId::NIL,
+            },
+            HirExprKind::Nil => expr,
+            _ if self.is_optional_source_type(expr.ty) => {
+                let helper = if matches!(inner_ty, TypeId::F32 | TypeId::F64) {
+                    "rt_option_float_tagged"
+                } else {
+                    "rt_unwrap_or_self"
+                };
+                HirExpr {
+                    kind: HirExprKind::BuiltinCall {
+                        name: helper.to_string(),
+                        args: vec![expr],
+                    },
+                    ty: TypeId::ANY,
+                }
+            }
+            _ => expr,
+        }
+    }
+
     /// Lower an array literal expression to HIR.
     /// Empty arrays use the configured default element type from type_inference_config.
     pub(super) fn lower_array(&mut self, exprs: &[Expr], ctx: &mut FunctionContext) -> LowerResult<HirExpr> {
         let saved_target = self.expected_target_type.take();
         let elem_target = self.expected_array_element_type(saved_target);
+        let flat_opt_inner = elem_target.and_then(|slot| self.flat_optional_array_inner(slot));
 
         let result = (|| -> LowerResult<HirExpr> {
             let mut hir_exprs = Vec::with_capacity(exprs.len());
             for e in exprs {
                 self.expected_target_type = elem_target;
                 let element = self.lower_expr(e, ctx)?;
-                hir_exprs.push(match elem_target {
+                let element = match elem_target {
                     Some(slot) => self.narrowed_value_for_slot(element, slot, ctx),
+                    None => element,
+                };
+                hir_exprs.push(match flat_opt_inner {
+                    Some(inner) => self.flatten_optional_array_element(element, inner),
                     None => element,
                 });
             }
@@ -214,8 +263,13 @@ impl Lowerer {
         let result = (|| -> LowerResult<HirExpr> {
             // `infer_type` returns VOID for an empty `[]` literal, so fall back to the
             // targeted element's lowered type when an outer array annotation supplied one.
+            let flat_opt_inner = elem_target.and_then(|slot| self.flat_optional_array_inner(slot));
             self.expected_target_type = None;
-            let inferred_ty = self.infer_type(value, ctx)?;
+            let inferred_ty = if let Some(slot) = elem_target.filter(|_| flat_opt_inner.is_some()) {
+                slot
+            } else {
+                self.infer_type(value, ctx)?
+            };
             self.expected_target_type = elem_target;
             let hir_value = self.lower_expr(value, ctx)?;
             // As in `lower_array`: a floating conversion of an `any` value
@@ -223,7 +277,10 @@ impl Lowerer {
             let open_before_conversion = self.fn_position_is_open(hir_value.ty);
             let hir_value = match elem_target {
                 Some(t @ (TypeId::F32 | TypeId::F64)) => self.float_array_input(hir_value, t, ctx)?,
-                _ => hir_value,
+                _ => match flat_opt_inner {
+                    Some(inner) => self.flatten_optional_array_element(hir_value, inner),
+                    None => hir_value,
+                },
             };
             self.expected_target_type = None;
 
