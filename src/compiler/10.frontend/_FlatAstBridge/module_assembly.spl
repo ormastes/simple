@@ -21,10 +21,10 @@ use compiler.frontend.trace_policy.{
 # ParserModule shape expected by HIR lowering. This is used as the bootstrap-safe
 # frontend path when the newer parser surface is unavailable.
 
-use compiler.core.parser.{parser_has_errors, parser_get_errors, parser_init_with_path, parser_error, parser_error_at, parser_promote_transient_owners, parser_warnings_get}
+use compiler.core.parser.{parser_has_errors, parser_get_errors, parser_init_with_path, parser_error, parser_error_at, parser_promote_transient_owners, parser_warnings_get, parser_diagnostics_suppressed_get}
 use compiler.frontend.core.parser_warning_report.{parser_warning_report_file}
 use compiler.frontend.core.string_interpolation_expand.{expand_string_interpolations_with_placeholder_receipt}
-use compiler.frontend.core.string_interpolation_expand.{si_stats_reset, si_stats_report, interp_brace_warnings_promote_transient_owner}
+use compiler.frontend.core.string_interpolation_expand.{si_stats_reset, si_stats_report, interp_brace_warnings_promote_transient_owner, interp_expr_hole_warnings_reset_module, interp_expr_hole_warnings_get, interp_expr_hole_warnings_emit}
 use compiler.frontend.desugar.placeholder_lambda.{transform_placeholder_call_args_after_interpolation_known_present}
 use compiler.semantics.layer_dag_checker.{LayerDagRegistry, check_layer_dag}
 use compiler.core.parser_decls.{parse_module_body, parser_enum_attributes_for, parser_class_attributes_for, parser_struct_attributes_for}
@@ -2192,6 +2192,7 @@ pub fn parse_and_build_module_with_scope_owner(source: text, path: text,
     # body. Reapply placeholder shorthand at that point so `{_}` / `{_1}` in a
     # call argument produces its enclosing callback lambda before the bridge
     # converts flat nodes into ParserModule expressions.
+    interp_expr_hole_warnings_reset_module()
     val module_has_placeholder = expand_string_interpolations_with_placeholder_receipt(0)
     val _pp_t2 = if fab_phase_prof_enabled(): _sffi_time_now_unix_micros() else: 0
     if module_has_placeholder:
@@ -2233,6 +2234,9 @@ pub fn parse_and_build_module_with_scope_owner(source: text, path: text,
     desugar_collections(0, 0)
     for copy_warning in list_sum_copy_warnings_printed(path, list_sum_copy_warnings()):
         eprint(copy_warning)
+    val brace_warned = interp_expr_hole_warnings_get().len() > 0
+    if not reference_checked and not parser_diagnostics_suppressed_get() and brace_warned:
+        val _ = interp_expr_hole_warnings_emit(path)
     val _pp_t4 = if fab_phase_prof_enabled(): _sffi_time_now_unix_micros() else: 0
     compiler_coverage_inventory_record_module(path)
     val _pp_t5 = if fab_phase_prof_enabled(): _sffi_time_now_unix_micros() else: 0
@@ -2256,7 +2260,7 @@ pub fn parse_and_build_module_with_scope_owner(source: text, path: text,
     # cache-hit re-check, and a warm hit would drop the warning.
     if (_sffi_env_get("SIMPLE_CAPTURE_TRACE") ?? "") == "1":
         eprint("[capture-trace] dump-gate path={path} armed={_fab_capture_pools} stream={streaming_scope} borrowed={borrowed_scope} refchk={reference_checked} errors={parser_has_errors()}\n")
-    if _fab_capture_pools == 1 and not reference_checked and not parser_has_errors() and not capture_write_warned:
+    if _fab_capture_pools == 1 and not reference_checked and not parser_has_errors() and not capture_write_warned and not brace_warned:
         val dump_t0 = if fab_cache_boundary_prof_enabled(): _sffi_time_now_unix_micros() else: 0
         # A parser-owned or caller-owned scope already contains the temporary
         # encoder objects. Its owner controls promotion and reclamation.
@@ -2282,6 +2286,10 @@ pub fn parse_and_build_module_with_scope_owner(source: text, path: text,
             val dump_t1 = _sffi_time_now_unix_micros()
             print("PARSECACHE\tdump_ms={(dump_t1 - dump_t0) / 1000}\tbytes={_fab_captured_blob.len()}\tpath={path}")
     val built_module = flat_ast_to_module(path)
+    if interp_expr_hole_warnings_get().len() > 0:
+        _fab_captured_blob = ""
+        if not reference_checked and not parser_diagnostics_suppressed_get():
+            val _ = interp_expr_hole_warnings_emit(path)
     # Capture the bridge result while this parse owns the error state. The
     # next parse/lexer cleanup cannot turn a recovered tree into admission.
     val reference_had_errors = if reference_checked: parser_has_errors() else: false

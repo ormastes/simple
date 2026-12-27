@@ -1,0 +1,255 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+# @cover src/compiler/10.frontend/core/interpreter/value.spl
+# @req: REQ-SSPEC-UNIT
+"""Unit and newtype print / interpolation rendering (Decision 48 point 8).
+
+Plain interpolation (`"{a}"`), `print a`, `a.to_text()`, and `str(a)` render the
+underlying field (`5`, `1.5`, `true`, `hi`, unsigned `u64`). Debug interpolation
+(`"{a:?}"`) renders `TypeName(<inner>)` (`Dist(5)`). Lists (`[Dist]`) render
+`[5, 6]` plainly and `[Dist(5), Dist(6)]` under `:?` -- never raw heap addresses.
+Optionals (`Dist?`) render `5` / `nil` plainly and `Option::Some(Dist(5))` /
+`Option::None` under `:?`. Regular structs keep `<Point>`.
+
+Bug: `unit_values_never_print_their_value_2026-12-24`.
+"""
+
+# @tag: unit, compiler, mir
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.mir.mir.*
+use compiler.backend.backend_types.{CodegenTarget, Value, BackendResult}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.frontend.core.interpreter.mod.{core_interpret}
+use compiler.frontend.core.interpreter.value.{val_to_text}
+use compiler.frontend.core.interpreter.eval.{eval_get_error}
+use test.helpers.native_program_run.{native_program_output}
+
+val UNIT_DECLS: text = """
+newtype Dist = i64
+unit Len: i64 as km
+unit Big: u64
+unit Ratio: f64
+unit Flag: bool
+newtype Name = text
+
+struct Point:
+    x: i64
+"""
+
+struct MirRenderShape:
+    callees: [text]
+    labels: [text]
+    strings: [text]
+    errors: i64
+    llvm_ir: text
+
+fn mir_and_llvm_of(src: text) -> MirRenderShape:
+    val file = "testdata/unit_newtype_print_render_spec.spl"
+    val parsed = parse_full_frontend(src, file, "unit_newtype_print_render_spec", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(file)
+    val hir = hir_lowering.lower_module(parsed)
+    var lowering = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    val mir = lowering.lower_module(hir)
+    var callees: [text] = []
+    var labels: [text] = []
+    var strings: [text] = []
+    for function in mir.functions.values():
+        val is_probe = function.name == "probe" or function.name.ends_with(".probe")
+        if not is_probe:
+            continue
+        for block in function.blocks:
+            if val label = block.label:
+                labels.push(label)
+            for instruction in block.instructions:
+                match instruction.kind:
+                    case MirInstKind.Call(_, callee, _):
+                        match callee.kind:
+                            case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                callees.push(name)
+                            case _: ()
+                    case MirInstKind.Const(_, MirConstValue.Str(lit), _):
+                        strings.push(lit)
+                    case _: ()
+    val ir = MirToLlvm.create("unit_newtype_print_render_spec", CodegenTarget.X86_64, None).translate_module(mir)
+    MirRenderShape(callees: callees, labels: labels, strings: strings, errors: lowering.errors.len(), llvm_ir: ir)
+
+fn has_item(xs: [text], wanted: text) -> bool:
+    for x in xs:
+        if x == wanted:
+            return true
+    false
+
+fn hir_interpreted(src: text) -> text:
+    val module = parse_full_frontend(src, "unit_print_interp.spl", "unit_print_interp", Logger(level: 0))
+    var lowering = HirLowering.with_filename("unit_print_interp.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "other"
+        case Err(e): "error: " + e.message
+
+fn core_interpreted_text(src: text) -> text:
+    val result = core_interpret(src, "unit_print_core.spl")
+    val problem = eval_get_error()
+    if problem != "":
+        return "error: " + problem
+    val_to_text(result)
+
+describe "unit and newtype print rendering (Decision 48 point 8)":
+    describe "HIR interpreter":
+        it "prints plain inner values and debug TypeName(value) across i64, u64, f64, bool, text":
+            val src = UNIT_DECLS + """
+fn main() -> text:
+    val d = Dist(5)
+    val l = Len(value: 12)
+    val b = Big(value: 9223372036854775808)
+    val r = Ratio(value: 1.5)
+    val fl = Flag(value: true)
+    val nm = Name(value: "hi")
+    "{d}|{d:?}|{l}|{l:?}|{b}|{b:?}|{r}|{r:?}|{fl}|{fl:?}|{nm}|{nm:?}|{d.to_text()}|{to_string(d)}"
+"""
+            expect(hir_interpreted(src)).to_equal("5|Dist(5)|12|Len(12)|9223372036854775808|Big(9223372036854775808)|1.5|Ratio(1.5)|true|Flag(true)|hi|Name(hi)|5|5")
+
+        it "prints Optional units bare plainly and Option::Some(TypeName(v)) under debug":
+            val src = UNIT_DECLS + """
+fn main() -> text:
+    val some_d: Dist? = Some(Dist(5))
+    val none_d: Dist? = None
+    val some_n: Name? = Some(Name(value: "hi"))
+    "{some_d}|{some_d:?}|{none_d}|{none_d:?}|{some_n}|{some_n:?}"
+"""
+            expect(hir_interpreted(src)).to_equal("5|Option::Some(Dist(5))|nil|Option::None|hi|Option::Some(Name(hi))")
+
+        it "prints lists of units/newtypes as inner values plainly and TypeName(v) under debug":
+            val src = UNIT_DECLS + """
+fn main() -> text:
+    val ds: [Dist] = [Dist(5), Dist(6)]
+    val rs: [Ratio] = [Ratio(value: 1.5), Ratio(value: 2.5)]
+    val fs: [Flag] = [Flag(value: true), Flag(value: false)]
+    val ns: [Name] = [Name(value: "a"), Name(value: "b")]
+    val bs: [Big] = [Big(value: 9223372036854775808)]
+    "{ds}|{ds:?}|{rs}|{rs:?}|{fs}|{fs:?}|{ns}|{ns:?}|{bs}|{bs:?}"
+"""
+            expect(hir_interpreted(src)).to_equal("[5, 6]|[Dist(5), Dist(6)]|[1.5, 2.5]|[Ratio(1.5), Ratio(2.5)]|[true, false]|[Flag(true), Flag(false)]|[a, b]|[Name(a), Name(b)]|[9223372036854775808]|[Big(9223372036854775808)]")
+
+        it "keeps regular structs printing <Point> as a non-regression control":
+            val src = UNIT_DECLS + """
+fn main() -> text:
+    val p = Point(x: 7)
+    val opt_p: Point? = Some(p)
+    val no_p: Point? = None
+    "{p}|{p:?}|{opt_p}|{opt_p:?}|{no_p}|{no_p:?}"
+"""
+            expect(hir_interpreted(src)).to_equal("<Point>|<Point>|<Point>|Option::Some(<Point>)|nil|Option::None")
+
+    describe "core interpreter":
+        it "prints plain field values and debug TypeName(value) including lists":
+            val src = r"""
+newtype Dist = i64
+newtype Name = text
+unit Len: i64 as km
+fn show() -> text:
+    val a = Dist(5)
+    val b = Dist(6)
+    val nm = Name(value: "hi")
+    val l = 12_km
+    val xs = [a, b]
+    "{a}|{a:?}|{nm}|{nm:?}|{l}|{l:?}|{xs}|{xs:?}"
+show()
+"""
+            expect(core_interpreted_text(src)).to_equal("5|Dist(5)|hi|Name(hi)|12|Len(12)|[5, 6]|[Dist(5), Dist(6)]")
+
+    describe "MIR lowering and LLVM IR shape":
+        it "lowers plain and debug unit interpolation across i64, u64, f64, bool, text without <Type> labels":
+            val src = UNIT_DECLS + """
+fn probe(d: Dist, b: Big, r: Ratio, fl: Flag, nm: Name) -> text:
+    "{d} {d:?} {b} {r} {fl} {nm} {nm:?}"
+"""
+            val shape = mir_and_llvm_of(src)
+            expect(shape.errors).to_equal(0)
+            expect(has_item(shape.callees, "rt_raw_i64_to_string")).to_equal(true)
+            expect(has_item(shape.callees, "rt_raw_u64_to_string")).to_equal(true)
+            expect(has_item(shape.callees, "rt_raw_f64_to_string")).to_equal(true)
+            expect(has_item(shape.callees, "rt_raw_bool_to_string")).to_equal(true)
+            expect(has_item(shape.strings, "Dist(")).to_equal(true)
+            expect(has_item(shape.strings, "Name(")).to_equal(true)
+            expect(has_item(shape.strings, "<Dist>")).to_equal(false)
+            expect(has_item(shape.strings, "<Name>")).to_equal(false)
+            expect(shape.llvm_ir).to_contain("rt_raw_i64_to_string")
+            expect(shape.llvm_ir).to_contain("rt_raw_u64_to_string")
+            expect(shape.llvm_ir).to_contain("rt_raw_f64_to_string")
+            expect(shape.llvm_ir).to_contain("rt_raw_bool_to_string")
+
+        it "lowers list of units [Dist] via element loop instead of rt_to_string heap addresses":
+            val src = UNIT_DECLS + """
+fn probe(xs: [Dist]) -> text:
+    "{xs} {xs:?}"
+"""
+            val shape = mir_and_llvm_of(src)
+            expect(shape.errors).to_equal(0)
+            expect(has_item(shape.callees, "rt_array_len")).to_equal(true)
+            expect(has_item(shape.callees, "rt_array_get")).to_equal(true)
+            expect(has_item(shape.callees, "rt_raw_i64_to_string")).to_equal(true)
+            expect(has_item(shape.callees, "rt_to_string")).to_equal(false)
+            expect(has_item(shape.strings, "Dist(")).to_equal(true)
+            expect(shape.llvm_ir).to_contain("rt_array_get")
+
+        it "lowers Optional unit Dist? unwrapping payload and rendering value or Dist(value)":
+            val src = UNIT_DECLS + """
+fn probe(opt: Dist?) -> text:
+    "{opt} {opt:?}"
+"""
+            val shape = mir_and_llvm_of(src)
+            expect(shape.errors).to_equal(0)
+            expect(has_item(shape.labels, "interp_opt_some")).to_equal(true)
+            expect(has_item(shape.labels, "interp_opt_none")).to_equal(true)
+            expect(has_item(shape.callees, "rt_unwrap_or_self")).to_equal(true)
+            expect(has_item(shape.callees, "rt_raw_i64_to_string")).to_equal(true)
+            expect(has_item(shape.strings, "Dist(")).to_equal(true)
+            expect(has_item(shape.strings, "<Dist>")).to_equal(false)
+            expect(shape.llvm_ir).to_contain("rt_unwrap_or_self")
+
+        it "keeps regular struct Point rendering <Point> as a non-regression control":
+            val src = UNIT_DECLS + """
+fn probe(p: Point) -> text:
+    "{p} {p:?}"
+"""
+            val shape = mir_and_llvm_of(src)
+            expect(shape.errors).to_equal(0)
+            expect(has_item(shape.strings, "<Point>")).to_equal(true)
+            expect(has_item(shape.strings, "Point(")).to_equal(false)
+
+    describe "native LLVM execution":
+        if host_os() != "linux":
+            skip("executes unit/newtype plain, debug, Optional, list, and print natively", "the link line uses Linux linker flags")
+        else:
+            it "executes unit/newtype plain, debug, Optional, list, and print natively":
+                val src = UNIT_DECLS + """
+fn main() -> i64:
+    val d = Dist(5)
+    val d2 = Dist(6)
+    val b = Big(value: 9223372036854775808)
+    val r = Ratio(value: 1.5)
+    val fl = Flag(value: true)
+    val nm = Name(value: "hi")
+    val ds: [Dist] = [d, d2]
+    val some_d: Dist? = Some(d)
+    val none_d: Dist? = None
+    val p = Point(x: 7)
+    print d
+    print ds
+    print "{d}|{d:?}|{b}|{b:?}|{r}|{r:?}|{fl}|{fl:?}|{nm}|{nm:?}|{ds}|{ds:?}|{some_d}|{some_d:?}|{none_d}|{none_d:?}|{p}"
+    0
+"""
+                expect(native_program_output(src, "unit_newtype_print_render_native")).to_equal("5\n[5, 6]\n5|Dist(5)|9223372036854775808|Big(9223372036854775808)|1.5|Ratio(1.5)|true|Flag(true)|hi|Name(hi)|[5, 6]|[Dist(5), Dist(6)]|5|Option::Some(Dist(5))|nil|Option::None|<Point>\n")
