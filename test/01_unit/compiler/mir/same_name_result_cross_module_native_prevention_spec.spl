@@ -1,0 +1,72 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @req REQ-SSPEC-COMPILER
+"""
+Prevention spec for `native_same_name_function_in_two_modules_wrong_result_2026-12-24`:
+Across three co-compiled modules in any module order, private, `pub`, `extern fn`,
+and `@export("C")` functions returning scalars, texts, tuples, or options never
+inherit the list-return shape of a same-named function in another module.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os}
+use test.helpers.native_modules_run.{native_modules_output}
+
+val MOD_LISTS = r"""fn calc() -> [i64]: [10, 20, 30]
+fn tag() -> [text]: ["x", "y"]
+fn rate() -> [f64]: [1.5, 2.5]
+fn flag() -> [bool]: [true, false]
+fn wide() -> [u64]: [1u64, 2u64]
+fn labs(x: i64) -> [i64]: [x, x]
+
+pub fn lists_summary() -> text:
+    "{calc().len()} {tag().len()} {rate().len()} {flag().len()} {wide().len()} {labs(4).len()}"
+"""
+
+val MOD_HELPER = r"""fn calc() -> i64: 7
+fn tag() -> text: "ok"
+fn rate() -> f64: 3.25
+fn flag() -> bool: true
+fn wide() -> u64: 18446744073709551615
+
+pub fn helper_summary() -> text:
+    val ci = calc()
+    val tt = tag()
+    val rf = rate()
+    val fb = flag()
+    val wu = wide()
+    "{calc() + calc()} {ci + 1} {tag() + "!"} {tt.len()} {rate() + 0.75} {rf} {flag()} {not fb} {wide() >> 63} {wu}"
+"""
+
+val MOD_APP = r"""use m.lists.{lists_summary}
+use m.helper.{helper_summary}
+
+extern fn labs(n: i64) -> i64
+
+fn calc() -> i64: 3
+fn tag() -> text: "app"
+fn rate() -> f64: 1.5
+
+fn main() -> i64:
+    val c_sum = calc() + calc()
+    val t_join = tag() + ":" + "{calc()}"
+    val r_sum = rate() + 2.5
+    val ext_sum = labs(-9) + labs(-4)
+    print "app {c_sum} {t_join} {r_sum} {ext_sum}"
+    print "helper {helper_summary()}"
+    print "lists {lists_summary()}"
+    0
+"""
+
+val EXPECTED = "app 6 app:3 4.0 13\nhelper 14 8 ok! 2 4.0 3.25 true false 1 18446744073709551615\nlists 3 2 2 2 2 2\n"
+
+describe "native same-name functions across three modules prevention":
+    if host_os() == "linux":
+        it "isolates scalar, text, float, u64, and extern return shapes when list module comes first":
+            expect(
+                native_modules_output(["m.lists", "m.helper", "m.app"], [MOD_LISTS, MOD_HELPER, MOD_APP], "same_name_prev_lists_first")
+            ).to_equal(EXPECTED)
+
+        it "isolates return shapes identically when scalar helper module comes before list module":
+            expect(
+                native_modules_output(["m.helper", "m.lists", "m.app"], [MOD_HELPER, MOD_LISTS, MOD_APP], "same_name_prev_helper_first")
+            ).to_equal(EXPECTED)

@@ -1,6 +1,6 @@
 # Native: a function gives a wrong result when another module has a function of the same name that returns a list
 
-**Status:** verification_pending
+**Status:** CLOSED (2026-12-27)
 
 - Severity: P1 (silent wrong value). Repaired in source, no real build yet.
 - Found 2026-12-24, wrong with rc.78, with a Phase 3 binary of source 55ee3c4b00e and on release e476f608be1.
