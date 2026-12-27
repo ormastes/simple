@@ -1,0 +1,39 @@
+# Reproducer for jit_ui_session_widget_props_read_back_empty_2026-12-23.
+# Verifies that the ui.web session retains widget properties across a full
+# drag_begin -> pointer_move -> pointer_up sequence through _handle_window_gesture.
+use std.spec
+use app.ui.web.ui_routes.{_handle_window_gesture}
+use app.ui.web.bounded_channel.{BoundedChannel}
+use app.ui.web.wm_gesture_route.{WmGestureLane}
+use common.ui.builder.{column, label, build_tree_with_title}
+use common.ui.window_surface_registry.{UI_SURFACE_KIND_SIMPLE_WEB}
+use nogc_sync_mut.ui.session.{new_session}
+
+fn _gesture_tree(title: text):
+    build_tree_with_title(column("{title}_root", [label("{title}_label", title)]), title, "glass_dark")
+
+describe "ui.web session widget properties under default execution mode":
+    it "retains x, y, width, height after drag_begin, pointer_move, and pointer_up":
+        var session = new_session(_gesture_tree("main"))
+        val _surface = session.open_surface("win1", _gesture_tree("win1"))
+        for prop in [("x", "50"), ("y", "60"), ("width", "320"), ("height", "220")]:
+            val _set = session.set_surface_widget_prop("win1", "win1_root", prop.0, prop.1)
+        session.bind_window_surface_with_kind("win1", "win1", 0u64, "terminal", "Terminal", UI_SURFACE_KIND_SIMPLE_WEB)
+        var lane = WmGestureLane.new()
+        var channel: BoundedChannel<text> = BoundedChannel.new(64)
+        val begin_frame = "{\"type\":\"window_gesture\",\"payload\":{\"kind\":\"drag_begin\",\"gesture\":1,\"window_id_hint\":\"win1\",\"source\":\"native_event\",\"direction\":\"\",\"x\":100,\"y\":70,\"buttons\":1,\"win_x\":50,\"win_y\":60,\"win_w\":320,\"win_h\":220,\"width\":1200,\"height\":800}}"
+        val move_frame = "{\"type\":\"window_gesture\",\"payload\":{\"kind\":\"pointer_move\",\"gesture\":1,\"x\":136,\"y\":96,\"buttons\":1,\"width\":1200,\"height\":800}}"
+        val up_frame = "{\"type\":\"window_gesture\",\"payload\":{\"kind\":\"pointer_up\",\"gesture\":1,\"x\":136,\"y\":96,\"buttons\":0,\"width\":1200,\"height\":800}}"
+        _handle_window_gesture(begin_frame, session, "proof", channel, lane)
+        _handle_window_gesture(move_frame, session, "proof", channel, lane)
+        _handle_window_gesture(up_frame, session, "proof", channel, lane)
+        var frame_count = 0
+        var reply = channel.try_recv()
+        while reply.is_some():
+            val frame_text = reply ?? ""
+            expect(frame_text).to_contain("window_geometry")
+            frame_count = frame_count + 1
+            reply = channel.try_recv()
+        expect(frame_count).to_equal(3)
+        val held = session.get_surface("win1").unwrap().root_node().get_props(["x", "y", "width", "height"])
+        expect(held).to_equal(["86", "86", "320", "220"])
