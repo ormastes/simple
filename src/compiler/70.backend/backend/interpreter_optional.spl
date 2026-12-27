@@ -18,8 +18,10 @@ use compiler.common.diagnostics.span.{Span}
 use compiler.core.unit_constraint.{unit_mark_method_v1, unit_constraint_predicate, unit_constraint_eval, unit_constraint_violation_message}
 use compiler.backend.backend_types.*
 use compiler.backend.env.{EvalContext, env_is_float}
-use compiler.backend.interpreter.{InterpreterBackendImpl, interp_hir_expr_unsigned_ctx, interp_int_to_f64, interp_is_uninit_marker_init, resolve_sym_name}
+use compiler.backend.interpreter.{InterpreterBackendImpl, interp_enum_discriminant_raw, interp_hir_expr_unsigned_ctx, interp_int_to_f64, interp_is_uninit_marker_init, resolve_sym_name}
 use compiler.backend.interpreter_calls.{interp_find_method, interp_symbol_type_identity, interp_value_type_identity, interp_copyout_pin_candidate, interp_guest_enum_identity, interp_call_publish_vals, interp_publish_wanted, interp_no_plan, interp_float_place, interp_check_scalar_place_v1, interp_may_need_narrowing, interp_narrow_init, interp_narrow_to_slot, interp_subst_hir_type, interp_build_type_bindings_from_args, interp_bindings_have_narrow}
+
+extern fn rt_heap_ref_wellformed<T>(value: T) -> bool
 
 # `f` as an integer of width code `code` (0: 64 bits). A narrow type saturates
 # at its bounds and takes 0 for NaN, compared before the conversion so a native
@@ -531,7 +533,53 @@ fn hir_type_is_unsigned_v1(type_: HirType) -> bool:
         case HirTypeKind.Int(_, signed): not signed
         case _: false
 
+fn interp_box_optional_v1(v: Value) -> Value:
+    match v:
+        case Value.Option(_): v
+        case Value.Nil:
+            val absent: Value? = None
+            backend_value_option_v1(absent)
+        case _:
+            val present: Value? = Some(v)
+            backend_value_option_v1(present)
+
 impl InterpreterBackendImpl:
+    fn expr_is_optional_coalesce_rhs(right: HirExpr, ctx: EvalContext) -> bool:
+        """True when the RHS of `a ?? b` is statically an Option (`T?`), so
+        `a ?? b` produces an Option rather than unwrapping `a`."""
+        if not rt_heap_ref_wellformed(right):
+            return false
+        if right.has_type_ and rt_heap_ref_wellformed(right.type_):
+            match right.type_.kind:
+                case HirTypeKind.Optional(_): return true
+                case _: ()
+        if interp_is_accessor_call(right):
+            return true
+        val rdisc: i64 = interp_enum_discriminant_raw(right.kind)
+        if rdisc != 21232742 and rdisc != 14 and rdisc != 1138084884:
+            match right.kind:
+                case HirExprKind.NilLit: return false
+                case HirExprKind.NamedVar(_, rname):
+                    if rname == "None":
+                        return true
+                case HirExprKind.Call(rcallee, _, _):
+                    match rcallee.kind:
+                        case HirExprKind.NamedVar(_, cname):
+                            if cname == "Some":
+                                return true
+                        case HirExprKind.Var(csym):
+                            if resolve_sym_name(csym, ctx) == "Some":
+                                return true
+                        case _: ()
+                case HirExprKind.NullCoalesce(_, inner_r):
+                    return self.expr_is_optional_coalesce_rhs(inner_r, ctx)
+                case _: ()
+        if val rty = self.resolve_expr_hir_type(right, ctx):
+            match rty.kind:
+                case HirTypeKind.Optional(_): return true
+                case _: ()
+        false
+
     fn construct_wrapper(name: text, args: [Value]) -> Value?:
         """Some/Ok/Err called as functions."""
         if args.len() != 1:
@@ -567,8 +615,14 @@ impl InterpreterBackendImpl:
         val lv = self.eval_expr(left, ctx)?
         if ctx.env.array_accessor != "":
             ctx.env.take_array_accessor()
+        val right_is_opt = self.expr_is_optional_coalesce_rhs(right, ctx)
         if interp_absent(lv):
-            return self.eval_expr(right, ctx)
+            val rv = self.eval_expr(right, ctx)?
+            if right_is_opt:
+                return Ok(interp_box_optional_v1(rv))
+            return Ok(rv)
+        if right_is_opt:
+            return Ok(interp_box_optional_v1(interp_present_inner(lv)))
         Ok(interp_present_inner(lv))
 
     fn eval_let_init(symbol_id: i64, let_type: HirType, init: HirExpr, declared_slot: bool, ctx: EvalContext) -> Result<Value, BackendError>:
@@ -651,13 +705,19 @@ impl InterpreterBackendImpl:
                 Ok(interp_present_inner(v))
 
     fn read_field(base_val: Value, field: text, span: Span, ctx: EvalContext) -> Result<Value, BackendError>:
-        # Object first: the Value.Struct arm is struct-shadowed on stage4 and
+        # Object/Result first: the Value.Struct arm is struct-shadowed on stage4 and
         # compiles always-true (see the Field pre-dispatch in interpreter_expr).
         match base_val:
             case Value.Object(objv):
                 val ov: ObjectValue = objv
                 if val fv = ctx.env.store.get_field(ov.handle, field):
                     return Ok(fv)
+                return Err(BackendError.runtime_error("no such field: {field}", Some(span)))
+            case Value.Result(ok, err):
+                if field == "ok":
+                    return Ok(backend_value_option_v1(ok))
+                if field == "err":
+                    return Ok(backend_value_option_v1(err))
                 return Err(BackendError.runtime_error("no such field: {field}", Some(span)))
             case Value.Struct(_stype, sfields):
                 val sf: Dict<text, Value> = sfields
@@ -790,15 +850,11 @@ impl InterpreterBackendImpl:
             val fexpr: HirExpr = f[1]
             var slot_type: HirType? = None
             var decl_type: HirType? = None
-            var place: HirType? = None
             for df_ in decl_fields:
                 val df: HirField = df_
                 if df.name == fname:
                     val eff_df_ty: HirType = if tp_bindings.len() > 0: interp_subst_hir_type(df.type_, tp_bindings) else: df.type_
                     decl_type = Some(df.type_)
-                    match eff_df_ty.kind:
-                        case HirTypeKind.Float(_): place = Some(eff_df_ty)
-                        case _: ()
                     if self.check_narrow_slot(fexpr, eff_df_ty, ctx)?:
                         slot_type = Some(eff_df_ty)
                     break

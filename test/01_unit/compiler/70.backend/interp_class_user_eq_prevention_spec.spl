@@ -1,0 +1,68 @@
+# @cover src/compiler/70.backend/backend/interpreter_binop.spl
+# @req REQ-SSPEC-UNIT
+"""
+# HIR interpreter class equality dunder dispatch prevention
+
+Prevention spec for `interp_ignores_user_written_eq_2026-12-24`.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.{BackendResult, Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn run_hir_class_eq_prev(src: text) -> text:
+    val module = parse_full_frontend(src, "class_user_eq_prev.spl", "class_user_eq_prev", Logger(level: 0))
+    var lowering = HirLowering.with_filename("class_user_eq_prev.spl")
+    val hir = lowering.lower_module(module)
+    if lowering.errors.len() > 0:
+        return "hir:" + lowering.errors[0].message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): "str:" + s
+        case Ok(BackendResult.Value(Value.Int(n))): "int:{n}"
+        case Ok(_): "ok"
+        case Err(e): "err:" + e.message
+
+describe "Prevention: interp_ignores_user_written_eq_2026-12-24":
+    it "prefers explicit __ne__ on a class and handles Option absence safely":
+        val src = """
+class CustomNe:
+    k: i64
+    fn __eq__(o: CustomNe) -> bool:
+        false
+    fn __ne__(o: CustomNe) -> bool:
+        self.k == o.k
+
+fn maybe(flag: bool) -> CustomNe?:
+    if flag: Some(CustomNe(k: 4)) else: None
+
+fn main() -> text:
+    val ne_hit = CustomNe(k: 4) != CustomNe(k: 4)
+    val ne_miss = CustomNe(k: 4) != CustomNe(k: 5)
+    val p = maybe(true)
+    val a = maybe(false)
+    val p_ok = p != None
+    val a_ok = a == None
+    "{ne_hit} {ne_miss} {p_ok} {a_ok}"
+"""
+        expect(run_hir_class_eq_prev(src)).to_equal("str:true false true true")
+
+    it "keeps handle identity for classes without user-written __eq__":
+        val src = """
+class PlainObj:
+    k: i64
+
+fn main() -> text:
+    val a = PlainObj(k: 1)
+    val same_ref = a
+    val b = PlainObj(k: 1)
+    val eq_same = a == same_ref
+    val eq_other = a == b
+    val ne_other = a != b
+    "{eq_same} {eq_other} {ne_other}"
+"""
+        expect(run_hir_class_eq_prev(src)).to_equal("str:true false true")

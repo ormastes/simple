@@ -1,6 +1,6 @@
 # Interpreter: `g(i)?.to_text().len()` in a function with a defer fails with "field access on non-struct value"
 
-**Status:** OPEN (P2)
+**Status:** FIXED (P2, 2026-12-27, wave4b-hir-interp)
 
 A method chain on the value of `?` fails in the self-hosted interpreter when the function has a pending `defer`: "error: field access on non-struct value". Native code runs the program and gives 21 21 21 21. Same on release fdf4151aa8e and on 32b48e2fb5b (review 175), so it is not caused by the defer replay of `?`. Not checked: the same chain without a `defer`.
 

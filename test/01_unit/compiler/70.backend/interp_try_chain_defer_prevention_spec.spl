@@ -1,0 +1,72 @@
+# @cover src/compiler/70.backend/backend/interpreter_expr.spl
+# @cover src/compiler/70.backend/backend/interpreter_optional.spl
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# @req REQ-SSPEC-UNIT
+"""
+# HIR interpreter: Result .ok/.err projections, optional-chain text queries, and Try+defer
+
+Prevention spec for `interp_try_then_method_chain_after_defer_field_access_error_2026-12-24`.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.{BackendResult, Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn run_hir_chain_prev(src: text) -> text:
+    val module = parse_full_frontend(src, "try_chain_defer_prev.spl", "try_chain_defer_prev", Logger(level: 0))
+    var lowering = HirLowering.with_filename("try_chain_defer_prev.spl")
+    val hir = lowering.lower_module(module)
+    if lowering.errors.len() > 0:
+        return "hir:" + lowering.errors[0].message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): "str:" + s
+        case Ok(BackendResult.Value(Value.Int(n))): "int:{n}"
+        case Ok(_): "ok"
+        case Err(e): "err:" + e.message
+
+describe "Prevention: interp_try_then_method_chain_after_defer_field_access_error_2026-12-24":
+    it "supports Result .ok/.err projections and optional-chain is_empty/byte_len":
+        val src = """
+fn g(i: i64) -> Result<i64, text>:
+    if i % 2 == 1: return Err("q")
+    Ok(i)
+fn main() -> text:
+    val ok_v = g(12).ok
+    val err_v = g(1).err
+    val ok_empty = g(12)?.to_text().is_empty()
+    val err_empty = g(1)?.to_text().is_empty()
+    val err_bytes = g(1)?.to_text().byte_len()
+    "{ok_v.unwrap()} {err_v.unwrap()} {ok_empty} {err_empty} {err_bytes}"
+"""
+        expect(run_hir_chain_prev(src)).to_equal("str:12 q false true 0")
+
+    it "still replays defer on actual Try early exit (g(i)?) without running post-try code":
+        val src = """
+var T = 0
+fn mark(d: i64):
+    T = T * 10 + d
+fn g(i: i64) -> Result<i64, text>:
+    if i % 2 == 1: return Err("q")
+    Ok(i)
+fn f_try(i: i64) -> Result<i64, text>:
+    defer:
+        mark(1)
+    val x = g(i)?
+    val n = x.to_text().len()
+    mark(2)
+    Ok(n)
+fn main() -> text:
+    T = 0
+    val r0 = f_try(0)
+    val t0 = T
+    T = 0
+    val r1 = f_try(1)
+    val t1 = T
+    "{t0},{r0.is_ok()} {t1},{r1.is_err()}"
+"""
+        expect(run_hir_chain_prev(src)).to_equal("str:21,true 1,true")
