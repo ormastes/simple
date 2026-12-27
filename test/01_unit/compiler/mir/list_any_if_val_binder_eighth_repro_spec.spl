@@ -1,0 +1,58 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @req REQ-SSPEC-COMPILER
+"""
+Reproducer spec for `native_list_any_if_val_binder_eighth_2026-12-24`.
+
+For `val w: list = [8, 5]`, `if val v = w.get(0)` and `if val v = w.first()`
+previously decoded the tagged integer word twice (binding `1` instead of `8`).
+Verifies both the MIR single-decode invariant and native execution of
+`test/fixtures/repro/bugclose_o1/list_any_if_val_binder_eighth.spl`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{file_read, host_os}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir.mir_json.{serialize_mir_function}
+use test.helpers.native_program_run.{native_program_output}
+
+fn count_sub(hay: text, needle: text) -> i64:
+    var n = 0
+    var i = 0
+    while i + needle.len() <= hay.len():
+        if hay.substring(i, i + needle.len()) == needle:
+            n = n + 1
+            i = i + needle.len()
+        else:
+            i = i + 1
+    n
+
+fn fn_mir_json(src: text, target: text) -> text:
+    val module = parse_full_frontend(src, "laiv.spl", "laiv", Logger(level: 0))
+    var hl = HirLowering.with_filename("laiv.spl")
+    val hir = hl.lower_module(module)
+    var ml = MirLowering.new(hir.symbols)
+    val mir = ml.lower_module(hir)
+    for function in mir.functions.values():
+        if function.name == target or function.name.ends_with(".{target}"):
+            return serialize_mir_function(function)
+    ""
+
+describe "Reproducer: if-val binder on untyped list get/first decodes integer once":
+    it "emits exactly one rt_value_as_int_wide decode for by_get and by_first in MIR":
+        val src = file_read("test/fixtures/repro/bugclose_o1/list_any_if_val_binder_eighth.spl")
+        for fn_name in ["by_get", "by_first"]:
+            val j = fn_mir_json(src, fn_name)
+            expect(j.len()).to_be_greater_than(0)
+            expect(count_sub(j, "rt_value_as_int_wide")).to_equal(1)
+
+    if host_os() != "linux":
+        skip("prints 4 4 / 9 9 / 10 10 / 1001 1001 natively", "the link line uses Linux linker flags")
+    else:
+        it "prints 4 4 / 9 9 / 10 10 / 1001 1001 natively":
+            val src = file_read("test/fixtures/repro/bugclose_o1/list_any_if_val_binder_eighth.spl")
+            expect(native_program_output(src, "list_any_if_val_eighth_repro")).to_equal("4 4\n9 9\n10 10\n1001 1001\n")
