@@ -353,26 +353,43 @@ pub(super) fn eval_collection_expr(
                 Some(Type::Array { element, .. }) => Some(*element),
                 _ => None,
             };
+            let resolved_element_target = element_target.as_ref().map(crate::interpreter::resolve_declared_type_alias);
+            let optional_inner = resolved_element_target
+                .as_ref()
+                .and_then(crate::interpreter::flat_optional_inner)
+                .cloned();
             let numeric_element = match element_target.as_ref() {
                 Some(ty) => crate::interpreter::numeric_array::NumericKind::from_type(ty),
                 None => crate::interpreter::numeric_array::static_kind(expr, env, functions, classes).and_then(|kind| kind.element()),
             };
+            let float_kind = numeric_element.and_then(|kind| kind.float_array_kind());
             let _element_guard = crate::interpreter::push_expected_target_type(element_target);
             let mut arr = Vec::with_capacity(items.len());
-            let mut append = |value| -> Result<(), CompileError> {
-                arr.push(match numeric_element {
-                    Some(kind) => kind.checked_element(value)?,
+            let mut append = |value, allow_int_widen: bool| -> Result<(), CompileError> {
+                let value = match numeric_element {
+                    Some(kind) => kind.checked_element(value, allow_int_widen)?,
                     None => value,
-                });
+                };
+                let value = match optional_inner.as_ref() {
+                    Some(inner) => crate::interpreter::normalize_optional_array_element(value, inner),
+                    None => value,
+                };
+                arr.push(value);
                 Ok(())
             };
             for item in items {
                 // Handle spread operator: *expr
                 if let Expr::Spread(inner) = item {
+                    let allow_int_widen = crate::interpreter::numeric_array::static_kind(inner, env, functions, classes)
+                        .and_then(|kind| kind.element())
+                        == Some(crate::interpreter::numeric_array::NumericKind::INTEGER);
                     let spread_val = evaluate_expr(inner, env, functions, classes, enums, impl_methods)?;
                     match spread_val {
-                        Value::Array(spread_arr) => spread_arr.iter().cloned().try_for_each(&mut append)?,
-                        Value::Tuple(tup) => tup.into_iter().try_for_each(&mut append)?,
+                        Value::Array(spread_arr) => spread_arr
+                            .iter()
+                            .cloned()
+                            .try_for_each(|v| append(v, allow_int_widen))?,
+                        Value::Tuple(tup) => tup.into_iter().try_for_each(|v| append(v, allow_int_widen))?,
                         _ => {
                             let ctx = ErrorContext::new()
                                 .with_code(codes::INVALID_OPERATION)
@@ -387,6 +404,9 @@ pub(super) fn eval_collection_expr(
                         }
                     }
                 } else {
+                    let allow_int_widen = matches!(item, Expr::Integer(_) | Expr::TypedInteger(_, _))
+                        || crate::interpreter::numeric_array::static_kind(item, env, functions, classes)
+                            == Some(crate::interpreter::numeric_array::NumericKind::INTEGER);
                     // Untagged numeric literals need only the element conversion
                     // above. Suffixed literals and expressions still take the
                     // general evaluator, including its unit and target rules.
@@ -401,10 +421,10 @@ pub(super) fn eval_collection_expr(
                         }
                         _ => evaluate_expr(item, env, functions, classes, enums, impl_methods)?,
                     };
-                    append(value)?;
+                    append(value, allow_int_widen)?;
                 }
             }
-            Ok(Some(Value::array(arr)))
+            Ok(Some(Value::array(crate::value::ArrayData::from(arr).with_float_kind(float_kind))))
         }
         // Vec literals are treated as arrays at runtime
         Expr::VecLiteral(items) => {
@@ -450,13 +470,28 @@ pub(super) fn eval_collection_expr(
                 Some(Type::Array { element, .. }) => Some(*element),
                 _ => None,
             };
+            let resolved_target = target.as_ref().map(crate::interpreter::resolve_declared_type_alias);
+            let optional_inner = resolved_target
+                .as_ref()
+                .and_then(crate::interpreter::flat_optional_inner)
+                .cloned();
             let kind = target.as_ref().and_then(crate::interpreter::numeric_array::NumericKind::from_type);
+            let float_kind = kind.and_then(|k| k.float_array_kind());
+            let allow_int_widen = matches!(value.as_ref(), Expr::Integer(_) | Expr::TypedInteger(_, _))
+                || crate::interpreter::numeric_array::static_kind(value, env, functions, classes)
+                    == Some(crate::interpreter::numeric_array::NumericKind::INTEGER);
             let _element_target = crate::interpreter::push_expected_target_type(target);
             let val = evaluate_expr(value, env, functions, classes, enums, impl_methods)?;
-            let val = match kind { Some(kind) => kind.checked_element(val)?, None => val };
+            let val = match kind { Some(kind) => kind.checked_element(val, allow_int_widen)?, None => val };
+            let val = match optional_inner.as_ref() {
+                Some(inner) => crate::interpreter::normalize_optional_array_element(val, inner),
+                None => val,
+            };
             // Large in-domain repeats (`[0u32; w * h]` framebuffers) are stored
             // packed; reads give back exactly the repeated value either way.
-            Ok(Some(Value::array(crate::value::ArrayData::repeat(val, count_int as usize))))
+            Ok(Some(Value::array(
+                crate::value::ArrayData::repeat(val, count_int as usize).with_float_kind(float_kind),
+            )))
         }
         Expr::Tuple(items) => {
             let mut tup = Vec::new();

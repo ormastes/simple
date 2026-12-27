@@ -99,18 +99,40 @@ impl NumericKind {
         Some(Self(self.0.max(other.0)))
     }
 
+    pub(crate) fn float_array_kind(self) -> Option<crate::value::FloatArrayKind> {
+        match self {
+            Self::F32 => Some(crate::value::FloatArrayKind::F32),
+            Self::F64 => Some(crate::value::FloatArrayKind::F64),
+            _ => None,
+        }
+    }
+
     /// Validate the evaluated operand before publishing a new floating element.
-    /// An erased operand may arrive as any numeric representation.
-    pub(crate) fn checked_element(self, value: Value) -> Result<Value, crate::error::CompileError> {
+    /// Decided 2026-12-25 (Fable): statically typed integers (`allow_int_widen`)
+    /// widen to the target float width, while `any` never converts an integer
+    /// implicitly — only a runtime float value is accepted there.
+    pub(crate) fn checked_element(
+        self,
+        value: Value,
+        allow_int_widen: bool,
+    ) -> Result<Value, crate::error::CompileError> {
         use crate::error::{codes, CompileError, ErrorContext};
-        if matches!(self, Self::F32 | Self::F64)
-            && !matches!(value, Value::Int(_) | Value::UInt { .. } | Value::Float32(_) | Value::Float(_))
-        {
-            let ty = if self == Self::F32 { "f32" } else { "f64" };
-            return Err(CompileError::semantic_with_context(
-                format!("expected a numeric value for [{ty}] element, got {}", value.type_name()),
-                ErrorContext::new().with_code(codes::TYPE_MISMATCH),
-            ));
+        if matches!(self, Self::F32 | Self::F64) {
+            let allowed = match &value {
+                Value::Float(_) | Value::Float32(_) => true,
+                Value::Int(_) | Value::UInt { .. } => allow_int_widen,
+                _ => false,
+            };
+            if !allowed {
+                let ty = if self == Self::F32 { "f32" } else { "f64" };
+                return Err(CompileError::semantic_with_context(
+                    format!(
+                        "f64 array store: only a float can be stored into a [{ty}] array (an integer behind `any` is not converted), got {}",
+                        value.type_name()
+                    ),
+                    ErrorContext::new().with_code(codes::TYPE_MISMATCH),
+                ));
+            }
         }
         Ok(self.store(value))
     }
@@ -342,10 +364,14 @@ mod tests {
     #[test]
     fn floating_storage_checks_erased_values_before_they_are_written() {
         let unsigned = Value::UInt { value: 7, width: 16 };
-        assert_eq!(NumericKind::F32.checked_element(unsigned).unwrap(), Value::Float32(7.0));
-        assert_eq!(NumericKind::F64.checked_element(Value::Int(-9)).unwrap(), Value::Float(-9.0));
-        for value in [Value::Nil, Value::Bool(true), Value::array(vec![])] {
-            assert!(NumericKind::F64.checked_element(value).is_err());
+        // Statically typed integers widen when allow_int_widen = true.
+        assert_eq!(NumericKind::F32.checked_element(unsigned.clone(), true).unwrap(), Value::Float32(7.0));
+        assert_eq!(NumericKind::F64.checked_element(Value::Int(-9), true).unwrap(), Value::Float(-9.0));
+        // Erased `any` values (allow_int_widen = false) accept floats only; integers and other types fail.
+        assert_eq!(NumericKind::F64.checked_element(Value::Float(2.5), false).unwrap(), Value::Float(2.5));
+        assert_eq!(NumericKind::F32.checked_element(Value::Float(2.5), false).unwrap(), Value::Float32(2.5));
+        for value in [Value::Int(-9), unsigned, Value::Nil, Value::Bool(true), Value::array(vec![])] {
+            assert!(NumericKind::F64.checked_element(value, false).is_err());
         }
     }
 

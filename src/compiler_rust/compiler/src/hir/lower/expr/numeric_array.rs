@@ -248,9 +248,16 @@ impl Lowerer {
         value: HirExpr,
         ctx: &FunctionContext,
     ) -> LowerResult<HirExpr> {
-        match self.indexed_float_element(target) {
-            Some(ty) => self.float_array_input(value, ty, ctx),
-            None => Ok(value),
+        if let Some(ty) = self.indexed_float_element(target) {
+            return self.float_array_input(value, ty, ctx);
         }
+        if let HirExprKind::Index { receiver, .. } = &target.kind {
+            if let Some(HirType::Array { element, .. }) = self.module.types.get(receiver.ty).cloned() {
+                if let Some(inner) = self.flat_optional_array_inner(element) {
+                    return Ok(self.flatten_optional_array_element(value, inner));
+                }
+            }
+        }
+        Ok(value)
     }
 }

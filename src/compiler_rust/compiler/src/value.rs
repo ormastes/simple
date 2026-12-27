@@ -3464,8 +3464,43 @@ impl ClassInstance {
 /// * Packed-aware mutators (`assign_index`, `write_span_from`) take `&mut
 ///   self`, write the words, and drop any materialized view, so the view can
 ///   never go stale.
+/// Runtime element guard carried by a declared `[f32]` / `[f64]` array in the
+/// interpreter so an unannotated parameter (`fn put(f, v): f[0] = v`) rejects
+/// non-float stores identically to the JIT's packed `[f64]` runtime check
+/// (bug seed_any_int_index_store_into_f64_list_converts_2026-12-25).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FloatArrayKind {
+    F32,
+    F64,
+}
+
+impl FloatArrayKind {
+    /// Validate a runtime value stored into a floating array without static
+    /// integer-widening permission. Only runtime floats are accepted.
+    pub fn check_runtime_float_value(self, value: Value) -> Result<Value, crate::error::CompileError> {
+        use crate::error::{codes, CompileError, ErrorContext};
+        match (self, value) {
+            (Self::F64, Value::Float(f)) => Ok(Value::Float(f)),
+            (Self::F64, Value::Float32(f)) => Ok(Value::Float(f.into())),
+            (Self::F32, Value::Float32(f)) => Ok(Value::Float32(f)),
+            (Self::F32, Value::Float(f)) => Ok(Value::Float32(f as f32)),
+            (_, other) => {
+                let ty = if self == Self::F32 { "f32" } else { "f64" };
+                Err(CompileError::semantic_with_context(
+                    format!(
+                        "f64 array store: only a float can be stored into a [{ty}] array (an integer is not converted), got {}",
+                        other.type_name()
+                    ),
+                    ErrorContext::new().with_code(codes::TYPE_MISMATCH),
+                ))
+            }
+        }
+    }
+}
+
 pub struct ArrayData {
     store: ArrayStore,
+    float_kind: Option<FloatArrayKind>,
 }
 
 enum ArrayStore {
@@ -3589,6 +3624,7 @@ impl Clone for ArrayData {
                 ArrayStore::Boxed(values) => ArrayStore::Boxed(values.clone()),
                 ArrayStore::Packed(p) => ArrayStore::Packed(p.clone()),
             },
+            float_kind: self.float_kind,
         }
     }
 }
@@ -3597,6 +3633,7 @@ impl Default for ArrayData {
     fn default() -> Self {
         ArrayData {
             store: ArrayStore::Boxed(Vec::new()),
+            float_kind: None,
         }
     }
 }
@@ -3609,10 +3646,33 @@ impl ArrayData {
             if let Some((word, kind)) = packed_word_of(&value) {
                 return ArrayData {
                     store: ArrayStore::Packed(Box::new(PackedWords::repeat(word, kind, n))),
+                    float_kind: None,
                 };
             }
         }
         ArrayData::from(vec![value; n])
+    }
+
+    pub fn with_float_kind(mut self, kind: Option<FloatArrayKind>) -> Self {
+        self.float_kind = kind;
+        self
+    }
+
+    pub fn float_kind(&self) -> Option<FloatArrayKind> {
+        self.float_kind
+    }
+
+    pub fn check_float_element(&self, value: Value) -> Result<Value, crate::error::CompileError> {
+        match self.float_kind {
+            Some(kind) => kind.check_runtime_float_value(value),
+            None => Ok(value),
+        }
+    }
+
+    pub fn checked_assign_index(&mut self, idx: usize, value: Value) -> Result<(), crate::error::CompileError> {
+        let value = self.check_float_element(value)?;
+        self.assign_index(idx, value);
+        Ok(())
     }
 
     /// The boxed elements, by value.
@@ -3781,6 +3841,7 @@ impl From<Vec<Value>> for ArrayData {
     fn from(values: Vec<Value>) -> Self {
         ArrayData {
             store: ArrayStore::Boxed(values),
+            float_kind: None,
         }
     }
 }

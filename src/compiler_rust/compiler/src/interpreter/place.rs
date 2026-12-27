@@ -602,6 +602,40 @@ pub(crate) fn find_unit_field_write_target(env: &Env, place: &Place) -> Option<(
     }
 }
 
+/// When `place` writes to an array index whose runtime container is a declared
+/// `[f32]` / `[f64]` array, return its `FloatArrayKind` so `checked_write_place`
+/// rejects non-float stores even through unannotated parameters.
+pub(crate) fn find_float_array_write_target(env: &Env, place: &Place) -> Option<crate::value::FloatArrayKind> {
+    let (last, prefix) = place.projections.split_last()?;
+    let Projection::Index(_) = last else {
+        return None;
+    };
+    let mut current = match &place.root_instance {
+        Some(instance) => Value::ClassInstance(Arc::clone(instance)),
+        None => env.get(&place.root)?.clone(),
+    };
+    for projection in prefix {
+        current = match (&current, projection) {
+            (Value::ClassInstance(instance), Projection::Field(name)) => instance.field(name)?,
+            (Value::Array(items), Projection::Index(index)) => {
+                items.get_value(normalize_index(items.len(), index)?)?
+            }
+            (Value::ByteArray(bytes), Projection::Index(index)) => {
+                let idx = normalize_index(bytes.len(), index)?;
+                Value::UInt {
+                    value: u64::from(bytes[idx]),
+                    width: 8,
+                }
+            }
+            _ => step_ref(&current, projection)?.clone(),
+        };
+    }
+    match current {
+        Value::Array(items) => items.float_kind(),
+        _ => None,
+    }
+}
+
 /// Write `value` through `place`.
 ///
 /// Returns `true` when the write landed, `false` when the path does not resolve

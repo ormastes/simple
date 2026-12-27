@@ -1322,11 +1322,17 @@ fn evaluate_method_call_inner(
         Value::Array(arr) => {
             if method == "concat"
                 && args.len() == 1
-                && crate::interpreter::numeric_array::static_kind(receiver, env, functions, classes)
-                    .is_some_and(|kind| kind.float_element().is_some())
+                && (arr.float_kind().is_some()
+                    || crate::interpreter::numeric_array::static_kind(receiver, env, functions, classes)
+                        .is_some_and(|kind| kind.float_element().is_some()))
             {
                 let other = evaluate_expr(&args[0].value, env, functions, classes, enums, impl_methods)?;
-                return collections::float_array_concat(arr, &other);
+                let float_kind = arr.float_kind().or_else(|| {
+                    crate::interpreter::numeric_array::static_kind(receiver, env, functions, classes)
+                        .and_then(|kind| kind.float_element())
+                        .and_then(|elem| elem.float_array_kind())
+                });
+                return collections::float_array_concat(arr, &other, float_kind);
             }
             if matches!((method, args.len()), ("insert" | "set", 2) | ("extend", 1)) {
                 if let Some(element) = crate::interpreter::numeric_array::static_kind(receiver, env, functions, classes)
@@ -1335,6 +1341,19 @@ fn evaluate_method_call_inner(
                     return crate::interpreter::interpreter_helpers::patterns::checked_array_copy_mutation(
                         arr, method, args, element, env, functions, classes, enums, impl_methods,
                     );
+                } else if let Some(fk) = arr.float_kind() {
+                    // Unannotated receiver holding a declared float array: validate
+                    // runtime floats only (no implicit integer widening).
+                    let (item, index, second) = crate::interpreter::interpreter_helpers::patterns::eval_unannotated_float_array_mutator_args(
+                        method, args, fk, env, functions, classes, enums, impl_methods,
+                    )?;
+                    let mut values = arr.to_vec();
+                    return Ok(match crate::interpreter::interpreter_helpers::patterns::apply_checked_float_copy_mutation(
+                        method, &mut values, fk, item, index, second,
+                    )? {
+                        Some(result) => result,
+                        None => Value::array(crate::value::ArrayData::from(values).with_float_kind(Some(fk))),
+                    });
                 }
             }
             if matches!(method, "contains" | "has" | "index_of" | "last_index_of" | "push" | "append")
@@ -1343,8 +1362,16 @@ fn evaluate_method_call_inner(
                 use crate::interpreter::numeric_array::{float_integer_eq, static_kind, NumericKind};
                 if let Some(elem) = static_kind(receiver, env, functions, classes).and_then(|kind| kind.float_element()) {
                     if matches!(method, "push" | "append") {
+                        let allow_int_widen = matches!(
+                            &args[0].value,
+                            simple_parser::ast::Expr::Integer(_) | simple_parser::ast::Expr::TypedInteger(_, _)
+                        ) || static_kind(&args[0].value, env, functions, classes) == Some(NumericKind::INTEGER);
                         let value = evaluate_expr(&args[0].value, env, functions, classes, enums, impl_methods)?;
-                        return Ok(collections::array_push_value(arr, elem.checked_element(value)?));
+                        return Ok(collections::array_push_value_with_float_kind(
+                            arr,
+                            elem.checked_element(value, allow_int_widen)?,
+                            elem.float_array_kind(),
+                        ));
                     }
                     if static_kind(&args[0].value, env, functions, classes) == Some(NumericKind::INTEGER) {
                         let needle = evaluate_expr(&args[0].value, env, functions, classes, enums, impl_methods)?;
@@ -1356,6 +1383,11 @@ fn evaluate_method_call_inner(
                             }
                         }));
                     }
+                } else if matches!(method, "push" | "append") && arr.float_kind().is_some() {
+                    let fk = arr.float_kind().unwrap();
+                    let value = evaluate_expr(&args[0].value, env, functions, classes, enums, impl_methods)?;
+                    let checked = fk.check_runtime_float_value(value)?;
+                    return Ok(collections::array_push_value_with_float_kind(arr, checked, Some(fk)));
                 }
             }
             if let Some(result) = collections::handle_packed_array_methods(

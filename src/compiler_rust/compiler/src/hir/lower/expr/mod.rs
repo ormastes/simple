@@ -4361,6 +4361,30 @@ impl Lowerer {
                 let needle = self.lower_expr(&arg.value, ctx)?;
                 vec![numeric_array::float_lookup_needle(needle, target, ctx)]
             }
+            ("push" | "append", Some(slot), [arg])
+                if element_ty.is_some() && self.flat_optional_array_inner(slot).is_some() =>
+            {
+                let inner = self.flat_optional_array_inner(slot).unwrap();
+                let value = self.lower_expr(&arg.value, ctx)?;
+                let value = self.narrowed_value_for_slot(value, slot, ctx);
+                vec![self.flatten_optional_array_element(value, inner)]
+            }
+            ("set" | "insert", Some(slot), [index, item])
+                if element_ty.is_some() && self.flat_optional_array_inner(slot).is_some() =>
+            {
+                let inner = self.flat_optional_array_inner(slot).unwrap();
+                let index = self.lower_expr(&index.value, ctx)?;
+                let item = self.lower_expr(&item.value, ctx)?;
+                let item = self.narrowed_value_for_slot(item, slot, ctx);
+                vec![index, self.flatten_optional_array_element(item, inner)]
+            }
+            ("has" | "contains" | "index_of" | "last_index_of", Some(slot), [arg])
+                if element_ty.is_some() && self.flat_optional_array_inner(slot).is_some() =>
+            {
+                let inner = self.flat_optional_array_inner(slot).unwrap();
+                let needle = self.lower_expr(&arg.value, ctx)?;
+                vec![self.flatten_optional_array_element(needle, inner)]
+            }
             _ => self.lower_call_args(args, ctx)?,
         };
 
@@ -5583,11 +5607,22 @@ impl Lowerer {
                 // A raw machine address, see `ptr` in the string table.
                 "ptr" | "data_ptr" if hir_args.is_empty() => Some(TypeId::I64),
                 "push" => Some(receiver.ty), // Returns the new array (same type)
-                // Commit the checked floating inputs lowered above. Falling
-                // through to generic dispatch would lower the AST arguments
-                // again and hand the original erased value to the store.
-                "set" if matches!(element_ty, Some(TypeId::F32 | TypeId::F64)) => Some(TypeId::BOOL),
-                "append" | "extend" if matches!(element_ty, Some(TypeId::F32 | TypeId::F64)) => Some(receiver.ty),
+                // Commit the checked floating and flattened optional inputs
+                // lowered above. Falling through to generic dispatch would
+                // lower the AST arguments again and hand the original
+                // erased/Option-wrapped value to the store.
+                "set"
+                    if matches!(element_ty, Some(TypeId::F32 | TypeId::F64))
+                        || element_ty.is_some_and(|slot| self.flat_optional_array_inner(slot).is_some()) =>
+                {
+                    Some(TypeId::BOOL)
+                }
+                "append" | "extend"
+                    if matches!(element_ty, Some(TypeId::F32 | TypeId::F64))
+                        || element_ty.is_some_and(|slot| self.flat_optional_array_inner(slot).is_some()) =>
+                {
+                    Some(receiver.ty)
+                }
                 "clear" => Some(TypeId::VOID),
                 // `[T].reserve(additional)` is the std `Reserve` trait's
                 // capacity hint: unit return, never touches `len`. Without

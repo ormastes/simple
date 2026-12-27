@@ -1,0 +1,51 @@
+# Reproducer spec for seed_optional_array_some_element_not_equal_2026-12-23
+#
+# Verifies that `[7]` and `[Some(7)]` in a declared `[i64?]` store the same
+# canonical bare element in both the Rust seed interpreter and seed JIT:
+# `bare == some` is true, `some.contains(7)` is true, and `"{some}"` is "[7]".
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, file_exists, env_set}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.env.variables.{env_get}
+
+describe "Seed optional array Some(x) element reproducer":
+    it "normalizes Some(x) and None in declared [T?] elements in interpreter and HIR":
+        val node_exec = file_read("src/compiler_rust/compiler/src/interpreter/node_exec.rs")
+        val hir_coll = file_read("src/compiler_rust/compiler/src/hir/lower/expr/collections.rs")
+        expect(node_exec).to_contain("pub(crate) fn normalize_optional_array_element")
+        expect(hir_coll).to_contain("pub(super) fn flatten_optional_array_element")
+
+    it "prints true true [7] for open_seed_some_element.spl on both interpreter and strict JIT":
+        val seed_bin = env_get("SIMPLE_SEED_BIN") ?? ""
+        if seed_bin != "":
+            expect(file_exists(seed_bin)).to_equal(true)
+            val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+            val prev_mode = env_get("SIMPLE_EXECUTION_MODE") ?? ""
+            val prev_strict = env_get("SIMPLE_JIT_STRICT_ALL") ?? ""
+            env_set("SIMPLE_RUST_SEED_WARNING", "0")
+            env_set("SIMPLE_EXECUTION_MODE", "interpreter")
+            val (i_out, _i_err, i_code) = process_run_bounded(
+                seed_bin,
+                ["run", "--mode=interpreter", "test/fixtures/compiler/optional_elements/open_seed_some_element.spl"],
+                30000,
+                65536
+            )
+            env_set("SIMPLE_EXECUTION_MODE", "jit")
+            env_set("SIMPLE_JIT_STRICT_ALL", "1")
+            val (j_out, _j_err, j_code) = process_run_bounded(
+                seed_bin,
+                ["run", "--mode=jit", "test/fixtures/compiler/optional_elements/open_seed_some_element.spl"],
+                30000,
+                65536
+            )
+            env_set("SIMPLE_RUST_SEED_WARNING", prev_warn)
+            env_set("SIMPLE_EXECUTION_MODE", prev_mode)
+            env_set("SIMPLE_JIT_STRICT_ALL", prev_strict)
+            expect(i_code).to_equal(0)
+            expect(i_out.trim()).to_equal("true true [7]")
+            expect(j_code).to_equal(0)
+            expect(j_out.trim()).to_equal("true true [7]")
+        else:
+            val test_rs = file_read("src/compiler_rust/compiler/tests/seed_cb_f64_opt_p2.rs")
+            expect(test_rs).to_contain("fn b3_optional_array_bare_and_some_equal_contains_and_display_both_engines()")

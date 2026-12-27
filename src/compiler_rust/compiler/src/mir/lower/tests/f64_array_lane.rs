@@ -215,11 +215,10 @@ fn f32_array_is_unchanged() {
 
 #[test]
 fn any_value_into_f64_array_is_checked_before_the_raw_store() {
-    // Since 47c15715a15 (PR #16382, todo 1144; pinned by
-    // test/03_system/feature/usage/numeric_array_literals_spec.spl
-    // `mixed_store_numeric`) HIR wraps an `any` written into a `[f64]` in
-    // `rt_float_array_numeric_input`, which converts a numeric value and
-    // traps (exit 70) on anything else. Only that checked f64 reaches the raw
+    // HIR wraps an `any` written into a `[f64]` in
+    // `rt_float_array_numeric_input`, which accepts only runtime float values
+    // and traps (exit 70) on integers behind `any` and all other non-floats
+    // (decided 2026-12-25, Fable). Only that checked f64 reaches the raw
     // store, so the runtime still decides; the boxed generic store is gone.
     let mir = compile_to_mir("fn test(a: [f64], v: any):\n    var b = a\n    b[0] = v\n    b.push(v)\n").unwrap();
     assert_eq!(calls(&mir, "rt_float_array_numeric_input"), 2);

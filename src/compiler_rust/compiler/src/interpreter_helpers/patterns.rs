@@ -319,9 +319,37 @@ fn apply_array_mutation_in_place(
     idx: Option<usize>,
     second: Option<Value>,
 ) -> Result<Option<Value>, CompileError> {
+    apply_array_mutation_with_float_kind(method, vec, None, item, idx, second)
+}
+
+fn apply_array_mutation_on_data(
+    method: &str,
+    arr: &mut crate::value::ArrayData,
+    item: Option<Value>,
+    idx: Option<usize>,
+    second: Option<Value>,
+) -> Result<Option<Value>, CompileError> {
+    let float_kind = arr.float_kind();
+    apply_array_mutation_with_float_kind(method, arr, float_kind, item, idx, second)
+}
+
+fn apply_array_mutation_with_float_kind(
+    method: &str,
+    vec: &mut Vec<Value>,
+    float_kind: Option<crate::value::FloatArrayKind>,
+    item: Option<Value>,
+    idx: Option<usize>,
+    second: Option<Value>,
+) -> Result<Option<Value>, CompileError> {
+    let check_float = |v: Value| -> Result<Value, CompileError> {
+        match float_kind {
+            Some(kind) => kind.check_runtime_float_value(v),
+            None => Ok(v),
+        }
+    };
     match method {
         "push" | "append" => {
-            vec.push(item.unwrap_or(Value::Nil));
+            vec.push(check_float(item.unwrap_or(Value::Nil))?);
             Ok(None)
         }
         "pop" => Ok(Some(vec.pop().unwrap_or(Value::Nil))),
@@ -330,21 +358,23 @@ fn apply_array_mutation_in_place(
         // `eval_array_mutator_args`). Returns `true` on success and `false`
         // (no mutation) when out of range, exactly like the native `bool` result.
         "set" => {
+            let val = check_float(second.unwrap_or(Value::Nil))?;
             let raw = idx.unwrap_or(0) as i64;
             let len = vec.len() as i64;
             let i = if raw < 0 { len + raw } else { raw };
             if i < 0 || i >= len {
                 return Ok(Some(Value::Bool(false)));
             }
-            vec[i as usize] = second.unwrap_or(Value::Nil);
+            vec[i as usize] = val;
             Ok(Some(Value::Bool(true)))
         }
         "insert" => {
+            let val = check_float(second.unwrap_or(Value::Nil))?;
             let i = idx.unwrap_or(0);
             if i > vec.len() {
                 return Err(index_out_of_bounds(i as i64, vec.len()));
             }
-            vec.insert(i, second.unwrap_or(Value::Nil));
+            vec.insert(i, val);
             Ok(None)
         }
         // Returns the REMOVED ELEMENT, like `pop` above — not the array. Both
@@ -361,10 +391,28 @@ fn apply_array_mutation_in_place(
         }
         "extend" | "merge" => {
             match item {
-                Some(Value::Array(other)) => vec.extend(other.iter().cloned()),
+                Some(Value::Array(other)) => {
+                    if let Some(kind) = float_kind {
+                        let checked = other
+                            .iter()
+                            .cloned()
+                            .map(|v| kind.check_runtime_float_value(v))
+                            .collect::<Result<Vec<_>, _>>()?;
+                        vec.extend(checked);
+                    } else {
+                        vec.extend(other.iter().cloned());
+                    }
+                }
                 // A `[u8]` that holds a wider integer is boxed; its operand arrives packed.
                 Some(Value::ByteArray(other)) | Some(Value::FrozenByteArray(other)) => {
-                    vec.extend(Value::byte_array_values(&other));
+                    if let Some(kind) = float_kind {
+                        let vals = Value::byte_array_values(&other);
+                        if let Some(first) = vals.into_iter().next() {
+                            kind.check_runtime_float_value(first)?;
+                        }
+                    } else {
+                        vec.extend(Value::byte_array_values(&other));
+                    }
                 }
                 _ => {
                     let ctx = ErrorContext::new()
@@ -574,17 +622,45 @@ fn eval_array_mutator_args(
         _ => (None, None),
     };
     if let Some(kind) = element {
+        use crate::interpreter::numeric_array::{static_kind, NumericKind};
         let is_bulk = matches!(method, "extend" | "merge");
+        let allow_item_int_widen = args.first().is_some_and(|arg| {
+            if is_bulk {
+                static_kind(&arg.value, env, functions, classes).and_then(|k| k.element())
+                    == Some(NumericKind::INTEGER)
+                    || crate::interpreter::numeric_array::is_byte_list_field(&arg.value, env, functions, classes)
+                    || matches!(
+                        crate::interpreter::resolve_assign_slot_type(&arg.value, env, classes),
+                        Some(ref ty) if crate::interpreter::numeric_array::is_byte_list(ty)
+                    )
+            } else {
+                matches!(
+                    &arg.value,
+                    simple_parser::ast::Expr::Integer(_) | simple_parser::ast::Expr::TypedInteger(_, _)
+                ) || static_kind(&arg.value, env, functions, classes) == Some(NumericKind::INTEGER)
+            }
+        });
+        let allow_second_int_widen = args.get(1).is_some_and(|arg| {
+            matches!(
+                &arg.value,
+                simple_parser::ast::Expr::Integer(_) | simple_parser::ast::Expr::TypedInteger(_, _)
+            ) || static_kind(&arg.value, env, functions, classes) == Some(NumericKind::INTEGER)
+        });
         let item = match item {
             Some(Value::Array(values)) if is_bulk => {
-                let converted = values.iter().cloned().map(|value| kind.checked_element(value))
+                let converted = values
+                    .iter()
+                    .cloned()
+                    .map(|value| kind.checked_element(value, allow_item_int_widen))
                     .collect::<Result<Vec<_>, _>>()?;
                 Some(Value::array(converted))
             }
-            Some(value) if !is_bulk => Some(kind.checked_element(value)?),
+            Some(value) if !is_bulk => Some(kind.checked_element(value, allow_item_int_widen)?),
             other => other,
         };
-        let second = second.map(|value| kind.checked_element(value)).transpose()?;
+        let second = second
+            .map(|value| kind.checked_element(value, allow_second_int_widen))
+            .transpose()?;
         return Ok((item, idx, second));
     }
     Ok((item, idx, second))
@@ -617,10 +693,38 @@ pub(crate) fn checked_array_copy_mutation(
     let (item, index, second) =
         eval_array_mutator_args(method, args, Some(element), env, functions, classes, enums, impl_methods)?;
     let mut values = source.to_vec();
-    Ok(match apply_array_mutation_in_place(method, &mut values, item, index, second)? {
+    let float_kind = element.float_array_kind();
+    Ok(match apply_array_mutation_with_float_kind(method, &mut values, float_kind, item, index, second)? {
         Some(result) => result,
-        None => Value::array(values),
+        None => Value::array(crate::value::ArrayData::from(values).with_float_kind(float_kind)),
     })
+}
+
+/// Evaluate mutator args for an unannotated receiver holding a runtime float
+/// array (no static integer-widening permission).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn eval_unannotated_float_array_mutator_args(
+    method: &str,
+    args: &[simple_parser::ast::Argument],
+    _float_kind: crate::value::FloatArrayKind,
+    env: &mut Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+    impl_methods: &ImplMethods,
+) -> Result<(Option<Value>, Option<usize>, Option<Value>), CompileError> {
+    eval_array_mutator_args(method, args, None, env, functions, classes, enums, impl_methods)
+}
+
+pub(crate) fn apply_checked_float_copy_mutation(
+    method: &str,
+    vec: &mut Vec<Value>,
+    float_kind: crate::value::FloatArrayKind,
+    item: Option<Value>,
+    idx: Option<usize>,
+    second: Option<Value>,
+) -> Result<Option<Value>, CompileError> {
+    apply_array_mutation_with_float_kind(method, vec, Some(float_kind), item, idx, second)
 }
 
 /// Evaluate (and validate) the operands of a `DICT_MUTATING_METHODS` call
@@ -889,7 +993,7 @@ pub(crate) fn try_field_array_mutation_in_place(
                 }
                 let vec = Arc::make_mut(arc);
                 Some(
-                    apply_array_mutation_in_place(method, vec, item, idx, second)
+                    apply_array_mutation_on_data(method, vec, item, idx, second)
                         .map(|popped| popped.unwrap_or_else(|| Value::Array(Arc::clone(arc)))),
                 )
             }
@@ -929,7 +1033,7 @@ pub(crate) fn try_field_array_mutation_in_place(
                     crate::perf_counters::bump(&crate::perf_counters::SELF_FIELD_ARR_COW_ELEMS_CLONED, arc.len() as u64);
                 }
                 let vec = Arc::make_mut(arc);
-                apply_array_mutation_in_place(method, vec, item, idx, second)?
+                apply_array_mutation_on_data(method, vec, item, idx, second)?
             };
             let new_array_val = Value::Array(Arc::clone(arc));
             Ok(Some(popped.unwrap_or(new_array_val)))
@@ -1102,7 +1206,7 @@ pub(crate) fn try_place_mutation_in_place(
                     Value::Array(arc) => {
                         let vec = Arc::make_mut(arc);
                         Some(
-                            apply_array_mutation_in_place(method, vec, item, idx, second)
+                            apply_array_mutation_on_data(method, vec, item, idx, second)
                                 .map(|popped| popped.unwrap_or_else(|| Value::Array(Arc::clone(arc)))),
                         )
                     }
@@ -1188,7 +1292,7 @@ pub(crate) fn try_place_mutation_in_place(
             note_place_mutation(arc.len(), Arc::strong_count(arc));
             let popped = {
                 let vec = Arc::make_mut(arc);
-                apply_array_mutation_in_place(method, vec, item, idx, second)?
+                apply_array_mutation_on_data(method, vec, item, idx, second)?
             };
             // Hand the (already-mutated) Arc back as the expression result — an
             // O(1) refcount bump — except for `pop`/`remove`, whose result is the
@@ -2670,7 +2774,7 @@ fn handle_method_call_with_self_update_inner(
                         }
                         let popped = {
                             let vec = Arc::make_mut(arc);
-                            match apply_array_mutation_in_place(m, vec, item, idx, second) {
+                            match apply_array_mutation_on_data(m, vec, item, idx, second) {
                                 Ok(p) => p,
                                 Err(e) => {
                                     if released {
