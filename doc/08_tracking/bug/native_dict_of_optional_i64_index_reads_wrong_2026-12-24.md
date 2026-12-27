@@ -1,6 +1,6 @@
 # Native: d[k] on a Dict<text, i64?> gives a wrong number, d[k] += does not link
 
-**Status:** open
+Status: CLOSED (2026-12-27)
 **Severity:** P1
 **Found:** 2026-12-24
 
