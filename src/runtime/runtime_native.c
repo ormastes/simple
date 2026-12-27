@@ -19740,6 +19740,14 @@ int64_t rt_file_read_regular_no_follow_last_failure(void) {
  * The extra byte still detects growth beyond max_bytes after the handle stat.
  * Bounded read requests also avoid faulting a policy-sized destination on host
  * filesystems when a file shrinks between stat and read. */
+static void rt_secure_free_bytes(uint8_t* bytes, size_t len) {
+    if (!bytes) return;
+    volatile uint8_t* p = (volatile uint8_t*)bytes;
+    for (size_t i = 0; i < len; i++) p[i] = 0;
+    rt_memory_barrier();
+    free(bytes);
+}
+
 static int rt_read_regular_no_follow_buffer(const uint8_t* path_ptr,
         uint64_t path_len, int64_t max_bytes, uint8_t** out, size_t* out_len) {
     char path[RT_TEXT_PATH_MAX];
@@ -19789,8 +19797,10 @@ static int rt_read_regular_no_follow_buffer(const uint8_t* path_ptr,
     while (total < limit) {
         if (total == capacity) {
             size_t grown = capacity > limit / 2 ? limit : capacity * 2;
-            uint8_t* replacement = (uint8_t*)rt_observed_realloc_v1(bytes, grown);
+            uint8_t* replacement = (uint8_t*)rt_observed_malloc_v1(grown);
             if (!replacement) { error = 9; goto done; }
+            if (total > 0) memcpy(replacement, bytes, total);
+            rt_secure_free_bytes(bytes, total);
             bytes = replacement;
             capacity = grown;
         }
@@ -19818,7 +19828,7 @@ done:
     rt_crt_close(fd);
 #endif
     if (error != 100) {
-        free(bytes);
+        rt_secure_free_bytes(bytes, total);
         return error;
     }
     *out = bytes;
@@ -19866,10 +19876,10 @@ int64_t rt_file_read_regular_no_follow_bounded_bytes(const uint8_t* path_ptr, ui
     if (status != 100) return RT_RNF_FAIL(status);
     rt_rnf_last_failure = 100;
     SplArray* result = rt_byte_array_new_len((uint64_t)total);
-    if (!result) { free(bytes); return RT_RNF_FAIL(9); }
+    if (!result) { rt_secure_free_bytes(bytes, total); return RT_RNF_FAIL(9); }
     RtCoreArray* array = rt_core_array_ptr(result);
     if (total > 0 && array) memcpy(array->data, bytes, total);
-    free(bytes);
+    rt_secure_free_bytes(bytes, total);
     return (int64_t)(uintptr_t)result;
 }
 
@@ -23580,10 +23590,10 @@ static int64_t rt_bytes_buffer_to_array(int status, uint8_t* bytes, size_t total
     if (status != 100) return RT_RNF_FAIL(status);
     rt_rnf_last_failure = 100;
     SplArray* result = rt_byte_array_new_len((uint64_t)total);
-    if (!result) { free(bytes); return RT_RNF_FAIL(9); }
+    if (!result) { rt_secure_free_bytes(bytes, total); return RT_RNF_FAIL(9); }
     RtCoreArray* array = rt_core_array_ptr(result);
     if (total > 0 && array) memcpy(array->data, bytes, total);
-    free(bytes);
+    rt_secure_free_bytes(bytes, total);
     return (int64_t)(uintptr_t)result;
 }
 

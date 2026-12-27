@@ -1,0 +1,163 @@
+# Purpose and audience: compiler engineers verifying that bootstrap-erased
+# `T?` return types on same-module functions and externs are recovered in
+# HmInferContext.env so valid `if val` / `case Some(...)` calls do not fail
+# with spurious `error[SPL-PAT-001]: expects Option<T>, found 'i64'`.
+# @cover src/compiler/30.types/type_infer/inference_control.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# Prevention spec: bootstrap-erased same-module `T?` returns do not trip `SPL-PAT-001`
+
+Under `SIMPLE_BOOTSTRAP=1`, `declaration_lowering.spl` deliberately erases
+`HirFunction.return_type` for `-> T?` functions and `extern fn ... -> T?`
+declarations to the bootstrap `i64` return ABI while keeping the declared
+`Optional(T)` return type on the module symbol.
+
+`HmInferContext.infer_module` and `infer_function_with_declared_return` must
+bind the recovered `rti_bootstrap_optional_body_return_v1(module, fn_)` return
+type into `self.env` (both in the forward-declaration loop and after inferring
+the callee's body) so same-module callers using `if val` or `match ... case
+Some(...)` see `T?` rather than erased `i64`:
+- `src/lib/nogc_sync_mut/io/file_ops.spl` (`_atomic_write_target -> text?`)
+- `src/lib/nogc_sync_mut/io_runtime.spl` (`_file_read_fast_utf8_v1 -> text?`)
+- `src/lib/common/text_bytes.spl` (`extern fn rt_array_concat -> [u8]?`)
+- `src/lib/nogc_sync_mut/terminal/credential/store.spl` (`-> SecretBytes?`)
+
+Genuine non-optional `-> i64` functions must still be refused with `SPL-PAT-001`.
+"""
+
+# @tag:unit
+# @tag:compiler
+# @tag:type_infer
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.{HirModule, HirType, HirTypeKind}
+use compiler.hir.return_type_interface_v1.{rti_bootstrap_optional_body_return_v1}
+use compiler.driver.driver_typecheck_severity.{TypecheckPassSeverity}
+use compiler.driver.hir_typecheck_consumer_v1.{collect_module_fn_value_receipt_v1, collect_module_typecheck_receipt_v1}
+
+fn lower_with_bootstrap_erased_option_returns(src: text) -> HirModule:
+    """Lower `src` and simulate `SIMPLE_BOOTSTRAP=1` ABI return erasure on all
+    Optional-returning functions (replacing `fn_.return_type` with `i64` stamped
+    with `fn_.span` while preserving the symbol's declared `Optional(T)` type).
+    Works identically whether or not `SIMPLE_BOOTSTRAP=1` is set in the runner."""
+    val file = "src/lib/nogc_sync_mut/io/file_ops_bootstrap_opt_prev.spl"
+    val parsed = parse_full_frontend(src, file, "lib.nogc_sync_mut.io.file_ops_bootstrap_opt_prev", Logger(level: 0))
+    var lowering = HirLowering.with_filename(file)
+    var module = lowering.lower_module(parsed)
+    expect(lowering.errors.len()).to_equal(0)
+    var erased_fns = module.functions
+    for key in module.functions.keys():
+        val fn_ = module.functions[key]
+        match fn_.return_type.kind:
+            case HirTypeKind.Optional(_):
+                val abi_i64 = HirType(kind: HirTypeKind.Int(64, true), span: fn_.span)
+                var copy = fn_
+                copy.return_type = abi_i64
+                erased_fns[key] = copy
+            case _:
+                pass
+    module.functions = erased_fns
+    module
+
+describe "bootstrap-erased same-module Optional returns":
+    it "accepts if-val, match Some, forward calls, and extern Option returns without SPL-PAT-001":
+        val src = "struct SecretBox:\n" +
+            "    len_: i64\n" +
+            "\n" +
+            "extern fn rt_concat_opt(a: [u8], b: [u8]) -> [u8]?\n" +
+            "\n" +
+            "fn call_before_def(x: text) -> i64:\n" +
+            "    if val box = make_secret_opt(x):\n" +
+            "        return box.len_\n" +
+            "    0\n" +
+            "\n" +
+            "fn target_opt(path: text) -> text?:\n" +
+            "    if path == \"\":\n" +
+            "        return None\n" +
+            "    Some(path)\n" +
+            "\n" +
+            "fn make_secret_opt(x: text) -> SecretBox?:\n" +
+            "    if x == \"\":\n" +
+            "        return None\n" +
+            "    Some(SecretBox(len_: x.len()))\n" +
+            "\n" +
+            "fn use_if_val(path: text) -> bool:\n" +
+            "    if val target = target_opt(path):\n" +
+            "        return target != \"\"\n" +
+            "    false\n" +
+            "\n" +
+            "fn use_match_some(path: text) -> text:\n" +
+            "    match target_opt(path):\n" +
+            "        case Some(content): content\n" +
+            "        case None: \"\"\n" +
+            "\n" +
+            "fn use_extern_opt(a: [u8], b: [u8]) -> bool:\n" +
+            "    if val joined = rt_concat_opt(a, b):\n" +
+            "        return joined.len() > 0\n" +
+            "    false\n" +
+            "\n" +
+            "fn call_after_def(x: text) -> i64:\n" +
+            "    if val box = make_secret_opt(x):\n" +
+            "        return box.len_\n" +
+            "    0\n"
+
+        val module = lower_with_bootstrap_erased_option_returns(src)
+        var recovered_opts = 0
+        for fn_ in module.functions.values():
+            if fn_.name == "rt_concat_opt" or fn_.name == "target_opt" or fn_.name == "make_secret_opt":
+                expect(fn_.return_type.kind == HirTypeKind.Int(64, true)).to_equal(true)
+                val recovered = rti_bootstrap_optional_body_return_v1(module, fn_)
+                val is_opt = match recovered.kind:
+                    case HirTypeKind.Optional(_): true
+                    case _: false
+                expect(is_opt).to_equal(true)
+                recovered_opts = recovered_opts + 1
+        expect(recovered_opts).to_equal(3)
+
+        val adv = collect_module_typecheck_receipt_v1(
+            "lib.nogc_sync_mut.io.file_ops_bootstrap_opt_prev",
+            module,
+            TypecheckPassSeverity.Advisory
+        )
+        val fn_val = collect_module_fn_value_receipt_v1(
+            "lib.nogc_sync_mut.io.file_ops_bootstrap_opt_prev",
+            module
+        )
+        expect(adv.errors.join("; ").contains("SPL-PAT-001")).to_equal(false)
+        expect(fn_val.messages.join("; ").contains("SPL-PAT-001")).to_equal(false)
+
+    it "still refuses genuine non-optional i64 returns in if-val and match Some":
+        val bad_if_src = "fn plain_count(x: i64) -> i64:\n" +
+            "    x + 1\n" +
+            "\n" +
+            "fn bad_if_val(x: i64) -> i64:\n" +
+            "    if val n = plain_count(x):\n" +
+            "        return n\n" +
+            "    0\n"
+        val bad_match_src = "fn plain_count(x: i64) -> i64:\n" +
+            "    x + 1\n" +
+            "\n" +
+            "fn bad_match(x: i64) -> i64:\n" +
+            "    match plain_count(x):\n" +
+            "        case Some(n): n\n" +
+            "        case _: 0\n"
+
+        val mod_if = lower_with_bootstrap_erased_option_returns(bad_if_src)
+        val adv_if = collect_module_typecheck_receipt_v1(
+            "lib.nogc_sync_mut.io.file_ops_bootstrap_opt_prev",
+            mod_if,
+            TypecheckPassSeverity.Advisory
+        )
+        expect(adv_if.errors.join("; ")).to_contain("error[SPL-PAT-001]")
+
+        val mod_match = lower_with_bootstrap_erased_option_returns(bad_match_src)
+        val adv_match = collect_module_typecheck_receipt_v1(
+            "lib.nogc_sync_mut.io.file_ops_bootstrap_opt_prev",
+            mod_match,
+            TypecheckPassSeverity.Advisory
+        )
+        expect(adv_match.errors.join("; ")).to_contain("error[SPL-PAT-001]")
