@@ -93,3 +93,9 @@ Items requiring unavailable physical boards (KV260, StarFive VF2/JH7110, UP Squa
 
 - **TODO DB (`1,344` rows after `C14-Sync`):** `886 closed`, `224 open` (+1 from `585`), `136 blocked`, `98 verification_pending` (-1 from `585`).
 - **Next:** Wave 15 QEMU fix & closure campaign across RISC-V, ARM, and x86 (using OVMF, AAVMF, and OpenSBI firmware verified present on `thor`).
+
+## Wave 15 — QEMU RISC-V, ARM, x86 & Shared-OS Results (2026-12-27, Merged)
+- See [qemu_riscv_arm_x86_closure_plan_2026-12-27.md](qemu_riscv_arm_x86_closure_plan_2026-12-27.md) for the full Wave 15 ledger, real code fixes, live QEMU/AAVMF/OpenSBI boot receipts, and remaining follow-ups.
+- Merged PRs: **`#21701`** (`W15-x86`), **`#21703`** (`W15-ARM`), **`#21708`** (`W15-Shared-OS`), **`#21714`** (`W15-RISCV`), and `W15-Sync` (this PR).
+- Final post-Wave-15 live tally (`4,647` shards, `UNPARSED=0`): **`3,528 closed`**, `447 verification_pending` (`VP_P01=156`), `362 open` (`OPEN_P01=21`), `278 fixed` (`FIXED_P01=67`), `26 blocked`, `5 in_progress`, `1 verification`.
+- TODO DB (`1,344` rows): `886 closed`, `224 open`, `136 blocked`, `98 verification_pending`.
