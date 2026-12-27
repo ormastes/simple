@@ -1,0 +1,82 @@
+# @req REQ-SSPEC-COMPILER
+# @tag: unit, compiler, driver, typecheck
+#
+# Prevention spec for native_build_reverse_reference_facts_freed_with_typecheck_scope_2026-12-24:
+# ensures every typecheck receipt scope opens, seals, and publishes a reverse-reference
+# module batch (aborting on failure), and that unbatched registrations inside a transient
+# scope are refused instead of leaking freed text pointers into process-wide lists.
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use compiler.common.cache.reverse_reference_facts.{
+    reverse_reference_owner_begin_v1,
+    reverse_reference_owner_end_v1,
+    reverse_reference_owner_register_v1,
+    reverse_reference_owner_family_complete_v1,
+    reverse_reference_owner_snapshot_v1,
+    reverse_reference_module_begin_v1,
+    reverse_reference_module_seal_v1,
+    reverse_reference_module_publish_v1,
+    reverse_reference_module_abort_v1
+}
+use std.nogc_async_mut.sffi.transient.{
+    transient_scope_begin,
+    transient_scope_pause,
+    transient_scope_end,
+    transient_array_scope_state_v1
+}
+
+describe "w10b reverse-reference typecheck scope prevention":
+    it "refuses unbatched registrations inside a transient scope without retaining freed texts":
+        expect(reverse_reference_owner_begin_v1()).to_equal(true)
+        expect(transient_scope_begin()).to_equal(true)
+        reverse_reference_owner_register_v1("w10b-fam", "ephemeral", "consumer", "ev")
+        expect(transient_scope_pause()).to_equal(true)
+        expect(transient_scope_end()).to_equal(true)
+        val snap = reverse_reference_owner_snapshot_v1()
+        expect(snap.facts.len()).to_equal(0)
+        expect(reverse_reference_owner_family_complete_v1("w10b-fam")).to_equal(false)
+        reverse_reference_owner_end_v1()
+
+    it "keeps batched registrations across scope end only after seal and publish":
+        expect(reverse_reference_owner_begin_v1()).to_equal(true)
+        val token = reverse_reference_module_begin_v1()
+        expect(token >= 0).to_equal(true)
+        expect(transient_scope_begin()).to_equal(true)
+        reverse_reference_owner_register_v1("w10b-batch", "kept-a", "consumer", "ev")
+        expect(transient_scope_pause()).to_equal(true)
+        val sealed = reverse_reference_module_seal_v1(token)
+        expect(sealed).to_equal(true)
+        expect(transient_scope_end()).to_equal(true)
+        expect(reverse_reference_module_publish_v1(token)).to_equal(true)
+        val snap = reverse_reference_owner_snapshot_v1()
+        expect(snap.facts.len()).to_equal(1)
+        expect(snap.facts[0].subject_identity).to_equal("kept-a")
+        expect(transient_array_scope_state_v1()).to_equal(0)
+        reverse_reference_owner_end_v1()
+
+    it "drops batched registrations cleanly when aborted":
+        expect(reverse_reference_owner_begin_v1()).to_equal(true)
+        val token = reverse_reference_module_begin_v1()
+        expect(token >= 0).to_equal(true)
+        expect(transient_scope_begin()).to_equal(true)
+        reverse_reference_owner_register_v1("w10b-abort", "dropped", "consumer", "ev")
+        expect(transient_scope_pause()).to_equal(true)
+        expect(transient_scope_end()).to_equal(true)
+        expect(reverse_reference_module_abort_v1(token)).to_equal(true)
+        val snap = reverse_reference_owner_snapshot_v1()
+        expect(snap.facts.len()).to_equal(0)
+        expect(reverse_reference_owner_family_complete_v1("w10b-abort")).to_equal(true)
+        reverse_reference_owner_end_v1()
+
+    it "guards all three typecheck receipt scopes with begin/seal/publish/abort":
+        val lowering_src = file_read("src/compiler/80.driver/driver_hir_pipeline_lowering.spl")
+        expect(lowering_src).to_contain("val reverse_token = if receipt_scoped: reverse_reference_module_begin_v1() else: 0")
+        expect(lowering_src).to_contain("reverse_reference_module_seal_v1(reverse_token)")
+        expect(lowering_src).to_contain("reverse_reference_module_publish_v1(reverse_token)")
+        expect(lowering_src).to_contain("reverse_reference_module_abort_v1(reverse_token)")
+
+        val passes_src = file_read("src/compiler/80.driver/driver_hir_pipeline_passes.spl")
+        expect(passes_src.split("reverse_reference_module_begin_v1()").len()).to_equal(3)
+        expect(passes_src.split("reverse_reference_module_seal_v1(reverse_token)").len()).to_equal(3)
+        expect(passes_src.split("reverse_reference_module_publish_v1(reverse_token)").len()).to_equal(3)
+        expect(passes_src.split("reverse_reference_module_abort_v1(reverse_token)").len()).to_equal(3)
