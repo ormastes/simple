@@ -21,6 +21,7 @@ use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
 use std.common.json.value.{JsonValue, json_parse_value_strict, json_value_as_array,
     json_value_as_bool, json_value_as_text, json_value_field}
 use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.parser.{parse}
 use std.common.sdn.value.{SdnValue}
 use std.common.string_core.{str_to_lower}
 use std.nogc_sync_mut.env.platform.{detect_os}
@@ -1165,6 +1166,122 @@ fn _copy_regular_tree_recursive(src_dir: text, dst_dir: text, rel_prefix: text, 
             return Err("Refusing non-regular entry in libs archive: '{rel_name}'")
     Ok(out)
 
+fn _copy_noarch_package_tree_recursive(src_dir: text, dst_dir: text, rel_prefix: text, installed: [InstalledToolEntry]) -> Result<[InstalledToolEntry], text>:
+    if not dir_is_real_no_follow(dst_dir):
+        if not dir_create_all(dst_dir) or not dir_is_real_no_follow(dst_dir):
+            return Err("Cannot create package destination directory: {dst_dir}")
+    val existing_dst_entries = dir_list(dst_dir)
+    var out = installed
+    for entry_name in dir_list(src_dir):
+        if entry_name == "." or entry_name == ".." or entry_name.starts_with("."):
+            continue
+        val src_path = src_dir + "/" + entry_name
+        val dst_path = dst_dir + "/" + entry_name
+        val rel_name = if rel_prefix == "": entry_name else: rel_prefix + "/" + entry_name
+        if dir_is_real_no_follow(src_path):
+            out = _copy_noarch_package_tree_recursive(src_path, dst_path, rel_name, out)?
+        elif file_is_regular_no_follow(src_path):
+            if (file_exists(dst_path) or existing_dst_entries.contains(entry_name)) and not file_is_regular_no_follow(dst_path):
+                return Err("Refusing to overwrite non-regular destination path: '{rel_name}'")
+            val file_sha = compute_file_sha256(src_path)?
+            if not file_copy(src_path, dst_path):
+                return Err("Failed copying package file '{rel_name}' into '{dst_dir}'")
+            out.push(InstalledToolEntry(name: rel_name, path: dst_path, sha256: file_sha))
+        else:
+            return Err("Refusing non-regular entry in package archive: '{rel_name}'")
+    Ok(out)
+
+fn _is_safe_noarch_rel_path(rel_path: text) -> bool:
+    if rel_path == "" or rel_path.starts_with("/") or rel_path.ends_with("/") or rel_path.contains("\\"):
+        return false
+    if rel_path == TOOLS_INSTALL_RECEIPT_FILE:
+        return false
+    for idx in 0..rel_path.byte_len():
+        val b = rel_path.byte_at(idx) as i64
+        if b < 32 or b == 127:
+            return false
+    val parts = rel_path.split("/")
+    for part in parts:
+        if part == "" or part == "." or part == ".." or part.starts_with("."):
+            return false
+    true
+
+fn _noarch_parent_dirs_are_real(pkg_dest: text, rel_path: text) -> bool:
+    val parts = rel_path.split("/")
+    if parts.len() <= 1:
+        return true
+    var cur = pkg_dest
+    var idx = 0
+    while idx + 1 < parts.len():
+        cur = cur + "/" + parts[idx]
+        if not dir_is_real_no_follow(cur):
+            return false
+        idx = idx + 1
+    true
+
+fn _sdn_dict_string(fields: Dict<text, SdnValue>, key: text) -> text:
+    if not fields.contains_key(key):
+        return ""
+    match fields[key]:
+        case SdnValue.String(s): s
+        case _: ""
+
+fn _read_prior_noarch_receipt_entries(pkg_dest: text) -> [InstalledToolEntry]:
+    if not dir_is_real_no_follow(pkg_dest):
+        return []
+    val receipt_path = pkg_dest + "/" + TOOLS_INSTALL_RECEIPT_FILE
+    if not file_exists(receipt_path) or not file_is_regular_no_follow(receipt_path):
+        return []
+    val raw = match file_read_regular_no_follow_bounded(receipt_path, 16777216):
+        case Ok(content): content
+        case Err(_): return []
+    val parsed = match parse(raw):
+        case Ok(doc): doc
+        case Err(_): return []
+    val root = match parsed:
+        case SdnValue.Dict(fields): fields
+        case _: return []
+    if _sdn_dict_string(root, "bundle") != "noarch-spk":
+        return []
+    if not root.contains_key("tools"):
+        return []
+    val tool_items = match root["tools"]:
+        case SdnValue.Array(items): items
+        case _: return []
+    var out: [InstalledToolEntry] = []
+    for item in tool_items:
+        match item:
+            case SdnValue.Dict(entry_fields):
+                val rel_name = _sdn_dict_string(entry_fields, "name")
+                val entry_path = _sdn_dict_string(entry_fields, "path")
+                val entry_sha = _sdn_dict_string(entry_fields, "sha256")
+                if _is_safe_noarch_rel_path(rel_name) and sha256_lower_hex_valid(entry_sha):
+                    out.push(InstalledToolEntry(name: rel_name, path: entry_path, sha256: entry_sha))
+            case _: ()
+    out
+
+fn _cleanup_removed_noarch_files(pkg_dest: text, prior_entries: [InstalledToolEntry], new_entries: [InstalledToolEntry]):
+    if prior_entries.len() == 0 or not dir_is_real_no_follow(pkg_dest):
+        return
+    var present: Dict<text, bool> = {}
+    for item in new_entries:
+        present[item.name] = true
+    for prev in prior_entries:
+        if present.contains_key(prev.name):
+            continue
+        if not _is_safe_noarch_rel_path(prev.name) or not sha256_lower_hex_valid(prev.sha256):
+            continue
+        if not _noarch_parent_dirs_are_real(pkg_dest, prev.name):
+            continue
+        val target_path = pkg_dest + "/" + prev.name
+        if not file_exists(target_path) or not file_is_regular_no_follow(target_path):
+            continue
+        match compute_file_sha256(target_path):
+            case Ok(current_sha):
+                if current_sha == prev.sha256:
+                    file_delete(target_path)
+            case Err(_): ()
+
 fn _find_extracted_backends_dir(stage_root: text) -> Result<text, text>:
     if _dir_has_shared_library(stage_root + "/lib"):
         return Ok(stage_root + "/lib")
@@ -1683,7 +1800,7 @@ pub fn read_tools_install_receipt_text(install_dir: text) -> Result<text, text>:
     val path = dir + "/" + TOOLS_INSTALL_RECEIPT_FILE
     if not file_exists(path):
         return Err("No tools installation receipt found at '{path}'; run 'simple pkg tools install'")
-    file_read_regular_no_follow_bounded(path, 1048576)
+    file_read_regular_no_follow_bounded(path, 16777216)
 
 fn _download_or_reuse_cached_release_asset(
     repo: text,
@@ -1981,7 +2098,8 @@ pub fn download_and_install_split_repo_release(req: SplitRepoReleaseRequest) -> 
                         dir_remove_all(stage_dir)
                         return Err(reason)
                 val pkg_dest = pkg_base_dir + "/" + pkg_id
-                installed = match _copy_regular_tree_recursive(payload_root, pkg_dest, "", installed):
+                val prior_entries = _read_prior_noarch_receipt_entries(pkg_dest)
+                installed = match _copy_noarch_package_tree_recursive(payload_root, pkg_dest, "", installed):
                     case Ok(items): items
                     case Err(reason):
                         dir_remove_all(stage_dir)
@@ -1989,6 +2107,7 @@ pub fn download_and_install_split_repo_release(req: SplitRepoReleaseRequest) -> 
                 dir_remove_all(stage_dir)
                 if installed.len() == 0:
                     return Err("No package files found in noarch archive '{asset_name}' from '{repo}'")
+                _cleanup_removed_noarch_files(pkg_dest, prior_entries, installed)
                 final_install_dir = pkg_dest
                 final_bundle = "noarch-spk"
                 if asset_name.ends_with("-noarch.spk"):
