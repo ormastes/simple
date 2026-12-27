@@ -1,0 +1,55 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @req REQ-SSPEC-UNIT
+"""Repro & prevention for `native_dict_class_method_returned_dict_read_undecoded_2026-12-26`.
+
+`val d = o.dict()` where `Opt<T>.dict() -> Dict<i64, T>` lost the concrete
+value type when reading `d[k]`: `f64` and `text` printed raw addresses and a
+record crashed with SIGSEGV (`ptr >> 3`), while an explicit annotation
+`val e: Dict<i64, f64> = o.dict()` worked.
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val RETURNED_DICT_REPRO_SRC = r"""struct R:
+    n: i64
+
+class Opt<T>:
+    hash: Dict<i64, T>
+
+    fn dict() -> Dict<i64, T>:
+        self.hash
+
+fn main() -> i64:
+    val hi: Dict<i64, i64> = {4: 40}
+    val oi = Opt<i64>(hash: hi)
+    val di = oi.dict()
+    print "i:{di[4]}"
+
+    val hf: Dict<i64, f64> = {4: 2.25}
+    val of_ = Opt<f64>(hash: hf)
+    val df = of_.dict()
+    print "f:{df[4]}"
+    val ef: Dict<i64, f64> = of_.dict()
+    print "ef:{ef[4]}"
+
+    val ht: Dict<i64, text> = {4: "hello"}
+    val ot = Opt<text>(hash: ht)
+    val dt = ot.dict()
+    print "t:{dt[4]}"
+
+    val hr: Dict<i64, R> = {2: R(n: 7)}
+    val or_ = Opt<R>(hash: hr)
+    val dr = or_.dict()
+    print "r:{dr[2].n}"
+    0
+"""
+
+describe "generic dict class method returning Dict<i64, T>":
+    if host_os() != "linux":
+        skip("decodes untyped reads for i64, f64, text, and record values natively", "the link line uses Linux linker flags")
+    else:
+        it "decodes untyped reads for i64, f64, text, and record values natively":
+            val expected = "i:40\nf:2.25\nef:2.25\nt:hello\nr:7\n"
+            expect(native_program_output(RETURNED_DICT_REPRO_SRC, "w11d_dict_class_returned_dict")).to_equal(expected)

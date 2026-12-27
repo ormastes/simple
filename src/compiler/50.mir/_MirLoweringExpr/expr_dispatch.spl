@@ -5276,17 +5276,30 @@ impl MirLowering:
     me lower_dict_runtime_get(base: HirExpr, base_local: LocalId, dict_key: LocalId) -> LocalId:
         self.lower_dict_runtime_read(base, base_local, dict_key, false)
 
+    fn dict_value_hir_type_is_concrete_v1(ty: HirType) -> bool:
+        if self.hir_type_mentions_type_param(ty, self.symbols):
+            return false
+        match ty.kind:
+            case HirTypeKind.Error | HirTypeKind.Infer(_, _): false
+            case _: true
+
     me resolve_dict_value_hir_type_v1(base: HirExpr, base_local: LocalId) -> HirType?:
+        var fallback: HirType? = None
         if base.has_type_ == true and base.type_ != None:
             if val found = self.runtime_dict_value_hir_type(base.type_):
-                return Some(found)
+                if self.dict_value_hir_type_is_concrete_v1(found):
+                    return Some(found)
+                fallback = Some(found)
         if val remembered_dict = self.find_local_hir_type(base_local.id):
             if val found = self.runtime_dict_value_hir_type(remembered_dict):
-                return Some(found)
+                if self.dict_value_hir_type_is_concrete_v1(found):
+                    return Some(found)
+                if fallback == None:
+                    fallback = Some(found)
         if val declared_dict = self.receiver_declared_type(base):
             if val found = self.runtime_dict_value_hir_type(declared_dict):
                 return Some(found)
-        None
+        fallback
 
     me resolve_dict_read_mir_type_v1(base: HirExpr, base_local: LocalId, dict_value_hir_type: HirType?) -> MirType:
         var dict_result_type = MirType.i64()
@@ -5308,7 +5321,14 @@ impl MirLowering:
         if not value_type_from_hir and _sffi_enum_discriminant<MirTypeKind>(dict_result_type.kind) == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.I64):
             if val hir_v = dict_value_hir_type:
                 val hir_v_mir = self.lower_type(hir_v)
-                if _sffi_enum_discriminant<MirTypeKind>(hir_v_mir.kind) == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Bool) or _sffi_enum_discriminant<MirTypeKind>(hir_v_mir.kind) == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Array(MirType.i64(), 0)):
+                var hir_v_skip = false
+                match hir_v.kind:
+                    case HirTypeKind.Any | HirTypeKind.Optional(_) | HirTypeKind.Error | HirTypeKind.Infer(_, _) | HirTypeKind.Int(64, true):
+                        hir_v_skip = true
+                    case _: ()
+                val hir_v_concrete = not hir_v_skip and not self.hir_type_mentions_type_param(hir_v, self.symbols)
+                val hir_v_disc = _sffi_enum_discriminant<MirTypeKind>(hir_v_mir.kind)
+                if hir_v_concrete and (hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Bool) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Array(MirType.i64(), 0)) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Slice(MirType.i64())) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Dict(MirType.i64(), MirType.i64())) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.F64) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.F32) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Char) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.U64) or hir_v_disc == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.Struct(SymbolId(id: 0))) or self.mir_type_is_str(hir_v_mir)):
                     dict_result_type = hir_v_mir
         if _sffi_enum_discriminant<MirTypeKind>(dict_result_type.kind) == _sffi_enum_discriminant<MirTypeKind>(MirTypeKind.I64):
             if val noted_value_type = self.noted_runtime_elem_type(base_local):
@@ -8895,6 +8915,11 @@ impl MirLowering:
                         if val shape = bootstrap_fn_ret_array_element_shape_lookup(self.callee_registry_name_v1(symbol, call_symbol.name)):
                             val rebound = self.rebind_record_element_owner(element, shape)
                             self.remember_local_hir_type(local.id, HirType(kind: HirTypeKind.Slice(rebound), span: found_type.span), 0, 0)
+                case HirTypeKind.Dict(_, _):
+                    # A declared `-> Dict<K, V>` call result (e.g. `Opt<T>.dict()`)
+                    # is a runtime dictionary handle, matching remember_function_value_return.
+                    self.runtime_dict_locals[local.id] = true
+                    self.mark_runtime_value_local(local.id)
                 case HirTypeKind.Optional(optional_inner):
                     self.option_value_locals[local.id] = true
                     self.mark_runtime_value_local(local.id)
