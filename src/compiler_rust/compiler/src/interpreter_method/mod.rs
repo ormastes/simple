@@ -253,18 +253,24 @@ pub(crate) fn is_bdd_matcher_name(method: &str) -> bool {
 /// optional first argument value. Shared by top-level `evaluate_method_call`
 /// (`expect(x).to_*`) and nested/chained `call_method_on_value`
 /// (`xs.len().to_*`). Returns `Ok(None)` when `method` is not a BDD matcher.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn eval_bdd_matcher_on_values(
     recv_val: &Value,
     method: &str,
     arg0: Option<&Value>,
+    env: &mut Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+    impl_methods: &ImplMethods,
 ) -> Result<Option<Value>, CompileError> {
     if !is_bdd_matcher_name(method) {
         return Ok(None);
     }
 
     use crate::interpreter::interpreter_call::{
-        finish_bdd_matcher, push_bdd_failure, BDD_EXPECT_FAILED, BDD_EXPECT_PROVISIONAL, BDD_EXPECT_SEQ,
-        BDD_MATCHER_COUNT, BDD_MATCHER_RAN, BDD_PROVISIONAL_SEQ,
+        eval_cmp_on_values, finish_bdd_matcher, push_bdd_failure, BDD_EXPECT_FAILED, BDD_EXPECT_PROVISIONAL,
+        BDD_EXPECT_SEQ, BDD_MATCHER_COUNT, BDD_MATCHER_RAN, BDD_PROVISIONAL_SEQ,
     };
 
     // TARGETED retraction: clear the provisional only when it was raised by
@@ -294,9 +300,20 @@ pub(crate) fn eval_bdd_matcher_on_values(
     let matched = match method {
         "to_equal" | "to_be" => {
             let expected = arg0.cloned().unwrap_or(Value::Nil);
-            // Must use nullable-aware equality, not raw `==`: a receiver from a
-            // `-> T?` function arrives as `Option::None`/`Option::Some(x)`.
-            let ok = recv_val.nullable_eq(&expected);
+            // Route through `eval_cmp_on_values(BinOp::Eq, ...)` so `to_equal` /
+            // `to_be` match `==` semantics (nullable bridging + user `__eq__`
+            // on classes and Option-wrapped classes + Decision 38 identity).
+            let ok = eval_cmp_on_values(
+                simple_parser::ast::BinOp::Eq,
+                recv_val.clone(),
+                expected.clone(),
+                env,
+                functions,
+                classes,
+                enums,
+                impl_methods,
+            )?
+            .truthy();
             if !ok {
                 record_failure(format!(
                     "expected {} to equal {}",
@@ -449,7 +466,17 @@ pub(crate) fn eval_bdd_matcher_on_values(
         }
         "to_not_equal" => {
             let expected = arg0.cloned().unwrap_or(Value::Nil);
-            let ok = !recv_val.nullable_eq(&expected);
+            let ok = eval_cmp_on_values(
+                simple_parser::ast::BinOp::NotEq,
+                recv_val.clone(),
+                expected.clone(),
+                env,
+                functions,
+                classes,
+                enums,
+                impl_methods,
+            )?
+            .truthy();
             if !ok {
                 record_failure(format!(
                     "expected {} to not equal {}",
@@ -540,7 +567,16 @@ fn eval_bdd_matcher_method(
         }
         Some(evaluated)
     };
-    eval_bdd_matcher_on_values(recv_val, method, arg0.as_ref())
+    eval_bdd_matcher_on_values(
+        recv_val,
+        method,
+        arg0.as_ref(),
+        env,
+        functions,
+        classes,
+        enums,
+        impl_methods,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

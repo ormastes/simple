@@ -1142,7 +1142,7 @@ fn collapse_assertion_operand(expr: &Expr, value: &Value) -> Value {
 /// compound field-setter path in interpreter/node_exec.rs — and removed before
 /// the result is propagated, so no operand expression is ever re-evaluated.
 #[allow(clippy::too_many_arguments)]
-fn eval_cmp_on_values(
+pub(crate) fn eval_cmp_on_values(
     op: BinOp,
     left: Value,
     right: Value,
@@ -2695,7 +2695,17 @@ pub(super) fn eval_bdd_builtin(
         "assert_equal" | "assert_eq" => {
             let actual = eval_arg(args, 0, Value::Nil, env, functions, classes, enums, impl_methods)?;
             let expected = eval_arg(args, 1, Value::Nil, env, functions, classes, enums, impl_methods)?;
-            let equal = actual == expected || (actual.is_nil_like() && expected.is_nil_like());
+            let equal = eval_cmp_on_values(
+                BinOp::Eq,
+                actual.clone(),
+                expected.clone(),
+                env,
+                functions,
+                classes,
+                enums,
+                impl_methods,
+            )?
+            .truthy();
             if !equal {
                 record_assertion_failure(format!(
                     "assert_equal failed: expected {}, got {}",
@@ -2708,8 +2718,18 @@ pub(super) fn eval_bdd_builtin(
         "assert_not_equal" | "assert_ne" => {
             let actual = eval_arg(args, 0, Value::Nil, env, functions, classes, enums, impl_methods)?;
             let expected = eval_arg(args, 1, Value::Nil, env, functions, classes, enums, impl_methods)?;
-            let equal = actual == expected || (actual.is_nil_like() && expected.is_nil_like());
-            if equal {
+            let not_equal = eval_cmp_on_values(
+                BinOp::NotEq,
+                actual.clone(),
+                expected.clone(),
+                env,
+                functions,
+                classes,
+                enums,
+                impl_methods,
+            )?
+            .truthy();
+            if !not_equal {
                 record_assertion_failure(format!(
                     "assert_not_equal failed: both sides equal {}",
                     expected.to_display_string(),

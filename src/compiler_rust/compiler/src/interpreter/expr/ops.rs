@@ -456,6 +456,20 @@ fn fast_int_binop(op: &BinOp, left: i64, right: i64) -> Result<Option<Value>, Co
     Ok(Some(value))
 }
 
+/// Unwrap single-layer `Option::Some(...)` on one or both sides when at
+/// least one operand is `Option::Some(...)` and neither unwrapped payload is
+/// nil-like, so `Some(CustomEq) == Some(CustomEq)` (and `!=`) dispatches to
+/// the inner class's `__eq__`/`__ne__` method just like `nullable_eq`.
+fn unwrap_option_some_pair<'a>(left: &'a Value, right: &'a Value) -> Option<(&'a Value, &'a Value)> {
+    let l = left.unwrap_option_payload();
+    let r = right.unwrap_option_payload();
+    if (std::ptr::eq(l, left) && std::ptr::eq(r, right)) || l.is_nil_like() || r.is_nil_like() {
+        None
+    } else {
+        Some((l, r))
+    }
+}
+
 /// Try to dispatch a binary operator to a method on an Object value.
 /// Returns None if the left value is not an Object or doesn't have the method.
 #[allow(clippy::too_many_arguments)] // reason: ABI-locked or codegen entry signature; refactoring would break caller contract
@@ -1614,6 +1628,10 @@ pub(super) fn eval_op_expr(
                         Ok(Value::Bool(eq))
                     } else if left_val.is_nil_like() || right_val.is_nil_like() {
                         Ok(Value::Bool(left_val.is_nil_like() && right_val.is_nil_like()))
+                    } else if let Some(result) = unwrap_option_some_pair(&left_val, &right_val).and_then(|(l, r)| {
+                        try_object_binop_method("__eq__", l, r, env, functions, classes, enums, impl_methods)
+                    }) {
+                        result
                     } else if let Some(result) = try_object_binop_method(
                         "__eq__",
                         &left_val,
@@ -1640,6 +1658,14 @@ pub(super) fn eval_op_expr(
                         Ok(Value::Bool(!eq))
                     } else if left_val.is_nil_like() || right_val.is_nil_like() {
                         Ok(Value::Bool(!(left_val.is_nil_like() && right_val.is_nil_like())))
+                    } else if let Some(result) = unwrap_option_some_pair(&left_val, &right_val).and_then(|(l, r)| {
+                        try_object_binop_method("__ne__", l, r, env, functions, classes, enums, impl_methods)
+                            .or_else(|| {
+                                try_object_binop_method("__eq__", l, r, env, functions, classes, enums, impl_methods)
+                                    .map(|res| res.map(|v| Value::Bool(!v.truthy())))
+                            })
+                    }) {
+                        result
                     } else if let Some(result) = try_object_binop_method(
                         "__ne__",
                         &left_val,
