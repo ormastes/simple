@@ -6,7 +6,7 @@
 use app.ui.web.tls_serve_loop.{ConnStream}
 use app.ui.web.origin_guard.{OriginGuard, AuthError}
 use app.ui.web.auth_params.{ui_web_extract_bearer, ui_web_ws_response_protocol}
-use app.ui.web.session_token.{verify}
+use app.ui.web.ui_session.{ui_web_ws_admit, ui_web_ws_handle_client_frame}
 use std.nogc_async_mut.websocket.handshake.{compute_websocket_accept}
 use std.nogc_async_mut.io.time_ops.{current_time_ms}
 use std.common.string_core.{text_to_bytes}
@@ -55,26 +55,14 @@ fn handle_ws_upgrade(stream: ConnStream, path: text, headers: text, guard: Origi
 
     Checks Origin header against the allowlist and verifies the bearer token
     before completing the WebSocket handshake. On failure writes 403 and returns."""
-    # --- Security gate ---
-    val origin_result = guard.check(headers)
-    match origin_result:
+    # --- Security gate (Origin allowlist + HMAC bearer via ui_web_ws_admit) ---
+    val now = ui_web_ws_time_ms()
+    match ui_web_ws_admit(path, headers, guard, secret, now):
         Err(_):
             stream.write_all("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
             return
-        Ok(origin):
-            # Extract bearer token from header/subprotocol first; query tokens require explicit compatibility opt-in.
-            val bearer = _extract_bearer(headers, path)
-            if bearer == "":
-                stream.write_all("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
-                return
-            val now = ui_web_ws_time_ms()
-            val tok_result = verify(bearer, origin, secret, now)
-            match tok_result:
-                Err(_):
-                    stream.write_all("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
-                    return
-                Ok(_):
-                    pass_do_nothing("token verified; continue with WebSocket handshake")
+        Ok(_):
+            pass_do_nothing("origin and bearer verified; continue with WebSocket handshake")
 
     # --- Proceed with handshake ---
     # Extract Sec-WebSocket-Key from headers
@@ -206,3 +194,4 @@ fn _extract_bearer(headers: text, path: text) -> text:
     return ui_web_extract_bearer(headers, path)
 
 export extract_ws_key, compute_ws_accept, send_ws_text, send_ws_close, escape_json_string
+export ui_web_ws_admit, ui_web_ws_handle_client_frame

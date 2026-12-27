@@ -11,7 +11,7 @@
 
 use std.common.crypto.ed25519.{ed25519_pubkey, pure_ed25519_sign}
 use std.cert.x509_typed.{x509_parse_der, x509_cert_dns_names, X509ParseResult}
-use std.io.quic.quic_cert_verify.{QuicUnixTime, QuicCertVerifyOutcome, quic_parse_ed25519_x509_der, quic_verify_peer_cert_chain, quic_build_ed25519_cert_fixture}
+use std.io.quic.quic_cert_verify.{QuicUnixTime, QuicCertVerifyOutcome, quic_verify_peer_cert_chain, quic_build_ed25519_cert_fixture}
 use std.io.quic.quic_crypto.{QuicEncryptionLevel, parse_tls_handshake_header, extract_raw_handshake_messages}
 use std.io.quic.quic_packet.{QuicHeaderResult, QuicVarintResult, parse_quic_header, quic_varint_decode, quic_varint_encode}
 use std.io.quic.quic_tls13.{QuicTls13Config, QuicTls13FlightChunk, QuicTls13Machine, quic_tls13_client_start, quic_tls13_server_new, quic_tls13_on_handshake_msg}
@@ -141,10 +141,10 @@ fn typed(cert: [u8]) -> text:
         case X509ParseResult.Err(reason): return reason
     "no result"
 
-fn quic_parses(cert: [u8]) -> bool:
-    match quic_parse_ed25519_x509_der(cert):
-        case Ok(_): true
-        case Err(_): false
+fn typed_parses(cert: [u8]) -> bool:
+    match x509_parse_der(cert):
+        case X509ParseResult.Ok(_): true
+        case X509ParseResult.Err(_): false
 
 fn joined(first: [u8], second: [u8]) -> [u8]:
     var out: [u8] = []
@@ -171,23 +171,23 @@ fn field_cases() -> i64:
     val good = leaf_with([no_ca(), host("a.example"), key_usage(7, 0x80), extended_usage(1)])
     bad = bad + equals("chain: leaf under root", verdict([good], root()), "verified")
     bad = bad + equals("typed: extensions and host", typed(good), "extensions 4, hosts a.example")
-    bad = bad + equals("chain: another host", verdict_for([good], root(), "b.example"), "hostname does not match SAN dNSName")
+    bad = bad + equals("chain: another host", verdict_for([good], root(), "b.example"), "certificate 0: certificate is not for this host")
     val address = leaf_with([host("*.2.3.4")])
-    bad = bad + equals("chain: address under a wildcard", verdict_for([address], root(), "1.2.3.4"), "hostname does not match SAN dNSName")
+    bad = bad + equals("chain: address under a wildcard", verdict_for([address], root(), "1.2.3.4"), "certificate 0: certificate is not for this host")
     val star = leaf_with([host("*.A.example")])
     bad = bad + equals("chain: wildcard and case", verdict_for([star], root(), "B.a.example"), "verified")
     val no_name = leaf_with([extension(0x11, false, der(0x30, [der(0x82, [[0x61u8, 0x00u8, 0x62u8]])]))])
     bad = bad + contains_part("typed: zero byte in a host name", typed(no_name), "subjectAltName")
-    bad = bad + contains_part("chain: rights with unused bits set", verdict([leaf_with([host("a.example"), key_usage(7, 0xc0)])], root()), "invalid keyUsage")
+    bad = bad + contains_part("chain: rights with unused bits set", verdict([leaf_with([host("a.example"), key_usage(7, 0xc0)])], root()), "malformed keyUsage")
     val middle_name = name(ascii("middle"))
     val middle = certificate(name(ascii("root")), middle_name, 40, 1, [ca_mark(), key_usage(2, 0x04)])
     bad = bad + equals("chain: with an intermediate", verdict([below(middle_name), middle], root()), "verified")
 
     val marked = name(ca_mark())
     val false_ca = certificate(name(ascii("root")), marked, 40, 1, [no_ca()])
-    bad = bad + equals("chain: CA mark in the subject", verdict([below(marked), false_ca], root()), "intermediate issuer missing CA:TRUE")
+    bad = bad + equals("chain: CA mark in the subject", verdict([below(marked), false_ca], root()), "certificate 1: issuer is not a CA")
     val false_host = certificate(name(ascii("root")), name(host("a.example")), 80, 1, [no_ca()])
-    bad = bad + equals("chain: host in the subject", verdict([false_host], root()), "hostname does not match SAN dNSName")
+    bad = bad + equals("chain: host in the subject", verdict([false_host], root()), "certificate 0: certificate is not for this host")
     bad = bad + equals("typed: host in the subject", typed(false_host), "extensions 1, hosts")
 
     val twice = leaf_with([host("b.example"), host("a.example")])
@@ -198,26 +198,26 @@ fn field_cases() -> i64:
     bad = bad + contains_part("chain: extension list twice", verdict([lists], root()), "extensions must be last")
     bad = bad + contains_part("typed: extension list twice", typed(lists), "extensions must be last")
     val differ = certificate_of(name(ascii("root")), name(ascii("leaf")), 80, 1, list, [0x30u8, 0x05u8, 0x06u8, 0x03u8, 0x2bu8, 0x65u8, 0x71u8])
-    bad = bad + contains_part("chain: algorithms differ", verdict([differ], root()), "signatureAlgorithm must be Ed25519")
+    bad = bad + contains_part("chain: algorithms differ", verdict([differ], root()), "signature algorithms differ")
     bad = bad + contains_part("typed: algorithms differ", typed(differ), "signature algorithms differ")
 
     val wide: [u8] = [0x06u8, 0x0cu8, 0x55u8, 0x1du8, 0x82u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x11u8]
     val wide_leaf = leaf_with([der(0x30, [wide, der(0x04, [der(0x30, [der(0x82, [ascii("a.example")])])])])])
     bad = bad + contains_part("typed: OID arc beyond 64 bits", typed(wide_leaf), "InvalidDer")
-    bad = bad + equals("chain: OID arc beyond 64 bits", verdict([wide_leaf], root()), "hostname does not match SAN dNSName")
+    bad = bad + contains_part("chain: OID arc beyond 64 bits", verdict([wide_leaf], root()), "InvalidDer")
     val plain = host("a.example")
     val long = joined([plain[0], 0x82u8, 0x00u8, plain[1]], part_of(plain, 2, plain.len()))
     val long_leaf = leaf_with([long])
     bad = bad + contains_part("typed: length with leading zero", typed(long_leaf), "shortest form")
-    bad = bad + contains_part("chain: length with leading zero", verdict([long_leaf], root()), "non-minimal")
+    bad = bad + contains_part("chain: length with leading zero", verdict([long_leaf], root()), "shortest form")
 
     val short_ca = certificate(name(ascii("root")), middle_name, 40, 1, [ca_mark_with_path(0)])
     bad = bad + equals("chain: path length kept", verdict([below(middle_name), short_ca], root_with([ca_mark_with_path(1)])), "verified")
-    bad = bad + equals("chain: path length exceeded", verdict([below(middle_name), short_ca], root_with([ca_mark_with_path(0)])), "no valid trust anchor signed the chain")
+    bad = bad + contains_part("chain: path length exceeded", verdict([below(middle_name), short_ca], root_with([ca_mark_with_path(0)])), "path length is exceeded")
     val no_sign = certificate(name(ascii("root")), middle_name, 40, 1, [ca_mark(), key_usage(7, 0x80)])
-    bad = bad + contains_part("chain: CA without the right to sign", verdict([below(middle_name), no_sign], root()), "must not sign certificates")
-    bad = bad + equals("chain: leaf without the right to sign", verdict([leaf_with([host("a.example"), key_usage(2, 0x04)])], root()), "leaf key must not sign a handshake")
-    bad = bad + equals("chain: leaf only for clients", verdict([leaf_with([host("a.example"), extended_usage(2)])], root()), "leaf certificate is not for a server")
+    bad = bad + contains_part("chain: CA without the right to sign", verdict([below(middle_name), no_sign], root()), "does not allow signing certificates")
+    bad = bad + equals("chain: leaf without the right to sign", verdict([leaf_with([host("a.example"), key_usage(2, 0x04)])], root()), "certificate 0: key usage does not allow signing a handshake")
+    bad = bad + equals("chain: leaf only for clients", verdict([leaf_with([host("a.example"), extended_usage(2)])], root()), "certificate 0: extended key usage does not cover the peer's role")
     bad
 
 fn damage_cases() -> i64:
@@ -226,7 +226,7 @@ fn damage_cases() -> i64:
     var accepted = 0
     for at in 0..leaf.len():
         val cut = part_of(leaf, 0, at)
-        if quic_parses(cut) or not typed(cut).starts_with("InvalidDer"):
+        if typed_parses(cut) or not typed(cut).starts_with("InvalidDer"):
             accepted = accepted + 1
     bad = bad + equals("cut after each of {leaf.len()} bytes: accepted", "{accepted}", "0")
     bad = bad + contains_part("one byte too many", typed(joined(leaf, [0x00u8])), "InvalidDer")
@@ -235,7 +235,7 @@ fn damage_cases() -> i64:
     for at in 0..leaf.len():
         for k in 0..values.len():
             val damaged = with_byte(leaf, at, values[k])
-            val parsed = quic_parses(damaged)
+            val parsed = typed_parses(damaged)
             if typed(damaged) != "no result":
                 answers = answers + 1
     bad = bad + equals("damage in every byte: answers", "{answers}", "{leaf.len() * 5}")

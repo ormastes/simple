@@ -512,12 +512,13 @@ class SimpleWindowManager {
         window.simpleUI.onNativeWindowEvent((msg) => this._handleNativeWindowEvent(msg || {}));
       }
       // Reply path: the host hands sendFrame frames to Simple and returns
-      // Simple's frames (window_geometry, ...) here.
+      // Simple's frames (window_geometry, ...) here. Hosts with only sendFrame
+      // fall back to local drag/resize/snap geometry with sendFrame commits.
       if (window.simpleUI && window.simpleUI.onFrame) {
         window.simpleUI.onFrame((frame) => this.receiveFrame(frame));
       } else {
         this._hostAnswers = false;
-        console.error('SimpleWindowManager: simpleUI.onFrame is missing; window drag, resize and snap cannot work');
+        console.warn('SimpleWindowManager: simpleUI.onFrame is missing; using local window drag, resize and snap fallback');
       }
       this.sessionId = 'electron-ipc';
       if (window.simpleUI && typeof window.simpleUI.notifyWmReady === 'function') {
@@ -1495,9 +1496,182 @@ class SimpleWindowManager {
     };
   }
 
+  _usesLocalElectronGestureFallback() {
+    return this.transport === 'electron-ipc' && !this._hostAnswers;
+  }
+
+  _localSnapZoneAt(x, y, desktopW) {
+    const threshold = 34;
+    if (y <= threshold) return 'full';
+    if (x <= threshold) return 'left';
+    if (x >= desktopW - threshold) return 'right';
+    return '';
+  }
+
+  _localSnapZoneRect(zone, desktopW, desktopH) {
+    const gap = 10;
+    const taskbar = 68;
+    const height = Math.max(240, desktopH - taskbar - gap * 2);
+    const half = Math.max(300, Math.floor((desktopW - gap * 3 + 1) / 2));
+    if (zone === 'left') return { x: gap, y: gap, w: half, h: height, label: 'Snap left', hint: 'Release or press Left' };
+    if (zone === 'right') return { x: Math.max(gap, desktopW - half - gap), y: gap, w: half, h: height, label: 'Snap right', hint: 'Release or press Right' };
+    if (zone === 'full') return { x: gap, y: gap, w: Math.max(420, desktopW - gap * 2), h: height, label: 'Fill workspace', hint: 'Release or press Up' };
+    return { x: 0, y: 0, w: 0, h: 0, label: '', hint: '' };
+  }
+
+  _localClampDrag(origin, dx, dy, desktopW, desktopH) {
+    const workH = Math.max(0, desktopH - 68);
+    const maxX = Math.max(0, desktopW - origin.w);
+    const maxY = Math.max(0, workH - origin.h);
+    return {
+      x: Math.max(0, Math.min(maxX, origin.x + dx)),
+      y: Math.max(0, Math.min(maxY, origin.y + dy)),
+      w: origin.w,
+      h: origin.h
+    };
+  }
+
+  _localResizeRect(origin, direction, dx, dy, desktopW, desktopH) {
+    const minW = 200;
+    const minH = 120;
+    const workH = Math.max(0, desktopH - 68);
+    let left = origin.x;
+    let top = origin.y;
+    let right = origin.x + origin.w;
+    let bottom = origin.y + origin.h;
+    if (direction.includes('e')) right = Math.max(Math.min(right + dx, Math.max(right, desktopW)), left + minW);
+    if (direction.includes('s')) bottom = Math.max(Math.min(bottom + dy, Math.max(bottom, workH)), top + minH);
+    if (direction.includes('w')) left = Math.min(Math.max(left + dx, Math.min(left, 0)), right - minW);
+    if (direction.includes('n')) top = Math.min(Math.max(top + dy, Math.min(top, 0)), bottom - minH);
+    return { x: left, y: top, w: right - left, h: bottom - top };
+  }
+
+  _commitLocalElectronRect(surfaceId, source, kind, origin, rect) {
+    const extra = source ? { source } : {};
+    if (kind === 'resize') {
+      if (rect.x !== origin.x || rect.y !== origin.y) {
+        this._sendWindowCmd('move', { window_id_hint: surfaceId, ...extra, x: rect.x, y: rect.y });
+      }
+      this._sendWindowCmd('resize', { window_id_hint: surfaceId, ...extra, width: rect.w, height: rect.h });
+      return;
+    }
+    this._sendWindowCmd('move', { window_id_hint: surfaceId, ...extra, x: rect.x, y: rect.y });
+    if (rect.w !== origin.w || rect.h !== origin.h) {
+      this._sendWindowCmd('resize', { window_id_hint: surfaceId, ...extra, width: rect.w, height: rect.h });
+    }
+  }
+
+  // Fallback for one-way electron-ipc hosts that expose sendFrame without
+  // simpleUI.onFrame: compute clamped geometry locally, paint via
+  // _applyWindowGeometry, and commit the final rect with window_cmd frames.
+  _localWindowGestureStep(kind, e, extra = {}) {
+    if (!this.desktop) return false;
+    const r = this._desktopRect();
+    const desktopW = Math.round(r.width);
+    const desktopH = Math.round(r.height);
+    const x = e ? Math.round(e.clientX - r.left) : 0;
+    const y = e ? Math.round(e.clientY - r.top) : 0;
+
+    if (kind === 'snap_preview') {
+      const zone = extra.zone || '';
+      const snap = this._localSnapZoneRect(zone, desktopW, desktopH);
+      if (snap.w > 0 && snap.h > 0) {
+        this._applyWindowGeometry({
+          phase: 'preview', kind: 'drag', gesture: 0, window_id_hint: extra.window_id_hint || '',
+          changed: false, x: 0, y: 0, w: 0, h: 0, readout: '',
+          snap_zone: zone, snap_x: snap.x, snap_y: snap.y, snap_w: snap.w, snap_h: snap.h,
+          snap_label: snap.label, snap_hint: snap.hint
+        });
+      }
+      return true;
+    }
+
+    if (kind === 'snap_apply') {
+      const zone = extra.zone || '';
+      const snap = this._localSnapZoneRect(zone, desktopW, desktopH);
+      if (snap.w <= 0 || snap.h <= 0) return false;
+      const surfaceId = extra.window_id_hint || '';
+      const origin = { x: extra.win_x ?? 0, y: extra.win_y ?? 0, w: extra.win_w ?? 0, h: extra.win_h ?? 0 };
+      const rect = { x: snap.x, y: snap.y, w: snap.w, h: snap.h };
+      this._applyWindowGeometry({
+        phase: 'end', kind: 'drag', gesture: 0, window_id_hint: surfaceId,
+        changed: true, x: rect.x, y: rect.y, w: rect.w, h: rect.h,
+        readout: `${rect.w} x ${rect.h}`,
+        snap_zone: zone, snap_x: snap.x, snap_y: snap.y, snap_w: snap.w, snap_h: snap.h,
+        snap_label: snap.label, snap_hint: snap.hint
+      });
+      this._commitLocalElectronRect(surfaceId, extra.source || '', 'drag', origin, rect);
+      return true;
+    }
+
+    const gesture = this._gesture;
+    if (kind === 'drag_begin' || kind === 'resize_begin') {
+      if (!gesture) return false;
+      const gKind = kind === 'resize_begin' ? 'resize' : 'drag';
+      const origin = { x: extra.win_x ?? 0, y: extra.win_y ?? 0, w: extra.win_w ?? 0, h: extra.win_h ?? 0 };
+      gesture.local = {
+        kind: gKind,
+        direction: extra.direction || '',
+        source: extra.source || '',
+        startX: x,
+        startY: y,
+        origin,
+        moved: false,
+        rect: origin
+      };
+      this._applyWindowGeometry({
+        phase: 'begin', kind: gKind, gesture: gesture.id, window_id_hint: gesture.surfaceId,
+        changed: false, x: origin.x, y: origin.y, w: origin.w, h: origin.h,
+        readout: `${origin.w} x ${origin.h}`, direction: extra.direction || '',
+        snap_zone: '', snap_x: 0, snap_y: 0, snap_w: 0, snap_h: 0, snap_label: '', snap_hint: ''
+      });
+      return true;
+    }
+
+    if (!gesture || !gesture.local) return false;
+    const st = gesture.local;
+    const released = kind === 'pointer_up' || (kind === 'pointer_move' && e?.buttons === 0);
+    const dx = x - st.startX;
+    const dy = y - st.startY;
+    const moved = st.moved || dx !== 0 || dy !== 0;
+    st.moved = moved;
+    let rect = st.origin;
+    let zone = '';
+    let snap = { x: 0, y: 0, w: 0, h: 0, label: '', hint: '' };
+    if (moved) {
+      if (st.kind === 'resize') {
+        rect = this._localResizeRect(st.origin, st.direction, dx, dy, desktopW, desktopH);
+      } else {
+        rect = this._localClampDrag(st.origin, dx, dy, desktopW, desktopH);
+        zone = this._localSnapZoneAt(x, y, desktopW);
+        if (zone) {
+          snap = this._localSnapZoneRect(zone, desktopW, desktopH);
+          if (released) rect = { x: snap.x, y: snap.y, w: snap.w, h: snap.h };
+        }
+      }
+    }
+    st.rect = rect;
+    const surfaceId = gesture.surfaceId;
+    this._applyWindowGeometry({
+      phase: released ? 'end' : 'move', kind: st.kind, gesture: gesture.id,
+      window_id_hint: surfaceId, direction: st.direction,
+      changed: moved, x: rect.x, y: rect.y, w: rect.w, h: rect.h,
+      readout: `${rect.w} x ${rect.h}`,
+      snap_zone: zone, snap_x: snap.x, snap_y: snap.y, snap_w: snap.w, snap_h: snap.h,
+      snap_label: snap.label, snap_hint: snap.hint
+    });
+    if (released && moved) {
+      this._commitLocalElectronRect(surfaceId, st.source, st.kind, st.origin, rect);
+    }
+    return true;
+  }
+
   // False when Simple will not answer: the frame was dropped, or the host has
   // no reply path. The user is told once per action, not per move or preview.
   _sendWindowGesture(kind, e, extra = {}) {
+    if (this._usesLocalElectronGestureFallback()) {
+      return this._localWindowGestureStep(kind, e, extra);
+    }
     const answered = this._hostAnswers && this.windowGestureSupported !== false;
     if (!answered && (kind === 'drag_begin' || kind === 'resize_begin' || kind === 'snap_apply')) {
       this._showSystemHud('Window controls', 'not supported by this host', 2600);
@@ -14433,6 +14607,10 @@ class SimpleWindowManager {
   _onMousemove(e) {
     const gesture = this._gesture;
     if (!gesture) return;
+    if (this._usesLocalElectronGestureFallback()) {
+      this._localWindowGestureStep('pointer_move', e);
+      return;
+    }
     // One move at a time: while one is unanswered only the newest is kept.
     // pointer_up is never held back and carries its own position. A move with
     // no button held ends the gesture where the last move left it, so the kept
