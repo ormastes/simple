@@ -1,0 +1,46 @@
+# @cover src/compiler/10.frontend/_FlatAstBridge/module_assembly.spl
+# @cover src/compiler_rust/compiler/src/impl_duplicate_check.rs
+# @req REQ-SSPEC-UNIT
+"""
+Prevention checks for `selfhosted_top_level_overload_runs_last_definition_2026-12-23`:
+- Overloads by parameter type, arity, or swapped generic type parameters are
+  rejected by default in the self-hosted frontend without setting any env var.
+- Legitimate non-overload forms (`@when`, `@cfg`, forward declarations,
+  `extern fn`, nested functions, methods with a top-level function's name)
+  continue to be accepted by default.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_set}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+
+fn default_parse_errors(source: text) -> text:
+    val _before = env_set("SIMPLE_DUPLICATE_FUNCTION_CHECK", "")
+    val _module = parse_full_frontend(source, "src/ov_prev.spl", "ov_prev", Logger(level: 0))
+    if parser_has_errors(): parser_get_errors().join("; ") else: ""
+
+describe "selfhosted_top_level_overload_runs_last_definition_2026-12-23 prevention":
+    it "rejects overloads differing by parameter type by default":
+        val errors = default_parse_errors("fn ws(x: i64) -> bool:\n    true\n\nfn ws(x: text) -> bool:\n    false\n")
+        expect(errors).to_contain("function `ws` is overloaded")
+        expect(errors).to_contain("src/ov_prev.spl:1 and src/ov_prev.spl:4")
+
+    it "rejects overloads differing by parameter count by default":
+        val errors = default_parse_errors("fn arity(a: i64) -> i64:\n    a\n\nfn arity(a: i64, b: i64) -> i64:\n    a + b\n")
+        expect(errors).to_contain("function `arity` is overloaded")
+        expect(errors).to_contain("src/ov_prev.spl:1 and src/ov_prev.spl:4")
+
+    it "rejects generic overloads with swapped type parameter order by default":
+        val errors = default_parse_errors("fn pair<T, U>(a: T, b: U) -> i64:\n    1\n\nfn pair<A, B>(a: B, b: A) -> i64:\n    2\n")
+        expect(errors).to_contain("function `pair` is overloaded")
+        expect(errors).to_contain("src/ov_prev.spl:1 and src/ov_prev.spl:4")
+
+    it "continues to accept @when, @cfg, forward declarations, extern fn, nested fns, and methods":
+        expect(default_parse_errors("@when(os=\"linux\"):\nfn w() -> i64:\n    1\n@else:\nfn w() -> i64:\n    2\n@end\n")).to_equal("")
+        expect(default_parse_errors("@cfg(os = \"linux\")\nfn w() -> i64:\n    1\n\n@cfg(not(os = \"linux\"))\nfn w() -> i64:\n    2\n")).to_equal("")
+        expect(default_parse_errors("fn f(a: i64) -> i64\n\nfn f(a: i64) -> i64:\n    1\n")).to_equal("")
+        expect(default_parse_errors("extern fn e(a: i64) -> i64\n\nfn e(a: i64) -> i64:\n    1\n")).to_equal("")
+        expect(default_parse_errors("fn a() -> i64:\n    fn n() -> i64:\n        1\n    n()\n\nfn b() -> i64:\n    fn n() -> i64:\n        2\n    n()\n")).to_equal("")
+        expect(default_parse_errors("class Q:\n    v: i64\n    fn get() -> i64:\n        1\n\nfn get() -> i64:\n    2\n")).to_equal("")
