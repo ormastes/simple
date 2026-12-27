@@ -78,3 +78,14 @@
 |---|---:|---|
 | `spec_assert_helpers_none_nil_equality_and_truthiness_gaps_2026-12-24` | 8 | spec_assert_none_nil_and_dict_truthiness_repro 4/4 + prevention 4/4 PASS |
 | `ssa_write_count_quadratic_scan_2026_10_25` | 10 | ssa_write_count_index_spec PASS + wa_src_lane8_retirement_spec 5/5 PASS (workaround retired) |
+
+## Batch T1 Linux/Common TODO Verification Closures (2026-12-27, head `0ff7ac75c6`)
+
+| TODO ID | Criteria Verified |
+|---|---|
+| `#303` | engine_software_lane_contract_spec 8/8 PASS |
+| `#1500` | receiver_copy_write_warning_gaps_repro_spec 4/4 PASS; receiver_copy_write_warning_gaps_prevention_spec 2/2 PASS; immutable_receiver_field_to_me_param_spec 6/6 PASS |
+| `#1501` | selfhost_plain_fn_receiver_reproducer_spec PASS (Batch V14); selfhost_plain_fn_receiver_prevention_spec PASS (Batch V14) |
+| `#1516` | scv_metadata_db_spec 9/9 PASS; scv_metadata_batch_spec 8/8 PASS; scv_distributed_textual_db bug closed PR #21732 |
+| `#1519` | seed_push_tail_and_byval_aliases repro 2/2 + prev 2/2 PASS (PR #21734) |
+| `#1535` | env_declared_type_pool_spec 3/3 PASS; interp_env_in_place_scope_and_retention_spec 6/6 PASS |
