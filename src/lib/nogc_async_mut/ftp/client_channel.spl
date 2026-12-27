@@ -13,6 +13,7 @@ use std.nogc_async_mut.ftp.client_errors.{ftp_reply_error, ftp_reply_says_absent
 use std.nogc_async_mut.net_service.client.{
     NetClient, NetErrorKind, NetStep, TcpPeerProbe, net_client_limits_default, net_target_plain
 }
+use std.nogc_async_mut.net_service.tls.{MAX_FEED_BYTES, TlsEngine, TlsEngineConfig, TlsRead, TlsState, TlsWant}
 use std.nogc_sync_mut.fs_driver.error.{FsError}
 use std.nogc_sync_mut.io.tcp.{TcpStream}
 use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_u8_array}
@@ -25,6 +26,31 @@ val _LEAST_RATE: i64 = 1024
 
 # How long a server may take to answer once the user has cancelled.
 pub val FTP_CANCEL_WAIT_MS: i64 = 2000
+# Explicit FTPS (RFC 4217) handshake and close_notify deadlines.
+pub val FTP_TLS_HANDSHAKE_MS: i64 = 10000
+pub val FTP_TLS_CLOSE_MS: i64 = 2000
+
+val _TLS_OFF: i64 = 0
+val _TLS_HANDSHAKING: i64 = 1
+val _TLS_OPEN: i64 = 2
+val _TLS_CLOSING: i64 = 3
+
+fn _tls_append(dst: [u8], off: i64, more: [u8]) -> [u8]:
+    if more.len() == 0:
+        return if off == 0: dst else: dst[off:dst.len()]
+    var out: [u8] = if off == 0: dst else: dst[off:dst.len()]
+    for b in more:
+        out.push(b)
+    out
+
+fn _tls_feed_bounded(engine: TlsEngine, buf: [u8], off: i64) -> Result<i64, text>:
+    val avail = buf.len() - off
+    if avail <= 0:
+        return Ok(off)
+    val take = if avail > MAX_FEED_BYTES: MAX_FEED_BYTES else: avail
+    val chunk = if off == 0 and take == buf.len(): buf else: buf[off:off + take]
+    engine.feed(chunk)?
+    Ok(off + take)
 
 pub enum FtpTurn:
     """What a poll did."""
@@ -239,6 +265,17 @@ pub class FtpControl:
     _argument: text                           # of the last command; never a password
     _is_secret: bool                           # the server may repeat the password: its words are not shown
     absent: bool                              # the last refusal said clearly that there is no such file
+    _tls: TlsEngine
+    _tls_state: i64
+    _tls_out: [u8]
+    _tls_out_off: i64
+    _tls_in: [u8]
+    _tls_in_off: i64
+    _tls_plain: [u8]
+    _tls_plain_off: i64
+    _tls_plain_secret: bool
+    _tls_deadline: i64
+    _tls_clean_end: bool
 
     static fn on(net: NetClient, conn: i64, timeout_ms: i64) -> FtpControl:
         FtpControl(
@@ -246,7 +283,10 @@ pub class FtpControl:
             _write_op: 0, _read_op: 0,
             _reader: FtpReplyReader.new(), _surplus: [], _unsent: [], _unsent_secret: false, _secret_wipes: 0,
             _sent: 0, _dropped: 0, _wait_ms: timeout_ms, _until: 0, _hurried: false, timeout_ms: timeout_ms,
-            detail: "", _argument: "", _is_secret: false, absent: false
+            detail: "", _argument: "", _is_secret: false, absent: false,
+            _tls: TlsEngine.unused(), _tls_state: _TLS_OFF, _tls_out: [], _tls_out_off: 0,
+            _tls_in: [], _tls_in_off: 0, _tls_plain: [], _tls_plain_off: 0, _tls_plain_secret: false,
+            _tls_deadline: 0, _tls_clean_end: false
         )
 
     static fn over(stream: TcpStream, timeout_ms: i64) -> FtpControl:
@@ -261,12 +301,43 @@ pub class FtpControl:
             _write_op: 0, _read_op: 0,
             _reader: FtpReplyReader.new(), _surplus: [], _unsent: [], _unsent_secret: false, _secret_wipes: 0,
             _sent: 0, _dropped: 0, _wait_ms: timeout_ms, _until: 0, _hurried: false, timeout_ms: timeout_ms,
-            detail: "", _argument: "", _is_secret: false, absent: false
+            detail: "", _argument: "", _is_secret: false, absent: false,
+            _tls: TlsEngine.unused(), _tls_state: _TLS_OFF, _tls_out: [], _tls_out_off: 0,
+            _tls_in: [], _tls_in_off: 0, _tls_plain: [], _tls_plain_off: 0, _tls_plain_secret: false,
+            _tls_deadline: 0, _tls_clean_end: false
         )
         control
 
     fn is_open() -> bool:
         self._conn != 0 and self._net.is_open(self._conn)
+
+    fn is_tls() -> bool:
+        self._tls_state == _TLS_OPEN
+
+    fn tls_version() -> i64:
+        self._tls.version()
+
+    fn tls_cipher() -> text:
+        self._tls.cipher()
+
+    fn tls_alpn() -> text:
+        self._tls.alpn()
+
+    me _clear_tls_plain():
+        if self._tls_plain_secret and self._tls_plain.len() > 0:
+            val report = secure_zero_u8_slots(self._tls_plain)
+            if report.verified():
+                self._secret_wipes = self._secret_wipes + 1
+        self._tls_plain = []
+        self._tls_plain_off = 0
+        self._tls_plain_secret = false
+
+    me _clear_tls_buffers():
+        self._clear_tls_plain()
+        self._tls_out = []
+        self._tls_out_off = 0
+        self._tls_in = []
+        self._tls_in_off = 0
 
     me _clear_unsent():
         if self._unsent_secret and self._unsent.len() > 0:
@@ -299,6 +370,11 @@ pub class FtpControl:
             val _wiped = secure_zero_u8_slots(self._surplus)
         self._surplus = []
         self._clear_unsent()
+        self._clear_tls_buffers()
+        self._tls.release()
+        self._tls_state = _TLS_OFF
+        self._tls_deadline = 0
+        self._tls_clean_end = false
         self._dropped = 0
 
     # The peer broke the protocol or the connection; nothing sent on it later
@@ -370,13 +446,223 @@ pub class FtpControl:
                 self._wait_from_now(self.timeout_ms)
                 Ok(())
 
+    me _drain_tls_out():
+        val more = self._tls.take_cipher_out()
+        if more.len() > 0:
+            self._tls_out = _tls_append(self._tls_out, self._tls_out_off, more)
+            self._tls_out_off = 0
+
+    me _pump_tls_cipher_out() -> Result<bool, FsError>:
+        self._drain_tls_out()
+        if self._write_op != 0:
+            match self._net.step(self._write_op, 0):
+                case NetStep.Pending: return Ok(false)
+                case NetStep.Failed:
+                    self._write_op = 0
+                    return Err(self.fail("connection lost during TLS", ftp_reset_error()))
+                case NetStep.Done:
+                    val wr = self._net.result_write(self._write_op)
+                    self._write_op = 0
+                    if wr.is_err():
+                        return Err(self.fail("connection lost during TLS", ftp_reset_error()))
+            self._drain_tls_out()
+        if self._tls_out_off < self._tls_out.len():
+            val chunk = if self._tls_out_off == 0: self._tls_out else: self._tls_out[self._tls_out_off:self._tls_out.len()]
+            self._tls_out = []
+            self._tls_out_off = 0
+            match self._net.begin_write(self._conn, chunk, self._remaining_ms()):
+                case Err(_): return Err(self.fail("connection lost during TLS", ftp_reset_error()))
+                case Ok(h): self._write_op = h
+            match self._net.step(self._write_op, 0):
+                case NetStep.Pending: return Ok(false)
+                case NetStep.Failed:
+                    self._write_op = 0
+                    return Err(self.fail("connection lost during TLS", ftp_reset_error()))
+                case NetStep.Done:
+                    val wr = self._net.result_write(self._write_op)
+                    self._write_op = 0
+                    if wr.is_err():
+                        return Err(self.fail("connection lost during TLS", ftp_reset_error()))
+        Ok(self._write_op == 0 and self._tls_out_off >= self._tls_out.len())
+
+    me _pump_tls_cipher_in() -> Result<bool, FsError>:
+        if self._tls_in_off < self._tls_in.len():
+            match _tls_feed_bounded(self._tls, self._tls_in, self._tls_in_off):
+                case Err(msg): return Err(self.fail("TLS error: {msg}", ftp_reset_error()))
+                case Ok(next_off):
+                    if next_off >= self._tls_in.len():
+                        self._tls_in = []
+                        self._tls_in_off = 0
+                    else:
+                        self._tls_in_off = next_off
+                    return Ok(true)
+        if self._read_op == 0:
+            match self._tls.wants():
+                case TlsWant.Read:
+                    match self._net.begin_read(self._conn, 16384, self._remaining_ms()):
+                        case Err(_): return Err(self.fail("connection lost during TLS", ftp_reset_error()))
+                        case Ok(h): self._read_op = h
+                case _: return Ok(false)
+        match self._net.step(self._read_op, 0):
+            case NetStep.Pending: Ok(false)
+            case NetStep.Failed:
+                self._read_op = 0
+                Err(self.fail("connection lost during TLS", ftp_reset_error()))
+            case NetStep.Done:
+                val rd = self._net.result_read(self._read_op)
+                self._read_op = 0
+                match rd:
+                    case Err(_): Err(self.fail("connection lost during TLS", ftp_reset_error()))
+                    case Ok(bytes):
+                        if bytes.len() == 0:
+                            match self._tls.feed_end():
+                                case Err(_): return Err(self.fail("TLS connection closed without close_notify", ftp_reset_error()))
+                                case Ok(_): return Ok(true)
+                        match _tls_feed_bounded(self._tls, bytes, 0):
+                            case Err(msg): return Err(self.fail("TLS error: {msg}", ftp_reset_error()))
+                            case Ok(next_off):
+                                if next_off < bytes.len():
+                                    self._tls_in = bytes[next_off:bytes.len()]
+                                    self._tls_in_off = 0
+                                Ok(true)
+
+    me begin_tls(config: TlsEngineConfig, deadline_ms: i64) -> Result<(), FsError>:
+        """Start explicit FTPS (RFC 4217) after receiving 234 to AUTH TLS.
+        Discards any pre-upgrade buffered bytes before negotiating."""
+        if not self.is_open():
+            self.detail = "not connected"
+            return Err(FsError.StaleHandle)
+        if self._tls_state != _TLS_OFF:
+            return Err(self.fail("TLS is already active", FsError.Corrupt))
+        # Discard pre-upgrade buffered bytes (RFC 4217: never feed or parse them).
+        if self._is_secret and self._surplus.len() > 0:
+            val _wiped = secure_zero_u8_slots(self._surplus)
+        self._surplus = []
+        self._reader = FtpReplyReader.new()
+        self._clear_tls_buffers()
+        match self._tls.renew(config):
+            case Err(msg): return Err(self.fail("TLS init failed: {msg}", ftp_reset_error()))
+            case Ok(_): pass_do_nothing
+        self._tls_state = _TLS_HANDSHAKING
+        self._tls_deadline = deadline_ms
+        val left = deadline_ms - time_now_monotonic_ms()
+        self._wait_from_now(if left > 0: left else: 1)
+        self._drain_tls_out()
+        Ok(())
+
+    me poll_tls_handshake() -> Result<FtpTurn, FsError>:
+        if not self.is_open():
+            self.detail = "not connected"
+            return Err(FsError.StaleHandle)
+        if time_now_monotonic_ms() >= self._tls_deadline:
+            return Err(self.fail("TLS handshake timed out", ftp_timeout_error()))
+        val flushed = self._pump_tls_cipher_out()?
+        match self._tls.state():
+            case TlsState.Open:
+                if flushed:
+                    self._tls_state = _TLS_OPEN
+                    return Ok(FtpTurn.Done)
+                return Ok(FtpTurn.Working)
+            case TlsState.Failed(_):
+                val reason = self._tls.failure()
+                return Err(self.fail("TLS handshake failed: {reason}", ftp_reset_error()))
+            case TlsState.Closed:
+                return Err(self.fail("TLS handshake closed", ftp_reset_error()))
+            case TlsState.Released:
+                return Err(self.fail("TLS engine released", ftp_reset_error()))
+            case _: pass_do_nothing
+        var progressed = false
+        match self._tls.wants():
+            case TlsWant.Read:
+                progressed = self._pump_tls_cipher_in()?
+            case _: pass_do_nothing
+        val flushed_after = self._pump_tls_cipher_out()?
+        match self._tls.state():
+            case TlsState.Open:
+                if flushed_after:
+                    self._tls_state = _TLS_OPEN
+                    return Ok(FtpTurn.Done)
+                Ok(FtpTurn.Working)
+            case TlsState.Failed(_):
+                val reason = self._tls.failure()
+                Err(self.fail("TLS handshake failed: {reason}", ftp_reset_error()))
+            case TlsState.Closed:
+                Err(self.fail("TLS handshake closed", ftp_reset_error()))
+            case _:
+                Ok(if progressed: FtpTurn.Working else: FtpTurn.Waiting)
+
+    me _flush_tls() -> Result<FtpTurn, FsError>:
+        if self._unsent.len() > 0 and self._tls_plain.len() == 0:
+            self._tls_plain = self._unsent
+            self._tls_plain_off = 0
+            self._tls_plain_secret = self._unsent_secret
+            self._unsent = []
+            self._unsent_secret = false
+            self._sent = 1
+        while self._tls_plain_off < self._tls_plain.len():
+            val chunk = if self._tls_plain_off == 0: self._tls_plain else: self._tls_plain[self._tls_plain_off:self._tls_plain.len()]
+            match self._tls.write_plain(chunk):
+                case Err(msg):
+                    self._clear_tls_plain()
+                    return Err(self.fail("TLS write failed: {msg}", ftp_reset_error()))
+                case Ok(accepted):
+                    if accepted == 0:
+                        break
+                    self._tls_plain_off = self._tls_plain_off + accepted
+        if self._tls_plain.len() > 0 and self._tls_plain_off >= self._tls_plain.len():
+            self._clear_tls_plain()
+        val flushed = self._pump_tls_cipher_out()?
+        if self._tls_plain.len() == 0 and flushed:
+            self._wait_from_now(self.timeout_ms)
+            return Ok(FtpTurn.Done)
+        self._nothing_yet("command not taken")
+
+    me _receive_tls() -> Result<FtpTurn, FsError>:
+        if self._surplus.len() > 0:
+            val rest = self._surplus
+            self._surplus = []
+            val whole = self._feed(rest)
+            return if whole: self._reply_over() else: Ok(FtpTurn.Working)
+        match self._tls.read_plain(4096):
+            case Err(msg): return Err(self.fail("TLS read failed: {msg}", ftp_reset_error()))
+            case Ok(TlsRead.CleanEnd):
+                self._tls_clean_end = true
+                return Err(self.fail("server closed the connection", ftp_reset_error()))
+            case Ok(TlsRead.Bytes(part)):
+                val over = self._feed(part)
+                if self._is_secret:
+                    val _wiped = secure_zero_u8_slots(part)
+                ftp_release_chunk(part)
+                if over:
+                    return self._reply_over()
+                return if self.is_late(): self._nothing_yet("no whole answer") else: Ok(FtpTurn.Working)
+            case Ok(TlsRead.NoneNow): pass_do_nothing
+        val _got = self._pump_tls_cipher_in()?
+        val _flushed = self._pump_tls_cipher_out()?
+        match self._tls.read_plain(4096):
+            case Err(msg): Err(self.fail("TLS read failed: {msg}", ftp_reset_error()))
+            case Ok(TlsRead.CleanEnd):
+                self._tls_clean_end = true
+                Err(self.fail("server closed the connection", ftp_reset_error()))
+            case Ok(TlsRead.Bytes(part)):
+                val over = self._feed(part)
+                if self._is_secret:
+                    val _wiped = secure_zero_u8_slots(part)
+                ftp_release_chunk(part)
+                if over:
+                    return self._reply_over()
+                if self.is_late(): self._nothing_yet("no whole answer") else: Ok(FtpTurn.Working)
+            case Ok(TlsRead.NoneNow):
+                if self.is_late(): self._nothing_yet("no whole answer") else: Ok(FtpTurn.Waiting)
+
     me withdraw() -> bool:
         """Take back a command that is still to be sent; false when it is on
         its way. Half a command cannot be taken back: that closes."""
-        if self._unsent.len() == 0 and self._write_op == 0:
+        if self._unsent.len() == 0 and self._tls_plain.len() == 0 and self._write_op == 0 and self._tls_out_off >= self._tls_out.len():
             return false
         self._clear_unsent()
-        if self._sent > 0 or self._write_op != 0:
+        self._clear_tls_plain()
+        if self._sent > 0 or self._write_op != 0 or self._tls_out_off < self._tls_out.len():
             self.close()
         true
 
@@ -412,7 +698,7 @@ pub class FtpControl:
         false
 
     fn has_input() -> bool:
-        self._surplus.len() > 0 or self._read_op != 0 or not _peer_is_quiet_net(self._net, self._conn)
+        self._surplus.len() > 0 or self._read_op != 0 or self._tls_in_off < self._tls_in.len() or not _peer_is_quiet_net(self._net, self._conn)
 
     fn is_late() -> bool:
         time_now_monotonic_ms() >= self._until
@@ -427,6 +713,8 @@ pub class FtpControl:
         if not self.is_open():
             self.detail = "not connected"
             return Err(FsError.StaleHandle)
+        if self._tls_state == _TLS_OPEN:
+            return self._flush_tls()
         if self._write_op == 0:
             if self._unsent.len() == 0:
                 return Ok(FtpTurn.Done)
@@ -472,6 +760,13 @@ pub class FtpControl:
         if not self.is_open():
             self.detail = "not connected"
             return Err(FsError.StaleHandle)
+        if self._tls_state == _TLS_OPEN:
+            if self._dropped == 0 and (self._unsent.len() > 0 or self._tls_plain.len() > 0 or self._write_op != 0 or self._tls_out_off < self._tls_out.len()):
+                if self._write_op == 0 and self._tls_plain.len() == 0 and self._tls_out_off >= self._tls_out.len() and self.has_input():
+                    return self._unasked()
+                val turn = self.flush()?
+                return Ok(if ftp_is_done(turn): FtpTurn.Working else: turn)
+            return self._receive_tls()
         if self._dropped == 0 and (self._unsent.len() > 0 or self._write_op != 0):
             if self._write_op == 0 and self.has_input():
                 return self._unasked()
@@ -566,12 +861,25 @@ pub class FtpDataChannel:
     _idle_ms: i64                              # time without progress
     _waited_ms: i64                            # of the running rate window; -1 before the first byte
     _moved: i64                                # bytes in that window
+    _tls: TlsEngine
+    _tls_state: i64
+    _tls_out: [u8]
+    _tls_out_off: i64
+    _tls_in: [u8]
+    _tls_in_off: i64
+    _tls_deadline: i64
+    _tls_clean_end: bool
+    _tls_close_sent: bool
+    _tls_close_deadline: i64
 
     static fn on(net: NetClient, conn: i64, timeout_ms: i64) -> FtpDataChannel:
         FtpDataChannel(
             stream: TcpStream.from_accepted_fd(-1), _net: net, _conn: conn, _owns_net: false,
             _read_op: 0, _write_op: 0, _pending_data: [], _pending_off: 0,
-            timeout_ms: timeout_ms, _seen_at: 0, _idle_ms: 0, _waited_ms: -1, _moved: 0
+            timeout_ms: timeout_ms, _seen_at: 0, _idle_ms: 0, _waited_ms: -1, _moved: 0,
+            _tls: TlsEngine.unused(), _tls_state: _TLS_OFF, _tls_out: [], _tls_out_off: 0,
+            _tls_in: [], _tls_in_off: 0, _tls_deadline: 0, _tls_clean_end: false,
+            _tls_close_sent: false, _tls_close_deadline: 0
         )
 
     static fn over(stream: TcpStream, timeout_ms: i64) -> FtpDataChannel:
@@ -584,15 +892,184 @@ pub class FtpDataChannel:
         FtpDataChannel(
             stream: stream, _net: net, _conn: conn, _owns_net: true,
             _read_op: 0, _write_op: 0, _pending_data: [], _pending_off: 0,
-            timeout_ms: timeout_ms, _seen_at: 0, _idle_ms: 0, _waited_ms: -1, _moved: 0
+            timeout_ms: timeout_ms, _seen_at: 0, _idle_ms: 0, _waited_ms: -1, _moved: 0,
+            _tls: TlsEngine.unused(), _tls_state: _TLS_OFF, _tls_out: [], _tls_out_off: 0,
+            _tls_in: [], _tls_in_off: 0, _tls_deadline: 0, _tls_clean_end: false,
+            _tls_close_sent: false, _tls_close_deadline: 0
         )
 
     static fn closed() -> FtpDataChannel:
         FtpDataChannel(
             stream: TcpStream.from_accepted_fd(-1), _net: NetClient.standalone(net_client_limits_default()),
             _conn: 0, _owns_net: true, _read_op: 0, _write_op: 0, _pending_data: [], _pending_off: 0,
-            timeout_ms: 0, _seen_at: 0, _idle_ms: 0, _waited_ms: -1, _moved: 0
+            timeout_ms: 0, _seen_at: 0, _idle_ms: 0, _waited_ms: -1, _moved: 0,
+            _tls: TlsEngine.unused(), _tls_state: _TLS_OFF, _tls_out: [], _tls_out_off: 0,
+            _tls_in: [], _tls_in_off: 0, _tls_deadline: 0, _tls_clean_end: false,
+            _tls_close_sent: false, _tls_close_deadline: 0
         )
+
+    fn is_tls() -> bool:
+        self._tls_state == _TLS_OPEN or self._tls_state == _TLS_CLOSING
+
+    me _drain_tls_out():
+        val more = self._tls.take_cipher_out()
+        if more.len() > 0:
+            self._tls_out = _tls_append(self._tls_out, self._tls_out_off, more)
+            self._tls_out_off = 0
+
+    me _pump_tls_cipher_out() -> Result<bool, FsError>:
+        self._drain_tls_out()
+        if self._write_op != 0:
+            match self._net.step(self._write_op, 0):
+                case NetStep.Pending: return Ok(false)
+                case NetStep.Failed:
+                    self._write_op = 0
+                    return Err(ftp_reset_error())
+                case NetStep.Done:
+                    val wr = self._net.result_write(self._write_op)
+                    self._write_op = 0
+                    if wr.is_err():
+                        return Err(ftp_reset_error())
+            self._drain_tls_out()
+        if self._tls_out_off < self._tls_out.len():
+            val chunk = if self._tls_out_off == 0: self._tls_out else: self._tls_out[self._tls_out_off:self._tls_out.len()]
+            self._tls_out = []
+            self._tls_out_off = 0
+            match self._net.begin_write(self._conn, chunk, self._op_timeout_ms()):
+                case Err(_): return Err(ftp_reset_error())
+                case Ok(h): self._write_op = h
+            match self._net.step(self._write_op, 0):
+                case NetStep.Pending: return Ok(false)
+                case NetStep.Failed:
+                    self._write_op = 0
+                    return Err(ftp_reset_error())
+                case NetStep.Done:
+                    val wr = self._net.result_write(self._write_op)
+                    self._write_op = 0
+                    if wr.is_err():
+                        return Err(ftp_reset_error())
+        Ok(self._write_op == 0 and self._tls_out_off >= self._tls_out.len())
+
+    me _pump_tls_cipher_in() -> Result<bool, FsError>:
+        if self._tls_in_off < self._tls_in.len():
+            match _tls_feed_bounded(self._tls, self._tls_in, self._tls_in_off):
+                case Err(_): return Err(ftp_reset_error())
+                case Ok(next_off):
+                    if next_off >= self._tls_in.len():
+                        self._tls_in = []
+                        self._tls_in_off = 0
+                    else:
+                        self._tls_in_off = next_off
+                    return Ok(true)
+        if self._read_op == 0:
+            match self._tls.wants():
+                case TlsWant.Read:
+                    match self._net.begin_read(self._conn, 16384, self._op_timeout_ms()):
+                        case Err(_): return Err(ftp_reset_error())
+                        case Ok(h): self._read_op = h
+                case _: return Ok(false)
+        match self._net.step(self._read_op, 0):
+            case NetStep.Pending: Ok(false)
+            case NetStep.Failed:
+                self._read_op = 0
+                Err(ftp_reset_error())
+            case NetStep.Done:
+                val rd = self._net.result_read(self._read_op)
+                self._read_op = 0
+                match rd:
+                    case Err(_): Err(ftp_reset_error())
+                    case Ok(bytes):
+                        if bytes.len() == 0:
+                            match self._tls.feed_end():
+                                case Err(_): return Err(ftp_reset_error())
+                                case Ok(_): return Ok(true)
+                        match _tls_feed_bounded(self._tls, bytes, 0):
+                            case Err(_): return Err(ftp_reset_error())
+                            case Ok(next_off):
+                                if next_off < bytes.len():
+                                    self._tls_in = bytes[next_off:bytes.len()]
+                                    self._tls_in_off = 0
+                                Ok(true)
+
+    me enable_tls(config: TlsEngineConfig, deadline_ms: i64) -> Result<(), FsError>:
+        if self._conn == 0:
+            return Err(ftp_reset_error())
+        match self._tls.renew(config):
+            case Err(_): return Err(ftp_reset_error())
+            case Ok(_): pass_do_nothing
+        self._tls_state = _TLS_HANDSHAKING
+        self._tls_deadline = deadline_ms
+        self._tls_out = []
+        self._tls_out_off = 0
+        self._tls_in = []
+        self._tls_in_off = 0
+        self._tls_clean_end = false
+        self._tls_close_sent = false
+        self._tls_close_deadline = 0
+        self.resume()
+        self._drain_tls_out()
+        Ok(())
+
+    me poll_tls_handshake() -> Result<FtpTurn, FsError>:
+        if self._conn == 0:
+            return Err(ftp_reset_error())
+        if time_now_monotonic_ms() >= self._tls_deadline:
+            return Err(ftp_timeout_error())
+        val flushed = self._pump_tls_cipher_out()?
+        match self._tls.state():
+            case TlsState.Open:
+                if flushed:
+                    self._tls_state = _TLS_OPEN
+                    return Ok(FtpTurn.Done)
+                return Ok(FtpTurn.Working)
+            case TlsState.Failed(_): return Err(ftp_reset_error())
+            case TlsState.Closed: return Err(ftp_reset_error())
+            case TlsState.Released: return Err(ftp_reset_error())
+            case _: pass_do_nothing
+        var progressed = false
+        match self._tls.wants():
+            case TlsWant.Read:
+                progressed = self._pump_tls_cipher_in()?
+            case _: pass_do_nothing
+        val flushed_after = self._pump_tls_cipher_out()?
+        match self._tls.state():
+            case TlsState.Open:
+                if flushed_after:
+                    self._tls_state = _TLS_OPEN
+                    return Ok(FtpTurn.Done)
+                Ok(FtpTurn.Working)
+            case TlsState.Failed(_): Err(ftp_reset_error())
+            case TlsState.Closed: Err(ftp_reset_error())
+            case _: Ok(if progressed: FtpTurn.Working else: FtpTurn.Waiting)
+
+    me poll_tls_close() -> Result<FtpTurn, FsError>:
+        if self._conn == 0 or self._tls_state == _TLS_OFF:
+            return Ok(FtpTurn.Done)
+        if not self._tls_close_sent:
+            val _c = self._tls.close()
+            self._tls_close_sent = true
+            self._tls_state = _TLS_CLOSING
+            self._tls_close_deadline = time_now_monotonic_ms() + FTP_TLS_CLOSE_MS
+            self._drain_tls_out()
+        val flushed = self._pump_tls_cipher_out()?
+        if not flushed:
+            if time_now_monotonic_ms() >= self._tls_close_deadline:
+                return Err(ftp_timeout_error())
+            return Ok(FtpTurn.Waiting)
+        match self._tls.state():
+            case TlsState.Closed: return Ok(FtpTurn.Done)
+            case TlsState.Failed(_): return Ok(FtpTurn.Done)
+            case TlsState.Released: return Ok(FtpTurn.Done)
+            case _: pass_do_nothing
+        val _got = self._pump_tls_cipher_in()
+        match self._tls.state():
+            case TlsState.Closed: Ok(FtpTurn.Done)
+            case TlsState.Failed(_): Ok(FtpTurn.Done)
+            case _:
+                if time_now_monotonic_ms() >= self._tls_close_deadline:
+                    Ok(FtpTurn.Done)
+                else:
+                    Ok(FtpTurn.Waiting)
 
     me close():
         if self._read_op != 0:
@@ -612,6 +1089,16 @@ pub class FtpDataChannel:
         self.stream = TcpStream.from_accepted_fd(-1)
         self._pending_data = []
         self._pending_off = 0
+        self._tls.release()
+        self._tls_state = _TLS_OFF
+        self._tls_out = []
+        self._tls_out_off = 0
+        self._tls_in = []
+        self._tls_in_off = 0
+        self._tls_deadline = 0
+        self._tls_clean_end = false
+        self._tls_close_sent = false
+        self._tls_close_deadline = 0
 
     me resume():
         self._seen_at = time_now_monotonic_ms()
@@ -670,10 +1157,41 @@ pub class FtpDataChannel:
                         self._pending_off = 0
                         Ok(FtpDataState.Data)
 
+    me _poll_read_tls(max_bytes: i64) -> Result<FtpDataState, FsError>:
+        if self._conn == 0:
+            return Err(ftp_reset_error())
+        val want = if max_bytes < _PIECE_BYTES: max_bytes else: _PIECE_BYTES
+        match self._tls.read_plain(want):
+            case Err(_): return Err(ftp_reset_error())
+            case Ok(TlsRead.CleanEnd):
+                self._tls_clean_end = true
+                return Ok(FtpDataState.Over)
+            case Ok(TlsRead.Bytes(bytes)):
+                self._pending_data = bytes
+                self._pending_off = 0
+                return Ok(FtpDataState.Data)
+            case Ok(TlsRead.NoneNow): pass_do_nothing
+        val _got = self._pump_tls_cipher_in()?
+        val _flushed = self._pump_tls_cipher_out()?
+        match self._tls.read_plain(want):
+            case Err(_): Err(ftp_reset_error())
+            case Ok(TlsRead.CleanEnd):
+                self._tls_clean_end = true
+                Ok(FtpDataState.Over)
+            case Ok(TlsRead.Bytes(bytes)):
+                self._pending_data = bytes
+                self._pending_off = 0
+                Ok(FtpDataState.Data)
+            case Ok(TlsRead.NoneNow):
+                self._progress(0)?
+                Ok(FtpDataState.Quiet)
+
     me look() -> Result<FtpDataState, FsError>:
         """Data means that read() has some."""
         if self._pending_off < self._pending_data.len():
             return Ok(FtpDataState.Data)
+        if self._tls_state == _TLS_OPEN:
+            return self._poll_read_tls(_PIECE_BYTES)
         if self._read_op != 0:
             return self._poll_read(_PIECE_BYTES)
         if self._conn == 0:
@@ -705,7 +1223,8 @@ pub class FtpDataChannel:
                 self._pending_off = 0
             self._progress(part.len())?
             return Ok(part)
-        match self._poll_read(max_bytes):
+        val res = if self._tls_state == _TLS_OPEN: self._poll_read_tls(max_bytes) else: self._poll_read(max_bytes)
+        match res:
             case Ok(FtpDataState.Data): self.read(max_bytes)
             case _: Err(ftp_reset_error())
 
@@ -713,6 +1232,19 @@ pub class FtpDataChannel:
         """Send some of data[at:]; how much, 0 when the peer has no room now."""
         if self._conn == 0:
             return Err(ftp_reset_error())
+        if self._tls_state == _TLS_OPEN:
+            val flushed = self._pump_tls_cipher_out()?
+            if not flushed:
+                self._progress(0)?
+                return Ok(0)
+            val end = if data.len() - at > _PIECE_BYTES: at + _PIECE_BYTES else: data.len()
+            val piece = if at == 0 and end == data.len(): data else: data[at:end]
+            match self._tls.write_plain(piece):
+                case Err(_): return Err(ftp_reset_error())
+                case Ok(count):
+                    val _fl = self._pump_tls_cipher_out()?
+                    self._progress(count)?
+                    return Ok(count)
         if self._write_op == 0:
             val end = if data.len() - at > _PIECE_BYTES: at + _PIECE_BYTES else: data.len()
             val piece = if at == 0 and end == data.len(): data else: data[at:end]

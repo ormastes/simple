@@ -1,7 +1,7 @@
 #![allow(primitive_api)] # offsets, sizes and milliseconds as in std.io.tcp and fs_driver; -1 is unknown
-# FTP client (RFC 959, 2389, 2428, 2640, 3659): passive mode, stream mode,
-# binary transfers only. All server text is treated as hostile. FTPS is lane
-# L9; until then everything, the password included, travels in clear.
+# FTP client (RFC 959, 2389, 2428, 2640, 3659, 4217): passive mode, stream mode,
+# binary transfers only, explicit FTPS (AUTH TLS -> PBSZ 0 -> PROT P). All
+# server text is treated as hostile.
 #
 # One operation at a time: begin_*() starts it, poll() does one piece of work
 # without waiting and is Done or an error when it is over. The functions
@@ -15,11 +15,12 @@ use std.common.ftp.reply.{FtpReply, ftp_reply_text}
 use std.common.ftp.wire_text.{ftp_decimal_text}
 use std.common.text_bytes.{text_to_bytes}
 use std.nogc_async_mut.ftp.client_channel.{
-    FTP_CANCEL_WAIT_MS, FtpControl, FtpDataChannel, FtpDataState, FtpDial, FtpTurn, ftp_is_done, ftp_release_chunk
+    FTP_CANCEL_WAIT_MS, FTP_TLS_HANDSHAKE_MS, FtpControl, FtpDataChannel, FtpDataState, FtpDial, FtpTurn, ftp_is_done, ftp_release_chunk
 }
-use std.nogc_async_mut.ftp.client_errors.{ftp_error_is_timeout, ftp_reply_error, ftp_timeout_error, ftp_wait_text}
+use std.nogc_async_mut.ftp.client_errors.{ftp_error_is_timeout, ftp_reply_error, ftp_reset_error, ftp_timeout_error, ftp_wait_text}
 use std.nogc_async_mut.ftp.client_listing.{FTP_MAX_LISTING_BYTES, FTP_MAX_LISTING_LINES, FtpListingReader}
 use std.nogc_async_mut.net_service.client.{NetClient, net_client_limits_default}
+use std.nogc_async_mut.net_service.tls.{TlsEngineConfig}
 use std.nogc_async_mut.remote_fs.remote_steps.{remote_nap}
 use std.nogc_sync_mut.fs_driver.error.{FsError, errno_of}
 use std.nogc_sync_mut.io.tcp.{TcpStream}
@@ -77,10 +78,35 @@ enum FtpTransfer:
 
 # What the running operation waits for: the reply to a command, unless it says
 # something else.
+fn _default_sni(addr: text) -> text:
+    if addr.starts_with("["):
+        var end = -1
+        var i = 1
+        val b = addr.bytes()
+        while i < b.len():
+            if (b[i] as i64) == 93:
+                end = i
+                break
+            i = i + 1
+        if end > 1:
+            return addr.substring(1, end)
+    var colon = -1
+    var i = 0
+    val b = addr.bytes()
+    while i < b.len():
+        if (b[i] as i64) == 58:
+            colon = i
+        i = i + 1
+    if colon < 0: addr else: addr.substring(0, colon)
+
 enum FtpStage:
     Rest                                      # no operation is running
     DialControl                               # a connection
     Greeting
+    AuthTls                                   # waiting for 234 to AUTH TLS
+    TlsControlHandshake                       # negotiating TLS on control channel
+    Pbsz                                      # waiting for 200 to PBSZ 0
+    Prot                                      # waiting for 200 to PROT P
     User
     Password
     Features
@@ -105,8 +131,10 @@ enum FtpStage:
     DialData                                  # a connection
     Restart
     Start
+    TlsDataHandshake                          # negotiating TLS on data channel (PROT P)
     Listing                                   # data
     Receiving                                 # data
+    TlsDataClose                              # sending close_notify on STOR data channel
     Aborting                                  # ABOR is on its way
     AbortSent                                 # the server has to see it
     Aborted
@@ -157,6 +185,11 @@ pub class FtpClient:
     _reader: FtpListingReader
     _listing_until: i64
     _found: FtpListEntry
+    _tls_config: TlsEngineConfig?
+    _tls_active: bool
+    _tls_protect_data: bool
+    _tls_required: bool
+    _store_extra_ms: i64
     cancelled: fn() -> bool                   # asked while a whole-file transfer waits
 
     static fn unconnected(addr: text, timeout_ms: i64) -> FtpClient:
@@ -170,7 +203,9 @@ pub class FtpClient:
             _is_ready: false, _login_until: 0, _login_left_ms: 0, _stage: FtpStage.Rest, _stopping: false, _withdrawn: false,
             _too_late: false, _undecided: false, _transfer: FtpTransfer.Idle, _purpose: FtpPurpose.List, _verb: "", _path: "", _way_back: "",
             _offset: 0, _rest_alive: false, _at_end: false, _expected_bytes: -1, _moved_bytes: 0, _piece_at: 0, _early: None, _reader: FtpListingReader.new(true, 0),
-            _listing_until: 0, _found: _entry("", FtpEntryKind.File, -1, -1), cancelled: \: false
+            _listing_until: 0, _found: _entry("", FtpEntryKind.File, -1, -1),
+            _tls_config: None, _tls_active: false, _tls_protect_data: false, _tls_required: false, _store_extra_ms: 0,
+            cancelled: \: false
         )
 
     static fn connect(addr: text, timeout_ms: i64) -> Result<FtpClient, FsError>:
@@ -250,6 +285,21 @@ pub class FtpClient:
     fn working_directory() -> text:
         self._directory
 
+    fn is_tls() -> bool:
+        self._tls_active and self.control.is_tls()
+
+    fn data_is_protected() -> bool:
+        self._tls_active and self._tls_protect_data
+
+    me _release_tls_config():
+        if val cfg = self._tls_config:
+            var held = cfg
+            held.release()
+        self._tls_config = None
+        self._tls_active = false
+        self._tls_protect_data = false
+        self._tls_required = false
+
     me _wipe_password():
         if self._password_bytes.len() > 0:
             val report = secure_zero_u8_slots(self._password_bytes)
@@ -266,6 +316,7 @@ pub class FtpClient:
         self._data.close()
         self.control.close()
         self._net.shutdown()
+        self._release_tls_config()
         self._transfer = FtpTransfer.Idle
         self._stage = FtpStage.Rest
         self._wipe_password()
@@ -273,6 +324,7 @@ pub class FtpClient:
         self._withdrawn = false
         self._is_ready = false
         self._at_end = false
+        self._store_extra_ms = 0
 
     me quit():
         """Say goodbye, then close; never fails."""
@@ -361,12 +413,79 @@ pub class FtpClient:
     me _turn() -> Result<FtpTurn, FsError>:
         match self._stage:
             case FtpStage.DialControl: self._dial_control()
+            case FtpStage.TlsControlHandshake: self._poll_control_tls()
             case FtpStage.DialData: self._dial_data()
+            case FtpStage.TlsDataHandshake: self._poll_data_tls()
             case FtpStage.Listing: self._listing_piece()
             case FtpStage.Receiving: self._receiving()
+            case FtpStage.TlsDataClose: self._poll_data_tls_close()
             case FtpStage.Aborting: self._aborting()
             case FtpStage.AbortSent: self._abort_sent()
             case _: self._reply()
+
+    me _poll_control_tls() -> Result<FtpTurn, FsError>:
+        match self.control.poll_tls_handshake():
+            case Err(error):
+                self._release_tls_config()
+                Err(error)
+            case Ok(turn):
+                if not ftp_is_done(turn):
+                    return Ok(turn)
+                self._ask("PBSZ", "0", FtpStage.Pbsz)
+
+    me _poll_data_tls() -> Result<FtpTurn, FsError>:
+        match self._data.poll_tls_handshake():
+            case Err(error): Err(self._lost("TLS data handshake failed", error))
+            case Ok(turn):
+                if not ftp_is_done(turn):
+                    return Ok(turn)
+                self._finish_started()
+
+    me _poll_data_tls_close() -> Result<FtpTurn, FsError>:
+        match self._data.poll_tls_close():
+            case Err(error):
+                self._data.close()
+                Err(self._lost("TLS data close failed", error))
+            case Ok(turn):
+                if not ftp_is_done(turn):
+                    return Ok(turn)
+                self._finish(self._store_extra_ms)
+                Ok(FtpTurn.Working)
+
+    me begin_start_tls(trust_path: text, server_name: text, protect_data: bool) -> Result<(), FsError>:
+        """Start explicit FTPS (RFC 4217): AUTH TLS -> TLS handshake -> PBSZ 0
+        -> PROT P (when `protect_data`). Always verifies server certificate
+        against the PEM CA file `trust_path`."""
+        if not self.is_connected():
+            self.control.detail = "not connected"
+            return Err(FsError.StaleHandle)
+        if self.is_running():
+            return Err(FsError.Busy)
+        if self._is_ready or self._tls_active:
+            self.control.detail = "TLS must be negotiated before login"
+            return Err(FsError.InvalidArg)
+        if trust_path == "":
+            self.control.detail = "CA trust file path is required for TLS"
+            return Err(FsError.InvalidArg)
+        val sni = if server_name != "": server_name else: _default_sni(self._addr)
+        match TlsEngineConfig.client(trust_path, sni, ["ftp"]):
+            case Err(msg):
+                self.control.detail = "TLS configuration failed: {msg}"
+                return Err(ftp_reset_error())
+            case Ok(cfg):
+                self._release_tls_config()
+                self._tls_config = Some(cfg)
+                self._tls_protect_data = protect_data
+                self._tls_required = true
+                val begun = self._begin("AUTH", "TLS", FtpStage.AuthTls)
+                if begun.is_err():
+                    self._release_tls_config()
+                begun
+
+    me start_tls(trust_path: text, server_name: text, protect_data: bool) -> Result<(), FsError>:
+        """Synchronous form of begin_start_tls()."""
+        self.begin_start_tls(trust_path, server_name, protect_data)?
+        self._wait()
 
     me _rest():
         self._cancel_pending_dial()
@@ -455,7 +574,7 @@ pub class FtpClient:
 
     me _begin(verb: text, argument: text, stage: FtpStage) -> Result<(), FsError>:
         self._settle()?
-        if verb != "USER" and verb != "QUIT":
+        if verb != "USER" and verb != "QUIT" and verb != "AUTH":
             self._logged_in()?
         val asked = self.control.ask(verb, argument)
         if asked.is_ok():
@@ -475,6 +594,34 @@ pub class FtpClient:
         # something to put in order first.
         match self._stage:
             case FtpStage.Greeting: return self._greeted(reply)
+            case FtpStage.AuthTls:
+                if reply.code != 234:
+                    self._release_tls_config()
+                    return Err(self.control.fail("server refused AUTH TLS: {reply.code}", ftp_reply_error(reply)))
+                if val cfg = self._tls_config:
+                    match self.control.begin_tls(cfg, time_now_monotonic_ms() + FTP_TLS_HANDSHAKE_MS):
+                        case Err(error):
+                            self._release_tls_config()
+                            return Err(error)
+                        case Ok(_):
+                            self._stage = FtpStage.TlsControlHandshake
+                            return Ok(FtpTurn.Working)
+                self._release_tls_config()
+                return Err(self.control.fail("TLS configuration missing", FsError.Corrupt))
+            case FtpStage.Pbsz:
+                if reply.code != 200:
+                    self._release_tls_config()
+                    return Err(self.control.fail("server refused PBSZ 0: {reply.code}", ftp_reply_error(reply)))
+                if self._tls_protect_data:
+                    return self._ask("PROT", "P", FtpStage.Prot)
+                self._tls_active = true
+                return Ok(FtpTurn.Done)
+            case FtpStage.Prot:
+                if reply.code != 200:
+                    self._release_tls_config()
+                    return Err(self.control.fail("server refused PROT P: {reply.code}", ftp_reply_error(reply)))
+                self._tls_active = true
+                return Ok(FtpTurn.Done)
             case FtpStage.Start: return self._started(reply)
             case FtpStage.Final: return self._ended(reply)
             case FtpStage.Aborted: return Ok(FtpTurn.Done)
@@ -849,6 +996,17 @@ pub class FtpClient:
             if not self.is_storing():
                 self._give_download_up()
             return Err(FsError.Interrupted)
+        if self.data_is_protected():
+            if val cfg = self._tls_config:
+                match self._data.enable_tls(cfg, time_now_monotonic_ms() + FTP_TLS_HANDSHAKE_MS):
+                    case Err(error): return Err(self._lost("TLS data init failed", error))
+                    case Ok(_):
+                        self._stage = FtpStage.TlsDataHandshake
+                        return Ok(FtpTurn.Working)
+            return Err(self._lost("TLS configuration missing for data channel", FsError.Corrupt))
+        self._finish_started()
+
+    me _finish_started() -> Result<FtpTurn, FsError>:
         match self._purpose:
             case FtpPurpose.List:
                 self._listing_until = time_now_monotonic_ms() + self.control.timeout_ms * _LISTING_TIMEOUTS
@@ -1053,6 +1211,10 @@ pub class FtpClient:
             return Err(FsError.StaleHandle)
         val extra_ms = self.under_way_ms()
         self._transfer = FtpTransfer.Idle
+        if self._data.is_tls():
+            self._store_extra_ms = extra_ms
+            self._stage = FtpStage.TlsDataClose
+            return Ok(())
         self._finish(extra_ms)
         Ok(())
 

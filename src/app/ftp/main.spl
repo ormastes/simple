@@ -29,6 +29,9 @@ struct FtpCommand:
     timeout_ms: i64
     force: bool
     append: bool
+    tls: bool
+    ca_cert: text
+    server_name: text
 
 val USAGE: text = """usage: ftp <command> <host[:port]> [arguments] [options]
 
@@ -51,6 +54,11 @@ options:
                                time fails too, and so does a directory listing
                                that takes ten times as long
   --force, --append
+  --tls, --ftps                negotiate explicit FTPS (AUTH TLS -> PBSZ 0 ->
+                               PROT P) before login; fails closed if refused
+  --ca-cert <path>             PEM CA bundle required with --tls/--ftps
+  --server-name <host>         optional TLS SNI/hostname override (defaults to
+                               the host part of <host[:port]>)
 
 A download is collected in a directory named .ftp-part-* next to the local file
 and renamed when it is complete. Only a killed ftp (signal 9) leaves one behind;
@@ -61,8 +69,8 @@ renamed when the server has all of it; the old file stays until then. If the
 server refuses that, rm the old file first. A lost connection can leave the
 .tmp file behind.
 
-The connection is not encrypted yet (client-side explicit FTPS is planned next):
-password and files can be read on the way."""
+Without --tls/--ftps, the connection is unencrypted: password and files can be
+read on the way."""
 
 fn say_error(message: text):
     stderr_write("ftp: {message}\n")
@@ -105,7 +113,8 @@ fn paths_wanted(name: text, count: i64) -> bool:
 pub fn parse_command(args: [text]) -> Result<FtpCommand, text>:
     var plain: [text] = []
     var command = FtpCommand(
-        name: "", host: "", paths: [], user: "anonymous", password_file: "", timeout_ms: 30000, force: false, append: false
+        name: "", host: "", paths: [], user: "anonymous", password_file: "", timeout_ms: 30000, force: false, append: false,
+        tls: false, ca_cert: "", server_name: ""
     )
     var i = 0
     while i < args.len():
@@ -114,7 +123,9 @@ pub fn parse_command(args: [text]) -> Result<FtpCommand, text>:
             command.force = true
         elif arg == "--append":
             command.append = true
-        elif arg == "--user" or arg == "--password-file" or arg == "--timeout":
+        elif arg == "--tls" or arg == "--ftps":
+            command.tls = true
+        elif arg == "--user" or arg == "--password-file" or arg == "--timeout" or arg == "--ca-cert" or arg == "--server-name":
             i = i + 1
             if i >= args.len():
                 return Err("{arg} needs a value")
@@ -122,6 +133,10 @@ pub fn parse_command(args: [text]) -> Result<FtpCommand, text>:
                 command.user = args[i]
             elif arg == "--password-file":
                 command.password_file = args[i]
+            elif arg == "--ca-cert":
+                command.ca_cert = args[i]
+            elif arg == "--server-name":
+                command.server_name = args[i]
             else:
                 val seconds = ftp_decimal_text(args[i], 86400)
                 if seconds < 1:
@@ -144,6 +159,10 @@ pub fn parse_command(args: [text]) -> Result<FtpCommand, text>:
     command.paths = plain[2:plain.len()]
     if not paths_wanted(command.name, command.paths.len()):
         return Err("unknown command or wrong number of paths: {command.name}")
+    if command.tls and command.ca_cert == "":
+        return Err("--tls requires --ca-cert <path>")
+    if not command.tls and (command.ca_cert != "" or command.server_name != ""):
+        return Err("--ca-cert and --server-name require --tls")
     Ok(command)
 
 fn password_for(command: FtpCommand) -> Result<text, text>:
@@ -247,6 +266,13 @@ fn run_command(command: FtpCommand, password: text) -> i64:
             EXIT_FAILED
         case Ok(opened):
             var client = opened
+            if command.tls:
+                match client.start_tls(command.ca_cert, command.server_name, true):
+                    case Err(error):
+                        val code = failed("starttls", error, client)
+                        client.close()
+                        return code
+                    case Ok(_): pass_do_nothing
             val code = match client.login(command.user, password):
                 case Err(error): failed("login", error, client)
                 case Ok(_):
