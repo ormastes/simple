@@ -1,0 +1,563 @@
+# Universal Installer Update Notification Contract (v1)
+#
+# Implements Plan 1 §§6.1–6.2 types:
+# - `SemVerCoreV1`: strict SemVer 2.0.0 parser & ordering comparison
+# - `UpdateCandidateV1`
+# - `UpdateNoticeStateV1`
+# - `UpdateDecisionV1` (`Later`, `SkipVersion`, `ReviewUpdate`)
+# - `UpdateSurfaceV1` (`CliStderr`, `TuiBanner`, `DesktopDialog`, `MobileScene`, `WebConsole`)
+# - Terminal-control stripping & owner-specific action labels
+
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.install.intent_v1.{
+    INSTALL_CONTRACT_VERSION_V1,
+    InstallErrorV1, InstallErrorKindV1, install_error_v1,
+    install_validate_id_v1, install_validate_sha256_hex_v1,
+    install_validate_text_no_ctrl_v1,
+    install_sdn_parse_dict_v1, install_sdn_req_text_v1,
+    install_sdn_req_bool_v1, install_sdn_req_i64_v1
+}
+
+pub enum UpdateDecisionV1:
+    Later
+    SkipVersion
+    ReviewUpdate
+
+pub enum UpdateSurfaceV1:
+    CliStderr
+    TuiBanner
+    DesktopDialog
+    MobileScene
+    WebConsole
+
+pub enum UpdateCheckOutcomeV1:
+    CandidateAvailable
+    UpToDate
+    Skipped
+    Snoozed
+    OptedOut
+    DisabledOffline
+    DeferredNextLaunch
+    CorruptCache
+    ExpiredCache
+    CheckFailed
+
+pub struct SemVerCoreV1:
+    major: i64
+    minor: i64
+    patch: i64
+    prerelease: [text]
+    build: [text]
+
+pub struct UpdateCandidateV1:
+    installation_id: text
+    package_id: text
+    display_name: text
+    owner: text
+    channel: text
+    target: text
+    arch: text
+    installed_version: text
+    candidate_version: text
+    candidate_build: text
+    artifact_digest: text
+    metadata_ref: text
+    release_notes: text
+    mandatory: bool
+    observed_at_ms: i64
+    expires_at_ms: i64
+    producing_launch_id: text
+    committed_revision: i64
+    download_size_bytes: i64
+
+pub struct UpdateNoticeStateV1:
+    installation_id: text
+    user_id: text
+    owner: text
+    package_id: text
+    channel: text
+    target: text
+    arch: text
+    last_check_at_ms: i64
+    next_check_at_ms: i64
+    retry_count: i64
+    snooze_until_ms: i64
+    skip_version: text
+    skip_build: text
+    skip_channel: text
+    claimed_launch_id: text
+    claimed_at_ms: i64
+    claim_expires_at_ms: i64
+    state_revision: i64
+    last_completed_version: text
+    has_candidate: bool
+    candidate: UpdateCandidateV1
+
+pub struct UpdateNoticePayloadV1:
+    installation_id: text
+    display_name: text
+    installed_version: text
+    candidate_version: text
+    owner: text
+    channel: text
+    release_notes: text
+    mandatory: bool
+    surface: UpdateSurfaceV1
+    action_label: text
+    review_command: text
+    download_size_bytes: i64
+
+pub fn update_decision_name_v1(d: UpdateDecisionV1) -> text:
+    match d:
+        case UpdateDecisionV1.Later: "later"
+        case UpdateDecisionV1.SkipVersion: "skip_version"
+        case UpdateDecisionV1.ReviewUpdate: "review_update"
+
+pub fn update_surface_name_v1(s: UpdateSurfaceV1) -> text:
+    match s:
+        case UpdateSurfaceV1.CliStderr: "cli_stderr"
+        case UpdateSurfaceV1.TuiBanner: "tui_banner"
+        case UpdateSurfaceV1.DesktopDialog: "desktop_dialog"
+        case UpdateSurfaceV1.MobileScene: "mobile_scene"
+        case UpdateSurfaceV1.WebConsole: "web_console"
+
+# --- Strict SemVer 2.0.0 Parser & Ordering ---
+
+fn _is_all_digits(s: text) -> bool:
+    val n = s.byte_len()
+    if n == 0:
+        return false
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i)
+        if b < 48 or b > 57:
+            return false
+        i = i + 1
+    true
+
+fn _is_ident_chars(s: text) -> bool:
+    val n = s.byte_len()
+    if n == 0:
+        return false
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i)
+        val ok = (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 45
+        if not ok:
+            return false
+        i = i + 1
+    true
+
+fn _parse_nonneg_i64_no_leading_zero(s: text, field: text) -> Result<i64, InstallErrorV1>:
+    if not _is_all_digits(s):
+        return Err(install_error_v1(InstallErrorKindV1.InvalidVersion, field, "expected numeric component: " + s))
+    if s.byte_len() > 1 and s.byte_at(0) == 48:
+        return Err(install_error_v1(InstallErrorKindV1.InvalidVersion, field, "leading zero forbidden in SemVer numeric component: " + s))
+    var acc: i64 = 0
+    var i = 0
+    val n = s.byte_len()
+    while i < n:
+        val d = (s.byte_at(i) - 48) as i64
+        if acc > 900000000000000000:
+            return Err(install_error_v1(InstallErrorKindV1.InvalidVersion, field, "SemVer integer overflow"))
+        acc = acc * 10 + d
+        i = i + 1
+    Ok(acc)
+
+fn _find_byte(s: text, target: i64) -> i64:
+    val n = s.byte_len()
+    var i = 0
+    while i < n:
+        if s.byte_at(i) == target:
+            return i
+        i = i + 1
+    -1
+
+pub fn semver_parse_v1(raw: text) -> Result<SemVerCoreV1, InstallErrorV1>:
+    if raw == "":
+        return Err(install_error_v1(InstallErrorKindV1.InvalidVersion, "version", "empty version"))
+    if raw.byte_len() > 128:
+        return Err(install_error_v1(InstallErrorKindV1.InvalidVersion, "version", "version exceeds 128 bytes"))
+    var work = raw
+    var build_ids: [text] = []
+    val plus_idx = _find_byte(work, 43)
+    if plus_idx >= 0:
+        val build_part = work.substring(plus_idx + 1, work.byte_len())
+        if build_part == "":
+            return Err(install_error_v1(InstallErrorKindV1.InvalidVersion, "version", "empty build metadata"))
+        val b_parts = build_part.split(".")
+        for bp in b_parts:
+            if not _is_ident_chars(bp):
+                return Err(install_error_v1(InstallErrorKindV1.InvalidVersion, "version", "invalid build metadata identifier"))
+            build_ids.push(bp)
+        work = work.substring(0, plus_idx)
+    var pre_ids: [text] = []
+    val dash_idx = _find_byte(work, 45)
+    if dash_idx >= 0:
+        val pre_part = work.substring(dash_idx + 1, work.byte_len())
+        if pre_part == "":
+            return Err(install_error_v1(InstallErrorKindV1.InvalidVersion, "version", "empty prerelease segment"))
+        val p_parts = pre_part.split(".")
+        for pp in p_parts:
+            if not _is_ident_chars(pp):
+                return Err(install_error_v1(InstallErrorKindV1.InvalidVersion, "version", "invalid prerelease identifier"))
+            if _is_all_digits(pp) and pp.byte_len() > 1 and pp.byte_at(0) == 48:
+                return Err(install_error_v1(InstallErrorKindV1.InvalidVersion, "version", "leading zero forbidden in numeric prerelease identifier"))
+            pre_ids.push(pp)
+        work = work.substring(0, dash_idx)
+    val core_parts = work.split(".")
+    if core_parts.len() != 3:
+        return Err(install_error_v1(InstallErrorKindV1.InvalidVersion, "version", "SemVer requires major.minor.patch: " + raw))
+    val major = _parse_nonneg_i64_no_leading_zero(core_parts[0], "version.major")?
+    val minor = _parse_nonneg_i64_no_leading_zero(core_parts[1], "version.minor")?
+    val patch = _parse_nonneg_i64_no_leading_zero(core_parts[2], "version.patch")?
+    Ok(SemVerCoreV1(major: major, minor: minor, patch: patch, prerelease: pre_ids, build: build_ids))
+
+fn _ascii_cmp(a: text, b: text) -> i64:
+    val al = a.byte_len()
+    val bl = b.byte_len()
+    val mn = if al < bl: al else: bl
+    var i = 0
+    while i < mn:
+        val ca = a.byte_at(i)
+        val cb = b.byte_at(i)
+        if ca < cb:
+            return -1
+        if ca > cb:
+            return 1
+        i = i + 1
+    if al < bl:
+        return -1
+    if al > bl:
+        return 1
+    0
+
+fn _digits_to_i64(s: text) -> i64:
+    var acc: i64 = 0
+    var i = 0
+    while i < s.byte_len():
+        acc = acc * 10 + ((s.byte_at(i) - 48) as i64)
+        i = i + 1
+    acc
+
+pub fn semver_compare_v1(a: SemVerCoreV1, b: SemVerCoreV1) -> i64:
+    if a.major < b.major: return -1
+    if a.major > b.major: return 1
+    if a.minor < b.minor: return -1
+    if a.minor > b.minor: return 1
+    if a.patch < b.patch: return -1
+    if a.patch > b.patch: return 1
+    val a_has_pre = a.prerelease.len() > 0
+    val b_has_pre = b.prerelease.len() > 0
+    if not a_has_pre and not b_has_pre:
+        return 0
+    if not a_has_pre and b_has_pre:
+        return 1
+    if a_has_pre and not b_has_pre:
+        return -1
+    val mn = if a.prerelease.len() < b.prerelease.len(): a.prerelease.len() else: b.prerelease.len()
+    var i = 0
+    while i < mn:
+        val ai = a.prerelease[i]
+        val bi = b.prerelease[i]
+        if ai != bi:
+            val a_num = _is_all_digits(ai)
+            val b_num = _is_all_digits(bi)
+            if a_num and b_num:
+                val av = _digits_to_i64(ai)
+                val bv = _digits_to_i64(bi)
+                if av < bv: return -1
+                if av > bv: return 1
+                return 0
+            if a_num and not b_num:
+                return -1
+            if not a_num and b_num:
+                return 1
+            return _ascii_cmp(ai, bi)
+        i = i + 1
+    if a.prerelease.len() < b.prerelease.len():
+        return -1
+    if a.prerelease.len() > b.prerelease.len():
+        return 1
+    0
+
+pub fn semver_is_newer_v1(candidate: SemVerCoreV1, installed: SemVerCoreV1) -> bool:
+    semver_compare_v1(candidate, installed) > 0
+
+pub fn semver_text_is_newer_v1(candidate_raw: text, installed_raw: text) -> Result<bool, InstallErrorV1>:
+    val cand = semver_parse_v1(candidate_raw)?
+    val inst = semver_parse_v1(installed_raw)?
+    Ok(semver_is_newer_v1(cand, inst))
+
+# --- Text Sanitization & Owner Action Labels ---
+
+pub fn update_strip_terminal_controls_v1(raw: text) -> text:
+    val n = raw.byte_len()
+    var out_parts: [text] = []
+    var i = 0
+    while i < n:
+        val b = raw.byte_at(i)
+        if b == 27:
+            # Skip ANSI CSI escape sequence ESC [ ... final_byte (0x40..0x7E)
+            i = i + 1
+            if i < n and raw.byte_at(i) == 91:
+                i = i + 1
+                while i < n:
+                    val eb = raw.byte_at(i)
+                    i = i + 1
+                    if eb >= 64 and eb <= 126:
+                        break
+            continue
+        if b < 32 or b == 127:
+            if b == 10 or b == 9:
+                out_parts.push(" ")
+            i = i + 1
+            continue
+        out_parts.push(raw.substring(i, i + 1))
+        i = i + 1
+    out_parts.join("")
+
+pub fn update_action_label_for_owner_v1(owner: text) -> text:
+    match owner:
+        case "google_play": "Update with Google Play"
+        case "app_store": "View in App Store"
+        case "os_updater": "Open Software Update"
+        case "native_installer": "Open native installer"
+        case "admin": "Request administrator update"
+        case _: "Review update"
+
+pub fn update_empty_candidate_v1() -> UpdateCandidateV1:
+    UpdateCandidateV1(
+        installation_id: "",
+        package_id: "",
+        display_name: "",
+        owner: "",
+        channel: "",
+        target: "",
+        arch: "",
+        installed_version: "",
+        candidate_version: "",
+        candidate_build: "",
+        artifact_digest: "",
+        metadata_ref: "",
+        release_notes: "",
+        mandatory: false,
+        observed_at_ms: 0,
+        expires_at_ms: 0,
+        producing_launch_id: "",
+        committed_revision: 0,
+        download_size_bytes: 0
+    )
+
+# --- SDN Codecs ---
+
+pub fn update_encode_candidate_sdn_v1(c: UpdateCandidateV1) -> text:
+    var d: Dict<text, SdnValue> = {}
+    d["api_version"] = SdnValue.String(INSTALL_CONTRACT_VERSION_V1)
+    d["installation_id"] = SdnValue.String(c.installation_id)
+    d["package_id"] = SdnValue.String(c.package_id)
+    d["display_name"] = SdnValue.String(c.display_name)
+    d["owner"] = SdnValue.String(c.owner)
+    d["channel"] = SdnValue.String(c.channel)
+    d["target"] = SdnValue.String(c.target)
+    d["arch"] = SdnValue.String(c.arch)
+    d["installed_version"] = SdnValue.String(c.installed_version)
+    d["candidate_version"] = SdnValue.String(c.candidate_version)
+    d["candidate_build"] = SdnValue.String(c.candidate_build)
+    d["artifact_digest"] = SdnValue.String(c.artifact_digest)
+    d["metadata_ref"] = SdnValue.String(c.metadata_ref)
+    d["release_notes"] = SdnValue.String(c.release_notes)
+    d["mandatory"] = SdnValue.Bool(c.mandatory)
+    d["observed_at_ms"] = SdnValue.Int(c.observed_at_ms)
+    d["expires_at_ms"] = SdnValue.Int(c.expires_at_ms)
+    d["producing_launch_id"] = SdnValue.String(c.producing_launch_id)
+    d["committed_revision"] = SdnValue.Int(c.committed_revision)
+    d["download_size_bytes"] = SdnValue.Int(c.download_size_bytes)
+    sdn_encode_canonical(SdnValue.Dict(d)) + "\n"
+
+pub fn update_validate_package_id_v1(raw: text, field: text) -> Result<text, InstallErrorV1>:
+    if raw == "":
+        return Err(install_error_v1(InstallErrorKindV1.InvalidId, field, "package_id must not be empty"))
+    if raw.contains("\\") or raw.contains(".."):
+        return Err(install_error_v1(InstallErrorKindV1.PathTraversal, field, "invalid path sequence in package_id"))
+    if raw.starts_with("@"):
+        val slash_idx = _find_byte(raw, 47)
+        if slash_idx <= 1 or slash_idx >= raw.byte_len() - 1:
+            return Err(install_error_v1(InstallErrorKindV1.InvalidId, field, "scoped package_id must be @scope/name"))
+        val scope = raw.substring(1, slash_idx)
+        val pkg = raw.substring(slash_idx + 1, raw.byte_len())
+        if pkg.contains("/"):
+            return Err(install_error_v1(InstallErrorKindV1.InvalidId, field, "package_id may contain at most one '/'"))
+        install_validate_id_v1(scope, field)?
+        install_validate_id_v1(pkg, field)?
+        return Ok(raw)
+    install_validate_id_v1(raw, field)
+
+pub fn update_decode_candidate_sdn_v1(source: text) -> Result<UpdateCandidateV1, InstallErrorV1>:
+    val allowed = [
+        "api_version", "installation_id", "package_id", "display_name", "owner",
+        "channel", "target", "arch", "installed_version", "candidate_version",
+        "candidate_build", "artifact_digest", "metadata_ref", "release_notes",
+        "mandatory", "observed_at_ms", "expires_at_ms", "producing_launch_id",
+        "committed_revision", "download_size_bytes"
+    ]
+    val fields = install_sdn_parse_dict_v1(source, allowed)?
+    val api_ver = install_sdn_req_text_v1(fields, "api_version")?
+    if api_ver != INSTALL_CONTRACT_VERSION_V1:
+        return Err(install_error_v1(InstallErrorKindV1.SchemaError, "api_version", "unsupported api_version"))
+    val c = UpdateCandidateV1(
+        installation_id: install_sdn_req_text_v1(fields, "installation_id")?,
+        package_id: install_sdn_req_text_v1(fields, "package_id")?,
+        display_name: install_sdn_req_text_v1(fields, "display_name")?,
+        owner: install_sdn_req_text_v1(fields, "owner")?,
+        channel: install_sdn_req_text_v1(fields, "channel")?,
+        target: install_sdn_req_text_v1(fields, "target")?,
+        arch: install_sdn_req_text_v1(fields, "arch")?,
+        installed_version: install_sdn_req_text_v1(fields, "installed_version")?,
+        candidate_version: install_sdn_req_text_v1(fields, "candidate_version")?,
+        candidate_build: install_sdn_req_text_v1(fields, "candidate_build")?,
+        artifact_digest: install_sdn_req_text_v1(fields, "artifact_digest")?,
+        metadata_ref: install_sdn_req_text_v1(fields, "metadata_ref")?,
+        release_notes: install_sdn_req_text_v1(fields, "release_notes")?,
+        mandatory: install_sdn_req_bool_v1(fields, "mandatory")?,
+        observed_at_ms: install_sdn_req_i64_v1(fields, "observed_at_ms")?,
+        expires_at_ms: install_sdn_req_i64_v1(fields, "expires_at_ms")?,
+        producing_launch_id: install_sdn_req_text_v1(fields, "producing_launch_id")?,
+        committed_revision: install_sdn_req_i64_v1(fields, "committed_revision")?,
+        download_size_bytes: install_sdn_req_i64_v1(fields, "download_size_bytes")?
+    )
+    install_validate_id_v1(c.installation_id, "installation_id")?
+    update_validate_package_id_v1(c.package_id, "package_id")?
+    install_validate_id_v1(c.owner, "owner")?
+    install_validate_id_v1(c.channel, "channel")?
+    semver_parse_v1(c.installed_version)?
+    semver_parse_v1(c.candidate_version)?
+    install_validate_sha256_hex_v1(c.artifact_digest, "artifact_digest")?
+    Ok(c)
+
+pub fn update_encode_state_sdn_v1(st: UpdateNoticeStateV1) -> text:
+    var d: Dict<text, SdnValue> = {}
+    d["api_version"] = SdnValue.String(INSTALL_CONTRACT_VERSION_V1)
+    d["installation_id"] = SdnValue.String(st.installation_id)
+    d["user_id"] = SdnValue.String(st.user_id)
+    d["owner"] = SdnValue.String(st.owner)
+    d["package_id"] = SdnValue.String(st.package_id)
+    d["channel"] = SdnValue.String(st.channel)
+    d["target"] = SdnValue.String(st.target)
+    d["arch"] = SdnValue.String(st.arch)
+    d["last_check_at_ms"] = SdnValue.Int(st.last_check_at_ms)
+    d["next_check_at_ms"] = SdnValue.Int(st.next_check_at_ms)
+    d["retry_count"] = SdnValue.Int(st.retry_count)
+    d["snooze_until_ms"] = SdnValue.Int(st.snooze_until_ms)
+    d["skip_version"] = SdnValue.String(st.skip_version)
+    d["skip_build"] = SdnValue.String(st.skip_build)
+    d["skip_channel"] = SdnValue.String(st.skip_channel)
+    d["claimed_launch_id"] = SdnValue.String(st.claimed_launch_id)
+    d["claimed_at_ms"] = SdnValue.Int(st.claimed_at_ms)
+    d["claim_expires_at_ms"] = SdnValue.Int(st.claim_expires_at_ms)
+    d["state_revision"] = SdnValue.Int(st.state_revision)
+    d["last_completed_version"] = SdnValue.String(st.last_completed_version)
+    d["has_candidate"] = SdnValue.Bool(st.has_candidate)
+    if st.has_candidate:
+        var cd: Dict<text, SdnValue> = {}
+        cd["installation_id"] = SdnValue.String(st.candidate.installation_id)
+        cd["package_id"] = SdnValue.String(st.candidate.package_id)
+        cd["display_name"] = SdnValue.String(st.candidate.display_name)
+        cd["owner"] = SdnValue.String(st.candidate.owner)
+        cd["channel"] = SdnValue.String(st.candidate.channel)
+        cd["target"] = SdnValue.String(st.candidate.target)
+        cd["arch"] = SdnValue.String(st.candidate.arch)
+        cd["installed_version"] = SdnValue.String(st.candidate.installed_version)
+        cd["candidate_version"] = SdnValue.String(st.candidate.candidate_version)
+        cd["candidate_build"] = SdnValue.String(st.candidate.candidate_build)
+        cd["artifact_digest"] = SdnValue.String(st.candidate.artifact_digest)
+        cd["metadata_ref"] = SdnValue.String(st.candidate.metadata_ref)
+        cd["release_notes"] = SdnValue.String(st.candidate.release_notes)
+        cd["mandatory"] = SdnValue.Bool(st.candidate.mandatory)
+        cd["observed_at_ms"] = SdnValue.Int(st.candidate.observed_at_ms)
+        cd["expires_at_ms"] = SdnValue.Int(st.candidate.expires_at_ms)
+        cd["producing_launch_id"] = SdnValue.String(st.candidate.producing_launch_id)
+        cd["committed_revision"] = SdnValue.Int(st.candidate.committed_revision)
+        cd["download_size_bytes"] = SdnValue.Int(st.candidate.download_size_bytes)
+        d["candidate"] = SdnValue.Dict(cd)
+    else:
+        d["candidate"] = SdnValue.Null
+    sdn_encode_canonical(SdnValue.Dict(d)) + "\n"
+
+pub fn update_decode_state_sdn_v1(source: text) -> Result<UpdateNoticeStateV1, InstallErrorV1>:
+    val allowed = [
+        "api_version", "installation_id", "user_id", "owner", "package_id",
+        "channel", "target", "arch", "last_check_at_ms", "next_check_at_ms",
+        "retry_count", "snooze_until_ms", "skip_version", "skip_build",
+        "skip_channel", "claimed_launch_id", "claimed_at_ms",
+        "claim_expires_at_ms", "state_revision", "last_completed_version",
+        "has_candidate", "candidate"
+    ]
+    val fields = install_sdn_parse_dict_v1(source, allowed)?
+    val api_ver = install_sdn_req_text_v1(fields, "api_version")?
+    if api_ver != INSTALL_CONTRACT_VERSION_V1:
+        return Err(install_error_v1(InstallErrorKindV1.SchemaError, "api_version", "unsupported api_version"))
+    val has_cand = install_sdn_req_bool_v1(fields, "has_candidate")?
+    var cand = update_empty_candidate_v1()
+    if has_cand:
+        if not fields.contains_key("candidate"):
+            return Err(install_error_v1(InstallErrorKindV1.SchemaError, "candidate", "missing candidate dict"))
+        match fields["candidate"]:
+            case SdnValue.Dict(cf):
+                cand = UpdateCandidateV1(
+                    installation_id: install_sdn_req_text_v1(cf, "installation_id")?,
+                    package_id: install_sdn_req_text_v1(cf, "package_id")?,
+                    display_name: install_sdn_req_text_v1(cf, "display_name")?,
+                    owner: install_sdn_req_text_v1(cf, "owner")?,
+                    channel: install_sdn_req_text_v1(cf, "channel")?,
+                    target: install_sdn_req_text_v1(cf, "target")?,
+                    arch: install_sdn_req_text_v1(cf, "arch")?,
+                    installed_version: install_sdn_req_text_v1(cf, "installed_version")?,
+                    candidate_version: install_sdn_req_text_v1(cf, "candidate_version")?,
+                    candidate_build: install_sdn_req_text_v1(cf, "candidate_build")?,
+                    artifact_digest: install_sdn_req_text_v1(cf, "artifact_digest")?,
+                    metadata_ref: install_sdn_req_text_v1(cf, "metadata_ref")?,
+                    release_notes: install_sdn_req_text_v1(cf, "release_notes")?,
+                    mandatory: install_sdn_req_bool_v1(cf, "mandatory")?,
+                    observed_at_ms: install_sdn_req_i64_v1(cf, "observed_at_ms")?,
+                    expires_at_ms: install_sdn_req_i64_v1(cf, "expires_at_ms")?,
+                    producing_launch_id: install_sdn_req_text_v1(cf, "producing_launch_id")?,
+                    committed_revision: install_sdn_req_i64_v1(cf, "committed_revision")?,
+                    download_size_bytes: install_sdn_req_i64_v1(cf, "download_size_bytes")?
+                )
+                semver_parse_v1(cand.installed_version)?
+                semver_parse_v1(cand.candidate_version)?
+                install_validate_sha256_hex_v1(cand.artifact_digest, "candidate.artifact_digest")?
+            case _:
+                return Err(install_error_v1(InstallErrorKindV1.SchemaError, "candidate", "candidate must be dict when has_candidate is true"))
+    val st = UpdateNoticeStateV1(
+        installation_id: install_sdn_req_text_v1(fields, "installation_id")?,
+        user_id: install_sdn_req_text_v1(fields, "user_id")?,
+        owner: install_sdn_req_text_v1(fields, "owner")?,
+        package_id: install_sdn_req_text_v1(fields, "package_id")?,
+        channel: install_sdn_req_text_v1(fields, "channel")?,
+        target: install_sdn_req_text_v1(fields, "target")?,
+        arch: install_sdn_req_text_v1(fields, "arch")?,
+        last_check_at_ms: install_sdn_req_i64_v1(fields, "last_check_at_ms")?,
+        next_check_at_ms: install_sdn_req_i64_v1(fields, "next_check_at_ms")?,
+        retry_count: install_sdn_req_i64_v1(fields, "retry_count")?,
+        snooze_until_ms: install_sdn_req_i64_v1(fields, "snooze_until_ms")?,
+        skip_version: install_sdn_req_text_v1(fields, "skip_version")?,
+        skip_build: install_sdn_req_text_v1(fields, "skip_build")?,
+        skip_channel: install_sdn_req_text_v1(fields, "skip_channel")?,
+        claimed_launch_id: install_sdn_req_text_v1(fields, "claimed_launch_id")?,
+        claimed_at_ms: install_sdn_req_i64_v1(fields, "claimed_at_ms")?,
+        claim_expires_at_ms: install_sdn_req_i64_v1(fields, "claim_expires_at_ms")?,
+        state_revision: install_sdn_req_i64_v1(fields, "state_revision")?,
+        last_completed_version: install_sdn_req_text_v1(fields, "last_completed_version")?,
+        has_candidate: has_cand,
+        candidate: cand
+    )
+    install_validate_id_v1(st.installation_id, "installation_id")?
+    install_validate_id_v1(st.user_id, "user_id")?
+    install_validate_id_v1(st.owner, "owner")?
+    update_validate_package_id_v1(st.package_id, "package_id")?
+    install_validate_id_v1(st.channel, "channel")?
+    install_validate_text_no_ctrl_v1(st.skip_version, "skip_version", 128)?
+    Ok(st)

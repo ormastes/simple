@@ -1,0 +1,130 @@
+# @req: REQ-UNI-INST-001
+# Unit tests for InstallIntentV1, InstallPlanV1, InstallReceiptV1, and strict SDN codecs.
+
+use std.spec.step
+use std.common.crypto.sha256.{sha256_text}
+use std.common.install.intent_v1.{
+    InstallOperationKindV1, InstallScopeV1, InstallTargetKindV1,
+    ComponentRoleV1, InstallStatusV1, RollbackClassV1,
+    InstallErrorKindV1, InstallTargetV1, InstallIntentV1,
+    InstallReceiptV1,
+    install_validate_id_v1, install_validate_relative_path_v1,
+    install_validate_sha256_hex_v1, install_validate_intent_v1,
+    install_intent_digest_v1, install_build_plan_v1,
+    install_verify_plan_digest_v1,
+    install_encode_intent_sdn_v1, install_decode_intent_sdn_v1,
+    install_encode_plan_sdn_v1, install_decode_plan_sdn_v1,
+    install_encode_receipt_sdn_v1, install_decode_receipt_sdn_v1
+}
+
+fn _sample_digest() -> text:
+    sha256_text("release-artifact-v1.0.0")
+
+fn _sample_intent() -> InstallIntentV1:
+    InstallIntentV1(
+        operation_id: "op-001",
+        operation: InstallOperationKindV1.Install,
+        component_id: "simple.web-server",
+        exact_version: "1.0.0",
+        target: InstallTargetV1(
+            kind: InstallTargetKindV1.HostTarget,
+            triple: "aarch64-unknown-linux-gnu",
+            abi: "gnu",
+            host_id: "host-local"
+        ),
+        scope: InstallScopeV1.User,
+        channel: "stable",
+        config_ref: "config/web.sdn",
+        retention_policy: "retain",
+        release_digest: _sample_digest(),
+        relative_root: "apps/web-server",
+        role: ComponentRoleV1.WebHost
+    )
+
+describe "common.install.intent_v1":
+    it "round-trips valid InstallIntentV1 through strict SDN codec":
+        step("Encode and decode InstallIntentV1")
+        val intent = _sample_intent()
+        val encoded = install_encode_intent_sdn_v1(intent)
+        val decoded = install_decode_intent_sdn_v1(encoded)
+        expect decoded.is_ok() to_be true
+        val got = decoded.unwrap()
+        expect got.operation_id to_equal "op-001"
+        expect got.component_id to_equal "simple.web-server"
+        expect got.exact_version to_equal "1.0.0"
+        expect got.target.triple to_equal "aarch64-unknown-linux-gnu"
+        expect got.release_digest to_equal _sample_digest()
+
+    it "rejects empty, invalid, and traversal identifiers and paths":
+        step("Validate rejection of empty IDs, traversal, backslashes, leading slash, and control bytes")
+        expect install_validate_id_v1("", "id").is_err() to_be true
+        expect install_validate_id_v1("../bad", "id").is_err() to_be true
+        expect install_validate_id_v1("bad/id", "id").is_err() to_be true
+        expect install_validate_id_v1("bad\nid", "id").is_err() to_be true
+        expect install_validate_relative_path_v1("../escape", "path").is_err() to_be true
+        expect install_validate_relative_path_v1("/abs/path", "path").is_err() to_be true
+        expect install_validate_relative_path_v1("win\\path", "path").is_err() to_be true
+        expect install_validate_relative_path_v1("a//b", "path").is_err() to_be true
+        expect install_validate_relative_path_v1("a/./b", "path").is_err() to_be true
+        expect install_validate_relative_path_v1("bin/server", "path").is_ok() to_be true
+
+    it "rejects non-lowercase or wrong-length SHA-256 digests":
+        step("Verify strict 64-char lowercase hex SHA-256 check")
+        expect install_validate_sha256_hex_v1("abc", "d").is_err() to_be true
+        val upper = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        expect install_validate_sha256_hex_v1(upper, "d").is_err() to_be true
+        expect install_validate_sha256_hex_v1(_sample_digest(), "d").is_ok() to_be true
+
+    it "produces domain-separated deterministic plan digests and rejects tampering":
+        step("Build InstallPlanV1, verify digest, encode/decode, and reject stale digest")
+        val intent = _sample_intent()
+        val idigest = install_intent_digest_v1(intent)
+        expect idigest.byte_len() to_equal 64
+        val plan_res = install_build_plan_v1(
+            intent,
+            "simple-installer",
+            ["target_supported"],
+            ["stage", "verify", "commit"],
+            ["write_generation"],
+            ["fs_write_user"]
+        )
+        expect plan_res.is_ok() to_be true
+        val plan = plan_res.unwrap()
+        expect plan.plan_digest != idigest to_be true
+        expect install_verify_plan_digest_v1(plan, plan.plan_digest).is_ok() to_be true
+        val wrong_digest = sha256_text("stale-plan")
+        expect install_verify_plan_digest_v1(plan, wrong_digest).is_err() to_be true
+        val plan_sdn = install_encode_plan_sdn_v1(plan)
+        val dec_plan = install_decode_plan_sdn_v1(plan_sdn)
+        expect dec_plan.is_ok() to_be true
+        expect dec_plan.unwrap().plan_digest to_equal plan.plan_digest
+
+    it "rejects unknown fields in strict SDN decoding":
+        step("Ensure unknown field triggers SchemaError")
+        val encoded = install_encode_intent_sdn_v1(_sample_intent())
+        val tampered = encoded.replace("api_version: install.simple/v1", "api_version: install.simple/v1, extra_evil: true")
+        expect tampered != encoded to_be true
+        expect install_decode_intent_sdn_v1(tampered).is_err() to_be true
+
+    it "round-trips InstallReceiptV1 through strict SDN codec":
+        step("Encode and decode InstallReceiptV1")
+        val d = _sample_digest()
+        val r = InstallReceiptV1(
+            operation_id: "op-001",
+            plan_digest: d,
+            artifact_digests: [d],
+            owner: "simple-installer",
+            target_identity: "host-local",
+            previous_generation: "gen-0",
+            active_generation: "gen-1",
+            status: InstallStatusV1.Committed,
+            owned_files: ["bin/server"],
+            native_package_ids: [],
+            service_ids: ["svc-1"],
+            retained_data: ["data/db"],
+            health_evidence: ["probe_ok"],
+            rollback_class: RollbackClassV1.ReversibleGeneration
+        )
+        val dec = install_decode_receipt_sdn_v1(install_encode_receipt_sdn_v1(r))
+        expect dec.is_ok() to_be true
+        expect dec.unwrap().active_generation to_equal "gen-1"

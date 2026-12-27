@@ -1,0 +1,420 @@
+# Universal Installer Service Lifecycle Contract (v1)
+#
+# Defines `ServiceKeyV1`, `ServiceBindingV1`, `ServiceViewV1`, `ServiceStateV1`,
+# `ServiceSupervisorKindV1`, `ServiceReceiptV1`, validation, stable key IDs
+# (independent of binary version), and strict SDN codecs.
+
+use std.common.crypto.sha256.{sha256_text}
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.install.intent_v1.{
+    INSTALL_CONTRACT_VERSION_V1,
+    InstallErrorV1, InstallErrorKindV1, install_error_v1,
+    install_validate_id_v1, install_validate_relative_path_v1,
+    install_validate_sha256_hex_v1, install_validate_text_no_ctrl_v1,
+    install_validate_string_list_v1,
+    install_sdn_parse_dict_v1, install_sdn_req_text_v1,
+    install_sdn_req_bool_v1, install_sdn_req_i64_v1, install_sdn_req_text_list_v1
+}
+
+pub val SERVICE_DOMAIN_KEY_V1 = "simple.install.service.key.v1\n"
+
+pub enum ServiceStateV1:
+    Unregistered
+    RegisteredStopped
+    Running
+    PendingRemoval
+    Conflict
+
+pub enum ServiceSupervisorKindV1:
+    SystemdUser
+    SystemdSystem
+    WindowsScm
+    MacosLaunchd
+    FreeBsdRc
+    SimpleOsInit
+
+pub enum ServiceStartModeV1:
+    Manual
+    OnLogin
+    OnBoot
+    OnDemand
+
+pub enum ServiceHealthV1:
+    Unknown
+    Healthy
+    Degraded
+    Unhealthy
+    NotApplicable
+
+pub enum ServiceDrainStatusV1:
+    Drained
+    TimedOut
+    AlreadyStopped
+    PendingRemoval
+
+pub struct ServiceKeyV1:
+    target: text
+    scope: text
+    principal: text
+    component: text
+    instance: text
+
+pub struct ServiceBindingV1:
+    key: ServiceKeyV1
+    owner_package: text
+    owner_receipt: text
+    supervisor: ServiceSupervisorKindV1
+    binary_digest: text
+    executable_rel_path: text
+    argv: [text]
+    working_dir_rel: text
+    account_ref: text
+    config_ref: text
+    state_root_ref: text
+    secret_refs: [text]
+    allowed_capabilities: [text]
+    depends_on: [text]
+    listen_claims: [text]
+    start_mode: ServiceStartModeV1
+    restart_max_attempts: i64
+    drain_deadline_ms: i64
+    web_policy: text
+
+pub struct ServiceViewV1:
+    key: ServiceKeyV1
+    state: ServiceStateV1
+    enabled: bool
+    desired: text
+    observed: text
+    effective_account: text
+    native_id: text
+    revision: i64
+    generation: text
+    process_identity: text
+    listeners: [text]
+    health: ServiceHealthV1
+    pending_reason: text
+    last_operation: text
+
+pub struct ServiceReceiptV1:
+    key: ServiceKeyV1
+    operation_id: text
+    supervisor: ServiceSupervisorKindV1
+    native_id: text
+    revision: i64
+    generation: text
+    state: ServiceStateV1
+    owner_package: text
+    foreign_preserved: bool
+    message: text
+
+pub fn service_state_name_v1(state: ServiceStateV1) -> text:
+    match state:
+        case ServiceStateV1.Unregistered: "unregistered"
+        case ServiceStateV1.RegisteredStopped: "registered_stopped"
+        case ServiceStateV1.Running: "running"
+        case ServiceStateV1.PendingRemoval: "pending_removal"
+        case ServiceStateV1.Conflict: "conflict"
+
+pub fn service_state_parse_v1(raw: text) -> Result<ServiceStateV1, InstallErrorV1>:
+    match raw:
+        case "unregistered": Ok(ServiceStateV1.Unregistered)
+        case "registered_stopped": Ok(ServiceStateV1.RegisteredStopped)
+        case "running": Ok(ServiceStateV1.Running)
+        case "pending_removal": Ok(ServiceStateV1.PendingRemoval)
+        case "conflict": Ok(ServiceStateV1.Conflict)
+        case _: Err(install_error_v1(InstallErrorKindV1.SchemaError, "state", "unknown service state: " + raw))
+
+pub fn service_supervisor_name_v1(sup: ServiceSupervisorKindV1) -> text:
+    match sup:
+        case ServiceSupervisorKindV1.SystemdUser: "systemd_user"
+        case ServiceSupervisorKindV1.SystemdSystem: "systemd_system"
+        case ServiceSupervisorKindV1.WindowsScm: "windows_scm"
+        case ServiceSupervisorKindV1.MacosLaunchd: "macos_launchd"
+        case ServiceSupervisorKindV1.FreeBsdRc: "freebsd_rc"
+        case ServiceSupervisorKindV1.SimpleOsInit: "simpleos_init"
+
+pub fn service_supervisor_parse_v1(raw: text) -> Result<ServiceSupervisorKindV1, InstallErrorV1>:
+    match raw:
+        case "systemd_user": Ok(ServiceSupervisorKindV1.SystemdUser)
+        case "systemd_system": Ok(ServiceSupervisorKindV1.SystemdSystem)
+        case "windows_scm": Ok(ServiceSupervisorKindV1.WindowsScm)
+        case "macos_launchd": Ok(ServiceSupervisorKindV1.MacosLaunchd)
+        case "freebsd_rc": Ok(ServiceSupervisorKindV1.FreeBsdRc)
+        case "simpleos_init": Ok(ServiceSupervisorKindV1.SimpleOsInit)
+        case _: Err(install_error_v1(InstallErrorKindV1.SchemaError, "supervisor", "unknown supervisor: " + raw))
+
+pub fn service_start_mode_name_v1(mode: ServiceStartModeV1) -> text:
+    match mode:
+        case ServiceStartModeV1.Manual: "manual"
+        case ServiceStartModeV1.OnLogin: "on_login"
+        case ServiceStartModeV1.OnBoot: "on_boot"
+        case ServiceStartModeV1.OnDemand: "on_demand"
+
+pub fn service_start_mode_parse_v1(raw: text) -> Result<ServiceStartModeV1, InstallErrorV1>:
+    match raw:
+        case "manual": Ok(ServiceStartModeV1.Manual)
+        case "on_login": Ok(ServiceStartModeV1.OnLogin)
+        case "on_boot": Ok(ServiceStartModeV1.OnBoot)
+        case "on_demand": Ok(ServiceStartModeV1.OnDemand)
+        case _: Err(install_error_v1(InstallErrorKindV1.SchemaError, "start_mode", "unknown start mode: " + raw))
+
+pub fn service_health_name_v1(h: ServiceHealthV1) -> text:
+    match h:
+        case ServiceHealthV1.Unknown: "unknown"
+        case ServiceHealthV1.Healthy: "healthy"
+        case ServiceHealthV1.Degraded: "degraded"
+        case ServiceHealthV1.Unhealthy: "unhealthy"
+        case ServiceHealthV1.NotApplicable: "not_applicable"
+
+pub fn service_health_parse_v1(raw: text) -> Result<ServiceHealthV1, InstallErrorV1>:
+    match raw:
+        case "unknown": Ok(ServiceHealthV1.Unknown)
+        case "healthy": Ok(ServiceHealthV1.Healthy)
+        case "degraded": Ok(ServiceHealthV1.Degraded)
+        case "unhealthy": Ok(ServiceHealthV1.Unhealthy)
+        case "not_applicable": Ok(ServiceHealthV1.NotApplicable)
+        case _: Err(install_error_v1(InstallErrorKindV1.SchemaError, "health", "unknown service health: " + raw))
+
+pub fn service_drain_status_name_v1(s: ServiceDrainStatusV1) -> text:
+    match s:
+        case ServiceDrainStatusV1.Drained: "drained"
+        case ServiceDrainStatusV1.TimedOut: "timed_out"
+        case ServiceDrainStatusV1.AlreadyStopped: "already_stopped"
+        case ServiceDrainStatusV1.PendingRemoval: "pending_removal"
+
+# --- Validation & Stable Key Derivation ---
+
+pub fn service_validate_key_v1(key: ServiceKeyV1) -> Result<bool, InstallErrorV1>:
+    install_validate_id_v1(key.target, "key.target")?
+    install_validate_id_v1(key.scope, "key.scope")?
+    install_validate_id_v1(key.principal, "key.principal")?
+    install_validate_id_v1(key.component, "key.component")?
+    install_validate_id_v1(key.instance, "key.instance")?
+    Ok(true)
+
+pub fn service_key_stable_id_v1(key: ServiceKeyV1) -> text:
+    var d: Dict<text, SdnValue> = {}
+    d["target"] = SdnValue.String(key.target)
+    d["scope"] = SdnValue.String(key.scope)
+    d["principal"] = SdnValue.String(key.principal)
+    d["component"] = SdnValue.String(key.component)
+    d["instance"] = SdnValue.String(key.instance)
+    sha256_text(SERVICE_DOMAIN_KEY_V1 + sdn_encode_canonical(SdnValue.Dict(d)))
+
+pub fn service_key_storage_name_v1(key: ServiceKeyV1) -> text:
+    val full = service_key_stable_id_v1(key)
+    key.component + "-" + key.instance + "-" + full.substring(0, 16)
+
+pub fn service_validate_binding_v1(binding: ServiceBindingV1) -> Result<bool, InstallErrorV1>:
+    service_validate_key_v1(binding.key)?
+    install_validate_id_v1(binding.owner_package, "owner_package")?
+    install_validate_id_v1(binding.owner_receipt, "owner_receipt")?
+    install_validate_sha256_hex_v1(binding.binary_digest, "binary_digest")?
+    install_validate_relative_path_v1(binding.executable_rel_path, "executable_rel_path")?
+    if binding.working_dir_rel != "":
+        install_validate_relative_path_v1(binding.working_dir_rel, "working_dir_rel")?
+    install_validate_id_v1(binding.account_ref, "account_ref")?
+    if binding.config_ref != "":
+        install_validate_relative_path_v1(binding.config_ref, "config_ref")?
+    if binding.state_root_ref != "":
+        install_validate_relative_path_v1(binding.state_root_ref, "state_root_ref")?
+    install_validate_string_list_v1(binding.argv, "argv", false)?
+    install_validate_string_list_v1(binding.secret_refs, "secret_refs", false)?
+    for sr in binding.secret_refs:
+        install_validate_id_v1(sr, "secret_refs")?
+    install_validate_string_list_v1(binding.allowed_capabilities, "allowed_capabilities", false)?
+    install_validate_string_list_v1(binding.depends_on, "depends_on", false)?
+    install_validate_string_list_v1(binding.listen_claims, "listen_claims", false)?
+    if binding.restart_max_attempts < 0 or binding.restart_max_attempts > 100:
+        return Err(install_error_v1(InstallErrorKindV1.SchemaError, "restart_max_attempts", "must be in 0..=100"))
+    if binding.drain_deadline_ms < 0 or binding.drain_deadline_ms > 600000:
+        return Err(install_error_v1(InstallErrorKindV1.SchemaError, "drain_deadline_ms", "must be in 0..=600000"))
+    install_validate_text_no_ctrl_v1(binding.web_policy, "web_policy", 64)?
+    Ok(true)
+
+# --- SDN Codecs ---
+
+fn _str_arr(items: [text]) -> SdnValue:
+    var out: [SdnValue] = []
+    for item in items:
+        out.push(SdnValue.String(item))
+    SdnValue.Array(out)
+
+pub fn service_encode_key_sdn_v1(key: ServiceKeyV1) -> text:
+    var d: Dict<text, SdnValue> = {}
+    d["api_version"] = SdnValue.String(INSTALL_CONTRACT_VERSION_V1)
+    d["target"] = SdnValue.String(key.target)
+    d["scope"] = SdnValue.String(key.scope)
+    d["principal"] = SdnValue.String(key.principal)
+    d["component"] = SdnValue.String(key.component)
+    d["instance"] = SdnValue.String(key.instance)
+    sdn_encode_canonical(SdnValue.Dict(d)) + "\n"
+
+pub fn service_decode_key_sdn_v1(source: text) -> Result<ServiceKeyV1, InstallErrorV1>:
+    val allowed = ["api_version", "target", "scope", "principal", "component", "instance"]
+    val fields = install_sdn_parse_dict_v1(source, allowed)?
+    val api_ver = install_sdn_req_text_v1(fields, "api_version")?
+    if api_ver != INSTALL_CONTRACT_VERSION_V1:
+        return Err(install_error_v1(InstallErrorKindV1.SchemaError, "api_version", "unsupported api_version"))
+    val key = ServiceKeyV1(
+        target: install_sdn_req_text_v1(fields, "target")?,
+        scope: install_sdn_req_text_v1(fields, "scope")?,
+        principal: install_sdn_req_text_v1(fields, "principal")?,
+        component: install_sdn_req_text_v1(fields, "component")?,
+        instance: install_sdn_req_text_v1(fields, "instance")?
+    )
+    service_validate_key_v1(key)?
+    Ok(key)
+
+pub fn service_encode_binding_sdn_v1(b: ServiceBindingV1) -> text:
+    var d: Dict<text, SdnValue> = {}
+    d["api_version"] = SdnValue.String(INSTALL_CONTRACT_VERSION_V1)
+    d["target"] = SdnValue.String(b.key.target)
+    d["scope"] = SdnValue.String(b.key.scope)
+    d["principal"] = SdnValue.String(b.key.principal)
+    d["component"] = SdnValue.String(b.key.component)
+    d["instance"] = SdnValue.String(b.key.instance)
+    d["owner_package"] = SdnValue.String(b.owner_package)
+    d["owner_receipt"] = SdnValue.String(b.owner_receipt)
+    d["supervisor"] = SdnValue.String(service_supervisor_name_v1(b.supervisor))
+    d["binary_digest"] = SdnValue.String(b.binary_digest)
+    d["executable_rel_path"] = SdnValue.String(b.executable_rel_path)
+    d["argv"] = _str_arr(b.argv)
+    d["working_dir_rel"] = SdnValue.String(b.working_dir_rel)
+    d["account_ref"] = SdnValue.String(b.account_ref)
+    d["config_ref"] = SdnValue.String(b.config_ref)
+    d["state_root_ref"] = SdnValue.String(b.state_root_ref)
+    d["secret_refs"] = _str_arr(b.secret_refs)
+    d["allowed_capabilities"] = _str_arr(b.allowed_capabilities)
+    d["depends_on"] = _str_arr(b.depends_on)
+    d["listen_claims"] = _str_arr(b.listen_claims)
+    d["start_mode"] = SdnValue.String(service_start_mode_name_v1(b.start_mode))
+    d["restart_max_attempts"] = SdnValue.Int(b.restart_max_attempts)
+    d["drain_deadline_ms"] = SdnValue.Int(b.drain_deadline_ms)
+    d["web_policy"] = SdnValue.String(b.web_policy)
+    sdn_encode_canonical(SdnValue.Dict(d)) + "\n"
+
+pub fn service_decode_binding_sdn_v1(source: text) -> Result<ServiceBindingV1, InstallErrorV1>:
+    val allowed = [
+        "api_version", "target", "scope", "principal", "component", "instance",
+        "owner_package", "owner_receipt", "supervisor", "binary_digest",
+        "executable_rel_path", "argv", "working_dir_rel", "account_ref",
+        "config_ref", "state_root_ref", "secret_refs", "allowed_capabilities",
+        "depends_on", "listen_claims", "start_mode", "restart_max_attempts",
+        "drain_deadline_ms", "web_policy"
+    ]
+    val fields = install_sdn_parse_dict_v1(source, allowed)?
+    val api_ver = install_sdn_req_text_v1(fields, "api_version")?
+    if api_ver != INSTALL_CONTRACT_VERSION_V1:
+        return Err(install_error_v1(InstallErrorKindV1.SchemaError, "api_version", "unsupported api_version"))
+    val sup = service_supervisor_parse_v1(install_sdn_req_text_v1(fields, "supervisor")?)?
+    val sm = service_start_mode_parse_v1(install_sdn_req_text_v1(fields, "start_mode")?)?
+    val binding = ServiceBindingV1(
+        key: ServiceKeyV1(
+            target: install_sdn_req_text_v1(fields, "target")?,
+            scope: install_sdn_req_text_v1(fields, "scope")?,
+            principal: install_sdn_req_text_v1(fields, "principal")?,
+            component: install_sdn_req_text_v1(fields, "component")?,
+            instance: install_sdn_req_text_v1(fields, "instance")?
+        ),
+        owner_package: install_sdn_req_text_v1(fields, "owner_package")?,
+        owner_receipt: install_sdn_req_text_v1(fields, "owner_receipt")?,
+        supervisor: sup,
+        binary_digest: install_sdn_req_text_v1(fields, "binary_digest")?,
+        executable_rel_path: install_sdn_req_text_v1(fields, "executable_rel_path")?,
+        argv: install_sdn_req_text_list_v1(fields, "argv")?,
+        working_dir_rel: install_sdn_req_text_v1(fields, "working_dir_rel")?,
+        account_ref: install_sdn_req_text_v1(fields, "account_ref")?,
+        config_ref: install_sdn_req_text_v1(fields, "config_ref")?,
+        state_root_ref: install_sdn_req_text_v1(fields, "state_root_ref")?,
+        secret_refs: install_sdn_req_text_list_v1(fields, "secret_refs")?,
+        allowed_capabilities: install_sdn_req_text_list_v1(fields, "allowed_capabilities")?,
+        depends_on: install_sdn_req_text_list_v1(fields, "depends_on")?,
+        listen_claims: install_sdn_req_text_list_v1(fields, "listen_claims")?,
+        start_mode: sm,
+        restart_max_attempts: install_sdn_req_i64_v1(fields, "restart_max_attempts")?,
+        drain_deadline_ms: install_sdn_req_i64_v1(fields, "drain_deadline_ms")?,
+        web_policy: install_sdn_req_text_v1(fields, "web_policy")?
+    )
+    service_validate_binding_v1(binding)?
+    Ok(binding)
+
+pub fn service_encode_view_sdn_v1(v: ServiceViewV1) -> text:
+    var d: Dict<text, SdnValue> = {}
+    d["api_version"] = SdnValue.String(INSTALL_CONTRACT_VERSION_V1)
+    d["target"] = SdnValue.String(v.key.target)
+    d["scope"] = SdnValue.String(v.key.scope)
+    d["principal"] = SdnValue.String(v.key.principal)
+    d["component"] = SdnValue.String(v.key.component)
+    d["instance"] = SdnValue.String(v.key.instance)
+    d["state"] = SdnValue.String(service_state_name_v1(v.state))
+    d["enabled"] = SdnValue.Bool(v.enabled)
+    d["desired"] = SdnValue.String(v.desired)
+    d["observed"] = SdnValue.String(v.observed)
+    d["effective_account"] = SdnValue.String(v.effective_account)
+    d["native_id"] = SdnValue.String(v.native_id)
+    d["revision"] = SdnValue.Int(v.revision)
+    d["generation"] = SdnValue.String(v.generation)
+    d["process_identity"] = SdnValue.String(v.process_identity)
+    d["listeners"] = _str_arr(v.listeners)
+    d["health"] = SdnValue.String(service_health_name_v1(v.health))
+    d["pending_reason"] = SdnValue.String(v.pending_reason)
+    d["last_operation"] = SdnValue.String(v.last_operation)
+    sdn_encode_canonical(SdnValue.Dict(d)) + "\n"
+
+pub fn service_decode_view_sdn_v1(source: text) -> Result<ServiceViewV1, InstallErrorV1>:
+    val allowed = [
+        "api_version", "target", "scope", "principal", "component", "instance",
+        "state", "enabled", "desired", "observed", "effective_account",
+        "native_id", "revision", "generation", "process_identity", "listeners",
+        "health", "pending_reason", "last_operation"
+    ]
+    val fields = install_sdn_parse_dict_v1(source, allowed)?
+    val api_ver = install_sdn_req_text_v1(fields, "api_version")?
+    if api_ver != INSTALL_CONTRACT_VERSION_V1:
+        return Err(install_error_v1(InstallErrorKindV1.SchemaError, "api_version", "unsupported api_version"))
+    val key = ServiceKeyV1(
+        target: install_sdn_req_text_v1(fields, "target")?,
+        scope: install_sdn_req_text_v1(fields, "scope")?,
+        principal: install_sdn_req_text_v1(fields, "principal")?,
+        component: install_sdn_req_text_v1(fields, "component")?,
+        instance: install_sdn_req_text_v1(fields, "instance")?
+    )
+    service_validate_key_v1(key)?
+    Ok(ServiceViewV1(
+        key: key,
+        state: service_state_parse_v1(install_sdn_req_text_v1(fields, "state")?)?,
+        enabled: install_sdn_req_bool_v1(fields, "enabled")?,
+        desired: install_sdn_req_text_v1(fields, "desired")?,
+        observed: install_sdn_req_text_v1(fields, "observed")?,
+        effective_account: install_sdn_req_text_v1(fields, "effective_account")?,
+        native_id: install_sdn_req_text_v1(fields, "native_id")?,
+        revision: install_sdn_req_i64_v1(fields, "revision")?,
+        generation: install_sdn_req_text_v1(fields, "generation")?,
+        process_identity: install_sdn_req_text_v1(fields, "process_identity")?,
+        listeners: install_sdn_req_text_list_v1(fields, "listeners")?,
+        health: service_health_parse_v1(install_sdn_req_text_v1(fields, "health")?)?,
+        pending_reason: install_sdn_req_text_v1(fields, "pending_reason")?,
+        last_operation: install_sdn_req_text_v1(fields, "last_operation")?
+    ))
+
+pub fn service_encode_receipt_sdn_v1(r: ServiceReceiptV1) -> text:
+    var d: Dict<text, SdnValue> = {}
+    d["api_version"] = SdnValue.String(INSTALL_CONTRACT_VERSION_V1)
+    d["target"] = SdnValue.String(r.key.target)
+    d["scope"] = SdnValue.String(r.key.scope)
+    d["principal"] = SdnValue.String(r.key.principal)
+    d["component"] = SdnValue.String(r.key.component)
+    d["instance"] = SdnValue.String(r.key.instance)
+    d["operation_id"] = SdnValue.String(r.operation_id)
+    d["supervisor"] = SdnValue.String(service_supervisor_name_v1(r.supervisor))
+    d["native_id"] = SdnValue.String(r.native_id)
+    d["revision"] = SdnValue.Int(r.revision)
+    d["generation"] = SdnValue.String(r.generation)
+    d["state"] = SdnValue.String(service_state_name_v1(r.state))
+    d["owner_package"] = SdnValue.String(r.owner_package)
+    d["foreign_preserved"] = SdnValue.Bool(r.foreign_preserved)
+    d["message"] = SdnValue.String(r.message)
+    sdn_encode_canonical(SdnValue.Dict(d)) + "\n"

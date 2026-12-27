@@ -1,0 +1,483 @@
+# Universal Installer Deferred Update Coordinator (v1)
+#
+# Implements Plan 1 §§6.1–6.2:
+# - Launch-time read-only snapshot (zero network wait before readiness)
+# - 24h check cadence, 7-day snooze, `SIMPLE_NO_UPDATE_NOTIFIER=1` opt-out
+# - Strict SemVer 2.0.0 ordering (older/equal versions never offered)
+# - CAS notice claim (at most one notice per launch; delayed worker result from
+#   Launch A waits until Launch B/C)
+# - Skip-version scoped to exact (version, build, channel)
+# - Interactive-stderr-only CLI text renderer (never stdout) & GUI notice model
+
+use std.common.install.intent_v1.{
+    InstallErrorV1, InstallErrorKindV1, install_error_v1,
+    install_validate_id_v1, install_validate_sha256_hex_v1
+}
+use std.common.install.update_contract_v1.{
+    UpdateCandidateV1, UpdateNoticeStateV1, UpdateNoticePayloadV1,
+    UpdateDecisionV1, UpdateSurfaceV1, UpdateCheckOutcomeV1,
+    semver_text_is_newer_v1, semver_parse_v1, semver_compare_v1,
+    update_empty_candidate_v1, update_strip_terminal_controls_v1,
+    update_action_label_for_owner_v1,
+    update_encode_state_sdn_v1, update_decode_state_sdn_v1
+}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.io.file_ops.{
+    file_atomic_write, file_exists, file_read_regular_no_follow_bounded
+}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+
+pub val UPDATE_DEFAULT_CADENCE_MS: i64 = 86400000
+pub val UPDATE_DEFAULT_SNOOZE_MS: i64 = 604800000
+pub val UPDATE_DEFAULT_CLAIM_TTL_MS: i64 = 300000
+pub val UPDATE_MAX_METADATA_BYTES: i64 = 262144
+pub val UPDATE_NO_NOTIFIER_ENV = "SIMPLE_NO_UPDATE_NOTIFIER"
+
+pub struct UpdateCoordinatorV1:
+    cache_root: text
+    installation_id: text
+    user_id: text
+    owner: text
+    package_id: text
+    display_name: text
+    channel: text
+    target: text
+    arch: text
+    offline: bool
+
+pub struct UpdateLaunchSnapshotV1:
+    launch_id: text
+    captured_revision: i64
+    state: UpdateNoticeStateV1
+    opted_out: bool
+    offline: bool
+    cache_corrupt: bool
+
+pub struct UpdatePromptResultV1:
+    outcome: UpdateCheckOutcomeV1
+    has_notice: bool
+    notice: UpdateNoticePayloadV1
+    state_revision: i64
+
+pub fn update_coordinator_new_v1(
+    cache_root: text,
+    installation_id: text,
+    user_id: text,
+    owner: text,
+    package_id: text,
+    display_name: text,
+    channel: text,
+    target: text,
+    arch: text,
+    offline: bool
+) -> UpdateCoordinatorV1:
+    UpdateCoordinatorV1(
+        cache_root: cache_root,
+        installation_id: installation_id,
+        user_id: user_id,
+        owner: owner,
+        package_id: package_id,
+        display_name: display_name,
+        channel: channel,
+        target: target,
+        arch: arch,
+        offline: offline
+    )
+
+pub fn update_is_opted_out_v1() -> bool:
+    val v = env_get(UPDATE_NO_NOTIFIER_ENV)
+    v == "1" or v == "true"
+
+fn _parent_dir(path: text) -> text:
+    val idx = path.rfind("/")
+    if idx <= 0:
+        return "."
+    path.substring(0, idx)
+
+fn _state_path(coord: UpdateCoordinatorV1) -> text:
+    coord.cache_root + "/updates/" + coord.user_id + "/" + coord.installation_id + ".sdn"
+
+fn _empty_state(coord: UpdateCoordinatorV1) -> UpdateNoticeStateV1:
+    UpdateNoticeStateV1(
+        installation_id: coord.installation_id,
+        user_id: coord.user_id,
+        owner: coord.owner,
+        package_id: coord.package_id,
+        channel: coord.channel,
+        target: coord.target,
+        arch: coord.arch,
+        last_check_at_ms: 0,
+        next_check_at_ms: 0,
+        retry_count: 0,
+        snooze_until_ms: 0,
+        skip_version: "",
+        skip_build: "",
+        skip_channel: "",
+        claimed_launch_id: "",
+        claimed_at_ms: 0,
+        claim_expires_at_ms: 0,
+        state_revision: 0,
+        last_completed_version: "",
+        has_candidate: false,
+        candidate: update_empty_candidate_v1()
+    )
+
+fn _empty_notice_payload() -> UpdateNoticePayloadV1:
+    UpdateNoticePayloadV1(
+        installation_id: "",
+        display_name: "",
+        installed_version: "",
+        candidate_version: "",
+        owner: "",
+        channel: "",
+        release_notes: "",
+        mandatory: false,
+        surface: UpdateSurfaceV1.CliStderr,
+        action_label: "",
+        review_command: "",
+        download_size_bytes: 0
+    )
+
+fn _load_state(coord: UpdateCoordinatorV1) -> (UpdateNoticeStateV1, bool):
+    val spath = _state_path(coord)
+    if not file_exists(spath):
+        return (_empty_state(coord), false)
+    val raw = match file_read_regular_no_follow_bounded(spath, UPDATE_MAX_METADATA_BYTES):
+        case Ok(t): t
+        case Err(_): return (_empty_state(coord), true)
+    match update_decode_state_sdn_v1(raw):
+        case Ok(st): (st, false)
+        case Err(_): (_empty_state(coord), true)
+
+fn _save_state(coord: UpdateCoordinatorV1, st: UpdateNoticeStateV1) -> Result<bool, InstallErrorV1>:
+    val spath = _state_path(coord)
+    if not dir_create_all(_parent_dir(spath)):
+        return Err(install_error_v1(InstallErrorKindV1.IoFailure, "cache_root", "failed to create update cache dir"))
+    if not file_atomic_write(spath, update_encode_state_sdn_v1(st)):
+        return Err(install_error_v1(InstallErrorKindV1.IoFailure, "cache_root", "failed to persist update state"))
+    Ok(true)
+
+# Read-only launch snapshot: zero network I/O, corrupt cache becomes no-suggestion.
+pub fn update_coordinator_begin_launch_v1(
+    coord: UpdateCoordinatorV1,
+    launch_id: text
+) -> UpdateLaunchSnapshotV1:
+    val loaded = _load_state(coord)
+    val st = loaded.0
+    val corrupt = loaded.1
+    UpdateLaunchSnapshotV1(
+        launch_id: launch_id,
+        captured_revision: st.state_revision,
+        state: st,
+        opted_out: update_is_opted_out_v1(),
+        offline: coord.offline,
+        cache_corrupt: corrupt
+    )
+
+pub fn update_coordinator_is_check_due_v1(
+    coord: UpdateCoordinatorV1,
+    snapshot: UpdateLaunchSnapshotV1,
+    now_ms: i64
+) -> bool:
+    if snapshot.opted_out or snapshot.offline or coord.offline:
+        return false
+    if snapshot.state.last_check_at_ms == 0:
+        return true
+    # Clock moved backward guard: treat as not due until past recorded last_check
+    if now_ms < snapshot.state.last_check_at_ms:
+        return false
+    now_ms >= snapshot.state.next_check_at_ms
+
+# Records the result of a background metadata check with CAS on expected_revision.
+# Older or equal versions are NEVER persisted as pending candidates.
+pub fn update_coordinator_record_background_result_v1(
+    coord: UpdateCoordinatorV1,
+    producing_launch_id: text,
+    expected_revision: i64,
+    candidate: UpdateCandidateV1,
+    now_ms: i64
+) -> Result<UpdateNoticeStateV1, InstallErrorV1>:
+    install_validate_id_v1(producing_launch_id, "producing_launch_id")?
+    install_validate_sha256_hex_v1(candidate.artifact_digest, "candidate.artifact_digest")?
+    val newer = semver_text_is_newer_v1(candidate.candidate_version, candidate.installed_version)?
+    val loaded = _load_state(coord)
+    val current = loaded.0
+    if current.state_revision != expected_revision:
+        return Err(install_error_v1(InstallErrorKindV1.StalePlan, "expected_revision", "update state revision conflict"))
+    val new_rev = current.state_revision + 1
+    var next_cand = update_empty_candidate_v1()
+    var has_cand = false
+    if newer:
+        has_cand = true
+        next_cand = UpdateCandidateV1(
+            installation_id: candidate.installation_id,
+            package_id: candidate.package_id,
+            display_name: update_strip_terminal_controls_v1(candidate.display_name),
+            owner: candidate.owner,
+            channel: candidate.channel,
+            target: candidate.target,
+            arch: candidate.arch,
+            installed_version: candidate.installed_version,
+            candidate_version: candidate.candidate_version,
+            candidate_build: candidate.candidate_build,
+            artifact_digest: candidate.artifact_digest,
+            metadata_ref: candidate.metadata_ref,
+            release_notes: update_strip_terminal_controls_v1(candidate.release_notes),
+            mandatory: candidate.mandatory,
+            observed_at_ms: now_ms,
+            expires_at_ms: candidate.expires_at_ms,
+            producing_launch_id: producing_launch_id,
+            committed_revision: new_rev,
+            download_size_bytes: candidate.download_size_bytes
+        )
+    val next_state = UpdateNoticeStateV1(
+        installation_id: coord.installation_id,
+        user_id: coord.user_id,
+        owner: coord.owner,
+        package_id: coord.package_id,
+        channel: coord.channel,
+        target: coord.target,
+        arch: coord.arch,
+        last_check_at_ms: now_ms,
+        next_check_at_ms: now_ms + UPDATE_DEFAULT_CADENCE_MS,
+        retry_count: 0,
+        snooze_until_ms: current.snooze_until_ms,
+        skip_version: current.skip_version,
+        skip_build: current.skip_build,
+        skip_channel: current.skip_channel,
+        claimed_launch_id: current.claimed_launch_id,
+        claimed_at_ms: current.claimed_at_ms,
+        claim_expires_at_ms: current.claim_expires_at_ms,
+        state_revision: new_rev,
+        last_completed_version: current.last_completed_version,
+        has_candidate: has_cand,
+        candidate: next_cand
+    )
+    _save_state(coord, next_state)?
+    Ok(next_state)
+
+fn _review_command_for_owner(owner: text, package_id: text) -> text:
+    match owner:
+        case "spm": "spm upgrade " + package_id + " --dry-run"
+        case "native_installer": "simple install plan " + package_id
+        case "admin": "simple service status " + package_id
+        case _: "simple install plan " + package_id
+
+# Claims at most one notice per launch using strict launch-boundary & CAS invariants.
+pub fn update_coordinator_claim_notice_v1(
+    coord: UpdateCoordinatorV1,
+    snapshot: UpdateLaunchSnapshotV1,
+    installed_version: text,
+    surface: UpdateSurfaceV1,
+    now_ms: i64
+) -> UpdatePromptResultV1:
+    if snapshot.opted_out or update_is_opted_out_v1():
+        return UpdatePromptResultV1(outcome: UpdateCheckOutcomeV1.OptedOut, has_notice: false, notice: _empty_notice_payload(), state_revision: snapshot.state.state_revision)
+    if snapshot.offline or coord.offline:
+        return UpdatePromptResultV1(outcome: UpdateCheckOutcomeV1.DisabledOffline, has_notice: false, notice: _empty_notice_payload(), state_revision: snapshot.state.state_revision)
+    if snapshot.cache_corrupt:
+        return UpdatePromptResultV1(outcome: UpdateCheckOutcomeV1.CorruptCache, has_notice: false, notice: _empty_notice_payload(), state_revision: snapshot.state.state_revision)
+    # Re-read durable state for CAS claim check
+    val loaded = _load_state(coord)
+    if loaded.1:
+        return UpdatePromptResultV1(outcome: UpdateCheckOutcomeV1.CorruptCache, has_notice: false, notice: _empty_notice_payload(), state_revision: 0)
+    val st = loaded.0
+    if not st.has_candidate:
+        return UpdatePromptResultV1(outcome: UpdateCheckOutcomeV1.UpToDate, has_notice: false, notice: _empty_notice_payload(), state_revision: st.state_revision)
+    val cand = st.candidate
+    # Launch boundary invariant: candidate MUST have been committed BEFORE this launch
+    # and produced by a different launch session (delayed result from Launch A waits until B/C).
+    if cand.producing_launch_id == snapshot.launch_id or cand.committed_revision > snapshot.captured_revision:
+        return UpdatePromptResultV1(outcome: UpdateCheckOutcomeV1.DeferredNextLaunch, has_notice: false, notice: _empty_notice_payload(), state_revision: st.state_revision)
+    # Expiry check
+    if cand.expires_at_ms > 0 and now_ms > cand.expires_at_ms:
+        return UpdatePromptResultV1(outcome: UpdateCheckOutcomeV1.ExpiredCache, has_notice: false, notice: _empty_notice_payload(), state_revision: st.state_revision)
+    # Snooze check (7-day reminder window)
+    if st.snooze_until_ms > 0 and now_ms < st.snooze_until_ms:
+        return UpdatePromptResultV1(outcome: UpdateCheckOutcomeV1.Snoozed, has_notice: false, notice: _empty_notice_payload(), state_revision: st.state_revision)
+    # Exact skip-version match scoped to (version, build, channel)
+    if st.skip_version == cand.candidate_version and st.skip_build == cand.candidate_build and st.skip_channel == cand.channel:
+        return UpdatePromptResultV1(outcome: UpdateCheckOutcomeV1.Skipped, has_notice: false, notice: _empty_notice_payload(), state_revision: st.state_revision)
+    # Strict SemVer ordering: older or equal version NEVER offered
+    match semver_text_is_newer_v1(cand.candidate_version, installed_version):
+        case Ok(is_newer):
+            if not is_newer:
+                return UpdatePromptResultV1(outcome: UpdateCheckOutcomeV1.UpToDate, has_notice: false, notice: _empty_notice_payload(), state_revision: st.state_revision)
+        case Err(_):
+            return UpdatePromptResultV1(outcome: UpdateCheckOutcomeV1.CorruptCache, has_notice: false, notice: _empty_notice_payload(), state_revision: st.state_revision)
+    # At most one notice per launch; unexpired claim for this launch blocks duplicate
+    if st.claimed_launch_id == snapshot.launch_id and now_ms < st.claim_expires_at_ms:
+        return UpdatePromptResultV1(outcome: UpdateCheckOutcomeV1.DeferredNextLaunch, has_notice: false, notice: _empty_notice_payload(), state_revision: st.state_revision)
+    val new_rev = st.state_revision + 1
+    val claimed = UpdateNoticeStateV1(
+        installation_id: st.installation_id,
+        user_id: st.user_id,
+        owner: st.owner,
+        package_id: st.package_id,
+        channel: st.channel,
+        target: st.target,
+        arch: st.arch,
+        last_check_at_ms: st.last_check_at_ms,
+        next_check_at_ms: st.next_check_at_ms,
+        retry_count: st.retry_count,
+        snooze_until_ms: st.snooze_until_ms,
+        skip_version: st.skip_version,
+        skip_build: st.skip_build,
+        skip_channel: st.skip_channel,
+        claimed_launch_id: snapshot.launch_id,
+        claimed_at_ms: now_ms,
+        claim_expires_at_ms: now_ms + UPDATE_DEFAULT_CLAIM_TTL_MS,
+        state_revision: new_rev,
+        last_completed_version: st.last_completed_version,
+        has_candidate: st.has_candidate,
+        candidate: st.candidate
+    )
+    match _save_state(coord, claimed):
+        case Err(_):
+            return UpdatePromptResultV1(outcome: UpdateCheckOutcomeV1.CheckFailed, has_notice: false, notice: _empty_notice_payload(), state_revision: st.state_revision)
+        case Ok(_):
+            ()
+    val payload = UpdateNoticePayloadV1(
+        installation_id: cand.installation_id,
+        display_name: update_strip_terminal_controls_v1(cand.display_name),
+        installed_version: installed_version,
+        candidate_version: cand.candidate_version,
+        owner: cand.owner,
+        channel: cand.channel,
+        release_notes: update_strip_terminal_controls_v1(cand.release_notes),
+        mandatory: cand.mandatory,
+        surface: surface,
+        action_label: update_action_label_for_owner_v1(cand.owner),
+        review_command: _review_command_for_owner(cand.owner, cand.package_id),
+        download_size_bytes: cand.download_size_bytes
+    )
+    UpdatePromptResultV1(
+        outcome: UpdateCheckOutcomeV1.CandidateAvailable,
+        has_notice: true,
+        notice: payload,
+        state_revision: new_rev
+    )
+
+pub fn update_coordinator_apply_decision_v1(
+    coord: UpdateCoordinatorV1,
+    expected_revision: i64,
+    decision: UpdateDecisionV1,
+    now_ms: i64
+) -> Result<UpdateNoticeStateV1, InstallErrorV1>:
+    val loaded = _load_state(coord)
+    val st = loaded.0
+    if st.state_revision != expected_revision:
+        return Err(install_error_v1(InstallErrorKindV1.StalePlan, "expected_revision", "update state revision mismatch"))
+    var next_snooze = st.snooze_until_ms
+    var next_skip_ver = st.skip_version
+    var next_skip_build = st.skip_build
+    var next_skip_chan = st.skip_channel
+    var next_has_cand = st.has_candidate
+    var next_cand = st.candidate
+    match decision:
+        case UpdateDecisionV1.Later:
+            next_snooze = now_ms + UPDATE_DEFAULT_SNOOZE_MS
+        case UpdateDecisionV1.SkipVersion:
+            if st.has_candidate:
+                next_skip_ver = st.candidate.candidate_version
+                next_skip_build = st.candidate.candidate_build
+                next_skip_chan = st.candidate.channel
+        case UpdateDecisionV1.ReviewUpdate:
+            next_has_cand = false
+            next_cand = update_empty_candidate_v1()
+    val updated = UpdateNoticeStateV1(
+        installation_id: st.installation_id,
+        user_id: st.user_id,
+        owner: st.owner,
+        package_id: st.package_id,
+        channel: st.channel,
+        target: st.target,
+        arch: st.arch,
+        last_check_at_ms: st.last_check_at_ms,
+        next_check_at_ms: st.next_check_at_ms,
+        retry_count: st.retry_count,
+        snooze_until_ms: next_snooze,
+        skip_version: next_skip_ver,
+        skip_build: next_skip_build,
+        skip_channel: next_skip_chan,
+        claimed_launch_id: "",
+        claimed_at_ms: 0,
+        claim_expires_at_ms: 0,
+        state_revision: st.state_revision + 1,
+        last_completed_version: st.last_completed_version,
+        has_candidate: next_has_cand,
+        candidate: next_cand
+    )
+    _save_state(coord, updated)?
+    Ok(updated)
+
+# Launch C: observe actual installed version and clear candidate once satisfied.
+pub fn update_coordinator_observe_installed_v1(
+    coord: UpdateCoordinatorV1,
+    installed_version: text
+) -> Result<UpdateNoticeStateV1, InstallErrorV1>:
+    val inst_sv = semver_parse_v1(installed_version)?
+    val loaded = _load_state(coord)
+    val st = loaded.0
+    var next_has_cand = st.has_candidate
+    var next_cand = st.candidate
+    if st.has_candidate:
+        val cand_sv = semver_parse_v1(st.candidate.candidate_version)?
+        if semver_compare_v1(inst_sv, cand_sv) >= 0:
+            next_has_cand = false
+            next_cand = update_empty_candidate_v1()
+    val updated = UpdateNoticeStateV1(
+        installation_id: st.installation_id,
+        user_id: st.user_id,
+        owner: st.owner,
+        package_id: st.package_id,
+        channel: st.channel,
+        target: st.target,
+        arch: st.arch,
+        last_check_at_ms: st.last_check_at_ms,
+        next_check_at_ms: st.next_check_at_ms,
+        retry_count: st.retry_count,
+        snooze_until_ms: st.snooze_until_ms,
+        skip_version: st.skip_version,
+        skip_build: st.skip_build,
+        skip_channel: st.skip_channel,
+        claimed_launch_id: st.claimed_launch_id,
+        claimed_at_ms: st.claimed_at_ms,
+        claim_expires_at_ms: st.claim_expires_at_ms,
+        state_revision: st.state_revision + 1,
+        last_completed_version: installed_version,
+        has_candidate: next_has_cand,
+        candidate: next_cand
+    )
+    _save_state(coord, updated)?
+    Ok(updated)
+
+# Interactive-stderr-only CLI notice renderer. Never alters stdout or pipes.
+pub fn update_render_cli_stderr_notice_v1(
+    payload: UpdateNoticePayloadV1,
+    is_interactive_stderr: bool,
+    suppress_flag: bool
+) -> text:
+    if not is_interactive_stderr or suppress_flag:
+        return ""
+    val name = update_strip_terminal_controls_v1(payload.display_name)
+    val cand_v = update_strip_terminal_controls_v1(payload.candidate_version)
+    val inst_v = update_strip_terminal_controls_v1(payload.installed_version)
+    val cmd = update_strip_terminal_controls_v1(payload.review_command)
+    name + " " + cand_v + " is available (installed " + inst_v + ").\nReview the update with " + cmd + "\n"
+
+pub fn update_build_gui_notice_model_v1(payload: UpdateNoticePayloadV1) -> UpdateNoticePayloadV1:
+    UpdateNoticePayloadV1(
+        installation_id: payload.installation_id,
+        display_name: update_strip_terminal_controls_v1(payload.display_name),
+        installed_version: update_strip_terminal_controls_v1(payload.installed_version),
+        candidate_version: update_strip_terminal_controls_v1(payload.candidate_version),
+        owner: payload.owner,
+        channel: payload.channel,
+        release_notes: update_strip_terminal_controls_v1(payload.release_notes),
+        mandatory: payload.mandatory,
+        surface: UpdateSurfaceV1.DesktopDialog,
+        action_label: update_action_label_for_owner_v1(payload.owner),
+        review_command: update_strip_terminal_controls_v1(payload.review_command),
+        download_size_bytes: payload.download_size_bytes
+    )

@@ -1,0 +1,100 @@
+# @req: REQ-UNI-INST-003
+# Unit tests for ServiceKeyV1, ServiceBindingV1, ServiceViewV1, and strict SDN codecs.
+
+use std.spec.step
+use std.common.crypto.sha256.{sha256_text}
+use std.common.install.service_contract_v1.{
+    ServiceKeyV1, ServiceBindingV1, ServiceViewV1,
+    ServiceStateV1, ServiceSupervisorKindV1, ServiceStartModeV1, ServiceHealthV1,
+    service_key_stable_id_v1, service_key_storage_name_v1,
+    service_validate_binding_v1,
+    service_encode_key_sdn_v1, service_decode_key_sdn_v1,
+    service_encode_binding_sdn_v1, service_decode_binding_sdn_v1,
+    service_encode_view_sdn_v1, service_decode_view_sdn_v1
+}
+
+fn _sample_key() -> ServiceKeyV1:
+    ServiceKeyV1(
+        target: "aarch64-unknown-linux-gnu",
+        scope: "user",
+        principal: "yoon",
+        component: "simple-web-server",
+        instance: "default"
+    )
+
+fn _sample_binding() -> ServiceBindingV1:
+    ServiceBindingV1(
+        key: _sample_key(),
+        owner_package: "simple-web-server",
+        owner_receipt: "op-100",
+        supervisor: ServiceSupervisorKindV1.SystemdUser,
+        binary_digest: sha256_text("web-server-bin"),
+        executable_rel_path: "bin/simple_web_server",
+        argv: ["serve", "--port", "8080"],
+        working_dir_rel: "srv/web",
+        account_ref: "user-self",
+        config_ref: "etc/web.sdn",
+        state_root_ref: "var/web",
+        secret_refs: ["tls-key-ref"],
+        allowed_capabilities: ["net_listen_loopback"],
+        depends_on: [],
+        listen_claims: ["127.0.0.1:8080"],
+        start_mode: ServiceStartModeV1.Manual,
+        restart_max_attempts: 5,
+        drain_deadline_ms: 10000,
+        web_policy: "loopback_only"
+    )
+
+describe "common.install.service_contract_v1":
+    it "derives stable version-independent service key IDs":
+        step("Compute stable ID and storage name from ServiceKeyV1")
+        val k = _sample_key()
+        val id1 = service_key_stable_id_v1(k)
+        val id2 = service_key_stable_id_v1(k)
+        expect id1 to_equal id2
+        expect id1.byte_len() to_equal 64
+        val name = service_key_storage_name_v1(k)
+        expect name to_start_with "simple-web-server-default-"
+
+    it "round-trips ServiceKeyV1, ServiceBindingV1, and ServiceViewV1 via strict SDN":
+        step("Encode and decode key, binding, and view")
+        val k = _sample_key()
+        val k_dec = service_decode_key_sdn_v1(service_encode_key_sdn_v1(k))
+        expect k_dec.is_ok() to_be true
+        expect k_dec.unwrap().component to_equal "simple-web-server"
+
+        val b = _sample_binding()
+        expect service_validate_binding_v1(b).is_ok() to_be true
+        val b_dec = service_decode_binding_sdn_v1(service_encode_binding_sdn_v1(b))
+        expect b_dec.is_ok() to_be true
+        expect b_dec.unwrap().drain_deadline_ms to_equal 10000
+
+        val v = ServiceViewV1(
+            key: k,
+            state: ServiceStateV1.RegisteredStopped,
+            enabled: false,
+            desired: "manual",
+            observed: "registered_stopped",
+            effective_account: "user-self",
+            native_id: "systemd/user/simple-simple-web-server-default.service",
+            revision: 1,
+            generation: "gen-1",
+            process_identity: "",
+            listeners: ["127.0.0.1:8080"],
+            health: ServiceHealthV1.Unknown,
+            pending_reason: "",
+            last_operation: "op-100"
+        )
+        val v_dec = service_decode_view_sdn_v1(service_encode_view_sdn_v1(v))
+        expect v_dec.is_ok() to_be true
+        expect v_dec.unwrap().revision to_equal 1
+
+    it "rejects path traversal in executable_rel_path and out-of-range restart budget":
+        step("Verify negative validation for ServiceBindingV1")
+        var bad = _sample_binding()
+        bad.executable_rel_path = "../../bin/evil"
+        expect service_validate_binding_v1(bad).is_err() to_be true
+
+        var bad2 = _sample_binding()
+        bad2.restart_max_attempts = 500
+        expect service_validate_binding_v1(bad2).is_err() to_be true

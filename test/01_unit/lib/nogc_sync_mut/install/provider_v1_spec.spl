@@ -1,0 +1,88 @@
+# @req: REQ-UNI-INST-002
+# Unit tests for InstallProviderV1 transaction-rooted staging, apply, verify, rollback, remove, recover.
+
+use std.spec.step
+use std.common.crypto.sha256.{sha256_text}
+use std.common.install.intent_v1.{
+    InstallOperationKindV1, InstallScopeV1, InstallTargetKindV1,
+    ComponentRoleV1, InstallStatusV1, InstallTargetV1, InstallIntentV1
+}
+use std.nogc_sync_mut.install.provider_v1.{
+    InstallStagedFileV1,
+    install_provider_new_v1, install_provider_capabilities_v1,
+    install_provider_plan_v1, install_provider_apply_v1,
+    install_provider_verify_v1, install_provider_rollback_v1,
+    install_provider_remove_v1, install_provider_recover_v1
+}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+
+fn _make_intent(op_id: text, op: InstallOperationKindV1, comp: text, ver: text) -> InstallIntentV1:
+    InstallIntentV1(
+        operation_id: op_id,
+        operation: op,
+        component_id: comp,
+        exact_version: ver,
+        target: InstallTargetV1(
+            kind: InstallTargetKindV1.HostTarget,
+            triple: "aarch64-unknown-linux-gnu",
+            abi: "gnu",
+            host_id: "test-host"
+        ),
+        scope: InstallScopeV1.User,
+        channel: "stable",
+        config_ref: "",
+        retention_policy: "retain",
+        release_digest: sha256_text(comp + "@" + ver),
+        relative_root: "apps/demo",
+        role: ComponentRoleV1.App
+    )
+
+describe "nogc_sync_mut.install.provider_v1":
+    it "plans, applies, verifies, upgrades, rolls back, recovers, and removes cleanly":
+        val root = "/tmp/simple_lane_a_provider_test_1"
+        dir_remove_all(root)
+        val provider = install_provider_new_v1("local-tx", root, ["aarch64-unknown-linux-gnu"], 65536)
+
+        step("Verify capabilities for supported vs unsupported target")
+        expect install_provider_capabilities_v1(provider, "aarch64-unknown-linux-gnu").len() to_be_greater_than 0
+        expect install_provider_capabilities_v1(provider, "unknown-target").len() to_equal 0
+
+        step("Plan and apply generation gen-1")
+        val i1 = _make_intent("op-1", InstallOperationKindV1.Install, "demo-app", "1.0.0")
+        val p1 = install_provider_plan_v1(provider, i1, ["ok"], ["stage", "commit"], ["gen-1"], ["user_fs"]).unwrap()
+        val f1 = InstallStagedFileV1(rel_path: "bin/demo", content: "binary-v1", expected_sha256: sha256_text("binary-v1"))
+        val r1 = install_provider_apply_v1(provider, i1, p1, p1.plan_digest, "gen-1", [f1], "owner-a").unwrap()
+        expect r1.active_generation to_equal "gen-1"
+        expect r1.status to_equal InstallStatusV1.Committed
+        expect install_provider_verify_v1(provider, "demo-app", r1).unwrap() to_be true
+
+        step("Reject stale plan digest and foreign owner overwrite")
+        expect install_provider_apply_v1(provider, i1, p1, sha256_text("wrong"), "gen-2", [f1], "owner-a").is_err() to_be true
+        expect install_provider_apply_v1(provider, i1, p1, p1.plan_digest, "gen-2", [f1], "owner-b").is_err() to_be true
+
+        step("Reject path escape in staged files")
+        val bad_file = InstallStagedFileV1(rel_path: "../escape", content: "x", expected_sha256: "")
+        expect install_provider_apply_v1(provider, i1, p1, p1.plan_digest, "gen-2", [bad_file], "owner-a").is_err() to_be true
+
+        step("Upgrade to gen-2 and rollback to gen-1")
+        val i2 = _make_intent("op-2", InstallOperationKindV1.Upgrade, "demo-app", "1.1.0")
+        val p2 = install_provider_plan_v1(provider, i2, ["ok"], ["stage", "commit"], ["gen-2"], ["user_fs"]).unwrap()
+        val f2 = InstallStagedFileV1(rel_path: "bin/demo", content: "binary-v2", expected_sha256: sha256_text("binary-v2"))
+        val r2 = install_provider_apply_v1(provider, i2, p2, p2.plan_digest, "gen-2", [f2], "owner-a").unwrap()
+        expect r2.previous_generation to_equal "gen-1"
+        expect r2.active_generation to_equal "gen-2"
+
+        val i3 = _make_intent("op-3", InstallOperationKindV1.Rollback, "demo-app", "1.0.0")
+        val p3 = install_provider_plan_v1(provider, i3, ["ok"], ["rollback"], ["gen-1"], ["user_fs"]).unwrap()
+        val r3 = install_provider_rollback_v1(provider, i3, p3, p3.plan_digest, "gen-1", "owner-a").unwrap()
+        expect r3.active_generation to_equal "gen-1"
+        expect r3.status to_equal InstallStatusV1.RolledBack
+
+        step("Recover journal status and remove keeping data")
+        expect install_provider_recover_v1(provider, "op-3").unwrap() to_equal InstallStatusV1.RolledBack
+        val i4 = _make_intent("op-4", InstallOperationKindV1.Remove, "demo-app", "1.0.0")
+        val p4 = install_provider_plan_v1(provider, i4, ["ok"], ["remove"], ["clean"], ["user_fs"]).unwrap()
+        val r4 = install_provider_remove_v1(provider, i4, p4, p4.plan_digest, "owner-a", true).unwrap()
+        expect r4.retained_data.len() to_be_greater_than 0
+
+        dir_remove_all(root)
