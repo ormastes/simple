@@ -5416,6 +5416,10 @@ impl Lowerer {
                     kind: PointerKind::Shared | PointerKind::Unique | PointerKind::Weak | PointerKind::Handle,
                     ..
                 })
+            )
+            || matches!(
+                self.module.types.get(subject_ty),
+                Some(HirType::Enum { name, .. }) if name == "Option"
             );
         let condition = if is_tagged_slot {
             // `Some(nil) ?? d` / `Ok(nil) ?? d` take the default, exactly as the

@@ -460,6 +460,47 @@ fn tail_call_in_block(block: &MirBlock) -> Option<(usize, Option<VReg>, &CallTar
         })
 }
 
+fn collect_mutated_params(callee: &MirFunction) -> std::collections::HashSet<usize> {
+    // Any parameter whose slot is written (via `Store`) or whose address
+    // escapes (used by anything other than `Load`) cannot have its loads
+    // forwarded to the entry call argument: doing so discards writes made to
+    // the parameter inside the callee (e.g., `mut` array/dict writeback's
+    // `current != incoming` check saw `incoming != incoming`).
+    let mut param_addr_slots: HashMap<VReg, usize> = HashMap::new();
+    for block in &callee.blocks {
+        for inst in &block.instructions {
+            if let MirInst::LocalAddr { dest, local_index } = inst {
+                if *local_index < callee.params.len() {
+                    param_addr_slots.insert(*dest, *local_index);
+                }
+            }
+        }
+    }
+    let mut mutated_params = std::collections::HashSet::new();
+    if !param_addr_slots.is_empty() {
+        for block in &callee.blocks {
+            for inst in &block.instructions {
+                match inst {
+                    MirInst::Load { .. } | MirInst::LocalAddr { .. } => {}
+                    _ => {
+                        for u in inst.uses() {
+                            if let Some(&param_idx) = param_addr_slots.get(&u) {
+                                mutated_params.insert(param_idx);
+                            }
+                        }
+                    }
+                }
+            }
+            for u in block.terminator.uses() {
+                if let Some(&param_idx) = param_addr_slots.get(&u) {
+                    mutated_params.insert(param_idx);
+                }
+            }
+        }
+    }
+    mutated_params
+}
+
 fn inline_call(
     caller: &mut MirFunction,
     block_index: usize,
@@ -505,6 +546,8 @@ fn inline_call(
         }
     }
 
+    let mutated_params = collect_mutated_params(callee);
+
     let mut vreg_map = HashMap::new();
     for block in &callee.blocks {
         let new_block = block_map[&block.id];
@@ -531,6 +574,7 @@ fn inline_call(
             &local_map,
             &call_args,
             &callee.params,
+            &mutated_params,
         );
         let terminator = remap_terminator(
             caller,
@@ -560,10 +604,12 @@ fn remap_instructions(
     local_map: &HashMap<usize, usize>,
     call_args: &[VReg],
     callee_params: &[crate::mir::MirLocal],
+    mutated_params: &std::collections::HashSet<usize>,
 ) {
     let mut index = 0;
     while index < source.len() {
-        if let Some(inst) = remap_param_load(caller, source, index, vreg_map, call_args, callee_params) {
+        if let Some(inst) = remap_param_load(caller, source, index, vreg_map, call_args, callee_params, mutated_params)
+        {
             out.push(inst);
             index += 2;
             continue;
@@ -580,6 +626,7 @@ fn remap_param_load(
     vreg_map: &mut HashMap<VReg, VReg>,
     call_args: &[VReg],
     callee_params: &[crate::mir::MirLocal],
+    mutated_params: &std::collections::HashSet<usize>,
 ) -> Option<MirInst> {
     let MirInst::LocalAddr {
         dest: addr,
@@ -588,6 +635,9 @@ fn remap_param_load(
     else {
         return None;
     };
+    if mutated_params.contains(local_index) {
+        return None;
+    }
     let Some(arg) = call_args.get(*local_index).copied() else {
         return None;
     };
@@ -1430,6 +1480,7 @@ fn inline_lambda_call(
 ) {
     let implicit_before = crate::codegen::shared::implicit_local_param_slots(caller);
     let capture_vregs: HashMap<usize, VReg> = cap_locals.iter().copied().zip(captures.iter().copied()).collect();
+    let mutated_params = collect_mutated_params(callee);
 
     // Detect if any non-capture callee param/local actually needs a stack slot in caller.
     let mut non_elided_local_needed = false;
@@ -1442,8 +1493,16 @@ fn inline_lambda_call(
                     continue;
                 }
             }
-            if remap_param_load(caller, &block.instructions, idx, &mut HashMap::new(), &call_args, &callee.params)
-                .is_some()
+            if remap_param_load(
+                caller,
+                &block.instructions,
+                idx,
+                &mut HashMap::new(),
+                &call_args,
+                &callee.params,
+                &mutated_params,
+            )
+            .is_some()
             {
                 idx += 2;
                 continue;
@@ -1548,6 +1607,7 @@ fn inline_lambda_call(
                 &mut vreg_map,
                 &call_args,
                 &callee.params,
+                &mutated_params,
             ) {
                 instructions.push(inst);
                 idx += 2;
@@ -2293,5 +2353,112 @@ mod tests {
         assert_eq!(released, vec![bx], "a product is a new value");
         assert!(released_for("rt_any_add", true).0.is_empty(), "any-arith operand may alias");
         assert!(released_for("return", true).0.is_empty(), "returned box escapes");
+    }
+
+    #[test]
+    fn inline_does_not_forward_load_of_mutated_parameter_slot() {
+        // Reproduces seed_jit_mut_list_parameter_handed_on_lost_2026-12-25 and
+        // seed_jit_mut_f64_list_handed_on_replaced_2026-12-25: when an inlined
+        // callee stores a new value into parameter 0 and then reloads parameter 0
+        // (as `emit_mut_array_writeback_branch` does to compare `current != incoming`),
+        // `remap_param_load` must NOT replace that Load with `Copy(entry_arg)`.
+        use crate::hir::{BinOp, TypeId};
+        use crate::mir::{MirLocal, Visibility};
+
+        let mut inner = MirFunction::new("inner".to_string(), TypeId::VOID, Visibility::Private);
+        inner.params.push(MirLocal {
+            name: "r".to_string(),
+            ty: TypeId::ANY,
+            kind: LocalKind::Parameter,
+            is_ghost: false,
+        });
+        inner.params.push(MirLocal {
+            name: "v".to_string(),
+            ty: TypeId::ANY,
+            kind: LocalKind::Parameter,
+            is_ghost: false,
+        });
+        let a0 = inner.new_vreg();
+        let incoming = inner.new_vreg();
+        let a1 = inner.new_vreg();
+        let v_val = inner.new_vreg();
+        let a0_w = inner.new_vreg();
+        let a0_r = inner.new_vreg();
+        let current = inner.new_vreg();
+        let neq = inner.new_vreg();
+        inner.blocks[0].instructions = vec![
+            MirInst::LocalAddr { dest: a0, local_index: 0 },
+            MirInst::Load { dest: incoming, addr: a0, ty: TypeId::ANY },
+            MirInst::LocalAddr { dest: a1, local_index: 1 },
+            MirInst::Load { dest: v_val, addr: a1, ty: TypeId::ANY },
+            MirInst::LocalAddr { dest: a0_w, local_index: 0 },
+            MirInst::Store { addr: a0_w, value: v_val, ty: TypeId::ANY },
+            MirInst::LocalAddr { dest: a0_r, local_index: 0 },
+            MirInst::Load { dest: current, addr: a0_r, ty: TypeId::ANY },
+            MirInst::BinOp { dest: neq, op: BinOp::NotEq, left: current, right: incoming },
+        ];
+        inner.blocks[0].terminator = Terminator::Return(None);
+
+        let mut outer = MirFunction::new("outer".to_string(), TypeId::VOID, Visibility::Public);
+        outer.params.push(MirLocal {
+            name: "r".to_string(),
+            ty: TypeId::ANY,
+            kind: LocalKind::Parameter,
+            is_ghost: false,
+        });
+        outer.params.push(MirLocal {
+            name: "v".to_string(),
+            ty: TypeId::ANY,
+            kind: LocalKind::Parameter,
+            is_ghost: false,
+        });
+        let oa0 = outer.new_vreg();
+        let or_val = outer.new_vreg();
+        let oa1 = outer.new_vreg();
+        let ov_val = outer.new_vreg();
+        let call_res = outer.new_vreg();
+        outer.blocks[0].instructions = vec![
+            MirInst::LocalAddr { dest: oa0, local_index: 0 },
+            MirInst::Load { dest: or_val, addr: oa0, ty: TypeId::ANY },
+            MirInst::LocalAddr { dest: oa1, local_index: 1 },
+            MirInst::Load { dest: ov_val, addr: oa1, ty: TypeId::ANY },
+            MirInst::Call {
+                dest: Some(call_res),
+                target: CallTarget::from_name("inner"),
+                args: vec![or_val, ov_val],
+            },
+        ];
+        outer.blocks[0].terminator = Terminator::Return(None);
+
+        let module = MirModule::new();
+        let result = inline_small_pure_functions(&module, vec![inner, outer]);
+        let inlined_outer = result.iter().find(|f| f.name == "outer").unwrap();
+        let inlined_insts: Vec<&MirInst> = inlined_outer
+            .blocks
+            .iter()
+            .flat_map(|b| b.instructions.iter())
+            .collect();
+
+        // Parameter 0 was mutated via Store, so the post-store reload must
+        // remain a `Load` from the remapped slot, NOT `Copy { src: or_val }`.
+        let binop = inlined_insts
+            .iter()
+            .find_map(|inst| match inst {
+                MirInst::BinOp { op: BinOp::NotEq, left, right, .. } => Some((*left, *right)),
+                _ => None,
+            })
+            .expect("inlined NotEq comparison");
+        assert!(
+            inlined_insts
+                .iter()
+                .any(|inst| matches!(inst, MirInst::Load { dest, .. } if *dest == binop.0)),
+            "post-store reload of mutated parameter 0 must remain a Load, not a Copy of the entry arg: {inlined_insts:?}"
+        );
+        assert!(
+            inlined_insts
+                .iter()
+                .any(|inst| matches!(inst, MirInst::Load { dest, .. } if *dest == binop.1)),
+            "entry read of mutated parameter 0 must also read from its remapped slot: {inlined_insts:?}"
+        );
     }
 }

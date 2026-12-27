@@ -7,10 +7,29 @@ use crate::mir::instructions::{MirInst, UnitOverflowBehavior, VReg};
 
 impl<'a> MirLowerer<'a> {
     pub(super) fn lower_struct_init_expr(&mut self, ty: TypeId, fields: &[HirExpr]) -> MirLowerResult<VReg> {
-        // Lower field expressions first
+        let decl_field_types: Option<Vec<TypeId>> = self
+            .type_registry
+            .and_then(|tr| match tr.get(ty) {
+                Some(HirType::Struct { fields, .. }) => Some(fields.iter().map(|(_, ft)| *ft).collect()),
+                _ => None,
+            });
+        // Lower field expressions first, propagating declared array field types
+        // into array literals so fields declared `[u8]`/`[u16]`/`[i32]`/`[u32]`
+        // keep their declared element storage layout and width.
         let mut field_regs = Vec::new();
-        for field in fields {
-            field_regs.push(self.lower_expr(field)?);
+        for (i, field) in fields.iter().enumerate() {
+            let decl_ty = decl_field_types.as_ref().and_then(|fts| fts.get(i).copied());
+            let decl_is_array = decl_ty
+                .and_then(|ft| self.type_registry.and_then(|tr| tr.get_array_element(ft)))
+                .is_some();
+            let reg = match (&field.kind, decl_ty) {
+                (HirExprKind::Array(elems), Some(ft)) if decl_is_array => self.lower_array_expr(elems, ft)?,
+                (HirExprKind::ArrayRepeat { value, count }, Some(ft)) if decl_is_array => {
+                    self.lower_array_repeat_expr(value, count, ft)?
+                }
+                _ => self.lower_expr(field)?,
+            };
+            field_regs.push(reg);
         }
 
         // Todo 611 (heap fields): remember what each initializer lowered to,

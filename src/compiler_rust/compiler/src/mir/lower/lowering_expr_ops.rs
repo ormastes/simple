@@ -543,6 +543,42 @@ impl<'a> MirLowerer<'a> {
                     dest
                 })
             } else if is_array_add {
+                let left_elem = self.type_registry.and_then(|tr| tr.get_array_element(left.ty));
+                let right_elem = self.type_registry.and_then(|tr| tr.get_array_element(right.ty));
+                if let Some(elem_ty) = left_elem.filter(|&et| Self::is_narrow_int_array_element(et) && right_elem != Some(et)) {
+                    if !self.array_push_returns_header {
+                        let dest = if elem_ty == TypeId::U8 {
+                            self.with_func(|func, current_block| {
+                                let cap = func.new_vreg();
+                                let dest = func.new_vreg();
+                                let block = func.block_mut(current_block).unwrap();
+                                block.instructions.push(MirInst::ConstInt { dest: cap, value: 4 });
+                                block.instructions.push(MirInst::Call {
+                                    dest: Some(dest),
+                                    target: crate::mir::CallTarget::from_name("rt_byte_array_new"),
+                                    args: vec![cap],
+                                });
+                                dest
+                            })?
+                        } else {
+                            self.with_func(|func, current_block| {
+                                let cap = func.new_vreg();
+                                let dest = func.new_vreg();
+                                let block = func.block_mut(current_block).unwrap();
+                                block.instructions.push(MirInst::ConstInt { dest: cap, value: 4 });
+                                block.instructions.push(MirInst::Call {
+                                    dest: Some(dest),
+                                    target: crate::mir::CallTarget::from_name("rt_array_new"),
+                                    args: vec![cap],
+                                });
+                                dest
+                            })?
+                        };
+                        self.emit_narrow_int_array_extend(dest, left_reg, elem_ty)?;
+                        self.emit_narrow_int_array_extend(dest, right_reg, elem_ty)?;
+                        return Ok(dest);
+                    }
+                }
                 self.with_func(|func, current_block| {
                     let dest = func.new_vreg();
                     let block = func.block_mut(current_block).unwrap();
