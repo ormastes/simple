@@ -164,7 +164,13 @@ pub extern "C" fn spl_erased_key_hash(value: i64) -> i64 {
         std::process::abort();
     }
     let registered_leaf = match registered_kind(value) {
-        Some(HeapObjectType::String | HeapObjectType::Float | HeapObjectType::Int | HeapObjectType::UInt) => true,
+        Some(
+            HeapObjectType::String
+            | HeapObjectType::Float
+            | HeapObjectType::Int
+            | HeapObjectType::UInt
+            | HeapObjectType::Unit,
+        ) => true,
         Some(kind) => refuse(&format!("{:?}", kind)),
         None => false,
     };
@@ -185,6 +191,15 @@ pub extern "C" fn spl_erased_key_hash(value: i64) -> i64 {
                 0
             } else {
                 f.to_bits() as i64
+            }
+        }
+        Some(HeapObjectType::Unit) => {
+            if let Some((uid, inner)) = v.as_heap_unit() {
+                let h = uid.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                let inner_h = spl_erased_key_hash(inner.to_raw() as i64) as u64;
+                (h ^ inner_h.wrapping_add(0x554E_5431).wrapping_add(h << 6).wrapping_add(h >> 2)) as i64
+            } else {
+                0
             }
         }
         _ => {

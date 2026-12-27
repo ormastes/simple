@@ -270,12 +270,36 @@ pub fn signed_integer_is_valid(value: i64) -> i64:
     0
 
 pub fn rt_value_as_int(value: i64) -> i64:
-    core_values_numeric_bits(value, 0, value >> 3)
+    var cur = value
+    var depth = 0
+    while depth < 32:
+        if numeric_box_kind(cur) != 0x554E5431:
+            break
+        val uid = _sffi_core_values_load_i64(cur & -8, 8)
+        if (uid & 4611686018427387904) != 0 or depth == 31:
+            unsafe(capabilities: [ffi]): abort()
+        cur = _sffi_core_values_load_i64(cur & -8, 16)
+        depth = depth + 1
+    if cur == 11: return 1
+    if cur == 19: return 0
+    if numeric_box_kind(cur) == 0x464C5431:
+        val fbits = core_values_numeric_bits(cur, 0x464C5431, 0)
+        var fv: f64 = 0.0
+        unsafe(capabilities: [ffi]): fv = spl_bits_to_f64(fbits)
+        return fv as i64
+    core_values_numeric_bits(cur, 0, cur >> 3)
 
 pub fn rt_value_as_int_wide(value: i64) -> i64:
-    if (value & 7) == 1:
-        return core_values_numeric_bits(value, 0, value)
-    value >> 3
+    var cur = value
+    var depth = 0
+    while depth < 32 and numeric_box_kind(cur) == 0x554E5431:
+        val uid = _sffi_core_values_load_i64(cur & -8, 8)
+        if (uid & 4611686018427387904) != 0: break
+        cur = _sffi_core_values_load_i64(cur & -8, 16)
+        depth = depth + 1
+    if (cur & 7) == 1:
+        return core_values_numeric_bits(cur, 0, cur)
+    cur >> 3
 
 pub fn rt_value_unbox_int(value: i64) -> i64:
     rt_value_as_int(value)
@@ -283,8 +307,52 @@ pub fn rt_value_unbox_int(value: i64) -> i64:
 pub fn rt_value_u64(bits: i64) -> i64:
     return core_values_numeric_box(0x55494E54, bits)
 
+pub fn rt_value_u64_compact(bits: i64) -> i64:
+    if bits >= 0 and bits <= 1152921504606846975:
+        return bits << 3
+    return core_values_numeric_box(0x55494E54, bits)
+
+pub fn rt_value_unit(unit_type_id: i64, inner_tagged_val: i64) -> i64:
+    val ptr = _sffi_core_values_calloc(1, 24)
+    if ptr < 1: return 3
+    _sffi_core_values_store_i64(ptr, 0, 0x554E5431)
+    _sffi_core_values_store_i64(ptr, 8, unit_type_id)
+    _sffi_core_values_store_i64(ptr, 16, inner_tagged_val)
+    val generation = core_values_register_generation(ptr)
+    if generation < 0:
+        _sffi_core_values_free(ptr)
+        return 3
+    val locked = core_values_registry_enter()
+    val registered = core_values_float_register(ptr, false)
+    core_values_registry_leave(locked)
+    if not registered:
+        val claimed = core_values_claim_generation(ptr, generation)
+        if claimed >= 0: core_values_complete_claim(ptr, claimed, true)
+        return 3
+    ptr | 1
+
+# reason: C-ABI runtime predicate tests tagged word for RT_VALUE_HEAP_UNIT box
+@allow(primitive_api)
+pub fn rt_value_is_unit(value: i64) -> i8:
+    return if numeric_box_kind(value) == 0x554E5431: 1 else: 0
+
+pub fn rt_unit_type_id(value: i64) -> i64:
+    if numeric_box_kind(value) != 0x554E5431: return 0
+    _sffi_core_values_load_i64(value & -8, 8)
+
+pub fn rt_unit_inner(value: i64) -> i64:
+    if numeric_box_kind(value) != 0x554E5431: return 3
+    _sffi_core_values_load_i64(value & -8, 16)
+
 pub fn rt_value_as_u64(value: i64) -> i64:
-    core_values_numeric_bits(value, 0, value >> 3)
+    var cur = value
+    var depth = 0
+    while depth < 32 and numeric_box_kind(cur) == 0x554E5431:
+        val uid = _sffi_core_values_load_i64(cur & -8, 8)
+        if (uid & 4611686018427387904) != 0: break
+        cur = _sffi_core_values_load_i64(cur & -8, 16)
+        depth = depth + 1
+    core_values_numeric_bits(cur, 0, cur >> 3)
 
 # reason: C-ABI runtime predicate tests tagged word for RT_VALUE_HEAP_UINT box
 @allow(primitive_api)
@@ -785,7 +853,14 @@ pub fn float_reclaim_transient(ptr: i64):
     core_values_reclaim_bootstrap_box(ptr, 5)
 
 pub fn rt_value_as_float(value: i64) -> f64:
-    val bits = core_values_numeric_bits(value, 0x464C5431, value & -8)
+    var cur = value
+    var depth = 0
+    while depth < 32 and numeric_box_kind(cur) == 0x554E5431:
+        val uid = _sffi_core_values_load_i64(cur & -8, 8)
+        if (uid & 4611686018427387904) != 0: break
+        cur = _sffi_core_values_load_i64(cur & -8, 16)
+        depth = depth + 1
+    val bits = core_values_numeric_bits(cur, 0x464C5431, cur & -8)
     return _sffi_core_values_bits_to_f64(bits)
 
 pub fn rt_value_bool(value: i64) -> i64:

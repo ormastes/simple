@@ -1,0 +1,151 @@
+# Reproducer for bug:spm_noarch_reinstall_keeps_removed_files_2026-12-25
+# Installing a newer noarch split-repo package release over an older one must
+# record every file with its SHA-256 digest (no 64-file cap) and remove files
+# that the newer release no longer ships.
+
+use std.spec.*
+use app.pkg.tools_gh.{
+    SplitRepoInstallV1,
+    SplitRepoReleaseRequest,
+    TOOLS_INSTALL_RECEIPT_FILE,
+    ToolsInstallResult,
+    compute_file_sha256,
+    download_and_install_split_repo_release,
+    read_tools_install_receipt_text,
+    tools_tar_command
+}
+use app.spm.prerelease_policy.{SpmPrereleaseModeV1}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_write, secure_temp_dir}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+
+fn _unwrap_text(r: Result<text, text>) -> text:
+    match r:
+        case Ok(v): v
+        case Err(e):
+            expect("unexpected Err: {e}").to_equal("")
+            ""
+
+fn _unwrap_split_installed(r: Result<SplitRepoInstallV1, text>) -> ToolsInstallResult:
+    match r:
+        case Ok(SplitRepoInstallV1.Installed(res)): res
+        case Ok(SplitRepoInstallV1.NotPublished(reason)):
+            expect("unexpected NotPublished: {reason}").to_equal("")
+            ToolsInstallResult(
+                status: "", repo: "", tag: "", version: "", bundle: "", platform: "",
+                variant: "", asset_name: "", archive_url: "", archive_sha256: "",
+                install_dir: "", receipt_path: "", installed: [], dry_run: false
+            )
+        case Err(e):
+            expect("unexpected Err: {e}").to_equal("")
+            ToolsInstallResult(
+                status: "", repo: "", tag: "", version: "", bundle: "", platform: "",
+                variant: "", asset_name: "", archive_url: "", archive_sha256: "",
+                install_dir: "", receipt_path: "", installed: [], dry_run: false
+            )
+
+fn _pack_noarch_spk(tmp: text, folder: text, archive_name: text) -> (text, text):
+    val archive_path = tmp + "/" + archive_name
+    val (_, _, rc) = process_run(tools_tar_command(), ["-czf", archive_path, "-C", tmp + "/src", folder])
+    expect(rc).to_equal(0)
+    val sha = _unwrap_text(compute_file_sha256(archive_path))
+    val sha_path = archive_path + ".sha256"
+    file_write(sha_path, "{sha}  {archive_name}\n")
+    (archive_path, sha_path)
+
+describe "spm noarch reinstall removes files dropped in newer release":
+    it "records over 64 files with sha256 digests and removes dropped files on upgrade":
+        dir_create_all("build/test-tmp")
+        val tmp = _unwrap_text(secure_temp_dir("build/test-tmp", "spm-noarch-repro-"))
+
+        # Build v1 archive with 70 files (past the old 64-entry cap), including
+        # files that v2 will drop (both top-level and nested, and past index 64).
+        val v1_folder = "demo-pkg-1.0.0-noarch"
+        val v1_root = tmp + "/src/" + v1_folder
+        dir_create_all(v1_root + "/src/sub")
+        file_write(v1_root + "/package.sdn", "name: demo-pkg\nversion: 1.0.0\n")
+        var idx = 0
+        while idx < 68:
+            val suffix = if idx < 10: "0" + idx.to_text() else: idx.to_text()
+            file_write(v1_root + "/src/mod_" + suffix + ".spl", "pub fn f_" + suffix + "() -> i64:\n    " + idx.to_text() + "\n")
+            idx = idx + 1
+        file_write(v1_root + "/src/sub/z_dropped_after_64.spl", "pub fn dropped() -> i64:\n    99\n")
+        val (v1_archive, v1_sha) = _pack_noarch_spk(tmp, v1_folder, "demo-pkg-1.0.0-noarch.spk")
+
+        val pkg_base = tmp + "/packages"
+        val res1 = _unwrap_split_installed(download_and_install_split_repo_release(SplitRepoReleaseRequest(
+            repo: "ormastes/simple-demo",
+            package_id: "demo-pkg",
+            archive_prefix: "demo-pkg",
+            supports_noarch_spk: true,
+            tag: "v1.0.0",
+            version: "1.0.0",
+            platform: "linux-x86_64",
+            variant: "release",
+            tool_names: [],
+            install_dir: "",
+            package_install_dir: pkg_base,
+            cache_dir: tmp + "/cache",
+            github_cli: "",
+            local_archive: v1_archive,
+            local_sha256_file: v1_sha,
+            dry_run: false,
+            force: false,
+            channel_mode: SpmPrereleaseModeV1.Allow
+        )))
+
+        val pkg_dest = pkg_base + "/demo-pkg"
+        expect(res1.bundle).to_equal("noarch-spk")
+        expect(res1.installed.len()).to_equal(70)
+        var valid_digests = 0
+        for entry in res1.installed:
+            if sha256_lower_hex_valid(entry.sha256):
+                valid_digests = valid_digests + 1
+        expect(valid_digests).to_equal(70)
+        expect(file_exists(pkg_dest + "/src/mod_00.spl")).to_equal(true)
+        expect(file_exists(pkg_dest + "/src/sub/z_dropped_after_64.spl")).to_equal(true)
+        val receipt1 = _unwrap_text(read_tools_install_receipt_text(pkg_dest))
+        expect(receipt1).to_contain("src/sub/z_dropped_after_64.spl")
+
+        # Build v2 archive that drops mod_00.spl and src/sub/z_dropped_after_64.spl
+        # while keeping mod_01.spl and adding src/new_mod.spl.
+        val v2_folder = "demo-pkg-1.1.0-noarch"
+        val v2_root = tmp + "/src/" + v2_folder
+        dir_create_all(v2_root + "/src")
+        file_write(v2_root + "/package.sdn", "name: demo-pkg\nversion: 1.1.0\n")
+        file_write(v2_root + "/src/mod_01.spl", "pub fn f_01() -> i64:\n    101\n")
+        file_write(v2_root + "/src/new_mod.spl", "pub fn brand_new() -> i64:\n    2\n")
+        val (v2_archive, v2_sha) = _pack_noarch_spk(tmp, v2_folder, "demo-pkg-1.1.0-noarch.spk")
+
+        val res2 = _unwrap_split_installed(download_and_install_split_repo_release(SplitRepoReleaseRequest(
+            repo: "ormastes/simple-demo",
+            package_id: "demo-pkg",
+            archive_prefix: "demo-pkg",
+            supports_noarch_spk: true,
+            tag: "v1.1.0",
+            version: "1.1.0",
+            platform: "linux-x86_64",
+            variant: "release",
+            tool_names: [],
+            install_dir: "",
+            package_install_dir: pkg_base,
+            cache_dir: tmp + "/cache",
+            github_cli: "",
+            local_archive: v2_archive,
+            local_sha256_file: v2_sha,
+            dry_run: false,
+            force: false,
+            channel_mode: SpmPrereleaseModeV1.Allow
+        )))
+
+        expect(res2.installed.len()).to_equal(3)
+        expect(file_exists(pkg_dest + "/package.sdn")).to_equal(true)
+        expect(file_exists(pkg_dest + "/src/mod_01.spl")).to_equal(true)
+        expect(file_exists(pkg_dest + "/src/new_mod.spl")).to_equal(true)
+        expect(file_exists(pkg_dest + "/src/mod_00.spl")).to_equal(false)
+        expect(file_exists(pkg_dest + "/src/mod_67.spl")).to_equal(false)
+        expect(file_exists(pkg_dest + "/src/sub/z_dropped_after_64.spl")).to_equal(false)
+        expect(file_exists(pkg_dest + "/" + TOOLS_INSTALL_RECEIPT_FILE)).to_equal(true)
+
+        dir_remove_all(tmp)

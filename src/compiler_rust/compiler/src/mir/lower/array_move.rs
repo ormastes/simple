@@ -166,16 +166,85 @@ fn is_scalar_text_source(ty: TypeId) -> bool {
     )
 }
 
-/// True if `e` mentions `HirExprKind::Local(target_idx)` anywhere.
+/// True if `e` mentions `HirExprKind::Local(target_idx)` anywhere, including
+/// inside `Block` / `UnsafeBlock` statements and nested `Lambda` captures.
 pub(super) fn expr_mentions_local(e: &HirExpr, target_idx: usize) -> bool {
-    if let HirExprKind::Local(idx) = &e.kind {
-        if *idx == target_idx {
-            return true;
+    match &e.kind {
+        HirExprKind::Local(idx) => *idx == target_idx,
+        HirExprKind::Lambda {
+            body,
+            captures,
+            param_local_indices,
+            ..
+        } => {
+            captures.contains(&target_idx)
+                || param_local_indices.contains(&target_idx)
+                || expr_mentions_local(body, target_idx)
+        }
+        HirExprKind::LetIn { local_idx, value, body } => {
+            *local_idx == target_idx
+                || expr_mentions_local(value, target_idx)
+                || expr_mentions_local(body, target_idx)
+        }
+        HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+            stmts.iter().any(|s| stmt_mentions_local(s, target_idx))
+        }
+        _ => {
+            let mut children = Vec::new();
+            expr_children(e, &mut children);
+            children.into_iter().any(|c| expr_mentions_local(c, target_idx))
         }
     }
-    let mut children = Vec::new();
-    expr_children(e, &mut children);
-    children.into_iter().any(|c| expr_mentions_local(c, target_idx))
+}
+
+/// True if `stmt` mentions `target_idx` in any direct expression, binding,
+/// invariant, or nested statement list (including `Block` / `UnsafeBlock`).
+pub(super) fn stmt_mentions_local(stmt: &HirStmt, target_idx: usize) -> bool {
+    match stmt {
+        HirStmt::Let { local_index, value, .. } => {
+            *local_index == target_idx || value.as_ref().is_some_and(|v| expr_mentions_local(v, target_idx))
+        }
+        HirStmt::If {
+            condition,
+            then_block,
+            else_block,
+            ..
+        } => {
+            expr_mentions_local(condition, target_idx)
+                || then_block.iter().any(|s| stmt_mentions_local(s, target_idx))
+                || else_block
+                    .as_ref()
+                    .is_some_and(|b| b.iter().any(|s| stmt_mentions_local(s, target_idx)))
+        }
+        HirStmt::While {
+            condition,
+            invariants,
+            body,
+            ..
+        } => {
+            expr_mentions_local(condition, target_idx)
+                || invariants.iter().any(|c| expr_mentions_local(&c.condition, target_idx))
+                || body.iter().any(|s| stmt_mentions_local(s, target_idx))
+        }
+        HirStmt::Loop { body, .. } | HirStmt::Defer { body } => {
+            body.iter().any(|s| stmt_mentions_local(s, target_idx))
+        }
+        HirStmt::For {
+            pattern_local,
+            iterable,
+            invariants,
+            body,
+            ..
+        } => {
+            *pattern_local == Some(target_idx)
+                || expr_mentions_local(iterable, target_idx)
+                || invariants.iter().any(|c| expr_mentions_local(&c.condition, target_idx))
+                || body.iter().any(|s| stmt_mentions_local(s, target_idx))
+        }
+        _ => stmt_direct_exprs(stmt)
+            .into_iter()
+            .any(|e| expr_mentions_local(e, target_idx)),
+    }
 }
 
 /// The local a storage place is rooted at: `xs` for `xs`, `self` for
@@ -3094,18 +3163,26 @@ fn lambda_stmt_only_read(stmt: &HirStmt, p: usize, borrow: &BorrowSummary) -> bo
                     .as_ref()
                     .map_or(true, |b| b.iter().all(|s| lambda_stmt_only_read(s, p, borrow)))
         }
-        HirStmt::While { condition, body, .. } => {
+        HirStmt::While {
+            condition,
+            invariants,
+            body,
+            ..
+        } => {
             lambda_param_only_read(condition, p, false, borrow)
+                && invariants.iter().all(|c| !expr_mentions_local(&c.condition, p))
                 && body.iter().all(|s| lambda_stmt_only_read(s, p, borrow))
         }
         HirStmt::For {
             pattern_local,
             iterable,
+            invariants,
             body,
             ..
         } => {
             *pattern_local != Some(p)
                 && lambda_param_only_read(iterable, p, false, borrow)
+                && invariants.iter().all(|c| !expr_mentions_local(&c.condition, p))
                 && body.iter().all(|s| lambda_stmt_only_read(s, p, borrow))
         }
         // `stmt_direct_exprs` yields nothing for these two, so their bodies
@@ -6940,5 +7017,78 @@ mod fresh_text_lambda_borrow_tests {
             true,
             &clean
         ));
+    }
+
+    #[test]
+    fn expr_mentions_local_and_lambda_stmt_only_read_walk_block_and_unsafe_block() {
+        let borrow = BorrowSummary::default();
+        let p_str = local(0, TypeId::STRING);
+        let kept = local(1, TypeId::ANY);
+        let push_stmt = HirStmt::Expr(method_call(kept.clone(), "push", vec![p_str.clone()], TypeId::VOID));
+
+        let unsafe_block = HirExpr {
+            kind: HirExprKind::UnsafeBlock {
+                statements: vec![push_stmt.clone()],
+                capabilities: vec![],
+            },
+            ty: TypeId::VOID,
+        };
+        let plain_block = HirExpr {
+            kind: HirExprKind::Block(vec![HirStmt::Loop {
+                body: vec![push_stmt],
+                simd_requested: false,
+            }]),
+            ty: TypeId::VOID,
+        };
+        let capture_lambda = HirExpr {
+            kind: HirExprKind::Lambda {
+                params: vec![],
+                body: Box::new(int_lit(0)),
+                captures: vec![0],
+                param_local_indices: vec![],
+            },
+            ty: TypeId::ANY,
+        };
+
+        assert!(expr_mentions_local(&unsafe_block, 0));
+        assert!(expr_mentions_local(&plain_block, 0));
+        assert!(expr_mentions_local(&capture_lambda, 0));
+        assert!(!expr_mentions_local(&unsafe_block, 99));
+
+        // Non-tail UnsafeBlock / Block expr stmt, Return(UnsafeBlock), and Assign
+        // target mentioning `p` inside an UnsafeBlock must NOT count as read-only.
+        assert!(!lambda_stmt_only_read(&HirStmt::Expr(unsafe_block.clone()), 0, &borrow));
+        assert!(!lambda_stmt_only_read(&HirStmt::Expr(plain_block), 0, &borrow));
+        assert!(!lambda_stmt_only_read(
+            &HirStmt::Return(Some(unsafe_block.clone())),
+            0,
+            &borrow
+        ));
+        let idx_target = HirExpr {
+            kind: HirExprKind::Index {
+                receiver: Box::new(kept),
+                index: Box::new(unsafe_block),
+            },
+            ty: TypeId::ANY,
+        };
+        assert!(!lambda_stmt_only_read(
+            &HirStmt::Assign {
+                target: idx_target,
+                value: int_lit(1),
+            },
+            0,
+            &borrow
+        ));
+
+        // Control: an UnsafeBlock that does not mention `p` keeps read-only status.
+        let unrelated_unsafe = HirExpr {
+            kind: HirExprKind::UnsafeBlock {
+                statements: vec![HirStmt::Expr(int_lit(7))],
+                capabilities: vec![],
+            },
+            ty: TypeId::I64,
+        };
+        assert!(!expr_mentions_local(&unrelated_unsafe, 0));
+        assert!(lambda_stmt_only_read(&HirStmt::Expr(unrelated_unsafe), 0, &borrow));
     }
 }

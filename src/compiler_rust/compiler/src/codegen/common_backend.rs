@@ -884,6 +884,12 @@ pub(crate) fn runtime_symbol_is_codegen_root(name: &str) -> bool {
             | "rt_try_is_absent"
             | "rt_enum_check_variant"
             | "rt_value_u64"
+            | "rt_value_u64_compact"
+            | "rt_value_is_u64"
+            | "rt_value_unit"
+            | "rt_value_is_unit"
+            | "rt_unit_type_id"
+            | "rt_unit_inner"
             | "rt_value_as_u64"
             | "rt_string_eq"
             // P0 fix (2026-07-22): rt_text_cmp_any backs the codegen/instr/core.rs
