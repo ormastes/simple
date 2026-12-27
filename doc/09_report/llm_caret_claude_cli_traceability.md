@@ -100,11 +100,13 @@ remote-control bridge, OAuth, or full agent orchestration.
 | `src/app/llm_caret/cs_gui_surface.spl` | 71 | Full Engine2D surface adapter for Caret Suite GUI rendering |
 | `src/app/llm_caret/cs_launch_modal.spl` | 274 | Dashboard modal: new CLI sessions dialog and host picker |
 | `src/app/llm_caret/cs_monitor_v1.spl` | 487 | Live agent monitor: activity/idle, descendant subagents, terminal state |
+| `src/app/llm_caret/cs_options.spl` | 31 | Top-level CLI option validation for `cs` (separated from dashboard) |
 | `src/app/llm_caret/cs_orchestrator_v1.spl` | 974 | Caret Suite orchestrator client and server-launcher integration |
 | `src/app/llm_caret/finish_review_v1.spl` | 138 | Task-finish comment review summary and disposition owner |
+| `src/app/llm_caret/hook_launch_checkpoint.spl` | 69 | Cross-process projection of Claude approval state for POSIX pane launch |
 
-Mapped files: 70/70 = 100%, above the required 80%.
-Mapped LOC: 24789/24789 = 100%, above the required 80%.
+Mapped files: 72/72 = 100%, above the required 80%.
+Mapped LOC: 25764/25764 = 100%, above the required 80%.
 
 ## Function Trace
 
