@@ -8,7 +8,7 @@ use crate::error::{codes, CompileError, ErrorContext};
 use crate::value::Value;
 
 use super::super::{
-    comprehension_for_each, create_range_object_opt, normalize_index, shared_text_is_ascii, slice_collection,
+    comprehension_for_each, create_range_object_values, normalize_index, shared_text_is_ascii, slice_collection,
     slice_collection_by, ClassDef, Enums, Env, FunctionDef, ImplMethods,
 };
 
@@ -327,21 +327,26 @@ pub(super) fn eval_collection_expr(
             Ok(Some(Value::Dict(Arc::new(map))))
         }
         Expr::Range { start, end, bound } => {
-            let start_val = start
-                .as_ref()
-                .map(|s| evaluate_expr(s, env, functions, classes, enums, impl_methods))
-                .transpose()?
-                .map(|v| v.as_int())
-                .transpose()?;
+            let eval_bound = |opt: &Option<Box<Expr>>,
+                              env: &mut Env,
+                              functions: &mut HashMap<String, Arc<FunctionDef>>,
+                              classes: &mut HashMap<String, Arc<ClassDef>>|
+             -> Result<Option<Value>, CompileError> {
+                match opt {
+                    Some(e) => {
+                        let v = evaluate_expr(e, env, functions, classes, enums, impl_methods)?;
+                        match v {
+                            Value::Int(_) | Value::UInt { .. } => Ok(Some(v)),
+                            other => Ok(Some(Value::Int(other.as_int()?))),
+                        }
+                    }
+                    None => Ok(None),
+                }
+            };
+            let start_val = eval_bound(start, env, functions, classes)?;
+            let end_val = eval_bound(end, env, functions, classes)?;
 
-            let end_val = end
-                .as_ref()
-                .map(|e| evaluate_expr(e, env, functions, classes, enums, impl_methods))
-                .transpose()?
-                .map(|v| v.as_int())
-                .transpose()?;
-
-            Ok(Some(create_range_object_opt(start_val, end_val, *bound)))
+            Ok(Some(create_range_object_values(start_val, end_val, *bound)))
         }
         Expr::Array(items) => {
             let element_target = match crate::interpreter::current_expected_target_type() {
@@ -488,9 +493,16 @@ pub(super) fn eval_collection_expr(
             // Check if idx_val is a range object for slicing
             if let Value::Object { class, fields } = &idx_val {
                 if class == crate::value::BUILTIN_RANGE {
-                    // Extract range bounds
-                    let start = fields.get("start").and_then(|v| v.as_int().ok()).unwrap_or(0);
-                    let end = fields.get("end").and_then(|v| v.as_int().ok());
+                    // Extract range bounds (clamp high-bit u64 to i64::MAX so it
+                    // does not wrap into a negative from-end slice index).
+                    let bound_to_i64 = |v: &Value| -> Option<i64> {
+                        match v {
+                            Value::UInt { value, .. } => Some(i64::try_from(*value).unwrap_or(i64::MAX)),
+                            other => other.as_int().ok(),
+                        }
+                    };
+                    let start = fields.get("start").and_then(bound_to_i64).unwrap_or(0);
+                    let end = fields.get("end").and_then(bound_to_i64);
                     let inclusive = fields
                         .get("inclusive")
                         .and_then(|v| if let Value::Bool(b) = v { Some(*b) } else { None })

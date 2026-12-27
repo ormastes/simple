@@ -843,17 +843,39 @@ pub(crate) fn try_field_array_mutation_in_place(
         }
     }
 
-    let field_ty = env.declared_binding_class(obj_name)
+    let field_ty: Option<simple_parser::ast::Type> = env
+        .declared_binding_class(obj_name)
         .and_then(|owner| owner.fields.iter().find(|f| f.name == field))
-        .map(|f| &f.ty);
-    let bytes = field_ty.is_some_and(crate::interpreter::numeric_array::is_byte_list);
-    let element = field_ty.filter(|_| !bytes)
+        .map(|f| f.ty.clone())
+        .or_else(|| {
+            let class_name = match env.get(obj_name) {
+                Some(Value::Object { class, .. }) => Some(class.as_str()),
+                Some(Value::ClassInstance(inst)) => Some(inst.class()),
+                _ => None,
+            }?;
+            classes
+                .get(class_name)
+                .and_then(|owner| owner.fields.iter().find(|f| f.name == field))
+                .map(|f| f.ty.clone())
+        });
+    let bytes = field_ty.as_ref().is_some_and(crate::interpreter::numeric_array::is_byte_list);
+    let element = field_ty
+        .as_ref()
+        .filter(|_| !bytes)
         .and_then(crate::interpreter::numeric_array::NumericKind::from_type)
         .and_then(|kind| kind.scalar_element());
     let (item, idx, second) = eval_array_mutator_args(method, args, element, env, functions, classes, enums, impl_methods)?;
     if bytes {
         check_byte_list_extend(method, &item)?;
     }
+    let to_element = |value| {
+        crate::interpreter::coerce_to_array_element_type(
+            field_ty.as_ref(),
+            matches!(method, "extend" | "merge"),
+            value,
+        )
+    };
+    let (item, second) = (item.map(&to_element), second.map(&to_element));
 
     if let Some(instance) = class_instance {
         // Re-read after argument evaluation (an argument may have replaced the
@@ -1059,11 +1081,23 @@ pub(crate) fn try_place_mutation_in_place(
         if let Some((instance, field)) = class_hop_leaf(env, &target) {
             let is_array = instance.field_mut(&field, |v| matches!(v, Value::Array(_) | Value::ByteArray(_)));
             if is_array == Some(true) {
+                let field_ty = classes
+                    .get(instance.class())
+                    .and_then(|owner| owner.fields.iter().find(|f| f.name == field))
+                    .map(|f| f.ty.clone());
                 let (item, idx, second) =
                     eval_array_mutator_args(method, args,
                         crate::interpreter::numeric_array::static_kind(receiver, env, functions, classes)
                             .and_then(|kind| kind.scalar_element()),
                         env, functions, classes, enums, impl_methods)?;
+                let to_element = |value| {
+                    crate::interpreter::coerce_to_array_element_type(
+                        field_ty.as_ref(),
+                        matches!(method, "extend" | "merge"),
+                        value,
+                    )
+                };
+                let (item, second) = (item.map(&to_element), second.map(&to_element));
                 let mutated = instance.field_mut(&field, |v| match v {
                     Value::Array(arc) => {
                         let vec = Arc::make_mut(arc);
@@ -1123,6 +1157,7 @@ pub(crate) fn try_place_mutation_in_place(
 
     let result = match kind {
         PlaceMutation::Array => {
+            let list_ty = crate::interpreter::resolve_assign_slot_type(receiver, env, classes);
             let bytes = crate::interpreter::numeric_array::is_byte_list_field(receiver, env, functions, classes);
             let element = if bytes {
                 None
@@ -1135,6 +1170,14 @@ pub(crate) fn try_place_mutation_in_place(
             if bytes {
                 check_byte_list_extend(method, &item)?;
             }
+            let to_element = |value| {
+                crate::interpreter::coerce_to_array_element_type(
+                    list_ty.as_ref(),
+                    matches!(method, "extend" | "merge"),
+                    value,
+                )
+            };
+            let (item, second) = (item.map(&to_element), second.map(&to_element));
             // Re-read after argument evaluation: an argument may have replaced the
             // leaf or the root, in which case the shape no longer applies and the
             // caller's previous path re-evaluates the arguments — the same
@@ -1218,9 +1261,11 @@ pub(crate) fn try_place_mutation_in_place(
             // secret buffer held in a field (`self.key.fill_span(0, n, 0u8)`) is
             // wiped on the caller's exclusive storage and never through a raw
             // pointer into a shared allocation.
+            let list_ty = crate::interpreter::resolve_assign_slot_type(receiver, env, classes);
             let (dst_off, count, value) = super::super::interpreter_method::collections::eval_fill_span_args(
                 args, env, functions, classes, enums, impl_methods,
             )?;
+            let value = crate::interpreter::coerce_to_array_element_type(list_ty.as_ref(), false, value);
             match place::place_slot_mut(env, &target) {
                 Some(Value::Array(arc)) => {
                     note_place_mutation(arc.len(), Arc::strong_count(arc));
@@ -2410,6 +2455,7 @@ fn handle_method_call_with_self_update_inner(
                             super::super::interpreter_method::collections::eval_fill_span_args(
                                 args, env, functions, classes, enums, impl_methods,
                             )?;
+                        let value = crate::interpreter::coerce_to_named_list_element(env, obj_name, false, value);
                         if let Some(Value::Array(arc)) = env.get_mut(obj_name) {
                             let written = super::super::interpreter_method::collections::array_fill_span(
                                 Arc::make_mut(arc),
@@ -2591,6 +2637,7 @@ fn handle_method_call_with_self_update_inner(
                             super::super::interpreter_method::collections::eval_fill_span_args(
                                 args, env, functions, classes, enums, impl_methods,
                             )?;
+                        let value = crate::interpreter::coerce_to_named_list_element(env, obj_name, false, value);
                         if let Some(Value::ByteArray(arc)) = env.get_mut(obj_name) {
                             let written = super::super::interpreter_method::collections::byte_array_fill_span(
                                 Arc::make_mut(arc),
@@ -3996,5 +4043,28 @@ mod array_set_kernel_tests {
             assert_eq!(r.unwrap(), Some(Value::Bool(false)), "index {raw} must report false");
             assert_eq!(v, ints(&[1, 2, 3]));
         }
+    }
+
+    #[test]
+    fn byte_array_set_and_fill_span_truncate_wide_integers_in_place() {
+        let mut bytes = vec![3u8, 1, 2];
+        let (res, widened) =
+            apply_byte_array_mutation_in_place("set", &mut bytes, None, Some(0usize), Some(Value::Int(300))).unwrap();
+        assert_eq!(res, Some(Value::Bool(true)));
+        assert!(widened.is_none());
+        assert_eq!(bytes, vec![44u8, 1, 2]);
+
+        let filled = crate::interpreter::interpreter_method::collections::byte_array_fill_span(
+            &mut bytes,
+            1,
+            2,
+            &Value::Int(300),
+        )
+        .unwrap();
+        assert!(matches!(
+            filled,
+            crate::interpreter::interpreter_method::collections::ByteSpanWrite::InPlace(2)
+        ));
+        assert_eq!(bytes, vec![44u8, 44, 44]);
     }
 }

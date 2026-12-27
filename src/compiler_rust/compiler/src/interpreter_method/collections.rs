@@ -297,8 +297,8 @@ pub(crate) fn byte_array_fill_span(
     fill_span_range_check(dst.len(), dst_off, count)?;
     let (d, n) = (dst_off as usize, count as usize);
     let byte = match value {
-        Value::UInt { value, width: 8 } => u8::try_from(*value).ok(),
-        Value::Int(value) => u8::try_from(*value).ok(),
+        Value::UInt { value, .. } => Some(*value as u8),
+        Value::Int(value) => Some(*value as u8),
         _ => None,
     };
     match byte {

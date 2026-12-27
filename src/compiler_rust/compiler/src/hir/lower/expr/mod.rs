@@ -3972,11 +3972,32 @@ impl Lowerer {
             }
         }
 
-        if matches!((method, hir_args.len()), ("push" | "append", 1) | ("insert", 2)) {
+        if matches!(
+            (method, hir_args.len()),
+            ("push" | "append", 1) | ("insert" | "set", 2) | ("fill_span", 3)
+        ) {
             if let Some(HirType::Array { element, .. }) = self.module.types.get(receiver.ty).cloned() {
                 let item = hir_args.remove(hir_args.len() - 1);
                 let item = self.narrowed_value_for_slot(item, element, ctx);
-                self.census_option_slot(element, &item, &format!("element of `{method}`"), ctx);
+                let item = if matches!(
+                    element,
+                    TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::U8 | TypeId::U16 | TypeId::U32
+                ) && item.ty != element
+                    && Self::is_numeric_type_id(item.ty)
+                {
+                    HirExpr {
+                        kind: HirExprKind::Cast {
+                            expr: Box::new(item),
+                            target: element,
+                        },
+                        ty: element,
+                    }
+                } else {
+                    item
+                };
+                if matches!(method, "push" | "append" | "insert") {
+                    self.census_option_slot(element, &item, &format!("element of `{method}`"), ctx);
+                }
                 hir_args.push(item);
             }
         }

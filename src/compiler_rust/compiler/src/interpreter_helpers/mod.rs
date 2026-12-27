@@ -21,8 +21,11 @@ pub(crate) use method_dispatch::{
     build_method_missing_args, call_method_on_value, find_and_exec_method, try_method_missing,
 };
 
-pub(crate) use collections::range_object_values;
-pub(crate) use objects::{create_range_object, create_range_object_opt, create_range_object_step, spawn_actor_with_expr};
+pub(crate) use collections::{range_fields_values, range_object_values};
+pub(crate) use objects::{
+    create_range_object, create_range_object_opt, create_range_object_step, create_range_object_values,
+    spawn_actor_with_expr,
+};
 
 pub(crate) use lambda_body::{bind_lambda_params, eval_lambda_body};
 

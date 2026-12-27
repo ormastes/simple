@@ -397,15 +397,45 @@ fn try_dunder_unaryop(
     None
 }
 
-/// Equality between a 64-bit `Value::UInt` and a NEGATIVE `Value::Int`.
+/// True when `expr` is an unsuffixed integer literal above `i64::MAX`, which
+/// the lexer encodes as a negative `Expr::Integer(n)` (negative source literals
+/// parse as `Expr::Unary { op: UnaryOp::Neg, .. }`).
+pub(crate) fn is_high_bit_unsuffixed_int_literal(expr: &Expr) -> bool {
+    matches!(expr, Expr::Integer(n) if *n < 0)
+}
+
+/// Equality between a 64-bit `Value::UInt` and a NEGATIVE `Value::Int`
+/// produced specifically by an unsuffixed literal above `i64::MAX`.
 ///
 /// An unsuffixed literal above `i64::MAX` (`0xFFFF_FFFF_FFFF_FFF0`) lexes to
-/// its 64-bit pattern stored as a negative `i64`, so `u64_field == 0xFFFF...`
-/// compared `UInt` against `Int(-16)` and was always false, while the JIT and
-/// native lanes compare the machine words and say true
-/// (interp_u64_above_i64_max_signed_compare_and_print_2026-11-03). Compare
-/// the bit patterns for exactly that shape, as the compiled lanes do; every
-/// other pair keeps `Value` equality.
+/// its 64-bit pattern stored as a negative `Expr::Integer(-16)`, so
+/// `u64_field == 0xFFFF...` compares the bit patterns as compiled lanes do
+/// (interp_u64_above_i64_max_signed_compare_and_print_2026-11-03). A signed
+/// `i64` variable or expression (`val n: i64 = 0 - 1; n == u64_max`) is NOT an
+/// unsuffixed high-bit literal and must compare mathematically (`false`).
+pub(crate) fn uint64_literal_word_eq(
+    left_expr: &Expr,
+    left: &Value,
+    right_expr: &Expr,
+    right: &Value,
+) -> Option<bool> {
+    match (left, right) {
+        (Value::UInt { value, width: 64 }, Value::Int(i))
+            if *i < 0 && is_high_bit_unsuffixed_int_literal(right_expr) =>
+        {
+            Some(*value == *i as u64)
+        }
+        (Value::Int(i), Value::UInt { value, width: 64 })
+            if *i < 0 && is_high_bit_unsuffixed_int_literal(left_expr) =>
+        {
+            Some(*value == *i as u64)
+        }
+        _ => None,
+    }
+}
+
+/// Equality between a 64-bit `Value::UInt` and a NEGATIVE `Value::Int`
+/// (value-only helper for explicit high-bit literal matcher checks).
 pub(crate) fn uint64_word_eq(left: &Value, right: &Value) -> Option<bool> {
     match (left, right) {
         (Value::UInt { value, width: 64 }, Value::Int(i)) | (Value::Int(i), Value::UInt { value, width: 64 })
@@ -1416,7 +1446,7 @@ pub(super) fn eval_op_expr(
                     // them so `opt == nil` works whether `opt` is a bare nil or a
                     // function-returned Option::None. Checked before __eq__ so a
                     // user enum's operator overload can't shadow nil semantics.
-                    if let Some(eq) = uint64_word_eq(&left_val, &right_val) {
+                    if let Some(eq) = uint64_literal_word_eq(left, &left_val, right, &right_val) {
                         Ok(Value::Bool(eq))
                     } else if left_val.is_nil_like() || right_val.is_nil_like() {
                         Ok(Value::Bool(left_val.is_nil_like() && right_val.is_nil_like()))
@@ -1442,7 +1472,7 @@ pub(super) fn eval_op_expr(
                 }
                 BinOp::NotEq => {
                     // See BinOp::Eq above: nil literal and Option::None compare equal.
-                    if let Some(eq) = uint64_word_eq(&left_val, &right_val) {
+                    if let Some(eq) = uint64_literal_word_eq(left, &left_val, right, &right_val) {
                         Ok(Value::Bool(!eq))
                     } else if left_val.is_nil_like() || right_val.is_nil_like() {
                         Ok(Value::Bool(!(left_val.is_nil_like() && right_val.is_nil_like())))
@@ -2831,5 +2861,93 @@ fn probe() -> i64:
 main = probe()
 ";
         assert_eq!(run_main(src), 7);
+    }
+
+    #[test]
+    fn u64_high_bit_range_and_mixed_i64_equality_are_unsigned() {
+        let src = "\
+fn probe() -> i64:
+    var r = 0
+    val a: u64 = 18446744073709551615u64
+    val b: u64 = 10u64
+    if min(a, b) == 10u64 and max(a, b) == a:
+        r = r + 1
+    var from_top = 0
+    for i in a..3u64:
+        from_top = from_top + 1
+    if from_top == 0:
+        r = r + 2
+    var to_top = 0
+    for i in (a - 2u64)..a:
+        to_top = to_top + 1
+    if to_top == 2:
+        r = r + 4
+    var inc_top = 0
+    for i in (a - 2u64)..=a:
+        inc_top = inc_top + 1
+    if inc_top == 3:
+        r = r + 8
+    val n: i64 = 0 - 1
+    if not (n == a) and (n != a):
+        r = r + 16
+    if not (-1 == a) and (-1 != a):
+        r = r + 32
+    if a == 0xFFFF_FFFF_FFFF_FFFF:
+        r = r + 64
+    var lit_top = 0
+    for i in 18446744073709551615u64..3u64:
+        lit_top = lit_top + 1
+    if lit_top == 0:
+        r = r + 128
+    r
+main = probe()
+";
+        assert_eq!(run_main(src), 255);
+    }
+
+    #[test]
+    fn u8_into_i64_list_and_narrow_array_fill_span_coerce_elements() {
+        let src = "\
+struct BoxI64:
+    xs: [i64]
+class HolderI64:
+    xs: [i64]
+fn probe() -> i64:
+    var r = 0
+    var xs: [i64] = []
+    xs.push(200u8)
+    if xs[0] + 100 == 300:
+        r = r + 1
+    var ys: [i64] = [1]
+    ys.insert(0, 200u8)
+    if ys[0] + 100 == 300:
+        r = r + 2
+    var zs: [i64] = [1]
+    zs[0] = 200u8
+    if zs[0] + 100 == 300:
+        r = r + 4
+    var fs: [i64] = [1]
+    fs.fill_span(0, 1, 200u8)
+    if fs[0] + 100 == 300:
+        r = r + 8
+    var bx = BoxI64(xs: [1])
+    bx.xs.push(200u8)
+    bx.xs.fill_span(0, 1, 200u8)
+    if bx.xs[0] + 100 == 300 and bx.xs[1] + 100 == 300:
+        r = r + 16
+    var h = HolderI64(xs: [1])
+    h.xs.push(200u8)
+    h.xs.fill_span(0, 1, 200u8)
+    if h.xs[0] + 100 == 300 and h.xs[1] + 100 == 300:
+        r = r + 32
+    var bytes: [u8] = [1, 2]
+    val n: i64 = 300
+    bytes.fill_span(0, 1, n)
+    if (bytes[0] as i64) == 44:
+        r = r + 64
+    r
+main = probe()
+";
+        assert_eq!(run_main(src), 127);
     }
 }

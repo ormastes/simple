@@ -4222,9 +4222,7 @@ impl Value {
         }
         let l = self.unwrap_option_payload();
         let r = other.unwrap_option_payload();
-        if let Some(eq) =
-            crate::interpreter::uint64_word_eq(l, r).or_else(|| crate::interpreter::numeric_float_equality(l, r))
-        {
+        if let Some(eq) = crate::interpreter::numeric_float_equality(l, r) {
             return eq;
         }
         l == r

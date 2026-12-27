@@ -38,12 +38,18 @@ pub(crate) fn create_range_object_step(start: i64, end: i64, bound: RangeBound, 
 /// Missing start defaults to 0 at indexing time.
 /// Missing end defaults to collection length at indexing time.
 pub(crate) fn create_range_object_opt(start: Option<i64>, end: Option<i64>, bound: RangeBound) -> Value {
+    create_range_object_values(start.map(Value::Int), end.map(Value::Int), bound)
+}
+
+/// Create a range object preserving unsigned integer endpoints (`Value::UInt`)
+/// so `u64` bounds above `i64::MAX` are not reinterpreted as negative `i64`.
+pub(crate) fn create_range_object_values(start: Option<Value>, end: Option<Value>, bound: RangeBound) -> Value {
     let mut fields = HashMap::new();
     if let Some(s) = start {
-        fields.insert("start".into(), Value::Int(s));
+        fields.insert("start".into(), s);
     }
     if let Some(e) = end {
-        fields.insert("end".into(), Value::Int(e));
+        fields.insert("end".into(), e);
     }
     fields.insert("inclusive".into(), Value::Bool(bound.is_inclusive()));
     Value::Object {
