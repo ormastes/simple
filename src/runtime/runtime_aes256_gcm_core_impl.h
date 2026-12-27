@@ -22,11 +22,108 @@
  * Define SPL_AES_GCM_PORTABLE_ONLY where vector registers may not be used
  * (kernel code). It is implied when the compiler targets a CPU without them.
  */
-#ifndef SPL_RUNTIME_AES256_GCM_CORE_IMPL_H
+/* Define SPL_AES_SBOX_ONLY before including this header to pull in only the
+ * table-free constant-time Boyar-Peralta bitsliced AES S-box helpers without
+ * the AES-256-GCM implementation. */
+#ifndef SPL_RUNTIME_AES_SBOX_DEFINED
+#define SPL_RUNTIME_AES_SBOX_DEFINED
+
+#include <stdint.h>
+
+/* 8x8 bit transpose of each byte column: bytes of q[0..7] <-> bit planes. */
+static inline void spl_aes_bs_transpose(uint64_t q[8]) {
+    static const uint64_t mask[3] = {0x5555555555555555ull, 0x3333333333333333ull, 0x0f0f0f0f0f0f0f0full};
+    for (int level = 0; level < 3; level++) {
+        int step = 1 << level;
+        for (int i = 0; i < 8; i++) {
+            if (i & step) continue;
+            uint64_t t = ((q[i] >> step) ^ q[i + step]) & mask[level];
+            q[i + step] ^= t;
+            q[i] ^= t << step;
+        }
+    }
+}
+
+/* The AES S-box as a circuit of Boyar and Peralta, "A depth-16 circuit for the
+ * AES S-box" (IACR ePrint 2011/332). x0 and s0 are the most significant bits. */
+static inline void spl_aes_bs_sbox(uint64_t q[8]) {
+    uint64_t x0 = q[7], x1 = q[6], x2 = q[5], x3 = q[4], x4 = q[3], x5 = q[2], x6 = q[1], x7 = q[0];
+
+    uint64_t y14 = x3 ^ x5, y13 = x0 ^ x6, y9 = x0 ^ x3, y8 = x0 ^ x5;
+    uint64_t t0 = x1 ^ x2, y1 = t0 ^ x7, y4 = y1 ^ x3, y12 = y13 ^ y14;
+    uint64_t y2 = y1 ^ x0, y5 = y1 ^ x6, y3 = y5 ^ y8, t1 = x4 ^ y12;
+    uint64_t y15 = t1 ^ x5, y20 = t1 ^ x1, y6 = y15 ^ x7, y10 = y15 ^ t0;
+    uint64_t y11 = y20 ^ y9, y7 = x7 ^ y11, y17 = y10 ^ y11, y19 = y10 ^ y8;
+    uint64_t y16 = t0 ^ y11, y21 = y13 ^ y16, y18 = x0 ^ y16;
+
+    uint64_t t2 = y12 & y15, t4 = (y3 & y6) ^ t2, t6 = (y4 & x7) ^ t2;
+    uint64_t t7 = y13 & y16, t9 = (y5 & y1) ^ t7, t11 = (y2 & y7) ^ t7;
+    uint64_t t12 = y9 & y11, t14 = (y14 & y17) ^ t12, t16 = (y8 & y10) ^ t12;
+    uint64_t t21 = t4 ^ t14 ^ y20, t22 = t6 ^ t16 ^ y19, t23 = t9 ^ t14 ^ y21, t24 = t11 ^ t16 ^ y18;
+
+    uint64_t t25 = t21 ^ t22, t26 = t21 & t23, t27 = t24 ^ t26, t29 = (t25 & t27) ^ t22;
+    uint64_t t30 = t23 ^ t24, t31 = t22 ^ t26, t33 = (t31 & t30) ^ t24;
+    uint64_t t34 = t23 ^ t33, t35 = t27 ^ t33, t36 = t24 & t35, t37 = t36 ^ t34;
+    uint64_t t38 = t27 ^ t36, t39 = t29 & t38, t40 = t25 ^ t39;
+    uint64_t t41 = t40 ^ t37, t42 = t29 ^ t33, t43 = t29 ^ t40, t44 = t33 ^ t37, t45 = t42 ^ t41;
+
+    uint64_t z0 = t44 & y15, z1 = t37 & y6, z2 = t33 & x7, z3 = t43 & y16, z4 = t40 & y1, z5 = t29 & y7;
+    uint64_t z6 = t42 & y11, z7 = t45 & y17, z8 = t41 & y10, z9 = t44 & y12, z10 = t37 & y3, z11 = t33 & y4;
+    uint64_t z12 = t43 & y13, z13 = t40 & y5, z14 = t29 & y2, z15 = t42 & y9, z16 = t45 & y14, z17 = t41 & y8;
+
+    uint64_t t46 = z15 ^ z16, t47 = z10 ^ z11, t48 = z5 ^ z13, t49 = z9 ^ z10, t50 = z2 ^ z12, t51 = z2 ^ z5;
+    uint64_t t52 = z7 ^ z8, t53 = z0 ^ z3, t54 = z6 ^ z7, t55 = z16 ^ z17, t56 = z12 ^ t48, t57 = t50 ^ t53;
+    uint64_t t58 = z4 ^ t46, t59 = z3 ^ t54, t60 = t46 ^ t57, t61 = z14 ^ t57, t62 = t52 ^ t58, t63 = t49 ^ t58;
+    uint64_t t64 = z4 ^ t59, t65 = t61 ^ t62, t66 = z1 ^ t63, t67 = t64 ^ t65;
+
+    uint64_t s3 = t53 ^ t66;
+    q[7] = t59 ^ t63;
+    q[6] = t64 ^ ~s3;
+    q[5] = t55 ^ ~t67;
+    q[4] = s3;
+    q[3] = t51 ^ t66;
+    q[2] = t47 ^ t65;
+    q[1] = t56 ^ ~t62;
+    q[0] = t48 ^ ~t60;
+}
+
+/* Constant-time table-free AES SubBytes on a 16-byte state in place. */
+static inline void spl_aes_ct_sub_bytes16(uint8_t s[16]) {
+    uint64_t q[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (int i = 0; i < 8; i++) {
+        q[0] |= (uint64_t)s[i] << (8 * i);
+        q[1] |= (uint64_t)s[8 + i] << (8 * i);
+    }
+    spl_aes_bs_transpose(q);
+    spl_aes_bs_sbox(q);
+    spl_aes_bs_transpose(q);
+    for (int i = 0; i < 8; i++) {
+        s[i] = (uint8_t)(q[0] >> (8 * i));
+        s[8 + i] = (uint8_t)(q[1] >> (8 * i));
+    }
+}
+
+/* Constant-time table-free AES S-box on four bytes packed little-endian. */
+static inline uint32_t spl_aes_ct_sbox_word4(uint32_t w) {
+    uint64_t q[8] = {(uint64_t)w, 0, 0, 0, 0, 0, 0, 0};
+    spl_aes_bs_transpose(q);
+    spl_aes_bs_sbox(q);
+    spl_aes_bs_transpose(q);
+    return (uint32_t)q[0];
+}
+
+/* Branchless constant-time GF(2^8) doubling modulo x^8 + x^4 + x^3 + x + 1. */
+static inline uint8_t spl_aes_ct_xtime(uint8_t b) {
+    uint8_t hi_mask = (uint8_t)-(uint8_t)(b >> 7);
+    return (uint8_t)((uint8_t)(b << 1) ^ (uint8_t)(0x1Bu & hi_mask));
+}
+
+#endif /* SPL_RUNTIME_AES_SBOX_DEFINED */
+
+#if !defined(SPL_AES_SBOX_ONLY) && !defined(SPL_RUNTIME_AES256_GCM_CORE_IMPL_H)
 #define SPL_RUNTIME_AES256_GCM_CORE_IMPL_H
 
 #include <stddef.h>
-#include <stdint.h>
 
 #if !defined(SPL_AES_GCM_PORTABLE_ONLY)
 #  if (defined(__aarch64__) || defined(_M_ARM64)) && defined(__clang__) && defined(__ARM_NEON) && !defined(__AARCH64EB__) && \
@@ -118,20 +215,6 @@ static void spl_gcm_put_be64(uint8_t* p, uint64_t v) {
  * rotates the whole word.
  */
 
-/* 8x8 bit transpose of each byte column: bytes of q[0..7] <-> bit planes. */
-static void spl_aes_bs_transpose(uint64_t q[8]) {
-    static const uint64_t mask[3] = {0x5555555555555555ull, 0x3333333333333333ull, 0x0f0f0f0f0f0f0f0full};
-    for (int level = 0; level < 3; level++) {
-        int step = 1 << level;
-        for (int i = 0; i < 8; i++) {
-            if (i & step) continue;
-            uint64_t t = ((q[i] >> step) ^ q[i + step]) & mask[level];
-            q[i + step] ^= t;
-            q[i] ^= t << step;
-        }
-    }
-}
-
 /* Spread the four bytes of x to the even bytes of the result, and back. */
 static uint64_t spl_aes_bs_spread(uint32_t x) {
     uint64_t v = x;
@@ -163,49 +246,6 @@ static void spl_aes_bs_store(uint8_t blocks[64], uint64_t q[8]) {
         spl_gcm_put_le32(p + 8, spl_aes_bs_gather(q[b] >> 8));
         spl_gcm_put_le32(p + 12, spl_aes_bs_gather(q[b + 4] >> 8));
     }
-}
-
-/* The AES S-box as a circuit of Boyar and Peralta, "A depth-16 circuit for the
- * AES S-box" (IACR ePrint 2011/332). x0 and s0 are the most significant bits. */
-static void spl_aes_bs_sbox(uint64_t q[8]) {
-    uint64_t x0 = q[7], x1 = q[6], x2 = q[5], x3 = q[4], x4 = q[3], x5 = q[2], x6 = q[1], x7 = q[0];
-
-    uint64_t y14 = x3 ^ x5, y13 = x0 ^ x6, y9 = x0 ^ x3, y8 = x0 ^ x5;
-    uint64_t t0 = x1 ^ x2, y1 = t0 ^ x7, y4 = y1 ^ x3, y12 = y13 ^ y14;
-    uint64_t y2 = y1 ^ x0, y5 = y1 ^ x6, y3 = y5 ^ y8, t1 = x4 ^ y12;
-    uint64_t y15 = t1 ^ x5, y20 = t1 ^ x1, y6 = y15 ^ x7, y10 = y15 ^ t0;
-    uint64_t y11 = y20 ^ y9, y7 = x7 ^ y11, y17 = y10 ^ y11, y19 = y10 ^ y8;
-    uint64_t y16 = t0 ^ y11, y21 = y13 ^ y16, y18 = x0 ^ y16;
-
-    uint64_t t2 = y12 & y15, t4 = (y3 & y6) ^ t2, t6 = (y4 & x7) ^ t2;
-    uint64_t t7 = y13 & y16, t9 = (y5 & y1) ^ t7, t11 = (y2 & y7) ^ t7;
-    uint64_t t12 = y9 & y11, t14 = (y14 & y17) ^ t12, t16 = (y8 & y10) ^ t12;
-    uint64_t t21 = t4 ^ t14 ^ y20, t22 = t6 ^ t16 ^ y19, t23 = t9 ^ t14 ^ y21, t24 = t11 ^ t16 ^ y18;
-
-    uint64_t t25 = t21 ^ t22, t26 = t21 & t23, t27 = t24 ^ t26, t29 = (t25 & t27) ^ t22;
-    uint64_t t30 = t23 ^ t24, t31 = t22 ^ t26, t33 = (t31 & t30) ^ t24;
-    uint64_t t34 = t23 ^ t33, t35 = t27 ^ t33, t36 = t24 & t35, t37 = t36 ^ t34;
-    uint64_t t38 = t27 ^ t36, t39 = t29 & t38, t40 = t25 ^ t39;
-    uint64_t t41 = t40 ^ t37, t42 = t29 ^ t33, t43 = t29 ^ t40, t44 = t33 ^ t37, t45 = t42 ^ t41;
-
-    uint64_t z0 = t44 & y15, z1 = t37 & y6, z2 = t33 & x7, z3 = t43 & y16, z4 = t40 & y1, z5 = t29 & y7;
-    uint64_t z6 = t42 & y11, z7 = t45 & y17, z8 = t41 & y10, z9 = t44 & y12, z10 = t37 & y3, z11 = t33 & y4;
-    uint64_t z12 = t43 & y13, z13 = t40 & y5, z14 = t29 & y2, z15 = t42 & y9, z16 = t45 & y14, z17 = t41 & y8;
-
-    uint64_t t46 = z15 ^ z16, t47 = z10 ^ z11, t48 = z5 ^ z13, t49 = z9 ^ z10, t50 = z2 ^ z12, t51 = z2 ^ z5;
-    uint64_t t52 = z7 ^ z8, t53 = z0 ^ z3, t54 = z6 ^ z7, t55 = z16 ^ z17, t56 = z12 ^ t48, t57 = t50 ^ t53;
-    uint64_t t58 = z4 ^ t46, t59 = z3 ^ t54, t60 = t46 ^ t57, t61 = z14 ^ t57, t62 = t52 ^ t58, t63 = t49 ^ t58;
-    uint64_t t64 = z4 ^ t59, t65 = t61 ^ t62, t66 = z1 ^ t63, t67 = t64 ^ t65;
-
-    uint64_t s3 = t53 ^ t66;
-    q[7] = t59 ^ t63;
-    q[6] = t64 ^ ~s3;
-    q[5] = t55 ^ ~t67;
-    q[4] = s3;
-    q[3] = t51 ^ t66;
-    q[2] = t47 ^ t65;
-    q[1] = t56 ^ ~t62;
-    q[0] = t48 ^ ~t60;
 }
 
 static void spl_aes_bs_shift_rows(uint64_t q[8]) {

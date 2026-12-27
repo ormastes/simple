@@ -2639,6 +2639,23 @@ static inline void core_immortal_st_recent_forget(uintptr_t p) {
 }
 /* Set once any shard publishes a table or is frozen: cheap "registry empty" reject. */
 SPL_BSS_SECTION("spl_core_heap") static atomic_int rt_core_immortal_nonempty = 0;
+/* Lowest non-zero address ever registered in the immortal registry (0 = none).
+ * Replaces hardcoded 0x10000 floors for untagged text data pointers so low
+ * freestanding/32-bit heaps still recognize registered strings while hosted
+ * builds reject small integers above 64 KiB in one comparison. */
+SPL_BSS_SECTION("spl_core_heap") static _Atomic uintptr_t rt_core_immortal_min_addr = 0;
+
+static inline void rt_core_note_immortal_min_addr(uintptr_t p) {
+    if (!p) return;
+    uintptr_t cur = atomic_load_explicit(&rt_core_immortal_min_addr, memory_order_relaxed);
+    while (cur == 0 || p < cur) {
+        if (atomic_compare_exchange_weak_explicit(
+                &rt_core_immortal_min_addr, &cur, p,
+                memory_order_release, memory_order_relaxed)) {
+            break;
+        }
+    }
+}
 /* Shard 0's writer lock. Kept under the old name for the try-lock gate of the
  * dict scope-read view and for the fork selfchecks that hold it. */
 #define rt_core_immortal_registry_lock (rt_core_immortal_shards[0].lock)
@@ -3449,6 +3466,7 @@ static int rt_core_immortal_registry_resize(RtCoreImmortalShard* s, size_t new_c
 
 static int rt_core_register_immortal_ptr(void* ptr) {
     if (!ptr) return 0;
+    rt_core_note_immortal_min_addr((uintptr_t)ptr);
     RtCoreImmortalShard* s = core_immortal_shard((uintptr_t)ptr);
     core_immortal_shard_acquire(s);
     uintptr_t* frozen = atomic_load_explicit(&s->frozen, memory_order_relaxed);
@@ -4268,12 +4286,25 @@ static int rt_core_transient_plan_push(
  * registry membership is verified before the candidate header is read, so an
  * arbitrary aligned word is never dereferenced. Simple twin:
  * core_memory.spl transient_classify. */
-static int rt_core_transient_text_data_pointer(int64_t value, RtCoreTransientNode* node) {
+/* Candidate header pointer for an untagged RtCoreString.data word.
+ * Cheap rejects come first: misaligned words, values below offsetof(data),
+ * empty registry, or candidates below the lowest address ever registered.
+ * Callers MUST still verify registry membership before dereferencing. */
+static inline RtCoreString* rt_core_text_data_candidate(int64_t value) {
     const uint64_t data_off = offsetof(RtCoreString, data);
     uint64_t w = (uint64_t)value;
-    if ((w & (sizeof(uint64_t) - 1)) != 0 || w <= 0x10000 + data_off) return -1;
+    if ((w & (sizeof(uint64_t) - 1)) != 0 || w < data_off) return NULL;
+    uintptr_t min_addr = atomic_load_explicit(&rt_core_immortal_min_addr, memory_order_acquire);
+    if (min_addr == 0) return NULL;
+    uint64_t cand = w - data_off;
+    if (cand < (uint64_t)min_addr || cand > (uint64_t)UINTPTR_MAX) return NULL;
+    return (RtCoreString*)(uintptr_t)cand;
+}
+
+static int rt_core_transient_text_data_pointer(int64_t value, RtCoreTransientNode* node) {
+    RtCoreString* text = rt_core_text_data_candidate(value);
+    if (!text) return -1;
     if (!atomic_load_explicit(&rt_core_immortal_nonempty, memory_order_acquire)) return -1;
-    RtCoreString* text = (RtCoreString*)(uintptr_t)(w - data_off);
     if (!rt_core_is_registered_immortal_ptr(text) ||
             rt_core_registered_object_kind(text) != RT_VALUE_HEAP_STRING) {
         return -1;
@@ -5942,11 +5973,9 @@ int64_t rt_string_new_literal(const uint8_t* bytes, uint64_t len) {
  * cheap rejects, then registry membership BEFORE the header is read, so an
  * arbitrary pointer (e.g. a .rodata literal) is never dereferenced. */
 static RtCoreString* rt_core_string_from_data_pointer(int64_t value) {
-    const uint64_t data_off = offsetof(RtCoreString, data);
-    uint64_t w = (uint64_t)value;
-    if ((w & (sizeof(uint64_t) - 1)) != 0 || w <= 0x10000 + data_off) return NULL;
+    RtCoreString* s = rt_core_text_data_candidate(value);
+    if (!s) return NULL;
     if (!atomic_load_explicit(&rt_core_immortal_nonempty, memory_order_acquire)) return NULL;
-    RtCoreString* s = (RtCoreString*)(uintptr_t)(w - data_off);
     if (!rt_core_is_registered_immortal_ptr(s) ||
             rt_core_registered_object_kind(s) != RT_VALUE_HEAP_STRING) {
         return NULL;
@@ -5976,9 +6005,9 @@ static inline int rt_string_bytes_fast(int64_t value, const char** data, size_t*
 int64_t rt_string_len(int64_t string) {
     RtCoreString* s = rt_core_as_string(string);
     if (s) return (int64_t)s->len;
-    if (string < 0x10000) return -1;
     RtCoreString* owner = rt_core_string_from_data_pointer(string);
     if (owner) return (int64_t)owner->len;
+    if (string < 0x10000) return -1;
     return (int64_t)strlen((const char*)(uintptr_t)string);
 }
 
@@ -13153,9 +13182,8 @@ static int core_rc_find_root(int64_t value, RtCoreRcNode* node, uint32_t** rc_ou
         *rc_out = rc;
         return 1;
     }
-    const uint64_t data_off = offsetof(RtCoreString, data);
-    if ((w & (sizeof(uint64_t) - 1)) == 0 && w > 0x10000 + data_off) {
-        RtCoreString* s = (RtCoreString*)(uintptr_t)(w - data_off);
+    RtCoreString* s = rt_core_text_data_candidate(value);
+    if (s) {
         rc = core_rc_set_find(&rt_core_rc_table, (uintptr_t)s);
         if (rc && rt_core_is_registered_immortal_ptr(s) &&
                 rt_core_registered_object_kind(s) == RT_VALUE_HEAP_STRING) {
