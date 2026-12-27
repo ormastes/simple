@@ -5,6 +5,7 @@
 # so it works independently of sdn.spl.
 
 use common.ui.widget.{WidgetNode, UITree}
+use common.ui.chrome_layout.{HeaderSpec, HeaderItem, HeaderSlot, header_min_target_px}
 
 struct STFlatEntry:
     key: text
@@ -184,11 +185,179 @@ fn st_list_contains(lst: [text], item: text) -> bool:
     return false
 
 # =========================================================================
+# Section 3 Optional `presentation:` Block Parser & HeaderSpec Projection
+# =========================================================================
+
+@allow(primitive_api)  # reason: present flag mirrors optional SDN presentation: block presence
+pub struct SdnPresentationSpec:
+    present: bool
+    list_id: text
+    detail_id: text
+    header_tabs_id: text
+    header_search_id: text
+    header_action_ids: [text]
+    duplicate_error: text
+
+fn _parse_sdn_inline_list(raw: text) -> [text]:
+    var s = st_strip(raw)
+    if st_len(s) >= 2 and st_starts(s, "[") and st_ends(s, "]"):
+        s = st_strip(s[1:st_len(s) - 1])
+    if s == "":
+        return []
+    var out: [text] = []
+    for part in st_split(s, ","):
+        val clean = st_strip(part)
+        if clean != "":
+            out.push(clean)
+    out
+
+pub fn parse_presentation_spec_from_entries(entries: [STFlatEntry]) -> SdnPresentationSpec:
+    val list_id = st_flat_get(entries, "presentation.list")
+    val detail_id = st_flat_get(entries, "presentation.detail")
+    val tabs_id = st_flat_get(entries, "presentation.header.tabs")
+    val search_id = st_flat_get(entries, "presentation.header.search")
+    val actions_raw = st_flat_get(entries, "presentation.header.actions")
+    val action_ids = _parse_sdn_inline_list(actions_raw)
+    val has_any = (list_id != "" or detail_id != "" or tabs_id != "" or search_id != "" or action_ids.len() > 0)
+
+    var dup_err = ""
+    if list_id != "" and list_id == detail_id:
+        dup_err = "duplicate presentation ownership: {list_id}"
+    var seen: [text] = []
+    if tabs_id != "":
+        seen.push(tabs_id)
+    if search_id != "":
+        if st_list_contains(seen, search_id):
+            dup_err = "duplicate header ownership: {search_id}"
+        else:
+            seen.push(search_id)
+    for aid in action_ids:
+        if st_list_contains(seen, aid):
+            dup_err = "duplicate header ownership: {aid}"
+        else:
+            seen.push(aid)
+
+    SdnPresentationSpec(
+        present: has_any,
+        list_id: list_id,
+        detail_id: detail_id,
+        header_tabs_id: tabs_id,
+        header_search_id: search_id,
+        header_action_ids: action_ids,
+        duplicate_error: dup_err
+    )
+
+pub fn parse_presentation_spec(source: text) -> SdnPresentationSpec:
+    """Parse an optional Section 3 `presentation:` block from .ui.sdn source."""
+    parse_presentation_spec_from_entries(st_parse_to_flat(source))
+
+@allow(primitive_api)  # reason: touch/rtl booleans match HeaderSpec construction
+pub fn build_header_spec_from_presentation(
+    root: WidgetNode,
+    pres: SdnPresentationSpec,
+    title: text = "",
+    touch: bool = false,
+    rtl: bool = false,
+    platform: text = "linux"
+) -> Result<HeaderSpec, text>:
+    """Resolve presentation.header references against root once, rejecting duplicate
+    ownership or dangling widget IDs, and compile to a typed HeaderSpec."""
+    if pres.duplicate_error != "":
+        return Err(pres.duplicate_error)
+    val min_t = header_min_target_px(touch, platform)
+    var items: [HeaderItem] = []
+
+    if pres.header_tabs_id != "":
+        val found = root.find_by_id(pres.header_tabs_id)
+        match found:
+            case Some(node):
+                val lbl = if node.get_prop("label") != "": node.get_prop("label") else: "Tabs"
+                items.push(HeaderItem(
+                    id: node.id,
+                    slot: HeaderSlot.DocumentTabs,
+                    label: lbl,
+                    action: if node.get_prop("action") != "": node.get_prop("action") else: "tabs.switch",
+                    preferred_width: 240,
+                    min_width: min_t,
+                    compact_width: min_t,
+                    priority: 90,
+                    collapsible: true,
+                    interactive: true,
+                    disabled: node.get_prop("disabled") == "true",
+                    focused: false,
+                    aria_label: lbl
+                ))
+            case None:
+                return Err("missing presentation.header.tabs widget: {pres.header_tabs_id}")
+
+    if pres.header_search_id != "":
+        val found = root.find_by_id(pres.header_search_id)
+        match found:
+            case Some(node):
+                val lbl = if node.get_prop("placeholder") != "": node.get_prop("placeholder") elif node.get_prop("label") != "": node.get_prop("label") else: "Find"
+                items.push(HeaderItem(
+                    id: node.id,
+                    slot: HeaderSlot.FlexibleField,
+                    label: lbl,
+                    action: if node.get_prop("action") != "": node.get_prop("action") else: "find.focus",
+                    preferred_width: 224,
+                    min_width: min_t,
+                    compact_width: min_t,
+                    priority: 70,
+                    collapsible: true,
+                    interactive: true,
+                    disabled: node.get_prop("disabled") == "true",
+                    focused: false,
+                    aria_label: lbl
+                ))
+            case None:
+                return Err("missing presentation.header.search widget: {pres.header_search_id}")
+
+    for aid in pres.header_action_ids:
+        val found = root.find_by_id(aid)
+        match found:
+            case Some(node):
+                val lbl = if node.get_prop("label") != "": node.get_prop("label") else: aid
+                val act = if node.get_prop("action") != "": node.get_prop("action") else: aid
+                items.push(HeaderItem(
+                    id: node.id,
+                    slot: HeaderSlot.TrailingAction,
+                    label: lbl,
+                    action: act,
+                    preferred_width: min_t,
+                    min_width: min_t,
+                    compact_width: min_t,
+                    priority: 80,
+                    collapsible: true,
+                    interactive: true,
+                    disabled: node.get_prop("disabled") == "true",
+                    focused: false,
+                    aria_label: lbl
+                ))
+            case None:
+                return Err("missing presentation.header.actions widget: {aid}")
+
+    Ok(HeaderSpec(
+        title: title,
+        items: items,
+        edge_pad: 8,
+        item_gap: 8,
+        min_drag_width: 64,
+        touch: touch,
+        rtl: rtl,
+        platform: platform
+    ))
+
+# =========================================================================
 # Public API
 # =========================================================================
 
 fn build_tree_from_source(source: text) -> Result<UITree, text>:
-    """Parse SDN source text and build a UITree."""
+    """Parse SDN source text and build a UITree, validating any optional `presentation:` block."""
+    val entries = st_parse_to_flat(source)
+    val pres = parse_presentation_spec_from_entries(entries)
+    if pres.duplicate_error != "":
+        return Err(pres.duplicate_error)
     return Ok(build_tree_from_source_unchecked(source))
 
 fn build_tree_from_source_unchecked(source: text) -> UITree:
@@ -196,7 +365,19 @@ fn build_tree_from_source_unchecked(source: text) -> UITree:
     val entries = st_parse_to_flat(source)
     val title = st_flat_get(entries, "app.title")
     val theme = st_flat_get(entries, "app.theme")
-    val root = build_widget_node(entries, "layout", 0)
+    var root = build_widget_node(entries, "layout", 0)
+    val pres = parse_presentation_spec_from_entries(entries)
+    if pres.present:
+        if pres.list_id != "":
+            root = root.set_prop("presentation_list_id", pres.list_id)
+        if pres.detail_id != "":
+            root = root.set_prop("presentation_detail_id", pres.detail_id)
+        if pres.header_tabs_id != "":
+            root = root.set_prop("presentation_header_tabs_id", pres.header_tabs_id)
+        if pres.header_search_id != "":
+            root = root.set_prop("presentation_header_search_id", pres.header_search_id)
+        if pres.header_action_ids.len() > 0:
+            root = root.set_prop("presentation_header_action_ids", pres.header_action_ids.join(","))
     var tree = UITree.new(root)
     if title != "":
         tree = tree.with_title(title)
