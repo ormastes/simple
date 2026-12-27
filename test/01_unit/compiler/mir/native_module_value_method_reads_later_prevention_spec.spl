@@ -1,0 +1,135 @@
+# @cover src/compiler/20.hir/module_initialization_order.spl
+# @cover src/compiler/50.mir/_MirLowering/module_lowering.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention for module initializer cycles and non-cycle function values
+
+Verifies:
+- Self-cycles through a function (`val P = f()` where `f` reads `P`) and cycles
+  through a method are rejected.
+- Lazy lambdas (`val F = \: LATE.len()`) and uncalled function-pointer bindings
+  (`val H = read_late`) do NOT trigger false-positive cycle errors.
+- Cross-module provider callback ordering (`module_initializers_by_need_in_module`)
+  places `LATE` before `TOTAL`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.hir.module_initialization_order.{hir_module_initializers_in_order, module_initializers_by_need_in_module, module_initializer_cycle_with_functions, module_initializer_cycle_in_module}
+use test.helpers.native_program_run.{native_program_output}
+
+describe "Module initializer cycle and callback prevention":
+    it "detects self-cycle and method cycle via module_initializer_cycle_with_functions":
+        step("Self-cycle through a function")
+        val self_src = """fn self_read() -> i64: P + 1
+val P = self_read()
+"""
+        val ast1 = parse_full_frontend(self_src, "modinit_self.spl", "modinit_self", Logger(level: 0))
+        var hl1 = HirLowering.with_filename("modinit_self.spl")
+        val hir1 = hl1.lower_module(ast1)
+        val c1 = module_initializer_cycle_with_functions(hir_module_initializers_in_order(hir1), hir1.functions.values())
+        expect(c1.is_some()).to_equal(true)
+
+        step("Method cycle between two module values")
+        val meth_src = """class Reader:
+    k: i64
+    fn read_q() -> i64: self.k + Q
+val R = Reader(k: 1)
+val P = R.read_q()
+val Q = P + 1
+"""
+        val ast2 = parse_full_frontend(meth_src, "modinit_mcyc.spl", "modinit_mcyc", Logger(level: 0))
+        var hl2 = HirLowering.with_filename("modinit_mcyc.spl")
+        val hir2 = hl2.lower_module(ast2)
+        val c2 = module_initializer_cycle_with_functions(hir_module_initializers_in_order(hir2), hir2.functions.values())
+        expect(c2.is_some()).to_equal(true)
+
+    it "orders cross-module provider callback dependencies via module_initializers_by_need_in_module":
+        val prov_src = r"""use entrycb.{read_late}
+pub fn call_back() -> i64:
+    read_late()
+"""
+        val entry_src = r"""use provcb.{call_back}
+pub fn read_late() -> i64:
+    LATE.len()
+val TOTAL = call_back()
+val LATE = [4, 5]
+"""
+        val sources = [
+            SourceFile(path: "provcb.spl", content: prov_src, module_name: "provcb"),
+            SourceFile(path: "entrycb.spl", content: entry_src, module_name: "entrycb")
+        ]
+        var mods: Dict<text, ParserModule> = {}
+        for s in sources:
+            mods[s.module_name] = parse_full_frontend(s.content, s.path, s.module_name, Logger(level: 0))
+        val surfaces = module_surfaces_from_modules(mods, sources).unwrap()
+        var hl_p = hirlowering_for_module("provcb.spl", surfaces)
+        val prov_hir = hl_p.lower_parser_module_unstub(mods["provcb"], false)
+        var hl_e = hirlowering_for_module("entrycb.spl", surfaces)
+        val entry_hir = hl_e.lower_parser_module_unstub(mods["entrycb"], true)
+        val items = hir_module_initializers_in_order(entry_hir)
+        val order = module_initializers_by_need_in_module(items, entry_hir, [prov_hir])
+        var late_pos = -1
+        var total_pos = -1
+        var idx = 0
+        for p in order.positions:
+            if items[p].name == "LATE":
+                late_pos = idx
+            if items[p].name == "TOTAL":
+                total_pos = idx
+            idx = idx + 1
+        expect(late_pos).to_be_greater_than(-1)
+        expect(total_pos).to_be_greater_than(-1)
+        expect(late_pos).to_be_less_than(total_pos)
+
+    it "does not false-flag an uncalled foreign function pointer as a cycle":
+        val prov_src = r"""use entryfp.{read_q}
+pub fn foreign_cb() -> i64:
+    read_q()
+"""
+        val entry_src = r"""use provfp.{foreign_cb}
+pub fn read_q() -> i64:
+    Q.len()
+var CB: fn() -> i64 = foreign_cb
+val Q = [1, 2, 3]
+"""
+        val sources = [
+            SourceFile(path: "provfp.spl", content: prov_src, module_name: "provfp"),
+            SourceFile(path: "entryfp.spl", content: entry_src, module_name: "entryfp")
+        ]
+        var mods: Dict<text, ParserModule> = {}
+        for s in sources:
+            mods[s.module_name] = parse_full_frontend(s.content, s.path, s.module_name, Logger(level: 0))
+        val surfaces = module_surfaces_from_modules(mods, sources).unwrap()
+        var hl_p = hirlowering_for_module("provfp.spl", surfaces)
+        val prov_hir = hl_p.lower_parser_module_unstub(mods["provfp"], false)
+        var hl_e = hirlowering_for_module("entryfp.spl", surfaces)
+        val entry_hir = hl_e.lower_parser_module_unstub(mods["entryfp"], true)
+        val items = hir_module_initializers_in_order(entry_hir)
+        val cyc = module_initializer_cycle_in_module(items, entry_hir, [prov_hir])
+        expect(cyc.is_none()).to_equal(true)
+
+    if host_os() != "linux":
+        skip("allows lazy lambdas and uncalled function pointers natively", "the link line uses Linux linker flags")
+    else:
+        it "does not false-error on lazy lambda or uncalled function-pointer bindings":
+            val src = r"""fn read_q() -> i64:
+    Q.len()
+var LAZY: fn() -> i64 = \: Q.len()
+var FN_PTR: fn() -> i64 = read_q
+val Q = [1, 2, 3]
+fn main():
+    val a = LAZY()
+    val b = FN_PTR()
+    print "{a}|{b}"
+"""
+            expect(native_program_output(src, "modinit_lazy_fn_prev")).to_equal("3|3\n")

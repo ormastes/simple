@@ -1,0 +1,72 @@
+# @cover src/compiler/50.mir/_MirLowering/module_lowering.spl
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention for dict-backed generic class compound T arguments
+
+Verifies `f64`, `bool`, `i32`, `text`, nested `(i64, Result<T, text>)`,
+`[(i64, T)]`, `Cell<T>` field reads returning `(i64, T)`, and that the caller's
+original tuple / Result / Cell values are never mutated by the copy-and-encode walk.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+describe "Generic dict-class compound T arguments, native prevention":
+    if host_os() != "linux":
+        skip("encodes f64, bool, nested composites, and preserves caller originals", "the link line uses Linux linker flags")
+    else:
+        it "preserves values across f64, bool, i32, Cell<T> read, and nested tuples":
+            step("Run native prevention test across scalar and nested compound T args")
+            val src = r"""class Cell<T>:
+    v: T
+
+class Opt<T>:
+    hash: Dict<i64, T>
+    fn pget(p: (i64, T)) -> T:
+        p.1
+    fn rget(r: Result<T, text>, d: T) -> T:
+        match r:
+            case Ok(v): v
+            case Err(_): d
+    fn mk_from_cell(c: Cell<T>) -> (i64, T):
+        (1, c.v)
+    fn nested(nr: (i64, Result<T, text>), d: T) -> T:
+        match nr.1:
+            case Ok(v): v
+            case Err(_): d
+    fn store_and_read(p: (i64, T)) -> (i64, T):
+        self.hash[9] = p.1
+        (p.0, self.hash[9])
+
+fn main():
+    val of: Opt<f64> = Opt(hash: {2: 2.5})
+    val pf = of.pget((1, 3.5))
+    val rf = of.rget(Ok(4.5), 0.5)
+    val cf: Cell<f64> = Cell(v: 6.5)
+    val mf = of.mk_from_cell(cf)
+    val nf = of.nested((7, Ok(8.5)), 0.5)
+    val sf = of.store_and_read((3, 9.5))
+
+    val ob: Opt<bool> = Opt(hash: {2: true})
+    val pb = ob.pget((1, true))
+    val rb = ob.rget(Ok(false), true)
+    val cb: Cell<bool> = Cell(v: true)
+    val mb = ob.mk_from_cell(cb)
+
+    val oi: Opt<i64> = Opt(hash: {2: 40})
+    val orig_p = (5, 40)
+    val orig_c: Cell<i64> = Cell(v: 77)
+    val si = oi.store_and_read(orig_p)
+    val ci = oi.mk_from_cell(orig_c)
+    val intact_p = orig_p.1
+    val intact_c = orig_c.v
+
+    print "{pf}|{rf}|{mf.1}|{nf}|{sf.0},{sf.1}|{pb}|{rb}|{mb.1}|{si.1}|{ci.1}|{intact_p}|{intact_c}"
+"""
+            expect(native_program_output(src, "dict_class_inner_t_arg_prev")).to_equal(
+                "3.5|4.5|6.5|8.5|3,9.5|true|false|true|40|77|40|77\n"
+            )

@@ -1,6 +1,6 @@
 # Native: a store into an array field never releases the replaced array
 
-**Status:** open
+**Status:** fixed
 **Severity:** P1, memory grows without bound
 **Found:** 2026-12-24 while repairing `native_list_field_store_leaks_copy_and_replaced_list_2026-12-24`
 

@@ -4235,6 +4235,8 @@ impl MirLowering:
                 self.warn_element_alias_write_v1(target)
                 self.note_container_write_v1(target, target.span.line)
                 # A `T?` record receiver stores into the record, not its Option box.
+                val pre_field_call_local = self.last_plain_struct_call_local
+                val pre_field_call_name = self.last_plain_struct_call_name
                 val receiver: LocalId = if pre_place_kind == 2:
                     pre_place_base
                 else:
@@ -4345,6 +4347,8 @@ impl MirLowering:
                     b_fmove.emit_move(fmove_local, assigned_field_value)
                     self.builder = b_fmove
                     store_value = fmove_local
+                if not op.?:
+                    self.maybe_free_replaced_array_field_v1(base, receiver, field, field_index, rhs_value, store_value, value_kind, pre_field_call_local, pre_field_call_name)
                 var b = self.builder
                 b.emit_set_field(mir_operand_copy(receiver), field_index, mir_operand_copy(store_value))
                 self.builder = b
@@ -6228,7 +6232,530 @@ impl MirLowering:
                     arg_local = self.option_record_argument_payload_v1(arg.value, arg_local, declared_param_type)
             case _:
                 arg_local = self.option_non_scalar_payload_argument_v1(arg.value, arg_local, declared_param_type)
+        if encode_erased_dict_opt:
+            var skip_compound_encode = false
+            match declared_param_type.kind:
+                case HirTypeKind.Any | HirTypeKind.TypeParam(_, _):
+                    skip_compound_encode = true
+                case HirTypeKind.Optional(opt_inner_enc):
+                    if self.hir_type_is_bare_type_param(opt_inner_enc):
+                        skip_compound_encode = true
+                case _: ()
+            if not skip_compound_encode and self.hir_type_mentions_type_param(declared_param_type, self.symbols):
+                val dict_bound = erased_callback_hir_bindings_swap_v1({})
+                val _restored_dict_bound = erased_callback_hir_bindings_swap_v1(dict_bound)
+                if dict_bound.len() > 0:
+                    arg_local = self.encode_erased_dict_arg_v1(arg_local, declared_param_type, dict_bound, [])
         arg_local
+
+    fn erased_bare_arg_needs_encode_v1(bound_t: HirType, mode: i64) -> bool:
+        """True when a bare `T` slot holding a concrete value needs tagging before
+        entering an `#erased-dict-class` method body.
+        mode 0: Result/Option/enum payload (int except u64, char, float, bool, text)
+        mode 1: Tuple element or erased-class field (all ints incl. u64, char, float, bool, text)
+        mode 2: Generic struct field (bare `T` is already stored tagged -> false)."""
+        if mode == 2:
+            return false
+        match bound_t.kind:
+            case HirTypeKind.Int(bits, signed):
+                if mode == 1: true else: bits != 64 or signed
+            case HirTypeKind.Char | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Str: true
+            case _: false
+
+    me erased_arg_needs_encode_v1(declared: HirType, bound: Dict<text, HirType>, visiting: [text], mode: i64) -> bool:
+        """Mirror of `erased_value_decodes_v1` for call-site arguments crossing
+        into an `#erased-dict-class` method."""
+        val param = self.erased_type_param_name_v1(declared)
+        if param != "":
+            return bound.has(param) and self.erased_bare_arg_needs_encode_v1(bound[param], mode)
+        match declared.kind:
+            case HirTypeKind.Optional(inner):
+                return self.erased_arg_needs_encode_v1(inner, bound, visiting, 0)
+            case HirTypeKind.Array(elem, _) | HirTypeKind.Slice(elem):
+                return self.erased_type_param_name_v1(elem) == "" and self.erased_arg_needs_encode_v1(elem, bound, visiting, 0)
+            case HirTypeKind.Dict(_, val_ty):
+                return self.erased_type_param_name_v1(val_ty) == "" and self.erased_arg_needs_encode_v1(val_ty, bound, visiting, 0)
+            case HirTypeKind.Result(ok_ty, err_ty):
+                return self.erased_arg_needs_encode_v1(ok_ty, bound, visiting, 0) or self.erased_arg_needs_encode_v1(err_ty, bound, visiting, 0)
+            case HirTypeKind.Tuple(elems):
+                for elem in elems:
+                    if self.erased_arg_needs_encode_v1(elem, bound, visiting, 1):
+                        return true
+                return false
+            case HirTypeKind.Named(_, args):
+                if args.len() == 0 or not self.hir_type_mentions_type_param(declared, self.symbols):
+                    return false
+                val owner = self.erased_record_owner_v1(declared)
+                if owner != "":
+                    if visiting.contains(owner):
+                        return false
+                    val record_bound = self.erased_class_bindings_v1(declared, bound)
+                    val field_mode = if self.is_class_erased_container_owner_v1(owner): 1 else: 2
+                    for field in self.erased_record_fields_v1(owner):
+                        if self.erased_arg_needs_encode_v1(field, record_bound, visiting + [owner], field_mode):
+                            return true
+                    return false
+                return self.erased_enum_decode_plan_v1(self.erased_enum_result_instance_v1(declared, bound), visiting).decodes()
+            case _:
+                false
+
+    me emit_erased_bare_arg_encode_word_v1(word: LocalId, bound_t: HirType, word_is_raw_i64: bool) -> LocalId:
+        """Encode one raw concrete `T` value into the tagged RuntimeValue i64 word
+        expected by an `#erased-dict-class` body."""
+        match bound_t.kind:
+            case HirTypeKind.Str:
+                if word_is_raw_i64:
+                    var b = self.builder
+                    val as_str = b.emit_bitcast(mir_operand_copy(word), self.bootstrap_text_type())
+                    self.builder = b
+                    return self.box_text_identity_v1(as_str, true)
+                return self.box_text_identity_v1(word, true)
+            case HirTypeKind.Float(bits):
+                if word_is_raw_i64:
+                    var b = self.builder
+                    val as_f = if bits == 32:
+                        val as_i32 = b.emit_cast(mir_operand_copy(word), MirType(kind: MirTypeKind.I32))
+                        b.emit_bitcast(mir_operand_copy(as_i32), MirType.f32())
+                    else:
+                        b.emit_bitcast(mir_operand_copy(word), MirType.f64())
+                    self.builder = b
+                    return self.box_runtime_generic_argument_v1(as_f)
+                return self.box_runtime_generic_argument_v1(word)
+            case HirTypeKind.Bool:
+                if word_is_raw_i64:
+                    var b = self.builder
+                    val as_bool = b.emit_cast(mir_operand_copy(word), MirType.bool())
+                    self.builder = b
+                    return self.box_runtime_generic_argument_v1(as_bool)
+                return self.box_runtime_generic_argument_v1(word)
+            case HirTypeKind.Int(64, false):
+                if word_is_raw_i64:
+                    var b = self.builder
+                    val as_u64 = b.emit_cast(mir_operand_copy(word), MirType(kind: MirTypeKind.U64))
+                    self.builder = b
+                    return self.box_runtime_generic_argument_v1(as_u64)
+                return self.box_runtime_generic_argument_v1(word)
+            case HirTypeKind.Int(bits, _):
+                if word_is_raw_i64 and bits < 64:
+                    var b = self.builder
+                    val as_int = b.emit_cast(mir_operand_copy(word), self.lower_type(bound_t))
+                    self.builder = b
+                    return self.box_runtime_generic_argument_v1(as_int)
+                return self.box_runtime_generic_argument_v1(word)
+            case HirTypeKind.Char:
+                return self.box_runtime_generic_argument_v1(word)
+            case _:
+                word
+
+    me encode_erased_dict_arg_v1(value: LocalId, declared: HirType, bound: Dict<text, HirType>, visiting: [text], mode: i64 = 0) -> LocalId:
+        """Copy-and-encode walk for compound arguments (`(i64, T)`, `Result<T, E>`,
+        `Cell<T>`, `[(i64, T)]`, `Dict<K, (i64, T)>`, `(i64, T)?`, etc.) passed to
+        an `#erased-dict-class` method. Mirror of `decode_erased_method_result_v1`
+        (`native_dict_class_method_argument_inner_t_raw_2026-12-26`)."""
+        val param = self.erased_type_param_name_v1(declared)
+        if param != "":
+            if not bound.has(param) or not self.erased_bare_arg_needs_encode_v1(bound[param], mode):
+                return value
+            val val_mir = self.local_mir_type_of(value) ?? MirType.i64()
+            val raw_i64 = val_mir.kind == MirTypeKind.I64
+            return self.emit_erased_bare_arg_encode_word_v1(value, bound[param], raw_i64)
+        match declared.kind:
+            case HirTypeKind.Tuple(elems):
+                if not self.erased_arg_needs_encode_v1(declared, bound, visiting, 1):
+                    return value
+                val orig_mir = self.local_mir_type_of(value)
+                var concrete_fields: [MirType] = []
+                var value_was_i64 = false
+                if val om = orig_mir:
+                    match om.kind:
+                        case MirTypeKind.Tuple(tf):
+                            if tf.len() == elems.len():
+                                concrete_fields = tf
+                        case MirTypeKind.I64:
+                            value_was_i64 = true
+                        case _: ()
+                if concrete_fields.len() != elems.len():
+                    concrete_fields = []
+                    for elem in elems:
+                        val inst_elem = self.erased_enum_result_instance_v1(elem, bound)
+                        concrete_fields.push(self.lower_type(inst_elem))
+                val concrete_shape = MirType(kind: MirTypeKind.Tuple(concrete_fields))
+                val base_tuple = if value_was_i64: self.recover_result_tuple_payload(value, concrete_shape) else: value
+                var operands: [MirOperand] = []
+                var out_fields: [MirType] = []
+                var idx = 0
+                while idx < elems.len():
+                    val elem: HirType = elems[idx]
+                    val fty: MirType = concrete_fields[idx]
+                    var g = self.builder
+                    var fw = g.emit_get_field(mir_operand_copy(base_tuple), idx, fty)
+                    self.builder = g
+                    val ep = self.erased_type_param_name_v1(elem)
+                    if ep != "" and bound.has(ep) and self.erased_bare_arg_needs_encode_v1(bound[ep], 1):
+                        val is_raw_i64 = fty.kind == MirTypeKind.I64 and bound[ep].kind != HirTypeKind.Int(64, true)
+                        fw = self.emit_erased_bare_arg_encode_word_v1(fw, bound[ep], is_raw_i64)
+                        out_fields.push(MirType.i64())
+                    elif self.erased_arg_needs_encode_v1(elem, bound, visiting, 1):
+                        fw = self.encode_erased_dict_arg_v1(fw, elem, bound, visiting, 1)
+                        out_fields.push(self.local_mir_type_of(fw) ?? fty)
+                    else:
+                        out_fields.push(fty)
+                    operands.push(mir_operand_copy(fw))
+                    idx = idx + 1
+                var a = self.builder
+                val out_shape = MirType(kind: MirTypeKind.Tuple(out_fields))
+                var rebuilt = a.emit_aggregate(AggregateKind.Tuple, operands, out_shape)
+                if value_was_i64:
+                    rebuilt = a.emit_bitcast(mir_operand_copy(rebuilt), MirType.i64())
+                self.builder = a
+                return rebuilt
+            case HirTypeKind.Result(ok_ty, err_ty):
+                val ok_enc = self.erased_arg_needs_encode_v1(ok_ty, bound, visiting, 0)
+                val err_enc = self.erased_arg_needs_encode_v1(err_ty, bound, visiting, 0)
+                if not ok_enc and not err_enc:
+                    return value
+                val result_id = self.enum_runtime_id("Result")
+                if result_id < 0:
+                    return value
+                val disc_fn = MirOperand(kind: MirOperandKind.Const(
+                    MirConstValue.Str("rt_enum_discriminant"),
+                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+                ), call_origin: MirCallOrigin.Runtime)
+                val payload_fn = MirOperand(kind: MirOperandKind.Const(
+                    MirConstValue.Str("rt_enum_payload"),
+                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+                ), call_origin: MirCallOrigin.Runtime)
+                val ctor_fn = MirOperand(kind: MirOperandKind.Const(
+                    MirConstValue.Str("rt_enum_new"),
+                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType(kind: MirTypeKind.I32), MirType(kind: MirTypeKind.I32), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+                ), call_origin: MirCallOrigin.Runtime)
+                var b = self.builder
+                val slot = b.emit_alloc(MirType.i64())
+                b.emit_store(mir_operand_copy(slot), mir_operand_copy(value))
+                val disc_call = b.emit_call(disc_fn, [mir_operand_copy(value)], MirType.i64())
+                if disc_call == None:
+                    self.builder = b
+                    return value
+                val zero = b.emit_const_int(0)
+                val is_ok = b.emit_binop(MirBinOp.Eq, mir_operand_copy(disc_call.unwrap()), mir_operand_copy(zero), MirType.bool())
+                val ok_block = b.new_block(Some("erased_dict_arg_res_ok"))
+                val err_block = b.new_block(Some("erased_dict_arg_res_err"))
+                val merge_block = b.new_block(Some("erased_dict_arg_res_merge"))
+                b.terminate_if(mir_operand_copy(is_ok), ok_block, err_block)
+                b.switch_to_block(ok_block)
+                if ok_enc:
+                    val ok_payload = b.emit_call(payload_fn, [mir_operand_copy(value)], MirType.i64())
+                    self.builder = b
+                    if val inner_ok = ok_payload:
+                        val enc_ok = self.encode_erased_dict_arg_v1(inner_ok, ok_ty, bound, visiting, 0)
+                        var bo = self.builder
+                        val ok_id_i32 = bo.new_temp(MirType(kind: MirTypeKind.I32))
+                        bo.emit_const(ok_id_i32, MirConstValue.Int(result_id), MirType(kind: MirTypeKind.I32))
+                        val ok_disc_i32 = bo.new_temp(MirType(kind: MirTypeKind.I32))
+                        bo.emit_const(ok_disc_i32, MirConstValue.Int(0), MirType(kind: MirTypeKind.I32))
+                        if val rebuilt_ok = bo.emit_call(ctor_fn, [mir_operand_copy(ok_id_i32), mir_operand_copy(ok_disc_i32), mir_operand_copy(enc_ok)], MirType.i64()):
+                            bo.emit_store(mir_operand_copy(slot), mir_operand_copy(rebuilt_ok))
+                        self.builder = bo
+                    b = self.builder
+                b.terminate_goto(merge_block)
+                b.switch_to_block(err_block)
+                if err_enc:
+                    val err_payload = b.emit_call(payload_fn, [mir_operand_copy(value)], MirType.i64())
+                    self.builder = b
+                    if val inner_err = err_payload:
+                        val enc_err = self.encode_erased_dict_arg_v1(inner_err, err_ty, bound, visiting, 0)
+                        var be = self.builder
+                        val err_id_i32 = be.new_temp(MirType(kind: MirTypeKind.I32))
+                        be.emit_const(err_id_i32, MirConstValue.Int(result_id), MirType(kind: MirTypeKind.I32))
+                        val err_disc_i32 = be.new_temp(MirType(kind: MirTypeKind.I32))
+                        be.emit_const(err_disc_i32, MirConstValue.Int(1), MirType(kind: MirTypeKind.I32))
+                        if val rebuilt_err = be.emit_call(ctor_fn, [mir_operand_copy(err_id_i32), mir_operand_copy(err_disc_i32), mir_operand_copy(enc_err)], MirType.i64()):
+                            be.emit_store(mir_operand_copy(slot), mir_operand_copy(rebuilt_err))
+                        self.builder = be
+                    b = self.builder
+                b.terminate_goto(merge_block)
+                b.switch_to_block(merge_block)
+                val merged = b.emit_load(mir_operand_copy(slot), MirType.i64())
+                self.builder = b
+                self.mark_runtime_value_local(merged.id)
+                return merged
+            case HirTypeKind.Optional(inner):
+                if not self.erased_arg_needs_encode_v1(inner, bound, visiting, 0):
+                    return value
+                val option_id = self.enum_runtime_id("Option")
+                if option_id < 0:
+                    return value
+                val is_some_fn = MirOperand(kind: MirOperandKind.Const(
+                    MirConstValue.Str("rt_is_some"),
+                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.bool(), is_variadic: false)))
+                ), call_origin: MirCallOrigin.Runtime)
+                val unwrap_fn = MirOperand(kind: MirOperandKind.Const(
+                    MirConstValue.Str("rt_unwrap_or_self"),
+                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+                ), call_origin: MirCallOrigin.Runtime)
+                val ctor_fn = MirOperand(kind: MirOperandKind.Const(
+                    MirConstValue.Str("rt_enum_new"),
+                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType(kind: MirTypeKind.I32), MirType(kind: MirTypeKind.I32), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+                ), call_origin: MirCallOrigin.Runtime)
+                var b = self.builder
+                val slot = b.emit_alloc(MirType.i64())
+                b.emit_store(mir_operand_copy(slot), mir_operand_copy(value))
+                val is_some = b.emit_call(is_some_fn, [mir_operand_copy(value)], MirType.bool())
+                if is_some == None:
+                    self.builder = b
+                    return value
+                val some_block = b.new_block(Some("erased_dict_arg_opt_some"))
+                val merge_block = b.new_block(Some("erased_dict_arg_opt_merge"))
+                b.terminate_if(mir_operand_copy(is_some.unwrap()), some_block, merge_block)
+                b.switch_to_block(some_block)
+                val payload = b.emit_call(unwrap_fn, [mir_operand_copy(value)], MirType.i64())
+                self.builder = b
+                if val inner_word = payload:
+                    val enc_inner = self.encode_erased_dict_arg_v1(inner_word, inner, bound, visiting, 0)
+                    var d = self.builder
+                    val id_i32 = d.new_temp(MirType(kind: MirTypeKind.I32))
+                    d.emit_const(id_i32, MirConstValue.Int(option_id), MirType(kind: MirTypeKind.I32))
+                    val disc_i32 = d.new_temp(MirType(kind: MirTypeKind.I32))
+                    d.emit_const(disc_i32, MirConstValue.Int(0), MirType(kind: MirTypeKind.I32))
+                    if val rebuilt = d.emit_call(ctor_fn, [mir_operand_copy(id_i32), mir_operand_copy(disc_i32), mir_operand_copy(enc_inner)], MirType.i64()):
+                        d.emit_store(mir_operand_copy(slot), mir_operand_copy(rebuilt))
+                    self.builder = d
+                var m = self.builder
+                m.terminate_goto(merge_block)
+                m.switch_to_block(merge_block)
+                val merged = m.emit_load(mir_operand_copy(slot), MirType.i64())
+                self.builder = m
+                self.option_value_locals[merged.id] = true
+                self.mark_runtime_value_local(merged.id)
+                return merged
+            case HirTypeKind.Array(elem_hir, _) | HirTypeKind.Slice(elem_hir):
+                if self.erased_type_param_name_v1(elem_hir) != "" or not self.erased_arg_needs_encode_v1(elem_hir, bound, visiting, 0):
+                    return value
+                val len_fn = MirOperand(kind: MirOperandKind.Const(
+                    MirConstValue.Str("rt_array_len"),
+                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+                ), call_origin: MirCallOrigin.Runtime)
+                val get_fn = MirOperand(kind: MirOperandKind.Const(
+                    MirConstValue.Str("rt_array_get"),
+                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64(), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+                ), call_origin: MirCallOrigin.Runtime)
+                val array_type = self.local_mir_type_of(value) ?? MirType(kind: MirTypeKind.Array(MirType.i64(), 0))
+                val new_fn = MirOperand(kind: MirOperandKind.Const(
+                    MirConstValue.Str("rt_array_new"),
+                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: array_type, is_variadic: false)))
+                ), call_origin: MirCallOrigin.Runtime)
+                val push_fn = MirOperand(kind: MirOperandKind.Const(
+                    MirConstValue.Str("rt_array_push"),
+                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.ptr(MirType.i64(), false), MirType.i64()], return_type: MirType(kind: MirTypeKind.I8), is_variadic: false)))
+                ), call_origin: MirCallOrigin.Runtime)
+                var b = self.builder
+                val len_call = b.emit_call(len_fn, [mir_operand_copy(value)], MirType.i64())
+                if len_call == None:
+                    self.builder = b
+                    return value
+                val len_local = len_call.unwrap()
+                val new_call = b.emit_call(new_fn, [mir_operand_copy(len_local)], array_type)
+                if new_call == None:
+                    self.builder = b
+                    return value
+                val fresh = new_call.unwrap()
+                val counter = b.new_local(None, MirType.i64(), LocalKind.Var)
+                val zero = b.emit_const_int(0)
+                b.emit_copy(counter, zero)
+                val cond_block = b.new_block(Some("erased_dict_arg_arr_cond"))
+                val body_block = b.new_block(Some("erased_dict_arg_arr_body"))
+                val exit_block = b.new_block(Some("erased_dict_arg_arr_exit"))
+                b.terminate_goto(cond_block)
+                b.switch_to_block(cond_block)
+                val more = b.emit_binop(MirBinOp.Lt, mir_operand_copy(counter), mir_operand_copy(len_local), MirType.bool())
+                b.terminate_if(mir_operand_copy(more), body_block, exit_block)
+                b.switch_to_block(body_block)
+                val got = b.emit_call(get_fn, [mir_operand_copy(value), mir_operand_copy(counter)], MirType.i64())
+                self.builder = b
+                if val elem_word = got:
+                    val enc_elem = self.encode_erased_dict_arg_v1(elem_word, elem_hir, bound, visiting, 0)
+                    var p = self.builder
+                    p.emit_call(push_fn, [mir_operand_copy(fresh), mir_operand_copy(enc_elem)], MirType(kind: MirTypeKind.I8))
+                    self.builder = p
+                var inc = self.builder
+                val one = inc.emit_const_int(1)
+                val next = inc.emit_binop(MirBinOp.Add, mir_operand_copy(counter), mir_operand_copy(one), MirType.i64())
+                inc.emit_copy(counter, next)
+                inc.terminate_goto(cond_block)
+                inc.switch_to_block(exit_block)
+                self.builder = inc
+                self.runtime_array_locals[fresh.id] = true
+                self.mark_runtime_value_local(fresh.id)
+                return fresh
+            case HirTypeKind.Dict(_, val_hir):
+                if self.erased_type_param_name_v1(val_hir) != "" or not self.erased_arg_needs_encode_v1(val_hir, bound, visiting, 0):
+                    return value
+                val unary_i64 = MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+                val binary_i64 = MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64(), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+                val keys_fn = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_dict_keys"), unary_i64), call_origin: MirCallOrigin.Runtime)
+                val len_fn = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_array_len"), unary_i64), call_origin: MirCallOrigin.Runtime)
+                val elem_fn = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_array_get"), binary_i64), call_origin: MirCallOrigin.Runtime)
+                val get_fn = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_dict_get"), binary_i64), call_origin: MirCallOrigin.Runtime)
+                val dict_type = self.local_mir_type_of(value) ?? MirType(kind: MirTypeKind.Dict(MirType.i64(), MirType.i64()))
+                val new_fn = MirOperand(kind: MirOperandKind.Const(
+                    MirConstValue.Str("rt_dict_new"),
+                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: dict_type, is_variadic: false)))
+                ), call_origin: MirCallOrigin.Runtime)
+                val set_fn = MirOperand(kind: MirOperandKind.Const(
+                    MirConstValue.Str("rt_dict_set"),
+                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64(), MirType.i64(), MirType.i64()], return_type: MirType(kind: MirTypeKind.I8), is_variadic: false)))
+                ), call_origin: MirCallOrigin.Runtime)
+                var b = self.builder
+                val keys_call = b.emit_call(keys_fn, [mir_operand_copy(value)], MirType.i64())
+                if keys_call == None:
+                    self.builder = b
+                    return value
+                val keys_local = keys_call.unwrap()
+                val len_call = b.emit_call(len_fn, [mir_operand_copy(keys_local)], MirType.i64())
+                if len_call == None:
+                    self.builder = b
+                    return value
+                val len_local = len_call.unwrap()
+                val new_call = b.emit_call(new_fn, [mir_operand_copy(len_local)], dict_type)
+                if new_call == None:
+                    self.builder = b
+                    return value
+                val fresh = new_call.unwrap()
+                val counter = b.new_local(None, MirType.i64(), LocalKind.Var)
+                val zero = b.emit_const_int(0)
+                b.emit_copy(counter, zero)
+                val cond_block = b.new_block(Some("erased_dict_arg_dict_cond"))
+                val body_block = b.new_block(Some("erased_dict_arg_dict_body"))
+                val exit_block = b.new_block(Some("erased_dict_arg_dict_exit"))
+                b.terminate_goto(cond_block)
+                b.switch_to_block(cond_block)
+                val more = b.emit_binop(MirBinOp.Lt, mir_operand_copy(counter), mir_operand_copy(len_local), MirType.bool())
+                b.terminate_if(mir_operand_copy(more), body_block, exit_block)
+                b.switch_to_block(body_block)
+                val key_got = b.emit_call(elem_fn, [mir_operand_copy(keys_local), mir_operand_copy(counter)], MirType.i64())
+                if val key_word = key_got:
+                    val value_got = b.emit_call(get_fn, [mir_operand_copy(value), mir_operand_copy(key_word)], MirType.i64())
+                    self.builder = b
+                    if val value_word = value_got:
+                        val enc_val = self.encode_erased_dict_arg_v1(value_word, val_hir, bound, visiting, 0)
+                        var p = self.builder
+                        p.emit_call(set_fn, [mir_operand_copy(fresh), mir_operand_copy(key_word), mir_operand_copy(enc_val)], MirType(kind: MirTypeKind.I8))
+                        self.builder = p
+                else:
+                    self.builder = b
+                var inc = self.builder
+                val one = inc.emit_const_int(1)
+                val next = inc.emit_binop(MirBinOp.Add, mir_operand_copy(counter), mir_operand_copy(one), MirType.i64())
+                inc.emit_copy(counter, next)
+                inc.terminate_goto(cond_block)
+                inc.switch_to_block(exit_block)
+                self.builder = inc
+                self.runtime_dict_locals[fresh.id] = true
+                self.mark_runtime_value_local(fresh.id)
+                return fresh
+            case HirTypeKind.Named(symbol, _):
+                val owner = self.erased_record_owner_v1(declared)
+                if owner != "":
+                    if visiting.contains(owner):
+                        return value
+                    val record_bound = self.erased_class_bindings_v1(declared, bound)
+                    val field_mode = if self.is_class_erased_container_owner_v1(owner): 1 else: 2
+                    val fields = self.erased_record_fields_v1(owner)
+                    var any_field = false
+                    for field in fields:
+                        if self.erased_arg_needs_encode_v1(field, record_bound, visiting + [owner], field_mode):
+                            any_field = true
+                    if not any_field:
+                        return value
+                    val canonical = self.canonical_mir_type_symbol(symbol)
+                    val shape = MirType(kind: MirTypeKind.Struct(canonical))
+                    val orig_mir = self.local_mir_type_of(value) ?? MirType.i64()
+                    val was_i64 = orig_mir.kind == MirTypeKind.I64
+                    val base = if was_i64: self.recover_result_tuple_payload(value, shape) else: value
+                    var operands: [MirOperand] = []
+                    var fi = 0
+                    while fi < fields.len():
+                        val f_hir: HirType = fields[fi]
+                        var g = self.builder
+                        var fw = g.emit_get_field(mir_operand_copy(base), fi, MirType.i64())
+                        self.builder = g
+                        if self.erased_arg_needs_encode_v1(f_hir, record_bound, visiting + [owner], field_mode):
+                            fw = self.encode_erased_dict_arg_v1(fw, f_hir, record_bound, visiting + [owner], field_mode)
+                        operands.push(mir_operand_copy(fw))
+                        fi = fi + 1
+                    var a = self.builder
+                    var rebuilt = a.emit_aggregate(AggregateKind.Struct(canonical), operands, shape)
+                    if was_i64:
+                        rebuilt = a.emit_bitcast(mir_operand_copy(rebuilt), MirType.i64())
+                    self.builder = a
+                    return rebuilt
+                # Generic user enum argument (`Hold<T>`)
+                val enum_inst = self.erased_enum_result_instance_v1(declared, bound)
+                val plan = self.erased_enum_decode_plan_v1(enum_inst, visiting, true)
+                if not plan.decodes():
+                    return value
+                val disc_fn = MirOperand(kind: MirOperandKind.Const(
+                    MirConstValue.Str("rt_enum_discriminant"),
+                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+                ), call_origin: MirCallOrigin.Runtime)
+                val payload_fn = MirOperand(kind: MirOperandKind.Const(
+                    MirConstValue.Str("rt_enum_payload"),
+                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+                ), call_origin: MirCallOrigin.Runtime)
+                var b = self.builder
+                val slot = b.emit_alloc(MirType.i64())
+                b.emit_store(mir_operand_copy(slot), mir_operand_copy(value))
+                val disc_word = b.emit_call(disc_fn, [mir_operand_copy(value)], MirType.i64())
+                if disc_word == None:
+                    self.builder = b
+                    return value
+                val merge_block = b.new_block(Some("erased_dict_arg_enum_merge"))
+                self.builder = b
+                var vi = 0
+                while vi < plan.variants.len():
+                    var vb = self.builder
+                    val disc_const = vb.emit_const_int(plan.discs[vi])
+                    val is_variant = vb.emit_binop(MirBinOp.Eq, mir_operand_copy(disc_word.unwrap()), mir_operand_copy(disc_const), MirType.bool())
+                    val enc_block = vb.new_block(Some("erased_dict_arg_enum_enc"))
+                    val next_block = vb.new_block(Some("erased_dict_arg_enum_next"))
+                    vb.terminate_if(mir_operand_copy(is_variant), enc_block, next_block)
+                    vb.switch_to_block(enc_block)
+                    val raw_payload = vb.emit_call(payload_fn, [mir_operand_copy(value)], MirType.i64())
+                    self.builder = vb
+                    if val raw_p = raw_payload:
+                        val v_kind = plan.kinds[vi]
+                        val v_nested: HirType = plan.nested[vi]
+                        var encoded = raw_p
+                        if v_kind == 0 or v_kind == 1 or v_kind == 2:
+                            val v_param = self.erased_type_param_name_v1(v_nested)
+                            if v_param != "" and plan.bound.has(v_param):
+                                encoded = self.emit_erased_bare_arg_encode_word_v1(raw_p, plan.bound[v_param], true)
+                        elif v_kind == 3:
+                            encoded = self.encode_erased_dict_arg_v1(raw_p, v_nested, plan.bound, visiting + [plan.enum_key], 0)
+                        var d = self.builder
+                        val id_local = d.emit_const_int(plan.enum_id)
+                        val disc_local = d.emit_const_int(plan.discs[vi])
+                        val ctor_fn = MirOperand(kind: MirOperandKind.Const(
+                            MirConstValue.Str(self.enum_constructor_symbol_v1(plan.enum_name, plan.variants[vi])),
+                            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64(), MirType.i64(), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+                        ), call_origin: MirCallOrigin.Runtime)
+                        if val rebuilt_e = d.emit_call(ctor_fn, [mir_operand_copy(id_local), mir_operand_copy(disc_local), mir_operand_copy(encoded)], MirType.i64()):
+                            d.emit_store(mir_operand_copy(slot), mir_operand_copy(rebuilt_e))
+                        self.builder = d
+                    var t = self.builder
+                    t.terminate_goto(merge_block)
+                    t.switch_to_block(next_block)
+                    self.builder = t
+                    vi = vi + 1
+                var m = self.builder
+                m.terminate_goto(merge_block)
+                m.switch_to_block(merge_block)
+                val merged = m.emit_load(mir_operand_copy(slot), MirType.i64())
+                self.builder = m
+                self.mark_runtime_value_local(merged.id)
+                return merged
+            case _:
+                value
 
     me prepare_mut_ref_primitive_expr_v1(expr: HirExpr, param_type: HirType, prelowered_local: LocalId?) -> MirMutRefArgPrepared:
         """Prepare stack-slot carrier and writeback metadata for `mut <primitive>`."""
