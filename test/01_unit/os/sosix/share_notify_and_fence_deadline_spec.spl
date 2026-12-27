@@ -1,0 +1,120 @@
+# @cover src/os/sosix/share_notify_provider.spl 80%
+# @cover src/os/sosix/host/display_surface_state.spl 80%
+use std.spec.{describe, it, expect}
+use os.sosix.share_notify_provider.{
+    sosix_share_provider_use_host_memory_notify,
+    sosix_share_provider_reset_defaults
+}
+use os.sosix.share.{
+    sosix_share_init,
+    sosix_queue_create,
+    sosix_queue_send,
+    sosix_queue_recv,
+    SOSIX_NO_DATASET,
+    SOSIX_NOTIFY_BIT_RECV,
+    SOSIX_NOTIFY_BIT_SEND
+}
+use os.sosix.queue_notify.{
+    sosix_queue_wait_recv,
+    sosix_queue_poll_recv_bits,
+    sosix_queue_poll_send_bits
+}
+use os.sosix.core.operation.{SosixOperationId}
+use os.sosix.core.capability_ref.{SosixCapabilityRef, SosixBufferRef}
+use os.sosix.host.service_contract.{
+    SOSIX_HOST_DISPLAY_PRESENT,
+    SosixDisplayRequest,
+    SosixDisplayCompletionKey
+}
+use os.sosix.host.display_surface_state.{
+    SosixFenceDeadlineNs,
+    SosixFenceNowNs,
+    sosix_display_surface_state_create,
+    sosix_display_surface_submit,
+    sosix_display_surface_resize,
+    sosix_display_surface_expire_oldest_inflight,
+    sosix_display_present_fence_pending,
+    sosix_display_present_fence_expire_deadline
+}
+
+fn _test_surface() -> SosixCapabilityRef:
+    SosixCapabilityRef(slot: 11, generation: 2)
+
+fn _test_req(seq: u64, deadline_ns: u64) -> SosixDisplayRequest:
+    SosixDisplayRequest(
+        operation: SosixOperationId(slot: seq as u32, generation: 1),
+        api_id: SOSIX_HOST_DISPLAY_PRESENT,
+        surface: _test_surface(),
+        surface_generation: 1,
+        frame_sequence: seq,
+        buffer: SosixBufferRef(slot: 3, generation: 1),
+        deadline_ns: deadline_ns
+    )
+
+fn _test_key(seq: u64) -> SosixDisplayCompletionKey:
+    SosixDisplayCompletionKey(
+        surface: _test_surface(),
+        surface_generation: 1,
+        frame_sequence: seq
+    )
+
+describe "SOSIX share notify provider (host memory backend)":
+    it "drives queue send, poll, wait, and recv without kernel table":
+        sosix_share_provider_use_host_memory_notify()
+        sosix_share_init()
+        val queue = sosix_queue_create(2u64, 16u64, 0)
+        expect(queue).to_be_greater_than(-1)
+        val q = queue as u64
+        expect(sosix_queue_send(q, [10u8, 20u8], SOSIX_NO_DATASET)).to_equal(2)
+        val recv_bits = sosix_queue_poll_recv_bits(q)
+        expect(recv_bits & SOSIX_NOTIFY_BIT_RECV).to_equal(SOSIX_NOTIFY_BIT_RECV)
+        expect(sosix_queue_poll_recv_bits(q)).to_equal(0u64)
+        expect(sosix_queue_send(q, [30u8], SOSIX_NO_DATASET)).to_equal(1)
+        expect(sosix_queue_wait_recv(q)).to_equal(0)
+        val msg = sosix_queue_recv(q)
+        expect(msg.status).to_equal(2)
+        val send_bits = sosix_queue_poll_send_bits(q)
+        expect(send_bits & SOSIX_NOTIFY_BIT_SEND).to_equal(SOSIX_NOTIFY_BIT_SEND)
+        sosix_share_provider_reset_defaults()
+
+describe "SOSIX display present fence deadline expiry":
+    it "rejects invalid deadline, early expiry, and idle surface":
+        val empty = sosix_display_surface_state_create(_test_surface(), 2).state
+        val idle = sosix_display_surface_expire_oldest_inflight(
+            empty, SosixFenceDeadlineNs(value: 100), SosixFenceNowNs(value: 200))
+        expect(idle.accepted).to_equal(false)
+        expect(idle.reason).to_equal("no-frame-inflight")
+
+        val inflight = sosix_display_surface_submit(empty, _test_req(1, 500)).state
+        val zero_dl = sosix_display_surface_expire_oldest_inflight(
+            inflight, SosixFenceDeadlineNs(value: 0), SosixFenceNowNs(value: 600))
+        expect(zero_dl.accepted).to_equal(false)
+        expect(zero_dl.reason).to_equal("invalid-fence-deadline")
+
+        val early = sosix_display_surface_expire_oldest_inflight(
+            inflight, SosixFenceDeadlineNs(value: 500), SosixFenceNowNs(value: 499))
+        expect(early.accepted).to_equal(false)
+        expect(early.reason).to_equal("present-fence-not-expired")
+
+    it "expires stale inflight fence at deadline and unblocks resize":
+        val empty = sosix_display_surface_state_create(_test_surface(), 1).state
+        val inflight = sosix_display_surface_submit(empty, _test_req(1, 500)).state
+        expect(sosix_display_surface_resize(inflight).reason).to_equal("resize-with-frames-inflight")
+
+        val fence = sosix_display_present_fence_pending(inflight, _test_key(1))
+        val expired = sosix_display_present_fence_expire_deadline(
+            fence, SosixFenceDeadlineNs(value: 500), SosixFenceNowNs(value: 500))
+        expect(expired.accepted).to_equal(true)
+        expect(expired.reason).to_equal("present-fence-timed-out")
+        expect(expired.fence.pending).to_equal(false)
+        expect(expired.fence.state.inflight_count).to_equal(0)
+        expect(expired.fence.state.oldest_inflight_sequence).to_equal(2)
+
+        val dup = sosix_display_present_fence_expire_deadline(
+            expired.fence, SosixFenceDeadlineNs(value: 500), SosixFenceNowNs(value: 600))
+        expect(dup.accepted).to_equal(false)
+        expect(dup.reason).to_equal("present-fence-already-completed")
+
+        val resized = sosix_display_surface_resize(expired.fence.state)
+        expect(resized.accepted).to_equal(true)
+        expect(resized.state.surface_generation).to_equal(2)
