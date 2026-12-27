@@ -1,6 +1,7 @@
 # Stage-2 candidate regressions at b5d93e48cd8 (test-runner trait dispatch; CLI MIR SIGSEGV)
 
 Date: 2026-11-14
+**Status:** open
 Lane: work/release-1.0.0-mcp-local (MSVC), receipt-authorized full run (cycle 24d)
 Baseline comparison: 189dabae8e3 (cycle 24b) — HIR fully green, MIR reached 79%
 (1832/3148) before the 48 GiB ceiling; see

@@ -1,6 +1,7 @@
 # Candidate-emitted HirTypeKind escapes codec and visitor (watcher_client, stage2 slim matrix)
 
 Date: 2026-11-14
+**Status:** open
 Lane: work/release-1.0.0-mcp-local (MSVC stage-2 bootstrap)
 Tips reproduced: 228560191e0 (cycle 16), ff993c1134d (cycle 17)
 
