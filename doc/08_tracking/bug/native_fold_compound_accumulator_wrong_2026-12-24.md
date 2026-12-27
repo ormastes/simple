@@ -1,6 +1,6 @@
 # Native: `fold` with a tuple, optional or dictionary accumulator gives wrong values
 
-Status: open. Severity: P1, silent wrong values or a crash.
+Status: CLOSED (2026-12-27). Severity: P1, silent wrong values or a crash.
 Found in review 157 on release/1.0.0, native LLVM, linux aarch64.
 
 | program | wanted | native |

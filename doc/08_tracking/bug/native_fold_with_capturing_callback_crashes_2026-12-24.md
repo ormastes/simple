@@ -1,6 +1,6 @@
 # Native: `fold` with a callback that uses an outer variable crashes
 
-**Status:** verification pending (needs a rebuilt Phase 3 binary)
+**Status:** CLOSED (2026-12-27)
 **Severity:** P1, crash
 **Found:** 2026-12-24 on release/1.0.0 (native LLVM, linux aarch64); review 136 saw the same bus error
 

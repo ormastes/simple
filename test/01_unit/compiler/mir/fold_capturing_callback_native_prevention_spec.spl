@@ -1,0 +1,64 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @req REQ-SSPEC-COMPILER
+"""
+Prevention spec for `native_fold_with_capturing_callback_crashes_2026-12-24`:
+Native `fold` invokes capturing callbacks with their closure environment across
+single/multi-variable captures, nested folds, slices, empty lists, and lifted
+word-ABI early-return callbacks without crashing or losing captured values.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val CAPTURING_SCALARS_AND_TEXT_SRC = r"""fn fold_with_params(xs: [i64], factor: i64, bias: i64) -> i64:
+    xs.fold(0, \acc, x: acc + x * factor + bias)
+
+fn main() -> i64:
+    val r_int = fold_with_params([1, 2, 3, 4], 10, 3)
+    val ufactor: u64 = 5u64
+    val r_u64 = [1u64, 2u64, 3u64].fold(100u64, \acc, x: acc + x * ufactor)
+    val fscale = 2.0
+    val fbias = 0.25
+    val r_f64 = [1.5, 2.5].fold(1.0, \acc, x: acc + x * fscale + fbias)
+    val left = "["
+    val right = "]"
+    val r_txt = ["a", "b", "c"].fold("", \acc, s: acc + left + s + right)
+    print "{r_int} {r_u64} {r_f64} {r_txt}"
+    0
+"""
+
+val NESTED_SLICE_EMPTY_RETURN_SRC = r"""fn main() -> i64:
+    val weight = 3
+    val grid: [[i64]] = [[1, 2], [3, 4]]
+    val nested = grid.fold(0, \outer_acc, row:
+        val row_len = row.len()
+        outer_acc + row.fold(0, \inner_acc, v: inner_acc + v * weight + row_len)
+    )
+    val base = [10, 20, 30, 40, 50]
+    val offset = 1
+    val sliced = base[1..4].fold(0, \acc, x: acc + x + offset)
+    val empty: [i64] = []
+    val on_empty = empty.fold(42, \acc, x: acc + x * weight)
+    val skip_val = 3
+    val mult = 10
+    val early_ret = [1, 2, 3, 4].fold(0, \acc, x:
+        if x == skip_val:
+            return acc
+        acc + x * mult
+    )
+    print "{nested} {sliced} {on_empty} {early_ret}"
+    0
+"""
+
+describe "native fold with capturing callbacks prevention":
+    if host_os() == "linux":
+        it "passes captured scalar and text environments accurately across i64, u64, f64, and text folds":
+            expect(native_program_output(CAPTURING_SCALARS_AND_TEXT_SRC, "fold_capture_prev_scalars")).to_equal(
+                "112 130 9.5 [a][b][c]\n"
+            )
+
+        it "handles nested capturing folds, slice folds, empty-list folds, and lifted early-return capturing folds":
+            expect(native_program_output(NESTED_SLICE_EMPTY_RETURN_SRC, "fold_capture_prev_nested")).to_equal(
+                "38 93 42 70\n"
+            )

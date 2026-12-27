@@ -1,6 +1,6 @@
 # `x = Some(v)` after a nil check is rejected for a module variable declared `T?`
 
-- Status: verification_pending (2026-12-24): fix landed on release; waits for the Stage 2 compiler-test gate to compile reverse_reference_facts.spl
+- Status: CLOSED (2026-12-27)
 - Severity: P1 (stops the Stage 2 compiler-test gate)
 - Found: 2026-12-24, macOS arm64, release/1.0.0 `2f27e95dcbb`. Not platform specific.
 

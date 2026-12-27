@@ -1,0 +1,97 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @req REQ-SSPEC-COMPILER
+"""
+Prevention spec for `native_list_callbacks_wrong_for_slices_and_f64_fold_2026-12-24`:
+Native `map`, `filter`, `any`, `all`, and `fold` preserve element types on slices
+of `[bool]`, `[f32]`, `[f64]`, `[text]`, and struct records, fold `[f64]` lists and
+slices without corrupting values into addresses, and accept named function callbacks.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val SLICE_HOF_CHAIN_SRC = r"""struct Entry:
+    id: i64
+    score: f64
+
+fn over_two(x: f32) -> bool:
+    x > 2.0
+
+fn main() -> i64:
+    val bs: [bool] = [false, true, false, true, false]
+    val bsl = bs[1..4]
+    val b_inv = bsl.map(\b: not b)
+    print "bool {b_inv[0]} {b_inv[1]} {b_inv[2]} {bsl.filter(\b: b).len()} {bsl.any(\b: not b)} {bsl.all(\b: b)}"
+
+    val f3s: [f32] = [1.0, 2.5, 4.0, 8.0]
+    val f3sl = f3s[1..3]
+    val f3m = f3sl.map(\x: x * 2.0)
+    print "f32 {f3m[0]} {f3m[1]} {f3sl.filter(\x: x > 3.0).len()} {f3s.filter(over_two).len()}"
+
+    val ts: [text] = ["skip", "hi", "there", "tail"]
+    val tsl = ts[1..3]
+    val tm = tsl.map(\s: s + "!")
+    print "text {tm.join(",")} {tsl.filter(\s: s.len() > 2).len()} {tsl.any(\s: s == "hi")} {tsl.all(\s: s.len() >= 2)}"
+
+    val es = [Entry(id: 1, score: 0.5), Entry(id: 2, score: 1.5), Entry(id: 3, score: 2.5), Entry(id: 4, score: 3.5)]
+    val esl = es[1..3]
+    val e_ids = esl.map(\e: e.id * 10)
+    val e_hi = esl.filter(\e: e.score > 2.0)
+    val e_sum = esl.fold(0.0, \acc, e: acc + e.score)
+    print "record {e_ids[0]} {e_ids[1]} {e_hi.len()} {e_hi[0].id} {e_sum}"
+    0
+"""
+
+val F64_FOLD_AND_NAMED_CALLBACKS_SRC = r"""fn add_f64(a: f64, x: f64) -> f64:
+    a + x
+
+fn add_i64(a: i64, x: i64) -> i64:
+    a + x
+
+fn over_three(x: f64) -> bool:
+    x > 3.0
+
+fn main() -> i64:
+    val fds: [f64] = [1.25, 2.5, 3.75, 5.0]
+    val f_all = fds.fold(10.0, \a, x: a + x)
+    val f_sl = fds[1..3].fold(0.0, \a, x: a + x * 2.0)
+    val f_named = fds.fold(0.5, add_f64)
+    val f_sl_named = fds[1..4].fold(0.0, add_f64)
+    val f_filt_named = fds.filter(over_three)
+    val f_sl_filt_named = fds[0..3].filter(over_three)
+    val f_empty_list: [f64] = []
+    val f_empty = f_empty_list.fold(7.25, \a, x: a + x)
+    val f_pred = "{fds[1..4].any(\x: x > 4.5)} {fds[1..4].all(\x: x >= 2.5)}"
+    val i_sl_named = [1, 2, 3, 4][1..3].fold(100, add_i64)
+    print "f64 {f_all} {f_sl} {f_named} {f_sl_named} {f_empty} | {f_pred}"
+    print "named {f_filt_named.len()} {f_filt_named[0]} {f_sl_filt_named.len()} {i_sl_named}"
+    0
+"""
+
+val NAMED_MAP_REFUSED_SRC = r"""fn bump_i64(x: i64) -> i64:
+    x + 10
+
+fn main() -> i64:
+    val xs: [i64] = [1, 2, 3]
+    val ys = xs.map(bump_i64)
+    print "{ys.len()}"
+    0
+"""
+
+describe "native slice callbacks and [f64] fold prevention":
+    if host_os() == "linux":
+        it "preserves element types for map, filter, any, all, and fold on slices of bool, f32, text, and structs":
+            expect(native_program_output(SLICE_HOF_CHAIN_SRC, "slice_callbacks_prev_chain")).to_equal(
+                "bool false true false 2 true false\nf32 5.0 8.0 1 3\ntext hi!,there! 1 true true\nrecord 20 30 1 3 4.0\n"
+            )
+
+        it "computes exact [f64] folds over lists and slices and supports named function callbacks on fold and filter":
+            expect(native_program_output(F64_FOLD_AND_NAMED_CALLBACKS_SRC, "slice_callbacks_prev_f64_named")).to_equal(
+                "f64 22.5 12.5 13.0 11.25 7.25 | true true\nnamed 2 3.75 1 105\n"
+            )
+
+        it "fails closed at compile time when map is passed a named function callback":
+            expect(native_program_output(NAMED_MAP_REFUSED_SRC, "slice_callbacks_prev_map_named_refused")).to_start_with(
+                "mir: unresolved method call: map"
+            )

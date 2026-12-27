@@ -1,6 +1,6 @@
 # Native: `(xs.last() as i64)` gives 0 and `(xs.pop() as f64)` garbage
 
-**Status:** verification pending (needs a rebuilt Phase 3 binary)
+**Status:** CLOSED (2026-12-27)
 **Severity:** P1, silent wrong value
 
 `pop`, `first`, `last` and `get` give a `T?`. A cast took that option for an enum:

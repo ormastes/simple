@@ -1,6 +1,6 @@
 # Self-hosted interpreter: a u64 bound by `if val w = d.get(k)` prints and compares as negative
 
-**Status:** verification pending (needs a rebuilt Phase 3 binary)
+**Status:** CLOSED (2026-12-27)
 **Severity:** P1, silent wrong value, regression of f56e69a0b2f4
 
 `d.get(k)`, `a.pop()`, `a.first()` and `a.last()` have no declared signature. The
