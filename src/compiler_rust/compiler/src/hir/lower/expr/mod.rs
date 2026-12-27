@@ -183,6 +183,7 @@ impl Lowerer {
                     | TypeId::F32
                     | TypeId::F64
                     | TypeId::BOOL
+                    | TypeId::CHAR
             )
     }
 
@@ -2929,7 +2930,7 @@ impl Lowerer {
         // `[u8]`-into-word-array check also follows named arguments.
         if !args.iter().any(|a| matches!(a.value, Expr::Spread(_))) {
             let positional = args.iter().all(|a| a.name.is_none());
-            self.census_option_method_args(receiver_hir.ty, method, &hir_args, positional, ctx);
+            self.census_option_method_args(receiver_hir.ty, method, &hir_args, positional, ctx)?;
             // The float-into-int check can only reject a float argument.
             let has_float_arg = positional && hir_args.iter().any(|a| matches!(a.ty, TypeId::F32 | TypeId::F64));
             // The `[u8]`-into-word-array check can only reject a `[u8]` argument.
@@ -4506,7 +4507,7 @@ impl Lowerer {
                     item
                 };
                 if matches!(method, "push" | "append" | "insert") {
-                    self.census_option_slot(element, &item, &format!("element of `{method}`"), ctx);
+                    self.census_option_slot(element, &item, &format!("element of `{method}`"), ctx)?;
                 }
                 hir_args.push(item);
             }

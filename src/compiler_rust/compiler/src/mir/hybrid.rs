@@ -9,7 +9,7 @@
 
 use std::collections::HashSet;
 
-use simple_parser::ast::{Node, Type};
+use simple_parser::ast::Node;
 
 use super::{MirFunction, MirInst, MirModule};
 use crate::hir::{HirType, TypeId, TypeRegistry};
@@ -127,8 +127,6 @@ fn transform_function(func: &mut MirFunction, non_compilable: &HashSet<String>,
     }
 }
 
-/// Row of the values that cross as a bare address.
-const STRUCT_ROW: &str = "seed_smf_struct_crossing_corrupts_memory_2026-12-23";
 /// Row of the float payloads that cross without a mark.
 const FLOAT_ROW: &str = "seed_smf_unmarked_float_payload_crossing_2026-12-23";
 
@@ -200,35 +198,14 @@ pub fn first_unconvertible_crossing(
         .find(|crossing| reachable.contains(&crossing.caller))
 }
 
-fn unconvertible_in_signature(module: &MirModule, items: &[Node], name: &str) -> Option<(String, &'static str)> {
+fn unconvertible_in_signature(module: &MirModule, _items: &[Node], name: &str) -> Option<(String, &'static str)> {
     let func = module.functions.iter().find(|func| func.name == name)?;
     let mut seen = HashSet::new();
-    let in_mir = func
-        .params
+    func.params
         .iter()
         .map(|param| param.ty)
         .chain([func.return_type])
-        .find_map(|ty| unconvertible_in_type(&module.type_registry, ty, &mut seen));
-    in_mir.or_else(|| {
-        // A trait type is erased to ANY in the MIR; only the source names it.
-        let traits: HashSet<&str> = items
-            .iter()
-            .filter_map(|item| match item {
-                Node::Trait(def) => Some(def.name.as_str()),
-                _ => None,
-            })
-            .collect();
-        let def = items.iter().find_map(|item| match item {
-            Node::Function(def) if def.name == name => Some(def),
-            _ => None,
-        })?;
-        def.params
-            .iter()
-            .filter_map(|param| param.ty.as_ref())
-            .chain(def.return_type.as_ref())
-            .find_map(|ty| trait_in_type(ty, &traits))
-            .map(|name| (name, STRUCT_ROW))
-    })
+        .find_map(|ty| unconvertible_in_type(&module.type_registry, ty, &mut seen))
 }
 
 fn unconvertible_in_type(
@@ -240,7 +217,7 @@ fn unconvertible_in_type(
         return None;
     }
     let inner: Vec<TypeId> = match types.get(id)? {
-        HirType::Struct { name, .. } | HirType::Mixin { name, .. } => return Some((name.clone(), STRUCT_ROW)),
+        HirType::Struct { fields, .. } => fields.iter().map(|(_, ty)| *ty).collect(),
         HirType::Enum {
             name,
             variants,
@@ -278,23 +255,6 @@ fn unconvertible_in_type(
         _ => return None,
     };
     inner.into_iter().find_map(|ty| unconvertible_in_type(types, ty, seen))
-}
-
-fn trait_in_type(ty: &Type, traits: &HashSet<&str>) -> Option<String> {
-    match ty {
-        Type::DynTrait(name) => Some(name.clone()),
-        Type::Simple(name) => traits.contains(name.as_str()).then(|| name.clone()),
-        Type::Generic { name, args } => traits
-            .contains(name.as_str())
-            .then(|| name.clone())
-            .or_else(|| args.iter().find_map(|arg| trait_in_type(arg, traits))),
-        Type::Optional(inner) | Type::Capability { inner, .. } | Type::Pointer { inner, .. } => {
-            trait_in_type(inner, traits)
-        }
-        Type::Array { element, .. } => trait_in_type(element, traits),
-        Type::Tuple(parts) | Type::Union(parts) => parts.iter().find_map(|part| trait_in_type(part, traits)),
-        _ => None,
-    }
 }
 
 /// Check if a function is in the non-compilable set or calls non-compilable functions.

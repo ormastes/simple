@@ -111,14 +111,16 @@ impl<'a> MirLowerer<'a> {
     }
 
     /// Box the plain scalar arm of a join whose type is an optional scalar
-    /// (`if c: nil else: 3` is `i64?`): the raw word 3 is the nil word.
-    /// An `any` join is not covered: seed_any_join_raw_scalar_arm_2026-12-23.
+    /// (`if c: nil else: 3` is `i64?`: the raw word 3 is the nil word) or `any`
+    /// (`if c: v else: 5` with `v: any` must tag `5`, not leave raw `0x5`;
+    /// `seed_any_join_raw_scalar_arm_2026-12-23`).
     fn box_scalar_join_arm(&mut self, join_ty: TypeId, arm_ty: TypeId, value: VReg) -> MirLowerResult<VReg> {
-        let optional_scalar = matches!(
-            self.type_registry.and_then(|types| types.get(join_ty)),
-            Some(crate::hir::HirType::Pointer { inner, .. }) if Self::is_raw_scalar_type(*inner)
-        );
-        if !optional_scalar {
+        let tagged_join = join_ty == TypeId::ANY
+            || matches!(
+                self.type_registry.and_then(|types| types.get(join_ty)),
+                Some(crate::hir::HirType::Pointer { inner, .. }) if Self::is_raw_scalar_type(*inner)
+            );
+        if !tagged_join {
             return Ok(value);
         }
         self.box_scalar_for_tagged_slot(join_ty, arm_ty, value)

@@ -238,7 +238,7 @@ fn hir_has_nil_path(expr: &HirExpr) -> bool {
 
 /// The value form of `x.?` (`lower_exists_check`): the payload, or nil. A bool
 /// slot takes it as the answer "is present".
-fn hir_is_existence_test(expr: &HirExpr) -> bool {
+pub(in crate::hir::lower) fn hir_is_existence_test(expr: &HirExpr) -> bool {
     let HirExprKind::LetIn { local_idx, body, .. } = &expr.kind else {
         return false;
     };
@@ -1356,7 +1356,7 @@ impl Lowerer {
         if hir_is_value_join(value) {
             self.reject_float_for_int_slot(expected, value, slot)?;
         }
-        self.census_option_slot(expected, value, slot, ctx);
+        self.census_option_slot(expected, value, slot, ctx)?;
         Ok(())
     }
 
