@@ -118,3 +118,10 @@ Read at `97e8af07649`. The ports of gaps 1 and 2 and their logic are in `rv32_ex
 - No testbench names the ports. Extend `src/lib/hardware/debug/tb_hart_integration.vhd`: a halt at an instruction boundary, a program word written over the system bus that the hart then executes, and an unchanged run with the ports at their defaults.
 
 Then run the testbench with GHDL, which is not installed on this host. `src/lib/hardware/debug/run_native_gdb_hart.shs` uses the same glue, so today it tests the old workaround. (The path `scripts/fpga/run_native_gdb_hart.shs` above does not exist.)
+
+## W15-RISCV Verification (2026-12-27, linux_aarch64_thor, `d79c435f3f6`)
+
+- `test/01_unit/hardware/riscv_bf7_rtl_and_kv260_contract_spec.spl`: `4/4 PASS` (`108720ms`, `peak_rss=995356KiB`) on `FRESH_SIMPLE phase3-a`.
+- `scripts/check/check-riscv-hardware-gates.shs --selftest`: `PASS` (`6/6`).
+- Confirmed `ghdl`, `openocd`, `vivado`, and `/dev/ttyUSB*` are absent on `thor`; `src/lib/hardware/debug/hart_core_glue.vhd` is outside W15-RISCV scope.
+- Disposition: honestly remains `blocked` (physical KV260 JTAG/OpenOCD hardware + GHDL/OpenOCD/Vivado).

@@ -1703,3 +1703,10 @@ in this pass.
   - `scripts/check/check-nvme-rv32-minimal-live.shs` fails closed at line 66 without `SIMPLE_MANAGED_RUNTIME_AUTHORITY_PATH` (`RC=2`).
   - `test/03_system/app/nvme_firmware/nvme_rv32_baremetal_boot_spec.spl` failed `0/1` (`144065ms`, `peak_rss=1594356KiB`) because scenario 2 calls `bin/simple` and `rg` (exit `127` in this worktree).
 - **Disposition:** Held honestly at `verification_pending`.
+
+## W15-RISCV Verification (2026-12-27, linux_aarch64_thor, `d79c435f3f6`)
+
+- `scripts/check/check-nvme-rv32-minimal-live.shs --self-check`: `PASS`.
+- `examples/09_embedded/simpleos_nvme_fw/fw_rv32/build.shs --self-test`: `PASS`.
+- `examples/09_embedded/simpleos_nvme_fw/fw_rv32/boot.shs --self-test`: `PASS`.
+- Disposition: held `verification_pending` (`SIMPLE_MANAGED_RUNTIME_AUTHORITY_PATH` absent on `thor`; `nvme_rv32_baremetal_boot_spec.spl` requires `rg` and `bin/simple`).

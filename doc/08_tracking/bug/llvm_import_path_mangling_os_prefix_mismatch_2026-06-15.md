@@ -119,6 +119,13 @@ bin/simple os build --scenario=rv64-base 2>&1 | tee /tmp/rv64_alpha.log
 #     -o build/os/simpleos_riscv64.elf --linker-script .../linker.ld
 ```
 
+## W15-RISCV Verification (2026-12-27, linux_aarch64_thor, `d79c435f3f6`)
+
+- Fixed missing `-fuse-ld=lld` in `scripts/os/build-simpleos-riscv64-hello-kernel.shs` (`--selftest` 3/3 PASS) so `clang --target=riscv64-unknown-elf` links with `ld.lld` instead of host `/usr/bin/ld`.
+- Built `hello.o` in 1.96s on `FRESH_SIMPLE phase3-a` (`sha256=e20aa7ff2f7a`), linked `build/os/riscv64_hello/kernel.elf` (`sha256=6fad4a087a2b`) + `kernel.Image` (`sha256=c5d01909ffdb`), and booted live in `qemu-system-riscv64` with OpenSBI v3.0 `fw_jump.bin`: `HELLO_NATIVE_SIMPLEOS_RISCV64_OK`, `[hello] native program exited rc=0`.
+- `scripts/check/check-simpleos-riscv64-wm-render-smoke-opensbi.shs --selftest`: `PASS` (`27` fixtures).
+- Disposition: held `verification_pending` on `qmp_w3_stage4` (`C-blocked-cargo-stage4`; root owner `src/compiler_rust/compiler/src/pipeline/native_project/imports.rs` outside W15-RISCV scope).
+
 ## Fix
 
 Implemented in the Rust seed freestanding linker stage
