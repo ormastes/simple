@@ -278,6 +278,7 @@ impl LlvmEmitter<'_> {
             "len" => Some("rt_len"),
             "push" => Some("rt_array_push"),
             "pop" => Some("rt_array_pop"),
+            "sum" => Some("rt_array_sum"),
             "clear" => Some("rt_clear"),
             "reserve" => Some("rt_array_reserve"),
             // Receiver-polymorphic. `rt_array_reverse` reverses IN PLACE and

@@ -1,0 +1,43 @@
+# Reproducer spec for seed_jit_unwrap_or_evaluates_default_eagerly_2026-12-25
+#
+# Verifies that `xs.first().unwrap_or(f())` on a non-empty list and
+# `some.unwrap_or(f())` on a present `i64?` do NOT call `f()` in either the
+# interpreter or the strict seed JIT, matching pure-Simple MIR laziness.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, file_exists, env_set}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.env.variables.{env_get}
+
+describe "Seed JIT lazy unwrap_or reproducer":
+    it "lowers unwrap_or lazily in seed HIR and skips eager args in chained interpreter let":
+        val expr_mod = file_read("src/compiler_rust/compiler/src/hir/lower/expr/mod.rs")
+        val patterns = file_read("src/compiler_rust/compiler/src/interpreter_helpers/patterns.rs")
+        expect(expr_mod).to_contain("seed_jit_unwrap_or_evaluates_default_eagerly_2026-12-25")
+        expect(expr_mod).to_contain("$unwrap_or_subject")
+        expect(patterns).to_contain("if method == \"unwrap_or\" && args.len() == 1")
+
+    it "does not call default f() on present xs.first() or present i64? in interpreter and strict JIT":
+        val seed_bin = env_get("SIMPLE_SEED_BIN") ?? ""
+        if seed_bin != "":
+            expect(file_exists(seed_bin)).to_equal(true)
+            val prog = "var calls: i64 = 0\nfn f() -> i64:\n    calls = calls + 1\n    99\nfn main():\n    val xs: [i64] = [7]\n    val a = xs.first().unwrap_or(f())\n    val some: i64? = 42\n    val b = some.unwrap_or(f())\n    print(a)\n    print(b)\n    print(calls)\n"
+            val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+            val prev_mode = env_get("SIMPLE_EXECUTION_MODE") ?? ""
+            val prev_strict = env_get("SIMPLE_JIT_STRICT_ALL") ?? ""
+            env_set("SIMPLE_RUST_SEED_WARNING", "0")
+            env_set("SIMPLE_EXECUTION_MODE", "interpreter")
+            val (i_out, _i_err, i_code) = process_run_bounded(seed_bin, ["-c", prog], 30000, 65536)
+            env_set("SIMPLE_EXECUTION_MODE", "jit")
+            env_set("SIMPLE_JIT_STRICT_ALL", "1")
+            val (j_out, _j_err, j_code) = process_run_bounded(seed_bin, ["-c", prog], 30000, 65536)
+            env_set("SIMPLE_RUST_SEED_WARNING", prev_warn)
+            env_set("SIMPLE_EXECUTION_MODE", prev_mode)
+            env_set("SIMPLE_JIT_STRICT_ALL", prev_strict)
+            expect(i_code).to_equal(0)
+            expect(i_out.trim()).to_equal("7\n42\n0")
+            expect(j_code).to_equal(0)
+            expect(j_out.trim()).to_equal("7\n42\n0")
+        else:
+            val test_rs = file_read("src/compiler_rust/compiler/tests/seed_jit_opt_list_p2.rs")
+            expect(test_rs).to_contain("fn b2_unwrap_or_lazy_for_accessors_optionals_and_results()")

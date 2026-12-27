@@ -4132,6 +4132,223 @@ impl Lowerer {
             }
         }
 
+        // General lazy `.unwrap_or(default)` lowering: evaluate `receiver` once
+        // and evaluate `default` ONLY on the absent (`None` / `nil` / `Err`)
+        // branch, matching the interpreter and pure-Simple MIR
+        // (`method_calls_literals.spl`). Previously only `f64?`/`f32?` above
+        // branched lazily while every other optional/Result/accessor fell
+        // through to a `MethodCall` (`rt_unwrap_or_value`) that evaluated
+        // `default` eagerly.
+        // Bug: seed_jit_unwrap_or_evaluates_default_eagerly_2026-12-25.
+        if method == "unwrap_or"
+            && args.len() == 1
+            && !matches!(args[0].value, Expr::Spread(_))
+            && hir_args.len() == 1
+            && !self.has_declared_user_method(receiver.ty, "unwrap_or")
+        {
+            if receiver.ty == TypeId::NIL {
+                return Ok(Some(hir_args[0].clone()));
+            }
+            let default_expr = hir_args[0].clone();
+            let coerce_default = |this: &Self, default: HirExpr, target_ty: TypeId| -> HirExpr {
+                if default.ty == target_ty {
+                    return default;
+                }
+                if target_ty == TypeId::ANY {
+                    return this.box_scalar_into_tagged_result(TypeId::ANY, default);
+                }
+                if (this.is_int_type_id(target_ty) && this.is_int_type_id(default.ty))
+                    || (this.is_float_type_id(target_ty) && this.is_float_type_id(default.ty))
+                {
+                    return HirExpr {
+                        kind: HirExprKind::Cast {
+                            expr: Box::new(default),
+                            target: target_ty,
+                        },
+                        ty: target_ty,
+                    };
+                }
+                this.box_scalar_into_tagged_result(target_ty, default)
+            };
+            let wrap_subject = |receiver: &HirExpr,
+                                ctx: &mut FunctionContext,
+                                build: &dyn Fn(&HirExpr) -> HirExpr|
+             -> HirExpr {
+                if matches!(receiver.kind, HirExprKind::Local(_)) {
+                    build(receiver)
+                } else {
+                    let local_idx = ctx.add_local(
+                        "$unwrap_or_subject".to_string(),
+                        receiver.ty,
+                        simple_parser::ast::Mutability::Immutable,
+                    );
+                    let subject_ref = HirExpr {
+                        kind: HirExprKind::Local(local_idx),
+                        ty: receiver.ty,
+                    };
+                    let body = build(&subject_ref);
+                    let ty = body.ty;
+                    HirExpr {
+                        kind: HirExprKind::LetIn {
+                            local_idx,
+                            value: Box::new(receiver.clone()),
+                            body: Box::new(body),
+                        },
+                        ty,
+                    }
+                }
+            };
+
+            let is_result_enum = matches!(
+                self.module.types.get(receiver.ty),
+                Some(HirType::Enum { name, .. }) if name == "Result"
+            );
+            if is_result_enum {
+                let ok_ty = self
+                    .enum_variant_payload_type_for_builtin_method(receiver.ty, "Ok")
+                    .unwrap_or(TypeId::ANY);
+                let enum_id = self.enum_runtime_id_for_type(receiver.ty);
+                let ok_disc = self.enum_variant_discriminant_for_builtin_method(receiver.ty, Some("Result"), "Ok");
+                let else_expr = coerce_default(self, default_expr, ok_ty);
+                let lowered = wrap_subject(&receiver, ctx, &|subject| HirExpr {
+                    kind: HirExprKind::If {
+                        condition: Box::new(HirExpr {
+                            kind: HirExprKind::BuiltinCall {
+                                name: "rt_enum_check_variant".to_string(),
+                                args: vec![
+                                    subject.clone(),
+                                    HirExpr {
+                                        kind: HirExprKind::Integer(enum_id),
+                                        ty: TypeId::I64,
+                                    },
+                                    HirExpr {
+                                        kind: HirExprKind::Integer(ok_disc),
+                                        ty: TypeId::I64,
+                                    },
+                                ],
+                            },
+                            ty: TypeId::BOOL,
+                        }),
+                        then_branch: Box::new(HirExpr {
+                            kind: HirExprKind::BuiltinCall {
+                                name: "rt_enum_payload".to_string(),
+                                args: vec![subject.clone()],
+                            },
+                            ty: ok_ty,
+                        }),
+                        else_branch: Some(Box::new(else_expr.clone())),
+                    },
+                    ty: ok_ty,
+                });
+                return Ok(Some(lowered));
+            }
+
+            let option_inner_ty = self.module.types.optional_inner(receiver.ty).or_else(|| {
+                match self.module.types.get(receiver.ty) {
+                    Some(HirType::Enum { name, .. }) if name == "Option" => Some(
+                        self.enum_variant_payload_type_for_builtin_method(receiver.ty, "Some")
+                            .unwrap_or(TypeId::ANY),
+                    ),
+                    _ => None,
+                }
+            });
+            let non_scalar_accessor_ty = if option_inner_ty.is_none()
+                && self.is_slot_yielding_array_accessor(&receiver)
+                && !self.is_scalar_array_accessor(&receiver)
+            {
+                Some(receiver.ty)
+            } else {
+                None
+            };
+            if let Some(target_ty) = option_inner_ty.or(non_scalar_accessor_ty) {
+                let else_expr = coerce_default(self, default_expr, target_ty);
+                let lowered = wrap_subject(&receiver, ctx, &|subject| HirExpr {
+                    kind: HirExprKind::If {
+                        condition: Box::new(HirExpr {
+                            kind: HirExprKind::BuiltinCall {
+                                name: "rt_is_some".to_string(),
+                                args: vec![subject.clone()],
+                            },
+                            ty: TypeId::BOOL,
+                        }),
+                        then_branch: Box::new(HirExpr {
+                            kind: HirExprKind::BuiltinCall {
+                                name: "rt_unwrap_or_self".to_string(),
+                                args: vec![subject.clone()],
+                            },
+                            ty: target_ty,
+                        }),
+                        else_branch: Some(Box::new(else_expr.clone())),
+                    },
+                    ty: target_ty,
+                });
+                return Ok(Some(lowered));
+            }
+
+            let any_user_unwrap_or = self
+                .method_return_types
+                .keys()
+                .any(|k| k.rsplit_once('.').is_some_and(|(_, leaf)| leaf == "unwrap_or"));
+            if receiver.ty == TypeId::ANY && !any_user_unwrap_or {
+                let err_disc = self.enum_variant_discriminant_for_builtin_method(TypeId::ANY, Some("Result"), "Err");
+                let else_expr = coerce_default(self, default_expr, TypeId::ANY);
+                let lowered = wrap_subject(&receiver, ctx, &|subject| {
+                    let is_some = HirExpr {
+                        kind: HirExprKind::BuiltinCall {
+                            name: "rt_is_some".to_string(),
+                            args: vec![subject.clone()],
+                        },
+                        ty: TypeId::BOOL,
+                    };
+                    let not_err = HirExpr {
+                        kind: HirExprKind::Unary {
+                            op: UnaryOp::Not,
+                            operand: Box::new(HirExpr {
+                                kind: HirExprKind::BuiltinCall {
+                                    name: "rt_enum_check_variant".to_string(),
+                                    args: vec![
+                                        subject.clone(),
+                                        HirExpr {
+                                            kind: HirExprKind::Integer(2),
+                                            ty: TypeId::I64,
+                                        },
+                                        HirExpr {
+                                            kind: HirExprKind::Integer(err_disc),
+                                            ty: TypeId::I64,
+                                        },
+                                    ],
+                                },
+                                ty: TypeId::BOOL,
+                            }),
+                        },
+                        ty: TypeId::BOOL,
+                    };
+                    HirExpr {
+                        kind: HirExprKind::If {
+                            condition: Box::new(HirExpr {
+                                kind: HirExprKind::Binary {
+                                    op: BinOp::And,
+                                    left: Box::new(is_some),
+                                    right: Box::new(not_err),
+                                },
+                                ty: TypeId::BOOL,
+                            }),
+                            then_branch: Box::new(HirExpr {
+                                kind: HirExprKind::BuiltinCall {
+                                    name: "rt_unwrap_or_trap".to_string(),
+                                    args: vec![subject.clone()],
+                                },
+                                ty: TypeId::ANY,
+                            }),
+                            else_branch: Some(Box::new(else_expr.clone())),
+                        },
+                        ty: TypeId::ANY,
+                    }
+                });
+                return Ok(Some(lowered));
+            }
+        }
+
         // `.expect(msg)` on an optional integer: the dynamic call (it carries
         // the message) returns the TAGGED payload. Typed as the bare integer it
         // was read undecoded (`i64?` 41 -> 328, `u64?` -> an address). Keep the
@@ -4245,6 +4462,59 @@ impl Lowerer {
                     }
                 }
                 "unwrap" => {
+                    // `[T?].pop().unwrap()` (and `first`/`last`/`remove`) on a
+                    // list whose elements are themselves optional (`Node?`,
+                    // `Point?`, `Option<Node>`, `i64?`, `text?`, ...): the
+                    // accessor is typed as the bare element `T?`, so `.unwrap()`
+                    // must return the element type `T?` (not peel a second
+                    // optional layer down to `T`). Otherwise `val o =
+                    // os.pop().unwrap(); o.is_some()` on `[Node?]` typed `o` as
+                    // `Node` and was refused with SPL-PAT-001.
+                    // Bug: seed_jit_is_some_on_unwrapped_optional_enum_element_2026-12-25.
+                    let is_optional_array_accessor = self.is_slot_yielding_array_accessor(&receiver)
+                        && (self.module.types.optional_inner(receiver.ty).is_some()
+                            || matches!(
+                                self.module.types.get(receiver.ty),
+                                Some(HirType::Enum { name, .. }) if name == "Option"
+                            ));
+                    if is_optional_array_accessor {
+                        let local_idx = ctx.add_local(
+                            "$opt_accessor_unwrap_subject".to_string(),
+                            receiver.ty,
+                            simple_parser::ast::Mutability::Immutable,
+                        );
+                        let subject_ref = HirExpr {
+                            kind: HirExprKind::Local(local_idx),
+                            ty: receiver.ty,
+                        };
+                        return Ok(Some(HirExpr {
+                            kind: HirExprKind::LetIn {
+                                local_idx,
+                                value: Box::new(receiver.clone()),
+                                body: Box::new(HirExpr {
+                                    kind: HirExprKind::If {
+                                        condition: Box::new(HirExpr {
+                                            kind: HirExprKind::BuiltinCall {
+                                                name: "rt_is_none".to_string(),
+                                                args: vec![subject_ref.clone()],
+                                            },
+                                            ty: TypeId::BOOL,
+                                        }),
+                                        then_branch: Box::new(HirExpr {
+                                            kind: HirExprKind::BuiltinCall {
+                                                name: "rt_unwrap_or_trap".to_string(),
+                                                args: vec![subject_ref.clone()],
+                                            },
+                                            ty: receiver.ty,
+                                        }),
+                                        else_branch: Some(Box::new(subject_ref)),
+                                    },
+                                    ty: receiver.ty,
+                                }),
+                            },
+                            ty: receiver.ty,
+                        }));
+                    }
                     // Only a source Optional<Char> owns this builtin dispatch.
                     // A genuine shared pointer with the same representation
                     // must retain its existing method-resolution behavior.
@@ -5126,6 +5396,10 @@ impl Lowerer {
                 "byte_len" | "char_count" if hir_args.is_empty() => Some(TypeId::I64),
                 // "length" synonym — see the string-methods comment above.
                 "len" | "length" | "size" => Some(TypeId::I64),
+                // Erased-receiver `.sum()` calls `rt_array_sum`, which returns
+                // a tagged RuntimeValue (Int or Float depending on elements).
+                // Bug: seed_jit_f64_list_sum_without_annotation_not_found_2026-12-25.
+                "sum" if hir_args.is_empty() => Some(TypeId::ANY),
                 "keys" => Some(match dict_kv {
                     Some((k, _)) => self.module.types.register(HirType::Array { element: k, size: None }),
                     None => TypeId::ANY,

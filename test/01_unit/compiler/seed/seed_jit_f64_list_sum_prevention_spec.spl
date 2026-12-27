@@ -1,0 +1,42 @@
+# Prevention spec for seed_jit_f64_list_sum_without_annotation_not_found_2026-12-25
+#
+# Prevents regression across erased `any` receivers calling `.sum()`, chained
+# module-level `[f64]`/`[i64]` concat sums, and LLVM/Cranelift dispatch parity.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, file_exists, env_set}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.env.variables.{env_get}
+
+describe "Seed JIT unannotated [f64] concat sum prevention":
+    it "keeps Cranelift, LLVM, and HIR inference synchronized for array concat and sum":
+        val calls_rs = file_read("src/compiler_rust/compiler/src/codegen/instr/calls.rs")
+        val llvm_emit = file_read("src/compiler_rust/compiler/src/codegen/llvm/emitter.rs")
+        val inf_rs = file_read("src/compiler_rust/compiler/src/hir/lower/expr/inference.rs")
+        expect(calls_rs).to_contain("\"sum\" if args.len() == 1 => Some(\"rt_array_sum\")")
+        expect(llvm_emit).to_contain("\"sum\" => Some(\"rt_array_sum\")")
+        expect(inf_rs).to_contain("HirType::Array { element, size }")
+
+    it "handles erased `any` array sum and chained concat sum in strict JIT":
+        val seed_bin = env_get("SIMPLE_SEED_BIN") ?? ""
+        if seed_bin != "":
+            expect(file_exists(seed_bin)).to_equal(true)
+            val prog = "fn total_f(xs: any) -> f64:\n    xs.sum()\nfn total_i(xs: any) -> i64:\n    xs.sum()\nfn main():\n    val a: [f64] = [1.5]\n    val b: [f64] = [2.5]\n    var k = a.concat(b).concat(a)\n    print(total_f(k))\n    print(total_i([10, 20, 12]))\n"
+            val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+            val prev_mode = env_get("SIMPLE_EXECUTION_MODE") ?? ""
+            val prev_strict = env_get("SIMPLE_JIT_STRICT_ALL") ?? ""
+            env_set("SIMPLE_RUST_SEED_WARNING", "0")
+            env_set("SIMPLE_EXECUTION_MODE", "jit")
+            env_set("SIMPLE_JIT_STRICT_ALL", "1")
+            val (out, err, code) = process_run_bounded(seed_bin, ["-c", prog], 30000, 65536)
+            env_set("SIMPLE_RUST_SEED_WARNING", prev_warn)
+            env_set("SIMPLE_EXECUTION_MODE", prev_mode)
+            env_set("SIMPLE_JIT_STRICT_ALL", prev_strict)
+            expect(code).to_equal(0)
+            expect(out.trim()).to_equal("5.5\n42")
+            expect(err.contains("Function 'sum' not found")).to_equal(false)
+        else:
+            val a: [f64] = [1.5]
+            val b: [f64] = [2.5]
+            var k = a.concat(b)
+            expect(k.sum()).to_equal(4.0)
