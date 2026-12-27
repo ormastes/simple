@@ -34,6 +34,7 @@ use compiler.mir._MirLoweringExpr.expr_dispatch.*
 use compiler.mir._MirLowering.native_trait_conversion.*
 use compiler.mir._MirLowering.native_trait_registration.*
 use compiler.mir.array_move.rc_retain_v1.{native_text_rc_v1}
+use compiler.mir.array_move.mir_m6_ownership_v1.{m6_callee_is_pointer_identity_v1}
 use compiler.mir._MirLowering.returned_struct_free_v1.*
 use compiler.mir._MirLowering.generic_struct_spec_v1.*
 use compiler.mir._MirLoweringExpr.method_calls_literals.*
@@ -9938,6 +9939,11 @@ impl MirLowering:
             if val contextual_inner = expected_option_inner:
                 val lowered_ctx = self.lower_declared_enum_payload_expression(contextual_inner, arg0_value)
                 payload_local = self.decode_scalar_call_arm_v1(lowered_ctx, [], None, true)
+                if self.m6_value_ownership_enabled_v1():
+                    if self.local_is_runtime_array(payload_local):
+                        payload_local = self.m6_materialize_stored_array_v1(arg0_value, payload_local, None)
+                    else:
+                        payload_local = self.m6_materialize_stored_record_v1(arg0_value, payload_local)
             else:
                 val maybe_payload_local = self.lower_enum_constructor_slot_v1(metadata_key, 0, typed_slots, untyped_owner, arg0_value, arg0_span, metadata_key)
                 if maybe_payload_local == None:
@@ -10773,6 +10779,11 @@ impl MirLowering:
                         if val site_f_copy = self.maybe_copy_struct_value(v, Some(site_f_layout), true):
                             v = site_f_copy
                             site_f_copied = true
+                if not site_f_copied and not chosen_moves and self.m6_value_ownership_enabled_v1() and self.local_is_runtime_array(v):
+                    val maybe_copied_arr = self.m6_materialize_stored_array_v1(chosen, v, self.local_mir_type_of(v))
+                    if maybe_copied_arr.id != v.id:
+                        v = maybe_copied_arr
+                        site_f_copied = true
                 val field_operand = if chosen_moves and not site_f_copied: mir_operand_move(v) else: mir_operand_copy(v)
                 if self.free_literal_object_locals and field_nested_dest >= 0 and v.id == field_nested_dest and fi < field_hir_types.len():
                     if self.rsf_object_type_symbol_v1(field_hir_types[fi]) >= 0:
@@ -11152,12 +11163,21 @@ impl MirLowering:
                         if self.symbol_is_reassignable(fsid) and self.struct_value_syms.contains(live_local.id):
                             if val own_record = self.maybe_copy_struct_value(live_local, Some(self.struct_value_syms[live_local.id]), true):
                                 live_local = own_record
+                        elif self.m6_value_ownership_enabled_v1() and self.symbol_is_reassignable(fsid) and self.local_is_runtime_array(live_local):
+                            val live_arr_ty = self.lookup_local_type(live_local)
+                            if val own_array = self.maybe_copy_array_value(live_local, live_arr_ty, true):
+                                self.m6_copied_array_locals[own_array.id] = true
+                                live_local = own_array
                         val ty = self.lookup_local_type(live_local)
                         var b = self.builder
                         val frozen = b.new_temp(ty)
                         b.emit_copy(frozen, live_local)
                         self.builder = b
                         self.copy_local_hir_type_metadata(live_local.id, frozen.id)
+                        if self.runtime_array_locals.contains(live_local.id):
+                            self.runtime_array_locals[frozen.id] = true
+                        if self.array_element_struct_syms.contains(live_local.id):
+                            self.array_element_struct_syms[frozen.id] = self.array_element_struct_syms[live_local.id]
                         # The copy of a record is a record: `r.s` finds its field.
                         if self.struct_value_syms.contains(live_local.id):
                             self.struct_value_syms[frozen.id] = self.struct_value_syms[live_local.id]
@@ -15587,7 +15607,12 @@ impl MirLowering:
         true
 
     me lower_call(callee: HirExpr, args: [HirCallArg], call_type_args: [HirType] = []) -> LocalId:
+        val is_ptr_id = m6_callee_is_pointer_identity_v1(callee, self.symbols)
+        if is_ptr_id:
+            self.m6_pointer_identity_depth = self.m6_pointer_identity_depth + 1
         val call_result = self.lower_call_with_value(callee, args, None, call_type_args)
+        if is_ptr_id:
+            self.m6_pointer_identity_depth = self.m6_pointer_identity_depth - 1
         if self.object_lend_expected.len() > 0:
             self.confirm_object_lends_after_call_v1(callee, args, call_result)
         call_result
