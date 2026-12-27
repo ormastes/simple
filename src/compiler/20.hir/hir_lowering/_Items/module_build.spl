@@ -1191,4 +1191,274 @@ impl HirLowering:
         self.hir_required_init_apply_v1(built, module.classes, module.required_init_mode, module.functions, module.impls)
         self.report_initializer_conflict_v1(built)
         self.report_import_name_conflicts_v1()
+        self.check_array_order_methods_v1(built)
         built
+
+    me hir_order_bare_name_v1(raw: text) -> text:
+        var out = raw
+        val c_parts = out.split("::")
+        if c_parts.len() > 0:
+            out = c_parts[c_parts.len() - 1]
+        val d_parts = out.split(".")
+        if d_parts.len() > 0:
+            out = d_parts[d_parts.len() - 1]
+        out
+
+    me hir_type_has_lt_v1(owner_id: i64) -> bool:
+        if owner_id < 0:
+            return false
+        if self.symbols.lookup_method_in_type_raw(owner_id, "__lt__").is_some():
+            return true
+        if val sym = self.symbols.get_symbol_raw(owner_id):
+            if sym.name != "":
+                val key = "{sym.name}::__lt__"
+                var ki = 0
+                while ki < self.impl_textual_method_keys.len():
+                    if self.impl_textual_method_keys[ki] == key:
+                        return true
+                    ki = ki + 1
+        false
+
+    me hir_unorderable_elem_name_v1(elem_ty: HirType, built: HirModule) -> text:
+        var unwrapped = elem_ty
+        match unwrapped.kind:
+            case HirTypeKind.Ref(inner, _): unwrapped = inner
+            case _: ()
+        match unwrapped.kind:
+            case HirTypeKind.Tuple(parts):
+                var pi = 0
+                while pi < parts.len():
+                    val bad = self.hir_unorderable_elem_name_v1(parts[pi], built)
+                    if bad != "":
+                        return bad
+                    pi = pi + 1
+                ""
+            case HirTypeKind.Named(sym, _):
+                val is_local_struct = built.structs.contains_key(sym)
+                val is_local_class = built.classes.contains_key(sym)
+                val is_local_enum = built.enums.contains_key(sym)
+                if not is_local_struct and not is_local_class and not is_local_enum:
+                    return ""
+                if self.hir_type_has_lt_v1(sym.id):
+                    return ""
+                if is_local_struct and self.hir_is_unit_type_symbol_raw_v1(sym.id):
+                    val st: HirStruct = built.structs[sym]
+                    if st.fields.len() == 1:
+                        val bad_f = self.hir_unorderable_elem_name_v1(st.fields[0].type_, built)
+                        if bad_f == "":
+                            return ""
+                    else:
+                        return ""
+                if val info = self.symbols.get_symbol_raw(sym.id):
+                    return self.hir_order_bare_name_v1(info.name)
+                "record"
+            case _: ""
+
+    me hir_infer_expr_type_for_order_v1(expr: HirExpr, local_types: Dict<i64, HirType>) -> HirType?:
+        if expr.has_type_:
+            match expr.type_.kind:
+                case HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Any: ()
+                case HirTypeKind.Array(elem_t, _):
+                    match elem_t.kind:
+                        case HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Any: ()
+                        case _: return Some(expr.type_)
+                case HirTypeKind.Slice(elem_t):
+                    match elem_t.kind:
+                        case HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Any: ()
+                        case _: return Some(expr.type_)
+                case _: return Some(expr.type_)
+        match expr.kind:
+            case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _):
+                if local_types.contains_key(sym.id):
+                    return Some(local_types[sym.id])
+                if val info = self.symbols.get_symbol_raw(sym.id):
+                    if val st = info.type_:
+                        return Some(st)
+                None
+            case HirExprKind.StructLit(sty, _):
+                Some(sty)
+            case HirExprKind.Call(callee, _, _):
+                match callee.kind:
+                    case HirExprKind.Var(csym) | HirExprKind.NamedVar(csym, _):
+                        if val cinfo = self.symbols.get_symbol_raw(csym.id):
+                            if cinfo.kind == SymbolKind.Struct or cinfo.kind == SymbolKind.Class or cinfo.kind == SymbolKind.Enum:
+                                return Some(HirType(kind: HirTypeKind.Named(csym, []), span: expr.span))
+                    case _: ()
+                None
+            case HirExprKind.TupleLit(elems):
+                var part_types: [HirType] = []
+                var ei = 0
+                while ei < elems.len():
+                    if val pt = self.hir_infer_expr_type_for_order_v1(elems[ei], local_types):
+                        part_types = part_types.push(pt)
+                    else:
+                        return None
+                    ei = ei + 1
+                Some(HirType(kind: HirTypeKind.Tuple(part_types), span: expr.span))
+            case HirExprKind.ArrayLit(elems, explicit_ty):
+                if val et = explicit_ty:
+                    match et.kind:
+                        case HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Any: ()
+                        case _: return Some(HirType(kind: HirTypeKind.Array(et, None), span: expr.span))
+                if elems.len() > 0:
+                    if val first_t = self.hir_infer_expr_type_for_order_v1(elems[0], local_types):
+                        return Some(HirType(kind: HirTypeKind.Array(first_t, None), span: expr.span))
+                None
+            case HirExprKind.ArrayRepeat(val_expr, _, explicit_ty):
+                if val et = explicit_ty:
+                    match et.kind:
+                        case HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Any: ()
+                        case _: return Some(HirType(kind: HirTypeKind.Array(et, None), span: expr.span))
+                if val vt = self.hir_infer_expr_type_for_order_v1(val_expr, local_types):
+                    return Some(HirType(kind: HirTypeKind.Array(vt, None), span: expr.span))
+                None
+            case _: None
+
+    me hir_check_order_expr_v1(expr: HirExpr, built: HirModule, local_types: Dict<i64, HirType>):
+        match expr.kind:
+            case HirExprKind.MethodCall(receiver, method, args, _):
+                self.hir_check_order_expr_v1(receiver, built, local_types)
+                var ai = 0
+                while ai < args.len():
+                    self.hir_check_order_expr_v1(args[ai].value, built, local_types)
+                    ai = ai + 1
+                if args.len() == 0 and (method == "sort" or method == "sorted" or method == "min" or method == "max"):
+                    if val recv_ty = self.hir_infer_expr_type_for_order_v1(receiver, local_types):
+                        var unwrapped = recv_ty
+                        match unwrapped.kind:
+                            case HirTypeKind.Ref(inner, _): unwrapped = inner
+                            case _: ()
+                        match unwrapped.kind:
+                            case HirTypeKind.Array(elem_ty, _) | HirTypeKind.Slice(elem_ty):
+                                val bad = self.hir_unorderable_elem_name_v1(elem_ty, built)
+                                if bad != "":
+                                    self.error("array.{method}() over element type '{bad}' without an order; declare < on '{bad}' or use sort_by", expr.span)
+                            case _: ()
+            case HirExprKind.Call(callee, args, _):
+                self.hir_check_order_expr_v1(callee, built, local_types)
+                var ai = 0
+                while ai < args.len():
+                    self.hir_check_order_expr_v1(args[ai].value, built, local_types)
+                    ai = ai + 1
+            case HirExprKind.StaticCall(_, _, args, _):
+                var ai = 0
+                while ai < args.len():
+                    self.hir_check_order_expr_v1(args[ai].value, built, local_types)
+                    ai = ai + 1
+            case HirExprKind.Binary(_, left, right) | HirExprKind.NullCoalesce(left, right):
+                self.hir_check_order_expr_v1(left, built, local_types)
+                self.hir_check_order_expr_v1(right, built, local_types)
+            case HirExprKind.Unary(_, inner) | HirExprKind.Field(inner, _, _) | HirExprKind.TupleIndex(inner, _) | HirExprKind.OptionalChain(inner, _) | HirExprKind.ExistsCheck(inner) | HirExprKind.Unwrap(inner) | HirExprKind.Try(inner) | HirExprKind.Await(inner) | HirExprKind.Cast(inner, _) | HirExprKind.As(inner, _) | HirExprKind.ConvertCall(inner, _):
+                self.hir_check_order_expr_v1(inner, built, local_types)
+            case HirExprKind.Index(base, idx):
+                self.hir_check_order_expr_v1(base, built, local_types)
+                self.hir_check_order_expr_v1(idx, built, local_types)
+            case HirExprKind.ArrayLit(elems, _) | HirExprKind.TupleLit(elems) | HirExprKind.SetLit(elems, _):
+                var ei = 0
+                while ei < elems.len():
+                    self.hir_check_order_expr_v1(elems[ei], built, local_types)
+                    ei = ei + 1
+            case HirExprKind.ArrayRepeat(v, c, _):
+                self.hir_check_order_expr_v1(v, built, local_types)
+                self.hir_check_order_expr_v1(c, built, local_types)
+            case HirExprKind.DictLit(entries, _, _):
+                var di = 0
+                while di < entries.len():
+                    self.hir_check_order_expr_v1(entries[di].0, built, local_types)
+                    self.hir_check_order_expr_v1(entries[di].1, built, local_types)
+                    di = di + 1
+            case HirExprKind.StructLit(_, fields):
+                var fi = 0
+                while fi < fields.len():
+                    self.hir_check_order_expr_v1(fields[fi].1, built, local_types)
+                    fi = fi + 1
+            case HirExprKind.If(cond, then_b, else_opt):
+                self.hir_check_order_expr_v1(cond, built, local_types)
+                self.hir_check_order_block_v1(then_b, built, local_types)
+                if val eb = else_opt:
+                    self.hir_check_order_block_v1(eb, built, local_types)
+            case HirExprKind.IfChain(arms, else_opt):
+                var ii = 0
+                while ii < arms.len():
+                    self.hir_check_order_expr_v1(arms[ii].cond, built, local_types)
+                    self.hir_check_order_block_v1(arms[ii].then_, built, local_types)
+                    ii = ii + 1
+                if val eb = else_opt:
+                    self.hir_check_order_block_v1(eb, built, local_types)
+            case HirExprKind.MatchCase(scrutinee, arms):
+                self.hir_check_order_expr_v1(scrutinee, built, local_types)
+                var mi = 0
+                while mi < arms.len():
+                    if arms[mi].has_guard:
+                        self.hir_check_order_expr_v1(arms[mi].guard, built, local_types)
+                    self.hir_check_order_block_v1(arms[mi].body, built, local_types)
+                    mi = mi + 1
+            case HirExprKind.Loop(body, _) | HirExprKind.Block(body):
+                self.hir_check_order_block_v1(body, built, local_types)
+            case HirExprKind.While(cond, body, _):
+                self.hir_check_order_expr_v1(cond, built, local_types)
+                self.hir_check_order_block_v1(body, built, local_types)
+            case HirExprKind.For(_, iter, body, _):
+                self.hir_check_order_expr_v1(iter, built, local_types)
+                self.hir_check_order_block_v1(body, built, local_types)
+            case HirExprKind.Lambda(params, body, _):
+                var pi = 0
+                while pi < params.len():
+                    local_types[params[pi].symbol.id] = params[pi].type_
+                    pi = pi + 1
+                self.hir_check_order_expr_v1(body, built, local_types)
+            case HirExprKind.Return(val_opt) | HirExprKind.Yield(val_opt):
+                if val ve = val_opt:
+                    self.hir_check_order_expr_v1(ve, built, local_types)
+            case HirExprKind.Break(_, val_opt):
+                if val ve = val_opt:
+                    self.hir_check_order_expr_v1(ve, built, local_types)
+            case _: ()
+
+    me hir_check_order_block_v1(block: HirBlock, built: HirModule, local_types: Dict<i64, HirType>):
+        var si = 0
+        while si < block.stmts.len():
+            val stmt: HirStmt = block.stmts[si]
+            match stmt.kind:
+                case HirStmtKind.Expr(e):
+                    self.hir_check_order_expr_v1(e, built, local_types)
+                case HirStmtKind.Let(sym, ty, init):
+                    self.hir_check_order_expr_v1(init, built, local_types)
+                    var recorded = false
+                    match ty.kind:
+                        case HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Any: ()
+                        case _:
+                            local_types[sym.id] = ty
+                            recorded = true
+                    if not recorded:
+                        if val inferred = self.hir_infer_expr_type_for_order_v1(init, local_types):
+                            local_types[sym.id] = inferred
+                case HirStmtKind.Assign(target, _, value):
+                    self.hir_check_order_expr_v1(target, built, local_types)
+                    self.hir_check_order_expr_v1(value, built, local_types)
+                case HirStmtKind.Block(inner):
+                    self.hir_check_order_block_v1(inner, built, local_types)
+                case _: ()
+            si = si + 1
+        if block.has:
+            self.hir_check_order_expr_v1(block.value, built, local_types)
+
+    me check_array_order_methods_v1(built: HirModule):
+        val fn_keys = built.functions.keys()
+        var fi = 0
+        while fi < fn_keys.len():
+            val func: HirFunction = built.functions[fn_keys[fi]]
+            var local_types: Dict<i64, HirType> = {}
+            var pi = 0
+            while pi < func.params.len():
+                local_types[func.params[pi].symbol.id] = func.params[pi].type_
+                pi = pi + 1
+            self.hir_check_order_block_v1(func.body, built, local_types)
+            fi = fi + 1
+        val const_keys = built.constants.keys()
+        var ci = 0
+        while ci < const_keys.len():
+            val c: HirConst = built.constants[const_keys[ci]]
+            var c_locals: Dict<i64, HirType> = {}
+            self.hir_check_order_expr_v1(c.value, built, c_locals)
+            ci = ci + 1
