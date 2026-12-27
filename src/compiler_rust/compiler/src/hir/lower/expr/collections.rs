@@ -129,8 +129,21 @@ impl Lowerer {
             let elem_ty = if let Some(first) = hir_exprs.first() {
                 match declared {
                     Some(t @ (TypeId::F32 | TypeId::F64 | TypeId::ANY)) => t,
+                    Some(t)
+                        if self.module.types.optional_inner(t).is_some()
+                            || self.optional_enum_payload_inner(t).is_some() =>
+                    {
+                        t
+                    }
                     Some(_) => first.ty,
-                    None => super::numeric_array::inferred_element(first.ty, hir_exprs[1..].iter().map(|h| h.ty)),
+                    None => {
+                        let non_nil: Vec<TypeId> =
+                            hir_exprs.iter().map(|h| h.ty).filter(|&t| t != TypeId::NIL).collect();
+                        let has_nil = non_nil.len() != hir_exprs.len();
+                        self.optional_scalar_join(&non_nil, has_nil).unwrap_or_else(|| {
+                            super::numeric_array::inferred_element(first.ty, hir_exprs[1..].iter().map(|h| h.ty))
+                        })
+                    }
                 }
             } else if let Some(element) = declared {
                 element
@@ -215,7 +228,15 @@ impl Lowerer {
             self.expected_target_type = None;
 
             let elem_ty = match inferred_ty {
-                _ if elem_target.is_some() && (inferred_ty == TypeId::VOID || elem_target == Some(hir_value.ty)) => hir_value.ty,
+                _ if elem_target.is_some() && (inferred_ty == TypeId::VOID || elem_target == Some(hir_value.ty)) => {
+                    hir_value.ty
+                }
+                _ if elem_target.is_some_and(|t| {
+                    self.module.types.optional_inner(t).is_some() || self.optional_enum_payload_inner(t).is_some()
+                }) =>
+                {
+                    elem_target.unwrap()
+                }
                 ty => ty,
             };
 

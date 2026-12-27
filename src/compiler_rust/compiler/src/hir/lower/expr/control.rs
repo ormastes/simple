@@ -732,7 +732,7 @@ impl Lowerer {
     /// optional scalar: the optional. With the scalar's own type the nil word
     /// (3) was read as the integer 3, and the integer 3 as nil.
     /// `None`: the join is not of this kind, or the payloads do not agree.
-    fn optional_scalar_join(&mut self, types: &[TypeId], nil: bool) -> Option<TypeId> {
+    pub(super) fn optional_scalar_join(&mut self, types: &[TypeId], nil: bool) -> Option<TypeId> {
         if !types.iter().any(|&ty| self.is_join_scalar(ty)) {
             return None;
         }

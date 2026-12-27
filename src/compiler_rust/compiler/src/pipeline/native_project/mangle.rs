@@ -1026,6 +1026,62 @@ pub(crate) fn mangle_mir(
 /// (`codegen/instr/calls.rs` `compile_call`), next to the identical
 /// "ambiguous private global must be imported explicitly" check in
 /// `common_backend.rs` `declare_globals`.
+/// Fail closed when a bare function call or function-value reference targets a
+/// name provided by two or more star imports (`use a.*` + `use b.*`) with
+/// distinct definitions, unless this module defines the name itself (own
+/// function / extern / local global). Runs before backend mangling/codegen so
+/// both Cranelift and LLVM native builds refuse the ambiguous call instead of
+/// silently taking one import (bug
+/// `two_star_imports_of_one_name_pick_one_silently_2026-12-26`).
+pub(crate) fn reject_ambiguous_glob_call_targets(
+    mir: &crate::mir::MirModule,
+    glob_ambiguous: &std::collections::HashMap<String, Vec<String>>,
+    module_prefix: &str,
+) -> Result<(), String> {
+    if glob_ambiguous.is_empty() {
+        return Ok(());
+    }
+    use crate::mir::MirInst;
+    let local_defs: std::collections::HashSet<&str> = mir
+        .functions
+        .iter()
+        .filter(|f| !f.blocks.is_empty())
+        .map(|f| f.name.as_str())
+        .chain(mir.extern_fn_names.iter().map(|s| s.as_str()))
+        .chain(mir.local_globals.iter().map(|s| s.as_str()))
+        .collect();
+    let check_name = |name: &str, caller: &str| -> Result<(), String> {
+        if let Some(providers) = glob_ambiguous.get(name) {
+            if !local_defs.contains(name) && !is_runtime_or_builtin_name(name, &mir.extern_fn_names) {
+                return Err(format!(
+                    "ambiguous call to `{name}` in `{caller}`: {} glob imports of `{module_prefix}` \
+                     provide it ({}) and the module neither defines nor selectively imports it, so no \
+                     definition can be selected. Qualify the reference with a selective import \
+                     (`use <module>.{{{name}}}`) naming the intended definition, or rename the \
+                     duplicate definitions to unique names. \
+                     [compiler_cross_module_private_symbol_collision]",
+                    providers.len(),
+                    providers.join(", "),
+                ));
+            }
+        }
+        Ok(())
+    };
+    for func in &mir.functions {
+        for block in &func.blocks {
+            for inst in &block.instructions {
+                match inst {
+                    MirInst::Call { target, .. } => check_name(target.name(), &func.name)?,
+                    MirInst::ClosureCreate { func_name, .. } => check_name(func_name, &func.name)?,
+                    MirInst::GlobalLoad { global_name, .. } => check_name(global_name, &func.name)?,
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn reject_leaked_ambiguous_private_call_targets(
     mir: &crate::mir::MirModule,
     ambiguous_names: &std::collections::HashSet<String>,
