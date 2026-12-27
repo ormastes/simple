@@ -1,0 +1,58 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Enum receivers keep their own to_i64 / to_int / trim methods natively
+
+Reproducer and prevention spec for
+`native_primitive_to_i64_ufcs_collision_2026-07-24`:
+in `method_calls_literals.spl`, the erased-text-builtin guard excluded arrays,
+dicts, structs (via `struct_value_syms`), and numeric scalars, but did not
+exclude `SymbolKind.Enum` receivers returned by `receiver_declared_or_result_type`.
+An enum in a variable, parameter, or loop calling `to_i64`, `to_int`, or `trim`
+was routed to `rt_any_to_int` / `rt_string_trim` instead of its own method.
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{file_read, host_os}
+use test.helpers.native_program_run.{native_program_output}
+use test.helpers.native_modules_run.{native_modules_output}
+
+val ENUM_METHODS_SRC =
+    "enum Own:\n" +
+    "    A\n" +
+    "    B\n" +
+    "    fn to_i64() -> i64:\n" +
+    "        match self:\n" +
+    "            case A: 7\n" +
+    "            case B: 8\n" +
+    "    fn to_int() -> i64:\n" +
+    "        match self:\n" +
+    "            case A: 11\n" +
+    "            case B: 12\n" +
+    "    fn trim() -> i64:\n" +
+    "        99\n" +
+    "fn take(x: Own) -> i64:\n" +
+    "    x.to_i64()\n" +
+    "fn main():\n" +
+    "    val own = Own.B\n" +
+    "    val xs: [Own] = [Own.A, Own.B]\n" +
+    "    var s = 0\n" +
+    "    for e in xs:\n" +
+    "        s = s + e.to_i64()\n" +
+    "    print \"\{own.to_i64()\} \{Own.B.to_i64()\} \{own.to_int()\} \{own.trim()\} \{take(Own.A)\} \{s\}\"\n"
+
+describe "enum receivers keep their own to_i64 / to_int / trim methods natively":
+    if host_os() != "linux":
+        skip("dispatches own enum methods natively", "the link line uses Linux linker flags")
+    else:
+        it "dispatches own to_i64, to_int, and trim on variables, params, and loop bindings":
+            expect(native_program_output(ENUM_METHODS_SRC, "w10d_enum_own_methods")).to_equal("8 8 12 99 7 15\n")
+
+        it "passes the canonical enum_value_own_to_i64.spl fixture":
+            val src = file_read("test/fixtures/repro/vpclean_r2d/enum_value_own_to_i64.spl")
+            expect(native_program_output(src, "w10d_enum_own_fixture")).to_equal("8\n")
+
+        it "passes the canonical imported_enum_method fixture":
+            val level_src = file_read("test/fixtures/repro/vpclean_r2d/imported_enum_method/level.spl")
+            val main_src = file_read("test/fixtures/repro/vpclean_r2d/imported_enum_method/main.spl")
+            expect(native_modules_output(["level", "main"], [level_src, main_src], "w10d_enum_own_imported")).to_equal("5 6 8\n")
