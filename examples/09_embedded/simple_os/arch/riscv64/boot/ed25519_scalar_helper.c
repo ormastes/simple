@@ -42,24 +42,22 @@ static int rt_copy_32_bytes_in(spl_i64 array_value, spl_u8 out[32]) {
 
 static spl_i64 rt_copy_32_bytes_out(const spl_u8 in[32]) {
     spl_i64 out = rt_crypto_byte_array_new_len(32);
-    spl_i64 *data = (spl_i64 *)(spl_u64)rt_array_data_ptr(out);
-    if (!data) {
+    if (!rt_array_data_ptr(out)) {
         return rt_empty_bytes();
     }
     for (spl_u64 i = 0; i < 32ULL; i = i + 1ULL) {
-        data[i] = rt_int((spl_i64)in[i]);
+        rt_crypto_byte_array_store(out, i, in[i]);
     }
     return out;
 }
 
 static spl_i64 rt_copy_64_bytes_out(const spl_u8 in[64]) {
     spl_i64 out = rt_crypto_byte_array_new_len(64);
-    spl_i64 *data = (spl_i64 *)(spl_u64)rt_array_data_ptr(out);
-    if (!data) {
+    if (!rt_array_data_ptr(out)) {
         return rt_empty_bytes();
     }
     for (spl_u64 i = 0; i < 64ULL; i = i + 1ULL) {
-        data[i] = rt_int((spl_i64)in[i]);
+        rt_crypto_byte_array_store(out, i, in[i]);
     }
     return out;
 }
@@ -72,28 +70,27 @@ static spl_i64 rt_concat_arrays3(spl_i64 a_value, spl_i64 b_value, spl_i64 c_val
     if (total > ED25519_HELPER_MAX_CONCAT) {
         return rt_empty_bytes();
     }
-    spl_i64 staged[ED25519_HELPER_MAX_CONCAT];
+    spl_u8 staged[ED25519_HELPER_MAX_CONCAT];
     spl_u64 out_i = 0;
     for (spl_u64 i = 0; i < a_len; i = i + 1ULL) {
-        staged[out_i] = rt_crypto_array_get(a_value, (spl_i64)i);
+        staged[out_i] = (spl_u8)((spl_u64)rt_index_arg(rt_crypto_array_get(a_value, (spl_i64)i)) & 0xffULL);
         out_i = out_i + 1ULL;
     }
     for (spl_u64 i = 0; i < b_len; i = i + 1ULL) {
-        staged[out_i] = rt_crypto_array_get(b_value, (spl_i64)i);
+        staged[out_i] = (spl_u8)((spl_u64)rt_index_arg(rt_crypto_array_get(b_value, (spl_i64)i)) & 0xffULL);
         out_i = out_i + 1ULL;
     }
     for (spl_u64 i = 0; i < c_len; i = i + 1ULL) {
-        staged[out_i] = rt_crypto_array_get(c_value, (spl_i64)i);
+        staged[out_i] = (spl_u8)((spl_u64)rt_index_arg(rt_crypto_array_get(c_value, (spl_i64)i)) & 0xffULL);
         out_i = out_i + 1ULL;
     }
 
     spl_i64 out = rt_crypto_byte_array_new_len((spl_i64)total);
-    spl_i64 *data = (spl_i64 *)(spl_u64)rt_array_data_ptr(out);
-    if (!data) {
+    if (!rt_array_data_ptr(out)) {
         return rt_empty_bytes();
     }
     for (spl_u64 i = 0; i < total; i = i + 1ULL) {
-        data[i] = staged[i];
+        rt_crypto_byte_array_store(out, i, staged[i]);
     }
     return out;
 }
@@ -163,12 +160,11 @@ spl_i64 rt_ed25519_sign_seed(spl_i64 seed_value, spl_i64 public_key_value, spl_i
     ed25519_clamp_scalar(a);
 
     spl_i64 prefix_value = rt_crypto_byte_array_new_len(32);
-    spl_i64 *prefix_data = (spl_i64 *)(spl_u64)rt_array_data_ptr(prefix_value);
-    if (!prefix_data) {
+    if (!rt_array_data_ptr(prefix_value)) {
         return rt_empty_bytes();
     }
     for (spl_u64 i = 0; i < 32ULL; i = i + 1ULL) {
-        prefix_data[i] = rt_int((spl_i64)h[32ULL + i]);
+        rt_crypto_byte_array_store(prefix_value, i, h[32ULL + i]);
     }
 
     spl_i64 prefix_msg_value = rt_concat_arrays3(prefix_value, message_value, rt_empty_bytes());

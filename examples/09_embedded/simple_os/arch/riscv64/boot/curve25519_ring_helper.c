@@ -39,12 +39,11 @@ static int rt_copy_32_bytes_in(spl_i64 array_value, spl_u8 out[32]) {
 
 static spl_i64 rt_copy_32_bytes_out(const spl_u8 in[32]) {
     spl_i64 out = rt_crypto_byte_array_new_len(32);
-    spl_i64 *data = (spl_i64 *)(spl_u64)rt_array_data_ptr(out);
-    if (!data) {
+    if (!rt_array_data_ptr(out)) {
         return rt_empty_bytes();
     }
     for (spl_u64 i = 0; i < 32ULL; i = i + 1ULL) {
-        data[i] = rt_int((spl_i64)in[i]);
+        rt_crypto_byte_array_store(out, i, in[i]);
     }
     return out;
 }

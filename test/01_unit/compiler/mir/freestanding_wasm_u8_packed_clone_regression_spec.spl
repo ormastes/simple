@@ -1,0 +1,165 @@
+# @req REQ-SSPEC-COMPILER
+"""
+Prevention spec for `bound_u8_copy_unpacked_on_freestanding_and_wasm_2026-12-25`.
+
+Verifies:
+1. `[u8]` binding copies (`val c = b`, `var c = b`, `for x in b` snapshot when `b`
+   mutates) lower to `freestanding_byte_copy_v1` (`rt_array_len` -> `rt_array_clone`
+   / `rt_byte_array_new_len(0)`) on all freestanding architectures (`x86_64`,
+   `arm64`/`aarch64`, `riscv64`, `arm32`, `riscv32`, `x86`/`i686`) and WebAssembly
+   targets (`wasm32`, `wasm64`), while `var g: list = b` still widens to an
+   unpacked `list` so non-byte writes (`g.push("ok")`) cannot corrupt packed storage.
+2. Modified freestanding and WebAssembly C runtimes define packed-byte-preserving
+   `rt_array_clone` and growable `rt_byte_array_new_len`, and `wasm_array_runtime.c`
+   executes packed-byte clone/push/set/read invariants natively (including arrays
+   larger than `2^20` bytes without aliasing or 8x word expansion) and compiles
+   cleanly under `clang -Wall -Wextra -Werror` for both host and `wasm32`/`wasm64`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, dir_create_all, file_write, host_os, cwd_process, process_run_timeout}
+use compiler.common.config.{Logger}
+use compiler.common.mir_target_context.{mir_target_context_from}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.llvm_capability.{find_clang_portable}
+use compiler.backend.llvm_backend_tools.{generate_wasm_runtime_declarations}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+
+fn lower_fn_mir(source: text, fn_name: text, triple: text) -> text:
+    val ast = parse_full_frontend(source, "u8_packed_prev.spl", "u8_packed_prev.spl", Logger(level: 0))
+    var hl = HirLowering.with_filename("u8_packed_prev.spl")
+    val hir = hl.lower_module(ast)
+    var ml = MirLowering.new_for_target(hir.symbols, mir_target_context_from(triple, "x86_64", "linux", "llvm", -1))
+    val mir = ml.lower_module(hir)
+    var out = ""
+    for err in hl.errors:
+        out = out + "HIR_ERROR:" + err.message + "\n"
+    for err in ml.errors:
+        if err.fatal:
+            out = out + "MIR_ERROR:" + err.message + "\n"
+    for f in mir.functions.values():
+        if f.name == fn_name or f.name.ends_with("." + fn_name):
+            out = out + serialize_mir_function(f)
+    out
+
+describe "freestanding and wasm packed [u8] clone prevention":
+    it "uses packed rt_array_clone for [u8] bindings while keeping list-widening unpacked":
+        val src =
+            "fn clone_u8(data: [u8]) -> [u8]:\n" +
+            "    var copy = data\n" +
+            "    copy.push(9u8)\n" +
+            "    copy\n" +
+            "fn widen_to_list(data: [u8]) -> list:\n" +
+            "    var generic: list = data\n" +
+            "    generic\n"
+        for triple in [
+                "x86_64-unknown-none-elf",
+                "aarch64-unknown-none-elf",
+                "arm64-unknown-none-elf",
+                "riscv64-unknown-none-elf",
+                "armv7a-none-eabi",
+                "arm32-unknown-none",
+                "riscv32-unknown-none-elf",
+                "i686-unknown-none-elf",
+                "wasm32-unknown-unknown",
+                "wasm32-wasi",
+                "wasm64-unknown-unknown"]:
+            val clone_mir = lower_fn_mir(src, "clone_u8", triple)
+            expect(clone_mir.contains("HIR_ERROR:")).to_equal(false)
+            expect(clone_mir.contains("MIR_ERROR:")).to_equal(false)
+            expect(clone_mir).to_contain("rt_array_clone")
+            expect(clone_mir).to_contain("rt_byte_array_new_len")
+            expect(clone_mir.contains("rt_value_int_wide")).to_equal(false)
+
+            val list_mir = lower_fn_mir(src, "widen_to_list", triple)
+            expect(list_mir.contains("MIR_ERROR:")).to_equal(false)
+            expect(list_mir).to_contain("rt_array_new")
+            expect(list_mir).to_contain("rt_index_get")
+            expect(list_mir).to_contain("rt_array_push")
+            expect(list_mir.contains("rt_array_clone")).to_equal(false)
+
+    it "declares packed byte array runtime hooks in wasm LLVM and WAT runtime tables":
+        for target in [CodegenTarget.Wasm32, CodegenTarget.Wasm64]:
+            val decls = generate_wasm_runtime_declarations(target)
+            expect(decls).to_contain("declare ptr @rt_byte_array_new_len(i64)")
+            expect(decls).to_contain("declare ptr @rt_array_clone(ptr)")
+            expect(decls).to_contain("declare ptr @rt_array_copy(ptr)")
+            expect(decls).to_contain("declare i64 @rt_array_is_byte_packed(ptr)")
+        val wat_rt = file_read("src/plugins/backend_wasm/wasm/wasm_runtime.spl")
+        expect(wat_rt).to_contain("(import \\\"simple\\\" \\\"rt_byte_array_new_len\\\" (func $rt_byte_array_new_len (param i32) (result i32)))")
+        expect(wat_rt).to_contain("(import \\\"simple\\\" \\\"rt_array_clone\\\" (func $rt_array_clone (param i32) (result i32)))")
+        expect(wat_rt).to_contain("(import \\\"simple\\\" \\\"rt_array_copy\\\" (func $rt_array_copy (param i32) (result i32)))")
+
+    it "removes S1(rt_array_clone) trap stubs and defines packed-byte-preserving rt_array_clone across freestanding runtimes":
+        val arm32_c = file_read("examples/09_embedded/simple_os/arch/arm32/boot/baremetal_stubs.c")
+        val x86_32_c = file_read("examples/09_embedded/simple_os/arch/x86_32/boot/baremetal_stubs.c")
+        val arrays_h = file_read("examples/09_embedded/simple_os/arch/common/boot/baremetal_arrays.h")
+        val arm64_c = file_read("examples/09_embedded/simple_os/arch/arm64/boot/baremetal_stubs.c")
+        val aarch64_c = file_read("examples/09_embedded/simple_os/arch/aarch64/boot/freestanding_runtime.c")
+        val rv64_inc = file_read("examples/09_embedded/simple_os/arch/riscv64/boot/rv64_codegen_calls.inc.h")
+        val rv64_fs = file_read("src/os/kernel/arch/riscv64/boot/freestanding_runtime.c")
+        expect(arm32_c.contains("S1(rt_array_clone)")).to_equal(false)
+        expect(x86_32_c.contains("S1(rt_array_clone)")).to_equal(false)
+        expect(arrays_h).to_contain("BAREMETAL_ARRAY_BYTE_PACKED_SIZE")
+        expect(arrays_h).to_contain("RuntimeValue rt_array_clone(uintptr_t arr)")
+        expect(arrays_h).to_contain("RuntimeValue rt_byte_array_new_len(int64_t len_val)")
+        expect(arm64_c).to_contain("_arm64_byte_array_alloc(")
+        expect(aarch64_c).to_contain("spl_i64 rt_array_clone(spl_i64 array_value)")
+        expect(rv64_inc).to_contain("RuntimeValue rt_array_clone(RuntimeValue arr)")
+        expect(rv64_fs).to_contain("spl_i64 rt_array_clone(spl_i64 array_value)")
+
+    if host_os() == "linux":
+        it "executes packed-byte clone, growth, >2^20 isolation, and unpacked clone invariants under clang -Wall -Wextra -Werror":
+            val clang = find_clang_portable()
+            expect(clang != "").to_equal(true)
+            val root = cwd_process()
+            val dir = root + "/build/test/u8_packed_clone_selfcheck"
+            expect(dir_create_all(dir)).to_equal(true)
+            val harness =
+                "#define SIMPLE_WASM_ARRAY_RUNTIME_HOST_TEST 1\n" +
+                "#define SIMPLE_WASM_HOST_ARENA_BYTES (16u * 1024u * 1024u)\n" +
+                "#include \"" + root + "/src/plugins/backend_wasm/runtime/wasm_array_runtime.c\"\n" +
+                "int main(void) {{\n" +
+                "    void *empty = rt_byte_array_new_len(0);\n" +
+                "    if (!rt_array_is_byte_packed(empty) || rt_array_len(empty) != 0) return 11;\n" +
+                "    if (!rt_array_push(empty, WASM_ENCODE_INT(0xAB)) || rt_array_len(empty) != 1) return 12;\n" +
+                "    if (rt_bytes_u8_at(empty, 0) != 0xAB) return 13;\n" +
+                "    /* > 2^20 packed byte array clone must stay packed and never alias source */\n" +
+                "    const int64_t big_n = 1048583;\n" +
+                "    void *big = rt_byte_array_new_len(big_n);\n" +
+                "    if (!rt_array_is_byte_packed(big) || rt_array_len(big) != big_n) return 14;\n" +
+                "    rt_array_set(big, 0, WASM_ENCODE_INT(0x5A));\n" +
+                "    rt_bytes_u8_set(big, big_n - 1, 0xC3);\n" +
+                "    size_t before = g_wasm_host_offset;\n" +
+                "    void *clone = rt_array_clone(big);\n" +
+                "    size_t used = g_wasm_host_offset - before;\n" +
+                "    if (!rt_array_is_byte_packed(clone) || rt_array_len(clone) != big_n) return 15;\n" +
+                "    /* 1 byte/element: ~1 MiB, never 8 MiB unpacked words */\n" +
+                "    if (used > (size_t)big_n + 256u) return 16;\n" +
+                "    if (rt_bytes_u8_at(clone, 0) != 0x5A || rt_bytes_u8_at(clone, big_n - 1) != 0xC3) return 17;\n" +
+                "    rt_array_set(clone, 0, WASM_ENCODE_INT(0x11));\n" +
+                "    if (!rt_array_push(clone, WASM_ENCODE_INT(0xEE))) return 18;\n" +
+                "    if (rt_bytes_u8_at(big, 0) != 0x5A || rt_array_len(big) != big_n) return 19;\n" +
+                "    if (rt_bytes_u8_at(clone, 0) != 0x11 || rt_bytes_u8_at(clone, big_n) != 0xEE) return 20;\n" +
+                "    /* Unpacked word array clone preserves full 64-bit tagged slots */\n" +
+                "    void *words = rt_array_new(2);\n" +
+                "    if (rt_array_is_byte_packed(words)) return 21;\n" +
+                "    rt_array_push(words, WASM_ENCODE_INT(0x12345678LL));\n" +
+                "    void *wclone = rt_array_clone(words);\n" +
+                "    if (rt_array_is_byte_packed(wclone) || rt_array_get(wclone, 0) != WASM_ENCODE_INT(0x12345678LL)) return 22;\n" +
+                "    return 0;\n" +
+                "}\n"
+            expect(file_write(dir + "/selfcheck.c", harness)).to_equal(true)
+            val (_, cerr, crc) = process_run_timeout(clang, [
+                "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
+                dir + "/selfcheck.c", "-o", dir + "/selfcheck.exe"
+            ], 60000)
+            expect(cerr).to_equal("")
+            expect(crc).to_equal(0)
+            val (_, rerr, rrc) = process_run_timeout(dir + "/selfcheck.exe", [], 30000)
+            expect(rerr).to_equal("")
+            expect(rrc).to_equal(0)

@@ -1,6 +1,6 @@
 # Native: `xs.join(sep)` over elements that are not text gave only the separators
 
-Status: open (step a repaired, steps b and c remain). Severity: P1.
+Status: FIXED (2026-12-27, Decision 39 steps a/b/c complete: E-JOIN-NON-TEXT fatal MIR lowering error for typed and literal non-text receivers + runtime panic for erased/dynamic non-text elements). Severity: P1.
 Found in review 153 (case 8 of its probe); first seen by the author of the
 reviewed change.
 

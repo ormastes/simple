@@ -116,19 +116,20 @@ beside a value, an integer beside a float, integers of two widths, and two
 different records. A literal compared with a `list` (`d == [1, "x"]`) is a `list`
 too. The same cap and level switch apply.
 
-`W-JOIN-NON-TEXT` counts `xs.join(sep)` on a list whose declared element type is
-a number, a bool, a char or an option. `join` takes text elements only (decision
-39): the program stops there with "join needs text elements", and a later
-release refuses it at compile time.
+`E-JOIN-NON-TEXT` (promoted from the former `W-JOIN-NON-TEXT` lowering advisory
+in decision 39, step c) refuses `xs.join(sep)` and `[e0, e1].join(sep)` at
+compile time when the element type is known to be a number, a bool, a char or an
+option. `join` takes text elements only:
 
 ```simple
 val a: [i64] = [10, 11]
-a.join(" ")                        # warning: this list holds integer elements
+a.join(" ")                        # error E-JOIN-NON-TEXT: this list holds integer elements
 a.map(\x: "{x}").join(" ")         # fine
 ```
 
-Silent for a `[text]`, and where the element type is not known (`list`, a type
-parameter): there the element is tested when the program runs.
+Silent for `[text]`, and where the element type is not known (`list`, a type
+parameter): there the element is tested when the program runs and stops with
+"join needs text elements".
 
 ### `W-PARAM-WRITE-NO-MUT`: a write through a parameter without `mut`
 

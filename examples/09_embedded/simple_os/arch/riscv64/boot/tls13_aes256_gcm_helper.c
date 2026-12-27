@@ -44,7 +44,7 @@ static spl_i64 rt_crypto_out_new(spl_u64 len) {
 }
 
 static void rt_crypto_out_set(spl_i64 out, spl_u64 index, spl_u8 value) {
-    ((spl_i64 *)(spl_u64)rt_array_data_ptr(out))[index] = rt_int((spl_i64)value);
+    rt_crypto_byte_array_store(out, index, value);
 }
 #endif
 
