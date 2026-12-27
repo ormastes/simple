@@ -2048,7 +2048,9 @@ impl Lowerer {
         };
         let saved_generic_return_tails = std::mem::replace(&mut self.fn_generic_return_tails, generic_return_tails);
         self.infer_open_lambda_locals(effective_body, declared_return_type, params_len, &mut ctx);
+        ctx.in_tail_block = true;
         let lowered_body = self.lower_block(effective_body, &mut ctx);
+        ctx.in_tail_block = false;
         self.fn_generic_return_tails = saved_generic_return_tails;
         self.fn_tail_value_names = saved_tail_value_names;
         self.value_tail_match = saved_value_tail_match;

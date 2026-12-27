@@ -159,6 +159,10 @@ pub(super) struct FunctionContext {
     /// The `val` slots whose declaration has a value: a later assignment is an
     /// error. `val x: T` without a value may be assigned.
     pub initialized_val_locals: std::collections::HashSet<usize>,
+    /// True while lowering the function body's own tail block (or a trailing
+    /// `if`/`match` arm of it), where a final bare expression is the implicit
+    /// return value of the function.
+    pub in_tail_block: bool,
 }
 
 impl FunctionContext {
@@ -200,6 +204,7 @@ impl FunctionContext {
             tested_accessor_locals: HashSet::new(),
             tested_accessor_reads: HashSet::new(),
             initialized_val_locals: std::collections::HashSet::new(),
+            in_tail_block: false,
         }
     }
 
@@ -242,6 +247,7 @@ impl FunctionContext {
             tested_accessor_locals: HashSet::new(),
             tested_accessor_reads: HashSet::new(),
             initialized_val_locals: std::collections::HashSet::new(),
+            in_tail_block: false,
         }
     }
 

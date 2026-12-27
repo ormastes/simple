@@ -160,7 +160,11 @@ pub(crate) fn has_coercible_slot_type(ty: &Type) -> bool {
 /// for either runtime coercion (`has_coercible_slot_type`) or E1003 literal
 /// range checks (`has_narrow_integer_payload`, including `fn(...) -> u8`).
 pub(crate) fn should_record_declared_slot_type(ty: &Type) -> bool {
-    has_coercible_slot_type(ty) || crate::impl_duplicate_check::has_narrow_integer_payload(ty)
+    let resolved = super::resolve_declared_type_alias(ty);
+    has_coercible_slot_type(&resolved)
+        || crate::impl_duplicate_check::has_narrow_integer_payload(&resolved)
+        || crate::hir::lower::is_optional_ast_type(&resolved)
+        || crate::hir::lower::collection_element_is_optional_ast_type(&resolved)
 }
 
 fn value_needs_declared_coercion(value: &Value, ty: &Type) -> bool {

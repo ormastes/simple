@@ -200,18 +200,38 @@ pub(crate) fn build_vreg_types(
                     // of scope for this contained fix.
                     MirInst::MethodCallStatic {
                         dest: Some(d),
+                        receiver,
                         func_name,
                         ..
-                    } if func_name == "trim"
-                        || func_name == "trim_start"
-                        || func_name == "trim_end"
-                        || func_name == "appended"
-                        || func_name == "prepended"
-                        || func_name.ends_with(".trim")
-                        || func_name.ends_with(".trim_start")
-                        || func_name.ends_with(".trim_end")
-                        || func_name.ends_with(".appended")
-                        || func_name.ends_with(".prepended") =>
+                    } if {
+                        // Only stamp STRING for string-owned calls or bare
+                        // calls whose receiver is not a known non-string type
+                        // and where no user type defines a non-string-returning
+                        // method of the same name (e.g. `Word.trim() -> Word`;
+                        // seed_jit_own_len_after_own_trim_gives_minus_one_2026-12-26).
+                        let is_text_method = |m: &str| {
+                            matches!(m, "trim" | "trim_start" | "trim_end" | "appended" | "prepended")
+                        };
+                        match func_name.rsplit_once('.') {
+                            Some((owner, m)) if is_text_method(m) => {
+                                matches!(owner, "str" | "String" | "string" | "text")
+                                    || matches!(function_return_types.get(func_name.as_str()), Some(&TypeId::STRING))
+                            }
+                            None if is_text_method(func_name.as_str()) => {
+                                match types_map.get(receiver).copied() {
+                                    Some(TypeId::STRING) => true,
+                                    Some(ty) if ty != TypeId::ANY => false,
+                                    _ => {
+                                        let suffix = format!(".{func_name}");
+                                        !function_return_types
+                                            .iter()
+                                            .any(|(k, v)| k.ends_with(&suffix) && *v != TypeId::STRING)
+                                    }
+                                }
+                            }
+                            _ => false,
+                        }
+                    } =>
                     {
                         types_map.insert(*d, TypeId::STRING);
                     }

@@ -1,0 +1,36 @@
+# @req REQ-SSPEC-UNIT
+# @cover src/compiler_rust/compiler/src/hir/lower/stmt_lowering.rs
+# Tracks: doc/08_tracking/bug/db/seed_jit_spec_entry_library_hook_and_after_all_failures_pass_2026-12-24.sdn
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_get, file_exists, file_write, dir_create_all}
+use app.io.process_ops.{process_run_timeout}
+use app.io.sysinfo_ops.{getpid}
+
+describe "JIT spec entry before_all hook rejection and normal spec library exemption prevention":
+    it "records before_all hook as dropped while plain specs still execute on cranelift-jit":
+        val bin = env_get("SIMPLE_BINARY") ?? ""
+        expect(bin).to_not_equal("")
+        expect(file_exists(bin)).to_equal(true)
+        val root = "build/tmp/jit_hook_prev_{getpid()}"
+        expect(dir_create_all(root)).to_equal(true)
+
+        val before_all_spec = root + "/before_all_fail_spec.spl"
+        val src_ba = "use std.spec.*\ndescribe \"before_all\":\n    before_all:\n        expect(1).to_equal(2)\n    it \"passes\":\n        expect(1).to_equal(1)\n"
+        expect(file_write(before_all_spec, src_ba)).to_equal(true)
+
+        val (out_ba, err_ba, code_ba) = process_run_timeout("sh", ["-c",
+            "SIMPLE_LIB=src SIMPLE_JIT_SPEC_ENTRY=1 SIMPLE_JIT_STRICT_ALL=1 SIMPLE_EXECUTION_MODE=jit '{bin}' run '{before_all_spec}'"], 60000)
+        val combined_ba = out_ba + err_ba
+        expect(combined_ba.contains("executed on cranelift-jit")).to_equal(false)
+        expect(combined_ba).to_contain("before_all hook")
+        expect(code_ba != 0).to_equal(true)
+
+        val plain_spec = root + "/plain_ok_spec.spl"
+        val src_ok = "use std.spec.*\ndescribe \"plain\":\n    it \"passes\":\n        expect(2 + 2).to_equal(4)\n"
+        expect(file_write(plain_spec, src_ok)).to_equal(true)
+
+        val (out_ok, err_ok, code_ok) = process_run_timeout("sh", ["-c",
+            "SIMPLE_LIB=src SIMPLE_JIT_SPEC_ENTRY=1 SIMPLE_JIT_STRICT_ALL=1 SIMPLE_EXECUTION_MODE=jit '{bin}' run '{plain_spec}'"], 60000)
+        val combined_ok = out_ok + err_ok
+        expect(combined_ok).to_contain("executed on cranelift-jit: 1 passed, 0 failed")
+        expect(code_ok).to_equal(0)

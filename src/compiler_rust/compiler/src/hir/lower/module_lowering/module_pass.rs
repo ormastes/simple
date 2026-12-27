@@ -1903,12 +1903,26 @@ impl Lowerer {
         }
     }
 
-    /// `Kind` / `dyn Kind` / `Kind?` / `(dyn Kind)?` -> `Some("Kind")`; every other shape -> `None`.
+    /// Whether a parameter type is spelled as an optional (`T?` or `Option<T>`).
+    pub(crate) fn is_optional_param_type(ty: Option<&simple_parser::ast::Type>) -> bool {
+        use simple_parser::ast::Type;
+        match ty {
+            Some(Type::Optional(_)) => true,
+            Some(Type::Generic { name, args }) if name == "Option" && args.len() == 1 => true,
+            _ => false,
+        }
+    }
+
+    /// `Kind` / `dyn Kind` / `Kind?` / `(dyn Kind)?` / `Option<Kind>` -> `Some("Kind")`; every other shape -> `None`.
     pub(crate) fn simple_param_type_name(ty: Option<&simple_parser::ast::Type>) -> Option<String> {
         use simple_parser::ast::Type;
         match ty? {
             Type::Simple(name) | Type::DynTrait(name) => Some(name.clone()),
             Type::Optional(inner) => match inner.as_ref() {
+                Type::Simple(name) | Type::DynTrait(name) => Some(name.clone()),
+                _ => None,
+            },
+            Type::Generic { name, args } if name == "Option" && args.len() == 1 => match &args[0] {
                 Type::Simple(name) | Type::DynTrait(name) => Some(name.clone()),
                 _ => None,
             },
@@ -1986,7 +2000,7 @@ impl Lowerer {
         } else {
             user_params
                 .iter()
-                .map(|p| matches!(p.ty.as_ref(), Some(simple_parser::ast::Type::Optional(_))))
+                .map(|p| Self::is_optional_param_type(p.ty.as_ref()))
                 .collect()
         };
         let trait_row: Vec<bool> = if is_variadic {
@@ -2140,7 +2154,7 @@ impl Lowerer {
                     } else {
                         f.params
                             .iter()
-                            .map(|p| matches!(p.ty.as_ref(), Some(simple_parser::ast::Type::Optional(_))))
+                            .map(|p| Self::is_optional_param_type(p.ty.as_ref()))
                             .collect()
                     },
                 );
@@ -2236,7 +2250,7 @@ impl Lowerer {
                     let user_params = if method.params.first().is_some_and(|p| p.name == "self") {
                         &method.params[1..]
                     } else { &method.params[..] };
-                    self.record_method_param_names(&enum_.name, &method.name, user_params);
+                    self.record_method_param_type_names(&enum_.name, &method.name, user_params, method.is_static);
                     if user_params.iter().any(|p| p.default.is_some()) {
                         self.fn_param_defaults.insert(
                             format!("{}.{}", enum_.name, method.name),

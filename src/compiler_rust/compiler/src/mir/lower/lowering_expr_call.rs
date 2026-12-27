@@ -1532,7 +1532,7 @@ impl<'a> MirLowerer<'a> {
 
             // Check if this is an enum variant constructor (e.g., "Color::Blue" or "Color.Blue")
             if let Some((enum_name, variant_name)) = Self::split_enum_qualified_name(name) {
-                if arg_regs.len() == 1 {
+                if arg_regs.len() == 1 && !self.function_param_types.contains_key(name) {
                     let receiver = args.first();
                     match variant_name {
                         "unwrap" => {

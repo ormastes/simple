@@ -67,6 +67,8 @@ fn absence_guard_subject_expr(expr: &Expr) -> Option<PlaceSubject<'_>> {
         Expr::Binary { op: ast::BinOp::Eq, left, right } => match (left.as_ref(), right.as_ref()) {
             (Expr::Identifier(_), nil) if is_nil_or_none(nil) => left.as_ref(),
             (nil, Expr::Identifier(_)) if is_nil_or_none(nil) => right.as_ref(),
+            (place @ Expr::FieldAccess { .. }, nil) if is_nil_or_none(nil) => place,
+            (nil, place @ Expr::FieldAccess { .. }) if is_nil_or_none(nil) => place,
             _ => return None,
         },
         _ => return None,
@@ -1019,11 +1021,56 @@ pub(crate) enum AccessorBinding<'a> {
     Tested(Vec<usize>),
 }
 
+/// Query interface for whether a syntactic slot accepts an optional
+/// (`T?` / `Option<T>`). Shared by HIR lowering and the tree-walk interpreter
+/// so Decision 21's optional-place rule agrees across every engine.
+pub(crate) trait OptionalPlaceOracle {
+    fn return_is_optional(&self) -> bool;
+    fn call_param_is_optional(&self, callee: &Expr, arg_idx: usize, arg_name: Option<&str>) -> bool;
+    fn method_arg_is_optional(&self, receiver: &Expr, method: &str, arg_idx: usize, arg_name: Option<&str>) -> bool;
+    fn struct_field_is_optional(&self, struct_name: &str, field_name: &str) -> bool;
+    fn assign_target_is_optional(&self, target: &Expr) -> bool;
+}
+
+pub(crate) fn is_optional_ast_type(ty: &ast::Type) -> bool {
+    matches!(ty, ast::Type::Optional(_))
+        || matches!(ty, ast::Type::Generic { name, args } if name == "Option" && args.len() == 1)
+}
+
+pub(crate) fn collection_element_is_optional_ast_type(ty: &ast::Type) -> bool {
+    match ty {
+        ast::Type::Array { element, .. } => is_optional_ast_type(element),
+        ast::Type::Generic { name, args } if matches!(name.as_str(), "Dict" | "HashMap") && args.len() == 2 => {
+            is_optional_ast_type(&args[1])
+        }
+        ast::Type::Generic { name, args }
+            if matches!(name.as_str(), "List" | "Array" | "Vec") && args.len() == 1 =>
+        {
+            is_optional_ast_type(&args[0])
+        }
+        _ => false,
+    }
+}
+
 /// `None` when the statement is no such binding, or its annotation is `T?`
 /// or `any`. `tail` is the rest of the block. An annotation always wins.
 /// ponytail: a receiver that is no plain place (`f().pop()`) is not checked,
 /// because the check reads the receiver once more; lift it with a temporary.
 pub(crate) fn accessor_binding<'a>(node: &'a Node, tail: &[Node]) -> Option<AccessorBinding<'a>> {
+    accessor_binding_with_oracle(node, &[], tail, false, None)
+}
+
+/// Like `accessor_binding`, additionally checking whether every use of the
+/// bound name in `tail` flows exclusively into optional (`T?` / `Option<T>`)
+/// places (Decision 21 addition:
+/// `seed_first_of_named_array_stops_before_optional_place_2026-12-24`).
+pub(crate) fn accessor_binding_with_oracle<'a>(
+    node: &'a Node,
+    prefix: &[Node],
+    tail: &[Node],
+    tail_is_return: bool,
+    oracle: Option<&dyn OptionalPlaceOracle>,
+) -> Option<AccessorBinding<'a>> {
     let Node::Let(stmt) = node else { return None };
     let Some(Expr::MethodCall { receiver, method, args, .. }) = &stmt.value else { return None };
     if !args.is_empty() || !matches!(method.as_str(), "pop" | "first" | "last") {
@@ -1044,12 +1091,618 @@ pub(crate) fn accessor_binding<'a>(node: &'a Node, tail: &[Node]) -> Option<Acce
             if !tests.is_empty() {
                 return Some(AccessorBinding::Tested(tests));
             }
+            if let Some(oracle) = oracle {
+                let opt_reads = optional_place_uses(name, prefix, tail, tail_is_return, oracle);
+                if !opt_reads.is_empty() {
+                    return Some(AccessorBinding::Tested(opt_reads));
+                }
+            }
         }
     }
     is_plain_place(receiver).then_some(AccessorBinding::MustExist {
         receiver: receiver.as_ref(),
         method: method.as_str(),
     })
+}
+
+fn let_binding_name_and_type<'a>(stmt: &'a ast::LetStmt) -> (Option<&'a str>, Option<&'a ast::Type>) {
+    let (pattern, annotation) = match &stmt.pattern {
+        Pattern::Typed { pattern, ty } => (pattern.as_ref(), Some(ty)),
+        other => (other, stmt.ty.as_ref()),
+    };
+    let name = match pattern {
+        Pattern::Identifier(n) | Pattern::MutIdentifier(n) => Some(n.as_str()),
+        _ => None,
+    };
+    (name, annotation)
+}
+
+/// Returns the identifier addresses of `name` in `tail` iff `name` is used at
+/// least once in `tail` and EVERY use flows directly into a `T?` / `Option<T>`
+/// place (return/tail, call/method/struct/enum arg, typed `let`, assignment,
+/// array element, push/append/insert, or dict/array index store).
+fn optional_place_uses(
+    name: &str,
+    prefix: &[Node],
+    tail: &[Node],
+    tail_is_return: bool,
+    oracle: &dyn OptionalPlaceOracle,
+) -> Vec<usize> {
+    struct Walker<'a> {
+        name: &'a str,
+        oracle: &'a dyn OptionalPlaceOracle,
+        local_types: std::collections::HashMap<&'a str, &'a ast::Type>,
+        in_lambda: bool,
+        optional_reads: Vec<usize>,
+        non_optional_use: bool,
+    }
+
+    impl<'a> Walker<'a> {
+        fn local_target_is_optional(&self, target: &Expr) -> bool {
+            match target {
+                Expr::Identifier(n) => self.local_types.get(n.as_str()).is_some_and(|t| is_optional_ast_type(t)),
+                Expr::Index { receiver, .. } => match receiver.as_ref() {
+                    Expr::Identifier(n) => self
+                        .local_types
+                        .get(n.as_str())
+                        .is_some_and(|t| collection_element_is_optional_ast_type(t)),
+                    _ => false,
+                },
+                _ => false,
+            }
+        }
+
+        fn visit_expr_in_slot(&mut self, expr: &'a Expr, slot_is_opt: bool, elem_slot_is_opt: bool) {
+            if self.non_optional_use {
+                return;
+            }
+            if slot_is_opt && matches!(expr, Expr::Identifier(n) if n == self.name) {
+                self.optional_reads.push(expr as *const Expr as usize);
+                return;
+            }
+            if elem_slot_is_opt {
+                if let Expr::Array(items) = expr {
+                    for item in items {
+                        self.visit_expr_in_slot(item, true, false);
+                    }
+                    return;
+                }
+            }
+            if slot_is_opt {
+                if let Expr::If {
+                    condition,
+                    then_branch,
+                    else_branch,
+                    ..
+                } = expr
+                {
+                    self.visit_expr(condition);
+                    self.visit_expr_in_slot(then_branch, true, false);
+                    if let Some(el) = else_branch {
+                        self.visit_expr_in_slot(el, true, false);
+                    }
+                    return;
+                }
+            }
+            self.visit_expr(expr);
+        }
+
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            if self.non_optional_use {
+                return;
+            }
+            match expr {
+                Expr::Identifier(n) if n == self.name => {
+                    self.non_optional_use = true;
+                }
+                Expr::Call { callee, args } => {
+                    self.visit_expr(callee);
+                    for (i, arg) in args.iter().enumerate() {
+                        let opt = self.oracle.call_param_is_optional(callee, i, arg.name.as_deref());
+                        self.visit_expr_in_slot(&arg.value, opt, false);
+                    }
+                }
+                Expr::MethodCall {
+                    receiver, method, args, ..
+                } => {
+                    self.visit_expr(receiver);
+                    for (i, arg) in args.iter().enumerate() {
+                        let mut opt = self
+                            .oracle
+                            .method_arg_is_optional(receiver, method, i, arg.name.as_deref());
+                        if !opt
+                            && matches!(
+                                (method.as_str(), i, args.len()),
+                                ("push" | "append", 0, 1) | ("insert", 1, 2)
+                            )
+                        {
+                            if let Expr::Identifier(recv_name) = receiver.as_ref() {
+                                if self
+                                    .local_types
+                                    .get(recv_name.as_str())
+                                    .is_some_and(|t| collection_element_is_optional_ast_type(t))
+                                {
+                                    opt = true;
+                                }
+                            }
+                        }
+                        self.visit_expr_in_slot(&arg.value, opt, false);
+                    }
+                }
+                Expr::StructInit { name: sname, fields, spread } => {
+                    for (fname, fval) in fields {
+                        let opt = self.oracle.struct_field_is_optional(sname, fname);
+                        self.visit_expr_in_slot(fval, opt, false);
+                    }
+                    if let Some(sp) = spread {
+                        self.visit_expr(sp);
+                    }
+                }
+                Expr::Binary { left, right, .. } => {
+                    self.visit_expr(left);
+                    self.visit_expr(right);
+                }
+                Expr::Unary { operand, .. }
+                | Expr::Try(operand)
+                | Expr::ForceUnwrap(operand)
+                | Expr::ExistsCheck(operand)
+                | Expr::Await(operand)
+                | Expr::Yield(Some(operand))
+                | Expr::Spawn(operand)
+                | Expr::Spread(operand)
+                | Expr::Cast { expr: operand, .. }
+                | Expr::FieldAccess { receiver: operand, .. }
+                | Expr::TupleIndex { receiver: operand, .. }
+                | Expr::OptionalChain { expr: operand, .. }
+                | Expr::GenericInst { expr: operand, .. } => {
+                    self.visit_expr(operand);
+                }
+                Expr::Index { receiver, index } => {
+                    self.visit_expr(receiver);
+                    self.visit_expr(index);
+                }
+                Expr::Slice {
+                    receiver,
+                    start,
+                    end,
+                    step,
+                } => {
+                    self.visit_expr(receiver);
+                    if let Some(e) = start {
+                        self.visit_expr(e);
+                    }
+                    if let Some(e) = end {
+                        self.visit_expr(e);
+                    }
+                    if let Some(e) = step {
+                        self.visit_expr(e);
+                    }
+                }
+                Expr::Array(items) | Expr::Tuple(items) => {
+                    for item in items {
+                        self.visit_expr(item);
+                    }
+                }
+                Expr::ArrayRepeat { value, count } => {
+                    self.visit_expr(value);
+                    self.visit_expr(count);
+                }
+                Expr::Dict(entries) => {
+                    for (k, v) in entries {
+                        self.visit_expr(k);
+                        self.visit_expr(v);
+                    }
+                }
+                Expr::FString { parts, .. } => {
+                    for part in parts {
+                        if let ast::FStringPart::Expr(e) = part {
+                            self.visit_expr(e);
+                        }
+                    }
+                }
+                Expr::Coalesce { expr, default }
+                | Expr::UnwrapOr { expr, default }
+                | Expr::UnwrapElse { expr, fallback_fn: default }
+                | Expr::UnwrapOrReturn { expr, default } => {
+                    self.visit_expr(expr);
+                    self.visit_expr(default);
+                }
+                Expr::OptionalMethodCall { receiver, args, .. } => {
+                    self.visit_expr(receiver);
+                    for a in args {
+                        self.visit_expr(&a.value);
+                    }
+                }
+                Expr::If {
+                    condition,
+                    then_branch,
+                    else_branch,
+                    ..
+                } => {
+                    self.visit_expr(condition);
+                    self.visit_expr(then_branch);
+                    if let Some(el) = else_branch {
+                        self.visit_expr(el);
+                    }
+                }
+                Expr::Match { subject, arms } => {
+                    self.visit_expr(subject);
+                    for arm in arms {
+                        if let Some(g) = &arm.guard {
+                            self.visit_expr(g);
+                        }
+                        self.visit_scoped_nodes(&arm.body.statements, false);
+                    }
+                }
+                Expr::DoBlock(nodes) => self.visit_scoped_nodes(nodes, false),
+                Expr::Lambda { params, body, .. } => {
+                    if !params.iter().any(|p| p.name == self.name) {
+                        let prev_in_lambda = self.in_lambda;
+                        let saved_locals = self.local_types.clone();
+                        for p in params {
+                            if let Some(ty) = &p.ty {
+                                self.local_types.insert(p.name.as_str(), ty);
+                            } else {
+                                self.local_types.remove(p.name.as_str());
+                            }
+                        }
+                        self.in_lambda = true;
+                        self.visit_expr(body);
+                        self.in_lambda = prev_in_lambda;
+                        self.local_types = saved_locals;
+                    }
+                }
+                Expr::Range { start, end, .. } => {
+                    if let Some(e) = start {
+                        self.visit_expr(e);
+                    }
+                    if let Some(e) = end {
+                        self.visit_expr(e);
+                    }
+                }
+                _ => {
+                    // Fallback: if any nested expression mentions `name` in an
+                    // unhandled variant, treat it conservatively as non-optional.
+                    let mentions = std::cell::Cell::new(false);
+                    let expr_probe = |e: &Expr| {
+                        if matches!(e, Expr::Identifier(n) if n == self.name) {
+                            mentions.set(true);
+                            return true;
+                        }
+                        false
+                    };
+                    let node_probe = |_: &Node| false;
+                    let probe = super::module_lowering::AstProbe {
+                        expr: &expr_probe,
+                        node: &node_probe,
+                    };
+                    super::module_lowering::expr_any(expr, &probe);
+                    if mentions.get() {
+                        self.non_optional_use = true;
+                    }
+                }
+            }
+        }
+
+        fn visit_scoped_nodes(&mut self, nodes: &'a [Node], tail_is_return: bool) {
+            let saved = self.local_types.clone();
+            self.visit_nodes(nodes, tail_is_return);
+            self.local_types = saved;
+        }
+
+        fn visit_nodes(&mut self, nodes: &'a [Node], tail_is_return: bool) {
+            let last_idx = nodes.len().saturating_sub(1);
+            for (idx, node) in nodes.iter().enumerate() {
+                if self.non_optional_use {
+                    return;
+                }
+                let is_tail = tail_is_return && idx == last_idx;
+                match node {
+                    Node::Let(stmt) => {
+                        let (binding_name, ty) = let_binding_name_and_type(stmt);
+                        let slot_opt = ty.is_some_and(is_optional_ast_type);
+                        let elem_opt = ty.is_some_and(collection_element_is_optional_ast_type);
+                        if let Some(val) = &stmt.value {
+                            self.visit_expr_in_slot(val, slot_opt, elem_opt);
+                        }
+                        if let Some(bn) = binding_name {
+                            if let Some(t) = ty {
+                                self.local_types.insert(bn, t);
+                            } else {
+                                self.local_types.remove(bn);
+                            }
+                        }
+                        if binding_name == Some(self.name) {
+                            return;
+                        }
+                    }
+                    Node::Assignment(stmt) => {
+                        let opt = matches!(stmt.op, ast::AssignOp::Assign)
+                            && (self.oracle.assign_target_is_optional(&stmt.target)
+                                || self.local_target_is_optional(&stmt.target));
+                        self.visit_expr(&stmt.target);
+                        self.visit_expr_in_slot(&stmt.value, opt, false);
+                    }
+                    Node::Return(ret) => {
+                        // A `return` inside a closure returns from the closure,
+                        // never from the enclosing function.
+                        let ret_opt = !self.in_lambda && self.oracle.return_is_optional();
+                        if let Some(val) = &ret.value {
+                            self.visit_expr_in_slot(val, ret_opt, false);
+                        }
+                    }
+                    Node::Expression(expr) => {
+                        self.visit_expr_in_slot(
+                            expr,
+                            !self.in_lambda && is_tail && self.oracle.return_is_optional(),
+                            false,
+                        );
+                    }
+                    Node::If(if_stmt) => {
+                        self.visit_expr(&if_stmt.condition);
+                        self.visit_scoped_nodes(&if_stmt.then_block.statements, is_tail);
+                        for (_, cond, block) in &if_stmt.elif_branches {
+                            self.visit_expr(cond);
+                            self.visit_scoped_nodes(&block.statements, is_tail);
+                        }
+                        if let Some(el) = &if_stmt.else_block {
+                            self.visit_scoped_nodes(&el.statements, is_tail);
+                        }
+                    }
+                    Node::Match(m) => {
+                        self.visit_expr(&m.subject);
+                        for arm in &m.arms {
+                            if let Some(g) = &arm.guard {
+                                self.visit_expr(g);
+                            }
+                            self.visit_scoped_nodes(&arm.body.statements, is_tail);
+                        }
+                    }
+                    Node::While(w) => {
+                        self.visit_expr(&w.condition);
+                        self.visit_scoped_nodes(&w.body.statements, false);
+                    }
+                    Node::For(f) => {
+                        self.visit_expr(&f.iterable);
+                        self.visit_scoped_nodes(&f.body.statements, false);
+                    }
+                    Node::Loop(l) => {
+                        self.visit_scoped_nodes(&l.body.statements, false);
+                    }
+                    other => {
+                        let mentions = std::cell::Cell::new(false);
+                        let expr_probe = |e: &Expr| {
+                            if matches!(e, Expr::Identifier(n) if n == self.name) {
+                                mentions.set(true);
+                                return true;
+                            }
+                            false
+                        };
+                        let node_probe = |_: &Node| false;
+                        let probe = super::module_lowering::AstProbe {
+                            expr: &expr_probe,
+                            node: &node_probe,
+                        };
+                        super::module_lowering::node_any(other, &probe);
+                        if mentions.get() {
+                            self.non_optional_use = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut local_types = std::collections::HashMap::new();
+    for node in prefix {
+        if let Node::Let(stmt) = node {
+            let (bn, ty) = let_binding_name_and_type(stmt);
+            if let Some(bn) = bn {
+                if let Some(t) = ty {
+                    local_types.insert(bn, t);
+                } else {
+                    local_types.remove(bn);
+                }
+            }
+        }
+    }
+    let mut walker = Walker {
+        name,
+        oracle,
+        local_types,
+        in_lambda: false,
+        optional_reads: Vec::new(),
+        non_optional_use: false,
+    };
+    walker.visit_nodes(tail, tail_is_return);
+    if walker.non_optional_use {
+        Vec::new()
+    } else {
+        walker.optional_reads
+    }
+}
+
+struct HirOptionalPlaceOracle<'a> {
+    lowerer: &'a Lowerer,
+    ctx: &'a FunctionContext,
+}
+
+impl<'a> HirOptionalPlaceOracle<'a> {
+    fn resolve_ast_place_type(&self, expr: &Expr) -> Option<TypeId> {
+        match expr {
+            Expr::Identifier(name) => self.ctx.lookup(name).map(|idx| self.ctx.locals[idx].ty),
+            Expr::FieldAccess { receiver, field } => {
+                let mut recv_ty = self.resolve_ast_place_type(receiver)?;
+                if let Some(HirType::Pointer { inner, .. }) = self.lowerer.module.types.get(recv_ty) {
+                    recv_ty = *inner;
+                }
+                match self.lowerer.module.types.get(recv_ty) {
+                    Some(HirType::Struct { fields, .. }) => {
+                        fields.iter().find(|(n, _)| n == field).map(|(_, ty)| *ty)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn enum_variant_arg_is_optional(&self, enum_name: &str, variant_name: &str, arg_idx: usize) -> bool {
+        let Some(ty_id) = self.lowerer.module.types.lookup(enum_name) else {
+            return false;
+        };
+        let Some(HirType::Enum { variants, .. }) = self.lowerer.module.types.get(ty_id) else {
+            return false;
+        };
+        variants
+            .iter()
+            .find(|(v, _)| v == variant_name)
+            .and_then(|(_, payload)| payload.as_ref()?.get(arg_idx))
+            .is_some_and(|ty| self.lowerer.is_optional_source_type(*ty))
+    }
+
+    fn slot_index(names: Option<&Vec<String>>, arg_idx: usize, arg_name: Option<&str>) -> Option<usize> {
+        match arg_name {
+            Some(an) => names?.iter().position(|n| n == an),
+            None => Some(arg_idx),
+        }
+    }
+
+    fn method_key_param_is_optional(&self, key: &str, arg_idx: usize, arg_name: Option<&str>) -> bool {
+        let Some(slot) = Self::slot_index(self.lowerer.method_param_names.get(key), arg_idx, arg_name) else {
+            return false;
+        };
+        self.lowerer
+            .method_param_optional_slots
+            .get(key)
+            .and_then(|row| row.get(slot))
+            .copied()
+            .unwrap_or(false)
+    }
+}
+
+impl OptionalPlaceOracle for HirOptionalPlaceOracle<'_> {
+    fn return_is_optional(&self) -> bool {
+        self.lowerer.is_optional_source_type(self.ctx.return_type)
+    }
+
+    fn struct_field_is_optional(&self, struct_name: &str, field_name: &str) -> bool {
+        let Some(ty_id) = self.lowerer.module.types.lookup(struct_name) else {
+            return false;
+        };
+        match self.lowerer.module.types.get(ty_id) {
+            Some(HirType::Struct { fields, .. }) => fields
+                .iter()
+                .find(|(n, _)| n == field_name)
+                .is_some_and(|(_, ty)| self.lowerer.is_optional_source_type(*ty)),
+            _ => false,
+        }
+    }
+
+    fn call_param_is_optional(&self, callee: &Expr, arg_idx: usize, arg_name: Option<&str>) -> bool {
+        match callee {
+            Expr::Identifier(name) => {
+                if let Some(slot) = Self::slot_index(self.lowerer.fn_param_names.get(name), arg_idx, arg_name) {
+                    if self
+                        .lowerer
+                        .fn_param_optional_slots
+                        .get(name)
+                        .and_then(|row| row.get(slot))
+                        .copied()
+                        .unwrap_or(false)
+                    {
+                        return true;
+                    }
+                    if let Some(&fn_ty) = self.lowerer.globals.get(name) {
+                        if let Some(HirType::Function { params, .. }) = self.lowerer.module.types.get(fn_ty) {
+                            if params.get(slot).is_some_and(|ty| self.lowerer.is_optional_source_type(*ty)) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                if let Some(ty_id) = self.lowerer.module.types.lookup(name) {
+                    if let Some(HirType::Struct { fields, .. }) = self.lowerer.module.types.get(ty_id) {
+                        let field_ty = match arg_name {
+                            Some(an) => fields.iter().find(|(n, _)| n == an).map(|(_, ty)| *ty),
+                            None => fields.get(arg_idx).map(|(_, ty)| *ty),
+                        };
+                        if field_ty.is_some_and(|ty| self.lowerer.is_optional_source_type(ty)) {
+                            return true;
+                        }
+                    }
+                }
+                false
+            }
+            Expr::FieldAccess { receiver, field } => {
+                if let Expr::Identifier(owner) = receiver.as_ref() {
+                    if self.enum_variant_arg_is_optional(owner, field, arg_idx) {
+                        return true;
+                    }
+                    let key = format!("{owner}.{field}");
+                    if self.method_key_param_is_optional(&key, arg_idx, arg_name) {
+                        return true;
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn method_arg_is_optional(&self, receiver: &Expr, method: &str, arg_idx: usize, arg_name: Option<&str>) -> bool {
+        if let Expr::Identifier(owner) = receiver {
+            if self.enum_variant_arg_is_optional(owner, method, arg_idx) {
+                return true;
+            }
+        }
+        if matches!((method, arg_idx), ("push" | "append", 0) | ("insert", 1)) {
+            if let Some(ty) = self.resolve_ast_place_type(receiver) {
+                if let Some(HirType::Array { element, .. }) = self.lowerer.module.types.get(ty) {
+                    if self.lowerer.is_optional_source_type(*element) {
+                        return true;
+                    }
+                }
+            }
+        }
+        let owner_name: Option<String> = match receiver {
+            Expr::Identifier(n) if self.ctx.lookup(n).is_none() => Some(n.clone()),
+            _ => self.resolve_ast_place_type(receiver).and_then(|mut ty| {
+                if let Some(HirType::Pointer { inner, .. }) = self.lowerer.module.types.get(ty) {
+                    ty = *inner;
+                }
+                match self.lowerer.module.types.get(ty) {
+                    Some(HirType::Struct { name, .. } | HirType::Enum { name, .. }) => {
+                        Some(name.rsplit('.').next().unwrap_or(name).to_string())
+                    }
+                    _ => None,
+                }
+            }),
+        };
+        if let Some(owner) = owner_name {
+            let key = format!("{owner}.{method}");
+            if self.method_key_param_is_optional(&key, arg_idx, arg_name) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn assign_target_is_optional(&self, target: &Expr) -> bool {
+        match target {
+            Expr::Identifier(_) | Expr::FieldAccess { .. } => self
+                .resolve_ast_place_type(target)
+                .is_some_and(|ty| self.lowerer.is_optional_source_type(ty)),
+            Expr::Index { receiver, .. } => self.resolve_ast_place_type(receiver).is_some_and(|ty| {
+                match self.lowerer.module.types.get(ty) {
+                    Some(HirType::Array { element, .. }) => self.lowerer.is_optional_source_type(*element),
+                    Some(HirType::Dict { value, .. }) => self.lowerer.is_optional_source_type(*value),
+                    _ => false,
+                }
+            }),
+            _ => false,
+        }
+    }
 }
 
 /// A place that can be read twice: a name, its fields, an index by a name or
@@ -1696,6 +2349,7 @@ impl Lowerer {
         // Owner of the next statement, named by a statement-owner marker
         // (only present in a JIT-synthesized entry `main`, before an imported
         // module's top-level statement). jit_imported_toplevel_statement_reads_entry_import_binding_2026-12-16.
+        let block_is_tail = ctx.in_tail_block;
         let mut statement_owner: Option<String> = None;
         for (index, node) in block.statements.iter().enumerate() {
             if let Some(owner) = crate::interpreter::flatten_statement_owner_marker(node) {
@@ -1711,7 +2365,14 @@ impl Lowerer {
                 let mut local_bindings = Vec::new();
                 invalidate_presence_guarded_places_in_node(node, &mut local_bindings, ctx, false);
             }
-            let binding = accessor_binding(node, &block.statements[index + 1..]);
+            let oracle = HirOptionalPlaceOracle { lowerer: self, ctx };
+            let binding = accessor_binding_with_oracle(
+                node,
+                &block.statements[..index],
+                &block.statements[index + 1..],
+                block_is_tail,
+                Some(&oracle),
+            );
             match (&binding, node) {
                 (Some(AccessorBinding::MustExist { receiver, method }), _) => {
                     stmts.extend(self.lower_empty_accessor_check(receiver, method, ctx)?);
@@ -1722,10 +2383,14 @@ impl Lowerer {
                 }
                 _ => {}
             }
-            match statement_owner.take() {
-                Some(owner) => stmts.extend(self.lower_node_as_owner(node, owner, ctx)?),
-                None => stmts.extend(self.lower_node(node, ctx)?),
-            }
+            let is_last = index + 1 == block.statements.len();
+            ctx.in_tail_block = block_is_tail && is_last && matches!(node, Node::If(_) | Node::Match(_));
+            let lowered = match statement_owner.take() {
+                Some(owner) => self.lower_node_as_owner(node, owner, ctx),
+                None => self.lower_node(node, ctx),
+            };
+            ctx.in_tail_block = block_is_tail;
+            stmts.extend(lowered?);
             // `val alias = subject` of a presence-guarded local proves `alias`
             // present too (immutable copy of the same value): `if active.is_none():
             // .. else: val cuda = active; self.backend = cuda` must not E1003.
@@ -7296,11 +7961,10 @@ impl Lowerer {
                 // example. Record it: the JIT run lane hands the spec to the
                 // interpreter (or stops under SIMPLE_JIT_STRICT_ALL) instead.
                 // doc/08_tracking/bug/db/seed_jit_spec_entry_before_each_failure_is_not_counted_2026-12-24.sdn
-                // The spec library registers its own env-gated hooks
-                // (`_dir_prevention_init` in `src/lib/**/spec.spl`); those are
-                // in every spec and are not the spec's, so they are not
-                // recorded.
-                if !self.in_spec_library_file() {
+                // Only the spec library's own env-gated `_dir_prevention_init`
+                // hooks are exempt; any other hook (even inside
+                // `src/lib/**/spec.spl`) is recorded.
+                if !self.in_spec_library_dir_prevention_init() {
                     crate::hir::lower::record_dropped_unsupported_expr("before_each hook");
                 }
                 if !args.is_empty() {
@@ -7315,9 +7979,34 @@ impl Lowerer {
 
             "after_each" => {
                 // Not lowered at all; see before_each.
-                if !self.in_spec_library_file() {
+                if !self.in_spec_library_dir_prevention_init() {
                     crate::hir::lower::record_dropped_unsupported_expr("after_each hook");
                 }
+                Ok(Some(vec![]))
+            }
+
+            "before_all" => {
+                // Not run under the JIT spec harness, so a failing expectation
+                // in before_all would report false green. Record it as dropped
+                // so SIMPLE_JIT_SPEC_ENTRY hands the spec to the interpreter
+                // (or stops under SIMPLE_JIT_STRICT_ALL).
+                // seed_jit_spec_entry_library_hook_and_after_all_failures_pass_2026-12-24
+                crate::hir::lower::record_dropped_unsupported_expr("before_all hook");
+                if !args.is_empty() {
+                    let mut stmts = Vec::new();
+                    self.lower_bdd_body(&args[0].value, &mut stmts, ctx)?;
+                    if !stmts.is_empty() {
+                        return Ok(Some(stmts));
+                    }
+                }
+                Ok(None)
+            }
+
+            "after_all" => {
+                // Lowered describe blocks do not drain after_all_hooks, so a
+                // failing after_all would report false green. Record as dropped.
+                // seed_jit_spec_entry_library_hook_and_after_all_failures_pass_2026-12-24
+                crate::hir::lower::record_dropped_unsupported_expr("after_all hook");
                 Ok(Some(vec![]))
             }
 
@@ -7325,10 +8014,17 @@ impl Lowerer {
         }
     }
 
-    /// The file being lowered is the spec library itself.
-    fn in_spec_library_file(&self) -> bool {
+    /// Only the spec library's own env-gated `_dir_prevention_init` hook
+    /// registration is exempt; any other hook in `src/lib/**/spec.spl` is
+    /// recorded so a failing hook cannot produce a false green verdict.
+    fn in_spec_library_dir_prevention_init(&self) -> bool {
         let file = self.body_diagnostic_file().replace('\\', "/");
-        file.contains("src/lib/") && file.ends_with("/spec.spl")
+        if !(file.contains("src/lib/") && file.ends_with("/spec.spl")) {
+            return false;
+        }
+        self.current_function_name.as_deref().is_some_and(|name| {
+            name == "_dir_prevention_init" || name.ends_with("__dir_prevention_init")
+        })
     }
 
     /// Extract and lower the body of a BDD block (describe/it/before_each).

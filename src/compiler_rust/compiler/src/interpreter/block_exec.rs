@@ -365,18 +365,24 @@ fn exec_block_statements(
 }
 
 /// `val x = a.pop()` (also `first`, `last`) on an empty array, where nothing
-/// tests `x` for presence: the program stops at the binding (decision 21).
+/// tests `x` for presence and `x` does not flow exclusively into optional
+/// places: the program stops at the binding (decision 21).
 /// The scope is searched only when the array is empty.
 fn reject_empty_accessor_binding(
     stmt: &simple_parser::ast::Node,
+    prefix: &[simple_parser::ast::Node],
     tail: &[simple_parser::ast::Node],
+    tail_is_return: bool,
     env: &mut Env,
     functions: &mut HashMap<String, Arc<FunctionDef>>,
     classes: &mut HashMap<String, Arc<ClassDef>>,
     enums: &Enums,
     impl_methods: &ImplMethods,
 ) -> Result<(), CompileError> {
-    use crate::hir::lower::{accessor_binding, AccessorBinding};
+    use crate::hir::lower::{
+        accessor_binding, accessor_binding_with_oracle, collection_element_is_optional_ast_type, is_optional_ast_type,
+        AccessorBinding, OptionalPlaceOracle,
+    };
     // Without its tail every such binding must exist: this finds the receiver.
     let Some(AccessorBinding::MustExist { receiver, method }) = accessor_binding(stmt, &[]) else {
         return Ok(());
@@ -388,7 +394,263 @@ fn reject_empty_accessor_binding(
         Ok(Value::ByteArray(bytes) | Value::FrozenByteArray(bytes)) => bytes.is_empty(),
         _ => false,
     };
-    if empty && matches!(accessor_binding(stmt, tail), Some(AccessorBinding::MustExist { .. })) {
+    if !empty {
+        return Ok(());
+    }
+
+    struct InterpOptionalPlaceOracle<'a> {
+        env: &'a Env,
+        functions: &'a HashMap<String, Arc<FunctionDef>>,
+        classes: &'a HashMap<String, Arc<ClassDef>>,
+        enums: &'a Enums,
+        impl_methods: &'a ImplMethods,
+    }
+
+    impl InterpOptionalPlaceOracle<'_> {
+        fn resolve_place_type(&self, expr: &Expr) -> Option<Type> {
+            match expr {
+                Expr::Identifier(name) => {
+                    if let Some(ty) = self
+                        .env
+                        .declared_slot_type(name)
+                        .cloned()
+                        .or_else(|| super::global_declared_slot_type(self.env, name))
+                    {
+                        return Some(super::resolve_declared_type_alias(&ty));
+                    }
+                    if let Some(class) = self.env.get(name).and_then(|v| v.aggregate_class()) {
+                        return Some(Type::Simple(class.to_string()));
+                    }
+                    None
+                }
+                Expr::FieldAccess { receiver, field } => {
+                    let class_name = self.resolve_place_class(receiver)?;
+                    self.classes
+                        .get(&class_name)
+                        .and_then(|c| c.fields.iter().find(|f| f.name == *field))
+                        .map(|f| super::resolve_declared_type_alias(&f.ty))
+                }
+                _ => None,
+            }
+        }
+
+        fn resolve_place_class(&self, expr: &Expr) -> Option<String> {
+            if let Some(ty) = self.resolve_place_type(expr) {
+                let name = match ty {
+                    Type::Simple(n) | Type::Generic { name: n, .. } => Some(n),
+                    Type::Optional(inner) => match *inner {
+                        Type::Simple(n) | Type::Generic { name: n, .. } => Some(n),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if name.as_ref().is_some_and(|n| self.classes.contains_key(n)) {
+                    return name;
+                }
+            }
+            match expr {
+                Expr::Identifier(name) => self
+                    .env
+                    .get(name)
+                    .and_then(|v| v.aggregate_class())
+                    .map(str::to_string),
+                Expr::FieldAccess { receiver, field } => {
+                    let parent_class = self.resolve_place_class(receiver)?;
+                    let field_ty = self
+                        .classes
+                        .get(&parent_class)
+                        .and_then(|c| c.fields.iter().find(|f| f.name == *field))
+                        .map(|f| super::resolve_declared_type_alias(&f.ty))?;
+                    match field_ty {
+                        Type::Simple(n) | Type::Generic { name: n, .. } => Some(n),
+                        Type::Optional(inner) => match *inner {
+                            Type::Simple(n) | Type::Generic { name: n, .. } => Some(n),
+                            _ => None,
+                        },
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        }
+
+        fn params_slot_is_optional(
+            params: &[simple_parser::ast::Parameter],
+            arg_idx: usize,
+            arg_name: Option<&str>,
+            skip_self: bool,
+        ) -> bool {
+            let user_params = if skip_self && params.first().is_some_and(|p| p.name == "self") {
+                &params[1..]
+            } else {
+                params
+            };
+            let param = match arg_name {
+                Some(an) => user_params.iter().find(|p| p.name == an),
+                None => user_params.get(arg_idx),
+            };
+            param
+                .and_then(|p| p.ty.as_ref())
+                .map(super::resolve_declared_type_alias)
+                .as_ref()
+                .is_some_and(is_optional_ast_type)
+        }
+
+        fn enum_variant_is_optional(&self, enum_name: &str, variant_name: &str, arg_idx: usize, arg_name: Option<&str>) -> bool {
+            let Some(edef) = self.enums.get(enum_name) else {
+                return false;
+            };
+            let Some(variant) = edef.variants.iter().find(|v| v.name == variant_name) else {
+                return false;
+            };
+            let Some(fields) = variant.fields.as_ref() else {
+                return false;
+            };
+            let field = match arg_name {
+                Some(an) => fields.iter().find(|f| f.name.as_deref() == Some(an)),
+                None => fields.get(arg_idx),
+            };
+            field
+                .map(|f| super::resolve_declared_type_alias(&f.ty))
+                .as_ref()
+                .is_some_and(is_optional_ast_type)
+        }
+
+        fn class_method_param_is_optional(
+            &self,
+            class_name: &str,
+            method: &str,
+            arg_idx: usize,
+            arg_name: Option<&str>,
+            skip_self: bool,
+        ) -> bool {
+            if let Some(cdef) = self.classes.get(class_name) {
+                if let Some(m) = cdef.methods.iter().find(|m| m.name == method) {
+                    if Self::params_slot_is_optional(&m.params, arg_idx, arg_name, skip_self) {
+                        return true;
+                    }
+                }
+            }
+            if let Some(methods) = self.impl_methods.get(class_name) {
+                if let Some(m) = methods.iter().find(|m| m.name == method) {
+                    if Self::params_slot_is_optional(&m.params, arg_idx, arg_name, skip_self) {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+    }
+
+    impl OptionalPlaceOracle for InterpOptionalPlaceOracle<'_> {
+        fn return_is_optional(&self) -> bool {
+            super::current_fn_return_type()
+                .as_ref()
+                .map(super::resolve_declared_type_alias)
+                .as_ref()
+                .is_some_and(is_optional_ast_type)
+        }
+
+        fn struct_field_is_optional(&self, struct_name: &str, field_name: &str) -> bool {
+            self.classes
+                .get(struct_name)
+                .and_then(|c| c.fields.iter().find(|f| f.name == field_name))
+                .map(|f| super::resolve_declared_type_alias(&f.ty))
+                .as_ref()
+                .is_some_and(is_optional_ast_type)
+        }
+
+        fn call_param_is_optional(&self, callee: &Expr, arg_idx: usize, arg_name: Option<&str>) -> bool {
+            match callee {
+                Expr::Identifier(name) => {
+                    if let Some(f) = self.functions.get(name) {
+                        if Self::params_slot_is_optional(&f.params, arg_idx, arg_name, false) {
+                            return true;
+                        }
+                    }
+                    if let Some(c) = self.classes.get(name) {
+                        let field = match arg_name {
+                            Some(an) => c.fields.iter().find(|f| f.name == an),
+                            None => c.fields.get(arg_idx),
+                        };
+                        if field
+                            .map(|f| super::resolve_declared_type_alias(&f.ty))
+                            .as_ref()
+                            .is_some_and(is_optional_ast_type)
+                        {
+                            return true;
+                        }
+                    }
+                    false
+                }
+                Expr::FieldAccess { receiver, field } => {
+                    if let Expr::Identifier(owner) = receiver.as_ref() {
+                        if self.enum_variant_is_optional(owner, field, arg_idx, arg_name) {
+                            return true;
+                        }
+                        if self.class_method_param_is_optional(owner, field, arg_idx, arg_name, false) {
+                            return true;
+                        }
+                    }
+                    false
+                }
+                _ => false,
+            }
+        }
+
+        fn method_arg_is_optional(&self, receiver: &Expr, method: &str, arg_idx: usize, arg_name: Option<&str>) -> bool {
+            if let Expr::Identifier(owner) = receiver {
+                if self.enum_variant_is_optional(owner, method, arg_idx, arg_name) {
+                    return true;
+                }
+                if self.classes.contains_key(owner)
+                    && self.class_method_param_is_optional(owner, method, arg_idx, arg_name, false)
+                {
+                    return true;
+                }
+            }
+            if matches!((method, arg_idx), ("push" | "append", 0) | ("insert", 1))
+                && self
+                    .resolve_place_type(receiver)
+                    .as_ref()
+                    .is_some_and(collection_element_is_optional_ast_type)
+            {
+                return true;
+            }
+            if let Some(class_name) = self.resolve_place_class(receiver) {
+                if self.class_method_param_is_optional(&class_name, method, arg_idx, arg_name, true) {
+                    return true;
+                }
+            }
+            false
+        }
+
+        fn assign_target_is_optional(&self, target: &Expr) -> bool {
+            match target {
+                Expr::Identifier(_) | Expr::FieldAccess { .. } => self
+                    .resolve_place_type(target)
+                    .as_ref()
+                    .is_some_and(is_optional_ast_type),
+                Expr::Index { receiver, .. } => self
+                    .resolve_place_type(receiver)
+                    .as_ref()
+                    .is_some_and(collection_element_is_optional_ast_type),
+                _ => false,
+            }
+        }
+    }
+
+    let oracle = InterpOptionalPlaceOracle {
+        env,
+        functions,
+        classes,
+        enums,
+        impl_methods,
+    };
+    if matches!(
+        accessor_binding_with_oracle(stmt, prefix, tail, tail_is_return, Some(&oracle)),
+        Some(AccessorBinding::MustExist { .. })
+    ) {
         return Err(CompileError::semantic(format!("{method} on empty array")));
     }
     Ok(())
@@ -404,7 +666,17 @@ fn exec_block_statements_body(
 ) -> Result<Control, CompileError> {
     for (i, stmt) in block.statements.iter().enumerate() {
         super::interpreter_state::set_current_node_span(stmt.span().map(Into::into));
-        reject_empty_accessor_binding(stmt, &block.statements[i + 1..], env, functions, classes, enums, impl_methods)?;
+        reject_empty_accessor_binding(
+            stmt,
+            &block.statements[..i],
+            &block.statements[i + 1..],
+            false,
+            env,
+            functions,
+            classes,
+            enums,
+            impl_methods,
+        )?;
         match exec_node(stmt, env, functions, classes, enums, impl_methods)? {
             Control::Next => {}
             flow @ (Control::Return(_) | Control::Break(..) | Control::Continue(_)) => {
@@ -699,7 +971,22 @@ fn exec_block_fn_statements_body(
 
         let node_ctrl = {
             let _non_tail_expected = super::push_expected_target_type(None);
-            reject_empty_accessor_binding(stmt, &block.statements[i + 1..], env, functions, classes, enums, impl_methods)?;
+            let tail_is_return = tail_expected_target
+                .as_ref()
+                .map(super::resolve_declared_type_alias)
+                .as_ref()
+                .is_some_and(crate::hir::lower::is_optional_ast_type);
+            reject_empty_accessor_binding(
+                stmt,
+                &block.statements[..i],
+                &block.statements[i + 1..],
+                tail_is_return,
+                env,
+                functions,
+                classes,
+                enums,
+                impl_methods,
+            )?;
             exec_node(stmt, env, functions, classes, enums, impl_methods)?
         };
         match node_ctrl {
