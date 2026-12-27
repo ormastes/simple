@@ -1,0 +1,55 @@
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+# @req REQ-SSPEC-UNIT
+"""
+# HIR interpreter: array .push() inside a nested fn is visible to the caller
+
+Reproducer for `interp_nested_fn_push_not_seen_by_caller_2026-12-24`.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.{BackendResult, Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn run_hir_nested_push(src: text) -> text:
+    val module = parse_full_frontend(src, "nested_fn_push_repro.spl", "nested_fn_push_repro", Logger(level: 0))
+    var lowering = HirLowering.with_filename("nested_fn_push_repro.spl")
+    val hir = lowering.lower_module(module)
+    if lowering.errors.len() > 0:
+        return "hir:" + lowering.errors[0].message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): "str:" + s
+        case Ok(BackendResult.Value(Value.Int(n))): "int:{n}"
+        case Ok(_): "ok"
+        case Err(e): "err:" + e.message
+
+describe "Reproducer: interp_nested_fn_push_not_seen_by_caller_2026-12-24":
+    it "propagates nested fn push back to caller for positional and named calls (22 22)":
+        val src = """
+fn main() -> text:
+    fn put(xs: [i64], v: i64) -> i64:
+        xs.push(v)
+        xs.len()
+    var ys = [1]
+    val r = put(ys, 5)
+    var zs = [1]
+    val r2 = put(xs: zs, v: 5)
+    "{r * 10 + ys.len()} {r2 * 10 + zs.len()}"
+"""
+        expect(run_hir_nested_push(src)).to_equal("str:22 22")
+
+    it "preserves pushed element values in the caller array":
+        val src = """
+fn main() -> text:
+    fn put(xs: [i64], v: i64) -> i64:
+        xs.push(v)
+        xs.len()
+    var ys = [10]
+    val n = put(ys, 42)
+    "{n} {ys[0]} {ys[1]}"
+"""
+        expect(run_hir_nested_push(src)).to_equal("str:2 10 42")

@@ -21,7 +21,8 @@ use compiler.backend.env.{
     ModuleIndexMap,
     FnByNameMap,
     ModuleByNameMap,
-    env_is_float
+    env_is_float,
+    env_is_optional_float
 }
 use compiler.backend.spy_hir_interp_hook_v1.{SpyHirInterpSessionV1}
 use compiler.backend.interpreter_calls.*
@@ -787,7 +788,9 @@ impl InterpreterBackendImpl:
                 val narrow_slot = has_declared_slot and self.check_narrow_slot(init, eff_let_type, ctx)?
                 if ctx.env.lent_array != "":
                     ctx.env.take_lent_array()
+                ctx.env.set_last_return_value_type(None)
                 var value = self.eval_let_init(symbol.id, eff_let_type, init, has_declared_slot, ctx)?
+                val init_ret_vty = ctx.env.take_last_return_value_type()
                 val has_slot_type = has_declared_slot and rt_heap_ref_wellformed(eff_let_type)
                 if has_slot_type:
                     if not interp_is_uninit_marker_init(init):
@@ -830,6 +833,13 @@ impl InterpreterBackendImpl:
                 var tracked_type: HirType? = if has_slot_type: Some(eff_let_type) else: interp_inferred_scalar_slot_type_v1(init, value)
                 if not has_slot_type and tracked_type.is_none():
                     tracked_type = self.infer_generic_slot_type_v1(init, value, ctx)
+                var runtime_val_type: HirType? = None
+                if not has_slot_type or not interp_type_is_concrete(eff_let_type):
+                    val resolved_init_ty = self.resolve_expr_hir_type(init, ctx) ?? init_ret_vty
+                    if val riv = resolved_init_ty:
+                        val eff_riv = interp_subst_env_type(riv, ctx)
+                        if interp_type_is_concrete(eff_riv) and interp_type_has_unsigned_int(eff_riv):
+                            runtime_val_type = Some(eff_riv)
                 # A script main's replay of a top-level binding writes the module
                 # global (env.spl script_main_base). One int compare otherwise.
                 # The replay sits directly in main's body scope (frame_base + 1
@@ -839,6 +849,7 @@ impl InterpreterBackendImpl:
                         if decl_start == stmt.span.start:
                             ctx.env.define_global(let_name, value)
                             ctx.env.set_global_declared_type(let_name, tracked_type)
+                            ctx.env.set_global_value_type(let_name, runtime_val_type)
                             if ctx.strict_mem and interp_is_uninit_marker_init(init):
                                 ctx.env.mark_uninit_global(let_name)
                             if ctx.env.array_accessor != "":
@@ -846,6 +857,8 @@ impl InterpreterBackendImpl:
                             return Ok(())
                 ctx.env.define(let_name, value)
                 ctx.env.set_declared_type(let_name, tracked_type)
+                if runtime_val_type.is_some():
+                    ctx.env.set_value_type(let_name, runtime_val_type)
                 # M5 strict-mem (SIMPLE_STRICT_MEM): mark a bare-NilLit-init
                 # Let uninitialized (see interp_is_uninit_marker_init doc
                 # comment for the known nil-vs-no-initializer ambiguity this
@@ -872,6 +885,7 @@ impl InterpreterBackendImpl:
                 if interp_trace_enabled():
                     itrace("[ES] Expr arm")
                 self.eval_discarded_expr(expr, ctx)?
+                ctx.env.set_last_return_value_type(None)
                 if ctx.env.array_accessor != "":
                     ctx.env.take_array_accessor()
                 Ok(())
@@ -969,6 +983,7 @@ impl InterpreterBackendImpl:
                 if interp_hir_stmt_expr_discriminant() == rt_enum_discriminant(stmt_t.kind):
                     if val tail_expr = interp_hir_stmt_payload_raw(stmt_t.kind):
                         val tail_e: HirExpr = tail_expr ?? HirExpr(kind: HirExprKind.IntLit(0, None), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: Span.empty()), span: Span.empty())
+                        ctx.env.set_last_return_value_type(None)
                         stmt_tail_value = Some(self.eval_expr(tail_e, ctx)?)
                         continue
                 self.exec_stmt(stmt_t, ctx)?
@@ -989,6 +1004,7 @@ impl InterpreterBackendImpl:
             if discard_tail:
                 self.eval_discarded_expr(block.value, ctx)?
             else:
+                ctx.env.set_last_return_value_type(None)
                 self.eval_expr(block.value, ctx)?
         elif stmt_tail_value.is_some():
             val tail_v: Value = stmt_tail_value ?? Value.Nil
@@ -1099,6 +1115,7 @@ impl InterpreterBackendImpl:
                     case _: Ok(value)
             case HirTypeKind.Dict(_, element):
                 val holds_floats = env_is_float(element)
+                val holds_opt_floats = env_is_optional_float(element)
                 match value:
                     case Value.Dict(entries) if holds_floats:
                         val held: Dict<text, Value> = entries
@@ -1108,6 +1125,12 @@ impl InterpreterBackendImpl:
                             if interp_is_option(ev):
                                 ev = interp_open_into(ev, element, ctx, init.span)?
                             out[key] = interp_float_place(ev, element)?
+                        Ok(Value.Dict(out))
+                    case Value.Dict(entries) if holds_opt_floats:
+                        val held: Dict<text, Value> = entries
+                        var out: Dict<text, Value> = {}
+                        for key in held.keys():
+                            out[key] = interp_float_place(held[key], element)?
                         Ok(Value.Dict(out))
                     case Value.Dict(entries) if interp_is_plain_slot(element, ctx):
                         val held: Dict<text, Value> = entries

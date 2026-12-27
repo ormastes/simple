@@ -24,7 +24,7 @@ use compiler.backend.interpreter.{InterpreterBackendImpl, hir_block_needs_scope,
 use compiler.backend.interpreter_binop.{interp_mixed_order, interp_repeat_text, interp_u64_order}
 use compiler.backend.interpreter_optional.{interp_goes_to_optional_place, interp_is_accessor_call, interp_is_option, interp_mark_opens_element, interp_open_accessor, interp_open_number, interp_open_operand, interp_open_scalar, interp_present_inner, interp_read_accessor, interp_read_option, interp_absent, interp_hir_type_name, enum_pattern_takes_present_v1}
 use compiler.hir.presence_tested_symbols_v1.{hir_option_method_name_v1}
-use compiler.backend.interpreter_places.{INTERP_DICT_KEY_ROOT, interp_pinned_index_key_expr, interp_string_segments, interp_receiver_is_temporary, interp_changed_base, interp_opened_base, interp_with_base, interp_receiver_write_back_enter, interp_receiver_write_back_exit, interp_hir_expr_with_kind, interp_end_element_base, interp_is_last_call, interp_untyped_sources, interp_type_is_concrete}
+use compiler.backend.interpreter_places.{INTERP_DICT_KEY_ROOT, interp_pinned_index_key_expr, interp_string_segments, interp_receiver_is_temporary, interp_changed_base, interp_opened_base, interp_with_base, interp_receiver_write_back_enter, interp_receiver_write_back_exit, interp_hir_expr_with_kind, interp_end_element_base, interp_is_last_call, interp_untyped_sources, interp_type_is_concrete, interp_type_has_unsigned_int}
 use compiler.backend.interpreter_place_args.{interp_pure_or_lit_arg}
 use std.common.string_core.{char_from_code_inline, text_count_non_overlapping}
 use std.common.encoding.external_text.{bytes_to_text_checked}
@@ -516,6 +516,8 @@ fn interp_receiver_statically_optional(e: HirExpr, ctx: EvalContext) -> bool:
                 if interp_method_key_return_is_optional("{type_name}::{mname}", ctx):
                     return true
             return false
+        case HirExprKind.NullCoalesce(_, nc_right):
+            return interp_receiver_statically_optional(nc_right, ctx)
         case _: return false
     if sym_id < 0: return false
     if val sym = ctx.module.symbols.get_symbol_raw(sym_id):
@@ -1513,7 +1515,9 @@ impl InterpreterBackendImpl:
         if val rv = value:
             if val ret_ty = ctx.env.current_return_type():
                 self.validate_contextual_integer_slot(rv, ret_ty, ctx)?
+        ctx.env.set_last_return_value_type(None)
         var v = if value.?: self.eval_expr(value.unwrap(), ctx)? else: Value.Nil
+        val ret_eval_vty = ctx.env.take_last_return_value_type()
         if value.?:
             # The mark stays for a direct `return a.pop()` only (eval_fn_body).
             val accessor = ctx.env.take_array_accessor()
@@ -1521,6 +1525,20 @@ impl InterpreterBackendImpl:
                 ctx.env.mark_array_accessor(accessor)
             if val narrow_ty = ctx.env.current_return_type():
                 v = interp_narrow_init(value.unwrap(), v, narrow_ty)
+                ctx.env.set_last_return_value_type(None)
+            else:
+                var rv_out: HirType? = None
+                if val rv_ty = self.resolve_expr_hir_type(value.unwrap(), ctx):
+                    val eff_rv_ty = interp_subst_env_type(rv_ty, ctx)
+                    if interp_type_is_concrete(eff_rv_ty) and interp_type_has_unsigned_int(eff_rv_ty):
+                        rv_out = Some(eff_rv_ty)
+                elif val rev = ret_eval_vty:
+                    val eff_rev = interp_subst_env_type(rev, ctx)
+                    if interp_type_is_concrete(eff_rev) and interp_type_has_unsigned_int(eff_rev):
+                        rv_out = Some(eff_rev)
+                ctx.env.set_last_return_value_type(rv_out)
+        else:
+            ctx.env.set_last_return_value_type(None)
         Err(BackendError.control_flow("return", Some(v)))
 
     fn pattern_binds(pattern: HirPattern, value: Value, ctx: EvalContext, span: Span) -> Result<bool, BackendError>:
@@ -1761,7 +1779,9 @@ impl InterpreterBackendImpl:
                         if is_array_length_method(method_name): return Ok(backend_value_int_v1(len_elems.len()))
                         return Ok(backend_value_bool_v1(len_elems.len() == 0))
                     case _: ()
+        ctx.env.set_last_return_value_type(None)
         val raw_recv = self.eval_expr(receiver, ctx)?
+        val recv_ret_vty = ctx.env.take_last_return_value_type()
         val opt_ufcs_takes_option = not hir_option_method_name_v1(method_name) and self.has_optional_ufcs_free_fn_v1(method_name, args.len(), ctx)
         var recv = match raw_recv:
             case Value.Ref(_, _): self.deref_value(raw_recv, ctx)
@@ -1797,6 +1817,20 @@ impl InterpreterBackendImpl:
                 case Value.Dict(entries):
                     if method_name == "len": return Ok(backend_value_int_v1(entries.len()))
                     if method_name == "is_empty": return Ok(backend_value_bool_v1(entries.len() == 0))
+                case Value.Nil:
+                    if method_name == "len" or method_name == "length" or method_name == "is_empty" or method_name == "byte_len":
+                        if val opt_ty = self.resolve_expr_hir_type(receiver, ctx):
+                            match opt_ty.kind:
+                                case HirTypeKind.Optional(inner):
+                                    match inner.kind:
+                                        case HirTypeKind.Str:
+                                            if method_name == "is_empty": return Ok(backend_value_bool_v1(true))
+                                            return Ok(backend_value_int_v1(0))
+                                        case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _):
+                                            if method_name == "is_empty": return Ok(backend_value_bool_v1(true))
+                                            if method_name == "len" or method_name == "length": return Ok(backend_value_int_v1(0))
+                                        case _: ()
+                                case _: ()
                 case _: ()
         # Pin module-level indices on the receiver place before arguments run
         # (Decision 49: place fixed first, left to right, each part once;
@@ -2038,7 +2072,18 @@ impl InterpreterBackendImpl:
                         val out = match sorted_out:
                             case Some(ordered): backend_value_array_v1(ordered)
                             case None:
-                                val unsigned_elems = self.receiver_array_elem_is_unsigned(receiver, ctx)
+                                var unsigned_elems = self.receiver_array_elem_is_unsigned(receiver, ctx)
+                                if not unsigned_elems:
+                                    if val rv_ty = recv_ret_vty:
+                                        match rv_ty.kind:
+                                            case HirTypeKind.Array(rel, _) | HirTypeKind.Slice(rel):
+                                                match rel.kind:
+                                                    case HirTypeKind.Int(_, rsigned):
+                                                        if not rsigned:
+                                                            unsigned_elems = true
+                                                            ctx.env.set_last_return_value_type(Some(rv_ty))
+                                                    case _: ()
+                                            case _: ()
                                 backend_value_array_v1(_interp_sorted_values(elements, unsigned_elems))
                         if method_name == "sort":
                             self.write_back(receiver, out, ctx, span)?
@@ -2364,7 +2409,19 @@ impl InterpreterBackendImpl:
                                                     return _interp_minmax_values_by_key(elements, keys, method_name, unsigned_unit, span)
                                         case _: ()
                                     return _interp_unorderable_record_error(method_name, _interp_record_bare_name(first_owner), span)
-                            return _interp_minmax_value(elements, method_name, self.receiver_array_elem_is_unsigned(receiver, ctx), span)
+                            var min_unsigned = self.receiver_array_elem_is_unsigned(receiver, ctx)
+                            if not min_unsigned:
+                                if val rv_ty = recv_ret_vty:
+                                    match rv_ty.kind:
+                                        case HirTypeKind.Array(rel, _) | HirTypeKind.Slice(rel):
+                                            match rel.kind:
+                                                case HirTypeKind.Int(_, rsigned):
+                                                    if not rsigned:
+                                                        min_unsigned = true
+                                                        ctx.env.set_last_return_value_type(Some(rel))
+                                                case _: ()
+                                        case _: ()
+                            return _interp_minmax_value(elements, method_name, min_unsigned, span)
                     case "max":
                         if a.len() == 0:
                             if self.receiver_array_elem_is_optional(receiver, ctx):
@@ -2385,7 +2442,19 @@ impl InterpreterBackendImpl:
                                                     return _interp_minmax_values_by_key(elements, keys, method_name, unsigned_unit, span)
                                         case _: ()
                                     return _interp_unorderable_record_error(method_name, _interp_record_bare_name(first_owner), span)
-                            return _interp_minmax_value(elements, method_name, self.receiver_array_elem_is_unsigned(receiver, ctx), span)
+                            var max_unsigned = self.receiver_array_elem_is_unsigned(receiver, ctx)
+                            if not max_unsigned:
+                                if val rv_ty = recv_ret_vty:
+                                    match rv_ty.kind:
+                                        case HirTypeKind.Array(rel, _) | HirTypeKind.Slice(rel):
+                                            match rel.kind:
+                                                case HirTypeKind.Int(_, rsigned):
+                                                    if not rsigned:
+                                                        max_unsigned = true
+                                                        ctx.env.set_last_return_value_type(Some(rel))
+                                                case _: ()
+                                        case _: ()
+                            return _interp_minmax_value(elements, method_name, max_unsigned, span)
                     case "all_truthy":
                         if a.len() == 0:
                             for el in elements:

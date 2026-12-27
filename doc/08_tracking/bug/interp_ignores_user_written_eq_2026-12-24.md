@@ -1,6 +1,6 @@
 # Interpreter: == on a class ignores a user-written __eq__
 
-**Status:** open
+**Status:** fixed (2026-12-27, wave4b-hir-interp)
 **Severity:** P2
 **Found:** 2026-12-24
 

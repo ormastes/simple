@@ -1,6 +1,6 @@
 # interp_untyped_u64_list_orders_signed_2026-12-26
 
-Status: open, P2. Lane: self-hosted interpreter.
+Status: fixed (2026-12-27, wave4b-hir-interp), P2. Lane: self-hosted interpreter.
 
 `Value.Int` holds 64 bits and no sign, so `sorted`, `min`, `max` and the text of
 a list take the sign from the static type of the expression

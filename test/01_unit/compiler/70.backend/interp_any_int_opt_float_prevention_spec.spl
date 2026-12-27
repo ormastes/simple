@@ -1,0 +1,101 @@
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+# @cover src/compiler/70.backend/backend/interpreter_places.spl
+# @cover src/compiler/70.backend/backend/interpreter_optional.spl
+# @cover src/compiler/70.backend/backend/interpreter.spl
+# @cover src/compiler/70.backend/backend/env.spl
+# @req REQ-SSPEC-UNIT
+"""
+# HIR interpreter optional float places across fields, returns, containers, and refusals
+
+Prevention spec for `interpreter_any_integer_in_optional_float_place_stays_integer_2026-12-26`.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.{BackendErrorKind, BackendResult, Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn run_hir_opt_float_prev(src: text) -> text:
+    val module = parse_full_frontend(src, "any_int_opt_float_prev.spl", "any_int_opt_float_prev", Logger(level: 0))
+    var lowering = HirLowering.with_filename("any_int_opt_float_prev.spl")
+    val hir = lowering.lower_module(module)
+    if lowering.errors.len() > 0:
+        return "hir:" + lowering.errors[0].message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): "str:" + s
+        case Ok(BackendResult.Value(Value.Float(f))): "float:{f}"
+        case Ok(_): "ok"
+        case Err(e):
+            if e.kind == BackendErrorKind.ControlFlow and e.message == "exit":
+                if val ctl = e.ctl_value:
+                    match ctl:
+                        case Value.Int(code): return "exit:{code}"
+                        case _: ()
+            "err:" + e.message
+
+describe "Prevention: interpreter_any_integer_in_optional_float_place_stays_integer_2026-12-26":
+    it "coerces integer and preserves float/nil across field, assignment, return, array, and dict":
+        val src = """
+struct BoxF:
+    x: f64?
+    y: f32?
+
+class ObjF:
+    x: f64?
+
+fn ret_opt(v: any) -> f64?:
+    v
+
+fn main() -> text:
+    val l: list = [3, 2.5, nil, 16777217]
+    var v: f64? = None
+    v = l[0]
+    val bf = BoxF(x: l[0], y: l[3])
+    val of = ObjF(x: l[0])
+    val arr: [f64?] = [l[0], l[1], l[2]]
+    val d: {text: f64?} = {"a": l[0], "b": l[2]}
+    val r_int = ret_opt(l[0])
+    val r_flt = ret_opt(l[1])
+    val r_nil = ret_opt(l[2])
+    "{v ?? -1.5}|{bf.x ?? -1.5},{bf.y ?? -1.5}|{of.x ?? -1.5}|{arr[0] ?? -1.5},{arr[1] ?? -1.5},{arr[2] ?? -1.5}|{d[\"a\"] ?? -1.5},{d[\"b\"] ?? -1.5}|{r_int ?? -1.5},{r_flt ?? -1.5},{r_nil ?? -1.5}"
+"""
+        expect(run_hir_opt_float_prev(src)).to_equal("str:3.0|3.0,16777216.0|3.0|3.0,2.5,-1.5|3.0,-1.5|3.0,2.5,-1.5")
+
+    it "refuses text and bool out of any in f64? places with status 70 like f64":
+        val bad_text = """
+fn main() -> f64:
+    val l: list = [3, "x"]
+    val c: f64? = l[1]
+    c ?? -1.5
+"""
+        val bad_bool = """
+fn take_f(x: f64?) -> f64:
+    x ?? -1.5
+fn main() -> f64:
+    val l: list = [3, true]
+    take_f(l[1])
+"""
+        expect(run_hir_opt_float_prev(bad_text)).to_equal("exit:70")
+        expect(run_hir_opt_float_prev(bad_bool)).to_equal("exit:70")
+
+    it "rounds f64 floats to f32 on [f32?] index store and push":
+        val src = """
+fn main() -> text:
+    val n: f64 = 0.1
+    var xs: [f32?] = [nil]
+    xs[0] = n
+    xs.push(n)
+    xs.push(0.1)
+    val a = (xs[0] ?? 0.0) as f64
+    val b = (xs[1] ?? 0.0) as f64
+    val c = (xs[2] ?? 0.0) as f64
+    val s0 = (a * 1000000000000.0) as i64
+    val s1 = (b * 1000000000000.0) as i64
+    val s2 = (c * 1000000000000.0) as i64
+    "{s0} {s1} {s2}"
+"""
+        expect(run_hir_opt_float_prev(src)).to_equal("str:100000001490 100000001490 100000001490")

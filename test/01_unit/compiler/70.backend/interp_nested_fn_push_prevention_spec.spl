@@ -1,0 +1,67 @@
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+# @req REQ-SSPEC-UNIT
+"""
+# HIR interpreter: nested fn array push copyout isolation and edge cases
+
+Prevention spec for `interp_nested_fn_push_not_seen_by_caller_2026-12-24`.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.{BackendResult, Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn run_hir_nested_push_prev(src: text) -> text:
+    val module = parse_full_frontend(src, "nested_fn_push_prev.spl", "nested_fn_push_prev", Logger(level: 0))
+    var lowering = HirLowering.with_filename("nested_fn_push_prev.spl")
+    val hir = lowering.lower_module(module)
+    if lowering.errors.len() > 0:
+        return "hir:" + lowering.errors[0].message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): "str:" + s
+        case Ok(BackendResult.Value(Value.Int(n))): "int:{n}"
+        case Ok(_): "ok"
+        case Err(e): "err:" + e.message
+
+describe "Prevention: interp_nested_fn_push_not_seen_by_caller_2026-12-24":
+    it "handles out-of-order named calls, early return, and keeps prior snapshots isolated":
+        val src = """
+fn main() -> text:
+    fn put(xs: [i64], v: i64) -> i64:
+        xs.push(v)
+        xs.len()
+    fn put_early(xs: [i64], v: i64) -> i64:
+        xs.push(v)
+        if v > 0:
+            return xs.len()
+        0
+    var ys = [1]
+    val snap = ys
+    val r1 = put(v: 5, xs: ys)
+    var es = [1]
+    val r2 = put_early(es, 9)
+    "{r1 * 10 + ys.len()} {snap.len()} {r2 * 10 + es.len()}"
+"""
+        expect(run_hir_nested_push_prev(src)).to_equal("str:22 1 22")
+
+    it "does not write back non-mut scalar parameters in nested fns or top-level non-mut arrays":
+        val src = """
+fn top_byval(xs: [i64]) -> i64:
+    xs[0] = 9
+    xs[0]
+
+fn main() -> text:
+    fn bump(x: i64) -> i64:
+        x = x + 10
+        x
+    var s = 3
+    val sb = bump(s)
+    var a = [1, 2]
+    val rt = top_byval(a)
+    "{s} {sb} {a[0]} {rt}"
+"""
+        expect(run_hir_nested_push_prev(src)).to_equal("str:3 13 1 9")

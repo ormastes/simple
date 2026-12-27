@@ -445,7 +445,8 @@ fn interp_type_is_concrete(t: HirType) -> bool:
         case HirTypeKind.Optional(inner): interp_type_is_concrete(inner)
         case _: true
 
-fn interp_type_has_unsigned_int(t: HirType) -> bool:
+@allow(primitive_api)  # reason: internal cross-module HIR interpreter unsigned type query
+pub fn interp_type_has_unsigned_int(t: HirType) -> bool:
     if not rt_heap_ref_wellformed(t):
         return false
     match t.kind:
@@ -453,6 +454,17 @@ fn interp_type_has_unsigned_int(t: HirType) -> bool:
         case HirTypeKind.Array(elem, _) | HirTypeKind.Slice(elem): interp_type_has_unsigned_int(elem)
         case HirTypeKind.Optional(inner): interp_type_has_unsigned_int(inner)
         case HirTypeKind.Dict(kt, vt): interp_type_has_unsigned_int(kt) or interp_type_has_unsigned_int(vt)
+        case HirTypeKind.Result(ok_t, err_t): interp_type_has_unsigned_int(ok_t) or interp_type_has_unsigned_int(err_t)
+        case HirTypeKind.Tuple(elems):
+            for el in elems:
+                if interp_type_has_unsigned_int(el):
+                    return true
+            false
+        case HirTypeKind.Named(_, targs):
+            for ta in targs:
+                if interp_type_has_unsigned_int(ta):
+                    return true
+            false
         case _: false
 
 fn interp_type_is_built_in(t: HirType) -> bool:
@@ -479,7 +491,7 @@ fn interp_builtin_method_type(rt: HirType, method: text, span: Span) -> HirType?
         case HirTypeKind.Array(el, _) | HirTypeKind.Slice(el):
             match method:
                 case "sorted" | "sort" | "sort_by" | "reversed" | "reverse" | "copy" | "slice" | "take" | "drop" | "filter" | "unique" | "push" | "append" | "concat" | "extend" | "clear" | "fill": Some(rt)
-                case "first" | "last" | "pop": Some(HirType(kind: HirTypeKind.Optional(el), span: span))
+                case "first" | "last" | "pop" | "get": Some(HirType(kind: HirTypeKind.Optional(el), span: span))
                 case "min" | "max": Some(el)
                 case "flatten":
                     match el.kind:
@@ -495,10 +507,11 @@ fn interp_builtin_method_type(rt: HirType, method: text, span: Span) -> HirType?
         case HirTypeKind.Int(_, _):
             match method:
                 case "min" | "max": Some(rt)
+                case "to_text" | "to_string": Some(HirType(kind: HirTypeKind.Str, span: span))
                 case _: None
         case HirTypeKind.Optional(inner):
             match method:
-                case "unwrap" | "expect": Some(inner)
+                case "unwrap" | "expect" | "unwrap_or": Some(inner)
                 case _: None
         case _: None
 
@@ -604,17 +617,19 @@ impl InterpreterBackendImpl:
         if n_interps == 1 and n_segs >= 2:
             val item0: HirInterpolation = interps[0]
             val dbg0 = item0.has_format and item0.format == "?"
+            ctx.env.set_last_return_value_type(None)
             val part0 = match item0.expr.kind:
                 case HirExprKind.ExistsCheck(base0): self.eval_exists_for_interp(base0, dbg0, ctx)?
                 case _: self.eval_expr(item0.expr, ctx)?
+            val part0_ret_vty = ctx.env.take_last_return_value_type()
             val mid = match part0:
                 case Value.Int(bits):
                     if bits >= 0: "{bits}"
                     elif interp_hir_expr_unsigned_ctx(item0.expr, ctx): interp_u64_to_text(bits)
-                    else: self.value_to_string_typed(part0, self.resolve_expr_hir_type(item0.expr, ctx), not dbg0)
+                    else: self.value_to_string_typed(part0, self.resolve_expr_hir_type(item0.expr, ctx) ?? part0_ret_vty, not dbg0)
                 case _:
                     if interp_value_needs_type_for_format(part0):
-                        self.value_to_string_in_ctx_v1(part0, self.resolve_expr_hir_type(item0.expr, ctx), not dbg0, dbg0, ctx)
+                        self.value_to_string_in_ctx_v1(part0, self.resolve_expr_hir_type(item0.expr, ctx) ?? part0_ret_vty, not dbg0, dbg0, ctx)
                     else:
                         self.interp_value_to_string(part0, dbg0)
             val s0 = segments[0]
@@ -635,17 +650,19 @@ impl InterpreterBackendImpl:
         while k < n_interps and k < limit:
             val item: HirInterpolation = interps[k]
             val dbg = item.has_format and item.format == "?"
+            ctx.env.set_last_return_value_type(None)
             val part = match item.expr.kind:
                 case HirExprKind.ExistsCheck(base): self.eval_exists_for_interp(base, dbg, ctx)?
                 case _: self.eval_expr(item.expr, ctx)?
+            val part_ret_vty = ctx.env.take_last_return_value_type()
             val part_s = match part:
                 case Value.Int(bits):
                     if bits >= 0: "{bits}"
                     elif interp_hir_expr_unsigned_ctx(item.expr, ctx): interp_u64_to_text(bits)
-                    else: self.value_to_string_typed(part, self.resolve_expr_hir_type(item.expr, ctx), not dbg)
+                    else: self.value_to_string_typed(part, self.resolve_expr_hir_type(item.expr, ctx) ?? part_ret_vty, not dbg)
                 case _:
                     if interp_value_needs_type_for_format(part):
-                        self.value_to_string_in_ctx_v1(part, self.resolve_expr_hir_type(item.expr, ctx), not dbg, dbg, ctx)
+                        self.value_to_string_in_ctx_v1(part, self.resolve_expr_hir_type(item.expr, ctx) ?? part_ret_vty, not dbg, dbg, ctx)
                     else:
                         self.interp_value_to_string(part, dbg)
             parts.push(part_s)
@@ -1714,6 +1731,9 @@ impl InterpreterBackendImpl:
                     if self.assigns_float(target, value, ctx):
                         if not held.is_int(): self.reach_place(target, ctx)?
                         return interp_float_place(held, place)
+                case HirTypeKind.Optional(opt_inner):
+                    if env_is_float(opt_inner):
+                        return interp_float_place(held, place)
                 case HirTypeKind.Int(_, _) | HirTypeKind.Bool:
                     if interp_scalar_result_mismatch_v1(held, place):
                         return interp_check_scalar_place_v1(held, place, "assignment target", target.span)
@@ -1885,6 +1905,9 @@ impl InterpreterBackendImpl:
                 if val env_ty = ctx.env.lookup_declared_type(name):
                     if interp_type_is_concrete(env_ty):
                         return Some(env_ty)
+                if val val_ty = ctx.env.lookup_value_type(name):
+                    if interp_type_is_concrete(val_ty):
+                        return Some(val_ty)
                 if expr.has_type_ and rt_heap_ref_wellformed(expr.type_) and interp_type_is_concrete(expr.type_):
                     return Some(expr.type_)
                 if rt_heap_ref_wellformed(ctx.module) and rt_heap_ref_wellformed(ctx.module.symbols):
@@ -1898,6 +1921,9 @@ impl InterpreterBackendImpl:
                     if val env_ty = ctx.env.lookup_declared_type(vname):
                         if interp_type_is_concrete(env_ty):
                             return Some(env_ty)
+                    if val val_ty = ctx.env.lookup_value_type(vname):
+                        if interp_type_is_concrete(val_ty):
+                            return Some(val_ty)
                 if expr.has_type_ and rt_heap_ref_wellformed(expr.type_) and interp_type_is_concrete(expr.type_):
                     return Some(expr.type_)
                 if rt_heap_ref_wellformed(ctx.module) and rt_heap_ref_wellformed(ctx.module.symbols):
@@ -2077,6 +2103,27 @@ impl InterpreterBackendImpl:
                         case HirTypeKind.Optional(payload): return Some(payload)
                         case _: ()
                 None
+            case HirExprKind.NullCoalesce(nc_left, nc_right):
+                if val rt = self.resolve_expr_hir_type_depth(nc_right, ctx, depth + 1):
+                    return Some(rt)
+                if val lt = self.resolve_expr_hir_type_depth(nc_left, ctx, depth + 1):
+                    match lt.kind:
+                        case HirTypeKind.Optional(payload): return Some(payload)
+                        case _: ()
+                None
+            case HirExprKind.If(_, then_blk, else_blk):
+                if val tt_expr = interp_block_tail_expr(then_blk):
+                    if val tt = self.resolve_expr_hir_type_depth(tt_expr, ctx, depth + 1):
+                        if val eb = else_blk:
+                            if val et_expr = interp_block_tail_expr(eb):
+                                match et_expr.kind:
+                                    case HirExprKind.NilLit:
+                                        match tt.kind:
+                                            case HirTypeKind.Optional(_): return Some(tt)
+                                            case _: return Some(HirType(kind: HirTypeKind.Optional(tt), span: expr.span))
+                                    case _: ()
+                        return Some(tt)
+                None
             case HirExprKind.IntLit(_, suffix_opt):
                 if val suf = suffix_opt:
                     return interp_int_suffix_type(suf, expr.span)
@@ -2175,6 +2222,11 @@ impl InterpreterBackendImpl:
     fn checked_element(value: Value, init: HirExpr, from_any: bool, element: HirType, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
         match element.kind:
             case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool: ()
+            case HirTypeKind.Optional(opt_inner):
+                if env_is_float(opt_inner):
+                    return interp_float_place(value, element)
+                val opened_elem = if interp_is_option(value) or interp_absent(value): interp_open_into(value, element, ctx, span)? else: value
+                return Ok(if interp_may_need_narrowing(init, opened_elem): interp_narrow_init(init, opened_elem, element) else: opened_elem)
             case _:
                 val opened_elem = if interp_is_option(value) or interp_absent(value): interp_open_into(value, element, ctx, span)? else: value
                 return Ok(if interp_may_need_narrowing(init, opened_elem): interp_narrow_init(init, opened_elem, element) else: opened_elem)
@@ -2394,6 +2446,9 @@ impl InterpreterBackendImpl:
     fn values_for_element(source: HirExpr, values: [Value], element: HirType, ctx: EvalContext, span: Span) -> Result<[Value], BackendError>:
         match element.kind:
             case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool: ()
+            case HirTypeKind.Optional(opt_inner):
+                if not env_is_float(opt_inner):
+                    return Ok(values)
             case _: return Ok(values)
         val parts: [HirExpr] = match source.kind:
             case HirExprKind.ArrayLit(written, _): written
@@ -2495,7 +2550,9 @@ impl InterpreterBackendImpl:
                 if val slot_type = self.resolve_assign_slot_type(target, ctx):
                     if self.check_narrow_slot(value, slot_type, ctx)?:
                         stored_slot = Some(slot_type)
+        ctx.env.set_last_return_value_type(None)
         var new_value = self.eval_expr(value, ctx)?
+        val assign_ret_vty = ctx.env.take_last_return_value_type()
         val assign_acc = if interp_is_option(new_value): interp_take_array_accessor(value, ctx) else: ""
         if assign_acc != "" and (op.is_some() or self.assign_slot_is_plain(target, ctx)):
             new_value = interp_open_element_mark(value, new_value, assign_acc)?
@@ -2663,6 +2720,12 @@ impl InterpreterBackendImpl:
                 ctx.env.store_binding(binding.scope_index, tgt_name, combined)
             else:
                 ctx.env.assign(tgt_name, new_value)
+                var next_vty: HirType? = None
+                if val rv_ty = self.resolve_expr_hir_type(value, ctx) ?? assign_ret_vty:
+                    val eff_rv = interp_subst_env_type(rv_ty, ctx)
+                    if interp_type_is_concrete(eff_rv) and interp_type_has_unsigned_int(eff_rv):
+                        next_vty = Some(eff_rv)
+                ctx.env.assign_value_type(tgt_name, next_vty)
             # First real write clears the strict-mem uninit mark
             # (mirrors CowEnv::insert/assign in the Rust seed).
             if ctx.strict_mem:
