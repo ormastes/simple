@@ -14,10 +14,10 @@
 #   doctor --source-ownership [--robust] [dir...] → source ownership findings
 
 use app.io.cli_compile.{cli_native_build}
-use app.cli.native_build_main.{run_native_build_worker}
-use app.cli._CliMain.native_request_policy.{cli_native_build_uses_coordinator_policy_v1}
-use app.cli.native_build_env_restore_v1.{native_build_env_saved_v1, native_build_env_restore_v1}
 use app.io.cli_commands.{cli_run_file}
+use app.cli._CliMain.native_request_policy.{cli_native_build_uses_coordinator_policy_v1}
+use app.cli.native_build_main.{run_native_build_worker}
+use app.cli.native_build_env_restore_v1.{native_build_env_saved_v1, native_build_env_restore_v1}
 use app.cli.optional_tool_dispatch_v1.{optional_tool_dispatch_v1}
 use app.cli.check.{run_check}
 use app.clean.main.{auto_clean_on_build_start}
@@ -183,6 +183,17 @@ fn _build_metrics_finish(args: [text], run_id: text, spans_path: text, previous_
     val line = "    {run_id}, broad-native-build, {cohort_id}, {started}, {ended}, {status_name}, {usage.wall_ms.value}, {usage.user_cpu_ms.value}, {usage.system_cpu_ms.value}, {usage.peak_tree_charge_bytes.value}, {usage.pids_peak.value}, {resource_evidence_quality_name(usage.evidence_quality)}, {termination_cause_name(usage.termination)}, {budget_status}, {_build_sdn_text(budget_reason)}, {spans_digest}, {_build_sdn_text(output_path)}, {artifact_digest}\n"
     val _ = file_append("build/perf/build_runs.sdn", line)
 
+fn _build_run_native_coordinator_v1(native_args: [text]) -> i64:
+    val worker_args = native_args[1:]
+    if worker_args.len() == 0:
+        return cli_native_build(native_args)
+    val marker = "SIMPLE_BOOTSTRAP_INTERNAL_NATIVE_BUILD_ROUTING"
+    val old_marker = native_build_env_saved_v1(marker)
+    val _ = env_set(marker, "1")
+    val result = run_native_build_worker(worker_args)
+    native_build_env_restore_v1(marker, old_marker)
+    result
+
 fn handle_build(args: [text]) -> i64:
     """Dispatch the 'build' subcommand to the appropriate pipeline."""
     val subcmd = if args.len() > 0: args[0] else: ""
@@ -274,17 +285,16 @@ fn handle_build(args: [text]) -> i64:
     val scope_lease = begin_current_execution_resource_scope(build_scope)
     # Route ordinary `simple build` through the per-file src -> obj coordinator
     # (matching `simple native-build`), never bypassing into in-process phased compile.
-    val result = if cli_native_build_uses_coordinator_policy_v1(
-            native_args, env_get("SIMPLE_NATIVE_BUILD_WORKER"),
-            env_get("SIMPLE_PARSE_SHARD"), env_get("SIMPLE_HIR_SHARD"),
-            env_get("SIMPLE_MIR_SHARD"), env_get("SIMPLE_HIR_SHARDING"),
-            env_get("SIMPLE_MIR_SHARDING")):
-        val marker = "SIMPLE_BOOTSTRAP_INTERNAL_NATIVE_BUILD_ROUTING"
-        val old_marker = native_build_env_saved_v1(marker)
-        env_set(marker, "1")
-        val coord_rc = run_native_build_worker(pass_args)
-        native_build_env_restore_v1(marker, old_marker)
-        coord_rc
+    val use_coordinator = cli_native_build_uses_coordinator_policy_v1(
+        native_args,
+        env_get("SIMPLE_NATIVE_BUILD_WORKER"),
+        env_get("SIMPLE_PARSE_SHARD"),
+        env_get("SIMPLE_HIR_SHARD"),
+        env_get("SIMPLE_MIR_SHARD"),
+        env_get("SIMPLE_HIR_SHARDING"),
+        env_get("SIMPLE_MIR_SHARDING"))
+    val result = if use_coordinator:
+        _build_run_native_coordinator_v1(native_args)
     else:
         cli_native_build(native_args)
     val usage = end_current_execution_resource_scope(scope_lease, result)

@@ -132,7 +132,8 @@ def main():
     # Match the ladder's distinct candidate-native Hello gate. Rust seed routing
     # must not stand in for running this newly linked Simple compiler.
     env.pop('SIMPLE_NATIVE_BUILD_RUST', None)
-    env['SIMPLE_BOOTSTRAP_WHOLE_PROGRAM'] = '1'
+    env.pop('SIMPLE_BOOTSTRAP_WHOLE_PROGRAM', None)
+    env['SIMPLE_FILE_WORKERS'] = '1'
     # The candidate's source-closure validator requires the entry in its caller
     # checkout. Generated build inputs do not modify any tracked incident bytes.
     hello_dir = source/'build/retained-provider-hello'
