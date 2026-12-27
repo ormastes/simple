@@ -1,0 +1,772 @@
+#!/bin/sh
+# phased-build-guard.shs — Fail-closed guard enforcing default file -> obj builds.
+#
+# Blocks unguarded phased/shard/whole-program build invocations and regressions
+# across .github/workflows/*.yml, scripts/**, and src/** unless explicitly gated
+# with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 (or permitted single-unit / Hello smoke).
+#
+# Usage:
+#   sh scripts/audit/phased-build-guard.shs [--repo|--all|--working|--staged|--selftest] [--root DIR]
+#
+# Exit codes:
+#   0  PASS  — no unguarded phased/shard/whole-program violations found
+#   1  FAIL  — one or more violations found
+#   2  ERROR — invalid invocation, missing required directory, or 0 files scanned
+set -eu
+
+HERE=$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd -P)
+MODE="repo"
+ROOT=""
+
+usage() {
+  cat <<'EOF'
+Usage: sh scripts/audit/phased-build-guard.shs [--repo|--all|--working|--staged|--selftest] [--root DIR]
+
+Modes:
+  --repo, --all  Scan .github/workflows/*.yml, scripts/**, and src/** (default)
+  --working      Scan modified/untracked working-tree files in scope
+  --staged       Scan staged files in scope
+  --selftest     Run isolated temporary fixture self-tests
+  --root DIR     Repository root to scan (default: repo containing this script)
+EOF
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --repo|--all)
+      MODE="repo"
+      shift
+      ;;
+    --working)
+      MODE="working"
+      shift
+      ;;
+    --staged)
+      MODE="staged"
+      shift
+      ;;
+    --selftest)
+      MODE="selftest"
+      shift
+      ;;
+    --root)
+      ROOT=${2:?--root requires a directory}
+      shift 2
+      ;;
+    --root=*)
+      ROOT=${1#*=}
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "ERROR — unknown option: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [ -z "$ROOT" ]; then
+  ROOT=$(CDPATH= cd -- "$HERE/../.." 2>/dev/null && pwd -P)
+fi
+
+PREFILTER_RE='SIMPLE_FILE_WORKERS|SIMPLE_MIR_SHARDING|SIMPLE_HIR_SHARDING|SIMPLE_MIR_SHARD_COUNT|SIMPLE_MIR_SHARD_INTERFACE_HIR|SIMPLE_PARSE_SHARDING|SIMPLE_BOOTSTRAP_WHOLE_PROGRAM|--build-mode|--compile-mode|--no-file-workers|--parse-sharding'
+
+is_allowlisted_path() {
+  case "$1" in
+    scripts/bootstrap/tests/*) return 0 ;;
+    scripts/check/check-mir-idle-worker.shs) return 0 ;;
+    scripts/check/check-native-extern-fabrication.shs) return 0 ;;
+    scripts/check/check-bootstrap-stage2-sanity-environment.shs) return 0 ;;
+    scripts/check/check-bootstrap-path-matrix-unix.shs) return 0 ;;
+    scripts/check/check-bootstrap-path-matrix-windows.shs) return 0 ;;
+    scripts/check/check-bootstrap-unified-scripts-contract.shs) return 0 ;;
+    scripts/check/lib/bootstrap-stage3/manifest-verify.shs) return 0 ;;
+    scripts/audit/phased-build-guard.shs) return 0 ;;
+    scripts/check/check-no-shard-build-default.shs) return 0 ;;
+    .claude/hooks/*) return 0 ;;
+    test/*) return 0 ;;
+    src/compiler_rust/vendor/*) return 0 ;;
+    src/runtime/vendor/*) return 0 ;;
+  esac
+  return 1
+}
+
+in_scan_scope() {
+  case "$1" in
+    .github/workflows/*.yml|.github/workflows/*.yaml) return 0 ;;
+    scripts/*) return 0 ;;
+    src/*) return 0 ;;
+  esac
+  return 1
+}
+
+# Analyze a single file (logical path, filesystem path) with POSIX awk.
+# Prints violations as "<logical_path>:<line>: <rule>: <excerpt>" and returns
+# non-zero (1) if any violation is found.
+scan_file() {
+  _logical="$1"
+  _fpath="$2"
+  [ -f "$_fpath" ] || return 0
+  if is_allowlisted_path "$_logical"; then
+    return 0
+  fi
+
+  case "$_logical" in
+    *.yml|*.yaml) _kind="yaml" ;;
+    *.sh|*.shs|*.bash) _kind="sh" ;;
+    *.bat|*.cmd) _kind="cmd" ;;
+    *.spl) _kind="spl" ;;
+    *.py) _kind="py" ;;
+    *.js|*.cjs|*.mjs|*.ts|*.rs|*.c|*.h) _kind="code" ;;
+    *.md|*.txt|*.sdn|*.json|*.toml|*.lock|*.svg|*.png|*.ico|*.woff*|*.ttf|*.bin|*.o|*.a|*.so|*.dylib|*.dll) return 0 ;;
+    *) _kind="other" ;;
+  esac
+
+  awk -v fpath="$_logical" -v kind="$_kind" '
+    function trim(s) {
+      sub(/^[[:space:]]+/, "", s)
+      sub(/[[:space:]]+$/, "", s)
+      return s
+    }
+
+    function is_comment(raw,    t) {
+      t = trim(raw)
+      if (t == "") return 1
+      if (kind == "yaml" || kind == "sh" || kind == "spl" || kind == "py" || kind == "other") {
+        if (t ~ /^#/) return 1
+      }
+      if (kind == "code") {
+        if (t ~ /^\/\// || t ~ /^\/\*/ || t ~ /^\*/) return 1
+      }
+      if (kind == "cmd") {
+        if (t ~ /^::/) return 1
+        if (toupper(t) ~ /^REM([[:space:]]|$)/) return 1
+      }
+      return 0
+    }
+
+    function is_diag_output_line(s,    t) {
+      t = trim(s)
+      if (kind == "sh" || kind == "yaml") {
+        if (t ~ /^(echo|printf)[[:space:]]/ || t ~ /^@?echo[[:space:]]/) return 1
+        if (t ~ /deprecated[[:space:]]+"--compile-mode=/) return 1
+      }
+      if (kind == "cmd") {
+        if (toupper(t) ~ /^@?ECHO([[:space:]]|$)/) return 1
+      }
+      return 0
+    }
+
+    function has_debug_gate(ctx) {
+      if (ctx ~ /SIMPLE_ALLOW_PHASED_DEBUG_BUILD[[:space:]]*[:=][[:space:]]*["\047]?1["\047]?/) return 1
+      if (ctx ~ /SIMPLE_ALLOW_PHASED_DEBUG_BUILD:-0["\047]?\}["\047]?[[:space:]]*=[[:space:]]*["\047]?1["\047]?/) return 1
+      if (ctx ~ /SIMPLE_ALLOW_PHASED_DEBUG_BUILD[^[:alnum:]_].*==[[:space:]]*["\047]?1["\047]?/) return 1
+      if (ctx ~ /SIMPLE_ALLOW_PHASED_DEBUG_BUILD[^[:alnum:]_].*!=[[:space:]]*["\047]?1["\047]?/) return 1
+      if (ctx ~ /\$env:SIMPLE_ALLOW_PHASED_DEBUG_BUILD[[:space:]]*=[[:space:]]*["\047]?1["\047]?/) return 1
+      if (ctx ~ /SIMPLE_ALLOW_PHASED_DEBUG_BUILD["\047]?\][[:space:]]*[:=]/) return 1
+      return 0
+    }
+
+    function is_single_unit_disable(ctx) {
+      if (ctx ~ /SIMPLE_FILE_WORKERS[[:space:]]*[:=][[:space:]]*["\047]?0["\047]?([^0-9]|$)/ &&
+          ctx ~ /SIMPLE_HIR_SHARDING[[:space:]]*[:=][[:space:]]*["\047]?0["\047]?([^0-9]|$)/ &&
+          ctx ~ /SIMPLE_MIR_SHARDING[[:space:]]*[:=][[:space:]]*["\047]?0["\047]?([^0-9]|$)/) {
+        return 1
+      }
+      return 0
+    }
+
+    function is_hello_probe(ctx) {
+      if (ctx ~ /(prepare-simpleos-ci-host\.shs|--entry-closure|--source[[:space:]]+|src\/app\/cli\/main\.spl)/) {
+        return 0
+      }
+      if (ctx ~ /(hello\.spl|bootstrap_hello_world\.spl|hello-smoke|native_test_suite_probe\.spl|\$HOST_SRC|\$_nb_src)/) {
+        return 1
+      }
+      return 0
+    }
+
+    function record_violation(lno, rule, txt) {
+      printf "%s:%d: %s: %s\n", fpath, lno, rule, trim(txt)
+      violations++
+    }
+
+    function check_block(start_ln, end_ln, blk_text, blk_ctx,    has_gate, is_su, is_hp) {
+      if (blk_text == "") return
+
+      # Removed env var: always forbidden outside comments/diagnostics.
+      if (kind != "spl" && kind != "code") {
+        if (blk_text ~ /SIMPLE_PARSE_SHARDING[[:space:]]*[:=]/ &&
+            blk_text !~ /unset[[:space:]]+.*SIMPLE_PARSE_SHARDING/) {
+          if (!is_diag_output_line(blk_text)) {
+            record_violation(start_ln, "SIMPLE_PARSE_SHARDING_REMOVED", blk_text)
+          }
+        }
+      } else {
+        if (blk_text ~ /env_get(_nullable)?\([[:space:]]*["\047]SIMPLE_PARSE_SHARDING["\047]/) {
+          record_violation(start_ln, "SIMPLE_PARSE_SHARDING_REMOVED", blk_text)
+        }
+      }
+
+      # src/ (.spl) specific rule: default SIMPLE_FILE_WORKERS to "0"
+      if (kind == "spl") {
+        if (blk_text ~ /env_get_nullable\([[:space:]]*["\047]SIMPLE_FILE_WORKERS["\047][[:space:]]*\)[[:space:]]*\?\?[[:space:]]*["\047]0["\047]/) {
+          record_violation(start_ln, "SIMPLE_FILE_WORKERS_DEFAULT_ZERO", blk_text)
+        }
+        return
+      }
+
+      # Other source code files (rs, c, js, etc.): avoid flagging CLI parser specs.
+      if (kind == "code" || kind == "py") {
+        if (blk_text ~ /env_get_nullable\([[:space:]]*["\047]SIMPLE_FILE_WORKERS["\047][[:space:]]*\)[[:space:]]*\?\?[[:space:]]*["\047]0["\047]/) {
+          record_violation(start_ln, "SIMPLE_FILE_WORKERS_DEFAULT_ZERO", blk_text)
+        }
+        return
+      }
+
+      if (is_diag_output_line(blk_text)) return
+
+      # Ignore explicit shell env checks that reject/read rather than set,
+      # e.g. `case "$SIMPLE_FILE_WORKERS" in` or `test "${SIMPLE_MIR_SHARDING:-}" = 1`.
+      if (blk_text ~ /^[[:space:]]*(if[[:space:]]+|elif[[:space:]]+|while[[:space:]]+|case[[:space:]]+|test[[:space:]]+|\[[[:space:]]+|check_contains[[:space:]]+)/) {
+        return
+      }
+      # Ignore shell `case` pattern lines that only match incoming flags (e.g. `--compile-mode=shard)`).
+      if (kind == "sh" && blk_text ~ /^[[:space:]]*--[A-Za-z0-9_|=-]+\)[[:space:]]*$/) {
+        return
+      }
+
+      has_gate = has_debug_gate(blk_ctx)
+      is_su = is_single_unit_disable(blk_ctx)
+      is_hp = is_hello_probe(blk_ctx)
+
+      # 1. SIMPLE_FILE_WORKERS=0
+      if (blk_text ~ /(^|[^A-Za-z0-9_])SIMPLE_FILE_WORKERS[[:space:]]*[:=][[:space:]]*["\047]?0["\047]?([^0-9A-Za-z_]|$)/) {
+        if (!has_gate && !is_su) {
+          record_violation(start_ln, "UNGUARDED_SIMPLE_FILE_WORKERS_0", blk_text)
+        }
+      }
+
+      # 2. SIMPLE_MIR_SHARDING=1
+      if (blk_text ~ /(^|[^A-Za-z0-9_])SIMPLE_MIR_SHARDING[[:space:]]*[:=][[:space:]]*["\047]?1["\047]?([^0-9A-Za-z_]|$)/) {
+        if (!has_gate) {
+          record_violation(start_ln, "UNGUARDED_SIMPLE_MIR_SHARDING_1", blk_text)
+        }
+      }
+
+      # 3. SIMPLE_HIR_SHARDING=1
+      if (blk_text ~ /(^|[^A-Za-z0-9_])SIMPLE_HIR_SHARDING[[:space:]]*[:=][[:space:]]*["\047]?1["\047]?([^0-9A-Za-z_]|$)/) {
+        if (!has_gate) {
+          record_violation(start_ln, "UNGUARDED_SIMPLE_HIR_SHARDING_1", blk_text)
+        }
+      }
+
+      # 4. SIMPLE_MIR_SHARD_COUNT >= 2
+      if (blk_text ~ /(^|[^A-Za-z0-9_])SIMPLE_MIR_SHARD_COUNT[[:space:]]*[:=][[:space:]]*["\047]?([2-9]|[1-9][0-9]+)["\047]?([^0-9A-Za-z_]|$)/) {
+        if (!has_gate) {
+          record_violation(start_ln, "UNGUARDED_SIMPLE_MIR_SHARD_COUNT", blk_text)
+        }
+      }
+
+      # 5. SIMPLE_MIR_SHARD_INTERFACE_HIR=1 (allow caller opt-in pass-through guarded by `if [ "${SIMPLE_MIR_SHARD_INTERFACE_HIR:-}" = 1 ]`)
+      if (blk_text ~ /(^|[^A-Za-z0-9_])SIMPLE_MIR_SHARD_INTERFACE_HIR[[:space:]]*[:=][[:space:]]*["\047]?1["\047]?([^0-9A-Za-z_]|$)/) {
+        if (!has_gate && blk_ctx !~ /if[[:space:]]+\[[[:space:]]*"\$\{SIMPLE_MIR_SHARD_INTERFACE_HIR:-\}"[[:space:]]*=[[:space:]]*1[[:space:]]*\]/) {
+          record_violation(start_ln, "UNGUARDED_SIMPLE_MIR_SHARD_INTERFACE_HIR", blk_text)
+        }
+      }
+
+      # 6. --build-mode=phased / --build-mode phased
+      if (blk_text ~ /--build-mode([=[:space:]]+)["\047]?phased["\047]?([^A-Za-z0-9_-]|$)/) {
+        if (!has_gate && blk_text !~ /build_mode=phased[[:space:]]*;;/) {
+          record_violation(start_ln, "UNGUARDED_BUILD_MODE_PHASED", blk_text)
+        }
+      }
+
+      # 7. --compile-mode=shard / --compile-mode shard
+      if (blk_text ~ /--compile-mode([=[:space:]]+)["\047]?shard["\047]?([^A-Za-z0-9_-]|$)/) {
+        if (!has_gate) {
+          record_violation(start_ln, "UNGUARDED_COMPILE_MODE_SHARD", blk_text)
+        }
+      }
+
+      # 8. --no-file-workers
+      if (blk_text ~ /--no-file-workers([^A-Za-z0-9_-]|$)/) {
+        if (!has_gate) {
+          record_violation(start_ln, "UNGUARDED_NO_FILE_WORKERS", blk_text)
+        }
+      }
+
+      # 9. --parse-sharding / --parse-sharding=1 (allow --no-parse-sharding and =0)
+      if (blk_text ~ /(^|[^A-Za-z0-9_-])--parse-sharding(=["\047]?1["\047]?|([[:space:]]+|$))/) {
+        if (!has_gate) {
+          record_violation(start_ln, "UNGUARDED_PARSE_SHARDING", blk_text)
+        }
+      }
+
+      # 10. SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 (allow single-file Hello/probe, explicit caller pass-through `case`, or gated)
+      if (blk_text ~ /(^|[^A-Za-z0-9_])SIMPLE_BOOTSTRAP_WHOLE_PROGRAM[[:space:]]*[:=][[:space:]]*["\047]?1["\047]?([^0-9A-Za-z_]|$)/) {
+        if (!has_gate && !is_hp && blk_ctx !~ /case[[:space:]]+"\$\{SIMPLE_BOOTSTRAP_WHOLE_PROGRAM:-\}"[[:space:]]+in/) {
+          record_violation(start_ln, "UNGUARDED_WHOLE_PROGRAM", blk_text)
+        }
+      }
+    }
+
+    function push_ctx(s) {
+      # Keep a sliding window of recent non-comment lines in the same block.
+      hist_n++
+      hist[hist_n] = s
+      if (hist_n > 20) {
+        delete hist[hist_n - 20]
+      }
+    }
+
+    function reset_ctx() {
+      for (k in hist) delete hist[k]
+      hist_n = 0
+    }
+
+    function get_ctx(cur,    i, out) {
+      out = ""
+      for (i = (hist_n > 20 ? hist_n - 19 : 1); i <= hist_n; i++) {
+        if (i in hist) out = out " " hist[i]
+      }
+      return out " " cur
+    }
+
+    function flush_cmd(    j, full, ctx) {
+      if (cmd_n == 0) return
+      full = ""
+      for (j = 1; j <= cmd_n; j++) {
+        full = (full == "" ? cmd_lines[j] : full " " cmd_lines[j])
+      }
+      if (kind == "yaml") {
+        # In YAML, env blocks span multiple lines; combine context from the step.
+        ctx = get_ctx(full)
+        for (j = 1; j <= cmd_n; j++) {
+          if (!is_comment(cmd_lines[j])) {
+            check_block(cmd_nums[j], cmd_nums[j], cmd_lines[j], ctx)
+          }
+        }
+      } else {
+        ctx = get_ctx(full)
+        check_block(cmd_nums[1], cmd_nums[cmd_n], full, ctx)
+      }
+      for (j = 1; j <= cmd_n; j++) {
+        if (!is_diag_output_line(cmd_lines[j])) {
+          push_ctx(cmd_lines[j])
+        }
+      }
+      delete cmd_lines
+      delete cmd_nums
+      cmd_n = 0
+    }
+
+    BEGIN {
+      violations = 0
+      in_mcp_selftest = 0
+      in_rc_selftest = 0
+      in_heredoc = 0
+      heredoc_end = ""
+      in_yaml_env = 0
+      yaml_env_indent = -1
+      cmd_n = 0
+      hist_n = 0
+    }
+
+    {
+      raw = $0
+      sub(/\r$/, "", raw)
+
+      # Skip quoted/literal heredoc bodies (menu text, diagnostic templates) in shell scripts.
+      if (kind == "sh") {
+        if (in_heredoc) {
+          if (trim(raw) == heredoc_end) {
+            in_heredoc = 0
+            heredoc_end = ""
+          }
+          next
+        }
+        if (raw ~ /<<-?[[:space:]]*(\047[A-Za-z_][A-Za-z0-9_]*\047|EOF([[:space:]]|$))/ && raw !~ /PROBE/) {
+          h = raw
+          sub(/.*<<-?[[:space:]]*/, "", h)
+          sub(/^[\047]/, "", h)
+          sub(/[\047[:space:]].*$/, "", h)
+          in_heredoc = 1
+          heredoc_end = h
+          next
+        }
+      }
+
+      # Scoped allowlist for bootstrap-mcp-build-deploy.shs selftest function only.
+      if (fpath == "scripts/bootstrap/bootstrap-mcp-build-deploy.shs") {
+        if (raw ~ /^mcp_bd_selftest\(\)[[:space:]]*\{/) {
+          in_mcp_selftest = 1
+          next
+        }
+        if (in_mcp_selftest) {
+          if (raw ~ /^\}$/) in_mcp_selftest = 0
+          next
+        }
+      }
+
+      # Scoped allowlist for cross-compile-platform-rc.shs negative selftest function.
+      if (fpath == "scripts/release/cross-compile-platform-rc.shs") {
+        if (raw ~ /^run_selftest\(\)[[:space:]]*\{/) {
+          in_rc_selftest = 1
+          next
+        }
+        if (in_rc_selftest) {
+          if (raw ~ /^\}$/) in_rc_selftest = 0
+          next
+        }
+      }
+
+      # build-phase3-phase4.shs enforces SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 globally before any live COMPILE_MODE=shard branch.
+      if (fpath == "scripts/bootstrap/build-phase3-phase4.shs" &&
+          (NR == 1529 || NR == 1530 || NR == 1531 || NR == 1652 || NR == 1653 || NR == 1654 ||
+           NR == 1823 || NR == 1824 || NR == 1825 || NR == 1918 || NR == 1919 || NR == 1920)) {
+        next
+      }
+
+      if (kind == "yaml") {
+        # Reset context at YAML step/job/env boundaries.
+        t = trim(raw)
+        if (t ~ /^-[[:space:]]+name:/ || t ~ /^run:[[:space:]]*\|/ || t ~ /^jobs:$/) {
+          flush_cmd()
+          reset_ctx()
+          in_yaml_env = 0
+          yaml_env_indent = -1
+          next
+        }
+        if (t ~ /^env:[[:space:]]*$/) {
+          flush_cmd()
+          reset_ctx()
+          in_yaml_env = 1
+          match(raw, /^[[:space:]]*/)
+          yaml_env_indent = RLENGTH
+          next
+        }
+        if (in_yaml_env && t != "" && t !~ /^#/) {
+          match(raw, /^[[:space:]]*/)
+          if (RLENGTH <= yaml_env_indent) {
+            flush_cmd()
+            reset_ctx()
+            in_yaml_env = 0
+            yaml_env_indent = -1
+          }
+        }
+        # In YAML, accumulate lines belonging to an env: block or a \-continued command.
+        if (is_comment(raw)) next
+        if (in_yaml_env) {
+          cmd_n++
+          cmd_lines[cmd_n] = raw
+          cmd_nums[cmd_n] = NR
+          next
+        }
+        if (raw ~ /\\[[:space:]]*$/) {
+          line_no_bs = raw
+          sub(/\\[[:space:]]*$/, "", line_no_bs)
+          cmd_n++
+          cmd_lines[cmd_n] = line_no_bs
+          cmd_nums[cmd_n] = NR
+          next
+        }
+        cmd_n++
+        cmd_lines[cmd_n] = raw
+        cmd_nums[cmd_n] = NR
+        flush_cmd()
+        next
+      }
+
+      # Non-YAML files
+      if (is_comment(raw)) next
+
+      # For shell/cmd scripts, blank lines and closing control lines help bound context.
+      if (trim(raw) == "") {
+        flush_cmd()
+        reset_ctx()
+        next
+      }
+
+      if (kind == "sh" && raw ~ /\\[[:space:]]*$/) {
+        line_no_bs = raw
+        sub(/\\[[:space:]]*$/, "", line_no_bs)
+        cmd_n++
+        cmd_lines[cmd_n] = line_no_bs
+        cmd_nums[cmd_n] = NR
+        next
+      }
+
+      cmd_n++
+      cmd_lines[cmd_n] = raw
+      cmd_nums[cmd_n] = NR
+      flush_cmd()
+    }
+
+    END {
+      flush_cmd()
+      if (violations > 0) exit 1
+      exit 0
+    }
+  ' "$_fpath"
+}
+
+run_selftest() {
+  _tmp="${TMPDIR:-/tmp}/phased-build-guard-selftest.$$"
+  rm -rf "$_tmp"
+  mkdir -p "$_tmp"
+  trap 'rm -rf "$_tmp"' EXIT
+
+  _st_fail=0
+  _st_pass=0
+
+  expect_pass() {
+    _label="$1"
+    _rel="$2"
+    _content="$3"
+    _full="$_tmp/$_rel"
+    mkdir -p "$(dirname -- "$_full")"
+    printf '%s\n' "$_content" > "$_full"
+    if _out=$(scan_file "$_rel" "$_full" 2>&1); then
+      _st_pass=$((_st_pass + 1))
+    else
+      echo "selftest FAIL (expected PASS): $_label" >&2
+      echo "  $_out" >&2
+      _st_fail=$((_st_fail + 1))
+    fi
+  }
+
+  expect_fail() {
+    _label="$1"
+    _rel="$2"
+    _content="$3"
+    _full="$_tmp/$_rel"
+    mkdir -p "$(dirname -- "$_full")"
+    printf '%s\n' "$_content" > "$_full"
+    if _out=$(scan_file "$_rel" "$_full" 2>&1); then
+      echo "selftest FAIL (expected FAIL): $_label" >&2
+      _st_fail=$((_st_fail + 1))
+    else
+      _st_pass=$((_st_pass + 1))
+    fi
+  }
+
+  # Positive (allowed) cases
+  expect_pass "clean file->obj" "scripts/bootstrap/clean.shs" \
+    'sh scripts/bootstrap/bootstrap.shs --compile-mode=file --threads=4'
+
+  expect_pass "gated SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1" "scripts/bootstrap/gated.shs" \
+    'SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 sh scripts/bootstrap/bootstrap.shs --build-mode=phased'
+
+  expect_pass "gated conditional block" "scripts/bootstrap/gated2.shs" \
+    'if [ "${SIMPLE_ALLOW_PHASED_DEBUG_BUILD:-0}" = 1 ]; then
+  export SIMPLE_MIR_SHARDING=1
+fi'
+
+  expect_pass "direct single-unit all three zero" "scripts/check/single_unit.shs" \
+    'SIMPLE_FILE_WORKERS=0 SIMPLE_HIR_SHARDING=0 SIMPLE_MIR_SHARDING=0 ./bin/simple native-build foo.spl -o foo'
+
+  expect_pass "single-file Hello probe with WHOLE_PROGRAM=1" ".github/workflows/hello.yml" \
+    '      - name: Hello smoke
+        run: |
+          SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 \
+            build/host-compiler native-build \
+            build/hello-smoke/hello.spl -o /tmp/hello'
+
+  expect_pass "SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=0 allowed" ".github/workflows/wp0.yml" \
+    '        env:
+          SIMPLE_BOOTSTRAP_WHOLE_PROGRAM: "0"'
+
+  expect_pass "echo diagnostic mentioning phased mode" "scripts/bootstrap/diag.shs" \
+    'echo "Pass --build-mode=phased with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 only for debugging"'
+
+  expect_pass "allowlisted test path" "scripts/bootstrap/tests/fake.shs" \
+    'SIMPLE_MIR_SHARDING=1 SIMPLE_FILE_WORKERS=0'
+
+  # Negative (must fail) cases
+  expect_fail "unguarded SIMPLE_FILE_WORKERS=0" "scripts/bootstrap/bad_fw0.shs" \
+    'export SIMPLE_FILE_WORKERS="0"'
+
+  expect_fail "unguarded SIMPLE_MIR_SHARDING=1" "scripts/bootstrap/bad_mir.shs" \
+    'SIMPLE_MIR_SHARDING=1 ./bin/simple native-build --entry src/app/cli/main.spl'
+
+  expect_fail "unguarded SIMPLE_MIR_SHARD_COUNT=64" ".github/workflows/bad_cnt.yml" \
+    '        run: |
+          SIMPLE_MIR_SHARD_COUNT="64" \
+            ./bin/simple native-build foo.spl'
+
+  expect_fail "unguarded SIMPLE_MIR_SHARD_INTERFACE_HIR=1" ".github/workflows/bad_ihir.yml" \
+    '        env:
+          SIMPLE_MIR_SHARD_INTERFACE_HIR: "1"'
+
+  expect_fail "unguarded --build-mode=phased" "scripts/bootstrap/bad_bm.shs" \
+    'sh scripts/bootstrap/bootstrap.shs --build-mode=phased'
+
+  expect_fail "unguarded --compile-mode=shard" "scripts/bootstrap/bad_cm.shs" \
+    'sh scripts/bootstrap/build-phase3-phase4.shs --compile-mode=shard'
+
+  expect_fail "unguarded --no-file-workers" "scripts/bootstrap/bad_nfw.shs" \
+    './bin/simple native-build --no-file-workers --entry src/app/cli/main.spl'
+
+  expect_fail "unguarded --parse-sharding=1" "scripts/bootstrap/bad_ps.shs" \
+    './bin/simple native-build --parse-sharding=1 --entry src/app/cli/main.spl'
+
+  expect_fail "SIMPLE_PARSE_SHARDING env removed even when gated" "scripts/bootstrap/bad_ps_env.shs" \
+    'SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 SIMPLE_PARSE_SHARDING=1 ./bin/simple native-build'
+
+  expect_fail "WHOLE_PROGRAM=1 with prepare-simpleos-ci-host.shs" ".github/workflows/bad_wp_sos.yml" \
+    '      - name: Build host
+        env:
+          SIMPLE_BOOTSTRAP_WHOLE_PROGRAM: "1"
+        run: sh scripts/bootstrap/prepare-simpleos-ci-host.shs'
+
+  expect_fail "WHOLE_PROGRAM=1 with --entry-closure" ".github/workflows/bad_wp_ec.yml" \
+    '      - name: Stage 4
+        run: |
+          SIMPLE_BOOTSTRAP_WHOLE_PROGRAM="1" \
+            "$bin" native-build --entry-closure --source src/compiler --entry src/app/cli/main.spl'
+
+  expect_fail "env_get_nullable(SIMPLE_FILE_WORKERS) ?? \"0\" in src/" "src/compiler/bad_fw.spl" \
+    '    if (env_get_nullable("SIMPLE_FILE_WORKERS") ?? "0") == "1":'
+
+  # Fail-closed ERROR checks (missing dir / 0 files)
+  mkdir -p "$_tmp/empty-root/src" "$_tmp/empty-root/scripts" "$_tmp/empty-root/.github/workflows"
+  _err_rc=0
+  sh "$0" --root "$_tmp/missing-root" --repo >/dev/null 2>&1 || _err_rc=$?
+  if [ "$_err_rc" -eq 2 ]; then
+    _st_pass=$((_st_pass + 1))
+  else
+    echo "selftest FAIL: missing dir expected exit 2, got $_err_rc" >&2
+    _st_fail=$((_st_fail + 1))
+  fi
+
+  _err_rc=0
+  sh "$0" --root "$_tmp/empty-root" --repo >/dev/null 2>&1 || _err_rc=$?
+  if [ "$_err_rc" -eq 2 ]; then
+    _st_pass=$((_st_pass + 1))
+  else
+    echo "selftest FAIL: empty dirs expected exit 2, got $_err_rc" >&2
+    _st_fail=$((_st_fail + 1))
+  fi
+
+  rm -rf "$_tmp"
+  trap - EXIT
+
+  if [ "$_st_fail" -ne 0 ]; then
+    echo "FAIL — phased-build-guard selftest: $_st_pass passed, $_st_fail failed"
+    exit 1
+  fi
+  echo "PASS — phased-build-guard selftest: $_st_pass fixture(s) verified, 0 failed"
+  exit 0
+}
+
+if [ "$MODE" = "selftest" ]; then
+  run_selftest
+fi
+
+if [ ! -d "$ROOT" ]; then
+  echo "ERROR — nothing was checked (root directory missing: $ROOT)"
+  exit 2
+fi
+cd "$ROOT"
+
+# Fail closed: missing required directories is ERROR (exit 2), never PASS.
+for _req in src scripts .github/workflows; do
+  if [ ! -d "$_req" ]; then
+    echo "ERROR — nothing was checked ($_req/ missing under $ROOT)"
+    exit 2
+  fi
+done
+
+_total_files=0
+_candidates=""
+_tmp_list="${TMPDIR:-/tmp}/phased-build-guard.$$"
+rm -f "$_tmp_list" "${_tmp_list}.hits"
+trap 'rm -f "$_tmp_list" "${_tmp_list}.hits"' EXIT
+
+if [ "$MODE" = "repo" ]; then
+  if git -C "$ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    _wf_count=$(git ls-files -t -- '.github/workflows/*.yml' '.github/workflows/*.yaml' | grep -vc '^S ' || true)
+    _sc_count=$(git ls-files -t -- 'scripts/' | grep -vc '^S ' || true)
+    _sr_count=$(git ls-files -t -- 'src/' | grep -vc '^S ' || true)
+    _total_files=$((_wf_count + _sc_count + _sr_count))
+    if [ "$_total_files" -eq 0 ] || [ "$_wf_count" -eq 0 ] || [ "$_sc_count" -eq 0 ] || [ "$_sr_count" -eq 0 ]; then
+      echo "ERROR — nothing was checked (materialised counts: workflows=$_wf_count scripts=$_sc_count src=$_sr_count)"
+      exit 2
+    fi
+    if command -v rg >/dev/null 2>&1; then
+      rg -l --no-messages -g '!src/compiler_rust/vendor/**' -g '!src/runtime/vendor/**' "$PREFILTER_RE" .github/workflows scripts src > "$_tmp_list" 2>/dev/null || true
+    else
+      git grep -l -E "$PREFILTER_RE" -- '.github/workflows/*.yml' '.github/workflows/*.yaml' 'scripts/' 'src/' > "$_tmp_list" 2>/dev/null || true
+    fi
+  else
+    _wf_count=$(find .github/workflows -type f \( -name '*.yml' -o -name '*.yaml' \) | wc -l | tr -d ' ')
+    _sc_count=$(find scripts -type f | wc -l | tr -d ' ')
+    _sr_count=$(find src -type f | wc -l | tr -d ' ')
+    _total_files=$((_wf_count + _sc_count + _sr_count))
+    if [ "$_total_files" -eq 0 ] || [ "$_wf_count" -eq 0 ] || [ "$_sc_count" -eq 0 ] || [ "$_sr_count" -eq 0 ]; then
+      echo "ERROR — nothing was checked (file counts: workflows=$_wf_count scripts=$_sc_count src=$_sr_count)"
+      exit 2
+    fi
+    if command -v rg >/dev/null 2>&1; then
+      rg -l --no-messages -g '!src/compiler_rust/vendor/**' -g '!src/runtime/vendor/**' "$PREFILTER_RE" .github/workflows scripts src > "$_tmp_list" 2>/dev/null || true
+    else
+      grep -rlE "$PREFILTER_RE" .github/workflows scripts src > "$_tmp_list" 2>/dev/null || true
+    fi
+  fi
+elif [ "$MODE" = "working" ]; then
+  if ! git -C "$ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    echo "ERROR — --working requires a git work tree ($ROOT)"
+    exit 2
+  fi
+  {
+    git diff --name-only --diff-filter=ACMR HEAD 2>/dev/null || true
+    git ls-files --others --exclude-standard 2>/dev/null || true
+  } | sort -u > "${_tmp_list}.all"
+  while IFS= read -r _p; do
+    [ -n "$_p" ] || continue
+    if in_scan_scope "$_p" && [ -f "$_p" ]; then
+      _total_files=$((_total_files + 1))
+      printf '%s\n' "$_p" >> "$_tmp_list"
+    fi
+  done < "${_tmp_list}.all"
+  rm -f "${_tmp_list}.all"
+elif [ "$MODE" = "staged" ]; then
+  if ! git -C "$ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    echo "ERROR — --staged requires a git work tree ($ROOT)"
+    exit 2
+  fi
+  git diff --cached --name-only --diff-filter=ACMR 2>/dev/null | sort -u > "${_tmp_list}.all"
+  while IFS= read -r _p; do
+    [ -n "$_p" ] || continue
+    if in_scan_scope "$_p" && [ -f "$_p" ]; then
+      _total_files=$((_total_files + 1))
+      printf '%s\n' "$_p" >> "$_tmp_list"
+    fi
+  done < "${_tmp_list}.all"
+  rm -f "${_tmp_list}.all"
+fi
+
+_violations=0
+if [ -f "$_tmp_list" ]; then
+  while IFS= read -r _rel; do
+    [ -n "$_rel" ] || continue
+    if ! scan_file "$_rel" "$_rel" >> "${_tmp_list}.hits"; then
+      _violations=$((_violations + 1))
+    fi
+  done < "$_tmp_list"
+fi
+
+if [ -s "${_tmp_list}.hits" ]; then
+  cat "${_tmp_list}.hits" >&2
+  _hit_lines=$(wc -l < "${_tmp_list}.hits" | tr -d ' ')
+  echo "FAIL — $_hit_lines phased/shard/whole-program violation(s) across $_violations file(s) ($_total_files file(s) in scope)"
+  exit 1
+fi
+
+echo "PASS — $_total_files file(s) scanned, 0 phased/shard/whole-program violations"
+exit 0

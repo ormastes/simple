@@ -96,13 +96,26 @@ fn cli_native_build_uses_coordinator_policy_v1(args: [text], worker_env: text, p
     var scan_index = 1
     while scan_index < args.len():
         val arg = args[scan_index]
+        if arg == "--":
+            break
         if arg == "--refresh-source-authority":
             return true
+        if arg == "--build-mode":
+            if scan_index + 1 < args.len() and args[scan_index + 1] == "phased":
+                force_coordinator = true
+            scan_index = scan_index + 2
+            continue
+        if arg == "--compile-mode":
+            if scan_index + 1 < args.len() and args[scan_index + 1] == "shard":
+                force_coordinator = true
+            scan_index = scan_index + 2
+            continue
         if arg == "--entry-closure":
             has_entry_closure = true
         elif arg == "--no-file-workers":
             explicit_no_file_workers = true
-        elif arg == "--parse-shards" or arg == "--parse-sharding" or arg == "--parse-sharding=1" or arg == "--hir-shards" or arg == "--mir-parallel" or arg == "--var-profile" or arg == "--collection-profile" or arg == "--managed-build-phase" or arg.starts_with("--parse-shards=") or arg.starts_with("--hir-shards=") or arg.starts_with("--mir-parallel=") or arg.starts_with("--var-profile=") or arg.starts_with("--collection-profile=") or arg.starts_with("--managed-build-phase="):
+            force_coordinator = true
+        elif arg == "--build-mode=phased" or arg == "--compile-mode=shard" or arg == "--parse-shards" or arg == "--parse-sharding" or arg == "--parse-sharding=1" or arg == "--parse-sharding=true" or arg == "--hir-shards" or arg == "--mir-parallel" or arg == "--var-profile" or arg == "--collection-profile" or arg == "--managed-build-phase" or arg.starts_with("--parse-shards=") or arg.starts_with("--hir-shards=") or arg.starts_with("--mir-parallel=") or arg.starts_with("--var-profile=") or arg.starts_with("--collection-profile=") or arg.starts_with("--managed-build-phase="):
             force_coordinator = true
         elif (arg == "--threads" or arg == "--jobs" or a_is_short_j(arg)) and scan_index + 1 < args.len():
             val n_threads = args[scan_index + 1].to_int() ?? 0
@@ -125,7 +138,12 @@ fn cli_native_build_uses_coordinator_policy_v1(args: [text], worker_env: text, p
         if native_build_is_value_consuming_flag(arg) and scan_index + 1 < args.len():
             scan_index = scan_index + 1
         scan_index = scan_index + 1
-    if hir_sharding == "1" or mir_sharding == "1" or force_coordinator:
+    val fw_env_raw = (env_get_nullable("SIMPLE_FILE_WORKERS") ?? "1").trim()
+    val single_unit_direct = fw_env_raw == "0" and hir_sharding == "0" and mir_sharding == "0"
+    val fw_requires_gate = fw_env_raw == "0" and not single_unit_direct
+    val mir_shard_count_raw = (env_get_nullable("SIMPLE_MIR_SHARD_COUNT") ?? "").trim()
+    val mir_shard_count_explicit = mir_shard_count_raw != "" and mir_shard_count_raw != "0"
+    if hir_sharding == "1" or mir_sharding == "1" or fw_requires_gate or (mir_sharding == "0" and hir_sharding != "0") or mir_shard_count_explicit or force_coordinator:
         return true
     if has_entry_closure or wants_parallel_threads:
         # Single-unit and tiny closures gain nothing from shard workers and pay
@@ -137,7 +155,7 @@ fn cli_native_build_uses_coordinator_policy_v1(args: [text], worker_env: text, p
     # through the unified coordinator even when --entry-closure or --threads is
     # omitted, unless explicitly opted out via SIMPLE_FILE_WORKERS=0,
     # SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1, --no-file-workers, or --threads 1.
-    val fw_default = (env_get_nullable("SIMPLE_FILE_WORKERS") ?? "1").trim() == "1"
+    val fw_default = fw_env_raw == "1"
     val whole_prog = (env_get_nullable("SIMPLE_BOOTSTRAP_WHOLE_PROGRAM") ?? "").trim() == "1"
     if fw_default and not whole_prog and not explicit_no_file_workers and not explicit_single_thread:
         if _cli_native_build_has_existing_entry_v1(args) and not _cli_native_build_is_small_direct_unit_v1(args, false):
