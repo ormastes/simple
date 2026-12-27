@@ -1,0 +1,1011 @@
+#![allow(unnamed_duplicate_typed_args)]
+#![allow(primitive_api)]
+# Simple Pure-Simple Japanese Kana-Kanji IME Engine
+#
+# Features:
+#   - Full Romaji -> Hiragana transducer (a..z, nn/n' + consonant nasal ん,
+#     doubled consonants っ, full 拗音 kya/sha/cha/nya/hya/mya/rya/gya/ja/bya/pya,
+#     loanword digraphs dhi/thi/fa/fi/fe/fo, punctuation - -> ー, , -> 、, . -> 。)
+#   - Hiragana <-> Katakana converter (U+3041..U+3096 <-> U+30A1..U+30F6) for F6/F7
+#   - Greedy longest-match bunsetsu multi-clause segmenter with exact active_start_cp..active_end_cp
+#   - Clause navigation (next_clause/prev_clause), clause resizing (resize_clause),
+#     candidate paging/cycling/selection, 2-stage cancel_escape, backspace, commit_all, flush
+#   - Embedded core lexicon + optional merge from `assets/ime/cjk_core_lexicon.sdn`
+
+use std.common.encoding.utf8.{text_codepoints, char_from_codepoint}
+use std.nogc_sync_mut.ui.ime.candidate_popup.{
+    CjkImeClause,
+    CjkImeUpdate,
+    cjk_merge_sdn_lexicon
+}
+
+var _ja_lexicon_ready: bool = false
+var _ja_lexicon: Dict<text, [text]> = {}
+var _ja_max_key_cps: i64 = 12
+var _ja_romaji_ready: bool = false
+var _ja_romaji_table: Dict<text, text> = {}
+var _ja_romaji_prefixes: Dict<text, bool> = {}
+
+fn _ja_cp_len(s: text) -> i64:
+    if s == "":
+        return 0
+    text_codepoints(s).len()
+
+fn _ja_join_cps(cps: [i64], start: i64, end: i64) -> text:
+    if start >= end:
+        return ""
+    var parts: [text] = []
+    var i = start
+    while i < end:
+        parts.push(char_from_codepoint(cps[i]))
+        i = i + 1
+    parts.join("")
+
+fn _ja_to_lower_ascii(s: text) -> text:
+    val n = s.byte_len()
+    var has_upper = false
+    var i: i64 = 0
+    while i < n:
+        val b = s.byte_at(i) as i64
+        if b >= 65 and b <= 90:
+            has_upper = true
+            break
+        i = i + 1
+    if not has_upper:
+        return s
+    var parts: [text] = []
+    var j: i64 = 0
+    while j < n:
+        val b = s.byte_at(j) as i64
+        if b >= 65 and b <= 90:
+            parts.push(char_from_codepoint(b + 32))
+        else:
+            parts.push(s.slice(j, j + 1))
+        j = j + 1
+    parts.join("")
+
+fn _ja_is_ascii_letter(ch: text) -> bool:
+    if ch.byte_len() != 1:
+        return false
+    val b = ch.byte_at(0) as i64
+    (b >= 97 and b <= 122) or (b >= 65 and b <= 90)
+
+fn _ja_is_vowel(ch: text) -> bool:
+    ch == "a" or ch == "i" or ch == "u" or ch == "e" or ch == "o"
+
+pub fn hiragana_to_katakana(s: text) -> text:
+    """Convert Hiragana (U+3041..U+3096) to Katakana (U+30A1..U+30F6)."""
+    if s == "":
+        return ""
+    val cps = text_codepoints(s)
+    var parts: [text] = []
+    var i: i64 = 0
+    while i < cps.len():
+        val cp = cps[i]
+        if cp >= 0x3041 and cp <= 0x3096:
+            parts.push(char_from_codepoint(cp + 0x60))
+        else:
+            parts.push(char_from_codepoint(cp))
+        i = i + 1
+    parts.join("")
+
+pub fn katakana_to_hiragana(s: text) -> text:
+    """Convert Katakana (U+30A1..U+30F6) to Hiragana (U+3041..U+3096)."""
+    if s == "":
+        return ""
+    val cps = text_codepoints(s)
+    var parts: [text] = []
+    var i: i64 = 0
+    while i < cps.len():
+        val cp = cps[i]
+        if cp >= 0x30A1 and cp <= 0x30F6:
+            parts.push(char_from_codepoint(cp - 0x60))
+        else:
+            parts.push(char_from_codepoint(cp))
+        i = i + 1
+    parts.join("")
+
+fn _ja_reg_romaji(key: text, kana: text):
+    _ja_romaji_table[key] = kana
+    val n = key.byte_len()
+    var l: i64 = 1
+    while l < n:
+        _ja_romaji_prefixes[key.slice(0, l)] = true
+        l = l + 1
+
+fn _ja_ensure_romaji_table():
+    if _ja_romaji_ready:
+        return
+    _ja_romaji_ready = true
+    # Vowels
+    _ja_reg_romaji("a", "あ")
+    _ja_reg_romaji("i", "い")
+    _ja_reg_romaji("u", "う")
+    _ja_reg_romaji("e", "え")
+    _ja_reg_romaji("o", "お")
+    # K row
+    _ja_reg_romaji("ka", "か")
+    _ja_reg_romaji("ki", "き")
+    _ja_reg_romaji("ku", "く")
+    _ja_reg_romaji("ke", "け")
+    _ja_reg_romaji("ko", "こ")
+    # S row
+    _ja_reg_romaji("sa", "さ")
+    _ja_reg_romaji("si", "し")
+    _ja_reg_romaji("shi", "し")
+    _ja_reg_romaji("su", "す")
+    _ja_reg_romaji("se", "せ")
+    _ja_reg_romaji("so", "そ")
+    # T row
+    _ja_reg_romaji("ta", "た")
+    _ja_reg_romaji("ti", "ち")
+    _ja_reg_romaji("chi", "ち")
+    _ja_reg_romaji("tu", "つ")
+    _ja_reg_romaji("tsu", "つ")
+    _ja_reg_romaji("te", "て")
+    _ja_reg_romaji("to", "と")
+    # N row
+    _ja_reg_romaji("na", "な")
+    _ja_reg_romaji("ni", "に")
+    _ja_reg_romaji("nu", "ぬ")
+    _ja_reg_romaji("ne", "ね")
+    _ja_reg_romaji("no", "の")
+    _ja_reg_romaji("nn", "ん")
+    _ja_reg_romaji("n'", "ん")
+    _ja_reg_romaji("xn", "ん")
+    # H row
+    _ja_reg_romaji("ha", "は")
+    _ja_reg_romaji("hi", "ひ")
+    _ja_reg_romaji("hu", "ふ")
+    _ja_reg_romaji("fu", "ふ")
+    _ja_reg_romaji("he", "へ")
+    _ja_reg_romaji("ho", "ほ")
+    # M row
+    _ja_reg_romaji("ma", "ま")
+    _ja_reg_romaji("mi", "み")
+    _ja_reg_romaji("mu", "む")
+    _ja_reg_romaji("me", "め")
+    _ja_reg_romaji("mo", "も")
+    # Y row
+    _ja_reg_romaji("ya", "や")
+    _ja_reg_romaji("yu", "ゆ")
+    _ja_reg_romaji("yo", "よ")
+    # R row
+    _ja_reg_romaji("ra", "ら")
+    _ja_reg_romaji("ri", "り")
+    _ja_reg_romaji("ru", "る")
+    _ja_reg_romaji("re", "れ")
+    _ja_reg_romaji("ro", "ろ")
+    # W row
+    _ja_reg_romaji("wa", "わ")
+    _ja_reg_romaji("wi", "ゐ")
+    _ja_reg_romaji("we", "ゑ")
+    _ja_reg_romaji("wo", "を")
+    # G row
+    _ja_reg_romaji("ga", "が")
+    _ja_reg_romaji("gi", "ぎ")
+    _ja_reg_romaji("gu", "ぐ")
+    _ja_reg_romaji("ge", "げ")
+    _ja_reg_romaji("go", "ご")
+    # Z row
+    _ja_reg_romaji("za", "ざ")
+    _ja_reg_romaji("zi", "じ")
+    _ja_reg_romaji("ji", "じ")
+    _ja_reg_romaji("zu", "ず")
+    _ja_reg_romaji("ze", "ぜ")
+    _ja_reg_romaji("zo", "ぞ")
+    # D row
+    _ja_reg_romaji("da", "だ")
+    _ja_reg_romaji("di", "ぢ")
+    _ja_reg_romaji("du", "づ")
+    _ja_reg_romaji("de", "で")
+    _ja_reg_romaji("do", "ど")
+    # B row
+    _ja_reg_romaji("ba", "ば")
+    _ja_reg_romaji("bi", "び")
+    _ja_reg_romaji("bu", "ぶ")
+    _ja_reg_romaji("be", "べ")
+    _ja_reg_romaji("bo", "ぼ")
+    # P row
+    _ja_reg_romaji("pa", "ぱ")
+    _ja_reg_romaji("pi", "ぴ")
+    _ja_reg_romaji("pu", "ぷ")
+    _ja_reg_romaji("pe", "ぺ")
+    _ja_reg_romaji("po", "ぽ")
+    # Small kana
+    _ja_reg_romaji("xa", "ぁ")
+    _ja_reg_romaji("xi", "ぃ")
+    _ja_reg_romaji("xu", "ぅ")
+    _ja_reg_romaji("xe", "ぇ")
+    _ja_reg_romaji("xo", "ぉ")
+    _ja_reg_romaji("la", "ぁ")
+    _ja_reg_romaji("li", "ぃ")
+    _ja_reg_romaji("lu", "ぅ")
+    _ja_reg_romaji("le", "ぇ")
+    _ja_reg_romaji("lo", "ぉ")
+    _ja_reg_romaji("xya", "ゃ")
+    _ja_reg_romaji("xyu", "ゅ")
+    _ja_reg_romaji("xyo", "ょ")
+    _ja_reg_romaji("lya", "ゃ")
+    _ja_reg_romaji("lyu", "ゅ")
+    _ja_reg_romaji("lyo", "ょ")
+    _ja_reg_romaji("xtu", "っ")
+    _ja_reg_romaji("xtsu", "っ")
+    _ja_reg_romaji("ltu", "っ")
+    _ja_reg_romaji("ltsu", "っ")
+    # Full 拗音 (yoon)
+    _ja_reg_romaji("kya", "きゃ")
+    _ja_reg_romaji("kyi", "きぃ")
+    _ja_reg_romaji("kyu", "きゅ")
+    _ja_reg_romaji("kye", "きぇ")
+    _ja_reg_romaji("kyo", "きょ")
+    _ja_reg_romaji("sha", "しゃ")
+    _ja_reg_romaji("shu", "しゅ")
+    _ja_reg_romaji("she", "しぇ")
+    _ja_reg_romaji("sho", "しょ")
+    _ja_reg_romaji("sya", "しゃ")
+    _ja_reg_romaji("syi", "しぃ")
+    _ja_reg_romaji("syu", "しゅ")
+    _ja_reg_romaji("sye", "しぇ")
+    _ja_reg_romaji("syo", "しょ")
+    _ja_reg_romaji("cha", "ちゃ")
+    _ja_reg_romaji("chu", "ちゅ")
+    _ja_reg_romaji("che", "ちぇ")
+    _ja_reg_romaji("cho", "ちょ")
+    _ja_reg_romaji("tya", "ちゃ")
+    _ja_reg_romaji("tyi", "ちぃ")
+    _ja_reg_romaji("tyu", "ちゅ")
+    _ja_reg_romaji("tye", "ちぇ")
+    _ja_reg_romaji("tyo", "ちょ")
+    _ja_reg_romaji("cya", "ちゃ")
+    _ja_reg_romaji("cyu", "ちゅ")
+    _ja_reg_romaji("cyo", "ちょ")
+    _ja_reg_romaji("nya", "にゃ")
+    _ja_reg_romaji("nyi", "にぃ")
+    _ja_reg_romaji("nyu", "にゅ")
+    _ja_reg_romaji("nye", "にぇ")
+    _ja_reg_romaji("nyo", "にょ")
+    _ja_reg_romaji("hya", "ひゃ")
+    _ja_reg_romaji("hyi", "ひぃ")
+    _ja_reg_romaji("hyu", "ひゅ")
+    _ja_reg_romaji("hye", "ひぇ")
+    _ja_reg_romaji("hyo", "ひょ")
+    _ja_reg_romaji("mya", "みゃ")
+    _ja_reg_romaji("myi", "みぃ")
+    _ja_reg_romaji("myu", "みゅ")
+    _ja_reg_romaji("mye", "みぇ")
+    _ja_reg_romaji("myo", "みょ")
+    _ja_reg_romaji("rya", "りゃ")
+    _ja_reg_romaji("ryi", "りぃ")
+    _ja_reg_romaji("ryu", "りゅ")
+    _ja_reg_romaji("rye", "りぇ")
+    _ja_reg_romaji("ryo", "りょ")
+    _ja_reg_romaji("gya", "ぎゃ")
+    _ja_reg_romaji("gyi", "ぎぃ")
+    _ja_reg_romaji("gyu", "ぎゅ")
+    _ja_reg_romaji("gye", "ぎぇ")
+    _ja_reg_romaji("gyo", "ぎょ")
+    _ja_reg_romaji("ja", "じゃ")
+    _ja_reg_romaji("ju", "じゅ")
+    _ja_reg_romaji("je", "じぇ")
+    _ja_reg_romaji("jo", "じょ")
+    _ja_reg_romaji("jya", "じゃ")
+    _ja_reg_romaji("jyi", "じぃ")
+    _ja_reg_romaji("jyu", "じゅ")
+    _ja_reg_romaji("jye", "じぇ")
+    _ja_reg_romaji("jyo", "じょ")
+    _ja_reg_romaji("zya", "じゃ")
+    _ja_reg_romaji("zyi", "じぃ")
+    _ja_reg_romaji("zyu", "じゅ")
+    _ja_reg_romaji("zye", "じぇ")
+    _ja_reg_romaji("zyo", "じょ")
+    _ja_reg_romaji("dya", "ぢゃ")
+    _ja_reg_romaji("dyi", "ぢぃ")
+    _ja_reg_romaji("dyu", "ぢゅ")
+    _ja_reg_romaji("dye", "ぢぇ")
+    _ja_reg_romaji("dyo", "ぢょ")
+    _ja_reg_romaji("bya", "びゃ")
+    _ja_reg_romaji("byi", "びぃ")
+    _ja_reg_romaji("byu", "びゅ")
+    _ja_reg_romaji("bye", "びぇ")
+    _ja_reg_romaji("byo", "びょ")
+    _ja_reg_romaji("pya", "ぴゃ")
+    _ja_reg_romaji("pyi", "ぴぃ")
+    _ja_reg_romaji("pyu", "ぴゅ")
+    _ja_reg_romaji("pye", "ぴぇ")
+    _ja_reg_romaji("pyo", "ぴょ")
+    # Extended loanword combinations
+    _ja_reg_romaji("fa", "ふぁ")
+    _ja_reg_romaji("fi", "ふぃ")
+    _ja_reg_romaji("fe", "ふぇ")
+    _ja_reg_romaji("fo", "ふぉ")
+    _ja_reg_romaji("fya", "ふゃ")
+    _ja_reg_romaji("fyu", "ふゅ")
+    _ja_reg_romaji("fyo", "ふょ")
+    _ja_reg_romaji("dhi", "でぃ")
+    _ja_reg_romaji("dha", "でゃ")
+    _ja_reg_romaji("dhu", "でゅ")
+    _ja_reg_romaji("dhe", "でぇ")
+    _ja_reg_romaji("dho", "でょ")
+    _ja_reg_romaji("thi", "てぃ")
+    _ja_reg_romaji("tha", "てゃ")
+    _ja_reg_romaji("thu", "てゅ")
+    _ja_reg_romaji("the", "てぇ")
+    _ja_reg_romaji("tho", "てょ")
+    _ja_reg_romaji("va", "ゔぁ")
+    _ja_reg_romaji("vi", "ゔぃ")
+    _ja_reg_romaji("vu", "ゔ")
+    _ja_reg_romaji("ve", "ゔぇ")
+    _ja_reg_romaji("vo", "ゔぉ")
+    _ja_reg_romaji("tsa", "つぁ")
+    _ja_reg_romaji("tsi", "つぃ")
+    _ja_reg_romaji("tse", "つぇ")
+    _ja_reg_romaji("tso", "つぉ")
+    _ja_reg_romaji("whi", "うぃ")
+    _ja_reg_romaji("whe", "うぇ")
+    _ja_reg_romaji("who", "うぉ")
+
+fn _ja_ensure_lexicon():
+    if _ja_lexicon_ready:
+        return
+    _ja_lexicon_ready = true
+    _ja_lexicon["にほんご"] = ["日本語", "ニホンゴ", "にほんご"]
+    _ja_lexicon["にほん"] = ["日本", "二本", "にほん"]
+    _ja_lexicon["の"] = ["の", "ノ"]
+    _ja_lexicon["ぶんしょう"] = ["文章", "分掌", "ぶんしょう"]
+    _ja_lexicon["へんかん"] = ["変換", "返還", "へんかん"]
+    _ja_lexicon["にゅうりょく"] = ["入力", "にゅうりょく"]
+    _ja_lexicon["きょう"] = ["今日", "京", "強", "教"]
+    _ja_lexicon["は"] = ["は", "ハ"]
+    _ja_lexicon["てんき"] = ["天気", "転機", "電気"]
+    _ja_lexicon["が"] = ["が", "ガ"]
+    _ja_lexicon["いい"] = ["良い", "いい", "言い"]
+    _ja_lexicon["です"] = ["です", "デス"]
+    _ja_lexicon["とうきょう"] = ["東京", "とうきょう"]
+    _ja_lexicon["せかい"] = ["世界", "せかい"]
+    _ja_lexicon["こんにちは"] = ["こんにちは", "今日は"]
+    _ja_lexicon["ありがとう"] = ["ありがとう", "有り難う"]
+    _ja_lexicon["もじ"] = ["文字", "もじ"]
+    _ja_lexicon["てきすと"] = ["テキスト", "てきすと"]
+    _ja_lexicon["ふくすうぎょう"] = ["複数行", "ふくすうぎょう"]
+    _ja_lexicon["けんさく"] = ["検索", "けんさく"]
+    _ja_lexicon["かんじ"] = ["漢字", "感じ", "幹事"]
+    _ja_lexicon["かな"] = ["仮名", "かな", "カナ"]
+    _ja_lexicon["ひらがな"] = ["平仮名", "ひらがな"]
+    _ja_lexicon["かたかな"] = ["片仮名", "かたかな"]
+    _ja_lexicon["しんぷる"] = ["シンプル", "しんぷる"]
+    _ja_lexicon["がめん"] = ["画面", "がめん"]
+    _ja_lexicon["えでぃた"] = ["エディタ", "えでぃた"]
+    _ja_lexicon["を"] = ["を", "ヲ"]
+    _ja_lexicon["に"] = ["に", "ニ", "二"]
+    _ja_lexicon["で"] = ["で", "デ", "出"]
+    _ja_lexicon["と"] = ["と", "ト", "戸"]
+    _ja_lexicon["も"] = ["も", "モ"]
+    _ja_lexicon["から"] = ["から", "空", "カラ"]
+    _ja_lexicon["まで"] = ["まで", "迄", "マデ"]
+    _ja_lexicon["きって"] = ["切手", "切って", "きって"]
+    _ja_lexicon["せんたく"] = ["選択", "洗濯", "せんたく"]
+    _ja_lexicon["ほぞん"] = ["保存", "ほぞん"]
+    _ja_lexicon["しゅうりょう"] = ["終了", "しゅうりょう"]
+    _ja_lexicon["せってい"] = ["設定", "せってい"]
+    _ja_lexicon["ふぁいる"] = ["ファイル", "ふぁいる"]
+    _ja_lexicon["こーど"] = ["コード", "こーど"]
+    _ja_lexicon["ぷろぐらむ"] = ["プログラム", "ぷろぐらむ"]
+    _ja_lexicon["げんご"] = ["言語", "げんご"]
+    _ja_lexicon["ほんやく"] = ["翻訳", "ほんやく"]
+    _ja_lexicon["てすと"] = ["テスト", "てすと"]
+    _ja_lexicon["じっこう"] = ["実行", "じっこう"]
+    _ja_lexicon["ひょうじ"] = ["表示", "ひょうじ"]
+    _ja_lexicon = cjk_merge_sdn_lexicon(_ja_lexicon, "japanese")
+
+fn _ja_dedup_push(mut out: [text], item: text):
+    if item == "":
+        return
+    var i: i64 = 0
+    while i < out.len():
+        if out[i] == item:
+            return
+        i = i + 1
+    out.push(item)
+
+fn _ja_candidates_for_reading(reading: text) -> [text]:
+    _ja_ensure_lexicon()
+    var out: [text] = []
+    if _ja_lexicon.has(reading):
+        val base = _ja_lexicon[reading]
+        var i: i64 = 0
+        while i < base.len():
+            _ja_dedup_push(out, base[i])
+            i = i + 1
+    val hira = katakana_to_hiragana(reading)
+    val kata = hiragana_to_katakana(reading)
+    if out.len() == 0:
+        _ja_dedup_push(out, reading)
+        _ja_dedup_push(out, kata)
+        _ja_dedup_push(out, hira)
+    else:
+        _ja_dedup_push(out, hira)
+        _ja_dedup_push(out, kata)
+    out
+
+fn _ja_recompute_clause_spans(clauses: [CjkImeClause]) -> [CjkImeClause]:
+    var out: [CjkImeClause] = []
+    var cursor: i64 = 0
+    var i: i64 = 0
+    while i < clauses.len():
+        val c = clauses[i]
+        val slen = _ja_cp_len(c.surface)
+        out.push(CjkImeClause(
+            reading: c.reading,
+            surface: c.surface,
+            start_cp: cursor,
+            end_cp: cursor + slen
+        ))
+        cursor = cursor + slen
+        i = i + 1
+    out
+
+fn _ja_segment_bunsetsu(reading: text) -> [CjkImeClause]:
+    _ja_ensure_lexicon()
+    if reading == "":
+        return []
+    val cps = text_codepoints(reading)
+    val n = cps.len()
+    var clauses: [CjkImeClause] = []
+    var pos: i64 = 0
+    while pos < n:
+        var matched_len: i64 = 0
+        var max_l = n - pos
+        if max_l > _ja_max_key_cps:
+            max_l = _ja_max_key_cps
+        var l = max_l
+        while l >= 1:
+            val sub = _ja_join_cps(cps, pos, pos + l)
+            if _ja_lexicon.has(sub):
+                matched_len = l
+                break
+            l = l - 1
+        if matched_len > 0:
+            val r_str = _ja_join_cps(cps, pos, pos + matched_len)
+            val cands = _ja_candidates_for_reading(r_str)
+            val surf = if cands.len() > 0: cands[0] else: r_str
+            clauses.push(CjkImeClause(reading: r_str, surface: surf, start_cp: 0, end_cp: 0))
+            pos = pos + matched_len
+        else:
+            # Consume unmatched literal characters until next dictionary start or end
+            var end_lit = pos + 1
+            while end_lit < n:
+                var found_next = false
+                var ml = n - end_lit
+                if ml > _ja_max_key_cps:
+                    ml = _ja_max_key_cps
+                var k = ml
+                while k >= 1:
+                    if _ja_lexicon.has(_ja_join_cps(cps, end_lit, end_lit + k)):
+                        found_next = true
+                        break
+                    k = k - 1
+                if found_next:
+                    break
+                end_lit = end_lit + 1
+            val lit = _ja_join_cps(cps, pos, end_lit)
+            clauses.push(CjkImeClause(reading: lit, surface: lit, start_cp: 0, end_cp: 0))
+            pos = end_lit
+    _ja_recompute_clause_spans(clauses)
+
+pub fn japanese_romaji_to_hiragana(romaji: text) -> text:
+    """Pure functional Romaji -> Hiragana conversion helper."""
+    var ime = JapaneseKanaKanjiIme.create()
+    ime.feed_text(romaji)
+    ime.flush()
+
+struct JapaneseKanaKanjiIme:
+    kana_buf: text
+    pending_romaji: text
+    converting: bool
+    clauses: [CjkImeClause]
+    clause_cand_idxs: [i64]
+    active_clause_idx: i64
+    page_size: i64
+
+impl JapaneseKanaKanjiIme:
+    static fn create(page_size: i64 = 5) -> JapaneseKanaKanjiIme:
+        _ja_ensure_romaji_table()
+        _ja_ensure_lexicon()
+        val eff_ps = if page_size > 0: page_size else: 5
+        JapaneseKanaKanjiIme(
+            kana_buf: "",
+            pending_romaji: "",
+            converting: false,
+            clauses: [],
+            clause_cand_idxs: [],
+            active_clause_idx: 0,
+            page_size: eff_ps
+        )
+
+    fn is_composing() -> bool:
+        self.converting or self.kana_buf != "" or self.pending_romaji != ""
+
+    fn is_converting() -> bool:
+        self.converting
+
+    fn active_clause_index() -> i64:
+        self.active_clause_idx
+
+    me reset():
+        self.kana_buf = ""
+        self.pending_romaji = ""
+        self.converting = false
+        self.clauses = []
+        self.clause_cand_idxs = []
+        self.active_clause_idx = 0
+
+    me _flush_pending_n():
+        if self.pending_romaji == "n":
+            self.kana_buf = self.kana_buf + "ん"
+            self.pending_romaji = ""
+
+    fn _joined_clauses_surface() -> text:
+        var parts: [text] = []
+        var i: i64 = 0
+        while i < self.clauses.len():
+            parts.push(self.clauses[i].surface)
+            i = i + 1
+        parts.join("")
+
+    fn _build_update(committed: text, consumed: bool) -> CjkImeUpdate:
+        if not self.converting:
+            val pre = self.kana_buf + self.pending_romaji
+            val plen = _ja_cp_len(pre)
+            return CjkImeUpdate(
+                committed: committed,
+                preedit: pre,
+                active_start_cp: 0,
+                active_end_cp: plen,
+                candidates: [],
+                selected_candidate: 0,
+                page_index: 0,
+                page_count: 0,
+                reading: pre,
+                consumed: consumed
+            )
+        val pre = self._joined_clauses_surface()
+        if self.clauses.len() == 0:
+            return CjkImeUpdate.empty(consumed)
+        var aidx = self.active_clause_idx
+        if aidx < 0:
+            aidx = 0
+        if aidx >= self.clauses.len():
+            aidx = self.clauses.len() - 1
+        val active_c = self.clauses[aidx]
+        val all_cands = _ja_candidates_for_reading(active_c.reading)
+        val total = all_cands.len()
+        var abs_sel = if aidx < self.clause_cand_idxs.len(): self.clause_cand_idxs[aidx] else: 0
+        if abs_sel < 0 or abs_sel >= total:
+            abs_sel = 0
+        val eff_ps = if self.page_size > 0: self.page_size else: 5
+        val page_count = if total > 0: (total + eff_ps - 1) / eff_ps else: 0
+        val page_idx = if total > 0: abs_sel / eff_ps else: 0
+        val start = page_idx * eff_ps
+        var end = start + eff_ps
+        if end > total:
+            end = total
+        var page_cands: [text] = []
+        var i = start
+        while i < end:
+            page_cands.push(all_cands[i])
+            i = i + 1
+        val sel_in_page = abs_sel - start
+        CjkImeUpdate(
+            committed: committed,
+            preedit: pre,
+            active_start_cp: active_c.start_cp,
+            active_end_cp: active_c.end_cp,
+            candidates: page_cands,
+            selected_candidate: sel_in_page,
+            page_index: page_idx,
+            page_count: page_count,
+            reading: active_c.reading,
+            consumed: consumed
+        )
+
+    me _process_romaji_char(low: text):
+        _ja_ensure_romaji_table()
+        # Handle nasal 'n' followed by consonant (except 'n', 'y', vowels, or apostrophe)
+        if self.pending_romaji == "n":
+            if low == "n" or low == "'":
+                self.kana_buf = self.kana_buf + "ん"
+                self.pending_romaji = ""
+                return
+            if not _ja_is_vowel(low) and low != "y":
+                self.kana_buf = self.kana_buf + "ん"
+                self.pending_romaji = low
+                return
+        if low == "'":
+            return
+
+        # Handle doubled consonant sokuon 'っ' (e.g. kk, tt, ss, pp, ...) and 'tc'
+        if self.pending_romaji.byte_len() == 1 and not _ja_is_vowel(self.pending_romaji):
+            if self.pending_romaji == low and low != "n":
+                self.kana_buf = self.kana_buf + "っ"
+                self.pending_romaji = low
+                return
+            if self.pending_romaji == "t" and low == "c":
+                self.kana_buf = self.kana_buf + "っ"
+                self.pending_romaji = "c"
+                return
+
+        val candidate = self.pending_romaji + low
+        if _ja_romaji_table.has(candidate):
+            self.kana_buf = self.kana_buf + _ja_romaji_table[candidate]
+            self.pending_romaji = ""
+            return
+        if _ja_romaji_prefixes.has(candidate):
+            self.pending_romaji = candidate
+            return
+
+        # No valid continuation: flush stale pending romaji and retry with `low`
+        if self.pending_romaji != "":
+            self.kana_buf = self.kana_buf + self.pending_romaji
+            self.pending_romaji = ""
+            if _ja_romaji_table.has(low):
+                self.kana_buf = self.kana_buf + _ja_romaji_table[low]
+            elif _ja_romaji_prefixes.has(low):
+                self.pending_romaji = low
+            else:
+                self.kana_buf = self.kana_buf + low
+        else:
+            self.kana_buf = self.kana_buf + low
+
+    me feed_char(ch: text) -> CjkImeUpdate:
+        if ch == "":
+            return self._build_update("", false)
+        if ch == " ":
+            if self.is_composing():
+                return self.convert_space()
+            return CjkImeUpdate.empty(false)
+
+        # Punctuation mapping
+        if ch == "-" or ch == "," or ch == ".":
+            val mapped = if ch == "-": "ー" elif ch == ",": "、" else: "。"
+            var committed = ""
+            if self.converting:
+                committed = self._joined_clauses_surface() + mapped
+                self.reset()
+                return CjkImeUpdate(
+                    committed: committed,
+                    preedit: "",
+                    active_start_cp: 0,
+                    active_end_cp: 0,
+                    candidates: [],
+                    selected_candidate: 0,
+                    page_index: 0,
+                    page_count: 0,
+                    reading: "",
+                    consumed: true
+                )
+            if self.kana_buf != "" or self.pending_romaji != "":
+                self._flush_pending_n()
+                self.kana_buf = self.kana_buf + mapped
+                return self._build_update("", true)
+            return CjkImeUpdate(
+                committed: mapped,
+                preedit: "",
+                active_start_cp: 0,
+                active_end_cp: 0,
+                candidates: [],
+                selected_candidate: 0,
+                page_index: 0,
+                page_count: 0,
+                reading: "",
+                consumed: true
+            )
+
+        if ch == "'" and self.pending_romaji == "n":
+            self._process_romaji_char("'")
+            return self._build_update("", true)
+
+        if _ja_is_ascii_letter(ch):
+            var auto_committed = ""
+            if self.converting:
+                auto_committed = self._joined_clauses_surface()
+                self.reset()
+            val low = _ja_to_lower_ascii(ch)
+            self._process_romaji_char(low)
+            return self._build_update(auto_committed, true)
+
+        self._build_update("", false)
+
+    me feed_text(s: text) -> CjkImeUpdate:
+        if s == "":
+            return self._build_update("", false)
+        val cps = text_codepoints(s)
+        var committed_parts: [text] = []
+        var any_consumed = false
+        var i: i64 = 0
+        while i < cps.len():
+            val ch = char_from_codepoint(cps[i])
+            val u = self.feed_char(ch)
+            if u.committed != "":
+                committed_parts.push(u.committed)
+            if u.consumed:
+                any_consumed = true
+            i = i + 1
+        self._build_update(committed_parts.join(""), any_consumed)
+
+    me convert_space() -> CjkImeUpdate:
+        if not self.is_composing():
+            return CjkImeUpdate.empty(false)
+        if self.converting:
+            return self.move_candidate(1)
+        self._flush_pending_n()
+        if self.pending_romaji != "":
+            self.kana_buf = self.kana_buf + self.pending_romaji
+            self.pending_romaji = ""
+        val reading = katakana_to_hiragana(self.kana_buf)
+        self.kana_buf = reading
+        val segs = _ja_segment_bunsetsu(reading)
+        if segs.len() == 0:
+            return self._build_update("", true)
+        self.clauses = segs
+        var idxs: [i64] = []
+        var i: i64 = 0
+        while i < segs.len():
+            idxs.push(0)
+            i = i + 1
+        self.clause_cand_idxs = idxs
+        self.active_clause_idx = 0
+        self.converting = true
+        self._build_update("", true)
+
+    me to_katakana() -> CjkImeUpdate:
+        if not self.is_composing():
+            return CjkImeUpdate.empty(false)
+        self._flush_pending_n()
+        if self.converting and self.clauses.len() > 0:
+            val aidx = self.active_clause_idx
+            val cur = self.clauses[aidx]
+            val kata = hiragana_to_katakana(cur.reading)
+            self.clauses[aidx] = CjkImeClause(
+                reading: cur.reading,
+                surface: kata,
+                start_cp: cur.start_cp,
+                end_cp: cur.end_cp
+            )
+            self.clauses = _ja_recompute_clause_spans(self.clauses)
+            val all_cands = _ja_candidates_for_reading(cur.reading)
+            var ci: i64 = 0
+            while ci < all_cands.len():
+                if all_cands[ci] == kata:
+                    self.clause_cand_idxs[aidx] = ci
+                    break
+                ci = ci + 1
+            return self._build_update("", true)
+        self.kana_buf = hiragana_to_katakana(self.kana_buf)
+        self._build_update("", true)
+
+    me to_hiragana() -> CjkImeUpdate:
+        if not self.is_composing():
+            return CjkImeUpdate.empty(false)
+        self._flush_pending_n()
+        if self.converting and self.clauses.len() > 0:
+            val aidx = self.active_clause_idx
+            val cur = self.clauses[aidx]
+            val hira = katakana_to_hiragana(cur.reading)
+            self.clauses[aidx] = CjkImeClause(
+                reading: cur.reading,
+                surface: hira,
+                start_cp: cur.start_cp,
+                end_cp: cur.end_cp
+            )
+            self.clauses = _ja_recompute_clause_spans(self.clauses)
+            val all_cands = _ja_candidates_for_reading(cur.reading)
+            var ci: i64 = 0
+            while ci < all_cands.len():
+                if all_cands[ci] == hira:
+                    self.clause_cand_idxs[aidx] = ci
+                    break
+                ci = ci + 1
+            return self._build_update("", true)
+        self.kana_buf = katakana_to_hiragana(self.kana_buf)
+        self._build_update("", true)
+
+    me next_clause() -> CjkImeUpdate:
+        if not self.converting or self.clauses.len() == 0:
+            return self._build_update("", false)
+        if self.active_clause_idx + 1 < self.clauses.len():
+            self.active_clause_idx = self.active_clause_idx + 1
+        self._build_update("", true)
+
+    me prev_clause() -> CjkImeUpdate:
+        if not self.converting or self.clauses.len() == 0:
+            return self._build_update("", false)
+        if self.active_clause_idx > 0:
+            self.active_clause_idx = self.active_clause_idx - 1
+        self._build_update("", true)
+
+    me resize_clause(delta: i64) -> CjkImeUpdate:
+        if not self.converting or self.clauses.len() == 0 or delta == 0:
+            return self._build_update("", false)
+        val aidx = self.active_clause_idx
+        var tail_parts: [text] = []
+        var i = aidx
+        while i < self.clauses.len():
+            tail_parts.push(self.clauses[i].reading)
+            i = i + 1
+        val tail_reading = tail_parts.join("")
+        val tail_cps = text_codepoints(tail_reading)
+        val tail_len = tail_cps.len()
+        val cur_len = _ja_cp_len(self.clauses[aidx].reading)
+        var new_len = cur_len + delta
+        if new_len < 1:
+            new_len = 1
+        if new_len > tail_len:
+            new_len = tail_len
+        if new_len == cur_len:
+            return self._build_update("", true)
+
+        var new_clauses: [CjkImeClause] = []
+        var new_idxs: [i64] = []
+        var p: i64 = 0
+        while p < aidx:
+            new_clauses.push(self.clauses[p])
+            new_idxs.push(self.clause_cand_idxs[p])
+            p = p + 1
+
+        val active_r = _ja_join_cps(tail_cps, 0, new_len)
+        val active_cands = _ja_candidates_for_reading(active_r)
+        val active_surf = if active_cands.len() > 0: active_cands[0] else: active_r
+        new_clauses.push(CjkImeClause(reading: active_r, surface: active_surf, start_cp: 0, end_cp: 0))
+        new_idxs.push(0)
+
+        if new_len < tail_len:
+            val rem_r = _ja_join_cps(tail_cps, new_len, tail_len)
+            val rem_clauses = _ja_segment_bunsetsu(rem_r)
+            var ri: i64 = 0
+            while ri < rem_clauses.len():
+                new_clauses.push(rem_clauses[ri])
+                new_idxs.push(0)
+                ri = ri + 1
+
+        self.clauses = _ja_recompute_clause_spans(new_clauses)
+        self.clause_cand_idxs = new_idxs
+        self._build_update("", true)
+
+    me move_candidate(delta: i64) -> CjkImeUpdate:
+        if not self.converting or self.clauses.len() == 0:
+            return self._build_update("", false)
+        val aidx = self.active_clause_idx
+        val cur = self.clauses[aidx]
+        val all_cands = _ja_candidates_for_reading(cur.reading)
+        val total = all_cands.len()
+        if total == 0:
+            return self._build_update("", true)
+        val cur_sel = self.clause_cand_idxs[aidx]
+        var next_sel = (cur_sel + delta) % total
+        if next_sel < 0:
+            next_sel = next_sel + total
+        self.clause_cand_idxs[aidx] = next_sel
+        self.clauses[aidx] = CjkImeClause(
+            reading: cur.reading,
+            surface: all_cands[next_sel],
+            start_cp: cur.start_cp,
+            end_cp: cur.end_cp
+        )
+        self.clauses = _ja_recompute_clause_spans(self.clauses)
+        self._build_update("", true)
+
+    me page_candidates(delta: i64) -> CjkImeUpdate:
+        if not self.converting or self.clauses.len() == 0:
+            return self._build_update("", false)
+        val aidx = self.active_clause_idx
+        val cur = self.clauses[aidx]
+        val all_cands = _ja_candidates_for_reading(cur.reading)
+        val total = all_cands.len()
+        if total == 0:
+            return self._build_update("", true)
+        val eff_ps = if self.page_size > 0: self.page_size else: 5
+        val page_count = (total + eff_ps - 1) / eff_ps
+        val cur_page = self.clause_cand_idxs[aidx] / eff_ps
+        var next_page = cur_page + delta
+        if next_page < 0:
+            next_page = 0
+        if next_page >= page_count:
+            next_page = page_count - 1
+        val next_sel = next_page * eff_ps
+        self.clause_cand_idxs[aidx] = next_sel
+        self.clauses[aidx] = CjkImeClause(
+            reading: cur.reading,
+            surface: all_cands[next_sel],
+            start_cp: cur.start_cp,
+            end_cp: cur.end_cp
+        )
+        self.clauses = _ja_recompute_clause_spans(self.clauses)
+        self._build_update("", true)
+
+    me select_candidate(idx_in_page: i64) -> CjkImeUpdate:
+        if not self.converting or self.clauses.len() == 0:
+            return self._build_update("", false)
+        val aidx = self.active_clause_idx
+        val cur = self.clauses[aidx]
+        val all_cands = _ja_candidates_for_reading(cur.reading)
+        val total = all_cands.len()
+        val eff_ps = if self.page_size > 0: self.page_size else: 5
+        val cur_page = self.clause_cand_idxs[aidx] / eff_ps
+        val abs_idx = cur_page * eff_ps + idx_in_page
+        if idx_in_page < 0 or idx_in_page >= eff_ps or abs_idx >= total:
+            return self._build_update("", false)
+        self.clause_cand_idxs[aidx] = abs_idx
+        self.clauses[aidx] = CjkImeClause(
+            reading: cur.reading,
+            surface: all_cands[abs_idx],
+            start_cp: cur.start_cp,
+            end_cp: cur.end_cp
+        )
+        self.clauses = _ja_recompute_clause_spans(self.clauses)
+        self._build_update("", true)
+
+    me backspace() -> CjkImeUpdate:
+        if self.converting:
+            # Revert conversion to raw Hiragana reading
+            self.converting = false
+            self.clauses = []
+            self.clause_cand_idxs = []
+            self.active_clause_idx = 0
+            return self._build_update("", true)
+        if self.pending_romaji != "":
+            val n = self.pending_romaji.byte_len()
+            self.pending_romaji = if n > 1: self.pending_romaji.slice(0, n - 1) else: ""
+            return self._build_update("", true)
+        if self.kana_buf != "":
+            val cps = text_codepoints(self.kana_buf)
+            if cps.len() > 1:
+                self.kana_buf = _ja_join_cps(cps, 0, cps.len() - 1)
+            else:
+                self.kana_buf = ""
+            return self._build_update("", true)
+        CjkImeUpdate.empty(false)
+
+    me commit_all() -> CjkImeUpdate:
+        if not self.is_composing():
+            return CjkImeUpdate.empty(false)
+        self._flush_pending_n()
+        val final_str = if self.converting:
+            self._joined_clauses_surface()
+        else:
+            self.kana_buf + self.pending_romaji
+        self.reset()
+        CjkImeUpdate(
+            committed: final_str,
+            preedit: "",
+            active_start_cp: 0,
+            active_end_cp: 0,
+            candidates: [],
+            selected_candidate: 0,
+            page_index: 0,
+            page_count: 0,
+            reading: "",
+            consumed: true
+        )
+
+    me cancel_escape() -> CjkImeUpdate:
+        # Stage 1: converting -> revert to raw Hiragana reading
+        if self.converting:
+            self.converting = false
+            self.clauses = []
+            self.clause_cand_idxs = []
+            self.active_clause_idx = 0
+            return self._build_update("", true)
+        # Stage 2: raw Hiragana / pending romaji -> clear preedit
+        if self.kana_buf != "" or self.pending_romaji != "":
+            self.reset()
+            return CjkImeUpdate.empty(true)
+        CjkImeUpdate.empty(false)
+
+    me flush() -> text:
+        if not self.is_composing():
+            return ""
+        val u = self.commit_all()
+        u.committed
+
+export JapaneseKanaKanjiIme, hiragana_to_katakana, katakana_to_hiragana, japanese_romaji_to_hiragana

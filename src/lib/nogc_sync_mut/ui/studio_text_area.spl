@@ -12,13 +12,24 @@
 #   - Multi-line selection highlight (partial start + full middle + partial end),
 #     inline IME preedit underline & atomic flush, thin Studio scrollbar thumb
 
+use std.common.encoding.utf8.{text_codepoints}
 use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.nogc_sync_mut.text_layout.text_bidi.{text_bidi_cp_is_rtl}
 use std.nogc_sync_mut.text_layout.text_line_break.{text_layout_break_opportunities}
 use std.nogc_sync_mut.ui.studio_font_kit.{
     StudioMultiScriptFonts,
     studio_caret_metrics,
     studio_prefix_advances_px,
     studio_draw_multiscript_text_ephemeral
+}
+use std.nogc_sync_mut.ui.ime.arabic_bidi_shaper.{
+    StudioBidiLineLayout,
+    arabic_is_harakat_cp,
+    studio_bidi_layout_line,
+    studio_bidi_hit_test_x,
+    studio_bidi_caret_x,
+    studio_bidi_selection_rects,
+    studio_bidi_visual_step
 }
 use std.nogc_sync_mut.ui.studio_text_buffer.{
     STUDIO_EDIT_OTHER,
@@ -37,6 +48,31 @@ val STUDIO_TA_DBLCLICK_SLOP_PX: i64 = 4
 
 fn _sta_abs(v: i64) -> i64:
     if v < 0: -v else: v
+
+fn _sta_rtl_origin_x(bidi: StudioBidiLineLayout, content_w: i64) -> i64:
+    val rtl_avail = if content_w > 4: content_w - 4 else: content_w
+    if bidi.para_is_rtl and rtl_avail > bidi.total_w_px: rtl_avail - bidi.total_w_px else: 0
+
+fn _sta_has_rtl(s: text) -> bool:
+    val nb = s.byte_len()
+    if nb == 0:
+        return false
+    var any_non_ascii = false
+    var bi: i64 = 0
+    while bi < nb:
+        if (s.byte_at(bi) as i64) >= 128:
+            any_non_ascii = true
+            break
+        bi = bi + 1
+    if not any_non_ascii:
+        return false
+    val cps = text_codepoints(s)
+    var i: i64 = 0
+    while i < cps.len():
+        if text_bidi_cp_is_rtl(cps[i]):
+            return true
+        i = i + 1
+    false
 
 fn _sta_eff_line_h(line_h_px: i64, size_px: i64) -> i64:
     if line_h_px > 0:
@@ -280,7 +316,7 @@ class StudioTextAreaState:
             self.sel_anchor_cp = 0
             self.preferred_x_px = -1
             return
-        val prev_cp = self.buf.prev_grapheme_cp(c)
+        val prev_cp = if arabic_is_harakat_cp(self.buf.codepoint_at(c - 1)): c - 1 else: self.buf.prev_grapheme_cp(c)
         val del_kind = if self.buf.codepoint_at(prev_cp) == 10: STUDIO_EDIT_OTHER else: STUDIO_EDIT_DELETE_CHAR
         self._delete_range_cp(prev_cp, c, del_kind)
 
@@ -355,6 +391,46 @@ class StudioTextAreaState:
             self.sel_anchor_cp = s1
             return
         val next_c = self.buf.next_grapheme_cp(c)
+        self.cursor_cp = next_c
+        if not extend_sel:
+            self.sel_anchor_cp = next_c
+
+    me move_visual_left(extend_sel: bool, fonts: StudioMultiScriptFonts, size_px: i64):
+        self.flush_ime_preedit()
+        self._sync_buf()
+        val total = self.buf.codepoint_len()
+        val c = stb_clamp(self.cursor_cp, 0, total)
+        val lc_pos = self.buf.line_col_for_cp(c)
+        val lt = self.buf.line_text(lc_pos.0)
+        if not _sta_has_rtl(lt):
+            self.move_left(extend_sel)
+            return
+        self.buf.break_undo_coalesce()
+        self.preferred_x_px = -1
+        val line_start = self.buf.line_start_cp(lc_pos.0)
+        val bidi = studio_bidi_layout_line(lt, fonts, size_px, -1)
+        val next_local = studio_bidi_visual_step(bidi, lc_pos.1, false)
+        val next_c = line_start + next_local
+        self.cursor_cp = next_c
+        if not extend_sel:
+            self.sel_anchor_cp = next_c
+
+    me move_visual_right(extend_sel: bool, fonts: StudioMultiScriptFonts, size_px: i64):
+        self.flush_ime_preedit()
+        self._sync_buf()
+        val total = self.buf.codepoint_len()
+        val c = stb_clamp(self.cursor_cp, 0, total)
+        val lc_pos = self.buf.line_col_for_cp(c)
+        val lt = self.buf.line_text(lc_pos.0)
+        if not _sta_has_rtl(lt):
+            self.move_right(extend_sel)
+            return
+        self.buf.break_undo_coalesce()
+        self.preferred_x_px = -1
+        val line_start = self.buf.line_start_cp(lc_pos.0)
+        val bidi = studio_bidi_layout_line(lt, fonts, size_px, -1)
+        val next_local = studio_bidi_visual_step(bidi, lc_pos.1, true)
+        val next_c = line_start + next_local
         self.cursor_cp = next_c
         if not extend_sel:
             self.sel_anchor_cp = next_c
@@ -682,12 +758,23 @@ class StudioTextAreaState:
             self.last_visual_row_count = rows.len()
             val ri = self._visual_row_for_cp(rows, c)
             val r = rows[ri]
-            val advs = self.get_line_advances(r.logical_line, fonts, size_px)
-            val local_c = stb_clamp(c - self.buf.line_start_cp(r.logical_line), 0, advs.len() - 1)
-            val cx = advs[local_c] - r.x_offset_px
+            val r_txt = self.buf.slice_cp(r.start_cp, r.end_cp)
+            val cx = if _sta_has_rtl(r_txt):
+                val bidi = studio_bidi_layout_line(r_txt, fonts, size_px, -1)
+                val origin_x = _sta_rtl_origin_x(bidi, eff_w)
+                studio_bidi_caret_x(bidi, c - r.start_cp, origin_x)
+            else:
+                val advs = self.get_line_advances(r.logical_line, fonts, size_px)
+                val local_c = stb_clamp(c - self.buf.line_start_cp(r.logical_line), 0, advs.len() - 1)
+                advs[local_c] - r.x_offset_px
             val cy = ri * eff_lh - self.scroll_y_px
             return (cx, cy)
         val lc_pos = self.buf.line_col_for_cp(c)
+        val lt_c = self.buf.line_text(lc_pos.0)
+        if _sta_has_rtl(lt_c):
+            val bidi = studio_bidi_layout_line(lt_c, fonts, size_px, -1)
+            val origin_x = _sta_rtl_origin_x(bidi, eff_w)
+            return (studio_bidi_caret_x(bidi, lc_pos.1, origin_x) - self.scroll_x_px, lc_pos.0 * eff_lh - self.scroll_y_px)
         val advs = self.get_line_advances(lc_pos.0, fonts, size_px)
         val safe_col = stb_clamp(lc_pos.1, 0, advs.len() - 1)
         (advs[safe_col] - self.scroll_x_px, lc_pos.0 * eff_lh - self.scroll_y_px)
@@ -702,6 +789,12 @@ class StudioTextAreaState:
             val raw_row = if eff_y < 0: 0 else: eff_y / eff_lh
             val row_idx = stb_clamp(raw_row, 0, rows.len() - 1)
             val row = rows[row_idx]
+            val row_txt = self.buf.slice_cp(row.start_cp, row.end_cp)
+            if _sta_has_rtl(row_txt):
+                val bidi = studio_bidi_layout_line(row_txt, fonts, size_px, -1)
+                val origin_x = _sta_rtl_origin_x(bidi, eff_w)
+                val local_cp = studio_bidi_hit_test_x(bidi, rel_x_px, origin_x)
+                return (row.logical_line, stb_clamp(row.start_cp + local_cp, row.start_cp, row.end_cp))
             val advs = self.get_line_advances(row.logical_line, fonts, size_px)
             val target_x = (if rel_x_px < 0: 0 else: rel_x_px) + row.x_offset_px
             val raw_col = stb_hit_test_advances(advs, target_x)
@@ -710,6 +803,13 @@ class StudioTextAreaState:
         val lc = self.buf.line_count()
         val raw_line = if eff_y < 0: 0 else: eff_y / eff_lh
         val line_idx = stb_clamp(raw_line, 0, lc - 1)
+        val lt = self.buf.line_text(line_idx)
+        if _sta_has_rtl(lt):
+            val bidi = studio_bidi_layout_line(lt, fonts, size_px, -1)
+            val origin_x = _sta_rtl_origin_x(bidi, eff_w)
+            val target_x = rel_x_px + (if self.wrap_lines: 0 else: self.scroll_x_px)
+            val col_cp = studio_bidi_hit_test_x(bidi, target_x, origin_x)
+            return (line_idx, self.buf.cp_for_line_col(line_idx, col_cp))
         val advs = self.get_line_advances(line_idx, fonts, size_px)
         val target_x = rel_x_px + (if self.wrap_lines: 0 else: self.scroll_x_px)
         val col_cp = stb_hit_test_advances(advs, target_x)
@@ -990,6 +1090,48 @@ fn studio_draw_text_area_fast(
         val line_start = out.buf.line_start_cp(row.logical_line)
         val row_base_x = row.x_offset_px
 
+        val row_txt_full = out.buf.slice_cp(row.start_cp, row.end_cp)
+        val is_last_row_of_line = (ri + 1 >= rows.len()) or (rows[ri + 1].logical_line != row.logical_line)
+        val caret_on_row = (not caret_drawn and cur >= row.start_cp and
+            ((cur < row.end_cp) or (cur == row.end_cp and is_last_row_of_line)))
+        val row_is_bidi = (not (caret_on_row and has_preedit)) and _sta_has_rtl(row_txt_full)
+
+        if row_is_bidi:
+            val bidi = studio_bidi_layout_line(row_txt_full, fonts, size_px, -1)
+            val row_origin_x = _sta_rtl_origin_x(bidi, content_w)
+            if has_sel and s1 >= row.start_cp and s0 <= row.end_cp:
+                val spans_past_end = s1 > row.end_cp
+                val starts_before = s0 <= row.start_cp
+                if starts_before and spans_past_end:
+                    eng.draw_rect_blend(inner_x.to_i32(), row_y.to_i32(), content_w.to_i32(), eff_lh.to_i32(), sel_col)
+                elif spans_past_end or s1 > row.start_cp:
+                    val row_len = row.end_cp - row.start_cp
+                    val loc_s0 = stb_clamp(s0 - row.start_cp, 0, row_len)
+                    val loc_s1 = stb_clamp(s1 - row.start_cp, 0, row_len)
+                    val rects = studio_bidi_selection_rects(bidi, loc_s0, loc_s1, row_origin_x)
+                    var sri: i64 = 0
+                    while sri < rects.len():
+                        var sx0 = row_draw_x + rects[sri].x0_px
+                        var sx1 = row_draw_x + rects[sri].x1_px
+                        if sx0 < inner_x:
+                            sx0 = inner_x
+                        if sx1 > inner_x + content_w:
+                            sx1 = inner_x + content_w
+                        if sx1 > sx0:
+                            eng.draw_rect_blend(sx0.to_i32(), row_y.to_i32(), (sx1 - sx0).to_i32(), eff_lh.to_i32(), sel_col)
+                        sri = sri + 1
+            if bidi.visual_text != "":
+                studio_draw_multiscript_text_ephemeral(eng, fonts, row_draw_x + row_origin_x, row_y, eff_lh, bidi.visual_text, text_col, size_px)
+            if caret_on_row:
+                caret_drawn = true
+                if out.focused:
+                    val cx = row_draw_x + studio_bidi_caret_x(bidi, cur - row.start_cp, row_origin_x)
+                    if cx >= inner_x - 1 and cx <= inner_x + content_w:
+                        val metrics = studio_caret_metrics(fonts.ui_sans, row_y, eff_lh, size_px)
+                        eng.draw_rect_filled(cx.to_i32(), metrics.caret_y.to_i32(), 2i32, metrics.caret_h.to_i32(), caret_col)
+            ri = ri + 1
+            continue
+
         # Multi-line selection highlight: partial start + full middle + partial end
         if has_sel and s1 >= row.start_cp and s0 <= row.end_cp:
             val spans_past_end = s1 > row.end_cp
@@ -1023,10 +1165,6 @@ fn studio_draw_text_area_fast(
                     sx1 = inner_x + content_w
                 if sx1 > sx0:
                     eng.draw_rect_blend(sx0.to_i32(), row_y.to_i32(), (sx1 - sx0).to_i32(), eff_lh.to_i32(), sel_col)
-
-        val is_last_row_of_line = (ri + 1 >= rows.len()) or (rows[ri + 1].logical_line != row.logical_line)
-        val caret_on_row = (not caret_drawn and cur >= row.start_cp and
-            ((cur < row.end_cp) or (cur == row.end_cp and is_last_row_of_line)))
 
         if caret_on_row and has_preedit:
             val before_txt = out.buf.slice_cp(row.start_cp, cur)

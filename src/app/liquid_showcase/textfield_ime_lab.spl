@@ -27,6 +27,21 @@ use nogc_sync_mut.ui.studio_font_kit.{
 }
 use nogc_sync_mut.ui.studio_text_field.{StudioTextFieldState, studio_draw_text_field_fast}
 use nogc_sync_mut.ui.studio_text_area.{StudioTextAreaState, studio_draw_text_area_fast}
+use gui.entity.ime.{ImeInputMode, ime_mode_label}
+use nogc_sync_mut.ui.ime.hangul_2bulsik.{Hangul2BulsikAutomaton}
+use nogc_sync_mut.ui.ime.japanese_kana_kanji.{JapaneseKanaKanjiIme}
+use nogc_sync_mut.ui.ime.chinese_pinyin.{ChinesePinyinIme}
+use nogc_sync_mut.ui.ime.candidate_popup.{
+    CjkImeUpdate,
+    StudioImeCandidatePopupState,
+    studio_ime_popup_hit_test,
+    studio_draw_ime_candidate_popup
+}
+use nogc_sync_mut.ui.ime.arabic_bidi_shaper.{
+    arabic_shape_text,
+    studio_bidi_layout_line,
+    studio_bidi_selection_rects
+}
 use nogc_sync_mut.ui.gui_renderer.{
     GuiRenderer,
     GuiWindowEvent,
@@ -60,10 +75,12 @@ use common.ui.key_code.{
     CANON_RIGHT,
     CANON_DOWN,
     CANON_DELETE,
+    CANON_SPACE,
     CANON_1,
     CANON_2,
     CANON_3,
     CANON_4,
+    CANON_5,
     CANON_A,
     CANON_C,
     CANON_T,
@@ -235,6 +252,12 @@ class LabState:
     local_clip: text
     last_action: text
     last_frame_us: i64
+    ime_mode_idx: i64
+    ko_ime: Hangul2BulsikAutomaton
+    ja_ime: JapaneseKanaKanjiIme
+    zh_ime: ChinesePinyinIme
+    cand_popup: StudioImeCandidatePopupState
+    suppress_next_text: text
     mx: i64
     my: i64
     pill_hover_idx: i64
@@ -244,20 +267,41 @@ class LabState:
     widget_dirty_id: i64
     running: bool
 
+fn _ime_mode_for_idx(idx: i64) -> ImeInputMode:
+    if idx == 1: return ImeInputMode.Korean2Bulsik
+    if idx == 2: return ImeInputMode.JapaneseRomaji
+    if idx == 3: return ImeInputMode.ChinesePinyin
+    ImeInputMode.Off
+
+fn _ime_mode_name(idx: i64) -> text:
+    if idx == 1: return "KO 2-Bulsik"
+    if idx == 2: return "JA Kana-Kanji"
+    if idx == 3: return "ZH Pinyin"
+    "EN / Host IME"
+
+fn _ime_pill_x(idx: i64) -> i64:
+    LEFT_X + 14 + idx * 92
+
+val IME_PILL_Y: i64 = INFO_CARD_Y + 170
+val IME_PILL_W: i64 = 86
+val IME_PILL_H: i64 = 24
+
 fn _lab_initial_state(theme_idx: i64) -> LabState:
     val sample_lines = [
         "Simple Studio TextArea & Multilingual IME Lab",
-        "English: Drag across lines to select, type to replace, or press Cmd/Ctrl+C/X/V/Z.",
-        "한국어: 한글 입력과 다국어 편집 테스트 (가나다라마바사 123)",
-        "日本語: 日本語の複数行テキスト編集テスト (ひらがな・カタカナ・漢字)",
-        "中文: 中文多行文本编辑与选择测试 (简体中文与标点，。)",
-        "العربية: اللغة العربية 123 Simple Studio RTL"
+        "English: Drag across lines to select, type to replace, Cmd/Ctrl+C/X/V/Z.",
+        "한국어: 한글 2벌식 조합 & 오른쪽 끝 확정 (도깨비불: 닭+ㅏ -> 달가)",
+        "日本語: 日本語の文章変換・複数行エディタ（仮名漢字変換）",
+        "中文: 中文拼音输入法・多行文本编辑与候选词翻页（简体标点，。）",
+        "اللغة العربية المتصلة مع لا ولأ 125 Simple RTL",
+        ""
     ].join("\n")
     var sf = StudioTextFieldState.create(
-        "Simple Studio 한글 日本語 中文 العربية",
+        "Simple 한글 입력 ",
         "Search multilingual text...",
         false
     )
+    sf.set_ime_preedit("글", 0, 1)
     var uf = StudioTextFieldState.create(
         "https://simple-lang.org/studio/docs/textfield-ime?lang=ko&mode=liquid",
         "https://...",
@@ -274,6 +318,28 @@ fn _lab_initial_state(theme_idx: i64) -> LabState:
         true
     )
     ea.focused = true
+    var ja = JapaneseKanaKanjiIme.create()
+    val _j1 = ja.feed_char("n")
+    val _j2 = ja.feed_char("i")
+    val _j3 = ja.feed_char("h")
+    val _j4 = ja.feed_char("o")
+    val _j5 = ja.feed_char("n")
+    val _j6 = ja.feed_char("g")
+    val _j7 = ja.feed_char("o")
+    val _j8 = ja.feed_char("n")
+    val _j9 = ja.feed_char("o")
+    val _j10 = ja.feed_char("b")
+    val _j11 = ja.feed_char("u")
+    val _j12 = ja.feed_char("n")
+    val _j13 = ja.feed_char("s")
+    val _j14 = ja.feed_char("h")
+    val _j15 = ja.feed_char("o")
+    val _j16 = ja.feed_char("u")
+    val ja_u = ja.convert_space()
+    ea.set_ime_preedit(ja_u.preedit, ja_u.active_start_cp, ja_u.active_end_cp)
+    val anchor_x = EDITOR_BOX_X + EDITOR_PAD_X + 6
+    val anchor_y = EDITOR_BOX_Y + EDITOR_PAD_Y + LAB_LINE_H * 6
+    val popup = StudioImeCandidatePopupState.from_update(ja_u, anchor_x, anchor_y, LAB_LINE_H, 5)
     LabState(
         theme_idx: theme_idx,
         focused_id: FOCUS_EDITOR,
@@ -285,8 +351,14 @@ fn _lab_initial_state(theme_idx: i64) -> LabState:
         ctrl_held: false,
         meta_held: false,
         local_clip: "",
-        last_action: "Ready (Tab cycles focus)",
+        last_action: "Ready (Ctrl+Space cycles IME)",
         last_frame_us: 0,
+        ime_mode_idx: 2,
+        ko_ime: Hangul2BulsikAutomaton.new(),
+        ja_ime: ja,
+        zh_ime: ChinesePinyinIme.create(),
+        cand_popup: popup,
+        suppress_next_text: "",
         mx: 0,
         my: 0,
         pill_hover_idx: -1,
@@ -319,10 +391,34 @@ fn _lab_active_cursor_cp(st: LabState) -> i64:
     if st.focused_id == FOCUS_EDITOR: return st.editor_area.cursor_cp
     0
 
+fn _lab_flush_builtin_imes(mut st: LabState):
+    val ko_c = st.ko_ime.flush()
+    val ja_c = st.ja_ime.flush()
+    val zh_c = st.zh_ime.flush()
+    st.cand_popup = StudioImeCandidatePopupState.hidden()
+    val extra = ko_c + ja_c + zh_c
+    if extra != "":
+        if st.focused_id == FOCUS_SEARCH:
+            var sf = st.search_field
+            sf.set_ime_preedit("", 0, 0)
+            sf.insert_text(extra)
+            st.search_field = sf
+        elif st.focused_id == FOCUS_URL:
+            var uf = st.url_field
+            uf.set_ime_preedit("", 0, 0)
+            uf.insert_text(extra)
+            st.url_field = uf
+        elif st.focused_id == FOCUS_EDITOR:
+            var ea = st.editor_area
+            ea.set_ime_preedit("", 0, 0)
+            ea.insert_text(extra)
+            st.editor_area = ea
+
 fn _lab_set_focus(mut st: LabState, next_id: i64):
     val prev_id = st.focused_id
     if prev_id == next_id:
         return
+    _lab_flush_builtin_imes(st)
     # Flush active IME preedit & clear drag on previous widget before switching
     if prev_id == FOCUS_SEARCH:
         var sf = st.search_field
@@ -482,27 +578,46 @@ fn _draw_field_card(
         pal.text_primary, pal.text_secondary, LAB_FONT_PX
     )
 
-fn _draw_info_card(eng: Engine2D, fonts: StudioFontPaths, pal: StudioChromePaletteV2, st: LabState):
+fn _draw_info_card(
+    eng: Engine2D,
+    fonts: StudioFontPaths,
+    pal: StudioChromePaletteV2,
+    st: LabState,
+    card_x: i64 = LEFT_X,
+    card_y: i64 = INFO_CARD_Y
+):
     val card_r = pal.card_radius_px
-    _rrect(eng, LEFT_X, INFO_CARD_Y, LEFT_W, INFO_CARD_H, card_r, pal.content_card)
-    _rout(eng, LEFT_X, INFO_CARD_Y, LEFT_W, INFO_CARD_H, card_r, pal.border_outer, 1)
+    _rrect(eng, card_x, card_y, LEFT_W, INFO_CARD_H, card_r, pal.content_card)
+    _rout(eng, card_x, card_y, LEFT_W, INFO_CARD_H, card_r, pal.border_outer, 1)
 
-    _txt(eng, fonts.ui_sans, LEFT_X + 14, INFO_CARD_Y + 14, "Live Telemetry & Controls", pal.text_primary, 14)
-    _blend(eng, LEFT_X + 14, INFO_CARD_Y + 38, LEFT_W - 28, 1, pal.separator)
+    _txt(eng, fonts.ui_sans, card_x + 14, card_y + 14, "Live Telemetry & Controls", pal.text_primary, 14)
+    _blend(eng, card_x + 14, card_y + 38, LEFT_W - 28, 1, pal.separator)
 
     val ok_fg = if pal.is_light: rgb(4, 120, 87) else: rgb(110, 231, 183)
-    _txt(eng, fonts.code_mono, LEFT_X + 14, INFO_CARD_Y + 50, "theme_id:   " + pal.theme_id, pal.text_primary, 12)
-    _txt(eng, fonts.code_mono, LEFT_X + 14, INFO_CARD_Y + 72, "focused_id: " + _focus_id_name(st.focused_id), pal.accent_fg, 12)
-    _txt(eng, fonts.code_mono, LEFT_X + 14, INFO_CARD_Y + 94, "cursor_cp:  " + _lab_active_cursor_cp(st).to_text() + "   sel_len: " + _lab_active_sel_len(st).to_text(), pal.text_primary, 12)
-    _txt(eng, fonts.code_mono, LEFT_X + 14, INFO_CARD_Y + 116, "frame_us:   " + st.last_frame_us.to_text() + " us (target <1500us)", ok_fg, 12)
-    _txt(eng, fonts.code_mono, LEFT_X + 14, INFO_CARD_Y + 138, "lines:      " + st.editor_area.line_count().to_text() + "   blur_well: 0px", pal.text_secondary, 12)
+    _txt(eng, fonts.code_mono, card_x + 14, card_y + 50, "theme_id:   " + pal.theme_id, pal.text_primary, 12)
+    _txt(eng, fonts.code_mono, card_x + 14, card_y + 72, "focused_id: " + _focus_id_name(st.focused_id), pal.accent_fg, 12)
+    _txt(eng, fonts.code_mono, card_x + 14, card_y + 94, "cursor_cp:  " + _lab_active_cursor_cp(st).to_text() + "   sel_len: " + _lab_active_sel_len(st).to_text(), pal.text_primary, 12)
+    _txt(eng, fonts.code_mono, card_x + 14, card_y + 116, "dirty_us:   " + st.last_frame_us.to_text() + " us (target <1500us)", ok_fg, 12)
+    _txt(eng, fonts.code_mono, card_x + 14, card_y + 138, "ime_mode:   " + _ime_mode_name(st.ime_mode_idx) + "  blur: 0px", pal.text_secondary, 12)
 
-    _blend(eng, LEFT_X + 14, INFO_CARD_Y + 164, LEFT_W - 28, 1, pal.separator)
-    _txt(eng, fonts.ui_sans, LEFT_X + 14, INFO_CARD_Y + 174, "Shortcuts & Verification", pal.text_primary, 12)
-    _txt(eng, fonts.code_mono, LEFT_X + 14, INFO_CARD_Y + 196, "Tab / Shift+Tab : Cycle 4 inputs", pal.text_secondary, 11)
-    _txt(eng, fonts.code_mono, LEFT_X + 14, INFO_CARD_Y + 214, "Cmd/Ctrl+A/C/X/V: Clipboard & Select", pal.text_secondary, 11)
-    _txt(eng, fonts.code_mono, LEFT_X + 14, INFO_CARD_Y + 232, "Cmd/Ctrl+Z/Y    : Undo / Redo", pal.text_secondary, 11)
-    _txt(eng, fonts.code_mono, LEFT_X + 14, INFO_CARD_Y + 250, "Status: " + st.last_action, pal.accent_fg, 11)
+    _blend(eng, card_x + 14, card_y + 160, LEFT_W - 28, 1, pal.separator)
+    val ime_tags = ["EN Host", "KO 2Bul", "JA Kana", "ZH Pin"]
+    val pill_y = card_y + (IME_PILL_Y - INFO_CARD_Y)
+    var ii: i64 = 0
+    while ii < 4:
+        val ix = card_x + 14 + ii * 92
+        val act = ii == st.ime_mode_idx
+        val ibg = if act: pal.accent else: pal.ctrl_bg
+        val ifg = if act: pal.accent_text else: pal.text_primary
+        _rrect(eng, ix, pill_y, IME_PILL_W, IME_PILL_H, 6, ibg)
+        if not act:
+            _rout(eng, ix, pill_y, IME_PILL_W, IME_PILL_H, 6, pal.border_outer, 1)
+        studio_draw_text_centered(eng, fonts.code_mono, ix, pill_y, IME_PILL_W, IME_PILL_H, ime_tags[ii], ifg, 11)
+        ii = ii + 1
+    _txt(eng, fonts.code_mono, card_x + 14, card_y + 204, "Tab / Ctrl+Space: Focus / Cycle IME", pal.text_secondary, 11)
+    _txt(eng, fonts.code_mono, card_x + 14, card_y + 222, "Cmd/Ctrl+A/C/X/V: Clipboard & Select", pal.text_secondary, 11)
+    _txt(eng, fonts.code_mono, card_x + 14, card_y + 240, "Space / 1..5    : Convert & Pick CJK", pal.text_secondary, 11)
+    _txt(eng, fonts.code_mono, card_x + 14, card_y + 256, "Status: " + st.last_action, pal.accent_fg, 11)
 
 fn _draw_editor_card(
     mut eng: Engine2D,
@@ -577,6 +692,15 @@ fn _render_lab_full(
     # 5. Right Column: Multi-line StudioTextAreaState
     _draw_editor_card(eng, fonts, mfonts, pal, st)
 
+    # 5b. Floating Studio Glass IME Candidate Popup (when Japanese/Chinese suggestions active)
+    if st.cand_popup.visible:
+        studio_draw_ime_candidate_popup(
+            eng, mfonts, st.cand_popup, LAB_W, LAB_H - LAB_HUD_H,
+            pal.family == "liquid", pal.is_light,
+            pal.content_card, pal.border_outer, pal.accent,
+            pal.text_primary, pal.text_secondary, LAB_FONT_PX
+        )
+
     # 6. Bottom Telemetry HUD strip
     _draw_bottom_hud(eng, fonts, pal, st)
 
@@ -631,6 +755,16 @@ fn _present_lab_widget_dirty(
             pal.text_primary, pal.text_secondary, sel_col, pal.accent
         )
         st.editor_area = drawn
+        if st.cand_popup.visible:
+            var rel_popup = st.cand_popup
+            rel_popup.anchor_x = rel_popup.anchor_x - RIGHT_X
+            rel_popup.anchor_y = rel_popup.anchor_y - RIGHT_Y
+            studio_draw_ime_candidate_popup(
+                sub, mfonts, rel_popup, RIGHT_W, RIGHT_H,
+                is_liq, pal.is_light,
+                pal.content_card, pal.border_outer, pal.accent,
+                pal.text_primary, pal.text_secondary, LAB_FONT_PX
+            )
         val epx = sub.read_pixels()
         sub.shutdown()
         val _sb = g.stage_blit_argb_u32(RIGHT_X, RIGHT_Y, RIGHT_W, RIGHT_H, LAB_W, LAB_H, epx)
@@ -649,25 +783,10 @@ fn _present_lab_widget_dirty(
     thud.shutdown()
     val _st = g.stage_blit_argb_u32(top_hud_x, 9, top_hud_w, 26, LAB_W, LAB_H, tpx)
 
-    # Refresh Live Telemetry & Controls info card so cursor_cp/sel_len/status stay live
+    # Refresh Live Telemetry & Controls info card via shared _draw_info_card (preserves IME mode pills!)
     var icard = Engine2D.create_with_backend(LEFT_W.to_i32(), INFO_CARD_H.to_i32(), "software")
     _fill(icard, 0, 0, LEFT_W, INFO_CARD_H, pal.content_well)
-    _rrect(icard, 0, 0, LEFT_W, INFO_CARD_H, card_r, pal.content_card)
-    _rout(icard, 0, 0, LEFT_W, INFO_CARD_H, card_r, pal.border_outer, 1)
-    _txt(icard, fonts.ui_sans, 14, 14, "Live Telemetry & Controls", pal.text_primary, 14)
-    _blend(icard, 14, 38, LEFT_W - 28, 1, pal.separator)
-    val ok_fg = if pal.is_light: rgb(4, 120, 87) else: rgb(110, 231, 183)
-    _txt(icard, fonts.code_mono, 14, 50, "theme_id:   " + pal.theme_id, pal.text_primary, 12)
-    _txt(icard, fonts.code_mono, 14, 72, "focused_id: " + _focus_id_name(st.focused_id), pal.accent_fg, 12)
-    _txt(icard, fonts.code_mono, 14, 94, "cursor_cp:  " + _lab_active_cursor_cp(st).to_text() + "   sel_len: " + _lab_active_sel_len(st).to_text(), pal.text_primary, 12)
-    _txt(icard, fonts.code_mono, 14, 116, "frame_us:   " + st.last_frame_us.to_text() + " us (target <1500us)", ok_fg, 12)
-    _txt(icard, fonts.code_mono, 14, 138, "lines:      " + st.editor_area.line_count().to_text() + "   blur_well: 0px", pal.text_secondary, 12)
-    _blend(icard, 14, 164, LEFT_W - 28, 1, pal.separator)
-    _txt(icard, fonts.ui_sans, 14, 174, "Shortcuts & Verification", pal.text_primary, 12)
-    _txt(icard, fonts.code_mono, 14, 196, "Tab / Shift+Tab : Cycle 4 inputs", pal.text_secondary, 11)
-    _txt(icard, fonts.code_mono, 14, 214, "Cmd/Ctrl+A/C/X/V: Clipboard & Select", pal.text_secondary, 11)
-    _txt(icard, fonts.code_mono, 14, 232, "Cmd/Ctrl+Z/Y    : Undo / Redo", pal.text_secondary, 11)
-    _txt(icard, fonts.code_mono, 14, 250, "Status: " + st.last_action, pal.accent_fg, 11)
+    _draw_info_card(icard, fonts, pal, st, 0, 0)
     val ipx = icard.read_pixels()
     icard.shutdown()
     val _si = g.stage_blit_argb_u32(LEFT_X, INFO_CARD_Y, LEFT_W, INFO_CARD_H, LAB_W, LAB_H, ipx)
@@ -716,12 +835,12 @@ fn _lab_apply_field_key(
         return true
     elif canon == CANON_LEFT:
         val _fl = field.flush_ime_preedit()
-        field.move_left(shift_down)
+        field.move_visual_left(shift_down, mfonts, LAB_FONT_PX)
         field.ensure_cursor_visible(vp_w, mfonts, LAB_FONT_PX)
         return true
     elif canon == CANON_RIGHT:
         val _fl = field.flush_ime_preedit()
-        field.move_right(shift_down)
+        field.move_visual_right(shift_down, mfonts, LAB_FONT_PX)
         field.ensure_cursor_visible(vp_w, mfonts, LAB_FONT_PX)
         return true
     elif canon == CANON_HOME:
@@ -914,9 +1033,53 @@ fn _lab_apply_event(mut g: GuiRenderer, mut st: LabState, ev: GuiWindowEvent, mf
                 val _dw = g.drag_window()
             return
 
-        # Hit-test the 4 input widgets
+        # Hit-test Studio IME candidate popup first (mouse click commits without losing focus)
+        if st.cand_popup.visible:
+            val hit_c = studio_ime_popup_hit_test(st.cand_popup, px, py, LAB_W, LAB_H - LAB_HUD_H, mfonts, LAB_FONT_PX)
+            if hit_c >= 0:
+                val u = if st.ime_mode_idx == 2:
+                    st.ja_ime.select_candidate(hit_c)
+                else:
+                    st.zh_ime.select_candidate(hit_c)
+                if st.focused_id == FOCUS_EDITOR:
+                    var ea = st.editor_area
+                    ea.set_ime_preedit("", 0, 0)
+                    if u.committed != "":
+                        ea.insert_text(u.committed)
+                    ea.set_ime_preedit(u.preedit, u.active_start_cp, u.active_end_cp)
+                    st.editor_area = ea
+                elif st.focused_id == FOCUS_SEARCH:
+                    var sf = st.search_field
+                    sf.set_ime_preedit("", 0, 0)
+                    if u.committed != "":
+                        sf.insert_text(u.committed)
+                    sf.set_ime_preedit(u.preedit, u.active_start_cp, u.active_end_cp)
+                    st.search_field = sf
+                st.cand_popup = if u.candidates.len() > 0:
+                    StudioImeCandidatePopupState.from_update(u, st.cand_popup.anchor_x, st.cand_popup.anchor_y, LAB_LINE_H, 5)
+                else:
+                    StudioImeCandidatePopupState.hidden()
+                st.last_action = "Picked IME #" + (hit_c + 1).to_text()
+                st.full_dirty = true
+                return
+
+        # Hit-test IME mode selector pills inside Info Card
+        if py >= IME_PILL_Y and py < IME_PILL_Y + IME_PILL_H:
+            var ii: i64 = 0
+            while ii < 4:
+                val ix = _ime_pill_x(ii)
+                if px >= ix and px < ix + IME_PILL_W:
+                    _lab_flush_builtin_imes(st)
+                    st.ime_mode_idx = ii
+                    st.last_action = "IME: " + _ime_mode_name(ii)
+                    st.full_dirty = true
+                    return
+                ii = ii + 1
+
+        # Hit-test the 4 input widgets (always flush built-in IME even on same-widget clicks to prevent duplicate commits!)
         if _hit(px, py, SEARCH_FIELD_X, SEARCH_FIELD_Y, SEARCH_FIELD_W, SEARCH_FIELD_H):
             val prev = st.focused_id
+            _lab_flush_builtin_imes(st)
             _lab_set_focus(st, FOCUS_SEARCH)
             var sf = st.search_field
             sf.on_pointer_down(px - (SEARCH_FIELD_X + 10), shift_down, now_ms, mfonts, LAB_FONT_PX)
@@ -930,6 +1093,7 @@ fn _lab_apply_event(mut g: GuiRenderer, mut st: LabState, ev: GuiWindowEvent, mf
 
         if _hit(px, py, URL_FIELD_X, URL_FIELD_Y, URL_FIELD_W, URL_FIELD_H):
             val prev = st.focused_id
+            _lab_flush_builtin_imes(st)
             _lab_set_focus(st, FOCUS_URL)
             var uf = st.url_field
             uf.on_pointer_down(px - (URL_FIELD_X + 10), shift_down, now_ms, mfonts, LAB_FONT_PX)
@@ -943,6 +1107,7 @@ fn _lab_apply_event(mut g: GuiRenderer, mut st: LabState, ev: GuiWindowEvent, mf
 
         if _hit(px, py, PASS_FIELD_X, PASS_FIELD_Y, PASS_FIELD_W, PASS_FIELD_H):
             val prev = st.focused_id
+            _lab_flush_builtin_imes(st)
             _lab_set_focus(st, FOCUS_PASSWORD)
             var pf = st.pass_field
             pf.on_pointer_down(px - (PASS_FIELD_X + 10), shift_down, now_ms, mfonts, LAB_FONT_PX)
@@ -956,6 +1121,7 @@ fn _lab_apply_event(mut g: GuiRenderer, mut st: LabState, ev: GuiWindowEvent, mf
 
         if _hit(px, py, EDITOR_BOX_X, EDITOR_BOX_Y, EDITOR_BOX_W, EDITOR_BOX_H):
             val prev = st.focused_id
+            _lab_flush_builtin_imes(st)
             _lab_set_focus(st, FOCUS_EDITOR)
             var ea = st.editor_area
             val vp_w = EDITOR_BOX_W - EDITOR_PAD_X * 2
@@ -978,6 +1144,7 @@ fn _lab_apply_event(mut g: GuiRenderer, mut st: LabState, ev: GuiWindowEvent, mf
         st.shift_held = false
         st.ctrl_held = false
         st.meta_held = false
+        _lab_flush_builtin_imes(st)
         var sf_u = st.search_field
         val _fs = sf_u.flush_ime_preedit()
         sf_u.on_pointer_up()
@@ -1026,8 +1193,96 @@ fn _lab_apply_event(mut g: GuiRenderer, mut st: LabState, ev: GuiWindowEvent, mf
 
     if ev.kind == GUI_EVT_TEXT_INPUT:
         val primary_accel = st.ctrl_held or st.meta_held or ((ev.mods & 2) != 0) or ((ev.mods & 8) != 0)
+        if st.suppress_next_text != "":
+            val suppressed = st.suppress_next_text
+            st.suppress_next_text = ""
+            if ev.text_ch == suppressed:
+                return
         if primary_accel or ev.text_ch == "":
             return
+        # Built-in Pure-Simple Korean 2-Bulsik / Japanese Kana-Kanji / Chinese Pinyin routing
+        if st.ime_mode_idx > 0 and (st.focused_id == FOCUS_SEARCH or st.focused_id == FOCUS_EDITOR):
+            if st.ime_mode_idx == 1:
+                val step = st.ko_ime.feed_text(ev.text_ch)
+                if st.focused_id == FOCUS_SEARCH:
+                    var sf = st.search_field
+                    sf.set_ime_preedit("", 0, 0)
+                    if step.committed != "":
+                        sf.insert_text(step.committed)
+                    if not step.consumed:
+                        sf.insert_text(ev.text_ch)
+                    sf.set_ime_preedit(step.preedit, 0, if step.preedit != "": 1 else: 0)
+                    sf.ensure_cursor_visible(SEARCH_FIELD_W - 20, mfonts, LAB_FONT_PX)
+                    st.search_field = sf
+                    st.widget_dirty_id = FOCUS_SEARCH
+                else:
+                    var ea = st.editor_area
+                    ea.set_ime_preedit("", 0, 0)
+                    if step.committed != "":
+                        ea.insert_text(step.committed)
+                    if not step.consumed:
+                        ea.insert_text(ev.text_ch)
+                    ea.set_ime_preedit(step.preedit, 0, if step.preedit != "": 1 else: 0)
+                    ea.ensure_cursor_visible(EDITOR_BOX_W - EDITOR_PAD_X * 2, EDITOR_BOX_H - EDITOR_PAD_Y * 2, mfonts, LAB_FONT_PX, LAB_LINE_H)
+                    st.editor_area = ea
+                    st.widget_dirty_id = FOCUS_EDITOR
+                st.cand_popup = StudioImeCandidatePopupState.hidden()
+                st.last_action = "KO 2-Bulsik"
+                return
+            elif st.ime_mode_idx == 2 or st.ime_mode_idx == 3:
+                # When candidate popup is open, digits 1..5 select directly and -/= page candidates
+                var digit_pick: i64 = -1
+                if st.cand_popup.visible:
+                    if ev.text_ch == "1": digit_pick = 0
+                    elif ev.text_ch == "2": digit_pick = 1
+                    elif ev.text_ch == "3": digit_pick = 2
+                    elif ev.text_ch == "4": digit_pick = 3
+                    elif ev.text_ch == "5": digit_pick = 4
+                val u = if digit_pick >= 0:
+                    if st.ime_mode_idx == 2: st.ja_ime.select_candidate(digit_pick) else: st.zh_ime.select_candidate(digit_pick)
+                elif st.cand_popup.visible and ev.text_ch == "-":
+                    if st.ime_mode_idx == 2: st.ja_ime.page_candidates(-1) else: st.zh_ime.page_candidates(-1)
+                elif st.cand_popup.visible and ev.text_ch == "=":
+                    if st.ime_mode_idx == 2: st.ja_ime.page_candidates(1) else: st.zh_ime.page_candidates(1)
+                elif st.ime_mode_idx == 2:
+                    st.ja_ime.feed_char(ev.text_ch)
+                else:
+                    st.zh_ime.feed_char(ev.text_ch)
+                var anc_x = SEARCH_FIELD_X + 10
+                var anc_y = SEARCH_FIELD_Y
+                if st.focused_id == FOCUS_SEARCH:
+                    var sf = st.search_field
+                    sf.set_ime_preedit("", 0, 0)
+                    if u.committed != "":
+                        sf.insert_text(u.committed)
+                    if not u.consumed:
+                        sf.insert_text(ev.text_ch)
+                    sf.set_ime_preedit(u.preedit, u.active_start_cp, u.active_end_cp)
+                    sf.ensure_cursor_visible(SEARCH_FIELD_W - 20, mfonts, LAB_FONT_PX)
+                    anc_x = SEARCH_FIELD_X + 10 + studio_caret_x_for_cp(sf.text, sf.cursor_cp, mfonts, LAB_FONT_PX) - sf.scroll_x_px
+                    st.search_field = sf
+                else:
+                    var ea = st.editor_area
+                    ea.set_ime_preedit("", 0, 0)
+                    if u.committed != "":
+                        ea.insert_text(u.committed)
+                    if not u.consumed:
+                        ea.insert_text(ev.text_ch)
+                    ea.set_ime_preedit(u.preedit, u.active_start_cp, u.active_end_cp)
+                    val vp_w = EDITOR_BOX_W - EDITOR_PAD_X * 2
+                    val vp_h = EDITOR_BOX_H - EDITOR_PAD_Y * 2
+                    ea.ensure_cursor_visible(vp_w, vp_h, mfonts, LAB_FONT_PX, LAB_LINE_H)
+                    val cpos = ea.caret_visual_pos(vp_w, mfonts, LAB_FONT_PX, LAB_LINE_H)
+                    anc_x = EDITOR_BOX_X + EDITOR_PAD_X + cpos.0
+                    anc_y = EDITOR_BOX_Y + EDITOR_PAD_Y + cpos.1
+                    st.editor_area = ea
+                st.cand_popup = if u.candidates.len() > 0:
+                    StudioImeCandidatePopupState.from_update(u, anc_x, anc_y, LAB_LINE_H, 5)
+                else:
+                    StudioImeCandidatePopupState.hidden()
+                st.full_dirty = true
+                st.last_action = if digit_pick >= 0: "Picked IME #" + (digit_pick + 1).to_text() elif st.ime_mode_idx == 2: "JA Kana" else: "ZH Pinyin"
+                return
         if st.focused_id == FOCUS_SEARCH:
             var sf = st.search_field
             sf.insert_text(ev.text_ch)
@@ -1071,9 +1326,18 @@ fn _lab_apply_event(mut g: GuiRenderer, mut st: LabState, ev: GuiWindowEvent, mf
             return
         if not ev.pressed:
             return
+        st.suppress_next_text = ""
 
         val shift_down = st.shift_held or ((ev.mods & 1) != 0)
         val primary_accel = st.ctrl_held or st.meta_held or ((ev.mods & 2) != 0) or ((ev.mods & 8) != 0)
+
+        # Ctrl+Space cycles built-in Pure-Simple IME mode (EN -> KO -> JA -> ZH)
+        if canon == CANON_SPACE and (st.ctrl_held or ((ev.mods & 2) != 0)):
+            _lab_flush_builtin_imes(st)
+            st.ime_mode_idx = (st.ime_mode_idx + 1) % 4
+            st.last_action = "IME: " + _ime_mode_name(st.ime_mode_idx)
+            st.full_dirty = true
+            return
 
         # Tab / Shift+Tab cycles focus across all 4 widgets cleanly
         if canon == CANON_TAB:
@@ -1106,6 +1370,113 @@ fn _lab_apply_event(mut g: GuiRenderer, mut st: LabState, ev: GuiWindowEvent, mf
                 st.theme_idx = (st.theme_idx + 1) % 4
                 st.full_dirty = true
             return
+
+        # Route live keys to active built-in Korean / Japanese / Chinese IME composition BEFORE widget keys
+        if st.ime_mode_idx > 0 and (st.focused_id == FOCUS_SEARCH or st.focused_id == FOCUS_EDITOR):
+            if st.ime_mode_idx == 1 and st.ko_ime.is_composing():
+                if canon == CANON_BACKSPACE and not primary_accel:
+                    val step = st.ko_ime.backspace()
+                    if step.consumed:
+                        if st.focused_id == FOCUS_SEARCH:
+                            var sf = st.search_field
+                            sf.set_ime_preedit(step.preedit, 0, if step.preedit != "": 1 else: 0)
+                            st.search_field = sf
+                            st.widget_dirty_id = FOCUS_SEARCH
+                        else:
+                            var ea = st.editor_area
+                            ea.set_ime_preedit(step.preedit, 0, if step.preedit != "": 1 else: 0)
+                            st.editor_area = ea
+                            st.widget_dirty_id = FOCUS_EDITOR
+                        st.last_action = "KO Jamo peel"
+                        return
+                elif canon == CANON_ESCAPE:
+                    st.ko_ime.reset()
+                    if st.focused_id == FOCUS_SEARCH:
+                        var sf = st.search_field
+                        sf.set_ime_preedit("", 0, 0)
+                        st.search_field = sf
+                        st.widget_dirty_id = FOCUS_SEARCH
+                    else:
+                        var ea = st.editor_area
+                        ea.set_ime_preedit("", 0, 0)
+                        st.editor_area = ea
+                        st.widget_dirty_id = FOCUS_EDITOR
+                    st.last_action = "KO Esc cancel"
+                    return
+                elif canon == CANON_ENTER or canon == CANON_LEFT or canon == CANON_RIGHT or canon == CANON_HOME or canon == CANON_END or canon == CANON_UP or canon == CANON_DOWN:
+                    _lab_flush_builtin_imes(st)
+                    if canon == CANON_ENTER and st.focused_id == FOCUS_SEARCH:
+                        st.widget_dirty_id = FOCUS_SEARCH
+                        return
+            elif (st.ime_mode_idx == 2 and st.ja_ime.is_composing()) or (st.ime_mode_idx == 3 and st.zh_ime.is_composing()):
+                var handled_cjk = false
+                var u_cjk = CjkImeUpdate.empty(false)
+                if canon == CANON_BACKSPACE and not primary_accel:
+                    u_cjk = if st.ime_mode_idx == 2: st.ja_ime.backspace() else: st.zh_ime.backspace()
+                    handled_cjk = u_cjk.consumed
+                elif canon == CANON_ESCAPE:
+                    u_cjk = if st.ime_mode_idx == 2: st.ja_ime.cancel_escape() else: st.zh_ime.cancel_escape()
+                    handled_cjk = u_cjk.consumed
+                elif canon == CANON_ENTER:
+                    u_cjk = if st.ime_mode_idx == 2: st.ja_ime.commit_all() else: st.zh_ime.commit_raw_latin()
+                    handled_cjk = u_cjk.consumed
+                elif canon == CANON_SPACE:
+                    u_cjk = if st.ime_mode_idx == 2: st.ja_ime.convert_space() else: st.zh_ime.feed_char(" ")
+                    handled_cjk = u_cjk.consumed
+                    if handled_cjk:
+                        st.suppress_next_text = " "
+                elif canon == CANON_UP and st.cand_popup.visible:
+                    u_cjk = if st.ime_mode_idx == 2: st.ja_ime.move_candidate(-1) else: st.zh_ime.move_candidate(-1)
+                    handled_cjk = u_cjk.consumed
+                elif canon == CANON_DOWN and st.cand_popup.visible:
+                    u_cjk = if st.ime_mode_idx == 2: st.ja_ime.move_candidate(1) else: st.zh_ime.move_candidate(1)
+                    handled_cjk = u_cjk.consumed
+                elif canon == CANON_LEFT and st.ime_mode_idx == 2:
+                    u_cjk = if shift_down: st.ja_ime.resize_clause(-1) else: st.ja_ime.prev_clause()
+                    handled_cjk = u_cjk.consumed
+                elif canon == CANON_RIGHT and st.ime_mode_idx == 2:
+                    u_cjk = if shift_down: st.ja_ime.resize_clause(1) else: st.ja_ime.next_clause()
+                    handled_cjk = u_cjk.consumed
+                elif canon == CANON_1 or canon == CANON_2 or canon == CANON_3 or canon == CANON_4 or canon == CANON_5:
+                    if st.cand_popup.visible and not shift_down and not primary_accel:
+                        val d_idx = if canon == CANON_1: 0 elif canon == CANON_2: 1 elif canon == CANON_3: 2 elif canon == CANON_4: 3 else: 4
+                        u_cjk = if st.ime_mode_idx == 2: st.ja_ime.select_candidate(d_idx) else: st.zh_ime.select_candidate(d_idx)
+                        handled_cjk = u_cjk.consumed
+                        if handled_cjk:
+                            st.suppress_next_text = (d_idx + 1).to_text()
+                if handled_cjk:
+                    var anc_x = st.cand_popup.anchor_x
+                    var anc_y = st.cand_popup.anchor_y
+                    if st.focused_id == FOCUS_SEARCH:
+                        var sf = st.search_field
+                        sf.set_ime_preedit("", 0, 0)
+                        if u_cjk.committed != "":
+                            sf.insert_text(u_cjk.committed)
+                        sf.set_ime_preedit(u_cjk.preedit, u_cjk.active_start_cp, u_cjk.active_end_cp)
+                        sf.ensure_cursor_visible(SEARCH_FIELD_W - 20, mfonts, LAB_FONT_PX)
+                        anc_x = SEARCH_FIELD_X + 10 + studio_caret_x_for_cp(sf.text, sf.cursor_cp, mfonts, LAB_FONT_PX) - sf.scroll_x_px
+                        anc_y = SEARCH_FIELD_Y
+                        st.search_field = sf
+                    else:
+                        var ea = st.editor_area
+                        ea.set_ime_preedit("", 0, 0)
+                        if u_cjk.committed != "":
+                            ea.insert_text(u_cjk.committed)
+                        ea.set_ime_preedit(u_cjk.preedit, u_cjk.active_start_cp, u_cjk.active_end_cp)
+                        val vp_w = EDITOR_BOX_W - EDITOR_PAD_X * 2
+                        val vp_h = EDITOR_BOX_H - EDITOR_PAD_Y * 2
+                        ea.ensure_cursor_visible(vp_w, vp_h, mfonts, LAB_FONT_PX, LAB_LINE_H)
+                        val cpos = ea.caret_visual_pos(vp_w, mfonts, LAB_FONT_PX, LAB_LINE_H)
+                        anc_x = EDITOR_BOX_X + EDITOR_PAD_X + cpos.0
+                        anc_y = EDITOR_BOX_Y + EDITOR_PAD_Y + cpos.1
+                        st.editor_area = ea
+                    st.cand_popup = if u_cjk.candidates.len() > 0:
+                        StudioImeCandidatePopupState.from_update(u_cjk, anc_x, anc_y, LAB_LINE_H, 5)
+                    else:
+                        StudioImeCandidatePopupState.hidden()
+                    st.full_dirty = true
+                    st.last_action = "CJK IME key"
+                    return
 
         if canon == CANON_ESCAPE:
             _lab_set_focus(st, FOCUS_NONE)
@@ -1151,10 +1522,10 @@ fn _lab_apply_event(mut g: GuiRenderer, mut st: LabState, ev: GuiWindowEvent, mf
                 st.last_action = "Delete (editor)"
                 dirty = true
             elif canon == CANON_LEFT:
-                ea.move_left(shift_down)
+                ea.move_visual_left(shift_down, mfonts, LAB_FONT_PX)
                 dirty = true
             elif canon == CANON_RIGHT:
-                ea.move_right(shift_down)
+                ea.move_visual_right(shift_down, mfonts, LAB_FONT_PX)
                 dirty = true
             elif canon == CANON_UP:
                 ea.move_up(shift_down, mfonts, LAB_FONT_PX)
@@ -1267,20 +1638,174 @@ fn _run_lab_self_test(fonts: StudioFontPaths, mfonts: StudioMultiScriptFonts, th
         print "[lab-self-test] FAIL multi-line Ctrl+C"
         return 1
 
-    # 5. Measure warm full-frame render, populate telemetry, then capture final PNG
+    # 4b. Verify Korean 2-Bulsik right-edge composition & atomic flush
+    var ko_test = Hangul2BulsikAutomaton.new()
+    var ko_out = ""
+    val ko_keys = ["g", "k", "s", "r", "m", "f"]
+    var ki: i64 = 0
+    while ki < ko_keys.len():
+        val step = ko_test.feed_key(ko_keys[ki])
+        ko_out = ko_out + step.committed
+        ki = ki + 1
+    if ko_out != "한" or ko_test.preedit() != "글":
+        print "[lab-self-test] FAIL Korean 2-Bulsik got committed='{ko_out}' preedit='{ko_test.preedit()}'"
+        return 1
+    ko_out = ko_out + ko_test.flush()
+    if ko_out != "한글":
+        print "[lab-self-test] FAIL Korean right-edge flush got='{ko_out}'"
+        return 1
+
+    # 4c. Verify Japanese Kana-Kanji bunsetsu conversion & Chinese Pinyin candidate selection
+    var ja_t = JapaneseKanaKanjiIme.create()
+    val ja_seq = ["n", "i", "h", "o", "n", "g", "o"]
+    var ji: i64 = 0
+    while ji < ja_seq.len():
+        val _ju = ja_t.feed_char(ja_seq[ji])
+        ji = ji + 1
+    val ja_conv = ja_t.convert_space()
+    if ja_conv.preedit != "日本語" or ja_conv.candidates.len() == 0:
+        print "[lab-self-test] FAIL Japanese bunsetsu got='{ja_conv.preedit}'"
+        return 1
+    var zh_t = ChinesePinyinIme.create()
+    val zh_seq = ["n", "i", "h", "a", "o"]
+    var zi: i64 = 0
+    while zi < zh_seq.len():
+        val _zu = zh_t.feed_char(zh_seq[zi])
+        zi = zi + 1
+    val zh_pick = zh_t.select_candidate(0)
+    if zh_pick.committed != "你好":
+        print "[lab-self-test] FAIL Chinese Pinyin got='{zh_pick.committed}'"
+        return 1
+
+    # 4d. Verify Arabic contextual shaping + Lam-Alef + split BiDi selection
+    val ar_shaped = arabic_shape_text("العربية لا")
+    if ar_shaped == "العربية لا":
+        print "[lab-self-test] FAIL Arabic shaping did not transform to presentation forms"
+        return 1
+    val ar_bidi = studio_bidi_layout_line("السعر 125 USD", mfonts, LAB_FONT_PX, -1)
+    val ar_rects = studio_bidi_selection_rects(ar_bidi, 2, 8, 0)
+    if not ar_bidi.para_is_rtl or ar_rects.len() < 2:
+        print "[lab-self-test] FAIL Arabic BiDi split selection rects={ar_rects.len()}"
+        return 1
+
+    # 4e. Live event regression: KO Jamo-peel Backspace + same-widget click atomic flush (zero duplicate!), JA 2-stage Esc, and 1..5 candidate pick
+    var st_live = _lab_initial_state(theme_idx)
+    _lab_set_focus(st_live, FOCUS_SEARCH)
+    st_live.search_field.set_text("")
+    st_live.ime_mode_idx = 1
+    st_live.ko_ime.reset()
+    val ko_live_keys = ["e", "k", "f", "r"]
+    var kli: i64 = 0
+    while kli < ko_live_keys.len():
+        _lab_apply_event(g_mock, st_live, GuiWindowEvent(native_id: 0, kind: GUI_EVT_TEXT_INPUT, scancode: 0, keycode: 0, btn: 0, pressed: true, x: 0.0, y: 0.0, text_ch: ko_live_keys[kli]), mfonts, false)
+        kli = kli + 1
+    if st_live.search_field.ime_preedit != "닭":
+        print "[lab-self-test] FAIL live KO preedit got='{st_live.search_field.ime_preedit}'"
+        return 1
+    # Backspace peels final ㄱ -> 달 (not deleting the whole syllable!)
+    _lab_apply_event(g_mock, st_live, GuiWindowEvent(native_id: 0, kind: GUI_EVT_KEYBOARD, scancode: 0, keycode: CANON_BACKSPACE, btn: 0, pressed: true, x: 0.0, y: 0.0), mfonts, false)
+    if st_live.search_field.ime_preedit != "달":
+        print "[lab-self-test] FAIL live KO Jamo peel got='{st_live.search_field.ime_preedit}'"
+        return 1
+    # Same-widget click commits '달' AND resets ko_ime so next key does NOT duplicate '달'
+    _lab_apply_event(g_mock, st_live, GuiWindowEvent(native_id: 0, kind: GUI_EVT_MOUSE_BUTTON, scancode: 0, keycode: 0, btn: 0, pressed: true, x: (SEARCH_FIELD_X + 60).to_f64(), y: (SEARCH_FIELD_Y + 18).to_f64()), mfonts, false)
+    _lab_apply_event(g_mock, st_live, GuiWindowEvent(native_id: 0, kind: GUI_EVT_MOUSE_BUTTON, scancode: 0, keycode: 0, btn: 0, pressed: false, x: (SEARCH_FIELD_X + 60).to_f64(), y: (SEARCH_FIELD_Y + 18).to_f64()), mfonts, false)
+    _lab_apply_event(g_mock, st_live, GuiWindowEvent(native_id: 0, kind: GUI_EVT_TEXT_INPUT, scancode: 0, keycode: 0, btn: 0, pressed: true, x: 0.0, y: 0.0, text_ch: "r"), mfonts, false)
+    _lab_apply_event(g_mock, st_live, GuiWindowEvent(native_id: 0, kind: GUI_EVT_TEXT_INPUT, scancode: 0, keycode: 0, btn: 0, pressed: true, x: 0.0, y: 0.0, text_ch: "k"), mfonts, false)
+    _lab_flush_builtin_imes(st_live)
+    if st_live.search_field.text != "달가":
+        print "[lab-self-test] FAIL live KO same-widget flush no-dup got='{st_live.search_field.text}'"
+        return 1
+
+    # JA 2-stage Esc (reverts conversion to raw kana without blurring) + 1..5 candidate pick
+    st_live.ime_mode_idx = 2
+    st_live.search_field.set_text("")
+    val ja_live_keys = ["n", "i", "h", "o", "n", "g", "o"]
+    var jli: i64 = 0
+    while jli < ja_live_keys.len():
+        _lab_apply_event(g_mock, st_live, GuiWindowEvent(native_id: 0, kind: GUI_EVT_TEXT_INPUT, scancode: 0, keycode: 0, btn: 0, pressed: true, x: 0.0, y: 0.0, text_ch: ja_live_keys[jli]), mfonts, false)
+        jli = jli + 1
+    _lab_apply_event(g_mock, st_live, GuiWindowEvent(native_id: 0, kind: GUI_EVT_KEYBOARD, scancode: 0, keycode: CANON_SPACE, btn: 0, pressed: true, x: 0.0, y: 0.0), mfonts, false)
+    _lab_apply_event(g_mock, st_live, GuiWindowEvent(native_id: 0, kind: GUI_EVT_KEYBOARD, scancode: 0, keycode: CANON_ESCAPE, btn: 0, pressed: true, x: 0.0, y: 0.0), mfonts, false)
+    if st_live.focused_id != FOCUS_SEARCH or st_live.search_field.ime_preedit != "にほんご":
+        print "[lab-self-test] FAIL live JA Esc stage 1 got focused={st_live.focused_id} pre='{st_live.search_field.ime_preedit}'"
+        return 1
+    # Paired spl_winit (GUI_EVT_KEYBOARD + GUI_EVT_TEXT_INPUT) Space must NOT double-fire and skip candidate #1!
+    _lab_apply_event(g_mock, st_live, GuiWindowEvent(native_id: 0, kind: GUI_EVT_KEYBOARD, scancode: 0, keycode: CANON_SPACE, btn: 0, pressed: true, x: 0.0, y: 0.0), mfonts, false)
+    _lab_apply_event(g_mock, st_live, GuiWindowEvent(native_id: 0, kind: GUI_EVT_TEXT_INPUT, scancode: 0, keycode: 0, btn: 0, pressed: true, x: 0.0, y: 0.0, text_ch: " "), mfonts, false)
+    if st_live.search_field.ime_preedit != "日本語":
+        print "[lab-self-test] FAIL paired JA Space double-fired got pre='{st_live.search_field.ime_preedit}'"
+        return 1
+    # Paired spl_winit (GUI_EVT_KEYBOARD CANON_2 + GUI_EVT_TEXT_INPUT "2") must select #2 without leaking "2"!
+    _lab_apply_event(g_mock, st_live, GuiWindowEvent(native_id: 0, kind: GUI_EVT_KEYBOARD, scancode: 0, keycode: CANON_2, btn: 0, pressed: true, x: 0.0, y: 0.0), mfonts, false)
+    _lab_apply_event(g_mock, st_live, GuiWindowEvent(native_id: 0, kind: GUI_EVT_TEXT_INPUT, scancode: 0, keycode: 0, btn: 0, pressed: true, x: 0.0, y: 0.0, text_ch: "2"), mfonts, false)
+    if st_live.search_field.ime_preedit != "ニホンゴ":
+        print "[lab-self-test] FAIL live JA digit 2 pick got pre='{st_live.search_field.ime_preedit}'"
+        return 1
+    _lab_apply_event(g_mock, st_live, GuiWindowEvent(native_id: 0, kind: GUI_EVT_KEYBOARD, scancode: 0, keycode: CANON_ENTER, btn: 0, pressed: true, x: 0.0, y: 0.0), mfonts, false)
+    if st_live.search_field.text != "ニホンゴ":
+        print "[lab-self-test] FAIL live JA Enter commit got='{st_live.search_field.text}'"
+        return 1
+    # Paired spl_winit ZH Space and ZH digit '1' must commit cleanly without trailing space or literal digit!
+    st_live.ime_mode_idx = 3
+    st_live.search_field.set_text("")
+    val zh_live_keys = ["n", "i", "h", "a", "o"]
+    var zli: i64 = 0
+    while zli < zh_live_keys.len():
+        _lab_apply_event(g_mock, st_live, GuiWindowEvent(native_id: 0, kind: GUI_EVT_TEXT_INPUT, scancode: 0, keycode: 0, btn: 0, pressed: true, x: 0.0, y: 0.0, text_ch: zh_live_keys[zli]), mfonts, false)
+        zli = zli + 1
+    _lab_apply_event(g_mock, st_live, GuiWindowEvent(native_id: 0, kind: GUI_EVT_KEYBOARD, scancode: 0, keycode: CANON_SPACE, btn: 0, pressed: true, x: 0.0, y: 0.0), mfonts, false)
+    _lab_apply_event(g_mock, st_live, GuiWindowEvent(native_id: 0, kind: GUI_EVT_TEXT_INPUT, scancode: 0, keycode: 0, btn: 0, pressed: true, x: 0.0, y: 0.0, text_ch: " "), mfonts, false)
+    if st_live.search_field.text != "你好":
+        print "[lab-self-test] FAIL paired ZH Space leaked space got='{st_live.search_field.text}'"
+        return 1
+    # Visual RTL ArrowLeft + ArrowRight monotonic walk across mixed Arabic + digits + Latin (Line 6) without cursor traps
+    st_live.ime_mode_idx = 0
+    val bidi_line = "اللغة العربية المتصلة مع لا ولأ 125 Simple RTL"
+    st_live.search_field.set_text(bidi_line)
+    st_live.search_field.cursor_cp = 0
+    st_live.search_field.sel_anchor_cp = 0
+    var walk_l: i64 = 0
+    while walk_l < 60:
+        val before_c = st_live.search_field.cursor_cp
+        _lab_apply_event(g_mock, st_live, GuiWindowEvent(native_id: 0, kind: GUI_EVT_KEYBOARD, scancode: 0, keycode: CANON_LEFT, btn: 0, pressed: true, x: 0.0, y: 0.0), mfonts, false)
+        if st_live.search_field.cursor_cp == before_c:
+            break
+        walk_l = walk_l + 1
+    if walk_l < 20 or walk_l >= 60:
+        print "[lab-self-test] FAIL mixed BiDi ArrowLeft walk steps={walk_l}"
+        return 1
+    var walk_r: i64 = 0
+    while walk_r < 60:
+        val before_c = st_live.search_field.cursor_cp
+        _lab_apply_event(g_mock, st_live, GuiWindowEvent(native_id: 0, kind: GUI_EVT_KEYBOARD, scancode: 0, keycode: CANON_RIGHT, btn: 0, pressed: true, x: 0.0, y: 0.0), mfonts, false)
+        if st_live.search_field.cursor_cp == before_c:
+            break
+        walk_r = walk_r + 1
+    if walk_r != walk_l or st_live.search_field.cursor_cp != 0:
+        print "[lab-self-test] FAIL mixed BiDi ArrowRight walk steps_r={walk_r} steps_l={walk_l} cp={st_live.search_field.cursor_cp}"
+        return 1
+
+    # 5. Warm SFNT caches once, measure real warm incremental dirty-widget latency, then capture final PNG
+    var st_cap = _lab_initial_state(theme_idx)
     var eng = Engine2D.create_with_backend(LAB_W.to_i32(), LAB_H.to_i32(), "software")
-    val pal = studio_chrome_palette_v2(_theme_id_for_index(st.theme_idx))
+    val pal = studio_chrome_palette_v2(_theme_id_for_index(st_cap.theme_idx))
+    _render_lab_full(eng, fonts, mfonts, pal, st_cap)
+    # Warm single-field dirty repaint measurement (matching live typing path)
+    var warm_sub = Engine2D.create_with_backend(LEFT_W.to_i32(), FIELD_CARD_H.to_i32(), "software")
+    _draw_field_card(warm_sub, fonts, mfonts, pal, 0, 14, 32, SEARCH_FIELD_W, SEARCH_FIELD_H, "Search / Multilingual", "search", st_cap.search_field, 0)
     val t0 = time_now_unix_micros()
-    _render_lab_full(eng, fonts, mfonts, pal, st)
-    val frame_us = time_now_unix_micros() - t0
-    st.last_frame_us = if frame_us > 0: frame_us else: 1
-    _render_lab_full(eng, fonts, mfonts, pal, st)
+    _draw_field_card(warm_sub, fonts, mfonts, pal, 0, 14, 32, SEARCH_FIELD_W, SEARCH_FIELD_H, "Search / Multilingual", "search", st_cap.search_field, 0)
+    val dirty_us = time_now_unix_micros() - t0
+    warm_sub.shutdown()
+    st_cap.last_frame_us = if dirty_us > 0: dirty_us else: 1
+    _render_lab_full(eng, fonts, mfonts, pal, st_cap)
     val px = eng.read_pixels()
     if capture_path != "":
         val saved = save_argb_png(capture_path, px, LAB_W.to_i32(), LAB_H.to_i32())
         print "[lab-self-test] captured={capture_path} ok={saved}"
     eng.shutdown()
-    print "[lab-self-test] PASS theme={pal.theme_id} frame_us={frame_us} focused={_focus_id_name(st.focused_id)} sel_len={_lab_active_sel_len(st)}"
+    print "[lab-self-test] PASS theme={pal.theme_id} dirty_us={dirty_us} focused={_focus_id_name(st_cap.focused_id)} sel_len={_lab_active_sel_len(st_cap)} ko={ko_out} ja={ja_conv.preedit} zh={zh_pick.committed} ar_rects={ar_rects.len()}"
     0
 
 fn main() -> i64:
@@ -1315,9 +1840,17 @@ fn main() -> i64:
     var st = _lab_initial_state(theme_idx)
     var eng = Engine2D.create_with_backend(LAB_W.to_i32(), LAB_H.to_i32(), "software")
     val pal0 = studio_chrome_palette_v2(_theme_id_for_index(st.theme_idx))
-    val t0 = time_now_unix_micros()
+    # Warm SFNT caches once, measure real warm incremental dirty-widget latency, then render final frame
     _render_lab_full(eng, fonts, mfonts, pal0, st)
-    st.last_frame_us = time_now_unix_micros() - t0
+    var warm_sub = Engine2D.create_with_backend(LEFT_W.to_i32(), FIELD_CARD_H.to_i32(), "software")
+    _draw_field_card(warm_sub, fonts, mfonts, pal0, 0, 14, 32, SEARCH_FIELD_W, SEARCH_FIELD_H, "Search / Multilingual", "search", st.search_field, 0)
+    val t0 = time_now_unix_micros()
+    _draw_field_card(warm_sub, fonts, mfonts, pal0, 0, 14, 32, SEARCH_FIELD_W, SEARCH_FIELD_H, "Search / Multilingual", "search", st.search_field, 0)
+    val dirty_us = time_now_unix_micros() - t0
+    warm_sub.shutdown()
+    st.last_frame_us = if dirty_us > 0: dirty_us else: 1
+    if capture_path != "":
+        _render_lab_full(eng, fonts, mfonts, pal0, st)
     val init_px = eng.read_pixels()
 
     if capture_path != "":

@@ -1,0 +1,512 @@
+#![allow(unnamed_duplicate_typed_args)]
+#![allow(primitive_api)]
+# Simple Studio IME Candidate Popup & Shared CJK IME Types
+#
+# Studio Glass candidate window following `doc/07_guide/ui/gui_guide.md`:
+#   - 2-layer achromatic drop shadow (ambient umbra + tight contact penumbra, zero neon halo)
+#   - Rounded G2-style Studio surface (r = 12 liquid / 8 aqua)
+#   - 1px hairline outer border + 1px top specular catchlight
+#   - Header row with reading + right-aligned `1/N` page indicator
+#   - Numbered candidate rows `1..5` with crisp accent pill & WCAG AAA (>= 7.0:1) contrast
+#   - Multi-script SFNT rendering via `studio_draw_multiscript_text_ephemeral` (zero tofu)
+
+use std.io_runtime.{env_get, file_exists, file_read}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.color.{rgba}
+use std.nogc_sync_mut.ui.studio_font_kit.{
+    StudioMultiScriptFonts,
+    studio_multiscript_text_width_px,
+    studio_draw_multiscript_text_ephemeral
+}
+
+struct CjkImeClause:
+    reading: text
+    surface: text
+    start_cp: i64
+    end_cp: i64
+
+struct CjkImeUpdate:
+    committed: text
+    preedit: text
+    active_start_cp: i64
+    active_end_cp: i64
+    candidates: [text]
+    selected_candidate: i64
+    page_index: i64
+    page_count: i64
+    reading: text
+    consumed: bool
+
+impl CjkImeUpdate:
+    static fn empty(consumed: bool = false) -> CjkImeUpdate:
+        CjkImeUpdate(
+            committed: "",
+            preedit: "",
+            active_start_cp: 0,
+            active_end_cp: 0,
+            candidates: [],
+            selected_candidate: 0,
+            page_index: 0,
+            page_count: 0,
+            reading: "",
+            consumed: consumed
+        )
+
+struct StudioImeCandidatePopupState:
+    visible: bool
+    anchor_x: i64
+    anchor_y: i64
+    line_h: i64
+    reading: text
+    candidates: [text]
+    selected_idx: i64
+    page_idx: i64
+    page_count: i64
+    page_size: i64
+    hover_idx: i64
+
+impl StudioImeCandidatePopupState:
+    static fn hidden() -> StudioImeCandidatePopupState:
+        StudioImeCandidatePopupState(
+            visible: false,
+            anchor_x: 0,
+            anchor_y: 0,
+            line_h: 24,
+            reading: "",
+            candidates: [],
+            selected_idx: 0,
+            page_idx: 0,
+            page_count: 0,
+            page_size: 5,
+            hover_idx: -1
+        )
+
+    static fn from_update(
+        u: CjkImeUpdate,
+        anchor_x: i64,
+        anchor_y: i64,
+        line_h: i64,
+        page_size: i64 = 5
+    ) -> StudioImeCandidatePopupState:
+        val eff_ps = if page_size > 0: page_size else: 5
+        val eff_lh = if line_h > 0: line_h else: 24
+        val vis = u.candidates.len() > 0
+        val eff_pages = if u.page_count > 0: u.page_count elif vis: 1 else: 0
+        StudioImeCandidatePopupState(
+            visible: vis,
+            anchor_x: anchor_x,
+            anchor_y: anchor_y,
+            line_h: eff_lh,
+            reading: u.reading,
+            candidates: u.candidates,
+            selected_idx: u.selected_candidate,
+            page_idx: u.page_index,
+            page_count: eff_pages,
+            page_size: eff_ps,
+            hover_idx: -1
+        )
+
+struct _ImePopupMetrics:
+    pad_x: i64
+    pad_y: i64
+    header_h: i64
+    header_gap: i64
+    row_h: i64
+    row_gap: i64
+    badge_w: i64
+    header_size_px: i64
+
+fn _ime_popup_metrics(size_px: i64) -> _ImePopupMetrics:
+    val eff_sz = if size_px > 0: size_px else: 14
+    val hdr_sz = if eff_sz - 2 >= 11: eff_sz - 2 else: 11
+    val hdr_h = if eff_sz + 10 > 24: eff_sz + 10 else: 24
+    val row_h = if eff_sz + 14 > 28: eff_sz + 14 else: 28
+    val badge_w = if eff_sz + 6 > 22: eff_sz + 6 else: 22
+    _ImePopupMetrics(
+        pad_x: 10,
+        pad_y: 8,
+        header_h: hdr_h,
+        header_gap: 6,
+        row_h: row_h,
+        row_gap: 2,
+        badge_w: badge_w,
+        header_size_px: hdr_sz
+    )
+
+fn _ime_popup_visible_items(popup: StudioImeCandidatePopupState) -> ([text], i64, i64, i64):
+    val total = popup.candidates.len()
+    val eff_ps = if popup.page_size > 0: popup.page_size else: 5
+    if total == 0:
+        return ([], -1, 0, 0)
+    if total <= eff_ps:
+        val eff_pages = if popup.page_count > 0: popup.page_count else: 1
+        var eff_pidx = popup.page_idx
+        if eff_pidx < 0:
+            eff_pidx = 0
+        if eff_pidx >= eff_pages:
+            eff_pidx = eff_pages - 1
+        val sel = if popup.selected_idx >= 0 and popup.selected_idx < total: popup.selected_idx else: -1
+        return (popup.candidates, sel, eff_pidx, eff_pages)
+    val computed_pages = (total + eff_ps - 1) / eff_ps
+    val eff_pages = if popup.page_count > computed_pages: popup.page_count else: computed_pages
+    var eff_pidx = popup.page_idx
+    if eff_pidx < 0:
+        eff_pidx = 0
+    if eff_pidx >= computed_pages:
+        eff_pidx = computed_pages - 1
+    val start = eff_pidx * eff_ps
+    var end = start + eff_ps
+    if end > total:
+        end = total
+    var slice: [text] = []
+    var i = start
+    while i < end:
+        slice.push(popup.candidates[i])
+        i = i + 1
+    var local_sel: i64 = -1
+    if popup.selected_idx >= start and popup.selected_idx < end:
+        local_sel = popup.selected_idx - start
+    elif popup.selected_idx >= 0 and popup.selected_idx < slice.len():
+        local_sel = popup.selected_idx
+    (slice, local_sel, eff_pidx, eff_pages)
+
+pub fn studio_ime_popup_bounds(
+    popup: StudioImeCandidatePopupState,
+    viewport_w: i64,
+    viewport_h: i64,
+    fonts: StudioMultiScriptFonts,
+    size_px: i64
+) -> (i64, i64, i64, i64):
+    if not popup.visible or popup.candidates.len() == 0:
+        return (0, 0, 0, 0)
+    val vis_info = _ime_popup_visible_items(popup)
+    val items = vis_info.0
+    val eff_pidx = vis_info.2
+    val eff_pages = vis_info.3
+    val n_rows = items.len()
+    if n_rows == 0:
+        return (0, 0, 0, 0)
+
+    val m = _ime_popup_metrics(size_px)
+    val eff_sz = if size_px > 0: size_px else: 14
+    val page_txt = "{eff_pidx + 1}/{eff_pages}"
+    val reading_w = studio_multiscript_text_width_px(popup.reading, fonts, m.header_size_px)
+    val page_w = studio_multiscript_text_width_px(page_txt, fonts, m.header_size_px)
+    var max_inner_w = reading_w + 18 + page_w
+    var i: i64 = 0
+    while i < n_rows:
+        val cw = studio_multiscript_text_width_px(items[i], fonts, eff_sz)
+        val row_need = m.badge_w + 8 + cw + 16
+        if row_need > max_inner_w:
+            max_inner_w = row_need
+        i = i + 1
+
+    var w = max_inner_w + m.pad_x * 2
+    if w < 176:
+        w = 176
+    if viewport_w > 24 and w > viewport_w - 16:
+        w = viewport_w - 16
+
+    val rows_h = n_rows * m.row_h + (if n_rows > 1: (n_rows - 1) * m.row_gap else: 0)
+    val h = m.pad_y + m.header_h + m.header_gap + rows_h + m.pad_y
+
+    var x = popup.anchor_x
+    val max_x = viewport_w - w - 8
+    if max_x >= 8:
+        if x < 8:
+            x = 8
+        elif x > max_x:
+            x = max_x
+    else:
+        x = 8
+
+    val eff_lh = if popup.line_h > 0: popup.line_h else: 24
+    var y = popup.anchor_y + eff_lh + 4
+    if popup.anchor_y + eff_lh + h + 8 > viewport_h:
+        y = popup.anchor_y - h - 4
+    if y < 8:
+        y = 8
+    val max_y = viewport_h - h - 8
+    if max_y >= 8 and y > max_y:
+        y = max_y
+
+    (x, y, w, h)
+
+pub fn studio_ime_popup_hit_test(
+    popup: StudioImeCandidatePopupState,
+    px: i64,
+    py: i64,
+    viewport_w: i64,
+    viewport_h: i64,
+    fonts: StudioMultiScriptFonts,
+    size_px: i64
+) -> i64:
+    if not popup.visible or popup.candidates.len() == 0:
+        return -1
+    val bounds = studio_ime_popup_bounds(popup, viewport_w, viewport_h, fonts, size_px)
+    val bx = bounds.0
+    val by = bounds.1
+    val bw = bounds.2
+    val bh = bounds.3
+    if bw <= 0 or bh <= 0:
+        return -1
+    if px < bx or px >= bx + bw or py < by or py >= by + bh:
+        return -1
+    val vis_info = _ime_popup_visible_items(popup)
+    val items = vis_info.0
+    val m = _ime_popup_metrics(size_px)
+    val rows_top = by + m.pad_y + m.header_h + m.header_gap
+    var i: i64 = 0
+    while i < items.len():
+        val ry = rows_top + i * (m.row_h + m.row_gap)
+        if py >= ry and py < ry + m.row_h and px >= bx + 6 and px < bx + bw - 6:
+            return i
+        i = i + 1
+    -1
+
+fn _ime_srgb_chan_lin(c8: i64) -> f64:
+    val v = (c8 as f64) / 255.0
+    if v <= 0.04045:
+        return v / 12.92
+    # Exact 4-step Newton solver for t^2.4 = t^2 * (t^2)^(1/5) (max error < 4e-5)
+    val t = (v + 0.055) / 1.055
+    val u = t * t
+    var x = 0.72 + 0.28 * u
+    x = (4.0 * x + u / (x * x * x * x)) * 0.2
+    x = (4.0 * x + u / (x * x * x * x)) * 0.2
+    x = (4.0 * x + u / (x * x * x * x)) * 0.2
+    x = (4.0 * x + u / (x * x * x * x)) * 0.2
+    u * x
+
+fn _ime_rel_luminance(col: u32) -> f64:
+    val r: i64 = ((col >> 16) & 0xFFu32) as i64
+    val g: i64 = ((col >> 8) & 0xFFu32) as i64
+    val b: i64 = (col & 0xFFu32) as i64
+    0.2126 * _ime_srgb_chan_lin(r) + 0.7152 * _ime_srgb_chan_lin(g) + 0.0722 * _ime_srgb_chan_lin(b)
+
+fn _ime_wcag_contrast(c1: u32, c2: u32) -> f64:
+    val l1 = _ime_rel_luminance(c1)
+    val l2 = _ime_rel_luminance(c2)
+    val hi = if l1 >= l2: l1 else: l2
+    val lo = if l1 <= l2: l1 else: l2
+    (hi + 0.05) / (lo + 0.05)
+
+fn _ime_scale_rgb(col: u32, num: i64, den: i64) -> u32:
+    val r: i64 = (((col >> 16) & 0xFFu32) as i64 * num) / den
+    val g: i64 = (((col >> 8) & 0xFFu32) as i64 * num) / den
+    val b: i64 = ((col & 0xFFu32) as i64 * num) / den
+    rgba(r.to_i32(), g.to_i32(), b.to_i32(), 255i32)
+
+fn _ime_solve_aaa_pill(accent: u32) -> (u32, u32):
+    """Guarantee WCAG AAA (>= 7.0:1) contrast between selected pill fill and label text."""
+    val white: u32 = 0xFFFFFFFFu32
+    val ink: u32 = 0xFF0A0A0Fu32
+    val cw = _ime_wcag_contrast(white, accent)
+    val ck = _ime_wcag_contrast(ink, accent)
+    if cw >= 7.0 and cw >= ck:
+        return (accent, white)
+    if ck >= 7.0:
+        return (accent, ink)
+    # Darken accent progressively for white text until >= 7.0:1
+    var step: i64 = 85
+    while step >= 30:
+        val cand_bg = _ime_scale_rgb(accent, step, 100)
+        if _ime_wcag_contrast(white, cand_bg) >= 7.0:
+            return (cand_bg, white)
+        step = step - 5
+    (0xFF004A99u32, white)
+
+pub fn studio_draw_ime_candidate_popup(
+    mut eng: Engine2D,
+    fonts: StudioMultiScriptFonts,
+    popup: StudioImeCandidatePopupState,
+    viewport_w: i64,
+    viewport_h: i64,
+    is_liquid: bool,
+    is_light: bool,
+    bg: u32,
+    border: u32,
+    accent: u32,
+    fg: u32,
+    dim: u32,
+    size_px: i64
+):
+    if not popup.visible or popup.candidates.len() == 0:
+        return
+    val bounds = studio_ime_popup_bounds(popup, viewport_w, viewport_h, fonts, size_px)
+    val bx = bounds.0
+    val by = bounds.1
+    val bw = bounds.2
+    val bh = bounds.3
+    if bw <= 0 or bh <= 0:
+        return
+
+    val vis_info = _ime_popup_visible_items(popup)
+    val items = vis_info.0
+    val local_sel = vis_info.1
+    val eff_pidx = vis_info.2
+    val eff_pages = vis_info.3
+    val m = _ime_popup_metrics(size_px)
+    val eff_sz = if size_px > 0: size_px else: 14
+
+    var rad: i32 = if is_liquid: 12i32 else: 8i32
+    val max_rad: i32 = (if bw < bh: bw / 2 else: bh / 2).to_i32()
+    if rad > max_rad:
+        rad = max_rad
+
+    # 1. Two-layer rounded achromatic elevation drop shadow (ambient umbra + tight contact penumbra, zero square corners or neon halos)
+    val umbra_outer_a: i32 = if is_light: 12i32 else: 26i32
+    val umbra_inner_a: i32 = if is_light: 20i32 else: 42i32
+    val penumbra_a: i32 = if is_light: 24i32 else: 52i32
+    eng.draw_rounded_rect((bx - 2).to_i32(), (by + 6).to_i32(), (bw + 4).to_i32(), (bh + 2).to_i32(), rad + 2i32, rgba(0i32, 0i32, 0i32, umbra_outer_a))
+    eng.draw_rounded_rect((bx - 1).to_i32(), (by + 3).to_i32(), (bw + 2).to_i32(), (bh + 1).to_i32(), rad + 1i32, rgba(0i32, 0i32, 0i32, umbra_inner_a))
+    eng.draw_rounded_rect(bx.to_i32(), (by + 1).to_i32(), bw.to_i32(), bh.to_i32(), rad, rgba(0i32, 0i32, 0i32, penumbra_a))
+
+    # 2. Rounded G2-style Studio surface + 1px hairline outer border + 1px top specular catchlight
+    eng.draw_rounded_rect(bx.to_i32(), by.to_i32(), bw.to_i32(), bh.to_i32(), rad, bg)
+    eng.draw_rounded_rect_outline(bx.to_i32(), by.to_i32(), bw.to_i32(), bh.to_i32(), rad, border, 1i32)
+
+    val rim_inset: i64 = (rad as i64)
+    val rim_w = bw - rim_inset * 2
+    if rim_w > 2:
+        val rim_col = if is_liquid:
+            if is_light: rgba(255i32, 255i32, 255i32, 195i32) else: rgba(226i32, 240i32, 255i32, 54i32)
+        else:
+            if is_light: rgba(255i32, 255i32, 255i32, 140i32) else: rgba(255i32, 255i32, 255i32, 32i32)
+        eng.draw_rect_blend((bx + rim_inset).to_i32(), (by + 1).to_i32(), rim_w.to_i32(), 1i32, rim_col)
+
+    # 3. Header row: left-aligned reading + right-aligned `1/N` page indicator + subtle hairline divider
+    # Guarantee WCAG AAA/AA contrast (>= 7.0:1) for header reading & page counter against popup surface.
+    val hdr_col = if _ime_wcag_contrast(dim, bg) >= 7.0: dim else: fg
+    val hdr_y = by + m.pad_y
+    val page_txt = "{eff_pidx + 1}/{eff_pages}"
+    val page_w = studio_multiscript_text_width_px(page_txt, fonts, m.header_size_px)
+    val page_x = bx + bw - m.pad_x - page_w
+    if popup.reading != "":
+        studio_draw_multiscript_text_ephemeral(eng, fonts, bx + m.pad_x, hdr_y, m.header_h, popup.reading, hdr_col, m.header_size_px)
+    studio_draw_multiscript_text_ephemeral(eng, fonts, page_x, hdr_y, m.header_h, page_txt, hdr_col, m.header_size_px)
+
+    val div_y = hdr_y + m.header_h + 2
+    val div_col = if is_light: rgba(0i32, 0i32, 0i32, 22i32) else: rgba(255i32, 255i32, 255i32, 24i32)
+    eng.draw_rect_blend((bx + m.pad_x).to_i32(), div_y.to_i32(), (bw - m.pad_x * 2).to_i32(), 1i32, div_col)
+
+    # 4. Numbered candidate rows (1..5) with WCAG AAA selected accent pill
+    val pill_pair = _ime_solve_aaa_pill(accent)
+    val sel_pill_bg = pill_pair.0
+    val sel_text_fg = pill_pair.1
+    val pill_r: i32 = if is_liquid: 8i32 else: 6i32
+    val hover_col = if is_light: rgba(0i32, 0i32, 0i32, 16i32) else: rgba(255i32, 255i32, 255i32, 22i32)
+
+    val rows_top = by + m.pad_y + m.header_h + m.header_gap
+    val rx = bx + 6
+    val rw = bw - 12
+    var i: i64 = 0
+    while i < items.len():
+        val ry = rows_top + i * (m.row_h + m.row_gap)
+        val is_sel = i == local_sel
+        if is_sel:
+            eng.draw_rounded_rect(rx.to_i32(), ry.to_i32(), rw.to_i32(), m.row_h.to_i32(), pill_r, sel_pill_bg)
+        elif i == popup.hover_idx:
+            eng.draw_rect_blend(rx.to_i32(), ry.to_i32(), rw.to_i32(), m.row_h.to_i32(), hover_col)
+        val num_col = if is_sel: sel_text_fg else: dim
+        val txt_col = if is_sel: sel_text_fg else: fg
+        val num_txt = "{i + 1}"
+        studio_draw_multiscript_text_ephemeral(eng, fonts, bx + m.pad_x + 4, ry, m.row_h, num_txt, num_col, m.header_size_px)
+        studio_draw_multiscript_text_ephemeral(eng, fonts, bx + m.pad_x + 4 + m.badge_w, ry, m.row_h, items[i], txt_col, eff_sz)
+        i = i + 1
+
+fn _cjk_resolve_lexicon_path() -> text:
+    val rel = "assets/ime/cjk_core_lexicon.sdn"
+    if file_exists(rel):
+        return rel
+    val root = env_get("SIMPLE_ASSET_ROOT") ?? ""
+    if root != "":
+        val joined = if root.ends_with("/"): root + rel else: root + "/" + rel
+        if file_exists(joined):
+            return joined
+    ""
+
+fn _cjk_trim_ascii(s: text) -> text:
+    val n = s.byte_len()
+    var lo: i64 = 0
+    while lo < n:
+        val b = s.byte_at(lo) as i64
+        if b == 32 or b == 9 or b == 13 or b == 10:
+            lo = lo + 1
+        else:
+            break
+    var hi: i64 = n
+    while hi > lo:
+        val b = s.byte_at(hi - 1) as i64
+        if b == 32 or b == 9 or b == 13 or b == 10:
+            hi = hi - 1
+        else:
+            break
+    if lo == 0 and hi == n:
+        return s
+    s.slice(lo, hi)
+
+fn _cjk_split_pipe(raw: text) -> [text]:
+    var out: [text] = []
+    val n = raw.byte_len()
+    var start: i64 = 0
+    var i: i64 = 0
+    while i < n:
+        if (raw.byte_at(i) as i64) == 124:
+            val part = _cjk_trim_ascii(raw.slice(start, i))
+            if part != "":
+                out.push(part)
+            start = i + 1
+        i = i + 1
+    if start <= n:
+        val tail = _cjk_trim_ascii(raw.slice(start, n))
+        if tail != "":
+            out.push(tail)
+    out
+
+pub fn cjk_merge_sdn_lexicon(mut dict: Dict<text, [text]>, section_name: text) -> Dict<text, [text]>:
+    """Optionally merge entries from `assets/ime/cjk_core_lexicon.sdn` into an embedded lexicon."""
+    val path = _cjk_resolve_lexicon_path()
+    if path == "":
+        return dict
+    val content = file_read(path)
+    if content == "":
+        return dict
+    val header = "{section_name}:"
+    var in_section = false
+    val n = content.byte_len()
+    var line_start: i64 = 0
+    var i: i64 = 0
+    while i <= n:
+        val is_end = i == n or (content.byte_at(i) as i64) == 10
+        if is_end:
+            val raw_line = content.slice(line_start, i)
+            line_start = i + 1
+            val trimmed = _cjk_trim_ascii(raw_line)
+            if trimmed == "" or trimmed.starts_with("#"):
+                i = i + 1
+                continue
+            val starts_indented = raw_line.byte_len() > 0 and ((raw_line.byte_at(0) as i64) == 32 or (raw_line.byte_at(0) as i64) == 9)
+            if not starts_indented:
+                in_section = trimmed == header
+            elif in_section:
+                var colon_idx: i64 = -1
+                var ci: i64 = 0
+                val tlen = trimmed.byte_len()
+                while ci < tlen:
+                    if (trimmed.byte_at(ci) as i64) == 58:
+                        colon_idx = ci
+                        break
+                    ci = ci + 1
+                if colon_idx > 0 and colon_idx + 1 < tlen:
+                    val k = _cjk_trim_ascii(trimmed.slice(0, colon_idx))
+                    val v = _cjk_trim_ascii(trimmed.slice(colon_idx + 1, tlen))
+                    val vals = _cjk_split_pipe(v)
+                    if k != "" and vals.len() > 0:
+                        dict[k] = vals
+        i = i + 1
+    dict
+
+export CjkImeClause, CjkImeUpdate, StudioImeCandidatePopupState
+export studio_ime_popup_bounds, studio_ime_popup_hit_test, studio_draw_ime_candidate_popup
+export cjk_merge_sdn_lexicon

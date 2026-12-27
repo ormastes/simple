@@ -1,0 +1,169 @@
+"""
+# TextField, TextArea & Multilingual IME System Specification
+
+End-to-end Pure-Simple Engine2D system verification covering:
+1. TrueType (`glyf`) multiscript font rendering with non-zero ink pixels across
+   English, Korean Hangul, Japanese Kana/Kanji, Chinese Hanzi, and Arabic RTL
+   Presentation Forms-B + Lam-Alef ligatures across all 4 Studio themes
+   (`liquid_dark`, `liquid_light`, `aqua_light`, `aqua_dark`).
+2. Korean 2-Bulsik composition with *dokkaebibul* splitting and right-edge
+   atomic commit on focus/pointer/cursor handoff (`StudioTextFieldState`).
+3. Japanese Kana-Kanji *bunsetsu* conversion and Chinese Pinyin paged
+   suggestions rendered inside `StudioImeCandidatePopup`.
+4. Arabic contextual shaping, Harakat-peel Backspace, UAX #9 BiDi RTL
+   right-alignment, and multi-rectangle split drag-selection highlights inside
+   `StudioTextFieldState` and `StudioTextAreaState`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.color.{rgb, rgba}
+use std.common.ui.studio_chrome_v2.{studio_chrome_palette_v2}
+use std.nogc_sync_mut.ui.studio_font_kit.{
+    studio_resolve_multiscript_fonts,
+    studio_sfnt_has_glyf_table,
+    studio_draw_multiscript_text_ephemeral
+}
+use std.nogc_sync_mut.ui.studio_text_field.{StudioTextFieldState, studio_draw_text_field_fast}
+use std.nogc_sync_mut.ui.studio_text_area.{StudioTextAreaState, studio_draw_text_area_fast}
+use std.nogc_sync_mut.ui.ime.hangul_2bulsik.{Hangul2BulsikAutomaton}
+use std.nogc_sync_mut.ui.ime.japanese_kana_kanji.{JapaneseKanaKanjiIme}
+use std.nogc_sync_mut.ui.ime.chinese_pinyin.{ChinesePinyinIme}
+use std.nogc_sync_mut.ui.ime.candidate_popup.{
+    StudioImeCandidatePopupState,
+    studio_draw_ime_candidate_popup
+}
+use std.nogc_sync_mut.ui.ime.arabic_bidi_shaper.{
+    arabic_shape_text,
+    studio_bidi_layout_line,
+    studio_bidi_selection_rects
+}
+
+fn _count_diff_pixels(px: [u32], bg: u32, x0: i64, y0: i64, w: i64, h: i64, stride: i64) -> i64:
+    var count: i64 = 0
+    var y = y0
+    while y < y0 + h:
+        var x = x0
+        while x < x0 + w:
+            val idx = y * stride + x
+            if idx >= 0 and idx < px.len() and px[idx] != bg:
+                count = count + 1
+            x = x + 1
+        y = y + 1
+    count
+
+describe "TextField, TextArea & Multilingual IME End-to-End":
+    it "renders non-zero ink pixels for Korean, Japanese, Chinese, and connected Arabic RTL across all 4 themes":
+        val mfonts = studio_resolve_multiscript_fonts()
+        expect(studio_sfnt_has_glyf_table(mfonts.cjk_sc)).to_equal(true)
+        expect(studio_sfnt_has_glyf_table(mfonts.arabic)).to_equal(true)
+
+        val themes = ["liquid_dark", "liquid_light", "aqua_light", "aqua_dark"]
+        var ti: i64 = 0
+        while ti < themes.len():
+            val pal = studio_chrome_palette_v2(themes[ti])
+            var eng = Engine2D.create_with_backend(560i32, 220i32, "software")
+            eng.draw_rect_filled(0i32, 0i32, 560i32, 220i32, pal.content_well)
+
+            val lines = [
+                "한국어: 한글 입력 테스트",
+                "日本語: 日本語の文章変換",
+                "中文: 中文拼音输入法",
+                "اللغة العربية المتصلة مع لا 125"
+            ].join("\n")
+            var area = StudioTextAreaState.create(lines, "", true)
+            area.focused = true
+            val sel_col = ((pal.accent & 0x00FFFFFFu32) | 0x55000000u32).to_u32()
+            val _drawn = studio_draw_text_area_fast(
+                eng, mfonts, area,
+                10, 10, 540, 180,
+                10, 10, 14, 28,
+                pal.text_primary, pal.text_secondary, sel_col, pal.accent
+            )
+            val px = eng.read_pixels()
+            eng.shutdown()
+
+            # Verify every script row rendered real SFNT glyph ink (non-zero pixels)
+            val ink_ko = _count_diff_pixels(px, pal.content_well, 18, 20, 480, 26, 560)
+            val ink_ja = _count_diff_pixels(px, pal.content_well, 18, 48, 480, 26, 560)
+            val ink_zh = _count_diff_pixels(px, pal.content_well, 18, 76, 480, 26, 560)
+            val ink_ar = _count_diff_pixels(px, pal.content_well, 18, 104, 520, 26, 560)
+            expect(ink_ko).to_be_greater_than(40)
+            expect(ink_ja).to_be_greater_than(40)
+            expect(ink_zh).to_be_greater_than(40)
+            expect(ink_ar).to_be_greater_than(40)
+            ti = ti + 1
+
+    it "composes Korean 2-Bulsik with dokkaebibul and flushes atomically at the right edge on pointer click":
+        val mfonts = studio_resolve_multiscript_fonts()
+        var field = StudioTextFieldState.create("검색: ", "", false)
+        field.focused = true
+        var ko = Hangul2BulsikAutomaton.new()
+        val keys = ["e", "k", "f", "r", "k"]
+        var i: i64 = 0
+        while i < keys.len():
+            val step = ko.feed_key(keys[i])
+            field.set_ime_preedit("", 0, 0)
+            if step.committed != "":
+                field.insert_text(step.committed)
+            field.set_ime_preedit(step.preedit, 0, if step.preedit != "": 1 else: 0)
+            i = i + 1
+        expect(field.text).to_equal("검색: 달")
+        expect(field.ime_preedit).to_equal("가")
+        val epoch_before = field.ime_commit_epoch
+        field.on_pointer_down(12, false, 1000, mfonts, 13)
+        expect(field.text).to_equal("검색: 달가")
+        expect(field.ime_preedit).to_equal("")
+        expect(field.ime_commit_epoch).to_equal(epoch_before + 1)
+
+    it "converts Japanese bunsetsu, pages Chinese Pinyin candidates, and draws StudioImeCandidatePopup":
+        val mfonts = studio_resolve_multiscript_fonts()
+        var ja = JapaneseKanaKanjiIme.create()
+        val jseq = ["n", "i", "h", "o", "n", "g", "o", "n", "o", "b", "u", "n", "s", "h", "o", "u"]
+        var ji: i64 = 0
+        while ji < jseq.len():
+            val _u = ja.feed_char(jseq[ji])
+            ji = ji + 1
+        val conv = ja.convert_space()
+        expect(conv.preedit).to_equal("日本語の文章")
+        expect(conv.candidates.len()).to_be_greater_than(0)
+
+        var eng = Engine2D.create_with_backend(420i32, 260i32, "software")
+        val pal = studio_chrome_palette_v2("liquid_dark")
+        eng.draw_rect_filled(0i32, 0i32, 420i32, 260i32, pal.content_well)
+        val popup = StudioImeCandidatePopupState.from_update(conv, 24, 30, 22, 5)
+        studio_draw_ime_candidate_popup(
+            eng, mfonts, popup, 420, 260,
+            true, false, pal.content_card, pal.border_outer, pal.accent,
+            pal.text_primary, pal.text_secondary, 13
+        )
+        val px = eng.read_pixels()
+        eng.shutdown()
+        val popup_ink = _count_diff_pixels(px, pal.content_well, 16, 40, 260, 180, 420)
+        expect(popup_ink).to_be_greater_than(200)
+
+        var zh = ChinesePinyinIme.create()
+        val zseq = ["x", "i", "'", "a", "n"]
+        var zi: i64 = 0
+        while zi < zseq.len():
+            val _u = zh.feed_char(zseq[zi])
+            zi = zi + 1
+        val pick = zh.select_candidate(0)
+        expect(pick.committed).to_equal("西安")
+
+    it "shapes Arabic + Lam-Alef, peels Harakat on Backspace, and splits BiDi selection rects":
+        val mfonts = studio_resolve_multiscript_fonts()
+        val shaped = arabic_shape_text("بلا")
+        expect(shaped.contains("\u{FEFC}")).to_equal(true)
+
+        var f = StudioTextFieldState.create("ب\u{0650}س", "", false)
+        f.focused = true
+        f.cursor_cp = 2
+        f.sel_anchor_cp = 2
+        f.backspace()
+        expect(f.text).to_equal("بس")
+
+        val bidi = studio_bidi_layout_line("السعر 125 USD", mfonts, 13, -1)
+        expect(bidi.para_is_rtl).to_equal(true)
+        val rects = studio_bidi_selection_rects(bidi, 2, 8, 0)
+        expect(rects.len()).to_be_greater_than(1)

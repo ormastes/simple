@@ -10,12 +10,23 @@
 #   - studio_draw_text_field_fast: clipped single-pass ephemeral SFNT draw reusing
 #     cached advances, selection highlight, IME preedit underline, and 2px caret
 
+use std.common.encoding.utf8.{text_codepoints}
 use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.nogc_sync_mut.text_layout.text_bidi.{text_bidi_cp_is_rtl}
 use std.nogc_sync_mut.ui.studio_font_kit.{
     StudioMultiScriptFonts,
     studio_caret_metrics,
     studio_prefix_advances_px,
     studio_draw_multiscript_text_ephemeral
+}
+use std.nogc_sync_mut.ui.ime.arabic_bidi_shaper.{
+    StudioBidiLineLayout,
+    arabic_is_harakat_cp,
+    studio_bidi_layout_line,
+    studio_bidi_hit_test_x,
+    studio_bidi_caret_x,
+    studio_bidi_selection_rects,
+    studio_bidi_visual_step
 }
 use std.nogc_sync_mut.ui.studio_text_buffer.{
     STUDIO_EDIT_OTHER,
@@ -40,6 +51,31 @@ fn studio_is_primary_mod(mods: i64) -> bool:
 
 fn _stf_abs(v: i64) -> i64:
     if v < 0: -v else: v
+
+fn _stf_rtl_origin_x(bidi: StudioBidiLineLayout, viewport_w: i64) -> i64:
+    val rtl_avail = if viewport_w > 4: viewport_w - 4 else: viewport_w
+    if bidi.para_is_rtl and rtl_avail > bidi.total_w_px: rtl_avail - bidi.total_w_px else: 0
+
+fn _stf_has_rtl(s: text) -> bool:
+    val nb = s.byte_len()
+    if nb == 0:
+        return false
+    var any_non_ascii = false
+    var bi: i64 = 0
+    while bi < nb:
+        if (s.byte_at(bi) as i64) >= 128:
+            any_non_ascii = true
+            break
+        bi = bi + 1
+    if not any_non_ascii:
+        return false
+    val cps = text_codepoints(s)
+    var i: i64 = 0
+    while i < cps.len():
+        if text_bidi_cp_is_rtl(cps[i]):
+            return true
+        i = i + 1
+    false
 
 fn _stf_mask_stars(cp_count: i64) -> text:
     if cp_count <= 0:
@@ -70,6 +106,7 @@ class StudioTextFieldState:
     cached_rev: i64 = -1
     cached_size_px: i64 = 0
     cached_advs_px: [i64] = []
+    last_viewport_w_px: i64 = 0
     revision: i64 = 0
     buf: StudioTextBuffer = StudioTextBuffer.create("")
 
@@ -235,7 +272,7 @@ class StudioTextFieldState:
             self.cursor_cp = 0
             self.sel_anchor_cp = 0
             return
-        val prev_cp = self.buf.prev_grapheme_cp(c)
+        val prev_cp = if arabic_is_harakat_cp(self.buf.codepoint_at(c - 1)): c - 1 else: self.buf.prev_grapheme_cp(c)
         self._delete_range_cp(prev_cp, c, STUDIO_EDIT_DELETE_CHAR)
 
     me delete_forward():
@@ -304,6 +341,32 @@ class StudioTextFieldState:
             self.sel_anchor_cp = s1
             return
         val next_c = self.buf.next_grapheme_cp(c)
+        self.cursor_cp = next_c
+        if not extend_sel:
+            self.sel_anchor_cp = next_c
+
+    me move_visual_left(extend_sel: bool, fonts: StudioMultiScriptFonts, size_px: i64):
+        if self.is_password or not _stf_has_rtl(self.text):
+            self.move_left(extend_sel)
+            return
+        self.flush_ime_preedit()
+        self._sync_buf()
+        self.buf.break_undo_coalesce()
+        val bidi = studio_bidi_layout_line(self.text, fonts, size_px, -1)
+        val next_c = studio_bidi_visual_step(bidi, self.cursor_cp, false)
+        self.cursor_cp = next_c
+        if not extend_sel:
+            self.sel_anchor_cp = next_c
+
+    me move_visual_right(extend_sel: bool, fonts: StudioMultiScriptFonts, size_px: i64):
+        if self.is_password or not _stf_has_rtl(self.text):
+            self.move_right(extend_sel)
+            return
+        self.flush_ime_preedit()
+        self._sync_buf()
+        self.buf.break_undo_coalesce()
+        val bidi = studio_bidi_layout_line(self.text, fonts, size_px, -1)
+        val next_c = studio_bidi_visual_step(bidi, self.cursor_cp, true)
         self.cursor_cp = next_c
         if not extend_sel:
             self.sel_anchor_cp = next_c
@@ -456,8 +519,14 @@ class StudioTextFieldState:
             self.is_dragging = false
             return
 
-        val advs = self._ensure_advs(fonts, size_px)
-        val chosen = stb_hit_test_advances(advs, rel_x_px + self.scroll_x_px)
+        var chosen: i64 = 0
+        if not self.is_password and _stf_has_rtl(self.text):
+            val bidi = studio_bidi_layout_line(self.text, fonts, size_px, -1)
+            val origin_x = _stf_rtl_origin_x(bidi, self.last_viewport_w_px)
+            chosen = studio_bidi_hit_test_x(bidi, rel_x_px + self.scroll_x_px, origin_x)
+        else:
+            val advs = self._ensure_advs(fonts, size_px)
+            chosen = stb_hit_test_advances(advs, rel_x_px + self.scroll_x_px)
         if self.click_streak == 2:
             val bounds = self.buf.word_bounds_at(chosen)
             self.sel_anchor_cp = bounds.0
@@ -474,6 +543,28 @@ class StudioTextFieldState:
         if not self.is_dragging:
             return false
         self._sync_buf()
+        if viewport_w > 4:
+            self.last_viewport_w_px = viewport_w
+        if not self.is_password and _stf_has_rtl(self.text):
+            val bidi = studio_bidi_layout_line(self.text, fonts, size_px, -1)
+            val total_w = bidi.total_w_px
+            val max_scroll = if viewport_w > 4 and total_w > viewport_w - 3: total_w - (viewport_w - 3) else: 0
+            val old_scroll = self.scroll_x_px
+            var eff_scroll = stb_clamp(self.scroll_x_px, 0, max_scroll)
+            if rel_x_px < 0:
+                val over_l = -rel_x_px
+                val step_l = if over_l > 8: over_l else: 8
+                eff_scroll = stb_clamp(eff_scroll - step_l, 0, max_scroll)
+            elif viewport_w > 0 and rel_x_px > viewport_w:
+                val over_r = rel_x_px - viewport_w
+                val step_r = if over_r > 8: over_r else: 8
+                eff_scroll = stb_clamp(eff_scroll + step_r, 0, max_scroll)
+            self.scroll_x_px = eff_scroll
+            val origin_x = _stf_rtl_origin_x(bidi, viewport_w)
+            val chosen = studio_bidi_hit_test_x(bidi, rel_x_px + self.scroll_x_px, origin_x)
+            val changed = (chosen != self.cursor_cp) or (self.scroll_x_px != old_scroll)
+            self.cursor_cp = chosen
+            return changed
         val advs = self._ensure_advs(fonts, size_px)
         val n_cp = advs.len() - 1
         val total_w = advs[n_cp]
@@ -509,20 +600,34 @@ class StudioTextFieldState:
             if not extend_sel:
                 self.sel_anchor_cp = 0
             return
-        val advs = self._ensure_advs(fonts, size_px)
-        val chosen = stb_hit_test_advances(advs, rel_x_px + self.scroll_x_px)
+        var chosen: i64 = 0
+        if not self.is_password and _stf_has_rtl(self.text):
+            val bidi = studio_bidi_layout_line(self.text, fonts, size_px, -1)
+            val origin_x = _stf_rtl_origin_x(bidi, self.last_viewport_w_px)
+            chosen = studio_bidi_hit_test_x(bidi, rel_x_px + self.scroll_x_px, origin_x)
+        else:
+            val advs = self._ensure_advs(fonts, size_px)
+            chosen = stb_hit_test_advances(advs, rel_x_px + self.scroll_x_px)
         self.cursor_cp = chosen
         if not extend_sel:
             self.sel_anchor_cp = chosen
 
     me ensure_cursor_visible(viewport_w: i64, fonts: StudioMultiScriptFonts, size_px: i64):
+        if viewport_w > 4:
+            self.last_viewport_w_px = viewport_w
         if viewport_w <= 4 or self.text == "":
             self.scroll_x_px = 0
             return
-        val advs = self._ensure_advs(fonts, size_px)
-        val n_cp = advs.len() - 1
-        val c = stb_clamp(self.cursor_cp, 0, n_cp)
-        val caret_x = advs[c]
+        var caret_x: i64 = 0
+        if not self.is_password and _stf_has_rtl(self.text):
+            val bidi = studio_bidi_layout_line(self.text, fonts, size_px, -1)
+            val origin_x = _stf_rtl_origin_x(bidi, viewport_w)
+            caret_x = studio_bidi_caret_x(bidi, stb_clamp(self.cursor_cp, 0, self.codepoint_len()), origin_x)
+        else:
+            val advs = self._ensure_advs(fonts, size_px)
+            val n_cp = advs.len() - 1
+            val c = stb_clamp(self.cursor_cp, 0, n_cp)
+            caret_x = advs[c]
         var eff = self.scroll_x_px
         if eff < 0:
             eff = 0
@@ -583,14 +688,52 @@ fn studio_draw_text_field_fast(
 
     val n_cp = state.codepoint_len()
     val display_txt = if state.is_password: _stf_mask_stars(n_cp) else: state.text
+    val cur = stb_clamp(state.cursor_cp, 0, n_cp)
+    val anc = stb_clamp(state.sel_anchor_cp, 0, n_cp)
+
+    # BiDi / Arabic RTL shaping & multi-rect split selection path
+    if not state.is_password and not has_preedit and _stf_has_rtl(display_txt):
+        val bidi = studio_bidi_layout_line(display_txt, fonts, size_px, -1)
+        val origin_x = _stf_rtl_origin_x(bidi, inner_w)
+        val caret_rel_x = studio_bidi_caret_x(bidi, cur, origin_x)
+        var eff_scroll = if state.focused or state.is_dragging: state.scroll_x_px else: 0
+        if eff_scroll < 0:
+            eff_scroll = 0
+        if state.focused or state.is_dragging:
+            if caret_rel_x - eff_scroll > inner_w - 3:
+                eff_scroll = caret_rel_x - (inner_w - 3)
+            if caret_rel_x - eff_scroll < 0:
+                eff_scroll = caret_rel_x
+            if eff_scroll < 0:
+                eff_scroll = 0
+        if anc != cur:
+            val sel_col = ((accent & 0x00FFFFFFu32) | 0x55000000u32).to_u32()
+            val rects = studio_bidi_selection_rects(bidi, anc, cur, origin_x)
+            var ri_sel: i64 = 0
+            while ri_sel < rects.len():
+                var sx0 = inner_x - eff_scroll + rects[ri_sel].x0_px
+                var sx1 = inner_x - eff_scroll + rects[ri_sel].x1_px
+                if sx0 < inner_x:
+                    sx0 = inner_x
+                if sx1 > inner_x + inner_w:
+                    sx1 = inner_x + inner_w
+                if sx1 > sx0:
+                    eng.draw_rect_blend(sx0.to_i32(), metrics.caret_y.to_i32(), (sx1 - sx0).to_i32(), metrics.caret_h.to_i32(), sel_col)
+                ri_sel = ri_sel + 1
+        studio_draw_multiscript_text_ephemeral(eng, fonts, inner_x + origin_x - eff_scroll, y, h, bidi.visual_text, fg, size_px)
+        if state.focused:
+            val cx = inner_x - eff_scroll + caret_rel_x
+            if cx >= inner_x - 1 and cx <= inner_x + inner_w:
+                eng.draw_rect_filled(cx.to_i32(), metrics.caret_y.to_i32(), 2i32, metrics.caret_h.to_i32(), accent)
+        eng.clear_clip()
+        return
+
     val can_reuse_cache = (
         state.cached_rev == state.revision and
         state.cached_size_px == size_px and
         state.cached_advs_px.len() == n_cp + 1
     )
     val advs = if can_reuse_cache: state.cached_advs_px else: studio_prefix_advances_px(display_txt, fonts, size_px)
-    val cur = stb_clamp(state.cursor_cp, 0, n_cp)
-    val anc = stb_clamp(state.sel_anchor_cp, 0, n_cp)
 
     var pre_advs: [i64] = [0i64]
     var pre_cp_len: i64 = 0

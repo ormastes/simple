@@ -20,6 +20,7 @@ declared and that judgement is not repeated.
 | `brand/` | Brand artwork (`simple-iceman.svg`, the Simple Ice Man logo used by the top-level README) |
 | `fonts/` | Pinned font bundle (see below) |
 | `icons/` | App and shell icon SVGs (e.g. `simple_app_logo.svg`) |
+| `ime/` | Compact Pure-Simple CJK IME SDN lexicon (`cjk_core_lexicon.sdn`) |
 
 ## fonts/
 
