@@ -91,6 +91,7 @@ pub mod cpu_topology;
 pub mod fiber_identity;
 pub mod gemm_runtime;
 pub mod gpu_provider_twins;
+pub mod optional_gpu_backfill_twins;
 pub mod webgpu_backfill_twins;
 pub mod gui_html_session_twins;
 pub mod jit_sandbox_twins;

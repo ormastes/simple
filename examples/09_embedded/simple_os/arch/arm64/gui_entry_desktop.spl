@@ -42,7 +42,8 @@ use os.desktop.shell_types.{APP_ID_SHELL, APP_ID_EDITOR, APP_ID_CALCULATOR, APP_
 
 use arch.arm64.desktop_platform.{
     arm64_desktop_bind_scanout, arm64_desktop_idle,
-    arm64_desktop_heap_bytes, arm64_desktop_allocations
+    arm64_desktop_heap_bytes, arm64_desktop_allocations,
+    arm64_desktop_scanout_checksum
 }
 use os.compositor.engine2d_baremetal_core.{
     baremetal_simd_fill_enabled,
@@ -54,6 +55,7 @@ use os.compositor.engine2d_display.{create_fb_engine_sized}
 use os.compositor.engine2d_wm_frame_executor.{Engine2dWmFrameExecutor}
 use os.compositor.wm_theme_bootstrap.{WmThemeOverrideStatus, wm_theme_install_default, wm_theme_apply_css_override}
 use os.desktop.shell.{DesktopShell}
+use os.services.wm.wm_service_protocol.{wm_key_log_enable}
 use os.sosix.simpleos_process_launch_backend.{sosix_simpleos_process_launch_install_quiet}
 use os.desktop.font_bootstrap.{simpleos_desktop_register_selected_fonts_from_vfs, simpleos_desktop_registered_font_count, simpleos_desktop_selected_font_count, simpleos_desktop_font_failure_summary, simpleos_desktop_default_font_registered}
 use os.services.vfs.vfs_init.{vfs_boot_init_virtio_fat32, g_vfs_read_file_text}
@@ -152,14 +154,14 @@ fn arm64_emit_ramfb_visual_commit(
         )
         return 0
     val checksum_started_us = boot_monotonic_now_us()
-    val checksum = arm64_ramfb_scanout_checksum(
+    val checksum = arm64_desktop_scanout_checksum(
         framebuffer_address,
         ARM64_RAMFB_WIDTH,
         ARM64_RAMFB_HEIGHT,
         ARM64_RAMFB_WIDTH * 4u32
     )
     val checksum_finished_us = boot_monotonic_now_us()
-    if checksum_finished_us <= checksum_started_us:
+    if checksum_finished_us < checksum_started_us:
         uart_writeln(
             "[ramfb-visual-commit] input_seq={input_sequence} status=failed reason=scanout-checksum-timer"
         )
@@ -185,6 +187,7 @@ pub fn gui_entry_desktop_start(file_backed_ram_tail_base: u64, preferred_backend
     val FRAMEBUFFER_SIZE = framebuffer_size + ARM64_RAMFB_SCRATCH_BYTES
 
     uart_writeln("[desktop-gui-arm64] boot")
+    wm_key_log_enable()
     val theme_snapshot = wm_theme_install_default()
     uart_writeln("[theme-evidence] id={theme_snapshot.id} source_manifest_sha256={theme_snapshot.source_manifest_sha256} material_sha256={theme_snapshot.material_sha256}")
     val framebuffer_address = raw_alloc(FRAMEBUFFER_SIZE.to_i64())
@@ -279,13 +282,13 @@ pub fn gui_entry_desktop_start(file_backed_ram_tail_base: u64, preferred_backend
     val mapped_slot = map_qemu_host_gpu_ivshmem_bar2()
     val host_gpu_base = qemu_host_gpu_ivshmem_window_base(mapped_slot)
     val negotiation_started_us = boot_monotonic_now_us()
-    var wm_frame_executor = Engine2dWmFrameExecutor.create(engine, framebuffer, 0, 0, baremetal_simd_fill_enabled())
+    var wm_frame_executor = Engine2dWmFrameExecutor.create(engine, framebuffer, screen_width.to_i64(), screen_height.to_i64(), baremetal_simd_fill_enabled())
     if host_gpu_base != 0u64 or backend_required:
         wm_frame_executor = Engine2dWmFrameExecutor.create_host_gpu(
             engine, framebuffer, host_gpu_base,
             SIMPLEOS_HOST_GPU_ISA_AARCH64,
             preferred_backend_code,
-            0, 0, negotiation_started_us, baremetal_simd_fill_enabled(),
+            screen_width.to_i64(), screen_height.to_i64(), negotiation_started_us, baremetal_simd_fill_enabled(),
             backend_required
         )
 
@@ -500,8 +503,11 @@ pub fn gui_entry_desktop_start(file_backed_ram_tail_base: u64, preferred_backend
                                 input_compositor.maximize_window(fwid)
                             changed = true
                     elif key_value != 0u32 and key_alt and key_code == 62u16:
-                        # Alt+F4 close focused window
-                        action = WmAction.Close
+                        # Alt+F4 already closed the focused window inside
+                        # input_compositor.apply_polled_input_backend_event ->
+                        # Compositor._apply_host_event. Mark changed=true so we
+                        # re-render once instead of closing a second window.
+                        changed = true
                     elif text_tool_focused and not key_alt and not key_ctrl:
                         match key_event:
                             case KeyEvent.Press(pressed_key):
@@ -650,7 +656,7 @@ pub fn gui_entry_desktop_start(file_backed_ram_tail_base: u64, preferred_backend
                     cursor_saved_y = shell.compositor.cursor.y
                     cursor_saved_valid = true
                     rendered_revision = cur_scene_rev
-                elif scene_dirty or pointer_kind_code == 1 or key_event_pending:
+                elif scene_dirty or pointer_kind_code == 1:
                     _arm64_cursor_restore(framebuffer, cursor_saved_x, cursor_saved_y, cursor_saved_patch, cursor_saved_valid)
                     cursor_saved_valid = false
                     rendered_revision = shell.render_baremetal_frame(wm_frame_executor)

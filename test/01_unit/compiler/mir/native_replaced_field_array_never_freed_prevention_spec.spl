@@ -1,0 +1,159 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+"""
+Prevention spec for `native_replaced_field_array_never_freed_2026-12-24`.
+
+Verifies exclusive-holder/field ownership proofs for class field array
+overwrites:
+1. Emits `arr_field_replace_free` for exclusive `h.line = words(i)` and
+   `h.line = [h.line[0] + 1, i]`.
+2. Omits `arr_field_replace_free` (zero frees) for aliasing handle
+   (`val alias = h`), escaped field read (`val saved = h.line`),
+   self-reassignment (`h.line = h.line`), RHS passing old field
+   (`h.line = copy_bump(h.line)`), and branch-mixed borrowed call
+   (`if c: h.line = words(i) else: h.line = get_global()`).
+3. Executes all shapes natively under glibc `M_PERTURB=165` with zero UAF.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.common.mir_target_context.{mir_target_context_from}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
+use test.helpers.native_program_run.{native_program_output, native_program_options}
+
+fn lower_mir(source: text) -> MirModule:
+    val ast = parse_full_frontend(source, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, ParserModule> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: source, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hl = hirlowering_for_module("app.main", surfaces)
+    val hir = hl.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    val ctx = mir_target_context_from("x86_64-unknown-linux-gnu", "x86_64", "linux", "llvm", 18)
+    var ml = MirLowering.new_for_target(hir.symbols, ctx)
+    ml.use_release_passes(driver_mir_release_passes(native_program_options()))
+    ml.prescan_module_struct_names(providers, "app.main")
+    ml.lower_module(hir)
+
+fn count_replace_free_blocks(mir: MirModule, fn_name: text) -> i64:
+    for f in mir.functions.values():
+        if f.name == fn_name or f.name.ends_with(".{fn_name}") or f.name.ends_with("::{fn_name}"):
+            var n = 0
+            for blk in f.blocks:
+                if (blk.label ?? "").starts_with("arr_field_replace_free"):
+                    n = n + 1
+            return n
+    -1
+
+val RF_PREV_FIXTURE = """
+class Hold:
+    line: [i64]
+
+var SHARED_LINE: [i64] = [77, 88]
+
+fn words(n: i64) -> [i64]:
+    [n, n + 1]
+
+fn pass_mut(mut xs: [i64]) -> [i64]:
+    xs
+
+fn bump_old(xs: [i64]) -> [i64]:
+    [xs[0] + 10, xs[1] + 10]
+
+fn safe_class_replace() -> i64:
+    val h = Hold(line: [])
+    var t = 0
+    for i in 0..5:
+        h.line = words(i)
+        t = t + h.line[0]
+    t
+
+fn safe_rhs_reads_old_elem() -> i64:
+    val h = Hold(line: [1, 2])
+    for i in 0..4:
+        h.line = [h.line[0] + 3, i]
+    h.line[0] + h.line[1]
+
+fn safe_local_place_store() -> i64:
+    val h = Hold(line: [])
+    var src: [i64] = [10, 20]
+    for i in 0..4:
+        val tmp: [i64] = [i + 1, i + 2]
+        h.line = tmp
+    h.line = src
+    src[0] = 99
+    h.line[0] + src[0]
+
+fn unsafe_class_alias() -> i64:
+    val h = Hold(line: [5, 6])
+    val alias = h
+    h.line = words(9)
+    alias.line[0] + h.line[1]
+
+fn unsafe_saved_field() -> i64:
+    val h = Hold(line: [5, 6])
+    val saved = h.line
+    h.line = words(9)
+    saved[0] + h.line[0]
+
+fn unsafe_self_assign() -> i64:
+    val h = Hold(line: [11, 12])
+    h.line = h.line
+    h.line[0] + h.line[1]
+
+fn unsafe_rhs_passes_old() -> i64:
+    val h = Hold(line: [3, 4])
+    h.line = bump_old(h.line)
+    h.line[0] + h.line[1]
+
+fn unsafe_branch_mut_param(mut xs: [i64]) -> i64:
+    val h = Hold(line: [])
+    for i in 0..4:
+        if i % 2 == 1:
+            h.line = words(i)
+        else:
+            h.line = pass_mut(xs)
+    xs[0] + xs[1] + h.line[0]
+
+fn main() -> i64:
+    val a = safe_class_replace()
+    val b = safe_rhs_reads_old_elem()
+    val p = safe_local_place_store()
+    val c = unsafe_class_alias()
+    val d = unsafe_saved_field()
+    val e = unsafe_self_assign()
+    val f = unsafe_rhs_passes_old()
+    var shared: [i64] = [77, 88]
+    val g = unsafe_branch_mut_param(shared)
+    print "{a}|{b}|{p}|{c}|{d}|{e}|{f}|{g}|{shared[0]}"
+    0
+"""
+
+describe "native replaced field array ownership prevention":
+    it "emits arr_field_replace_free only on exclusive fresh overwrites and blocks aliased/borrowed-branch shapes":
+        val mir = lower_mir(RF_PREV_FIXTURE)
+        expect(count_replace_free_blocks(mir, "safe_class_replace")).to_equal(1)
+        expect(count_replace_free_blocks(mir, "safe_rhs_reads_old_elem")).to_equal(1)
+        expect(count_replace_free_blocks(mir, "unsafe_class_alias")).to_equal(0)
+        expect(count_replace_free_blocks(mir, "unsafe_saved_field")).to_equal(0)
+        expect(count_replace_free_blocks(mir, "unsafe_self_assign")).to_equal(0)
+        expect(count_replace_free_blocks(mir, "unsafe_rhs_passes_old")).to_equal(0)
+        expect(count_replace_free_blocks(mir, "unsafe_branch_mut_param")).to_equal(0)
+
+    if host_os() == "linux":
+        it "preserves aliased handles, saved fields, self-assignment, local place stores, and mut-param arrays under M_PERTURB=165":
+            val out = native_program_output(RF_PREV_FIXTURE, "w4p_prev_rf_safe")
+            expect(out).to_equal("10|16|109|19|14|23|27|168|77\n")

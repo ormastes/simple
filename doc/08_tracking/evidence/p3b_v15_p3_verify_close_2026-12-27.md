@@ -36,3 +36,9 @@
 | `a174_named_enum_payload_owner_2026_10_16` | 7 | enum_named_payload_owner_lowering 2/2 + hir_type_named_primitive_payload 5/5 PASS |
 | `bootstrap_older_compiler_runtime_source_list_skew_2026-12-15` | 22 | runtime_c_source_manifest_skew 9/9 + runtime_source_list_completeness 13/13 PASS |
 | `draw_ir_8k_native_evidence_blocked_2026-08-12` | 25 | filter_internal_flags 5/5 + cli_native_build_main_contract 16/16 + draw_ir_retained_damage 4/4 PASS |
+
+## Batch V28 Spec Fixes & P3 Closure (2026-12-27, head `f8d5a2c18b`)
+
+| Bug ID | Executed | Verification Result |
+|---|---:|---|
+| `stage3_mir_values_equal_segv_after_full_hir_2026-08-25` | 14 | bootstrap_binary_lowering_source 11/11 + stage3_mir_match_arm_rebind_prevention 2/2 + stage3_mir_values_equal_enum_match_reproducer 1/1 PASS |

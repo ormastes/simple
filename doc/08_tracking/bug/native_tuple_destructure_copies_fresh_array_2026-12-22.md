@@ -1,6 +1,6 @@
 # Native: unpacking an array out of a fresh tuple copies it element by element
 
-- **Status:** open (worked around in `backend_metal.spl`)
+- **Status:** closed (fixed in `534d07f1aa41c6b37632b48176949aa87584db6e`, Wave 4P)
 - **Severity:** performance, high for pixel buffers
 - **Found:** 2026-12-22, Apple M4, `release/1.0.0` `6bbfd89f48a`, LLVM backend, `core-c-bootstrap` runtime
 

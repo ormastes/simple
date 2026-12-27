@@ -1,0 +1,149 @@
+# @tag: unit, text, sfnt, lcd
+# @cover src/lib/common/encoding/sfnt_glyf.spl 1%
+#
+# Regression test: `SfntLcdOutline.slo_key` must include the autohinter
+# `(style, nonbase)` selector state used in `lcd_cache_key`. Otherwise,
+# looking up the same glyph by codepoint (`SFNT_GLYPH_SELECTOR_CODEPOINT`)
+# and by glyph index (`SFNT_GLYPH_SELECTOR_INDEX`) can collide in
+# `_lcd_aaa_memo` and read out of bounds when the two outlines have
+# different hinted heights.
+
+use std.spec.*
+use std.common.encoding.sfnt.{parse_offset_table}
+use std.common.encoding.sfnt_cmap.{sfnt_cmap_glyph_id}
+use std.common.encoding.sfnt_glyf.{
+    SFNT_GLYPH_SELECTOR_CODEPOINT, SFNT_GLYPH_SELECTOR_INDEX,
+    sfnt_lcd_glyph_outline, sfnt_lcd_outline_frame, sfnt_lcd_outline_raster,
+    SfntLcdOutline, _lcd_aaa_mask
+}
+use std.nogc_sync_mut.sffi.io.{file_read_bytes}
+
+val FONT_PATH: text = "assets/fonts/google-fonts/ofl/notosanssc/NotoSansSC[wght].ttf"
+
+fn _direct_rgb_gray(outline: SfntLcdOutline, phase_q: i64) -> [u8]:
+    val frame = sfnt_lcd_outline_frame(outline, phase_q)
+    val width = frame[0]
+    val height = frame[1]
+    val x0 = frame[2]
+    val phase = phase_q as f64 / 4.0
+    val subpixels = width * 3
+    val samples = width * 4
+    val aw = samples - 8
+    val mask = _lcd_aaa_mask(outline.slo_commands, outline.slo_scale, phase, x0, 0.0 - outline.slo_raster_top, aw, height, 4, [])
+    var gray: [u8] = [0u8; width * height]
+    var rgb: [u8] = [0u8; width * height * 3]
+    var a8: [i64] = [0; samples + 8]
+    var y: i64 = 0
+    while y < height:
+        var first: i64 = samples
+        var last: i64 = 0
+        var s: i64 = 0
+        while s < samples:
+            val v = if s >= 4 and s < aw + 4: mask[mask[7] + y * (aw + 32) + s - 4] else: 0
+            a8[s + 4] = v
+            if v > 0:
+                if s < first: first = s
+                last = s + 1
+            s = s + 1
+        if last > first:
+            var x: i64 = first / 4 - 1
+            if x < 0: x = 0
+            var x_end: i64 = (last + 3) / 4 + 1
+            if x_end > width: x_end = width
+            while x < x_end:
+                val b = x * 4
+                val s0 = a8[b]
+                val s1 = a8[b + 1]
+                val s2 = a8[b + 2]
+                val s3 = a8[b + 3]
+                val s4 = a8[b + 4]
+                val s5 = a8[b + 5]
+                val s6 = a8[b + 6]
+                val s7 = a8[b + 7]
+                val s8 = a8[b + 8]
+                val s9 = a8[b + 9]
+                val s10 = a8[b + 10]
+                val s11 = a8[b + 11]
+                var r = (3 * s0 + 11 * s1 + 28 * s2 + 51 * s3 + 64 * s4 + 57 * s5 + 36 * s6 + 16 * s7 + 5 * s8 + s9) / 256
+                var g = (2 * s1 + 8 * s2 + 22 * s3 + 43 * s4 + 61 * s5 + 61 * s6 + 43 * s7 + 22 * s8 + 8 * s9 + 2 * s10) / 256
+                var bl = (s2 + 5 * s3 + 16 * s4 + 36 * s5 + 57 * s6 + 64 * s7 + 51 * s8 + 28 * s9 + 11 * s10 + 3 * s11) / 256
+                if r > 255: r = 255
+                if g > 255: g = 255
+                if bl > 255: bl = 255
+                val o = y * subpixels + x * 3
+                rgb[o] = r as u8
+                rgb[o + 1] = g as u8
+                rgb[o + 2] = bl as u8
+                gray[y * width + x] = ((r + g + bl + 1) / 3) as u8
+                x = x + 1
+        y = y + 1
+    rgb + gray
+
+fn _verify_pair(blob: [u8], cp: i64, gid: i64, codepoint_first: bool) -> i64:
+    val ol_cp_opt = sfnt_lcd_glyph_outline(blob, SFNT_GLYPH_SELECTOR_CODEPOINT, cp, 16, 0)
+    val ol_gid_opt = sfnt_lcd_glyph_outline(blob, SFNT_GLYPH_SELECTOR_INDEX, gid, 16, 0)
+    if val Some(ol_cp) = ol_cp_opt:
+        if val Some(ol_gid) = ol_gid_opt:
+            # Always embed autohinter style/nonbase tags in slo_key for non-gray outlines.
+            expect(ol_cp.slo_key).to_contain("|s")
+            expect(ol_cp.slo_key).to_contain("|n")
+            expect(ol_gid.slo_key).to_contain("|s")
+            expect(ol_gid.slo_key).to_contain("|n")
+            if ol_cp.slo_height != ol_gid.slo_height:
+                expect(ol_cp.slo_key == ol_gid.slo_key).to_equal(false)
+            val first_ol = if codepoint_first: ol_cp else: ol_gid
+            val second_ol = if codepoint_first: ol_gid else: ol_cp
+            var checked: i64 = 0
+            var phase: i64 = 0
+            while phase < 4:
+                val g1 = sfnt_lcd_outline_raster(first_ol, phase)
+                if val Some(r1) = g1:
+                    expect(r1.slg_height).to_equal(first_ol.slo_height)
+                    val want1 = _direct_rgb_gray(first_ol, phase)
+                    expect(r1.slg_rgb + r1.slg_gray == want1).to_equal(true)
+                    checked = checked + 1
+                val g2 = sfnt_lcd_outline_raster(second_ol, phase)
+                if val Some(r2) = g2:
+                    expect(r2.slg_height).to_equal(second_ol.slo_height)
+                    val want2 = _direct_rgb_gray(second_ol, phase)
+                    expect(r2.slg_rgb + r2.slg_gray == want2).to_equal(true)
+                    checked = checked + 1
+                phase = phase + 1
+            return checked
+    0
+
+describe "sfnt LCD memo style key":
+    it "separates codepoint and glyph-index autohinter outlines across all phases in both orders":
+        val blob = file_read_bytes(FONT_PATH)
+        val font_opt = parse_offset_table(blob)
+        expect(font_opt.is_some()).to_equal(true)
+        if val Some(font) = font_opt:
+            # 0x7D22 (索), 0x691C (検), 0x641C (搜)
+            val cps: [i64] = [0x7D22, 0x691C, 0x641C]
+            var total_checked: i64 = 0
+            for cp in cps:
+                val gid = sfnt_cmap_glyph_id(font, cp as u32) as i64
+                expect(gid).to_be_greater_than(0)
+                total_checked = total_checked + _verify_pair(blob, cp, gid, true)
+                total_checked = total_checked + _verify_pair(blob, cp, gid, false)
+            expect(total_checked).to_equal(48)
+
+    it "prevents OOB when a codepoint outline and glyph-index outline disagree on style":
+        val blob = file_read_bytes(FONT_PATH)
+        val font_opt = parse_offset_table(blob)
+        expect(font_opt.is_some()).to_equal(true)
+        if val Some(font) = font_opt:
+            val cp: i64 = 0x7D22
+            val gid = sfnt_cmap_glyph_id(font, cp as u32) as i64
+            expect(gid).to_be_greater_than(0)
+            val ol_cp = sfnt_lcd_glyph_outline(blob, SFNT_GLYPH_SELECTOR_CODEPOINT, cp, 16, 0).unwrap()
+            val ol_gid = sfnt_lcd_glyph_outline(blob, SFNT_GLYPH_SELECTOR_INDEX, gid, 16, 0).unwrap()
+            expect(ol_cp.slo_key == ol_gid.slo_key).to_equal(false)
+            # Rasterize both outlines at all phases in interleaved order.
+            var p: i64 = 0
+            while p < 4:
+                val rc = sfnt_lcd_outline_raster(ol_cp, p)
+                val rg = sfnt_lcd_outline_raster(ol_gid, p)
+                expect(rc.is_some()).to_equal(true)
+                expect(rg.is_some()).to_equal(true)
+                p = p + 1
