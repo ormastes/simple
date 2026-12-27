@@ -1,0 +1,187 @@
+# @req REQ-ORCH-NETBOOT-001
+# @cover src/lib/common/contracts/orchestration/netboot_profile_v1.spl
+use std.spec.{describe, it, expect}
+use std.common.crypto.sha256.sha256_text
+use std.common.contracts.orchestration.netboot_profile_v1.{
+    NetbootModeV1, NetbootArchV1, DiskWritePolicyV1,
+    HostInventoryV1, OsImageV1, CacheProfileV1, BootProfileV1,
+    HostVolumeV1,
+    netboot_mode_to_text_v1, netboot_mode_from_text_v1,
+    netboot_arch_iana_code_v1, netboot_arch_from_iana_code_v1,
+    netboot_mac_valid_v1, netboot_mac_normalize_v1,
+    netboot_ipv4_valid_v1, netboot_stable_disk_id_valid_v1,
+    netboot_safe_rel_path_v1, netboot_validate_boot_profile_v1,
+    netboot_validate_cache_profile_v1, netboot_validate_volume_v1,
+    netboot_build_plan_v1, netboot_profile_canonical_sdn_v1,
+    netboot_profile_decode_sdn_v1
+}
+
+fn _sample_digest() -> text:
+    sha256_text("lab-linux-r1")
+
+fn _sample_host(disk_id: text) -> HostInventoryV1:
+    var disks: [text] = []
+    if disk_id != "":
+        disks.push(disk_id)
+    HostInventoryV1(
+        host_id: "lab-guest-a",
+        display_label: "xeon-lab-a",
+        arch: NetbootArchV1.X86_64Uefi,
+        mac: "52:54:00:12:34:56",
+        ipv4: "192.0.2.21",
+        uefi_capable: true,
+        tpm_present: true,
+        bmc_ref: "",
+        stable_disk_ids: disks,
+        generation: 1
+    )
+
+fn _sample_image(arch: NetbootArchV1) -> OsImageV1:
+    OsImageV1(
+        image_id: "lab-linux-r1",
+        os_family: "ubuntu",
+        release: "24.04",
+        arch: arch,
+        digest_sha256: _sample_digest(),
+        byte_length: 2048,
+        installer_type: "squashfs",
+        chunk_size: 1024,
+        chunk_count: 2,
+        license_policy: "mit",
+        signed_manifest_ref: "manifests/lab-linux-r1.sdn"
+    )
+
+describe "netboot_profile_v1 contracts":
+    it "maps all 7 deployment modes and IANA Option 93 arch codes":
+        expect(netboot_mode_to_text_v1(NetbootModeV1.DisklessCachedImage)).to_equal("diskless_cached_image")
+        expect(netboot_mode_from_text_v1("remote_block_cache").is_ok()).to_equal(true)
+        expect(netboot_arch_iana_code_v1(NetbootArchV1.X86Bios)).to_equal(0x0000)
+        expect(netboot_arch_iana_code_v1(NetbootArchV1.X86_64Uefi)).to_equal(0x0007)
+        expect(netboot_arch_iana_code_v1(NetbootArchV1.Arm64Uefi)).to_equal(0x000b)
+        expect(netboot_arch_iana_code_v1(NetbootArchV1.X86_64UefiHttp)).to_equal(0x0010)
+        expect(netboot_arch_iana_code_v1(NetbootArchV1.Arm64UefiHttp)).to_equal(0x0013)
+        expect(netboot_arch_from_iana_code_v1(0x0010).unwrap()).to_equal(NetbootArchV1.X86_64UefiHttp)
+        expect(netboot_arch_from_iana_code_v1(0x9999).is_err()).to_equal(true)
+
+    it "validates MAC, IPv4, stable disk IDs, and path safety strictly":
+        expect(netboot_mac_valid_v1("52:54:00:AB:CD:EF")).to_equal(true)
+        expect(netboot_mac_normalize_v1("52-54-00-AB-CD-EF").unwrap()).to_equal("52:54:00:ab:cd:ef")
+        expect(netboot_mac_valid_v1("52:54:00:12:34")).to_equal(false)
+        expect(netboot_ipv4_valid_v1("192.0.2.10")).to_equal(true)
+        expect(netboot_ipv4_valid_v1("192.0.2.256")).to_equal(false)
+        expect(netboot_ipv4_valid_v1("192.00.2.10")).to_equal(false)
+        expect(netboot_stable_disk_id_valid_v1("/dev/sda")).to_equal(false)
+        expect(netboot_stable_disk_id_valid_v1("disk0")).to_equal(false)
+        expect(netboot_stable_disk_id_valid_v1("inventory:lab-node-01:designated-ssd")).to_equal(true)
+        expect(netboot_stable_disk_id_valid_v1("wwn-0x5000c500deadbeef")).to_equal(true)
+        expect(netboot_safe_rel_path_v1("../secret")).to_equal(false)
+        expect(netboot_safe_rel_path_v1("/etc/passwd")).to_equal(false)
+        expect(netboot_safe_rel_path_v1("boot\\ipxe.efi")).to_equal(false)
+        expect(netboot_safe_rel_path_v1("boot/ipxe.efi")).to_equal(true)
+
+    it "enforces diskless vs cached vs install_local profile invariants":
+        val bad_diskless = BootProfileV1(
+            name: "bad-a",
+            mode: NetbootModeV1.DisklessImage,
+            os_image_ref: "lab-linux-r1",
+            boot_server_ref: "lab-boot",
+            host_ref: "lab-guest-a",
+            target_disk_ref: "inventory:lab-guest-a:ssd0",
+            state_volume_ref: "state-a",
+            cache_profile_ref: "",
+            disk_write_policy: DiskWritePolicyV1.DenyAllLocalWrites,
+            boot_after: "network",
+            root_overlay: "bounded_tmpfs",
+            cache_missing: "",
+            post_boot_package_lock: "",
+            state_policy: "require_private_mount"
+        )
+        expect(netboot_validate_boot_profile_v1(bad_diskless).is_err()).to_equal(true)
+
+        val bad_cached = BootProfileV1(
+            name: "bad-b",
+            mode: NetbootModeV1.DisklessCachedImage,
+            os_image_ref: "lab-linux-r1",
+            boot_server_ref: "lab-boot",
+            host_ref: "lab-guest-b",
+            target_disk_ref: "",
+            state_volume_ref: "state-b",
+            cache_profile_ref: "",
+            disk_write_policy: DiskWritePolicyV1.EnrolledCacheOnly,
+            boot_after: "network",
+            root_overlay: "bounded_tmpfs",
+            cache_missing: "continue_without_cache",
+            post_boot_package_lock: "",
+            state_policy: "require_private_mount"
+        )
+        expect(netboot_validate_boot_profile_v1(bad_cached).is_err()).to_equal(true)
+
+        val good_cached = BootProfileV1(
+            name: "lab-linux-cache-b",
+            mode: NetbootModeV1.DisklessCachedImage,
+            os_image_ref: "lab-linux-r1",
+            boot_server_ref: "lab-boot",
+            host_ref: "lab-guest-a",
+            target_disk_ref: "",
+            state_volume_ref: "state-b",
+            cache_profile_ref: "verified-chunks-b",
+            disk_write_policy: DiskWritePolicyV1.EnrolledCacheOnly,
+            boot_after: "network",
+            root_overlay: "bounded_tmpfs",
+            cache_missing: "continue_without_cache",
+            post_boot_package_lock: "locks/lab.lock.sdn",
+            state_policy: "require_private_mount"
+        )
+        expect(netboot_validate_boot_profile_v1(good_cached).is_ok()).to_equal(true)
+        val encoded = netboot_profile_canonical_sdn_v1(good_cached)
+        val decoded = netboot_profile_decode_sdn_v1(encoded).unwrap()
+        expect(decoded.name).to_equal("lab-linux-cache-b")
+        expect(decoded.cache_profile_ref).to_equal("verified-chunks-b")
+
+    it "builds deterministic plans and rejects architecture mismatch or missing disk":
+        val prof = BootProfileV1(
+            name: "lab-local-c",
+            mode: NetbootModeV1.InstallLocal,
+            os_image_ref: "lab-linux-r1",
+            boot_server_ref: "lab-boot",
+            host_ref: "lab-guest-a",
+            target_disk_ref: "inventory:lab-guest-a:ssd0",
+            state_volume_ref: "",
+            cache_profile_ref: "",
+            disk_write_policy: DiskWritePolicyV1.ExplicitApproval,
+            boot_after: "local_disk",
+            root_overlay: "",
+            cache_missing: "",
+            post_boot_package_lock: "",
+            state_policy: "preserve_unless_explicit"
+        )
+        val plan = netboot_build_plan_v1(prof, _sample_host("inventory:lab-guest-a:ssd0"), _sample_image(NetbootArchV1.X86_64Uefi)).unwrap()
+        expect(plan.requires_approval).to_equal(true)
+        expect(plan.risk_class).to_equal("destructive_disk")
+        expect(plan.plan_digest.len()).to_equal(64)
+        expect(netboot_build_plan_v1(prof, _sample_host("inventory:other:ssd0"), _sample_image(NetbootArchV1.X86_64Uefi)).is_err()).to_equal(true)
+        expect(netboot_build_plan_v1(prof, _sample_host("inventory:lab-guest-a:ssd0"), _sample_image(NetbootArchV1.Arm64Uefi)).is_err()).to_equal(true)
+
+    it "rejects bad cache eviction thresholds and non-positive fencing epoch":
+        val bad_cache = CacheProfileV1(
+            cache_id: "c1",
+            device_id: "wwn-0x1234",
+            max_bytes: 1024,
+            chunk_size: 256,
+            mode: "read_through",
+            offline_policy: "fallback",
+            evict_high_pct: 60,
+            evict_low_pct: 80
+        )
+        expect(netboot_validate_cache_profile_v1(bad_cache).is_err()).to_equal(true)
+        val bad_vol = HostVolumeV1(
+            volume_id: "v1",
+            host_id: "lab-guest-a",
+            backing_image_ref: "lab-linux-r1",
+            fencing_epoch: 0,
+            active_writer: "",
+            capacity_bytes: 4096,
+            acl_initiator: "",
+            persistence_policy: "preserve"
+        )
+        expect(netboot_validate_volume_v1(bad_vol).is_err()).to_equal(true)

@@ -1,0 +1,308 @@
+# Live Pure-Simple UDP TFTP server/client, ProxyDHCP/DHCPv4 responder,
+# Wake-on-LAN sender, and verified HTTP 206 chunk-range reader with
+# disposable SSD cache fallback.
+
+use std.nogc_sync_mut.io.udp.UdpSocket
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read_regular_no_follow_bounded_bytes}
+use std.common.contracts.orchestration.netboot_tftp_v1.{
+    TftpPacketV1, TftpOptionV1, TFTP_DEFAULT_BLKSIZE_V1,
+    TFTP_ERR_FILE_NOT_FOUND_V1, TFTP_ERR_ACCESS_VIOLATION_V1,
+    TFTP_ERR_OPTION_NEGOTIATION_V1,
+    tftp_parse_packet_v1, tftp_encode_packet_v1,
+    tftp_negotiate_options_v1, tftp_slice_data_block_v1
+}
+use std.common.contracts.orchestration.netboot_dhcp_pxe_v1.{
+    DhcpServerConfigV1, DhcpPacketV1,
+    dhcp_parse_packet_v1, dhcp_encode_packet_v1, dhcp_build_reply_v1,
+    dhcp_option_msg_type_v1, dhcp_option_client_arch_v1
+}
+use std.common.contracts.orchestration.netboot_ipxe_http_v1.{
+    ChunkManifestV1, HttpRangeResponseCheckV1,
+    netboot_chunk_range_request_v1, netboot_chunk_verify_http_206_v1,
+    netboot_wol_magic_packet_v1
+}
+use std.nogc_sync_mut.orchestration.netboot_store_v1.{
+    CacheLookupV1, netboot_store_cache_read_verified_v1, netboot_store_cache_put_v1
+}
+
+pub struct TftpServeEventV1:
+    kind: text
+    filename: text
+    peer_addr: text
+    bytes_sent: i64
+    blksize: i64
+
+pub struct DhcpServeEventV1:
+    kind: text
+    peer_addr: text
+    xid: i64
+    arch_code: i64
+    bootfile: text
+
+pub struct ChunkFetchResultV1:
+    source: text
+    bytes: [u8]
+    origin_bytes: i64
+    cache_bytes: i64
+
+fn _send_tftp_error(sock: UdpSocket, peer: text, code: i64, msg: text):
+    val pkt = TftpPacketV1.Error(code: code, message: msg)
+    if val encoded = tftp_encode_packet_v1(pkt).ok():
+        val _ = sock.send_to(encoded, peer)
+
+pub fn netboot_tftp_serve_once_v1(
+    sock: UdpSocket,
+    root_dir: text,
+    max_read_bytes: i64
+) -> Result<TftpServeEventV1, text>:
+    val recv_res = sock.recv_from(2048)
+    val datagram = match recv_res:
+        Ok(d): d
+        Err(e): return Err("tftp recv failed: {e.message}")
+    val raw = datagram.0
+    val peer = datagram.1
+    val parsed = tftp_parse_packet_v1(raw)
+    match parsed:
+        Err(e):
+            _send_tftp_error(sock, peer, TFTP_ERR_ACCESS_VIOLATION_V1, e)
+            Ok(TftpServeEventV1(kind: "rejected", filename: "", peer_addr: peer, bytes_sent: 0, blksize: TFTP_DEFAULT_BLKSIZE_V1))
+        Ok(pkt):
+            match pkt:
+                TftpPacketV1.Wrq(filename, mode):
+                    _send_tftp_error(sock, peer, TFTP_ERR_ACCESS_VIOLATION_V1, "WRQ disabled: read-only boot server")
+                    Ok(TftpServeEventV1(kind: "wrq_rejected", filename: filename, peer_addr: peer, bytes_sent: 0, blksize: TFTP_DEFAULT_BLKSIZE_V1))
+                TftpPacketV1.Rrq(filename, mode, options):
+                    val path = root_dir + "/netboot/boot/" + filename
+                    if not file_exists(path):
+                        _send_tftp_error(sock, peer, TFTP_ERR_FILE_NOT_FOUND_V1, "file not found")
+                        return Ok(TftpServeEventV1(kind: "not_found", filename: filename, peer_addr: peer, bytes_sent: 0, blksize: TFTP_DEFAULT_BLKSIZE_V1))
+                    val data = file_read_regular_no_follow_bounded_bytes(path, max_read_bytes)?
+                    val file_len = data.len() as i64
+                    val neg = match tftp_negotiate_options_v1(options, file_len):
+                        Ok(n): n
+                        Err(e):
+                            _send_tftp_error(sock, peer, TFTP_ERR_OPTION_NEGOTIATION_V1, e)
+                            return Ok(TftpServeEventV1(kind: "option_error", filename: filename, peer_addr: peer, bytes_sent: 0, blksize: TFTP_DEFAULT_BLKSIZE_V1))
+                    if neg.accepted_options.len() > 0:
+                        val oack = tftp_encode_packet_v1(TftpPacketV1.Oack(options: neg.accepted_options))?
+                        match sock.send_to(oack, peer):
+                            Ok(_): ()
+                            Err(e): return Err("tftp oack send failed: {e.message}")
+                        val ack0 = sock.recv_from(2048)
+                        match ack0:
+                            Ok(pair):
+                                val p0 = tftp_parse_packet_v1(pair.0)?
+                                match p0:
+                                    TftpPacketV1.Ack(block):
+                                        if block != 0:
+                                            return Err("expected ACK(0) after OACK, got {block}")
+                                    _:
+                                        return Err("expected ACK(0) after OACK")
+                            Err(e): return Err("tftp ACK(0) timeout: {e.message}")
+                    var block_num: i64 = 1
+                    var total_sent: i64 = 0
+                    var done = false
+                    var max_blocks: i64 = (file_len / neg.blksize) + 2
+                    while not done and max_blocks > 0:
+                        val dpkt = tftp_slice_data_block_v1(data, block_num, neg.blksize)?
+                        val payload_len = match dpkt:
+                            TftpPacketV1.Data(b, pl): pl.len() as i64
+                            _: 0
+                        val encoded = tftp_encode_packet_v1(dpkt)?
+                        match sock.send_to(encoded, peer):
+                            Ok(_): ()
+                            Err(e): return Err("tftp data send failed: {e.message}")
+                        val ack_res = sock.recv_from(2048)
+                        match ack_res:
+                            Ok(pair):
+                                val ap = tftp_parse_packet_v1(pair.0)?
+                                match ap:
+                                    TftpPacketV1.Ack(ab):
+                                        if ab != block_num:
+                                            return Err("unexpected TFTP ACK block {ab}, expected {block_num}")
+                                    _:
+                                        return Err("expected TFTP ACK")
+                            Err(e): return Err("tftp ACK timeout: {e.message}")
+                        total_sent = total_sent + payload_len
+                        if payload_len < neg.blksize:
+                            done = true
+                        block_num = block_num + 1
+                        max_blocks = max_blocks - 1
+                    Ok(TftpServeEventV1(kind: "served", filename: filename, peer_addr: peer, bytes_sent: total_sent, blksize: neg.blksize))
+                _:
+                    Ok(TftpServeEventV1(kind: "ignored", filename: "", peer_addr: peer, bytes_sent: 0, blksize: TFTP_DEFAULT_BLKSIZE_V1))
+
+pub fn netboot_tftp_serve_bounded_v1(
+    bind_addr: text,
+    root_dir: text,
+    max_requests: i64,
+    timeout_ms: i64
+) -> Result<[TftpServeEventV1], text>:
+    if max_requests <= 0 or timeout_ms <= 0:
+        return Err("max_requests and timeout_ms must be positive")
+    var sock = match UdpSocket.bind(bind_addr):
+        Ok(s): s
+        Err(e): return Err("failed to bind TFTP UDP socket: {e.message}")
+    val _ = sock.set_read_timeout(Some(timeout_ms))
+    var events: [TftpServeEventV1] = []
+    var i: i64 = 0
+    while i < max_requests:
+        match netboot_tftp_serve_once_v1(sock, root_dir, 67108864):
+            Ok(ev): events.push(ev)
+            Err(e):
+                val _ = sock.close()
+                return Err(e)
+        i = i + 1
+    val _ = sock.close()
+    Ok(events)
+
+pub fn netboot_tftp_client_fetch_v1(
+    server_addr: text,
+    filename: text,
+    req_blksize: i64,
+    timeout_ms: i64
+) -> Result<([u8], i64), text>:
+    var sock = match UdpSocket.bind("127.0.0.1:0"):
+        Ok(s): s
+        Err(e): return Err("client udp bind failed: {e.message}")
+    val _ = sock.set_read_timeout(Some(timeout_ms))
+    var opts: [TftpOptionV1] = []
+    if req_blksize > 0:
+        opts.push(TftpOptionV1(name: "blksize", value: "{req_blksize}"))
+        opts.push(TftpOptionV1(name: "tsize", value: "0"))
+    val rrq_bytes = tftp_encode_packet_v1(TftpPacketV1.Rrq(filename: filename, mode: "octet", options: opts))?
+    match sock.send_to(rrq_bytes, server_addr):
+        Ok(_): ()
+        Err(e):
+            val _ = sock.close()
+            return Err("tftp RRQ send failed: {e.message}")
+    var blksize: i64 = TFTP_DEFAULT_BLKSIZE_V1
+    var out: [u8] = []
+    var done = false
+    var steps: i64 = 0
+    while not done and steps < 65536:
+        val pair = match sock.recv_from(65535):
+            Ok(p): p
+            Err(e):
+                val _ = sock.close()
+                return Err("tftp client recv failed: {e.message}")
+        val pkt = match tftp_parse_packet_v1(pair.0):
+            Ok(p): p
+            Err(e):
+                val _ = sock.close()
+                return Err(e)
+        match pkt:
+            TftpPacketV1.Oack(ack_opts):
+                for opt in ack_opts:
+                    if opt.name == "blksize":
+                        val bs = opt.value.bytes()
+                        var acc: i64 = 0
+                        var k: i64 = 0
+                        while k < (bs.len() as i64):
+                            acc = acc * 10 + ((bs[k] as i64) - 48)
+                            k = k + 1
+                        blksize = acc
+                val ack0 = tftp_encode_packet_v1(TftpPacketV1.Ack(block: 0))?
+                val _ = sock.send_to(ack0, pair.1)
+            TftpPacketV1.Data(block, payload):
+                var j: i64 = 0
+                while j < (payload.len() as i64):
+                    out.push(payload[j])
+                    j = j + 1
+                val ack = tftp_encode_packet_v1(TftpPacketV1.Ack(block: block))?
+                val _ = sock.send_to(ack, pair.1)
+                if (payload.len() as i64) < blksize:
+                    done = true
+            TftpPacketV1.Error(code, msg):
+                val _ = sock.close()
+                return Err("tftp server error {code}: {msg}")
+            _:
+                val _ = sock.close()
+                return Err("unexpected TFTP response packet")
+        steps = steps + 1
+    val _ = sock.close()
+    Ok((out, blksize))
+
+pub fn netboot_dhcp_serve_once_v1(
+    sock: UdpSocket,
+    cfg: DhcpServerConfigV1,
+    proxy_dhcp: bool
+) -> Result<DhcpServeEventV1, text>:
+    val pair = match sock.recv_from(1500):
+        Ok(p): p
+        Err(e): return Err("dhcp recv failed: {e.message}")
+    val req = dhcp_parse_packet_v1(pair.0)?
+    val reply = dhcp_build_reply_v1(req, cfg, proxy_dhcp)?
+    val encoded = dhcp_encode_packet_v1(reply)?
+    match sock.send_to(encoded, pair.1):
+        Ok(_): ()
+        Err(e): return Err("dhcp reply send failed: {e.message}")
+    val arch = match dhcp_option_client_arch_v1(req):
+        Some(a): a
+        None: -1
+    val mt = match dhcp_option_msg_type_v1(reply):
+        Some(m): m
+        None: 0
+    val kind = if mt == 2: "offer" elif mt == 5: "ack" else: "reply"
+    Ok(DhcpServeEventV1(kind: kind, peer_addr: pair.1, xid: req.xid, arch_code: arch, bootfile: reply.file))
+
+pub fn netboot_dhcp_serve_bounded_v1(
+    bind_addr: text,
+    cfg: DhcpServerConfigV1,
+    proxy_dhcp: bool,
+    max_requests: i64,
+    timeout_ms: i64
+) -> Result<[DhcpServeEventV1], text>:
+    if max_requests <= 0 or timeout_ms <= 0:
+        return Err("max_requests and timeout_ms must be positive")
+    var sock = match UdpSocket.bind(bind_addr):
+        Ok(s): s
+        Err(e): return Err("failed to bind DHCP UDP socket: {e.message}")
+    val _ = sock.set_read_timeout(Some(timeout_ms))
+    var events: [DhcpServeEventV1] = []
+    var i: i64 = 0
+    while i < max_requests:
+        match netboot_dhcp_serve_once_v1(sock, cfg, proxy_dhcp):
+            Ok(ev): events.push(ev)
+            Err(e):
+                val _ = sock.close()
+                return Err(e)
+        i = i + 1
+    val _ = sock.close()
+    Ok(events)
+
+pub fn netboot_wol_send_v1(mac: text, dest_addr: text) -> Result<i64, text>:
+    val pkt = netboot_wol_magic_packet_v1(mac)?
+    var sock = match UdpSocket.bind("0.0.0.0:0"):
+        Ok(s): s
+        Err(e): return Err("wol udp bind failed: {e.message}")
+    val _ = sock.set_broadcast(true)
+    val sent = match sock.send_to(pkt, dest_addr):
+        Ok(n): n
+        Err(e):
+            val _ = sock.close()
+            return Err("wol send failed: {e.message}")
+    val _ = sock.close()
+    Ok(sent)
+
+pub fn netboot_fetch_chunk_with_cache_v1(
+    root: text,
+    cache_id: text,
+    manifest: ChunkManifestV1,
+    chunk_index: i64,
+    origin_resp: HttpRangeResponseCheckV1
+) -> Result<ChunkFetchResultV1, text>:
+    val req = netboot_chunk_range_request_v1(manifest, chunk_index)?
+    val chunk_key = manifest.image_id + "-" + req.expected_sha256
+    val lookup = netboot_store_cache_read_verified_v1(root, cache_id, chunk_key, req.expected_sha256, req.expected_length)?
+    match lookup:
+        CacheLookupV1.Hit(bytes):
+            Ok(ChunkFetchResultV1(source: "cache_hit", bytes: bytes, origin_bytes: 0, cache_bytes: bytes.len() as i64))
+        CacheLookupV1.Miss:
+            val verified = netboot_chunk_verify_http_206_v1(req, manifest, origin_resp)?
+            val _ = netboot_store_cache_put_v1(root, cache_id, chunk_key, verified, req.expected_sha256)
+            Ok(ChunkFetchResultV1(source: "origin_after_miss", bytes: verified, origin_bytes: verified.len() as i64, cache_bytes: 0))
+        CacheLookupV1.Quarantined(_):
+            val verified = netboot_chunk_verify_http_206_v1(req, manifest, origin_resp)?
+            val _ = netboot_store_cache_put_v1(root, cache_id, chunk_key, verified, req.expected_sha256)
+            Ok(ChunkFetchResultV1(source: "origin_after_quarantine", bytes: verified, origin_bytes: verified.len() as i64, cache_bytes: 0))

@@ -1,0 +1,406 @@
+# iPXE script generation, verified HTTP 206 chunk-range manifest/verifier,
+# Ubuntu NoCloud & FreeBSD bsdinstall config renderers, UEFI HTTP Boot response,
+# and Wake-on-LAN Magic Packet builder.
+# Pure contract module: no sockets, no filesystem mutations.
+
+use std.common.crypto.sha256.sha256_bytes
+use std.common.contracts.orchestration.netboot_profile_v1.{
+    BootProfileV1, OsImageV1, NetbootModeV1, NetbootArchV1,
+    NETBOOT_DEFAULT_CHUNK_SIZE_V1,
+    netboot_validate_boot_profile_v1, netboot_validate_image_v1,
+    netboot_has_control_chars_v1, netboot_safe_rel_path_v1,
+    netboot_stable_disk_id_valid_v1, netboot_mac_to_bytes_v1,
+    netboot_identifier_valid_v1
+}
+
+pub struct ChunkEntryV1:
+    index: i64
+    offset: i64
+    length: i64
+    sha256: text
+
+pub struct ChunkManifestV1:
+    image_id: text
+    object_digest: text
+    object_length: i64
+    chunk_size: i64
+    etag: text
+    chunks: [ChunkEntryV1]
+
+pub struct HttpRangeRequestV1:
+    start: i64
+    end_inclusive: i64
+    expected_length: i64
+    expected_sha256: text
+    if_range_etag: text
+    range_header: text
+
+pub struct HttpRangeResponseCheckV1:
+    status_code: i64
+    content_range: text
+    etag: text
+    body: [u8]
+
+pub struct NoCloudConfigV1:
+    instance_id: text
+    hostname: text
+    target_disk_serial: text
+    enrollment_url: text
+    authorized_ssh_pubkey: text
+    locale: text
+    keyboard_layout: text
+    timezone: text
+    package_lock_ref: text
+
+pub struct FreeBsdInstallConfigV1:
+    hostname: text
+    target_disk_serial: text
+    fs_type: text
+    distribution_sets: [text]
+    mirror_url: text
+    enrollment_url: text
+
+pub struct UefiHttpBootResponseV1:
+    status_code: i64
+    content_type: text
+    content_length: i64
+    etag: text
+    accept_ranges: text
+    location: text
+
+pub fn netboot_bytes_to_hex_v1(bytes: [u8]) -> text:
+    val hex = "0123456789abcdef"
+    var out = ""
+    var i: i64 = 0
+    while i < (bytes.len() as i64):
+        val v = bytes[i] as i64
+        val hi = (v >> 4) & 0x0f
+        val lo = v & 0x0f
+        out = out + hex.substring(hi, hi + 1) + hex.substring(lo, lo + 1)
+        i = i + 1
+    out
+
+pub fn netboot_sha256_bytes_hex_v1(data: [u8]) -> text:
+    netboot_bytes_to_hex_v1(sha256_bytes(data))
+
+fn _is_safe_url(u: text) -> bool:
+    if u.len() == 0 or u.len() > 512 or netboot_has_control_chars_v1(u):
+        return false
+    if u.contains(" ") or u.contains(";") or u.contains("|") or u.contains("`") or u.contains("$("):
+        return false
+    u.starts_with("http://") or u.starts_with("https://")
+
+fn _is_safe_cmdline_token(s: text) -> bool:
+    if netboot_has_control_chars_v1(s):
+        return false
+    if s.contains(";") or s.contains("|") or s.contains("`") or s.contains("&&") or s.contains("$("):
+        return false
+    true
+
+fn _yaml_quote(s: text) -> Result<text, text>:
+    if netboot_has_control_chars_v1(s):
+        return Err("control characters forbidden in YAML scalar")
+    val escaped = s.replace("\\", "\\\\").replace("\"", "\\\"")
+    Ok("\"" + escaped + "\"")
+
+fn _sh_single_quote(s: text) -> Result<text, text>:
+    if netboot_has_control_chars_v1(s):
+        return Err("control characters forbidden in shell config scalar")
+    val escaped = s.replace("'", "'\\''")
+    Ok("'" + escaped + "'")
+
+# ============================================================================
+# #!ipxe Script Generator (Linux + SimpleOS)
+# ============================================================================
+
+pub fn netboot_ipxe_script_generate_v1(
+    profile: BootProfileV1,
+    image: OsImageV1,
+    server_base_url: text,
+    kernel_path: text,
+    initrd_path: text,
+    cmdline_extra: text
+) -> Result<text, text>:
+    netboot_validate_boot_profile_v1(profile)?
+    netboot_validate_image_v1(image)?
+    if not _is_safe_url(server_base_url):
+        return Err("unsafe or invalid server_base_url: {server_base_url}")
+    if not netboot_safe_rel_path_v1(kernel_path):
+        return Err("unsafe kernel_path: {kernel_path}")
+    if initrd_path != "" and not netboot_safe_rel_path_v1(initrd_path):
+        return Err("unsafe initrd_path: {initrd_path}")
+    if not _is_safe_cmdline_token(cmdline_extra):
+        return Err("unsafe cmdline_extra rejected")
+    if cmdline_extra.contains("password=") or cmdline_extra.contains("secret=") or cmdline_extra.contains("token="):
+        return Err("secrets forbidden in iPXE kernel cmdline")
+    val base = if server_base_url.ends_with("/"): server_base_url else: server_base_url + "/"
+    val is_simpleos = match image.arch:
+        NetbootArchV1.SimpleOsX86_64: true
+        NetbootArchV1.SimpleOsArm64: true
+        NetbootArchV1.SimpleOsRiscv64: true
+        _: false
+    var lines: [text] = [
+        "#!ipxe",
+        "set base " + base,
+        "set profile " + profile.name,
+        "set image_digest " + image.digest_sha256,
+        "imgfree"
+    ]
+    if is_simpleos:
+        lines.push("echo Booting SimpleOS profile " + profile.name)
+        lines.push("kernel ${base}" + kernel_path + " simpleos.profile=" + profile.name + " simpleos.image_sha256=" + image.digest_sha256)
+        if initrd_path != "":
+            lines.push("initrd ${base}" + initrd_path)
+        lines.push("boot")
+    else:
+        var cmdline = "simple.netboot.profile=" + profile.name + " simple.netboot.image_sha256=" + image.digest_sha256
+        match profile.mode:
+            NetbootModeV1.DisklessImage:
+                cmdline = cmdline + " simple.netboot.mode=diskless simple.state_vol=" + profile.state_volume_ref
+            NetbootModeV1.DisklessCachedImage:
+                cmdline = cmdline + " simple.netboot.mode=diskless_cached simple.state_vol=" + profile.state_volume_ref + " simple.cache_profile=" + profile.cache_profile_ref
+            NetbootModeV1.RescueDiscovery:
+                cmdline = cmdline + " simple.netboot.mode=rescue"
+            NetbootModeV1.InstallLocal:
+                cmdline = cmdline + " simple.netboot.mode=install_local"
+            NetbootModeV1.LocalSeededCached:
+                cmdline = cmdline + " simple.netboot.mode=local_seeded_cached simple.cache_profile=" + profile.cache_profile_ref
+            NetbootModeV1.RemoteSanBoot:
+                cmdline = cmdline + " simple.netboot.mode=remote_san_boot simple.state_vol=" + profile.state_volume_ref
+            NetbootModeV1.RemoteBlockCache:
+                cmdline = cmdline + " simple.netboot.mode=remote_block_cache simple.state_vol=" + profile.state_volume_ref + " simple.cache_profile=" + profile.cache_profile_ref
+        if cmdline_extra != "":
+            cmdline = cmdline + " " + cmdline_extra
+        lines.push("echo Booting " + image.os_family + " " + image.release + " (" + profile.name + ")")
+        lines.push("kernel ${base}" + kernel_path + " " + cmdline)
+        if initrd_path != "":
+            lines.push("initrd ${base}" + initrd_path)
+        lines.push("boot")
+    Ok(lines.join("\n") + "\n")
+
+# ============================================================================
+# Verified HTTP 206 Chunk-Range Contract (Plan 3 §13.3)
+# ============================================================================
+
+pub fn netboot_chunk_manifest_build_v1(
+    image_id: text,
+    data: [u8],
+    chunk_size: i64,
+    etag: text
+) -> Result<ChunkManifestV1, text>:
+    if not netboot_identifier_valid_v1(image_id):
+        return Err("invalid image_id for chunk manifest")
+    val cs = if chunk_size == 0: NETBOOT_DEFAULT_CHUNK_SIZE_V1 else: chunk_size
+    if cs <= 0:
+        return Err("chunk_size must be positive")
+    val total = data.len() as i64
+    if total <= 0:
+        return Err("cannot build chunk manifest for empty image")
+    if netboot_has_control_chars_v1(etag):
+        return Err("invalid etag")
+    var chunks: [ChunkEntryV1] = []
+    var offset: i64 = 0
+    var idx: i64 = 0
+    while offset < total:
+        val remaining = total - offset
+        val length = if remaining < cs: remaining else: cs
+        var slice: [u8] = []
+        var j: i64 = 0
+        while j < length:
+            slice.push(data[offset + j])
+            j = j + 1
+        chunks.push(ChunkEntryV1(
+            index: idx,
+            offset: offset,
+            length: length,
+            sha256: netboot_sha256_bytes_hex_v1(slice)
+        ))
+        offset = offset + length
+        idx = idx + 1
+    Ok(ChunkManifestV1(
+        image_id: image_id,
+        object_digest: netboot_sha256_bytes_hex_v1(data),
+        object_length: total,
+        chunk_size: cs,
+        etag: etag,
+        chunks: chunks
+    ))
+
+pub fn netboot_chunk_range_request_v1(
+    manifest: ChunkManifestV1,
+    chunk_index: i64
+) -> Result<HttpRangeRequestV1, text>:
+    if chunk_index < 0 or chunk_index >= (manifest.chunks.len() as i64):
+        return Err("chunk_index out of bounds: {chunk_index}")
+    if manifest.chunk_size <= 0 or manifest.object_length <= 0:
+        return Err("invalid manifest geometry")
+    # Checked offset arithmetic: prevent overflow.
+    val max_i64: i64 = 9223372036854775807
+    if chunk_index > max_i64 / manifest.chunk_size:
+        return Err("chunk offset arithmetic overflow")
+    val start = chunk_index * manifest.chunk_size
+    if start >= manifest.object_length:
+        return Err("chunk start beyond object length")
+    val remaining = manifest.object_length - start
+    val expected_len = if remaining < manifest.chunk_size: remaining else: manifest.chunk_size
+    val end_inclusive = start + expected_len - 1
+    val entry = manifest.chunks[chunk_index]
+    if entry.offset != start or entry.length != expected_len:
+        return Err("manifest chunk geometry mismatch at index {chunk_index}")
+    Ok(HttpRangeRequestV1(
+        start: start,
+        end_inclusive: end_inclusive,
+        expected_length: expected_len,
+        expected_sha256: entry.sha256,
+        if_range_etag: manifest.etag,
+        range_header: "bytes={start}-{end_inclusive}"
+    ))
+
+pub fn netboot_chunk_verify_http_206_v1(
+    req: HttpRangeRequestV1,
+    manifest: ChunkManifestV1,
+    resp: HttpRangeResponseCheckV1
+) -> Result<[u8], text>:
+    if resp.status_code == 200:
+        return Err("HTTP 200 full-object response rejected for bounded chunk range request")
+    if resp.status_code == 412:
+        return Err("HTTP 412 precondition failed: pinned release validator changed")
+    if resp.status_code == 416:
+        return Err("HTTP 416 range not satisfiable: revalidate pinned manifest")
+    if resp.status_code != 206:
+        return Err("expected HTTP 206 Partial Content, got {resp.status_code}")
+    val expected_cr = "bytes {req.start}-{req.end_inclusive}/{manifest.object_length}"
+    if resp.content_range != expected_cr:
+        return Err("Content-Range mismatch: got '{resp.content_range}', expected '{expected_cr}'")
+    if req.if_range_etag != "" and resp.etag != req.if_range_etag:
+        return Err("ETag validator mismatch: cross-generation splice rejected")
+    if (resp.body.len() as i64) != req.expected_length:
+        return Err("chunk body length mismatch: got {resp.body.len()}, expected {req.expected_length}")
+    val actual_sha = netboot_sha256_bytes_hex_v1(resp.body)
+    if actual_sha != req.expected_sha256:
+        return Err("chunk SHA-256 verification failed")
+    Ok(resp.body)
+
+# ============================================================================
+# Ubuntu NoCloud & FreeBSD bsdinstall Renderers (Plan 3 §15)
+# ============================================================================
+
+pub fn netboot_nocloud_render_v1(cfg: NoCloudConfigV1) -> Result<(text, text), text>:
+    if not netboot_identifier_valid_v1(cfg.instance_id):
+        return Err("invalid NoCloud instance_id")
+    if not netboot_identifier_valid_v1(cfg.hostname):
+        return Err("invalid NoCloud hostname")
+    if not netboot_stable_disk_id_valid_v1(cfg.target_disk_serial):
+        return Err("NoCloud requires stable disk identity: {cfg.target_disk_serial}")
+    if not _is_safe_url(cfg.enrollment_url):
+        return Err("unsafe NoCloud enrollment_url")
+    if cfg.authorized_ssh_pubkey != "" and (netboot_has_control_chars_v1(cfg.authorized_ssh_pubkey) or cfg.authorized_ssh_pubkey.contains("\n")):
+        return Err("invalid SSH public key")
+    val locale = if cfg.locale == "": "en_US.UTF-8" else: cfg.locale
+    val kb = if cfg.keyboard_layout == "": "us" else: cfg.keyboard_layout
+    val tz = if cfg.timezone == "": "UTC" else: cfg.timezone
+    val q_host = _yaml_quote(cfg.hostname)?
+    val q_disk = _yaml_quote(cfg.target_disk_serial)?
+    val q_locale = _yaml_quote(locale)?
+    val q_kb = _yaml_quote(kb)?
+    val q_tz = _yaml_quote(tz)?
+    val q_enroll = _yaml_quote(cfg.enrollment_url)?
+    val q_inst = _yaml_quote(cfg.instance_id)?
+    var user_lines: [text] = [
+        "#cloud-config",
+        "autoinstall:",
+        "  version: 1",
+        "  locale: " + q_locale,
+        "  keyboard:",
+        "    layout: " + q_kb,
+        "  timezone: " + q_tz,
+        "  identity:",
+        "    hostname: " + q_host,
+        "  storage:",
+        "    match:",
+        "      serial: " + q_disk,
+        "    layout:",
+        "      name: direct",
+        "  user-data:",
+        "    simple_enrollment_url: " + q_enroll
+    ]
+    if cfg.authorized_ssh_pubkey != "":
+        val q_key = _yaml_quote(cfg.authorized_ssh_pubkey)?
+        user_lines.push("  ssh:")
+        user_lines.push("    install-server: true")
+        user_lines.push("    authorized-keys:")
+        user_lines.push("      - " + q_key)
+    if cfg.package_lock_ref != "":
+        if not netboot_safe_rel_path_v1(cfg.package_lock_ref):
+            return Err("unsafe package_lock_ref in NoCloud config")
+        user_lines.push("  simple_package_lock_ref: " + _yaml_quote(cfg.package_lock_ref)?)
+    val meta_data = "instance-id: " + q_inst + "\nlocal-hostname: " + q_host + "\n"
+    Ok((user_lines.join("\n") + "\n", meta_data))
+
+pub fn netboot_freebsd_bsdinstall_render_v1(cfg: FreeBsdInstallConfigV1) -> Result<text, text>:
+    if not netboot_identifier_valid_v1(cfg.hostname):
+        return Err("invalid FreeBSD hostname")
+    if not netboot_stable_disk_id_valid_v1(cfg.target_disk_serial):
+        return Err("FreeBSD bsdinstall requires stable disk identity")
+    if cfg.fs_type != "ufs" and cfg.fs_type != "zfs":
+        return Err("unsupported FreeBSD fs_type: {cfg.fs_type}")
+    if cfg.distribution_sets.len() == 0:
+        return Err("FreeBSD distribution_sets must be non-empty")
+    if not _is_safe_url(cfg.mirror_url) or not _is_safe_url(cfg.enrollment_url):
+        return Err("unsafe FreeBSD mirror or enrollment URL")
+    var safe_sets: [text] = []
+    for ds in cfg.distribution_sets:
+        if not netboot_safe_rel_path_v1(ds):
+            return Err("unsafe FreeBSD distribution set: {ds}")
+        safe_sets.push(ds)
+    val fs_var = if cfg.fs_type == "zfs": "ZFSBOOT_DISKS" else: "PARTITIONS"
+    val lines: [text] = [
+        "DISTRIBUTIONS=" + _sh_single_quote(safe_sets.join(" "))?,
+        "BSDINSTALL_DISTSITE=" + _sh_single_quote(cfg.mirror_url)?,
+        "SIMPLE_TARGET_DISK_ID=" + _sh_single_quote(cfg.target_disk_serial)?,
+        fs_var + "=" + _sh_single_quote(cfg.target_disk_serial)?,
+        "#!/bin/sh",
+        "sysrc hostname=" + _sh_single_quote(cfg.hostname)?,
+        "echo " + _sh_single_quote(cfg.enrollment_url)? + " > /etc/simple_enrollment_url"
+    ]
+    Ok(lines.join("\n") + "\n")
+
+# ============================================================================
+# UEFI HTTP Boot Response & Wake-on-LAN 102-byte Magic Packet
+# ============================================================================
+
+pub fn netboot_uefi_http_boot_response_v1(
+    location_url: text,
+    content_length: i64,
+    etag: text
+) -> Result<UefiHttpBootResponseV1, text>:
+    if not _is_safe_url(location_url):
+        return Err("unsafe UEFI HTTP Boot location URL")
+    if content_length < 0:
+        return Err("negative content_length")
+    if netboot_has_control_chars_v1(etag):
+        return Err("invalid etag")
+    Ok(UefiHttpBootResponseV1(
+        status_code: 200,
+        content_type: "application/efi",
+        content_length: content_length,
+        etag: etag,
+        accept_ranges: "bytes",
+        location: location_url
+    ))
+
+pub fn netboot_wol_magic_packet_v1(mac: text) -> Result<[u8], text>:
+    val mac_bytes = netboot_mac_to_bytes_v1(mac)?
+    var pkt: [u8] = []
+    var i: i64 = 0
+    while i < 6:
+        pkt.push(0xffu8)
+        i = i + 1
+    var rep: i64 = 0
+    while rep < 16:
+        var j: i64 = 0
+        while j < 6:
+            pkt.push(mac_bytes[j])
+            j = j + 1
+        rep = rep + 1
+    Ok(pkt)
