@@ -1,0 +1,117 @@
+# @cover src/compiler/50.mir/_MirLowering/provider_globals.spl
+# @cover src/compiler/50.mir/_MirLowering/module_lowering.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention for imported untyped module dictionary globals
+
+Verifies native cross-module reads of unannotated dict globals across multiple
+key/value types (`text -> i64`, `text -> text`, `text -> f64`, `i64 -> text`,
+`text -> bool`, function-call initialized dict, and `.has()` / `.len()` / `.get()`).
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
+use test.helpers.native_program_run.{native_program_options, native_ir_output}
+
+fn run_two_module_dict_prev(lib_src: text, main_src: text, name: text) -> text:
+    val sources = [
+        SourceFile(path: "dictlib.spl", content: lib_src, module_name: "dictlib"),
+        SourceFile(path: "dictmain.spl", content: main_src, module_name: "dictmain")
+    ]
+    var modules: Dict<text, ParserModule> = {}
+    for file in sources:
+        modules[file.module_name] = parse_full_frontend(file.content, file.path, file.module_name, Logger(level: 0))
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowered: Dict<text, HirModule> = {}
+    for file in sources:
+        var hl = hirlowering_for_module(file.path, surfaces)
+        lowered[file.module_name] = hl.lower_parser_module_unstub(modules[file.module_name], file.module_name == "dictmain")
+        for err in hl.errors:
+            if not err.message.starts_with("[W-"):
+                return "hir(" + file.module_name + "): " + err.message
+    val lib_hir = lowered["dictlib"]
+    val main_hir = lowered["dictmain"]
+    var ml_lib = MirLowering.new(lib_hir.symbols)
+    ml_lib.use_release_passes(driver_mir_release_passes(native_program_options()))
+    ml_lib.prescan_module_struct_names(lowered, "dictlib")
+    ml_lib.prescan_module_struct_names(lowered, "dictmain")
+    val mir_lib = ml_lib.lower_module(lib_hir, [main_hir], false)
+    for err in ml_lib.errors:
+        if not err.message.contains("(warning under profile"):
+            return "mir(dictlib): " + err.message
+    var ml_main = MirLowering.new(main_hir.symbols)
+    ml_main.use_release_passes(driver_mir_release_passes(native_program_options()))
+    ml_main.prescan_module_struct_names(lowered, "dictlib")
+    ml_main.prescan_module_struct_names(lowered, "dictmain")
+    val mir_main = ml_main.lower_module(main_hir, [lib_hir], true)
+    for err in ml_main.errors:
+        if not err.message.contains("(warning under profile"):
+            return "mir(dictmain): " + err.message
+    var llvm_lib = MirToLlvm.create("dictlib", CodegenTarget.Host, None)
+    val ir_lib = llvm_lib.translate_module(mir_lib)
+    if llvm_lib.codegen_errors.len() > 0:
+        return "llvm(dictlib): " + llvm_lib.codegen_errors[0]
+    var llvm_main = MirToLlvm.create("dictmain", CodegenTarget.Host, None)
+    val ir_main = llvm_main.translate_module(mir_main)
+    if llvm_main.codegen_errors.len() > 0:
+        return "llvm(dictmain): " + llvm_main.codegen_errors[0]
+    native_ir_output([ir_lib, ir_main], name)
+
+describe "Imported dict global without declared type, native prevention":
+    if host_os() != "linux":
+        skip("preserves dict provenance for diverse value and key types", "the link line uses Linux linker flags")
+    else:
+        it "reads text, float, bool, int-key, nested, multi-entry, and call-initialized untyped dict globals plus local empty dict":
+            step("Run multi-module native test across diverse untyped dict globals and local empty dict")
+            val lib_src = """pub var STR_MAP = {"k": "hello"}
+pub var FLT_MAP = {"x": 2.5}
+pub var INT_MAP = {7: "seven"}
+pub var BOOL_MAP = {"ok": true}
+pub var MULTI = {"a": 10, "b": 20}
+pub var NESTED = {"a": {"b": 42}}
+fn make_scores() -> Dict<text, i64>:
+    {"p": 42}
+pub var CALL_MAP = make_scores()
+
+pub fn update_all():
+    STR_MAP = {"k": "world"}
+    FLT_MAP = {"x": 7.5}
+    INT_MAP = {7: "updated"}
+"""
+            val main_src = r"""use dictlib.{STR_MAP, FLT_MAP, INT_MAP, BOOL_MAP, MULTI, NESTED, CALL_MAP, update_all}
+var EMPTY = {}
+fn main():
+    EMPTY["a"] = 9
+    val empty_val = EMPTY["a"]
+    val before = STR_MAP["k"]
+    update_all()
+    val s = STR_MAP["k"]
+    val f = FLT_MAP["x"]
+    val i = INT_MAP[7]
+    val b = BOOL_MAP["ok"]
+    val c = CALL_MAP["p"]
+    val h = CALL_MAP.has("p")
+    val n = CALL_MAP.len()
+    val m = MULTI["a"] + MULTI["b"]
+    val inner = NESTED["a"]
+    val nv = inner["b"]
+    print "{before}|{s}|{f}|{i}|{b}|{c}|{h}|{n}|{m}|{nv}|{empty_val}"
+"""
+            expect(run_two_module_dict_prev(lib_src, main_src, "imported_dict_no_type_prev")).to_equal(
+                "hello|world|7.5|updated|true|42|true|1|30|42|9\n"
+            )

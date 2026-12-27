@@ -1,0 +1,116 @@
+# @cover src/compiler/20.hir/module_initialization_order.spl
+# @cover src/compiler/50.mir/_MirLowering/module_lowering.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Module initializer ordering through methods, callbacks, and function cycles
+
+Reproducer for `native_module_value_method_reads_later_value_2026-12-24`:
+1. `val TOTAL = COUNTER.total()` before `val LATE = [4, 5]` prints `3` natively.
+2. Foreign callback `apply_cb(read_late)` before `val LATE = [4, 5]` prints `3` natively.
+3. Cycle through a function (`val P = f()` where `f` reads `Q`, `val Q = P + 1`)
+   is rejected with a compile error natively instead of printing `0 1`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.driver.driver_mir_target.{driver_mir_release_passes}
+use test.helpers.native_program_run.{native_program_output, native_program_options, native_ir_output}
+
+fn run_two_mod_init(lib_src: text, main_src: text, name: text) -> text:
+    val sources = [
+        SourceFile(path: "cblib.spl", content: lib_src, module_name: "cblib"),
+        SourceFile(path: "cbmain.spl", content: main_src, module_name: "cbmain")
+    ]
+    var modules: Dict<text, ParserModule> = {}
+    for file in sources:
+        modules[file.module_name] = parse_full_frontend(file.content, file.path, file.module_name, Logger(level: 0))
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowered: Dict<text, HirModule> = {}
+    for file in sources:
+        var hl = hirlowering_for_module(file.path, surfaces)
+        lowered[file.module_name] = hl.lower_parser_module_unstub(modules[file.module_name], file.module_name == "cbmain")
+        for err in hl.errors:
+            if not err.message.starts_with("[W-"):
+                return "hir(" + file.module_name + "): " + err.message
+    val lib_hir = lowered["cblib"]
+    val main_hir = lowered["cbmain"]
+    var ml_lib = MirLowering.new(lib_hir.symbols)
+    ml_lib.use_release_passes(driver_mir_release_passes(native_program_options()))
+    ml_lib.prescan_module_struct_names(lowered, "cblib")
+    ml_lib.prescan_module_struct_names(lowered, "cbmain")
+    val mir_lib = ml_lib.lower_module(lib_hir, [main_hir], false)
+    for err in ml_lib.errors:
+        if not err.message.contains("(warning under profile"):
+            return "mir(cblib): " + err.message
+    var ml_main = MirLowering.new(main_hir.symbols)
+    ml_main.use_release_passes(driver_mir_release_passes(native_program_options()))
+    ml_main.prescan_module_struct_names(lowered, "cblib")
+    ml_main.prescan_module_struct_names(lowered, "cbmain")
+    val mir_main = ml_main.lower_module(main_hir, [lib_hir], true)
+    for err in ml_main.errors:
+        if not err.message.contains("(warning under profile"):
+            return "mir(cbmain): " + err.message
+    var llvm_lib = MirToLlvm.create("cblib", CodegenTarget.Host, None)
+    val ir_lib = llvm_lib.translate_module(mir_lib)
+    if llvm_lib.codegen_errors.len() > 0:
+        return "llvm(cblib): " + llvm_lib.codegen_errors[0]
+    var llvm_main = MirToLlvm.create("cbmain", CodegenTarget.Host, None)
+    val ir_main = llvm_main.translate_module(mir_main)
+    if llvm_main.codegen_errors.len() > 0:
+        return "llvm(cbmain): " + llvm_main.codegen_errors[0]
+    native_ir_output([ir_lib, ir_main], name)
+
+describe "Module value initializer ordering and cycle rejection, native repro":
+    if host_os() != "linux":
+        skip("orders method/callback reads and rejects function cycles", "the link line uses Linux linker flags")
+    else:
+        it "orders LATE before TOTAL for method call, foreign callback, and rejects cycle":
+            step("Case 0: method call reading later module value")
+            val case0 = r"""class Counter:
+    n: i64
+    fn total() -> i64: self.n + LATE.len()
+val COUNTER = Counter(n: 1)
+val TOTAL = COUNTER.total()
+val LATE = [4, 5]
+fn main():
+    print "{TOTAL}"
+"""
+            expect(native_program_output(case0, "modinit_method_repro")).to_equal("3\n")
+
+            step("Case 1: foreign function value calling back into this module")
+            val c1_lib = """pub fn apply_cb(cb: fn() -> i64) -> i64:
+    cb()
+"""
+            val c1_main = r"""use cblib.{apply_cb}
+fn read_late() -> i64:
+    1 + LATE.len()
+val TOTAL = apply_cb(read_late)
+val LATE = [4, 5]
+fn main():
+    print "{TOTAL}"
+"""
+            expect(run_two_mod_init(c1_lib, c1_main, "modinit_foreign_cb_repro")).to_equal("3\n")
+
+            step("Case 2: cycle through function is rejected as a compile error")
+            val case2 = r"""fn f() -> i64: Q
+val P = f()
+val Q = P + 1
+fn main():
+    print "{P} {Q}"
+"""
+            val out2 = native_program_output(case2, "modinit_fn_cycle_repro")
+            expect(out2).to_contain("need each other for their first value")

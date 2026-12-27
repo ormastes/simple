@@ -4,7 +4,7 @@ use lazy compiler.common.data.collection_site_alt_v1.{site_alt_i64_bool_open_v1,
 use compiler.common.cache_contract.mir_initializer_plan_v1.{MirInitializerStepV1, MirInitializerPlanV1}
 use compiler.common.gpu_target_metadata.{gpu_kernel_lowering_caps_none}
 use compiler.common.value_access.{rt_enum_discriminant}
-use compiler.hir.module_initialization_order.{module_initializers_by_need}
+use compiler.hir.module_initialization_order.{module_initializers_by_need, module_initializers_by_need_in_module, module_initializer_cycle_with_functions, module_initializer_cycle_in_module}
 use compiler.mir.canonical_type_symbol_id_v1.{canonical_type_symbol_id_v1, canonical_type_symbol_table_sorted_v1}
 use compiler.mir.struct_scalar_word_mask_v1.{mir_declared_scalar_word_mask_v1}
 use compiler.mir._MirLowering.verification_calls_v1.*
@@ -2867,24 +2867,38 @@ impl MirLowering:
 
     me hir_type_is_erased_dict_param_safe_v1(ty: HirType, symbols: SymbolTable) -> bool:
         """True when a parameter of an `#erased-dict-class` method can only
-        carry values compatible with the tagged RuntimeValue `T` ABI (concrete
-        plain values, bare `T`, `T?`, `[T]`, or `Dict<K, T>`). A function
-        is one when each `T` in its type is bare: a callback returns a concrete
-        raw `T?`."""
+        carry values compatible with the tagged RuntimeValue `T` ABI after the
+        call-site argument encoder runs (`encode_erased_dict_arg_v1`): concrete
+        plain values, bare `T`, `T?`, `[..]`, `Dict<K, ..>`, `Result<.., ..>`,
+        tuples, and generic structs/classes/enums whose `T` slots are encoded
+        on a copy at the call site. A function is one when each `T` in its type
+        is bare: a callback returns a concrete raw `T?`."""
         if self.hir_type_is_plainly_free_of_t_v1(ty, symbols): return true
         if self.hir_type_is_bare_type_param_v1(ty, symbols): return true
         match ty.kind:
             case HirTypeKind.Optional(inner):
-                return self.hir_type_is_bare_type_param_v1(inner, symbols) or self.hir_type_is_plainly_free_of_t_v1(inner, symbols)
+                return self.hir_type_is_erased_dict_param_safe_v1(inner, symbols)
             case HirTypeKind.Array(inner, _) | HirTypeKind.Slice(inner):
-                return self.hir_type_is_bare_type_param_v1(inner, symbols) or self.hir_type_is_plainly_free_of_t_v1(inner, symbols)
+                return self.hir_type_is_erased_dict_param_safe_v1(inner, symbols)
             case HirTypeKind.Dict(key, value):
-                return self.hir_type_is_plainly_free_of_t_v1(key, symbols) and (self.hir_type_is_bare_type_param_v1(value, symbols) or self.hir_type_is_plainly_free_of_t_v1(value, symbols))
-            case HirTypeKind.Named(dict_sym, dict_args):
-                if dict_args.len() == 2:
-                    if val dict_info = symbols.get_symbol_raw(dict_sym.id):
+                return self.hir_type_is_plainly_free_of_t_v1(key, symbols) and self.hir_type_is_erased_dict_param_safe_v1(value, symbols)
+            case HirTypeKind.Result(ok_ty, err_ty):
+                return self.hir_type_is_erased_dict_param_safe_v1(ok_ty, symbols) and self.hir_type_is_erased_dict_param_safe_v1(err_ty, symbols)
+            case HirTypeKind.Tuple(elems):
+                for elem in elems:
+                    if not self.hir_type_is_erased_dict_param_safe_v1(elem, symbols): return false
+                return true
+            case HirTypeKind.Named(sym, type_args):
+                if type_args.len() == 2:
+                    if val dict_info = symbols.get_symbol_raw(sym.id):
                         if dict_info.name == "Dict":
-                            return self.hir_type_is_plainly_free_of_t_v1(dict_args[0], symbols) and (self.hir_type_is_bare_type_param_v1(dict_args[1], symbols) or self.hir_type_is_plainly_free_of_t_v1(dict_args[1], symbols))
+                            return self.hir_type_is_plainly_free_of_t_v1(type_args[0], symbols) and self.hir_type_is_erased_dict_param_safe_v1(type_args[1], symbols)
+                if type_args.len() > 0:
+                    if val info = symbols.get_symbol_raw(sym.id):
+                        if info.kind == SymbolKind.Struct or info.kind == SymbolKind.Class or info.kind == SymbolKind.Enum:
+                            for arg_ty in type_args:
+                                if not self.hir_type_is_erased_dict_param_safe_v1(arg_ty, symbols): return false
+                            return true
                 return false
             case HirTypeKind.Function(params, ret, _):
                 for param in params + [ret]:
@@ -4226,7 +4240,7 @@ impl MirLowering:
             # after the accumulator reset so its init function is kept, and
             # before any body is lowered -- same order as the non-bootstrap
             # path. Bug mir_bootstrap_dict_global_no_binding_2026-10-25.
-            self.lower_runtime_module_initializers(module, bs_const_vals, 0)
+            self.lower_runtime_module_initializers(module, bs_const_vals, 0, providers)
             self.rsf_ensure_bootstrap_composites_v1(module)
             self.compute_fresh_struct_returns_v1(module)
             val bootstrap_function_values: [HirFunction] = module.functions.values()
@@ -4724,7 +4738,7 @@ impl MirLowering:
                 self.lower_static(const_pass)
                 coni = coni + 1
 
-            self.lower_runtime_module_initializers(module, const_vals)
+            self.lower_runtime_module_initializers(module, const_vals, -1, providers)
         # Order-independent pre-pass: walk every function body (read-only,
         # no MIR emitted) to seed struct_field_type_name from its real
         # construction sites BEFORE any function is actually lowered. See
@@ -4845,6 +4859,7 @@ impl MirLowering:
         self.array_lit_owned = {}
         self.array_release_inner_syms = {}
         self.array_overwrite_syms = {}
+        self.reset_array_field_overwrite_state_v1()
         self.push_copy_let_syms = {}
         self.push_chain_copy_depth = 0
         self.push_chain_copied = false
@@ -5347,8 +5362,8 @@ impl MirLowering:
         if sym_id >= 0:
             self.global_statics_by_id[sym_id] = lowered_static
 
-    me lower_runtime_module_initializers(module: HirModule, consts: [HirConst], bootstrap_module_index: i64 = -1):
-        self.lower_runtime_module_initializers_named(module.name, consts, bootstrap_module_index, module.functions.values())
+    me lower_runtime_module_initializers(module: HirModule, consts: [HirConst], bootstrap_module_index: i64 = -1, providers: [HirModule] = []):
+        self.lower_runtime_module_initializers_named(module.name, consts, bootstrap_module_index, module.functions.values(), Some(module), providers)
 
     me hir_const_is_function_slot(const_: HirConst) -> bool:
         """True for a module-level `var` whose initializer NAMES a top-level
@@ -5410,6 +5425,7 @@ impl MirLowering:
         match const_.value.kind:
             case DictLit(_, _, _): value_type = MirType.i64()
             case _: ()
+        self.register_local_dict_const_symbol_type_v1(const_)
         # The size of the literal is only the first size of the array: any
         # function of the module may shorten it, through a `val` name as well,
         # so a read must not take that size for a proof. HIR does not keep the
@@ -5457,10 +5473,11 @@ impl MirLowering:
         self.builder = value_builder
         Some(runtime_static)
 
-    me lower_runtime_module_initializers_named(module_name_raw: text, consts: [HirConst], bootstrap_module_index: i64 = -1, functions: [HirFunction] = []):
+    me lower_runtime_module_initializers_named(module_name_raw: text, consts: [HirConst], bootstrap_module_index: i64 = -1, functions: [HirFunction] = [], owner_module: HirModule? = None, providers: [HirModule] = []):
         # Bootstrap helpers invoke this entry before lower_function, and its
         # initializer bodies lower expressions directly.
         self.begin_expr_trace_session()
+        self.reset_array_field_overwrite_state_v1()
         val initializer_errors_before = self.errors.len()
         var unplanned_builder = self.builder
         var unplanned_module = unplanned_builder.module
@@ -5512,9 +5529,24 @@ impl MirLowering:
             script_builder.module = script_module
             self.builder = script_builder
             dynamic = startup
+        # Reject initializer cycles through functions/methods (and cross-module
+        # callbacks), matching direct name cycles (`module_initializer_cycle`).
+        val init_cycle = if val mod_val = owner_module:
+            module_initializer_cycle_in_module(dynamic, mod_val, providers)
+        else:
+            module_initializer_cycle_with_functions(dynamic, functions)
+        if val cycle = init_cycle:
+            if cycle.first.symbol.id == cycle.second.symbol.id:
+                self.error_fatal("the module value `{cycle.first.name}` needs itself for its first value", Some(cycle.first.span))
+            else:
+                self.error_fatal("the module values `{cycle.first.name}` and `{cycle.second.name}` need each other for their first value", Some(cycle.first.span))
         # Indices again, as in runtime_module_initializers_in_declaration_order.
+        val init_order = if val mod_val = owner_module:
+            module_initializers_by_need_in_module(dynamic, mod_val, providers)
+        else:
+            module_initializers_by_need(dynamic, functions)
         var by_need: [HirConst] = []
-        for position in module_initializers_by_need(dynamic, functions).positions:
+        for position in init_order.positions:
             val needed: HirConst = dynamic[position]
             by_need.push(needed)
         dynamic = by_need

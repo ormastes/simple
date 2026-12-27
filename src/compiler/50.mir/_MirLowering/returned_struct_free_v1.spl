@@ -59,6 +59,8 @@ fn mir_param_is_me_receiver_v1(fn_is_mutable: bool, fn_is_method: bool, fn_is_st
 fn rsf_buffer_only_layout_v1(layout: text) -> bool:
     layout == RSF_PRIM_LAYOUT_V1 or layout == RSF_TEXT_LAYOUT_V1
 var _rsf_last_copied_struct_inner_tree_v1: [i64] = []
+var _rsf_array_field_overwrite_allowed_v1: Dict<text, bool> = {}
+var _rsf_array_field_overwrite_revoked_v1: Dict<text, bool> = {}
 
 fn rsf_xmod_ret_key_v1(link_name: text) -> text:
     "@ret:{link_name}"
@@ -4269,6 +4271,9 @@ impl MirLowering:
                         if not self.rsf_array_elem_owned_in_def_v1(fn_def, elems[eli], layout, owned_place):
                             return false
                         eli = eli + 1
+                case HirExprKind.ArrayRepeat(_, _, _):
+                    if not rsf_buffer_only_layout_v1(layout):
+                        return false
                 case HirExprKind.Var(_) | HirExprKind.NamedVar(_, _):
                     if not self.rsf_pushed_leaf_local_ok_v1(fn_def, rsf_bare_symbol_v1(leaf), layout):
                         return false
@@ -4301,7 +4306,7 @@ impl MirLowering:
                     bad_links[link_name] = true
                     continue
                 var layout = self.rsf_array_value_elem_layout_v1(fn_def.return_type)
-                if layout == "" and self.rsf_array_prim_elem_v1(fn_def.return_type):
+                if layout == "" and (self.rsf_array_prim_elem_v1(fn_def.return_type) or self.hir_is_untyped_list_v1(fn_def.return_type)):
                     layout = RSF_PRIM_LAYOUT_V1
                 if layout == "" or not self.rsf_def_returns_fresh_array_v1(fn_def, layout):
                     bad_names[fn_def.name] = true
@@ -5437,6 +5442,366 @@ impl MirLowering:
         if local.id != value_local.id:
             self.emit_fresh_array_release_v1(local, false)
 
+    fn rsf_array_field_buffer_only_type_v1(ty: HirType) -> bool:
+        """True when a struct/class field holds a buffer-only array (`[i64]`,
+        `[u64]`, `[f64]`, `[u8]`, `[bool]`, `[char]`, `[text]`, or `list`)."""
+        self.rsf_array_prim_elem_v1(ty) or self.hir_is_untyped_list_v1(ty)
+
+    fn rsf_expr_is_fresh_buffer_array_v1(fn_: HirFunction, expr: HirExpr, typed_buffer_only: bool) -> bool:
+        match expr.kind:
+            case HirExprKind.ArrayLit(elems, _):
+                elems.len() == 0 or typed_buffer_only or self.rsf_array_lit_mode_v1(fn_, expr, elems) == 3
+            case HirExprKind.ArrayRepeat(_, _, _):
+                true
+            case _:
+                self.rsf_prim_array_call_link_v1(expr.kind) != ""
+
+    fn rsf_is_field_of_sym_v1(expr: HirExpr, sid: i64, field_name: text) -> bool:
+        match expr.kind:
+            case HirExprKind.Field(base, fname, _):
+                fname == field_name and rsf_bare_symbol_v1(base) == sid
+            case _: false
+
+    fn rsf_check_array_field_expr_v1(fn_: HirFunction, expr: HirExpr, sid: i64, field_name: text, dead: bool, allow_overwrites: bool) -> (bool, i64):
+        """Verify every mention of `sid.field_name` inside `expr` is provably
+        non-escaping: read-only method call, index read, dropped statement push/clear,
+        or nested statement-position overwrite. Any other mention (value alias,
+        call argument, return, `for` iterable, self-store, lambda, container store)
+        returns `(false, 0)`."""
+        if self.rsf_is_field_of_sym_v1(expr, sid, field_name):
+            return (false, 0)
+        match expr.kind:
+            case HirExprKind.MethodCall(receiver, method, args, _):
+                if self.rsf_is_field_of_sym_v1(receiver, sid, field_name):
+                    val read_only = rsf_read_only_array_method_v1(method)
+                    val dead_mut = dead and ((method == "push" and args.len() == 1) or (method == "clear" and args.len() == 0))
+                    if not read_only and not dead_mut:
+                        return (false, 0)
+                    for arg in args:
+                        val (aok, aov) = self.rsf_check_array_field_expr_v1(fn_, arg.value, sid, field_name, false, false)
+                        if not aok or aov != 0:
+                            return (false, 0)
+                    return (true, 0)
+                val (rok, rov) = self.rsf_check_array_field_expr_v1(fn_, receiver, sid, field_name, false, false)
+                if not rok or rov != 0:
+                    return (false, 0)
+                for arg in args:
+                    val (aok, aov) = self.rsf_check_array_field_expr_v1(fn_, arg.value, sid, field_name, false, false)
+                    if not aok or aov != 0:
+                        return (false, 0)
+                return (true, 0)
+            case HirExprKind.Index(base, idx):
+                if not self.rsf_is_field_of_sym_v1(base, sid, field_name):
+                    val (bok, bov) = self.rsf_check_array_field_expr_v1(fn_, base, sid, field_name, false, false)
+                    if not bok or bov != 0:
+                        return (false, 0)
+                val (iok, iov) = self.rsf_check_array_field_expr_v1(fn_, idx, sid, field_name, false, false)
+                if not iok or iov != 0:
+                    return (false, 0)
+                return (true, 0)
+            case HirExprKind.If(cond, then_, else_):
+                val (cok, cov) = self.rsf_check_array_field_expr_v1(fn_, cond, sid, field_name, false, false)
+                if not cok or cov != 0:
+                    return (false, 0)
+                val (tok, tov) = self.rsf_check_array_field_block_v1(fn_, then_, sid, field_name, dead, allow_overwrites)
+                if not tok:
+                    return (false, 0)
+                var total_ov = tov
+                if val eb = else_:
+                    val (eok, eov) = self.rsf_check_array_field_block_v1(fn_, eb, sid, field_name, dead, allow_overwrites)
+                    if not eok:
+                        return (false, 0)
+                    total_ov = total_ov + eov
+                return (true, total_ov)
+            case HirExprKind.IfChain(arms, else_):
+                var total_ov: i64 = 0
+                for arm in arms:
+                    val (cok, cov) = self.rsf_check_array_field_expr_v1(fn_, arm.cond, sid, field_name, false, false)
+                    if not cok or cov != 0:
+                        return (false, 0)
+                    val (tok, tov) = self.rsf_check_array_field_block_v1(fn_, arm.then_, sid, field_name, dead, allow_overwrites)
+                    if not tok:
+                        return (false, 0)
+                    total_ov = total_ov + tov
+                if val eb = else_:
+                    val (eok, eov) = self.rsf_check_array_field_block_v1(fn_, eb, sid, field_name, dead, allow_overwrites)
+                    if not eok:
+                        return (false, 0)
+                    total_ov = total_ov + eov
+                return (true, total_ov)
+            case HirExprKind.While(cond, body, _):
+                val (cok, cov) = self.rsf_check_array_field_expr_v1(fn_, cond, sid, field_name, false, false)
+                if not cok or cov != 0:
+                    return (false, 0)
+                return self.rsf_check_array_field_block_v1(fn_, body, sid, field_name, true, allow_overwrites)
+            case HirExprKind.Loop(body, _):
+                return self.rsf_check_array_field_block_v1(fn_, body, sid, field_name, true, allow_overwrites)
+            case HirExprKind.For(_, iterable, body, _):
+                # `for x in h.l: ...` reads `h.l` as a value expression -> rejected!
+                val (iok, iov) = self.rsf_check_array_field_expr_v1(fn_, iterable, sid, field_name, false, false)
+                if not iok or iov != 0:
+                    return (false, 0)
+                return self.rsf_check_array_field_block_v1(fn_, body, sid, field_name, true, allow_overwrites)
+            case HirExprKind.Block(inner):
+                return self.rsf_check_array_field_block_v1(fn_, inner, sid, field_name, dead, allow_overwrites)
+            case HirExprKind.MatchCase(scrutinee, arms):
+                val (sok, sov) = self.rsf_check_array_field_expr_v1(fn_, scrutinee, sid, field_name, false, false)
+                if not sok or sov != 0:
+                    return (false, 0)
+                for arm in arms:
+                    if val g = arm.guard:
+                        val (gok, gov) = self.rsf_check_array_field_expr_v1(fn_, g, sid, field_name, false, false)
+                        if not gok or gov != 0:
+                            return (false, 0)
+                    val (bok, bov) = self.rsf_check_array_field_block_v1(fn_, arm.body, sid, field_name, dead, false)
+                    if not bok or bov != 0:
+                        return (false, 0)
+                return (true, 0)
+            case HirExprKind.Lambda(_, _, _):
+                if rsf_mentioned_v1(HirNode.Expr(expr), sid):
+                    return (false, 0)
+                return (true, 0)
+            case _:
+                for child in hir_children_of(HirNode.Expr(expr)):
+                    match child:
+                        case HirNode.Expr(ce):
+                            val (cok, cov) = self.rsf_check_array_field_expr_v1(fn_, ce, sid, field_name, false, false)
+                            if not cok or cov != 0:
+                                return (false, 0)
+                        case HirNode.Stmt(cs):
+                            val (sok, sov) = self.rsf_check_array_field_stmt_v1(fn_, cs, sid, field_name, false, false)
+                            if not sok or sov != 0:
+                                return (false, 0)
+                        case _: ()
+                return (true, 0)
+
+    fn rsf_check_array_field_stmt_v1(fn_: HirFunction, stmt: HirStmt, sid: i64, field_name: text, dead: bool, allow_overwrites: bool) -> (bool, i64):
+        match stmt.kind:
+            case HirStmtKind.Assign(target, op, value):
+                if self.rsf_is_field_of_sym_v1(target, sid, field_name):
+                    if not allow_overwrites or op.?:
+                        return (false, 0)
+                    if not self.rsf_expr_is_fresh_buffer_array_v1(fn_, value, true):
+                        return (false, 0)
+                    val (vok, vov) = self.rsf_check_array_field_expr_v1(fn_, value, sid, field_name, false, false)
+                    if not vok or vov != 0:
+                        return (false, 0)
+                    return (true, 1)
+                match target.kind:
+                    case HirExprKind.Index(idx_base, idx_expr):
+                        if self.rsf_is_field_of_sym_v1(idx_base, sid, field_name):
+                            val (iok, iov) = self.rsf_check_array_field_expr_v1(fn_, idx_expr, sid, field_name, false, false)
+                            if not iok or iov != 0:
+                                return (false, 0)
+                            val (vok, vov) = self.rsf_check_array_field_expr_v1(fn_, value, sid, field_name, false, false)
+                            if not vok or vov != 0:
+                                return (false, 0)
+                            return (true, 0)
+                    case _: ()
+                val (tok, tov) = self.rsf_check_array_field_expr_v1(fn_, target, sid, field_name, false, false)
+                if not tok or tov != 0:
+                    return (false, 0)
+                val (vok, vov) = self.rsf_check_array_field_expr_v1(fn_, value, sid, field_name, false, false)
+                if not vok or vov != 0:
+                    return (false, 0)
+                return (true, 0)
+            case HirStmtKind.Expr(e):
+                return self.rsf_check_array_field_expr_v1(fn_, e, sid, field_name, dead, allow_overwrites)
+            case HirStmtKind.Block(nested):
+                return self.rsf_check_array_field_block_v1(fn_, nested, sid, field_name, dead, allow_overwrites)
+            case HirStmtKind.Let(let_sym, _, init):
+                if let_sym.id == sid:
+                    # The owner's own declaration was already verified for fresh field init.
+                    return (true, 0)
+                val (iok, iov) = self.rsf_check_array_field_expr_v1(fn_, init, sid, field_name, false, false)
+                if not iok or iov != 0:
+                    return (false, 0)
+                return (true, 0)
+            case _:
+                for child in hir_children_of(HirNode.Stmt(stmt)):
+                    match child:
+                        case HirNode.Expr(ce):
+                            val (cok, cov) = self.rsf_check_array_field_expr_v1(fn_, ce, sid, field_name, false, false)
+                            if not cok or cov != 0:
+                                return (false, 0)
+                        case HirNode.Stmt(cs):
+                            val (sok, sov) = self.rsf_check_array_field_stmt_v1(fn_, cs, sid, field_name, false, false)
+                            if not sok or sov != 0:
+                                return (false, 0)
+                        case _: ()
+                return (true, 0)
+
+    fn rsf_check_array_field_block_v1(fn_: HirFunction, blk: HirBlock, sid: i64, field_name: text, value_dead: bool, allow_overwrites: bool) -> (bool, i64):
+        var total_ov: i64 = 0
+        val n = blk.stmts.len()
+        var i = 0
+        while i < n:
+            val stmt: HirStmt = blk.stmts[i]
+            val dead = value_dead or blk.has or i + 1 < n
+            val (sok, sov) = self.rsf_check_array_field_stmt_v1(fn_, stmt, sid, field_name, dead, allow_overwrites)
+            if not sok:
+                return (false, 0)
+            total_ov = total_ov + sov
+            i = i + 1
+        if blk.has:
+            val (tok, tov) = self.rsf_check_array_field_expr_v1(fn_, blk.value, sid, field_name, value_dead, allow_overwrites)
+            if not tok:
+                return (false, 0)
+            total_ov = total_ov + tov
+        (true, total_ov)
+
+    fn rsf_struct_ctor_owner_and_fields_v1(init_expr: HirExpr) -> (text, [(text, HirExpr)]):
+        """Extract `(owner_layout_key, [(field_name, init_expr)])` from a direct
+        struct/class constructor `StructLit` or `Call`, else `("", [])`."""
+        match init_expr.kind:
+            case HirExprKind.StructLit(lit_ty, fields):
+                match lit_ty.kind:
+                    case HirTypeKind.Named(sym, type_args):
+                        if type_args.len() > 0:
+                            return ("", [])
+                        val owner = self.rsf_record_owner_key_for_sym_v1(sym)
+                        if owner != "":
+                            return (owner, fields)
+                    case _: ()
+                return ("", [])
+            case HirExprKind.Call(callee, args, type_args):
+                if type_args.len() > 0:
+                    return ("", [])
+                var ctor_sym = SymbolId(id: -1)
+                match callee.kind:
+                    case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _):
+                        ctor_sym = sym
+                    case _:
+                        return ("", [])
+                val owner = self.rsf_record_owner_key_for_sym_v1(ctor_sym)
+                if owner == "" or not self.struct_field_order.has(owner):
+                    return ("", [])
+                val field_names: [text] = self.struct_field_order[owner]
+                var pairs: [(text, HirExpr)] = []
+                var ai = 0
+                while ai < args.len():
+                    val arg: HirCallArg = args[ai]
+                    if arg.has_name:
+                        pairs.push((arg.name, arg.value))
+                    elif ai < field_names.len():
+                        pairs.push((field_names[ai], arg.value))
+                    else:
+                        return ("", [])
+                    ai = ai + 1
+                return (owner, pairs)
+            case _:
+                ("", [])
+
+    fn rsf_record_owner_key_for_sym_v1(sym: SymbolId) -> text:
+        if sym.id < 0:
+            return ""
+        if val info = self.symbols.get_symbol_raw(sym.id):
+            if info.kind != SymbolKind.Struct and info.kind != SymbolKind.Class:
+                return ""
+            val (qualified, bare) = self.owner_names_for_symbol_v1(sym)
+            for candidate in [self.declared_struct_layout_key(qualified), bare]:
+                if candidate != "" and self.struct_field_order.has(candidate) and self.struct_field_hir_type.has(candidate):
+                    return candidate
+        ""
+
+    me scan_array_field_overwrite_let_v1(fn_: HirFunction, blk: HirBlock, stmt_index: i64, stmt: HirStmt, sid: i64, init_expr: HirExpr, ix: RsfBodyIndexV1):
+        """Prove when a local struct/class `h` has a buffer-only array field `f`
+        that is exclusively owned by `h` and safely overwritten in place
+        (`h.f = mk(1000)`), so each overwrite can release the replaced buffer
+        (`native_array_field_store_leaks_replaced_array_2026-12-24`)."""
+        if not self.free_returned_structs or self.nogc_strict:
+            return
+        val (owner, init_fields) = self.rsf_struct_ctor_owner_and_fields_v1(init_expr)
+        if owner == "" or init_fields.len() == 0:
+            return
+        val field_names: [text] = self.struct_field_order[owner]
+        val field_types: [HirType] = self.struct_field_hir_type[owner]
+        if field_names.len() != field_types.len():
+            return
+        var candidate_fields: [text] = []
+        for pair in init_fields:
+            val fname: text = pair.0
+            val fexpr: HirExpr = pair.1
+            var fidx: i64 = -1
+            var i = 0
+            while i < field_names.len():
+                if field_names[i] == fname:
+                    fidx = i
+                    break
+                i = i + 1
+            if fidx >= 0 and self.rsf_array_field_buffer_only_type_v1(field_types[fidx]):
+                if self.rsf_expr_is_fresh_buffer_array_v1(fn_, fexpr, true):
+                    candidate_fields.push(fname)
+        if candidate_fields.len() == 0:
+            return
+        ix.ensure_v1(fn_.body)
+        # Owner `h` itself must never escape, be copied, captured, reassigned,
+        # passed to a call, returned, or used outside pure Field chains.
+        if rsf_ix_escape_scan_v1(ix, sid, sid, false, false) != 0:
+            return
+        val total = rsf_ix_count_mentions_v1(ix, 0, ix.kind.len(), sid)
+        val later = rsf_ix_tail_mentions_v1(ix, blk, stmt_index, sid)
+        if total != 1 + later:
+            return
+        val body_value_dead = rsf_returns_unit_v1(fn_)
+        for fname in candidate_fields:
+            val (ok, overwrites) = self.rsf_check_array_field_block_v1(fn_, fn_.body, sid, fname, body_value_dead, true)
+            if ok and overwrites > 0:
+                _rsf_array_field_overwrite_allowed_v1["{sid}:{fname}"] = true
+
+    me maybe_free_replaced_array_field_v1(base: HirExpr, receiver: LocalId, field_name: text, field_index: i64, rhs_value: LocalId, store_value: LocalId, value_kind: HirExprKind, call_local_id: i64 = -1, call_local_name: text = ""):
+        """Release the array buffer replaced by `h.f = rhs` when
+        `scan_array_field_overwrite_let_v1` proved `(h, f)` has no alias, escape,
+        copy, capture, active `for`-in iteration, or self-store."""
+        if not self.free_returned_structs or self.nogc_strict:
+            return
+        if self.builder.current_block_has_explicit_terminator() or self.builder.loop_view_capture_v1.?:
+            return
+        val sid = rsf_bare_symbol_v1(base)
+        if sid < 0:
+            return
+        val key = "{sid}:{field_name}"
+        if not _rsf_array_field_overwrite_allowed_v1.has(key) or _rsf_array_field_overwrite_revoked_v1.has(key):
+            return
+        val call_link = self.rsf_prim_array_call_link_v1(value_kind)
+        val eff_call_id = if call_local_id >= 0: call_local_id else: self.last_plain_struct_call_local
+        val eff_call_name = if call_local_id >= 0: call_local_name else: self.last_plain_struct_call_name
+        val fresh_call = call_link != "" and (
+            (eff_call_id == rhs_value.id and eff_call_name.replace("::", ".") == call_link.replace("::", ".")) or
+            (eff_call_id == store_value.id and eff_call_name.replace("::", ".") == call_link.replace("::", ".")))
+        val fresh_lit = self.array_lit_owned.has(rhs_value.id) or self.array_lit_owned.has(store_value.id)
+        val fresh_repeat = match value_kind:
+            case HirExprKind.ArrayRepeat(_, _, _): true
+            case _: false
+        if not fresh_lit and not fresh_call and not fresh_repeat:
+            _rsf_array_field_overwrite_revoked_v1[key] = true
+            return
+        var b = self.builder
+        val old_arr = b.emit_get_field(mir_operand_copy(receiver), field_index, MirType.i64())
+        val new_word = match (self.local_mir_type_of(store_value) ?? MirType.i64()).kind:
+            case MirTypeKind.I64: store_value
+            case _: b.emit_bitcast(mir_operand_copy(store_value), MirType.i64())
+        val diff = b.emit_binop(MirBinOp.Ne, mir_operand_copy(old_arr), mir_operand_copy(new_word), MirType.bool())
+        val zero = b.emit_const_int(0)
+        val untag_mask = b.emit_const_int(-8)
+        val special_mask = b.emit_const_int(6)
+        val old_untagged = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(old_arr), mir_operand_copy(untag_mask), MirType.i64())
+        val non_null = b.emit_binop(MirBinOp.Ne, mir_operand_copy(old_untagged), mir_operand_copy(zero), MirType.bool())
+        val special_bits = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(old_arr), mir_operand_copy(special_mask), MirType.i64())
+        val tag_ok = b.emit_binop(MirBinOp.Eq, mir_operand_copy(special_bits), mir_operand_copy(zero), MirType.bool())
+        val ptr_ok = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(non_null), mir_operand_copy(tag_ok), MirType.bool())
+        val should_free = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(diff), mir_operand_copy(ptr_ok), MirType.bool())
+        val free_block = b.new_block(Some("arr_field_replace_free"))
+        val done_block = b.new_block(Some("arr_field_replace_done"))
+        b.terminate_if(mir_operand_copy(should_free), free_block, done_block)
+        b.switch_to_block(free_block)
+        self.builder = b
+        self.emit_array_buffer_free_v1(old_arr)
+        var b_done = self.builder
+        b_done.terminate_goto(done_block)
+        b_done.switch_to_block(done_block)
+        self.builder = b_done
+
     me maybe_free_discarded_array_call_v1(expr: HirExpr, result_local: LocalId) -> bool:
         """A discarded call statement / loop-body value of a fresh-array function: nothing holds the array
         or its elements. True when released."""
@@ -5553,6 +5918,13 @@ impl MirLowering:
             case _:
                 local
 
+    me reset_array_field_overwrite_state_v1():
+        """Clear per-function array-field overwrite proof state on every
+        function and module-initializer boundary to prevent cross-module
+        SymbolId collisions."""
+        _rsf_array_field_overwrite_allowed_v1 = {}
+        _rsf_array_field_overwrite_revoked_v1 = {}
+
     me compute_struct_return_releases_v1(fn_: HirFunction):
         """Precompute Case (b) `val r = fresh()` locals eligible for scope/exit `rt_free`."""
         self.returned_struct_release_syms = {}
@@ -5572,6 +5944,7 @@ impl MirLowering:
         self.array_lit_owned = {}
         self.array_release_inner_syms = {}
         self.array_overwrite_syms = {}
+        self.reset_array_field_overwrite_state_v1()
         self.push_copy_let_syms = {}
         self.literal_object_release_syms = {}
         self.literal_object_owned_field_plan = {}
@@ -5588,7 +5961,7 @@ impl MirLowering:
         val scan_struct_literals = self.free_returned_structs and self.literal_struct_releases
         val scan_arrays = scan_struct_literals
         val scan_spec = self.free_returned_structs and self.generic_spec_fresh_ok and self.generic_spec_active
-        if not scan_returns and not scan_tuples and not scan_literals and not scan_struct_literals and not scan_spec:
+        if not scan_returns and not scan_tuples and not scan_literals and not scan_struct_literals and not scan_spec and not self.free_returned_structs:
             return
         if not fn_temp_ok:
             return
@@ -5629,6 +6002,8 @@ impl MirLowering:
                         self.scan_literal_struct_let_v1(fn_, blk, si, stmt, sid, init_expr, body_ix)
                     if call_link == "" and scan_arrays:
                         self.scan_array_release_let_v1(fn_, blk, si, stmt, sid, init_expr, body_ix)
+                    if call_link == "" and self.free_returned_structs:
+                        self.scan_array_field_overwrite_let_v1(fn_, blk, si, stmt, sid, init_expr, body_ix)
                     if call_link == "" and scan_spec and self.generic_spec_call_kind_v1(init_expr) == 1:
                         # `val r = g(a)` where `g<T>(x: T) -> T` may be redirected to a fresh clone (confirmed at
                         # lowering by is_plain_fresh_struct_call_v1): same single-binding, no-escape rule.

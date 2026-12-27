@@ -1,0 +1,82 @@
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Overwriting an exclusively-owned array field releases the replaced buffer
+
+Reproducer for `native_array_field_store_leaks_replaced_array_2026-12-24`:
+`for k in 0..10000: h.l = mk(1000)` previously never released the replaced array
+buffers and grew peak RSS (`VmHWM`) to >160 MiB (417 MiB across 6 field kinds).
+With the escape proof in `returned_struct_free_v1.spl`, peak RSS stays bounded
+under 32 MiB across `[i64]`, `[u64]`, `[f64]`, `[u8]`, `[text]`, and `list`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+describe "Replaced array field store release, native repro":
+    if host_os() != "linux":
+        skip("keeps peak RSS bounded when overwriting array fields in a loop", "the link line uses Linux linker flags")
+    else:
+        it "releases replaced [i64], [u64], [f64], [u8], [text], and list field buffers":
+            step("Run 10000-iteration overwrite loop across all 6 array field kinds and check VmHWM")
+            val src = r"""extern fn rt_process_hwm_kib() -> i64
+
+struct H:
+    l: [i64]
+    u: [u64]
+    f: [f64]
+    b: [u8]
+    t: [text]
+    g: list
+
+fn mk_i64(n: i64) -> [i64]:
+    var out: [i64] = []
+    for i in 0..n:
+        out.push(i)
+    out
+
+fn mk_u64(n: i64) -> [u64]:
+    var out: [u64] = []
+    for i in 0..n:
+        out.push(i as u64)
+    out
+
+fn mk_f64(n: i64) -> [f64]:
+    var out: [f64] = []
+    for i in 0..n:
+        out.push(i as f64)
+    out
+
+fn mk_u8(n: i64) -> [u8]:
+    var out: [u8] = []
+    for i in 0..n:
+        out.push((i % 251) as u8)
+    out
+
+fn mk_text(n: i64) -> [text]:
+    var out: [text] = []
+    for i in 0..n:
+        out.push("x")
+    out
+
+fn main():
+    var h = H(l: [], u: [], f: [], b: [], t: [], g: [])
+    var sum = 0
+    for k in 0..10000:
+        h.l = mk_i64(1000)
+        h.u = mk_u64(1000)
+        h.f = mk_f64(1000)
+        h.b = mk_u8(1000)
+        h.t = mk_text(1000)
+        h.g = mk_i64(1000)
+        sum = sum + h.l.len() + h.u.len() + h.f.len() + h.b.len() + h.t.len() + h.g.len()
+    val hwm = rt_process_hwm_kib()
+    val bounded = hwm > 0 and hwm < 32768
+    print "sum={sum} bounded={bounded}"
+"""
+            expect(native_program_output(src, "array_field_replace_repro")).to_equal(
+                "sum=60000000 bounded=true\n"
+            )

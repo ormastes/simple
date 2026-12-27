@@ -267,6 +267,16 @@ pub struct InitializerOrder:
 # reason: symbol numbers, as in the HIR tables
 @allow(primitive_api)
 pub fn module_initializers_by_need(items: [HirConst], functions: [HirFunction]) -> InitializerOrder:
+    _module_initializers_by_need_core(items, functions, {})
+
+pub fn module_initializers_by_need_in_module(items: [HirConst], module: HirModule, providers: [HirModule]) -> InitializerOrder:
+    val functions = module.functions.values()
+    if providers.len() == 0:
+        return _module_initializers_by_need_core(items, functions, {})
+    val extra_refs = _provider_callback_edges(items, module, providers, true, false)
+    _module_initializers_by_need_core(items, functions, extra_refs)
+
+fn _module_initializers_by_need_core(items: [HirConst], functions: [HirFunction], extra_refs: Dict<i64, [i64]>) -> InitializerOrder:
     """The order in which `items` run. A binding waits for the
     bindings that it names or that a function of the module it calls names, and
     a statement for every binding before it. A binding passes a waiting statement
@@ -303,6 +313,11 @@ pub fn module_initializers_by_need(items: [HirConst], functions: [HirFunction]) 
         var seen: Dict<i64, bool> = {}
         for id in names:
             seen[id] = true
+        if extra_refs.has(item.symbol.id):
+            for ext_local_id in extra_refs[item.symbol.id]:
+                if not seen.has(ext_local_id):
+                    seen[ext_local_id] = true
+                    names.push(ext_local_id)
         var at = 0
         while at < names.len():
             val id = names[at]
@@ -412,6 +427,300 @@ pub fn module_initializer_cycle(items: [HirConst]) -> InitializerCycle?:
                     if seen == 1:
                         return Some(InitializerCycle(first: items[target], second: item))
                     if seen == 0: next = target
+            if next < 0:
+                state[at] = 2
+                stack.pop()
+            else:
+                stack.push(next)
+    None
+
+fn _eager_called_and_binding_symbols(start: [HirNode], methods_by_name: Dict<text, [i64]>, binding_ids: Dict<i64, i64>, fn_ids: Dict<i64, i64>) -> [i64]:
+    """Symbols eagerly read (module bindings) or eagerly invoked (`Call`,
+    `MethodCall`, `StaticCall`) by `start`, excluding lambda bodies and bare
+    function-pointer values that are stored rather than called."""
+    var pending = start
+    var seen: Dict<i64, bool> = {}
+    var out: [i64] = []
+    var at = 0
+    while at < pending.len():
+        val node: HirNode = pending[at]
+        at = at + 1
+        var children: [HirNode] = []
+        match node:
+            case HirNode.Expr(expression):
+                if expression == None:
+                    continue
+                match expression.kind:
+                    case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _):
+                        if binding_ids.has(symbol.id) and not seen.has(symbol.id):
+                            seen[symbol.id] = true
+                            out.push(symbol.id)
+                    case HirExprKind.Call(callee, _, _):
+                        match callee.kind:
+                            case HirExprKind.Var(fn_sym) | HirExprKind.NamedVar(fn_sym, _):
+                                if fn_ids.has(fn_sym.id) and not seen.has(fn_sym.id):
+                                    seen[fn_sym.id] = true
+                                    out.push(fn_sym.id)
+                            case _: ()
+                    case HirExprKind.MethodCall(_, method, _, resolution) | HirExprKind.StaticCall(_, method, _, resolution):
+                        match resolution:
+                            case MethodResolution.InstanceMethod(_, method_id) | MethodResolution.TraitMethod(_, method_id) | MethodResolution.FreeFunction(method_id) | MethodResolution.StaticMethod(_, method_id):
+                                if not seen.has(method_id.id):
+                                    seen[method_id.id] = true
+                                    out.push(method_id.id)
+                            case MethodResolution.Unresolved:
+                                if methods_by_name.has(method):
+                                    for mid in methods_by_name[method]:
+                                        if not seen.has(mid):
+                                            seen[mid] = true
+                                            out.push(mid)
+                            case MethodResolution.BuiltinCollection(_): ()
+                    case HirExprKind.Lambda(_, _, _):
+                        continue
+                    case _: ()
+                children = hir_children_of(node)
+            case _: children = hir_children_of(node)
+        for child in children:
+            pending.push(child)
+    out
+
+fn _eager_provider_referenced_symbols(start: [HirNode], symbols: SymbolTable, methods_by_name: Dict<text, [i64]>) -> [i64]:
+    """Eagerly-invoked callees and non-function binding references in `start`,
+    excluding lambda bodies and uncalled function-pointer values."""
+    var pending = start
+    var seen: Dict<i64, bool> = {}
+    var out: [i64] = []
+    var at = 0
+    while at < pending.len():
+        val node: HirNode = pending[at]
+        at = at + 1
+        var children: [HirNode] = []
+        match node:
+            case HirNode.Expr(expression):
+                if expression == None:
+                    continue
+                match expression.kind:
+                    case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _):
+                        var is_fn_val = false
+                        if val sym_info = symbols.get_symbol_raw(symbol.id):
+                            is_fn_val = sym_info.kind == SymbolKind.Function
+                        if not is_fn_val and not seen.has(symbol.id):
+                            seen[symbol.id] = true
+                            out.push(symbol.id)
+                    case HirExprKind.Call(callee, _, _):
+                        match callee.kind:
+                            case HirExprKind.Var(fn_sym) | HirExprKind.NamedVar(fn_sym, _):
+                                if not seen.has(fn_sym.id):
+                                    seen[fn_sym.id] = true
+                                    out.push(fn_sym.id)
+                            case _: ()
+                    case HirExprKind.MethodCall(_, method, _, resolution) | HirExprKind.StaticCall(_, method, _, resolution):
+                        match resolution:
+                            case MethodResolution.InstanceMethod(_, method_id) | MethodResolution.TraitMethod(_, method_id) | MethodResolution.FreeFunction(method_id) | MethodResolution.StaticMethod(_, method_id):
+                                if not seen.has(method_id.id):
+                                    seen[method_id.id] = true
+                                    out.push(method_id.id)
+                            case MethodResolution.Unresolved:
+                                if methods_by_name.has(method):
+                                    for mid in methods_by_name[method]:
+                                        if not seen.has(mid):
+                                            seen[mid] = true
+                                            out.push(mid)
+                            case MethodResolution.BuiltinCollection(_): ()
+                    case HirExprKind.Lambda(_, _, _):
+                        continue
+                    case _: ()
+                children = hir_children_of(node)
+            case _: children = hir_children_of(node)
+        for child in children:
+            pending.push(child)
+    out
+
+fn _provider_callback_edges(items: [HirConst], module: HirModule, providers: [HirModule], in_lambdas: bool, eager_calls_only: bool) -> Dict<i64, [i64]>:
+    """Resolve foreign functions/constants referenced by `items` through
+    `providers` and return a map `item.symbol.id -> [local_symbol_ids]` for any
+    local functions or constants that those foreign items call or read back into
+    `module`."""
+    var out: Dict<i64, [i64]> = {}
+    val current_owner = initialization_owner(module.name)
+    if current_owner == "" or providers.len() == 0:
+        return out
+    var provider_by_owner: Dict<text, i64> = {}
+    var pi = 0
+    while pi < providers.len():
+        val prov: HirModule = providers[pi]
+        val powner = initialization_owner(prov.name)
+        if powner != "" and powner != current_owner and not provider_by_owner.has(powner):
+            provider_by_owner[powner] = pi
+        pi = pi + 1
+    if provider_by_owner.len() == 0:
+        return out
+    var local_name_to_ids: Dict<text, [i64]> = {}
+    for raw_fn in module.functions.values():
+        val lf: HirFunction = raw_fn
+        _record_method_name(local_name_to_ids, lf.name, lf.symbol.id)
+        val bare = _method_bare_name(lf.name)
+        if bare != lf.name:
+            _record_method_name(local_name_to_ids, bare, lf.symbol.id)
+    for raw_c in module.constants.values():
+        val lc: HirConst = raw_c
+        _record_method_name(local_name_to_ids, lc.name, lc.symbol.id)
+    val local_methods = _build_methods_by_name(module.functions.values())
+    for raw_item in items:
+        val item: HirConst = raw_item
+        var queue_owner: [text] = []
+        var queue_name: [text] = []
+        val start_ids = if eager_calls_only:
+            _eager_provider_referenced_symbols([HirNode.Expr(item.value)], module.symbols, local_methods)
+        else:
+            _referenced_symbols([HirNode.Expr(item.value)], in_lambdas, local_methods)
+        for sid in start_ids:
+            if val sym = module.symbols.get_symbol_raw(sid):
+                val def_mod = initialization_owner(sym.defining_module ?? "")
+                if def_mod != "" and def_mod != current_owner and provider_by_owner.has(def_mod):
+                    queue_owner.push(def_mod)
+                    queue_name.push(sym.name)
+        if queue_owner.len() == 0:
+            continue
+        var visited_foreign: Dict<text, bool> = {}
+        var found_local: [i64] = []
+        var found_seen: Dict<i64, bool> = {}
+        var qi = 0
+        while qi < queue_owner.len():
+            val fowner = queue_owner[qi]
+            val fname = queue_name[qi]
+            qi = qi + 1
+            val fkey = "{fowner}::{fname}"
+            if visited_foreign.has(fkey):
+                continue
+            visited_foreign[fkey] = true
+            val prov_idx = provider_by_owner.get(fowner) ?? -1
+            if prov_idx < 0:
+                continue
+            val prov: HirModule = providers[prov_idx]
+            val prov_fns = prov.functions.values()
+            val prov_methods = _build_methods_by_name(prov_fns)
+            var nodes: [HirNode] = []
+            for raw_pf in prov_fns:
+                val pf: HirFunction = raw_pf
+                if pf.name == fname or _method_bare_name(pf.name) == fname:
+                    for cn in hir_children_of_block(pf.body):
+                        nodes.push(cn)
+            for raw_pc in prov.constants.values():
+                val pc: HirConst = raw_pc
+                if pc.name == fname:
+                    nodes.push(HirNode.Expr(pc.value))
+            if nodes.len() == 0:
+                continue
+            val refs = if eager_calls_only:
+                _eager_provider_referenced_symbols(nodes, prov.symbols, prov_methods)
+            else:
+                _referenced_symbols(nodes, in_lambdas, prov_methods)
+            for rsid in refs:
+                if val rsym = prov.symbols.get_symbol_raw(rsid):
+                    val rowner = initialization_owner(rsym.defining_module ?? "")
+                    val rbare = _method_bare_name(rsym.name)
+                    if rowner == current_owner:
+                        if local_name_to_ids.has(rsym.name):
+                            for lid in local_name_to_ids[rsym.name]:
+                                if not found_seen.has(lid):
+                                    found_seen[lid] = true
+                                    found_local.push(lid)
+                        elif local_name_to_ids.has(rbare):
+                            for lid in local_name_to_ids[rbare]:
+                                if not found_seen.has(lid):
+                                    found_seen[lid] = true
+                                    found_local.push(lid)
+                    elif rowner == "" or rowner == fowner:
+                        val next_key = "{fowner}::{rsym.name}"
+                        if not visited_foreign.has(next_key):
+                            queue_owner.push(fowner)
+                            queue_name.push(rsym.name)
+                    elif provider_by_owner.has(rowner):
+                        val next_key = "{rowner}::{rsym.name}"
+                        if not visited_foreign.has(next_key):
+                            queue_owner.push(rowner)
+                            queue_name.push(rsym.name)
+        if found_local.len() > 0:
+            out[item.symbol.id] = found_local
+    out
+
+pub fn module_initializer_cycle_with_functions(items: [HirConst], functions: [HirFunction]) -> InitializerCycle?:
+    """The first bindings that need each other directly or through eagerly
+    called functions/methods (excluding lambdas and uncalled function values)."""
+    _module_initializer_cycle_core(items, functions, {})
+
+pub fn module_initializer_cycle_in_module(items: [HirConst], module: HirModule, providers: [HirModule]) -> InitializerCycle?:
+    val functions = module.functions.values()
+    if providers.len() == 0:
+        return _module_initializer_cycle_core(items, functions, {})
+    val extra_refs = _provider_callback_edges(items, module, providers, false, true)
+    _module_initializer_cycle_core(items, functions, extra_refs)
+
+fn _module_initializer_cycle_core(items: [HirConst], functions: [HirFunction], extra_refs: Dict<i64, [i64]>) -> InitializerCycle?:
+    var index_of: Dict<i64, i64> = {}
+    var position = 0
+    for raw_item in items:
+        val item: HirConst = raw_item
+        if not literal_initializer(item.value.kind) and not initializer_is_statement(item.name):
+            index_of[item.symbol.id] = position
+        position = position + 1
+    if index_of.len() == 0:
+        return None
+    var function_at: Dict<i64, i64> = {}
+    var fi = 0
+    for raw_fn in functions:
+        val fn_: HirFunction = raw_fn
+        function_at[fn_.symbol.id] = fi
+        fi = fi + 1
+    val methods_by_name = _build_methods_by_name(functions)
+    var fn_eager_refs: Dict<i64, [i64]> = {}
+    var needs: Dict<i64, [i64]> = {}
+    var state: Dict<i64, i64> = {}
+    for start in index_of.values():
+        var stack: [i64] = [start]
+        while stack.len() > 0:
+            val at = stack[stack.len() - 1]
+            val item: HirConst = items[at]
+            if (state.get(at) ?? 0) == 2:
+                stack.pop()
+                continue
+            if not needs.has(at):
+                var queue = _eager_called_and_binding_symbols([HirNode.Expr(item.value)], methods_by_name, index_of, function_at)
+                var seen: Dict<i64, bool> = {}
+                for qid in queue:
+                    seen[qid] = true
+                if extra_refs.has(item.symbol.id):
+                    for ext_id in extra_refs[item.symbol.id]:
+                        if not seen.has(ext_id):
+                            seen[ext_id] = true
+                            queue.push(ext_id)
+                var qi = 0
+                var binding_deps: [i64] = []
+                while qi < queue.len():
+                    val id = queue[qi]
+                    qi = qi + 1
+                    if index_of.has(id):
+                        binding_deps.push(id)
+                    val callee_idx = function_at.get(id) ?? -1
+                    if callee_idx >= 0:
+                        if not fn_eager_refs.has(id):
+                            val callee_fn: HirFunction = functions[callee_idx]
+                            fn_eager_refs[id] = _eager_called_and_binding_symbols(hir_children_of_block(callee_fn.body), methods_by_name, index_of, function_at)
+                        for inner in fn_eager_refs[id]:
+                            if not seen.has(inner):
+                                seen[inner] = true
+                                queue.push(inner)
+                needs[at] = binding_deps
+            state[at] = 1
+            var next = -1
+            for id in needs[at]:
+                val target = index_of.get(id) ?? -1
+                if target >= 0 and next < 0:
+                    val seen_state = state.get(target) ?? 0
+                    if seen_state == 1:
+                        return Some(InitializerCycle(first: items[target], second: item))
+                    if seen_state == 0: next = target
             if next < 0:
                 state[at] = 2
                 stack.pop()

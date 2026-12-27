@@ -11,6 +11,231 @@ use compiler.hir.generated.hir_children.{HirNode, hir_children_of, hir_children_
 use compiler.common.module_path_naming.{module_logical_name_from_path}
 use compiler.hir.hir_literal_constant_v1.{hir_fold_literal_constant_v1}
 
+fn mir_hir_type_contains_infer_or_error_v1(ty: HirType) -> bool:
+    match ty.kind:
+        case HirTypeKind.Infer(_, _) | HirTypeKind.Error: true
+        case HirTypeKind.Dict(k, v):
+            mir_hir_type_contains_infer_or_error_v1(k) or mir_hir_type_contains_infer_or_error_v1(v)
+        case HirTypeKind.Array(elem, _) | HirTypeKind.Slice(elem):
+            mir_hir_type_contains_infer_or_error_v1(elem)
+        case HirTypeKind.Optional(inner):
+            mir_hir_type_contains_infer_or_error_v1(inner)
+        case HirTypeKind.Result(ok_t, err_t):
+            mir_hir_type_contains_infer_or_error_v1(ok_t) or mir_hir_type_contains_infer_or_error_v1(err_t)
+        case HirTypeKind.Tuple(elems):
+            for elem in elems:
+                if mir_hir_type_contains_infer_or_error_v1(elem):
+                    return true
+            false
+        case HirTypeKind.Named(_, type_args):
+            for arg_ty in type_args:
+                if mir_hir_type_contains_infer_or_error_v1(arg_ty):
+                    return true
+            false
+        case HirTypeKind.Ref(inner, _):
+            mir_hir_type_contains_infer_or_error_v1(inner)
+        case _: false
+
+fn mir_hir_types_same_concrete_v1(a: HirType, b: HirType) -> bool:
+    match (a.kind, b.kind):
+        case (HirTypeKind.Int(ba, sa), HirTypeKind.Int(bb, sb)): ba == bb and sa == sb
+        case (HirTypeKind.Float(ba), HirTypeKind.Float(bb)): ba == bb
+        case (HirTypeKind.Bool, HirTypeKind.Bool): true
+        case (HirTypeKind.Char, HirTypeKind.Char): true
+        case (HirTypeKind.Str, HirTypeKind.Str): true
+        case (HirTypeKind.Unit, HirTypeKind.Unit): true
+        case (HirTypeKind.Any, HirTypeKind.Any): true
+        case (HirTypeKind.Dict(ka, va), HirTypeKind.Dict(kb, vb)):
+            mir_hir_types_same_concrete_v1(ka, kb) and mir_hir_types_same_concrete_v1(va, vb)
+        case (HirTypeKind.Array(ea, _), HirTypeKind.Array(eb, _)):
+            mir_hir_types_same_concrete_v1(ea, eb)
+        case (HirTypeKind.Slice(ea), HirTypeKind.Slice(eb)):
+            mir_hir_types_same_concrete_v1(ea, eb)
+        case (HirTypeKind.Optional(ia), HirTypeKind.Optional(ib)):
+            mir_hir_types_same_concrete_v1(ia, ib)
+        case (HirTypeKind.Result(oa, ea), HirTypeKind.Result(ob, eb)):
+            mir_hir_types_same_concrete_v1(oa, ob) and mir_hir_types_same_concrete_v1(ea, eb)
+        case (HirTypeKind.Tuple(ela), HirTypeKind.Tuple(elb)):
+            if ela.len() != elb.len():
+                return false
+            var i = 0
+            while i < ela.len():
+                if not mir_hir_types_same_concrete_v1(ela[i], elb[i]):
+                    return false
+                i = i + 1
+            true
+        case (HirTypeKind.Named(sa, aa), HirTypeKind.Named(sb, ab)):
+            if sa.id != sb.id or aa.len() != ab.len():
+                return false
+            var i = 0
+            while i < aa.len():
+                if not mir_hir_types_same_concrete_v1(aa[i], ab[i]):
+                    return false
+                i = i + 1
+            true
+        case _: false
+
+fn mir_hir_type_is_unresolved_dict_v1(ty: HirType?) -> bool:
+    if val present = ty:
+        match present.kind:
+            case HirTypeKind.Infer(_, _) | HirTypeKind.Error: return true
+            case HirTypeKind.Dict(_, _):
+                return mir_hir_type_contains_infer_or_error_v1(present)
+            case _: return false
+    true
+
+fn mir_infer_const_expr_hir_type_v1(expr: HirExpr, symbols: SymbolTable) -> HirType?:
+    """Infer a concrete, Infer/Error-free HIR type for a module-constant
+    initializer expression when the declaration omitted a type annotation
+    (especially DictLit globals)."""
+    if expr.has_type_ and expr.type_ != None:
+        if not mir_hir_type_contains_infer_or_error_v1(expr.type_):
+            return Some(expr.type_)
+    match expr.kind:
+        case HirExprKind.IntLit(_, suf):
+            if val s = suf:
+                if s == "i8": return Some(HirType(kind: HirTypeKind.Int(8, true), span: expr.span))
+                if s == "i16": return Some(HirType(kind: HirTypeKind.Int(16, true), span: expr.span))
+                if s == "i32": return Some(HirType(kind: HirTypeKind.Int(32, true), span: expr.span))
+                if s == "i64": return Some(HirType(kind: HirTypeKind.Int(64, true), span: expr.span))
+                if s == "u8": return Some(HirType(kind: HirTypeKind.Int(8, false), span: expr.span))
+                if s == "u16": return Some(HirType(kind: HirTypeKind.Int(16, false), span: expr.span))
+                if s == "u32": return Some(HirType(kind: HirTypeKind.Int(32, false), span: expr.span))
+                if s == "u64": return Some(HirType(kind: HirTypeKind.Int(64, false), span: expr.span))
+            Some(HirType(kind: HirTypeKind.Int(64, true), span: expr.span))
+        case HirExprKind.FloatLit(_, suf) | HirExprKind.FloatLexeme(_, suf):
+            val bits = if suf == Some("f32"): 32 else: 64
+            Some(HirType(kind: HirTypeKind.Float(bits), span: expr.span))
+        case HirExprKind.BoolLit(_):
+            Some(HirType(kind: HirTypeKind.Bool, span: expr.span))
+        case HirExprKind.CharLit(_):
+            Some(HirType(kind: HirTypeKind.Char, span: expr.span))
+        case HirExprKind.StringLit(_, _):
+            Some(HirType(kind: HirTypeKind.Str, span: expr.span))
+        case HirExprKind.Unary(HirUnaryOp.Neg, inner):
+            mir_infer_const_expr_hir_type_v1(inner, symbols)
+        case HirExprKind.DictLit(entries, key_ty, val_ty_opt):
+            var resolved_key: HirType? = if not mir_hir_type_contains_infer_or_error_v1(key_ty): Some(key_ty) else: None
+            if resolved_key == None:
+                if entries.len() == 0:
+                    return None
+                var ei = 0
+                while ei < entries.len():
+                    val k_opt = mir_infer_const_expr_hir_type_v1(entries[ei].0, symbols)
+                    if k_opt == None:
+                        return None
+                    val k_ty: HirType = k_opt.unwrap()
+                    if mir_hir_type_contains_infer_or_error_v1(k_ty):
+                        return None
+                    if val prev_k = resolved_key:
+                        if not mir_hir_types_same_concrete_v1(prev_k, k_ty):
+                            return None
+                    else:
+                        resolved_key = Some(k_ty)
+                    ei = ei + 1
+            var resolved_val: HirType? = None
+            if val vt = val_ty_opt:
+                if not mir_hir_type_contains_infer_or_error_v1(vt):
+                    resolved_val = Some(vt)
+            if resolved_val == None:
+                if entries.len() == 0:
+                    return None
+                var vi = 0
+                while vi < entries.len():
+                    val v_opt = mir_infer_const_expr_hir_type_v1(entries[vi].1, symbols)
+                    if v_opt == None:
+                        return None
+                    val v_ty: HirType = v_opt.unwrap()
+                    if mir_hir_type_contains_infer_or_error_v1(v_ty):
+                        return None
+                    if val prev_v = resolved_val:
+                        if not mir_hir_types_same_concrete_v1(prev_v, v_ty):
+                            return None
+                    else:
+                        resolved_val = Some(v_ty)
+                    vi = vi + 1
+            if val fk = resolved_key:
+                if val fv = resolved_val:
+                    val dict_ty = HirType(kind: HirTypeKind.Dict(fk, fv), span: expr.span)
+                    if not mir_hir_type_contains_infer_or_error_v1(dict_ty):
+                        return Some(dict_ty)
+            None
+        case HirExprKind.ArrayLit(elems, elem_ty_opt):
+            var resolved_elem: HirType? = None
+            if val et = elem_ty_opt:
+                if not mir_hir_type_contains_infer_or_error_v1(et):
+                    resolved_elem = Some(et)
+            if resolved_elem == None:
+                if elems.len() == 0:
+                    return None
+                var ai = 0
+                while ai < elems.len():
+                    val e_opt = mir_infer_const_expr_hir_type_v1(elems[ai], symbols)
+                    if e_opt == None:
+                        return None
+                    val e_ty: HirType = e_opt.unwrap()
+                    if mir_hir_type_contains_infer_or_error_v1(e_ty):
+                        return None
+                    if val prev_e = resolved_elem:
+                        if not mir_hir_types_same_concrete_v1(prev_e, e_ty):
+                            return None
+                    else:
+                        resolved_elem = Some(e_ty)
+                    ai = ai + 1
+            if val fe = resolved_elem:
+                val arr_ty = HirType(kind: HirTypeKind.Array(fe, None), span: expr.span)
+                if not mir_hir_type_contains_infer_or_error_v1(arr_ty):
+                    return Some(arr_ty)
+            None
+        case HirExprKind.StructLit(sym, _, _):
+            Some(HirType(kind: HirTypeKind.Named(sym, []), span: expr.span))
+        case HirExprKind.Call(callee, _, _):
+            match callee.kind:
+                case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _):
+                    if val info = symbols.get_symbol_raw(sym.id):
+                        if val fn_ty = info.type_:
+                            match fn_ty.kind:
+                                case HirTypeKind.Function(_, ret, _):
+                                    if not mir_hir_type_contains_infer_or_error_v1(ret):
+                                        return Some(ret)
+                                case _: ()
+                case _: ()
+            None
+        case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _):
+            if val info = symbols.get_symbol_raw(sym.id):
+                if val vty = info.type_:
+                    if not mir_hir_type_contains_infer_or_error_v1(vty):
+                        return Some(vty)
+            None
+        case _:
+            None
+
+fn mir_infer_const_dict_hir_type_v1(constant: HirConst, symbols: SymbolTable) -> HirType?:
+    match constant.type_.kind:
+        case HirTypeKind.Dict(dk, dv):
+            if not mir_hir_type_contains_infer_or_error_v1(dk) and not mir_hir_type_contains_infer_or_error_v1(dv):
+                return Some(constant.type_)
+            if val inferred = mir_infer_const_expr_hir_type_v1(constant.value, symbols):
+                match inferred.kind:
+                    case HirTypeKind.Dict(ik, iv):
+                        val fk = if mir_hir_type_contains_infer_or_error_v1(dk): ik else: dk
+                        val fv = if mir_hir_type_contains_infer_or_error_v1(dv): iv else: dv
+                        val combined = HirType(kind: HirTypeKind.Dict(fk, fv), span: constant.span)
+                        if not mir_hir_type_contains_infer_or_error_v1(combined):
+                            return Some(combined)
+                    case _: ()
+            None
+        case HirTypeKind.Infer(_, _) | HirTypeKind.Error:
+            if val inferred = mir_infer_const_expr_hir_type_v1(constant.value, symbols):
+                match inferred.kind:
+                    case HirTypeKind.Dict(_, _):
+                        if not mir_hir_type_contains_infer_or_error_v1(inferred):
+                            return Some(inferred)
+                    case _: ()
+            None
+        case _:
+            None
+
 fn mir_global_storage_name(owner: text, name: text) -> text:
     # Normalize the owner to the repo-relative logical module name BEFORE
     # mangling: under an SCV freeze the module's raw parsed name is the
@@ -262,8 +487,13 @@ impl MirLowering:
             found[key] = true
             val relocated_type = self.relocate_provider_type(constant.type_, provider_symbols)
             var storage_type = MirType.i64()
+            var semantic_type = relocated_type
             match relocated_type.kind:
-                case HirTypeKind.Dict(_, _): storage_type = MirType.i64()
+                case HirTypeKind.Dict(rk, rv):
+                    storage_type = MirType.i64()
+                    if mir_hir_type_contains_infer_or_error_v1(rk) or mir_hir_type_contains_infer_or_error_v1(rv):
+                        if val inferred_dict = mir_infer_const_dict_hir_type_v1(constant, provider_symbols):
+                            semantic_type = self.relocate_provider_type(inferred_dict, provider_symbols)
                 case HirTypeKind.Str: storage_type = self.bootstrap_text_type()
                 case HirTypeKind.Unit:
                     # The owner emits no storage for a Unit-valued global
@@ -272,25 +502,34 @@ impl MirLowering:
                     self.error_fatal("imported global '{key}' has Unit type and no storage", Some(constant.span))
                     continue
                 case HirTypeKind.Infer(_, _) | HirTypeKind.Error:
-                    # HIR leaves an unannotated, non-literal module global as
-                    # `Infer`. The OWNER module settles its MirConstant type
-                    # from the folded value (`lower_const` ->
-                    # `mir_folded_const_type`); the external declaration here
-                    # must carry the same storage type, so derive it the same
-                    # way. `lower_type` must never see the `Infer` -- it is
-                    # fatal there (`[infer-arm]`) and that fatal, raised on
-                    # every importer of such a global, blocked 120 of 202
-                    # failing native targets (rc1-small-large-next40). A value
-                    # the folder cannot settle still fails closed, at the
-                    # declaration's span.
-                    var derived_storage: MirType? = None
-                    if val folded_value = self.lower_const_expr(constant.value):
-                        derived_storage = self.mir_folded_const_type(constant.value, folded_value)
-                    if val derived = derived_storage:
-                        storage_type = derived
+                    # Unannotated dictionary globals (`pub var TABLE = {"a": 1}`)
+                    # arrive with `Infer` HIR type; derive both their i64 handle
+                    # storage and semantic Dict<K, V> type from the initializer
+                    # so `try_lower_global_read` stamps `runtime_dict_locals` and
+                    # value decode provenance without requiring a type annotation.
+                    if val inferred_dict = mir_infer_const_dict_hir_type_v1(constant, provider_symbols):
+                        storage_type = MirType.i64()
+                        semantic_type = self.relocate_provider_type(inferred_dict, provider_symbols)
                     else:
-                        self.error_fatal("imported global '{key}' lacks a resolved storage type; annotate the declaration", Some(constant.span))
-                        continue
+                        # HIR leaves an unannotated, non-literal module global as
+                        # `Infer`. The OWNER module settles its MirConstant type
+                        # from the folded value (`lower_const` ->
+                        # `mir_folded_const_type`); the external declaration here
+                        # must carry the same storage type, so derive it the same
+                        # way. `lower_type` must never see the `Infer` -- it is
+                        # fatal there (`[infer-arm]`) and that fatal, raised on
+                        # every importer of such a global, blocked 120 of 202
+                        # failing native targets (rc1-small-large-next40). A value
+                        # the folder cannot settle still fails closed, at the
+                        # declaration's span.
+                        var derived_storage: MirType? = None
+                        if val folded_value = self.lower_const_expr(constant.value):
+                            derived_storage = self.mir_folded_const_type(constant.value, folded_value)
+                        if val derived = derived_storage:
+                            storage_type = derived
+                        else:
+                            self.error_fatal("imported global '{key}' lacks a resolved storage type; annotate the declaration", Some(constant.span))
+                            continue
                 case _: storage_type = self.lower_type(relocated_type)
             var definition_owner = provider_name
             if val definition = provider_symbols.get_symbol_raw(constant.symbol.id):
@@ -318,6 +557,10 @@ impl MirLowering:
                     alignment: 0, visibility: constant.visibility, is_external: true)
                 self.global_symbol_ids[imported_id] = true
                 self.global_statics_by_id[imported_id] = declaration
+                match semantic_type.kind:
+                    case HirTypeKind.Dict(_, _):
+                        self.register_global_dict_symbol_type_v1(imported_id, semantic_type)
+                    case _: ()
                 if needs_initialization:
                     self.imported_global_initializers[imported_id] = mir_global_initializer_wrapper_name(provider_name)
                 var builder = self.builder
@@ -328,6 +571,25 @@ impl MirLowering:
                 builder.module = output
                 self.builder = builder
         found
+
+    me register_global_dict_symbol_type_v1(symbol_id: i64, dict_type: HirType):
+        """Propagate inferred Dict<K, V> HIR type onto an imported or local
+        global symbol whose declaration omitted a type annotation."""
+        if symbol_id < 0 or not self.symbols.symbols.has(symbol_id):
+            return
+        if mir_hir_type_contains_infer_or_error_v1(dict_type):
+            return
+        var existing: HirSymbol = self.symbols.symbols[symbol_id]
+        if not mir_hir_type_is_unresolved_dict_v1(existing.type_):
+            return
+        existing.type_ = Some(dict_type)
+        var syms = self.symbols
+        syms.symbols[symbol_id] = existing
+        self.symbols = syms
+
+    me register_local_dict_const_symbol_type_v1(const_: HirConst):
+        if val inferred_dict = mir_infer_const_dict_hir_type_v1(const_, self.symbols):
+            self.register_global_dict_symbol_type_v1(const_.symbol.id, inferred_dict)
 
     me reject_missing_global_providers(demanded: Dict<text, [i64]>, found: Dict<text, bool>):
         for key in demanded.keys():
