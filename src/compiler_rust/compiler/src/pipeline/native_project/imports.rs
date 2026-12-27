@@ -2852,6 +2852,15 @@ fn collect_use_imports(
                 if raw_name.contains('.') || use_map.contains_key(raw_name) {
                     continue;
                 }
+                // Private (`_`-prefixed) helpers must never leak through an
+                // unrelated selective import's bare multi-candidate scan
+                // (`use other.{other_value}` must not bind `other`'s private
+                // `_sffi_env_get`; mirroring `Glob`, private names must be
+                // imported explicitly by name).
+                // seed_native_private_helper_of_other_module_called_2026-12-24
+                if raw_name.starts_with('_') {
+                    continue;
+                }
                 // This scan brings in names the `use` did not write. A
                 // text-only builtin must be imported BY NAME to shadow the
                 // builtin: with a free `byte_len` in the imported module and

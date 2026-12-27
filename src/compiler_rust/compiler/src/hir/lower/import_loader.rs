@@ -370,7 +370,7 @@ impl Lowerer {
             .collect();
         let opt_row = params
             .iter()
-            .map(|p| matches!(p.ty.as_ref(), Some(simple_parser::ast::Type::Optional(_))))
+            .map(|p| Self::is_optional_param_type(p.ty.as_ref()))
             .collect();
         let trait_row = params
             .iter()
@@ -396,7 +396,7 @@ impl Lowerer {
             .collect();
         let opt_row = params
             .iter()
-            .map(|p| matches!(p.ty.as_ref(), Some(simple_parser::ast::Type::Optional(_))))
+            .map(|p| Self::is_optional_param_type(p.ty.as_ref()))
             .collect();
         let has_simple = params
             .iter()

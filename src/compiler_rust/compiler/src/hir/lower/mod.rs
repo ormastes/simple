@@ -30,7 +30,10 @@ pub use lowerer::{set_entry_script_mode, take_private_ref_violations, Lowerer, P
 pub use module_lowering::module_with_hoisted_defs;
 pub(crate) use module_lowering::dynamic_module_initializer_name;
 pub(crate) use module_lowering::block_uses_self;
-pub(crate) use stmt_lowering::{accessor_binding, AccessorBinding};
+pub(crate) use stmt_lowering::{
+    accessor_binding, accessor_binding_with_oracle, collection_element_is_optional_ast_type, is_optional_ast_type,
+    AccessorBinding, OptionalPlaceOracle,
+};
 
 use super::lifetime::LifetimeViolation;
 use super::types::HirModule;

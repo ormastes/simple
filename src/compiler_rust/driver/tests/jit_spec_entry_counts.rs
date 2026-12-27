@@ -146,3 +146,38 @@ describe "outer":
     assert!(!text.contains("executed on cranelift-jit"), "{text}");
     assert_ne!(code, Some(0), "{text}");
 }
+
+/// seed_jit_spec_entry_library_hook_and_after_all_failures_pass_2026-12-24:
+/// `after_all` and `before_all` must also be recorded as dropped so failing
+/// suite hooks never produce a false-green JIT verdict.
+#[test]
+fn after_all_and_before_all_hooks_do_not_get_a_jit_verdict() {
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(3)
+        .unwrap();
+    let fixture = repo_root.join("test/fixtures/repro/boot_seed/jit_spec_entry_after_all_failure_passes.spl");
+    let (code, text) = run_on_the_jit(&fixture);
+    assert!(!text.contains("executed on cranelift-jit"), "{text}");
+    assert!(text.contains("after_all hook"), "{text}");
+    assert_ne!(code, Some(0), "{text}");
+
+    let (code, text) = run_on_the_jit_strict(&fixture, "0");
+    assert!(!text.contains("executed on cranelift-jit"), "{text}");
+    assert!(text.contains("outcome=ERROR"), "{text}");
+    assert_eq!(code, Some(1), "{text}");
+
+    let (code, text) = run_source(
+        r#"use std.spec.*
+
+describe "before_all":
+    before_all:
+        expect(1).to_equal(2)
+    it "passes":
+        expect(1).to_equal(1)
+"#,
+    );
+    assert!(!text.contains("executed on cranelift-jit"), "{text}");
+    assert!(text.contains("before_all hook"), "{text}");
+    assert_ne!(code, Some(0), "{text}");
+}

@@ -1111,12 +1111,61 @@ impl Lowerer {
         Self::narrowed_view_retarget(expr, false, ctx)
     }
 
+    /// Dotted place key for a lowered field-access chain rooted at a local
+    /// (`self.v`, `q.v`, `a.b.c`), matching the AST keys in
+    /// `ctx.presence_guarded_places`.
+    fn hir_field_place_key(&self, expr: &HirExpr, ctx: &FunctionContext) -> Option<String> {
+        let HirExprKind::FieldAccess { receiver, field_index } = &expr.kind else {
+            return None;
+        };
+        let mut recv_ty = receiver.ty;
+        if let Some(HirType::Pointer { inner, .. }) = self.module.types.get(recv_ty) {
+            recv_ty = *inner;
+        }
+        let Some(HirType::Struct { fields, .. }) = self.module.types.get(recv_ty) else {
+            return None;
+        };
+        let (field_name, _) = fields.get(*field_index)?;
+        let prefix = match &receiver.kind {
+            HirExprKind::Local(idx) => ctx.locals.get(*idx)?.name.clone(),
+            HirExprKind::FieldAccess { .. } => self.hir_field_place_key(receiver, ctx)?,
+            _ => return None,
+        };
+        Some(format!("{prefix}.{field_name}"))
+    }
+
+    fn is_presence_guarded_expr(&self, expr: &HirExpr, ctx: &FunctionContext) -> bool {
+        match &expr.kind {
+            HirExprKind::Local(index) => ctx.presence_guarded.contains(index),
+            HirExprKind::FieldAccess { .. } => {
+                !ctx.presence_guarded_places.is_empty()
+                    && self
+                        .hir_field_place_key(expr, ctx)
+                        .is_some_and(|key| ctx.presence_guarded_places.contains(&key))
+            }
+            _ => false,
+        }
+    }
+
+    fn is_guarded_payload_compatible_with_slot(&self, inner: TypeId, slot: TypeId) -> bool {
+        if inner == slot || self.module.types.same_declared_type(inner, slot) {
+            return true;
+        }
+        match (self.module.types.get(inner), self.module.types.get(slot)) {
+            (
+                Some(HirType::Int { bits: b1, signedness: s1 }),
+                Some(HirType::Int { bits: b2, signedness: s2 }),
+            ) => (s1 == s2 && b1 <= b2) || (matches!(s1, Signedness::Unsigned) && matches!(s2, Signedness::Signed) && b1 < b2),
+            (Some(HirType::Float { bits: b1 }), Some(HirType::Float { bits: b2 })) => b1 <= b2,
+            _ => false,
+        }
+    }
+
     // A guarded sequence can arrive as either Some(payload) or a bare lift.
     // Unwrap at the read site so a later Option operation still sees the box,
     // and an assignment that killed the presence proof cannot reuse a shadow.
     fn guarded_sequence_inner(&self, expr: &HirExpr, ctx: &FunctionContext) -> Option<TypeId> {
-        let HirExprKind::Local(index) = expr.kind else { return None };
-        if !ctx.presence_guarded.contains(&index) {
+        if !self.is_presence_guarded_expr(expr, ctx) {
             return None;
         }
         let inner = self.module.types.optional_inner(expr.ty).or_else(|| self.optional_enum_payload_inner(expr.ty))?;
@@ -1135,8 +1184,7 @@ impl Lowerer {
     }
 
     pub(in crate::hir::lower) fn guarded_payload_inner(&self, expr: &HirExpr, ctx: &FunctionContext) -> Option<TypeId> {
-        let HirExprKind::Local(index) = expr.kind else { return None };
-        if !ctx.presence_guarded.contains(&index) {
+        if !self.is_presence_guarded_expr(expr, ctx) {
             return None;
         }
         let inner = self
@@ -1179,13 +1227,27 @@ impl Lowerer {
             self.guarded_sequence_read(expr, ctx)
         } else {
             let expr = Self::narrowed_view_retarget(expr, false, ctx);
-            if self.guarded_payload_inner(&expr, ctx) == Some(slot) {
-                HirExpr {
+            if let Some(inner) = self
+                .guarded_payload_inner(&expr, ctx)
+                .filter(|inner| self.is_guarded_payload_compatible_with_slot(*inner, slot))
+            {
+                let unwrapped = HirExpr {
                     kind: HirExprKind::BuiltinCall {
                         name: "rt_unwrap_or_self".to_string(),
                         args: vec![expr],
                     },
-                    ty: slot,
+                    ty: inner,
+                };
+                if inner == slot || self.module.types.same_declared_type(inner, slot) {
+                    HirExpr { ty: slot, ..unwrapped }
+                } else {
+                    HirExpr {
+                        kind: HirExprKind::Cast {
+                            expr: Box::new(unwrapped),
+                            target: slot,
+                        },
+                        ty: slot,
+                    }
                 }
             } else {
                 expr
@@ -2525,11 +2587,30 @@ impl Lowerer {
         // Check for SIMD vector instance methods
         let receiver_hir = self.lower_expr(receiver, ctx)?;
         let receiver_hir = Self::narrowed_payload_read(receiver_hir, ctx);
-        // `p.unwrap()` with `p` a tested accessor binding whose element
-        // answers `unwrap` itself (a `Result`, or a type that declares the
-        // method): the call is the element's, on the checked payload.
+        // `p.unwrap()` with `p` a tested accessor binding (or a direct
+        // `a.last().unwrap()` / `b.pop().unwrap()` call) whose element answers
+        // `method` itself (a `Result`, or a type that declares the method):
+        // the call is the element's, on the checked payload.
         let own_method = self.element_answers(receiver_hir.ty, method);
-        let receiver_hir = if own_method { self.tested_accessor_payload(receiver_hir, ctx) } else { receiver_hir };
+        let receiver_hir = if own_method {
+            let receiver_hir = self.tested_accessor_payload(receiver_hir, ctx);
+            if self.is_slot_yielding_array_accessor(&receiver_hir)
+                && !self.is_optional_source_type(receiver_hir.ty)
+                && self.has_declared_user_method(receiver_hir.ty, method)
+            {
+                HirExpr {
+                    kind: HirExprKind::BuiltinCall {
+                        name: "rt_unwrap_or_trap".to_string(),
+                        args: vec![receiver_hir.clone()],
+                    },
+                    ty: receiver_hir.ty,
+                }
+            } else {
+                receiver_hir
+            }
+        } else {
+            receiver_hir
+        };
         let receiver_hir = if super::stmt_lowering::keeps_option_receiver(method) {
             receiver_hir
         } else {
@@ -2944,6 +3025,36 @@ impl Lowerer {
         if return_ty == TypeId::ANY {
             if let Some(ufcs_ret) = self.ufcs_free_fn_return_type(recv_ty, method, hir_args.len()) {
                 return_ty = ufcs_ret;
+            }
+        }
+
+        // A user enum declaring its own Option/Result-named method (e.g.
+        // `enum MyBox: fn unwrap() -> i64`) must call `MyBox.unwrap(self)`
+        // directly: MIR's `MethodCall` lowering intercepts `"unwrap"` on any
+        // payload-bearing enum via `rt_unwrap_or_trap`.
+        if matches!(
+            method,
+            "unwrap" | "unwrap_err" | "is_some" | "is_none" | "is_ok" | "is_err"
+        ) && self.has_declared_user_method(recv_ty, method)
+        {
+            if let Some(HirType::Enum { name: enum_name, .. }) = self.module.types.get(recv_ty).cloned() {
+                if enum_name != "Option" && enum_name != "Result" {
+                    let qualified = format!("{enum_name}.{method}");
+                    let func_ty = self.globals.get(&qualified).copied().unwrap_or(TypeId::ANY);
+                    let mut call_args = Vec::with_capacity(1 + hir_args.len());
+                    call_args.push(receiver_hir);
+                    call_args.extend(hir_args);
+                    return Ok(HirExpr {
+                        kind: HirExprKind::Call {
+                            func: Box::new(HirExpr {
+                                kind: HirExprKind::Global(qualified),
+                                ty: func_ty,
+                            }),
+                            args: call_args,
+                        },
+                        ty: return_ty,
+                    });
+                }
             }
         }
 
@@ -4131,7 +4242,7 @@ impl Lowerer {
                     .map(|p| TraitMethodParamRow {
                         name: p.name.clone(),
                         type_name: Self::simple_param_type_name(p.ty.as_ref()),
-                        is_optional: matches!(p.ty.as_ref(), Some(ast::Type::Optional(_))),
+                        is_optional: Self::is_optional_param_type(p.ty.as_ref()),
                         is_dyn_trait: matches!(p.ty.as_ref(), Some(ast::Type::DynTrait(_))),
                     })
                     .collect(),
@@ -4635,7 +4746,12 @@ impl Lowerer {
             } else {
                 None
             };
-            if let Some(target_ty) = option_inner_ty.or(non_scalar_accessor_ty) {
+            if let Some(target_ty) = option_inner_ty.or(non_scalar_accessor_ty).filter(|inner| {
+                !matches!(
+                    self.module.types.get(*inner),
+                    Some(HirType::Enum { name, .. }) if name == "Result"
+                )
+            }) {
                 let else_expr = coerce_default(self, default_expr, target_ty);
                 let lowered = wrap_subject(&receiver, ctx, &|subject| HirExpr {
                     kind: HirExprKind::If {
@@ -4940,19 +5056,16 @@ impl Lowerer {
                         return Ok(Some(self.build_nullable_unwrap(receiver.clone(), local_idx, inner)));
                     }
                     // `.unwrap()` on an optional over a BoxInt-family scalar
-                    // (`i64?`): the JIT-lane value is a TAGGED word (raw
-                    // migration form), not necessarily an enum, so it must go
-                    // through `rt_unwrap_or_self` (which handles both forms) —
-                    // NOT `rt_enum_payload`, which returns nil for a non-enum.
-                    // Typed as the raw inner scalar, the name-keyed unbox in
-                    // mir `lower_builtin_call_expr` decodes it; before this,
-                    // `f().unwrap() + 1` computed 337 (== (42<<3)+1) on the
-                    // JIT lane while the interpreter said 43.
-                    // Bug: doc/08_tracking/bug/optional_i64_return_payload_corruption_2026-08-31.md
+                    // (`i64?`, `i32?`, ...): route through `rt_unwrap_or_trap`
+                    // so an absent flat-nil or boxed `None` traps ("called
+                    // unwrap on None"), while a present tagged int or boxed
+                    // `Some` is returned and decoded by MIR's `UnboxInt` arm.
+                    // Previously `rt_unwrap_or_self` passed a flat-nil word
+                    // back unchanged (seed_jit_absent_i64_optional_unwrap_does_not_stop_2026-12-24).
                     if let Some(inner) = self.optional_boxint_scalar_inner(receiver.ty) {
                         return Ok(Some(HirExpr {
                             kind: HirExprKind::BuiltinCall {
-                                name: "rt_unwrap_or_self".to_string(),
+                                name: "rt_unwrap_or_trap".to_string(),
                                 args: vec![receiver.clone()],
                             },
                             ty: inner,
@@ -4972,25 +5085,15 @@ impl Lowerer {
                             ty: inner,
                         }));
                     }
-                    // `f32?`/`f64?` unwrap: the same flat-nullable tagged
-                    // contract as the BoxInt arm above, but the payload
-                    // decoder is `UnboxFloat`, not `UnboxInt` -- the
-                    // name-keyed MIR tail (`lowering_expr_builtin.rs`,
-                    // `rt_unwrap_or_self` + `slot_holds_tagged_optional`)
-                    // already routes results typed F32/F64 through
-                    // `unbox_scalar_for_raw_slot`. Before this arm,
-                    // `.unwrap()` on a float optional fell through to generic
-                    // method dispatch and read a garbage register on BOTH
-                    // lanes (measured: `getf(true).unwrap()` on a `f64?`
-                    // holding 3.25 printed a nondeterministic denormal, with
-                    // different tails on JIT vs interpreter). Required by the
-                    // `parse_float`/`parse_f64` typing arm, whose results are
-                    // unwrapped by real callers.
+                    // `f32?`/`f64?` unwrap: route through `rt_unwrap_or_trap`
+                    // so absent flat-nil / boxed None traps; MIR's checked
+                    // float arm (`read_present_float_option_payload`) decodes
+                    // both boxed `Some(f)` and flat tagged float payloads.
                     if let Some(HirType::Pointer { inner, .. }) = self.module.types.get(receiver.ty) {
                         if matches!(*inner, TypeId::F32 | TypeId::F64) {
                             return Ok(Some(HirExpr {
                                 kind: HirExprKind::BuiltinCall {
-                                    name: "rt_unwrap_or_self".to_string(),
+                                    name: "rt_unwrap_or_trap".to_string(),
                                     args: vec![receiver.clone()],
                                 },
                                 ty: *inner,
@@ -5006,7 +5109,7 @@ impl Lowerer {
                             Some(HirType::Enum { name, .. }) if name != "Result" && name != "Option");
                     if let Some(payload_ty) = self
                         .enum_payload_type_for_builtin_method(receiver.ty)
-                        .filter(|_| !is_enum_element)
+                        .filter(|_| !is_enum_element && !self.has_declared_user_method(receiver.ty, "unwrap"))
                     {
                         let name = match self.module.types.get(receiver.ty) {
                             Some(HirType::Enum { name, .. }) if name == "Result" || name == "Option" => {
@@ -5060,6 +5163,7 @@ impl Lowerer {
                 }
                 "is_some"
                     if matches!(receiver.ty, TypeId::ANY | TypeId::NIL)
+                        || self.module.types.optional_inner(receiver.ty).is_some()
                         || self.enum_has_variant_for_builtin_method(receiver.ty, "Some") =>
                 {
                     return Ok(Some(HirExpr {
@@ -5072,6 +5176,7 @@ impl Lowerer {
                 }
                 "is_none"
                     if matches!(receiver.ty, TypeId::ANY | TypeId::NIL)
+                        || self.module.types.optional_inner(receiver.ty).is_some()
                         || self.enum_has_variant_for_builtin_method(receiver.ty, "None") =>
                 {
                     return Ok(Some(HirExpr {

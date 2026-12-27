@@ -729,3 +729,54 @@ fn the_default_of_a_result_opens_an_optional_payload() {
         assert_eq!(run_jit_function(&source, "probe"), 0, "{ty}");
     }
 }
+
+/// seed_jit_accessor_into_option_method_parameter_2026-12-24:
+/// `Option<T>` method parameters receive array accessors as optionals just like `T?`.
+#[test]
+fn accessor_into_option_generic_method_parameter_preserves_value() {
+    let source = r#"
+struct S:
+    k: i64
+    fn at(x: Option<i64>) -> i64: x.unwrap_or(9)
+    static fn pick(x: Option<i64>) -> i64: x.unwrap_or(9)
+fn free_opt(x: Option<i64>) -> i64: x.unwrap_or(9)
+fn main() -> i64:
+    val a: [i64] = [3]
+    val e: [i64] = []
+    S(k: 1).at(a.last()) * 100000 + S.pick(a.last()) * 10000 + free_opt(a.last()) * 1000
+        + S(k: 1).at(e.last()) * 100 + S.pick(e.last()) * 10 + free_opt(e.last())
+"#;
+    assert_eq!(run_jit(source), 333999);
+}
+
+/// seed_jit_guarded_optional_field_or_wider_place_2026-12-24:
+/// guarded optional fields and narrower `i32?` into `i64` places open the payload.
+#[test]
+fn guarded_optional_field_and_wider_scalar_place_open_payload() {
+    let source = r#"
+class Q:
+    v: i64?
+    w: i32?
+    fn a() -> i64:
+        if self.v == nil: return 0
+        val n: i64 = self.v
+        n + 1
+    fn g() -> i64:
+        if self.v.is_some(): return take(self.v)
+        0
+fn take(n: i64) -> i64: n + 1
+fn wide(o: i32?) -> i64:
+    if o.is_none(): return 0
+    take(o)
+fn wideb(o: i32?) -> i64:
+    if o.is_none(): return 0
+    val n: i64 = o
+    n + 1
+fn main() -> i64:
+    Q(v: Some(3), w: None).a() * 1000
+        + Q(v: Some(3), w: None).g() * 100
+        + wide(Some(3i32)) * 10
+        + wideb(Some(3i32))
+"#;
+    assert_eq!(run_jit(source), 4444);
+}
