@@ -1,0 +1,142 @@
+"""
+## Purpose and audience
+
+Purpose: Verify ADR-007 single-owner consolidation across `nogc_sync_mut` and
+`nogc_async_mut` environment and I/O modules so co-compiled duplicate public
+symbol collisions do not re-grow.
+Audience: Runtime, stdlib, and compiler engineers maintaining cross-family facades.
+"""
+
+# @req REQ-SSPEC-LIB
+
+use std.spec.*
+use std.nogc_sync_mut.io.file_ops.{file_read, file_exists, file_size, file_size_raw}
+use std.nogc_async_mut.io.file_meta.{
+    file_exists as async_file_exists,
+    file_size as async_file_size,
+    file_size_raw as async_file_size_raw
+}
+use std.nogc_sync_mut.io.env_ops.{host_os as sync_host_os, host_arch as sync_host_arch}
+use std.nogc_async_mut.io.env_ops.{host_os as async_host_os, host_arch as async_host_arch}
+use std.nogc_sync_mut.io.string_helpers.{char_code as sync_char_code, hex_to_char as sync_hex_to_char}
+use std.nogc_async_mut.io.string_helpers.{char_code as async_char_code, hex_to_char as async_hex_to_char}
+use std.nogc_sync_mut.env.variables.{
+    env_get as sync_env_get,
+    env_get_or as sync_env_get_or,
+    env_set as sync_env_set,
+    env_unset as sync_env_unset,
+    env_has as sync_env_has
+}
+use std.nogc_async_mut.env.variables.{
+    env_get as async_env_get,
+    env_get_or as async_env_get_or,
+    env_set as async_env_set,
+    env_unset as async_env_unset,
+    env_has as async_env_has
+}
+use std.nogc_sync_mut.env.platform.{
+    detect_os as sync_detect_os,
+    detect_arch as sync_detect_arch,
+    is_windows as sync_is_windows,
+    is_unix as sync_is_unix,
+    get_temp_dir as sync_get_temp_dir
+}
+use std.nogc_async_mut.env.platform.{
+    detect_os as async_detect_os,
+    detect_arch as async_detect_arch,
+    is_windows as async_is_windows,
+    is_unix as async_is_unix,
+    get_temp_dir as async_get_temp_dir
+}
+use std.nogc_sync_mut.env.paths.{
+    path_separator as sync_env_path_sep,
+    split_path as sync_env_split_path,
+    path_deduplicate as sync_path_dedup
+}
+use std.nogc_async_mut.env.paths.{
+    path_separator as async_env_path_sep,
+    split_path as async_env_split_path,
+    path_deduplicate as async_path_dedup
+}
+use std.nogc_sync_mut.env.config.{parse_dotenv as sync_parse_dotenv}
+use std.nogc_async_mut.env.config.{parse_dotenv as async_parse_dotenv}
+use std.nogc_sync_mut.env.validation.{validate_var_name as sync_validate_var_name}
+use std.nogc_async_mut.env.validation.{validate_var_name as async_validate_var_name}
+
+fn local_definition_lines(src: text) -> [text]:
+    var hits: [text] = []
+    for line in src.split("\n"):
+        val t = line.trim()
+        if (t.starts_with("fn ") or t.starts_with("pub fn ") or
+            t.starts_with("extern fn ") or t.starts_with("class ") or
+            t.starts_with("struct ") or t.starts_with("enum ")):
+            hits.push(line)
+    hits
+
+describe "ADR-007 nogc_sync_mut and nogc_async_mut env/io single-owner consolidation":
+    it "shares identical env.variables and env.platform behavior across sync and async facades":
+        step("verify round-trip variable mutation across sync and async imports")
+        val key = "SIMPLE_T1_L7_DEDUP_PROBE_VAR"
+        val _ = sync_env_unset(key)
+        expect(sync_env_has(key)).to_equal(false)
+        expect(async_env_get_or(key, "fallback")).to_equal("fallback")
+        expect(sync_env_set(key, "alpha")).to_equal(true)
+        expect(async_env_get(key)).to_equal("alpha")
+        expect(sync_env_get(key)).to_equal("alpha")
+        expect(async_env_set(key, "beta")).to_equal(true)
+        expect(sync_env_get_or(key, "fallback")).to_equal("beta")
+        expect(async_env_unset(key)).to_equal(true)
+        expect(sync_env_has(key)).to_equal(false)
+
+        step("verify platform detectors agree identically across sync and async imports")
+        expect(sync_detect_os()).to_equal(async_detect_os())
+        expect(sync_detect_arch()).to_equal(async_detect_arch())
+        expect(sync_is_windows()).to_equal(async_is_windows())
+        expect(sync_is_unix()).to_equal(async_is_unix())
+        expect(sync_get_temp_dir()).to_equal(async_get_temp_dir())
+        expect(sync_get_temp_dir().len()).to_be_greater_than(0)
+
+    it "shares identical env.paths, env.config, env.validation, and io behavior across families":
+        step("verify PATH list manipulation, dotenv parsing, and variable name validation")
+        val sep = sync_env_path_sep()
+        expect(sep).to_equal(async_env_path_sep())
+        val sample = "/usr/bin" + sep + "/usr/bin" + sep + "/opt/bin"
+        expect(sync_env_split_path(sample)).to_equal(async_env_split_path(sample))
+        expect(sync_path_dedup(sample)).to_equal(async_path_dedup(sample))
+        expect(sync_parse_dotenv("FOO=bar\nQUOTED=\"hello\"\n")).to_equal(async_parse_dotenv("FOO=bar\nQUOTED=\"hello\"\n"))
+        expect(sync_validate_var_name("VALID_NAME_1")).to_equal(true)
+        expect(async_validate_var_name("1INVALID")).to_equal(false)
+
+        step("verify io.env_ops, io.file_meta, and io.string_helpers parity")
+        expect(sync_host_os()).to_equal(async_host_os())
+        expect(sync_host_arch()).to_equal(async_host_arch())
+        val known_file = "src/lib/nogc_async_mut/io/file_meta.spl"
+        expect(file_exists(known_file)).to_equal(true)
+        expect(async_file_exists(known_file)).to_equal(true)
+        expect(file_size(known_file)).to_equal(async_file_size(known_file))
+        expect(file_size_raw(known_file)).to_equal(async_file_size_raw(known_file))
+        expect(file_size("src/lib/__missing_t1_l7_probe__.spl") < 0).to_equal(true)
+        expect(sync_char_code("A")).to_equal(65)
+        expect(async_char_code("A")).to_equal(65)
+        expect(sync_hex_to_char(10)).to_equal(async_hex_to_char(10))
+
+    it "keeps sync env facades and async io.string_helpers facade free of local definitions":
+        step("verify converted facades contain zero local fn/type definitions")
+        val facades: [text] = [
+            "src/lib/nogc_sync_mut/env/variables.spl",
+            "src/lib/nogc_sync_mut/env/platform.spl",
+            "src/lib/nogc_sync_mut/env/paths.spl",
+            "src/lib/nogc_sync_mut/env/config.spl",
+            "src/lib/nogc_sync_mut/env/validation.spl",
+            "src/lib/nogc_async_mut/io/string_helpers.spl"
+        ]
+        for facade in facades:
+            val src = file_read(facade)
+            expect(src.len()).to_be_greater_than(0)
+            expect(local_definition_lines(src).len()).to_equal(0)
+            expect(src).to_contain("export use ")
+
+        step("scan control: canonical owners retain real definitions")
+        expect(local_definition_lines(file_read("src/lib/nogc_async_mut/env/variables.spl")).len()).to_be_greater_than(15)
+        expect(local_definition_lines(file_read("src/lib/nogc_async_mut/env/platform.spl")).len()).to_be_greater_than(15)
+        expect(local_definition_lines(file_read("src/lib/nogc_sync_mut/io/string_helpers.spl")).len()).to_be_greater_than(2)
