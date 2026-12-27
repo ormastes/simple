@@ -1,0 +1,105 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Native: list joins of different kinds refuse mismatched pairs and box [any] + [u64]
+
+Reproducer for `native_typed_list_plus_any_list_reads_raw_or_is_empty_2026-12-25`:
+- `[any] + [u64]` previously returned an empty list (case 11 of `join.spl`).
+- `[i64] + a`, `[text] + a`, `[f64] + a`, `[bool] + a`, `[u64] + a`, `xs.extend(a)`,
+  and `xs += a` (with `a: [any]` or `list`) previously compiled without error and
+  read tagged items as raw words.
+- Incompatible typed pairs (`[u64] + [i64]`, `[i64] + [u64]`, `[f64] + [i64]`,
+  `[f32] + [i32]`, `[bool] + [i64]`, `[text] + [i64]`, `[u32] + [i32]`)
+  previously compiled and returned empty lists or raw words.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os, file_read}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir.mir_lowering_types.{mir_error_is_fatal}
+use compiler.mir._MirLowering.module_lowering.*
+use test.helpers.native_program_run.{native_program_build, native_program_run_case, native_program_output}
+
+fn mir_fatal_messages(source: text) -> [text]:
+    val ast = parse_full_frontend(source, "list_join_repro.spl", "list_join_repro", Logger(level: 0))
+    var hl = HirLowering.with_filename("list_join_repro.spl")
+    val hir = hl.lower_module(ast)
+    var ml = MirLowering.new(hir.symbols)
+    val _ = ml.lower_module(hir)
+    var out: [text] = []
+    for err in ml.errors:
+        if mir_error_is_fatal(err):
+            out.push(err.message)
+    out
+
+fn has_substring(items: [text], needle: text) -> bool:
+    for item in items:
+        if item.contains(needle):
+            return true
+    false
+
+describe "typed list joined with [any] or incompatible list (repro)":
+    it "refuses [T] + [any], [T].concat([any]), [T].extend([any]), and [T] += [any] with E-LIST-TO-TYPED-LIST":
+        step("Verify E-LIST-TO-TYPED-LIST on +, concat, extend, and += for i64, text, f64, bool, u64")
+        val cases = [
+            "fn f(xs: [i64], a: [any]) -> [i64]: xs + a\n",
+            "fn f(xs: [text], a: [any]) -> [text]: xs + a\n",
+            "fn f(xs: [f64], a: [any]) -> [f64]: xs + a\n",
+            "fn f(xs: [bool], a: [any]) -> [bool]: xs + a\n",
+            "fn f(xs: [u64], a: [any]) -> [u64]: xs + a\n",
+            "fn f(xs: [i64]) -> [i64]:\n    val a: list = [1, 2]\n    xs + a\n",
+            "fn f(xs: [i64], a: [any]) -> [i64]: xs.concat(a)\n",
+            "fn f(a: [any]) -> [i64]:\n    var xs: [i64] = [1]\n    xs.extend(a)\n    xs\n",
+            "fn f(a: [any]) -> [i64]:\n    var xs: [i64] = [1]\n    xs += a\n    xs\n"
+        ]
+        var missing: [text] = []
+        for src in cases:
+            val msgs = mir_fatal_messages(src)
+            if not has_substring(msgs, "E-LIST-TO-TYPED-LIST"):
+                missing.push(src.trim() + " => " + msgs.join("; "))
+        expect(missing.join(" || ")).to_equal("")
+
+    it "refuses incompatible concrete typed list joins instead of producing empty or raw-word lists":
+        step("Verify compile errors on mismatched signed/unsigned, float/int, bool, and text pairs")
+        val bad_pairs = [
+            "fn f(a: [u64], b: [i64]) -> [u64]: a + b\n",
+            "fn f(a: [i64], b: [u64]) -> [i64]: a + b\n",
+            "fn f(a: [u32], b: [i32]) -> [u32]: a + b\n",
+            "fn f(a: [u8], b: [i8]) -> [u8]: a + b\n",
+            "fn f(a: [f64], b: [i64]) -> [f64]: a + b\n",
+            "fn f(a: [i64], b: [f64]) -> [f64]: a + b\n",
+            "fn f(a: [f32], b: [i32]) -> [f32]: a + b\n",
+            "fn f(a: [bool], b: [i64]) -> [bool]: a + b\n",
+            "fn f(a: [text], b: [i64]) -> [text]: a + b\n",
+            "fn f(a: [u64], b: [text]) -> [u64]: a + b\n",
+            "fn f(a: [i64]) -> [u64]:\n    var xs: [u64] = [1u64]\n    xs.extend(a)\n    xs\n",
+            "fn f(a: [i64]) -> [u8]:\n    var xs: [u8] = [1u8]\n    xs += a\n    xs\n"
+        ]
+        var missing: [text] = []
+        for src in bad_pairs:
+            val msgs = mir_fatal_messages(src)
+            if msgs.len() == 0:
+                missing.push(src.trim())
+        expect(missing.join(" || ")).to_equal("")
+
+    if host_os() != "linux":
+        skip("joins [any] + [u64] natively without returning an empty list", "the link line uses Linux linker flags")
+    else:
+        it "joins [any] + [u64] natively without returning an empty list":
+            step("Run fixture case 11 (a + words()) and wide u64 >= 2^63 join")
+            val fixture = file_read("test/fixtures/repro/list_join_any_side/join.spl")
+            expect(native_program_build(fixture, "list_join_any_side_repro11")).to_equal("")
+            expect(native_program_run_case("list_join_any_side_repro11", 11)).to_equal("6: 7 2.5 q true 5 6\n")
+            val wide_src = r"""fn main():
+    val a: [any] = ["h", 1, true]
+    val u: [u64] = [5u64, 9223372036854775808u64]
+    val j = a + u
+    print "{j.len()}: {j[0]} {j[1]} {j[2]} {j[3]} {j[4]}"
+"""
+            expect(native_program_output(wide_src, "list_join_any_plus_u64_wide")).to_equal("5: h 1 true 5 9223372036854775808\n")
