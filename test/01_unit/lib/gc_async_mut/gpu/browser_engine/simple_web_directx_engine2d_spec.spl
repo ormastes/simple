@@ -12,10 +12,11 @@ use std.spec.*
 use std.gc_async_mut.gpu.browser_engine.simple_web_renderer.{
     simple_web_resolved_engine2d_backend_name,
     simple_web_resolved_engine2d_backend_name_with_reason,
-    simple_web_render_html_to_pixels_with_engine2d_backend,
+    simple_web_render_html_to_pixels_with_resolved_engine2d_backend,
     simple_web_render_html_to_readback_with_engine2d_backend,
     simple_web_render_html_to_readback_with_engine2d_backend_at_scroll
 }
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_engine2d_presenter.{
     web_gpu_paint_backend_verdict,
     web_gpu_readback_device_proven_for_frame
@@ -140,6 +141,17 @@ describe "Simple Web DirectX Engine2D lane":
         expect(web_draw_ir_readback_absence(cpu_rb)).to_equal("device-lost")
         expect(web_draw_ir_readback_absence(empty_dev_rb)).to_equal("zero-length-readback")
 
+        step("browser_render_html_directx_at_scroll refuses zero and negative viewport extents")
+        val neg_both = browser_render_html_directx_at_scroll(HTML, -4, -4, 0)
+        val neg_one = browser_render_html_directx_at_scroll(HTML, -4, 4, 0)
+        val zero_dim = browser_render_html_directx_at_scroll(HTML, 0, 16, 0)
+        expect(neg_both.backend).to_equal("software")
+        expect(neg_both.reason).to_contain("invalid viewport extent")
+        expect(neg_one.backend).to_equal("software")
+        expect(neg_one.reason).to_contain("invalid viewport extent")
+        expect(zero_dim.backend).to_equal("software")
+        expect(zero_dim.reason).to_contain("invalid viewport extent")
+
     it "resolves directx honestly to directx or software with matching alias behavior":
         # @req REQ-SSPEC-LIB
         step("resolve directx and d3d11 aliases with reason")
@@ -157,7 +169,7 @@ describe "Simple Web DirectX Engine2D lane":
     it "renders HTML+CSS flex columns, borders, and scrolled content with parity and honest provenance":
         # @req REQ-SSPEC-LIB
         step("render software oracle at scroll_y=0 and scroll_y=10")
-        val oracle_0 = simple_web_render_html_to_pixels_with_engine2d_backend(HTML, W, H, "software")
+        val oracle_0 = simple_web_render_html_to_pixels_with_resolved_engine2d_backend(HTML, W, H, "software")
         val oracle_s = simple_web_render_html_to_readback_with_engine2d_backend_at_scroll(HTML, W, H, SCROLL_Y, "software").pixels
         expect(oracle_0.len()).to_equal(W * H)
         expect(oracle_s.len()).to_equal(W * H)
@@ -168,14 +180,16 @@ describe "Simple Web DirectX Engine2D lane":
         expect(_rgb_mismatches(oracle_0, oracle_s)).to_be_greater_than(0)
 
         step("render directx facade at scroll_y=0 and scroll_y=10")
+        val dx_probe = Engine2D.probe_backend(W, H, "directx")
         val (resolved, reason) = simple_web_resolved_engine2d_backend_name_with_reason(W, H, "directx")
+        val hw_directx = resolved == "directx" and dx_probe.selected_name == "directx"
         val rb_0 = simple_web_render_html_to_readback_with_engine2d_backend(HTML, W, H, "directx")
         val rb_s = simple_web_render_html_to_readback_with_engine2d_backend_at_scroll(HTML, W, H, SCROLL_Y, "directx")
         expect(rb_0.pixels.len()).to_equal(W * H)
         expect(rb_s.pixels.len()).to_equal(W * H)
         expect(_rgb_mismatches(rb_0.pixels, oracle_0)).to_equal(0)
         expect(_rgb_mismatches(rb_s.pixels, oracle_s)).to_equal(0)
-        if resolved == "directx":
+        if hw_directx:
             print("[probe-gpu] browser-directx: GPU-PROVEN source={rb_0.source} handle={rb_0.backend_handle} device={rb_0.device_identity}")
             expect(rb_0.source).to_equal("device_readback")
             expect(rb_0.backend_handle).to_be_greater_than(0)
@@ -184,9 +198,9 @@ describe "Simple Web DirectX Engine2D lane":
             expect(rb_s.backend_handle).to_be_greater_than(0)
             expect(rb_s.device_identity).to_be_greater_than(0)
         else:
-            print("[probe-gpu] browser-directx: GPU BRANCH SKIPPED (resolved={resolved} reason='{reason}')")
-            expect(rb_0.source == "cpu_mirror" or rb_0.source == "cpu_fallback").to_equal(true)
-            expect(rb_s.source == "cpu_mirror" or rb_s.source == "cpu_fallback").to_equal(true)
+            print("[probe-gpu] browser-directx: GPU BRANCH SKIPPED (resolved={resolved} selected={dx_probe.selected_name} source={rb_0.source} reason='{reason}')")
+            expect(web_gpu_readback_device_proven_for_frame(rb_0, W, H)).to_equal(false)
+            expect(web_gpu_readback_device_proven_for_frame(rb_s, W, H)).to_equal(false)
 
         step("render through browser_render_html_directx and scrolled twin with honest provenance")
         val br_0 = browser_render_html_directx(HTML, W, H)
@@ -195,7 +209,7 @@ describe "Simple Web DirectX Engine2D lane":
         expect(br_s.pixels.len()).to_equal(W * H)
         expect(_rgb_mismatches(br_0.pixels, oracle_0)).to_equal(0)
         expect(_rgb_mismatches(br_s.pixels, oracle_s)).to_equal(0)
-        if resolved == "directx":
+        if hw_directx:
             expect(br_0.backend).to_equal("directx")
             expect(br_0.reason).to_equal("")
             expect(br_s.backend).to_equal("directx")
