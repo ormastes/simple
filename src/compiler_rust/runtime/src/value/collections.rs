@@ -271,8 +271,9 @@ impl TransientHeapScope {
         }
     }
 
-    fn sync_index(&mut self) {
-        while self.indexed < self.objects.len() {
+    fn sync_index_up_to(&mut self, limit: usize) {
+        let target = limit.min(self.objects.len());
+        while self.indexed < target {
             let object = self.objects[self.indexed];
             if object.is_heap() {
                 let ptr = object.as_heap_ptr() as usize;
@@ -282,6 +283,11 @@ impl TransientHeapScope {
             }
             self.indexed += 1;
         }
+    }
+
+    fn sync_index(&mut self) {
+        let len = self.objects.len();
+        self.sync_index_up_to(len);
     }
 
     fn owns_heap_ptr(&mut self, root_ptr: *mut super::heap::HeapHeader) -> bool {
@@ -472,20 +478,28 @@ fn transient_untrack_in_scope(scope: &mut TransientHeapScope, value: RuntimeValu
             scope.objects[pos] = RuntimeValue::NIL;
         }
     }
+    // Reclaim trailing NIL tombstones in the unindexed tail so short-lived
+    // temporary allocations do not force monotonic Vec growth or index churn.
+    while scope.objects.len() > scope.indexed && scope.objects.last() == Some(&RuntimeValue::NIL) {
+        scope.objects.pop();
+    }
     // Every entry for this address must go, not just the newest: an
     // older duplicate left behind would be freed at scope end once
-    // `promoted` no longer filters it.
-    if window_start > 0 {
-        scope.sync_index();
+    // `promoted` no longer filters it. Only entries below `window_start`
+    // remain unchecked, so cap index sync at `older_end` instead of indexing
+    // the live unindexed tail.
+    let older_end = window_start.min(scope.objects.len());
+    if older_end > 0 {
+        scope.sync_index_up_to(older_end);
         if scope.index_ambiguous {
-            for object in scope.objects[..window_start].iter_mut() {
+            for object in scope.objects[..older_end].iter_mut() {
                 if same(object) {
                     *object = RuntimeValue::NIL;
                 }
             }
             scope.by_ptr.remove(&addr);
         } else if let Some(pos) = scope.by_ptr.remove(&addr) {
-            if same(&scope.objects[pos]) {
+            if pos < scope.objects.len() && same(&scope.objects[pos]) {
                 scope.objects[pos] = RuntimeValue::NIL;
             }
         }
