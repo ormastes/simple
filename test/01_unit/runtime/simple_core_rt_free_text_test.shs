@@ -1,0 +1,72 @@
+#!/bin/sh
+# Builds simple_core's core_memory.spl + core_string.spl into object files via
+# `native-build --backend llvm --no-mangle --emit-archive --threads 1`, links
+# simple_core_rt_free_text_probe.c in plain or AddressSanitizer mode, and runs it.
+# Usage: simple_core_rt_free_text_test.shs plain|asan
+set -u
+cd "$(dirname "$0")/../../.." || exit 2
+mode=${1:-plain}
+command -v "${CC:-clang}" >/dev/null || { echo "ERROR no clang"; exit 2; }
+
+pick_compiler() {
+    for cand in \
+        "${SIMPLE_CORE_COMPILER_BIN:-}" \
+        "${SIMPLE_BINARY:-}" \
+        bin/release/*/simple \
+        bin/simple \
+        "${SIMPLE_BIN:-}" \
+        "${SIMPLE_SEED_BINARY:-}"
+    do
+        if [ -n "$cand" ] && [ -x "$cand" ]; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    return 1
+}
+
+work=$(mktemp -d) || exit 2
+trap 'rm -rf "$work"' EXIT
+
+if [ -n "${SIMPLE_CORE_PROBE_OBJ_DIR:-}" ] && [ -d "$SIMPLE_CORE_PROBE_OBJ_DIR" ]; then
+    obj_dir="$SIMPLE_CORE_PROBE_OBJ_DIR"
+else
+    compiler="$(pick_compiler)" || { echo "ERROR no simple compiler binary"; exit 2; }
+    mkdir -p "$work/obj"
+    "$compiler" native-build --backend llvm --source src/runtime/simple_core \
+        --entry-closure --entry src/runtime/simple_core/core_memory.spl \
+        --no-mangle --emit-archive --output "$work/core_memory.a" --threads 1 >"$work/mem.log" 2>&1 || {
+        tail -n 15 "$work/mem.log"; echo "ERROR core_memory.a build failed"; exit 2;
+    }
+    "$compiler" native-build --backend llvm --source src/runtime/simple_core \
+        --entry-closure --entry src/runtime/simple_core/core_string.spl \
+        --no-mangle --emit-archive --output "$work/core_string.a" --threads 1 >"$work/str.log" 2>&1 || {
+        tail -n 15 "$work/str.log"; echo "ERROR core_string.a build failed"; exit 2;
+    }
+    (cd "$work/obj" && ar x "$work/core_memory.a" && ar x "$work/core_string.a" && rm -f _init_all.o __.SYMDEF*) || {
+        echo "ERROR archive unpack failed"; exit 2;
+    }
+    obj_dir="$work/obj"
+fi
+
+flags="-O1 -g -w"
+[ "$mode" = plain ] || flags="$flags -fsanitize=address"
+libs="-lm -lpthread"
+[ "$(uname -s)" != Linux ] || libs="$libs -ldl"
+
+# shellcheck disable=SC2086
+"${CC:-clang}" $flags test/01_unit/runtime/simple_core_rt_free_text_probe.c "$obj_dir"/*.o $libs -o "$work/probe" >"$work/cc.log" 2>&1 || {
+    tail -n 15 "$work/cc.log"; echo "ERROR probe link failed"; exit 2;
+}
+
+export ASAN_OPTIONS=detect_leaks=0:quarantine_size_mb=0:thread_local_quarantine_size_kb=0
+"$work/probe" >"$work/out" 2>&1
+code=$?
+grep -E 'FAIL:|ERROR: AddressSanitizer|double free' "$work/out" || true
+if [ "$code" -eq 0 ] && grep -q '^SIMPLE_CORE_RT_FREE_TEXT_PROBE PASSED ' "$work/out"; then
+    echo "ok $mode checks=$(grep -c '^  ok ' "$work/out")"
+    exit 0
+fi
+echo "BAD exit=$code"
+tail -n 20 "$work/out"
+exit 1
