@@ -1,6 +1,6 @@
 # The OAuth modules gave constant random values and tokens that no server issued
 
-**Status:** VERIFICATION_PENDING (P1, repaired in source)
+**Status:** FIXED (P1, verified 2026-12-27 wave1a-vp-verify)
 
 `std.oauth` in all four library families. No code in this repository used them.
 A program that did must be rebuilt, and its sessions renewed.

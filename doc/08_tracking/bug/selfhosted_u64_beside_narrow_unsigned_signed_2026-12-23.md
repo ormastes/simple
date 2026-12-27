@@ -1,6 +1,6 @@
 # The result of `+ - *` between a u64 and a narrower unsigned value is read as signed
 
-**Status:** VERIFICATION PENDING (P1)
+**Status:** FIXED (P1, verified 2026-12-27 wave1a-vp-verify)
 **Date:** 2026-12-23
 
 ## What goes wrong

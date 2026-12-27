@@ -1,6 +1,6 @@
 # Natively, an absent `i32?` is taken for a value by `if val`
 
-- **Status:** open
+- **Status:** FIXED (P1, verified 2026-12-27 wave1a-vp-verify)
 - **Severity:** P1, a wrong value without any message
 - **Where:** the self-hosted compiler, native code of 1.0.0-rc.78 (aarch64 Linux).
   The seed (JIT and interpreter) is right.

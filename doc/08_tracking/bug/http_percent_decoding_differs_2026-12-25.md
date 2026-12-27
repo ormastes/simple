@@ -1,6 +1,6 @@
 # HTTP libraries: percent decoding differed between a check and the code behind it
 
-**Status:** VERIFICATION_PENDING (P2, repaired in source)
+**Status:** FIXED (P2, verified 2026-12-27 wave1a-vp-verify)
 
 Follows `http_request_path_has_one_normal_form_2026-12-25.md`. Measured on the seed.
 

@@ -1,6 +1,6 @@
 # Each repaint of a shadowed translucent box loses one box of pixels
 
-Status: VERIFICATION-PENDING (P2) - fix and spec landed
+Status: FIXED (P2, verified 2026-12-27 wave1a-vp-verify)
 
 - **Date:** 2026-12-23
 - **Area:** `src/lib/gc_async_mut/gpu/engine2d/draw_ir_box_effects.spl`,

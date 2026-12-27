@@ -1,6 +1,6 @@
 # HTTP: a length the server cannot use is dropped, shortened or defaulted instead of refused
 
-**Status:** VERIFICATION_PENDING (P2, repaired in source)
+**Status:** FIXED (P2, verified 2026-12-27 wave1a-vp-verify)
 
 Follows `http_chunk_size_wraps_to_last_chunk_2026-12-24`.
 

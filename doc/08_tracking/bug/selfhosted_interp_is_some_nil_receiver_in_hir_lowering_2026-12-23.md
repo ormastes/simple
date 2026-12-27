@@ -1,6 +1,6 @@
 # Self-hosted `run`: a method whose impl is in another module than its class returns an untyped value
 
-**Status:** verification pending (P2). Fixed in source by lane R1; a Stage 2 built with the fix has not run yet.
+**Status:** FIXED (P2, verified 2026-12-27 wave1a-vp-verify)
 
 With the class in one module and its impl in another, the symbol table of `main` has no entry for the method, so the local
 that takes its result has no type. `is_some` on a nil field is then refused, and a `u64` is computed as signed without an

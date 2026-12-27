@@ -1,6 +1,6 @@
 # Panels of the LLM dashboard printed stored text as markup, or no data at all
 
-Status: fixed in source, verification pending natively. Found 2026-12-25 by reading.
+Status: FIXED (P2, verified 2026-12-27 wave1a-vp-verify)
 
 | Panel (`src/app/llm_dashboard/gui`) | Fault |
 |---|---|
