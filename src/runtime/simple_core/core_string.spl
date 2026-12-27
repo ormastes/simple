@@ -80,6 +80,8 @@ extern fn numeric_box_kind(value: i64) -> i64
 extern fn signed_integer_is_valid(value: i64) -> i64
 @unsafe(reason: "owned Simple lossless float projection after numeric validation; contract: total unbox of a numeric runtime value", capabilities: [ffi])
 extern fn rt_value_as_float(value: i64) -> f64
+@unsafe(reason: "owned Simple UInt constructor ABI; contract: exact tagged u64 box result", capabilities: [ffi])
+extern fn rt_value_u64(bits: i64) -> i64
 @unsafe(reason: "owned Simple UInt projection after numeric membership validation; contract: total unbox of a numeric runtime value", capabilities: [ffi])
 extern fn rt_value_as_u64(value: i64) -> i64
 @unsafe(reason: "process termination ABI; never returns; contract: terminates the process, never returns", capabilities: [ffi])
@@ -1365,11 +1367,9 @@ pub fn rt_char_from_code(code: i64) -> i64:
     text_dot_from_char_code(code)
 
 pub fn rt_any_add(left: i64, right: i64) -> i64:
-    # This Simple legacy entry point receives tagged operands. Default wide
-    # Int boxes remain numeric; the C namesake's raw-i64 ABI is unchanged.
-    if (tagged_numeric_kind(left) == 0x494E5431 or tagged_numeric_kind(right) == 0x494E5431) and tagged_signed_valid(left) and tagged_signed_valid(right):
-        return rt_tagged_add(left, right)
-    if (left & 7) == 1 or (right & 7) == 1:
+    # This Simple legacy entry point receives tagged operands. Registered
+    # strings concatenate; wide Int, UInt, and Float boxes stay numeric.
+    if registered_string_ptr(left) > 0 or registered_string_ptr(right) > 0:
         # A nil operand of text `+` stays empty text, as in rt_string_concat of C.
         val left_text = if left == 3: rt_string_new(0, 0) else: rt_to_string(left)
         val right_text = if right == 3: rt_string_new(0, 0) else: rt_to_string(right)
@@ -1378,6 +1378,14 @@ pub fn rt_any_add(left: i64, right: i64) -> i64:
     # floats must not be added as raw words.
     if tagged_float_valid(left) or tagged_float_valid(right):
         return _sffi_core_string_value_float(tagged_numeric_float(left) + tagged_numeric_float(right))
+    if tagged_uint_valid(left) or tagged_uint_valid(right):
+        return rt_tagged_add(left, right)
+    if (tagged_numeric_kind(left) == 0x494E5431 or tagged_numeric_kind(right) == 0x494E5431) and tagged_signed_valid(left) and tagged_signed_valid(right):
+        return rt_tagged_add(left, right)
+    if (left & 7) == 1 or (right & 7) == 1:
+        val left_text = if left == 3: rt_string_new(0, 0) else: rt_to_string(left)
+        val right_text = if right == 3: rt_string_new(0, 0) else: rt_to_string(right)
+        return rt_string_concat(left_text, right_text)
     return _sffi_core_string_rt_value_int(_sffi_core_string_rt_value_as_int(left) + _sffi_core_string_rt_value_as_int(right))
 
 @always_inline
@@ -1388,6 +1396,15 @@ fn tagged_numeric_kind(value: i64) -> i64:
 fn tagged_signed_valid(value: i64) -> bool:
     unsafe(capabilities: [ffi]): signed_integer_is_valid(value) != 0
 
+fn tagged_uint_valid(value: i64) -> bool:
+    (value & 7) == 1 and tagged_numeric_kind(value) == 0x55494E54
+
+fn tagged_u64_to_f64(bits: i64) -> f64:
+    if bits >= 0:
+        return bits as f64
+    val half = (bits >> 1) & 0x7FFFFFFFFFFFFFFF
+    ((half | (bits & 1)) as f64) * 2.0
+
 fn tagged_float_valid(value: i64) -> bool:
     val tag = value & 7
     tag == 2 or (tag == 1 and tagged_numeric_kind(value) == 0x464C5431)
@@ -1395,6 +1412,10 @@ fn tagged_float_valid(value: i64) -> bool:
 fn tagged_numeric_float(value: i64) -> f64:
     if tagged_float_valid(value):
         unsafe(capabilities: [ffi]): return rt_value_as_float(value)
+    if tagged_uint_valid(value):
+        var bits: i64 = 0
+        unsafe(capabilities: [ffi]): bits = rt_value_as_u64(value)
+        return tagged_u64_to_f64(bits)
     _sffi_core_string_rt_value_as_int(value) as f64
 
 fn tagged_add_failure(message_code: i64 = 0) -> i64:
@@ -1570,9 +1591,31 @@ fn tagged_unsigned_decimal(bits: i64) -> i64:
 pub fn rt_tagged_add(left: i64, right: i64) -> i64:
     if registered_string_ptr(left) > 0 or registered_string_ptr(right) > 0:
         return rt_string_concat(tagged_add_text(left), tagged_add_text(right))
-    val left_integer = tagged_signed_valid(left)
-    val right_integer = tagged_signed_valid(right)
+    val left_signed = tagged_signed_valid(left)
+    val right_signed = tagged_signed_valid(right)
+    val left_uint = tagged_uint_valid(left)
+    val right_uint = tagged_uint_valid(right)
+    val left_integer = left_signed or left_uint
+    val right_integer = right_signed or right_uint
     if left_integer and right_integer:
+        if left_uint or right_uint:
+            var lhs_bits: i64 = 0
+            var rhs_bits: i64 = 0
+            if left_uint:
+                unsafe(capabilities: [ffi]): lhs_bits = rt_value_as_u64(left)
+            else:
+                lhs_bits = _sffi_core_string_rt_value_as_int(left)
+            if right_uint:
+                unsafe(capabilities: [ffi]): rhs_bits = rt_value_as_u64(right)
+            else:
+                rhs_bits = _sffi_core_string_rt_value_as_int(right)
+            val sum_u = ((lhs_bits as u64) + (rhs_bits as u64)) as i64
+            var boxed_u: i64 = 0
+            unsafe(capabilities: [ffi]): boxed_u = rt_value_u64(sum_u)
+            var stored_u: i64 = 0
+            unsafe(capabilities: [ffi]): stored_u = rt_value_as_u64(boxed_u)
+            if tagged_uint_valid(boxed_u) and stored_u == sum_u: return boxed_u
+            return tagged_add_failure()
         # Compute modulo 2^63 without signed overflow, then restore the
         # sign-bit XOR and carry. This is exactly modulo-2^64 signed Add.
         val lhs = _sffi_core_string_rt_value_as_int(left)

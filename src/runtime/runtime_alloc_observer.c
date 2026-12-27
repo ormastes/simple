@@ -1616,15 +1616,16 @@ SPL_HOST_SYMBOL_DECL(1518, spl_wffi_call_i32_i64_u32_u32_f64_bits)
 SPL_HOST_SYMBOL_DECL(1519, spl_wffi_call_i64)
 SPL_HOST_SYMBOL_DECL(1520, spl_wffi_call_i64_checked)
 SPL_HOST_SYMBOL_DECL(1521, spl_wffi_call_i64_with_bytes)
-SPL_HOST_SYMBOL_DECL(1522, spl_wffi_cutlass_gemm_inspect_v1)
-SPL_HOST_SYMBOL_DECL(1523, spl_wffi_cutlass_gemm_submit_v1)
-SPL_HOST_SYMBOL_DECL(1524, spl_wffi_tile_aot_executor_prepare_v1)
-SPL_HOST_SYMBOL_DECL(1525, spl_wffi_tile_aot_executor_retire_v1)
-SPL_HOST_SYMBOL_DECL(1526, spl_wffi_try_call_i64_out)
-SPL_HOST_SYMBOL_DECL(1527, sqrt)
-SPL_HOST_SYMBOL_DECL(1528, sys_get_args)
-SPL_HOST_SYMBOL_DECL(1529, tan)
-SPL_HOST_SYMBOL_DECL(1530, trunc)
+SPL_HOST_SYMBOL_DECL(1522, spl_wffi_call_i64_with_bytes_checked)
+SPL_HOST_SYMBOL_DECL(1523, spl_wffi_cutlass_gemm_inspect_v1)
+SPL_HOST_SYMBOL_DECL(1524, spl_wffi_cutlass_gemm_submit_v1)
+SPL_HOST_SYMBOL_DECL(1525, spl_wffi_tile_aot_executor_prepare_v1)
+SPL_HOST_SYMBOL_DECL(1526, spl_wffi_tile_aot_executor_retire_v1)
+SPL_HOST_SYMBOL_DECL(1527, spl_wffi_try_call_i64_out)
+SPL_HOST_SYMBOL_DECL(1528, sqrt)
+SPL_HOST_SYMBOL_DECL(1529, sys_get_args)
+SPL_HOST_SYMBOL_DECL(1530, tan)
+SPL_HOST_SYMBOL_DECL(1531, trunc)
 static const SplHostSymbolEntry spl_host_symbol_table[] = {
     SPL_HOST_SYMBOL_ROW(1, __simple_intrinsic_bounds_check),
     SPL_HOST_SYMBOL_ROW(2, __simple_rt_string_byte_at),
@@ -3147,15 +3148,16 @@ static const SplHostSymbolEntry spl_host_symbol_table[] = {
     SPL_HOST_SYMBOL_ROW(1519, spl_wffi_call_i64),
     SPL_HOST_SYMBOL_ROW(1520, spl_wffi_call_i64_checked),
     SPL_HOST_SYMBOL_ROW(1521, spl_wffi_call_i64_with_bytes),
-    SPL_HOST_SYMBOL_ROW(1522, spl_wffi_cutlass_gemm_inspect_v1),
-    SPL_HOST_SYMBOL_ROW(1523, spl_wffi_cutlass_gemm_submit_v1),
-    SPL_HOST_SYMBOL_ROW(1524, spl_wffi_tile_aot_executor_prepare_v1),
-    SPL_HOST_SYMBOL_ROW(1525, spl_wffi_tile_aot_executor_retire_v1),
-    SPL_HOST_SYMBOL_ROW(1526, spl_wffi_try_call_i64_out),
-    SPL_HOST_SYMBOL_ROW(1527, sqrt),
-    SPL_HOST_SYMBOL_ROW(1528, sys_get_args),
-    SPL_HOST_SYMBOL_ROW(1529, tan),
-    SPL_HOST_SYMBOL_ROW(1530, trunc),
+    SPL_HOST_SYMBOL_ROW(1522, spl_wffi_call_i64_with_bytes_checked),
+    SPL_HOST_SYMBOL_ROW(1523, spl_wffi_cutlass_gemm_inspect_v1),
+    SPL_HOST_SYMBOL_ROW(1524, spl_wffi_cutlass_gemm_submit_v1),
+    SPL_HOST_SYMBOL_ROW(1525, spl_wffi_tile_aot_executor_prepare_v1),
+    SPL_HOST_SYMBOL_ROW(1526, spl_wffi_tile_aot_executor_retire_v1),
+    SPL_HOST_SYMBOL_ROW(1527, spl_wffi_try_call_i64_out),
+    SPL_HOST_SYMBOL_ROW(1528, sqrt),
+    SPL_HOST_SYMBOL_ROW(1529, sys_get_args),
+    SPL_HOST_SYMBOL_ROW(1530, tan),
+    SPL_HOST_SYMBOL_ROW(1531, trunc),
 };
 /* END GENERATED host symbol table */
 

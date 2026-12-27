@@ -28,6 +28,8 @@ use std.gc_async_mut.slang.host.slang_host.{host_os_name, host_env, host_file_ex
 
 @unsafe(reason: "passes a bounded caller-owned byte payload as one pointer argument", capabilities: [ffi, raw_ptr])
 extern fn spl_wffi_call_i64_with_bytes(fptr: i64, prefix_args: [i64], bytes: [u8], offset: i64, length: i64, suffix_args: [i64]) -> i64
+@unsafe(reason: "passes a bounded caller-owned byte payload as one pointer argument and returns [status, value]", capabilities: [ffi, raw_ptr])
+extern fn spl_wffi_call_i64_with_bytes_checked(fptr: i64, prefix_args: [i64], bytes: [u8], offset: i64, length: i64, suffix_args: [i64]) -> [i64]
 
 # Launch scratch layout: argv at 0, kernel-param pointer array at 1024, config at 2048.
 val LAUNCH_PARAMS_OFF = 1024
@@ -259,7 +261,13 @@ pub fn rocm_buffer_free(dev: RocmDevice, ptr: i64) -> Result<i64, text>:
 pub fn rocm_buffer_upload_bytes(dev: RocmDevice, buf: i64, bytes: [u8], offset: i64, byte_len: i64) -> Result<i64, text>:
     if offset < 0 or byte_len < 0 or offset + byte_len > bytes.len():
         return Err("ROCm: upload range {offset}+{byte_len} outside {bytes.len()} bytes")
-    val rc = spl_wffi_call_i64_with_bytes(dev.f_htod, [buf], bytes, offset, byte_len, [byte_len])
+    if byte_len == 0:
+        return Ok(0)
+    val call_res = spl_wffi_call_i64_with_bytes_checked(dev.f_htod, [buf], bytes, offset, byte_len, [byte_len])
+    if call_res.len() < 2 or call_res[0] != 0:
+        val status = if call_res.len() > 0: call_res[0] else: -1
+        return Err("ROCm: hipMemcpyHtoD WFFI dispatch failed (status={status})")
+    val rc = call_res[1]
     if rc != 0:
         return Err(_hip_err("hipMemcpyHtoD", rc))
     Ok(byte_len)

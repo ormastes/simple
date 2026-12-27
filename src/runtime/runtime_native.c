@@ -5378,6 +5378,8 @@ int64_t rt_value_int_wide(int64_t value) {
 int64_t rt_value_as_int_wide(int64_t value) {
     RtCoreWideInt* n = rt_core_as_heap_int(value);
     if (n) return n->value;
+    RtCoreUInt* u = rt_core_as_heap_uint(value);
+    if (u) return (int64_t)u->value;
     /* bug native_empty_dict_text_value_sigsegv_2026-07-20: codegen emits this
      * unbox on EVERY container read whose static element type is the erased i64
      * default -- including a `var d = {}` dict that actually holds text. A
@@ -5455,6 +5457,8 @@ int64_t rt_value_as_u64(int64_t value) {
 int64_t rt_value_unbox_int(int64_t value) {
     RtCoreWideInt* n = rt_core_as_heap_int(value);
     if (n) return n->value;
+    RtCoreUInt* u = rt_core_as_heap_uint(value);
+    if (u) return (int64_t)u->value;
     if ((((uint64_t)value) & RT_VALUE_TAG_MASK) == RT_VALUE_TAG_INT) return value >> 3;
     if (value == 11) return 1;  /* TAG_SPECIAL | SPECIAL_TRUE  */
     if (value == 19) return 0;  /* TAG_SPECIAL | SPECIAL_FALSE */
@@ -5673,6 +5677,10 @@ int8_t rt_value_is_int(int64_t value) {
 
 /* True for a heap-boxed unsigned 64-bit integer (RT_VALUE_HEAP_UINT). */
 int8_t rt_value_is_u64(int64_t value) {
+    return rt_core_as_heap_uint(value) != NULL ? 1 : 0;
+}
+
+int8_t rt_value_is_uint(int64_t value) {
     return rt_core_as_heap_uint(value) != NULL ? 1 : 0;
 }
 
@@ -6435,19 +6443,29 @@ int64_t rt_string_concat(int64_t left, int64_t right) {
 }
 
 /// Runtime dispatch for `any + any`: if either operand is a heap string, perform
-/// string concatenation; otherwise perform integer arithmetic addition.
+/// string concatenation; otherwise perform numeric addition (float, unsigned
+/// wide u64, or integer).
 /// This matches the interpreter's BinOp::Add behaviour for ANY-typed operands.
 int64_t rt_any_add(int64_t left, int64_t right) {
     if (rt_core_as_string(left) || rt_core_as_string(right)) {
         return rt_string_concat(left, right);
     }
+    RtCoreUInt* left_uint = rt_core_as_heap_uint(left);
+    RtCoreUInt* right_uint = rt_core_as_heap_uint(right);
     /* Float lane, as in rt_any_sub/mul (runtime_any_ops.c) and the Rust
      * runtime's rt_any_add: without it two tagged floats were added as raw
      * words, yielding a denormal (jit_error_paths_followups item 14). */
     if (rt_value_is_float(left) || rt_value_is_float(right)) {
-        double l = rt_value_is_float(left) ? rt_value_as_float(left) : (double)rt_value_as_int(left);
-        double r = rt_value_is_float(right) ? rt_value_as_float(right) : (double)rt_value_as_int(right);
+        double l = rt_value_is_float(left) ? rt_value_as_float(left)
+            : (left_uint ? (double)left_uint->value : (double)rt_value_as_int(left));
+        double r = rt_value_is_float(right) ? rt_value_as_float(right)
+            : (right_uint ? (double)right_uint->value : (double)rt_value_as_int(right));
         return rt_value_float(l + r);
+    }
+    if (left_uint || right_uint) {
+        uint64_t ul = left_uint ? left_uint->value : (uint64_t)rt_value_as_int(left);
+        uint64_t ur = right_uint ? right_uint->value : (uint64_t)rt_value_as_int(right);
+        return rt_value_u64((int64_t)(ul + ur));
     }
     return left + right;
 }
@@ -6461,11 +6479,29 @@ int64_t rt_tagged_add(int64_t left, int64_t right) {
     }
     RtCoreWideInt* left_wide = rt_core_as_heap_int(left);
     RtCoreWideInt* right_wide = rt_core_as_heap_int(right);
-    int left_integer = rt_core_is_int(left) || left_wide != NULL;
-    int right_integer = rt_core_is_int(right) || right_wide != NULL;
+    RtCoreUInt* left_uint = rt_core_as_heap_uint(left);
+    RtCoreUInt* right_uint = rt_core_as_heap_uint(right);
+    int left_signed = rt_core_is_int(left) || left_wide != NULL;
+    int right_signed = rt_core_is_int(right) || right_wide != NULL;
+    int left_integer = left_signed || left_uint != NULL;
+    int right_integer = right_signed || right_uint != NULL;
     int left_float = rt_core_is_float(left);
     int right_float = rt_core_is_float(right);
     if (left_integer && right_integer) {
+        if (left_uint || right_uint) {
+            uint64_t lhs = left_uint ? left_uint->value
+                : (uint64_t)(left_wide ? left_wide->value : rt_core_as_int(left));
+            uint64_t rhs = right_uint ? right_uint->value
+                : (uint64_t)(right_wide ? right_wide->value : rt_core_as_int(right));
+            uint64_t bits = lhs + rhs;
+            int64_t boxed = rt_value_u64((int64_t)bits);
+            RtCoreUInt* stored_u = rt_core_as_heap_uint(boxed);
+            if (stored_u && stored_u->value == bits) {
+                return boxed;
+            }
+            spl_panic("rt_tagged_add: lossless unsigned integer boxing failed");
+            return rt_core_nil();
+        }
         int64_t lhs = left_wide ? left_wide->value : rt_core_as_int(left);
         int64_t rhs = right_wide ? right_wide->value : rt_core_as_int(right);
         /* Native unchecked integer Add wraps at 64 bits. Avoid signed C UB;
@@ -6483,10 +6519,12 @@ int64_t rt_tagged_add(int64_t left, int64_t right) {
         return rt_core_nil();
     }
     if ((left_integer || left_float) && (right_integer || right_float)) {
-        double lhs = left_float ? rt_core_as_float(left) :
-            (double)(left_wide ? left_wide->value : rt_core_as_int(left));
-        double rhs = right_float ? rt_core_as_float(right) :
-            (double)(right_wide ? right_wide->value : rt_core_as_int(right));
+        double lhs = left_float ? rt_core_as_float(left)
+            : (left_uint ? (double)left_uint->value
+               : (double)(left_wide ? left_wide->value : rt_core_as_int(left)));
+        double rhs = right_float ? rt_core_as_float(right)
+            : (right_uint ? (double)right_uint->value
+               : (double)(right_wide ? right_wide->value : rt_core_as_int(right)));
         double sum = lhs + rhs;
         int64_t boxed = rt_value_float(sum);
         double stored = rt_core_as_float(boxed);
@@ -6497,9 +6535,9 @@ int64_t rt_tagged_add(int64_t left, int64_t right) {
         spl_panic("rt_tagged_add: lossless float boxing failed");
         return rt_core_nil();
     }
-    /* UInt has no admitted dynamic arithmetic policy in OperatorValue. Nil,
-     * bool, enum/error and other aggregate values are likewise not numeric.
-     * Never turn their tagged handles into a plausible integer result. */
+    /* Nil, bool, enum/error, unregistered pointers and other aggregate values
+     * are not numeric. Never turn their tagged handles into a plausible
+     * integer result. */
     spl_panic("rt_tagged_add: operands require signed integer, float or text");
     return rt_core_nil();
 }
@@ -15109,15 +15147,20 @@ static int spl_wffi_append_int_args(int64_t value, int64_t* raw, int64_t* count)
 /* Byte-descriptor dispatch, twin of the Rust runtime's
  * spl_wffi_call_i64_with_bytes_checked: the callee receives
  * prefix..., ptr, len, suffix... (at most 8 foreign args); ptr is NULL when
- * len == 0 and is valid only for the duration of the call. */
+ * len == 0 and is valid only for the duration of the call. Accepts both
+ * byte-packed `[u8]` (zero-copy) and unpacked `[u8]` (staged temporary copy,
+ * validated via rt_core_array_bytes_validate). */
 int64_t spl_wffi_call_i64_with_bytes_checked(int64_t fptr, int64_t prefix_args,
                                              int64_t bytes, int64_t offset,
                                              int64_t length, int64_t suffix_args) {
     if (fptr == 0) return spl_wffi_i64_checked_result(SPL_WFFI_NULL_FUNCTION, 0);
     RtCoreArray* owner = rt_core_as_array(bytes);
-    if (!owner || !(owner->flags & RT_CORE_ARRAY_FLAG_BYTES) || offset < 0 || length < 0 ||
+    if (!owner || offset < 0 || length < 0 ||
         offset > INT64_MAX - length || offset + length > owner->len ||
         (length > 0 && !owner->data)) {
+        return spl_wffi_i64_checked_result(SPL_WFFI_INVALID_ARGUMENT, 0);
+    }
+    if (owner->flags & (RT_CORE_ARRAY_FLAG_U64_PACKED | RT_CORE_ARRAY_FLAG_TUPLE)) {
         return spl_wffi_i64_checked_result(SPL_WFFI_INVALID_ARGUMENT, 0);
     }
     int64_t raw[10] = {0};
@@ -15134,19 +15177,42 @@ int64_t spl_wffi_call_i64_with_bytes_checked(int64_t fptr, int64_t prefix_args,
     if (prefix_count + 2 + suffix_count > 8) {
         return spl_wffi_i64_checked_result(SPL_WFFI_UNSUPPORTED_SIGNATURE, 0);
     }
-    raw[count++] = length == 0 ? 0 : (int64_t)(uintptr_t)((uint8_t*)owner->data + offset);
+    uint8_t* staged = NULL;
+    int64_t byte_ptr = 0;
+    if (owner->flags & RT_CORE_ARRAY_FLAG_BYTES) {
+        byte_ptr = length == 0 ? 0 : (int64_t)(uintptr_t)((uint8_t*)owner->data + offset);
+    } else {
+        if (rt_core_array_bytes_validate(bytes) < 0) {
+            return spl_wffi_i64_checked_result(SPL_WFFI_INVALID_ARGUMENT, 0);
+        }
+        if (length > 0) {
+            staged = (uint8_t*)malloc((size_t)length);
+            if (!staged) return spl_wffi_i64_checked_result(SPL_WFFI_INVALID_ARGUMENT, 0);
+            const int64_t* items = (const int64_t*)owner->data;
+            for (int64_t i = 0; i < length; i++) {
+                staged[i] = (uint8_t)rt_core_as_int(items[offset + i]);
+            }
+            byte_ptr = (int64_t)(uintptr_t)staged;
+        }
+    }
+    raw[count++] = byte_ptr;
     raw[count++] = length;
     for (int64_t i = 0; i < suffix_count; i++) raw[count++] = suffix_raw[i];
     SplArray* packed = rt_array_new(count);
-    if (!packed) return spl_wffi_i64_checked_result(SPL_WFFI_INVALID_ARGUMENT, 0);
+    if (!packed) {
+        free(staged);
+        return spl_wffi_i64_checked_result(SPL_WFFI_INVALID_ARGUMENT, 0);
+    }
     for (int64_t i = 0; i < count; i++) {
         if (!rt_array_push(packed, rt_value_int(raw[i]))) {
             rt_array_free(packed);
+            free(staged);
             return spl_wffi_i64_checked_result(SPL_WFFI_INVALID_ARGUMENT, 0);
         }
     }
     int64_t value = spl_wffi_call_i64(fptr, (int64_t)(uintptr_t)packed, count);
     rt_array_free(packed);
+    free(staged);
     return spl_wffi_i64_checked_result(SPL_WFFI_OK, value);
 }
 

@@ -61,7 +61,7 @@ int main(int argc, char** argv) {
         }
         int64_t operand;
         if (strcmp(argv[1], "nil") == 0) operand = rt_value_nil();
-        else if (strcmp(argv[1], "uint") == 0) operand = rt_value_u64(-1);
+        else if (strcmp(argv[1], "bool") == 0) operand = rt_value_bool(1);
         else if (strcmp(argv[1], "unregistered") == 0) operand = INT64_C(4096) | 1;
         else return 30;
         (void)rt_tagged_add(operand, rt_value_int(1));
@@ -80,6 +80,17 @@ int main(int argc, char** argv) {
     if (rt_any_add(rt_value_int(5), rt_value_int(3)) != rt_value_int(8)) return 10;
     if (rt_value_as_float(rt_any_add(rt_value_float(2.5), rt_value_float(0.5))) != 3.0) return 62;
     if (rt_value_as_float(rt_any_add(rt_value_int(3), rt_value_float(2.5))) != 5.5) return 63;
+    int64_t big_u_add = rt_tagged_add(rt_value_u64((int64_t)UINT64_C(9223372036854775818)), rt_value_int(1));
+    if (numeric_box_kind(big_u_add) != INT64_C(0x55494e54) ||
+        (uint64_t)rt_value_as_u64(big_u_add) != UINT64_C(9223372036854775819)) return 64;
+    int64_t wrap_u_add = rt_tagged_add(rt_value_u64(-1), rt_value_int(1));
+    if (numeric_box_kind(wrap_u_add) != INT64_C(0x55494e54) ||
+        (uint64_t)rt_value_as_u64(wrap_u_add) != 0) return 65;
+    if (rt_value_as_float(rt_tagged_add(rt_value_u64(8), rt_value_float(0.5))) != 8.5) return 66;
+    int64_t any_u_add = rt_any_add(rt_value_u64((int64_t)UINT64_C(9223372036854775818)), rt_value_int(1));
+    if (numeric_box_kind(any_u_add) != INT64_C(0x55494e54) ||
+        (uint64_t)rt_value_as_u64(any_u_add) != UINT64_C(9223372036854775819)) return 67;
+    if (rt_value_as_float(rt_any_add(rt_value_u64(8), rt_value_float(0.5))) != 8.5) return 68;
     if (!text_equal(rt_tagged_add(prefix, rt_value_int(INT64_C(1152921504606846976))), "n=1152921504606846976")) return 11;
     uint64_t wanted_bits = UINT64_C(0x3ff0000000000001), stored_bits;
     double precise, stored;

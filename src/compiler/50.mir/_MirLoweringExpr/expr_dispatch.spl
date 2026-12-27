@@ -4013,7 +4013,25 @@ impl MirLowering:
         # each call, retained until module end (Stage 2 MIR-phase OOM).
         var b = self.builder
         val boxed = match type_.kind:
-            case MirTypeKind.I64 | MirTypeKind.U64:
+            case MirTypeKind.U64:
+                # Unsigned 64-bit values must retain their unsigned kind when
+                # entering a dynamic container (`list` / `Any`), so dynamic
+                # arithmetic (`rt_any_sub`/`rt_any_div`/`rt_any_mod`/`rt_any_mul`)
+                # and ordered comparisons (`rt_any_lt`/`gt`/`le`/`ge`) operate
+                # unsigned even above 2^63
+                # (bug native_list_u64_above_i63_read_as_signed_2026-12-24).
+                val widened_u = b.emit_cast(mir_operand_copy(local), MirType.i64())
+                val box_u64_fn = MirOperand(kind: MirOperandKind.Const(
+                    MirConstValue.Str("rt_value_u64"),
+                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+                ), call_origin: MirCallOrigin.Runtime)
+                val boxed_u64 = b.emit_call(box_u64_fn, [mir_operand_copy(widened_u)], MirType.i64())
+                if val boxed_local = boxed_u64:
+                    boxed_local
+                else:
+                    val shift_u = b.emit_const_int(3)
+                    b.emit_binop(MirBinOp.Shl, mir_operand_copy(widened_u), mir_operand_copy(shift_u), MirType.i64())
+            case MirTypeKind.I64:
                 # 64-bit-wide integers are the ONLY kinds that can overflow the
                 # tagged immediate's 61-bit payload, so they -- and only they --
                 # pay a call. `v << 3` silently sign-extended any |v| >= 2^60
