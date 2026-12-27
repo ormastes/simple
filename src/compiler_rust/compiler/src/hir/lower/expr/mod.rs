@@ -2672,6 +2672,9 @@ impl Lowerer {
         let receiver_hir = match method {
             "is_some" | "is_none" if !own_method => self.array_accessor_as_optional(receiver_hir),
             "expect" | "unwrap_or" => self.scalar_accessor_as_optional(receiver_hir),
+            "unwrap" if matches!(receiver_hir.ty, TypeId::F32 | TypeId::F64) => {
+                self.scalar_accessor_as_optional(receiver_hir)
+            }
             _ => receiver_hir,
         };
 
@@ -5098,11 +5101,19 @@ impl Lowerer {
                     // `Node` and was refused with SPL-PAT-001.
                     // Bug: seed_jit_is_some_on_unwrapped_optional_enum_element_2026-12-25.
                     let is_optional_array_accessor = self.is_slot_yielding_array_accessor(&receiver)
-                        && (self.module.types.optional_inner(receiver.ty).is_some()
-                            || matches!(
-                                self.module.types.get(receiver.ty),
-                                Some(HirType::Enum { name, .. }) if name == "Option"
-                            ));
+                        && match &receiver.kind {
+                            HirExprKind::MethodCall { receiver: arr, .. } => match self.module.types.get(arr.ty) {
+                                Some(HirType::Array { element, .. }) => {
+                                    self.module.types.optional_inner(*element).is_some()
+                                        || matches!(
+                                            self.module.types.get(*element),
+                                            Some(HirType::Enum { name, .. }) if name == "Option"
+                                        )
+                                }
+                                _ => false,
+                            },
+                            _ => false,
+                        };
                     if is_optional_array_accessor {
                         let local_idx = ctx.add_local(
                             "$opt_accessor_unwrap_subject".to_string(),
@@ -5220,20 +5231,77 @@ impl Lowerer {
                             ty: inner,
                         }));
                     }
-                    // `f32?`/`f64?` unwrap: route through `rt_unwrap_or_trap`
-                    // so absent flat-nil / boxed None traps; MIR's checked
-                    // float arm (`read_present_float_option_payload`) decodes
-                    // both boxed `Some(f)` and flat tagged float payloads.
-                    if let Some(HirType::Pointer { inner, .. }) = self.module.types.get(receiver.ty) {
-                        if matches!(*inner, TypeId::F32 | TypeId::F64) {
-                            return Ok(Some(HirExpr {
-                                kind: HirExprKind::BuiltinCall {
-                                    name: "rt_unwrap_or_trap".to_string(),
-                                    args: vec![receiver.clone()],
+                    // `f32?`/`f64?` / `Option<f32>`/`Option<f64>` unwrap:
+                    // check presence with `rt_is_some`, read the exact payload
+                    // with `rt_unwrap_or_self` (inlined by `float_option_inline`
+                    // with zero heap allocation), and trap on the absent branch
+                    // via `rt_unwrap_or_trap(nil)` so `a.pop().unwrap()` /
+                    // `c.unwrap()` never forces a box per call while still
+                    // trapping on None/nil.
+                    // Bug: seed_jit_float_accessor_default_leaks_box_2026-12-24
+                    let float_opt_inner = self
+                        .module
+                        .types
+                        .optional_inner(receiver.ty)
+                        .or_else(|| match self.module.types.get(receiver.ty) {
+                            Some(HirType::Enum { name, .. }) if name == "Option" => {
+                                self.enum_variant_payload_type_for_builtin_method(receiver.ty, "Some")
+                            }
+                            _ => None,
+                        })
+                        .filter(|ty| matches!(*ty, TypeId::F32 | TypeId::F64));
+                    if let Some(inner) = float_opt_inner {
+                        let build_unwrap = |subject: &HirExpr| -> HirExpr {
+                            HirExpr {
+                                kind: HirExprKind::If {
+                                    condition: Box::new(HirExpr {
+                                        kind: HirExprKind::BuiltinCall {
+                                            name: "rt_is_some".to_string(),
+                                            args: vec![subject.clone()],
+                                        },
+                                        ty: TypeId::BOOL,
+                                    }),
+                                    then_branch: Box::new(HirExpr {
+                                        kind: HirExprKind::BuiltinCall {
+                                            name: "rt_unwrap_or_self".to_string(),
+                                            args: vec![subject.clone()],
+                                        },
+                                        ty: inner,
+                                    }),
+                                    else_branch: Some(Box::new(HirExpr {
+                                        kind: HirExprKind::BuiltinCall {
+                                            name: "rt_unwrap_or_trap".to_string(),
+                                            args: vec![HirExpr {
+                                                kind: HirExprKind::Nil,
+                                                ty: TypeId::NIL,
+                                            }],
+                                        },
+                                        ty: inner,
+                                    })),
                                 },
-                                ty: *inner,
-                            }));
+                                ty: inner,
+                            }
+                        };
+                        if matches!(receiver.kind, HirExprKind::Local(_)) {
+                            return Ok(Some(build_unwrap(&receiver)));
                         }
+                        let local_idx = ctx.add_local(
+                            "$float_opt_unwrap_subject".to_string(),
+                            receiver.ty,
+                            simple_parser::ast::Mutability::Immutable,
+                        );
+                        let subject_ref = HirExpr {
+                            kind: HirExprKind::Local(local_idx),
+                            ty: receiver.ty,
+                        };
+                        return Ok(Some(HirExpr {
+                            kind: HirExprKind::LetIn {
+                                local_idx,
+                                value: Box::new(receiver.clone()),
+                                body: Box::new(build_unwrap(&subject_ref)),
+                            },
+                            ty: inner,
+                        }));
                     }
                     // `xs.pop()` on `[E]` is typed as the bare element. A user
                     // enum there IS the unwrapped value: the payload read below

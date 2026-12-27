@@ -780,3 +780,42 @@ fn main() -> i64:
 "#;
     assert_eq!(run_jit(source), 4444);
 }
+
+/// seed_jit_float_accessor_default_leaks_box_2026-12-24:
+/// `first`/`last`/`pop` on `[f64]` with `??`, `.unwrap()`, `.unwrap_or()`,
+/// `.expect()`, and `if val` preserve exact IEEE-754 precision (including `0.1`,
+/// `-0.0`, `3.0`) on present values, return the default on empty arrays, and
+/// keep `[f64?].pop().unwrap()` single-unwrapped to `f64?`.
+#[test]
+fn f64_array_accessor_coalesce_unwrap_and_optional_elem_preserve_values() {
+    let source = r#"
+fn probe() -> i64:
+    var a: [f64] = [0.1, 3.0]
+    val e: [f64] = []
+    var b: [f64] = [0.1, 3.0]
+    var c: [f64] = [0.1, 3.0]
+    var d: [f64] = [0.1, 3.0]
+    var opt_arr: [f64?] = [Some(0.1), Some(3.0)]
+    var bad = 0
+    if (a.first() ?? 9.0) != 0.1: bad = bad + 1
+    if (a.last() ?? 9.0) != 3.0: bad = bad + 2
+    if (e.first() ?? 9.0) != 9.0: bad = bad + 4
+    if (e.last() ?? 9.0) != 9.0: bad = bad + 8
+    if (b.pop() ?? 9.0) != 3.0: bad = bad + 16
+    if (b.pop() ?? 9.0) != 0.1: bad = bad + 32
+    if (b.pop() ?? 9.0) != 9.0: bad = bad + 64
+    if c.first().unwrap() != 0.1: bad = bad + 128
+    if c.last().unwrap() != 3.0: bad = bad + 256
+    if c.pop().unwrap() != 3.0: bad = bad + 512
+    if c.pop().unwrap() != 0.1: bad = bad + 1024
+    if d.pop().expect("x") != 3.0: bad = bad + 2048
+    if d.pop().unwrap_or(9.0) != 0.1: bad = bad + 4096
+    if d.pop().unwrap_or(9.0) != 9.0: bad = bad + 8192
+    val popped_last: f64? = opt_arr.pop().unwrap()
+    val popped_first: f64? = opt_arr.pop().unwrap()
+    if not popped_last.is_some() or (popped_last ?? 9.0) != 3.0: bad = bad + 16384
+    if not popped_first.is_some() or (popped_first ?? 9.0) != 0.1: bad = bad + 32768
+    bad
+"#;
+    assert_eq!(run_jit_function(source, "probe"), 0);
+}

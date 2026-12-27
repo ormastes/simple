@@ -300,8 +300,9 @@ impl Lowerer {
             Some(HirType::Array { element, .. }) => *element,
             _ => return lowered,
         };
-        // MIR builds the Option of an f32 from the call itself.
-        if element == TypeId::F32 {
+        // MIR builds the Option of an f32/f64 from the call itself (raw read
+        // for `[f64]`, then inlined by `float_option_inline` with zero boxes).
+        if matches!(element, TypeId::F32 | TypeId::F64) {
             return self.scalar_accessor_as_optional(lowered);
         }
         if !matches!(

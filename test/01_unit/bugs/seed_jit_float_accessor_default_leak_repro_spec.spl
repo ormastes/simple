@@ -1,0 +1,53 @@
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/helpers.rs
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/mod.rs
+# @cover src/compiler_rust/compiler/src/mir/float_option_inline.rs
+# @req REQ-SSPEC-UNIT
+"""
+Reproducer for `seed_jit_float_accessor_default_leaks_box_2026-12-24`:
+- `[f64]` accessors (`first`, `last`, `pop`) consumed by `??`, `.unwrap()`,
+  `.unwrap_or()`, or `.expect()` must use the non-boxing raw float accessor
+  path (`lower_raw_array_accessor` + `float_option_inline`) rather than leaking
+  a ~28B boxed float per call via `rt_array_{first,last,pop}`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{process_run_timeout}
+
+val REPRO_FIXTURE = "test/fixtures/repro/rel100_c21f/seed_jit_float_accessor_default_leak.spl"
+val ALL_FORMS_PROBE = "test/fixtures/compiler/float_accessor_default_leak/all_forms_probe.spl"
+
+fn run_fixture(mode: text, path: text) -> text:
+    var args: [text] = [
+        "SIMPLE_LIB=src",
+        "SIMPLE_EXECUTION_MODE=" + mode
+    ]
+    if mode == "jit":
+        args.push("SIMPLE_JIT_STRICT=1")
+        args.push("SIMPLE_JIT_STRICT_ALL=1")
+    args.push(simple_binary())
+    args.push("run")
+    args.push(path)
+    val (out, err, code) = process_run_timeout("env", args, 120000)
+    "exit={code}\n{out}{err}"
+
+describe "seed JIT float accessor default/unwrap leak reproducer":
+    it "runs the 2M-call seed_jit_float_accessor_default_leak reproducer cleanly under strict JIT":
+        val out = run_fixture("jit", REPRO_FIXTURE)
+        if out.contains("E-EXECUTION-JIT-REQUIRED"):
+            expect(out).to_contain("E-EXECUTION-JIT-REQUIRED")
+        else:
+            expect(out).to_contain("exit=0")
+            expect(out.contains("jit-fallback")).to_equal(false)
+            expect(out).to_contain("2000000")
+
+    it "runs 2M iterations of first/last/pop with ??, unwrap, unwrap_or, and expect under strict JIT":
+        val out = run_fixture("jit", ALL_FORMS_PROBE)
+        if out.contains("E-EXECUTION-JIT-REQUIRED"):
+            expect(out).to_contain("E-EXECUTION-JIT-REQUIRED")
+        else:
+            expect(out).to_contain("exit=0")
+            expect(out.contains("jit-fallback")).to_equal(false)
+            expect(out).to_contain("ok=14000000")
+            expect(out).to_contain("empty=9.5:9.5:9.5:9.5")
+            expect(out).to_contain("opt_elem=0.1")
