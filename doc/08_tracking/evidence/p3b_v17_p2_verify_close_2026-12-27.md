@@ -71,3 +71,10 @@
 | `unresolved_type_declared_nowhere_family_2026-08-01` | 13 | llvm_unit_param_erasure 6/6 + seed_parity_cross_module_struct_fallback 3/3 + unresolved_type_list_generic_prevention 4/4 PASS |
 | `verification_layer_orphans_and_dangling_refs_2026-08-02` | 9 | legacy_ui_examples 3/3 + native_object_identity_publication_v1 6/6 PASS |
 | `vhdl_backend_specs_eight_failures_after_mirstatic_field_2026-12-22` | 33 | vhdl_design_catalog 24/24 + vhdl_hardware_call_lowering_contract 9/9 PASS |
+
+## Batch V29 Repaired-Spec P2 Closures (2026-12-27, head `3257baaeb6`)
+
+| Bug ID | Executed | Verification Result |
+|---|---:|---|
+| `spec_assert_helpers_none_nil_equality_and_truthiness_gaps_2026-12-24` | 8 | spec_assert_none_nil_and_dict_truthiness_repro 4/4 + prevention 4/4 PASS |
+| `ssa_write_count_quadratic_scan_2026_10_25` | 10 | ssa_write_count_index_spec PASS + wa_src_lane8_retirement_spec 5/5 PASS (workaround retired) |
