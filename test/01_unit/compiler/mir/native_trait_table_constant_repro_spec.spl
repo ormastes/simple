@@ -1,0 +1,167 @@
+# @cover src/compiler/50.mir/_MirLowering/native_trait_conversion.spl
+# @cover src/compiler/70.backend/backend/_MirToLlvm/core_codegen.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Native trait-object vtable emitted as a module-level constant
+
+Reproducer for `native_trait_table_built_per_conversion_2026-12-24`:
+converting a concrete struct or class to a trait object previously allocated a
+fresh `(methods + 5)`-word vtable on the heap on every conversion. Each
+`(concrete_type, trait)` pair now emits one `internal constant [N x i64]`
+module global, and each conversion takes its address via `GlobalAddr` and
+allocates only the 2-word `(data, table_ptr)` trait object.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{file_write, dir_create_all, cwd_process, process_run_timeout, host_os}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+
+fn compile_trait_ir(source: text, name: text) -> text:
+    val ast = parse_full_frontend(source, name + ".spl", name, Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var hl = HirLowering.with_filename(name + ".spl")
+    val hir = hl.lower_module(ast)
+    for error in hl.errors:
+        if error.message.starts_with("[W-"): continue
+        return "hir: " + error.message
+    var ml = MirLowering.new(hir.symbols)
+    ml.free_returned_structs = true
+    val mir = ml.lower_module(hir)
+    for error in ml.errors:
+        if error.message.contains("(warning under profile"): continue
+        return "mir: " + error.message
+    var llvm = MirToLlvm.create(name, CodegenTarget.Host, None)
+    val ir = llvm.translate_module(mir)
+    if llvm.codegen_errors.len() > 0:
+        return "llvm: " + llvm.codegen_errors[0]
+    ir
+
+fn run_trait_native(source: text, name: text) -> text:
+    val ir = compile_trait_ir(source, name)
+    if ir.starts_with("parse:") or ir.starts_with("hir:") or ir.starts_with("mir:") or ir.starts_with("llvm:"):
+        return ir
+    val root = cwd_process()
+    val dir = root + "/build/test/native_trait_table_const/" + name
+    if not dir_create_all(dir):
+        return "cannot create " + dir
+    val shim = r"""#include <stdio.h>
+#include <stdlib.h>
+long long __simple_main(void);
+long long __simple_intrinsic_bounds_check(long long i, long long n) { (void)i; (void)n; exit(97); }
+static long long read_rss_pages(void) {
+    FILE *f = fopen("/proc/self/statm", "r");
+    if (!f) return -1;
+    long long size = 0, rss = 0;
+    if (fscanf(f, "%lld %lld", &size, &rss) != 2) rss = -1;
+    fclose(f);
+    return rss;
+}
+int main(void) {
+    long long before = read_rss_pages();
+    long long r = __simple_main();
+    long long after = read_rss_pages();
+    if (before >= 0 && after >= 0 && (after - before) > 2048) {
+        fprintf(stderr, "rss grew by %lld pages\n", after - before);
+        return 98;
+    }
+    return (int)r;
+}
+"""
+    if not file_write(dir + "/main.ll", ir) or not file_write(dir + "/shim.c", shim):
+        return "cannot write to " + dir
+    var args = ["-D_GNU_SOURCE", "-DSIMPLE_RUNTIME_MEMORY_OWNER=1", "-I" + root + "/src/runtime", "-O1", "-w",
+        "-ffunction-sections", "-fdata-sections", dir + "/main.ll", dir + "/shim.c"]
+    for unit in ["runtime_native", "runtime_memory", "runtime_legacy_core", "runtime_memtrack", "runtime_simd_utf8", "runtime_db", "runtime_privdrop_v1"]:
+        args.push(root + "/src/runtime/" + unit + ".c")
+    args = args + ["-Wl,--gc-sections", "-lm", "-lpthread", "-ldl", "-o", dir + "/main.exe"]
+    val (_, cerr, crc) = process_run_timeout("clang", args, 150000)
+    if crc != 0:
+        return "clang: " + cerr
+    val (out, err, rc) = process_run_timeout(dir + "/main.exe", [], 60000)
+    if rc != 0: "exit " + rc.to_text() + " after: " + out + err else: out
+
+fn count_substr(haystack: text, needle: text) -> i64:
+    val n = haystack.byte_len()
+    val m = needle.byte_len()
+    if m == 0 or m > n:
+        return 0
+    var count: i64 = 0
+    var i: i64 = 0
+    while i <= n - m:
+        if haystack.substring(i, i + m) == needle:
+            count = count + 1
+            i = i + m
+        else:
+            i = i + 1
+    count
+
+val REPRO_SRC = r"""trait Shape:
+    fn area() -> i64
+
+struct Sq:
+    s: i64
+
+class Re:
+    w: i64
+    h: i64
+
+impl Shape for Sq:
+    fn area() -> i64: self.s * self.s
+
+impl Shape for Re:
+    fn area() -> i64: self.w * self.h
+
+fn main() -> i64:
+    val sq = Sq(s: 4)
+    val re = Re(w: 3, h: 5)
+    var i = 0
+    var total = 0
+    while i < 200000:
+        val xs: [Shape] = [sq, re]
+        total = total + xs.len()
+        i = i + 1
+    val ys: [Shape] = [sq, re]
+    val areas = ys[0].area() + ys[1].area()
+    val s1: Shape = sq
+    val s2: Shape = Sq(s: 4)
+    val r1: Shape = re
+    val r2: Shape = re
+    print "{total} {areas} {s1 == s2} {r1 == r2} {s1 == r1}"
+    0
+"""
+
+describe "Native constant trait vtable (repro)":
+    it "emits one constant [6 x i64] vtable per concrete type and allocates no per-conversion vtable":
+        step("Compile REPRO_SRC to LLVM IR and inspect vtable globals and rt_alloc sizes")
+        val ir = compile_trait_ir(REPRO_SRC, "trait_table_repro_ir")
+        expect(ir.starts_with("parse:")).to_equal(false)
+        expect(ir.starts_with("hir:")).to_equal(false)
+        expect(ir.starts_with("mir:")).to_equal(false)
+        expect(ir.starts_with("llvm:")).to_equal(false)
+        # Exactly 2 constant vtables (Sq and Re), each 6 words = [6 x i64], align 8.
+        expect(count_substr(ir, "= internal constant [6 x i64]")).to_equal(2)
+        expect(ir).to_contain("@g___simple_trait_table_")
+        # Conversions use GlobalAddr and never heap-allocate a 6-word (48-byte) vtable.
+        expect(ir).to_contain("; GlobalAddr")
+        expect(ir.contains("call ptr @rt_alloc(i64 48)")).to_equal(false)
+        # Value struct sets reference_semantics word (slot 1) to 0; class sets it to 1.
+        expect(ir).to_contain("to i64), i64 0, i64 ptrtoint")
+        expect(ir).to_contain("to i64), i64 1, i64 ptrtoint")
+
+    if host_os() != "linux":
+        skip("executes 200k conversions with dispatch, equality, and release in bounded RSS", "the link line uses Linux linker flags")
+    else:
+        it "executes 200k conversions with dispatch, equality, and release in bounded RSS":
+            step("Link and execute REPRO_SRC natively under /proc/self/statm RSS check")
+            expect(run_trait_native(REPRO_SRC, "trait_table_repro_run")).to_equal("400000 31 true true false\n")

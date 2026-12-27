@@ -56,6 +56,44 @@ fn mir_param_is_me_receiver_v1(fn_is_mutable: bool, fn_is_method: bool, fn_is_st
         return true
     not fn_is_method and not fn_is_static
 
+fn rsf_fresh_fold_body_ok_v1(body: HirExpr, acc_sym: i64, depth: i64) -> bool:
+    """True when a 2-param `fold` lambda body has no statements/early exits and
+    every path yields `acc` or `acc + rhs` (with `rhs` not referencing `acc`),
+    guaranteeing the fold returns a fresh array buffer."""
+    if depth > 16:
+        return false
+    match body.kind:
+        case HirExprKind.Var(s) | HirExprKind.NamedVar(s, _):
+            s.id == acc_sym
+        case HirExprKind.Binary(HirBinOp.Add, left, right):
+            rsf_fresh_fold_body_ok_v1(left, acc_sym, depth + 1) and not rsf_mentioned_v1(HirNode.Expr(right), acc_sym)
+        case HirExprKind.If(cond, then_, Some(else_)):
+            not rsf_mentioned_v1(HirNode.Expr(cond), acc_sym) and then_.stmts.len() == 0 and then_.has and else_.stmts.len() == 0 and else_.has and rsf_fresh_fold_body_ok_v1(then_.value, acc_sym, depth + 1) and rsf_fresh_fold_body_ok_v1(else_.value, acc_sym, depth + 1)
+        case HirExprKind.Block(blk):
+            blk.stmts.len() == 0 and blk.has and rsf_fresh_fold_body_ok_v1(blk.value, acc_sym, depth + 1)
+        case _:
+            false
+
+fn rsf_expr_is_fresh_fold_array_v1(expr: HirExpr) -> bool:
+    """`xs.fold([..], \\a, x: ...)` that always returns a newly allocated array
+    buffer (empty/literal start and pure accumulator-append body)."""
+    match expr.kind:
+        case HirExprKind.MethodCall(_, method, args, resolution):
+            if method != "fold" or args.len() != 2 or not rsf_resolution_is_unresolved_v1(resolution):
+                return false
+            val fresh_start = match args[0].value.kind:
+                case HirExprKind.ArrayLit(_, _) | HirExprKind.ArrayRepeat(_, _, _): true
+                case _: false
+            if not fresh_start:
+                return false
+            match args[1].value.kind:
+                case HirExprKind.Lambda(params, body, _):
+                    params.len() == 2 and params[0].symbol.id != params[1].symbol.id and rsf_fresh_fold_body_ok_v1(body, params[0].symbol.id, 0)
+                case _:
+                    false
+        case _:
+            false
+
 fn rsf_buffer_only_layout_v1(layout: text) -> bool:
     layout == RSF_PRIM_LAYOUT_V1 or layout == RSF_TEXT_LAYOUT_V1
 var _rsf_last_copied_struct_inner_tree_v1: [i64] = []
@@ -4277,6 +4315,9 @@ impl MirLowering:
                 case HirExprKind.Var(_) | HirExprKind.NamedVar(_, _):
                     if not self.rsf_pushed_leaf_local_ok_v1(fn_def, rsf_bare_symbol_v1(leaf), layout):
                         return false
+                case HirExprKind.MethodCall(fold_recv, _, _, _):
+                    if not rsf_buffer_only_layout_v1(layout) or not rsf_expr_is_fresh_fold_array_v1(leaf) or not self.rsf_receiver_is_array_v1(fn_def, fold_recv):
+                        return false
                 case _:
                     return false
         true
@@ -5065,6 +5106,23 @@ impl MirLowering:
                 out[k] = true
         out
 
+    me rsf_receiver_is_array_v1(fn_: HirFunction, receiver: HirExpr) -> bool:
+        """True only when `receiver` is provably an array/slice expression or
+        has an array/slice HIR type — never a user class/struct defining `.fold`."""
+        match receiver.kind:
+            case HirExprKind.ArrayLit(_, _) | HirExprKind.ArrayRepeat(_, _, _) | HirExprKind.Range(_, _, _, _):
+                return true
+            case _: ()
+        if val rty = self.rsf_place_expr_type_v1(fn_, receiver):
+            match rty.kind:
+                case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_): return true
+                case HirTypeKind.Ref(inner, _):
+                    match inner.kind:
+                        case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_): return true
+                        case _: ()
+                case _: ()
+        false
+
     me scan_array_release_let_v1(fn_: HirFunction, blk: HirBlock, stmt_index: i64, stmt: HirStmt, sid: i64, init_expr: HirExpr, ix: RsfBodyIndexV1):
         """Admit `val r = [..]` / `val r = fresh_array_fn(..)` / a push-built `var r: [T] = []` for release at
         list fall-through and before later returns: one `Let`, every mention after it in its own list, every
@@ -5138,37 +5196,45 @@ impl MirLowering:
                     val declared_layout = self.rsf_array_value_elem_layout_v1(declared_call)
                     if declared_layout != "" and declared_layout != elem_layout:
                         return
-            case HirExprKind.MethodCall(_, _, _, _):
-                val chain_depth = self.rsf_pushed_chain_depth_v1(init_expr)
-                val push_place_opt = if chain_depth >= 2: rsf_pushed_chain_root_v1(init_expr) else: rsf_pushed_array_place_v1(init_expr)
-                if push_place_opt == None:
-                    return
-                val push_place = push_place_opt.unwrap()
-                val place_ty_opt = self.rsf_place_expr_type_v1(fn_, push_place)
-                if place_ty_opt == None:
-                    return
-                val place_ty = place_ty_opt.unwrap()
-                if not self.rsf_array_prim_elem_v1(place_ty):
-                    return
-                if rsf_let_type_present_v1(stmt.kind):
-                    val declared_push: HirType = rsf_let_type_v1(stmt.kind, rsf_dummy_type_v1())
-                    var inferred_push = false
-                    match declared_push.kind:
-                        case HirTypeKind.Infer(_, _): inferred_push = true
-                        case _: ()
-                    if not inferred_push and not self.rsf_array_prim_elem_v1(declared_push):
+            case HirExprKind.MethodCall(mc_recv, _, _, _):
+                if rsf_expr_is_fresh_fold_array_v1(init_expr) and self.rsf_receiver_is_array_v1(fn_, mc_recv):
+                    elem_layout = RSF_TEXT_LAYOUT_V1
+                    if rsf_let_type_present_v1(stmt.kind):
+                        val declared_fold: HirType = rsf_let_type_v1(stmt.kind, rsf_dummy_type_v1())
+                        if self.rsf_array_prim_elem_v1(declared_fold):
+                            elem_layout = RSF_PRIM_LAYOUT_V1
+                    mode = 8
+                else:
+                    val chain_depth = self.rsf_pushed_chain_depth_v1(init_expr)
+                    val push_place_opt = if chain_depth >= 2: rsf_pushed_chain_root_v1(init_expr) else: rsf_pushed_array_place_v1(init_expr)
+                    if push_place_opt == None:
                         return
-                ix.ensure_v1(fn_.body)
-                if chain_depth < 2:
-                    if not rsf_rest_may_change_place_v1(blk, stmt_index, push_place, sid, rsf_ix_captured_locals_v1(ix), self.rsf_ix_print_callees_v1(ix, fn_)):
+                    val push_place = push_place_opt.unwrap()
+                    val place_ty_opt = self.rsf_place_expr_type_v1(fn_, push_place)
+                    if place_ty_opt == None:
                         return
-                elem_layout = RSF_PRIM_LAYOUT_V1
-                val (pushes, _) = self.rsf_ix_push_scan_v1(ix, fn_.body, sid, elem_layout, false)
-                if pushes < 0:
-                    return
-                push_count = pushes
-                mode = 4
-                is_push_copy_candidate = true
+                    val place_ty = place_ty_opt.unwrap()
+                    if not self.rsf_array_prim_elem_v1(place_ty):
+                        return
+                    if rsf_let_type_present_v1(stmt.kind):
+                        val declared_push: HirType = rsf_let_type_v1(stmt.kind, rsf_dummy_type_v1())
+                        var inferred_push = false
+                        match declared_push.kind:
+                            case HirTypeKind.Infer(_, _): inferred_push = true
+                            case _: ()
+                        if not inferred_push and not self.rsf_array_prim_elem_v1(declared_push):
+                            return
+                    ix.ensure_v1(fn_.body)
+                    if chain_depth < 2:
+                        if not rsf_rest_may_change_place_v1(blk, stmt_index, push_place, sid, rsf_ix_captured_locals_v1(ix), self.rsf_ix_print_callees_v1(ix, fn_)):
+                            return
+                    elem_layout = RSF_PRIM_LAYOUT_V1
+                    val (pushes, _) = self.rsf_ix_push_scan_v1(ix, fn_.body, sid, elem_layout, false)
+                    if pushes < 0:
+                        return
+                    push_count = pushes
+                    mode = 4
+                    is_push_copy_candidate = true
             case HirExprKind.Var(psym) | HirExprKind.NamedVar(psym, _):
                 if self.nogc_strict or psym.id == sid or not self.rsf_is_non_mut_prim_array_param_v1(fn_, psym.id):
                     return
@@ -5257,6 +5323,10 @@ impl MirLowering:
                 return
             # For a buffer-only callee, element words remain valid after release.
             owned = link == "" or not rsf_buffer_only_layout_v1(self.fresh_array_returns[link])
+        elif mode == 8:
+            if not self.fresh_fold_array_locals.has(init_local.id) or not self.local_is_runtime_array(bound_local):
+                return
+            owned = false
         elif mode == 6:
             val effective_array_copy = if array_copy_dest >= 0: array_copy_dest else: self.last_array_value_copy_local
             if self.nogc_strict or bound_local.id != effective_array_copy or bound_local.id == init_local.id or not self.local_is_runtime_array(bound_local):
@@ -5942,6 +6012,7 @@ impl MirLowering:
         self.array_release_syms = {}
         self.array_release_owned = {}
         self.array_lit_owned = {}
+        self.fresh_fold_array_locals = {}
         self.array_release_inner_syms = {}
         self.array_overwrite_syms = {}
         self.reset_array_field_overwrite_state_v1()
