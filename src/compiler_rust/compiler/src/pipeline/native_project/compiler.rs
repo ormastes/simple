@@ -16,7 +16,7 @@ use crate::module_resolver::ModuleResolver;
 
 use super::{effective_target, is_entry_file, safe_canonicalize, source_root_for_file, ModuleImports, NativeProjectBuilder};
 use super::aggregate_layout::resolve_owner_has_vtable;
-use super::imports::{build_suffix_index, build_use_map_from_ast};
+use super::imports::{build_suffix_index, build_use_map_with_glob_ambiguities};
 use super::mangle::{mangle_mir, qualify_enum_runtime_names};
 use super::module_global_init::inject_freestanding_module_global_init;
 
@@ -813,8 +813,15 @@ pub(crate) fn compile_file_to_object(
         inject_freestanding_module_global_init(&mut ast, &module_prefix);
     }
 
-    // Build per-module use_map from AST `use` statements.
-    let use_map = build_use_map_from_ast(&ast, &imports.all_mangled, &imports.re_exports);
+    // Build per-module use_map from AST `use` statements, recording bare free
+    // functions brought by multiple star imports with distinct definitions.
+    let (use_map, glob_ambiguous) = build_use_map_with_glob_ambiguities(
+        &ast,
+        &imports.all_mangled,
+        &imports.re_exports,
+        &imports.free_fn_symbols,
+        &imports.public_fn_symbols,
+    );
 
     // HIR
     let resolver_roots = native_hir_resolver_roots(project_root, source_dirs);
@@ -918,6 +925,8 @@ pub(crate) fn compile_file_to_object(
     )
     .map_err(|e| format!("{}: mir: {e}", file_path.display()))?;
     drop(hir);
+    super::mangle::reject_ambiguous_glob_call_targets(&mir, &glob_ambiguous, &module_prefix)
+        .map_err(|e| format!("{}: {e}", file_path.display()))?;
     if !imports.runtime_shadow_exports.is_empty() {
         let declared: std::collections::HashSet<_> = mir.functions.iter().map(|f| &f.name).collect();
         let shadows: std::collections::HashMap<_, _> = use_map.iter()

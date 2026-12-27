@@ -961,6 +961,8 @@ fn native_project_extra_provider_resolves_symbol_and_suppresses_stub() {
         duplicate_enum_names: std::sync::Arc::new(std::collections::HashSet::new()),
         enum_runtime_names: std::sync::Arc::new(std::collections::HashMap::new()),
         data_exports: std::sync::Arc::new(std::collections::HashSet::new()),
+        free_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
+        public_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         fn_arities: std::sync::Arc::new(std::collections::HashMap::new()),
         fn_return_types: std::sync::Arc::new(std::collections::HashMap::new()),
         borrowed_params: Default::default(),
@@ -7449,6 +7451,8 @@ int main(void) { app_call(); return 0; }
         duplicate_enum_names: std::sync::Arc::new(std::collections::HashSet::new()),
         enum_runtime_names: std::sync::Arc::new(std::collections::HashMap::new()),
         data_exports: std::sync::Arc::new(std::collections::HashSet::new()),
+        free_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
+        public_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         fn_arities: std::sync::Arc::new(std::collections::HashMap::new()),
         fn_return_types: std::sync::Arc::new(std::collections::HashMap::new()),
         borrowed_params: Default::default(),
@@ -7572,6 +7576,8 @@ void __module_init_security_registry(void) {
         duplicate_enum_names: std::sync::Arc::new(std::collections::HashSet::new()),
         enum_runtime_names: std::sync::Arc::new(std::collections::HashMap::new()),
         data_exports: std::sync::Arc::new(std::collections::HashSet::new()),
+        free_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
+        public_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         fn_arities: std::sync::Arc::new(std::collections::HashMap::new()),
         fn_return_types: std::sync::Arc::new(std::collections::HashMap::new()),
         borrowed_params: Default::default(),
@@ -7887,6 +7893,8 @@ int main(int argc, char** argv) {
         duplicate_enum_names: std::sync::Arc::new(std::collections::HashSet::new()),
         enum_runtime_names: std::sync::Arc::new(std::collections::HashMap::new()),
         data_exports: std::sync::Arc::new(std::collections::HashSet::new()),
+        free_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
+        public_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         fn_arities: std::sync::Arc::new(std::collections::HashMap::new()),
         fn_return_types: std::sync::Arc::new(std::collections::HashMap::new()),
         borrowed_params: Default::default(),
@@ -8033,6 +8041,8 @@ int main(void) {
         duplicate_enum_names: std::sync::Arc::new(std::collections::HashSet::new()),
         enum_runtime_names: std::sync::Arc::new(std::collections::HashMap::new()),
         data_exports: std::sync::Arc::new(std::collections::HashSet::new()),
+        free_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
+        public_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         fn_arities: std::sync::Arc::new(std::collections::HashMap::new()),
         fn_return_types: std::sync::Arc::new(std::collections::HashMap::new()),
         borrowed_params: Default::default(),
@@ -8114,6 +8124,8 @@ int main(void) {
         duplicate_enum_names: std::sync::Arc::new(std::collections::HashSet::new()),
         enum_runtime_names: std::sync::Arc::new(std::collections::HashMap::new()),
         data_exports: std::sync::Arc::new(std::collections::HashSet::new()),
+        free_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
+        public_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         fn_arities: std::sync::Arc::new(std::collections::HashMap::new()),
         fn_return_types: std::sync::Arc::new(std::collections::HashMap::new()),
         borrowed_params: Default::default(),
@@ -8189,6 +8201,8 @@ int main(void) { return (int)run_check(); }
         duplicate_enum_names: std::sync::Arc::new(std::collections::HashSet::new()),
         enum_runtime_names: std::sync::Arc::new(std::collections::HashMap::new()),
         data_exports: std::sync::Arc::new(std::collections::HashSet::new()),
+        free_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
+        public_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         fn_arities: std::sync::Arc::new(std::collections::HashMap::new()),
         fn_return_types: std::sync::Arc::new(std::collections::HashMap::new()),
         borrowed_params: Default::default(),
@@ -8981,6 +8995,8 @@ fn test_freestanding_weak_boot_alias_uses_strong_simple_suffix_match() {
         duplicate_enum_names: std::sync::Arc::new(std::collections::HashSet::new()),
         enum_runtime_names: std::sync::Arc::new(std::collections::HashMap::new()),
         data_exports: std::sync::Arc::new(std::collections::HashSet::new()),
+        free_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
+        public_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         fn_arities: std::sync::Arc::new(std::collections::HashMap::new()),
         fn_return_types: std::sync::Arc::new(std::collections::HashMap::new()),
         borrowed_params: Default::default(),
@@ -9912,6 +9928,8 @@ fn empty_import_map_result() -> imports::ImportMapResult {
         enum_runtime_collision: None,
         data_exports: std::collections::HashSet::new(),
         data_literals: std::collections::HashMap::new(),
+        free_fn_symbols: std::collections::HashSet::new(),
+        public_fn_symbols: std::collections::HashSet::new(),
         fn_arities: std::collections::HashMap::new(),
         fn_return_types: std::collections::HashMap::new(),
         borrowed_params: Default::default(),
@@ -10183,6 +10201,8 @@ fn test_linker_fails_closed_on_undefined_runtime_symbol() {
         duplicate_enum_names: std::sync::Arc::new(std::collections::HashSet::new()),
         enum_runtime_names: std::sync::Arc::new(std::collections::HashMap::new()),
         data_exports: std::sync::Arc::new(std::collections::HashSet::new()),
+        free_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
+        public_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
         fn_arities: std::sync::Arc::new(std::collections::HashMap::new()),
         fn_return_types: std::sync::Arc::new(std::collections::HashMap::new()),
         borrowed_params: Default::default(),
@@ -11953,4 +11973,176 @@ pub fn turn_facade_alias(s: &mut P):
         result.borrowed_params.functions.get("mod_c__turn_facade_alias"),
         Some(&vec![Some(BorrowedParam::InPlace)])
     );
+}
+
+#[test]
+fn two_star_imports_of_one_function_are_rejected_and_precedence_rules_hold() {
+    let temp = tempfile::tempdir().unwrap();
+    let project_root = temp.path().join("proj");
+    let src = project_root.join("src");
+    fs::create_dir_all(&src).unwrap();
+
+    let nodes_path = src.join("nodes.spl");
+    let other_path = src.join("other.spl");
+    let plain_path = src.join("plain.spl");
+    let facade_path = src.join("nodes_facade.spl");
+
+    let nodes_src = "pub fn owner_len() -> i64:\n    10\npub fn only_nodes() -> i64:\n    7\n";
+    let other_src = "pub fn owner_len() -> i64:\n    20\n";
+    let plain_src = "fn owner_len() -> i64:\n    30\n";
+    let facade_src = "export use nodes.{owner_len}\n";
+
+    fs::write(&nodes_path, nodes_src).unwrap();
+    fs::write(&other_path, other_src).unwrap();
+    fs::write(&plain_path, plain_src).unwrap();
+    fs::write(&facade_path, facade_src).unwrap();
+
+    let file_sources = vec![
+        (nodes_path.clone(), nodes_src.to_string()),
+        (other_path.clone(), other_src.to_string()),
+        (plain_path.clone(), plain_src.to_string()),
+        (facade_path.clone(), facade_src.to_string()),
+    ];
+    let imports = super::imports::build_import_map(&file_sources, &[src.clone()], &src);
+    let mod_imports = ModuleImports {
+        inherited_default_symbols: std::sync::Arc::new(imports.inherited_default_symbols.clone()),
+        import_map: std::sync::Arc::new(imports.map.clone()),
+        ambiguous_names: std::sync::Arc::new(imports.ambiguous.clone()),
+        runtime_shadow_exports: std::sync::Arc::new(imports.runtime_shadow_exports.clone()),
+        all_mangled: std::sync::Arc::new(imports.all_mangled.clone()),
+        re_exports: std::sync::Arc::new(imports.re_exports.clone()),
+        trait_impls: std::sync::Arc::new(imports.trait_impls.clone()),
+        trait_method_names: std::sync::Arc::new(imports.trait_method_names.clone()),
+        vtable_type_owners: std::sync::Arc::new(imports.vtable_type_owners.clone()),
+        vtable_symbols: std::sync::Arc::new(imports.vtable_symbols.clone()),
+        vtable_trait_redirects: std::sync::Arc::new(imports.vtable_trait_redirects.clone()),
+        struct_defs: std::sync::Arc::new(imports.struct_defs.clone()),
+        unique_struct_owners: std::sync::Arc::new(imports.unique_struct_owners.clone()),
+        struct_module_owners: std::sync::Arc::new(imports.struct_module_owners.clone()),
+        duplicate_struct_defs: std::sync::Arc::new(imports.duplicate_struct_defs.clone()),
+        enum_defs: std::sync::Arc::new(imports.enum_defs.clone()),
+        duplicate_enum_names: std::sync::Arc::new(imports.duplicate_enum_names.clone()),
+        enum_runtime_names: std::sync::Arc::new(imports.enum_runtime_names.clone()),
+        data_exports: std::sync::Arc::new(imports.data_exports.clone()),
+        free_fn_symbols: std::sync::Arc::new(imports.free_fn_symbols.clone()),
+        public_fn_symbols: std::sync::Arc::new(imports.public_fn_symbols.clone()),
+        fn_arities: std::sync::Arc::new(imports.fn_arities.clone()),
+        fn_return_types: std::sync::Arc::new(imports.fn_return_types.clone()),
+        borrowed_params: std::sync::Arc::new(imports.borrowed_params),
+        readonly_params: std::sync::Arc::new(imports.readonly_params.clone()),
+        method_param_defaults: std::sync::Arc::new(imports.method_param_defaults.clone()),
+        struct_field_defaults: std::sync::Arc::new(imports.struct_field_defaults.clone()),
+        populate_global_struct_defs: true,
+        populate_global_enum_defs: true,
+    };
+
+    let compile_case = |filename: &str, body: &str| -> Result<Vec<u8>, String> {
+        let path = src.join(filename);
+        fs::write(&path, body).unwrap();
+        super::compiler::compile_file_to_object(
+            body,
+            &path,
+            &project_root,
+            &src,
+            &src,
+            &[src.clone()],
+            false,
+            "cranelift",
+            crate::optimizations::NativeOptimizationLevel::None,
+            true,
+            &mod_imports,
+            &None,
+            &None,
+        )
+    };
+
+    // 1. Two star imports bringing distinct definitions of `owner_len`: refused in BOTH orders.
+    for (idx, order) in [
+        "use nodes.*\nuse other.*\nfn main() -> i64:\n    owner_len()\n",
+        "use other.*\nuse nodes.*\nfn main() -> i64:\n    owner_len()\n",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let err = compile_case(&format!("ambig_{idx}.spl"), order)
+            .expect_err("two star imports of distinct `owner_len` must be refused");
+        assert!(err.contains("ambiguous call to `owner_len`"), "got: {err}");
+    }
+
+    // 2. Unused ambiguous name is allowed.
+    compile_case(
+        "unused_ok.spl",
+        "use nodes.*\nuse other.*\nfn main() -> i64:\n    only_nodes()\n",
+    )
+    .expect("unused ambiguous glob function must compile");
+
+    // 3. Caller's own function takes precedence over both star imports.
+    compile_case(
+        "own_wins.spl",
+        "use nodes.*\nuse other.*\nfn owner_len() -> i64:\n    99\nfn main() -> i64:\n    owner_len()\n",
+    )
+    .expect("own function must beat ambiguous star imports");
+
+    // 4. Explicit named import beats star imports regardless of order.
+    for (idx, body) in [
+        "use nodes.{owner_len}\nuse other.*\nfn main() -> i64:\n    owner_len()\n",
+        "use other.*\nuse nodes.{owner_len}\nfn main() -> i64:\n    owner_len()\n",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let ast = simple_parser::Parser::new(body).parse().unwrap();
+        let (use_map, ambig) = super::imports::build_use_map_with_glob_ambiguities(
+            &ast,
+            &imports.all_mangled,
+            &imports.re_exports,
+            &imports.free_fn_symbols,
+            &imports.public_fn_symbols,
+        );
+        assert_eq!(use_map.get("owner_len").map(String::as_str), Some("nodes__owner_len"));
+        assert!(!ambig.contains_key("owner_len"));
+        compile_case(&format!("explicit_wins_{idx}.spl"), body).expect("explicit import must resolve ambiguity");
+    }
+
+    // 5. Two routes to the same definition (direct + re-export facade) are not ambiguous.
+    for (idx, body) in [
+        "use nodes.*\nuse nodes_facade.*\nfn main() -> i64:\n    owner_len()\n",
+        "use nodes_facade.*\nuse nodes.*\nfn main() -> i64:\n    owner_len()\n",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let ast = simple_parser::Parser::new(body).parse().unwrap();
+        let (use_map, ambig) = super::imports::build_use_map_with_glob_ambiguities(
+            &ast,
+            &imports.all_mangled,
+            &imports.re_exports,
+            &imports.free_fn_symbols,
+            &imports.public_fn_symbols,
+        );
+        assert_eq!(use_map.get("owner_len").map(String::as_str), Some("nodes__owner_len"));
+        assert!(!ambig.contains_key("owner_len"));
+        compile_case(&format!("same_def_{idx}.spl"), body).expect("same definition via two routes must compile");
+    }
+
+    // 6. `pub fn` beats non-`pub fn` across two star imports in either order.
+    for (idx, body) in [
+        "use nodes.*\nuse plain.*\nfn main() -> i64:\n    owner_len()\n",
+        "use plain.*\nuse nodes.*\nfn main() -> i64:\n    owner_len()\n",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let ast = simple_parser::Parser::new(body).parse().unwrap();
+        let (use_map, ambig) = super::imports::build_use_map_with_glob_ambiguities(
+            &ast,
+            &imports.all_mangled,
+            &imports.re_exports,
+            &imports.free_fn_symbols,
+            &imports.public_fn_symbols,
+        );
+        assert_eq!(use_map.get("owner_len").map(String::as_str), Some("nodes__owner_len"));
+        assert!(!ambig.contains_key("owner_len"));
+        compile_case(&format!("pub_wins_{idx}.spl"), body).expect("pub fn must beat non-pub fn");
+    }
 }

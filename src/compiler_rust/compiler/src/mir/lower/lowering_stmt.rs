@@ -1507,10 +1507,21 @@ impl<'a> MirLowerer<'a> {
                                     HirType::Dict { value, .. } => Some(*value),
                                     _ => None,
                                 });
+                            // Optional scalar slots (`i64?`, `u8?`, `u64?`, `f64?`,
+                            // `bool?`, `Any?`, `Option<i64>`) hold tagged
+                            // RuntimeValues (not unboxed heap pointers): raw
+                            // scalars stored into them MUST be boxed so e.g.
+                            // `xs[1] = 3` on `[i64?]` stores tagged `3` instead
+                            // of raw `3` (`RuntimeValue::NIL`).
+                            // Bug: seed_jit_optional_scalar_list_elements_misread_2026-12-23
+                            let elem_is_tagged_optional = recv_elem_ty.is_some_and(|t| {
+                                self.slot_holds_tagged_value(t) || self.scalar_option_payload(t).is_some()
+                            });
                             let elem_is_heap = matches!(
                                 recv_elem_ty,
                                 Some(t)
                                     if t != TypeId::ANY
+                                        && !elem_is_tagged_optional
                                         && !matches!(
                                             t,
                                             TypeId::I8
@@ -1543,7 +1554,14 @@ impl<'a> MirLowerer<'a> {
                                     );
                                 let needs_float_boxing = !elem_is_heap && matches!(value.ty, TypeId::F32 | TypeId::F64);
                                 let needs_bool_boxing = !elem_is_heap && value.ty == TypeId::BOOL;
-                                if value.ty == TypeId::U64 && !elem_is_heap {
+                                if let Some(boxed_float) = recv_elem_ty
+                                    .filter(|_| !elem_is_heap)
+                                    .map(|et| self.box_int_for_optional_float(et, value.ty, val_reg))
+                                    .transpose()?
+                                    .flatten()
+                                {
+                                    boxed_float
+                                } else if value.ty == TypeId::U64 && !elem_is_heap {
                                     self.box_u64_runtime_value(val_reg)?
                                 } else if needs_int_boxing {
                                     self.with_func(|func, current_block| {

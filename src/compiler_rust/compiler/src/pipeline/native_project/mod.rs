@@ -649,6 +649,10 @@ pub(crate) struct ModuleImports {
     /// misrouted through the function-import fast path (which would return
     /// the symbol's address as the "value").
     pub data_exports: std::sync::Arc<std::collections::HashSet<String>>,
+    /// Mangled symbols of free functions (`fn` and `extern fn`).
+    pub free_fn_symbols: std::sync::Arc<std::collections::HashSet<String>>,
+    /// Mangled symbols of `pub` free functions (`pub fn` / `pub extern fn`).
+    pub public_fn_symbols: std::sync::Arc<std::collections::HashSet<String>>,
     /// Mangled function name → declared parameter count for cross-module free
     /// functions. Used to strip spurious nil receivers from module-qualified
     /// calls (see `ImportMapResult::fn_arities`).
@@ -1284,6 +1288,8 @@ impl NativeProjectBuilder {
                 duplicate_enum_names: std::sync::Arc::new(result.duplicate_enum_names),
                 enum_runtime_names: std::sync::Arc::new(result.enum_runtime_names),
                 data_exports: std::sync::Arc::new(result.data_exports),
+                free_fn_symbols: std::sync::Arc::new(result.free_fn_symbols),
+                public_fn_symbols: std::sync::Arc::new(result.public_fn_symbols),
                 fn_arities: std::sync::Arc::new(result.fn_arities),
                 fn_return_types: std::sync::Arc::new(result.fn_return_types),
                 borrowed_params: std::sync::Arc::new(result.borrowed_params),
@@ -1314,6 +1320,8 @@ impl NativeProjectBuilder {
                 duplicate_enum_names: std::sync::Arc::new(std::collections::HashSet::new()),
                 enum_runtime_names: std::sync::Arc::new(std::collections::HashMap::new()),
                 data_exports: std::sync::Arc::new(std::collections::HashSet::new()),
+                free_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
+                public_fn_symbols: std::sync::Arc::new(std::collections::HashSet::new()),
                 fn_arities: std::sync::Arc::new(std::collections::HashMap::new()),
                 fn_return_types: std::sync::Arc::new(std::collections::HashMap::new()),
                 borrowed_params: Default::default(),

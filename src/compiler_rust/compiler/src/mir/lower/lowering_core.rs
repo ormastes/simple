@@ -768,6 +768,10 @@ pub struct MirLowerer<'a> {
 /// Read-only view of the in-progress call-tree fixed point.
 pub(super) struct CallTreeReadOnlyCtx<'a> {
     admitted: &'a HashMap<String, Vec<Option<TypeId>>>,
+    /// When set, `leaf_stmt_ok` / `leaf_expr_ok` also admits index, field, and
+    /// array-append mutations to plain non-`param` locals whose type cannot
+    /// transitively share mutable storage with this value-struct type.
+    disjoint_mut_target: Option<TypeId>,
 }
 
 /// One site-J entry copy released on function exit (`emit_param_copy_frees`).
@@ -1958,6 +1962,129 @@ impl<'a> MirLowerer<'a> {
         hit
     }
 
+    /// True when mutating through a `mut` parameter (or local) of type `mut_ty`
+    /// could observe or alter any heap storage reachable from a value-struct
+    /// parameter of type `struct_ty`.
+    ///
+    /// Pure scalars, `text`, `void`, and `nil` carry no mutable heap storage
+    /// (in Simple, `mut` scalar write-backs occur in the caller after return).
+    /// For composite types, collects every transitively reachable mutable
+    /// storage identity (`Struct`/`Class` by nominal name, `Array` by element
+    /// type ignoring fixed size, `Dict` by `(key, value)`), treating `Any`,
+    /// `Unknown`, raw non-optional `Pointer`, `ExternClass`, `Promise`, `Mixin`,
+    /// and unregistered types conservatively as aliasing anything.
+    /// Bug: seed_value_struct_param_copied_when_sibling_param_is_mut_2026-12-23
+    pub(super) fn mut_param_may_reach_struct_storage(&self, mut_ty: TypeId, struct_ty: TypeId) -> bool {
+        #[derive(Hash, PartialEq, Eq)]
+        enum StorageKey {
+            StructName(String),
+            ArrayElem(TypeId),
+            Dict(TypeId, TypeId),
+        }
+
+        let is_immutable_leaf = |t: TypeId| {
+            Self::is_pure_primitive_scalar(t) || matches!(t, TypeId::STRING | TypeId::VOID | TypeId::NIL)
+        };
+        if is_immutable_leaf(mut_ty) {
+            return false;
+        }
+        if mut_ty == TypeId::ANY || struct_ty == TypeId::ANY || !mut_ty.is_known() || !struct_ty.is_known() {
+            return true;
+        }
+        if mut_ty == struct_ty {
+            return true;
+        }
+        let Some(registry) = self.type_registry else {
+            return true;
+        };
+
+        let collect = |root: TypeId| -> Option<HashSet<StorageKey>> {
+            let mut keys = HashSet::new();
+            let mut seen = HashSet::new();
+            let mut stack = vec![root];
+            while let Some(t) = stack.pop() {
+                if !seen.insert(t) || is_immutable_leaf(t) {
+                    continue;
+                }
+                if t == TypeId::ANY || !t.is_known() {
+                    return None;
+                }
+                // `T?` is lowered as a shared `HirType::Pointer` registered in
+                // `optional_inner`; traverse its payload rather than treating
+                // optional fields as opaque raw pointers.
+                if let Some(inner) = registry.optional_inner(t) {
+                    stack.push(inner);
+                    continue;
+                }
+                match registry.get(t) {
+                    Some(crate::hir::HirType::Struct { name, fields, .. }) => {
+                        keys.insert(StorageKey::StructName(name.clone()));
+                        for (_, fty) in fields {
+                            stack.push(*fty);
+                        }
+                    }
+                    Some(crate::hir::HirType::Array { element, .. }) => {
+                        keys.insert(StorageKey::ArrayElem(*element));
+                        stack.push(*element);
+                    }
+                    Some(crate::hir::HirType::Dict { key, value }) => {
+                        keys.insert(StorageKey::Dict(*key, *value));
+                        stack.push(*key);
+                        stack.push(*value);
+                    }
+                    Some(crate::hir::HirType::Enum { variants, .. }) => {
+                        for (_, payload) in variants {
+                            if let Some(fields) = payload {
+                                stack.extend(fields.iter().copied());
+                            }
+                        }
+                    }
+                    Some(crate::hir::HirType::Tuple(items)) | Some(crate::hir::HirType::Union { variants: items }) => {
+                        stack.extend(items.iter().copied());
+                    }
+                    Some(crate::hir::HirType::LabeledTuple(items)) => {
+                        stack.extend(items.iter().map(|(_, ty)| *ty));
+                    }
+                    Some(crate::hir::HirType::UnitType { repr, .. }) => {
+                        stack.push(*repr);
+                    }
+                    Some(crate::hir::HirType::Function { .. }) => {}
+                    Some(
+                        crate::hir::HirType::Int { .. }
+                        | crate::hir::HirType::Float { .. }
+                        | crate::hir::HirType::Bool
+                        | crate::hir::HirType::Char
+                        | crate::hir::HirType::String
+                        | crate::hir::HirType::Void
+                        | crate::hir::HirType::Nil,
+                    ) => {}
+                    Some(
+                        crate::hir::HirType::Pointer { .. }
+                        | crate::hir::HirType::ExternClass { .. }
+                        | crate::hir::HirType::Promise { .. }
+                        | crate::hir::HirType::Mixin { .. }
+                        | crate::hir::HirType::Any
+                        | crate::hir::HirType::Unknown
+                        | _,
+                    )
+                    | None => return None,
+                }
+            }
+            Some(keys)
+        };
+
+        let Some(mut_keys) = collect(mut_ty) else {
+            return true;
+        };
+        if mut_keys.is_empty() {
+            return false;
+        }
+        let Some(struct_keys) = collect(struct_ty) else {
+            return true;
+        };
+        mut_keys.iter().any(|k| struct_keys.contains(k))
+    }
+
     /// `true` when `copy_if_value_type` copies a value of type `ty`: a
     /// declared `struct` with a concrete, non-empty field list.
     pub(super) fn copies_as_value_struct(&self, ty: TypeId) -> bool {
@@ -2513,7 +2640,7 @@ impl<'a> MirLowerer<'a> {
         };
         // Argument index of every erased, non-`mut` parameter whose body can
         // observe a copy (`self` is not an argument but is local 0).
-        let candidates: Vec<usize> = callee
+        let candidates: Vec<(usize, usize)> = callee
             .params
             .iter()
             .enumerate()
@@ -2532,13 +2659,25 @@ impl<'a> MirLowerer<'a> {
                     && !p.is_mutable()
                     && !(!any_mut_param && self.struct_param_is_read_only_leaf(&callee.body, *local_idx))
             })
-            .map(|(arg_idx, _)| arg_idx)
+            .map(|(arg_idx, (local_idx, _))| (arg_idx, local_idx))
             .collect();
-        for arg_idx in candidates {
+        for (arg_idx, local_idx) in candidates {
             let (Some(arg), Some(reg)) = (args.get(arg_idx), arg_regs.get(arg_idx).copied()) else {
                 continue;
             };
             let arg_ty = self.recover_receiver_type(arg).unwrap_or(arg.ty);
+            if any_mut_param {
+                let skip_disjoint_mut = self.hir_functions_by_name.get(base_name).is_some_and(|callee| {
+                    let mut_sibling_may_alias = callee.params.iter().enumerate().any(|(j, q)| {
+                        j != local_idx && q.is_mutable() && self.mut_param_may_reach_struct_storage(q.ty, arg_ty)
+                    });
+                    !mut_sibling_may_alias
+                        && self.struct_param_is_read_only_with_disjoint_mut(&callee.body, local_idx, arg_ty)
+                });
+                if skip_disjoint_mut {
+                    continue;
+                }
+            }
             arg_regs[arg_idx] = self.copy_if_value_type(reg, arg_ty)?;
         }
         Ok(())
@@ -3553,11 +3692,39 @@ impl<'a> MirLowerer<'a> {
         {
             return false;
         }
+        if any_mut_param {
+            let mut_sibling_may_alias = func.params.iter().enumerate().any(|(j, p)| {
+                j != i && p.is_mutable() && self.mut_param_may_reach_struct_storage(p.ty, param.ty)
+            });
+            if !mut_sibling_may_alias
+                && self.struct_param_is_read_only_with_disjoint_mut(&func.body, i, param.ty)
+            {
+                return false;
+            }
+        }
         !self.struct_param_reads_precede_side_effects(&func.body, i)
     }
 
     pub(super) fn struct_param_is_read_only_leaf(&self, body: &[HirStmt], param: usize) -> bool {
         body.iter().all(|s| self.leaf_stmt_ok(s, param, None))
+    }
+
+    /// Read-only gate for a by-value struct parameter `param` (of type
+    /// `param_ty`) in a function that has sibling `mut` parameters proven
+    /// disjoint from `param_ty`: admits calls to store-free call-tree-admitted
+    /// callees and mutations to plain non-`param` locals whose types cannot
+    /// reach `param_ty`'s storage.
+    pub(super) fn struct_param_is_read_only_with_disjoint_mut(
+        &self,
+        body: &[HirStmt],
+        param: usize,
+        param_ty: TypeId,
+    ) -> bool {
+        let ctx = CallTreeReadOnlyCtx {
+            admitted: &self.call_tree_read_only_params,
+            disjoint_mut_target: Some(param_ty),
+        };
+        body.iter().all(|s| self.leaf_stmt_ok(s, param, Some(&ctx)))
     }
 
     pub(super) fn is_pure_primitive_scalar(ty: TypeId) -> bool {
@@ -3810,7 +3977,10 @@ impl<'a> MirLowerer<'a> {
     /// in primitive registers before any write can happen.
     pub(super) fn struct_param_reads_precede_side_effects(&self, body: &[HirStmt], param: usize) -> bool {
         let empty = HashMap::new();
-        let no_calls_or_index_writes = CallTreeReadOnlyCtx { admitted: &empty };
+        let no_calls_or_index_writes = CallTreeReadOnlyCtx {
+            admitted: &empty,
+            disjoint_mut_target: None,
+        };
         let mut saw_side_effect = false;
         let mut saw_param_in_prefix = false;
         for stmt in body {
@@ -3900,6 +4070,7 @@ impl<'a> MirLowerer<'a> {
             let updates: Vec<(String, Option<Vec<Option<TypeId>>>)> = {
                 let ctx = CallTreeReadOnlyCtx {
                     admitted: &admitted,
+                    disjoint_mut_target: None,
                 };
                 let mut updates = Vec::new();
                 for (name, defs) in &eligible {
@@ -4102,13 +4273,24 @@ impl<'a> MirLowerer<'a> {
                 *local_index != param && value.as_ref().is_none_or(|v| self.leaf_expr_ok(v, param, call_tree))
             }
             HirStmt::Assign { target, value } => {
+                let disjoint_target = call_tree.and_then(|c| c.disjoint_mut_target);
                 let target_ok = match &target.kind {
                     HirExprKind::Local(idx) => *idx != param,
-                    HirExprKind::Index { receiver, index } if call_tree.is_none() => {
+                    HirExprKind::Index { receiver, index }
+                        if call_tree.is_none()
+                            || disjoint_target
+                                .is_some_and(|pt| !self.mut_param_may_reach_struct_storage(receiver.ty, pt)) =>
+                    {
                         matches!(receiver.kind, HirExprKind::Local(idx) if idx != param)
                             && self.is_builtin_operand(receiver.ty)
                             && self.is_builtin_operand(index.ty)
                             && self.leaf_expr_ok(index, param, call_tree)
+                    }
+                    HirExprKind::FieldAccess { receiver, .. }
+                        if disjoint_target
+                            .is_some_and(|pt| !self.mut_param_may_reach_struct_storage(receiver.ty, pt)) =>
+                    {
+                        matches!(receiver.kind, HirExprKind::Local(idx) if idx != param)
                     }
                     _ => false,
                 };
@@ -4307,6 +4489,19 @@ impl<'a> MirLowerer<'a> {
                     && args.iter().all(|a| self.leaf_expr_ok(a, param, call_tree))
                 {
                     return true;
+                }
+                if let Some(target_ty) = call_tree.and_then(|c| c.disjoint_mut_target) {
+                    let is_disjoint_array_push = matches!(method.as_str(), "push" | "append")
+                        && matches!(receiver.kind, HirExprKind::Local(idx) if idx != param)
+                        && matches!(
+                            self.type_registry.and_then(|r| r.get(receiver.ty)),
+                            Some(crate::hir::HirType::Array { .. })
+                        )
+                        && !self.mut_param_may_reach_struct_storage(receiver.ty, target_ty)
+                        && args.iter().all(|a| self.leaf_expr_ok(a, param, call_tree));
+                    if is_disjoint_array_push {
+                        return true;
+                    }
                 }
                 let Some(ctx) = call_tree else {
                     return false;

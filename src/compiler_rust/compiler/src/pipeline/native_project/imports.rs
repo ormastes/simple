@@ -89,6 +89,12 @@ pub(crate) struct ImportMapResult {
     /// global's interface-slice row, so a literal-only edit reaches every
     /// caller whose slice names the global.
     pub data_literals: std::collections::HashMap<String, simple_parser::ast::Expr>,
+    /// Mangled symbols of free functions (`fn` and `extern fn`, never types,
+    /// methods, or data). Used to detect ambiguous bare calls across star imports.
+    pub free_fn_symbols: std::collections::HashSet<String>,
+    /// Mangled symbols of `pub` free functions (`pub fn` / `pub extern fn`), so
+    /// a `pub` definition beats a non-`pub` one across two star imports.
+    pub public_fn_symbols: std::collections::HashSet<String>,
     /// Mangled function name → declared parameter count. Used by the codegen
     /// backend to strip the spurious nil receiver that HIR→MIR lowering adds
     /// to module-qualified free function calls (`mod.func(args)` → MIR args
@@ -916,6 +922,8 @@ pub(crate) fn build_import_map(
     let mut duplicate_enum_defs: HashSet<String> = HashSet::new();
     let mut data_exports: HashSet<String> = HashSet::new();
     let mut data_literals: HashMap<String, simple_parser::ast::Expr> = HashMap::new();
+    let mut free_fn_symbols: HashSet<String> = HashSet::new();
+    let mut public_fn_symbols: HashSet<String> = HashSet::new();
     let mut fn_arities: HashMap<String, usize> = HashMap::new();
     let mut trait_impls: HashMap<String, Vec<String>> = HashMap::new();
     let mut vtable_type_owners: HashSet<String> = HashSet::new();
@@ -985,6 +993,7 @@ pub(crate) fn build_import_map(
     enum ItemSummary {
         Function {
             bodied_runtime: bool,
+            public: bool,
             name: String,
             mangled: String,
             arity: usize,
@@ -1214,6 +1223,7 @@ pub(crate) fn build_import_map(
                             };
                             items.push(ItemSummary::Function {
                                 bodied_runtime,
+                                public: f.visibility.is_public(),
                                 name: f.name.clone(),
                                 mangled,
                                 arity: f.params.len(),
@@ -1229,6 +1239,7 @@ pub(crate) fn build_import_map(
                         } else if let Some((k, v)) = interface_defaults {
                             items.push(ItemSummary::Function {
                                 bodied_runtime: false,
+                                public: false,
                                 name: String::new(),
                                 mangled: String::new(),
                                 arity: 0,
@@ -1580,6 +1591,7 @@ pub(crate) fn build_import_map(
             match item {
                 ItemSummary::Function {
                     bodied_runtime,
+                    public,
                     name,
                     mangled,
                     arity,
@@ -1598,6 +1610,10 @@ pub(crate) fn build_import_map(
                         interface_param_defaults.insert(key, defaults);
                     }
                     if !mangled.is_empty() {
+                        free_fn_symbols.insert(mangled.clone());
+                        if public {
+                            public_fn_symbols.insert(mangled.clone());
+                        }
                         fn_arities.insert(mangled.clone(), arity);
                         raw_to_mangled.entry(name.clone()).or_default().push(mangled.clone());
                         if borrowed.iter().any(Option::is_some) {
@@ -1670,6 +1686,10 @@ pub(crate) fn build_import_map(
                     );
                 }
                 ItemSummary::Extern { name, public, link } => {
+                    free_fn_symbols.insert(link.clone());
+                    if public {
+                        public_fn_symbols.insert(link.clone());
+                    }
                     if link == name {
                         raw_to_mangled.entry(name).or_default().push(link);
                     } else if public {
@@ -2348,6 +2368,8 @@ pub(crate) fn build_import_map(
         enum_runtime_collision,
         data_exports,
         data_literals,
+        free_fn_symbols,
+        public_fn_symbols,
         fn_arities,
         fn_return_types,
         borrowed_params,
@@ -2663,7 +2685,38 @@ pub(crate) fn build_use_map_from_ast(
     all_mangled: &std::collections::HashMap<String, Vec<String>>,
     re_exports: &std::collections::HashMap<String, std::collections::HashMap<String, String>>,
 ) -> std::collections::HashMap<String, String> {
+    let empty = std::collections::HashSet::new();
+    build_use_map_with_glob_ambiguities(ast, all_mangled, re_exports, &empty, &empty).0
+}
+
+/// Build a per-module use map and report bare free functions brought in by two
+/// or more star imports (`use a.*` + `use b.*`) with distinct definitions.
+///
+/// Precedence matches the seed interpreter, seed JIT, core interpreter, and
+/// self-hosted HIR (Decision 31 / bug
+/// `two_star_imports_of_one_name_pick_one_silently_2026-12-26`):
+/// 1. Explicit named/aliased import (`use m.{f}` / `use m.{f as g}`) always
+///    beats star imports regardless of statement order.
+/// 2. Two star-import routes to the same definition (e.g. a re-export facade)
+///    collapse to that single definition.
+/// 3. Among multiple star-import providers, `pub fn` beats non-`pub fn`
+///    regardless of import order.
+/// 4. Remaining multi-provider free functions are excluded from `use_map` and
+///    recorded in the returned ambiguity map so any actual reference fails
+///    compilation instead of silently taking the last import.
+pub(crate) fn build_use_map_with_glob_ambiguities(
+    ast: &simple_parser::ast::Module,
+    all_mangled: &std::collections::HashMap<String, Vec<String>>,
+    re_exports: &std::collections::HashMap<String, std::collections::HashMap<String, String>>,
+    free_fn_symbols: &std::collections::HashSet<String>,
+    public_fn_symbols: &std::collections::HashSet<String>,
+) -> (
+    std::collections::HashMap<String, String>,
+    std::collections::HashMap<String, Vec<String>>,
+) {
     let mut use_map = std::collections::HashMap::new();
+    let mut explicit_names = std::collections::HashSet::new();
+    let mut glob_fn_providers: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
     let mut scan = UseMapScan::default();
 
     super::discovery::visit_ast_nodes(&ast.items, &mut |item| match item {
@@ -2673,7 +2726,10 @@ pub(crate) fn build_use_map_from_ast(
                 &use_stmt.target,
                 all_mangled,
                 re_exports,
+                free_fn_symbols,
                 &mut use_map,
+                &mut explicit_names,
+                &mut glob_fn_providers,
                 &mut scan,
             );
         }
@@ -2683,19 +2739,56 @@ pub(crate) fn build_use_map_from_ast(
                 &export_use.target,
                 all_mangled,
                 re_exports,
+                free_fn_symbols,
                 &mut use_map,
+                &mut explicit_names,
+                &mut glob_fn_providers,
                 &mut scan,
             );
         }
         simple_parser::ast::Node::MultiUse(multi_use) => {
             for (path, target) in &multi_use.imports {
-                collect_use_imports(&path.segments, target, all_mangled, re_exports, &mut use_map, &mut scan);
+                collect_use_imports(
+                    &path.segments,
+                    target,
+                    all_mangled,
+                    re_exports,
+                    free_fn_symbols,
+                    &mut use_map,
+                    &mut explicit_names,
+                    &mut glob_fn_providers,
+                    &mut scan,
+                );
             }
         }
         _ => {}
     });
 
-    use_map
+    let mut glob_ambiguous: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    for (raw_name, mut providers) in glob_fn_providers {
+        if explicit_names.contains(&raw_name) {
+            continue;
+        }
+        if providers.len() > 1 {
+            let public_only: Vec<String> = providers
+                .iter()
+                .filter(|mangled| public_fn_symbols.contains(*mangled))
+                .cloned()
+                .collect();
+            if !public_only.is_empty() {
+                providers = public_only;
+            }
+        }
+        if providers.len() == 1 {
+            use_map.insert(raw_name, providers.into_iter().next().unwrap());
+        } else if providers.len() > 1 {
+            use_map.remove(&raw_name);
+            providers.sort();
+            glob_ambiguous.insert(raw_name, providers);
+        }
+    }
+
+    (use_map, glob_ambiguous)
 }
 
 fn collect_use_imports(
@@ -2703,7 +2796,10 @@ fn collect_use_imports(
     target: &simple_parser::ast::ImportTarget,
     all_mangled: &std::collections::HashMap<String, Vec<String>>,
     re_exports: &std::collections::HashMap<String, std::collections::HashMap<String, String>>,
+    free_fn_symbols: &std::collections::HashSet<String>,
     use_map: &mut std::collections::HashMap<String, String>,
+    explicit_names: &mut std::collections::HashSet<String>,
+    glob_fn_providers: &mut std::collections::HashMap<String, Vec<String>>,
     scan: &mut UseMapScan,
 ) {
     let segments: Vec<&str> = path_segments
@@ -2715,6 +2811,7 @@ fn collect_use_imports(
         simple_parser::ast::ImportTarget::Single(name) => {
             if let Some(mangled) = resolve_import_name(name, &segments, all_mangled, re_exports) {
                 use_map.insert(name.clone(), mangled);
+                explicit_names.insert(name.clone());
             }
             // A module-only import (`import std.env.variables`) is encoded as
             // path `std.env` plus Single(`variables`). Preserve collision-safe
@@ -2778,6 +2875,7 @@ fn collect_use_imports(
         simple_parser::ast::ImportTarget::Aliased { name, alias } => {
             if let Some(mangled) = resolve_import_name(name, &segments, all_mangled, re_exports) {
                 use_map.insert(alias.clone(), mangled);
+                explicit_names.insert(alias.clone());
             }
             // Whole-module alias (`use std.game2d as g`): key the module's
             // free functions as `g.<fn>` so `g.run(...)` resolves exactly as
@@ -2795,14 +2893,31 @@ fn collect_use_imports(
         }
         simple_parser::ast::ImportTarget::Group(items) => {
             for item in items {
-                collect_use_imports(path_segments, item, all_mangled, re_exports, use_map, scan);
+                collect_use_imports(
+                    path_segments,
+                    item,
+                    all_mangled,
+                    re_exports,
+                    free_fn_symbols,
+                    use_map,
+                    explicit_names,
+                    glob_fn_providers,
+                    scan,
+                );
             }
         }
         simple_parser::ast::ImportTarget::Glob => {
             let glob_scope = StrictImportScope::new(&segments, re_exports);
             for raw_name in all_mangled.keys().filter(|name| !name.starts_with('_')) {
                 if let Some(mangled) = glob_scope.resolve(raw_name, all_mangled) {
-                    use_map.insert(raw_name.clone(), mangled);
+                    if !raw_name.contains('.') && free_fn_symbols.contains(&mangled) {
+                        let providers = glob_fn_providers.entry(raw_name.clone()).or_default();
+                        if !providers.contains(&mangled) {
+                            providers.push(mangled);
+                        }
+                    } else if !explicit_names.contains(raw_name) {
+                        use_map.insert(raw_name.clone(), mangled);
+                    }
                 }
             }
         }

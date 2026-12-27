@@ -191,8 +191,13 @@ impl<'a> MirLowerer<'a> {
         let outer_elem_for_pack = self.type_registry.and_then(|tr| tr.get_array_element(outer_ty));
         let outer_is_non_u8_narrow_int = outer_elem_for_pack
             .is_some_and(|et| Self::is_narrow_int_array_element(et) && et != TypeId::U8);
+        let outer_is_tagged_optional = outer_elem_for_pack
+            .is_some_and(|et| self.slot_holds_tagged_optional(et));
         if !elements.is_empty()
-            && ((elements.iter().all(|elem| elem.ty == TypeId::U8) && !outer_is_non_u8_narrow_int) || outer_is_u8_array)
+            && ((elements.iter().all(|elem| elem.ty == TypeId::U8)
+                && !outer_is_non_u8_narrow_int
+                && !outer_is_tagged_optional)
+                || outer_is_u8_array)
         {
             if !self.array_push_returns_header && elements.len() > ARRAY_LITERAL_REPEAT_MIN {
                 let first = &elements[0];
@@ -244,7 +249,10 @@ impl<'a> MirLowerer<'a> {
         }
 
         if !elements.is_empty()
-            && ((elements.iter().all(|elem| elem.ty == TypeId::U64) && !outer_is_non_u8_narrow_int && !outer_is_u8_array)
+            && ((elements.iter().all(|elem| elem.ty == TypeId::U64)
+                && !outer_is_non_u8_narrow_int
+                && !outer_is_u8_array
+                && !outer_is_tagged_optional)
                 || outer_is_u64_array)
         {
             let capacity = elements.len() as i64;
@@ -532,7 +540,13 @@ impl<'a> MirLowerer<'a> {
             let needs_float_boxing = matches!(elem.ty, TypeId::F32 | TypeId::F64);
             let needs_bool_boxing = elem.ty == TypeId::BOOL;
             if needs_int_boxing || needs_float_boxing || needs_bool_boxing {
-                let boxed = if elem.ty == TypeId::U64
+                let boxed = if let Some(boxed_float) = outer_elem_ty
+                    .map(|et| self.box_int_for_optional_float(et, elem.ty, reg))
+                    .transpose()?
+                    .flatten()
+                {
+                    boxed_float
+                } else if elem.ty == TypeId::U64
                     && !outer_elem_ty.is_some_and(Self::is_narrow_int_array_element)
                 {
                     self.box_u64_runtime_value(reg)?
@@ -955,11 +969,11 @@ impl<'a> MirLowerer<'a> {
         count: &HirExpr,
         outer_ty: TypeId,
     ) -> MirLowerResult<VReg> {
-        let outer_is_u8_array = self
-            .type_registry
-            .and_then(|tr| tr.get(outer_ty))
-            .is_some_and(|t| matches!(t, HirType::Array { element, .. } if *element == TypeId::U8));
-        if !self.array_push_returns_header && (value.ty == TypeId::U8 || outer_is_u8_array) {
+        let outer_elem_for_pack = self.type_registry.and_then(|tr| tr.get_array_element(outer_ty));
+        let outer_is_u8_array = outer_elem_for_pack == Some(TypeId::U8);
+        let outer_is_tagged_optional = outer_elem_for_pack
+            .is_some_and(|et| self.slot_holds_tagged_optional(et));
+        if !self.array_push_returns_header && ((value.ty == TypeId::U8 && !outer_is_tagged_optional) || outer_is_u8_array) {
             return self.lower_u8_array_repeat_expr(value, count);
         }
         // Array repeat: [value; count] - creates array with count copies of value
