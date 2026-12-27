@@ -1,0 +1,41 @@
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @req REQ-SSPEC-UNIT
+"""
+# `if val` over `[u8?]` accessors and `Dict<text, u64?>.get` unboxes payloads
+
+Reproducer for `native_if_val_over_read_of_optional_elements_gives_zero_2026-12-24`:
+`if val w = xs.last()` over `[u8?]` and `if val u1 = d.get("c")` over
+`Dict<text, u64?>` with `big = 18000000000000000000u64` previously returned `0`
+natively because `u1` remained a boxed `rt_value_u64` handle without `rt_value_as_u64`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+describe "if val over [u8?] accessors and Dict<text, u64?>.get, native":
+    if host_os() != "linux":
+        skip("unboxes u8? and u64? payloads in if val over container reads", "the link line uses Linux linker flags")
+    else:
+        it "reads 250u8 from [u8?].last() and 18000000000000000000u64 from Dict<text, u64?>.get":
+            step("Run native reproducer for [u8?] last/first and Dict<text, u64?> get")
+            val src = r"""fn main():
+    val xs: [u8?] = [None, Some(250u8)]
+    var out = 0
+    if val w = xs.last():
+        out = (w ?? 1u8) as i64
+    val big: u64 = 18000000000000000000u64
+    val d: Dict<text, u64?> = {"b": None, "c": Some(big)}
+    var dout = 0
+    if val u0 = d.get("b"):
+        dout = dout + 10
+    else:
+        dout = dout + 1
+    if val u1 = d.get("c"):
+        if u1 == big:
+            dout = dout + 100
+    print "{out}|{dout}"
+"""
+            expect(native_program_output(src, "if_val_opt_elem_repro")).to_equal("250|101\n")

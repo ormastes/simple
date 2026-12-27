@@ -800,12 +800,25 @@ impl MirLowering:
     me option_inner_hir_type_for_local(receiver: HirExpr, local: LocalId) -> HirType?:
         val declared = self.option_inner_hir_type(receiver)
         if val declared_inner = declared:
+            # `d.get(k)` on `Dict<K, T?>` and `xs.first()/last()/get()/pop()` on
+            # `[T?]` flatten `T??` to a single-layer `Optional(T)` runtime handle
+            # (recording `Optional(T)` on `local`). When `declared` still sees
+            # the outer `Optional(Optional(T))` so `declared_inner` equals that
+            # flattened `Optional(T)`, consult `local` so consumers decode `T`
+            # (e.g. `rt_value_as_u64` for `u64?`) instead of stopping at `Optional`.
+            var declared_is_flattened_opt = false
+            match declared_inner.kind:
+                case HirTypeKind.Optional(_):
+                    if val found_local_flat = self.find_local_hir_type(local.id):
+                        if hir_types_equal(found_local_flat, declared_inner):
+                            declared_is_flattened_opt = true
+                case _: ()
             # `first: T?` of a generic struct: the declaration's `T` is no
             # payload type (generics are erased); an uninstantiated generic
             # nominal (`Box` without type args) also loses its arguments.
             # The lowered local remembers the concrete instance and is
             # consulted first in both cases.
-            if not self.hir_type_is_uninstantiated_or_typeparam_v1(declared_inner):
+            if not declared_is_flattened_opt and not self.hir_type_is_uninstantiated_or_typeparam_v1(declared_inner):
                 return declared
         val found_local_type = self.find_local_hir_type(local.id)
         if found_local_type != None:
@@ -2378,25 +2391,34 @@ impl MirLowering:
                     case Lambda(map_params, map_body, _):
                         val receiver_local = recv_probe_local_map
                         var map_inner_type = MirType.i64()
+                        var map_inner_is_text = false
                         val map_inner_hir = self.option_inner_hir_type_for_local(receiver, receiver_local)
                         if map_inner_hir != None:
                             val found_inner_map = map_inner_hir ?? HirType(kind: HirTypeKind.Error, span: receiver.span)
                             match found_inner_map.kind:
-                                case HirTypeKind.Str: map_inner_type = self.bootstrap_text_type()
+                                case HirTypeKind.Str:
+                                    map_inner_type = self.bootstrap_text_type()
+                                    map_inner_is_text = true
                                 case _: map_inner_type = self.lower_type(found_inner_map)
+                        elif self.local_is_str(receiver_local):
+                            map_inner_type = self.bootstrap_text_type()
+                            map_inner_is_text = true
                         elif val map_inner_ty_local = self.local_mir_type_of(receiver_local):
                             map_inner_type = map_inner_ty_local
 
-                        var b_map_chk = self.builder
-                        val is_some_map_op = MirOperand(kind: MirOperandKind.Const(
-                            MirConstValue.Str("rt_is_some"),
-                            MirType(kind: MirTypeKind.FuncPtr(MirSignature(
-                                params: [MirType.i64()], return_type: MirType.bool(), is_variadic: false
-                            )))
-                        ), call_origin: MirCallOrigin.Runtime)
-                        val is_some_map_res = b_map_chk.emit_call(is_some_map_op, [mir_operand_copy(receiver_local)], MirType.bool())
-                        self.builder = b_map_chk
-                        val is_some_map_local = is_some_map_res ?? LocalId(id: 0)
+                        val map_presence_bit = self.presence_word_bit(receiver_local.id)
+                        var is_some_map_local = LocalId(id: map_presence_bit)
+                        if map_presence_bit < 0:
+                            var b_map_chk = self.builder
+                            val is_some_map_op = MirOperand(kind: MirOperandKind.Const(
+                                MirConstValue.Str("rt_is_some"),
+                                MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+                                    params: [MirType.i64()], return_type: MirType.bool(), is_variadic: false
+                                )))
+                            ), call_origin: MirCallOrigin.Runtime)
+                            val is_some_map_res = b_map_chk.emit_call(is_some_map_op, [mir_operand_copy(receiver_local)], MirType.bool())
+                            self.builder = b_map_chk
+                            is_some_map_local = is_some_map_res ?? LocalId(id: 0)
 
                         var b_split_map = self.builder
                         val some_block_map = b_split_map.new_block(Some("option_map_some"))
@@ -2409,26 +2431,110 @@ impl MirLowering:
                         var b_some_map = self.builder
                         b_some_map.switch_to_block(some_block_map)
                         self.builder = b_some_map
-                        var some_val_map = self.option_payload_or_self(receiver_local)
                         var map_inner_is_bool = false
                         match map_inner_type.kind:
                             case MirTypeKind.Bool: map_inner_is_bool = true
                             case _: ()
-                        if self.option_payload_is_any_v1(map_inner_hir):
-                            self.mark_any_word_v1(some_val_map)
-                        elif self.is_runtime_value_local(receiver_local.id) and not self.option_value_locals.contains(receiver_local.id):
-                            some_val_map = self.decode_runtime_value(some_val_map, map_inner_type)
-                        elif map_inner_is_bool:
-                            # `Option<bool>` receiver: see option_bool_value's
-                            # doc comment -- the receiver is ptr-shaped (the
-                            # flat-nullable-ABI encoding an `Optional(Bool)`
-                            # local is primed with), not a raw i1, so binding
-                            # it straight to the lambda's `x: bool` parameter
-                            # would feed a `ptr` value into `not x` / any bool
-                            # op. Decode explicitly.
-                            some_val_map = self.option_bool_value(some_val_map)
+                        var some_val_map = receiver_local
+                        if map_presence_bit >= 0:
+                            if self.is_decoded_text_option_local(receiver_local.id):
+                                ()
+                            elif map_inner_is_text:
+                                some_val_map = self.option_text_value(receiver_local, map_inner_type)
+                            elif self.option_payload_is_any_v1(map_inner_hir):
+                                if some_val_map.id == receiver_local.id:
+                                    var b_any_map = self.builder
+                                    val fresh_any_map = b_any_map.new_temp(self.local_mir_type_of(receiver_local) ?? map_inner_type)
+                                    b_any_map.emit_copy(fresh_any_map, receiver_local)
+                                    self.builder = b_any_map
+                                    some_val_map = fresh_any_map
+                                self.mark_any_word_v1(some_val_map)
+                            elif self.is_runtime_value_local(receiver_local.id) and not self.option_value_locals.contains(receiver_local.id):
+                                some_val_map = self.decode_runtime_value(receiver_local, map_inner_type)
+                            elif map_inner_is_bool:
+                                var map_already_bool = false
+                                if val map_bt = self.local_mir_type_of(receiver_local):
+                                    if map_bt.kind == MirTypeKind.Bool:
+                                        map_already_bool = true
+                                if not map_already_bool:
+                                    some_val_map = self.option_bool_value(receiver_local)
+                            elif map_inner_type.kind == MirTypeKind.F64 or map_inner_type.kind == MirTypeKind.F32:
+                                var map_already_flt = false
+                                if val map_ft = self.local_mir_type_of(receiver_local):
+                                    if map_ft.kind == map_inner_type.kind:
+                                        map_already_flt = true
+                                if not map_already_flt:
+                                    some_val_map = self.enum_payload_value(receiver_local, map_inner_type)
+                            elif map_inner_type.kind == MirTypeKind.U64:
+                                var map_already_u64 = false
+                                if val map_ut = self.local_mir_type_of(receiver_local):
+                                    if map_ut.kind == MirTypeKind.U64:
+                                        map_already_u64 = true
+                                if not map_already_u64:
+                                    var b_map_pu64 = self.builder
+                                    some_val_map = b_map_pu64.emit_cast(mir_operand_copy(receiver_local), MirType(kind: MirTypeKind.U64))
+                                    self.builder = b_map_pu64
                         else:
-                            some_val_map = self.enum_payload_value(some_val_map, map_inner_type)
+                            some_val_map = self.option_payload_or_self(receiver_local)
+                            if self.option_payload_is_any_v1(map_inner_hir):
+                                if some_val_map.id == receiver_local.id:
+                                    var b_any_map2 = self.builder
+                                    val fresh_any_map2 = b_any_map2.new_temp(self.local_mir_type_of(receiver_local) ?? map_inner_type)
+                                    b_any_map2.emit_copy(fresh_any_map2, receiver_local)
+                                    self.builder = b_any_map2
+                                    some_val_map = fresh_any_map2
+                                self.mark_any_word_v1(some_val_map)
+                            elif map_inner_is_text:
+                                some_val_map = self.option_text_value(some_val_map, map_inner_type)
+                            elif self.is_runtime_value_local(receiver_local.id) and not self.option_value_locals.contains(receiver_local.id):
+                                some_val_map = self.decode_runtime_value(some_val_map, map_inner_type)
+                            elif map_inner_is_bool:
+                                # `Option<bool>` receiver: see option_bool_value's
+                                # doc comment -- the receiver is ptr-shaped (the
+                                # flat-nullable-ABI encoding an `Optional(Bool)`
+                                # local is primed with), not a raw i1, so binding
+                                # it straight to the lambda's `x: bool` parameter
+                                # would feed a `ptr` value into `not x` / any bool
+                                # op. Decode explicitly.
+                                some_val_map = self.option_bool_value(some_val_map)
+                            else:
+                                some_val_map = self.enum_payload_value(some_val_map, map_inner_type)
+                                if map_inner_type.kind == MirTypeKind.U64:
+                                    var b_map_u64 = self.builder
+                                    some_val_map = b_map_u64.emit_cast(mir_operand_copy(some_val_map), MirType(kind: MirTypeKind.U64))
+                                    self.builder = b_map_u64
+                        if some_val_map.id == receiver_local.id:
+                            var b_fresh_map = self.builder
+                            val fresh_map_val = b_fresh_map.new_temp(self.local_mir_type_of(receiver_local) ?? map_inner_type)
+                            b_fresh_map.emit_copy(fresh_map_val, receiver_local)
+                            self.builder = b_fresh_map
+                            some_val_map = fresh_map_val
+                        if val found_inner_map_meta = map_inner_hir:
+                            match found_inner_map_meta.kind:
+                                case HirTypeKind.Tuple(_):
+                                    some_val_map = self.recover_optional_tuple_payload(some_val_map, found_inner_map_meta)
+                                case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_):
+                                    self.runtime_array_locals[some_val_map.id] = true
+                                    self.mark_runtime_value_local(some_val_map.id)
+                                    self.remember_local_hir_type(some_val_map.id, found_inner_map_meta, 0, 0)
+                                case HirTypeKind.Dict(_, _):
+                                    self.runtime_dict_locals[some_val_map.id] = true
+                                    self.mark_runtime_value_local(some_val_map.id)
+                                    self.remember_local_hir_type(some_val_map.id, found_inner_map_meta, 0, 0)
+                                case HirTypeKind.Named(map_owner_sym, _):
+                                    self.remember_local_hir_type(some_val_map.id, found_inner_map_meta, 0, 0)
+                                    if not self.struct_value_syms.contains(some_val_map.id):
+                                        if val map_sym = self.symbols.get_symbol_raw(map_owner_sym.id):
+                                            if map_sym.name != "" and (map_sym.kind == SymbolKind.Struct or map_sym.kind == SymbolKind.Class or map_sym.kind == SymbolKind.Enum):
+                                                var map_owner_name = self.struct_value_provenance_key(map_sym)
+                                                if map_sym.kind == SymbolKind.Class:
+                                                    val map_class_name = mir_class_identity_raw(self.symbols, map_owner_sym.id)
+                                                    if map_class_name != "":
+                                                        map_owner_name = map_class_name
+                                                self.struct_value_syms[some_val_map.id] = map_owner_name
+                                case HirTypeKind.Str | HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char:
+                                    self.remember_local_hir_type(some_val_map.id, found_inner_map_meta, 0, 0)
+                                case _: ()
                         val map_call_local = self.lower_inline_lambda_with_locals(map_params, map_body, [some_val_map])
                         var map_value_type = self.option_map_value_hir_type(map_call_local, map_body.span)
                         if map_value_type.is_none() and self.local_is_list_element_word_v1(map_call_local):
@@ -10126,11 +10232,29 @@ impl MirLowering:
                                     # One record under two symbols (declared here and in a provider).
                                     ()
                                 else:
-                                    complete_element_hir = false
-                                    match (inferred_element_hir.kind, current_hir.kind):
-                                        case (HirTypeKind.Int(_, _), HirTypeKind.Int(_, _)): ()
-                                        case (HirTypeKind.Named(_, _), HirTypeKind.Named(_, _)): ()
-                                        case _: mixes_kinds = true
+                                    # `[l, [2, 3]]` or `[[2, 3], l]` with `l: [i64]?`:
+                                    # a plain `T` beside `T?` joins to `T?` so element
+                                    # provenance (e.g. `if val v = c[1]: v[0]`) is retained.
+                                    var opt_matches_plain = false
+                                    if inf_is_opt and not cur_is_opt:
+                                        match inferred_element_hir.kind:
+                                            case HirTypeKind.Optional(inf_payload):
+                                                if hir_types_equal(inf_payload, current_hir):
+                                                    opt_matches_plain = true
+                                            case _: ()
+                                    elif cur_is_opt and not inf_is_opt:
+                                        match current_hir.kind:
+                                            case HirTypeKind.Optional(cur_payload):
+                                                if hir_types_equal(inferred_element_hir, cur_payload):
+                                                    inferred_element_hir = current_hir
+                                                    opt_matches_plain = true
+                                            case _: ()
+                                    if not opt_matches_plain:
+                                        complete_element_hir = false
+                                        match (inferred_element_hir.kind, current_hir.kind):
+                                            case (HirTypeKind.Int(_, _), HirTypeKind.Int(_, _)): ()
+                                            case (HirTypeKind.Named(_, _), HirTypeKind.Named(_, _)): ()
+                                            case _: mixes_kinds = true
                 val boxed = self.box_runtime_value(local)
                 operands = operands.push(self.aggregate_literal_operand(elem, local, boxed))
 
@@ -10174,6 +10298,11 @@ impl MirLowering:
                 inferred_element_hir = HirType(kind: HirTypeKind.Any, span: elements[0].span)
                 observed_element_hir = true
                 complete_element_hir = true
+        if not element_context.? and complete_element_hir and observed_element_hir:
+            match inferred_element_hir.kind:
+                case HirTypeKind.Optional(_):
+                    elem_type = MirType.i64()
+                case _: ()
         val array_type = MirType(kind: MirTypeKind.Array(elem_type, elements.len()))
 
         val arr_local = self.builder.emit_aggregate(

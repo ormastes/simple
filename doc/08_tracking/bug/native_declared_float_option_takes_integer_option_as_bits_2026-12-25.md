@@ -1,6 +1,6 @@
 # Native: an i64? put into a declared f64? place keeps the integer bits
 
-**Status:** open
+**Status:** fixed
 
 An `i64?` in a place declared `f64?` keeps its integer bits natively. Also on release 5760ea8aca2 without group I.
 

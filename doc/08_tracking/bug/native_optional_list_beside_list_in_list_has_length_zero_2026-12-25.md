@@ -1,6 +1,6 @@
 # Native: `[l, [2, 3]]` with `l: [i64]?` gives elements of length 0
 
-**Status:** open
+**Status:** fixed
 **Severity:** P1
 **Found:** 2026-12-25
 

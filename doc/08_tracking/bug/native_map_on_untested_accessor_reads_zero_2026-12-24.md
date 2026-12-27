@@ -1,6 +1,6 @@
 # Native: xs.last().map(f) gives f a wrong value; the interpreter refuses it
 
-**Status:** open
+**Status:** fixed
 **Severity:** P1
 **Found:** 2026-12-24
 
