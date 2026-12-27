@@ -55,7 +55,7 @@ use compiler.core.ast.{decl_set_is_value_type, decl_set_type_params, decl_set_ty
 use compiler.core.ast.{decl_set_param_defaults, decl_encode_assoc_type_entry, decl_set_assoc_types}
 use compiler.core.ast.{decl_val_binding, decl_lazy_val_binding, decl_var_binding}
 use compiler.core.ast.{decl_use_import, decl_export_names, decl_enum_def, decl_set_lazy}
-use compiler.core.ast.{decl_impl_block, decl_set_trait, decl_set_impl_with_trait}
+use compiler.core.ast.{decl_impl_block, decl_set_trait, decl_set_mixin, decl_set_mixins, decl_set_impl_with_trait}
 use compiler.core.ast.{decl_set_comptime}
 use compiler.core.ast.{decl_set_visibility_text, decl_set_field_visibility, decl_set_field_array_sizes}
 use compiler.core.ast.{decl_get_name, decl_get_fields, decl_get_derives, decl_set_derives}
@@ -63,7 +63,7 @@ use compiler.core.ast.{module_set_path, module_get_path, module_add_decl}
 use compiler.frontend.core.lexer.{lex_token_start_get, lex_token_end_get, lex_live_line_get, lex_live_col_get, lex_close_raw_brace_pos}
 use compiler.frontend.core.lexer.{lex_source_byte_offset, lex_current_token_decl_end_byte}
 use compiler.frontend.core.lexer.{lex_source_char_at, lex_source_len, lex_source_slice}
-use compiler.frontend.core.lexer.{lex_snapshot_save, lex_snapshot_commit, lex_snapshot_rollback}
+use compiler.frontend.core.lexer.{lex_snapshot_save, lex_snapshot_commit, lex_snapshot_rollback, lex_mark_current_token_as_generic_close}
 use compiler.core.types.{TYPE_I64, TYPE_F64, TYPE_TEXT, TYPE_BOOL, TYPE_VOID, flat_span_new}
 use compiler.core.types.{TYPE_OPTION, TYPE_OPTION_I64, TYPE_OPTION_F64, TYPE_OPTION_TEXT, TYPE_OPTION_BOOL}
 use compiler.core.types.{TYPE_RESULT, TYPE_NAMED_BASE, TYPE_DICT, TYPE_FN, TYPE_ANY}
@@ -1087,24 +1087,58 @@ fn parse_struct_decl(is_class: bool) -> i64:
         parser_record_struct_attributes(decl_get_name(d))
     d
 
+fn parse_mixin_decl() -> i64:
+    parse_struct_or_trait_or_mixin_decl(false, false, true)
+
+fn _parse_mixin_ref_tail(name: text) -> text:
+    if par_kind_get() != 82 and par_kind_get() != 86:
+        return name
+    parser_advance()
+    var type_tags: [text] = []
+    while par_kind_get() != 83 and par_kind_get() != 190 and par_kind_get() != 180:
+        val arg_tag = parser_parse_type()
+        type_tags.push(int_to_str(arg_tag))
+        if par_kind_get() == 160:
+            parser_advance()
+        else:
+            break
+    if par_kind_get() == 83:
+        lex_mark_current_token_as_generic_close()
+        parser_advance()
+    if type_tags.len() == 0:
+        return name
+    name + "#" + type_tags.join(",")
+
 fn parse_struct_or_trait_decl(is_class: bool, is_trait: bool) -> i64:
-    # `@unsafe(...)` on a struct/class/trait header is not recorded for the
+    parse_struct_or_trait_or_mixin_decl(is_class, is_trait, false)
+
+fn parse_struct_or_trait_or_mixin_decl(is_class: bool, is_trait: bool, is_mixin: bool) -> i64:
+    # `@unsafe(...)` on a struct/class/trait/mixin header is not recorded for the
     # header and must not reach its first member: a member carries its own.
     parser_reset_pending_unsafe()
-    val representation_owner = representation_declaration_begin_v1(if is_trait: "trait" else: if is_class: "class" else: "struct")
+    val representation_owner = representation_declaration_begin_v1(if is_mixin: "mixin" else: if is_trait: "trait" else: if is_class: "class" else: "struct")
     parser_advance()
     val struct_name = par_text_get()
     parser_expect(6)
     val previous_collection_owner = parser_collection_site_owner_push(struct_name)
     # Stage1 bootstrap cannot safely mutate imported text-array parser state here.
 
-    # Parse optional type parameters: class Box<T: Bound = Default>:, struct Node<T>:
+    # Parse optional type parameters: class Box<T: Bound = Default>:, struct Node<T>:, mixin Box<T>:
     val parsed_type_params = parse_type_params_with_trait_bounds()
     val type_params = parsed_type_params.0
     val inline_trait_bounds = parsed_type_params.1
 
     # Pre-register struct name so type references resolve during parsing
     val struct_type_id = named_type_register(struct_name, [], [])
+    # Handle optional mixin requirements clause: mixin Name requires Trait1, Trait2:
+    if is_mixin and par_kind_get() == 6 and par_text_get() == "requires":
+        parser_advance()
+        if par_kind_get() == 6:
+            parser_advance()
+            while par_kind_get() == 160:
+                parser_advance()
+                if par_kind_get() == 6:
+                    parser_advance()
     # Handle struct inheritance: struct X(Parent):
     if par_kind_get() == 140:
         parser_advance()
@@ -1117,17 +1151,26 @@ fn parse_struct_or_trait_decl(is_class: bool, is_trait: bool) -> i64:
     # Handle one or more mixins/traits: class X with Read, Write, Close:
     # The names are kept (they used to be discarded): exactly ONE name is a
     # trait-implementation candidate that HIR confirms or drops once the
-    # trait declaration is known (see decl_set_impl_with_trait below).
+    # trait declaration is known (see decl_set_impl_with_trait below), while
+    # any name resolving to a `mixin` declaration expands its fields/methods in
+    # flat_ast_to_module.
     var with_names: [text] = []
+    var applied_mixins: [text] = []
     if par_kind_get() == 6:
         if par_text_get() == "with":
             parser_advance()
-            with_names.push(par_text_get())
+            val w0_name = par_text_get()
             parser_expect(6)
+            val w0_ref = _parse_mixin_ref_tail(w0_name)
+            with_names.push(w0_name)
+            applied_mixins.push("with:" + w0_ref)
             while par_kind_get() == 160:
                 parser_advance()
-                with_names.push(par_text_get())
+                val wn_name = par_text_get()
                 parser_expect(6)
+                val wn_ref = _parse_mixin_ref_tail(wn_name)
+                with_names.push(wn_name)
+                applied_mixins.push("with:" + wn_ref)
     # The same where grammar applies to generic structs/classes. Keep the
     # body colon intact for parser_expect below; semantic bound enforcement
     # remains a separate gate before these types are instantiated.
@@ -1276,6 +1319,26 @@ fn parse_struct_or_trait_decl(is_class: bool, is_trait: bool) -> i64:
         if par_kind_get() != TOK_KW_PUB and not (par_kind_get() == TOK_IDENT and par_text_get() == "pri"):
             if par_kind_get() == TOK_KW_VAL: lock_level_reject_non_function(-1)
             else: lock_level_reject_non_function(par_kind_get())
+        # Mixin composition in class/struct/mixin body: `use MixinName` or `use MixinName<T>`.
+        # A colon immediately after `use` (`use: T`) remains a keyword-named field.
+        if par_kind_get() == 27 and not parser_class_member_followed_by_colon():
+            representation_reject_pending_v1()
+            if collection_algorithm_next != "":
+                parser_error("@collection_algorithm requires a field")
+                collection_algorithm_next = ""
+            parser_advance()
+            if par_kind_get() == 6:
+                val use_m_name = par_text_get()
+                parser_advance()
+                val use_m_ref = _parse_mixin_ref_tail(use_m_name)
+                applied_mixins.push("use:" + use_m_ref)
+            else:
+                parser_error("expected mixin name after 'use' in body")
+            parser_clear_pending_member_attrs_v1()
+            parser_reset_pending_unsafe()
+            parser_skip_newlines_and_semicolons()
+            continue
+
         # Associated types: `type Item`, `type Output: Bound1 + Bound2`, `type Item = T`.
         # `type: T` is instead a keyword-named field, as in the canonical Rust
         # parser's parse_field/expect_identifier path.
@@ -1553,6 +1616,10 @@ fn parse_struct_or_trait_decl(is_class: bool, is_trait: bool) -> i64:
     # module.impls; this one feeds module.traits).
     if is_trait:
         decl_set_trait(struct_d, class_method_ids)
+    if is_mixin:
+        decl_set_mixin(struct_d, class_method_ids)
+    if applied_mixins.len() > 0:
+        decl_set_mixins(struct_d, applied_mixins)
 
     # If class had methods, create an impl block for them. `trait T: fn m()
     # ...` is parsed via this SAME struct-body path (is_trait=true), so
@@ -1572,7 +1639,7 @@ fn parse_struct_or_trait_decl(is_class: bool, is_trait: bool) -> i64:
     # struct), so skip generating this impl block entirely for a trait
     # declaration; whatever trait-default-method support MIR/HIR need is
     # sourced through the real `impl Trait for Struct` blocks instead.
-    if class_method_ids.len() > 0 and not is_trait:
+    if class_method_ids.len() > 0 and not is_trait and not is_mixin:
         val impl_d = decl_impl_block(struct_name, class_method_ids, 0)
         # Same gap as above, for the synthesized impl block: without this,
         # `Impl.type_params` (module_assembly.spl tag "9") is always `[]`
@@ -1596,7 +1663,7 @@ fn parse_struct_or_trait_decl(is_class: bool, is_trait: bool) -> i64:
     struct_d
 
 export parse_type_params, parse_type_params_with_trait_bounds, parser_generic_constraints_reset, parser_record_file_generic_constraint
-export parse_fn_decl, parse_extern_fn_decl, parse_struct_decl, parse_struct_or_trait_decl
+export parse_fn_decl, parse_extern_fn_decl, parse_struct_decl, parse_struct_or_trait_decl, parse_mixin_decl
 
 # ===== FnStructGenericConstraintState snapshot (ParseContext stage 1) =====
 # See doc/05_design/compiler/frontend/parse_context_per_context_state.md.
