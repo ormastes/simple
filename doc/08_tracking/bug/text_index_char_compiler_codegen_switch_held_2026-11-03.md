@@ -1,6 +1,6 @@
 # Held Stage 2 / Stage 3 Switch: `text[i]` -> `char` Compiler Codegen (`text_index_char_compiler_codegen_switch_held_2026-11-03`)
 
-**Status:** OPEN: the switch is not written. The order of work was decided on 2026-12-23 and is in the blocker of the bug row.
+**Status:** BLOCKED (Step 1 of Decision 2026-12-23 implemented and verified 2026-12-27: `rt_string_index_char` in C/Rust/`simple_core` runtimes + env-gated `SIMPLE_TEXT_INDEX_CHAR=1` MIR/LLVM/Cranelift switch, default OFF, plus `10.frontend` `byte_at`/`char_code_at` audit; default flip remains intentionally held for Decision 2026-12-23 Steps 2–4 after Phase 3 / Stage 3 closure check-only 0-error verification).
 
 - **Bug ID:** `text_index_char_compiler_codegen_switch_held_2026-11-03`
 - **Severity:** `P1`
@@ -28,3 +28,21 @@
 - `test/01_unit/compiler/held_verify/text_index_char_switch_readiness_spec.spl` (`6/6` pass, `--mode=interpreter`)
 - `test/01_unit/language/text_index_ruby_semantics_spec.spl` (`13/13` pass, `--mode=interpreter`)
 - `test/01_unit/compiler/hir/char_int_context_spec.spl` (`16/16` pass, `--mode=interpreter`)
+
+## Decision 2026-12-23 Step 1 Implementation & Verification (`2026-12-27`, `T2-L9`)
+
+1. **Runtime `rt_string_index_char` (zero-allocation `TAG_SPECIAL` `RT_CHAR` per code point, negative index from end, canonical OOB panic):**
+   - C runtime: `src/runtime/runtime.h`, `src/runtime/runtime_native.c` (`rt_utf8_decode_lossy_at` + `rt_string_index_char`, `rt_string_to_digit` extended for `RT_CHAR`), regenerated `src/runtime/runtime_alloc_observer.c`.
+   - Pure-Simple core runtime: `src/runtime/simple_core/core_string.spl`.
+   - Rust seed runtime & SFFI manifest: `src/compiler_rust/runtime/src/value/collections.rs`, `mod.rs`, `src/compiler_rust/runtime/src/lib.rs`, `src/compiler_rust/common/src/runtime_symbols.rs`, `src/compiler_rust/compiler/src/codegen/runtime_sffi.rs`.
+2. **Env-gated MIR/LLVM/Cranelift switch (`SIMPLE_TEXT_INDEX_CHAR=1`, default OFF):**
+   - `src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl`: `mir_text_index_char_enabled()` emits `rt_string_index_char` + `MirTypeKind.Char` when `SIMPLE_TEXT_INDEX_CHAR` is `1`/`true`/`on`, while preserving `rt_index_get` + `MirTypeKind.Opaque("str")` 100% unchanged when unset/`0`.
+   - `src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl`: inline `.to_digit()` lowering on `MirTypeKind.Char` receivers.
+   - `src/compiler/70.backend/backend/_MirToLlvm/asm_constraints_helpers.spl`, `src/compiler/70.backend/backend/cranelift_codegen_adapter.spl`, `src/compiler/50.mir/array_move/rc_retain_v1.spl`: registered `rt_string_index_char`.
+3. **Audited `10.frontend` lexer/parser/interpreter `text[i]` call sites converted to `byte_at`/`char_code_at` (12 files):**
+   - `parser_types_expr.spl`, `_FlatAstBridge/convert_nodes.spl`, `core/parser_asm.spl`, `core/parser_decls_types.spl`, `core/type_inference.spl`, `core/types.spl`, `parser/doc_gen.spl`, `parser/partial.spl`, `parser/test_analyzer.spl`, `treesitter/heuristic.spl`, `core/interpreter/_EvalOps/call_method_eval.spl`, `core/interpreter/cli_eval.spl`.
+4. **Verification (`linux_aarch64`, `--no-session-daemon`):**
+   - `test/01_unit/compiler/held_verify/text_index_char_switch_readiness_spec.spl`: `6/6 PASS`
+   - `test/01_unit/compiler/held_verify/text_index_char_env_switch_spec.spl`: `4/4 PASS` (including native `MirToLlvm` + `clang-18` + C-runtime execution for ASCII `'7'`, `'a'`, UTF-8 `'é'`, `.ord()`, `.to_digit()`, and negative index `[-1]`)
+   - `test/01_unit/language/text_index_ruby_semantics_spec.spl`: `13/13 PASS`
+   - `test/01_unit/compiler/hir/char_int_context_spec.spl`: `19/19 PASS`

@@ -9259,6 +9259,14 @@ int64_t rt_string_char_count(int64_t value) {
  * char::to_digit(10) accepts ASCII digits only, so the two lanes agree on
  * every input, non-ASCII included. Never a silent 0. */
 int64_t rt_string_to_digit(int64_t value) {
+    if (rt_core_is_special(value)) {
+        uint64_t sp = rt_core_special_payload(value);
+        if ((sp & ~0x1FFFFFULL) == (1ULL << 40)) {
+            uint64_t cp = sp & 0x1FFFFFULL;
+            if (cp >= '0' && cp <= '9') return rt_option_some(rt_value_int((int64_t)(cp - '0')));
+            return rt_option_none();
+        }
+    }
     RT_STRING_RECV_OR_PROMOTE(s, value, rt_option_none(), rt_string_to_digit(promoted))
     if (s->len != 1) return rt_option_none();
     unsigned char c = (unsigned char)s->data[0];
@@ -17714,6 +17722,69 @@ static int64_t rt_string_index_checked(int64_t string, int64_t index) {
                 uint64_t j = i + 1;
                 while (j < n && (p[j] & 0xC0) == 0x80) j++;
                 return rt_string_new(p + i, j - i);
+            }
+        }
+    }
+    char msg[64];
+    int len = snprintf(msg, sizeof(msg), "error: string index %lld out of bounds", (long long)index);
+    rt_panic((const uint8_t*)msg, (uint64_t)(len > 0 ? len : 0));
+    return rt_core_nil();
+}
+
+/* ADR-005 / Decision 2026-12-23: zero-allocation per-code-point text indexing
+ * returning a TAG_SPECIAL char box (payload = 1<<40 | code point, RT_CHAR).
+ * Negative indices count from the end in code points; out-of-range indices
+ * raise the canonical string index out-of-bounds panic. */
+static uint32_t rt_utf8_decode_lossy_at(const uint8_t* p, uint64_t i, uint64_t n) {
+    uint8_t b0 = p[i];
+    if (b0 < 0x80U) return (uint32_t)b0;
+    if (b0 >= 0xC2U && b0 <= 0xDFU && i + 1 < n) {
+        uint8_t b1 = p[i + 1];
+        if ((b1 & 0xC0U) == 0x80U) return (((uint32_t)(b0 & 0x1FU)) << 6) | (uint32_t)(b1 & 0x3FU);
+    } else if (b0 >= 0xE0U && b0 <= 0xEFU && i + 2 < n) {
+        uint8_t b1 = p[i + 1], b2 = p[i + 2];
+        if ((b1 & 0xC0U) == 0x80U && (b2 & 0xC0U) == 0x80U) {
+            uint32_t cp = (((uint32_t)(b0 & 0x0FU)) << 12) | (((uint32_t)(b1 & 0x3FU)) << 6) | (uint32_t)(b2 & 0x3FU);
+            if (cp >= 0x800U && !(cp >= 0xD800U && cp <= 0xDFFFU)) return cp;
+        }
+    } else if (b0 >= 0xF0U && b0 <= 0xF4U && i + 3 < n) {
+        uint8_t b1 = p[i + 1], b2 = p[i + 2], b3 = p[i + 3];
+        if ((b1 & 0xC0U) == 0x80U && (b2 & 0xC0U) == 0x80U && (b3 & 0xC0U) == 0x80U) {
+            uint32_t cp = (((uint32_t)(b0 & 0x07U)) << 18) | (((uint32_t)(b1 & 0x3FU)) << 12) | (((uint32_t)(b2 & 0x3FU)) << 6) | (uint32_t)(b3 & 0x3FU);
+            if (cp >= 0x10000U && cp <= 0x10FFFFU) return cp;
+        }
+    }
+    return 0xFFFDU;
+}
+
+int64_t rt_string_index_char(int64_t string, int64_t index) {
+    RtCoreString* s = rt_core_as_string_or_data(string);
+    const uint8_t* p = NULL;
+    uint64_t n = 0;
+    int ascii = 1;
+    int64_t count = 0;
+    if (s) {
+        p = (const uint8_t*)s->data;
+        n = s->len;
+        ascii = spl_core_string_is_ascii(s);
+        count = ascii ? (int64_t)n : spl_core_string_cp_len(s);
+    } else if ((((uint64_t)string) & RT_VALUE_TAG_MASK) == 0 && (uint64_t)string >= 0x10000ULL) {
+        p = (const uint8_t*)(uintptr_t)string;
+        n = (uint64_t)strlen((const char*)p);
+        ascii = spl_text_bytes_ascii(p, n);
+        count = ascii ? (int64_t)n : (int64_t)spl_text_cp_len_bytes(p, n);
+    }
+    int64_t want = index < 0 ? count + index : index;
+    if (p && ascii && want >= 0 && want < count) {
+        return rt_core_from_special((1ULL << 40) | (uint64_t)p[want]);
+    }
+    if (p && want >= 0 && want < count) {
+        int64_t cp = -1;
+        for (uint64_t i = 0; i < n; i++) {
+            if ((p[i] & 0xC0U) == 0x80U) continue;
+            if (++cp == want) {
+                uint32_t code = rt_utf8_decode_lossy_at(p, i, n);
+                return rt_core_from_special((1ULL << 40) | ((uint64_t)code & 0x1FFFFFULL));
             }
         }
     }

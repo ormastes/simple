@@ -201,6 +201,14 @@ fn folded_global_scalar_type(constant: MirConstant) -> MirType:
 fn mir_expr_env_get(key: text) -> text?:
     env_get_opt(key)
 
+# ADR-005 / Decision 2026-12-23: env-gated `text[i]` -> `char` codegen switch
+# (`SIMPLE_TEXT_INDEX_CHAR=1`; default OFF so Phase 2/3 bootstrap behavior stays
+# 100% unchanged until the build closure census reports 0).
+# @allow(primitive_api)  # reason: internal MIR lowering env-gate predicate exposed for held-verify unit specs
+pub fn mir_text_index_char_enabled() -> bool:
+    val raw = (mir_expr_env_get("SIMPLE_TEXT_INDEX_CHAR") ?? "").trim().to_lower()
+    raw == "1" or raw == "true" or raw == "on"
+
 # ----------------------------------------------------------------------------
 # Garbage-HirExpr breadcrumb (stage-3 self-host blocker #8, 2026-08-05)
 #
@@ -3906,10 +3914,17 @@ impl MirLowering:
                 if local.id >= 0:
                     return self.local_is_char_v1(local)
             case HirExprKind.Index(base, _):
+                if mir_text_index_char_enabled():
+                    match base.kind:
+                        case HirExprKind.StringLit(_, _): return true
+                        case _: ()
                 if val base_hir = self.receiver_declared_type(base):
                     match base_hir.kind:
                         case HirTypeKind.Array(elem, _) | HirTypeKind.Slice(elem) | HirTypeKind.Dict(_, elem):
                             return elem.kind == HirTypeKind.Char
+                        case HirTypeKind.Str:
+                            if mir_text_index_char_enabled():
+                                return true
                         case _: ()
             case _: ()
         false
@@ -9795,6 +9810,21 @@ impl MirLowering:
                     span: b_text_len.current_span
                 ))
             self.builder = b_text_len
+            if mir_text_index_char_enabled():
+                var b_idx_char = self.builder
+                val tagged_base_word = b_idx_char.emit_bitcast(mir_operand_copy(tagged_base), MirType.i64())
+                val raw_index_word = b_idx_char.emit_cast(mir_operand_copy(index_local), MirType.i64())
+                val index_char_op = MirOperand(kind: MirOperandKind.Const(
+                    MirConstValue.Str("rt_string_index_char"),
+                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64(), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+                ), call_origin: MirCallOrigin.Runtime)
+                val index_char_res = b_idx_char.emit_call(index_char_op, [mir_operand_copy(tagged_base_word), mir_operand_copy(raw_index_word)], MirType.i64())
+                self.builder = b_idx_char
+                if val index_char_local = index_char_res:
+                    val decoded_char = self.decode_runtime_value(index_char_local, MirType(kind: MirTypeKind.Char))
+                    self.remember_local_hir_type(decoded_char.id, HirType(kind: HirTypeKind.Char, span: Span.empty()), 0, 0)
+                    return decoded_char
+                return self.emit_char_const_v1(0)
             # rt_index_get cuts one CODE POINT on both runtimes (the seed's own
             # `s[i]`). The C rt_string_char_at keeps a one-BYTE policy for its
             # char_at callers, so `"—x"[1]` read the em dash's second byte.
