@@ -1,7 +1,7 @@
 # Self-hosted SimpleOS target native-build crash
 
 Date: 2026-07-11  
-Status: Open  
+Status: Verification Pending (P1)  
 Severity: P0 — blocks target-native `/usr/bin/simple` payload
 
 ## Reproduction
@@ -361,3 +361,9 @@ redeploy, rerun the Reproduction command and require a static
 ## Verification Update (2026-12-27, Wave 14 Lane C14-C, linux_aarch64_thor)
 
 - `FRESH_SIMPLE` (`phase3-a`, `sha256=e20aa7ff2f7a7c5149fe6e2a2561536ff281a491af5f98daeefe632f97c658cf`, `1727048299f`): `native-build --backend llvm --source examples/01_getting_started --entry-closure --entry examples/01_getting_started/hello_native.spl --target x86_64-unknown-simpleos` did not crash or dump core (compiled 1/1 module in 1.2s, `rss_mib=652`) and failed closed at link time with missing `build/os/sysroot/share/simpleos/sysroot-receipt.sdn` (`RC=1`). `simpleos_native_build_entry_closure_spec.spl` failed (`RC=1`, 113138ms, `peak_rss=1345616KiB`) with `error[E1003] [E-RETURN-TYPE]` in `_SimpleosMultiplatformBuild.platform_target_accessors:445` and `lib.common.env_access.executor:51`. Blocker `blk_simpleos_sysroot` remains open; status stays `verification_pending`.
+
+## Verification & Fix Update (2026-12-27, Carbon Lane X3, Linux amd-amd-128gb x86_64)
+
+- **Sysroot & target runtime archive verified (`83116cadc7`):** Built `build/os/sysroot` via `src/os/port/llvm/sysroot.shs` with Clang/LLVM 23 (`build/os/sysroot/share/simpleos/sysroot-receipt.sdn` `sha256: ea586fae43e2650b96205fed489a788fd5e4ca4de01f6dfc530f7391caf13627`, `simpleos_sdk_verify=PASS`, duplicate strong-symbol census `0` duplicates) and built `build/os/simple-core-simpleos/libsimple_runtime.a` (`ARCHIVE_ONLY=1 TARGET=x86_64-unknown-simpleos sh scripts/check/check-simple-core-runtime-smoke.shs` -> `simple_core_archive_complete=true`, `sha256: 33b99fe28e58b6cd42fb2f511c00a3527448fd8917be121cf84bb05a48af3965`).
+- **No core dump + freestanding entry-shim link regression fixed:** `rc-1.0.0-rc.87` (`PHASE=1`) `native-build --backend llvm --target x86_64-unknown-simpleos` writes frontend/native caches and emits valid `x86_64` ELF objects without crashing, and exposed an undefined reference to hosted-only `rt_browser_renderer_preinit_enter` in `compile_entry_point_c_with_receipt_v2` (`src/compiler/70.backend/backend/llvm_native_link_hosted_support.spl`) when linking against the SimpleOS sysroot. Added `entry_point_c_target_is_freestanding(target_triple)` to omit `rt_browser_renderer_preinit_enter` on freestanding/SimpleOS entry shims while preserving it on hosted POSIX targets, verified static `x86_64-unknown-simpleos` ELF linking at `0x40000000` (`sha256: 55ad3f7587945e44ee99698d60c61c8a073a9d9969d60c7f7fe3173b36d38f1c`), and verified `test/03_system/os/simpleos_native_build_entry_closure_spec.spl` (`1/1 PASS`), `test/01_unit/compiler/backend/simpleos_freestanding_entry_preinit_spec.spl` (`3/3 PASS`), and `test/01_unit/compiler/backend/hosted_startup_entry_contract_spec.spl` (`2/2 PASS`).
+- **Remaining blocker (`blk_simpleos_sysroot`):** All recent `linux-x86_64` GitHub RCs (`rc.87`..`rc.78`) are `PHASE=1` (or `rc.81` `PHASE=2` without `admission.env`), so `scripts/os/simpleos-native-build.shs` fails closed at `provision_simpleos_guest_simple_fs.shs --validate-builder` (`selected compiler lacks canonical Stage2 admission authority`), and `qemu-system-x86_64` is not installed on `amd-amd-128gb`. Kept `verification_pending`; full receipt in `doc/08_tracking/evidence/x86_64_x3_simpleos_native_build_2026-12-27.md`.
