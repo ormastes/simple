@@ -1,0 +1,144 @@
+# @cover src/app/cli/native_build_env_restore_v1.spl
+# @cover src/app/cli/native_build_main.spl
+# @cover src/app/cli/bootstrap_surface_inspection_route_v1.spl
+# @tag: unit, cli, native_build, target
+"""
+## Purpose and audience
+Purpose: Prevent regressions of native_build_target_flag_host_files_in_entry_closure_2026-12-24:
+1. `native_build_env_saved_v1` / `native_build_env_restore_v1` preserve exact absence (`None`) vs
+   prior non-empty values for `SIMPLE_NATIVE_BUILD_TARGET` so HIR worker environment admission and
+   cache scope fingerprints never inherit stray empty keys.
+2. `run_native_build_entry_v1` and `run_native_build_worker` bind `SIMPLE_NATIVE_BUILD_TARGET`
+   from `--target` / `--target=` before entry-closure selection and restore the caller's exact prior
+   environment state afterward (both when unset and when pre-set to another target).
+3. `run_bootstrap_surface_inspection_v1` (`inspect-native-surfaces`) overrides any pre-set
+   `SIMPLE_NATIVE_BUILD_TARGET` while selecting target-only closure files, then restores the
+   caller's prior environment value (`target variable kept: true`).
+Audience: compiler CLI and bootstrap coordinator maintainers.
+"""
+
+use std.spec.*
+use std.io_runtime.{env_get, file_read, host_arch, process_run, process_run_timeout}
+use std.nogc_async_mut.io.env_ops.{env_get_nullable}
+use app.io.env_ops.{env_set, env_unset}
+use app.cli.native_build_env_restore_v1.{native_build_env_saved_v1, native_build_env_restore_v1}
+use app.cli.native_build_main.{run_native_build_entry_v1}
+use app.cli.bootstrap_surface_inspection_v1.{bootstrap_surface_inspection_plan_v1}
+
+val FIXTURE_ROOT = "test/fixtures/native_target_closure/"
+
+fn _cross_target() -> (text, text):
+    if host_arch() == "x86_64":
+        ("aarch64-unknown-none", "part_arm.spl")
+    else:
+        ("x86_64-unknown-none", "part_x86.spl")
+
+fn _read_selected(dir: text) -> [text]:
+    val (found, _err, _frc) = process_run("find", [dir, "-name", "selection.v1"])
+    var selected: [text] = []
+    val path = found.trim()
+    if path == "":
+        return selected
+    for line in file_read(path).split("\n"):
+        if line.starts_with(FIXTURE_ROOT):
+            selected.push(line.split("|")[0].replace(FIXTURE_ROOT, ""))
+    selected
+
+describe "native-build --target environment binding and exact restoration":
+    it "restores SIMPLE_NATIVE_BUILD_TARGET to exact absent or prior value":
+        val orig = native_build_env_saved_v1("SIMPLE_NATIVE_BUILD_TARGET")
+
+        env_unset("SIMPLE_NATIVE_BUILD_TARGET")
+        val saved_absent = native_build_env_saved_v1("SIMPLE_NATIVE_BUILD_TARGET")
+        expect(saved_absent).to_be_nil()
+        env_set("SIMPLE_NATIVE_BUILD_TARGET", "x86_64-unknown-none")
+        expect(env_get_nullable("SIMPLE_NATIVE_BUILD_TARGET") ?? "").to_equal("x86_64-unknown-none")
+        native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_TARGET", saved_absent)
+        expect(env_get_nullable("SIMPLE_NATIVE_BUILD_TARGET")).to_be_nil()
+
+        env_set("SIMPLE_NATIVE_BUILD_TARGET", "riscv64-unknown-none")
+        val saved_present = native_build_env_saved_v1("SIMPLE_NATIVE_BUILD_TARGET")
+        expect(saved_present ?? "").to_equal("riscv64-unknown-none")
+        env_set("SIMPLE_NATIVE_BUILD_TARGET", "aarch64-unknown-none")
+        native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_TARGET", saved_present)
+        expect(env_get_nullable("SIMPLE_NATIVE_BUILD_TARGET") ?? "").to_equal("riscv64-unknown-none")
+
+        native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_TARGET", orig)
+
+    it "restores SIMPLE_NATIVE_BUILD_TARGET across run_native_build_entry_v1 for --target and --target=":
+        val orig = native_build_env_saved_v1("SIMPLE_NATIVE_BUILD_TARGET")
+        val (cross_triple, _want_part) = _cross_target()
+
+        env_unset("SIMPLE_NATIVE_BUILD_TARGET")
+        val rc_unset = run_native_build_entry_v1(["--target", cross_triple, "--source-root", "relative_invalid"])
+        expect(rc_unset).to_equal(2)
+        expect(env_get_nullable("SIMPLE_NATIVE_BUILD_TARGET")).to_be_nil()
+
+        env_set("SIMPLE_NATIVE_BUILD_TARGET", "riscv64-unknown-none")
+        val rc_preset = run_native_build_entry_v1(["--target=" + cross_triple, "--source-root", "relative_invalid"])
+        expect(rc_preset).to_equal(2)
+        expect(env_get_nullable("SIMPLE_NATIVE_BUILD_TARGET") ?? "").to_equal("riscv64-unknown-none")
+
+        native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_TARGET", orig)
+
+    it "overrides pre-set SIMPLE_NATIVE_BUILD_TARGET for coordinator and inspect-native-surfaces selection and restores it":
+        val (cross_triple, want_part) = _cross_target()
+        val simple = env_get("SIMPLE_BIN") ?? "/home/yoon/dev/simple/bin/local/simple"
+        val dir_coord = "build/test/native_target_coord_preset_prev"
+        val dir_insp = "build/test/native_target_insp_preset_prev"
+        process_run("rm", ["-rf", dir_coord, dir_insp])
+        process_run("mkdir", ["-p", dir_coord, dir_insp, "build/verify"])
+
+        val (_cout, _cerr, _crc) = process_run_timeout("env", [
+            "SIMPLE_NATIVE_BUILD_TARGET=riscv64-unknown-none",
+            "CLOSURE_TEST_DIR=" + dir_coord,
+            "CLOSURE_TEST_TARGET=" + cross_triple,
+            "SIMPLE_CACHE_SCOPE=closure-coord-prev",
+            "SIMPLE_BIN=/bin/false",
+            "SIMPLE_BINARY=/bin/false",
+            "SIMPLE_EXECUTION_MODE=interpret",
+            simple, "run", FIXTURE_ROOT + "coordinator.spl"
+        ], 150000)
+        expect(_read_selected(dir_coord)).to_equal(["main.spl", "chooser.spl", want_part])
+
+        val plan_space = bootstrap_surface_inspection_plan_v1([
+            "simple", "inspect-native-surfaces",
+            "--module", "test.fixtures.native_target_closure.chooser",
+            "--item", "part",
+            "--diagnostic-root", "build/verify",
+            "--source", "test/fixtures/native_target_closure",
+            "--entry-closure",
+            "--entry", "test/fixtures/native_target_closure/main.spl",
+            "--backend", "llvm",
+            "--target", cross_triple
+        ])
+        expect(plan_space.is_ok()).to_equal(true)
+        expect(plan_space.unwrap().request.requested_target).to_equal(cross_triple)
+
+        val plan_eq = bootstrap_surface_inspection_plan_v1([
+            "simple", "inspect-native-surfaces",
+            "--module", "test.fixtures.native_target_closure.chooser",
+            "--item", "part",
+            "--diagnostic-root", "build/verify",
+            "--source", "test/fixtures/native_target_closure",
+            "--entry-closure",
+            "--entry", "test/fixtures/native_target_closure/main.spl",
+            "--backend", "llvm",
+            "--target=" + cross_triple
+        ])
+        expect(plan_eq.is_ok()).to_equal(true)
+        expect(plan_eq.unwrap().request.requested_target).to_equal(cross_triple)
+
+        val (iout, _ierr, _irc) = process_run_timeout("env", [
+            "SIMPLE_NATIVE_BUILD_TARGET=riscv64-unknown-none",
+            "CLOSURE_TEST_DIR=" + dir_insp,
+            "CLOSURE_TEST_TARGET=" + cross_triple,
+            "SIMPLE_CACHE_SCOPE=closure-insp-prev",
+            "SIMPLE_BIN=/bin/false",
+            "SIMPLE_BINARY=/bin/false",
+            "SIMPLE_EXECUTION_MODE=interpret",
+            simple, "run", FIXTURE_ROOT + "inspector.spl"
+        ], 150000)
+        expect(iout).to_contain("target variable kept: true")
+
+        process_run("rm", ["-rf", dir_coord, dir_insp])

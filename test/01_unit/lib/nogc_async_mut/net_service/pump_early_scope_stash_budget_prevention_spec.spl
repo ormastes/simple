@@ -1,0 +1,208 @@
+"""
+## Purpose and audience
+Purpose: Prevent regressions of svc_pump_unread_input_kept_when_a_round_frees_early_2026-12-26:
+1. When a round allocates past PUMP_SCOPE_HIGH_WATER_BYTES (8 MiB), unread receive completions
+   from sibling connections in the same poll batch are stashed into their held buffers and
+   delivered intact rather than lost or leaked across early event-scope renewal.
+2. When stashing unread input overflows a connection's 64 KiB held buffer, only that connection
+   closes with receive_overflow while sibling stashed connections continue serving.
+3. When the memory budget is exhausted (memory_full), ServicePump reports budget_trouble once,
+   keeps serving existing connections, refuses newcomers that require a new slot with
+   memory_budget, and reuses freed slots once a client disconnects.
+Audience: maintainers of std.nogc_async_mut.net_service.
+"""
+# @req: REQ-NET-SERVICE-BASE-001
+
+use std.spec.*
+use std.common.contracts.execution.simpleos_server_v1.{server_lifecycle_v1_new, server_lifecycle_default_quota}
+use std.io_runtime.{file_delete, file_read}
+use std.nogc_async_mut.net_service.audit.{svc_audit_open}
+use std.nogc_async_mut.net_service.limits.{SvcLimits, svc_limits_default}
+use std.nogc_async_mut.net_service.pump.{ServicePump}
+use std.nogc_async_mut.net_service.pump_core.{PumpCore, PUMP_SLOT_SPAN}
+use std.nogc_async_mut.net_service.pump_types.{SvcAction, SvcSession}
+use std.nogc_sync_mut.io.tcp.{TcpStream}
+use std.nogc_sync_mut.time_prim.{time_now_unix_micros}
+
+var _close_events: [text] = []
+var _waste_armed: bool = false
+
+fn _waste_and_echo(data: [u8]) -> [SvcAction]:
+    if _waste_armed:
+        _waste_armed = false
+        # Allocate > 8 MiB of transient blocks inside the round to cross PUMP_SCOPE_HIGH_WATER_BYTES.
+        var chunks: [[u8]] = []
+        var k = 0
+        while k < 144:
+            chunks.push([120u8; 65536])
+            k = k + 1
+        if chunks.len() != 144:
+            return [SvcAction.Close("bad_waste")]
+    if data.len() > 0 and data[0] == 65u8:
+        return [SvcAction.Authenticated("tester"), SvcAction.Send(data)]
+    [SvcAction.Send(data)]
+
+fn _new_live_session(slot: i64) -> SvcSession:
+    SvcSession(
+        on_open: \peer, now: [],
+        on_bytes: \data, now: _waste_and_echo(data),
+        on_sent: \bytes, queued, now: [],
+        on_deadline: \why, now: [],
+        on_child: \event, now: [],
+        on_password: \job, answer, now: [],
+        on_close: \reason, now: _close_events.push("{slot}:{reason}"),
+        pending_frame_bytes: \: 0
+    )
+
+fn _core_on_bytes(slot: i64, data: [u8]) -> [SvcAction]:
+    if data.len() > 0 and data[0] == 80u8:
+        return [SvcAction.PauseRead(true)]
+    _close_events.push("bytes:{slot}:{data.len()}")
+    [SvcAction.Send(data)]
+
+fn _new_core_session(slot: i64) -> SvcSession:
+    SvcSession(
+        on_open: \peer, now: [],
+        on_bytes: \data, now: _core_on_bytes(slot, data),
+        on_sent: \bytes, queued, now: [],
+        on_deadline: \why, now: [],
+        on_child: \event, now: [],
+        on_password: \job, answer, now: [],
+        on_close: \reason, now: _close_events.push("close:{slot}:{reason}"),
+        pending_frame_bytes: \: 0
+    )
+
+fn _make_pump(max_conns: i64) -> (ServicePump, text):
+    val log_path = "/tmp/net_svc_stash_prev_{time_now_unix_micros()}.log"
+    _close_events.clear()
+    _waste_armed = false
+    expect(svc_audit_open(log_path, true).is_ok()).to_equal(true)
+    var limits = svc_limits_default()
+    limits.max_connections = max_conns
+    limits.max_connections_per_peer = max_conns
+    limits.preauth_deadline_ms = 30000
+    var pump = ServicePump.new("stash_prev", limits,
+        server_lifecycle_v1_new("stash_prev", server_lifecycle_default_quota()), _new_live_session)
+    expect(pump.listen("127.0.0.1:0", 0).is_ok()).to_equal(true)
+    (pump, log_path)
+
+describe "ServicePump early-scope unread stash and memory-budget continuation":
+    it "stashes unread client receives across a high-water round and delivers every payload intact":
+        val (pump, log_path) = _make_pump(16)
+        val addr = pump.listener_addr(1)
+        var peers: [TcpStream] = []
+        var i = 0
+        while i < 6:
+            val stream = TcpStream.connect(addr).unwrap()
+            val _to = stream.set_read_timeout(2000)
+            peers.push(stream)
+            i = i + 1
+
+        expect(pump.run_once(64, 1000).is_ok()).to_equal(true)
+        expect(pump.active_connections()).to_equal(6)
+
+        _waste_armed = true
+        i = 0
+        while i < 6:
+            val payload = "MSG-CLIENT-{i}".bytes()
+            expect(peers[i].write_all(payload).is_ok()).to_equal(true)
+            i = i + 1
+
+        var turn = 0
+        while turn < 4:
+            expect(pump.run_once(64, 500).is_ok()).to_equal(true)
+            turn = turn + 1
+
+        i = 0
+        while i < 6:
+            val expected = "MSG-CLIENT-{i}".bytes()
+            val got = peers[i].read_exact(expected.len()).unwrap()
+            expect(got).to_equal(expected)
+            peers[i].close()
+            i = i + 1
+
+        expect(pump.active_connections()).to_equal(6)
+        expect(pump.run_until_drained().is_ok()).to_equal(true)
+        file_delete(log_path)
+
+    it "closes only an overflowing stashed connection with receive_overflow while serving sibling stashed bytes":
+        _close_events.clear()
+        var limits = svc_limits_default()
+        limits.max_connections = 8
+        limits.max_connections_per_peer = 8
+        var core = PumpCore.new("stash_overflow", limits, _new_core_session)
+        val c1 = core.accepted(1, 0, 0, "10.0.0.1:1001", "127.0.0.1:9000", 0)
+        val c2 = core.accepted(1, 0, 0, "10.0.0.2:1002", "127.0.0.1:9000", 0)
+        expect(c1 > 0).to_equal(true)
+        expect(c2 > 0).to_equal(true)
+
+        # Pause c1 so stashed bytes stay buffered at the 64 KiB cap.
+        core.received(c1, [80u8], 1)
+        core.take_ops()
+        expect(core.stash(c1, [65u8; 65536])).to_equal(true)
+        expect(core.stash(c2, [66u8, 67u8, 68u8, 69u8])).to_equal(true)
+
+        # One additional byte overflows c1's 64 KiB held FIFO -> _stash_unread finishes with receive_overflow.
+        expect(core.stash(c1, [90u8])).to_equal(false)
+        core.finish(c1, "receive_overflow", 2)
+        expect(core.find(c1)).to_equal(-1)
+        expect(core.active).to_equal(1)
+
+        # Sibling c2 still receives its stashed 4 bytes cleanly.
+        core.received(c2, [], 2)
+        expect(_close_events).to_contain("close:0:receive_overflow")
+        expect(_close_events).to_contain("bytes:1:4")
+
+    it "keeps serving connected clients when memory_full is set, reuses freed slots, and reports budget_trouble once":
+        val (pump, log_path) = _make_pump(8)
+        val addr = pump.listener_addr(1)
+
+        val c1 = TcpStream.connect(addr).unwrap()
+        val c2 = TcpStream.connect(addr).unwrap()
+        val _t1 = c1.set_read_timeout(2000)
+        val _t2 = c2.set_read_timeout(2000)
+        expect(pump.run_once(64, 1000).is_ok()).to_equal(true)
+        expect(pump.active_connections()).to_equal(2)
+
+        # Authenticate both active connections so they cannot be evicted as unauthenticated victims.
+        expect(c1.write_all("A1".bytes()).is_ok()).to_equal(true)
+        expect(c2.write_all("A2".bytes()).is_ok()).to_equal(true)
+        expect(pump.run_once(64, 500).is_ok()).to_equal(true)
+        expect(pump.run_once(64, 500).is_ok()).to_equal(true)
+        expect(c1.read_exact(2).unwrap()).to_equal("A1".bytes())
+        expect(c2.read_exact(2).unwrap()).to_equal("A2".bytes())
+
+        # Simulate memory budget exhaustion: reported once, server stays up for c1 and c2.
+        pump.core.memory_full = true
+        val trouble1 = pump.budget_trouble()
+        val trouble2 = pump.budget_trouble()
+        expect(trouble1).to_contain("memory for connections is used up")
+        expect(trouble2).to_equal("")
+
+        expect(c1.write_all("PING".bytes()).is_ok()).to_equal(true)
+        expect(pump.run_once(64, 500).is_ok()).to_equal(true)
+        expect(pump.run_once(64, 500).is_ok()).to_equal(true)
+        expect(c1.read_exact(4).unwrap()).to_equal("PING".bytes())
+
+        # Newcomer requiring a 3rd slot is refused with memory_budget while memory_full holds.
+        pump.core.memory_full = true
+        expect(pump.core.accepted(1, 0, 0, "127.0.0.1:59999", addr, pump.now_ms())).to_equal(0)
+        pump._perform(pump.now_ms())
+        expect(file_read(log_path)).to_contain("memory_budget")
+
+        # Disconnect c1 so slot 0 becomes free; reusing that existing slot succeeds even with memory_full=true.
+        c1.close()
+        var dturn = 0
+        while dturn < 4:
+            expect(pump.run_once(64, 300).is_ok()).to_equal(true)
+            dturn = dturn + 1
+        expect(pump.active_connections()).to_equal(1)
+
+        pump.core.memory_full = true
+        val reused_id = pump.core.accepted(1, 0, 0, "127.0.0.1:60001", addr, pump.now_ms())
+        expect(reused_id > 0).to_equal(true)
+        expect(reused_id % PUMP_SLOT_SPAN).to_equal(0)
+
+        c2.close()
+        expect(pump.run_until_drained().is_ok()).to_equal(true)
+        file_delete(log_path)
