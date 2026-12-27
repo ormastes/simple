@@ -623,6 +623,34 @@ static void check_mixed_word_kinds(void) {
         CHECK(rt_value_as_u64(rt_array_get(r, w0)) == 7, "concat word 0 (order %d)", order);
         CHECK(rt_value_as_u64(rt_array_get(r, w0 + 1)) == big, "concat wide word 1 (order %d)", order);
     }
+    /* Packed [u64] + tagged (generic) array in both orders preserves >= 2^63 unsigned. */
+    const int64_t high_u64 = (int64_t)UINT64_C(9223372036854775808);
+    const int64_t max_u64 = (int64_t)UINT64_MAX;
+    const int64_t u64_vals[3] = { 7, high_u64, max_u64 };
+    for (int order = 0; order < 2; order++) {
+        SplArray* boxed = rt_array_new(2);
+        rt_array_push(boxed, rt_value_int(5));
+        rt_array_push(boxed, rt_string_new((const uint8_t*)"ok", 2));
+        SplArray* packed_u = words_of(u64_vals, 3);
+        SplArray* r = order == 0 ? rt_array_concat(boxed, packed_u) : rt_array_concat(packed_u, boxed);
+        CHECK(r != NULL, "concat tagged with [u64] (order %d) must not refuse", order);
+        if (!r) continue;
+        RtCoreArray* ra = rt_core_array_ptr(r);
+        int b0 = order == 0 ? 0 : 3, u0 = order == 0 ? 2 : 0;
+        CHECK(rt_array_len(r) == 5, "concat tagged/[u64] len (order %d)", order);
+        CHECK(!(ra->flags & (RT_CORE_ARRAY_FLAG_U64_PACKED | RT_CORE_ARRAY_FLAG_F64_PACKED)),
+            "concat tagged/[u64] result is boxed (order %d)", order);
+        CHECK(rt_value_as_int_wide(rt_array_get(r, b0)) == 5, "concat tagged int (order %d)", order);
+        CHECK(rt_value_as_u64(rt_array_get(r, u0)) == 7, "concat u64 small (order %d)", order);
+        CHECK(rt_value_as_u64(rt_array_get(r, u0 + 1)) == high_u64, "concat u64 2^63 (order %d)", order);
+        CHECK(rt_value_as_u64(rt_array_get(r, u0 + 2)) == max_u64, "concat u64 max (order %d)", order);
+        int64_t rendered_high = rt_to_string(rt_array_get(r, u0 + 1));
+        CHECK(strcmp(rt_interp_cstr(rendered_high), "9223372036854775808") == 0,
+            "concat u64 2^63 renders unsigned (order %d)", order);
+        int64_t rendered_max = rt_to_string(rt_array_get(r, u0 + 2));
+        CHECK(strcmp(rt_interp_cstr(rendered_max), "18446744073709551615") == 0,
+            "concat u64 max renders unsigned (order %d)", order);
+    }
     for (int count = 0; count < 2; count++) {
         fflush(NULL);
         pid_t pid = fork();
