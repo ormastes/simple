@@ -58,6 +58,7 @@ extern fn closure_reclaim_transient(ptr: i64)
 extern fn string_transient_state(value: i64) -> i64
 extern fn string_promote_clear(ptr: i64) -> i64
 extern fn string_reclaim_transient(ptr: i64) -> i64
+@unsafe(reason: "inspects or removes a generation-claimed text registry entry across archive boundary", capabilities: [ffi, raw_ptr])
 extern fn string_claimed_entry_v1(ptr: i64, claim: i64, remove: bool) -> i64
 extern fn rt_string_len(value: i64) -> i64
 extern fn float_is_valid(value: i64) -> i64
@@ -1501,12 +1502,17 @@ fn raw_publish_fresh_metadata(ptr: i64, stored: i64, persistent: bool, extent: b
     raw_metadata_leave()
     published
 
+@always_inline
+fn forget_or_inspect_claimed_string(ptr: i64, claim: i64, remove: bool) -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        return string_claimed_entry_v1(ptr, claim, remove)
+
 fn raw_release_claimed(state: i64, ptr: i64, claim: i64):
     # Remove any registered string entry outside slot 0 before freeing `ptr` so
     # scope-end reclamation never reads or double-frees a freed text and
     # address reuse never inherits a stale string entry.
     # Bug: rt_free_keeps_registry_entry_of_text_simple_core_2026-12-24
-    if string_claimed_entry_v1(ptr, claim, true) < 0:
+    if forget_or_inspect_claimed_string(ptr, claim, true) < 0:
         transient_cancel_allocation(ptr, claim)
         return
     if not raw_unregister_metadata(ptr): return
@@ -1543,7 +1549,7 @@ pub fn rt_realloc(ptr: i64, size: i64) -> i64:
     val persistent = old_persistent_size >= 0
     val extent = old_struct_size >= 0
     if claim == 0 and tidx < 0 and not extent and not typed and (not persistent or not raw_metadata_ready()):
-        if string_claimed_entry_v1(ptr, claim, true) < 0:
+        if forget_or_inspect_claimed_string(ptr, claim, true) < 0:
             return 0
         val next = realloc(ptr, size)
         # Only the unselected bootstrap lane can use libc realloc on an
@@ -1565,7 +1571,7 @@ pub fn rt_realloc(ptr: i64, size: i64) -> i64:
     var old_size = old_persistent_size
     var owned = 0
     if tidx < 0 and not persistent and not extent:
-        val text_bytes = if typed: 0 else: string_claimed_entry_v1(ptr, claim, false)
+        val text_bytes = if typed: 0 else: forget_or_inspect_claimed_string(ptr, claim, false)
         if text_bytes <= 0:
             transient_cancel_allocation(ptr, claim)
             return 0

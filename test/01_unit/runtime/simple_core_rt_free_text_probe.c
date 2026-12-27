@@ -3,6 +3,7 @@
  * and verifies that rt_free and rt_realloc on a registered text header remove
  * its string_registry entry so scope-end reclamation never reads/frees it a
  * second time and address reuse never inherits the stale string entry. */
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,7 +13,7 @@ extern int64_t rt_string_new(const uint8_t* ptr, int64_t len);
 extern int64_t rt_string_len(int64_t value);
 extern int64_t rt_string_data(int64_t value);
 extern int64_t rt_string_free(int64_t value);
-extern int64_t string_claimed_entry_v1(int64_t ptr, int64_t claim, int8_t remove);
+extern int64_t string_claimed_entry_v1(int64_t ptr, int64_t claim, bool remove);
 extern int64_t rt_alloc(int64_t size);
 extern int64_t rt_realloc(int64_t ptr, int64_t size);
 extern void rt_free(int64_t ptr);
@@ -149,7 +150,7 @@ int main(void) {
     /* 5. Generation-mismatch guard + C-string literal fallback + normal raw free. */
     int64_t s5 = rt_string_new(letters, length);
     int64_t h5 = s5 & ~((int64_t)7);
-    check(string_claimed_entry_v1(h5, 999, 1) == -1, "generation mismatch refuses removal");
+    check(string_claimed_entry_v1(h5, 999, true) == -1, "generation mismatch refuses removal");
     check(rt_string_len(s5) == length, "string stays live after refused mismatch");
     check(rt_string_free(s5) == 1, "string cleanly freed after mismatch check");
     static const char lit[] = "hello-literal";

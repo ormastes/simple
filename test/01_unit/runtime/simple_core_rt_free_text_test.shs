@@ -9,11 +9,21 @@ mode=${1:-plain}
 command -v "${CC:-clang}" >/dev/null || { echo "ERROR no clang"; exit 2; }
 
 pick_compiler() {
+    # Prefer an explicit override or a deployed pure-Simple native compiler
+    # (including from the common repo root when running inside a linked worktree)
+    # ahead of SIMPLE_BINARY/SIMPLE_BIN, which test runners set to a Rust seed.
+    common_root=""
+    git_common="$(git rev-parse --git-common-dir 2>/dev/null || true)"
+    if [ -n "$git_common" ] && [ -d "$git_common" ]; then
+        common_root="$(CDPATH= cd -- "$git_common/.." 2>/dev/null && pwd || true)"
+    fi
     for cand in \
         "${SIMPLE_CORE_COMPILER_BIN:-}" \
-        "${SIMPLE_BINARY:-}" \
         bin/release/*/simple \
+        ${common_root:+"$common_root"/bin/release/*/simple} \
         bin/simple \
+        ${common_root:+"$common_root"/bin/simple} \
+        "${SIMPLE_BINARY:-}" \
         "${SIMPLE_BIN:-}" \
         "${SIMPLE_SEED_BINARY:-}"
     do
@@ -26,13 +36,16 @@ pick_compiler() {
 }
 
 work=$(mktemp -d) || exit 2
-trap 'rm -rf "$work"' EXIT
+trap 'rm -rf "$work"' EXIT HUP INT TERM
 
 if [ -n "${SIMPLE_CORE_PROBE_OBJ_DIR:-}" ] && [ -d "$SIMPLE_CORE_PROBE_OBJ_DIR" ]; then
-    obj_dir="$SIMPLE_CORE_PROBE_OBJ_DIR"
+    obj_list=""
+    for o in "$SIMPLE_CORE_PROBE_OBJ_DIR"/*.o; do
+        [ -f "$o" ] && obj_list="$obj_list $o"
+    done
 else
     compiler="$(pick_compiler)" || { echo "ERROR no simple compiler binary"; exit 2; }
-    mkdir -p "$work/obj"
+    mkdir -p "$work/obj/mem" "$work/obj/str"
     "$compiler" native-build --backend llvm --source src/runtime/simple_core \
         --entry-closure --entry src/runtime/simple_core/core_memory.spl \
         --no-mangle --emit-archive --output "$work/core_memory.a" --threads 1 >"$work/mem.log" 2>&1 || {
@@ -43,10 +56,16 @@ else
         --no-mangle --emit-archive --output "$work/core_string.a" --threads 1 >"$work/str.log" 2>&1 || {
         tail -n 15 "$work/str.log"; echo "ERROR core_string.a build failed"; exit 2;
     }
-    (cd "$work/obj" && ar x "$work/core_memory.a" && ar x "$work/core_string.a" && rm -f _init_all.o __.SYMDEF*) || {
-        echo "ERROR archive unpack failed"; exit 2;
+    (cd "$work/obj/mem" && ar x "$work/core_memory.a" && rm -f _init_all.o __.SYMDEF*) || {
+        echo "ERROR core_memory.a unpack failed"; exit 2;
     }
-    obj_dir="$work/obj"
+    (cd "$work/obj/str" && ar x "$work/core_string.a" && rm -f _init_all.o __.SYMDEF*) || {
+        echo "ERROR core_string.a unpack failed"; exit 2;
+    }
+    obj_list=""
+    for o in "$work/obj/mem"/*.o "$work/obj/str"/*.o; do
+        [ -f "$o" ] && obj_list="$obj_list $o"
+    done
 fi
 
 flags="-O1 -g -w"
@@ -55,7 +74,7 @@ libs="-lm -lpthread"
 [ "$(uname -s)" != Linux ] || libs="$libs -ldl"
 
 # shellcheck disable=SC2086
-"${CC:-clang}" $flags test/01_unit/runtime/simple_core_rt_free_text_probe.c "$obj_dir"/*.o $libs -o "$work/probe" >"$work/cc.log" 2>&1 || {
+"${CC:-clang}" $flags test/01_unit/runtime/simple_core_rt_free_text_probe.c $obj_list $libs -o "$work/probe" >"$work/cc.log" 2>&1 || {
     tail -n 15 "$work/cc.log"; echo "ERROR probe link failed"; exit 2;
 }
 
