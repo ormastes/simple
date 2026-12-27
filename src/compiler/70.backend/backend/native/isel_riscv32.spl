@@ -41,6 +41,48 @@ fn rv32_linux_contract() -> RiscvTargetContract:
 # RV32 word size derived from the shared ILP32D contract.
 pub val RV32_WORD_SIZE: i64 = rv32_linux_contract().pointer_bits / 8
 
+# Uniform aggregate (struct/tuple) field slot width shared with the LLVM 32-bit
+# backend (doc/04_architecture/compiler/backend/llvm_32bit_aggregate_slot_layout.md).
+pub val RV32_AGGREGATE_SLOT_SIZE: i64 = 8
+
+fn rv32_is_wide_field_type(type_: MirType) -> bool:
+    match type_.kind:
+        case I64 | U64 | F64: true
+        case _: false
+
+fn rv32_is_signed_narrow_type(type_: MirType) -> bool:
+    match type_.kind:
+        case I8 | I16 | I32: true
+        case _: false
+
+fn rv32_operand_type(local_types: Dict<i64, MirType>, operand: MirOperand) -> MirType?:
+    match operand.kind:
+        case Copy(local) | Move(local):
+            if local_types.contains_key(local.id):
+                return Some(local_types[local.id])
+            None
+        case Const(_, const_type):
+            Some(const_type)
+
+pub fn rv32_module_wide_field_rejections(module: MirModule) -> [text]:
+    var rejections: [text] = []
+    for func in mir_module_functions_sorted(module):
+        var local_types: Dict<i64, MirType> = {}
+        for local in func.locals:
+            local_types[local.id.id] = local.type_
+        for block in func.blocks:
+            for inst in block.instructions:
+                match inst.kind:
+                    case GetField(dest, _, field):
+                        if local_types.contains_key(dest.id) and rv32_is_wide_field_type(local_types[dest.id]):
+                            rejections.push("riscv32 native: function '{func.name}' GetField on field {field} has 64-bit destination local {dest.id}; RV32 register-pair field lowering is not yet implemented")
+                    case SetField(_, field, value):
+                        if val val_ty = rv32_operand_type(local_types, value):
+                            if rv32_is_wide_field_type(val_ty):
+                                rejections.push("riscv32 native: function '{func.name}' SetField on field {field} has 64-bit value; RV32 register-pair field lowering is not yet implemented")
+                    case _: ()
+    rejections
+
 fn rv32_imm12_fits(value: i64) -> bool:
     value >= -2048 and value <= 2047
 
@@ -190,6 +232,12 @@ fn rv32_lower_const_unsupported(ctx: ISelContext, message: text) -> LoweredOpera
 # ============================================================================
 
 pub fn isel_module_riscv32(module: MirModule) -> MachModule:
+    # Reject 64-bit aggregate field accesses up front rather than silently
+    # truncating their upper 32 bits until RV32 register-pair lowering exists.
+    val wide_field_rejections = rv32_module_wide_field_rejections(module)
+    if wide_field_rejections.len() > 0:
+        panic(wide_field_rejections[0])
+
     var mach_module = new_mach_module(module.name)
     var ctx = isel_module_context(module)
 
@@ -227,7 +275,9 @@ fn rv32_isel_function(ctx: ISelContext, func: MirFunction) -> ISelFuncResult:
     )
 
     # Allocate frame slots for locals that need stack space
+    var local_types: Dict<i64, MirType> = {}
     for local in func.locals:
+        local_types[local.id.id] = local.type_
         val size = local.type_.size_bytes()
         local_ctx = isel_alloc_frame_slot_aligned(local_ctx, local.id.id, size, 4)
 
@@ -261,7 +311,7 @@ fn rv32_isel_function(ctx: ISelContext, func: MirFunction) -> ISelFuncResult:
 
     # Translate each MIR block
     for block in func.blocks:
-        var result = rv32_isel_block(local_ctx, block)
+        var result = rv32_isel_block(local_ctx, local_types, block)
         local_ctx = result.ctx
         mach_func = mach_func_add_block(mach_func, result.block)
 
@@ -289,7 +339,7 @@ fn rv32_isel_function(ctx: ISelContext, func: MirFunction) -> ISelFuncResult:
 
     ISelFuncResult(func: mach_func, ctx: out_ctx)
 
-fn rv32_isel_block(ctx: ISelContext, block: MirBlock) -> ISelBlockResult:
+fn rv32_isel_block(ctx: ISelContext, local_types: Dict<i64, MirType>, block: MirBlock) -> ISelBlockResult:
     val label = match block.label:
         case Some(lbl): lbl
         case None: "bb{block.id.id}"
@@ -298,7 +348,7 @@ fn rv32_isel_block(ctx: ISelContext, block: MirBlock) -> ISelBlockResult:
 
     # Lower instructions
     for inst in block.instructions:
-        var result = rv32_isel_inst(current_ctx, inst)
+        var result = rv32_isel_inst(current_ctx, local_types, inst)
         current_ctx = result.ctx
         for mi in result.insts:
             mach_block = mach_block_add_inst(mach_block, mi)
@@ -315,7 +365,7 @@ fn rv32_isel_block(ctx: ISelContext, block: MirBlock) -> ISelBlockResult:
 # Instruction Selection - Instructions
 # ============================================================================
 
-fn rv32_isel_inst(ctx: ISelContext, inst: MirInst) -> ISelInstResult:
+fn rv32_isel_inst(ctx: ISelContext, local_types: Dict<i64, MirType>, inst: MirInst) -> ISelInstResult:
     match inst.kind:
         case Const(dest, value, type_):
             rv32_isel_const(ctx, dest, value, type_)
@@ -338,9 +388,9 @@ fn rv32_isel_inst(ctx: ISelContext, inst: MirInst) -> ISelInstResult:
         case CallIndirect(dest, ptr, args, _):
             rv32_isel_call(ctx, dest, ptr, args)
         case GetField(dest, base, field):
-            rv32_isel_get_field(ctx, dest, base, field)
+            rv32_isel_get_field(ctx, local_types, dest, base, field)
         case SetField(base, field, value):
-            rv32_isel_set_field(ctx, base, field, value)
+            rv32_isel_set_field(ctx, local_types, base, field, value)
         case Alloc(dest, type_):
             rv32_isel_alloc(ctx, dest, type_)
         case Cast(dest, operand, target):
@@ -525,14 +575,16 @@ fn rv32_isel_store(ctx: ISelContext, ptr: MirOperand, value: MirOperand) -> ISel
     insts.push(new_mach_inst(RV_OP_SW, [val_low.result, op_mem(operand_get_reg(ptr_low.result), 0)]))
     ISelInstResult(insts: insts, ctx: val_low.ctx)
 
-fn rv32_isel_get_field(ctx: ISelContext, dest: LocalId, base: MirOperand, field: i64) -> ISelInstResult:
+fn rv32_isel_get_field(ctx: ISelContext, local_types: Dict<i64, MirType>, dest: LocalId, base: MirOperand, field: i64) -> ISelInstResult:
+    if local_types.contains_key(dest.id) and rv32_is_wide_field_type(local_types[dest.id]):
+        panic("riscv32 native: GetField on field {field} has 64-bit destination local {dest.id}; RV32 register-pair field lowering is not yet implemented")
     val base_low = rv32_lower_operand(ctx, base)
     val dest_op = local_vreg_op(dest.id)
-    # RV32: fields are 4 bytes apart (32-bit word size)
-    val offset = field * RV32_WORD_SIZE
+    # Uniform 8-byte aggregate slots match the LLVM 32-bit backend layout;
+    # narrow/pointer fields live in the low 32-bit word at field * 8.
+    val offset = field * RV32_AGGREGATE_SLOT_SIZE
     var insts = base_low.insts
     var current_ctx = base_low.ctx
-    # LW dest, offset(base) - 32-bit field load
     if rv32_imm12_fits(offset):
         insts.push(new_mach_inst(RV_OP_LW, [dest_op, op_mem(operand_get_reg(base_low.result), offset)]))
     else:
@@ -543,24 +595,40 @@ fn rv32_isel_get_field(ctx: ISelContext, dest: LocalId, base: MirOperand, field:
         insts.push(new_mach_inst(RV_OP_LW, [dest_op, op_mem(operand_get_reg(addr), 0)]))
     ISelInstResult(insts: insts, ctx: current_ctx)
 
-fn rv32_isel_set_field(ctx: ISelContext, base: MirOperand, field: i64, value: MirOperand) -> ISelInstResult:
+fn rv32_isel_set_field(ctx: ISelContext, local_types: Dict<i64, MirType>, base: MirOperand, field: i64, value: MirOperand) -> ISelInstResult:
+    var is_signed_narrow = false
+    if val val_ty = rv32_operand_type(local_types, value):
+        if rv32_is_wide_field_type(val_ty):
+            panic("riscv32 native: SetField on field {field} has 64-bit value; RV32 register-pair field lowering is not yet implemented")
+        is_signed_narrow = rv32_is_signed_narrow_type(val_ty)
     val base_low = rv32_lower_operand(ctx, base)
     val val_low = rv32_lower_operand(base_low.ctx, value)
-    # RV32: fields are 4 bytes apart (32-bit word size)
-    val offset = field * RV32_WORD_SIZE
+    # Uniform 8-byte aggregate slots match the LLVM 32-bit backend layout:
+    # write low 32 bits at offset and sign/zero-extend upper 32 bits at offset + 4.
+    val offset = field * RV32_AGGREGATE_SLOT_SIZE
+    val hi_offset = offset + RV32_WORD_SIZE
     var insts = base_low.insts
     for ai in val_low.insts:
         insts.push(ai)
     var current_ctx = val_low.ctx
-    # SW value, offset(base) - 32-bit field store
-    if rv32_imm12_fits(offset):
+    var hi_op = op_phys(RV_X0)
+    if is_signed_narrow:
+        current_ctx = isel_alloc_vreg(current_ctx)
+        val shift_reg = op_reg(virtual_reg(isel_get_vreg(current_ctx)))
+        current_ctx = isel_alloc_vreg(current_ctx)
+        hi_op = op_reg(virtual_reg(isel_get_vreg(current_ctx)))
+        insts.push(new_mach_inst(RV_OP_LI, [shift_reg, op_imm(31)]))
+        insts.push(new_mach_inst(RV_OP_SRA, [hi_op, val_low.result, shift_reg]))
+    if rv32_imm12_fits(offset) and rv32_imm12_fits(hi_offset):
         insts.push(new_mach_inst(RV_OP_SW, [val_low.result, op_mem(operand_get_reg(base_low.result), offset)]))
+        insts.push(new_mach_inst(RV_OP_SW, [hi_op, op_mem(operand_get_reg(base_low.result), hi_offset)]))
     else:
         current_ctx = isel_alloc_vreg(current_ctx)
         val addr = op_reg(virtual_reg(isel_get_vreg(current_ctx)))
         insts.push(new_mach_inst(RV_OP_LI, [addr, op_imm(offset)]))
         insts.push(new_mach_inst(RV_OP_ADD, [addr, base_low.result, addr]))
         insts.push(new_mach_inst(RV_OP_SW, [val_low.result, op_mem(operand_get_reg(addr), 0)]))
+        insts.push(new_mach_inst(RV_OP_SW, [hi_op, op_mem(operand_get_reg(addr), RV32_WORD_SIZE)]))
     ISelInstResult(insts: insts, ctx: current_ctx)
 
 fn rv32_isel_get_element_ptr(ctx: ISelContext, dest: LocalId, base: MirOperand, indices: [MirOperand]) -> ISelInstResult:
@@ -777,4 +845,4 @@ fn rv32_isel_switch(ctx: ISelContext, value: MirOperand, targets: [SwitchCase], 
 # Exports
 # ============================================================================
 
-export RV32_WORD_SIZE
+export RV32_WORD_SIZE, RV32_AGGREGATE_SLOT_SIZE, rv32_module_wide_field_rejections
