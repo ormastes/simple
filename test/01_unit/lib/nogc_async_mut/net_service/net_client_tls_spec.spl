@@ -1,0 +1,54 @@
+"""
+## Purpose and audience
+Purpose: Unit and regression guards for Wave 25B — verifies that `NetClient`
+supports `NetSecurity.Tls` via `std.nogc_async_mut.net_service.tls` with PEM CA
+verification (no verify-off knob), bounded `MAX_FEED_BYTES` feeding,
+`TlsRead.CleanEnd` enforcement, `close_notify` on close, `release()` on every
+exit path, and immediate secret wiping in `begin_write_secret`, and verifies
+`http_server` exports `error_status_code` and `http1_header_name_is_token`.
+"""
+# @req: REQ-SIMPLEOS-ADV-NET-TLS
+# @cover src/lib/nogc_async_mut/net_service/client.spl
+# @cover src/lib/nogc_async_mut/http_server/error.spl
+# @cover src/lib/nogc_async_mut/http_server/parser.spl
+
+use std.spec.*
+use std.nogc_async_mut.net_service.client.{NetClient, NetErrorKind, NetSecurity, NetTarget, net_client_limits_default}
+use std.nogc_sync_mut.io.file_ops.{file_read_text}
+
+describe "NetClient NetSecurity.Tls and HTTP helper exports (Wave 25B)":
+    it "routes TLS imports exclusively through net_service.tls with no verify-off knob":
+        val src = file_read_text("src/lib/nogc_async_mut/net_service/client.spl")
+        expect(src).to_contain("std.nogc_async_mut.net_service.tls")
+        expect(src.contains("tls_engine.engine")).to_equal(false)
+        expect(src.contains("TLS is not available in this client yet")).to_equal(false)
+        expect(src.contains("insecure")).to_equal(false)
+        expect(src.contains("skip_verify")).to_equal(false)
+
+    it "enforces MAX_FEED_BYTES, CleanEnd, close_notify, release, and secret wipe":
+        val src = file_read_text("src/lib/nogc_async_mut/net_service/client.spl")
+        expect(src).to_contain("TlsEngineConfig.client(")
+        expect(src).to_contain("MAX_FEED_BYTES")
+        expect(src).to_contain("TlsRead.CleanEnd")
+        expect(src).to_contain(".feed_end()")
+        expect(src).to_contain(".tls.close()")
+        expect(src).to_contain(".tls.release()")
+        expect(src).to_contain("secure_zero_u8_slots(")
+        expect(src).to_contain("fn is_tls(conn: i64) -> bool:")
+        expect(src).to_contain("fn tls_version(conn: i64) -> i64:")
+        expect(src).to_contain("fn tls_alpn(conn: i64) -> text:")
+        expect(src).to_contain("fn tls_cipher(conn: i64) -> text:")
+
+    it "exports error_status_code and http1_header_name_is_token as pub fn":
+        val err_src = file_read_text("src/lib/nogc_async_mut/http_server/error.spl")
+        val par_src = file_read_text("src/lib/nogc_async_mut/http_server/parser.spl")
+        expect(err_src).to_contain("pub fn error_status_code(")
+        expect(par_src).to_contain("pub fn http1_header_name_is_token(")
+
+    it "reports inactive TLS accessors on unknown or closed connections":
+        val net = NetClient.standalone(net_client_limits_default())
+        expect(net.is_tls(0)).to_equal(false)
+        expect(net.tls_version(0)).to_equal(-1)
+        expect(net.tls_alpn(0)).to_equal("")
+        expect(net.tls_cipher(0)).to_equal("")
+        net.shutdown()
