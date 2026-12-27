@@ -1,0 +1,47 @@
+# Reproducer spec for ufcs_call_with_mut_reference_first_parameter_2026-12-25
+#
+# Verifies that `n.inc()` for `fn inc(n: &mut i64): n = n + 1` mutates `n`
+# from 1 to 2 in both the Rust seed interpreter and strict seed JIT lanes
+# (matching `inc(n)`).
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, file_exists, env_set}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.env.variables.{env_get}
+
+describe "Seed UFCS with &mut first parameter reproducer":
+    it "wires UFCS receiver write-back in interpreter and peels &mut in HIR UFCS signatures":
+        val fn_exec = file_read("src/compiler_rust/compiler/src/interpreter_call/core/function_exec.rs")
+        val interp_meth = file_read("src/compiler_rust/compiler/src/interpreter_method/mod.rs")
+        val mod_pass = file_read("src/compiler_rust/compiler/src/hir/lower/module_lowering/module_pass.rs")
+        val expr_mod = file_read("src/compiler_rust/compiler/src/hir/lower/expr/mod.rs")
+        expect(fn_exec).to_contain("param_writes_back(func, first, SelfMode::IncludeSelf) || param_is_borrow_mut(first)")
+        expect(interp_meth).to_contain("ufcs_updated_recv: Option<&mut Option<Value>>")
+        expect(mod_pass).to_contain("let first_param_ty = self.signature_param_type(f.params[0].ty.as_ref());")
+        expect(expr_mod).to_contain("fn is_builtin_method_for_ufcs_guard")
+
+    it "evaluates var n = 1; n.inc() -> 2 in both interpreter and strict JIT":
+        val seed_bin = env_get("SIMPLE_SEED_BIN") ?? ""
+        if seed_bin != "":
+            expect(file_exists(seed_bin)).to_equal(true)
+            val prog = "fn inc(n: &mut i64):\n    n = n + 1\nfn main():\n    var n = 1\n    n.inc()\n    print(n)\n"
+            val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+            val prev_mode = env_get("SIMPLE_EXECUTION_MODE") ?? ""
+            val prev_strict = env_get("SIMPLE_JIT_STRICT_ALL") ?? ""
+            env_set("SIMPLE_RUST_SEED_WARNING", "0")
+            env_set("SIMPLE_EXECUTION_MODE", "interpreter")
+            val (i_out, _i_err, i_code) = process_run_bounded(seed_bin, ["-c", prog], 30000, 65536)
+            env_set("SIMPLE_EXECUTION_MODE", "jit")
+            env_set("SIMPLE_JIT_STRICT_ALL", "1")
+            val (j_out, j_err, j_code) = process_run_bounded(seed_bin, ["-c", prog], 30000, 65536)
+            env_set("SIMPLE_RUST_SEED_WARNING", prev_warn)
+            env_set("SIMPLE_EXECUTION_MODE", prev_mode)
+            env_set("SIMPLE_JIT_STRICT_ALL", prev_strict)
+            expect(i_code).to_equal(0)
+            expect(i_out.trim()).to_equal("2")
+            expect(j_code).to_equal(0)
+            expect(j_out.trim()).to_equal("2")
+            expect(j_err.contains("Function 'i64.inc' not found")).to_equal(false)
+        else:
+            val test_rs = file_read("src/compiler_rust/compiler/tests/seed_param_ufcs_p2.rs")
+            expect(test_rs).to_contain("fn b3_ufcs_mut_ref_first_param_repro()")

@@ -3116,7 +3116,7 @@ impl Lowerer {
                     {
                         let min_arity = f.params.iter().filter(|p| p.default.is_none()).count();
                         let max_arity = f.params.len();
-                        let first_param_ty = self.resolve_type_opt(&f.params[0].ty).unwrap_or(TypeId::ANY);
+                        let first_param_ty = self.signature_param_type(f.params[0].ty.as_ref());
                         let sig = (min_arity, max_arity, first_param_ty, ret_ty);
                         self.local_free_fn_ufcs_sigs
                             .entry(f.name.clone())

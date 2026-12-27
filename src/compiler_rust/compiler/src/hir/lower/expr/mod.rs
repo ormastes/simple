@@ -3035,6 +3035,313 @@ impl Lowerer {
     /// UFCS dispatch: the call fell through to a runtime `T.f` lookup that
     /// does not exist ("Function 'T.f' not found"), while the interpreter
     /// resolves it to the free function.
+    /// Builtin methods on primitive / collection types that UFCS must never
+    /// steal (instance / builtin methods always take priority over free
+    /// functions).
+    fn is_builtin_method_for_ufcs_guard(&self, recv_ty: TypeId, method: &str) -> bool {
+        if self.builtin_numeric_method_result_type(recv_ty, method).is_some() {
+            return true;
+        }
+        match self.module.types.get(recv_ty) {
+            Some(HirType::Int { .. }) => {
+                crate::codegen::scalar_float_methods::is_int_predicate(method)
+                    || matches!(
+                        method,
+                        "sign"
+                            | "signum"
+                            | "pow"
+                            | "to_hex"
+                            | "to_char"
+                            | "times"
+                            | "clone"
+                            | "equals"
+                            | "hash"
+                            | "cmp"
+                            | "eq"
+                            | "ne"
+                            | "lt"
+                            | "le"
+                            | "gt"
+                            | "ge"
+                            | "is_some"
+                            | "is_none"
+                            | "unwrap"
+                            | "unwrap_or"
+                            | "expect"
+                    )
+            }
+            Some(HirType::Float { .. }) => matches!(
+                method,
+                "sqrt"
+                    | "abs"
+                    | "floor"
+                    | "ceil"
+                    | "round"
+                    | "trunc"
+                    | "sin"
+                    | "cos"
+                    | "tan"
+                    | "asin"
+                    | "acos"
+                    | "atan"
+                    | "sinh"
+                    | "cosh"
+                    | "tanh"
+                    | "exp"
+                    | "ln"
+                    | "log2"
+                    | "log10"
+                    | "cbrt"
+                    | "pow"
+                    | "powf"
+                    | "max"
+                    | "min"
+                    | "clamp"
+                    | "is_nan"
+                    | "is_finite"
+                    | "is_infinite"
+                    | "is_normal"
+                    | "is_sign_positive"
+                    | "is_sign_negative"
+                    | "clone"
+                    | "equals"
+                    | "hash"
+                    | "cmp"
+                    | "eq"
+                    | "ne"
+                    | "lt"
+                    | "le"
+                    | "gt"
+                    | "ge"
+                    | "is_some"
+                    | "is_none"
+                    | "unwrap"
+                    | "unwrap_or"
+                    | "expect"
+            ),
+            Some(HirType::Bool) => matches!(
+                method,
+                "to_string"
+                    | "to_text"
+                    | "to_int"
+                    | "to_i64"
+                    | "not"
+                    | "clone"
+                    | "equals"
+                    | "hash"
+                    | "cmp"
+                    | "eq"
+                    | "ne"
+                    | "is_some"
+                    | "is_none"
+                    | "unwrap"
+                    | "unwrap_or"
+                    | "expect"
+            ),
+            Some(HirType::Char) => matches!(
+                method,
+                "to_string"
+                    | "to_text"
+                    | "to_int"
+                    | "to_i64"
+                    | "code"
+                    | "ord"
+                    | "is_ascii"
+                    | "is_digit"
+                    | "is_alphabetic"
+                    | "is_alphanumeric"
+                    | "is_whitespace"
+                    | "is_uppercase"
+                    | "is_lowercase"
+                    | "to_uppercase"
+                    | "to_lowercase"
+                    | "clone"
+                    | "equals"
+                    | "hash"
+                    | "is_some"
+                    | "is_none"
+                    | "unwrap"
+                    | "unwrap_or"
+                    | "expect"
+            ),
+            Some(HirType::String) => matches!(
+                method,
+                "len"
+                    | "length"
+                    | "byte_len"
+                    | "is_empty"
+                    | "trim"
+                    | "trim_start"
+                    | "trim_end"
+                    | "split"
+                    | "split_lines"
+                    | "lines"
+                    | "starts_with"
+                    | "ends_with"
+                    | "contains"
+                    | "replace"
+                    | "slice"
+                    | "substring"
+                    | "chars"
+                    | "bytes"
+                    | "to_uppercase"
+                    | "to_lowercase"
+                    | "to_upper"
+                    | "to_lower"
+                    | "to_int"
+                    | "to_i64"
+                    | "to_f64"
+                    | "to_float"
+                    | "parse_int"
+                    | "parse_i64"
+                    | "parse_f64"
+                    | "to_string"
+                    | "to_text"
+                    | "push"
+                    | "push_str"
+                    | "concat"
+                    | "repeat"
+                    | "index_of"
+                    | "find"
+                    | "rfind"
+                    | "char_at"
+                    | "char_code_at"
+                    | "byte_at"
+                    | "join"
+                    | "reverse"
+                    | "reversed"
+                    | "clone"
+                    | "equals"
+                    | "hash"
+                    | "strip_prefix"
+                    | "strip_suffix"
+                    | "pad_left"
+                    | "pad_right"
+                    | "is_some"
+                    | "is_none"
+                    | "unwrap"
+                    | "unwrap_or"
+                    | "expect"
+            ),
+            Some(HirType::Array { .. }) => matches!(
+                method,
+                "len"
+                    | "length"
+                    | "is_empty"
+                    | "push"
+                    | "push_back"
+                    | "push_front"
+                    | "pop"
+                    | "pop_back"
+                    | "pop_front"
+                    | "append"
+                    | "prepend"
+                    | "insert"
+                    | "remove"
+                    | "remove_at"
+                    | "clear"
+                    | "extend"
+                    | "merge"
+                    | "concat"
+                    | "slice"
+                    | "first"
+                    | "last"
+                    | "get"
+                    | "set"
+                    | "at"
+                    | "contains"
+                    | "index_of"
+                    | "find"
+                    | "map"
+                    | "filter"
+                    | "fold"
+                    | "reduce"
+                    | "any"
+                    | "all"
+                    | "each"
+                    | "for_each"
+                    | "flat_map"
+                    | "flatten"
+                    | "zip"
+                    | "enumerate"
+                    | "take"
+                    | "skip"
+                    | "drop"
+                    | "sort"
+                    | "sorted"
+                    | "sort_by"
+                    | "sort_by_key"
+                    | "sort_desc"
+                    | "reverse"
+                    | "reversed"
+                    | "join"
+                    | "sum"
+                    | "min"
+                    | "max"
+                    | "count"
+                    | "unique"
+                    | "dedup"
+                    | "retain"
+                    | "resize"
+                    | "fill"
+                    | "fill_span"
+                    | "write_span"
+                    | "swap"
+                    | "truncate"
+                    | "drain"
+                    | "copy"
+                    | "clone"
+                    | "to_string"
+                    | "to_text"
+                    | "equals"
+                    | "hash"
+                    | "data_ptr"
+                    | "ptr"
+                    | "is_some"
+                    | "is_none"
+                    | "unwrap"
+                    | "unwrap_or"
+                    | "expect"
+            ),
+            Some(HirType::Dict { .. }) => matches!(
+                method,
+                "len"
+                    | "length"
+                    | "is_empty"
+                    | "get"
+                    | "get_or"
+                    | "set"
+                    | "insert"
+                    | "put"
+                    | "remove"
+                    | "delete"
+                    | "clear"
+                    | "contains"
+                    | "contains_key"
+                    | "has"
+                    | "keys"
+                    | "values"
+                    | "items"
+                    | "entries"
+                    | "merge"
+                    | "extend"
+                    | "update"
+                    | "clone"
+                    | "copy"
+                    | "to_string"
+                    | "to_text"
+                    | "equals"
+                    | "hash"
+                    | "is_some"
+                    | "is_none"
+                    | "unwrap"
+                    | "unwrap_or"
+                    | "expect"
+            ),
+            _ => false,
+        }
+    }
+
     fn ufcs_local_free_fn_callee(
         &mut self,
         receiver: &Expr,
@@ -3060,15 +3367,33 @@ impl Lowerer {
             return None;
         }
         let recv_ty = self.infer_type(receiver, ctx).ok()?;
-        // A field of that name is a callable field (`s.cb(v)`), not UFCS.
-        match self.module.types.get(recv_ty) {
-            Some(HirType::Struct { fields, .. }) if !fields.iter().any(|(name, _)| name == method) => {}
+        let is_struct = match self.module.types.get(recv_ty) {
+            // A field of that name is a callable field (`s.cb(v)`), not UFCS.
+            Some(HirType::Struct { fields, .. }) if !fields.iter().any(|(name, _)| name == method) => true,
+            Some(HirType::Enum { name, .. }) if name != "Option" && name != "Result" => false,
+            Some(
+                HirType::Int { .. }
+                | HirType::Float { .. }
+                | HirType::Bool
+                | HirType::Char
+                | HirType::String
+                | HirType::Array { .. }
+                | HirType::Dict { .. },
+            ) => false,
             _ => return None,
+        };
+        if !is_struct && self.is_builtin_method_for_ufcs_guard(recv_ty, method) {
+            return None;
         }
-        let type_name = self.module.types.get_type_name(recv_ty)?.to_string();
-        if self.method_return_types.contains_key(&format!("{type_name}.{method}"))
-            || self.module.trait_infos.values().any(|ti| ti.methods.contains_key(method))
-        {
+        if let Some(type_name) = self.module.types.get_type_name(recv_ty) {
+            if self.method_return_types.contains_key(&format!("{type_name}.{method}")) {
+                return None;
+            }
+        }
+        if !is_struct && self.lookup_method_return_type_inner(recv_ty, method) != TypeId::ANY {
+            return None;
+        }
+        if self.module.trait_infos.values().any(|ti| ti.methods.contains_key(method)) {
             return None;
         }
         self.ufcs_free_fn_return_type(recv_ty, method, arg_count)?;
@@ -3097,18 +3422,41 @@ impl Lowerer {
                 return None;
             }
         }
-        // An imported row only for a user struct receiver (the UFCS rewrite's
-        // own gate): a builtin receiver's method keeps its builtin typing.
+        let is_struct = matches!(self.module.types.get(recv_ty), Some(HirType::Struct { .. }));
+        if !is_struct && self.is_builtin_method_for_ufcs_guard(recv_ty, method) {
+            return None;
+        }
+        let is_non_builtin_ufcs_recv = is_struct
+            || matches!(
+                self.module.types.get(recv_ty),
+                Some(HirType::Enum { name, .. }) if name != "Option" && name != "Result"
+            )
+            || matches!(
+                self.module.types.get(recv_ty),
+                Some(
+                    HirType::Int { .. }
+                        | HirType::Float { .. }
+                        | HirType::Bool
+                        | HirType::Char
+                        | HirType::String
+                        | HirType::Array { .. }
+                        | HirType::Dict { .. }
+                )
+            );
         let sig = match self.local_free_fn_ufcs_sigs.get(method) {
             Some(sig) => *sig,
-            None if matches!(self.module.types.get(recv_ty), Some(HirType::Struct { .. })) => {
-                self.imported_free_fn_ufcs_sigs.get(method).copied().flatten()
-            }
+            None if is_non_builtin_ufcs_recv => self.imported_free_fn_ufcs_sigs.get(method).copied().flatten(),
             None => None,
         };
         let Some((min_arity, max_arity, first_param_ty, ret_ty)) = sig else {
             return None;
         };
+        // Non-struct receivers require a concrete, matching first parameter
+        // type so an untyped `fn foo(x)` never hijacks methods on primitives
+        // or collections.
+        if !is_struct && first_param_ty == TypeId::ANY {
+            return None;
+        }
         let total_args = 1 + arg_count;
         if total_args < min_arity || total_args > max_arity {
             return None;
