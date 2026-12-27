@@ -23,3 +23,16 @@
 | `stage2_interp_unbound_rt_allocation_owner_identity_2026-12-14` | P3 | `verification_pending -> closed` | `test/01_unit/compiler/backend/interpreter_backend_frame_scope_push_spec.spl` (5/5 PASS), `test/01_unit/compiler/backend/interpreter_run_abi_owner_and_coverage_prevention_spec.spl` (3/3 PASS) |
 | `stage3_driver_hir_lowering_spins_after_parse_fix_2026-09-21` | P3 | `verification_pending -> closed` | `test/01_unit/compiler/driver/driver_hir_closure_decouple_spec.spl` (3/3 PASS), `test/01_unit/compiler/driver/stage3_driver_hir_imports_observability_prevention_spec.spl` (2/2 PASS) |
 | `stage3_f030_final_parse_marker_rss_growth_2026-08-08` | P3 | `verification_pending -> closed` | `test/01_unit/check/native_build_phase_profile_launch_contract_spec.spl` (2/2 PASS), `test/01_unit/compiler/driver/stage3_f030_phase_rss_telemetry_prevention_spec.spl` (3/3 PASS) |
+
+## Batch V19+V22 P2/P3 Verification Closures (2026-12-27, head `67f14fe219`)
+
+| Bug ID | Executed | Verification Result |
+|---|---:|---|
+| `stage3_mir_runtime_error_trace_segv_2026-08-15` | 3 | call_trace_reproducer 1/1 + method_dispatch_prevention 2/2 PASS |
+| `stage3_post_parse_surface_window_has_no_receipts_2026-08-17` | 5 | no_progress_prevention 2/2 + phase_profile_launch_contract 2/2 + receipts_reproducer 1/1 PASS |
+| `stage3_worker_reaped_silently_in_hir_typecheck_2026-09-05` | 13 | native_build_bootstrap_lane_contract 8/8 + post_loop_window_receipts 2/2 + worker_crash_classification 3/3 PASS |
+| `stage4_bootstrap_receipt_planner_unavailable_2026-08-15` | 9 | interp_args_prevention 2/2 + interp_args 3/3 + source 4/4 PASS |
+| `std_suite_failures_are_unbuilt_features_2026-09-20` | 90 | mock_framework 8/8 + mock_phase5 28/28 + perf_optimization 54/54 PASS |
+| `a174_named_enum_payload_owner_2026_10_16` | 7 | enum_named_payload_owner_lowering 2/2 + hir_type_named_primitive_payload 5/5 PASS |
+| `bootstrap_older_compiler_runtime_source_list_skew_2026-12-15` | 22 | runtime_c_source_manifest_skew 9/9 + runtime_source_list_completeness 13/13 PASS |
+| `draw_ir_8k_native_evidence_blocked_2026-08-12` | 25 | filter_internal_flags 5/5 + cli_native_build_main_contract 16/16 + draw_ir_retained_damage 4/4 PASS |
