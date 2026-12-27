@@ -716,6 +716,12 @@ pub(crate) fn resolve_runtime_symbol(name: &str) -> Option<usize> {
         // Value creation/conversion
         "rt_value_int" => simple_runtime::rt_value_int as *const () as usize,
         "rt_value_u64" => simple_runtime::rt_value_u64 as *const () as usize,
+        "rt_value_u64_compact" => simple_runtime::rt_value_u64_compact as *const () as usize,
+        "rt_value_is_u64" => simple_runtime::rt_value_is_u64 as *const () as usize,
+        "rt_value_unit" => simple_runtime::rt_value_unit as *const () as usize,
+        "rt_value_is_unit" => simple_runtime::rt_value_is_unit as *const () as usize,
+        "rt_unit_type_id" => simple_runtime::rt_unit_type_id as *const () as usize,
+        "rt_unit_inner" => simple_runtime::rt_unit_inner as *const () as usize,
         "rt_value_float" => simple_runtime::rt_value_float as *const () as usize,
         "rt_value_bool" => simple_runtime::rt_value_bool as *const () as usize,
         "rt_value_nil" => simple_runtime::rt_value_nil as *const () as usize,

@@ -350,15 +350,24 @@ _Static_assert(RT_VALUE_HEAP_RWLOCK == 0x12U, "RtCore rwlock tag must match Heap
  * 32-bit transient scope id, 8-byte payload = the 16 bytes the twin's
  * `calloc(1, 16)` allocates), so every lifecycle switch treats it as the same
  * leaf shape. */
+#ifndef RT_VALUE_HEAP_UINT
 #define RT_VALUE_HEAP_UINT 0x55494E54U
+#endif
 /* In-band 32-bit RtCore*.kind leaf-box header tags coordinated with T1-L5:
  * - RT_VALUE_HEAP_UNIT ("UNT1", 0x554E5431U; Rust HeapObjectType::Unit = 0x1F):
- *   reserved for T1-L5 D2(B) when a transparent typed `unit`/`newtype` is boxed
- *   into dynamic `any`.
+ *   used by T1-L5 D2(B) when a transparent typed `unit`/`newtype` is boxed
+ *   into dynamic `any` (24B: kind, transient_scope_id, unit_type_id,
+ *   inner_tagged_val). Bit 62 of unit_type_id marks non-scalar underlying
+ *   types so numeric `as` casts reject them cleanly instead of leaking addresses.
  * - RT_VALUE_HEAP_UINT ("UINT", 0x55494E54U): existing leaf box for T1-L5 D3(A)
  *   boxed `u64` (VAL_U64) in dynamic `any` (no duplicate u64 tag invented). */
+#ifndef RT_VALUE_HEAP_UNIT
 #define RT_VALUE_HEAP_UNIT       0x554E5431U
+#endif
+#ifndef RT_VALUE_HEAP_BOXED_UNIT
 #define RT_VALUE_HEAP_BOXED_UNIT RT_VALUE_HEAP_UNIT
+#endif
+#define RT_UNIT_TYPE_ID_NONSCALAR_BIT (UINT64_C(1) << 62)
 _Static_assert(RT_VALUE_HEAP_UNIT != RT_VALUE_HEAP_STRING &&
                RT_VALUE_HEAP_UNIT != RT_VALUE_HEAP_FLOAT &&
                RT_VALUE_HEAP_UNIT != RT_VALUE_HEAP_INT &&
@@ -1856,6 +1865,14 @@ typedef struct RtCoreUInt {
     uint64_t value;
 } RtCoreUInt;
 
+/* [S6] 24-byte boxed unit/newtype wrapper for dynamic Any boundaries. */
+typedef struct RtCoreUnit {
+    uint32_t kind;               /* RT_VALUE_HEAP_UNIT (0x554E5431U, "UNT1") */
+    uint32_t transient_scope_id;
+    uint64_t unit_type_id;
+    int64_t  inner_tagged_val;
+} RtCoreUnit;
+
 static RtCoreDict* rt_core_as_dict(int64_t value);
 static int64_t rt_core_dict_lookup(RtCoreDict* d, int64_t key);
 static int rt_core_dict_put(RtCoreDict* d, int64_t key, int64_t value);
@@ -1997,7 +2014,8 @@ static void rt_core_heap_lifecycle_release(void) {
 static uint32_t rt_core_registered_object_kind(void* ptr) {
     uint32_t wide_kind = *(uint32_t*)ptr;
     if (wide_kind == RT_VALUE_HEAP_STRING || wide_kind == RT_VALUE_HEAP_FLOAT ||
-        wide_kind == RT_VALUE_HEAP_INT || wide_kind == RT_VALUE_HEAP_UINT) {
+        wide_kind == RT_VALUE_HEAP_INT || wide_kind == RT_VALUE_HEAP_UINT ||
+        wide_kind == RT_VALUE_HEAP_UNIT) {
         return wide_kind;
     }
     return *(uint8_t*)ptr;
@@ -3792,6 +3810,9 @@ static int core_reclaim_tracked_object_locked(void* ptr, uint32_t scope_id, int 
         case RT_VALUE_HEAP_UINT:  /* identical leaf layout */
             object_scope = &((RtCoreFloat*)ptr)->transient_scope_id;
             break;
+        case RT_VALUE_HEAP_UNIT:
+            object_scope = &((RtCoreUnit*)ptr)->transient_scope_id;
+            break;
         default:
             break;
     }
@@ -3907,6 +3928,13 @@ static inline RtCoreUInt* rt_core_as_heap_uint(int64_t value) {
     return u;
 }
 
+static inline RtCoreUnit* rt_core_as_heap_unit(int64_t value) {
+    RtCoreUnit* u = (RtCoreUnit*)rt_core_untag_registered_immortal(value);
+    if (!u) return NULL;
+    if (u->kind != RT_VALUE_HEAP_UNIT) return NULL;
+    return u;
+}
+
 /* True when `v` survives the 61-bit tagged-immediate payload intact, i.e.
  * (v << 3) >> 3 == v. */
 static inline int rt_core_int_fits_tagged(int64_t v) {
@@ -3957,6 +3985,15 @@ static inline double rt_core_as_float(int64_t value) {
     /* Heap-boxed float: return the full stored double (lossless). */
     RtCoreFloat* f = rt_core_as_heap_float(value);
     if (f) return f->value;
+    if (rt_core_is_heap(value)) {
+        for (int depth = 0; depth < 32; ++depth) {
+            RtCoreUnit* u = rt_core_as_heap_unit(value);
+            if (!u || (u->unit_type_id & RT_UNIT_TYPE_ID_NONSCALAR_BIT) != 0) break;
+            value = u->inner_tagged_val;
+            RtCoreFloat* uf = rt_core_as_heap_float(value);
+            if (uf) return uf->value;
+        }
+    }
     /* Legacy inline TAG_FLOAT (low 3 mantissa bits already lost at box time). */
     uint64_t bits = ((uint64_t)value) & ~RT_VALUE_TAG_MASK;
     double result;
@@ -4298,7 +4335,8 @@ enum {
     RT_CORE_TRANSIENT_ENUM,
     RT_CORE_TRANSIENT_FLOAT,
     RT_CORE_TRANSIENT_CLOSURE,
-    RT_CORE_TRANSIENT_RAW
+    RT_CORE_TRANSIENT_RAW,
+    RT_CORE_TRANSIENT_UNIT
 };
 
 typedef struct RtCoreTransientNode {
@@ -4488,6 +4526,9 @@ static int rt_core_transient_classify(int64_t value, RtCoreTransientNode* node) 
             case RT_VALUE_HEAP_INT:   /* identical leaf layout */
             case RT_VALUE_HEAP_UINT:  /* identical leaf layout */
                 *node = (RtCoreTransientNode){ptr, RT_CORE_TRANSIENT_FLOAT, 0};
+                return 1;
+            case RT_VALUE_HEAP_UNIT:
+                *node = (RtCoreTransientNode){ptr, RT_CORE_TRANSIENT_UNIT, 0};
                 return 1;
             case RT_VALUE_HEAP_CLOSURE:
                 *node = (RtCoreTransientNode){ptr, RT_CORE_TRANSIENT_CLOSURE, 0};
@@ -4799,6 +4840,8 @@ int8_t rt_transient_heap_promote(int64_t value) {
             }
         } else if (node.kind == RT_CORE_TRANSIENT_ENUM) {
             ok = core_transient_add_child(&plan, ((RtCoreEnum*)node.ptr)->payload) == 1;
+        } else if (node.kind == RT_CORE_TRANSIENT_UNIT) {
+            ok = core_transient_add_child(&plan, ((RtCoreUnit*)node.ptr)->inner_tagged_val) == 1;
         } else if (node.kind == RT_CORE_TRANSIENT_CLOSURE) {
             RtCoreClosure* closure = (RtCoreClosure*)node.ptr;
             for (int64_t j = 0; j < closure->capture_count && ok; j++) {
@@ -4841,6 +4884,7 @@ int8_t rt_transient_heap_promote(int64_t value) {
                 case RT_CORE_TRANSIENT_ARRAY: object_scope = &((RtCoreArray*)node.ptr)->transient_scope_id; break;
                 case RT_CORE_TRANSIENT_DICT: object_scope = &((RtCoreDict*)node.ptr)->transient_scope_id; break;
                 case RT_CORE_TRANSIENT_ENUM: object_scope = &((RtCoreEnum*)node.ptr)->transient_scope_id; break;
+                case RT_CORE_TRANSIENT_UNIT: object_scope = &((RtCoreUnit*)node.ptr)->transient_scope_id; break;
                 case RT_CORE_TRANSIENT_FLOAT: object_scope = &((RtCoreFloat*)node.ptr)->transient_scope_id; break;
                 case RT_CORE_TRANSIENT_CLOSURE: object_scope = &((RtCoreClosure*)node.ptr)->transient_scope_id; break;
                 case RT_CORE_TRANSIENT_RAW: {
@@ -4968,6 +5012,7 @@ static int core_adopt_module_owned(const RtCoreTransientNode* node, uint32_t mod
         case RT_CORE_TRANSIENT_ARRAY: return ((RtCoreArray*)node->ptr)->transient_scope_id == module_id;
         case RT_CORE_TRANSIENT_DICT: return ((RtCoreDict*)node->ptr)->transient_scope_id == module_id;
         case RT_CORE_TRANSIENT_ENUM: return ((RtCoreEnum*)node->ptr)->transient_scope_id == module_id;
+        case RT_CORE_TRANSIENT_UNIT: return ((RtCoreUnit*)node->ptr)->transient_scope_id == module_id;
         case RT_CORE_TRANSIENT_FLOAT: return ((RtCoreFloat*)node->ptr)->transient_scope_id == module_id;
         case RT_CORE_TRANSIENT_CLOSURE: return ((RtCoreClosure*)node->ptr)->transient_scope_id == module_id;
         case RT_CORE_TRANSIENT_RAW: {
@@ -5037,6 +5082,8 @@ int8_t rt_transient_heap_adopt(int64_t value) {
             }
         } else if (node.kind == RT_CORE_TRANSIENT_ENUM) {
             ok = core_adopt_add(&plan, ((RtCoreEnum*)node.ptr)->payload, module_id) == 1;
+        } else if (node.kind == RT_CORE_TRANSIENT_UNIT) {
+            ok = core_adopt_add(&plan, ((RtCoreUnit*)node.ptr)->inner_tagged_val, module_id) == 1;
         } else if (node.kind == RT_CORE_TRANSIENT_CLOSURE) {
             RtCoreClosure* closure = (RtCoreClosure*)node.ptr;
             for (int64_t j = 0; j < closure->capture_count && ok; j++) {
@@ -5067,6 +5114,7 @@ int8_t rt_transient_heap_adopt(int64_t value) {
             case RT_CORE_TRANSIENT_ARRAY: object_scope = &((RtCoreArray*)node.ptr)->transient_scope_id; break;
             case RT_CORE_TRANSIENT_DICT: object_scope = &((RtCoreDict*)node.ptr)->transient_scope_id; break;
             case RT_CORE_TRANSIENT_ENUM: object_scope = &((RtCoreEnum*)node.ptr)->transient_scope_id; break;
+            case RT_CORE_TRANSIENT_UNIT: object_scope = &((RtCoreUnit*)node.ptr)->transient_scope_id; break;
             case RT_CORE_TRANSIENT_FLOAT: object_scope = &((RtCoreFloat*)node.ptr)->transient_scope_id; break;
             case RT_CORE_TRANSIENT_CLOSURE: object_scope = &((RtCoreClosure*)node.ptr)->transient_scope_id; break;
             case RT_CORE_TRANSIENT_RAW: {
@@ -5522,6 +5570,13 @@ int64_t rt_value_int_wide(int64_t value) {
 /* Mirror unbox for rt_value_int_wide: heap-boxed wide int, else the plain
  * arithmetic `>> 3` the tagged immediate has always used. */
 int64_t rt_value_as_int_wide(int64_t value) {
+    if ((((uint64_t)value) & 0x7ULL) != RT_VALUE_TAG_HEAP) return value >> 3;
+    for (int depth = 0; depth < 32; ++depth) {
+        RtCoreUnit* u = rt_core_as_heap_unit(value);
+        if (!u || (u->unit_type_id & RT_UNIT_TYPE_ID_NONSCALAR_BIT) != 0) break;
+        value = u->inner_tagged_val;
+        if ((((uint64_t)value) & 0x7ULL) != RT_VALUE_TAG_HEAP) return value >> 3;
+    }
     RtCoreWideInt* n = rt_core_as_heap_int(value);
     if (n) return n->value;
     RtCoreUInt* u = rt_core_as_heap_uint(value);
@@ -5541,8 +5596,7 @@ int64_t rt_value_as_int_wide(int64_t value) {
      * whose `>> 3` behaviour other lowering deliberately relies on -- see
      * dict_get_preserve_flat_nil) keep the exact previous arithmetic, so no
      * correct existing consumer changes behaviour. */
-    if ((((uint64_t)value) & 0x7ULL) == RT_VALUE_TAG_HEAP) return value;
-    return value >> 3;
+    return value;
 }
 
 /* Box a raw u64 bit pattern losslessly (ABI contract §1.1, unsigned arm).
@@ -5581,6 +5635,13 @@ int64_t rt_value_u64(int64_t bits) {
  * hold one. Without this arm such a box would be `>> 3`-mangled into a pointer
  * fragment. It cannot misfire: rt_core_as_heap_int is registry-guarded. */
 int64_t rt_value_as_u64(int64_t value) {
+    if ((((uint64_t)value) & 0x7ULL) != RT_VALUE_TAG_HEAP) return value >> 3;
+    for (int depth = 0; depth < 32; ++depth) {
+        RtCoreUnit* wu = rt_core_as_heap_unit(value);
+        if (!wu || (wu->unit_type_id & RT_UNIT_TYPE_ID_NONSCALAR_BIT) != 0) break;
+        value = wu->inner_tagged_val;
+        if ((((uint64_t)value) & 0x7ULL) != RT_VALUE_TAG_HEAP) return value >> 3;
+    }
     RtCoreUInt* u = rt_core_as_heap_uint(value);
     if (u) return (int64_t)u->value;
     RtCoreWideInt* n = rt_core_as_heap_int(value);
@@ -5601,11 +5662,19 @@ int64_t rt_value_as_u64(int64_t value) {
  * Safe on ANY input, including a raw untagged i64 -- that totality is what lets
  * codegen replace an inline select chain with a single call. */
 int64_t rt_value_unbox_int(int64_t value) {
-    RtCoreWideInt* n = rt_core_as_heap_int(value);
-    if (n) return n->value;
-    RtCoreUInt* u = rt_core_as_heap_uint(value);
-    if (u) return (int64_t)u->value;
     if ((((uint64_t)value) & RT_VALUE_TAG_MASK) == RT_VALUE_TAG_INT) return value >> 3;
+    if ((((uint64_t)value) & RT_VALUE_TAG_MASK) == RT_VALUE_TAG_HEAP) {
+        for (int depth = 0; depth < 32; ++depth) {
+            RtCoreUnit* wu = rt_core_as_heap_unit(value);
+            if (!wu || (wu->unit_type_id & RT_UNIT_TYPE_ID_NONSCALAR_BIT) != 0) break;
+            value = wu->inner_tagged_val;
+            if ((((uint64_t)value) & RT_VALUE_TAG_MASK) == RT_VALUE_TAG_INT) return value >> 3;
+        }
+        RtCoreWideInt* n = rt_core_as_heap_int(value);
+        if (n) return n->value;
+        RtCoreUInt* u = rt_core_as_heap_uint(value);
+        if (u) return (int64_t)u->value;
+    }
     if (value == 11) return 1;  /* TAG_SPECIAL | SPECIAL_TRUE  */
     if (value == 19) return 0;  /* TAG_SPECIAL | SPECIAL_FALSE */
     return value;
@@ -5617,7 +5686,54 @@ static int64_t rt_core_value_u64_compact(int64_t bits) {
     return rt_value_u64(bits);
 }
 
+/* [S9] Fast-path u64 Dynamic/Any box: TAG_INT immediate for u < 2^60 (zero
+ * malloc), RT_VALUE_HEAP_UINT ("UINT") box for u >= 2^60. */
+int64_t rt_value_u64_compact(int64_t bits) {
+    return rt_core_value_u64_compact(bits);
+}
+
+/* [S6] Allocate 24-byte RtCoreUnit ("UNT1") registered in rt_core_immortal. */
+int64_t rt_value_unit(int64_t unit_type_id, int64_t inner_tagged_val) {
+    RtCoreUnit* u = (RtCoreUnit*)rt_oom_malloc("unit", sizeof(RtCoreUnit));
+    u->kind = RT_VALUE_HEAP_UNIT;
+    u->transient_scope_id = 0;
+    u->unit_type_id = (uint64_t)unit_type_id;
+    u->inner_tagged_val = inner_tagged_val;
+    if (!rt_core_register_scoped_immortal(u, &u->transient_scope_id)) {
+        free(u);
+        return rt_core_nil();
+    }
+    return (int64_t)(((uint64_t)(uintptr_t)u) | RT_VALUE_TAG_HEAP);
+}
+
+int8_t rt_value_is_unit(int64_t value) {
+    return rt_core_as_heap_unit(value) != NULL ? 1 : 0;
+}
+
+int64_t rt_unit_type_id(int64_t value) {
+    RtCoreUnit* u = rt_core_as_heap_unit(value);
+    return u ? (int64_t)u->unit_type_id : 0;
+}
+
+int64_t rt_unit_inner(int64_t value) {
+    RtCoreUnit* u = rt_core_as_heap_unit(value);
+    return u ? u->inner_tagged_val : rt_core_nil();
+}
+
+int8_t rt_struct_receiver_valid(int64_t receiver, int64_t byte_offset, int64_t access_width);
+int64_t rt_struct_type_id(int64_t value);
+
 int64_t rt_value_as_int(int64_t value) {
+    /* [S8] Unwrap RT_VALUE_HEAP_UNIT with depth cap; reject non-scalar units. */
+    for (int depth = 0; depth < 32; ++depth) {
+        RtCoreUnit* u = rt_core_as_heap_unit(value);
+        if (!u) break;
+        if ((u->unit_type_id & RT_UNIT_TYPE_ID_NONSCALAR_BIT) != 0 || depth == 31) {
+            fputs("error: semantic: type mismatch: cannot cast unit to i64\n", stderr);
+            exit(1);
+        }
+        value = u->inner_tagged_val;
+    }
     /* TEXT reaching an integer cast must be DECODED, not bit-shifted.
      *
      * This function backs the `ANY -> int` cast arm on the compiled lanes, and
@@ -5660,15 +5776,34 @@ int64_t rt_value_as_int(int64_t value) {
         }
         return rt_string_to_int_lenient(value);
     }
-    /* NOT rt_value_as_int_wide: that unbox passes any TAG_HEAP-shaped word
-     * through verbatim (container-read contract), which turned the RAW odd
-     * operands above (P4: 4097 -> 4097, 1 -> 1) into their own value instead
-     * of the bare shift. Same order as the Rust twin (value_ops.rs
-     * rt_value_as_int): a registered wide-int box decodes, else `>> 3`. */
     RtCoreWideInt* wide = rt_core_as_heap_int(value);
     if (wide) return wide->value;
     RtCoreUInt* unsigned_value = rt_core_as_heap_uint(value);
     if (unsigned_value) return (int64_t)unsigned_value->value;
+    /* [S8] Decode float boxes and tagged booleans; trap on any other registered
+     * heap object (array/dict/enum/closure/registered struct-or-class) so a
+     * heap pointer never leaks as `ptr >> 3`, while keeping `value >> 3` for
+     * unregistered raw integers (P4/P5). */
+    if (rt_core_is_float(value)) {
+        return (int64_t)rt_core_as_float(value);
+    }
+    if (value == 11) return 1;  /* TAG_SPECIAL | SPECIAL_TRUE  */
+    if (value == 19) return 0;  /* TAG_SPECIAL | SPECIAL_FALSE */
+    if ((((uint64_t)value) & RT_VALUE_TAG_MASK) <= RT_VALUE_TAG_HEAP) {
+        uintptr_t cand = (uintptr_t)(((uint64_t)value) & ~RT_VALUE_TAG_MASK);
+        if (cand >= 4096) {
+            int64_t tagged_cand = (int64_t)(((uint64_t)cand) | RT_VALUE_TAG_HEAP);
+            int is_registered_heap =
+                ((((uint64_t)value) & RT_VALUE_TAG_MASK) == RT_VALUE_TAG_HEAP &&
+                 rt_core_is_registered_immortal_ptr((void*)cand)) ||
+                rt_struct_receiver_valid(value, 0, 1) ||
+                rt_struct_type_id(tagged_cand) != 0;
+            if (is_registered_heap) {
+                fputs("error: semantic: type mismatch: cannot cast heap object to i64\n", stderr);
+                exit(1);
+            }
+        }
+    }
     return value >> 3;
 }
 
@@ -6208,6 +6343,15 @@ static int64_t spl_core_string_cp_len(RtCoreString* s) {
 const uint8_t* rt_string_data(int64_t string) {
     RtCoreString* s = rt_core_as_string(string);
     if (s) return (const uint8_t*)s->data;
+    if (rt_core_is_heap(string)) {
+        for (int depth = 0; depth < 32; ++depth) {
+            RtCoreUnit* u = rt_core_as_heap_unit(string);
+            if (!u) break;
+            string = u->inner_tagged_val;
+            s = rt_core_as_string(string);
+            if (s) return (const uint8_t*)s->data;
+        }
+    }
     return string >= 0x10000 ? (const uint8_t*)(uintptr_t)string : NULL;
 }
 
@@ -6339,6 +6483,15 @@ void rt_string_builder_free(int64_t handle) {
  * accessor + s->data buffer as rt_string_data above. */
 const char* rt_interp_cstr(int64_t v) {
     RtCoreString* s = rt_core_as_string(v);
+    if (!s && rt_core_is_heap(v)) {
+        for (int depth = 0; depth < 32; ++depth) {
+            RtCoreUnit* u = rt_core_as_heap_unit(v);
+            if (!u) break;
+            v = u->inner_tagged_val;
+            s = rt_core_as_string(v);
+            if (s) break;
+        }
+    }
     if (!s && v < 0x10000) return NULL;
     return s ? (const char*)s->data : (const char*)(uintptr_t)v;
 }
@@ -6733,6 +6886,18 @@ int64_t rt_to_string(int64_t value) {
          * return nil as if that were the formatted text. */
         int64_t enum_str = rt_core_format_enum(agg_enum, value);
         if (enum_str != rt_core_nil()) return enum_str;
+    }
+    {
+        RtCoreUnit* u = rt_core_as_heap_unit(value);
+        if (u) {
+            int64_t cur = value;
+            for (int depth = 0; depth < 32; ++depth) {
+                RtCoreUnit* cu = rt_core_as_heap_unit(cur);
+                if (!cu) return rt_to_string(cur);
+                cur = cu->inner_tagged_val;
+            }
+            return rt_string_new((const uint8_t*)"<unit>", 6);
+        }
     }
 
     char buf[64];
@@ -7463,6 +7628,8 @@ static int rt_core_generic_int_eq(int64_t value, int64_t expected_raw) {
     uint64_t expected = (uint64_t)expected_raw;
     RtCoreUInt* u = rt_core_as_heap_uint(value);
     if (u) return u->value == expected;
+    RtCoreWideInt* n = rt_core_as_heap_int(value);
+    if (n) return n->value >= 0 && (uint64_t)n->value == expected;
     if (rt_core_is_int(value)) {
         int64_t signed_value = rt_core_as_int(value);
         return signed_value >= 0 && (uint64_t)signed_value == expected;
@@ -7810,9 +7977,40 @@ static int rt_core_value_eq_inner(
     int64_t right,
     RtCoreEqPair* visited,
     size_t visited_len,
+    int float_bits_eq);
+
+static int rt_core_unit_eq(
+    RtCoreUnit* left_unit,
+    RtCoreUnit* right_unit,
+    RtCoreEqPair* visited,
+    size_t visited_len,
+    int float_bits_eq) {
+    if (!left_unit || !right_unit) return 0;
+    if (left_unit->unit_type_id != right_unit->unit_type_id) return 0;
+    if (visited_len >= RT_CORE_EQ_MAX_ARRAY_PAIRS) return 0;
+    visited[visited_len].left = (RtCoreArray*)left_unit;
+    visited[visited_len].right = (RtCoreArray*)right_unit;
+    return rt_core_value_eq_inner(
+        left_unit->inner_tagged_val,
+        right_unit->inner_tagged_val,
+        visited,
+        visited_len + 1,
+        float_bits_eq);
+}
+
+static int rt_core_value_eq_inner(
+    int64_t left,
+    int64_t right,
+    RtCoreEqPair* visited,
+    size_t visited_len,
     int float_bits_eq) {
     int leaf = rt_core_eq_leaf(left, right, float_bits_eq);
     if (leaf >= 0) return leaf;
+    RtCoreUnit* left_unit = rt_core_as_heap_unit(left);
+    RtCoreUnit* right_unit = rt_core_as_heap_unit(right);
+    if (left_unit || right_unit) {
+        return rt_core_unit_eq(left_unit, right_unit, visited, visited_len, float_bits_eq);
+    }
     RtCoreArray* left_array = rt_core_as_registered_array(left);
     RtCoreArray* right_array = rt_core_as_registered_array(right);
     if (left_array || right_array) {
@@ -7845,11 +8043,16 @@ static int rt_core_value_eq_inner(
 int64_t rt_native_eq(int64_t left, int64_t right) {
     int leaf = rt_core_eq_leaf(left, right, 0);
     if (leaf >= 0) return leaf;
+    RtCoreUnit* left_unit = rt_core_as_heap_unit(left);
+    RtCoreUnit* right_unit = rt_core_as_heap_unit(right);
     RtCoreArray* left_array = rt_core_as_registered_array(left);
     RtCoreArray* right_array = rt_core_as_registered_array(right);
     RtCoreEnum* left_enum = rt_core_as_registered_enum(left);
     RtCoreEnum* right_enum = rt_core_as_registered_enum(right);
     RtCoreEqPair visited[RT_CORE_EQ_MAX_ARRAY_PAIRS];
+    if (left_unit || right_unit) {
+        return rt_core_unit_eq(left_unit, right_unit, visited, 0, 0);
+    }
     if (left_array || right_array) {
         return rt_core_array_eq(left_array, right_array, visited, 0, 0);
     }
@@ -8026,12 +8229,35 @@ int64_t rt_native_cmp(int64_t left, int64_t right) {
      * legacy decoding in the explicitly tagged-value APIs, not this boundary. */
     RtCoreFloat* left_float = rt_core_as_heap_float(left);
     RtCoreFloat* right_float = rt_core_as_heap_float(right);
+    RtCoreWideInt* left_int = rt_core_as_heap_int(left);
+    RtCoreWideInt* right_int = rt_core_as_heap_int(right);
+    RtCoreUInt* left_uint = rt_core_as_heap_uint(left);
+    RtCoreUInt* right_uint = rt_core_as_heap_uint(right);
     if (left_float || right_float) {
-        double a = left_float ? left_float->value : (double)left;
-        double b = right_float ? right_float->value : (double)right;
+        double a = left_float ? left_float->value
+            : (left_uint ? (double)left_uint->value : (double)(left_int ? left_int->value : left));
+        double b = right_float ? right_float->value
+            : (right_uint ? (double)right_uint->value : (double)(right_int ? right_int->value : right));
         if (a < b) return -1;
         if (a > b) return 1;
         return 0;
+    }
+    /* T1-L5 D3(A): registered wide/unsigned integer boxes compare by numeric
+     * value against each other and against raw signed scalar operands, never by
+     * their heap pointer address. */
+    if (left_uint || right_uint) {
+        int64_t ls = left_uint ? 0 : (left_int ? left_int->value : left);
+        int64_t rs = right_uint ? 0 : (right_int ? right_int->value : right);
+        if (!left_uint && ls < 0) return -1;
+        if (!right_uint && rs < 0) return 1;
+        uint64_t a = left_uint ? left_uint->value : (uint64_t)ls;
+        uint64_t b = right_uint ? right_uint->value : (uint64_t)rs;
+        return a < b ? -1 : (a > b ? 1 : 0);
+    }
+    if (left_int || right_int) {
+        int64_t a = left_int ? left_int->value : left;
+        int64_t b = right_int ? right_int->value : right;
+        return a < b ? -1 : (a > b ? 1 : 0);
     }
     if (left < right) return -1;
     if (left > right) return 1;
@@ -8126,13 +8352,29 @@ int64_t spl_erased_key_hash(int64_t value) {
             rt_core_is_registered_immortal_ptr((void*)candidate)) {
         uint32_t kind = rt_core_registered_object_kind((void*)candidate);
         if (kind != RT_VALUE_HEAP_STRING && kind != RT_VALUE_HEAP_FLOAT &&
-                kind != RT_VALUE_HEAP_INT && kind != RT_VALUE_HEAP_UINT)
+                kind != RT_VALUE_HEAP_INT && kind != RT_VALUE_HEAP_UINT &&
+                kind != RT_VALUE_HEAP_UNIT)
             spl_erased_key_hash_refuse("heap kind", (unsigned)kind);
         registered_leaf = 1;
     }
     /* Records live in the struct allocation registry, not the immortal one. */
     if (rt_struct_receiver_valid(value, 0, 1))
         spl_erased_key_hash_refuse("struct allocation", 0);
+    RtCoreUnit* boxed_unit = rt_core_as_heap_unit(value);
+    if (boxed_unit) {
+        uint64_t h = boxed_unit->unit_type_id * UINT64_C(0x9E3779B97F4A7C15);
+        int64_t cur = boxed_unit->inner_tagged_val;
+        for (int depth = 0; depth < 31; ++depth) {
+            RtCoreUnit* inner_u = rt_core_as_heap_unit(cur);
+            if (!inner_u) {
+                uint64_t inner_h = (uint64_t)spl_erased_key_hash(cur);
+                return (int64_t)(h ^ (inner_h + UINT64_C(0x554E5431) + (h << 6) + (h >> 2)));
+            }
+            h ^= inner_u->unit_type_id * UINT64_C(0xBF58476D1CE4E5B9);
+            cur = inner_u->inner_tagged_val;
+        }
+        return (int64_t)h;
+    }
     if (rt_core_as_string(value)) return rt_hash_text(value);
     RtCoreFloat* boxed_float = rt_core_as_heap_float(value);
     if (boxed_float) {
@@ -10439,38 +10681,26 @@ static int rt_sorted_value_cmp(int64_t a, int64_t b) {
         if (text_a->len == text_b->len) return 0;
         return text_a->len < text_b->len ? -1 : 1;
     }
-    RtCoreUInt* unsigned_a = rt_core_as_heap_uint(a);
-    RtCoreUInt* unsigned_b = rt_core_as_heap_uint(b);
-    if (unsigned_a && unsigned_b) {
-        return (unsigned_a->value > unsigned_b->value) -
-               (unsigned_a->value < unsigned_b->value);
-    }
-    if (unsigned_a && rt_core_is_int(b)) {
-        int64_t integer_b = rt_core_as_int(b);
-        if (integer_b < 0) return 1;
-        return (unsigned_a->value > (uint64_t)integer_b) -
-               (unsigned_a->value < (uint64_t)integer_b);
-    }
-    if (unsigned_b && rt_core_is_int(a)) {
-        int64_t integer_a = rt_core_as_int(a);
-        if (integer_a < 0) return -1;
-        return ((uint64_t)integer_a > unsigned_b->value) -
-               ((uint64_t)integer_a < unsigned_b->value);
-    }
-    int integer_a = rt_core_is_int(a);
-    int integer_b = rt_core_is_int(b);
+    uint32_t ka = spl_core_heap_int_kind(a), kb = spl_core_heap_int_kind(b);
+    uint64_t ua, ub;
+    int xu, yu;
+    int int_a = spl_core_int_operand(a, ka, &ua, &xu);
+    int int_b = spl_core_int_operand(b, kb, &ub, &yu);
     int float_a = rt_core_is_float(a);
     int float_b = rt_core_is_float(b);
-    if (integer_a && integer_b) {
-        int64_t x = rt_core_as_int(a), y = rt_core_as_int(b);
-        return (x > y) - (x < y);
+    if (int_a && int_b) {
+        int a_neg = !xu && (int64_t)ua < 0;
+        int b_neg = !yu && (int64_t)ub < 0;
+        if (a_neg != b_neg) return a_neg ? -1 : 1;
+        if (a_neg) return ((int64_t)ua > (int64_t)ub) - ((int64_t)ua < (int64_t)ub);
+        return (ua > ub) - (ua < ub);
     }
     if (float_a && float_b) {
         double x = rt_core_as_float(a), y = rt_core_as_float(b);
         return (x > y) - (x < y); /* NaN compares Equal, as in Rust. */
     }
-    if (integer_a && float_b) return -1;
-    if (float_a && integer_b) return 1;
+    if (int_a && float_b) return -1;
+    if (float_a && int_b) return 1;
     return 0;
 }
 
@@ -10926,6 +11156,15 @@ int64_t rt_to_int_dynamic(int64_t value) {
  * which for a tagged int is `n << 3` -- the JIT inflate decoder read every
  * byte 8x too large. Twin: Rust runtime value/collections.rs. */
 int64_t rt_any_to_int(int64_t value) {
+    for (int depth = 0; depth < 32; ++depth) {
+        RtCoreUnit* u = rt_core_as_heap_unit(value);
+        if (!u) break;
+        if ((u->unit_type_id & RT_UNIT_TYPE_ID_NONSCALAR_BIT) != 0 || depth == 31) {
+            fputs("error: semantic: type mismatch: cannot cast unit to i64\n", stderr);
+            exit(1);
+        }
+        value = u->inner_tagged_val;
+    }
     if (rt_core_as_string(value)) return rt_string_to_int(value);
     if (rt_value_is_float(value)) return (int64_t)rt_value_as_float(value);
     return rt_value_unbox_int(value);
@@ -10963,6 +11202,16 @@ int64_t rt_any_cast_int(int64_t value) {
  * the width of the integer type, negative for an unsigned one.
  * Twin: Rust runtime value/collections.rs. */
 int64_t rt_any_cast_int_checked(int64_t value, int64_t target) {
+    for (int depth = 0; depth < 32; ++depth) {
+        RtCoreUnit* u = rt_core_as_heap_unit(value);
+        if (!u) break;
+        if ((u->unit_type_id & RT_UNIT_TYPE_ID_NONSCALAR_BIT) != 0 || depth == 31) {
+            fprintf(stderr, "error: semantic: type mismatch: cannot cast unit to %c%d\n",
+                    target < 0 ? 'u' : 'i', (int)(target < 0 ? -target : target));
+            exit(1);
+        }
+        value = u->inner_tagged_val;
+    }
     if (rt_value_is_nil(value)) {
         fprintf(stderr, "error: semantic: type mismatch: cannot cast nil to %c%d\n",
                 target < 0 ? 'u' : 'i', (int)(target < 0 ? -target : target));
@@ -11005,6 +11254,16 @@ int64_t rt_any_cast_int_checked(int64_t value, int64_t target) {
  * Twin: Rust runtime value/collections.rs. */
 int64_t rt_any_cast_float_checked(int64_t value, int64_t bits) {
     int allow_bool = bits > 0;
+    for (int depth = 0; depth < 32; ++depth) {
+        RtCoreUnit* u = rt_core_as_heap_unit(value);
+        if (!u) break;
+        if ((u->unit_type_id & RT_UNIT_TYPE_ID_NONSCALAR_BIT) != 0 || depth == 31) {
+            fprintf(stderr, "error: semantic: type mismatch: cannot %s unit to f%d\n",
+                    allow_bool ? "cast" : "convert", (int)(bits < 0 ? -bits : bits));
+            exit(1);
+        }
+        value = u->inner_tagged_val;
+    }
     if (rt_value_is_float(value)) {
         return rt_value_float(rt_value_as_float(value));
     }
@@ -17102,6 +17361,16 @@ static inline int rt_core_value_truthy(int64_t value) {
     /* ADR-005 char (TAG_SPECIAL, payload = 1<<40 | code point; runtime_value.h RT_IS_CHAR): no truthiness, fail closed. */
     if ((((uint64_t)value) & RT_VALUE_TAG_MASK) == RT_VALUE_TAG_SPECIAL && ((rt_core_special_payload(value) & ~0x1FFFFFULL) == (1ULL << 40)))
         spl_panic("truthiness of a char is a type error; compare explicitly");
+    {
+        for (int depth = 0; depth < 32; ++depth) {
+            RtCoreUnit* u = rt_core_as_heap_unit(value);
+            if (!u) break;
+            if ((u->unit_type_id & RT_UNIT_TYPE_ID_NONSCALAR_BIT) != 0) return 1;
+            value = u->inner_tagged_val;
+            RtCoreString* us = rt_core_as_string(value);
+            if (us && !rt_core_as_heap_unit(value)) return us->len != 0;
+        }
+    }
     if (rt_core_is_float(value)) return rt_core_as_float(value) != 0.0;
     RtCoreUInt* unsigned_value = rt_core_as_heap_uint(value);
     if (unsigned_value) return unsigned_value->value != 0;
@@ -18445,6 +18714,20 @@ static uint64_t rt_core_dict_array_hash(RtCoreArray* a, int depth) {
 #define RT_CORE_DICT_FLAG_STRUCT_KEYS 0x02U
 
 static uint64_t rt_core_dict_hash(RtCoreDict* d, int64_t k, int inserting) {
+    RtCoreUnit* ku = rt_core_as_heap_unit(k);
+    if (ku) {
+        uint64_t h = rt_core_dict_mix(ku->unit_type_id ^ UINT64_C(0x554E5431554E4954));
+        int64_t cur = ku->inner_tagged_val;
+        for (int depth = 0; depth < 31; ++depth) {
+            RtCoreUnit* next_u = rt_core_as_heap_unit(cur);
+            if (!next_u) {
+                return rt_core_dict_mix(h ^ rt_core_dict_hash(d, cur, inserting));
+            }
+            h = rt_core_dict_mix(h ^ next_u->unit_type_id);
+            cur = next_u->inner_tagged_val;
+        }
+        return h;
+    }
     RtCoreString* s = rt_core_as_string(k);
     if (s) return rt_core_dict_text_hash(s);
     /* Float keys hash by VALUE, so two independent boxes of the same double --
@@ -18496,11 +18779,16 @@ static uint64_t rt_core_dict_hash(RtCoreDict* d, int64_t k, int inserting) {
 static int rt_core_dict_key_eq(int64_t a, int64_t b) {
     int leaf = rt_core_eq_leaf(a, b, 1);
     if (leaf >= 0) return leaf;
+    RtCoreUnit* left_unit = rt_core_as_heap_unit(a);
+    RtCoreUnit* right_unit = rt_core_as_heap_unit(b);
     RtCoreArray* left_array = rt_core_as_registered_array(a);
     RtCoreArray* right_array = rt_core_as_registered_array(b);
     RtCoreEnum* left_enum = rt_core_as_registered_enum(a);
     RtCoreEnum* right_enum = rt_core_as_registered_enum(b);
     RtCoreEqPair visited[RT_CORE_EQ_MAX_ARRAY_PAIRS];
+    if (left_unit || right_unit) {
+        return rt_core_unit_eq(left_unit, right_unit, visited, 0, 1);
+    }
     if (left_array || right_array) {
         return rt_core_array_eq(left_array, right_array, visited, 0, 1);
     }

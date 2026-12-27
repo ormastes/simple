@@ -407,8 +407,14 @@ int64_t  rt_value_unbox_int(int64_t value);
  * layout and its "UINT" magic are shared with the pure-Simple twin
  * src/runtime/simple_core/core_values.spl. */
 int64_t  rt_value_u64(int64_t bits);
+int64_t  rt_value_u64_compact(int64_t bits);
 int64_t  rt_value_as_u64(int64_t value);
 int8_t   rt_value_is_u64(int64_t value);
+/* Boxed unit/newtype in dynamic Any ([S6] RT_VALUE_HEAP_UNIT = 0x554E5431U). */
+int64_t  rt_value_unit(int64_t unit_type_id, int64_t inner_tagged_val);
+int8_t   rt_value_is_unit(int64_t value);
+int64_t  rt_unit_type_id(int64_t value);
+int64_t  rt_unit_inner(int64_t value);
 /* Takes a double, not the raw bit pattern -- every compiler backend passes an
  * f64 (xmm0 under SysV), matching the Rust runtime's extern "C" fn. */
 int64_t  rt_value_float(double value_f64);

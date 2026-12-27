@@ -1,0 +1,120 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @cover src/runtime/runtime_native.c
+# @req REQ-SSPEC-UNIT
+"""
+# Untyped parameter `as` cast on a `unit` or `newtype` unwraps its field natively
+
+Reproducer for `native_untyped_param_cast_of_unit_gives_address_2026-12-25` (Decision 48 / D2(B)).
+Acceptance:
+- `fn raw(x) -> i64: x as i64; raw(5 as Dist)` gives `5` natively (never a heap address),
+  equally for `unit` and `newtype`, across same-module and cross-module declarations.
+- Untyped parameter casts to `i64`, `i32`, `u8`, `u64`, `f64`, `bool`, and `text` unwrap scalar
+  `unit`/`newtype` values, while a non-scalar `newtype` (`WrapPoint`) stops cleanly with exit != 0
+  and never returns an address.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use test.helpers.native_program_run.{native_program_output}
+use test.helpers.native_modules_run.{native_modules_output}
+
+val UNIT_DECLS = r"""
+unit Dist: i64
+newtype Count = i64
+unit Ratio: f64
+unit Big: u64
+unit Small: i32
+unit Tiny: u8
+unit Flag: bool
+newtype Name = text
+
+struct Point:
+    x: i64
+newtype WrapPoint = Point
+"""
+
+val REPRO_BODY = r"""
+fn raw(x) -> i64:
+    x as i64
+
+fn raw_i32(x) -> i32:
+    x as i32
+
+fn raw_u8(x) -> u8:
+    x as u8
+
+fn raw_u64(x) -> u64:
+    x as u64
+
+fn raw_f64(x) -> f64:
+    x as f64
+
+fn raw_bool(x) -> bool:
+    x as bool
+
+fn raw_text(x) -> text:
+    x as text
+
+fn shown() -> text:
+    val d = 5 as Dist
+    val c = Count(9)
+    val r = 2.75 as Ratio
+    val b = Big(value: 9223372036854775808)
+    val s = Small(value: 42)
+    val t = Tiny(value: 200)
+    val fl_t = Flag(value: true)
+    val fl_f = Flag(value: false)
+    val nm = Name(value: "ab")
+    val ch_nm = Name(value: "A")
+    "{raw(5 as Dist)} {raw(d)} {raw(c)} {raw(7)} {raw(r)} {raw_f64(r)} {raw_f64(d)} {raw_u64(b)} {raw_f64(b) > 9.0e18} {raw_i32(s)} {raw_u8(t)} {raw_bool(fl_t)} {raw_bool(fl_f)} {raw_text(nm)} {raw(ch_nm)}"
+"""
+
+val EXPECTED = "5 5 9 7 2 2.75 5.0 9223372036854775808 true 42 200 true false ab 65"
+
+fn hir_eval(source: text) -> text:
+    val module = parse_full_frontend(source, "untyped_unit_cast.spl", "untyped_unit_cast", Logger(level: 0))
+    var lowering = HirLowering.with_filename("untyped_unit_cast.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(_): "other"
+        case Err(e): "error: " + e.message
+
+describe "Untyped parameter cast of unit and newtype values (D2(B) repro)":
+    it "unwraps unit and newtype fields in the HIR interpreter":
+        expect(hir_eval(UNIT_DECLS + REPRO_BODY + "\nfn main() -> text:\n    shown()\n")).to_equal(EXPECTED)
+
+    if host_os() != "linux":
+        skip("unwraps unit and newtype fields natively and refuses non-scalar units without address leak", "the link line uses Linux linker flags")
+    else:
+        it "unwraps unit and newtype fields natively in the same module":
+            step("Compile and execute raw(5 as Dist), raw(Count(9)), and scalar unit casts natively")
+            val out = native_program_output(UNIT_DECLS + REPRO_BODY + "\nfn main() -> i64:\n    print shown()\n    0\n", "untyped_param_unit_cast_repro")
+            expect(out).to_equal(EXPECTED + "\n")
+
+        it "unwraps cross-module unit and newtype arguments passed to an untyped parameter natively":
+            step("Import Dist and Count into a consumer module defining untyped fn raw(x)")
+            val out = native_modules_output(
+                ["u_defs", "u_caller"],
+                [
+                    "unit Dist: i64\nnewtype Count = i64\nfn make_dist(n: i64) -> Dist:\n    n as Dist\n",
+                    "use u_defs.{Dist, Count, make_dist}\nfn raw(x) -> i64:\n    x as i64\nfn main() -> i64:\n    print \"\{raw(make_dist(5))\} \{raw(11 as Dist)\} \{raw(Count(13))\}\"\n    0\n"
+                ],
+                "untyped_param_unit_cast_cross_module"
+            )
+            expect(out).to_equal("5 11 13\n")
+
+        it "traps cleanly when casting a non-scalar newtype in an untyped parameter instead of leaking an address":
+            step("Pass Point(x: 9) as WrapPoint into untyped fn raw(x) -> i64")
+            val bad = UNIT_DECLS + "\nfn raw(x) -> i64:\n    x as i64\nfn main() -> i64:\n    print \"\{raw(Point(x: 9) as WrapPoint)\}\"\n    0\n"
+            val out = native_program_output(bad, "untyped_param_nonscalar_unit_trap")
+            expect(out).to_contain("exit 1")
+            expect(out).to_contain("cannot cast unit to i64")

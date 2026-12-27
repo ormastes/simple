@@ -23,12 +23,14 @@ extern int64_t rt_value_as_u64(int64_t value);
 extern int64_t rt_value_u64(int64_t bits);
 #endif
 
+/* [S10] Unified u64 dynamic arithmetic policy across C, Rust, Simple-Core,
+ * and interpreter: whenever either integer operand is RT_VALUE_HEAP_UINT,
+ * promote both operands to 64-bit unsigned wrapping arithmetic (U64 rank > I64
+ * rank), never falling back to a signed (int64_t) cast on u64 >= 2^63 when
+ * paired with a negative i64. Ordered comparisons keep mathematical mixed-sign
+ * ordering below (negative i64 < any u64). */
 static int any_is_u64_operand_pair(int64_t left, int64_t right) {
-    int left_u = rt_value_is_u64(left) != 0;
-    int right_u = rt_value_is_u64(right) != 0;
-    if (!left_u && !right_u) return 0;
-    return (left_u || rt_value_as_int(left) >= 0) &&
-           (right_u || rt_value_as_int(right) >= 0);
+    return rt_value_is_u64(left) != 0 || rt_value_is_u64(right) != 0;
 }
 
 static uint64_t any_as_u64(int64_t value) {

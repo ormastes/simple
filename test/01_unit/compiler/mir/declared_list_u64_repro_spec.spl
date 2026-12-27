@@ -1,0 +1,101 @@
+# @cover src/runtime/runtime_native.c
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# A declared `list` with `u64` elements preserves values, lookups, and dynamic `+` natively
+
+Reproducer for `native_declared_list_of_u64_prints_address_2026-12-24` (D3(A)).
+Covers:
+1. `var g: list = [1u64, 2u64]` followed by `g.push("x")` prints `1 2 x [1, 2, x]`, never an address.
+2. `u64` values `>= 2^63` (`9223372036854775808u64`, `18446744073709551615u64`) in a declared `list`
+   literal, `push`, `insert`, index store `xs[i] = v`, struct/class field, `list` parameter, mixed
+   literal, and `Dict<text, list>` print exact unsigned decimals (never negative or `<value:0x..>`).
+3. `h.contains(x)` / `h.index_of(x)` and dynamic `rt_tagged_add` (`v + 1`) + `rt_array_concat`
+   across packed `[u64]` and `list` agree with the interpreter.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.array_element_program.{ae_run}
+
+val REPRO_PROGRAM = r"""
+class Bag:
+    items: list
+
+fn show_first(g: list) -> text:
+    "{g[0]}"
+
+fn main():
+    var g: list = [1u64, 2u64]
+    g.push("x")
+    print "small {g[0]} {g[1]} {g[2]} {g}"
+
+    val x: u64 = 9223372036854775808u64
+    val umax: u64 = 18446744073709551615u64
+    var h: list = [9223372036854775808u64]
+    print "lit {h[0]} {h}"
+
+    var p: list = []
+    p.push(umax)
+    p.insert(0, x)
+    print "push_ins {p[0]} {p[1]}"
+
+    var st: list = ["old", 0]
+    st[0] = x
+    st[1] = umax
+    print "store {st[0]} {st[1]}"
+
+    print "param {show_first(h)}"
+    val bg = Bag(items: [x])
+    print "field {bg.items[0]}"
+
+    val m: list = [9223372036854775808u64, "x", 5]
+    print "mixed {m[0]} {m[1]} {m[2]} {m}"
+
+    val d: Dict<text, list> = {"k": [x]}
+    val dv = d["k"]
+    print "dict {dv[0]}"
+
+    print "contains {h.contains(x)} {h.contains(x + 1u64)} {p.contains(umax)}"
+    print "index {p.index_of(x)} {p.index_of(umax)} {p.index_of(7u64)}"
+
+    var dyn_sum: u64 = 0u64
+    for v in [1u64, 2u64]:
+        dyn_sum = dyn_sum + v
+    val dyn_big = h[0] + 1
+    val dyn_wrap = p[1] + 1
+    print "add {dyn_sum} {dyn_big} {dyn_wrap}"
+
+    val pu1: [u64] = [x, 1u64]
+    val pu2: [u64] = [umax]
+    val pu_cat: [u64] = pu1 + pu2
+    var as_list: list = pu1
+    as_list.push("tail")
+    print "concat {pu_cat[0]} {pu_cat[1]} {pu_cat[2]} {pu_cat}"
+    print "from_typed {as_list[0]} {as_list[1]} {as_list[2]} {as_list.contains(x)}"
+"""
+
+val REPRO_WANT = (
+    "small 1 2 x [1, 2, x]\n" +
+    "lit 9223372036854775808 [9223372036854775808]\n" +
+    "push_ins 9223372036854775808 18446744073709551615\n" +
+    "store 9223372036854775808 18446744073709551615\n" +
+    "param 9223372036854775808\n" +
+    "field 9223372036854775808\n" +
+    "mixed 9223372036854775808 x 5 [9223372036854775808, x, 5]\n" +
+    "dict 9223372036854775808\n" +
+    "contains true false true\n" +
+    "index 0 1 -1\n" +
+    "add 3 9223372036854775809 0\n" +
+    "concat 9223372036854775808 1 18446744073709551615 [9223372036854775808, 1, 18446744073709551615]\n" +
+    "from_typed 9223372036854775808 1 tail true\n"
+)
+
+describe "Declared list with u64 elements, native repro (D3(A))":
+    if host_os() != "linux":
+        skip("preserves small and >=2^63 u64 values, lookups, dynamic add, and concat", "the link line uses Linux linker flags")
+    else:
+        it "preserves small and >=2^63 u64 values, lookups, dynamic add, and concat":
+            step("Compile and run declared list u64 reproducer natively via LLVM + C runtime")
+            expect(ae_run(REPRO_PROGRAM, "declared_list_u64_repro")).to_equal(REPRO_WANT)

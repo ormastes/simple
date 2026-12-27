@@ -1535,7 +1535,7 @@ impl MirLowering:
                                                 if inst_info.kind == SymbolKind.Struct:
                                                     resolved_inst_sym = Some(bare_inst)
                                     if val valid_inst_sym = resolved_inst_sym:
-                                        if not custom_primitive_bound_or_key_v1(self.symbols, valid_inst_sym.id, inst_name):
+                                        if not custom_primitive_bound_or_key_v1(self.symbols, valid_inst_sym.id, inst_name) and not self.layout_is_unit_v1(inst_name):
                                             nested_layout = inst_name
                                             nested_symbol = self.canonical_mir_type_symbol(valid_inst_sym)
                                             field_type = MirType(kind: MirTypeKind.Struct(nested_symbol))
@@ -2884,8 +2884,8 @@ impl MirLowering:
                                             # is_runtime_value_local guard), so
                                             # this is safe to call unconditionally
                                             # here.
-                                            if not self.exists_scalar_word_locals.contains(init_local.id) and not self.exists_collection_locals.contains(init_local.id):
-                                                init_local = self.box_runtime_value(init_local)
+                                            if not self.exists_scalar_word_locals.contains(init_local.id) and not self.exists_collection_locals.contains(init_local.id) and not self.presence_word_locals.contains(init_local.id):
+                                                init_local = self.box_runtime_value(self.box_unit_for_any_v1(init_local))
                                         case HirTypeKind.TypeParam(_, _):
                                             # Non-Dict class-erased generic methods
                                             # keep bare T as raw/bitcast words;
@@ -2893,31 +2893,35 @@ impl MirLowering:
                                             # by 8 and crashes on text (matches
                                             # function_lowering.spl:1688, bug
                                             # native_generic_class_local_of_field_times_eight_2026-12-26).
-                                            if not self.current_fn_is_class_erased_container_method_v1() and not self.exists_scalar_word_locals.contains(init_local.id) and not self.exists_collection_locals.contains(init_local.id):
+                                            if not self.current_fn_is_class_erased_container_method_v1() and not self.exists_scalar_word_locals.contains(init_local.id) and not self.exists_collection_locals.contains(init_local.id) and not self.presence_word_locals.contains(init_local.id):
                                                 init_local = self.box_runtime_value(init_local)
                                         case HirTypeKind.Named(declared_owner, _):
-                                            if enum_payload_nominal_kind(declared_owner, self.symbols) == 3 and not self.exists_collection_locals.contains(init_local.id) and not self.presence_word_locals.contains(init_local.id):
-                                                init_local = self.option_record_receiver_payload_v1(let_init, init_local)
-                                            # `val p: Pt = ident(Pt(..))`: the erased
-                                            # `T` result carries the record handle
-                                            # through untouched but no struct
-                                            # identity, so every later `p.y` fell
-                                            # to resolve_field_index's default
-                                            # index 0 (p.y == p.x). The explicit
-                                            # annotation is the only evidence of
-                                            # the layout; bind it to the init local
-                                            # exactly like a typed call result,
-                                            # gated on a layout this lowering knows
-                                            # (generics = one erased body, 2026-11-01).
-                                            if not self.struct_value_syms.contains(init_local.id) and not self.hir_type_mentions_type_param(declared_type, self.symbols):
-                                                var erased_init = false
-                                                if val erased_init_hir = self.find_local_hir_type(init_local.id):
-                                                    erased_init = self.local_needs_erased_decode(init_local.id, erased_init_hir)
-                                                val declared_record = self.optional_payload_struct_name(declared_type)
-                                                if declared_record != "":
-                                                    self.struct_value_syms[init_local.id] = declared_record
-                                                    if erased_init:
-                                                        self.remember_local_hir_type(init_local.id, declared_type, 0, 0)
+                                            val declared_unit_l = self.struct_symbol_layout_v1(declared_owner)
+                                            if self.layout_is_unit_v1(declared_unit_l):
+                                                val under_decl = self.unwrap_unit_hir_type_v1(declared_type)
+                                                if not self.exists_collection_locals.contains(init_local.id) and not self.presence_word_locals.contains(init_local.id):
+                                                    if hir_type_is_plain_scalar(under_decl):
+                                                        init_local = self.option_payload_for_int_sink(init_local, under_decl)
+                                                    elif under_decl.kind == HirTypeKind.Str:
+                                                        init_local = self.option_non_scalar_payload_argument_v1(let_init, init_local, under_decl)
+                                                if val init_hir_u = self.find_local_hir_type(init_local.id):
+                                                    if self.local_needs_erased_decode(init_local.id, init_hir_u):
+                                                        val raw_u = self.unwrap_unit_runtime_word_v1(init_local)
+                                                        init_local = self.decode_runtime_value(raw_u, self.lower_type(declared_type))
+                                                self.struct_value_syms[init_local.id] = declared_unit_l
+                                                self.remember_local_hir_type(init_local.id, declared_type, 0, 0)
+                                            else:
+                                                if enum_payload_nominal_kind(declared_owner, self.symbols) == 3 and not self.exists_collection_locals.contains(init_local.id) and not self.presence_word_locals.contains(init_local.id):
+                                                    init_local = self.option_record_receiver_payload_v1(let_init, init_local)
+                                                if not self.struct_value_syms.contains(init_local.id) and not self.hir_type_mentions_type_param(declared_type, self.symbols):
+                                                    var erased_init = false
+                                                    if val erased_init_hir = self.find_local_hir_type(init_local.id):
+                                                        erased_init = self.local_needs_erased_decode(init_local.id, erased_init_hir)
+                                                    val declared_record = self.optional_payload_struct_name(declared_type)
+                                                    if declared_record != "":
+                                                        self.struct_value_syms[init_local.id] = declared_record
+                                                        if erased_init:
+                                                            self.remember_local_hir_type(init_local.id, declared_type, 0, 0)
                                         case HirTypeKind.Str | HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _) | HirTypeKind.Tuple(_):
                                             # `if val v = opt` desugars to `v = opt.?` + `v != nil`.
                                             # ExistsCheck/presence-word locals hold the payload-or-nil
@@ -4272,10 +4276,10 @@ impl MirLowering:
                                     # already-tagged/str/array/dict local, and
                                     # it marks its result so the marker
                                     # propagation below re-marks the target.
-                                    assigned_value = self.box_runtime_value(assigned_value)
+                                    assigned_value = self.box_runtime_value(self.box_unit_for_any_v1(assigned_value))
                                 case HirTypeKind.TypeParam(_, _):
                                     if not self.current_fn_is_class_erased_container_method_v1():
-                                        assigned_value = self.box_runtime_value(assigned_value)
+                                        assigned_value = self.box_runtime_value(self.box_unit_for_any_v1(assigned_value))
                                 case HirTypeKind.Named(_, _):
                                     assigned_value = self.option_record_receiver_payload_v1(
                                         HirExpr(kind: value_kind, span: span, type_: HirType(kind: HirTypeKind.Unit, span: span), has_type_: false), assigned_value)
@@ -4824,6 +4828,8 @@ impl MirLowering:
                                     self.check_result_slot_payload_records(value_local, slot, "Result dict value", target.span)
                                     if slot.kind == HirTypeKind.Char:
                                         dict_value = self.coerce_local_to_char_v1(dict_value, target.span)
+                                    elif slot.kind == HirTypeKind.Any or (self.hir_type_is_bare_type_param(slot) and not self.current_fn_is_class_erased_container_method_v1()):
+                                        dict_value = self.box_unit_for_any_v1(dict_value)
                                     dict_value = self.option_payload_for_slot_v1(assigned_expression_v1(value_kind, target.span), dict_value, slot)
                                 case _: ()
                     if op.?:
@@ -4998,6 +5004,8 @@ impl MirLowering:
                     elif (self.place_is_list_v1(base) or self.local_is_untyped_list_v1(receiver.id)) and self.scalar_option_handle_type_v1(elem_value).is_some():
                         elem_value = self.scalar_option_word_v1(elem_value, false)
                         self.remember_local_hir_type(elem_value.id, HirType(kind: HirTypeKind.Any, span: target.span), 0, 0)
+                    elif self.place_is_list_v1(base) or self.local_is_untyped_list_v1(receiver.id):
+                        elem_value = self.box_unit_for_any_v1(elem_value)
                 self.note_container_elem_type(receiver, elem_value)
                 if self.array_receiver_is_f64_v1(receiver) and self.local_is_raw_f64_v1(elem_value):
                     # Packed f64 lane: the provider stores the raw double in a
@@ -9487,29 +9495,37 @@ impl MirLowering:
         if val declared = self.find_local_hir_type(raw.id):
             match declared.kind:
                 case HirTypeKind.Optional(payload):
-                    match payload.kind:
+                    val payload_unit = self.unit_layout_of_type_v1(payload)
+                    val effective_payload = self.unwrap_unit_hir_type_v1(payload)
+                    match effective_payload.kind:
                         case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _):
                             val extracted = self.option_payload_or_self(raw)
-                            return self.decode_declared_enum_payload_slot(extracted, payload)
+                            val dec_coll = self.decode_declared_enum_payload_slot(extracted, effective_payload)
+                            if self.layout_is_unit_v1(payload_unit):
+                                self.struct_value_syms[dec_coll.id] = payload_unit
+                                self.remember_local_hir_type(dec_coll.id, payload, 0, 0)
+                            return dec_coll
                         case HirTypeKind.Tuple(_):
                             val extracted = self.option_payload_or_self(raw)
-                            return self.recover_optional_tuple_payload(extracted, payload)
+                            val dec_tup = self.recover_optional_tuple_payload(extracted, effective_payload)
+                            if self.layout_is_unit_v1(payload_unit):
+                                self.struct_value_syms[dec_tup.id] = payload_unit
+                                self.remember_local_hir_type(dec_tup.id, payload, 0, 0)
+                            return dec_tup
                         case HirTypeKind.Str:
-                            # bug=enum_payload_type_mismatch_optional_text_2026-10-24:
-                            # same decode as narrow_optional_text_receiver.
-                            # bug=native_dict_get_text_if_val_double_decode_2026-11-06:
-                            # a `d.get(k)` text result is already a decoded
-                            # char* on the present edge; decoding it again
-                            # (int then text) produced a wild pointer.
                             if self.is_decoded_text_option_local(raw.id):
                                 var b_txt = self.builder
                                 val present_txt = b_txt.new_temp(self.local_mir_type_of(raw) ?? self.bootstrap_text_type())
                                 b_txt.emit_copy(present_txt, raw)
                                 self.builder = b_txt
+                                if self.layout_is_unit_v1(payload_unit):
+                                    self.struct_value_syms[present_txt.id] = payload_unit
                                 self.remember_local_hir_type(present_txt.id, payload, 0, 0)
                                 return present_txt
                             val extracted = self.option_payload_or_self(raw)
                             val narrowed = self.option_text_value(extracted, self.bootstrap_text_type())
+                            if self.layout_is_unit_v1(payload_unit):
+                                self.struct_value_syms[narrowed.id] = payload_unit
                             self.remember_local_hir_type(narrowed.id, payload, 0, 0)
                             return narrowed
                         case _: ()
@@ -9654,11 +9670,12 @@ impl MirLowering:
                                     match found_candidate_type.kind:
                                         case MirTypeKind.I64 | MirTypeKind.U64:
                                             if val semantic_type = self.find_local_hir_type(candidate.id):
-                                                match semantic_type.kind:
+                                                val unwrapped_sem = self.unwrap_unit_hir_type_v1(semantic_type)
+                                                match unwrapped_sem.kind:
                                                     case HirTypeKind.Float(_) | HirTypeKind.Bool:
                                                         if_val_symbol_id = symbol.id
                                                         if_val_raw_local = candidate
-                                                        if_val_payload_type = self.lower_type(semantic_type)
+                                                        if_val_payload_type = self.lower_type(unwrapped_sem)
                                                         has_if_val_scalar_binding = true
                                                     case HirTypeKind.Int(bits, signed):
                                                         if bits == 64 and not signed and self.exists_scalar_word_locals.contains(candidate.id):
@@ -9732,6 +9749,13 @@ impl MirLowering:
                 decoded_if_val = b_u64.emit_cast(mir_operand_copy(decoded_if_val), MirType(kind: MirTypeKind.U64))
                 self.builder = b_u64
                 self.remember_local_hir_type(decoded_if_val.id, HirType(kind: HirTypeKind.Int(64, false), span: cond.span), 0, 0)
+            if val raw_sem = self.find_local_hir_type(if_val_raw_local.id):
+                self.remember_local_hir_type(decoded_if_val.id, raw_sem, 0, 0)
+                val sem_unit = self.unit_layout_of_type_v1(raw_sem)
+                if self.layout_is_unit_v1(sem_unit):
+                    self.struct_value_syms[decoded_if_val.id] = sem_unit
+            elif self.struct_value_syms.contains(if_val_raw_local.id):
+                self.struct_value_syms[decoded_if_val.id] = self.struct_value_syms[if_val_raw_local.id]
             self.bind_local(if_val_symbol_id, decoded_if_val)
         if collection_binding.0 >= 0:
             val decoded_collection = self.decode_present_collection(collection_binding.1)
@@ -10026,11 +10050,12 @@ impl MirLowering:
                                         match candidate_type.kind:
                                             case MirTypeKind.I64 | MirTypeKind.U64:
                                                 if val semantic_type = self.find_local_hir_type(candidate.id):
-                                                    match semantic_type.kind:
+                                                    val unwrapped_sem2 = self.unwrap_unit_hir_type_v1(semantic_type)
+                                                    match unwrapped_sem2.kind:
                                                         case HirTypeKind.Float(_) | HirTypeKind.Bool:
                                                             if_val_symbol_id = symbol.id
                                                             if_val_raw_local = candidate
-                                                            if_val_payload_type = self.lower_type(semantic_type)
+                                                            if_val_payload_type = self.lower_type(unwrapped_sem2)
                                                             has_if_val_scalar_binding = true
                                                         case HirTypeKind.Int(bits, signed):
                                                             if bits == 64 and not signed and self.exists_scalar_word_locals.contains(candidate.id):
@@ -10063,6 +10088,13 @@ impl MirLowering:
                     decoded_if_val = b_u64.emit_cast(mir_operand_copy(decoded_if_val), MirType(kind: MirTypeKind.U64))
                     self.builder = b_u64
                     self.remember_local_hir_type(decoded_if_val.id, HirType(kind: HirTypeKind.Int(64, false), span: arm.cond.span), 0, 0)
+                if val raw_sem2 = self.find_local_hir_type(if_val_raw_local.id):
+                    self.remember_local_hir_type(decoded_if_val.id, raw_sem2, 0, 0)
+                    val sem_unit2 = self.unit_layout_of_type_v1(raw_sem2)
+                    if self.layout_is_unit_v1(sem_unit2):
+                        self.struct_value_syms[decoded_if_val.id] = sem_unit2
+                elif self.struct_value_syms.contains(if_val_raw_local.id):
+                    self.struct_value_syms[decoded_if_val.id] = self.struct_value_syms[if_val_raw_local.id]
                 self.bind_local(if_val_symbol_id, decoded_if_val)
             if collection_binding.0 >= 0:
                 val decoded_collection = self.decode_present_collection(collection_binding.1)
@@ -11266,7 +11298,8 @@ impl MirLowering:
         # corrupted int-array for-in sums by leaving them tagged <<3).
         val for_elem_struct_name = self.array_element_struct_syms.get(iter_collection.id)
         val fesn = for_elem_struct_name ?? ""
-        val for_has_real_struct_name = fesn != "" and fesn != "__runtime_array__"
+        val for_is_unit_elem = self.layout_is_unit_v1(fesn)
+        val for_has_real_struct_name = fesn != "" and fesn != "__runtime_array__" and not for_is_unit_elem
         val decode_elem_type = if for_has_real_struct_name:
             MirType(kind: MirTypeKind.Opaque(fesn))
         else:
@@ -11338,7 +11371,7 @@ impl MirLowering:
             # `.x`'s slot) exactly like the standalone `pts[i].y` bug this
             # lane fixed, just reached via the for-loop desugaring instead.
             # Reuses for_elem_struct_name/fesn computed above the decode.
-            if for_has_real_struct_name:
+            if for_has_real_struct_name or for_is_unit_elem:
                 self.struct_value_syms[loop_var.id] = fesn
             # mcp_record_array_owner_loss_2026_10_11 (#3079).
             # Like indexing, iteration must retain the element declaration on

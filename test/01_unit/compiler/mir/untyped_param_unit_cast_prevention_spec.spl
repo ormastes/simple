@@ -1,0 +1,130 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention spec for `BOXED_UNIT` across `any` carriers, unit-to-unit casts, and zero-overhead typed paths
+
+Prevention coverage for `native_untyped_param_cast_of_unit_gives_address_2026-12-25` (D2(B)):
+1. `any` local bindings, reassignments, `any` struct fields, untyped returns, and declared `list`
+   elements box units as `BOXED_UNIT`, preserving casts, `"{x}"` rendering, `==` (Decision 48:
+   `Dist(5) == Dist(5)` true, `Dist(5) == Len(5)` false, `Dist(5) == 5` false), and `contains`/`index_of`.
+2. Casting an untyped `any` parameter TO a unit (`x as Len`) succeeds when `x` is a matching scalar
+   or same-underlying unit (`5 as Dist`), and traps on underlying-type mismatch (`2.5 as Ratio`).
+3. Typed unit hot paths emit zero `BOXED_UNIT` (`rt_enum_new`) calls.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir.mir_json.{serialize_mir_function}
+use test.helpers.native_program_run.{native_program_output}
+
+val CARRIERS_PROGRAM = r"""
+unit Dist: i64
+unit Len: i64
+unit Ratio: f64
+newtype Count = i64
+
+struct BoxAny:
+    item: any
+
+fn make_untyped(n: i64):
+    n as Dist
+
+fn show_any(x) -> text:
+    "{x}"
+
+fn eq_any(a, b) -> bool:
+    a == b
+
+fn to_len(x) -> Len:
+    x as Len
+
+fn main() -> i64:
+    val a1: any = 5 as Dist
+    var a2: any = 0
+    a2 = Count(8)
+    val holder = BoxAny(item: 12 as Dist)
+    val ret_u = make_untyped(15)
+    print "carriers {a1 as i64} {a2 as i64} {holder.item as i64} {ret_u as i64}"
+
+    var g: list = [5 as Dist]
+    g.push(Count(8))
+    g.insert(0, 2.5 as Ratio)
+    print "list {g[0] as f64} {g[1] as i64} {g[2] as i64} {g}"
+    print "lookup {g.contains(5 as Dist)} {g.contains(5 as Len)} {g.contains(5)} {g.index_of(Count(8))}"
+
+    print "eq {eq_any(5 as Dist, 5 as Dist)} {eq_any(5 as Dist, 5 as Len)} {eq_any(5 as Dist, 5)}"
+    print "render {show_any(5 as Dist)} {show_any(2.5 as Ratio)}"
+
+    val l1 = to_len(5 as Dist)
+    val l2 = to_len(19)
+    print "to_unit {l1 as i64} {l2 as i64}"
+
+    val opt_three: Dist? = Some(3 as Dist)
+    var opt_three_val = -1
+    if val present_three = opt_three:
+        opt_three_val = present_three as i64
+    print "opt_three {opt_three != nil} {opt_three_val}"
+
+    var d_any: Dict<any, i64> = {}
+    d_any[5 as Dist] = 101
+    d_any[5 as Len] = 202
+    d_any[5] = 303
+    print "dict_any {d_any[5 as Dist] ?? 0} {d_any[5 as Len] ?? 0} {d_any[5] ?? 0}"
+    0
+"""
+
+val CARRIERS_WANT = (
+    "carriers 5 8 12 15\n" +
+    "list 2.5 5 8 [2.5, 5, 8]\n" +
+    "lookup true false false 2\n" +
+    "eq true false false\n" +
+    "render 5 2.5\n" +
+    "to_unit 5 19\n" +
+    "opt_three true 3\n" +
+    "dict_any 101 202 303\n"
+)
+
+describe "BOXED_UNIT across dynamic any carriers and zero-overhead typed unit paths (D2(B) prevention)":
+    it "emits zero heap allocs, zero Aggregate/GetField, and zero rt_value_unit calls on typed unit hot paths":
+        step("Lower typed unit function and inspect serialized MIR for #[repr(transparent)] unboxed scalars")
+        val src = "unit Dist: i64\nfn typed_hot(a: Dist, b: Dist) -> i64:\n    val c = a + (3 as Dist)\n    val d = Dist(value: c.value)\n    (d + b) as i64\n"
+        val module = parse_full_frontend(src, "typed_unit_hot.spl", "typed_unit_hot.spl", Logger(level: 0))
+        var hir_lowering = HirLowering.with_filename("typed_unit_hot.spl")
+        val hir = hir_lowering.lower_module(module)
+        var mir_lowering = MirLowering.new(hir.symbols)
+        val mir = mir_lowering.lower_module(hir)
+        var found_json = ""
+        for fn_ in mir.functions.values():
+            if fn_.name.ends_with("typed_hot"):
+                found_json = serialize_mir_function(fn_)
+        expect(found_json == "").to_equal(false)
+        expect(found_json.contains("rt_value_unit")).to_equal(false)
+        expect(found_json.contains("rt_enum_new")).to_equal(false)
+        expect(found_json.contains("Aggregate")).to_equal(false)
+        expect(found_json.contains("GetField")).to_equal(false)
+
+    if host_os() != "linux":
+        skip("preserves BOXED_UNIT across any locals, fields, returns, lists, equality, and unit-to-unit casts natively", "the link line uses Linux linker flags")
+    else:
+        it "preserves BOXED_UNIT across any locals, fields, returns, lists, equality, and unit-to-unit casts natively":
+            step("Compile and execute full any-carrier unit program natively")
+            expect(native_program_output(CARRIERS_PROGRAM, "boxed_unit_any_carriers")).to_equal(CARRIERS_WANT)
+
+        it "refuses mismatched underlying types when casting untyped any to a unit natively":
+            step("Reject Ratio(2.5) -> Len(i64) and f64(2.5) -> Len(i64) through untyped parameter")
+            val mismatch_unit = "unit Ratio: f64\nunit Len: i64\nfn to_len(x) -> Len:\n    x as Len\nfn main() -> i64:\n    val l = to_len(2.5 as Ratio)\n    print \"\{l as i64\}\"\n    0\n"
+            val out_u = native_program_output(mismatch_unit, "boxed_unit_mismatch_to_unit")
+            expect(out_u).to_contain("exit 1")
+            expect(out_u).to_contain("underlying types differ")
+
+            val mismatch_plain = "unit Len: i64\nfn to_len(x) -> Len:\n    x as Len\nfn main() -> i64:\n    val l = to_len(2.5)\n    print \"\{l as i64\}\"\n    0\n"
+            val out_p = native_program_output(mismatch_plain, "plain_any_mismatch_to_unit")
+            expect(out_p).to_contain("exit 1")
+            expect(out_p).to_contain("does not match underlying type")
