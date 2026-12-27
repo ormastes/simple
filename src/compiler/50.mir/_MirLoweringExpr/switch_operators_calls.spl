@@ -7608,6 +7608,27 @@ impl MirLowering:
                 if looked_up_none >= 0: none_disc_v = looked_up_none
             var b_norm = self.builder
             val norm_disc = b_norm.new_temp(MirType.i64())
+            var option_payload_has_user_none_variant = false
+            if val inner_opt_ty = self.option_inner_hir_type_for_local(scrutinee, scrut_local):
+                match inner_opt_ty.kind:
+                    case HirTypeKind.Named(inner_enum_sym, _):
+                        val inner_owner = self.enum_constructor_symbol_owner(inner_enum_sym)
+                        if inner_owner != "":
+                            val inner_bare = self.enum_bare_of(inner_owner)
+                            if inner_bare != "Option" and inner_bare != "Result":
+                                val inner_variants = if self.enum_variant_index.has(inner_owner):
+                                    self.enum_variant_index[inner_owner]
+                                elif self.enum_variant_index.has(inner_bare):
+                                    self.enum_variant_index[inner_bare]
+                                else:
+                                    []
+                                if enum_variant_disc(inner_variants, "None") >= 0:
+                                    option_payload_has_user_none_variant = true
+                    case _: ()
+            val flat_check_local = if option_payload_has_user_none_variant:
+                b_norm.new_temp(MirType.i64())
+            else:
+                scrut_local
             # Fast-path non-enum words using the discriminant already fetched
             # by `rt_enum_discriminant(scrut_local)` above: `disc_local < 0`
             # iff `rt_core_as_enum(scrut_local) == NULL`. For any non-enum word
@@ -7655,14 +7676,40 @@ impl MirLowering:
             val norm_id_local = norm_id_res ?? LocalId(id: 0)
             val option_box_id = b_oe.emit_const_int(1)
             val is_boxed2 = b_oe.emit_binop(MirBinOp.Eq, mir_operand_copy(norm_id_local), mir_operand_copy(option_box_id), MirType.bool())
+            if option_payload_has_user_none_variant:
+                b_oe.emit_copy(flat_check_local, scrut_local)
             b_oe.terminate_if(mir_operand_copy(is_boxed2), opt_boxed_blk, opt_flat_blk)
             self.builder = b_oe
 
-            # Boxed lane: the discriminant is already exact.
+            # Boxed lane: when the payload type is a user enum that declares a
+            # `None` variant (e.g. `Own?` holding `Some(Own.None)`), unwrap the
+            # boxed `Some` payload into `flat_check_local` and share `opt_flat_blk`'s
+            # single `rt_is_none_variant` check so a present `Own.None` takes
+            # `case None` instead of `case Some(x)`
+            # (native_present_own_none_taken_by_some_arm_2026-12-26).
             var b_obx = self.builder
             b_obx.switch_to_block(opt_boxed_blk)
-            b_obx.emit_copy(norm_disc, disc_local)
-            b_obx.terminate_goto(opt_norm_merge)
+            if option_payload_has_user_none_variant:
+                val opt_boxed_some_blk = b_obx.new_block(Some("ematch_opt_boxed_some"))
+                val opt_boxed_none_blk = b_obx.new_block(Some("ematch_opt_boxed_none"))
+                val boxed_some_key = b_obx.emit_const_int(some_disc_v)
+                val is_boxed_some = b_obx.emit_binop(MirBinOp.Eq, mir_operand_copy(disc_local), mir_operand_copy(boxed_some_key), MirType.bool())
+                b_obx.terminate_if(mir_operand_copy(is_boxed_some), opt_boxed_some_blk, opt_boxed_none_blk)
+                b_obx.switch_to_block(opt_boxed_some_blk)
+                val boxed_payload_fn = MirOperand(kind: MirOperandKind.Const(
+                    MirConstValue.Str("rt_enum_payload"),
+                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+                ), call_origin: MirCallOrigin.Runtime)
+                val boxed_payload_res = b_obx.emit_call(boxed_payload_fn, [mir_operand_copy(scrut_local)], MirType.i64())
+                val boxed_payload_local = boxed_payload_res ?? scrut_local
+                b_obx.emit_copy(flat_check_local, boxed_payload_local)
+                b_obx.terminate_goto(opt_flat_blk)
+                b_obx.switch_to_block(opt_boxed_none_blk)
+                b_obx.emit_copy(norm_disc, disc_local)
+                b_obx.terminate_goto(opt_norm_merge)
+            else:
+                b_obx.emit_copy(norm_disc, disc_local)
+                b_obx.terminate_goto(opt_norm_merge)
             self.builder = b_obx
 
             # Flat lane: `rt_is_none_variant`, not `rt_is_some`. A flat `T?`
@@ -7686,7 +7733,7 @@ impl MirLowering:
                     params: [MirType.i64()], return_type: MirType.bool(), is_variadic: false
                 )))
             ), call_origin: MirCallOrigin.Runtime)
-            val opt_is_none_variant_res = b_oft.emit_call(opt_is_none_variant_op, [mir_operand_copy(scrut_local)], MirType.bool())
+            val opt_is_none_variant_res = b_oft.emit_call(opt_is_none_variant_op, [mir_operand_copy(flat_check_local)], MirType.bool())
             val opt_is_none_variant_local = opt_is_none_variant_res ?? LocalId(id: 0)
             b_oft.terminate_if(mir_operand_copy(opt_is_none_variant_local), opt_flat_none_blk, opt_flat_some_blk)
             self.builder = b_oft
@@ -15355,13 +15402,16 @@ impl MirLowering:
             # correctly but run together as
             # "app.cli.bootstrap_maincompiler.driver.driverapp.cli.main",
             # failing the gate on formatting alone once every value was right.
-            # `_cli_eprint` is deliberately left on rt_print: it is a separate
-            # CLI helper, not the language builtin, and nothing measured here
-            # covers its contract.
+            # `_cli_eprint` is defined in `app.io.cli_ops` as stderr_write +
+            # trailing newline; previously this intercepted ALL calls to stdout
+            # `rt_print` without a newline
+            # (native_cli_eprint_writes_stdout_without_newline_2026-12-24).
+            # Call the real definition when in scope, and fall back to
+            # `rt_eprintln` (stderr + newline) only when unresolved/extern.
             if direct_name == "print":
                 return self.lower_bootstrap_print_call(args, "rt_println")
-            if direct_name == "_cli_eprint":
-                return self.lower_bootstrap_print_call(args, "rt_print")
+            if direct_name == "_cli_eprint" and not self.is_known_top_level_function(direct_name, direct_symbol):
+                return self.lower_bootstrap_print_call(args, "rt_eprintln")
             if direct_name == "eprint" and not self.is_known_top_level_function(direct_name, direct_symbol):
                 return self.lower_bootstrap_print_call(args, "rt_eprintln")
             if direct_name == "println":

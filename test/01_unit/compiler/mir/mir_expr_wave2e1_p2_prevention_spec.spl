@@ -1,0 +1,122 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @req REQ-SSPEC-UNIT
+"""Native prevention specs for Wave 2E-1 MIR expression P2 cluster.
+
+Covers edge cases for:
+- `native_present_own_none_taken_by_some_arm_2026-12-26` (preserves Some(None)
+  on Option<Option<i64>>, non-None user enums, and `.?`/`if val` presence on Own.None)
+- `native_field_of_generic_list_element_crashes_2026-12-26` (inferred Many<Rec>,
+  function parameter, nested field `kids[0]`, and multiple elements)
+- `native_absent_generic_method_option_prints_tuple_2026-12-26` (Some(3) sentinel
+  collision, Some("hi"), and debug `:?` rendering)
+- `native_char_beside_nil_prints_nothing_2026-12-24` (function returning char?,
+  nil on left arm, and char equality after unwrap)
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val OWN_NONE_PREV_SRC = """
+enum Own:
+    None
+    Full
+
+enum Plain:
+    A
+    B(i64)
+
+fn match_nested(o: Option<i64?>) -> text:
+    match o:
+        case Some(inner):
+            if inner == nil: "some-none" else: "some-val"
+        case None:
+            "outer-none"
+
+fn match_plain(p: Plain?) -> text:
+    match p:
+        case None: "none"
+        case Some(v):
+            match v:
+                case A: "some-a"
+                case B(n): "some-b:{n}"
+
+fn own_present(w: Own?) -> bool:
+    if val _x = w: true else: false
+
+fn main():
+    print "nest={match_nested(Some(None))},{match_nested(Some(Some(1)))},{match_nested(None)}"
+    print "plain={match_plain(Plain.A)},{match_plain(Plain.B(5))},{match_plain(nil)}"
+    print "pres={own_present(Own.None)},{own_present(nil)}"
+"""
+
+val MANY_REC_PREV_SRC = """
+struct Rec:
+    a: i64
+    kids: [i64]
+
+struct Many<T>:
+    items: [T]
+
+fn read_param(m: Many<Rec>) -> i64:
+    m.items[0].a + m.items[1].kids[0]
+
+fn main():
+    val m_inf = Many(items: [Rec(a: 10, kids: [3]), Rec(a: 20, kids: [7])])
+    val m_ann: Many<Rec> = Many(items: [Rec(a: 4, kids: [5]), Rec(a: 6, kids: [8])])
+    print "inf={m_inf.items[0].a},{m_inf.items[1].kids[0]} param={read_param(m_ann)}"
+"""
+
+val SLOT_GET_PREV_SRC = """
+class Slot<T>:
+    held: T?
+    fn get() -> T?:
+        self.held
+
+fn main():
+    val s3 = Slot<i64>(held: Some(3))
+    val s0 = Slot<i64>(held: Some(0))
+    val st = Slot<text>(held: Some("hi"))
+    val sn = Slot<i64>(held: None)
+    print "v={s3.get()},{s0.get()},{st.get()},{sn.get()}"
+"""
+
+val CHAR_NIL_PREV_SRC = """
+fn pick(c: bool, ch: char) -> char?:
+    if c: ch else: nil
+
+fn pick_rev(c: bool, ch: char) -> char?:
+    if c: nil else: ch
+
+fn main():
+    val c1: char = 'A'
+    val c2: char = 'q'
+    val r1 = pick(true, c1)
+    val r2 = pick(false, c1)
+    val r3 = pick_rev(false, c2)
+    val r4 = pick_rev(true, c2)
+    print "c={r1},{r2},{r3},{r4}"
+"""
+
+describe "Wave 2E-1 MIR expr P2 native prevention":
+    if host_os() != "linux":
+        skip("runs native prevention specs on Linux", "the link line uses Linux linker flags")
+    else:
+        it "preserves Option<Option<i64>> Some(None), plain user enums, and Own.None presence":
+            val expected = (
+                "nest=some-none,some-val,outer-none\n" +
+                "plain=some-a,some-b:5,none\n" +
+                "pres=true,false\n"
+            )
+            expect(native_program_output(OWN_NONE_PREV_SRC, "w2e1_own_none_prev")).to_equal(expected)
+
+        it "handles inferred Many<Rec>, function parameters, and nested field access":
+            expect(native_program_output(MANY_REC_PREV_SRC, "w2e1_many_rec_prev")).to_equal("inf=10,7 param=12\n")
+
+        it "interpolates Slot<T>.get() for Some(3), Some(0), Some(text), and None":
+            expect(native_program_output(SLOT_GET_PREV_SRC, "w2e1_slot_get_prev")).to_equal("v=3,0,hi,nil\n")
+
+        it "interpolates char? from helper functions with nil on either arm":
+            expect(native_program_output(CHAR_NIL_PREV_SRC, "w2e1_char_nil_prev")).to_equal("c=A,nil,q,nil\n")

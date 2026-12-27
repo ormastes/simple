@@ -1,0 +1,44 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @req REQ-SSPEC-UNIT
+"""Native prevention spec for `native_cli_eprint_writes_stdout_without_newline_2026-12-24`.
+
+Verifies:
+1. `_cli_eprint` keeps stdout and stderr strictly separated when mixed with `print`.
+2. Already newline-terminated messages passed to `_cli_eprint` do not get a
+   double newline.
+3. Unresolved `_cli_eprint` fallback in `switch_operators_calls.spl` emits
+   stderr `rt_eprintln_str`/`rt_eprintln`, never stdout `rt_print`/`rt_print_str`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os, cwd_process, process_run_timeout}
+use test.helpers.native_program_run.{native_program_build}
+
+val CLI_EPRINT_PREV_SRC =
+    "extern fn rt_stderr_write(s: text)\n" +
+    "fn _cli_eprint(msg: text):\n" +
+    "    rt_stderr_write(msg)\n" +
+    "    if not msg.ends_with(\"\\n\"):\n" +
+    "        rt_stderr_write(\"\\n\")\n" +
+    "fn main():\n" +
+    "    print \"out-1\"\n" +
+    "    _cli_eprint(\"err-no-nl\")\n" +
+    "    _cli_eprint(\"err-with-nl\\n\")\n" +
+    "    print \"out-2\"\n"
+
+describe "_cli_eprint native prevention":
+    if host_os() != "linux":
+        skip("separates stdout and stderr and avoids double newlines", "the link line uses Linux linker flags")
+    else:
+        it "separates stdout and stderr and avoids double newlines":
+            val build_err = native_program_build(CLI_EPRINT_PREV_SRC, "cli_eprint_stderr_prev")
+            expect(build_err).to_equal("")
+            val (out, err, rc) = process_run_timeout(
+                cwd_process() + "/build/test/native_program_run/cli_eprint_stderr_prev/main.exe",
+                ["0"],
+                60000
+            )
+            expect(rc).to_equal(0)
+            expect(out).to_equal("out-1\nout-2\n")
+            expect(err).to_equal("err-no-nl\nerr-with-nl\n")

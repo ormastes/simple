@@ -1,0 +1,95 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @req REQ-SSPEC-UNIT
+"""Native reproducers for Wave 2E-1 MIR expression P2 cluster.
+
+Covers:
+- `native_present_own_none_taken_by_some_arm_2026-12-26`
+- `native_field_of_generic_list_element_crashes_2026-12-26`
+- `native_absent_generic_method_option_prints_tuple_2026-12-26`
+- `native_char_beside_nil_prints_nothing_2026-12-24`
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val OWN_NONE_REPRO_SRC = """
+enum Own:
+    None
+    Full
+
+enum Q:
+    None
+    Here(i64)
+
+fn o2(w: Own?) -> text:
+    match w:
+        case None: "none"
+        case Some(x): "some"
+
+fn q2(w: Q?) -> text:
+    match w:
+        case None: "none"
+        case Some(x): "some"
+
+fn main():
+    val a: Own = Own.None
+    val q: Q = Q.None
+    print "own={o2(Own.None)},{o2(a)},{o2(Own.Full)},{o2(nil)}"
+    print "q={q2(Q.None)},{q2(q)},{q2(Q.Here(9))},{q2(nil)}"
+"""
+
+val MANY_REC_REPRO_SRC = """
+struct Rec:
+    a: i64
+    kids: [i64]
+
+struct Many<T>:
+    items: [T]
+
+fn main():
+    val m: Many<Rec> = Many(items: [Rec(a: 1, kids: [1])])
+    print "{m.items[0].a}"
+"""
+
+val SLOT_GET_REPRO_SRC = """
+class Slot<T>:
+    held: T?
+    fn get() -> T?:
+        self.held
+
+fn main():
+    val n = Slot<i64>(held: None)
+    val y = Slot<i64>(held: Some(40))
+    val ln = n.get()
+    val nt = Slot<text>(held: None)
+    val lnt = nt.get()
+    print "ni={n.get()} yi={y.get()} lni={ln} nt={nt.get()} lnt={lnt}"
+"""
+
+val CHAR_NIL_REPRO_SRC = """
+fn main():
+    val ch: char = 'Z'
+    val r = if true: ch else: nil
+    val r_absent = if false: ch else: nil
+    print "r=[{r}] a=[{r_absent}]"
+"""
+
+describe "Wave 2E-1 MIR expr P2 native reproducers":
+    if host_os() != "linux":
+        skip("runs native reproducers on Linux", "the link line uses Linux linker flags")
+    else:
+        it "routes boxed Own.None and Q.None inside Optional match to case None":
+            val expected = "own=none,none,some,none\nq=none,none,some,none\n"
+            expect(native_program_output(OWN_NONE_REPRO_SRC, "w2e1_own_none_repro")).to_equal(expected)
+
+        it "reads a field of an element of a generic [T] field when T is a record without crashing":
+            expect(native_program_output(MANY_REC_REPRO_SRC, "w2e1_many_rec_repro")).to_equal("1\n")
+
+        it "interpolates absent Optional from a generic class method as nil instead of a tuple":
+            expect(native_program_output(SLOT_GET_REPRO_SRC, "w2e1_slot_get_repro")).to_equal("ni=nil yi=40 lni=nil nt=nil lnt=nil\n")
+
+        it "interpolates a present char arm beside nil as the char":
+            expect(native_program_output(CHAR_NIL_REPRO_SRC, "w2e1_char_nil_repro")).to_equal("r=[Z] a=[nil]\n")

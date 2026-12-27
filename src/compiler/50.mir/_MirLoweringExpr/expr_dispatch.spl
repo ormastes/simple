@@ -12131,7 +12131,7 @@ impl MirLowering:
                         if val right_inner = self.optional_inner_eq_type_v1(right, right_local):
                             if hir_types_equal(left_inner, right_inner) and self.element_needs_typed_eq_v1(left_inner):
                                 return self.lower_optional_eq_v1(left_local, right_local, left_inner, eq_negate, expr_value.span)
-                        elif right.kind == HirExprKind.NilLit and self.element_needs_typed_eq_v1(left_inner):
+                        elif right.kind == HirExprKind.NilLit and self.element_needs_typed_eq_v1(left_inner) and self.presence_word_bit(left_local.id) < 0:
                             # Nil has no contents to compare.
                             return self.negated_v1(self.scalar_optional_is_none_v1(left_local), eq_negate)
                     if val left_result = self.result_eq_type_v1(left, left_local):
@@ -13570,29 +13570,14 @@ impl MirLowering:
                     if generic_owner != "":
                         bare_param = self.generic_field_param_name(generic_owner, field_idx)
                         if bare_param != "" or self.generic_field_is_over_param(generic_owner, field_idx):
-                            val stamped = self.instance_field_stamp(expr_value)
-                            if stamped != None:
-                                val stamped_t: HirType = stamped
-                                val (st_type, st_nested) = self.instance_field_mir_type(stamped_t)
-                                generic_field_resolved = true
-                                generic_field_hir = stamped
-                                field_type = st_type
-                                generic_field_nested_name = st_nested
-                            elif bare_param != "":
-                                val (gf_resolved, gf_type, gf_nested) = self.generic_instance_field_type(generic_owner, base_local, field_idx)
-                                if gf_resolved:
-                                    generic_field_resolved = true
-                                    field_type = gf_type
-                                    generic_field_nested_name = gf_nested
-                                    generic_field_hir = self.generic_instance_field_hir_arg(generic_owner, base_local, field_idx)
-                                else:
-                                    generic_field_unknown_param = bare_param
-                            else:
+                            if bare_param == "":
                                 # `items: [T]` / `first: T?` read off a base whose
-                                # HIR type carries the instance's arguments: the
-                                # declared shape with the arguments substituted
-                                # (erased generics -- the use site's `Bag<text>`
-                                # types the read, the template stays one body).
+                                # HIR type carries the instance's arguments: prefer
+                                # substituting the declared field type with the
+                                # base's concrete type arguments over `expr_value.type_`
+                                # (HIR can stamp an erased `[i64]` on `m.items` for
+                                # `Many<Rec>` when `Rec` itself has an `[i64]` field,
+                                # which would decode the `Rec` pointer with `>> 3`).
                                 val substituted_field: HirType? = self.generic_instance_field_substituted(generic_owner, base_local, field_idx)
                                 if val present_substituted = substituted_field:
                                     val substituted_t: HirType = present_substituted
@@ -13601,6 +13586,24 @@ impl MirLowering:
                                     generic_field_hir = substituted_field
                                     field_type = sub_type
                                     generic_field_nested_name = sub_nested
+                            if not generic_field_resolved:
+                                val stamped = self.instance_field_stamp(expr_value)
+                                if stamped != None:
+                                    val stamped_t: HirType = stamped
+                                    val (st_type, st_nested) = self.instance_field_mir_type(stamped_t)
+                                    generic_field_resolved = true
+                                    generic_field_hir = stamped
+                                    field_type = st_type
+                                    generic_field_nested_name = st_nested
+                                elif bare_param != "":
+                                    val (gf_resolved, gf_type, gf_nested) = self.generic_instance_field_type(generic_owner, base_local, field_idx)
+                                    if gf_resolved:
+                                        generic_field_resolved = true
+                                        field_type = gf_type
+                                        generic_field_nested_name = gf_nested
+                                        generic_field_hir = self.generic_instance_field_hir_arg(generic_owner, base_local, field_idx)
+                                    else:
+                                        generic_field_unknown_param = bare_param
                     var read_field_type = field_type
                     # A bare `T` field of a generic struct holds the tagged word
                     # (see the constructor): a read through a known instance
