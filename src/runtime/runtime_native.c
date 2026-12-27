@@ -8565,7 +8565,7 @@ static int64_t spl_core_slot_value(const RtCoreArray* array, int64_t i) {
         return rt_value_float(((const double*)array->data)[i]);
     }
     if (array->flags & RT_CORE_ARRAY_FLAG_U64_PACKED) {
-        return rt_value_int(((const int64_t*)array->data)[i]);
+        return rt_core_value_u64_compact(((const int64_t*)array->data)[i]);
     }
     return ((const int64_t*)array->data)[i];
 }
@@ -14676,16 +14676,16 @@ SplArray* rt_array_concat(SplArray* a, SplArray* b) {
     int right_bytes = (right->flags & RT_CORE_ARRAY_FLAG_BYTES) != 0;
     /* Each length is within the capacity limit, so the sum cannot overflow;
      * a sum over the limit stops in the array constructor. */
-    /* Packed f64 + packed f64 stays packed (raw word copy). Packed f64 with
-     * anything else -- a [u64] included, reachable only through any/unsafe --
+    /* Packed f64 + packed f64 stays packed (raw word copy); packed u64 + packed
+     * u64 stays packed. Packed f64 or packed u64 with any other layout
      * concatenates as the boxed array it stands for: both sides' elements are
-     * boxed into a tagged result, as in the Rust runtime. */
+     * boxed into a tagged result via spl_core_slot_value, as in the Rust and
+     * Simple-Core runtimes. */
     int left_f64 = (left->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) != 0;
     int right_f64 = (right->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) != 0;
     int both_f64 = left_f64 && right_f64;
     int left_u64 = !left_f64 && (left->flags & RT_CORE_ARRAY_FLAG_U64_PACKED) != 0;
     int right_u64 = !right_f64 && (right->flags & RT_CORE_ARRAY_FLAG_U64_PACKED) != 0;
-    if (left_f64 == right_f64 && left_u64 != right_u64) return NULL;
 
     SplArray* result = left_bytes && right_bytes
         ? rt_byte_array_new((uint64_t)total)
@@ -14697,7 +14697,7 @@ SplArray* rt_array_concat(SplArray* a, SplArray* b) {
     if (left_bytes && right_bytes) {
         if (left->len > 0) memcpy(out->data, left->data, (size_t)left->len);
         if (right->len > 0) memcpy((uint8_t*)out->data + left->len, right->data, (size_t)right->len);
-    } else if (left_f64 != right_f64) {
+    } else if (left_f64 != right_f64 || left_u64 != right_u64) {
         int64_t* items = (int64_t*)out->data;
         for (int64_t i = 0; i < left->len; i++) items[i] = spl_core_slot_value(left, i);
         for (int64_t i = 0; i < right->len; i++) items[left->len + i] = spl_core_slot_value(right, i);

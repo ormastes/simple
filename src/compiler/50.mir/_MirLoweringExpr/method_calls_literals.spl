@@ -6600,6 +6600,7 @@ impl MirLowering:
                     val jn_sep_local = self.bootstrap_coerce_to_raw_str(jn_sep_raw)
                     val jn_first_expr = jn_elements[0]
                     val jn_first_raw = self.lower_expr(jn_first_expr)
+                    var jn_warned = self.warn_join_literal_non_text_v1(receiver, jn_first_expr, jn_first_raw, false)
                     self.emit_join_operand_check_v1(jn_first_raw)
                     var jn_result = self.bootstrap_coerce_to_raw_str(jn_first_raw)
                     var jn_i = 1
@@ -6607,6 +6608,7 @@ impl MirLowering:
                         jn_result = self.emit_raw_strcat(jn_result, jn_sep_local)
                         val jn_elem_expr = jn_elements[jn_i]
                         val jn_elem_raw = self.lower_expr(jn_elem_expr)
+                        jn_warned = self.warn_join_literal_non_text_v1(receiver, jn_elem_expr, jn_elem_raw, jn_warned)
                         self.emit_join_operand_check_v1(jn_elem_raw)
                         val jn_elem_local = self.bootstrap_coerce_to_raw_str(jn_elem_raw)
                         jn_result = self.emit_raw_strcat(jn_result, jn_elem_local)
@@ -8748,12 +8750,9 @@ impl MirLowering:
                     if val expected = left_element:
                         resolved_element = Some(expected)
                         if val actual = right_element:
-                            # A list of any takes typed items: each is a tagged word.
-                            # Keep [u64] rejected until rt_array_concat handles tagged + packed u64.
-                            val right_is_u64 = self.array_receiver_is_u64_v1(concat_other) or match actual.kind:
-                                case HirTypeKind.Int(64, false): true
-                                case _: false
-                            val takes_all = expected.kind == HirTypeKind.Any and not right_is_u64
+                            # A list of any takes typed items: each is a tagged word
+                            # (including packed [u64], boxed via rt_array_concat).
+                            val takes_all = expected.kind == HirTypeKind.Any
                             if not takes_all and not enum_payload_types_alias_equal(expected, actual, self.symbols):
                                 self.error_fatal("array concat element type mismatch", Some(args[0].value.span))
                                 return unresolved_receiver_local
@@ -9759,6 +9758,67 @@ impl MirLowering:
                 left_name == self.optional_payload_struct_name(right_inner)
             case _: false
 
+    fn join_non_text_hir_kind_v1(elem: HirType) -> text:
+        match elem.kind:
+            case HirTypeKind.Int(_, _): "integer"
+            case HirTypeKind.Float(_): "float"
+            case HirTypeKind.Bool: "bool"
+            case HirTypeKind.Char: "char"
+            case HirTypeKind.Optional(_): "optional"
+            case _: ""
+
+    me join_literal_element_non_text_kind_v1(elem_expr: HirExpr, elem_local: LocalId) -> text:
+        """Known non-text element kind for one element of `[e0, e1].join(sep)`.
+        Text and unknown (`list`/Any/TypeParam/untyped) stay silent."""
+        if self.local_is_str(elem_local) or self.is_tagged_text_local(elem_local.id):
+            return ""
+        var elem_hir = self.find_local_hir_type(elem_local.id)
+        if elem_hir == None:
+            elem_hir = self.enum_match_expr_type(elem_expr)
+        if elem_hir == None and elem_expr.has_type_ and elem_expr.type_ != None:
+            elem_hir = Some(elem_expr.type_)
+        if val found_hir = elem_hir:
+            match found_hir.kind:
+                case HirTypeKind.Str: return ""
+                case HirTypeKind.Any | HirTypeKind.TypeParam(_, _): return ""
+                case _:
+                    val hir_kind = self.join_non_text_hir_kind_v1(found_hir)
+                    if hir_kind != "":
+                        return hir_kind
+        match elem_expr.kind:
+            case HirExprKind.IntLit(_, _): return "integer"
+            case HirExprKind.FloatLit(_, _): return "float"
+            case HirExprKind.BoolLit(_): return "bool"
+            case HirExprKind.CharLit(_): return "char"
+            case HirExprKind.NilLit: return "optional"
+            case _: ()
+        if self.option_value_locals.contains(elem_local.id) or self.nil_locals.contains(elem_local.id):
+            return "optional"
+        if not self.is_runtime_value_local(elem_local.id) and not self.box_runtime_value_local_is_record(elem_local) and not self.box_runtime_value_local_is_native_enum(elem_local):
+            if val elem_mir = self.local_mir_type_of(elem_local):
+                match elem_mir.kind:
+                    case MirTypeKind.Bool: return "bool"
+                    case MirTypeKind.Char: return "char"
+                    case MirTypeKind.F32 | MirTypeKind.F64: return "float"
+                    case MirTypeKind.I8 | MirTypeKind.I16 | MirTypeKind.I32 | MirTypeKind.U8 | MirTypeKind.U16 | MirTypeKind.U32 | MirTypeKind.U64: return "integer"
+                    case MirTypeKind.I64:
+                        if self.local_is_provably_scalar_payload(elem_local):
+                            return "integer"
+                    case _: ()
+        ""
+
+    me warn_join_literal_non_text_v1(receiver: HirExpr, elem_expr: HirExpr, elem_local: LocalId, already_warned: bool) -> bool:
+        """W-JOIN-NON-TEXT (decision 39, step b) for a literal receiver
+        `[e0, e1].join(sep)`: warn at most once on the first element whose
+        known type is a number, a bool, a char or an option."""
+        if already_warned:
+            return true
+        val kind = self.join_literal_element_non_text_kind_v1(elem_expr, elem_local)
+        if kind != "":
+            self.advisory("W-JOIN-NON-TEXT", "join takes text elements only and this list holds {kind} elements: the program stops here. Write `xs.map(\\x: \"\{x\}\").join(sep)`. A later release refuses it", Some(receiver.span))
+            return true
+        false
+
     me warn_join_non_text_v1(receiver: HirExpr, arr: LocalId):
         """W-JOIN-NON-TEXT (decision 39, step b): `xs.join(sep)` on a list whose
         declared element type is a number, a bool, a char or an option. The
@@ -9766,13 +9826,7 @@ impl MirLowering:
         it. Silent when the element type is text or unknown (`list`, a record)."""
         var kind = ""
         if val elem = self.builtin_array_elem_hir_type(receiver, arr):
-            match elem.kind:
-                case HirTypeKind.Int(_, _): kind = "integer"
-                case HirTypeKind.Float(_): kind = "float"
-                case HirTypeKind.Bool: kind = "bool"
-                case HirTypeKind.Char: kind = "char"
-                case HirTypeKind.Optional(_): kind = "optional"
-                case _: ()
+            kind = self.join_non_text_hir_kind_v1(elem)
         if kind != "":
             self.advisory("W-JOIN-NON-TEXT", "join takes text elements only and this list holds {kind} elements: the program stops here. Write `xs.map(\\x: \"\{x\}\").join(sep)`. A later release refuses it", Some(receiver.span))
 
