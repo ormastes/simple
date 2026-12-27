@@ -9,6 +9,13 @@ use std.common.encoding.sfnt_cmap.{sfnt_cmap_glyph_id, sfnt_cmap_glyph_ids_into}
 use std.gc_async_mut.gpu.browser_engine.net.entity.request_types.{
     FetchResponse, decode_html_bytes_with_charset
 }
+use std.gc_async_mut.gpu.browser_engine.dom_color.{parse_color_value_checked}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core_rule_index.{
+    build_rule_buckets
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core.{
+    extract_css
+}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
     simple_web_layout_render_html_draw_ir_result
 }
@@ -124,3 +131,75 @@ describe "Browser engine CSS, HTML charset, border packing, and SFNT cmap harden
         expect(out[0]).to_equal(99)
         expect(out[1]).to_equal(501)
         expect(out[2]).to_equal(0)
+
+    it "parses CSS Color 4/5 oklab(), oklch(), and color-mix() and paints them into DrawIR":
+        # @req REQ-BROWSER-HARDEN-CSS-NET-FONT
+        step("Verify oklab(), oklch(), and color-mix() parsing across srgb, oklab, and oklch spaces")
+        # Pure white & black in oklab / oklch
+        expect(parse_color_value_checked("oklab(1 0 0)") ?? 0u32).to_equal(0xFFFFFFFFu32)
+        expect(parse_color_value_checked("oklab(0% 0 0)") ?? 0u32).to_equal(0x000000FFu32)
+        expect(parse_color_value_checked("oklch(100% 0 0deg)") ?? 0u32).to_equal(0xFFFFFFFFu32)
+        expect(parse_color_value_checked("oklch(0 0 180 / 50%)") ?? 0u32).to_equal(0x00000080u32)
+        # Chromatic oklch color (teal-blue): must produce non-grey chromatic sRGB with full alpha
+        val teal = parse_color_value_checked("oklch(0.65 0.15 200deg)") ?? 0u32
+        expect((teal & 0xFFu32)).to_equal(255u32)
+        val teal_r = (teal >> 24) & 0xFFu32
+        val teal_g = (teal >> 16) & 0xFFu32
+        val teal_b = (teal >> 8) & 0xFFu32
+        expect(teal_g > teal_r).to_equal(true)
+        expect(teal_b > teal_r).to_equal(true)
+        # color-mix(in srgb, red 50%, blue 50%) -> #800080FF
+        val purple = parse_color_value_checked("color-mix(in srgb, #ff0000 50%, #0000ff)") ?? 0u32
+        expect(purple).to_equal(0x800080FFu32)
+        # Sum < 100% scales output alpha per CSS Color 5
+        val half_alpha = parse_color_value_checked("color-mix(in srgb, #ff0000 25%, #0000ff 25%)") ?? 0u32
+        expect((half_alpha & 0xFFu32)).to_equal(128u32)
+        # oklab & oklch interpolation spaces produce valid opaque colors
+        val ok_mix = parse_color_value_checked("color-mix(in oklch, oklch(0.7 0.15 240), white 20%)") ?? 0u32
+        expect((ok_mix & 0xFFu32)).to_equal(255u32)
+        expect(ok_mix != 0u32).to_equal(true)
+        # Invalid syntax returns None
+        expect(parse_color_value_checked("oklch(0.5, 0.1, 120)").is_none()).to_equal(true)
+        # End-to-end DrawIR rendering with oklch and color-mix
+        val html = """<!DOCTYPE html><html><head><style>
+.a { background-color: color-mix(in srgb, #ff0000 50%, #0000ff 50%); padding: 10px; }
+.b { background-color: oklch(0.65 0.15 200deg); padding: 10px; }
+</style></head><body><div class="a">Mix</div><div class="b">Oklch</div></body></html>"""
+        val ir = simple_web_layout_render_html_draw_ir_result(html, 320, 200)
+        var saw_purple = false
+        for batch in ir.composition.batches:
+            for cmd in batch.commands:
+                if cmd.color == 0xFF800080u32:
+                    saw_purple = true
+        expect(saw_purple).to_equal(true)
+
+    it "buckets :is() and :where() rules into specific buckets instead of fallback_rules":
+        # @req REQ-BROWSER-HARDEN-CSS-NET-FONT
+        step("Verify :is()/:where() bucketing eliminates fallback explosion while preserving cascade matches")
+        val css = """
+:where(.card, .panel) { background-color: #16a34a; }
+:is(h1, h2, h3) { color: #1d4ed8; }
+:where([data-cta], #hero) { background-color: #9333ea; }
+:is(.a, :nth-child(2)) { color: #dc2626; }
+"""
+        val html = "<!DOCTYPE html><html><head><style>" + css + "</style></head><body>" +
+            "<div class=\"panel\">Panel</div><div id=\"hero\">Hero</div><h2>Title</h2></body></html>"
+        val rules = extract_css(html)
+        val buckets = build_rule_buckets(rules)
+        # Only the 4th rule (:nth-child(2) branch is universal) belongs in fallback_rules
+        expect(buckets.fallback_rules.len()).to_equal(1)
+        expect(buckets.class_keys.len() >= 2).to_equal(true)
+        expect(buckets.tag_keys.len() >= 3).to_equal(true)
+        expect(buckets.id_keys.len() >= 1).to_equal(true)
+        expect(buckets.attr_keys.len() >= 1).to_equal(true)
+        val ir = simple_web_layout_render_html_draw_ir_result(html, 320, 200)
+        var saw_green = false
+        var saw_purple = false
+        for batch in ir.composition.batches:
+            for cmd in batch.commands:
+                if cmd.color == 0xFF16A34Au32:
+                    saw_green = true
+                if cmd.color == 0xFF9333EAu32:
+                    saw_purple = true
+        expect(saw_green).to_equal(true)
+        expect(saw_purple).to_equal(true)
