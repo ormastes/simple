@@ -4,8 +4,9 @@
 # Resolves clean, static TrueType UI sans & monospace fonts first (eliminating
 # variable-font default-master advance gaps), falling back cleanly to repo OFL fonts.
 
-use std.io_runtime.{env_get, file_exists}
+use std.io_runtime.{env_get, file_exists, file_read_bytes_at}
 use std.common.encoding.utf8.{text_codepoints, char_from_codepoint}
+use std.common.encoding.sfnt.{font_face_spec_path, font_face_spec_index, sfnt_is_ttc}
 use std.gc_async_mut.gpu.engine2d.engine.{
     Engine2D,
     engine2d_sfnt_resolve_path,
@@ -24,18 +25,238 @@ struct StudioMultiScriptFonts:
     cjk_hangul: text
     arabic: text
     devanagari: text
+    hangul: text = ""
+    cjk_jp: text = ""
+    cjk_sc: text = ""
+    cjk_tc: text = ""
 
 struct StudioCaretMetrics:
     baseline_y: i64
     caret_y: i64
     caret_h: i64
 
+val _STUDIO_TAG_GLYF: i64 = 0x676C7966
+val _STUDIO_TAG_LOCA: i64 = 0x6C6F6361
+val _STUDIO_TAG_FVAR: i64 = 0x66766172
+val _STUDIO_TAG_OS2: i64 = 0x4F532F32
+val _STUDIO_AXIS_WGHT: i64 = 0x77676874
+
 var _studio_adv_cache: Dict<text, i64> = {}
 var _studio_asc_cache: Dict<text, i64> = {}
 var _studio_desc_cache: Dict<text, i64> = {}
+var _studio_glyf_cache: Dict<text, bool> = {}
+var _studio_thin_cache: Dict<text, bool> = {}
 var _studio_ascii_adv_keys: [text] = []
 var _studio_ascii_adv_q16: [i64] = []
 var _studio_nonascii_adv_q16: Dict<text, i64> = {}
+
+fn _studio_u16_be(blob: [u8], off: i64) -> i64:
+    ((blob[off] as i64) << 8) | (blob[off + 1] as i64)
+
+fn _studio_u32_be(blob: [u8], off: i64) -> i64:
+    (((blob[off] as i64) << 24) |
+     ((blob[off + 1] as i64) << 16) |
+     ((blob[off + 2] as i64) << 8) |
+     (blob[off + 3] as i64))
+
+fn _studio_cache_glyf_result(font_path: text, result: bool) -> bool:
+    if _studio_glyf_cache.len() < 256:
+        _studio_glyf_cache[font_path] = result
+    result
+
+# reason: SFNT font path string and boolean glyf/loca presence predicate match Engine2D SFNT API
+@allow(primitive_api)
+pub fn studio_sfnt_has_glyf_table(font_path: text) -> bool:
+    if font_path == "":
+        return false
+    if _studio_glyf_cache.has(font_path):
+        return _studio_glyf_cache[font_path]
+    val raw_path = font_face_spec_path(font_path)
+    val face_idx = font_face_spec_index(font_path)
+    if raw_path == "" or face_idx < 0 or not file_exists(raw_path):
+        return _studio_cache_glyf_result(font_path, false)
+    val head = match file_read_bytes_at(raw_path, 0, 4096):
+        Some(b): b
+        None: return _studio_cache_glyf_result(font_path, false)
+    if head.len() < 12:
+        return _studio_cache_glyf_result(font_path, false)
+    var face_off: i64 = 0
+    if sfnt_is_ttc(head):
+        val num_fonts = _studio_u32_be(head, 8)
+        if num_fonts <= 0 or num_fonts > 4096 or face_idx >= num_fonts:
+            return _studio_cache_glyf_result(font_path, false)
+        val entry_off = 12 + face_idx * 4
+        if entry_off + 4 <= head.len():
+            face_off = _studio_u32_be(head, entry_off)
+        else:
+            val entry_bytes = match file_read_bytes_at(raw_path, entry_off, 4):
+                Some(b): b
+                None: return _studio_cache_glyf_result(font_path, false)
+            if entry_bytes.len() < 4:
+                return _studio_cache_glyf_result(font_path, false)
+            face_off = _studio_u32_be(entry_bytes, 0)
+        if face_off < 0:
+            return _studio_cache_glyf_result(font_path, false)
+    var version: i64 = 0
+    var num_tables: i64 = 0
+    if face_off + 12 <= head.len():
+        version = _studio_u32_be(head, face_off)
+        num_tables = _studio_u16_be(head, face_off + 4)
+    else:
+        val tbl_hdr = match file_read_bytes_at(raw_path, face_off, 12):
+            Some(b): b
+            None: return _studio_cache_glyf_result(font_path, false)
+        if tbl_hdr.len() < 12:
+            return _studio_cache_glyf_result(font_path, false)
+        version = _studio_u32_be(tbl_hdr, 0)
+        num_tables = _studio_u16_be(tbl_hdr, 4)
+    if (version != 0x00010000 and version != 0x4F54544F and
+        version != 0x74727565 and version != 0x74797031):
+        return _studio_cache_glyf_result(font_path, false)
+    if num_tables <= 0 or num_tables > 512:
+        return _studio_cache_glyf_result(font_path, false)
+    val dir_bytes_needed = num_tables * 16
+    var dir_buf: [u8] = []
+    var dir_base: i64 = 0
+    if face_off + 12 + dir_bytes_needed <= head.len():
+        dir_buf = head
+        dir_base = face_off + 12
+    else:
+        val loaded_dir = match file_read_bytes_at(raw_path, face_off + 12, dir_bytes_needed):
+            Some(b): b
+            None: return _studio_cache_glyf_result(font_path, false)
+        if loaded_dir.len() < dir_bytes_needed:
+            return _studio_cache_glyf_result(font_path, false)
+        dir_buf = loaded_dir
+        dir_base = 0
+    var has_glyf = false
+    var has_loca = false
+    var ti: i64 = 0
+    while ti < num_tables:
+        val tag = _studio_u32_be(dir_buf, dir_base + ti * 16)
+        if tag == _STUDIO_TAG_GLYF:
+            has_glyf = true
+        elif tag == _STUDIO_TAG_LOCA:
+            has_loca = true
+        if has_glyf and has_loca:
+            break
+        ti = ti + 1
+    _studio_cache_glyf_result(font_path, has_glyf and has_loca)
+
+fn _studio_cache_thin_result(font_path: text, result: bool) -> bool:
+    if _studio_thin_cache.len() < 256:
+        _studio_thin_cache[font_path] = result
+    result
+
+# reason: SFNT font path string and boolean weight-threshold predicate match Engine2D SFNT API
+@allow(primitive_api)
+pub fn studio_sfnt_default_weight_is_thin(font_path: text) -> bool:
+    """True when an SFNT face's default weight (fvar wght axis or OS/2 usWeightClass) is < 350 (Thin/ExtraLight/Light)."""
+    if font_path == "":
+        return false
+    if _studio_thin_cache.has(font_path):
+        return _studio_thin_cache[font_path]
+    val raw_path = font_face_spec_path(font_path)
+    val face_idx = font_face_spec_index(font_path)
+    if raw_path == "" or face_idx < 0 or not file_exists(raw_path):
+        return _studio_cache_thin_result(font_path, false)
+    val head = match file_read_bytes_at(raw_path, 0, 4096):
+        Some(b): b
+        None: return _studio_cache_thin_result(font_path, false)
+    if head.len() < 12:
+        return _studio_cache_thin_result(font_path, false)
+    var face_off: i64 = 0
+    if sfnt_is_ttc(head):
+        val num_fonts = _studio_u32_be(head, 8)
+        if num_fonts <= 0 or num_fonts > 4096 or face_idx >= num_fonts:
+            return _studio_cache_thin_result(font_path, false)
+        val entry_off = 12 + face_idx * 4
+        if entry_off + 4 <= head.len():
+            face_off = _studio_u32_be(head, entry_off)
+        else:
+            val eb = match file_read_bytes_at(raw_path, entry_off, 4):
+                Some(b): b
+                None: return _studio_cache_thin_result(font_path, false)
+            if eb.len() < 4:
+                return _studio_cache_thin_result(font_path, false)
+            face_off = _studio_u32_be(eb, 0)
+    var num_tables: i64 = 0
+    if face_off + 12 <= head.len():
+        num_tables = _studio_u16_be(head, face_off + 4)
+    else:
+        val hdr = match file_read_bytes_at(raw_path, face_off, 12):
+            Some(b): b
+            None: return _studio_cache_thin_result(font_path, false)
+        if hdr.len() < 12:
+            return _studio_cache_thin_result(font_path, false)
+        num_tables = _studio_u16_be(hdr, 4)
+    if num_tables <= 0 or num_tables > 512:
+        return _studio_cache_thin_result(font_path, false)
+    val dir_len = num_tables * 16
+    var dir_buf: [u8] = []
+    var dir_base: i64 = 0
+    if face_off + 12 + dir_len <= head.len():
+        dir_buf = head
+        dir_base = face_off + 12
+    else:
+        val ld = match file_read_bytes_at(raw_path, face_off + 12, dir_len):
+            Some(b): b
+            None: return _studio_cache_thin_result(font_path, false)
+        if ld.len() < dir_len:
+            return _studio_cache_thin_result(font_path, false)
+        dir_buf = ld
+        dir_base = 0
+    var fvar_off: i64 = -1
+    var fvar_len: i64 = 0
+    var os2_off: i64 = -1
+    var os2_len: i64 = 0
+    var ti: i64 = 0
+    while ti < num_tables:
+        val rec = dir_base + ti * 16
+        val tag = _studio_u32_be(dir_buf, rec)
+        if tag == _STUDIO_TAG_FVAR:
+            fvar_off = _studio_u32_be(dir_buf, rec + 8)
+            fvar_len = _studio_u32_be(dir_buf, rec + 12)
+        elif tag == _STUDIO_TAG_OS2:
+            os2_off = _studio_u32_be(dir_buf, rec + 8)
+            os2_len = _studio_u32_be(dir_buf, rec + 12)
+        ti = ti + 1
+    if fvar_off >= 0 and fvar_len >= 16:
+        val read_len = if fvar_len > 256: 256 else: fvar_len
+        match file_read_bytes_at(raw_path, fvar_off, read_len):
+            Some(fb):
+                if fb.len() >= 16:
+                    val axes_off = _studio_u16_be(fb, 4)
+                    val axis_count = _studio_u16_be(fb, 8)
+                    val axis_size = _studio_u16_be(fb, 10)
+                    if axis_size >= 20 and axis_count > 0 and axis_count <= 16:
+                        var ai: i64 = 0
+                        while ai < axis_count:
+                            val ao = axes_off + ai * axis_size
+                            if ao + 12 <= fb.len():
+                                val atag = _studio_u32_be(fb, ao)
+                                if atag == _STUDIO_AXIS_WGHT:
+                                    val def_int = _studio_u16_be(fb, ao + 8)
+                                    return _studio_cache_thin_result(font_path, def_int > 0 and def_int < 350)
+                            ai = ai + 1
+            None: ()
+    if os2_off >= 0 and os2_len >= 6:
+        match file_read_bytes_at(raw_path, os2_off, 8):
+            Some(ob):
+                if ob.len() >= 6:
+                    val wt = _studio_u16_be(ob, 4)
+                    return _studio_cache_thin_result(font_path, wt > 0 and wt < 350)
+            None: ()
+    _studio_cache_thin_result(font_path, false)
+
+fn _studio_first_regular_glyf_font(paths: [text]) -> text:
+    var i: i64 = 0
+    while i < paths.len():
+        val p = paths[i]
+        if p != "" and studio_sfnt_has_glyf_table(p) and not studio_sfnt_default_weight_is_thin(p):
+            return p
+        i = i + 1
+    ""
 
 fn _studio_cached_asc_desc(font_path: text, size_px: i64) -> (i64, i64):
     val k = "{font_path}|{size_px}"
@@ -98,8 +319,13 @@ fn _studio_ascii_slot_base(font_path: text, size_px: i64) -> i64:
         k = k + 1
     base
 
+fn _studio_is_zero_advance_cp(cp: i64) -> bool:
+    if (cp >= 0x0610 and cp <= 0x061A) or (cp >= 0x064B and cp <= 0x065F) or cp == 0x0670:
+        return true
+    cp == 0x200C or cp == 0x200D
+
 fn _studio_measure_cp_q16(cp: i64, font_path: text, size_px: i64) -> i64:
-    if cp < 32 or size_px <= 0:
+    if cp < 32 or size_px <= 0 or _studio_is_zero_advance_cp(cp):
         return 0
     if font_path != "":
         val ch = char_from_codepoint(cp)
@@ -122,6 +348,8 @@ fn _studio_ascii_adv_lookup(slot_base: i64, font_path: text, size_px: i64, cp: i
     _studio_measure_cp_q16(cp, font_path, size_px)
 
 fn _studio_cp_adv_q16(cp: i64, font_path: text, size_px: i64) -> i64:
+    if _studio_is_zero_advance_cp(cp):
+        return 0
     if cp >= 0 and cp < 128:
         val slot_base = _studio_ascii_slot_base(font_path, size_px)
         return _studio_ascii_adv_lookup(slot_base, font_path, size_px, cp)
@@ -192,8 +420,18 @@ fn _studio_resolve_asset(rel_path: text) -> text:
 fn _studio_first_existing(paths: [text]) -> text:
     var i: i64 = 0
     while i < paths.len():
-        if file_exists(paths[i]):
-            return paths[i]
+        val p = paths[i]
+        if p != "" and file_exists(font_face_spec_path(p)):
+            return p
+        i = i + 1
+    ""
+
+fn _studio_first_glyf_font(paths: [text]) -> text:
+    var i: i64 = 0
+    while i < paths.len():
+        val p = paths[i]
+        if p != "" and studio_sfnt_has_glyf_table(p):
+            return p
         i = i + 1
     ""
 
@@ -263,35 +501,110 @@ fn studio_draw_text_centered(
 
 fn studio_resolve_multiscript_fonts() -> StudioMultiScriptFonts:
     val base = studio_resolve_fonts()
+    val bundled_sc_static = _studio_resolve_asset("assets/fonts/google-fonts/ofl/notosanssc/NotoSansSC-Regular.ttf")
     val bundled_sc = _studio_resolve_asset("assets/fonts/google-fonts/ofl/notosanssc/NotoSansSC[wght].ttf")
-    val sys_cjk = _studio_first_existing([
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
-        "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+    val bundled_kr_var = _studio_resolve_asset("assets/fonts/google-fonts/ofl/notosanskr/NotoSansKR[wght].ttf")
+    val bundled_kr_static = _studio_resolve_asset("assets/fonts/google-fonts/ofl/notosanskr/NotoSansKR-Regular.ttf")
+    val bundled_kr = if bundled_kr_static != "": bundled_kr_static else: bundled_kr_var
+    val bundled_jp_var = _studio_resolve_asset("assets/fonts/google-fonts/ofl/notosansjp/NotoSansJP[wght].ttf")
+    val bundled_jp_static = _studio_resolve_asset("assets/fonts/google-fonts/ofl/notosansjp/NotoSansJP-Regular.ttf")
+    val bundled_jp = if bundled_jp_static != "": bundled_jp_static else: bundled_jp_var
+    val bundled_tc_var = _studio_resolve_asset("assets/fonts/google-fonts/ofl/notosanstc/NotoSansTC[wght].ttf")
+    val bundled_tc_static = _studio_resolve_asset("assets/fonts/google-fonts/ofl/notosanstc/NotoSansTC-Regular.ttf")
+    val bundled_tc = if bundled_tc_static != "": bundled_tc_static else: bundled_tc_var
+
+    val glyf_hangul = _studio_first_regular_glyf_font([
+        bundled_kr_static,
+        bundled_kr_var,
+        "/System/Library/Fonts/Supplemental/AppleGothic.ttf",
         "C:/Windows/Fonts/malgun.ttf",
-        "C:/Windows/Fonts/meiryo.ttc"
+        "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc#1",
+        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf"
     ])
-    val cjk = if sys_cjk != "": sys_cjk elif bundled_sc != "": bundled_sc else: base.ui_sans
+    val any_glyf_hangul = if glyf_hangul != "": glyf_hangul else: _studio_first_glyf_font([
+        bundled_kr,
+        "/System/Library/Fonts/Supplemental/AppleGothic.ttf",
+        "C:/Windows/Fonts/malgun.ttf",
+        "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc#1",
+        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf"
+    ])
+    val cff_hangul = _studio_first_existing([
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc#1",
+        "/System/Library/Fonts/AppleSDGothicNeo.ttc#0"
+    ])
+    val hangul = if any_glyf_hangul != "": any_glyf_hangul elif cff_hangul != "": cff_hangul elif bundled_sc != "": bundled_sc else: base.ui_sans
+
+    # Prefer Regular/Medium (wght >= 350) TrueType glyf CJK fonts first so CJK glyphs
+    # match Latin/Hangul/Arabic stroke weight and satisfy WCAG AAA (>= 7.0:1).
+    # Variable NotoSansSC[wght].ttf has a wght=100 (Thin) default master and serves as
+    # portable fallback when no Regular/Medium glyf CJK font is installed.
+    val reg_glyf_cjk = _studio_first_regular_glyf_font([
+        bundled_sc_static,
+        bundled_sc,
+        "/System/Library/Fonts/STHeiti Medium.ttc#0",
+        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+        "C:/Windows/Fonts/msyh.ttc#0",
+        "C:/Windows/Fonts/meiryo.ttc#0",
+        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc#0",
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc#0"
+    ])
+    val cjk_sc = if reg_glyf_cjk != "": reg_glyf_cjk elif bundled_sc != "" and studio_sfnt_has_glyf_table(bundled_sc): bundled_sc elif bundled_sc != "": bundled_sc elif hangul != "": hangul else: base.ui_sans
+    val reg_glyf_jp = _studio_first_regular_glyf_font([
+        bundled_jp_static,
+        bundled_jp_var,
+        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+        "/System/Library/Fonts/STHeiti Medium.ttc#0",
+        "C:/Windows/Fonts/meiryo.ttc#0",
+        "C:/Windows/Fonts/msgothic.ttc#0"
+    ])
+    val cjk_jp = if reg_glyf_jp != "": reg_glyf_jp elif cjk_sc != "": cjk_sc elif hangul != "": hangul else: base.ui_sans
+    val reg_glyf_tc = _studio_first_regular_glyf_font([
+        bundled_tc_static,
+        bundled_tc_var
+    ])
+    val cjk_tc = if reg_glyf_tc != "": reg_glyf_tc elif cjk_sc != "": cjk_sc elif hangul != "": hangul else: base.ui_sans
+
     val bundled_ar = _studio_resolve_asset("assets/fonts/google-fonts/ofl/notosansarabic/NotoSansArabic[wdth,wght].ttf")
-    val ar = if bundled_ar != "": bundled_ar else: base.ui_sans
+    val bundled_ar_naskh = _studio_resolve_asset("assets/fonts/google-fonts/ofl/notonaskharabic/NotoNaskhArabic[wght].ttf")
+    val ar = if bundled_ar != "": bundled_ar elif bundled_ar_naskh != "": bundled_ar_naskh else: base.ui_sans
+
     val bundled_dev = _studio_resolve_asset("assets/fonts/google-fonts/ofl/notosansdevanagari/NotoSansDevanagari[wdth,wght].ttf")
     val dev = if bundled_dev != "": bundled_dev else: base.ui_sans
     StudioMultiScriptFonts(
         ui_sans: base.ui_sans,
         code_mono: base.code_mono,
-        cjk_hangul: cjk,
+        cjk_hangul: hangul,
         arabic: ar,
-        devanagari: dev
+        devanagari: dev,
+        hangul: hangul,
+        cjk_jp: cjk_jp,
+        cjk_sc: cjk_sc,
+        cjk_tc: cjk_tc
     )
 
 fn studio_select_font_for_codepoint(cp: i64, fonts: StudioMultiScriptFonts) -> text:
-    if ((cp >= 0xAC00 and cp <= 0xD7A3) or
-        (cp >= 0x1100 and cp <= 0x11FF) or
+    if ((cp >= 0x1100 and cp <= 0x11FF) or
         (cp >= 0x3130 and cp <= 0x318F) or
-        (cp >= 0x3000 and cp <= 0x9FFF) or
-        (cp >= 0xF900 and cp <= 0xFAFF)):
-        return fonts.cjk_hangul
-    if (cp >= 0x0600 and cp <= 0x06FF) or (cp >= 0x0750 and cp <= 0x08FF):
+        (cp >= 0xA960 and cp <= 0xA97F) or
+        (cp >= 0xAC00 and cp <= 0xD7FF)):
+        return if fonts.hangul != "": fonts.hangul else: fonts.cjk_hangul
+    if ((cp >= 0x3040 and cp <= 0x30FF) or
+        (cp >= 0x31F0 and cp <= 0x31FF) or
+        (cp >= 0xFF65 and cp <= 0xFF9F)):
+        return if fonts.cjk_jp != "": fonts.cjk_jp elif fonts.cjk_sc != "": fonts.cjk_sc else: fonts.cjk_hangul
+    if ((cp >= 0x3000 and cp <= 0x303F) or
+        (cp >= 0x3400 and cp <= 0x9FFF) or
+        (cp >= 0xF900 and cp <= 0xFAFF) or
+        (cp >= 0xFF00 and cp <= 0xFF64) or
+        (cp >= 0xFFE0 and cp <= 0xFFEF) or
+        (cp >= 0x20000 and cp <= 0x2CEAF)):
+        return if fonts.cjk_sc != "": fonts.cjk_sc else: fonts.cjk_hangul
+    if ((cp >= 0x0600 and cp <= 0x06FF) or
+        (cp >= 0x0750 and cp <= 0x08FF) or
+        (cp >= 0xFB50 and cp <= 0xFDFF) or
+        (cp >= 0xFE70 and cp <= 0xFEFF)):
         return fonts.arabic
     if cp >= 0x0900 and cp <= 0x097F:
         return fonts.devanagari
@@ -416,6 +729,7 @@ fn studio_draw_multiscript_text_centered(
     studio_draw_multiscript_text(eng, fonts, tx, box_y, box_h, txt, color, size_px)
 
 export StudioFontPaths, StudioMultiScriptFonts, StudioCaretMetrics
+export studio_sfnt_has_glyf_table, studio_sfnt_default_weight_is_thin
 export studio_resolve_fonts, studio_resolve_multiscript_fonts, studio_select_font_for_codepoint
 export studio_text_width_px, studio_multiscript_text_width_px
 export studio_baseline_y, studio_caret_metrics, studio_prefix_advances_px, studio_caret_x_for_cp

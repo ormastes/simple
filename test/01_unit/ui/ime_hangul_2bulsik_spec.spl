@@ -1,0 +1,263 @@
+use std.spec.{describe, it, expect}
+use std.common.encoding.utf8.{char_from_codepoint}
+use std.nogc_sync_mut.ui.ime.hangul_2bulsik.{
+    HangulStepResult,
+    Hangul2BulsikAutomaton,
+    hangul_compose_syllable,
+    hangul_compat_choseong,
+    hangul_compat_jungseong,
+    hangul_combine_vowel,
+    hangul_split_vowel,
+    hangul_combine_final,
+    hangul_split_final,
+    hangul_normalize_nfd_to_nfc
+}
+use std.nogc_sync_mut.text_layout.text_line_break.{text_layout_grapheme_starts}
+use std.gui.entity.ime.{CompositionState, ImeComposition, ImeInputMode, ime_mode_label}
+
+fn _type_and_flush(keys: text) -> text:
+    var ime = Hangul2BulsikAutomaton.new()
+    val res = ime.feed_text(keys)
+    val tail = ime.flush()
+    res.committed + tail
+
+describe "Korean 2-Bulsik Hangul IME Automaton":
+    it "composes Unicode Hangul syllables via canonical S = 0xAC00 + (L*21 + V)*28 + T formula":
+        expect(hangul_compose_syllable(18, 0, 4)).to_equal("한")
+        expect(hangul_compose_syllable(0, 18, 8)).to_equal("글")
+        expect(hangul_compose_syllable(3, 0, 9)).to_equal("닭")
+        expect(hangul_compose_syllable(0, 0, 0)).to_equal("가")
+        expect(hangul_compose_syllable(18, 20, 27)).to_equal("힣")
+        expect(hangul_compose_syllable(-1, 0, 0)).to_equal("")
+        expect(hangul_compose_syllable(19, 0, 0)).to_equal("")
+
+    it "composes 'gksrmf' into '한글' keeping '글' in preedit until right-edge flush":
+        var ime = Hangul2BulsikAutomaton.new()
+        val s1 = ime.feed_key("g")
+        expect(s1.committed).to_equal("")
+        expect(s1.preedit).to_equal("ㅎ")
+        expect(s1.consumed).to_equal(true)
+
+        val s2 = ime.feed_key("k")
+        expect(s2.committed).to_equal("")
+        expect(s2.preedit).to_equal("하")
+
+        val s3 = ime.feed_key("s")
+        expect(s3.committed).to_equal("")
+        expect(s3.preedit).to_equal("한")
+
+        val s4 = ime.feed_key("r")
+        expect(s4.committed).to_equal("한")
+        expect(s4.preedit).to_equal("ㄱ")
+
+        val s5 = ime.feed_key("m")
+        expect(s5.committed).to_equal("")
+        expect(s5.preedit).to_equal("그")
+
+        val s6 = ime.feed_key("f")
+        expect(s6.committed).to_equal("")
+        expect(s6.preedit).to_equal("글")
+        expect(ime.is_composing()).to_equal(true)
+
+        val flushed = ime.flush()
+        expect(flushed).to_equal("글")
+        expect(ime.is_composing()).to_equal(false)
+        expect(ime.preedit()).to_equal("")
+        expect(s4.committed + flushed).to_equal("한글")
+
+    it "maps shifted non-double letters identically to lowercase keys":
+        # Non-double shifted consonants/vowels (G, K, S, M, F) behave identically to lowercase
+        expect(_type_and_flush("GKSrMF")).to_equal("한글")
+        # R IS a shifted double consonant (ㄲ)
+        expect(_type_and_flush("GKSRMF")).to_equal("한끌")
+        # Remaining non-double shifted keys: A(ㅁ), D(ㅇ), C(ㅊ), Z(ㅋ), X(ㅌ), V(ㅍ), I(ㅑ), J(ㅓ), U(ㅕ), H(ㅗ), Y(ㅛ), N(ㅜ), B(ㅠ), L(ㅣ)
+        expect(_type_and_flush("AIDJCUDHDYDNDB")).to_equal("먀어쳐오요우유")
+        expect(_type_and_flush("ZLXLVL")).to_equal("키티피")
+        # Shifted double consonants & shifted vowels produce their distinct jamo
+        expect(_type_and_flush("Rk")).to_equal("까")
+        expect(_type_and_flush("Ek")).to_equal("따")
+        expect(_type_and_flush("Qk")).to_equal("빠")
+        expect(_type_and_flush("Tk")).to_equal("싸")
+        expect(_type_and_flush("Wk")).to_equal("짜")
+        expect(_type_and_flush("dO")).to_equal("얘")
+        expect(_type_and_flush("dP")).to_equal("예")
+
+    it "composes all 7 compound vowels (겹모음) in syllables and as lone vowels":
+        expect(_type_and_flush("dhk")).to_equal("와")  # ㅗ+ㅏ -> ㅘ
+        expect(_type_and_flush("dho")).to_equal("왜")  # ㅗ+ㅐ -> ㅙ
+        expect(_type_and_flush("dhl")).to_equal("외")  # ㅗ+ㅣ -> ㅚ
+        expect(_type_and_flush("dnj")).to_equal("워")  # ㅜ+ㅓ -> ㅝ
+        expect(_type_and_flush("dnp")).to_equal("웨")  # ㅜ+ㅔ -> ㅞ
+        expect(_type_and_flush("dnl")).to_equal("위")  # ㅜ+ㅣ -> ㅟ
+        expect(_type_and_flush("dml")).to_equal("의")  # ㅡ+ㅣ -> ㅢ
+        # Lone compatibility vowels
+        expect(_type_and_flush("hk")).to_equal("ㅘ")
+        expect(_type_and_flush("ho")).to_equal("ㅙ")
+        expect(_type_and_flush("hl")).to_equal("ㅚ")
+        expect(_type_and_flush("nj")).to_equal("ㅝ")
+        expect(_type_and_flush("np")).to_equal("ㅞ")
+        expect(_type_and_flush("nl")).to_equal("ㅟ")
+        expect(_type_and_flush("ml")).to_equal("ㅢ")
+
+    it "composes all 11 compound finals (겹받침)":
+        expect(_type_and_flush("tkrt")).to_equal("삯")  # ㄱ+ㅅ -> ㄳ
+        expect(_type_and_flush("dksw")).to_equal("앉")  # ㄴ+ㅈ -> ㄵ
+        expect(_type_and_flush("dksg")).to_equal("않")  # ㄴ+ㅎ -> ㄶ
+        expect(_type_and_flush("ekfr")).to_equal("닭")  # ㄹ+ㄱ -> ㄺ
+        expect(_type_and_flush("tkfa")).to_equal("삶")  # ㄹ+ㅁ -> ㄻ
+        expect(_type_and_flush("skfq")).to_equal("낣")  # ㄹ+ㅂ -> ㄼ
+        expect(_type_and_flush("rhft")).to_equal("곬")  # ㄹ+ㅅ -> ㄽ
+        expect(_type_and_flush("gkfx")).to_equal("핥")  # ㄹ+ㅌ -> ㄾ
+        expect(_type_and_flush("dmfv")).to_equal("읊")  # ㄹ+ㅍ -> ㄿ
+        expect(_type_and_flush("dkfg")).to_equal("앓")  # ㄹ+ㅎ -> ㅀ
+        expect(_type_and_flush("rkqt")).to_equal("값")  # ㅂ+ㅅ -> ㅄ
+
+    it "commits L+V and starts new choseong for non-final double consonants ㄸ, ㅃ, ㅉ":
+        var ime = Hangul2BulsikAutomaton.new()
+        ime.feed_text("rk") # 가
+        val r_e = ime.feed_key("E") # ㄸ cannot be jongseong
+        expect(r_e.committed).to_equal("가")
+        expect(r_e.preedit).to_equal("ㄸ")
+        expect(r_e.consumed).to_equal(true)
+        val r_k = ime.feed_key("k")
+        expect(r_k.committed).to_equal("")
+        expect(r_k.preedit).to_equal("따")
+
+        expect(_type_and_flush("rkQk")).to_equal("가빠")
+        expect(_type_and_flush("rkWk")).to_equal("가짜")
+        expect(_type_and_flush("rkEk")).to_equal("가따")
+
+    it "performs single Dokkaebibul (도깨비불) split on jongseong + vowel":
+        var ime = Hangul2BulsikAutomaton.new()
+        ime.feed_text("gks") # 한
+        expect(ime.preedit()).to_equal("한")
+        val r = ime.feed_key("k") # + ㅏ
+        expect(r.committed).to_equal("하")
+        expect(r.preedit).to_equal("나")
+        expect(r.consumed).to_equal(true)
+        expect(r.committed + ime.flush()).to_equal("하나")
+
+    it "performs compound Dokkaebibul (도깨비불) split on compound jongseong + vowel":
+        var ime = Hangul2BulsikAutomaton.new()
+        ime.feed_text("ekfr") # 닭
+        expect(ime.preedit()).to_equal("닭")
+        val r = ime.feed_key("k") # + ㅏ
+        expect(r.committed).to_equal("달")
+        expect(r.preedit).to_equal("가")
+        expect(r.consumed).to_equal(true)
+        expect(r.committed + ime.flush()).to_equal("달가")
+
+    it "performs Jamo-by-Jamo Backspace peel-back from compound final to idle":
+        var ime = Hangul2BulsikAutomaton.new()
+        ime.feed_text("ekfr") # 닭
+        expect(ime.preedit()).to_equal("닭")
+
+        val b1 = ime.backspace()
+        expect(b1.consumed).to_equal(true)
+        expect(b1.preedit).to_equal("달")
+
+        val b2 = ime.backspace()
+        expect(b2.consumed).to_equal(true)
+        expect(b2.preedit).to_equal("다")
+
+        val b3 = ime.backspace()
+        expect(b3.consumed).to_equal(true)
+        expect(b3.preedit).to_equal("ㄷ")
+
+        val b4 = ime.backspace()
+        expect(b4.consumed).to_equal(true)
+        expect(b4.preedit).to_equal("")
+        expect(ime.is_composing()).to_equal(false)
+
+        # Idle backspace returns consumed: false so caller deletes previous committed syllable
+        val b5 = ime.backspace()
+        expect(b5.consumed).to_equal(false)
+        expect(b5.committed).to_equal("")
+        expect(b5.preedit).to_equal("")
+
+    it "performs Jamo-by-Jamo Backspace peel-back on compound vowels (과 -> 고 -> ㄱ -> empty)":
+        var ime = Hangul2BulsikAutomaton.new()
+        ime.feed_text("rhk") # 과
+        expect(ime.preedit()).to_equal("과")
+
+        val b1 = ime.backspace()
+        expect(b1.consumed).to_equal(true)
+        expect(b1.preedit).to_equal("고")
+
+        val b2 = ime.backspace()
+        expect(b2.consumed).to_equal(true)
+        expect(b2.preedit).to_equal("ㄱ")
+
+        val b3 = ime.backspace()
+        expect(b3.consumed).to_equal(true)
+        expect(b3.preedit).to_equal("")
+
+        val b4 = ime.backspace()
+        expect(b4.consumed).to_equal(false)
+
+    it "commits right-edge preedit cleanly on flush() and non-jamo space/punctuation":
+        # Explicit flush() before non-jamo space
+        var ime1 = Hangul2BulsikAutomaton.new()
+        val r1 = ime1.feed_text("gksrmf")
+        val flushed = ime1.flush()
+        expect(r1.committed + flushed).to_equal("한글")
+        val sp = ime1.feed_key(" ")
+        expect(sp.committed).to_equal("")
+        expect(sp.preedit).to_equal("")
+        expect(sp.consumed).to_equal(false)
+
+        # Direct non-jamo punctuation triggers right-edge flush and passes key through
+        var ime2 = Hangul2BulsikAutomaton.new()
+        val r2 = ime2.feed_text("gksrmf")
+        val dot = ime2.feed_key(".")
+        expect(dot.committed).to_equal("글")
+        expect(dot.preedit).to_equal("")
+        expect(dot.consumed).to_equal(false)
+        expect(ime2.is_composing()).to_equal(false)
+        expect(r2.committed + dot.committed + ".").to_equal("한글.")
+
+        # reset() clears without emitting
+        var ime3 = Hangul2BulsikAutomaton.new()
+        ime3.feed_text("gks")
+        ime3.reset()
+        expect(ime3.is_composing()).to_equal(false)
+        expect(ime3.preedit()).to_equal("")
+
+    it "normalizes NFD Conjoining Jamo sequences to NFC precomposed Hangul":
+        val nfd_han = char_from_codepoint(0x1112) + char_from_codepoint(0x1161) + char_from_codepoint(0x11AB)
+        expect(hangul_normalize_nfd_to_nfc(nfd_han)).to_equal("한")
+
+        val nfd_hangul = nfd_han + char_from_codepoint(0x1100) + char_from_codepoint(0x1173) + char_from_codepoint(0x11AF)
+        expect(hangul_normalize_nfd_to_nfc(nfd_hangul)).to_equal("한글")
+
+        # Mixed ASCII + NFD LV (no final) + precomposed LV + trailing T
+        val nfd_mixed = "hi " + char_from_codepoint(0x1100) + char_from_codepoint(0x1161) + "!"
+        expect(hangul_normalize_nfd_to_nfc(nfd_mixed)).to_equal("hi 가!")
+        val lv_plus_t = "가" + char_from_codepoint(0x11A8)
+        expect(hangul_normalize_nfd_to_nfc(lv_plus_t)).to_equal("각")
+
+    it "groups NFD Hangul Jamo sequences as single grapheme clusters via UAX #29 GB6-GB8":
+        # [0x1112, 0x1161, 0x11AB] = ᄒ + ᅡ + ᆫ ("한") -> single grapheme cluster [0]
+        expect(text_layout_grapheme_starts([0x1112, 0x1161, 0x11AB])).to_equal([0])
+        # Two NFD syllables "한글" -> starts at [0, 3]
+        expect(text_layout_grapheme_starts([0x1112, 0x1161, 0x11AB, 0x1100, 0x1173, 0x11AF])).to_equal([0, 3])
+        # GB7: LV (가 = 0xAC00) + T (ᆨ = 0x11A8) -> single cluster [0]
+        expect(text_layout_grapheme_starts([0xAC00, 0x11A8])).to_equal([0])
+        # GB8: LVT (각 = 0xAC01) + T (ᆨ = 0x11A8) -> single cluster [0]
+        expect(text_layout_grapheme_starts([0xAC01, 0x11A8])).to_equal([0])
+        # Two precomposed syllables (가, 각) -> separate clusters [0, 1]
+        expect(text_layout_grapheme_starts([0xAC00, 0xAC01])).to_equal([0, 1])
+
+    it "exposes ImeInputMode labels while keeping ImeComposition compatible":
+        expect(ime_mode_label(ImeInputMode.Off)).to_equal("EN")
+        expect(ime_mode_label(ImeInputMode.Korean2Bulsik)).to_equal("한")
+        expect(ime_mode_label(ImeInputMode.JapaneseRomaji)).to_equal("あ")
+        expect(ime_mode_label(ImeInputMode.ChinesePinyin)).to_equal("拼")
+        expect(ime_mode_label(ImeInputMode.ArabicKeyboard)).to_equal("عر")
+
+        var comp = ImeComposition.idle()
+        comp.start_composing()
+        comp.update("한", 1)
+        expect(comp.text_buffer).to_equal("한")
+        expect(comp.cursor_pos).to_equal(1)
+        comp.commit()

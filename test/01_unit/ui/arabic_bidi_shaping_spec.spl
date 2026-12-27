@@ -1,0 +1,335 @@
+# @cover src/lib/skia/feature/shaper/selected_complex.spl
+# @cover src/lib/nogc_sync_mut/ui/ime/arabic_bidi_shaper.spl
+"""
+# Arabic Contextual Shaping, UAX #9 BiDi & RTL Selection Unit Spec
+
+Verifies:
+- All 36 standard Arabic letters + 7 Persian/Urdu letters in selected_arabic_presentation_codepoint
+- All 4 mandatory Lam-Alef ligatures (isolated & final) in selected_arabic_lam_alef_ligature
+- Contextual shaping of "العربية" to exact Presentation Forms-B codepoints
+- Transparent zero-advance Harakat joining ("بِسْمِ") and Harakat-peeling / Lam-Alef un-ligaturing Backspace
+- UAX #9 BiDi visual reordering of mixed Arabic + digits + Latin ("السعر 125 USD")
+- Multi-rectangle split BiDi drag-selection highlights and pure-Arabic coalesced single rect
+- RTL hit-testing, caret X round-trip, and visual ArrowLeft / ArrowRight movement
+"""
+
+use std.spec.{describe, it, expect}
+use std.common.encoding.utf8.{text_codepoints}
+use std.skia.feature.shaper.selected_complex.{
+    selected_arabic_presentation_codepoint,
+    selected_arabic_lam_alef_ligature
+}
+use std.nogc_sync_mut.ui.studio_font_kit.{StudioMultiScriptFonts}
+use std.nogc_sync_mut.ui.ime.arabic_bidi_shaper.{
+    JOIN_NONE,
+    JOIN_RIGHT_ONLY,
+    JOIN_DUAL,
+    JOIN_TRANSPARENT,
+    arabic_is_harakat_cp,
+    arabic_joining_class,
+    arabic_shape_logical_cps,
+    arabic_shape_text,
+    studio_bidi_layout_line,
+    studio_bidi_hit_test_x,
+    studio_bidi_caret_x,
+    studio_bidi_selection_rects,
+    studio_bidi_visual_step,
+    studio_bidi_backspace_range
+}
+
+fn _test_fonts() -> StudioMultiScriptFonts:
+    # Deterministic fallback metrics: at size_px=20, each visible codepoint is 11px
+    StudioMultiScriptFonts(
+        ui_sans: "",
+        code_mono: "",
+        cjk_hangul: "",
+        arabic: "",
+        devanagari: ""
+    )
+
+describe "Arabic presentation codepoint table & Lam-Alef ligatures":
+
+    it "covers all 36 standard Arabic letters across isolated, initial, medial, and final forms":
+        # Non-joining Hamza (U+0621)
+        expect(selected_arabic_presentation_codepoint(0x0621u32, 0)).to_equal(0xFE80u32)
+        expect(selected_arabic_presentation_codepoint(0x0621u32, 3)).to_equal(0u32)
+
+        # Right-only Arabic letters (Iso=0, Fin=3; Init/Med=0)
+        expect(selected_arabic_presentation_codepoint(0x0622u32, 0)).to_equal(0xFE81u32)
+        expect(selected_arabic_presentation_codepoint(0x0622u32, 3)).to_equal(0xFE82u32)
+        expect(selected_arabic_presentation_codepoint(0x0623u32, 0)).to_equal(0xFE83u32)
+        expect(selected_arabic_presentation_codepoint(0x0623u32, 3)).to_equal(0xFE84u32)
+        expect(selected_arabic_presentation_codepoint(0x0624u32, 0)).to_equal(0xFE85u32)
+        expect(selected_arabic_presentation_codepoint(0x0624u32, 3)).to_equal(0xFE86u32)
+        expect(selected_arabic_presentation_codepoint(0x0625u32, 0)).to_equal(0xFE87u32)
+        expect(selected_arabic_presentation_codepoint(0x0625u32, 3)).to_equal(0xFE88u32)
+        expect(selected_arabic_presentation_codepoint(0x0627u32, 0)).to_equal(0xFE8Du32)
+        expect(selected_arabic_presentation_codepoint(0x0627u32, 3)).to_equal(0xFE8Eu32)
+        expect(selected_arabic_presentation_codepoint(0x0627u32, 1)).to_equal(0u32)
+        expect(selected_arabic_presentation_codepoint(0x0629u32, 0)).to_equal(0xFE93u32)
+        expect(selected_arabic_presentation_codepoint(0x0629u32, 3)).to_equal(0xFE94u32)
+        expect(selected_arabic_presentation_codepoint(0x062Fu32, 0)).to_equal(0xFEA9u32)
+        expect(selected_arabic_presentation_codepoint(0x062Fu32, 3)).to_equal(0xFEAAu32)
+        expect(selected_arabic_presentation_codepoint(0x0630u32, 0)).to_equal(0xFEABu32)
+        expect(selected_arabic_presentation_codepoint(0x0630u32, 3)).to_equal(0xFEACu32)
+        expect(selected_arabic_presentation_codepoint(0x0631u32, 0)).to_equal(0xFEADu32)
+        expect(selected_arabic_presentation_codepoint(0x0631u32, 3)).to_equal(0xFEAEu32)
+        expect(selected_arabic_presentation_codepoint(0x0632u32, 0)).to_equal(0xFEAFu32)
+        expect(selected_arabic_presentation_codepoint(0x0632u32, 3)).to_equal(0xFEB0u32)
+        expect(selected_arabic_presentation_codepoint(0x0648u32, 0)).to_equal(0xFEEDu32)
+        expect(selected_arabic_presentation_codepoint(0x0648u32, 3)).to_equal(0xFEEEu32)
+        expect(selected_arabic_presentation_codepoint(0x0649u32, 0)).to_equal(0xFEEFu32)
+        expect(selected_arabic_presentation_codepoint(0x0649u32, 3)).to_equal(0xFEF0u32)
+
+        # Dual-joining Arabic letters (Iso=0, Init=1, Med=2, Fin=3)
+        expect(selected_arabic_presentation_codepoint(0x0626u32, 0)).to_equal(0xFE89u32)
+        expect(selected_arabic_presentation_codepoint(0x0626u32, 1)).to_equal(0xFE8Bu32)
+        expect(selected_arabic_presentation_codepoint(0x0626u32, 2)).to_equal(0xFE8Cu32)
+        expect(selected_arabic_presentation_codepoint(0x0626u32, 3)).to_equal(0xFE8Au32)
+        expect(selected_arabic_presentation_codepoint(0x0628u32, 1)).to_equal(0xFE91u32)
+        expect(selected_arabic_presentation_codepoint(0x062Au32, 2)).to_equal(0xFE98u32)
+        expect(selected_arabic_presentation_codepoint(0x062Bu32, 3)).to_equal(0xFE9Au32)
+        expect(selected_arabic_presentation_codepoint(0x062Cu32, 1)).to_equal(0xFE9Fu32)
+        expect(selected_arabic_presentation_codepoint(0x062Du32, 2)).to_equal(0xFEA4u32)
+        expect(selected_arabic_presentation_codepoint(0x062Eu32, 3)).to_equal(0xFEA6u32)
+        expect(selected_arabic_presentation_codepoint(0x0633u32, 1)).to_equal(0xFEB3u32)
+        expect(selected_arabic_presentation_codepoint(0x0634u32, 2)).to_equal(0xFEB8u32)
+        expect(selected_arabic_presentation_codepoint(0x0635u32, 3)).to_equal(0xFEBAu32)
+        expect(selected_arabic_presentation_codepoint(0x0636u32, 0)).to_equal(0xFEBDu32)
+        expect(selected_arabic_presentation_codepoint(0x0637u32, 1)).to_equal(0xFEC3u32)
+        expect(selected_arabic_presentation_codepoint(0x0638u32, 2)).to_equal(0xFEC8u32)
+        expect(selected_arabic_presentation_codepoint(0x0639u32, 2)).to_equal(0xFECCu32)
+        expect(selected_arabic_presentation_codepoint(0x063Au32, 3)).to_equal(0xFECEu32)
+        expect(selected_arabic_presentation_codepoint(0x0641u32, 1)).to_equal(0xFED3u32)
+        expect(selected_arabic_presentation_codepoint(0x0642u32, 2)).to_equal(0xFED8u32)
+        expect(selected_arabic_presentation_codepoint(0x0643u32, 3)).to_equal(0xFEDAu32)
+        expect(selected_arabic_presentation_codepoint(0x0644u32, 1)).to_equal(0xFEDFu32)
+        expect(selected_arabic_presentation_codepoint(0x0645u32, 2)).to_equal(0xFEE4u32)
+        expect(selected_arabic_presentation_codepoint(0x0646u32, 3)).to_equal(0xFEE6u32)
+        expect(selected_arabic_presentation_codepoint(0x0647u32, 2)).to_equal(0xFEECu32)
+        expect(selected_arabic_presentation_codepoint(0x064Au32, 2)).to_equal(0xFEF4u32)
+
+    it "covers Persian and Urdu letters in Presentation Forms-A":
+        # Peh (پ U+067E)
+        expect(selected_arabic_presentation_codepoint(0x067Eu32, 0)).to_equal(0xFB56u32)
+        expect(selected_arabic_presentation_codepoint(0x067Eu32, 1)).to_equal(0xFB58u32)
+        expect(selected_arabic_presentation_codepoint(0x067Eu32, 2)).to_equal(0xFB59u32)
+        expect(selected_arabic_presentation_codepoint(0x067Eu32, 3)).to_equal(0xFB57u32)
+        # Tcheh (چ U+0686)
+        expect(selected_arabic_presentation_codepoint(0x0686u32, 0)).to_equal(0xFB7Au32)
+        expect(selected_arabic_presentation_codepoint(0x0686u32, 2)).to_equal(0xFB7Du32)
+        # Jeh/Zeh (ژ U+0698, right-only)
+        expect(selected_arabic_presentation_codepoint(0x0698u32, 0)).to_equal(0xFB8Au32)
+        expect(selected_arabic_presentation_codepoint(0x0698u32, 3)).to_equal(0xFB8Bu32)
+        expect(selected_arabic_presentation_codepoint(0x0698u32, 1)).to_equal(0u32)
+        # Keheh (ک U+06A9) & Gaf (گ U+06AF)
+        expect(selected_arabic_presentation_codepoint(0x06A9u32, 1)).to_equal(0xFB90u32)
+        expect(selected_arabic_presentation_codepoint(0x06AFu32, 0)).to_equal(0xFB92u32)
+        expect(selected_arabic_presentation_codepoint(0x06AFu32, 2)).to_equal(0xFB95u32)
+        # Farsi Yeh (ی U+06CC) & Yeh Barree (ے U+06D2)
+        expect(selected_arabic_presentation_codepoint(0x06CCu32, 0)).to_equal(0xFBFCu32)
+        expect(selected_arabic_presentation_codepoint(0x06CCu32, 1)).to_equal(0xFBFEu32)
+        expect(selected_arabic_presentation_codepoint(0x06CCu32, 2)).to_equal(0xFBFFu32)
+        expect(selected_arabic_presentation_codepoint(0x06CCu32, 3)).to_equal(0xFBFDu32)
+        expect(selected_arabic_presentation_codepoint(0x06D2u32, 0)).to_equal(0xFBAEu32)
+        expect(selected_arabic_presentation_codepoint(0x06D2u32, 3)).to_equal(0xFBAFu32)
+
+    it "maps all 4 mandatory Lam-Alef ligatures in isolated and final forms":
+        expect(selected_arabic_lam_alef_ligature(0x0622u32, false)).to_equal(0xFEF5u32)
+        expect(selected_arabic_lam_alef_ligature(0x0622u32, true)).to_equal(0xFEF6u32)
+        expect(selected_arabic_lam_alef_ligature(0x0623u32, false)).to_equal(0xFEF7u32)
+        expect(selected_arabic_lam_alef_ligature(0x0623u32, true)).to_equal(0xFEF8u32)
+        expect(selected_arabic_lam_alef_ligature(0x0625u32, false)).to_equal(0xFEF9u32)
+        expect(selected_arabic_lam_alef_ligature(0x0625u32, true)).to_equal(0xFEFAu32)
+        expect(selected_arabic_lam_alef_ligature(0x0627u32, false)).to_equal(0xFEFBu32)
+        expect(selected_arabic_lam_alef_ligature(0x0627u32, true)).to_equal(0xFEFCu32)
+
+describe "Arabic contextual shaping, Lam-Alef ligatures & Harakat transparency":
+
+    it "shapes العربية into exact Presentation Forms-B codepoints":
+        val cps = text_codepoints("العربية")
+        val (shaped, starts, ends) = arabic_shape_logical_cps(cps)
+        expect(shaped.len()).to_equal(7)
+        # Alef-Iso, Lam-Init, Ain-Med, Reh-Fin, Beh-Init, Yeh-Med, TehMarbuta-Fin
+        expect(shaped[0]).to_equal(0xFE8D)
+        expect(shaped[1]).to_equal(0xFEDF)
+        expect(shaped[2]).to_equal(0xFECC)
+        expect(shaped[3]).to_equal(0xFEAE)
+        expect(shaped[4]).to_equal(0xFE91)
+        expect(shaped[5]).to_equal(0xFEF4)
+        expect(shaped[6]).to_equal(0xFE94)
+        expect(starts[0]).to_equal(0)
+        expect(ends[6]).to_equal(7)
+        expect(text_codepoints(arabic_shape_text("العربية"))).to_equal(shaped)
+
+    it "forms all 4 mandatory Lam-Alef ligatures in both isolated and final positions":
+        # Isolated: لا لأ لإ لآ
+        val (s_la, st_la, en_la) = arabic_shape_logical_cps(text_codepoints("لا"))
+        expect(s_la).to_equal([0xFEFB])
+        expect(st_la).to_equal([0])
+        expect(en_la).to_equal([2])
+
+        val (s_la_ha, _, _) = arabic_shape_logical_cps(text_codepoints("لأ"))
+        expect(s_la_ha).to_equal([0xFEF7])
+
+        val (s_la_hb, _, _) = arabic_shape_logical_cps(text_codepoints("لإ"))
+        expect(s_la_hb).to_equal([0xFEF9])
+
+        val (s_la_m, _, _) = arabic_shape_logical_cps(text_codepoints("لآ"))
+        expect(s_la_m).to_equal([0xFEF5])
+
+        # Final (joined to preceding dual-joining Beh): بلا بلأ بلإ بلآ
+        val (s_bla, st_bla, en_bla) = arabic_shape_logical_cps(text_codepoints("بلا"))
+        expect(s_bla).to_equal([0xFE91, 0xFEFC])
+        expect(st_bla).to_equal([0, 1])
+        expect(en_bla).to_equal([1, 3])
+
+        val (s_bl_ha, _, _) = arabic_shape_logical_cps(text_codepoints("بلأ"))
+        expect(s_bl_ha).to_equal([0xFE91, 0xFEF8])
+
+        val (s_bl_hb, _, _) = arabic_shape_logical_cps(text_codepoints("بلإ"))
+        expect(s_bl_hb).to_equal([0xFE91, 0xFEFA])
+
+        val (s_bl_m, _, _) = arabic_shape_logical_cps(text_codepoints("بلآ"))
+        expect(s_bl_m).to_equal([0xFE91, 0xFEF6])
+
+    it "treats Harakat as transparent for joining and zero-advance in layout, and peels single codepoint on Backspace":
+        expect(arabic_is_harakat_cp(0x0650)).to_equal(true)
+        expect(arabic_is_harakat_cp(0x0652)).to_equal(true)
+        expect(arabic_is_harakat_cp(0x0628)).to_equal(false)
+        expect(arabic_joining_class(0x0650)).to_equal(JOIN_TRANSPARENT)
+        expect(arabic_joining_class(0x0628)).to_equal(JOIN_DUAL)
+        expect(arabic_joining_class(0x0627)).to_equal(JOIN_RIGHT_ONLY)
+        expect(arabic_joining_class(0x0621)).to_equal(JOIN_NONE)
+
+        # بِسْمِ = Beh + Kasra + Seen + Sukun + Meem + Kasra
+        val (shaped, _, _) = arabic_shape_logical_cps(text_codepoints("بِسْمِ"))
+        expect(shaped.len()).to_equal(6)
+        expect(shaped[0]).to_equal(0xFE91) # Beh-Init (joins across Kasra to Seen)
+        expect(shaped[1]).to_equal(0x0650) # Kasra preserved
+        expect(shaped[2]).to_equal(0xFEB4) # Seen-Med (joins across Kasra/Sukun)
+        expect(shaped[3]).to_equal(0x0652) # Sukun preserved
+        expect(shaped[4]).to_equal(0xFEE2) # Meem-Fin (joins across Sukun from Seen)
+        expect(shaped[5]).to_equal(0x0650) # Kasra preserved
+
+        # Zero-advance Harakat: 3 base letters at 11px each = 33px total
+        val fonts = _test_fonts()
+        val layout = studio_bidi_layout_line("بِسْمِ", fonts, 20)
+        expect(layout.para_is_rtl).to_equal(true)
+        expect(layout.clusters.len()).to_equal(3)
+        expect(layout.total_w_px).to_equal(33)
+
+        # Harakat-peeling & Lam-Alef un-ligaturing Backspace
+        val bs_harakat = studio_bidi_backspace_range("بِ", 2)
+        expect(bs_harakat.0).to_equal(1)
+        expect(bs_harakat.1).to_equal(2)
+        val bs_lig = studio_bidi_backspace_range("لا", 2)
+        expect(bs_lig.0).to_equal(1)
+        expect(bs_lig.1).to_equal(2)
+
+describe "UAX #9 BiDi layout, multi-rect selection & RTL hit-testing":
+
+    it "orders mixed Arabic + digits + Latin in UAX #9 visual order":
+        val fonts = _test_fonts()
+        val layout = studio_bidi_layout_line("السعر 125 USD", fonts, 20)
+        expect(layout.para_is_rtl).to_equal(true)
+        expect(layout.clusters.len()).to_equal(13)
+        # Leftmost run is LTR "USD" (logical 10, 11, 12)
+        expect(layout.clusters[0].shaped_text).to_equal("U")
+        expect(layout.clusters[0].is_rtl).to_equal(false)
+        expect(layout.clusters[1].shaped_text).to_equal("S")
+        expect(layout.clusters[2].shaped_text).to_equal("D")
+        # Middle run is LTR "125" (logical 6, 7, 8) after space(9)
+        expect(layout.clusters[4].shaped_text).to_equal("1")
+        expect(layout.clusters[4].is_rtl).to_equal(false)
+        expect(layout.clusters[5].shaped_text).to_equal("2")
+        expect(layout.clusters[6].shaped_text).to_equal("5")
+        # Rightmost run is RTL Arabic word "السعر" (logical 4 down to 0)
+        expect(layout.clusters[8].logical_start).to_equal(4)
+        expect(layout.clusters[8].is_rtl).to_equal(true)
+        expect(layout.clusters[12].logical_start).to_equal(0)
+        expect(layout.clusters[12].is_rtl).to_equal(true)
+
+    it "computes split multi-rect selection on BiDi boundary and single coalesced rect on pure Arabic":
+        val fonts = _test_fonts()
+        # Mixed BiDi line: logical [2, 11) selects part of Arabic + " 125 " + "U" (leaving "SD" unselected in between)
+        val mixed = studio_bidi_layout_line("السعر 125 USD", fonts, 20)
+        val split_rects = studio_bidi_selection_rects(mixed, 2, 11, 10)
+        expect(split_rects.len()).to_be_greater_than(1)
+        expect(split_rects[0].x0_px).to_equal(10)
+        expect(split_rects[0].x1_px).to_equal(21)
+        expect(split_rects[1].x0_px).to_be_greater_than(split_rects[0].x1_px)
+
+        # Pure Arabic line: logical [1, 5) coalesces into 1 contiguous rect
+        val pure_ar = studio_bidi_layout_line("العربية", fonts, 20)
+        val single_rects = studio_bidi_selection_rects(pure_ar, 1, 5, 10)
+        expect(single_rects.len()).to_equal(1)
+        expect(single_rects[0].x1_px - single_rects[0].x0_px).to_equal(44)
+
+    it "round-trips RTL hit-testing, caret X, and visual ArrowLeft/ArrowRight movement":
+        val fonts = _test_fonts()
+        val layout = studio_bidi_layout_line("عرب", fonts, 20)
+        val origin_x: i64 = 100
+        expect(layout.para_is_rtl).to_equal(true)
+        expect(layout.total_w_px).to_equal(33)
+
+        # Caret X goes from right (133) at logical 0 to left (100) at logical 3
+        val x0 = studio_bidi_caret_x(layout, 0, origin_x)
+        val x1 = studio_bidi_caret_x(layout, 1, origin_x)
+        val x2 = studio_bidi_caret_x(layout, 2, origin_x)
+        val x3 = studio_bidi_caret_x(layout, 3, origin_x)
+        expect(x0).to_equal(133)
+        expect(x1).to_equal(122)
+        expect(x2).to_equal(111)
+        expect(x3).to_equal(100)
+
+        # Round-trip caret X -> hit_test_x == original logical cp
+        expect(studio_bidi_hit_test_x(layout, x0, origin_x)).to_equal(0)
+        expect(studio_bidi_hit_test_x(layout, x1, origin_x)).to_equal(1)
+        expect(studio_bidi_hit_test_x(layout, x2, origin_x)).to_equal(2)
+        expect(studio_bidi_hit_test_x(layout, x3, origin_x)).to_equal(3)
+
+        # Visual ArrowLeft (dir_right=false) moves 0 -> 1 -> 2 -> 3 -> 3 on RTL
+        expect(studio_bidi_visual_step(layout, 0, false)).to_equal(1)
+        expect(studio_bidi_visual_step(layout, 1, false)).to_equal(2)
+        expect(studio_bidi_visual_step(layout, 2, false)).to_equal(3)
+        expect(studio_bidi_visual_step(layout, 3, false)).to_equal(3)
+
+        # Visual ArrowRight (dir_right=true) moves 3 -> 2 -> 1 -> 0 -> 0 on RTL
+        expect(studio_bidi_visual_step(layout, 3, true)).to_equal(2)
+        expect(studio_bidi_visual_step(layout, 2, true)).to_equal(1)
+        expect(studio_bidi_visual_step(layout, 1, true)).to_equal(0)
+        expect(studio_bidi_visual_step(layout, 0, true)).to_equal(0)
+
+    it "walks mixed RTL+LTR BiDi lines monotonically left and right without cursor traps or run-skips":
+        val fonts = _test_fonts()
+        val mixed = studio_bidi_layout_line("السعر 125 USD", fonts, 20)
+        expect(mixed.para_is_rtl).to_equal(true)
+        # Walk strictly left from logical 0 (rightmost X) all the way to X == 0 without trapping
+        var cp_l: i64 = 0
+        var prev_x = studio_bidi_caret_x(mixed, cp_l, 0)
+        var steps_l: i64 = 0
+        while prev_x > 0 and steps_l < 30:
+            val next_cp = studio_bidi_visual_step(mixed, cp_l, false)
+            val next_x = studio_bidi_caret_x(mixed, next_cp, 0)
+            expect(next_x).to_be_less_than(prev_x)
+            cp_l = next_cp
+            prev_x = next_x
+            steps_l = steps_l + 1
+        expect(prev_x).to_equal(0)
+        expect(steps_l).to_be_greater_than(9)
+
+        # Walk strictly right from leftmost position (X == 0) all the way back to rightmost X without trapping
+        var cp_r = cp_l
+        var prev_rx = studio_bidi_caret_x(mixed, cp_r, 0)
+        var steps_r: i64 = 0
+        while prev_rx < mixed.total_w_px and steps_r < 30:
+            val next_cp = studio_bidi_visual_step(mixed, cp_r, true)
+            val next_x = studio_bidi_caret_x(mixed, next_cp, 0)
+            expect(next_x).to_be_greater_than(prev_rx)
+            cp_r = next_cp
+            prev_rx = next_x
+            steps_r = steps_r + 1
+        expect(prev_rx).to_equal(mixed.total_w_px)
+        expect(cp_r).to_equal(0)
+        expect(steps_r).to_equal(steps_l)
