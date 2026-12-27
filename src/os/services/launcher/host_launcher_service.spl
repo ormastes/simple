@@ -1,0 +1,583 @@
+#![allow(primitive_api)]
+# Host-Target SimpleOS Launcher Service Adapter (`os.services.launcher.host_launcher_service`)
+#
+# Shares SimpleOS's exact launcher state machine, 15 seeded default apps, SCI
+# composition catalog projection, `SimpleAppLaunchV1` byte-arena wire consumer,
+# `primary_tool_artifact_gate`, `launcher_association_registry`, `launcher_identity`,
+# and `program_provider` on Host OS (macOS / Linux / Windows / *BSD) WITHOUT
+# pulling baremetal x86_64 kernel / VFS / raw syscall modules (`kernel_start`,
+# `x86_64.paging`, `port_io_owner`, `serial_println`, `nvfs` `spl_mutex_create`)
+# into Host WM builds, and WITHOUT adding cross-module sized-array boundaries to
+# baremetal Cranelift `launcher_registry.spl`.
+
+use os.services.launcher.program_provider.{
+    program_provider_launch_with_args,
+    program_provider_runs,
+    program_provider_kill,
+    program_provider_has_programs,
+    program_provider_turn,
+    program_provider_last_status
+}
+use os.services.launcher.launcher_identity.{
+    canonical_sys_app_identity
+}
+use os.services.launcher.launcher_association_registry.{
+    launcher_reset_association_projection_v1,
+    launcher_validate_association_projection_v1,
+    launcher_commit_association_projection_v1,
+    launcher_associations_authoritative_v1,
+    launcher_associated_app_projected_v1
+}
+use os.services.launcher.primary_tool_artifact_gate.{
+    primary_tool_path_requires_loader_authority_v1,
+    LAUNCHER_PRIMARY_TOOL_BLOCKED
+}
+use os.services.launcher.launcher_app_launch_wire.{
+    LauncherAppLaunchArenaV1,
+    LauncherAppLaunchViewV1,
+    encode_launcher_app_launch_v1,
+    decode_launcher_app_launch_v1
+}
+
+pub val MOD_META: u32 = 1
+pub val MOD_CTRL: u32 = 2
+pub val MOD_ALT: u32 = 4
+pub val MOD_SHIFT: u32 = 8
+val SIGTERM: i32 = 15
+
+pub val SCI_APP_LAUNCH_OK: i32 = 0
+pub val SCI_APP_LAUNCH_REQUEST_INVALID: i32 = 1
+pub val SCI_APP_LAUNCH_APP_UNKNOWN: i32 = 2
+pub val SCI_APP_LAUNCH_ARTIFACT_STALE: i32 = 3
+pub val SCI_APP_LAUNCH_ACTION_UNSUPPORTED: i32 = 4
+pub val SCI_APP_LAUNCH_MANIFEST_REJECTED: i32 = 5
+pub val SCI_APP_LAUNCH_SPAWN_FAILED: i32 = 7
+pub val SCI_APP_LAUNCH_IDENTITY_BIND_FAILED: i32 = 8
+
+pub class HostLauncherAppLaunchResultV1:
+    ok: bool
+    status: i32
+    code: text
+    app_id: text
+    pid: i64
+
+val MAX_APPS: u64 = 32
+val MAX_PROCESSES: u64 = 64
+
+var app_name: [text; 32] = [""; 32]
+var app_path: [text; 32] = [""; 32]
+var app_icon: [text; 32] = [""; 32]
+var app_shortcut_key: [u32; 32] = [0u32; 32]
+var app_shortcut_mod: [u32; 32] = [0u32; 32]
+var app_pid: [u64; 32] = [0u64; 32]
+var app_launch_state: [text; 32] = [""; 32]
+var app_window_count: [u64; 32] = [0u64; 32]
+var app_exit_code: [i32; 32] = [0; 32]
+var app_launch_count: [u64; 32] = [0u64; 32]
+var app_last_pid: [u64; 32] = [0u64; 32]
+var app_is_headless: [bool; 32] = [false; 32]
+var app_active: [bool; 32] = [false; 32]
+var app_count: u64 = 0
+
+var process_pid: [u64; 64] = [0u64; 64]
+var process_app_index: [i64; 64] = [-1; 64]
+var process_app_id: [text; 64] = [""; 64]
+var process_name: [text; 64] = [""; 64]
+var process_path: [text; 64] = [""; 64]
+var process_icon: [text; 64] = [""; 64]
+var process_state: [text; 64] = [""; 64]
+var process_exit_code: [i32; 64] = [0; 64]
+var process_window_count: [u64; 64] = [0u64; 64]
+var process_is_headless: [bool; 64] = [false; 64]
+var process_launch_seq: [u64; 64] = [0u64; 64]
+var process_signal_backed: [bool; 64] = [false; 64]
+var process_active: [bool; 64] = [false; 64]
+var process_count: u64 = 0
+var process_sequence: u64 = 1
+var launcher_last_launch_pid: u64 = 0
+
+var composition_owned_name_v1: [text; 32] = [""; 32]
+var composition_owned_id_v1: [text; 32] = [""; 32]
+var composition_owned_name_count_v1: u64 = 0
+var composition_projection_active_v1: bool = false
+
+fn _canonical_app_identity(path: text) -> text:
+    val sys_app = canonical_sys_app_identity(path)
+    if sys_app != "":
+        return sys_app
+    path
+
+fn _app_index_by_name(name: text) -> i64:
+    var i: u64 = 0
+    while i < app_count:
+        if app_name[i] == name:
+            return i.to_i64()
+        i = i + 1
+    -1
+
+fn _app_index_by_path(path: text) -> i64:
+    var i: u64 = 0
+    while i < app_count:
+        if app_path[i] == path or _canonical_app_identity(app_path[i]) == _canonical_app_identity(path):
+            return i.to_i64()
+        i = i + 1
+    -1
+
+fn _app_index_by_pid(pid: u64) -> i64:
+    var i: u64 = 0
+    while i < app_count:
+        if app_pid[i] == pid:
+            return i.to_i64()
+        i = i + 1
+    -1
+
+fn _process_index_by_pid(pid: u64) -> i64:
+    var i: u64 = 0
+    while i < MAX_PROCESSES:
+        if process_pid[i] == pid:
+            return i.to_i64()
+        i = i + 1
+    -1
+
+fn _is_running_state(state: text) -> bool:
+    state == "running" or state == "launching" or state == "terminating"
+
+fn _classify_final_state(previous_state: text, exit_code: i32) -> text:
+    if previous_state == "terminating":
+        return "terminated"
+    if exit_code == 0 or exit_code == -1:
+        return "exited"
+    "crashed"
+
+fn _sync_app_slot(slot: u64, pid: u64, state: text, exit_code: i32, window_count: u64, is_headless: bool):
+    if slot >= app_count:
+        return
+    app_pid[slot] = pid
+    app_launch_state[slot] = state
+    app_exit_code[slot] = exit_code
+    app_window_count[slot] = window_count
+    app_is_headless[slot] = is_headless
+    if state == "running":
+        app_last_pid[slot] = pid
+
+fn _record_process(pid: u64, app_index: i64, path_override: text, state: text, exit_code: i32, window_count: u64, is_headless: bool) -> bool:
+    var existing = _process_index_by_pid(pid)
+    if existing >= 0 and not _is_running_state(process_state[existing.to_u64()]) and _is_running_state(state):
+        existing = -1
+    var name = ""
+    var path = path_override
+    var icon = ""
+    if app_index >= 0:
+        val app_slot = app_index.to_u64()
+        if app_slot < app_count:
+            name = app_name[app_slot]
+            if path == "":
+                path = app_path[app_slot]
+            icon = app_icon[app_slot]
+            if app_pid[app_slot] == pid or app_pid[app_slot] == 0:
+                _sync_app_slot(app_slot, pid, state, exit_code, window_count, is_headless)
+    val canonical_id = _canonical_app_identity(path)
+    if existing >= 0:
+        val slot = existing.to_u64()
+        process_app_index[slot] = app_index
+        process_app_id[slot] = canonical_id
+        process_name[slot] = name
+        process_path[slot] = path
+        process_icon[slot] = icon
+        process_state[slot] = state
+        process_exit_code[slot] = exit_code
+        process_window_count[slot] = window_count
+        process_is_headless[slot] = is_headless
+        process_signal_backed[slot] = true
+        process_active[slot] = _is_running_state(state)
+        return true
+    if process_count >= MAX_PROCESSES:
+        return false
+    process_pid[process_count] = pid
+    process_app_index[process_count] = app_index
+    process_app_id[process_count] = canonical_id
+    process_name[process_count] = name
+    process_path[process_count] = path
+    process_icon[process_count] = icon
+    process_state[process_count] = state
+    process_exit_code[process_count] = exit_code
+    process_window_count[process_count] = window_count
+    process_is_headless[process_count] = is_headless
+    process_launch_seq[process_count] = process_sequence
+    process_signal_backed[process_count] = true
+    process_active[process_count] = _is_running_state(state)
+    process_sequence = process_sequence + 1
+    process_count = process_count + 1
+    true
+
+fn _seed_default_app(name: text, path: text, icon: text, key: u32, modifiers: u32):
+    if app_count >= MAX_APPS:
+        return
+    val slot = app_count
+    app_name[slot] = name
+    app_path[slot] = path
+    app_icon[slot] = icon
+    app_shortcut_key[slot] = key
+    app_shortcut_mod[slot] = modifiers
+    app_pid[slot] = 0
+    app_launch_state[slot] = "idle"
+    app_window_count[slot] = 0
+    app_exit_code[slot] = 0
+    app_launch_count[slot] = 0
+    app_last_pid[slot] = 0
+    app_is_headless[slot] = false
+    app_active[slot] = true
+    app_count = app_count + 1
+
+pub fn launcher_reset_composition_policy_v1():
+    var i: u64 = 0
+    while i < MAX_APPS:
+        composition_owned_name_v1[i] = ""
+        composition_owned_id_v1[i] = ""
+        i = i + 1
+    composition_owned_name_count_v1 = 0
+    composition_projection_active_v1 = false
+    launcher_reset_association_projection_v1()
+
+pub fn launcher_init():
+    """Initialize launcher registry with SimpleOS's 15 canonical default apps."""
+    var i: u64 = 0
+    while i < MAX_APPS:
+        app_name[i] = ""
+        app_path[i] = ""
+        app_icon[i] = ""
+        app_shortcut_key[i] = 0
+        app_shortcut_mod[i] = 0
+        app_pid[i] = 0
+        app_launch_state[i] = "idle"
+        app_window_count[i] = 0
+        app_exit_code[i] = 0
+        app_launch_count[i] = 0
+        app_last_pid[i] = 0
+        app_is_headless[i] = false
+        app_active[i] = false
+        i = i + 1
+    app_count = 0
+
+    var p: u64 = 0
+    while p < MAX_PROCESSES:
+        process_pid[p] = 0
+        process_app_index[p] = -1
+        process_app_id[p] = ""
+        process_name[p] = ""
+        process_path[p] = ""
+        process_icon[p] = ""
+        process_state[p] = ""
+        process_exit_code[p] = 0
+        process_window_count[p] = 0
+        process_is_headless[p] = false
+        process_launch_seq[p] = 0
+        process_signal_backed[p] = false
+        process_active[p] = false
+        p = p + 1
+    process_count = 0
+    process_sequence = 1
+    launcher_last_launch_pid = 0
+    launcher_reset_composition_policy_v1()
+
+    _seed_default_app("Hello World", "/sys/apps/hello_world.smf", "H", 0x48, MOD_META)
+    _seed_default_app("Calculator", "/sys/apps/calculator.smf", "=", 0x41, MOD_META | MOD_SHIFT)
+    _seed_default_app("Clock", "/sys/apps/clock.smf", "T", 0x59, MOD_META | MOD_SHIFT)
+    _seed_default_app("Finder", "/sys/apps/file_explorer.smf", "F", 0x46, MOD_META)
+    _seed_default_app("Terminal", "/sys/apps/shell.smf", ">", 0x54, MOD_META)
+    _seed_default_app("Browser Demo", "/sys/apps/browser_demo.smf", "B", 0x42, MOD_META)
+    _seed_default_app("Editor", "/sys/apps/editor.smf", "E", 0x45, MOD_META)
+    _seed_default_app("Simple Browser", "/sys/apps/simple_browser.smf", "W", 0x57, MOD_META)
+    _seed_default_app("Simple Compiler", "/sys/apps/simple_compiler.smf", "C", 0x43, MOD_META)
+    _seed_default_app("Simple Interpreter", "/sys/apps/simple_interpreter.smf", "I", 0x49, MOD_META)
+    _seed_default_app("Simple Loader", "/sys/apps/simple_loader.smf", "O", 0x4F, MOD_META)
+    _seed_default_app("Simple", "/sys/apps/simple.smf", "S", 0x53, MOD_META)
+    _seed_default_app("LLVM", "/sys/apps/llvm.smf", "L", 0x4C, MOD_META)
+    _seed_default_app("Clang", "/sys/apps/clang.smf", "K", 0x47, MOD_META)
+    _seed_default_app("Rust", "/sys/apps/rust.smf", "R", 0x52, MOD_META)
+
+pub fn launcher_register(name: text, path: text, icon: text, key: u32, modifiers: u32) -> bool:
+    val existing = _app_index_by_name(name)
+    if existing >= 0:
+        val slot = existing.to_u64()
+        app_name[slot] = name
+        app_path[slot] = path
+        app_icon[slot] = icon
+        app_shortcut_key[slot] = key
+        app_shortcut_mod[slot] = modifiers
+        app_active[slot] = true
+        return true
+    if app_count >= MAX_APPS:
+        return false
+    _seed_default_app(name, path, icon, key, modifiers)
+    true
+
+pub fn launcher_find_by_name(name: text) -> i64:
+    _app_index_by_name(name)
+
+pub fn launcher_launch_path_with_args(path: text, args: [text]) -> i64:
+    if path == "":
+        return -1
+    if primary_tool_path_requires_loader_authority_v1(path):
+        return -(LAUNCHER_PRIMARY_TOOL_BLOCKED as i64)
+    val pid_result = program_provider_launch_with_args(path, args)
+    if pid_result < 0:
+        val fidx = _app_index_by_path(path)
+        if fidx >= 0:
+            app_launch_state[fidx.to_u64()] = "failed"
+            app_exit_code[fidx.to_u64()] = pid_result.to_i32()
+        return pid_result
+    val pid = pid_result.to_u64()
+    launcher_last_launch_pid = pid
+    val app_idx = _app_index_by_path(path)
+    if app_idx >= 0:
+        val slot = app_idx.to_u64()
+        app_launch_count[slot] = app_launch_count[slot] + 1
+        app_last_pid[slot] = pid
+        _sync_app_slot(slot, pid, "running", 0, 0, true)
+        val _rec = _record_process(pid, app_idx, app_path[slot], "running", 0, 0, true)
+        return pid_result
+    val _det = _record_process(pid, -1, path, "running", 0, 0, true)
+    pid_result
+
+pub fn launcher_launch(name: text) -> i64:
+    val idx = _app_index_by_name(name)
+    if idx < 0:
+        return -1
+    launcher_launch_path_with_args(app_path[idx.to_u64()], [])
+
+pub fn launcher_bind_process_app_id_v1(pid: u64, app_id: text) -> bool:
+    if pid == 0u64 or app_id == "":
+        return false
+    val idx = _process_index_by_pid(pid)
+    if idx < 0:
+        return false
+    process_app_id[idx.to_u64()] = app_id
+    true
+
+fn _catalog_name_in_list_v1(names: [text], end: i64, name: text) -> bool:
+    var i = 0
+    while i < end:
+        if names[i] == name:
+            return true
+        i = i + 1
+    false
+
+fn _composition_name_owned_v1(name: text) -> bool:
+    var i: u64 = 0
+    while i < composition_owned_name_count_v1:
+        if composition_owned_name_v1[i] == name:
+            return true
+        i = i + 1
+    false
+
+pub fn launcher_composition_app_slot_v1(app_id: text) -> i64:
+    if not composition_projection_active_v1:
+        return -1
+    var i: u64 = 0
+    while i < composition_owned_name_count_v1:
+        if composition_owned_id_v1[i] == app_id:
+            return _app_index_by_name(composition_owned_name_v1[i])
+        i = i + 1
+    -1
+
+pub fn launcher_replace_composition_catalog_v1(
+    ids: [text],
+    names: [text],
+    paths: [text],
+    icons: [text],
+    shortcut_keys: [u32],
+    shortcut_modifiers: [u32],
+    association_keys: [text],
+    association_paths: [text]
+) -> text:
+    if (ids.len() != names.len() or names.len() != paths.len() or
+        names.len() != icons.len() or names.len() != shortcut_keys.len() or
+        names.len() != shortcut_modifiers.len()):
+        return "SCI_LAUNCHER_RECORD"
+    if names.len().to_u64() > MAX_APPS:
+        return "SCI_LAUNCHER_CAPACITY"
+    val assoc_code = launcher_validate_association_projection_v1(association_keys, association_paths, paths)
+    if assoc_code != "SCI_LAUNCHER_OK":
+        return assoc_code
+    var ni = 0
+    while ni < names.len():
+        if ids[ni] == "" or names[ni] == "" or paths[ni] == "":
+            return "SCI_LAUNCHER_RECORD"
+        if _catalog_name_in_list_v1(ids, ni, ids[ni]):
+            return "SCI_LAUNCHER_DUPLICATE_ID"
+        if _catalog_name_in_list_v1(names, ni, names[ni]):
+            return "SCI_LAUNCHER_DUPLICATE_NAME"
+        ni = ni + 1
+    var scan: u64 = 0
+    while scan < app_count:
+        val cand = app_name[scan]
+        if not _composition_name_owned_v1(cand):
+            if _catalog_name_in_list_v1(names, names.len(), cand):
+                return "SCI_LAUNCHER_DUPLICATE_NAME"
+        scan = scan + 1
+    var k = 0
+    while k < names.len():
+        val _r = launcher_register(names[k], paths[k], icons[k], shortcut_keys[k], shortcut_modifiers[k])
+        composition_owned_id_v1[k.to_u64()] = ids[k]
+        composition_owned_name_v1[k.to_u64()] = names[k]
+        k = k + 1
+    composition_owned_name_count_v1 = names.len().to_u64()
+    composition_projection_active_v1 = true
+    launcher_commit_association_projection_v1(association_keys, association_paths)
+    "SCI_LAUNCHER_OK"
+
+pub fn launcher_dispatch_composition_app_v1(app_id: text, args: [text]) -> HostLauncherAppLaunchResultV1:
+    if not composition_projection_active_v1:
+        return HostLauncherAppLaunchResultV1(ok: false, status: SCI_APP_LAUNCH_REQUEST_INVALID, code: "SCI_APP_LAUNCH_COMPOSITION_REQUIRED", app_id: app_id, pid: -1)
+    val slot = launcher_composition_app_slot_v1(app_id)
+    if slot < 0:
+        return HostLauncherAppLaunchResultV1(ok: false, status: SCI_APP_LAUNCH_APP_UNKNOWN, code: "SCI_APP_LAUNCH_APP_UNKNOWN", app_id: app_id, pid: -1)
+    val artifact_path = app_path[slot.to_u64()]
+    val arena: LauncherAppLaunchArenaV1 = encode_launcher_app_launch_v1(app_id, artifact_path, "launch", args, [])
+    if not arena.ok:
+        return HostLauncherAppLaunchResultV1(ok: false, status: SCI_APP_LAUNCH_REQUEST_INVALID, code: arena.diagnostic, app_id: app_id, pid: -1)
+    val decoded: LauncherAppLaunchViewV1 = decode_launcher_app_launch_v1(arena.bytes)
+    if not decoded.ok or decoded.action_id != "launch":
+        return HostLauncherAppLaunchResultV1(ok: false, status: SCI_APP_LAUNCH_ACTION_UNSUPPORTED, code: "SCI_APP_LAUNCH_REQUEST_INVALID", app_id: app_id, pid: -1)
+    if decoded.artifact_id != artifact_path:
+        return HostLauncherAppLaunchResultV1(ok: false, status: SCI_APP_LAUNCH_ARTIFACT_STALE, code: "SCI_APP_LAUNCH_ARTIFACT_STALE", app_id: app_id, pid: -1)
+    if not artifact_path.starts_with("/sys/apps/") or not artifact_path.ends_with(".smf"):
+        return HostLauncherAppLaunchResultV1(ok: false, status: SCI_APP_LAUNCH_MANIFEST_REJECTED, code: "SCI_APP_LAUNCH_RECIPE_SCOPE_REJECTED", app_id: app_id, pid: -1)
+    val pid = launcher_launch_path_with_args(decoded.artifact_id, decoded.args)
+    if pid < 0:
+        return HostLauncherAppLaunchResultV1(ok: false, status: SCI_APP_LAUNCH_SPAWN_FAILED, code: "SCI_APP_LAUNCH_SPAWN_FAILED", app_id: app_id, pid: -1)
+    if not launcher_bind_process_app_id_v1(pid.to_u64(), decoded.app_id):
+        return HostLauncherAppLaunchResultV1(ok: false, status: SCI_APP_LAUNCH_IDENTITY_BIND_FAILED, code: "SCI_APP_LAUNCH_PROCESS_IDENTITY_BIND_FAILED", app_id: app_id, pid: pid)
+    HostLauncherAppLaunchResultV1(ok: true, status: SCI_APP_LAUNCH_OK, code: "SCI_APP_LAUNCH_OK", app_id: decoded.app_id, pid: pid)
+
+pub fn launcher_mark_exited_with_code(pid: u64, exit_code: i32):
+    var final_state = if exit_code == -1: "exited" else: "crashed"
+    val process_idx = _process_index_by_pid(pid)
+    if process_idx >= 0:
+        val pslot = process_idx.to_u64()
+        final_state = _classify_final_state(process_state[pslot], exit_code)
+        process_state[pslot] = final_state
+        process_exit_code[pslot] = exit_code
+        process_window_count[pslot] = 0
+        process_is_headless[pslot] = true
+        process_active[pslot] = false
+    val app_idx = _app_index_by_pid(pid)
+    if app_idx >= 0:
+        val slot = app_idx.to_u64()
+        app_pid[slot] = 0
+        app_launch_state[slot] = final_state
+        app_exit_code[slot] = exit_code
+        app_window_count[slot] = 0
+        app_is_headless[slot] = false
+
+pub fn launcher_terminate(pid: u64) -> bool:
+    val process_idx = _process_index_by_pid(pid)
+    if process_idx < 0:
+        return false
+    val pslot = process_idx.to_u64()
+    if not _is_running_state(process_state[pslot]):
+        return false
+    process_state[pslot] = "terminating"
+    val app_idx = _app_index_by_pid(pid)
+    if app_idx >= 0:
+        app_launch_state[app_idx.to_u64()] = "terminating"
+    val _killed = program_provider_kill(pid, SIGTERM)
+    launcher_mark_exited_with_code(pid, 0)
+    true
+
+pub fn launcher_note_task_probe(pid: u64, alive: bool, exit_code: i32):
+    if alive:
+        return
+    val process_idx = _process_index_by_pid(pid)
+    if process_idx < 0:
+        return
+    if not _is_running_state(process_state[process_idx.to_u64()]):
+        return
+    launcher_mark_exited_with_code(pid, exit_code)
+
+pub fn launcher_poll_processes():
+    var max_turns: i64 = 0
+    while program_provider_has_programs() and max_turns < 64:
+        val ended_pid = program_provider_turn()
+        max_turns = max_turns + 1
+        if ended_pid > 0u64:
+            val exit_st = program_provider_last_status().to_i32()
+            launcher_note_task_probe(ended_pid, false, exit_st)
+        else:
+            break
+
+pub fn launcher_note_window_opened(pid: u64):
+    val process_idx = _process_index_by_pid(pid)
+    if process_idx >= 0:
+        val pslot = process_idx.to_u64()
+        process_window_count[pslot] = process_window_count[pslot] + 1
+        process_is_headless[pslot] = false
+        if process_state[pslot] == "running":
+            process_active[pslot] = true
+    val app_idx = _app_index_by_pid(pid)
+    if app_idx >= 0:
+        val aslot = app_idx.to_u64()
+        app_window_count[aslot] = app_window_count[aslot] + 1
+        app_is_headless[aslot] = false
+
+pub fn launcher_note_window_closed(pid: u64):
+    val process_idx = _process_index_by_pid(pid)
+    if process_idx >= 0:
+        val pslot = process_idx.to_u64()
+        if process_window_count[pslot] > 0:
+            process_window_count[pslot] = process_window_count[pslot] - 1
+        process_is_headless[pslot] = process_window_count[pslot] == 0
+    val app_idx = _app_index_by_pid(pid)
+    if app_idx >= 0:
+        val aslot = app_idx.to_u64()
+        if app_window_count[aslot] > 0:
+            app_window_count[aslot] = app_window_count[aslot] - 1
+        app_is_headless[aslot] = app_window_count[aslot] == 0
+
+pub fn launcher_get_app_count() -> i64:
+    app_count.to_i64()
+
+pub fn launcher_get_running_app_count() -> i64:
+    var count: i64 = 0
+    var i: u64 = 0
+    while i < app_count:
+        if app_pid[i] > 0:
+            count = count + 1
+        i = i + 1
+    count
+
+pub fn launcher_get_pid(idx: u64) -> u64:
+    if idx >= app_count:
+        return 0
+    app_pid[idx]
+
+pub fn launcher_get_app_window_count(idx: u64) -> u64:
+    if idx >= app_count:
+        return 0
+    app_window_count[idx]
+
+pub fn launcher_get_process_app_id_for_pid(pid: u64) -> text:
+    var slot: u64 = 0
+    while slot < MAX_PROCESSES:
+        if process_pid[slot] == pid:
+            if process_app_id[slot] != "":
+                return process_app_id[slot]
+            if process_path[slot] != "":
+                return _canonical_app_identity(process_path[slot])
+        slot = slot + 1
+    val app_idx = _app_index_by_pid(pid)
+    if app_idx < 0:
+        return ""
+    _canonical_app_identity(app_path[app_idx.to_u64()])
+
+pub fn launcher_associated_app_for_path(path: text) -> text:
+    if launcher_associations_authoritative_v1():
+        return launcher_associated_app_projected_v1(path)
+    if path.ends_with(".html") or path.ends_with(".htm") or path.ends_with(".url"):
+        return "/sys/apps/simple_browser"
+    if path.ends_with(".txt") or path.ends_with(".md") or path.ends_with(".log") or path.ends_with(".sdn") or path.ends_with(".spl"):
+        return "/sys/apps/editor"
+    if path.ends_with(".png") or path.ends_with(".jpg") or path.ends_with(".jpeg") or path.ends_with(".bmp") or path.ends_with(".gif") or path.ends_with(".ppm"):
+        return "/sys/apps/image_viewer"
+    ""

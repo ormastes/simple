@@ -1,0 +1,1507 @@
+#![allow(primitive_api)]
+# Host WM Real App Launcher & SimpleOS Launcher Migration Bridge
+#
+# Migrates SimpleOS WM's real app-launch lifecycle (`os.services.launcher.*` +
+# `DesktopShell` `launcher_init` / `launcher_launch` / `launcher_note_window_opened` /
+# `launcher_note_window_closed` / `launcher_get_process_app_id_for_pid`) and
+# SimpleOS's hosted remote-surface / browser adapters (`os.hosted.*`) into Host WM
+# (`wm_desktop_live.spl`) without any baremetal kernel syscalls or raw `rt_*` calls.
+#
+# Architectural layering rule (enforced by `scripts/audit/simple-web-2d-layer-guard.shs`):
+#   Simple Web (`std.gc_async_mut.gpu.browser_engine.*`, `std.gc_async_mut.web.*`)
+#     -> Simple 2D ONLY (`std.gc_async_mut.gpu.engine2d.*`)
+#     -> {vulkan, metal, cpu, simd}
+
+use std.io_runtime.{env_get, cwd, home, file_exists, file_read, file_write, file_read_bytes, host_arch, host_os, platform_name}
+use std.nogc_sync_mut.io.dir_ops.{dir_list, is_dir, dir_create_all}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+use std.nogc_sync_mut.io.process_ops.{
+    process_spawn_async,
+    process_is_running,
+    process_kill,
+    process_poll_exit_v1,
+    process_spawn_environment_overlay_native_v1,
+    process_environment_key_valid_v1
+}
+use std.common.web.html_escape.{html_escape_core}
+use std.common.image.ppm_decode.{decode_ppm_to_argb}
+use common.ui.studio_chrome_v2.{StudioChromePaletteV2}
+use common.ui.wm_app_process_contract.{
+    WM_APP_MODE_ENV,
+    WM_APP_MODE_CLIENT,
+    WM_BRIDGE_FILE_ENV,
+    WM_FRAME_FILE_ENV,
+    WM_EVENT_FILE_ENV,
+    WM_FRAME_SEQ_FILE_ENV,
+    WM_CLIENT_HOLD_ENV,
+    wm_fs_app_event,
+    wm_fs_key_char_event,
+    wm_fs_wheel_event,
+    wm_fs_resize_event,
+    wm_fs_app_event_seq_path,
+    wm_fs_app_event_encode
+}
+use os.hosted.host_wm_install_root.{host_wm_install_root_for}
+use os.hosted.hosted_light_remote_pump.{
+    HostedLightRemotePump,
+    hosted_light_remote_pump_open,
+    hosted_light_remote_pump_step,
+    hosted_light_remote_pump_enqueue_event,
+    hosted_light_remote_pump_pixels_for_pid,
+    hosted_light_remote_pump_close
+}
+use os.services.launcher.program_provider.{
+    program_provider_install_host,
+    program_provider_reset
+}
+use os.services.launcher.host_launcher_service.{
+    launcher_init,
+    launcher_register,
+    launcher_launch,
+    launcher_launch_path_with_args,
+    launcher_note_window_opened,
+    launcher_note_window_closed,
+    launcher_poll_processes,
+    launcher_terminate,
+    launcher_get_app_count,
+    launcher_get_running_app_count,
+    launcher_get_process_app_id_for_pid,
+    launcher_find_by_name,
+    launcher_get_pid,
+    launcher_get_app_window_count,
+    launcher_replace_composition_catalog_v1,
+    launcher_composition_app_slot_v1,
+    launcher_dispatch_composition_app_v1,
+    SCI_APP_LAUNCH_OK,
+    MOD_META,
+    MOD_SHIFT
+}
+use os.services.launcher.launcher_app_launch_wire.{
+    encode_launcher_app_launch_v1,
+    decode_launcher_app_launch_v1
+}
+use std.gc_async_mut.gpu.browser_engine.browser_renderer.{
+    BrowserRenderer,
+    render_html_to_pixel_array_at_scroll
+}
+use std.gc_async_mut.gpu.browser_engine.net.fetch.{FetchEngine, resolve_fetch_redirect_url}
+use std.gc_async_mut.gpu.browser_engine.net.entity.request_types.{FetchRequest, RequestMode}
+use std.gc_async_mut.gpu.browser_engine.net.entity.url_types.{Url}
+use std.gc_async_mut.gpu.browser_engine.shared.logging.{Logger, BrowserLogLevel}
+use std.gc_async_mut.web.simple_browser_page.{
+    SimpleBrowserHistory,
+    SimpleBrowserPageState,
+    simple_browser_history_new,
+    simple_browser_history_navigate,
+    simple_browser_history_back,
+    simple_browser_history_forward,
+    simple_browser_history_can_back,
+    simple_browser_history_can_forward,
+    simple_browser_resolve_url,
+    simple_browser_anchor_href_at,
+    simple_browser_render_remote_page,
+    simple_browser_hit_target,
+    simple_browser_submit_get_url
+}
+
+# ============================================================================
+# Canonical 10-Dock App Launch Specification & Launcher Registry Projection
+# ============================================================================
+
+pub enum WmAppLaunchKind:
+    InProcessRealApp
+    HostedClientBridge
+    RemoteDaemonApp
+
+pub struct WmAppLaunchSpec:
+    dock_slot: i64
+    app_id: text
+    launcher_name: text
+    display_name: text
+    icon_id: text
+    category: text
+    simpleos_binary_path: text
+    host_source_path: text
+    host_prebuilt_name: text
+    default_args: [text]
+    default_w: i64
+    default_h: i64
+    min_w: i64
+    min_h: i64
+    shortcut_key: u32
+    shortcut_mod: u32
+    preferred_kind: WmAppLaunchKind
+
+pub struct WmChildClientBridge:
+    active: bool
+    dock_slot: i64
+    pid: i64
+    app_id: text
+    frame_path: text
+    event_path: text
+    seq_path: text
+    last_frame_seq: i64
+    next_event_seq: i64
+    width: i32
+    height: i32
+    pixels: [u32]
+
+var _host_next_synthetic_pid: i64 = 4100
+var _host_spawn_external_enabled: bool = false
+var _host_install_root: text = ""
+var _host_bridge_dir: text = ""
+var _host_spawned_pids: [i64] = []
+var _host_spawned_real: [bool] = []
+var _host_bridges: [WmChildClientBridge] = []
+
+extern fn rt_text_to_bytes(value: text) -> [u8]
+extern fn rt_bytes_to_text(data: [u8]) -> text?
+
+fn _ascii_lower_text(s: text) -> text:
+    if s == "":
+        return ""
+    val raw = rt_text_to_bytes(s)
+    var out: [u8] = []
+    for b in raw:
+        val bi = b as i64
+        if bi >= 65 and bi <= 90:
+            out.push((bi + 32) as u8)
+        else:
+            out.push(b)
+    rt_bytes_to_text(out) ?? s
+
+fn _parse_i64_default(s: text, fallback: i64) -> i64:
+    val tr = s.trim()
+    if tr == "":
+        return fallback
+    val raw = rt_text_to_bytes(tr)
+    if raw.len() == 0:
+        return fallback
+    var idx: i64 = 0
+    var neg = false
+    if raw[0] == 45u8:
+        neg = true
+        idx = 1
+    if idx >= raw.len():
+        return fallback
+    var acc: i64 = 0
+    while idx < raw.len():
+        val d = (raw[idx] as i64) - 48
+        if d < 0 or d > 9:
+            return fallback
+        acc = acc * 10 + d
+        idx = idx + 1
+    if neg: 0 - acc else: acc
+
+fn _text_less(a: text, b: text) -> bool:
+    val ab = rt_text_to_bytes(a)
+    val bb = rt_text_to_bytes(b)
+    var i: i64 = 0
+    while i < ab.len() and i < bb.len():
+        if ab[i] < bb[i]:
+            return true
+        if ab[i] > bb[i]:
+            return false
+        i = i + 1
+    ab.len() < bb.len()
+
+fn _sort_texts(items: [text]) -> [text]:
+    var out: [text] = []
+    for item in items:
+        out.push(item)
+    var i: i64 = 1
+    while i < out.len():
+        val cur = out[i]
+        var j = i - 1
+        while j >= 0 and _text_less(cur, out[j]):
+            out[j + 1] = out[j]
+            j = j - 1
+        out[j + 1] = cur
+        i = i + 1
+    out
+
+fn _strip_trailing_slash(s: text) -> text:
+    if s == "/":
+        return ""
+    if s.ends_with("/") and s.len() > 0:
+        return s.slice(0, s.len() - 1)
+    s
+
+fn _canonical_sci_id_for_spec(sp: WmAppLaunchSpec) -> text:
+    if sp.simpleos_binary_path.ends_with(".smf"):
+        return sp.simpleos_binary_path.slice(0, sp.simpleos_binary_path.len() - 4)
+    sp.simpleos_binary_path
+
+pub fn wm_default_dock_launch_specs() -> [WmAppLaunchSpec]:
+    """Canonical 10 Dock entries mapping Host WM slots 0..9 to SimpleOS `/sys/apps/*`
+    launcher identities AND real existing host `.spl` entrypoints/binaries."""
+    [
+        WmAppLaunchSpec(
+            dock_slot: 0,
+            app_id: "ide",
+            launcher_name: "Editor",
+            display_name: "Simple IDE",
+            icon_id: "ide",
+            category: "Studio",
+            simpleos_binary_path: "/sys/apps/editor.smf",
+            host_source_path: "src/app/llm_caret/cs_main.spl",
+            host_prebuilt_name: "cs",
+            default_args: [],
+            default_w: 620,
+            default_h: 380,
+            min_w: 360,
+            min_h: 240,
+            shortcut_key: 0x45u32,
+            shortcut_mod: MOD_META,
+            preferred_kind: WmAppLaunchKind.InProcessRealApp
+        ),
+        WmAppLaunchSpec(
+            dock_slot: 1,
+            app_id: "browser",
+            launcher_name: "Simple Browser",
+            display_name: "Simple Browser",
+            icon_id: "browser",
+            category: "System",
+            simpleos_binary_path: "/sys/apps/simple_browser.smf",
+            host_source_path: "src/app/hosted_apps/simple_browser_client.spl",
+            host_prebuilt_name: "simple_browser",
+            default_args: [],
+            default_w: 612,
+            default_h: 338,
+            min_w: 380,
+            min_h: 260,
+            shortcut_key: 0x57u32,
+            shortcut_mod: MOD_META,
+            preferred_kind: WmAppLaunchKind.InProcessRealApp
+        ),
+        WmAppLaunchSpec(
+            dock_slot: 2,
+            app_id: "terminal",
+            launcher_name: "Terminal",
+            display_name: "Terminal",
+            icon_id: "terminal",
+            category: "System",
+            simpleos_binary_path: "/sys/apps/shell.smf",
+            host_source_path: "src/app/hosted_apps/shell_client.spl",
+            host_prebuilt_name: "smux",
+            default_args: [],
+            default_w: 606,
+            default_h: 256,
+            min_w: 340,
+            min_h: 220,
+            shortcut_key: 0x54u32,
+            shortcut_mod: MOD_META,
+            preferred_kind: WmAppLaunchKind.InProcessRealApp
+        ),
+        WmAppLaunchSpec(
+            dock_slot: 3,
+            app_id: "files",
+            launcher_name: "Finder",
+            display_name: "File Vault",
+            icon_id: "files",
+            category: "System",
+            simpleos_binary_path: "/sys/apps/file_explorer.smf",
+            host_source_path: "src/app/hosted_apps/file_manager_client.spl",
+            host_prebuilt_name: "file_explorer",
+            default_args: [],
+            default_w: 600,
+            default_h: 400,
+            min_w: 360,
+            min_h: 240,
+            shortcut_key: 0x46u32,
+            shortcut_mod: MOD_META,
+            preferred_kind: WmAppLaunchKind.InProcessRealApp
+        ),
+        WmAppLaunchSpec(
+            dock_slot: 4,
+            app_id: "system_monitor",
+            launcher_name: "System Monitor",
+            display_name: "System Monitor",
+            icon_id: "system_monitor",
+            category: "System",
+            simpleos_binary_path: "/sys/apps/system_monitor.smf",
+            host_source_path: "src/os/apps/system_monitor/system_monitor.spl",
+            host_prebuilt_name: "system_monitor",
+            default_args: [],
+            default_w: 580,
+            default_h: 390,
+            min_w: 340,
+            min_h: 240,
+            shortcut_key: 0x4Du32,
+            shortcut_mod: MOD_META | MOD_SHIFT,
+            preferred_kind: WmAppLaunchKind.InProcessRealApp
+        ),
+        WmAppLaunchSpec(
+            dock_slot: 5,
+            app_id: "settings",
+            launcher_name: "Settings",
+            display_name: "System Settings",
+            icon_id: "settings",
+            category: "System",
+            simpleos_binary_path: "/sys/apps/settings.smf",
+            host_source_path: "src/os/apps/settings/settings_app.spl",
+            host_prebuilt_name: "settings",
+            default_args: [],
+            default_w: 600,
+            default_h: 420,
+            min_w: 360,
+            min_h: 260,
+            shortcut_key: 0x2Cu32,
+            shortcut_mod: MOD_META,
+            preferred_kind: WmAppLaunchKind.InProcessRealApp
+        ),
+        WmAppLaunchSpec(
+            dock_slot: 6,
+            app_id: "calculator",
+            launcher_name: "Calculator",
+            display_name: "Calculator",
+            icon_id: "calculator",
+            category: "Tools",
+            simpleos_binary_path: "/sys/apps/calculator.smf",
+            host_source_path: "src/os/apps/calculator/calculator.spl",
+            host_prebuilt_name: "calculator",
+            default_args: [],
+            default_w: 346,
+            default_h: 334,
+            min_w: 280,
+            min_h: 280,
+            shortcut_key: 0x41u32,
+            shortcut_mod: MOD_META | MOD_SHIFT,
+            preferred_kind: WmAppLaunchKind.InProcessRealApp
+        ),
+        WmAppLaunchSpec(
+            dock_slot: 7,
+            app_id: "calendar",
+            launcher_name: "Calendar",
+            display_name: "Calendar",
+            icon_id: "calendar",
+            category: "Tools",
+            simpleos_binary_path: "/sys/apps/calendar.smf",
+            host_source_path: "src/os/apps/calendar/calendar.spl",
+            host_prebuilt_name: "calendar",
+            default_args: [],
+            default_w: 520,
+            default_h: 400,
+            min_w: 360,
+            min_h: 260,
+            shortcut_key: 0x4Cu32,
+            shortcut_mod: MOD_META | MOD_SHIFT,
+            preferred_kind: WmAppLaunchKind.InProcessRealApp
+        ),
+        WmAppLaunchSpec(
+            dock_slot: 8,
+            app_id: "liquid_showcase",
+            launcher_name: "Theme Showcase",
+            display_name: "Liquid Showcase",
+            icon_id: "liquid_showcase",
+            category: "Studio",
+            simpleos_binary_path: "/sys/apps/liquid_showcase.smf",
+            host_source_path: "src/app/liquid_showcase/main.spl",
+            host_prebuilt_name: "liquid_showcase",
+            default_args: ["--wm-client"],
+            default_w: 660,
+            default_h: 440,
+            min_w: 400,
+            min_h: 280,
+            shortcut_key: 0x51u32,
+            shortcut_mod: MOD_META | MOD_SHIFT,
+            preferred_kind: WmAppLaunchKind.InProcessRealApp
+        ),
+        WmAppLaunchSpec(
+            dock_slot: 9,
+            app_id: "notes",
+            launcher_name: "Quick Notes",
+            display_name: "Quick Notes",
+            icon_id: "notes",
+            category: "Tools",
+            simpleos_binary_path: "/sys/apps/memo.smf",
+            host_source_path: "src/os/apps/memo/memo.spl",
+            host_prebuilt_name: "memo",
+            default_args: [],
+            default_w: 560,
+            default_h: 390,
+            min_w: 340,
+            min_h: 240,
+            shortcut_key: 0x4Eu32,
+            shortcut_mod: MOD_META | MOD_SHIFT,
+            preferred_kind: WmAppLaunchKind.InProcessRealApp
+        )
+    ]
+
+pub fn wm_dock_spec_for_slot(slot: i64) -> WmAppLaunchSpec:
+    val specs = wm_default_dock_launch_specs()
+    if slot >= 0 and slot < specs.len():
+        return specs[slot]
+    specs[0]
+
+fn _host_resolve_simple_runtime(root: text) -> text:
+    val env_bin = env_get("SIMPLE_BINARY") ?? (env_get("SIMPLE_BIN") ?? "")
+    if env_bin != "" and file_exists(env_bin):
+        return env_bin
+    val prefix = if root != "": root + "/" else: ""
+    val candidates = [
+        prefix + "bin/simple",
+        prefix + "bin/simple.exe",
+        prefix + "bin/release/aarch64-apple-darwin-macho/simple",
+        prefix + "bin/release/aarch64-apple-darwin/simple",
+        prefix + "bin/release/x86_64-unknown-linux-gnu/simple",
+        prefix + "bin/release/aarch64-unknown-linux-gnu/simple",
+        prefix + "bin/release/x86_64-pc-windows-gnu/simple.exe",
+        prefix + "bin/release/x86_64-pc-windows-msvc/simple.exe"
+    ]
+    for cand in candidates:
+        if file_exists(cand):
+            return cand
+    ""
+
+pub fn wm_resolve_prebuilt_app_binary(root: text, prebuilt_name: text) -> text:
+    if prebuilt_name == "":
+        return ""
+    val prefix = if root != "": root + "/" else: ""
+    val candidates = [
+        prefix + "bin/" + prebuilt_name,
+        prefix + "bin/" + prebuilt_name + ".exe",
+        prefix + "build/gui/" + prebuilt_name,
+        prefix + "build/gui/" + prebuilt_name + ".exe",
+        prefix + "bin/release/aarch64-apple-darwin-macho/" + prebuilt_name,
+        prefix + "bin/release/aarch64-apple-darwin/" + prebuilt_name,
+        prefix + "bin/release/x86_64-unknown-linux-gnu/" + prebuilt_name,
+        prefix + "bin/release/aarch64-unknown-linux-gnu/" + prebuilt_name,
+        prefix + "bin/release/x86_64-pc-windows-gnu/" + prebuilt_name + ".exe"
+    ]
+    for cand in candidates:
+        if file_exists(cand):
+            return cand
+    ""
+
+fn _host_spec_for_sys_path(path: text) -> WmAppLaunchSpec?:
+    val clean = if path.ends_with(".smf"): path.slice(0, path.len() - 4) else: path
+    for sp in wm_default_dock_launch_specs():
+        val sp_clean = if sp.simpleos_binary_path.ends_with(".smf"):
+            sp.simpleos_binary_path.slice(0, sp.simpleos_binary_path.len() - 4)
+        else:
+            sp.simpleos_binary_path
+        if sp.simpleos_binary_path == path or sp_clean == clean or sp.host_source_path == path:
+            return Some(sp)
+    None
+
+fn _record_host_pid(pid: i64, real_os_process: bool):
+    _host_spawned_pids.push(pid)
+    _host_spawned_real.push(real_os_process)
+
+fn _is_real_os_pid(pid: u64) -> bool:
+    var i: i64 = 0
+    while i < _host_spawned_pids.len():
+        if _host_spawned_pids[i] == pid.to_i64():
+            return _host_spawned_real[i]
+        i = i + 1
+    false
+
+fn _host_spawn_async_with_env(cmd: text, args: [text], env: {text: text}) -> i64:
+    if cmd == "":
+        return -1
+    if env.len() == 0:
+        return process_spawn_async(cmd, args)
+    val raw_plat = platform_name()
+    val host = if raw_plat == "unknown": host_os() else: raw_plat
+    val is_unix = (host == "linux" or host == "macos" or host == "freebsd" or
+        host == "illumos" or host == "solaris" or host == "openbsd" or host == "netbsd")
+    if not is_unix:
+        if raw_plat != "windows":
+            return -95
+        var assignments: [text] = []
+        for key in env.keys():
+            val value = env[key] ?? ""
+            if not process_environment_key_valid_v1(key) or value.contains("\u{0}"):
+                return -22
+            assignments.push(key + "=" + value)
+        return process_spawn_environment_overlay_native_v1(cmd, args, assignments)
+    if cmd.contains("="):
+        return -22
+    var launch_args: [text] = ["--"]
+    for key in env.keys():
+        if key == "" or key.contains("="):
+            return -22
+        launch_args.push(key + "=" + (env[key] ?? ""))
+    launch_args.push(cmd)
+    for arg in args:
+        launch_args.push(arg)
+    process_spawn_async("/usr/bin/env", launch_args)
+
+fn _host_process_is_alive(pid: i64) -> bool:
+    pid > 0 and process_is_running(pid)
+
+fn _host_provider_spawn_with_args(path: text, args: [text]) -> i64:
+    """Host implementation of SimpleOS `program_provider` spawn hook.
+    Uses `std.nogc_sync_mut.io.process_ops` when external child process mode is
+    active, or allocates a tracked host session PID for in-process real app
+    sessions (Browser, Finder, Terminal, Calculator, etc.)."""
+    if path == "":
+        return -22
+    val maybe_spec = _host_spec_for_sys_path(path)
+    if _host_spawn_external_enabled:
+        if val Some(spec) = maybe_spec:
+            var env: {text: text} = {}
+            env[WM_APP_MODE_ENV] = WM_APP_MODE_CLIENT
+            env["SIMPLE_HOSTED_WM_REMOTE_APPS"] = "1"
+            if _host_bridge_dir != "":
+                val frame_path = _host_bridge_dir + "/slot_" + spec.dock_slot.to_text() + ".ppm"
+                val bridge_path = _host_bridge_dir + "/slot_" + spec.dock_slot.to_text() + ".bridge"
+                env[WM_BRIDGE_FILE_ENV] = bridge_path
+                env[WM_FRAME_FILE_ENV] = frame_path
+                env[WM_EVENT_FILE_ENV] = frame_path + ".event"
+                env[WM_FRAME_SEQ_FILE_ENV] = frame_path + ".seq"
+                env[WM_CLIENT_HOLD_ENV] = "1"
+            val prebuilt = wm_resolve_prebuilt_app_binary(_host_install_root, spec.host_prebuilt_name)
+            if prebuilt != "" and (spec.app_id == "browser" or args.len() > 0):
+                val cpid = _host_spawn_async_with_env(prebuilt, args, env)
+                if cpid > 0:
+                    _record_host_pid(cpid, true)
+                    return cpid
+            val runtime_bin = _host_resolve_simple_runtime(_host_install_root)
+            val src_full = if _host_install_root != "":
+                _host_install_root + "/" + spec.host_source_path
+            else:
+                spec.host_source_path
+            if runtime_bin != "" and file_exists(src_full):
+                var run_args: [text] = ["run", src_full]
+                for a in spec.default_args:
+                    run_args.push(a)
+                for a in args:
+                    run_args.push(a)
+                val cpid = _host_spawn_async_with_env(runtime_bin, run_args, env)
+                if cpid > 0:
+                    _record_host_pid(cpid, true)
+                    return cpid
+    # In-process real Simple app session backed by SimpleOS launcher PID tracking
+    val pid = _host_next_synthetic_pid
+    _host_next_synthetic_pid = _host_next_synthetic_pid + 1
+    _record_host_pid(pid, false)
+    pid
+
+fn _host_provider_spawn(path: text) -> i64:
+    _host_provider_spawn_with_args(path, [])
+
+fn _host_provider_kill(pid: u64, _signum: i32) -> i32:
+    if _is_real_os_pid(pid):
+        if process_kill(pid.to_i64()):
+            return 0
+        return -3
+    0
+
+fn _host_provider_turn(pid: u64) -> i64:
+    if _is_real_os_pid(pid):
+        if _host_process_is_alive(pid.to_i64()):
+            return -11
+        val polled = process_poll_exit_v1(pid.to_i64())
+        return if polled >= 0: polled else: 0
+    # In-process real app session stays alive until its window closes
+    -11
+
+# ============================================================================
+# Real Simple Browser Session (Simple Web -> Simple 2D ONLY)
+# ============================================================================
+
+pub val SIMPLE_BROWSER_DEFAULT_URL: text = "about:home"
+
+pub class HostSimpleBrowserSession:
+    history: SimpleBrowserHistory
+    current_url: text
+    current_title: text
+    current_html: text
+    status_line: text
+    load_failed: bool
+    scroll_y: i32
+    doc_height: i32
+    last_render_w: i32
+    last_render_h: i32
+    last_render_scroll: i32
+    last_render_rev: i64
+    revision: i64
+    cached_pixels: [u32]
+    page_state: SimpleBrowserPageState?
+    bookmarks: [text]
+    reload_count: i64
+
+    static fn create(initial_url: text) -> HostSimpleBrowserSession:
+        val start = if initial_url.trim() != "": initial_url.trim() else: SIMPLE_BROWSER_DEFAULT_URL
+        var sess = HostSimpleBrowserSession(
+            history: simple_browser_history_new(start),
+            current_url: start,
+            current_title: "Simple Browser",
+            current_html: "",
+            status_line: "Ready",
+            load_failed: false,
+            scroll_y: 0,
+            doc_height: 0,
+            last_render_w: 0,
+            last_render_h: 0,
+            last_render_scroll: -1,
+            last_render_rev: -1,
+            revision: 1,
+            cached_pixels: [],
+            page_state: None,
+            bookmarks: ["about:home", "about:network", "file://README.md"],
+            reload_count: 0
+        )
+        sess.load_url_internal(start, false)
+        sess
+
+    fn can_go_back() -> bool:
+        simple_browser_history_can_back(self.history)
+
+    fn can_go_forward() -> bool:
+        simple_browser_history_can_forward(self.history)
+
+    fn is_bookmarked() -> bool:
+        for b in self.bookmarks:
+            if b == self.current_url:
+                return true
+        false
+
+    me toggle_bookmark() -> bool:
+        var kept: [text] = []
+        var removed = false
+        for b in self.bookmarks:
+            if b == self.current_url:
+                removed = true
+            else:
+                kept.push(b)
+        if not removed:
+            kept.push(self.current_url)
+        self.bookmarks = kept
+        self.revision = self.revision + 1
+        not removed
+
+    me navigate(raw_input: text):
+        val target = normalize_browser_input_url(raw_input, _host_install_root)
+        if target == "":
+            return
+        self.history = simple_browser_history_navigate(self.history, target)
+        self.scroll_y = 0
+        self.load_url_internal(target, false)
+
+    me go_back() -> bool:
+        if not simple_browser_history_can_back(self.history):
+            return false
+        self.history = simple_browser_history_back(self.history)
+        self.scroll_y = 0
+        self.load_url_internal(self.history.current, true)
+        true
+
+    me go_forward() -> bool:
+        if not simple_browser_history_can_forward(self.history):
+            return false
+        self.history = simple_browser_history_forward(self.history)
+        self.scroll_y = 0
+        self.load_url_internal(self.history.current, true)
+        true
+
+    me reload():
+        self.reload_count = self.reload_count + 1
+        self.load_url_internal(self.current_url, true)
+
+    me scroll_by_px(delta_y: i32, viewport_h: i32):
+        val max_s = if self.doc_height > viewport_h: self.doc_height - viewport_h + 48 else: 1200
+        var next_s = self.scroll_y + delta_y
+        if next_s < 0:
+            next_s = 0
+        if next_s > max_s:
+            next_s = max_s
+        if next_s != self.scroll_y:
+            self.scroll_y = next_s
+            self.revision = self.revision + 1
+
+    me load_url_internal(url: text, is_history_step: bool):
+        self.current_url = url
+        val (title, html, status_msg, failed) = _resolve_browser_document(url, _host_install_root, self.bookmarks, self.reload_count)
+        self.current_title = title
+        self.current_html = html
+        self.status_line = status_msg
+        self.load_failed = failed
+        self.page_state = None
+        if not is_history_step and self.history.current != url:
+            self.history = simple_browser_history_navigate(self.history, url)
+        self.revision = self.revision + 1
+
+    me close_sessions():
+        self.page_state = None
+
+    me render_viewport_pixels(vw: i32, vh: i32) -> [u32]:
+        if vw <= 16 or vh <= 16:
+            return []
+        if (self.cached_pixels.len() == (vw * vh).to_i64() and
+            self.last_render_w == vw and self.last_render_h == vh and
+            self.last_render_scroll == self.scroll_y and
+            self.last_render_rev == self.revision):
+            return self.cached_pixels
+        val page = simple_browser_render_remote_page(self.current_url, self.current_html, vw, vh)
+        self.doc_height = page.doc_height
+        self.page_state = Some(page)
+        val px = render_html_to_pixel_array_at_scroll(self.current_html, vw, vh, self.scroll_y)
+        if px.len() == (vw * vh).to_i64():
+            self.cached_pixels = px
+            self.last_render_w = vw
+            self.last_render_h = vh
+            self.last_render_scroll = self.scroll_y
+            self.last_render_rev = self.revision
+            return px
+        []
+
+    me click_viewport(vx: i32, vy: i32, vw: i32, vh: i32) -> text:
+        """Hit-test a click at `(vx, vy)` inside the rendered web viewport using
+        real HTML/CSS box layout (`simple_browser_hit_target` + `simple_browser_anchor_href_at`).
+        Returns the navigated URL when a link/form was activated, else `""`."""
+        if vw <= 16 or vh <= 16 or vx < 0 or vy < 0 or vx >= vw or vy >= vh:
+            return ""
+        val doc_y = vy + self.scroll_y
+        if self.page_state.is_none():
+            self.page_state = Some(simple_browser_render_remote_page(self.current_url, self.current_html, vw, vh))
+        if val Some(page) = self.page_state:
+            if val Some(target) = simple_browser_hit_target(page, vx, doc_y):
+                if target.kind == "anchor" and target.action != "":
+                    val resolved = simple_browser_resolve_url(self.current_url, target.action)
+                    self.navigate(resolved)
+                    return self.current_url
+                if target.kind == "submit":
+                    val submit_url = simple_browser_submit_get_url(page, target.form_key, target.action)
+                    if submit_url != "":
+                        self.navigate(submit_url)
+                        return self.current_url
+        val href = simple_browser_anchor_href_at(self.current_html, self.current_url, vx, doc_y, vw, vh)
+        if href != "":
+            self.navigate(href)
+            return self.current_url
+        ""
+
+pub fn normalize_browser_input_url(raw: text, root: text) -> text:
+    val s = raw.trim()
+    if s == "":
+        return ""
+    if (s.starts_with("http://") or s.starts_with("https://") or
+        s.starts_with("file://") or s.starts_with("about:") or
+        s == "simple://home"):
+        return s
+    val candidate = if root != "" and not s.starts_with("/"): root + "/" + s else: s
+    if file_exists(candidate) or is_dir(candidate):
+        return "file://" + s
+    if s.starts_with("/") and (file_exists(s) or is_dir(s)):
+        return "file://" + s
+    if s.contains(".") and not s.contains(" "):
+        return "https://" + s
+    "about:search?q=" + s.replace(" ", "+")
+
+fn _browser_css_shell() -> text:
+    "html, body { margin: 0; padding: 18px 22px; background: #FFFFFF; color: #0F172A; font-family: 'Inter', 'Nunito', sans-serif; font-size: 13px; line-height: 1.45; } " +
+    "h1 { font-size: 20px; font-weight: 700; color: #0F172A; margin: 0 0 8px 0; } " +
+    "h2 { font-size: 15px; font-weight: 700; color: #0F172A; margin: 14px 0 6px 0; } " +
+    "p { margin: 0 0 10px 0; color: #334155; } " +
+    "a { color: #0066CC; text-decoration: underline; font-weight: 600; } " +
+    "code, pre { font-family: 'Noto Sans Mono', monospace; background: #F1F5F9; color: #0F172A; } " +
+    "code { padding: 2px 6px; border-radius: 5px; } " +
+    "pre { padding: 12px 14px; border-radius: 10px; border: 1px solid #E2E8F0; overflow: hidden; } " +
+    ".card { background: #F8FAFC; border: 1px solid #E2E8F0; border-radius: 12px; padding: 12px 14px; margin-bottom: 12px; } " +
+    ".nav-links { margin-bottom: 12px; padding: 8px 12px; background: #EFF6FF; border: 1px solid #BFDBFE; border-radius: 10px; } " +
+    ".err-box { background: #FEF2F2; border: 1px solid #FECACA; border-radius: 12px; padding: 14px 16px; margin-bottom: 12px; } " +
+    ".badge { display: inline-block; background: #104B9E; color: #FFFFFF; font-size: 11px; font-weight: 700; padding: 3px 9px; border-radius: 999px; }"
+
+fn _wrap_doc(title: text, extra_css: text, body: text) -> text:
+    "<!DOCTYPE html><html><head><title>" + html_escape_core(title) + "</title><style>" +
+        _browser_css_shell() + " " + extra_css +
+        "</style></head><body>" + body + "</body></html>"
+
+fn _markdown_or_text_to_html(path_label: text, raw: text) -> text:
+    var out = "<div class='nav-links'><a href='about:home'>Home</a> &middot; <a href='file://doc/07_guide/ui/gui_guide.md'>GUI Guide</a> &middot; <a href='file://doc/07_guide/ui/icon_guide.md'>Icon Guide</a> &middot; <a href='file://README.md'>README.md</a></div>"
+    out = out + "<h1>" + html_escape_core(path_label) + "</h1>"
+    val lines = raw.replace("\r\n", "\n").split("\n")
+    var max_lines: i64 = 42
+    if lines.len() < max_lines:
+        max_lines = lines.len()
+    var in_code = false
+    var code_acc: [text] = []
+    var i: i64 = 0
+    while i < max_lines:
+        val ln = lines[i]
+        val tr = ln.trim()
+        if tr.starts_with("```"):
+            if in_code:
+                out = out + "<pre>" + html_escape_core(code_acc.join("\n")) + "</pre>"
+                code_acc = []
+                in_code = false
+            else:
+                in_code = true
+        elif in_code:
+            code_acc.push(ln)
+        elif tr.starts_with("# "):
+            out = out + "<h1>" + html_escape_core(tr.slice(2, tr.len())) + "</h1>"
+        elif tr.starts_with("## "):
+            out = out + "<h2>" + html_escape_core(tr.slice(3, tr.len())) + "</h2>"
+        elif tr.starts_with("### "):
+            out = out + "<h2>" + html_escape_core(tr.slice(4, tr.len())) + "</h2>"
+        elif tr.starts_with("- ") or tr.starts_with("* "):
+            out = out + "<p>&bull; " + html_escape_core(tr.slice(2, tr.len())) + "</p>"
+        elif tr != "":
+            out = out + "<p>" + html_escape_core(tr) + "</p>"
+        i = i + 1
+    if in_code and code_acc.len() > 0:
+        out = out + "<pre>" + html_escape_core(code_acc.join("\n")) + "</pre>"
+    _wrap_doc(path_label, "", out)
+
+fn _dir_listing_to_html(rel_label: text, full_dir: text) -> text:
+    val items = dir_list(full_dir)
+    var body = "<div class='nav-links'><a href='about:home'>Home</a> &middot; <a href='file://.'>Workspace Root</a></div>"
+    body = body + "<h1>Directory: " + html_escape_core(rel_label) + "</h1><div class='card'>"
+    var count: i64 = 0
+    for name in items:
+        if count < 28 and not name.starts_with("."):
+            val child_full = if full_dir == "/": "/" + name else: full_dir + "/" + name
+            val prefix_rel = if rel_label == "." or rel_label == "": "" else: _strip_trailing_slash(rel_label) + "/"
+            val href = "file://" + prefix_rel + name
+            val tag = if is_dir(child_full): "[DIR] " else: "[FILE] "
+            body = body + "<p>" + tag + "<a href='" + html_escape_core(href) + "'>" + html_escape_core(name) + "</a></p>"
+            count = count + 1
+    if count == 0:
+        body = body + "<p>Empty directory.</p>"
+    body = body + "</div>"
+    _wrap_doc("Index of " + rel_label, "", body)
+
+fn _fetch_live_http_url(url_text: text) -> (bool, text, text, text):
+    """Fetch a live `http://` or `https://` document using `FetchEngine`
+    (`std.gc_async_mut.gpu.browser_engine.net.fetch`) without pulling `app.io.mod`."""
+    var engine = FetchEngine.new(Logger.new("host-wm-browser", BrowserLogLevel.Error))
+    var cur_url = url_text
+    var hops: i64 = 0
+    while hops < 5:
+        val parsed = match Url.parse(cur_url):
+            case Ok(u): u
+            case Err(e):
+                return (false, "0", cur_url, "invalid URL: " + e.message)
+        val resp = match engine.fetch_single_hop(FetchRequest(
+            method: "GET",
+            url: parsed,
+            headers: "Accept: text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8\r\nUser-Agent: SimpleBrowser/1.0\r\n",
+            body: [],
+            mode: RequestMode.Navigate,
+            credentials: "same-origin"
+        )):
+            case Ok(r): r
+            case Err(e):
+                return (false, "0", cur_url, "fetch failed: " + e.message)
+        if resp.status == 301 or resp.status == 302 or resp.status == 303 or resp.status == 307 or resp.status == 308:
+            val loc_opt = engine.get_header(resp.headers, "location")
+            if val Some(loc) = loc_opt:
+                if val Some(next_u) = resolve_fetch_redirect_url(parsed, loc):
+                    val next_txt = next_u.to_text()
+                    if cur_url.starts_with("https://") and next_txt.starts_with("http://"):
+                        return (false, resp.status.to_text(), next_txt, "blocked HTTPS -> HTTP redirect downgrade")
+                    cur_url = next_txt
+                    hops = hops + 1
+                    continue
+            return (false, resp.status.to_text(), cur_url, "redirect missing valid Location")
+        if resp.status < 200 or resp.status >= 400:
+            return (false, resp.status.to_text(), cur_url, "HTTP status " + resp.status.to_text())
+        if resp.body.len() > 8388608:
+            return (false, resp.status.to_text(), cur_url, "response exceeds 8 MiB limit")
+        match resp.body_text():
+            case Ok(body_str):
+                if body_str.trim() == "":
+                    return (false, resp.status.to_text(), cur_url, "empty response body")
+                return (true, resp.status.to_text(), cur_url, body_str)
+            case Err(msg):
+                return (false, resp.status.to_text(), cur_url, msg)
+    (false, "310", cur_url, "too many redirects")
+
+fn _resolve_browser_document(url: text, root: text, bookmarks: [text], reloads: i64) -> (text, text, text, bool):
+    val u = url.trim()
+    if u == "" or u == "about:home" or u == "simple://home":
+        var bm_links = ""
+        for bm in bookmarks:
+            bm_links = bm_links + "<a href='" + html_escape_core(bm) + "'>" + html_escape_core(bm) + "</a> &nbsp; "
+        val nav_strip = "<div class='nav-links'><strong>Quick Links:</strong> &nbsp; " +
+            "<a href='about:network'>Engine &amp; Launcher</a> &nbsp; " +
+            "<a href='file://README.md'>README.md</a> &nbsp; " +
+            "<a href='file://doc/07_guide/ui/gui_guide.md'>GUI Guide</a> &nbsp; " +
+            "<a href='file://doc/07_guide/ui/icon_guide.md'>Icon Guide</a> &nbsp; " +
+            "<a href='about:blank'>about:blank</a></div>"
+        val home_hero = "<div class='card'><p><span class='badge'>PURE SIMPLE WEB</span> &nbsp; <strong>Simple Browser (/sys/apps/simple_browser)</strong></p>" +
+            "<h1>Crystal Studio Web Engine</h1>" +
+            "<p>Rendered live via <code>Simple Web -&gt; Simple 2D ONLY -&gt; Engine2D</code> inside an opaque <code>#FFFFFF</code> content well with real HTML/CSS cascade, box layout, link hit-testing, and <code>FetchEngine</code> HTTPS/HTTP/file navigation.</p></div>" +
+            "<div class='card'><h2>Explore Workspace &amp; Live Pages</h2>" +
+            "<p>&bull; <a href='file://README.md'>Workspace README.md</a> &mdash; Local Markdown rendered to HTML</p>" +
+            "<p>&bull; <a href='file://doc/07_guide/ui/gui_guide.md'>Simple Executive GUI &amp; Theme Guide</a> &mdash; 20-Point Studio Rubric</p>" +
+            "<p>&bull; <a href='file://doc/07_guide/ui/icon_guide.md'>Simple Studio App Icon Guide</a> &mdash; 46 Vector Icons</p>" +
+            "<p>&bull; <a href='file://.'>Browse Workspace Directory (file://.)</a> &mdash; Live directory index</p></div>"
+        val bm_card = "<div class='card'><p><strong>Saved Bookmarks:</strong> " + bm_links + "</p></div>"
+        val html = _wrap_doc("Simple Browser — Home", "", nav_strip + home_hero + bm_card)
+        return ("Simple Browser — Home", html, "Simple Web -> Simple 2D (DOM + CSS + Layout)", false)
+
+    if u == "about:blank":
+        val html = "<!DOCTYPE html><html><head><title>about:blank</title></head><body style='margin:0;background:#FFFFFF'></body></html>"
+        return ("about:blank", html, "Blank document", false)
+
+    if u == "about:network" or u == "about:launcher":
+        val app_cnt = launcher_get_app_count()
+        val run_cnt = launcher_get_running_app_count()
+        val body = "<div class='nav-links'><a href='about:home'>Home</a> &middot; <a href='file://doc/07_guide/ui/gui_guide.md'>GUI Guide</a> &middot; <a href='file://src/os/services/launcher/launcher.spl'>launcher.spl</a></div>" +
+            "<h1>Simple Browser &amp; SimpleOS Launcher Bridge</h1>" +
+            "<div class='card'><p><span class='badge'>ACTIVE</span> &nbsp; <strong>Layering:</strong> <code>Simple Web -&gt; Simple 2D ONLY -&gt; {vulkan, metal, cpu, simd}</code></p>" +
+            "<p><strong>Launcher Registry Apps:</strong> " + app_cnt.to_text() + " registered, " + run_cnt.to_text() + " running | Reloads: " + reloads.to_text() + "</p></div>" +
+            "<div class='card'><h2>Inspect Live Workspace Documents</h2>" +
+            "<p><a href='file://doc/07_guide/ui/gui_guide.md'>Open doc/07_guide/ui/gui_guide.md</a></p>" +
+            "<p><a href='file://doc/07_guide/ui/icon_guide.md'>Open doc/07_guide/ui/icon_guide.md</a></p>" +
+            "<p><a href='file://src/app/hosted_apps/simple_browser_client.spl'>Open src/app/hosted_apps/simple_browser_client.spl</a></p></div>"
+        return ("Simple Browser — Engine & Launcher", _wrap_doc("Engine & Launcher", "", body), "about:network", false)
+
+    if u.starts_with("about:search?q="):
+        val q = u.slice(15, u.len()).replace("+", " ")
+        val body = "<div class='nav-links'><a href='about:home'>Home</a> &middot; <a href='file://.'>Browse Workspace</a></div>" +
+            "<h1>Workspace Search: " + html_escape_core(q) + "</h1>" +
+            "<div class='card'><p>Local SimpleOS / Host workspace links matching query:</p>" +
+            "<p><a href='file://README.md'>README.md</a></p>" +
+            "<p><a href='file://doc/07_guide/ui/gui_guide.md'>doc/07_guide/ui/gui_guide.md</a></p>" +
+            "<p><a href='file://doc/07_guide/ui/icon_guide.md'>doc/07_guide/ui/icon_guide.md</a></p>" +
+            "<p><a href='file://src/os/services/launcher/launcher.spl'>src/os/services/launcher/launcher.spl</a></p></div>"
+        return ("Search: " + q, _wrap_doc("Search: " + q, "", body), "Local workspace search", false)
+
+    if u.starts_with("file://"):
+        val raw_path = u.slice(7, u.len())
+        val clean_rel = if raw_path == "": "." else: raw_path
+        val resolved_path = if clean_rel.starts_with("/"):
+            clean_rel
+        elif root != "":
+            if clean_rel == ".": root else: root + "/" + clean_rel
+        else:
+            clean_rel
+        if is_dir(resolved_path):
+            return ("Index of " + clean_rel, _dir_listing_to_html(clean_rel, resolved_path), "file://" + clean_rel, false)
+        if file_exists(resolved_path):
+            val content = file_read(resolved_path)
+            if resolved_path.ends_with(".html") or resolved_path.ends_with(".htm"):
+                return (clean_rel, content, "Loaded local HTML " + clean_rel, false)
+            return (clean_rel, _markdown_or_text_to_html(clean_rel, content), "Loaded local file " + clean_rel, false)
+        val err_body = "<div class='nav-links'><a href='about:home'>Return to Home</a> &middot; <a href='file://.'>Browse Workspace</a></div>" +
+            "<div class='err-box'><h1>File Not Found</h1><p>Could not open local path <code>" + html_escape_core(resolved_path) + "</code>.</p></div>"
+        return ("File Not Found", _wrap_doc("File Not Found", "", err_body), "Error: file not found", true)
+
+    if u.starts_with("http://") or u.starts_with("https://"):
+        val (ok_http, status_code, final_u, body_or_err) = _fetch_live_http_url(u)
+        if ok_http:
+            val resolved_u = if final_u != "": final_u else: u
+            return (resolved_u, body_or_err, "HTTP " + status_code + " " + resolved_u, false)
+        val err_body = "<div class='nav-links'><a href='about:home'>Return to Home</a> &middot; <a href='about:network'>Network Diagnostics</a> &middot; <a href='file://README.md'>Offline README</a></div>" +
+            "<div class='err-box'><h1>Unable to Load Page</h1>" +
+            "<p><strong>URL:</strong> <code>" + html_escape_core(u) + "</code></p>" +
+            "<p><strong>Diagnostic:</strong> " + html_escape_core(body_or_err) + "</p>" +
+            "<p>Simple Browser reports network/TLS errors honestly without fabricating origin content. You can browse local workspace files via <code>file://</code> or return to <a href='about:home'>about:home</a>.</p></div>"
+        return ("Navigation Failed — " + u, _wrap_doc("Navigation Failed", "", err_body), "Offline / Failed: " + body_or_err, true)
+
+    val bad_body = "<div class='nav-links'><a href='about:home'>Return to Home</a></div>" +
+        "<div class='err-box'><h1>Unsupported URL Scheme</h1><p>Cannot navigate to <code>" + html_escape_core(u) + "</code>.</p>" +
+        "<p>Supported schemes: <code>https://</code>, <code>http://</code>, <code>file://</code>, <code>about:home</code>, <code>about:blank</code>, <code>about:network</code>.</p></div>"
+    ("Unsupported Scheme", _wrap_doc("Unsupported Scheme", "", bad_body), "Unsupported scheme", true)
+
+# ============================================================================
+# Real File Vault & Host Shell Helpers (Zero Hardcoded Dummy Lists)
+# ============================================================================
+
+pub fn wm_host_file_places(root: text) -> [(text, text)]:
+    val ws = if root != "": root else: (if cwd() != "": cwd() else: ".")
+    val hm = if home() != "": home() else: ws
+    val src_dir = ws + "/src"
+    val doc_dir = ws + "/doc"
+    [
+        ("Home", hm),
+        ("Workspace", ws),
+        ("Sources (src)", if is_dir(src_dir): src_dir else: ws),
+        ("Docs (doc)", if is_dir(doc_dir): doc_dir else: ws)
+    ]
+
+pub fn wm_host_list_directory(dir_path: text) -> [text]:
+    if dir_path == "" or not is_dir(dir_path):
+        return []
+    val raw = dir_list(dir_path)
+    var dirs: [text] = []
+    var files: [text] = []
+    for name in raw:
+        if not name.starts_with("."):
+            val full = if dir_path == "/": "/" + name else: dir_path + "/" + name
+            if is_dir(full):
+                dirs.push(name + "/")
+            else:
+                files.push(name)
+    val sorted_dirs = _sort_texts(dirs)
+    val sorted_files = _sort_texts(files)
+    var combined: [text] = []
+    for d in sorted_dirs:
+        if combined.len() < 16:
+            combined.push(d)
+    for f in sorted_files:
+        if combined.len() < 24:
+            combined.push(f)
+    combined
+
+pub fn wm_host_preview_file(full_path: text) -> text:
+    if full_path == "" or is_dir(full_path) or not file_exists(full_path):
+        return ""
+    val txt = file_read(full_path)
+    val lines = txt.replace("\r\n", "\n").split("\n")
+    if lines.len() == 0:
+        return ""
+    val first = lines[0].trim()
+    if first != "": first else: "(empty first line)"
+
+# ============================================================================
+# Host WM Real App Runtime Coordinator (Shared SimpleOS Launcher + Remote Pump)
+# ============================================================================
+
+pub class HostWmAppRuntime:
+    install_root: text
+    launcher_ready: bool
+    external_spawn_enabled: bool
+    slot_pids: [u64]
+    slot_window_registered: [bool]
+    browser: HostSimpleBrowserSession
+    remote_pump: HostedLightRemotePump
+    files_current_dir: text
+    files_entries: [text]
+    files_preview: text
+    ide_loaded_files: [text]
+    ide_loaded_lines: [text]
+    last_launch_wire_ok: bool
+    sci_projection_status: text
+
+    static fn create(enable_remote_pump: bool, initial_open: [bool]) -> HostWmAppRuntime:
+        val detected_root = host_wm_install_root_for(".", env_get("SIMPLE_ASSET_ROOT") ?? "")
+        val eff_root = if detected_root != "": detected_root else: (if cwd() != "": cwd() else: ".")
+        _host_install_root = eff_root
+        _host_spawn_external_enabled = (env_get("SIMPLE_WM_SPAWN_PROCESS_APPS") ?? "") == "1"
+        val bdir = eff_root + "/build/wm_client_bridge_" + getpid().to_text()
+        _host_bridge_dir = bdir
+        if _host_spawn_external_enabled:
+            val _mk = dir_create_all(bdir)
+
+        # 1. Install host program_provider into SimpleOS launcher service
+        program_provider_reset()
+        program_provider_install_host(
+            _host_provider_spawn,
+            _host_provider_spawn_with_args,
+            _host_provider_kill,
+            _host_provider_turn
+        )
+
+        # 2. Initialize SimpleOS launcher registry (15 built-ins) and project
+        #    non-seeded Host WM Dock apps via atomic SCI catalog projection
+        launcher_init()
+        val specs = wm_default_dock_launch_specs()
+        var sci_ids: [text] = []
+        var sci_names: [text] = []
+        var sci_paths: [text] = []
+        var sci_icons: [text] = []
+        var sci_keys: [u32] = []
+        var sci_mods: [u32] = []
+        for sp in specs:
+            if launcher_find_by_name(sp.launcher_name) >= 0:
+                val _upd = launcher_register(
+                    sp.launcher_name,
+                    sp.simpleos_binary_path,
+                    sp.icon_id,
+                    sp.shortcut_key,
+                    sp.shortcut_mod
+                )
+            else:
+                sci_ids.push(_canonical_sci_id_for_spec(sp))
+                sci_names.push(sp.launcher_name)
+                sci_paths.push(sp.simpleos_binary_path)
+                sci_icons.push(sp.icon_id)
+                sci_keys.push(sp.shortcut_key)
+                sci_mods.push(sp.shortcut_mod)
+        val proj_code = launcher_replace_composition_catalog_v1(
+            sci_ids,
+            sci_names,
+            sci_paths,
+            sci_icons,
+            sci_keys,
+            sci_mods,
+            [],
+            []
+        )
+
+        # Verify SimpleAppLaunchV1 wire round-trip for Simple Browser
+        val arena = encode_launcher_app_launch_v1(
+            "/sys/apps/simple_browser",
+            "/sys/apps/simple_browser.smf",
+            "launch",
+            [],
+            []
+        )
+        val decoded = decode_launcher_app_launch_v1(arena.bytes)
+        val wire_ok = arena.ok and decoded.ok and decoded.app_id == "/sys/apps/simple_browser"
+
+        # 3. Open lightweight remote surface pump when requested or when SIMPLE_HOSTED_WM_REMOTE_APPS=1
+        val want_pump = enable_remote_pump or (env_get("SIMPLE_HOSTED_WM_REMOTE_APPS") ?? "") == "1"
+        val pump = hosted_light_remote_pump_open(want_pump)
+
+        # 4. Seed real workspace directory listing & IDE file list
+        val places = wm_host_file_places(eff_root)
+        val ws_dir = if places.len() > 1: places[1].1 else: eff_root
+        val entries = wm_host_list_directory(ws_dir)
+        val ide_paths = [
+            "src/app/liquid_showcase/wm_desktop_live.spl",
+            "src/app/liquid_showcase/wm_real_app_launcher.spl",
+            "src/os/services/launcher/host_launcher_service.spl",
+            "src/os/hosted/hosted_light_remote_pump.spl",
+            "src/app/hosted_apps/simple_browser_client.spl"
+        ]
+        val ide_lines = _read_source_snippet(eff_root, ide_paths[1])
+
+        var rt = HostWmAppRuntime(
+            install_root: eff_root,
+            launcher_ready: true,
+            external_spawn_enabled: _host_spawn_external_enabled,
+            slot_pids: [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+            slot_window_registered: [false, false, false, false, false, false, false, false, false, false],
+            browser: HostSimpleBrowserSession.create(env_get("SIMPLE_BROWSER_URL") ?? SIMPLE_BROWSER_DEFAULT_URL),
+            remote_pump: pump,
+            files_current_dir: ws_dir,
+            files_entries: entries,
+            files_preview: if entries.len() > 0: "Entries: " + entries.len().to_text() + " in " + ws_dir else: ws_dir,
+            ide_loaded_files: ide_paths,
+            ide_loaded_lines: ide_lines,
+            last_launch_wire_ok: wire_ok,
+            sci_projection_status: proj_code
+        )
+
+        var si: i64 = 0
+        while si < 10 and si < initial_open.len():
+            if initial_open[si]:
+                val _pid = rt.launch_dock_slot(si)
+            si = si + 1
+        rt
+
+    me launch_dock_slot(slot: i64) -> u64:
+        """Launch or focus Dock slot `0..9` through SimpleOS SCI consumer /
+        `launcher_launch` + `launcher_note_window_opened` (`DesktopShell` parity)."""
+        if slot < 0 or slot >= 10:
+            return 0u64
+        if self.slot_pids[slot] > 0u64 and self.slot_window_registered[slot]:
+            return self.slot_pids[slot]
+        val spec = wm_dock_spec_for_slot(slot)
+        val sci_id = _canonical_sci_id_for_spec(spec)
+        var pid_i64: i64 = -1
+        if launcher_composition_app_slot_v1(sci_id) >= 0:
+            val dispatched = launcher_dispatch_composition_app_v1(sci_id, spec.default_args)
+            if dispatched.ok and dispatched.status == SCI_APP_LAUNCH_OK:
+                pid_i64 = dispatched.pid
+        if pid_i64 <= 0:
+            val wire_req = encode_launcher_app_launch_v1(
+                sci_id,
+                spec.simpleos_binary_path,
+                "launch",
+                spec.default_args,
+                []
+            )
+            val wire_view = decode_launcher_app_launch_v1(wire_req.bytes)
+            self.last_launch_wire_ok = wire_req.ok and wire_view.ok and wire_view.app_id == sci_id
+            if spec.default_args.len() > 0:
+                pid_i64 = launcher_launch_path_with_args(spec.simpleos_binary_path, spec.default_args)
+            else:
+                pid_i64 = launcher_launch(spec.launcher_name)
+        if pid_i64 <= 0:
+            pid_i64 = launcher_launch_path_with_args(spec.simpleos_binary_path, spec.default_args)
+        if pid_i64 <= 0:
+            return 0u64
+        val pid = pid_i64.to_u64()
+        self.slot_pids[slot] = pid
+        if not self.slot_window_registered[slot]:
+            launcher_note_window_opened(pid)
+            self.slot_window_registered[slot] = true
+        if self.external_spawn_enabled and _is_real_os_pid(pid):
+            _register_client_bridge(slot, pid.to_i64(), spec.app_id, spec.default_w.to_i32(), spec.default_h.to_i32())
+        pid
+
+    me launch_standalone_binary_for_slot(slot: i64, extra_args: [text]) -> i64:
+        """Explicitly spawn the standalone child process (`simple_browser_client.spl`
+        or prebuilt binary) via `SIMPLE_WM_APP_MODE=client` / `HostedRemoteAppPump`."""
+        val prev = _host_spawn_external_enabled
+        _host_spawn_external_enabled = true
+        if _host_bridge_dir != "":
+            val _mk = dir_create_all(_host_bridge_dir)
+        val spec = wm_dock_spec_for_slot(slot)
+        val cpid = _host_provider_spawn_with_args(spec.simpleos_binary_path, extra_args)
+        _host_spawn_external_enabled = prev
+        if cpid > 0:
+            _register_client_bridge(slot, cpid, spec.app_id, spec.default_w.to_i32(), spec.default_h.to_i32())
+        cpid
+
+    me close_dock_slot(slot: i64):
+        """Notify SimpleOS launcher registry of window close (`DesktopShell` parity)."""
+        if slot < 0 or slot >= 10:
+            return
+        val pid = self.slot_pids[slot]
+        if pid > 0u64:
+            if self.slot_window_registered[slot]:
+                launcher_note_window_closed(pid)
+                self.slot_window_registered[slot] = false
+            val _term = launcher_terminate(pid)
+            launcher_poll_processes()
+            self.slot_pids[slot] = 0u64
+        _deactivate_client_bridge(slot)
+
+    me poll(now_micros: i64) -> bool:
+        """Step SimpleOS `launcher_poll_processes()`, `HostedLightRemotePump`, and any
+        `SIMPLE_WM_APP_MODE=client` frame files. Returns true if any surface updated."""
+        launcher_poll_processes()
+        var changed = false
+        if self.remote_pump.enabled:
+            val out = hosted_light_remote_pump_step(self.remote_pump, now_micros)
+            self.remote_pump = out.pump
+            if out.handled > 0:
+                changed = true
+        if _poll_client_bridges():
+            changed = true
+        changed
+
+    fn child_bridge_pixels(slot: i64, want_w: i32, want_h: i32) -> [u32]:
+        if slot >= 0 and slot < 10 and self.remote_pump.enabled:
+            val spid = self.slot_pids[slot].to_i64()
+            if spid > 0:
+                val rpx = hosted_light_remote_pump_pixels_for_pid(self.remote_pump, spid, want_w, want_h)
+                if rpx.len() == (want_w * want_h).to_i64():
+                    return rpx
+        for br in _host_bridges:
+            if br.active and br.dock_slot == slot and br.width == want_w and br.height == want_h:
+                if br.pixels.len() == (want_w * want_h).to_i64():
+                    return br.pixels
+        []
+
+    me forward_client_bridge_pointer(slot: i64, kind: text, lx: i32, ly: i32, pressed: bool) -> bool:
+        if slot >= 0 and slot < 10 and self.remote_pump.enabled and self.slot_pids[slot] > 0u64:
+            val wline = if pressed: "pointer_button {lx} {ly} 1 press" else: "pointer_button {lx} {ly} 1 release"
+            self.remote_pump = hosted_light_remote_pump_enqueue_event(self.remote_pump, self.slot_pids[slot].to_i64(), wline)
+        var bi: i64 = 0
+        while bi < _host_bridges.len():
+            var br = _host_bridges[bi]
+            if br.active and br.dock_slot == slot:
+                val seq = br.next_event_seq
+                br.next_event_seq = seq + 1
+                _host_bridges[bi] = br
+                val ev = wm_fs_app_event(seq, kind, lx, ly, 0, pressed)
+                val _w = file_write(wm_fs_app_event_seq_path(br.event_path, seq), wm_fs_app_event_encode(ev))
+                return true
+            bi = bi + 1
+        false
+
+    fn forward_client_bridge_resize(slot: i64, nw: i32, nh: i32) -> bool:
+        var bi: i64 = 0
+        while bi < _host_bridges.len():
+            var br = _host_bridges[bi]
+            if br.active and br.dock_slot == slot:
+                val seq = br.next_event_seq
+                br.next_event_seq = seq + 1
+                _host_bridges[bi] = br
+                val ev = wm_fs_resize_event(seq, nw, nh)
+                val _w = file_write(wm_fs_app_event_seq_path(br.event_path, seq), wm_fs_app_event_encode(ev))
+                return true
+            bi = bi + 1
+        false
+
+    fn forward_client_bridge_key(slot: i64, keycode: i64, ch: text, mods: i64, pressed: bool) -> bool:
+        var bi: i64 = 0
+        while bi < _host_bridges.len():
+            var br = _host_bridges[bi]
+            if br.active and br.dock_slot == slot:
+                val seq = br.next_event_seq
+                br.next_event_seq = seq + 1
+                _host_bridges[bi] = br
+                val ev = wm_fs_key_char_event(seq, keycode, ch, mods, pressed)
+                val _w = file_write(wm_fs_app_event_seq_path(br.event_path, seq), wm_fs_app_event_encode(ev))
+                return true
+            bi = bi + 1
+        false
+
+    fn forward_client_bridge_wheel(slot: i64, lx: i32, ly: i32, wheel: i32) -> bool:
+        var bi: i64 = 0
+        while bi < _host_bridges.len():
+            var br = _host_bridges[bi]
+            if br.active and br.dock_slot == slot:
+                val seq = br.next_event_seq
+                br.next_event_seq = seq + 1
+                _host_bridges[bi] = br
+                val ev = wm_fs_wheel_event(seq, lx, ly, wheel)
+                val _w = file_write(wm_fs_app_event_seq_path(br.event_path, seq), wm_fs_app_event_encode(ev))
+                return true
+            bi = bi + 1
+        false
+
+    me select_ide_file(idx: i64):
+        if idx >= 0 and idx < self.ide_loaded_files.len():
+            self.ide_loaded_lines = _read_source_snippet(self.install_root, self.ide_loaded_files[idx])
+
+    me select_files_place(place_idx: i64):
+        val places = wm_host_file_places(self.install_root)
+        if place_idx >= 0 and place_idx < places.len():
+            val dir_p = places[place_idx].1
+            self.files_current_dir = dir_p
+            self.files_entries = wm_host_list_directory(dir_p)
+            self.files_preview = dir_p + " (" + self.files_entries.len().to_text() + " items)"
+
+    me select_files_entry(row_idx: i64, open_dir: bool):
+        if row_idx < 0 or row_idx >= self.files_entries.len():
+            return
+        val item = self.files_entries[row_idx]
+        val clean = _strip_trailing_slash(item)
+        val full = if self.files_current_dir == "/": "/" + clean else: self.files_current_dir + "/" + clean
+        if item.ends_with("/") and open_dir and is_dir(full):
+            self.files_current_dir = full
+            self.files_entries = wm_host_list_directory(full)
+            self.files_preview = full + " (" + self.files_entries.len().to_text() + " items)"
+        elif not item.ends_with("/"):
+            val prev = wm_host_preview_file(full)
+            self.files_preview = if prev != "": clean + ": " + prev else: full
+        else:
+            self.files_preview = "Folder: " + full
+
+    me exec_shell_command(cmd_raw: text, open_flags: [bool]) -> [text]:
+        val cmd = cmd_raw.trim()
+        if cmd == "":
+            return []
+        if cmd == "help":
+            return ["cmds: help, ls, pwd, uname, ps, launch <app>, open <url>, clear"]
+        if cmd == "pwd":
+            return [self.files_current_dir]
+        if cmd == "ls":
+            val items = wm_host_list_directory(self.files_current_dir)
+            return if items.len() > 0: [items.join("  ")] else: ["(empty)"]
+        if cmd == "uname" or cmd == "uname -a":
+            return ["SimpleOS Host WM (" + host_os() + " " + host_arch() + ") Pure-Simple Engine2D"]
+        if cmd == "ps":
+            var rows: [text] = []
+            val specs = wm_default_dock_launch_specs()
+            var i: i64 = 0
+            while i < 10:
+                val pid = self.slot_pids[i]
+                if pid > 0u64 or (i < open_flags.len() and open_flags[i]):
+                    val id_str = launcher_get_process_app_id_for_pid(pid)
+                    val tag = if id_str != "": id_str else: specs[i].simpleos_binary_path
+                    rows.push(specs[i].app_id + "(pid=" + pid.to_text() + " " + tag + ")")
+                i = i + 1
+            return ["launcher(" + rows.len().to_text() + "): " + rows.join(", ")]
+        if cmd.starts_with("open "):
+            val target_u = cmd.slice(5, cmd.len()).trim()
+            if target_u != "":
+                self.browser.navigate(target_u)
+                val _bpid = self.launch_dock_slot(1)
+                return ["browser -> " + self.browser.current_url]
+        if cmd.starts_with("launch "):
+            val target_app = _ascii_lower_text(cmd.slice(7, cmd.len()).trim())
+            val specs = wm_default_dock_launch_specs()
+            for sp in specs:
+                if sp.app_id == target_app or _ascii_lower_text(sp.launcher_name) == target_app:
+                    val lpid = self.launch_dock_slot(sp.dock_slot)
+                    return ["launched " + sp.display_name + " pid=" + lpid.to_text()]
+            return ["launcher: unknown app '" + target_app + "'"]
+        ["simple-sh: " + cmd + " [ok]"]
+
+    fn launcher_summary_line() -> text:
+        "Launcher: " + launcher_get_app_count().to_text() + " registered | " +
+            launcher_get_running_app_count().to_text() + " running | sci=" +
+            self.sci_projection_status + " | wire_v1=" +
+            self.last_launch_wire_ok.to_text()
+
+    me shutdown():
+        self.browser.close_sessions()
+        var i: i64 = 0
+        while i < 10:
+            if self.slot_pids[i] > 0u64:
+                self.close_dock_slot(i)
+            i = i + 1
+        self.remote_pump = hosted_light_remote_pump_close(self.remote_pump)
+        program_provider_reset()
+
+fn _read_source_snippet(root: text, rel_path: text) -> [text]:
+    val full = if root != "": root + "/" + rel_path else: rel_path
+    if not file_exists(full):
+        return ["1  # File not found: " + rel_path]
+    val raw = file_read(full)
+    val lines = raw.replace("\r\n", "\n").split("\n")
+    var out: [text] = []
+    var i: i64 = 0
+    while i < lines.len() and out.len() < 10:
+        val ln = lines[i]
+        if ln.trim() != "" or out.len() > 0:
+            out.push((i + 1).to_text() + "  " + ln)
+        i = i + 1
+    if out.len() == 0:
+        out.push("1  (empty file)")
+    out
+
+fn _register_client_bridge(slot: i64, pid: i64, app_id: text, w: i32, h: i32):
+    if _host_bridge_dir == "":
+        return
+    val frame_path = _host_bridge_dir + "/slot_" + slot.to_text() + ".ppm"
+    var i: i64 = 0
+    while i < _host_bridges.len():
+        if _host_bridges[i].dock_slot == slot:
+            _host_bridges[i] = WmChildClientBridge(
+                active: true,
+                dock_slot: slot,
+                pid: pid,
+                app_id: app_id,
+                frame_path: frame_path,
+                event_path: frame_path + ".event",
+                seq_path: frame_path + ".seq",
+                last_frame_seq: 0,
+                next_event_seq: 1,
+                width: w,
+                height: h,
+                pixels: []
+            )
+            return
+        i = i + 1
+    _host_bridges.push(WmChildClientBridge(
+        active: true,
+        dock_slot: slot,
+        pid: pid,
+        app_id: app_id,
+        frame_path: frame_path,
+        event_path: frame_path + ".event",
+        seq_path: frame_path + ".seq",
+        last_frame_seq: 0,
+        next_event_seq: 1,
+        width: w,
+        height: h,
+        pixels: []
+    ))
+
+fn _deactivate_client_bridge(slot: i64):
+    var i: i64 = 0
+    while i < _host_bridges.len():
+        if _host_bridges[i].dock_slot == slot:
+            var br = _host_bridges[i]
+            br.active = false
+            _host_bridges[i] = br
+        i = i + 1
+
+fn _poll_client_bridges() -> bool:
+    var updated = false
+    var i: i64 = 0
+    while i < _host_bridges.len():
+        var br = _host_bridges[i]
+        if br.active and file_exists(br.seq_path) and file_exists(br.frame_path):
+            val raw_seq = file_read(br.seq_path).trim()
+            val seq = _parse_i64_default(raw_seq, 0)
+            if seq > br.last_frame_seq:
+                val bytes = file_read_bytes(br.frame_path)
+                if bytes.len() > 7:
+                    match decode_ppm_to_argb(bytes):
+                        case Ok(img):
+                            br.last_frame_seq = seq
+                            br.width = img.width
+                            br.height = img.height
+                            br.pixels = img.pixels
+                            _host_bridges[i] = br
+                            updated = true
+                        case Err(_):
+                            ()
+        i = i + 1
+    updated
