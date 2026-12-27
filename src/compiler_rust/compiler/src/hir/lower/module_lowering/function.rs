@@ -1802,9 +1802,15 @@ impl Lowerer {
         // or a declared `var z: [u8] = []` there is retyped by its first push.
         let previous_untyped_empty_arrays = std::mem::take(&mut self.untyped_empty_array_locals);
         let previous_undeclared_i64_arrays = std::mem::take(&mut self.undeclared_i64_array_locals);
+        let previous_local_fn_imports = std::mem::take(&mut self.local_fn_import_bindings);
+        let previous_local_fn_globs = std::mem::take(&mut self.local_fn_glob_sources);
+        let previous_local_fn_namespaces = std::mem::take(&mut self.local_fn_module_namespaces);
         let result = self.lower_function_body(f, owner_type);
         self.untyped_empty_array_locals = previous_untyped_empty_arrays;
         self.undeclared_i64_array_locals = previous_undeclared_i64_arrays;
+        self.local_fn_import_bindings = previous_local_fn_imports;
+        self.local_fn_glob_sources = previous_local_fn_globs;
+        self.local_fn_module_namespaces = previous_local_fn_namespaces;
         // Restore unconditionally: the body only restores on its success path,
         // and the module pass may continue with the next function after an
         // E1003-class verdict.

@@ -2309,7 +2309,10 @@ impl Lowerer {
 
     fn collect_own_declared_function_names(&mut self, ast_module: &Module) {
         let flattened = ast_module.items.iter().any(|item| match item {
-            Node::Const(c) => crate::interpreter::decode_import_binding_marker(&c.name).is_some(),
+            Node::Const(c) => {
+                crate::interpreter::decode_import_binding_marker(&c.name).is_some()
+                    || crate::interpreter::decode_module_namespace_marker(&c.name).is_some()
+            }
             _ => false,
         });
         if flattened {

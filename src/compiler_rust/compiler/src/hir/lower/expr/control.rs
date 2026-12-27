@@ -1980,9 +1980,18 @@ impl Lowerer {
         // lambda must not invalidate the enclosing function's guards (TODO 1222).
         let saved_presence_guarded = std::mem::take(&mut ctx.presence_guarded);
         let saved_presence_guarded_places = std::mem::take(&mut ctx.presence_guarded_places);
+        // Clone-save function-local import tables so nested `fn` bodies inherit
+        // enclosing function-local `use` bindings without leaking their own
+        // `use` statements back into the enclosing function.
+        let saved_local_fn_import_bindings = self.local_fn_import_bindings.clone();
+        let saved_local_fn_glob_sources = self.local_fn_glob_sources.clone();
+        let saved_local_fn_module_namespaces = self.local_fn_module_namespaces.clone();
         let unit_scope = self.enter_lambda_unit_scope(params, ctx);
         let body_result = self.lower_expr(body, ctx);
         Self::leave_lambda_unit_scope(unit_scope, ctx);
+        self.local_fn_import_bindings = saved_local_fn_import_bindings;
+        self.local_fn_glob_sources = saved_local_fn_glob_sources;
+        self.local_fn_module_namespaces = saved_local_fn_module_namespaces;
         ctx.presence_guarded = saved_presence_guarded;
         ctx.presence_guarded_places = saved_presence_guarded_places;
         ctx.lambda_return_expected = prev_lambda_return_expected;
@@ -6480,28 +6489,36 @@ impl Lowerer {
             Always,
         }
 
+        enum PresentExtract {
+            EnumPayload,
+            UnwrapOrSelf,
+            UnwrapOrValue,
+        }
+
         let inner_hir = self.lower_expr(expr, ctx)?;
         let subject_ty = inner_hir.ty;
         // This is lowered now for validation/dependency collection, but emitted
         // only below the absent branch so evaluation remains lazy at runtime.
         let default_hir = self.lower_expr(default, ctx)?;
 
-        let (check, payload_ty, extract_enum_payload) = match self.module.types.get(subject_ty).cloned() {
+        let (check, payload_ty, present_extract) = match self.module.types.get(subject_ty).cloned() {
             Some(HirType::Enum { name, .. }) if name == "Result" => (
                 AbsentCheck::Err,
                 self.result_like_payload_type(subject_ty).unwrap_or(TypeId::ANY),
-                true,
+                PresentExtract::EnumPayload,
             ),
             Some(HirType::Enum { name, .. }) if name == "Option" => (
                 AbsentCheck::None,
                 self.result_like_payload_type(subject_ty).unwrap_or(TypeId::ANY),
-                true,
+                PresentExtract::EnumPayload,
             ),
             Some(HirType::Pointer { inner, .. }) => {
-                // A nullable scalar/string remains a tagged RuntimeValue after
-                // unwrapping. Object-like values keep their concrete type so
-                // following field/member lookup still has layout provenance.
-                let payload_ty = if matches!(
+                // Nullable scalars unbox through `rt_unwrap_or_self` (matching
+                // `lower_coalesce`), preserving concrete narrow/scalar types
+                // (`i8`, `i16`, `i32`, `u8`, ...) instead of erasing to `ANY`.
+                // `char`/`text` keep the tagged `ANY` path; object-like values
+                // keep their concrete type for field/member lookup.
+                if matches!(
                     inner,
                     TypeId::BOOL
                         | TypeId::I8
@@ -6514,17 +6531,16 @@ impl Lowerer {
                         | TypeId::U64
                         | TypeId::F32
                         | TypeId::F64
-                        | TypeId::CHAR
-                        | TypeId::STRING
                 ) {
-                    TypeId::ANY
+                    (AbsentCheck::None, inner, PresentExtract::UnwrapOrSelf)
+                } else if matches!(inner, TypeId::CHAR | TypeId::STRING) {
+                    (AbsentCheck::None, TypeId::ANY, PresentExtract::UnwrapOrValue)
                 } else {
-                    inner
-                };
-                (AbsentCheck::None, payload_ty, false)
+                    (AbsentCheck::None, inner, PresentExtract::UnwrapOrValue)
+                }
             }
-            Some(HirType::Nil) => (AbsentCheck::Always, TypeId::ANY, false),
-            Some(HirType::Any) | None => (AbsentCheck::NoneOrErr, TypeId::ANY, false),
+            Some(HirType::Nil) => (AbsentCheck::Always, TypeId::ANY, PresentExtract::UnwrapOrValue),
+            Some(HirType::Any) | None => (AbsentCheck::NoneOrErr, TypeId::ANY, PresentExtract::UnwrapOrValue),
             // The interpreter treats every other value as already present.
             _ => return Ok(inner_hir),
         };
@@ -6610,21 +6626,29 @@ impl Lowerer {
             kind: HirExprKind::Block(vec![crate::hir::HirStmt::Return(Some(default_hir))]),
             ty: payload_ty,
         };
-        let present = if extract_enum_payload {
-            // A statically typed Option/Result has already passed its absent
-            // check. Use the typed payload builtin so MIR applies the native
-            // scalar unboxing required by `payload_ty`. The generic helper must
-            // remain for Any/pointer values because it deliberately preserves
-            // arbitrary user enums and raw nullable values unchanged.
-            HirExpr {
+        let present = match present_extract {
+            PresentExtract::EnumPayload => {
+                // A statically typed Option/Result has already passed its absent
+                // check. Use the typed payload builtin so MIR applies the native
+                // scalar unboxing required by `payload_ty`. The generic helper must
+                // remain for Any/pointer values because it deliberately preserves
+                // arbitrary user enums and raw nullable values unchanged.
+                HirExpr {
+                    kind: HirExprKind::BuiltinCall {
+                        name: "rt_enum_payload".to_string(),
+                        args: vec![subject_ref],
+                    },
+                    ty: payload_ty,
+                }
+            }
+            PresentExtract::UnwrapOrSelf => HirExpr {
                 kind: HirExprKind::BuiltinCall {
-                    name: "rt_enum_payload".to_string(),
+                    name: "rt_unwrap_or_self".to_string(),
                     args: vec![subject_ref],
                 },
                 ty: payload_ty,
-            }
-        } else {
-            HirExpr {
+            },
+            PresentExtract::UnwrapOrValue => HirExpr {
                 kind: HirExprKind::BuiltinCall {
                     name: "rt_unwrap_or_value".to_string(),
                     args: vec![
@@ -6636,7 +6660,7 @@ impl Lowerer {
                     ],
                 },
                 ty: payload_ty,
-            }
+            },
         };
 
         Ok(HirExpr {

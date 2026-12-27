@@ -140,7 +140,7 @@ mod ops;
 pub(super) use ops::wrap_uint;
 pub(crate) use ops::{
     division_by_zero_error, is_high_bit_unsuffixed_int_literal, numeric_float_equality, static_int_width,
-    uint64_literal_word_eq, uint64_word_eq, wrap_signed, StaticIntWidth,
+    static_int_width_with_fns, uint64_literal_word_eq, uint64_word_eq, wrap_signed, StaticIntWidth,
 };
 pub(crate) use calls::try_eval_array_repeat_default;
 

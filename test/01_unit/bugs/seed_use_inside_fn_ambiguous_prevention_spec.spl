@@ -1,0 +1,131 @@
+# @cover src/compiler_rust/compiler/src/interpreter/node_exec.rs
+# @cover src/compiler_rust/compiler/src/hir/lower/lowerer.rs
+# @cover src/compiler_rust/compiler/src/hir/lower/module_lowering/function.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: function-local use selects the exact imported module and does not leak to sibling functions
+
+Bug: seed_use_inside_function_does_not_settle_ambiguous_name_2026-12-24
+"""
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_get, process_run_timeout, dir_create, file_write}
+
+fn run_prog(mode: text, path: text) -> (text, text, i64):
+    val compiler = env_get("SIMPLE_BINARY") ?? "bin/simple"
+    process_run_timeout(
+        "env",
+        ["SIMPLE_EXECUTION_MODE={mode}", "SIMPLE_JIT_STRICT=1", compiler, "run", "--mode={mode}", path],
+        120000,
+    )
+
+describe "function-local use ambiguity prevention":
+    it "selects the exact module imported locally by each function in both lanes":
+        val base = "/tmp/simple_local_use_prev_20261227"
+        dir_create(base, true)
+        file_write("{base}/mod_a.spl", "pub fn pick() -> i64: 101\npub fn tag_a() -> i64: 1\n")
+        file_write("{base}/mod_b.spl", "pub fn pick() -> i64: 202\npub fn tag_b() -> i64: 2\n")
+        val settled_lines = [
+            r"use mod_a.{tag_a}",
+            r"use mod_b.{tag_b}",
+            "fn from_a() -> i64:",
+            r"    use mod_a.{pick}",
+            "    pick()",
+            "fn from_b() -> i64:",
+            r"    use mod_b.{pick}",
+            "    pick()",
+            "fn main():",
+            "    val a = from_a()",
+            "    val b = from_b()",
+            "    val ta = tag_a()",
+            "    val tb = tag_b()",
+            "    print a * 1000 + b + ta + tb",
+        ]
+        file_write("{base}/settled.spl", settled_lines.join("\n") + "\n")
+        val (out_i, _, code_i) = run_prog("interpreter", "{base}/settled.spl")
+        expect(code_i).to_equal(0)
+        expect(out_i).to_equal("101205\n")
+        val (out_j, _, code_j) = run_prog("jit", "{base}/settled.spl")
+        expect(code_j).to_equal(0)
+        expect(out_j).to_equal("101205\n")
+
+    it "still refuses an ambiguous call in a sibling function without a local use":
+        val base = "/tmp/simple_local_use_prev_20261227"
+        dir_create(base, true)
+        file_write("{base}/mod_a.spl", "pub fn pick() -> i64: 101\npub fn tag_a() -> i64: 1\n")
+        file_write("{base}/mod_b.spl", "pub fn pick() -> i64: 202\npub fn tag_b() -> i64: 2\n")
+        val leak_lines = [
+            r"use mod_a.{tag_a}",
+            r"use mod_b.{tag_b}",
+            "fn settled() -> i64:",
+            r"    use mod_a.{pick}",
+            "    pick()",
+            "fn unsettled() -> i64:",
+            "    pick()",
+            "fn main():",
+            "    val a = settled()",
+            "    val b = unsettled()",
+            "    print a + b + tag_a() + tag_b()",
+        ]
+        file_write("{base}/leak_check.spl", leak_lines.join("\n") + "\n")
+        val (_, err_i, code_i) = run_prog("interpreter", "{base}/leak_check.spl")
+        expect(code_i != 0).to_equal(true)
+        expect(err_i).to_contain("ambiguous call")
+        val (_, err_j, code_j) = run_prog("jit", "{base}/leak_check.spl")
+        expect(code_j != 0).to_equal(true)
+        expect(err_j).to_contain("ambiguous call")
+
+    it "does not leak a nested function's local use into the enclosing function":
+        val base = "/tmp/simple_local_use_prev_20261227"
+        dir_create(base, true)
+        file_write("{base}/mod_a.spl", "pub fn pick() -> i64: 101\npub fn tag_a() -> i64: 1\n")
+        file_write("{base}/mod_b.spl", "pub fn pick() -> i64: 202\npub fn tag_b() -> i64: 2\n")
+        val nested_leak_lines = [
+            r"use mod_a.{tag_a}",
+            r"use mod_b.{tag_b}",
+            "fn outer() -> i64:",
+            "    fn inner() -> i64:",
+            r"        use mod_a.{pick}",
+            "        pick()",
+            "    val a = inner()",
+            "    val b = pick()",
+            "    a + b",
+            "fn main():",
+            "    print outer() + tag_a() + tag_b()",
+        ]
+        file_write("{base}/nested_leak.spl", nested_leak_lines.join("\n") + "\n")
+        val (_, err_i, code_i) = run_prog("interpreter", "{base}/nested_leak.spl")
+        expect(code_i != 0).to_equal(true)
+        expect(err_i).to_contain("ambiguous call")
+        val (_, err_j, code_j) = run_prog("jit", "{base}/nested_leak.spl")
+        expect(code_j != 0).to_equal(true)
+        expect(err_j).to_contain("ambiguous call")
+
+    it "lets a nested function inherit outer local use and override it without clobbering outer":
+        val base = "/tmp/simple_local_use_prev_20261227"
+        dir_create(base, true)
+        file_write("{base}/mod_a.spl", "pub fn pick() -> i64: 101\npub fn tag_a() -> i64: 1\n")
+        file_write("{base}/mod_b.spl", "pub fn pick() -> i64: 202\npub fn tag_b() -> i64: 2\n")
+        val nested_inherit_lines = [
+            r"use mod_a.{tag_a}",
+            r"use mod_b.{tag_b}",
+            "fn outer() -> i64:",
+            r"    use mod_b.{pick}",
+            "    fn inherited() -> i64:",
+            "        pick()",
+            "    fn overridden() -> i64:",
+            r"        use mod_a.{pick}",
+            "        pick()",
+            "    val x = inherited()",
+            "    val y = overridden()",
+            "    val z = pick()",
+            "    x * 1000000 + y * 1000 + z",
+            "fn main():",
+            "    print outer() + tag_a() + tag_b()",
+        ]
+        file_write("{base}/nested_inherit.spl", nested_inherit_lines.join("\n") + "\n")
+        val (out_i, _, code_i) = run_prog("interpreter", "{base}/nested_inherit.spl")
+        expect(code_i).to_equal(0)
+        expect(out_i).to_equal("202101205\n")
+        val (out_j, _, code_j) = run_prog("jit", "{base}/nested_inherit.spl")
+        expect(code_j).to_equal(0)
+        expect(out_j).to_equal("202101205\n")

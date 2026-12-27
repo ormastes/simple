@@ -1004,7 +1004,7 @@ impl Lowerer {
         names.contains(member).then(|| file.clone())
     }
 
-    fn resolve_imported_module_path(
+    pub(super) fn resolve_imported_module_path(
         &self,
         resolver: &crate::module_resolver::ModuleResolver,
         current_file: &std::path::Path,

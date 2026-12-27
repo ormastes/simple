@@ -4777,6 +4777,7 @@ impl Lowerer {
             // statements are lowered, then emit no runtime statement.
             Node::UseStmt(use_stmt) => {
                 self.load_imported_types_checked(&use_stmt.path, &use_stmt.target)?;
+                self.record_local_fn_use_bindings(&use_stmt.path, &use_stmt.target);
                 Ok(vec![])
             }
             Node::MultiUse(_)
