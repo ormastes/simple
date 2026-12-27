@@ -1,6 +1,6 @@
 # A tuple returned by an imported function without a declared return type is read as a number
 
-- Status: OPEN in the compiler. The DNS functions that crashed have their types now.
+- Status: FIXED (2026-12-27, `20.hir` cross-module surface tuple return propagation; `dns_native_main.spl` against `730b925063f:src/lib/nogc_async_mut/dns/types.spl` passes natively). The DNS functions that crashed also carry written types since PR 20465.
 - Severity: P1 (wild pointer, the program dies)
 - Found: 2026-12-24, linux_aarch64, compiler v1.0.0-rc.78 (`native-build --release`). Not tried with a newer compiler.
 - Related: `native_untyped_return_fn_drops_tail_value_2026-09-13` (`len()` of such a
@@ -173,3 +173,11 @@ pointer; the caller reads `Any` from the symbol and takes the word for a tagged 
 The repair belongs to HIR (`bare_tuple_return_elements_v1` has the inference for a bare
 `-> tuple` already; element types other than literals, typed parameters and arithmetic
 would still be `Any`). Not changed by lane fold-tuple, which had no access to 20.hir.
+
+## 2026-12-27: cross-module surface propagation and native `730b925063f` DNS verification
+
+Fixed in `src/compiler/20.hir/`:
+- `ModuleSurfaceCallable` (`module_surface_types.spl`, `module_surface_declarations.spl`) now carries `inferred_tuple_elements_v1` when an arrow-less non-extern non-generic callable's body stays and ends in a non-empty tuple literal (or tuple-typed identifier) whose element types are all statically known (including non-generic type aliases, same-module non-generic record constructors, and calls to same-module non-generic functions with explicit return types such as `dns_create_header -> dns_encode_flags`), and `inferred_dynamic_tuple_return_v1` (`any`) when it ends in a non-empty tuple literal without `return <value>` whose element types are not all statically known (such as `dns_create_message` or `("null", nil)`).
+- `declared_imported_surface_callable_type_inner`, `declared_imported_owner_callable_type`, and `declared_surface_callable_type` (`_Items/module_callable_types.spl`) project `inferred_tuple_elements_v1` through the declaring module's qualified type scope (with named-type dependency materialization in `_Items/module_reexport_materialization.spl` and sibling placeholder checks in `_Items/module_import_resolution.spl`), or publish `HirTypeKind.Any` when `inferred_dynamic_tuple_return_v1` holds so callers mark the result as a `RuntimeValue` local instead of boxing the raw pointer via `rt_value_int_wide`.
+- `lower_function` (`_Items/declaration_lowering.spl`) also checks `annotated_tail_identifier_type_v1` and `tail_value_return_type_v1` for untyped-parameter functions so tail-tuple builders like `dns_create_message(header, questions, answers, authority, additional)` return their tuple word instead of lowering as `Unit`.
+- Verified natively (`LLVM 18` + `clang 18`, `linux_aarch64`): unmodified `test/03_system/net_service/dns_native_main.spl` compiled against `730b925063f:src/lib/nogc_async_mut/dns/types.spl` exits `0` (`PASS`), covered by `test/01_unit/compiler/mir/native_undeclared_return_tuple_imported_repro_spec.spl` and `test/01_unit/compiler/20.hir/undeclared_tuple_return_cross_module_prevention_spec.spl`.
