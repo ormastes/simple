@@ -590,6 +590,10 @@ pub struct MirLowerer<'a> {
     pub(super) object_token_addresses: std::collections::BTreeMap<usize, Vec<VReg>>,
     /// Locals first set to a join of plain scalars (`is_plain_scalar_join`).
     pub(super) plain_join_locals: std::collections::HashSet<usize>,
+    /// Locals initialized from an element of an array of optional scalars
+    /// (`val held = o[0]`, `for x in o`). Array slots already carry their
+    /// exact runtime representation (bare scalar / `nil` vs `Option::Some` / `Option::None`).
+    pub(super) array_elem_option_locals: std::collections::HashSet<usize>,
     /// `val p: Option<i64> = a.last()`: false until its `Let` is lowered, then
     /// true when an accessor filled it. Only `val` locals are in the map.
     pub(super) accessor_option_locals: HashMap<usize, bool>,
@@ -874,6 +878,7 @@ impl<'a> MirLowerer<'a> {
             last_fresh_scalar_option_match: None,
             object_token_addresses: Default::default(),
             plain_join_locals: Default::default(),
+            array_elem_option_locals: Default::default(),
             accessor_option_locals: HashMap::new(),
             closure_owned_results: HashMap::new(),
             trait_infos: None,
@@ -1015,6 +1020,7 @@ impl<'a> MirLowerer<'a> {
             last_fresh_scalar_option_match: None,
             object_token_addresses: Default::default(),
             plain_join_locals: Default::default(),
+            array_elem_option_locals: Default::default(),
             accessor_option_locals: HashMap::new(),
             closure_owned_results: HashMap::new(),
             trait_infos: None,
@@ -6661,6 +6667,7 @@ impl<'a> MirLowerer<'a> {
         self.last_fresh_scalar_option_match = None;
         self.object_token_addresses.clear();
         self.plain_join_locals.clear();
+        self.array_elem_option_locals.clear();
         self.accessor_option_locals = func
             .locals
             .iter()

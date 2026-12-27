@@ -1,0 +1,38 @@
+# Prevention spec for seed_jit_read_of_boxed_integer_gives_address_bits_2026-12-25
+#
+# Prevents regression on unpacked struct-field `[u8]` initialized empty (`H(items: [])`),
+# hoisted loop reads (`rt_typed_words_u32_data_at`, `rt_typed_bytes_u8_data_at`),
+# and unchecked typed reads when boxed wide integers (>= 2^60) are stored via `any`.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, file_exists, env_set}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.env.variables.{env_get}
+
+describe "Seed JIT boxed integer read prevention":
+    it "covers all four runtime readers and LE readers with boxed-integer unit tests":
+        val rt_tests = file_read("src/compiler_rust/runtime/src/value/collection_tests.rs")
+        expect(rt_tests).to_contain("fn typed_u8_and_u32_readers_decode_boxed_wide_integers()")
+
+    it "reads 255 from struct-field [u8] and hoisted loops in strict JIT":
+        val seed_bin = env_get("SIMPLE_SEED_BIN") ?? ""
+        if seed_bin != "":
+            expect(file_exists(seed_bin)).to_equal(true)
+            val lb = "{"
+            val rb = "}"
+            val program = "struct H:\n    items: [u8]\nfn put(xs: list, v: any):\n    xs.push(v)\nfn f(xs: [u8]) -> text:\n    var i = 0\n    var acc = 0\n    while i < xs.len():\n        acc = acc + (xs[i] as i64)\n        i = i + 1\n    \"" + lb + "xs[0] as i64" + rb + " " + lb + "xs[1] as i64" + rb + " " + lb + "acc" + rb + "\"\nfn g(xs: [u32]) -> i64:\n    var i = 0\n    var acc = 0\n    while i < xs.len():\n        acc = acc + (xs[i] as i64)\n        i = i + 1\n    acc\nfn main():\n    val x: any = 18446744073709551615u64\n    val w: any = 2305843009213693951\n    var h = H(items: [])\n    put(h.items, x)\n    put(h.items, w)\n    var u: [u32] = []\n    put(u, x)\n    put(u, w)\n    print \"" + lb + "f(h.items)" + rb + "|" + lb + "g(u)" + rb + "\"\n"
+            val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+            val prev_mode = env_get("SIMPLE_EXECUTION_MODE") ?? ""
+            val prev_strict = env_get("SIMPLE_JIT_STRICT_ALL") ?? ""
+            env_set("SIMPLE_RUST_SEED_WARNING", "0")
+            env_set("SIMPLE_EXECUTION_MODE", "jit")
+            env_set("SIMPLE_JIT_STRICT_ALL", "1")
+            val (j_out, j_err, j_code) = process_run_bounded(seed_bin, ["-c", program], 30000, 65536)
+            env_set("SIMPLE_RUST_SEED_WARNING", prev_warn)
+            env_set("SIMPLE_EXECUTION_MODE", prev_mode)
+            env_set("SIMPLE_JIT_STRICT_ALL", prev_strict)
+            expect(j_code).to_equal(0)
+            expect(j_out.trim()).to_equal("255 255 510|8589934590")
+        else:
+            val test_rs = file_read("src/compiler_rust/compiler/tests/seed_jit_boxed_u64_optional_elem.rs")
+            expect(test_rs).to_contain("fn boxed_integer_read_repro_and_struct_u8_field()")

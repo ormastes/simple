@@ -1082,13 +1082,17 @@ fn compile_inline_bytes_u8_at<M: Module>(
     let slot_offset = builder.ins().imul_imm(normalized_index, 8);
     let slot_ptr = builder.ins().iadd(data_ptr, slot_offset);
     let raw = builder.ins().load(types::I64, MemFlags::new(), slot_ptr, 0);
-    // Same decode as decode_byte_from_slot, reusing this block's constants.
-    let raw_tag = builder.ins().band(raw, tag_mask);
-    let raw_is_int = builder.ins().icmp(IntCC::Equal, raw_tag, zero);
-    let int_payload = builder.ins().sshr_imm(raw, 3);
-    let int_byte = builder.ins().band(int_payload, byte_mask);
-    let raw_byte = builder.ins().band(raw, byte_mask);
-    let value = builder.ins().select(raw_is_int, int_byte, raw_byte);
+    let value = if ctx.fam_arrays || ctx.baremetal {
+        // Same decode as decode_byte_from_slot, reusing this block's constants.
+        let raw_tag = builder.ins().band(raw, tag_mask);
+        let raw_is_int = builder.ins().icmp(IntCC::Equal, raw_tag, zero);
+        let int_payload = builder.ins().sshr_imm(raw, 3);
+        let int_byte = builder.ins().band(int_payload, byte_mask);
+        let raw_byte = builder.ins().band(raw, byte_mask);
+        builder.ins().select(raw_is_int, int_byte, raw_byte)
+    } else {
+        maybe_packed_u64_load_word(ctx, builder, ptr_bits, raw, 1)
+    };
     builder.ins().jump(done_block, &[value]);
     builder.seal_block(slot_block);
 
@@ -1099,13 +1103,37 @@ fn compile_inline_bytes_u8_at<M: Module>(
     Ok(true)
 }
 
+fn decode_byte_from_slot_hosted<M: Module>(
+    ctx: &mut InstrContext<'_, M>,
+    builder: &mut FunctionBuilder,
+    slot: Value,
+) -> Value {
+    let has_fallback = !ctx.fam_arrays
+        && !ctx.baremetal
+        && (ctx.func_ids.contains_key("rt_value_as_u64") || ctx.runtime_funcs.contains_key("rt_value_as_u64"));
+    if !has_fallback {
+        return decode_byte_from_slot(builder, slot);
+    }
+    let tag = builder.ins().band_imm(slot, 7);
+    let is_inline_int = builder.ins().icmp_imm(IntCC::Equal, tag, 0);
+    let int_payload = builder.ins().sshr_imm(slot, 3);
+    let word = fast_value_or_runtime_1(ctx, builder, is_inline_int, int_payload, "rt_value_as_u64", slot);
+    builder.ins().band_imm(word, 0xff)
+}
+
 /// Little-endian `width`-byte read at `index` from a hosted `[u8]`, for
 /// either element layout: a byte-packed array (gc_flags bit 3, the packed
 /// RT_CORE_ARRAY_FLAG_BYTES layout) is read directly; a slot array (8-byte
 /// tagged elements — what e.g. `[0u8; n]` with a runtime `n` builds) is
 /// composed from per-slot byte decodes. Reading packed bytes out of a slot
 /// array returned the slot words' low bytes (a 16-byte sum of 2040 read 105).
-fn hosted_bytes_le_load(builder: &mut FunctionBuilder, ptr_bits: Value, index: Value, width: i64) -> Value {
+fn hosted_bytes_le_load<M: Module>(
+    ctx: &mut InstrContext<'_, M>,
+    builder: &mut FunctionBuilder,
+    ptr_bits: Value,
+    index: Value,
+    width: i64,
+) -> Value {
     let data_ptr = builder.ins().load(types::I64, MemFlags::new(), ptr_bits, 24);
     let packed_block = builder.create_block();
     let slot_block = builder.create_block();
@@ -1141,7 +1169,7 @@ fn hosted_bytes_le_load(builder: &mut FunctionBuilder, ptr_bits: Value, index: V
         let slot_off = builder.ins().imul_imm(off, 8);
         let slot_ptr = builder.ins().iadd(data_ptr, slot_off);
         let slot = builder.ins().load(types::I64, MemFlags::new(), slot_ptr, 0);
-        let byte = decode_byte_from_slot(builder, slot);
+        let byte = decode_byte_from_slot_hosted(ctx, builder, slot);
         let piece = if i == 0 {
             byte
         } else {
@@ -1216,7 +1244,7 @@ fn compile_inline_bytes_le_at<M: Module>(
         }
         acc.expect("at least one byte composed")
     } else {
-        hosted_bytes_le_load(builder, ptr_bits, index, width)
+        hosted_bytes_le_load(ctx, builder, ptr_bits, index, width)
     };
     builder.ins().jump(done_block, &[loaded]);
     builder.seal_block(load_block);
@@ -1278,7 +1306,7 @@ fn compile_inline_typed_bytes_le_unchecked<M: Module>(
         }
         acc.expect("at least one byte composed")
     } else {
-        hosted_bytes_le_load(builder, ptr_bits, index, width)
+        hosted_bytes_le_load(ctx, builder, ptr_bits, index, width)
     };
     ctx.vreg_values.insert(*dest, loaded);
     Ok(true)
@@ -2472,7 +2500,7 @@ fn compile_inline_typed_bytes_data_at<M: Module>(
         let slot_off = builder.ins().imul_imm(index, 8);
         let slot_ptr = builder.ins().iadd(data_ptr, slot_off);
         let slot = builder.ins().load(types::I64, MemFlags::new(), slot_ptr, 0);
-        let slot_value = decode_byte_from_slot(builder, slot);
+        let slot_value = decode_byte_from_slot_hosted(ctx, builder, slot);
         builder.ins().jump(join_block, &[slot_value]);
         builder.seal_block(slot_block);
 
@@ -3108,6 +3136,7 @@ fn fast_value_or_runtime_1<M: Module>(
         .ins()
         .brif(fast_ok, merge_block, &[fast_val], fallback_block, &[]);
 
+    builder.set_cold_block(fallback_block);
     builder.switch_to_block(fallback_block);
     let fallback_val = call_runtime_1(ctx, builder, fallback_fn, arg);
     builder.ins().jump(merge_block, &[fallback_val]);
@@ -3126,20 +3155,29 @@ fn maybe_packed_u64_load_word<M: Module>(
     width: i64,
 ) -> Value {
     let int_payload = builder.ins().sshr_imm(raw, 3);
-    if width == 4 {
-        return builder.ins().band_imm(int_payload, 0xFFFF_FFFF);
-    }
-    let is_packed = u64_packed_condition(builder, header_ptr);
-    let fast_val = builder.ins().select(is_packed, raw, int_payload);
     if ctx.fam_arrays {
-        return fast_val;
+        return match width {
+            1 => decode_byte_from_slot(builder, raw),
+            4 => builder.ins().band_imm(int_payload, 0xFFFF_FFFF),
+            _ => {
+                let is_packed = u64_packed_condition(builder, header_ptr);
+                builder.ins().select(is_packed, raw, int_payload)
+            }
+        };
     }
     // Packed `[u64]` arrays hold raw 64-bit words regardless of low tag bits, while
     // unpacked arrays store RuntimeValues (`TAG_INT == 0` inline, `HeapUInt`/`HeapInt` boxed).
+    let is_packed = u64_packed_condition(builder, header_ptr);
+    let fast_val = builder.ins().select(is_packed, raw, int_payload);
     let tag = builder.ins().band_imm(raw, 7);
     let is_inline_int = builder.ins().icmp_imm(IntCC::Equal, tag, 0);
     let fast_ok = builder.ins().bor(is_packed, is_inline_int);
-    fast_value_or_runtime_1(ctx, builder, fast_ok, fast_val, "rt_value_as_u64", raw)
+    let word = fast_value_or_runtime_1(ctx, builder, fast_ok, fast_val, "rt_value_as_u64", raw);
+    match width {
+        1 => builder.ins().band_imm(word, 0xFF),
+        4 => builder.ins().band_imm(word, 0xFFFF_FFFF),
+        _ => word,
+    }
 }
 
 /// A typed integer-word store into a packed `[f64]` array (flag 0x80) is a
@@ -3254,14 +3292,17 @@ fn compile_inline_typed_words_data_at<M: Module>(
     let slot_ptr = builder.ins().iadd(data_ptr, slot_offset);
     let raw = builder.ins().load(types::I64, MemFlags::new(), slot_ptr, 0);
     let int_payload = builder.ins().sshr_imm(raw, 3);
-    let word = if width == 4 {
-        builder.ins().band_imm(int_payload, 0xFFFF_FFFF)
-    } else if ctx.fam_arrays {
+    let full_word = if ctx.fam_arrays {
         int_payload
     } else {
         let tag = builder.ins().band_imm(raw, 7);
         let is_inline_int = builder.ins().icmp_imm(IntCC::Equal, tag, 0);
         fast_value_or_runtime_1(ctx, builder, is_inline_int, int_payload, "rt_value_as_u64", raw)
+    };
+    let word = if width == 4 {
+        builder.ins().band_imm(full_word, 0xFFFF_FFFF)
+    } else {
+        full_word
     };
     let word = finish_guarded_read(builder, done_block, word);
     ctx.vreg_values.insert(*dest, word);

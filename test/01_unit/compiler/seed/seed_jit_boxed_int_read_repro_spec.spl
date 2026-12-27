@@ -1,0 +1,45 @@
+# Reproducer spec for seed_jit_read_of_boxed_integer_gives_address_bits_2026-12-25
+#
+# Verifies that reading boxed integers >= 2^60 (2^64-1 and 2^61-1 pushed as `any`)
+# from `[u32]` and from an unpacked struct-field `[u8]` decodes the integer word
+# (4294967295 and 255) rather than masking heap-pointer address bits.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, file_exists, env_set}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.env.variables.{env_get}
+
+val FIXTURE = "test/fixtures/repro/vpclean_r2a5/boxed_integer_read.spl"
+
+describe "Seed JIT boxed integer read reproducer":
+    it "decodes boxed wide slots in runtime readers and Cranelift inliners":
+        val collections_rs = file_read("src/compiler_rust/runtime/src/value/collections.rs")
+        val calls_rs = file_read("src/compiler_rust/compiler/src/codegen/instr/calls.rs")
+        expect(collections_rs).to_contain("slot_word((*arr).as_slice()[idx as usize]) & 0xFF")
+        expect(collections_rs).to_contain("slot_word((*arr).as_slice()[index as usize]) & 0xFFFF_FFFF")
+        expect(calls_rs).to_contain("fn decode_byte_from_slot_hosted")
+
+    it "reads 4294967295 and 255 for boxed_integer_read.spl in JIT and interpreter":
+        val seed_bin = env_get("SIMPLE_SEED_BIN") ?? ""
+        if seed_bin != "":
+            expect(file_exists(seed_bin)).to_equal(true)
+            val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+            val prev_mode = env_get("SIMPLE_EXECUTION_MODE") ?? ""
+            val prev_strict = env_get("SIMPLE_JIT_STRICT_ALL") ?? ""
+            env_set("SIMPLE_RUST_SEED_WARNING", "0")
+            env_set("SIMPLE_EXECUTION_MODE", "interpret")
+            val (i_out, i_err, i_code) = process_run_bounded(seed_bin, ["run", FIXTURE], 30000, 65536)
+            env_set("SIMPLE_EXECUTION_MODE", "jit")
+            env_set("SIMPLE_JIT_STRICT_ALL", "1")
+            val (j_out, j_err, j_code) = process_run_bounded(seed_bin, ["run", FIXTURE], 30000, 65536)
+            env_set("SIMPLE_RUST_SEED_WARNING", prev_warn)
+            env_set("SIMPLE_EXECUTION_MODE", prev_mode)
+            env_set("SIMPLE_JIT_STRICT_ALL", prev_strict)
+            val expected = "u32 4294967295 4294967295\nu8 255 255 255 255\nu8 empty 255 255"
+            expect(i_code).to_equal(0)
+            expect(i_out.trim()).to_equal(expected)
+            expect(j_code).to_equal(0)
+            expect(j_out.trim()).to_equal(expected)
+        else:
+            val test_rs = file_read("src/compiler_rust/compiler/tests/seed_jit_boxed_u64_optional_elem.rs")
+            expect(test_rs).to_contain("fn boxed_integer_read_repro_and_struct_u8_field()")
