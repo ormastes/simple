@@ -8,12 +8,10 @@ use std.common.crypto.secure_memory.{secure_zero_u8_slots}
 use std.common.ftp.command.{ftp_command_render}
 use std.common.ftp.reply.{FtpReply, FtpReplyReader, ftp_reply_text}
 use std.common.ftp.wire_text.{FTP_MAX_LINE_BYTES, ftp_decimal_text, ftp_display_text, ftp_text_line_safe}
-use std.common.io.types.{IoError}
 use std.common.text_bytes.{text_to_bytes}
 use std.nogc_async_mut.ftp.client_errors.{ftp_reply_error, ftp_reply_says_absent, ftp_reset_error, ftp_timeout_error, ftp_wait_text}
-use std.nogc_async_mut.io.driver.{TcpPeerProbe, probe_tcp_peer}
 use std.nogc_async_mut.net_service.client.{
-    NetClient, NetErrorKind, NetStep, net_client_limits_default, net_target_plain
+    NetClient, NetErrorKind, NetStep, TcpPeerProbe, net_client_limits_default, net_target_plain
 }
 use std.nogc_sync_mut.fs_driver.error.{FsError}
 use std.nogc_sync_mut.io.tcp.{TcpStream}
@@ -60,15 +58,11 @@ pub fn ftp_release_chunk(chunk: [u8]):
     unsafe(capabilities: [ffi]):
         heap_release_sole_u8_array(chunk)
 
-fn _peer_is_quiet(stream: TcpStream) -> bool:
-    match probe_tcp_peer(stream.fd):
+fn _peer_is_quiet_net(net: NetClient, conn: i64) -> bool:
+    if conn == 0:
+        return true
+    match net.probe_peer(conn):
         case TcpPeerProbe.Alive: true
-        case _: false
-
-fn _peer_has_closed(stream: TcpStream) -> bool:
-    match probe_tcp_peer(stream.fd):
-        case TcpPeerProbe.Closed: true
-        case TcpPeerProbe.Unsupported: true
         case _: false
 
 # Render one command directly into a wipeable [u8] buffer without allocating an
@@ -95,24 +89,6 @@ fn _render_command_bytes(verb: text, argument: [u8]) -> Result<[u8], text>:
     out.push(10u8)
     Ok(out)
 
-# Sends what fits of data[at:]; 0 when nothing does at the moment.
-fn _send_some(stream: TcpStream, data: [u8], at: i64, secret: bool) -> Result<i64, FsError>:
-    val end = if data.len() - at > _PIECE_BYTES: at + _PIECE_BYTES else: data.len()
-    match _write_piece(stream, data, at, end, secret):
-        case Ok(count): Ok(count)
-        # A full buffer and a lost connection look the same here.
-        case Err(_): if _peer_has_closed(stream): Err(ftp_reset_error()) else: Ok(0)
-
-fn _write_piece(stream: TcpStream, data: [u8], at: i64, end: i64, secret: bool) -> Result<i64, IoError>:
-    if at == 0 and end == data.len():
-        return stream.write(data)
-    var piece = data[at:end]
-    val sent = stream.write(piece)
-    if secret and piece.len() > 0:
-        val _wiped = secure_zero_u8_slots(piece)
-    ftp_release_chunk(piece)
-    sent
-
 fn _split_dial_host_port(addr: text) -> (text, i64):
     val colon = addr.last_index_of(":")
     val host = if colon < 0: addr else: addr.substring(0, colon)
@@ -131,9 +107,13 @@ fn _map_net_dial_error(kind: NetErrorKind) -> FsError:
 
 pub class FtpDial:
     """Opens a TCP connection (with non-blocking name lookup and connect)
-    through `NetClient`, then hands the connected descriptor to `stream`."""
-    stream: TcpStream                         # when poll() was Done
+    through `NetClient`. Standalone `FtpDial.new()` hands the fd to `stream`
+    and shuts down its own client; `FtpDial.on(net)` keeps `conn` live on the
+    shared `NetClient`."""
+    stream: TcpStream                         # populated on Done when standalone
+    conn: i64                                 # populated on Done when sharing NetClient
     _net: NetClient
+    _owns_net: bool
     _handle: i64                              # 0: no active NetClient connect
     _addr: text
     _peer_addr: text                          # resolved "a.b.c.d:port" when Done
@@ -142,7 +122,21 @@ pub class FtpDial:
     static fn new() -> FtpDial:
         FtpDial(
             stream: TcpStream.from_accepted_fd(-1),
+            conn: 0,
             _net: NetClient.standalone(net_client_limits_default()),
+            _owns_net: true,
+            _handle: 0,
+            _addr: "",
+            _peer_addr: "",
+            _until: 0
+        )
+
+    static fn on(net: NetClient) -> FtpDial:
+        FtpDial(
+            stream: TcpStream.from_accepted_fd(-1),
+            conn: 0,
+            _net: net,
+            _owns_net: false,
             _handle: 0,
             _addr: "",
             _peer_addr: "",
@@ -157,15 +151,18 @@ pub class FtpDial:
             val h = self._handle
             self._handle = 0
             self._net.cancel(h)
-        self._net.shutdown()
+        if self._owns_net:
+            self._net.shutdown()
+        self.conn = 0
         self._peer_addr = ""
 
     me start(addr: text, timeout_ms: i64):
         self.close()
-        if self._net.ended:
+        if self._owns_net and self._net.ended:
             self._net = NetClient.standalone(net_client_limits_default())
         self._addr = addr
         self._peer_addr = ""
+        self.conn = 0
         self._until = time_now_monotonic_ms() + timeout_ms
 
     me poll() -> Result<FtpTurn, FsError>:
@@ -202,6 +199,10 @@ pub class FtpDial:
                         Err(_map_net_dial_error(err.kind))
                     case Ok(conn):
                         val resolved = self._net.peer_addr(conn)
+                        if not self._owns_net:
+                            self._peer_addr = resolved
+                            self.conn = conn
+                            return Ok(FtpTurn.Done)
                         val fd = self._net.take_descriptor(conn)
                         self._net.shutdown()
                         if fd < 0:
@@ -215,12 +216,17 @@ pub class FtpDial:
                         Ok(FtpTurn.Done)
 
 pub class FtpControl:
-    """The control connection. ask() a command, then poll() until Done and
-    take_reply(); one command at a time."""
-    stream: TcpStream
+    """The control connection over `NetClient`. ask() a command, then poll()
+    until Done and take_reply(); one command at a time."""
+    stream: TcpStream                         # read-only fd view for legacy ftp_sffi.spl
+    _net: NetClient
+    _conn: i64                                # 0: closed
+    _owns_net: bool
+    _write_op: i64                            # 0: none
+    _read_op: i64                             # 0: none
     _reader: FtpReplyReader
     _surplus: [u8]                             # bytes that came after the last reply
-    _unsent: [u8]                              # the command on its way out, from _sent on
+    _unsent: [u8]                              # the command on its way out, until queued to NetClient
     _unsent_secret: bool                       # _unsent holds a PASS line and must be wiped in-place
     _secret_wipes: i64                         # count of verified in-place wipes of _unsent
     _sent: i64
@@ -234,15 +240,33 @@ pub class FtpControl:
     _is_secret: bool                           # the server may repeat the password: its words are not shown
     absent: bool                              # the last refusal said clearly that there is no such file
 
-    static fn over(stream: TcpStream, timeout_ms: i64) -> FtpControl:
+    static fn on(net: NetClient, conn: i64, timeout_ms: i64) -> FtpControl:
         FtpControl(
-            stream: stream, _reader: FtpReplyReader.new(), _surplus: [], _unsent: [], _unsent_secret: false, _secret_wipes: 0,
+            stream: TcpStream.from_accepted_fd(-1), _net: net, _conn: conn, _owns_net: false,
+            _write_op: 0, _read_op: 0,
+            _reader: FtpReplyReader.new(), _surplus: [], _unsent: [], _unsent_secret: false, _secret_wipes: 0,
             _sent: 0, _dropped: 0, _wait_ms: timeout_ms, _until: 0, _hurried: false, timeout_ms: timeout_ms,
             detail: "", _argument: "", _is_secret: false, absent: false
         )
 
+    static fn over(stream: TcpStream, timeout_ms: i64) -> FtpControl:
+        var net = NetClient.standalone(net_client_limits_default())
+        var conn: i64 = 0
+        if stream.fd >= 0:
+            match net.adopt_descriptor(stream.fd, ""):
+                case Ok(id): conn = id
+                case Err(_): pass_do_nothing
+        var control = FtpControl(
+            stream: stream, _net: net, _conn: conn, _owns_net: true,
+            _write_op: 0, _read_op: 0,
+            _reader: FtpReplyReader.new(), _surplus: [], _unsent: [], _unsent_secret: false, _secret_wipes: 0,
+            _sent: 0, _dropped: 0, _wait_ms: timeout_ms, _until: 0, _hurried: false, timeout_ms: timeout_ms,
+            detail: "", _argument: "", _is_secret: false, absent: false
+        )
+        control
+
     fn is_open() -> bool:
-        self.stream.is_open()
+        self._conn != 0 and self._net.is_open(self._conn)
 
     me _clear_unsent():
         if self._unsent_secret and self._unsent.len() > 0:
@@ -252,8 +276,25 @@ pub class FtpControl:
         self._unsent = []
         self._unsent_secret = false
 
+    me _cancel_ops():
+        if self._write_op != 0:
+            val op = self._write_op
+            self._write_op = 0
+            self._net.cancel(op)
+        if self._read_op != 0:
+            val op = self._read_op
+            self._read_op = 0
+            self._net.cancel(op)
+
     me close():
-        self.stream.close()
+        self._cancel_ops()
+        if self._conn != 0:
+            val conn = self._conn
+            self._conn = 0
+            self._net.close(conn)
+        if self._owns_net:
+            self._net.shutdown()
+        self.stream = TcpStream.from_accepted_fd(-1)
         if self._is_secret and self._surplus.len() > 0:
             val _wiped = secure_zero_u8_slots(self._surplus)
         self._surplus = []
@@ -266,6 +307,10 @@ pub class FtpControl:
         self.detail = why
         self.close()
         error
+
+    me _remaining_ms() -> i64:
+        val left = self._until - time_now_monotonic_ms()
+        if left > 0: left else: 1
 
     me _wait_from_now(wait_ms: i64):
         self._wait_ms = if self._hurried and wait_ms > FTP_CANCEL_WAIT_MS: FTP_CANCEL_WAIT_MS else: wait_ms
@@ -306,7 +351,7 @@ pub class FtpControl:
     me ask_secret(verb: text, argument: [u8]) -> Result<(), FsError>:
         """Start a command whose argument is secret bytes (such as PASS). Builds
         the wire line directly in a wipeable [u8] buffer and wipes it in-place
-        once flushed, withdrawn, or closed."""
+        once submitted via NetClient.begin_write_secret, withdrawn, or closed."""
         self._clear_unsent()
         self.absent = false
         self._sent = 0
@@ -328,10 +373,10 @@ pub class FtpControl:
     me withdraw() -> bool:
         """Take back a command that is still to be sent; false when it is on
         its way. Half a command cannot be taken back: that closes."""
-        if self._unsent.len() == 0:
+        if self._unsent.len() == 0 and self._write_op == 0:
             return false
         self._clear_unsent()
-        if self._sent > 0:
+        if self._sent > 0 or self._write_op != 0:
             self.close()
         true
 
@@ -367,7 +412,7 @@ pub class FtpControl:
         false
 
     fn has_input() -> bool:
-        self._surplus.len() > 0 or not _peer_is_quiet(self.stream)
+        self._surplus.len() > 0 or self._read_op != 0 or not _peer_is_quiet_net(self._net, self._conn)
 
     fn is_late() -> bool:
         time_now_monotonic_ms() >= self._until
@@ -378,31 +423,57 @@ pub class FtpControl:
         Err(self.fail("{what} after {ftp_wait_text(self._wait_ms)}", ftp_timeout_error()))
 
     me flush() -> Result<FtpTurn, FsError>:
-        """Send what is left of the command."""
+        """Send what is left of the command through NetClient."""
         if not self.is_open():
             self.detail = "not connected"
             return Err(FsError.StaleHandle)
-        if self._unsent.len() == 0:
-            return Ok(FtpTurn.Done)
-        match _send_some(self.stream, self._unsent, self._sent, self._unsent_secret):
-            case Err(error): Err(self.fail("connection lost while sending a command", error))
-            case Ok(count):
-                if count == 0:
-                    return self._nothing_yet("command not taken")
-                self._sent = self._sent + count
-                if self._sent < self._unsent.len():
-                    return Ok(FtpTurn.Working)
+        if self._write_op == 0:
+            if self._unsent.len() == 0:
+                return Ok(FtpTurn.Done)
+            val limit = self._remaining_ms()
+            if self._unsent_secret:
+                var payload = self._unsent
+                val begun = self._net.begin_write_secret(self._conn, payload, limit)
                 self._clear_unsent()
-                self._wait_from_now(self.timeout_ms)
-                Ok(FtpTurn.Done)
+                match begun:
+                    case Err(_): return Err(self.fail("connection lost while sending a command", ftp_reset_error()))
+                    case Ok(h):
+                        self._write_op = h
+                        self._sent = 1
+            else:
+                val payload = self._unsent
+                self._unsent = []
+                match self._net.begin_write(self._conn, payload, limit):
+                    case Err(_): return Err(self.fail("connection lost while sending a command", ftp_reset_error()))
+                    case Ok(h):
+                        self._write_op = h
+                        self._sent = 1
+        match self._net.step(self._write_op, 0):
+            case NetStep.Pending: self._nothing_yet("command not taken")
+            case NetStep.Failed:
+                val err = self._net.result(self._write_op)
+                self._write_op = 0
+                val mapped = match err:
+                    case Err(e): if e.kind == NetErrorKind.Timeout: ftp_timeout_error() else: ftp_reset_error()
+                    case Ok(_): ftp_reset_error()
+                Err(self.fail("connection lost while sending a command", mapped))
+            case NetStep.Done:
+                val wr = self._net.result_write(self._write_op)
+                self._write_op = 0
+                match wr:
+                    case Err(_): Err(self.fail("connection lost while sending a command", ftp_reset_error()))
+                    case Ok(_):
+                        self._clear_unsent()
+                        self._wait_from_now(self.timeout_ms)
+                        Ok(FtpTurn.Done)
 
     me poll() -> Result<FtpTurn, FsError>:
         """Done when the reply is there."""
         if not self.is_open():
             self.detail = "not connected"
             return Err(FsError.StaleHandle)
-        if self._dropped == 0 and self._unsent.len() > 0:
-            if self.has_input():
+        if self._dropped == 0 and (self._unsent.len() > 0 or self._write_op != 0):
+            if self._write_op == 0 and self.has_input():
                 return self._unasked()
             val turn = self.flush()?
             return Ok(if ftp_is_done(turn): FtpTurn.Working else: turn)
@@ -423,19 +494,32 @@ pub class FtpControl:
             self._surplus = []
             val whole = self._feed(rest)
             return if whole: self._reply_over() else: Ok(FtpTurn.Working)
-        match self.stream.read(4096):
-            case Err(_): Err(self.fail("connection lost while waiting for a reply", ftp_reset_error()))
-            case Ok(part):
-                if part.len() == 0:
-                    return Err(self.fail("server closed the connection", ftp_reset_error()))
-                val over = self._feed(part)
-                if self._is_secret:
-                    val _wiped = secure_zero_u8_slots(part)
-                ftp_release_chunk(part)
-                if over:
-                    return self._reply_over()
-                # A peer that never stops sending must not get past the deadline.
-                if self.is_late(): self._nothing_yet("no whole answer") else: Ok(FtpTurn.Working)
+        if self._read_op == 0:
+            match self._net.begin_read(self._conn, 4096, self._remaining_ms()):
+                case Err(_): return Err(self.fail("connection lost while waiting for a reply", ftp_reset_error()))
+                case Ok(h): self._read_op = h
+        match self._net.step(self._read_op, 0):
+            case NetStep.Pending:
+                if self.is_late(): self._nothing_yet("no whole answer") else: Ok(FtpTurn.Waiting)
+            case NetStep.Failed:
+                self._read_op = 0
+                Err(self.fail("connection lost while waiting for a reply", ftp_reset_error()))
+            case NetStep.Done:
+                val rd = self._net.result_read(self._read_op)
+                self._read_op = 0
+                match rd:
+                    case Err(_): Err(self.fail("connection lost while waiting for a reply", ftp_reset_error()))
+                    case Ok(part):
+                        if part.len() == 0:
+                            return Err(self.fail("server closed the connection", ftp_reset_error()))
+                        val over = self._feed(part)
+                        if self._is_secret:
+                            val _wiped = secure_zero_u8_slots(part)
+                        ftp_release_chunk(part)
+                        if over:
+                            return self._reply_over()
+                        # A peer that never stops sending must not get past the deadline.
+                        if self.is_late(): self._nothing_yet("no whole answer") else: Ok(FtpTurn.Working)
 
     me _reply_over() -> Result<FtpTurn, FsError>:
         if self._reader.failure() != "":
@@ -461,7 +545,7 @@ pub class FtpControl:
         ftp_reply_error(reply)
 
 pub class FtpDataChannel:
-    """One data connection, open for a single transfer.
+    """One data connection over `NetClient`, open for a single transfer.
 
     `timeout_ms` without progress is an error. So is a transfer that, over
     `timeout_ms` of waiting, moved less than _LEAST_RATE: a peer that sends a
@@ -469,25 +553,73 @@ pub class FtpDataChannel:
     pieces of a transfer, when the caller has nothing to move, does not count:
     call resume() at the start of each.
     """
-    stream: TcpStream
+    stream: TcpStream                         # read-only fd view for compatibility
+    _net: NetClient
+    _conn: i64                                # 0: closed
+    _owns_net: bool
+    _read_op: i64
+    _write_op: i64
+    _pending_data: [u8]
+    _pending_off: i64
     timeout_ms: i64
     _seen_at: i64                              # when the clock was last read
     _idle_ms: i64                              # time without progress
     _waited_ms: i64                            # of the running rate window; -1 before the first byte
     _moved: i64                                # bytes in that window
 
+    static fn on(net: NetClient, conn: i64, timeout_ms: i64) -> FtpDataChannel:
+        FtpDataChannel(
+            stream: TcpStream.from_accepted_fd(-1), _net: net, _conn: conn, _owns_net: false,
+            _read_op: 0, _write_op: 0, _pending_data: [], _pending_off: 0,
+            timeout_ms: timeout_ms, _seen_at: 0, _idle_ms: 0, _waited_ms: -1, _moved: 0
+        )
+
     static fn over(stream: TcpStream, timeout_ms: i64) -> FtpDataChannel:
-        FtpDataChannel(stream: stream, timeout_ms: timeout_ms, _seen_at: 0, _idle_ms: 0, _waited_ms: -1, _moved: 0)
+        var net = NetClient.standalone(net_client_limits_default())
+        var conn: i64 = 0
+        if stream.fd >= 0:
+            match net.adopt_descriptor(stream.fd, ""):
+                case Ok(id): conn = id
+                case Err(_): pass_do_nothing
+        FtpDataChannel(
+            stream: stream, _net: net, _conn: conn, _owns_net: true,
+            _read_op: 0, _write_op: 0, _pending_data: [], _pending_off: 0,
+            timeout_ms: timeout_ms, _seen_at: 0, _idle_ms: 0, _waited_ms: -1, _moved: 0
+        )
 
     static fn closed() -> FtpDataChannel:
-        FtpDataChannel.over(TcpStream.from_accepted_fd(-1), 0)
+        FtpDataChannel(
+            stream: TcpStream.from_accepted_fd(-1), _net: NetClient.standalone(net_client_limits_default()),
+            _conn: 0, _owns_net: true, _read_op: 0, _write_op: 0, _pending_data: [], _pending_off: 0,
+            timeout_ms: 0, _seen_at: 0, _idle_ms: 0, _waited_ms: -1, _moved: 0
+        )
 
     me close():
-        self.stream.close()
+        if self._read_op != 0:
+            val op = self._read_op
+            self._read_op = 0
+            self._net.cancel(op)
+        if self._write_op != 0:
+            val op = self._write_op
+            self._write_op = 0
+            self._net.cancel(op)
+        if self._conn != 0:
+            val conn = self._conn
+            self._conn = 0
+            self._net.close(conn)
+        if self._owns_net:
+            self._net.shutdown()
+        self.stream = TcpStream.from_accepted_fd(-1)
+        self._pending_data = []
+        self._pending_off = 0
 
     me resume():
         self._seen_at = time_now_monotonic_ms()
         self._idle_ms = 0
+
+    fn _op_timeout_ms() -> i64:
+        val left = self.timeout_ms - self._idle_ms
+        if left > 0: left else: 1
 
     # Accounts for `count` bytes and the time since the last look.
     me _progress(count: i64) -> Result<(), FsError>:
@@ -511,33 +643,94 @@ pub class FtpDataChannel:
         self._moved = 0
         enough
 
+    me _poll_read(max_bytes: i64) -> Result<FtpDataState, FsError>:
+        if self._conn == 0:
+            return Err(ftp_reset_error())
+        if self._read_op == 0:
+            val want = if max_bytes < _PIECE_BYTES: max_bytes else: _PIECE_BYTES
+            match self._net.begin_read(self._conn, want, self._op_timeout_ms()):
+                case Err(_): return Err(ftp_reset_error())
+                case Ok(h): self._read_op = h
+        match self._net.step(self._read_op, 0):
+            case NetStep.Pending:
+                self._progress(0)?
+                Ok(FtpDataState.Quiet)
+            case NetStep.Failed:
+                self._read_op = 0
+                Err(ftp_reset_error())
+            case NetStep.Done:
+                val rd = self._net.result_read(self._read_op)
+                self._read_op = 0
+                match rd:
+                    case Err(_): Err(ftp_reset_error())
+                    case Ok(bytes):
+                        if bytes.len() == 0:
+                            return Ok(FtpDataState.Over)
+                        self._pending_data = bytes
+                        self._pending_off = 0
+                        Ok(FtpDataState.Data)
+
     me look() -> Result<FtpDataState, FsError>:
         """Data means that read() has some."""
-        match probe_tcp_peer(self.stream.fd):
+        if self._pending_off < self._pending_data.len():
+            return Ok(FtpDataState.Data)
+        if self._read_op != 0:
+            return self._poll_read(_PIECE_BYTES)
+        if self._conn == 0:
+            return Err(ftp_reset_error())
+        match self._net.probe_peer(self._conn):
             case TcpPeerProbe.Alive:
                 self._progress(0)?
                 Ok(FtpDataState.Quiet)
-            case TcpPeerProbe.DataPending: Ok(FtpDataState.Data)
+            case TcpPeerProbe.DataPending:
+                self._poll_read(_PIECE_BYTES)
             case _:
-                # The look has used up the error of a reset connection, which
-                # reads as an ordinary end now. But it has no peer any more.
-                match self.stream.read(1):
-                    case Err(_): Err(ftp_reset_error())
-                    case Ok(rest):
-                        if rest.len() > 0 or self.stream.peer_addr().is_err(): Err(ftp_reset_error()) else: Ok(FtpDataState.Over)
+                # A probe cannot tell RST from clean FIN once consumed; read 1
+                # byte through NetClient so RST surfaces as Failed.
+                self._poll_read(1)
 
     me read(max_bytes: i64) -> Result<[u8], FsError>:
         """1..max_bytes bytes, after look() saw them."""
-        match self.stream.read(if max_bytes < _PIECE_BYTES: max_bytes else: _PIECE_BYTES):
-            case Err(_): Err(ftp_reset_error())
-            case Ok(part):
-                if part.len() == 0:
-                    return Err(ftp_reset_error())
-                self._progress(part.len())?
-                Ok(part)
+        if self._pending_off < self._pending_data.len():
+            val avail = self._pending_data.len() - self._pending_off
+            val cap = if max_bytes < _PIECE_BYTES: max_bytes else: _PIECE_BYTES
+            val take = if avail < cap: avail else: cap
+            val part = if self._pending_off == 0 and take == self._pending_data.len():
+                self._pending_data
+            else:
+                self._pending_data[self._pending_off:self._pending_off + take]
+            self._pending_off = self._pending_off + take
+            if self._pending_off >= self._pending_data.len():
+                self._pending_data = []
+                self._pending_off = 0
+            self._progress(part.len())?
+            return Ok(part)
+        match self._poll_read(max_bytes):
+            case Ok(FtpDataState.Data): self.read(max_bytes)
+            case _: Err(ftp_reset_error())
 
     me write(data: [u8], at: i64) -> Result<i64, FsError>:
         """Send some of data[at:]; how much, 0 when the peer has no room now."""
-        val sent = _send_some(self.stream, data, at, false)?
-        self._progress(sent)?
-        Ok(sent)
+        if self._conn == 0:
+            return Err(ftp_reset_error())
+        if self._write_op == 0:
+            val end = if data.len() - at > _PIECE_BYTES: at + _PIECE_BYTES else: data.len()
+            val piece = if at == 0 and end == data.len(): data else: data[at:end]
+            match self._net.begin_write(self._conn, piece, self._op_timeout_ms()):
+                case Err(_): return Err(ftp_reset_error())
+                case Ok(h): self._write_op = h
+        match self._net.step(self._write_op, 0):
+            case NetStep.Pending:
+                self._progress(0)?
+                Ok(0)
+            case NetStep.Failed:
+                self._write_op = 0
+                Err(ftp_reset_error())
+            case NetStep.Done:
+                val wr = self._net.result_write(self._write_op)
+                self._write_op = 0
+                match wr:
+                    case Err(_): Err(ftp_reset_error())
+                    case Ok(count):
+                        self._progress(count)?
+                        Ok(count)

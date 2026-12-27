@@ -19,6 +19,7 @@ use std.nogc_async_mut.ftp.client_channel.{
 }
 use std.nogc_async_mut.ftp.client_errors.{ftp_error_is_timeout, ftp_reply_error, ftp_timeout_error, ftp_wait_text}
 use std.nogc_async_mut.ftp.client_listing.{FTP_MAX_LISTING_BYTES, FTP_MAX_LISTING_LINES, FtpListingReader}
+use std.nogc_async_mut.net_service.client.{NetClient, net_client_limits_default}
 use std.nogc_async_mut.remote_fs.remote_steps.{remote_nap}
 use std.nogc_sync_mut.fs_driver.error.{FsError, errno_of}
 use std.nogc_sync_mut.io.tcp.{TcpStream}
@@ -118,6 +119,7 @@ enum FtpPurpose:
     Store
 
 pub class FtpClient:
+    _net: NetClient
     control: FtpControl
     _data: FtpDataChannel
     _dial: FtpDial
@@ -160,8 +162,10 @@ pub class FtpClient:
     static fn unconnected(addr: text, timeout_ms: i64) -> FtpClient:
         """For begin_connect(). `addr` is `host[:port]`; `timeout_ms` bounds
         every wait for the server."""
+        val net = NetClient.standalone(net_client_limits_default())
         FtpClient(
-            control: FtpControl.over(TcpStream.from_accepted_fd(-1), timeout_ms), _data: FtpDataChannel.closed(), _dial: FtpDial.new(), _dial_started: false,
+            _net: net,
+            control: FtpControl.on(net, 0, timeout_ms), _data: FtpDataChannel.on(net, 0, 0), _dial: FtpDial.on(net), _dial_started: false,
             _addr: addr, _peer_addr: "", _greeting: "", _announced: false, _user: "", _password_bytes: [], _password_wipes: 0, _feature_lines: [], _directory: "/", _use_epsv: false,
             _is_ready: false, _login_until: 0, _login_left_ms: 0, _stage: FtpStage.Rest, _stopping: false, _withdrawn: false,
             _too_late: false, _undecided: false, _transfer: FtpTransfer.Idle, _purpose: FtpPurpose.List, _verb: "", _path: "", _way_back: "",
@@ -261,6 +265,7 @@ pub class FtpClient:
         self._cancel_pending_dial()
         self._data.close()
         self.control.close()
+        self._net.shutdown()
         self._transfer = FtpTransfer.Idle
         self._stage = FtpStage.Rest
         self._wipe_password()
@@ -566,6 +571,9 @@ pub class FtpClient:
         if self.is_running() or self.is_connected():
             return Err(FsError.Busy)
         self._cancel_pending_dial()
+        if self._net.ended:
+            self._net = NetClient.standalone(net_client_limits_default())
+            self._dial = FtpDial.on(self._net)
         self._peer_addr = ""
         self._greeting = ""
         self._announced = false
@@ -604,7 +612,10 @@ pub class FtpClient:
                     return Ok(turn)
         self._dial_started = false
         self._peer_addr = self._dial.peer_addr()
-        self.control = FtpControl.over(self._dial.stream, self.control.timeout_ms)
+        val ctrl_conn = self._dial.conn
+        self._dial.conn = 0
+        self.control = FtpControl.on(self._net, ctrl_conn, self.control.timeout_ms)
+        self.control.stream = TcpStream.from_accepted_fd(self._net._fd_of(ctrl_conn))
         self.control.expect_replies(1, self.control.timeout_ms)
         self._stage = FtpStage.Greeting
         Ok(FtpTurn.Working)
@@ -812,7 +823,9 @@ pub class FtpClient:
             case Ok(turn):
                 if not ftp_is_done(turn):
                     return Ok(turn)
-                self._data = FtpDataChannel.over(self._dial.stream, self.control.timeout_ms)
+                val data_conn = self._dial.conn
+                self._dial.conn = 0
+                self._data = FtpDataChannel.on(self._net, data_conn, self.control.timeout_ms)
                 self._start_command()
 
     # REST 0 takes back the offset of a transfer that did not begin: some
