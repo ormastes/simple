@@ -1,0 +1,795 @@
+"""Pure SOSIX zero-copy WM session & surface-share coordinator.
+
+Runs the exact same frame, input coalescing, dirty-rect damage, occlusion
+culling, bounded inflight pipelining, and deadline-expiry logic across Host WM
+and SimpleOS WM over any `WmHost2d` seam. Zero OS/kernel/GC/GPU-backend imports.
+"""
+
+use std.common.window_protocol.geometry.{Size, Rect, Point, WindowId}
+use std.common.ui.host_input_event.{HostInputEvent, HOST_BTN_NONE}
+use nogc_async_mut.wm.host.{WmHost2d, wm_host_2d_live}
+
+pub struct SosixSlot:
+    value: u32
+
+pub struct SosixGeneration:
+    value: u32
+
+pub struct SosixSequence:
+    value: u64
+
+pub struct SosixTimestampNs:
+    value: u64
+
+pub struct SosixCapacity:
+    value: u32
+
+pub struct SosixCount:
+    value: u64
+
+pub struct SosixByteLen:
+    value: u64
+
+pub enum SosixDecision:
+    Accepted
+    Rejected
+
+pub enum SosixSurfaceLifecycle:
+    Open
+    Closed
+
+pub enum SosixFrameOutcome:
+    Presented
+    SkippedIdle
+    TimedOut
+    Rejected
+
+pub enum SosixTransferMode:
+    ZeroCopyGpu
+    ZeroCopyShm
+    StagedCopyFallback
+
+pub enum SosixZeroCopyPolicy:
+    AllowFallback
+    StrictZeroCopy
+
+pub enum SosixParityVerdict:
+    Identical
+    Diverged
+
+pub struct SosixWmBufferSlot:
+    slot: SosixSlot
+    generation: SosixGeneration
+    byte_len: SosixByteLen
+    transfer_mode: SosixTransferMode
+    lifecycle: SosixSurfaceLifecycle
+
+pub struct SosixWmBufferResult:
+    decision: SosixDecision
+    reason: text
+    slot: SosixWmBufferSlot
+
+pub struct SosixWmInputRecord:
+    sequence: SosixSequence
+    timestamp_ns: SosixTimestampNs
+    is_pointer_move: SosixDecision
+    event: HostInputEvent
+
+pub struct SosixWmInputStream:
+    capacity: SosixCapacity
+    next_sequence: SosixSequence
+    last_timestamp_ns: SosixTimestampNs
+    coalesced_moves: SosixCount
+    events: [SosixWmInputRecord]
+    lifecycle: SosixSurfaceLifecycle
+
+pub struct SosixWmInputTransition:
+    decision: SosixDecision
+    reason: text
+    stream: SosixWmInputStream
+    event: HostInputEvent?
+
+pub struct SosixWmInflightFence:
+    frame_sequence: SosixSequence
+    surface_generation: SosixGeneration
+    deadline_ns: SosixTimestampNs
+    buffer_slot: SosixSlot
+
+pub struct SosixWmDisplayRing:
+    surface_generation: SosixGeneration
+    next_frame_sequence: SosixSequence
+    max_inflight: SosixCapacity
+    inflight: [SosixWmInflightFence]
+    fence_timeout_count: SosixCount
+    lifecycle: SosixSurfaceLifecycle
+
+pub struct SosixWmWindowEntry:
+    id: WindowId
+    bounds: Rect
+    opaque_flag: SosixDecision
+
+pub struct SosixWmFrameReceipt:
+    outcome: SosixFrameOutcome
+    reason: text
+    theme_id: text
+    transfer_mode: SosixTransferMode
+    frame_sequence: SosixSequence
+    surface_generation: SosixGeneration
+    drained_events: SosixCount
+    coalesced_moves: SosixCount
+    visible_windows: SosixCount
+    occluded_culled: SosixCount
+    damage_area: SosixCount
+    fence_timeout_count: SosixCount
+    checksum: text
+
+pub struct SosixWmSession:
+    viewport: Size
+    theme_id: text
+    transfer_mode: SosixTransferMode
+    zero_copy_policy: SosixZeroCopyPolicy
+    display: SosixWmDisplayRing
+    input: SosixWmInputStream
+    buffers: [SosixWmBufferSlot]
+    next_buffer_slot: SosixSlot
+    windows: [SosixWmWindowEntry]
+    damage_rects: [Rect]
+    idle_skips: SosixCount
+    presented_frames: SosixCount
+
+pub struct SosixWmStepResult:
+    session: SosixWmSession
+    receipt: SosixWmFrameReceipt
+
+pub struct SosixWmParityReport:
+    verdict: SosixParityVerdict
+    host_checksum: text
+    simpleos_checksum: text
+    mismatch_reason: text
+
+fn _is_pointer_move_event(event: HostInputEvent) -> bool:
+    match event:
+        HostInputEvent.Pointer(x, y, button, pressed, wheel):
+            button == HOST_BTN_NONE and wheel == 0 and pressed
+        _:
+            false
+
+fn _is_zero_copy_mode(mode: SosixTransferMode) -> bool:
+    match mode:
+        SosixTransferMode.ZeroCopyGpu: true
+        SosixTransferMode.ZeroCopyShm: true
+        SosixTransferMode.StagedCopyFallback: false
+
+fn _transfer_mode_label(mode: SosixTransferMode) -> text:
+    match mode:
+        SosixTransferMode.ZeroCopyGpu: "zero_copy_gpu"
+        SosixTransferMode.ZeroCopyShm: "zero_copy_shm"
+        SosixTransferMode.StagedCopyFallback: "staged_copy_fallback"
+
+fn _frame_outcome_label(outcome: SosixFrameOutcome) -> text:
+    match outcome:
+        SosixFrameOutcome.Presented: "presented"
+        SosixFrameOutcome.SkippedIdle: "skipped_idle"
+        SosixFrameOutcome.TimedOut: "timed_out"
+        SosixFrameOutcome.Rejected: "rejected"
+
+fn _rect_area(r: Rect) -> u64:
+    (r.size.width as u64) * (r.size.height as u64)
+
+fn _rect_covers(outer: Rect, inner: Rect) -> bool:
+    val ox1 = outer.origin.x
+    val oy1 = outer.origin.y
+    val ox2 = ox1 + (outer.size.width as i32)
+    val oy2 = oy1 + (outer.size.height as i32)
+    val ix1 = inner.origin.x
+    val iy1 = inner.origin.y
+    val ix2 = ix1 + (inner.size.width as i32)
+    val iy2 = iy1 + (inner.size.height as i32)
+    ix1 >= ox1 and iy1 >= oy1 and ix2 <= ox2 and iy2 <= oy2
+
+fn _count_occluded_windows(windows: [SosixWmWindowEntry]) -> u64:
+    var culled: u64 = 0u64
+    var i = 0
+    while i < windows.len():
+        val lower = windows[i]
+        var covered = false
+        var j = i + 1
+        while j < windows.len() and not covered:
+            val upper = windows[j]
+            val upper_opaque = match upper.opaque_flag:
+                SosixDecision.Accepted: true
+                SosixDecision.Rejected: false
+            if upper_opaque and _rect_covers(upper.bounds, lower.bounds):
+                covered = true
+            j = j + 1
+        if covered:
+            culled = culled + 1u64
+        i = i + 1
+    culled
+
+fn _total_damage_area(rects: [Rect]) -> u64:
+    var area: u64 = 0u64
+    for r in rects:
+        area = area + _rect_area(r)
+    area
+
+fn _frame_checksum(
+    outcome: SosixFrameOutcome,
+    theme_id: text,
+    viewport: Size,
+    mode: SosixTransferMode,
+    frame_seq: u64,
+    surface_gen: u32,
+    drained: u64,
+    coalesced: u64,
+    visible: u64,
+    occluded: u64,
+    damage_area: u64
+) -> text:
+    (_frame_outcome_label(outcome)
+        + "|theme=" + theme_id
+        + "|vp=" + viewport.width.to_text() + "x" + viewport.height.to_text()
+        + "|mode=" + _transfer_mode_label(mode)
+        + "|seq=" + frame_seq.to_text()
+        + "|gen=" + surface_gen.to_text()
+        + "|ev=" + drained.to_text()
+        + "|coal=" + coalesced.to_text()
+        + "|vis=" + visible.to_text()
+        + "|occ=" + occluded.to_text()
+        + "|dmg=" + damage_area.to_text())
+
+pub fn sosix_wm_session_create(
+    viewport: Size,
+    theme_id: text,
+    max_inflight: SosixCapacity,
+    input_capacity: SosixCapacity,
+    transfer_mode: SosixTransferMode
+) -> SosixWmSession:
+    val eff_inflight = if max_inflight.value == 0u32: 2u32 else: max_inflight.value
+    val eff_input = if input_capacity.value == 0u32: 64u32 else: input_capacity.value
+    val eff_theme = if theme_id.trim() != "": theme_id.trim() else: "liquid_light"
+    val full_rect = Rect.xywh(0, 0, viewport.width as i32, viewport.height as i32)
+    val display = SosixWmDisplayRing(
+        surface_generation: SosixGeneration(value: 1u32),
+        next_frame_sequence: SosixSequence(value: 1u64),
+        max_inflight: SosixCapacity(value: eff_inflight),
+        inflight: [],
+        fence_timeout_count: SosixCount(value: 0u64),
+        lifecycle: SosixSurfaceLifecycle.Open
+    )
+    val input = SosixWmInputStream(
+        capacity: SosixCapacity(value: eff_input),
+        next_sequence: SosixSequence(value: 1u64),
+        last_timestamp_ns: SosixTimestampNs(value: 0u64),
+        coalesced_moves: SosixCount(value: 0u64),
+        events: [],
+        lifecycle: SosixSurfaceLifecycle.Open
+    )
+    SosixWmSession(
+        viewport: viewport,
+        theme_id: eff_theme,
+        transfer_mode: transfer_mode,
+        zero_copy_policy: SosixZeroCopyPolicy.StrictZeroCopy,
+        display: display,
+        input: input,
+        buffers: [],
+        next_buffer_slot: SosixSlot(value: 1u32),
+        windows: [],
+        damage_rects: [full_rect],
+        idle_skips: SosixCount(value: 0u64),
+        presented_frames: SosixCount(value: 0u64)
+    )
+
+pub fn sosix_wm_session_with_zero_copy_policy(
+    session: SosixWmSession,
+    policy: SosixZeroCopyPolicy
+) -> SosixWmSession:
+    SosixWmSession(
+        viewport: session.viewport,
+        theme_id: session.theme_id,
+        transfer_mode: session.transfer_mode,
+        zero_copy_policy: policy,
+        display: session.display,
+        input: session.input,
+        buffers: session.buffers,
+        next_buffer_slot: session.next_buffer_slot,
+        windows: session.windows,
+        damage_rects: session.damage_rects,
+        idle_skips: session.idle_skips,
+        presented_frames: session.presented_frames
+    )
+
+pub fn sosix_wm_session_register_buffer(
+    session: SosixWmSession,
+    byte_len: SosixByteLen
+) -> SosixWmStepResult:
+    val empty_slot = SosixWmBufferSlot(
+        slot: SosixSlot(value: 0u32),
+        generation: session.display.surface_generation,
+        byte_len: byte_len,
+        transfer_mode: session.transfer_mode,
+        lifecycle: SosixSurfaceLifecycle.Closed
+    )
+    if byte_len.value == 0u64:
+        return SosixWmStepResult(
+            session: session,
+            receipt: _rejected_receipt(session, "invalid-buffer-size", 0u64)
+        )
+    val slot = SosixWmBufferSlot(
+        slot: session.next_buffer_slot,
+        generation: session.display.surface_generation,
+        byte_len: byte_len,
+        transfer_mode: session.transfer_mode,
+        lifecycle: SosixSurfaceLifecycle.Open
+    )
+    var buffers = session.buffers
+    buffers.push(slot)
+    val next = SosixWmSession(
+        viewport: session.viewport,
+        theme_id: session.theme_id,
+        transfer_mode: session.transfer_mode,
+        zero_copy_policy: session.zero_copy_policy,
+        display: session.display,
+        input: session.input,
+        buffers: buffers,
+        next_buffer_slot: SosixSlot(value: session.next_buffer_slot.value + 1u32),
+        windows: session.windows,
+        damage_rects: session.damage_rects,
+        idle_skips: session.idle_skips,
+        presented_frames: session.presented_frames
+    )
+    val _unused = empty_slot
+    SosixWmStepResult(
+        session: next,
+        receipt: SosixWmFrameReceipt(
+            outcome: SosixFrameOutcome.Presented,
+            reason: "buffer-registered",
+            theme_id: next.theme_id,
+            transfer_mode: next.transfer_mode,
+            frame_sequence: next.display.next_frame_sequence,
+            surface_generation: next.display.surface_generation,
+            drained_events: SosixCount(value: 0u64),
+            coalesced_moves: next.input.coalesced_moves,
+            visible_windows: SosixCount(value: next.windows.len() as u64),
+            occluded_culled: SosixCount(value: 0u64),
+            damage_area: SosixCount(value: _total_damage_area(next.damage_rects)),
+            fence_timeout_count: next.display.fence_timeout_count,
+            checksum: "buffer-slot=" + slot.slot.value.to_text()
+        )
+    )
+
+pub fn sosix_wm_session_add_window(
+    session: SosixWmSession,
+    id: WindowId,
+    bounds: Rect
+) -> SosixWmSession:
+    var windows = session.windows
+    windows.push(SosixWmWindowEntry(id: id, bounds: bounds, opaque_flag: SosixDecision.Accepted))
+    var damage = session.damage_rects
+    damage.push(bounds)
+    SosixWmSession(
+        viewport: session.viewport,
+        theme_id: session.theme_id,
+        transfer_mode: session.transfer_mode,
+        zero_copy_policy: session.zero_copy_policy,
+        display: session.display,
+        input: session.input,
+        buffers: session.buffers,
+        next_buffer_slot: session.next_buffer_slot,
+        windows: windows,
+        damage_rects: damage,
+        idle_skips: session.idle_skips,
+        presented_frames: session.presented_frames
+    )
+
+pub fn sosix_wm_input_publish_event(
+    stream: SosixWmInputStream,
+    event: HostInputEvent,
+    timestamp_ns: SosixTimestampNs
+) -> SosixWmInputTransition:
+    match stream.lifecycle:
+        SosixSurfaceLifecycle.Closed:
+            return SosixWmInputTransition(
+                decision: SosixDecision.Rejected,
+                reason: "input-stream-closed",
+                stream: stream,
+                event: None
+            )
+        SosixSurfaceLifecycle.Open:
+            ()
+    if timestamp_ns.value < stream.last_timestamp_ns.value:
+        return SosixWmInputTransition(
+            decision: SosixDecision.Rejected,
+            reason: "input-time-regressed",
+            stream: stream,
+            event: None
+        )
+    val is_move = _is_pointer_move_event(event)
+    val rec = SosixWmInputRecord(
+        sequence: stream.next_sequence,
+        timestamp_ns: timestamp_ns,
+        is_pointer_move: if is_move: SosixDecision.Accepted else: SosixDecision.Rejected,
+        event: event
+    )
+    var events = stream.events
+    if is_move and events.len() > 0:
+        val tail = events[events.len() - 1]
+        val tail_is_move = match tail.is_pointer_move:
+            SosixDecision.Accepted: true
+            SosixDecision.Rejected: false
+        if tail_is_move:
+            events[events.len() - 1] = rec
+            val next = SosixWmInputStream(
+                capacity: stream.capacity,
+                next_sequence: SosixSequence(value: stream.next_sequence.value + 1u64),
+                last_timestamp_ns: timestamp_ns,
+                coalesced_moves: SosixCount(value: stream.coalesced_moves.value + 1u64),
+                events: events,
+                lifecycle: stream.lifecycle
+            )
+            return SosixWmInputTransition(
+                decision: SosixDecision.Accepted,
+                reason: "motion-coalesced",
+                stream: next,
+                event: Some(event)
+            )
+    if events.len() >= (stream.capacity.value as i64):
+        return SosixWmInputTransition(
+            decision: SosixDecision.Rejected,
+            reason: "input-backpressure",
+            stream: stream,
+            event: None
+        )
+    events.push(rec)
+    val next = SosixWmInputStream(
+        capacity: stream.capacity,
+        next_sequence: SosixSequence(value: stream.next_sequence.value + 1u64),
+        last_timestamp_ns: timestamp_ns,
+        coalesced_moves: stream.coalesced_moves,
+        events: events,
+        lifecycle: stream.lifecycle
+    )
+    SosixWmInputTransition(
+        decision: SosixDecision.Accepted,
+        reason: "published",
+        stream: next,
+        event: Some(event)
+    )
+
+pub fn sosix_wm_session_submit_inflight(
+    session: SosixWmSession,
+    deadline_ns: SosixTimestampNs
+) -> SosixWmStepResult:
+    if session.display.inflight.len() >= (session.display.max_inflight.value as i64):
+        return SosixWmStepResult(
+            session: session,
+            receipt: _rejected_receipt(session, "display-backpressure", 0u64)
+        )
+    val fence = SosixWmInflightFence(
+        frame_sequence: session.display.next_frame_sequence,
+        surface_generation: session.display.surface_generation,
+        deadline_ns: deadline_ns,
+        buffer_slot: SosixSlot(value: 1u32)
+    )
+    var inflight = session.display.inflight
+    inflight.push(fence)
+    val next_display = SosixWmDisplayRing(
+        surface_generation: session.display.surface_generation,
+        next_frame_sequence: SosixSequence(value: session.display.next_frame_sequence.value + 1u64),
+        max_inflight: session.display.max_inflight,
+        inflight: inflight,
+        fence_timeout_count: session.display.fence_timeout_count,
+        lifecycle: session.display.lifecycle
+    )
+    val next = _with_display(session, next_display)
+    SosixWmStepResult(
+        session: next,
+        receipt: _ok_receipt(next, SosixFrameOutcome.Presented, "submitted", fence.frame_sequence.value, 0u64)
+    )
+
+pub fn sosix_wm_session_complete_oldest(session: SosixWmSession) -> SosixWmStepResult:
+    if session.display.inflight.len() == 0:
+        return SosixWmStepResult(
+            session: session,
+            receipt: _rejected_receipt(session, "no-frame-inflight", 0u64)
+        )
+    val completed = session.display.inflight[0]
+    var remaining: [SosixWmInflightFence] = []
+    var i = 1
+    while i < session.display.inflight.len():
+        remaining.push(session.display.inflight[i])
+        i = i + 1
+    val next_display = SosixWmDisplayRing(
+        surface_generation: session.display.surface_generation,
+        next_frame_sequence: session.display.next_frame_sequence,
+        max_inflight: session.display.max_inflight,
+        inflight: remaining,
+        fence_timeout_count: session.display.fence_timeout_count,
+        lifecycle: session.display.lifecycle
+    )
+    val next = _with_display(session, next_display)
+    SosixWmStepResult(
+        session: next,
+        receipt: _ok_receipt(next, SosixFrameOutcome.Presented, "completed", completed.frame_sequence.value, 0u64)
+    )
+
+pub fn sosix_wm_session_expire_deadline(
+    session: SosixWmSession,
+    now_ns: SosixTimestampNs
+) -> SosixWmStepResult:
+    """Reclaim stale inflight fences past deadline_ns so resize never deadlocks."""
+    var kept: [SosixWmInflightFence] = []
+    var expired: u64 = 0u64
+    for fence in session.display.inflight:
+        if now_ns.value >= fence.deadline_ns.value:
+            expired = expired + 1u64
+        else:
+            kept.push(fence)
+    val next_display = SosixWmDisplayRing(
+        surface_generation: session.display.surface_generation,
+        next_frame_sequence: session.display.next_frame_sequence,
+        max_inflight: session.display.max_inflight,
+        inflight: kept,
+        fence_timeout_count: SosixCount(value: session.display.fence_timeout_count.value + expired),
+        lifecycle: session.display.lifecycle
+    )
+    val next = _with_display(session, next_display)
+    if expired == 0u64:
+        return SosixWmStepResult(
+            session: next,
+            receipt: _ok_receipt(next, SosixFrameOutcome.SkippedIdle, "no-fence-expired", next.display.next_frame_sequence.value, 0u64)
+        )
+    SosixWmStepResult(
+        session: next,
+        receipt: _ok_receipt(next, SosixFrameOutcome.TimedOut, "fence-deadline-expired", next.display.next_frame_sequence.value, 0u64)
+    )
+
+pub fn sosix_wm_session_resize(
+    session: SosixWmSession,
+    new_viewport: Size
+) -> SosixWmStepResult:
+    if session.display.inflight.len() > 0:
+        return SosixWmStepResult(
+            session: session,
+            receipt: _rejected_receipt(session, "resize-with-frames-inflight", 0u64)
+        )
+    if new_viewport.width == 0u32 or new_viewport.height == 0u32:
+        return SosixWmStepResult(
+            session: session,
+            receipt: _rejected_receipt(session, "invalid-viewport", 0u64)
+        )
+    val next_display = SosixWmDisplayRing(
+        surface_generation: SosixGeneration(value: session.display.surface_generation.value + 1u32),
+        next_frame_sequence: session.display.next_frame_sequence,
+        max_inflight: session.display.max_inflight,
+        inflight: [],
+        fence_timeout_count: session.display.fence_timeout_count,
+        lifecycle: session.display.lifecycle
+    )
+    val full_rect = Rect.xywh(0, 0, new_viewport.width as i32, new_viewport.height as i32)
+    val next = SosixWmSession(
+        viewport: new_viewport,
+        theme_id: session.theme_id,
+        transfer_mode: session.transfer_mode,
+        zero_copy_policy: session.zero_copy_policy,
+        display: next_display,
+        input: session.input,
+        buffers: session.buffers,
+        next_buffer_slot: session.next_buffer_slot,
+        windows: session.windows,
+        damage_rects: [full_rect],
+        idle_skips: session.idle_skips,
+        presented_frames: session.presented_frames
+    )
+    SosixWmStepResult(
+        session: next,
+        receipt: _ok_receipt(next, SosixFrameOutcome.Presented, "resized", next.display.next_frame_sequence.value, 0u64)
+    )
+
+pub fn sosix_wm_session_step(
+    session: SosixWmSession,
+    host: WmHost2d
+) -> SosixWmStepResult:
+    """Execute one unified zero-diff WM frame over any WmHost2d seam."""
+    val strict_zero_copy = match session.zero_copy_policy:
+        SosixZeroCopyPolicy.StrictZeroCopy: true
+        SosixZeroCopyPolicy.AllowFallback: false
+    if strict_zero_copy and not _is_zero_copy_mode(session.transfer_mode):
+        return SosixWmStepResult(
+            session: session,
+            receipt: _rejected_receipt(session, "strict-zero-copy-rejected", 0u64)
+        )
+    val drained = session.input.events.len() as u64
+    val cleared_input = SosixWmInputStream(
+        capacity: session.input.capacity,
+        next_sequence: session.input.next_sequence,
+        last_timestamp_ns: session.input.last_timestamp_ns,
+        coalesced_moves: session.input.coalesced_moves,
+        events: [],
+        lifecycle: session.input.lifecycle
+    )
+    val damage_area = _total_damage_area(session.damage_rects)
+    if damage_area == 0u64 and drained == 0u64 and wm_host_2d_live(host):
+        val idle_next = SosixWmSession(
+            viewport: session.viewport,
+            theme_id: session.theme_id,
+            transfer_mode: session.transfer_mode,
+            zero_copy_policy: session.zero_copy_policy,
+            display: session.display,
+            input: cleared_input,
+            buffers: session.buffers,
+            next_buffer_slot: session.next_buffer_slot,
+            windows: session.windows,
+            damage_rects: [],
+            idle_skips: SosixCount(value: session.idle_skips.value + 1u64),
+            presented_frames: session.presented_frames
+        )
+        return SosixWmStepResult(
+            session: idle_next,
+            receipt: _ok_receipt(idle_next, SosixFrameOutcome.SkippedIdle, "no-damage", idle_next.display.next_frame_sequence.value, 0u64)
+        )
+    val surface = host.surface_acquire(session.viewport.width, session.viewport.height)
+    if not surface.ok:
+        return SosixWmStepResult(
+            session: session,
+            receipt: _rejected_receipt(session, surface.state, drained)
+        )
+    val byte_len = (session.viewport.width as i64) * (session.viewport.height as i64) * 4
+    val presented = host.surface_present(surface.id, byte_len)
+    host.surface_release(surface.id)
+    if not presented.ok:
+        return SosixWmStepResult(
+            session: session,
+            receipt: _rejected_receipt(session, presented.state, drained)
+        )
+    val seq = session.display.next_frame_sequence.value
+    val next_display = SosixWmDisplayRing(
+        surface_generation: session.display.surface_generation,
+        next_frame_sequence: SosixSequence(value: seq + 1u64),
+        max_inflight: session.display.max_inflight,
+        inflight: session.display.inflight,
+        fence_timeout_count: session.display.fence_timeout_count,
+        lifecycle: session.display.lifecycle
+    )
+    val next = SosixWmSession(
+        viewport: session.viewport,
+        theme_id: session.theme_id,
+        transfer_mode: session.transfer_mode,
+        zero_copy_policy: session.zero_copy_policy,
+        display: next_display,
+        input: cleared_input,
+        buffers: session.buffers,
+        next_buffer_slot: session.next_buffer_slot,
+        windows: session.windows,
+        damage_rects: [],
+        idle_skips: session.idle_skips,
+        presented_frames: SosixCount(value: session.presented_frames.value + 1u64)
+    )
+    val occluded = _count_occluded_windows(next.windows)
+    val visible = next.windows.len() as u64
+    val cs = _frame_checksum(
+        SosixFrameOutcome.Presented,
+        next.theme_id,
+        next.viewport,
+        next.transfer_mode,
+        seq,
+        next.display.surface_generation.value,
+        drained,
+        next.input.coalesced_moves.value,
+        visible,
+        occluded,
+        damage_area
+    )
+    SosixWmStepResult(
+        session: next,
+        receipt: SosixWmFrameReceipt(
+            outcome: SosixFrameOutcome.Presented,
+            reason: "presented",
+            theme_id: next.theme_id,
+            transfer_mode: next.transfer_mode,
+            frame_sequence: SosixSequence(value: seq),
+            surface_generation: next.display.surface_generation,
+            drained_events: SosixCount(value: drained),
+            coalesced_moves: next.input.coalesced_moves,
+            visible_windows: SosixCount(value: visible),
+            occluded_culled: SosixCount(value: occluded),
+            damage_area: SosixCount(value: damage_area),
+            fence_timeout_count: next.display.fence_timeout_count,
+            checksum: cs
+        )
+    )
+
+pub fn sosix_wm_compare_parity(
+    host_receipt: SosixWmFrameReceipt,
+    simpleos_receipt: SosixWmFrameReceipt
+) -> SosixWmParityReport:
+    if host_receipt.checksum != simpleos_receipt.checksum:
+        return SosixWmParityReport(
+            verdict: SosixParityVerdict.Diverged,
+            host_checksum: host_receipt.checksum,
+            simpleos_checksum: simpleos_receipt.checksum,
+            mismatch_reason: "checksum-mismatch"
+        )
+    SosixWmParityReport(
+        verdict: SosixParityVerdict.Identical,
+        host_checksum: host_receipt.checksum,
+        simpleos_checksum: simpleos_receipt.checksum,
+        mismatch_reason: ""
+    )
+
+fn _with_display(session: SosixWmSession, display: SosixWmDisplayRing) -> SosixWmSession:
+    SosixWmSession(
+        viewport: session.viewport,
+        theme_id: session.theme_id,
+        transfer_mode: session.transfer_mode,
+        zero_copy_policy: session.zero_copy_policy,
+        display: display,
+        input: session.input,
+        buffers: session.buffers,
+        next_buffer_slot: session.next_buffer_slot,
+        windows: session.windows,
+        damage_rects: session.damage_rects,
+        idle_skips: session.idle_skips,
+        presented_frames: session.presented_frames
+    )
+
+fn _ok_receipt(
+    session: SosixWmSession,
+    outcome: SosixFrameOutcome,
+    reason: text,
+    seq: u64,
+    drained: u64
+) -> SosixWmFrameReceipt:
+    val occluded = _count_occluded_windows(session.windows)
+    val visible = session.windows.len() as u64
+    val dmg = _total_damage_area(session.damage_rects)
+    val cs = _frame_checksum(
+        outcome,
+        session.theme_id,
+        session.viewport,
+        session.transfer_mode,
+        seq,
+        session.display.surface_generation.value,
+        drained,
+        session.input.coalesced_moves.value,
+        visible,
+        occluded,
+        dmg
+    )
+    SosixWmFrameReceipt(
+        outcome: outcome,
+        reason: reason,
+        theme_id: session.theme_id,
+        transfer_mode: session.transfer_mode,
+        frame_sequence: SosixSequence(value: seq),
+        surface_generation: session.display.surface_generation,
+        drained_events: SosixCount(value: drained),
+        coalesced_moves: session.input.coalesced_moves,
+        visible_windows: SosixCount(value: visible),
+        occluded_culled: SosixCount(value: occluded),
+        damage_area: SosixCount(value: dmg),
+        fence_timeout_count: session.display.fence_timeout_count,
+        checksum: cs
+    )
+
+fn _rejected_receipt(
+    session: SosixWmSession,
+    reason: text,
+    drained: u64
+) -> SosixWmFrameReceipt:
+    _ok_receipt(session, SosixFrameOutcome.Rejected, reason, session.display.next_frame_sequence.value, drained)
+
+export SosixSlot, SosixGeneration, SosixSequence, SosixTimestampNs
+export SosixCapacity, SosixCount, SosixByteLen
+export SosixDecision, SosixSurfaceLifecycle, SosixFrameOutcome
+export SosixTransferMode, SosixZeroCopyPolicy, SosixParityVerdict
+export SosixWmBufferSlot, SosixWmBufferResult
+export SosixWmInputRecord, SosixWmInputStream, SosixWmInputTransition
+export SosixWmInflightFence, SosixWmDisplayRing, SosixWmWindowEntry
+export SosixWmFrameReceipt, SosixWmSession, SosixWmStepResult, SosixWmParityReport
+export sosix_wm_session_create, sosix_wm_session_with_zero_copy_policy
+export sosix_wm_session_register_buffer, sosix_wm_session_add_window
+export sosix_wm_input_publish_event
+export sosix_wm_session_submit_inflight, sosix_wm_session_complete_oldest
+export sosix_wm_session_expire_deadline, sosix_wm_session_resize
+export sosix_wm_session_step, sosix_wm_compare_parity

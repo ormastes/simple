@@ -1,0 +1,381 @@
+#!/bin/sh
+# wm-single-codebase-guard.shs — Fail-closed guard for zero-diff Host & SimpleOS WM.
+#
+# Plan authority:
+#   doc/03_plan/ui/host_and_simpleos_wm_sosix_zero_diff_unification_plan_2026-12-27.md
+#
+# Checks:
+#   1. Deleted-fork resurrection check:
+#      - Rejects simple_gui_hosted_wm.spl (retired in Wave C slice 1).
+#      - Rejects any new src/os/compositor/host_wm_*.spl or *_hosted_wm.spl file
+#        outside the Wave-C grandfathered list.
+#      - Under --strict-wave-c, rejects all 5 legacy host WM fork files.
+#   2. Zero direct OS / kernel / driver / toolkit / concrete-GPU leaks in
+#      unified WM core files and PR #21539 Layer 2 receipt owners.
+#   3. WmPlatformVariation declares <= 4 fields.
+#   4. src/os/desktop/wm_main.spl has <= 60 non-blank, non-comment code lines.
+#
+# Usage:
+#   sh scripts/audit/wm-single-codebase-guard.shs [--repo|--working|--staged|--strict-wave-c|--selftest] [--root DIR]
+#
+# Exit codes:
+#   0  PASS  — unified WM invariants satisfied
+#   1  FAIL  — one or more violations found
+#   2  ERROR — invalid invocation or missing required path
+set -eu
+
+HERE=$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd -P)
+MODE="repo"
+STRICT_WAVE_C=0
+ROOT=""
+
+usage() {
+  cat <<'EOF'
+Usage: sh scripts/audit/wm-single-codebase-guard.shs [--repo|--working|--staged|--strict-wave-c|--selftest] [--root DIR]
+EOF
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --repo|--all)
+      MODE="repo"
+      shift
+      ;;
+    --working)
+      MODE="working"
+      shift
+      ;;
+    --staged)
+      MODE="staged"
+      shift
+      ;;
+    --strict-wave-c)
+      STRICT_WAVE_C=1
+      shift
+      ;;
+    --selftest)
+      MODE="selftest"
+      shift
+      ;;
+    --root)
+      [ "$#" -ge 2 ] || { echo "ERROR — --root requires a directory" >&2; exit 2; }
+      ROOT=$2
+      shift 2
+      ;;
+    --root=*)
+      ROOT=${1#*=}
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "ERROR — unknown option: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [ -z "$ROOT" ]; then
+  ROOT=$(CDPATH= cd -- "$HERE/../.." 2>/dev/null && pwd -P) || {
+    echo "ERROR — cannot resolve repository root" >&2
+    exit 2
+  }
+fi
+
+if [ "$MODE" != "selftest" ] && [ ! -d "$ROOT" ]; then
+  echo "ERROR — missing root directory: $ROOT" >&2
+  exit 2
+fi
+
+CORE_FORBIDDEN_RE='(os[.]kernel[.]|os[.]drivers[.]framebuffer[.]|os[.]userlib[.]syscall_raw|port_inb|port_outb|serial_println|gui_renderer|GuiRenderer|window_winit|rt_winit_|hosted_backend_|rt_env_get|rt_process_run|detect_os|@when[(]os=|backend_vulkan|backend_metal|backend_cuda|backend_directx|sffi_vulkan|sffi_metal|gpu_ffi)'
+L2_FORBIDDEN_RE='(backend_vulkan|backend_metal|sffi_vulkan|sffi_metal)'
+
+strip_and_scan() {
+  _file=$1
+  _rel=$2
+  _regex=$3
+  awk -v rel="$_rel" -v pat="$_regex" '
+    BEGIN { in_doc = 0; bad = 0 }
+    {
+      sub(/\r$/, "")
+      line = $0
+      t = line
+      gsub(/^[ \t]+|[ \t]+$/, "", t)
+      # Skip full-line comments
+      if (substr(t, 1, 1) == "#") next
+      # Handle triple-quoted docstrings
+      n = gsub(/"""/, "&", line)
+      if (in_doc) {
+        if (n % 2 == 1) in_doc = 0
+        next
+      }
+      if (n % 2 == 1) {
+        in_doc = 1
+        next
+      }
+      if (n > 0) gsub(/"""[^"]*"""/, " ", line)
+      # Strip trailing inline comment outside quotes (best-effort)
+      sub(/[ \t]+#.*$/, "", line)
+      if (line ~ pat) {
+        if (line ~ /^[ \t]*(use|export[ \t]+use|extern[ \t]+fn|@when\(|.*port_inb|.*port_outb|.*serial_println|.*detect_os|.*rt_env_get|.*rt_process_run|.*rt_winit_|.*GuiRenderer)/) {
+          print rel ":" NR ": FORBIDDEN_WM_LEAK: " t
+          bad = 1
+        }
+      }
+    }
+    END { exit bad }
+  ' "$_file"
+}
+
+check_variation_fields() {
+  _file=$1
+  _rel=$2
+  awk -v rel="$_rel" '
+    BEGIN { in_struct = 0; count = 0; found = 0 }
+    {
+      sub(/\r$/, "")
+      if ($0 ~ /^pub[ \t]+struct[ \t]+WmPlatformVariation[ \t]*:/) {
+        in_struct = 1
+        found = 1
+        next
+      }
+      if (in_struct) {
+        if ($0 ~ /^[ \t]*$/) {
+          in_struct = 0
+          next
+        }
+        if ($0 ~ /^[^ \t]/) {
+          in_struct = 0
+          next
+        }
+        t = $0
+        gsub(/^[ \t]+/, "", t)
+        if (substr(t, 1, 1) != "#") count++
+      }
+    }
+    END {
+      if (!found) {
+        print rel ": MISSING_WM_PLATFORM_VARIATION"
+        exit 1
+      }
+      if (count > 4) {
+        print rel ": TOO_MANY_VARIATION_FIELDS: " count " > 4"
+        exit 1
+      }
+      exit 0
+    }
+  ' "$_file"
+}
+
+check_wm_main_lines() {
+  _file=$1
+  _rel=$2
+  awk -v rel="$_rel" '
+    BEGIN { in_doc = 0; count = 0 }
+    {
+      sub(/\r$/, "")
+      line = $0
+      t = line
+      gsub(/^[ \t]+|[ \t]+$/, "", t)
+      if (t == "" || substr(t, 1, 1) == "#") next
+      n = gsub(/"""/, "&", line)
+      if (in_doc) {
+        if (n % 2 == 1) in_doc = 0
+        next
+      }
+      if (n % 2 == 1) {
+        in_doc = 1
+        next
+      }
+      if (n > 0) {
+        # single-line docstring only
+        tmp = t
+        gsub(/"""[^"]*"""/, "", tmp)
+        gsub(/^[ \t]+|[ \t]+$/, "", tmp)
+        if (tmp == "") next
+      }
+      count++
+    }
+    END {
+      if (count > 60) {
+        print rel ": WM_MAIN_TOO_LONG: " count " > 60 code lines"
+        exit 1
+      }
+      exit 0
+    }
+  ' "$_file"
+}
+
+run_guard() {
+  _root=$1
+  _strict=$2
+  _fail=0
+  _checked=0
+
+  # 1. Deleted-fork resurrection check
+  if [ -e "$_root/src/os/compositor/simple_gui_hosted_wm.spl" ]; then
+    echo "src/os/compositor/simple_gui_hosted_wm.spl: FORBIDDEN_SEPARATE_WM_FILE (retired in Wave C slice 1)"
+    _fail=1
+  fi
+
+  if [ "$_strict" -eq 1 ]; then
+    for _legacy in \
+      src/os/compositor/host_compositor_core.spl \
+      src/os/hosted/hosted_entry.spl \
+      src/os/compositor/host_wm_theme_bootstrap.spl \
+      src/os/compositor/simpleos_wm_theme_bootstrap.spl
+    do
+      if [ -e "$_root/$_legacy" ]; then
+        echo "$_legacy: FORBIDDEN_SEPARATE_WM_FILE (strict Wave C)"
+        _fail=1
+      fi
+    done
+  fi
+
+  if [ -d "$_root/src/os/compositor" ]; then
+    for _f in "$_root/src/os/compositor"/host_wm_*.spl "$_root/src/os/compositor"/*_hosted_wm.spl; do
+      [ -e "$_f" ] || continue
+      _base=$(basename -- "$_f")
+      case "$_base" in
+        host_wm_theme_bootstrap.spl)
+          if [ "$_strict" -eq 1 ]; then
+            echo "src/os/compositor/$_base: FORBIDDEN_SEPARATE_WM_FILE"
+            _fail=1
+          fi
+          ;;
+        *)
+          echo "src/os/compositor/$_base: FORBIDDEN_SEPARATE_WM_FILE (new separate host WM file)"
+          _fail=1
+          ;;
+      esac
+    done
+  fi
+
+  # 2. Core leak scan
+  for _rel in \
+    src/os/compositor/compositor.spl \
+    src/os/compositor/wm_platform_variation.spl \
+    src/os/compositor/wm_theme_bootstrap.spl \
+    src/os/desktop/wm_main.spl \
+    src/lib/nogc_async_mut/wm/sosix_wm_session.spl
+  do
+    if [ ! -f "$_root/$_rel" ]; then
+      echo "ERROR — missing required unified WM file: $_rel" >&2
+      return 2
+    fi
+    _checked=$((_checked + 1))
+    if ! strip_and_scan "$_root/$_rel" "$_rel" "$CORE_FORBIDDEN_RE"; then
+      _fail=1
+    fi
+  done
+
+  # 3. PR #21539 Layer 2 receipt owner scan
+  for _rel in \
+    src/os/compositor/compositor_engine2d.spl \
+    src/os/compositor/compositor_gpu_surface_owner.spl
+  do
+    if [ ! -f "$_root/$_rel" ]; then
+      echo "ERROR — missing Layer 2 receipt owner: $_rel" >&2
+      return 2
+    fi
+    _checked=$((_checked + 1))
+    if ! strip_and_scan "$_root/$_rel" "$_rel" "$L2_FORBIDDEN_RE"; then
+      _fail=1
+    fi
+  done
+
+  # 4. Bounded WmPlatformVariation (<= 4 fields) & thin wm_main.spl (<= 60 code lines)
+  if ! check_variation_fields "$_root/src/os/compositor/wm_platform_variation.spl" "src/os/compositor/wm_platform_variation.spl"; then
+    _fail=1
+  fi
+  if ! check_wm_main_lines "$_root/src/os/desktop/wm_main.spl" "src/os/desktop/wm_main.spl"; then
+    _fail=1
+  fi
+
+  if [ "$_checked" -eq 0 ]; then
+    echo "ERROR — 0 files scanned" >&2
+    return 2
+  fi
+  if [ "$_fail" -ne 0 ]; then
+    echo "FAIL — wm-single-codebase-guard found violations across $_checked file(s)"
+    return 1
+  fi
+  echo "PASS — $_checked file(s) checked, 0 violations"
+  return 0
+}
+
+make_valid_fixture() {
+  _dir=$1
+  mkdir -p "$_dir/src/os/compositor" "$_dir/src/os/desktop" "$_dir/src/lib/nogc_async_mut/wm"
+  printf 'use os.compositor.ps2_port_provider.{ps2_port_provider_read_byte}\n' > "$_dir/src/os/compositor/compositor.spl"
+  printf 'pub struct WmPlatformVariation:\n    outer_frame: WmOuterFrameMode\n    initial_2d_backend_hint: text\n    initial_theme_id: text\n    initial_scale_milli: WmScaleMilli\n' > "$_dir/src/os/compositor/wm_platform_variation.spl"
+  printf 'pub fn wm_theme_default_id() -> text:\n    "liquid_light"\n' > "$_dir/src/os/compositor/wm_theme_bootstrap.spl"
+  printf 'use os.compositor.compositor.{Compositor}\npub fn wm_unified_boot() -> text:\n    "ok"\n' > "$_dir/src/os/desktop/wm_main.spl"
+  printf 'use nogc_async_mut.wm.host.{WmHost2d}\n' > "$_dir/src/lib/nogc_async_mut/wm/sosix_wm_session.spl"
+  printf 'use std.gc_async_mut.gpu.engine2d.web_facade.{VulkanFrameReceipt}\n' > "$_dir/src/os/compositor/compositor_engine2d.spl"
+  printf 'use std.gc_async_mut.gpu.engine2d.web_facade.{VulkanFrameReceipt}\n' > "$_dir/src/os/compositor/compositor_gpu_surface_owner.spl"
+}
+
+run_selftest() {
+  _tmp=$(mktemp -d 2>/dev/null || mktemp -d -t wm_guard)
+  trap 'rm -rf "$_tmp"' EXIT
+
+  # 1. Valid fixture -> PASS (0)
+  _f1="$_tmp/ok"
+  make_valid_fixture "$_f1"
+  run_guard "$_f1" 0 >/dev/null || { echo "SELFTEST FAIL: valid fixture failed"; return 1; }
+
+  # 2. Resurrected simple_gui_hosted_wm.spl -> FAIL (1)
+  _f2="$_tmp/fork"
+  make_valid_fixture "$_f2"
+  printf '# resurrected\n' > "$_f2/src/os/compositor/simple_gui_hosted_wm.spl"
+  _rc=0; run_guard "$_f2" 0 >/dev/null 2>&1 || _rc=$?
+  [ "$_rc" -eq 1 ] || { echo "SELFTEST FAIL: resurrected fork expected 1, got $_rc"; return 1; }
+
+  # 3. Kernel leak in compositor.spl -> FAIL (1)
+  _f3="$_tmp/kernel"
+  make_valid_fixture "$_f3"
+  printf 'use os.kernel.boot.cpu.{port_inb}\n' > "$_f3/src/os/compositor/compositor.spl"
+  _rc=0; run_guard "$_f3" 0 >/dev/null 2>&1 || _rc=$?
+  [ "$_rc" -eq 1 ] || { echo "SELFTEST FAIL: kernel leak expected 1, got $_rc"; return 1; }
+
+  # 4. Concrete GPU leak in compositor_engine2d.spl -> FAIL (1)
+  _f4="$_tmp/gpu"
+  make_valid_fixture "$_f4"
+  printf 'use std.gc_async_mut.gpu.engine2d.backend_vulkan.{VulkanFrameReceipt}\n' > "$_f4/src/os/compositor/compositor_engine2d.spl"
+  _rc=0; run_guard "$_f4" 0 >/dev/null 2>&1 || _rc=$?
+  [ "$_rc" -eq 1 ] || { echo "SELFTEST FAIL: gpu leak expected 1, got $_rc"; return 1; }
+
+  # 5. Too many fields in WmPlatformVariation -> FAIL (1)
+  _f5="$_tmp/fields"
+  make_valid_fixture "$_f5"
+  printf 'pub struct WmPlatformVariation:\n    a: text\n    b: text\n    c: text\n    d: text\n    e: text\n' > "$_f5/src/os/compositor/wm_platform_variation.spl"
+  _rc=0; run_guard "$_f5" 0 >/dev/null 2>&1 || _rc=$?
+  [ "$_rc" -eq 1 ] || { echo "SELFTEST FAIL: >4 fields expected 1, got $_rc"; return 1; }
+
+  # 6. wm_main.spl > 60 code lines -> FAIL (1)
+  _f6="$_tmp/long_main"
+  make_valid_fixture "$_f6"
+  awk 'BEGIN { for (i = 1; i <= 65; i++) print "val x" i " = " i }' > "$_f6/src/os/desktop/wm_main.spl"
+  _rc=0; run_guard "$_f6" 0 >/dev/null 2>&1 || _rc=$?
+  [ "$_rc" -eq 1 ] || { echo "SELFTEST FAIL: >60 lines expected 1, got $_rc"; return 1; }
+
+  # 7. Missing required file -> ERROR (2)
+  _f7="$_tmp/missing"
+  mkdir -p "$_f7"
+  _rc=0; run_guard "$_f7" 0 >/dev/null 2>&1 || _rc=$?
+  [ "$_rc" -eq 2 ] || { echo "SELFTEST FAIL: missing file expected 2, got $_rc"; return 1; }
+
+  echo "PASS — selftest (7/7 fixtures)"
+  return 0
+}
+
+if [ "$MODE" = "selftest" ]; then
+  run_selftest
+  exit $?
+fi
+
+run_guard "$ROOT" "$STRICT_WAVE_C"

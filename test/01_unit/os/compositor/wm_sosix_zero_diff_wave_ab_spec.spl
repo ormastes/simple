@@ -1,0 +1,161 @@
+# Purpose and audience: executable unit specification for Waves A–D zero-diff WM unification.
+# @req REQ-SSPEC-OS
+# @cover src/os/compositor/wm_platform_variation.spl 100%
+# @cover src/os/compositor/wm_theme_bootstrap.spl 100%
+# @cover src/os/sosix/host/host_display_producer_adapter.spl 100%
+# @cover src/os/compositor/host_services/display_adapter_common.spl 100%
+# @cover src/os/desktop/wm_main.spl 100%
+
+use std.spec.*
+use common.ui.wm_chrome_theme.{active_wm_theme_id, reset_wm_chrome_theme}
+use os.compositor.headless_host_backend.{HeadlessHostCompositorBackend}
+use os.compositor.wm_platform_variation.{
+    WmOuterFrameMode,
+    wm_platform_variation_from_sosix,
+    wm_platform_variation_is_host_outer_csd
+}
+use os.compositor.wm_theme_bootstrap.{
+    WmThemeOverrideStatus,
+    wm_theme_default_id,
+    wm_theme_next_id,
+    wm_theme_resolve_snapshot,
+    wm_theme_install,
+    wm_theme_install_default,
+    wm_theme_apply_css_override
+}
+use os.compositor.host_services.display_adapter_common.{
+    SOSIX_TRANSFER_MODE_ZERO_COPY_GPU,
+    SOSIX_TRANSFER_MODE_ZERO_COPY_SHM,
+    SOSIX_TRANSFER_MODE_STAGED_COPY_FALLBACK,
+    SosixDamageRectCount,
+    SosixReadbackBytes,
+    SosixRenderDegraded,
+    display_adapter_zero_copy_receipt,
+    display_adapter_staged_fallback_receipt
+}
+use os.desktop.wm_main.{wm_unified_boot}
+use os.sosix.host.service_contract.{sosix_host_configuration_snapshot_create}
+use os.sosix.host.host_display_producer_adapter.{
+    SOSIX_HOST_DISPLAY_X11,
+    SOSIX_HOST_DISPLAY_WAYLAND,
+    SOSIX_HOST_DISPLAY_COCOA,
+    SOSIX_HOST_DISPLAY_WIN32,
+    SOSIX_HOST_DISPLAY_HEADLESS,
+    SOSIX_HOST_DISPLAY_SIMPLEOS_SCANOUT,
+    sosix_host_display_snapshot_produce,
+    sosix_host_display_backend_label
+}
+
+describe "Waves A-D zero-diff WM unification contracts":
+    it "hydrates bounded 4-field WmPlatformVariation for host windowed and SimpleOS scanout":
+        step("Hydrate macOS @2x windowed host policy")
+        val mac_cfg = sosix_host_configuration_snapshot_create("cocoa-windowed", "appkit", "metal", false, "/tmp")
+        val mac_disp = sosix_host_display_snapshot_produce(SOSIX_HOST_DISPLAY_COCOA, 42u64, 1440, 900, 2000)
+        expect(mac_disp.accepted).to_equal(true)
+        val mac_var = wm_platform_variation_from_sosix(mac_cfg, mac_disp.snapshot)
+        val mac_csd = match wm_platform_variation_is_host_outer_csd(mac_var):
+            WmOuterFrameMode.HostWindowedCsd: true
+            WmOuterFrameMode.EmbeddedScanout: false
+        expect(mac_csd).to_equal(true)
+        expect(mac_var.initial_2d_backend_hint).to_equal("metal")
+        expect(mac_var.initial_theme_id).to_equal("liquid_light")
+        expect(mac_var.initial_scale_milli.value).to_equal(2000u32)
+
+        step("Hydrate SimpleOS baremetal scanout policy with auto 2D hint")
+        val sos_cfg = sosix_host_configuration_snapshot_create("simpleos-scanout", "ps2", "", false, "/")
+        val sos_disp = sosix_host_display_snapshot_produce(SOSIX_HOST_DISPLAY_SIMPLEOS_SCANOUT, 7u64, 1280, 720, 1000)
+        expect(sos_disp.accepted).to_equal(true)
+        val sos_var = wm_platform_variation_from_sosix(sos_cfg, sos_disp.snapshot)
+        val sos_embedded = match wm_platform_variation_is_host_outer_csd(sos_var):
+            WmOuterFrameMode.EmbeddedScanout: true
+            WmOuterFrameMode.HostWindowedCsd: false
+        expect(sos_embedded).to_equal(true)
+        expect(sos_var.initial_2d_backend_hint).to_equal("auto")
+        expect(sos_var.initial_theme_id).to_equal("liquid_light")
+        expect(sos_var.initial_scale_milli.value).to_equal(1000u32)
+
+    it "unifies theme bootstrap on liquid_light default and canonical 4-theme cycle":
+        reset_wm_chrome_theme()
+        expect(wm_theme_default_id()).to_equal("liquid_light")
+        expect(wm_theme_next_id("liquid_light")).to_equal("liquid_dark")
+        expect(wm_theme_next_id("liquid_dark")).to_equal("aqua_light")
+        expect(wm_theme_next_id("aqua_light")).to_equal("aqua_dark")
+        expect(wm_theme_next_id("aqua_dark")).to_equal("liquid_light")
+        expect(wm_theme_next_id("glass_light")).to_equal("glass_dark")
+        expect(wm_theme_next_id("glass_dark")).to_equal("liquid_light")
+
+        val snap = wm_theme_install_default()
+        expect(snap.id).to_equal("liquid_light")
+        expect(active_wm_theme_id()).to_equal("liquid_light")
+        expect(wm_theme_resolve_snapshot("aqua_dark").id).to_equal("aqua_dark")
+        expect(wm_theme_resolve_snapshot("unknown-theme").id).to_equal("liquid_light")
+
+        val empty_css = match wm_theme_apply_css_override("   "):
+            WmThemeOverrideStatus.Unchanged: true
+            WmThemeOverrideStatus.Applied: false
+        expect(empty_css).to_equal(true)
+
+        val valid_css = match wm_theme_apply_css_override("--wm-bg: #102030; --wm-fg: #f8fafc;"):
+            WmThemeOverrideStatus.Applied: true
+            WmThemeOverrideStatus.Unchanged: false
+        expect(valid_css).to_equal(true)
+        expect(wm_theme_install("aqua_light").id).to_equal("aqua_light")
+        reset_wm_chrome_theme()
+
+    it "accepts all 6 SOSIX display backends and rejects unsupported values":
+        val x11 = sosix_host_display_snapshot_produce(SOSIX_HOST_DISPLAY_X11, 1u64, 800, 600, 1000)
+        val wl = sosix_host_display_snapshot_produce(SOSIX_HOST_DISPLAY_WAYLAND, 2u64, 800, 600, 1000)
+        val mac = sosix_host_display_snapshot_produce(SOSIX_HOST_DISPLAY_COCOA, 3u64, 800, 600, 2000)
+        val win = sosix_host_display_snapshot_produce(SOSIX_HOST_DISPLAY_WIN32, 4u64, 800, 600, 1500)
+        val hl = sosix_host_display_snapshot_produce(SOSIX_HOST_DISPLAY_HEADLESS, 5u64, 800, 600, 1000)
+        val sos = sosix_host_display_snapshot_produce(SOSIX_HOST_DISPLAY_SIMPLEOS_SCANOUT, 6u64, 1024, 768, 1000)
+        expect(x11.accepted and wl.accepted and mac.accepted and win.accepted and hl.accepted and sos.accepted).to_equal(true)
+        expect(sosix_host_display_backend_label(x11.snapshot)).to_equal("x11")
+        expect(sosix_host_display_backend_label(wl.snapshot)).to_equal("wayland")
+        expect(sosix_host_display_backend_label(mac.snapshot)).to_equal("cocoa")
+        expect(sosix_host_display_backend_label(win.snapshot)).to_equal("win32")
+        expect(sosix_host_display_backend_label(hl.snapshot)).to_equal("headless")
+        expect(sosix_host_display_backend_label(sos.snapshot)).to_equal("simpleos-scanout")
+        expect(sosix_host_display_snapshot_produce(0u8, 1u64, 800, 600, 1000).reason).to_equal("unsupported-display-backend")
+        expect(sosix_host_display_snapshot_produce(99u8, 1u64, 800, 600, 1000).reason).to_equal("unsupported-display-backend")
+
+    it "reports zero-copy cleanliness and staged-copy degradation honestly":
+        val zc_gpu = display_adapter_zero_copy_receipt(SOSIX_TRANSFER_MODE_ZERO_COPY_GPU, SosixDamageRectCount(value: 2u32))
+        val zc_clean = match zc_gpu.degraded:
+            SosixRenderDegraded.Clean: true
+            SosixRenderDegraded.Degraded: false
+        expect(zc_clean).to_equal(true)
+        expect(zc_gpu.transfer_mode).to_equal(SOSIX_TRANSFER_MODE_ZERO_COPY_GPU)
+        expect(zc_gpu.cpu_readback_bytes.value).to_equal(0u64)
+        expect(zc_gpu.damage_rect_count.value).to_equal(2u32)
+
+        val zc_shm = display_adapter_zero_copy_receipt(SOSIX_TRANSFER_MODE_ZERO_COPY_SHM, SosixDamageRectCount(value: 1u32))
+        expect(zc_shm.transfer_mode).to_equal(SOSIX_TRANSFER_MODE_ZERO_COPY_SHM)
+
+        val fb = display_adapter_staged_fallback_receipt("ext-memory-unavailable:staged-upload", SosixReadbackBytes(value: 4096u64), SosixDamageRectCount(value: 3u32))
+        val fb_degraded = match fb.degraded:
+            SosixRenderDegraded.Degraded: true
+            SosixRenderDegraded.Clean: false
+        expect(fb_degraded).to_equal(true)
+        expect(fb.transfer_mode).to_equal(SOSIX_TRANSFER_MODE_STAGED_COPY_FALLBACK)
+        expect(fb.degraded_reason).to_equal("ext-memory-unavailable:staged-upload")
+        expect(fb.cpu_readback_bytes.value).to_equal(4096u64)
+
+    it "boots the single unified WM identically for Host and SimpleOS configs":
+        reset_wm_chrome_theme()
+        val host_cfg = sosix_host_configuration_snapshot_create("wayland-windowed", "wayland", "vulkan", false, "/tmp")
+        val host_disp = sosix_host_display_snapshot_produce(SOSIX_HOST_DISPLAY_WAYLAND, 11u64, 1024, 640, 1500)
+        val host_boot = wm_unified_boot(host_cfg, host_disp.snapshot, HeadlessHostCompositorBackend.new(1024, 640), "")
+        expect(host_boot.resolved_theme_id).to_equal("liquid_light")
+        expect(host_boot.display_backend_label).to_equal("wayland")
+        expect(host_boot.variation.initial_2d_backend_hint).to_equal("vulkan")
+        expect(host_boot.variation.initial_scale_milli.value).to_equal(1500u32)
+
+        val sos_cfg = sosix_host_configuration_snapshot_create("simpleos-scanout", "ps2", "cpu", false, "/")
+        val sos_disp = sosix_host_display_snapshot_produce(SOSIX_HOST_DISPLAY_SIMPLEOS_SCANOUT, 12u64, 1024, 640, 1000)
+        val sos_boot = wm_unified_boot(sos_cfg, sos_disp.snapshot, HeadlessHostCompositorBackend.new(1024, 640), "")
+        expect(sos_boot.resolved_theme_id).to_equal("liquid_light")
+        expect(sos_boot.display_backend_label).to_equal("simpleos-scanout")
+        expect(sos_boot.variation.initial_2d_backend_hint).to_equal("cpu")
+        expect(sos_boot.variation.initial_scale_milli.value).to_equal(1000u32)
+        reset_wm_chrome_theme()
