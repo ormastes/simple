@@ -5,6 +5,7 @@
 - **Upstream `ormastes/simple-os` mirror SHA:** `5aaacf443f4` (`5aaacf443f4b6a46dd2c4fb6007dede173f720c9`)
 - **Host:** `thor` (`linux_aarch64`, 14 CPUs, 122 GiB RAM)
 - **Prior plans superseded/extended:** `qemu_simpleos_only_carbon_closure_plan_2026-12-19.md`
+- **Follow-on replan (2026-12-27):** [carbon_remaining_bug_todo_closure_replan_2026-12-27.md](carbon_remaining_bug_todo_closure_replan_2026-12-27.md) (Waves 12–14: drain remaining 58 open essential P1s including 18 Rust-seed P1s, rebuild fresh `file -> obj` self-hosted compiler, and close verifiable `fixed`/`verification_pending` bugs & TODOs)
 
 ## Host Capability Matrix (`thor`)
 
