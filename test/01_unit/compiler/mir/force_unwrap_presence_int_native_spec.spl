@@ -1,0 +1,47 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Force-unwrap `!` preserves presence-word integer payloads natively
+
+Regression spec for the `expr_dispatch.spl` `HirExprKind.Unwrap` (`expr!`)
+`presence_word_locals` path: a presence-carrying integer word (`d.get(k)`,
+`xs.first().?`) is already decoded by its producer, so `expr!` must NOT call
+`decode_runtime_value` on an integer result or re-mark the result as a runtime
+value (which would double-unbox `0`, negative, `3`, and non-zero integers).
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val FORCE_UNWRAP_INT_SRC =
+    "fn check_dict(d: Dict<text, i64>, c: bool) -> text:\n" +
+    "    val z = d.get(\"zero\")!\n" +
+    "    val n = d.get(\"neg\")!\n" +
+    "    val t = d.get(\"three\")!\n" +
+    "    val p = d.get(\"pos\")!\n" +
+    "    val beside = if c: d.get(\"three\")! else: 0.5\n" +
+    "    val sum = z + n + t + p\n" +
+    "    \"\{z\} \{n\} \{t\} \{p\} \{sum\} \{beside\}\"\n" +
+    "fn check_plain(a: i64?, b: i64?, c: i64?, d: i64?) -> text:\n" +
+    "    \"\{a!\} \{b!\} \{c!\} \{d!\}\"\n" +
+    "fn check_list(xs: [i64]) -> text:\n" +
+    "    val first = xs.first().?\n" +
+    "    val v = first!\n" +
+    "    \"\{v\}\"\n" +
+    "fn main() -> i64:\n" +
+    "    val d = \{\"zero\": 0, \"neg\": -7, \"three\": 3, \"pos\": 42\}\n" +
+    "    print check_dict(d, true)\n" +
+    "    print check_dict(d, false)\n" +
+    "    print check_plain(Some(0), Some(-19), Some(3), Some(42))\n" +
+    "    print check_list([0]) + \" \" + check_list([-7]) + \" \" + check_list([3]) + \" \" + check_list([42])\n" +
+    "    0\n"
+
+describe "force-unwrap ! preserves integer payloads on presence-word and plain Option values":
+    if host_os() != "linux":
+        skip("compiled", "the link line uses Linux linker flags")
+    else:
+        it "preserves 0, negative, 3, and non-zero integers across d.get(k)!, first().?!, and i64?!":
+            expect(native_program_output(FORCE_UNWRAP_INT_SRC, "force_unwrap_presence_int_native")).to_equal(
+                "0 -7 3 42 38 3.0\n0 -7 3 42 38 0.5\n0 -19 3 42\n0 -7 3 42\n"
+            )
