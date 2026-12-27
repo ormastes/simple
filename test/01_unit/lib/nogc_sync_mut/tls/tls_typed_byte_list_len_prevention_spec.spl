@@ -1,0 +1,137 @@
+# @cover src/lib/nogc_sync_mut/tls/_TlsUtilities/hex_encoding.spl
+# @tag: unit, tls, crypto, native
+"""
+## Purpose and audience
+Purpose: Prevent regressions of tls_byte_lists_measured_through_untyped_len_2026-12-25:
+1. All TLS byte-list helpers measure lists through typed `.len()`, preserving full byte lists
+   across embedded `0x00` bytes at leading, interior, and trailing positions.
+2. TLS handshake, record, cipher, and RSA PKCS#1 v1.5 decryption hooks preserve embedded
+   `0x00` bytes end-to-end without C-string NUL truncation or untyped `len()` misreads.
+3. None of the repaired TLS byte-list modules re-import untyped `text_ops.len`.
+Audience: TLS and core I/O maintainers.
+"""
+
+use std.spec.*
+use std.io_runtime.{file_read}
+use std.common.crypto.rsa_pkcs1.{rsa_pkcs1_public_encrypt}
+use std.nogc_sync_mut.io.tls_common_hooks.{tls_hook_rsa_decrypt_hex}
+use std.nogc_sync_mut.tls.utilities.{
+    bytes_to_hex, format_hex, hex_to_bytes, constant_time_compare,
+    pad_to_length, xor_with_byte, concat_bytes, slice, tls_sha256
+}
+use std.nogc_sync_mut.tls.cipher.{hmac_sha256, tls_prf}
+use std.nogc_sync_mut.tls.handshake.{
+    build_handshake_message, parse_handshake_message,
+    build_client_key_exchange, parse_finished_message
+}
+use std.nogc_sync_mut.tls.record.{parse_tls_record, parse_alert}
+
+val N_512_HEX = "ac95ba189a6f0744166f3f77fbbaa666abc2dbed68d80cf88bb76c8cfab5a3f471ae4b356df237ba89b44a3087b5c043d749c63cd945ce8270a839176473d803"
+val E_512_HEX = "010001"
+val KEY_DER_512_HEX = "30820139020100024100ac95ba189a6f0744166f3f77fbbaa666abc2dbed68d80cf88bb76c8cfab5a3f471ae4b356df237ba89b44a3087b5c043d749c63cd945ce8270a839176473d8030203010001024017a5dc7e0a8b341fac434a1b12af1ca5ecdb226f81723934c55038db886ee32c1db731e0d8a976eac839b873853fe36aeb5a603f558c33827d28bd920fadec81022100c3a5b7d9e1f30517293b4d5f61738597a9bbcdeff1031527394b5d6f718395d1022100e1d2c3b4a5968778695a4b3c2d1e0ff1e2d3c4b5a69788796a5b4c3d2e1f019302202b00d0e16645a957c6eb4efd690920530eaec5fc38686a0cde0e0fb2802be11102203fe16a4130d25b3221c34c2312b43d58748ce949657dda3a566ecb2b475fb807022038c1942d884941c2d94d841e3f21bd6dbc6eaed86a18a1d8bcf131578a8e43af"
+
+fn _hex_to_u8_list(hex_text: text) -> [u8]:
+    val raw = hex_to_bytes(hex_text)
+    var out: [u8] = []
+    for v in raw:
+        out.push(v.to_u8())
+    out
+
+fn _u8_list_to_hex(data: [u8]) -> text:
+    var ints: [i64] = []
+    for b in data:
+        ints.push(b.to_i64())
+    bytes_to_hex(ints)
+
+describe "TLS typed byte-list length and embedded-NUL preservation":
+    it "measures byte lists accurately across leading, interior, and trailing zero bytes":
+        val sample: [i64] = [0, 255, 0, 16, 0]
+        expect(bytes_to_hex(sample)).to_equal("00ff001000")
+        expect(format_hex(sample)).to_equal("00ff001000")
+        expect(hex_to_bytes("00ff001000")).to_equal(sample)
+
+        expect(constant_time_compare([1, 0, 2, 0, 9], [1, 0, 2, 0, 9])).to_equal(true)
+        expect(constant_time_compare([1, 0, 2, 0, 9], [1, 0, 2, 0, 8])).to_equal(false)
+        expect(constant_time_compare([0, 1], [0, 1, 0])).to_equal(false)
+
+        expect(pad_to_length([0, 7], 5)).to_equal([0, 7, 0, 0, 0])
+        expect(xor_with_byte([0, 255, 170], 255)).to_equal([255, 0, 85])
+        expect(concat_bytes([0, 1], [0, 2, 0])).to_equal([0, 1, 0, 2, 0])
+        expect(slice([9, 0, 8, 0, 7], 1, 4)).to_equal([0, 8, 0])
+
+        val digest_full = tls_sha256([0, 97, 0, 98, 0])
+        val digest_short = tls_sha256([0])
+        expect(digest_full.len()).to_equal(32)
+        expect(constant_time_compare(digest_full, digest_short)).to_equal(false)
+
+    it "preserves full lengths in TLS handshake, record, and cipher byte-list functions":
+        val body: [i64] = [0, 1, 0, 2, 3, 0]
+        val (mtype, mlen, mdata) = build_handshake_message(16, body)
+        expect(mtype).to_equal(16)
+        expect(mlen).to_equal(6)
+        expect(mdata).to_equal(body)
+
+        val parsed_hs = parse_handshake_message([16, 0, 0, 6, 0, 1, 0, 2, 3, 0]).unwrap()
+        expect(parsed_hs.0).to_equal(16)
+        expect(parsed_hs.1).to_equal(6)
+        expect(parsed_hs.2).to_equal(body)
+
+        val (cke_len, cke_data) = build_client_key_exchange([0, 42, 0, 99])
+        expect(cke_len).to_equal(4)
+        expect(cke_data).to_equal([0, 42, 0, 99])
+
+        val verify12: [i64] = [0, 1, 2, 0, 4, 5, 0, 7, 8, 0, 10, 0]
+        expect(parse_finished_message(verify12).unwrap()).to_equal(verify12)
+        expect(parse_finished_message([0, 1, 2])).to_be_nil()
+
+        val rec = parse_tls_record([23, 3, 3, 0, 4, 0, 99, 0, 1]).unwrap()
+        expect(rec.0).to_equal(23)
+        expect(rec.1).to_equal(771)
+        expect(rec.2).to_equal([0, 99, 0, 1])
+
+        val alert = parse_alert([2, 0]).unwrap()
+        expect(alert.0).to_equal(2)
+        expect(alert.1).to_equal(0)
+
+        val mac1 = hmac_sha256([0, 1, 0, 2], [0, 10, 0, 20, 1])
+        val mac2 = hmac_sha256([0, 1, 0, 2], [0, 10, 0, 20, 2])
+        expect(mac1.len()).to_equal(32)
+        expect(constant_time_compare(mac1, mac2)).to_equal(false)
+
+        val prf_out = tls_prf([0, 7, 0, 8, 9], "key expansion", [0, 1, 0, 2], 40)
+        expect(prf_out.len()).to_equal(40)
+
+    it "decrypts RSA PreMasterSecret containing embedded and trailing zero bytes without truncation":
+        # 48-byte TLS 1.2 PreMasterSecret (0x03 0x03 followed by 46 bytes including leading/middle/trailing 0x00).
+        val pms_hex = "03030000112200334400556677889900aabbccdd00eeff0001020300040506070809000a0b0c0d0e0f00102030000000"
+        expect(pms_hex.len()).to_equal(96)
+        val ct_bytes = rsa_pkcs1_public_encrypt(
+            _hex_to_u8_list(N_512_HEX),
+            _hex_to_u8_list(E_512_HEX),
+            _hex_to_u8_list(pms_hex)
+        )
+        expect(ct_bytes.len()).to_equal(64)
+        val decrypted_hex = tls_hook_rsa_decrypt_hex(_u8_list_to_hex(ct_bytes), KEY_DER_512_HEX)
+        expect(decrypted_hex).to_equal(pms_hex)
+
+    it "keeps all repaired TLS byte-list modules free of untyped len imports":
+        val byte_list_modules = [
+            "src/lib/nogc_sync_mut/tls/_TlsUtilities/hex_encoding.spl",
+            "src/lib/nogc_sync_mut/tls/cipher.spl",
+            "src/lib/nogc_sync_mut/tls/handshake.spl",
+            "src/lib/nogc_sync_mut/tls/record.spl",
+            "src/lib/nogc_async_mut/io/tls.spl",
+            "src/lib/nogc_async_mut/io/tls_common.spl",
+            "src/lib/nogc_async_mut/io/tls_handshake.spl",
+            "src/lib/nogc_async_mut/io/tls_io.spl"
+        ]
+        for path in byte_list_modules:
+            val src = file_read(path)
+            expect(src.contains("text_ops.{len")).to_equal(false)
+            expect(src.contains("utilities.{len,")).to_equal(false)
+            expect(src.contains(", len}")).to_equal(false)
+            expect(src.contains(", len,")).to_equal(false)
+
+        val hooks_src = file_read("src/lib/nogc_sync_mut/io/tls_common_hooks.spl")
+        expect(hooks_src).to_contain("rsa_pkcs1_decrypt_key_bytes(text_to_bytes(ciphertext), text_to_bytes(private_key))")
+        expect(hooks_src).to_contain("if ciphertext.len() == 0 or private_key.len() == 0:")
