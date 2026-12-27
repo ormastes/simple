@@ -34,7 +34,7 @@ observation_budget_ms=${13}
 # forwarded in that order as SIMPLE_FILE_WORKERS, SIMPLE_NATIVE_GO_TO_END and
 # SIMPLE_MIR_SHARD_COUNT (systemd does not
 # inherit, and the compiler runs under env -i).
-bootstrap_flag=1 whole_program_env= per_file_env=
+bootstrap_flag=1 whole_program_env= per_file_env= per_file_fw_disabled=0
 if [ "$worker_arg_count" -ge 34 ]; then
   case "${14}" in
     per-file|per-file:*)
@@ -48,6 +48,7 @@ if [ "$worker_arg_count" -ge 34 ]; then
               echo 'stage3 worker: fw=0 selects phased HIR/MIR, which is debug-only; set SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 to use it' >&2
               exit 64
             }
+            per_file_fw_disabled=1
             per_file_env="$per_file_env SIMPLE_FILE_WORKERS=0" ;;
           fw=1) per_file_env="$per_file_env SIMPLE_FILE_WORKERS=1" ;;
           gte=0|gte=1) per_file_env="$per_file_env SIMPLE_NATIVE_GO_TO_END=${lane_item#gte=}" ;;
@@ -260,9 +261,13 @@ case "${SIMPLE_LIB_UNITS_ACTIVATE:-}" in
   1) lib_units_env=SIMPLE_LIB_UNITS_ACTIVATE=1 ;;
   *) echo 'stage3 worker: SIMPLE_LIB_UNITS_ACTIVATE must be unset or exactly 1' >&2; exit 64 ;;
 esac
+single_low_mem_env=
+if [ -z "$whole_program_env" ] && [ "$per_file_fw_disabled" != 1 ] && [ "$threads" -le 1 ]; then
+  single_low_mem_env=SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY=1
+fi
 bootstrap_stage3_run_transcribed "$transcript" "$root" "$log" \
   "$worker_home" "$worker_tmp" "$worker_path" RUST_LOG=error LIBRARY_PATH= \
-  SIMPLE_BOOTSTRAP_LINK_COMPAT_SHA256=absent SIMPLE_BOOTSTRAP="${bootstrap_flag}" ${whole_program_env} ${lib_units_env} ${per_file_env} \
+  SIMPLE_BOOTSTRAP_LINK_COMPAT_SHA256=absent SIMPLE_BOOTSTRAP="${bootstrap_flag}" ${whole_program_env} ${lib_units_env} ${per_file_env} ${single_low_mem_env} \
   ${lib_units_env:+SIMPLE_BOOTSTRAP_STAGE3=1} \
   SIMPLE_ABI_POLICY="$abi_policy" SIMPLE_ABI_ADMISSION_RECEIPT="$abi_receipt" \
   SIMPLE_NO_DEPRECATED_WARNINGS=1 SIMPLE_STAGE3_STREAMING_SURFACES="$stage3_streaming_surfaces" \

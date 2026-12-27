@@ -1133,6 +1133,10 @@ if [ "$stage3_lowering_lane" = per-file ]; then
   fi
   stage3_lowering_lane="per-file$stage3_per_file_lane"
 fi
+stage3_single_low_mem_env=
+if [ "$stage3_lowering_lane" != whole-program ] && [ "${stage3_file_workers:-1}" != 0 ] && [ "$stage3_threads" -le 1 ]; then
+  stage3_single_low_mem_env=SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY=1
+fi
 # Keep the hash, transcribed compiler environment and worker route in agreement
 # for the opt-in low-memory HIR residency lane. The launchers below also pass
 # these values through systemd/cgroup boundaries, which may drop ambient env.
@@ -1225,6 +1229,10 @@ fi
 # Activated units need the same Stage 3 selector as the inline build. Bind
 # it to the resume receipt only for that opt-in, alongside the worker vector.
 BSTAGE3_INVOCATION_CONTRACT=resume-stage3-v1
+stage3_single_low_mem_env=
+if [ -z "${stage3_whole_program_env:-}" ] && [ "${stage3_file_workers:-1}" != 0 ] && [ "$stage3_threads" -le 1 ]; then
+  stage3_single_low_mem_env=SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY=1
+fi
 resume_mir_count=${stage3_mir_shard_count:-}
 if [ -n "$stage3_whole_program_env" ]; then resume_mir_count=${stage3_mir_shard_count_env#*=}; fi
 resume_shard_budget=$(bootstrap_stage3_resume_shard_budget "$root" "$stage3_threads" "$stage3_compiler_cap" "$stage3_rss_cap_mode") || exit 1
@@ -1251,7 +1259,7 @@ resume_compiler_ceiling=${stage3_compiler_ceiling_env#*=}
 resume_diagnostics=$(printf "%s" "$stage3_diagnostic_env" | tr "\n" " ")"
 stage3_args=$(bootstrap_stage3_args_sha256 \
   "RUST_LOG=error" "LIBRARY_PATH=" "SIMPLE_BOOTSTRAP_LINK_COMPAT_SHA256=absent" \
-  "SIMPLE_BOOTSTRAP=$stage3_bootstrap_flag" ${stage3_whole_program_env} ${stage3_lib_units_env} ${stage3_per_file_env} \
+  "SIMPLE_BOOTSTRAP=$stage3_bootstrap_flag" ${stage3_whole_program_env} ${stage3_lib_units_env} ${stage3_per_file_env} ${stage3_single_low_mem_env} \
   ${stage3_lib_units_env:+SIMPLE_BOOTSTRAP_STAGE3=1} \
   "SIMPLE_ABI_POLICY=$resume_abi_policy" \
   "SIMPLE_ABI_ADMISSION_RECEIPT=$stage2_admission" \
