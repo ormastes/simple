@@ -1,6 +1,6 @@
 # A spec doing several bcrypt KDF derivations aborts the test child with rc=255 and NO verdict
 
-**Status:** OPEN, reopened 2026-12-25: one compiled derivation still peaks at 2.3 GB (Stage 2 from 52511d7e419). The seed runs pass.
+**Status:** VERIFICATION_PENDING (updated 2026-12-27: native Eksblowfish memory leak fixed in `d4ee087ab6`/`37817e96bf` and verified in `doc/08_tracking/evidence/w4_creds_bcrypt_p2_2026-12-27.md` — `kdf_retention.spl` N=4 peaks at 1,884 KiB in 0.04s, N=100 at 4,984 KiB in 1.33s; awaits full Stage-4 native `simple_test_runner` verdict on `credential_kdf_multi_derivation_spec.spl`).
 Status re-verified 2026-08-17 by source inspection (triage shard 00).
 
 - **Filed:** 2026-08-08
