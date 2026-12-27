@@ -10,7 +10,18 @@
 
 const fs = require("fs");
 const path = require("path");
-const { spawnSync, execSync } = require("child_process");
+const { spawnSync } = require("child_process");
+const { composedCss } = require("./compose.js");
+const {
+  SCENE_CSS,
+  GALLERY_LAYOUT_CSS,
+  roundIconHtml,
+  wmWindowHtml,
+  topMenuBarHtml,
+  taskbarHtml,
+  desktopWidgetsHtml,
+  renderShowcaseDocument,
+} = require("./showcase_shell.js");
 
 const repo = path.resolve(__dirname, "../..");
 const work = path.join(repo, "build/theme_four_config");
@@ -28,22 +39,6 @@ const attrs = opt("--attrs", "");
 const electron = process.env.ELECTRON_BIN || path.join(repo, "tools/electron-shell/node_modules/electron/dist/electron.exe");
 fs.mkdirSync(tmp, { recursive: true });
 
-// The bundled UI fonts, taken from the repository objects (the checkout may be sparse).
-function fontFace() {
-  const dir = path.join(work, "fonts");
-  const get = (name, blob) => { const f = path.join(dir, name); if (!fs.existsSync(f)) { fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(f, execSync(`git show "HEAD:${blob}"`, { cwd: repo, maxBuffer: 1 << 26 })); } return f.replace(/\\/g, "/"); };
-  const nunito = get("Nunito.ttf", "assets/fonts/google-fonts/ofl/nunito/Nunito[wght].ttf");
-  const mono = get("NotoSansMono.ttf", "assets/fonts/google-fonts/ofl/notosansmono/NotoSansMono[wdth,wght].ttf");
-  return `@font-face { font-family: "Nunito"; src: url("file:///${nunito}"); font-weight: 200 1000; }\n@font-face { font-family: "Noto Sans Mono"; src: url("file:///${mono}"); font-weight: 100 900; }\n`;
-}
-// Adapter of html_css.spl plus the package files in loader order: only used when no Simple-emitted CSS is given.
-function composedCss(theme) {
-  const spl = fs.readFileSync(path.join(repo, "src/app/ui.web/html_css.spl"), "utf8");
-  const adapter = [...spl.matchAll(/^ {4}parts\.push\("((?:[^"\\]|\\.)*)"\)\r?$/gm)].map(m => JSON.parse('"' + m[1].replace(/\\'/g, "'") + '"')).join("");
-  const family = theme.startsWith("liquid") ? "liquid" : "glass";
-  const read = p => fs.readFileSync(path.join(repo, p), "utf8");
-  return adapter + "\n" + [read(`config/themes/families/${family}/shape.css`), read(`config/themes/families/${family}/widgets/defaults.css`), read(`config/themes/${theme}/base.css`)].join("\n");
-}
 const themeCss = theme => (cssDir ? fs.readFileSync(path.join(cssDir, theme + ".css"), "utf8") : composedCss(theme));
 const setAttrs = extra => (extra || []).concat(attrs ? attrs.split(",").map(a => a.split("=")) : []).map(([k, v]) => `document.documentElement.setAttribute(${JSON.stringify(k)}, ${JSON.stringify(v)});`).join("");
 
@@ -51,14 +46,10 @@ const setAttrs = extra => (extra || []).concat(attrs ? attrs.split(",").map(a =>
 const li = (items, sel) => items.map((n, i) => `<li class="list-item${i === sel ? " selected" : ""}" data-index="${i}">${n}</li>`).join("");
 const vbox = (id, style, inner) => `<div class="layout-vbox" id="${id}" style="display:flex;flex-direction:column;${style}">${inner}</div>`;
 const hbox = (id, style, inner) => `<div class="layout-hbox" id="${id}" style="display:flex;flex-direction:row;${style}">${inner}</div>`;
-const roundIcon = (cls, name) => `<span class="${cls} wm-round-icon" data-icon-source="${name}" data-icon-mask="circle" data-icon-kind="glyph" data-icon-normalized="glyph-to-round"><span class="wm-icon-glyph">${name[0].toUpperCase()}</span></span>`;
+const roundIcon = roundIconHtml;
 function wmWindow(id, title, ctx, focused, pos, body) {
-  const box = `class="wm-window${focused ? " focused" : ""}" id="${id}" data-surface-id="${id}" style="left:${pos[0]}px;top:${pos[1]}px;width:${pos[2]}px;height:${pos[3]}px;z-index:${pos[4]}"`;
-  if (flag("--bridge")) return `<div ${box}><div class="wm-titlebar"><div class="wm-traffic-lights"><button data-action="close"></button><button data-action="minimize"></button><button data-action="maximize"></button></div><div class="wm-title">${title}</div></div><div class="wm-body">${body}</div></div>`;
-  const b = (a, t, aria) => `<button data-action="${a}" data-traffic-button="${a}" class="wm-btn-${a}" aria-label="${aria}">${t}</button>`;
-  return `<div ${box}><div class="wm-titlebar"><div class="wm-traffic-lights">${b("close", "x", "Close window")}${b("minimize", "-", "Minimize window")}${b("maximize", "+", "Maximize window")}</div>${roundIcon("wm-titlebar-icon wm-title-icon", title)}<div class="wm-title wm-title-text" data-titlebar-slot="title">${title}</div><input class="wm-title-input wm-command-bar" type="text" value="${ctx}" placeholder="${ctx}" aria-label="Window command"><div class="wm-title-context">${ctx}</div></div><div class="wm-body" data-surface-id="${id}" data-theme-css="1">${body}</div></div>`;
+  return wmWindowHtml(id, title, ctx, focused, pos, body, { bridge: flag("--bridge") });
 }
-const taskItem = (label, cls) => `<div class="wm-taskbar-item ${cls}" role="button" tabindex="0">${roundIcon("wm-taskbar-icon", label)}<span class="wm-taskbar-label">${label}</span></div>`;
 // --long: stress strings in window title, document name, view switch, menu, button, table cell and toast (gate G5 of the score sheet).
 const LONG = flag("--long");
 const L = (short, long) => (LONG ? long : short);
@@ -81,34 +72,17 @@ function sceneBody(theme) {
     // The same view switch as in the Editor: one kind of control for one job on a desktop.
     `<div class="widget-command-bar" id="insp_bar"><div class="widget-segmented-control" id="insp_tabs"><div class="segment-item segment-active">Tokens</div><div class="segment-item">Contrast</div><div class="segment-item">Motion</div></div></div>` +
     `<div class="widget-panel" id="insp_panel" style="flex:1;min-height:0"><div class="panel-content" style="padding:8px"><table class="widget-table"><thead><tr><th>Token</th><th>Value</th></tr></thead><tbody>${tr(["radius-xl", theme.startsWith("liquid") ? "26px" : "16px"])}${tr(["blur-surface", theme.startsWith("liquid") ? "28px" : "44px"], true)}${tr(["motion-normal", theme.startsWith("liquid") ? "220ms" : "160ms"])}${tr(["theme", theme])}</tbody></table><div class="layout-hbox" style="display:flex;gap:6px;padding:4px 6px"><span class="widget-status-chip success">Valid</span><span class="widget-status-chip warning">Stale snapshot</span><span class="widget-status-chip error">1 failing</span></div></div></div>`);
-  const menu = (l, p) => `<button type="button" class="wm-top-menu-item${p ? " primary" : ""}" role="menuitem">${l}</button>`;
   return `<div id="wm-desktop">
-<header class="wm-top-menu-bar" role="menubar"><nav class="wm-top-menu-left">${menu("Simple", true)}${menu("Editor")}${menu("Widgets")}</nav><nav class="wm-top-menu-right">${menu("Wi-Fi")}${menu("Battery 96%")}${menu("Notifications")}${menu("09:41")}</nav></header>
+${topMenuBarHtml()}
 ${wmWindow("win_files", "Files", "Projects", false, [70, 84, 640, 470, 21], files)}
 ${wmWindow("win_inspector", "Inspector", theme, false, [930, 110, 440, 360, 22], inspector)}
-${wmWindow("win_editor", L("Editor", "Editor for release notes and other long documents of the project"), L("release_notes.md", "release_notes_of_the_four_config_theme_work_2026_12_23_final.md"), true, theme.startsWith("liquid") ? [420, 190, 720, 616, 23] : [420, 214, 720, 566, 23], editor)}
+${wmWindow("win_editor", L("Editor", "Editor for release notes and other long documents of the project"), L("release_notes.md", "release_notes_of_the_four_config_theme_work_2026_12_23_final.md"), true, theme.startsWith("liquid") ? [420, 174, 720, 594, 23] : [420, 194, 720, 560, 23], editor)}
+${desktopWidgetsHtml()}
 <div class="widget-toast success" id="scene_toast" style="position:absolute;right:16px;bottom:104px;z-index:40">${L("Snapshot regenerated for 4 themes", "Snapshot regenerated for 4 themes and 2 families, 10 rows differ from the committed ones")}</div>
 <div class="widget-context-menu" id="scene_menu" style="position:absolute;left:150px;top:600px;z-index:41"><div class="context-item">Open</div><div class="context-item selected">Rename</div><div class="context-separator"></div><div class="context-item">${L("Move to archive", "Move to the archive of the project and tell every reviewer")}</div></div>
-<div id="wm-taskbar"><div class="wm-taskbar-section pinned">${taskItem("Files", "pinned running")}${taskItem("Terminal", "pinned")}${taskItem("Browser", "pinned")}</div><div class="wm-taskbar-section running">${taskItem("Editor", "running active")}${taskItem("Inspector", "running")}</div></div>
+${taskbarHtml()}
 </div>`;
 }
-// Application content of the scene, not theme: a caption style and one vivid image that sits behind the Editor's shell.
-const SCENE_CSS = `
-html, body { width: 1440px; height: 900px; overflow: hidden; margin: 0; }
-#wm-desktop { width: 1440px; height: 900px; min-height: 900px; }
-.scene-cap { font-size: 12px !important; line-height: 18px !important; font-weight: 700; padding: 16px 10px 6px 10px !important; }
-.scene-grid { display: grid; grid-template-rows: auto minmax(0px, 1fr) auto; column-gap: 6px; row-gap: 6px; height: 100%; min-height: 0px; }
-.scene-side, .scene-main { display: contents; }
-.scene-head { grid-column: 1; grid-row: 1; align-self: center; padding-top: 0px !important; padding-bottom: 0px !important; }
-.scene-rest { grid-column: 1; grid-row: 2 / span 2; min-height: 0px; }
-.scene-main > * { grid-column: 2; min-width: 0px; }
-.scene-main > .widget-command-bar { grid-row: 1; } .scene-main > .widget-statusbar { grid-row: 3; }
-.scene-main > :not(.widget-command-bar):not(.widget-statusbar) { grid-row: 2; min-height: 0px; }
-#editor_panel { display: flex; flex-direction: column; overflow: hidden; }
-.scene-scroll { flex: 1 1 0px; min-height: 0px; overflow-y: auto; }
-.scene-art { height: 190px; border-radius: 14px; background: linear-gradient(120deg, #ff5a36 0%, #ffd23f 34%, #2ec4b6 68%, #7a5cff 100%); }
-#wm-desktop .widget-sidebar .widget-list { padding: 2px; }
-`;
 function bridgeStyle() {
   const js = fs.readFileSync(path.join(repo, "src/app/ui.electron/bridge.js"), "utf8");
   const m = /style\.textContent = '((?:[^'\\]|\\.)*)';/.exec(js);
@@ -116,7 +90,17 @@ function bridgeStyle() {
 }
 function sceneFile(theme) {
   const extra = opt("--extra-css", "");
-  const html = `<!DOCTYPE html><html><head><meta charset="utf-8"><style>${fontFace()}</style><style>${themeCss(theme)}</style><style id="harness">${SCENE_CSS}${extra ? fs.readFileSync(extra, "utf8") : ""}</style>${flag("--bridge") ? bridgeStyle() : ""}</head><body>${sceneBody(theme)}</body></html>`;
+  const attrMap = {};
+  if (attrs) for (const pair of attrs.split(",")) { const [k, v] = pair.split("="); if (k) attrMap[k] = v || ""; }
+  const html = renderShowcaseDocument({
+    theme,
+    bodyHtml: sceneBody(theme),
+    cssOverride: cssDir ? themeCss(theme) : "",
+    extraCss: SCENE_CSS + (extra ? fs.readFileSync(extra, "utf8") : ""),
+    attrs: attrMap,
+    includeMotionRuntime: false,
+    headExtra: flag("--bridge") ? bridgeStyle() : "",
+  });
   const file = path.join(tmp, `scene_${tag}_${theme}.html`);
   fs.writeFileSync(file, html);
   return file;
@@ -147,20 +131,12 @@ if (mode === "scene") {
   process.exit(run(jobs, "scene_" + tag));
 } else if (mode === "gallery") {
   // Layout only: overlays flow so every widget is visible, and the page is as tall as its content.
-  const LAYOUT = `
-#app { width: 100%; min-height: 0 !important; } html, body { min-height: 0 !important; } #root { flex: none !important; }
-#cols { display: flex; flex-direction: row; align-items: flex-start; gap: 16px; }
-#cols > * { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; gap: 12px; }
-#confirm_dialog, #sheet, #toast_msg, #cmd_palette, #ctx_menu { position: relative !important; inset: auto !important; left: auto !important; top: auto !important; transform: none !important; animation: none !important; }
-.widget-dialog-overlay, .widget-sheet-overlay { position: static !important; background: transparent !important; animation: none !important; }
-.widget-dialog-overlay::before, .widget-sheet-overlay::before { display: none !important; }
-#demo_scroll { height: 180px; max-height: 180px !important; overflow: auto !important; }
-`;
+  const LAYOUT = GALLERY_LAYOUT_CSS;
   const pagesDir = opt("--pages", "");
   const jobs = [];
   for (const t of themes) for (const p of opt("--only", "controls,data,shell").split(",")) {
     let html = fs.readFileSync(path.join(pagesDir, `${t}__${p}.html`), "utf8");
-    html = html.replace("<head>", () => `<head><style>${fontFace()}</style>`).replace("</head>", () => `<style id="harness">${LAYOUT}</style></head>`);
+    html = html.replace("<head>", () => `<head><style>${require("./compose.js").fontFace()}</style>`).replace("</head>", () => `<style id="harness">${LAYOUT}</style></head>`);
     const file = path.join(tmp, `gallery_${tag}_${t}__${p}.html`);
     fs.writeFileSync(file, html);
     jobs.push(...clipJobs(file, p, t, { full: true, pre: setAttrs() }));

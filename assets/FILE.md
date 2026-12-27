@@ -19,6 +19,7 @@ declared and that judgement is not repeated.
 | `FILE.md` | This manifest |
 | `brand/` | Brand artwork (`simple-iceman.svg`, the Simple Ice Man logo used by the top-level README) |
 | `fonts/` | Pinned font bundle (see below) |
+| `icons/` | App and shell icon SVGs (e.g. `simple_app_logo.svg`) |
 
 ## fonts/
 
