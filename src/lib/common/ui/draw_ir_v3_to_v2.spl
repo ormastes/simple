@@ -24,10 +24,12 @@ use common.ui.draw_ir.{
     draw_ir_image_command,
     draw_ir_rect,
     draw_ir_rect_bounds,
+    draw_ir_rect_intersection,
     draw_ir_source_gui_ast,
     draw_ir_style_prop,
-    draw_ir_text_shaped_font
+    draw_ir_text_styled
 }
+use std.common.encoding.utf8.{char_from_codepoint}
 use common.ui.draw_ir_v3.{
     DRAW_IR_V3_FLAG_HIDDEN,
     DRAW_IR_V3_KIND_IMAGE,
@@ -49,8 +51,29 @@ fn _v3_apply_clip(cmd: DrawIrCommand, scene: DrawIrV3Scene, clip_id: u32) -> Dra
     val clip = draw_ir_v3_clip_at(scene.clips, clip_id)
     if not clip.present:
         return cmd
+    var merged = draw_ir_rect_bounds(clip.x, clip.y, clip.width, clip.height)
+    var parent_id = clip.parent_id
+    var depth: i32 = 0
+    while parent_id != DRAW_IR_V3_NO_ID and depth < 16:
+        val parent_clip = draw_ir_v3_clip_at(scene.clips, parent_id)
+        if not parent_clip.present:
+            break
+        val parent_rect = draw_ir_rect_bounds(parent_clip.x, parent_clip.y, parent_clip.width, parent_clip.height)
+        merged = draw_ir_rect_intersection(merged, parent_rect)
+        parent_id = parent_clip.parent_id
+        depth = depth + 1
     var out = cmd
-    out.clip_rect = draw_ir_rect_bounds(clip.x, clip.y, clip.width, clip.height)
+    out.clip_rect = merged
+    out
+
+fn _decode_glyph_ids_to_text(glyph_ids: [u32]) -> text:
+    var out = ""
+    for gid in glyph_ids:
+        val cp = gid.to_i64()
+        if cp >= 32 and cp <= 1114111 and not (cp >= 55296 and cp <= 57343):
+            out = out + char_from_codepoint(cp)
+        else:
+            out = out + "*"
     out
 
 fn _v3_rect_command(comp_id: text, scene: DrawIrV3Scene, geom_id: u32, paint_id: u32, clip_id: u32) -> DrawIrCommand?:
@@ -129,23 +152,34 @@ fn _v3_text_command(comp_id: text, scene: DrawIrV3Scene, geom_id: u32, paint_id:
         ys: ys,
         clusters: clusters
     )
-    val run_label = if glyph_ids.len() > 0: "glyphs:{glyph_ids.len()}" else: ""
-    var shaped = draw_ir_text_shaped_font(
+    val run_label = if glyph_ids.len() > 0: _decode_glyph_ids_to_text(glyph_ids) else: ""
+    var adv_sum: i32 = 0
+    for adv_item in advances:
+        adv_sum = adv_sum + adv_item
+    val eff_w = if adv_sum > 0:
+        adv_sum
+    elif run_w > 0:
+        run_w
+    else:
+        font_px
+    val text_style: [DrawIrStyleProp] = [
+        draw_ir_style_prop("font-family", "simple-v3-shaped"),
+        draw_ir_style_prop("v3-font-resource", font_ident),
+        draw_ir_style_prop("font-size", font_px.to_string()),
+        draw_ir_style_prop("line-height", run_h.to_string())
+    ]
+    var shaped = draw_ir_text_styled(
         comp_id,
         tx,
         ty,
         run_label,
         tcolor,
-        "simple-v3-shaped",
-        font_ident,
-        advances,
-        if run_w > 0: run_w else: font_px,
-        run_h,
-        font_px,
-        glyph_run
+        text_style
     )
-    if glyph_run.valid and not shaped.glyph_run.valid:
-        shaped.glyph_run = glyph_run
+    shaped.width = eff_w
+    shaped.height = run_h
+    shaped.advance_widths = advances
+    shaped.glyph_run = glyph_run
     Some(_v3_apply_clip(shaped, scene, clip_id))
 
 fn _v3_image_command(comp_id: text, scene: DrawIrV3Scene, geom_id: u32, image_resource_id: u32, clip_id: u32) -> DrawIrCommand?:

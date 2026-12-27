@@ -15,6 +15,7 @@ use std.common.display_protocol.display_protocol.{DamageRect}
 use std.common.ui.draw_ir.{
     DRAW_IR_BACKEND_CPU,
     DRAW_IR_BACKEND_GPU,
+    DRAW_IR_COMMAND_IMAGE,
     DrawIrComposition
 }
 use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
@@ -77,6 +78,60 @@ fn _composition_for_software_fallback(composition: DrawIrComposition) -> DrawIrC
     var copy = composition
     copy.backend_target = DRAW_IR_BACKEND_CPU
     copy
+
+fn _android_synthesize_v3_images(composition: DrawIrComposition) -> [Engine2dResolvedDrawIrImage]:
+    """Materialize bounded deterministic pixel buffers for DrawIR v3 image
+    resource URIs (`v3-image://<hash>/<w>x<h>`) so ScreenHost.present_scene
+    renders image commands and clips end-to-end without skipping."""
+    var out: [Engine2dResolvedDrawIrImage] = []
+    var seen_uris: [text] = []
+    for batch in composition.batches:
+        for cmd in batch.commands:
+            if cmd.kind == DRAW_IR_COMMAND_IMAGE and cmd.image_uri.starts_with("v3-image://"):
+                var already = false
+                for s in seen_uris:
+                    if s == cmd.image_uri:
+                        already = true
+                        break
+                if already:
+                    continue
+                seen_uris.push(cmd.image_uri)
+                val w = if cmd.width > 0 and cmd.width <= 256:
+                    cmd.width
+                elif cmd.width > 256:
+                    256
+                else:
+                    16
+                val h = if cmd.height > 0 and cmd.height <= 256:
+                    cmd.height
+                elif cmd.height > 256:
+                    256
+                else:
+                    16
+                var seed: u32 = 0xFF3366CCu32
+                val rest = cmd.image_uri[11:]
+                val slash = rest.index_of("/")
+                if slash > 0:
+                    val h_val = rest[0:slash].to_int() ?? 0
+                    val r_ch = (((h_val * 37 + 64) & 191) + 48).to_u32()
+                    val g_ch = (((h_val * 73 + 96) & 191) + 48).to_u32()
+                    val b_ch = (((h_val * 109 + 128) & 191) + 48).to_u32()
+                    seed = 0xFF000000u32 | (r_ch << 16) | (g_ch << 8) | b_ch
+                var px: [u32] = []
+                val total = (w * h).to_i64()
+                var k: i64 = 0
+                while k < total:
+                    px.push(seed)
+                    k = k + 1
+                out.push(Engine2dResolvedDrawIrImage(
+                    image_uri: cmd.image_uri,
+                    width: w,
+                    height: h,
+                    pixels: px,
+                    opaque: true,
+                    device_layer: None
+                ))
+    out
 
 pub class AndroidVulkanSurfaceHost:
     engine: Engine2D?
@@ -275,8 +330,9 @@ pub class AndroidVulkanSurfaceHost:
                 handled_damaged = true
 
         if not handled_damaged:
+            val resolved_images = _android_synthesize_v3_images(effective_comp)
             val owned: Engine2dDrawIrAdvOwnerResult = engine2d_draw_ir_adv_composition_owner_with_images(
-                eng, effective_comp, use_gpu, []
+                eng, effective_comp, use_gpu, resolved_images
             )
             eng = owned.engine
             val res: Engine2dDrawIrAdvResult = owned.result

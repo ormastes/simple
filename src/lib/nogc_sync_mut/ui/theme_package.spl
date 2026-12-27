@@ -8,9 +8,10 @@ use common.ui.glass.tokens.{GlassDesignTokens}
 use common.ui.style.{UITheme, UIThemeColors, Spacing, BorderStyle, FontStyle}
 use common.ui.color.{UIColor}
 use common.ui.theme_render_snapshot.{ThemeShadowLayer, ThemeMaterialSemantics, ThemeSemanticColors, ThemeRenderSnapshot, ThemeGradientLayer, ThemeChromeSurface, ThemeDesktopChrome, THEME_LIGHT_MAX_LAYERS, THEME_LIGHT_MAX_STOPS, theme_material_sha256}
+use common.ui.theme_manager.{ThemeManager}
 use common.ui.native_scalar_text.{ui_native_i64_text}
 use std.common.crypto.sha256.{sha256_text}
-use std.io_runtime.{env_get, file_exists, file_read, read_file}
+use std.io_runtime.{dir_create_all, dir_exists, dir_remove_all, env_get, file_delete, file_exists, file_read, file_write, read_file, rename_path}
 
 val THEME_REGISTRY_PATH = "config/themes/theme.sdn"
 val THEME_CATALOG_OVERLAY_PATH = "config/themes/catalog_overlay.sdn"
@@ -2504,6 +2505,378 @@ pub fn validate_theme_install_candidate(
         issues = _push_issue(issues, "candidate", "css", "remote asset URLs are forbidden in theme packages")
     issues
 
+pub struct StagedThemeAsset:
+    relative_path: text
+    content: text
+
+@allow(primitive_api)  # reason: atomic staging/install receipt exposing publication boolean and diagnostics
+pub struct ThemeInstallReceipt:
+    ok: bool
+    theme_id: text
+    staged_dir: text
+    installed_dir: text
+    overlay_path: text
+    published_atomically: bool
+    issues: [ThemeValidationIssue]
+    message: text
+
+@allow(primitive_api)  # reason: safe theme uninstall receipt exposing fallback transition state
+pub struct ThemeUninstallReceipt:
+    ok: bool
+    removed_theme_id: text
+    switched_from_active: bool
+    active_theme_after: text
+    reclaimed_dir: text
+    updated_manager: ThemeManager
+    message: text
+
+fn _parent_dir_of(path: text) -> text:
+    var last_slash: i64 = -1
+    var idx: i64 = 0
+    val n = path.len()
+    while idx < n:
+        if path[idx:idx + 1] == "/":
+            last_slash = idx
+        idx = idx + 1
+    if last_slash <= 0:
+        return ""
+    path[0:last_slash]
+
+fn _is_safe_theme_id_token(id: text) -> bool:
+    if id == "":
+        return false
+    if id.contains("/") or id.contains("\\") or id.contains("..") or id.contains(" ") or id.contains(":"):
+        return false
+    true
+
+fn _upsert_overlay_theme_sdn(existing_overlay: text, theme_id: text, manifest_path: text) -> text:
+    var lines: [text] = []
+    var saw_themes_section = false
+    var replaced = false
+    var current_section = ""
+    for raw_line in existing_overlay.split("\n"):
+        val trimmed = raw_line.trim()
+        if trimmed == "themes:":
+            saw_themes_section = true
+            current_section = "themes"
+            lines.push("themes:")
+            continue
+        if trimmed != "" and not trimmed.starts_with("#") and not raw_line.starts_with(" ") and trimmed.ends_with(":"):
+            if current_section == "themes" and not replaced:
+                lines.push("    {theme_id}: {manifest_path}")
+                replaced = true
+            current_section = trimmed[0:trimmed.len() - 1]
+            lines.push(raw_line)
+            continue
+        if current_section == "themes" and trimmed.starts_with("{theme_id}:"):
+            lines.push("    {theme_id}: {manifest_path}")
+            replaced = true
+            continue
+        lines.push(raw_line)
+    if not saw_themes_section:
+        if lines.len() > 0 and lines[lines.len() - 1].trim() != "":
+            lines.push("")
+        lines.push("themes:")
+        lines.push("    {theme_id}: {manifest_path}")
+    elif not replaced:
+        lines.push("    {theme_id}: {manifest_path}")
+    lines.join("\n").trim() + "\n"
+
+fn _remove_overlay_theme_sdn(existing_overlay: text, theme_id: text) -> text:
+    var lines: [text] = []
+    var current_section = ""
+    for raw_line in existing_overlay.split("\n"):
+        val trimmed = raw_line.trim()
+        if trimmed == "themes:":
+            current_section = "themes"
+            lines.push(raw_line)
+            continue
+        if trimmed != "" and not trimmed.starts_with("#") and not raw_line.starts_with(" ") and trimmed.ends_with(":"):
+            current_section = trimmed[0:trimmed.len() - 1]
+            lines.push(raw_line)
+            continue
+        if current_section == "themes" and trimmed.starts_with("{theme_id}:"):
+            continue
+        lines.push(raw_line)
+    lines.join("\n").trim() + "\n"
+
+fn _atomic_write_text_file(target_path: text, content: text) -> bool:
+    val parent = _parent_dir_of(target_path)
+    if parent != "" and not dir_exists(parent):
+        val _ = dir_create_all(parent)
+    val tmp_path = "{target_path}.staging.tmp"
+    if file_exists(tmp_path):
+        val _ = file_delete(tmp_path)
+    if not file_write(tmp_path, content):
+        return false
+    if file_exists(target_path):
+        val _ = file_delete(target_path)
+    if rename_path(tmp_path, target_path):
+        return true
+    val fallback_ok = file_write(target_path, content)
+    if file_exists(tmp_path):
+        val _ = file_delete(tmp_path)
+    fallback_ok
+
+# reason: byte-size budget parameter for atomic user theme staging and validation
+@allow(primitive_api)
+pub fn stage_and_validate_theme_package(
+    theme_id: text,
+    assets: [StagedThemeAsset],
+    install_root: text,
+    overlay_path: text = THEME_CATALOG_OVERLAY_PATH,
+    declared_aliases_sdn: text = "",
+    max_bytes_override: i64 = MAX_THEME_PACKAGE_BYTES
+) -> ThemeInstallReceipt:
+    """Stage a user theme package into a private directory, validate protected IDs,
+    path safety, alias acyclicity, script/remote-URL bans, and payload bounds, then
+    publish atomically into `install_root` and `overlay_path` without modifying
+    `config/themes/theme.sdn`."""
+    val id = theme_id.trim()
+    val clean_root = install_root.trim()
+    val staged_dir = "{clean_root}/.staging-{id}"
+    val final_dir = "{clean_root}/{id}"
+
+    var file_paths: [text] = []
+    var total_bytes: i64 = 0
+    var payload_scan = ""
+    var has_manifest = false
+    var manifest_sdn = ""
+    for asset in assets:
+        file_paths.push(asset.relative_path)
+        total_bytes = total_bytes + asset.content.len()
+        payload_scan = "{payload_scan}\n{asset.content}"
+        if asset.relative_path == "theme.sdn":
+            has_manifest = true
+            manifest_sdn = asset.content
+
+    var issues = validate_theme_install_candidate(id, file_paths, total_bytes, payload_scan, false)
+    if not _is_safe_theme_id_token(id):
+        issues = _push_issue(issues, "candidate", "id", "invalid characters in theme id '{id}'")
+    if clean_root == "":
+        issues = _push_issue(issues, "candidate", "install_root", "install_root is required")
+    if max_bytes_override > 0 and total_bytes > max_bytes_override:
+        issues = _push_issue(issues, "candidate", "size", "theme package exceeds max_bytes_override ({max_bytes_override} bytes)")
+    if not has_manifest:
+        issues = _push_issue(issues, "candidate", "theme.sdn", "theme.sdn manifest is required in staged theme package")
+
+    if declared_aliases_sdn.trim() != "":
+        issues = _append_issues(issues, validate_theme_aliases_acyclic(declared_aliases_sdn))
+        for alias_key in _section_keys(declared_aliases_sdn, "aliases"):
+            if is_protected_system_theme_id(alias_key):
+                issues = _push_issue(issues, "candidate", "aliases.{alias_key}", "alias cannot shadow protected system theme id")
+    if manifest_sdn.contains("aliases:"):
+        issues = _append_issues(issues, validate_theme_aliases_acyclic(manifest_sdn))
+
+    if issues.len() > 0:
+        return ThemeInstallReceipt(
+            ok: false,
+            theme_id: id,
+            staged_dir: staged_dir,
+            installed_dir: final_dir,
+            overlay_path: overlay_path,
+            published_atomically: false,
+            issues: issues,
+            message: "theme package validation failed ({issues.len()} issues)"
+        )
+
+    # Stage into private staging directory first; never touch live final_dir on partial write
+    if dir_exists(staged_dir):
+        val _ = dir_remove_all(staged_dir)
+    if not dir_create_all(staged_dir):
+        issues = _push_issue(issues, staged_dir, "stage", "failed to create private staging directory")
+        return ThemeInstallReceipt(
+            ok: false,
+            theme_id: id,
+            staged_dir: staged_dir,
+            installed_dir: final_dir,
+            overlay_path: overlay_path,
+            published_atomically: false,
+            issues: issues,
+            message: "failed to create staging directory"
+        )
+
+    for asset in assets:
+        val target_file = "{staged_dir}/{asset.relative_path}"
+        val parent = _parent_dir_of(target_file)
+        if parent != "" and not dir_exists(parent):
+            val _ = dir_create_all(parent)
+        if not file_write(target_file, asset.content) or not file_exists(target_file):
+            val _ = dir_remove_all(staged_dir)
+            issues = _push_issue(issues, target_file, "write", "failed writing staged theme file")
+            return ThemeInstallReceipt(
+                ok: false,
+                theme_id: id,
+                staged_dir: staged_dir,
+                installed_dir: final_dir,
+                overlay_path: overlay_path,
+                published_atomically: false,
+                issues: issues,
+                message: "failed writing staged asset"
+            )
+
+    val backup_dir = "{clean_root}/.backup-{id}"
+    if dir_exists(backup_dir):
+        val _ = dir_remove_all(backup_dir)
+    var had_existing = false
+    if dir_exists(final_dir):
+        had_existing = rename_path(final_dir, backup_dir)
+        if not had_existing:
+            val _ = dir_remove_all(staged_dir)
+            issues = _push_issue(issues, final_dir, "backup", "failed to stage existing theme backup")
+            return ThemeInstallReceipt(
+                ok: false,
+                theme_id: id,
+                staged_dir: staged_dir,
+                installed_dir: final_dir,
+                overlay_path: overlay_path,
+                published_atomically: false,
+                issues: issues,
+                message: "failed to rotate existing theme directory"
+            )
+
+    if not rename_path(staged_dir, final_dir):
+        if had_existing and dir_exists(backup_dir):
+            val _ = rename_path(backup_dir, final_dir)
+        if dir_exists(staged_dir):
+            val _ = dir_remove_all(staged_dir)
+        issues = _push_issue(issues, final_dir, "publish", "atomic directory rename failed")
+        return ThemeInstallReceipt(
+            ok: false,
+            theme_id: id,
+            staged_dir: staged_dir,
+            installed_dir: final_dir,
+            overlay_path: overlay_path,
+            published_atomically: false,
+            issues: issues,
+            message: "atomic directory publish failed"
+        )
+
+    if overlay_path.trim() != "" and overlay_path.trim() != THEME_REGISTRY_PATH:
+        val existing_overlay = if file_exists(overlay_path): file_read(overlay_path) else: ""
+        val next_overlay = _upsert_overlay_theme_sdn(existing_overlay, id, "{final_dir}/theme.sdn")
+        if not _atomic_write_text_file(overlay_path, next_overlay):
+            val _ = dir_remove_all(final_dir)
+            if had_existing and dir_exists(backup_dir):
+                val _ = rename_path(backup_dir, final_dir)
+            issues = _push_issue(issues, overlay_path, "overlay", "failed to update theme catalog overlay atomically")
+            return ThemeInstallReceipt(
+                ok: false,
+                theme_id: id,
+                staged_dir: staged_dir,
+                installed_dir: final_dir,
+                overlay_path: overlay_path,
+                published_atomically: false,
+                issues: issues,
+                message: "failed to publish overlay entry"
+            )
+
+    if had_existing and dir_exists(backup_dir):
+        val _ = dir_remove_all(backup_dir)
+    invalidate_theme_package_cache(id)
+    ThemeInstallReceipt(
+        ok: true,
+        theme_id: id,
+        staged_dir: staged_dir,
+        installed_dir: final_dir,
+        overlay_path: overlay_path,
+        published_atomically: true,
+        issues: [],
+        message: "installed {id}"
+    )
+
+pub fn uninstall_user_theme_safely(
+    manager: ThemeManager,
+    theme_id: text,
+    install_root: text,
+    overlay_path: text = THEME_CATALOG_OVERLAY_PATH,
+    verified_fallback_id: text = "liquid_light"
+) -> ThemeUninstallReceipt:
+    """Safely uninstall a user-installed theme package:
+      1. Rejects protected built-in system theme IDs.
+      2. Verifies a fallback theme ID and switches `manager` away from `theme_id`
+         BEFORE removing the overlay entry or deleting package files.
+      3. Atomically updates `overlay_path` and reclaims `{install_root}/{theme_id}`."""
+    var mgr = manager
+    val id = theme_id.trim()
+    val clean_root = install_root.trim()
+    val target_dir = "{clean_root}/{id}"
+
+    if id == "" or not _is_safe_theme_id_token(id):
+        val cur = mgr.resolve_for_surface("").effective_theme_id
+        return ThemeUninstallReceipt(
+            ok: false,
+            removed_theme_id: id,
+            switched_from_active: false,
+            active_theme_after: cur,
+            reclaimed_dir: "",
+            updated_manager: mgr,
+            message: "invalid theme id"
+        )
+
+    if is_protected_system_theme_id(id):
+        val cur = mgr.resolve_for_surface("").effective_theme_id
+        return ThemeUninstallReceipt(
+            ok: false,
+            removed_theme_id: id,
+            switched_from_active: false,
+            active_theme_after: cur,
+            reclaimed_dir: "",
+            updated_manager: mgr,
+            message: "cannot uninstall protected system theme '{id}'"
+        )
+
+    val requested_fb = verified_fallback_id.trim()
+    val safe_fb = if (requested_fb != "" and requested_fb != id and
+        (is_protected_system_theme_id(requested_fb) or validate_theme_package_id(requested_fb).len() == 0)):
+        requested_fb
+    else:
+        "liquid_light"
+
+    val _ = mgr.register_theme_id(safe_fb)
+    mgr.target_fallback = safe_fb
+
+    var was_active = (mgr.resolve_for_surface("").effective_theme_id == id or
+        mgr.preview_id == id or mgr.desktop_pref == id or mgr.app_pref == id)
+    for ov in mgr.surface_overrides:
+        if ov.theme_id == id:
+            was_active = true
+
+    # Switch active selection to verified fallback FIRST before touching disk assets
+    val rem_res = mgr.remove_theme_package(id)
+    if not rem_res.ok:
+        return ThemeUninstallReceipt(
+            ok: false,
+            removed_theme_id: id,
+            switched_from_active: false,
+            active_theme_after: rem_res.effective_theme_id,
+            reclaimed_dir: "",
+            updated_manager: mgr,
+            message: rem_res.message
+        )
+
+    if overlay_path.trim() != "" and overlay_path.trim() != THEME_REGISTRY_PATH and file_exists(overlay_path):
+        val existing_overlay = file_read(overlay_path)
+        val cleaned_overlay = _remove_overlay_theme_sdn(existing_overlay, id)
+        val _ = _atomic_write_text_file(overlay_path, cleaned_overlay)
+
+    var reclaimed = ""
+    if clean_root != "" and dir_exists(target_dir):
+        val _ = dir_remove_all(target_dir)
+        reclaimed = target_dir
+
+    invalidate_theme_package_cache(id)
+    val active_after = mgr.resolve_for_surface("").effective_theme_id
+    ThemeUninstallReceipt(
+        ok: true,
+        removed_theme_id: id,
+        switched_from_active: was_active,
+        active_theme_after: active_after,
+        reclaimed_dir: reclaimed,
+        updated_manager: mgr,
+        message: "uninstalled {id}"
+    )
+
 fn render_theme_validation_report(issues: [ThemeValidationIssue]) -> text:
     var lines: [text] = []
     lines.push("=== Verification Report: Theme Packages ===")
@@ -2530,4 +2903,6 @@ export invalidate_theme_package_cache, invalidate_all_theme_package_cache
 export resolved_theme_css, theme_ui_theme, theme_design_tokens, theme_numeric_colors, theme_glass_config, theme_icon_defaults
 export validate_default_theme_package, validate_theme_package, validate_theme_package_id, render_theme_validation_report
 export list_registered_theme_ids, is_protected_system_theme_id, validate_theme_aliases_acyclic, validate_theme_install_candidate
+export StagedThemeAsset, ThemeInstallReceipt, ThemeUninstallReceipt
+export stage_and_validate_theme_package, uninstall_user_theme_safely
 export MAX_THEME_PACKAGE_FILES, MAX_THEME_PACKAGE_BYTES

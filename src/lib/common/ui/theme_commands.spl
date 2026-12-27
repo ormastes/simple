@@ -1,0 +1,501 @@
+#![allow(primitive_api)] # Theme command routing and WCAG 2.2 contrast calculations use RGBA words, milli-ratios, and scope identifiers
+# Unified Theme Action Router, Per-Surface Scoping & WCAG 2.2 Contrast Calculator
+#
+# Implements Section 7 of Simple UI cross-platform plan:
+#   - Routes `theme.list`, `theme.preview`, `theme.apply`, `theme.cancel_preview`,
+#     and `theme.reset` actions with explicit scopes ("app", "surface", "desktop").
+#   - Maintains an explicit per-surface scoped theme map (`surface_id -> theme_id`)
+#     so app/surface overrides NEVER mutate the process-wide WM palette.
+#   - Implements WCAG 2.2 relative-luminance contrast ratio calculator enforcing
+#     4.5:1 (>= 4500 milli) for normal text and 3.0:1 (>= 3000 milli) for large
+#     text and UI control boundaries, with opaque fallback suggestion when
+#     translucent glass fails contrast over a given backdrop.
+#
+# Layering invariant: ZERO I/O, ZERO SFFI/extern fn, ZERO os/nogc_sync_mut/gc_async_mut imports.
+
+use common.ui.theme_manager.{ThemeManager, ThemeAccessibilityPrefs, ResolvedThemeSelection}
+use common.ui.wm_chrome_theme.{wm_chrome_theme_revision}
+
+pub val THEME_SCOPE_APP: text = "app"
+pub val THEME_SCOPE_SURFACE: text = "surface"
+pub val THEME_SCOPE_DESKTOP: text = "desktop"
+
+@allow(primitive_api)  # reason: WCAG 2.2 AA contrast threshold in milli-units (4.5:1 = 4500)
+pub val WCAG_AA_NORMAL_MIN_MILLI: i64 = 4500
+@allow(primitive_api)  # reason: WCAG 2.2 AA large-text and UI control contrast threshold in milli-units (3.0:1 = 3000)
+pub val WCAG_AA_LARGE_OR_UI_MIN_MILLI: i64 = 3000
+
+# Precomputed IEEE-754 exact WCAG 2.2 sRGB channel linearization LUT (0..255 -> 0..1_000_000).
+val _WCAG_SRGB_LINEAR_MICRO: [i64] = [
+    0, 304, 607, 911, 1214, 1518, 1821, 2125, 2428, 2732, 3035, 3347, 3677, 4025, 4391, 4777,
+    5182, 5605, 6049, 6512, 6995, 7499, 8023, 8568, 9134, 9721, 10330, 10960, 11612, 12286, 12983, 13702,
+    14444, 15209, 15996, 16807, 17642, 18500, 19382, 20289, 21219, 22174, 23153, 24158, 25187, 26241, 27321, 28426,
+    29557, 30713, 31896, 33105, 34340, 35601, 36889, 38204, 39546, 40915, 42311, 43735, 45186, 46665, 48172, 49707,
+    51269, 52861, 54480, 56128, 57805, 59511, 61246, 63010, 64803, 66626, 68478, 70360, 72272, 74214, 76185, 78187,
+    80220, 82283, 84376, 86500, 88656, 90842, 93059, 95307, 97587, 99899, 102242, 104616, 107023, 109462, 111932, 114435,
+    116971, 119538, 122139, 124772, 127438, 130136, 132868, 135633, 138432, 141263, 144128, 147027, 149960, 152926, 155926, 158961,
+    162029, 165132, 168269, 171441, 174647, 177888, 181164, 184475, 187821, 191202, 194618, 198069, 201556, 205079, 208637, 212231,
+    215861, 219526, 223228, 226966, 230740, 234551, 238398, 242281, 246201, 250158, 254152, 258183, 262251, 266356, 270498, 274677,
+    278894, 283149, 287441, 291771, 296138, 300544, 304987, 309469, 313989, 318547, 323143, 327778, 332452, 337164, 341914, 346704,
+    351533, 356400, 361307, 366253, 371238, 376262, 381326, 386429, 391572, 396755, 401978, 407240, 412543, 417885, 423268, 428690,
+    434154, 439657, 445201, 450786, 456411, 462077, 467784, 473531, 479320, 485150, 491021, 496933, 502886, 508881, 514918, 520996,
+    527115, 533276, 539479, 545724, 552011, 558340, 564712, 571125, 577580, 584078, 590619, 597202, 603827, 610496, 617207, 623960,
+    630757, 637597, 644480, 651406, 658375, 665387, 672443, 679542, 686685, 693872, 701102, 708376, 715694, 723055, 730461, 737910,
+    745404, 752942, 760525, 768151, 775822, 783538, 791298, 799103, 806952, 814847, 822786, 830770, 838799, 846873, 854993, 863157,
+    871367, 879622, 887923, 896269, 904661, 913099, 921582, 930111, 938686, 947307, 955973, 964686, 973445, 982251, 991102, 1000000
+]
+
+fn _clamp_u8_channel(v: i64) -> i64:
+    if v <= 0:
+        return 0
+    if v >= 255:
+        return 255
+    v
+
+# ============================================================================
+# WCAG 2.2 Relative Luminance & Contrast Ratio Calculator
+# ============================================================================
+
+@allow(primitive_api)  # reason: packed 0xAARRGGBB color compositing word at UI material boundary
+pub fn wcag_composite_over_opaque(fg_rgba: u32, bg_rgba: u32) -> u32:
+    """Composite a potentially translucent 0xAARRGGBB color over an opaque
+    destination backdrop using straight-alpha Porter-Duff source-over."""
+    val fg_a = ((fg_rgba >> 24) & 0xFFu32).to_i64()
+    val bg_r = ((bg_rgba >> 16) & 0xFFu32).to_i64()
+    val bg_g = ((bg_rgba >> 8) & 0xFFu32).to_i64()
+    val bg_b = (bg_rgba & 0xFFu32).to_i64()
+    if fg_a <= 0:
+        return 0xFF000000u32 | (bg_rgba & 0x00FFFFFFu32)
+    if fg_a >= 255:
+        return 0xFF000000u32 | (fg_rgba & 0x00FFFFFFu32)
+    val fg_r = ((fg_rgba >> 16) & 0xFFu32).to_i64()
+    val fg_g = ((fg_rgba >> 8) & 0xFFu32).to_i64()
+    val fg_b = (fg_rgba & 0xFFu32).to_i64()
+    val inv_a = 255 - fg_a
+    val out_r = _clamp_u8_channel((fg_r * fg_a + bg_r * inv_a + 127) / 255).to_u32()
+    val out_g = _clamp_u8_channel((fg_g * fg_a + bg_g * inv_a + 127) / 255).to_u32()
+    val out_b = _clamp_u8_channel((fg_b * fg_a + bg_b * inv_a + 127) / 255).to_u32()
+    0xFF000000u32 | (out_r << 16) | (out_g << 8) | out_b
+
+@allow(primitive_api)  # reason: fixed-point WCAG relative luminance scaled by 1e10
+pub fn wcag_relative_luminance_1e10(rgba: u32) -> i64:
+    """Compute WCAG 2.2 relative luminance L = 0.2126*R + 0.7152*G + 0.0722*B
+    scaled by 10^10 (range 0..10_000_000_000) for an opaque 0xAARRGGBB color."""
+    val r = _clamp_u8_channel(((rgba >> 16) & 0xFFu32).to_i64())
+    val g = _clamp_u8_channel(((rgba >> 8) & 0xFFu32).to_i64())
+    val b = _clamp_u8_channel((rgba & 0xFFu32).to_i64())
+    val lin_r = _WCAG_SRGB_LINEAR_MICRO[r]
+    val lin_g = _WCAG_SRGB_LINEAR_MICRO[g]
+    val lin_b = _WCAG_SRGB_LINEAR_MICRO[b]
+    2126 * lin_r + 7152 * lin_g + 722 * lin_b
+
+@allow(primitive_api)  # reason: WCAG 2.2 contrast ratio returned in integer milli-units (1000..21000)
+pub fn wcag_contrast_ratio_milli(fg_rgba: u32, bg_rgba: u32) -> i64:
+    """Compute WCAG 2.2 contrast ratio (L1 + 0.05) / (L2 + 0.05) in milli-units
+    (1000 = 1.0:1, 4500 = 4.5:1, 21000 = 21.0:1). If fg_rgba is translucent,
+    it is composited over the opaque bg_rgba first."""
+    val opaque_bg = 0xFF000000u32 | (bg_rgba & 0x00FFFFFFu32)
+    val eff_fg = wcag_composite_over_opaque(fg_rgba, opaque_bg)
+    val lum_fg = wcag_relative_luminance_1e10(eff_fg)
+    val lum_bg = wcag_relative_luminance_1e10(opaque_bg)
+    val l1 = if lum_fg >= lum_bg: lum_fg else: lum_bg
+    val l2 = if lum_fg >= lum_bg: lum_bg else: lum_fg
+    val offset: i64 = 500000000
+    ((l1 + offset) * 1000) / (l2 + offset)
+
+@allow(primitive_api)  # reason: boolean WCAG 2.2 AA normal-text predicate over 0xAARRGGBB colors
+pub fn wcag_meets_aa_normal(fg_rgba: u32, bg_rgba: u32) -> bool:
+    """Return true iff contrast ratio meets WCAG 2.2 AA normal text (>= 4.5:1 / 4500 milli)."""
+    wcag_contrast_ratio_milli(fg_rgba, bg_rgba) >= WCAG_AA_NORMAL_MIN_MILLI
+
+@allow(primitive_api)  # reason: boolean WCAG 2.2 AA large-text/UI-control predicate over 0xAARRGGBB colors
+pub fn wcag_meets_aa_large_or_ui(fg_rgba: u32, bg_rgba: u32) -> bool:
+    """Return true iff contrast ratio meets WCAG 2.2 AA large text / UI boundary (>= 3.0:1 / 3000 milli)."""
+    wcag_contrast_ratio_milli(fg_rgba, bg_rgba) >= WCAG_AA_LARGE_OR_UI_MIN_MILLI
+
+@allow(primitive_api)  # reason: WCAG contrast audit record exposing composited colors and milli-ratios
+pub struct WcagContrastAudit:
+    composited_surface_rgba: u32
+    composited_fg_rgba: u32
+    glass_ratio_milli: i64
+    effective_ratio_milli: i64
+    meets_aa_normal: bool
+    meets_aa_large_or_ui: bool
+    opaque_fallback_required: bool
+    suggested_opaque_bg_rgba: u32
+
+@allow(primitive_api)  # reason: computes opaque 0xAARRGGBB fallback surface meeting WCAG target
+pub fn wcag_suggest_opaque_fallback(
+    fg_rgba: u32,
+    translucent_surface_rgba: u32,
+    backdrop_opaque_rgba: u32,
+    candidate_solid_bg_rgba: u32 = 0u32,
+    require_normal_text: bool = true
+) -> u32:
+    """Suggest an opaque background color when a translucent glass surface fails
+    WCAG 2.2 contrast over `backdrop_opaque_rgba`:
+      1. If the composited glass surface already meets the required threshold, returns it.
+      2. If `candidate_solid_bg_rgba` (when provided with non-zero alpha) meets threshold, returns it opaque.
+      3. If dropping translucency from `translucent_surface_rgba` (making its RGB fully opaque) meets threshold, returns that.
+      4. Otherwise selects the high-contrast neutral opaque fallback (`0xFF121418` dark or `0xFFF8FAFC` light)
+         that maximizes contrast with `fg_rgba`."""
+    val threshold = if require_normal_text: WCAG_AA_NORMAL_MIN_MILLI else: WCAG_AA_LARGE_OR_UI_MIN_MILLI
+    val composited_glass = wcag_composite_over_opaque(translucent_surface_rgba, backdrop_opaque_rgba)
+    if wcag_contrast_ratio_milli(fg_rgba, composited_glass) >= threshold:
+        return composited_glass
+    if ((candidate_solid_bg_rgba >> 24) & 0xFFu32) > 0u32:
+        val solid_cand = 0xFF000000u32 | (candidate_solid_bg_rgba & 0x00FFFFFFu32)
+        if wcag_contrast_ratio_milli(fg_rgba, solid_cand) >= threshold:
+            return solid_cand
+    val opaque_surface = 0xFF000000u32 | (translucent_surface_rgba & 0x00FFFFFFu32)
+    if wcag_contrast_ratio_milli(fg_rgba, opaque_surface) >= threshold:
+        return opaque_surface
+    val dark_fallback: u32 = 0xFF121418u32
+    val light_fallback: u32 = 0xFFF8FAFCu32
+    val dark_ratio = wcag_contrast_ratio_milli(fg_rgba, dark_fallback)
+    val light_ratio = wcag_contrast_ratio_milli(fg_rgba, light_fallback)
+    if dark_ratio >= light_ratio:
+        return dark_fallback
+    light_fallback
+
+@allow(primitive_api)  # reason: audits translucent glass contrast and produces opaque fallback recommendation
+pub fn wcag_audit_surface_contrast(
+    fg_rgba: u32,
+    translucent_surface_rgba: u32,
+    backdrop_opaque_rgba: u32,
+    candidate_solid_bg_rgba: u32 = 0u32,
+    require_normal_text: bool = true
+) -> WcagContrastAudit:
+    """Evaluate WCAG 2.2 contrast of `fg_rgba` over `translucent_surface_rgba`
+    composited onto `backdrop_opaque_rgba`, recommending an opaque fallback
+    whenever translucent glass fails the target contrast ratio."""
+    val threshold = if require_normal_text: WCAG_AA_NORMAL_MIN_MILLI else: WCAG_AA_LARGE_OR_UI_MIN_MILLI
+    val composited_bg = wcag_composite_over_opaque(translucent_surface_rgba, backdrop_opaque_rgba)
+    val composited_fg = wcag_composite_over_opaque(fg_rgba, composited_bg)
+    val glass_ratio = wcag_contrast_ratio_milli(composited_fg, composited_bg)
+    val needs_fallback = glass_ratio < threshold
+    val suggested_bg = if needs_fallback:
+        wcag_suggest_opaque_fallback(
+            fg_rgba,
+            translucent_surface_rgba,
+            backdrop_opaque_rgba,
+            candidate_solid_bg_rgba,
+            require_normal_text
+        )
+    else:
+        composited_bg
+    val eff_fg = wcag_composite_over_opaque(fg_rgba, suggested_bg)
+    val eff_ratio = wcag_contrast_ratio_milli(eff_fg, suggested_bg)
+    WcagContrastAudit(
+        composited_surface_rgba: composited_bg,
+        composited_fg_rgba: eff_fg,
+        glass_ratio_milli: glass_ratio,
+        effective_ratio_milli: eff_ratio,
+        meets_aa_normal: eff_ratio >= WCAG_AA_NORMAL_MIN_MILLI,
+        meets_aa_large_or_ui: eff_ratio >= WCAG_AA_LARGE_OR_UI_MIN_MILLI,
+        opaque_fallback_required: needs_fallback,
+        suggested_opaque_bg_rgba: suggested_bg
+    )
+
+# ============================================================================
+# Scoped Theme Command Router ("app", "surface", "desktop")
+# ============================================================================
+
+@allow(primitive_api)  # reason: boolean validation predicate for theme scope wire tokens
+pub fn is_valid_theme_command_scope(scope: text) -> bool:
+    """Only explicit 'app', 'surface', and 'desktop' scopes are accepted."""
+    val norm = scope.trim().to_lower()
+    norm == THEME_SCOPE_APP or norm == THEME_SCOPE_SURFACE or norm == THEME_SCOPE_DESKTOP
+
+@allow(primitive_api)  # reason: theme command outcome carrying revision counter and WM isolation flags
+pub struct ThemeScopedActionResult:
+    ok: bool
+    command: text
+    scope: text
+    surface_id: text
+    effective_theme_id: text
+    desktop_theme_id: text
+    wm_chrome_revision_unchanged: bool
+    persisted: bool
+    revision: i64
+    themes: [text]
+    message: text
+
+@allow(primitive_api)  # reason: stateful theme command router tracking surface map and revision counters
+pub class ThemeCommandRouter:
+    manager: ThemeManager
+    surface_theme_map: Dict<text, text>
+    process_wm_palette_id: text
+
+    static fn new(installed_ids: [text], target_fallback: text = "liquid_light") -> ThemeCommandRouter:
+        val mgr = ThemeManager.new(installed_ids, target_fallback)
+        val initial_desktop = mgr.resolve_for_surface("").effective_theme_id
+        ThemeCommandRouter(
+            manager: mgr,
+            surface_theme_map: {},
+            process_wm_palette_id: initial_desktop
+        )
+
+    static fn from_manager(manager: ThemeManager) -> ThemeCommandRouter:
+        val initial_desktop = manager.resolve_for_surface("").effective_theme_id
+        ThemeCommandRouter(
+            manager: manager,
+            surface_theme_map: {},
+            process_wm_palette_id: initial_desktop
+        )
+
+    fn list_themes() -> [text]:
+        self.manager.list_themes()
+
+    me register_theme_id(theme_id: text) -> bool:
+        self.manager.register_theme_id(theme_id)
+
+    me set_host_color_mode(mode: text):
+        self.manager.set_host_color_mode(mode)
+        if self.manager.desktop_pref == "system":
+            self.process_wm_palette_id = self._resolve_desktop_only_id()
+
+    me set_accessibility(prefs: ThemeAccessibilityPrefs):
+        self.manager.set_accessibility(prefs)
+
+    fn surface_override_for(surface_id: text) -> text?:
+        val key = surface_id.trim()
+        if key == "":
+            return None
+        if self.surface_theme_map.contains_key(key):
+            return Some(self.surface_theme_map[key])
+        None
+
+    fn surface_override_count() -> i64:
+        self.surface_theme_map.keys().len().to_i64()
+
+    fn scoped_surface_theme_map() -> Dict<text, text>:
+        self.surface_theme_map
+
+    fn process_wm_theme_id() -> text:
+        """Return the process-wide desktop WM palette ID (never altered by app or surface overrides)."""
+        self.process_wm_palette_id
+
+    fn _resolve_desktop_only_id() -> text:
+        # Resolve desktop choice ignoring app_pref and surface overrides
+        val saved_app = self.manager.app_pref
+        val saved_preview = self.manager.preview_id
+        if saved_app == "" and saved_preview == "":
+            return self.manager.resolve_for_surface("").effective_theme_id
+        var probe = ThemeManager.new(self.manager.installed_ids, self.manager.target_fallback)
+        probe.system_family = self.manager.system_family
+        probe.desktop_pref = self.manager.desktop_pref
+        probe.host_color_mode = self.manager.host_color_mode
+        probe.accessibility = self.manager.accessibility
+        probe.resolve_for_surface("").effective_theme_id
+
+    fn resolve_surface(surface_id: text = "") -> ResolvedThemeSelection:
+        self.manager.resolve_for_surface(surface_id.trim())
+
+    me dispatch(
+        command: text,
+        arg: text = "",
+        scope: text = "desktop",
+        surface_id: text = ""
+    ) -> ThemeScopedActionResult:
+        """Route theme.list, theme.preview, theme.apply, theme.cancel_preview, and theme.reset
+        with explicit scopes ('app', 'surface', 'desktop').
+        Guarantees app and surface overrides never mutate process-wide WM chrome state."""
+        val cmd = command.trim()
+        val norm_scope = scope.trim().to_lower()
+        val norm_surface = surface_id.trim()
+        val wm_rev_before = wm_chrome_theme_revision()
+        val wm_palette_before = self.process_wm_palette_id
+
+        if cmd == "theme.list":
+            val cur = self.manager.resolve_for_surface(norm_surface)
+            val ids = self.manager.list_themes()
+            return ThemeScopedActionResult(
+                ok: true,
+                command: cmd,
+                scope: if is_valid_theme_command_scope(norm_scope): norm_scope else: THEME_SCOPE_DESKTOP,
+                surface_id: norm_surface,
+                effective_theme_id: cur.effective_theme_id,
+                desktop_theme_id: self.process_wm_palette_id,
+                wm_chrome_revision_unchanged: wm_chrome_theme_revision() == wm_rev_before,
+                persisted: false,
+                revision: self.manager.revision,
+                themes: ids,
+                message: ids.join(",")
+            )
+
+        if cmd == "theme.preview":
+            val res = self.manager.preview(arg.trim())
+            val wm_unchanged = (wm_chrome_theme_revision() == wm_rev_before and self.process_wm_palette_id == wm_palette_before)
+            return ThemeScopedActionResult(
+                ok: res.ok,
+                command: cmd,
+                scope: if is_valid_theme_command_scope(norm_scope): norm_scope else: THEME_SCOPE_DESKTOP,
+                surface_id: norm_surface,
+                effective_theme_id: res.effective_theme_id,
+                desktop_theme_id: self.process_wm_palette_id,
+                wm_chrome_revision_unchanged: wm_unchanged,
+                persisted: false,
+                revision: res.revision,
+                themes: self.manager.list_themes(),
+                message: res.message
+            )
+
+        if cmd == "theme.cancel_preview":
+            val res = self.manager.cancel_preview()
+            val cur = self.manager.resolve_for_surface(norm_surface)
+            val wm_unchanged = (wm_chrome_theme_revision() == wm_rev_before and self.process_wm_palette_id == wm_palette_before)
+            return ThemeScopedActionResult(
+                ok: res.ok,
+                command: cmd,
+                scope: if is_valid_theme_command_scope(norm_scope): norm_scope else: THEME_SCOPE_DESKTOP,
+                surface_id: norm_surface,
+                effective_theme_id: cur.effective_theme_id,
+                desktop_theme_id: self.process_wm_palette_id,
+                wm_chrome_revision_unchanged: wm_unchanged,
+                persisted: false,
+                revision: res.revision,
+                themes: self.manager.list_themes(),
+                message: res.message
+            )
+
+        if cmd == "theme.apply" or cmd == "theme.reset":
+            if not is_valid_theme_command_scope(norm_scope):
+                val cur = self.manager.resolve_for_surface(norm_surface)
+                return ThemeScopedActionResult(
+                    ok: false,
+                    command: cmd,
+                    scope: norm_scope,
+                    surface_id: norm_surface,
+                    effective_theme_id: cur.effective_theme_id,
+                    desktop_theme_id: self.process_wm_palette_id,
+                    wm_chrome_revision_unchanged: true,
+                    persisted: false,
+                    revision: self.manager.revision,
+                    themes: self.manager.list_themes(),
+                    message: "invalid theme scope '{scope}'; expected 'app', 'surface', or 'desktop'"
+                )
+            if norm_scope == THEME_SCOPE_SURFACE and norm_surface == "":
+                val cur = self.manager.resolve_for_surface("")
+                return ThemeScopedActionResult(
+                    ok: false,
+                    command: cmd,
+                    scope: norm_scope,
+                    surface_id: "",
+                    effective_theme_id: cur.effective_theme_id,
+                    desktop_theme_id: self.process_wm_palette_id,
+                    wm_chrome_revision_unchanged: true,
+                    persisted: false,
+                    revision: self.manager.revision,
+                    themes: self.manager.list_themes(),
+                    message: "surface_id is required when scope is 'surface'"
+                )
+
+            if cmd == "theme.apply":
+                val res = self.manager.apply(arg.trim(), norm_scope, norm_surface)
+                if res.ok:
+                    if norm_scope == THEME_SCOPE_SURFACE:
+                        self.surface_theme_map[norm_surface] = arg.trim()
+                    elif norm_scope == THEME_SCOPE_DESKTOP:
+                        self.process_wm_palette_id = self._resolve_desktop_only_id()
+                val wm_unchanged = if norm_scope == THEME_SCOPE_DESKTOP:
+                    wm_chrome_theme_revision() == wm_rev_before
+                else:
+                    (wm_chrome_theme_revision() == wm_rev_before and self.process_wm_palette_id == wm_palette_before)
+                return ThemeScopedActionResult(
+                    ok: res.ok,
+                    command: cmd,
+                    scope: norm_scope,
+                    surface_id: norm_surface,
+                    effective_theme_id: res.effective_theme_id,
+                    desktop_theme_id: self.process_wm_palette_id,
+                    wm_chrome_revision_unchanged: wm_unchanged,
+                    persisted: res.persisted,
+                    revision: res.revision,
+                    themes: self.manager.list_themes(),
+                    message: res.message
+                )
+
+            val reset_res = self.manager.reset(norm_scope, norm_surface)
+            if reset_res.ok:
+                if norm_scope == THEME_SCOPE_SURFACE:
+                    self.surface_theme_map.remove(norm_surface)
+                elif norm_scope == THEME_SCOPE_DESKTOP:
+                    self.process_wm_palette_id = self._resolve_desktop_only_id()
+            val wm_unchanged = if norm_scope == THEME_SCOPE_DESKTOP:
+                wm_chrome_theme_revision() == wm_rev_before
+            else:
+                (wm_chrome_theme_revision() == wm_rev_before and self.process_wm_palette_id == wm_palette_before)
+            return ThemeScopedActionResult(
+                ok: reset_res.ok,
+                command: cmd,
+                scope: norm_scope,
+                surface_id: norm_surface,
+                effective_theme_id: reset_res.effective_theme_id,
+                desktop_theme_id: self.process_wm_palette_id,
+                wm_chrome_revision_unchanged: wm_unchanged,
+                persisted: reset_res.persisted,
+                revision: reset_res.revision,
+                themes: self.manager.list_themes(),
+                message: reset_res.message
+            )
+
+        val fallback_cur = self.manager.resolve_for_surface(norm_surface)
+        ThemeScopedActionResult(
+            ok: false,
+            command: cmd,
+            scope: norm_scope,
+            surface_id: norm_surface,
+            effective_theme_id: fallback_cur.effective_theme_id,
+            desktop_theme_id: self.process_wm_palette_id,
+            wm_chrome_revision_unchanged: wm_chrome_theme_revision() == wm_rev_before,
+            persisted: false,
+            revision: self.manager.revision,
+            themes: self.manager.list_themes(),
+            message: "unknown theme command: {cmd}"
+        )
+
+    me dispatch_wire_action(wire_action: text, active_surface_id: text = "") -> ThemeScopedActionResult:
+        """Parse and route a UIEvent.Action wire string such as:
+          - 'theme.list'
+          - 'theme.preview(harbor_dark)' or 'theme.preview:harbor_dark'
+          - 'theme.apply(harbor_dark, surface)' or 'theme.apply:harbor_dark:surface:win_2'
+          - 'theme.cancel_preview'
+          - 'theme.reset(app)' or 'theme.reset:surface:win_2'"""
+        val raw = wire_action.trim()
+        if raw.contains("(") and raw.ends_with(")"):
+            val open_idx = raw.index_of("(")
+            val cmd = raw[0:open_idx].trim()
+            val args_body = raw[open_idx + 1:raw.len() - 1].trim()
+            if args_body == "":
+                return self.dispatch(cmd, "", THEME_SCOPE_DESKTOP, active_surface_id)
+            val parts = args_body.split(",")
+            if cmd == "theme.reset":
+                val sc = parts[0].trim()
+                val surf = if parts.len() >= 2: parts[1].trim() else: active_surface_id
+                return self.dispatch(cmd, "", sc, surf)
+            val arg0 = parts[0].trim()
+            val sc = if parts.len() >= 2: parts[1].trim() else: THEME_SCOPE_DESKTOP
+            val surf = if parts.len() >= 3: parts[2].trim() else: active_surface_id
+            return self.dispatch(cmd, arg0, sc, surf)
+
+        if raw.contains(":"):
+            val parts = raw.split(":")
+            val cmd = parts[0].trim()
+            if cmd == "theme.reset":
+                val sc = if parts.len() >= 2: parts[1].trim() else: THEME_SCOPE_DESKTOP
+                val surf = if parts.len() >= 3: parts[2].trim() else: active_surface_id
+                return self.dispatch(cmd, "", sc, surf)
+            val arg0 = if parts.len() >= 2: parts[1].trim() else: ""
+            val sc = if parts.len() >= 3: parts[2].trim() else: THEME_SCOPE_DESKTOP
+            val surf = if parts.len() >= 4: parts[3].trim() else: active_surface_id
+            return self.dispatch(cmd, arg0, sc, surf)
+
+        self.dispatch(raw, "", THEME_SCOPE_DESKTOP, active_surface_id)
+
+export THEME_SCOPE_APP, THEME_SCOPE_SURFACE, THEME_SCOPE_DESKTOP
+export WCAG_AA_NORMAL_MIN_MILLI, WCAG_AA_LARGE_OR_UI_MIN_MILLI
+export wcag_composite_over_opaque, wcag_relative_luminance_1e10, wcag_contrast_ratio_milli
+export wcag_meets_aa_normal, wcag_meets_aa_large_or_ui
+export WcagContrastAudit, wcag_suggest_opaque_fallback, wcag_audit_surface_contrast
+export is_valid_theme_command_scope, ThemeScopedActionResult, ThemeCommandRouter

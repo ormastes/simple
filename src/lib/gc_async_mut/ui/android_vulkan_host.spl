@@ -22,6 +22,10 @@ use std.common.ui.android.insets.{
     density_to_integer_device_scale,
     physical_to_logical_permille
 }
+use std.common.ui.adaptive_scaffold.{choose_nav_pattern_for_workspace}
+use std.common.ui.form_factor.{compute_form_factor}
+use std.common.ui.viewport.{new_viewport}
+use std.common.ui.widget.{UIEvent}
 use std.common.display_protocol.display_protocol.{DamageRect}
 use std.common.ui.draw_ir.{
     DRAW_IR_BACKEND_CPU,
@@ -120,6 +124,78 @@ fn _translate_batch(batch: DrawIrBatch, dx: i32, dy: i32) -> DrawIrBatch:
     moved.commands = cmds
     moved
 
+@allow(primitive_api)  # reason: physical pixel keyboard bounds and transient animation flags
+pub struct AndroidKeyboardRect:
+    visible: bool
+    floating: bool
+    animating: bool
+    x: i32
+    y: i32
+    width: i32
+    height: i32
+
+@allow(primitive_api)  # reason: constructor for docked or floating Android IME rectangle
+pub fn android_keyboard_rect_new(
+    visible: bool,
+    floating: bool,
+    animating: bool,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32
+) -> AndroidKeyboardRect:
+    AndroidKeyboardRect(
+        visible: visible,
+        floating: floating,
+        animating: animating,
+        x: x,
+        y: y,
+        width: width,
+        height: height
+    )
+
+@allow(primitive_api)  # reason: editor viewport and scroll adjustment preserving stable navigation class
+pub struct AndroidKeyboardViewportState:
+    stable_nav_pattern: text
+    editor_x: i32
+    editor_y: i32
+    editor_w: i32
+    editor_h: i32
+    scroll_offset_y: i32
+    occluded_bottom_px: i32
+    floating_overlap: bool
+
+@allow(primitive_api)  # reason: Android predictive-Back gesture tracking and unsaved-draft veto counters
+pub struct AndroidPredictiveBackState:
+    active: bool
+    progress_permille: i32
+    swipe_edge: text
+    unsaved_draft: bool
+    vetoed: bool
+    confirmation_prompt_requested: bool
+    completed_count: i64
+    veto_count: i64
+
+pub fn default_android_predictive_back_state() -> AndroidPredictiveBackState:
+    AndroidPredictiveBackState(
+        active: false,
+        progress_permille: 0,
+        swipe_edge: "left",
+        unsaved_draft: false,
+        vetoed: false,
+        confirmation_prompt_requested: false,
+        completed_count: 0,
+        veto_count: 0
+    )
+
+@allow(primitive_api)  # reason: predictive-Back step outcome with progress permille and veto flag
+pub struct AndroidPredictiveBackOutcome:
+    action: text
+    allowed_navigation: bool
+    vetoed: bool
+    progress_permille: i32
+    request_discard_confirmation: bool
+
 pub class AndroidVulkanGuiHost:
     surface_host: AndroidVulkanSurfaceHost
     insets: AndroidWindowInsets
@@ -138,6 +214,8 @@ pub class AndroidVulkanGuiHost:
     skipped_frames: i64
     last_receipt: AndroidVulkanFrameReceipt?
     last_composition: DrawIrComposition?
+    active_keyboard: AndroidKeyboardRect
+    predictive_back: AndroidPredictiveBackState
 
     static fn create(allow_software_fallback: bool = false) -> AndroidVulkanGuiHost:
         """Create an Android Vulkan GUI host bridging UISession to Engine2D."""
@@ -161,7 +239,9 @@ pub class AndroidVulkanGuiHost:
             rendered_frames: 0,
             skipped_frames: 0,
             last_receipt: None,
-            last_composition: None
+            last_composition: None,
+            active_keyboard: android_keyboard_rect_new(false, false, false, 0, 0, 0, 0),
+            predictive_back: default_android_predictive_back_state()
         )
 
     static fn create_headless_or_simulated() -> AndroidVulkanGuiHost:
@@ -297,8 +377,214 @@ pub class AndroidVulkanGuiHost:
             case AndroidLifecycleEvent.OnConfigurationChanged(metrics):
                 self.set_display_metrics(metrics)
                 Ok("configuration-changed")
+            case AndroidLifecycleEvent.OnBackPressed:
+                if self.predictive_back.unsaved_draft:
+                    var st = self.predictive_back
+                    st.active = false
+                    st.progress_permille = 0
+                    st.vetoed = true
+                    st.confirmation_prompt_requested = true
+                    st.veto_count = st.veto_count + 1
+                    self.predictive_back = st
+                    self.mark_full_damage()
+                    Ok("back-vetoed-unsaved-draft")
+                else:
+                    var st = self.predictive_back
+                    st.active = false
+                    st.progress_permille = 1000
+                    st.vetoed = false
+                    st.confirmation_prompt_requested = false
+                    st.completed_count = st.completed_count + 1
+                    self.predictive_back = st
+                    self.mark_full_damage()
+                    Ok("back-invoked")
             case _:
                 Ok("lifecycle-noop")
+
+    fn _permanent_safe_rect_px() -> (i32, i32, i32, i32):
+        """Compute permanent safe window bounds excluding transient IME/keyboard occlusion."""
+        val base_w = if self.surface_w > 0: self.surface_w else: self.metrics.width_px.to_i32()
+        val base_h = if self.surface_h > 0: self.surface_h else: self.metrics.height_px.to_i32()
+        if base_w <= 0 or base_h <= 0:
+            return (0, 0, 1, 1)
+        val top_inset = if self.insets.cutout_top > self.insets.top: self.insets.cutout_top else: self.insets.top
+        val left_i = if self.insets.left > 0: self.insets.left.to_i32() else: 0
+        val right_i = if self.insets.right > 0: self.insets.right.to_i32() else: 0
+        val top_i = if top_inset > 0: top_inset.to_i32() else: 0
+        val bottom_i = if self.insets.bottom > 0: self.insets.bottom.to_i32() else: 0
+        val cx = if left_i < base_w: left_i else: base_w
+        val cy = if top_i < base_h: top_i else: base_h
+        val cw = base_w - cx - right_i
+        val ch = base_h - cy - bottom_i
+        (cx, cy, if cw > 1: cw else: 1, if ch > 1: ch else: 1)
+
+    fn stable_navigation_pattern(has_two_panes: bool = false) -> text:
+        """Classify navigation from the stable permanent safe window so transient
+        IME animations and docked/floating keyboards never flip navigation class."""
+        val (_, _, pw, ph) = self._permanent_safe_rect_px()
+        val permille = if self.scale_permille >= 1000: self.scale_permille.to_i64() else: 1000
+        val lw = physical_to_logical_permille(pw.to_i64(), permille).to_i32()
+        val lh = physical_to_logical_permille(ph.to_i64(), permille).to_i32()
+        val safe_lw = if lw >= 1: lw else: 1
+        val safe_lh = if lh >= 1: lh else: 1
+        val vp = new_viewport(safe_lw, safe_lh, "android")
+        val ff = compute_form_factor(vp, "android", true, permille.to_i32())
+        choose_nav_pattern_for_workspace(ff, has_two_panes)
+
+    me apply_keyboard_occlusion(
+        keyboard: AndroidKeyboardRect,
+        caret_x: i32 = 0,
+        caret_y: i32 = 0,
+        caret_h: i32 = 24,
+        current_scroll_y: i32 = 0,
+        has_two_panes: bool = false
+    ) -> AndroidKeyboardViewportState:
+        """Update keyboard occlusion (docked or floating) while keeping navigation
+        class stable and scrolling the editor caret clear of occluded regions."""
+        self.active_keyboard = keyboard
+        val nav = self.stable_navigation_pattern(has_two_panes)
+        val (px, py, pw, ph) = self._permanent_safe_rect_px()
+        val safe_caret_h = if caret_h > 0: caret_h else: 1
+        var scroll_y = if current_scroll_y >= 0: current_scroll_y else: 0
+        var ed_h = ph
+        var occluded_bottom: i32 = 0
+        var floating_hit = false
+
+        if keyboard.visible and keyboard.width > 0 and keyboard.height > 0:
+            if not keyboard.floating:
+                val perm_bottom = py + ph
+                val kb_top = if keyboard.y > 0: keyboard.y else: (perm_bottom - keyboard.height)
+                if kb_top < perm_bottom:
+                    occluded_bottom = perm_bottom - kb_top
+                val avail = ph - occluded_bottom
+                ed_h = if avail > 1: avail else: 1
+                val caret_bottom_screen = py + (caret_y - scroll_y) + safe_caret_h
+                val visible_bottom = py + ed_h
+                if caret_bottom_screen > visible_bottom:
+                    scroll_y = scroll_y + (caret_bottom_screen - visible_bottom)
+            else:
+                # Floating keyboard: preserve full uncrushed editor viewport and use actual keyboard rectangle
+                val kb_left = keyboard.x
+                val kb_right = keyboard.x + keyboard.width
+                val kb_top = keyboard.y
+                val kb_bottom = keyboard.y + keyboard.height
+                val caret_screen_x = px + caret_x
+                val caret_screen_y = py + (caret_y - scroll_y)
+                val caret_screen_bottom = caret_screen_y + safe_caret_h
+                val horiz_overlap = caret_screen_x >= kb_left and caret_screen_x < kb_right
+                val vert_overlap = caret_screen_bottom > kb_top and caret_screen_y < kb_bottom
+                if horiz_overlap and vert_overlap:
+                    floating_hit = true
+                    scroll_y = scroll_y + (caret_screen_bottom - kb_top)
+
+        self.mark_full_damage()
+        AndroidKeyboardViewportState(
+            stable_nav_pattern: nav,
+            editor_x: px,
+            editor_y: py,
+            editor_w: pw,
+            editor_h: ed_h,
+            scroll_offset_y: scroll_y,
+            occluded_bottom_px: occluded_bottom,
+            floating_overlap: floating_hit
+        )
+
+    me set_unsaved_draft(has_unsaved_draft: bool):
+        """Mark whether the active editor holds unsaved edits that veto Back dismissal."""
+        var st = self.predictive_back
+        st.unsaved_draft = has_unsaved_draft
+        if not has_unsaved_draft:
+            st.vetoed = false
+            st.confirmation_prompt_requested = false
+        self.predictive_back = st
+
+    me begin_predictive_back(swipe_edge: text = "left") -> AndroidPredictiveBackOutcome:
+        """Start an Android 14+ predictive-Back gesture."""
+        val edge = if swipe_edge.trim().to_lower() == "right": "right" else: "left"
+        var st = self.predictive_back
+        st.active = true
+        st.progress_permille = 0
+        st.swipe_edge = edge
+        st.vetoed = false
+        self.predictive_back = st
+        self.mark_full_damage()
+        AndroidPredictiveBackOutcome(
+            action: "previewing",
+            allowed_navigation: not st.unsaved_draft,
+            vetoed: false,
+            progress_permille: 0,
+            request_discard_confirmation: st.unsaved_draft
+        )
+
+    me update_predictive_back(progress_permille: i32) -> AndroidPredictiveBackOutcome:
+        """Advance predictive-Back gesture progress (0..1000 permille)."""
+        val clamped = if progress_permille < 0:
+            0
+        elif progress_permille > 1000:
+            1000
+        else:
+            progress_permille
+        var st = self.predictive_back
+        st.active = true
+        st.progress_permille = clamped
+        self.predictive_back = st
+        self.mark_full_damage()
+        AndroidPredictiveBackOutcome(
+            action: "previewing",
+            allowed_navigation: not st.unsaved_draft,
+            vetoed: false,
+            progress_permille: clamped,
+            request_discard_confirmation: st.unsaved_draft
+        )
+
+    me cancel_predictive_back() -> AndroidPredictiveBackOutcome:
+        """Cancel predictive-Back gesture and keep active route/editor open."""
+        var st = self.predictive_back
+        st.active = false
+        st.progress_permille = 0
+        st.vetoed = false
+        self.predictive_back = st
+        self.mark_full_damage()
+        AndroidPredictiveBackOutcome(
+            action: "cancelled",
+            allowed_navigation: false,
+            vetoed: false,
+            progress_permille: 0,
+            request_discard_confirmation: false
+        )
+
+    me commit_predictive_back(session: UISession) -> AndroidPredictiveBackOutcome:
+        """Commit predictive-Back gesture, honoring unsaved-draft Back veto."""
+        var st = self.predictive_back
+        st.active = false
+        if st.unsaved_draft:
+            st.progress_permille = 0
+            st.vetoed = true
+            st.confirmation_prompt_requested = true
+            st.veto_count = st.veto_count + 1
+            self.predictive_back = st
+            self.mark_full_damage()
+            return AndroidPredictiveBackOutcome(
+                action: "vetoed-unsaved-draft",
+                allowed_navigation: false,
+                vetoed: true,
+                progress_permille: 0,
+                request_discard_confirmation: true
+            )
+        st.progress_permille = 1000
+        st.vetoed = false
+        st.confirmation_prompt_requested = false
+        st.completed_count = st.completed_count + 1
+        self.predictive_back = st
+        session.dispatch(UIEvent.Action(name: "back"))
+        self.mark_full_damage()
+        AndroidPredictiveBackOutcome(
+            action: "navigated-back",
+            allowed_navigation: true,
+            vetoed: false,
+            progress_permille: 1000,
+            request_discard_confirmation: false
+        )
 
     me build_composition(session: UISession) -> DrawIrComposition:
         """Lower UISession widget tree via widget_tree_to_draw_ir_with_theme and scale by device_scale."""
@@ -385,4 +671,7 @@ pub class AndroidVulkanGuiHost:
     me shutdown():
         self.surface_host.shutdown()
 
+export AndroidKeyboardRect, AndroidKeyboardViewportState
+export AndroidPredictiveBackState, AndroidPredictiveBackOutcome
+export android_keyboard_rect_new, default_android_predictive_back_state
 export AndroidVulkanGuiHost
