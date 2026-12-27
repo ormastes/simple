@@ -2651,23 +2651,12 @@ fn _bootstrap_fn_delta_reset_unconditional() -> ():
 
 fn _bootstrap_fn_delta_reset() -> ():
     # Live-session reset (called at end of `bootstrap_fn_registries_promote`
-    # while paused): only replace non-empty containers so already-empty
-    # journals/staging maps are reused without orphaning empty Dict/Array
-    # allocations in `SESSION_HEAP` on every module/checkpoint.
-    if _bootstrap_fn_journal_texts.len() > 0:
-        _bootstrap_fn_journal_texts = []
-    if _bootstrap_fn_journal_mir_types.len() > 0:
-        _bootstrap_fn_journal_mir_types = []
-    if _bootstrap_fn_journal_hir_types.len() > 0:
-        _bootstrap_fn_journal_hir_types = []
-    if _bootstrap_fn_journal_hir_type_lists.len() > 0:
-        _bootstrap_fn_journal_hir_type_lists = []
-    if _bootstrap_fn_journal_params.len() > 0:
-        _bootstrap_fn_journal_params = []
-    if _bootstrap_fn_journal_symbol_tables.len() > 0:
-        _bootstrap_fn_journal_symbol_tables = []
-    if _bootstrap_fn_journal_consts.len() > 0:
-        _bootstrap_fn_journal_consts = []
+    # while paused): journal arrays are released and reset immediately in
+    # `bootstrap_fn_registries_promote` (never probed with `.len()` after
+    # `rt_array_free`). Only replace non-empty staging Dicts (which
+    # `_promote_bootstrap_registry_named` does not free) so already-empty
+    # staging maps are reused without orphaning empty Dict allocations in
+    # `SESSION_HEAP` on every module/checkpoint.
     if _bootstrap_fn_journal_param_defaults_map.len() > 0:
         _bootstrap_fn_journal_param_defaults_map = {}
     if _bootstrap_fn_journal_param_default_owners_map.len() > 0:
@@ -3211,6 +3200,12 @@ fn _promote_bootstrap_registry_named<T>(name: text, value: T) -> bool:
         _bootstrap_fn_promote_failed_names = if _bootstrap_fn_promote_failed_names == "": name else: "{_bootstrap_fn_promote_failed_names},{name}"
     promoted
 
+fn _promote_and_release_journal_named<T>(name: text, roots: [T]) -> bool:
+    val promoted = promote_and_release_transient_owner_roots(roots)
+    if not promoted:
+        _bootstrap_fn_promote_failed_names = if _bootstrap_fn_promote_failed_names == "": name else: "{_bootstrap_fn_promote_failed_names},{name}"
+    promoted
+
 fn bootstrap_fn_registries_failed_names_v1() -> text:
     _bootstrap_fn_promote_failed_names
 
@@ -3436,15 +3431,31 @@ fn bootstrap_fn_registries_promote() -> bool:
         merge_globals = pg_ok
     if merge_defaults or merge_owners or merge_symbols or merge_globals:
         _bootstrap_fn_merge_promoted_staged_v1(merge_defaults, merge_owners, merge_symbols, merge_globals)
-    # The journal carriers are released after their elements are adopted; the
-    # fresh empty journals below are allocated while the scope is paused.
-    ok = promote_and_release_transient_owner_roots(_bootstrap_fn_journal_texts) and ok
-    ok = promote_and_release_transient_owner_roots(_bootstrap_fn_journal_mir_types) and ok
-    ok = promote_and_release_transient_owner_roots(_bootstrap_fn_journal_hir_types) and ok
-    ok = promote_and_release_transient_owner_roots(_bootstrap_fn_journal_hir_type_lists) and ok
-    ok = promote_and_release_transient_owner_roots(_bootstrap_fn_journal_params) and ok
-    ok = promote_and_release_transient_owner_roots(_bootstrap_fn_journal_symbol_tables) and ok
-    ok = promote_and_release_transient_owner_roots(_bootstrap_fn_journal_consts) and ok
+    # Only promote and release non-empty journal carriers, replacing each global
+    # immediately after rt_array_free while the scope is paused. Empty carriers
+    # remain live in permanent/session storage and are reused without freeing or
+    # probing .len() on a freed handle.
+    if _bootstrap_fn_journal_texts.len() > 0:
+        ok = _promote_and_release_journal_named("_bootstrap_fn_journal_texts", _bootstrap_fn_journal_texts) and ok
+        _bootstrap_fn_journal_texts = []
+    if _bootstrap_fn_journal_mir_types.len() > 0:
+        ok = _promote_and_release_journal_named("_bootstrap_fn_journal_mir_types", _bootstrap_fn_journal_mir_types) and ok
+        _bootstrap_fn_journal_mir_types = []
+    if _bootstrap_fn_journal_hir_types.len() > 0:
+        ok = _promote_and_release_journal_named("_bootstrap_fn_journal_hir_types", _bootstrap_fn_journal_hir_types) and ok
+        _bootstrap_fn_journal_hir_types = []
+    if _bootstrap_fn_journal_hir_type_lists.len() > 0:
+        ok = _promote_and_release_journal_named("_bootstrap_fn_journal_hir_type_lists", _bootstrap_fn_journal_hir_type_lists) and ok
+        _bootstrap_fn_journal_hir_type_lists = []
+    if _bootstrap_fn_journal_params.len() > 0:
+        ok = _promote_and_release_journal_named("_bootstrap_fn_journal_params", _bootstrap_fn_journal_params) and ok
+        _bootstrap_fn_journal_params = []
+    if _bootstrap_fn_journal_symbol_tables.len() > 0:
+        ok = _promote_and_release_journal_named("_bootstrap_fn_journal_symbol_tables", _bootstrap_fn_journal_symbol_tables) and ok
+        _bootstrap_fn_journal_symbol_tables = []
+    if _bootstrap_fn_journal_consts.len() > 0:
+        ok = _promote_and_release_journal_named("_bootstrap_fn_journal_consts", _bootstrap_fn_journal_consts) and ok
+        _bootstrap_fn_journal_consts = []
     _bootstrap_fn_delta_reset()
     _bootstrap_fn_promote_last_roots = roots
     ok

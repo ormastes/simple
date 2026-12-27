@@ -368,3 +368,39 @@ describe "bootstrap fn registry promotion is per-module delta":
         expect(bootstrap_default_provider_symbols(owner).is_none()).to_equal(true)
         expect(bootstrap_default_provider_globals(owner).is_none()).to_equal(true)
         expect(bootstrap_fn_registries_entry_count_v1()).to_equal(baseline_entries)
+
+    it "reuses empty journal arrays without freeing them across repeated promotes":
+        val journals = [
+            "_bootstrap_fn_journal_texts",
+            "_bootstrap_fn_journal_mir_types",
+            "_bootstrap_fn_journal_hir_types",
+            "_bootstrap_fn_journal_hir_type_lists",
+            "_bootstrap_fn_journal_params",
+            "_bootstrap_fn_journal_symbol_tables",
+            "_bootstrap_fn_journal_consts"
+        ]
+        # Alternating empty and non-empty scoped promotes must all succeed.
+        var round = 0
+        while round < 4:
+            expect(transient_scope_begin()).to_equal(true)
+            if round % 2 == 1:
+                bootstrap_fn_ret_shape_register("empty_journal_round_{round}", "Shape{round}")
+            val paused = transient_scope_pause()
+            val promoted = if paused: bootstrap_fn_registries_promote() else: false
+            val ended = transient_scope_end()
+            expect(paused and promoted and ended).to_equal(true)
+            expect(bootstrap_fn_registries_failed_names_v1()).to_equal("")
+            round = round + 1
+
+        # Static contract: each journal array is guarded by .len() > 0 before
+        # _promote_and_release_journal_named, immediately replaced with [], and
+        # never probed with .len() inside _bootstrap_fn_delta_reset().
+        val src = rt_file_read_text("src/compiler/50.mir/mir_data.spl") ?? ""
+        val reset_start = src.index_of("fn _bootstrap_fn_delta_reset() -> ():") ?? -1
+        expect(reset_start).to_be_greater_than(-1)
+        val reset_end = src.index_of("fn bootstrap_fn_ret_type_register(") ?? -1
+        expect(reset_end).to_be_greater_than(reset_start)
+        val reset_body = src.substring(reset_start, reset_end)
+        for name in journals:
+            expect(reset_body.contains("{name}.len()")).to_equal(false)
+            expect(src.contains("if {name}.len() > 0:\n        ok = _promote_and_release_journal_named(\"{name}\", {name}) and ok\n        {name} = []")).to_equal(true)
