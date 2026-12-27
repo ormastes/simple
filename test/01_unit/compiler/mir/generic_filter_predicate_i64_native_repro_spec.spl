@@ -1,0 +1,60 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# Reproducer: `xs.filter(p)` in a generic function over `T = i64` and `T = text`
+
+`fn has<T>(xs: [T], p: fn(T) -> bool)` and `fn keep_matching<T>(xs: [T], p: fn(T) -> bool) -> [T]`
+pass a generic callable `p` whose lifted ABI expects a tagged `RuntimeValue` word
+(`rt_value_as_int_wide` inside the lifted predicate for `T = i64`).
+`hof_element_is_pointer_word_v1` omitted `HirTypeKind.TypeParam(_, _)`, so
+`hof_element_value_v1` called `rt_value_as_int_wide` a second time before invoking `p`,
+double-untagging `0x10 -> 2 -> 0` and returning `false` / `[]`.
+Row: `native_generic_filter_predicate_over_i64_gives_empty_list_2026-12-24`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.array_element_program.{ae_run}
+
+val REPRO_HAS_AND_KEEP_SRC = r"""fn has<T>(xs: [T], p: fn(T) -> bool) -> bool:
+    xs.filter(p).len() > 0
+
+fn keep_matching<T>(xs: [T], p: fn(T) -> bool) -> [T]:
+    xs.filter(p)
+
+fn is_even(n: i64) -> bool:
+    n % 2 == 0
+
+fn main():
+    val empty_ints: [i64] = []
+    val h_i64 = has([1, 2], \x: x > 1)
+    val h_i64_none = has([1, 2], \x: x > 2)
+    val h_empty_typed = has(empty_ints, \x: x > 0)
+    val h_empty = has([], \x: x > 0)
+    val h_txt = has(["a", "bc"], \s: s.len() > 1)
+    val h_txt_none = has(["a", "b"], \s: s.len() > 1)
+    val kept = keep_matching([10, 20, 30, 40], \x: x >= 20)
+    val floor = 0
+    val neg_kept = keep_matching([-5, 0, 3, -1, 7], \x: x >= floor)
+    val named_kept = keep_matching([1, 2, 3, 4, 5, 6], is_even)
+    print "has_i64:{h_i64} {h_i64_none} {h_empty_typed} {h_empty}"
+    print "has_txt:{h_txt} {h_txt_none}"
+    print "keep:{kept == [20, 30, 40]} len={kept.len()} items={kept}"
+    print "neg:{neg_kept == [0, 3, 7]} items={neg_kept}"
+    print "named:{named_kept == [2, 4, 6]} items={named_kept}"
+"""
+
+describe "Reproducer: native generic xs.filter(p) over i64 and text":
+    if host_os() != "linux":
+        skip("passes tagged RuntimeValue words once to generic fn(T) -> bool predicates", "the link line uses Linux linker flags")
+    else:
+        it "evaluates has([1, 2], \\x: x > 1), has([\"a\", \"bc\"], \\s: s.len() > 1), and keep_matching([10, 20, 30, 40], \\x: x >= 20) natively":
+            step("Compile and execute generic has<T> and keep_matching<T> natively from source")
+            expect(ae_run(REPRO_HAS_AND_KEEP_SRC, "generic_filter_pred_i64_repro")).to_equal(
+                "has_i64:true false false false\n" +
+                "has_txt:true false\n" +
+                "keep:true len=3 items=[20, 30, 40]\n" +
+                "neg:true items=[0, 3, 7]\n" +
+                "named:true items=[2, 4, 6]\n"
+            )
