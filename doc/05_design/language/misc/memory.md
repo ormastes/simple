@@ -30,8 +30,8 @@ Simple uses a **no-GC ownership model by default** across all engines (see [ADR-
 **Note:** `ADR-009` (`OD1`/`OD2`, 2026-12-27) supersedes the legacy GC-default wording below:
 - **No tracing or moving GC is implemented in any engine.** No-GC ownership is the default everywhere.
 - **Value kinds** (`struct`, `array`, `dict`, `tuple`, `enum`) default to read-only short borrows as parameters and independent ownership on share/return.
-- **Plain `class` types** are counted, thread-confined, shared mutable references; `&C` selects unique ownership.
-- **Typed `unit`/`newtype` and `u64`** remain unboxed (`#[repr(transparent)]`-equivalent); only dynamic `any` escapes carry compact `BOXED_UNIT` / `BOXED_U64` header kinds (see `ADR-009`).
+- **Plain `class` types** are counted, thread-confined, shared mutable references; `&C` selects unique ownership; `-C` (weak upgrading to `C?`) breaks reference cycles (`ADR-009` `[S5]`).
+- **Typed `unit`/`newtype` and `u64`** remain unboxed (`#[repr(transparent)]`-equivalent); only dynamic `any` escapes carry `RT_VALUE_HEAP_UNIT` (`0x554E5431U`) / existing `RT_VALUE_HEAP_UINT` (`0x55494E54U`, with `u64 < 2^60` inline via `TAG_INT`; see `ADR-009` `[S6]`–`[S10]`).
 
 **Reference Capabilities:**
 

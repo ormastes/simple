@@ -1,7 +1,7 @@
 # ADR-009: Memory Model (`OD1–OD11`), Transparent Unit/Newtype, Boxed `u64` in `any`, and Unified Runtime Header Kinds
 
 **Date:** 2026-12-27
-**Status:** Accepted (2026-12-27; owner-approved subject to independent Carbon Robustness & Perf re-review)
+**Status:** Accepted — Carbon Robustness & Perf Review **`PASS_WITH_SAFEGUARDS`** (`2026-12-27`, audited at `5c5393a6f6c7`)
 
 ## Context
 
@@ -31,20 +31,19 @@ A comparative research review against **Rust** (primary) and **CRuby / YJIT** (s
    - Only when escaping into dynamic `any` / untyped `RuntimeValue` is the value wrapped with the `BOXED_UNIT` runtime header kind so untyped `as` casts, equality, hashing, and printing never return a raw heap pointer.
    - Preserves `test/01_unit/compiler/mir/optional_scalar_static_some_spec.spl`.
 
-3. **D3(A) — Unboxed Typed `u64` / Packed `[u64]`, Boxed `BOXED_U64` (`VAL_U64`) on `any` Escape:**
+3. **D3(A) — Unboxed Typed `u64` / Packed `[u64]`, Reuse `RT_VALUE_HEAP_UINT` on `any` Escape:**
    - Statically typed `u64` and packed `[u64]` remain raw 64-bit unsigned values with zero boxing overhead.
-   - Following CRuby's `Fixnum` → `Bignum` promotion pattern, when a `u64` escapes into dynamic `any` / `RuntimeValue` (including values `>= 2^61`), it is boxed with the `BOXED_U64` header kind so full 64-bit unsigned range is preserved across `rt_tagged_add`, comparisons, and printing without signed `i61` truncation.
+   - Following CRuby's `Fixnum` → `Bignum` promotion pattern, small `u64 < 2^60` use `TAG_INT` immediate (`rt_value_u64_compact`, matching `spl_core_slot_value`, zero heap alloc); `u64 >= 2^60` escaping into dynamic `any` / `RuntimeValue` reuse the **already-implemented** `RT_VALUE_HEAP_UINT = 0x55494E54U` (`"UINT"`, Rust `HeapObjectType::UInt = 0x1D`).
+   - All 4 engines (C `runtime_native.c`/`runtime_any_ops.c`, Simple Core `core_values.spl`, Rust `tagged_add_tests.rs`, and pure-Simple `OperatorValue::UInt(u64)`) must enforce **one** consistent mixed-sign / overflow policy for `u64 >= 2^63` (never silently reinterpreting `u64 >= 2^63` as negative `int64_t`).
 
-4. **Unified Compact Runtime Header Kinds (`todo #1221` + `D2(B)` + `D3(A)`):**
-   - Following CRuby `RBasic.flags`, reserve a single compact, non-overlapping header kind space in `src/runtime/runtime_native.c` enabling O(1) bitmask dispatch with zero fast-path overhead on scalar/class operations:
-     - `CLASS` — reference identity hash/eq
-     - `STRUCT` — structural value hash/eq (`todo #1221`)
-     - `BOXED_UNIT` — boxed `unit`/`newtype` on `any` escape (`D2(B)`)
-     - `BOXED_U64` — boxed full-width `u64` on `any` escape (`D3(A)`)
+4. **Unified Runtime Representation Reality (3 Layers — Do NOT Assume In-Band `RBasic` on `STRUCT`/`CLASS`):**
+   - **Layer 1 (`RuntimeValue` low 3-bit tags, `runtime_native.c:294-302`):** `TAG_INT=0x0`, `TAG_HEAP=0x1`, `TAG_FLOAT=0x2` (legacy decode-only), `TAG_SPECIAL=0x3`. Erased native paths pass raw odd `i64 >= 4096` words matching `TAG_HEAP`; **never dereference `ptr = raw & ~7` before proving registry or slab membership**.
+   - **Layer 2 (Registered `RtCore*` in-band headers):** Leaf boxes (`STR1`, `FLT1`, `INT1`, existing `UINT = 0x55494E54U`, and new `RT_VALUE_HEAP_UNIT = 0x554E5431U` / `"UNT1"` carrying `{ kind, transient_scope_id, unit_type_id, inner_tagged_val }` so `Dist(5) != Len(5)` and `Dist(5) != 5`) plus container/sync kinds (`ARRAY`, `DICT`, `ENUM`, `CLOSURE`, `MUTEX`, `RWLOCK`).
+   - **Layer 3 (Headerless raw `STRUCT`/`CLASS` allocations):** Offset `+0` is user `field_0` (or `vtable_ptr`), **not** a header word. Encode `STRUCT` vs `CLASS` **out-of-band** in `RtStructTypeEntry` (`struct_type_registry_impl.h`) on both construction and copy (propagating `type_id` via `rt_struct_type_id(src)` even when the struct type is not imported locally).
 
 5. **Symbol Collision Roadmap (`ADR-007` Follow-Up):**
    - Retain `ADR-007` single-owner consolidation (pure contracts in `src/lib/common/`, single canonical runtime owner, compatibility re-exports, zero removed public symbols) for `1.0.0`.
-   - Record Rust `v0`-style module-qualified symbol mangling (`module_path__symbol`) for non-`extern "C"` JIT/native symbols as the permanent structural safeguard eliminating flat-table symbol collisions.
+   - Use an **injective length-prefixed or escaped mangling grammar** (NOT unescaped `module_path__symbol`, which collides with underscores and `"{Type}__{method}"`), exempting `extern "C"`, `@no_mangle`, `rt_*`, and `__simple_runtime_*`, resolving `export use` chains to defining owners, and bumping the `.smf` header version when activated.
 
 ## Rationale
 
@@ -73,12 +72,16 @@ A comparative research review against **Rust** (primary) and **CRuby / YJIT** (s
 - Requires coordinated runtime header kind constants across `src/runtime/runtime_native.c`, `src/compiler_rust`, and pure-Simple backends.
 - Rule 4 (`mut` on mutated value params) migration size must be measured by lint before converting to a hard compile error.
 
-**Carbon Robustness & Perf Safeguards (Mandatory Verification):**
-- Zero extra heap allocation or tag check on statically typed `i64`/`f64`/`u64`/`unit` hot paths.
-- Zero copy-without-paired-drop leaks; zero double-free/UAF (`rc78_array_repro_main.spl` + quarantine mode where available).
-- `test/01_unit/compiler/mir/for_loop_struct_copy_elision_spec.spl` and `test/01_unit/compiler/mir/optional_scalar_static_some_spec.spl` must remain passing.
-- `@noalloc` / remote-payload compile-link checks must emit zero hidden runtime calls.
-- **Status gate:** An independent `Gemini Carbon (High)` robustness & perf review will record its verdict receipt against this ADR once a subagent slot opens from the active 9-lane fleet.
+**Carbon Robustness & Perf Safeguards (Audited `PASS_WITH_SAFEGUARDS`, 2026-12-27 @ `5c5393a6f6c7`):**
+- **`[S1]` Deep-clone before buffer drop:** Never pair shallow `memcpy` struct copies with deterministic `rt_array_free` / nested-buffer drop; guard self-assignment (`old_ptr != new_ptr`); drop in reverse declaration order after `defer` on early exits.
+- **`[S2]` Unregister on every free:** Atomically remove `ptr` from open transient/session scopes and `rt_struct_types`/`rt_struct_allocs` before `free(ptr)` (`SIMPLE_ARRAY_FREE_QUARANTINE=1` clean).
+- **`[S3]` Zero-copy read-only borrows:** `GetField` reads (`s.arr[i]`, `s.arr.len()`, `for x in s.arr`, non-`mut` args) stay `O(1)` borrows; `for_loop_struct_copy_elision_spec.spl` must remain passing; Stage-2 wall-clock & peak RSS `<= +5%`.
+- **`[S4]` Post-MIR `@noalloc` & baremetal gate:** `50.mir`/`70.backend` must suppress or reject emitting `rt_alloc*`, `rt_struct_alloc_typed`, `rt_array_copy/free`, `rt_value_*`, and `rt_rc_*` in `@noalloc` / freestanding / SimpleOS / JTAG remote-payload functions.
+- **`[S5]` Inline non-atomic RC + `-C` weak cycle breaker:** Document `-C` (`Weak<C>` → `C?`) for plain counted `class` types; elide `rt_rc_retain_value` on `Move`/borrow; replace global `rt_core_heap_lifecycle_lock` + `rt_core_rc_table` hash probe with inline non-atomic `uint32_t` (`UINT32_MAX` for immortal literals) before enabling default `class`/`text` RC roots.
+- **`[S6]`–`[S8]` `UNT1` & `rt_value_as_int`:** `RT_VALUE_HEAP_UNIT = 0x554E5431U` stores `(unit_type_id, inner_tagged_val)`; `Unit?` uses `STATIC` `rt_enum_new` (`optional_scalar_static_some_spec.spl`); `rt_value_as_int` decodes `UNT1`/`FLT1`/`TRUE`/`FALSE` and traps on other *registered* heap handles (keeping `value >> 3` strictly for unregistered raw ints).
+- **`[S9]`–`[S10]` `UINT` fast-path & unified mixed-sign arithmetic:** Reuse `RT_VALUE_HEAP_UINT = 0x55494E54U`, fast-path `u64 < 2^60` via `TAG_INT`, and enforce one cross-engine mixed-sign / overflow contract across C, Simple Core, Rust seed, and `OperatorValue::UInt(u64)`.
+- **`[S12]`–`[S13]` Out-of-band `STRUCT`/`CLASS` + structural field walk:** Never write headers at `[ptr + 0]`; zero-init struct allocations and walk registered field kinds (skipping `vtable_ptr`, handling `f64` `-0.0 == +0.0`, nested structs/text/arrays/enums) rather than raw `memcmp`.
+- **`[S15]` Injective symbol mangling:** Length-prefixed/escaped encoding (not unescaped `module_path__symbol`) + `.smf` header version bump + `extern "C"`/`@no_mangle`/`rt_*` exemptions.
 
 ## References
 
