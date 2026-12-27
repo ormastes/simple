@@ -7,6 +7,7 @@ use app.cli.parse_shard_queue.{parse_shard_exit_label}
 use std.io_runtime.{time_now_monotonic_ms, thread_sleep}
 use std.nogc_async_mut.io_runtime.{file_read_nullable}
 use std.nogc_async_mut.io.process_ops.{eprint}
+use std.nogc_async_mut.sffi.transient.{transient_scope_begin, transient_scope_end}
 use std.nogc_sync_mut.sffi.process_memory.{proc_status_kib}
 use app.cli.shard_mem_clamp.{shard_pool_enforced_kill_threshold_kib_v1, shard_pool_subtree_rss_breach_kib_v1,
     shard_cgroup_v2_path_from_proc, shard_mem_available_kb_from_field}
@@ -243,9 +244,258 @@ pub fn shard_proc_rss_or_pss_kib_from_v1(smaps_rollup: text, status: text) -> i6
     val rss = proc_status_kib(status, "VmRSS:")
     if rss > 0: rss else: 0
 
+# Single-snapshot POSIX `ps -axo pid=,ppid=,rss=` helpers for Darwin/BSD where
+# `/proc` does not exist. `ps` reports RSS in KiB on both macOS and FreeBSD.
+# Parses bytes in place (zero split/trim string allocations) so 1 Hz probes do
+# not leak strings in long-lived native coordinators or supervisors.
+fn _shard_ps_parse_rows_v1(ps_output: text) -> ([i64], [i64], [i64]):
+    var pids: [i64] = []
+    var ppids: [i64] = []
+    var rsses: [i64] = []
+    val n = ps_output.byte_len()
+    var pos: i64 = 0
+    while pos < n:
+        var line_end = pos
+        while line_end < n and ps_output.byte_at(line_end) != 10:
+            line_end = line_end + 1
+        var cur = pos
+        var col: i64 = 0
+        var c0: i64 = -1
+        var c1: i64 = -1
+        var c2: i64 = -1
+        var row_ok = true
+        while cur < line_end and col < 3 and row_ok:
+            while cur < line_end:
+                val b = ps_output.byte_at(cur)
+                if b == 32 or b == 9 or b == 13:
+                    cur = cur + 1
+                else:
+                    break
+            if cur >= line_end:
+                break
+            var num: i64 = 0
+            var digits: i64 = 0
+            while cur < line_end:
+                val b = ps_output.byte_at(cur)
+                if b == 32 or b == 9 or b == 13:
+                    break
+                if b < 48 or b > 57:
+                    row_ok = false
+                    break
+                val d = b - 48
+                if num > (9223372036854775807 - d) / 10:
+                    row_ok = false
+                    break
+                num = num * 10 + d
+                digits = digits + 1
+                cur = cur + 1
+            if not row_ok or digits == 0:
+                row_ok = false
+                break
+            if col == 0: c0 = num
+            elif col == 1: c1 = num
+            else: c2 = num
+            col = col + 1
+        if row_ok and col == 3 and c0 > 0 and c1 >= 0 and c2 >= 0:
+            pids = pids.push(c0)
+            ppids = ppids.push(c1)
+            rsses = rsses.push(c2)
+        pos = line_end + 1
+    (pids, ppids, rsses)
+
+# Single-pass byte scanner for `ps -axo pid=,ppid=,state=` filtering out dead/zombie
+# rows (`Z` or `X` first state byte) so kill confirmation only counts live processes.
+fn _shard_ps_parse_live_tree_v1(ps_output: text) -> ([i64], [i64]):
+    var pids: [i64] = []
+    var ppids: [i64] = []
+    val n = ps_output.byte_len()
+    var pos: i64 = 0
+    while pos < n:
+        var line_end = pos
+        while line_end < n and ps_output.byte_at(line_end) != 10:
+            line_end = line_end + 1
+        var cur = pos
+        var c0: i64 = -1
+        var c1: i64 = -1
+        var col: i64 = 0
+        var row_ok = true
+        while cur < line_end and col < 2 and row_ok:
+            while cur < line_end:
+                val b = ps_output.byte_at(cur)
+                if b == 32 or b == 9 or b == 13: cur = cur + 1
+                else: break
+            if cur >= line_end: break
+            var num: i64 = 0
+            var digits: i64 = 0
+            while cur < line_end:
+                val b = ps_output.byte_at(cur)
+                if b == 32 or b == 9 or b == 13: break
+                if b < 48 or b > 57:
+                    row_ok = false
+                    break
+                val d = b - 48
+                if num > (9223372036854775807 - d) / 10:
+                    row_ok = false
+                    break
+                num = num * 10 + d
+                digits = digits + 1
+                cur = cur + 1
+            if not row_ok or digits == 0:
+                row_ok = false
+                break
+            if col == 0: c0 = num else: c1 = num
+            col = col + 1
+        while cur < line_end:
+            val b = ps_output.byte_at(cur)
+            if b == 32 or b == 9 or b == 13: cur = cur + 1
+            else: break
+        var alive = true
+        if cur < line_end:
+            val st = ps_output.byte_at(cur)
+            if st == 90 or st == 88:
+                alive = false
+        if row_ok and col == 2 and c0 > 0 and c1 >= 0 and alive:
+            pids = pids.push(c0)
+            ppids = ppids.push(c1)
+        pos = line_end + 1
+    (pids, ppids)
+
+fn _shard_ps_pid_rss_from_table_v1(pids: [i64], rsses: [i64], target_pid: i64) -> i64:
+    var i: i64 = 0
+    while i < pids.len():
+        if pids[i] == target_pid:
+            return rsses[i]
+        i = i + 1
+    0
+
+fn _shard_ps_subtree_rss_from_table_v1(pids: [i64], ppids: [i64], rsses: [i64], root_pid: i64) -> i64:
+    if root_pid <= 1:
+        return 0
+    var work: [i64] = [root_pid]
+    var total: i64 = 0
+    var at: i64 = 0
+    while at < work.len() and at < 256:
+        val cur = work[at]
+        at = at + 1
+        var i: i64 = 0
+        while i < pids.len():
+            if pids[i] == cur:
+                total = total + rsses[i]
+            elif ppids[i] == cur and pids[i] > 1 and not work.contains(pids[i]):
+                work = work.push(pids[i])
+            i = i + 1
+    total
+
+# Scalar-only result of a single-parse macOS/BSD pool RSS snapshot so callers
+# copy only i64 fields out of the 1 Hz transient probe scope.
+# reason: KiB RSS and PID scalars copied across transient probe scope end
+@allow(primitive_api)
+pub struct ShardPsPoolRssProbeV1:
+    children_peak_kib: i64
+    total_tree_rss_kib: i64
+    heaviest_slot_pid: i64
+    heaviest_slot_kib: i64
+
+pub fn shard_ps_snapshot_v1() -> text:
+    val (out, _err, code) = process_run_timeout("ps", ["-axo", "pid=,ppid=,rss="], 2000)
+    if code == 0: out else: ""
+
+fn _shard_ps_live_snapshot_v1() -> text:
+    val (out, _err, code) = process_run_timeout("ps", ["-axo", "pid=,ppid=,state="], 2000)
+    if code == 0: out else: ""
+
+# Parse `ps_output` ONCE for all pool worker slots + coordinator PID.
+# reason: PID and KiB RSS aggregation over one ps snapshot
+@allow(primitive_api)
+pub fn shard_ps_pool_rss_probe_v1(ps_output: text, self_pid: i64, slot_pids: [i64]) -> ShardPsPoolRssProbeV1:
+    if ps_output == "":
+        return ShardPsPoolRssProbeV1(children_peak_kib: 0, total_tree_rss_kib: 0, heaviest_slot_pid: -1, heaviest_slot_kib: 0)
+    val (pids, ppids, rsses) = _shard_ps_parse_rows_v1(ps_output)
+    var children_peak_kib: i64 = 0
+    var workers_rss_kib: i64 = 0
+    var heaviest_slot_pid: i64 = -1
+    var heaviest_slot_kib: i64 = 0
+    var slot: i64 = 0
+    while slot < slot_pids.len():
+        val slot_pid = slot_pids[slot]
+        if slot_pid > 1:
+            val slot_subtree_kib = _shard_ps_subtree_rss_from_table_v1(pids, ppids, rsses, slot_pid)
+            if slot_subtree_kib > children_peak_kib:
+                children_peak_kib = slot_subtree_kib
+            if slot_subtree_kib > 0:
+                workers_rss_kib = workers_rss_kib + slot_subtree_kib
+                if slot_subtree_kib > heaviest_slot_kib:
+                    heaviest_slot_kib = slot_subtree_kib
+                    heaviest_slot_pid = slot_pid
+        slot = slot + 1
+    val coord_rss_kib = _shard_ps_pid_rss_from_table_v1(pids, rsses, self_pid)
+    val total_tree_rss_kib = workers_rss_kib + (if coord_rss_kib > 0: coord_rss_kib else: 0)
+    ShardPsPoolRssProbeV1(
+        children_peak_kib: children_peak_kib,
+        total_tree_rss_kib: total_tree_rss_kib,
+        heaviest_slot_pid: heaviest_slot_pid,
+        heaviest_slot_kib: heaviest_slot_kib)
+
+# RSS (KiB) of a single PID from a `ps -axo pid=,ppid=,rss=` snapshot; 0 if absent.
+# reason: PID and KiB RSS primitive matching shard_proc_subtree_rss_kib_v1
+@allow(primitive_api)
+pub fn shard_ps_pid_rss_kib_from_v1(ps_output: text, target_pid: i64) -> i64:
+    if target_pid <= 0 or ps_output == "":
+        return 0
+    val (pids, _ppids, rsses) = _shard_ps_parse_rows_v1(ps_output)
+    _shard_ps_pid_rss_from_table_v1(pids, rsses, target_pid)
+
+# Descendant PIDs (excluding `root_pid`) from a `ps -axo pid=,ppid=,rss=` snapshot.
+# reason: process PID list matching shard_proc_children_v1
+@allow(primitive_api)
+pub fn shard_ps_descendants_from_v1(ps_output: text, root_pid: i64) -> [i64]:
+    var out: [i64] = []
+    if root_pid <= 1 or ps_output == "":
+        return out
+    val (pids, ppids, _rsses) = _shard_ps_parse_rows_v1(ps_output)
+    var work: [i64] = [root_pid]
+    var at: i64 = 0
+    while at < work.len() and at < 256:
+        val cur = work[at]
+        at = at + 1
+        var i: i64 = 0
+        while i < pids.len():
+            if ppids[i] == cur and pids[i] > 1 and not work.contains(pids[i]):
+                work = work.push(pids[i])
+                out = out.push(pids[i])
+            i = i + 1
+    out
+
+# Subtree RSS sum (KiB) of `root_pid` plus all descendants from a `ps` snapshot.
+# reason: KiB RSS sum matching shard_proc_subtree_rss_kib_v1
+@allow(primitive_api)
+pub fn shard_ps_subtree_rss_kib_from_v1(ps_output: text, root_pid: i64) -> i64:
+    if root_pid <= 1 or ps_output == "":
+        return 0
+    val (pids, ppids, rsses) = _shard_ps_parse_rows_v1(ps_output)
+    _shard_ps_subtree_rss_from_table_v1(pids, ppids, rsses, root_pid)
+
+# Maximum subtree RSS (KiB) across direct children of `parent_pid` from a `ps` snapshot.
+# reason: KiB RSS peak matching native_build_live_children_peak_kib_v1
+@allow(primitive_api)
+pub fn shard_ps_direct_children_max_rss_kib_from_v1(ps_output: text, parent_pid: i64) -> i64:
+    if parent_pid <= 1 or ps_output == "":
+        return 0
+    val (pids, ppids, rsses) = _shard_ps_parse_rows_v1(ps_output)
+    var peak: i64 = 0
+    var i: i64 = 0
+    while i < pids.len():
+        if ppids[i] == parent_pid and pids[i] > 1:
+            val sub = _shard_ps_subtree_rss_from_table_v1(pids, ppids, rsses, pids[i])
+            if sub > peak:
+                peak = sub
+        i = i + 1
+    peak
+
 # Live PSS/RSS sum (KiB) over `pid` and its descendants, walked through each
-# process's main-thread children list. Reads `/proc/{cur}/smaps_rollup` (`Pss:`)
-# first, falling back to `/proc/{cur}/status` (`VmRSS:`) when `<= 0`.
+# process's main-thread children list on Linux or a single `ps` snapshot on
+# macOS/FreeBSD. On Linux reads `/proc/{cur}/smaps_rollup` (`Pss:`) first,
+# falling back to `/proc/{cur}/status` (`VmRSS:`) when `<= 0`.
 # Bounded: a pool worker's subtree is the worker plus its batch children, never
 # hundreds of processes.
 # reason: KiB PSS/RSS sum over process subtree shared by pool and unit monitors
@@ -253,6 +503,9 @@ pub fn shard_proc_rss_or_pss_kib_from_v1(smaps_rollup: text, status: text) -> i6
 pub fn shard_proc_subtree_rss_kib_v1(pid: i64) -> i64:
     if pid <= 1:
         return 0
+    val os_name = host_os()
+    if os_name == "macos" or os_name == "freebsd":
+        return shard_ps_subtree_rss_kib_from_v1(shard_ps_snapshot_v1(), pid)
     var total: i64 = 0
     var work: [i64] = [pid]
     var at: i64 = 0
@@ -367,6 +620,49 @@ const SHARD_TREE_KILL_WAIT_MS_V1: i64 = 30000
 # reason: process PID and kill verdict matching process_kill
 @allow(primitive_api)
 pub fn shard_worker_kill_tree_v1(pid: i64) -> bool:
+    if pid <= 1:
+        return false
+    val os_name = host_os()
+    if os_name == "macos" or os_name == "freebsd":
+        val (init_pids, init_ppids) = _shard_ps_parse_live_tree_v1(_shard_ps_live_snapshot_v1())
+        var tracked: [i64] = []
+        var work: [i64] = [pid]
+        var at: i64 = 0
+        while at < work.len() and at < 256:
+            val cur = work[at]
+            at = at + 1
+            var i: i64 = 0
+            while i < init_pids.len():
+                if init_ppids[i] == cur and init_pids[i] > 1 and not work.contains(init_pids[i]):
+                    work = work.push(init_pids[i])
+                    tracked = tracked.push(init_pids[i])
+                i = i + 1
+        val killed = process_kill(pid)
+        if tracked.len() == 0:
+            return killed
+        val deadline = time_now_monotonic_ms() + SHARD_TREE_KILL_WAIT_MS_V1
+        while true:
+            val (live_pids, live_ppids) = _shard_ps_parse_live_tree_v1(_shard_ps_live_snapshot_v1())
+            var live = ""
+            at = 0
+            while at < tracked.len():
+                val cur = tracked[at]
+                if live_pids.contains(cur):
+                    var i: i64 = 0
+                    while i < live_pids.len():
+                        if live_ppids[i] == cur and live_pids[i] > 1 and not tracked.contains(live_pids[i]):
+                            tracked = tracked.push(live_pids[i])
+                        i = i + 1
+                    live = live + " {cur}"
+                at = at + 1
+            if live == "":
+                return killed
+            if time_now_monotonic_ms() >= deadline:
+                eprint("[shard-reap] worker {pid}: descendants still alive after SIGKILL:{live}")
+                return false
+            val _sent = process_run_timeout("sh", ["-c", "kill -KILL{live} 2>/dev/null; true"], 5000)
+            thread_sleep(50)
+        return false
     var pids: [i64] = []
     var starts: [text] = []
     for child in shard_proc_children_v1(pid):
@@ -433,7 +729,8 @@ pub fn shard_child_wait_bounded_v1(label: text, pid: i64, timeout_ms: i64) -> i6
 pub fn shard_child_wait_bounded_rss_v1(label: text, pid: i64, timeout_ms: i64, enforced_cap_kib: i64) -> i64:
     if pid <= 0:
         return -1
-    if enforced_cap_kib <= 0 or host_os() != "linux":
+    val rss_os = host_os()
+    if enforced_cap_kib <= 0 or (rss_os != "linux" and rss_os != "macos"):
         return shard_child_wait_bounded_v1(label, pid, timeout_ms)
     val started_ms = time_now_monotonic_ms()
     var last_probe_ms: i64 = -1
@@ -450,9 +747,15 @@ pub fn shard_child_wait_bounded_rss_v1(label: text, pid: i64, timeout_ms: i64, e
             return NATIVE_FILE_WORKER_TIMEOUT_CODE_V1
         if last_probe_ms < 0 or now_ms - last_probe_ms >= SHARD_CHILD_RSS_PROBE_MS_V1:
             last_probe_ms = now_ms
+            # Reclaim ps/proc snapshot garbage every 1 Hz probe in long-lived
+            # native supervisors; only scalar i64/bool cross the scope end.
+            val probe_scope = transient_scope_begin()
             val subtree_kib = shard_proc_subtree_rss_kib_v1(pid)
-            if shard_pool_subtree_rss_breach_kib_v1(enforced_cap_kib, subtree_kib) and
-                    shard_pool_breach_confirmed_v1(enforced_cap_kib, subtree_kib, shard_cgroup_used_kib_v1([pid])):
+            val breach_confirmed = shard_pool_subtree_rss_breach_kib_v1(enforced_cap_kib, subtree_kib) and
+                shard_pool_breach_confirmed_v1(enforced_cap_kib, subtree_kib, shard_cgroup_used_kib_v1([pid]))
+            if probe_scope:
+                val _probe_closed = transient_scope_end()
+            if breach_confirmed:
                 val threshold_kib = shard_pool_enforced_kill_threshold_kib_v1(enforced_cap_kib)
                 val killed = shard_worker_kill_tree_v1(pid)
                 val stopped = shard_worker_confirm_kill_v1(pid, killed)

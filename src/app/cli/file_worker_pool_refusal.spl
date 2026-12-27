@@ -359,11 +359,26 @@ fn _file_worker_pool_live_unit_usable_kb_v1() -> i64:
     return file_worker_pool_unit_admission_usable_kb_v1(avail_kb, declared_kb, cgroup_kb,
         rss_cap_kb, headroom_kb)
 
+# Guard unit-pool budgets derived from host `worker_mem_mib` against
+# under-pricing below the closure-size floor (e.g. a small host key like 1200 MiB
+# admitting 18+ concurrent workers on a 4,000-module closure). An explicit
+# `SIMPLE_{HIR,MIR}_SHARD_WORKER_KB` env override is still honored verbatim.
+# reason: KiB floor clamp matching sibling file_worker_pool_unit_* helpers
+@allow(primitive_api)
+pub fn file_worker_pool_unit_floor_clamp_kb_v1(env_field: text, budget_kb: i64, modules: i64) -> i64:
+    if shard_mem_available_kb_from_field(env_field) > 0:
+        return budget_kb
+    val floor_kb = file_worker_pool_unit_floor_kb_v1(modules)
+    if budget_kb > 0 and budget_kb < floor_kb:
+        return floor_kb
+    budget_kb
+
 pub(package) fn file_worker_pool_live_unit_hir_budget_kb_v1(modules: i64) -> i64:
     val env_field = env_get("SIMPLE_HIR_SHARD_WORKER_KB") ?? ""
     val host_field = host_limit_value("worker_mem_mib")
     val explicit = _file_worker_pool_unit_price_explicit_v1(env_field, host_field, FILE_WORKER_UNIT_WORKER_KB_V1)
-    val budget = _file_worker_pool_unit_phase_price_kb_v1(env_field, host_field, FILE_WORKER_UNIT_WORKER_KB_V1)
+    val raw_budget = _file_worker_pool_unit_phase_price_kb_v1(env_field, host_field, FILE_WORKER_UNIT_WORKER_KB_V1)
+    val budget = file_worker_pool_unit_floor_clamp_kb_v1(env_field, raw_budget, modules)
     return file_worker_pool_nonzero_price_kb_v1(file_worker_pool_addressable_budget_kb_v1(
         _file_worker_pool_unit_scaled_budget_kb_v1(budget, _file_worker_pool_live_unit_usable_kb_v1(), explicit, modules),
         file_worker_pool_host_pointer_bits_v1()), FILE_WORKER_UNIT_WORKER_KB_V1)
@@ -372,7 +387,8 @@ pub(package) fn file_worker_pool_live_unit_mir_budget_kb_v1(modules: i64) -> i64
     val env_field = env_get("SIMPLE_MIR_SHARD_WORKER_KB") ?? ""
     val host_field = host_limit_value("worker_mem_mib")
     val explicit = _file_worker_pool_unit_price_explicit_v1(env_field, host_field, FILE_WORKER_UNIT_WORKER_KB_V1)
-    val budget = _file_worker_pool_unit_phase_price_kb_v1(env_field, host_field, FILE_WORKER_UNIT_WORKER_KB_V1)
+    val raw_budget = _file_worker_pool_unit_phase_price_kb_v1(env_field, host_field, FILE_WORKER_UNIT_WORKER_KB_V1)
+    val budget = file_worker_pool_unit_floor_clamp_kb_v1(env_field, raw_budget, modules)
     return file_worker_pool_nonzero_price_kb_v1(file_worker_pool_addressable_budget_kb_v1(
         _file_worker_pool_unit_scaled_budget_kb_v1(budget, _file_worker_pool_live_unit_usable_kb_v1(), explicit, modules),
         file_worker_pool_host_pointer_bits_v1()), FILE_WORKER_UNIT_WORKER_KB_V1)

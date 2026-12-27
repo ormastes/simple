@@ -145,6 +145,71 @@ pub fn macos_vm_available_from_vm_stat_v1(output: text) -> HostMemoryProbeV1:
     val kib = _macos_vm_available_kib_from_vm_stat_v1(output)
     HostMemoryProbeV1(kib: kib, valid: kib >= 0)
 
+# macOS: `sysctl vm.swapusage` ("vm.swapusage: total = 2048.00M  used = 420.38M  free = 1627.62M").
+# Returns used swap in KiB, or 0 when absent/unparseable so a missing sysctl never
+# invalidates `vm_stat`. Deducting active swap from `vm_stat` free+inactive stops
+# the worker pool from admitting new workers while macOS is thrashing into swap.
+fn _macos_swap_used_kib_from_sysctl_v1(output: text) -> i64:
+    val idx = output.index_of("used =")
+    if idx < 0: return 0
+    val rest = output.substring(idx + 6).trim()
+    if rest == "": return 0
+    var token_end: i64 = 0
+    while token_end < rest.byte_len():
+        val ch = rest.byte_at(token_end)
+        if ch == 32 or ch == 9 or ch == 10 or ch == 13:
+            break
+        token_end = token_end + 1
+    val token = rest.substring(0, token_end)
+    if token.byte_len() < 2: return 0
+    val unit_ch = token.byte_at(token.byte_len() - 1)
+    val scale_kib: i64 = if unit_ch == 75 or unit_ch == 107:
+        1
+    elif unit_ch == 77 or unit_ch == 109:
+        1024
+    elif unit_ch == 71 or unit_ch == 103:
+        1048576
+    elif unit_ch == 84 or unit_ch == 116:
+        1073741824
+    else:
+        return 0
+    val num_str = token.substring(0, token.byte_len() - 1)
+    # Accept both '.' and locale-sensitive ',' decimal separators (e.g. fr_FR "420,38M").
+    val dot_idx = num_str.index_of(".")
+    val sep = if dot_idx >= 0: dot_idx else: num_str.index_of(",")
+    val whole_str = if sep >= 0: num_str.substring(0, sep) else: num_str
+    val whole = _process_memory_digits_v1(whole_str)
+    if whole < 0 or whole > 9223372036854775807 / scale_kib:
+        return 0
+    var frac_kib: i64 = 0
+    if sep >= 0 and sep + 1 < num_str.byte_len():
+        val frac_str = num_str.substring(sep + 1)
+        val frac = _process_memory_digits_v1(frac_str)
+        if frac > 0:
+            var denom: i64 = 1
+            var d: i64 = 0
+            while d < frac_str.byte_len() and d < 6:
+                denom = denom * 10
+                d = d + 1
+            var clamped_frac = frac
+            while clamped_frac >= denom:
+                clamped_frac = clamped_frac / 10
+            frac_kib = (clamped_frac * scale_kib) / denom
+    whole * scale_kib + frac_kib
+
+pub fn macos_vm_available_with_swap_from_v1(vm_stat_output: text, swapusage_output: text) -> HostMemoryProbeV1:
+    val avail = _macos_vm_available_kib_from_vm_stat_v1(vm_stat_output)
+    if avail < 0:
+        return HostMemoryProbeV1(kib: -1, valid: false)
+    val swap_used = _macos_swap_used_kib_from_sysctl_v1(swapusage_output)
+    val effective = if swap_used <= 0:
+        avail
+    elif swap_used >= avail:
+        0
+    else:
+        avail - swap_used
+    HostMemoryProbeV1(kib: effective, valid: true)
+
 var _cached_process_physmem_kib_v1: i64 = 0
 
 @when(os="windows"):
@@ -192,12 +257,19 @@ pub fn host_physmem_total_kib() -> i64:
 @when(os="macos"):
 use std.nogc_sync_mut.io.process_ops.{process_run_timeout}
 
-# Darwin has no /proc/meminfo; read vm_stat free + inactive reclaimable pages.
+# Darwin has no /proc/meminfo; read vm_stat free + inactive reclaimable pages
+# minus active swap used from sysctl vm.swapusage so swap pressure stops new spawns.
 # @allow(primitive_api)  # low-level SFFI host memory probe matching Linux/BSD host_commit_avail_kib
 pub fn host_commit_avail_kib() -> i64:
     val (out, _err, code) = process_run_timeout("vm_stat", [], 2000)
     if code != 0: return -1
-    _macos_vm_available_kib_from_vm_stat_v1(out)
+    val avail = _macos_vm_available_kib_from_vm_stat_v1(out)
+    if avail < 0: return -1
+    val (swap_out, _serr, scode) = process_run_timeout("sysctl", ["vm.swapusage"], 2000)
+    if scode != 0: return avail
+    val swap_used = _macos_swap_used_kib_from_sysctl_v1(swap_out)
+    if swap_used <= 0: return avail
+    if swap_used >= avail: 0 else: avail - swap_used
 
 # @allow(primitive_api)  # low-level SFFI host memory probe matching host_commit_avail_kib
 pub fn host_physmem_total_kib() -> i64:
