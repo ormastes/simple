@@ -213,3 +213,12 @@ native-link, QEMU, or board pass is claimed by the symbol-gate controls.
   - `simple_test_runner --no-db test/01_unit/os/kernel/abi/syscall_shim_spec.spl`: `RC=124` (timeout 420s).
   - `native-build --source src/os --source src/lib --entry-closure --entry test/fixtures/os/syscall_shim_init_keepalive/main.spl --backend llvm --threads 2` (`timeout 900`): run 1 lowered 308/613 HIR modules serially (`hir_workers=0` due to `ANTIGRAVITY_*`/`SIMPLE_TOOL_DIR` env keys) before `RC=124`; run 2 with clean `env -i` (noting `hir-shard` rejects `SIMPLE_FILE_WORKERS=2`, requiring 0 or 1) cleared 613/613 parse and HIR lowering, then **failed phase 3 typecheck** at `os.kernel.ipc.syscall_spm:326:21` and `:354:21` with `E-OPTION-UNGUARDED-ASSIGN` (`map_space = registered` after `if registered != nil:` without `.unwrap()`), and hit `timeout 900` during the 1-worker fallback retry.
 - **Disposition:** Held honestly at `verification_pending` on `crit_keepalive_native_probe` / `blk_keepalive_native_build` (`src/os/kernel/ipc/syscall_spm.spl` is outside W9-C owned paths).
+
+## Verification Update (2026-12-27, `W11-F`, `linux_x86_64`, base `39a27eacf55`, `rc.87`)
+
+- Fixed `E-OPTION-UNGUARDED-ASSIGN` at `src/os/kernel/ipc/syscall_spm.spl:292-295,324-327,352-355` (switched `!= nil` to `.is_some()` + `.unwrap()`, matching `_task_space`).
+- `sh scripts/check/check-syscall-shim-keepalive-symbols.shs --selftest`: **PASS** (5 controls, `RC=0`).
+- Re-ran 613-module `native-build` with clean `env -i PATH=/usr/bin:/bin:/home/yoon/.local/simpleos-tools/bin`, `SIMPLE_LIB=src SIMPLE_FILE_WORKERS=1 SIMPLE_NATIVE_BUILD_THREADS=2 --threads 2` (`file -> obj` route, `timeout 900`):
+  - Cleared 613/613 parse, HIR lowering (`elapsed_ms=170473`), and phase 3 typecheck with **0 errors** (zero `E-OPTION-UNGUARDED-ASSIGN`).
+  - Completed 7 MIR+LLVM codegen batches (`56/613` objects written, `failed=0`, ~1.4 GiB RSS) before hitting `timeout 900` (`RC=124`).
+- **Disposition:** Held honestly at `verification_pending` on `crit_keepalive_native_probe` / `blk_keepalive_native_build` (full 613-module link exceeds 900s at 2 threads).

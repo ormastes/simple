@@ -507,6 +507,17 @@ fn rti_rows_from_hir_v1(module: HirModule) -> Result<RtiRowsV1, RtiError>:
 # Term helpers
 # ============================================================================
 
+fn rti_declared_receiver_is_non_nominal_v1(t: HirType) -> bool:
+    """True when a declared receiver type definitely names a builtin/composite
+    shape that owns no struct/class/trait RTI row. Unknown/erased/generic shapes
+    (Any, Infer, Error, TypeParam) return false so owner discovery continues."""
+    match t.kind:
+        case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.Str | HirTypeKind.Unit | HirTypeKind.Nil | HirTypeKind.Never: true
+        case HirTypeKind.Optional(_) | HirTypeKind.Result(_, _) | HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _) | HirTypeKind.Tuple(_) | HirTypeKind.Function(_, _, _): true
+        case HirTypeKind.Ref(_, _) | HirTypeKind.Ptr(_, _) | HirTypeKind.Unique(_) | HirTypeKind.Shared(_) | HirTypeKind.Weak(_): true
+        case HirTypeKind.Isolated(inner): rti_declared_receiver_is_non_nominal_v1(inner)
+        case _: false
+
 fn rti_term_head_may_own_methods_v1(term: RtType) -> bool:
     """False for a builtin-headed term, which has no struct/class owner row
     regardless of its payload. A nominal head owns methods; a bare parameter
@@ -872,7 +883,13 @@ impl ReturnTypeInterfaceTable:
             match declared.kind:
                 case HirTypeKind.Named(sym, args): return Ok((rti_type_decl_ref(symbols, sym.id)?, false, rti_owner_args_v1(sym.id, args, symbols, consumer_params)))
                 case HirTypeKind.DynTrait(trait_sym): return Ok((rti_type_decl_ref(symbols, trait_sym.id)?, false, []))
-                case _: ()
+                case _:
+                    if rti_declared_receiver_is_non_nominal_v1(declared):
+                        match rti_term_of_hir_type(declared, symbols, consumer_params):
+                            case Ok(term):
+                                return Err(rti_error("E-RTI-001", "receiver type '{rti_term_canonical_text(term)}' is not a struct/class (trait receivers are RTI PR2)"))
+                            case Err(_):
+                                return Err(rti_error("E-RTI-001", "declared receiver type is not a struct/class (trait receivers are RTI PR2)"))
         match receiver.kind:
             case HirExprKind.Var(sym): return self.static_or_value_owner(symbols, sym.id, consumer_params)
             case HirExprKind.NamedVar(sym, _): return self.static_or_value_owner(symbols, sym.id, consumer_params)
