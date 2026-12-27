@@ -1,3 +1,5 @@
+# reason: Omnibox IME/selection cursor-offset and pixel pointer APIs mirror StudioTextFieldState coordinates
+#![allow(primitive_api)]
 # Browser Navigation Controller — Single Truth over BrowserSession.
 #
 # Drives Go, Back, Forward, Refresh/Stop, editable Address Input
@@ -9,6 +11,8 @@
 use std.common.encoding.utf8.{text_without_last_codepoint}
 use std.common.types.{DurationMs}
 use std.common.web.html_escape.{html_escape_core}
+use nogc_sync_mut.ui.studio_font_kit.{StudioMultiScriptFonts}
+use nogc_sync_mut.ui.studio_text_field.{StudioTextFieldState}
 use std.gc_async_mut.web.browser_session.{
     BrowserSession, BrowserBookmarkSnapshot, BrowserResponse,
     browser_bookmark_title_or_url
@@ -305,6 +309,7 @@ pub class BrowserNavigationController:
     address_focused: BrowserFocusTarget
     address_select_all: BrowserFlag
     address_cursor: BrowserCoord
+    address_field: StudioTextFieldState
     show_bookmarks_bar: BrowserFlag
     bookmarks_path: text
     load_status: BrowserLoadStatus
@@ -331,6 +336,7 @@ impl BrowserNavigationController:
             address_focused: BrowserFocusTarget.Page,
             address_select_all: BrowserFlag.Off,
             address_cursor: BrowserCoord(value: 0),
+            address_field: StudioTextFieldState.create(BROWSER_PAGE_HOME_URL, "Search or enter address", false),
             show_bookmarks_bar: BrowserFlag.On,
             bookmarks_path: bookmarks_path,
             load_status: BrowserLoadStatus.Idle,
@@ -357,6 +363,7 @@ impl BrowserNavigationController:
             address_focused: BrowserFocusTarget.Page,
             address_select_all: BrowserFlag.Off,
             address_cursor: BrowserCoord(value: 0),
+            address_field: StudioTextFieldState.create(BROWSER_PAGE_HOME_URL, "Search or enter address", false),
             show_bookmarks_bar: BrowserFlag.On,
             bookmarks_path: bookmarks_path,
             load_status: BrowserLoadStatus.Idle,
@@ -492,26 +499,105 @@ impl BrowserNavigationController:
             return self.session.current_url
         BROWSER_PAGE_HOME_URL
 
+    fn _cp_to_byte_offset(s: text, cp_target: i64) -> i64:
+        val n = s.byte_len()
+        if cp_target <= 0 or n <= 0:
+            return 0
+        var i: i64 = 0
+        var cp: i64 = 0
+        while i < n and cp < cp_target:
+            val step = self._next_codepoint_width(s, i)
+            if step <= 0:
+                break
+            i = i + step
+            cp = cp + 1
+        i
+
+    me _sync_legacy_address_fields():
+        val af = self.address_field
+        val byte_off = self._cp_to_byte_offset(af.text, af.cursor_cp)
+        self.address_cursor = BrowserCoord(value: byte_off.to_i32())
+        val total_cp = af.codepoint_len()
+        val rng = af.selection_range()
+        self.address_select_all = if total_cp > 0 and rng.0 == 0 and rng.1 == total_cp:
+            BrowserFlag.On
+        else:
+            BrowserFlag.Off
+
     me _sync_cursor_to_end():
         val draft = self.current_display_address()
-        self.address_cursor = BrowserCoord(value: draft.byte_len().to_i32())
+        var af = self.address_field
+        if af.text != draft:
+            af.set_text(draft)
+        af.focused = (self.address_focused == BrowserFocusTarget.AddressInput)
+        if not af.focused:
+            af.on_pointer_up()
+            af.scroll_x_px = 0
+        val total = af.codepoint_len()
+        af.cursor_cp = total
+        af.sel_anchor_cp = if self.address_select_all == BrowserFlag.On: 0 else: total
+        self.address_field = af
+        self._sync_legacy_address_fields()
+
+    me _commit_address_field_to_session(prev_text: text, prev_cur: i64, prev_anc: i64) -> BrowserFlag:
+        val candidate = self.address_field.text
+        match self.session.apply_address_update("", candidate, true):
+            Ok(_):
+                self._sync_legacy_address_fields()
+                BrowserFlag.On
+            Err(reason):
+                var af = self.address_field
+                af.set_text(prev_text)
+                af.cursor_cp = prev_cur
+                af.sel_anchor_cp = prev_anc
+                self.address_field = af
+                self._sync_legacy_address_fields()
+                self.status_message = reason
+                BrowserFlag.Off
 
     me focus_address_bar(select_all: BrowserFlag):
         self.address_focused = BrowserFocusTarget.AddressInput
-        self.address_select_all = select_all
         if not self.session.address_draft_active:
             val seed_url = if self.session.current_url != "" and self.session.current_url != "about:blank":
                 self.session.current_url
             else:
                 BROWSER_PAGE_HOME_URL
             val _ = self.session.apply_address_update("", seed_url, true)
-        self._sync_cursor_to_end()
+        val draft = self.current_display_address()
+        var af = self.address_field
+        if af.text != draft:
+            af.set_text(draft)
+        af.focused = true
+        if select_all == BrowserFlag.On:
+            af.select_all()
+        else:
+            val total = af.codepoint_len()
+            af.cursor_cp = total
+            af.sel_anchor_cp = total
+        self.address_field = af
+        self._sync_legacy_address_fields()
 
     me blur_address_bar():
+        var af = self.address_field
+        val flushed = af.flush_ime_preedit()
+        af.on_pointer_up()
+        af.focused = false
+        af.scroll_x_px = 0
+        self.address_field = af
+        if flushed:
+            val _ = self.session.apply_address_update("", self.address_field.text, true)
         self.address_focused = BrowserFocusTarget.Page
         self.address_select_all = BrowserFlag.Off
+        val byte_off = self._cp_to_byte_offset(self.address_field.text, self.address_field.cursor_cp)
+        self.address_cursor = BrowserCoord(value: byte_off.to_i32())
 
     me revert_address_bar():
+        var af = self.address_field
+        af.set_ime_preedit("", 0, 0)
+        af.on_pointer_up()
+        af.focused = false
+        af.scroll_x_px = 0
+        self.address_field = af
         self.session._clear_address_draft()
         self.address_focused = BrowserFocusTarget.Page
         self.address_select_all = BrowserFlag.Off
@@ -520,108 +606,302 @@ impl BrowserNavigationController:
     me type_address_text(input: text) -> BrowserFlag:
         if self.address_focused != BrowserFocusTarget.AddressInput or input == "":
             return BrowserFlag.Off
-        if self.address_select_all == BrowserFlag.On:
-            match self.session.apply_address_update("", input, true):
-                Ok(updated):
-                    self.address_select_all = BrowserFlag.Off
-                    self.address_cursor = BrowserCoord(value: updated.byte_len().to_i32())
-                    return BrowserFlag.On
-                Err(reason):
-                    self.status_message = reason
-                    return BrowserFlag.Off
-        val draft = self.session.address_draft
-        val pos = self._clamped_cursor(draft)
-        val prefix = draft.slice(0, pos)
-        val suffix = draft.slice(pos, draft.byte_len())
-        val next_val = prefix + input + suffix
-        match self.session.apply_address_update("", next_val, true):
-            Ok(_):
-                self.address_cursor = BrowserCoord(value: (pos + input.byte_len()).to_i32())
-                BrowserFlag.On
-            Err(reason):
-                self.status_message = reason
-                BrowserFlag.Off
+        val prev_txt = self.address_field.text
+        val prev_cur = self.address_field.cursor_cp
+        val prev_anc = self.address_field.sel_anchor_cp
+        var af = self.address_field
+        af.focused = true
+        af.insert_text(input)
+        self.address_field = af
+        self._commit_address_field_to_session(prev_txt, prev_cur, prev_anc)
+
+    me replace_address_text(input: text) -> BrowserFlag:
+        self.focus_address_bar(BrowserFlag.On)
+        val prev_txt = self.address_field.text
+        val prev_cur = self.address_field.cursor_cp
+        val prev_anc = self.address_field.sel_anchor_cp
+        var af = self.address_field
+        af.focused = true
+        af.set_text(input)
+        self.address_field = af
+        self._commit_address_field_to_session(prev_txt, prev_cur, prev_anc)
 
     me backspace_address() -> BrowserFlag:
         if self.address_focused != BrowserFocusTarget.AddressInput:
             return BrowserFlag.Off
-        if self.address_select_all == BrowserFlag.On:
-            val _ = self.session.apply_address_update("", "", true)
-            self.address_select_all = BrowserFlag.Off
-            self.address_cursor = BrowserCoord(value: 0)
-            return BrowserFlag.On
-        val draft = self.session.address_draft
-        val pos = self._clamped_cursor(draft)
-        if pos <= 0:
+        val prev_txt = self.address_field.text
+        val prev_pre = self.address_field.ime_preedit
+        val prev_cur = self.address_field.cursor_cp
+        val prev_anc = self.address_field.sel_anchor_cp
+        if prev_txt == "" and prev_pre == "":
             return BrowserFlag.Off
-        if pos >= draft.byte_len():
-            match browser_address_backspace(draft, false):
-                Ok(updated):
-                    val _ = self.session.apply_address_update("", updated, true)
-                    self.address_cursor = BrowserCoord(value: updated.byte_len().to_i32())
-                    return BrowserFlag.On
-                Err(reason):
-                    self.status_message = reason
-                    return BrowserFlag.Off
-        val prefix = draft.slice(0, pos)
-        val suffix = draft.slice(pos, draft.byte_len())
-        val trimmed_prefix = text_without_last_codepoint(prefix)
-        val next_val = trimmed_prefix + suffix
-        match self.session.apply_address_update("", next_val, true):
-            Ok(_):
-                self.address_cursor = BrowserCoord(value: trimmed_prefix.byte_len().to_i32())
-                BrowserFlag.On
-            Err(reason):
-                self.status_message = reason
-                BrowserFlag.Off
+        var af = self.address_field
+        af.focused = true
+        af.backspace()
+        self.address_field = af
+        if af.text == prev_txt and af.ime_preedit == prev_pre and af.cursor_cp == prev_cur and af.sel_anchor_cp == prev_anc:
+            return BrowserFlag.Off
+        self._commit_address_field_to_session(prev_txt, prev_cur, prev_anc)
 
     me delete_address() -> BrowserFlag:
         if self.address_focused != BrowserFocusTarget.AddressInput:
             return BrowserFlag.Off
-        if self.address_select_all == BrowserFlag.On:
-            val _ = self.session.apply_address_update("", "", true)
-            self.address_select_all = BrowserFlag.Off
-            self.address_cursor = BrowserCoord(value: 0)
-            return BrowserFlag.On
-        val draft = self.session.address_draft
-        val pos = self._clamped_cursor(draft)
-        if pos >= draft.byte_len():
+        val prev_txt = self.address_field.text
+        val prev_pre = self.address_field.ime_preedit
+        val prev_cur = self.address_field.cursor_cp
+        val prev_anc = self.address_field.sel_anchor_cp
+        if prev_txt == "" and prev_pre == "":
             return BrowserFlag.Off
-        val prefix = draft.slice(0, pos)
-        val step = self._next_codepoint_width(draft, pos)
-        val suffix = draft.slice(pos + step, draft.byte_len())
-        val next_val = prefix + suffix
-        match self.session.apply_address_update("", next_val, true):
-            Ok(_):
-                self.address_cursor = BrowserCoord(value: pos.to_i32())
-                BrowserFlag.On
-            Err(reason):
-                self.status_message = reason
-                BrowserFlag.Off
+        var af = self.address_field
+        af.focused = true
+        af.delete_forward()
+        self.address_field = af
+        if af.text == prev_txt and af.ime_preedit == prev_pre and af.cursor_cp == prev_cur and af.sel_anchor_cp == prev_anc:
+            return BrowserFlag.Off
+        self._commit_address_field_to_session(prev_txt, prev_cur, prev_anc)
+
+    me delete_word_back_address() -> BrowserFlag:
+        if self.address_focused != BrowserFocusTarget.AddressInput:
+            return BrowserFlag.Off
+        val prev_txt = self.address_field.text
+        val prev_pre = self.address_field.ime_preedit
+        val prev_cur = self.address_field.cursor_cp
+        val prev_anc = self.address_field.sel_anchor_cp
+        if prev_txt == "" and prev_pre == "":
+            return BrowserFlag.Off
+        var af = self.address_field
+        af.focused = true
+        af.delete_word_back()
+        self.address_field = af
+        if af.text == prev_txt and af.ime_preedit == prev_pre:
+            return BrowserFlag.Off
+        self._commit_address_field_to_session(prev_txt, prev_cur, prev_anc)
 
     me move_address_cursor(delta: BrowserCoord):
         if self.address_focused != BrowserFocusTarget.AddressInput:
             return
-        self.address_select_all = BrowserFlag.Off
-        val draft = self.session.address_draft
-        var next = self._clamped_cursor(draft) + delta.value.to_i64()
-        if next < 0:
-            next = 0
-        if next > draft.byte_len():
-            next = draft.byte_len()
-        self.address_cursor = BrowserCoord(value: next.to_i32())
+        val had_pre = self.address_field.ime_preedit != ""
+        var af = self.address_field
+        if delta.value < 0:
+            var n = 0 - delta.value
+            while n > 0:
+                af.move_left(false)
+                n = n - 1
+        elif delta.value > 0:
+            var n = delta.value
+            while n > 0:
+                af.move_right(false)
+                n = n - 1
+        self.address_field = af
+        if had_pre:
+            val _ = self.session.apply_address_update("", self.address_field.text, true)
+        self._sync_legacy_address_fields()
+
+    # reason: font size in pixels matching StudioTextFieldState.move_visual_left
+    # @allow(primitive_api)
+    me move_address_visual_left(extend_sel: bool, fonts: StudioMultiScriptFonts, size_px: i64):
+        if self.address_focused != BrowserFocusTarget.AddressInput:
+            return
+        val had_pre = self.address_field.ime_preedit != ""
+        var af = self.address_field
+        af.move_visual_left(extend_sel, fonts, size_px)
+        self.address_field = af
+        if had_pre:
+            val _ = self.session.apply_address_update("", self.address_field.text, true)
+        self._sync_legacy_address_fields()
+
+    # reason: font size in pixels matching StudioTextFieldState.move_visual_right
+    # @allow(primitive_api)
+    me move_address_visual_right(extend_sel: bool, fonts: StudioMultiScriptFonts, size_px: i64):
+        if self.address_focused != BrowserFocusTarget.AddressInput:
+            return
+        val had_pre = self.address_field.ime_preedit != ""
+        var af = self.address_field
+        af.move_visual_right(extend_sel, fonts, size_px)
+        self.address_field = af
+        if had_pre:
+            val _ = self.session.apply_address_update("", self.address_field.text, true)
+        self._sync_legacy_address_fields()
+
+    me move_address_word_left(extend_sel: bool):
+        if self.address_focused != BrowserFocusTarget.AddressInput:
+            return
+        val had_pre = self.address_field.ime_preedit != ""
+        var af = self.address_field
+        af.move_word_left(extend_sel)
+        self.address_field = af
+        if had_pre:
+            val _ = self.session.apply_address_update("", self.address_field.text, true)
+        self._sync_legacy_address_fields()
+
+    me move_address_word_right(extend_sel: bool):
+        if self.address_focused != BrowserFocusTarget.AddressInput:
+            return
+        val had_pre = self.address_field.ime_preedit != ""
+        var af = self.address_field
+        af.move_word_right(extend_sel)
+        self.address_field = af
+        if had_pre:
+            val _ = self.session.apply_address_update("", self.address_field.text, true)
+        self._sync_legacy_address_fields()
 
     me home_address_cursor():
-        if self.address_focused != BrowserFocusTarget.AddressInput:
-            return
-        self.address_select_all = BrowserFlag.Off
-        self.address_cursor = BrowserCoord(value: 0)
+        self.move_address_home(false)
 
     me end_address_cursor():
+        self.move_address_end(false)
+
+    me move_address_home(extend_sel: bool):
         if self.address_focused != BrowserFocusTarget.AddressInput:
             return
-        self.address_select_all = BrowserFlag.Off
-        self.address_cursor = BrowserCoord(value: self.session.address_draft.byte_len().to_i32())
+        val had_pre = self.address_field.ime_preedit != ""
+        var af = self.address_field
+        af.move_home(extend_sel)
+        self.address_field = af
+        if had_pre:
+            val _ = self.session.apply_address_update("", self.address_field.text, true)
+        self._sync_legacy_address_fields()
+
+    me move_address_end(extend_sel: bool):
+        if self.address_focused != BrowserFocusTarget.AddressInput:
+            return
+        val had_pre = self.address_field.ime_preedit != ""
+        var af = self.address_field
+        af.move_end(extend_sel)
+        self.address_field = af
+        if had_pre:
+            val _ = self.session.apply_address_update("", self.address_field.text, true)
+        self._sync_legacy_address_fields()
+
+    me select_all_address():
+        if self.address_focused != BrowserFocusTarget.AddressInput:
+            return
+        val had_pre = self.address_field.ime_preedit != ""
+        var af = self.address_field
+        af.select_all()
+        self.address_field = af
+        if had_pre:
+            val _ = self.session.apply_address_update("", self.address_field.text, true)
+        self._sync_legacy_address_fields()
+
+    me copy_address_selection() -> text:
+        var af = self.address_field
+        val copied = af.copy_selection()
+        self.address_field = af
+        copied
+
+    me cut_address_selection() -> text:
+        if self.address_focused != BrowserFocusTarget.AddressInput:
+            return ""
+        val prev_txt = self.address_field.text
+        val prev_cur = self.address_field.cursor_cp
+        val prev_anc = self.address_field.sel_anchor_cp
+        var af = self.address_field
+        val cut = af.cut_selection()
+        self.address_field = af
+        if cut != "":
+            val _ = self._commit_address_field_to_session(prev_txt, prev_cur, prev_anc)
+        cut
+
+    me paste_address_text(clip: text) -> BrowserFlag:
+        if self.address_focused != BrowserFocusTarget.AddressInput or clip == "":
+            return BrowserFlag.Off
+        val prev_txt = self.address_field.text
+        val prev_cur = self.address_field.cursor_cp
+        val prev_anc = self.address_field.sel_anchor_cp
+        var af = self.address_field
+        af.focused = true
+        af.paste_text(clip)
+        self.address_field = af
+        self._commit_address_field_to_session(prev_txt, prev_cur, prev_anc)
+
+    me undo_address() -> BrowserFlag:
+        if self.address_focused != BrowserFocusTarget.AddressInput:
+            return BrowserFlag.Off
+        val prev_txt = self.address_field.text
+        val prev_cur = self.address_field.cursor_cp
+        val prev_anc = self.address_field.sel_anchor_cp
+        var af = self.address_field
+        val ok = af.undo()
+        self.address_field = af
+        if not ok:
+            return BrowserFlag.Off
+        self._commit_address_field_to_session(prev_txt, prev_cur, prev_anc)
+
+    me redo_address() -> BrowserFlag:
+        if self.address_focused != BrowserFocusTarget.AddressInput:
+            return BrowserFlag.Off
+        val prev_txt = self.address_field.text
+        val prev_cur = self.address_field.cursor_cp
+        val prev_anc = self.address_field.sel_anchor_cp
+        var af = self.address_field
+        val ok = af.redo()
+        self.address_field = af
+        if not ok:
+            return BrowserFlag.Off
+        self._commit_address_field_to_session(prev_txt, prev_cur, prev_anc)
+
+    # reason: codepoint range matching StudioTextFieldState.set_ime_preedit
+    # @allow(primitive_api)
+    me set_address_ime_preedit(preedit: text, cursor_start_cp: i64, cursor_end_cp: i64):
+        var af = self.address_field
+        af.set_ime_preedit(preedit, cursor_start_cp, cursor_end_cp)
+        self.address_field = af
+
+    me flush_address_ime_preedit() -> BrowserFlag:
+        val prev_txt = self.address_field.text
+        val prev_cur = self.address_field.cursor_cp
+        val prev_anc = self.address_field.sel_anchor_cp
+        var af = self.address_field
+        val flushed = af.flush_ime_preedit()
+        self.address_field = af
+        if not flushed:
+            return BrowserFlag.Off
+        self._commit_address_field_to_session(prev_txt, prev_cur, prev_anc)
+
+    # reason: pixel coordinates and timestamps matching StudioTextFieldState.on_pointer_down
+    # @allow(primitive_api)
+    me pointer_down_address(
+        rel_x_px: i64,
+        shift_down: bool,
+        now_ms: i64,
+        fonts: StudioMultiScriptFonts,
+        size_px: i64,
+        viewport_w: i64
+    ):
+        val was_focused = self.address_focused == BrowserFocusTarget.AddressInput
+        if not was_focused:
+            self.focus_address_bar(BrowserFlag.Off)
+        val had_pre = self.address_field.ime_preedit != ""
+        var af = self.address_field
+        af.focused = true
+        af.on_pointer_down(rel_x_px, shift_down, now_ms, fonts, size_px)
+        af.ensure_cursor_visible(viewport_w, fonts, size_px)
+        self.address_field = af
+        if had_pre:
+            val _ = self.session.apply_address_update("", self.address_field.text, true)
+        self._sync_legacy_address_fields()
+
+    # reason: pixel coordinates matching StudioTextFieldState.on_pointer_drag
+    # @allow(primitive_api)
+    me pointer_drag_address(
+        rel_x_px: i64,
+        viewport_w: i64,
+        fonts: StudioMultiScriptFonts,
+        size_px: i64
+    ) -> BrowserFlag:
+        var af = self.address_field
+        val changed = af.on_pointer_drag(rel_x_px, viewport_w, fonts, size_px)
+        self.address_field = af
+        if changed:
+            self._sync_legacy_address_fields()
+            return BrowserFlag.On
+        BrowserFlag.Off
+
+    me pointer_up_address():
+        var af = self.address_field
+        af.on_pointer_up()
+        self.address_field = af
 
     fn _clamped_cursor(draft: text) -> i64:
         var pos = self.address_cursor.value.to_i64()
@@ -1045,6 +1325,7 @@ impl BrowserNavigationController:
                 )
 
     me submit_address() -> BrowserNavigationOutcome:
+        val _fl = self.flush_address_ime_preedit()
         val target = self.current_display_address()
         self.navigate_to(target)
 

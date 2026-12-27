@@ -1,0 +1,669 @@
+# @cover src/app/browser/interactive_shell.spl 80%
+# @cover src/app/browser/navigation_controller.spl 85%
+# @cover src/app/browser/browser_tabs_and_find.spl 85%
+# @cover src/app/browser/gui_window.spl 80%
+"""
+# Simple Browser Omnibox & Find Bar StudioTextFieldState + IME Spec
+
+Verifies Phase 4 rollout of `StudioTextFieldState` in `simple-browser`:
+1. Omnibox & Find Bar mouse drag-selection, double/triple-click, type-to-replace,
+   Delete/Backspace region deletion, `Cmd/Ctrl+A/C/X/V/Z`, clipboard round-trip,
+   and `suppress_next_text` dedup against paired KEYBOARD + TEXT_INPUT events.
+2. IME preedit set/update/commit and atomic flush on focus change, click, Tab,
+   Arrow, Enter, `Unfocused`, and `InputOverflow` across Korean Hangul,
+   Japanese/Chinese CJK, and Arabic RTL visual ArrowLeft/ArrowRight navigation.
+3. `gui_window.spl` event translation (`GUI_EVT_IME_PREEDIT`, `GUI_EVT_MOUSE_MOVED`,
+   `GUI_EVT_MOUSE_BUTTON` release, `GUI_EVT_UNFOCUSED`, `GUI_EVT_INPUT_OVERFLOW`)
+   and `ime_sync_target()` focus/cursor-area tracking.
+4. Preserved Omnibox URL resolution (`https://www.` auto-appending, `example.com`,
+   Google Search fallback, `simple://home`, history Back/Forward sync) and
+   selection/preedit chrome rendering.
+"""
+
+use std.spec.{describe, it, expect, step}
+use common.ui.key_code.{
+    CANON_BACKSPACE, CANON_TAB, CANON_ENTER, CANON_ESCAPE,
+    CANON_END, CANON_HOME, CANON_LEFT, CANON_RIGHT, CANON_DELETE,
+    CANON_A, CANON_C, CANON_F, CANON_L, CANON_V, CANON_X, CANON_Z
+}
+use nogc_sync_mut.ui.gui_renderer.{
+    GuiRenderer, GuiWindowEvent,
+    GUI_EVT_IME_PREEDIT, GUI_EVT_MOUSE_BUTTON, GUI_EVT_MOUSE_MOVED,
+    GUI_EVT_UNFOCUSED, GUI_EVT_INPUT_OVERFLOW
+}
+use nogc_sync_mut.ui.ime.hangul_2bulsik.{Hangul2BulsikAutomaton}
+use nogc_sync_mut.ui.ime.japanese_kana_kanji.{JapaneseKanaKanjiIme}
+use nogc_sync_mut.ui.ime.chinese_pinyin.{ChinesePinyinIme}
+use app.browser.browser_types.{
+    BrowserFlag, BrowserCoord, BrowserPixelSize, BrowserWheelDelta,
+    BrowserMouseButton, BrowserKeyCode, BrowserScanCode,
+    BrowserModifierFlag, BrowserModifiers, BrowserWindowEvent, BrowserWindowEventKind,
+    BrowserBackendPreference, BrowserFocusTarget, BrowserPoint,
+    BrowserViewportExtent, BrowserPortNumber, BrowserShellConfig
+}
+use app.browser.navigation_controller.{browser_normalize_top_level_url}
+use app.browser.gui_window.{browser_translate_gui_event}
+use app.browser.interactive_shell.{BrowserShellSession}
+
+fn _shell_cfg() -> BrowserShellConfig:
+    BrowserShellConfig(
+        initial_url: "simple://home",
+        backend_preference: BrowserBackendPreference.Cpu,
+        bookmarks_file: "",
+        export_bookmarks_json: "",
+        import_bookmarks_json: "",
+        ui_access_port: BrowserPortNumber(value: 0),
+        open_window: BrowserFlag.Off,
+        theme_id: "liquid_dark",
+        reduced_motion: BrowserFlag.Off
+    )
+
+fn _new_shell() -> BrowserShellSession:
+    val ext = BrowserViewportExtent(
+        width: BrowserPixelSize(value: 1280),
+        height: BrowserPixelSize(value: 800)
+    )
+    BrowserShellSession.create_headless(_shell_cfg(), ext).unwrap()
+
+fn _mods(shift: bool, ctrl: bool, meta: bool) -> BrowserModifiers:
+    BrowserModifiers(
+        shift: if shift: BrowserModifierFlag.Active else: BrowserModifierFlag.Unset,
+        ctrl: if ctrl: BrowserModifierFlag.Active else: BrowserModifierFlag.Unset,
+        alt: BrowserModifierFlag.Unset,
+        meta: if meta: BrowserModifierFlag.Active else: BrowserModifierFlag.Unset
+    )
+
+fn _key(canon: i64, shift: bool = false, ctrl: bool = false, meta: bool = false) -> BrowserWindowEvent:
+    BrowserWindowEvent(
+        kind: BrowserWindowEventKind.KeyDown,
+        x: BrowserCoord(value: 0),
+        y: BrowserCoord(value: 0),
+        width: BrowserPixelSize(value: 0),
+        height: BrowserPixelSize(value: 0),
+        wheel_x: BrowserWheelDelta(value: 0),
+        wheel_y: BrowserWheelDelta(value: 0),
+        button: BrowserMouseButton(value: 0),
+        keycode: BrowserKeyCode(value: canon),
+        scancode: BrowserScanCode(value: 0),
+        text_ch: "",
+        modifiers: _mods(shift, ctrl, meta)
+    )
+
+fn _key_up(canon: i64, shift: bool = false, ctrl: bool = false, meta: bool = false) -> BrowserWindowEvent:
+    BrowserWindowEvent(
+        kind: BrowserWindowEventKind.KeyUp,
+        x: BrowserCoord(value: 0),
+        y: BrowserCoord(value: 0),
+        width: BrowserPixelSize(value: 0),
+        height: BrowserPixelSize(value: 0),
+        wheel_x: BrowserWheelDelta(value: 0),
+        wheel_y: BrowserWheelDelta(value: 0),
+        button: BrowserMouseButton(value: 0),
+        keycode: BrowserKeyCode(value: canon),
+        scancode: BrowserScanCode(value: 0),
+        text_ch: "",
+        modifiers: _mods(shift, ctrl, meta)
+    )
+
+fn _text_in(s: text) -> BrowserWindowEvent:
+    BrowserWindowEvent(
+        kind: BrowserWindowEventKind.TextInput,
+        x: BrowserCoord(value: 0),
+        y: BrowserCoord(value: 0),
+        width: BrowserPixelSize(value: 0),
+        height: BrowserPixelSize(value: 0),
+        wheel_x: BrowserWheelDelta(value: 0),
+        wheel_y: BrowserWheelDelta(value: 0),
+        button: BrowserMouseButton(value: 0),
+        keycode: BrowserKeyCode(value: 0),
+        scancode: BrowserScanCode(value: 0),
+        text_ch: s,
+        modifiers: BrowserModifiers.none()
+    )
+
+fn _mouse(kind: BrowserWindowEventKind, x: i32, y: i32, shift: bool = false) -> BrowserWindowEvent:
+    BrowserWindowEvent(
+        kind: kind,
+        x: BrowserCoord(value: x),
+        y: BrowserCoord(value: y),
+        width: BrowserPixelSize(value: 0),
+        height: BrowserPixelSize(value: 0),
+        wheel_x: BrowserWheelDelta(value: 0),
+        wheel_y: BrowserWheelDelta(value: 0),
+        button: BrowserMouseButton(value: 0),
+        keycode: BrowserKeyCode(value: 0),
+        scancode: BrowserScanCode(value: 0),
+        text_ch: "",
+        modifiers: _mods(shift, false, false)
+    )
+
+describe "Omnibox & Find Bar StudioTextFieldState selection, clipboard, and undo":
+
+    it "supports Omnibox drag-selection, type-to-replace, Delete/Backspace, Cmd/Ctrl+A/C/X/V/Z, and dedups paired TEXT_INPUT":
+        var shell = _new_shell()
+        val layout = shell.current_chrome_layout()
+        val ax = layout.address_rect.x.value
+        val ay = layout.address_rect.y.value + layout.address_rect.height.value / 2
+
+        step("Focus Omnibox via Cmd/Ctrl+L and type an address")
+        val _ = shell.apply_window_event(_key(CANON_L, false, true, false))
+        # Paired TEXT_INPUT 'l' from winit after Ctrl+L must be suppressed!
+        val _ = shell.apply_window_event(_text_in("l"))
+        expect(shell.controller.address_focused == BrowserFocusTarget.AddressInput).to_equal(true)
+        expect(shell.controller.address_field.has_selection()).to_equal(true)
+        val _ = shell.apply_window_event(_text_in("https://simple-lang.org/docs"))
+        expect(shell.controller.current_display_address()).to_equal("https://simple-lang.org/docs")
+        expect(shell.controller.address_field.text).to_equal("https://simple-lang.org/docs")
+
+        step("Mouse drag-selection across Omnibox selects a substring and ends cleanly on MouseUp")
+        val _ = shell.apply_window_event(_mouse(BrowserWindowEventKind.MouseDown, ax + 12, ay))
+        expect(shell.controller.address_field.is_dragging).to_equal(true)
+        val _ = shell.apply_window_event(_mouse(BrowserWindowEventKind.MouseMove, ax + 180, ay))
+        val _ = shell.apply_window_event(_mouse(BrowserWindowEventKind.MouseUp, ax + 180, ay))
+        expect(shell.controller.address_field.is_dragging).to_equal(false)
+        expect(shell.controller.address_field.has_selection()).to_equal(true)
+        val dragged = shell.controller.address_field.selected_text()
+        expect(dragged.len() > 0).to_equal(true)
+
+        step("Double-click selects a word and triple-click selects the entire Omnibox")
+        val _ = shell.apply_window_event(_mouse(BrowserWindowEventKind.MouseDown, ax + 24, ay))
+        val _ = shell.apply_window_event(_mouse(BrowserWindowEventKind.MouseUp, ax + 24, ay))
+        val _ = shell.apply_window_event(_mouse(BrowserWindowEventKind.MouseDown, ax + 24, ay))
+        val _ = shell.apply_window_event(_mouse(BrowserWindowEventKind.MouseUp, ax + 24, ay))
+        val dbl_sel = shell.controller.address_field.selected_text()
+        expect(dbl_sel.len() > 0).to_equal(true)
+        expect(dbl_sel.len() < "https://simple-lang.org/docs".len()).to_equal(true)
+        val _ = shell.apply_window_event(_mouse(BrowserWindowEventKind.MouseDown, ax + 24, ay))
+        val _ = shell.apply_window_event(_mouse(BrowserWindowEventKind.MouseUp, ax + 24, ay))
+        expect(shell.controller.address_field.selected_text()).to_equal("https://simple-lang.org/docs")
+        # Restore dragged selection for the copy/replace steps below
+        val _ = shell.apply_window_event(_mouse(BrowserWindowEventKind.MouseDown, ax + 12, ay))
+        val _ = shell.apply_window_event(_mouse(BrowserWindowEventKind.MouseMove, ax + 180, ay))
+        val _ = shell.apply_window_event(_mouse(BrowserWindowEventKind.MouseUp, ax + 180, ay))
+
+        step("Cmd/Ctrl+C copies dragged selection and queues OS clipboard write without inserting 'c'")
+        val _ = shell.apply_window_event(_key(CANON_C, false, false, true))
+        val _ = shell.apply_window_event(_text_in("c"))
+        expect(shell.clipboard_text()).to_equal(dragged)
+        val pending_copy = shell.take_pending_clipboard_write()
+        expect(pending_copy.is_some()).to_equal(true)
+        expect(pending_copy.unwrap()).to_equal(dragged)
+        expect(shell.controller.current_display_address()).to_equal("https://simple-lang.org/docs")
+
+        step("Type-to-replace selection replaces dragged text cleanly")
+        val _ = shell.apply_window_event(_text_in("REPL"))
+        expect(shell.controller.current_display_address().starts_with("REPL")).to_equal(true)
+        expect(shell.controller.address_field.text).to_equal(shell.controller.current_display_address())
+
+        step("Cmd/Ctrl+Z undoes replacement and Cmd/Ctrl+Shift+Z redoes it")
+        val _ = shell.apply_window_event(_key(CANON_Z, false, true, false))
+        val _ = shell.apply_window_event(_text_in("z"))
+        expect(shell.controller.current_display_address()).to_equal("https://simple-lang.org/docs")
+        val _ = shell.apply_window_event(_key(CANON_Z, true, true, false))
+        expect(shell.controller.current_display_address().starts_with("REPL")).to_equal(true)
+        val _ = shell.apply_window_event(_key(CANON_Z, false, true, false))
+        expect(shell.controller.current_display_address()).to_equal("https://simple-lang.org/docs")
+
+        step("Cmd/Ctrl+A + Cmd/Ctrl+X cuts full URL and Cmd/Ctrl+V restores it")
+        val _ = shell.apply_window_event(_key(CANON_A, false, true, false))
+        val _ = shell.apply_window_event(_key(CANON_X, false, true, false))
+        val _ = shell.apply_window_event(_text_in("x"))
+        expect(shell.controller.current_display_address()).to_equal("")
+        expect(shell.clipboard_text()).to_equal("https://simple-lang.org/docs")
+        val _ = shell.apply_window_event(_key(CANON_V, false, true, false))
+        val _ = shell.apply_window_event(_text_in("v"))
+        expect(shell.controller.current_display_address()).to_equal("https://simple-lang.org/docs")
+
+        step("Select-all + Delete and Shift+Left + Backspace delete regions cleanly")
+        val _ = shell.apply_window_event(_key(CANON_END))
+        val _ = shell.apply_window_event(_key(CANON_LEFT, true, false, false))
+        val _ = shell.apply_window_event(_key(CANON_LEFT, true, false, false))
+        expect(shell.controller.address_field.selected_text()).to_equal("cs")
+        val _ = shell.apply_window_event(_key(CANON_BACKSPACE))
+        expect(shell.controller.current_display_address()).to_equal("https://simple-lang.org/do")
+        val _ = shell.apply_window_event(_key(CANON_HOME))
+        val _ = shell.apply_window_event(_key(CANON_RIGHT, true, false, false))
+        val _ = shell.apply_window_event(_key(CANON_RIGHT, true, false, false))
+        val _ = shell.apply_window_event(_key(CANON_DELETE))
+        expect(shell.controller.current_display_address()).to_equal("tps://simple-lang.org/do")
+
+    it "supports Find Bar drag-selection, type-to-replace, Delete/Backspace, and Cmd/Ctrl+A/C/X/V/Z with live match sync":
+        var shell = _new_shell()
+        shell.controller.session.register_resource(
+            "https://example.test/find",
+            "<html><head><title>Find</title></head><body><p>alpha beta alpha gamma alpha</p></body></html>"
+        )
+        val _ = shell.controller.navigate_to("https://example.test/find")
+        shell._refresh_page_html()
+
+        step("Open Find Bar with Ctrl+F and type 'alpha'")
+        val _ = shell.apply_window_event(_key(CANON_F, false, true, false))
+        val _ = shell.apply_window_event(_text_in("f"))
+        expect(shell.controller.address_focused == BrowserFocusTarget.FindInput).to_equal(true)
+        val _ = shell.apply_window_event(_text_in("alpha"))
+        expect(shell.tabs_find.find_bar.query).to_equal("alpha")
+        expect(shell.tabs_find.find_field.text).to_equal("alpha")
+        expect(shell.tabs_find.find_bar.total_matches.value).to_equal(3)
+
+        step("Drag-select inside Find Bar and replace with 'beta'")
+        val layout = shell.current_chrome_layout()
+        val fx = layout.find_input_rect.x.value
+        val fy = layout.find_input_rect.y.value + layout.find_input_rect.height.value / 2
+        val _ = shell.apply_window_event(_mouse(BrowserWindowEventKind.MouseDown, fx + 10, fy))
+        val _ = shell.apply_window_event(_mouse(BrowserWindowEventKind.MouseMove, fx + 120, fy))
+        val _ = shell.apply_window_event(_mouse(BrowserWindowEventKind.MouseUp, fx + 120, fy))
+        expect(shell.tabs_find.find_field.has_selection()).to_equal(true)
+        val _ = shell.apply_window_event(_text_in("beta"))
+        expect(shell.tabs_find.find_bar.query).to_equal("beta")
+        expect(shell.tabs_find.find_bar.total_matches.value).to_equal(1)
+
+        step("Cmd/Ctrl+A, Cut, Paste, and Undo stay synchronized with find_bar.query and match count")
+        val _ = shell.apply_window_event(_key(CANON_A, false, true, false))
+        val _ = shell.apply_window_event(_key(CANON_X, false, true, false))
+        expect(shell.tabs_find.find_bar.query).to_equal("")
+        expect(shell.tabs_find.find_bar.total_matches.value).to_equal(0)
+        expect(shell.clipboard_text()).to_equal("beta")
+
+        val _ = shell.apply_window_event(_key(CANON_V, false, true, false))
+        expect(shell.tabs_find.find_bar.query).to_equal("beta")
+        expect(shell.tabs_find.find_bar.total_matches.value).to_equal(1)
+
+        val _ = shell.apply_window_event(_key(CANON_Z, false, true, false))
+        expect(shell.tabs_find.find_bar.query).to_equal("")
+        val _ = shell.apply_window_event(_key(CANON_Z, false, true, false))
+        expect(shell.tabs_find.find_bar.query).to_equal("beta")
+
+        step("Home + Shift+Right + Delete removes leading region")
+        val _ = shell.apply_window_event(_key(CANON_HOME))
+        val _ = shell.apply_window_event(_key(CANON_RIGHT, true, false, false))
+        val _ = shell.apply_window_event(_key(CANON_RIGHT, true, false, false))
+        val _ = shell.apply_window_event(_key(CANON_DELETE))
+        expect(shell.tabs_find.find_bar.query).to_equal("ta")
+
+describe "Multilingual IME preedit, atomic flush, Arabic RTL arrows, and gui_window translation":
+
+    it "handles Korean Hangul, Japanese/Chinese CJK IME preedit & atomic flush on focus/Tab/Arrow/Enter/blur":
+        var shell = _new_shell()
+
+        step("Verify Korean Hangul 2-Bulsik automaton feeds IME preedit and flushes atomically on ArrowLeft")
+        var ko = Hangul2BulsikAutomaton.new()
+        val s1 = ko.feed_text("g")
+        val s2 = ko.feed_text("k")
+        val s3 = ko.feed_text("s")
+        expect(s3.preedit).to_equal("한")
+
+        val _ = shell.apply_window_event(_key(CANON_L, false, true, false))
+        val _ = shell.apply_window_event(_text_in("search "))
+        val _ = shell.apply_window_event(BrowserWindowEvent.ime_preedit(
+            s3.preedit, BrowserCoord(value: 0), BrowserCoord(value: 1)
+        ))
+        expect(shell.controller.address_field.ime_preedit).to_equal("한")
+        # ArrowLeft atomically flushes preedit into Omnibox text and clears ime_preedit
+        val _ = shell.apply_window_event(_key(CANON_LEFT))
+        expect(shell.controller.address_field.ime_preedit).to_equal("")
+        expect(shell.controller.current_display_address()).to_equal("search 한")
+
+        step("Verify Japanese Kana-Kanji IME preedit flushes atomically on Enter in Omnibox")
+        var ja = JapaneseKanaKanjiIme.create()
+        val _j1 = ja.feed_char("n")
+        val _j2 = ja.feed_char("i")
+        val _j3 = ja.feed_char("h")
+        val _j4 = ja.feed_char("o")
+        val _j5 = ja.feed_char("n")
+        val _j6 = ja.feed_char("g")
+        val _j7 = ja.feed_char("o")
+        val ja_conv = ja.convert_space()
+        expect(ja_conv.preedit != "").to_equal(true)
+
+        val _ = shell.apply_window_event(_key(CANON_L, false, true, false))
+        val _ = shell.apply_window_event(_text_in("https://example.test/"))
+        val _ = shell.apply_window_event(BrowserWindowEvent.ime_preedit(
+            ja_conv.preedit,
+            BrowserCoord(value: ja_conv.active_start_cp.to_i32()),
+            BrowserCoord(value: ja_conv.active_end_cp.to_i32())
+        ))
+        expect(shell.controller.address_field.ime_preedit).to_equal(ja_conv.preedit)
+        # Unfocused event flushes preedit atomically without losing composed CJK text
+        val _ = shell.apply_window_event(BrowserWindowEvent(
+            kind: BrowserWindowEventKind.Unfocused,
+            x: BrowserCoord(value: 0),
+            y: BrowserCoord(value: 0),
+            width: BrowserPixelSize(value: 0),
+            height: BrowserPixelSize(value: 0),
+            wheel_x: BrowserWheelDelta(value: 0),
+            wheel_y: BrowserWheelDelta(value: 0),
+            button: BrowserMouseButton(value: 0),
+            keycode: BrowserKeyCode(value: 0),
+            scancode: BrowserScanCode(value: 0),
+            text_ch: "",
+            modifiers: BrowserModifiers.none()
+        ))
+        expect(shell.controller.address_field.ime_preedit).to_equal("")
+        expect(shell.controller.current_display_address()).to_equal("https://example.test/" + ja_conv.preedit)
+
+        step("Verify Chinese Pinyin IME preedit in Find Bar flushes on Tab focus change and InputOverflow")
+        var zh = ChinesePinyinIme.create()
+        val _z1 = zh.feed_char("z")
+        val _z2 = zh.feed_char("h")
+        val _z3 = zh.feed_char("o")
+        val _z4 = zh.feed_char("n")
+        val _z5 = zh.feed_char("g")
+        val zh_u = zh.feed_char("w")
+        expect(zh_u.preedit != "").to_equal(true)
+
+        val _ = shell.apply_window_event(_key(CANON_F, false, true, false))
+        val _ = shell.apply_window_event(BrowserWindowEvent.ime_preedit(
+            "中文", BrowserCoord(value: 0), BrowserCoord(value: 2)
+        ))
+        expect(shell.tabs_find.find_field.ime_preedit).to_equal("中文")
+        val _ = shell.apply_window_event(BrowserWindowEvent.input_overflow())
+        expect(shell.tabs_find.find_field.ime_preedit).to_equal("")
+        expect(shell.tabs_find.find_bar.query).to_equal("中文")
+
+        # Set preedit again and flush via Tab focus transition Find -> Omnibox
+        val _ = shell.apply_window_event(BrowserWindowEvent.ime_preedit(
+            "検索", BrowserCoord(value: 0), BrowserCoord(value: 2)
+        ))
+        val _ = shell.apply_window_event(_key(CANON_TAB))
+        expect(shell.tabs_find.find_field.ime_preedit).to_equal("")
+        expect(shell.tabs_find.find_bar.query).to_equal("中文検索")
+        expect(shell.controller.address_focused == BrowserFocusTarget.AddressInput).to_equal(true)
+
+    it "navigates Arabic RTL text visually with ArrowLeft/ArrowRight in Omnibox and Find Bar":
+        var shell = _new_shell()
+        val rtl = "مرحبا"
+
+        step("In RTL Arabic text inside Omnibox, ArrowLeft moves visually left (higher logical cp) and ArrowRight moves visually right")
+        val _ = shell.apply_window_event(_key(CANON_L, false, true, false))
+        val _ = shell.apply_window_event(_text_in(rtl))
+        val _ = shell.apply_window_event(_key(CANON_HOME))
+        val cp0 = shell.controller.address_field.cursor_cp
+        expect(cp0).to_equal(0)
+        val _ = shell.apply_window_event(_key(CANON_LEFT))
+        val cp_after_left = shell.controller.address_field.cursor_cp
+        expect(cp_after_left).to_be_greater_than(cp0)
+        val _ = shell.apply_window_event(_key(CANON_RIGHT))
+        expect(shell.controller.address_field.cursor_cp).to_equal(cp0)
+
+        step("In RTL Arabic text inside Find Bar, ArrowLeft/ArrowRight step visually")
+        val _ = shell.apply_window_event(_key(CANON_F, false, true, false))
+        val _ = shell.apply_window_event(_text_in(rtl))
+        val _ = shell.apply_window_event(_key(CANON_HOME))
+        expect(shell.tabs_find.find_field.cursor_cp).to_equal(0)
+        val _ = shell.apply_window_event(_key(CANON_LEFT))
+        expect(shell.tabs_find.find_field.cursor_cp).to_be_greater_than(0)
+        val _ = shell.apply_window_event(_key(CANON_RIGHT))
+        expect(shell.tabs_find.find_field.cursor_cp).to_equal(0)
+
+    it "translates GUI_EVT_IME_PREEDIT, mouse release, drag, Unfocused, and InputOverflow in gui_window and tracks ime_sync_target":
+        val g = GuiRenderer.empty()
+        val pre_ev = browser_translate_gui_event(
+            g,
+            GuiWindowEvent(
+                native_id: 1,
+                kind: GUI_EVT_IME_PREEDIT,
+                scancode: 0,
+                keycode: 0,
+                btn: 0,
+                pressed: false,
+                x: 0.0,
+                y: 0.0,
+                text_ch: "한글",
+                ime_cursor_start: 0,
+                ime_cursor_end: 3
+            ),
+            1280, 800, false
+        )
+        expect(pre_ev.kind == BrowserWindowEventKind.ImePreedit).to_equal(true)
+        expect(pre_ev.text_ch).to_equal("한글")
+        expect(pre_ev.ime_cursor_start.value).to_equal(0)
+        expect(pre_ev.ime_cursor_end.value).to_equal(1)
+
+        val rel_ev = browser_translate_gui_event(
+            g,
+            GuiWindowEvent(native_id: 2, kind: GUI_EVT_MOUSE_BUTTON, scancode: 0, keycode: 0, btn: 0, pressed: false, x: 120.0, y: 40.0, mods: 1),
+            1280, 800, false
+        )
+        expect(rel_ev.kind == BrowserWindowEventKind.MouseUp).to_equal(true)
+        expect(rel_ev.modifiers.shift == BrowserModifierFlag.Active).to_equal(true)
+
+        val mv_ev = browser_translate_gui_event(
+            g,
+            GuiWindowEvent(native_id: 3, kind: GUI_EVT_MOUSE_MOVED, scancode: 0, keycode: 0, btn: 0, pressed: false, x: 150.0, y: 40.0),
+            1280, 800, false
+        )
+        expect(mv_ev.kind == BrowserWindowEventKind.MouseMove).to_equal(true)
+
+        val unf_ev = browser_translate_gui_event(
+            g,
+            GuiWindowEvent(native_id: 4, kind: GUI_EVT_UNFOCUSED, scancode: 0, keycode: 0, btn: 0, pressed: false, x: 0.0, y: 0.0),
+            1280, 800, false
+        )
+        expect(unf_ev.kind == BrowserWindowEventKind.Unfocused).to_equal(true)
+
+        val ovf_ev = browser_translate_gui_event(
+            g,
+            GuiWindowEvent(native_id: 5, kind: GUI_EVT_INPUT_OVERFLOW, scancode: 0, keycode: 0, btn: 0, pressed: false, x: 0.0, y: 0.0),
+            1280, 800, false
+        )
+        expect(ovf_ev.kind == BrowserWindowEventKind.InputOverflow).to_equal(true)
+
+        step("Verify ime_sync_target enables IME on Omnibox and Find Bar and disables it on Page")
+        var shell = _new_shell()
+        val page_ime = shell.ime_sync_target()
+        expect(page_ime.0).to_equal(false)
+
+        val _ = shell.apply_window_event(_key(CANON_L, false, true, false))
+        val addr_ime = shell.ime_sync_target()
+        expect(addr_ime.0).to_equal(true)
+        expect(addr_ime.1 > 0).to_equal(true)
+        expect(addr_ime.4 > 0).to_equal(true)
+
+        val _ = shell.apply_window_event(_key(CANON_F, false, true, false))
+        val find_ime = shell.ime_sync_target()
+        expect(find_ime.0).to_equal(true)
+        expect(find_ime.1 > 0).to_equal(true)
+
+        val _ = shell.apply_window_event(_key(CANON_ESCAPE))
+        val after_esc = shell.ime_sync_target()
+        expect(after_esc.0).to_equal(false)
+
+describe "Preserved Omnibox URL resolution and chrome selection/preedit rendering":
+
+    it "preserves https://www. auto-appending, example.com, Google Search fallback, simple://home, and history sync":
+        expect(browser_normalize_top_level_url("simple://home").unwrap()).to_equal("simple://home")
+        expect(browser_normalize_top_level_url("simple-lang.org").unwrap()).to_equal("https://www.simple-lang.org")
+        expect(browser_normalize_top_level_url("example.com").unwrap()).to_equal("https://example.com")
+        expect(browser_normalize_top_level_url("simple browser search").unwrap()).to_equal("https://www.google.com/search?q=simple+browser+search")
+
+        var shell = _new_shell()
+        shell.controller.session.register_resource(
+            "https://www.simple-lang.org",
+            "<html><head><title>Simple Lang</title></head><body><h1>Simple</h1></body></html>"
+        )
+        val _ = shell.apply_window_event(_key(CANON_L, false, true, false))
+        val _ = shell.apply_window_event(_text_in("simple-lang.org"))
+        val _ = shell.apply_window_event(_key(CANON_ENTER))
+        expect(shell.controller.session.current_url).to_equal("https://www.simple-lang.org")
+        expect(shell.controller.address_field.text).to_equal("https://www.simple-lang.org")
+
+        val back = shell.controller.go_back()
+        expect(back.accepted == BrowserFlag.On).to_equal(true)
+        expect(shell.controller.address_field.text).to_equal("simple://home")
+
+    it "renders selection highlight and inline IME preedit in Omnibox and Find Bar onto CPU Engine2D":
+        val small = BrowserViewportExtent(width: BrowserPixelSize(value: 640), height: BrowserPixelSize(value: 320))
+        var shell = BrowserShellSession.create_headless(_shell_cfg(), small).unwrap()
+        val _ = shell.apply_window_event(_key(CANON_L, false, true, false))
+        val _ = shell.apply_window_event(_text_in("https://simple-lang.org"))
+        val f_plain = shell.render_current_frame()
+        expect(f_plain.pixels.len()).to_equal(640 * 320)
+
+        val _ = shell.apply_window_event(BrowserWindowEvent.ime_preedit(
+            "한글", BrowserCoord(value: 0), BrowserCoord(value: 2)
+        ))
+        val f_preedit = shell.render_current_frame()
+        expect(f_preedit.pixels.len()).to_equal(640 * 320)
+        var diff_pre: i64 = 0
+        var i: i64 = 0
+        while i < f_plain.pixels.len():
+            if f_plain.pixels[i] != f_preedit.pixels[i]:
+                diff_pre = diff_pre + 1
+            i = i + 1
+        expect(diff_pre > 0).to_equal(true)
+
+describe "Carbon review regressions: suppress_next_text lifecycle, blur_find_bar recompute, and bookmark/tab-drag blur":
+
+    it "does not swallow direct TextInput('l') after Cmd+L KeyDown + KeyUp, MouseDown, or ImePreedit":
+        var shell = _new_shell()
+
+        step("Cmd+L KeyDown + KeyUp resets suppress_next_text so subsequent direct TextInput('l') is kept")
+        val _ = shell.apply_window_event(_key(CANON_L, false, false, true))
+        val _ = shell.apply_window_event(_key_up(CANON_L, false, false, true))
+        val _ = shell.apply_window_event(_text_in("l"))
+        expect(shell.controller.current_display_address()).to_equal("l")
+        expect(shell.controller.address_field.text).to_equal("l")
+
+        step("Paired same-keypress Cmd+L KeyDown + TextInput('l') before KeyUp still deduplicates 'l'")
+        val _ = shell.apply_window_event(_key(CANON_L, false, false, true))
+        val _ = shell.apply_window_event(_text_in("l"))
+        expect(shell.controller.current_display_address()).to_equal("l")
+        val _ = shell.apply_window_event(_key_up(CANON_L, false, false, true))
+
+        step("ImePreedit after Cmd+L clears stale suppress_next_text so a subsequent TextInput('l') is not swallowed")
+        val _ = shell.apply_window_event(_key(CANON_L, false, false, true))
+        val _ = shell.apply_window_event(BrowserWindowEvent.ime_preedit(
+            "한", BrowserCoord(value: 0), BrowserCoord(value: 1)
+        ))
+        val _ = shell.apply_window_event(_text_in("l"))
+        expect(shell.controller.current_display_address()).to_equal("한l")
+
+        step("MouseDown after Cmd+L clears stale suppress_next_text so subsequent TextInput('l') is not swallowed")
+        val layout = shell.current_chrome_layout()
+        val ax = layout.address_rect.x.value + 200
+        val ay = layout.address_rect.y.value + layout.address_rect.height.value / 2
+        val _ = shell.apply_window_event(_key(CANON_L, false, false, true))
+        val _ = shell.apply_window_event(_mouse(BrowserWindowEventKind.MouseDown, ax, ay))
+        val _ = shell.apply_window_event(_mouse(BrowserWindowEventKind.MouseUp, ax, ay))
+        val _ = shell.apply_window_event(_text_in("l"))
+        expect(shell.controller.current_display_address()).to_equal("한ll")
+
+    it "recomputes find_bar.total_matches when blur_find_bar flushes an active IME preedit":
+        var shell = _new_shell()
+        shell.controller.session.register_resource(
+            "https://example.test/ko-find",
+            "<html><head><title>KO Find</title></head><body><p>한글 match one and 한글 match two</p></body></html>"
+        )
+        val _ = shell.controller.navigate_to("https://example.test/ko-find")
+        shell._refresh_page_html()
+
+        step("Open Find Bar, compose IME preedit '한글', then blur Find Bar via Cmd+L")
+        val _ = shell.apply_window_event(_key(CANON_F, false, true, false))
+        val _ = shell.apply_window_event(_key_up(CANON_F, false, true, false))
+        val _ = shell.apply_window_event(BrowserWindowEvent.ime_preedit(
+            "한글", BrowserCoord(value: 0), BrowserCoord(value: 2)
+        ))
+        expect(shell.tabs_find.find_field.ime_preedit).to_equal("한글")
+        expect(shell.tabs_find.find_bar.total_matches.value).to_equal(0)
+
+        val _ = shell.apply_window_event(_key(CANON_L, false, true, false))
+        val _ = shell.apply_window_event(_key_up(CANON_L, false, true, false))
+        expect(shell.tabs_find.find_field.ime_preedit).to_equal("")
+        expect(shell.tabs_find.find_field.focused).to_equal(false)
+        expect(shell.tabs_find.find_bar.focused == BrowserFlag.Off).to_equal(true)
+        expect(shell.tabs_find.find_bar.query).to_equal("한글")
+        expect(shell.tabs_find.find_bar.total_matches.value).to_equal(2)
+
+        step("Direct blur_find_bar(page_html) also flushes preedit and recomputes total_matches")
+        val _ = shell.apply_window_event(_key(CANON_F, false, true, false))
+        val _ = shell.apply_window_event(_key_up(CANON_F, false, true, false))
+        val _ = shell.apply_window_event(_key(CANON_BACKSPACE))
+        expect(shell.tabs_find.find_bar.query).to_equal("")
+        expect(shell.tabs_find.find_bar.total_matches.value).to_equal(0)
+        val _ = shell.apply_window_event(BrowserWindowEvent.ime_preedit(
+            "match", BrowserCoord(value: 0), BrowserCoord(value: 5)
+        ))
+        shell.tabs_find.blur_find_bar(shell.page_html)
+        expect(shell.tabs_find.find_field.ime_preedit).to_equal("")
+        expect(shell.tabs_find.find_bar.query).to_equal("match")
+        expect(shell.tabs_find.find_bar.total_matches.value).to_equal(2)
+
+    it "blurs active Omnibox and Find Bar and flushes IME preedit on bookmark toggle, bookmark bar item, and tab drag area clicks":
+        var shell = _new_shell()
+        shell.controller.session.register_resource(
+            "https://example.test/bm-page",
+            "<html><head><title>Bookmark Page</title></head><body><p>한글 bookmark 한글</p></body></html>"
+        )
+        val _ = shell.controller.navigate_to("https://example.test/bm-page")
+        shell._refresh_page_html()
+
+        step("Clicking BookmarkToggleButton blurs Omnibox and flushes its IME preedit")
+        val layout0 = shell.current_chrome_layout()
+        val star_x = layout0.bookmark_toggle_rect.x.value + layout0.bookmark_toggle_rect.width.value / 2
+        val star_y = layout0.bookmark_toggle_rect.y.value + layout0.bookmark_toggle_rect.height.value / 2
+        val _ = shell.apply_window_event(_key(CANON_L, false, true, false))
+        val _ = shell.apply_window_event(_key_up(CANON_L, false, true, false))
+        val _ = shell.apply_window_event(_text_in("draft-"))
+        val _ = shell.apply_window_event(BrowserWindowEvent.ime_preedit(
+            "한", BrowserCoord(value: 0), BrowserCoord(value: 1)
+        ))
+        expect(shell.controller.address_focused == BrowserFocusTarget.AddressInput).to_equal(true)
+        expect(shell.controller.address_field.ime_preedit).to_equal("한")
+        val _ = shell.apply_window_event(_mouse(BrowserWindowEventKind.MouseDown, star_x, star_y))
+        val _ = shell.apply_window_event(_mouse(BrowserWindowEventKind.MouseUp, star_x, star_y))
+        expect(shell.controller.address_focused == BrowserFocusTarget.Page).to_equal(true)
+        expect(shell.controller.address_field.focused).to_equal(false)
+        expect(shell.controller.address_field.ime_preedit).to_equal("")
+        expect(shell.controller.address_field.text).to_equal("draft-한")
+
+        step("Clicking BookmarkBarItem blurs active Find Bar and flushes Find IME preedit with recomputed matches")
+        val layout1 = shell.current_chrome_layout()
+        expect(layout1.bookmark_rects.len()).to_equal(1)
+        val bm_x = layout1.bookmark_rects[0].x.value + layout1.bookmark_rects[0].width.value / 2
+        val bm_y = layout1.bookmark_rects[0].y.value + layout1.bookmark_rects[0].height.value / 2
+        val _ = shell.apply_window_event(_key(CANON_F, false, true, false))
+        val _ = shell.apply_window_event(_key_up(CANON_F, false, true, false))
+        val _ = shell.apply_window_event(BrowserWindowEvent.ime_preedit(
+            "한글", BrowserCoord(value: 0), BrowserCoord(value: 2)
+        ))
+        expect(shell.tabs_find.find_bar.focused == BrowserFlag.On).to_equal(true)
+        val _ = shell.apply_window_event(_mouse(BrowserWindowEventKind.MouseDown, bm_x, bm_y))
+        val _ = shell.apply_window_event(_mouse(BrowserWindowEventKind.MouseUp, bm_x, bm_y))
+        expect(shell.tabs_find.find_bar.focused == BrowserFlag.Off).to_equal(true)
+        expect(shell.tabs_find.find_field.focused).to_equal(false)
+        expect(shell.tabs_find.find_field.ime_preedit).to_equal("")
+        expect(shell.tabs_find.find_bar.query).to_equal("한글")
+        expect(shell.tabs_find.find_bar.total_matches.value).to_equal(2)
+
+        step("Clicking empty tab_bar_rect drag area blurs active Omnibox and flushes IME preedit")
+        val layout2 = shell.current_chrome_layout()
+        val drag_x = layout2.new_tab_rect.x.value + layout2.new_tab_rect.width.value + 40
+        val drag_y = layout2.tab_bar_rect.y.value + layout2.tab_bar_rect.height.value / 2
+        val _ = shell.apply_window_event(_key(CANON_L, false, true, false))
+        val _ = shell.apply_window_event(_key_up(CANON_L, false, true, false))
+        val _ = shell.apply_window_event(_text_in("tab-"))
+        val _ = shell.apply_window_event(BrowserWindowEvent.ime_preedit(
+            "가", BrowserCoord(value: 0), BrowserCoord(value: 1)
+        ))
+        val _ = shell.apply_window_event(_mouse(BrowserWindowEventKind.MouseDown, drag_x, drag_y))
+        val _ = shell.apply_window_event(_mouse(BrowserWindowEventKind.MouseUp, drag_x, drag_y))
+        expect(shell.pending_window_action).to_equal("drag_window")
+        expect(shell.controller.address_focused == BrowserFocusTarget.Page).to_equal(true)
+        expect(shell.controller.address_field.focused).to_equal(false)
+        expect(shell.controller.address_field.ime_preedit).to_equal("")
+        expect(shell.controller.address_field.text).to_equal("tab-가")
+
+        step("Clicking empty tab_bar_rect drag area also blurs active Find Bar and flushes IME preedit with recomputed matches")
+        val _ = shell.apply_window_event(_key(CANON_F, false, true, false))
+        val _ = shell.apply_window_event(_key_up(CANON_F, false, true, false))
+        val _ = shell.apply_window_event(_key(CANON_BACKSPACE))
+        val _ = shell.apply_window_event(BrowserWindowEvent.ime_preedit(
+            "bookmark", BrowserCoord(value: 0), BrowserCoord(value: 8)
+        ))
+        val _ = shell.apply_window_event(_mouse(BrowserWindowEventKind.MouseDown, drag_x + 30, drag_y))
+        val _ = shell.apply_window_event(_mouse(BrowserWindowEventKind.MouseUp, drag_x + 30, drag_y))
+        expect(shell.tabs_find.find_bar.focused == BrowserFlag.Off).to_equal(true)
+        expect(shell.tabs_find.find_field.focused).to_equal(false)
+        expect(shell.tabs_find.find_field.ime_preedit).to_equal("")
+        expect(shell.tabs_find.find_bar.query).to_equal("bookmark")
+        expect(shell.tabs_find.find_bar.total_matches.value).to_equal(1)

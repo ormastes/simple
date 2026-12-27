@@ -1,3 +1,5 @@
+# reason: Find Bar IME/selection cursor-offset and pixel pointer APIs mirror StudioTextFieldState coordinates
+#![allow(primitive_api)]
 # Browser Multi-Tab & BMH Find-in-Page State Owner.
 #
 # Uses strictly nominal types from `app.browser.browser_types` and delegates
@@ -9,6 +11,8 @@ use std.common.text_search_bmh.{
     TextSearchLimit, TextSearchMatchIndex, TextSearchCasePolicy, TextSearchDirection,
     bmh_search_text, bmh_step_active_match
 }
+use nogc_sync_mut.ui.studio_font_kit.{StudioMultiScriptFonts}
+use nogc_sync_mut.ui.studio_text_field.{StudioTextFieldState}
 use app.browser.browser_types.{
     BrowserFlag, BrowserCoord, BrowserScrollOffset,
     BrowserTabIndex, BrowserMatchCount,
@@ -57,6 +61,7 @@ pub class BrowserTabAndFindState:
     active_index: BrowserTabIndex
     next_tab_seq: BrowserMatchCount
     find_bar: BrowserFindBarState
+    find_field: StudioTextFieldState
     find_match_offsets: [BrowserCoord]
 
 impl BrowserTabAndFindState:
@@ -75,6 +80,7 @@ impl BrowserTabAndFindState:
             active_index: BrowserTabIndex(value: 0),
             next_tab_seq: BrowserMatchCount(value: 2),
             find_bar: BrowserFindBarState.hidden(),
+            find_field: StudioTextFieldState.create("", "Find in page", false),
             find_match_offsets: []
         )
 
@@ -212,54 +218,73 @@ impl BrowserTabAndFindState:
             return BrowserScrollOffset(value: 0)
         self.tab_scrolls[idx]
 
-    me open_find_bar():
+    me _sync_find_bar_from_field(visible: BrowserFlag):
         self.find_bar = BrowserFindBarState(
-            visible: BrowserFlag.On,
-            focused: BrowserFlag.On,
-            query: self.find_bar.query,
+            visible: visible,
+            focused: if self.find_field.focused: BrowserFlag.On else: BrowserFlag.Off,
+            query: self.find_field.text,
             active_match: self.find_bar.active_match,
             total_matches: self.find_bar.total_matches
         )
 
+    me open_find_bar():
+        var ff = self.find_field
+        ff.focused = true
+        if ff.text != "":
+            ff.select_all()
+        self.find_field = ff
+        self._sync_find_bar_from_field(BrowserFlag.On)
+
     me set_find_query(query: text, page_html: text):
-        self.find_bar = BrowserFindBarState(
-            visible: BrowserFlag.On,
-            focused: BrowserFlag.On,
-            query: query,
-            active_match: self.find_bar.active_match,
-            total_matches: self.find_bar.total_matches
-        )
+        var ff = self.find_field
+        ff.set_text(query)
+        ff.focused = true
+        self.find_field = ff
+        self._sync_find_bar_from_field(BrowserFlag.On)
         self.recompute_matches(page_html)
 
     me focus_find_bar():
-        self.find_bar = BrowserFindBarState(
-            visible: BrowserFlag.On,
-            focused: BrowserFlag.On,
-            query: self.find_bar.query,
-            active_match: self.find_bar.active_match,
-            total_matches: self.find_bar.total_matches
-        )
+        var ff = self.find_field
+        ff.focused = true
+        self.find_field = ff
+        self._sync_find_bar_from_field(BrowserFlag.On)
 
-    me blur_find_bar():
-        self.find_bar = BrowserFindBarState(
-            visible: self.find_bar.visible,
-            focused: BrowserFlag.Off,
-            query: self.find_bar.query,
-            active_match: self.find_bar.active_match,
-            total_matches: self.find_bar.total_matches
-        )
+    me blur_find_bar(page_html: text):
+        var ff = self.find_field
+        val flushed = ff.flush_ime_preedit()
+        ff.on_pointer_up()
+        ff.focused = false
+        ff.scroll_x_px = 0
+        self.find_field = ff
+        self._sync_find_bar_from_field(self.find_bar.visible)
+        if flushed:
+            self.recompute_matches(page_html)
 
     me close_find_bar():
+        var ff = self.find_field
+        ff.set_ime_preedit("", 0, 0)
+        ff.on_pointer_up()
+        ff.focused = false
+        ff.scroll_x_px = 0
+        self.find_field = ff
         self.find_bar = BrowserFindBarState(
             visible: BrowserFlag.Off,
             focused: BrowserFlag.Off,
-            query: self.find_bar.query,
+            query: self.find_field.text,
             active_match: BrowserMatchCount(value: -1),
             total_matches: BrowserMatchCount(value: 0)
         )
         self.find_match_offsets = []
 
     me recompute_matches(page_html: text):
+        if self.find_field.text != self.find_bar.query:
+            self.find_bar = BrowserFindBarState(
+                visible: self.find_bar.visible,
+                focused: self.find_bar.focused,
+                query: self.find_field.text,
+                active_match: self.find_bar.active_match,
+                total_matches: self.find_bar.total_matches
+            )
         if self.find_bar.query == "":
             self.find_match_offsets = []
             self.find_bar = BrowserFindBarState(
@@ -292,28 +317,231 @@ impl BrowserTabAndFindState:
     me type_find_text(ch: text, page_html: text) -> BrowserFlag:
         if ch == "":
             return BrowserFlag.Off
-        self.find_bar = BrowserFindBarState(
-            visible: BrowserFlag.On,
-            focused: BrowserFlag.On,
-            query: self.find_bar.query + ch,
-            active_match: self.find_bar.active_match,
-            total_matches: self.find_bar.total_matches
-        )
+        var ff = self.find_field
+        ff.focused = true
+        ff.insert_text(ch)
+        self.find_field = ff
+        self._sync_find_bar_from_field(BrowserFlag.On)
         self.recompute_matches(page_html)
         BrowserFlag.On
 
     me backspace_find_text(page_html: text) -> BrowserFlag:
-        if self.find_bar.query == "":
+        val prev_txt = self.find_field.text
+        val prev_pre = self.find_field.ime_preedit
+        val prev_cur = self.find_field.cursor_cp
+        val prev_anc = self.find_field.sel_anchor_cp
+        if prev_txt == "" and prev_pre == "":
             return BrowserFlag.Off
-        self.find_bar = BrowserFindBarState(
-            visible: BrowserFlag.On,
-            focused: BrowserFlag.On,
-            query: text_without_last_codepoint(self.find_bar.query),
-            active_match: self.find_bar.active_match,
-            total_matches: self.find_bar.total_matches
-        )
+        var ff = self.find_field
+        ff.focused = true
+        ff.backspace()
+        self.find_field = ff
+        self._sync_find_bar_from_field(BrowserFlag.On)
         self.recompute_matches(page_html)
-        BrowserFlag.On
+        if ff.text != prev_txt or ff.ime_preedit != prev_pre or ff.cursor_cp != prev_cur or ff.sel_anchor_cp != prev_anc:
+            return BrowserFlag.On
+        BrowserFlag.Off
+
+    me delete_find_text(page_html: text) -> BrowserFlag:
+        val prev_txt = self.find_field.text
+        val prev_pre = self.find_field.ime_preedit
+        val prev_cur = self.find_field.cursor_cp
+        val prev_anc = self.find_field.sel_anchor_cp
+        if prev_txt == "" and prev_pre == "":
+            return BrowserFlag.Off
+        var ff = self.find_field
+        ff.focused = true
+        ff.delete_forward()
+        self.find_field = ff
+        self._sync_find_bar_from_field(BrowserFlag.On)
+        self.recompute_matches(page_html)
+        if ff.text != prev_txt or ff.ime_preedit != prev_pre or ff.cursor_cp != prev_cur or ff.sel_anchor_cp != prev_anc:
+            return BrowserFlag.On
+        BrowserFlag.Off
+
+    me delete_word_back_find_text(page_html: text) -> BrowserFlag:
+        val prev_txt = self.find_field.text
+        val prev_pre = self.find_field.ime_preedit
+        if prev_txt == "" and prev_pre == "":
+            return BrowserFlag.Off
+        var ff = self.find_field
+        ff.focused = true
+        ff.delete_word_back()
+        self.find_field = ff
+        self._sync_find_bar_from_field(BrowserFlag.On)
+        self.recompute_matches(page_html)
+        if ff.text != prev_txt or ff.ime_preedit != prev_pre:
+            return BrowserFlag.On
+        BrowserFlag.Off
+
+    me select_all_find():
+        var ff = self.find_field
+        ff.select_all()
+        self.find_field = ff
+        self._sync_find_bar_from_field(self.find_bar.visible)
+
+    me copy_find_selection() -> text:
+        var ff = self.find_field
+        val copied = ff.copy_selection()
+        self.find_field = ff
+        copied
+
+    me cut_find_selection(page_html: text) -> text:
+        var ff = self.find_field
+        val cut = ff.cut_selection()
+        self.find_field = ff
+        if cut != "":
+            self._sync_find_bar_from_field(BrowserFlag.On)
+            self.recompute_matches(page_html)
+        cut
+
+    me paste_find_text(clip: text, page_html: text) -> BrowserFlag:
+        if clip == "":
+            return BrowserFlag.Off
+        val prev_txt = self.find_field.text
+        var ff = self.find_field
+        ff.focused = true
+        ff.paste_text(clip)
+        self.find_field = ff
+        self._sync_find_bar_from_field(BrowserFlag.On)
+        self.recompute_matches(page_html)
+        if ff.text != prev_txt:
+            return BrowserFlag.On
+        BrowserFlag.Off
+
+    me undo_find(page_html: text) -> BrowserFlag:
+        var ff = self.find_field
+        val ok = ff.undo()
+        self.find_field = ff
+        if ok:
+            self._sync_find_bar_from_field(BrowserFlag.On)
+            self.recompute_matches(page_html)
+            return BrowserFlag.On
+        BrowserFlag.Off
+
+    me redo_find(page_html: text) -> BrowserFlag:
+        var ff = self.find_field
+        val ok = ff.redo()
+        self.find_field = ff
+        if ok:
+            self._sync_find_bar_from_field(BrowserFlag.On)
+            self.recompute_matches(page_html)
+            return BrowserFlag.On
+        BrowserFlag.Off
+
+    # reason: font size in pixels matching StudioTextFieldState.move_visual_left
+    # @allow(primitive_api)
+    me move_find_visual_left(extend_sel: bool, fonts: StudioMultiScriptFonts, size_px: i64, page_html: text):
+        val had_pre = self.find_field.ime_preedit != ""
+        var ff = self.find_field
+        ff.move_visual_left(extend_sel, fonts, size_px)
+        self.find_field = ff
+        if had_pre:
+            self._sync_find_bar_from_field(self.find_bar.visible)
+            self.recompute_matches(page_html)
+
+    # reason: font size in pixels matching StudioTextFieldState.move_visual_right
+    # @allow(primitive_api)
+    me move_find_visual_right(extend_sel: bool, fonts: StudioMultiScriptFonts, size_px: i64, page_html: text):
+        val had_pre = self.find_field.ime_preedit != ""
+        var ff = self.find_field
+        ff.move_visual_right(extend_sel, fonts, size_px)
+        self.find_field = ff
+        if had_pre:
+            self._sync_find_bar_from_field(self.find_bar.visible)
+            self.recompute_matches(page_html)
+
+    me move_find_word_left(extend_sel: bool, page_html: text):
+        val had_pre = self.find_field.ime_preedit != ""
+        var ff = self.find_field
+        ff.move_word_left(extend_sel)
+        self.find_field = ff
+        if had_pre:
+            self._sync_find_bar_from_field(self.find_bar.visible)
+            self.recompute_matches(page_html)
+
+    me move_find_word_right(extend_sel: bool, page_html: text):
+        val had_pre = self.find_field.ime_preedit != ""
+        var ff = self.find_field
+        ff.move_word_right(extend_sel)
+        self.find_field = ff
+        if had_pre:
+            self._sync_find_bar_from_field(self.find_bar.visible)
+            self.recompute_matches(page_html)
+
+    me move_find_home(extend_sel: bool, page_html: text):
+        val had_pre = self.find_field.ime_preedit != ""
+        var ff = self.find_field
+        ff.move_home(extend_sel)
+        self.find_field = ff
+        if had_pre:
+            self._sync_find_bar_from_field(self.find_bar.visible)
+            self.recompute_matches(page_html)
+
+    me move_find_end(extend_sel: bool, page_html: text):
+        val had_pre = self.find_field.ime_preedit != ""
+        var ff = self.find_field
+        ff.move_end(extend_sel)
+        self.find_field = ff
+        if had_pre:
+            self._sync_find_bar_from_field(self.find_bar.visible)
+            self.recompute_matches(page_html)
+
+    # reason: codepoint range matching StudioTextFieldState.set_ime_preedit
+    # @allow(primitive_api)
+    me set_find_ime_preedit(preedit: text, cursor_start_cp: i64, cursor_end_cp: i64):
+        var ff = self.find_field
+        ff.set_ime_preedit(preedit, cursor_start_cp, cursor_end_cp)
+        self.find_field = ff
+
+    me flush_find_ime_preedit(page_html: text) -> BrowserFlag:
+        var ff = self.find_field
+        val flushed = ff.flush_ime_preedit()
+        self.find_field = ff
+        if flushed:
+            self._sync_find_bar_from_field(self.find_bar.visible)
+            self.recompute_matches(page_html)
+            return BrowserFlag.On
+        BrowserFlag.Off
+
+    # reason: pixel coordinates and timestamps matching StudioTextFieldState.on_pointer_down
+    # @allow(primitive_api)
+    me pointer_down_find(
+        rel_x_px: i64,
+        shift_down: bool,
+        now_ms: i64,
+        fonts: StudioMultiScriptFonts,
+        size_px: i64,
+        viewport_w: i64,
+        page_html: text
+    ):
+        val had_pre = self.find_field.ime_preedit != ""
+        var ff = self.find_field
+        ff.focused = true
+        ff.on_pointer_down(rel_x_px, shift_down, now_ms, fonts, size_px)
+        ff.ensure_cursor_visible(viewport_w, fonts, size_px)
+        self.find_field = ff
+        self._sync_find_bar_from_field(BrowserFlag.On)
+        if had_pre:
+            self.recompute_matches(page_html)
+
+    # reason: pixel coordinates matching StudioTextFieldState.on_pointer_drag
+    # @allow(primitive_api)
+    me pointer_drag_find(
+        rel_x_px: i64,
+        viewport_w: i64,
+        fonts: StudioMultiScriptFonts,
+        size_px: i64
+    ) -> BrowserFlag:
+        var ff = self.find_field
+        val changed = ff.on_pointer_drag(rel_x_px, viewport_w, fonts, size_px)
+        self.find_field = ff
+        if changed: BrowserFlag.On else: BrowserFlag.Off
+
+    me pointer_up_find():
+        var ff = self.find_field
+        ff.on_pointer_up()
+        self.find_field = ff
 
     me step_match(forward: BrowserFlag) -> BrowserCoord:
         val total = self.find_bar.total_matches.value.to_i64()

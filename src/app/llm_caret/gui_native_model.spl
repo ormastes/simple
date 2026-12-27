@@ -1,11 +1,39 @@
 # LLM Caret pure-Simple GUI interaction model.
 #
 # The model is renderer-free: Electron, Simple Web/Metal, and tests can apply
-# the same deterministic keyboard/submission transitions without GPU handles.
+# the same deterministic keyboard/pointer/IME/submission transitions without GPU
+# handles. Backed by StudioTextAreaState with `prompt` kept synchronized with
+# `composer.text` for 100% compatibility with existing callers and tests.
+
+use std.nogc_sync_mut.ui.studio_text_area.{StudioTextAreaState}
+use std.nogc_sync_mut.ui.studio_font_kit.{StudioMultiScriptFonts, studio_resolve_multiscript_fonts}
+use common.ui.key_code.{
+    CANON_BACKSPACE,
+    CANON_ENTER,
+    CANON_END,
+    CANON_HOME,
+    CANON_LEFT,
+    CANON_UP,
+    CANON_RIGHT,
+    CANON_DOWN,
+    CANON_DELETE,
+    CANON_A,
+    CANON_C,
+    CANON_V,
+    CANON_X,
+    CANON_Y,
+    CANON_Z
+}
 
 val CARET_NATIVE_KEY_ENTER: i64 = 13
 val CARET_NATIVE_KEY_BACKSPACE: i64 = 8
 val CARET_NATIVE_PROMPT_MAX: i32 = 80
+val CARET_NATIVE_FONT_PX: i64 = 13
+val CARET_NATIVE_LINE_H: i64 = 18
+
+val CARET_MOD_SHIFT: i64 = 1
+val CARET_MOD_CTRL: i64 = 2
+val CARET_MOD_META: i64 = 8
 
 struct CaretNativeState:
     prompt: text
@@ -14,20 +42,62 @@ struct CaretNativeState:
     status: text
     turn: i32
     focused: bool
+    composer: StudioTextAreaState = StudioTextAreaState.create("", "Message LLM Caret...", true)
+    local_clip: text = ""
 
 struct CaretNativeStep:
     state: CaretNativeState
     submit_prompt: text
+    clipboard_write: text = ""
+
+fn _caret_native_composer_for(prompt: text, focused: bool) -> StudioTextAreaState:
+    var ta = StudioTextAreaState.create(prompt, "Message LLM Caret...", true)
+    ta.focused = focused
+    ta
+
+fn _caret_native_sync_composer(state: CaretNativeState) -> StudioTextAreaState:
+    var ta = state.composer
+    if ta.text != state.prompt and ta.ime_preedit == "":
+        ta.set_text(state.prompt)
+    ta.focused = state.focused
+    ta
+
+fn _caret_native_with_composer(state: CaretNativeState, ta: StudioTextAreaState, clip: text) -> CaretNativeState:
+    CaretNativeState(
+        prompt: ta.text,
+        user: state.user,
+        assistant: state.assistant,
+        status: state.status,
+        turn: state.turn,
+        focused: ta.focused,
+        composer: ta,
+        local_clip: clip
+    )
 
 fn caret_native_state() -> CaretNativeState:
     CaretNativeState(
-        prompt: "", user: "", assistant: "", status: "connected",
-        turn: 0, focused: true)
+        prompt: "",
+        user: "",
+        assistant: "",
+        status: "connected",
+        turn: 0,
+        focused: true,
+        composer: _caret_native_composer_for("", true),
+        local_clip: ""
+    )
 
 fn caret_native_state_with_prompt(prompt: text) -> CaretNativeState:
+    val ta = _caret_native_composer_for(prompt, true)
     CaretNativeState(
-        prompt: prompt, user: "", assistant: "", status: "connected",
-        turn: 0, focused: true)
+        prompt: ta.text,
+        user: "",
+        assistant: "",
+        status: "connected",
+        turn: 0,
+        focused: true,
+        composer: ta,
+        local_clip: ""
+    )
 
 fn _caret_native_key_char(code: i64) -> text:
     val letters = "abcdefghijklmnopqrstuvwxyz"
@@ -42,28 +112,207 @@ fn _caret_native_key_char(code: i64) -> text:
         return " "
     ""
 
-fn _caret_native_with_prompt(state: CaretNativeState, prompt: text) -> CaretNativeState:
-    CaretNativeState(
-        prompt: prompt, user: state.user, assistant: state.assistant,
-        status: state.status, turn: state.turn, focused: true)
+fn caret_native_insert_text(state: CaretNativeState, s: text) -> CaretNativeState:
+    var ta = _caret_native_sync_composer(state)
+    ta.focused = true
+    ta.insert_text(s)
+    _caret_native_with_composer(state, ta, state.local_clip)
+
+fn caret_native_set_ime_preedit(state: CaretNativeState, preedit: text, cursor_start_cp: i64 = 0, cursor_end_cp: i64 = 0) -> CaretNativeState:
+    var ta = _caret_native_sync_composer(state)
+    ta.focused = true
+    ta.set_ime_preedit(preedit, cursor_start_cp, cursor_end_cp)
+    _caret_native_with_composer(state, ta, state.local_clip)
+
+fn caret_native_flush_ime(state: CaretNativeState) -> CaretNativeState:
+    var ta = _caret_native_sync_composer(state)
+    val _flushed = ta.flush_ime_preedit()
+    _caret_native_with_composer(state, ta, state.local_clip)
+
+fn caret_native_blur(state: CaretNativeState) -> CaretNativeState:
+    var ta = _caret_native_sync_composer(state)
+    val _flushed = ta.flush_ime_preedit()
+    ta.on_pointer_up()
+    ta.focused = false
+    _caret_native_with_composer(state, ta, state.local_clip)
+
+fn caret_native_pointer_down(
+    state: CaretNativeState,
+    rel_x_px: i64,
+    rel_y_px: i64,
+    shift_down: bool,
+    now_ms: i64,
+    viewport_w: i64 = 540
+) -> CaretNativeState:
+    var ta = _caret_native_sync_composer(state)
+    val mfonts = studio_resolve_multiscript_fonts()
+    ta.focused = true
+    ta.on_pointer_down(rel_x_px, rel_y_px, shift_down, now_ms, mfonts, CARET_NATIVE_FONT_PX, CARET_NATIVE_LINE_H, viewport_w)
+    _caret_native_with_composer(state, ta, state.local_clip)
+
+fn caret_native_pointer_drag(
+    state: CaretNativeState,
+    rel_x_px: i64,
+    rel_y_px: i64,
+    viewport_w: i64 = 540,
+    viewport_h: i64 = 40
+) -> CaretNativeState:
+    var ta = _caret_native_sync_composer(state)
+    val mfonts = studio_resolve_multiscript_fonts()
+    val _changed = ta.on_pointer_drag(rel_x_px, rel_y_px, viewport_w, viewport_h, mfonts, CARET_NATIVE_FONT_PX, CARET_NATIVE_LINE_H)
+    _caret_native_with_composer(state, ta, state.local_clip)
+
+fn caret_native_pointer_up(state: CaretNativeState) -> CaretNativeState:
+    var ta = _caret_native_sync_composer(state)
+    ta.on_pointer_up()
+    _caret_native_with_composer(state, ta, state.local_clip)
+
+fn caret_native_key_with_mods(state: CaretNativeState, code: i64, mods: i64, clip_in: text = "") -> CaretNativeStep:
+    var ta = _caret_native_sync_composer(state)
+    val shift_down = (mods & CARET_MOD_SHIFT) != 0
+    val primary_accel = (mods & (CARET_MOD_CTRL | CARET_MOD_META)) != 0
+    val mfonts = studio_resolve_multiscript_fonts()
+
+    if code == CARET_NATIVE_KEY_ENTER or code == CANON_ENTER:
+        if shift_down:
+            ta.focused = true
+            ta.insert_newline()
+            return CaretNativeStep(
+                state: _caret_native_with_composer(state, ta, state.local_clip),
+                submit_prompt: ""
+            )
+        val _flushed = ta.flush_ime_preedit()
+        val next_state = _caret_native_with_composer(state, ta, state.local_clip)
+        return CaretNativeStep(state: next_state, submit_prompt: next_state.prompt.trim())
+
+    if code == CARET_NATIVE_KEY_BACKSPACE or code == CANON_BACKSPACE:
+        ta.focused = true
+        if primary_accel:
+            ta.delete_word_back()
+        else:
+            ta.backspace()
+        return CaretNativeStep(
+            state: _caret_native_with_composer(state, ta, state.local_clip),
+            submit_prompt: ""
+        )
+
+    if code == CANON_DELETE:
+        ta.focused = true
+        ta.delete_forward()
+        return CaretNativeStep(
+            state: _caret_native_with_composer(state, ta, state.local_clip),
+            submit_prompt: ""
+        )
+
+    if code == CANON_LEFT:
+        ta.move_visual_left(shift_down, mfonts, CARET_NATIVE_FONT_PX)
+        return CaretNativeStep(
+            state: _caret_native_with_composer(state, ta, state.local_clip),
+            submit_prompt: ""
+        )
+
+    if code == CANON_RIGHT:
+        ta.move_visual_right(shift_down, mfonts, CARET_NATIVE_FONT_PX)
+        return CaretNativeStep(
+            state: _caret_native_with_composer(state, ta, state.local_clip),
+            submit_prompt: ""
+        )
+
+    if code == CANON_UP:
+        ta.move_up(shift_down, mfonts, CARET_NATIVE_FONT_PX)
+        return CaretNativeStep(
+            state: _caret_native_with_composer(state, ta, state.local_clip),
+            submit_prompt: ""
+        )
+
+    if code == CANON_DOWN:
+        ta.move_down(shift_down, mfonts, CARET_NATIVE_FONT_PX)
+        return CaretNativeStep(
+            state: _caret_native_with_composer(state, ta, state.local_clip),
+            submit_prompt: ""
+        )
+
+    if code == CANON_HOME:
+        ta.move_home(shift_down)
+        return CaretNativeStep(
+            state: _caret_native_with_composer(state, ta, state.local_clip),
+            submit_prompt: ""
+        )
+
+    if code == CANON_END:
+        ta.move_end(shift_down)
+        return CaretNativeStep(
+            state: _caret_native_with_composer(state, ta, state.local_clip),
+            submit_prompt: ""
+        )
+
+    if primary_accel:
+        if code == CANON_A:
+            ta.select_all()
+            return CaretNativeStep(
+                state: _caret_native_with_composer(state, ta, state.local_clip),
+                submit_prompt: ""
+            )
+        if code == CANON_C:
+            val copied = ta.copy_selection()
+            val next_clip = if copied != "": copied else: state.local_clip
+            return CaretNativeStep(
+                state: _caret_native_with_composer(state, ta, next_clip),
+                submit_prompt: "",
+                clipboard_write: copied
+            )
+        if code == CANON_X:
+            val cut = ta.cut_selection()
+            val next_clip = if cut != "": cut else: state.local_clip
+            return CaretNativeStep(
+                state: _caret_native_with_composer(state, ta, next_clip),
+                submit_prompt: "",
+                clipboard_write: cut
+            )
+        if code == CANON_V:
+            val clip = if clip_in != "": clip_in else: state.local_clip
+            if clip != "":
+                ta.paste_text(clip)
+            return CaretNativeStep(
+                state: _caret_native_with_composer(state, ta, state.local_clip),
+                submit_prompt: ""
+            )
+        if code == CANON_Z:
+            val _changed = if shift_down: ta.redo() else: ta.undo()
+            return CaretNativeStep(
+                state: _caret_native_with_composer(state, ta, state.local_clip),
+                submit_prompt: ""
+            )
+        if code == CANON_Y:
+            val _changed = ta.redo()
+            return CaretNativeStep(
+                state: _caret_native_with_composer(state, ta, state.local_clip),
+                submit_prompt: ""
+            )
+        return CaretNativeStep(state: state, submit_prompt: "")
+
+    val ch = _caret_native_key_char(code)
+    if ch == "" or (not ta.has_selection() and ta.text.len() >= CARET_NATIVE_PROMPT_MAX):
+        return CaretNativeStep(state: state, submit_prompt: "")
+    ta.focused = true
+    ta.insert_text(ch)
+    CaretNativeStep(
+        state: _caret_native_with_composer(state, ta, state.local_clip),
+        submit_prompt: ""
+    )
 
 fn caret_native_key(state: CaretNativeState, code: i64) -> CaretNativeStep:
-    if code == CARET_NATIVE_KEY_ENTER:
-        val prompt = state.prompt.trim()
-        return CaretNativeStep(state: state, submit_prompt: prompt)
-    if code == CARET_NATIVE_KEY_BACKSPACE:
-        if state.prompt.len() == 0:
-            return CaretNativeStep(state: state, submit_prompt: "")
-        val prompt = state.prompt[0:state.prompt.len() - 1]
-        return CaretNativeStep(state: _caret_native_with_prompt(state, prompt), submit_prompt: "")
-    val ch = _caret_native_key_char(code)
-    if ch == "" or state.prompt.len() >= CARET_NATIVE_PROMPT_MAX:
-        return CaretNativeStep(state: state, submit_prompt: "")
-    CaretNativeStep(
-        state: _caret_native_with_prompt(state, state.prompt + ch),
-        submit_prompt: "")
+    caret_native_key_with_mods(state, code, 0, "")
 
 fn caret_native_apply_response(state: CaretNativeState, prompt: text, response: text) -> CaretNativeState:
+    val ta = _caret_native_composer_for("", true)
     CaretNativeState(
-        prompt: "", user: prompt, assistant: response, status: "connected",
-        turn: state.turn + 1, focused: true)
+        prompt: "",
+        user: prompt,
+        assistant: response,
+        status: "connected",
+        turn: state.turn + 1,
+        focused: true,
+        composer: ta,
+        local_clip: state.local_clip
+    )

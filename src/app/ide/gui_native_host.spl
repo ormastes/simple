@@ -1,33 +1,63 @@
+# reason: Native GUI window host event/IME/pixel coordinates match GuiRenderer SFFI scalar ABI
+#![allow(primitive_api)]
 # Simple IDE Native OS Window Host (Engine2D + GuiRenderer, zero Electron).
 #
 # Opens a real OS window via nogc_sync_mut.ui.gui_renderer.GuiRenderer,
 # renders frames via a retained app.editor.ide_gui_frame.IdeGuiFrameEngine,
-# handles local mouse/key input, and exposes an optional non-blocking
-# --ui-access-port TCP control API (/api/test/ready, /api/test/ui/*).
+# handles local mouse/key/IME/drag/clipboard input, and exposes an optional
+# non-blocking --ui-access-port TCP control API (/api/test/ready, /api/test/ui/*).
 
 use std.editor.core.session.{EditSession}
+use std.editor.buffer.buffer.{EditorBuffer}
 use app.editor.commands.{editor_dispatch, editor_cmd, editor_cmd_with}
 use app.editor.gui_shell_render.{IdeGuiFrame}
-use app.editor.ide_gui_frame.{IdeGuiFrameEngine}
+use app.editor.ide_gui_frame.{IdeGuiFrameEngine, IdeGuiOverlay}
+use nogc_sync_mut.ui.studio_text_buffer.{
+    StudioTextBuffer,
+    stb_clamp,
+    stb_cp_len,
+    stb_sanitize_single_line,
+    stb_normalize_newlines
+}
 use nogc_sync_mut.ui.gui_renderer.{
     GuiRenderer,
+    GuiWindowEvent,
     GUI_EVT_NONE,
     GUI_EVT_CLOSE,
+    GUI_EVT_UNFOCUSED,
     GUI_EVT_KEYBOARD,
     GUI_EVT_TEXT_INPUT,
-    GUI_EVT_MOUSE_BUTTON
+    GUI_EVT_IME_PREEDIT,
+    GUI_EVT_MOUSE_BUTTON,
+    GUI_EVT_MOUSE_MOVED,
+    GUI_EVT_INPUT_OVERFLOW,
+    GUI_IME_PURPOSE_NORMAL,
+    gui_ime_preedit_cp_range
 }
 use common.ui.key_code.{
     winit_keycode_to_canon,
     CANON_BACKSPACE,
+    CANON_TAB,
     CANON_ENTER,
+    CANON_SHIFT,
+    CANON_CTRL,
+    CANON_META,
+    CANON_ESCAPE,
+    CANON_END,
+    CANON_HOME,
     CANON_LEFT,
     CANON_UP,
     CANON_RIGHT,
-    CANON_DOWN
+    CANON_DOWN,
+    CANON_DELETE,
+    CANON_A,
+    CANON_C,
+    CANON_V,
+    CANON_X,
+    CANON_Y,
+    CANON_Z
 }
 use app.ui.native_gui_control.{
-    argb_u32_to_xrgb_i64,
     save_argb_png,
     native_http_read_request,
     native_http_write_json,
@@ -65,6 +95,24 @@ val IDE_TAB_H: i64 = 36
 val IDE_GUTTER_W: i64 = 52
 val IDE_LINE_STEP: i64 = 24
 val IDE_STATUS_H: i64 = 26
+val IDE_CHAR_W: i64 = 8
+
+val IDE_SEARCH_X: i64 = 56
+val IDE_SEARCH_Y: i64 = 44
+val IDE_SEARCH_W: i64 = 188
+val IDE_SEARCH_H: i64 = 28
+val IDE_UNDO_MAX: i64 = 64
+
+struct IdeEditorSnapshot:
+    doc_index: i64
+    text: text
+    cursor_row: i64
+    cursor_col: i64
+
+struct IdeSearchSnapshot:
+    query: text
+    cursor: i64
+    sel_anchor: i64
 
 # reason: native IDE host state shared with system spec
 @allow(primitive_api)
@@ -78,9 +126,473 @@ pub struct IdeNativeState:
     running: bool
     last_hit: text
     render_count: i64
+    focused_target: text = "editor"
+    ime_preedit: text = ""
+    ime_cursor_start: i64 = 0
+    ime_cursor_end: i64 = 0
+    ime_allowed: bool = true
+    ime_purpose: i64 = GUI_IME_PURPOSE_NORMAL
+    ime_cursor_x: i64 = 0
+    ime_cursor_y: i64 = 0
+    ime_cursor_w: i64 = 2
+    ime_cursor_h: i64 = 24
+    editor_dragging: bool = false
+    sel_anchor_row: i64 = 0
+    sel_anchor_col: i64 = 0
+    search_query: text = ""
+    search_cursor: i64 = 0
+    search_sel_anchor: i64 = 0
+    search_dragging: bool = false
+    shift_held: bool = false
+    ctrl_held: bool = false
+    meta_held: bool = false
+    suppress_next_text: text = ""
+    clipboard_cache: text = ""
+    editor_undo_stack: [IdeEditorSnapshot] = []
+    editor_redo_stack: [IdeEditorSnapshot] = []
+    search_undo_stack: [IdeSearchSnapshot] = []
+    search_redo_stack: [IdeSearchSnapshot] = []
 
 fn _ide_rect_hit(x: i64, y: i64, rx: i64, ry: i64, rw: i64, rh: i64) -> bool:
     x >= rx and x < rx + rw and y >= ry and y < ry + rh
+
+fn _ide_ordered_pair(r0: i64, c0: i64, r1: i64, c1: i64) -> (i64, i64, i64, i64):
+    if r0 < r1 or (r0 == r1 and c0 <= c1):
+        (r0, c0, r1, c1)
+    else:
+        (r1, c1, r0, c0)
+
+fn _ide_buffer_set_content_and_cursor(mut buf: EditorBuffer, new_text: text, row: i64, col: i64):
+    buf.replace_content(new_text)
+    val stb = StudioTextBuffer.create(new_text)
+    val max_r = stb.line_count() - 1
+    val clamped_r = stb_clamp(row, 0, if max_r >= 0: max_r else: 0)
+    val line_cps = stb_cp_len(stb.line_text(clamped_r))
+    buf.cursor_row = clamped_r
+    buf.cursor_col = stb_clamp(col, 0, line_cps)
+    buf.dirty = true
+
+fn _ide_buffer_selection_cps(buf: EditorBuffer, stb: StudioTextBuffer) -> (i64, i64):
+    if not buf.has_active_selection_range():
+        val c = stb.cp_for_line_col(buf.cursor_row, buf.cursor_col)
+        return (c, c)
+    val sel = buf.selection_range
+    val p0 = stb.cp_for_line_col(sel.start_row, sel.start_col)
+    val p1 = stb.cp_for_line_col(sel.end_row, sel.end_col)
+    if p0 <= p1: (p0, p1) else: (p1, p0)
+
+fn _ide_buffer_selected_text(buf: EditorBuffer) -> text:
+    if not buf.has_active_selection_range():
+        return ""
+    val stb = StudioTextBuffer.create(buf.to_text())
+    val rng = _ide_buffer_selection_cps(buf, stb)
+    if rng.1 <= rng.0:
+        return ""
+    stb.slice_cp(rng.0, rng.1)
+
+fn _ide_buffer_replace_selection_or_insert(mut buf: EditorBuffer, replacement: text):
+    val norm = stb_normalize_newlines(replacement)
+    var stb = StudioTextBuffer.create(buf.to_text())
+    val rng = _ide_buffer_selection_cps(buf, stb)
+    buf.push_undo_snapshot()
+    val after_cp = stb.replace_cp_range(rng.0, rng.1, norm)
+    val lc = stb.line_col_for_cp(after_cp)
+    buf.clear_selection_range()
+    _ide_buffer_set_content_and_cursor(buf, stb.text, lc.0, lc.1)
+
+fn _ide_buffer_backspace(mut buf: EditorBuffer):
+    var stb = StudioTextBuffer.create(buf.to_text())
+    if buf.has_active_selection_range():
+        val rng = _ide_buffer_selection_cps(buf, stb)
+        if rng.1 > rng.0:
+            buf.push_undo_snapshot()
+            val after_cp = stb.replace_cp_range(rng.0, rng.1, "")
+            val lc = stb.line_col_for_cp(after_cp)
+            buf.clear_selection_range()
+            _ide_buffer_set_content_and_cursor(buf, stb.text, lc.0, lc.1)
+            return
+        buf.clear_selection_range()
+    val cur_cp = stb.cp_for_line_col(buf.cursor_row, buf.cursor_col)
+    if cur_cp <= 0:
+        return
+    val prev_cp = stb.prev_grapheme_cp(cur_cp)
+    buf.push_undo_snapshot()
+    val after_cp = stb.replace_cp_range(prev_cp, cur_cp, "")
+    val lc = stb.line_col_for_cp(after_cp)
+    _ide_buffer_set_content_and_cursor(buf, stb.text, lc.0, lc.1)
+
+fn _ide_buffer_delete_forward(mut buf: EditorBuffer):
+    var stb = StudioTextBuffer.create(buf.to_text())
+    if buf.has_active_selection_range():
+        val rng = _ide_buffer_selection_cps(buf, stb)
+        if rng.1 > rng.0:
+            buf.push_undo_snapshot()
+            val after_cp = stb.replace_cp_range(rng.0, rng.1, "")
+            val lc = stb.line_col_for_cp(after_cp)
+            buf.clear_selection_range()
+            _ide_buffer_set_content_and_cursor(buf, stb.text, lc.0, lc.1)
+            return
+        buf.clear_selection_range()
+    val cur_cp = stb.cp_for_line_col(buf.cursor_row, buf.cursor_col)
+    if cur_cp >= stb.codepoint_len():
+        return
+    val next_cp = stb.next_grapheme_cp(cur_cp)
+    buf.push_undo_snapshot()
+    val after_cp = stb.replace_cp_range(cur_cp, next_cp, "")
+    val lc = stb.line_col_for_cp(after_cp)
+    _ide_buffer_set_content_and_cursor(buf, stb.text, lc.0, lc.1)
+
+fn _ide_trim_editor_stack(stack: [IdeEditorSnapshot]) -> [IdeEditorSnapshot]:
+    val n = stack.len()
+    if n < IDE_UNDO_MAX:
+        return stack
+    val drop = n - IDE_UNDO_MAX + 1
+    var out: [IdeEditorSnapshot] = []
+    var i = drop
+    while i < n:
+        out.push(stack[i])
+        i = i + 1
+    out
+
+fn _ide_remove_editor_at(stack: [IdeEditorSnapshot], idx: i64) -> [IdeEditorSnapshot]:
+    var out: [IdeEditorSnapshot] = []
+    var i: i64 = 0
+    while i < stack.len():
+        if i != idx:
+            out.push(stack[i])
+        i = i + 1
+    out
+
+fn _ide_find_last_editor_entry(stack: [IdeEditorSnapshot], doc_index: i64) -> i64:
+    var i = stack.len() - 1
+    while i >= 0:
+        if stack[i].doc_index == doc_index:
+            return i
+        i = i - 1
+    -1
+
+fn _ide_trim_search_stack(stack: [IdeSearchSnapshot]) -> [IdeSearchSnapshot]:
+    val n = stack.len()
+    if n < IDE_UNDO_MAX:
+        return stack
+    val drop = n - IDE_UNDO_MAX + 1
+    var out: [IdeSearchSnapshot] = []
+    var i = drop
+    while i < n:
+        out.push(stack[i])
+        i = i + 1
+    out
+
+fn _ide_pop_search_stack(stack: [IdeSearchSnapshot]) -> [IdeSearchSnapshot]:
+    val n = stack.len()
+    if n <= 1:
+        return []
+    var out: [IdeSearchSnapshot] = []
+    var i: i64 = 0
+    while i < n - 1:
+        out.push(stack[i])
+        i = i + 1
+    out
+
+fn _ide_push_editor_undo(state: IdeNativeState) -> IdeNativeState:
+    var s = state
+    val buf = s.session.active_buffer()
+    var ustack = _ide_trim_editor_stack(s.editor_undo_stack)
+    ustack.push(IdeEditorSnapshot(
+        doc_index: s.session.active_index,
+        text: buf.to_text(),
+        cursor_row: buf.cursor_row,
+        cursor_col: buf.cursor_col
+    ))
+    s.editor_undo_stack = ustack
+    s.editor_redo_stack = []
+    s
+
+fn _ide_editor_undo(state: IdeNativeState) -> (IdeNativeState, bool):
+    var s = state
+    val cur_doc = s.session.active_index
+    val idx = _ide_find_last_editor_entry(s.editor_undo_stack, cur_doc)
+    if idx < 0:
+        var buf_fb = s.session.active_buffer()
+        if not buf_fb.undo_available:
+            return (s, false)
+        var rstack_fb = _ide_trim_editor_stack(s.editor_redo_stack)
+        rstack_fb.push(IdeEditorSnapshot(
+            doc_index: cur_doc,
+            text: buf_fb.to_text(),
+            cursor_row: buf_fb.cursor_row,
+            cursor_col: buf_fb.cursor_col
+        ))
+        s.editor_redo_stack = rstack_fb
+        buf_fb.undo()
+        s.sel_anchor_row = buf_fb.cursor_row
+        s.sel_anchor_col = buf_fb.cursor_col
+        s.session.update_active_buffer(buf_fb)
+        return (s, true)
+    val entry = s.editor_undo_stack[idx]
+    s.editor_undo_stack = _ide_remove_editor_at(s.editor_undo_stack, idx)
+    var buf = s.session.active_buffer()
+    var rstack = _ide_trim_editor_stack(s.editor_redo_stack)
+    rstack.push(IdeEditorSnapshot(
+        doc_index: cur_doc,
+        text: buf.to_text(),
+        cursor_row: buf.cursor_row,
+        cursor_col: buf.cursor_col
+    ))
+    s.editor_redo_stack = rstack
+    buf.clear_selection_range()
+    _ide_buffer_set_content_and_cursor(buf, entry.text, entry.cursor_row, entry.cursor_col)
+    s.sel_anchor_row = buf.cursor_row
+    s.sel_anchor_col = buf.cursor_col
+    s.session.update_active_buffer(buf)
+    (s, true)
+
+fn _ide_editor_redo(state: IdeNativeState) -> (IdeNativeState, bool):
+    var s = state
+    val cur_doc = s.session.active_index
+    val idx = _ide_find_last_editor_entry(s.editor_redo_stack, cur_doc)
+    if idx < 0:
+        return (s, false)
+    val entry = s.editor_redo_stack[idx]
+    s.editor_redo_stack = _ide_remove_editor_at(s.editor_redo_stack, idx)
+    var buf = s.session.active_buffer()
+    var ustack = _ide_trim_editor_stack(s.editor_undo_stack)
+    ustack.push(IdeEditorSnapshot(
+        doc_index: cur_doc,
+        text: buf.to_text(),
+        cursor_row: buf.cursor_row,
+        cursor_col: buf.cursor_col
+    ))
+    s.editor_undo_stack = ustack
+    buf.clear_selection_range()
+    _ide_buffer_set_content_and_cursor(buf, entry.text, entry.cursor_row, entry.cursor_col)
+    s.sel_anchor_row = buf.cursor_row
+    s.sel_anchor_col = buf.cursor_col
+    s.session.update_active_buffer(buf)
+    (s, true)
+
+fn _ide_push_search_undo(state: IdeNativeState) -> IdeNativeState:
+    var s = state
+    var ustack = _ide_trim_search_stack(s.search_undo_stack)
+    ustack.push(IdeSearchSnapshot(
+        query: s.search_query,
+        cursor: s.search_cursor,
+        sel_anchor: s.search_sel_anchor
+    ))
+    s.search_undo_stack = ustack
+    s.search_redo_stack = []
+    s
+
+fn _ide_search_undo(state: IdeNativeState) -> (IdeNativeState, bool):
+    var s = state
+    val n = s.search_undo_stack.len()
+    if n == 0:
+        return (s, false)
+    val entry = s.search_undo_stack[n - 1]
+    s.search_undo_stack = _ide_pop_search_stack(s.search_undo_stack)
+    var rstack = _ide_trim_search_stack(s.search_redo_stack)
+    rstack.push(IdeSearchSnapshot(
+        query: s.search_query,
+        cursor: s.search_cursor,
+        sel_anchor: s.search_sel_anchor
+    ))
+    s.search_redo_stack = rstack
+    val total = stb_cp_len(entry.query)
+    s.search_query = entry.query
+    s.search_cursor = stb_clamp(entry.cursor, 0, total)
+    s.search_sel_anchor = stb_clamp(entry.sel_anchor, 0, total)
+    (s, true)
+
+fn _ide_search_redo(state: IdeNativeState) -> (IdeNativeState, bool):
+    var s = state
+    val n = s.search_redo_stack.len()
+    if n == 0:
+        return (s, false)
+    val entry = s.search_redo_stack[n - 1]
+    s.search_redo_stack = _ide_pop_search_stack(s.search_redo_stack)
+    var ustack = _ide_trim_search_stack(s.search_undo_stack)
+    ustack.push(IdeSearchSnapshot(
+        query: s.search_query,
+        cursor: s.search_cursor,
+        sel_anchor: s.search_sel_anchor
+    ))
+    s.search_undo_stack = ustack
+    val total = stb_cp_len(entry.query)
+    s.search_query = entry.query
+    s.search_cursor = stb_clamp(entry.cursor, 0, total)
+    s.search_sel_anchor = stb_clamp(entry.sel_anchor, 0, total)
+    (s, true)
+
+fn _ide_state_editor_replace(state: IdeNativeState, replacement: text) -> IdeNativeState:
+    var s = _ide_push_editor_undo(state)
+    var buf = s.session.active_buffer()
+    _ide_buffer_replace_selection_or_insert(buf, replacement)
+    s.sel_anchor_row = buf.cursor_row
+    s.sel_anchor_col = buf.cursor_col
+    s.session.update_active_buffer(buf)
+    s
+
+fn _ide_state_editor_backspace(state: IdeNativeState) -> IdeNativeState:
+    var s = state
+    val before_buf = s.session.active_buffer()
+    val stb_check = StudioTextBuffer.create(before_buf.to_text())
+    val has_sel = before_buf.has_active_selection_range()
+    val cur_cp = stb_check.cp_for_line_col(before_buf.cursor_row, before_buf.cursor_col)
+    if has_sel:
+        val rng = _ide_buffer_selection_cps(before_buf, stb_check)
+        if rng.1 > rng.0:
+            s = _ide_push_editor_undo(s)
+    elif cur_cp > 0:
+        s = _ide_push_editor_undo(s)
+    var buf = s.session.active_buffer()
+    _ide_buffer_backspace(buf)
+    s.sel_anchor_row = buf.cursor_row
+    s.sel_anchor_col = buf.cursor_col
+    s.session.update_active_buffer(buf)
+    s
+
+fn _ide_state_editor_delete_forward(state: IdeNativeState) -> IdeNativeState:
+    var s = state
+    val before_buf = s.session.active_buffer()
+    val stb_check = StudioTextBuffer.create(before_buf.to_text())
+    val has_sel = before_buf.has_active_selection_range()
+    val cur_cp = stb_check.cp_for_line_col(before_buf.cursor_row, before_buf.cursor_col)
+    if has_sel:
+        val rng = _ide_buffer_selection_cps(before_buf, stb_check)
+        if rng.1 > rng.0:
+            s = _ide_push_editor_undo(s)
+    elif cur_cp < stb_check.codepoint_len():
+        s = _ide_push_editor_undo(s)
+    var buf = s.session.active_buffer()
+    _ide_buffer_delete_forward(buf)
+    s.sel_anchor_row = buf.cursor_row
+    s.sel_anchor_col = buf.cursor_col
+    s.session.update_active_buffer(buf)
+    s
+
+fn _ide_search_sel_range(state: IdeNativeState) -> (i64, i64):
+    val total = stb_cp_len(state.search_query)
+    val a = stb_clamp(state.search_sel_anchor, 0, total)
+    val b = stb_clamp(state.search_cursor, 0, total)
+    if a <= b: (a, b) else: (b, a)
+
+fn _ide_search_replace_selection_or_insert(state: IdeNativeState, replacement: text) -> IdeNativeState:
+    var s = _ide_push_search_undo(state)
+    val clean = stb_sanitize_single_line(replacement)
+    var stb = StudioTextBuffer.create(s.search_query)
+    val rng = _ide_search_sel_range(s)
+    val after_cp = stb.replace_cp_range(rng.0, rng.1, clean)
+    s.search_query = stb.text
+    s.search_cursor = after_cp
+    s.search_sel_anchor = after_cp
+    s
+
+fn _ide_search_backspace(state: IdeNativeState) -> IdeNativeState:
+    var s = state
+    var stb = StudioTextBuffer.create(s.search_query)
+    val rng = _ide_search_sel_range(s)
+    if rng.1 > rng.0:
+        s = _ide_push_search_undo(s)
+        val after_cp = stb.replace_cp_range(rng.0, rng.1, "")
+        s.search_query = stb.text
+        s.search_cursor = after_cp
+        s.search_sel_anchor = after_cp
+        return s
+    val cur = stb_clamp(s.search_cursor, 0, stb.codepoint_len())
+    if cur <= 0:
+        return s
+    s = _ide_push_search_undo(s)
+    val prev_cp = stb.prev_grapheme_cp(cur)
+    val after_cp = stb.replace_cp_range(prev_cp, cur, "")
+    s.search_query = stb.text
+    s.search_cursor = after_cp
+    s.search_sel_anchor = after_cp
+    s
+
+fn _ide_search_delete_forward(state: IdeNativeState) -> IdeNativeState:
+    var s = state
+    var stb = StudioTextBuffer.create(s.search_query)
+    val rng = _ide_search_sel_range(s)
+    if rng.1 > rng.0:
+        s = _ide_push_search_undo(s)
+        val after_cp = stb.replace_cp_range(rng.0, rng.1, "")
+        s.search_query = stb.text
+        s.search_cursor = after_cp
+        s.search_sel_anchor = after_cp
+        return s
+    val cur = stb_clamp(s.search_cursor, 0, stb.codepoint_len())
+    if cur >= stb.codepoint_len():
+        return s
+    s = _ide_push_search_undo(s)
+    val next_cp = stb.next_grapheme_cp(cur)
+    val after_cp = stb.replace_cp_range(cur, next_cp, "")
+    s.search_query = stb.text
+    s.search_cursor = after_cp
+    s.search_sel_anchor = after_cp
+    s
+
+fn _ide_build_overlay(state: IdeNativeState) -> IdeGuiOverlay:
+    val srng = _ide_search_sel_range(state)
+    IdeGuiOverlay(
+        focused_target: state.focused_target,
+        ime_preedit: state.ime_preedit,
+        ime_cursor_start: state.ime_cursor_start,
+        ime_cursor_end: state.ime_cursor_end,
+        search_query: state.search_query,
+        search_cursor: state.search_cursor,
+        search_sel_start: srng.0,
+        search_sel_end: srng.1
+    )
+
+# reason: computes exact physical-pixel IME cursor anchor rect (x, y, w, h) for active IDE input
+@allow(primitive_api)
+pub fn ide_native_ime_cursor_area(state: IdeNativeState) -> (i64, i64, i64, i64):
+    val pre_adv = if state.ime_preedit != "":
+        val pc = stb_cp_len(state.ime_preedit)
+        val ce = if state.ime_cursor_end > 0: stb_clamp(state.ime_cursor_end, 0, pc) else: pc
+        ce * IDE_CHAR_W
+    else:
+        0
+    if state.focused_target == "search":
+        val raw_x = IDE_SEARCH_X + 8 + state.search_cursor * IDE_CHAR_W + pre_adv
+        val cx = stb_clamp(raw_x, IDE_SEARCH_X + 4, IDE_SEARCH_X + IDE_SEARCH_W - 4)
+        return (cx, IDE_SEARCH_Y + 4, 2, IDE_SEARCH_H - 8)
+    val buf = state.session.active_buffer()
+    val ed_left = IDE_MAIN_X + IDE_GUTTER_W + 14
+    val ed_right = IDE_WIN_W.to_i64() - 12
+    val ed_top = IDE_TAB_H + 14
+    val ed_bottom = IDE_WIN_H.to_i64() - IDE_STATUS_H - IDE_LINE_STEP
+    val raw_x = ed_left + buf.cursor_col * IDE_CHAR_W + pre_adv
+    val raw_y = ed_top + buf.cursor_row * IDE_LINE_STEP
+    val cx = stb_clamp(raw_x, ed_left, ed_right)
+    val cy = stb_clamp(raw_y, ed_top, ed_bottom)
+    (cx, cy, 2, IDE_LINE_STEP)
+
+fn _ide_with_ime_cursor_area(state: IdeNativeState) -> IdeNativeState:
+    var s = state
+    val area = ide_native_ime_cursor_area(s)
+    s.ime_cursor_x = area.0
+    s.ime_cursor_y = area.1
+    s.ime_cursor_w = area.2
+    s.ime_cursor_h = area.3
+    s.ime_allowed = s.focused_target != "none"
+    s.ime_purpose = GUI_IME_PURPOSE_NORMAL
+    s
+
+fn _ide_canvas_pos_for_xy(buf: EditorBuffer, x: i64, y: i64) -> (i64, i64):
+    val stb = StudioTextBuffer.create(buf.to_text())
+    val max_r = stb.line_count() - 1
+    var row = (y - (IDE_TAB_H + 11)) / IDE_LINE_STEP
+    row = stb_clamp(row, 0, if max_r >= 0: max_r else: 0)
+    val line_cps = stb_cp_len(stb.line_text(row))
+    var col = (x - (IDE_MAIN_X + IDE_GUTTER_W + 14) + IDE_CHAR_W / 2) / IDE_CHAR_W
+    col = stb_clamp(col, 0, line_cps)
+    (row, col)
+
+fn _ide_search_col_for_x(query: text, x: i64) -> i64:
+    val total = stb_cp_len(query)
+    val raw = (x - (IDE_SEARCH_X + 8) + IDE_CHAR_W / 2) / IDE_CHAR_W
+    stb_clamp(raw, 0, total)
 
 pub fn ide_native_state_new(session: EditSession, profile: text, backend: text) -> IdeNativeState:
     var s = session
@@ -89,8 +601,9 @@ pub fn ide_native_state_new(session: EditSession, profile: text, backend: text) 
     val prof = if profile != "": profile else: "editor"
     val bkd = if backend != "": backend else: "software"
     var frame_engine = IdeGuiFrameEngine.empty()
-    val frame = frame_engine.render(s, prof, IDE_WIN_W, IDE_WIN_H, bkd)
-    IdeNativeState(
+    val overlay = IdeGuiOverlay.empty()
+    val frame = frame_engine.render_with_overlay(s, prof, IDE_WIN_W, IDE_WIN_H, bkd, overlay)
+    val init_state = IdeNativeState(
         session: s,
         profile: prof,
         backend: bkd,
@@ -98,22 +611,21 @@ pub fn ide_native_state_new(session: EditSession, profile: text, backend: text) 
         frame_engine: frame_engine,
         running: true,
         last_hit: "",
-        render_count: 1
+        render_count: 1,
+        focused_target: if prof == "search": "search" else: "editor"
     )
+    _ide_with_ime_cursor_area(init_state)
 
 pub fn ide_native_rerender(state: IdeNativeState) -> IdeNativeState:
-    var frame_engine = state.frame_engine
-    val frame = frame_engine.render(state.session, state.profile, IDE_WIN_W, IDE_WIN_H, state.backend)
-    IdeNativeState(
-        session: state.session,
-        profile: state.profile,
-        backend: state.backend,
-        last_frame: frame,
-        frame_engine: frame_engine,
-        running: state.running,
-        last_hit: state.last_hit,
-        render_count: state.render_count + 1
-    )
+    val synced = _ide_with_ime_cursor_area(state)
+    var frame_engine = synced.frame_engine
+    val overlay = _ide_build_overlay(synced)
+    val frame = frame_engine.render_with_overlay(synced.session, synced.profile, IDE_WIN_W, IDE_WIN_H, synced.backend, overlay)
+    var out = synced
+    out.last_frame = frame
+    out.frame_engine = frame_engine
+    out.render_count = synced.render_count + 1
+    out
 
 # reason: backend request, SIMPLE_GUI_AUTO_GPU value and platform are the CLI/env text forms
 @allow(primitive_api)
@@ -168,31 +680,95 @@ pub fn ide_native_upgrade_backend(state: IdeNativeState, lane: text) -> IdeNativ
     # The engine owner releases the refused engine on the backend change.
     ide_native_host_adopt(upgraded, ide_native_rerender(fallback))
 
-# reason: coordinate hit-test entrypoint used by host loop and system spec
+pub fn ide_native_selected_text(state: IdeNativeState) -> text:
+    if state.focused_target == "search":
+        val rng = _ide_search_sel_range(state)
+        if rng.1 <= rng.0:
+            return ""
+        val stb = StudioTextBuffer.create(state.search_query)
+        return stb.slice_cp(rng.0, rng.1)
+    _ide_buffer_selected_text(state.session.active_buffer())
+
+# reason: updates inline IME preedit string & codepoint cursor range and refreshes frame
 @allow(primitive_api)
-pub fn ide_native_click(state: IdeNativeState, x: i64, y: i64) -> (IdeNativeState, text):
+pub fn ide_native_set_ime_preedit(state: IdeNativeState, preedit: text, byte_start: i64, byte_end: i64) -> IdeNativeState:
+    if state.focused_target == "none":
+        return state
     var s = state
+    s.suppress_next_text = ""
+    val cp_rng = gui_ime_preedit_cp_range(preedit, byte_start, byte_end)
+    val plen = stb_cp_len(preedit)
+    val cs = if cp_rng.0 < 0: 0 else: stb_clamp(cp_rng.0, 0, plen)
+    val ce = if cp_rng.1 < 0: plen else: stb_clamp(cp_rng.1, cs, plen)
+    s.ime_preedit = preedit
+    s.ime_cursor_start = cs
+    s.ime_cursor_end = ce
+    ide_native_rerender(s)
+
+fn _ide_flush_ime_no_render(state: IdeNativeState) -> (IdeNativeState, bool):
+    if state.ime_preedit == "":
+        return (state, false)
+    var s = state
+    val committed = s.ime_preedit
+    s.ime_preedit = ""
+    s.ime_cursor_start = 0
+    s.ime_cursor_end = 0
+    if s.focused_target == "search":
+        s = _ide_search_replace_selection_or_insert(s, committed)
+    elif s.focused_target != "none":
+        s = _ide_state_editor_replace(s, committed)
+    (_ide_with_ime_cursor_area(s), true)
+
+pub fn ide_native_flush_ime_preedit(state: IdeNativeState) -> (IdeNativeState, bool):
+    val res = _ide_flush_ime_no_render(state)
+    if not res.1:
+        return (state, false)
+    (ide_native_rerender(res.0), true)
+
+# reason: coordinate hit-test entrypoint with drag-selection & Shift-extend support
+@allow(primitive_api)
+pub fn ide_native_mouse_down(state: IdeNativeState, x: i64, y: i64, shift_down: bool) -> (IdeNativeState, text):
+    val flushed = _ide_flush_ime_no_render(state)
+    var s = flushed.0
+    s.suppress_next_text = ""
+    s.editor_dragging = false
+    s.search_dragging = false
     var hit = ""
 
     # Activity bar buttons
     if _ide_rect_hit(x, y, 8, 12, 30, 28):
         s.profile = "editor"
+        s.focused_target = "editor"
         hit = "activity_explorer"
     elif _ide_rect_hit(x, y, 8, 50, 30, 28):
         s.profile = "search"
+        s.focused_target = "search"
         hit = "activity_search"
     elif _ide_rect_hit(x, y, 8, 88, 30, 28):
         s.profile = "caret"
+        s.focused_target = "none"
         hit = "activity_caret"
+
+    # Search input box (when search profile is active)
+    if hit == "" and s.profile == "search" and _ide_rect_hit(x, y, IDE_SEARCH_X, IDE_SEARCH_Y, IDE_SEARCH_W, IDE_SEARCH_H):
+        s.focused_target = "search"
+        val col = _ide_search_col_for_x(s.search_query, x)
+        s.search_cursor = col
+        if not shift_down:
+            s.search_sel_anchor = col
+        s.search_dragging = true
+        hit = "search_input"
 
     # Explorer sidebar items
     if hit == "":
+        val list_top = if s.profile == "search": IDE_TAB_H + 41 else: IDE_TAB_H + 7
         val max_items = if s.session.documents.len() < 16: s.session.documents.len() else: 16
         var i: i64 = 0
         while i < max_items:
-            val ry = IDE_TAB_H + 7 + i * 28
+            val ry = list_top + i * 28
             if _ide_rect_hit(x, y, IDE_ACT_W + 8, ry, IDE_SIDE_W - 16, 24):
                 s.session.switch_to_index(i)
+                s.focused_target = "editor"
                 hit = "explorer_item_" + i.to_text()
                 break
             i = i + 1
@@ -205,48 +781,200 @@ pub fn ide_native_click(state: IdeNativeState, x: i64, y: i64) -> (IdeNativeStat
             val tx = IDE_MAIN_X + ti * 188
             if _ide_rect_hit(x, y, tx, 0, 188, IDE_TAB_H):
                 s.session.switch_to_index(ti)
+                s.focused_target = "editor"
                 hit = "tab_" + ti.to_text()
                 break
             ti = ti + 1
 
     # Main editor canvas
     if hit == "" and _ide_rect_hit(x, y, IDE_MAIN_X + IDE_GUTTER_W, IDE_TAB_H, 960 - IDE_MAIN_X - IDE_GUTTER_W, 600 - IDE_TAB_H - IDE_STATUS_H):
-        var row = (y - (IDE_TAB_H + 11)) / IDE_LINE_STEP
-        if row < 0:
-            row = 0
-        var col = (x - (IDE_MAIN_X + IDE_GUTTER_W + 14)) / 8
-        if col < 0:
-            col = 0
+        s.focused_target = "editor"
         var buf = s.session.active_buffer()
-        buf.move_cursor(row, col)
+        val pos = _ide_canvas_pos_for_xy(buf, x, y)
+        val row = pos.0
+        val col = pos.1
+        buf.cursor_row = row
+        buf.cursor_col = col
+        if shift_down:
+            val ord = _ide_ordered_pair(s.sel_anchor_row, s.sel_anchor_col, row, col)
+            if ord.0 != ord.2 or ord.1 != ord.3:
+                buf.set_selection_range(ord.0, ord.1, ord.2, ord.3)
+            else:
+                buf.clear_selection_range()
+        else:
+            s.sel_anchor_row = row
+            s.sel_anchor_col = col
+            buf.clear_selection_range()
         s.session.update_active_buffer(buf)
+        s.editor_dragging = true
         hit = "editor_canvas"
 
     if hit == "":
+        s.focused_target = "none"
         hit = "background"
 
     s.last_hit = hit
     s = ide_native_rerender(s)
     (s, hit)
 
-pub fn ide_native_type(state: IdeNativeState, input_text: text) -> IdeNativeState:
+# reason: coordinate hit-test entrypoint used by host loop and system spec
+@allow(primitive_api)
+pub fn ide_native_click(state: IdeNativeState, x: i64, y: i64) -> (IdeNativeState, text):
+    val res = ide_native_mouse_down(state, x, y, false)
+    var s = res.0
+    s.editor_dragging = false
+    s.search_dragging = false
+    (s, res.1)
+
+# reason: extends drag selection while left pointer button is held
+@allow(primitive_api)
+pub fn ide_native_mouse_move(state: IdeNativeState, x: i64, y: i64) -> (IdeNativeState, bool):
+    if state.search_dragging:
+        var s = state
+        val col = _ide_search_col_for_x(s.search_query, x)
+        if col == s.search_cursor:
+            return (s, false)
+        s.search_cursor = col
+        return (ide_native_rerender(s), true)
+    if state.editor_dragging:
+        var s = state
+        var buf = s.session.active_buffer()
+        val pos = _ide_canvas_pos_for_xy(buf, x, y)
+        val row = pos.0
+        val col = pos.1
+        if row == buf.cursor_row and col == buf.cursor_col and buf.has_active_selection_range():
+            return (s, false)
+        buf.cursor_row = row
+        buf.cursor_col = col
+        val ord = _ide_ordered_pair(s.sel_anchor_row, s.sel_anchor_col, row, col)
+        if ord.0 != ord.2 or ord.1 != ord.3:
+            buf.set_selection_range(ord.0, ord.1, ord.2, ord.3)
+        else:
+            buf.clear_selection_range()
+        s.session.update_active_buffer(buf)
+        return (ide_native_rerender(s), true)
+    (state, false)
+
+pub fn ide_native_mouse_up(state: IdeNativeState) -> (IdeNativeState, bool):
+    if not state.editor_dragging and not state.search_dragging:
+        return (state, false)
+    var s = state
+    s.editor_dragging = false
+    s.search_dragging = false
+    (s, true)
+
+pub fn ide_native_blur(state: IdeNativeState) -> IdeNativeState:
+    val flushed = _ide_flush_ime_no_render(state)
+    var s = flushed.0
+    s.shift_held = false
+    s.ctrl_held = false
+    s.meta_held = false
+    s.suppress_next_text = ""
+    s.editor_dragging = false
+    s.search_dragging = false
+    if flushed.1:
+        return ide_native_rerender(s)
+    _ide_with_ime_cursor_area(s)
+
+fn _ide_move_editor_cursor(state: IdeNativeState, target_row: i64, target_col: i64, extend_sel: bool) -> IdeNativeState:
     var s = state
     var buf = s.session.active_buffer()
-    if input_text == "enter":
-        _ = editor_dispatch(buf, editor_cmd("newline"))
-    elif input_text == "backspace":
-        _ = editor_dispatch(buf, editor_cmd("backspace"))
-    elif input_text == "up":
-        _ = editor_dispatch(buf, editor_cmd("move-up"))
-    elif input_text == "down":
-        _ = editor_dispatch(buf, editor_cmd("move-down"))
-    elif input_text == "left":
-        _ = editor_dispatch(buf, editor_cmd("move-left"))
-    elif input_text == "right":
-        _ = editor_dispatch(buf, editor_cmd("move-right"))
-    elif input_text != "":
-        _ = editor_dispatch(buf, editor_cmd_with("insert-text", input_text))
+    val stb = StudioTextBuffer.create(buf.to_text())
+    val max_r = stb.line_count() - 1
+    val r = stb_clamp(target_row, 0, if max_r >= 0: max_r else: 0)
+    val line_cps = stb_cp_len(stb.line_text(r))
+    val c = stb_clamp(target_col, 0, line_cps)
+    buf.cursor_row = r
+    buf.cursor_col = c
+    if extend_sel:
+        val ord = _ide_ordered_pair(s.sel_anchor_row, s.sel_anchor_col, r, c)
+        if ord.0 != ord.2 or ord.1 != ord.3:
+            buf.set_selection_range(ord.0, ord.1, ord.2, ord.3)
+        else:
+            buf.clear_selection_range()
+    else:
+        s.sel_anchor_row = r
+        s.sel_anchor_col = c
+        buf.clear_selection_range()
     s.session.update_active_buffer(buf)
+    ide_native_rerender(s)
+
+pub fn ide_native_type(state: IdeNativeState, input_text: text) -> IdeNativeState:
+    var s = state
+    if s.focused_target == "none":
+        return ide_native_rerender(s)
+    if input_text == "enter":
+        val fl = _ide_flush_ime_no_render(s)
+        s = fl.0
+        if fl.1:
+            return ide_native_rerender(s)
+        if s.focused_target == "search":
+            return ide_native_rerender(s)
+        s = _ide_state_editor_replace(s, "\n")
+        return ide_native_rerender(s)
+    elif input_text == "tab":
+        val fl = _ide_flush_ime_no_render(s)
+        s = fl.0
+        if s.focused_target == "search":
+            s.focused_target = "editor"
+            return ide_native_rerender(s)
+        s = _ide_state_editor_replace(s, "    ")
+        return ide_native_rerender(s)
+    elif input_text == "backspace":
+        val fl = _ide_flush_ime_no_render(s)
+        s = fl.0
+        if s.focused_target == "search":
+            s = _ide_search_backspace(s)
+            return ide_native_rerender(s)
+        s = _ide_state_editor_backspace(s)
+        return ide_native_rerender(s)
+    elif input_text == "delete":
+        val fl = _ide_flush_ime_no_render(s)
+        s = fl.0
+        if s.focused_target == "search":
+            s = _ide_search_delete_forward(s)
+            return ide_native_rerender(s)
+        s = _ide_state_editor_delete_forward(s)
+        return ide_native_rerender(s)
+    elif input_text == "up":
+        val fl = _ide_flush_ime_no_render(s)
+        s = fl.0
+        val buf = s.session.active_buffer()
+        return _ide_move_editor_cursor(s, buf.cursor_row - 1, buf.cursor_col, false)
+    elif input_text == "down":
+        val fl = _ide_flush_ime_no_render(s)
+        s = fl.0
+        val buf = s.session.active_buffer()
+        return _ide_move_editor_cursor(s, buf.cursor_row + 1, buf.cursor_col, false)
+    elif input_text == "left":
+        val fl = _ide_flush_ime_no_render(s)
+        s = fl.0
+        if s.focused_target == "search":
+            val next_c = if s.search_cursor > 0: s.search_cursor - 1 else: 0
+            s.search_cursor = next_c
+            s.search_sel_anchor = next_c
+            return ide_native_rerender(s)
+        val buf = s.session.active_buffer()
+        return _ide_move_editor_cursor(s, buf.cursor_row, buf.cursor_col - 1, false)
+    elif input_text == "right":
+        val fl = _ide_flush_ime_no_render(s)
+        s = fl.0
+        if s.focused_target == "search":
+            val max_c = stb_cp_len(s.search_query)
+            val next_c = if s.search_cursor < max_c: s.search_cursor + 1 else: max_c
+            s.search_cursor = next_c
+            s.search_sel_anchor = next_c
+            return ide_native_rerender(s)
+        val buf = s.session.active_buffer()
+        return _ide_move_editor_cursor(s, buf.cursor_row, buf.cursor_col + 1, false)
+    elif input_text != "":
+        val fl = _ide_flush_ime_no_render(s)
+        s = fl.0
+        if s.focused_target == "search":
+            s = _ide_search_replace_selection_or_insert(s, input_text)
+            return ide_native_rerender(s)
+        s = _ide_state_editor_replace(s, input_text)
+        return ide_native_rerender(s)
     ide_native_rerender(s)
 
 pub fn ide_native_snapshot_json(state: IdeNativeState) -> text:
@@ -255,6 +983,7 @@ pub fn ide_native_snapshot_json(state: IdeNativeState) -> text:
         json_kv_bool("ok", true),
         json_kv_str("app", "ide"),
         json_kv_str("profile", state.profile),
+        json_kv_str("focused_target", state.focused_target),
         json_kv_int("active_index", state.session.active_index),
         json_kv_str("active_file", state.last_frame.active_file),
         json_kv_int("document_count", state.session.documents.len()),
@@ -263,6 +992,10 @@ pub fn ide_native_snapshot_json(state: IdeNativeState) -> text:
         json_kv_str("line_0", buf.line_at(0)),
         json_kv_str("line_1", buf.line_at(1)),
         json_kv_int("line_count", buf.line_count()),
+        json_kv_str("ime_preedit", state.ime_preedit),
+        json_kv_int("ime_cursor_start", state.ime_cursor_start),
+        json_kv_int("ime_cursor_end", state.ime_cursor_end),
+        json_kv_str("search_query", state.search_query),
         json_kv_int("checksum", state.last_frame.checksum),
         json_kv_int("width", state.last_frame.width.to_i64()),
         json_kv_int("height", state.last_frame.height.to_i64()),
@@ -272,9 +1005,13 @@ pub fn ide_native_snapshot_json(state: IdeNativeState) -> text:
     ]
     "{" + fields.join(",") + "}"
 
+fn _ide_release_state_pixels(resolved_backend: text, pixels: [u32]):
+    if engine2d_readback_pixels_are_callers(resolved_backend):
+        unsafe(capabilities: [ffi]):
+            heap_release_sole_u32_array(pixels)
+
 fn _ide_present(renderer: GuiRenderer, frame: IdeGuiFrame) -> bool:
-    val xrgb = argb_u32_to_xrgb_i64(frame.pixels)
-    renderer.present_rgba(frame.width.to_i64(), frame.height.to_i64(), xrgb)
+    renderer.present_argb_u32(frame.width.to_i64(), frame.height.to_i64(), frame.pixels)
 
 pub fn ide_native_host_adopt(held: IdeNativeState, next: IdeNativeState) -> IdeNativeState:
     """Replace the state a host loop holds with the result of one input.
@@ -361,23 +1098,270 @@ fn _ide_handle_http(fd: i64, state: IdeNativeState, renderer: GuiRenderer) -> Id
     native_http_write_json(fd, 404, "{" + json_kv_str("error", "not_found") + "}")
     s
 
+# reason: local keyboard handler converts canonical VK codes + modifiers to IDE actions & clipboard output
+@allow(primitive_api)
+pub fn ide_native_handle_key_with_mods(state: IdeNativeState, keycode: i64, mods: i64, pressed: bool, os_clip_in: text) -> (IdeNativeState, bool, text):
+    var s = state
+    val canon = winit_keycode_to_canon(keycode)
+    if canon == CANON_SHIFT:
+        s.shift_held = pressed
+        return (s, false, "")
+    if canon == CANON_CTRL:
+        s.ctrl_held = pressed
+        return (s, false, "")
+    if canon == CANON_META:
+        s.meta_held = pressed
+        return (s, false, "")
+    if not pressed:
+        s.suppress_next_text = ""
+        return (s, false, "")
+
+    s.suppress_next_text = ""
+    if s.focused_target == "none":
+        return (s, false, "")
+    val shift_down = s.shift_held or ((mods & 1) != 0)
+    val primary_accel = s.ctrl_held or s.meta_held or ((mods & 2) != 0) or ((mods & 8) != 0)
+
+    if primary_accel and canon == CANON_Z:
+        val fl = _ide_flush_ime_no_render(s)
+        s = fl.0
+        s.suppress_next_text = "z"
+        val res = if shift_down:
+            if s.focused_target == "search": _ide_search_redo(s) else: _ide_editor_redo(s)
+        else:
+            if s.focused_target == "search": _ide_search_undo(s) else: _ide_editor_undo(s)
+        s = res.0
+        if res.1 or fl.1:
+            return (ide_native_rerender(s), true, "")
+        return (s, false, "")
+
+    if primary_accel and canon == CANON_Y:
+        val fl = _ide_flush_ime_no_render(s)
+        s = fl.0
+        s.suppress_next_text = "y"
+        val res = if s.focused_target == "search": _ide_search_redo(s) else: _ide_editor_redo(s)
+        s = res.0
+        if res.1 or fl.1:
+            return (ide_native_rerender(s), true, "")
+        return (s, false, "")
+
+    if primary_accel and canon == CANON_A:
+        val fl = _ide_flush_ime_no_render(s)
+        s = fl.0
+        s.suppress_next_text = "a"
+        if s.focused_target == "search":
+            s.search_sel_anchor = 0
+            s.search_cursor = stb_cp_len(s.search_query)
+            return (ide_native_rerender(s), true, "")
+        var buf = s.session.active_buffer()
+        val stb = StudioTextBuffer.create(buf.to_text())
+        val last_row = if stb.line_count() > 0: stb.line_count() - 1 else: 0
+        val last_col = stb_cp_len(stb.line_text(last_row))
+        s.sel_anchor_row = 0
+        s.sel_anchor_col = 0
+        buf.cursor_row = last_row
+        buf.cursor_col = last_col
+        if last_row > 0 or last_col > 0:
+            buf.set_selection_range(0, 0, last_row, last_col)
+        s.session.update_active_buffer(buf)
+        return (ide_native_rerender(s), true, "")
+
+    if primary_accel and canon == CANON_C:
+        s.suppress_next_text = "c"
+        val copied = ide_native_selected_text(s)
+        if copied != "":
+            s.clipboard_cache = copied
+            return (s, false, copied)
+        if s.focused_target != "search":
+            val buf = s.session.active_buffer()
+            val line = buf.line_at(buf.cursor_row)
+            if line != "":
+                s.clipboard_cache = line
+                return (s, false, line)
+        return (s, false, "")
+
+    if primary_accel and canon == CANON_X:
+        val fl = _ide_flush_ime_no_render(s)
+        s = fl.0
+        s.suppress_next_text = "x"
+        val cut = ide_native_selected_text(s)
+        if cut == "":
+            return (s, false, "")
+        s.clipboard_cache = cut
+        if s.focused_target == "search":
+            s = _ide_search_replace_selection_or_insert(s, "")
+            return (ide_native_rerender(s), true, cut)
+        s = _ide_state_editor_replace(s, "")
+        return (ide_native_rerender(s), true, cut)
+
+    if primary_accel and canon == CANON_V:
+        val fl = _ide_flush_ime_no_render(s)
+        s = fl.0
+        s.suppress_next_text = "v"
+        val clip = if os_clip_in != "": os_clip_in else: s.clipboard_cache
+        if clip == "":
+            return (s, false, "")
+        s.clipboard_cache = clip
+        if s.focused_target == "search":
+            s = _ide_search_replace_selection_or_insert(s, clip)
+            return (ide_native_rerender(s), true, "")
+        s = _ide_state_editor_replace(s, clip)
+        return (ide_native_rerender(s), true, "")
+
+    if canon == CANON_TAB or keycode == 9:
+        val fl = _ide_flush_ime_no_render(s)
+        s = fl.0
+        s.suppress_next_text = "\t"
+        if s.focused_target == "search":
+            s.focused_target = "editor"
+            return (ide_native_rerender(s), true, "")
+        s = _ide_state_editor_replace(s, "    ")
+        return (ide_native_rerender(s), true, "")
+
+    if canon == CANON_ENTER or keycode == 13:
+        s.suppress_next_text = "\r"
+        return (ide_native_type(s, "enter"), true, "")
+    if canon == CANON_BACKSPACE or keycode == 8:
+        return (ide_native_type(s, "backspace"), true, "")
+    if canon == CANON_DELETE or keycode == 46 or keycode == 127:
+        return (ide_native_type(s, "delete"), true, "")
+    if canon == CANON_ESCAPE:
+        if s.ime_preedit != "":
+            s.ime_preedit = ""
+            s.ime_cursor_start = 0
+            s.ime_cursor_end = 0
+            return (ide_native_rerender(s), true, "")
+        if s.focused_target == "search":
+            s.search_sel_anchor = s.search_cursor
+        else:
+            var buf = s.session.active_buffer()
+            buf.clear_selection_range()
+            s.sel_anchor_row = buf.cursor_row
+            s.sel_anchor_col = buf.cursor_col
+            s.session.update_active_buffer(buf)
+        return (ide_native_rerender(s), true, "")
+    if canon == CANON_LEFT or keycode == 37:
+        val fl = _ide_flush_ime_no_render(s)
+        s = fl.0
+        if s.focused_target == "search":
+            val next_c = if s.search_cursor > 0: s.search_cursor - 1 else: 0
+            s.search_cursor = next_c
+            if not shift_down:
+                s.search_sel_anchor = next_c
+            return (ide_native_rerender(s), true, "")
+        val buf = s.session.active_buffer()
+        return (_ide_move_editor_cursor(s, buf.cursor_row, buf.cursor_col - 1, shift_down), true, "")
+    if canon == CANON_RIGHT or keycode == 39:
+        val fl = _ide_flush_ime_no_render(s)
+        s = fl.0
+        if s.focused_target == "search":
+            val max_c = stb_cp_len(s.search_query)
+            val next_c = if s.search_cursor < max_c: s.search_cursor + 1 else: max_c
+            s.search_cursor = next_c
+            if not shift_down:
+                s.search_sel_anchor = next_c
+            return (ide_native_rerender(s), true, "")
+        val buf = s.session.active_buffer()
+        return (_ide_move_editor_cursor(s, buf.cursor_row, buf.cursor_col + 1, shift_down), true, "")
+    if canon == CANON_UP or keycode == 38:
+        val fl = _ide_flush_ime_no_render(s)
+        s = fl.0
+        val buf = s.session.active_buffer()
+        return (_ide_move_editor_cursor(s, buf.cursor_row - 1, buf.cursor_col, shift_down), true, "")
+    if canon == CANON_DOWN or keycode == 40:
+        val fl = _ide_flush_ime_no_render(s)
+        s = fl.0
+        val buf = s.session.active_buffer()
+        return (_ide_move_editor_cursor(s, buf.cursor_row + 1, buf.cursor_col, shift_down), true, "")
+    if canon == CANON_HOME:
+        val fl = _ide_flush_ime_no_render(s)
+        s = fl.0
+        if s.focused_target == "search":
+            s.search_cursor = 0
+            if not shift_down:
+                s.search_sel_anchor = 0
+            return (ide_native_rerender(s), true, "")
+        val buf = s.session.active_buffer()
+        return (_ide_move_editor_cursor(s, buf.cursor_row, 0, shift_down), true, "")
+    if canon == CANON_END:
+        val fl = _ide_flush_ime_no_render(s)
+        s = fl.0
+        if s.focused_target == "search":
+            val max_c = stb_cp_len(s.search_query)
+            s.search_cursor = max_c
+            if not shift_down:
+                s.search_sel_anchor = max_c
+            return (ide_native_rerender(s), true, "")
+        val buf = s.session.active_buffer()
+        val line_cps = stb_cp_len(buf.line_at(buf.cursor_row))
+        return (_ide_move_editor_cursor(s, buf.cursor_row, line_cps, shift_down), true, "")
+    (s, false, "")
+
 # reason: local keyboard handler converts canonical VK codes to IDE edit/navigation actions
 @allow(primitive_api)
 pub fn ide_native_handle_key(state: IdeNativeState, keycode: i64) -> (IdeNativeState, bool):
-    val canon = winit_keycode_to_canon(keycode)
-    if canon == CANON_ENTER or keycode == 13:
-        return (ide_native_type(state, "enter"), true)
-    if canon == CANON_BACKSPACE or keycode == 8:
-        return (ide_native_type(state, "backspace"), true)
-    if canon == CANON_LEFT or keycode == 37:
-        return (ide_native_type(state, "left"), true)
-    if canon == CANON_RIGHT or keycode == 39:
-        return (ide_native_type(state, "right"), true)
-    if canon == CANON_UP or keycode == 38:
-        return (ide_native_type(state, "up"), true)
-    if canon == CANON_DOWN or keycode == 40:
-        return (ide_native_type(state, "down"), true)
-    (state, false)
+    val res = ide_native_handle_key_with_mods(state, keycode, 0, true, "")
+    (res.0, res.1)
+
+# reason: unified winit event dispatcher (IME, drag, release, blur, overflow, keyboard, clipboard)
+@allow(primitive_api)
+pub fn ide_native_apply_event(state: IdeNativeState, ev: GuiWindowEvent, os_clip_in: text) -> (IdeNativeState, bool, text):
+    var s = state
+    if ev.kind == GUI_EVT_CLOSE:
+        s.running = false
+        return (s, false, "")
+    if ev.kind == GUI_EVT_UNFOCUSED or ev.kind == GUI_EVT_INPUT_OVERFLOW:
+        val had_pre = s.ime_preedit != ""
+        s = ide_native_blur(s)
+        return (s, had_pre, "")
+    if ev.kind == GUI_EVT_IME_PREEDIT:
+        s.suppress_next_text = ""
+        if s.focused_target == "none":
+            return (s, false, "")
+        s = ide_native_set_ime_preedit(s, ev.text_ch, ev.ime_cursor_start, ev.ime_cursor_end)
+        return (s, true, "")
+    if ev.kind == GUI_EVT_MOUSE_MOVED:
+        val mx = gui_coord_to_i64(ev.x)
+        val my = gui_coord_to_i64(ev.y)
+        val mv = ide_native_mouse_move(s, mx, my)
+        return (mv.0, mv.1, "")
+    if ev.kind == GUI_EVT_MOUSE_BUTTON:
+        if ev.pressed:
+            s.suppress_next_text = ""
+        if ev.btn == 0:
+            if not ev.pressed:
+                val up = ide_native_mouse_up(s)
+                return (up.0, up.1, "")
+            val lx = gui_coord_to_i64(ev.x)
+            val ly = gui_coord_to_i64(ev.y)
+            val shift_down = s.shift_held or ((ev.mods & 1) != 0)
+            val dn = ide_native_mouse_down(s, lx, ly, shift_down)
+            return (dn.0, true, "")
+        return (s, false, "")
+    if ev.kind == GUI_EVT_TEXT_INPUT:
+        val primary_accel = s.ctrl_held or s.meta_held or ((ev.mods & 2) != 0) or ((ev.mods & 8) != 0)
+        if s.suppress_next_text != "":
+            val suppressed = s.suppress_next_text
+            s.suppress_next_text = ""
+            if ev.text_ch.lower() == suppressed.lower():
+                return (s, false, "")
+        if primary_accel or ev.text_ch == "" or s.focused_target == "none":
+            return (s, false, "")
+        return (ide_native_type(s, ev.text_ch), true, "")
+    if ev.kind == GUI_EVT_KEYBOARD:
+        return ide_native_handle_key_with_mods(s, ev.keycode, ev.mods, ev.pressed, os_clip_in)
+    (s, false, "")
+
+pub fn ide_native_sync_ime(mut renderer: GuiRenderer, state: IdeNativeState, last_allowed: bool) -> bool:
+    val now_allowed = state.ime_allowed and state.focused_target != "none"
+    if now_allowed != last_allowed:
+        val _ok = renderer.set_ime_allowed(now_allowed)
+        if now_allowed:
+            val _p = renderer.set_ime_purpose(GUI_IME_PURPOSE_NORMAL)
+    if now_allowed:
+        val area = ide_native_ime_cursor_area(state)
+        val _c = renderer.set_ime_cursor_area(area.0, area.1, area.2, area.3)
+    now_allowed
 
 fn _ide_release_frame_engine(state: IdeNativeState):
     """Shut down the window's retained engine (window close and error exits)."""
@@ -399,6 +1383,7 @@ pub fn run_ide_native_gui(session: EditSession, profile: text, backend: text, ac
     var state = ide_native_state_new(session, profile, first_lane)
     if not _ide_present(renderer, state.last_frame):
         print "Error: failed to present initial IDE frame"
+        _ide_release_state_pixels(state.last_frame.resolved_backend, state.last_frame.pixels)
         _ide_release_frame_engine(state)
         _ = renderer.close()
         return 1
@@ -406,6 +1391,9 @@ pub fn run_ide_native_gui(session: EditSession, profile: text, backend: text, ac
     if upgraded_unpinned:
         state = ide_native_host_adopt(state, ide_native_upgrade_backend(state, lane))
         _ = _ide_present(renderer, state.last_frame)
+
+    var last_ime_allowed = false
+    last_ime_allowed = ide_native_sync_ime(renderer, state, last_ime_allowed)
 
     if capture_png != "":
         _ = save_argb_png(capture_png, state.last_frame.pixels, state.last_frame.width, state.last_frame.height)
@@ -416,6 +1404,7 @@ pub fn run_ide_native_gui(session: EditSession, profile: text, backend: text, ac
         listener_fd = tcp_listener_bind_fd(addr)
         if listener_fd < 0:
             print "Error: IDE UI access bind failed: {addr}"
+            _ide_release_state_pixels(state.last_frame.resolved_backend, state.last_frame.pixels)
             _ide_release_frame_engine(state)
             _ = renderer.close()
             return 1
@@ -430,26 +1419,24 @@ pub fn run_ide_native_gui(session: EditSession, profile: text, backend: text, ac
         var dirty = false
         var ev = renderer.poll_event()
         while ev.kind != GUI_EVT_NONE:
-            if ev.kind == GUI_EVT_CLOSE:
-                state.running = false
+            var os_clip_in = ""
+            if ev.kind == GUI_EVT_KEYBOARD and ev.pressed:
+                val canon = winit_keycode_to_canon(ev.keycode)
+                val primary_accel = state.ctrl_held or state.meta_held or ((ev.mods & 2) != 0) or ((ev.mods & 8) != 0)
+                if canon == CANON_V and primary_accel:
+                    os_clip_in = renderer.clipboard_get_text()
+            val res = ide_native_apply_event(state, ev, os_clip_in)
+            state = ide_native_host_adopt(state, res.0)
+            if res.2 != "":
+                val _cok = renderer.clipboard_set_text(res.2)
+            if res.1:
+                dirty = true
+            if not state.running:
                 break
-            elif ev.kind == GUI_EVT_MOUSE_BUTTON and ev.pressed and ev.btn == 0:
-                val lx = gui_coord_to_i64(ev.x)
-                val ly = gui_coord_to_i64(ev.y)
-                val click_res = ide_native_click(state, lx, ly)
-                state = ide_native_host_adopt(state, click_res.0)
-                dirty = true
-            elif ev.kind == GUI_EVT_TEXT_INPUT and ev.text_ch != "":
-                state = ide_native_host_adopt(state, ide_native_type(state, ev.text_ch))
-                dirty = true
-            elif ev.kind == GUI_EVT_KEYBOARD and ev.pressed:
-                val key_res = ide_native_handle_key(state, ev.keycode)
-                if key_res.1:
-                    state = ide_native_host_adopt(state, key_res.0)
-                    dirty = true
             ev = renderer.poll_event()
 
         if dirty and state.running:
+            last_ime_allowed = ide_native_sync_ime(renderer, state, last_ime_allowed)
             _ = _ide_present(renderer, state.last_frame)
 
         if not state.running:
@@ -466,6 +1453,7 @@ pub fn run_ide_native_gui(session: EditSession, profile: text, backend: text, ac
 
     if listener_fd >= 0:
         _ = tcp_fd_close(listener_fd)
+    _ide_release_state_pixels(state.last_frame.resolved_backend, state.last_frame.pixels)
     _ide_release_frame_engine(state)
     _ = renderer.close()
     0
