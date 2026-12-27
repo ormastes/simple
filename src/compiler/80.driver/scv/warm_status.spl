@@ -23,6 +23,12 @@
 # unit and the warm comparison unit agree.
 
 use std.nogc_async_mut.io.file_meta.{file_size, file_modified_time}
+use std.io_runtime.{host_os, file_hash_sha256_or_empty}
+use std.nogc_sync_mut.io.process_ops.{process_runtime_is_aot_native_v1}
+use std.common.contracts.sosix.descriptor_stat_v1.{DESCRIPTOR_STAT_BYTES_V1}
+use std.nogc_sync_mut.io.descriptor_stat_v1.{descriptor_stat_snapshot_into_v1, descriptor_stat_word_v1}
+use std.nogc_sync_mut.ptr.raw.{rt_alloc, rt_free}
+use std.nogc_sync_mut.sffi.fs.{file_open, file_close}
 use std.nogc_sync_mut.io.dir_ops.{dir_walk, is_dir}
 use std.nogc_async_mut.file_system.event_watch.{FsWatchEvent}
 use compiler.driver.scv.core.{scv_rel_path, scv_is_repo_path}
@@ -48,15 +54,53 @@ fn scv_warm_skip(root: text, path: text) -> bool:
 
 # ---- the two I/O choke points ----
 
-# stat: (size, mtime_ms). A missing file is (-1, 0).
-fn _ws_stat(path: text, io: ScvIoCounter) -> ((i64, i64), ScvIoCounter):
+struct _ScvStatSnapV2:
+    size: i64
+    mtime: i64
+    ctime: i64
+    file_id: text
+    exact: bool
+
+fn _ws_exact_stat_v2(path: text) -> _ScvStatSnapV2:
+    val fd = file_open(path, 0)
+    if fd < 0:
+        return _ScvStatSnapV2(size: -1, mtime: 0, ctime: 0, file_id: "", exact: true)
+    val buf = unsafe(capabilities: [ffi, raw_ptr]):
+        rt_alloc(DESCRIPTOR_STAT_BYTES_V1)
+    if buf == 0:
+        file_close(fd)
+        return _ScvStatSnapV2(size: -1, mtime: 0, ctime: 0, file_id: "", exact: false)
+    val st = unsafe(capabilities: [ffi, raw_ptr]):
+        descriptor_stat_snapshot_into_v1(fd as i64, buf)
+    file_close(fd)
+    if st != 0:
+        unsafe(capabilities: [ffi, raw_ptr]):
+            rt_free(buf)
+        return _ScvStatSnapV2(size: -1, mtime: 0, ctime: 0, file_id: "", exact: false)
+    val dev = unsafe(capabilities: [ffi, raw_ptr]): descriptor_stat_word_v1(buf, 0) as i64
+    val ino_lo = unsafe(capabilities: [ffi, raw_ptr]): descriptor_stat_word_v1(buf, 1) as i64
+    val ino_hi = unsafe(capabilities: [ffi, raw_ptr]): descriptor_stat_word_v1(buf, 2) as i64
+    val sz = unsafe(capabilities: [ffi, raw_ptr]): descriptor_stat_word_v1(buf, 3) as i64
+    val mtime_ns = unsafe(capabilities: [ffi, raw_ptr]): descriptor_stat_word_v1(buf, 7) as i64
+    val ctime_ns = unsafe(capabilities: [ffi, raw_ptr]): descriptor_stat_word_v1(buf, 8) as i64
+    unsafe(capabilities: [ffi, raw_ptr]):
+        rt_free(buf)
+    _ScvStatSnapV2(size: sz, mtime: mtime_ns, ctime: ctime_ns, file_id: "{dev}:{ino_lo}:{ino_hi}", exact: true)
+
+# stat: exact (dev:ino, size, mtime_ns, ctime_ns) on non-Windows AOT native,
+# else (size, mtime_ms). A missing file has size < 0.
+fn _ws_stat(path: text, io: ScvIoCounter) -> (_ScvStatSnapV2, ScvIoCounter):
     var next = io
     next.stat_calls = next.stat_calls + 1
+    if process_runtime_is_aot_native_v1() and host_os() != "windows":
+        val snap = _ws_exact_stat_v2(path)
+        if snap.exact:
+            return (snap, next)
     val size = file_size(path)
     val mtime = file_modified_time(path) * 1000
     if size < 0 or (size == 0 and mtime == 0):
-        return ((-1, 0), next)
-    ((size, mtime), next)
+        return (_ScvStatSnapV2(size: -1, mtime: 0, ctime: 0, file_id: "", exact: false), next)
+    (_ScvStatSnapV2(size: size, mtime: mtime, ctime: mtime, file_id: "", exact: false), next)
 
 # read: ONE FileBuffer read -> (content_id, size)
 fn _ws_read(path: text, io: ScvIoCounter) -> ((Result<text, text>, i64), ScvIoCounter):
@@ -78,7 +122,6 @@ fn scv_warm_index_build(root: text) -> ScvWarmStatusResult:
         val (st, io1) = _ws_stat(path, io)
         val (rd, io2) = _ws_read(path, io1)
         io = io2
-        val (size, mtime) = st
         val (read_id, _n) = rd
         val cid = match read_id:
             Ok(id): id
@@ -86,9 +129,9 @@ fn scv_warm_index_build(root: text) -> ScvWarmStatusResult:
                 lines.push(error.trim())
                 continue
         idx = scv_wtindex_upsert(idx, ScvWtEntry(path: scv_rel_path(root, path), mode: 420,
-                                                 size: size, mtime_ms: mtime, ctime_ms: mtime,
+                                                 size: st.size, mtime_ms: st.mtime, ctime_ms: st.ctime,
                                                  worktree_content_id: cid, repository_content_id: cid,
-                                                 file_id: "", clock: clock,
+                                                 file_id: st.file_id, clock: clock,
                                                  dirty_gen: idx.dirty_generation,
                                                  ignore_gen: idx.ignore_generation))
         clock = clock + 1
@@ -140,15 +183,17 @@ fn scv_warm_status(root: text, idx: ScvWtIndex, events: [FsWatchEvent]) -> ScvWa
             continue
         val (st, io1) = _ws_stat(ev.path, io)
         io = io1
-        val (size, mtime) = st
-        if size < 0:
+        if st.size < 0:
             # event says touched but the file is gone: treat as delete
             if old.path != "":
                 next = scv_wtindex_remove(next, rel)
                 lines.push("D {rel}")
             continue
         var entry = old
-        if old.path != "" and old.size == size and old.mtime_ms == mtime:
+        val stat_same = (old.path != "" and old.size == st.size and
+            old.mtime_ms == st.mtime and old.ctime_ms == st.ctime and
+            old.file_id == st.file_id)
+        if stat_same:
             # stat-stable: no read
             if old.worktree_content_id != old.repository_content_id:
                 lines.push("M {rel}")
@@ -163,18 +208,20 @@ fn scv_warm_status(root: text, idx: ScvWtIndex, events: [FsWatchEvent]) -> ScvWa
                 continue
         val (st2, io3) = _ws_stat(ev.path, io)
         io = io3
-        val (size2, mtime2) = st2
-        val stable = size2 == size and mtime2 == mtime and read_size == size
+        val stable = (st2.size == st.size and st2.mtime == st.mtime and
+            st2.ctime == st.ctime and st2.file_id == st.file_id and read_size == st.size)
         if old.path == "":
             lines.push("A {rel}")
-            entry = ScvWtEntry(path: rel, mode: 420, size: size, mtime_ms: mtime, ctime_ms: mtime,
-                               worktree_content_id: cid, repository_content_id: "", file_id: "",
+            entry = ScvWtEntry(path: rel, mode: 420, size: st.size, mtime_ms: st.mtime, ctime_ms: st.ctime,
+                               worktree_content_id: cid, repository_content_id: "", file_id: st.file_id,
                                clock: 0, dirty_gen: next.dirty_generation,
                                ignore_gen: next.ignore_generation)
         else:
             entry.worktree_content_id = cid
-            entry.size = size
-            entry.mtime_ms = mtime
+            entry.size = st.size
+            entry.mtime_ms = st.mtime
+            entry.ctime_ms = st.ctime
+            entry.file_id = st.file_id
             entry.dirty_gen = next.dirty_generation
             if cid != old.repository_content_id:
                 lines.push("M {rel}")
@@ -200,10 +247,15 @@ pub fn scv_warm_status_reconcile(root: text, idx: ScvWtIndex) -> ScvWarmStatusRe
     var seen: [text] = []
     var io = scv_io_counter_new()
     var seq: i64 = 1
-    # mtime has 1 s resolution: a same-size rewrite in the second the index was
-    # saved is invisible to (size, mtime). Such racy entries get their recorded
-    # mtime cleared in `probe`, so scv_warm_status re-reads them, as git does.
-    val saved_ms = file_modified_time(scv_wtindex_path(root)) * 1000
+    # On non-Windows AOT native, exact descriptor stat provides (dev:ino, size,
+    # mtime_ns, ctime_ns). Otherwise (Windows / interpreter), whole-second mtime
+    # + size can miss same-size same-second edits, so verify exact content sha256.
+    val idx_path = scv_wtindex_path(root)
+    val saved_snap = if process_runtime_is_aot_native_v1() and host_os() != "windows":
+        _ws_exact_stat_v2(idx_path)
+    else:
+        _ScvStatSnapV2(size: -1, mtime: file_modified_time(idx_path) * 1000, ctime: 0, file_id: "", exact: false)
+    val saved_t = saved_snap.mtime
     var probe = idx
     for path in dir_walk(root):
         if is_dir(path) or scv_warm_skip(root, path):
@@ -217,17 +269,31 @@ pub fn scv_warm_status_reconcile(root: text, idx: ScvWtIndex) -> ScvWarmStatusRe
             continue
         val (st, io1) = _ws_stat(path, io)
         io = io1
-        val (size, mtime) = st
-        if size < 0:
+        if st.size < 0:
             events.push(FsWatchEvent(seq: seq, kind: "deleted", path: path, related: ""))
             seq = seq + 1
-        elif old.size != size or old.mtime_ms != mtime or mtime >= saved_ms:
-            if old.size == size and old.mtime_ms == mtime:
-                var racy = old
-                racy.mtime_ms = -1
-                probe = scv_wtindex_upsert(probe, racy)
-            events.push(FsWatchEvent(seq: seq, kind: "modified", path: path, related: ""))
-            seq = seq + 1
+        elif st.exact:
+            val exact_match = (old.size == st.size and old.mtime_ms == st.mtime and
+                old.ctime_ms == st.ctime and old.file_id != "" and old.file_id == st.file_id and
+                saved_t > 0 and st.mtime < saved_t and st.ctime < saved_t)
+            if not exact_match:
+                if old.size == st.size and old.mtime_ms == st.mtime and old.ctime_ms == st.ctime and old.file_id == st.file_id:
+                    var racy = old
+                    racy.mtime_ms = -1
+                    probe = scv_wtindex_upsert(probe, racy)
+                events.push(FsWatchEvent(seq: seq, kind: "modified", path: path, related: ""))
+                seq = seq + 1
+        else:
+            val live_sha = file_hash_sha256_or_empty(path)
+            val content_match = (old.size == st.size and live_sha.len() == 64 and
+                old.worktree_content_id == "sha256_{live_sha}")
+            if not content_match:
+                if old.size == st.size and old.mtime_ms == st.mtime:
+                    var racy = old
+                    racy.mtime_ms = -1
+                    probe = scv_wtindex_upsert(probe, racy)
+                events.push(FsWatchEvent(seq: seq, kind: "modified", path: path, related: ""))
+                seq = seq + 1
     for e in idx.entries:
         if not seen.contains(e.path):
             events.push(FsWatchEvent(seq: seq, kind: "deleted", path: "{root}/{e.path}", related: ""))

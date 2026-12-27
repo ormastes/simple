@@ -1,0 +1,74 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/70.backend/backend/llvm_capability.spl 30%
+# @cover src/compiler/70.backend/backend/runtime_compiler.spl 15%
+# @cover src/compiler/70.backend/backend/llvm_version.spl 40%
+# @cover src/compiler/70.backend/backend/runtime_object_cache_windows.spl 30%
+# @cover src/compiler/70.backend/linker/msvc.spl 25%
+# @cover src/compiler/80.driver/shb/shb_cache.spl 40%
+# @cover src/compiler/80.driver/cache/cache_validator.spl 30%
+# @cover src/compiler/80.driver/scv/warm_status.spl 40%
+"""
+# Prevention invariants: compiler memos bind to content SHA-256 or exact stat
+
+Prevention spec for `native_build_other_memos_trust_size_and_mtime_seconds_2026-12-25`
+(items 2, 3, 4, 6, 9, 11, 12, and 13 under `src/compiler/**`): verifies that
+none of the upgraded compiler memos regress to whole-second `(size, mtime)` or
+mtime-only trust.
+"""
+
+# @tag:unit
+# @tag:compiler
+# @tag:cache
+
+use std.spec
+use std.io_runtime.{file_read}
+
+describe "compiler memos content-binding and exact-stat prevention":
+    it "item 2: llvm_capability binds version memo to content SHA-256 (v2 schema)":
+        val src = file_read("src/compiler/70.backend/backend/llvm_capability.spl")
+        expect(src).to_contain("simple-llvm-tool-version-v2")
+        expect(src).to_contain("file_hash_sha256_or_empty(path)")
+        expect(src.contains("simple-llvm-tool-version-v1")).to_equal(false)
+
+    it "item 3: runtime_compiler binds banner, verify, and triple memos to content SHA-256 (v2 schemas)":
+        val src = file_read("src/compiler/70.backend/backend/runtime_compiler.spl")
+        expect(src).to_contain("simple-cc-banner-v2")
+        expect(src).to_contain("simple-cc-verify-v2")
+        expect(src).to_contain("simple-clang-triple-v2")
+        expect(src.contains("simple-cc-banner-v1")).to_equal(false)
+        expect(src.contains("simple-cc-verify-v1")).to_equal(false)
+        expect(src.contains("simple-clang-triple-v1")).to_equal(false)
+
+    it "item 4: native_linking keys _InternalElfByteInputs cache by content SHA-256, not size|mtime":
+        val src = file_read("src/compiler/70.backend/linker/_LinkerWrapper/native_linking.spl")
+        expect(src).to_contain("val pkey = \"{{canonical}}|{{content_sha}}\"")
+        expect(src.contains("val pkey = \"{{canonical}}|{{size}}|{{mtime}}\"")).to_equal(false)
+
+    it "item 6: llvm_version uses v2 memo with SHA-256 on Windows/interpreter and exact descriptor stat on native":
+        val src = file_read("src/compiler/70.backend/backend/llvm_version.spl")
+        expect(src).to_contain("simple-tool-ver-memo-v2")
+        expect(src).to_contain("sha256:{{digest}}")
+        expect(src.contains("[0, 0, 0, sz, mt_ns, mt_ns]")).to_equal(false)
+
+    it "item 9: runtime_object_cache_windows has no settled (size, mtime) hash bypasses":
+        val src = file_read("src/compiler/70.backend/backend/runtime_object_cache_windows.spl")
+        expect(src.contains("simple-win-file-sha256-v1")).to_equal(false)
+        expect(src.contains("file_size_raw(dep_path) == dep_size and file_modified_time(dep_path) == dep_mtime")).to_equal(false)
+
+    it "item 11: msvc vswhere memo binds to content SHA-256 (v2 schema)":
+        val src = file_read("src/compiler/70.backend/linker/msvc.spl")
+        expect(src).to_contain("simple-vswhere-v2")
+        expect(src.contains("simple-vswhere-v1")).to_equal(false)
+
+    it "item 12: shb_cache and cache_validator validate exact source hash without mtime-only short-circuit":
+        val shb_src = file_read("src/compiler/80.driver/shb/shb_cache.spl")
+        val val_src = file_read("src/compiler/80.driver/cache/cache_validator.spl")
+        expect(shb_src.contains("current_mtime == cached_mtime")).to_equal(false)
+        expect(val_src.contains("current_mtime == cached_mtime")).to_equal(false)
+
+    it "item 13: scv warm_status uses descriptor stat on native and content sha256 on reconcile fallback":
+        val src = file_read("src/compiler/80.driver/scv/warm_status.spl")
+        expect(src).to_contain("descriptor_stat_snapshot_into_v1")
+        expect(src).to_contain("file_hash_sha256_or_empty(path)")
+        expect(src).to_contain("old.ctime_ms == st.ctime")
+        expect(src).to_contain("old.file_id == st.file_id")

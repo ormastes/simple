@@ -1,0 +1,108 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/80.driver/driver_build/native_file_unit_loop_v1.spl 70%
+"""
+# File-worker keep-going drains remaining independent modules after a unit failure
+
+Reproducer for bug `file_worker_keep_going_blocks_remaining_modules_2026-12-26`:
+with `policy_fail_fast=false` (`SIMPLE_COMPILE_FAIL_FAST=0`), a single worker
+whose first unit fails must seal that unit's claim and continue compiling all
+remaining independent modules instead of exiting 1 immediately and leaving the
+rest of the inventory BLOCKED.
+"""
+
+# @tag:unit
+# @tag:compiler
+
+use std.spec
+use std.common.crypto.sha256.{sha256_text}
+use std.io_runtime.{dir_create_all, file_exists, file_read, file_write}
+use std.nogc_sync_mut.io_runtime.{getpid, time_now_unix_micros, env_get_nullable, env_set}
+use compiler.driver.driver_hir_recovery.{hir_shard_recovery_claim, hir_shard_recovery_terminal,
+    hir_shard_recovery_close_inventory, hir_shard_recovery_finished}
+use compiler.driver.driver_worker_surface_closure_v1.{worker_unit_pick_v1, worker_unit_drained_path_v1}
+use compiler.driver.driver_build.native_file_worker_v1.{CompileInvoker,
+    native_file_worker_error_reason_read_v1}
+use compiler.driver.driver_build.native_file_unit_loop_v1.{native_file_unit_worker_loop_v1}
+
+struct KeepGoingMultiModuleInvoker:
+    hir_queue: text
+    mir_queue: text
+    paths: [text]
+    fail_path: text
+    batch: i64
+
+impl CompileInvoker for KeepGoingMultiModuleInvoker:
+    fn run_unit(hir_owner: text, mir_owner: text) -> i64:
+        var order: [i64] = []
+        var i: i64 = 0
+        while i < self.paths.len():
+            order.push(i)
+            i = i + 1
+        val picked_res = worker_unit_pick_v1(self.hir_queue, hir_owner, self.paths, order, self.batch)
+        if picked_res.is_err():
+            return 1
+        val picked = picked_res.unwrap()
+        if picked.len() == 0:
+            return 0
+        for p in picked:
+            val _hc = hir_shard_recovery_claim(self.hir_queue, hir_owner, p, "k")
+            if p == self.fail_path:
+                # Simulate a refused module: leaves claim unsealed (loop seals FAILED)
+                # and any remaining picked peers as orphan picks (loop drops them).
+                return 1
+            val _ht = hir_shard_recovery_terminal(self.hir_queue, hir_owner, p, "PASS", true)
+            val _mc = hir_shard_recovery_claim(self.mir_queue, mir_owner, p, "k")
+            val _mt = hir_shard_recovery_terminal(self.mir_queue, mir_owner, p, "PASS", true)
+        0
+
+fn _kg_ledgers(tag: text) -> (text, text):
+    val root = "build/test_tmp/kg_repro_{tag}_{getpid()}_{time_now_unix_micros()}"
+    expect(dir_create_all("{root}/hir")).to_equal(true)
+    expect(dir_create_all("{root}/mir")).to_equal(true)
+    ("{root}/hir", "{root}/mir")
+
+fn _terminal_state(queue: text, path: text) -> text:
+    val p = "{queue}/{sha256_text(path)}.terminal"
+    if not file_exists(p):
+        return ""
+    file_read(p).split("\n")[0]
+
+describe "file-worker keep-going drains remaining modules":
+    it "continues compiling independent modules after one module fails under policy_fail_fast=false":
+        val (hir, mir) = _kg_ledgers("single")
+        val modules = ["mod_bad.spl", "mod_ok_1.spl", "mod_ok_2.spl", "mod_ok_3.spl"]
+        expect(file_write("{hir}/inventory", "k\n" + modules.join("\n"))).to_equal(true)
+        val prev_ff = env_get_nullable("SIMPLE_COMPILE_FAIL_FAST")
+        expect(env_set("SIMPLE_COMPILE_FAIL_FAST", "0")).to_equal(true)
+        val invoker = KeepGoingMultiModuleInvoker(
+            hir_queue: hir, mir_queue: mir, paths: modules, fail_path: "mod_bad.spl", batch: 1)
+        val code = native_file_unit_worker_loop_v1(invoker, "0/1", mir, hir)
+        val _restore = env_set("SIMPLE_COMPILE_FAIL_FAST", prev_ff ?? "")
+
+        # Overall build still fails (exit 1), worker completed its drain, and
+        # zero remaining modules were left unclaimed / BLOCKED.
+        expect(code).to_equal(1)
+        expect(hir_shard_recovery_finished(mir, "0/1")).to_equal(true)
+        expect(hir_shard_recovery_close_inventory(hir, false)).to_equal(0)
+        expect(_terminal_state(hir, "mod_bad.spl")).to_equal("FAILED")
+        expect(_terminal_state(hir, "mod_ok_1.spl")).to_equal("PASS")
+        expect(_terminal_state(hir, "mod_ok_2.spl")).to_equal("PASS")
+        expect(_terminal_state(hir, "mod_ok_3.spl")).to_equal("PASS")
+        expect(native_file_worker_error_reason_read_v1(mir, "0/1")).to_contain("unit exit=1")
+
+    it "re-picks and compiles orphan peers dropped when an earlier module in the same batch fails":
+        val (hir, mir) = _kg_ledgers("batch")
+        val modules = ["mod_bad.spl", "mod_peer_1.spl", "mod_peer_2.spl"]
+        expect(file_write("{hir}/inventory", "k\n" + modules.join("\n"))).to_equal(true)
+        val prev_ff = env_get_nullable("SIMPLE_COMPILE_FAIL_FAST")
+        expect(env_set("SIMPLE_COMPILE_FAIL_FAST", "0")).to_equal(true)
+        val invoker = KeepGoingMultiModuleInvoker(
+            hir_queue: hir, mir_queue: mir, paths: modules, fail_path: "mod_bad.spl", batch: 2)
+        val code = native_file_unit_worker_loop_v1(invoker, "0/1", mir, hir)
+        val _restore = env_set("SIMPLE_COMPILE_FAIL_FAST", prev_ff ?? "")
+
+        expect(code).to_equal(1)
+        expect(hir_shard_recovery_close_inventory(hir, false)).to_equal(0)
+        expect(_terminal_state(hir, "mod_bad.spl")).to_equal("FAILED")
+        expect(_terminal_state(hir, "mod_peer_1.spl")).to_equal("PASS")
+        expect(_terminal_state(hir, "mod_peer_2.spl")).to_equal("PASS")
