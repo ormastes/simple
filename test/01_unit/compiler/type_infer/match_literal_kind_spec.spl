@@ -1,0 +1,147 @@
+"""Reproducer and prevention spec for match_literal_of_another_kind_is_not_refused_2026-12-26:
+A match arm whose literal has another kind than the subject (plain or optional),
+or an integer literal out of range for the subject's integer width, must be a
+compile error (`E-MATCH-LITERAL-KIND`) in HIR lowering, default Advisory
+typecheck (`collect_module_fn_value_receipt_v1`), strict Deny typecheck, and
+`simple_semantic_check_source`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.driver.hir_typecheck_consumer_v1.{collect_module_fn_value_receipt_v1, collect_module_typecheck_receipt_v1}
+use compiler.driver.driver_typecheck_severity.{TypecheckPassSeverity}
+use compiler.tools.lint.semantic_check.{simple_semantic_check_source}
+
+fn mlk_hir_errors(src: text) -> [text]:
+    var hl = HirLowering.with_filename("mlk.spl")
+    hl.lower_module(parse_and_build_module(src, "mlk.spl"))
+    hl.errors.map(\e: e.message)
+
+fn mlk_advisory_errors(src: text) -> [text]:
+    var hl = HirLowering.with_filename("mlk.spl")
+    val hir = hl.lower_module(parse_and_build_module(src, "mlk.spl"))
+    val r = collect_module_fn_value_receipt_v1("mlk", hir)
+    r.errors
+
+fn mlk_deny_errors(src: text) -> [text]:
+    var hl = HirLowering.with_filename("mlk.spl")
+    val hir = hl.lower_module(parse_and_build_module(src, "mlk.spl"))
+    val r = collect_module_typecheck_receipt_v1("mlk", hir, TypecheckPassSeverity.Deny)
+    r.errors
+
+describe "E-MATCH-LITERAL-KIND: match literal arm kind validation (bug 2026-12-26)":
+    it "refuses text/char, float, and bool literals over plain and optional integer subjects":
+        step("case 'a' over i64 and i64?")
+        val char_i64 = "fn f(x: i64) -> i64:\n    match x:\n        case 'a': 1\n        case _: 0\n"
+        val char_i64_opt = "fn f(x: i64?) -> i64:\n    match x:\n        case 'a': 1\n        case _: 0\n"
+        expect(mlk_hir_errors(char_i64).join("\n")).to_contain("E-MATCH-LITERAL-KIND")
+        expect(mlk_hir_errors(char_i64_opt).join("\n")).to_contain("E-MATCH-LITERAL-KIND")
+        expect(mlk_advisory_errors(char_i64_opt).join("\n")).to_contain("E-MATCH-LITERAL-KIND")
+
+        step("case 2.5 and case true over i64?")
+        val flt_i64_opt = "fn f(x: i64?) -> i64:\n    match x:\n        case 2.5: 1\n        case _: 0\n"
+        val bool_i64_opt = "fn f(x: i64?) -> i64:\n    match x:\n        case true: 1\n        case _: 0\n"
+        expect(mlk_hir_errors(flt_i64_opt).join("\n")).to_contain("E-MATCH-LITERAL-KIND")
+        expect(mlk_hir_errors(bool_i64_opt).join("\n")).to_contain("E-MATCH-LITERAL-KIND")
+        expect(mlk_advisory_errors(flt_i64_opt).join("\n")).to_contain("E-MATCH-LITERAL-KIND")
+        expect(mlk_advisory_errors(bool_i64_opt).join("\n")).to_contain("E-MATCH-LITERAL-KIND")
+
+    it "refuses integer literals over text/text?, bool/bool?, and f64/f64? subjects":
+        step("case 3 over text and text?")
+        val int_text = "fn f(s: text) -> i64:\n    match s:\n        case 3: 1\n        case _: 0\n"
+        val int_text_opt = "fn f(s: text?) -> i64:\n    match s:\n        case 3: 1\n        case _: 0\n"
+        expect(mlk_hir_errors(int_text).join("\n")).to_contain("E-MATCH-LITERAL-KIND")
+        expect(mlk_hir_errors(int_text_opt).join("\n")).to_contain("E-MATCH-LITERAL-KIND")
+        expect(mlk_advisory_errors(int_text).join("\n")).to_contain("E-MATCH-LITERAL-KIND")
+        expect(mlk_advisory_errors(int_text_opt).join("\n")).to_contain("E-MATCH-LITERAL-KIND")
+
+        step("case 1 over bool and bool?")
+        val int_bool = "fn f(b: bool) -> i64:\n    match b:\n        case 1: 1\n        case _: 0\n"
+        val int_bool_opt = "fn f(b: bool?) -> i64:\n    match b:\n        case 1: 1\n        case _: 0\n"
+        expect(mlk_hir_errors(int_bool).join("\n")).to_contain("E-MATCH-LITERAL-KIND")
+        expect(mlk_hir_errors(int_bool_opt).join("\n")).to_contain("E-MATCH-LITERAL-KIND")
+        expect(mlk_advisory_errors(int_bool_opt).join("\n")).to_contain("E-MATCH-LITERAL-KIND")
+
+        step("case 3 over f64 and f64?")
+        val int_f64 = "fn f(x: f64) -> i64:\n    match x:\n        case 3: 1\n        case _: 0\n"
+        val int_f64_opt = "fn f(x: f64?) -> i64:\n    match x:\n        case 3: 1\n        case _: 0\n"
+        expect(mlk_hir_errors(int_f64).join("\n")).to_contain("E-MATCH-LITERAL-KIND")
+        expect(mlk_hir_errors(int_f64_opt).join("\n")).to_contain("E-MATCH-LITERAL-KIND")
+        expect(mlk_advisory_errors(int_f64).join("\n")).to_contain("E-MATCH-LITERAL-KIND")
+        expect(mlk_advisory_errors(int_f64_opt).join("\n")).to_contain("E-MATCH-LITERAL-KIND")
+
+    it "refuses out-of-range integer literals on narrow integer and optional narrow integer subjects":
+        step("case 300 and case -1 over u8 and u8?")
+        val u8_hi = "fn f(x: u8) -> i64:\n    match x:\n        case 300: 1\n        case _: 0\n"
+        val u8_opt_hi = "fn f(x: u8?) -> i64:\n    match x:\n        case 300: 1\n        case _: 0\n"
+        val u8_opt_neg = "fn f(x: u8?) -> i64:\n    match x:\n        case -1: 1\n        case _: 0\n"
+        expect(mlk_hir_errors(u8_hi).join("\n")).to_contain("out of range")
+        expect(mlk_hir_errors(u8_opt_hi).join("\n")).to_contain("out of range")
+        expect(mlk_hir_errors(u8_opt_neg).join("\n")).to_contain("out of range")
+        expect(mlk_advisory_errors(u8_opt_hi).join("\n")).to_contain("E-MATCH-LITERAL-KIND")
+
+    it "refuses mismatched literals inside or-patterns, ranges, and HM-inferred unannotated locals":
+        step("Or-pattern and range pattern with wrong literal kind")
+        val or_bad = "fn f(x: i64) -> i64:\n    match x:\n        case 1 | 'a': 1\n        case _: 0\n"
+        val range_bad = "fn f(x: i64) -> i64:\n    match x:\n        case 'a'..'z': 1\n        case _: 0\n"
+        expect(mlk_hir_errors(or_bad).join("\n")).to_contain("E-MATCH-LITERAL-KIND")
+        expect(mlk_hir_errors(range_bad).join("\n")).to_contain("E-MATCH-LITERAL-KIND")
+
+        step("Unannotated local whose type is inferred by HM in semantic_check and Advisory")
+        val inferred_bad =
+            "fn mk() -> text:\n" +
+            "    \"hi\"\n" +
+            "fn f() -> i64:\n" +
+            "    val s = mk()\n" +
+            "    match s:\n" +
+            "        case 3: 1\n" +
+            "        case _: 0\n"
+        val sem = simple_semantic_check_source(inferred_bad, "mlk_inf.spl")
+        expect(sem.diagnostics.join("\n")).to_contain("E-MATCH-LITERAL-KIND")
+        expect(mlk_advisory_errors(inferred_bad).join("\n")).to_contain("E-MATCH-LITERAL-KIND")
+
+        step("Union subject mismatch formats non-empty member labels")
+        val union_bad = "fn f(u: i64 | text) -> i64:\n    match u:\n        case true: 1\n        case _: 0\n"
+        val union_err = mlk_hir_errors(union_bad).join("\n")
+        expect(union_err).to_contain("E-MATCH-LITERAL-KIND")
+        expect(union_err).to_contain("i64 | text")
+
+    it "accepts matching literal arms over plain and optional subjects without false positives":
+        step("Verify valid scalar, narrow-int, float, bool, text, char, and nil arms pass cleanly")
+        val valid =
+            "fn f_i64(x: i64?) -> i64:\n" +
+            "    match x:\n" +
+            "        case 3: 1\n" +
+            "        case -5: 2\n" +
+            "        case nil: 3\n" +
+            "        case _: 0\n" +
+            "fn f_u8(x: u8?) -> i64:\n" +
+            "    match x:\n" +
+            "        case 0: 1\n" +
+            "        case 255: 2\n" +
+            "        case _: 0\n" +
+            "fn f_f64(x: f64?) -> i64:\n" +
+            "    match x:\n" +
+            "        case 3.0: 1\n" +
+            "        case -1.5: 2\n" +
+            "        case _: 0\n" +
+            "fn f_bool(b: bool?) -> i64:\n" +
+            "    match b:\n" +
+            "        case true: 1\n" +
+            "        case false: 2\n" +
+            "        case _: 0\n" +
+            "fn f_text(s: text?) -> i64:\n" +
+            "    match s:\n" +
+            "        case \"ok\": 1\n" +
+            "        case 'a': 2\n" +
+            "        case _: 0\n"
+        expect(mlk_hir_errors(valid).join("\n")).to_equal("")
+        expect(mlk_advisory_errors(valid).join("\n")).to_equal("")
+        expect(mlk_deny_errors(valid).join("\n")).to_equal("")
+        val sem = simple_semantic_check_source(valid, "mlk_ok.spl")
+        expect(sem.diagnostics.join("\n")).to_equal("")
+        val char_ok = "fn f_char(c: char) -> i64:\n    match c:\n        case 'a': 1\n        case _: 0\n"
+        expect(mlk_hir_errors(char_ok).join("\n")).to_equal("")
+        expect(mlk_advisory_errors(char_ok).join("\n")).to_equal("")

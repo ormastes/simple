@@ -26,8 +26,13 @@ use compiler.frontend.core.lexer.{lex_init_with_path, lexer_state_take, lexer_st
 use compiler.frontend.core.lexer_struct.{core_lexer_brace_warnings_reset, core_lexer_brace_warnings_drain, core_lexer_brace_warnings_promote_transient_owner}
 use compiler.frontend.core.parser_expr.{parse_expr}
 use compiler.core.ast_expr.{
+    EXPR_BOOL_LIT,
     EXPR_CALL,
-    EXPR_METHOD_CALL
+    EXPR_FLOAT_LIT,
+    EXPR_INT_LIT,
+    EXPR_INTERPOLATED_STRING,
+    EXPR_METHOD_CALL,
+    EXPR_NIL_LIT
 }
 use compiler.core.ast.{expr_get_args}
 use compiler.frontend.desugar.placeholder_lambda.{
@@ -450,6 +455,154 @@ pub fn interpolation_hole_is_expression_like(region: text) -> bool:
                 return false
     true
 
+fn _str_brace_is_ascii_hexdigit(ch: text) -> bool:
+    (ch >= "0" and ch <= "9") or (ch >= "a" and ch <= "f") or (ch >= "A" and ch <= "F")
+
+fn _str_brace_is_ascii_lower(ch: text) -> bool:
+    ch >= "a" and ch <= "z"
+
+fn _str_brace_is_css_fraction_property(name: text) -> bool:
+    """CSS properties whose value is commonly written `.5`, and every hyphenated name."""
+    if name == "opacity" or name == "scale" or name == "zoom" or name == "flex" or name == "transition" or name == "animation":
+        return true
+    if not name.contains("-"):
+        return false
+    var i = 0
+    while i < name.len():
+        val ch = name[i:i + 1]
+        if not (_str_brace_is_ascii_lower(ch) or ch == "-"):
+            return false
+        i = i + 1
+    true
+
+fn _str_brace_split_top_level_colon(inner: text) -> i64:
+    """Index of the first top-level `:` (not `::`) outside quotes/parens/brackets, or -1."""
+    var paren_depth = 0
+    var bracket_depth = 0
+    var quote = ""
+    var escaped = false
+    var i = 0
+    val n = inner.len()
+    while i < n:
+        val ch = inner[i:i + 1]
+        if quote != "":
+            if escaped:
+                escaped = false
+            elif ch == "\\":
+                escaped = true
+            elif ch == quote:
+                quote = ""
+        elif ch == "\"" or ch == "'":
+            quote = ch
+        elif ch == "(":
+            paren_depth = paren_depth + 1
+        elif ch == ")":
+            paren_depth = paren_depth - 1
+            if paren_depth < 0:
+                return -1
+        elif ch == "[":
+            bracket_depth = bracket_depth + 1
+        elif ch == "]":
+            bracket_depth = bracket_depth - 1
+            if bracket_depth < 0:
+                return -1
+        elif paren_depth == 0 and bracket_depth == 0 and ch == ":":
+            val next_ch = if i + 1 < n: inner[i + 1:i + 2] else: ""
+            if next_ch == ":":
+                i = i + 1
+            else:
+                return i
+        i = i + 1
+    -1
+
+fn _str_brace_is_literal_expr(expr_idx: i64) -> bool:
+    val tag = expr_get_tag(expr_idx)
+    tag == EXPR_INT_LIT or tag == EXPR_FLOAT_LIT or tag == EXPR_STRING_LIT or
+        tag == EXPR_INTERPOLATED_STRING or tag == EXPR_BOOL_LIT or tag == EXPR_NIL_LIT
+
+fn _str_brace_is_align_char(ch: text) -> bool:
+    ch == "<" or ch == ">" or ch == "^"
+
+fn _str_brace_is_python_format_spec(operand_text: text, spec: text) -> bool:
+    """Seed parity (`parser/src/expressions/primary/literals.rs::is_python_format_hole`):
+    true when `spec` reads as a Python-style format spec (`{x:.2f}`, `{x:02}`,
+    `{x:x}`, `{x:<20}`, `{x:#x}`) rather than CSS, JS, JSON, dict, or shell text."""
+    val n = spec.len()
+    if n == 0:
+        return false
+    var i = 0
+    var aligned = false
+    if n >= 2 and _str_brace_is_align_char(spec[1:2]):
+        i = 2
+        aligned = true
+    elif _str_brace_is_align_char(spec[0:1]):
+        i = 1
+        aligned = true
+    if i < n and (spec[i:i + 1] == "+" or spec[i:i + 1] == "-"):
+        i = i + 1
+    var alternate = false
+    var hash_pos = -1
+    if i < n and spec[i:i + 1] == "#":
+        alternate = true
+        hash_pos = i
+        i = i + 1
+    val width_start = i
+    while i < n and _str_brace_is_ascii_digit(spec[i:i + 1]):
+        i = i + 1
+    val width_len = i - width_start
+    var grouping = false
+    if i < n and (spec[i:i + 1] == "," or spec[i:i + 1] == "_"):
+        grouping = true
+        i = i + 1
+    var precision = false
+    if i < n and spec[i:i + 1] == ".":
+        precision = true
+        i = i + 1
+        val prec_start = i
+        while i < n and _str_brace_is_ascii_digit(spec[i:i + 1]):
+            i = i + 1
+        if i == prec_start:
+            return false
+    var kind = ""
+    if i < n and "bcdeEfFgGnosxX%".contains(spec[i:i + 1]):
+        kind = spec[i:i + 1]
+        i = i + 1
+    if i != n:
+        return false
+    if aligned:
+        return width_len > 0
+    if alternate:
+        val body = spec[hash_pos + 1:n]
+        var all_hex = body.len() == 3 or body.len() == 4 or body.len() == 6 or body.len() == 8
+        if all_hex:
+            var hi = 0
+            while hi < body.len():
+                if not _str_brace_is_ascii_hexdigit(body[hi:hi + 1]):
+                    all_hex = false
+                hi = hi + 1
+        return (not all_hex) and (kind == "x" or kind == "X" or kind == "o" or kind == "b")
+    val zero_padded = width_len > 1 and spec[width_start:width_start + 1] == "0"
+    if grouping or zero_padded:
+        return true
+    if width_len > 0:
+        return kind != "" and kind != "%" and kind != "s"
+    if precision:
+        if (kind == "" or kind == "s") and _str_brace_is_css_fraction_property(operand_text):
+            return false
+        return true
+    kind != "" and not spec.starts_with("-")
+
+fn interpolation_note_python_format_region(region: text, line: i64 = 0, col: i64 = 0) -> ():
+    val ob = char_from_code(123)
+    val cb = char_from_code(125)
+    val hint = "Simple has no Python-style format specs; call std.common.format inside the braces (format_fixed, format_zero_pad, format_hex, format_left, format_right, ...), or use " + ob + ob + " for a literal " + ob + " and " + cb + cb + " for a literal " + cb
+    val base_msg = "W-STR-BRACE-001: `" + region + "` in string literal is kept as literal text: " + hint
+    interp_brace_warnings.push(base_msg)
+    interp_brace_warnings_dirty = true
+    val loc = if line > 0 and col > 0: "line {line}, col {col}: " elif line > 0: "line {line}: " else: ""
+    interp_expr_hole_warnings.push("warning[W-STR-BRACE-001]: " + loc + "`" + region + "` in string literal is kept as literal text: " + hint)
+    interp_expr_hole_warnings_dirty = true
+
 @allow(primitive_api)  # reason: optional source line/col coordinates for malformed brace diagnostic
 pub fn interpolation_note_malformed_region(region: text, line: i64 = 0, col: i64 = 0) -> ():
     # Spelled via char codes: an ordinary literal's `{{` is itself an escape.
@@ -616,10 +769,30 @@ pub fn parse_string_interpolation_regions(value: text, literal_span: i64 = -1) -
                     val (formatted_part, _is_debug) = parse_interpolation_fragment_formatted_at(inner, 0, 0, 0)
                     part = formatted_part
                 if part < 0:
-                    interpolation_note_malformed_region(value[inner_start - 1:i + 1], region_line, region_col)
+                    val region = value[inner_start - 1:i + 1]
+                    val colon_at = _str_brace_split_top_level_colon(inner)
+                    var noted_python_spec = false
+                    var noted_benign_colon = false
+                    if colon_at > 0:
+                        val operand_text = inner[0:colon_at]
+                        val spec_text = inner[colon_at + 1:inner.len()]
+                        val operand_idx = parse_interpolation_fragment(operand_text)
+                        if operand_idx >= 0:
+                            if not _str_brace_is_literal_expr(operand_idx) and _str_brace_is_python_format_spec(operand_text.trim(), spec_text):
+                                interpolation_note_python_format_region(region, region_line, region_col)
+                                noted_python_spec = true
+                            else:
+                                noted_benign_colon = true
+                    if not noted_python_spec:
+                        if noted_benign_colon:
+                            val ob = char_from_code(123)
+                            val cb = char_from_code(125)
+                            interp_brace_warnings.push("W-STR-BRACE-001: " + region + " in string literal is not a valid interpolation and is kept as literal text; use " + ob + ob + " for a literal " + ob + " and " + cb + cb + " for a literal " + cb)
+                            interp_brace_warnings_dirty = true
+                        else:
+                            interpolation_note_malformed_region(region, region_line, region_col)
                     chunks.push(value[copied_until:inner_start - 1])
-                    chunks.push(interpolation_literalize_region(
-                        value[inner_start - 1:i + 1]))
+                    chunks.push(interpolation_literalize_region(region))
                     copied_until = i + 1
                 else:
                     parts.push(part)

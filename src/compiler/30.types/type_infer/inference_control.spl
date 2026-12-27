@@ -29,6 +29,7 @@ use compiler.types.type_infer_types.{HmInferContext}
 use compiler.hir.hir_types.{HirModule}  # explicit: a glob is not an import-origin for surface projection
 use std.nogc_async_mut.io.env_ops.{env_get}
 use compiler.semantics.narrowing.{definitely_terminates, local_symbol_id_v1}
+use compiler.hir.exhaustiveness.match_literal_kind.{hir_match_literal_kind_error_v1, hir_match_literal_type_label_v1}
 
 # SPL-PAT-001 (config/policy/diagnostic_policy.sdn): how the offending pattern
 # is shown in the diagnostic, mirroring the seed's option_pattern_shape_diag.rs.
@@ -1438,6 +1439,41 @@ impl HmInferContext:
                     self.bind_optional_payload(alt)
             case _: pass
 
+    me check_match_literal_kind_v1(lit: HirExpr, expected: HirType, span: Span) -> Result<(), TypeInferError>:
+        """E-MATCH-LITERAL-KIND (ruling 2026-12-26): reject literal arms of
+        another kind than the subject (plain or optional) and out-of-range
+        integer literals."""
+        var cur = self.resolve(expected)
+        match cur.kind:
+            case HirTypeKind.Ref(inner, _): cur = self.resolve(inner)
+            case _: ()
+        var payload_ty = cur
+        var is_opt = false
+        match cur.kind:
+            case HirTypeKind.Optional(inner):
+                payload_ty = self.resolve(inner)
+                is_opt = true
+            case HirTypeKind.Named(sym, args) if args.len() == 1:
+                if self.symbol_names.contains_key(sym.id) and self.symbol_names[sym.id] == "Option":
+                    payload_ty = self.resolve(args[0])
+                    is_opt = true
+            case _: ()
+        var named_name = ""
+        var named_kind = ""
+        match payload_ty.kind:
+            case HirTypeKind.Named(sym, _):
+                if self.symbol_names.contains_key(sym.id):
+                    named_name = self.symbol_names[sym.id]
+                if self.symbol_kinds.contains_key(sym.id):
+                    named_kind = self.symbol_kinds[sym.id]
+            case _: ()
+        val base_lbl = hir_match_literal_type_label_v1(payload_ty, named_name)
+        val full_lbl = if is_opt and base_lbl != "": base_lbl + "?" else: base_lbl
+        val err = hir_match_literal_kind_error_v1(lit, payload_ty, full_lbl, named_kind, self.current_fn_name)
+        if err != "":
+            return Err(TypeInferError.Other(err, span))
+        Ok(())
+
     me infer_pattern(pattern: HirPattern, expected: HirType) -> Result<(), TypeInferError>:
         """Infer types from pattern matching."""
         match pattern.kind:
@@ -1462,10 +1498,35 @@ impl HmInferContext:
                                 "[E-TYPE-NIL-COMPARE] `case nil:` on a {nil_kind_word} declared non-optional (`{nil_type_name}`) in function '{self.current_fn_name}': the declared type excludes nil, and under staged-native codegen `case nil:` can never match; if nil can arrive here, declare the subject `{nil_type_name}?`, otherwise drop the `case nil:` arm",
                                 pattern.span
                             ))
-                    case _: pass
+                    case _:
+                        match self.check_match_literal_kind_v1(expr, expected, pattern.span):
+                            case Err(e): return Err(e)
+                            case Ok(_): pass
+                        # An integer literal that fits `Optional(Int(bits, signed))`
+                        # is valid; check_expr only peels Optional for floats, so
+                        # return Ok here instead of hitting subsume(i64, u8).
+                        val is_int_lit = match expr.kind:
+                            case HirExprKind.IntLit(_, None): true
+                            case HirExprKind.Unary(HirUnaryOp.Neg, operand):
+                                match operand.kind:
+                                    case HirExprKind.IntLit(_, None): true
+                                    case _: false
+                            case _: false
+                        if is_int_lit:
+                            match self.resolve(expected).kind:
+                                case HirTypeKind.Optional(inner):
+                                    match self.resolve(inner).kind:
+                                        case HirTypeKind.Int(_, _): return Ok(())
+                                        case _: pass
+                                case _: pass
                 match self.check_expr(expr, expected):
                     case Ok(_): Ok(())
                     case Err(e): Err(e)
+            case Range(start_expr, end_expr, _):
+                match self.check_match_literal_kind_v1(start_expr, expected, pattern.span):
+                    case Err(e): return Err(e)
+                    case Ok(_): pass
+                self.check_match_literal_kind_v1(end_expr, expected, pattern.span)
             case Tuple(elements):
                 val resolved = self.resolve(expected)
                 match resolved.kind:

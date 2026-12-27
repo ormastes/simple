@@ -113,6 +113,17 @@ fn cw_current_fn() -> text:
 fn cw_note_assign(target_eid: i64, span_id: i64) -> ():
     if target_eid < 0 or cw_error != "": return
     val t: CoreExpr = expr_get(target_eid)
+    if t.tag == EXPR_INDEX:
+        var cur: CoreExpr = t
+        var depth = 0
+        while cur.tag == EXPR_INDEX and cur.left >= 0 and depth < 32:
+            cur = expr_get(cur.left)
+            depth = depth + 1
+        if cur.tag == EXPR_IDENT and cw_lookup(cur.s_val) == 3:
+            val sid_idx = if span_id > 0: span_id else: t.span_id
+            val line_idx = if sid_idx > 0: span_line(sid_idx) else: 0
+            cw_warnings.push("warning[W-CAPTURED-WRITE]: " + cw_message(cur.s_val, "<colon block>", line_idx))
+        return
     if t.tag != EXPR_IDENT: return
     val kind = cw_lookup(t.s_val)
     val sid = if span_id > 0: span_id else: t.span_id
@@ -136,14 +147,18 @@ fn cw_is_mutating_method(m: text) -> bool:
     m == "push" or m == "insert" or m == "remove" or m == "pop" or m == "clear" or m == "set" or m == "sort" or m == "sort_by" or m == "reverse" or m == "extend" or m == "append" or m == "fill"
 
 fn cw_mutation_message(name: text, method: text, in_fn: text) -> text:
-    val site = if in_fn == "<closure>": "a closure" else: "nested fn `" + in_fn + "`"
+    val site = if in_fn == "<closure>": "a closure" elif in_fn == "<colon block>": "a colon block" else: "nested fn `" + in_fn + "`"
     "warning[W-CAPTURE-MUTATION]: `" + name + "." + method + "(...)` mutates captured variable `" + name + "` inside " + site + ": closures capture enclosing locals by value, so the mutation is dropped; return the new value or write to a field of a class object instead"
 
 fn cw_note_method_call(e: CoreExpr) -> ():
     if e.left < 0 or not cw_is_mutating_method(e.s_val): return
     val r: CoreExpr = expr_get(e.left)
-    if r.tag == EXPR_IDENT and cw_lookup(r.s_val) == 2:
+    if r.tag != EXPR_IDENT: return
+    val kind = cw_lookup(r.s_val)
+    if kind == 2:
         cw_warnings.push(cw_mutation_message(r.s_val, e.s_val, cw_current_fn()))
+    elif kind == 3:
+        cw_warnings.push(cw_mutation_message(r.s_val, e.s_val, "<colon block>"))
 
 fn cw_declare_iter(iter_name: text) -> ():
     if iter_name == "": return
