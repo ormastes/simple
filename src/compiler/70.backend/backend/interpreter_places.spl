@@ -4,7 +4,9 @@
 # Stage3/Stage4 surface bounds.
 
 use compiler.hir.hir.*
-use compiler.hir.hir_types.{HirType, MethodResolution, HirTypeKind}
+use compiler.hir.hir_types.{HirType, MethodResolution, HirTypeKind, SymbolId}
+use compiler.hir.hir_definitions.{HirTypeParam, hir_narrow_int_code, hir_plain_int_literal, hir_type_is_u64}
+use compiler.hir.hir_operators.{narrow_int_result_code}
 use compiler.hir.binding_annotation_provenance.{hir_local_annotation_state}
 use compiler.common.diagnostics.span.{Span}
 use compiler.backend.backend_types.*
@@ -13,7 +15,7 @@ use compiler.backend.env.{EvalContext, ResolvedBinding, UntypedSources, env_is_f
 use compiler.backend.objects.{RefRecord}
 use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
 use compiler.hir.generated.hir_children.{HirNode, hir_children_of, hir_children_of_block}
-use compiler.backend.interpreter_calls.{interp_type_identity, interp_symbol_type_identity, interp_copyout_pin_candidate, interp_note_val_struct_replacement, interp_has_vs_frames_v1, interp_method_key, interp_value_type_identity, interp_builds_wide_elements, interp_float_place, interp_holds_float, interp_narrow_init, interp_narrow_to_slot, interp_may_need_narrowing, interp_scalar_result_mismatch_v1, interp_scalar_type_name_v1, interp_check_scalar_place_v1}
+use compiler.backend.interpreter_calls.{interp_type_identity, interp_symbol_type_identity, interp_copyout_pin_candidate, interp_note_val_struct_replacement, interp_has_vs_frames_v1, interp_method_key, interp_value_type_identity, interp_builds_wide_elements, interp_float_place, interp_holds_float, interp_narrow_init, interp_narrow_to_slot, interp_may_need_narrowing, interp_scalar_result_mismatch_v1, interp_scalar_type_name_v1, interp_check_scalar_place_v1, interp_subst_hir_type, interp_subst_env_type, interp_unify_type_params, interp_build_type_bindings_from_args, interp_bindings_have_narrow}
 use compiler.backend.spy_hir_interp_hook_v1.{spy_hir_family_enabled_v1, spy_hir_record_bounds_fault_v1}
 use std.common.trace.sanitizer_profile_v1.{SanitizerFamilyV1}
 use std.nogc_sync_mut.io.process_ops.{eprint}
@@ -785,7 +787,11 @@ impl InterpreterBackendImpl:
     # a type (so the caller falls through to ordinary call dispatch). Named args
     # bind by `arg.name`; positional args bind in declared field order.
     fn try_construct_struct(type_name: text, args: [HirCallArg], arg_values: [Value], ctx: EvalContext) -> Result<Value, BackendError>?:
+        self.try_construct_struct_typed(type_name, [], args, arg_values, ctx, ctx)
+
+    fn try_construct_struct_typed(type_name: text, call_type_args: [HirType], args: [HirCallArg], arg_values: [Value], caller_ctx: EvalContext, ctx: EvalContext) -> Result<Value, BackendError>?:
         var decl_fields: [HirField] = []
+        var decl_type_params: [HirTypeParam] = []
         var found_type = false
         # Task #112: classes get REFERENCE semantics (a store handle), structs
         # keep VALUE semantics (inline Value.Struct). Track which we matched.
@@ -795,12 +801,14 @@ impl InterpreterBackendImpl:
             if s_opt.is_some():
                 val s: HirStruct = s_opt.unwrap()
                 decl_fields = s.fields
+                decl_type_params = s.type_params
                 found_type = true
             else:
                 val c_opt: HirClass? = ctx.class_by_name.get(type_name)
                 if c_opt.is_some():
                     val c: HirClass = c_opt.unwrap()
                     decl_fields = c.fields
+                    decl_type_params = c.type_params
                     found_type = true
                     is_class = true
         else:
@@ -809,12 +817,14 @@ impl InterpreterBackendImpl:
             if s_opt.is_some():
                 val s: HirStruct = s_opt.unwrap()
                 decl_fields = s.fields
+                decl_type_params = s.type_params
                 found_type = true
             else:
                 val c_opt: HirClass? = idx.class_by_name.get(type_name)
                 if c_opt.is_some():
                     val c: HirClass = c_opt.unwrap()
                     decl_fields = c.fields
+                    decl_type_params = c.type_params
                     found_type = true
                     is_class = true
         if not found_type:
@@ -830,20 +840,28 @@ impl InterpreterBackendImpl:
             if ctx.has_type_owner and not ctx.type_owner.has(type_name):
                 return None
             if val scoped = self.scoped_type_owner_module(type_name, ctx):
-                return self.try_construct_struct(type_name, args, arg_values, self.module_context(scoped, ctx))
+                return self.try_construct_struct_typed(type_name, call_type_args, args, arg_values, caller_ctx, self.module_context(scoped, ctx))
             if ctx.has_type_owner:
                 val owner_opt: HirModule? = ctx.type_owner.get(type_name)
                 if owner_opt.is_some():
                     val owner: HirModule = owner_opt.unwrap()
                     if owner.name != ctx.module.name:
-                        return self.try_construct_struct(type_name, args, arg_values, self.module_context(owner, ctx))
+                        return self.try_construct_struct_typed(type_name, call_type_args, args, arg_values, caller_ctx, self.module_context(owner, ctx))
             else:
                 val owner_opt: HirModule? = ctx.fn_owner.get(type_name)
                 if owner_opt.is_some():
                     val owner: HirModule = owner_opt.unwrap()
                     if owner.name != ctx.module.name:
-                        return self.try_construct_struct(type_name, args, arg_values, self.module_context(owner, ctx))
+                        return self.try_construct_struct_typed(type_name, call_type_args, args, arg_values, caller_ctx, self.module_context(owner, ctx))
             return None
+        var bound_type_args: [HirType] = []
+        var tp_bindings: Dict<text, HirType> = {}
+        if decl_type_params.len() > 0:
+            bound_type_args = self.infer_struct_type_args(decl_type_params, decl_fields, call_type_args, args, caller_ctx)
+            if bound_type_args.len() > 0:
+                tp_bindings = interp_build_type_bindings_from_args(decl_type_params, bound_type_args)
+                if tp_bindings.len() > 0 and interp_bindings_have_narrow(tp_bindings):
+                    caller_ctx.env.has_generic_narrow_types = true
         var fields: Dict<text, Value> = {}
         val n_args = args.len()
         val n_vals = arg_values.len()
@@ -911,14 +929,15 @@ impl InterpreterBackendImpl:
                 for df_chk_ in decl_fields:
                     val df_chk: HirField = df_chk_
                     if df_chk.name == fname:
+                        val eff_df_type: HirType = if tp_bindings.len() > 0: interp_subst_hir_type(df_chk.type_, tp_bindings) else: df_chk.type_
                         if interp_is_option(held) or interp_absent(held):
                             match interp_open_into(held, df_chk.type_, ctx, arg_t.span):
                                 case Err(e): return Some(Err(e))
                                 case Ok(opened): held = opened
-                        match self.check_narrow_slot(arg_t.value, df_chk.type_, ctx):
+                        match self.check_narrow_slot(arg_t.value, eff_df_type, ctx):
                             case Err(e): return Some(Err(e))
                             case Ok(narrow):
-                                if narrow: slot_type = Some(df_chk.type_)
+                                if narrow: slot_type = Some(eff_df_type)
                         val stopped = interp_check_scalar_place_v1(held, df_chk.type_, "field '{type_name}.{fname}'", arg_t.span)
                         if stopped.is_err(): return Some(stopped)
                         held = stopped.unwrap()
@@ -932,7 +951,8 @@ impl InterpreterBackendImpl:
         for df in decl_fields:
             val dfield: HirField = df
             if dfield.has_default and not fields.has(dfield.name):
-                match self.validate_contextual_integer_slot(dfield.default, dfield.type_, ctx):
+                val eff_def_type: HirType = if tp_bindings.len() > 0: interp_subst_hir_type(dfield.type_, tp_bindings) else: dfield.type_
+                match self.validate_contextual_integer_slot(dfield.default, eff_def_type, ctx):
                     case Err(e): return Some(Err(e))
                     case Ok(_): ()
                 ctx.env.enter_module(ctx.module.name)
@@ -947,7 +967,7 @@ impl InterpreterBackendImpl:
                                 case Ok(opened): raw_dv = opened
                         val stopped = interp_check_scalar_place_v1(raw_dv, dfield.type_, "field '{type_name}.{dfield.name}'", dfield.default.span)
                         if stopped.is_err(): return Some(stopped)
-                        fields[dfield.name] = interp_narrow_init(dfield.default, stopped.unwrap(), dfield.type_)
+                        fields[dfield.name] = interp_narrow_init(dfield.default, stopped.unwrap(), eff_def_type)
                     case Err(e): return Some(Err(e))
             elif not fields.has(dfield.name):
                 match dfield.type_.kind:
@@ -962,6 +982,8 @@ impl InterpreterBackendImpl:
             # Copies of this Value copy the int handle, so all holders share the
             # one record -> reference semantics (Task #112).
             val handle = ctx.env.store.alloc(identity, fields)
+            if bound_type_args.len() > 0:
+                ctx.env.record_object_type_args(handle, bound_type_args)
             return Some(Ok(Value.Object(ObjectValue(class_name: identity, handle: handle))))
         Some(Ok(Value.Struct(identity, fields)))
 
@@ -1435,6 +1457,188 @@ impl InterpreterBackendImpl:
                     return self.resolve_decl_fields_for_type(type_name, self.module_context(owner, ctx))
         []
 
+    fn resolve_decl_type_params_for_type(type_name: text, ctx: EvalContext) -> [HirTypeParam]:
+        if type_name == "":
+            return []
+        if ctx.env.has_same_named_types and type_name.contains("\u001f"):
+            val parts = type_name.split("\u001f")
+            if val declaring = ctx.env.modules_by_name.get(parts[1]):
+                return self.resolve_decl_type_params_for_type(parts[0], self.module_context(declaring, ctx))
+            return []
+        if ctx.has_struct_index:
+            val s_opt: HirStruct? = ctx.struct_by_name.get(type_name)
+            if s_opt.is_some():
+                val s: HirStruct = s_opt.unwrap()
+                return s.type_params
+            val c_opt: HirClass? = ctx.class_by_name.get(type_name)
+            if c_opt.is_some():
+                val c: HirClass = c_opt.unwrap()
+                return c.type_params
+        else:
+            val idx = self.ensure_module_index(ctx.module, ctx)
+            val s_opt: HirStruct? = idx.struct_by_name.get(type_name)
+            if s_opt.is_some():
+                val s: HirStruct = s_opt.unwrap()
+                return s.type_params
+            val c_opt: HirClass? = idx.class_by_name.get(type_name)
+            if c_opt.is_some():
+                val c: HirClass = c_opt.unwrap()
+                return c.type_params
+        if not ctx.has_type_owner and not ctx.has_fn_owner:
+            return []
+        if ctx.has_type_owner and not ctx.type_owner.has(type_name):
+            return []
+        if ctx.has_fn_owner:
+            if val scoped = self.scoped_type_owner_module(type_name, ctx):
+                if scoped.name != ctx.module.name:
+                    return self.resolve_decl_type_params_for_type(type_name, self.module_context(scoped, ctx))
+        if ctx.has_type_owner:
+            val owner_opt: HirModule? = ctx.type_owner.get(type_name)
+            if owner_opt.is_some():
+                val owner: HirModule = owner_opt.unwrap()
+                if owner.name != ctx.module.name:
+                    return self.resolve_decl_type_params_for_type(type_name, self.module_context(owner, ctx))
+        else:
+            val owner_opt: HirModule? = ctx.fn_owner.get(type_name)
+            if owner_opt.is_some():
+                val owner: HirModule = owner_opt.unwrap()
+                if owner.name != ctx.module.name:
+                    return self.resolve_decl_type_params_for_type(type_name, self.module_context(owner, ctx))
+        []
+
+    fn resolve_decl_symbol_for_type(type_name: text, ctx: EvalContext) -> SymbolId?:
+        if type_name == "":
+            return None
+        if ctx.env.has_same_named_types and type_name.contains("\u001f"):
+            val parts = type_name.split("\u001f")
+            if val declaring = ctx.env.modules_by_name.get(parts[1]):
+                return self.resolve_decl_symbol_for_type(parts[0], self.module_context(declaring, ctx))
+            return None
+        if ctx.has_struct_index:
+            val s_opt: HirStruct? = ctx.struct_by_name.get(type_name)
+            if s_opt.is_some():
+                val s: HirStruct = s_opt.unwrap()
+                return Some(s.symbol)
+            val c_opt: HirClass? = ctx.class_by_name.get(type_name)
+            if c_opt.is_some():
+                val c: HirClass = c_opt.unwrap()
+                return Some(c.symbol)
+        else:
+            val idx = self.ensure_module_index(ctx.module, ctx)
+            val s_opt: HirStruct? = idx.struct_by_name.get(type_name)
+            if s_opt.is_some():
+                val s: HirStruct = s_opt.unwrap()
+                return Some(s.symbol)
+            val c_opt: HirClass? = idx.class_by_name.get(type_name)
+            if c_opt.is_some():
+                val c: HirClass = c_opt.unwrap()
+                return Some(c.symbol)
+        if not ctx.has_type_owner and not ctx.has_fn_owner:
+            return None
+        if ctx.has_type_owner and not ctx.type_owner.has(type_name):
+            return None
+        if ctx.has_fn_owner:
+            if val scoped = self.scoped_type_owner_module(type_name, ctx):
+                if scoped.name != ctx.module.name:
+                    return self.resolve_decl_symbol_for_type(type_name, self.module_context(scoped, ctx))
+        if ctx.has_type_owner:
+            val owner_opt: HirModule? = ctx.type_owner.get(type_name)
+            if owner_opt.is_some():
+                val owner: HirModule = owner_opt.unwrap()
+                if owner.name != ctx.module.name:
+                    return self.resolve_decl_symbol_for_type(type_name, self.module_context(owner, ctx))
+        else:
+            val owner_opt: HirModule? = ctx.fn_owner.get(type_name)
+            if owner_opt.is_some():
+                val owner: HirModule = owner_opt.unwrap()
+                if owner.name != ctx.module.name:
+                    return self.resolve_decl_symbol_for_type(type_name, self.module_context(owner, ctx))
+        None
+
+    fn infer_struct_type_args(decl_type_params: [HirTypeParam], decl_fields: [HirField], explicit_type_args: [HirType], args: [HirCallArg], ctx: EvalContext) -> [HirType]:
+        if decl_type_params.len() == 0:
+            return []
+        var bindings: Dict<text, HirType> = {}
+        var ti = 0
+        while ti < decl_type_params.len() and ti < explicit_type_args.len():
+            val tp: HirTypeParam = decl_type_params[ti]
+            val resolved_ta = interp_subst_env_type(explicit_type_args[ti], ctx)
+            if interp_type_is_concrete(resolved_ta):
+                bindings[tp.name] = resolved_ta
+            ti = ti + 1
+        val n_args = args.len()
+        val n_decl = decl_fields.len()
+        var claimed: Dict<text, bool> = {}
+        var ci = 0
+        while ci < n_args:
+            val ca: HirCallArg = args[ci]
+            if ca.has_name and ca.name != "":
+                claimed[ca.name] = true
+            ci = ci + 1
+        var pos_i = 0
+        var i = 0
+        while i < n_args:
+            val arg_t: HirCallArg = args[i]
+            var is_spread = false
+            if not arg_t.has_name:
+                match arg_t.value.kind:
+                    case HirExprKind.Range(spread_start, spread_end, _, _):
+                        is_spread = spread_start.is_none() and spread_end.is_some()
+                    case _: ()
+            if is_spread:
+                val spread_end_opt: HirExpr? = match arg_t.value.kind:
+                    case HirExprKind.Range(_, se, _, _): se
+                    case _: None
+                if val spread_end_expr = spread_end_opt:
+                    if val base_ty = self.resolve_expr_hir_type(spread_end_expr, ctx):
+                        val resolved_base = interp_subst_env_type(base_ty, ctx)
+                        match resolved_base.kind:
+                            case HirTypeKind.Named(_, base_targs):
+                                var bi = 0
+                                while bi < decl_type_params.len() and bi < base_targs.len():
+                                    val btp: HirTypeParam = decl_type_params[bi]
+                                    if not bindings.has(btp.name) and interp_type_is_concrete(base_targs[bi]):
+                                        bindings[btp.name] = base_targs[bi]
+                                    bi = bi + 1
+                            case _: ()
+                i = i + 1
+                continue
+            val is_named = arg_t.has_name and arg_t.name != ""
+            if not is_named:
+                while pos_i < n_decl:
+                    val cand: HirField = decl_fields[pos_i]
+                    if not claimed.has(cand.name):
+                        break
+                    pos_i = pos_i + 1
+            val fname = if is_named:
+                arg_t.name
+            elif pos_i < n_decl:
+                val df: HirField = decl_fields[pos_i]
+                df.name
+            else:
+                ""
+            if not is_named:
+                pos_i = pos_i + 1
+            if fname != "":
+                for df_ in decl_fields:
+                    val df: HirField = df_
+                    if df.name == fname:
+                        if val arg_ty = self.resolve_expr_hir_type(arg_t.value, ctx):
+                            val resolved_arg = interp_subst_env_type(arg_ty, ctx)
+                            bindings = interp_unify_type_params(df.type_, resolved_arg, bindings)
+                        break
+            i = i + 1
+        if bindings.len() == 0:
+            return []
+        var out: [HirType] = []
+        for tp_ in decl_type_params:
+            val tp: HirTypeParam = tp_
+            if val bt = bindings.get(tp.name):
+                out.push(bt)
+            else:
+                out.push(HirType(kind: HirTypeKind.Error, span: tp.span))
+        out
+
     fn index_store_value(target: HirExpr, init: HirExpr, value: Value, ctx: EvalContext) -> Result<Value, BackendError>:
         """`value` as the element that `target`, an `xs[i]`, stores."""
         match target.kind:
@@ -1509,53 +1713,75 @@ impl InterpreterBackendImpl:
 
     fn resolve_field_declared_type(fbase: HirExpr, ffield: text, ctx: EvalContext) -> HirType?:
         var owner_name = ""
+        var owner_type_args: [HirType] = []
         if val base_ty = self.resolve_assign_slot_type(fbase, ctx):
-            match base_ty.kind:
-                case HirTypeKind.Named(tsym, _):
+            val eff_base_ty = interp_subst_env_type(base_ty, ctx)
+            match eff_base_ty.kind:
+                case HirTypeKind.Named(tsym, targs):
                     owner_name = resolve_sym_name(tsym, ctx)
                     if owner_name == "" and rt_heap_ref_wellformed(ctx.module) and rt_heap_ref_wellformed(ctx.module.symbols):
                         if val sinfo = ctx.module.symbols.get_symbol_raw(tsym.id):
                             owner_name = sinfo.name
                     owner_name = interp_symbol_type_identity(owner_name, tsym, ctx)
+                    if targs.len() > 0:
+                        owner_type_args = targs
                 case _: ()
-        if owner_name == "" and rt_heap_ref_wellformed(fbase) and fbase.has_type_ and rt_heap_ref_wellformed(fbase.type_):
-            match fbase.type_.kind:
-                case HirTypeKind.Named(tsym, _):
-                    owner_name = resolve_sym_name(tsym, ctx)
-                    if owner_name == "" and rt_heap_ref_wellformed(ctx.module) and rt_heap_ref_wellformed(ctx.module.symbols):
-                        if val sinfo = ctx.module.symbols.get_symbol_raw(tsym.id):
-                            owner_name = sinfo.name
-                    owner_name = interp_symbol_type_identity(owner_name, tsym, ctx)
+        if (owner_name == "" or owner_type_args.len() == 0) and rt_heap_ref_wellformed(fbase) and fbase.has_type_ and rt_heap_ref_wellformed(fbase.type_):
+            val eff_fbase_ty = interp_subst_env_type(fbase.type_, ctx)
+            match eff_fbase_ty.kind:
+                case HirTypeKind.Named(tsym, targs):
+                    if owner_name == "":
+                        owner_name = resolve_sym_name(tsym, ctx)
+                        if owner_name == "" and rt_heap_ref_wellformed(ctx.module) and rt_heap_ref_wellformed(ctx.module.symbols):
+                            if val sinfo = ctx.module.symbols.get_symbol_raw(tsym.id):
+                                owner_name = sinfo.name
+                        owner_name = interp_symbol_type_identity(owner_name, tsym, ctx)
+                    if owner_type_args.len() == 0 and targs.len() > 0:
+                        owner_type_args = targs
                 case _: ()
-        if owner_name == "":
+        if owner_name == "" or owner_type_args.len() == 0:
             val bname = _interp_plain_var_name(fbase, ctx)
             if bname != "":
                 if val bval = ctx.env.resolve_binding_peek(bname).value:
                     match bval:
                         case Value.Object(objv):
                             val ov: ObjectValue = objv
-                            val cname = ctx.env.store.class_name_of(ov.handle)
-                            owner_name = if cname != "": cname else: ov.class_name
+                            if owner_name == "":
+                                val cname = ctx.env.store.class_name_of(ov.handle)
+                                owner_name = if cname != "": cname else: ov.class_name
+                            if owner_type_args.len() == 0:
+                                owner_type_args = ctx.env.lookup_object_type_args(ov.handle)
                         case Value.Struct(stype, _):
-                            owner_name = stype
+                            if owner_name == "":
+                                owner_name = stype
                         case _: ()
-        if owner_name == "":
+        if owner_name == "" or owner_type_args.len() == 0:
             if val expr_ty = self.resolve_expr_hir_type(fbase, ctx):
-                match expr_ty.kind:
-                    case HirTypeKind.Named(tsym, _):
-                        owner_name = resolve_sym_name(tsym, ctx)
-                        if owner_name == "" and rt_heap_ref_wellformed(ctx.module) and rt_heap_ref_wellformed(ctx.module.symbols):
-                            if val sinfo = ctx.module.symbols.get_symbol_raw(tsym.id):
-                                owner_name = sinfo.name
-                        owner_name = interp_symbol_type_identity(owner_name, tsym, ctx)
+                val eff_expr_ty = interp_subst_env_type(expr_ty, ctx)
+                match eff_expr_ty.kind:
+                    case HirTypeKind.Named(tsym, targs):
+                        if owner_name == "":
+                            owner_name = resolve_sym_name(tsym, ctx)
+                            if owner_name == "" and rt_heap_ref_wellformed(ctx.module) and rt_heap_ref_wellformed(ctx.module.symbols):
+                                if val sinfo = ctx.module.symbols.get_symbol_raw(tsym.id):
+                                    owner_name = sinfo.name
+                            owner_name = interp_symbol_type_identity(owner_name, tsym, ctx)
+                        if owner_type_args.len() == 0 and targs.len() > 0:
+                            owner_type_args = targs
                     case _: ()
         if owner_name == "":
             return None
         val decl_fields = self.resolve_decl_fields_for_type(owner_name, ctx)
+        var tp_bindings: Dict<text, HirType> = {}
+        if owner_type_args.len() > 0:
+            val decl_tps = self.resolve_decl_type_params_for_type(owner_name, ctx)
+            if decl_tps.len() > 0:
+                tp_bindings = interp_build_type_bindings_from_args(decl_tps, owner_type_args)
         for df_ in decl_fields:
             val df: HirField = df_
             if df.name == ffield:
-                return Some(df.type_)
+                val field_ty = if tp_bindings.len() > 0: interp_subst_hir_type(df.type_, tp_bindings) else: df.type_
+                return Some(interp_subst_env_type(field_ty, ctx))
         None
 
     fn resolve_assign_slot_type(target: HirExpr, ctx: EvalContext) -> HirType?:
@@ -1751,7 +1977,7 @@ impl InterpreterBackendImpl:
                     if interp_type_is_concrete(vt):
                         return Some(HirType(kind: HirTypeKind.Dict(kt, vt), span: expr.span))
                 None
-            case HirExprKind.Call(callee, call_args, _):
+            case HirExprKind.Call(callee, call_args, call_type_args):
                 var cname = ""
                 match callee.kind:
                     case HirExprKind.NamedVar(_, n): cname = n
@@ -1761,16 +1987,78 @@ impl InterpreterBackendImpl:
                     if val inner_ty = self.resolve_expr_hir_type_depth(call_args[0].value, ctx, depth + 1):
                         return Some(HirType(kind: HirTypeKind.Optional(inner_ty), span: expr.span))
                 if cname != "":
-                    if val cf = self.resolve_function_by_name(cname, ctx): return self.declared_result_type(cf, true)
+                    if val cf = self.resolve_function_by_name(cname, ctx):
+                        if cf.type_params.len() > 0 or cf.is_generic_template:
+                            val tp_map = self.infer_call_type_params(cf, call_type_args, call_args, 0, None, [], ctx)
+                            if tp_map.len() > 0:
+                                val subst_ret = interp_subst_hir_type(cf.return_type, tp_map)
+                                if interp_type_is_concrete(subst_ret):
+                                    return Some(subst_ret)
+                        return self.declared_result_type(cf, true)
                     val csym = match callee.kind:
                         case HirExprKind.NamedVar(id, _) | HirExprKind.Var(id): id.id
                         case _: -1
                     if val owner = self.function_value_owner(cname, csym, ctx):
-                        if val cf = self.resolve_function_by_name(cname, self.module_context(owner, ctx)): return self.declared_result_type(cf, false)
+                        val owner_ctx = self.module_context(owner, ctx)
+                        if val cf = self.resolve_function_by_name(cname, owner_ctx):
+                            if cf.type_params.len() > 0 or cf.is_generic_template:
+                                val tp_map = self.infer_call_type_params(cf, call_type_args, call_args, 0, None, [], ctx)
+                                if tp_map.len() > 0:
+                                    val subst_ret = interp_subst_hir_type(cf.return_type, tp_map)
+                                    if interp_type_is_concrete(subst_ret):
+                                        return Some(subst_ret)
+                            return self.declared_result_type(cf, false)
+                    val ctor_ctx = self.constructor_context(callee, cname, ctx)
+                    val decl_fields = self.resolve_decl_fields_for_type(cname, ctor_ctx)
+                    val decl_tps = self.resolve_decl_type_params_for_type(cname, ctor_ctx)
+                    if decl_tps.len() > 0:
+                        val inferred_targs = self.infer_struct_type_args(decl_tps, decl_fields, call_type_args, call_args, ctx)
+                        if inferred_targs.len() > 0:
+                            val ctor_sym = if csym >= 0: SymbolId(id: csym) else: (self.resolve_decl_symbol_for_type(cname, ctor_ctx) ?? SymbolId(id: -1))
+                            return Some(HirType(kind: HirTypeKind.Named(ctor_sym, inferred_targs), span: expr.span))
+                None
+            case HirExprKind.StructLit(st_ty, st_fields):
+                match st_ty.kind:
+                    case HirTypeKind.Named(st_sym, st_targs):
+                        if st_targs.len() > 0:
+                            return Some(interp_subst_env_type(st_ty, ctx))
+                        val st_id = interp_hir_type_identity(st_ty, ctx)
+                        val decl_tps = self.resolve_decl_type_params_for_type(st_id, ctx)
+                        if decl_tps.len() > 0:
+                            val decl_fields = self.resolve_decl_fields_for_type(st_id, ctx)
+                            var st_call_args: [HirCallArg] = []
+                            for sf_ in st_fields:
+                                val sf_name: text = sf_[0]
+                                val sf_expr: HirExpr = sf_[1]
+                                st_call_args.push(HirCallArg(has_name: true, name: sf_name, value: sf_expr, span: sf_expr.span))
+                            val inferred_targs = self.infer_struct_type_args(decl_tps, decl_fields, [], st_call_args, ctx)
+                            if inferred_targs.len() > 0:
+                                return Some(HirType(kind: HirTypeKind.Named(st_sym, inferred_targs), span: expr.span))
+                    case _: ()
+                None
+            case HirExprKind.Binary(bop, bleft, bright):
+                val lt_opt = self.resolve_expr_hir_type_depth(bleft, ctx, depth + 1)
+                val rt_opt = self.resolve_expr_hir_type_depth(bright, ctx, depth + 1)
+                val lcode = if lt_opt.is_some(): hir_narrow_int_code(interp_subst_env_type(lt_opt.unwrap(), ctx)) else: 0
+                val rcode = if rt_opt.is_some(): hir_narrow_int_code(interp_subst_env_type(rt_opt.unwrap(), ctx)) else: 0
+                if lcode != 0 or rcode != 0:
+                    val ncode = narrow_int_result_code(bop, lcode, rcode, hir_plain_int_literal(bleft.kind), hir_plain_int_literal(bright.kind))
+                    if ncode != 0:
+                        val nbits = if ncode > 0: ncode else: 0 - ncode
+                        return Some(HirType(kind: HirTypeKind.Int(nbits, ncode > 0), span: expr.span))
+                if lt_opt.is_some() and rt_opt.is_some():
+                    val lt_eff = interp_subst_env_type(lt_opt.unwrap(), ctx)
+                    val rt_eff = interp_subst_env_type(rt_opt.unwrap(), ctx)
+                    match (lt_eff.kind, rt_eff.kind):
+                        case (HirTypeKind.Float(lb), HirTypeKind.Float(rb)):
+                            if lb == 32 and rb == 32:
+                                return Some(HirType(kind: HirTypeKind.Float(32), span: expr.span))
+                        case _: ()
                 None
             case HirExprKind.Cast(_, target_type):
-                if interp_type_is_concrete(target_type):
-                    return Some(target_type)
+                val eff_cast = interp_subst_env_type(target_type, ctx)
+                if interp_type_is_concrete(eff_cast):
+                    return Some(eff_cast)
                 None
             case HirExprKind.Unwrap(inner):
                 if val rt = self.resolve_expr_hir_type_depth(inner, ctx, depth + 1):
@@ -1781,6 +2069,11 @@ impl InterpreterBackendImpl:
             case HirExprKind.IntLit(_, suffix_opt):
                 if val suf = suffix_opt:
                     return interp_int_suffix_type(suf, expr.span)
+                None
+            case HirExprKind.FloatLit(_, suffix_opt) | HirExprKind.FloatLexeme(_, suffix_opt):
+                if val suf = suffix_opt:
+                    if suf == "f32": return Some(HirType(kind: HirTypeKind.Float(32), span: expr.span))
+                    if suf == "f64": return Some(HirType(kind: HirTypeKind.Float(64), span: expr.span))
                 None
             case _: None
 
@@ -2164,7 +2457,8 @@ impl InterpreterBackendImpl:
 
     fn exec_assign_stmt_body(target: HirExpr, op: HirAssignOp?, value: HirExpr, span: Span, ctx: EvalContext) -> Result<(), BackendError>:
         var stored_slot: HirType? = None
-        val may_be_narrow = target.has_type_ and match target.type_.kind:
+        val eff_target_type: HirType = if target.has_type_ and ctx.env.has_active_type_params(): interp_subst_env_type(target.type_, ctx) else: target.type_
+        val may_be_narrow = target.has_type_ and match eff_target_type.kind:
             case HirTypeKind.Int(bits, _): bits < 64
             case _: true
         if may_be_narrow:
@@ -2172,8 +2466,8 @@ impl InterpreterBackendImpl:
             val held_to_range = match op:
                 case None | Some(HirAssignOp.Add) | Some(HirAssignOp.Sub) | Some(HirAssignOp.Mul) | Some(HirAssignOp.Div) | Some(HirAssignOp.Mod): true
                 case _: false
-            if held_to_range and self.check_narrow_slot(value, target.type_, ctx)? and op.is_none():
-                stored_slot = Some(target.type_)
+            if held_to_range and self.check_narrow_slot(value, eff_target_type, ctx)? and op.is_none():
+                stored_slot = Some(eff_target_type)
         if not op.?:
             var may_need_ctx_int = false
             if rt_heap_ref_wellformed(value):
@@ -2236,16 +2530,19 @@ impl InterpreterBackendImpl:
         elif not op.?:
             # A float assigned to a declared f32 variable, field or element is
             # the f32 value (decision 13); the paths above look for integers.
+            # Generic struct/class fields bound to a narrow integer also narrow
+            # here when HIR left the target untyped (field declared `T`).
             # An element of a list is done (index_store_value).
-            val rounds = match target.kind:
-                case HirExprKind.Index(_, _): false
-                case _:
-                    match new_value:
-                        case Value.Float(_): true
-                        case _: false
-            if rounds:
-                if val float_slot = self.resolve_assign_slot_type(target, ctx):
-                    new_value = interp_narrow_init(value, new_value, float_slot)
+            val is_index_target = match target.kind:
+                case HirExprKind.Index(_, _): true
+                case _: false
+            val rounds = (not is_index_target) and match new_value:
+                case Value.Float(_): true
+                case _: false
+            val generic_narrow = (not is_index_target) and (ctx.env.has_generic_narrow_types or ctx.env.has_active_type_params()) and interp_may_need_narrowing(value, new_value)
+            if rounds or generic_narrow:
+                if val slot_ty = self.resolve_assign_slot_type(target, ctx):
+                    new_value = interp_narrow_init(value, new_value, slot_ty)
         if interp_has_vs_frames_v1():
             interp_note_val_struct_replacement(target, Some(value), op.is_some(), ctx)
         if interp_copyout_pin_candidate(target) and interp_place_root_runs_code(target):

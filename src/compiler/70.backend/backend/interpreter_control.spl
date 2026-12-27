@@ -28,7 +28,7 @@ use compiler.backend.interpreter_places.{interp_string_segments, interp_receiver
 use compiler.backend.interpreter_place_args.{interp_pure_or_lit_arg}
 use std.common.string_core.{char_from_code_inline, text_count_non_overlapping}
 use std.common.encoding.external_text.{bytes_to_text_checked}
-use compiler.backend.interpreter_calls.{interp_float_place, interp_check_scalar_place_v1, interp_one_level_v1, interp_value_type_identity, interp_fn_has_copyout_param, interp_copyout_pin_candidate, interp_copyout_prepin_needed, interp_copyout_index_is_plain, interp_scope_binding_owner, interp_guest_enum_identity, interp_lent_tail_clear, interp_lent_tail_take, interp_xfer_clear, interp_call_publish, interp_no_plan, interp_note_val_struct_replacement, interp_wrap_narrow_result, interp_narrow_init, interp_round_f32_result}
+use compiler.backend.interpreter_calls.{interp_float_place, interp_check_scalar_place_v1, interp_one_level_v1, interp_value_type_identity, interp_fn_has_copyout_param, interp_copyout_pin_candidate, interp_copyout_prepin_needed, interp_copyout_index_is_plain, interp_scope_binding_owner, interp_guest_enum_identity, interp_lent_tail_clear, interp_lent_tail_take, interp_xfer_clear, interp_call_publish, interp_no_plan, interp_note_val_struct_replacement, interp_wrap_narrow_result, interp_narrow_init, interp_round_f32_result, interp_subst_hir_type, interp_subst_env_type, interp_unify_type_params}
 use std.common.math.math.{
     math_abs, math_cbrt, math_clamp, math_cos, math_exp, math_hypot,
     math_max, math_min, math_pow, math_round, math_sin, math_sqrt,
@@ -940,19 +940,37 @@ fn interp_generic_enum_ctor_value(receiver: HirExpr, variant: text, args: [HirCa
                 val arg_for_slot = match interp_plan_enum_payload_slots(slot_names, args):
                     case Ok(plan): plan
                     case Err(msg): return Err(BackendError.runtime_error(msg, Some(span)))
+                var enum_tp_map: Dict<text, HirType> = {}
+                if e.type_params.len() > 0:
+                    for s in 0..slot_names.len():
+                        val arg_at: HirCallArg = args[arg_for_slot[s]]
+                        if val arg_ty = ctx.backend.resolve_expr_hir_type(arg_at.value, ctx):
+                            enum_tp_map = interp_unify_type_params(slot_types[s], interp_subst_env_type(arg_ty, ctx), enum_tp_map)
                 var stored_named: [Value] = []
                 for s in 0..slot_names.len():
                     val arg_idx = arg_for_slot[s]
                     val arg_at: HirCallArg = args[arg_idx]
-                    stored_named.push(interp_narrow_init(arg_at.value, interp_float_place(values[arg_idx], slot_types[s])?, slot_types[s]))
+                    val eff_slot = if enum_tp_map.len() > 0: interp_subst_hir_type(slot_types[s], enum_tp_map) else: slot_types[s]
+                    ctx.backend.validate_contextual_integer_slot(arg_at.value, eff_slot, ctx)?
+                    stored_named.push(interp_narrow_init(arg_at.value, interp_float_place(values[arg_idx], eff_slot)?, eff_slot))
                 val ep: EnumPayloadValue = EnumPayloadValue.Tuple(stored_named)
                 val ep_opt: EnumPayloadValue? = Some(ep)
                 return Ok(Some(Value.Enum(enum_identity, variant, ep_opt)))
+            var enum_tp_map: Dict<text, HirType> = {}
+            if e.type_params.len() > 0:
+                var ti = 0
+                while ti < slot_types.len() and ti < args.len():
+                    val arg_ti: HirCallArg = args[ti]
+                    if val arg_ty = ctx.backend.resolve_expr_hir_type(arg_ti.value, ctx):
+                        enum_tp_map = interp_unify_type_params(slot_types[ti], interp_subst_env_type(arg_ty, ctx), enum_tp_map)
+                    ti = ti + 1
             var stored: [Value] = []
             for value in values:
                 val at = stored.len()
                 val arg_at: HirCallArg = args[at]
-                stored.push(interp_narrow_init(arg_at.value, interp_float_place(value, slot_types[at])?, slot_types[at]))
+                val eff_slot = if enum_tp_map.len() > 0: interp_subst_hir_type(slot_types[at], enum_tp_map) else: slot_types[at]
+                ctx.backend.validate_contextual_integer_slot(arg_at.value, eff_slot, ctx)?
+                stored.push(interp_narrow_init(arg_at.value, interp_float_place(value, eff_slot)?, eff_slot))
             val ep: EnumPayloadValue = EnumPayloadValue.Tuple(stored)
             val ep_opt: EnumPayloadValue? = Some(ep)
             return Ok(Some(Value.Enum(enum_identity, variant, ep_opt)))
@@ -2652,8 +2670,11 @@ impl InterpreterBackendImpl:
         val um_args: [HirCallArg] = if um_pargs.len() > 0: um_pargs else: args
         val um_depth = self.copyout_begin(ctx)
         interp_call_publish(um_depth, um_kept, true, receiver, args)
+        if ctx.env.has_generic_narrow_types or ctx.env.has_active_type_params():
+            ctx.env.set_pending_receiver_type(self.resolve_expr_hir_type(receiver, ctx))
         if val found = self.call_method_by_key_with_hir_args("{owner_type}::{method_name}", um_args, true, 1, with_self, ctx):
             return self.copyout_finish(found, true, um_pin ?? receiver, um_args, um_depth, ctx, span)
+        ctx.env.take_pending_receiver_type()
         interp_xfer_clear()
         # A user enum with no own to_text / to_string prints its variant
         # (owner decision 2026-12-07), the interpolation text.
@@ -2920,7 +2941,10 @@ impl InterpreterBackendImpl:
                     case HirTypeKind.Float(bits):
                         if bits == 32:
                             sum = interp_round_f32_result(Ok(sum))?
-                    case _: ()
+                    case _:
+                        val slot_code = hir_narrow_int_code(slot)
+                        if slot_code != 0:
+                            sum = interp_wrap_narrow_result(Ok(sum), slot_code)?
         interp_note_val_struct_replacement(receiver, None, true, ctx)
         self.store_place(receiver, sum, ctx, span)?
         Ok(sum)

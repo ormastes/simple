@@ -19,7 +19,7 @@ use compiler.core.unit_constraint.{unit_mark_method_v1, unit_constraint_predicat
 use compiler.backend.backend_types.*
 use compiler.backend.env.{EvalContext, env_is_float}
 use compiler.backend.interpreter.{InterpreterBackendImpl, interp_hir_expr_unsigned_ctx, interp_int_to_f64, interp_is_uninit_marker_init, resolve_sym_name}
-use compiler.backend.interpreter_calls.{interp_find_method, interp_symbol_type_identity, interp_value_type_identity, interp_copyout_pin_candidate, interp_guest_enum_identity, interp_call_publish_vals, interp_publish_wanted, interp_no_plan, interp_float_place, interp_check_scalar_place_v1, interp_may_need_narrowing, interp_narrow_init, interp_narrow_to_slot}
+use compiler.backend.interpreter_calls.{interp_find_method, interp_symbol_type_identity, interp_value_type_identity, interp_copyout_pin_candidate, interp_guest_enum_identity, interp_call_publish_vals, interp_publish_wanted, interp_no_plan, interp_float_place, interp_check_scalar_place_v1, interp_may_need_narrowing, interp_narrow_init, interp_narrow_to_slot, interp_subst_hir_type, interp_build_type_bindings_from_args, interp_bindings_have_narrow}
 
 # `f` as an integer of width code `code` (0: 64 bits). A narrow type saturates
 # at its bounds and takes 0 for NaN, compared before the conversion so a native
@@ -765,7 +765,25 @@ impl InterpreterBackendImpl:
 
     fn eval_struct_lit(type_: HirType, fields: [(text, HirExpr)], ctx: EvalContext) -> Result<Value, BackendError>:
         val type_name = interp_hir_type_name(type_, ctx)
-        val decl_fields = self.resolve_decl_fields_for_type(interp_hir_type_identity(type_, ctx), ctx)
+        val type_id = interp_hir_type_identity(type_, ctx)
+        val decl_fields = self.resolve_decl_fields_for_type(type_id, ctx)
+        val decl_tps = self.resolve_decl_type_params_for_type(type_id, ctx)
+        var tp_bindings: Dict<text, HirType> = {}
+        if decl_tps.len() > 0:
+            var explicit_targs: [HirType] = []
+            match type_.kind:
+                case HirTypeKind.Named(_, targs): explicit_targs = targs
+                case _: ()
+            var st_call_args: [HirCallArg] = []
+            for sf_ in fields:
+                val sf_name: text = sf_[0]
+                val sf_expr: HirExpr = sf_[1]
+                st_call_args.push(HirCallArg(has_name: true, name: sf_name, value: sf_expr, span: sf_expr.span))
+            val inferred_targs = self.infer_struct_type_args(decl_tps, decl_fields, explicit_targs, st_call_args, ctx)
+            if inferred_targs.len() > 0:
+                tp_bindings = interp_build_type_bindings_from_args(decl_tps, inferred_targs)
+                if tp_bindings.len() > 0 and interp_bindings_have_narrow(tp_bindings):
+                    ctx.env.has_generic_narrow_types = true
         var out: Dict<text, Value> = {}
         for f in fields:
             val fname: text = f[0]
@@ -776,12 +794,13 @@ impl InterpreterBackendImpl:
             for df_ in decl_fields:
                 val df: HirField = df_
                 if df.name == fname:
+                    val eff_df_ty: HirType = if tp_bindings.len() > 0: interp_subst_hir_type(df.type_, tp_bindings) else: df.type_
                     decl_type = Some(df.type_)
-                    match df.type_.kind:
-                        case HirTypeKind.Float(_): place = Some(df.type_)
+                    match eff_df_ty.kind:
+                        case HirTypeKind.Float(_): place = Some(eff_df_ty)
                         case _: ()
-                    if self.check_narrow_slot(fexpr, df.type_, ctx)?:
-                        slot_type = Some(df.type_)
+                    if self.check_narrow_slot(fexpr, eff_df_ty, ctx)?:
+                        slot_type = Some(eff_df_ty)
                     break
             var fvalue = self.eval_expr(fexpr, ctx)?
             if (interp_is_option(fvalue) or interp_absent(fvalue)) and decl_type.is_some():
@@ -789,8 +808,8 @@ impl InterpreterBackendImpl:
             if decl_type.is_some():
                 fvalue = interp_check_scalar_place_v1(fvalue, decl_type.unwrap(), "field '{type_name}.{fname}'", fexpr.span)?
             out[fname] = if slot_type.is_some(): interp_narrow_init(fexpr, fvalue, slot_type.unwrap()) else: fvalue
-        val filled = self.fill_struct_lit_defaults(interp_hir_type_identity(type_, ctx), out, ctx)?
-        Ok(backend_value_struct_v1(interp_hir_type_identity(type_, ctx), filled))
+        val filled = self.fill_struct_lit_defaults(type_id, out, ctx)?
+        Ok(backend_value_struct_v1(type_id, filled))
 
     fn eval_enum_lit(type_: HirType, variant: text, payload: HirEnumPayload?, ctx: EvalContext) -> Result<Value, BackendError>:
         # Only an unqualified wrapper or its own declared type may use
@@ -835,6 +854,7 @@ impl InterpreterBackendImpl:
                         val slots = interp_enum_payload_types(type_identity, variant, ctx)
                         if slots.len() == values.len():
                             for at in 0..slots.len():
+                                self.validate_contextual_integer_slot(payload_exprs[at], slots[at], ctx)?
                                 values[at] = interp_narrow_init(payload_exprs[at], interp_float_place(values[at], slots[at])?, slots[at])
                     val ep: EnumPayloadValue = EnumPayloadValue.Tuple(values)
                     val ep_opt: EnumPayloadValue? = Some(ep)

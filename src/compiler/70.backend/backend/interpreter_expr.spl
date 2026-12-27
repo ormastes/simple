@@ -4,7 +4,8 @@ use compiler.backend.backend_types.{BackendError, Value, backend_value_option_v1
 # Split from interpreter.spl to bound the largest physical parser surface.
 
 use compiler.hir.hir.*
-use compiler.hir.hir_definitions.{hir_narrow_int_code}
+use compiler.hir.hir_definitions.{hir_narrow_int_code, hir_plain_int_literal}
+use compiler.hir.hir_operators.{narrow_int_result_code}
 use compiler.hir.hir_types.{SymbolId}
 use compiler.common.diagnostics.span.{Span}
 use compiler.backend.backend_types.*
@@ -19,7 +20,7 @@ use compiler.backend.interpreter.{
     interp_enum_discriminant_raw
 }
 use compiler.backend.interpreter_calls.*
-use compiler.backend.interpreter_calls.{interp_wrap_narrow_result, interp_round_f32_result}
+use compiler.backend.interpreter_calls.{interp_wrap_narrow_result, interp_round_f32_result, interp_subst_env_type}
 use compiler.hir.presence_tested_symbols_v1.{hir_operator_reads_value_v1}
 use compiler.backend.interpreter_optional.{interp_absent, interp_is_array_accessor, interp_open_accessor, interp_open_element, interp_open_element_mark, interp_open_operand, interp_open_plain_element, interp_open_present, interp_present_inner, interp_take_array_accessor}
 use compiler.backend.interpreter_places.{INTERP_OBJECT_ROOT, interp_object_place, interp_place_has_range, interp_place_root_runs_code, interp_is_builtin_collection, interp_value_needs_type_for_format}
@@ -385,18 +386,40 @@ impl InterpreterBackendImpl:
                 # so the untyped i64 path costs one field test for each side.
                 var left_u = false
                 var right_u = false
+                val has_active_tp = ctx.env.has_active_type_params()
                 if is_pow and rv.is_int():
                     right_u = interp_hir_expr_unsigned_ctx(right, ctx)
+                val by_value_op = match bin_op_t:
+                    case HirBinOp.Div | HirBinOp.Mod | HirBinOp.Lt | HirBinOp.LtEq | HirBinOp.Gt | HirBinOp.GtEq | HirBinOp.Eq | HirBinOp.NotEq: lv.is_int() and rv.is_int()
+                    case _: false
                 if left.has_type_ or right.has_type_:
                     # `/ % < <= > >= == !=` of two ints go by value when a side
                     # is unsigned (interpreter_binop.spl, interp_mixed_order).
-                    val by_value_op = match bin_op_t:
-                        case HirBinOp.Div | HirBinOp.Mod | HirBinOp.Lt | HirBinOp.LtEq | HirBinOp.Gt | HirBinOp.GtEq | HirBinOp.Eq | HirBinOp.NotEq: lv.is_int() and rv.is_int()
-                        case _: false
                     if left.has_type_ and (is_shr or by_value_op or (lv.is_int() and not rv.is_int())):
                         left_u = interp_hir_expr_unsigned(left)
+                        if not left_u and has_active_tp:
+                            val eff_lt = interp_subst_env_type(left.type_, ctx)
+                            match eff_lt.kind:
+                                case HirTypeKind.Int(_, signed): left_u = not signed
+                                case _: ()
                     if not is_pow and right.has_type_ and (by_value_op or (rv.is_int() and not lv.is_int())):
                         right_u = interp_hir_expr_unsigned(right)
+                        if not right_u and has_active_tp:
+                            val eff_rt = interp_subst_env_type(right.type_, ctx)
+                            match eff_rt.kind:
+                                case HirTypeKind.Int(_, signed): right_u = not signed
+                                case _: ()
+                if has_active_tp and (is_shr or by_value_op):
+                    if not left_u and not left.has_type_:
+                        if val lt_res = self.resolve_expr_hir_type(left, ctx):
+                            match interp_subst_env_type(lt_res, ctx).kind:
+                                case HirTypeKind.Int(_, signed): left_u = not signed
+                                case _: ()
+                    if not right_u and not is_pow and not right.has_type_:
+                        if val rt_res = self.resolve_expr_hir_type(right, ctx):
+                            match interp_subst_env_type(rt_res, ctx).kind:
+                                case HirTypeKind.Int(_, signed): right_u = not signed
+                                case _: ()
                 match lv:
                     case Value.Array(_):
                         match bin_op_t:
@@ -407,11 +430,33 @@ impl InterpreterBackendImpl:
                 if tracing:
                     itrace("[EE] Binary eval_binop returned nil={bo_res == nil}")
                 if not expr.has_type_:
+                    if has_active_tp or ctx.env.has_generic_narrow_types:
+                        match bo_res:
+                            case Ok(Value.Int(_)):
+                                val lt_opt = self.resolve_expr_hir_type(left, ctx)
+                                val rt_opt = self.resolve_expr_hir_type(right, ctx)
+                                val lcode = if lt_opt.is_some(): hir_narrow_int_code(interp_subst_env_type(lt_opt.unwrap(), ctx)) else: 0
+                                val rcode = if rt_opt.is_some(): hir_narrow_int_code(interp_subst_env_type(rt_opt.unwrap(), ctx)) else: 0
+                                if lcode != 0 or rcode != 0:
+                                    val ncode = narrow_int_result_code(bin_op_t, lcode, rcode, hir_plain_int_literal(left.kind), hir_plain_int_literal(right.kind))
+                                    if ncode != 0:
+                                        return interp_wrap_narrow_result(bo_res, ncode)
+                            case Ok(Value.Float(_)):
+                                val lt_opt = self.resolve_expr_hir_type(left, ctx)
+                                val rt_opt = self.resolve_expr_hir_type(right, ctx)
+                                if lt_opt.is_some() and rt_opt.is_some():
+                                    match (interp_subst_env_type(lt_opt.unwrap(), ctx).kind, interp_subst_env_type(rt_opt.unwrap(), ctx).kind):
+                                        case (HirTypeKind.Float(lb), HirTypeKind.Float(rb)):
+                                            if lb == 32 and rb == 32:
+                                                return interp_round_f32_result(bo_res)
+                                        case _: ()
+                            case _: ()
                     return bo_res
-                match expr.type_.kind:
+                val eff_expr_ty = if has_active_tp: interp_subst_env_type(expr.type_, ctx) else: expr.type_
+                match eff_expr_ty.kind:
                     case HirTypeKind.Float(result_bits):
                         if result_bits == 32: interp_round_f32_result(bo_res) else: bo_res
-                    case _: interp_wrap_narrow_result(bo_res, hir_narrow_int_code(expr.type_))
+                    case _: interp_wrap_narrow_result(bo_res, hir_narrow_int_code(eff_expr_ty))
 
             case HirExprKind.Unary(op, operand):
                 if tracing:
@@ -440,7 +485,15 @@ impl InterpreterBackendImpl:
                                 val unit_id = interp_value_type_identity(v, ctx)
                                 return self.unit_value_v1(neg_word, unit_field_ty, unit_id.split("\u001f")[0], unit_id, expr.span)
                         val un_res = self.eval_unaryop(op_t, v, expr.span)
-                        return if expr.has_type_: interp_wrap_narrow_result(un_res, hir_narrow_int_code(expr.type_)) else: un_res
+                        if expr.has_type_:
+                            val eff_un_ty = if ctx.env.has_active_type_params(): interp_subst_env_type(expr.type_, ctx) else: expr.type_
+                            return interp_wrap_narrow_result(un_res, hir_narrow_int_code(eff_un_ty))
+                        if (ctx.env.has_active_type_params() or ctx.env.has_generic_narrow_types) and (op_t == HirUnaryOp.Neg or op_t == HirUnaryOp.BitNot):
+                            if val op_ty = self.resolve_expr_hir_type(operand, ctx):
+                                val ucode = hir_narrow_int_code(interp_subst_env_type(op_ty, ctx))
+                                if ucode != 0:
+                                    return interp_wrap_narrow_result(un_res, ucode)
+                        return un_res
 
             case HirExprKind.If(cond, then_, else_):
                 if tracing:
@@ -465,7 +518,7 @@ impl InterpreterBackendImpl:
                 else:
                     Ok(Value.Nil)
 
-            case HirExprKind.Call(callee, args, _):
+            case HirExprKind.Call(callee, args, type_args):
                 if tracing:
                     itrace("[EE] Call arm")
                 # Typed rebinds: extracted ANY-ish payloads misread on stage4
@@ -473,6 +526,7 @@ impl InterpreterBackendImpl:
                 # element read disc=-1 garbage (bug doc iteration 18).
                 val call_callee_t: HirExpr = callee
                 val call_args_t: [HirCallArg] = args
+                val call_type_args_t: [HirType] = type_args
                 var arg_values: [Value] = if call_args_t.len() == 0: interp_empty_values_v1() else: []
                 # `mut` copy-out: module-level place indices pinned per argument
                 # right after it is evaluated (copyout_pin_arg_at); the callee
@@ -596,6 +650,8 @@ impl InterpreterBackendImpl:
                                         val alias_depth = self.copyout_begin(ctx)
                                         if interp_publish_wanted(cp_kept, arg_values):
                                             interp_call_publish_args(alias_depth, cp_kept, call_args_t, arg_values)
+                                        if call_type_args_t.len() > 0:
+                                            ctx.env.set_pending_call_type_args(call_type_args_t)
                                         val alias_res = self.dispatch_hir_call_by_names(alias_fn, cp_args, 0, arg_values, ctx, alias_ctx)
                                         return self.copyout_finish(alias_res, false, call_callee_t, cp_args, alias_depth, ctx, expr.span)
                             if cp_args.len() > 0:
@@ -604,6 +660,8 @@ impl InterpreterBackendImpl:
                             val named_depth = self.copyout_begin(ctx)
                             if interp_publish_wanted(cp_kept, arg_values):
                                 interp_call_publish_args(named_depth, cp_kept, call_args_t, arg_values)
+                            if call_type_args_t.len() > 0:
+                                ctx.env.set_pending_call_type_args(call_type_args_t)
                             val named_res = self.dispatch_hir_call_by_names(named_fn, cp_args, 0, arg_values, ctx, ctx)
                             if interp_copyout_pending_v1(named_depth):
                                 return self.copyout_finish(named_res, false, call_callee_t, cp_args, named_depth, ctx, expr.span)
@@ -612,7 +670,7 @@ impl InterpreterBackendImpl:
                         # (b)): `P(x: 5)` lowers to a Call whose callee names a
                         # declared struct/class. After builtin + user-fn misses,
                         # build a Value.Struct from the args.
-                        val struct_result = self.try_construct_struct(cname_t, call_args_t, arg_values, self.constructor_context(call_callee_t, cname_t, ctx))
+                        val struct_result = self.try_construct_struct_typed(cname_t, call_type_args_t, call_args_t, arg_values, ctx, self.constructor_context(call_callee_t, cname_t, ctx))
                         if struct_result.?:
                             if tracing:
                                 itrace("[EE] Call struct-construct name={cname_t}")
@@ -625,6 +683,8 @@ impl InterpreterBackendImpl:
                 val cf_depth = self.copyout_begin(ctx)
                 if interp_publish_wanted(cp_kept, arg_values):
                     interp_call_publish_args(cf_depth, cp_kept, call_args_t, arg_values)
+                if call_type_args_t.len() > 0:
+                    ctx.env.set_pending_call_type_args(call_type_args_t)
                 val cf_res = self.call_function_with_hir_args(fn_value, cp_args, true, arg_values, ctx, expr.span)
                 self.copyout_finish(cf_res, false, call_callee_t, cp_args, cf_depth, ctx, expr.span)
 
@@ -746,6 +806,8 @@ impl InterpreterBackendImpl:
                         val im_depth = self.copyout_begin(ctx)
                         if interp_publish_wanted(im_kept, arg_values):
                             interp_call_publish_vals(im_depth, im_kept, true, receiver, args, arg_values)
+                        if ctx.env.has_generic_narrow_types or ctx.env.has_active_type_params():
+                            ctx.env.set_pending_receiver_type(self.resolve_expr_hir_type(receiver, ctx))
                         val im_res = self.call_function_by_id_with_hir_args(method_id, im_args, true, 1, arg_values, ctx, expr.span)
                         self.copyout_finish(im_res, true, im_recv, im_args, im_depth, ctx, expr.span)
 
