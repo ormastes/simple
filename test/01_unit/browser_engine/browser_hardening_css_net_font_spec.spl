@@ -1,0 +1,126 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-BROWSER-HARDEN-CSS-NET-FONT
+
+use std.spec.step
+use std.spec.*
+
+use std.common.encoding.sfnt.{OtFont, OtTable}
+use std.common.encoding.sfnt_cmap.{sfnt_cmap_glyph_id, sfnt_cmap_glyph_ids_into}
+use std.gc_async_mut.gpu.browser_engine.net.entity.request_types.{
+    FetchResponse, decode_html_bytes_with_charset
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
+    simple_web_layout_render_html_draw_ir_result
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_presentable_engine2d
+}
+
+describe "Browser engine CSS, HTML charset, border packing, and SFNT cmap hardening":
+
+    it "matches CSS backslash-escaped class selectors (Tailwind patterns) and resolves var()":
+        # @req REQ-BROWSER-HARDEN-CSS-NET-FONT
+        step("Render HTML with backslash-escaped Tailwind selectors and CSS custom properties")
+        val html = "<!DOCTYPE html><html><head><style>" +
+            ":root { --accent: #1d4ed8; --surface: #fef3c7; }\n" +
+            "*, ::before, ::after { --tw-border-spacing-x: 0; --tw-translate-x: 0; }\n" +
+            ".md\\:flex { background-color: var(--accent); color: #ffffff; padding: 12px; }\n" +
+            ".w-1\\.5 { background-color: var(--surface); padding: 8px; }\n" +
+            ".bg-\\[\\#111\\] { background-color: #111111; color: #f8fafc; padding: 8px; }\n" +
+            ".\\31 \\/2 { background-color: #dc2626; padding: 6px; }\n" +
+            "</style></head><body>" +
+            "<div class=\"md:flex\">Escaped colon</div>" +
+            "<div class=\"w-1.5\">Escaped dot</div>" +
+            "<div class=\"bg-[#111]\">Escaped brackets</div>" +
+            "<div class=\"1/2\">Hex escaped leading digit</div>" +
+            "</body></html>"
+        val ir = simple_web_layout_render_html_draw_ir_result(html, 640, 400)
+        var found_accent = false
+        var found_surface = false
+        var found_dark = false
+        var found_red_border = false
+        for batch in ir.composition.batches:
+            for cmd in batch.commands:
+                if cmd.color == 0xFF1D4ED8u32:
+                    found_accent = true
+                if cmd.color == 0xFFFEF3C7u32:
+                    found_surface = true
+                if cmd.color == 0xFF111111u32:
+                    found_dark = true
+                if cmd.color == 0xFFDC2626u32:
+                    found_red_border = true
+                for prop in cmd.computed_style:
+                    if prop.value.contains("#1d4ed8") or prop.value.contains("1d4ed8"):
+                        found_accent = true
+        expect(found_accent).to_equal(true)
+        expect(found_surface).to_equal(true)
+        expect(found_dark).to_equal(true)
+        expect(found_red_border).to_equal(true)
+
+    it "packs 1px and 2px dotted borders into dash-runs DrawIR commands without command explosion":
+        # @req REQ-BROWSER-HARDEN-CSS-NET-FONT
+        step("Render wide 1px dotted borders and verify bounded DrawIR command count and pixels")
+        val html = """<!DOCTYPE html><html><head><style>
+.box { width: 500px; height: 40px; border-bottom: 1px dotted #334155; border-top: 2px dotted #0f766e; }
+</style></head><body><div class="box">Dotted row 1</div><div class="box">Dotted row 2</div></body></html>"""
+        val ir = simple_web_layout_render_html_draw_ir_result(html, 640, 400)
+        var total_cmds: i64 = 0
+        var dash_run_cmds: i64 = 0
+        for batch in ir.composition.batches:
+            total_cmds = total_cmds + batch.commands.len().to_i64()
+            for cmd in batch.commands:
+                for prop in cmd.computed_style:
+                    if prop.key == "dash-runs" and prop.value != "":
+                        dash_run_cmds = dash_run_cmds + 1
+        expect(dash_run_cmds > 0).to_equal(true)
+        expect(total_cmds < 64).to_equal(true)
+        val frame = simple_web_layout_render_html_presentable_engine2d(html, 640, 400, "software")
+        expect(frame.pixels.len()).to_equal(640 * 400)
+        expect(frame.skipped_command_count).to_equal(0)
+
+    it "decodes non-UTF-8 HTML bytes using Windows-1252 / ISO-8859-1 fallback":
+        # @req REQ-BROWSER-HARDEN-CSS-NET-FONT
+        step("Decode valid UTF-8 and legacy Windows-1252 bytes via FetchResponse.body_text_html()")
+        # "<title>Lua " + 0xA9 (copyright) + " " + 0x80 (Euro in cp1252) + "</title>"
+        val legacy_bytes: [u8] = [
+            60u8, 116u8, 105u8, 116u8, 108u8, 101u8, 62u8,
+            76u8, 117u8, 97u8, 32u8, 0xA9u8, 32u8, 0x80u8,
+            60u8, 47u8, 116u8, 105u8, 116u8, 108u8, 101u8, 62u8
+        ]
+        val decoded = decode_html_bytes_with_charset(legacy_bytes, "text/html; charset=ISO-8859-1")
+        expect(decoded).to_contain("<title>Lua ")
+        expect(decoded).to_contain("©")
+        expect(decoded).to_contain("€")
+        expect(decoded).to_contain("</title>")
+        val resp = FetchResponse(status: 200, headers: "Content-Type: text/html; charset=ISO-8859-1", body: legacy_bytes)
+        expect(resp.body_text_html()).to_contain("©")
+
+    it "looks up non-ASCII and ASCII glyph ids directly in SFNT format-12 and format-4 cmaps":
+        # @req REQ-BROWSER-HARDEN-CSS-NET-FONT
+        step("Verify direct raw binary-search cmap lookup for BMP and CJK/Hangul codepoints")
+        # cmap header (2 subtables): fmt4 (U+0041 -> 10) + fmt12 (U+0041 -> 99, U+AC00..U+AC02 -> 500..502)
+        val blob: [u8] = [
+            0u8, 0u8, 0u8, 2u8,
+            0u8, 3u8, 0u8, 1u8, 0u8, 0u8, 0u8, 20u8,
+            0u8, 3u8, 0u8, 10u8, 0u8, 0u8, 0u8, 52u8,
+            # fmt4 at offset 20 (len 32)
+            0u8, 4u8, 0u8, 32u8, 0u8, 0u8, 0u8, 4u8, 0u8, 4u8, 0u8, 1u8, 0u8, 0u8,
+            0u8, 65u8, 255u8, 255u8, 0u8, 0u8, 0u8, 65u8, 255u8, 255u8,
+            255u8, 201u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8,
+            # fmt12 at offset 52 (len 40 = 16 + 2*12)
+            0u8, 12u8, 0u8, 0u8, 0u8, 0u8, 0u8, 40u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 2u8,
+            # group 0: 0x0041..0x0041 -> 99
+            0u8, 0u8, 0u8, 65u8, 0u8, 0u8, 0u8, 65u8, 0u8, 0u8, 0u8, 99u8,
+            # group 1: 0xAC00..0xAC02 -> 500
+            0u8, 0u8, 0xACu8, 0x00u8, 0u8, 0u8, 0xACu8, 0x02u8, 0u8, 0u8, 0x01u8, 0xF4u8
+        ]
+        val font = OtFont(blob: blob, tables: [OtTable(tag: 1668112752u32, offset: 0u32, length: 92u32)])
+        expect(sfnt_cmap_glyph_id(font, 65u32)).to_equal(99u32)
+        expect(sfnt_cmap_glyph_id(font, 0xAC00u32)).to_equal(500u32)
+        expect(sfnt_cmap_glyph_id(font, 0xAC02u32)).to_equal(502u32)
+        expect(sfnt_cmap_glyph_id(font, 0xAC03u32)).to_equal(0u32)
+        var out: [i64] = [0, 0, 0]
+        sfnt_cmap_glyph_ids_into(font, [65, 0xAC01, 0xAC05], out)
+        expect(out[0]).to_equal(99)
+        expect(out[1]).to_equal(501)
+        expect(out[2]).to_equal(0)

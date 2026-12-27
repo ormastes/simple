@@ -76,12 +76,9 @@ fn _adv_ascii_slot(identity: text, font_size: i32) -> i32:
             return i
         i = i + 1
     -1
-var _adv_overflow_identity: [text] = []
-var _adv_overflow_size: [i32] = []
-var _adv_overflow_cp: [i32] = []
-var _adv_overflow_val: [i32] = []
-val _ADV_OVERFLOW_CAP: i32 = 1024
-var _adv_overflow_cursor: i32 = 0
+var _adv_overflow_map: Dict<text, i32> = {}
+var _adv_overflow_count: i32 = 0
+val _ADV_OVERFLOW_CAP: i32 = 16384
 
 # ---------------------------------------------------------------------------
 # Per-face ASCII glyph-id table (2026-09-12). A glyph id is a property of the
@@ -468,12 +465,9 @@ fn _adv_cache_lookup(identity: text, font_size: i32, codepoint: i32) -> i32:
         if slot >= 0:
             return _adv_ascii_vals[slot][codepoint - _ADV_ASCII_LO]
         return -1
-    var i: i32 = 0
-    while i < _adv_overflow_cp.len():
-        if (_adv_overflow_cp[i] == codepoint and _adv_overflow_size[i] == font_size and
-            _adv_overflow_identity[i] == identity):
-            return _adv_overflow_val[i]
-        i = i + 1
+    val key = "{identity}\t{font_size}\t{codepoint}"
+    if _adv_overflow_map.has(key):
+        return _adv_overflow_map[key]
     -1
 
 fn _adv_cache_store(identity: text, font_size: i32, codepoint: i32, advance: i32):
@@ -499,19 +493,13 @@ fn _adv_cache_store(identity: text, font_size: i32, codepoint: i32, advance: i32
         bucket[codepoint - _ADV_ASCII_LO] = advance
         _adv_ascii_vals[slot] = bucket
         return
-    if _adv_overflow_cp.len() < _ADV_OVERFLOW_CAP:
-        _adv_overflow_identity = _adv_overflow_identity.push(identity)
-        _adv_overflow_size = _adv_overflow_size.push(font_size)
-        _adv_overflow_cp = _adv_overflow_cp.push(codepoint)
-        _adv_overflow_val = _adv_overflow_val.push(advance)
-        return
-    # Bounded ring-buffer overwrite once full -- same pattern as
-    # _resolved_font_metric_store above, never grows unbounded.
-    _adv_overflow_identity[_adv_overflow_cursor] = identity
-    _adv_overflow_size[_adv_overflow_cursor] = font_size
-    _adv_overflow_cp[_adv_overflow_cursor] = codepoint
-    _adv_overflow_val[_adv_overflow_cursor] = advance
-    _adv_overflow_cursor = (_adv_overflow_cursor + 1) % _ADV_OVERFLOW_CAP
+    if _adv_overflow_count >= _ADV_OVERFLOW_CAP:
+        _adv_overflow_map = {}
+        _adv_overflow_count = 0
+    val key = "{identity}\t{font_size}\t{codepoint}"
+    if not _adv_overflow_map.has(key):
+        _adv_overflow_count = _adv_overflow_count + 1
+    _adv_overflow_map[key] = advance
 use std.nogc_sync_mut.sffi.spl_fonts.{FontRasterizer, LayoutGlyph, SubpixelGlyphBitmap}
 use std.common.encoding.sfnt.{font_unmanaged_identity_face_spec, font_face_spec_path, font_face_spec_index, sfnt_face_blob}
 use std.nogc_sync_mut.text_layout.font_provider.{
@@ -922,7 +910,19 @@ fn _browser_default_font_lock_release(active: Mutex):
     _font_mutex_release(active)
 
 fn _browser_default_font_cache_key(family: text) -> text:
-    if family.trim().starts_with("__simple_font_face__|"):
+    val trimmed = family.trim()
+    if trimmed.starts_with("__simple_font_face__|"):
+        val rest = trimmed.substring(21, trimmed.byte_len())
+        val sep = rest.index_of("|")
+        val source = if sep >= 0: rest.substring(0, sep).trim() else: rest.trim()
+        if (
+            source.starts_with("/usr/share/fonts/") or
+            source.starts_with("/usr/local/share/fonts/") or
+            source.starts_with("/System/Library/Fonts/") or
+            source.starts_with("/Library/Fonts/") or
+            source.starts_with("C:\\Windows\\Fonts\\")
+        ):
+            return "__sys_face__|" + source
         return ""
     val candidates = browser_font_candidates_for_family(family)
     if candidates.len() == 0:
@@ -1289,6 +1289,8 @@ fn _browser_default_for_family_cached(family: text) -> (FontRenderer, bool):
         _browser_default_font_families = _browser_default_font_families.push(cache_key)
         _browser_default_font_paths = _browser_default_font_paths.push(resolved_path)
         _browser_default_font_lock_release(store_lock)
+        _browser_default_font_live_store(cache_key, renderer)
+        return (renderer, true)
     (renderer, false)
 
 # GLYPH-FIX-3 (2026-07-19): gated producer-side atlas probe. Prints the
@@ -3664,6 +3666,22 @@ class FontRenderer:
                         (index_meta[2] as i32) * 1000
                     _adv_cache_store(_adv_identity, font_size, codepoint, _adv_index)
                     return _adv_index
+            if _gid < 0:
+                # Non-ASCII codepoint on a selected-outline blob: read hmtx
+                # advance directly via O(log G) raw cmap lookup, skipping both
+                # the redundant has_glyph cmap pass and full CFF/glyf outline
+                # decoding in sfnt_measure_glyph_into.
+                var cp_meta: [i64] = [0; 20]
+                val _sa_cp_t0 = _fr_probe_now()
+                sfnt_glyph_advance_into(self.selected_outline.bytes, SFNT_GLYPH_SELECTOR_CODEPOINT, codepoint.to_i64(), font_size.to_i64(), cp_meta)
+                _fr_probe_add_gadv_sfnt(_fr_probe_now() - _sa_cp_t0)
+                if cp_meta[7] == 310031 and cp_meta[2] > 0:
+                    val _adv_cp = if cp_meta[18] > 0:
+                        cp_meta[18] as i32
+                    else:
+                        (cp_meta[2] as i32) * 1000
+                    _adv_cache_store(_adv_identity, font_size, codepoint, _adv_cp)
+                    return _adv_cp
         var rast_has_glyph = false
         if val Some(active_rasterizer) = self.ttf_rasterizer:
             rast_has_glyph = active_rasterizer.has_glyph(codepoint.to_i64())

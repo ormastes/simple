@@ -11,6 +11,7 @@ parse boundary.
 use std.gc_async_mut.gpu.browser_engine.net.entity.url_types.{Url}
 
 use std.common.encoding.external_text.{bytes_to_text_checked}
+use std.common.encoding.utf8.{char_from_codepoint}
 
 # pub: h1_client.spl and browser_session.spl import these. They were plain
 # module-private `val`s, which the self-hosted compiler resolved anyway but
@@ -94,3 +95,64 @@ pub class FetchResponse:
         match bytes_to_text_checked(self.body):
             case Ok(t): Ok(t)
             case Err(_): Err("response body is not valid UTF-8")
+
+    me fn body_text_html() -> text:
+        """Decode an HTML/CSS text response body using UTF-8 with WHATWG Windows-1252/Latin-1 fallback."""
+        decode_html_bytes_with_charset(self.body, self.headers)
+
+pub fn decode_html_bytes_with_charset(bytes: [u8], headers: text) -> text:
+    """Decode HTML/CSS bytes: prefer strict UTF-8; fall back to WHATWG Windows-1252 (ISO-8859-1 superset)
+    when the server sends legacy single-byte HTML (e.g. charset=iso-8859-1 or unlabelled Latin-1)."""
+    val low_hdr = headers.lower()
+    val explicit_latin = (
+        low_hdr.contains("charset=iso-8859-1") or
+        low_hdr.contains("charset=\"iso-8859-1\"") or
+        low_hdr.contains("charset=windows-1252") or
+        low_hdr.contains("charset=\"windows-1252\"") or
+        low_hdr.contains("charset=latin1") or
+        low_hdr.contains("charset=latin-1")
+    )
+    if not explicit_latin:
+        match bytes_to_text_checked(bytes):
+            case Ok(t): return t
+            case Err(_): pass_do_nothing
+    # WHATWG Windows-1252 decode (identical to ISO-8859-1 for 0x00..0x7F and 0xA0..0xFF,
+    # maps 0x80..0x9F to standard Windows-1252 codepoints).
+    var parts: [text] = []
+    var i: i64 = 0
+    val n = bytes.len()
+    while i < n:
+        val b = bytes[i].to_i64() & 0xFF
+        val cp = if b < 0x80 or b >= 0xA0:
+            b
+        elif b == 0x80: 0x20AC
+        elif b == 0x82: 0x201A
+        elif b == 0x83: 0x0192
+        elif b == 0x84: 0x201E
+        elif b == 0x85: 0x2026
+        elif b == 0x86: 0x2020
+        elif b == 0x87: 0x2021
+        elif b == 0x88: 0x02C6
+        elif b == 0x89: 0x2030
+        elif b == 0x8A: 0x0160
+        elif b == 0x8B: 0x2039
+        elif b == 0x8C: 0x0152
+        elif b == 0x8E: 0x017D
+        elif b == 0x91: 0x2018
+        elif b == 0x92: 0x2019
+        elif b == 0x93: 0x201C
+        elif b == 0x94: 0x201D
+        elif b == 0x95: 0x2022
+        elif b == 0x96: 0x2013
+        elif b == 0x97: 0x2014
+        elif b == 0x98: 0x02DC
+        elif b == 0x99: 0x2122
+        elif b == 0x9A: 0x0161
+        elif b == 0x9B: 0x203A
+        elif b == 0x9C: 0x0153
+        elif b == 0x9E: 0x017E
+        elif b == 0x9F: 0x0178
+        else: b
+        parts.push(char_from_codepoint(cp))
+        i = i + 1
+    parts.join("")

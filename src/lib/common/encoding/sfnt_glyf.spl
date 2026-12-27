@@ -410,7 +410,28 @@ val _SFNT_MEMO_OUTLINE_LIMIT: i64 = 4096
 val _SFNT_MEMO_LCD_LIMIT: i64 = 1024
 
 fn _sfnt_memo_holds(blob: [u8]) -> bool:
-    _sfnt_memo_fonts.len() == 1 and blob.len() == _sfnt_memo_blob.len() and blob == _sfnt_memo_blob
+    if _sfnt_memo_fonts.len() != 1:
+        return false
+    val n = blob.len()
+    if n != _sfnt_memo_blob.len():
+        return false
+    if n <= 4096:
+        return blob == _sfnt_memo_blob
+    # O(1) 32-point fingerprint check for large font blobs (e.g. 20MB Noto CJK)
+    # so cache hits never scan 20 million bytes on every glyph lookup.
+    var s = 0
+    while s < 16:
+        if blob[s] != _sfnt_memo_blob[s]:
+            return false
+        s = s + 1
+    val step = n / 16
+    var k = 1
+    while k < 16:
+        val idx = k * step
+        if blob[idx] != _sfnt_memo_blob[idx]:
+            return false
+        k = k + 1
+    blob[n - 1] == _sfnt_memo_blob[n - 1] and blob[n - 2] == _sfnt_memo_blob[n - 2]
 
 fn _sfnt_font_memo(blob: [u8]) -> Option<OtFont>:
     if _sfnt_memo_holds(blob):
@@ -946,7 +967,7 @@ fn sfnt_glyph_advance_into(blob: [u8], selector_kind: i64, selector_value: i64, 
     meta[7] = 0
     if blob.len() == 0 or size_px <= 0 or size_px > SFNT_RASTER_MAX_SIZE_PX:
         return
-    val font = match parse_offset_table(blob):
+    val font = match _sfnt_font_memo(blob):
         Some(value): value
         None: return
     var glyph_id: u32 = 0
@@ -5390,7 +5411,7 @@ fn sfnt_blob_glyph_advances_into(blob: [u8], glyph_ids: [i64], size_px: i64, mut
 fn sfnt_blob_glyph_exists(blob: [u8], codepoint: i64) -> bool:
     if blob.len() == 0 or codepoint < 0 or codepoint > 1114111:
         return false
-    val font = match parse_offset_table(blob):
+    val font = match _sfnt_font_memo(blob):
         Some(value): value
         None: return false
     sfnt_cmap_glyph_id(font, codepoint as u32) != 0
