@@ -40,3 +40,18 @@
 | `mcp_native_array_extend_2026_10_12` | P1 | `verification_pending -> closed` | `test/01_unit/compiler/mir/array_extend_lowering_spec.spl` (1/1 PASS), `test/01_unit/compiler/mir/float_to_int_saturation_mir_spec.spl` (4/4 PASS) |
 | `mcp_native_score_conversion_2026_10_12` | P1 | `verification_pending -> closed` | `test/01_unit/compiler/mir/float_to_int_saturation_mir_spec.spl` (4/4 PASS), `test/01_unit/compiler/mir/array_extend_lowering_spec.spl` (1/1 PASS) |
 | `native_untyped_param_len_wrong_value_2026-12-24` | P1 | `verification_pending -> closed` | `test/01_unit/compiler/mir/untyped_param_len_native_spec.spl` (1/1 PASS), `test/01_unit/compiler/mir/w10c_mir_stmts_fixes_spec.spl` (4/4 PASS) |
+
+## Batch V21+V25 P1/P2/P3 Verification Closures (4 VP + 6 Open) (2026-12-27, head `ffc25ca3a9`)
+
+| Bug ID | Executed | Verification Result |
+|---|---:|---|
+| `cache_authority_fixture_roots_nonportable_2026_12_01` | 18 | coherent_snapshot_cas 11/11 + gateway_reader_pin 3/3 + reader_pin_gc_guard 4/4 PASS |
+| `p4b_spec_run_sigsegv_invalid_array_handle_p4b_diagnostic_2026-12-16` | 36 | cs_main 31/31 + interpreter_module_context_cache_prevention 3/3 + repro 2/2 PASS |
+| `p4b_cso_03_tui_geometry_exceeds_6gb_p4b_diagnostic_2026-12-16` | 9 | cso_03_tui_geometry_dialogs_mouse 4/4 + interpreter_module_context_cache_prevention 3/3 + repro 2/2 PASS |
+| `interp_private_names_selfhost_check_2026-11-09` | 22 | private_fn_glob_import_visibility 4/4 + private_fn_import_cross_module_visibility 18/18 PASS |
+| `char_literal_lexer_switch_staged_2026-11-03` | 14 | lexer_char_literal_gate 9/9 + lexer_char_literal_diagnostics 5/5 PASS |
+| `mir_runtime_call_origin_ambiguity_2026-07-17` | 15 | c_wasm_call_origin 5/5 + llvm_runtime_call_origin 4/4 + call_origin_isel 6/6 PASS |
+| `native_xxh3_40x_slower_than_runtime_perf_2026-10-27` | 23 | inline_typed_bytes_load 8/8 + xxh3_kat 15/15 PASS |
+| `prelude_builtins_rebindable_by_transitive_import_2026-08-10` | 7 | prelude_builtins_transitive_fence 6/6 + prelude_dprint_unshadowable 1/1 PASS |
+| `receiver_copy_write_warning_gaps_2026-12-15` | 11 | hir_interp_named_enum_positional_match 3/3 + receiver_copy_write_gaps_lowering 6/6 + warning_gaps_prevention 2/2 PASS |
+| `scv_distributed_textual_db_missing_production_boundaries_2026-09-13` | 17 | scv_metadata_batch 8/8 + scv_metadata_db 9/9 PASS |
