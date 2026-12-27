@@ -1,0 +1,159 @@
+# E-MATCH-LITERAL-KIND: match literal arm of another kind than the subject
+# (ruling 2026-12-26, bug match_literal_of_another_kind_is_not_refused_2026-12-26).
+#
+# Shared by HIR lowering (before desugar_match_to_if_chain erases MatchCase)
+# and 30.types type inference (for HM-inferred subjects and remaining MatchCase
+# arms), so plain and optional subjects follow one rule across all self-hosted
+# lanes.
+
+use compiler.hir.hir_types.{HirType, HirTypeKind}
+use compiler.hir.hir_definitions.{HirExpr, HirExprKind}
+use compiler.hir.hir_operators.{HirBinOp, HirUnaryOp}
+
+fn _mlk_fits_int(value: i64, bits: i64, signed: bool) -> bool:
+    if bits <= 0 or bits >= 64:
+        return true
+    if signed:
+        val half = 1 << (bits - 1)
+        return value >= 0 - half and value <= half - 1
+    value >= 0 and value <= (1 << bits) - 1
+
+fn _mlk_int_literal_value(expr: HirExpr) -> (bool, i64):
+    match expr.kind:
+        case HirExprKind.IntLit(value, _): (true, value)
+        case HirExprKind.Unary(op, operand):
+            match op:
+                case HirUnaryOp.Neg:
+                    match operand.kind:
+                        case HirExprKind.IntLit(mag, _):
+                            if mag != -9223372036854775808:
+                                return (true, 0 - mag)
+                            (false, 0)
+                        case _: (false, 0)
+                case _: (false, 0)
+        case _: (false, 0)
+
+fn _mlk_is_float_literal(expr: HirExpr) -> bool:
+    match expr.kind:
+        case HirExprKind.FloatLit(_, _) | HirExprKind.FloatLexeme(_, _): true
+        case HirExprKind.Unary(op, operand):
+            match op:
+                case HirUnaryOp.Neg:
+                    match operand.kind:
+                        case HirExprKind.FloatLit(_, _) | HirExprKind.FloatLexeme(_, _): true
+                        case _: false
+                case _: false
+        case _: false
+
+pub fn hir_match_literal_type_label_v1(ty: HirType, named_label: text) -> text:
+    match ty.kind:
+        case HirTypeKind.Int(bits, signed):
+            val prefix = if signed: "i" else: "u"
+            "{prefix}{bits}"
+        case HirTypeKind.Float(bits): "f{bits}"
+        case HirTypeKind.Bool: "bool"
+        case HirTypeKind.Char: "char"
+        case HirTypeKind.Str: "text"
+        case HirTypeKind.Unit: "()"
+        case HirTypeKind.Tuple(_): "tuple"
+        case HirTypeKind.Array(_, _): "array"
+        case HirTypeKind.Slice(_): "slice"
+        case HirTypeKind.Dict(_, _): "dict"
+        case HirTypeKind.Function(_, _, _): "fn"
+        case HirTypeKind.Result(_, _): "Result"
+        case HirTypeKind.Named(_, _):
+            if named_label != "": named_label else: "named type"
+        case HirTypeKind.Optional(inner):
+            val inner_lbl = hir_match_literal_type_label_v1(inner, named_label)
+            if inner_lbl != "": inner_lbl + "?" else: ""
+        case HirTypeKind.Union(members):
+            var parts: [text] = []
+            for member in members:
+                val part = hir_match_literal_type_label_v1(member, "")
+                if part != "":
+                    parts.push(part)
+            if parts.len() > 0: parts.join(" | ") else: "union"
+        case _: ""
+
+fn _mlk_check_leaf(lit: HirExpr, payload_ty: HirType, subject_label: text, payload_named_kind: text, fn_name: text) -> text:
+    match lit.kind:
+        case HirExprKind.Binary(op, left, right):
+            match op:
+                case HirBinOp.BitOr:
+                    val left_err = _mlk_check_leaf(left, payload_ty, subject_label, payload_named_kind, fn_name)
+                    if left_err != "":
+                        return left_err
+                    return _mlk_check_leaf(right, payload_ty, subject_label, payload_named_kind, fn_name)
+                case _:
+                    return ""
+        case HirExprKind.NilLit:
+            return ""
+        case _: ()
+
+    val (is_int, int_val) = _mlk_int_literal_value(lit)
+    val is_float = _mlk_is_float_literal(lit)
+    val is_bool = match lit.kind:
+        case HirExprKind.BoolLit(_): true
+        case _: false
+    val is_char = match lit.kind:
+        case HirExprKind.CharLit(_): true
+        case _: false
+    var is_str = false
+    var str_is_single_char = false
+    match lit.kind:
+        case HirExprKind.StringLit(sval, interps):
+            is_str = true
+            str_is_single_char = interps.is_none() and sval.len() == 1
+        case _: ()
+
+    if not (is_int or is_float or is_bool or is_char or is_str):
+        return ""
+
+    val lit_kind = if is_int: "an integer" elif is_float: "a float" elif is_bool: "a bool" elif is_char: "a char" else: "a text"
+    val where_fn = if fn_name != "": " in function `{fn_name}`" else: ""
+    val label = if subject_label != "": subject_label else: hir_match_literal_type_label_v1(payload_ty, "")
+
+    match payload_ty.kind:
+        case HirTypeKind.Infer(_, _) | HirTypeKind.Any | HirTypeKind.Error | HirTypeKind.Never | HirTypeKind.TypeParam(_, _) | HirTypeKind.Optional(_):
+            ""
+        case HirTypeKind.Union(members):
+            for member in members:
+                if _mlk_check_leaf(lit, member, label, "", fn_name) == "":
+                    return ""
+            "error[E1003] [E-MATCH-LITERAL-KIND]: match arm has {lit_kind} literal, which does not match union subject type `{label}`{where_fn}"
+        case HirTypeKind.Int(bits, signed):
+            if is_int:
+                if not _mlk_fits_int(int_val, bits, signed):
+                    return "error[E1003] [E-MATCH-LITERAL-KIND]: match literal `{int_val}` is out of range for subject type `{label}`{where_fn}"
+                return ""
+            "error[E1003] [E-MATCH-LITERAL-KIND]: match arm has {lit_kind} literal, but the subject has type `{label}`{where_fn}"
+        case HirTypeKind.Float(_):
+            if is_float:
+                return ""
+            "error[E1003] [E-MATCH-LITERAL-KIND]: match arm has {lit_kind} literal, but the subject has type `{label}`{where_fn}"
+        case HirTypeKind.Bool:
+            if is_bool:
+                return ""
+            "error[E1003] [E-MATCH-LITERAL-KIND]: match arm has {lit_kind} literal, but the subject has type `{label}`{where_fn}"
+        case HirTypeKind.Char:
+            if is_char or str_is_single_char:
+                return ""
+            "error[E1003] [E-MATCH-LITERAL-KIND]: match arm has {lit_kind} literal, but the subject has type `{label}`{where_fn}"
+        case HirTypeKind.Str:
+            if is_str:
+                return ""
+            "error[E1003] [E-MATCH-LITERAL-KIND]: match arm has {lit_kind} literal, but the subject has type `{label}`{where_fn}"
+        case HirTypeKind.Named(_, _):
+            if payload_named_kind == "struct" or payload_named_kind == "class" or payload_named_kind == "enum":
+                return "error[E1003] [E-MATCH-LITERAL-KIND]: match arm has {lit_kind} literal, but the subject has type `{label}`{where_fn}"
+            ""
+        case HirTypeKind.Unit | HirTypeKind.Tuple(_) | HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Dict(_, _) | HirTypeKind.Function(_, _, _) | HirTypeKind.Result(_, _):
+            "error[E1003] [E-MATCH-LITERAL-KIND]: match arm has {lit_kind} literal, but the subject has type `{label}`{where_fn}"
+        case _:
+            ""
+
+pub fn hir_match_literal_kind_error_v1(lit: HirExpr, payload_ty: HirType, subject_label: text, payload_named_kind: text, fn_name: text) -> text:
+    """Return an E-MATCH-LITERAL-KIND error string when `lit` is a scalar
+    literal incompatible with `payload_ty` (or an integer literal out of range
+    for `payload_ty`), else empty text."""
+    _mlk_check_leaf(lit, payload_ty, subject_label, payload_named_kind, fn_name)

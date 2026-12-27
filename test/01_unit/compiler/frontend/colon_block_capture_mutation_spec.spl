@@ -1,0 +1,112 @@
+"""Reproducer and prevention spec for colon_block_write_to_enclosing_local_differs_by_lane_2026-12-23:
+Parse-level `capture_write_check` and HIR lowering must warn on writes from a
+colon block into an enclosing local (`n = ...`, `xs.push(...)`, `xs[0] = ...`,
+`d["k"] = ...`, and struct field `p.x = ...` at HIR), while keeping class field
+writes (`c.x = ...`, `c.xs[0] = ...`), own colon-block locals, and module globals
+silent.
+"""
+
+use std.spec.{describe, it, expect, step}
+use compiler.core.parser.{parse_module_silent}
+use compiler.core.capture_write_check.{capture_write_check_module, capture_write_warnings}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+
+val CB_DOC_PROLOGUE =
+    "struct P:\n" +
+    "    x: i64\n" +
+    "class C:\n" +
+    "    x: i64\n" +
+    "    xs: [i64]\n" +
+    "fn block(name: text, body: fn()):\n" +
+    "    body()\n"
+
+fn cb_parse_warnings(src: text) -> [text]:
+    parse_module_silent(src, "cb_probe.spl")
+    val err = capture_write_check_module()
+    expect(err).to_equal("")
+    capture_write_warnings()
+
+fn cb_hir_warnings(src: text) -> [text]:
+    val ast = parse_full_frontend(src, "cb_hir.spl", "cb_hir", Logger(level: 0))
+    var hl = HirLowering.with_filename("cb_hir.spl")
+    hl.lower_module(ast)
+    var out: [text] = []
+    var i = 0
+    while i < hl.diagnostic_messages.len():
+        val msg = hl.diagnostic_messages[i]
+        if msg.contains("captured variable"):
+            out.push(msg)
+        i = i + 1
+    out
+
+describe "colon block write to enclosing local (bug 2026-12-23)":
+    it "reports W-CAPTURE-MUTATION for xs.push and W-CAPTURED-WRITE for xs[0], d[k], and n at parse level":
+        step("Run doc reproducer writes through parse-level capture_write_check")
+        val src =
+            CB_DOC_PROLOGUE +
+            "fn main():\n" +
+            "    var n = 1\n" +
+            "    var xs = [1]\n" +
+            "    var d: Dict<text, i64> = {\"a\": 1}\n" +
+            "    val c = C(x: 1, xs: [1])\n" +
+            "    block \"b\":\n" +
+            "        n = n + 1\n" +
+            "        xs.push(2)\n" +
+            "        xs[0] = 7\n" +
+            "        d[\"k\"] = 2\n" +
+            "        c.x = 9\n" +
+            "        c.xs[0] = 9\n"
+        val warns = cb_parse_warnings(src)
+        expect(warns.len()).to_equal(4)
+        expect(warns[0]).to_contain("W-CAPTURED-WRITE")
+        expect(warns[0]).to_contain("`n` inside a colon block")
+        expect(warns[1]).to_contain("W-CAPTURE-MUTATION")
+        expect(warns[1]).to_contain("`xs.push(...)`")
+        expect(warns[1]).to_contain("inside a colon block")
+        expect(warns[2]).to_contain("W-CAPTURED-WRITE")
+        expect(warns[2]).to_contain("`xs` inside a colon block")
+        expect(warns[3]).to_contain("W-CAPTURED-WRITE")
+        expect(warns[3]).to_contain("`d` inside a colon block")
+
+    it "reports all four non-plain container/struct writes at HIR lowering while allowing class field writes":
+        step("Verify HIR lowering warns on xs.push, xs[0], d[k], p.x and ignores c.x")
+        val src =
+            CB_DOC_PROLOGUE +
+            "fn main():\n" +
+            "    var xs = [1]\n" +
+            "    var d: Dict<text, i64> = {\"a\": 1}\n" +
+            "    var p = P(x: 1)\n" +
+            "    val c = C(x: 1, xs: [1])\n" +
+            "    block \"b\":\n" +
+            "        xs.push(2)\n" +
+            "        xs[0] = 7\n" +
+            "        d[\"k\"] = 2\n" +
+            "        p.x = 9\n" +
+            "        c.x = 9\n"
+        val warns = cb_hir_warnings(src)
+        expect(warns.len()).to_equal(4)
+        expect(warns[0]).to_contain("`xs` inside a colon block through `push`")
+        expect(warns[1]).to_contain("`xs` inside a colon block")
+        expect(warns[2]).to_contain("`d` inside a colon block")
+        expect(warns[3]).to_contain("`p` inside a colon block")
+
+    it "stays silent for colon block own locals, module globals, and class object fields":
+        step("Verify prevention cases produce zero parse-level warnings")
+        val src =
+            CB_DOC_PROLOGUE +
+            "var g_xs = [1]\n" +
+            "fn main():\n" +
+            "    val c = C(x: 1, xs: [1])\n" +
+            "    block \"b\":\n" +
+            "        var local_xs = [1]\n" +
+            "        local_xs.push(2)\n" +
+            "        local_xs[0] = 3\n" +
+            "        g_xs.push(4)\n" +
+            "        g_xs[0] = 5\n" +
+            "        c.x = 9\n" +
+            "        c.xs[0] = 9\n"
+        val warns = cb_parse_warnings(src)
+        expect(warns.len()).to_equal(0)
