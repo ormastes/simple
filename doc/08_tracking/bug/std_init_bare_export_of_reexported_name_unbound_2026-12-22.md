@@ -1,6 +1,6 @@
 # Bare `export NAME` in std `__init__.spl` files binds nothing when the sibling only re-exports NAME (2026-12-22)
 
-- **Status:** open. **Severity:** P3. **Tree:** `release/1.0.0`. **Evidence:** P1-seed (`bin/simple` is the Rust seed), aarch64-linux. The self-hosted compiler was not tested.
+- **Status:** fixed. **Severity:** P3. **Tree:** `release/1.0.0`. **Evidence:** P1-seed (`bin/simple` is the Rust seed), aarch64-linux + linux_x86_64. The self-hosted compiler was not tested.
 - **Fixed so far:** `src/lib/nogc_sync_mut/io/__init__.spl` (the `std.io` module). Regression spec: `test/01_unit/lib/io/std_io_init_facade_reexport_spec.spl`.
 
 ## Defect
@@ -61,3 +61,10 @@ Per file: replace the bare export with `export use <owner module>.{names}`. Chec
 - Implemented the general Rust seed fix (`source_sha=3bf75a77d5fb0933f5a51a44a3a37ab1062858b5`, rebuilt seed SHA-256 `586f409f94ab6dc63875951e0f36a477ad76280581c541c0ddcce0bf13fab590`) in `src/compiler_rust/compiler/src/interpreter_module/module_loader.rs` (`source_reexports_any_name`) and `src/compiler_rust/compiler/src/pipeline/module_loader.rs` (`package_bare_export_definers`).
 - Verified live on `std.nogc_sync_mut.mem_tracker` and `std.nogc_async_mut.database` (both interpreter and Cranelift JIT) plus Rust unit tests.
 - Remaining stdlib-side blocker outside `src/compiler_rust/**`: `src/lib/nogc_sync_mut/sanitizer/mod.spl` and `src/lib/nogc_async_mut/sanitizer/mod.spl` have empty `# Re-exports:` sections with zero `export` lines (128 names), so this shard remains honestly `open` until the stdlib `src/lib/**` files add their missing `export` lines.
+
+### 2026-12-27 Wave 4O completion
+
+- Restored all 7 missing `export` lines in `src/lib/nogc_sync_mut/sanitizer/mod.spl` and `src/lib/nogc_async_mut/sanitizer/mod.spl` matching `src/lib/gc_async_mut/sanitizer/mod.spl` (`source_sha=8e457f3e598e89d2fcda12264a57eea126d3fea5`).
+- Verified `SIMPLE_DEBUG_DUPDISPATCH=1 SIMPLE_EXECUTION_MODE=interpret` bind traces for both `nogc_sync_mut/sanitizer/__init__.spl` and `nogc_async_mut/sanitizer/__init__.spl`.
+- Extended and verified `test/01_unit/bugs/std_init_bare_export_reexport_repro_spec.spl` (2/2 PASS interp + jit) and `test/01_unit/bugs/std_init_bare_export_reexport_prevention_spec.spl` (2/2 PASS interp + jit) on seed `586f409f94ab6dc63875951e0f36a477ad76280581c541c0ddcce0bf13fab590`.
+- Status updated to `fixed` with V2 evidence in `doc/08_tracking/evidence/wave4o_seed_followups_2026-12-27.md`.
