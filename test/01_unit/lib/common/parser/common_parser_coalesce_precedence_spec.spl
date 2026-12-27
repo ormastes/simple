@@ -1,0 +1,65 @@
+# Precedence and left-operand rules for `??` in `std.common.parser`.
+#
+# Verifies Bug 3 investigation log #3 (`seed_reads_coalesce_with_other_precedence_2026-12-25`):
+# `src/lib/common/parser/parser_expr.spl` must match the canonical `??` rule:
+# weaker than arithmetic, bit operators and ranges; stronger than comparisons,
+# shifts, `not`, `and`, `or` and `|>`; right-associative; refusing unparenthesized
+# operator expressions directly left of `??` except `*p` (dereference).
+
+use std.spec.{describe, it, expect}
+use std.common.parser.ast.{Expr, BinOp, UnaryOp, Literal}
+use std.common.parser.parser.{parse_expr}
+
+fn show(e: Expr) -> text:
+    match e:
+        case Expr.Identifier(name): name
+        case Expr.Literal(Literal.Int(n)): "{n}"
+        case Expr.Binary(BinOp.Coalesce, a, b): "({show(a)} ?? {show(b)})"
+        case Expr.Binary(BinOp.Range, a, b): "({show(a)} .. {show(b)})"
+        case Expr.Binary(op, a, b): "({show(a)} op {show(b)})"
+        case Expr.Unary(op, x): "(un {show(x)})"
+        case Expr.Call(callee, args):
+            var out = show(callee)
+            for arg in args:
+                out = out + " " + show(arg)
+            "[{out}]"
+        case _: "other"
+
+fn tree(src: text) -> text:
+    match parse_expr(src):
+        case Ok(e): show(e)
+        case Err(_): "refused"
+
+describe "std.common.parser precedence of ??":
+    it "is stronger than comparisons, shifts, and, or, not and pipe":
+        for op in ["==", "!=", "<", ">", "<=", ">=", "<<", ">>", "and", "or", "|>"]:
+            expect(tree("a ?? b {op} c")).to_equal("((a ?? b) op c)")
+            expect(tree("c {op} a ?? b")).to_equal("(c op (a ?? b))")
+        expect(tree("not a ?? b")).to_equal("(un (a ?? b))")
+
+    it "is weaker than arithmetic, bit operators and ranges on its right":
+        for op in ["+", "-", "*", "/", "%", "**", "|", "&", "^"]:
+            expect(tree("a ?? b {op} c")).to_equal("(a ?? (b op c))")
+        expect(tree("a ?? 0..c")).to_equal("(a ?? (0 .. c))")
+
+    it "is right-associative":
+        expect(tree("a ?? b ?? c")).to_equal("(a ?? (b ?? c))")
+
+    it "refuses unparenthesized operator expressions on its left except dereference":
+        for op in ["+", "-", "*", "/", "%", "**", "|", "&", "^"]:
+            expect(tree("x {op} a ?? b")).to_equal("refused")
+        for src in ["0..a ?? b", "-a ?? b", "~a ?? b", "&a ?? b", "a ?? x + b ?? c", "(x) + a ?? b", "x + (a) ?? b", "(a) + (b) ?? c"]:
+            expect(tree(src)).to_equal("refused")
+        expect(tree("*p ?? b")).to_equal("((un p) ?? b)")
+
+    it "accepts parenthesized forms and names both fixes in the error":
+        expect(tree("x + (a ?? b)")).to_equal("(x op (a ?? b))")
+        expect(tree("(x + a) ?? b")).to_equal("((x op a) ?? b)")
+        expect(tree("((x + a)) ?? b")).to_equal("((x op a) ?? b)")
+        expect(tree("(-a) ?? b")).to_equal("((un a) ?? b)")
+        expect(tree("(0..a) ?? b")).to_equal("((0 .. a) ?? b)")
+        match parse_expr("x + a ?? b"):
+            case Ok(_): expect(false).to_equal(true)
+            case Err(e):
+                expect(e.message).to_contain("(a ?? b)")
+                expect(e.message).to_contain("(x + a) ?? b")

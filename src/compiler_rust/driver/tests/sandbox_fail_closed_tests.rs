@@ -56,3 +56,28 @@ fn no_sandbox_option_runs_program_normally() {
         .stdout(predicate::str::contains("NO_SANDBOX_OK"))
         .stderr(predicate::str::contains("Failed to apply sandbox").not());
 }
+
+#[test]
+fn equals_form_restriction_option_parses_and_fails_closed() {
+    let mut cmd = seed_cmd();
+    cmd.env("SIMPLE_RUST_SEED_WARNING", "0")
+        .args(["-c", "print \"PROGRAM_RAN\"", "--network-allow=example.com"]);
+
+    cmd.assert()
+        .failure()
+        .stdout(predicate::str::contains("PROGRAM_RAN").not())
+        .stderr(predicate::str::contains("error: Failed to apply sandbox:"))
+        .stderr(predicate::str::contains("Refusing to run without requested sandboxing."));
+}
+
+#[test]
+fn longer_prefix_option_name_does_not_enable_sandbox() {
+    let mut cmd = seed_cmd();
+    cmd.env("SIMPLE_RUST_SEED_WARNING", "0")
+        .args(["-c", "print \"LONG_OPT_OK\"", "--memory-limit-bytes=1048576"]);
+
+    cmd.assert()
+        .success()
+        .stdout(predicate::str::contains("LONG_OPT_OK"))
+        .stderr(predicate::str::contains("Failed to apply sandbox").not());
+}

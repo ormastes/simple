@@ -367,3 +367,41 @@ fn skip_is_an_argument_of_a_call_without_parentheses() {
     assert_eq!(f.body.statements.len(), 1, "{:?}", f.body);
     assert!(format!("{:?}", f.body).contains("Identifier(\"skip\")"), "{:?}", f.body);
 }
+
+/// Regression tests for `seed_one_line_elif_skip_read_as_a_name_2026-12-25`:
+/// `if a: print(1)\nelif b: skip` must parse `skip` as `SkipStmt` (statement
+/// position), while `val x = if a: 1 else: skip` (expression position) must
+/// NOT treat `skip` as a no-op statement, and bound `skip` stays a variable.
+#[test]
+fn one_line_elif_skip_after_call_is_statement_when_unbound() {
+    for source in [
+        "fn f(a: bool, b: bool):\n    if a: print(1)\n    elif b: skip",
+        "fn f(a: bool, b: bool):\n    if a: print(1)\n    else if b: skip",
+        "fn f(a: bool, b: bool):\n    if a: print(1)\n    elif b: print(2)\n    else: skip",
+        "fn f(a: bool, b: bool):\n    if a: print(1)\n    elif b: skip\n    else: print(2)",
+        "fn f(x: i64?, b: bool):\n    if val skip = x: print(skip)\n    elif b: skip",
+    ] {
+        let module = Parser::new(source).parse().unwrap_or_else(|e| panic!("{source}: {e}"));
+        assert_eq!(
+            format!("{module:?}").matches("SkipStmt").count(),
+            1,
+            "{source}: {module:?}"
+        );
+    }
+}
+
+#[test]
+fn one_line_elif_skip_stays_variable_when_bound_or_in_value_if_expr() {
+    for source in [
+        "fn f(skip: i64, a: bool, b: bool) -> i64:\n    if a: 1\n    elif b: skip\n    else: 2",
+        "fn f(a: bool, x: i64?) -> i64:\n    if a: 1\n    elif val skip = x: skip\n    else: 0",
+        "fn f(a: bool) -> i64:\n    val x = if a: 1 else: skip\n    x",
+        "fn f(a: bool, b: bool) -> i64:\n    val x = if a: 1 elif b: skip else: 2\n    x",
+    ] {
+        let module = Parser::new(source).parse().unwrap_or_else(|e| panic!("{source}: {e}"));
+        assert!(
+            !format!("{module:?}").contains("SkipStmt"),
+            "must not parse as SkipStmt in {source}: {module:?}"
+        );
+    }
+}

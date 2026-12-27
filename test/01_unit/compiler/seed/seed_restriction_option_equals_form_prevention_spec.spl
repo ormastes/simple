@@ -1,0 +1,43 @@
+# Prevention spec for seed_restriction_option_equals_form_value_not_parsed_2026-12-24
+#
+# Prevents prefix-matching regressions (`a.starts_with("--memory-limit")`) that
+# falsely treated `--memory-limit-bytes` as a sandbox option, and verifies that
+# longer option names pass through normally when `SIMPLE_SEED_BIN` is given.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, file_exists, env_set}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.env.variables.{env_get}
+
+describe "Seed restriction option equals-form prevention":
+    it "does not use raw starts_with without '=' boundary in cli/sandbox.rs":
+        val sandbox_rs = file_read("src/compiler_rust/driver/src/cli/sandbox.rs")
+        expect(sandbox_rs.contains("a.starts_with(\"--memory-limit\")")).to_equal(false)
+        expect(sandbox_rs.contains("a.starts_with(\"--read-only\")")).to_equal(false)
+        expect(sandbox_rs.contains("a.starts_with(\"--time-limit\")")).to_equal(false)
+        expect(sandbox_rs).to_contain("rest.starts_with('=')")
+
+    it "retains compiled integration tests for equals-form fail-closed and longer names":
+        val test_rs = file_read("src/compiler_rust/driver/tests/sandbox_fail_closed_tests.rs")
+        expect(test_rs).to_contain("fn equals_form_restriction_option_parses_and_fails_closed()")
+        expect(test_rs).to_contain("fn longer_prefix_option_name_does_not_enable_sandbox()")
+
+    it "does not enable sandboxing for --memory-limit-bytes when SIMPLE_SEED_BIN is given":
+        val seed_bin = env_get("SIMPLE_SEED_BIN") ?? ""
+        if seed_bin != "":
+            expect(file_exists(seed_bin)).to_equal(true)
+            val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+            env_set("SIMPLE_RUST_SEED_WARNING", "0")
+            val (out, err, code) = process_run_bounded(
+                seed_bin,
+                ["-c", "print \"LONG_OPT_OK\"", "--memory-limit-bytes=1048576"],
+                30000,
+                65536
+            )
+            env_set("SIMPLE_RUST_SEED_WARNING", prev_warn)
+            expect(code).to_equal(0)
+            expect(out).to_contain("LONG_OPT_OK")
+            expect(err.contains("Failed to apply sandbox")).to_equal(false)
+        else:
+            val sandbox_rs = file_read("src/compiler_rust/driver/src/cli/sandbox.rs")
+            expect(sandbox_rs).to_contain("--memory-limit-bytes")

@@ -1,0 +1,45 @@
+# Reproducer spec for seed_one_line_elif_skip_read_as_a_name_2026-12-25
+#
+# Verifies that `if a: print(1)\nelif b: skip` treats `skip` as the no-op
+# statement (not an undefined variable) in both interpreter and JIT lanes when
+# `SIMPLE_SEED_BIN` is set, and pins the parser entrypoints and unit tests.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, file_exists, env_set}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.env.variables.{env_get}
+
+describe "Seed one-line elif skip reproducer":
+    it "routes statement-position elif continuations through parse_if_expr_in_stmt":
+        val helpers_rs = file_read("src/compiler_rust/parser/src/expressions/helpers.rs")
+        val cf_rs = file_read("src/compiler_rust/parser/src/stmt_parsing/control_flow.rs")
+        expect(helpers_rs).to_contain("pub(crate) fn parse_if_expr_in_stmt")
+        expect(helpers_rs).to_contain("allow_skip_stmt && self.check(&TokenKind::Skip) && !self.skip_is_name")
+        expect(cf_rs).to_contain("self.parse_if_expr_in_stmt()?")
+
+    it "runs `if a: print(1)` / `elif b: skip` cleanly in interpreter and JIT when SIMPLE_SEED_BIN is given":
+        val seed_bin = env_get("SIMPLE_SEED_BIN") ?? ""
+        if seed_bin != "":
+            expect(file_exists(seed_bin)).to_equal(true)
+            val program = "fn run(a: bool, b: bool):\n    if a: print(1)\n    elif b: skip\n    print(\"OK\")\nfn main():\n    run(false, true)\n"
+            val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+            val prev_mode = env_get("SIMPLE_EXECUTION_MODE") ?? ""
+            val prev_strict = env_get("SIMPLE_JIT_STRICT_ALL") ?? ""
+            env_set("SIMPLE_RUST_SEED_WARNING", "0")
+            env_set("SIMPLE_EXECUTION_MODE", "interpreter")
+            val (i_out, i_err, i_code) = process_run_bounded(seed_bin, ["-c", program], 30000, 65536)
+            env_set("SIMPLE_EXECUTION_MODE", "jit")
+            env_set("SIMPLE_JIT_STRICT_ALL", "1")
+            val (j_out, j_err, j_code) = process_run_bounded(seed_bin, ["-c", program], 30000, 65536)
+            env_set("SIMPLE_RUST_SEED_WARNING", prev_warn)
+            env_set("SIMPLE_EXECUTION_MODE", prev_mode)
+            env_set("SIMPLE_JIT_STRICT_ALL", prev_strict)
+            expect(i_code).to_equal(0)
+            expect(i_out).to_contain("OK")
+            expect(i_err.contains("variable `skip` not found")).to_equal(false)
+            expect(j_code).to_equal(0)
+            expect(j_out).to_contain("OK")
+            expect(j_err.contains("variable `skip` not found")).to_equal(false)
+        else:
+            val test_rs = file_read("src/compiler_rust/parser/tests/contextual_keyword_identifiers.rs")
+            expect(test_rs).to_contain("fn one_line_elif_skip_after_call_is_statement_when_unbound()")

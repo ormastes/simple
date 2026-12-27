@@ -166,6 +166,11 @@ pub struct Parser<'a> {
     /// `parse_optional_let_pattern` to allow `(a and b)` while refusing
     /// top-level `if val x = a and b`.
     pub(crate) unparenthesized_logic_op: bool,
+    /// Byte span `(open_start, close_end)` of the most recent grouping
+    /// parenthesis `(expr)` (without a glued unit suffix). Used by
+    /// `parse_coalesce` to tell whether an operator expression on the left of
+    /// `??` was explicitly parenthesized (`(x + a) ?? b` vs `x + (a) ?? b`).
+    pub(crate) last_paren_span: Option<(usize, usize)>,
 }
 
 impl<'a> Parser<'a> {
@@ -237,6 +242,7 @@ impl<'a> Parser<'a> {
             parse_recursion_depth: 0,
             grid_row_depth: 0,
             unparenthesized_logic_op: false,
+            last_paren_span: None,
         };
 
         parser.cond_structural_error = cond_structural_error;
@@ -333,6 +339,7 @@ impl<'a> Parser<'a> {
             parse_recursion_depth: 0,
             grid_row_depth: 0,
             unparenthesized_logic_op: false,
+            last_paren_span: None,
         }
     }
 

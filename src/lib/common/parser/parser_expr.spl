@@ -14,7 +14,7 @@ impl Parser:
         self.parse_pipeline()
 
     me parse_pipeline() -> Result<Expr, ParseError>:
-        match self.parse_coalesce():
+        match self.parse_logical_or():
             case Ok(left):
                 var current = left
                 while self.check("|>") or self.check(">>") or self.check("<<") or self.check("~>") or self.check("//"):
@@ -26,24 +26,9 @@ impl Parser:
                         case TokenKind.Operator("~>"): BinOp.LayerConnect
                         case TokenKind.Operator("//"): BinOp.Parallel
                         case _: BinOp.Pipe
-                    match self.parse_coalesce():
-                        case Ok(right):
-                            current = Expr.Binary(op, current, right)
-                        case Err(e):
-                            return Err(e)
-                Ok(current)
-            case Err(e):
-                Err(e)
-
-    me parse_coalesce() -> Result<Expr, ParseError>:
-        match self.parse_logical_or():
-            case Ok(left):
-                var current = left
-                while self.check("??"):
-                    self.advance()
                     match self.parse_logical_or():
                         case Ok(right):
-                            current = Expr.Binary(BinOp.Coalesce, current, right)
+                            current = Expr.Binary(op, current, right)
                         case Err(e):
                             return Err(e)
                 Ok(current)
@@ -114,7 +99,7 @@ impl Parser:
                 Err(e)
 
     me parse_comparison() -> Result<Expr, ParseError>:
-        match self.parse_range():
+        match self.parse_shift():
             case Ok(left):
                 var current = left
                 while self.check("<") or self.check(">") or self.check("<=") or self.check(">="):
@@ -125,12 +110,85 @@ impl Parser:
                         case TokenKind.Operator("<="): BinOp.LtEq
                         case TokenKind.Operator(">="): BinOp.GtEq
                         case _: BinOp.Lt
-                    match self.parse_range():
+                    match self.parse_shift():
                         case Ok(right):
                             current = Expr.Binary(op, current, right)
                         case Err(e):
                             return Err(e)
                 Ok(current)
+            case Err(e):
+                Err(e)
+
+    me parse_shift() -> Result<Expr, ParseError>:
+        match self.parse_coalesce():
+            case Ok(left):
+                var current = left
+                while self.check("<<") or self.check(">>"):
+                    val op_token = self.advance()
+                    val op = match op_token.kind:
+                        case TokenKind.Operator("<<"): BinOp.BitShl
+                        case TokenKind.Operator(">>"): BinOp.BitShr
+                        case _: BinOp.BitShl
+                    match self.parse_coalesce():
+                        case Ok(right):
+                            current = Expr.Binary(op, current, right)
+                        case Err(e):
+                            return Err(e)
+                Ok(current)
+            case Err(e):
+                Err(e)
+
+    fn slice_is_outer_paren(start_idx: i64, end_idx: i64) -> bool:
+        if end_idx - start_idx < 2:
+            return false
+        match self.tokens[start_idx].kind:
+            case TokenKind.Operator("("): ()
+            case _: return false
+        match self.tokens[end_idx - 1].kind:
+            case TokenKind.Operator(")"): ()
+            case _: return false
+        var depth = 0
+        var idx = start_idx
+        while idx < end_idx - 1:
+            match self.tokens[idx].kind:
+                case TokenKind.Operator("("): depth = depth + 1
+                case TokenKind.Operator(")"):
+                    depth = depth - 1
+                    if depth == 0:
+                        return false
+                case _: ()
+            idx = idx + 1
+        depth == 1
+
+    # `??` is weaker than arithmetic, bit operators and ranges, stronger than
+    # comparisons, shifts, `not`, `and`, `or` and `|>`, and right-associative.
+    # An unparenthesized operator expression directly left of `??` is refused,
+    # except `*p` (dereference).
+    me parse_coalesce() -> Result<Expr, ParseError>:
+        val start_idx = self.current
+        match self.parse_range():
+            case Ok(left):
+                val end_idx = self.current
+                if not self.check("??"):
+                    return Ok(left)
+                val op_token = self.peek()
+                if not self.slice_is_outer_paren(start_idx, end_idx):
+                    val is_operator_result = match left:
+                        case Expr.Binary(_, _, _): true
+                        case Expr.Unary(op, _): op != UnaryOp.Deref
+                        case _: false
+                    if is_operator_result:
+                        return Err(ParseError(
+                            message: "the left side of `??` is an operator expression, which is never empty: write `x + (a ?? b)` or `(x + a) ?? b`",
+                            line: op_token.line,
+                            column: op_token.column
+                        ))
+                self.advance()
+                match self.parse_coalesce():
+                    case Ok(right):
+                        Ok(Expr.Binary(BinOp.Coalesce, left, right))
+                    case Err(e):
+                        Err(e)
             case Err(e):
                 Err(e)
 
@@ -182,33 +240,14 @@ impl Parser:
                 Err(e)
 
     me parse_bitwise_and() -> Result<Expr, ParseError>:
-        match self.parse_shift():
+        match self.parse_addition():
             case Ok(left):
                 var current = left
                 while self.check("&"):
                     self.advance()
-                    match self.parse_shift():
-                        case Ok(right):
-                            current = Expr.Binary(BinOp.BitAnd, current, right)
-                        case Err(e):
-                            return Err(e)
-                Ok(current)
-            case Err(e):
-                Err(e)
-
-    me parse_shift() -> Result<Expr, ParseError>:
-        match self.parse_addition():
-            case Ok(left):
-                var current = left
-                while self.check("<<") or self.check(">>"):
-                    val op_token = self.advance()
-                    val op = match op_token.kind:
-                        case TokenKind.Operator("<<"): BinOp.BitShl
-                        case TokenKind.Operator(">>"): BinOp.BitShr
-                        case _: BinOp.BitShl
                     match self.parse_addition():
                         case Ok(right):
-                            current = Expr.Binary(op, current, right)
+                            current = Expr.Binary(BinOp.BitAnd, current, right)
                         case Err(e):
                             return Err(e)
                 Ok(current)

@@ -18,6 +18,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_grouped_or_tuple(&mut self) -> Result<Expr, ParseError> {
+        let open_start = self.current.span.start;
         self.advance();
         // Skip whitespace tokens inside parens (for multi-line expressions)
         while self.check(&TokenKind::Newline) || self.check(&TokenKind::Indent) || self.check(&TokenKind::Dedent) {
@@ -136,11 +137,16 @@ impl<'a> Parser<'a> {
         } else {
             // Grouping
             self.expect(&TokenKind::RParen)?;
+            let close_end = self.previous.span.end;
             if let Some(lambda) = self.try_arrow_lambda_from_paren_list(std::slice::from_ref(&first))? {
                 return Ok(lambda);
             }
             self.unparenthesized_logic_op = false;
-            Ok(self.apply_paren_unit_suffix(first))
+            let result = self.apply_paren_unit_suffix(first);
+            if self.previous.span.end == close_end {
+                self.last_paren_span = Some((open_start, close_end));
+            }
+            Ok(result)
         }
     }
 
