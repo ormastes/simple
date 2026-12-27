@@ -35,6 +35,7 @@ use compiler.driver.driver_typecheck_severity.{TypecheckPassSeverity}
 use compiler.driver.hir_typecheck_consumer_v1.{collect_module_fn_value_receipt_v1, collect_module_typecheck_receipt_v1, HirTypecheckReceiptV1}
 use compiler.tools.lint.semantic_check.{simple_semantic_check_source}
 use std.nogc_async_mut.io.env_ops.{env_set}
+use std.nogc_sync_mut.io.file_ops.{file_read_text}
 
 fn dr_lower(src: text) -> HirModule:
     var lowering = HirLowering.with_filename("dr_prev.spl")
@@ -53,9 +54,11 @@ describe "declared return-type enforcement (E-RETURN-TYPE)":
     before_each:
         env_set("SIMPLE_OPTION_CENSUS", "0")
         env_set("SIMPLE_BOOTSTRAP", "0")
+        env_set("SIMPLE_BOOTSTRAP_STAGE3", "0")
 
     after_each:
         env_set("SIMPLE_BOOTSTRAP", "0")
+        env_set("SIMPLE_BOOTSTRAP_STAGE3", "0")
 
     it "rejects early return, trailing expression, and last return mismatches in default builds":
         val early = "fn g(x: i64) -> i64:\n    if x > 2: return \"big\"\n    x\n"
@@ -132,3 +135,39 @@ describe "declared return-type enforcement (E-RETURN-TYPE)":
         expect(r_adv.errors.len()).to_equal(0)
         expect(r_adv.warnings.len()).to_equal(1)
         expect(r_adv.warnings[0]).to_contain("[E-RETURN-TYPE] (plain)")
+
+    it "stays bootstrap-safe under SIMPLE_BOOTSTRAP_STAGE3=1":
+        val early = "fn g(x: i64) -> i64:\n    if x > 2: return \"big\"\n    x\n"
+        val hir = dr_lower(early)
+        env_set("SIMPLE_BOOTSTRAP", "0")
+        env_set("SIMPLE_BOOTSTRAP_STAGE3", "1")
+        val r_def = collect_module_fn_value_receipt_v1("dr_prev", hir)
+        val r_adv = collect_module_typecheck_receipt_v1("dr_prev", hir, TypecheckPassSeverity.Advisory)
+        env_set("SIMPLE_BOOTSTRAP_STAGE3", "0")
+        expect(r_def.errors.len()).to_equal(0)
+        expect(r_def.warnings.len()).to_equal(1)
+        expect(r_def.warnings[0]).to_contain("[E-RETURN-TYPE] (plain)")
+        expect(r_adv.errors.len()).to_equal(0)
+        expect(r_adv.warnings.len()).to_equal(1)
+        expect(r_adv.warnings[0]).to_contain("[E-RETURN-TYPE] (plain)")
+
+    it "accepts repaired char/text return sites in compiler and stdlib under default mode":
+        env_set("SIMPLE_BOOTSTRAP", "0")
+        env_set("SIMPLE_BOOTSTRAP_STAGE3", "0")
+        val paths = [
+            "src/compiler/10.frontend/core/types.spl",
+            "src/compiler/00.common/runtime_value_v1.spl",
+            "src/lib/common/binary_inspect.spl"
+        ]
+        var return_type_errors = 0
+        for p in paths:
+            val src = file_read_text(p)
+            expect(src.len()).to_be_greater_than(0)
+            var lowering = HirLowering.with_filename(p)
+            val hir = lowering.lower_module(parse_and_build_module(src, p))
+            expect(hir.functions.len()).to_be_greater_than(0)
+            val r = collect_module_fn_value_receipt_v1(p, hir)
+            for e in r.errors:
+                if e.contains("[E-RETURN-TYPE]"):
+                    return_type_errors = return_type_errors + 1
+        expect(return_type_errors).to_equal(0)
