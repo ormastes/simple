@@ -1,7 +1,6 @@
 # Resolve a mutable value path once. Array ancestors detach before returning a
 # nested value node; reference-class nodes deliberately retain their identity.
-use compiler.core.ast.expr_get
-use compiler.core.ast_expr.{EXPR_FIELD_ACCESS, EXPR_INDEX, EXPR_IDENT, expr_owner_int}
+use compiler.core.ast_expr.{EXPR_FIELD_ACCESS, EXPR_INDEX, EXPR_IDENT, expr_get_left, expr_get_right, expr_get_str, expr_get_tag, expr_owner_int}
 use compiler.core.interpreter.eval_state.{eval_current_decl_id, eval_had_error, eval_post_call_trap_active}
 use compiler.core.interpreter.eval.{eval_expr, eval_set_error}
 use compiler.core.interpreter.eval_calls.{interp_struct_is_value_type, val_copy_if_value_struct}
@@ -145,28 +144,27 @@ class InterpreterValuePlace:
         eval_set_error("invalid mut argument writeback path")
 
 pub fn eval_prepare_value_place(eid: i64) -> InterpreterValuePlace:
-    val node = expr_get(eid)
-    if node.tag == EXPR_FIELD_ACCESS:
+    val tag = expr_get_tag(eid)
+    if tag == EXPR_FIELD_ACCESS:
         # Namespace/enum/static precedence is independent of a same-named
         # environment binding. Special forms execute once and are value roots.
         val special = eval_resolve_special_field_read(eid)
         if eval_post_call_trap_active(): return eval_value_place_from_value(eid, -1)
         if special != -2: return eval_value_place_from_value(eid, special)
-    if node.tag == EXPR_FIELD_ACCESS or node.tag == EXPR_INDEX:
-        val place = eval_prepare_value_place(node.left)
+    if tag == EXPR_FIELD_ACCESS or tag == EXPR_INDEX:
+        val place = eval_prepare_value_place(expr_get_left(eid))
         if eval_post_call_trap_active(): return place
-        if node.tag == EXPR_FIELD_ACCESS:
-            place.append_field(node.s_val)
+        if tag == EXPR_FIELD_ACCESS:
+            place.append_field(expr_get_str(eid))
         else:
-            val key = eval_expr(node.right)
+            val key = eval_expr(expr_get_right(eid))
             if not eval_post_call_trap_active(): place.append_index(key)
         return place
     eval_value_place_from_value(eid, eval_expr(eid))
 
 fn eval_value_place_from_value(eid: i64, incoming: i64) -> InterpreterValuePlace:
-    val node = expr_get(eid)
     var value = incoming
-    val name = if node.tag == EXPR_IDENT: node.s_val else: ""
+    val name = if expr_get_tag(eid) == EXPR_IDENT: expr_get_str(eid) else: ""
     if name == "" and not eval_post_call_trap_active():
         value = val_copy_if_value_struct(value)
     InterpreterValuePlace(root: value, value: value, root_name: name,
