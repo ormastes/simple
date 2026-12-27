@@ -69,19 +69,19 @@ sed -i 's/digest 29/digest 28/' "$work/state/expected"
 trace held "$work/all"; rm "$work/state/authority.db.wal"
 "$bin" check "$work/state" >"$work/found" 2>&1; r=$?; [ $r -ne 0 ]; item $? "control: a lost log is noticed" "rc=$r"
 
-# A database file that is a mount of its own refuses the rename, and the writer then
-# overwrites it. A start must refuse that, also the next one, which has nothing to fold.
+# A database file that is a mount of its own refuses the rename. The checkpoint
+# must fail closed with SSOD_STORE_WRITE rather than overwriting the image in
+# place, leaving no in-place note and letting the next start recover cleanly.
 trace held "$work/all"
 strace -f -s 200 -e trace="$calls" -o "$work/raw" "$bin" check "$work/state" >/dev/null 2>&1
 at=$(awk '{ t = $1; sub(/^[0-9]+ +/, ""); n = $0; sub(/\(.*/, "", n); if (n !~ /^[a-z0-9_]+$/) next; ++c[t, n]
     if (n ~ /^rename/ && /tmp/ && /\/authority\.db"[^"]*$/) { print n ":error=EBUSY:when=" c[t, n]; exit } }' "$work/raw")
 trace held "$work/all"
 strace -f -e trace="$calls" -e inject="$at" -o "$work/raw" "$bin" check "$work/state" >"$work/found" 2>&1; r=$?
-[ -n "$at" ] && [ $r -ne 0 ] && grep -q SSOD_STORE_IN_PLACE "$work/found"; item $? "a start that had to overwrite the image refuses" "$at rc=$r"
+[ -n "$at" ] && [ $r -ne 0 ] && grep -q SSOD_STORE_WRITE "$work/found"; item $? "a start whose rename returns EBUSY fails closed" "$at rc=$r"
+[ ! -e "$work/state/authority.db.in-place" ]; item $? "and leaves no authority.db.in-place note" "exists=$([ -e "$work/state/authority.db.in-place" ] && echo yes || echo no)"
 "$bin" check "$work/state" >"$work/found" 2>&1; r=$?
-[ $r -ne 0 ] && grep -q SSOD_STORE_IN_PLACE "$work/found"; item $? "and so does the next one" "rc=$r"
-rm -f "$work/state/authority.db.in-place"; "$bin" check "$work/state" >"$work/found" 2>&1; r=$?
-item $r "without the note it has every confirmed change" "rc=$r"
+[ $r -eq 0 ] && grep -q 'before the start: 71 rows expected, 0 differ' "$work/found" && grep -q 'after one more save: 72 rows expected, 0 differ' "$work/found"; item $? "and the next start recovers every confirmed change" "rc=$r"
 
 if [ $failed -eq 0 ]; then echo "PASS — $checked item(s) checked"; exit 0; fi
 echo "FAIL — $failed of $checked item(s)"; exit 1
