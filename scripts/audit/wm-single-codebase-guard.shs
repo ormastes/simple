@@ -17,6 +17,8 @@
 #   4. src/os/desktop/wm_main.spl has <= 60 non-blank, non-comment code lines.
 #   5. src/app/liquid_showcase/wm_desktop_live.spl is a thin launcher (<= 80
 #      code lines, no mock WmState / GuiRenderer / rt_winit_ / fn _blend).
+#   6. Retained compatibility host_compositor_core.spl must not duplicate
+#      class HeadlessHostCompositorBackend: (owned by headless_host_backend.spl).
 #
 # Usage:
 #   sh scripts/audit/wm-single-codebase-guard.shs [--repo|--working|--staged|--strict-wave-c|--selftest] [--root DIR]
@@ -299,6 +301,7 @@ run_guard() {
   # 2. Core leak scan
   for _rel in \
     src/os/compositor/compositor.spl \
+    src/os/compositor/headless_host_backend.spl \
     src/os/compositor/wm_platform_variation.spl \
     src/os/compositor/wm_theme_bootstrap.spl \
     src/os/compositor/wm_display_transition.spl \
@@ -350,6 +353,14 @@ run_guard() {
     fi
   fi
 
+  # 6. No duplicated HeadlessHostCompositorBackend inside retained host_compositor_core.spl
+  if [ -f "$_root/src/os/compositor/host_compositor_core.spl" ]; then
+    if grep -q '^class[[:space:]]\{1,\}HeadlessHostCompositorBackend:' "$_root/src/os/compositor/host_compositor_core.spl"; then
+      echo "src/os/compositor/host_compositor_core.spl: DUPLICATE_HEADLESS_BACKEND (must re-export headless_host_backend.spl)"
+      _fail=1
+    fi
+  fi
+
   if [ "$_checked" -eq 0 ]; then
     echo "ERROR — 0 files scanned" >&2
     return 2
@@ -366,6 +377,7 @@ make_valid_fixture() {
   _dir=$1
   mkdir -p "$_dir/src/os/compositor" "$_dir/src/os/desktop/_DesktopShell" "$_dir/src/os/sosix" "$_dir/src/lib/nogc_async_mut/wm" "$_dir/src/app/liquid_showcase"
   printf 'use os.compositor.ps2_port_provider.{ps2_port_provider_read_byte}\n' > "$_dir/src/os/compositor/compositor.spl"
+  printf 'class HeadlessHostCompositorBackend:\n    w: i32\n' > "$_dir/src/os/compositor/headless_host_backend.spl"
   printf 'pub struct WmPlatformVariation:\n    outer_frame: WmOuterFrameMode\n    initial_2d_backend_hint: text\n    initial_theme_id: text\n    initial_scale_milli: WmScaleMilli\n' > "$_dir/src/os/compositor/wm_platform_variation.spl"
   printf 'pub fn wm_theme_default_id() -> text:\n    "liquid_light"\n' > "$_dir/src/os/compositor/wm_theme_bootstrap.spl"
   printf 'use os.compositor.wm_platform_variation.{WmScaleMilli}\n' > "$_dir/src/os/compositor/wm_display_transition.spl"
@@ -475,7 +487,14 @@ run_selftest() {
   _rc=0; run_guard "$_f13" 0 >/dev/null 2>&1 || _rc=$?
   [ "$_rc" -eq 1 ] || { echo "SELFTEST FAIL: mock WmState expected 1, got $_rc"; return 1; }
 
-  echo "PASS — selftest (13/13 fixtures)"
+  # 14. Duplicated HeadlessHostCompositorBackend in host_compositor_core.spl -> FAIL (1)
+  _f14="$_tmp/dup_headless"
+  make_valid_fixture "$_f14"
+  printf 'class HeadlessHostCompositorBackend:\n    w: i32\n' > "$_f14/src/os/compositor/host_compositor_core.spl"
+  _rc=0; run_guard "$_f14" 0 >/dev/null 2>&1 || _rc=$?
+  [ "$_rc" -eq 1 ] || { echo "SELFTEST FAIL: duplicate headless backend expected 1, got $_rc"; return 1; }
+
+  echo "PASS — selftest (14/14 fixtures)"
   return 0
 }
 
