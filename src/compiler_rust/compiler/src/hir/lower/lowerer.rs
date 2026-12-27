@@ -644,6 +644,12 @@ pub struct Lowerer {
     /// calls can specialize the local to the appended element type instead of
     /// freezing the seed to the configured scalar default element type.
     pub(super) untyped_empty_array_locals: HashSet<usize>,
+    /// Local bindings authored without an explicit type annotation whose
+    /// initial array literal defaulted to `[i64]` (e.g. `var xs = [1]`).
+    /// If a `u64` element or `[u64]` array is later pushed/extended into `xs`,
+    /// `xs` widens to `[Any]` so subsequent element reads preserve `HeapUInt`
+    /// values `>= 2^63` instead of unboxing them as signed `i64`.
+    pub(super) undeclared_i64_array_locals: HashSet<usize>,
     /// Active function generic parameter names (type & const generic params).
     pub(super) active_fn_generic_params: Vec<String>,
     /// Active function generic trait bounds (e.g. `C: FromIterator<...>`).
@@ -860,6 +866,7 @@ impl Lowerer {
             user_option_shaped_cache: None,
             merged_global_enum_names: None,
             untyped_empty_array_locals: HashSet::new(),
+            undeclared_i64_array_locals: HashSet::new(),
             active_fn_generic_params: Vec::new(),
             active_fn_generic_bounds: Vec::new(),
             active_impl_generic_params: Vec::new(),
@@ -1020,6 +1027,7 @@ impl Lowerer {
             user_option_shaped_cache: None,
             merged_global_enum_names: None,
             untyped_empty_array_locals: HashSet::new(),
+            undeclared_i64_array_locals: HashSet::new(),
             active_fn_generic_params: Vec::new(),
             active_fn_generic_bounds: Vec::new(),
             active_impl_generic_params: Vec::new(),
@@ -1203,6 +1211,7 @@ impl Lowerer {
             user_option_shaped_cache: None,
             merged_global_enum_names: None,
             untyped_empty_array_locals: HashSet::new(),
+            undeclared_i64_array_locals: HashSet::new(),
             active_fn_generic_params: Vec::new(),
             active_fn_generic_bounds: Vec::new(),
             active_impl_generic_params: Vec::new(),

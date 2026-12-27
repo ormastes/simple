@@ -3941,6 +3941,32 @@ impl Lowerer {
             }
         }
 
+        // An undeclared local that began as `[1]` defaulted to `[i64]`. If a
+        // `u64` value or `[u64]` list is pushed/inserted/extended into it, the
+        // list now holds unsigned values >= 2^63 that cannot survive signed
+        // `i64` unboxing; widen the local to `[Any]` so reads keep `HeapUInt`.
+        if let HirExprKind::Local(local_index) = receiver.kind {
+            let adds_u64 = match (method, hir_args.as_slice()) {
+                ("push" | "append", [arg]) => arg.ty == TypeId::U64,
+                ("insert", [_, arg]) => arg.ty == TypeId::U64,
+                ("extend" | "merge", [arg]) => matches!(
+                    self.module.types.get(arg.ty),
+                    Some(HirType::Array { element, .. }) if *element == TypeId::U64
+                ),
+                _ => false,
+            };
+            if adds_u64 && self.undeclared_i64_array_locals.remove(&local_index) {
+                let any_array_ty = self.module.types.register(HirType::Array {
+                    element: TypeId::ANY,
+                    size: None,
+                });
+                if let Some(local) = ctx.locals.get_mut(local_index) {
+                    local.ty = any_array_ty;
+                }
+                receiver.ty = any_array_ty;
+            }
+        }
+
         // A `[u8]` pushed into a word-array element (`[[i64]].push(b)`):
         // the builtin element slot is checked exactly like a declared slot.
         // Runs after the untyped-empty refinement above, which retypes an
@@ -3956,16 +3982,17 @@ impl Lowerer {
             }
         }
 
-        // `[1, 2].concat("ab")`: an argument whose type is known to be a scalar
-        // or text joins nothing. An unknown one is checked when it runs.
-        if element_ty.is_some() && method == "concat" && hir_args.len() == 1 {
+        // `[1, 2].concat("ab")` / `xs.extend("ab")`: an argument whose type is
+        // known to be a scalar or text joins nothing. An unknown one is checked
+        // when it runs.
+        if element_ty.is_some() && matches!(method, "concat" | "extend" | "merge") && hir_args.len() == 1 {
             let scalar = matches!(
                 self.module.types.get(hir_args[0].ty),
                 Some(HirType::Bool | HirType::Char | HirType::Int { .. } | HirType::Float { .. } | HirType::String)
             );
             if scalar && !self.suffix_guessed_return_types.contains(&hir_args[0].ty) {
                 self.locate_in_function(Err(LowerError::Unsupported(format!(
-                    "{}: concat expects an array argument, got {}",
+                    "{}: {method} expects an array argument, got {}",
                     crate::hir::lower::error::LOWERING_TYPE_ERROR_TAG,
                     self.get_type_name(hir_args[0].ty)
                 ))))?;

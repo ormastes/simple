@@ -1,0 +1,38 @@
+# @cover src/compiler_rust/runtime/src/value/collections.rs
+# @cover src/runtime/runtime_native.c
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: [u8] stops on non-integer via list parameter and preserves low byte of wide integers
+
+Bug: seed_u8_list_takes_non_integer_without_stopping_2026-12-25
+"""
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_get, process_run_timeout}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+
+val FIXTURE = "test/fixtures/compiler/seed_jit_collections_p2/u8_non_int_store.spl"
+val MSG = "a list of integers takes only integers"
+
+fn compiler_path() -> text:
+    env_get("SIMPLE_BINARY") ?? self_exe_path() ?? env_get("SIMPLE_SPEC_COMPILER") ?? "bin/simple"
+
+fn run_jit(chosen: text) -> (text, text, i64):
+    process_run_timeout(
+        "env",
+        ["SIMPLE_RUST_SEED_WARNING=0", "SIMPLE_EXECUTION_MODE=jit", "SIMPLE_JIT_STRICT_ALL=1", "SEED_U8_CASE=" + chosen, compiler_path(), "run", FIXTURE],
+        60000
+    )
+
+describe "[u8] non-integer prevention and wide integer control":
+    it "stops when nil is pushed through a generic list parameter":
+        val (out, err, code) = run_jit("push_list_nil")
+        expect(code).to_equal(70)
+        expect(out.contains("UNEXPECTED_STORE")).to_equal(false)
+        expect(err.contains("jit-fallback")).to_equal(false)
+        expect(err).to_contain(MSG)
+
+    it "keeps storing the low byte of overflowing i64 and boxed u64 values (non-vacuity)":
+        val (out, err, code) = run_jit("ok")
+        expect(code).to_equal(0)
+        expect(err.contains("jit-fallback")).to_equal(false)
+        expect(out.trim()).to_equal("[44, 255, 255, 7]")

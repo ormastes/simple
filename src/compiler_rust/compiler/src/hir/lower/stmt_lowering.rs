@@ -2725,6 +2725,13 @@ impl Lowerer {
                 }
                 if is_untyped_empty_array_binding {
                     self.untyped_empty_array_locals.insert(local_index);
+                } else if !has_explicit_type
+                    && matches!(
+                        self.module.types.get(ty),
+                        Some(HirType::Array { element, .. }) if *element == TypeId::I64
+                    )
+                {
+                    self.undeclared_i64_array_locals.insert(local_index);
                 }
 
                 // An explicitly annotated numeric binding whose initializer

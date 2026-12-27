@@ -14442,9 +14442,24 @@ static inline double spl_core_f64_store_arg(int64_t val) {
  * the tagged slot itself. rt_array_set / rt_array_push keep the C lane's raw
  * word contract for U64_PACKED (paired with rt_array_get's raw read and pinned
  * by rt_array_packed_reverse_index_enumerate_selfcheck.c). */
+/* The raw integer a RuntimeValue `val` carries for a byte-packed (`[u8]`)
+ * array store: tagged int, signed wide box, or heap u64 box. Any non-integer
+ * (nil, float, bool, text, object, ...) stops with the message and exit status
+ * (70) of extend, matching the Rust runtime's `int_store_word`. */
+static int64_t spl_core_byte_store_arg(int64_t val) {
+    if (rt_core_is_int(val)) return rt_core_as_int(val);
+    RtCoreWideInt* wide = rt_core_as_heap_int(val);
+    if (wide) return wide->value;
+    RtCoreUInt* u = rt_core_as_heap_uint(val);
+    if (u) return (int64_t)u->value;
+    fprintf(stderr,
+            "Runtime error: array extend: a list of integers takes only integers. Refusing to copy.\n");
+    exit(70);
+}
+
 static void spl_core_store_element(RtCoreArray* array, int64_t idx, int64_t val) {
     if (array->flags & RT_CORE_ARRAY_FLAG_BYTES) {
-        ((uint8_t*)array->data)[idx] = (uint8_t)(spl_core_packed_element_arg(val) & 0xff);
+        ((uint8_t*)array->data)[idx] = (uint8_t)(spl_core_byte_store_arg(val) & 0xff);
     } else if (array->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) {
         ((double*)array->data)[idx] = spl_core_f64_store_arg(val);
     } else if (array->flags & RT_CORE_ARRAY_FLAG_U64_PACKED) {
@@ -14460,7 +14475,7 @@ int8_t rt_array_set(SplArray* a, int64_t idx, int64_t val) {
     if (idx < 0) idx = array->len + idx;
     if (idx < 0 || idx >= array->len) return 0;
     if (array->flags & RT_CORE_ARRAY_FLAG_BYTES) {
-        ((uint8_t*)array->data)[idx] = (uint8_t)(spl_core_packed_element_arg(val) & 0xff);
+        ((uint8_t*)array->data)[idx] = (uint8_t)(spl_core_byte_store_arg(val) & 0xff);
     } else if (array->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) {
         ((double*)array->data)[idx] = spl_core_f64_store_arg(val);
     } else {
@@ -14481,13 +14496,15 @@ int8_t rt_array_push(SplArray* a, int64_t val) {
     RtCoreArray* array = rt_core_array_ptr_hot(a);
     if (!array) return 0;
     double f64_val = 0.0;
+    uint8_t byte_val = 0;
     uint8_t flags = array->flags;
+    if (flags & RT_CORE_ARRAY_FLAG_BYTES) byte_val = (uint8_t)(spl_core_byte_store_arg(val) & 0xff);
     if (flags & RT_CORE_ARRAY_FLAG_F64_PACKED) f64_val = spl_core_f64_store_arg(val);
     if (array->len >= array->cap) {
         if (!rt_core_array_reserve_ptr(array, array->len + 1)) return 0;
     }
     if (flags & RT_CORE_ARRAY_FLAG_BYTES) {
-        ((uint8_t*)array->data)[array->len++] = (uint8_t)(spl_core_packed_element_arg(val) & 0xff);
+        ((uint8_t*)array->data)[array->len++] = byte_val;
     } else if (flags & RT_CORE_ARRAY_FLAG_F64_PACKED) {
         ((double*)array->data)[array->len++] = f64_val;
     } else {
@@ -29198,8 +29215,13 @@ int64_t rt_write_fill_u32s_to_raw_checksum(int64_t ptr, int64_t values, int64_t 
 int8_t rt_array_extend_i64(int64_t dst, int64_t src, int64_t count) {
     SplArray* d = (SplArray*)(intptr_t)dst;
     SplArray* s = (SplArray*)(intptr_t)src;
+    RtCoreArray* da = rt_core_array_ptr(d);
+    RtCoreArray* sa = rt_core_array_ptr(s);
     int64_t n, i;
-    if (d == NULL || s == NULL) return 0;
+    if (!da || !sa) {
+        fprintf(stderr, "Runtime error: array extend expects an array argument.\n");
+        exit(70);
+    }
     n = rt_array_len(s);
     if (count >= 0 && count < n) n = count;
     {
@@ -29208,10 +29230,8 @@ int8_t rt_array_extend_i64(int64_t dst, int64_t src, int64_t count) {
          * byte while rt_array_push decodes its argument as a tagged value, so
          * the generic loop divided every byte that looked like a tagged int
          * (multiples of 8) by 8 -- 0x10 became 0x02 in linked .eh_frame. */
-        RtCoreArray* da = rt_core_array_ptr(d);
-        RtCoreArray* sa = rt_core_array_ptr(s);
-        int d_bytes = da && (da->flags & RT_CORE_ARRAY_FLAG_BYTES) != 0;
-        int s_bytes = sa && (sa->flags & RT_CORE_ARRAY_FLAG_BYTES) != 0;
+        int d_bytes = (da->flags & RT_CORE_ARRAY_FLAG_BYTES) != 0;
+        int s_bytes = (sa->flags & RT_CORE_ARRAY_FLAG_BYTES) != 0;
         if (d_bytes || s_bytes) {
             if (!da || !sa) return 0;
             if (d_bytes && s_bytes) {

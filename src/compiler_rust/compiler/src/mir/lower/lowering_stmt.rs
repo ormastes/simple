@@ -1266,9 +1266,20 @@ impl<'a> MirLowerer<'a> {
                             index_reg = self.position_of_index(index, index.ty, index_reg)?;
                         }
 
-                        // An `any` value is a tagged word (7 is 56); the typed
-                        // store writes its low byte, so it takes the generic one.
-                        let is_u8_array_set = value.ty != TypeId::ANY
+                        // Only known integer values take the raw-byte store;
+                        // `any` and non-integers (nil, float, bool, text, ...)
+                        // go through generic `rt_array_set` so non-integers trap.
+                        let is_u8_array_set = matches!(
+                            value.ty,
+                            TypeId::I8
+                                | TypeId::I16
+                                | TypeId::I32
+                                | TypeId::I64
+                                | TypeId::U8
+                                | TypeId::U16
+                                | TypeId::U32
+                                | TypeId::U64
+                        )
                             && matches!(
                                 index.ty,
                                 TypeId::I16
@@ -2144,12 +2155,21 @@ impl<'a> MirLowerer<'a> {
                             return Ok(());
                         }
 
-                        let typed_push_target =
-                            if self.type_registry.and_then(|tr| tr.get(receiver.ty)).is_some_and(
-                                |ty| matches!(ty, HirType::Array { element, .. } if *element == TypeId::U8),
-                            ) {
-                                Some("rt_typed_bytes_u8_push")
-                            } else if args[0].ty == TypeId::U32
+                        let typed_push_target = if matches!(
+                            args[0].ty,
+                            TypeId::I8
+                                | TypeId::I16
+                                | TypeId::I32
+                                | TypeId::I64
+                                | TypeId::U8
+                                | TypeId::U16
+                                | TypeId::U32
+                                | TypeId::U64
+                        ) && self.type_registry.and_then(|tr| tr.get(receiver.ty)).is_some_and(
+                            |ty| matches!(ty, HirType::Array { element, .. } if *element == TypeId::U8),
+                        ) {
+                            Some("rt_typed_bytes_u8_push")
+                        } else if args[0].ty == TypeId::U32
                                 && self.type_registry.and_then(|tr| tr.get(receiver.ty)).is_some_and(
                                     |ty| matches!(ty, HirType::Array { element, .. } if *element == TypeId::U32),
                                 )

@@ -207,7 +207,12 @@ fn value_hash_inner(v: RuntimeValue, depth: u32) -> u64 {
                         // array and an equal tagged one share a bucket: inline
                         // ints hash their tagged word, wide ones (HeapInt /
                         // HeapUInt) hash `value ^ tag`. No box is allocated.
-                        if RuntimeValue::fits_inline_int(signed) {
+                        let inline = if (*ap).is_lazy_words() {
+                            RuntimeValue::fits_inline_int(signed)
+                        } else {
+                            word <= ((1u64 << 60) - 1)
+                        };
+                        if inline {
                             value_hash_inner(RuntimeValue::from_int(signed), depth + 1)
                         } else {
                             fnv1a_bits(word ^ 0x5549_4e54_5f55_3634)

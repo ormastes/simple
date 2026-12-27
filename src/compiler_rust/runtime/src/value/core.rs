@@ -318,13 +318,21 @@ impl RuntimeValue {
     /// Get the integer value (undefined behavior if not an int)
     #[inline]
     pub fn as_int(self) -> i64 {
-        // A wide value produced by `from_int` lives in a `HeapInt` leaf and
-        // carries TAG_HEAP, so the inline sign-extension below would return a
+        // Wide signed/unsigned values live in `HeapInt`/`HeapUInt` leaves and
+        // carry TAG_HEAP, so the inline sign-extension below would return a
         // raw POINTER. `heap_type()` is an O(1) registry lookup performed
         // BEFORE any dereference, so a stray i64 that happens to alias
         // TAG_HEAP is never dereferenced.
-        if let Some(value) = self.as_heap_i64() {
-            return value;
+        if self.tag() == tags::TAG_HEAP {
+            match self.heap_type() {
+                Some(HeapObjectType::Int) => {
+                    return unsafe { (*(self.as_heap_ptr() as *const super::heap::HeapInt)).value };
+                }
+                Some(HeapObjectType::UInt) => {
+                    return unsafe { (*(self.as_heap_ptr() as *const super::heap::HeapUInt)).value as i64 };
+                }
+                _ => {}
+            }
         }
         // Sign-extend from 61 bits
         (self.0 as i64) >> 3

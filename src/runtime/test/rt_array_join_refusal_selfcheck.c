@@ -14,6 +14,7 @@ int main(void) { puts("SKIP: rt_array_join_refusal_selfcheck is POSIX-only (fork
 #include <unistd.h>
 
 extern int8_t rt_array_extend_i64(int64_t dst, int64_t src, int64_t count);
+extern int8_t rt_array_insert(int64_t array_value, int64_t index, int64_t value);
 
 static unsigned checks;
 #define CHECK(x) do { ++checks; if (!(x)) { fprintf(stderr, "FAIL line=%d check=%u\n", __LINE__, checks); return 1; } } while (0)
@@ -36,6 +37,42 @@ static int extend_status(SplArray* dst, SplArray* src) {
         watched_len = rt_array_len(dst);
         atexit(check_unchanged);
         rt_array_extend_i64(H(dst), H(src), -1);
+        _exit(0);
+    }
+    int status = 0;
+    if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status)) return -1;
+    return WEXITSTATUS(status);
+}
+
+static int extend_raw_status(SplArray* dst, int64_t src, int64_t count) {
+    fflush(NULL);
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        fclose(stderr);
+        watched = dst;
+        watched_len = rt_array_len(dst);
+        atexit(check_unchanged);
+        rt_array_extend_i64(H(dst), src, count);
+        _exit(0);
+    }
+    int status = 0;
+    if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status)) return -1;
+    return WEXITSTATUS(status);
+}
+
+static int byte_store_status(SplArray* dst, int kind, int64_t val) {
+    fflush(NULL);
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        fclose(stderr);
+        watched = dst;
+        watched_len = rt_array_len(dst);
+        atexit(check_unchanged);
+        if (kind == 0) rt_array_push(dst, val);
+        else if (kind == 1) rt_array_set(dst, 0, val);
+        else rt_array_insert(H(dst), 0, val);
         _exit(0);
     }
     int status = 0;
@@ -118,7 +155,25 @@ int main(void) {
     CHECK(concat_status(H(t), rt_value_nil(), 0) == 70);
     CHECK(concat_status(H(t), H(text), 0) == 0);
 
-    printf("PASS rt_array_join_refusal checks=%u refused=8 concat_checked=1\n", checks);
+    /* extend with a non-array source traps with 70 even when count <= 0. */
+    CHECK(extend_raw_status(t, rt_string_new((const uint8_t*)"ab", 2), -1) == 70);
+    CHECK(extend_raw_status(t, rt_value_int(5), -1) == 70);
+    CHECK(extend_raw_status(t, rt_value_nil(), 0) == 70);
+
+    /* [u8] push/set/insert refuse non-integers with 70 and leave dst unchanged. */
+    int64_t non_ints[] = {
+        rt_value_nil(),
+        rt_value_float(2.5),
+        rt_value_bool(1),
+        rt_string_new((const uint8_t*)"x", 1)
+    };
+    for (size_t i = 0; i < sizeof non_ints / sizeof non_ints[0]; i++) {
+        for (int op = 0; op < 3; op++) {
+            CHECK(byte_store_status(b, op, non_ints[i]) == 70);
+        }
+    }
+
+    printf("PASS rt_array_join_refusal checks=%u refused=8 concat_checked=1 extend_nonarray=3 byte_store_refused=12\n", checks);
     return 0;
 }
 #endif
