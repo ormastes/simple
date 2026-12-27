@@ -20,8 +20,12 @@ use app.test_daemon.{
     TREQ_SESSION_RESET, TREQ_SESSION_EXECUTE, TREQ_SESSION_STOP,
     TRESP_QUEUED, TRESP_RUNNING, TRESP_COMPLETED, TRESP_FAILED,
     TRESP_SKIPPED, TRESP_CACHED, TRESP_ERROR,
-    test_request_mcdc_mode, test_daemon_mcdc_child_env_prefix,
-    test_daemon_mcdc_child_profile_arg
+    test_request_mcdc_mode
+}
+use app.test_daemon.types.{
+    test_daemon_is_safe_test_path,
+    test_daemon_is_safe_profile_name,
+    test_daemon_mcdc_waiver_names
 }
 use app.test_daemon.agent_pool.{AgentPool, agent_pool_new}
 use app.test_cache_shared.{shared_cache_clear_memo}
@@ -49,6 +53,7 @@ use std.io_runtime.{hash_text}
 use std.io_runtime.{dir_list_or_empty}
 use std.io_runtime.{file_exists}
 use std.io_runtime.{mkdir_p}
+use std.io_runtime.{env_get, env_set, env_remove_process}
 use app.io.process_ops.{process_run_bounded}
 use app.test_runner.nogc_async_mut.test_runner_types.{TEST_OUTPUT_CAPTURE_BYTES}
 use app.test_runner.nogc_async_mut.test_executor_parsing.{parse_test_output}
@@ -149,6 +154,10 @@ impl TestDaemon:
         if test_path == "":
             var resp = daemon_response_new(req.id, TRESP_ERROR)
             resp.fields["error"] = "missing test_path"
+            return resp
+        if not test_daemon_is_safe_test_path(test_path):
+            var resp = daemon_response_new(req.id, TRESP_ERROR)
+            resp.fields["error"] = "invalid test_path"
             return resp
 
         val admission = test_daemon_can_accept_client(self.config.resource_policy, self.current_resource_snapshot())
@@ -259,6 +268,10 @@ impl TestDaemon:
         if test_path == "":
             var resp = daemon_response_new(req.id, TRESP_ERROR)
             resp.fields["error"] = "missing test_path"
+            return resp
+        if not test_daemon_is_safe_test_path(test_path):
+            var resp = daemon_response_new(req.id, TRESP_ERROR)
+            resp.fields["error"] = "invalid test_path"
             return resp
 
         var result = self.execute_test(test_path, req.fields)
@@ -480,22 +493,69 @@ impl TestDaemon:
         resp
 
     fn execute_test(test_path: text, req_fields: {text: text}) -> DaemonResponse:
-        # Shell out to the local child runner; the daemon owns scheduling.
-        extern fn rt_shell_exec(cmd: text) -> text
-        extern fn rt_shell_exit_code() -> i64
+        if not test_daemon_is_safe_test_path(test_path):
+            var bad = daemon_response_new("", TRESP_ERROR)
+            bad.fields["error"] = "invalid test_path"
+            return bad
+        val profile = req_fields["mcdc_profile"] ?? ""
+        if not test_daemon_is_safe_profile_name(profile):
+            var bad = daemon_response_new("", TRESP_ERROR)
+            bad.fields["error"] = "invalid mcdc_profile"
+            return bad
 
         val setup_start = time_now_unix_micros()
         # The child's MC/DC mode comes from the REQUEST (the client's resolved
         # mode), never from the daemon's inherited environment.
         val mcdc_mode = test_request_mcdc_mode(req_fields)
-        val cmd = "{test_daemon_mcdc_child_env_prefix(req_fields)} bin/simple test {test_path} --no-session-daemon --sequential{test_daemon_mcdc_child_profile_arg(req_fields)} 2>&1"
+        val waiver_names = test_daemon_mcdc_waiver_names()
+        var args: [text] = ["test", test_path, "--no-session-daemon", "--sequential"]
+        if profile != "":
+            args.push("--profile=" + profile)
+        var timeout_ms = (req_fields["timeout_ms"] ?? "120000").to_int() ?? 120000
+        if timeout_ms < 1000:
+            timeout_ms = 1000
+        if timeout_ms > 3600000:
+            timeout_ms = 3600000
+
+        val prev_mode = env_get("SIMPLE_MCDC_MODE") ?? ""
+        val prev_mode_err = env_get("SIMPLE_MCDC_MODE_ERROR") ?? ""
+        var prev_waivers: [text] = []
+        var wi = 0
+        while wi < waiver_names.len():
+            prev_waivers.push(env_get(waiver_names[wi]) ?? "")
+            wi = wi + 1
+
+        env_set("SIMPLE_MCDC_MODE", mcdc_mode)
+        env_set("SIMPLE_MCDC_MODE_ERROR", "")
+        wi = 0
+        while wi < waiver_names.len():
+            val value = if mcdc_mode == "off": req_fields["mcdc_waiver_{wi}"] ?? "" else: ""
+            env_set(waiver_names[wi], value)
+            wi = wi + 1
         val setup_ms = (time_now_unix_micros() - setup_start) / 1000
 
         val test_start = time_now_unix_micros()
-        val output = rt_shell_exec(cmd)
-        val exit_code = rt_shell_exit_code()
+        val (out, err, exit_code) = process_run_bounded("bin/simple", args, timeout_ms, TEST_OUTPUT_CAPTURE_BYTES)
         val duration_ms = (time_now_unix_micros() - test_start) / 1000
 
+        if prev_mode != "":
+            env_set("SIMPLE_MCDC_MODE", prev_mode)
+        else:
+            env_remove_process("SIMPLE_MCDC_MODE")
+        if prev_mode_err != "":
+            env_set("SIMPLE_MCDC_MODE_ERROR", prev_mode_err)
+        else:
+            env_remove_process("SIMPLE_MCDC_MODE_ERROR")
+        wi = 0
+        while wi < waiver_names.len():
+            val old_w = prev_waivers[wi]
+            if old_w != "":
+                env_set(waiver_names[wi], old_w)
+            else:
+                env_remove_process(waiver_names[wi])
+            wi = wi + 1
+
+        val output = out + err
         val status = if exit_code == 0: TRESP_COMPLETED else: TRESP_FAILED
         val passed = if exit_code == 0: 1 else: 0
         val failed = if exit_code != 0: 1 else: 0
