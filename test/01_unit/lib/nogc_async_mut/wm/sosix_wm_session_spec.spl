@@ -1,0 +1,123 @@
+# Purpose and audience: executable unit specification for pure SOSIX zero-copy WM session.
+# @req REQ-SSPEC-LIB
+# @cover src/lib/nogc_async_mut/wm/sosix_wm_session.spl 100%
+
+use std.spec.*
+use std.common.window_protocol.geometry.{Size, Rect, WindowId}
+use std.common.ui.host_input_event.{HOST_BTN_LEFT, host_pointer_down, host_pointer_move}
+use nogc_async_mut.wm.host.{wm_host_2d_reference, wm_host_2d_unavailable}
+use nogc_async_mut.wm.sosix_wm_session.{
+    SosixByteLen,
+    SosixCapacity,
+    SosixDecision,
+    SosixFrameOutcome,
+    SosixParityVerdict,
+    SosixTimestampNs,
+    SosixTransferMode,
+    SosixZeroCopyPolicy,
+    sosix_wm_session_create,
+    sosix_wm_session_with_zero_copy_policy,
+    sosix_wm_session_register_buffer,
+    sosix_wm_session_add_window,
+    sosix_wm_input_publish_event,
+    sosix_wm_session_submit_inflight,
+    sosix_wm_session_complete_oldest,
+    sosix_wm_session_expire_deadline,
+    sosix_wm_session_resize,
+    sosix_wm_session_step,
+    sosix_wm_compare_parity
+}
+
+describe "Pure SOSIX zero-copy WM session":
+    it "registers buffers, pipelines inflight frames, enforces backpressure, and recovers resize via deadline expiry":
+        var s = sosix_wm_session_create(Size.wh(1280, 720), "liquid_light", SosixCapacity(value: 2u32), SosixCapacity(value: 64u32), SosixTransferMode.ZeroCopyGpu)
+        val reg_bad = sosix_wm_session_register_buffer(s, SosixByteLen(value: 0u64))
+        expect(reg_bad.receipt.reason).to_equal("invalid-buffer-size")
+        val reg_ok = sosix_wm_session_register_buffer(s, SosixByteLen(value: 3686400u64))
+        expect(reg_ok.receipt.reason).to_equal("buffer-registered")
+        s = reg_ok.session
+        expect(s.buffers.len()).to_equal(1)
+
+        val sub1 = sosix_wm_session_submit_inflight(s, SosixTimestampNs(value: 100u64))
+        expect(sub1.receipt.reason).to_equal("submitted")
+        s = sub1.session
+        val sub2 = sosix_wm_session_submit_inflight(s, SosixTimestampNs(value: 200u64))
+        expect(sub2.receipt.reason).to_equal("submitted")
+        s = sub2.session
+        val sub3 = sosix_wm_session_submit_inflight(s, SosixTimestampNs(value: 300u64))
+        expect(sub3.receipt.reason).to_equal("display-backpressure")
+
+        val blocked_resize = sosix_wm_session_resize(s, Size.wh(1920, 1080))
+        expect(blocked_resize.receipt.reason).to_equal("resize-with-frames-inflight")
+
+        val comp1 = sosix_wm_session_complete_oldest(s)
+        expect(comp1.receipt.reason).to_equal("completed")
+        s = comp1.session
+
+        # Expire the remaining stalled fence past its deadline_ns=200
+        val exp_none = sosix_wm_session_expire_deadline(s, SosixTimestampNs(value: 150u64))
+        expect(exp_none.receipt.reason).to_equal("no-fence-expired")
+        val exp_one = sosix_wm_session_expire_deadline(s, SosixTimestampNs(value: 250u64))
+        expect(exp_one.receipt.reason).to_equal("fence-deadline-expired")
+        expect(exp_one.session.display.fence_timeout_count.value).to_equal(1u64)
+        s = exp_one.session
+
+        val ok_resize = sosix_wm_session_resize(s, Size.wh(1920, 1080))
+        expect(ok_resize.receipt.reason).to_equal("resized")
+        expect(ok_resize.session.display.surface_generation.value).to_equal(2u32)
+
+    it "coalesces 100 consecutive pointer moves without dropping trailing click":
+        val s = sosix_wm_session_create(Size.wh(800, 600), "liquid_light", SosixCapacity(value: 2u32), SosixCapacity(value: 4u32), SosixTransferMode.ZeroCopyShm)
+        var stream = s.input
+        var i: u64 = 1u64
+        while i <= 100u64:
+            val tr = sosix_wm_input_publish_event(stream, host_pointer_move(i as i32, i as i32), SosixTimestampNs(value: i * 10u64))
+            val ok = match tr.decision:
+                SosixDecision.Accepted: true
+                SosixDecision.Rejected: false
+            expect(ok).to_equal(true)
+            stream = tr.stream
+            i = i + 1u64
+        expect(stream.events.len()).to_equal(1)
+        expect(stream.coalesced_moves.value).to_equal(99u64)
+
+        val click = sosix_wm_input_publish_event(stream, host_pointer_down(100, 100, HOST_BTN_LEFT), SosixTimestampNs(value: 1010u64))
+        expect(click.reason).to_equal("published")
+        expect(click.stream.events.len()).to_equal(2)
+
+        val regressed = sosix_wm_input_publish_event(click.stream, host_pointer_move(10, 10), SosixTimestampNs(value: 500u64))
+        expect(regressed.reason).to_equal("input-time-regressed")
+
+    it "skips idle frames, culls occluded windows, enforces strict zero-copy, and proves Host/SimpleOS parity":
+        var host_s = sosix_wm_session_create(Size.wh(800, 600), "liquid_light", SosixCapacity(value: 2u32), SosixCapacity(value: 16u32), SosixTransferMode.ZeroCopyGpu)
+        var sos_s = sosix_wm_session_create(Size.wh(800, 600), "liquid_light", SosixCapacity(value: 2u32), SosixCapacity(value: 16u32), SosixTransferMode.ZeroCopyGpu)
+        host_s = sosix_wm_session_add_window(host_s, WindowId(value: 1u64), Rect.xywh(50, 50, 200, 150))
+        host_s = sosix_wm_session_add_window(host_s, WindowId(value: 2u64), Rect.xywh(0, 0, 800, 600))
+        sos_s = sosix_wm_session_add_window(sos_s, WindowId(value: 1u64), Rect.xywh(50, 50, 200, 150))
+        sos_s = sosix_wm_session_add_window(sos_s, WindowId(value: 2u64), Rect.xywh(0, 0, 800, 600))
+
+        val host_res = sosix_wm_session_step(host_s, wm_host_2d_reference(Size.wh(800, 600), []))
+        val sos_res = sosix_wm_session_step(sos_s, wm_host_2d_reference(Size.wh(800, 600), []))
+        expect(host_res.receipt.reason).to_equal("presented")
+        expect(host_res.receipt.occluded_culled.value).to_equal(1u64)
+        val parity = sosix_wm_compare_parity(host_res.receipt, sos_res.receipt)
+        val identical = match parity.verdict:
+            SosixParityVerdict.Identical: true
+            SosixParityVerdict.Diverged: false
+        expect(identical).to_equal(true)
+
+        val idle_res = sosix_wm_session_step(host_res.session, wm_host_2d_reference(Size.wh(800, 600), []))
+        val is_idle = match idle_res.receipt.outcome:
+            SosixFrameOutcome.SkippedIdle: true
+            _: false
+        expect(is_idle).to_equal(true)
+        expect(idle_res.session.idle_skips.value).to_equal(1u64)
+
+        val unbacked = sosix_wm_session_step(host_s, wm_host_2d_unavailable("windows", "no-surface"))
+        expect(unbacked.receipt.reason).to_contain("unavailable:windows")
+
+        val staged = sosix_wm_session_create(Size.wh(800, 600), "liquid_light", SosixCapacity(value: 2u32), SosixCapacity(value: 16u32), SosixTransferMode.StagedCopyFallback)
+        val strict_rej = sosix_wm_session_step(staged, wm_host_2d_reference(Size.wh(800, 600), []))
+        expect(strict_rej.receipt.reason).to_equal("strict-zero-copy-rejected")
+        val allowed = sosix_wm_session_step(sosix_wm_session_with_zero_copy_policy(staged, SosixZeroCopyPolicy.AllowFallback), wm_host_2d_reference(Size.wh(800, 600), []))
+        expect(allowed.receipt.reason).to_equal("presented")
