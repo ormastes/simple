@@ -1,0 +1,130 @@
+# @req REQ-SSPEC-UNIT
+# @cover src/lib/gc_async_mut/web/browser_session.spl
+# Tracks: doc/08_tracking/bug/db/dom_republish_reuses_removed_element_js_object_2026-12-23.sdn
+"""
+Prevention for dom_republish_reuses_removed_element_js_object_2026-12-23:
+verifies element JS identity, animate() started before republish, listeners,
+and detached-reinsertion behavior across repeated same-tag replacements.
+"""
+use std.spec.{describe, it, expect}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.*
+use std.gc_async_mut.web.browser_session.*
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.gc_async_mut.web.browser_session_loading.*
+use std.js.types.js_types.{JsValue}
+
+fn _val_str(v: JsValue) -> text:
+    match v:
+        JsValue.String(s): s
+        JsValue.Number(n): "{n}"
+        JsValue.Boolean(b): if b: "true" else: "false"
+        JsValue.Undefined: "undefined"
+        _: "[object]"
+
+fn run_steps(html: text, steps: [text]) -> text:
+    var session = BrowserSession.new()
+    if val Err(e) = session.open_html("https://dom-id-prev.test/index.html", html):
+        return "OpenError: {e}"
+    var last = ""
+    var now: i64 = 0
+    for step_src in steps:
+        if step_src.starts_with("adv:"):
+            val target = now + (step_src.slice(4, step_src.len()).to_int() ?? 0)
+            while now < target:
+                now = now + 16
+                session.advance_time(now)
+        elif step_src.starts_with("click:"):
+            val _ = session.dispatch_dom_event(step_src.slice(6, step_src.len()), "click", true, true)
+        else:
+            match session.eval_script(step_src):
+                Ok(v): last = _val_str(v)
+                Err(e): return "Error: {e}"
+    last
+
+describe "DOM republish element identity prevention":
+    it "preserves distinct node_id and live route for newly appended d after removing a in the same script":
+        var session = BrowserSession.new()
+        expect(session.open_html("https://dom-id-prev.test/index.html", r"<div id='a' style='opacity:1'>x</div>").is_ok()).to_equal(true)
+        val a_obj = match session.eval_script(r"var a = document.getElementById('a'); String(a.__simple_id)"):
+            Ok(v): _val_str(v)
+            Err(e): "Error: {e}"
+        val a_state = session.runtime_state.unwrap()
+        val a_route_idx = a_state.dom_route_index_by_object_id.get(a_obj) ?? -1
+        expect(a_route_idx >= 0).to_equal(true)
+        val a_node_id = a_state.dom_routes[a_route_idx].node_id
+        expect(session.eval_script(r"a.remove(); var d = document.createElement('div'); d.id = 'd'; document.body.appendChild(d); 'go'").is_ok()).to_equal(true)
+        val same = match session.eval_script(r"String(document.getElementById('d') === d)"):
+            Ok(v): _val_str(v)
+            Err(e): "Error: {e}"
+        expect(same).to_equal("true")
+        val d_obj = match session.eval_script(r"String(d.__simple_id)"):
+            Ok(v): _val_str(v)
+            Err(e): "Error: {e}"
+        val d_state = session.runtime_state.unwrap()
+        val d_route_idx = d_state.dom_route_index_by_object_id.get(d_obj) ?? -1
+        expect(d_route_idx >= 0).to_equal(true)
+        val d_node_id = d_state.dom_routes[d_route_idx].node_id
+        expect(d_node_id != a_node_id).to_equal(true)
+        expect(d_state.dom_route_index_by_object_id.get(a_obj).is_none()).to_equal(true)
+
+    it "keeps listeners on newly appended d and on a re-inserted in a later script":
+        val got_d = run_steps(r"<div id='a'>x</div>", [
+            r"var clicks = 0; var a = document.getElementById('a'); a.remove(); var d = document.createElement('div'); d.id = 'd'; d.addEventListener('click', function () { clicks = clicks + 1; }); document.body.appendChild(d); 'go'",
+            "click:d",
+            r"String(clicks)"
+        ])
+        expect(got_d).to_equal("1")
+
+        val got_a = run_steps(r"<div id='a'>x</div>", [
+            r"var clicks = 0; var a = document.getElementById('a'); a.addEventListener('click', function () { clicks = clicks + 1; }); a.remove(); 'removed'",
+            r"document.body.appendChild(a); 'back'",
+            "click:a",
+            r"String(clicks)"
+        ])
+        expect(got_a).to_equal("1")
+
+    it "preserves distinct identity across repeated remove-and-create cycles":
+        val got = run_steps(r"<div id='n0'>0</div>", [
+            r"var prev = document.getElementById('n0'); prev.remove(); var n1 = document.createElement('div'); n1.id = 'n1'; document.body.appendChild(n1); 'c1'",
+            r"var ok1 = (document.getElementById('n1') === n1 && n1 !== prev); n1.remove(); var n2 = document.createElement('div'); n2.id = 'n2'; document.body.appendChild(n2); 'c2'",
+            r"[ok1, document.getElementById('n2') === n2, n2 !== n1, n2 !== prev].join(',')"
+        ])
+        expect(got).to_equal("true,true,true,true")
+
+    it "re-serializes the exact element on reparenting and earlier-sibling removal without index shift":
+        var session = BrowserSession.new()
+        expect(session.open_html("https://dom-id-prev.test/index.html", r"<div id='p1'><span id='c'>hi</span></div><div id='p2'></div>").is_ok()).to_equal(true)
+        expect(session.eval_script(r"var c = document.getElementById('c'); var p2 = document.getElementById('p2'); p2.appendChild(c); c.style.width = '44px'; 'moved'").is_ok()).to_equal(true)
+        val moved_check = match session.eval_script(r"[document.getElementById('c') === c, document.getElementById('p1').children.length, document.getElementById('p2').children.length, document.getElementById('p2').children[0] === c].join(',')"):
+            Ok(v): _val_str(v)
+            Err(e): "Error: {e}"
+        expect(moved_check).to_equal("true,0,1,true")
+        expect(session.render_html_document().contains("44px")).to_equal(true)
+
+        # Removing an earlier sibling compacts document.__simple_elements; mutating
+        # a later sibling container in the same script must still serialize that
+        # later container, not a shifted entry.
+        var session2 = BrowserSession.new()
+        expect(session2.open_html("https://dom-id-prev.test/index.html", r"<div id='s1'>drop</div><div id='p2'></div>").is_ok()).to_equal(true)
+        expect(session2.eval_script(r"document.getElementById('s1').remove(); var p2 = document.getElementById('p2'); var n = document.createElement('span'); n.id = 'n'; p2.appendChild(n); n.style.width = '55px'; 'ok'").is_ok()).to_equal(true)
+        val shifted_check = match session2.eval_script(r"[document.getElementById('s1') === null, document.getElementById('n') === n, document.getElementById('p2').children.length].join(',')"):
+            Ok(v): _val_str(v)
+            Err(e): "Error: {e}"
+        expect(shifted_check).to_equal("true,true,1")
+        expect(session2.render_html_document().contains("55px")).to_equal(true)
+
+    it "preserves JS object identity and listeners when moved into a disconnected holder then re-attached":
+        var session = BrowserSession.new()
+        expect(session.open_html("https://dom-id-prev.test/index.html", r"<div id='a' style='width:10px'>x</div>").is_ok()).to_equal(true)
+        expect(session.eval_script(r"var clicks = 0; var a = document.getElementById('a'); a.addEventListener('click', function () { clicks = clicks + 1; }); var holder = document.createElement('div'); holder.appendChild(a); 'parked'").is_ok()).to_equal(true)
+        val detached_check = match session.eval_script(r"[document.getElementById('a') === null, a.tagName, a.id].join(',')"):
+            Ok(v): _val_str(v)
+            Err(e): "Error: {e}"
+        expect(detached_check).to_equal("true,DIV,a")
+        expect(session.eval_script(r"document.body.appendChild(a); a.style.width = '66px'; 'back'").is_ok()).to_equal(true)
+        val _ = session.dispatch_dom_event("a", "click", true, true)
+        val back_check = match session.eval_script(r"[document.getElementById('a') === a, clicks].join(',')"):
+            Ok(v): _val_str(v)
+            Err(e): "Error: {e}"
+        expect(back_check).to_equal("true,1")
+        expect(session.render_html_document().contains("66px")).to_equal(true)

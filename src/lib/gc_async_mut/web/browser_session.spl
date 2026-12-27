@@ -285,8 +285,8 @@ function __simple_dialog_close(v) {
   this.open = false; this.__attrs.open = undefined;
 }
 function __simple_is_connected(n) { var top = n; while (top.parentNode) { top = top.parentNode; } return top === document.documentElement || top === document.body; }
-function __simple_sync_appended(parent, child) { if (!child || child.nodeType === 3) { return; } if (document.__simple_by_id && child.id) { document.__simple_by_id[String(child.id)] = child; } if (document.__simple_elements && __simple_is_connected(parent)) { var all = document.__simple_elements; var has = false; for (var i = 0; i < all.length; i = i + 1) { if (all[i] === child) { has = true; break; } } if (!has) { all.push(child); } var ch = child.children || []; for (var j = 0; j < ch.length; j = j + 1) { __simple_sync_appended(child, ch[j]); } } }
-function __simple_sync_removed(child) { if (!child || child.nodeType === 3) { return; } if (document.__simple_by_id && child.id && document.__simple_by_id[String(child.id)] === child) { document.__simple_by_id[String(child.id)] = undefined; } if (document.__simple_elements) { var all = document.__simple_elements; var kept = []; for (var i = 0; i < all.length; i = i + 1) { if (all[i] !== child) { kept.push(all[i]); } } document.__simple_elements = kept; } var ch = child.children || []; for (var j = 0; j < ch.length; j = j + 1) { __simple_sync_removed(ch[j]); } }
+function __simple_sync_appended(parent, child) { if (!child || child.nodeType === 3) { return; } if (document.__simple_elements && __simple_is_connected(parent)) { child.__simple_detached = false; if (document.__simple_by_id && child.id) { document.__simple_by_id[String(child.id)] = child; } var all = document.__simple_elements; var has = false; for (var i = 0; i < all.length; i = i + 1) { if (all[i] === child) { has = true; break; } } if (!has) { all.push(child); } var ch = child.children || []; for (var j = 0; j < ch.length; j = j + 1) { __simple_sync_appended(child, ch[j]); } } else { child.__simple_detached = true; var dch = child.children || []; for (var k = 0; k < dch.length; k = k + 1) { __simple_sync_appended(child, dch[k]); } } }
+function __simple_sync_removed(child) { if (!child || child.nodeType === 3) { return; } child.__simple_detached = true; if (document.__simple_by_id && child.id && document.__simple_by_id[String(child.id)] === child) { document.__simple_by_id[String(child.id)] = undefined; } if (document.__simple_elements) { var all = document.__simple_elements; var kept = []; for (var i = 0; i < all.length; i = i + 1) { if (all[i] !== child) { kept.push(all[i]); } } document.__simple_elements = kept; } var ch = child.children || []; for (var j = 0; j < ch.length; j = j + 1) { __simple_sync_removed(ch[j]); } }
 function __simple_find_id_in(n, k) { var ch = n.children || []; for (var i = 0; i < ch.length; i = i + 1) { if (ch[i].id === k) { return ch[i]; } var hit = __simple_find_id_in(ch[i], k); if (hit) { return hit; } } return null; }
 // <canvas> getContext('2d'): a recorder. Each draw call appends one op line
 // that page_canvas_bridge.spl replays on CanvasContext2D after load. Property
@@ -2405,6 +2405,89 @@ fn _browser_dom_assign_ids_preserving(
         return (cur, next_id)
     _browser_dom_assign_ids(node, parent_id, next_id)
 
+fn _browser_dom_assign_ids_from_js_child(
+    runtime: JsRuntime, dom_routes: [DomNodeRoute],
+    dom_route_index_by_object_id: Dict<text, i32>,
+    node: BeDomNode, parent_id: i64, old_siblings: [BeDomNode],
+    mut used: [bool], parent_js_children_id: i64, elem_ord: i64,
+    first_id: i64
+) -> (BeDomNode, i64):
+    var next_id = first_id
+    if node.tag_name == "#text":
+        var match_idx: i64 = -1
+        var i = 0
+        while i < old_siblings.len():
+            if not used[i] and old_siblings[i].tag_name == "#text" and old_siblings[i].data == node.data:
+                match_idx = i
+                break
+            i = i + 1
+        if match_idx < 0:
+            i = 0
+            while i < old_siblings.len():
+                if not used[i] and old_siblings[i].tag_name == "#text":
+                    match_idx = i
+                    break
+                i = i + 1
+        if match_idx >= 0:
+            used[match_idx] = true
+            var cur = node
+            cur.node_id = old_siblings[match_idx].node_id
+            cur.parent_id = parent_id
+            return (cur, next_id)
+        return _browser_dom_assign_ids(node, parent_id, next_id)
+    var js_child_id: i64 = -1
+    if parent_js_children_id >= 0 and elem_ord >= 0:
+        match runtime.get_host_property(parent_js_children_id, "{elem_ord}"):
+            JsValue.Object(cid):
+                js_child_id = cid
+            _:
+                pass_dn
+    val old_route_idx = if js_child_id >= 0:
+        dom_route_index_by_object_id.get(js_child_id.to_text()) ?? -1
+    else:
+        -1
+    if old_route_idx >= 0 and old_route_idx < dom_routes.len():
+        val expected_node_id = dom_routes[old_route_idx].node_id
+        var match_idx: i64 = -1
+        var i = 0
+        while i < old_siblings.len():
+            if (
+                not used[i] and
+                old_siblings[i].node_id == expected_node_id and
+                old_siblings[i].tag_name == node.tag_name
+            ):
+                match_idx = i
+                break
+            i = i + 1
+        var cur = node
+        cur.node_id = expected_node_id
+        cur.parent_id = parent_id
+        var sub_old_children: [BeDomNode] = []
+        if match_idx >= 0:
+            used[match_idx] = true
+            sub_old_children = old_siblings[match_idx].children
+        var sub_used: [bool] = []
+        for _oc in sub_old_children:
+            sub_used.push(false)
+        val sub_arr_id: i64 = match runtime.get_host_property(js_child_id, "children"):
+            JsValue.Array(id): id
+            JsValue.Object(id): id
+            _: -1
+        var out: [BeDomNode] = []
+        var sub_ord: i64 = 0
+        for c in cur.children:
+            val res = _browser_dom_assign_ids_from_js_child(
+                runtime, dom_routes, dom_route_index_by_object_id,
+                c, cur.node_id, sub_old_children, sub_used, sub_arr_id, sub_ord, next_id
+            )
+            out.push(res.0)
+            next_id = res.1
+            if c.tag_name != "#text":
+                sub_ord = sub_ord + 1
+        cur.children = out
+        return (cur, next_id)
+    _browser_dom_assign_ids(node, parent_id, next_id)
+
 fn _browser_dom_set_text_child(node: BeDomNode, content: text, first_id: i64) -> (BeDomNode, bool, i64):
     var next_id = first_id
     var had_elements = false
@@ -2836,15 +2919,43 @@ impl BrowserRuntimeState:
         old_element_ids: [i64], old_style_ids: [i64], old_attr_ids: [i64],
         keep_ids: Dict<text, bool>
     ):
+        # Elements removed via remove()/removeChild() may still be held by script
+        # variables and re-inserted in a later script; keep their JS properties,
+        # style, and attribute objects intact while detached.
+        var detached_keep: Dict<text, bool> = {}
+        var di = 0
+        while di < old_element_ids.len():
+            val object_id = old_element_ids[di]
+            if object_id != self.body_id and not (keep_ids.get(object_id.to_text()) ?? false):
+                val is_detached = _browser_dom_js_bool_val(
+                    self.runtime.get_host_property(object_id, "__simple_detached")
+                )
+                if is_detached:
+                    detached_keep[object_id.to_text()] = true
+                    if di < old_style_ids.len():
+                        detached_keep[old_style_ids[di].to_text()] = true
+                    if di < old_attr_ids.len():
+                        detached_keep[old_attr_ids[di].to_text()] = true
+            di = di + 1
         var retired: Dict<text, bool> = {}
         for object_id in old_element_ids:
-            if object_id != self.body_id and not (keep_ids.get(object_id.to_text()) ?? false):
+            if (
+                object_id != self.body_id and
+                not (keep_ids.get(object_id.to_text()) ?? false) and
+                not (detached_keep.get(object_id.to_text()) ?? false)
+            ):
                 retired[object_id.to_text()] = true
         for style_id in old_style_ids:
-            if not (keep_ids.get(style_id.to_text()) ?? false):
+            if (
+                not (keep_ids.get(style_id.to_text()) ?? false) and
+                not (detached_keep.get(style_id.to_text()) ?? false)
+            ):
                 retired[style_id.to_text()] = true
         for attr_id in old_attr_ids:
-            if not (keep_ids.get(attr_id.to_text()) ?? false):
+            if (
+                not (keep_ids.get(attr_id.to_text()) ?? false) and
+                not (detached_keep.get(attr_id.to_text()) ?? false)
+            ):
                 retired[attr_id.to_text()] = true
         if retired.len() == 0:
             return
@@ -3086,6 +3197,7 @@ impl BrowserRuntimeState:
         runtime.set_host_property(element_id, "__simple_id", JsValue.Number(v: element_id.to_f64()))
         runtime.set_host_property(element_id, "__simple_parent_id", JsValue.Number(v: parent_elem_id.to_f64()))
         runtime.set_host_property(element_id, "__simple_children_dirty", JsValue.Boolean(v: false))
+        runtime.set_host_property(element_id, "__simple_detached", JsValue.Boolean(v: false))
         runtime.set_host_property(element_id, "tagName", JsValue.String(v: node.tag_name.upper()))
         runtime.set_host_property(element_id, "nodeType", JsValue.Number(v: 1.0))
         runtime.set_host_property(element_id, "id", JsValue.String(v: author_id))
@@ -3190,6 +3302,7 @@ impl BrowserRuntimeState:
         runtime.set_host_property(element_id, "__simple_id", JsValue.Number(v: element_id.to_f64()))
         runtime.set_host_property(element_id, "__simple_parent_id", JsValue.Number(v: parent_elem_id.to_f64()))
         runtime.set_host_property(element_id, "__simple_children_dirty", JsValue.Boolean(v: false))
+        runtime.set_host_property(element_id, "__simple_detached", JsValue.Boolean(v: false))
         runtime.set_host_property(element_id, "tagName", JsValue.String(v: node.tag_name.upper()))
         runtime.set_host_property(element_id, "nodeType", JsValue.Number(v: 1.0))
         runtime.set_host_property(element_id, "id", JsValue.String(v: author_id))
@@ -3661,18 +3774,23 @@ impl BrowserRuntimeState:
             )
             var li: i64 = 0
             while li < self.dom_callable_listeners.len():
-                if self.dom_callable_listeners[li].event_type != "" and self.dom_callable_listeners[li].target_route.is_some():
+                if self.dom_callable_listeners[li].event_type != "":
                     # route_for_object_id also resolves the document object,
                     # which has no entry in dom_route_index_by_object_id; a
                     # document listener must follow the new generation too.
-                    val new_route = self.route_for_object_id(
-                        self.dom_callable_listeners[li].target_object_id
-                    )
+                    val target_obj = self.dom_callable_listeners[li].target_object_id
+                    val new_route = self.route_for_object_id(target_obj)
                     if val Some(route) = new_route:
                         self.dom_callable_listeners[li].target_route = Some(route)
-                    else:
-                        self.dom_callable_listeners[li].event_type = ""
-                        self.dom_callable_listeners[li].callback = JsValue.Undefined
+                    elif self.dom_callable_listeners[li].target_route.is_some():
+                        val is_detached = _browser_dom_js_bool_val(
+                            self.runtime.get_host_property(target_obj, "__simple_detached")
+                        )
+                        if is_detached:
+                            self.dom_callable_listeners[li].target_route = None
+                        else:
+                            self.dom_callable_listeners[li].event_type = ""
+                            self.dom_callable_listeners[li].callback = JsValue.Undefined
                 li = li + 1
             self.rebuild_listener_buckets()
         runtime = self.runtime
@@ -4270,19 +4388,51 @@ impl BrowserRuntimeState:
         ):
             if not dom_ctx.admit_mutation():
                 return (node, false, next_alloc_id, dom_ctx)
-            val parsed = html_tree_builder_build("<html><body>" + next_inner_html + "</body></html>")
+            var effective_inner_html = next_inner_html
+            if children_dirty:
+                # Re-serialize live JS children directly from element_id (not
+                # document.__simple_elements[index], which shifts when earlier
+                # siblings are removed) so mutations performed after appendChild()
+                # in the same script (e.g. style/id/class/text writes) are kept.
+                self.runtime.set_host_property(
+                    self.document_id, "__simple_ser_target", JsValue.Object(id: element_id)
+                )
+                val live_ser = self.runtime.eval("__simple_serialize_children(document.__simple_ser_target)")
+                self.runtime.set_host_property(
+                    self.document_id, "__simple_ser_target", JsValue.Undefined
+                )
+                if val Ok(JsValue.String(live_ih)) = live_ser:
+                    if browser_resource_size_allowed(live_ih.len()):
+                        effective_inner_html = live_ih
+            val parsed = html_tree_builder_build("<html><body>" + effective_inner_html + "</body></html>")
             val bodies = be_dom_find_by_tag(parsed, "body")
             var new_children: [BeDomNode] = []
             if bodies.len() > 0:
                 var child_used: [bool] = []
                 for _oc in next.children:
                     child_used.push(false)
-                for c in bodies[0].children:
-                    val ares = _browser_dom_assign_ids_preserving(
-                        c, next.node_id, next.children, child_used, next_alloc_id
-                    )
-                    new_children.push(ares.0)
-                    next_alloc_id = ares.1
+                if children_dirty:
+                    val arr_id: i64 = match self.runtime.get_host_property(element_id, "children"):
+                        JsValue.Array(id): id
+                        JsValue.Object(id): id
+                        _: -1
+                    var elem_ord: i64 = 0
+                    for c in bodies[0].children:
+                        val ares = _browser_dom_assign_ids_from_js_child(
+                            self.runtime, self.dom_routes, self.dom_route_index_by_object_id,
+                            c, next.node_id, next.children, child_used, arr_id, elem_ord, next_alloc_id
+                        )
+                        new_children.push(ares.0)
+                        next_alloc_id = ares.1
+                        if c.tag_name != "#text":
+                            elem_ord = elem_ord + 1
+                else:
+                    for c in bodies[0].children:
+                        val ares = _browser_dom_assign_ids_preserving(
+                            c, next.node_id, next.children, child_used, next_alloc_id
+                        )
+                        new_children.push(ares.0)
+                        next_alloc_id = ares.1
             next = be_dom_set_children(next, new_children)
             id_changed = true
             self.runtime.set_host_property(element_id, "__simple_children_dirty", JsValue.Boolean(v: false))
