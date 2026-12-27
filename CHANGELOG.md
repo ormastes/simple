@@ -1,3 +1,11 @@
+## [1.0.0] - 2026-12-28
+First stable release of the **1.0.0 line**.
+
+### Release
+- Product version is `1.0.0`, projected into all 17 declared version surfaces; canonical manifest `release/version.sdn` moves from `rc` to `stable`.
+- Zero open P0/P1 bugs on `release/1.0.0` (18/19 P0 closed, 1 board-run VP; 484 P1 closed, 17 fixed, 36 VP, 2 phase-held blocked).
+- Pure-Simple SHS script disposition registry regenerated (`4232` tracked files, `unclassified=0`).
+
 ## [1.0.0-rc.1] - 2026-09-25
 First release candidate of the **1.0.0 line**.
 
