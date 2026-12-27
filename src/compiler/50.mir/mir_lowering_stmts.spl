@@ -2475,7 +2475,7 @@ impl MirLowering:
                                                 self.kept_exists_int_locals[init_local.id] = true
                                             if keeps_exists_scalar:
                                                 self.exists_scalar_word_locals[init_local.id] = true
-                                        case HirTypeKind.Any | HirTypeKind.TypeParam(_, _):
+                                        case HirTypeKind.Any:
                                             # any_slot_holds_untagged_scalar_2026-08-05
                                             # (pure-Simple parity gap): a scalar
                                             # (bool/i64/f64) stored into an
@@ -2492,6 +2492,15 @@ impl MirLowering:
                                             # this is safe to call unconditionally
                                             # here.
                                             if not self.exists_scalar_word_locals.contains(init_local.id) and not self.exists_collection_locals.contains(init_local.id):
+                                                init_local = self.box_runtime_value(init_local)
+                                        case HirTypeKind.TypeParam(_, _):
+                                            # Non-Dict class-erased generic methods
+                                            # keep bare T as raw/bitcast words;
+                                            # boxing them here multiplies scalars
+                                            # by 8 and crashes on text (matches
+                                            # function_lowering.spl:1688, bug
+                                            # native_generic_class_local_of_field_times_eight_2026-12-26).
+                                            if not self.current_fn_is_class_erased_container_method_v1() and not self.exists_scalar_word_locals.contains(init_local.id) and not self.exists_collection_locals.contains(init_local.id):
                                                 init_local = self.box_runtime_value(init_local)
                                         case HirTypeKind.Named(declared_owner, _):
                                             if enum_payload_nominal_kind(declared_owner, self.symbols) == 3 and not self.exists_collection_locals.contains(init_local.id) and not self.presence_word_locals.contains(init_local.id):
@@ -3816,7 +3825,7 @@ impl MirLowering:
                             match declared_type.kind:
                                 case HirTypeKind.Optional(_):
                                     assigned_value = self.ensure_option_handle(assigned_value, declared_type)
-                                case HirTypeKind.Any | HirTypeKind.TypeParam(_, _):
+                                case HirTypeKind.Any:
                                     # any_slot_holds_untagged_scalar_2026-08-05
                                     # (pure-Simple parity gap): the Let-site
                                     # Any arm above boxes the initializer, but
@@ -3835,6 +3844,9 @@ impl MirLowering:
                                     # it marks its result so the marker
                                     # propagation below re-marks the target.
                                     assigned_value = self.box_runtime_value(assigned_value)
+                                case HirTypeKind.TypeParam(_, _):
+                                    if not self.current_fn_is_class_erased_container_method_v1():
+                                        assigned_value = self.box_runtime_value(assigned_value)
                                 case HirTypeKind.Named(_, _):
                                     assigned_value = self.option_record_receiver_payload_v1(
                                         HirExpr(kind: value_kind, span: span, type_: HirType(kind: HirTypeKind.Unit, span: span), has_type_: false), assigned_value)
@@ -5999,8 +6011,12 @@ impl MirLowering:
                                             case HirTypeKind.Bool: bool_payload = true
                                             case _: ()
                                     # A place written as bool, not a binder.
-                                    case HirTypeKind.Bool: bool_payload = false
+                                    case HirTypeKind.Bool:
+                                        if not value.implicit_option_binding:
+                                            bool_payload = false
                                     case _: ()
+                            if not bool_payload and value.implicit_option_binding and self.expr_is_dict_index_v1(exists_base):
+                                bool_payload = true
                             if not bool_payload:
                                 return self.lower_cond_operand(value)
                         case _: ()
