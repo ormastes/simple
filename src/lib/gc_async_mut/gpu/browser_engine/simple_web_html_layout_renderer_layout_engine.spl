@@ -19,6 +19,20 @@ use std.common.layout.text_metrics.{codepoint_cells, text_cell_width}
 use std.common.encoding.utf8.{text_codepoints}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_style.{Style, renderer_default_style, text_indent_round_px, html_resolved_text}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{parse_int, grid_track_fr_micro, build_child_index, attr_present}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation_values.{
+    SIMPLE_WEB_MAX_HEIGHT_ZERO,
+    parse_transform_translate_x_milli, parse_transform_translate_y_milli,
+    parse_individual_translate_x_milli, parse_individual_translate_y_milli,
+    transform_has_percent_translate_x, transform_has_percent_translate_y,
+    individual_translate_has_percent_x, individual_translate_has_percent_y,
+    transform_scale_precedes_translate
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_decl_apply.{
+    _inset_round_px, _transform_origin_shift_milli, _transform_scale_before_rotate
+}
+
+fn _style_has_explicit_zero_height(st: Style) -> bool:
+    not st.height_auto and st.height_px == 0 and st.height_milli >= 0
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{text_pen_origin_reset, text_rest_pen_origin_reset, text_rest_pen_origin_restore, text_rest_pen_origin_record, g_text_rest_pen_origin_milli, box_frac_w_set, absolute_width_frac_milli, g_table_column_edge_frac_milli, text_pen_origin_restore, text_pen_origin_record, g_text_pen_origin_milli, inline_pen_err, inline_pen_err_carry_px, inline_item_width_err_milli, inline_item_width_err_milli_with_lead, INLINE_PEN_ERR_UNKNOWN, box_device_dx_record, box_device_dx_at, box_device_dx_total, form_control_tag, layout_unit_ceil_milli, layout_unit_round_milli, nowrap_collapsed_lead_reset, nowrap_collapsed_lead_record, nowrap_collapsed_lead_milli_at, nowrap_collapsed_lead_px_at, nowrap_collapsed_lead_table_milli, nowrap_collapsed_lead_table_px, nowrap_collapsed_lead_restore, nowrap_collapsed_post_width_px, lead_space_exact_milli}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{box_device_extra_h_at, cell_content_exact_record, cell_content_exact_at, box_device_top_add_milli, input_fractional_width_text_field, box_device_inline_dy_record, button_label_centre_device_dy_record, text_line_rest_record, form_control_label_device_dy, form_control_line_frac_milli, absolute_margin_t, absolute_containing_width, inline_sole_text_run, box_frac_w_reset, item_frac_w_hand_over, box_frac_w_take, box_frac_w_at, BOX_FRAC_W_UNSET, flex_item_text_frac_delta_milli_px, text_run_exact_width_milli_px, box_device_extra_h_reset, box_device_top_px, box_device_extra_h_record, box_device_extra_w_record, select_device_extra_w, input_type_is_column_sized, form_control_device_extra_h, block_margin_milli, style_with_resolved_percent_margins, style_with_resolved_percent_padding, percent_padding_extra_w, vertical_margin_px_in, cursor_advance_px, cursor_advance_frac, text_device_dy_reset, text_device_dy_first_table, text_device_dy_rest_table, text_device_dy_restore, box_device_top_reset, box_device_top_record, box_device_top_record_milli, box_device_top_table, box_device_top_restore, box_device_top_shift, layout_device_scale, summary_marker_inline_milli, summary_marker_inline_milli_k1, textarea_value_device_lines_record}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{authored_height_frac_milli, authored_min_height_frac_milli, layout_root_font_px, svg_exact_content_size_milli}
@@ -1744,7 +1758,73 @@ pub fn web_html_layout_tree(nodes: [HNode], styles: [Style], child_index: HtmlCh
         val _fixed_sized = fixed_cb_percent_size_pass(nodes, styles, child_index, [], [])
     if g_lay_saw_abs_or_fixed:
         val _cb_moved = abspos_containing_block_pass(nodes, styles, child_index, [], [], [], [], viewport_w, viewport_h)
+    _post_layout_transform_pass(nodes, styles, child_index)
     lay_finish_result(flow.height, flow.trailing_margin_b, flow.leading_margin_t, flow.end_frac_milli, flow.end_frac_valid, flow.end_device_extra_h)
+
+# Post-layout CSS Transforms 1 §3 pass: resolves `%` translations against each
+# element's final laid-out untransformed border box (`lay_bw_at(i)`, `lay_bh_at(i)`)
+# and applies deferred `scale(...)` / `scale` around `transform-origin` on boxes
+# whose CSS width or height was `auto` or `%` at cascade time.
+fn _post_layout_transform_pass(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex):
+    val n = nodes.len() as i32
+    var i: i32 = 0
+    while i < n:  # cpu-lane-loop-ok: one post-layout pass over nodes
+        val st = styles[i]
+        if st.display != "none" and not st.position_sticky and (
+            (st.transform_raw != "" and st.transform_raw != "none") or
+            (st.translate_raw != "" and st.translate_raw != "none") or
+            st.size_fold_on
+        ):
+            val unscaled_bw = lay_bw_at(i)
+            val unscaled_bh = lay_bh_at(i)
+            var dx: i32 = 0
+            var dy: i32 = 0
+            val tsx = st.size_fold_tscale * 10
+            val tsy = st.size_fold_tscale_y * 10
+            val psx = st.size_fold_pscale * 10
+            val psy = st.size_fold_pscale_y * 10
+            val scale_x_permille = (tsx * psx + 500) / 1000
+            val scale_y_permille = (tsy * psy + 500) / 1000
+            val scale_trans = tsx != 1000 and transform_scale_precedes_translate(st.transform_raw)
+            val scale_trans_y = tsy != 1000 and transform_scale_precedes_translate(st.transform_raw)
+            if st.transform_raw != "" and st.transform_raw != "none":
+                if transform_has_percent_translate_x(st.transform_raw) or scale_trans:
+                    var actual_tx = parse_transform_translate_x_milli(st.transform_raw, unscaled_bw)
+                    if scale_trans:
+                        actual_tx = (actual_tx * (tsx as i64)) / 1000
+                    dx = dx + (_inset_round_px(actual_tx) - _inset_round_px(st.transform_fold_tx_milli))
+                if transform_has_percent_translate_y(st.transform_raw) or scale_trans_y:
+                    var actual_ty = parse_transform_translate_y_milli(st.transform_raw, unscaled_bh)
+                    if scale_trans_y:
+                        actual_ty = (actual_ty * (tsy as i64)) / 1000
+                    dy = dy + (_inset_round_px(actual_ty) - _inset_round_px(st.transform_fold_ty_milli))
+            if st.translate_raw != "" and st.translate_raw != "none":
+                if individual_translate_has_percent_x(st.translate_raw):
+                    val actual_itx = parse_individual_translate_x_milli(st.translate_raw, unscaled_bw)
+                    dx = dx + (_inset_round_px(actual_itx) - _inset_round_px(st.translate_fold_tx_milli))
+                if individual_translate_has_percent_y(st.translate_raw):
+                    val actual_ity = parse_individual_translate_y_milli(st.translate_raw, unscaled_bh)
+                    dy = dy + (_inset_round_px(actual_ity) - _inset_round_px(st.translate_fold_ty_milli))
+            if st.size_fold_on and (st.size_fold_w <= 0 or st.size_fold_h <= 0):
+                val defer_tsx = if st.size_fold_w <= 0: tsx else: 1000
+                val defer_tsy = if st.size_fold_h <= 0: tsy else: 1000
+                val defer_psx = if st.size_fold_w <= 0: psx else: 1000
+                val defer_psy = if st.size_fold_h <= 0: psy else: 1000
+                if defer_tsx != 1000 or defer_tsy != 1000 or defer_psx != 1000 or defer_psy != 1000:
+                    val orig_shift = _transform_origin_shift_milli(
+                        st.transform_origin, unscaled_bw, 0, unscaled_bh, 0, st.font_size,
+                        defer_tsx, defer_tsy, 0, _transform_scale_before_rotate(st.transform_raw),
+                        defer_psx, defer_psy, 0
+                    )
+                    dx = dx + _inset_round_px(orig_shift[0])
+                    dy = dy + _inset_round_px(orig_shift[1])
+                    if st.size_fold_w <= 0 and scale_x_permille != 1000 and unscaled_bw > 0:
+                        lay_set_bw(i, ((unscaled_bw as i64 * scale_x_permille as i64 + 500) / 1000) as i32)
+                    if st.size_fold_h <= 0 and scale_y_permille != 1000 and unscaled_bh > 0:
+                        lay_set_bh(i, ((unscaled_bh as i64 * scale_y_permille as i64 + 500) / 1000) as i32)
+            if dx != 0 or dy != 0:
+                val _moved = offset_layout_subtree(child_index, i, dx, dy, [], [])
+        i = i + 1
 
 # =========================================================================
 # `contain: layout` fast path for layout_selected. See containment.spl for
@@ -3314,7 +3394,19 @@ fn abspos_containing_block_pass(nodes: [HNode], styles: [Style], child_index: Ht
                 val definite_w = st.width_px != 0 or st.width_zero
                 val rtl = if a >= 0: sa.direction_rtl else: absolute_containing_block_rtl(nodes, styles, i)
                 val bw_i = if use_ip: lay_bw_at(i) else: bw[i]
-                val bh_i = if use_ip: lay_bh_at(i) else: bh[i]
+                var bh_i = if use_ip: lay_bh_at(i) else: bh[i]
+                if ch > 0 and use_ip:
+                    val extra_h_cb = if st.border_box: 0 else: st.pad_t + st.pad_b + st.border_t + st.border_b
+                    if st.height_px < 0:
+                        val pct_cb_h = (ch * (0 - st.height_px)) / 100 + extra_h_cb
+                        if pct_cb_h > bh_i:
+                            bh_i = pct_cb_h
+                            lay_set_bh(i, bh_i)
+                    elif st.height_auto and st.height_px == 0 and not rs.top_auto and rs.bottom_inset_set():
+                        val stretch_cb_h = ch - rs.top_px - rs.bottom_px - absolute_margin_t(ms) - absolute_margin_b(ms)
+                        if stretch_cb_h > bh_i:
+                            bh_i = stretch_cb_h
+                            lay_set_bh(i, bh_i)
                 if not rs.left_auto and not (rs.right_inset_set() and definite_w and rtl):
                     tx = cx + rs.left_px + box_x_snap(n, i, rs.left_milli) + absolute_margin_l(ms, cw)
                     abs_control_pen_origin_record(nodes, n, i)
@@ -3604,9 +3696,37 @@ fn _adjust_positioned_container_abs_bottom_children(
                 # auto-height block is 6 px).
                 val placed_h = st.pad_t + st.pad_b
                 val final_pb_h = final_h - st.border_t - st.border_b
+                var bh_delta = 0
+                if ch_st.position_absolute and not ch_st.position_fixed and ch_st.display != "none" and final_pb_h > 0 and use_ip:
+                    val old_ch_bh = lay_bh_at(ch)
+                    val ch_extra_h = if ch_st.border_box: 0 else: ch_st.pad_t + ch_st.pad_b + ch_st.border_t + ch_st.border_b
+                    var new_ch_bh = old_ch_bh
+                    if ch_st.height_px < 0:
+                        val pct_h = (final_pb_h * (0 - ch_st.height_px)) / 100 + ch_extra_h
+                        if pct_h > new_ch_bh:
+                            new_ch_bh = pct_h
+                    elif ch_st.height_auto and ch_st.height_px == 0 and not ch_st.top_auto and ch_st.bottom_inset_set():
+                        val rs_ch = style_with_resolved_percent_insets(ch_st, 0, final_pb_h)
+                        val stretch_h = final_pb_h - rs_ch.top_px - rs_ch.bottom_px - ch_st.margin_t - ch_st.margin_b
+                        if stretch_h > new_ch_bh:
+                            new_ch_bh = stretch_h
+                    if ch_st.min_height_px > 0:
+                        val ch_min_h = ch_st.min_height_px + ch_extra_h
+                        if ch_min_h > new_ch_bh:
+                            new_ch_bh = ch_min_h
+                    if ch_st.max_height_px > 0:
+                        val ch_max_h = ch_st.max_height_px + ch_extra_h
+                        if ch_max_h < new_ch_bh:
+                            new_ch_bh = ch_max_h
+                    elif ch_st.max_height_px == SIMPLE_WEB_MAX_HEIGHT_ZERO:
+                        if ch_extra_h < new_ch_bh:
+                            new_ch_bh = ch_extra_h
+                    if new_ch_bh != old_ch_bh:
+                        lay_set_bh(ch, new_ch_bh)
+                        bh_delta = new_ch_bh - old_ch_bh
                 var ch_dy = 0
                 if ch_st.position_absolute and not ch_st.position_fixed and ch_st.bottom_inset_set() and ch_st.top_auto:
-                    ch_dy = dy - (percent_inset_part_px(ch_st.bottom_pct, final_pb_h) - percent_inset_part_px(ch_st.bottom_pct, placed_h))
+                    ch_dy = dy - bh_delta - (percent_inset_part_px(ch_st.bottom_pct, final_pb_h) - percent_inset_part_px(ch_st.bottom_pct, placed_h))
                 elif ch_st.position_absolute and not ch_st.position_fixed and not ch_st.top_auto and ch_st.top_pct != 0:
                     ch_dy = percent_inset_part_px(ch_st.top_pct, final_pb_h) - percent_inset_part_px(ch_st.top_pct, placed_h)
                 if ch_dy != 0:
@@ -4407,8 +4527,11 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
         # containing block's height is auto): CSS 2.1 §10.5 computes it to
         # `auto`. Chrome 159: `<svg height="100%">` in an auto-height div is
         # 150 px tall.
+        val replaced_zero_h = _style_has_explicit_zero_height(st) or st.max_height_px == SIMPLE_WEB_MAX_HEIGHT_ZERO
         if unsized_in_inline_flex:
             replaced_h = replaced_default_box_h(node.tag) + st.pad_t + st.pad_b + border_y
+        elif replaced_zero_h:
+            replaced_h = explicit_replaced_h
         elif st.height_px <= 0:
             replaced_h = replaced_auto_box_h(node, st, lay_bw_at(i))
             # The ratio height is rounded there; the box takes the floor and
@@ -4422,7 +4545,12 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
         elif svg_exact_h > 0:
             replaced_frac_h = (svg_exact_h % 1000) as i32
         val unclamped_replaced_h = replaced_h
-        replaced_h = constrained_outer_height(node, st, replaced_h)
+        if replaced_zero_h and st.min_height_px <= 0:
+            val zero_max = css_outer_height(node, st, 0)
+            if st.max_height_px == SIMPLE_WEB_MAX_HEIGHT_ZERO and zero_max < replaced_h:
+                replaced_h = zero_max
+        else:
+            replaced_h = constrained_outer_height(node, st, replaced_h)
         if replaced_h != unclamped_replaced_h or (st.max_height_px > 0 and css_outer_height(node, st, st.max_height_px) <= replaced_h):
             replaced_frac_h = 0
         if replaced_frac_h > 0:
@@ -5500,13 +5628,18 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
             grid_content_height + st.pad_t + st.pad_b + border_y +
             cursor_advance_px(origin_frac, grid_frac_total)
         )
-        val grid_auto_h = st.height_px <= 0
+        val grid_zero_h = _style_has_explicit_zero_height(st)
+        val grid_auto_h = st.height_px <= 0 and not grid_zero_h
         # A definite height is clamped by `min-height`, and a content-box
         # height ends past its padding fractions (Chrome 159: `height:41px;
         # padding-top:10.5px` ends at 51.5, painted to 52).
-        val grid_def_frac = grid_h_frac + (if st.height_px > 0 and not st.border_box: st.pad_t_milli + st.pad_b_milli else: 0)
-        if st.height_px > 0:
+        val grid_def_frac = grid_h_frac + (if (st.height_px > 0 or grid_zero_h) and not st.border_box: st.pad_t_milli + st.pad_b_milli else: 0)
+        if st.height_px > 0 or grid_zero_h:
             grid_height = css_outer_height(node, st, grid_definite_h) + cursor_advance_px(origin_frac, grid_def_frac)
+        if st.max_height_px == SIMPLE_WEB_MAX_HEIGHT_ZERO:
+            val grid_zero_max = css_outer_height(node, st, 0)
+            if grid_zero_max < grid_height:
+                grid_height = grid_zero_max
         lay_set_bh(i, grid_height)
         val grid_abs_moved = _adjust_positioned_container_abs_bottom_children(styles, child_index, i, st, content_height_limit, grid_height, [], [])
         val grid_placed = relative_layout_result(
@@ -6031,12 +6164,13 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
             val wrap_frac_total = if reverse_wrap: 0 else: st.pad_t_milli + st.pad_b_milli + (if line_count > 1: st.row_gap_milli * (line_count - 1) else: 0)
             # A definite height ends on its own LayoutUnit (30.5px, 50% of 61 px).
             val wrap_h_frac = if reverse_wrap: 0 else: container_height_frac_milli(nodes, styles, st)
-            var flex_h_wrap = if st.height_px > 0:
+            val wrap_zero_h = _style_has_explicit_zero_height(st)
+            var flex_h_wrap = if st.height_px > 0 or wrap_zero_h:
                 (if legacy_widget_box or st.border_box: st.height_px else: st.height_px + st.pad_t + st.pad_b + border_y) + cursor_advance_px(origin_frac, wrap_h_frac)
             else:
                 total_line_h + st.pad_t + st.pad_b + border_y + cursor_advance_px(origin_frac, wrap_frac_total)
             val wrap_auto_h = flex_h_wrap
-            if st.height_px <= 0 and wrap_content_bottom > y:
+            if st.height_px <= 0 and not wrap_zero_h and wrap_content_bottom > y:
                 # `line_heights` above comes from `flex_item_outer_height`, which
                 # for an auto-height item can only estimate ONE line box. Once
                 # the items are really laid out their true heights are known, so
@@ -6913,7 +7047,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
         # A content-box height adds the padding fractions; border-box holds them.
         val explicit_flex_frac = container_height_frac_milli(nodes, styles, st) + (if legacy_widget_box or st.border_box: 0 else: flex_pad_frac)
         val explicit_flex_h = (if legacy_widget_box or st.border_box: st.height_px else: st.height_px + st.pad_t + st.pad_b + border_y) + cursor_advance_px(origin_frac, explicit_flex_frac)
-        if st.height_px > 0:
+        if st.height_px > 0 or _style_has_explicit_zero_height(st):
             flex_h = explicit_flex_h
         if st.min_height_px > 0:
             val min_flex_h = css_outer_height(node, st, st.min_height_px)
@@ -6923,6 +7057,10 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
             val max_flex_h = css_outer_height(node, st, st.max_height_px)
             if max_flex_h < flex_h:
                 flex_h = max_flex_h
+        elif st.max_height_px == SIMPLE_WEB_MAX_HEIGHT_ZERO:
+            val max_flex_h_zero = css_outer_height(node, st, 0)
+            if max_flex_h_zero < flex_h:
+                flex_h = max_flex_h_zero
         if st.min_height_vh and viewport_h > flex_h:
             flex_h = viewport_h
         if st.flex_fill or legacy_panel_fill(nodes, i):
@@ -7224,7 +7362,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
         # A definite height ends on its own LayoutUnit (30.5px, 50% of 61 px).
         val col_h_frac = container_height_frac_milli(nodes, styles, st)
         val explicit_frac_h_col = explicit_flex_h_col + cursor_advance_px(origin_frac, col_h_frac)
-        if st.height_px > 0:
+        if st.height_px > 0 or _style_has_explicit_zero_height(st):
             flex_h_col = explicit_frac_h_col
         if st.min_height_px > 0:
             val min_flex_h_col = css_outer_height(node, st, st.min_height_px)
@@ -7234,6 +7372,10 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
             val max_flex_h_col = css_outer_height(node, st, st.max_height_px)
             if max_flex_h_col < flex_h_col:
                 flex_h_col = max_flex_h_col
+        elif st.max_height_px == SIMPLE_WEB_MAX_HEIGHT_ZERO:
+            val max_flex_h_col_zero = css_outer_height(node, st, 0)
+            if max_flex_h_col_zero < flex_h_col:
+                flex_h_col = max_flex_h_col_zero
         if st.min_height_vh and viewport_h > flex_h_col:
             flex_h_col = viewport_h
         if st.flex_fill or legacy_panel_fill(nodes, i):
@@ -9303,8 +9445,9 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
     val content_h = h
     if st.display == "table-cell":
         cell_content_exact_record(nodes.len() as i32, i, content_h * 1000 + cy_frac - origin_frac)
+    val height_zero = _style_has_explicit_zero_height(st)
     val explicit_h = if legacy_widget_box or st.border_box: st.height_px else: st.height_px + st.pad_t + st.pad_b + border_y
-    if st.height_px > 0 and (st.display != "table-cell" or explicit_h >= h):
+    if (st.height_px > 0 or height_zero) and (st.display != "table-cell" or explicit_h >= h):
         h = explicit_h
     # `contain: size` (bug browser_engine_css_contain_size_unimplemented_
     # 2026-08-08): the box's own height must not depend on its contents.
@@ -9314,7 +9457,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
     # Children are still laid out (their own paint/clip is unaffected);
     # only this box's reported height — and the flow advance of following
     # siblings — becomes content-independent.
-    if st.contain_size and st.height_px <= 0:
+    if st.contain_size and st.height_px <= 0 and not height_zero:
         h = if legacy_widget_box or st.border_box: st.contain_intrinsic_h_px else: st.contain_intrinsic_h_px + st.pad_t + st.pad_b + border_y
     if st.min_height_px > 0:
         val min_h = css_outer_height(node, st, st.min_height_px)
@@ -9324,6 +9467,10 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
         val max_h = css_outer_height(node, st, st.max_height_px)
         if max_h < h:
             h = max_h
+    elif st.max_height_px == SIMPLE_WEB_MAX_HEIGHT_ZERO:
+        val max_h_zero = css_outer_height(node, st, 0)
+        if max_h_zero < h:
+            h = max_h_zero
     if st.min_height_vh and viewport_h > h:
         h = viewport_h
     val generated_panel_fill = legacy_panel_fill(nodes, i)

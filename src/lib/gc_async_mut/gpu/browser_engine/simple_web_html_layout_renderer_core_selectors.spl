@@ -399,8 +399,42 @@ pub fn _compound_base_tokens(base: text) -> [text]:
 # node's sibling context (position or emptiness)? Such an option used to be
 # evaluated context-free, where positional pseudo-classes are skipped, so
 # `:not(:nth-child(2))` matched nothing and `:is(:first-child)` everything.
+fn _option_has_combinator(opt: text) -> bool:
+    val n = opt.byte_len()
+    var i: i64 = 0
+    var paren_depth: i32 = 0
+    var bracket_depth: i32 = 0
+    var quote: i64 = 0
+    while i < n:  # cpu-lane-loop-ok: scans a single :is()/:where()/:not() option for top-level combinators; bound is option byte length
+        val b = opt.byte_at(i)
+        if quote != 0:
+            if b == 92 and i + 1 < n:
+                i = i + 2
+                continue
+            if b == quote:
+                quote = 0
+        elif b == 34 or b == 39:
+            quote = b
+        elif b == 92 and i + 1 < n:
+            i = i + 2
+            continue
+        elif b == 40:
+            paren_depth = paren_depth + 1
+        elif b == 41 and paren_depth > 0:
+            paren_depth = paren_depth - 1
+        elif b == 91:
+            bracket_depth = bracket_depth + 1
+        elif b == 93 and bracket_depth > 0:
+            bracket_depth = bracket_depth - 1
+        elif paren_depth == 0 and bracket_depth == 0:
+            if b == 32 or b == 9 or b == 10 or b == 13 or b == 62 or b == 43 or b == 126:
+                return true
+        i = i + 1
+    false
+
 fn _option_needs_ctx(opt: text) -> bool:
     (
+        _option_has_combinator(opt) or
         opt.contains(":nth-") or opt.contains(":first-child") or
         opt.contains(":last-child") or opt.contains(":only-child") or
         opt.contains("-of-type") or
@@ -1046,7 +1080,11 @@ fn _list_ctx_matches(negate: bool, opts: [text], nodes: [HNode], ctx: SelectorCo
         if opt.len() > 0:
             if _option_needs_ctx(opt):
                 any_ctx = true
-                if simple_match_ctx(opt, nd.tag, nd.class_attr, nd.class_words, nd.id_attr, nd.attrs_raw, nodes, ctx, idx):
+                val opt_matched = if _option_has_combinator(opt):
+                    selector_group_matches_node_parts(nodes, ctx, idx, selector_group_parts(opt))
+                else:
+                    simple_match_ctx(opt, nd.tag, nd.class_attr, nd.class_words, nd.id_attr, nd.attrs_raw, nodes, ctx, idx)
+                if opt_matched:
                     matched = true
             elif not negate and simple_match(opt, nd.tag, nd.class_attr, nd.class_words, nd.id_attr, nd.attrs_raw, 1):
                 matched = true

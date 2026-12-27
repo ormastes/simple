@@ -123,47 +123,58 @@ function normalizeSkiaOp(cmd, layer) {
   }
 }
 
-async function dumpFixture(cdp, page, fixture, args, tracker) {
+async function dumpFixture(context, fixture, args) {
   const url = 'file://' + path.resolve(fixture);
-  tracker.layers = [];
-  await page.goto(url, { waitUntil: 'load' });
-  // Let the compositor produce a frame, then wait for the layer tree that
-  // frame implies. LayerTree is enabled ONCE for the whole session (see main);
-  // enabling/disabling per fixture suppresses the change event entirely and
-  // yields zero layers.
-  await page.evaluate(() => new Promise((res) => requestAnimationFrame(() => requestAnimationFrame(res))));
-  for (let i = 0; i < 60 && tracker.layers.length === 0; i++) {
-    await page.waitForTimeout(50);
-  }
-  const layers = tracker.layers;
+  const page = await context.newPage();
+  try {
+    await page.setViewportSize({ width: args.width + 1, height: args.height });
+    const cdp = await context.newCDPSession(page);
+    await cdp.send('DOM.enable');
+    await page.goto(url, { waitUntil: 'load' });
+    const tracker = { layers: [] };
+    cdp.on('LayerTree.layerTreeDidChange', (e) => { if (e.layers) tracker.layers = e.layers; });
+    await cdp.send('LayerTree.enable');
+    tracker.layers = [];
+    // Force a deterministic compositor commit at the exact target viewport
+    // after LayerTree.enable (Chrome 161 RenderDocument swaps frames on goto
+    // and commits static documents before post-load LayerTree.enable arrives).
+    await page.setViewportSize({ width: args.width, height: args.height });
+    await page.evaluate(() => new Promise((res) => requestAnimationFrame(() => requestAnimationFrame(res))));
+    for (let i = 0; i < 60 && !tracker.layers.some((l) => l.width === args.width && l.height === args.height); i++) {
+      await page.waitForTimeout(50);
+    }
+    const layers = tracker.layers;
 
-  const outLayers = [];
-  let opCount = 0;
-  for (const l of layers) {
-    if (!l.drawsContent) continue;
-    let commandLog;
-    try {
-      const { snapshotId } = await cdp.send('LayerTree.makeSnapshot', { layerId: l.layerId });
-      ({ commandLog } = await cdp.send('LayerTree.snapshotCommandLog', { snapshotId }));
-      await cdp.send('LayerTree.releaseSnapshot', { snapshotId }).catch(() => {});
-    } catch (e) {
-      continue; // "Layer does not draw content" for 0x0 helper layers
+    const outLayers = [];
+    let opCount = 0;
+    for (const l of layers) {
+      if (!l.drawsContent) continue;
+      let commandLog;
+      try {
+        const { snapshotId } = await cdp.send('LayerTree.makeSnapshot', { layerId: l.layerId });
+        ({ commandLog } = await cdp.send('LayerTree.snapshotCommandLog', { snapshotId }));
+        await cdp.send('LayerTree.releaseSnapshot', { snapshotId }).catch(() => {});
+      } catch (e) {
+        continue; // "Layer does not draw content" for 0x0 helper layers
+      }
+      const ops = [];
+      for (const c of commandLog) {
+        const o = normalizeSkiaOp(c, l);
+        if (o) ops.push(o);
+      }
+      opCount += ops.length;
+      outLayers.push({
+        layer_id: String(l.layerId),
+        width: l.width, height: l.height,
+        offset_x: l.offsetX || 0, offset_y: l.offsetY || 0,
+        raw_op_count: commandLog.length,
+        ops,
+      });
     }
-    const ops = [];
-    for (const c of commandLog) {
-      const o = normalizeSkiaOp(c, l);
-      if (o) ops.push(o);
-    }
-    opCount += ops.length;
-    outLayers.push({
-      layer_id: String(l.layerId),
-      width: l.width, height: l.height,
-      offset_x: l.offsetX || 0, offset_y: l.offsetY || 0,
-      raw_op_count: commandLog.length,
-      ops,
-    });
+    return { layers: outLayers, opCount };
+  } finally {
+    await page.close();
   }
-  return { layers: outLayers, opCount };
 }
 
 async function main() {
@@ -195,25 +206,17 @@ async function main() {
       viewport: { width: args.width, height: args.height },
       deviceScaleFactor: 1,
     });
-    const page = await context.newPage();
-    const cdp = await context.newCDPSession(page);
-    const version = (await cdp.send('Browser.getVersion')).product;
+    const probePage = await context.newPage();
+    const probeCdp = await context.newCDPSession(probePage);
+    const version = (await probeCdp.send('Browser.getVersion')).product;
+    await probePage.close();
     console.log('chrome: ' + version);
-
-    // Enable LayerTree exactly once, after a first real paint. A persistent
-    // listener keeps the newest layer list; per-fixture enable/disable cycles
-    // silently produce zero layers.
-    const tracker = { layers: [] };
-    cdp.on('LayerTree.layerTreeDidChange', (e) => { if (e.layers) tracker.layers = e.layers; });
-    await page.goto('file://' + path.resolve(args.fixtures[0]), { waitUntil: 'load' });
-    await cdp.send('LayerTree.enable');
-    await page.waitForTimeout(500);
 
     for (const f of args.fixtures) {
       const base = path.basename(f, '.html');
       let res;
       try {
-        res = await dumpFixture(cdp, page, f, args, tracker);
+        res = await dumpFixture(context, f, args);
       } catch (e) {
         console.error('FAIL ' + base + ': ' + e.message);
         failures++;

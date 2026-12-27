@@ -2415,6 +2415,7 @@ impl BrowserSession:
                 needs_dom and needs_worker, not needs_dom, needs_worker
             )
         self._ensure_layout_readback_published_for_script(script)
+        self._ensure_el_proto_event_target()
         if val Some(state) = self.runtime_state:
             # Evaluation is tentative until its runtime/DOM mirrors publish as
             # one transaction.  Preserve the externally visible pre-eval state
@@ -2679,8 +2680,9 @@ impl BrowserSession:
                 self.monotonic_time_ms = current_time_ms
             return 0
         self._deliver_pending_window_events()
+        self._ensure_el_proto_event_target()
         val has_runtime = self.runtime_state.is_some()
-        if self.css_animation_reconcile_pending and self._html_has_keyframes():
+        if self.css_animation_reconcile_pending and self._needs_eager_css_animation_tick():
             val vw = if self.css_animation_viewport_width > 0: self.css_animation_viewport_width else: self.viewport_width
             self.prepare_css_animation_instances(vw)
         var tx_snap: _BrowserRuntimeTxSnapshot? = if has_runtime:
@@ -2803,7 +2805,8 @@ impl BrowserSession:
         if now_ms > self.monotonic_time_ms:
             self.monotonic_time_ms = now_ms
         val turn_ms = self.monotonic_time_ms
-        if self.css_animation_reconcile_pending and self._html_has_keyframes():
+        self._ensure_el_proto_event_target()
+        if self.css_animation_reconcile_pending and self._needs_eager_css_animation_tick():
             val vw = if self.css_animation_viewport_width > 0: self.css_animation_viewport_width else: self.viewport_width
             self.prepare_css_animation_instances(vw)
         var ran: i64 = 0
@@ -2861,14 +2864,15 @@ impl BrowserSession:
                 val due = tr.end_ms()
                 if due >= 0 and (earliest < 0 or due < earliest):
                     earliest = due
-        for inst in self.css_animation_instances:
-            if not inst.paused and inst.iteration_count >= 0.0 and inst.duration_ms > 0:
-                val key = _browser_anim_end_key(inst)
-                if not self.fired_animation_end_keys.contains(key):
-                    val total_ms = inst.delay_ms + (inst.duration_ms.to_f64() * inst.iteration_count).round().to_i64()
-                    val due = self.animation_start_time_ms + inst.start_time_ms + total_ms
-                    if due >= 0 and (earliest < 0 or due < earliest):
-                        earliest = due
+        if self._needs_eager_css_animation_tick():
+            for inst in self.css_animation_instances:
+                if not inst.paused and inst.iteration_count >= 0.0 and inst.duration_ms > 0:
+                    val key = _browser_anim_end_key(inst)
+                    if not self.fired_animation_end_keys.contains(key):
+                        val total_ms = inst.delay_ms + (inst.duration_ms.to_f64() * inst.iteration_count).round().to_i64()
+                        val due = self.animation_start_time_ms + inst.start_time_ms + total_ms
+                        if due >= 0 and (earliest < 0 or due < earliest):
+                            earliest = due
         earliest
 
     fn next_script_timer_due_ms() -> i64:
@@ -4087,6 +4091,7 @@ impl BrowserSession:
             default_action_allowed: true
         )
         if val Some(state) = self.runtime_state:
+            self._ensure_el_proto_event_target()
             val _ = state.drain_dom_callable_listener_ops()
             self.runtime_state = Some(state)
             if state.has_event_type_listener(normalized_event_type) or (inline_action != "" and inline_allowed):
@@ -5415,10 +5420,9 @@ impl BrowserSession:
         var native_globals_diagnostic = ""
         var next_runtime_state: BrowserRuntimeState? = None
         val next_dom = form_capture_defaults(visible_parse.doc)
-        val has_js_scripts = _admitted_blocks_have_js(admitted_script_blocks)
         var page_needs_dom = _browser_dom_needs_eager_bind(next_dom)
         var page_needs_worker = false
-        if self.runtime_enabled and has_js_scripts:
+        if self.runtime_enabled and next_sandbox_policy.allow_scripts:
             for blk in admitted_script_blocks:
                 if blk.script_type == "module" or browser_script_type_is_classic_js(blk.script_type):
                     if blk.src != "":
@@ -5490,6 +5494,7 @@ impl BrowserSession:
         if val Some(prev_rt) = previous_committed_runtime:
             var old_rt = prev_rt
             old_rt.close()
+        self._ensure_el_proto_event_target()
         self.next_request_seq = next_request_seq
         self.session_storage = staged_storage.session_storage
         self.local_storage = staged_storage.local_storage
@@ -5656,9 +5661,43 @@ impl BrowserSession:
             self.current_dom, false, self.runtime_state, false, lazy_dom_bind
         )
         if published.is_err():
-            self.runtime_state = nil
+            self.runtime_state = None
             return None
+        self._ensure_el_proto_event_target()
         self.runtime_state
+
+    me _ensure_el_proto_event_target():
+        if val Some(state) = self.runtime_state:
+            if not state.dom_tree_bound:
+                return
+            match state.runtime.get_host_property(state.body_id, "__proto__"):
+                JsValue.Object(proto_id):
+                    if _js_is_undefined(
+                        state.runtime.get_host_property(proto_id, "addEventListener")
+                    ):
+                        val add_fn = state.runtime.get_host_property(
+                            state.document_id, "addEventListener"
+                        )
+                        if not _js_is_undefined(add_fn):
+                            var next_state = state
+                            next_state.runtime.set_host_property(
+                                proto_id, "addEventListener", add_fn
+                            )
+                            next_state.runtime.set_host_property(
+                                proto_id, "removeEventListener",
+                                next_state.runtime.get_host_property(
+                                    next_state.document_id, "removeEventListener"
+                                )
+                            )
+                            next_state.runtime.set_host_property(
+                                proto_id, "dispatchEvent",
+                                next_state.runtime.get_host_property(
+                                    next_state.document_id, "dispatchEvent"
+                                )
+                            )
+                            self.runtime_state = Some(next_state)
+                _:
+                    pass_dn
 
     me _sync_from_runtime(
         state: BrowserRuntimeState
@@ -6057,7 +6096,7 @@ impl BrowserSession:
             state.runtime.interpreter.host_dom_mutation_generation > 0
         )
         val structural_changed = body_changed or bridge_changed
-        var candidate_dom = if body_changed:
+        var candidate_dom = if structural_changed:
             self._dom_with_replaced_body_children(next_body_html)
         else:
             self.current_dom
@@ -6299,7 +6338,7 @@ impl BrowserSession:
                 not self.is_loading and
                 self.active_load.is_none() and
                 self.last_layout_snapshots.len() == 0 and
-                self._html_has_css_fx()
+                self._html_has_transitions()
             ):
                 val base_res = self._compute_current_layout_readback()
                 self.last_layout_snapshots = base_res.snapshots
@@ -6359,6 +6398,28 @@ impl BrowserSession:
                 self.current_body_html = previous_body_html
                 return Err(error)
             self.current_body_html = candidate_body_html
+            if replace_document:
+                if val Some(committed_state) = self.runtime_state:
+                    var listener_state = committed_state
+                    val _ = listener_state.drain_dom_callable_listener_ops()
+                    var li: i64 = 0
+                    var listeners_updated = false
+                    while li < listener_state.dom_callable_listeners.len():
+                        if listener_state.dom_callable_listeners[li].event_type != "":
+                            val resolved_route = listener_state.route_for_object_id(
+                                listener_state.dom_callable_listeners[li].target_object_id
+                            )
+                            if val Some(route) = resolved_route:
+                                listener_state.dom_callable_listeners[li].target_route = Some(route)
+                                listeners_updated = true
+                            elif listener_state.dom_callable_listeners[li].target_route.is_some():
+                                listener_state.dom_callable_listeners[li].event_type = ""
+                                listener_state.dom_callable_listeners[li].callback = JsValue.Undefined
+                                listeners_updated = true
+                        li = li + 1
+                    if listeners_updated:
+                        listener_state.rebuild_listener_buckets()
+                    self.runtime_state = Some(listener_state)
             self._advance_ui_access_revision()
             self._mark_css_animation_reconcile(structural_changed)
             if (
@@ -6399,7 +6460,7 @@ impl BrowserSession:
             if (
                 not self.is_loading and
                 self.active_load.is_none() and
-                (self.layout_readback_active or self._html_has_css_fx())
+                (self.layout_readback_active or self._html_has_transitions())
             ):
                 self._refresh_layout_and_detect_transitions()
         if submit_pending:
@@ -6446,7 +6507,7 @@ impl BrowserSession:
     fn _html_has_keyframes() -> bool:
         self.source_html.contains("@keyframes") or self.current_style_html.contains("@keyframes")
 
-    fn _html_has_css_fx() -> bool:
+    fn _html_has_transitions() -> bool:
         val has_transition = (
             self.source_html.contains("transition:") or
             self.source_html.contains("transition :") or
@@ -6455,9 +6516,25 @@ impl BrowserSession:
             self.current_style_html.contains("transition:") or
             self.current_style_html.contains("transition :") or
             self.current_style_html.contains("transition-property") or
-            self.current_style_html.contains("transition-duration")
+            self.current_style_html.contains("transition-duration") or
+            self.current_body_html.contains("transition:") or
+            self.current_body_html.contains("transition-property") or
+            self.current_body_html.contains("transition-duration")
         )
-        has_transition or self._html_has_keyframes() or self.css_transitions.len() > 0 or self.css_animation_instances.len() > 0
+        has_transition or self.css_transitions.len() > 0
+
+    fn _needs_eager_css_animation_tick() -> bool:
+        if not self._html_has_keyframes():
+            return false
+        if self.layout_readback_active:
+            return true
+        if val Some(state) = self.runtime_state:
+            if state.has_event_type_listener("animationend"):
+                return true
+        self.source_html.contains("onanimationend") or self.current_body_html.contains("onanimationend")
+
+    fn _html_has_css_fx() -> bool:
+        self._html_has_transitions() or self._html_has_keyframes() or self.css_animation_instances.len() > 0
 
     fn _script_uses_layout(script: text) -> bool:
         script.contains("getComputedStyle") or
@@ -6722,7 +6799,7 @@ impl BrowserSession:
                     ):
                         if dispatch.actions.len() > 0:
                             ran = ran + 1
-        if self._html_has_keyframes():
+        if self._needs_eager_css_animation_tick():
             if self.css_animation_reconcile_pending:
                 val vw = if self.css_animation_viewport_width > 0: self.css_animation_viewport_width else: self.viewport_width
                 self.prepare_css_animation_instances(vw)
