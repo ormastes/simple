@@ -5680,10 +5680,6 @@ int8_t rt_value_is_u64(int64_t value) {
     return rt_core_as_heap_uint(value) != NULL ? 1 : 0;
 }
 
-int8_t rt_value_is_uint(int64_t value) {
-    return rt_core_as_heap_uint(value) != NULL ? 1 : 0;
-}
-
 int64_t rt_function_not_found(const uint8_t* name, uint64_t len) {
     fputs("Simple runtime error: function not found", stderr);
     if (name && len > 0) {

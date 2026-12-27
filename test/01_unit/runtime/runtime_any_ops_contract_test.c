@@ -24,19 +24,18 @@ int8_t rt_value_is_u64(int64_t value) {
     int64_t idx = (value >> 3) - 1;
     return (idx >= 0 && idx < uint_box_count) ? 1 : 0;
 }
-int8_t rt_value_is_uint(int64_t value) { return rt_value_is_u64(value); }
 int64_t rt_value_u64(int64_t bits) {
     int idx = uint_box_count++;
     uint_boxes[idx] = (uint64_t)bits;
     return (((int64_t)idx + 1) << 3) | 1;
 }
 int64_t rt_value_as_u64(int64_t value) {
-    if (rt_value_is_uint(value)) return (int64_t)uint_boxes[(value >> 3) - 1];
+    if (rt_value_is_u64(value)) return (int64_t)uint_boxes[(value >> 3) - 1];
     return value >> 3;
 }
 int64_t rt_value_int(int64_t value) { return value << 3; }
 int64_t rt_value_as_int(int64_t value) {
-    if (rt_value_is_uint(value)) return (int64_t)uint_boxes[(value >> 3) - 1];
+    if (rt_value_is_u64(value)) return (int64_t)uint_boxes[(value >> 3) - 1];
     return value >> 3;
 }
 int64_t rt_value_float(double value) {
@@ -78,15 +77,15 @@ int main(void) {
     int64_t zero_u = rt_value_u64(0);
     int64_t neg_one = rt_value_int(-1);
     int64_t sub1 = rt_any_sub(big_u, rt_value_int(1));
-    if (!rt_value_is_uint(sub1) || (uint64_t)rt_value_as_u64(sub1) != UINT64_C(9223372036854775817)) return 14;
+    if (!rt_value_is_u64(sub1) || (uint64_t)rt_value_as_u64(sub1) != UINT64_C(9223372036854775817)) return 14;
     int64_t div2 = rt_any_div(big_u, rt_value_int(2));
-    if (!rt_value_is_uint(div2) || (uint64_t)rt_value_as_u64(div2) != UINT64_C(4611686018427387909)) return 15;
+    if (!rt_value_is_u64(div2) || (uint64_t)rt_value_as_u64(div2) != UINT64_C(4611686018427387909)) return 15;
     int64_t mod3 = rt_any_mod(big_u, rt_value_int(3));
     if ((uint64_t)rt_value_as_u64(mod3) != 0) return 16;
     int64_t mul1 = rt_any_mul(big_u, rt_value_int(1));
-    if (!rt_value_is_uint(mul1) || (uint64_t)rt_value_as_u64(mul1) != UINT64_C(9223372036854775818)) return 17;
+    if (!rt_value_is_u64(mul1) || (uint64_t)rt_value_as_u64(mul1) != UINT64_C(9223372036854775818)) return 17;
     int64_t wrap_sub = rt_any_sub(zero_u, rt_value_int(1));
-    if (!rt_value_is_uint(wrap_sub) || (uint64_t)rt_value_as_u64(wrap_sub) != UINT64_MAX) return 18;
+    if (!rt_value_is_u64(wrap_sub) || (uint64_t)rt_value_as_u64(wrap_sub) != UINT64_MAX) return 18;
     if ((uint64_t)rt_value_as_u64(rt_any_div(big_u, rt_value_int(0))) != 0) return 19;
     if ((uint64_t)rt_value_as_u64(rt_any_mod(big_u, rt_value_int(0))) != 0) return 20;
     if (rt_any_gt(big_u, eight_u) != 1 || rt_any_lt(big_u, eight_u) != 0) return 21;

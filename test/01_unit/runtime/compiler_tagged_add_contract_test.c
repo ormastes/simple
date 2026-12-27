@@ -31,12 +31,12 @@ int main(int argc, char** argv) {
     /* Unsigned u64 dynamic addition (native_list_u64_above_i63_read_as_signed_2026-12-24). */
     int64_t big_u = rt_value_u64((int64_t)UINT64_C(9223372036854775818));
     int64_t add_u1 = rt_tagged_add(big_u, rt_value_int(1));
-    if (!rt_value_is_uint(add_u1) || (uint64_t)rt_value_as_u64(add_u1) != UINT64_C(9223372036854775819)) return 11;
+    if (!rt_value_is_u64(add_u1) || (uint64_t)rt_value_as_u64(add_u1) != UINT64_C(9223372036854775819)) return 11;
     int64_t add_wrap = rt_tagged_add(rt_value_u64(-1), rt_value_int(1));
-    if (!rt_value_is_uint(add_wrap) || (uint64_t)rt_value_as_u64(add_wrap) != 0) return 12;
+    if (!rt_value_is_u64(add_wrap) || (uint64_t)rt_value_as_u64(add_wrap) != 0) return 12;
     if (rt_value_as_float(rt_tagged_add(rt_value_u64(8), rt_value_float(0.5))) != 8.5) return 13;
     int64_t any_u1 = rt_any_add(big_u, rt_value_int(1));
-    if (!rt_value_is_uint(any_u1) || (uint64_t)rt_value_as_u64(any_u1) != UINT64_C(9223372036854775819)) return 14;
+    if (!rt_value_is_u64(any_u1) || (uint64_t)rt_value_as_u64(any_u1) != UINT64_C(9223372036854775819)) return 14;
     if (rt_value_as_float(rt_any_add(rt_value_u64(8), rt_value_float(0.5))) != 8.5) return 15;
     return 0;
 }
