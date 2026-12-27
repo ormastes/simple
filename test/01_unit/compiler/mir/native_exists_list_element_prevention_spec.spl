@@ -1,0 +1,70 @@
+# @cover src/compiler/20.hir/hir_exists_places_v1.spl
+# @cover src/compiler/30.types/type_infer/inference_expr.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/array_accessor_plain_v1.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: untyped `[x.?, bool]` passes type inference and native MIR lowering
+
+Prevention spec for `native_exists_of_option_as_list_element_is_not_presence_2026-12-25`:
+verifies both the HIR type checker (`TypeInferer`) and native MIR->LLVM execution
+accept `[x.?, true]`, `[true, x.?]`, and `[x.?, flag]` with a bool variable `flag`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use compiler.types.type_infer_types.{HmInferContext}
+use compiler.types.type_infer.*
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use test.helpers.array_element_program.{ae_run}
+
+fn hm_error_count(source: text) -> i64:
+    var hl = HirLowering.with_filename("exists_list_tc.spl")
+    val hir = hl.lower_module(parse_and_build_module(source, "exists_list_tc.spl"))
+    expect(hl.errors.len()).to_equal(0)
+    var ictx = HmInferContext.with_builtins()
+    ictx.infer_module(hir)
+    ictx.errors.len()
+
+describe "Prevention: untyped [x.?, bool] in type checker and native MIR":
+    it "typechecks untyped [a.?, true], [true, a.?], and [a.?, flag] with zero errors":
+        step("Run HIR lowering and HmInferContext on untyped exists+bool array literals")
+        val src = "fn check_forms(a: i64?, t: text?, flag: bool) -> bool:\n" +
+            "    val u1 = [a.?, true]\n" +
+            "    val u2 = [false, a.?]\n" +
+            "    val u3 = [a.?, flag]\n" +
+            "    val u4 = [t.?, true]\n" +
+            "    u1[0] and u2[1] and u3[0] and u4[0]\n"
+        expect(hm_error_count(src)).to_equal(0)
+
+    if host_os() != "linux":
+        skip("executes untyped [a.?, flag] natively", "the link line uses Linux linker flags")
+    else:
+        it "executes [true, a.?], [a.?, flag], and [t.?, false] natively":
+            step("Run native MIR->LLVM for untyped exists+bool list orderings and bool var")
+            val src = "fn forms(a: i64?, t: text?, flag: bool) -> text:\n" +
+                "    val u1 = [false, a.?]\n" +
+                "    val u2 = [a.?, flag]\n" +
+                "    val u3 = [t.?, false]\n" +
+                "    \"\{u1[1]\} \{u2[0]\} \{u2[1]\} \{u3[0]\}\"\n" +
+                "fn main():\n" +
+                "    print forms(Some(0), Some(\"ok\"), true)\n" +
+                "    print forms(None, None, false)\n"
+            expect(ae_run(src, "exists_list_elem_prev_native")).to_equal("true true true true\nfalse false false false\n")
+
+        it "does not force mixed [a.?, 42, true] or [a.?, \"hi\", true] to [bool]":
+            step("Verify mixed literals with a.? and non-bool elements are rejected instead of forced to [bool]")
+            val mixed_int = "fn main():\n" +
+                "    val a: i64? = Some(0)\n" +
+                "    val xs = [a.?, 42, true]\n" +
+                "    print \"\{xs[1]\}\"\n"
+            val mixed_str = "fn main():\n" +
+                "    val a: i64? = Some(0)\n" +
+                "    val xs = [a.?, \"hi\", true]\n" +
+                "    print \"\{xs[1]\}\"\n"
+            expect(ae_run(mixed_int, "exists_list_elem_mixed_int")).to_contain("mir: array literal mixes")
+            expect(ae_run(mixed_str, "exists_list_elem_mixed_str")).to_contain("mir: array literal mixes")
+            expect(hm_error_count(mixed_int) > 0).to_equal(true)
+            expect(hm_error_count(mixed_str) > 0).to_equal(true)

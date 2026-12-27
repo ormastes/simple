@@ -9,7 +9,7 @@ use compiler.hir.hir_types.*
 use compiler.hir.hir_definitions.*
 use compiler.mir._MirLoweringExpr.switch_operators_calls.{hir_expr_is_static_scalar, hir_type_is_plain_scalar}
 use compiler.hir.presence_tested_symbols_v1.{hir_ends_of_v1, hir_optional_use_symbols_v1, hir_value_is_nil_v1}
-use compiler.hir.hir_exists_places_v1.{optional_join_strict_v1}
+use compiler.hir.hir_exists_places_v1.{optional_join_strict_v1, exists_in_bool_place_v1, hir_join_has_exists_arm_v1}
 use compiler.hir.exhaustiveness.value_match_coverage.{vm_type_label}
 
 # reason: a method name and a key, both text.
@@ -135,6 +135,32 @@ impl MirLowering:
         """The value of `target = value`. The target decides: a place whose
         type is not known keeps the Option."""
         if not compound:
+            var bool_place: HirType? = None
+            match target.kind:
+                case HirExprKind.Field(owner, field_name, _):
+                    bool_place = self.declared_field_hir_type(owner, field_name)
+                case HirExprKind.Index(base, _):
+                    if val base_type = self.receiver_declared_type(base):
+                        match base_type.kind:
+                            case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element) | HirTypeKind.Dict(_, element):
+                                bool_place = Some(element)
+                            case _: ()
+                case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _):
+                    bool_place = self.receiver_declared_type(target)
+                    if bool_place.is_none():
+                        val slot = self.find_local(symbol.id)
+                        if slot.id >= 0:
+                            if val slot_mir = self.local_mir_type_of(slot):
+                                if slot_mir.kind == MirTypeKind.Bool:
+                                    bool_place = Some(HirType(kind: HirTypeKind.Bool, span: target.span))
+                case _: ()
+            if val declared_bool = bool_place:
+                if declared_bool.kind == HirTypeKind.Bool:
+                    val is_exists_val = match value.kind:
+                        case HirExprKind.ExistsCheck(_): not value.implicit_option_binding
+                        case _: hir_join_has_exists_arm_v1(value)
+                    if is_exists_val:
+                        return self.kept_exists_bool_slot_v1(self.lower_expr_for_slot(exists_in_bool_place_v1(value, declared_bool), declared_bool), declared_bool)
             match value.kind:
                 case HirExprKind.TupleLit(_):
                     val tuple_place: HirType? = match target.kind:
@@ -185,6 +211,11 @@ impl MirLowering:
     me scalar_option_payload_v1(expr: HirExpr) -> HirType?:
         """The `T` of an expression whose type is `T?` of a scalar `T`."""
         if self.is_array_accessor_call_v1(expr): return None
+        match expr.kind:
+            case HirExprKind.ExistsCheck(_):
+                if expr.has_type_ and expr.type_.kind == HirTypeKind.Bool and not expr.implicit_option_binding:
+                    return None
+            case _: ()
         if val payload = self.for_optional_scalar_payload_v1(expr): return Some(payload)
         if val bound = self.generic_call_option_payload_v1(expr): return if hir_type_is_plain_scalar(bound): Some(bound) else: None
         match expr.kind:
@@ -236,6 +267,11 @@ impl MirLowering:
 
     me text_option_payload_v1(expr: HirExpr) -> HirType?:
         if self.is_array_accessor_call_v1(expr): return None
+        match expr.kind:
+            case HirExprKind.ExistsCheck(_):
+                if expr.has_type_ and expr.type_.kind == HirTypeKind.Bool and not expr.implicit_option_binding:
+                    return None
+            case _: ()
         if val bound = self.generic_call_option_payload_v1(expr): return if bound.kind == HirTypeKind.Str: Some(bound) else: None
         if val inner = self.option_inner_hir_type(expr):
             if inner.kind == HirTypeKind.Str: return Some(inner)
@@ -372,22 +408,71 @@ impl MirLowering:
             if declared.kind == HirTypeKind.Any: return true
         false
 
-    me float_beside_nil_v1(elements: [HirExpr]) -> HirType?:
-        """`f64` for `[1.5, nil]`: without the option the word of a float is no float."""
-        var has_nil = false
-        var float_type: HirType? = None
+    me expr_is_nil_or_none_v1(element: HirExpr) -> bool:
+        if hir_value_is_nil_v1(element): return true
+        match element.kind:
+            case HirExprKind.Var(sym): self.symbols.symbol_name_scalar_raw(sym.id) == "None"
+            case _: false
+
+    me exists_beside_bool_list_v1(elements: [HirExpr]) -> [HirExpr]?:
+        """`[a.?, true]` / `[a.?, flag]` without a declared type: an explicit
+        `x.?` beside a bool element asks for presence (Decision 40). Returns
+        None if any element is neither an explicit `x.?` nor a plain bool, so
+        mixed literals like `[a.?, 42, true]` or `[a.?, "hi", true]` are not
+        forced to `[bool]`."""
+        var has_exists = false
+        var has_bool = false
         for element in elements:
-            if hir_value_is_nil_v1(element): has_nil = true
-            elif float_type.is_none():
-                if val given = self.list_element_payload_v1(element):
+            val is_explicit_exists = not element.implicit_option_binding and match element.kind:
+                case HirExprKind.ExistsCheck(_): true
+                case _: false
+            if is_explicit_exists:
+                has_exists = true
+                if element.has_type_ and element.type_.kind == HirTypeKind.Bool:
+                    has_bool = true
+            elif val payload = self.list_element_payload_v1(element):
+                if payload.kind == HirTypeKind.Bool and self.scalar_option_payload_v1(element).is_none():
+                    has_bool = true
+                else:
+                    return None
+            else:
+                return None
+        if not has_exists or not has_bool:
+            return None
+        val bool_ty = HirType(kind: HirTypeKind.Bool, span: elements[0].span)
+        var out: [HirExpr] = []
+        for element in elements:
+            out.push(exists_in_bool_place_v1(element, bool_ty))
+        Some(out)
+
+    me float_beside_nil_v1(elements: [HirExpr]) -> HirType?:
+        """`T` for `[None, "c"]` or `[1.5, nil]`: a bare None/nil beside a
+        single float or text type makes `[T?]` (Decision 37)."""
+        var has_nil = false
+        var payload_type: HirType? = None
+        for element in elements:
+            if self.expr_is_nil_or_none_v1(element): has_nil = true
+            elif val given = self.list_element_payload_v1(element):
+                if val prev = payload_type:
+                    val fits = match (prev.kind, given.kind):
+                        case (HirTypeKind.Float(_), HirTypeKind.Int(_, _)): true
+                        case (HirTypeKind.Float(_), HirTypeKind.Float(_)): true
+                        case _: hir_types_equal(prev, given)
+                    if not fits: return None
+                else:
                     match given.kind:
-                        case HirTypeKind.Float(_): float_type = Some(given)
+                        case HirTypeKind.Float(_) | HirTypeKind.Str: payload_type = Some(given)
                         case _: return None
-                else: return None
-        if has_nil: float_type else: None
+            else: return None
+        if has_nil: payload_type else: None
 
     me list_element_payload_v1(element: HirExpr) -> HirType?:
         """The scalar or text type of an element, without its option; None when it is not known."""
+        match element.kind:
+            case HirExprKind.ExistsCheck(_):
+                if element.has_type_ and element.type_.kind == HirTypeKind.Bool and not element.implicit_option_binding:
+                    return Some(HirType(kind: HirTypeKind.Bool, span: element.span))
+            case _: ()
         if val payload = self.scalar_option_payload_v1(element) ?? self.text_option_payload_v1(element):
             return Some(payload)
         match element.kind:

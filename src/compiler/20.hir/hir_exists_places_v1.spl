@@ -5,6 +5,7 @@
 use compiler.hir.hir_definitions.*
 use compiler.hir.hir_types.*
 use compiler.hir.hir_lowering.type_equality.{hir_types_equal}
+use compiler.common.diagnostics.span.{Span}
 use std.io_runtime.{env_get_opt}
 
 # Under the robust and critical safety profiles (SIMPLE_SAFETY_PROFILE, set by
@@ -96,6 +97,46 @@ pub fn exists_in_bool_place_v1(value: HirExpr, declared: HirType) -> HirExpr:
                 case _: ()
         case _: ()
     value
+
+fn expr_is_static_bool_v1(expr: HirExpr) -> bool:
+    if expr.has_type_ and expr.type_.kind == HirTypeKind.Bool:
+        return true
+    match expr.kind:
+        case HirExprKind.BoolLit(_): true
+        case HirExprKind.Unary(op, _):
+            match op:
+                case HirUnaryOp.Not: true
+                case _: false
+        case HirExprKind.Binary(op, _, _):
+            match op:
+                case HirBinOp.And | HirBinOp.Or | HirBinOp.Eq | HirBinOp.NotEq | HirBinOp.Lt | HirBinOp.LtEq | HirBinOp.Gt | HirBinOp.GtEq: true
+                case _: false
+        case _: false
+
+# An untyped array literal `[x.?, true]` / `[false, x.?]` places `x.?` beside
+# a bool element, so `x.?` asks for presence (Decision 40). Only rewrites when
+# EVERY element is an explicit `x.?` or a statically known bool, so mixed
+# literals like `[x.?, 42, true]` or `[x.?, "hi", true]` are not forced to `[bool]`.
+pub fn exists_beside_bool_elements_v1(elements: [HirExpr], span: Span) -> [HirExpr]:
+    var has_exists = false
+    var has_bool = false
+    for el in elements:
+        val is_explicit_exists = not el.implicit_option_binding and match el.kind:
+            case HirExprKind.ExistsCheck(_): true
+            case _: false
+        if is_explicit_exists:
+            has_exists = true
+        elif expr_is_static_bool_v1(el):
+            has_bool = true
+        else:
+            return elements
+    if not has_exists or not has_bool:
+        return elements
+    val bool_ty = HirType(kind: HirTypeKind.Bool, span: span)
+    var out: [HirExpr] = []
+    for el in elements:
+        out.push(exists_in_bool_place_v1(el, bool_ty))
+    out
 
 # `expr` with the type `type_` on each `x.?` that is its value or the value of
 # an arm; None when there is no `x.?` without that type.
