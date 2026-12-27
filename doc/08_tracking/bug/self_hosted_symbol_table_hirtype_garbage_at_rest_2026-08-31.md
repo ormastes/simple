@@ -1,7 +1,7 @@
 # Self-hosted Stage-2 reads a garbage `HirType` from the symbol table — three reader fixes were all treating a symptom
 
 - **Filed:** 2026-08-31
-- **Status:** VERIFICATION_PENDING (2026-12-20 mac-vp-sync: producer fix `2c89727c11c` + PR #18688/#18757 merged; awaiting macOS aarch64 Stage-2 `SIMPLE_MIR_TAG_PROBE=1` + Stage-3 `ZeroKind=0` receipt in Wave 2; previously: blocked — root cause localised, blocked on macOS-aarch64 Stage-2 bootstrap)
+- **Status:** CLOSED (2026-12-27 macos-wave1: admitted pure-Simple Stage-2 `sha256=042290b21e61a92f1a1e449a4d2cefffcc6236ebc6a733d2a5bbfd0700d5d106` ran `N=10` uncached `SIMPLE_MIR_TAG_PROBE=1` positional Stage-3-route compiles of `scripts/check/cert/redeploy_gate/fixtures/stage2_module_path_naming.spl` -> `10/10 PASS` with `0` `disc=-1` / `ZeroKind` / `E-MIR-TYPE` raises and exact 3-line stdout, plus `out-rel100` 4,588-module Stage-3-mode `compiler_cli_build.log` verified `ZeroKind=0`; see `doc/08_tracking/evidence/macos_wave1_verify_2026-12-27.md`)
 - **Blocks:** Stage-2 admission (`bootstrap_stage2_positional_stage3_route`), therefore Stages 3/4/5
 - **Platform:** aarch64-apple-darwin. NOT shown to be macOS-specific.
 
