@@ -390,6 +390,8 @@ pub fn native_file_worker_plan_batch_for_host_v1(explicit_raw: text, spec: text,
 # hosts so one worker child never buffers 64 modules under an 8 GiB process-tree cap.
 pub const NATIVE_FILE_WORKER_LOW_TREE_CAP_KIB_V1: i64 = 4194304
 pub const NATIVE_FILE_WORKER_MID_TREE_CAP_KIB_V1: i64 = 10485760
+pub const NATIVE_FILE_WORKER_SHARED_TREE_BATCH_MAX_V1: i64 = 32
+pub const NATIVE_FILE_WORKER_SHARED_TREE_PER_WORKER_KIB_V1: i64 = 16777216
 
 # reason: scalar KiB tree cap to unit batch cap mapping matching native_file_worker_host_batch_cap_v1
 @allow(primitive_api)
@@ -398,6 +400,23 @@ pub fn native_file_worker_tree_cap_batch_cap_v1(tree_cap_kib: i64) -> i64:
         return NATIVE_FILE_WORKER_LOW_MEM_BATCH_MAX_V1
     if tree_cap_kib > 0 and tree_cap_kib <= NATIVE_FILE_WORKER_MID_TREE_CAP_KIB_V1:
         return NATIVE_FILE_WORKER_MID_MEM_BATCH_MAX_V1
+    NATIVE_FILE_WORKER_ADAPTIVE_BATCH_MAX_V1
+
+# Shared process-tree RSS caps bound multi-worker unit batch sizes by each
+# worker's equal share so 4-worker pools on ~44-54 GiB hosts do not buffer
+# 64 modules per child simultaneously.
+# reason: scalar KiB tree cap and worker count to per-worker unit batch cap matching sibling helpers
+@allow(primitive_api)
+pub fn native_file_worker_per_worker_tree_batch_cap_v1(tree_cap_kib: i64, worker_count: i64) -> i64:
+    if worker_count <= 2 or tree_cap_kib <= 0:
+        return NATIVE_FILE_WORKER_ADAPTIVE_BATCH_MAX_V1
+    val per_worker_kib = tree_cap_kib / worker_count
+    if per_worker_kib <= NATIVE_FILE_WORKER_LOW_TREE_CAP_KIB_V1:
+        return NATIVE_FILE_WORKER_LOW_MEM_BATCH_MAX_V1
+    if per_worker_kib <= NATIVE_FILE_WORKER_MID_TREE_CAP_KIB_V1:
+        return NATIVE_FILE_WORKER_MID_MEM_BATCH_MAX_V1
+    if per_worker_kib <= NATIVE_FILE_WORKER_SHARED_TREE_PER_WORKER_KIB_V1:
+        return NATIVE_FILE_WORKER_SHARED_TREE_BATCH_MAX_V1
     NATIVE_FILE_WORKER_ADAPTIVE_BATCH_MAX_V1
 
 # reason: raw KiB tree cap and declared tree budget scalars matching shard_mem_clamp helpers
@@ -433,7 +452,9 @@ pub fn native_file_worker_plan_batch_for_host_and_tree_cap_v1(
     if host_cap == NATIVE_FILE_WORKER_LOW_MEM_BATCH_MAX_V1 and plan.worker_count == 1 and closure_modules > NATIVE_FILE_WORKER_MEDIUM_CLOSURE_MAX_V1 and host_total_kib >= NATIVE_FILE_WORKER_MEDIUM_CLOSURE_HOST_MIN_KIB_V1 and tree_cap_kib >= large_closure_tree_cap_min_kib:
         host_cap = NATIVE_FILE_WORKER_MID_MEM_BATCH_MAX_V1
     val tree_cap = native_file_worker_tree_cap_batch_cap_v1(tree_cap_kib)
-    val effective_cap = if host_cap < tree_cap: host_cap else: tree_cap
+    val per_worker_cap = native_file_worker_per_worker_tree_batch_cap_v1(tree_cap_kib, plan.worker_count)
+    val base_cap = if host_cap < tree_cap: host_cap else: tree_cap
+    val effective_cap = if base_cap < per_worker_cap: base_cap else: per_worker_cap
     val explicit = explicit_raw.trim().to_int() ?? 0
     if explicit > 0 and effective_cap >= NATIVE_FILE_WORKER_ADAPTIVE_BATCH_MAX_V1:
         return plan
