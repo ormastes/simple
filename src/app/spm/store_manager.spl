@@ -1,0 +1,478 @@
+# reason: Store manager exposes file counts, timestamps, generation flags, and keep_data/dry_run options
+#![allow(primitive_api)]
+# Durable Local SPM Store Manager.
+#
+# Built strictly on top of `std.nogc_sync_mut.package.store` (writer-locked,
+# journaled two-phase generation commits, physical readback verification, crash
+# recovery, rollback, and fail-closed generation GC) plus sanctioned
+# `std.nogc_sync_mut.io.{env_ops,file_ops,dir_ops}` facades.
+#
+# Layout under `$SIMPLE_STORE_DIR` (default `~/.local/share/simple/store`):
+#   catalog.sdn                                  Registered descriptors
+#   packages/<pkg_id>/active.pointer             Active/previous generation
+#   packages/<pkg_id>/store.journal              Two-phase commit journal
+#   packages/<pkg_id>/generations/<gen_id>/...   Immutable verified payload
+#   packages/<pkg_id>/leases/                    Preparation/pin leases
+#   packages/<pkg_id>/.simple-spm-store-receipt.sdn
+
+use app.spm.builtin_catalog.{builtin_catalog_entries, builtin_catalog_matches}
+use app.spm.install_descriptor.{
+    InstallPackageKind,
+    SpmInstallDescriptor,
+    decode_install_descriptor_sdn,
+    descriptor_to_json_value,
+    encode_install_descriptor_sdn,
+    install_kind_from_text,
+    install_kind_to_text,
+    validate_descriptor_id,
+    validate_install_descriptor
+}
+use app.spm.prerelease_policy.{
+    SpmPrereleaseModeV1,
+    SpmPrereleaseOpV1,
+    SpmPrereleaseVerdictV1,
+    SpmReleaseChannelKindV1,
+    check_version_permitted_v1,
+    parse_prerelease_mode_v1
+}
+use app.spm.prerelease_policy_store.{load_effective_prerelease_policy_v1}
+use std.common.crypto.sha256.{sha256_text}
+use std.common.json.value.{JsonValue, json_value_object_from}
+use std.common.string_core.{str_to_lower}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_list, dir_remove_all, is_dir}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write_text_durable, file_exists, file_read}
+use std.nogc_sync_mut.package.store.{
+    StoreCommitReceipt,
+    StoreFileSpec,
+    StorePointer,
+    StoreRecoveryOutcome,
+    commit_generation,
+    gc_unreferenced_generations,
+    init_store,
+    read_active_pointer,
+    recover_journal,
+    rollback_generation
+}
+
+pub val SPM_STORE_RECEIPT_SCHEMA: text = "simple-spm-store-receipt/1"
+val STORE_LOCK_TIMEOUT_SECS: i64 = 10
+
+pub struct StoreInstallReceipt:
+    schema: text
+    pkg_id: text
+    version: text
+    kind: text
+    generation: text
+    previous: text
+    checksum: text
+    file_count: i64
+    changed: bool
+    source_path: text
+    store_dir: text
+
+pub struct StorePackageStatus:
+    pkg_id: text
+    installed: bool
+    version: text
+    kind: text
+    generation: text
+    previous: text
+    checksum: text
+    file_count: i64
+    verified: bool
+    detail: text
+
+pub fn default_store_dir() -> text:
+    val override_dir = env_get("SIMPLE_STORE_DIR") ?? ""
+    if override_dir.trim() != "":
+        return override_dir.trim()
+    val home = env_get("HOME") ?? ""
+    if home.trim() != "":
+        return "{home.trim()}/.local/share/simple/store"
+    "/tmp/simple-store"
+
+fn _resolve_store_dir(store_dir: text) -> text:
+    if store_dir.trim() != "":
+        return store_dir.trim()
+    default_store_dir()
+
+fn _pkg_root(store_dir: text, pkg_id: text) -> text:
+    "{_resolve_store_dir(store_dir)}/packages/{pkg_id}"
+
+fn _receipt_path(store_dir: text, pkg_id: text) -> text:
+    "{_pkg_root(store_dir, pkg_id)}/.simple-spm-store-receipt.sdn"
+
+fn _catalog_path(store_dir: text) -> text:
+    "{_resolve_store_dir(store_dir)}/catalog.sdn"
+
+fn _catalog_entry_dir(store_dir: text) -> text:
+    "{_resolve_store_dir(store_dir)}/catalog_entries"
+
+fn _text_to_bytes(s: text) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    val n = s.byte_len()
+    while i < n:
+        out.push(s.byte_at(i))
+        i = i + 1
+    out
+
+pub fn store_init(store_dir: text) -> Result<text, text>:
+    val root = _resolve_store_dir(store_dir)
+    if not is_dir(root) and not dir_create_all(root):
+        return Err("Failed to create store directory: {root}")
+    if not is_dir("{root}/packages") and not dir_create_all("{root}/packages"):
+        return Err("Failed to create store packages directory")
+    if not is_dir(_catalog_entry_dir(root)) and not dir_create_all(_catalog_entry_dir(root)):
+        return Err("Failed to create store catalog_entries directory")
+    val cpath = _catalog_path(root)
+    if not file_exists(cpath):
+        val header = "# Durable SPM store catalog index\nschema: simple-spm-store-catalog/1\n"
+        file_atomic_write_text_durable(cpath, header)?
+    Ok(root)
+
+fn _rebuild_catalog_index(root: text) -> Result<(), text>:
+    val dir = _catalog_entry_dir(root)
+    var lines: [text] = [
+        "# Durable SPM store catalog index",
+        "schema: simple-spm-store-catalog/1",
+        "entries |pkg_id, version, kind, channel, category, display_name|"
+    ]
+    if is_dir(dir):
+        var files = dir_list(dir)
+        files.sort()
+        for fname in files:
+            if not fname.ends_with(".sdn"):
+                continue
+            val content = file_read("{dir}/{fname}")
+            match decode_install_descriptor_sdn(content):
+                case Ok(d):
+                    lines.push("    {d.pkg_id}, {d.version}, {install_kind_to_text(d.kind)}, {d.channel}, {d.appstore.category}, \"{d.appstore.display_name}\"")
+                case Err(_):
+                    pass_dn
+    file_atomic_write_text_durable(_catalog_path(root), lines.join("\n") + "\n")?
+    Ok(())
+
+pub fn store_register_descriptor(store_dir: text, desc: SpmInstallDescriptor) -> Result<(), text>:
+    validate_install_descriptor(desc)?
+    val root = store_init(store_dir)?
+    val encoded = encode_install_descriptor_sdn(desc)
+    val entry_path = "{_catalog_entry_dir(root)}/{desc.pkg_id}.sdn"
+    file_atomic_write_text_durable(entry_path, encoded)?
+    _rebuild_catalog_index(root)
+
+pub fn store_load_registered_catalog(store_dir: text) -> [SpmInstallDescriptor]:
+    val root = _resolve_store_dir(store_dir)
+    val dir = _catalog_entry_dir(root)
+    var out: [SpmInstallDescriptor] = []
+    if not is_dir(dir):
+        return out
+    var files = dir_list(dir)
+    files.sort()
+    for fname in files:
+        if not fname.ends_with(".sdn"):
+            continue
+        val content = file_read("{dir}/{fname}")
+        match decode_install_descriptor_sdn(content):
+            case Ok(d): out.push(d)
+            case Err(_): pass_dn
+    out
+
+pub fn store_merged_catalog(store_dir: text) -> [SpmInstallDescriptor]:
+    val registered = store_load_registered_catalog(store_dir)
+    var seen: Dict<text, bool> = {}
+    var out: [SpmInstallDescriptor] = []
+    for d in registered:
+        val k = str_to_lower(d.pkg_id)
+        seen[k] = true
+        out.push(d)
+    for d in builtin_catalog_entries():
+        val k = str_to_lower(d.pkg_id)
+        if not seen.contains_key(k):
+            out.push(d)
+    out
+
+fn _channel_kind_for(channel: text) -> SpmReleaseChannelKindV1:
+    val c = str_to_lower(channel.trim())
+    if c == "beta" or c == "rc" or c == "prerelease":
+        return SpmReleaseChannelKindV1.BetaRc
+    SpmReleaseChannelKindV1.Stable
+
+fn _is_permitted_by_policy(desc: SpmInstallDescriptor, cli_mode: SpmPrereleaseModeV1) -> bool:
+    if cli_mode == SpmPrereleaseModeV1.Allow:
+        return true
+    val ch = _channel_kind_for(desc.channel)
+    match load_effective_prerelease_policy_v1("", desc.pkg_id, cli_mode):
+        case Ok(pol):
+            match check_version_permitted_v1(SpmPrereleaseOpV1.Search, pol, desc.version, ch):
+                case SpmPrereleaseVerdictV1.Permitted: true
+                case SpmPrereleaseVerdictV1.Blocked(_): false
+        case Err(_):
+            false
+
+pub fn store_search(
+    store_dir: text,
+    query: text,
+    kind_filter: text,
+    category_filter: text,
+    cli_pre_mode: SpmPrereleaseModeV1
+) -> [SpmInstallDescriptor]:
+    val kfilter = str_to_lower(kind_filter.trim())
+    val cfilter = str_to_lower(category_filter.trim())
+    var out: [SpmInstallDescriptor] = []
+    for d in store_merged_catalog(store_dir):
+        if not _is_permitted_by_policy(d, cli_pre_mode):
+            continue
+        if kfilter != "" and install_kind_to_text(d.kind) != kfilter:
+            continue
+        if cfilter != "" and str_to_lower(d.appstore.category) != cfilter:
+            continue
+        if not builtin_catalog_matches(d, query):
+            continue
+        out.push(d)
+    out
+
+pub fn store_info(store_dir: text, pkg_id: text) -> SpmInstallDescriptor?:
+    val needle = str_to_lower(pkg_id.trim())
+    for d in store_merged_catalog(store_dir):
+        if str_to_lower(d.pkg_id) == needle:
+            return Some(d)
+    None
+
+fn _encode_receipt_sdn(r: StoreInstallReceipt) -> text:
+    var lines: [text] = [
+        "schema: \"{r.schema}\"",
+        "pkg_id: \"{r.pkg_id}\"",
+        "version: \"{r.version}\"",
+        "kind: \"{r.kind}\"",
+        "generation: \"{r.generation}\"",
+        "previous: \"{r.previous}\"",
+        "checksum: \"{r.checksum}\"",
+        "file_count: {r.file_count}",
+        "changed: {r.changed}",
+        "source_path: \"{r.source_path}\"",
+        "store_dir: \"{r.store_dir}\""
+    ]
+    lines.join("\n") + "\n"
+
+fn _parse_kv(content: text) -> Dict<text, text>:
+    var map: Dict<text, text> = {}
+    for raw in content.split("\n"):
+        val line = raw.trim()
+        if line == "" or line.starts_with("#"):
+            continue
+        val sep = line.find(":")
+        if sep > 0:
+            val k = line.substring(0, sep).trim()
+            var v = line.substring(sep + 1, line.byte_len()).trim()
+            if v.byte_len() >= 2 and v.starts_with("\"") and v.ends_with("\""):
+                v = v.substring(1, v.byte_len() - 1)
+            map[k] = v
+    map
+
+pub fn store_receipt_to_json(r: StoreInstallReceipt) -> JsonValue:
+    json_value_object_from([
+        ("schema", JsonValue.Str(r.schema)),
+        ("pkg_id", JsonValue.Str(r.pkg_id)),
+        ("version", JsonValue.Str(r.version)),
+        ("kind", JsonValue.Str(r.kind)),
+        ("generation", JsonValue.Str(r.generation)),
+        ("previous", JsonValue.Str(r.previous)),
+        ("checksum", JsonValue.Str(r.checksum)),
+        ("file_count", JsonValue.Int(r.file_count)),
+        ("changed", JsonValue.Bool(r.changed)),
+        ("source_path", JsonValue.Str(r.source_path)),
+        ("store_dir", JsonValue.Str(r.store_dir))
+    ])
+
+pub fn store_receipt_to_sdn(r: StoreInstallReceipt) -> text:
+    _encode_receipt_sdn(r)
+
+pub fn store_install_files(
+    store_dir: text,
+    desc: SpmInstallDescriptor,
+    gen_id: text,
+    files: [StoreFileSpec]
+) -> Result<StoreInstallReceipt, text>:
+    validate_install_descriptor(desc)?
+    validate_descriptor_id(gen_id, "generation_id")?
+    if files.len() == 0:
+        return Err("Refusing empty store install for '{desc.pkg_id}'")
+    val root = store_init(store_dir)?
+    val pkg_root = _pkg_root(root, desc.pkg_id)
+    init_store(pkg_root)?
+
+    val descriptor_sdn = encode_install_descriptor_sdn(desc)
+    var payload = files
+    var has_desc = false
+    for f in payload:
+        if f.path == ".spm-descriptor.sdn":
+            has_desc = true
+    if not has_desc:
+        payload.push(StoreFileSpec(path: ".spm-descriptor.sdn", data: _text_to_bytes(descriptor_sdn)))
+
+    val commit = commit_generation(pkg_root, gen_id, payload, STORE_LOCK_TIMEOUT_SECS)?
+    store_register_descriptor(root, desc)?
+
+    val receipt = StoreInstallReceipt(
+        schema: SPM_STORE_RECEIPT_SCHEMA,
+        pkg_id: desc.pkg_id,
+        version: desc.version,
+        kind: install_kind_to_text(desc.kind),
+        generation: commit.generation,
+        previous: commit.previous,
+        checksum: commit.checksum,
+        file_count: commit.file_count,
+        changed: commit.changed,
+        source_path: desc.source_path,
+        store_dir: root
+    )
+    file_atomic_write_text_durable(_receipt_path(root, desc.pkg_id), _encode_receipt_sdn(receipt))?
+    Ok(receipt)
+
+pub fn store_install_from_source(
+    store_dir: text,
+    desc: SpmInstallDescriptor,
+    gen_id: text
+) -> Result<StoreInstallReceipt, text>:
+    validate_install_descriptor(desc)?
+    val src = desc.source_path.trim()
+    if src == "":
+        return Err("Package '{desc.pkg_id}' has no local source_path; use split-repo release install or supply files")
+    var files: [StoreFileSpec] = []
+    if is_dir(src):
+        var entries = dir_list(src)
+        entries.sort()
+        for entry in entries:
+            val full = "{src}/{entry}"
+            if file_exists(full) and not is_dir(full):
+                val content = file_read(full)
+                files.push(StoreFileSpec(path: entry, data: _text_to_bytes(content)))
+    elif file_exists(src):
+        val content = file_read(src)
+        val leaf = src.split("/")
+        val name = if leaf.len() > 0: leaf[leaf.len() - 1] else: "payload.bin"
+        files.push(StoreFileSpec(path: name, data: _text_to_bytes(content)))
+    else:
+        return Err("Source path not found for '{desc.pkg_id}': {src}")
+    if files.len() == 0:
+        return Err("No readable regular files found in source_path '{src}' for '{desc.pkg_id}'")
+    store_install_files(store_dir, desc, gen_id, files)
+
+pub fn store_verify(store_dir: text, pkg_id: text) -> Result<StorePointer, text>:
+    val id = validate_descriptor_id(pkg_id, "pkg_id")?
+    val pkg_root = _pkg_root(store_dir, id)
+    if not is_dir(pkg_root):
+        return Err("Package '{id}' is not installed in store")
+    read_active_pointer(pkg_root)
+
+pub fn store_status(store_dir: text, pkg_id: text) -> StorePackageStatus:
+    val clean = pkg_id.trim()
+    val pkg_root = _pkg_root(store_dir, clean)
+    if not is_dir(pkg_root):
+        return StorePackageStatus(
+            pkg_id: clean, installed: false, version: "", kind: "",
+            generation: "", previous: "", checksum: "", file_count: 0,
+            verified: false, detail: "not installed"
+        )
+    val rpath = _receipt_path(store_dir, clean)
+    var version = ""
+    var kind = ""
+    var fcount: i64 = 0
+    if file_exists(rpath):
+        val kv = _parse_kv(file_read(rpath))
+        if kv.contains_key("version"): version = kv["version"]
+        if kv.contains_key("kind"): kind = kv["kind"]
+        if kv.contains_key("file_count"):
+            match kv["file_count"].to_int():
+                case Some(n): fcount = n
+                case None: pass_dn
+    match read_active_pointer(pkg_root):
+        case Ok(ptr):
+            StorePackageStatus(
+                pkg_id: clean, installed: true, version: version, kind: kind,
+                generation: ptr.generation, previous: ptr.previous,
+                checksum: ptr.checksum, file_count: fcount,
+                verified: true, detail: "ok"
+            )
+        case Err(msg):
+            StorePackageStatus(
+                pkg_id: clean, installed: true, version: version, kind: kind,
+                generation: "", previous: "", checksum: "", file_count: fcount,
+                verified: false, detail: msg
+            )
+
+pub fn store_list_installed(store_dir: text) -> [StorePackageStatus]:
+    val root = _resolve_store_dir(store_dir)
+    val pkgs_dir = "{root}/packages"
+    var out: [StorePackageStatus] = []
+    if not is_dir(pkgs_dir):
+        return out
+    var items = dir_list(pkgs_dir)
+    items.sort()
+    for item in items:
+        if is_dir("{pkgs_dir}/{item}"):
+            out.push(store_status(root, item))
+    out
+
+pub fn store_rollback(store_dir: text, pkg_id: text) -> Result<text, text>:
+    val id = validate_descriptor_id(pkg_id, "pkg_id")?
+    val root = _resolve_store_dir(store_dir)
+    val pkg_root = _pkg_root(root, id)
+    if not is_dir(pkg_root):
+        return Err("Package '{id}' is not installed in store")
+    val target_gen = rollback_generation(pkg_root, STORE_LOCK_TIMEOUT_SECS)?
+    val ptr = read_active_pointer(pkg_root)?
+    val rpath = _receipt_path(root, id)
+    if file_exists(rpath):
+        val kv = _parse_kv(file_read(rpath))
+        val ver = if kv.contains_key("version"): kv["version"] else: ""
+        val kind = if kv.contains_key("kind"): kv["kind"] else: ""
+        val src = if kv.contains_key("source_path"): kv["source_path"] else: ""
+        val fcount = if kv.contains_key("file_count"): kv["file_count"].to_int() ?? 0 else: 0
+        val receipt = StoreInstallReceipt(
+            schema: SPM_STORE_RECEIPT_SCHEMA, pkg_id: id, version: ver, kind: kind,
+            generation: target_gen, previous: ptr.previous, checksum: ptr.checksum,
+            file_count: fcount, changed: true, source_path: src, store_dir: root
+        )
+        file_atomic_write_text_durable(rpath, _encode_receipt_sdn(receipt))?
+    Ok(target_gen)
+
+pub fn store_gc(store_dir: text, pkg_id: text) -> Result<[text], text>:
+    val id = validate_descriptor_id(pkg_id, "pkg_id")?
+    val pkg_root = _pkg_root(store_dir, id)
+    if not is_dir(pkg_root):
+        return Err("Package '{id}' is not installed in store")
+    gc_unreferenced_generations(pkg_root, STORE_LOCK_TIMEOUT_SECS)
+
+pub fn store_recover(store_dir: text, pkg_id: text) -> Result<StoreRecoveryOutcome, text>:
+    val id = validate_descriptor_id(pkg_id, "pkg_id")?
+    val pkg_root = _pkg_root(store_dir, id)
+    if not is_dir(pkg_root):
+        return Err("Package '{id}' is not installed in store")
+    recover_journal(pkg_root, STORE_LOCK_TIMEOUT_SECS)
+
+@allow(primitive_api) # reason: keep_data mirrors CLI --keep-data switch
+pub fn store_uninstall(store_dir: text, pkg_id: text, keep_data: bool) -> Result<(), text>:
+    val id = validate_descriptor_id(pkg_id, "pkg_id")?
+    val root = _resolve_store_dir(store_dir)
+    val pkg_root = _pkg_root(root, id)
+    if not is_dir(pkg_root):
+        return Err("Package '{id}' is not installed in store")
+    if keep_data:
+        val rpath = _receipt_path(root, id)
+        if file_exists(rpath):
+            file_atomic_write_text_durable(rpath + ".uninstalled", file_read(rpath))?
+    if not dir_remove_all(pkg_root):
+        return Err("Failed to remove package store directory: {pkg_root}")
+    Ok(())
+
+export SPM_STORE_RECEIPT_SCHEMA
+export StoreInstallReceipt, StorePackageStatus
+export default_store_dir
+export store_init, store_register_descriptor, store_load_registered_catalog, store_merged_catalog
+export store_search, store_info, store_receipt_to_json, store_receipt_to_sdn
+export store_install_files, store_install_from_source
+export store_verify, store_status, store_list_installed
+export store_rollback, store_gc, store_recover, store_uninstall

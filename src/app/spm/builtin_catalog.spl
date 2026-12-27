@@ -1,0 +1,275 @@
+# reason: Catalog lookup/match exposes boolean match predicate and catalog descriptor projection
+#![allow(primitive_api)]
+# Built-in First-Party Ecosystem Install Catalog.
+#
+# Mirrors config/spm/install_catalog.sdn so search, AppStore, and store installs
+# work identically in offline/standalone binaries without requiring cwd to be the
+# repository root.
+
+use app.spm.install_descriptor.{
+    DaemonInstallSpec,
+    InstallPackageKind,
+    SpmInstallDescriptor,
+    WebServerMountSpec,
+    make_basic_descriptor
+}
+use std.common.string_core.{str_to_lower}
+
+val _REPO: text = "https://github.com/ormastes/simple"
+val _VER: text = "1.0.0-rc.1"
+
+fn _entry(
+    id: text,
+    kind: InstallPackageKind,
+    entry_path: text,
+    source_path: text,
+    category: text,
+    display_name: text,
+    summary: text,
+    tags: [text],
+    repo: text,
+    hint: text
+) -> SpmInstallDescriptor:
+    make_basic_descriptor(
+        id, _VER, kind, entry_path, source_path, "rc",
+        display_name, summary, category, tags, repo, "Apache-2.0", hint
+    )
+
+fn _web_entry(
+    id: text,
+    entry_path: text,
+    source_path: text,
+    display_name: text,
+    summary: text,
+    site_id: text,
+    prefix: text,
+    port: i64,
+    mount_kind: text
+) -> SpmInstallDescriptor:
+    var d = _entry(
+        id, InstallPackageKind.WebServer, entry_path, source_path,
+        "web", display_name, summary, ["web", "server", "http"], _REPO,
+        "spm store install {id} --web-mount"
+    )
+    d.has_web_server = true
+    d.web_server = WebServerMountSpec(
+        site_id: site_id,
+        host: "localhost",
+        path_prefix: prefix,
+        mount_kind: mount_kind,
+        upstream_port: port,
+        static_root: "",
+        health_path: "/health",
+        tls_enabled: false
+    )
+    d
+
+fn _daemon_entry(
+    id: text,
+    kind: InstallPackageKind,
+    entry_path: text,
+    source_path: text,
+    category: text,
+    display_name: text,
+    summary: text,
+    service_name: text,
+    args: [text],
+    probe: text
+) -> SpmInstallDescriptor:
+    var d = _entry(
+        id, kind, entry_path, source_path,
+        category, display_name, summary, [category, "service"], _REPO,
+        "spm store install {id} --daemon"
+    )
+    d.has_daemon = true
+    d.daemon = DaemonInstallSpec(
+        service_name: service_name,
+        args: args,
+        health_probe: probe,
+        stop_timeout_ms: 10000,
+        start_policy: "manual"
+    )
+    d
+
+pub fn builtin_catalog_entries() -> [SpmInstallDescriptor]:
+    [
+        # Web servers (6)
+        _web_entry("simple-web-server", "src/app/simple_web_server/main.spl", "src/app/simple_web_server",
+            "Simple Web Server", "Hosted HTTP/SSR web server with site mounts and TLS support",
+            "simple-web-server", "/", 8080, "ssr"),
+        _web_entry("simple-portal", "src/app/simple_portal/main.spl", "src/app/simple_portal",
+            "Simple Portal", "Package portal and AppStore web frontend",
+            "simple-portal", "/portal", 4040, "proxy"),
+        _web_entry("simple-portal-static", "src/app/portal/server.spl", "src/app/portal",
+            "Simple Portal Static", "Portal AppStore and management API routes host",
+            "simple-portal-static", "/appstore", 4041, "proxy"),
+        _web_entry("web-dashboard", "src/app/web_dashboard/server.spl", "src/app/web_dashboard",
+            "Web Dashboard", "Terminal-facing local web dashboard",
+            "web-dashboard", "/dashboard", 8082, "proxy"),
+        _web_entry("enterprise-store-app", "src/app/enterprise_store_app/main.spl", "src/app/enterprise_store_app",
+            "Enterprise Store App", "Hosted enterprise catalog and storefront application",
+            "enterprise-store-app", "/store", 8083, "proxy"),
+        _web_entry("web-stack-sample", "src/app/web_stack_sample/app.spl", "src/app/web_stack_sample",
+            "Web Stack Sample", "Reference HTTP acceptance fixture web application",
+            "web-stack-sample", "/sample", 8084, "proxy"),
+
+        # Servers & daemons (15)
+        _entry("mail-server", InstallPackageKind.Server, "src/app/mail_server/spool_admission_v1.spl", "src/app/mail_server",
+            "server", "Mail Server", "Mail spool admission and queueing backend", ["mail", "server"], _REPO, "spm store install mail-server"),
+        _daemon_entry("redis-server", InstallPackageKind.Server, "src/app/redis_server/main.spl", "src/app/redis_server",
+            "server", "Redis Server", "RESP-compatible in-memory key-value server on loopback 6399", "simple-redis", [], "tcp://127.0.0.1:6399"),
+        _daemon_entry("postgres-mimic-server", InstallPackageKind.Server, "src/app/postgres_mimic_server/main.spl", "src/app/postgres_mimic_server",
+            "server", "Postgres Mimic Server", "Line and PostgreSQL wire-compatible server", "simple-postgres-mimic", [], "tcp://127.0.0.1:5432"),
+        _daemon_entry("slang-server", InstallPackageKind.Server, "src/app/slang_server/main.spl", "src/app/slang_server",
+            "server", "Slang Server", "Local LLM inference server endpoint", "simple-slang", [], "http://127.0.0.1:8721/health"),
+        _daemon_entry("ftpd", InstallPackageKind.Daemon, "src/app/ftpd/main.spl", "src/app/ftpd",
+            "daemon", "FTP Daemon", "Isolated legacy FTP server daemon", "simple-ftpd", [], "local-ipc-ready"),
+        _daemon_entry("ssecd", InstallPackageKind.Daemon, "src/app/ssecd/main.spl", "src/app/ssecd",
+            "daemon", "Security Daemon", "Private local security policy daemon", "simple-ssecd", [], "local-ipc-ready"),
+        _daemon_entry("ssod", InstallPackageKind.Daemon, "src/app/ssod/main.spl", "src/app/ssod",
+            "daemon", "SSO Daemon", "Restricted local single sign-on identity daemon", "simple-ssod", [], "local-ipc-ready"),
+        _daemon_entry("toolingd", InstallPackageKind.Daemon, "src/app/toolingd/main.spl", "src/app/toolingd",
+            "daemon", "Tooling Daemon", "Local tooling coordination daemon", "simple-toolingd", [], "local-ipc-ready"),
+        _daemon_entry("cache-daemon", InstallPackageKind.Daemon, "src/app/cache_daemon/main.spl", "src/app/cache_daemon",
+            "daemon", "Cache Daemon", "Per-user semantic build cache authority", "simple-cache-daemon", [], "local-ipc-ready"),
+        _daemon_entry("task-daemon", InstallPackageKind.Daemon, "src/app/task_daemon/main.spl", "src/app/task_daemon",
+            "daemon", "Task Daemon", "Background task execution control daemon", "simple-task-daemon", [], "local-ipc-ready"),
+        _daemon_entry("test-daemon", InstallPackageKind.Daemon, "src/app/test_daemon/main.spl", "src/app/test_daemon",
+            "daemon", "Test Daemon", "Persistent SSpec test runner daemon", "simple-test-daemon", [], "local-ipc-ready"),
+        _daemon_entry("sj-daemon", InstallPackageKind.Daemon, "src/app/sj_daemon/main.spl", "src/app/sj_daemon",
+            "daemon", "SJ Daemon", "Repository-scoped SJ VCS daemon", "simple-sj-daemon", [], "local-ipc-ready"),
+        _daemon_entry("debug-daemon", InstallPackageKind.Daemon, "src/app/daemon/main.spl", "src/app/daemon",
+            "daemon", "Debug Daemon", "Debug broker selection and session daemon", "simple-debug-daemon", [], "local-ipc-ready"),
+        _entry("mcp-server", InstallPackageKind.Server, "src/app/mcp/main.spl", "src/app/mcp",
+            "tool", "Simple MCP Server", "Model Context Protocol server for Simple workspaces", ["mcp", "tool", "server"], _REPO, "spm install mcp"),
+        _entry("lsp-mcp-server", InstallPackageKind.Server, "src/app/simple_lsp_mcp/main.spl", "src/app/simple_lsp_mcp",
+            "tool", "Simple LSP MCP Server", "LSP-backed Model Context Protocol bridge server", ["lsp", "mcp", "tool"], _REPO, "spm install lsp-mcp"),
+
+        # Apps (9)
+        _entry("spm", InstallPackageKind.App, "src/app/spm/main.spl", "src/app/spm",
+            "tool", "Simple Package Manager", "Unified package, store, daemon, web-mount, and AppStore CLI", ["spm", "cli", "package"], _REPO, "spm store install spm"),
+        _entry("dashboard", InstallPackageKind.App, "src/app/dashboard/main.spl", "src/app/dashboard",
+            "app", "Simple Dashboard", "Project status and build telemetry dashboard app", ["app", "dashboard"], _REPO, "spm store install dashboard"),
+        _entry("terminal", InstallPackageKind.App, "src/app/terminal/main.spl", "src/app/terminal",
+            "app", "Simple Terminal", "Pure-Simple terminal emulator application", ["app", "terminal", "tui"], _REPO, "spm store install terminal"),
+        _entry("svim", InstallPackageKind.App, "src/app/svim/main.spl", "src/app/svim",
+            "app", "Simple Vim", "Modal terminal text editor written in Simple", ["app", "editor"], _REPO, "spm store install svim"),
+        _entry("play", InstallPackageKind.App, "src/app/play/main.spl", "src/app/play",
+            "app", "Simple Play", "Interactive Simple sandbox and window runner", ["app", "sandbox"], _REPO, "spm store install play"),
+        _entry("ui-showcase", InstallPackageKind.App, "src/app/ui_showcase/main.spl", "src/app/ui_showcase",
+            "app", "UI Showcase", "Pure-Simple UI component showcase application", ["app", "ui", "gui"], _REPO, "spm store install ui-showcase"),
+        _entry("wm-showcase", InstallPackageKind.App, "src/app/wm_showcase/main.spl", "src/app/wm_showcase",
+            "app", "WM Showcase", "Simple window manager demo and visual showcase", ["app", "wm", "gui"], _REPO, "spm store install wm-showcase"),
+        _entry("game-suite", InstallPackageKind.App, "src/app/game_suite/main.spl", "src/app/game_suite",
+            "app", "Game Suite", "Collection of pure-Simple games and rendering demos", ["app", "game"], _REPO, "spm store install game-suite"),
+        _entry("notebook", InstallPackageKind.App, "src/app/notebook/main.spl", "src/app/notebook",
+            "app", "Simple Notebook", "Interactive computational notebook application", ["app", "notebook"], _REPO, "spm store install notebook"),
+
+        # Library packs (24, aligned with src/lib/unit_manifests/*/simple.sdn)
+        _entry("std-core", InstallPackageKind.Lib, "", "src/lib/unit_manifests/core",
+            "lib", "std-core", "Core Simple standard library primitives and collections", ["lib", "stdlib"], _REPO, "spm install libs"),
+        _entry("std-http", InstallPackageKind.Lib, "", "src/lib/unit_manifests/http",
+            "lib", "std-http", "HTTP/1.1, HTTP/2, HTTP/3, and web protocol helpers", ["lib", "http"], _REPO, "spm install libs"),
+        _entry("std-net", InstallPackageKind.Lib, "", "src/lib/unit_manifests/net",
+            "lib", "std-net", "Networking abstractions and protocol codecs", ["lib", "net"], _REPO, "spm install libs"),
+        _entry("std-net-io", InstallPackageKind.Lib, "", "src/lib/unit_manifests/net-io",
+            "lib", "std-net-io", "Socket and asynchronous network I/O primitives", ["lib", "net", "io"], _REPO, "spm install libs"),
+        _entry("std-crypto", InstallPackageKind.Lib, "", "src/lib/unit_manifests/crypto",
+            "lib", "std-crypto", "SHA-256, Ed25519, AEAD, and TLS cryptographic primitives", ["lib", "crypto"], _REPO, "spm install libs"),
+        _entry("std-security", InstallPackageKind.Lib, "", "src/lib/unit_manifests/security",
+            "lib", "std-security", "Sandboxing, policy checks, and capability guards", ["lib", "security"], _REPO, "spm install libs"),
+        _entry("std-database-sql", InstallPackageKind.Lib, "", "src/lib/unit_manifests/database-sql",
+            "lib", "std-database-sql", "Pure-Simple SQL query and database engine library", ["lib", "database", "sql"], _REPO, "spm install libs"),
+        _entry("std-database-store", InstallPackageKind.Lib, "", "src/lib/unit_manifests/database-store",
+            "lib", "std-database-store", "Durable key-value and atomic SDN database store", ["lib", "database", "store"], _REPO, "spm install libs"),
+        _entry("std-package", InstallPackageKind.Lib, "", "src/lib/unit_manifests/package",
+            "lib", "std-package", "Durable package store, safe extraction, and lockfile library", ["lib", "package"], _REPO, "spm install libs"),
+        _entry("std-orchestration", InstallPackageKind.Lib, "", "src/lib/unit_manifests/orchestration",
+            "lib", "std-orchestration", "Orchestrator runtime, scheduling, and provisioning library", ["lib", "orchestration"], _REPO, "spm install libs"),
+        _entry("std-orch-contracts", InstallPackageKind.Lib, "", "src/lib/unit_manifests/orch-contracts",
+            "lib", "std-orch-contracts", "Shared orchestration and netboot wire contracts", ["lib", "orchestration", "contracts"], _REPO, "spm install libs"),
+        _entry("std-ui-toolkit", InstallPackageKind.Lib, "", "src/lib/unit_manifests/ui-toolkit",
+            "lib", "std-ui-toolkit", "Pure-Simple cross-platform UI widget toolkit", ["lib", "ui"], _REPO, "spm install libs"),
+        _entry("std-ui-shell", InstallPackageKind.Lib, "", "src/lib/unit_manifests/ui-shell",
+            "lib", "std-ui-shell", "Desktop, TUI, and window shell integration", ["lib", "ui", "shell"], _REPO, "spm install libs"),
+        _entry("std-render2d", InstallPackageKind.Lib, "", "src/lib/unit_manifests/render2d",
+            "lib", "std-render2d", "2D canvas, text shaping, and vector rendering", ["lib", "render2d"], _REPO, "spm install libs"),
+        _entry("std-render3d", InstallPackageKind.Lib, "", "src/lib/unit_manifests/render3d",
+            "lib", "std-render3d", "3D scene graph and mesh rendering library", ["lib", "render3d"], _REPO, "spm install libs"),
+        _entry("std-gpu", InstallPackageKind.Lib, "", "src/lib/unit_manifests/gpu",
+            "lib", "std-gpu", "GPU compute and graphics device abstraction", ["lib", "gpu"], _REPO, "spm install libs"),
+        _entry("std-ml", InstallPackageKind.Lib, "", "src/lib/unit_manifests/ml",
+            "lib", "std-ml", "Tensor math and machine learning library", ["lib", "ml"], _REPO, "spm install libs"),
+        _entry("std-mcp", InstallPackageKind.Lib, "", "src/lib/unit_manifests/mcp",
+            "lib", "std-mcp", "Model Context Protocol types and transport helpers", ["lib", "mcp"], _REPO, "spm install libs"),
+        _entry("std-container", InstallPackageKind.Lib, "", "src/lib/unit_manifests/container",
+            "lib", "std-container", "Container runtime and service registry library", ["lib", "container"], _REPO, "spm install libs"),
+        _entry("std-async", InstallPackageKind.Lib, "", "src/lib/unit_manifests/async",
+            "lib", "std-async", "Async runtime, tasks, channels, and timers", ["lib", "async"], _REPO, "spm install libs"),
+        _entry("std-sosix", InstallPackageKind.Lib, "", "src/lib/unit_manifests/sosix",
+            "lib", "std-sosix", "Portable SOSIX OS abstraction layer", ["lib", "sosix"], _REPO, "spm install libs"),
+        _entry("std-enterprise", InstallPackageKind.Lib, "", "src/lib/unit_manifests/enterprise",
+            "lib", "std-enterprise", "Enterprise domain models and service helpers", ["lib", "enterprise"], _REPO, "spm install libs"),
+        _entry("std-auth", InstallPackageKind.Lib, "", "src/lib/unit_manifests/auth",
+            "lib", "std-auth", "Authentication, sessions, and token verification", ["lib", "auth"], _REPO, "spm install libs"),
+        _entry("std-messaging", InstallPackageKind.Lib, "", "src/lib/unit_manifests/messaging",
+            "lib", "std-messaging", "Messaging rooms, queues, and delivery receipts", ["lib", "messaging"], _REPO, "spm install libs"),
+
+        # External split-repo appstore listings (10)
+        _entry("simple-caret-suite", InstallPackageKind.AppStore, "", "",
+            "ecosystem", "Simple Caret Suite", "Caret, SCV gateway, DevHub, and Dev Server split suite",
+            ["ecosystem", "caret", "split-repo"], "https://github.com/ormastes/simple-caret-suite", "spm install simple-caret-suite"),
+        _entry("simple-orchestrator", InstallPackageKind.AppStore, "", "",
+            "ecosystem", "Simple Orchestrator", "Fleet orchestration and netboot provisioning suite",
+            ["ecosystem", "orchestrator", "split-repo"], "https://github.com/ormastes/simple-caret-suite", "spm install orchestrator"),
+        _entry("simple-browser", InstallPackageKind.AppStore, "", "",
+            "ecosystem", "Simple Browser", "Pure-Simple browser with Ego automation",
+            ["ecosystem", "browser", "split-repo"], "https://github.com/ormastes/simple-browser", "spm install simple-browser"),
+        _entry("simple-ide", InstallPackageKind.AppStore, "", "",
+            "ecosystem", "Simple IDE", "Integrated development environment and office suite",
+            ["ecosystem", "ide", "split-repo"], "https://github.com/ormastes/simple-ide", "spm install simple-ide"),
+        _entry("simple-os", InstallPackageKind.AppStore, "", "",
+            "ecosystem", "SimpleOS", "Pure-Simple operating system kernel and target kit",
+            ["ecosystem", "os", "split-repo"], "https://github.com/ormastes/simple-os", "spm install simple-os"),
+        _entry("simple-restaurant", InstallPackageKind.AppStore, "", "",
+            "ecosystem", "Simple Restaurant", "Restaurant and storefront web application",
+            ["ecosystem", "app", "split-repo"], "https://github.com/ormastes/simple-restaurant", "spm install simple-restaurant"),
+        _entry("simple-payment", InstallPackageKind.AppStore, "", "",
+            "ecosystem", "Simple Payment", "Payment gateway interface library",
+            ["ecosystem", "lib", "split-repo"], "https://github.com/ormastes/simple-payment", "spm install simple-payment"),
+        _entry("simple-erp", InstallPackageKind.AppStore, "", "",
+            "ecosystem", "Simple ERP", "Enterprise resource planning business suite",
+            ["ecosystem", "erp", "split-repo"], "https://github.com/ormastes/simple-erp", "spm install simple-erp"),
+        _entry("simple.nvim", InstallPackageKind.Plugin, "", "",
+            "ecosystem", "simple.nvim", "Neovim plugin for Simple language tooling",
+            ["ecosystem", "plugin", "neovim"], "https://github.com/ormastes/simple.nvim", "spm install simple.nvim"),
+        _entry("simple-media-editor", InstallPackageKind.AppStore, "", "",
+            "ecosystem", "Simple Media Editor", "Layered image, vector, 3D, video, and audio workbench",
+            ["ecosystem", "media", "split-repo"], "https://github.com/ormastes/simple-media-editor", "spm install simple-media-editor")
+    ]
+
+pub fn builtin_catalog_find(pkg_id: text) -> SpmInstallDescriptor?:
+    val needle = str_to_lower(pkg_id.trim())
+    for entry in builtin_catalog_entries():
+        if str_to_lower(entry.pkg_id) == needle:
+            return Some(entry)
+    None
+
+pub fn builtin_catalog_matches(entry: SpmInstallDescriptor, query: text) -> bool:
+    val q = str_to_lower(query.trim())
+    if q == "":
+        return true
+    if str_to_lower(entry.pkg_id).contains(q):
+        return true
+    if str_to_lower(entry.appstore.display_name).contains(q):
+        return true
+    if str_to_lower(entry.appstore.summary).contains(q):
+        return true
+    if str_to_lower(entry.appstore.category).contains(q):
+        return true
+    for tag in entry.appstore.tags:
+        if str_to_lower(tag).contains(q):
+            return true
+    false
+
+export builtin_catalog_entries, builtin_catalog_find, builtin_catalog_matches

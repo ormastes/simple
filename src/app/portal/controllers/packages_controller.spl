@@ -1,104 +1,162 @@
 """
-# Packages Controller
+# Packages & AppStore Controller
 
-Package browsing, search, and detail pages.
-All actions are public (no authentication required).
+Package and AppStore browsing, search, and detail pages wired to the live
+`app.spm.appstore_registry` catalog (built-in ecosystem + local durable store).
+All dynamic values are HTML-escaped via `html_escape_core`.
 """
 
+use app.spm.appstore_registry.{
+    AppStorePage,
+    appstore_catalog_json,
+    appstore_get,
+    appstore_search
+}
+use app.spm.install_descriptor.{SpmInstallDescriptor, install_kind_to_text}
+use app.spm.prerelease_policy.{SpmPrereleaseModeV1}
 use std.common.web.html_escape.{html_escape_core}
 use std.http_server.types.{HttpResponseData}
 use std.web_framework.controller.{
-    ControllerContext, render_page, render_error, render_not_found,
+    ControllerContext, render_page, render_json, render_error, render_not_found,
     get_param, get_param_or, get_param_i64
 }
-use std.web_framework.pagination.{paginator_to_html}
 
 # ============================================================================
 # Actions
 # ============================================================================
 
+fn _effective_mode(ctx: ControllerContext) -> SpmPrereleaseModeV1:
+    val ch = get_param_or(ctx, "channel", "")
+    if ch == "stable":
+        return SpmPrereleaseModeV1.Disallow
+    SpmPrereleaseModeV1.Allow
+
 @public
 fn action_packages_index(ctx: ControllerContext) -> HttpResponseData:
-    """List packages with search and pagination.
-
-    Query params:
-    - q: Search query
-    - page: Page number (default 1)
-    """
+    """List packages with search and bounded pagination."""
     val query = get_param_or(ctx, "q", "")
+    val kind_filter = get_param_or(ctx, "kind", "")
+    val category_filter = get_param_or(ctx, "category", "")
     val page = get_param_i64(ctx, "page")
-    val current_page = if page > 0: page else: 1
+    val per_page = get_param_i64(ctx, "per_page")
+    val store_dir = get_param_or(ctx, "store_dir", "")
+    val result = appstore_search(store_dir, query, kind_filter, category_filter, _effective_mode(ctx), page, per_page)
 
     var data: Dict<text, text> = {}
-    data["title"] = "Packages"
-
-    if query.len() > 0:
-        data["title"] = "Search: {query}"
-        data["search_query"] = query
-
-    # Package listing will be populated via database in production
-    data["packages_html"] = build_packages_list_html(query)
-    data["pagination_html"] = ""
-    data["result_count"] = "0"
+    data["title"] = if query.len() > 0: "Search: {query}" else: "Packages"
+    data["search_query"] = query
+    data["packages_html"] = build_packages_list_html(query, result)
+    data["pagination_html"] = build_pagination_html(result)
+    data["result_count"] = "{result.total}"
 
     render_page(ctx, "src/app/portal/views/packages/index.html", data)
 
 @public
 fn action_packages_show(ctx: ControllerContext) -> HttpResponseData:
-    """Show package detail page.
-
-    Route param: :name (package name)
-    """
+    """Show package detail page from catalog."""
     val name = get_param(ctx, "name")
     if name.len() == 0:
         return render_not_found()
-
-    var data: Dict<text, text> = {}
-    data["title"] = name
-    data["package_name"] = name
-    data["package_description"] = "A Simple language package"
-    data["package_version"] = "0.0.0"
-    data["package_downloads"] = "0"
-    data["package_owner"] = "unknown"
-    data["package_license"] = ""
-    data["package_homepage"] = ""
-    data["package_repository"] = ""
-    data["package_created_at"] = ""
-    data["install_command"] = "simple add {name}"
-    data["readme_html"] = "<p>No README available.</p>"
-    data["versions_html"] = ""
-
-    render_page(ctx, "src/app/portal/views/packages/show.html", data)
+    val store_dir = get_param_or(ctx, "store_dir", "")
+    match appstore_get(store_dir, name):
+        case Some(desc):
+            var data: Dict<text, text> = {}
+            data["title"] = desc.appstore.display_name
+            data["package_name"] = desc.pkg_id
+            data["package_description"] = desc.appstore.summary
+            data["package_version"] = desc.version
+            data["package_downloads"] = "0"
+            data["package_owner"] = "ormastes"
+            data["package_license"] = desc.appstore.license
+            data["package_homepage"] = desc.appstore.repository_url
+            data["package_repository"] = desc.appstore.repository_url
+            data["package_created_at"] = desc.channel
+            data["install_command"] = desc.appstore.install_hint
+            data["readme_html"] = "<p>{html_escape_core(desc.appstore.summary)}</p><p>Kind: <code>{html_escape_core(install_kind_to_text(desc.kind))}</code></p>"
+            data["versions_html"] = "<ul><li>{html_escape_core(desc.version)} ({html_escape_core(desc.channel)})</li></ul>"
+            render_page(ctx, "src/app/portal/views/packages/show.html", data)
+        case None:
+            render_not_found()
 
 @public
 fn action_packages_versions(ctx: ControllerContext) -> HttpResponseData:
-    """Show version history for a package.
-
-    Route param: :name (package name)
-    """
+    """Show version history for a package."""
     val name = get_param(ctx, "name")
     if name.len() == 0:
         return render_not_found()
+    val store_dir = get_param_or(ctx, "store_dir", "")
+    match appstore_get(store_dir, name):
+        case Some(desc):
+            var data: Dict<text, text> = {}
+            data["title"] = "{desc.pkg_id} - Versions"
+            data["package_name"] = desc.pkg_id
+            data["versions_html"] = "<ul><li>{html_escape_core(desc.version)} ({html_escape_core(desc.channel)})</li></ul>"
+            render_page(ctx, "src/app/portal/views/packages/show.html", data)
+        case None:
+            render_not_found()
+
+@public
+fn action_appstore_index(ctx: ControllerContext) -> HttpResponseData:
+    """AppStore HTML catalog page backed by built-in + local store catalog."""
+    val query = get_param_or(ctx, "q", "")
+    val kind_filter = get_param_or(ctx, "kind", "")
+    val category_filter = get_param_or(ctx, "category", "")
+    val page = get_param_i64(ctx, "page")
+    val per_page = get_param_i64(ctx, "per_page")
+    val store_dir = get_param_or(ctx, "store_dir", "")
+    val result = appstore_search(store_dir, query, kind_filter, category_filter, _effective_mode(ctx), page, per_page)
 
     var data: Dict<text, text> = {}
-    data["title"] = "{name} - Versions"
-    data["package_name"] = name
-    data["versions_html"] = "<p>No versions published yet.</p>"
+    data["title"] = "Simple AppStore"
+    data["search_query"] = query
+    data["packages_html"] = build_packages_list_html(query, result)
+    data["pagination_html"] = build_pagination_html(result)
+    data["result_count"] = "{result.total}"
+    render_page(ctx, "src/app/portal/views/packages/index.html", data)
 
-    render_page(ctx, "src/app/portal/views/packages/show.html", data)
+@public
+fn action_api_appstore_catalog(ctx: ControllerContext) -> HttpResponseData:
+    """JSON catalog endpoint `/api/v1/appstore/catalog`."""
+    val query = get_param_or(ctx, "q", "")
+    val kind_filter = get_param_or(ctx, "kind", "")
+    val category_filter = get_param_or(ctx, "category", "")
+    val page = get_param_i64(ctx, "page")
+    val per_page = get_param_i64(ctx, "per_page")
+    val store_dir = get_param_or(ctx, "store_dir", "")
+    val result = appstore_search(store_dir, query, kind_filter, category_filter, _effective_mode(ctx), page, per_page)
+    render_json(appstore_catalog_json(result))
 
 # ============================================================================
 # Helpers
 # ============================================================================
 
-fn build_packages_list_html(query: text) -> text:
-    """Build HTML for the package listing."""
+fn build_packages_list_html(query: text, result: AppStorePage) -> text:
     var parts: [text] = []
     if query.len() > 0:
         parts.push("<div class=\"search-info\">")
         parts.push("  <p>Search results for: <strong>{html_escape_core(query)}</strong></p>")
         parts.push("</div>")
     parts.push("<div class=\"package-list\">")
-    parts.push("  <p class=\"empty-state\">No packages found. Try a different search term.</p>")
+    if result.items.len() == 0:
+        parts.push("  <p class=\"empty-state\">No packages found. Try a different search term.</p>")
+    else:
+        for d in result.items:
+            val id = html_escape_core(d.pkg_id)
+            val title = html_escape_core(d.appstore.display_name)
+            val ver = html_escape_core(d.version)
+            val kind = html_escape_core(install_kind_to_text(d.kind))
+            val summary = html_escape_core(d.appstore.summary)
+            val hint = html_escape_core(d.appstore.install_hint)
+            parts.push("  <article class=\"package-card\" data-kind=\"{kind}\">")
+            parts.push("    <h3><a href=\"/packages/{id}\">{title}</a> <span class=\"version-badge\">v{ver}</span></h3>")
+            parts.push("    <p>{summary}</p>")
+            parts.push("    <code>{hint}</code>")
+            parts.push("  </article>")
     parts.push("</div>")
     parts.join("\n")
+
+fn build_pagination_html(result: AppStorePage) -> text:
+    if result.total <= result.per_page:
+        return ""
+    val pages = (result.total + result.per_page - 1) / result.per_page
+    "<nav class=\"pagination\" aria-label=\"Pages\">Page {result.page} of {pages} ({result.total} items)</nav>"

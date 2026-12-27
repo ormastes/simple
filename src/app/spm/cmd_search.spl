@@ -1,6 +1,13 @@
-# spm search — Search registry for packages
+# spm search — Search durable local store, built-in catalog, and ecosystem repos.
 
 use app.spm.config.{SpmConfig}
+use app.spm.ecosystem_repos.{canonical_ecosystem_repo_ids, resolve_ecosystem_repo}
+use app.spm.install_descriptor.{
+    SpmInstallDescriptor,
+    descriptor_to_json_value,
+    encode_install_descriptor_sdn,
+    install_kind_to_text
+}
 use app.spm.prerelease_policy.{
     SpmPrereleaseModeV1,
     SpmPrereleaseOpV1,
@@ -11,6 +18,9 @@ use app.spm.prerelease_policy.{
 }
 use app.spm.prerelease_policy_store.{load_effective_prerelease_policy_v1}
 use app.spm.registry_client.{PackageInfo}
+use app.spm.store_manager.{default_store_dir, store_info, store_search}
+use std.common.json.value.{JsonValue, json_value_object_from, json_value_serialize}
+use std.common.string_core.{str_to_lower}
 
 fn filter_search_packages(packages: [PackageInfo], include_prerelease: SpmPrereleaseModeV1) -> [PackageInfo]:
     if include_prerelease == SpmPrereleaseModeV1.Allow:
@@ -26,10 +36,41 @@ fn filter_search_packages(packages: [PackageInfo], include_prerelease: SpmPrerel
             case Err(_): ()
     out
 
+pub fn search_catalog_results(
+    store_dir: text,
+    query: text,
+    kind_filter: text,
+    category_filter: text,
+    cli_mode: SpmPrereleaseModeV1
+) -> [SpmInstallDescriptor]:
+    store_search(store_dir, query, kind_filter, category_filter, cli_mode)
+
+fn _format_results_sdn(results: [SpmInstallDescriptor], query: text, channel_label: text) -> text:
+    var lines: [text] = [
+        "query: \"{query}\"",
+        "channel: \"{channel_label}\"",
+        "total: {results.len()}",
+        "results |pkg_id, version, kind, category, display_name, install_hint|"
+    ]
+    for d in results:
+        lines.push("    {d.pkg_id}, {d.version}, {install_kind_to_text(d.kind)}, {d.appstore.category}, \"{d.appstore.display_name}\", \"{d.appstore.install_hint}\"")
+    lines.join("\n")
+
+fn _format_results_json(results: [SpmInstallDescriptor], query: text, channel_label: text) -> text:
+    var arr: [JsonValue] = []
+    for d in results:
+        arr.push(descriptor_to_json_value(d))
+    json_value_serialize(json_value_object_from([
+        ("query", JsonValue.Str(query)),
+        ("channel", JsonValue.Str(channel_label)),
+        ("total", JsonValue.Int(results.len())),
+        ("results", JsonValue.Array(arr))
+    ]))
+
 fn cmd_search(config: SpmConfig, args: [text]):
-    """Search the registry or show package info."""
+    """Search the local store catalog, built-in catalog, and ecosystem repos, or show package info."""
     if args.len() == 0:
-        print "Usage: spm search <query> [--beta|--rc|--prerelease|--no-prerelease]"
+        print "Usage: spm search <query> [--kind=KIND] [--category=CAT] [--store-dir=DIR] [--json] [--beta|--rc|--prerelease|--no-prerelease]"
         return
 
     val parsed = parse_prerelease_cli_override_v1(args)
@@ -44,16 +85,29 @@ fn cmd_search(config: SpmConfig, args: [text]):
             return
 
     var show_info = false
+    var as_json = false
+    var kind_filter = ""
+    var category_filter = ""
+    var store_dir = default_store_dir()
     var query = ""
     var i = 0
     while i < clean_args.len():
-        if clean_args[i] == "--info":
+        val a = clean_args[i]
+        if a == "--info":
             show_info = true
-        elif clean_args[i] == "--help" or clean_args[i] == "-h":
-            print "Usage: spm search <query> [--beta|--rc|--prerelease|--no-prerelease]"
+        elif a == "--json":
+            as_json = true
+        elif a.starts_with("--kind="):
+            kind_filter = a.substring(7)
+        elif a.starts_with("--category="):
+            category_filter = a.substring(11)
+        elif a.starts_with("--store-dir="):
+            store_dir = a.substring(12)
+        elif a == "--help" or a == "-h":
+            print "Usage: spm search <query> [--kind=KIND] [--category=CAT] [--store-dir=DIR] [--json] [--beta|--rc|--prerelease|--no-prerelease]"
             return
         else:
-            query = clean_args[i]
+            query = a
         i = i + 1
 
     if query == "":
@@ -71,13 +125,39 @@ fn cmd_search(config: SpmConfig, args: [text]):
         "stable (beta/rc excluded by default)"
 
     if show_info:
-        print "{query}:"
-        print "  registry: {config.registry_url}/{query}"
-        print "  channel: {channel_label}"
-        print "  (use 'spm install {query}' to install)"
-        return
+        match store_info(store_dir, query):
+            case Some(desc):
+                if as_json:
+                    print json_value_serialize(descriptor_to_json_value(desc))
+                else:
+                    print encode_install_descriptor_sdn(desc)
+                return
+            case None:
+                match resolve_ecosystem_repo(query):
+                    case Some(spec):
+                        print "{spec.id}:"
+                        print "  repository: {spec.git_url}"
+                        print "  branch: {spec.branch}"
+                        print "  description: {spec.description}"
+                        print "  install: spm install {spec.id}"
+                        return
+                    case None:
+                        print "Package '{query}' not found in local store, built-in catalog, or ecosystem repos."
+                        print "  registry: {config.registry_url}/{query}"
+                        return
 
-    print "Searching for '{query}' on {config.registry_url} [{channel_label}]..."
-    print ""
-    print "  (registry search not yet connected)"
-    print "  Try: spm install {query}"
+    val results = search_catalog_results(store_dir, query, kind_filter, category_filter, cli_mode)
+    if as_json:
+        print _format_results_json(results, query, channel_label)
+        return
+    print _format_results_sdn(results, query, channel_label)
+    if results.len() == 0:
+        val q_lower = str_to_lower(query)
+        var eco_hits: [text] = []
+        for id in canonical_ecosystem_repo_ids():
+            if str_to_lower(id).contains(q_lower):
+                eco_hits.push(id)
+        if eco_hits.len() > 0:
+            print "ecosystem_matches: {eco_hits.join(\", \")}"
+        else:
+            print "hint: Try '--rc' to include prerelease catalog entries (channel: {channel_label})."

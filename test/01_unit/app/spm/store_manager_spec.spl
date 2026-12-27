@@ -1,0 +1,85 @@
+use std.spec.{describe, it, expect}
+use app.spm.install_descriptor.{InstallPackageKind, make_basic_descriptor}
+use app.spm.prerelease_policy.{SpmPrereleaseModeV1}
+use app.spm.store_manager.{
+    store_gc,
+    store_info,
+    store_init,
+    store_install_files,
+    store_list_installed,
+    store_recover,
+    store_rollback,
+    store_search,
+    store_status,
+    store_uninstall,
+    store_verify
+}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_exists, secure_temp_dir}
+use std.nogc_sync_mut.package.store.{StoreFileSpec}
+
+fn _bytes(s: text) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < s.byte_len():
+        out.push(s.byte_at(i))
+        i = i + 1
+    out
+
+fn _sample_desc(id: text, ver: text, ch: text) -> app.spm.install_descriptor.SpmInstallDescriptor:
+    make_basic_descriptor(
+        id, ver, InstallPackageKind.App, "main.spl", "src/app/{id}", ch,
+        "Sample {id}", "Durable store test package", "app", ["test"],
+        "https://github.com/ormastes/simple", "Apache-2.0", "spm store install {id}"
+    )
+
+describe "spm store_manager":
+    it "commits generations, writes receipts, verifies, rolls back, GCs, recovers, and uninstalls":
+        val root = secure_temp_dir("/tmp", "spm-store-test-").unwrap()
+        expect(store_init(root).is_ok()).to_be(true)
+        val desc = _sample_desc("demo-app", "1.0.0", "stable")
+
+        val r1 = store_install_files(root, desc, "gen-1", [StoreFileSpec(path: "main.spl", data: _bytes("fn main(): 1\n"))]).unwrap()
+        expect(r1.generation).to_equal("gen-1")
+        expect(r1.changed).to_be(true)
+        expect(file_exists("{root}/packages/demo-app/.simple-spm-store-receipt.sdn")).to_be(true)
+
+        # Unchanged re-commit is a no-op with changed=false
+        val r1b = store_install_files(root, desc, "gen-1", [StoreFileSpec(path: "main.spl", data: _bytes("fn main(): 1\n"))]).unwrap()
+        expect(r1b.changed).to_be(false)
+
+        val r2 = store_install_files(root, desc, "gen-2", [StoreFileSpec(path: "main.spl", data: _bytes("fn main(): 2\n"))]).unwrap()
+        expect(r2.previous).to_equal("gen-1")
+        val r3 = store_install_files(root, desc, "gen-3", [StoreFileSpec(path: "main.spl", data: _bytes("fn main(): 3\n"))]).unwrap()
+        expect(r3.generation).to_equal("gen-3")
+
+        expect(store_verify(root, "demo-app").unwrap().generation).to_equal("gen-3")
+        val st = store_status(root, "demo-app")
+        expect(st.installed).to_be(true)
+        expect(st.verified).to_be(true)
+        expect(store_list_installed(root).len()).to_equal(1)
+
+        # GC drops gen-1 while keeping active gen-3 and rollback gen-2
+        val reclaimed = store_gc(root, "demo-app").unwrap()
+        expect(reclaimed.len()).to_equal(1)
+        expect(reclaimed[0]).to_equal("gen-1")
+
+        # Rollback returns to gen-2
+        expect(store_rollback(root, "demo-app").unwrap()).to_equal("gen-2")
+        expect(store_verify(root, "demo-app").unwrap().generation).to_equal("gen-2")
+
+        # Recover reports no pending cleanly
+        expect(store_recover(root, "demo-app").is_ok()).to_be(true)
+
+        # Search obeys prerelease policy
+        val stable_hits = store_search(root, "demo-app", "app", "", SpmPrereleaseModeV1.Disallow)
+        expect(stable_hits.len()).to_equal(1)
+        val rc_hits_blocked = store_search(root, "simple-web-server", "", "", SpmPrereleaseModeV1.Disallow)
+        expect(rc_hits_blocked.len()).to_equal(0)
+        val rc_hits_allowed = store_search(root, "simple-web-server", "", "", SpmPrereleaseModeV1.Allow)
+        expect(rc_hits_allowed.len()).to_equal(1)
+        expect(store_info(root, "demo-app").is_some()).to_be(true)
+
+        expect(store_uninstall(root, "demo-app", false).is_ok()).to_be(true)
+        expect(store_status(root, "demo-app").installed).to_be(false)
+        dir_remove_all(root)

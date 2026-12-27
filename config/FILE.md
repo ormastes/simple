@@ -39,6 +39,7 @@ Configuration files for build, test, packaging, and tooling.
 | `simple.intensive.sdn` | Intensive test configuration |
 | `simple.test.sdn` | Test configuration |
 | `spipe` | SPipe file-tool and skill enforcement policy registry (`file_tool_policy.sdn`) |
+| `spm` | First-party SPM install catalog (`install_catalog.sdn`) and Plan 1 §4.1 service inventory ledger (`service_inventory_v1.sdn`) |
 | `t32` | TRACE32 configurations |
 | `t32_stm_linux_hidden.t32` | TRACE32 STM configuration |
 | `themes` | Theme definitions |
