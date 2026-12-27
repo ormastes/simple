@@ -1,4 +1,8 @@
 # BUG: a `bool`-declared parameter accepts a non-bool silently — and the JIT corrupts it
+## Fixed 2026-12-27 — verified on rc.86 (Cranelift + LLVM) and release/1.0.0 Rust seed
+
+Verified fixed 2026-12-27 (Wave 3A): rc.86 rejects all 6 negative fixtures with HIR lowering error on both Cranelift and LLVM while building real `bool` calls (`got=1`); fresh release/1.0.0 Rust seed passes `bool_param_literal_admission_spec.spl` (6/6 in interpreter and strict Cranelift JIT) and `bool_param_rejects_non_bool_spec.spl` (7/7).
+
 ## Open 2026-09-16 — needs owner triage
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
