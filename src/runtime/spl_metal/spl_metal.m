@@ -11,6 +11,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
+#include <TargetConditionals.h>
 
 #include <pthread.h>
 #include <stdint.h>
@@ -86,6 +87,7 @@ static int64_t ensure_devices_locked(void) {
     if (!g_initialized || g_devices == nil) {
         @autoreleasepool {
             NSMutableArray<id<MTLDevice>> *list = [NSMutableArray array];
+#if !TARGET_OS_IPHONE
             NSArray<id<MTLDevice>> *all = MTLCopyAllDevices();
             if (all != nil && all.count > 0) {
                 [list addObjectsFromArray:all];
@@ -95,6 +97,12 @@ static int64_t ensure_devices_locked(void) {
                     [list addObject:def];
                 }
             }
+#else
+            id<MTLDevice> def = MTLCreateSystemDefaultDevice();
+            if (def != nil) {
+                [list addObject:def];
+            }
+#endif
             g_devices = [list copy];
             g_initialized = 1;
         }
