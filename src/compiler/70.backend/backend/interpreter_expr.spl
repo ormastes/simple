@@ -52,14 +52,15 @@ fn interp_enum_unit_value(enum_name: text, variant: text, ctx: EvalContext) -> V
                         case HirVariantKind.Struct(_): return None
     None
 
-# True when `name` is bound to a closure in the active frame.
-fn interp_local_closure(name: text, ctx: EvalContext) -> bool:
+# True when `name` is bound to a callable (closure or function value) in the
+# active frame (local variable, function parameter, or lambda parameter).
+fn interp_local_callable(name: text, ctx: EvalContext) -> bool:
     val slot = ctx.env.resolve_scope_index_peek(name)
     if slot < 0:
         return false
     val scope: EnvScope = ctx.env.scopes[slot]
     match scope.vars[name]:
-        case Value.Closure(_): true
+        case Value.Closure(_) | Value.Function(_): true
         case _: false
 
 impl InterpreterBackendImpl:
@@ -596,7 +597,7 @@ impl InterpreterBackendImpl:
                         if tracing:
                             itrace("[EE] Call builtin fast-path name={cname_t}")
                         val special_code = lookup_builtin_or_special_code(cname_t)
-                        if special_code != 0:
+                        if special_code != 0 and not interp_local_callable(cname_t, ctx):
                             val imported = self.alias_target_module(cname_t, cs_sym.id, ctx)
                             val owner = imported ?? ctx.module
                             if val target = self.linked_runtime_alias(cname_t, owner, ctx):
@@ -634,9 +635,10 @@ impl InterpreterBackendImpl:
                         # so behavior is unchanged. Last-writer-wins in the index
                         # matches the old no-break loop.
                         val cf_named_hit = self.resolve_function_by_name(cname_t, ctx)
-                        # A nested function or lambda shadows a module function of
-                        # its name; the call site then holds another symbol.
-                        val shadowed = cf_named_hit.? and cf_named_hit.unwrap().symbol.id != cs_sym.id and interp_local_closure(cname_t, ctx)
+                        # A nested function, lambda, or callable parameter/local
+                        # shadows a module function of its name; the call site
+                        # then holds another symbol.
+                        val shadowed = cf_named_hit.? and cf_named_hit.unwrap().symbol.id != cs_sym.id and interp_local_callable(cname_t, ctx)
                         if cf_named_hit.? and not shadowed:
                             if tracing:
                                 itrace("[EE] Call user-fn fast-path name={cname_t}")
@@ -672,12 +674,14 @@ impl InterpreterBackendImpl:
                         # Struct/class construction (bug doc iteration 21, target
                         # (b)): `P(x: 5)` lowers to a Call whose callee names a
                         # declared struct/class. After builtin + user-fn misses,
-                        # build a Value.Struct from the args.
-                        val struct_result = self.try_construct_struct_typed(cname_t, call_type_args_t, call_args_t, arg_values, ctx, self.constructor_context(call_callee_t, cname_t, ctx))
-                        if struct_result.?:
-                            if tracing:
-                                itrace("[EE] Call struct-construct name={cname_t}")
-                            return struct_result.unwrap()
+                        # build a Value.Struct from the args (unless shadowed by
+                        # a local callable binding in the active frame).
+                        if not interp_local_callable(cname_t, ctx):
+                            val struct_result = self.try_construct_struct_typed(cname_t, call_type_args_t, call_args_t, arg_values, ctx, self.constructor_context(call_callee_t, cname_t, ctx))
+                            if struct_result.?:
+                                if tracing:
+                                    itrace("[EE] Call struct-construct name={cname_t}")
+                                return struct_result.unwrap()
                     case _:
                         pass
                 val fn_value = self.eval_expr(call_callee_t, ctx)?
