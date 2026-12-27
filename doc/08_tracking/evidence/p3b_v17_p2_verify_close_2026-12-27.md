@@ -55,3 +55,19 @@
 | `dict_struct_key_identity_keyed_copied_key_misses_2026-09-13` | 12 | dict_native_shape_differential 6/6 + dict_struct_key_structural_identity 6/6 PASS |
 | `function_argument_types_unchecked_2026-09-01` | 14 | function_argument_types_checked 7/7 + hm_owned_typed_module_v1 7/7 PASS |
 | `iterator_protocol_traits_missing_from_src_lib_2026_12_11` | 10 | associated_binding_lowering 2/2 + associated_equality_calls 5/5 + bounded_iterator 3/3 PASS |
+
+## Batch V27 Open Multi-Spec P2/P3 Verification Closures (11 Open) (2026-12-27, head `4ea5dc7621`)
+
+| Bug ID | Executed | Verification Result |
+|---|---:|---|
+| `cuda_session_unconfirmed_retirement_owner_2026-12-22` | 26 | cuda_session_contract 20/20 + cuda_session_retirement_owner 6/6 PASS |
+| `nil_return_non_optional_deferred_2026-10-31` | 44 | nil_return_non_optional_rule 16/16 + app_registry 26/26 + socks5_domain_text 2/2 PASS |
+| `seed_push_tail_and_byval_aliases_2026-12-13` | 4 | seed_push_tail_and_byval_aliases_reproducer 2/2 + prevention 2/2 PASS |
+| `simple_compiler_lib_test_build_memory_2026-12-11` | 3 | seed_compiler_lib_test_build_memory_spec 1/1 + prevention 2/2 PASS |
+| `smf_interpret_cache_never_admits_default_writer_rows_2026-12-12` | 20 | smf_cached_load_failure_fallback 5/5 + smf_generate_and_record_real_compile 3/3 + smf_interpret_cache_default_writer_admit 12/12 PASS |
+| `stale_snapshot_clobber_4edef8fab8e_2026-08-26` | 11 | optimize_args 6/6 + process_stdout_capture 5/5 PASS |
+| `supervised_builder_unwired_and_no_peak_rss_2026-08-17` | 11 | supervised_build_outcome_class_guard 5/5 + peak_rss 2/2 + survives_worker_death 4/4 PASS |
+| `undeclared_imported_symbols_census` | 15 | undeclared_imported_symbol_type_enforcement 5/5 + diagnostic 4/4 + undeclared_imported_symbols 6/6 PASS |
+| `unresolved_type_declared_nowhere_family_2026-08-01` | 13 | llvm_unit_param_erasure 6/6 + seed_parity_cross_module_struct_fallback 3/3 + unresolved_type_list_generic_prevention 4/4 PASS |
+| `verification_layer_orphans_and_dangling_refs_2026-08-02` | 9 | legacy_ui_examples 3/3 + native_object_identity_publication_v1 6/6 PASS |
+| `vhdl_backend_specs_eight_failures_after_mirstatic_field_2026-12-22` | 33 | vhdl_design_catalog 24/24 + vhdl_hardware_call_lowering_contract 9/9 PASS |
