@@ -141,10 +141,16 @@ See [phase3_phase4_shared_build.md](phase3_phase4_shared_build.md) for complete 
   by `test/01_unit/compiler/driver/native_file_worker_v1_spec.spl`. Applies to
   unconfigured standalone `native-build` invocations (whereas `build-phase3-phase4.sh`
   defaults to `--compile-mode=file` / `SIMPLE_FILE_WORKERS=1`; phased HIR/MIR/OBJ requires explicit `SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1`).
-- **Opt-outs (explicit, per invocation only):** `SIMPLE_FILE_WORKERS=0`
-  (two-pass HIR-shard then MIR-shard route), `SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1`
-  (whole-program single-object route), `SIMPLE_MIR_SHARDING=0` (disables the
-  pool and MIR sharding).
+- **Phased HIR/MIR/OBJ Forbidden Without User Approval (Pure-Simple & Rust Seed):**
+  Both the pure-Simple driver (`native_build_phased_route_debug_gate_v1`) and the
+  Rust seed (`seed_phased_route_debug_gate` in `src/compiler_rust/driver/src/cli/native_build.rs`)
+  enforce `src -> obj` (`file -> obj`, `SIMPLE_FILE_WORKERS=1`) and refuse
+  `--build-mode=phased`, `--compile-mode=shard`, `SIMPLE_HIR_SHARDING=1`,
+  `SIMPLE_MIR_SHARDING=1`, `SIMPLE_MIR_SHARD_COUNT`, or unguarded `SIMPLE_FILE_WORKERS=0`
+  unless explicitly approved by the user with `SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1`.
+  Direct single-unit `cc1` emit (no pools) requires all three flags set explicitly to `0`
+  (`SIMPLE_FILE_WORKERS=0 SIMPLE_HIR_SHARDING=0 SIMPLE_MIR_SHARDING=0`).
+  `SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1` remains an explicit single-process opt-out.
 - **Deprecated `--parse-sharding=1` CLI option:** Replaces the removed `SIMPLE_PARSE_SHARDING` env variable as a debug-only flag (`--parse-sharding=1` / `--no-parse-sharding`). Other shard knobs (`SIMPLE_HIR_SHARDING`, `SIMPLE_MIR_SHARD_COUNT`, `SIMPLE_MIR_SHARD_WORKER_KB`, `SIMPLE_HIR_SHARD_WORKER_KB`, `SIMPLE_FILE_FIBERS`) are internal/debug overrides only.
 - **Rule: never change a shared default to suit one build.** No config file,
   script-global env default, or constant flip. A launcher that needs a
@@ -154,8 +160,9 @@ See [phase3_phase4_shared_build.md](phase3_phase4_shared_build.md) for complete 
 - **Tracked Stage 3 route:** `bootstrap_select_stage3_file_workers` in
   `scripts/bootstrap/bootstrap-jobs.shs` checks non-empty `SIMPLE_FILE_WORKERS`,
   then host config, then `config/bootstrap.sdn`, then leaves the choice to the
-  compiler. The tracked value is `1` (per-file). Set `SIMPLE_FILE_WORKERS=0`
-  to select the two-pass route for a single native Stage 3 invocation.
+  compiler. The tracked value is `1` (per-file `src -> obj`). Do **not** set
+  `SIMPLE_FILE_WORKERS=0` for the phased HIR/MIR route unless the user explicitly
+  approves debugging a phased-only bug with `SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1`.
 - **Gap (not yet default):** per-package/per-layer library archives
   (`.a`) linked into the binary. Today the pool's per-module objects are
   linked from the sealed ledger in one link; package archives exist only on
@@ -298,10 +305,13 @@ Policy lives in `scripts/bootstrap/lib/product-frontend-policy.shs` and
 | `SIMPLE_HIR_WORKER_SKELETON` | Opt-in (`=1`): HIR workers build surfaces from the module skeleton (#4473) |
 | `SIMPLE_MIR_SHARDING` / `SIMPLE_FRONTEND_CACHE` | Stage 3 pass-throughs (unset \| `0` \| `1`, else refused) in `resume-stage3-from-admitted.sh` and `bootstrap-from-scratch.sh`; hashed into the args receipt and transcribed. Unset = pinned argv (sharding absent, frontend cache `1`) |
 
-**Windows Stage 3 shard-worker AV workaround (W24/W27, 2026-11-23).** MIR shard
-workers AV (`0xC0000005`, `claimed=0`) when they read back warm `.fpc`
-frontend parse-cache entries. Run the canonical resume lane with
-`SIMPLE_MIR_SHARDING=1 SIMPLE_FRONTEND_CACHE=0` exported: workers parse cold,
+**Windows Stage 3 warm `.fpc` AV workaround (W24/W27, 2026-11-23; updated 2026-12-27).**
+Workers AV (`0xC0000005`, `claimed=0`) when they read back warm `.fpc`
+frontend parse-cache entries. Use `SIMPLE_FRONTEND_CACHE=0` (configured as
+`frontend_cache: off` in `config/host/DESKTOP-VMF96U6.sdn`) on the default
+`src -> obj` (`SIMPLE_FILE_WORKERS=1`) route. The historical `SIMPLE_MIR_SHARDING=1`
+phased-route workaround is deprecated and refused without explicit user approval
+(`SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1`). Historically workers parsed cold,
 codegen, and exit per shard (verified 9/9 shards, 1612/1613 modules). This is a
 scoped workaround; the `.fpc` read-back root cause is OPEN
 (`doc/08_tracking/bug/stage3_surface_build_av_items_spl_warm_frontend_cache_2026-11-22.md`;
@@ -462,7 +472,7 @@ leaders (#4441), and #4525, which makes per-module lowering the standalone drive
   single constant `NATIVE_PER_FILE_PIPELINE_DEFAULT_V1` in
   `src/compiler/80.driver/driver_build/native_file_worker_v1.spl` (now
   `"1"`). Unset or `SIMPLE_FILE_WORKERS=1` selects the per-file `src → obj` pool;
-  `SIMPLE_FILE_WORKERS=0` opts out, and
+  `SIMPLE_FILE_WORKERS=0` is refused without `SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1` (unless paired with `SIMPLE_HIR_SHARDING=0 SIMPLE_MIR_SHARDING=0` for direct single-unit emit), and
   `SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1` keeps the whole-program route. The Stage 3
   scripts pass the knob through when set (exactly `0` or `1`, anything else
   is refused) and hash it into the Stage 3 args receipt; unset adds nothing,

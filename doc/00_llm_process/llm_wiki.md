@@ -69,10 +69,12 @@ admission.
   Pass `--from-seed` / `--cold-bootstrap` (or `--full-bootstrap` in CI) ONLY when
   intentionally rebuilding Phase 1 & Phase 2 from the Rust seed; pass `--skip-seed`
   to require an existing Phase 3+ compiler without seed fallback.
-- **Compile mode & `(platform, cpu)` link policy:** `--compile-mode=shard` is
-  **DEFAULT** in `build-phase3-phase4.sh` (`SIMPLE_FILE_WORKERS=0`,
-  `SIMPLE_HIR_SHARDING=1`, `SIMPLE_MIR_SHARDING=1`); `--compile-mode=file`
-  (`SIMPLE_FILE_WORKERS=1`) is optional. `scripts/bootstrap/stage3-native-host-link-policy.{sdn,shs}`
+- **Compile mode & `(platform, cpu)` link policy:** `--compile-mode=file`
+  (`src -> obj`, `SIMPLE_FILE_WORKERS=1`) is **DEFAULT and mandatory** everywhere
+  (pure-Simple AND Rust seed via `seed_phased_route_debug_gate`). Phased HIR/MIR/OBJ
+  (`--build-mode=phased`, `--compile-mode=shard`, `SIMPLE_HIR_SHARDING=1`,
+  `SIMPLE_MIR_SHARDING=1`, `SIMPLE_MIR_SHARD_COUNT`, or unguarded `SIMPLE_FILE_WORKERS=0`)
+  is **forbidden unless explicitly approved by the user** with `SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1`. `scripts/bootstrap/stage3-native-host-link-policy.{sdn,shs}`
   enforces mandatory **`native_host_match`** (`target (platform, cpu) == host (os, arch)`),
   minimizing `simple` to link **only** thin entry + `(platform, cpu)` static
   primitive archive (`libsimple-primitive-<platform>-<cpu>.a`) + dead-stripped

@@ -381,7 +381,7 @@ admit Stage 4, build the render carrier, or prove 8K execution.
 
 ## Default build mode (2026-11-04)
 
-- Default build mode (user policy 2026-11-04): unset `SIMPLE_FILE_WORKERS` resolves to `NATIVE_PER_FILE_PIPELINE_DEFAULT_V1 = "1"` (`native_file_worker_v1.spl`): file-based src → obj, one process per file (parse → HIR → MIR → obj), then link. Supersedes the 2026-10-26 opt-in. Opt-outs are per invocation only: `SIMPLE_FILE_WORKERS=0` (two-pass shard route), `SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1` (whole-program route), `SIMPLE_MIR_SHARDING=0`. Never flip a shared default (config, script-global env, constant) to suit one build; pass the option at the call site with a why-comment. Gap: per-package library archives are not yet the default link input. Runtime proof pending a stage3 binary: `sh scripts/check/check-per-file-overlap-receipt.shs <receipt dir>`. See `doc/07_guide/tooling/bootstrap_options.md` § Default build mode.
+- Default build mode (user policy 2026-11-04): unset `SIMPLE_FILE_WORKERS` resolves to `NATIVE_PER_FILE_PIPELINE_DEFAULT_V1 = "1"` (`native_file_worker_v1.spl`): file-based src → obj, one process per file (parse → HIR → MIR → obj), then link. Supersedes the 2026-10-26 opt-in. Phased HIR/MIR/OBJ (`--build-mode=phased`, `--compile-mode=shard`, `SIMPLE_HIR_SHARDING=1`, `SIMPLE_MIR_SHARDING=1`, `SIMPLE_MIR_SHARD_COUNT`, or unguarded `SIMPLE_FILE_WORKERS=0`) is **forbidden on both pure-Simple and Rust seed unless explicitly approved by the user** with `SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1`. Direct single-unit `cc1` emit (no shard pools) requires `SIMPLE_FILE_WORKERS=0 SIMPLE_HIR_SHARDING=0 SIMPLE_MIR_SHARDING=0`. `SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1` is an explicit single-process opt-out. Never flip a shared default (config, script-global env, constant) to suit one build; pass the option at the call site with a why-comment. Gap: per-package library archives are not yet the default link input. Runtime proof pending a stage3 binary: `sh scripts/check/check-per-file-overlap-receipt.shs <receipt dir>`. See `doc/07_guide/tooling/bootstrap_options.md` § Default build mode.
 
 ## Single-file `compile` is an AOT input (2026-11-14)
 
@@ -500,7 +500,7 @@ A HIR pool worker's peak is a per-module spike, not a slope: it sits at a floor 
 - Single-worker replay recipe: stop a full-CLI capture run after a few HIR terminals, reuse its `hirchild.*.{cmdline,environ}`, ledger snapshot and HOME (the package index snapshot lives in `$HOME/.cache/simple`), pre-publish foreign claim+terminal rows for every inventory path but the targets, empty HIR cache. The closure request identity binds the binary: capture once per binary.
 - A pool worker's relayed stdout is capped at 1 MiB, so per-module phase marks never reach the coordinator log; read them from a replay.
 - HIR cache entries differ between two runs by lane and frontend exe (line 1 header, line 2 checksum, line 4 parser binding = sha256 over the header). Compare with those three lines removed.
-- On `cc69c198833` the default `--entry-closure` route (unified file-worker pool) fails before HIR with `file not found: --target`; measure the HIR pool with `SIMPLE_FILE_WORKERS=0`.
+- Historical note (`cc69c198833`): the default `--entry-closure` route once failed before HIR with `file not found: --target`; do **not** pass `SIMPLE_FILE_WORKERS=0` for phased HIR/MIR without explicit user approval (`SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1`).
 - Record: `doc/08_tracking/bug/hir_pool_worker_store_stacked_on_lowering_scope_2026-12-09.md`.
 
 ## HIR loop scratch leaves (2026-12-07)
