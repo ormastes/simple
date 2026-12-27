@@ -5,7 +5,7 @@
 # All state transitions flow through the session, enabling
 # shared state across CLI, TUI, and GUI backends.
 
-use common.ui.widget.{WidgetNode, UITree, UIState, UIEvent, UIMode}
+use common.ui.widget.{WidgetNode, UITree, UIState, UIEvent, UIMode, release_scoped_widgets}
 use common.ui.draw_ir.{DrawIrComposition, draw_ir_next_composition_generation}
 use common.ui.widget_store.{WidgetStore}
 use common.ui.viewport.{Viewport, default_viewport}
@@ -43,6 +43,33 @@ struct UiDrawIrEvent:
     input_key: text
     event: UIEvent
 
+@allow(primitive_api)  # reason: presentation target dimensions in logical units/cells and capability flags
+pub struct PresentationTargetCapability:
+    backend: text
+    available: bool
+    reason: text
+    width: i32
+    height: i32
+    software_fallback: bool
+
+@allow(primitive_api)  # reason: transactional switch outcome with generation counter and status flags
+pub struct PresentationSwitchResult:
+    committed: bool
+    previous_backend: text
+    active_backend: text
+    generation: i64
+    reason: text
+    preserved_focus_id: text
+    ime_cancelled: bool
+    terminal_restored: bool
+    rollback_performed: bool
+
+fn _is_tui_backend(name: text) -> bool:
+    name == "tui" or name == "terminal"
+
+fn _is_gui_backend(name: text) -> bool:
+    name != "" and name != "none" and not _is_tui_backend(name)
+
 class UiAccessPersistence:
     insert_event_fn: fn(UiAccessEvent) -> Result<(), text>
     persist_snapshot_fn: fn(UiAccessSnapshot) -> Result<(), text>
@@ -70,6 +97,10 @@ class UISession:
     submitted_draw_ir_composition_id: text
     submitted_draw_ir_scene_key: text
     submitted_draw_ir_input_keys: [text]
+    presentation_generation: i64
+    ime_preedit_active: bool
+    ime_preedit_text: text
+    terminal_modes_active: bool
 
     static fn new(tree: UITree) -> UISession:
         """Create a session with a main tree and default settings."""
@@ -96,7 +127,11 @@ class UISession:
             draw_ir_submission_revision: 0,
             submitted_draw_ir_composition_id: "",
             submitted_draw_ir_scene_key: "",
-            submitted_draw_ir_input_keys: []
+            submitted_draw_ir_input_keys: [],
+            presentation_generation: 1,
+            ime_preedit_active: false,
+            ime_preedit_text: "",
+            terminal_modes_active: false
         )
 
     static fn new_with_store(tree: UITree, store: WidgetStore) -> UISession:
@@ -123,7 +158,11 @@ class UISession:
             draw_ir_submission_revision: 0,
             submitted_draw_ir_composition_id: "",
             submitted_draw_ir_scene_key: "",
-            submitted_draw_ir_input_keys: []
+            submitted_draw_ir_input_keys: [],
+            presentation_generation: 1,
+            ime_preedit_active: false,
+            ime_preedit_text: "",
+            terminal_modes_active: false
         )
 
     static fn new_with_policy(tree: UITree, policy: CapabilityPolicy) -> UISession:
@@ -151,7 +190,11 @@ class UISession:
             draw_ir_submission_revision: 0,
             submitted_draw_ir_composition_id: "",
             submitted_draw_ir_scene_key: "",
-            submitted_draw_ir_input_keys: []
+            submitted_draw_ir_input_keys: [],
+            presentation_generation: 1,
+            ime_preedit_active: false,
+            ime_preedit_text: "",
+            terminal_modes_active: false
         )
 
 # =========================================================================
@@ -429,9 +472,13 @@ impl UISession:
             UIEvent.CompositionUpdate(text):
                 event_kind = "composition_update"
                 payload = text
+                self.ime_preedit_active = text != ""
+                self.ime_preedit_text = text
             UIEvent.CompositionCommit(text):
                 event_kind = "composition_commit"
                 payload = text
+                self.ime_preedit_active = false
+                self.ime_preedit_text = ""
         self.state = update_state(self.state, event)
         self.surfaces.update_tree_focus(surface_id, self.state.tree, self.state.focused_id)
         if target_widget_id == "":
@@ -447,13 +494,13 @@ impl UISession:
         )
         self._persist_latest_access_event()
         self._sync_access_store_snapshot()
-        # Check for resize events and trigger profile switching
+        # Check for resize events and trigger profile switching on ANY size-class or orientation change
         match event:
             UIEvent.Resize(width, height):
-                val old_orientation = self.profile_resolver.orientation()
+                val old_profile = self.profile_resolver.current_profile()
                 self.set_viewport(width, height, self.viewport.active_backend)
                 self.profile_resolver.update(self.viewport)
-                if self.profile_resolver.orientation_changed(old_orientation):
+                if self.profile_resolver.profile_changed(old_profile):
                     self._apply_profiles(self.profile_resolver.orientation())
             _:
                 pass_dn
@@ -547,11 +594,153 @@ impl UISession:
             )
 
     me set_active_backend(name: text):
-        """Set which backend is the active renderer."""
+        """Set which backend is the active renderer without carrying terminal cell
+        dimensions as GUI pixels (or vice versa)."""
+        val prev = self.viewport.active_backend
+        var next_w = self.viewport.width
+        var next_h = self.viewport.height
+        if (_is_tui_backend(prev) or prev == "none") and _is_gui_backend(name):
+            if next_w <= 160 and next_h <= 60:
+                next_w = 1280
+                next_h = 720
+        elif _is_gui_backend(prev) and _is_tui_backend(name):
+            if next_w > 400 or next_h > 200:
+                next_w = 80
+                next_h = 24
         self.viewport = Viewport(
-            width: self.viewport.width,
-            height: self.viewport.height,
+            width: next_w,
+            height: next_h,
             active_backend: name
+        )
+        self.terminal_modes_active = _is_tui_backend(name)
+        self.profile_resolver.update(self.viewport)
+
+    me set_active_backend_with_size(name: text, width: i32, height: i32):
+        """Attach a backend with its explicit dimensions and update layout profile."""
+        val safe_w = if width > 0: width else: self.viewport.width
+        val safe_h = if height > 0: height else: self.viewport.height
+        self.viewport = Viewport(
+            width: safe_w,
+            height: safe_h,
+            active_backend: name
+        )
+        self.terminal_modes_active = _is_tui_backend(name)
+        self.profile_resolver.update(self.viewport)
+
+    fn accept_generation_callback(generation: i64) -> bool:
+        """Accept host callbacks only for the currently committed presentation generation."""
+        generation == self.presentation_generation
+
+    me switch_presentation(target: PresentationTargetCapability, first_frame_ok: bool) -> PresentationSwitchResult:
+        """Transactionally switch presentation host (e.g. TUI <-> GUI) while preserving
+        domain state, focused semantic ID, drafts, and undo history.
+
+        1. Probe target availability without disturbing the active host.
+        2. Cancel active IME preedit (never replay provisional preedit as committed text).
+        3. Stage new viewport/profile with fresh generation.
+        4. Commit only on first_frame_ok; otherwise roll back cleanly to prior host."""
+        val prev_backend = self.viewport.active_backend
+        val prev_w = self.viewport.width
+        val prev_h = self.viewport.height
+        val prev_focus = self.state.focused_id
+        val prev_gen = self.presentation_generation
+        val prev_terminal = self.terminal_modes_active
+
+        if not target.available:
+            val why = if target.reason != "": target.reason else: "TargetUnavailable"
+            return PresentationSwitchResult(
+                committed: false,
+                previous_backend: prev_backend,
+                active_backend: prev_backend,
+                generation: prev_gen,
+                reason: why,
+                preserved_focus_id: prev_focus,
+                ime_cancelled: false,
+                terminal_restored: false,
+                rollback_performed: false
+            )
+
+        var ime_cancelled = false
+        if self.ime_preedit_active or self.ime_preedit_text != "":
+            self.ime_preedit_active = false
+            self.ime_preedit_text = ""
+            ime_cancelled = true
+
+        val next_w = if target.width > 0: target.width elif _is_tui_backend(target.backend): 80 else: 1280
+        val next_h = if target.height > 0: target.height elif _is_tui_backend(target.backend): 24 else: 720
+        self.viewport = Viewport(
+            width: next_w,
+            height: next_h,
+            active_backend: target.backend
+        )
+        self.profile_resolver.update(self.viewport)
+
+        if not first_frame_ok:
+            # Rollback cleanly without bumping generation or losing domain/focus state
+            self.viewport = Viewport(
+                width: prev_w,
+                height: prev_h,
+                active_backend: prev_backend
+            )
+            self.terminal_modes_active = prev_terminal
+            self.profile_resolver.update(self.viewport)
+            self.state = UIState(
+                tree: self.state.tree,
+                mode: self.state.mode,
+                focused_id: prev_focus,
+                command_buffer: self.state.command_buffer
+            )
+            return PresentationSwitchResult(
+                committed: false,
+                previous_backend: prev_backend,
+                active_backend: prev_backend,
+                generation: prev_gen,
+                reason: "FirstPresentFailed",
+                preserved_focus_id: prev_focus,
+                ime_cancelled: ime_cancelled,
+                terminal_restored: false,
+                rollback_performed: true
+            )
+
+        val next_gen = prev_gen + 1
+        self.presentation_generation = next_gen
+        val term_restored = _is_tui_backend(prev_backend) and not _is_tui_backend(target.backend)
+        self.terminal_modes_active = _is_tui_backend(target.backend)
+        # Preserve nearest visible semantic focus
+        var next_focus = prev_focus
+        if next_focus != "":
+            val found = self.state.tree.find_widget(next_focus)
+            if found.is_none():
+                next_focus = self.state.tree.root_node().id
+        self.state = UIState(
+            tree: self.state.tree,
+            mode: self.state.mode,
+            focused_id: next_focus,
+            command_buffer: self.state.command_buffer
+        )
+        val active_surf = self.surfaces.active()
+        self.surfaces.update_tree_focus(active_surf, self.state.tree, next_focus)
+        self.access_sequence = self.access_sequence + 1
+        self.access_events = ui_access_record_action(
+            self.access_events,
+            self.access_sequence,
+            active_surf,
+            next_focus,
+            "presentation_switch",
+            "{prev_backend}->{target.backend}@g{next_gen}"
+        )
+        self._persist_latest_access_event()
+        self._sync_access_store_snapshot()
+        PresentationSwitchResult(
+            committed: true,
+            previous_backend: prev_backend,
+            active_backend: target.backend,
+            generation: next_gen,
+            reason: if target.software_fallback: "software_fallback" else: "ok",
+            preserved_focus_id: next_focus,
+            ime_cancelled: ime_cancelled,
+            terminal_restored: term_restored,
+            rollback_performed: false
         )
 
     # -- Surface lifecycle ---------------------------------------------------
@@ -579,6 +768,7 @@ impl UISession:
         val was_active = self.surfaces.active() == handle.id
         val closed = self.surfaces.close(handle)
         if closed:
+            release_scoped_widgets(self.draw_ir_session_nonce, handle.id)
             if was_active:
                 self._load_surface_state(self.surfaces.active())
             self.window_surfaces.clear_surface(handle.id)

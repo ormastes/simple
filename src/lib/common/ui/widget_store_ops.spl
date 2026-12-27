@@ -682,3 +682,125 @@ impl WidgetNode:
 
     fn widget_summary() -> text:
         return "{self.id} ({self.kind_name()})"
+
+# =========================================================================
+# Scoped Widget Handles — (session_id, surface_id, generation, local_id)
+# =========================================================================
+# Prevents two sessions or surfaces both using local IDs like "root" and "save"
+# from colliding in the shared widget buckets, and allows deterministic
+# reclamation when a surface closes or switches generation.
+
+@allow(primitive_api)  # reason: monotonic i64 generation counter on scoped widget handle
+pub struct ScopedWidgetHandle:
+    session_id: text
+    surface_id: text
+    local_id: text
+    generation: i64
+    scoped_id: text
+
+# reason: generation counter paired with session/surface/local ID strings
+@allow(primitive_api)
+pub fn scoped_widget_id(session_id: text, surface_id: text, local_id: text, generation: i64 = 1) -> text:
+    """Build the canonical scoped widget ID for (session, surface, generation, local_id)."""
+    "{session_id}::{surface_id}::g{generation}::{local_id}"
+
+# reason: generation counter paired with session/surface/local ID strings
+@allow(primitive_api)
+pub fn make_scoped_widget_handle(session_id: text, surface_id: text, local_id: text, generation: i64 = 1) -> ScopedWidgetHandle:
+    """Construct an immutable ScopedWidgetHandle with deterministic scoped_id."""
+    ScopedWidgetHandle(
+        session_id: session_id,
+        surface_id: surface_id,
+        local_id: local_id,
+        generation: generation,
+        scoped_id: scoped_widget_id(session_id, surface_id, local_id, generation)
+    )
+
+pub fn register_scoped_widget(handle: ScopedWidgetHandle, kind: text) -> WidgetNode:
+    """Create and register a WidgetNode isolated to handle's (session, surface, generation) scope."""
+    val record = default_widget_record(handle.scoped_id, kind)
+    upsert_widget_record(record)
+    var node = WidgetNode(id: handle.scoped_id)
+    node = node.set_prop("ui_scope_session", handle.session_id)
+    node = node.set_prop("ui_scope_surface", handle.surface_id)
+    node = node.set_prop("ui_local_id", handle.local_id)
+    node = node.set_prop("ui_scope_generation", "{handle.generation}")
+    node
+
+# reason: returns count of live widget records in a scope for leak assertions
+@allow(primitive_api)
+pub fn count_scoped_widgets(session_id: text, surface_id: text) -> i64:
+    """Count live widget records belonging to (session_id, surface_id)."""
+    if not _widget_registry_ready:
+        return 0
+    val prefix = "{session_id}::{surface_id}::"
+    var count: i64 = 0
+    var b: i64 = 0
+    while b < _widget_reg_buckets.len():
+        val bucket = _widget_reg_buckets[b]
+        var i: i64 = 0
+        while i < bucket.len():
+            if bucket[i].id.starts_with(prefix):
+                count = count + 1
+            i = i + 1
+        b = b + 1
+    count
+
+# reason: returns count of reclaimed widget records when releasing a surface scope
+@allow(primitive_api)
+pub fn release_scoped_widgets(session_id: text, surface_id: text) -> i64:
+    """Remove all widget records, props, and site tags belonging to (session_id, surface_id)."""
+    val prefix = "{session_id}::{surface_id}::"
+    var removed: i64 = 0
+    if _widget_registry_ready:
+        var b: i64 = 0
+        while b < _widget_reg_buckets.len():
+            val bucket = _widget_reg_buckets[b]
+            var kept: [WidgetRecord] = []
+            var changed = false
+            var i: i64 = 0
+            while i < bucket.len():
+                if bucket[i].id.starts_with(prefix):
+                    removed = removed + 1
+                    changed = true
+                else:
+                    kept.push(bucket[i])
+                i = i + 1
+            if changed:
+                _widget_reg_buckets[b] = kept
+            b = b + 1
+    if _widget_props_ready:
+        var pb: i64 = 0
+        while pb < _widget_prop_buckets.len():
+            val pbucket = _widget_prop_buckets[pb]
+            var pkept: [_WidgetNodeProps] = []
+            var pchanged = false
+            var pi: i64 = 0
+            while pi < pbucket.len():
+                if pbucket[pi].node_id.starts_with(prefix):
+                    pchanged = true
+                else:
+                    pkept.push(pbucket[pi])
+                pi = pi + 1
+            if pchanged:
+                _widget_prop_buckets[pb] = pkept
+            pb = pb + 1
+    if _widget_sites_ready:
+        var sb: i64 = 0
+        while sb < _widget_site_buckets.len():
+            val sbucket = _widget_site_buckets[sb]
+            var skept: [WidgetProp] = []
+            var schanged = false
+            var si: i64 = 0
+            while si < sbucket.len():
+                if sbucket[si].node_id.starts_with(prefix):
+                    schanged = true
+                else:
+                    skept.push(sbucket[si])
+                si = si + 1
+            if schanged:
+                _widget_site_buckets[sb] = skept
+            sb = sb + 1
+    if removed > 0:
+        bump_widget_store_revision()
+    removed

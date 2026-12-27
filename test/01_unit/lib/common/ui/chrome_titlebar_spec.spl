@@ -1,0 +1,196 @@
+# Title Bar, Toolbar, HeaderSpec & ChromeLayout Acceptance Tests (H01, H02)
+#
+# Verifies Sections 6, 8, 9, and 12 (H01, H02) of:
+# doc/03_plan/ui/simple_ui_across_terminals_desktop_mobile_simpleos_2026-12-27.md
+
+use std.spec.{describe, it, expect}
+use common.ui.chrome_layout.{
+    WindowFrameMode,
+    ChromeStyle,
+    HeaderSlot,
+    HeaderCollapseMode,
+    HeaderItem,
+    HeaderSpec,
+    resolve_window_frame_mode,
+    resolve_caption_side,
+    default_host_chrome_reservations,
+    notes_pilot_header_spec,
+    compute_chrome_layout,
+    chrome_hit_test,
+    verify_chrome_layout_invariants
+}
+use common.ui.html_window.{html_titlebar_from_chrome_layout}
+use common.ui.window_scene.{
+    wm_arbitrate_pointer_press,
+    wm_arbitrate_pointer_move,
+    wm_arbitrate_pointer_release,
+    wm_cancel_pointer_capture
+}
+
+fn _find_placed_mode(layout_items, id: text) -> text:
+    for item in layout_items:
+        if item.id == id:
+            return item.mode.to_wire()
+    "absent"
+
+describe "H01 Orthogonal WindowFrameMode and ChromeStyle policies":
+    it "defaults unset SIMPLE_GUI_CSD to native/integrated outer ownership and honors 0/1 flags":
+        expect(resolve_window_frame_mode(WindowFrameMode.Auto, false, true, false, "")).to_equal(WindowFrameMode.Native)
+        expect(resolve_window_frame_mode(WindowFrameMode.Auto, true, true, false, "")).to_equal(WindowFrameMode.Integrated)
+        expect(resolve_window_frame_mode(WindowFrameMode.Auto, true, false, false, "")).to_equal(WindowFrameMode.Native)
+        expect(resolve_window_frame_mode(WindowFrameMode.Auto, true, false, true, "")).to_equal(WindowFrameMode.Client)
+        expect(resolve_window_frame_mode(WindowFrameMode.Auto, true, true, false, "0")).to_equal(WindowFrameMode.Native)
+        expect(resolve_window_frame_mode(WindowFrameMode.Auto, true, true, false, "1")).to_equal(WindowFrameMode.Client)
+
+    it "never moves native outer caption side and never fabricates mobile caption buttons":
+        expect(resolve_caption_side(ChromeStyle.Windows, "macos", true)).to_equal("left")
+        expect(resolve_caption_side(ChromeStyle.Mac, "windows", true)).to_equal("right")
+        expect(resolve_caption_side(ChromeStyle.Mac, "windows", false)).to_equal("left")
+        expect(resolve_caption_side(ChromeStyle.Mobile, "android", false)).to_equal("none")
+        expect(resolve_caption_side(ChromeStyle.Studio, "ios", false)).to_equal("none")
+
+describe "H01 Exact Section 8 Notes header collapse thresholds (-1, exact, +1)":
+    it "738+ shows Tabs, full Search, New and >= 64u drag":
+        val spec = notes_pilot_header_spec(false, false, "windows", false)
+        val res = default_host_chrome_reservations(0, 138, 38, true, true)
+        val l738 = compute_chrome_layout(738, 600, WindowFrameMode.Integrated, ChromeStyle.Host, spec, res)
+        expect(l738.controls_in_client_row).to_equal(false)
+        expect(_find_placed_mode(l738.placed_items, "docs")).to_equal("full")
+        expect(_find_placed_mode(l738.placed_items, "find")).to_equal("full")
+        expect(_find_placed_mode(l738.placed_items, "new")).to_equal("full")
+        expect(l738.drag_rects.len() > 0).to_equal(true)
+        expect(verify_chrome_layout_invariants(l738).len()).to_equal(0)
+
+    it "546..737 collapses Search to Find button while keeping full Tabs and New":
+        val spec = notes_pilot_header_spec(false, false, "windows", false)
+        val res = default_host_chrome_reservations(0, 138, 38, true, true)
+        for w in [737, 546]:
+            val lay = compute_chrome_layout(w, 600, WindowFrameMode.Integrated, ChromeStyle.Host, spec, res)
+            expect(lay.controls_in_client_row).to_equal(false)
+            expect(_find_placed_mode(lay.placed_items, "docs")).to_equal("full")
+            expect(_find_placed_mode(lay.placed_items, "find")).to_equal("compact_button")
+            expect(_find_placed_mode(lay.placed_items, "new")).to_equal("full")
+            expect(verify_chrome_layout_invariants(lay).len()).to_equal(0)
+
+    it "338..545 collapses Tabs to Document picker while keeping Find and New":
+        val spec = notes_pilot_header_spec(false, false, "windows", false)
+        val res = default_host_chrome_reservations(0, 138, 38, true, true)
+        for w in [545, 338]:
+            val lay = compute_chrome_layout(w, 600, WindowFrameMode.Integrated, ChromeStyle.Host, spec, res)
+            expect(lay.controls_in_client_row).to_equal(false)
+            expect(_find_placed_mode(lay.placed_items, "docs")).to_equal("picker")
+            expect(_find_placed_mode(lay.placed_items, "find")).to_equal("compact_button")
+            expect(_find_placed_mode(lay.placed_items, "new")).to_equal("full")
+            expect(verify_chrome_layout_invariants(lay).len()).to_equal(0)
+
+    it "258..337 groups controls under More overflow button with drag strip":
+        val spec = notes_pilot_header_spec(false, false, "windows", false)
+        val res = default_host_chrome_reservations(0, 138, 38, true, true)
+        for w in [337, 258]:
+            val lay = compute_chrome_layout(w, 600, WindowFrameMode.Integrated, ChromeStyle.Host, spec, res)
+            expect(lay.controls_in_client_row).to_equal(false)
+            expect(_find_placed_mode(lay.placed_items, "more")).to_equal("overflow")
+            expect(lay.overflow_item_ids.len()).to_equal(3)
+            expect(verify_chrome_layout_invariants(lay).len()).to_equal(0)
+
+    it "below 258 falls back to client toolbar row below frame while keeping valid invariants":
+        val spec = notes_pilot_header_spec(false, false, "windows", false)
+        val res = default_host_chrome_reservations(0, 138, 38, true, true)
+        val lay = compute_chrome_layout(257, 600, WindowFrameMode.Integrated, ChromeStyle.Host, spec, res)
+        expect(lay.controls_in_client_row).to_equal(true)
+        expect(lay.client_toolbar_rect.height > 0).to_equal(true)
+        expect(verify_chrome_layout_invariants(lay).len()).to_equal(0)
+
+    it "keeps focused composing Search field expanded, honors RTL after physical reservations, and enforces 44/48 touch targets":
+        val spec_focused = notes_pilot_header_spec(false, false, "windows", true)
+        val res = default_host_chrome_reservations(0, 138, 38, true, true)
+        val lay_foc = compute_chrome_layout(700, 600, WindowFrameMode.Integrated, ChromeStyle.Host, spec_focused, res)
+        expect(_find_placed_mode(lay_foc.placed_items, "find")).to_equal("full")
+
+        val spec_rtl = notes_pilot_header_spec(false, true, "macos", false)
+        val res_mac = default_host_chrome_reservations(80, 0, 38, true, true)
+        val lay_rtl = compute_chrome_layout(900, 600, WindowFrameMode.Integrated, ChromeStyle.Host, spec_rtl, res_mac)
+        expect(lay_rtl.left_exclusion.width).to_equal(80)
+        expect(verify_chrome_layout_invariants(lay_rtl).len()).to_equal(0)
+
+        val spec_ios = notes_pilot_header_spec(true, false, "ios", false)
+        val lay_ios = compute_chrome_layout(900, 600, WindowFrameMode.Client, ChromeStyle.Mobile, spec_ios, default_host_chrome_reservations(0, 0, 48, false, false))
+        expect(lay_ios.caption_buttons.len()).to_equal(0)
+        expect(lay_ios.placed_items[0].rect.height >= 44).to_equal(true)
+
+    it "projects placed header items into HTML titlebar widgets":
+        val spec = notes_pilot_header_spec(false, false, "linux", false)
+        val res = default_host_chrome_reservations(0, 138, 38, true, true)
+        val lay = compute_chrome_layout(800, 600, WindowFrameMode.Integrated, ChromeStyle.Host, spec, res)
+        val html = html_titlebar_from_chrome_layout(lay)
+        expect(html).to_contain("data-target-id=\"find\"")
+        expect(html).to_contain("data-action=\"note.new\"")
+
+describe "H02 Single hit-map and pointer capture arbitration":
+    it "ensures tab drag, text selection, disabled button, and cancelled Close never move the window":
+        var spec = notes_pilot_header_spec(false, false, "linux", false)
+        spec.items.push(HeaderItem(
+            id: "disabled_share",
+            slot: HeaderSlot.TrailingAction,
+            label: "Share",
+            action: "note.share",
+            preferred_width: 48,
+            min_width: 32,
+            compact_width: 32,
+            priority: 10,
+            collapsible: true,
+            interactive: true,
+            disabled: true,
+            focused: false,
+            aria_label: "Share disabled"
+        ))
+        val res = default_host_chrome_reservations(0, 0, 38, true, true)
+        val lay = compute_chrome_layout(1000, 600, WindowFrameMode.Client, ChromeStyle.Studio, spec, res)
+        expect(lay.caption_buttons.len()).to_equal(3)
+        expect(verify_chrome_layout_invariants(lay).len()).to_equal(0)
+
+        # 1. Text field hit -> text_edit, drag never moves window
+        val find_r = lay.placed_items[1].rect
+        val h_find = chrome_hit_test(lay, find_r.x + 10, find_r.y + 10)
+        expect(h_find.kind).to_equal("widget")
+        expect(h_find.target_id).to_equal("find")
+        val cap_find = wm_arbitrate_pointer_press("seat0", 1, 1, "win1", h_find.kind, h_find.target_id, find_r.x + 10, find_r.y + 10)
+        val (_, motion_find) = wm_arbitrate_pointer_move(cap_find, find_r.x + 80, find_r.y + 10, 6)
+        expect(motion_find).to_equal("select_text")
+
+        # 2. Tab drag past threshold -> reorder_tab, never move_window
+        val tab_r = lay.placed_items[0].rect
+        val h_tab = chrome_hit_test(lay, tab_r.x + 10, tab_r.y + 10)
+        val cap_tab = wm_arbitrate_pointer_press("seat0", 1, 1, "win1", h_tab.kind, h_tab.target_id, tab_r.x + 10, tab_r.y + 10)
+        val (cap_tab2, motion_tab) = wm_arbitrate_pointer_move(cap_tab, tab_r.x + 30, tab_r.y + 10, 6)
+        expect(motion_tab).to_equal("reorder_tab")
+        val (_, rel_tab) = wm_arbitrate_pointer_release(cap_tab2, true)
+        expect(rel_tab).to_equal("commit_tab_reorder")
+
+        # 3. Disabled button -> widget_disabled, consumes press, never moves window
+        val dis_r = lay.placed_items[3].rect
+        val h_dis = chrome_hit_test(lay, dis_r.x + 5, dis_r.y + 5)
+        expect(h_dis.kind).to_equal("widget_disabled")
+        val cap_dis = wm_arbitrate_pointer_press("seat0", 1, 1, "win1", h_dis.kind, h_dis.target_id, dis_r.x + 5, dis_r.y + 5)
+        val (_, motion_dis) = wm_arbitrate_pointer_move(cap_dis, dis_r.x + 50, dis_r.y + 5, 6)
+        expect(motion_dis).to_equal("none")
+
+        # 4. Close button press then drag away -> cancel
+        val close_r = lay.caption_buttons[2].hit_rect
+        val h_close = chrome_hit_test(lay, close_r.x + 4, close_r.y + 4)
+        expect(h_close.kind).to_equal("caption")
+        expect(h_close.target_id).to_equal("close")
+        val cap_close = wm_arbitrate_pointer_press("seat0", 1, 1, "win1", h_close.kind, h_close.target_id, close_r.x + 4, close_r.y + 4)
+        val (_, rel_close) = wm_arbitrate_pointer_release(cap_close, false)
+        expect(rel_close).to_equal("cancel")
+
+        # 5. Blank titlebar drag -> move_window
+        val drag_r = lay.drag_rects[0]
+        val h_drag = chrome_hit_test(lay, drag_r.x + 10, drag_r.y + 10)
+        expect(h_drag.kind).to_equal("drag")
+        val cap_drag = wm_arbitrate_pointer_press("seat0", 1, 1, "win1", h_drag.kind, h_drag.target_id, drag_r.x + 10, drag_r.y + 10)
+        val (_, motion_drag) = wm_arbitrate_pointer_move(cap_drag, drag_r.x + 40, drag_r.y + 30, 6)
+        expect(motion_drag).to_equal("move_window")
+        val (cap_after_cancel, did_cancel) = wm_cancel_pointer_capture(cap_drag)
+        expect(did_cancel).to_equal(true)
+        expect(cap_after_cancel.active).to_equal(false)

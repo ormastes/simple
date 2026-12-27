@@ -1,0 +1,403 @@
+#![allow(primitive_api)] # Theme manager uses integer revision counters and scopes
+# Unified Theme Resolution, Atomic Staging & Scoped Override Manager
+#
+# Implements Section 7 of Simple UI cross-platform plan:
+#   - Deterministic precedence:
+#       accessibility overrides -> temporary preview -> window/surface override
+#       -> app preference -> desktop preference -> host appearance (when "system")
+#       -> target fallback
+#   - Commands: theme.list, theme.preview, theme.apply, theme.cancel_preview, theme.reset
+#   - Monotonic revision guard: late/stale updates can never revert a newer selection
+#   - Per-surface scoped override never mutates process-wide desktop palette
+#   - Active package removal switches to verified fallback before reclaiming
+#
+# Layering invariant: ZERO I/O, ZERO SFFI/extern fn, ZERO compiler/os/gc_async_mut imports.
+
+pub struct ThemeAccessibilityPrefs:
+    high_contrast: bool
+    reduced_motion: bool
+    reduced_transparency: bool
+
+pub fn default_theme_accessibility_prefs() -> ThemeAccessibilityPrefs:
+    ThemeAccessibilityPrefs(
+        high_contrast: false,
+        reduced_motion: false,
+        reduced_transparency: false
+    )
+
+pub struct ThemeSurfaceOverride:
+    surface_id: text
+    theme_id: text
+
+pub struct ResolvedThemeSelection:
+    effective_theme_id: text
+    family_id: text
+    revision: i64
+    source: text
+    is_preview: bool
+    high_contrast: bool
+    reduced_motion: bool
+    reduced_transparency: bool
+    fallback_used: bool
+    fallback_note: text
+
+pub struct ThemeCommandResult:
+    ok: bool
+    command: text
+    effective_theme_id: text
+    revision: i64
+    persisted: bool
+    message: text
+
+fn _list_has(items: [text], value: text) -> bool:
+    for item in items:
+        if item == value:
+            return true
+    false
+
+fn _resolve_system_variant(family_hint: text, host_mode: text, installed: [text], fallback_id: text) -> (text, bool, text):
+    val dark_mode = host_mode.trim().to_lower() == "dark"
+    val suffix = if dark_mode: "_dark" else: "_light"
+    val fam = if family_hint.trim() != "": family_hint.trim().to_lower() else: "liquid"
+    val candidate = "{fam}{suffix}"
+    if _list_has(installed, candidate):
+        return (candidate, false, "")
+    val alt_suffix = if dark_mode: "_light" else: "_dark"
+    val fam_alt = "{fam}{alt_suffix}"
+    if _list_has(installed, fam_alt):
+        return (fam_alt, true, "family '{fam}' lacks '{candidate}', fell back to '{fam_alt}'")
+    (fallback_id, true, "unavailable '{candidate}', fell back to '{fallback_id}'")
+
+fn _family_of_theme_id(theme_id: text) -> text:
+    if theme_id.starts_with("aqua"):
+        return "aqua"
+    if theme_id.starts_with("fluid"):
+        return "fluid"
+    if theme_id.starts_with("glass"):
+        return "glass"
+    if theme_id.starts_with("aetheric"):
+        return "aetheric"
+    "liquid"
+
+pub class ThemeManager:
+    installed_ids: [text]
+    system_family: text
+    desktop_pref: text
+    app_pref: text
+    host_color_mode: text
+    target_fallback: text
+    preview_id: text
+    surface_overrides: [ThemeSurfaceOverride]
+    accessibility: ThemeAccessibilityPrefs
+    revision: i64
+    persisted_pref: text
+    persist_count: i64
+
+    static fn new(installed_ids: [text], target_fallback: text = "liquid_light") -> ThemeManager:
+        ThemeManager(
+            installed_ids: installed_ids,
+            system_family: "liquid",
+            desktop_pref: "system",
+            app_pref: "",
+            host_color_mode: "light",
+            target_fallback: target_fallback,
+            preview_id: "",
+            surface_overrides: [],
+            accessibility: default_theme_accessibility_prefs(),
+            revision: 1,
+            persisted_pref: "system",
+            persist_count: 0
+        )
+
+    fn list_themes() -> [text]:
+        self.installed_ids
+
+    me register_theme_id(theme_id: text) -> bool:
+        if theme_id == "" or _list_has(self.installed_ids, theme_id):
+            return false
+        self.installed_ids.push(theme_id)
+        true
+
+    me set_host_color_mode(mode: text):
+        val norm = mode.trim().to_lower()
+        if norm == "dark" or norm == "light":
+            self.host_color_mode = norm
+            if self.desktop_pref == "system" and self.app_pref == "":
+                self.revision = self.revision + 1
+
+    me set_accessibility(prefs: ThemeAccessibilityPrefs):
+        self.accessibility = prefs
+        self.revision = self.revision + 1
+
+    fn _surface_override_for(surface_id: text) -> text:
+        if surface_id == "":
+            return ""
+        for ov in self.surface_overrides:
+            if ov.surface_id == surface_id:
+                return ov.theme_id
+        ""
+
+    me _set_surface_override(surface_id: text, theme_id: text):
+        var next: [ThemeSurfaceOverride] = []
+        var updated = false
+        for ov in self.surface_overrides:
+            if ov.surface_id == surface_id:
+                if theme_id != "":
+                    next.push(ThemeSurfaceOverride(surface_id: surface_id, theme_id: theme_id))
+                updated = true
+            else:
+                next.push(ov)
+        if not updated and theme_id != "":
+            next.push(ThemeSurfaceOverride(surface_id: surface_id, theme_id: theme_id))
+        self.surface_overrides = next
+
+    fn resolve_for_surface(surface_id: text = "") -> ResolvedThemeSelection:
+        """Resolve effective theme following Section 7 precedence:
+        accessibility -> temporary preview -> surface override -> app pref -> desktop pref -> host -> fallback."""
+        var chosen = ""
+        var source = "fallback"
+        var is_preview = false
+        var fallback_used = false
+        var fallback_note = ""
+
+        if self.preview_id != "" and _list_has(self.installed_ids, self.preview_id):
+            chosen = self.preview_id
+            source = "preview"
+            is_preview = true
+        else:
+            val surf_ov = self._surface_override_for(surface_id)
+            if surf_ov != "":
+                if surf_ov == "system":
+                    val (sys_id, fb, note) = _resolve_system_variant(self.system_family, self.host_color_mode, self.installed_ids, self.target_fallback)
+                    chosen = sys_id
+                    fallback_used = fb
+                    fallback_note = note
+                elif _list_has(self.installed_ids, surf_ov):
+                    chosen = surf_ov
+                else:
+                    chosen = self.target_fallback
+                    fallback_used = true
+                    fallback_note = "unknown surface theme '{surf_ov}'"
+                source = "surface"
+            elif self.app_pref != "":
+                if self.app_pref == "system":
+                    val (sys_id, fb, note) = _resolve_system_variant(self.system_family, self.host_color_mode, self.installed_ids, self.target_fallback)
+                    chosen = sys_id
+                    fallback_used = fb
+                    fallback_note = note
+                elif _list_has(self.installed_ids, self.app_pref):
+                    chosen = self.app_pref
+                else:
+                    chosen = self.target_fallback
+                    fallback_used = true
+                    fallback_note = "unknown app theme '{self.app_pref}'"
+                source = "app"
+            elif self.desktop_pref == "system":
+                val (sys_id, fb, note) = _resolve_system_variant(self.system_family, self.host_color_mode, self.installed_ids, self.target_fallback)
+                chosen = sys_id
+                fallback_used = fb
+                fallback_note = note
+                source = "system"
+            elif _list_has(self.installed_ids, self.desktop_pref):
+                chosen = self.desktop_pref
+                source = "desktop"
+            else:
+                chosen = self.target_fallback
+                fallback_used = true
+                fallback_note = "unknown desktop theme '{self.desktop_pref}'"
+                source = "fallback"
+
+        ResolvedThemeSelection(
+            effective_theme_id: chosen,
+            family_id: _family_of_theme_id(chosen),
+            revision: self.revision,
+            source: source,
+            is_preview: is_preview,
+            high_contrast: self.accessibility.high_contrast,
+            reduced_motion: self.accessibility.reduced_motion,
+            reduced_transparency: self.accessibility.reduced_transparency,
+            fallback_used: fallback_used,
+            fallback_note: fallback_note
+        )
+
+    me preview(theme_id: text) -> ThemeCommandResult:
+        """Stage a temporary preview without modifying durable settings."""
+        if not _list_has(self.installed_ids, theme_id):
+            val cur = self.resolve_for_surface("")
+            return ThemeCommandResult(
+                ok: false,
+                command: "theme.preview",
+                effective_theme_id: cur.effective_theme_id,
+                revision: self.revision,
+                persisted: false,
+                message: "unknown theme package: {theme_id}"
+            )
+        self.preview_id = theme_id
+        self.revision = self.revision + 1
+        ThemeCommandResult(
+            ok: true,
+            command: "theme.preview",
+            effective_theme_id: theme_id,
+            revision: self.revision,
+            persisted: false,
+            message: "preview staged"
+        )
+
+    me cancel_preview() -> ThemeCommandResult:
+        """Cancel temporary preview and restore prior active choice without persisting."""
+        self.preview_id = ""
+        self.revision = self.revision + 1
+        val cur = self.resolve_for_surface("")
+        ThemeCommandResult(
+            ok: true,
+            command: "theme.cancel_preview",
+            effective_theme_id: cur.effective_theme_id,
+            revision: self.revision,
+            persisted: false,
+            message: "preview cancelled"
+        )
+
+    me apply(id_or_system: text, scope: text = "desktop", surface_id: text = "") -> ThemeCommandResult:
+        """Apply a theme (or 'system') to desktop, app, or a specific surface scope.
+        Surface overrides never mutate the process-wide desktop preference."""
+        val target = id_or_system.trim()
+        if target != "system" and not _list_has(self.installed_ids, target):
+            val cur = self.resolve_for_surface(surface_id)
+            return ThemeCommandResult(
+                ok: false,
+                command: "theme.apply",
+                effective_theme_id: cur.effective_theme_id,
+                revision: self.revision,
+                persisted: false,
+                message: "invalid theme package: {target}"
+            )
+        self.preview_id = ""
+        val sc = scope.trim().to_lower()
+        var persisted = false
+        if sc == "surface" and surface_id != "":
+            self._set_surface_override(surface_id, target)
+        elif sc == "app":
+            self.app_pref = target
+        else:
+            self.desktop_pref = target
+            self.persisted_pref = target
+            self.persist_count = self.persist_count + 1
+            persisted = true
+        self.revision = self.revision + 1
+        val resolved = self.resolve_for_surface(surface_id)
+        ThemeCommandResult(
+            ok: true,
+            command: "theme.apply",
+            effective_theme_id: resolved.effective_theme_id,
+            revision: self.revision,
+            persisted: persisted,
+            message: "applied"
+        )
+
+    me reset(scope: text = "desktop", surface_id: text = "") -> ThemeCommandResult:
+        """Reset theme preference for the given scope."""
+        self.preview_id = ""
+        val sc = scope.trim().to_lower()
+        var persisted = false
+        if sc == "surface" and surface_id != "":
+            self._set_surface_override(surface_id, "")
+        elif sc == "app":
+            self.app_pref = ""
+        else:
+            self.desktop_pref = "system"
+            self.persisted_pref = "system"
+            self.persist_count = self.persist_count + 1
+            persisted = true
+        self.revision = self.revision + 1
+        val resolved = self.resolve_for_surface(surface_id)
+        ThemeCommandResult(
+            ok: true,
+            command: "theme.reset",
+            effective_theme_id: resolved.effective_theme_id,
+            revision: self.revision,
+            persisted: persisted,
+            message: "reset"
+        )
+
+    me accept_remote_update(incoming_revision: i64, theme_id: text) -> bool:
+        """Monotonic revision guard: reject stale/out-of-order theme notifications."""
+        if incoming_revision <= self.revision:
+            return false
+        if theme_id != "system" and not _list_has(self.installed_ids, theme_id):
+            return false
+        self.preview_id = ""
+        self.desktop_pref = theme_id
+        self.revision = incoming_revision
+        true
+
+    me remove_theme_package(theme_id: text) -> ThemeCommandResult:
+        """Remove a non-fallback theme package. If active, atomically switch to target_fallback first."""
+        if theme_id == self.target_fallback:
+            val cur = self.resolve_for_surface("")
+            return ThemeCommandResult(
+                ok: false,
+                command: "theme.remove",
+                effective_theme_id: cur.effective_theme_id,
+                revision: self.revision,
+                persisted: false,
+                message: "cannot remove active fallback theme"
+            )
+        if self.preview_id == theme_id:
+            self.preview_id = ""
+        if self.desktop_pref == theme_id:
+            self.desktop_pref = self.target_fallback
+            self.persisted_pref = self.target_fallback
+            self.persist_count = self.persist_count + 1
+        if self.app_pref == theme_id:
+            self.app_pref = ""
+        var kept_overrides: [ThemeSurfaceOverride] = []
+        for ov in self.surface_overrides:
+            if ov.theme_id != theme_id:
+                kept_overrides.push(ov)
+        self.surface_overrides = kept_overrides
+        var kept_ids: [text] = []
+        for id in self.installed_ids:
+            if id != theme_id:
+                kept_ids.push(id)
+        self.installed_ids = kept_ids
+        self.revision = self.revision + 1
+        val resolved = self.resolve_for_surface("")
+        ThemeCommandResult(
+            ok: true,
+            command: "theme.remove",
+            effective_theme_id: resolved.effective_theme_id,
+            revision: self.revision,
+            persisted: true,
+            message: "removed {theme_id}"
+        )
+
+    me dispatch_theme_command(command: text, arg: text = "", scope: text = "desktop", surface_id: text = "") -> ThemeCommandResult:
+        """Route theme.list / theme.preview / theme.apply / theme.cancel_preview / theme.reset."""
+        val cmd = command.trim()
+        if cmd == "theme.list":
+            val cur = self.resolve_for_surface(surface_id)
+            return ThemeCommandResult(
+                ok: true,
+                command: cmd,
+                effective_theme_id: cur.effective_theme_id,
+                revision: self.revision,
+                persisted: false,
+                message: self.installed_ids.join(",")
+            )
+        if cmd == "theme.preview":
+            return self.preview(arg)
+        if cmd == "theme.apply":
+            return self.apply(arg, scope, surface_id)
+        if cmd == "theme.cancel_preview":
+            return self.cancel_preview()
+        if cmd == "theme.reset":
+            return self.reset(scope, surface_id)
+        val cur = self.resolve_for_surface(surface_id)
+        ThemeCommandResult(
+            ok: false,
+            command: cmd,
+            effective_theme_id: cur.effective_theme_id,
+            revision: self.revision,
+            persisted: false,
+            message: "unknown theme command: {cmd}"
+        )

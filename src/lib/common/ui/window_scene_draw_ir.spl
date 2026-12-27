@@ -60,6 +60,15 @@ use common.ui.window_scene.{
     _shared_wm_titlebar_height,
     _shared_wm_csd_button_rect
 }
+use common.ui.chrome_layout.{
+    WindowFrameMode,
+    ChromeStyle,
+    HeaderSpec,
+    HeaderItem,
+    HeaderSlot,
+    default_host_chrome_reservations,
+    compute_chrome_layout
+}
 use common.ui.wm_chrome_theme.{
     active_wm_theme_material_sha256,
     active_wm_theme_snapshot_present,
@@ -1304,45 +1313,94 @@ fn _draw_shared_wm_backend_circle(backend: CompositorBackend, cx: i32, cy: i32, 
             backend.fill_rect(cx - hw, cy + dy, hw * 2, 1, color)
         dy = dy + 1
 
+fn _shared_wm_browser_header_spec(window_title: text) -> HeaderSpec:
+    val items: [HeaderItem] = [
+        HeaderItem(id: "back", slot: HeaderSlot.LeadingNav, label: "<", action: "browser.back", preferred_width: 32, min_width: 28, compact_width: 28, priority: 90, collapsible: true, interactive: true, disabled: false, focused: false, aria_label: "Back"),
+        HeaderItem(id: "forward", slot: HeaderSlot.LeadingNav, label: ">", action: "browser.forward", preferred_width: 32, min_width: 28, compact_width: 28, priority: 85, collapsible: true, interactive: true, disabled: false, focused: false, aria_label: "Forward"),
+        HeaderItem(id: "reload", slot: HeaderSlot.LeadingNav, label: "R", action: "browser.reload", preferred_width: 32, min_width: 28, compact_width: 28, priority: 80, collapsible: true, interactive: true, disabled: false, focused: false, aria_label: "Reload"),
+        HeaderItem(id: "address", slot: HeaderSlot.FlexibleField, label: window_title, action: "browser.address", preferred_width: 240, min_width: 96, compact_width: 32, priority: 95, collapsible: true, interactive: true, disabled: false, focused: false, aria_label: "Address"),
+        HeaderItem(id: "go", slot: HeaderSlot.TrailingAction, label: "Go", action: "browser.go", preferred_width: 36, min_width: 32, compact_width: 32, priority: 88, collapsible: true, interactive: true, disabled: false, focused: false, aria_label: "Go")
+    ]
+    HeaderSpec(
+        title: window_title,
+        items: items,
+        edge_pad: 6,
+        item_gap: 6,
+        min_drag_width: 48,
+        touch: false,
+        rtl: false,
+        platform: "simpleos"
+    )
+
+fn _draw_geometric_caption_glyph(backend: CompositorBackend, bx: i32, by: i32, bw: i32, bh: i32, kind: text, fg: u32):
+    val cx = bx + bw / 2
+    val cy = by + bh / 2
+    if kind == "minimize":
+        backend.fill_rect(cx - 4, cy, 8, 1, fg)
+    elif kind == "maximize":
+        backend.fill_rect(cx - 4, cy - 4, 8, 1, fg)
+        backend.fill_rect(cx - 4, cy + 3, 8, 1, fg)
+        backend.fill_rect(cx - 4, cy - 3, 1, 6, fg)
+        backend.fill_rect(cx + 3, cy - 3, 1, 6, fg)
+    else:
+        var k: i32 = 0
+        while k < 7:
+            backend.fill_rect(cx - 3 + k, cy - 3 + k, 1, 1, fg)
+            backend.fill_rect(cx + 3 - k, cy - 3 + k, 1, 1, fg)
+            k = k + 1
+
 fn shared_wm_scene_draw_window_chrome(backend: CompositorBackend, window: SharedWmWindow, theme: WmChromeColors):
     if window.minimized:
         return
     val title_color = if window.focused: theme.title_focused else: theme.title_unfocused
+    val empty_spec = HeaderSpec(
+        title: window.title,
+        items: [],
+        edge_pad: 8,
+        item_gap: 8,
+        min_drag_width: 48,
+        touch: false,
+        rtl: false,
+        platform: "simpleos"
+    )
+    val spec = if window.app_id == "browser": _shared_wm_browser_header_spec(window.title) else: empty_spec
+    val res = default_host_chrome_reservations(0, 0, WM_AQUA_TITLEBAR_HEIGHT, true, true)
+    val layout = compute_chrome_layout(window.width, window.height, WindowFrameMode.Client, ChromeStyle.Studio, spec, res, 1000, 1)
+
     backend.fill_rect(window.x + WM_WINDOW_SHADOW_OFFSET_X, window.y + WM_WINDOW_SHADOW_OFFSET_Y, window.width, window.height, theme.window_shadow)
     backend.fill_rect(window.x, window.y, window.width, window.height, theme.host_window_body)
-    _wm_draw_titlebar_gradient(backend, window.x, window.y, window.width, WM_AQUA_TITLEBAR_HEIGHT, title_color)
-    val dot_r = WM_AQUA_TRAFFIC_RADIUS
-    val dot_cy = window.y + WM_AQUA_TRAFFIC_Y + dot_r
-    _draw_shared_wm_backend_circle(backend, window.x + WM_AQUA_TRAFFIC_CLOSE_X + dot_r, dot_cy, dot_r, wm_aqua_traffic_color(window.focused, "close"))
-    _draw_shared_wm_backend_circle(backend, window.x + WM_AQUA_TRAFFIC_MIN_X + dot_r, dot_cy, dot_r, wm_aqua_traffic_color(window.focused, "min"))
-    _draw_shared_wm_backend_circle(backend, window.x + WM_AQUA_TRAFFIC_MAX_X + dot_r, dot_cy, dot_r, wm_aqua_traffic_color(window.focused, "max"))
-    val title_fg = if window.focused: theme.text_primary else: WM_AQUA_UNFOCUSED_TEXT
-    _draw_shared_wm_backend_text_fit(backend, window.x + WM_AQUA_TITLE_X, window.y + 6, window.title, title_fg, title_color, if window.width > 92: (window.width - 92) / 8 else: 0)
-    backend.fill_rect(window.x + window.width - 24, window.y + 2, 20, 20, theme.close_button)
-    _draw_shared_wm_backend_text_fit(backend, window.x + window.width - 18, window.y + 4, "X", theme.text_primary, theme.close_button, 1)
-    if window.app_id == "browser":
-        val toolbar_y = window.y + 28
-        backend.fill_rect(window.x + 4, toolbar_y, window.width - 8, WM_BROWSER_TOOLBAR_HEIGHT, theme.host_window_body)
-        val labels = ["<", ">", "X", "R", "H", "*", "Go"]
-        var control_index = 0
-        val visible_control_count = _shared_wm_browser_visible_control_count(
-            window.width
-        )
-        while control_index < visible_control_count:
-            val control_x = window.x + 4 + control_index * WM_BROWSER_CONTROL_SLOT_WIDTH
-            backend.fill_rect(control_x, toolbar_y + 4, WM_BROWSER_CONTROL_DRAW_WIDTH, 36, theme.title_unfocused)
-            val label_x = if labels[control_index] == "Go":
-                control_x + 12
-            else:
-                control_x + 16
-            val label_chars = if labels[control_index] == "Go": 2 else: 1
-            _draw_shared_wm_backend_text_fit(backend, label_x, toolbar_y + 14, labels[control_index], theme.text_primary, theme.title_unfocused, label_chars)
-            control_index = control_index + 1
-        val address_x = window.x + WM_BROWSER_ADDRESS_X
-        val address_w = shared_wm_browser_address_width(window.width)
-        if address_w > 0:
-            backend.fill_rect(address_x, toolbar_y + 4, address_w, 36, 0xFFFFFFFFu32)
-            _draw_shared_wm_backend_text_fit(backend, address_x + 4, toolbar_y + 14, window.title, 0xFF111111u32, 0xFFFFFFFFu32, if address_w > 8: (address_w - 8) / 8 else: 0)
+    _wm_draw_titlebar_gradient(backend, window.x, window.y, window.width, layout.titlebar_rect.height, title_color)
+
+    # Single patent-clean right-aligned Simple Geometric Capsule caption group (minimize, maximize, close)
+    val caption_fg = if window.focused: theme.text_primary else: WM_AQUA_UNFOCUSED_TEXT
+    for btn in layout.caption_buttons:
+        val bx = window.x + btn.rect.x
+        val by = window.y + btn.rect.y
+        val bg = if btn.kind == "close" and window.focused: theme.close_button else: theme.title_unfocused
+        backend.fill_rect(bx, by, btn.rect.width, btn.rect.height, bg)
+        _draw_geometric_caption_glyph(backend, bx, by, btn.rect.width, btn.rect.height, btn.kind, caption_fg)
+
+    # Window title positioned cleanly inside left-to-caption area (only when header items don't occupy the titlebar)
+    if layout.placed_items.len() == 0 or layout.controls_in_client_row:
+        val title_fg = if window.focused: theme.text_primary else: WM_AQUA_UNFOCUSED_TEXT
+        val avail_title_w = window.width - layout.right_exclusion.width - 20
+        _draw_shared_wm_backend_text_fit(backend, window.x + 12, window.y + 6, window.title, title_fg, title_color, if avail_title_w > 0: avail_title_w / 8 else: 0)
+
+    # Draw HeaderSpec controls from the single ChromeLayout descriptor (titlebar or fallback client toolbar row)
+    if layout.controls_in_client_row and layout.client_toolbar_rect.height > 0:
+        val tb = layout.client_toolbar_rect
+        backend.fill_rect(window.x + tb.x, window.y + tb.y, tb.width, tb.height, theme.host_window_body)
+    for item in layout.placed_items:
+        val ix = window.x + item.rect.x
+        val iy = window.y + item.rect.y
+        val iw = item.rect.width
+        val ih = item.rect.height
+        val is_field = item.slot == HeaderSlot.FlexibleField
+        val bg = if is_field: 0xFFFFFFFFu32 else: theme.title_unfocused
+        val fg = if is_field: 0xFF111111u32 else: theme.text_primary
+        backend.fill_rect(ix, iy, iw, ih, bg)
+        val chars = if iw > 8: (iw - 8) / 8 else: 0
+        _draw_shared_wm_backend_text_fit(backend, ix + 4, iy + (ih - 8) / 2, item.label, fg, bg, chars)
 
 fn shared_wm_scene_render_taskbar(backend: CompositorBackend, windows: [SharedWmWindow], width: i32, height: i32, theme: WmChromeColors):
     val count = windows.len()

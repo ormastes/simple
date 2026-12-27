@@ -23,9 +23,12 @@ use std.io.window_winit.{WinitLoop, WinitWindow, WinitInput, winit_loop_new, win
 use common.image.ppm_decode.{encode_ppm_p6}
 use common.ui.viewport.{new_viewport}
 use common.ui.form_factor.{compute_form_factor}
-use common.ui.adaptive_scaffold.{NavItem, adaptive_nav_scaffold}
+use common.ui.adaptive_scaffold.{NavItem, adaptive_nav_scaffold, adaptive_workspace_scaffold}
 use common.ui.widget.{WidgetNode}
-use common.ui.builder.{column, label}
+use common.ui.builder.{
+    column, row, label, button, text_field, textarea, dialog,
+    TabItem, keyed_tabs, with_app_header
+}
 use common.ui.widget_draw_cmds.{DrawCmd, widget_tree_to_draw_cmds}
 use std.nogc_sync_mut.sffi.io.{file_write_bytes}
 
@@ -50,6 +53,67 @@ fn make_content(suffix: text) -> WidgetNode:
         label("rc_hint_{suffix}",   "Adaptive layout")
     ]
     return column("rc_content_{suffix}", items)
+
+# =========================================================================
+# UI-01 Notes Pilot Fixture (two editable notes, keyed tabs, Find, dialog)
+# =========================================================================
+
+pub struct NotesPilotState:
+    active_key: text
+    find_query: text
+    notes_body_a: text
+    notes_body_b: text
+    detail_open: bool
+    dialog_open: bool
+
+pub fn default_notes_pilot_state() -> NotesPilotState:
+    NotesPilotState(
+        active_key: "doc-notes",
+        find_query: "",
+        notes_body_a: "Welcome to Simple Notes.",
+        notes_body_b: "Draft release notes for 1.0.0.",
+        detail_open: true,
+        dialog_open: false
+    )
+
+pub fn build_notes_pilot_root(prefix: text, vp_w: i32, vp_h: i32, platform: text, touch: bool, state: NotesPilotState) -> WidgetNode:
+    """Build the UI-01 Notes pilot tree: two editable notes, keyed tabs, Find,
+    New button, adaptive workspace, and optional nested dialog."""
+    val vp = new_viewport(vp_w, vp_h, "gui")
+    val ff = compute_form_factor(vp, platform, touch)
+    val tabs_items = [
+        TabItem(key: "doc-notes", label: "Notes", closable: true, dirty: false),
+        TabItem(key: "doc-draft", label: "Draft", closable: true, dirty: true)
+    ]
+    val docs = keyed_tabs("{prefix}_docs", tabs_items, state.active_key)
+    val find = text_field("{prefix}_find", state.find_query, "Find")
+    val add = button("{prefix}_new", "New", "note.new")
+
+    val list_pane = column("{prefix}_note_list", [
+        button("{prefix}_select_notes", "Notes", "note.select.doc-notes"),
+        button("{prefix}_select_draft", "Draft", "note.select.doc-draft")
+    ])
+    val active_body = if state.active_key == "doc-draft": state.notes_body_b else: state.notes_body_a
+    var editor_children: [WidgetNode] = [
+        label("{prefix}_editor_title", if state.active_key == "doc-draft": "Draft" else: "Notes"),
+        textarea("{prefix}_editor_body", active_body, "Write note...", 8)
+    ]
+    if state.dialog_open:
+        editor_children.push(dialog("{prefix}_confirm_dialog", "Unsaved Changes", [
+            label("{prefix}_dialog_msg", "Save changes before closing?"),
+            button("{prefix}_dialog_save", "Save", "note.save"),
+            button("{prefix}_dialog_cancel", "Cancel", "dialog.close")
+        ]))
+    val editor_pane = column("{prefix}_editor", editor_children)
+    val workspace = adaptive_workspace_scaffold(
+        "{prefix}_workspace",
+        make_items(),
+        list_pane,
+        editor_pane,
+        ff,
+        state.detail_open
+    )
+    with_app_header(workspace, Some(docs), Some(find), [add])
 
 # =========================================================================
 # Draw one viewport via CpuBackend and return pixels
