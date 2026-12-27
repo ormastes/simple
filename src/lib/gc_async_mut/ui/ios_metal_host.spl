@@ -43,6 +43,9 @@ use std.common.ui.draw_ir.{
     draw_ir_source_gui_ast
 }
 use std.common.ui.widget.{UITree, UIEvent}
+use std.common.ui.adaptive_scaffold.{choose_nav_pattern_for_workspace}
+use std.common.ui.form_factor.{compute_form_factor}
+use std.common.ui.viewport.{new_viewport}
 use std.common.ui.a2ui.surface_state.{A2uiSurfaceState, a2ui_surface_to_ui_tree}
 use std.nogc_sync_mut.ui.widget_draw_ir_font.{widget_tree_to_draw_ir_with_theme_font}
 use std.common.ui.draw_ir_device_scale.{draw_ir_composition_at_device_scale}
@@ -125,6 +128,78 @@ fn _translate_batch(batch: DrawIrBatch, dx: i32, dy: i32) -> DrawIrBatch:
     moved.commands = cmds
     moved
 
+@allow(primitive_api)  # reason: UIKit logical-point keyboard rectangle and floating/animation flags
+pub struct IosKeyboardRect:
+    visible: bool
+    floating: bool
+    animating: bool
+    x_pt: i32
+    y_pt: i32
+    width_pt: i32
+    height_pt: i32
+
+@allow(primitive_api)  # reason: constructor for docked or iPad floating UIKit keyboard rect
+pub fn ios_keyboard_rect_new(
+    visible: bool,
+    floating: bool,
+    animating: bool,
+    x_pt: i32,
+    y_pt: i32,
+    width_pt: i32,
+    height_pt: i32
+) -> IosKeyboardRect:
+    IosKeyboardRect(
+        visible: visible,
+        floating: floating,
+        animating: animating,
+        x_pt: x_pt,
+        y_pt: y_pt,
+        width_pt: width_pt,
+        height_pt: height_pt
+    )
+
+@allow(primitive_api)  # reason: iOS editor viewport/scroll adjustment preserving stable navigation class
+pub struct IosKeyboardViewportState:
+    stable_nav_pattern: text
+    editor_x_pt: i32
+    editor_y_pt: i32
+    editor_w_pt: i32
+    editor_h_pt: i32
+    scroll_offset_y_pt: i32
+    occluded_bottom_pt: i32
+    floating_overlap: bool
+
+@allow(primitive_api)  # reason: iOS interactive swipe-Back gesture state and unsaved-draft veto counters
+pub struct IosPredictiveBackState:
+    active: bool
+    progress_permille: i32
+    swipe_edge: text
+    unsaved_draft: bool
+    vetoed: bool
+    confirmation_prompt_requested: bool
+    completed_count: i64
+    veto_count: i64
+
+pub fn default_ios_predictive_back_state() -> IosPredictiveBackState:
+    IosPredictiveBackState(
+        active: false,
+        progress_permille: 0,
+        swipe_edge: "left",
+        unsaved_draft: false,
+        vetoed: false,
+        confirmation_prompt_requested: false,
+        completed_count: 0,
+        veto_count: 0
+    )
+
+@allow(primitive_api)  # reason: iOS swipe-Back step outcome with progress permille and veto flag
+pub struct IosPredictiveBackOutcome:
+    action: text
+    allowed_navigation: bool
+    vetoed: bool
+    progress_permille: i32
+    request_discard_confirmation: bool
+
 pub class IosMetalGuiHost:
     surface_host: IosMetalSurfaceHost
     insets: IosSafeAreaInsets
@@ -148,6 +223,8 @@ pub class IosMetalGuiHost:
     ime_marked_text: text
     last_receipt: IosMetalFrameReceipt?
     last_composition: DrawIrComposition?
+    active_keyboard: IosKeyboardRect
+    predictive_back: IosPredictiveBackState
 
     static fn create(allow_software_fallback: bool = false, production_no_readback: bool = false) -> IosMetalGuiHost:
         """Create an iOS Metal GUI host bridging UISession/UITree/A2UI to Engine2D."""
@@ -173,7 +250,9 @@ pub class IosMetalGuiHost:
             ime_visible: false,
             ime_marked_text: "",
             last_receipt: None,
-            last_composition: None
+            last_composition: None,
+            active_keyboard: ios_keyboard_rect_new(false, false, false, 0, 0, 0, 0),
+            predictive_back: default_ios_predictive_back_state()
         )
 
     static fn create_simulated_fallback() -> IosMetalGuiHost:
@@ -353,6 +432,188 @@ pub class IosMetalGuiHost:
         self.mark_full_damage()
         Ok(true)
 
+    fn _permanent_safe_rect_pt() -> (i32, i32, i32, i32):
+        """Compute permanent UIKit safe-area bounds in logical points excluding transient keyboard."""
+        val k = if self.device_scale >= 1: self.device_scale else: 1
+        val base_w_pt = if self.surface_w > 0: (self.surface_w / k) else: self.metrics.width_pt.to_i32()
+        val base_h_pt = if self.surface_h > 0: (self.surface_h / k) else: self.metrics.height_pt.to_i32()
+        if base_w_pt <= 0 or base_h_pt <= 0:
+            return (0, 0, 1, 1)
+        val left_pt = if self.insets.left > 0: self.insets.left.to_i32() else: 0
+        val right_pt = if self.insets.right > 0: self.insets.right.to_i32() else: 0
+        val top_pt = if self.insets.top > 0: self.insets.top.to_i32() else: 0
+        val bottom_pt = if self.insets.bottom > 0: self.insets.bottom.to_i32() else: 0
+        val cx = if left_pt < base_w_pt: left_pt else: base_w_pt
+        val cy = if top_pt < base_h_pt: top_pt else: base_h_pt
+        val cw = base_w_pt - cx - right_pt
+        val ch = base_h_pt - cy - bottom_pt
+        (cx, cy, if cw > 1: cw else: 1, if ch > 1: ch else: 1)
+
+    fn stable_navigation_pattern(has_two_panes: bool = false) -> text:
+        """Classify navigation from permanent UIKit safe window points so transient
+        keyboard animation and floating keyboards never flip navigation class."""
+        val (_, _, pw_pt, ph_pt) = self._permanent_safe_rect_pt()
+        val k = if self.device_scale >= 1: self.device_scale else: 1
+        val vp = new_viewport(pw_pt, ph_pt, "ios")
+        val ff = compute_form_factor(vp, "ios", true, k * 1000)
+        choose_nav_pattern_for_workspace(ff, has_two_panes)
+
+    me apply_keyboard_occlusion(
+        keyboard: IosKeyboardRect,
+        caret_x_pt: i32 = 0,
+        caret_y_pt: i32 = 0,
+        caret_h_pt: i32 = 22,
+        current_scroll_y_pt: i32 = 0,
+        has_two_panes: bool = false
+    ) -> IosKeyboardViewportState:
+        """Update UIKit keyboard occlusion (docked or iPad floating keyboard) while
+        keeping navigation class stable and scrolling the caret clear of overlap."""
+        self.active_keyboard = keyboard
+        self.ime_visible = keyboard.visible
+        val nav = self.stable_navigation_pattern(has_two_panes)
+        val (px, py, pw, ph) = self._permanent_safe_rect_pt()
+        val safe_caret_h = if caret_h_pt > 0: caret_h_pt else: 1
+        var scroll_y = if current_scroll_y_pt >= 0: current_scroll_y_pt else: 0
+        var ed_h = ph
+        var occluded_bottom: i32 = 0
+        var floating_hit = false
+
+        if keyboard.visible and keyboard.width_pt > 0 and keyboard.height_pt > 0:
+            if not keyboard.floating:
+                val perm_bottom = py + ph
+                val kb_top = if keyboard.y_pt > 0: keyboard.y_pt else: (perm_bottom - keyboard.height_pt)
+                if kb_top < perm_bottom:
+                    occluded_bottom = perm_bottom - kb_top
+                val avail = ph - occluded_bottom
+                ed_h = if avail > 1: avail else: 1
+                val caret_bottom_screen = py + (caret_y_pt - scroll_y) + safe_caret_h
+                val visible_bottom = py + ed_h
+                if caret_bottom_screen > visible_bottom:
+                    scroll_y = scroll_y + (caret_bottom_screen - visible_bottom)
+            else:
+                # iPadOS floating keyboard: preserve full editor bounds and test actual floating rect
+                val kb_left = keyboard.x_pt
+                val kb_right = keyboard.x_pt + keyboard.width_pt
+                val kb_top = keyboard.y_pt
+                val kb_bottom = keyboard.y_pt + keyboard.height_pt
+                val caret_screen_x = px + caret_x_pt
+                val caret_screen_y = py + (caret_y_pt - scroll_y)
+                val caret_screen_bottom = caret_screen_y + safe_caret_h
+                val horiz_overlap = caret_screen_x >= kb_left and caret_screen_x < kb_right
+                val vert_overlap = caret_screen_bottom > kb_top and caret_screen_y < kb_bottom
+                if horiz_overlap and vert_overlap:
+                    floating_hit = true
+                    scroll_y = scroll_y + (caret_screen_bottom - kb_top)
+
+        self.mark_full_damage()
+        IosKeyboardViewportState(
+            stable_nav_pattern: nav,
+            editor_x_pt: px,
+            editor_y_pt: py,
+            editor_w_pt: pw,
+            editor_h_pt: ed_h,
+            scroll_offset_y_pt: scroll_y,
+            occluded_bottom_pt: occluded_bottom,
+            floating_overlap: floating_hit
+        )
+
+    me set_unsaved_draft(has_unsaved_draft: bool):
+        """Mark whether the active scene holds an unsaved draft that vetoes swipe-Back."""
+        var st = self.predictive_back
+        st.unsaved_draft = has_unsaved_draft
+        if not has_unsaved_draft:
+            st.vetoed = false
+            st.confirmation_prompt_requested = false
+        self.predictive_back = st
+
+    me begin_predictive_back(swipe_edge: text = "left") -> IosPredictiveBackOutcome:
+        """Start an interactive UIKit edge-swipe Back gesture."""
+        val edge = if swipe_edge.trim().to_lower() == "right": "right" else: "left"
+        var st = self.predictive_back
+        st.active = true
+        st.progress_permille = 0
+        st.swipe_edge = edge
+        st.vetoed = false
+        self.predictive_back = st
+        self.mark_full_damage()
+        IosPredictiveBackOutcome(
+            action: "previewing",
+            allowed_navigation: not st.unsaved_draft,
+            vetoed: false,
+            progress_permille: 0,
+            request_discard_confirmation: st.unsaved_draft
+        )
+
+    me update_predictive_back(progress_permille: i32) -> IosPredictiveBackOutcome:
+        """Advance interactive swipe-Back progress (0..1000 permille)."""
+        val clamped = if progress_permille < 0:
+            0
+        elif progress_permille > 1000:
+            1000
+        else:
+            progress_permille
+        var st = self.predictive_back
+        st.active = true
+        st.progress_permille = clamped
+        self.predictive_back = st
+        self.mark_full_damage()
+        IosPredictiveBackOutcome(
+            action: "previewing",
+            allowed_navigation: not st.unsaved_draft,
+            vetoed: false,
+            progress_permille: clamped,
+            request_discard_confirmation: st.unsaved_draft
+        )
+
+    me cancel_predictive_back() -> IosPredictiveBackOutcome:
+        """Cancel interactive swipe-Back gesture and retain current editor state."""
+        var st = self.predictive_back
+        st.active = false
+        st.progress_permille = 0
+        st.vetoed = false
+        self.predictive_back = st
+        self.mark_full_damage()
+        IosPredictiveBackOutcome(
+            action: "cancelled",
+            allowed_navigation: false,
+            vetoed: false,
+            progress_permille: 0,
+            request_discard_confirmation: false
+        )
+
+    me commit_predictive_back(session: UISession) -> IosPredictiveBackOutcome:
+        """Commit interactive swipe-Back gesture, honoring unsaved-draft Back veto."""
+        var st = self.predictive_back
+        st.active = false
+        if st.unsaved_draft:
+            st.progress_permille = 0
+            st.vetoed = true
+            st.confirmation_prompt_requested = true
+            st.veto_count = st.veto_count + 1
+            self.predictive_back = st
+            self.mark_full_damage()
+            return IosPredictiveBackOutcome(
+                action: "vetoed-unsaved-draft",
+                allowed_navigation: false,
+                vetoed: true,
+                progress_permille: 0,
+                request_discard_confirmation: true
+            )
+        st.progress_permille = 1000
+        st.vetoed = false
+        st.confirmation_prompt_requested = false
+        st.completed_count = st.completed_count + 1
+        self.predictive_back = st
+        session.dispatch(UIEvent.Action(name: "back"))
+        self.mark_full_damage()
+        IosPredictiveBackOutcome(
+            action: "navigated-back",
+            allowed_navigation: true,
+            vetoed: false,
+            progress_permille: 1000,
+            request_discard_confirmation: false
+        )
+
     me sync_a2ui_surface(session: UISession, surface: A2uiSurfaceState) -> Result<UITree, text>:
         """Lower an A2uiSurfaceState into UITree, update the shared UISession, and mark dirty."""
         val tree = match a2ui_surface_to_ui_tree(surface):
@@ -478,4 +739,7 @@ pub class IosMetalGuiHost:
     me shutdown():
         self.surface_host.shutdown()
 
+export IosKeyboardRect, IosKeyboardViewportState
+export IosPredictiveBackState, IosPredictiveBackOutcome
+export ios_keyboard_rect_new, default_ios_predictive_back_state
 export IosMetalGuiHost

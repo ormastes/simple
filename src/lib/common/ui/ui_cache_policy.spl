@@ -1,0 +1,444 @@
+#![allow(primitive_api)] # UI disk cache policy models byte budgets, version numbers, and LRU logical timestamps
+# Bounded Versioned LRU UI Disk Cache Policy (Section 10)
+#
+# Implements Section 10 storage policy of the Simple UI cross-platform plan:
+#   - Initial optional UI disk cache caps:
+#       * Mobile: 32 MiB (33_554_432 bytes)
+#       * Desktop: 128 MiB (134_217_728 bytes)
+#       * TUI: 0 bytes (no persistent render cache)
+#       * Freestanding boot: 0 bytes (no persistent render cache)
+#   - Versioned entries with atomic index generation & schema invalidation
+#   - Reserved free-space check disabling cache writes first on low disk space
+#   - Least-recently-used (LRU) eviction trimming occupancy to <= 75% on overflow
+#   - Strictly keeps user files, drafts, settings, credentials, installed packages,
+#     and rollback state outside the render cache; clean clear/uninstall preserves them.
+#
+# Layering invariant: ZERO I/O, ZERO SFFI/extern fn, ZERO os/nogc_sync_mut/gc_async_mut imports.
+
+@allow(primitive_api)  # reason: cache index schema version integer
+pub val UI_CACHE_SCHEMA_VERSION: i32 = 1
+@allow(primitive_api)  # reason: Section 10 initial mobile UI cache cap (32 MiB)
+pub val UI_CACHE_CAP_MOBILE_BYTES: i64 = 33554432
+@allow(primitive_api)  # reason: Section 10 initial desktop UI cache cap (128 MiB)
+pub val UI_CACHE_CAP_DESKTOP_BYTES: i64 = 134217728
+@allow(primitive_api)  # reason: Section 10 TUI starts with no persistent render cache
+pub val UI_CACHE_CAP_TUI_BYTES: i64 = 0
+@allow(primitive_api)  # reason: Section 10 freestanding boot starts with no persistent render cache
+pub val UI_CACHE_CAP_FREESTANDING_BYTES: i64 = 0
+@allow(primitive_api)  # reason: Section 10 overflow trim target permille (75% = 750/1000)
+pub val UI_CACHE_TRIM_TARGET_PERMILLE: i64 = 750
+@allow(primitive_api)  # reason: default reserved free disk space floor (64 MiB) before cache writes disable
+pub val UI_CACHE_DEFAULT_RESERVED_FREE_BYTES: i64 = 67108864
+
+pub enum UiCacheTargetProfile:
+    Mobile
+    Desktop
+    Tui
+    Freestanding
+
+pub enum UiCacheArtifactKind:
+    Thumbnail
+    ShaderArtifact
+    ThemeSnapshot
+    GlyphAtlas
+    UserDraft
+    UserSettings
+    Credentials
+    InstalledPackage
+    RollbackState
+
+@allow(primitive_api)  # reason: returns target byte cap for UI disk cache policy
+pub fn default_ui_cache_cap_bytes(target: UiCacheTargetProfile) -> i64:
+    """Return Section 10 initial UI disk cache byte cap for the target profile."""
+    match target:
+        case UiCacheTargetProfile.Mobile: UI_CACHE_CAP_MOBILE_BYTES
+        case UiCacheTargetProfile.Desktop: UI_CACHE_CAP_DESKTOP_BYTES
+        case UiCacheTargetProfile.Tui: UI_CACHE_CAP_TUI_BYTES
+        case UiCacheTargetProfile.Freestanding: UI_CACHE_CAP_FREESTANDING_BYTES
+
+@allow(primitive_api)  # reason: maps platform/mode name to UI disk cache byte cap
+pub fn default_ui_cache_cap_for_name(target_name: text) -> i64:
+    """Resolve UI disk cache byte cap from lowercase target/backend name."""
+    val norm = target_name.trim().to_lower()
+    if norm == "mobile" or norm == "android" or norm == "ios" or norm == "android_vulkan" or norm == "ios_metal":
+        return UI_CACHE_CAP_MOBILE_BYTES
+    if norm == "desktop" or norm == "linux" or norm == "macos" or norm == "windows" or norm == "bsd" or norm == "gui":
+        return UI_CACHE_CAP_DESKTOP_BYTES
+    if norm == "tui" or norm == "terminal":
+        return UI_CACHE_CAP_TUI_BYTES
+    if norm == "freestanding" or norm == "simpleos" or norm == "simpleos_boot" or norm == "baremetal":
+        return UI_CACHE_CAP_FREESTANDING_BYTES
+    UI_CACHE_CAP_TUI_BYTES
+
+@allow(primitive_api)  # reason: boolean predicate separating reconstructible cache items from durable user data
+pub fn ui_cache_kind_is_reconstructible(kind: UiCacheArtifactKind) -> bool:
+    """Only reconstructible render artifacts belong in the evictable UI cache.
+    User drafts, settings, credentials, packages, and rollback state are forbidden."""
+    match kind:
+        case UiCacheArtifactKind.Thumbnail: true
+        case UiCacheArtifactKind.ShaderArtifact: true
+        case UiCacheArtifactKind.ThemeSnapshot: true
+        case UiCacheArtifactKind.GlyphAtlas: true
+        case _: false
+
+pub fn ui_cache_kind_label(kind: UiCacheArtifactKind) -> text:
+    match kind:
+        case UiCacheArtifactKind.Thumbnail: "thumbnail"
+        case UiCacheArtifactKind.ShaderArtifact: "shader_artifact"
+        case UiCacheArtifactKind.ThemeSnapshot: "theme_snapshot"
+        case UiCacheArtifactKind.GlyphAtlas: "glyph_atlas"
+        case UiCacheArtifactKind.UserDraft: "user_draft"
+        case UiCacheArtifactKind.UserSettings: "user_settings"
+        case UiCacheArtifactKind.Credentials: "credentials"
+        case UiCacheArtifactKind.InstalledPackage: "installed_package"
+        case UiCacheArtifactKind.RollbackState: "rollback_state"
+
+@allow(primitive_api)  # reason: versioned LRU entry metadata with byte size and logical access tick
+pub struct UiCacheEntry:
+    key: text
+    kind: UiCacheArtifactKind
+    schema_version: i32
+    content_version: text
+    size_bytes: i64
+    last_access_tick: i64
+
+@allow(primitive_api)  # reason: cache write outcome reporting evicted keys, occupancy, and low-space state
+pub struct UiCacheWriteResult:
+    stored: bool
+    reason: text
+    evicted_keys: [text]
+    bytes_used_after: i64
+    writes_disabled_low_space: bool
+    index_generation: i64
+
+@allow(primitive_api)  # reason: clean uninstall receipt reporting cleared cache bytes and preserved durable state count
+pub struct UiCacheClearReceipt:
+    removed_entries: i64
+    reclaimed_bytes: i64
+    preserved_external_items: i64
+    index_generation: i64
+
+@allow(primitive_api)  # reason: bounded versioned LRU UI disk cache policy state machine
+pub class UiLruCachePolicy:
+    target: UiCacheTargetProfile
+    schema_version: i32
+    max_bytes: i64
+    reserved_free_bytes: i64
+    available_free_bytes: i64
+    writes_disabled_low_space: bool
+    clock_tick: i64
+    index_generation: i64
+    entries: [UiCacheEntry]
+    external_durable_items: Dict<text, text>
+    eviction_count: i64
+
+    static fn for_target(
+        target: UiCacheTargetProfile,
+        available_free_bytes: i64 = 1073741824,
+        reserved_free_bytes: i64 = UI_CACHE_DEFAULT_RESERVED_FREE_BYTES
+    ) -> UiLruCachePolicy:
+        """Create a Section 10 bounded LRU cache policy with target default byte cap."""
+        val cap = default_ui_cache_cap_bytes(target)
+        val safe_reserved = if reserved_free_bytes >= 0: reserved_free_bytes else: 0
+        val low_space = available_free_bytes < safe_reserved
+        UiLruCachePolicy(
+            target: target,
+            schema_version: UI_CACHE_SCHEMA_VERSION,
+            max_bytes: cap,
+            reserved_free_bytes: safe_reserved,
+            available_free_bytes: available_free_bytes,
+            writes_disabled_low_space: low_space,
+            clock_tick: 0,
+            index_generation: 1,
+            entries: [],
+            external_durable_items: {},
+            eviction_count: 0
+        )
+
+    static fn with_custom_cap(
+        target: UiCacheTargetProfile,
+        max_bytes: i64,
+        available_free_bytes: i64 = 1073741824,
+        reserved_free_bytes: i64 = UI_CACHE_DEFAULT_RESERVED_FREE_BYTES
+    ) -> UiLruCachePolicy:
+        """Create a cache policy with an explicit byte cap (useful for deterministic unit tests)."""
+        val safe_cap = if max_bytes >= 0: max_bytes else: 0
+        val safe_reserved = if reserved_free_bytes >= 0: reserved_free_bytes else: 0
+        val low_space = available_free_bytes < safe_reserved
+        UiLruCachePolicy(
+            target: target,
+            schema_version: UI_CACHE_SCHEMA_VERSION,
+            max_bytes: safe_cap,
+            reserved_free_bytes: safe_reserved,
+            available_free_bytes: available_free_bytes,
+            writes_disabled_low_space: low_space,
+            clock_tick: 0,
+            index_generation: 1,
+            entries: [],
+            external_durable_items: {},
+            eviction_count: 0
+        )
+
+    fn persistent_enabled() -> bool:
+        self.max_bytes > 0
+
+    fn trim_target_bytes() -> i64:
+        """Return 75% of max_bytes (the target ceiling after an overflow eviction sweep)."""
+        (self.max_bytes * UI_CACHE_TRIM_TARGET_PERMILLE) / 1000
+
+    fn total_bytes() -> i64:
+        var sum: i64 = 0
+        for e in self.entries:
+            sum = sum + e.size_bytes
+        sum
+
+    fn entry_count() -> i64:
+        self.entries.len().to_i64()
+
+    me set_available_free_space(free_bytes: i64):
+        """Update observed disk free space; disables cache writes first when below reserved floor."""
+        self.available_free_bytes = if free_bytes >= 0: free_bytes else: 0
+        self.writes_disabled_low_space = self.available_free_bytes < self.reserved_free_bytes
+
+    me register_external_durable_state(key: text, value: text):
+        """Record user drafts, settings, credentials, or packages stored OUTSIDE the cache."""
+        val k = key.trim()
+        if k != "":
+            self.external_durable_items[k] = value
+
+    fn get_external_durable_state(key: text) -> text?:
+        val k = key.trim()
+        if k != "" and self.external_durable_items.contains_key(k):
+            return Some(self.external_durable_items[k])
+        None
+
+    fn external_durable_count() -> i64:
+        self.external_durable_items.keys().len().to_i64()
+
+    me _remove_key_in_place(key: text):
+        var kept: [UiCacheEntry] = []
+        for e in self.entries:
+            if e.key != key:
+                kept.push(e)
+        self.entries = kept
+
+    me _evict_oldest_one() -> text?:
+        if self.entries.len() == 0:
+            return None
+        var oldest_idx: i64 = 0
+        var oldest_tick: i64 = self.entries[0].last_access_tick
+        var idx: i64 = 1
+        val count = self.entries.len().to_i64()
+        while idx < count:
+            if self.entries[idx].last_access_tick < oldest_tick:
+                oldest_tick = self.entries[idx].last_access_tick
+                oldest_idx = idx
+            idx = idx + 1
+        val victim_key = self.entries[oldest_idx].key
+        var next: [UiCacheEntry] = []
+        var j: i64 = 0
+        while j < count:
+            if j != oldest_idx:
+                next.push(self.entries[j])
+            j = j + 1
+        self.entries = next
+        self.eviction_count = self.eviction_count + 1
+        Some(victim_key)
+
+    me put(
+        key: text,
+        kind: UiCacheArtifactKind,
+        content_version: text,
+        size_bytes: i64,
+        entry_schema_version: i32 = UI_CACHE_SCHEMA_VERSION
+    ) -> UiCacheWriteResult:
+        """Insert or update a versioned reconstructible artifact in the bounded LRU cache."""
+        val clean_key = key.trim()
+        if clean_key == "" or size_bytes <= 0:
+            return UiCacheWriteResult(
+                stored: false,
+                reason: "invalid-key-or-size",
+                evicted_keys: [],
+                bytes_used_after: self.total_bytes(),
+                writes_disabled_low_space: self.writes_disabled_low_space,
+                index_generation: self.index_generation
+            )
+        if not ui_cache_kind_is_reconstructible(kind):
+            return UiCacheWriteResult(
+                stored: false,
+                reason: "non-reconstructible-kind-rejected",
+                evicted_keys: [],
+                bytes_used_after: self.total_bytes(),
+                writes_disabled_low_space: self.writes_disabled_low_space,
+                index_generation: self.index_generation
+            )
+        if self.max_bytes <= 0:
+            return UiCacheWriteResult(
+                stored: false,
+                reason: "persistent-cache-disabled",
+                evicted_keys: [],
+                bytes_used_after: 0,
+                writes_disabled_low_space: self.writes_disabled_low_space,
+                index_generation: self.index_generation
+            )
+        if entry_schema_version != self.schema_version:
+            return UiCacheWriteResult(
+                stored: false,
+                reason: "schema-version-mismatch",
+                evicted_keys: [],
+                bytes_used_after: self.total_bytes(),
+                writes_disabled_low_space: self.writes_disabled_low_space,
+                index_generation: self.index_generation
+            )
+        if self.available_free_bytes < self.reserved_free_bytes or (self.available_free_bytes - size_bytes) < self.reserved_free_bytes:
+            self.writes_disabled_low_space = true
+            return UiCacheWriteResult(
+                stored: false,
+                reason: "low-free-space-writes-disabled",
+                evicted_keys: [],
+                bytes_used_after: self.total_bytes(),
+                writes_disabled_low_space: true,
+                index_generation: self.index_generation
+            )
+        self.writes_disabled_low_space = false
+        val trim_cap = self.trim_target_bytes()
+        if size_bytes > self.max_bytes:
+            return UiCacheWriteResult(
+                stored: false,
+                reason: "entry-exceeds-cache-cap",
+                evicted_keys: [],
+                bytes_used_after: self.total_bytes(),
+                writes_disabled_low_space: false,
+                index_generation: self.index_generation
+            )
+
+        # Deduplicate existing key before accounting for overflow
+        self._remove_key_in_place(clean_key)
+
+        var evicted: [text] = []
+        val projected = self.total_bytes() + size_bytes
+        if projected > self.max_bytes:
+            # Overflow! Trim total occupancy (including new item) down to <= 75% of max_bytes
+            # whenever the new item itself fits within trim_cap; otherwise evict all older entries.
+            val target_total = if size_bytes <= trim_cap: trim_cap else: self.max_bytes
+            while self.entries.len() > 0 and (self.total_bytes() + size_bytes) > target_total:
+                if val Some(victim) = self._evict_oldest_one():
+                    evicted.push(victim)
+                else:
+                    break
+
+        self.clock_tick = self.clock_tick + 1
+        self.entries.push(UiCacheEntry(
+            key: clean_key,
+            kind: kind,
+            schema_version: entry_schema_version,
+            content_version: content_version,
+            size_bytes: size_bytes,
+            last_access_tick: self.clock_tick
+        ))
+        self.index_generation = self.index_generation + 1
+        UiCacheWriteResult(
+            stored: true,
+            reason: "stored",
+            evicted_keys: evicted,
+            bytes_used_after: self.total_bytes(),
+            writes_disabled_low_space: false,
+            index_generation: self.index_generation
+        )
+
+    me get(key: text, expected_content_version: text = "") -> UiCacheEntry?:
+        """Lookup a versioned cache entry, updating its LRU timestamp on hit and
+        evicting automatically on schema or content version mismatch."""
+        val clean_key = key.trim()
+        if clean_key == "":
+            return None
+        var hit_idx: i64 = -1
+        var i: i64 = 0
+        val count = self.entries.len().to_i64()
+        while i < count:
+            if self.entries[i].key == clean_key:
+                hit_idx = i
+                break
+            i = i + 1
+        if hit_idx < 0:
+            return None
+        val found = self.entries[hit_idx]
+        val version_stale = (found.schema_version != self.schema_version or
+            (expected_content_version != "" and found.content_version != expected_content_version))
+        if version_stale:
+            self._remove_key_in_place(clean_key)
+            self.index_generation = self.index_generation + 1
+            return None
+        self.clock_tick = self.clock_tick + 1
+        val touched = UiCacheEntry(
+            key: found.key,
+            kind: found.kind,
+            schema_version: found.schema_version,
+            content_version: found.content_version,
+            size_bytes: found.size_bytes,
+            last_access_tick: self.clock_tick
+        )
+        var updated: [UiCacheEntry] = []
+        var j: i64 = 0
+        while j < count:
+            if j == hit_idx:
+                updated.push(touched)
+            else:
+                updated.push(self.entries[j])
+            j = j + 1
+        self.entries = updated
+        Some(touched)
+
+    me upgrade_schema_version(new_schema_version: i32) -> i64:
+        """Advance cache schema version and purge any entries from older schema versions."""
+        var kept: [UiCacheEntry] = []
+        var purged: i64 = 0
+        for e in self.entries:
+            if e.schema_version == new_schema_version:
+                kept.push(e)
+            else:
+                purged = purged + 1
+        self.entries = kept
+        self.schema_version = new_schema_version
+        self.index_generation = self.index_generation + 1
+        purged
+
+    me clear_cache() -> UiCacheClearReceipt:
+        """Clear all reconstructible cache artifacts while preserving external user drafts/settings."""
+        val removed = self.entries.len().to_i64()
+        val bytes = self.total_bytes()
+        self.entries = []
+        self.index_generation = self.index_generation + 1
+        UiCacheClearReceipt(
+            removed_entries: removed,
+            reclaimed_bytes: bytes,
+            preserved_external_items: self.external_durable_count(),
+            index_generation: self.index_generation
+        )
+
+    me clean_uninstall() -> UiCacheClearReceipt:
+        """Reclaim all UI render cache files on app/theme uninstall while preserving user drafts & settings."""
+        self.clear_cache()
+
+    fn serialize_atomic_index_sdn() -> text:
+        """Serialize the versioned cache index in canonical SDN format for atomic index writes."""
+        var lines: [text] = []
+        lines.push("ui_cache_index:")
+        lines.push("    schema_version: {self.schema_version}")
+        lines.push("    generation: {self.index_generation}")
+        lines.push("    max_bytes: {self.max_bytes}")
+        lines.push("    used_bytes: {self.total_bytes()}")
+        lines.push("entries:")
+        for e in self.entries:
+            lines.push("    - key: {e.key}")
+            lines.push("      kind: {ui_cache_kind_label(e.kind)}")
+            lines.push("      version: {e.content_version}")
+            lines.push("      size_bytes: {e.size_bytes}")
+            lines.push("      tick: {e.last_access_tick}")
+        lines.join("\n") + "\n"
+
+export UI_CACHE_SCHEMA_VERSION, UI_CACHE_CAP_MOBILE_BYTES, UI_CACHE_CAP_DESKTOP_BYTES
+export UI_CACHE_CAP_TUI_BYTES, UI_CACHE_CAP_FREESTANDING_BYTES
+export UI_CACHE_TRIM_TARGET_PERMILLE, UI_CACHE_DEFAULT_RESERVED_FREE_BYTES
+export UiCacheTargetProfile, UiCacheArtifactKind, UiCacheEntry, UiCacheWriteResult, UiCacheClearReceipt, UiLruCachePolicy
+export default_ui_cache_cap_bytes, default_ui_cache_cap_for_name, ui_cache_kind_is_reconstructible, ui_cache_kind_label

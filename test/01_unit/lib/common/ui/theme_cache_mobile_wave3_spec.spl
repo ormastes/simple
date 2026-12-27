@@ -1,0 +1,558 @@
+# Wave 3 Unit Spec: Theme Commands, WCAG 2.2 Contrast, Atomic Theme Install,
+# Bounded Versioned LRU UI Cache, Declarative/TUI Packager & Mobile Runtime Polish
+#
+# Covers Lane A3 (UI-05 & Section 10 cache) and Lane A5 (UI-07 mobile runtime & packager) of:
+# doc/03_plan/ui/simple_ui_across_terminals_desktop_mobile_simpleos_2026-12-27.md
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{dir_exists, dir_remove_all, file_exists, file_read, getpid}
+use common.ui.widget.{UITree}
+use common.ui.builder.{column, text_field, button}
+use common.ui.theme_manager.{ThemeManager}
+use common.ui.theme_commands.{
+    THEME_SCOPE_APP,
+    THEME_SCOPE_SURFACE,
+    THEME_SCOPE_DESKTOP,
+    WCAG_AA_NORMAL_MIN_MILLI,
+    WCAG_AA_LARGE_OR_UI_MIN_MILLI,
+    ThemeCommandRouter,
+    wcag_composite_over_opaque,
+    wcag_contrast_ratio_milli,
+    wcag_meets_aa_normal,
+    wcag_meets_aa_large_or_ui,
+    wcag_suggest_opaque_fallback,
+    wcag_audit_surface_contrast
+}
+use common.ui.ui_cache_policy.{
+    UI_CACHE_SCHEMA_VERSION,
+    UI_CACHE_CAP_MOBILE_BYTES,
+    UI_CACHE_CAP_DESKTOP_BYTES,
+    UI_CACHE_CAP_TUI_BYTES,
+    UI_CACHE_CAP_FREESTANDING_BYTES,
+    UiCacheTargetProfile,
+    UiCacheArtifactKind,
+    UiLruCachePolicy,
+    default_ui_cache_cap_bytes,
+    default_ui_cache_cap_for_name
+}
+use std.nogc_sync_mut.ui.theme_package.{
+    StagedThemeAsset,
+    list_registered_theme_ids,
+    stage_and_validate_theme_package,
+    uninstall_user_theme_safely
+}
+use std.nogc_sync_mut.ui.session.{UISession}
+use std.nogc_sync_mut.package.mobile.manifest.{default_mobile_manifest}
+use std.nogc_sync_mut.package.mobile.planner.{
+    generate_declarative_mobile_entry,
+    resolve_dependency_closure,
+    validate_tui_only_dependency_closure
+}
+use common.ui.embedded_runtime.{MobilePlatformTarget, MobileGuiBackendKind}
+use common.ui.android.types.{
+    AndroidDisplayMetrics,
+    AndroidLifecycleEvent,
+    AndroidSurfaceRotation,
+    AndroidWindowInsets,
+    android_surface_descriptor_new
+}
+use common.ui.ios.types.{
+    IosDisplayMetrics,
+    IosMetalPresentationMode,
+    IosSafeAreaInsets,
+    ios_surface_descriptor_new
+}
+use std.gc_async_mut.ui.android_vulkan_host.{
+    AndroidVulkanGuiHost,
+    android_keyboard_rect_new
+}
+use std.gc_async_mut.ui.ios_metal_host.{
+    IosMetalGuiHost,
+    ios_keyboard_rect_new
+}
+use common.ui.draw_ir.{DRAW_IR_COMMAND_IMAGE, DRAW_IR_COMMAND_TEXT}
+use common.ui.draw_ir_v3.{
+    DRAW_IR_V3_FLAG_NONE,
+    DRAW_IR_V3_KIND_IMAGE,
+    DRAW_IR_V3_KIND_TEXT,
+    DRAW_IR_V3_NO_ID,
+    DRAW_IR_V3_RESOURCE_IMAGE,
+    DrawIrV3Command,
+    draw_ir_v3_empty_scene,
+    draw_ir_v3_geometry_append,
+    draw_ir_v3_paint_append,
+    draw_ir_v3_glyph_append,
+    draw_ir_v3_text_run_append,
+    draw_ir_v3_clip_append,
+    draw_ir_v3_resource_append,
+    draw_ir_v3_scene_push_command
+}
+use common.ui.screen_host.{ScreenHost}
+use app.ui.android_vulkan.backend.{AndroidVulkanBackend}
+use app.ui.ios_metal.backend.{IosMetalBackend}
+
+describe "A3.1 Scoped theme command router & process-wide WM palette isolation":
+    it "routes theme.list, preview, apply, cancel_preview, and reset across app/surface/desktop scopes without mutating WM palette on overrides":
+        var router = ThemeCommandRouter.new(list_registered_theme_ids(), "liquid_light")
+        router.set_host_color_mode("dark")
+        expect(router.process_wm_theme_id()).to_equal("liquid_dark")
+
+        val listed = router.dispatch("theme.list")
+        expect(listed.ok).to_equal(true)
+        expect(listed.themes.contains("harbor_dark")).to_equal(true)
+        expect(listed.wm_chrome_revision_unchanged).to_equal(true)
+
+        # Reject invalid scope and surface scope without surface_id
+        val bad_scope = router.dispatch("theme.apply", "harbor_dark", "global", "win_1")
+        expect(bad_scope.ok).to_equal(false)
+        val missing_surf = router.dispatch("theme.apply", "harbor_dark", THEME_SCOPE_SURFACE, "")
+        expect(missing_surf.ok).to_equal(false)
+        expect(router.process_wm_theme_id()).to_equal("liquid_dark")
+
+        # App override applies to un-overridden surfaces without changing process-wide WM palette
+        val app_res = router.dispatch("theme.apply", "aqua_light", THEME_SCOPE_APP)
+        expect(app_res.ok).to_equal(true)
+        expect(app_res.persisted).to_equal(false)
+        expect(app_res.wm_chrome_revision_unchanged).to_equal(true)
+        expect(router.process_wm_theme_id()).to_equal("liquid_dark")
+        expect(router.resolve_surface("notes_1").effective_theme_id).to_equal("aqua_light")
+
+        # Per-surface override via wire action isolates notes_2 from notes_1 and desktop WM
+        val surf_res = router.dispatch_wire_action("theme.apply(harbor_dark, surface, notes_2)")
+        expect(surf_res.ok).to_equal(true)
+        expect(surf_res.wm_chrome_revision_unchanged).to_equal(true)
+        expect(router.surface_override_for("notes_2").is_some()).to_equal(true)
+        expect(router.surface_override_for("notes_2").unwrap()).to_equal("harbor_dark")
+        expect(router.resolve_surface("notes_2").effective_theme_id).to_equal("harbor_dark")
+        expect(router.resolve_surface("notes_1").effective_theme_id).to_equal("aqua_light")
+        expect(router.process_wm_theme_id()).to_equal("liquid_dark")
+
+        # Preview overrides temporarily without persisting, cancel_preview restores per-surface map
+        val prev = router.dispatch_wire_action("theme.preview:glass_dark")
+        expect(prev.ok).to_equal(true)
+        expect(prev.persisted).to_equal(false)
+        expect(router.resolve_surface("notes_2").effective_theme_id).to_equal("glass_dark")
+        val cancelled = router.dispatch_wire_action("theme.cancel_preview")
+        expect(cancelled.ok).to_equal(true)
+        expect(router.resolve_surface("notes_2").effective_theme_id).to_equal("harbor_dark")
+
+        # Reset surface and app scopes, then apply desktop scope
+        val reset_surf = router.dispatch_wire_action("theme.reset(surface, notes_2)")
+        expect(reset_surf.ok).to_equal(true)
+        expect(router.surface_override_for("notes_2").is_none()).to_equal(true)
+        expect(router.resolve_surface("notes_2").effective_theme_id).to_equal("aqua_light")
+
+        val reset_app = router.dispatch("theme.reset", "", THEME_SCOPE_APP)
+        expect(reset_app.ok).to_equal(true)
+        expect(router.resolve_surface("notes_2").effective_theme_id).to_equal("liquid_dark")
+
+        val apply_desk = router.dispatch("theme.apply", "harbor_dark", THEME_SCOPE_DESKTOP)
+        expect(apply_desk.ok).to_equal(true)
+        expect(apply_desk.persisted).to_equal(true)
+        expect(router.process_wm_theme_id()).to_equal("harbor_dark")
+
+describe "A3.2 WCAG 2.2 relative luminance contrast & translucent glass fallback":
+    it "enforces 4.5:1 normal text and 3.0:1 large/UI thresholds and suggests opaque fallback when glass fails":
+        expect(wcag_contrast_ratio_milli(0xFFFFFFFFu32, 0xFF000000u32)).to_equal(21000)
+        expect(wcag_contrast_ratio_milli(0xFF336699u32, 0xFF336699u32)).to_equal(1000)
+
+        # Classic WCAG 2.2 boundary: #767676 on #FFFFFF passes 4.5:1 (>= 4500), #777777 fails normal (< 4500) but passes 3.0:1
+        val ratio_76 = wcag_contrast_ratio_milli(0xFF767676u32, 0xFFFFFFFFu32)
+        val ratio_77 = wcag_contrast_ratio_milli(0xFF777777u32, 0xFFFFFFFFu32)
+        expect(ratio_76 >= WCAG_AA_NORMAL_MIN_MILLI).to_equal(true)
+        expect(ratio_77 < WCAG_AA_NORMAL_MIN_MILLI).to_equal(true)
+        expect(ratio_77 >= WCAG_AA_LARGE_OR_UI_MIN_MILLI).to_equal(true)
+        expect(wcag_meets_aa_normal(0xFF767676u32, 0xFFFFFFFFu32)).to_equal(true)
+        expect(wcag_meets_aa_normal(0xFF777777u32, 0xFFFFFFFFu32)).to_equal(false)
+        expect(wcag_meets_aa_large_or_ui(0xFF777777u32, 0xFFFFFFFFu32)).to_equal(true)
+
+        # Porter-Duff source-over compositing over opaque backdrop
+        val mid_gray = wcag_composite_over_opaque(0x80FFFFFFu32, 0xFF000000u32)
+        expect((mid_gray >> 24) & 0xFFu32).to_equal(0xFFu32)
+        val mid_r = ((mid_gray >> 16) & 0xFFu32).to_i64()
+        expect(mid_r >= 127 and mid_r <= 129).to_equal(true)
+
+        # Light foreground over light-tinted translucent glass on bright wallpaper fails contrast -> suggests opaque dark fallback
+        val audit = wcag_audit_surface_contrast(
+            0xFFF8FAFCu32,
+            0x401E293Bu32,
+            0xFFF1F5F9u32,
+            0xFF0F172Au32,
+            true
+        )
+        expect(audit.glass_ratio_milli < WCAG_AA_NORMAL_MIN_MILLI).to_equal(true)
+        expect(audit.opaque_fallback_required).to_equal(true)
+        expect(audit.suggested_opaque_bg_rgba).to_equal(0xFF0F172Au32)
+        expect(audit.meets_aa_normal).to_equal(true)
+        expect(audit.effective_ratio_milli >= WCAG_AA_NORMAL_MIN_MILLI).to_equal(true)
+
+        val auto_fb = wcag_suggest_opaque_fallback(0xFFF8FAFCu32, 0x20FFFFFFu32, 0xFFFFFFFFu32, 0u32, true)
+        expect(wcag_meets_aa_normal(0xFFF8FAFCu32, auto_fb)).to_equal(true)
+
+describe "A3.3 Atomic user theme staging, validation, and fallback-first uninstall":
+    it "rejects unsafe/invalid packages, publishes valid user packages atomically, and switches to verified fallback before uninstalling":
+        val pid = getpid()
+        val scratch_root = "/tmp/simple_ui_wave3_themes_{pid}"
+        val install_dir = "{scratch_root}/themes"
+        val overlay_file = "{scratch_root}/catalog_overlay.sdn"
+        if dir_exists(scratch_root):
+            val _ = dir_remove_all(scratch_root)
+
+        # 1. Reject protected system theme ID, traversal, alias cycle, script, remote URL, and oversize
+        val bad_assets = [
+            StagedThemeAsset(relative_path: "theme.sdn", content: "id: liquid_dark\nfamily: liquid\n"),
+            StagedThemeAsset(relative_path: "../escape.css", content: r".a { background: url(https://evil.example/bg.png); } <script>x()</script>")
+        ]
+        val bad_receipt = stage_and_validate_theme_package(
+            "liquid_dark",
+            bad_assets,
+            install_dir,
+            overlay_file,
+            "aliases:\n    loop_a: loop_b\n    loop_b: loop_a\n",
+            32
+        )
+        expect(bad_receipt.ok).to_equal(false)
+        expect(bad_receipt.published_atomically).to_equal(false)
+        expect(bad_receipt.issues.len() >= 5).to_equal(true)
+        expect(file_exists(overlay_file)).to_equal(false)
+
+        # 2. Atomically stage and install a valid user theme package
+        val valid_assets = [
+            StagedThemeAsset(
+                relative_path: "theme.sdn",
+                content: "id: ocean_dusk\ndisplay_name: Ocean Dusk\nfamily: liquid\nbase_css: base.css\n"
+            ),
+            StagedThemeAsset(
+                relative_path: "base.css",
+                content: r":root { --ui-bg: #101820; --ui-fg: #f2f5f8; --ui-accent: #4da3ff; }" + "\n"
+            )
+        ]
+        val ok_receipt = stage_and_validate_theme_package(
+            "ocean_dusk",
+            valid_assets,
+            install_dir,
+            overlay_file
+        )
+        expect(ok_receipt.ok).to_equal(true)
+        expect(ok_receipt.published_atomically).to_equal(true)
+        expect(file_exists("{install_dir}/ocean_dusk/theme.sdn")).to_equal(true)
+        expect(file_exists(overlay_file)).to_equal(true)
+        expect(file_read(overlay_file)).to_contain("ocean_dusk:")
+
+        # Failed upgrade leaves live installed theme intact
+        val corrupt_upgrade = [
+            StagedThemeAsset(relative_path: "theme.sdn", content: "id: ocean_dusk\n"),
+            StagedThemeAsset(relative_path: "base.css", content: r"body { background: url(http://remote.invalid/x.png); }")
+        ]
+        val fail_up = stage_and_validate_theme_package("ocean_dusk", corrupt_upgrade, install_dir, overlay_file)
+        expect(fail_up.ok).to_equal(false)
+        expect(file_read("{install_dir}/ocean_dusk/base.css")).to_contain("#101820")
+
+        # 3. Uninstall active user theme switches manager to verified fallback first, then reclaims files
+        var mgr = ThemeManager.new(["liquid_light", "liquid_dark", "ocean_dusk"], "liquid_light")
+        val _ = mgr.apply("ocean_dusk", "desktop")
+        expect(mgr.resolve_for_surface("").effective_theme_id).to_equal("ocean_dusk")
+
+        # Protected system theme cannot be uninstalled
+        val sys_un = uninstall_user_theme_safely(mgr, "liquid_light", install_dir, overlay_file, "liquid_dark")
+        expect(sys_un.ok).to_equal(false)
+
+        val un_receipt = uninstall_user_theme_safely(mgr, "ocean_dusk", install_dir, overlay_file, "liquid_light")
+        expect(un_receipt.ok).to_equal(true)
+        expect(un_receipt.switched_from_active).to_equal(true)
+        expect(un_receipt.active_theme_after).to_equal("liquid_light")
+        expect(un_receipt.updated_manager.resolve_for_surface("").effective_theme_id).to_equal("liquid_light")
+        expect(dir_exists("{install_dir}/ocean_dusk")).to_equal(false)
+        expect(file_read(overlay_file).contains("ocean_dusk:")).to_equal(false)
+
+        val _ = dir_remove_all(scratch_root)
+
+describe "A3.4 Section 10 bounded versioned LRU UI disk cache policy":
+    it "enforces 32 MiB mobile / 128 MiB desktop / 0 TUI & freestanding caps, low-space write disable, 75% LRU trim, and preserves external drafts":
+        expect(default_ui_cache_cap_bytes(UiCacheTargetProfile.Mobile)).to_equal(33554432)
+        expect(default_ui_cache_cap_bytes(UiCacheTargetProfile.Desktop)).to_equal(134217728)
+        expect(default_ui_cache_cap_bytes(UiCacheTargetProfile.Tui)).to_equal(0)
+        expect(default_ui_cache_cap_bytes(UiCacheTargetProfile.Freestanding)).to_equal(0)
+        expect(UI_CACHE_CAP_MOBILE_BYTES).to_equal(32 * 1024 * 1024)
+        expect(UI_CACHE_CAP_DESKTOP_BYTES).to_equal(128 * 1024 * 1024)
+        expect(UI_CACHE_CAP_TUI_BYTES).to_equal(0)
+        expect(UI_CACHE_CAP_FREESTANDING_BYTES).to_equal(0)
+        expect(default_ui_cache_cap_for_name("android")).to_equal(33554432)
+        expect(default_ui_cache_cap_for_name("tui")).to_equal(0)
+        expect(default_ui_cache_cap_for_name("freestanding")).to_equal(0)
+
+        # TUI and Freestanding have no persistent render cache
+        var tui_cache = UiLruCachePolicy.for_target(UiCacheTargetProfile.Tui)
+        expect(tui_cache.persistent_enabled()).to_equal(false)
+        val tui_put = tui_cache.put("thumb_1", UiCacheArtifactKind.Thumbnail, "v1", 1024)
+        expect(tui_put.stored).to_equal(false)
+        expect(tui_put.reason).to_equal("persistent-cache-disabled")
+
+        # Bounded cache with 1000-byte cap (75% trim target = 750 bytes) and 5000-byte reserved free space
+        var cache = UiLruCachePolicy.with_custom_cap(UiCacheTargetProfile.Mobile, 1000, 20000, 5000)
+        cache.register_external_durable_state("draft:note_1", "unsaved-korean-text-서울")
+        cache.register_external_durable_state("settings:appearance", "harbor_dark")
+
+        # Reject user drafts & settings from entering evictable render cache
+        val draft_put = cache.put("draft_in_cache", UiCacheArtifactKind.UserDraft, "v1", 100)
+        expect(draft_put.stored).to_equal(false)
+        expect(draft_put.reason).to_equal("non-reconstructible-kind-rejected")
+        val settings_put = cache.put("settings_in_cache", UiCacheArtifactKind.UserSettings, "v1", 100)
+        expect(settings_put.stored).to_equal(false)
+
+        # Populate 4 entries x 240 bytes = 960 bytes (<= 1000)
+        expect(cache.put("k1", UiCacheArtifactKind.Thumbnail, "v1", 240).stored).to_equal(true)
+        expect(cache.put("k2", UiCacheArtifactKind.ShaderArtifact, "v1", 240).stored).to_equal(true)
+        expect(cache.put("k3", UiCacheArtifactKind.ThemeSnapshot, "v1", 240).stored).to_equal(true)
+        expect(cache.put("k4", UiCacheArtifactKind.GlyphAtlas, "v1", 240).stored).to_equal(true)
+        expect(cache.total_bytes()).to_equal(960)
+
+        # Touch k1 so k2 becomes the oldest LRU entry
+        expect(cache.get("k1", "v1").is_some()).to_equal(true)
+
+        # Insert k5 (240 bytes) -> projected 1200 > 1000 -> trims to <= 750 bytes (evicting k2 and k3, leaving k4, k1, k5 = 720 <= 750!)
+        val overflow_res = cache.put("k5", UiCacheArtifactKind.Thumbnail, "v1", 240)
+        expect(overflow_res.stored).to_equal(true)
+        expect(overflow_res.bytes_used_after <= 750).to_equal(true)
+        expect(overflow_res.evicted_keys.contains("k2")).to_equal(true)
+        expect(overflow_res.evicted_keys.contains("k3")).to_equal(true)
+        expect(cache.get("k1", "v1").is_some()).to_equal(true)
+        expect(cache.get("k2", "v1").is_none()).to_equal(true)
+
+        # Stale content version auto-invalidates on read; schema upgrade purges old schema entries
+        expect(cache.get("k1", "v2").is_none()).to_equal(true)
+        val low_space_before = cache.total_bytes()
+        cache.set_available_free_space(4096)
+        val low_put = cache.put("k6", UiCacheArtifactKind.ShaderArtifact, "v1", 100)
+        expect(low_put.stored).to_equal(false)
+        expect(low_put.writes_disabled_low_space).to_equal(true)
+        expect(cache.total_bytes()).to_equal(low_space_before)
+
+        # Recover disk space and verify bounded growth across 100 theme snapshot switches
+        cache.set_available_free_space(50000)
+        var sw: i32 = 0
+        while sw < 100:
+            val r = cache.put("theme_snap_{sw % 12}", UiCacheArtifactKind.ThemeSnapshot, "rev_{sw}", 200)
+            expect(r.stored).to_equal(true)
+            expect(cache.total_bytes() <= 1000).to_equal(true)
+            sw = sw + 1
+
+        val purged = cache.upgrade_schema_version(UI_CACHE_SCHEMA_VERSION + 1)
+        expect(purged > 0).to_equal(true)
+        expect(cache.total_bytes()).to_equal(0)
+
+        # Re-add one cache item and verify clean_uninstall clears cache while preserving external user drafts/settings
+        val _ = cache.put("k_post", UiCacheArtifactKind.Thumbnail, "v2", 200, UI_CACHE_SCHEMA_VERSION + 1)
+        val cleared = cache.clean_uninstall()
+        expect(cleared.removed_entries).to_equal(1)
+        expect(cache.total_bytes()).to_equal(0)
+        expect(cleared.preserved_external_items).to_equal(2)
+        expect(cache.get_external_durable_state("draft:note_1").unwrap()).to_equal("unsaved-korean-text-서울")
+        expect(cache.get_external_durable_state("settings:appearance").unwrap()).to_equal("harbor_dark")
+
+describe "A5.1 Declarative .ui.sdn mobile static entry generator & TUI-only dependency guard":
+    it "generates a complete static Simple entry for .ui.sdn apps and flags GPU/Vulkan/Metal/WebView/Tauri leaks in TUI builds":
+        var manifest = default_mobile_manifest()
+        manifest.application.id = "org.simple.notes"
+        manifest.application.name = "Simple Notes"
+        manifest.application.version = "1.2.0"
+        manifest.application.entry = "examples/notes.ui.sdn"
+
+        val generated = generate_declarative_mobile_entry(manifest, "examples/notes.ui.sdn")
+        expect(generated).to_contain("BUNDLED_APP_ID: text = \"org.simple.notes\"")
+        expect(generated).to_contain("BUNDLED_UI_SDN_PATH: text = \"examples/notes.ui.sdn\"")
+        expect(generated).to_contain(r"use common.ui.parse.sdn_tree.{build_tree_from_source}")
+        expect(generated).to_contain("pub fn load_declarative_session() -> Result<UISession, text>:")
+        expect(generated).to_contain("pub fn dispatch_declarative_action(session: UISession, action_name: text) -> bool:")
+        expect(generated).to_contain("pub fn main() -> i64:")
+
+        val decl_closure = resolve_dependency_closure(
+            ".",
+            "examples/notes.ui.sdn",
+            MobilePlatformTarget.Android,
+            MobileGuiBackendKind.PureSimpleVulkan,
+            []
+        )
+        expect(decl_closure.asset_files.contains("examples/notes.ui.sdn")).to_equal(true)
+        expect(decl_closure.modules.contains("src/lib/common/ui/parse/sdn_tree.spl")).to_equal(true)
+
+        val clean_tui_files = [
+            "src/lib/common/ui/widget.spl",
+            "src/lib/common/ui/layout.spl",
+            "src/lib/common/ui/profile.spl",
+            "src/lib/nogc_sync_mut/ui/session.spl",
+            "src/app/ui.tui/backend.spl"
+        ]
+        expect(validate_tui_only_dependency_closure(clean_tui_files).len()).to_equal(0)
+
+        val leaky_tui_files = [
+            "src/lib/common/ui/widget.spl",
+            "src/lib/nogc_sync_mut/gpu/vulkan_android/__init__.spl",
+            "src/lib/gc_async_mut/ui/ios_metal_host.spl",
+            "src/app/ui.tauri/__init__.spl",
+            "src/lib/gc_async_mut/gpu/engine2d/engine.spl",
+            "src/app/ui.web/webview_bridge.spl",
+            "shaders/vulkan/ui_quad.frag.spv"
+        ]
+        val violations = validate_tui_only_dependency_closure(leaky_tui_files)
+        expect(violations.len()).to_equal(6)
+
+describe "A5.2 Mobile keyboard occlusion, floating keyboard rects, and predictive-Back unsaved-draft veto":
+    it "keeps navigation class stable during transient keyboard animation, handles floating rects, and honors unsaved-draft Back veto on Android & iOS":
+        # Android: 960x520 @ 160dpi (1.0x) with two panes -> sidebar (960 >= 240 + 720, height 520 >= 480)
+        var android_host = AndroidVulkanGuiHost.create_headless_or_simulated()
+        android_host.set_display_metrics(AndroidDisplayMetrics(width_px: 960, height_px: 520, density_dpi: 160, refresh_hz: 60))
+        val _ = android_host.attach_surface(android_surface_descriptor_new(1, 960, 520, AndroidSurfaceRotation.Rot0, "rgba8888"))
+        android_host.set_insets(AndroidWindowInsets(top: 24, bottom: 16, left: 0, right: 0, ime_bottom: 0, cutout_top: 0))
+
+        val base_nav = android_host.stable_navigation_pattern(true)
+        expect(base_nav).to_equal("sidebar")
+
+        # Docked animating IME takes 260px (leaving 220px < 480px): nav MUST stay "sidebar", editor shrinks & scrolls caret
+        val docked_kb = android_keyboard_rect_new(true, false, true, 0, 244, 960, 260)
+        val adj_docked = android_host.apply_keyboard_occlusion(docked_kb, 40, 420, 24, 0, true)
+        expect(adj_docked.stable_nav_pattern).to_equal("sidebar")
+        expect(adj_docked.occluded_bottom_px > 0).to_equal(true)
+        expect(adj_docked.editor_h < 480).to_equal(true)
+        expect(adj_docked.scroll_offset_y > 0).to_equal(true)
+
+        # Floating keyboard at (500, 260, 320x180): preserves full uncrushed editor height, scrolls only overlapping caret
+        val float_kb = android_keyboard_rect_new(true, true, false, 500, 260, 320, 180)
+        val adj_miss = android_host.apply_keyboard_occlusion(float_kb, 120, 300, 24, 0, true)
+        expect(adj_miss.stable_nav_pattern).to_equal("sidebar")
+        expect(adj_miss.occluded_bottom_px).to_equal(0)
+        expect(adj_miss.editor_h).to_equal(480)
+        expect(adj_miss.floating_overlap).to_equal(false)
+        expect(adj_miss.scroll_offset_y).to_equal(0)
+
+        val adj_hit = android_host.apply_keyboard_occlusion(float_kb, 540, 300, 24, 0, true)
+        expect(adj_hit.floating_overlap).to_equal(true)
+        expect(adj_hit.scroll_offset_y > 0).to_equal(true)
+
+        # Predictive-Back unsaved-draft veto on Android
+        val root = column("m_root", [text_field("m_editor", "draft", "Note"), button("m_back", "Back", "back")])
+        var sess = UISession.new(UITree.new(root))
+        android_host.set_unsaved_draft(true)
+        val b_start = android_host.begin_predictive_back("left")
+        expect(b_start.request_discard_confirmation).to_equal(true)
+        val b_prog = android_host.update_predictive_back(650)
+        expect(b_prog.progress_permille).to_equal(650)
+        val b_veto = android_host.commit_predictive_back(sess)
+        expect(b_veto.vetoed).to_equal(true)
+        expect(b_veto.allowed_navigation).to_equal(false)
+        expect(android_host.handle_lifecycle_event(AndroidLifecycleEvent.OnBackPressed).unwrap()).to_equal("back-vetoed-unsaved-draft")
+
+        android_host.set_unsaved_draft(false)
+        val _ = android_host.begin_predictive_back("left")
+        val b_ok = android_host.commit_predictive_back(sess)
+        expect(b_ok.vetoed).to_equal(false)
+        expect(b_ok.allowed_navigation).to_equal(true)
+        expect(b_ok.action).to_equal("navigated-back")
+        android_host.shutdown()
+
+        # iOS: 1024x540 pt @ 2x iPad workspace with floating keyboard & interactive swipe-Back veto
+        var ios_host = IosMetalGuiHost.create_simulated_fallback()
+        ios_host.set_display_metrics(IosDisplayMetrics(width_pt: 1024, height_pt: 540, scale_factor: 2, refresh_hz: 60))
+        val _ = ios_host.attach_surface(ios_surface_descriptor_new(1, 2048, 1080, 2, IosMetalPresentationMode.MtkView))
+        ios_host.set_insets(IosSafeAreaInsets(top: 24, bottom: 20, left: 0, right: 0, keyboard_bottom: 0))
+
+        expect(ios_host.stable_navigation_pattern(true)).to_equal("sidebar")
+        val ios_docked = ios_keyboard_rect_new(true, false, true, 0, 220, 1024, 300)
+        val ios_adj_dock = ios_host.apply_keyboard_occlusion(ios_docked, 40, 440, 22, 0, true)
+        expect(ios_adj_dock.stable_nav_pattern).to_equal("sidebar")
+        expect(ios_adj_dock.scroll_offset_y_pt > 0).to_equal(true)
+
+        val ios_float = ios_keyboard_rect_new(true, true, false, 600, 280, 320, 200)
+        val ios_adj_hit = ios_host.apply_keyboard_occlusion(ios_float, 640, 310, 22, 0, true)
+        expect(ios_adj_hit.occluded_bottom_pt).to_equal(0)
+        expect(ios_adj_hit.floating_overlap).to_equal(true)
+        expect(ios_adj_hit.scroll_offset_y_pt > 0).to_equal(true)
+
+        ios_host.set_unsaved_draft(true)
+        val _ = ios_host.begin_predictive_back("left")
+        val ios_veto = ios_host.commit_predictive_back(sess)
+        expect(ios_veto.vetoed).to_equal(true)
+        expect(ios_veto.allowed_navigation).to_equal(false)
+
+        ios_host.set_unsaved_draft(false)
+        val _ = ios_host.begin_predictive_back("left")
+        val ios_ok = ios_host.commit_predictive_back(sess)
+        expect(ios_ok.allowed_navigation).to_equal(true)
+        expect(ios_ok.action).to_equal("navigated-back")
+        ios_host.shutdown()
+
+describe "A5.3 End-to-end Android Vulkan & iOS Metal DrawIrV3Scene glyph runs, images, and nested clip rects":
+    it "presents shaped glyph runs, image resources, and intersected clip rects through both mobile backends into real clipped pixels":
+        var scene = draw_ir_v3_empty_scene(42u32, 3u32)
+        # Geometry 0: text run box; Geometry 1: 80x80 image extending past nested 50x50 clip rect
+        scene.geometry = draw_ir_v3_geometry_append(scene.geometry, 8, 10, 64, 20, 0)
+        scene.geometry = draw_ir_v3_geometry_append(scene.geometry, 10, 10, 80, 80, 0)
+        scene.paint = draw_ir_v3_paint_append(scene.paint, 0xFF112233u32, 0xFFFFFFFFu32, 0, 1000, 0u16)
+
+        # Shaped glyphs for "AB서울" (65, 66, 0xC11C=49436, 0xC6B8=50872)
+        scene.text_runs = draw_ir_v3_glyph_append(scene.text_runs, 65u32, 8, 22, 0)
+        scene.text_runs = draw_ir_v3_glyph_append(scene.text_runs, 66u32, 16, 22, 1)
+        scene.text_runs = draw_ir_v3_glyph_append(scene.text_runs, 49436u32, 24, 22, 2)
+        scene.text_runs = draw_ir_v3_glyph_append(scene.text_runs, 50872u32, 38, 22, 3)
+        scene.text_runs = draw_ir_v3_text_run_append(scene.text_runs, 0u32, 4u32, DRAW_IR_V3_NO_ID, 14000, 8, 10, 0xFFFFFFFFu32)
+
+        # Nested clips: outer (0, 0, 100, 100), inner child (10, 10, 40, 40) -> intersection (10, 10, 40, 40) -> x,y in [10, 50)
+        scene.clips = draw_ir_v3_clip_append(scene.clips, 0, 0, 100, 100, 0, DRAW_IR_V3_NO_ID)
+        scene.clips = draw_ir_v3_clip_append(scene.clips, 10, 10, 40, 40, 0, 0u32)
+
+        scene.resources = draw_ir_v3_resource_append(scene.resources, DRAW_IR_V3_RESOURCE_IMAGE, 0u32, 80u32, 80u32, 774411)
+
+        scene = draw_ir_v3_scene_push_command(scene, DrawIrV3Command(
+            kind: DRAW_IR_V3_KIND_IMAGE, flags: DRAW_IR_V3_FLAG_NONE,
+            component_id: 10u32, component_generation: 1u32, parent_id: DRAW_IR_V3_NO_ID,
+            geometry_id: 1u32, paint_id: 0u32, text_run_id: DRAW_IR_V3_NO_ID, image_resource_id: 0u32,
+            path_span_id: DRAW_IR_V3_NO_ID, clip_id: 1u32, transform_id: DRAW_IR_V3_NO_ID, hit_shape_id: DRAW_IR_V3_NO_ID
+        ))
+        scene = draw_ir_v3_scene_push_command(scene, DrawIrV3Command(
+            kind: DRAW_IR_V3_KIND_TEXT, flags: DRAW_IR_V3_FLAG_NONE,
+            component_id: 11u32, component_generation: 1u32, parent_id: DRAW_IR_V3_NO_ID,
+            geometry_id: 0u32, paint_id: 0u32, text_run_id: 0u32, image_resource_id: DRAW_IR_V3_NO_ID,
+            path_span_id: DRAW_IR_V3_NO_ID, clip_id: 1u32, transform_id: DRAW_IR_V3_NO_ID, hit_shape_id: DRAW_IR_V3_NO_ID
+        ))
+
+        # 1. End-to-end AndroidVulkanBackend.present_scene
+        var android_be = AndroidVulkanBackend.open(120, 120, true).unwrap()
+        expect(android_be.present_scene(scene)).to_equal(true)
+        val a_comp_opt = android_be.last_presented_composition()
+        expect(a_comp_opt.is_some()).to_equal(true)
+        val a_cmds = a_comp_opt.unwrap().batches[0].commands
+        expect(a_cmds.len()).to_equal(2)
+        expect(a_cmds[0].kind).to_equal(DRAW_IR_COMMAND_IMAGE)
+        expect(a_cmds[0].image_uri).to_contain("774411")
+        expect(a_cmds[0].clip_rect.present).to_equal(true)
+        expect(a_cmds[0].clip_rect.width).to_equal(40)
+        expect(a_cmds[1].kind).to_equal(DRAW_IR_COMMAND_TEXT)
+        expect(a_cmds[1].text_value).to_equal("AB서울")
+        expect(a_cmds[1].glyph_run.valid).to_equal(true)
+        expect(a_cmds[1].glyph_run.glyph_ids.len()).to_equal(4)
+        val a_px = android_be.read_pixels()
+        expect(a_px.len()).to_equal(120 * 120)
+        val a_clear = a_px[0]
+        # Inside clip rect (30, 30) is painted; outside clip rect (70, 70) inside unclipped 10..90 image box stays untouched clear color
+        expect(a_px[30 * 120 + 30] != a_clear).to_equal(true)
+        expect(a_px[70 * 120 + 70]).to_equal(a_clear)
+        android_be.shutdown()
+
+        # 2. End-to-end IosMetalBackend.present_scene
+        var ios_be = IosMetalBackend.open(120, 120, true).unwrap()
+        expect(ios_be.present_scene(scene)).to_equal(true)
+        val i_comp_opt = ios_be.last_presented_composition()
+        expect(i_comp_opt.is_some()).to_equal(true)
+        val i_cmds = i_comp_opt.unwrap().batches[0].commands
+        expect(i_cmds.len()).to_equal(2)
+        expect(i_cmds[0].kind).to_equal(DRAW_IR_COMMAND_IMAGE)
+        expect(i_cmds[0].clip_rect.width).to_equal(40)
+        expect(i_cmds[1].kind).to_equal(DRAW_IR_COMMAND_TEXT)
+        expect(i_cmds[1].text_value).to_equal("AB서울")
+        expect(i_cmds[1].glyph_run.valid).to_equal(true)
+        val i_px = ios_be.read_pixels()
+        expect(i_px.len()).to_equal(120 * 120)
+        val i_clear = i_px[0]
+        expect(i_px[30 * 120 + 30] != i_clear).to_equal(true)
+        expect(i_px[70 * 120 + 70]).to_equal(i_clear)
+        ios_be.shutdown()
