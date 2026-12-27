@@ -503,7 +503,8 @@ impl JsBcScopeAnalysis:
             JsStatement.While(_, b): self.hoist_vars(b)
             JsStatement.DoWhile(_, b): self.hoist_vars(b)
             JsStatement.For(init, _, _, b):
-                self.hoist_stmt(init)
+                if val Some(init_stmt) = init:
+                    self.hoist_stmt(init_stmt)
                 self.hoist_vars(b)
             JsStatement.Block(s): self.hoist_vars(s)
             JsStatement.TryCatch(tb, _, cb, fb):
@@ -656,9 +657,12 @@ impl JsBcScopeAnalysis:
                         for s in inits:
                             self.walk_stmt(s)
                     _:
-                        self.walk_stmt(init)
-                self.walk_expr(cond)
-                self.walk_expr(update)
+                        if val Some(init_stmt) = init:
+                            self.walk_stmt(init_stmt)
+                if val Some(cond_expr) = cond:
+                    self.walk_expr(cond_expr)
+                if val Some(update_expr) = update:
+                    self.walk_expr(update_expr)
                 self.walk_optional_scope(body, false, "")
                 self.cur_scope = prev
             JsStatement.Block(stmts):
@@ -1945,11 +1949,15 @@ class JsCodeBuilder:
                         for s in inits:
                             self.compile_statement(s, false)
                     _:
-                        self.compile_statement(init, false)
+                        if val Some(init_stmt) = init:
+                            self.compile_statement(init_stmt, false)
                 val lcount = self.push_loop_labels(my_labels, true, false)
                 val cond_pc = self.here()
                 self.next_register = self.analysis.fixed_reg_count
-                val to_end = self.compile_cond_jmpf(cond)
+                val to_end = if val Some(cond_expr) = cond:
+                    self.compile_cond_jmpf(cond_expr)
+                else:
+                    -1
                 # Clone per-iteration cells for captured loop variables before body.
                 for creg in cap_loop_regs:
                     val cv = self.temp()
@@ -1962,10 +1970,12 @@ class JsCodeBuilder:
                     val cv = self.temp()
                     self.emit(JS_BC_GETCELL, cv, creg, 0, 0, 0)
                     self.emit(JS_BC_NEW_CELL, creg, cv, 0, 0, 0)
-                val _ = self.compile_expr_used(update, -1, false)
+                if val Some(update_expr) = update:
+                    val _ = self.compile_expr_used(update_expr, -1, false)
                 self.emit(JS_BC_JMP, cond_pc, 0, 0, 0, 0)
                 val end_pc = self.here()
-                self.patch_cond_jmp(to_end, end_pc)
+                if to_end >= 0:
+                    self.patch_cond_jmp(to_end, end_pc)
                 self.pop_loop_count(lcount, end_pc, upd_pc)
                 self.cur_scope = prev_sc
             JsStatement.Block(stmts):
