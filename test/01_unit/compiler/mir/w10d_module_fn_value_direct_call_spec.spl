@@ -1,0 +1,51 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Direct call to a module-level immutable function value (`val INC = \n: ...`)
+
+Reproducer and prevention spec for
+`native_module_function_value_direct_call_does_not_build_2026-12-25`:
+`lower_call_with_value` demoted module-level callable globals only when they
+had backing static storage (`find_global_static`). Immutable `val` bindings
+holding a lambda live in `global_const_exprs` without a static slot, so direct
+calls stayed `is_direct = true` and failed LLVM emission with
+`E-BACKEND-LLVM-CALL-ORIGIN`.
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val TYPED_MOD_FN_SRC =
+    "val INC: fn(i64) -> i64 = \\n: n + 1\n" +
+    "fn apply(f: fn(i64) -> i64, x: i64) -> i64:\n" +
+    "    f(x)\n" +
+    "fn main() -> i64:\n" +
+    "    print \"\{INC(4)\} \{apply(INC, 9)\}\"\n" +
+    "    0\n"
+
+val UNTYPED_MOD_FN_SRC =
+    "val INC = \\n: n + 1\n" +
+    "val ADD: fn(i64, i64) -> i64 = \\a, b: a + b\n" +
+    "fn main() -> i64:\n" +
+    "    print \"\{INC(4)\} \{ADD(3, 8)\}\"\n" +
+    "    0\n"
+
+val TEXT_MOD_FN_SRC =
+    "val SHOUT: fn(text) -> text = \\s: s + \"!\"\n" +
+    "fn main() -> i64:\n" +
+    "    print \"\{SHOUT(\"hi\")\}\"\n" +
+    "    0\n"
+
+describe "direct call to a module-level immutable function value natively":
+    if host_os() != "linux":
+        skip("calls module-level lambda vals natively", "the link line uses Linux linker flags")
+    else:
+        it "calls a typed module-level lambda val directly and passes it to a HOF":
+            expect(native_program_output(TYPED_MOD_FN_SRC, "w10d_mod_fn_typed_ok")).to_equal("5 10\n")
+
+        it "calls untyped single-arg and multi-arg module-level lambda vals directly":
+            expect(native_program_output(UNTYPED_MOD_FN_SRC, "w10d_mod_fn_untyped_ok")).to_equal("5 11\n")
+
+        it "calls a typed text-returning module-level lambda val directly":
+            expect(native_program_output(TEXT_MOD_FN_SRC, "w10d_mod_fn_text_ok")).to_equal("hi!\n")
