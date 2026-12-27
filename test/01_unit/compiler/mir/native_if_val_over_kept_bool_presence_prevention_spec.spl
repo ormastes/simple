@@ -1,0 +1,72 @@
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Native if val / elif val over kept bool? presence across var, annotation, field, call, dict (prevention)
+
+Prevention spec for `native_if_val_over_kept_bool_presence_reads_none_as_false_2026-12-24`:
+Covers `var v = a.?`, annotated `val v: bool? = a.?`, struct field `w.b.?`,
+call result `make_b(k).?`, dict lookup `d.get(k).?`, and `elif val w = vb:`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val PREV_SRC = r"""
+struct Wrap:
+    b: bool?
+
+fn make_b(k: i64) -> bool?:
+    if k == 0: None
+    elif k == 1: Some(false)
+    else: Some(true)
+
+fn via_var(a: bool?) -> text:
+    var v = a.?
+    if val w = v: "{w}" else: "-"
+
+fn via_annot(a: bool?) -> text:
+    val v: bool? = a.?
+    if val w = v: "{w}" else: "-"
+
+fn via_field(x: Wrap) -> text:
+    val v = x.b.?
+    if val w = v: "{w}" else: "-"
+
+fn via_call(k: i64) -> text:
+    val v = make_b(k).?
+    if val w = v: "{w}" else: "-"
+
+fn via_elif(a: bool?, b: bool?) -> text:
+    val va = a.?
+    val vb = b.?
+    if val w = va:
+        "a:{w}"
+    elif val w = vb:
+        "b:{w}"
+    else:
+        "-"
+
+fn main() -> i64:
+    val d: Dict<text, bool> = {"f": false, "t": true}
+    val vm = d.get("m").?
+    val vf = d.get("f").?
+    val dm = if val w = vm: "{w}" else: "-"
+    val df = if val w = vf: "{w}" else: "-"
+    print "var {via_var(None)} {via_var(Some(false))} {via_var(Some(true))}"
+    print "annot {via_annot(None)} {via_annot(Some(false))} {via_annot(Some(true))}"
+    print "field {via_field(Wrap(b: None))} {via_field(Wrap(b: Some(false)))} {via_field(Wrap(b: Some(true)))}"
+    print "call {via_call(0)} {via_call(1)} {via_call(2)}"
+    print "elif {via_elif(None, None)} {via_elif(None, Some(false))} {via_elif(Some(false), Some(true))}"
+    print "dict {dm} {df}"
+    0
+"""
+
+describe "Kept bool? presence across var, annotation, field, call, elif, dict (prevention), native":
+    if host_os() != "linux":
+        skip("distinguishes None from Some(false) and Some(true) across all kept-presence forms", "the link line uses Linux linker flags")
+    else:
+        it "distinguishes None from Some(false) and Some(true) across all kept-presence forms":
+            step("Compile and run kept bool? presence prevention matrix natively")
+            expect(native_program_output(PREV_SRC, "native_if_val_kept_bool_prev")).to_equal("var - false true\nannot - false true\nfield - false true\ncall - false true\nelif - b:false a:false\ndict - false\n")

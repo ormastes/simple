@@ -2088,7 +2088,11 @@ impl MirLowering:
                     match right_type.kind:
                         case HirTypeKind.Optional(right_inner):
                             if enum_payload_types_alias_compatible(left_inner, right_inner, self.symbols):
-                                return Some(HirType(kind: HirTypeKind.Optional(left_inner), span: right.span))
+                                val joined_inner = match (left_inner.kind, right_inner.kind):
+                                    case (HirTypeKind.Float(32), HirTypeKind.Float(64)) | (HirTypeKind.Float(64), HirTypeKind.Float(32)):
+                                        HirType(kind: HirTypeKind.Float(64), span: left_inner.span)
+                                    case _: left_inner
+                                return Some(HirType(kind: HirTypeKind.Optional(joined_inner), span: right.span))
                         case _: ()
                 if hir_is_some_call_v1(right):
                     match right.kind:
@@ -6769,6 +6773,7 @@ impl MirLowering:
         val saved_26 = self.empty_array_lit_locals
         val saved_27 = self.option_value_locals
         val saved_28 = self.native_trait_concrete_option_locals
+        val saved_flat_opt_tuple_slots = self.erased_flat_opt_tuple_slots
         val saved_29 = self.nil_locals
         val saved_30 = self.untyped_result_ctor_locals
         val saved_31 = self.untyped_ok_ctor_payload_types
@@ -6849,6 +6854,7 @@ impl MirLowering:
         self.empty_array_lit_locals = saved_26
         self.option_value_locals = saved_27
         self.native_trait_concrete_option_locals = saved_28
+        self.erased_flat_opt_tuple_slots = saved_flat_opt_tuple_slots
         self.nil_locals = saved_29
         self.untyped_result_ctor_locals = saved_30
         self.untyped_ok_ctor_payload_types = saved_31
@@ -8084,7 +8090,12 @@ impl MirLowering:
                 return flag
             case HirTypeKind.Str:
                 return self.decode_runtime_value(raw, self.bootstrap_text_type())
-            case HirTypeKind.Int(bits, _):
+            case HirTypeKind.Int(bits, signed):
+                if bits == 64 and not signed:
+                    if val raw_mt = self.local_mir_type_of(raw):
+                        if raw_mt.kind == MirTypeKind.U64:
+                            return raw
+                    return self.decode_runtime_value(raw, MirType(kind: MirTypeKind.U64))
                 if bits == 64:
                     return raw
                 var b_int = self.builder
@@ -8125,6 +8136,24 @@ impl MirLowering:
             match present_mt.kind:
                 case MirTypeKind.F64 | MirTypeKind.F32:
                     return self.bitcast_float_enum_payload(value_local)
+                case MirTypeKind.U64:
+                    return self.box_u64_runtime_value(value_local)
+                case _: ()
+        if val present_base = base_hir:
+            match present_base.kind:
+                case HirTypeKind.Named(_, base_args):
+                    match declared_field_type.kind:
+                        case HirTypeKind.TypeParam(tp_name, _):
+                            val tp_names = self.struct_type_param_names_for_receiver_v1(receiver, present_base)
+                            var tp_idx = 0
+                            while tp_idx < tp_names.len() and tp_idx < base_args.len():
+                                if tp_names[tp_idx] == tp_name:
+                                    match base_args[tp_idx].kind:
+                                        case HirTypeKind.Int(64, false):
+                                            return self.box_u64_runtime_value(value_local)
+                                        case _: ()
+                                tp_idx = tp_idx + 1
+                        case _: ()
                 case _: ()
         value_local
 
@@ -14737,7 +14766,14 @@ impl MirLowering:
                     elif not self.current_fn_is_class_erased_container_method_v1() and self.local_is_erased_type_param_option_v1(left_local) and result_type.kind != MirTypeKind.Bool:
                         left_value = self.decode_runtime_value(left_value, result_type)
                     else:
-                        left_value = self.enum_payload_value(left_value, result_type)
+                        var left_decode_type = result_type
+                        if val nc_it = nc_inner_opt:
+                            match nc_it.kind:
+                                case HirTypeKind.Float(32):
+                                    if result_type.kind == MirTypeKind.F64:
+                                        left_decode_type = MirType(kind: MirTypeKind.F32)
+                                case _: ()
+                        left_value = self.enum_payload_value(left_value, left_decode_type)
                 if val tuple_payload = coalesce_tuple_type:
                     left_value = self.recover_optional_tuple_payload(left_value, tuple_payload)
                 if coalesce_trait_type != None and nc_presence_bit >= 0:
@@ -14781,6 +14817,22 @@ impl MirLowering:
                     self.lower_expr(right)
                 var right_value = right_local
                 val right_terminated = self.builder.current_block_has_explicit_terminator()
+                if not right_terminated and not coalesce_keep_optional_handle and coalesce_optional_fallback == None and result_type.kind == MirTypeKind.F32:
+                    var right_is_f64 = false
+                    if val r_mir_ty = self.local_mir_type_of(right_local):
+                        if r_mir_ty.kind == MirTypeKind.F64:
+                            right_is_f64 = true
+                    if not right_is_f64:
+                        if val r_hir_ty = self.find_local_hir_type(right_local.id):
+                            match r_hir_ty.kind:
+                                case HirTypeKind.Float(64): right_is_f64 = true
+                                case _: ()
+                    if right_is_f64:
+                        result_type = MirType.f64()
+                        var b_widen_f64 = self.builder
+                        b_widen_f64.set_local_type(result_local, MirType.f64())
+                        self.builder = b_widen_f64
+                        self.remember_local_hir_type(result_local.id, HirType(kind: HirTypeKind.Float(64), span: expr_value.span), 0, 0)
                 if not right_terminated:
                     if val tuple_payload = coalesce_tuple_type:
                         if not self.optional_tuple_fallback_matches(tuple_payload, right, right_local):

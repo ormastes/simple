@@ -1,0 +1,66 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/_MirLowering/module_lowering.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Native f32 beside f64 in if, match, and ?? widens to f64 without losing digits (repro)
+
+Reproducer for `native_f32_with_f64_join_loses_digits_2026-12-24`:
+Runs all 8 documented programs where an `f32` or `f32?` meets an `f64` (`16777217.0`
+or `0.1`) in `if`, `match`, `??`, chained `??`, and `-> f64` return position.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val REPRO_SRC = r"""
+fn g64() -> f64:
+    16777217.0
+
+fn r_fn() -> f64:
+    val o: f32? = None
+    val g: f64 = 0.1
+    (o ?? g)
+
+fn c1(c: bool, y: f32, d: f64) -> i64:
+    ((if c: y else: d) * 1.0) as i64
+
+fn c2(c: bool, y: f32, d: f64) -> i64:
+    val v = if c: y else: d
+    (v * 1.0) as i64
+
+fn c3(c: bool, y: f32) -> i64:
+    val v = match c:
+        case true: y
+        case false: g64()
+    (v * 1.0) as i64
+
+fn main() -> i64:
+    val y: f32 = 1.0
+    val d: f64 = 16777217.0
+    val o: f32? = None
+    val p: f32? = None
+    val q: f64? = None
+    val a1 = c1(false, y, d)
+    val a2 = c2(false, y, d)
+    val a3 = c3(false, y)
+    val r4 = if d > 1.0: (o ?? d) else: 0.5
+    val a4 = (r4 * 1.0) as i64
+    val a5 = ((o ?? q ?? 16777217.0) * 1.0) as i64
+    val a6 = ((o ?? p ?? d) * 1.0) as i64
+    val v7 = o ?? (if d > 1.0: d else: d + 1.0)
+    val a7 = (v7 * 1.0) as i64
+    val g: f64 = 0.1
+    val a8 = r_fn() == g
+    print "{a1} {a2} {a3} {a4} {a5} {a6} {a7} {a8}"
+    0
+"""
+
+describe "f32 beside f64 join in if, match, and ?? (repro), native":
+    if host_os() != "linux":
+        skip("preserves all 53-bit f64 digits across all 8 documented programs", "the link line uses Linux linker flags")
+    else:
+        it "preserves all 53-bit f64 digits across all 8 documented programs":
+            step("Compile and run all 8 f32/f64 join reproducer programs natively")
+            expect(native_program_output(REPRO_SRC, "native_f32_with_f64_join_repro")).to_equal("16777217 16777217 16777217 16777217 16777217 16777217 16777217 true\n")

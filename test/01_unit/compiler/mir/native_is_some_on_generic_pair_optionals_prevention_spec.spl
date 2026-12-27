@@ -1,0 +1,123 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/tuple_projection_types.spl
+# @cover src/compiler/50.mir/mir_lowering_types.spl
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Native optionals from generic tuples preserve flat-erased vs canonical Option slots (prevention)
+
+Prevention spec for `native_is_some_on_generic_pair_optionals_refused_2026-12-24`:
+Verifies:
+1. `pair<A, B>(a: A, b: B) -> (A, B)`: `is_some()`, `is_none()`, `unwrap()`, `??`,
+   payload `3` (matching RT_NIL), `text?`, mixed `(i64?, i64)`, and bound-then-destructured tuples.
+2. `tag_opt<T>(x: T) -> (T, i64?)` and `tag_opt_f<T>(x: T) -> (T, f64?)`: concrete
+   canonical Option slots stay canonical (`40` and `1.5` via `.unwrap()` and `??`,
+   never shifted `40 >> 3 == 5` or raw heap pointers).
+3. `id_pair<A, B>(t: (A, B)) -> (A, B)`: canonical tuple-parameter Option slots stay
+   canonical, AND chained `id_pair(pair(...))` propagates per-slot flat provenance.
+4. `var` reassignment in BOTH directions (`pair(...) -> (Some(60), Some(70))` and
+   `(Some(60), Some(70)) -> pair(...)`) updates and clears `erased_flat_opt_tuple_slots`.
+5. Nested generic tuple returns (`nested<A, B>(a: A, b: B) -> ((A, B), i64?)`,
+   `nested_mixed<A, B>(a: A, b: B) -> ((A, i64), B)`) and bare-`TypeParam` tuple
+   pass-through (`wrap_pair<P>(p: P) -> (P, i64)`) preserve recursive flat-opt slot
+   paths while keeping canonical outer `i64?` intact.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val PREV_SRC = r"""
+fn pair<A, B>(a: A, b: B) -> (A, B):
+    (a, b)
+
+fn tag_opt<T>(x: T) -> (T, i64?):
+    (x, Some(40))
+
+fn tag_opt_f<T>(x: T) -> (T, f64?):
+    (x, Some(1.5))
+
+fn id_pair<A, B>(t: (A, B)) -> (A, B):
+    t
+
+fn nested<A, B>(a: A, b: B) -> ((A, B), i64?):
+    ((a, b), Some(40))
+
+fn nested_mixed<A, B>(a: A, b: B) -> ((A, i64), B):
+    ((a, 7), b)
+
+fn wrap_pair<P>(p: P) -> (P, i64):
+    (p, 99)
+
+fn opt_i(b: bool, v: i64) -> i64?:
+    if b: Some(v) else: None
+
+fn opt_f(b: bool, v: f64) -> f64?:
+    if b: Some(v) else: None
+
+fn opt_s(b: bool) -> text?:
+    if b: Some("ok") else: None
+
+fn main() -> i64:
+    val (p, q) = pair(opt_i(true, 4), opt_i(false, 4))
+    val (p3, pt) = pair(opt_i(true, 3), opt_s(true))
+    val (po, raw_n) = pair(opt_i(true, 7), 42)
+    val t = pair(opt_s(false), opt_i(true, 9))
+    val kept = pair(opt_i(true, 40), opt_i(false, 40))
+    val (kp, kq) = kept
+
+    val (to1_a, to1_b) = tag_opt(opt_i(true, 40))
+    val (to2_a, to2_b) = tag_opt("hi")
+    val (to3_a, to3_b) = tag_opt(42)
+    val (tf1_a, tf1_b) = tag_opt_f(opt_i(true, 40))
+    val (tf2_a, tf2_b) = tag_opt_f("hi")
+
+    val in_i: (i64?, i64?) = (opt_i(true, 40), opt_i(true, 50))
+    val (ip1, ip2) = id_pair(in_i)
+    val in_f: (f64?, f64?) = (opt_f(true, 1.5), opt_f(true, 2.5))
+    val (fp1, fp2) = id_pair(in_f)
+
+    # Chained tuple pass-through: id_pair(pair(...)) propagates per-slot flat provenance
+    val (cp1, cp2) = id_pair(pair(opt_i(true, 40), opt_i(true, 50)))
+
+    # var reassignment: flat-opt -> canonical clears stale flat slots
+    var vp1 = pair(opt_i(true, 40), opt_i(true, 50))
+    vp1 = (opt_i(true, 60), opt_i(true, 70))
+    val (r1a, r1b) = vp1
+
+    # var reassignment: canonical -> flat-opt propagates flat slots
+    var vp2 = (opt_i(true, 60), opt_i(true, 70))
+    vp2 = pair(opt_i(true, 80), opt_i(true, 90))
+    val (r2a, r2b) = vp2
+
+    # Nested tuple return and bare-TypeParam tuple pass-through preserve recursive flat-opt paths
+    val (n_in, n_out) = nested(opt_i(true, 10), opt_i(true, 20))
+    val (na, nb) = n_in
+    val (nm_in, nm_b) = nested_mixed(opt_i(true, 10), opt_i(true, 20))
+    val (nm_a, nm_7) = nm_in
+    val (wp_in, wp_tag) = wrap_pair(pair(opt_i(true, 11), opt_i(true, 22)))
+    val (wpa, wpb) = wp_in
+
+    print "{p.is_some()} {p.is_none()} {q.is_some()} {q.is_none()} {p ?? -1} {q ?? -1} {p.unwrap()}"
+    print "{p3.is_some()} {p3 ?? -1} {pt.is_some()} {pt ?? "no"} {kp.is_some()} {kp.unwrap()} {kp ?? -1} {kq.is_none()} {kq ?? -1}"
+    print "{po.is_some()} {po ?? -1} {raw_n} {t.0.is_none()} {t.1.is_some()} {t.1 ?? -1}"
+    print "tag_i {to1_a.unwrap()} {to1_a ?? -1} {to1_b.unwrap()} {to1_b ?? -1} {to2_a} {to2_b.unwrap()} {to2_b ?? -1} {to3_a} {to3_b.unwrap()} {to3_b ?? -1}"
+    print "tag_f {tf1_a.unwrap()} {tf1_b.unwrap()} {tf1_b ?? -1.0} {tf2_a} {tf2_b.unwrap()} {tf2_b ?? -1.0}"
+    print "id_i {ip1.is_some()} {ip1.unwrap()} {ip1 ?? -1} {ip2.is_some()} {ip2.unwrap()} {ip2 ?? -1}"
+    print "id_f {fp1.is_some()} {fp1.unwrap()} {fp1 ?? -1.0} {fp2.is_some()} {fp2.unwrap()} {fp2 ?? -1.0}"
+    print "chain {cp1.is_some()} {cp1.unwrap()} {cp1 ?? -1} {cp2.is_some()} {cp2.unwrap()} {cp2 ?? -1}"
+    print "var1 {r1a.unwrap()} {r1a ?? -1} {r1b.unwrap()} {r1b ?? -1}"
+    print "var2 {r2a.unwrap()} {r2a ?? -1} {r2b.unwrap()} {r2b ?? -1}"
+    print "nest {n_out.unwrap()} {n_out ?? -1} {na.is_some()} {na.unwrap()} {na ?? -1} {nb.is_some()} {nb.unwrap()} {nb ?? -1} {nm_a.unwrap()} {nm_7} {nm_b.is_some()} {nm_b.unwrap()} {nm_b ?? -1}"
+    print "wrap {wp_tag} {wpa.is_some()} {wpa.unwrap()} {wpa ?? -1} {wpb.is_some()} {wpb.unwrap()} {wpb ?? -1}"
+    0
+"""
+
+describe "Generic tuple optionals preserve per-slot flat-erased vs canonical Option provenance (prevention), native":
+    if host_os() != "linux":
+        skip("preserves flat-erased pair/id_pair/var-reassign and canonical tag_opt/id_pair/nested slots", "the link line uses Linux linker flags")
+    else:
+        it "preserves flat-erased pair/id_pair/var-reassign and canonical tag_opt/id_pair/nested slots":
+            step("Compile and run generic tuple optional per-slot provenance prevention cases natively")
+            expect(native_program_output(PREV_SRC, "native_is_some_generic_pair_prev")).to_equal("true false false true 4 -1 4\ntrue 3 true ok true 40 40 true -1\ntrue 7 42 true true 9\ntag_i 40 40 40 40 hi 40 40 42 40 40\ntag_f 40 1.5 1.5 hi 1.5 1.5\nid_i true 40 40 true 50 50\nid_f true 1.5 1.5 true 2.5 2.5\nchain true 40 40 true 50 50\nvar1 60 60 70 70\nvar2 80 80 90 90\nnest 40 40 true 10 10 true 20 20 10 7 true 20 20\nwrap 99 true 11 11 true 22 22\n")
