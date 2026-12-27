@@ -13,10 +13,17 @@ and `rt_dns_lookup_start`).
 
 use std.spec.{describe, it, expect}
 use std.nogc_async_mut.ftp.client.{FtpClient}
-use std.nogc_async_mut.ftp.client_channel.{FtpDial}
+use std.nogc_async_mut.ftp.client_channel.{FtpDial, FtpTurn}
 use std.nogc_async_mut.ftp.client_errors.{ftp_error_is_timeout}
 use std.nogc_sync_mut.fs_driver.error.{FsError, errno_of}
+use std.nogc_sync_mut.io.udp.{UdpSocket}
 use std.nogc_sync_mut.time_prim.{time_now_monotonic_ms}
+
+fn _turn_label(turn: FtpTurn) -> text:
+    match turn:
+        case FtpTurn.Waiting: "Waiting"
+        case FtpTurn.Working: "Working"
+        case FtpTurn.Done: "Done"
 
 describe "FtpDial and FtpClient non-blocking state machine invariants":
     it "fails FtpDial.poll immediately with timeout when deadline has expired without opening a socket":
@@ -89,3 +96,26 @@ describe "FtpDial and FtpClient non-blocking state machine invariants":
         expect(client._dial_started).to_equal(false)
         expect(client._dial._handle).to_equal(0)
         expect(client._dial._net.ended).to_equal(true)
+
+    it "does not block a poll step when a configured UDP DNS server is silent":
+        val silent_dns = UdpSocket.bind("127.0.0.1:0").unwrap()
+        val dns_addr = silent_dns.local_addr().unwrap()
+        val client = FtpClient.unconnected("silent-step-probe.invalid:21", 3000)
+        client._net.name_servers = [dns_addr]
+        expect(client.begin_connect().is_ok()).to_equal(true)
+        val started = time_now_monotonic_ms()
+        val first = client.poll()
+        val elapsed = time_now_monotonic_ms() - started
+        expect(first.is_ok()).to_equal(true)
+        expect(_turn_label(first.unwrap())).to_equal("Waiting")
+        expect(elapsed).to_be_less_than(200)
+        expect(client._dial._handle > 0).to_equal(true)
+        client.stop()
+        val after_stop = client.poll()
+        expect(after_stop.is_err()).to_equal(true)
+        expect(errno_of(after_stop.unwrap_err())).to_equal(errno_of(FsError.Interrupted))
+        expect(client._dial._handle).to_equal(0)
+        expect(client._net.ended).to_equal(false)
+        client.close()
+        expect(client._net.ended).to_equal(true)
+        silent_dns.close()
