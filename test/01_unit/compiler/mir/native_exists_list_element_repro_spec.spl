@@ -1,0 +1,63 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/array_accessor_plain_v1.spl
+# @req REQ-SSPEC-UNIT
+"""
+# `x.?` as a list element stores presence, not payload, in native code
+
+Reproducer for `native_exists_of_option_as_list_element_is_not_presence_2026-12-25`:
+`val bs: [bool] = [a.?, false]` previously stored payload/RT_NIL instead of presence
+for `Some(0)`, `Some(false)`, `Some(0.0)`, `None` of `text?`, records, and lists,
+and untyped `[a.?, true]` was rejected with a mixed-element error.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.array_element_program.{ae_run}
+
+describe "x.? as a list element in native code":
+    if host_os() != "linux":
+        skip("stores presence for x.? list elements", "the link line uses Linux linker flags")
+    else:
+        it "stores presence in declared [bool] lists across scalar, text, record, and list options":
+            step("Run [a.?, false] for i64?, u8?, bool?, f64?, text?, record?, and [i64]?")
+            val src = "struct Box:\n" +
+                "    v: i64\n" +
+                "fn j_i64(a: i64?) -> bool:\n" +
+                "    val bs: [bool] = [a.?, false]\n" +
+                "    bs[0]\n" +
+                "fn j_u8(a: u8?) -> bool:\n" +
+                "    val bs: [bool] = [a.?, false]\n" +
+                "    bs[0]\n" +
+                "fn j_bool(a: bool?) -> bool:\n" +
+                "    val bs: [bool] = [a.?, false]\n" +
+                "    bs[0]\n" +
+                "fn j_f64(a: f64?) -> bool:\n" +
+                "    val bs: [bool] = [a.?, false]\n" +
+                "    bs[0]\n" +
+                "fn j_text(t: text?) -> bool:\n" +
+                "    val bs: [bool] = [t.?, false]\n" +
+                "    bs[0]\n" +
+                "fn j_rec(r: Box?) -> bool:\n" +
+                "    val bs: [bool] = [r.?, false]\n" +
+                "    bs[0]\n" +
+                "fn j_list(xs: [i64]?) -> bool:\n" +
+                "    val bs: [bool] = [xs.?, false]\n" +
+                "    bs[0]\n" +
+                "fn main():\n" +
+                "    print \"\{j_i64(Some(0))\} \{j_i64(None)\} \{j_u8(Some(0u8))\} \{j_u8(None)\}\"\n" +
+                "    print \"\{j_bool(Some(false))\} \{j_bool(Some(true))\} \{j_bool(None)\}\"\n" +
+                "    print \"\{j_f64(Some(0.0))\} \{j_f64(Some(1.5))\} \{j_f64(None)\}\"\n" +
+                "    print \"\{j_text(Some(\\\"a\\\"))\} \{j_text(None)\} \{j_rec(Some(Box(v: 0)))\} \{j_rec(None)\}\"\n" +
+                "    print \"\{j_list(Some([1]))\} \{j_list(None)\}\"\n"
+            val want = "true false true false\ntrue true false\ntrue true false\ntrue false true false\ntrue false\n"
+            expect(ae_run(src, "exists_list_elem_declared_repro")).to_equal(want)
+
+        it "accepts untyped [a.?, true] and stores presence natively":
+            step("Run untyped [a.?, true] with Some(0) and None")
+            val src = "fn j(a: i64?) -> bool:\n" +
+                "    val bs = [a.?, true]\n" +
+                "    bs[0]\n" +
+                "fn main():\n" +
+                "    print \"\{j(Some(0))\} \{j(None)\}\"\n"
+            expect(ae_run(src, "exists_list_elem_untyped_repro")).to_equal("true false\n")

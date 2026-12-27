@@ -4525,6 +4525,9 @@ impl MirLowering:
                         elem_value = float_literal
                     elif self.array_receiver_is_u64_v1(receiver):
                         elem_value = self.u64_slot_value_v1(elem_value)
+                    elif (self.place_is_list_v1(base) or self.local_is_untyped_list_v1(receiver.id)) and self.scalar_option_handle_type_v1(elem_value).is_some():
+                        elem_value = self.scalar_option_word_v1(elem_value, false)
+                        self.remember_local_hir_type(elem_value.id, HirType(kind: HirTypeKind.Any, span: target.span), 0, 0)
                 self.note_container_elem_type(receiver, elem_value)
                 if self.array_receiver_is_f64_v1(receiver) and self.local_is_raw_f64_v1(elem_value):
                     # Packed f64 lane: the provider stores the raw double in a
@@ -5620,6 +5623,118 @@ impl MirLowering:
         self.local_symbol_values = saved_values
         self.local_symbol_index_slots = saved_index_slots
         lifted
+
+    me cond_join_arm_is_optional_v1(expr: HirExpr) -> bool:
+        """True when a leaf arm of a condition-position join evaluates to an Optional."""
+        if self.option_inner_hir_type(expr).is_some():
+            return true
+        if expr.has_type_ and expr.type_ != None:
+            match expr.type_.kind:
+                case HirTypeKind.Optional(_): return true
+                case _: ()
+        if val decl = self.receiver_declared_type(expr):
+            match decl.kind:
+                case HirTypeKind.Optional(_): return true
+                case _: ()
+        if val cont = self.declared_container_read_type(expr):
+            match cont.kind:
+                case HirTypeKind.Optional(_): return true
+                case _: ()
+        false
+
+    me cond_join_arm_is_plain_bool_v1(expr: HirExpr) -> bool:
+        """True when a leaf arm of a condition-position join is a plain bool."""
+        match expr.kind:
+            case HirExprKind.BoolLit(_): return true
+            case HirExprKind.Return(_) | HirExprKind.Break(_, _) | HirExprKind.Continue(_): return true
+            case HirExprKind.Unary(op, _):
+                match op:
+                    case HirUnaryOp.Not: return true
+                    case _: ()
+            case HirExprKind.Binary(op, _, _):
+                match op:
+                    case HirBinOp.And | HirBinOp.Or | HirBinOp.Eq | HirBinOp.NotEq | HirBinOp.Lt | HirBinOp.LtEq | HirBinOp.Gt | HirBinOp.GtEq:
+                        return true
+                    case _: ()
+            case _: ()
+        if expr.has_type_ and expr.type_ != None and expr.type_.kind == HirTypeKind.Bool:
+            return true
+        if val decl = self.receiver_declared_type(expr):
+            if decl.kind == HirTypeKind.Bool:
+                return true
+        if val known = self.generic_spec_static_type_v1(expr):
+            if known.kind == HirTypeKind.Bool:
+                return true
+        false
+
+    me rewrite_cond_join_block_v1(block: HirBlock) -> HirBlock?:
+        if not block.has:
+            return Some(block)
+        if val next_val = self.rewrite_cond_join_expr_v1(block.value):
+            var out = block
+            out.value = next_val
+            return Some(out)
+        None
+
+    me rewrite_cond_join_expr_v1(expr: HirExpr) -> HirExpr?:
+        """Adapt every leaf arm of a condition-position join containing `x.?`
+        so `nil`/`None` become `false` and bare `T?` arms become presence checks
+        (`rt_is_some`), preventing `RT_NIL = 3` or non-zero Option handles from
+        truncating to `i1 true` under `lower_bool_place_join_v1`. Returns None
+        if any leaf arm has a non-bool/non-optional/non-nil shape."""
+        var out = expr
+        match expr.kind:
+            case HirExprKind.ExistsCheck(_):
+                return Some(expr)
+            case HirExprKind.If(cond, then_, else_):
+                val else_opt: HirBlock? = else_
+                if val else_block = else_opt:
+                    if val next_then = self.rewrite_cond_join_block_v1(then_):
+                        if val next_else = self.rewrite_cond_join_block_v1(else_block):
+                            out.kind = HirExprKind.If(cond, next_then, Some(next_else))
+                            return Some(out)
+                return None
+            case HirExprKind.IfChain(arms, chain_else):
+                val chain_else_opt: HirBlock? = chain_else
+                if val chain_else_block = chain_else_opt:
+                    var next_arms: [HirIfArm] = []
+                    for arm in arms:
+                        var if_arm: HirIfArm = arm
+                        if val next_then = self.rewrite_cond_join_block_v1(if_arm.then_):
+                            if_arm.then_ = next_then
+                            next_arms.push(if_arm)
+                        else:
+                            return None
+                    if val next_else = self.rewrite_cond_join_block_v1(chain_else_block):
+                        out.kind = HirExprKind.IfChain(next_arms, Some(next_else))
+                        return Some(out)
+                return None
+            case HirExprKind.MatchCase(scrutinee, match_arms):
+                var next_match_arms: [HirMatchArm] = []
+                for match_arm in match_arms:
+                    var m_arm: HirMatchArm = match_arm
+                    if val next_body = self.rewrite_cond_join_block_v1(m_arm.body):
+                        m_arm.body = next_body
+                        next_match_arms.push(m_arm)
+                    else:
+                        return None
+                out.kind = HirExprKind.MatchCase(scrutinee, next_match_arms)
+                return Some(out)
+            case HirExprKind.Block(inner):
+                if val next_inner = self.rewrite_cond_join_block_v1(inner):
+                    out.kind = HirExprKind.Block(next_inner)
+                    return Some(out)
+                return None
+            case _: ()
+        if self.expr_is_nil_or_none_v1(expr):
+            return Some(HirExpr(kind: HirExprKind.BoolLit(false), has_type_: true, type_: HirType(kind: HirTypeKind.Bool, span: expr.span), span: expr.span))
+        if self.cond_join_arm_is_optional_v1(expr):
+            var opt_check = HirExpr(kind: HirExprKind.ExistsCheck(expr), has_type_: true, type_: HirType(kind: HirTypeKind.Bool, span: expr.span), span: expr.span)
+            opt_check.implicit_option_binding = true
+            return Some(opt_check)
+        if self.cond_join_arm_is_plain_bool_v1(expr):
+            return Some(expr)
+        None
 
     me lower_bool_place_join_v1(value: HirExpr, declared: HirType) -> LocalId:
         """An `if` / `match` with an `x.?` arm in a `bool` place: every arm is
@@ -7328,6 +7443,13 @@ impl MirLowering:
                 self.builder = b_cond
                 is_some_res ?? LocalId(id: 0)
             case _:
+                # A join with an `x.?` arm in condition position (`if (if c: a.? else: false) and true:`,
+                # `if (if c: a.? else: nil):`, `if (if c: a.? else: b):`) adapts every leaf arm
+                # (nil/None -> false, bare T? -> presence, x.? -> presence, plain bool -> bool)
+                # so neither RT_NIL=3 nor a non-zero None handle truncates to i1 true.
+                if hir_join_has_exists_arm_v1(cond):
+                    if val adapted_cond = self.rewrite_cond_join_expr_v1(cond):
+                        return self.lower_bool_place_join_v1(adapted_cond, HirType(kind: HirTypeKind.Bool, span: cond.span))
                 # Bug bare_optional_in_condition_position_wrong_branch: a bare
                 # `T?` used directly as a condition (no `.?`) used to fall
                 # straight through to `lower_expr`, which returns the raw

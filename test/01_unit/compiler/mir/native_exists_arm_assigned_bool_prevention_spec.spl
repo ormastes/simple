@@ -1,0 +1,67 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/array_accessor_plain_v1.spl
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: bool targets and conditions lower x.? arms as presence across shapes
+
+Prevention spec for `native_exists_arm_assigned_to_bool_reads_absent_as_true_2026-12-24`:
+covers `match` joins, struct bool fields, `[bool]` index writes, `or`/`not`
+conditions, and `bool?` / `text?` payloads.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.array_element_program.{ae_run}
+
+describe "Prevention: bool-place x.? arms across targets and option types":
+    if host_os() != "linux":
+        skip("lowers bool-place x.? arms as presence", "the link line uses Linux linker flags")
+    else:
+        it "lowers match joins, field writes, and array writes of x.? as presence":
+            step("Test match join, struct bool field assignment, and [bool] slot assignment")
+            val src = "struct Flag:\n" +
+                "    ok: bool\n" +
+                "fn via_match(k: i64, a: i64?) -> bool:\n" +
+                "    var m: bool = false\n" +
+                "    m = match k:\n" +
+                "        case 1: a.?\n" +
+                "        case _: false\n" +
+                "    m\n" +
+                "fn via_field(c: bool, b: bool?) -> bool:\n" +
+                "    var f = Flag(ok: false)\n" +
+                "    f.ok = if c: b.? else: false\n" +
+                "    f.ok\n" +
+                "fn via_index(c: bool, t: text?) -> bool:\n" +
+                "    var bs: [bool] = [false]\n" +
+                "    bs[0] = if c: t.? else: false\n" +
+                "    bs[0]\n" +
+                "fn main():\n" +
+                "    print \"\{via_match(1, None)\} \{via_match(1, Some(0))\} \{via_match(0, Some(1))\}\"\n" +
+                "    print \"\{via_field(true, None)\} \{via_field(true, Some(false))\} \{via_field(false, Some(true))\}\"\n" +
+                "    print \"\{via_index(true, None)\} \{via_index(true, Some(\\\"a\\\"))\} \{via_index(false, Some(\\\"a\\\"))\}\"\n"
+            expect(ae_run(src, "exists_arm_prev_targets")).to_equal("false true false\nfalse true false\nfalse true false\n")
+
+        it "lowers condition joins with or and not across bool? and text?":
+            step("Test direct condition joins with not and or")
+            val src = "fn cond_or(c: bool, b: bool?) -> bool:\n" +
+                "    if (if c: b.? else: false) or false: true else: false\n" +
+                "fn cond_not(c: bool, t: text?) -> bool:\n" +
+                "    if not (if c: t.? else: false): true else: false\n" +
+                "fn main():\n" +
+                "    print \"\{cond_or(true, None)\} \{cond_or(true, Some(false))\} \{cond_not(true, None)\} \{cond_not(true, Some(\\\"x\\\"))\}\"\n"
+            expect(ae_run(src, "exists_arm_prev_conds")).to_equal("false true true false\n")
+
+        it "keeps nil and bare optional else arms false when absent in condition joins":
+            step("Test if (if c: a.? else: nil): and if (if c: a.? else: b): for absent and present arms")
+            val src = "fn cond_nil(c: bool, a: i64?) -> bool:\n" +
+                "    if (if c: a.? else: nil): true else: false\n" +
+                "fn cond_none(c: bool, a: i64?) -> bool:\n" +
+                "    if (if c: a.? else: None): true else: false\n" +
+                "fn cond_opt(c: bool, a: i64?, b: i64?) -> bool:\n" +
+                "    if (if c: a.? else: b): true else: false\n" +
+                "fn main():\n" +
+                "    print \"\{cond_nil(false, Some(5))\} \{cond_nil(true, None)\} \{cond_nil(true, Some(0))\}\"\n" +
+                "    print \"\{cond_none(false, Some(5))\} \{cond_none(true, None)\} \{cond_none(true, Some(0))\}\"\n" +
+                "    print \"\{cond_opt(false, Some(5), None)\} \{cond_opt(false, None, Some(0))\} \{cond_opt(true, None, Some(5))\} \{cond_opt(true, Some(0), None)\}\"\n"
+            expect(ae_run(src, "exists_arm_prev_nil_opt_conds")).to_equal("false false true\nfalse false true\nfalse true false true\n")
