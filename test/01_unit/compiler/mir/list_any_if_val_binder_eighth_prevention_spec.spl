@@ -1,0 +1,51 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @req REQ-SSPEC-COMPILER
+"""
+Prevention spec for `native_list_any_if_val_binder_eighth_2026-12-24`.
+
+Verifies single-decode fidelity on untyped `list` (`Array(Any)`) reads across
+`get(i)`, `first()`, `last()`, and `pop()` consumed by `if val`, `match`, and `??`,
+including `0`, `3` (`RT_NIL` numeric sentinel collision), `8`, negative `-24`,
+wide `i64` (`1099511627776`), out-of-bounds/empty `None`, and non-int elements.
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+describe "Prevention: untyped list optional accessors across consumers and value kinds":
+    if host_os() != "linux":
+        skip("preserves exact scalar and boxed values from untyped list accessors natively", "the link line uses Linux linker flags")
+    else:
+        it "decodes i64 (0, 3, 8, -24, wide), miss/empty None, text, and bool elements exactly once":
+            val src = r"""fn probe_int(w: list, idx: i64) -> text:
+    val iv = if val v = w.get(idx): v else: -999
+    val mv = match w.get(idx):
+        case Some(v): v
+        case None: -999
+    val cv = w.get(idx) ?? -999
+    "{iv}:{mv}:{cv}"
+
+fn probe_ends(mut w: list) -> text:
+    val f = if val v = w.first(): v else: -999
+    val l = if val v = w.last(): v else: -999
+    val p = if val v = w.pop(): v else: -999
+    "{f}:{l}:{p}"
+
+fn main():
+    val nums: list = [0, 3, 8, -24, 1099511627776]
+    val empty: list = []
+    val texts: list = ["hi", "there"]
+    val t0 = if val s = texts.get(0): s + "!" else: "miss"
+    val tmiss = if val s = texts.get(5): s + "!" else: "miss"
+    print "{probe_int(nums, 0)} | {probe_int(nums, 1)} | {probe_int(nums, 2)} | {probe_int(nums, 3)} | {probe_int(nums, 4)} | {probe_int(nums, 9)}"
+    print "{probe_ends([8, 3, 16])} | {probe_ends(empty)}"
+    print "{t0} | {tmiss}"
+"""
+            val wanted =
+                "0:0:0 | 3:3:3 | 8:8:8 | -24:-24:-24 | 1099511627776:1099511627776:1099511627776 | -999:-999:-999\n" +
+                "8:16:16 | -999:-999:-999\n" +
+                "hi! | miss\n"
+            expect(native_program_output(src, "list_any_if_val_eighth_prev")).to_equal(wanted)

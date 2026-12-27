@@ -1,6 +1,6 @@
 # Native code stops at a negative index that names an element
 
-**Status:** OPEN (P1)
+**Status:** CLOSED (2026-12-27)
 
 `xs[-1]` is the last element (`doc/07_guide/quick_reference/syntax_quick_reference.md`, "Negative Indexing").
 Decision 36, corrected 2026-12-24: an index from `-len` to `-1` reads or stores element `len + i`, on every lane and
