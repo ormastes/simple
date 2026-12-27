@@ -31,6 +31,7 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_pr
 use std.gc_async_mut.gpu.browser_engine.simple_web_paint_transform.{
     SimpleWebPaintTransforms, SimpleWebTransformClips, simple_web_paint_transform_on, simple_web_transform_at_scale,
     simple_web_transform_clip_size, simple_web_transform_snapped_size,
+    simple_web_transform_is_axis_aligned, simple_web_transform_matrices_equal, simple_web_transform_inverse,
     simple_web_transform_point, simple_web_transform_rect, simple_web_transform_round}
 use std.nogc_sync_mut.text_layout.font_provider.{browser_font_family_for_css_weight}
 use std.nogc_sync_mut.text_layout.font_renderer.{browser_face_ascent_descent_milli_px, resolve_font_metrics_with_language_milli}
@@ -616,6 +617,147 @@ fn _wpt_round_clips(value: text, styles: [Style], boxes: LayoutResult, xf: Simpl
         out.push(words.join(","))
     out.join(";")
 
+fn _wpt_micro(v: f64) -> i64:
+    if v >= 0.0:
+        return (v * 1000000.0 + 0.5).floor() as i64
+    0 - (((0.0 - v) * 1000000.0 + 0.5).floor() as i64)
+
+fn _wpt_abs_i32(v: i32) -> i32:
+    if v < 0: 0 - v else: v
+
+fn _wpt_style_halo_pad(st: Style) -> i32:
+    var pad: i32 = 0
+    if st.outline_w > 0:
+        val o = st.outline_w + _wpt_abs_i32(st.outline_offset_px)
+        if o > pad: pad = o
+    if st.box_shadow_color != 0u32:
+        val sx = _wpt_abs_i32(st.box_shadow_x_px) + st.box_shadow_blur_px * 2
+        val sy = _wpt_abs_i32(st.box_shadow_y_px) + st.box_shadow_blur_px * 2
+        if sx > pad: pad = sx
+        if sy > pad: pad = sy
+    if st.box_shadow_raw != "" and pad < 32:
+        pad = 32
+    if st.text_shadow_color != 0u32 or st.text_shadow_raw != "":
+        val ts = _wpt_abs_i32(st.text_shadow_x_px) + _wpt_abs_i32(st.text_shadow_y_px) + 8
+        if ts > pad: pad = ts
+    pad
+
+fn _wpt_clips_equal(a: ClipRect, b: ClipRect) -> bool:
+    a.x0 == b.x0 and a.y0 == b.y0 and a.x1 == b.x1 and a.y1 == b.y1
+
+fn _wpt_local_round_clips(value: text, xf: SimpleWebPaintTransforms, m: [f64], dx: i32, dy: i32) -> text:
+    var kept: [text] = []
+    for one in value.split(";"):  # cpu-lane-loop-ok: the few nested rounded clips of one command
+        val v = _wpt_nums(one)
+        if v.len() != 9:
+            continue
+        val node = v[0] as i32
+        if simple_web_paint_transform_on(xf, node) and simple_web_transform_matrices_equal(xf.m[node], m):
+            kept.push(draw_ir_round_clip_map(one, 1, dx, dy))
+    kept.join(";")
+
+fn _wpt_emit_affine_run(
+    commands: [DrawIrCommand], owners: [i32], start: i32, end: i32, run_id: i32,
+    styles: [Style], boxes: LayoutResult, xf: SimpleWebPaintTransforms,
+    m: [f64], dst_clip: ClipRect, k: i32
+) -> ([DrawIrCommand], [i32]):
+    val inv = simple_web_transform_inverse(m)
+    if inv.len() != 6 or dst_clip.x1 <= dst_clip.x0 or dst_clip.y1 <= dst_clip.y0:
+        return ([], [])
+    val css_cx0 = _wpt_floor_div(dst_clip.x0, k)
+    val css_cy0 = _wpt_floor_div(dst_clip.y0, k)
+    val css_cx1 = _wpt_floor_div(dst_clip.x1 + k - 1, k)
+    val css_cy1 = _wpt_floor_div(dst_clip.y1 + k - 1, k)
+    if css_cx1 <= css_cx0 or css_cy1 <= css_cy0:
+        return ([], [])
+    var have = false
+    var min_x: i32 = 0
+    var min_y: i32 = 0
+    var max_x: i32 = 0
+    var max_y: i32 = 0
+    var max_halo: i32 = 0
+    var idx = start
+    while idx < end:  # cpu-lane-loop-ok: one pass over a single non-axis-aligned run to compute local surface bounds
+        val o = owners[idx]
+        val c = _wpt_snapped_box(commands[idx], styles[o], boxes.bx[o], boxes.by[o], boxes.bw[o], boxes.bh[o])
+        val halo = _wpt_style_halo_pad(styles[o])
+        if halo > max_halo:
+            max_halo = halo
+        val pad = halo + 1
+        val lx0 = c.x - pad
+        val ly0 = c.y - pad
+        val lx1 = c.x + c.width + pad
+        val ly1 = c.y + c.height + pad
+        if not have:
+            min_x = lx0
+            min_y = ly0
+            max_x = lx1
+            max_y = ly1
+            have = true
+        else:
+            if lx0 < min_x: min_x = lx0
+            if ly0 < min_y: min_y = ly0
+            if lx1 > max_x: max_x = lx1
+            if ly1 > max_y: max_y = ly1
+        if c.points.len() > 0:
+            val units_text = _wpt_prop(c.computed_style, "path-units")
+            val units: f64 = if c.kind == DRAW_IR_COMMAND_PATH and units_text != "": _wpt_num(units_text) else: 1.0
+            val div = if units > 0.0: units else: 1.0
+            for pt in c.points:  # cpu-lane-loop-ok: path vertices of one command
+                val px = simple_web_transform_round((pt.x as f64) / div)
+                val py = simple_web_transform_round((pt.y as f64) / div)
+                if px - pad < min_x: min_x = px - pad
+                if py - pad < min_y: min_y = py - pad
+                if px + pad + 1 > max_x: max_x = px + pad + 1
+                if py + pad + 1 > max_y: max_y = py + pad + 1
+        idx = idx + 1
+    if not have:
+        return ([], [])
+    # Clamp local surface bounds against inverse-mapped destination clip so
+    # very large rotated elements never allocate an unbounded surface.
+    val ir = simple_web_transform_rect(inv, css_cx0 as f64, css_cy0 as f64, css_cx1 as f64, css_cy1 as f64)
+    val bx0 = (ir[0].floor() as i32) - max_halo - 2
+    val by0 = (ir[1].floor() as i32) - max_halo - 2
+    val bx1 = (ir[2].ceil() as i32) + max_halo + 2
+    val by1 = (ir[3].ceil() as i32) + max_halo + 2
+    if min_x < bx0: min_x = bx0
+    if min_y < by0: min_y = by0
+    if max_x > bx1: max_x = bx1
+    if max_y > by1: max_y = by1
+    val src_w = max_x - min_x
+    val src_h = max_y - min_y
+    if src_w <= 0 or src_h <= 0:
+        return ([], [])
+    val tx = m[0] * (min_x as f64) + m[2] * (min_y as f64) + m[4]
+    val ty = m[1] * (min_x as f64) + m[3] * (min_y as f64) + m[5]
+    val meta = "{run_id},{src_w},{src_h},{css_cx0},{css_cy0},{css_cx1},{css_cy1},{_wpt_micro(m[0])},{_wpt_micro(m[1])},{_wpt_micro(m[2])},{_wpt_micro(m[3])},{_wpt_micro(tx)},{_wpt_micro(ty)}"
+    var out: [DrawIrCommand] = []
+    var out_owners: [i32] = []
+    idx = start
+    while idx < end:  # cpu-lane-loop-ok: shifts each command of the non-axis-aligned run into local surface coords
+        val o = owners[idx]
+        val c = _wpt_snapped_box(commands[idx], styles[o], boxes.bx[o], boxes.by[o], boxes.bw[o], boxes.bh[o])
+        var shifted = _wpt_move_command(c, 0 - min_x, 0 - min_y)
+        if c.clip_rect.present:
+            val cl = clip_intersect(
+                ClipRect(x0: 0, y0: 0, x1: src_w, y1: src_h),
+                c.clip_rect.x - min_x, c.clip_rect.y - min_y,
+                c.clip_rect.x + c.clip_rect.width - min_x,
+                c.clip_rect.y + c.clip_rect.height - min_y)
+            shifted.clip_rect = DrawIrRect(present: true, x: cl.x0, y: cl.y0,
+                width: if cl.x1 > cl.x0: cl.x1 - cl.x0 else: 0,
+                height: if cl.y1 > cl.y0: cl.y1 - cl.y0 else: 0)
+        val laid_round = draw_ir_round_clip_value(shifted.computed_style)
+        if laid_round != "":
+            shifted.computed_style = draw_ir_round_clip_with(
+                shifted.computed_style,
+                _wpt_local_round_clips(laid_round, xf, m, 0 - min_x, 0 - min_y))
+        shifted.computed_style.push(draw_ir_style_prop("paint-affine-layer", meta))
+        out.push(shifted)
+        out_owners.push(o)
+        idx = idx + 1
+    (out, out_owners)
+
 # Every command of a transformed node, through its matrix and its painted
 # clip; the others come back as they are. `owners[i]` is the node of
 # `commands[i]`.
@@ -627,8 +769,10 @@ fn simple_web_transform_commands(
         return (commands, owners)
     var out: [DrawIrCommand] = []
     var out_owners: [i32] = []
-    var i = 0
-    while i < commands.len():  # cpu-lane-loop-ok: one visit per emitted command, only on a page with a transform
+    var affine_run_id: i32 = 1
+    var i: i32 = 0
+    val total: i32 = commands.len() as i32
+    while i < total:  # cpu-lane-loop-ok: one visit per emitted command, only on a page with a transform
         val o = owners[i]
         val command = commands[i]
         if not simple_web_paint_transform_on(xf, o):
@@ -637,6 +781,23 @@ fn simple_web_transform_commands(
             i = i + 1
             continue
         val m = xf.m[o]
+        if not simple_web_transform_is_axis_aligned(m):
+            val base_clip = clips.painted[o]
+            var j: i32 = i + 1
+            while j < total and simple_web_paint_transform_on(xf, owners[j]) and
+                    simple_web_transform_matrices_equal(xf.m[owners[j]], m) and
+                    _wpt_clips_equal(clips.painted[owners[j]], base_clip):  # cpu-lane-loop-ok: extends the same non-axis-aligned run; each command visited once
+                j = j + 1
+            val (run_cmds, run_owners) = _wpt_emit_affine_run(
+                commands, owners, i, j, affine_run_id, styles, boxes, xf, m, base_clip, k)
+            affine_run_id = affine_run_id + 1
+            var ri = 0
+            while ri < run_cmds.len():  # cpu-lane-loop-ok: appends the run's shifted commands
+                out.push(run_cmds[ri])
+                out_owners.push(run_owners[ri])
+                ri = ri + 1
+            i = j
+            continue
         # The clip of the laid-out command, painted, inside the node's own.
         var clip = clips.painted[o]
         if command.clip_rect.present:
