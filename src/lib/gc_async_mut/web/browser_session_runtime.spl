@@ -36,7 +36,7 @@ use std.gc_async_mut.gpu.browser_engine.net.entity.request_types.{
 use std.gc_async_mut.gpu.browser_engine.dom_accessors.{
     be_dom_find_by_tag,
     be_dom_find_by_node_id,
-    be_dom_get_attr, be_dom_get_text_content,
+    be_dom_get_attr, be_dom_set_attr, be_dom_get_text_content,
     be_dom_has_attr,
     be_dom_serialize_children, be_dom_serialize_html, be_dom_serialize_html_for_render,
     be_dom_set_children,
@@ -86,6 +86,22 @@ use std.nogc_sync_mut.js.engine.runtime.{JsRuntime}
 use std.nogc_sync_mut.js.engine.js_error.{JsError}
 use std.nogc_sync_mut.js.engine.interpreter_types.{strict_equals}
 use lib.js.types.js_types.{JsValue}
+
+fn _browser_dom_with_transition_styles(
+    node: BeDomNode, overrides: Dict<text, text>
+) -> BeDomNode:
+    var new_children: [BeDomNode] = []
+    var any_child_changed = false
+    for child in node.children:
+        val patched_child = _browser_dom_with_transition_styles(child, overrides)
+        new_children.push(patched_child)
+    val ov_opt = overrides.get("{node.node_id}")
+    var patched = be_dom_set_children(node, new_children)
+    if val Some(ov) = ov_opt:
+        val prev_style = be_dom_get_attr(patched, "style")
+        val next_style = if prev_style != "": prev_style + ";" + ov else: ov
+        be_dom_set_attr(patched, "style", next_style)
+    patched
 
 fn _browser_js_err_msg(err: JsError) -> text:
     err.message
@@ -1551,6 +1567,30 @@ class BrowserDomEventExecutor:
         self.runtime.set_host_property(
             event_id, "isTrusted", JsValue.Boolean(v: true)
         )
+        if event.event_type == "transitionend" or event.event_type == "transitionstart" or event.event_type == "transitionrun" or event.event_type == "transitioncancel":
+            self.runtime.set_host_property(
+                event_id, "propertyName", JsValue.String(v: event.key)
+            )
+            val elapsed_code_t = event.code
+            val elapsed_t = if elapsed_code_t != "": elapsed_code_t.to_f64() else: 0.0
+            self.runtime.set_host_property(
+                event_id, "elapsedTime", JsValue.Number(v: elapsed_t)
+            )
+            self.runtime.set_host_property(
+                event_id, "pseudoElement", JsValue.String(v: "")
+            )
+        if event.event_type == "animationend" or event.event_type == "animationstart" or event.event_type == "animationiteration" or event.event_type == "animationcancel":
+            self.runtime.set_host_property(
+                event_id, "animationName", JsValue.String(v: event.key)
+            )
+            val elapsed_code_a = event.code
+            val elapsed_a = if elapsed_code_a != "": elapsed_code_a.to_f64() else: 0.0
+            self.runtime.set_host_property(
+                event_id, "elapsedTime", JsValue.Number(v: elapsed_a)
+            )
+            self.runtime.set_host_property(
+                event_id, "pseudoElement", JsValue.String(v: "")
+            )
         if event.input_type != "":
             val input_data = match event.input_data:
                 Some(value): JsValue.String(v: value)
@@ -4966,7 +5006,7 @@ impl BrowserSession:
 
     me render(width: i32, height: i32) -> BeRenderResult:
         var renderer = BrowserRenderer.create(width, height)
-        val html = self.render_html_document()
+        val html = self._render_html_document_with_transitions()
         self.prepare_css_animation_instances_with_html(width, html)
         val animation_time_ms = self.monotonic_time_ms - self.animation_start_time_ms
         var result = renderer.render_html_to_pixels_at_time_with_animations_with_images(
@@ -5031,7 +5071,7 @@ impl BrowserSession:
         # delivered at the next pump point (advance_time / script flush).
         self._note_viewport_size(width, height)
         var renderer = BrowserRenderer.create(width, height)
-        val html = self.render_html_document()
+        val html = self._render_html_document_with_transitions()
         self.prepare_css_animation_instances_with_html(width, html)
         val animation_time_ms = self.monotonic_time_ms - self.animation_start_time_ms
         var active_scroll_id = ""
@@ -5071,6 +5111,49 @@ impl BrowserSession:
         if not html.contains("<canvas"):
             return self.image_resources
         self.image_resources + page_canvas_resources_from_snapshot(self.page_canvas_snapshot_text(), k)
+
+    me _render_html_document_with_transitions() -> text:
+        if self.css_transitions.len() == 0:
+            return self.render_html_document()
+        var overrides: Dict<text, text> = {}
+        for tr in self.css_transitions:
+            if not tr.fired_end:
+                val key = "{tr.node_id}"
+                val decl = "{tr.property}:{tr.current_css_text(self.monotonic_time_ms)};"
+                val prev = overrides.get(key) ?? ""
+                overrides[key] = prev + decl
+        if overrides.len() == 0:
+            return self.render_html_document()
+        val title = if self.current_title != "": self.current_title else: self.current_url
+        val bodies = be_dom_find_by_tag(self.current_dom, "body")
+        val body_html = if bodies.len() > 0:
+            val patched_body = _browser_dom_with_transition_styles(bodies[0], overrides)
+            be_dom_serialize_html_for_render(patched_body)
+        else:
+            "<body>" + self.current_body_html + "</body>"
+        val style_html = bind_render_stylesheet_image_urls(
+            self.current_style_html, self.document_url,
+            self.admitted_image_sources
+        )
+        val html_nodes = be_dom_find_by_tag(self.current_dom, "html")
+        var html_open = "<html>"
+        if html_nodes.len() > 0:
+            val hnode = html_nodes[0]
+            var html_attrs = ""
+            val hid = be_dom_get_attr(hnode, "id")
+            if hid != "":
+                html_attrs = html_attrs + " id=\"{escape_html_text(hid)}\""
+            val hcls = be_dom_get_attr(hnode, "class")
+            if hcls != "":
+                html_attrs = html_attrs + " class=\"{escape_html_text(hcls)}\""
+            var hstyle = be_dom_get_attr(hnode, "style")
+            if val Some(h_ov) = overrides.get("{hnode.node_id}"):
+                hstyle = if hstyle != "": hstyle + ";" + h_ov else: h_ov
+            if hstyle != "":
+                html_attrs = html_attrs + " style=\"{escape_html_text(hstyle)}\""
+            if html_attrs != "":
+                html_open = "<html{html_attrs}>"
+        "<!DOCTYPE html>{html_open}<head><title>{escape_html_text(title)}</title>{style_html}</head>{body_html}</html>"
 
     me render_html_document() -> text:
         val title = if self.current_title != "": self.current_title else: self.current_url
@@ -6388,6 +6471,26 @@ impl BrowserSession:
             script.contains("transitionend") or
             script.contains("animationend")
 
+    me _compute_raw_layout_readback() -> LayoutReadbackResult:
+        val vw = if self.css_animation_viewport_width > 0: self.css_animation_viewport_width else: self.viewport_width
+        val vh: i32 = self.viewport_height
+        val html = self.render_html_document()
+        self.prepare_css_animation_instances_with_html(vw, html)
+        val anim_elapsed = self.monotonic_time_ms - self.animation_start_time_ms
+        val anim_time_ms = if anim_elapsed > 0: anim_elapsed else: 0
+        layout_compute_dom_readback(
+            self.current_dom,
+            html,
+            vw,
+            vh,
+            anim_time_ms,
+            self.css_animation_instances,
+            [],
+            self.monotonic_time_ms,
+            self.viewport_scroll_x,
+            self.viewport_scroll_y
+        )
+
     me _compute_current_layout_readback() -> LayoutReadbackResult:
         val vw = if self.css_animation_viewport_width > 0: self.css_animation_viewport_width else: self.viewport_width
         val vh: i32 = self.viewport_height
@@ -6552,9 +6655,10 @@ impl BrowserSession:
             self._ensure_layout_readback_published()
 
     me _refresh_layout_and_detect_transitions():
-        val raw_res = self._compute_current_layout_readback()
+        # Always read un-interpolated target styles before transition detection so
+        # mid-flight interpolated values never overwrite the transition's target.
+        val raw_res = self._compute_raw_layout_readback()
         if self.last_layout_snapshots.len() > 0:
-            val prev_len = self.css_transitions.len()
             val next_trs = layout_detect_transitions(
                 self.last_layout_snapshots,
                 raw_res.snapshots,
@@ -6564,7 +6668,7 @@ impl BrowserSession:
             )
             self.css_transitions = next_trs
             if self.layout_readback_active:
-                if next_trs.len() != prev_len:
+                if self.css_transitions.len() > 0:
                     val tr_res = self._compute_current_layout_readback()
                     self._publish_layout_readback_to_runtime(tr_res)
                 else:
@@ -6595,15 +6699,27 @@ impl BrowserSession:
             self.layout_readback_dirty = true
             var active_trs: [CssTransitionState] = []
             var finished_nids: [i64] = []
+            var finished_props: [text] = []
+            var finished_elapsed: [text] = []
             for tr in self.css_transitions:
                 if not tr.fired_end and now_ms >= tr.end_ms():
                     finished_nids.push(tr.node_id)
+                    finished_props.push(tr.property)
+                    finished_elapsed.push("{tr.duration_ms.to_f64() / 1000.0}")
                 elif now_ms < tr.end_ms():
                     active_trs.push(tr)
             self.css_transitions = active_trs
-            for nid in finished_nids:
+            var fi: i64 = 0
+            while fi < finished_nids.len():
+                val nid = finished_nids[fi]
+                val prop_name = finished_props[fi]
+                val elapsed_str = finished_elapsed[fi]
+                fi = fi + 1
                 if val Some(route) = self._route_for_node_id(nid):
-                    if val Ok(dispatch) = self.dispatch_dom_event_route(route, "transitionend", true, false):
+                    if val Ok(dispatch) = self._dispatch_dom_event_route_with_payload(
+                        route, "transitionend", true, false, prop_name, elapsed_str,
+                        false, None, "", false, true
+                    ):
                         if dispatch.actions.len() > 0:
                             ran = ran + 1
         if self._html_has_keyframes():
@@ -6613,6 +6729,8 @@ impl BrowserSession:
             if self.css_animation_instances.len() > 0:
                 self.layout_readback_dirty = true
             var finished_anim_nids: [i64] = []
+            var finished_anim_names: [text] = []
+            var finished_anim_elapsed: [text] = []
             for inst in self.css_animation_instances:
                 if not inst.paused and inst.iteration_count >= 0.0 and inst.duration_ms > 0:
                     val key = _browser_anim_end_key(inst)
@@ -6624,9 +6742,22 @@ impl BrowserSession:
                             val nid = layout_find_node_id_for_target_key(self.current_dom, inst.target_key)
                             if nid >= 0:
                                 finished_anim_nids.push(nid)
-            for nid in finished_anim_nids:
+                                val sig_bar = inst.signature.index_of("|")
+                                val anim_name = if sig_bar > 0: inst.signature.substring(0, sig_bar) else: inst.signature
+                                finished_anim_names.push(anim_name)
+                                val dur_sec = (inst.duration_ms.to_f64() * inst.iteration_count) / 1000.0
+                                finished_anim_elapsed.push("{dur_sec}")
+            var ai: i64 = 0
+            while ai < finished_anim_nids.len():
+                val nid = finished_anim_nids[ai]
+                val anim_name = finished_anim_names[ai]
+                val elapsed_str = finished_anim_elapsed[ai]
+                ai = ai + 1
                 if val Some(route) = self._route_for_node_id(nid):
-                    if val Ok(dispatch) = self.dispatch_dom_event_route(route, "animationend", true, false):
+                    if val Ok(dispatch) = self._dispatch_dom_event_route_with_payload(
+                        route, "animationend", true, false, anim_name, elapsed_str,
+                        false, None, "", false, true
+                    ):
                         if dispatch.actions.len() > 0:
                             ran = ran + 1
         ran

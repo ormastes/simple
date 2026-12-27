@@ -2,9 +2,12 @@
 #![allow(REQC004)]
 #![allow(unnamed_duplicate_typed_args)]
 
-use std.common.color.types.{from_rgba, Color as CssRgbaColor}
+use std.common.color.types.{from_rgba, Color}
 use std.common.animation.timing.{TimingFunction, evaluate_timing, cubic_bezier_at}
 use std.gc_async_mut.gpu.browser_engine.shared.logging.{Logger, BrowserLogLevel}
+use std.gc_async_mut.gpu.browser_engine.style.transform.{
+    TransformFunction, parse_transform, tf_arg_at
+}
 
 val MAX_ACTIVE_STYLE_ANIMATIONS: i32 = 1024
 val MAX_STYLE_UPDATES_PER_TICK: i32 = 4096
@@ -38,7 +41,7 @@ enum CSSValue:
     Keyword(v: text)
     Length(v: f64, unit: text)
     Percentage(v: f64)
-    Color(color: CssRgbaColor)
+    Color(color: Color)
     Number(v: f64)
     Url(v: text)
     Function(name: text, args: [CSSValue])
@@ -352,18 +355,12 @@ fn interpolate(from: CSSValue, to: CSSValue, progress: f64) -> CSSValue:
                     else:
                         to
         CSSValue.Color(color):
-            val from_color: CssRgbaColor = color
             match to:
                 CSSValue.Color(to_color):
-                    val target_color: CssRgbaColor = to_color
-                    interpolate_color(
-                        from_color.r, from_color.g, from_color.b, from_color.a,
-                        target_color.r, target_color.g, target_color.b, target_color.a,
-                        progress
-                    )
+                    _interpolate_rgba_color(color, to_color, progress)
                 _:
                     if progress < 0.5:
-                        CSSValue.Color(color: from_color)
+                        CSSValue.Color(color: color)
                     else:
                         to
         CSSValue.Percentage(fv):
@@ -376,11 +373,167 @@ fn interpolate(from: CSSValue, to: CSSValue, progress: f64) -> CSSValue:
                         CSSValue.Percentage(v: fv)
                     else:
                         to
+        CSSValue.Keyword(fv):
+            match to:
+                CSSValue.Keyword(tv):
+                    if val Some(tx_val) = _interpolate_transform_keyword(fv, tv, progress):
+                        return tx_val
+                    if progress < 0.5:
+                        CSSValue.Keyword(v: fv)
+                    else:
+                        CSSValue.Keyword(v: tv)
+                _:
+                    if progress < 0.5:
+                        CSSValue.Keyword(v: fv)
+                    else:
+                        to
         _:
             if progress < 0.5:
                 from
             else:
                 to
+
+fn _interpolate_rgba_color(from_color: Color, target_color: Color, t: f64) -> CSSValue:
+    interpolate_color(
+        from_color.r, from_color.g, from_color.b, from_color.a,
+        target_color.r, target_color.g, target_color.b, target_color.a,
+        t
+    )
+
+fn _format_anim_f64(v: f64) -> text:
+    if v != v:
+        return "0"
+    val rounded_i = v.round().to_i64()
+    val diff = v - rounded_i.to_f64()
+    if diff > -0.000001 and diff < 0.000001:
+        if rounded_i == 0:
+            return "0"
+        return "{rounded_i}"
+    val scaled = (v * 10000.0).round().to_i64()
+    if scaled == 0:
+        return "0"
+    val neg = scaled < 0
+    val abs_s = if neg: -scaled else: scaled
+    val whole = abs_s / 10000
+    val frac = abs_s % 10000
+    val prefix = if neg: "-{whole}" else: "{whole}"
+    if frac == 0:
+        return prefix
+    var frac_str = "{frac}"
+    while frac_str.len() < 4:
+        frac_str = "0" + frac_str
+    while frac_str.ends_with("0"):
+        frac_str = frac_str.slice(0, frac_str.len() - 1)
+    prefix + "." + frac_str
+
+fn _transform_identity_for(tf: TransformFunction) -> TransformFunction:
+    val n = tf.name.lower()
+    if n == "scale":
+        if tf.args.len() > 1:
+            return TransformFunction.create(tf.name, [1.0, 1.0])
+        return TransformFunction.create(tf.name, [1.0])
+    if n == "scalex" or n == "scaley":
+        return TransformFunction.create(tf.name, [1.0])
+    if n == "translate" or n == "skew":
+        if tf.args.len() > 1:
+            return TransformFunction.create(tf.name, [0.0, 0.0])
+        return TransformFunction.create(tf.name, [0.0])
+    TransformFunction.create(tf.name, [0.0])
+
+fn _format_transform_fn(name: text, args: [f64]) -> text:
+    val n = name.lower()
+    if n == "translatex" or n == "translatey":
+        return "{name}({_format_anim_f64(_tf_f64_at(args, 0, 0.0))}px)"
+    if n == "translate":
+        val x = _format_anim_f64(_tf_f64_at(args, 0, 0.0))
+        if args.len() > 1:
+            val y = _format_anim_f64(_tf_f64_at(args, 1, 0.0))
+            return "{name}({x}px, {y}px)"
+        return "{name}({x}px)"
+    if n == "scale":
+        val sx = _format_anim_f64(_tf_f64_at(args, 0, 1.0))
+        if args.len() > 1:
+            val sy = _format_anim_f64(_tf_f64_at(args, 1, 1.0))
+            return "{name}({sx}, {sy})"
+        return "{name}({sx})"
+    if n == "scalex" or n == "scaley":
+        return "{name}({_format_anim_f64(_tf_f64_at(args, 0, 1.0))})"
+    if n == "rotate" or n == "skewx" or n == "skewy":
+        return "{name}({_format_anim_f64(_tf_f64_at(args, 0, 0.0))}deg)"
+    if n == "skew":
+        val ax = _format_anim_f64(_tf_f64_at(args, 0, 0.0))
+        if args.len() > 1:
+            val ay = _format_anim_f64(_tf_f64_at(args, 1, 0.0))
+            return "{name}({ax}deg, {ay}deg)"
+        return "{name}({ax}deg)"
+    ""
+
+fn _tf_f64_at(args: [f64], idx: i64, fallback: f64) -> f64:
+    if idx >= 0 and idx < args.len():
+        args[idx]
+    else:
+        fallback
+
+# reason: CSS transform animation interpolation takes raw CSS text and normalized progress scalar
+@allow(primitive_api)
+pub fn interpolate_transform_css(from_raw: text, to_raw: text, progress: f64) -> text?:
+    val fa = from_raw.trim()
+    val tb = to_raw.trim()
+    val has_tf = fa.contains("(") or tb.contains("(")
+    if not has_tf:
+        return None
+    var from_fns = parse_transform(fa)
+    var to_fns = parse_transform(tb)
+    if from_fns.len() == 0 and to_fns.len() == 0:
+        return Some("none")
+    if from_fns.len() == 0:
+        var id_from: [TransformFunction] = []
+        for tf in to_fns:
+            id_from.push(_transform_identity_for(tf))
+        from_fns = id_from
+    elif to_fns.len() == 0:
+        var id_to: [TransformFunction] = []
+        for tf in from_fns:
+            id_to.push(_transform_identity_for(tf))
+        to_fns = id_to
+    if from_fns.len() != to_fns.len():
+        return None
+    var parts: [text] = []
+    var idx: i64 = 0
+    while idx < from_fns.len():
+        val f_tf = from_fns[idx]
+        val t_tf = to_fns[idx]
+        val f_name = f_tf.name.lower()
+        val t_name = t_tf.name.lower()
+        if f_name != t_name:
+            return None
+        val is_scale = f_name == "scale" or f_name == "scalex" or f_name == "scaley"
+        val default_v = if is_scale: 1.0 else: 0.0
+        val arg_count = if f_tf.args.len() > t_tf.args.len(): f_tf.args.len() else: t_tf.args.len()
+        var out_args: [f64] = []
+        var ai: i64 = 0
+        while ai < arg_count:
+            val fv = if ai == 1 and f_name == "scale" and f_tf.args.len() == 1:
+                tf_arg_at(f_tf, 0)
+            else:
+                _tf_f64_at(f_tf.args, ai, default_v)
+            val tv = if ai == 1 and t_name == "scale" and t_tf.args.len() == 1:
+                tf_arg_at(t_tf, 0)
+            else:
+                _tf_f64_at(t_tf.args, ai, default_v)
+            out_args.push(fv + (tv - fv) * progress)
+            ai = ai + 1
+        val formatted = _format_transform_fn(f_tf.name, out_args)
+        if formatted == "":
+            return None
+        parts.push(formatted)
+        idx = idx + 1
+    Some(parts.join(" "))
+
+fn _interpolate_transform_keyword(fv: text, tv: text, progress: f64) -> CSSValue?:
+    if val Some(res) = interpolate_transform_css(fv, tv, progress):
+        return Some(CSSValue.Keyword(v: res))
+    None
 
 fn interpolate_color(from_r: i64, from_g: i64, from_b: i64, from_a: i64, to_r: i64, to_g: i64, to_b: i64, to_a: i64, t: f64) -> CSSValue:
     val r = (from_r.to_f64() + (to_r.to_f64() - from_r.to_f64()) * t).to_i64()
@@ -525,22 +678,24 @@ pub fn sample_keyframes_with_underlying(
                     updates.push(sampled[0])
     updates
 
+fn _color_css_text(text_color: Color) -> text:
+    val text_r = text_color.r
+    val text_g = text_color.g
+    val text_b = text_color.b
+    val text_a = text_color.a
+    if text_a >= 255:
+        "rgb({text_r},{text_g},{text_b})"
+    else:
+        val alpha = text_a.to_f64() / 255.0
+        "rgba({text_r},{text_g},{text_b},{alpha})"
+
 pub fn animation_css_value_text(value: CSSValue) -> text:
     match value:
         CSSValue.Keyword(v): v
         CSSValue.Length(v, unit): "{v}{unit}"
         CSSValue.Percentage(v): "{v}%"
         CSSValue.Color(color):
-            val text_color: CssRgbaColor = color
-            val text_r = text_color.r
-            val text_g = text_color.g
-            val text_b = text_color.b
-            val text_a = text_color.a
-            if text_a >= 255:
-                "rgb({text_r},{text_g},{text_b})"
-            else:
-                val alpha = text_a.to_f64() / 255.0
-                "rgba({text_r},{text_g},{text_b},{alpha})"
+            _color_css_text(color)
         CSSValue.Number(v): "{v}"
         CSSValue.Url(v): "url(\"{v}\")"
         CSSValue.Function(name, _): name

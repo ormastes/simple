@@ -17,7 +17,7 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
     web_html_layout_tree
 }
 use std.gc_async_mut.gpu.browser_engine.style.animation.{
-    BrowserCssAnimationInstance
+    BrowserCssAnimationInstance, interpolate_transform_css
 }
 use std.gc_async_mut.gpu.browser_engine.style.transform.{
     parse_transform, transforms_to_matrix
@@ -34,23 +34,37 @@ pub class CssTransitionState:
     to_num: f64
     unit: text
     fired_end: bool
+    kind: text = "num"
+    from_text: text = ""
+    to_text: text = ""
 
     fn end_ms() -> i64:
         self.start_time_ms + self.delay_ms + self.duration_ms
 
-    fn current_num(now_ms: i64) -> f64:
+    fn current_progress(now_ms: i64) -> f64:
         if self.duration_ms <= 0:
-            return self.to_num
+            return 1.0
         val elapsed = now_ms - (self.start_time_ms + self.delay_ms)
         if elapsed <= 0:
-            return self.from_num
+            return 0.0
         if elapsed >= self.duration_ms:
-            return self.to_num
+            return 1.0
         val raw_t = elapsed.to_f64() / self.duration_ms.to_f64()
-        val eased = _layout_eval_timing_fn(self.timing_fn, raw_t)
+        _layout_eval_timing_fn(self.timing_fn, raw_t)
+
+    fn current_num(now_ms: i64) -> f64:
+        val eased = self.current_progress(now_ms)
         self.from_num + (self.to_num - self.from_num) * eased
 
     fn current_css_text(now_ms: i64) -> text:
+        if self.kind == "color":
+            val eased = self.current_progress(now_ms)
+            return _layout_interpolate_color_css(self.from_text, self.to_text, eased)
+        if self.kind == "transform":
+            val eased = self.current_progress(now_ms)
+            if val Some(tx) = interpolate_transform_css(self.from_text, self.to_text, eased):
+                return tx
+            return if eased < 0.5: self.from_text else: self.to_text
         val v = self.current_num(now_ms)
         layout_format_f64_clean(v) + self.unit
 
@@ -245,12 +259,74 @@ fn _layout_transition_prop_enabled(transition_property: text, prop: text) -> boo
             return true
     false
 
+fn _layout_parse_css_rgba(raw: text) -> [i64]?:
+    val s = raw.trim().lower()
+    if not (s.starts_with("rgb(") or s.starts_with("rgba(")) or not s.ends_with(")"):
+        return None
+    val lp = s.index_of("(")
+    if lp < 0:
+        return None
+    val inner = s.substring(lp + 1, s.byte_len() - 1)
+    val parts = inner.split(",")
+    if parts.len() < 3:
+        return None
+    val p0 = parts[0].trim()
+    val p1 = parts[1].trim()
+    val p2 = parts[2].trim()
+    val r_opt = _layout_parse_css_num(p0)
+    val g_opt = _layout_parse_css_num(p1)
+    val b_opt = _layout_parse_css_num(p2)
+    if r_opt.is_none() or g_opt.is_none() or b_opt.is_none():
+        return None
+    val r = (r_opt ?? 0.0).round().to_i64()
+    val g = (g_opt ?? 0.0).round().to_i64()
+    val b = (b_opt ?? 0.0).round().to_i64()
+    var a: i64 = 255
+    if parts.len() >= 4:
+        val p3 = parts[3].trim()
+        val a_f = _layout_parse_css_num(p3) ?? 1.0
+        a = (a_f * 255.0).round().to_i64()
+    if a < 0: a = 0
+    if a > 255: a = 255
+    Some([r, g, b, a])
+
+fn _layout_rgba_to_argb_u32(rgba: [i64]) -> u32:
+    var r = rgba[0]
+    var g = rgba[1]
+    var b = rgba[2]
+    var a = rgba[3]
+    if r < 0: r = 0
+    if r > 255: r = 255
+    if g < 0: g = 0
+    if g > 255: g = 255
+    if b < 0: b = 0
+    if b > 255: b = 255
+    if a < 0: a = 0
+    if a > 255: a = 255
+    ((a.to_u32() << 24) | (r.to_u32() << 16) | (g.to_u32() << 8) | b.to_u32())
+
+fn _layout_interpolate_color_css(from_raw: text, to_raw: text, t: f64) -> text:
+    val fa_opt = _layout_parse_css_rgba(from_raw)
+    val tb_opt = _layout_parse_css_rgba(to_raw)
+    if fa_opt.is_none() or tb_opt.is_none():
+        return if t < 0.5: from_raw else: to_raw
+    val fa = fa_opt ?? [0, 0, 0, 255]
+    val tb = tb_opt ?? [0, 0, 0, 255]
+    val r = (fa[0].to_f64() + (tb[0] - fa[0]).to_f64() * t).round().to_i64()
+    val g = (fa[1].to_f64() + (tb[1] - fa[1]).to_f64() * t).round().to_i64()
+    val b = (fa[2].to_f64() + (tb[2] - fa[2]).to_f64() * t).round().to_i64()
+    val a = (fa[3].to_f64() + (tb[3] - fa[3]).to_f64() * t).round().to_i64()
+    layout_format_argb_css(_layout_rgba_to_argb_u32([r, g, b, a]))
+
 fn _layout_snapshot_prop_value(snap: LayoutElementSnapshot, prop: text) -> text:
     if prop == "width": return snap.width_text
     if prop == "height": return snap.height_text
     if prop == "opacity": return snap.opacity_text
     if prop == "left": return snap.left_text
     if prop == "top": return snap.top_text
+    if prop == "background-color": return snap.background_color_text
+    if prop == "color": return snap.color_text
+    if prop == "transform": return if snap.transform_raw.len() > 0: snap.transform_raw else: "none"
     ""
 
 pub fn layout_detect_transitions(
@@ -314,6 +390,89 @@ pub fn layout_detect_transitions(
                             unit: unit,
                             fired_end: false
                         )
+        # Color transitions (background-color, color)
+        val color_props = ["background-color", "color"]
+        for cprop in color_props:
+            val key = "{new_s.node_id}:{cprop}"
+            if not _layout_transition_prop_enabled(new_s.transition_property, cprop):
+                continue
+            val old_c = _layout_snapshot_prop_value(old_s, cprop)
+            val new_c = _layout_snapshot_prop_value(new_s, cprop)
+            if _layout_parse_css_rgba(new_c).is_some():
+                if val Some(cur_tr) = active_by_key.get(key):
+                    if cur_tr.to_text == new_c:
+                        continue
+                    val cur_c = cur_tr.current_css_text(now_ms)
+                    active_by_key[key] = CssTransitionState(
+                        node_id: new_s.node_id,
+                        property: cprop,
+                        start_time_ms: now_ms,
+                        delay_ms: new_s.transition_delay_ms.to_i64(),
+                        duration_ms: new_s.transition_duration_ms.to_i64(),
+                        timing_fn: new_s.transition_timing_function,
+                        from_num: 0.0,
+                        to_num: 1.0,
+                        unit: "",
+                        fired_end: false,
+                        kind: "color",
+                        from_text: cur_c,
+                        to_text: new_c
+                    )
+                elif _layout_parse_css_rgba(old_c).is_some() and old_c != new_c:
+                    active_by_key[key] = CssTransitionState(
+                        node_id: new_s.node_id,
+                        property: cprop,
+                        start_time_ms: now_ms,
+                        delay_ms: new_s.transition_delay_ms.to_i64(),
+                        duration_ms: new_s.transition_duration_ms.to_i64(),
+                        timing_fn: new_s.transition_timing_function,
+                        from_num: 0.0,
+                        to_num: 1.0,
+                        unit: "",
+                        fired_end: false,
+                        kind: "color",
+                        from_text: old_c,
+                        to_text: new_c
+                    )
+        # Transform transitions
+        if _layout_transition_prop_enabled(new_s.transition_property, "transform"):
+            val tkey = "{new_s.node_id}:transform"
+            val old_tx = _layout_snapshot_prop_value(old_s, "transform")
+            val new_tx = _layout_snapshot_prop_value(new_s, "transform")
+            if val Some(cur_tr) = active_by_key.get(tkey):
+                if cur_tr.to_text != new_tx:
+                    val cur_tx = cur_tr.current_css_text(now_ms)
+                    active_by_key[tkey] = CssTransitionState(
+                        node_id: new_s.node_id,
+                        property: "transform",
+                        start_time_ms: now_ms,
+                        delay_ms: new_s.transition_delay_ms.to_i64(),
+                        duration_ms: new_s.transition_duration_ms.to_i64(),
+                        timing_fn: new_s.transition_timing_function,
+                        from_num: 0.0,
+                        to_num: 1.0,
+                        unit: "",
+                        fired_end: false,
+                        kind: "transform",
+                        from_text: cur_tx,
+                        to_text: new_tx
+                    )
+            elif old_tx != new_tx:
+                active_by_key[tkey] = CssTransitionState(
+                    node_id: new_s.node_id,
+                    property: "transform",
+                    start_time_ms: now_ms,
+                    delay_ms: new_s.transition_delay_ms.to_i64(),
+                    duration_ms: new_s.transition_duration_ms.to_i64(),
+                    timing_fn: new_s.transition_timing_function,
+                    from_num: 0.0,
+                    to_num: 1.0,
+                    unit: "",
+                    fired_end: false,
+                    kind: "transform",
+                    from_text: old_tx,
+                    to_text: new_tx
+                )
     for k in active_by_key.keys():
         if val Some(tr) = active_by_key.get(k):
             next.push(tr)
@@ -523,6 +682,16 @@ pub fn layout_compute_dom_readback(
                 elif tr.property == "top":
                     st.top_px = cur_v.round().to_i32()
                     st.top_auto = false
+                elif tr.property == "background-color":
+                    val c_str = tr.current_css_text(now_ms)
+                    if val Some(rgba) = _layout_parse_css_rgba(c_str):
+                        st.bg = _layout_rgba_to_argb_u32(rgba)
+                elif tr.property == "color":
+                    val c_str = tr.current_css_text(now_ms)
+                    if val Some(rgba) = _layout_parse_css_rgba(c_str):
+                        st.fg = _layout_rgba_to_argb_u32(rgba)
+                elif tr.property == "transform":
+                    st.transform_raw = tr.current_css_text(now_ms)
             styles[hidx] = st
         pi = pi + 1
 

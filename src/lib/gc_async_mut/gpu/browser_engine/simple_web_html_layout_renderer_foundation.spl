@@ -2521,8 +2521,31 @@ pub fn parse_gradient_stops_on_line(raw: text, line_q10: i64, em_px: i32) -> [Gr
         i3 = i3 + 1
     stops
 
-fn parse_transition_property_name(raw: text) -> text:
-    for part in css_timing_shorthand_tokens(raw):
+fn _split_transition_layers(raw: text) -> [text]:
+    var layers: [text] = []
+    var start: i64 = 0
+    var depth: i32 = 0
+    var i: i64 = 0
+    val rlen = raw.byte_len()
+    while i < rlen:
+        val ch = raw.substring(i, i + 1)
+        if ch == "(":
+            depth = depth + 1
+        elif ch == ")" and depth > 0:
+            depth = depth - 1
+        elif ch == "," and depth == 0:
+            val piece = raw.substring(start, i).trim()
+            if piece.len() > 0:
+                layers.push(piece)
+            start = i + 1
+        i = i + 1
+    val tail = raw.substring(start, rlen).trim()
+    if tail.len() > 0:
+        layers.push(tail)
+    layers
+
+fn _parse_single_transition_property_name(layer: text) -> text:
+    for part in css_timing_shorthand_tokens(layer):
         val token = part.trim().lower()
         if (
             token.len() > 0 and not transition_token_is_time(token) and
@@ -2531,8 +2554,25 @@ fn parse_transition_property_name(raw: text) -> text:
             return token
     "all"
 
+fn parse_transition_property_name(raw: text) -> text:
+    val layers = _split_transition_layers(raw)
+    if layers.len() <= 1:
+        return _parse_single_transition_property_name(raw)
+    var props: [text] = []
+    for layer in layers:
+        val p = _parse_single_transition_property_name(layer)
+        if p == "all":
+            return "all"
+        if not props.contains(p):
+            props.push(p)
+    if props.len() == 0:
+        return "all"
+    props.join(", ")
+
 fn parse_transition_timing(raw: text) -> text:
-    for raw_token in css_timing_shorthand_tokens(raw):
+    val layers = _split_transition_layers(raw)
+    val first_layer = if layers.len() > 0: layers[0] else: raw
+    for raw_token in css_timing_shorthand_tokens(first_layer):
         val token = raw_token.trim().lower()
         if parse_timing_function(token).is_some():
             return token
@@ -2705,8 +2745,8 @@ fn animation_declaration_value_is_valid(prop: text, raw: text) -> bool:
         return value == "running" or value == "paused"
     false
 
-fn transition_shorthand_is_valid(raw: text) -> bool:
-    val parts = css_timing_shorthand_tokens(raw.trim().lower())
+fn _single_transition_shorthand_is_valid(layer: text) -> bool:
+    val parts = css_timing_shorthand_tokens(layer.trim().lower())
     if parts.len() == 0:
         return false
     var time_count = 0
@@ -2735,6 +2775,18 @@ fn transition_shorthand_is_valid(raw: text) -> bool:
                 return false
     true
 
+fn transition_shorthand_is_valid(raw: text) -> bool:
+    val trimmed = raw.trim().lower()
+    if trimmed.len() == 0:
+        return false
+    val layers = _split_transition_layers(trimmed)
+    if layers.len() == 0:
+        return false
+    for layer in layers:
+        if not _single_transition_shorthand_is_valid(layer):
+            return false
+    true
+
 fn transition_declaration_value_is_valid(prop: text, raw: text) -> bool:
     val value = raw.trim().lower()
     if value.len() == 0:
@@ -2742,12 +2794,18 @@ fn transition_declaration_value_is_valid(prop: text, raw: text) -> bool:
     if prop == "transition":
         return transition_shorthand_is_valid(value)
     if prop == "transition-property":
-        val parts = css_timing_shorthand_tokens(value)
-        return (
-            parts.len() == 1 and not parts[0].contains("(") and
-            not parts[0].contains(")") and
-            not animation_token_looks_numeric(parts[0])
-        )
+        val layers = _split_transition_layers(value)
+        if layers.len() == 0:
+            return false
+        for layer in layers:
+            val parts = css_timing_shorthand_tokens(layer)
+            if (
+                parts.len() != 1 or parts[0].contains("(") or
+                parts[0].contains(")") or
+                animation_token_looks_numeric(parts[0])
+            ):
+                return false
+        return true
     if prop == "transition-duration":
         return animation_time_token_is_valid(value, false)
     if prop == "transition-delay":
