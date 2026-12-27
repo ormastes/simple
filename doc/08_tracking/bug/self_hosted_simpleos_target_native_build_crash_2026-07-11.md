@@ -357,3 +357,7 @@ redeploy, rerun the Reproduction command and require a static
 ## Verification Update (2026-12-18, Carbon Wave A Lane Q1, WSL2 ubuntu-p2 x86_64)
 
 - Verified in WSL `ubuntu-p2` (`x86_64`, `ef51cbf6`): `test/03_system/os/simpleos_native_build_entry_closure_spec.spl` passed `1/1`. Full `scripts/os/simpleos-native-build.shs` target link and guest execution remain blocked on `blk_simpleos_sysroot` (missing `build/os/sysroot/share/simpleos/sysroot-receipt.sdn`); status stays `verification_pending`.
+
+## Verification Update (2026-12-27, Wave 14 Lane C14-C, linux_aarch64_thor)
+
+- `FRESH_SIMPLE` (`phase3-a`, `sha256=e20aa7ff2f7a7c5149fe6e2a2561536ff281a491af5f98daeefe632f97c658cf`, `1727048299f`): `native-build --backend llvm --source examples/01_getting_started --entry-closure --entry examples/01_getting_started/hello_native.spl --target x86_64-unknown-simpleos` did not crash or dump core (compiled 1/1 module in 1.2s, `rss_mib=652`) and failed closed at link time with missing `build/os/sysroot/share/simpleos/sysroot-receipt.sdn` (`RC=1`). `simpleos_native_build_entry_closure_spec.spl` failed (`RC=1`, 113138ms, `peak_rss=1345616KiB`) with `error[E1003] [E-RETURN-TYPE]` in `_SimpleosMultiplatformBuild.platform_target_accessors:445` and `lib.common.env_access.executor:51`. Blocker `blk_simpleos_sysroot` remains open; status stays `verification_pending`.
