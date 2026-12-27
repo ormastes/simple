@@ -38,3 +38,20 @@
 | `native_closure_walks_bind_dotted_imports_differently_2026_10_20` | 5 | closure_walk_parity 3/3 + required_bare_imports 2/2 PASS |
 | `engine2d_vulkan_swapchain_registry_disconnect_2026-08-11` | 9 | engine_vulkan_window_present 7/7 + vulkan_session_device_metadata 2/2 PASS |
 | `pure_simple_interpreter_has_no_rt_vulkan_binding_2026-12-11` | 3 | interpreter_vulkan_abi 2/2 + vulkan_pure_interpreter_init_prevention 1/1 PASS |
+
+## Batch V26 Multi-Spec P2/P3 Verification Closures (8 VP + 5 Open) (2026-12-27, head `9b1ce7ccbe`)
+
+| Bug ID | Executed | Verification Result |
+|---|---:|---|
+| `hir_worker_12gb_rss_and_silent_kb_override_2026-12-13` | 33 | hir_worker_price 4/4 + shard_worker_peak_source 13/13 + worker_hir_owner_v1 16/16 PASS |
+| `nvme_gen_spec_exceeds_runner_budget_after_rescoring_2026-09-01` | 7 | seed_timeout_directive 1/1 + nvme_gen_budget_prevention 6/6 PASS |
+| `p1_qualified_check_result_constructor_selects_lean_owner_2026_11_30` | 6 | qualified_namespace_struct_owner 3/3 + tool_checker 3/3 PASS |
+| `sffi_authority_census_ambient_call_gap_2026-08-24` | 12 | sffi_hir_call_rows (unit 6/6 + int 1/1) + sffi_resolved_contract_census 5/5 PASS |
+| `slang_tts_istft_vocoder_decode_slow_in_spec_2026-11-19` | 9 | istft 6/6 + slang_tts_istft_f32_prevention 3/3 PASS |
+| `test_single_spec_dir_mcdc_manifest_contract_panic_2026-11-07` | 16 | interpreter_observed_run_extern_binding 4/4 + test_runner_mcdc_manifest_absent 6/6 + interpreter_mcdc_manifest_prevention 6/6 PASS |
+| `trace_seed_interp_refuses_owned_process_v3_2026-11-06` | 7 | trace_query_authority 4/4 + trace_query_refs 3/3 PASS |
+| `unsafe_type_erasure_attribute_does_not_cover_own_signature_2026-12-24` | 25 | bare_expect_bool_subject 5/5 + any_unsafe_only 20/20 PASS |
+| `compiler_semantic_cache_weakness_audit_2026-09-01` | 18 | rev02_frozen_file_ast_codec 5/5 + verified_cas_kind_registry_v1 7/7 + verified_cas_semantic_decoders 6/6 PASS |
+| `dict_struct_key_identity_keyed_copied_key_misses_2026-09-13` | 12 | dict_native_shape_differential 6/6 + dict_struct_key_structural_identity 6/6 PASS |
+| `function_argument_types_unchecked_2026-09-01` | 14 | function_argument_types_checked 7/7 + hm_owned_typed_module_v1 7/7 PASS |
+| `iterator_protocol_traits_missing_from_src_lib_2026_12_11` | 10 | associated_binding_lowering 2/2 + associated_equality_calls 5/5 + bounded_iterator 3/3 PASS |
