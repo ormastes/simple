@@ -279,6 +279,12 @@ fn decode_interpolation_brace_escapes(value: text) -> text:
 # string_interp_malformed_brace_warning_to_error_2026-11-09).
 var interp_brace_warnings: [text] = []
 var interp_brace_warnings_dirty: bool = false
+# Expression-like unparsable holes (excluding CSS `{color: red}`, regex `{2,4}`,
+# JSON `{"k": 1}`, empty `{}`) that are surfaced on stderr during check / run /
+# compile / native-build (bug selfhosted_unparsable_hole_in_text_kept_without_message_2026-12-26).
+var interp_expr_hole_warnings: [text] = []
+var interp_expr_hole_warnings_dirty: bool = false
+var _interp_expr_hole_printed: Dict<text, bool> = {}
 
 @unsafe(reason: "raw transient-owner promotion; false is provider failure", capabilities: [ffi])
 extern fn rt_transient_heap_promote<T>(value: T) -> bool
@@ -295,13 +301,24 @@ pub fn interp_brace_warnings_promote_transient_owner() -> bool:
         interp_ok = _interp_brace_promote_raw(interp_brace_warnings)
         if interp_ok:
             interp_brace_warnings_dirty = false
+    var expr_ok = true
+    if interp_expr_hole_warnings_dirty:
+        expr_ok = _interp_brace_promote_raw(interp_expr_hole_warnings)
+        if expr_ok:
+            interp_expr_hole_warnings_dirty = false
     val lexer_ok = core_lexer_brace_warnings_promote_transient_owner()
-    interp_ok and lexer_ok
+    interp_ok and expr_ok and lexer_ok
 
 pub fn interp_brace_warnings_reset() -> ():
     interp_brace_warnings = []
     interp_brace_warnings_dirty = false
+    interp_expr_hole_warnings = []
+    interp_expr_hole_warnings_dirty = false
     core_lexer_brace_warnings_reset()
+
+pub fn interp_expr_hole_warnings_reset_module() -> ():
+    interp_expr_hole_warnings = []
+    interp_expr_hole_warnings_dirty = false
 
 pub fn interpolation_drain_lexer_brace_warnings() -> ():
     val warnings = core_lexer_brace_warnings_drain()
@@ -316,12 +333,170 @@ pub fn interp_brace_warning_count() -> i64: interp_brace_warnings.len()
 
 pub fn interp_brace_warning_at(idx: i64) -> text: interp_brace_warnings[idx]
 
-pub fn interpolation_note_malformed_region(region: text) -> ():
+fn _str_brace_is_ascii_digit(ch: text) -> bool:
+    ch >= "0" and ch <= "9"
+
+fn _str_brace_is_css_ident_char(ch: text) -> bool:
+    (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or (ch >= "0" and ch <= "9") or ch == "_" or ch == "-"
+
+fn _str_brace_is_css_ident(s: text) -> bool:
+    if s.len() == 0:
+        return false
+    val first = s[0:1]
+    if not ((first >= "a" and first <= "z") or (first >= "A" and first <= "Z") or first == "_" or first == "-"):
+        return false
+    var i = 1
+    while i < s.len():
+        if not _str_brace_is_css_ident_char(s[i:i + 1]):
+            return false
+        i = i + 1
+    not (s == "if" or s == "elif" or s == "else" or s == "match" or s == "case" or s == "for" or s == "while" or s == "fn" or s == "return")
+
+fn _str_brace_is_regex_quantifier(t: text) -> bool:
+    if not t.contains(","):
+        return false
+    var commas = 0
+    var digits = 0
+    var i = 0
+    while i < t.len():
+        val ch = t[i:i + 1]
+        if _str_brace_is_ascii_digit(ch):
+            digits = digits + 1
+        elif ch == ",":
+            commas = commas + 1
+            if commas > 1:
+                return false
+        elif ch == " " or ch == "\t":
+            ()
+        else:
+            return false
+        i = i + 1
+    commas == 1 and digits > 0
+
+@allow(primitive_api)  # reason: lexical classifier predicate over raw interpolation region text
+pub fn interpolation_hole_is_expression_like(region: text) -> bool:
+    """True when an unparsable `{...}` region looks like a broken interpolation
+    expression (e.g. `{s[1..}`, `{a + }`, `{foo(bar}`) rather than literal CSS
+    (`{ color: red; }`, `{color: red}`), regex quantifiers (`{2,4}`, `{1,}`),
+    JSON (`{\"k\": 1}`), nested brace literals (`{ {inner} }`), or empty `{}`."""
+    val ob = char_from_code(123)
+    val cb = char_from_code(125)
+    var inner = region
+    if inner.starts_with(ob):
+        inner = inner[1:inner.len()]
+    if inner.ends_with(cb):
+        inner = inner[0:inner.len() - 1]
+    val t = inner.trim()
+    if t == "":
+        return false
+    if t.starts_with(ob) and t.ends_with(cb):
+        return false
+    if _str_brace_is_regex_quantifier(t):
+        return false
+    # Check delimiter balance outside quotes: unbalanced `(` or `[` is a
+    # definite expression syntax mistake (e.g. `{s[1..}`, `{foo(bar}`).
+    var paren_depth = 0
+    var bracket_depth = 0
+    var quote = ""
+    var escaped = false
+    var first_colon = -1
+    var has_semicolon = false
+    var i = 0
+    val n = t.len()
+    while i < n:
+        val ch = t[i:i + 1]
+        if quote != "":
+            if escaped:
+                escaped = false
+            elif ch == "\\":
+                escaped = true
+            elif ch == quote:
+                quote = ""
+        elif ch == "\"" or ch == "'":
+            quote = ch
+        elif ch == "(":
+            paren_depth = paren_depth + 1
+        elif ch == ")":
+            paren_depth = paren_depth - 1
+            if paren_depth < 0:
+                return true
+        elif ch == "[":
+            bracket_depth = bracket_depth + 1
+        elif ch == "]":
+            bracket_depth = bracket_depth - 1
+            if bracket_depth < 0:
+                return true
+        elif paren_depth == 0 and bracket_depth == 0:
+            if ch == ";":
+                has_semicolon = true
+            elif ch == ":" and first_colon < 0:
+                val next_ch = if i + 1 < n: t[i + 1:i + 2] else: ""
+                if next_ch == ":":
+                    i = i + 1
+                else:
+                    first_colon = i
+        i = i + 1
+    if paren_depth != 0 or bracket_depth != 0 or quote != "":
+        return true
+    if has_semicolon:
+        return false
+    if first_colon > 0:
+        val lhs = t[0:first_colon].trim()
+        val rhs = t[first_colon + 1:n].trim()
+        if rhs != "" and rhs != "?":
+            if (lhs.starts_with("\"") and lhs.ends_with("\"")) or (lhs.starts_with("'") and lhs.ends_with("'")):
+                return false
+            if _str_brace_is_css_ident(lhs):
+                return false
+    true
+
+@allow(primitive_api)  # reason: optional source line/col coordinates for malformed brace diagnostic
+pub fn interpolation_note_malformed_region(region: text, line: i64 = 0, col: i64 = 0) -> ():
     # Spelled via char codes: an ordinary literal's `{{` is itself an escape.
     val ob = char_from_code(123)
     val cb = char_from_code(125)
-    interp_brace_warnings.push("W-STR-BRACE-001: " + region + " in string literal is not a valid interpolation and is kept as literal text; use " + ob + ob + " for a literal " + ob + " and " + cb + cb + " for a literal " + cb)
+    val base_msg = "W-STR-BRACE-001: " + region + " in string literal is not a valid interpolation and is kept as literal text; use " + ob + ob + " for a literal " + ob + " and " + cb + cb + " for a literal " + cb
+    interp_brace_warnings.push(base_msg)
     interp_brace_warnings_dirty = true
+    if interpolation_hole_is_expression_like(region):
+        val loc = if line > 0 and col > 0: "line {line}, col {col}: " elif line > 0: "line {line}: " else: ""
+        interp_expr_hole_warnings.push("warning[W-STR-BRACE-001]: " + loc + region + " in string literal is not a valid interpolation expression and is kept as literal text; use " + ob + ob + " for a literal " + ob + " and " + cb + cb + " for a literal " + cb)
+        interp_expr_hole_warnings_dirty = true
+
+pub fn interp_expr_hole_warnings_get() -> [text]:
+    interp_expr_hole_warnings
+
+fn interp_expr_hole_warning_cap() -> i64:
+    val wanted = (env_get("SIMPLE_MIR_VERIFY_WARNING_CAP") ?? "").trim().to_int() ?? 0
+    if wanted > 0: wanted else: 20
+
+pub fn interp_expr_hole_warnings_printed(path: text, lines: [text]) -> [text]:
+    """Deduplicate and cap expression-like W-STR-BRACE-001 warnings for `path`."""
+    var printed: [text] = []
+    val cap = interp_expr_hole_warning_cap()
+    for line in lines:
+        val place = if path != "": "{path}: {line}" else: line
+        if _interp_expr_hole_printed.contains_key(place):
+            continue
+        _interp_expr_hole_printed[place] = true
+        if _interp_expr_hole_printed.len() <= cap:
+            printed.push(place)
+    printed
+
+pub fn interp_expr_hole_warnings_rest() -> text:
+    """Summary line for suppressed W-STR-BRACE-001 warnings, and reset run dedup state."""
+    val rest = _interp_expr_hole_printed.len() - interp_expr_hole_warning_cap()
+    _interp_expr_hole_printed = {}
+    if rest <= 0:
+        return ""
+    "[W-STR-BRACE-001] {rest} more not printed; SIMPLE_MIR_VERIFY_WARNING_CAP=<n> raises the limit"
+
+pub fn interp_expr_hole_warnings_emit(path: text) -> [text]:
+    """Emit pending expression-like W-STR-BRACE-001 warnings for `path` to stderr."""
+    val emitted = interp_expr_hole_warnings_printed(path, interp_expr_hole_warnings_get())
+    for warning in emitted:
+        eprint(warning)
+    emitted
 
 @allow(primitive_api)  # reason: raw parser diagnostic counters
 pub fn interpolation_note_debug_flag_mismatch(flag_count: i64, part_count: i64) -> ():
@@ -425,19 +600,23 @@ pub fn parse_string_interpolation_regions(value: text, literal_span: i64 = -1) -
                 # it once at the completed-region boundary.
                 val inner = value[inner_start:i]
                 var part = -1
+                var region_line = 0
+                var region_col = 0
                 if literal_span >= 0 and span_is_valid(literal_span):
                     # Region base: literal CHAR start + quote + code-point index
                     # into the value; pool spans record CHAR offsets.
                     # `{x:?}` parses its operand; the bridge re-derives the
                     # flag from the verbatim region (interpolation_region_debug_flags).
+                    region_line = span_line(literal_span)
+                    region_col = span_col(literal_span) + 1 + inner_start
                     val (formatted_part, _is_debug) = parse_interpolation_fragment_formatted_at(inner, span_start(literal_span) + 1 + inner_start,
-                        span_line(literal_span), span_col(literal_span) + 1 + inner_start)
+                        region_line, region_col)
                     part = formatted_part
                 else:
                     val (formatted_part, _is_debug) = parse_interpolation_fragment_formatted_at(inner, 0, 0, 0)
                     part = formatted_part
                 if part < 0:
-                    interpolation_note_malformed_region(value[inner_start - 1:i + 1])
+                    interpolation_note_malformed_region(value[inner_start - 1:i + 1], region_line, region_col)
                     chunks.push(value[copied_until:inner_start - 1])
                     chunks.push(interpolation_literalize_region(
                         value[inner_start - 1:i + 1]))
@@ -446,7 +625,9 @@ pub fn parse_string_interpolation_regions(value: text, literal_span: i64 = -1) -
                     parts.push(part)
         i = i + 1
     if depth != 0:
-        interpolation_note_malformed_region(value[inner_start - 1:n])
+        val unbal_line = if literal_span >= 0 and span_is_valid(literal_span): span_line(literal_span) else: 0
+        val unbal_col = if literal_span >= 0 and span_is_valid(literal_span): span_col(literal_span) + 1 + inner_start else: 0
+        interpolation_note_malformed_region(value[inner_start - 1:n], unbal_line, unbal_col)
         return (value, [])
     if copied_until == 0:
         return (value, parts)

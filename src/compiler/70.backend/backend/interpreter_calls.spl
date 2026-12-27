@@ -2449,7 +2449,7 @@ impl InterpreterBackendImpl:
                             self.resolve_expr_hir_type(hir_args[0].value, ctx)
                         else:
                             None
-                        val builtin_result = self.try_call_builtin_typed(f_t.name, args, builtin_arg0_ty)
+                        val builtin_result = self.try_call_builtin_typed(f_t.name, args, builtin_arg0_ty, Some(ctx))
                         if builtin_result.?:
                             return builtin_result.unwrap()
 
@@ -4250,10 +4250,10 @@ impl InterpreterBackendImpl:
 
     @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in try_call_builtin", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
     fn try_call_builtin(name: text, args: [Value]) -> Result<Value, BackendError>?:
-        self.try_call_builtin_typed(name, args, None)
+        self.try_call_builtin_typed(name, args, None, None)
 
     @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in try_call_builtin_typed", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
-    fn try_call_builtin_typed(name: text, args: [Value], arg0_ty: HirType?) -> Result<Value, BackendError>?:
+    fn try_call_builtin_typed(name: text, args: [Value], arg0_ty: HirType?, ctx_opt: EvalContext? = None) -> Result<Value, BackendError>?:
         """Try to call a builtin function. Returns None if not a builtin.
         Optimization D-6: resolves name to BuiltinTag via lookup_builtin_tag (one linear
         scan of BUILTIN_TABLE), then dispatches via match tag — avoids per-call string
@@ -4312,7 +4312,7 @@ impl InterpreterBackendImpl:
                         case Value.Nil:
                             print "nil"
                         case _:
-                            val msg = self.value_to_string_typed(arg, arg0_ty, false)
+                            val msg = if val c = ctx_opt: self.value_to_string_in_ctx_v1(arg, arg0_ty, false, false, c) else: self.value_to_string_typed(arg, arg0_ty, false)
                             print msg
                 else:
                     print ""
@@ -4355,14 +4355,15 @@ impl InterpreterBackendImpl:
                             val sv_t: text = sv
                             print sv_t
                         case _:
-                            val msg = self.value_to_string_typed(arg, arg0_ty, false)
+                            val msg = if val c = ctx_opt: self.value_to_string_in_ctx_v1(arg, arg0_ty, false, false, c) else: self.value_to_string_typed(arg, arg0_ty, false)
                             print msg
                 else:
                     print ""
                 Some(Ok(Value.Nil))
             case BuiltinTag.ToString:
                 if args.len() > 0:
-                    Some(Ok(Value.String(self.value_to_string_typed(args[0], arg0_ty, false))))
+                    val s = if val c = ctx_opt: self.value_to_string_in_ctx_v1(args[0], arg0_ty, false, false, c) else: self.value_to_string_typed(args[0], arg0_ty, false)
+                    Some(Ok(Value.String(s)))
                 else:
                     Some(Ok(Value.String("")))
 
@@ -4537,6 +4538,84 @@ impl InterpreterBackendImpl:
     # ========================================================================
     # SFFI RuntimeValue Conversion Helpers
     # ========================================================================
+
+    fn unit_short_name_v1(identity: text) -> text:
+        val col_parts = identity.split("::")
+        val after_col = col_parts[col_parts.len() - 1]
+        val dot_parts = after_col.split(".")
+        dot_parts[dot_parts.len() - 1]
+
+    fn value_to_string_in_ctx_v1(value: Value, ty_opt: HirType?, bare_option: bool, debug_unit: bool, ctx: EvalContext) -> text:
+        """Convert a Value to text with full HIR context (Decision 48 point 8):
+        units/newtypes print their underlying `value` field plainly, or
+        `TypeName(<inner>)` under debug (`{x:?}`), including inside lists,
+        dicts, Optionals, and enum payloads; regular structs keep `<Name>`."""
+        val eff_ty: HirType? = _interp_type_unwrap_optional(ty_opt)
+        match value:
+            case Value.Struct(identity, _):
+                if val unit_field_ty = self.unit_field_type_v1(identity, ctx):
+                    val payload = self.unit_word_v1(value)
+                    val inner_text = self.value_to_string_in_ctx_v1(payload, Some(unit_field_ty), false, debug_unit, ctx)
+                    if debug_unit:
+                        return "{self.unit_short_name_v1(identity)}({inner_text})"
+                    return inner_text
+                return self.value_to_string(value)
+            case Value.Option(inner):
+                if bare_option:
+                    if val payload = inner:
+                        return self.value_to_string_in_ctx_v1(payload, eff_ty, true, debug_unit, ctx)
+                    return "nil"
+                if val payload = inner:
+                    return "Option::Some(" + self.value_to_string_in_ctx_v1(payload, eff_ty, false, debug_unit, ctx) + ")"
+                return "Option::None"
+            case Value.Int(i):
+                if _interp_type_is_unsigned_int(eff_ty):
+                    return interp_u64_to_text(i)
+                return "{i}"
+            case Value.Array(elements):
+                val elem_ty: HirType? = _interp_type_array_elem(eff_ty)
+                var parts: [text] = []
+                for elem in elements:
+                    parts.push(self.value_to_string_in_ctx_v1(elem, elem_ty, false, debug_unit, ctx))
+                return "[{parts.join(\", \")}]"
+            case Value.Dict(entries):
+                var kt_opt: HirType? = None
+                var vt_opt: HirType? = None
+                if val dt = eff_ty:
+                    if rt_heap_ref_wellformed(dt):
+                        match dt.kind:
+                            case HirTypeKind.Dict(kt, vt):
+                                kt_opt = Some(kt)
+                                vt_opt = Some(vt)
+                            case _: ()
+                val de: Dict<text, Value> = entries
+                var parts: [text] = []
+                for k in de.keys():
+                    val decoded_key = backend_dict_key_decode_v1(k)
+                    val entry_opt: Value? = de.get(k)
+                    val val_text = if val entry_val = entry_opt: self.value_to_string_in_ctx_v1(entry_val, vt_opt, false, debug_unit, ctx) else: "nil"
+                    parts.push(self.value_to_string_in_ctx_v1(decoded_key, kt_opt, false, debug_unit, ctx) + ": " + val_text)
+                return "{" + parts.join(", ") + "}"
+            case Value.Enum(_, variant, payload):
+                var short = value.type_name()
+                val dot = short.last_index_of(".")
+                if dot >= 0:
+                    short = short.substring(dot + 1, short.byte_len())
+                val head = "{short}::{variant}"
+                var slots: [text] = []
+                if val p = payload:
+                    match p:
+                        case EnumPayloadValue.Tuple(values):
+                            for slot in values:
+                                slots.push(self.value_to_string_in_ctx_v1(slot, None, false, debug_unit, ctx))
+                        case EnumPayloadValue.Struct(fields):
+                            for slot in fields.values():
+                                slots.push(self.value_to_string_in_ctx_v1(slot, None, false, debug_unit, ctx))
+                if slots.len() == 0:
+                    return head
+                return "{head}({slots.join(\", \")})"
+            case _:
+                return self.value_to_string(value)
 
     fn value_to_string_typed(value: Value, ty_opt: HirType?, bare_option: bool) -> text:
         """Convert a Value to text using its static HIR type when available so

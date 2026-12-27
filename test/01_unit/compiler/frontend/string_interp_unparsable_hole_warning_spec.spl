@@ -1,0 +1,104 @@
+# @cover src/compiler/10.frontend/core/string_interpolation_expand.spl
+# @cover src/compiler/10.frontend/_FlatAstBridge/module_assembly.spl
+# @cover src/compiler/80.driver/driver_hir_pipeline_support.spl
+# @req: REQ-SSPEC-COMPILER
+"""Unparsable expression-like interpolation holes surface W-STR-BRACE-001 warnings.
+
+A malformed interpolation hole that looks like a Simple expression (such as
+`{s[1..}` in `test/fixtures/repro/slice_search_faults/unparsable_hole.spl`) is
+kept verbatim as text AND emits a `W-STR-BRACE-001` warning through the
+frontend/driver warning emission path. Literal CSS (`{ color: red; }`,
+`{color: red}`) and regex quantifiers (`{2,4}`, `{1,}`) stay clean without
+spurious stderr noise.
+
+Bug: `selfhosted_unparsable_hole_in_text_kept_without_message_2026-12-26`.
+"""
+
+# @tag: unit, compiler, frontend
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.core.string_interpolation_expand.{
+    parse_string_interpolation_regions,
+    interpolation_hole_is_expression_like,
+    interp_brace_warnings_reset,
+    interp_expr_hole_warnings_reset_module,
+    interp_expr_hole_warnings_get,
+    interp_expr_hole_warnings_printed,
+    interp_expr_hole_warnings_rest
+}
+
+val LB = "{"
+val RB = "}"
+val Q = "\""
+
+fn reset_warnings():
+    interp_brace_warnings_reset()
+    val _ = interp_expr_hole_warnings_rest()
+
+describe "W-STR-BRACE-001 expression-like unparsable hole warnings":
+    it "classifies broken expressions as expression-like and CSS/regex/JSON/empty as non-expression":
+        expect(interpolation_hole_is_expression_like(LB + "s[1.." + RB)).to_equal(true)
+        expect(interpolation_hole_is_expression_like(LB + "a + " + RB)).to_equal(true)
+        expect(interpolation_hole_is_expression_like(LB + "foo(bar" + RB)).to_equal(true)
+        expect(interpolation_hole_is_expression_like(LB + "arr[0" + RB)).to_equal(true)
+        expect(interpolation_hole_is_expression_like(LB + "1 + * 2" + RB)).to_equal(true)
+
+        expect(interpolation_hole_is_expression_like(LB + " color: red; " + RB)).to_equal(false)
+        expect(interpolation_hole_is_expression_like(LB + "color: red" + RB)).to_equal(false)
+        expect(interpolation_hole_is_expression_like(LB + " font-size: 12px " + RB)).to_equal(false)
+        expect(interpolation_hole_is_expression_like(LB + " margin: 0 auto; padding: 4px; " + RB)).to_equal(false)
+        expect(interpolation_hole_is_expression_like(LB + "2,4" + RB)).to_equal(false)
+        expect(interpolation_hole_is_expression_like(LB + "1," + RB)).to_equal(false)
+        expect(interpolation_hole_is_expression_like(LB + ",4" + RB)).to_equal(false)
+        expect(interpolation_hole_is_expression_like(LB + Q + "key" + Q + ": 1" + RB)).to_equal(false)
+        expect(interpolation_hole_is_expression_like(LB + RB)).to_equal(false)
+        expect(interpolation_hole_is_expression_like(LB + " " + LB + "inner" + RB + " " + RB)).to_equal(false)
+
+    it "surfaces W-STR-BRACE-001 for unparsable_hole.spl while keeping its CSS literal quiet":
+        reset_warnings()
+        val fixture_path = "test/fixtures/repro/slice_search_faults/unparsable_hole.spl"
+        val fixture_src = file_read(fixture_path)
+        expect(fixture_src).to_contain("s[1..")
+        val _parsed = parse_full_frontend(fixture_src, fixture_path, "unparsable_hole", Logger(level: 0))
+        val recorded = interp_expr_hole_warnings_get()
+        expect(recorded.len()).to_equal(1)
+        expect(recorded[0]).to_contain("W-STR-BRACE-001")
+        expect(recorded[0]).to_contain(LB + "s[1.." + RB)
+        expect(recorded[0].contains("color: red")).to_equal(false)
+
+        # Verify emission helper formatting, deduplication, and clean reset.
+        val _ = interp_expr_hole_warnings_rest()
+        val first_emit = interp_expr_hole_warnings_printed(fixture_path, recorded)
+        expect(first_emit.len()).to_equal(1)
+        expect(first_emit[0]).to_contain(fixture_path)
+        expect(first_emit[0]).to_contain("W-STR-BRACE-001")
+        val second_emit = interp_expr_hole_warnings_printed(fixture_path, recorded)
+        expect(second_emit.len()).to_equal(0)
+        expect(interp_expr_hole_warnings_rest()).to_equal("")
+
+    it "produces zero expression-hole warnings for valid interpolations":
+        reset_warnings()
+        val valid_src = "fn main():\n    val x = 42\n    val s = " + Q + "val=" + LB + "x" + RB + " dbg=" + LB + "x:?" + RB + " sum=" + LB + "1 + 2" + RB + Q + "\n    print s\n"
+        val _parsed = parse_full_frontend(valid_src, "testdata/valid_interp_probe.spl", "valid_interp_probe", Logger(level: 0))
+        expect(interp_expr_hole_warnings_get().len()).to_equal(0)
+
+    it "produces zero expression-hole warnings for CSS and regex literal strings":
+        reset_warnings()
+        val css_and_regex = "fn main():\n    val a = " + Q + "p " + LB + " color: red; " + RB + Q + "\n    val b = " + Q + "div " + LB + "color: blue" + RB + Q + "\n    val c = " + Q + "a" + LB + "2,4" + RB + " b" + LB + "1," + RB + Q + "\n    val d = " + Q + "empty " + LB + RB + Q + "\n    print a\n"
+        val _parsed = parse_full_frontend(css_and_regex, "testdata/css_regex_probe.spl", "css_regex_probe", Logger(level: 0))
+        expect(interp_expr_hole_warnings_get().len()).to_equal(0)
+
+    it "caps and summarizes overflow warnings via interp_expr_hole_warnings_rest":
+        reset_warnings()
+        var many: [text] = []
+        var i = 0
+        while i < 23:
+            many.push("warning[W-STR-BRACE-001]: line {i + 1}: " + LB + "a + " + RB)
+            i = i + 1
+        val emitted = interp_expr_hole_warnings_printed("testdata/many_holes.spl", many)
+        expect(emitted.len()).to_equal(20)
+        expect(interp_expr_hole_warnings_rest()).to_contain("[W-STR-BRACE-001] 3 more not printed")
+        expect(interp_expr_hole_warnings_rest()).to_equal("")
