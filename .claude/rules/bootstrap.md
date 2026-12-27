@@ -442,9 +442,9 @@ and [bootstrap_options.md](../../doc/07_guide/tooling/bootstrap_options.md) for 
 2. **Default Bootstrap Skips Phase 1 & Phase 2 Once Phase 3+ Compiler Exists:**
    - In `scripts/bootstrap/bootstrap-from-scratch.sh`, when a working native pure-Simple Phase 3+ host compiler already exists (`bin/release/<triple>/simple` or `bin/simple` without the Rust-seed banner), **default bootstrap skips Phase 1 (Cargo Rust seed) and Phase 2 (`seed -> stage2`)** and delegates directly to `scripts/bootstrap/build-phase3-phase4.sh` (`P3 -> P4`).
    - Pass `--from-seed` / `--cold-bootstrap` (or `--full-bootstrap` in CI) ONLY when intentionally rebuilding Phase 1 & Phase 2 from the Rust seed; pass `--skip-seed` to require an existing Phase 3+ compiler without seed fallback.
-3. **Compile Mode (`shard` Default, `file` Optional) & Platform/CPU Unit Link (`native_host_match`):**
-   - **`--compile-mode=shard` is DEFAULT** in `build-phase3-phase4.sh` (phase-based HIR/MIR shard build: `SIMPLE_FILE_WORKERS=0`, `SIMPLE_HIR_SHARDING=1`, `SIMPLE_MIR_SHARDING=1`).
-   - **`--compile-mode=file` is optional** (parallel per-file worker pool: `SIMPLE_FILE_WORKERS=1`).
+3. **Compile Mode (`file -> obj` Default Everywhere) & Platform/CPU Unit Link (`native_host_match`):**
+   - **`--compile-mode=file` (`file -> obj`, `SIMPLE_FILE_WORKERS=1`) is DEFAULT everywhere — pure-Simple AND Rust seed.**
+   - **Phased HIR/MIR/OBJ is forbidden unless the user explicitly allows it (`SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1`).** `SIMPLE_FILE_WORKERS` is boolean (`1` or `0`); never pass `SIMPLE_FILE_WORKERS=2`.
    - **Platform & CPU Link Policy (`scripts/bootstrap/stage3-native-host-link-policy.{sdn,shs}`):** Enforces mandatory **`native_host_match` tag check** (`target (platform, cpu) == host (os, arch)`). Minimizes `simple` to link **only** thin entry + `(platform, cpu)` static primitive archive (`libsimple-primitive-<platform>-<cpu>.a`) + dead-stripped primitive C core statically, while linking `lib/libsimple-{std,compiler-common,compiler,app}.dylib` (`.so`) dynamically. **Phase 3 builds ONLY native host targets** — non-native backends (other CPUs, VHDL, GPU/CUDA/Vulkan, Wasm) are NOT built during Phase 3, **but if a `.dylib` already exists on disk, `simple` can load and use it** (`--backend-plugin <existing.dylib>`).
 4. **Phase 4 Dual-Mode Build (`--xray` + Optimized Release):**
    - Phase 4 builds **both** the optimized production binary (`simple`: `--profile=prod --release --strip`) AND the XRay-instrumented debug binary (`simple-debug`: `--profile=dev --debug --no-strip --xray`), plus Stage 5 essentials (`simple_test_runner`, `simple_build_runner`, `simple_mcp_server`, `simple_lsp_mcp_server`).
@@ -548,7 +548,8 @@ sh scripts/bootstrap/bootstrap.shs
 sh scripts/bootstrap/bootstrap.shs --full                                          # P1 -> P5 from Rust seed
 sh scripts/bootstrap/bootstrap.shs --from=1 --to=7 --with-p6 --with-p7 --dry-run   # plan all 7 phases
 sh scripts/bootstrap/bootstrap.shs --from=1 --to=7 --with-p6 --with-p7 --path-check
-sh scripts/bootstrap/bootstrap.shs --build-mode=phased --invalidate=p4             # sharded HIR/MIR + clear P4 debug stamp
+# Phased HIR/MIR/OBJ is forbidden unless explicitly allowed by the user:
+# SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 sh scripts/bootstrap/bootstrap.shs --build-mode=phased --invalidate=p4
 sh scripts/bootstrap/phase5.shs --list-backends                                    # authoritative host dynlib list
 # Windows launchers (GNU/llvm-mingw UCRT DEFAULT; --msvc opt-in):
 #   scripts\bootstrap\bootstrap.cmd --dry-run
@@ -559,17 +560,16 @@ sh scripts/bootstrap/bootstrap-from-scratch.sh
 sh scripts/bootstrap/bootstrap-from-scratch.sh --skip-seed        # require existing Phase 3+; never fall back to seed
 sh scripts/bootstrap/bootstrap-from-scratch.sh --from-seed        # cold rebuild from Phase 1 Rust seed (--cold-bootstrap)
 
-# Direct shared cross-platform Phase 3 / Phase 4 engine (standalone defaults to --compile-mode=shard):
+# Direct shared cross-platform Phase 3 / Phase 4 engine (defaults to --compile-mode=file, file -> obj):
 sh scripts/bootstrap/build-phase3-phase4.sh --menu
-sh scripts/bootstrap/build-phase3-phase4.sh --phase=p3 --compile-mode=shard   # shard is DEFAULT when invoked directly
-sh scripts/bootstrap/build-phase3-phase4.sh --phase=p3 --compile-mode=file    # per-file worker pool optional
+sh scripts/bootstrap/build-phase3-phase4.sh --phase=p3 --compile-mode=file    # DEFAULT: file -> obj (SIMPLE_FILE_WORKERS=1)
 sh scripts/bootstrap/build-phase3-phase4.sh --phase=p4                        # builds release `simple` + debug-xray `simple-debug` + Stage 5 tools
 sh scripts/bootstrap/build-phase3-phase4.sh --phase=all
 sh scripts/bootstrap/build-phase3-phase4.sh --path-check
 
-# Windows .bat launcher (delegates to build-phase3-phase4.sh; mingw DEFAULT, msvc optional):
-#   scripts\bootstrap\build-phase3-phase4.bat --phase=p3 --compile-mode=shard
-#   scripts\bootstrap\build-phase3-phase4.bat --win-config=msvc --phase=p3 --compile-mode=shard
+# Windows .bat launcher (delegates to build-phase3-phase4.sh; mingw DEFAULT, msvc optional, file -> obj DEFAULT):
+#   scripts\bootstrap\build-phase3-phase4.bat --phase=p3 --compile-mode=file
+#   scripts\bootstrap\build-phase3-phase4.bat --win-config=msvc --phase=p3 --compile-mode=file
 
 # Full bootstrap + deploy (historical warning preserved below):
 scripts/bootstrap/bootstrap-from-scratch.sh --deploy
@@ -688,7 +688,7 @@ Exception (2026-11-13, owner request): Stage 3 reads `stage3_file_workers: 0` fr
 
 Shard knobs, `.spab` (`SIMPLE_FRONTEND_SPAB`, opt-in), DigestV1 (unknown algo =
 miss) and the Lean cache gates: `doc/07_guide/tooling/bootstrap_options.md`.
-*(2026-11-22 reconciliation: `build-phase3-phase4.sh` defaults to `--compile-mode=shard` / `SIMPLE_FILE_WORKERS=0` with `--compile-mode=file` optional; see "Unified Phase 3 / Phase 4 Architecture & Protected Bootstrap Policy (2026-11-22)" above.)*
+*(2026-12-27 reconciliation: `build-phase3-phase4.shs`, all bootstrap/CI/release scripts, pure-Simple, and Rust seed default to `file -> obj` / `--compile-mode=file` / `SIMPLE_FILE_WORKERS=1`. Phased HIR/MIR/OBJ is disabled unless the user explicitly sets `SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1`.)*
 Never `git stash`; never GCC on Windows.
 
 **Independent oracle (2026-11-27):** a test oracle or fixture generator whose value is that it is NOT Simple (reference `hashlib`/`cryptography`/`sqlite3`, an independent HTTP/SigV4 checker) stays Python as the policy exception `INDEPENDENT_ORACLE`; census rows in `doc/08_tracking/todo/python_phase_census_2026-11-27.md`.

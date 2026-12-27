@@ -53,8 +53,7 @@ and [bootstrap options](../../tooling/bootstrap_options.md):
   or debugging Phase 1 & Phase 2 from the Rust seed; pass `--skip-seed` to require
   an existing Phase 3+ compiler without seed fallback.
 - **Compile mode (`shard` default, `file` optional) & `native_host_match` link policy:**
-  `--compile-mode=shard` is **DEFAULT** in `build-phase3-phase4.sh`
-  (`SIMPLE_FILE_WORKERS=0`, `SIMPLE_HIR_SHARDING=1`, `SIMPLE_MIR_SHARDING=1`);
+  `--compile-mode=file` (`file -> obj`, `SIMPLE_FILE_WORKERS=1`) is **DEFAULT** everywhere (pure-Simple and Rust seed); phased HIR/MIR/OBJ is disabled unless the user explicitly allows `SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1`;
   `--compile-mode=file` (`SIMPLE_FILE_WORKERS=1`) is optional.
   `scripts/bootstrap/stage3-native-host-link-policy.{sdn,shs}` enforces mandatory
   **`native_host_match`** (`target (platform, cpu) == host (os, arch)`), linking

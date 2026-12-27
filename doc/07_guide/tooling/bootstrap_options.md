@@ -131,7 +131,7 @@ Key architectural behaviors:
 
 See [phase3_phase4_shared_build.md](phase3_phase4_shared_build.md) for complete CLI tables and examples.
 
-## Standalone `native-build` driver mode: file-based src → obj + library link (historical 2026-11-04 note; bootstrap scripts default to `--compile-mode=shard`)
+## Standalone `native-build` driver mode: file-based src → obj + library link (reconciled 2026-12-27: `file -> obj` / `--compile-mode=file` is DEFAULT everywhere)
 
 - **Standalone driver default (no flag, no env, outside bootstrap scripts):** each source file goes src → obj in ONE
   process (parse → HIR → MIR → object, like cc1) via the per-file worker
@@ -140,7 +140,7 @@ See [phase3_phase4_shared_build.md](phase3_phase4_shared_build.md) for complete 
   (`src/compiler/80.driver/driver_build/native_file_worker_v1.spl`), pinned
   by `test/01_unit/compiler/driver/native_file_worker_v1_spec.spl`. Applies to
   unconfigured standalone `native-build` invocations (whereas `build-phase3-phase4.sh`
-  explicitly sets `--compile-mode=shard` / `SIMPLE_FILE_WORKERS=0` by default).
+  defaults to `--compile-mode=file` / `SIMPLE_FILE_WORKERS=1`; phased HIR/MIR/OBJ requires explicit `SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1`).
 - **Opt-outs (explicit, per invocation only):** `SIMPLE_FILE_WORKERS=0`
   (two-pass HIR-shard then MIR-shard route), `SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1`
   (whole-program single-object route), `SIMPLE_MIR_SHARDING=0` (disables the
@@ -412,12 +412,12 @@ nil_in_non_optional_scalar` lines; the encoder writes a nil token the generated
 decoder refuses, so entries are not stored and HIR shard work is recomputed.
 See `doc/08_tracking/bug/hir_cache_selfcheck_nil_in_non_optional_scalar_2026-10-25.md`.
 
-## Standalone per-module / per-file lowering notes (#4525, historical 2026-10-25; Phase 3/4 scripts default to `--compile-mode=shard`)
+## Standalone per-module / per-file lowering notes (#4525, reconciled 2026-12-27: `file -> obj` / `--compile-mode=file` is DEFAULT everywhere)
 
 Target design: `doc/05_design/compiler/incremental_build/src_based_tldr_build_v1.md`.
 Landed pieces: FileFiber v1 per-file read + TLDR publish (#4453), single-flight
 leaders (#4441), and #4525, which makes per-module lowering the standalone driver default
-(the shared `scripts/bootstrap/build-phase3-phase4.sh` builder defaults to `--compile-mode=shard` and exposes per-file workers via `--compile-mode=file`).
+(the shared `scripts/bootstrap/build-phase3-phase4.shs` builder defaults to `--compile-mode=file`, `file -> obj` everywhere including Rust seed; phased HIR/MIR/OBJ requires explicit `SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1`).
 
 - `SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1` is the only way into the whole-program
   bootstrap-fixed lane (one MirLowering over the closure, flat MIR passes

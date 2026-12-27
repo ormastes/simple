@@ -299,7 +299,7 @@ All hosts (**Linux, macOS, FreeBSD, Windows (Git-Bash/MSYS2), and SimpleOS**) sh
    - In `scripts/bootstrap/bootstrap-from-scratch.sh --bootstrap-receipt=<receipt>`, when a working native pure-Simple Phase 3+ host compiler already exists (`bin/release/<triple>/simple` or `bin/simple` without the Rust-seed banner), **default bootstrap skips Phase 1 (Cargo Rust seed) and Phase 2 (`seed -> stage2`)** and delegates directly to `scripts/bootstrap/build-phase3-phase4.sh` (`P3 -> P4`; `sh scripts/bootstrap/build-phase3-phase4.sh` is the direct interactive/CLI phased entrypoint for Stage 3 & Stage 4).
    - Pass `--from-seed` / `--cold-bootstrap` (or `--full-bootstrap` in CI) ONLY when intentionally rebuilding Phase 1 & Phase 2 from the Rust seed; pass `--skip-seed` to require an existing Phase 3+ compiler without seed fallback.
 3. **Compile Mode (`shard` Default, `file` Optional) & `native_host_match` Unit Link:**
-   - **`--compile-mode=shard` is DEFAULT** in `build-phase3-phase4.sh` (phase-based HIR/MIR shard build: `SIMPLE_FILE_WORKERS=0`, `SIMPLE_HIR_SHARDING=1`, `SIMPLE_MIR_SHARDING=1`); **`--compile-mode=file` is optional** (parallel per-file worker pool: `SIMPLE_FILE_WORKERS=1`).
+   - **`--compile-mode=file` (`file -> obj`, `SIMPLE_FILE_WORKERS=1`) is DEFAULT everywhere (pure-Simple and Rust seed).** Phased HIR/MIR/OBJ (`--compile-mode=shard`) is disabled unless the user explicitly allows `SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1`.
    - **Platform & CPU Link Policy (`scripts/bootstrap/stage3-native-host-link-policy.{sdn,shs}`):** Enforces mandatory **`native_host_match` tag check** (`target (platform, cpu) == host (os, arch)`), minimizing `simple` to link **only** thin entry + `(platform, cpu)` static primitive archive (`libsimple-primitive-<platform>-<cpu>.a`) + dead-stripped primitive C core statically, while linking `lib/libsimple-{std,compiler-common,compiler,app}.dylib` (`.so`) dynamically.
    - **Phase 3 builds ONLY native host targets** — non-native backends (other CPUs, VHDL, GPU/CUDA/Vulkan, Wasm) are NOT built during Phase 3, **but if a `.dylib` already exists on disk, `simple` can load and use it** (`--backend-plugin <existing.dylib>`).
 4. **Phase 4 Dual-Mode Build (`--xray` + Optimized Release):**
@@ -479,7 +479,7 @@ scripts/bootstrap/bootstrap-from-scratch.sh --bootstrap-receipt=<receipt> --mode
 scripts/bootstrap/bootstrap-from-scratch.sh --bootstrap-receipt=<receipt> --mode=one-binary
 scripts/bootstrap/bootstrap-from-scratch.sh --bootstrap-receipt=<receipt> --full-bootstrap
 sh scripts/bootstrap/build-phase3-phase4.sh --menu
-sh scripts/bootstrap/build-phase3-phase4.sh --phase=all --compile-mode=shard
+sh scripts/bootstrap/build-phase3-phase4.sh --phase=all --compile-mode=file
 sh scripts/check/fast-verify-bootstrap-scripts.shs
 ```
 
