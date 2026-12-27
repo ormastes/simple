@@ -1,5 +1,8 @@
 # HIR residency is dominated by per-importer replicas of imported declarations
 
+> [!WARNING]
+> Default build everywhere (pure-Simple and Rust seed) is `file -> obj` (`--compile-mode=file`, `SIMPLE_FILE_WORKERS=1`). Phased HIR/MIR/OBJ builds are disabled by default and MUST NEVER be used unless the user explicitly allows `SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1`.
+
 Status (2026-12-08): step 1 (identity-only `imported_layouts` rows) landed
 2026-11-14; step 2 landed 2026-12-08 in its contained form (option 3, MIR
 shard arm, imported callables only; section 4a, with the provider-table read

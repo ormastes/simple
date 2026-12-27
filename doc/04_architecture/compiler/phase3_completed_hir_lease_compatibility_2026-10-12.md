@@ -1,5 +1,8 @@
 # Completed-HIR leases: lifetime proof and consumer compatibility
 
+> [!WARNING]
+> Default build everywhere (pure-Simple and Rust seed) is `file -> obj` (`--compile-mode=file`, `SIMPLE_FILE_WORKERS=1`). Phased HIR/MIR/OBJ builds are disabled by default and MUST NEVER be used unless the user explicitly allows `SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1`.
+
 Status: source analysis and proposed implementation boundary. No production
 lease route is activated, no body placeholders are created, and no native
 job was run. The full CLI remains unqualified after attempt-3 RSS failure.

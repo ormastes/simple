@@ -1,5 +1,8 @@
 # Selected worker retirement design: parent-trackable tools
 
+> [!WARNING]
+> Default build everywhere (pure-Simple and Rust seed) is `file -> obj` (`--compile-mode=file`, `SIMPLE_FILE_WORKERS=1`). Phased HIR/MIR/OBJ builds are disabled by default and MUST NEVER be used unless the user explicitly allows `SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1`.
+
 Selected by user delegation and root: admitted parent-trackable tools.
 Baseline309249bd1a0; design under Astra manager review. No production rollout
 or native execution is authorized by this document alone.

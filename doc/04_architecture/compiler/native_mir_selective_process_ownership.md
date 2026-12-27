@@ -1,5 +1,8 @@
 # Selective native MIR process ownership
 
+> [!WARNING]
+> Default build everywhere (pure-Simple and Rust seed) is `file -> obj` (`--compile-mode=file`, `SIMPLE_FILE_WORKERS=1`). Phased HIR/MIR/OBJ builds are disabled by default and MUST NEVER be used unless the user explicitly allows `SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1`.
+
 Status: implementation candidate; runtime qualification UNRUN. This document
 does not admit a release, a compiler build, a measured worker footprint, or a
 performance result.

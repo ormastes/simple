@@ -1,5 +1,8 @@
 # Diagnostic parallel executable batches
 
+> [!WARNING]
+> Default build everywhere (pure-Simple and Rust seed) is `file -> obj` (`--compile-mode=file`, `SIMPLE_FILE_WORKERS=1`). Phased HIR/MIR/OBJ builds are disabled by default and MUST NEVER be used unless the user explicitly allows `SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1`. `SIMPLE_PARSE_SHARDING` env control was removed.
+
 The opt-in `scripts/bootstrap/adaptive-executable-batch.spl` preserves the reviewed
 Windows diagnostic scheduler used to collect independent native compiler and link
 failures. It is **not a production buildrunner default or release admission**.
