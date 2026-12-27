@@ -11,15 +11,23 @@ use os.compositor.headless_host_backend.{
     headless_host_compositor_pixels
 }
 use os.compositor.wm_display_transition.{
+    WmAckFlag,
+    WmAckPart,
     WmDisplayMode,
     WmDisplayTransitionPhase,
     WmDisplayTransitionStatus,
+    WmDurationMicros,
     WmPxCoord,
     WmPxExtent,
     WmTimestampMicros,
+    WmTransitionAction,
     WmTransitionNonce,
     wm_ack_surface_event,
     wm_fail_or_timeout_display_transition,
+    wm_host_ack_surface_parts,
+    wm_host_fail_or_timeout_transition,
+    wm_host_request_display_mode,
+    wm_host_transition_state_new,
     wm_request_display_mode,
     wm_surface_geometry,
     wm_surface_state_new
@@ -30,11 +38,20 @@ use os.compositor.wm_external_content_slot.{
     WmContentRevision,
     WmExternalContentSlot,
     WmExternalWindowId,
+    WmThemeAdmissionVerdict,
     wm_external_content_find_owner,
     wm_external_content_find_revision,
     wm_external_content_registry_new,
     wm_external_content_release,
-    wm_external_content_submit
+    wm_external_content_submit,
+    wm_external_content_theme_admitted,
+    wm_external_content_theme_required_admitted
+}
+use os.compositor.wm_theme_bootstrap.{
+    wm_theme_builtin_ids,
+    wm_theme_installed_ids,
+    wm_theme_next_installed_id,
+    wm_theme_register_overlay_ids
 }
 use os.compositor.wm_platform_variation.{WmScaleMilli}
 use os.desktop.wm_main.{wm_unified_boot}
@@ -246,3 +263,124 @@ describe "Host WM vs SimpleOS WM unified parity (Wave C4A)":
         val released = wm_external_content_release(r_ok.registry, WmExternalWindowId(value: 1))
         expect(wm_external_content_find_owner(released, WmExternalWindowId(value: 1))).to_equal("")
         expect(wm_external_content_find_revision(released, WmExternalWindowId(value: 1)).value).to_equal(0)
+
+describe "Wave C5 unified host transition, theme admission, and catalog helpers":
+    it "handles coalesced requests, split scale/resize acks, and timeout rollback":
+        val geom0 = wm_surface_geometry(
+            WmPxCoord(value: 10), WmPxCoord(value: 20),
+            WmPxExtent(value: 800), WmPxExtent(value: 600),
+            WmScaleMilli(value: 1000u32)
+        )
+        val geom1 = wm_surface_geometry(
+            WmPxCoord(value: 0), WmPxCoord(value: 0),
+            WmPxExtent(value: 1920), WmPxExtent(value: 1080),
+            WmScaleMilli(value: 2000u32)
+        )
+        val s0 = wm_host_transition_state_new(geom0)
+        val req1 = wm_host_request_display_mode(
+            s0, WmDisplayMode.Fullscreen,
+            WmTransitionNonce(value: 1), WmTimestampMicros(value: 1000),
+            WmDurationMicros(value: 2000000)
+        )
+        val req1_ok = match req1.action:
+            WmTransitionAction.AcceptedModeRequest: true
+            _: false
+        expect(req1_ok).to_equal(true)
+
+        val dup = wm_host_request_display_mode(
+            req1.state, WmDisplayMode.Fullscreen,
+            WmTransitionNonce(value: 1), WmTimestampMicros(value: 1500),
+            WmDurationMicros(value: 2000000)
+        )
+        val dup_ok = match dup.action:
+            WmTransitionAction.AcceptedCoalesced: true
+            _: false
+        expect(dup_ok).to_equal(true)
+
+        val scale_only = wm_host_ack_surface_parts(
+            req1.state, WmTransitionNonce(value: 1), geom1,
+            WmAckPart.ScaleOnly, WmTimestampMicros(value: 2000)
+        )
+        val awaiting_ok = match scale_only.action:
+            WmTransitionAction.AcceptedAwaitingParts: true
+            _: false
+        expect(awaiting_ok).to_equal(true)
+        expect(scale_only.state.geometry.scale_milli.value).to_equal(2000u32)
+        expect(scale_only.state.geometry.width.value).to_equal(800)
+
+        val resize_only = wm_host_ack_surface_parts(
+            scale_only.state, WmTransitionNonce(value: 1), geom1,
+            WmAckPart.ResizeOnly, WmTimestampMicros(value: 3000)
+        )
+        val applied_ok = match resize_only.action:
+            WmTransitionAction.AcceptedApplied: true
+            _: false
+        val applied_fs = match resize_only.state.mode:
+            WmDisplayMode.Fullscreen: true
+            _: false
+        val applied_idle = match resize_only.state.phase:
+            WmDisplayTransitionPhase.Idle: true
+            _: false
+        expect(applied_ok).to_equal(true)
+        expect(applied_fs).to_equal(true)
+        expect(applied_idle).to_equal(true)
+        expect(resize_only.state.geometry.width.value).to_equal(1920)
+        expect(resize_only.state.saved_windowed_geometry.width.value).to_equal(800)
+
+        val req2 = wm_host_request_display_mode(
+            resize_only.state, WmDisplayMode.Windowed,
+            WmTransitionNonce(value: 2), WmTimestampMicros(value: 5000),
+            WmDurationMicros(value: 1000)
+        )
+        val rolled = wm_host_fail_or_timeout_transition(
+            req2.state, WmTransitionNonce(value: 2), "", WmTimestampMicros(value: 7000)
+        )
+        val rolled_ok = match rolled.action:
+            WmTransitionAction.RolledBack: true
+            _: false
+        val rolled_phase = match rolled.state.phase:
+            WmDisplayTransitionPhase.RolledBack: true
+            _: false
+        expect(rolled_ok).to_equal(true)
+        expect(rolled_phase).to_equal(true)
+        expect(rolled.state.geometry.width.value).to_equal(1920)
+        expect(rolled.state.failure_reason).to_equal("display transition timed out")
+
+    it "enforces optional and strict external content theme admission verdicts":
+        val opt_empty = match wm_external_content_theme_admitted("", "liquid_light"):
+            WmThemeAdmissionVerdict.Valid: true
+            _: false
+        val opt_match = match wm_external_content_theme_admitted("liquid_light", "liquid_light"):
+            WmThemeAdmissionVerdict.Valid: true
+            _: false
+        val opt_mismatch = match wm_external_content_theme_admitted("aqua_dark", "liquid_light"):
+            WmThemeAdmissionVerdict.Rejected: true
+            _: false
+        expect(opt_empty).to_equal(true)
+        expect(opt_match).to_equal(true)
+        expect(opt_mismatch).to_equal(true)
+
+        val req_empty = match wm_external_content_theme_required_admitted("", "liquid_light"):
+            WmThemeAdmissionVerdict.Rejected: true
+            _: false
+        val req_match = match wm_external_content_theme_required_admitted("liquid_light", "liquid_light"):
+            WmThemeAdmissionVerdict.Valid: true
+            _: false
+        val req_mismatch = match wm_external_content_theme_required_admitted("aqua_dark", "liquid_light"):
+            WmThemeAdmissionVerdict.Rejected: true
+            _: false
+        expect(req_empty).to_equal(true)
+        expect(req_match).to_equal(true)
+        expect(req_mismatch).to_equal(true)
+
+    it "discovers 9 built-in themes plus registered overlays and wraps catalog cycling":
+        val builtins = wm_theme_builtin_ids()
+        expect(builtins.len()).to_equal(9)
+        wm_theme_register_overlay_ids(["harbor_dark", "liquid_light", "  harbor_dark  ", ""])
+        val installed = wm_theme_installed_ids()
+        expect(installed.len()).to_equal(10)
+        expect(installed.contains("harbor_dark")).to_equal(true)
+        expect(wm_theme_next_installed_id("aqua_dark")).to_equal("harbor_dark")
+        expect(wm_theme_next_installed_id("harbor_dark")).to_equal(installed[0])
+        wm_theme_register_overlay_ids([])
+        expect(wm_theme_installed_ids().len()).to_equal(9)

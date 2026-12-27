@@ -8,8 +8,12 @@ int64_t rt_text_cmp_any(int64_t left, int64_t right); /* runtime_native.c */
 
 /* runtime_native.c provides strong definitions of rt_value_is_u64,
  * rt_value_as_u64, and rt_value_u64. Standalone ELF contract tests that link
- * only minimal rt_value_* mocks use these weak fallbacks. */
-#if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__))
+ * only minimal rt_value_* mocks use these weak fallbacks. Suppress under
+ * Stage-4 builds (SIMPLE_STAGE4_RUNTIME_NO_CTORS), which always link
+ * runtime_native as the canonical strong owner and reject weak+strong archive
+ * overlaps in runtime_core_c_supplement (matching runtime_core_host_services.c
+ * and runtime_file_view.c). */
+#if defined(__ELF__) && !defined(SIMPLE_STAGE4_RUNTIME_NO_CTORS) && (defined(__GNUC__) || defined(__clang__))
 __attribute__((weak)) int8_t rt_value_is_u64(int64_t value) { (void)value; return 0; }
 __attribute__((weak)) int64_t rt_value_as_u64(int64_t value) { return rt_value_as_int(value); }
 __attribute__((weak)) int64_t rt_value_u64(int64_t bits) { return rt_value_int(bits); }

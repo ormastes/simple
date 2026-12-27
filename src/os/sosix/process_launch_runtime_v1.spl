@@ -1,0 +1,296 @@
+# Pure SOSIX Process-Launch & App-Runtime Provider Hub (v1).
+#
+# Canonical SOSIX boundary through which BOTH Host WM and SimpleOS WM execute
+# process launches, signals, task liveness probes, cooperative turns, executable
+# size/existence/prefetch checks, and launcher IPC port operations.
+#
+# Builds directly on `os.sosix.process_launch_provider_v1` (`ProcessLaunchSpecV1`,
+# `SosixProcessLaunchPlanV1`, `sosix_process_launch_plan_v1`,
+# `sosix_process_launch_dispatch_v1`, `SosixCapabilityRef`).
+#
+# Freestanding safety discipline:
+#   - ZERO `os.kernel.*`, `os.services.vfs.*`, `os.userlib.*`, or `extern fn` imports.
+#   - ZERO cross-module fixed-size array (`[T; N]`) exports or parameters.
+#   - Function-pointer callback slots initialized to pure default free functions
+#     (matching `ps2_port_provider.spl` and `share_notify_provider.spl`).
+
+use std.common.contracts.execution.process_launch_spec_v1.{
+    ProcessLaunchIoV1,
+    ProcessLaunchResourcesV1,
+    ProcessLaunchSpecV1
+}
+use os.sosix.core.capability_ref.{
+    SosixCapabilityRef,
+    sosix_capability_ref_is_valid
+}
+use os.sosix.process_launch_provider_v1.{
+    SosixProcessLaunchPlanV1,
+    sosix_process_launch_plan_v1,
+    sosix_process_launch_dispatch_v1
+}
+use os.services.launcher.program_provider.{
+    program_provider_launch_with_args,
+    program_provider_runs,
+    program_provider_kill,
+    program_provider_has_programs,
+    program_provider_turn,
+    program_provider_last_status
+}
+
+pub val SOSIX_SIGTERM_V1: i32 = 15
+pub val SOSIX_ENOSYS_V1: i64 = -38
+pub val SOSIX_SYNTHETIC_PID_BASE_V1: u64 = 0x40001000u64
+
+@allow(primitive_api)  # reason: SOSIX task liveness probe record carries raw kernel/OS exit status and liveness booleans
+pub struct SosixTaskProbeV1:
+    known: bool
+    alive: bool
+    exit_code: i32
+
+var _sosix_service_slot_v1: u32 = 1u32
+var _sosix_service_gen_v1: u32 = 1u32
+
+fn _default_dispatch_v1(_service: SosixCapabilityRef, _launch: ProcessLaunchSpecV1) -> i64:
+    SOSIX_ENOSYS_V1
+
+fn _default_signal_v1(_pid: u64, _signum: i32) -> i32:
+    -38
+
+fn _default_probe_v1(_pid: u64) -> SosixTaskProbeV1:
+    SosixTaskProbeV1(known: false, alive: true, exit_code: 0)
+
+fn _default_stat_size_v1(_path: text, _max_bytes: i64) -> i64:
+    0
+
+fn _default_path_exists_v1(_path: text) -> bool:
+    false
+
+fn _default_prefetch_v1(_path: text) -> bool:
+    false
+
+fn _default_ipc_create_port_v1() -> i64:
+    SOSIX_ENOSYS_V1
+
+fn _default_ipc_recv_v1(_port_handle: u64) -> i64:
+    SOSIX_ENOSYS_V1
+
+fn _default_diag_log_v1(_msg: text):
+    ()
+
+var _backend_dispatch_fn_v1: fn(SosixCapabilityRef, ProcessLaunchSpecV1) -> i64 = _default_dispatch_v1
+var _backend_signal_fn_v1: fn(u64, i32) -> i32 = _default_signal_v1
+var _backend_probe_fn_v1: fn(u64) -> SosixTaskProbeV1 = _default_probe_v1
+var _backend_stat_size_fn_v1: fn(text, i64) -> i64 = _default_stat_size_v1
+var _backend_path_exists_fn_v1: fn(text) -> bool = _default_path_exists_v1
+var _backend_prefetch_fn_v1: fn(text) -> bool = _default_prefetch_v1
+var _backend_ipc_create_port_fn_v1: fn() -> i64 = _default_ipc_create_port_v1
+var _backend_ipc_recv_fn_v1: fn(u64) -> i64 = _default_ipc_recv_v1
+var _backend_diag_log_fn_v1: fn(text) = _default_diag_log_v1
+
+pub fn sosix_process_launch_service_cap_v1() -> SosixCapabilityRef:
+    """Return the active generation-bearing SOSIX process-launch service capability."""
+    SosixCapabilityRef(slot: _sosix_service_slot_v1, generation: _sosix_service_gen_v1)
+
+@allow(primitive_api)  # reason: low-level SOSIX backend callback registration takes OS PID/signum/size callbacks
+pub fn sosix_process_launch_register_backend_v1(
+    service: SosixCapabilityRef,
+    dispatch_fn: fn(SosixCapabilityRef, ProcessLaunchSpecV1) -> i64,
+    signal_fn: fn(u64, i32) -> i32,
+    probe_fn: fn(u64) -> SosixTaskProbeV1,
+    stat_size_fn: fn(text, i64) -> i64,
+    path_exists_fn: fn(text) -> bool,
+    prefetch_fn: fn(text) -> bool,
+    ipc_create_port_fn: fn() -> i64,
+    ipc_recv_fn: fn(u64) -> i64,
+    diag_log_fn: fn(text)
+):
+    """Install the OS-specific SOSIX process-launch and executable-storage backend."""
+    if sosix_capability_ref_is_valid(service):
+        _sosix_service_slot_v1 = service.slot
+        _sosix_service_gen_v1 = service.generation
+    _backend_dispatch_fn_v1 = dispatch_fn
+    _backend_signal_fn_v1 = signal_fn
+    _backend_probe_fn_v1 = probe_fn
+    _backend_stat_size_fn_v1 = stat_size_fn
+    _backend_path_exists_fn_v1 = path_exists_fn
+    _backend_prefetch_fn_v1 = prefetch_fn
+    _backend_ipc_create_port_fn_v1 = ipc_create_port_fn
+    _backend_ipc_recv_fn_v1 = ipc_recv_fn
+    _backend_diag_log_fn_v1 = diag_log_fn
+
+pub fn sosix_process_launch_reset_backend_v1():
+    """Reset SOSIX process-launch callbacks to pure freestanding defaults."""
+    _sosix_service_slot_v1 = 1u32
+    _sosix_service_gen_v1 = _sosix_service_gen_v1 + 1u32
+    if _sosix_service_gen_v1 == 0u32:
+        _sosix_service_gen_v1 = 1u32
+    _backend_dispatch_fn_v1 = _default_dispatch_v1
+    _backend_signal_fn_v1 = _default_signal_v1
+    _backend_probe_fn_v1 = _default_probe_v1
+    _backend_stat_size_fn_v1 = _default_stat_size_v1
+    _backend_path_exists_fn_v1 = _default_path_exists_v1
+    _backend_prefetch_fn_v1 = _default_prefetch_v1
+    _backend_ipc_create_port_fn_v1 = _default_ipc_create_port_v1
+    _backend_ipc_recv_fn_v1 = _default_ipc_recv_v1
+    _backend_diag_log_fn_v1 = _default_diag_log_v1
+
+fn _dedup_nonempty_caps_v1(capabilities: [text]) -> [text]:
+    var out: [text] = []
+    for raw in capabilities:
+        val trimmed = raw.trim()
+        if trimmed == "":
+            continue
+        var seen = false
+        for existing in out:
+            if existing == trimmed:
+                seen = true
+        if not seen:
+            out.push(trimmed)
+    out
+
+pub fn sosix_app_process_launch_spec_v1(
+    executable: text,
+    args: [text],
+    environment: [text],
+    cwd: text,
+    capabilities: [text]
+) -> ProcessLaunchSpecV1:
+    """Build a canonical `ProcessLaunchSpecV1` for a desktop/WM application launch."""
+    var argv: [text] = [executable]
+    for arg in args:
+        argv.push(arg)
+    val effective_cwd = if cwd.trim() != "": cwd else: "/"
+    val null_io = ProcessLaunchIoV1(mode: "null", capability_name: "")
+    val dedup_caps = _dedup_nonempty_caps_v1(capabilities)
+    val effective_caps = if dedup_caps.len() > 0:
+        dedup_caps
+    else:
+        ["fs.exec:/sys/apps/", "fs.read:/sys/apps/"]
+    ProcessLaunchSpecV1(
+        executable: executable,
+        argv: argv,
+        environment: environment,
+        cwd: effective_cwd,
+        stdin: null_io,
+        stdout: null_io,
+        stderr: null_io,
+        namespace_name: "wm.app",
+        resources: ProcessLaunchResourcesV1(
+            memory_bytes: 0,
+            cpu_time_us: 0,
+            open_handles: 64
+        ),
+        cpu_affinity: [],
+        runtime_profile: "sosix-app-launcher-v1",
+        capabilities: effective_caps,
+        service_grants: ["wm", "vfs"]
+    )
+
+fn _dispatch_admitted_launch_v1(
+    service: SosixCapabilityRef,
+    launch: ProcessLaunchSpecV1
+) -> i64:
+    if (service.slot != _sosix_service_slot_v1 or
+        service.generation != _sosix_service_gen_v1):
+        return -22
+    var tail_args: [text] = []
+    var i: i64 = 1
+    while i < launch.argv.len():
+        tail_args.push(launch.argv[i])
+        i = i + 1
+    val provided = program_provider_launch_with_args(launch.executable, tail_args)
+    if provided != -38:
+        return provided
+    _backend_dispatch_fn_v1(service, launch)
+
+@allow(primitive_api)  # reason: SOSIX process launch returns raw kernel/OS PID (>= 0) or negative POSIX errno
+pub fn sosix_process_launch_execute_with_cap_v1(
+    service: SosixCapabilityRef,
+    spec: ProcessLaunchSpecV1
+) -> i64:
+    """Validate `service` + `spec` via `sosix_process_launch_plan_v1` and dispatch."""
+    val plan: SosixProcessLaunchPlanV1 = sosix_process_launch_plan_v1(service, spec)
+    if not plan.accepted:
+        return -22
+    sosix_process_launch_dispatch_v1(plan, _dispatch_admitted_launch_v1)
+
+@allow(primitive_api)  # reason: SOSIX process launch returns raw kernel/OS PID (>= 0) or negative POSIX errno
+pub fn sosix_process_launch_execute_v1(spec: ProcessLaunchSpecV1) -> i64:
+    """Plan and dispatch `spec` under the active SOSIX process-service capability."""
+    sosix_process_launch_execute_with_cap_v1(sosix_process_launch_service_cap_v1(), spec)
+
+@allow(primitive_api)  # reason: launcher spawn helper returns raw PID (>= 0) or negative POSIX errno
+pub fn sosix_process_launch_path_v1(
+    executable: text,
+    args: [text],
+    capabilities: [text]
+) -> i64:
+    """Build, validate, and dispatch an app launch for `executable` + `args` via SOSIX."""
+    if executable == "":
+        return -22
+    val spec = sosix_app_process_launch_spec_v1(executable, args, [], "/", capabilities)
+    sosix_process_launch_execute_v1(spec)
+
+@allow(primitive_api)  # reason: signal delivery uses raw u64 PID and POSIX signum/errno scalars
+pub fn sosix_process_signal_v1(pid: u64, signum: i32) -> i32:
+    val provided = program_provider_kill(pid, signum)
+    if provided != -38:
+        return provided
+    _backend_signal_fn_v1(pid, signum)
+
+@allow(primitive_api)  # reason: process liveness probe indexes by raw u64 PID
+pub fn sosix_process_probe_v1(pid: u64) -> SosixTaskProbeV1:
+    _backend_probe_fn_v1(pid)
+
+@allow(primitive_api)  # reason: cooperative turn budget uses bounded integer iteration count
+pub fn sosix_process_step_turns_v1(max_turns: i64, on_exit: fn(u64, i32)):
+    var turns: i64 = 0
+    while program_provider_has_programs() and turns < max_turns:
+        val ended_pid = program_provider_turn()
+        turns = turns + 1
+        if ended_pid > 0u64:
+            val exit_st = program_provider_last_status().to_i32()
+            on_exit(ended_pid, exit_st)
+        else:
+            break
+
+@allow(primitive_api)  # reason: predicate checks raw u64 PID ownership in cooperative provider
+pub fn sosix_process_provider_manages_pid_v1(pid: u64) -> bool:
+    program_provider_runs(pid)
+
+@allow(primitive_api)  # reason: size refusal check returns 0, -27 (EFBIG), or -61 (ENODATA) matching launcher contract
+pub fn sosix_executable_stat_size_refusal_v1(path: text, max_bytes: i64) -> i64:
+    _backend_stat_size_fn_v1(path, max_bytes)
+
+@allow(primitive_api)  # reason: boolean filesystem/VFS existence probe behind SOSIX
+pub fn sosix_executable_path_exists_v1(path: text) -> bool:
+    _backend_path_exists_fn_v1(path)
+
+@allow(primitive_api)  # reason: boolean cache read-ahead hit indicator behind SOSIX
+pub fn sosix_executable_prefetch_v1(path: text) -> bool:
+    _backend_prefetch_fn_v1(path)
+
+@allow(primitive_api)  # reason: IPC port creation returns raw port handle (>= 0) or negative errno
+pub fn sosix_launcher_ipc_create_port_v1() -> i64:
+    _backend_ipc_create_port_fn_v1()
+
+@allow(primitive_api)  # reason: IPC receive takes raw u64 port handle and returns status/message word
+pub fn sosix_launcher_ipc_recv_v1(port_handle: u64) -> i64:
+    _backend_ipc_recv_fn_v1(port_handle)
+
+pub fn sosix_launcher_diag_log_v1(msg: text):
+    _backend_diag_log_fn_v1(msg)
+
+export SOSIX_SIGTERM_V1, SOSIX_ENOSYS_V1, SOSIX_SYNTHETIC_PID_BASE_V1
+export SosixTaskProbeV1
+export sosix_process_launch_service_cap_v1
+export sosix_process_launch_register_backend_v1, sosix_process_launch_reset_backend_v1
+export sosix_app_process_launch_spec_v1
+export sosix_process_launch_execute_with_cap_v1, sosix_process_launch_execute_v1
+export sosix_process_launch_path_v1
+export sosix_process_signal_v1, sosix_process_probe_v1
+export sosix_process_step_turns_v1, sosix_process_provider_manages_pid_v1
+export sosix_executable_stat_size_refusal_v1, sosix_executable_path_exists_v1
+export sosix_executable_prefetch_v1
+export sosix_launcher_ipc_create_port_v1, sosix_launcher_ipc_recv_v1
+export sosix_launcher_diag_log_v1

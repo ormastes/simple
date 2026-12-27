@@ -1,7 +1,10 @@
 #!/bin/sh
-# bash_shard_build_blocker.shs — PreToolUse blocker preventing non-file->obj and shard builds
-# unless SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 is explicitly set for debugging.
+# bash_shard_build_blocker.shs — PreToolUse blocker unconditionally preventing
+# phased HIR/MIR/OBJ, sharded, and whole-program builds (USER APPROVAL REQUIRED).
 # Also blocks removed SIMPLE_PARSE_SHARDING env usage unconditionally.
+# Only default file->obj (SIMPLE_FILE_WORKERS=1) and direct single-unit builds
+# (SIMPLE_FILE_WORKERS=0 with BOTH SIMPLE_HIR_SHARDING=0 and SIMPLE_MIR_SHARDING=0)
+# are admitted.
 #
 # Modes:
 #   (default)   Claude Code PreToolUse(Bash): reads tool_input.command
@@ -47,14 +50,16 @@ emit_allow() {
     fi
 }
 
-cmd_has_phased_debug_override() {
-    printf '%s' "$1" | grep -Eq '(\$env:)?SIMPLE_ALLOW_PHASED_DEBUG_BUILD[[:space:]]*=[[:space:]]*["'"'"']?1["'"'"']?'
+cmd_is_admitted_single_unit() {
+    printf '%s' "$1" | grep -Eq '(\$env:)?SIMPLE_FILE_WORKERS[[:space:]]*=[[:space:]]*["'"'"']?0["'"'"']?([^0-9A-Za-z_]|$)' \
+        && printf '%s' "$1" | grep -Eq '(\$env:)?SIMPLE_HIR_SHARDING[[:space:]]*=[[:space:]]*["'"'"']?0["'"'"']?([^0-9A-Za-z_]|$)' \
+        && printf '%s' "$1" | grep -Eq '(\$env:)?SIMPLE_MIR_SHARDING[[:space:]]*=[[:space:]]*["'"'"']?0["'"'"']?([^0-9A-Za-z_]|$)'
 }
 
 cmd_is_pure_read_or_vcs() {
     _head=$(printf '%s' "$1" | sed 's/^[[:space:]]*//')
     case "$_head" in
-        "git grep"*|"git log"*|"git diff"*|"git show"*|"git status"*|"git add"*|"git commit"*|"git push"*|"rg "*|"grep "*|"gh pr "*|"sh .claude/hooks/bash_shard_build_blocker.shs --selftest"*|"sh scripts/check/check-no-shard-build-default.shs"*)
+        "git grep"*|"git log"*|"git diff"*|"git show"*|"git status"*|"git add"*|"git commit"*|"git push"*|"rg "*|"grep "*|"gh pr "*|"sh .claude/hooks/bash_shard_build_blocker.shs --selftest"*|"sh scripts/check/check-no-shard-build-default.shs"*|"sh scripts/audit/phased-build-guard.shs"*)
             case "$_head" in
                 *"native-build"*|*"bootstrap.sh"*|*"phase3.sh"*|*"phase4.sh"*|*"build-phase3-phase4"*|*"build-next-phase-ci"*|*"phase-ladder-step"*|*"simple_build_runner"*)
                     return 1 ;;
@@ -76,16 +81,28 @@ shard_build_block_reason() {
         return 1
     fi
     if printf '%s' "$_nohd" | grep -Eq '(\$env:)?SIMPLE_PARSE_SHARDING[[:space:]]*='; then
-        printf 'SIMPLE_PARSE_SHARDING env control was removed. Default builds must use file->obj via simple_build_runner; only pass CLI --parse-sharding=1 with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 when absolutely needed for debugging.'
+        printf 'USER APPROVAL REQUIRED: SIMPLE_PARSE_SHARDING env control was removed. Default builds must use file->obj via simple_build_runner.'
         return 0
     fi
     if printf '%s' "$_nohd" | grep -Eq '(\$env:)?SIMPLE_FILE_WORKERS[[:space:]]*=[[:space:]]*["'"'"']?([2-9]|[01][0-9A-Za-z_-]|[A-Za-z])'; then
-        printf 'SIMPLE_FILE_WORKERS is a boolean flag (1=file->obj default, 0=debug-only). Use --threads or SIMPLE_NATIVE_BUILD_THREADS for worker count.'
+        printf 'SIMPLE_FILE_WORKERS is a boolean flag (1=file->obj default, 0=direct single-unit only with SIMPLE_HIR_SHARDING=0 SIMPLE_MIR_SHARDING=0). Use --threads or SIMPLE_NATIVE_BUILD_THREADS for worker count.'
         return 0
     fi
-    if printf '%s' "$_nohd" | grep -Eq '(--compile-mode([=[:space:]]+)shard|--build-mode([=[:space:]]+)phased|--parse-sharding([=[:space:]]*1)?([^A-Za-z0-9_-]|$)|--hir-shards|--mir-parallel|--no-file-workers|(\$env:)?SIMPLE_FILE_WORKERS[[:space:]]*=[[:space:]]*["'"'"']?0["'"'"']?|(\$env:)?SIMPLE_HIR_SHARDING[[:space:]]*=[[:space:]]*["'"'"']?1["'"'"']?|(\$env:)?SIMPLE_MIR_SHARDING[[:space:]]*=[[:space:]]*["'"'"']?1["'"'"']?)'; then
-        if ! cmd_has_phased_debug_override "$_nohd"; then
-            printf 'Non-file->obj / shard / phased builds are blocked by policy. Use default file->obj build via simple_build_runner; only pass phased/shard options with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 when absolutely needed for debugging.'
+    if printf '%s' "$_nohd" | grep -Eq '(\$env:)?SIMPLE_BOOTSTRAP_WHOLE_PROGRAM[[:space:]]*=[[:space:]]*["'"'"']?([1-9]|[0-9][0-9]+|[A-Za-z])'; then
+        printf 'USER APPROVAL REQUIRED: SIMPLE_BOOTSTRAP_WHOLE_PROGRAM is permanently disabled. Use default file->obj build (SIMPLE_FILE_WORKERS=1) or direct single-unit (SIMPLE_FILE_WORKERS=0 SIMPLE_HIR_SHARDING=0 SIMPLE_MIR_SHARDING=0); stop and ask the user before attempting whole-program compilation.'
+        return 0
+    fi
+    if printf '%s' "$_nohd" | grep -Eq '(\$env:)?SIMPLE_MIR_SHARD_COUNT[[:space:]]*=[[:space:]]*["'"'"']?([2-9]|[1-9][0-9]+)'; then
+        printf 'USER APPROVAL REQUIRED: SIMPLE_MIR_SHARD_COUNT>=2 selects phased MIR sharding, which is permanently disabled. Use default file->obj build; stop and ask the user before attempting phased compilation.'
+        return 0
+    fi
+    if printf '%s' "$_nohd" | grep -Eq '(--compile-mode([=[:space:]]+)(shard|phase)|--build-mode([=[:space:]]+)phased|--parse-sharding([=[:space:]]*1)?([^A-Za-z0-9_-]|$)|--hir-shards|--mir-parallel|--parse-shards|--no-file-workers|(\$env:)?SIMPLE_HIR_SHARDING[[:space:]]*=[[:space:]]*["'"'"']?1["'"'"']?|(\$env:)?SIMPLE_MIR_SHARDING[[:space:]]*=[[:space:]]*["'"'"']?1["'"'"']?)'; then
+        printf 'USER APPROVAL REQUIRED: Non-file->obj / shard / phased HIR/MIR/OBJ builds are permanently disabled (even with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1). Use default file->obj build via simple_build_runner; stop and ask the user before changing policy.'
+        return 0
+    fi
+    if printf '%s' "$_nohd" | grep -Eq '(\$env:)?SIMPLE_FILE_WORKERS[[:space:]]*=[[:space:]]*["'"'"']?0["'"'"']?([^0-9A-Za-z_]|$)'; then
+        if ! cmd_is_admitted_single_unit "$_nohd"; then
+            printf 'USER APPROVAL REQUIRED: SIMPLE_FILE_WORKERS=0 without both SIMPLE_HIR_SHARDING=0 and SIMPLE_MIR_SHARDING=0 selects phased compilation, which is permanently disabled. Use SIMPLE_FILE_WORKERS=1 (file->obj) or pass all three (=0) for a direct single-unit build.'
             return 0
         fi
     fi
@@ -94,17 +111,31 @@ shard_build_block_reason() {
 
 if [ "${1:-}" = "--selftest" ]; then
     fail=0
+    denied_n=0
+    allowed_n=0
     for blocked in \
         'SIMPLE_PARSE_SHARDING=1 sh scripts/bootstrap/build-next-phase-ci.shs linux-x86_64 4' \
         '$env:SIMPLE_PARSE_SHARDING = "0"; simple native-build' \
         'sh scripts/bootstrap/bootstrap.shs --build-mode=phased' \
+        'SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 sh scripts/bootstrap/bootstrap.shs --build-mode=phased' \
         'sh scripts/bootstrap/build-phase3-phase4.shs --compile-mode=shard' \
         'SIMPLE_FILE_WORKERS=0 simple.exe native-build --entry src/app/cli/main.spl' \
+        'SIMPLE_FILE_WORKERS=0 SIMPLE_HIR_SHARDING=0 simple.exe native-build --entry foo.spl' \
         'SIMPLE_MIR_SHARDING=1 simple.exe native-build' \
+        'SIMPLE_HIR_SHARDING=1 simple.exe native-build' \
+        'SIMPLE_MIR_SHARD_COUNT=4 simple.exe native-build' \
+        'SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 simple.exe native-build --entry foo.spl' \
+        'SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 simple.exe native-build' \
         'SIMPLE_FILE_WORKERS=2 simple native-build' \
         'SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 SIMPLE_FILE_WORKERS=2 simple native-build' \
-        'simple.exe native-build --parse-sharding=1 --entry src/app/cli/main.spl'
+        'simple.exe native-build --parse-sharding=1 --entry src/app/cli/main.spl' \
+        'SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 simple.exe native-build --parse-sharding=1 --entry src/app/cli/main.spl' \
+        'simple.exe native-build --parse-shards=4 --entry src/app/cli/main.spl' \
+        'simple.exe native-build --no-file-workers --entry src/app/cli/main.spl' \
+        'simple.exe native-build --hir-shards=4 --entry src/app/cli/main.spl' \
+        'simple.exe native-build --mir-parallel=2 --entry src/app/cli/main.spl'
     do
+        denied_n=$((denied_n + 1))
         if reason=$(shard_build_block_reason "$blocked"); then
             :
         else
@@ -115,19 +146,19 @@ if [ "${1:-}" = "--selftest" ]; then
     for allowed in \
         'sh scripts/bootstrap/bootstrap.shs' \
         'SIMPLE_FILE_WORKERS=1 SIMPLE_NATIVE_BUILD_THREADS=2 simple native-build' \
+        'SIMPLE_FILE_WORKERS=0 SIMPLE_HIR_SHARDING=0 SIMPLE_MIR_SHARDING=0 simple native-build hello.spl -o hello' \
+        'SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=0 simple native-build hello.spl -o hello' \
         'simple_build_runner.exe --threads=4' \
-        'SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 sh scripts/bootstrap/bootstrap.shs --build-mode=phased' \
-        'SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 simple.exe native-build --parse-sharding=1 --entry src/app/cli/main.spl' \
-        '$env:SIMPLE_ALLOW_PHASED_DEBUG_BUILD="1"; sh scripts/bootstrap/build-phase3-phase4.shs --compile-mode=shard' \
         'git grep SIMPLE_PARSE_SHARDING' \
         'git status'
     do
+        allowed_n=$((allowed_n + 1))
         if reason=$(shard_build_block_reason "$allowed"); then
             echo "selftest FAIL: wrongly denied ($reason): $allowed"
             fail=1
         fi
     done
-    [ "$fail" -eq 0 ] && echo "PASS — bash_shard_build_blocker selftest: 9 denied, 8 allowed"
+    [ "$fail" -eq 0 ] && echo "PASS — bash_shard_build_blocker selftest: $denied_n denied, $allowed_n allowed"
     exit "$fail"
 fi
 
