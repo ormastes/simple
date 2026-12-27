@@ -1119,21 +1119,20 @@ EOF
     _st_tws_out="$2"
     shift 2
     if [ -n "$_st_py" ]; then
-      _st_tws_dir_nat="$_st_tws_dir"
-      _st_tws_out_nat="$_st_tws_out"
-      if command -v cygpath >/dev/null 2>&1; then
-        _st_tws_dir_nat=$(cygpath -w "$_st_tws_dir")
-        _st_tws_out_nat=$(cygpath -w "$_st_tws_out")
-      fi
-      "$_st_py" - "$_st_tws_dir_nat" "$_st_tws_out_nat" "$@" <<'PYEOF'
-import os, sys, tarfile
+      _st_tws_dir_nat=$(host_path_native "$_st_tws_dir" m 2>/dev/null || printf '%s\n' "$_st_tws_dir")
+      _st_tws_out_nat=$(host_path_native "$_st_tws_out" m 2>/dev/null || printf '%s\n' "$_st_tws_out")
+      MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' "$_st_py" - "$_st_tws_dir_nat" "$_st_tws_out_nat" "$@" <<'PYEOF'
+import os, sys, tarfile, time
 
 src_root = sys.argv[1]
 out_tgz = sys.argv[2]
 links = sys.argv[3:]
 pkg_dir = os.path.join(src_root, "pkg")
+if not os.path.isdir(pkg_dir):
+    sys.exit(1)
+now = int(time.time())
 
-with tarfile.open(out_tgz, "w:gz", format=tarfile.USTAR_FORMAT) as tf:
+with tarfile.open(out_tgz, "w:gz", format=tarfile.PAX_FORMAT) as tf:
     for cur, dirs, files in os.walk(pkg_dir):
         dirs.sort()
         files.sort()
@@ -1149,6 +1148,7 @@ with tarfile.open(out_tgz, "w:gz", format=tarfile.USTAR_FORMAT) as tf:
         ti.type = tarfile.SYMTYPE
         ti.linkname = target
         ti.mode = 0o777
+        ti.mtime = now
         tf.addfile(ti)
 PYEOF
       return $?
@@ -1195,10 +1195,14 @@ PYEOF
       echo "SELFTEST FAIL: failed to build escaping symlink fixture" >&2
       exit 1
     }
-    if validate_tar_safety "$_st/bad-esc-symlink.tar.gz" >/dev/null 2>&1; then
+    if _st_vts_err=$(validate_tar_safety "$_st/bad-esc-symlink.tar.gz" 2>&1); then
       echo "SELFTEST FAIL: accepted escaping symlink" >&2
       exit 1
     fi
+    case "$_st_vts_err" in
+      *"escaping symlink target forbidden"*) ;;
+      *) echo "SELFTEST FAIL: unexpected escaping symlink error: $_st_vts_err" >&2; exit 1 ;;
+    esac
 
     mkdir -p "$_st/tar-abs/pkg/src/app"
     printf 'x\n' > "$_st/tar-abs/outside"
@@ -1208,10 +1212,14 @@ PYEOF
       echo "SELFTEST FAIL: failed to build absolute symlink fixture" >&2
       exit 1
     }
-    if validate_tar_safety "$_st/bad-abs-symlink.tar.gz" >/dev/null 2>&1; then
+    if _st_vts_err=$(validate_tar_safety "$_st/bad-abs-symlink.tar.gz" 2>&1); then
       echo "SELFTEST FAIL: accepted absolute symlink" >&2
       exit 1
     fi
+    case "$_st_vts_err" in
+      *"absolute symlink target forbidden"*) ;;
+      *) echo "SELFTEST FAIL: unexpected absolute symlink error: $_st_vts_err" >&2; exit 1 ;;
+    esac
 
     mkdir -p "$_st/tar-bin/pkg/bin" "$_st/tar-bin/pkg/other"
     printf 'x\n' > "$_st/tar-bin/pkg/other/simple"
@@ -1220,10 +1228,14 @@ PYEOF
       echo "SELFTEST FAIL: failed to build bin symlink fixture" >&2
       exit 1
     }
-    if validate_tar_safety "$_st/bad-bin-symlink.tar.gz" >/dev/null 2>&1; then
+    if _st_vts_err=$(validate_tar_safety "$_st/bad-bin-symlink.tar.gz" 2>&1); then
       echo "SELFTEST FAIL: accepted symlink inside bin/" >&2
       exit 1
     fi
+    case "$_st_vts_err" in
+      *"unsafe symlink path"*) ;;
+      *) echo "SELFTEST FAIL: unexpected bin symlink error: $_st_vts_err" >&2; exit 1 ;;
+    esac
 
     mkdir -p "$_st/tar-tobin/pkg/bin" "$_st/tar-tobin/pkg/src"
     printf 'x\n' > "$_st/tar-tobin/pkg/bin/simple"
@@ -1232,10 +1244,14 @@ PYEOF
       echo "SELFTEST FAIL: failed to build to-bin symlink fixture" >&2
       exit 1
     }
-    if validate_tar_safety "$_st/bad-tobin-symlink.tar.gz" >/dev/null 2>&1; then
+    if _st_vts_err=$(validate_tar_safety "$_st/bad-tobin-symlink.tar.gz" 2>&1); then
       echo "SELFTEST FAIL: accepted symlink targeting bin/" >&2
       exit 1
     fi
+    case "$_st_vts_err" in
+      *"symlink targeting bin/ forbidden"*) ;;
+      *) echo "SELFTEST FAIL: unexpected to-bin symlink error: $_st_vts_err" >&2; exit 1 ;;
+    esac
 
     mkdir -p "$_st/tar-chain/pkg/src" "$_st/tar-chain/pkg/other"
     printf 'x\n' > "$_st/tar-chain/pkg/src/x"
@@ -1244,10 +1260,14 @@ PYEOF
       echo "SELFTEST FAIL: failed to build chained symlink fixture" >&2
       exit 1
     }
-    if validate_tar_safety "$_st/bad-chain-symlink.tar.gz" >/dev/null 2>&1; then
+    if _st_vts_err=$(validate_tar_safety "$_st/bad-chain-symlink.tar.gz" 2>&1); then
       echo "SELFTEST FAIL: accepted chained symlink" >&2
       exit 1
     fi
+    case "$_st_vts_err" in
+      *"chained symlink forbidden"*) ;;
+      *) echo "SELFTEST FAIL: unexpected chained symlink error: $_st_vts_err" >&2; exit 1 ;;
+    esac
   fi
 
   echo "PASS — deploy-gh-rc-local selftest (SHA-256 verified, PHASE=1/seed rejected, partial tools fallback, tampered digest fail-closed, tar symlink/hardlink checks)"
