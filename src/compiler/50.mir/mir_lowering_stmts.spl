@@ -2430,6 +2430,7 @@ impl MirLowering:
                         # Preserve its terminator before any coercion or bind.
                         if self.builder.current_block_has_explicit_terminator():
                             return
+                        self.record_if_val_u64_exists_binding_v1(let_init, init_local)
                         self.note_kept_exists_join_v1(let_init, init_local)
                         if val trait_expected = let_type:
                             init_local = self.coerce_native_trait_assignment(init_local, let_init.kind, trait_expected, let_init.span)
@@ -3824,7 +3825,10 @@ impl MirLowering:
                                 assigned_value = self.option_payload_for_int_sink(assigned_value, declared_type)
                             match declared_type.kind:
                                 case HirTypeKind.Optional(_):
+                                    val assign_int_opt_src_hir = self.find_local_hir_type(assigned_value.id)
+                                    val assign_before_opt = assigned_value
                                     assigned_value = self.ensure_option_handle(assigned_value, declared_type)
+                                    assigned_value = self.coerce_int_option_to_float_option_v1(assign_before_opt, assigned_value, declared_type, assign_int_opt_src_hir)
                                 case HirTypeKind.Any:
                                     # any_slot_holds_untagged_scalar_2026-08-05
                                     # (pure-Simple parity gap): the Let-site
@@ -4292,7 +4296,10 @@ impl MirLowering:
                             assigned_field_value = self.coerce_native_trait_assignment_statement(rhs_value, value_kind, declared_field_type, target.span)
                             match declared_field_type.kind:
                                 case HirTypeKind.Optional(_):
+                                    val field_int_opt_src_hir = self.find_local_hir_type(assigned_field_value.id)
+                                    val field_before_opt = assigned_field_value
                                     assigned_field_value = self.ensure_option_handle(assigned_field_value, declared_field_type)
+                                    assigned_field_value = self.coerce_int_option_to_float_option_v1(field_before_opt, assigned_field_value, declared_field_type, field_int_opt_src_hir)
                                 case HirTypeKind.TypeParam(_, _):
                                     assigned_field_value = self.adapt_class_erased_field_store_v1(owner_name, assigned_field_value, base, receiver, declared_field_type)
                                     if not self.is_class_erased_container_owner_v1(owner_name):
@@ -5804,7 +5811,7 @@ impl MirLowering:
         into a declared float-payload Optional (`f64?`, `f32?`) at runtime
         instead of reinterpreting integer bits as IEEE-754 float bits
         (bug `native_declared_float_option_takes_integer_option_as_bits_2026-12-25`)."""
-        if self.exists_scalar_word_locals.contains(source_local.id) or self.presence_word_locals.contains(source_local.id):
+        if self.exists_scalar_word_locals.contains(source_local.id) or self.presence_word_locals.contains(handle_local.id):
             return handle_local
         var target_bits: i64 = 0
         match target_opt_ty.kind:
@@ -5864,7 +5871,12 @@ impl MirLowering:
             MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
         ), call_origin: MirCallOrigin.Runtime)
         var raw_int = b.emit_call(unwrap_fn, [mir_operand_copy(handle_local)], MirType.i64()) ?? LocalId(id: 0)
-        if src_bits != 64 or not src_signed:
+        if src_bits == 64 and not src_signed:
+            self.builder = b
+            raw_int = self.enum_payload_value(raw_int, src_int_mir)
+            b = self.builder
+            raw_int = b.emit_cast(mir_operand_copy(raw_int), src_int_mir)
+        elif src_bits != 64 or not src_signed:
             raw_int = b.emit_cast(mir_operand_copy(raw_int), src_int_mir)
         val fp_val = b.emit_cast(mir_operand_copy(raw_int), float_mir)
         self.builder = b
@@ -5876,10 +5888,68 @@ impl MirLowering:
         b_end.switch_to_block(merge_block)
         val out = b_end.emit_load(mir_operand_copy(result_slot), MirType.i64())
         self.builder = b_end
+        if val orig_src_hir = src_hir_opt:
+            if orig_src_hir != None and source_local.id != out.id:
+                self.remember_local_hir_type(source_local.id, orig_src_hir, 0, 0)
         self.option_value_locals[out.id] = true
         self.mark_runtime_value_local(out.id)
         self.remember_local_hir_type(out.id, target_opt_ty, 2, 0)
         out
+
+    me record_if_val_u64_exists_binding_v1(init_expr: HirExpr, init_local: LocalId):
+        """`if val u = d.get(k)` over `Dict<K, u64?>` or `xs.first()/last()/get()/pop()`
+        over `[u64?]`: `optional_slot_value_v1` produces a pointer-typed Option handle
+        wrapping `rt_value_u64`, so `ExistsCheck` returns `rt_unwrap_or_self` (still
+        boxed) and skips `remember_local_hir_type` on `implicit_option_binding`.
+        Mark `init_local` here so `lower_if` / `lower_if_chain` unbox via
+        `rt_value_as_u64` on the present branch."""
+        if self.find_local_hir_type(init_local.id).?:
+            return
+        if not init_expr.implicit_option_binding:
+            return
+        val base: HirExpr = match init_expr.kind:
+            case HirExprKind.ExistsCheck(inner_base): inner_base
+            case _: return
+        var is_boxed_u64_opt = false
+        match base.kind:
+            case HirExprKind.MethodCall(recv, method, _, _):
+                # `Dict<K, u64?>.get(k)` returns `optional_slot_value_v1` (pointer-typed
+                # Option handle), so `ExistsCheck` takes `exists_non_scalar_payload` and
+                # skips `rt_value_as_u64`. Array `first`/`last`/`get`/`pop` return `i64`,
+                # so `ExistsCheck` already unboxes them once via `option_inner_hir_type_for_local`.
+                if method == "get":
+                    if val recv_ty = self.receiver_declared_type(recv):
+                        match recv_ty.kind:
+                            case HirTypeKind.Dict(_, vty):
+                                match vty.kind:
+                                    case HirTypeKind.Optional(inner):
+                                        match inner.kind:
+                                            case HirTypeKind.Int(64, false): is_boxed_u64_opt = true
+                                            case _: ()
+                                    case _: ()
+                            case _: ()
+            case HirExprKind.Index(recv, _):
+                if val recv_ty = self.receiver_declared_type(recv):
+                    match recv_ty.kind:
+                        case HirTypeKind.Dict(_, vty):
+                            match vty.kind:
+                                case HirTypeKind.Optional(inner):
+                                    match inner.kind:
+                                        case HirTypeKind.Int(64, false): is_boxed_u64_opt = true
+                                        case _: ()
+                                case _: ()
+                        case HirTypeKind.Array(ety, _) | HirTypeKind.Slice(ety):
+                            match ety.kind:
+                                case HirTypeKind.Optional(inner):
+                                    match inner.kind:
+                                        case HirTypeKind.Int(64, false): is_boxed_u64_opt = true
+                                        case _: ()
+                                case _: ()
+                        case _: ()
+            case _: ()
+        if is_boxed_u64_opt:
+            self.remember_local_hir_type(init_local.id, HirType(kind: HirTypeKind.Int(64, false), span: init_expr.span), 0, 0)
+            self.exists_scalar_word_locals[init_local.id] = true
 
     me lower_expr_for_slot(source_value: HirExpr, declared: HirType) -> LocalId:
         """Lower `value` for a slot of DECLARED type `declared` (annotated
@@ -6138,7 +6208,10 @@ impl MirLowering:
                         case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char: true
                         case _: false
                     if scalar_payload:
+                        val arg_int_opt_src_hir = self.find_local_hir_type(arg_local.id)
+                        val arg_before_opt = arg_local
                         arg_local = self.ensure_option_handle(arg_local, declared_param_type)
+                        arg_local = self.coerce_int_option_to_float_option_v1(arg_before_opt, arg_local, declared_param_type, arg_int_opt_src_hir)
             case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char:
                 # The reverse direction: a scalar Optional passed where the
                 # plain scalar is declared hands over its payload; an absent one stops.
@@ -8551,7 +8624,7 @@ impl MirLowering:
                                 val candidate_type = self.local_mir_type_of(candidate)
                                 if val found_candidate_type = candidate_type:
                                     match found_candidate_type.kind:
-                                        case MirTypeKind.I64:
+                                        case MirTypeKind.I64 | MirTypeKind.U64:
                                             if val semantic_type = self.find_local_hir_type(candidate.id):
                                                 match semantic_type.kind:
                                                     case HirTypeKind.Float(_) | HirTypeKind.Bool:
@@ -8559,6 +8632,12 @@ impl MirLowering:
                                                         if_val_raw_local = candidate
                                                         if_val_payload_type = self.lower_type(semantic_type)
                                                         has_if_val_scalar_binding = true
+                                                    case HirTypeKind.Int(bits, signed):
+                                                        if bits == 64 and not signed and self.exists_scalar_word_locals.contains(candidate.id):
+                                                            if_val_symbol_id = symbol.id
+                                                            if_val_raw_local = candidate
+                                                            if_val_payload_type = MirType(kind: MirTypeKind.U64)
+                                                            has_if_val_scalar_binding = true
                                                     case _:
                                                         ()
                                         case _:
@@ -8619,7 +8698,12 @@ impl MirLowering:
         b2.switch_to_block(then_block)
         self.builder = b2
         if has_if_val_scalar_binding:
-            val decoded_if_val = self.enum_payload_value(if_val_raw_local, if_val_payload_type)
+            var decoded_if_val = self.enum_payload_value(if_val_raw_local, if_val_payload_type)
+            if if_val_payload_type.kind == MirTypeKind.U64:
+                var b_u64 = self.builder
+                decoded_if_val = b_u64.emit_cast(mir_operand_copy(decoded_if_val), MirType(kind: MirTypeKind.U64))
+                self.builder = b_u64
+                self.remember_local_hir_type(decoded_if_val.id, HirType(kind: HirTypeKind.Int(64, false), span: cond.span), 0, 0)
             self.bind_local(if_val_symbol_id, decoded_if_val)
         if collection_binding.0 >= 0:
             val decoded_collection = self.decode_present_collection(collection_binding.1)
@@ -8906,7 +8990,7 @@ impl MirLowering:
                                 if candidate.id >= 0:
                                     if val candidate_type = self.local_mir_type_of(candidate):
                                         match candidate_type.kind:
-                                            case MirTypeKind.I64:
+                                            case MirTypeKind.I64 | MirTypeKind.U64:
                                                 if val semantic_type = self.find_local_hir_type(candidate.id):
                                                     match semantic_type.kind:
                                                         case HirTypeKind.Float(_) | HirTypeKind.Bool:
@@ -8914,6 +8998,12 @@ impl MirLowering:
                                                             if_val_raw_local = candidate
                                                             if_val_payload_type = self.lower_type(semantic_type)
                                                             has_if_val_scalar_binding = true
+                                                        case HirTypeKind.Int(bits, signed):
+                                                            if bits == 64 and not signed and self.exists_scalar_word_locals.contains(candidate.id):
+                                                                if_val_symbol_id = symbol.id
+                                                                if_val_raw_local = candidate
+                                                                if_val_payload_type = MirType(kind: MirTypeKind.U64)
+                                                                has_if_val_scalar_binding = true
                                                         case _:
                                                             ()
                                             case _:
@@ -8933,7 +9023,12 @@ impl MirLowering:
             val pre_arm_decoded_text_opt = self.snapshot_decoded_text_option_locals()
 
             if has_if_val_scalar_binding:
-                val decoded_if_val = self.enum_payload_value(if_val_raw_local, if_val_payload_type)
+                var decoded_if_val = self.enum_payload_value(if_val_raw_local, if_val_payload_type)
+                if if_val_payload_type.kind == MirTypeKind.U64:
+                    var b_u64 = self.builder
+                    decoded_if_val = b_u64.emit_cast(mir_operand_copy(decoded_if_val), MirType(kind: MirTypeKind.U64))
+                    self.builder = b_u64
+                    self.remember_local_hir_type(decoded_if_val.id, HirType(kind: HirTypeKind.Int(64, false), span: arm.cond.span), 0, 0)
                 self.bind_local(if_val_symbol_id, decoded_if_val)
             if collection_binding.0 >= 0:
                 val decoded_collection = self.decode_present_collection(collection_binding.1)

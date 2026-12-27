@@ -1,0 +1,80 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: `.map(...)` on `first`, `last`, `get`, `pop`, and `Dict.get` across payload kinds
+
+Prevention spec for `native_map_on_untested_accessor_reads_zero_2026-12-24`:
+covers `first()`, `last()`, `get(i)`, `pop()`, and `Dict.get(k)` mapped over
+`text`, `i64`, `[[i64]]`, struct, and empty/absent receivers.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+describe "Prevention: Option.map across array and dict accessors, native":
+    if host_os() != "linux":
+        skip("maps payloads from first/last/get/pop/Dict.get", "the link line uses Linux linker flags")
+    else:
+        it "decodes text, int, array, struct, and presence-bit dict payloads inside Option.map":
+            step("Run native Option.map across first, last, get, pop, and Dict.get")
+            val src = r"""struct Pt:
+    x: i64
+    y: i64
+fn main():
+    val xs: [text] = ["hello", "world!"]
+    val ys: [i64] = [10, 20]
+    val nested: [[i64]] = [[1, 2], [3, 4, 5]]
+    val pts: [Pt] = [Pt(x: 3, y: 7)]
+    val d: Dict<text, text> = {"k": "abcd"}
+    var mut_xs: [text] = ["aa", "bbb"]
+    print "first:{xs.first().map(\s: s.len()) ?? -1}"
+    print "last:{xs.last().map(\s: s + "?") ?? "no"}"
+    print "get:{xs.get(0).map(\s: s + "!") ?? "no"}"
+    print "get_oob:{xs.get(9).map(\s: s.len()) ?? -1}"
+    print "pop:{mut_xs.pop().map(\s: s.len()) ?? -1}"
+    print "int:{ys.last().map(\n: n + 1) ?? -1}"
+    print "nested:{nested.last().map(\a: a.len()) ?? -1}"
+    print "pts:{pts.last().map(\p: p.y) ?? -1}"
+    print "dict_hit:{d.get("k").map(\s: s.len()) ?? -1}"
+    print "dict_miss:{d.get("z").map(\s: s.len()) ?? -1}"
+    val got_t_hit = d.get("k")
+    val got_t_miss = d.get("z")
+    val m_t1 = got_t_hit.map(\s: s.len()) ?? -1
+    val m_t2 = got_t_hit.map(\s: s + "!") ?? "no"
+    var if_t_hit = "none"
+    if val s = got_t_hit:
+        if_t_hit = s
+    val m_tm1 = got_t_miss.map(\s: s.len()) ?? -1
+    var if_t_miss = "none"
+    if val s = got_t_miss:
+        if_t_miss = s
+    print "bound_t:{m_t1}|{m_t2}|{if_t_hit}|{m_tm1}|{if_t_miss}"
+    val df: Dict<text, f64> = {"p": 2.5}
+    val got_f_hit = df.get("p")
+    val got_f_miss = df.get("q")
+    val m_f1 = got_f_hit.map(\v: v + 1.0) ?? -1.0
+    val m_f2 = got_f_hit.map(\v: v * 2.0) ?? -1.0
+    var if_f_hit = -1.0
+    if val v = got_f_hit:
+        if_f_hit = v
+    val m_fm1 = got_f_miss.map(\v: v + 1.0) ?? -1.0
+    var if_f_miss = -1.0
+    if val v = got_f_miss:
+        if_f_miss = v
+    print "bound_f:{m_f1}|{m_f2}|{if_f_hit}|{m_fm1}|{if_f_miss}"
+    val big: u64 = 18000000000000000000u64
+    val uarr: [u64?] = [None, Some(big)]
+    val udict: Dict<text, u64?> = {"b": None, "c": Some(big)}
+    val u_from_arr = uarr.last().map(\u: "{u}:{u > 1u64}") ?? "none"
+    val u_from_dict = udict.get("c").map(\u: "{u}:{u == big}:{u > 1u64}") ?? "none"
+    val u_from_miss = udict.get("b").map(\u: "{u}") ?? "none"
+    print "u64_map:{u_from_arr}|{u_from_dict}|{u_from_miss}"
+"""
+            expect(native_program_output(src, "map_on_accessor_prev")).to_equal(
+                "first:5\nlast:world!?\nget:hello!\nget_oob:-1\npop:3\nint:21\nnested:3\npts:7\ndict_hit:4\ndict_miss:-1\n" +
+                "bound_t:4|abcd!|abcd|-1|none\n" +
+                "bound_f:3.5|5.0|2.5|-1.0|-1.0\n" +
+                "u64_map:18000000000000000000:true|18000000000000000000:true:true|none\n"
+            )

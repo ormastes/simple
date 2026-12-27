@@ -1,0 +1,62 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: element indexing, iteration, and reverse order `[[2, 3], l]` for `[l, [2, 3]]`
+
+Prevention spec for `native_optional_list_beside_list_in_list_has_length_zero_2026-12-25`:
+verifies the W11-B follow-up that `v[0]` / `v[1]` indexing and `for x in v` iteration
+inside `if val v = c[0]` and `if val v = c[1]` use `rt_array_get` (never raw GEP header
+words), in both `[l, [2, 3]]` and `[[4, 5, 6], l]` element orders and for `[text]?`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+describe "Prevention: indexing and iterating optional list beside plain list, native":
+    if host_os() != "linux":
+        skip("indexes and iterates optional list beside plain list in both orders", "the link line uses Linux linker flags")
+    else:
+        it "reads elements and iterates inside if val for [l, [2, 3]], [[4, 5, 6], l], and [t, [\"x\"]]":
+            step("Run native prevention cases for indexing and iteration in both element orders")
+            val src = r"""fn check_int(l: [i64]?) -> text:
+    val c = [l, [2, 3]]
+    var sum0 = -1
+    var e0 = -1
+    var e1 = -1
+    if val v = c[0]:
+        sum0 = 0
+        for x in v:
+            sum0 = sum0 + x
+    if val v = c[1]:
+        e0 = v[0]
+        e1 = v[1]
+    val rev = [[4, 5, 6], l]
+    var rlen = -1
+    var r2 = -1
+    var r1_0 = -1
+    if val v = rev[0]:
+        rlen = v.len()
+        r2 = v[2]
+    if val v = rev[1]:
+        r1_0 = v[0]
+    "{sum0} {e0} {e1} | {rlen} {r2} {r1_0}"
+fn check_text(t: [text]?) -> text:
+    val c = [t, ["ab", "cde"]]
+    var s0 = "-"
+    var s1 = "-"
+    if val v = c[0]:
+        s0 = "{v.len()}:{v[0]}"
+    if val v = c[1]:
+        s1 = "{v.len()}:{v[1]}"
+    "{s0}|{s1}"
+fn main():
+    print check_int(Some([10, 20]))
+    print check_int(None)
+    print check_text(Some(["hi"]))
+    print check_text(None)
+"""
+            expect(native_program_output(src, "opt_list_beside_list_prev")).to_equal(
+                "30 2 3 | 3 6 10\n-1 2 3 | 3 6 -1\n1:hi|2:cde\n-|2:cde\n"
+            )

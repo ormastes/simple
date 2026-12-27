@@ -1,6 +1,6 @@
 # Native: `map` over a list of several kinds gives addresses for texts and floats
 
-**Status:** OPEN (P1, silent wrong value)
+**Status:** fixed
 **Date:** 2026-12-24
 
 ```
