@@ -10,11 +10,12 @@ use app.test_daemon.types.{
     TestDaemonConfig,
     TREQ_AGENT_REGISTER, TREQ_AGENT_CLAIM_BATCH,
     TREQ_AGENT_REPORT_RESULT, TREQ_AGENT_DEREGISTER,
-    TRESP_COMPLETED, TRESP_ERROR
+    TRESP_COMPLETED, TRESP_ERROR,
+    test_daemon_is_safe_test_path
 }
+use app.io.process_ops.{process_run_bounded}
+use app.test_runner.nogc_async_mut.test_runner_types.{TEST_OUTPUT_CAPTURE_BYTES}
 
-extern fn rt_shell_exec(cmd: text) -> text
-extern fn rt_shell_exit_code() -> i64
 extern fn rt_sleep_ms(ms: i64)
 extern fn rt_time_now_unix_micros() -> i64
 
@@ -84,12 +85,14 @@ fn agent_run_loop(config: TestDaemonConfig, agent_id: text, capabilities: text):
 
         idle_count = 0
         for test_path in batch:
+            if not test_daemon_is_safe_test_path(test_path):
+                agent_report_result(config, agent_id, test_path, 0, 1, 0, "invalid test_path")
+                continue
             print "[agent {agent_id}] Running: {test_path}"
             val start = rt_time_now_unix_micros()
-            val cmd = "bin/simple test {test_path} --no-session-daemon --sequential 2>&1"
-            val output = rt_shell_exec(cmd)
-            val exit_code = rt_shell_exit_code()
+            val (out, err, exit_code) = process_run_bounded("bin/simple", ["test", test_path, "--no-session-daemon", "--sequential"], 120000, TEST_OUTPUT_CAPTURE_BYTES)
             val elapsed = (rt_time_now_unix_micros() - start) / 1000
+            val output = out + err
 
             val passed = if exit_code == 0: 1 else: 0
             val failed = if exit_code != 0: 1 else: 0
