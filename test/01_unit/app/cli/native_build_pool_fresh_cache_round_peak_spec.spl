@@ -1,0 +1,62 @@
+# @tag: unit, cli, native_build
+# @cover src/app/cli/shard_mem_clamp.spl
+# @cover src/app/cli/native_build_main.spl
+# Tracks: native_build_pool_logs_requested_workers_not_admitted_2026-12-26
+# @req REQ-SSPEC-UNIT
+"""
+# Fresh-cache file-worker round peak measurement prevention spec
+
+Verifies that a long-lived file worker in a fresh cache promotes its observed
+peak memory into `completed_peak_kib` as soon as the first round publishes a
+`.receipt` file into the ledger queue, clearing the single-worker fresh-cache
+clamp without waiting for the worker process to exit.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_read, file_write, dir_create_all, dir_remove_all, getpid}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use app.cli.shard_mem_clamp.{
+    shard_pool_unmeasured_window_v1,
+    shard_pool_round_measured_peak_kib_v1
+}
+use app.cli.native_build_main.{native_build_file_worker_round_finished_v1}
+
+describe "fresh-cache file-worker round peak promotion":
+    it "detects finished rounds from .receipt files in the ledger queue":
+        val queue_dir = "{get_temp_dir()}/nb_round_peak_test_{getpid()}"
+        val _drop_pre = dir_remove_all(queue_dir)
+
+        step("absent or empty queue reports no finished round")
+        expect(native_build_file_worker_round_finished_v1("")).to_equal(false)
+        expect(native_build_file_worker_round_finished_v1(queue_dir)).to_equal(false)
+        expect(dir_create_all(queue_dir)).to_equal(true)
+        expect(native_build_file_worker_round_finished_v1(queue_dir)).to_equal(false)
+
+        step("in-flight claim and non-receipt files do not count as a finished round")
+        expect(file_write("{queue_dir}/abc123.claim", "0/2@0\n")).to_equal(true)
+        expect(file_write("{queue_dir}/inventory", "v1\n")).to_equal(true)
+        expect(native_build_file_worker_round_finished_v1(queue_dir)).to_equal(false)
+
+        step("a published .receipt file marks the first round finished")
+        expect(file_write("{queue_dir}/abc123.receipt", "status=PASS\n")).to_equal(true)
+        expect(native_build_file_worker_round_finished_v1(queue_dir)).to_equal(true)
+
+        val _drop_post = dir_remove_all(queue_dir)
+
+    it "promotes observed peak only when a round has finished and peak is positive":
+        expect(shard_pool_round_measured_peak_kib_v1(0, 0, true)).to_equal(0)
+        expect(shard_pool_round_measured_peak_kib_v1(0, 2048000, false)).to_equal(0)
+        expect(shard_pool_round_measured_peak_kib_v1(0, 2048000, true)).to_equal(2048000)
+        expect(shard_pool_round_measured_peak_kib_v1(3000000, 2048000, true)).to_equal(3000000)
+        expect(shard_pool_round_measured_peak_kib_v1(2048000, 3500000, true)).to_equal(3500000)
+
+        step("widening occurs once promoted peak is positive")
+        val before = shard_pool_round_measured_peak_kib_v1(0, 2048000, false)
+        val after = shard_pool_round_measured_peak_kib_v1(0, 2048000, true)
+        expect(shard_pool_unmeasured_window_v1(3, 0, before, 0, true)).to_equal(1)
+        expect(shard_pool_unmeasured_window_v1(3, 0, after, 0, true)).to_equal(3)
+
+    it "wires round-finished peak promotion inside a transient scope in run_ledger_shards":
+        val source = file_read("src/app/cli/native_build_main.spl") ?? ""
+        expect(source).to_contain("native_build_file_worker_round_finished_v1(queue_dir)")
+        expect(source).to_contain("shard_pool_round_measured_peak_kib_v1(")

@@ -1,0 +1,76 @@
+# @tag: unit, cli, native_build
+# @cover src/app/cli/native_build_main.spl
+# Tracks: native_build_pool_clean_wipe_incomplete_only_warns_2026-12-24
+# @req REQ-SSPEC-UNIT
+"""
+# Worker-pool --clean fail-closed prevention spec
+
+Ensures native_build_focused_capsule_shards_v1 never warns and continues when
+native-build --clean cannot remove a cache scope directory: it records the
+remaining directory path in _shard_aggregate_fail_reason_v1, restores
+SIMPLE_NATIVE_BUILD_CLEAN, and returns "fail".
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{env_get_opt, env_set, file_read, file_write, dir_create_all, dir_exists, dir_remove_all, getpid}
+use app.io.process_ops.{process_run}
+use std.nogc_sync_mut.env.platform.{get_temp_dir, is_windows}
+use std.nogc_sync_mut.env.variables.{env_unset}
+use app.cli.native_build_main.{
+    native_build_clean_file_worker_cache_v1,
+    native_build_clean_file_worker_cache_remaining_v1,
+    native_build_focused_capsule_shards_v1,
+    native_build_shard_aggregate_fail_reason_v1
+}
+
+describe "worker-pool --clean incomplete wipe fail-closed guard":
+    it "restores SIMPLE_NATIVE_BUILD_CLEAN and reports the remaining directory on failure":
+        if not is_windows():
+            val root = "{get_temp_dir()}/nb_clean_fail_closed_{getpid()}"
+            val _drop_pre = dir_remove_all(root)
+            val scope_dir = "{root}/sabcdef0123456789abcdef0123456789"
+            expect(dir_create_all(scope_dir)).to_equal(true)
+            expect(file_write("{scope_dir}/stale.o", "obj")).to_equal(true)
+
+            val saved_clean = env_get_opt("SIMPLE_NATIVE_BUILD_CLEAN")
+            env_set("SIMPLE_NATIVE_BUILD_CLEAN", "1")
+            val (_m1_o, _m1_e, m1_code) = process_run("chmod", ["555", root])
+            expect(m1_code).to_equal(0)
+
+            step("clean wipe refuses to continue when scope directory remains on disk")
+            val args = ["--clean", "--cache-dir", root, "--entry", "src/app/cli/main.spl"]
+            val res = native_build_focused_capsule_shards_v1(["run", "src/app/cli/native_build_worker.spl"] + args, args, true)
+            val reason = native_build_shard_aggregate_fail_reason_v1()
+            val after_env = env_get_opt("SIMPLE_NATIVE_BUILD_CLEAN") ?? ""
+
+            val (_m2_o, _m2_e, _m2_code) = process_run("chmod", ["755", root])
+            if val prev = saved_clean:
+                env_set("SIMPLE_NATIVE_BUILD_CLEAN", prev)
+            else:
+                env_unset("SIMPLE_NATIVE_BUILD_CLEAN")
+            val _drop_post = dir_remove_all(root)
+
+            expect(res).to_equal("fail")
+            expect(reason).to_contain("native-build failed to remove clean cache scope")
+            expect(reason).to_contain(scope_dir)
+            expect(after_env).to_equal("1")
+
+    it "removes writable scope directories and returns empty remaining path":
+        val root = "{get_temp_dir()}/nb_clean_ok_{getpid()}"
+        val _drop_pre = dir_remove_all(root)
+        val scope_dir = "{root}/sabcdef0123456789abcdef0123456789"
+        expect(dir_create_all(scope_dir)).to_equal(true)
+        expect(file_write("{scope_dir}/stale.o", "obj")).to_equal(true)
+
+        val args = ["--cache-dir", root, "--entry", "src/app/cli/main.spl"]
+        expect(native_build_clean_file_worker_cache_remaining_v1(args)).to_equal("")
+        expect(dir_exists(scope_dir)).to_equal(false)
+        expect(native_build_clean_file_worker_cache_v1(args)).to_equal(true)
+        val _drop_post = dir_remove_all(root)
+
+    it "never regresses to warning-only on incomplete clean cache wipe":
+        val src = file_read("src/app/cli/native_build_main.spl") ?? ""
+        expect(src.contains("warning: clean cache wipe incomplete before unified file-worker pool")).to_equal(false)
+        expect(src).to_contain("if not dir_remove_all(scope_dir) and dir_exists(scope_dir):")
+        expect(src).to_contain("if not dir_remove_all(inc_dir) and dir_exists(inc_dir):")
+        expect(src).to_contain("native-build failed to remove clean cache scope:")
