@@ -13,7 +13,7 @@
 #   - hc_decode_reject: decoder failures poison the caller-owned reader without
 #     terminating the process. Public decode then treats the entry as a miss.
 
-use compiler.frontend.core.flat_pool_codec.{FlatPoolReader, flat_pool_escape, flat_pool_unescape}
+use compiler.frontend.core.flat_pool_codec.{FlatPoolReader, flat_pool_escape, flat_pool_unescape, flat_pool_parse_i64}
 use compiler.frontend.parser_types_expr.{Expr}
 use compiler.blocks.value.{BlockValue}
 use std.nogc_sync_mut.io.process_ops.{eprint}
@@ -715,16 +715,266 @@ fn hc_decode_reject(mut r: FlatPoolReader):
 
 # --- opaque: parser Expr (only reachable through TypeKind.Array's size) -----
 
-use compiler.common.assurance.representation_manifest_v1.{RepresentationDeclarationV1}
+use compiler.common.assurance.representation_manifest_v1.{RepresentationManifestV1, RepresentationDeclarationV1}
+use compiler.common.diagnostics.span.{Span}
+use compiler.semantics.symbol_id.stable_id.{SymbolComponents}
 
-# Explicitly unsupported carrier. Never turn source-authored authority into
-# an empty or unbound cached row while the typed metadata codec is unavailable.
+# Bounded canonical tag-0 carrier for RepresentationDeclarationV1.
+# Admissions (RepresentationAdmissionV1) stay invocation-owned and are never
+# serialized here.
+
+fn _hc_dec_rep_text(mut r: FlatPoolReader) -> text:
+    val raw = r.next()
+    if not r.ok:
+        return ""
+    r.decode_required_text(raw)
+
+fn _hc_dec_rep_i64_field(mut r: FlatPoolReader, owner_field: text) -> i64:
+    val raw = r.next()
+    if not r.ok:
+        return 0
+    if raw == "N":
+        r.reject_malformed("nil_in_non_optional_scalar:" + owner_field)
+        return 0
+    if r.bounded:
+        val byte_count = text_byte_len(raw)
+        if byte_count > 20:
+            r.reject_bounds("integer")
+            return 0
+        if not r.charge_work(byte_count):
+            return 0
+    val value = flat_pool_parse_i64(raw)
+    if raw != "{value}":
+        r.reject_malformed("integer")
+        return 0
+    value
+
+fn _hc_dec_rep_bool_field(mut r: FlatPoolReader, owner_field: text) -> bool:
+    val raw = r.next()
+    if not r.ok:
+        return false
+    if raw == "N":
+        r.reject_malformed("nil_in_non_optional_scalar:" + owner_field)
+        return false
+    if raw != "0" and raw != "1":
+        r.reject_malformed("boolean")
+        return false
+    val decoded = r.decode_nullable_bool(raw)
+    if not r.ok:
+        return false
+    match decoded:
+        case Some(value): value
+        case None:
+            r.reject_malformed("nil_in_non_optional_scalar:" + owner_field)
+            false
+
+fn _hc_enc_rep_text_list(mut w: HirCodecWriter, items: [text]):
+    if not w.ok: return
+    w.put_i64(items.len())
+    if not w.ok: return
+    for item in items:
+        if not w.charge_work(1): return
+        w.put_text(item)
+        if not w.ok: return
+
+fn _hc_dec_rep_text_list(mut r: FlatPoolReader) -> [text]:
+    var items: [text] = []
+    val n = r.next_len()
+    if not r.ok: return items
+    var i: i64 = 0
+    while i < n:
+        if not r.charge_work(1): return items
+        val item = _hc_dec_rep_text(r)
+        if not r.ok: return items
+        items.push(item)
+        i = i + 1
+    items
+
+fn _hc_enc_rep_span(mut w: HirCodecWriter, span: Span, owner_field: text):
+    if not w.ok: return
+    w.put_i64_field(span.start, owner_field + ".start")
+    if not w.ok: return
+    w.put_i64_field(span.end, owner_field + ".end")
+    if not w.ok: return
+    w.put_i64_field(span.line, owner_field + ".line")
+    if not w.ok: return
+    w.put_i64_field(span.col, owner_field + ".col")
+    if not w.ok: return
+    w.put_text(span.file)
+    if not w.ok: return
+    w.put_i64_field(span.length, owner_field + ".length")
+
+fn _hc_dec_rep_span(mut r: FlatPoolReader, owner_field: text) -> Span?:
+    val start = _hc_dec_rep_i64_field(r, owner_field + ".start")
+    if not r.ok: return None
+    val end = _hc_dec_rep_i64_field(r, owner_field + ".end")
+    if not r.ok: return None
+    val line = _hc_dec_rep_i64_field(r, owner_field + ".line")
+    if not r.ok: return None
+    val col = _hc_dec_rep_i64_field(r, owner_field + ".col")
+    if not r.ok: return None
+    val file = _hc_dec_rep_text(r)
+    if not r.ok: return None
+    val length = _hc_dec_rep_i64_field(r, owner_field + ".length")
+    if not r.ok: return None
+    Some(Span(start: start, end: end, line: line, col: col, file: file, length: length))
+
+fn _hc_enc_rep_span_list(mut w: HirCodecWriter, spans: [Span], owner_field: text):
+    if not w.ok: return
+    w.put_i64(spans.len())
+    if not w.ok: return
+    for span in spans:
+        if not w.charge_work(1): return
+        _hc_enc_rep_span(w, span, owner_field)
+        if not w.ok: return
+
+fn _hc_dec_rep_span_list(mut r: FlatPoolReader, owner_field: text) -> [Span]:
+    var spans: [Span] = []
+    val n = r.next_len()
+    if not r.ok: return spans
+    var i: i64 = 0
+    while i < n:
+        if not r.charge_work(1): return spans
+        match _hc_dec_rep_span(r, owner_field):
+            case Some(span): spans.push(span)
+            case None: return spans
+        i = i + 1
+    spans
+
 fn hc_enc_opaque_representation_declaration_v1(mut w: HirCodecWriter, value: RepresentationDeclarationV1):
-    w.reject("E-MC-REP-004: representation metadata transport is unsupported")
+    if not w.enter_node(): return
+    _hc_enc_opaque_representation_declaration_v1_body(w, value)
+    w.leave_node()
+
+fn _hc_enc_opaque_representation_declaration_v1_body(mut w: HirCodecWriter, value: RepresentationDeclarationV1):
+    if not w.ok: return
+    w.put_i64(0)
+    if not w.ok: return
+    val components = value.components
+    w.put_text(components.package)
+    if not w.ok: return
+    w.put_text(components.module_path)
+    if not w.ok: return
+    w.put_text(components.item_kind)
+    if not w.ok: return
+    w.put_text(components.owner_id)
+    if not w.ok: return
+    w.put_text(components.name)
+    if not w.ok: return
+    w.put_text(components.signature)
+    if not w.ok: return
+    w.put_text(value.declaration_id)
+    if not w.ok: return
+    w.put_i64_field(value.local_symbol_id, "RepresentationDeclarationV1.local_symbol_id")
+    if not w.ok: return
+    _hc_enc_rep_span(w, value.declaration_span, "RepresentationDeclarationV1.declaration_span")
+    if not w.ok: return
+    _hc_enc_rep_span(w, value.attribute_span, "RepresentationDeclarationV1.attribute_span")
+    if not w.ok: return
+    _hc_enc_rep_span_list(w, value.owned_intervals, "RepresentationDeclarationV1.owned_intervals")
+    if not w.ok: return
+    w.put_text(value.source_digest)
+    if not w.ok: return
+    match value.manifest:
+        case None:
+            w.put_i64(0)
+            if not w.ok: return
+        case Some(manifest):
+            w.put_i64(1)
+            if not w.ok: return
+            w.put_i64_field(manifest.schema_version, "RepresentationManifestV1.schema_version")
+            if not w.ok: return
+            w.put_text(manifest.kind)
+            if not w.ok: return
+            w.put_text(manifest.reason)
+            if not w.ok: return
+            _hc_enc_rep_text_list(w, manifest.reviewers)
+            if not w.ok: return
+            _hc_enc_rep_text_list(w, manifest.capabilities)
+            if not w.ok: return
+    _hc_enc_rep_text_list(w, value.metadata_errors)
+    if not w.ok: return
+    _hc_enc_rep_text_list(w, value.region_capabilities)
+    if not w.ok: return
+    w.put_bool_field(value.requires_manifest, "RepresentationDeclarationV1.requires_manifest")
 
 fn hc_dec_opaque_representation_declaration_v1(mut r: FlatPoolReader) -> RepresentationDeclarationV1?:
-    r.reject_malformed("E-MC-REP-004: unsupported representation metadata carrier")
-    None
+    if not r.enter_node():
+        return None
+    defer r.leave_node()
+    val tag = hc_read_tag(r)
+    if not r.ok:
+        return None
+    if tag != 0:
+        hc_decode_reject(r)
+        return None
+    val pkg = _hc_dec_rep_text(r)
+    if not r.ok: return None
+    val module_path = _hc_dec_rep_text(r)
+    if not r.ok: return None
+    val item_kind = _hc_dec_rep_text(r)
+    if not r.ok: return None
+    val owner_id = _hc_dec_rep_text(r)
+    if not r.ok: return None
+    val name = _hc_dec_rep_text(r)
+    if not r.ok: return None
+    val signature = _hc_dec_rep_text(r)
+    if not r.ok: return None
+    val components = SymbolComponents(
+        package: pkg, module_path: module_path, item_kind: item_kind,
+        owner_id: owner_id, name: name, signature: signature)
+    val declaration_id = _hc_dec_rep_text(r)
+    if not r.ok: return None
+    val local_symbol_id = _hc_dec_rep_i64_field(r, "RepresentationDeclarationV1.local_symbol_id")
+    if not r.ok: return None
+    val declaration_span_opt = _hc_dec_rep_span(r, "RepresentationDeclarationV1.declaration_span")
+    if not r.ok or declaration_span_opt.is_none(): return None
+    val attribute_span_opt = _hc_dec_rep_span(r, "RepresentationDeclarationV1.attribute_span")
+    if not r.ok or attribute_span_opt.is_none(): return None
+    val owned_intervals = _hc_dec_rep_span_list(r, "RepresentationDeclarationV1.owned_intervals")
+    if not r.ok: return None
+    val source_digest = _hc_dec_rep_text(r)
+    if not r.ok: return None
+    val manifest_tag = hc_read_tag(r)
+    if not r.ok: return None
+    var manifest: RepresentationManifestV1? = None
+    if manifest_tag == 0:
+        manifest = None
+    elif manifest_tag == 1:
+        val schema_version = _hc_dec_rep_i64_field(r, "RepresentationManifestV1.schema_version")
+        if not r.ok: return None
+        val kind = _hc_dec_rep_text(r)
+        if not r.ok: return None
+        val reason = _hc_dec_rep_text(r)
+        if not r.ok: return None
+        val reviewers = _hc_dec_rep_text_list(r)
+        if not r.ok: return None
+        val capabilities = _hc_dec_rep_text_list(r)
+        if not r.ok: return None
+        manifest = Some(RepresentationManifestV1(
+            schema_version: schema_version, kind: kind, reason: reason,
+            reviewers: reviewers, capabilities: capabilities))
+    else:
+        hc_decode_reject(r)
+        return None
+    val metadata_errors = _hc_dec_rep_text_list(r)
+    if not r.ok: return None
+    val region_capabilities = _hc_dec_rep_text_list(r)
+    if not r.ok: return None
+    val requires_manifest = _hc_dec_rep_bool_field(r, "RepresentationDeclarationV1.requires_manifest")
+    if not r.ok: return None
+    Some(RepresentationDeclarationV1(
+        components: components,
+        declaration_id: declaration_id,
+        local_symbol_id: local_symbol_id,
+        declaration_span: declaration_span_opt.unwrap(),
+        attribute_span: attribute_span_opt.unwrap(),
+        owned_intervals: owned_intervals,
+        source_digest: source_digest,
+        manifest: manifest,
+        metadata_errors: metadata_errors,
+        region_capabilities: region_capabilities,
+        requires_manifest: requires_manifest))
 
 fn hc_enc_opaque_expr(mut w: HirCodecWriter, value: Expr):
     w.reject("parser Expr inside a HIR type")
