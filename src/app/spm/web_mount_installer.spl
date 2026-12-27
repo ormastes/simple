@@ -1,0 +1,229 @@
+# reason: Web mount installer exposes port/TLS/prefix predicate fields and CLI option flags
+#![allow(primitive_api)]
+# Durable Web Server Site Mount Installer for SPM.
+#
+# Manages per-site SDN mount descriptors and `sites_index.sdn` under
+# `$SIMPLE_WEB_SITES_DIR` (default `~/.local/share/simple/web/sites`).
+#
+# Safety rules:
+# - Normalizes host + path prefix before conflict detection.
+# - Guards reserved administration and boot paths (`/management/`, `/boot/`).
+# - Refuses overwriting or removing a site owned by a different package.
+
+use app.spm.install_descriptor.{
+    SpmInstallDescriptor,
+    WebServerMountSpec,
+    validate_descriptor_id,
+    validate_web_mount_spec
+}
+use std.common.string_core.{str_to_lower}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_list, is_dir}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write_text_durable, file_exists, file_read}
+use std.nogc_sync_mut.io_runtime.{file_delete}
+
+pub val SPM_WEB_MOUNT_SCHEMA: text = "simple-spm-web-mount/1"
+
+@allow(primitive_api) # reason: tls_enabled mirrors SDN mount descriptor flag
+pub struct WebMountRecord:
+    schema: text
+    site_id: text
+    owner_pkg: text
+    host: text
+    path_prefix: text
+    mount_kind: text
+    upstream_port: i64
+    static_root: text
+    health_path: text
+    tls_enabled: bool
+
+pub fn default_web_sites_dir() -> text:
+    val override_dir = env_get("SIMPLE_WEB_SITES_DIR") ?? ""
+    if override_dir.trim() != "":
+        return override_dir.trim()
+    val home = env_get("HOME") ?? ""
+    if home.trim() != "":
+        return "{home.trim()}/.local/share/simple/web/sites"
+    "/tmp/simple-web-sites"
+
+fn _resolve_dir(sites_dir: text) -> text:
+    if sites_dir.trim() != "":
+        return sites_dir.trim()
+    default_web_sites_dir()
+
+pub fn normalize_mount_host(host: text) -> text:
+    str_to_lower(host.trim())
+
+pub fn normalize_mount_prefix(prefix: text) -> text:
+    var p = prefix.trim()
+    if p == "":
+        return "/"
+    if not p.starts_with("/"):
+        p = "/" + p
+    while p.contains("//"):
+        p = p.replace("//", "/")
+    if p.byte_len() > 1 and p.ends_with("/"):
+        p = p.substring(0, p.byte_len() - 1)
+    p
+
+pub fn is_reserved_mount_prefix(prefix: text) -> bool:
+    val norm = str_to_lower(normalize_mount_prefix(prefix))
+    norm == "/management" or norm.starts_with("/management/") or
+        norm == "/boot" or norm.starts_with("/boot/")
+
+fn _index_path(root: text) -> text:
+    "{root}/sites_index.sdn"
+
+fn _site_path(root: text, site_id: text) -> text:
+    "{root}/{site_id}.sdn"
+
+fn _parse_kv(content: text) -> Dict<text, text>:
+    var map: Dict<text, text> = {}
+    for raw in content.split("\n"):
+        val line = raw.trim()
+        if line == "" or line.starts_with("#"):
+            continue
+        val sep = line.find(":")
+        if sep > 0:
+            val k = line.substring(0, sep).trim()
+            var v = line.substring(sep + 1, line.byte_len()).trim()
+            if v.byte_len() >= 2 and v.starts_with("\"") and v.ends_with("\""):
+                v = v.substring(1, v.byte_len() - 1)
+            map[k] = v
+    map
+
+fn _parse_bool(raw: text) -> bool:
+    val v = str_to_lower(raw.trim())
+    v == "true" or v == "1" or v == "yes"
+
+fn _encode_record(rec: WebMountRecord) -> text:
+    var lines: [text] = [
+        "schema: \"{rec.schema}\"",
+        "site_id: \"{rec.site_id}\"",
+        "owner_pkg: \"{rec.owner_pkg}\"",
+        "host: \"{rec.host}\"",
+        "path_prefix: \"{rec.path_prefix}\"",
+        "mount_kind: \"{rec.mount_kind}\"",
+        "upstream_port: {rec.upstream_port}",
+        "static_root: \"{rec.static_root}\"",
+        "health_path: \"{rec.health_path}\"",
+        "tls_enabled: {rec.tls_enabled}"
+    ]
+    lines.join("\n") + "\n"
+
+fn _decode_record(content: text) -> Result<WebMountRecord, text>:
+    val kv = _parse_kv(content)
+    val site_id = if kv.contains_key("site_id"): kv["site_id"] else: ""
+    if site_id == "":
+        return Err("Malformed web mount descriptor: missing site_id")
+    val port = if kv.contains_key("upstream_port"): kv["upstream_port"].to_int() ?? 0 else: 0
+    Ok(WebMountRecord(
+        schema: if kv.contains_key("schema"): kv["schema"] else: SPM_WEB_MOUNT_SCHEMA,
+        site_id: site_id,
+        owner_pkg: if kv.contains_key("owner_pkg"): kv["owner_pkg"] else: "",
+        host: normalize_mount_host(if kv.contains_key("host"): kv["host"] else: "localhost"),
+        path_prefix: normalize_mount_prefix(if kv.contains_key("path_prefix"): kv["path_prefix"] else: "/"),
+        mount_kind: str_to_lower(if kv.contains_key("mount_kind"): kv["mount_kind"] else: "static"),
+        upstream_port: port,
+        static_root: if kv.contains_key("static_root"): kv["static_root"] else: "",
+        health_path: if kv.contains_key("health_path"): kv["health_path"] else: "/health",
+        tls_enabled: if kv.contains_key("tls_enabled"): _parse_bool(kv["tls_enabled"]) else: false
+    ))
+
+fn _rebuild_index(root: text) -> Result<(), text>:
+    var lines: [text] = [
+        "# Durable web server mount index",
+        "schema: simple-spm-web-sites-index/1",
+        "sites |site_id, owner_pkg, host, path_prefix, mount_kind, upstream_port, static_root, health_path, tls_enabled|"
+    ]
+    for rec in web_mount_list(root):
+        lines.push("    {rec.site_id}, {rec.owner_pkg}, {rec.host}, {rec.path_prefix}, {rec.mount_kind}, {rec.upstream_port}, \"{rec.static_root}\", {rec.health_path}, {rec.tls_enabled}")
+    file_atomic_write_text_durable(_index_path(root), lines.join("\n") + "\n")?
+    Ok(())
+
+pub fn web_mount_list(sites_dir: text) -> [WebMountRecord]:
+    val root = _resolve_dir(sites_dir)
+    var out: [WebMountRecord] = []
+    if not is_dir(root):
+        return out
+    var entries = dir_list(root)
+    entries.sort()
+    for name in entries:
+        if not name.ends_with(".sdn") or name == "sites_index.sdn":
+            continue
+        match _decode_record(file_read("{root}/{name}")):
+            case Ok(rec): out.push(rec)
+            case Err(_): pass_dn
+    out
+
+pub fn web_mount_find(sites_dir: text, site_id: text) -> WebMountRecord?:
+    val root = _resolve_dir(sites_dir)
+    val path = _site_path(root, site_id.trim())
+    if not file_exists(path):
+        return None
+    match _decode_record(file_read(path)):
+        case Ok(rec): Some(rec)
+        case Err(_): None
+
+pub fn web_mount_install(
+    sites_dir: text,
+    desc: SpmInstallDescriptor,
+    owner_pkg: text
+) -> Result<WebMountRecord, text>:
+    if not desc.has_web_server:
+        return Err("Package '{desc.pkg_id}' does not declare a web_server mount specification")
+    validate_web_mount_spec(desc.web_server)?
+    val owner = validate_descriptor_id(owner_pkg, "owner_pkg")?
+    val norm_host = normalize_mount_host(desc.web_server.host)
+    val norm_prefix = normalize_mount_prefix(desc.web_server.path_prefix)
+    if is_reserved_mount_prefix(norm_prefix):
+        return Err("Refusing web mount on reserved path prefix '{norm_prefix}' (/management/ and /boot/ are reserved)")
+
+    val root = _resolve_dir(sites_dir)
+    if not is_dir(root) and not dir_create_all(root):
+        return Err("Failed to create web sites directory: {root}")
+
+    for existing in web_mount_list(root):
+        if existing.site_id == desc.web_server.site_id:
+            if existing.owner_pkg != "" and existing.owner_pkg != owner:
+                return Err("Web site '{existing.site_id}' is owned by foreign package '{existing.owner_pkg}'")
+        elif existing.host == norm_host and existing.path_prefix == norm_prefix:
+            return Err("Route conflict on {norm_host}{norm_prefix}: already claimed by site '{existing.site_id}'")
+
+    val rec = WebMountRecord(
+        schema: SPM_WEB_MOUNT_SCHEMA,
+        site_id: desc.web_server.site_id,
+        owner_pkg: owner,
+        host: norm_host,
+        path_prefix: norm_prefix,
+        mount_kind: str_to_lower(desc.web_server.mount_kind.trim()),
+        upstream_port: desc.web_server.upstream_port,
+        static_root: desc.web_server.static_root,
+        health_path: desc.web_server.health_path,
+        tls_enabled: desc.web_server.tls_enabled
+    )
+    file_atomic_write_text_durable(_site_path(root, rec.site_id), _encode_record(rec))?
+    _rebuild_index(root)?
+    Ok(rec)
+
+pub fn web_mount_uninstall(
+    sites_dir: text,
+    site_id: text,
+    owner_pkg: text
+) -> Result<bool, text>:
+    val clean_site = validate_descriptor_id(site_id, "site_id")?
+    val owner = validate_descriptor_id(owner_pkg, "owner_pkg")?
+    val root = _resolve_dir(sites_dir)
+    val path = _site_path(root, clean_site)
+    if not file_exists(path):
+        return Ok(false)
+    val existing = _decode_record(file_read(path))?
+    if existing.owner_pkg != owner:
+        return Err("Web site '{clean_site}' is owned by foreign package '{existing.owner_pkg}'; refusing removal")
+    file_delete(path)
+    _rebuild_index(root)?
+    Ok(true)
+
+export SPM_WEB_MOUNT_SCHEMA, WebMountRecord
+export default_web_sites_dir, normalize_mount_host, normalize_mount_prefix, is_reserved_mount_prefix
+export web_mount_list, web_mount_find, web_mount_install, web_mount_uninstall

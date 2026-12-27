@@ -1,0 +1,410 @@
+# reason: CLI command handlers return POSIX exit code i64 and accept --json bool flag
+#![allow(primitive_api)]
+# SPM Store, AppStore, Daemon/Service, and Web Mount CLI commands.
+#
+# Subcommands:
+#   spm store <init|install|list|status|verify|rollback|gc|recover|uninstall> [args]
+#   spm appstore <list|search|info> [args]
+#   spm service|daemon <list|status|register|deregister|render> [args]
+#   spm web <list|mount|unmount> [args]
+
+use app.spm.appstore_registry.{
+    appstore_catalog_json,
+    appstore_catalog_sdn,
+    appstore_get,
+    appstore_package_json,
+    appstore_search
+}
+use app.spm.install_descriptor.{
+    descriptor_to_json_value,
+    encode_install_descriptor_sdn,
+    install_kind_to_text
+}
+use app.spm.prerelease_policy.{SpmPrereleaseModeV1, parse_prerelease_cli_override_v1}
+use app.spm.service_installer.{
+    default_services_dir,
+    render_freebsd_rc_script,
+    render_launchd_plist,
+    render_simpleos_service_sdn,
+    render_systemd_unit,
+    service_deregister,
+    service_list,
+    service_register,
+    service_status
+}
+use app.spm.store_manager.{
+    default_store_dir,
+    store_gc,
+    store_info,
+    store_init,
+    store_install_from_source,
+    store_list_installed,
+    store_receipt_to_json,
+    store_receipt_to_sdn,
+    store_recover,
+    store_rollback,
+    store_status,
+    store_uninstall,
+    store_verify
+}
+use app.spm.web_mount_installer.{
+    default_web_sites_dir,
+    web_mount_install,
+    web_mount_list,
+    web_mount_uninstall
+}
+use std.common.json.value.{JsonValue, json_value_object_from, json_value_serialize}
+use std.log.{error}
+
+fn _extract_flag_value(args: [text], prefix: text) -> text:
+    for a in args:
+        if a.starts_with(prefix):
+            return a.substring(prefix.byte_len())
+    ""
+
+fn _has_flag(args: [text], flag: text) -> bool:
+    for a in args:
+        if a == flag:
+            return true
+    false
+
+fn _first_positional(args: [text], skip_index: i64) -> text:
+    var idx = 0
+    for a in args:
+        if a.starts_with("-"):
+            continue
+        if idx == skip_index:
+            return a
+        idx = idx + 1
+    ""
+
+pub fn cmd_store(args: [text], as_json: bool = false) -> i64:
+    if args.len() == 0 or _has_flag(args, "--help") or _has_flag(args, "-h"):
+        print "Usage: spm store <init|install|list|status|verify|rollback|gc|recover|uninstall> [pkg] [--store-dir=DIR] [--gen=ID] [--daemon] [--web-mount] [--keep-data]"
+        return 0
+    val sub = args[0]
+    val rest = args[1:]
+    val store_dir = if _extract_flag_value(rest, "--store-dir=") != "": _extract_flag_value(rest, "--store-dir=") else: default_store_dir()
+    val pkg_id = _first_positional(rest, 0)
+
+    match sub:
+        case "init":
+            match store_init(store_dir):
+                case Ok(root):
+                    if as_json:
+                        print json_value_serialize(json_value_object_from([("status", JsonValue.Str("ok")), ("store_dir", JsonValue.Str(root))]))
+                    else:
+                        print "store_dir: {root}\nstatus: ok"
+                    0
+                case Err(msg):
+                    error("spm store", msg)
+                    1
+        case "install":
+            if pkg_id == "":
+                error("spm store", "Missing package id")
+                return 1
+            val gen_id = if _extract_flag_value(rest, "--gen=") != "": _extract_flag_value(rest, "--gen=") else: "gen-1"
+            match store_info(store_dir, pkg_id):
+                case None:
+                    error("spm store", "Unknown package '{pkg_id}' in catalog")
+                    1
+                case Some(desc):
+                    match store_install_from_source(store_dir, desc, gen_id):
+                        case Err(msg):
+                            error("spm store", msg)
+                            1
+                        case Ok(receipt):
+                            if _has_flag(rest, "--daemon") and desc.has_daemon:
+                                val bin = "{store_dir}/packages/{desc.pkg_id}/generations/{receipt.generation}/files/{desc.entry_path}"
+                                match service_register("", desc, bin, desc.pkg_id):
+                                    case Ok(_): pass_dn
+                                    case Err(smsg):
+                                        error("spm store", smsg)
+                                        return 1
+                            if _has_flag(rest, "--web-mount") and desc.has_web_server:
+                                match web_mount_install("", desc, desc.pkg_id):
+                                    case Ok(_): pass_dn
+                                    case Err(wmsg):
+                                        error("spm store", wmsg)
+                                        return 1
+                            if as_json:
+                                print json_value_serialize(store_receipt_to_json(receipt))
+                            else:
+                                print store_receipt_to_sdn(receipt)
+                            0
+        case "list":
+            val items = store_list_installed(store_dir)
+            if as_json:
+                var arr: [JsonValue] = []
+                for s in items:
+                    arr.push(json_value_object_from([
+                        ("pkg_id", JsonValue.Str(s.pkg_id)),
+                        ("version", JsonValue.Str(s.version)),
+                        ("kind", JsonValue.Str(s.kind)),
+                        ("generation", JsonValue.Str(s.generation)),
+                        ("verified", JsonValue.Bool(s.verified))
+                    ]))
+                print json_value_serialize(json_value_object_from([("packages", JsonValue.Array(arr)), ("total", JsonValue.Int(items.len()))]))
+            else:
+                print "packages |pkg_id, version, kind, generation, verified|"
+                for s in items:
+                    print "    {s.pkg_id}, {s.version}, {s.kind}, {s.generation}, {s.verified}"
+            0
+        case "status":
+            if pkg_id == "":
+                error("spm store", "Missing package id")
+                return 1
+            val s = store_status(store_dir, pkg_id)
+            if as_json:
+                print json_value_serialize(json_value_object_from([
+                    ("pkg_id", JsonValue.Str(s.pkg_id)),
+                    ("installed", JsonValue.Bool(s.installed)),
+                    ("version", JsonValue.Str(s.version)),
+                    ("generation", JsonValue.Str(s.generation)),
+                    ("previous", JsonValue.Str(s.previous)),
+                    ("checksum", JsonValue.Str(s.checksum)),
+                    ("verified", JsonValue.Bool(s.verified)),
+                    ("detail", JsonValue.Str(s.detail))
+                ]))
+            else:
+                print "pkg_id: {s.pkg_id}\ninstalled: {s.installed}\nversion: {s.version}\ngeneration: {s.generation}\nverified: {s.verified}\ndetail: {s.detail}"
+            if s.installed and s.verified: 0 else: 1
+        case "verify":
+            if pkg_id == "":
+                error("spm store", "Missing package id")
+                return 1
+            match store_verify(store_dir, pkg_id):
+                case Ok(ptr):
+                    print "pkg_id: {pkg_id}\ngeneration: {ptr.generation}\nchecksum: {ptr.checksum}\nverified: true"
+                    0
+                case Err(msg):
+                    error("spm store", msg)
+                    1
+        case "rollback":
+            if pkg_id == "":
+                error("spm store", "Missing package id")
+                return 1
+            match store_rollback(store_dir, pkg_id):
+                case Ok(gen):
+                    print "pkg_id: {pkg_id}\nrolled_back_to: {gen}"
+                    0
+                case Err(msg):
+                    error("spm store", msg)
+                    1
+        case "gc":
+            if pkg_id == "":
+                error("spm store", "Missing package id")
+                return 1
+            match store_gc(store_dir, pkg_id):
+                case Ok(reclaimed):
+                    print "pkg_id: {pkg_id}\nreclaimed_count: {reclaimed.len()}"
+                    0
+                case Err(msg):
+                    error("spm store", msg)
+                    1
+        case "recover":
+            if pkg_id == "":
+                error("spm store", "Missing package id")
+                return 1
+            match store_recover(store_dir, pkg_id):
+                case Ok(_):
+                    print "pkg_id: {pkg_id}\nrecovery: ok"
+                    0
+                case Err(msg):
+                    error("spm store", msg)
+                    1
+        case "uninstall":
+            if pkg_id == "":
+                error("spm store", "Missing package id")
+                return 1
+            val keep_data = _has_flag(rest, "--keep-data")
+            match store_uninstall(store_dir, pkg_id, keep_data):
+                case Ok(_):
+                    print "pkg_id: {pkg_id}\nuninstalled: true\nkeep_data: {keep_data}"
+                    0
+                case Err(msg):
+                    error("spm store", msg)
+                    1
+        case _:
+            error("spm store", "Unknown store subcommand '{sub}'")
+            1
+
+pub fn cmd_appstore(args: [text], as_json: bool = false) -> i64:
+    val sub = if args.len() > 0: args[0] else: "list"
+    val rest = if args.len() > 0: args[1:] else: []
+    if sub == "--help" or sub == "-h":
+        print "Usage: spm appstore <list|search|info> [query|pkg] [--kind=KIND] [--category=CAT] [--store-dir=DIR] [--beta|--rc|--prerelease]"
+        return 0
+    val store_dir = if _extract_flag_value(rest, "--store-dir=") != "": _extract_flag_value(rest, "--store-dir=") else: default_store_dir()
+    val kind_filter = _extract_flag_value(rest, "--kind=")
+    val category_filter = _extract_flag_value(rest, "--category=")
+    val parsed_pre = parse_prerelease_cli_override_v1(rest)
+    var pre_mode = SpmPrereleaseModeV1.Allow
+    match parsed_pre:
+        case Ok(pair):
+            if pair.0 != SpmPrereleaseModeV1.Inherit:
+                pre_mode = pair.0
+        case Err(msg):
+            error("spm appstore", msg)
+            return 1
+    match sub:
+        case "info":
+            val pkg = _first_positional(rest, 0)
+            match appstore_get(store_dir, pkg):
+                case Some(desc):
+                    if as_json:
+                        print appstore_package_json(desc)
+                    else:
+                        print encode_install_descriptor_sdn(desc)
+                    0
+                case None:
+                    error("spm appstore", "Package '{pkg}' not found in AppStore catalog")
+                    1
+        case "list" | "search":
+            val query = if sub == "search": _first_positional(rest, 0) else: ""
+            val page = appstore_search(store_dir, query, kind_filter, category_filter, pre_mode, 1, 100)
+            if as_json:
+                print appstore_catalog_json(page)
+            else:
+                print appstore_catalog_sdn(page)
+            0
+        case _:
+            error("spm appstore", "Unknown appstore subcommand '{sub}'")
+            1
+
+pub fn cmd_service(args: [text], as_json: bool = false) -> i64:
+    if args.len() == 0 or _has_flag(args, "--help") or _has_flag(args, "-h"):
+        print "Usage: spm service <list|status|register|deregister|render> [name] [--services-dir=DIR] [--target=systemd|launchd|freebsd|simpleos]"
+        return 0
+    val sub = args[0]
+    val rest = args[1:]
+    val services_dir = if _extract_flag_value(rest, "--services-dir=") != "": _extract_flag_value(rest, "--services-dir=") else: default_services_dir()
+    val name = _first_positional(rest, 0)
+    match sub:
+        case "list":
+            val regs = service_list(services_dir)
+            if as_json:
+                var arr: [JsonValue] = []
+                for r in regs:
+                    arr.push(json_value_object_from([
+                        ("service_name", JsonValue.Str(r.service_name)),
+                        ("owner_pkg", JsonValue.Str(r.owner_pkg)),
+                        ("start_policy", JsonValue.Str(r.start_policy))
+                    ]))
+                print json_value_serialize(json_value_object_from([("services", JsonValue.Array(arr)), ("total", JsonValue.Int(regs.len()))]))
+            else:
+                print "services |service_name, owner_pkg, start_policy, binary_path|"
+                for r in regs:
+                    print "    {r.service_name}, {r.owner_pkg}, {r.start_policy}, \"{r.binary_path}\""
+            0
+        case "status":
+            match service_status(services_dir, name):
+                case Some(r):
+                    print "service_name: {r.service_name}\nowner_pkg: {r.owner_pkg}\nstart_policy: {r.start_policy}\nbinary_path: {r.binary_path}"
+                    0
+                case None:
+                    error("spm service", "Service '{name}' not registered")
+                    1
+        case "register":
+            val binary = _extract_flag_value(rest, "--binary=")
+            match store_info("", name):
+                case None:
+                    error("spm service", "Unknown package '{name}'")
+                    1
+                case Some(desc):
+                    val eff_bin = if binary != "": binary else: desc.entry_path
+                    match service_register(services_dir, desc, eff_bin, desc.pkg_id):
+                        case Ok(reg):
+                            print "registered: {reg.service_name}\nowner_pkg: {reg.owner_pkg}"
+                            0
+                        case Err(msg):
+                            error("spm service", msg)
+                            1
+        case "deregister":
+            val owner = if _extract_flag_value(rest, "--owner=") != "": _extract_flag_value(rest, "--owner=") else: name
+            match service_deregister(services_dir, name, owner):
+                case Ok(removed):
+                    print "service_name: {name}\nremoved: {removed}"
+                    0
+                case Err(msg):
+                    error("spm service", msg)
+                    1
+        case "render":
+            val target = if _extract_flag_value(rest, "--target=") != "": _extract_flag_value(rest, "--target=") else: "systemd"
+            match store_info("", name):
+                case None:
+                    error("spm service", "Unknown package '{name}'")
+                    1
+                case Some(desc):
+                    if not desc.has_daemon:
+                        error("spm service", "Package '{name}' does not declare a daemon spec")
+                        return 1
+                    val state_dir = "{services_dir}/state/{desc.daemon.service_name}"
+                    if target == "launchd":
+                        print render_launchd_plist(desc, desc.entry_path, state_dir)
+                    elif target == "freebsd":
+                        print render_freebsd_rc_script(desc, desc.entry_path, state_dir)
+                    elif target == "simpleos":
+                        print render_simpleos_service_sdn(desc, desc.entry_path, state_dir)
+                    else:
+                        print render_systemd_unit(desc, desc.entry_path, state_dir)
+                    0
+        case _:
+            error("spm service", "Unknown service subcommand '{sub}'")
+            1
+
+pub fn cmd_web(args: [text], as_json: bool = false) -> i64:
+    if args.len() == 0 or _has_flag(args, "--help") or _has_flag(args, "-h"):
+        print "Usage: spm web <list|mount|unmount> [pkg|site_id] [--sites-dir=DIR]"
+        return 0
+    val sub = args[0]
+    val rest = args[1:]
+    val sites_dir = if _extract_flag_value(rest, "--sites-dir=") != "": _extract_flag_value(rest, "--sites-dir=") else: default_web_sites_dir()
+    val target = _first_positional(rest, 0)
+    match sub:
+        case "list":
+            val mounts = web_mount_list(sites_dir)
+            if as_json:
+                var arr: [JsonValue] = []
+                for m in mounts:
+                    arr.push(json_value_object_from([
+                        ("site_id", JsonValue.Str(m.site_id)),
+                        ("owner_pkg", JsonValue.Str(m.owner_pkg)),
+                        ("host", JsonValue.Str(m.host)),
+                        ("path_prefix", JsonValue.Str(m.path_prefix)),
+                        ("mount_kind", JsonValue.Str(m.mount_kind)),
+                        ("upstream_port", JsonValue.Int(m.upstream_port))
+                    ]))
+                print json_value_serialize(json_value_object_from([("sites", JsonValue.Array(arr)), ("total", JsonValue.Int(mounts.len()))]))
+            else:
+                print "sites |site_id, owner_pkg, host, path_prefix, mount_kind, upstream_port|"
+                for m in mounts:
+                    print "    {m.site_id}, {m.owner_pkg}, {m.host}, {m.path_prefix}, {m.mount_kind}, {m.upstream_port}"
+            0
+        case "mount":
+            match store_info("", target):
+                case None:
+                    error("spm web", "Unknown package '{target}'")
+                    1
+                case Some(desc):
+                    match web_mount_install(sites_dir, desc, desc.pkg_id):
+                        case Ok(rec):
+                            print "mounted: {rec.site_id}\nroute: {rec.host}{rec.path_prefix}"
+                            0
+                        case Err(msg):
+                            error("spm web", msg)
+                            1
+        case "unmount":
+            val owner = if _extract_flag_value(rest, "--owner=") != "": _extract_flag_value(rest, "--owner=") else: target
+            match web_mount_uninstall(sites_dir, target, owner):
+                case Ok(removed):
+                    print "site_id: {target}\nremoved: {removed}"
+                    0
+                case Err(msg):
+                    error("spm web", msg)
+                    1
+        case _:
+            error("spm web", "Unknown web subcommand '{sub}'")
+            1
+
+export cmd_store, cmd_appstore, cmd_service, cmd_web

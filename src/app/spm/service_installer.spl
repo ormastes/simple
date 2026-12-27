@@ -1,0 +1,298 @@
+# reason: Service installer exposes registration flags, ports, and daemon_base timeout fields
+#![allow(primitive_api)]
+# Portable Daemon/Service Installer for SPM.
+#
+# Registers and removes user/system daemon descriptors under
+# `$SIMPLE_SERVICES_DIR` (default `~/.local/share/simple/services`), aligned
+# with `std.nogc_sync_mut.service.daemon_base` (pid_path, socket_path,
+# max_hold_ms).
+#
+# Safety rule:
+# - Never overwrites or removes a foreign service registration of the same name.
+# - Renders portable systemd (.service), launchd (.plist), FreeBSD rc.d, and
+#   SimpleOS (.sdn) units without executing shell scripts or mutating host init.
+
+use app.spm.install_descriptor.{
+    DaemonInstallSpec,
+    SpmInstallDescriptor,
+    validate_daemon_spec,
+    validate_descriptor_id
+}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_list, is_dir}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write_text_durable, file_exists, file_read}
+use std.nogc_sync_mut.io_runtime.{file_delete}
+use std.nogc_sync_mut.service.daemon_base.{DaemonConfig, daemon_config_new}
+
+pub val SPM_SERVICE_SCHEMA: text = "simple-spm-service/1"
+
+pub struct ServiceRegistration:
+    schema: text
+    service_name: text
+    owner_pkg: text
+    binary_path: text
+    args: [text]
+    health_probe: text
+    stop_timeout_ms: i64
+    start_policy: text
+    pid_path: text
+    socket_path: text
+    state_dir: text
+
+pub fn default_services_dir() -> text:
+    val override_dir = env_get("SIMPLE_SERVICES_DIR") ?? ""
+    if override_dir.trim() != "":
+        return override_dir.trim()
+    val home = env_get("HOME") ?? ""
+    if home.trim() != "":
+        return "{home.trim()}/.local/share/simple/services"
+    "/tmp/simple-services"
+
+fn _resolve_dir(services_dir: text) -> text:
+    if services_dir.trim() != "":
+        return services_dir.trim()
+    default_services_dir()
+
+fn _reg_path(root: text, service_name: text) -> text:
+    "{root}/{service_name}.sdn"
+
+fn _parse_kv(content: text) -> Dict<text, text>:
+    var map: Dict<text, text> = {}
+    for raw in content.split("\n"):
+        val line = raw.trim()
+        if line == "" or line.starts_with("#"):
+            continue
+        val sep = line.find(":")
+        if sep > 0:
+            val k = line.substring(0, sep).trim()
+            var v = line.substring(sep + 1, line.byte_len()).trim()
+            if v.byte_len() >= 2 and v.starts_with("\"") and v.ends_with("\""):
+                v = v.substring(1, v.byte_len() - 1)
+            map[k] = v
+    map
+
+fn _parse_args_csv(raw: text) -> [text]:
+    val s = raw.trim()
+    if s == "":
+        return []
+    var out: [text] = []
+    for part in s.split(" "):
+        if part.trim() != "":
+            out.push(part.trim())
+    out
+
+fn _encode_registration(reg: ServiceRegistration) -> text:
+    var lines: [text] = [
+        "schema: \"{reg.schema}\"",
+        "service_name: \"{reg.service_name}\"",
+        "owner_pkg: \"{reg.owner_pkg}\"",
+        "binary_path: \"{reg.binary_path}\"",
+        "args: \"{reg.args.join(\" \")}\"",
+        "health_probe: \"{reg.health_probe}\"",
+        "stop_timeout_ms: {reg.stop_timeout_ms}",
+        "start_policy: \"{reg.start_policy}\"",
+        "pid_path: \"{reg.pid_path}\"",
+        "socket_path: \"{reg.socket_path}\"",
+        "state_dir: \"{reg.state_dir}\""
+    ]
+    lines.join("\n") + "\n"
+
+fn _decode_registration(content: text) -> Result<ServiceRegistration, text>:
+    val kv = _parse_kv(content)
+    val sname = if kv.contains_key("service_name"): kv["service_name"] else: ""
+    if sname == "":
+        return Err("Malformed service registration: missing service_name")
+    val owner = if kv.contains_key("owner_pkg"): kv["owner_pkg"] else: ""
+    val timeout_ms = if kv.contains_key("stop_timeout_ms"): kv["stop_timeout_ms"].to_int() ?? 10000 else: 10000
+    Ok(ServiceRegistration(
+        schema: if kv.contains_key("schema"): kv["schema"] else: SPM_SERVICE_SCHEMA,
+        service_name: sname,
+        owner_pkg: owner,
+        binary_path: if kv.contains_key("binary_path"): kv["binary_path"] else: "",
+        args: if kv.contains_key("args"): _parse_args_csv(kv["args"]) else: [],
+        health_probe: if kv.contains_key("health_probe"): kv["health_probe"] else: "",
+        stop_timeout_ms: timeout_ms,
+        start_policy: if kv.contains_key("start_policy"): kv["start_policy"] else: "manual",
+        pid_path: if kv.contains_key("pid_path"): kv["pid_path"] else: "",
+        socket_path: if kv.contains_key("socket_path"): kv["socket_path"] else: "",
+        state_dir: if kv.contains_key("state_dir"): kv["state_dir"] else: ""
+    ))
+
+pub fn service_daemon_config(reg: ServiceRegistration) -> DaemonConfig:
+    daemon_config_new(reg.pid_path, reg.socket_path, reg.stop_timeout_ms)
+
+pub fn service_register(
+    services_dir: text,
+    desc: SpmInstallDescriptor,
+    binary_path: text,
+    owner_pkg: text
+) -> Result<ServiceRegistration, text>:
+    if not desc.has_daemon:
+        return Err("Package '{desc.pkg_id}' does not declare a daemon specification")
+    validate_daemon_spec(desc.daemon)?
+    val owner = validate_descriptor_id(owner_pkg, "owner_pkg")?
+    if binary_path.trim() == "":
+        return Err("Service binary_path cannot be empty")
+    val root = _resolve_dir(services_dir)
+    if not is_dir(root) and not dir_create_all(root):
+        return Err("Failed to create services directory: {root}")
+    val path = _reg_path(root, desc.daemon.service_name)
+    if file_exists(path):
+        match _decode_registration(file_read(path)):
+            case Ok(existing):
+                if existing.owner_pkg != "" and existing.owner_pkg != owner:
+                    return Err("Service '{desc.daemon.service_name}' is owned by foreign package '{existing.owner_pkg}'; refusing overwrite")
+            case Err(_):
+                return Err("Existing foreign or malformed service descriptor at '{path}'; refusing overwrite")
+    val state_dir = "{root}/state/{desc.daemon.service_name}"
+    val reg = ServiceRegistration(
+        schema: SPM_SERVICE_SCHEMA,
+        service_name: desc.daemon.service_name,
+        owner_pkg: owner,
+        binary_path: binary_path.trim(),
+        args: desc.daemon.args,
+        health_probe: desc.daemon.health_probe,
+        stop_timeout_ms: desc.daemon.stop_timeout_ms,
+        start_policy: desc.daemon.start_policy,
+        pid_path: "{state_dir}/{desc.daemon.service_name}.pid",
+        socket_path: "{state_dir}/{desc.daemon.service_name}.sock",
+        state_dir: state_dir
+    )
+    file_atomic_write_text_durable(path, _encode_registration(reg))?
+    Ok(reg)
+
+pub fn service_deregister(
+    services_dir: text,
+    service_name: text,
+    owner_pkg: text
+) -> Result<bool, text>:
+    val sname = validate_descriptor_id(service_name, "service_name")?
+    val owner = validate_descriptor_id(owner_pkg, "owner_pkg")?
+    val root = _resolve_dir(services_dir)
+    val path = _reg_path(root, sname)
+    if not file_exists(path):
+        return Ok(false)
+    val existing = _decode_registration(file_read(path))?
+    if existing.owner_pkg != owner:
+        return Err("Service '{sname}' is owned by foreign package '{existing.owner_pkg}'; refusing removal")
+    file_delete(path)
+    Ok(true)
+
+pub fn service_status(services_dir: text, service_name: text) -> ServiceRegistration?:
+    val root = _resolve_dir(services_dir)
+    val path = _reg_path(root, service_name.trim())
+    if not file_exists(path):
+        return None
+    match _decode_registration(file_read(path)):
+        case Ok(reg): Some(reg)
+        case Err(_): None
+
+pub fn service_list(services_dir: text) -> [ServiceRegistration]:
+    val root = _resolve_dir(services_dir)
+    var out: [ServiceRegistration] = []
+    if not is_dir(root):
+        return out
+    var entries = dir_list(root)
+    entries.sort()
+    for name in entries:
+        if not name.ends_with(".sdn"):
+            continue
+        match _decode_registration(file_read("{root}/{name}")):
+            case Ok(reg): out.push(reg)
+            case Err(_): pass_dn
+    out
+
+# ============================================================================
+# Portable Unit Renderers
+# ============================================================================
+
+fn _xml_escape(s: text) -> text:
+    var out = s.replace("&", "&amp;")
+    out = out.replace("<", "&lt;")
+    out = out.replace(">", "&gt;")
+    out = out.replace("\"", "&quot;")
+    out
+
+pub fn render_systemd_unit(desc: SpmInstallDescriptor, binary_path: text, state_dir: text) -> text:
+    val args_suffix = if desc.daemon.args.len() > 0: " " + desc.daemon.args.join(" ") else: ""
+    val timeout_secs = (desc.daemon.stop_timeout_ms + 999) / 1000
+    var lines: [text] = [
+        "[Unit]",
+        "Description={desc.appstore.display_name} ({desc.pkg_id} {desc.version})",
+        "After=network.target",
+        "",
+        "[Service]",
+        "Type=exec",
+        "ExecStart={binary_path}{args_suffix}",
+        "TimeoutStopSec={timeout_secs}",
+        "Restart=on-failure",
+        "RestartSec=2",
+        "WorkingDirectory={state_dir}",
+        "Environment=SIMPLE_SERVICE_NAME={desc.daemon.service_name}",
+        "",
+        "[Install]",
+        "WantedBy=default.target"
+    ]
+    lines.join("\n") + "\n"
+
+pub fn render_launchd_plist(desc: SpmInstallDescriptor, binary_path: text, state_dir: text) -> text:
+    var lines: [text] = [
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">",
+        "<plist version=\"1.0\">",
+        "<dict>",
+        "  <key>Label</key>",
+        "  <string>org.simple-lang.{_xml_escape(desc.daemon.service_name)}</string>",
+        "  <key>ProgramArguments</key>",
+        "  <array>",
+        "    <string>{_xml_escape(binary_path)}</string>"
+    ]
+    for arg in desc.daemon.args:
+        lines.push("    <string>{_xml_escape(arg)}</string>")
+    val run_at_load = if desc.daemon.start_policy == "on-boot" or desc.daemon.start_policy == "on-login": "true" else: "false"
+    lines.push("  </array>")
+    lines.push("  <key>WorkingDirectory</key>")
+    lines.push("  <string>{_xml_escape(state_dir)}</string>")
+    lines.push("  <key>RunAtLoad</key>")
+    lines.push("  <{run_at_load}/>")
+    lines.push("</dict>")
+    lines.push("</plist>")
+    lines.join("\n") + "\n"
+
+pub fn render_freebsd_rc_script(desc: SpmInstallDescriptor, binary_path: text, state_dir: text) -> text:
+    val rc_name = desc.daemon.service_name.replace("-", "_")
+    val args_str = desc.daemon.args.join(" ")
+    var lines: [text] = [
+        "#!/bin/sh",
+        "# PROVIDE: {rc_name}",
+        "# REQUIRE: NETWORKING",
+        "# KEYWORD: shutdown",
+        ". /etc/rc.subr",
+        "name=\"{rc_name}\"",
+        "rcvar=\"{rc_name}_enable\"",
+        "command=\"{binary_path}\"",
+        "command_args=\"{args_str}\"",
+        "pidfile=\"{state_dir}/{desc.daemon.service_name}.pid\"",
+        "load_rc_config $name",
+        "run_rc_command \"$1\""
+    ]
+    lines.join("\n") + "\n"
+
+pub fn render_simpleos_service_sdn(desc: SpmInstallDescriptor, binary_path: text, state_dir: text) -> text:
+    var lines: [text] = [
+        "schema: simpleos-service-manifest/1",
+        "service_name: \"{desc.daemon.service_name}\"",
+        "owner_pkg: \"{desc.pkg_id}\"",
+        "version: \"{desc.version}\"",
+        "binary_path: \"{binary_path}\"",
+        "state_dir: \"{state_dir}\"",
+        "start_policy: \"{desc.daemon.start_policy}\"",
+        "stop_timeout_ms: {desc.daemon.stop_timeout_ms}",
+        "health_probe: \"{desc.daemon.health_probe}\""
+    ]
+    lines.join("\n") + "\n"
+
+export SPM_SERVICE_SCHEMA, ServiceRegistration
+export default_services_dir, service_daemon_config
+export service_register, service_deregister, service_status, service_list
+export render_systemd_unit, render_launchd_plist, render_freebsd_rc_script, render_simpleos_service_sdn

@@ -1,0 +1,114 @@
+use std.spec.{describe, it, expect}
+use app.spm.install_descriptor.{
+    DaemonInstallSpec,
+    InstallPackageKind,
+    SPM_INSTALL_DESCRIPTOR_SCHEMA,
+    SpmInstallDescriptor,
+    WebServerMountSpec,
+    decode_install_descriptor_sdn,
+    descriptor_to_json_value,
+    encode_install_descriptor_sdn,
+    install_kind_from_text,
+    install_kind_to_text,
+    make_basic_descriptor,
+    validate_install_descriptor
+}
+use std.common.json.value.{json_value_serialize}
+
+fn _full_descriptor() -> SpmInstallDescriptor:
+    var d = make_basic_descriptor(
+        "demo-web-svc", "1.2.3", InstallPackageKind.WebServer,
+        "bin/demo-web", "src/app/demo_web", "stable",
+        "Demo Web Service", "Example hosted web service", "web",
+        ["web", "demo"], "https://github.com/ormastes/simple", "Apache-2.0",
+        "spm store install demo-web-svc --web-mount"
+    )
+    d.has_daemon = true
+    d.daemon = DaemonInstallSpec(
+        service_name: "demo-web-svc",
+        args: ["serve", "--loopback"],
+        health_probe: "http://127.0.0.1:8123/health",
+        stop_timeout_ms: 15000,
+        start_policy: "manual"
+    )
+    d.has_web_server = true
+    d.web_server = WebServerMountSpec(
+        site_id: "demo-web",
+        host: "localhost",
+        path_prefix: "/demo",
+        mount_kind: "proxy",
+        upstream_port: 8123,
+        static_root: "public",
+        health_path: "/health",
+        tls_enabled: false
+    )
+    d
+
+describe "spm install_descriptor":
+    it "round-trips canonical SDN with daemon and web_server sections":
+        val orig = _full_descriptor()
+        val sdn = encode_install_descriptor_sdn(orig)
+        expect(sdn).to_contain(SPM_INSTALL_DESCRIPTOR_SCHEMA)
+        val decoded = decode_install_descriptor_sdn(sdn).unwrap()
+        expect(decoded.pkg_id).to_equal("demo-web-svc")
+        expect(decoded.version).to_equal("1.2.3")
+        expect(install_kind_to_text(decoded.kind)).to_equal("web_server")
+        expect(decoded.has_daemon).to_be(true)
+        expect(decoded.daemon.service_name).to_equal("demo-web-svc")
+        expect(decoded.daemon.args.len()).to_equal(2)
+        expect(decoded.has_web_server).to_be(true)
+        expect(decoded.web_server.upstream_port).to_equal(8123)
+        expect(decoded.appstore.tags.len()).to_equal(2)
+
+    it "rejects empty and traversal pkg_id values":
+        var empty_id = _full_descriptor()
+        empty_id.pkg_id = ""
+        expect(validate_install_descriptor(empty_id).is_err()).to_be(true)
+
+        var traversal_id = _full_descriptor()
+        traversal_id.pkg_id = "../evil"
+        expect(validate_install_descriptor(traversal_id).is_err()).to_be(true)
+
+        var slash_id = _full_descriptor()
+        slash_id.pkg_id = "a/b"
+        expect(validate_install_descriptor(slash_id).is_err()).to_be(true)
+
+    it "rejects path traversal, backslashes, and leading slashes in entry_path/source_path":
+        var p1 = _full_descriptor()
+        p1.entry_path = "../bin/app"
+        expect(validate_install_descriptor(p1).is_err()).to_be(true)
+
+        var p2 = _full_descriptor()
+        p2.source_path = "/etc/passwd"
+        expect(validate_install_descriptor(p2).is_err()).to_be(true)
+
+        var p3 = _full_descriptor()
+        p3.entry_path = "bin\\app"
+        expect(validate_install_descriptor(p3).is_err()).to_be(true)
+
+    it "rejects invalid ports and control characters":
+        var bad_port_low = _full_descriptor()
+        bad_port_low.web_server.upstream_port = 0
+        expect(validate_install_descriptor(bad_port_low).is_err()).to_be(true)
+
+        var bad_port_high = _full_descriptor()
+        bad_port_high.web_server.upstream_port = 70000
+        expect(validate_install_descriptor(bad_port_high).is_err()).to_be(true)
+
+        var ctrl = _full_descriptor()
+        ctrl.appstore.summary = "bad\nline"
+        expect(validate_install_descriptor(ctrl).is_err()).to_be(true)
+
+    it "serializes valid JSON projection and parses all package kinds":
+        val j = json_value_serialize(descriptor_to_json_value(_full_descriptor()))
+        expect(j).to_contain("\"pkg_id\":\"demo-web-svc\"")
+        expect(j).to_contain("\"upstream_port\":8123")
+        expect(install_kind_from_text("lib").is_ok()).to_be(true)
+        expect(install_kind_from_text("app").is_ok()).to_be(true)
+        expect(install_kind_from_text("server").is_ok()).to_be(true)
+        expect(install_kind_from_text("web_server").is_ok()).to_be(true)
+        expect(install_kind_from_text("daemon").is_ok()).to_be(true)
+        expect(install_kind_from_text("appstore").is_ok()).to_be(true)
+        expect(install_kind_from_text("tool").is_ok()).to_be(true)
+        expect(install_kind_from_text("plugin").is_ok()).to_be(true)
+        expect(install_kind_from_text("unknown-kind").is_err()).to_be(true)

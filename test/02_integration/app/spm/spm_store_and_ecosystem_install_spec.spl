@@ -1,0 +1,66 @@
+use std.spec.{describe, it, expect}
+use app.portal.controllers.api.packages_controller.{action_api_packages_show}
+use app.portal.controllers.management_controller.{action_management_services_show, action_management_sites_index}
+use app.simple_web_server.cli.{default_hosted_web_cli}
+use app.simple_web_server.config.{hosted_web_server_config_with_sites}
+use app.spm.builtin_catalog.{builtin_catalog_find}
+use app.spm.service_installer.{service_register}
+use app.spm.store_manager.{store_install_files, store_verify}
+use app.spm.web_mount_installer.{web_mount_install}
+use std.http_server.types.{HttpMethod, HttpRequestData}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.package.store.{StoreFileSpec}
+use std.web_framework.controller.{make_context}
+
+fn _bytes(s: text) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < s.byte_len():
+        out.push(s.byte_at(i))
+        i = i + 1
+    out
+
+describe "spm store and ecosystem install integration":
+    it "installs web server and daemon into store, registers service and mount, and serves via portal/web config":
+        val root = secure_temp_dir("/tmp", "spm-eco-it-").unwrap()
+        val store_dir = "{root}/store"
+        val svc_dir = "{root}/services"
+        val sites_dir = "{root}/sites"
+
+        val web_desc = builtin_catalog_find("enterprise-store-app").unwrap()
+        val redis_desc = builtin_catalog_find("redis-server").unwrap()
+
+        val web_rcpt = store_install_files(store_dir, web_desc, "gen-1", [StoreFileSpec(path: "main.spl", data: _bytes("fn main(): 0\n"))]).unwrap()
+        expect(web_rcpt.checksum).to_start_with("sha256:")
+        expect(store_verify(store_dir, "enterprise-store-app").unwrap().generation).to_equal("gen-1")
+
+        val redis_rcpt = store_install_files(store_dir, redis_desc, "gen-1", [StoreFileSpec(path: "main.spl", data: _bytes("fn main(): 0\n"))]).unwrap()
+        expect(redis_rcpt.file_count).to_equal(2)
+
+        val reg = service_register(svc_dir, redis_desc, "{store_dir}/packages/redis-server/generations/gen-1/files/main.spl", "redis-server").unwrap()
+        expect(reg.service_name).to_equal("simple-redis")
+
+        val mnt = web_mount_install(sites_dir, web_desc, "enterprise-store-app").unwrap()
+        expect(mnt.path_prefix).to_equal("/store")
+
+        val cfg = hosted_web_server_config_with_sites(default_hosted_web_cli(), sites_dir)
+        expect(cfg.locations.len()).to_equal(2)
+        expect(cfg.locations[1].proxy_pass).to_equal("http://127.0.0.1:8083")
+
+        val req_pkg = HttpRequestData(method: HttpMethod.Get, path: "/api/v1/packages/enterprise-store-app", version: "HTTP/1.1", headers: [], body: "", query: "")
+        val pkg_res = action_api_packages_show(make_context(req_pkg, {}, [], {"name": "enterprise-store-app", "store_dir": store_dir}, None))
+        expect(pkg_res.status).to_equal(200)
+        expect(pkg_res.body).to_contain("Enterprise Store App")
+
+        val req_svc = HttpRequestData(method: HttpMethod.Get, path: "/management/v1/services/simple-redis", version: "HTTP/1.1", headers: [], body: "", query: "")
+        val svc_res = action_management_services_show(make_context(req_svc, {}, [], {"key": "simple-redis", "services_dir": svc_dir}, None))
+        expect(svc_res.status).to_equal(200)
+        expect(svc_res.body).to_contain("simple-redis")
+
+        val req_sites = HttpRequestData(method: HttpMethod.Get, path: "/management/v1/sites", version: "HTTP/1.1", headers: [], body: "", query: "")
+        val sites_res = action_management_sites_index(make_context(req_sites, {}, [], {"sites_dir": sites_dir}, None))
+        expect(sites_res.status).to_equal(200)
+        expect(sites_res.body).to_contain("enterprise-store-app")
+
+        dir_remove_all(root)
