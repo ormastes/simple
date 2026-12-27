@@ -1,0 +1,43 @@
+# @tag: unit, runtime, native
+# @cover src/runtime/runtime_any_ops.c
+# @cover src/runtime/runtime_native.c
+"""
+# Prevention: runtime_any_ops handles heap-boxed u64 values above 2^63 unsigned
+
+Compiles and runs test/01_unit/runtime/w10a_any_ops_u64_test.c against
+src/runtime/runtime_any_ops.c to ensure rt_any_sub/mul/div/mod and ordered
+comparisons keep unsigned semantics for u64 boxes >= 2^63, and checks that
+runtime_native.c defines rt_value_is_u64.
+
+Row: native_list_u64_above_i63_read_as_signed_2026-12-24.
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.io_runtime.{file_read, dir_create_all, dir_remove_all, getpid, time_now_unix_micros}
+use app.io.process_ops.{process_run_timeout}
+
+describe "runtime_any_ops u64 above 2^63 prevention":
+    it "runs the C unit test against runtime_any_ops.c":
+        val dir = get_temp_dir() + "/w10a_any_u64_{getpid()}_{time_now_unix_micros()}"
+        val _ = dir_create_all(dir)
+        val bin = dir + "/w10a_any_ops_u64_test"
+        val (cout, cerr, crc) = process_run_timeout(
+            "/usr/bin/clang-23",
+            ["-std=c11", "-D_GNU_SOURCE", "-Wall", "-Wextra", "-Werror", "-Isrc/runtime", "src/runtime/runtime_any_ops.c", "test/01_unit/runtime/w10a_any_ops_u64_test.c", "-lm", "-o", bin],
+            60000
+        )
+        if crc != 0:
+            print "compile failed rc={crc} out={cout} err={cerr}"
+        expect(crc).to_equal(0)
+        val (rout, rerr, rrc) = process_run_timeout(bin, [], 30000)
+        val _ = dir_remove_all(dir)
+        if rrc != 0:
+            print "run failed rc={rrc} out={rout} err={rerr}"
+        expect(rrc).to_equal(0)
+        expect(rout).to_contain("PASS w10a_any_ops_u64_test")
+
+    it "exports rt_value_is_u64 and decodes heap uint in runtime_native.c":
+        val src = file_read("src/runtime/runtime_native.c")
+        expect(src).to_contain("int8_t rt_value_is_u64(int64_t value)")
+        expect(src).to_contain("rt_core_as_heap_uint(value)")

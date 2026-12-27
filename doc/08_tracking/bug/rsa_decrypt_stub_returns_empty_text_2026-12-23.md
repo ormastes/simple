@@ -1,6 +1,6 @@
 # `rt_rsa_decrypt` returns "" and the TLS 1.2 server made its keys from it
 
-**Status:** OPEN (P1 when found; the caller is repaired). Open: RSA decryption itself, see below.
+**Status:** VERIFICATION_PENDING (2026-12-27; C DER + pure-Simple binary-safe RSA decrypt fixed on release/1.0.0, awaiting rebuilt Stage-4 RC binary & OpenSSL dev header host)
 
 `rt_rsa_decrypt` in `src/runtime/runtime.c` has an OpenSSL version behind `SPL_HAVE_OPENSSL`. No build sets that name. The
 other version prints "rt_rsa_decrypt: OpenSSL not available, RSA decryption unsupported" and returns "".

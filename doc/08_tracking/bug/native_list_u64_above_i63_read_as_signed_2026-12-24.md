@@ -1,6 +1,6 @@
 # Native: a u64 above 2^63 in a `list` is calculated and ordered as a signed number
 
-**Status:** OPEN (P1, silent wrong value)
+**Status:** VERIFICATION_PENDING (2026-12-27; C runtime fixed, awaiting rebuilt Stage-4 RC binary)
 **Date:** 2026-12-24
 
 `d: list` holding `[9223372036854775818 as u64, 8 as u64]`:

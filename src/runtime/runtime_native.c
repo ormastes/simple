@@ -5517,6 +5517,8 @@ int64_t rt_value_as_int(int64_t value) {
      * rt_value_as_int): a registered wide-int box decodes, else `>> 3`. */
     RtCoreWideInt* wide = rt_core_as_heap_int(value);
     if (wide) return wide->value;
+    RtCoreUInt* unsigned_value = rt_core_as_heap_uint(value);
+    if (unsigned_value) return (int64_t)unsigned_value->value;
     return value >> 3;
 }
 
@@ -5667,6 +5669,11 @@ int8_t rt_value_is_bool(int64_t value) {
 int8_t rt_value_is_int(int64_t value) {
     return rt_core_is_int(value) || rt_core_as_heap_int(value) != NULL ||
            rt_core_as_heap_uint(value) != NULL ? 1 : 0;
+}
+
+/* True for a heap-boxed unsigned 64-bit integer (RT_VALUE_HEAP_UINT). */
+int8_t rt_value_is_u64(int64_t value) {
+    return rt_core_as_heap_uint(value) != NULL ? 1 : 0;
 }
 
 int64_t rt_function_not_found(const uint8_t* name, uint64_t len) {
