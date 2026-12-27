@@ -214,6 +214,9 @@ pub struct InstrContext<'a, M: Module> {
     pub vtable_type_ids: &'a std::collections::BTreeMap<crate::hir::TypeId, cranelift_module::DataId>,
     /// See CodegenBackend::vtable_trait_redirects.
     pub vtable_trait_redirects: &'a std::collections::BTreeMap<String, Vec<(cranelift_module::DataId, cranelift_module::DataId)>>,
+    pub type_value_kinds: &'a HashMap<String, bool>,
+    pub type_registry: &'a crate::hir::TypeRegistry,
+    pub module_tests_struct_types: bool,
     /// Per-VReg TypeId map derived from MIR.
     ///
     /// Mirrors the SPIR-V backend's `vreg_types` field (spirv_builder.rs:66). Populated
@@ -424,6 +427,9 @@ impl<'a, M: Module> InstrContext<'a, M> {
             vtable_data_ids,
             vtable_type_ids,
             vtable_trait_redirects,
+            type_value_kinds: Box::leak(Box::new(HashMap::new())),
+            type_registry: Box::leak(Box::new(crate::hir::TypeRegistry::new())),
+            module_tests_struct_types: false,
             vreg_types,
             nil_tainted,
             nil_tainted_locals,

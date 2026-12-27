@@ -719,18 +719,42 @@ impl<'a> MirLowerer<'a> {
                     // aliased heap handle during staged bootstrap.
                     let pre_copy_vreg = vreg;
                     let stmt_key = stmt as *const HirStmt as usize;
+                    let is_synthetic_subject = self
+                        .state
+                        .try_current_func()
+                        .ok()
+                        .and_then(|f| {
+                            if local_idx < f.params.len() {
+                                None
+                            } else {
+                                f.locals.get(local_idx - f.params.len()).map(|l| l.name.as_str())
+                            }
+                        })
+                        .is_some_and(|n| n.starts_with("$coalesce_subject") || n.starts_with("$try_subject"));
+                    if is_synthetic_subject && self.expr_is_fresh_wrapped_call(val) {
+                        self.fresh_wrapped_subject_locals.insert(local_idx);
+                    } else {
+                        self.fresh_wrapped_subject_locals.remove(&local_idx);
+                    }
                     // A planned value-struct store (`decide_struct`) keeps its
                     // copy: the copy is where its array fields get private buffers.
-                    let elide_place_copy = self.struct_copy_elided_lets.contains(&stmt_key)
-                        && !self.param_copy_binds.contains_key(&stmt_key)
-                        && !self.struct_array_copies.contains_key(&(val as *const HirExpr as usize));
-                    let vreg = if (Self::hir_expr_is_place(&val.kind) && !elide_place_copy)
+                    let elide_place_copy = is_synthetic_subject
+                        || (self.struct_copy_elided_lets.contains(&stmt_key)
+                            && !self.param_copy_binds.contains_key(&stmt_key)
+                            && !self.struct_array_copies.contains_key(&(val as *const HirExpr as usize)));
+                    let yields_shared = self.hir_expr_yields_shared_struct(val);
+                    let vreg = if (yields_shared && !elide_place_copy)
                         || self.pending_struct_array_copies.contains_key(&vreg)
                     {
                         self.copy_if_value_type(vreg, effective_declared_ty)?
                     } else {
                         vreg
                     };
+                    if yields_shared && vreg == pre_copy_vreg {
+                        self.uncopied_shared_locals.insert(local_idx);
+                    } else {
+                        self.uncopied_shared_locals.remove(&local_idx);
+                    }
                     // A planned `val x = m` of an entry-copy parameter is
                     // confirmed only when this binding really deep-copied.
                     if vreg != pre_copy_vreg && self.param_copy_binds.contains_key(&(stmt as *const HirStmt as usize)) {
@@ -1128,7 +1152,7 @@ impl<'a> MirLowerer<'a> {
                             // A fresh constructor/call/enum result transfers
                             // directly; re-copying it can reinterpret aggregate
                             // return material as an aliased heap handle.
-                            let val_reg = if Self::hir_expr_is_place(&value.kind)
+                            let val_reg = if self.hir_expr_yields_shared_struct(value)
                                 || self.pending_struct_array_copies.contains_key(&val_reg)
                             {
                                 self.copy_if_value_type(val_reg, ty)?
@@ -1633,7 +1657,7 @@ impl<'a> MirLowerer<'a> {
                             // Bug jit_struct_assignment_aliases_not_copies: `arr[i] = s`
                             // for an existing value-struct PLACE must snapshot it,
                             // same rule as the Let (site G) and field (site H) arms.
-                            let boxed_val = if Self::hir_expr_is_place(&value.kind)
+                            let boxed_val = if self.hir_expr_yields_shared_struct(value)
                                 || self.pending_struct_array_copies.contains_key(&boxed_val)
                             {
                                 self.copy_if_value_type(boxed_val, value.ty)?
@@ -1784,7 +1808,7 @@ impl<'a> MirLowerer<'a> {
                         // not just `Any` -- see `slot_holds_tagged_value`.
                         let stored_val = self.box_scalar_for_tagged_slot(target.ty, ty, val_reg)?;
                         let stored_val = self.unbox_scalar_for_raw_slot(target.ty, ty, stored_val)?;
-                        let stored_val = if Self::hir_expr_is_place(&value.kind)
+                        let stored_val = if self.hir_expr_yields_shared_struct(value)
                             || self.pending_struct_array_copies.contains_key(&stored_val)
                         {
                             self.copy_if_value_type(stored_val, ty)?
@@ -1911,13 +1935,16 @@ impl<'a> MirLowerer<'a> {
                         // re-assignment of an existing value-struct PLACE must
                         // copy, mirroring the Let arm's site G.
                         let copy_ty = if target.ty == TypeId::ANY { ty } else { target.ty };
-                        let store_val = if Self::hir_expr_is_place(&value.kind)
+                        let store_val = if self.hir_expr_yields_shared_struct(value)
                             || self.pending_struct_array_copies.contains_key(&store_val)
                         {
                             self.copy_if_value_type(store_val, copy_ty)?
                         } else {
                             store_val
                         };
+                        if let HirExprKind::Local(local_idx) = &target.kind {
+                            self.uncopied_shared_locals.remove(local_idx);
+                        }
                         let store_val = self.copy_control_flow_array_place(value, store_val, target.ty, ty)?;
 
                         // `w = v` to a `mut` / `me`-receiver value-struct
@@ -3638,8 +3665,12 @@ impl<'a> MirLowerer<'a> {
                 })?;
 
                 let element = if elide_for_struct_copy {
+                    if self.copies_as_value_struct(element_ty) {
+                        self.uncopied_for_struct_locals.insert(pattern_local_index);
+                    }
                     element
                 } else {
+                    self.uncopied_for_struct_locals.remove(&pattern_local_index);
                     self.copy_if_value_type(element, element_ty)?
                 };
 

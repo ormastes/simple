@@ -743,7 +743,8 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         let struct_copied = |i: usize| match &e.kind {
             HirExprKind::StructInit { ty, fields } => (self.struct_field_ty)(*ty, i)
                 .is_some_and(|d| (self.struct_arrays)(d) == (self.struct_arrays)(fields[i].ty)),
-            HirExprKind::Array(_) => true,
+            HirExprKind::Array(_) | HirExprKind::Tuple(_) => true,
+            HirExprKind::Call { func, .. } if is_wrap_ctor(func) || (self.enum_ctor)(e.ty, func) => true,
             _ => false,
         };
         let struct_init_origins: Vec<Option<(usize, Vec<Pat>)>> = if matches!(e.kind, HirExprKind::StructInit { .. }) {

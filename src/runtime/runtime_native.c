@@ -351,6 +351,120 @@ _Static_assert(RT_VALUE_HEAP_RWLOCK == 0x12U, "RtCore rwlock tag must match Heap
  * `calloc(1, 16)` allocates), so every lifecycle switch treats it as the same
  * leaf shape. */
 #define RT_VALUE_HEAP_UINT 0x55494E54U
+/* In-band 32-bit RtCore*.kind leaf-box header tags coordinated with T1-L5:
+ * - RT_VALUE_HEAP_UNIT ("UNT1", 0x554E5431U; Rust HeapObjectType::Unit = 0x1F):
+ *   reserved for T1-L5 D2(B) when a transparent typed `unit`/`newtype` is boxed
+ *   into dynamic `any`.
+ * - RT_VALUE_HEAP_UINT ("UINT", 0x55494E54U): existing leaf box for T1-L5 D3(A)
+ *   boxed `u64` (VAL_U64) in dynamic `any` (no duplicate u64 tag invented). */
+#define RT_VALUE_HEAP_UNIT       0x554E5431U
+#define RT_VALUE_HEAP_BOXED_UNIT RT_VALUE_HEAP_UNIT
+_Static_assert(RT_VALUE_HEAP_UNIT != RT_VALUE_HEAP_STRING &&
+               RT_VALUE_HEAP_UNIT != RT_VALUE_HEAP_FLOAT &&
+               RT_VALUE_HEAP_UNIT != RT_VALUE_HEAP_INT &&
+               RT_VALUE_HEAP_UNIT != RT_VALUE_HEAP_UINT &&
+               RT_VALUE_HEAP_UNIT > 0xFFU,
+               "RT_VALUE_HEAP_UNIT must not collide with any RtCore heap kind");
+
+/* CRuby RBasic.flags-style 64-bit object header kind/flag layout stored via
+ * rt_struct_alloc_typed(size, flags) (shared with struct_type_registry_impl.h):
+ *   bits 63..60: orthogonal behavioral flags (RT_BASIC_FL_*)
+ *   bits 59..56: compact 4-bit non-overlapping kind (CLASS=0, STRUCT=1, BOXED_UNIT=2, BOXED_U64=3)
+ *   bits 55..0:  56-bit nominal runtime type ID (0 = anonymous struct copy block) */
+#ifndef SIMPLE_RT_BASIC_FLAGS_DEFINED
+#define SIMPLE_RT_BASIC_FLAGS_DEFINED 1
+#define RT_BASIC_TYPE_ID_MASK         0x00FFFFFFFFFFFFFFULL
+#define RT_BASIC_KIND_SHIFT           56
+#define RT_BASIC_KIND_MASK            0x0F00000000000000ULL
+#define RT_BASIC_FLAG_MASK            0xF000000000000000ULL
+
+#define RT_BASIC_KIND_CLASS           0x0000000000000000ULL
+#define RT_BASIC_KIND_STRUCT          0x0100000000000000ULL
+#define RT_BASIC_KIND_BOXED_UNIT      0x0200000000000000ULL
+#define RT_BASIC_KIND_BOXED_U64       0x0300000000000000ULL
+
+#define RT_BASIC_FL_VALUE_EQ          0x1000000000000000ULL
+#define RT_BASIC_FL_BOXED_SCALAR      0x2000000000000000ULL
+#define RT_BASIC_FL_IMMORTAL          0x4000000000000000ULL
+#define RT_BASIC_FL_STRUCT_MARK       0x8000000000000000ULL
+
+#define RT_BASIC_CLASS_HEADER         (RT_BASIC_KIND_CLASS)
+#define RT_BASIC_STRUCT_HEADER        (RT_BASIC_FL_STRUCT_MARK | RT_BASIC_FL_VALUE_EQ | RT_BASIC_KIND_STRUCT)
+#define RT_BASIC_BOXED_UNIT_HEADER    (RT_BASIC_FL_BOXED_SCALAR | RT_BASIC_FL_VALUE_EQ | RT_BASIC_KIND_BOXED_UNIT)
+#define RT_BASIC_BOXED_U64_HEADER     (RT_BASIC_FL_BOXED_SCALAR | RT_BASIC_FL_VALUE_EQ | RT_BASIC_KIND_BOXED_U64)
+
+#define RT_BASIC_KIND(flags)          (((uint64_t)(flags)) & RT_BASIC_KIND_MASK)
+#define RT_BASIC_NOMINAL_ID(flags)    (((uint64_t)(flags)) & RT_BASIC_TYPE_ID_MASK)
+#define RT_BASIC_IS_CLASS(flags)      (RT_BASIC_KIND(flags) == RT_BASIC_KIND_CLASS)
+#define RT_BASIC_IS_STRUCT(flags)     (RT_BASIC_KIND(flags) == RT_BASIC_KIND_STRUCT)
+#define RT_BASIC_IS_BOXED_UNIT(flags) (RT_BASIC_KIND(flags) == RT_BASIC_KIND_BOXED_UNIT)
+#define RT_BASIC_IS_BOXED_U64(flags)  (RT_BASIC_KIND(flags) == RT_BASIC_KIND_BOXED_U64)
+
+#define RT_STRUCT_VALUE_BYTES_QUERY_TAG  0x5ULL
+#define RT_STRUCT_VALUE_LAYOUT_QUERY_TAG 0x7ULL
+
+#define RT_STRUCT_SIZE_HAS_LAYOUT_BIT    (1ULL << 62)
+#define RT_STRUCT_SIZE_BYTES_MASK        0x00000000000FFFFFULL
+#define RT_STRUCT_SIZE_LAYOUT_SHIFT      20
+#define RT_STRUCT_LAYOUT_MASK            0x000003FFFFFFFFFFULL
+#define RT_STRUCT_LAYOUT_PRESENT_BIT     0x1ULL
+#define RT_STRUCT_LAYOUT_HAS_VTABLE_BIT  0x2ULL
+#define RT_STRUCT_LAYOUT_MAX_FIELDS      13U
+
+#define RT_SFIELD_AUTO   0U
+#define RT_SFIELD_RAW64  1U
+#define RT_SFIELD_BOOL   2U
+#define RT_SFIELD_F64    3U
+#define RT_SFIELD_F32    4U
+#define RT_SFIELD_TAGGED 5U
+
+static inline size_t spl_struct_unpack_size(uint64_t size_word) {
+    if ((size_word & RT_STRUCT_SIZE_HAS_LAYOUT_BIT) != 0) {
+        return (size_t)(size_word & RT_STRUCT_SIZE_BYTES_MASK);
+    }
+    return (size_t)size_word;
+}
+
+static inline uint64_t spl_struct_unpack_layout(uint64_t size_word) {
+    if ((size_word & RT_STRUCT_SIZE_HAS_LAYOUT_BIT) != 0) {
+        return ((size_word >> RT_STRUCT_SIZE_LAYOUT_SHIFT) & RT_STRUCT_LAYOUT_MASK) |
+               RT_STRUCT_LAYOUT_PRESENT_BIT;
+    }
+    return 0;
+}
+
+static inline uint64_t spl_struct_pack_size_layout(size_t bytes, uint64_t layout_desc) {
+    if (layout_desc == 0 || bytes == 0 || bytes > (size_t)RT_STRUCT_SIZE_BYTES_MASK) {
+        return (uint64_t)bytes;
+    }
+    uint64_t clean_layout = (layout_desc | RT_STRUCT_LAYOUT_PRESENT_BIT) & RT_STRUCT_LAYOUT_MASK;
+    return (uint64_t)bytes | (clean_layout << RT_STRUCT_SIZE_LAYOUT_SHIFT) | RT_STRUCT_SIZE_HAS_LAYOUT_BIT;
+}
+
+static inline uint32_t spl_struct_layout_field_kind(uint64_t layout_desc, size_t field_index) {
+    if ((layout_desc & RT_STRUCT_LAYOUT_PRESENT_BIT) == 0 || field_index >= RT_STRUCT_LAYOUT_MAX_FIELDS) {
+        return RT_SFIELD_AUTO;
+    }
+    return (uint32_t)((layout_desc >> (3U + 3U * (uint32_t)field_index)) & 0x7ULL);
+}
+#endif
+_Static_assert(((RT_STRUCT_LAYOUT_MASK << RT_STRUCT_SIZE_LAYOUT_SHIFT) & RT_STRUCT_SIZE_BYTES_MASK) == 0 &&
+               ((RT_STRUCT_LAYOUT_MASK << RT_STRUCT_SIZE_LAYOUT_SHIFT) & RT_STRUCT_SIZE_HAS_LAYOUT_BIT) == 0 &&
+               (RT_STRUCT_SIZE_HAS_LAYOUT_BIT < (1ULL << 63)),
+               "Packed struct size+layout descriptor must fit positive int64_t without overlap");
+_Static_assert((RT_BASIC_TYPE_ID_MASK | RT_BASIC_KIND_MASK | RT_BASIC_FLAG_MASK) == UINT64_MAX &&
+               (RT_BASIC_TYPE_ID_MASK & RT_BASIC_KIND_MASK) == 0 &&
+               (RT_BASIC_KIND_MASK & RT_BASIC_FLAG_MASK) == 0 &&
+               (RT_BASIC_TYPE_ID_MASK & RT_BASIC_FLAG_MASK) == 0,
+               "RtBasicFlags masks must partition 64 bits without overlap");
+_Static_assert(RT_BASIC_IS_CLASS(RT_BASIC_CLASS_HEADER) &&
+               RT_BASIC_IS_STRUCT(RT_BASIC_STRUCT_HEADER) &&
+               RT_BASIC_IS_BOXED_UNIT(RT_BASIC_BOXED_UNIT_HEADER) &&
+               RT_BASIC_IS_BOXED_U64(RT_BASIC_BOXED_U64_HEADER) &&
+               !RT_BASIC_IS_STRUCT(RT_BASIC_CLASS_HEADER) &&
+               !RT_BASIC_IS_STRUCT(RT_BASIC_BOXED_UNIT_HEADER) &&
+               !RT_BASIC_IS_STRUCT(RT_BASIC_BOXED_U64_HEADER),
+               "RtBasicFlags 4-kind discrimination must be O(1) and non-overlapping");
 #define RT_CORE_ARRAY_FLAG_BYTES 0x08U
 #define RT_CORE_ARRAY_FLAG_U64_PACKED 0x10U
 /* Packed [f64]: `data` holds raw doubles, one 8-byte word per element. Always
@@ -7288,8 +7402,8 @@ int64_t rt_simd_profile_name(void) {
 }
 
 typedef struct RtCoreEqPair {
-    RtCoreArray* left;
-    RtCoreArray* right;
+    const void* left;
+    const void* right;
 } RtCoreEqPair;
 
 /* Integer kind of a registered heap box: RT_VALUE_HEAP_INT (signed wide),
@@ -7511,6 +7625,186 @@ static int rt_core_eq_leaf(int64_t left, int64_t right, int float_bits_eq) {
     return -1;
 }
 
+static size_t rt_core_value_struct_info(int64_t value, uint64_t* layout_out) {
+    if (layout_out) *layout_out = 0;
+    if (value < 4096) return 0;
+    uint64_t tag = ((uint64_t)value) & RT_VALUE_TAG_MASK;
+    if (tag != RT_VALUE_TAG_HEAP && tag != 0ULL) return 0;
+    uintptr_t ptr = (uintptr_t)(((uint64_t)value) & ~RT_VALUE_TAG_MASK);
+    if (ptr < 4096) return 0;
+    int64_t bytes = rt_struct_type_id((int64_t)(ptr | (uintptr_t)RT_STRUCT_VALUE_BYTES_QUERY_TAG));
+    if (bytes <= 0) return 0;
+    if (layout_out) {
+        int64_t layout = rt_struct_type_id((int64_t)(ptr | (uintptr_t)RT_STRUCT_VALUE_LAYOUT_QUERY_TAG));
+        *layout_out = layout > 0 ? (uint64_t)layout : 0;
+    }
+    return (size_t)bytes;
+}
+
+static size_t rt_core_value_struct_bytes(int64_t value) {
+    return rt_core_value_struct_info(value, NULL);
+}
+
+static int rt_core_struct_eq(
+    const uint8_t* left,
+    size_t left_bytes,
+    uint64_t left_layout,
+    const uint8_t* right,
+    size_t right_bytes,
+    uint64_t right_layout,
+    RtCoreEqPair* visited,
+    size_t visited_len,
+    int float_bits_eq);
+
+/* Compare one 64-bit word inside a marked value struct according to its
+ * declared RtStructFieldKind (or conservative registry-verified inspection when
+ * RT_SFIELD_AUTO). Never decodes inline TAG_FLOAT or shifted TAG_INT on raw
+ * struct slots, and never runs raw memcmp over padding or vtable headers. */
+static int rt_core_struct_word_eq_kind(
+    int64_t left,
+    int64_t right,
+    uint32_t field_kind,
+    RtCoreEqPair* visited,
+    size_t visited_len,
+    int float_bits_eq) {
+    switch (field_kind) {
+        case RT_SFIELD_RAW64:
+            return left == right;
+        case RT_SFIELD_BOOL:
+            return (left != 0) == (right != 0);
+        case RT_SFIELD_F64: {
+            double dl = 0.0, dr = 0.0;
+            memcpy(&dl, &left, sizeof(double));
+            memcpy(&dr, &right, sizeof(double));
+            if (float_bits_eq) {
+                if (dl == 0.0) dl = 0.0;
+                if (dr == 0.0) dr = 0.0;
+                uint64_t lb = 0, rb = 0;
+                memcpy(&lb, &dl, sizeof(uint64_t));
+                memcpy(&rb, &dr, sizeof(uint64_t));
+                return lb == rb;
+            }
+            return dl == dr;
+        }
+        case RT_SFIELD_F32: {
+            uint32_t ul = (uint32_t)(uint64_t)left;
+            uint32_t ur = (uint32_t)(uint64_t)right;
+            float fl = 0.0f, fr = 0.0f;
+            memcpy(&fl, &ul, sizeof(float));
+            memcpy(&fr, &ur, sizeof(float));
+            if (float_bits_eq) {
+                if (fl == 0.0f) fl = 0.0f;
+                if (fr == 0.0f) fr = 0.0f;
+                uint32_t lb = 0, rb = 0;
+                memcpy(&lb, &fl, sizeof(uint32_t));
+                memcpy(&rb, &fr, sizeof(uint32_t));
+                return lb == rb;
+            }
+            return fl == fr;
+        }
+        default:
+            break;
+    }
+    if (left == right) {
+        if (float_bits_eq) return 1;
+        RtCoreFloat* same = rt_core_as_heap_float(left);
+        return !(same && isnan(same->value));
+    }
+    RtCoreString* sa = rt_core_as_string_or_data(left);
+    RtCoreString* sb = rt_core_as_string_or_data(right);
+    if (sa || sb) {
+        if (!sa || !sb || sa->len != sb->len) return 0;
+        return sa->len == 0 || memcmp(sa->data, sb->data, (size_t)sa->len) == 0;
+    }
+    RtCoreFloat* lf = rt_core_as_heap_float(left);
+    RtCoreFloat* rf = rt_core_as_heap_float(right);
+    if (lf || rf) {
+        if (!lf || !rf) return 0;
+        if (float_bits_eq) {
+            return rt_core_dict_float_bits(left) == rt_core_dict_float_bits(right);
+        }
+        return lf->value == rf->value;
+    }
+    uint32_t lk = spl_core_heap_int_kind(left);
+    uint32_t rk = spl_core_heap_int_kind(right);
+    if (lk || rk) {
+        if (!lk || !rk) return 0;
+        uint64_t a = 0, b = 0;
+        int au = 0, bu = 0;
+        if (!spl_core_int_operand(left, lk, &a, &au) ||
+            !spl_core_int_operand(right, rk, &b, &bu)) return 0;
+        if (au != bu && (int64_t)(au ? b : a) < 0) return 0;
+        return a == b;
+    }
+    RtCoreArray* la = rt_core_as_registered_array(left);
+    RtCoreArray* ra = rt_core_as_registered_array(right);
+    if (la || ra) {
+        return rt_core_array_eq(la, ra, visited, visited_len, float_bits_eq);
+    }
+    RtCoreEnum* le = rt_core_as_registered_enum(left);
+    RtCoreEnum* re = rt_core_as_registered_enum(right);
+    if (le || re) {
+        return rt_core_enum_eq(le, re, visited, visited_len, float_bits_eq);
+    }
+    uint64_t ls_layout = 0, rs_layout = 0;
+    size_t ls = rt_core_value_struct_info(left, &ls_layout);
+    size_t rs = rt_core_value_struct_info(right, &rs_layout);
+    if (ls > 0 || rs > 0) {
+        if (ls == 0 || ls != rs) return 0;
+        return rt_core_struct_eq(
+            (const uint8_t*)((uintptr_t)left & ~(uintptr_t)7),
+            ls,
+            ls_layout,
+            (const uint8_t*)((uintptr_t)right & ~(uintptr_t)7),
+            rs,
+            rs_layout,
+            visited,
+            visited_len,
+            float_bits_eq);
+    }
+    return 0;
+}
+
+static int rt_core_struct_eq(
+    const uint8_t* left,
+    size_t left_bytes,
+    uint64_t left_layout,
+    const uint8_t* right,
+    size_t right_bytes,
+    uint64_t right_layout,
+    RtCoreEqPair* visited,
+    size_t visited_len,
+    int float_bits_eq) {
+    if (!left || !right || left_bytes == 0 || left_bytes != right_bytes) return 0;
+    if (left == right && float_bits_eq) return 1;
+    for (size_t i = 0; i < visited_len; i++) {
+        if (visited[i].left == left && visited[i].right == right) return 1;
+    }
+    if (visited_len >= RT_CORE_EQ_MAX_ARRAY_PAIRS) return 0;
+    visited[visited_len++] = (RtCoreEqPair){left, right};
+
+    uint64_t layout = left_layout != 0 ? left_layout : right_layout;
+    size_t words = left_bytes / sizeof(int64_t);
+    size_t start_word = ((layout & RT_STRUCT_LAYOUT_HAS_VTABLE_BIT) != 0 && words > 0) ? 1 : 0;
+    for (size_t i = start_word; i < words; i++) {
+        int64_t lw = 0, rw = 0;
+        memcpy(&lw, left + i * sizeof(int64_t), sizeof(int64_t));
+        memcpy(&rw, right + i * sizeof(int64_t), sizeof(int64_t));
+        uint32_t fkind = spl_struct_layout_field_kind(layout, i - start_word);
+        if (!rt_core_struct_word_eq_kind(lw, rw, fkind, visited, visited_len, float_bits_eq)) {
+            return 0;
+        }
+    }
+    size_t tail = left_bytes & (sizeof(int64_t) - 1);
+    if (tail != 0) {
+        uint64_t lt = 0, rt = 0;
+        memcpy(&lt, left + words * sizeof(int64_t), tail);
+        memcpy(&rt, right + words * sizeof(int64_t), tail);
+        if (lt != rt) return 0;
+    }
+    return 1;
+}
+
 static int rt_core_value_eq_inner(
     int64_t left,
     int64_t right,
@@ -7529,6 +7823,22 @@ static int rt_core_value_eq_inner(
     if (left_enum || right_enum) {
         return rt_core_enum_eq(left_enum, right_enum, visited, visited_len, float_bits_eq);
     }
+    uint64_t left_layout = 0, right_layout = 0;
+    size_t left_struct = rt_core_value_struct_info(left, &left_layout);
+    if (left_struct > 0) {
+        size_t right_struct = rt_core_value_struct_info(right, &right_layout);
+        if (right_struct != left_struct) return 0;
+        return rt_core_struct_eq(
+            (const uint8_t*)((uintptr_t)left & ~(uintptr_t)7),
+            left_struct,
+            left_layout,
+            (const uint8_t*)((uintptr_t)right & ~(uintptr_t)7),
+            right_struct,
+            right_layout,
+            visited,
+            visited_len,
+            float_bits_eq);
+    }
     return 0;
 }
 
@@ -7539,13 +7849,30 @@ int64_t rt_native_eq(int64_t left, int64_t right) {
     RtCoreArray* right_array = rt_core_as_registered_array(right);
     RtCoreEnum* left_enum = rt_core_as_registered_enum(left);
     RtCoreEnum* right_enum = rt_core_as_registered_enum(right);
-    if (!left_array && !right_array && !left_enum && !right_enum) return 0;
-
     RtCoreEqPair visited[RT_CORE_EQ_MAX_ARRAY_PAIRS];
     if (left_array || right_array) {
         return rt_core_array_eq(left_array, right_array, visited, 0, 0);
     }
-    return rt_core_enum_eq(left_enum, right_enum, visited, 0, 0);
+    if (left_enum || right_enum) {
+        return rt_core_enum_eq(left_enum, right_enum, visited, 0, 0);
+    }
+    uint64_t left_layout = 0, right_layout = 0;
+    size_t left_struct = rt_core_value_struct_info(left, &left_layout);
+    if (left_struct > 0) {
+        size_t right_struct = rt_core_value_struct_info(right, &right_layout);
+        if (right_struct != left_struct) return 0;
+        return rt_core_struct_eq(
+            (const uint8_t*)((uintptr_t)left & ~(uintptr_t)7),
+            left_struct,
+            left_layout,
+            (const uint8_t*)((uintptr_t)right & ~(uintptr_t)7),
+            right_struct,
+            right_layout,
+            visited,
+            0,
+            0);
+    }
+    return 0;
 }
 
 int64_t rt_value_eq(int64_t left, int64_t right) {
@@ -11316,34 +11643,50 @@ void* rt_struct_alloc(int64_t size) {
 }
 
 void* rt_struct_alloc_typed(int64_t size, int64_t type_id) {
-    if (size == 0) return NULL;
-    void* ptr = rt_alloc(size);
-    if (type_id != 0 && !rt_struct_type_register_ptr(ptr, (uint64_t)type_id)) {
-        rt_oom_panic("object registry", (uint64_t)size);
+    if (size <= 0) return NULL;
+    size_t actual_bytes = spl_struct_unpack_size((uint64_t)size);
+    if (actual_bytes == 0) return NULL;
+    uint64_t layout = spl_struct_unpack_layout((uint64_t)size);
+    void* ptr = rt_alloc((int64_t)actual_bytes);
+    if (type_id != 0 && !rt_struct_type_register_ptr_full(ptr, (uint64_t)type_id, actual_bytes, layout)) {
+        rt_oom_panic("object registry", (uint64_t)actual_bytes);
     }
     return ptr;
 }
 
 int8_t rt_struct_check_type(int64_t value, int64_t expected_type_id) {
-    if (expected_type_id == 0) return 0;
+    uint64_t expected_nominal = RT_BASIC_NOMINAL_ID((uint64_t)expected_type_id);
+    if (expected_nominal == 0) return 0;
     if ((((uintptr_t)value) & (uintptr_t)7) != 1) return 0;
     uintptr_t ptr = ((uintptr_t)value) & ~(uintptr_t)7;
     if (ptr < 4096) return 0;
-    uint64_t actual_type_id = 0;
-    if (!rt_struct_type_lookup_ptr((void*)ptr, &actual_type_id)) return 0;
-    return actual_type_id == (uint64_t)expected_type_id ? 1 : 0;
+    uint64_t actual_flags = 0;
+    if (!rt_struct_type_lookup_ptr((void*)ptr, &actual_flags)) return 0;
+    return RT_BASIC_NOMINAL_ID(actual_flags) == expected_nominal ? 1 : 0;
 }
 
-/* The runtime type id a typed allocation registered for `value`, or 0 when
- * it is not a typed struct. An erased-receiver method call reads it once and
- * compares it with each candidate owner inline. */
+/* The nominal runtime type id (56-bit) a typed allocation registered for `value`
+ * (tag 1), or 0 when untyped/anonymous. Internal tag-5 queries return positive
+ * byte size iff `ptr` was registered with RT_BASIC_KIND_STRUCT; tag-7 queries
+ * return its packed field-kind layout descriptor (0 when unmapped/non-struct). */
 int64_t rt_struct_type_id(int64_t value) {
-    if ((((uintptr_t)value) & (uintptr_t)7) != 1) return 0;
+    uintptr_t tag = ((uintptr_t)value) & (uintptr_t)7;
     uintptr_t ptr = ((uintptr_t)value) & ~(uintptr_t)7;
     if (ptr < 4096) return 0;
-    uint64_t type_id = 0;
-    if (!rt_struct_type_lookup_ptr((void*)ptr, &type_id)) return 0;
-    return (int64_t)type_id;
+    if (tag == (uintptr_t)RT_STRUCT_VALUE_BYTES_QUERY_TAG) {
+        size_t bytes = 0;
+        if (!rt_struct_value_lookup_info((void*)ptr, &bytes, NULL)) return 0;
+        return (int64_t)bytes;
+    }
+    if (tag == (uintptr_t)RT_STRUCT_VALUE_LAYOUT_QUERY_TAG) {
+        uint64_t layout = 0;
+        if (!rt_struct_value_lookup_info((void*)ptr, NULL, &layout)) return 0;
+        return (int64_t)layout;
+    }
+    if (tag != 1) return 0;
+    uint64_t flags = 0;
+    if (!rt_struct_type_lookup_ptr((void*)ptr, &flags)) return 0;
+    return (int64_t)RT_BASIC_NOMINAL_ID(flags);
 }
 
 int8_t rt_struct_receiver_valid(int64_t receiver, int64_t byte_offset, int64_t access_width) {
@@ -17959,9 +18302,84 @@ static uint64_t rt_core_dict_text_hash(RtCoreString* s) {
 #define RT_CORE_DICT_HASH_MAX_DEPTH 8
 
 static uint64_t rt_core_dict_array_hash(RtCoreArray* a, int depth);
+static uint64_t rt_core_dict_struct_hash(const uint8_t* ptr, size_t bytes, uint64_t layout, int depth);
 
 static uint64_t rt_core_dict_int_hash(uint64_t value) {
     return rt_core_dict_mix(value ^ UINT64_C(0x55494e545f553634));
+}
+
+static uint64_t rt_core_dict_struct_word_hash(int64_t w, uint32_t field_kind, int depth) {
+    switch (field_kind) {
+        case RT_SFIELD_RAW64:
+            return rt_core_dict_mix((uint64_t)w);
+        case RT_SFIELD_BOOL:
+            return rt_core_dict_mix(w != 0 ? 1ULL : 0ULL);
+        case RT_SFIELD_F64: {
+            double dv = 0.0;
+            memcpy(&dv, &w, sizeof(double));
+            if (dv == 0.0) dv = 0.0;
+            uint64_t dbits = 0;
+            memcpy(&dbits, &dv, sizeof(uint64_t));
+            return rt_core_dict_mix(dbits);
+        }
+        case RT_SFIELD_F32: {
+            uint32_t u32 = (uint32_t)(uint64_t)w;
+            float fv = 0.0f;
+            memcpy(&fv, &u32, sizeof(float));
+            if (fv == 0.0f) fv = 0.0f;
+            double dv = (double)fv;
+            uint64_t dbits = 0;
+            memcpy(&dbits, &dv, sizeof(uint64_t));
+            return rt_core_dict_mix(dbits);
+        }
+        default:
+            break;
+    }
+    RtCoreString* s = rt_core_as_string_or_data(w);
+    if (s) return rt_core_dict_text_hash(s);
+    RtCoreFloat* hf = rt_core_as_heap_float(w);
+    if (hf) return rt_core_dict_mix(rt_core_dict_float_bits(w));
+    uint32_t int_kind = spl_core_heap_int_kind(w);
+    uint64_t bits = 0;
+    int is_u64 = 0;
+    if (int_kind && spl_core_int_operand(w, int_kind, &bits, &is_u64)) {
+        return rt_core_dict_int_hash(bits);
+    }
+    RtCoreArray* a = rt_core_as_registered_array(w);
+    if (a) return rt_core_dict_array_hash(a, depth + 1);
+    RtCoreEnum* e = rt_core_as_registered_enum(w);
+    if (e) return rt_core_dict_mix(((uint64_t)e->enum_id << 32) ^ e->discriminant ^ UINT64_C(0x454e554d));
+    uint64_t nested_layout = 0;
+    size_t struct_bytes = rt_core_value_struct_info(w, &nested_layout);
+    if (struct_bytes > 0) {
+        return rt_core_dict_struct_hash(
+            (const uint8_t*)((uintptr_t)w & ~(uintptr_t)7),
+            struct_bytes,
+            nested_layout,
+            depth + 1);
+    }
+    return rt_core_dict_mix((uint64_t)w);
+}
+
+static uint64_t rt_core_dict_struct_hash(const uint8_t* ptr, size_t bytes, uint64_t layout, int depth) {
+    size_t words = bytes / sizeof(int64_t);
+    size_t start_word = ((layout & RT_STRUCT_LAYOUT_HAS_VTABLE_BIT) != 0 && words > 0) ? 1 : 0;
+    uint64_t user_bytes = (uint64_t)(bytes - start_word * sizeof(int64_t));
+    uint64_t h = rt_core_dict_mix(user_bytes ^ UINT64_C(0x5354525543545631));
+    if (!ptr || depth > RT_CORE_DICT_HASH_MAX_DEPTH) return h;
+    for (size_t i = start_word; i < words; i++) {
+        int64_t w = 0;
+        memcpy(&w, ptr + i * sizeof(int64_t), sizeof(int64_t));
+        uint32_t fkind = spl_struct_layout_field_kind(layout, i - start_word);
+        h = (h * 1099511628211ULL) ^ rt_core_dict_struct_word_hash(w, fkind, depth);
+    }
+    size_t tail = bytes & (sizeof(int64_t) - 1);
+    if (tail != 0) {
+        uint64_t tail_word = 0;
+        memcpy(&tail_word, ptr + words * sizeof(int64_t), tail);
+        h = (h * 1099511628211ULL) ^ rt_core_dict_mix(tail_word);
+    }
+    return h;
 }
 
 static uint64_t rt_core_dict_element_hash(int64_t v, int depth) {
@@ -17977,6 +18395,15 @@ static uint64_t rt_core_dict_element_hash(int64_t v, int depth) {
     if (a) return rt_core_dict_array_hash(a, depth + 1);
     RtCoreEnum* e = rt_core_as_registered_enum(v);
     if (e) return rt_core_dict_mix(((uint64_t)e->enum_id << 32) ^ e->discriminant ^ UINT64_C(0x454e554d));
+    uint64_t struct_layout = 0;
+    size_t struct_bytes = rt_core_value_struct_info(v, &struct_layout);
+    if (struct_bytes > 0) {
+        return rt_core_dict_struct_hash(
+            (const uint8_t*)((uintptr_t)v & ~(uintptr_t)7),
+            struct_bytes,
+            struct_layout,
+            depth + 1);
+    }
     /* A tagged immediate integer, or a word compared by identity. */
     if (rt_core_is_int(v)) return rt_core_dict_int_hash((uint64_t)rt_core_as_int(v));
     return rt_core_dict_mix((uint64_t)v);
@@ -18014,7 +18441,8 @@ static uint64_t rt_core_dict_array_hash(RtCoreArray* a, int depth) {
  * so hashing it by address cannot hide a hit. Only an insert can add an array
  * key, and every insert (resize included) goes through core_dict_put_seq, so
  * the flag is never missing when needed; a spuriously set flag costs a probe. */
-#define RT_CORE_DICT_FLAG_ARRAY_KEYS 0x01U
+#define RT_CORE_DICT_FLAG_ARRAY_KEYS  0x01U
+#define RT_CORE_DICT_FLAG_STRUCT_KEYS 0x02U
 
 static uint64_t rt_core_dict_hash(RtCoreDict* d, int64_t k, int inserting) {
     RtCoreString* s = rt_core_as_string(k);
@@ -18040,25 +18468,31 @@ static uint64_t rt_core_dict_hash(RtCoreDict* d, int64_t k, int inserting) {
             return rt_core_dict_array_hash(a, 0);
         }
     }
-    /* Struct AND class values reach here as raw rt_alloc blocks tagged
-     * TAG_HEAP, and nothing the runtime records tells them apart: codegen
-     * allocates both through the same path, rt_struct_alloc_typed's type id is
-     * a name hash with no struct/class kind, and a struct copy is an untyped
-     * rt_alloc block. Hashing by value would merge distinct field-equal class
-     * objects (visited sets, memo tables), so these keys stay IDENTITY-keyed,
-     * consistent with rt_core_dict_key_eq. A copied struct key therefore
-     * misses; value semantics needs a codegen-recorded struct-only marker.
-     * See dict_struct_key_identity_keyed_copied_key_misses_2026-09-13 and
-     * src/runtime/test/rt_dict_struct_key_hash_selfcheck.c. */
+    /* Value-struct allocations/copies marked with RT_BASIC_KIND_STRUCT via
+     * rt_struct_alloc_typed hash structurally by VALUE, while class objects
+     * (rt_alloc or RT_BASIC_KIND_CLASS) fall through to IDENTITY hashing so
+     * distinct field-equal class instances never merge (todo #1221). Lookups
+     * on dicts that never received a struct key skip the probe completely. */
+    if (inserting || (d->flags & RT_CORE_DICT_FLAG_STRUCT_KEYS)) {
+        uint64_t struct_layout = 0;
+        size_t struct_bytes = rt_core_value_struct_info(k, &struct_layout);
+        if (struct_bytes > 0) {
+            d->flags |= RT_CORE_DICT_FLAG_STRUCT_KEYS;
+            return rt_core_dict_struct_hash(
+                (const uint8_t*)((uintptr_t)k & ~(uintptr_t)7),
+                struct_bytes,
+                struct_layout,
+                0);
+        }
+    }
     return rt_core_dict_mix((uint64_t)k);
 }
 
-/* Key equality for the slot scan. Structural equality everywhere, with floats
- * (both top-level and inside tuple/array/enum keys) compared on the full
- * 64-bit pattern rt_core_dict_float_bits produces rather than by IEEE `==`.
- * Bitwise is what a hash key needs: it is exact and keeps NaN keys (and tuple
- * keys carrying NaN members) findable, while -0.0/+0.0 stay one key via the
- * fold and `==` on values keeps IEEE NaN != NaN. */
+/* Key equality for the slot scan. Structural equality everywhere (including
+ * RT_BASIC_KIND_STRUCT blocks, while RT_BASIC_KIND_CLASS / untyped class blocks
+ * remain identity-keyed), with floats (both top-level and inside tuple/array/
+ * enum/struct keys) compared on the full 64-bit pattern rt_core_dict_float_bits
+ * produces rather than by IEEE `==`. */
 static int rt_core_dict_key_eq(int64_t a, int64_t b) {
     int leaf = rt_core_eq_leaf(a, b, 1);
     if (leaf >= 0) return leaf;
@@ -18066,13 +18500,30 @@ static int rt_core_dict_key_eq(int64_t a, int64_t b) {
     RtCoreArray* right_array = rt_core_as_registered_array(b);
     RtCoreEnum* left_enum = rt_core_as_registered_enum(a);
     RtCoreEnum* right_enum = rt_core_as_registered_enum(b);
-    if (!left_array && !right_array && !left_enum && !right_enum) return 0;
-
     RtCoreEqPair visited[RT_CORE_EQ_MAX_ARRAY_PAIRS];
     if (left_array || right_array) {
         return rt_core_array_eq(left_array, right_array, visited, 0, 1);
     }
-    return rt_core_enum_eq(left_enum, right_enum, visited, 0, 1);
+    if (left_enum || right_enum) {
+        return rt_core_enum_eq(left_enum, right_enum, visited, 0, 1);
+    }
+    uint64_t left_layout = 0, right_layout = 0;
+    size_t left_struct = rt_core_value_struct_info(a, &left_layout);
+    if (left_struct > 0) {
+        size_t right_struct = rt_core_value_struct_info(b, &right_layout);
+        if (right_struct != left_struct) return 0;
+        return rt_core_struct_eq(
+            (const uint8_t*)((uintptr_t)a & ~(uintptr_t)7),
+            left_struct,
+            left_layout,
+            (const uint8_t*)((uintptr_t)b & ~(uintptr_t)7),
+            right_struct,
+            right_layout,
+            visited,
+            0,
+            1);
+    }
+    return 0;
 }
 
 /* Reader invalidation never prevents an ordinary dictionary mutation. Zero

@@ -10828,7 +10828,34 @@ impl MirLowering:
             self.struct_field_type_name[struct_name] = merged
         val canonical_symbol = self.canonical_mir_type_symbol(symbol)
         val struct_ty = MirType(kind: MirTypeKind.Struct(canonical_symbol))
+        # Keep declaration identity before MIR canonicalization/trait erasure.
+        # A class layout key is module-qualified and need not be a lexical
+        # symbol-table binding. Re-looking it up later loses constructor owner
+        # identity, while canonical_symbol belongs to the MIR-only ID domain.
+        val optional_declaration: HirSymbol? = self.symbols.get_symbol_raw(symbol.id)
+        var is_proven_value_struct = false
+        if optional_declaration != None:
+            if val present_decl_check = optional_declaration:
+                val decl_check: HirSymbol = present_decl_check
+                if decl_check.kind == SymbolKind.Struct and not self.class_type_names.contains(struct_name):
+                    is_proven_value_struct = true
         var b = self.builder
+        if is_proven_value_struct and struct_name != "":
+            var b_mod = b.module
+            var b_types = b_mod.types
+            if not b_types.has(canonical_symbol):
+                b_types[canonical_symbol] = MirTypeDef(
+                    symbol: canonical_symbol,
+                    name: struct_name,
+                    kind: MirTypeDefKind.Struct([]),
+                    is_export_c: false,
+                    export_name: "",
+                    alignment: 8,
+                    scalar_word_mask: 0,
+                    is_value_struct: true
+                )
+                b_mod.types = b_types
+                b.module = b_mod
         val dest = b.emit_aggregate(AggregateKind.Struct(canonical_symbol), ops,
             struct_ty)
         self.builder = b
@@ -10841,11 +10868,6 @@ impl MirLowering:
         # Track dest local -> struct NAME so a later `p.x` field read can recover
         # the field ordering (the pipeline has no expr type-inference).
         self.struct_value_syms[dest.id] = struct_name
-        # Keep declaration identity before MIR canonicalization/trait erasure.
-        # A class layout key is module-qualified and need not be a lexical
-        # symbol-table binding. Re-looking it up later loses constructor owner
-        # identity, while canonical_symbol belongs to the MIR-only ID domain.
-        val optional_declaration: HirSymbol? = self.symbols.get_symbol_raw(symbol.id)
         if optional_declaration != None:
             if val present_declaration = optional_declaration:
                 val declaration: HirSymbol = present_declaration

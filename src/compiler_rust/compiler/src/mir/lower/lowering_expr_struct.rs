@@ -247,6 +247,9 @@ impl<'a> MirLowerer<'a> {
             });
             dest
         })?;
+        if self.copies_as_value_struct(ty) {
+            self.fresh_value_struct_regs.insert(dest);
+        }
         if track_raw_fields {
             self.struct_init_raw_fields.insert(dest, raw_fields);
         }

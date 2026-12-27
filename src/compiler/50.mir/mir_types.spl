@@ -150,6 +150,9 @@ struct MirTypeDef:
     # (src/runtime/rt_ptrmap.h). lower_type erases unresolved and generic
     # types to I64, so MirFieldDef.type_ cannot stand in for this.
     scalar_word_mask: i64 = 0
+    # True for `struct` definitions (value semantics + structural dict key/eq),
+    # false for `class` definitions (reference identity) and enums/unions.
+    is_value_struct: bool = false
 
 """Type definition kind."""
 enum MirTypeDefKind:
@@ -487,6 +490,52 @@ fn mir_type_probe_shallow(t: MirType) -> text:
     else:
         "nil"
 
+# reason: low-level C runtime ABI packs exact 42-bit field-layout descriptor bits
+@allow(primitive_api)
+pub fn mir_value_struct_layout_desc_v1(type_def: MirTypeDef) -> i64:
+    """42-bit out-of-band RtStructTypeEntry layout descriptor for a value struct.
+    Uses scalar_word_mask so erased I64 reference/text/generic slots stay AUTO (0)."""
+    if not type_def.is_value_struct:
+        return 0
+    match type_def.kind:
+        case MirTypeDefKind.Struct(fields):
+            val one: u64 = 1
+            var layout: u64 = one
+            val max_fields = if fields.len() < 13: fields.len() else: 13
+            var idx = 0
+            while idx < max_fields:
+                var fkind: u64 = 0
+                if ((type_def.scalar_word_mask >> idx) & 1) == 1:
+                    match fields[idx].type_.kind:
+                        case MirTypeKind.Bool:
+                            fkind = 2
+                        case MirTypeKind.F64:
+                            fkind = 3
+                        case MirTypeKind.F32:
+                            fkind = 4
+                        case _:
+                            fkind = 1
+                val shift: u64 = (3 + 3 * idx) as u64
+                layout = layout | (fkind << shift)
+                idx = idx + 1
+            val layout_mask: u64 = (one << 42) - one
+            ((layout & layout_mask) as i64)
+        case _:
+            0
+
+# reason: low-level C runtime ABI packs exact 64-bit size and 42-bit layout descriptor bits
+@allow(primitive_api)
+pub fn mir_pack_value_struct_alloc_size_v1(alloc_bytes: i64, layout_desc: i64) -> i64:
+    """Pack actual byte size + 42-bit layout_desc into rt_struct_alloc_typed's size word."""
+    val one: u64 = 1
+    val bytes_max: i64 = ((one << 20) - one) as i64
+    if layout_desc <= 0 or alloc_bytes <= 0 or alloc_bytes > bytes_max:
+        return alloc_bytes
+    val layout_mask: u64 = (one << 42) - one
+    val clean_layout: u64 = ((layout_desc as u64) | one) & layout_mask
+    val has_layout_bit: u64 = one << 62
+    (((alloc_bytes as u64) | (clean_layout << 20) | has_layout_bit) as i64)
+
 # ============================================================================
 # Exports
 # ============================================================================
@@ -495,3 +544,4 @@ export LocalId, LocalKind, MirLocal
 export MirTypeKind, MirType, MirSignature, MirConstValue
 export mir_signature, mir_signature_simple, mir_local_id, mir_type_is_text
 export mir_type_probe_text, mir_type_probe_shallow
+export mir_value_struct_layout_desc_v1, mir_pack_value_struct_alloc_size_v1

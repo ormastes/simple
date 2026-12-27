@@ -1082,6 +1082,12 @@ pub struct CodegenBackend<M: Module> {
     /// for split-unit builds (`impl Trait2 for S` in another compilation unit).
     pub global_vtable_trait_redirects:
         std::sync::Arc<std::collections::BTreeMap<String, Vec<(String, String)>>>,
+    /// Declaration kind per named aggregate (`true` = value `struct`, `false` = `class`).
+    pub type_value_kinds: HashMap<String, bool>,
+    /// Snapshot of the MIR module's HIR type registry for value-struct field layout packing.
+    pub type_registry: crate::hir::TypeRegistry,
+    /// Whether this module explicitly tests runtime struct/class type IDs.
+    pub module_tests_struct_types: bool,
     /// Worker threads for Cranelift codegen in `compile_all_functions` (0/1 =
     /// serial). MIR->CLIF translation stays on the calling thread (it needs
     /// `&mut module`); each translated `Context` is compiled on a worker and
@@ -1190,6 +1196,9 @@ struct XlateInputs<'a> {
     fn_arities: &'a Arc<HashMap<String, usize>>,
     function_return_types: &'a HashMap<String, TypeId>,
     enum_defs: &'a Arc<HashMap<String, Vec<(String, Option<Vec<simple_parser::Type>>)>>>,
+    type_value_kinds: &'a HashMap<String, bool>,
+    type_registry: &'a crate::hir::TypeRegistry,
+    module_tests_struct_types: bool,
     tag_runtime_pool_join_result: bool,
     baremetal: bool,
     fam_arrays: bool,
@@ -1268,6 +1277,9 @@ fn translate_body<M: Module>(
             inputs.fn_arities,
             inputs.function_return_types,
             inputs.enum_defs,
+            inputs.type_value_kinds,
+            inputs.type_registry,
+            inputs.module_tests_struct_types,
             inputs.tag_runtime_pool_join_result,
             inputs.baremetal,
             inputs.fam_arrays,
@@ -1993,6 +2005,9 @@ impl<M: Module> CodegenBackend<M> {
             vtable_type_ids: BTreeMap::new(),
             vtable_trait_redirects: BTreeMap::new(),
             global_vtable_trait_redirects: std::sync::Arc::new(BTreeMap::new()),
+            type_value_kinds: HashMap::new(),
+            type_registry: crate::hir::TypeRegistry::new(),
+            module_tests_struct_types: false,
             codegen_workers: 0,
             jit_runtime_errors: false,
             trusted_closure_runtime: false,
@@ -2732,6 +2747,9 @@ impl<M: Module> CodegenBackend<M> {
             fn_arities,
             function_return_types,
             enum_defs,
+            type_value_kinds,
+            type_registry,
+            module_tests_struct_types,
             tag_runtime_pool_join_result,
             target,
             jit_runtime_errors,
@@ -2752,6 +2770,9 @@ impl<M: Module> CodegenBackend<M> {
             fn_arities,
             function_return_types,
             enum_defs,
+            type_value_kinds,
+            type_registry,
+            module_tests_struct_types: *module_tests_struct_types,
             tag_runtime_pool_join_result: *tag_runtime_pool_join_result,
             baremetal: target.is_baremetal(),
             fam_arrays: target.uses_fam_array_abi(),
@@ -3019,6 +3040,9 @@ impl<M: Module> CodegenBackend<M> {
             fn_arities: &self.fn_arities,
             function_return_types: &self.function_return_types,
             enum_defs: &self.enum_defs,
+            type_value_kinds: &self.type_value_kinds,
+            type_registry: &self.type_registry,
+            module_tests_struct_types: self.module_tests_struct_types,
             tag_runtime_pool_join_result: self.tag_runtime_pool_join_result,
             baremetal: self.target.is_baremetal(),
             fam_arrays: self.target.uses_fam_array_abi(),
@@ -3365,20 +3389,67 @@ impl<M: Module> CodegenBackend<M> {
             eprintln!("[rust-jit] compile_all references start functions={}", functions.len());
         }
         let mut referenced_names = referenced_call_names(&functions);
+        self.type_value_kinds = mir.type_value_kinds.clone();
+        self.type_registry = mir.type_registry.clone();
         let has_interp_call = functions.iter().any(|f| {
             f.blocks
                 .iter()
                 .any(|b| b.instructions.iter().any(|i| matches!(i, MirInst::InterpCall { .. })))
         });
-        if (std::any::type_name::<M>().contains("JITModule") || has_interp_call)
-            && !self.target.is_baremetal()
-            && (!mir.type_value_kinds.is_empty()
-                || mir
-                    .type_registry
-                    .iter()
-                    .any(|(_, t)| matches!(t, crate::hir::HirType::Struct { .. })))
-        {
-            referenced_names.insert("rt_struct_alloc_typed".to_string());
+        self.module_tests_struct_types = has_interp_call
+            || referenced_names.contains("rt_struct_check_type")
+            || referenced_names.contains("rt_struct_type_id");
+        fn deep_fields_have_unnamed(fields: &[crate::mir::AggregateFieldCopy]) -> bool {
+            fields
+                .iter()
+                .any(|f| f.type_name.is_none() || deep_fields_have_unnamed(&f.nested))
+        }
+        let mut has_value_struct_op = mir.type_value_kinds.values().any(|&v| v)
+            || mir.global_init_structs.values().any(|s| {
+                s.struct_name
+                    .as_deref()
+                    .is_some_and(|n| crate::codegen::shared::is_value_struct_name(&mir.type_value_kinds, n))
+            });
+        let mut has_unnamed_aggregate_copy = false;
+        for f in &functions {
+            for b in &f.blocks {
+                for inst in &b.instructions {
+                    match inst {
+                        MirInst::StructInit {
+                            struct_name: Some(name),
+                            ..
+                        } if crate::codegen::shared::is_value_struct_name(&mir.type_value_kinds, name) => {
+                            has_value_struct_op = true;
+                        }
+                        MirInst::AggregateCopy {
+                            type_name,
+                            deep_fields,
+                            ..
+                        } => {
+                            has_value_struct_op = true;
+                            if type_name.is_none() || deep_fields_have_unnamed(deep_fields) {
+                                has_unnamed_aggregate_copy = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if !self.target.is_baremetal() {
+            if has_value_struct_op
+                || ((std::any::type_name::<M>().contains("JITModule") || has_interp_call)
+                    && (!mir.type_value_kinds.is_empty()
+                        || mir
+                            .type_registry
+                            .iter()
+                            .any(|(_, t)| matches!(t, crate::hir::HirType::Struct { .. }))))
+            {
+                referenced_names.insert("rt_struct_alloc_typed".to_string());
+            }
+            if has_unnamed_aggregate_copy {
+                referenced_names.insert("rt_struct_type_id".to_string());
+            }
         }
         if module_init_trace_enabled() {
             // The generated trace runs from __module_init rather than a MIR
@@ -4299,15 +4370,21 @@ impl<M: Module> CodegenBackend<M> {
             let header_bytes: i64 = if vtable_data_id.is_some() { 8 } else { 0 };
             let size = ((init.fields.len() * 8) as i64 + header_bytes).max(8);
             let size_val = builder.ins().iconst(types::I64, size);
-            let struct_ptr = if let (false, Some(name), Some(&typed_alloc_id)) = (
-                self.target.is_baremetal(),
+            let is_val_struct = init
+                .struct_name
+                .as_deref()
+                .is_some_and(|name| crate::codegen::shared::is_value_struct_name(&self.type_value_kinds, name));
+            let emit_typed = !self.target.is_baremetal()
+                && (is_val_struct || self.jit_runtime_errors || self.module_tests_struct_types);
+            let struct_ptr = if let (true, Some(name), Some(&typed_alloc_id)) = (
+                emit_typed,
                 init.struct_name.as_deref(),
                 self.runtime_funcs.get("rt_struct_alloc_typed"),
             ) {
                 let typed_alloc_ref = self.module.declare_func_in_func(typed_alloc_id, builder.func);
                 let type_id_val = builder
                     .ins()
-                    .iconst(types::I64, crate::codegen::shared::struct_runtime_type_id(name));
+                    .iconst(types::I64, crate::codegen::shared::struct_alloc_flags(Some(name), is_val_struct));
                 let call_inst = builder.ins().call(typed_alloc_ref, &[size_val, type_id_val]);
                 builder.inst_results(call_inst)[0]
             } else {
