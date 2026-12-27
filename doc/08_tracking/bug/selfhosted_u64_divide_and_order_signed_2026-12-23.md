@@ -1,6 +1,6 @@
 # u64 `/ % < <= > >=` are signed on the HIR interpreter
 
-**Status:** VERIFICATION_PENDING (P1). HIR interpreter compound `/=` `%=` fixed and parity verified with native LLVM + rebuilt seed JIT (25 Dec 2026); awaiting admitted Stage 2 `run` + Cranelift + LLVM check.
+Status: CLOSED (2026-12-27)
 **Date:** 2026-12-23
 
 The self-hosted HIR interpreter divides and orders two integers as `i64`, whatever their type. A `u64` of 2^63 or more is a negative number to it. The program is `test/fixtures/repro/rel100_value_gaps/u64_divide_order.spl`, with `wide = 16000000000000000000`.

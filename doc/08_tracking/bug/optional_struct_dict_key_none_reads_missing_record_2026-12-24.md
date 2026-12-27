@@ -1,6 +1,6 @@
 # Native: an absent optional struct key reads the field of a missing record
 
-**Status:** FIXED (P1, verified 2026-12-27 wave1a-vp-verify)
+Status: CLOSED (2026-12-27)
 **Date:** 2026-12-24
 
 `var d: Dict<Sid, i64>` with `struct Sid: id: i64`, and a key `k: Sid?` that is `None`.
