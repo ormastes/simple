@@ -1,0 +1,127 @@
+# @tag: unit, app, dashboard
+# @cover src/app/dashboard.views/assistant.spl
+# @cover src/app/dashboard.views/assistant_status.spl
+# @cover src/app/dashboard.views/assistant_sessions.spl
+# @cover src/app/dashboard.views/assistant_timeline.spl
+# @cover src/app/dashboard.views/assistant_tasks.spl
+# @cover src/app/dashboard.views/assistant_common.spl
+# Tracks: dashboard_assistant_views_read_absent_fields_2026-12-25
+# @req REQ-SSPEC-UNIT
+"""
+# Assistant dashboard views render AssistantDashboardSnapshot and AssistantSessionRecord
+
+Reproducer for dashboard_assistant_views_read_absent_fields_2026-12-25: exercises
+all assistant dashboard view renderers (text and HTML) against real
+AssistantDashboardSnapshot, AssistantSessionRecord, and AssistantTimelineRecord
+instances.
+"""
+
+use std.spec.{describe, it, expect, step}
+use app.dashboard.assistant_collectors.{AssistantDashboardSnapshot}
+use app.dashboard.views.assistant.{render_assistant_text, render_assistant_html}
+use app.dashboard.views.assistant_status.{assistant_status_text, assistant_status_html}
+use app.dashboard.views.assistant_sessions.{assistant_sessions_text, assistant_sessions_html}
+use app.dashboard.views.assistant_timeline.{assistant_timeline_text, assistant_timeline_html}
+use app.dashboard.views.assistant_tasks.{assistant_tasks_text, assistant_tasks_html}
+use app.mcp.assistant.{AssistantSessionRecord, AssistantTimelineRecord}
+use app.ui.render.types.{RenderConfig}
+
+fn _make_session(id: text, name: text, mode: text, state: text, parent: text,
+        children: [text], events: i64, errors: i64, updated_ms: i64,
+        warnings: [text]) -> AssistantSessionRecord:
+    var rec = AssistantSessionRecord.new(id, name, "prompt", mode, parent, "", "obj")
+    rec.state = state
+    rec.provider = "anthropic"
+    rec.model = "claude-sonnet"
+    rec.last_event_kind = "tool_call"
+    rec.last_event_detail = "ran build check"
+    rec.last_event_time_ms = updated_ms
+    rec.updated_at_ms = updated_ms
+    rec.event_count = events
+    rec.error_count = errors
+    rec.children = children
+    rec.warnings = warnings
+    rec
+
+fn _make_timeline(session_id: text, ts_ms: i64, kind: text, title: text, detail: text) -> AssistantTimelineRecord:
+    var ev = AssistantTimelineRecord.new(session_id, kind, detail, "")
+    ev.timestamp_ms = ts_ms
+    ev.title = title
+    ev.detail = detail
+    ev.severity = "info"
+    ev
+
+describe "assistant dashboard views on AssistantDashboardSnapshot":
+    it "renders text and HTML cleanly for an empty snapshot":
+        val empty_snap = AssistantDashboardSnapshot.empty(".build/assistant-store")
+        val cfg = RenderConfig.default()
+
+        val txt = render_assistant_text(empty_snap, cfg)
+        expect(txt).to_contain("Assistant Dashboard")
+        expect(txt).to_contain(".build/assistant-store")
+        expect(txt).to_contain("Sessions: 0")
+        expect(txt).to_contain("No assistant sessions found.")
+        expect(txt).to_contain("No timeline events available")
+        expect(txt).to_contain("No task tree available.")
+
+        val html = render_assistant_html(empty_snap, cfg)
+        expect(html).to_contain("<h1>Assistant Dashboard</h1>")
+        expect(html).to_contain(".build/assistant-store")
+        expect(html).to_contain("No assistant sessions found.")
+        expect(html).to_contain("No task tree available.")
+
+    it "renders status, sessions, timeline, warnings, and task tree from real records":
+        step("build a snapshot with root running session, child degraded session, warnings, and timeline")
+        val root_sess = _make_session(
+            "sess-root-01", "Primary Build Session", "live", "running", "",
+            ["sess-child-02"], 12, 0, 1700001000, ["disk cache approaching limit"])
+        val child_sess = _make_session(
+            "sess-child-02", "Verifier Subtask", "replay", "degraded", "sess-root-01",
+            [], 5, 1, 1700002000, [])
+        val ev1 = _make_timeline("sess-root-01", 1700001500, "tick", "Build Tick", "compiled 4 modules")
+
+        val snap = AssistantDashboardSnapshot(
+            selected_session_id: "sess-root-01",
+            total_sessions: 2,
+            sessions: [root_sess, child_sess],
+            timeline: [ev1],
+            notifications: [],
+            source_root: "/tmp/assistant-store",
+            mode: "live"
+        )
+        val cfg = RenderConfig.default()
+
+        val status_txt = assistant_status_text(snap, cfg)
+        expect(status_txt).to_contain("Source: /tmp/assistant-store")
+        expect(status_txt).to_contain("Sessions: 2  Live: 1  Replay: 1  Degraded: 1")
+        expect(status_txt).to_contain("Events: 17")
+        expect(status_txt).to_contain("Updated: 1700002000ms")
+        expect(status_txt).to_contain("disk cache approaching limit")
+        expect(status_txt).to_contain("anthropic")
+
+        val sessions_txt = assistant_sessions_text(snap, cfg)
+        expect(sessions_txt).to_contain("Primary Build Session")
+        expect(sessions_txt).to_contain("Verifier Subtask")
+        expect(sessions_txt).to_contain("RUNNING")
+        expect(sessions_txt).to_contain("DEGRADED")
+
+        val timeline_txt = assistant_timeline_text(snap, cfg)
+        expect(timeline_txt).to_contain("1700001500ms")
+        expect(timeline_txt).to_contain("Build Tick")
+        expect(timeline_txt).to_contain("compiled 4 modules")
+
+        val tasks_txt = assistant_tasks_text(snap, cfg)
+        expect(tasks_txt).to_contain("Primary Build Session")
+        expect(tasks_txt).to_contain("Verifier Subtask")
+        expect(tasks_txt).to_contain("[1 children]")
+
+        val full_html = render_assistant_html(snap, cfg)
+        expect(full_html).to_contain("Source: /tmp/assistant-store")
+        expect(full_html).to_contain("Primary Build Session")
+        expect(full_html).to_contain("Verifier Subtask")
+        expect(full_html).to_contain("disk cache approaching limit")
+        expect(full_html).to_contain("1700001500ms")
+        expect(assistant_status_html(snap, cfg)).to_contain("Focused Session")
+        expect(assistant_sessions_html(snap, cfg)).to_contain("data-table")
+        expect(assistant_timeline_html(snap, cfg)).to_contain("Build Tick")
+        expect(assistant_tasks_html(snap, cfg)).to_contain("1 roots")

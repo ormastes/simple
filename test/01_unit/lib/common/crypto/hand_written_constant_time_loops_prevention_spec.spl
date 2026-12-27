@@ -1,15 +1,32 @@
 # Prevention spec for hand_written_constant_time_loops_2026-12-23:
-# Every converted comparison site must route through std.common.crypto.constant_time
-# (constant_time_compare, constant_time_compare_bytes, or black_box) instead of
-# ending an XOR-accumulate loop with a bare `diff == 0` / `diff != 0` check.
+# Every live non-frozen comparison site must route through
+# std.common.crypto.constant_time (constant_time_compare,
+# constant_time_compare_bytes, black_box_is_zero, or black_box) inside the
+# comparison routine itself, with no bare `diff == 0` / `difference == 0` /
+# `acc == 0` / `is_zero == 1u64` verdict.
 
-use std.spec
-use std.spec.step
+use std.spec.{describe, it, expect, step}
 use std.nogc_sync_mut.io_runtime.{file_read}
 
+fn _extract_fn_body(source: text, signature: text) -> text:
+    val start = source.index_of(signature) ?? -1
+    if start < 0:
+        return ""
+    val rest = source.substring(start)
+    val lines = rest.split("\n")
+    var out: [text] = []
+    var i = 0
+    while i < lines.len():
+        val line = lines[i]
+        if i > 0 and line != "" and not line.starts_with(" ") and not line.starts_with("\t") and not line.starts_with("#"):
+            break
+        out.push(line)
+        i = i + 1
+    out.join("\n")
+
 describe "shared constant_time barrier adoption":
-    it "routes every converted file through std.common.crypto.constant_time":
-        step("given all 18 converted files when scanned then each imports std.common.crypto.constant_time and uses constant_time_compare, constant_time_compare_bytes, or black_box")
+    it "routes every live non-frozen secret compare file through constant_time":
+        step("given all 31 live non-frozen files when scanned then each imports constant_time and calls a shared compare or barrier")
         val files = [
             "src/lib/common/app_interface/authority.spl",
             "src/lib/common/structural/transfer/process_frame_auth.spl",
@@ -24,20 +41,65 @@ describe "shared constant_time barrier adoption":
             "src/lib/nogc_async_mut_noalloc/tls/aes128_gcm.spl",
             "src/lib/gc_async_mut/http/auth/digest.spl",
             "src/lib/nogc_sync_mut/tls/validation.spl",
+            "src/lib/nogc_sync_mut/tls/_TlsUtilities/hex_encoding.spl",
             "src/lib/nogc_sync_mut/database/server/capability.spl",
             "src/lib/nogc_sync_mut/composition/environment_variants/codec_v1.spl",
             "src/lib/nogc_sync_mut/http/auth/digest.spl",
             "src/lib/nogc_async_mut/http/auth/digest.spl",
-            "src/app/package.registry/signing.spl"
+            "src/lib/nogc_sync_mut/security/ssod/authority_store_v1.spl",
+            "src/lib/nogc_sync_mut/security/ssod/ssod_server_v1.spl",
+            "src/lib/nogc_sync_mut/security/sso/pkce_v1.spl",
+            "src/lib/nogc_sync_mut/security/web/bff_v1.spl",
+            "src/app/package.registry/signing.spl",
+            "src/app/simple_process_manager/approval_broker.spl",
+            "src/app/enterprise_store_app/csrf.spl",
+            "src/app/ui.web/session_token.spl",
+            "src/app/ui.web/ui_session.spl",
+            "src/app/web_stack_sample/app.spl",
+            "src/app/test/x25519mlkem768_pinned_workload.spl",
+            "src/lib/common/math/field/fe_p256.spl",
+            "src/lib/common/math/bignum/fixed.spl"
         ]
         for path in files:
             val body = file_read(path)
-            expect(body).to_contain("use std.common.crypto.constant_time.")
+            val imports_ct = (body.contains("use std.common.crypto.constant_time.")
+                or body.contains("use common.crypto.constant_time."))
+            expect(imports_ct).to_equal(true)
             val uses_shared = (body.contains("constant_time_compare(")
                 or body.contains("_shared_ct_compare(")
                 or body.contains("constant_time_compare_bytes(")
+                or body.contains("black_box_is_zero(")
                 or body.contains("black_box("))
             expect(uses_shared).to_equal(true)
+
+    it "places the shared barrier inside the compare routines themselves":
+        step("inspect compare function bodies directly rather than merely checking file-wide mentions")
+        val pinned_body = _extract_fn_body(
+            file_read("src/app/test/x25519mlkem768_pinned_workload.spl"),
+            "fn _pinned_same(")
+        expect(pinned_body).to_contain("black_box_is_zero(difference)")
+        expect(pinned_body.contains("difference == 0")).to_equal(false)
+
+        val fe_eq_body = _extract_fn_body(
+            file_read("src/lib/common/math/field/fe_p256.spl"),
+            "fn fe_eq(")
+        expect(fe_eq_body).to_contain("black_box_is_zero(")
+        expect(fe_eq_body.contains("is_zero == 1u64")).to_equal(false)
+
+        val fixed_src = file_read("src/lib/common/math/bignum/fixed.spl")
+        val fx_eq_body = _extract_fn_body(fixed_src, "pub fn fx_eq(")
+        expect(fx_eq_body).to_contain("black_box_is_zero(diff)")
+        expect(fx_eq_body.contains("diff == 0")).to_equal(false)
+
+        val is_zero_body = _extract_fn_body(fixed_src, "pub fn is_zero_ct(")
+        expect(is_zero_body).to_contain("black_box_is_zero(acc)")
+        expect(is_zero_body.contains("acc == 0")).to_equal(false)
+
+        val tls_hex_body = _extract_fn_body(
+            file_read("src/lib/nogc_sync_mut/tls/_TlsUtilities/hex_encoding.spl"),
+            "fn constant_time_compare(")
+        expect(tls_hex_body).to_contain("black_box_is_zero(diff)")
+        expect(tls_hex_body.contains("diff == 0")).to_equal(false)
 
     it "keeps no bare diff == 0 or diff != 0 verdict in converted files":
         step("given the converted files when checked then no bare diff/difference/different zero test remains")
@@ -55,11 +117,14 @@ describe "shared constant_time barrier adoption":
             "src/lib/nogc_async_mut_noalloc/tls/aes128_gcm.spl",
             "src/lib/gc_async_mut/http/auth/digest.spl",
             "src/lib/nogc_sync_mut/tls/validation.spl",
+            "src/lib/nogc_sync_mut/tls/_TlsUtilities/hex_encoding.spl",
             "src/lib/nogc_sync_mut/database/server/capability.spl",
             "src/lib/nogc_sync_mut/composition/environment_variants/codec_v1.spl",
             "src/lib/nogc_sync_mut/http/auth/digest.spl",
             "src/lib/nogc_async_mut/http/auth/digest.spl",
-            "src/app/package.registry/signing.spl"
+            "src/app/package.registry/signing.spl",
+            "src/app/test/x25519mlkem768_pinned_workload.spl",
+            "src/lib/common/math/bignum/fixed.spl"
         ]
         for path in files:
             val body = file_read(path)

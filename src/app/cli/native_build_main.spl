@@ -145,7 +145,8 @@ use app.cli.shard_mem_clamp.{shard_threads_mem_cap, shard_worker_budget_kb,
     shard_worker_final_persist_kib_v1,
     shard_worker_record_source_v1, SHARD_TREE_GRANT_ENV_V1, shard_child_tree_grant_kib_v1,
     shard_parse_fanout_grant_kib_v1,
-    shard_pool_unmeasured_window_v1, shard_pool_tree_budget_defaulted_v1,
+    shard_pool_unmeasured_window_v1, shard_pool_round_measured_peak_kib_v1,
+    shard_pool_tree_budget_defaulted_v1,
     shard_pool_enforced_tree_cap_kib_v1, shard_pool_subtree_rss_breach_kib_v1}
 use app.cli.shard_pool_admission_note.{ShardPoolAdmissionV1, shard_pool_held_by_v1, shard_pool_admission_note_v1,
     shard_tree_held_peak_kib_v1, shard_tree_peak_note_v1}
@@ -2032,6 +2033,12 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                 if delta_sample_kib > delta_peak_kib:
                     delta_peak_kib = delta_sample_kib
                 observed_peak_kib = shard_worker_peak_select_kib_v1(pid_peak_kib, delta_peak_kib)
+                if label == "file-worker" and recorded_peak <= 0 and completed_peak_kib <= 0 and observed_peak_kib > 0:
+                    val round_scope = shard_pool_live_probe_scope_begin_v1()
+                    val round_done = native_build_file_worker_round_finished_v1(queue_dir)
+                    val _round_scope_closed = shard_pool_live_probe_scope_end_v1(round_scope)
+                    completed_peak_kib = shard_pool_round_measured_peak_kib_v1(
+                        completed_peak_kib, observed_peak_kib, round_done)
                 val inrun_record_kib = shard_worker_inrun_record_kib_v1(observed_peak_kib, commit_peak_kib, pid_peak_kib, commit_host)
                 if inrun_record_kib > 0:
                     if producer != "" and inrun_record_kib > persisted_peak_kib:
@@ -3119,10 +3126,29 @@ pub fn native_build_strip_clean_flag_v1(args: [text]) -> [text]:
         index = index + 1
     out
 
-# reason: boolean clean-cache status consumed directly by native-build coordinator and unit tests
+# True once at least one file-worker round has published a completion receipt
+# into `queue_dir`. Used in a fresh cache so the unmeasured-peak single-worker
+# clamp opens after the first finished round instead of waiting for a long-lived
+# file worker to exit.
+# reason: boolean ledger probe for finished file-worker round detection
 @allow(primitive_api)
-pub fn native_build_clean_file_worker_cache_v1(args: [text]) -> bool:
-    var ok = true
+pub fn native_build_file_worker_round_finished_v1(queue_dir: text) -> bool:
+    if queue_dir == "" or not dir_exists(queue_dir):
+        return false
+    for entry in dir_list_or_empty(queue_dir):
+        val name = basename(entry.replace("\\", "/"))
+        if name.ends_with(".receipt"):
+            return true
+    false
+
+# Returns the first cache scope or incremental directory that remained present
+# after a clean wipe attempt, or "" when all target directories are gone.
+# A false return from dir_remove_all is counted as a failure only when the
+# directory still exists afterwards, so a concurrent removal is not an error.
+# reason: path-returning clean-cache helper consumed by coordinator and unit tests
+@allow(primitive_api)
+pub fn native_build_clean_file_worker_cache_remaining_v1(args: [text]) -> text:
+    var remaining = ""
     val cache_root = native_cache_build_root(
         native_build_cache_dir_base_for_v1(args, env_get("SIMPLE_NATIVE_BUILD_CACHE_DIR") ?? ""))
     if cache_root != "" and dir_exists(cache_root):
@@ -3130,17 +3156,24 @@ pub fn native_build_clean_file_worker_cache_v1(args: [text]) -> bool:
             val name = basename(entry.replace("\\", "/"))
             if disk_bound_keyed_hex_name_v1(name, "s", 33):
                 val scope_dir = "{cache_root}/{name}"
-                if not dir_remove_all(scope_dir):
-                    ok = false
+                if not dir_remove_all(scope_dir) and dir_exists(scope_dir):
+                    if remaining == "":
+                        remaining = scope_dir
     val inc_output = output_path_arg(args)
     if inc_output != "":
         val inc_producer = file_worker_inc_producer_v1(
             native_build_cache_scope_key(None, None, [], 0, native_build_frontend_identity()), args)
         val inc_dir = file_worker_inc_dir_v1(machine_cache_root(), inc_producer, path_absolute(inc_output))
         if inc_dir != "" and dir_exists(inc_dir):
-            if not dir_remove_all(inc_dir):
-                ok = false
-    ok
+            if not dir_remove_all(inc_dir) and dir_exists(inc_dir):
+                if remaining == "":
+                    remaining = inc_dir
+    remaining
+
+# reason: boolean clean-cache status consumed directly by native-build coordinator and unit tests
+@allow(primitive_api)
+pub fn native_build_clean_file_worker_cache_v1(args: [text]) -> bool:
+    native_build_clean_file_worker_cache_remaining_v1(args) == ""
 
 pub fn native_build_focused_capsule_shards_v1(base: [text], args: [text], allow_mir: bool) -> text:
     if (env_get("SIMPLE_MIR_SHARD") ?? "") != "" or (env_get("SIMPLE_HIR_SHARD") ?? "") != "" or
@@ -3185,8 +3218,11 @@ pub fn native_build_focused_capsule_shards_v1(base: [text], args: [text], allow_
     val effective_base = if clean_requested: native_build_strip_clean_flag_v1(base) else: base
     val effective_args = if clean_requested: native_build_strip_clean_flag_v1(args) else: args
     if clean_requested:
-        if not native_build_clean_file_worker_cache_v1(effective_args):
-            eprint "[capsule-shard] warning: clean cache wipe incomplete before unified file-worker pool"
+        val remaining_clean_dir = native_build_clean_file_worker_cache_remaining_v1(effective_args)
+        if remaining_clean_dir != "":
+            _shard_aggregate_fail_reason_v1 = "native-build failed to remove clean cache scope: {remaining_clean_dir}"
+            native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_CLEAN", old_clean_env)
+            return "fail"
         env_unset("SIMPLE_NATIVE_BUILD_CLEAN")
     val result = _native_build_focused_capsule_shards_run_v1(effective_base, effective_args, allow_mir, simple_bin)
     if clean_requested:

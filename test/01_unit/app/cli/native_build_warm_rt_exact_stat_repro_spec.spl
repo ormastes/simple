@@ -1,0 +1,74 @@
+# @tag: unit, cli, native_build
+# @cover src/app/cli/native_build_warm_receipt.spl
+# Tracks: native_build_runtime_source_digest_trusts_size_and_mtime_seconds_2026-12-25
+# @req REQ-SSPEC-UNIT
+"""
+# Warm runtime source exact-stat reproducer spec
+
+Exercises the exact-stat policy gate (`native_build_warm_rt_use_exact_stat_v1`)
+and runtime source identity calculation (`native_build_link_identity_v1`) against
+an isolated temporary `SIMPLE_PROJECT_ROOT` containing `src/runtime/runtime.c`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{
+    env_get_opt, env_set, file_write, dir_create_all, dir_remove_all, getpid
+}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.env.variables.{env_unset}
+use app.cli.native_build_warm_receipt.{
+    native_build_link_identity_v1,
+    native_build_warm_receipt_cache_reset_v1,
+    native_build_warm_rt_use_exact_stat_v1
+}
+
+describe "warm runtime source exact-stat reproducer":
+    it "routes non-Windows AOT native builds to exact stat memo and keeps walk memo on Windows or interpreter":
+        step("verify exact-stat policy matrix across OS and AOT/interpreter runtime modes")
+        expect(native_build_warm_rt_use_exact_stat_v1("linux", true)).to_equal(true)
+        expect(native_build_warm_rt_use_exact_stat_v1("macos", true)).to_equal(true)
+        expect(native_build_warm_rt_use_exact_stat_v1("freebsd", true)).to_equal(true)
+        expect(native_build_warm_rt_use_exact_stat_v1("windows", true)).to_equal(false)
+        expect(native_build_warm_rt_use_exact_stat_v1("linux", false)).to_equal(false)
+
+    it "recomputes link identity when runtime C source content changes under an isolated project root":
+        val root = "{get_temp_dir()}/nb_warm_rt_exact_repro_{getpid()}"
+        val _drop_pre = dir_remove_all(root)
+        val rt_dir = "{root}/src/runtime"
+        val cache_dir = "{root}/cache"
+        expect(dir_create_all(rt_dir)).to_equal(true)
+        expect(dir_create_all(cache_dir)).to_equal(true)
+        val rt_file = "{rt_dir}/runtime.c"
+        expect(file_write(rt_file, r"int rt_probe(void) { return 1; }" + "\n")).to_equal(true)
+
+        val saved_root = env_get_opt("SIMPLE_PROJECT_ROOT")
+        val saved_walk_disk = env_get_opt("SIMPLE_WARM_RT_WALK_DISK_MEMO")
+        env_set("SIMPLE_PROJECT_ROOT", root)
+        env_set("SIMPLE_WARM_RT_WALK_DISK_MEMO", "0")
+        native_build_warm_receipt_cache_reset_v1()
+
+        step("compute initial link identity and verify stability on repeat")
+        val args = ["--cache-dir", cache_dir, "--entry", "src/app/cli/main.spl"]
+        val id_first = native_build_link_identity_v1(args)
+        val id_repeat = native_build_link_identity_v1(args)
+
+        step("replace runtime C source and recompute link identity after cache reset")
+        expect(file_write(rt_file, r"int rt_probe(void) { return 22; }" + "\n")).to_equal(true)
+        native_build_warm_receipt_cache_reset_v1()
+        val id_after = native_build_link_identity_v1(args)
+
+        if val prev_root = saved_root:
+            env_set("SIMPLE_PROJECT_ROOT", prev_root)
+        else:
+            env_unset("SIMPLE_PROJECT_ROOT")
+        if val prev_disk = saved_walk_disk:
+            env_set("SIMPLE_WARM_RT_WALK_DISK_MEMO", prev_disk)
+        else:
+            env_unset("SIMPLE_WARM_RT_WALK_DISK_MEMO")
+        native_build_warm_receipt_cache_reset_v1()
+        val _drop_post = dir_remove_all(root)
+
+        expect(id_first.len()).to_be_greater_than(0)
+        expect(id_repeat).to_equal(id_first)
+        expect(id_after.len()).to_be_greater_than(0)
+        expect(id_after != id_first).to_equal(true)

@@ -1,0 +1,38 @@
+# @tag: unit, cli, native_build
+# @cover src/app/cli/native_build_warm_receipt.spl
+# Tracks: native_build_runtime_source_digest_trusts_size_and_mtime_seconds_2026-12-25
+# @req REQ-SSPEC-UNIT
+"""
+# Warm runtime source exact-stat policy prevention spec
+
+Verifies that native_build_warm_rt_use_exact_stat_v1 selects the exact
+inode+ctime+mtime_ns stat memo on every non-Windows AOT native host and that
+_warm_runtime_source_identity_with_counters bypasses both in-memory and
+on-disk size/mtime-second walk memos whenever exact_stat is enabled.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_read}
+use app.cli.native_build_warm_receipt.{native_build_warm_rt_use_exact_stat_v1}
+
+describe "warm runtime source exact-stat policy":
+    it "enables exact inode+ctime stat memo off Windows for AOT native builds only":
+        step("non-Windows AOT native hosts require exact stat memo")
+        expect(native_build_warm_rt_use_exact_stat_v1("linux", true)).to_equal(true)
+        expect(native_build_warm_rt_use_exact_stat_v1("macos", true)).to_equal(true)
+        expect(native_build_warm_rt_use_exact_stat_v1("freebsd", true)).to_equal(true)
+
+        step("Windows and interpreter builds keep the walk memo path")
+        expect(native_build_warm_rt_use_exact_stat_v1("windows", true)).to_equal(false)
+        expect(native_build_warm_rt_use_exact_stat_v1("windows", false)).to_equal(false)
+        expect(native_build_warm_rt_use_exact_stat_v1("linux", false)).to_equal(false)
+        expect(native_build_warm_rt_use_exact_stat_v1("macos", false)).to_equal(false)
+
+    it "bypasses memory/disk walk memos and walk-memo stores when exact_stat is true":
+        val src = file_read("src/app/cli/native_build_warm_receipt.spl") ?? ""
+        expect(src).to_contain("val exact_stat = native_build_warm_rt_use_exact_stat_v1(host_os(), process_runtime_is_aot_native_v1())")
+        expect(src).to_contain("val walk_hit = if exact_stat: \"\" else: _warm_rt_walk_memo_try_v1(walk_memo_key)")
+        expect(src).to_contain("if not exact_stat and (env_get(\"SIMPLE_WARM_RT_WALK_DISK_MEMO\") ?? \"\") != \"0\":")
+        expect(src).to_contain("elif exact_stat:")
+        expect(src).to_contain("_warm_rt_stat_memo_try_v1(root, sorted_paths, stat_lookup_path, stat_buf, ref_ns)")
+        expect(src).to_contain("if exact_stat:\n        return (tree_digest, next_counters)")
