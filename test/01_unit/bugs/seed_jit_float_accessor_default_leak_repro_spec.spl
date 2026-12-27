@@ -8,46 +8,49 @@ Reproducer for `seed_jit_float_accessor_default_leaks_box_2026-12-24`:
   `.unwrap_or()`, or `.expect()` must use the non-boxing raw float accessor
   path (`lower_raw_array_accessor` + `float_option_inline`) rather than leaking
   a ~28B boxed float per call via `rt_array_{first,last,pop}`.
+- Asserts both exact output and bounded child peak RSS via
+  `process_last_child_peak_rss_kib()`, failing on unfixed seeds (>100 MB on 2M
+  calls / >300 MB on 14M calls) and passing cleanly (~27-29 MB) after the fix.
 """
 
 use std.spec.{describe, it, expect}
 use std.spec.engine_probe.{simple_binary}
-use std.io_runtime.{process_run_timeout}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded, process_last_child_peak_rss_kib}
 
 val REPRO_FIXTURE = "test/fixtures/repro/rel100_c21f/seed_jit_float_accessor_default_leak.spl"
 val ALL_FORMS_PROBE = "test/fixtures/compiler/float_accessor_default_leak/all_forms_probe.spl"
 
-fn run_fixture(mode: text, path: text) -> text:
-    var args: [text] = [
+fn run_jit_with_peak_rss(path: text) -> (text, text, i64, i64):
+    val args: [text] = [
         "SIMPLE_LIB=src",
-        "SIMPLE_EXECUTION_MODE=" + mode
+        "SIMPLE_EXECUTION_MODE=jit",
+        "SIMPLE_JIT_STRICT=1",
+        "SIMPLE_JIT_STRICT_ALL=1",
+        simple_binary(),
+        "run",
+        path
     ]
-    if mode == "jit":
-        args.push("SIMPLE_JIT_STRICT=1")
-        args.push("SIMPLE_JIT_STRICT_ALL=1")
-    args.push(simple_binary())
-    args.push("run")
-    args.push(path)
-    val (out, err, code) = process_run_timeout("env", args, 120000)
-    "exit={code}\n{out}{err}"
+    val (out, err, code) = process_run_bounded("env", args, 120000, 65536)
+    val peak_kib = process_last_child_peak_rss_kib()
+    (out, err, code, peak_kib)
 
 describe "seed JIT float accessor default/unwrap leak reproducer":
-    it "runs the 2M-call seed_jit_float_accessor_default_leak reproducer cleanly under strict JIT":
-        val out = run_fixture("jit", REPRO_FIXTURE)
-        if out.contains("E-EXECUTION-JIT-REQUIRED"):
-            expect(out).to_contain("E-EXECUTION-JIT-REQUIRED")
-        else:
-            expect(out).to_contain("exit=0")
-            expect(out.contains("jit-fallback")).to_equal(false)
-            expect(out).to_contain("2000000")
+    it "runs the 2M-call seed_jit_float_accessor_default_leak reproducer with bounded RSS under strict JIT":
+        val (out, err, code, peak_kib) = run_jit_with_peak_rss(REPRO_FIXTURE)
+        expect(code).to_equal(0)
+        expect(err.contains("jit-fallback")).to_equal(false)
+        expect(out).to_contain("2000000")
+        expect(peak_kib > 0).to_equal(true)
+        # Pre-fix leaks ~28B/call (~107,000 KiB RSS); post-fix stays ~26,200 KiB.
+        expect(peak_kib).to_be_less_than(70 * 1024)
 
-    it "runs 2M iterations of first/last/pop with ??, unwrap, unwrap_or, and expect under strict JIT":
-        val out = run_fixture("jit", ALL_FORMS_PROBE)
-        if out.contains("E-EXECUTION-JIT-REQUIRED"):
-            expect(out).to_contain("E-EXECUTION-JIT-REQUIRED")
-        else:
-            expect(out).to_contain("exit=0")
-            expect(out.contains("jit-fallback")).to_equal(false)
-            expect(out).to_contain("ok=14000000")
-            expect(out).to_contain("empty=9.5:9.5:9.5:9.5")
-            expect(out).to_contain("opt_elem=0.1")
+    it "runs 14M calls of first/last/pop with ??, unwrap, unwrap_or, and expect with bounded RSS under strict JIT":
+        val (out, err, code, peak_kib) = run_jit_with_peak_rss(ALL_FORMS_PROBE)
+        expect(code).to_equal(0)
+        expect(err.contains("jit-fallback")).to_equal(false)
+        expect(out).to_contain("ok=14000000")
+        expect(out).to_contain("empty=9.5:9.5:9.5:9.5")
+        expect(out).to_contain("opt_elem=0.1")
+        expect(peak_kib > 0).to_equal(true)
+        # Pre-fix leaks >300,000 KiB RSS across 14M calls; post-fix stays ~28,500 KiB.
+        expect(peak_kib).to_be_less_than(120 * 1024)

@@ -338,15 +338,37 @@ fn array_min_max_option_validation_does_not_route_to_rt_unwrap_or_trap() {
     }
 
     let slot_trap_cases = [
-        "fn probe() -> text:\n    [\"a\", \"b\"].first().unwrap()\n",
-        "fn probe() -> f64:\n    var xs = [1.5, 2.5]\n    xs.pop().unwrap()\n",
+        ("fn probe() -> text:\n    [\"a\", \"b\"].first().unwrap()\n", false),
+        ("fn probe() -> f64:\n    var xs = [1.5, 2.5]\n    xs.pop().unwrap()\n", true),
     ];
-    for src in slot_trap_cases {
+    for (src, is_float_inline_unwrap) in slot_trap_cases {
         let module = parse_and_lower(src).expect("slot-yielding first/pop unwrap must lower cleanly");
         let tail = body_tail_expr(&module, "probe");
+        let lowered_to_checked_trap = if is_float_inline_unwrap {
+            // Float-optional accessors lower `.unwrap()` to a single-evaluated
+            // `LetIn` guarding `rt_unwrap_or_self` with `rt_is_some` and
+            // trapping on `else` via `rt_unwrap_or_trap(Nil)` so
+            // `float_option_inline` eliminates per-call heap boxes.
+            matches!(
+                &tail.kind,
+                HirExprKind::LetIn { body, .. }
+                    if matches!(
+                        &body.kind,
+                        HirExprKind::If {
+                            condition,
+                            then_branch,
+                            else_branch: Some(else_branch),
+                        } if matches!(&condition.kind, HirExprKind::BuiltinCall { name, .. } if name == "rt_is_some")
+                            && matches!(&then_branch.kind, HirExprKind::BuiltinCall { name, .. } if name == "rt_unwrap_or_self")
+                            && matches!(&else_branch.kind, HirExprKind::BuiltinCall { name, .. } if name == "rt_unwrap_or_trap")
+                    )
+            )
+        } else {
+            matches!(&tail.kind, HirExprKind::BuiltinCall { name, .. } if name == "rt_unwrap_or_trap")
+        };
         assert!(
-            matches!(&tail.kind, HirExprKind::BuiltinCall { name, .. } if name == "rt_unwrap_or_trap"),
-            "slot-yielding first/pop unwrap must keep lowering to rt_unwrap_or_trap for:\n{src}\ngot: {tail:?}"
+            lowered_to_checked_trap,
+            "slot-yielding first/pop unwrap must keep lowering to checked rt_unwrap_or_trap for:\n{src}\ngot: {tail:?}"
         );
     }
 
