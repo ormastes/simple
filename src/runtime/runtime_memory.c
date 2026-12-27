@@ -720,9 +720,9 @@ uint8_t* rt_struct_alloc(int64_t size) {
 
 uint8_t* rt_struct_alloc_typed(int64_t size, int64_t type_id) {
     if (size <= 0) return NULL;
-    size_t actual_bytes = rt_struct_unpack_size((uint64_t)size);
+    size_t actual_bytes = spl_struct_unpack_size((uint64_t)size);
     if (actual_bytes == 0) return NULL;
-    uint64_t layout = rt_struct_unpack_layout((uint64_t)size);
+    uint64_t layout = spl_struct_unpack_layout((uint64_t)size);
     uint8_t* ptr = rt_alloc((int64_t)actual_bytes);
     if (type_id != 0 && !rt_struct_type_register_ptr_full(ptr, (uint64_t)type_id, actual_bytes, layout)) {
         rt_oom_panic("object registry", (uint64_t)actual_bytes);

@@ -84,14 +84,14 @@
 #define RT_SFIELD_F32    4U
 #define RT_SFIELD_TAGGED 5U
 
-static inline size_t rt_struct_unpack_size(uint64_t size_word) {
+static inline size_t spl_struct_unpack_size(uint64_t size_word) {
     if ((size_word & RT_STRUCT_SIZE_HAS_LAYOUT_BIT) != 0) {
         return (size_t)(size_word & RT_STRUCT_SIZE_BYTES_MASK);
     }
     return (size_t)size_word;
 }
 
-static inline uint64_t rt_struct_unpack_layout(uint64_t size_word) {
+static inline uint64_t spl_struct_unpack_layout(uint64_t size_word) {
     if ((size_word & RT_STRUCT_SIZE_HAS_LAYOUT_BIT) != 0) {
         return ((size_word >> RT_STRUCT_SIZE_LAYOUT_SHIFT) & RT_STRUCT_LAYOUT_MASK) |
                RT_STRUCT_LAYOUT_PRESENT_BIT;
@@ -99,7 +99,7 @@ static inline uint64_t rt_struct_unpack_layout(uint64_t size_word) {
     return 0;
 }
 
-static inline uint64_t rt_struct_pack_size_layout(size_t bytes, uint64_t layout_desc) {
+static inline uint64_t spl_struct_pack_size_layout(size_t bytes, uint64_t layout_desc) {
     if (layout_desc == 0 || bytes == 0 || bytes > (size_t)RT_STRUCT_SIZE_BYTES_MASK) {
         return (uint64_t)bytes;
     }
@@ -107,7 +107,7 @@ static inline uint64_t rt_struct_pack_size_layout(size_t bytes, uint64_t layout_
     return (uint64_t)bytes | (clean_layout << RT_STRUCT_SIZE_LAYOUT_SHIFT) | RT_STRUCT_SIZE_HAS_LAYOUT_BIT;
 }
 
-static inline uint32_t rt_struct_layout_field_kind(uint64_t layout_desc, size_t field_index) {
+static inline uint32_t spl_struct_layout_field_kind(uint64_t layout_desc, size_t field_index) {
     if ((layout_desc & RT_STRUCT_LAYOUT_PRESENT_BIT) == 0 || field_index >= RT_STRUCT_LAYOUT_MAX_FIELDS) {
         return RT_SFIELD_AUTO;
     }

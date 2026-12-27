@@ -187,7 +187,7 @@ int main(void) {
                          RT_STRUCT_LAYOUT_HAS_VTABLE_BIT |
                          ((uint64_t)RT_SFIELD_RAW64 << 3) |
                          ((uint64_t)RT_SFIELD_F64 << 6);
-    uint64_t packed_24 = rt_struct_pack_size_layout(24, vt_layout);
+    uint64_t packed_24 = spl_struct_pack_size_layout(24, vt_layout);
     uint64_t vt_tid = RT_BASIC_STRUCT_HEADER | 0x6262ULL;
     int64_t* vt1 = (int64_t*)rt_struct_alloc_typed((int64_t)packed_24, (int64_t)vt_tid);
     int64_t* vt2 = (int64_t*)rt_struct_alloc_typed((int64_t)packed_24, (int64_t)vt_tid);
@@ -218,7 +218,7 @@ int main(void) {
     uint64_t llvm_layout = RT_STRUCT_LAYOUT_PRESENT_BIT |
                            ((uint64_t)RT_SFIELD_RAW64 << 3) |
                            ((uint64_t)RT_SFIELD_AUTO << 6);
-    uint64_t llvm_packed_16 = rt_struct_pack_size_layout(16, llvm_layout);
+    uint64_t llvm_packed_16 = spl_struct_pack_size_layout(16, llvm_layout);
     int64_t* us1 = (int64_t*)rt_struct_alloc_typed((int64_t)llvm_packed_16, (int64_t)(RT_BASIC_STRUCT_HEADER | 0x7373ULL));
     int64_t* us2 = (int64_t*)rt_struct_alloc_typed((int64_t)llvm_packed_16, (int64_t)(RT_BASIC_STRUCT_HEADER | 0x7373ULL));
     us1[0] = 42; us1[1] = txt("llvm-pure");

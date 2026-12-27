@@ -418,14 +418,14 @@ _Static_assert(RT_VALUE_HEAP_UNIT != RT_VALUE_HEAP_STRING &&
 #define RT_SFIELD_F32    4U
 #define RT_SFIELD_TAGGED 5U
 
-static inline size_t rt_struct_unpack_size(uint64_t size_word) {
+static inline size_t spl_struct_unpack_size(uint64_t size_word) {
     if ((size_word & RT_STRUCT_SIZE_HAS_LAYOUT_BIT) != 0) {
         return (size_t)(size_word & RT_STRUCT_SIZE_BYTES_MASK);
     }
     return (size_t)size_word;
 }
 
-static inline uint64_t rt_struct_unpack_layout(uint64_t size_word) {
+static inline uint64_t spl_struct_unpack_layout(uint64_t size_word) {
     if ((size_word & RT_STRUCT_SIZE_HAS_LAYOUT_BIT) != 0) {
         return ((size_word >> RT_STRUCT_SIZE_LAYOUT_SHIFT) & RT_STRUCT_LAYOUT_MASK) |
                RT_STRUCT_LAYOUT_PRESENT_BIT;
@@ -433,7 +433,7 @@ static inline uint64_t rt_struct_unpack_layout(uint64_t size_word) {
     return 0;
 }
 
-static inline uint64_t rt_struct_pack_size_layout(size_t bytes, uint64_t layout_desc) {
+static inline uint64_t spl_struct_pack_size_layout(size_t bytes, uint64_t layout_desc) {
     if (layout_desc == 0 || bytes == 0 || bytes > (size_t)RT_STRUCT_SIZE_BYTES_MASK) {
         return (uint64_t)bytes;
     }
@@ -441,7 +441,7 @@ static inline uint64_t rt_struct_pack_size_layout(size_t bytes, uint64_t layout_
     return (uint64_t)bytes | (clean_layout << RT_STRUCT_SIZE_LAYOUT_SHIFT) | RT_STRUCT_SIZE_HAS_LAYOUT_BIT;
 }
 
-static inline uint32_t rt_struct_layout_field_kind(uint64_t layout_desc, size_t field_index) {
+static inline uint32_t spl_struct_layout_field_kind(uint64_t layout_desc, size_t field_index) {
     if ((layout_desc & RT_STRUCT_LAYOUT_PRESENT_BIT) == 0 || field_index >= RT_STRUCT_LAYOUT_MAX_FIELDS) {
         return RT_SFIELD_AUTO;
     }
@@ -7790,7 +7790,7 @@ static int rt_core_struct_eq(
         int64_t lw = 0, rw = 0;
         memcpy(&lw, left + i * sizeof(int64_t), sizeof(int64_t));
         memcpy(&rw, right + i * sizeof(int64_t), sizeof(int64_t));
-        uint32_t fkind = rt_struct_layout_field_kind(layout, i - start_word);
+        uint32_t fkind = spl_struct_layout_field_kind(layout, i - start_word);
         if (!rt_core_struct_word_eq_kind(lw, rw, fkind, visited, visited_len, float_bits_eq)) {
             return 0;
         }
@@ -11644,9 +11644,9 @@ void* rt_struct_alloc(int64_t size) {
 
 void* rt_struct_alloc_typed(int64_t size, int64_t type_id) {
     if (size <= 0) return NULL;
-    size_t actual_bytes = rt_struct_unpack_size((uint64_t)size);
+    size_t actual_bytes = spl_struct_unpack_size((uint64_t)size);
     if (actual_bytes == 0) return NULL;
-    uint64_t layout = rt_struct_unpack_layout((uint64_t)size);
+    uint64_t layout = spl_struct_unpack_layout((uint64_t)size);
     void* ptr = rt_alloc((int64_t)actual_bytes);
     if (type_id != 0 && !rt_struct_type_register_ptr_full(ptr, (uint64_t)type_id, actual_bytes, layout)) {
         rt_oom_panic("object registry", (uint64_t)actual_bytes);
@@ -18370,7 +18370,7 @@ static uint64_t rt_core_dict_struct_hash(const uint8_t* ptr, size_t bytes, uint6
     for (size_t i = start_word; i < words; i++) {
         int64_t w = 0;
         memcpy(&w, ptr + i * sizeof(int64_t), sizeof(int64_t));
-        uint32_t fkind = rt_struct_layout_field_kind(layout, i - start_word);
+        uint32_t fkind = spl_struct_layout_field_kind(layout, i - start_word);
         h = (h * 1099511628211ULL) ^ rt_core_dict_struct_word_hash(w, fkind, depth);
     }
     size_t tail = bytes & (sizeof(int64_t) - 1);
