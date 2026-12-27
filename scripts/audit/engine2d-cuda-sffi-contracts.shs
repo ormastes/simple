@@ -48,14 +48,27 @@ fi
 grep -q 'call1("cuInit", 0)' "$owner"
 grep -q 'case Dynamic: false' "$owner"
 
-# These six declarations have no owned implementation. Keep them visible and
-# fail closed until generated provider admission supplies exact symbols.
+# These six declarations have only reviewed fail-closed core-C / Rust backfill
+# twins (no real CUDA provider). Reject any new definition outside those two
+# owners, and ensure status/transfer stubs return -3 (never 0 = CUDA_SUCCESS).
 for symbol in rt_cuda_shutdown rt_engine2d_pack_args_4 rt_engine2d_pack_args_8 rt_engine2d_upload_pixels rt_engine2d_download_pixels rt_engine2d_upload_host_buf; do
-    definitions=$(rg -l "(fn|int64_t|bool) $symbol\\b" "$root/src/runtime" "$root/src/compiler_rust/runtime/src" --glob '*.{c,cc,cpp,rs}' | wc -l)
-    if [ "$definitions" -ne 0 ]; then
+    unexpected=$(rg -l "(fn|int64_t|bool) $symbol\\b" "$root/src/runtime" "$root/src/compiler_rust/runtime/src" --glob '*.{c,cc,cpp,rs}' \
+        | tr '\\' '/' \
+        | grep -vE 'src/runtime/runtime_native\.c$|src/compiler_rust/runtime/src/optional_gpu_backfill_twins\.rs$' | wc -l)
+    if [ "$unexpected" -ne 0 ]; then
         echo "new provider for $symbol requires typed ABI review" >&2
         exit 1
     fi
+done
+for symbol in cuda_shutdown engine2d_upload_pixels engine2d_download_pixels engine2d_upload_host_buf; do
+    grep -A1 "core_c_backfill_${symbol}(" "$root/src/runtime/runtime_native.c" | grep -q "return -3;" || {
+        echo "MSVC core-C backfill for rt_$symbol must return -3" >&2
+        exit 1
+    }
+    grep -A1 "SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_${symbol}(" "$root/src/runtime/runtime_native.c" | grep -q "return -3;" || {
+        echo "weak core-C backfill for rt_$symbol must return -3" >&2
+        exit 1
+    }
 done
 
 grep -q 'count > pixels.len()' "$owner"
