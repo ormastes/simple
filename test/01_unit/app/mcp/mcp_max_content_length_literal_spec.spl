@@ -1,0 +1,33 @@
+# @cover src/app/mcp/main.spl
+# @cover src/app/protocol/framing.spl
+# @req REQ-SSPEC-APP
+# Prevention for CI platform-tools darwin-arm64 simple_mcp_server smoke failure
+# (run 52102575367): `const _MCP_MAX_CONTENT_LENGTH: i64 = FRAME_MAX_CONTENT_LENGTH`
+# was a cross-module const alias that LLVM release codegen folded to 0, causing
+# `_mcp_read_message` to reject every non-empty header line as exceeding 64 MiB
+# and allowing LLVM DCE to eliminate `_mcp_read_chars` / `stdin_read_chars_text`.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use app.protocol.framing.{FRAME_MAX_CONTENT_LENGTH, frame_content_length_of, frame_strip_line_end}
+use app.mcp.main.{mcp_handle_message, mcp_reset_lifecycle_state}
+
+describe "simple_mcp_server _MCP_MAX_CONTENT_LENGTH literal contract":
+    it "defines _MCP_MAX_CONTENT_LENGTH as a 64 MiB integer literal matching FRAME_MAX_CONTENT_LENGTH":
+        val src = file_read("src/app/mcp/main.spl")
+        expect(src).to_contain("const _MCP_MAX_CONTENT_LENGTH: i64 = 67108864")
+        expect(src.contains("const _MCP_MAX_CONTENT_LENGTH: i64 = FRAME_MAX_CONTENT_LENGTH")).to_equal(false)
+        expect(FRAME_MAX_CONTENT_LENGTH).to_equal(67108864)
+
+    it "parses a standard initialize Content-Length header below the 64 MiB limit and builds a valid response":
+        mcp_reset_lifecycle_state()
+        val body = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}'
+        val header = "Content-Length: " + body.byte_len().to_string() + "\r\n"
+        val cl = frame_content_length_of(frame_strip_line_end(header))
+        expect(cl).to_equal(body.byte_len())
+        expect(cl > 0 and cl <= FRAME_MAX_CONTENT_LENGTH).to_equal(true)
+        val resp = mcp_handle_message(body)
+        expect(resp).to_contain('"protocolVersion"')
+        expect(resp).to_contain('"capabilities"')
+        expect(resp).to_contain('"serverInfo"')
+        expect(resp).to_contain('"result"')
