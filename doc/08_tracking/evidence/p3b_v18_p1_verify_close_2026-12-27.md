@@ -55,3 +55,17 @@
 | `prelude_builtins_rebindable_by_transitive_import_2026-08-10` | 7 | prelude_builtins_transitive_fence 6/6 + prelude_dprint_unshadowable 1/1 PASS |
 | `receiver_copy_write_warning_gaps_2026-12-15` | 11 | hir_interp_named_enum_positional_match 3/3 + receiver_copy_write_gaps_lowering 6/6 + warning_gaps_prevention 2/2 PASS |
 | `scv_distributed_textual_db_missing_production_boundaries_2026-09-13` | 17 | scv_metadata_batch 8/8 + scv_metadata_db 9/9 PASS |
+
+## Batch V30 Sibling-Spec P1/P2/P3 Verification Closures (2 P1 + 5 P2 + 2 P3) (2026-12-27, head `d7e8035c72`)
+
+| Bug ID | Executed | Verification Result |
+|---|---:|---|
+| `core_c_archive_failure_diagnostics_2026_10_12` | 5 | core_c_archive_failure_message 3/3 + core_c_archive_commands_reported_prevention 2/2 PASS |
+| `release_stage2_per_call_rss_slope_2026-12-14` | 5 | interpreter_call_per_call_alloc 2/2 + hoist_repro 2/2 + hoist_prevention 1/1 PASS |
+| `agent_dashboard_poll_calls_missing_update_from_event_2026-12-24` | 47 | agent_dashboard_store_poll 3/3 + agent_dashboard_hardening 44/44 PASS |
+| `bug_database_full_load_needs_over_6_gb_2026-12-25` | 16 | bug_db_shards_readonly 4/4 + bug_db_shards 12/12 PASS |
+| `absent_option_equals_nil_differs_per_lane_2026-12-24` | 5 | interp_absent_option_eq_nil 3/3 + interp_absent_option_untyped_place_prevention 2/2 PASS |
+| `freestanding_text_local_recompare_flips_material_admission_2026-08-10` | 6 | text_local_recompare_backend 4/4 + text_local_recompare_lowering 2/2 PASS |
+| `engine2d_damaged_redraw_draws_translucent_image_twice_2026-12-24` | 98 | draw_ir_adv 72/72 + draw_ir_adv_branch_coverage 26/26 PASS |
+| `file_worker_unit_asks_for_the_linked_output_2026-12-24` | 9 | file_worker_direct_unit_persistent_exit_guard 4/4 + no_output_error 5/5 PASS |
+| `stage3_phase2_surface_stall_after_huffman_46gb_2026-09-14` | 9 | module_surface_promote_field_batching 5/5 + module_surface_promote_reason 4/4 PASS |
