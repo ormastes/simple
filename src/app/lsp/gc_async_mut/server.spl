@@ -15,12 +15,18 @@ struct DocumentInfo:
     version: i64
     content: text
 
+val LSP_MAX_DOCS: i64 = 256
+val LSP_MAX_DOC_BYTES: i64 = 1048576
+val LSP_MAX_TOTAL_DOC_BYTES: i64 = 16777216
+val LSP_MAX_URI_BYTES: i64 = 4096
+
 # LSP Server
 class LspServer:
     state: ServerState
     doc_uris: [text]
     doc_versions: [i64]
     doc_contents: [text]
+    retained_bytes: i64
     project_root: text
 
     static fn create() -> LspServer:
@@ -29,6 +35,7 @@ class LspServer:
             doc_uris: [],
             doc_versions: [],
             doc_contents: [],
+            retained_bytes: 0,
             project_root: ""
         )
 
@@ -49,20 +56,35 @@ class LspServer:
         DocumentInfo(uri: uri, version: 0, content: "")
 
     me open_doc(uri: text, version: i64, content: text):
-        """Open/cache a document"""
+        """Open/cache a document within bounded count and byte limits"""
+        if uri == "" or uri.byte_len() > LSP_MAX_URI_BYTES:
+            return
+        val content_bytes = content.byte_len()
+        if content_bytes > LSP_MAX_DOC_BYTES:
+            return
         val idx = self.find_doc(uri)
         if idx >= 0:
+            val old_bytes = self.doc_contents[idx].byte_len()
+            if content_bytes > LSP_MAX_TOTAL_DOC_BYTES - (self.retained_bytes - old_bytes):
+                return
             self.doc_versions[idx] = version
             self.doc_contents[idx] = content
+            self.retained_bytes = self.retained_bytes - old_bytes + content_bytes
         else:
+            if self.doc_uris.len() >= LSP_MAX_DOCS:
+                return
+            if content_bytes > LSP_MAX_TOTAL_DOC_BYTES - self.retained_bytes:
+                return
             self.doc_uris.push(uri)
             self.doc_versions.push(version)
             self.doc_contents.push(content)
+            self.retained_bytes = self.retained_bytes + content_bytes
 
     me close_doc(uri: text):
         """Remove document from cache"""
         val idx = self.find_doc(uri)
         if idx >= 0:
+            self.retained_bytes = self.retained_bytes - self.doc_contents[idx].byte_len()
             # Remove by replacing with last element
             val last = self.doc_uris.len() - 1
             if idx != last:
@@ -74,11 +96,18 @@ class LspServer:
             self.doc_contents.pop()
 
     me update_doc(uri: text, version: i64, content: text):
-        """Update document content"""
+        """Update document content within bounded byte limits"""
         val idx = self.find_doc(uri)
         if idx >= 0:
+            val content_bytes = content.byte_len()
+            if content_bytes > LSP_MAX_DOC_BYTES:
+                return
+            val old_bytes = self.doc_contents[idx].byte_len()
+            if content_bytes > LSP_MAX_TOTAL_DOC_BYTES - (self.retained_bytes - old_bytes):
+                return
             self.doc_versions[idx] = version
             self.doc_contents[idx] = content
+            self.retained_bytes = self.retained_bytes - old_bytes + content_bytes
 
 # Helper: Convert URI to file path
 fn uri_to_file_path(uri: text) -> text:
