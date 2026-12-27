@@ -1,0 +1,65 @@
+# @cover src/runtime/runtime_thread.c
+# @tag: unit, runtime, thread, parity
+"""
+## Purpose and audience
+Purpose: Prevent regressions where `rt_native_worker_arg` in `src/runtime/runtime_thread.c`
+unboxes `RT_VALUE_HEAP_UINT` (`rt_value_u64`) handles on the raw `i64` worker path when
+`rt_value_unbox_int` decodes unsigned heap boxes, breaking C/Rust worker-argument ABI parity
+(`src/compiler_rust/runtime/src/executor.rs` `native_worker_arg` and
+`src/runtime/test/rt_thread_raw_worker_arg_selfcheck.c`).
+Audience: C and Rust runtime concurrency maintainers.
+"""
+
+use std.spec.*
+use std.io_runtime.{env_get, file_read, process_run}
+
+fn _clang_bin() -> text:
+    val configured = env_get("CLANG") ?? ""
+    if configured != "":
+        return configured
+    val cc = env_get("CC") ?? ""
+    if cc != "":
+        return cc
+    "clang"
+
+describe "runtime_thread.c raw worker argument signed-only unboxing parity":
+    it "guards TAG_HEAP raw worker unboxing with rt_value_is_u64 to match Rust native_worker_arg":
+        val c_src = file_read("src/runtime/runtime_thread.c")
+        expect(c_src).to_contain("rt_value_is_u64")
+        expect(c_src).to_contain("if (rt_value_is_u64 && rt_value_is_u64(value)) return value;")
+        expect(c_src).to_contain("return rt_value_unbox_int(value);")
+
+        val rs_src = file_read("src/compiler_rust/runtime/src/executor.rs")
+        expect(rs_src).to_contain("if raw_worker_args && (value.is_int() || value.as_heap_i64().is_some())")
+
+    it "links and passes standalone C thread selfchecks without runtime_native.c":
+        val cc = _clang_bin()
+        val dir = "/tmp/rt_thread_u64_handle_prev_spec"
+        process_run("rm", ["-rf", dir])
+        process_run("mkdir", ["-p", dir])
+
+        val (c1_out, c1_err, c1_rc) = process_run(cc, [
+            "-O2", "-std=gnu11", "-D_GNU_SOURCE",
+            "-I", "src/runtime", "-I", "src/runtime/platform",
+            "test/01_unit/runtime/rt_thread_code_arg_untag_selfcheck.c",
+            "src/runtime/runtime_memtrack.c",
+            "-lpthread", "-o", dir + "/untag_selfcheck"
+        ])
+        expect(c1_rc).to_equal(0)
+        val (r1_out, _r1_err, r1_rc) = process_run(dir + "/untag_selfcheck", [])
+        expect(r1_rc).to_equal(0)
+        expect(r1_out).to_contain("PASS rt_thread_code_arg_untag_selfcheck par_sum=4168202685")
+
+        val (_c2_out, _c2_err, c2_rc) = process_run(cc, [
+            "-O2", "-std=gnu11",
+            "-I", "src/runtime", "-I", "src/runtime/platform",
+            "src/runtime/test/rt_thread_heap_closure_spawn_test.c",
+            "src/runtime/runtime_memtrack.c",
+            "-lpthread", "-o", dir + "/heap_closure_selfcheck"
+        ])
+        expect(c2_rc).to_equal(0)
+        val (r2_out, _r2_err, r2_rc) = process_run(dir + "/heap_closure_selfcheck", [])
+        expect(r2_rc).to_equal(0)
+        expect(r2_out).to_contain("PASS rt_thread_heap_closure_spawn_test")
+
+        process_run("rm", ["-rf", dir])
