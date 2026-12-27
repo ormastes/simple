@@ -11,11 +11,19 @@
 #ifdef REAL_C_OWNER
 /* The arrays of src/runtime/runtime_native.c, linked in ahead of the archive. */
 extern int64_t rt_byte_array_new(uint64_t capacity);
+extern int64_t rt_array_new_with_cap_u64(int64_t capacity);
 extern int8_t rt_array_push(int64_t array, int64_t tagged);
+extern int64_t rt_aes128_encrypt_block_pure(int64_t key, int64_t block);
 
 static int64_t owned(const void* data, int64_t len) {
     int64_t array = rt_byte_array_new((uint64_t)len);
     for (int64_t i = 0; i < len; ++i) rt_array_push(array, (int64_t)((const uint8_t*)data)[i] << 3);
+    return array;
+}
+
+static int64_t owned_u64_packed(const uint8_t* data, int64_t len) {
+    int64_t array = rt_array_new_with_cap_u64(len);
+    for (int64_t i = 0; i < len; ++i) rt_array_push(array, (int64_t)data[i]);
     return array;
 }
 #else
@@ -115,7 +123,19 @@ int main(void) {
             "8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662"
             "76fc6ece0f4e1768cddf8853bb2d551b");
 
-#ifndef REAL_C_OWNER /* runtime_native.c has its own body, which takes no text */
+#ifdef REAL_C_OWNER
+    /* Regression (mixed_link_byte_array_readers_left_2026-12-24): a C-owned
+     * u64-packed key [8, 16, 24, ..., 128] must not be decoded through C's
+     * rt_array_get as tagged ints [1, 2, 3, ..., 16]. */
+    static const uint8_t u64_key_bytes[16] = {
+        8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128
+    };
+    failed += expect("aes-128-ecb u64-packed key",
+        rt_aes128_encrypt_block_pure(
+            owned_u64_packed(u64_key_bytes, 16),
+            hex("00112233445566778899aabbccddeeff")),
+        "1e56d1883e5cb89bf9203d5185bffb69");
+#else /* runtime_native.c has its own body, which takes no text */
     /* RFC 8032 test 2, its one-byte message given as text: C answers length 0
      * for a value that is no array, which must not read as an empty message. */
     failed += expect("ed25519 text message",

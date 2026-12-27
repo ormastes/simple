@@ -426,19 +426,27 @@ pub extern "C" fn rt_io_udp_connect(handle: i64, addr: crate::value::RuntimeValu
 const UDP_MAX_PAYLOAD: i64 = 65_535;
 
 fn runtime_packed_bytes(value: crate::value::RuntimeValue) -> Option<(*mut u8, usize)> {
-    if value.heap_type() != Some(crate::value::HeapObjectType::Array) {
+    if value.heap_type() == Some(crate::value::HeapObjectType::Array) {
+        let array = value.as_heap_ptr() as *mut crate::value::RuntimeArray;
+        unsafe {
+            if !(*array).is_byte_packed() || (*array).len > (*array).capacity {
+                return None;
+            }
+            if (*array).len > 0 && (*array).data.is_null() {
+                return None;
+            }
+            return Some(((*array).data as *mut u8, (*array).len as usize));
+        }
+    }
+    // Mixed-link fallback when the C runtime owns the byte-packed array
+    // without an external heap checker registered.
+    let raw = value.to_raw() as i64;
+    let len = usize::try_from(crate::value::collections::rt_array_bytes_basis_len(raw)).ok()?;
+    let ptr = crate::value::collections::rt_array_bytes_basis_ptr(raw) as *mut u8;
+    if ptr.is_null() {
         return None;
     }
-    let array = value.as_heap_ptr() as *mut crate::value::RuntimeArray;
-    unsafe {
-        if !(*array).is_byte_packed() || (*array).len > (*array).capacity {
-            return None;
-        }
-        if (*array).len > 0 && (*array).data.is_null() {
-            return None;
-        }
-        Some(((*array).data as *mut u8, (*array).len as usize))
-    }
+    Some((ptr, len))
 }
 
 fn udp_receive_buffer(size: i64) -> Option<(crate::value::RuntimeValue, *mut u8)> {

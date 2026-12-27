@@ -788,9 +788,11 @@ impl<'a> MirLowerer<'a> {
                     {
                         self.struct_release_ready.insert(local_idx);
                     }
-                    // ...or the private copy a `val x = m` of a parameter made:
-                    // the register is the `AggregateCopy` of exactly the loaded
-                    // parameter, emitted by this binding and nothing since.
+                    // ...or the private copy a place binding (`val x = m`,
+                    // `var q = h.p`, ...) made: the register is the
+                    // `AggregateCopy` of exactly the loaded place, emitted by
+                    // this binding and nothing since (copy-elided bindings keep
+                    // `vreg == pre_copy_vreg` and never enter here).
                     if vreg != pre_copy_vreg
                         && pre_copy_vreg == raw_vreg
                         && self.struct_return_releases.bind_locals.contains_key(&local_idx)

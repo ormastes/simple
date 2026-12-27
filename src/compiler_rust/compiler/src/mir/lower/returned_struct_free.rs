@@ -106,13 +106,15 @@ pub(crate) struct StructReturnReleases {
     /// Lowering must confirm each (`confirm_param_copy_lends`) before the
     /// local is released.
     pub literal_lends: Vec<(usize, usize, String, usize)>,
-    /// `literal_locals` members whose single `Let` is `val x = m` / `var x = m`
-    /// of a by-value, non-`mut` parameter of the local's own value-struct type:
-    /// the binding deep-copies (site G), so `x` is a private block. Lowering
-    /// confirms the `Let` emitted that `AggregateCopy`. The flag is true when
-    /// every other mention is a scalar field chain (or a lend), so the copy's
-    /// deep-copied inner blocks go with it (decided at release time from
-    /// `entry_copy_deep_value_fields`, which this module cannot see).
+    /// `literal_locals` members whose single `Let` copies a place of the
+    /// local's own value-struct type (`val x = m`, `var q = h.p`,
+    /// `var q = a[i]`, `var q = other`, ...): the binding deep-copies
+    /// (site G), so `x`/`q` is a private block unless copy-elided. Lowering
+    /// confirms the `Let` emitted that `AggregateCopy` (`struct_release_ready`).
+    /// The flag is true when every other mention is a scalar field chain (or a
+    /// lend), so the copy's deep-copied inner blocks go with it (decided at
+    /// release time from `entry_copy_deep_value_fields`, which this module
+    /// cannot see).
     pub bind_locals: HashMap<usize, bool>,
     /// `release_locals` members whose single `Let` binds a FRESH ARRAY of
     /// structs: an array literal, or a direct call to a function in
@@ -2034,12 +2036,26 @@ pub(crate) fn compute_struct_return_releases(
                         }
                         continue;
                     }
-                    // `val x = m` of a by-value parameter of the local's own
-                    // value-struct type: a copying binding (lowering confirms).
+                    // `val x = m` of a by-value non-`mut` parameter, OR a
+                    // field-mutated copy of a field/index/global/local place
+                    // (`var q = h.p; q.x = 7`, `var q = a[i]; q.x = 7`, ...):
+                    // the binding deep-copies into a fresh block (`AggregateCopy`)
+                    // unless copy-elided, and lowering confirms `AggregateCopy`
+                    // was actually emitted before enabling release
+                    // (`struct_release_ready`).
                     let bind_param = matches!(v.kind, HirExprKind::Local(idx)
                             if idx < nparams && !func.params[idx].is_mutable() && func.params[idx].ty == v.ty)
                         && *let_ty == v.ty
                         && literal_value_struct(v.ty);
+                    let bind_changed_place = (matches!(
+                        v.kind,
+                        HirExprKind::FieldAccess { .. } | HirExprKind::Index { .. } | HirExprKind::Global(_)
+                    ) || matches!(v.kind, HirExprKind::Local(idx) if idx >= nparams))
+                        && *let_ty == v.ty
+                        && literal_value_struct(v.ty)
+                        && !super::array_move::is_module_init_function(&func.name)
+                        && super::array_move::stmts_assign_local(&list[i + 1..], l);
+                    let bind_place = bind_param || bind_changed_place;
                     let wrapped_ty_shape = wrapped_shape(local.ty);
                     let wrapped_privacy = if !super::array_move::is_module_init_function(&func.name) {
                         wrapped_ty_shape.and_then(|shape| {
@@ -2091,7 +2107,7 @@ pub(crate) fn compute_struct_return_releases(
                     if (fresh_call_name(v, fresh).is_none()
                         && !is_wrapped
                         && literal_fields.is_none()
-                        && !bind_param
+                        && !bind_place
                         && !closure_result)
                         || (!is_wrapped && local.ty != v.ty)
                     {
@@ -2114,7 +2130,7 @@ pub(crate) fn compute_struct_return_releases(
                             wrapped_subject_reads = subject_reads;
                             ex.extend(privacy.assign_targets.iter().copied());
                             ex
-                        } else if literal_fields.is_some() || bind_param {
+                        } else if literal_fields.is_some() || bind_place {
                             let mut ex = literal_lend_exempt(&func.body, l, v.ty, lend_params, &mut lends);
                             ex.extend(closure_args.iter().copied());
                             ex
@@ -2189,7 +2205,7 @@ pub(crate) fn compute_struct_return_releases(
                         plan.literal_locals.insert(l, Vec::new());
                         plan.bind_locals.insert(l, true);
                         plan.closure_result_types.extend(closure_ty.map(|t| (l, t)));
-                    } else if bind_param {
+                    } else if bind_place {
                         plan.literal_locals.insert(l, Vec::new());
                         plan.bind_locals.insert(l, mentions_scalar_except(&func.body, l, &ex.exprs));
                         plan.literal_lends
@@ -2260,7 +2276,11 @@ pub(crate) fn compute_struct_return_releases(
                     }
                     let mut rets = Vec::new();
                     collect_returns(&list[i + 1..], &mut rets);
-                    if is_wrapped || plan.local_array_fields.contains_key(&l) || plan.literal_array_fields.contains_key(&l) {
+                    if is_wrapped
+                        || bind_changed_place
+                        || plan.local_array_fields.contains_key(&l)
+                        || plan.literal_array_fields.contains_key(&l)
+                    {
                         collect_loop_exits(&list[i + 1..], &mut rets);
                     }
                     for r in rets {
