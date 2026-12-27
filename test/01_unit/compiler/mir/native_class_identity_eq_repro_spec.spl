@@ -1,0 +1,146 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/element_equality_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/enum_payload_structural_eq_v1.spl
+# @cover src/compiler_rust/compiler/src/value_pointers.rs
+# @cover src/compiler_rust/compiler/src/interpreter/expr/ops.rs
+# @cover src/compiler_rust/compiler/src/interpreter_method/mod.rs
+# @cover src/compiler_rust/compiler/src/interpreter_call/bdd.rs
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_expr_ops.rs
+# @req REQ-SSPEC-UNIT
+"""
+Reproducer for `native_class_in_tuple_or_array_compared_by_content_2026-12-24`
+and `seed_class_equality_by_content_in_the_interpreter_2026-12-25`:
+- Class instances without custom `__eq__` compare by identity (pointer
+  equality) everywhere: bare `==`/`!=`, tuples, lists, optionals, struct
+  fields, `contains`, `index_of`, enum payloads, `Result` payloads, generic
+  classes, and generic equality functions.
+- Value `struct`s and `unit` wrappers continue to compare by content.
+- Classes defining custom `__eq__` continue to dispatch to `__eq__` (bare and
+  Option-wrapped).
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_get, process_run_timeout}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir.mir_json.{serialize_mir_function}
+
+val PROBE = "test/fixtures/compiler/class_identity_eq/probe.spl"
+
+fn simple_bin() -> text:
+    for key in ["SIMPLE_SEED_BINARY", "SIMPLE_BIN", "SIMPLE_BINARY", "SIMPLE_RUNTIME"]:
+        val v = env_get(key) ?? ""
+        if v != "":
+            return v
+    "bin/simple"
+
+fn run_probe(mode: text) -> text:
+    var args: [text] = [
+        "SIMPLE_LIB=src",
+        "SIMPLE_EXECUTION_MODE=" + mode
+    ]
+    if mode == "jit":
+        args.push("SIMPLE_JIT_STRICT=1")
+        args.push("SIMPLE_JIT_STRICT_ALL=1")
+    args.push(simple_bin())
+    args.push("run")
+    args.push(PROBE)
+    val (out, err, code) = process_run_timeout("env", args, 120000)
+    "exit={code}\n{out}{err}"
+
+fn lower_mir_json(src: text) -> Dict<text, text>:
+    val module = parse_full_frontend(src, "class_eq_repro.spl", "class_eq_repro", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("class_eq_repro.spl")
+    val hir = hir_lowering.lower_module(module)
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val mir = mir_lowering.lower_module(hir)
+    var out: Dict<text, text> = {}
+    for function in mir.functions.values():
+        val dot = function.name.rfind(".")
+        val short = if dot >= 0: function.name.substring(dot + 1, function.name.len()) else: function.name
+        out[short] = serialize_mir_function(function)
+    out
+
+val MIR_SOURCE: text = "class C:\n    n: i64\n\n" +
+    "struct S:\n    n: i64\n\n" +
+    "fn bare_class(a: C, b: C) -> bool:\n    a == b\n\n" +
+    "fn tuple_class(a: C, b: C) -> bool:\n    (a, 1) == (b, 1)\n\n" +
+    "fn list_class(a: C, b: C) -> bool:\n    [a] == [b]\n\n" +
+    "fn bare_struct(a: S, b: S) -> bool:\n    a == b\n"
+
+val EXPECTED_LINES: [text] = [
+    "bare=10 ne=01",
+    "tuple=10",
+    "list=10",
+    "opt=10",
+    "holder=10",
+    "contains=10",
+    "index=0,1",
+    "enum=10 enum_list=10",
+    "opt_enum=10 res=10",
+    "struct=1 unit=10 gen_cls=10",
+    "custom=10 custom_opt=101001 inferred=1001",
+    "gen_eq=10,10,10"
+]
+
+class SpecCustomEq:
+    n: i64
+    fn __eq__(other: SpecCustomEq) -> bool:
+        self.n == other.n
+
+class SpecIdentity:
+    n: i64
+
+describe "class identity equality reproducer (Decision 38)":
+    it "compares class instances by identity in all positions under the interpreter":
+        val out = run_probe("interpret")
+        expect(out).to_contain("exit=0")
+        for line in EXPECTED_LINES:
+            expect(out).to_contain(line)
+
+    it "compares class instances by identity in all positions under the JIT":
+        val out = run_probe("jit")
+        if out.contains("E-EXECUTION-JIT-REQUIRED"):
+            # Stage-2 LLVM-only binary has no linked Cranelift JIT backend.
+            expect(out).to_contain("E-EXECUTION-JIT-REQUIRED")
+        else:
+            expect(out).to_contain("exit=0")
+            expect(out.contains("jit-fallback")).to_equal(false)
+            for line in EXPECTED_LINES:
+                expect(out).to_contain(line)
+
+    it "lowers bare, tuple, and list class equality in native MIR without structural field loads":
+        val fns = lower_mir_json(MIR_SOURCE)
+        val bare_c = fns["bare_class"] ?? ""
+        expect(bare_c.len() > 0).to_equal(true)
+        expect(bare_c.contains("GetField")).to_equal(false)
+
+        val tuple_c = fns["tuple_class"] ?? ""
+        expect(tuple_c.len() > 0).to_equal(true)
+        expect(tuple_c.contains("struct_eq")).to_equal(false)
+
+        val list_c = fns["list_class"] ?? ""
+        expect(list_c.len() > 0).to_equal(true)
+        expect(list_c.contains("struct_eq")).to_equal(false)
+
+        # Control: value struct still emits structural field load
+        val bare_s = fns["bare_struct"] ?? ""
+        expect(bare_s.len() > 0).to_equal(true)
+        expect(bare_s).to_contain("GetField")
+
+    it "honors custom __eq__ and class identity in BDD matchers under the interpreter":
+        val a = SpecCustomEq(n: 7)
+        val b = SpecCustomEq(n: 7)
+        val c = SpecCustomEq(n: 8)
+        expect(a).to_equal(b)
+        expect(Some(a)).to_equal(Some(b))
+        expect(a).to_not_equal(c)
+        expect(Some(a)).to_not_equal(Some(c))
+        val id1 = SpecIdentity(n: 1)
+        val id2 = SpecIdentity(n: 1)
+        expect(id1).to_equal(id1)
+        expect(id1).to_not_equal(id2)

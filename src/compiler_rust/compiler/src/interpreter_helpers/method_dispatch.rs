@@ -1161,7 +1161,16 @@ pub(crate) fn call_method_on_value_with_args(
     // `ExpectScalarMatcher for i64` (which indexes `_expect_helper_slots[0]`)
     // does not hijack bare chained `xs.len().to_*()` calls.
     // Bug: ml_kem_postfix_to_equal_chained_call_not_found_2026-07-20.
-    if let Some(res) = crate::interpreter::eval_bdd_matcher_on_values(&recv_val, method, _args.first())? {
+    if let Some(res) = crate::interpreter::eval_bdd_matcher_on_values(
+        &recv_val,
+        method,
+        _args.first(),
+        _env,
+        _functions,
+        _classes,
+        _enums,
+        _impl_methods,
+    )? {
         return Ok(res);
     }
 

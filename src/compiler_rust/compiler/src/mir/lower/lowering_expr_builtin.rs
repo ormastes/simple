@@ -379,8 +379,12 @@ impl<'a> MirLowerer<'a> {
             // the evaluated operands so calls with side effects run once.
             let mut name = name.to_string();
             if let ("rt_bdd_expect_eq_rv", [left, right]) = (name.as_str(), args) {
-                if left.ty == right.ty && self.copies_as_value_struct(left.ty) {
-                    if let Some(equal) = self.lower_struct_field_equality(BinOp::Eq, left, regs[0], regs[1])? {
+                if (left.ty == right.ty && self.copies_as_value_struct(left.ty))
+                    || (self.has_user_eq_method(left.ty) && self.has_user_eq_method(right.ty))
+                {
+                    if let Some(equal) =
+                        self.lower_struct_field_equality(BinOp::Eq, left.ty, right.ty, regs[0], regs[1])?
+                    {
                         name = "rt_bdd_expect_truthy_rv".to_string();
                         regs = vec![equal];
                     }

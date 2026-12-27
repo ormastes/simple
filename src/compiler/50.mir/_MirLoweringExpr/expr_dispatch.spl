@@ -2432,10 +2432,53 @@ impl MirLowering:
         self.builder = b
         result
 
+    me record_is_class_for_eq_v1(struct_name: text) -> bool:
+        """True when `struct_name` identifies a reference-semantics `class`,
+        not a value `struct`. Decision 38: classes without user `__eq__`
+        compare by identity everywhere, while structs compare by value."""
+        if struct_name == "":
+            return false
+        self.provider_layout_demand_v1(struct_name)
+        val layout_key = self.declared_struct_layout_key(struct_name)
+        if self.class_type_names.has(layout_key) or self.class_type_names.has(struct_name):
+            return true
+        # Strip generic type arguments (e.g. `Box<i64>` -> `Box`) for template classes.
+        if struct_name.contains("<"):
+            val base_name = struct_name.split("<")[0]
+            val base_layout = self.declared_struct_layout_key(base_name)
+            if self.class_type_names.has(base_layout) or self.class_type_names.has(base_name):
+                return true
+        if not struct_name.contains("::") and not struct_name.contains("."):
+            val sym = self.symbols.lookup_or_invalid(struct_name)
+            if sym.is_valid():
+                if val info = self.symbols.get_symbol_raw(sym.id):
+                    if info.kind == SymbolKind.Class:
+                        return true
+        false
+
+    me optional_inner_needs_optional_eq_v1(inner: HirType) -> bool:
+        """True when `Optional<inner>` still needs `lower_optional_eq_v1` even
+        though `inner` itself does not need structural element equality (arrays,
+        slices, enums, results, reference classes, and nested optionals of
+        those), so two distinct `Some(x)` boxes compare their unwrapped
+        payloads rather than box addresses."""
+        match inner.kind:
+            case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_) | HirTypeKind.Result(_, _): true
+            case HirTypeKind.Optional(nested): self.optional_inner_needs_optional_eq_v1(nested)
+            case HirTypeKind.Named(sym, _):
+                if val info = self.symbols.get_symbol_raw(sym.id):
+                    info.kind == SymbolKind.Class or info.kind == SymbolKind.Enum
+                else:
+                    false
+            case _: false
+
     me struct_structural_eq_supported(struct_name: text) -> bool:
         """Whether lower_struct_structural_eq can compare every field of
-        `struct_name` (recursively): a known layout, and no trait field whose
-        trait this module cannot name."""
+        `struct_name` (recursively): a known value-struct layout (never a
+        reference `class`), and no trait field whose trait this module cannot
+        name."""
+        if self.record_is_class_for_eq_v1(struct_name):
+            return false
         if struct_name != "":
             self.provider_layout_demand_v1(struct_name)
         val layout_key = self.declared_struct_layout_key(struct_name)
@@ -2605,7 +2648,7 @@ impl MirLowering:
                         if val rebound_opt = self.rebind_field_type_to_current_module_v1(layout_key, fi, declared):
                             match rebound_opt.kind:
                                 case HirTypeKind.Optional(rebound_inner):
-                                    if self.element_needs_typed_eq_v1(rebound_inner) and self.enum_eq_tuple_layout_known_v1(rebound_inner):
+                                    if (self.element_needs_typed_eq_v1(rebound_inner) or self.optional_inner_needs_optional_eq_v1(rebound_inner)) and self.enum_eq_tuple_layout_known_v1(rebound_inner):
                                         opt_inner = Some(rebound_inner)
                                         field_mode = 7
                                         field_type = MirType.i64()
@@ -12463,21 +12506,21 @@ impl MirLowering:
                     # raw pointer comparison fails for equal Some(...) values.
                     if val left_inner = self.optional_inner_eq_type_v1(left, left_local):
                         if val right_inner = self.optional_inner_eq_type_v1(right, right_local):
-                            val inner_is_seq = match left_inner.kind:
-                                case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_): true
-                                case _: false
-                            if hir_types_equal(left_inner, right_inner) and (self.element_needs_typed_eq_v1(left_inner) or inner_is_seq):
+                            if hir_types_equal(left_inner, right_inner) and (self.element_needs_typed_eq_v1(left_inner) or self.optional_inner_needs_optional_eq_v1(left_inner)):
                                 return self.lower_optional_eq_v1(left_local, right_local, left_inner, eq_negate, expr_value.span)
-                        elif right.kind == HirExprKind.NilLit and self.element_needs_typed_eq_v1(left_inner) and self.presence_word_bit(left_local.id) < 0:
+                        elif right.kind == HirExprKind.NilLit and (self.element_needs_typed_eq_v1(left_inner) or self.optional_inner_needs_optional_eq_v1(left_inner)) and self.presence_word_bit(left_local.id) < 0:
                             # Nil has no contents to compare.
                             return self.negated_v1(self.scalar_optional_is_none_v1(left_local), eq_negate)
                     if val left_result = self.result_eq_type_v1(left, left_local):
                         if val right_result = self.result_eq_type_v1(right, right_local):
-                            if hir_types_equal(left_result, right_result) and self.element_needs_typed_eq_v1(left_result):
-                                match left_result.kind:
-                                    case HirTypeKind.Result(ok_type, err_type):
-                                        return self.lower_result_eq_v1(left_local, right_local, ok_type, err_type, eq_negate)
-                                    case _: ()
+                            if hir_types_equal(left_result, right_result):
+                                if self.element_needs_typed_eq_v1(left_result):
+                                    match left_result.kind:
+                                        case HirTypeKind.Result(ok_type, err_type):
+                                            return self.lower_result_eq_v1(left_local, right_local, ok_type, err_type, eq_negate)
+                                        case _: ()
+                                else:
+                                    return self.negated_v1(self.emit_runtime_word_eq(left_local, right_local), eq_negate)
                 # Custom enum values are tagged runtime handles, so a
                 # raw backend Eq compares allocation addresses. Route
                 # only operands proven to share one declared enum type
@@ -12914,6 +12957,14 @@ impl MirLowering:
                             val right_word = b_word.emit_bitcast(mir_operand_copy(right_local), MirType.i64())
                             binop_eq_local = b_word.emit_binop(MirBinOp.Eq, mir_operand_copy(left_word), mir_operand_copy(right_word), MirType.bool())
                             self.builder = b_word
+                        elif self.record_is_class_for_eq_v1(binop_struct_name):
+                            # Decision 38: class instances without user `__eq__`
+                            # compare by pointer identity, never by field content.
+                            var b_cls = self.builder
+                            val left_word = b_cls.emit_bitcast(mir_operand_copy(left_local), MirType.i64())
+                            val right_word = b_cls.emit_bitcast(mir_operand_copy(right_local), MirType.i64())
+                            binop_eq_local = b_cls.emit_binop(MirBinOp.Eq, mir_operand_copy(left_word), mir_operand_copy(right_word), MirType.bool())
+                            self.builder = b_cls
                         elif self.struct_structural_eq_supported(binop_struct_name):
                             # HIR typing admitted the comparison, so both
                             # operands are this record type (the peer owner
