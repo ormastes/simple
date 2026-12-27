@@ -2,10 +2,11 @@
 # QUIC TLS 1.3 Wire Handshake Spec (CU-015 reproducer for quic_h3_transport_tls_blocker_2026-08-20)
 
 use std.spec.{describe, it, expect}
+use std.cert.x509_typed.{X509ParseResult, x509_parse_der}
 use std.io.quic.quic_cert_verify.{
     QuicUnixTime, QuicCertVerifyOutcome,
     quic_extract_ed25519_seed, quic_verify_peer_cert_chain,
-    quic_build_ed25519_cert_fixture, quic_parse_ed25519_x509_der
+    quic_build_ed25519_cert_fixture
 }
 use std.common.crypto.ed25519.{ed25519_pubkey, pure_ed25519_sign}
 use std.io.quic.quic_crypto.{QuicEncryptionLevel, crypto_buffer_append_checked, derive_initial_secrets}
@@ -87,9 +88,9 @@ fn _with_key_algorithm(der: [u8], last_oid_byte: u8, signer_seed: [u8]) -> [u8]:
     """The certificate with its key labelled 1.3.101.x, signed anew: 0x70 is
     Ed25519 (nothing changes), 0x6e X25519. The key bytes stay."""
     var tbs: [u8] = []
-    match quic_parse_ed25519_x509_der(der):
-        case Ok(cert): tbs = _clone_bytes(cert.tbs_raw)
-        case Err(msg): expect(msg).to_equal("a certificate that parses")
+    match x509_parse_der(der):
+        case X509ParseResult.Ok(cert): tbs = _clone_bytes(cert.signed)
+        case X509ParseResult.Err(msg): expect(msg).to_equal("a certificate that parses")
     # tbs, then the outer algorithm (7 bytes) and the signature (3 + 64).
     val tbs_at = der.len() - 74 - tbs.len()
     # The second 1.3.101.112 in tbs is that of the key.
@@ -507,11 +508,11 @@ describe "QUIC TLS 1.3 full wire handshake":
             oi = oi + 1
         expect(replaced).to_be(true)
         var arm_19 = false
-        match quic_parse_ed25519_x509_der(crit_unk):
-            case Err(msg):
+        match quic_verify_peer_cert_chain([crit_unk], [fx[1]], "localhost", _now()):
+            case Rejected(msg):
                 arm_19 = true
                 expect(msg).to_contain("critical")
-            case Ok(_):
+            case Verified(_):
                 arm_19 = false
 
         expect(arm_19).to_be(true)
@@ -526,9 +527,11 @@ describe "QUIC TLS 1.3 full wire handshake":
         # The same 32 bytes and a valid signature, but the key says X25519.
         val x_leaf = _with_key_algorithm(fx[0], 0x6eu8, _ca_seed())
         val x_ca = _with_key_algorithm(fx[1], 0x6eu8, _ca_seed())
-        expect(_chain_verdict([x_leaf], fx[1])).to_equal("chain[0]: cert: SPKI algorithm must be Ed25519")
-        expect(_chain_verdict([fx[0], x_ca], fx[1])).to_equal("chain[1]: cert: SPKI algorithm must be Ed25519")
-        expect(_chain_verdict([fx[0]], x_ca)).to_equal("no valid trust anchor signed the chain")
+        expect(_chain_verdict([x_leaf], fx[1])).to_equal("certificate 0: SPKI algorithm must be Ed25519")
+        # An intermediate CA whose key says X25519 cannot sign the leaf under another root.
+        val root_fx = quic_build_ed25519_cert_fixture(_other_seed(), _ca_seed(), "intermediate.local", _nb(), _na())
+        expect(_chain_verdict([fx[0], x_ca], root_fx[1])).to_contain("not of the signature's kind")
+        expect(_chain_verdict([fx[0]], x_ca)).to_contain("not of the signature's kind")
 
     it "refuses a CertificateVerify whose scheme does not fit the key":
         val fx = quic_build_ed25519_cert_fixture(_ca_seed(), _leaf_seed(), "localhost", _nb(), _na())

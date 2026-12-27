@@ -1,0 +1,127 @@
+# Prevention spec for wm_electron_ipc_host_without_onframe_has_dead_window_controls_2026-12-23:
+# Guarantees that:
+# 1. Local fallback only activates for transport==='electron-ipc' without onFrame;
+#    electron-ipc hosts WITH simpleUI.onFrame still route window_gesture frames
+#    to the host instead of mutating geometry locally.
+# 2. Local fallback enforces minimum window size (200x120), work-area clamping,
+#    and lost-mouseup recovery (buttons === 0).
+use std.spec.*
+use std.nogc_sync_mut.io.process_ops.{process_run}
+
+describe "wm.js electron-ipc gesture fallback boundaries":
+    it "keeps server-authoritative window_gesture when simpleUI.onFrame is present":
+        val driver = r"""const fs = require('fs'), vm = require('vm');
+const sent = [];
+const ctx = {
+  console: { warn() {}, error() {} },
+  window: { innerWidth: 1000, innerHeight: 700, simpleUI: { sendFrame: (f) => sent.push(f), onFrame: () => {} } },
+  document: {},
+  setTimeout() { return 0; },
+  clearTimeout() {}
+};
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync('src/app/ui.web/wm.js', 'utf8') + ';this.WM = SimpleWindowManager;', ctx);
+
+const win = {
+  dataset: { surfaceId: 'win1' },
+  offsetLeft: 50, offsetTop: 50, offsetWidth: 300, offsetHeight: 200,
+  style: { left: '50px', top: '50px', width: '300px', height: '200px' },
+  classList: { add() {}, remove() {} }
+};
+const desktop = {
+  dataset: {},
+  getBoundingClientRect: () => ({ left: 0, top: 0, width: 1000, height: 700 }),
+  querySelectorAll: () => [],
+  querySelector: () => win
+};
+const w = Object.create(ctx.WM.prototype);
+Object.assign(w, {
+  transport: 'electron-ipc',
+  sessionId: 'electron-ipc',
+  _hostAnswers: true,
+  _electronWindows: new Map(),
+  _gesture: null,
+  _gestureSeq: 0,
+  windowGestureSupported: null,
+  _windowGestureWarned: false,
+  desktop,
+  _showSystemHud() {},
+  _showResizeHud() {},
+  _hideResizeHud() {},
+  _setDragFeedback() {},
+  _createGhost: () => ({ dataset: {}, style: {}, classList: { add() {}, remove() {} }, remove() {} }),
+  _cancelGhost() { this._gesture = null; }
+});
+const ev = (x, y, buttons) => ({ clientX: x, clientY: y, buttons, preventDefault() {}, target: { closest: () => null } });
+
+w._onTitlebarMousedown(ev(60, 60, 1), win);
+w._onMousemove(ev(200, 200, 1));
+const sentKinds = sent.filter((f) => f.t === 'window_gesture').map((f) => f.payload.kind);
+console.log(JSON.stringify({ sentKinds, styleLeftUnchanged: win.style.left === '50px' }));"""
+        val (out, err, code) = process_run("node", ["-e", driver])
+        expect(code).to_equal(0)
+        expect(out.trim()).to_equal(r"""{"sentKinds":["drag_begin","pointer_move"],"styleLeftUnchanged":true}""")
+
+    it "clamps drag/resize to work area and minimum size, and ends on lost mouseup (buttons=0)":
+        val driver = r"""const fs = require('fs'), vm = require('vm');
+const sent = [];
+const ctx = {
+  console: { warn() {}, error() {} },
+  window: { innerWidth: 800, innerHeight: 600, simpleUI: { sendFrame: (f) => sent.push(f) } },
+  document: {},
+  setTimeout() { return 0; },
+  clearTimeout() {}
+};
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync('src/app/ui.web/wm.js', 'utf8') + ';this.WM = SimpleWindowManager;', ctx);
+
+const win = {
+  dataset: { surfaceId: 'win1' },
+  offsetLeft: 100, offsetTop: 100, offsetWidth: 300, offsetHeight: 200,
+  style: { left: '100px', top: '100px', width: '300px', height: '200px' },
+  classList: { add() {}, remove() {} }
+};
+const desktop = {
+  dataset: {},
+  getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600 }),
+  querySelectorAll: () => [],
+  querySelector: () => win
+};
+const w = Object.create(ctx.WM.prototype);
+Object.assign(w, {
+  transport: 'electron-ipc',
+  sessionId: 'electron-ipc',
+  _hostAnswers: false,
+  _electronWindows: new Map(),
+  _gesture: null,
+  _gestureSeq: 0,
+  windowGestureSupported: null,
+  _windowGestureWarned: false,
+  desktop,
+  _showSystemHud() {},
+  _showResizeHud() {},
+  _hideResizeHud() {},
+  _setDragFeedback() {},
+  _markSnapCommitted() {},
+  _ensureSnapPreview: () => null,
+  _createGhost: () => ({ dataset: {}, style: {}, classList: { add() {}, remove() {} }, remove() {} }),
+  _cancelGhost() { this._gesture = null; }
+});
+const ev = (x, y, buttons) => ({ clientX: x, clientY: y, buttons, preventDefault() {}, target: { closest: () => null } });
+
+// Resize smaller than minimum 200x120 -> clamped to 200x120, and buttons===0 ends gesture
+w._onResizeMousedown(ev(400, 300, 1), win, 'se');
+w._onMousemove(ev(150, 120, 0));
+const minResized = { w: win.style.width, h: win.style.height, ended: w._gesture === null };
+
+// Drag past bottom/right edge -> clamped inside 800 x (600-68)
+win.offsetLeft = 100; win.offsetTop = 100; win.offsetWidth = 300; win.offsetHeight = 200;
+w._onTitlebarMousedown(ev(120, 120, 1), win);
+w._onMousemove(ev(2000, 2000, 1));
+const clampedDrag = { x: win.style.left, y: win.style.top };
+w._onMouseup(ev(500, 400, 0));
+
+console.log(JSON.stringify({ minResized, clampedDrag }));"""
+        val (out, err, code) = process_run("node", ["-e", driver])
+        expect(code).to_equal(0)
+        expect(out.trim()).to_equal(r"""{"minResized":{"w":"200px","h":"120px","ended":true},"clampedDrag":{"x":"500px","y":"332px"}}""")

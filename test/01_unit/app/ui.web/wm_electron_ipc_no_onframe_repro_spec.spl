@@ -1,0 +1,94 @@
+# Reproducer spec for wm_electron_ipc_host_without_onframe_has_dead_window_controls_2026-12-23:
+# An electron-ipc host that provides simpleUI.sendFrame without simpleUI.onFrame
+# previously left drag, resize, and snap completely dead because wm.js waited
+# for window_geometry replies that could never arrive.
+use std.spec.*
+use std.nogc_sync_mut.io.process_ops.{process_run}
+
+describe "wm.js electron-ipc host without simpleUI.onFrame":
+    it "moves, resizes, and snaps windows and commits window_cmd via sendFrame":
+        val (check_out, check_err, check_code) = process_run("node", ["--check", "src/app/ui.web/wm.js"])
+        expect(check_code).to_equal(0)
+
+        val driver = r"""const fs = require('fs'), vm = require('vm');
+const warns = [], huds = [], sent = [];
+const ctx = {
+  console: { warn: (m) => warns.push(m), error: (m) => warns.push(m) },
+  window: { innerWidth: 1000, innerHeight: 700, simpleUI: { sendFrame: (f) => sent.push(f) } },
+  document: {},
+  setTimeout() { return 0; },
+  clearTimeout() {}
+};
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync('src/app/ui.web/wm.js', 'utf8') + ';this.WM = SimpleWindowManager;', ctx);
+
+const win = {
+  dataset: { surfaceId: 'win1' },
+  offsetLeft: 100, offsetTop: 100, offsetWidth: 320, offsetHeight: 220,
+  style: { left: '100px', top: '100px', width: '320px', height: '220px' },
+  classList: { add() {}, remove() {} }
+};
+const ghost = { dataset: {}, style: {}, classList: { add() {}, remove() {} }, remove() {} };
+const desktop = {
+  dataset: {},
+  getBoundingClientRect: () => ({ left: 0, top: 0, width: 1000, height: 700 }),
+  querySelectorAll: () => [],
+  querySelector: () => win
+};
+const w = Object.create(ctx.WM.prototype);
+Object.assign(w, {
+  transport: 'electron-ipc',
+  sessionId: 'electron-ipc',
+  _hostAnswers: false,
+  _electronWindows: new Map(),
+  _gesture: null,
+  _gestureSeq: 0,
+  windowGestureSupported: null,
+  _windowGestureWarned: false,
+  desktop,
+  _showSystemHud(...a) { huds.push(a[1]); },
+  _showResizeHud() {},
+  _hideResizeHud() {},
+  _setDragFeedback() {},
+  _markSnapLayoutFeedback() {},
+  _markSnapCommitted() {},
+  _ensureSnapPreview: () => null,
+  _createGhost: () => ghost,
+  _cancelGhost() { this._gesture = null; }
+});
+const ev = (x, y, buttons) => ({ clientX: x, clientY: y, buttons, preventDefault() {}, target: { closest: () => null } });
+
+// 1. Drag from (120, 120) -> (260, 180)
+w._onTitlebarMousedown(ev(120, 120, 1), win);
+w._onMousemove(ev(260, 180, 1));
+w._onMouseup(ev(260, 180, 0));
+const afterDrag = { left: win.style.left, top: win.style.top, gesture: w._gesture === null };
+const dragCmds = sent.splice(0).filter((f) => f.t === 'window_cmd' && f.payload.cmd_type === 'move');
+
+// Update offset to match moved window before resize
+win.offsetLeft = 240; win.offsetTop = 160;
+
+// 2. Resize east/south by (+80, +60)
+w._onResizeMousedown(ev(560, 380, 1), win, 'se');
+w._onMousemove(ev(640, 440, 1));
+w._onMouseup(ev(640, 440, 0));
+const afterResize = { width: win.style.width, height: win.style.height, gesture: w._gesture === null };
+const resizeCmds = sent.splice(0).filter((f) => f.t === 'window_cmd' && f.payload.cmd_type === 'resize');
+
+// 3. Snap apply left
+w._applySnapLayoutChoice('win1', 'left');
+const afterSnap = { left: win.style.left, top: win.style.top, width: win.style.width, height: win.style.height };
+const snapCmds = sent.splice(0).filter((f) => f.t === 'window_cmd' && (f.payload.cmd_type === 'move' || f.payload.cmd_type === 'resize'));
+
+console.log(JSON.stringify({
+  afterDrag,
+  dragMove: dragCmds.map((f) => [f.payload.x, f.payload.y]),
+  afterResize,
+  resizeDims: resizeCmds.map((f) => [f.payload.width, f.payload.height]),
+  afterSnap,
+  snapCmdTypes: snapCmds.map((f) => f.payload.cmd_type),
+  unsupportedShown: huds.includes('not supported by this host')
+}));"""
+        val (out, err, code) = process_run("node", ["-e", driver])
+        expect(code).to_equal(0)
+        expect(out.trim()).to_equal(r"""{"afterDrag":{"left":"240px","top":"160px","gesture":true},"dragMove":[[240,160]],"afterResize":{"width":"400px","height":"280px","gesture":true},"resizeDims":[[400,280]],"afterSnap":{"left":"10px","top":"10px","width":"485px","height":"612px"},"snapCmdTypes":["move","resize"],"unsupportedShown":false}""")

@@ -27,7 +27,9 @@ use common.ui.access.{
 }
 use common.crypto.constant_time.{constant_time_compare}
 use common.json.{json_escape_string}
-use app.ui.web.auth_params.{ui_web_auth_json_field}
+use app.ui.web.auth_params.{ui_web_auth_json_field, ui_web_extract_bearer}
+use app.ui.web.origin_guard.{OriginGuard}
+use app.ui.web.session_token.{verify}
 
 pub val UI_WS_PROTOCOL_VERSION: i32 = 1
 
@@ -85,9 +87,10 @@ fn ui_ws_diff(prev: UiAccessSnapshot, next: UiAccessSnapshot) -> UiWsDiff:
     while i < next.nodes.len():
         val node = next.nodes[i]
         val before = _ui_ws_find_node(prev.nodes, node.canonical_id)
-        if before.is_none():
-            changed = changed.push(node)
-        elif _ui_ws_node_json(before) != _ui_ws_node_json(node):
+        if val Some(prev_node) = before:
+            if _ui_ws_node_json(prev_node) != _ui_ws_node_json(node):
+                changed = changed.push(node)
+        else:
             changed = changed.push(node)
         i = i + 1
     var j = 0
@@ -389,6 +392,42 @@ fn ui_ws_session_close(sessions: [UiWebSession], session_id: text) -> [UiWebSess
         i = i + 1
     out
 
+# =========================================================================
+# WebSocket Admission & Hosted Client Frame Dispatch
+# =========================================================================
+
+fn ui_web_ws_admit(path: text, headers: text, guard: OriginGuard, secret: text, now_ms: u64) -> Result<UiWebSession, text>:
+    """Validate Origin allowlist and HMAC bearer token, then mint a per-connection session."""
+    var origin = ""
+    match guard.check(headers):
+        Err(_): return Err("origin_denied")
+        Ok(o): origin = o
+    val bearer = ui_web_extract_bearer(headers, path)
+    if bearer == "":
+        return Err("missing_bearer")
+    match verify(bearer, origin, secret, now_ms):
+        Err(_): Err("invalid_token")
+        Ok(tok): Ok(ui_ws_session_open(tok.token_id, tok.grant_id, tok.origin, bearer))
+
+fn ui_web_ws_handle_client_frame(session: UiWebSession, frame: text) -> (UiWebSession, text, bool):
+    """Decode and dispatch one client frame for a hosted UiWebSession.
+
+    Returns (updated_session, reply_frame_or_empty, forward_input_to_caller).
+    Malformed frames and invalid resumes fail closed with an error frame."""
+    val msg = ui_ws_decode_client(frame)
+    if not msg.ok:
+        return (session, ui_ws_encode_error(session.session_id, msg.error, ""), false)
+    if msg.kind == UI_WS_MSG_INPUT:
+        return (session, "", true)
+    if msg.kind == UI_WS_MSG_RESUME:
+        val check = ui_ws_session_resume(session, msg.resume_token, session.origin)
+        if not check.0:
+            return (session, ui_ws_encode_error(session.session_id, check.1, ""), false)
+        val reset = ui_ws_session_reset_baseline(session)
+        val hello = ui_ws_encode_hello(reset.session_id, reset.resume_token, reset.revision)
+        return (reset, hello, false)
+    (session, ui_ws_encode_error(session.session_id, "unsupported_message_type", ""), false)
+
 export UI_WS_PROTOCOL_VERSION, UI_WS_MAX_CLIENT_FRAME_BYTES
 export UI_WS_MSG_HELLO, UI_WS_MSG_SNAPSHOT, UI_WS_MSG_DIFF, UI_WS_MSG_ERROR
 export UI_WS_MSG_INPUT, UI_WS_MSG_RESUME
@@ -397,3 +436,4 @@ export ui_ws_diff, ui_ws_encode_hello, ui_ws_encode_snapshot, ui_ws_encode_diff,
 export ui_ws_decode_client
 export ui_ws_session_open, ui_ws_session_advance, ui_ws_session_resume, ui_ws_session_reset_baseline
 export ui_ws_session_find, ui_ws_session_put, ui_ws_session_close
+export ui_web_ws_admit, ui_web_ws_handle_client_frame
