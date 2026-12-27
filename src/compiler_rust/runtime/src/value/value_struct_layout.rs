@@ -44,7 +44,7 @@ pub const RT_SFIELD_F32: u32 = 4;
 pub const RT_SFIELD_TAGGED: u32 = 5;
 
 #[inline]
-pub fn rt_struct_layout_field_kind(layout_desc: u64, field_index: usize) -> u32 {
+pub fn unpack_struct_layout_field_kind(layout_desc: u64, field_index: usize) -> u32 {
     if (layout_desc & RT_STRUCT_LAYOUT_PRESENT_BIT) == 0 || field_index >= RT_STRUCT_LAYOUT_MAX_FIELDS {
         return RT_SFIELD_AUTO;
     }

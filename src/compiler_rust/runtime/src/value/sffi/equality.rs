@@ -6,7 +6,7 @@ use crate::value::heap::{get_typed_ptr, registered_heap_type, HeapInt, HeapObjec
 use crate::value::objects::{RuntimeEnum, RuntimeObject, OPTION_ENUM_ID};
 use crate::value::value_struct_layout::{
     lookup_raw_value_struct_info, lookup_value_struct, read_struct_i64, read_struct_u32, read_struct_u64,
-    rt_struct_layout_field_kind, struct_field_valid, ValueStructFieldKind, RT_SFIELD_BOOL, RT_SFIELD_F32,
+    struct_field_valid, unpack_struct_layout_field_kind, ValueStructFieldKind, RT_SFIELD_BOOL, RT_SFIELD_F32,
     RT_SFIELD_F64, RT_SFIELD_RAW64, RT_STRUCT_LAYOUT_HAS_VTABLE_BIT,
 };
 use crate::value::{tags, RuntimeString};
@@ -313,7 +313,7 @@ fn value_hash_inner(v: RuntimeValue, depth: u32) -> u64 {
                 for w_idx in start_word..words {
                     let off = (w_idx * 8) as u32;
                     let w = unsafe { read_struct_u64(base, off) };
-                    let fh = match rt_struct_layout_field_kind(layout_desc, w_idx - start_word) {
+                    let fh = match unpack_struct_layout_field_kind(layout_desc, w_idx - start_word) {
                         RT_SFIELD_RAW64 => fnv1a_bits(w),
                         RT_SFIELD_BOOL => fnv1a_bits(u64::from(w != 0)),
                         RT_SFIELD_F64 => {
@@ -516,7 +516,7 @@ unsafe fn raw_value_struct_eq(
         let off = (w_idx * 8) as u32;
         let wa = read_struct_u64(base_a, off);
         let wb = read_struct_u64(base_b, off);
-        let field_eq = match rt_struct_layout_field_kind(layout, w_idx - start_word) {
+        let field_eq = match unpack_struct_layout_field_kind(layout, w_idx - start_word) {
             RT_SFIELD_RAW64 => wa == wb,
             RT_SFIELD_BOOL => (wa != 0) == (wb != 0),
             RT_SFIELD_F64 => f64::from_bits(wa) == f64::from_bits(wb),
