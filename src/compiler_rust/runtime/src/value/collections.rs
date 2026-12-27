@@ -2300,7 +2300,7 @@ pub extern "C" fn rt_array_set_text(array: RuntimeValue, index: i64, value: Runt
 /// Read a single byte from a `[u8]`-style runtime array.
 #[no_mangle]
 pub extern "C" fn rt_bytes_u8_at(array: RuntimeValue, index: i64) -> i64 {
-    let arr = as_typed_ptr!(array, HeapObjectType::Array, RuntimeArray, 0);
+    let arr = as_typed_ptr_packed!(array, HeapObjectType::Array, RuntimeArray, 0);
     unsafe {
         let len = (*arr).len as i64;
         let idx = normalize_index(index, len);
@@ -2310,11 +2310,10 @@ pub extern "C" fn rt_bytes_u8_at(array: RuntimeValue, index: i64) -> i64 {
         if (*arr).is_byte_packed() {
             return *((*arr).data as *const u8).add(idx as usize) as i64;
         }
-        let value = (*arr).as_slice()[idx as usize];
-        if value.is_int() {
-            return value.as_int() & 0xFF;
+        if (*arr).is_u64_packed() {
+            return (*((*arr).data as *const u64).add(idx as usize) & 0xFF) as i64;
         }
-        (value.to_raw() as i64) & 0xFF
+        slot_word((*arr).as_slice()[idx as usize]) & 0xFF
     }
 }
 
@@ -2390,16 +2389,15 @@ pub extern "C" fn rt_typed_words_u32_at(array: RuntimeValue, index: i64) -> i64 
 /// Read a u32 element when the caller has already proved `0 <= index < len`.
 #[no_mangle]
 pub extern "C" fn rt_typed_words_u32_unchecked(array: RuntimeValue, index: i64) -> i64 {
-    let arr = as_typed_ptr!(array, HeapObjectType::Array, RuntimeArray, 0);
+    let arr = as_typed_ptr_packed!(array, HeapObjectType::Array, RuntimeArray, 0);
     unsafe {
         if (*arr).is_byte_packed() {
             return *((*arr).data as *const u8).add(index as usize) as i64;
         }
-        let raw = (*arr).as_slice()[index as usize];
-        if raw.is_int() {
-            return raw.as_int() & 0xFFFF_FFFF;
+        if (*arr).is_u64_packed() {
+            return (*((*arr).data as *const u64).add(index as usize) & 0xFFFF_FFFF) as i64;
         }
-        (raw.to_raw() as i64) & 0xFFFF_FFFF
+        slot_word((*arr).as_slice()[index as usize]) & 0xFFFF_FFFF
     }
 }
 
@@ -2459,10 +2457,7 @@ pub extern "C" fn rt_typed_bytes_u8_data_at(data_ptr: i64, index: i64) -> i64 {
     let base = data_ptr & !1;
     if data_ptr & 1 != 0 {
         let raw = unsafe { *((base as *const RuntimeValue).add(index as usize)) };
-        if raw.is_int() {
-            return raw.as_int() & 0xFF;
-        }
-        return (raw.to_raw() as i64) & 0xFF;
+        return slot_word(raw) & 0xFF;
     }
     unsafe { *((base as *const u8).add(index as usize)) as i64 }
 }
@@ -2476,10 +2471,7 @@ pub extern "C" fn rt_typed_words_u32_data_at(data_ptr: i64, index: i64) -> i64 {
     }
     unsafe {
         let raw = *((data_ptr as *const RuntimeValue).add(index as usize));
-        if raw.is_int() {
-            return raw.as_int() & 0xFFFF_FFFF;
-        }
-        (raw.to_raw() as i64) & 0xFFFF_FFFF
+        slot_word(raw) & 0xFFFF_FFFF
     }
 }
 
@@ -2607,11 +2599,7 @@ pub extern "C" fn rt_bytes_u32_le_at(array: RuntimeValue, index: i64) -> i64 {
         let mut value = 0u64;
         for offset in 0..4 {
             let raw = (*arr).as_slice()[(idx + offset) as usize];
-            let byte = if raw.is_int() {
-                raw.as_int()
-            } else {
-                raw.to_raw() as i64
-            } & 0xff;
+            let byte = slot_word(raw) & 0xff;
             value |= (byte as u64) << (offset * 8);
         }
         value as i64
@@ -2643,11 +2631,7 @@ pub extern "C" fn rt_bytes_u64_le_at(array: RuntimeValue, index: i64) -> i64 {
         let mut value = 0u64;
         for offset in 0..8 {
             let raw = (*arr).as_slice()[(idx + offset) as usize];
-            let byte = if raw.is_int() {
-                raw.as_int()
-            } else {
-                raw.to_raw() as i64
-            } & 0xff;
+            let byte = slot_word(raw) & 0xff;
             value |= (byte as u64) << (offset * 8);
         }
         value as i64

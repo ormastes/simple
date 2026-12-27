@@ -515,12 +515,16 @@ impl<'a> MirLowerer<'a> {
             // both agree with the interpreter.
             // seed_jit_erased_f64_option_some_binds_raw_bits_2026-11-27
             // parse_family_strips_option_jit_native_2026-08-02
-            let coerce_options_for_any = coerce_options_for_any && !self.is_plain_scalar_join(arg_expr);
+            let from_array_elem = self.is_array_optional_element(arg_expr);
+            let coerce_options_for_any =
+                coerce_options_for_any && !self.is_plain_scalar_join(arg_expr) && !from_array_elem;
             if param_ty == TypeId::ANY && self.is_f64_optional(arg_expr) {
                 let track = release_for
                     .is_some_and(|name| self.borrow_summary.any_param_non_escaping(name, i, args.len()));
+                let wrap_some = coerce_options_for_any || from_array_elem;
+                let wrap_flat = coerce_options_for_any;
                 let (value, tokens) =
-                    self.f64_option_some_as_tagged_float(*arg_reg, track, coerce_options_for_any, coerce_options_for_any)?;
+                    self.f64_option_some_as_tagged_float(*arg_reg, track, wrap_some, wrap_flat)?;
                 *arg_reg = value;
                 release_tokens.extend(tokens);
                 continue;
@@ -697,6 +701,56 @@ impl<'a> MirLowerer<'a> {
                     && variants.iter().any(|(v, p)| v == "Some" && matches!(p.as_deref(), Some([TypeId::F64 | TypeId::F32]))))
     }
 
+    /// True when `ty` is an optional scalar pointer (`i64?`, `f64?`, `bool?`, ...).
+    pub(super) fn is_optional_scalar_pointer(&self, ty: TypeId) -> bool {
+        matches!(
+            self.type_registry.and_then(|tr| tr.get(ty)),
+            Some(HirType::Pointer { inner, .. }) if Self::is_raw_scalar_type(*inner)
+        )
+    }
+
+    /// True when `expr` reads an element from an array/list of optional scalars
+    /// (`o[i]`, a local bound to `o[i]`, or the loop variable of `for x in o`).
+    /// Array slots already hold their exact runtime value (bare tagged scalar or
+    /// `nil` for `[1, nil]`, or `Option::Some`/`Option::None` for `[Some(1), None]`),
+    /// so formatting and erased `any` boundaries must preserve the slot as-is
+    /// rather than synthetically wrapping it as `Option::Some`/`Option::None`.
+    pub(super) fn is_array_optional_element(&self, expr: &HirExpr) -> bool {
+        match &expr.kind {
+            HirExprKind::Local(index) => self.array_elem_option_locals.contains(index),
+            HirExprKind::Index { receiver, .. } => self
+                .type_registry
+                .and_then(|tr| tr.get(receiver.ty))
+                .is_some_and(|ty| match ty {
+                    HirType::Array { element, .. } => self.is_optional_scalar_pointer(*element),
+                    HirType::Struct { name, fields, .. } if name == "List" || name.starts_with("List<") => fields
+                        .iter()
+                        .find(|(fname, _)| fname == "items")
+                        .and_then(|(_, fty)| self.type_registry.and_then(|tr| tr.get(*fty)))
+                        .is_some_and(|fty| {
+                            matches!(fty, HirType::Array { element, .. } if self.is_optional_scalar_pointer(*element))
+                        }),
+                    _ => false,
+                }),
+            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+                matches!(stmts.last(), Some(HirStmt::Expr(v)) if self.is_array_optional_element(v))
+            }
+            HirExprKind::LetIn { body, .. } => self.is_array_optional_element(body),
+            HirExprKind::If {
+                then_branch,
+                else_branch: Some(else_branch),
+                ..
+            } => {
+                let then_arr = self.is_array_optional_element(then_branch);
+                let else_arr = self.is_array_optional_element(else_branch);
+                (then_arr || then_branch.ty == TypeId::NIL)
+                    && (else_arr || else_branch.ty == TypeId::NIL)
+                    && (then_arr || else_arr)
+            }
+            _ => false,
+        }
+    }
+
     /// `if c: 3 else: nil`, or a local that holds one: HIR types it `i64?` to
     /// keep nil apart from 3, but no `Some` was written. An erased place takes
     /// the bare value or nil, as the interpreter gives it, not an `Option`.
@@ -803,8 +857,12 @@ impl<'a> MirLowerer<'a> {
             return Ok(value);
         }
         let plain_join = self.is_plain_scalar_join(expr);
+        let from_array_elem = self.is_array_optional_element(expr);
         if plain_join && self.is_f64_optional(expr) {
             return Ok(self.f64_option_some_as_tagged_float(value, false, false, false)?.0);
+        }
+        if from_array_elem && self.is_f64_optional(expr) {
+            return Ok(self.f64_option_some_as_tagged_float(value, false, true, false)?.0);
         }
         if self.is_f64_optional(expr) {
             return self.with_func(|func, current_block| {
@@ -817,7 +875,7 @@ impl<'a> MirLowerer<'a> {
                 dest
             });
         }
-        if !plain_join && self.is_non_float_optional_for_any(expr.ty) {
+        if !plain_join && !from_array_elem && self.is_non_float_optional_for_any(expr.ty) {
             return self.with_func(|func, current_block| {
                 let dest = func.new_vreg();
                 func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {

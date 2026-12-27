@@ -5688,3 +5688,51 @@ fn rt_array_u8_index_checked_packed_and_tagged_parity() {
     assert_eq!(super::rt_array_u8_index_checked(heap_arr, 1), big_i & 0xFF);
     assert_eq!(super::rt_array_u8_index_checked(heap_arr, -1), big_i & 0xFF);
 }
+
+#[test]
+fn typed_u8_and_u32_readers_decode_boxed_wide_integers() {
+    let arr = super::rt_array_new(8);
+    let u64_max = u64::MAX; // boxed HeapUInt: low 32 bits = 0xFFFF_FFFF, low 8 bits = 0xFF
+    let i64_wide = (1i64 << 61) - 1; // 2^61 - 1, boxed HeapInt: low 32 bits = 0xFFFF_FFFF, low 8 bits = 0xFF
+    let mixed_u = (1u64 << 63) | 0x1234_5678u64;
+    let mixed_i = (1i64 << 61) | 0x2468_ACE0i64;
+    for v in [
+        RuntimeValue::from_u64(u64_max),
+        RuntimeValue::from_int(i64_wide),
+        RuntimeValue::from_u64(mixed_u),
+        RuntimeValue::from_int(mixed_i),
+        RuntimeValue::from_u64(u64_max),
+        RuntimeValue::from_int(i64_wide),
+        RuntimeValue::from_u64(mixed_u),
+        RuntimeValue::from_int(mixed_i),
+    ] {
+        assert!(super::rt_array_push(arr, v));
+    }
+    let data = super::rt_array_data_ptr(arr);
+    let u8_slot_tagged = data | 1;
+
+    assert_eq!(super::rt_bytes_u8_at(arr, 0), 0xFF);
+    assert_eq!(super::rt_bytes_u8_at(arr, 1), 0xFF);
+    assert_eq!(super::rt_bytes_u8_at(arr, 2), 0x78);
+    assert_eq!(super::rt_bytes_u8_at(arr, 3), 0xE0);
+
+    assert_eq!(super::rt_typed_bytes_u8_data_at(u8_slot_tagged, 0), 0xFF);
+    assert_eq!(super::rt_typed_bytes_u8_data_at(u8_slot_tagged, 1), 0xFF);
+    assert_eq!(super::rt_typed_bytes_u8_data_at(u8_slot_tagged, 2), 0x78);
+    assert_eq!(super::rt_typed_bytes_u8_data_at(u8_slot_tagged, 3), 0xE0);
+
+    assert_eq!(super::rt_typed_words_u32_unchecked(arr, 0), 0xFFFF_FFFF);
+    assert_eq!(super::rt_typed_words_u32_unchecked(arr, 1), 0xFFFF_FFFF);
+    assert_eq!(super::rt_typed_words_u32_unchecked(arr, 2), 0x1234_5678);
+    assert_eq!(super::rt_typed_words_u32_unchecked(arr, 3), 0x2468_ACE0);
+
+    assert_eq!(super::rt_typed_words_u32_data_at(data, 0), 0xFFFF_FFFF);
+    assert_eq!(super::rt_typed_words_u32_data_at(data, 1), 0xFFFF_FFFF);
+    assert_eq!(super::rt_typed_words_u32_data_at(data, 2), 0x1234_5678);
+    assert_eq!(super::rt_typed_words_u32_data_at(data, 3), 0x2468_ACE0);
+
+    let want_le32 = u32::from_le_bytes([0xFF, 0xFF, 0x78, 0xE0]) as i64;
+    assert_eq!(super::rt_bytes_u32_le_at(arr, 0), want_le32);
+    let want_le64 = u64::from_le_bytes([0xFF, 0xFF, 0x78, 0xE0, 0xFF, 0xFF, 0x78, 0xE0]) as i64;
+    assert_eq!(super::rt_bytes_u64_le_at(arr, 0), want_le64);
+}

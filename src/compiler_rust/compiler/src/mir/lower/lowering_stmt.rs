@@ -312,6 +312,12 @@ impl<'a> MirLowerer<'a> {
                 if value.as_ref().is_some_and(|v| !Self::is_raw_scalar_type(v.ty) && self.is_plain_scalar_join(v)) {
                     self.plain_join_locals.insert(*local_index);
                 }
+                if value
+                    .as_ref()
+                    .is_some_and(|v| !Self::is_raw_scalar_type(v.ty) && self.is_array_optional_element(v))
+                {
+                    self.array_elem_option_locals.insert(*local_index);
+                }
                 if let (Some(filled), Some(HirExprKind::MethodCall { method, args, .. })) =
                     (self.accessor_option_locals.get_mut(local_index), value.as_ref().map(|v| &v.kind))
                 {
@@ -914,6 +920,11 @@ impl<'a> MirLowerer<'a> {
                     self.record_len_local_source(*local_index, None);
                     self.record_array_capacity_local_source(*local_index, None);
                     self.record_zero_int_local(*local_index, Some(value));
+                    if !Self::is_raw_scalar_type(value.ty) && self.is_array_optional_element(value) {
+                        self.array_elem_option_locals.insert(*local_index);
+                    } else {
+                        self.array_elem_option_locals.remove(local_index);
+                    }
                 }
                 let raw_val_reg = self.lower_expr_for_slot(target.ty, value)?;
                 // Todo 878: the plain call (if any) whose result `value` is,
@@ -3590,7 +3601,17 @@ impl<'a> MirLowerer<'a> {
                     );
                     self.text_loop_char_drops.push(entry);
                 }
+                let mark_for_array_opt_elem =
+                    iterable_is_array_place && self.is_optional_scalar_pointer(element_ty);
+                let prev_array_opt_elem = if mark_for_array_opt_elem {
+                    !self.array_elem_option_locals.insert(pattern_local_index)
+                } else {
+                    false
+                };
                 self.lower_loop_body(body, contract)?;
+                if mark_for_array_opt_elem && !prev_array_opt_elem {
+                    self.array_elem_option_locals.remove(&pattern_local_index);
+                }
                 self.close_defer_scope(defer_depth, contract)?;
                 if drop_char_local.is_some() {
                     self.text_loop_char_drops.pop();

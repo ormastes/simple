@@ -432,7 +432,8 @@ pub(crate) fn build_vreg_types(
                             | "rt_typed_words_u64_unchecked"
                             | "rt_typed_words_u64_data_at"
                             | "rt_typed_words_u64_data_at_checked"
-                            | "rt_typed_words_u64_raw_data_at" => Some(TypeId::U64),
+                            | "rt_typed_words_u64_raw_data_at"
+                            | "rt_value_as_u64" => Some(TypeId::U64),
                             // Text-in/text-out runtime helpers. These names are
                             // string-only (no array overload), so the result is a
                             // String regardless of what typed the receiver.

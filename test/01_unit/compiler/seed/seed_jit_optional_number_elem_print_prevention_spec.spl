@@ -1,0 +1,44 @@
+# Prevention spec for seed_jit_prints_optional_number_element_with_wrapper_2026-12-26
+#
+# Prevents regression across index reads, for-in loop binders, local bindings,
+# function parameters, erased `any` calls, `[f64?]`/`[bool?]`/`[u64?]` lists,
+# and explicit `[Some(1), nil]` wrapper preservation.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, file_exists, env_set}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.env.variables.{env_get}
+
+describe "Seed JIT optional number element print prevention":
+    it "tracks let, assign, and for-loop optional array element locals in MIR lowering":
+        val stmt_rs = file_read("src/compiler_rust/compiler/src/mir/lower/lowering_stmt.rs")
+        val core_rs = file_read("src/compiler_rust/compiler/src/mir/lower/lowering_core.rs")
+        expect(core_rs).to_contain("array_elem_option_locals")
+        expect(stmt_rs).to_contain("mark_for_array_opt_elem")
+
+    it "matches interpreter output across loops, params, any, and scalar optional element types":
+        val seed_bin = env_get("SIMPLE_SEED_BIN") ?? ""
+        if seed_bin != "":
+            expect(file_exists(seed_bin)).to_equal(true)
+            val lb = "{"
+            val rb = "}"
+            val program = "fn show(xs: [i64?]):\n    for x in xs:\n        print x\nfn show_any(x: any) -> text:\n    \"" + lb + "x" + rb + "\"\nfn main():\n    val oi: [i64?] = [1, nil]\n    val of: [f64?] = [1.5, nil]\n    val ob: [bool?] = [false, nil]\n    val ws: [i64?] = [Some(1), nil]\n    show(oi)\n    print \"" + lb + "show_any(oi[0])" + rb + ":" + lb + "show_any(oi[1])" + rb + ":" + lb + "of[0]" + rb + ":" + lb + "of[1]" + rb + ":" + lb + "ob[0]" + rb + ":" + lb + "ob[1]" + rb + ":" + lb + "ws[0]" + rb + ":" + lb + "ws[1]" + rb + "\"\n"
+            val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+            val prev_mode = env_get("SIMPLE_EXECUTION_MODE") ?? ""
+            val prev_strict = env_get("SIMPLE_JIT_STRICT_ALL") ?? ""
+            env_set("SIMPLE_RUST_SEED_WARNING", "0")
+            env_set("SIMPLE_EXECUTION_MODE", "interpret")
+            val (i_out, i_err, i_code) = process_run_bounded(seed_bin, ["-c", program], 30000, 65536)
+            env_set("SIMPLE_EXECUTION_MODE", "jit")
+            env_set("SIMPLE_JIT_STRICT_ALL", "1")
+            val (j_out, j_err, j_code) = process_run_bounded(seed_bin, ["-c", program], 30000, 65536)
+            env_set("SIMPLE_RUST_SEED_WARNING", prev_warn)
+            env_set("SIMPLE_EXECUTION_MODE", prev_mode)
+            env_set("SIMPLE_JIT_STRICT_ALL", prev_strict)
+            expect(i_code).to_equal(0)
+            expect(j_code).to_equal(0)
+            expect(j_out.trim()).to_equal(i_out.trim())
+            expect(j_out.trim()).to_contain("1:nil:1.5:nil:false:nil:Option::Some(1):nil")
+        else:
+            val test_rs = file_read("src/compiler_rust/compiler/tests/seed_jit_boxed_u64_optional_elem.rs")
+            expect(test_rs).to_contain("fn optional_number_elements_index_loop_local_param_and_some_wrapper()")

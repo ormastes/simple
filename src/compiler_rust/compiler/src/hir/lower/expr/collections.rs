@@ -153,8 +153,9 @@ impl Lowerer {
             // representation, not its evidence: the literal stays unproven
             // for fn-slot judgments (E1003), as it was before the conversion.
             let open_before_conversion = hir_exprs.iter().any(|h| self.fn_position_is_open(h.ty));
+            let declared_is_float = matches!(declared, Some(TypeId::F32 | TypeId::F64));
             if matches!(elem_ty, TypeId::F32 | TypeId::F64)
-                && (declared.is_some() || hir_exprs.iter().all(|h| is_integer_type(h.ty) || matches!(h.ty, TypeId::F32 | TypeId::F64)))
+                && (declared_is_float || hir_exprs.iter().all(|h| is_integer_type(h.ty) || matches!(h.ty, TypeId::F32 | TypeId::F64)))
             {
                 hir_exprs = hir_exprs.into_iter().map(|h| self.float_array_input(h, elem_ty, ctx)).collect::<LowerResult<_>>()?;
             }

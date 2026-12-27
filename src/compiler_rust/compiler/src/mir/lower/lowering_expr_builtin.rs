@@ -11,6 +11,13 @@ impl<'a> MirLowerer<'a> {
     /// (`slot_holds_tagged_value`). `None` for every other type, including
     /// heap optionals.
     fn optional_scalar_renderer(&self, arg: &HirExpr) -> Option<&'static str> {
+        // Elements of `[T?]` already carry their exact runtime value (bare tagged
+        // scalar / `nil` for `[1, nil]`, or `Option::Some` / `Option::None` for
+        // `[Some(1), None]`). Leave them to generic `rt_value_to_string` / `print`,
+        // matching `[text?]` and the Rust seed interpreter.
+        if self.is_array_optional_element(arg) {
+            return None;
+        }
         // `if c: 3 else: nil` shows 3 or nil: no `Some` was written.
         // Neither was one for `val p: Option<i64> = a.last()`.
         let from_accessor = matches!(arg.kind, HirExprKind::Local(index)
