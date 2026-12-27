@@ -1297,24 +1297,52 @@ RuntimeValue rt_memory_barrier(void)
 
 static void arm32_clean_dcache_range(uint32_t addr, uint32_t size)
 {
+    if (size == 0) return;
     uint32_t line = addr & ~31U;
-    uint32_t end = (addr + size + 31U) & ~31U;
-    while (line < end) {
-        __asm__ volatile("mcr p15, 0, %0, c7, c10, 1" :: "r"(line) : "memory");
-        line += 32U;
+    uint32_t span = size + (addr - line);
+    if (span < size) return;
+    for (uint32_t off = 0; off < span; off += 32U) {
+        __asm__ volatile("mcr p15, 0, %0, c7, c10, 1" :: "r"(line + off) : "memory");
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+static void arm32_clean_invalidate_dcache_range(uint32_t addr, uint32_t size)
+{
+    if (size == 0) return;
+    uint32_t line = addr & ~31U;
+    uint32_t span = size + (addr - line);
+    if (span < size) return;
+    for (uint32_t off = 0; off < span; off += 32U) {
+        __asm__ volatile("mcr p15, 0, %0, c7, c14, 1" :: "r"(line + off) : "memory");
     }
     __asm__ volatile("dsb sy" ::: "memory");
 }
 
 static void arm32_invalidate_dcache_range(uint32_t addr, uint32_t size)
 {
+    if (size == 0) return;
     uint32_t line = addr & ~31U;
-    uint32_t end = (addr + size + 31U) & ~31U;
-    while (line < end) {
-        __asm__ volatile("mcr p15, 0, %0, c7, c6, 1" :: "r"(line) : "memory");
-        line += 32U;
+    uint32_t span = size + (addr - line);
+    if (span < size) return;
+    for (uint32_t off = 0; off < span; off += 32U) {
+        __asm__ volatile("mcr p15, 0, %0, c7, c6, 1" :: "r"(line + off) : "memory");
     }
     __asm__ volatile("dsb sy" ::: "memory");
+}
+
+RuntimeValue rt_arm32_dcache_clean_range(RuntimeValue addr, RuntimeValue size)
+{
+    /* Clean AND invalidate to PoC (DCCIMVAC + dsb sy) so zeroed DMA pages
+     * leave no dirty cache lines before uncached/device access. */
+    arm32_clean_invalidate_dcache_range((uint32_t)addr, (uint32_t)size);
+    return NIL_VALUE;
+}
+
+RuntimeValue rt_arm32_dcache_invalidate_range(RuntimeValue addr, RuntimeValue size)
+{
+    arm32_invalidate_dcache_range((uint32_t)addr, (uint32_t)size);
+    return NIL_VALUE;
 }
 
 static void write_le16_volatile(volatile uint8_t *p, uint16_t v)
