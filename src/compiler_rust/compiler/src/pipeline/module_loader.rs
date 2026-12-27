@@ -4320,23 +4320,52 @@ pub fn collect_duplicate_struct_defs(module: &Module) -> HashMap<String, Vec<Vec
     by_name.into_iter().filter(|(_, v)| v.len() > 1).collect()
 }
 
-/// Two selective imports into one scope cannot overload solely by return
-/// type. Check the original owner edges before either engine collapses them
-/// into a single binding. Glob imports and distinct aliases stay independent.
+/// Two explicit imports (or two re-exports in an imported module) naming
+/// different definitions of one function under the same local name are an error
+/// (Decision 31). Check the original owner edges before either engine collapses
+/// them into a single binding. Glob imports, distinct aliases, repeated imports
+/// of the same definition (including diamond re-exports), and plain `use` over
+/// an entry-file re-export stay valid.
+/// Bug: `seed_two_explicit_imports_of_one_name_last_wins_silently_2026-12-24`
 fn reject_return_only_imports(module: &Module) -> Result<(), CompileError> {
-    let mut imports = HashMap::new();
-    let mut conflicts = HashMap::new();
+    let mut definitions: HashMap<(&str, &str), Vec<&FunctionDef>> = HashMap::new();
+    for item in &module.items {
+        if let Node::Function(f) = item {
+            definitions
+                .entry((function_owner_module(f), f.name.as_str()))
+                .or_default()
+                .push(f);
+        }
+    }
+    if definitions.is_empty() {
+        return Ok(());
+    }
+
+    let mut explicit_reexports: HashMap<(&str, &str), Vec<(&str, &str)>> = HashMap::new();
+    let mut glob_reexports: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut imports: HashMap<(&str, bool, &str), (&str, &str)> = HashMap::new();
+    let mut conflicts: HashMap<(&str, bool, &str), Vec<(&str, &str)>> = HashMap::new();
+
     for item in &module.items {
         let Node::Const(marker) = item else { continue };
         let Some((scope, local, owner, name)) = crate::interpreter::decode_import_binding_marker(&marker.name) else {
             continue;
         };
+        let is_reexport = marker.visibility == Visibility::Public;
+        let is_package_init = scope.ends_with("/__init__.spl") || scope.ends_with("\\__init__.spl");
         if local == "*" {
+            if is_reexport {
+                glob_reexports.entry(scope).or_default().push(owner);
+            }
             continue;
         }
-        let first = *imports.entry((scope, local)).or_insert((owner, name));
+        if is_reexport || is_package_init {
+            explicit_reexports.entry((scope, local)).or_default().push((owner, name));
+        }
+        let key = (scope, is_reexport, local);
+        let first = *imports.entry(key).or_insert((owner, name));
         if first != (owner, name) {
-            let providers = conflicts.entry((scope, local)).or_insert_with(|| vec![first]);
+            let providers = conflicts.entry(key).or_insert_with(|| vec![first]);
             if !providers.contains(&(owner, name)) {
                 providers.push((owner, name));
             }
@@ -4345,33 +4374,100 @@ fn reject_return_only_imports(module: &Module) -> Result<(), CompileError> {
     if conflicts.is_empty() {
         return Ok(());
     }
-    let mut definitions = HashMap::new();
-    for item in &module.items {
-        if let Node::Function(f) = item {
-            if f.return_type.is_some() && f.generic_params.is_empty() && f.params.iter().all(|p| p.ty.is_some()) {
-                definitions
-                    .entry((function_owner_module(f), f.name.as_str()))
-                    .or_insert_with(Vec::new)
-                    .push(f);
+
+    fn resolve_function_defs<'a>(
+        owner: &'a str,
+        name: &'a str,
+        definitions: &HashMap<(&'a str, &'a str), Vec<&'a FunctionDef>>,
+        explicit_reexports: &HashMap<(&'a str, &'a str), Vec<(&'a str, &'a str)>>,
+        glob_reexports: &HashMap<&'a str, Vec<&'a str>>,
+        visited: &mut HashSet<(&'a str, &'a str)>,
+        out: &mut Vec<(&'a str, &'a str)>,
+    ) {
+        if !visited.insert((owner, name)) {
+            return;
+        }
+        if definitions.contains_key(&(owner, name)) {
+            if !out.contains(&(owner, name)) {
+                out.push((owner, name));
+            }
+            return;
+        }
+        if let Some(targets) = explicit_reexports.get(&(owner, name)) {
+            for &(next_owner, next_name) in targets {
+                resolve_function_defs(
+                    next_owner,
+                    next_name,
+                    definitions,
+                    explicit_reexports,
+                    glob_reexports,
+                    visited,
+                    out,
+                );
+            }
+            return;
+        }
+        if let Some(next_owners) = glob_reexports.get(owner) {
+            for &next_owner in next_owners {
+                resolve_function_defs(
+                    next_owner,
+                    name,
+                    definitions,
+                    explicit_reexports,
+                    glob_reexports,
+                    visited,
+                    out,
+                );
             }
         }
     }
-    for ((scope, local), providers) in conflicts {
-        for (i, first) in providers.iter().enumerate() {
+
+    let mut conflict_keys: Vec<_> = conflicts.into_iter().collect();
+    conflict_keys.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for ((scope, _is_reexport, local), providers) in conflict_keys {
+        let mut resolved_targets: Vec<(&str, &str)> = Vec::new();
+        for (owner, name) in providers {
+            let mut visited = HashSet::new();
+            resolve_function_defs(
+                owner,
+                name,
+                &definitions,
+                &explicit_reexports,
+                &glob_reexports,
+                &mut visited,
+                &mut resolved_targets,
+            );
+        }
+        if resolved_targets.len() < 2 {
+            continue;
+        }
+        for (i, first) in resolved_targets.iter().enumerate() {
             let Some(left) = definitions.get(first) else { continue };
-            for second in &providers[i + 1..] {
+            for second in &resolved_targets[i + 1..] {
                 let Some(right) = definitions.get(second) else { continue };
-                for a in left {
-                    if right.iter().any(|b| {
-                        a.return_type != b.return_type
-                            && a.params.iter().map(|p| &p.ty).eq(b.params.iter().map(|p| &p.ty))
-                    }) {
-                        return Err(CompileError::semantic(format!(
-                            "ambiguous import of `{local}` in {scope}: {} and {} differ only in return type; use distinct aliases",
-                            first.0, second.0
-                        )));
-                    }
+                let differs_only_in_return = left.iter().any(|a| {
+                    a.return_type.is_some()
+                        && a.generic_params.is_empty()
+                        && a.params.iter().all(|p| p.ty.is_some())
+                        && right.iter().any(|b| {
+                            b.return_type.is_some()
+                                && b.generic_params.is_empty()
+                                && b.params.iter().all(|p| p.ty.is_some())
+                                && a.return_type != b.return_type
+                                && a.params.iter().map(|p| &p.ty).eq(b.params.iter().map(|p| &p.ty))
+                        })
+                });
+                if differs_only_in_return {
+                    return Err(CompileError::semantic(format!(
+                        "ambiguous import of `{local}` in {scope}: {} and {} differ only in return type; use distinct aliases",
+                        first.0, second.0
+                    )));
                 }
+                return Err(CompileError::semantic(format!(
+                    "ambiguous import of `{local}` in {scope}: {} and {} define different functions; use distinct aliases",
+                    first.0, second.0
+                )));
             }
         }
     }

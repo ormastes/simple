@@ -1,0 +1,48 @@
+# Prevention spec for seed_match_arm_named_constant_takes_every_value_2026-12-25
+#
+# Verifies that an unknown or mutable capitalized bare arm name is refused as an
+# error in both interpreter and JIT (never silently binding every value), while
+# lowercase bare arm names remain normal bindings.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, file_exists, env_set}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.env.variables.{env_get}
+
+describe "Seed match arm named constant prevention":
+    it "pins refusal of unknown capitalized names and preservation of lowercase binders":
+        val test_rs = file_read("src/compiler_rust/compiler/tests/match_const_pattern.rs")
+        expect(test_rs).to_contain("fn match_arm_unknown_or_mutable_capitalized_name_is_refused_in_both_engines()")
+        expect(test_rs).to_contain("fn match_arm_lowercase_name_remains_a_binding_even_with_same_named_module_val()")
+
+    it "refuses unknown capitalized arms and preserves lowercase binders when SIMPLE_SEED_BIN is given":
+        val seed_bin = env_get("SIMPLE_SEED_BIN") ?? ""
+        if seed_bin != "":
+            expect(file_exists(seed_bin)).to_equal(true)
+            val bad_prog = "fn f(x: u32) -> i64:\n    match x:\n        case NO_SUCH_CONST: 1\n        case _: 2\nfn main():\n    print(f(1u32))\n"
+            val ok_prog = "val other: i64 = 99\nfn f(x: i64) -> i64:\n    match x:\n        case 0: 100\n        case other: other + 1\nfn main():\n    print(f(5))\n"
+            val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+            val prev_mode = env_get("SIMPLE_EXECUTION_MODE") ?? ""
+            val prev_strict = env_get("SIMPLE_JIT_STRICT_ALL") ?? ""
+            env_set("SIMPLE_RUST_SEED_WARNING", "0")
+            env_set("SIMPLE_EXECUTION_MODE", "interpreter")
+            val (_, bi_err, bi_code) = process_run_bounded(seed_bin, ["-c", bad_prog], 30000, 65536)
+            val (oi_out, _, oi_code) = process_run_bounded(seed_bin, ["-c", ok_prog], 30000, 65536)
+            env_set("SIMPLE_EXECUTION_MODE", "jit")
+            env_set("SIMPLE_JIT_STRICT_ALL", "1")
+            val (_, bj_err, bj_code) = process_run_bounded(seed_bin, ["-c", bad_prog], 30000, 65536)
+            val (oj_out, _, oj_code) = process_run_bounded(seed_bin, ["-c", ok_prog], 30000, 65536)
+            env_set("SIMPLE_RUST_SEED_WARNING", prev_warn)
+            env_set("SIMPLE_EXECUTION_MODE", prev_mode)
+            env_set("SIMPLE_JIT_STRICT_ALL", prev_strict)
+            expect(bi_code != 0).to_equal(true)
+            expect(bi_err).to_contain("NO_SUCH_CONST")
+            expect(bj_code != 0).to_equal(true)
+            expect(bj_err).to_contain("NO_SUCH_CONST")
+            expect(oi_code).to_equal(0)
+            expect(oi_out.trim()).to_equal("6")
+            expect(oj_code).to_equal(0)
+            expect(oj_out.trim()).to_equal("6")
+        else:
+            val stmt_rs = file_read("src/compiler_rust/compiler/src/hir/lower/stmt_lowering.rs")
+            expect(stmt_rs).to_contain("is not a known constant or variant")

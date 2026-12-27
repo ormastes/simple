@@ -3463,9 +3463,11 @@ impl Lowerer {
                 },
                 ty: TypeId::BOOL,
             }),
+            Pattern::Identifier(name) => self
+                .resolve_match_const_pattern(name)
+                .map(|(const_sym, const_ty)| self.match_const_eq_expr(slot.clone(), const_sym, const_ty)),
             // Irrefutable: binds or ignores, never rejects.
             Pattern::Wildcard
-            | Pattern::Identifier(_)
             | Pattern::MutIdentifier(_)
             | Pattern::MoveIdentifier(_)
             | Pattern::Rest => None,
@@ -4651,6 +4653,96 @@ impl Lowerer {
         crate::pattern_case_naming::case_name_is_spelled_like_a_variant(name)
     }
 
+    /// Resolve a bare capitalized/SCREAMING_SNAKE pattern name to an immutable
+    /// module-level constant `(symbol, ty)` so `match x: case NET_SEND:` compares
+    /// against the constant instead of silently binding `NET_SEND` to every value.
+    /// Lowercase names are always bindings.
+    /// Bug: `seed_match_arm_named_constant_takes_every_value_2026-12-25`
+    pub(crate) fn resolve_match_const_pattern(&self, name: &str) -> Option<(String, TypeId)> {
+        if !crate::pattern_case_naming::case_name_is_spelled_like_a_variant(name) {
+            return None;
+        }
+        let symbol = self
+            .resolve_flatten_owned_global(name)
+            .unwrap_or_else(|| name.to_string());
+        if !self.immutable_globals.contains(&symbol) {
+            return None;
+        }
+        if self.imported_function_names.contains(&symbol)
+            || self.own_declared_function_names.contains(&symbol)
+            || self.global_init_functions.contains_key(&symbol)
+        {
+            return None;
+        }
+        // In a flattened unit, do not match a constant from another module that
+        // was neither defined in the current module nor imported into it.
+        if !self.flatten_all_global_owners.is_empty() && symbol == name {
+            if let Some(owners) = self.flatten_all_global_owners.get(name) {
+                let current = self.current_function_owner.as_deref();
+                let owned_here = owners.iter().any(|owner| owner.as_deref() == current);
+                if !owned_here {
+                    let importer = current.unwrap_or("<entry>");
+                    let imported = self
+                        .flatten_owner_import_bindings
+                        .get(importer)
+                        .is_some_and(|bindings| bindings.contains_key(name));
+                    let glob_imported = self
+                        .flatten_owner_glob_sources
+                        .get(importer)
+                        .is_some_and(|sources| {
+                            sources.iter().any(|src| {
+                                owners.iter().any(|owner| owner.as_deref() == Some(src.as_str()))
+                            })
+                        });
+                    if !imported && !glob_imported {
+                        return None;
+                    }
+                }
+            }
+        }
+        let ty = self.globals.get(&symbol).copied()?;
+        if matches!(self.module.types.get(ty), Some(HirType::Function { .. })) {
+            return None;
+        }
+        Some((symbol, ty))
+    }
+
+    /// Build `subject == const_sym` for a constant match pattern, using
+    /// `rt_string_eq` when either side is text/char (matching `Pattern::Literal`).
+    pub(crate) fn match_const_eq_expr(&self, subject_ref: HirExpr, const_sym: String, const_ty: TypeId) -> HirExpr {
+        let const_hir = HirExpr {
+            kind: HirExprKind::Global(const_sym),
+            ty: const_ty,
+        };
+        let is_string = subject_ref.ty == TypeId::STRING
+            || subject_ref.ty == TypeId::CHAR
+            || const_ty == TypeId::STRING
+            || const_ty == TypeId::CHAR
+            || matches!(
+                self.module.types.get(subject_ref.ty),
+                Some(HirType::String | HirType::Char)
+            )
+            || matches!(self.module.types.get(const_ty), Some(HirType::String | HirType::Char));
+        if is_string {
+            HirExpr {
+                kind: HirExprKind::BuiltinCall {
+                    name: "rt_string_eq".to_string(),
+                    args: vec![subject_ref, const_hir],
+                },
+                ty: TypeId::BOOL,
+            }
+        } else {
+            HirExpr {
+                kind: HirExprKind::Binary {
+                    op: BinOp::Eq,
+                    left: Box::new(subject_ref),
+                    right: Box::new(const_hir),
+                },
+                ty: TypeId::BOOL,
+            }
+        }
+    }
+
     fn pattern_binding_is_mutable(pattern: &Pattern, name: &str) -> bool {
         match pattern {
             Pattern::MutIdentifier(binding) => binding == name,
@@ -4717,13 +4809,15 @@ impl Lowerer {
             Pattern::Identifier(name) => {
                 // Same predicate as the condition walk: top level any variant
                 // (`lower_pattern_condition_stmt`), a sub-pattern slot unit
-                // variants only (`subpattern_condition_typed`).
+                // variants only (`subpattern_condition_typed`), plus known
+                // module constants (`resolve_match_const_pattern`).
                 let is_variant = if in_slot {
                     self.subject_enum_has_unit_variant(expected_ty, name)
                 } else {
                     self.subject_enum_has_variant(expected_ty, name)
                 };
-                if !is_variant {
+                let is_const = self.resolve_match_const_pattern(name).is_some();
+                if !is_variant && !is_const {
                     bindings.push((name.clone(), expected_ty));
                 }
             }

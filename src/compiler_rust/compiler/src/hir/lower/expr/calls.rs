@@ -269,12 +269,22 @@ impl Lowerer {
             ret: function.return_type,
         };
         let ty = self.module.types.register(fn_ty);
-        if let Some(row) = self.fn_param_borrowed.get(symbol).cloned().or_else(|| {
-            self.project_borrowed_params
-                .as_ref()
-                .and_then(|project| project.functions.get(symbol))
-                .cloned()
-        }) {
+        let resolved_project_row = self.project_borrowed_params.as_ref().and_then(|project| {
+            project.functions.get(symbol).or_else(|| {
+                (!self.own_declared_function_names.contains(symbol))
+                    .then(|| {
+                        self.qualified_import_functions
+                            .as_ref()
+                            .and_then(|m| m.get(symbol))
+                            .and_then(|mangled| project.functions.get(mangled))
+                    })
+                    .flatten()
+            })
+        });
+        if let Some(row) = resolved_project_row
+            .cloned()
+            .or_else(|| self.fn_param_borrowed.get(symbol).cloned())
+        {
             if row.iter().any(Option::is_some) {
                 self.fn_type_borrowed_params.insert(ty, row);
             }
@@ -2161,6 +2171,18 @@ impl Lowerer {
                 if self.extern_fn_names.contains(symbol) {
                     return Vec::new();
                 }
+                if let Some(project) = self.project_borrowed_params.as_ref() {
+                    if let Some(row) = project.functions.get(symbol) {
+                        return row.clone();
+                    }
+                    if !self.own_declared_function_names.contains(symbol) {
+                        if let Some(mangled) = self.qualified_import_functions.as_ref().and_then(|m| m.get(symbol)) {
+                            if let Some(row) = project.functions.get(mangled) {
+                                return row.clone();
+                            }
+                        }
+                    }
+                }
                 if let Some(row) = self.fn_param_borrowed.get(symbol) {
                     return row.clone();
                 }
@@ -2172,11 +2194,7 @@ impl Lowerer {
                     }
                     return row;
                 }
-                self.project_borrowed_params
-                    .as_ref()
-                    .and_then(|project| project.functions.get(symbol))
-                    .cloned()
-                    .unwrap_or_default()
+                Vec::new()
             }
             HirExprKind::MethodCall { receiver, method, .. } => {
                 if let Some(field_fn_ty) = self.callable_struct_field_fn_type(receiver, method) {
@@ -2216,11 +2234,22 @@ impl Lowerer {
     /// here (a struct that this file does not import).
     fn borrow_writes_in_place(&self, borrowed: &BorrowedParam, ty: TypeId) -> bool {
         let declared = match borrowed {
-            BorrowedParam::Generic => return false,
-            BorrowedParam::List => true,
+            BorrowedParam::Generic | BorrowedParam::WriteBack => return false,
+            BorrowedParam::List | BorrowedParam::InPlace => return true,
             BorrowedParam::Named(name) => {
-                let project = self.project_borrowed_params.as_ref().and_then(|project| project.value_kinds.get(name));
-                project.copied().or_else(|| self.module.type_is_value_kind(name)) == Some(true)
+                let local_resolved = self.module.type_is_value_kind(name).or_else(|| {
+                    self.module.types.lookup(name).and_then(|tid| match self.module.types.get(tid) {
+                        Some(HirType::Array { .. }) => Some(true),
+                        Some(HirType::Struct { name: target, .. }) => self.module.type_is_value_kind(target),
+                        _ => None,
+                    })
+                });
+                let project = self
+                    .project_borrowed_params
+                    .as_ref()
+                    .and_then(|project| project.value_kinds.get(name))
+                    .copied();
+                local_resolved.or(project) == Some(true)
             }
             BorrowedParam::Other => false,
         };
