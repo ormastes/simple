@@ -56,7 +56,6 @@ use std.nogc_sync_mut.ui.host_frame_clock.{default_frame_clock}
 use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
 use std.gc_async_mut.gpu.engine2d.font_owner.{Engine2DFontOwner}
 use std.gc_async_mut.gpu.engine2d.helpers_availability.{backend_canonical_name}
-use std.gc_async_mut.gpu_ffi.{cuda_device_identity}
 use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{
     Engine2dDrawIrAdvResult, Engine2dResolvedDrawIrImage,
     engine2d_draw_ir_adv_composition_with_images,
@@ -65,8 +64,12 @@ use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{
 use std.gc_async_mut.gpu.engine2d.backend.{Engine2DReadback, engine2d_readback}
 use std.gc_async_mut.gpu.engine2d.backend_probe.{BackendStatus}
 use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_u32_array}
-use std.gc_async_mut.gpu.engine2d.backend_cuda_vulkan.{CudaVulkanBackend}
-use std.gc_async_mut.gpu.engine2d.backend_vulkan.{vulkan_draw_census_line, vulkan_draw_census_reset, vulkan_readback_census_line, vulkan_readback_census_reset, vulkan_timing_table, vulkan_timing_reset}
+use std.gc_async_mut.gpu.engine2d.web_facade.{
+    web_2d_draw_census_line, web_2d_draw_census_reset,
+    web_2d_readback_census_line, web_2d_readback_census_reset,
+    web_2d_timing_table, web_2d_timing_reset,
+    web_2d_owner_surface_and_device
+}
 use common.ui.web_render_api.{WebRenderMaterialFallbackProvenance}
 use common.ui.draw_ir.{DrawIrComposition}
 use std.gc_async_mut.gpu.browser_engine.web_shown_frame.{WebFrameConditions, WebShownFrame, web_frame_may_repeat}
@@ -293,41 +296,10 @@ fn _web_fast_engine_cached_device_token(
         return ""
     if slot.owner_generation <= 0:
         return ""
-    if canonical == "vulkan":
-        val handle = slot.engine.vulkan_framebuffer_handle()
-        val device = slot.engine.vulkan_device_identity()
-        if handle > 0 and device > 0:
-            return "vulkan;owner=" + slot.owner_generation.to_text() +
-                ";surface=" + handle.to_text() + ";device=" + device.to_text()
-        return ""
-    if canonical == "cuda_vulkan":
-        if val Some(cv) = slot.engine.cuda_vulkan_backend:
-            val handle = _web_fast_cuda_vulkan_owner_surface(cv)
-            val device = cv.vk.session.device
-            if handle > 0 and device > 0:
-                return "cuda_vulkan;owner=" + slot.owner_generation.to_text() +
-                    ";surface=" + handle.to_text() + ";device=" + device.to_text()
-        return ""
-    if canonical == "cuda":
-        if val Some(cuda) = slot.engine.cuda_backend:
-            val handle = cuda.d_framebuffer
-            val device = cuda_device_identity(cuda.session.device)
-            if cuda.initialized and handle > 0 and device > 0:
-                return "cuda;owner=" + slot.owner_generation.to_text() +
-                    ";surface=" + handle.to_text() + ";device=" + device.to_text()
-        return ""
-    if canonical == "metal":
-        if val Some(metal) = slot.engine.metal_backend:
-            if metal.initialized and metal.d_framebuffer > 0 and metal.device_identity > 0:
-                return "metal;owner=" + slot.owner_generation.to_text() +
-                    ";surface=" + metal.d_framebuffer.to_text() +
-                    ";device=" + metal.device_identity.to_text()
-    if canonical == "directx":
-        if val Some(dx) = slot.engine.directx_backend:
-            if dx.initialized and dx.d_framebuffer > 0 and dx.device_identity > 0:
-                return "directx;owner=" + slot.owner_generation.to_text() +
-                    ";surface=" + dx.d_framebuffer.to_text() +
-                    ";device=" + dx.device_identity.to_text()
+    val (handle, device) = web_2d_owner_surface_and_device(slot.engine, canonical)
+    if handle > 0 and device > 0:
+        return canonical + ";owner=" + slot.owner_generation.to_text() +
+            ";surface=" + handle.to_text() + ";device=" + device.to_text()
     ""
 
 fn _web_fast_engine_validated_device_token(
@@ -353,49 +325,13 @@ fn _web_fast_engine_validated_device_token(
         not _web_fast_engine_healthy(slot.engine, canonical, width, height)
     ):
         return ""
-    var owner_handle: i64 = 0
-    var owner_identity: i64 = 0
-    if canonical == "vulkan":
-        owner_handle = slot.engine.vulkan_framebuffer_handle()
-        owner_identity = slot.engine.vulkan_device_identity()
-    elif canonical == "cuda_vulkan":
-        if val Some(cv) = slot.engine.cuda_vulkan_backend:
-            owner_handle = _web_fast_cuda_vulkan_owner_surface(cv)
-            owner_identity = cv.vk.session.device
-    elif canonical == "cuda":
-        if val Some(cuda) = slot.engine.cuda_backend:
-            owner_handle = cuda.d_framebuffer
-            owner_identity = cuda_device_identity(cuda.session.device)
-    elif canonical == "metal":
-        if val Some(metal) = slot.engine.metal_backend:
-            owner_handle = metal.d_framebuffer
-            owner_identity = metal.device_identity
-    elif canonical == "directx":
-        if val Some(dx) = slot.engine.directx_backend:
-            owner_handle = dx.d_framebuffer
-            owner_identity = dx.device_identity
+    val (owner_handle, owner_identity) = web_2d_owner_surface_and_device(slot.engine, canonical)
     if not web_fast_device_token_binds_readback(
         readback.source, readback.backend_handle, readback.device_identity,
         owner_handle, owner_identity
     ):
         return ""
     _web_fast_engine_cached_device_token(width, height, backend_name)
-
-fn _web_fast_cuda_vulkan_owner_surface(cv: CudaVulkanBackend) -> i64:
-    """The exported surface a cuda_vulkan readback names, or 0 when unvouched.
-
-    Zero unless the Vulkan and CUDA halves are both initialized, unpoisoned,
-    free of host fallback / unknown completion, and backed by `vk_ext_fb`.
-    """
-    if not cv.initialized or cv.frame_poisoned or not cv.vk.initialized or not cv.cuda.initialized:
-        return 0
-    if (cv.vk.cpu_fallback_used or cv.vk.completion_unknown or
-        cv.cuda.cpu_fallback_used or cv.cuda.completion_unknown or
-        cv.cuda.session.completion_unknown):
-        return 0
-    if cv.vk_ext_fb <= 0 or cv.vk.d_framebuffer != cv.vk_ext_fb:
-        return 0
-    cv.vk_ext_fb
 
 # @allow(primitive_api): mirrors the existing simple_web_layout_render_html_readback_engine2d_* entry signatures (width/height/time as bare ints)
 pub fn web_fast_device_token_binds_readback(
@@ -2310,8 +2246,8 @@ export WebFramePaint, web_last_frame_paint
 pub fn web_vulkan_lane_census_line() -> text:
     """One-line Vulkan-lane census for the pooled engine, or `pool=empty`."""
     if _web_fast_engine_slots.len() <= 0:
-        return "draws[" + vulkan_draw_census_line() + " " + vulkan_readback_census_line() + "] pool=empty creates={_web_fast_engine_creates} reuses={_web_fast_engine_reuses} discards={_web_fast_engine_discards}"
-    var out = "draws[" + vulkan_draw_census_line() + " " + vulkan_readback_census_line() + "] creates={_web_fast_engine_creates} reuses={_web_fast_engine_reuses} discards={_web_fast_engine_discards}"
+        return "draws[" + web_2d_draw_census_line() + " " + web_2d_readback_census_line() + "] pool=empty creates={_web_fast_engine_creates} reuses={_web_fast_engine_reuses} discards={_web_fast_engine_discards}"
+    var out = "draws[" + web_2d_draw_census_line() + " " + web_2d_readback_census_line() + "] creates={_web_fast_engine_creates} reuses={_web_fast_engine_reuses} discards={_web_fast_engine_discards}"
     var i = 0
     while i < _web_fast_engine_slots.len():
         val slot = _web_fast_engine_slots[i]
@@ -2382,13 +2318,13 @@ pub fn web_directx_lane_census_line() -> text:
 
 pub fn web_vulkan_lane_census_drain():
     """Zero the draw-kind counters so the next frame is measured on its own."""
-    vulkan_draw_census_reset()
-    vulkan_readback_census_reset()
-    vulkan_timing_reset()
+    web_2d_draw_census_reset()
+    web_2d_readback_census_reset()
+    web_2d_timing_reset()
 
 pub fn web_vulkan_lane_timing_table() -> text:
     """Per-op wall-clock attribution for the frame just rendered.
 
-    Read-only passthrough of the Vulkan backend's timing census, so a page
+    Read-only passthrough of the Simple 2D timing census, so a page
     probe gets the same table a spec does without holding the backend."""
-    vulkan_timing_table()
+    web_2d_timing_table()
