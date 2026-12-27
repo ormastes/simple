@@ -1,5 +1,7 @@
 # macOS / Metal Mac Studio Continuation Handover (`release/1.0.0`, 2026-12-27)
 
+> **Updated snapshot available (`2026-12-27 10:40 KST`):** For the latest graceful-stop M4 Mac state (10 merged build-perf PRs, PR `#21409` tracking DB sync, admitted `61ee0ca5216` Stage 2 binary, preserved `613`-`.o` warm cache, and copy-paste resume commands under `caffeinate -is`), see [`macos_metal_mac_handover_2026-12-27.md`](macos_metal_mac_handover_2026-12-27.md).
+
 This handover document captures the complete state of macOS arm64 / Metal work on `ormastes/simple` `release/1.0.0` so verification, remaining fixes, RC qualification/publication, and bug/todo closeout can resume cleanly on a **Mac Studio**.
 
 ## 1. Snapshot at Handover (`2026-12-27T00:08+09:00`)
