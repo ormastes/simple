@@ -589,22 +589,31 @@ impl ModuleResolver:
 
         Returns:
         - List of exported symbol names
-        - Empty list if no manifest or non-directory module
+        - Empty list if no manifest or non-directory module without exports
 
         ROBUSTNESS:
-        - Handles all ImportTarget variants (Single, Aliased, Group, Glob)
-        - Returns public child modules
-        - For non-directory modules, parses file and extracts export statements
+        - Handles all ManifestImportTarget variants (Single, Aliased, Group, Glob)
+        - Returns public child modules and never private child modules
+        - Loads and parses __init__.spl on demand when resolved.manifest is None
+        - Fails closed if __init__.spl cannot be read or parsed
         """
         if resolved.is_directory:
-            if val manifest = resolved.manifest:
-                var exports: [text] = []
-
-                for child in manifest.child_modules:
-                    if child.visibility == Visibility.Public:
-                        exports.push(child.name)
-
-                return Ok(exports)
+            val manifest_opt: DirectoryManifest? = match resolved.manifest:
+                case Some(m):
+                    Some(m)
+                case None:
+                    if resolved.path.ends_with("__init__.spl"):
+                        val source = match file_read_opt(resolved.path):
+                            case Some(content): content
+                            case None:
+                                return Err(CompileError.io("failed to read file: {resolved.path}"))
+                        val parsed = self.parse_manifest(source, path_parent(resolved.path))?
+                        Some(parsed)
+                    else:
+                        None
+            if val Some(manifest) = manifest_opt:
+                return Ok(manifest.exported_names())
+            return Ok([])
         # Non-directory module - parse file and extract export statements
         self.extract_file_exports(resolved.path)
 
@@ -731,9 +740,9 @@ fn file_exists(path: text) -> bool:
     probe_file_exists(path)
 
 fn file_read_opt(path: text) -> text?:
-    if not probe_file_exists(path):
+    if not probe_file_exists(path) or probe_dir_exists(path):
         return None
-    Some(file_read_nullable(path) ?? "")
+    file_read_nullable(path)
 
 # ===== Tier Precedence for tier-less `use std.X` =====
 # The canonical tier search order, `SOURCE_ROOT_STD_FAMILY_ORDER_V1` in
