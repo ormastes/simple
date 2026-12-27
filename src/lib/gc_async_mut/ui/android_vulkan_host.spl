@@ -17,6 +17,11 @@ use std.common.ui.android.types.{
     android_surface_descriptor_new,
     android_window_insets_zero
 }
+use std.common.ui.android.insets.{
+    density_to_scale_permille,
+    density_to_integer_device_scale,
+    physical_to_logical_permille
+}
 use std.common.display_protocol.display_protocol.{DamageRect}
 use std.common.ui.draw_ir.{
     DRAW_IR_BACKEND_CPU,
@@ -120,6 +125,7 @@ pub class AndroidVulkanGuiHost:
     insets: AndroidWindowInsets
     metrics: AndroidDisplayMetrics
     device_scale: i32
+    scale_permille: i32
     safe_x: i32
     safe_y: i32
     safe_w: i32
@@ -135,11 +141,15 @@ pub class AndroidVulkanGuiHost:
 
     static fn create(allow_software_fallback: bool = false) -> AndroidVulkanGuiHost:
         """Create an Android Vulkan GUI host bridging UISession to Engine2D."""
+        val default_metrics = android_display_metrics_default()
+        val default_permille = density_to_scale_permille(default_metrics.density_dpi).to_i32()
+        val default_scale = density_to_integer_device_scale(default_metrics.density_dpi).to_i32()
         AndroidVulkanGuiHost(
             surface_host: AndroidVulkanSurfaceHost.create(allow_software_fallback),
             insets: android_window_insets_zero(),
-            metrics: android_display_metrics_default(),
-            device_scale: 1,
+            metrics: default_metrics,
+            device_scale: default_scale,
+            scale_permille: default_permille,
             safe_x: 0,
             safe_y: 0,
             safe_w: 0,
@@ -187,16 +197,28 @@ pub class AndroidVulkanGuiHost:
         self.mark_full_damage()
 
     me set_display_metrics(metrics: AndroidDisplayMetrics):
-        """Update display metrics and recompute integer device scale from density_dpi."""
+        """Update display metrics using exact permille scale (e.g. 420 dpi -> 2625) so layout and profile agree."""
         self.metrics = metrics
-        val computed = (metrics.density_dpi / 160).to_i32()
+        self.scale_permille = density_to_scale_permille(metrics.density_dpi).to_i32()
+        val computed = density_to_integer_device_scale(metrics.density_dpi).to_i32()
         self.device_scale = if computed >= 1: computed else: 1
         self.mark_full_damage()
 
     me set_device_scale(scale: i32):
-        """Override integer device-pixel ratio (clamped >= 1) and mark full dirty."""
-        self.device_scale = if scale >= 1: scale else: 1
+        """Override integer device-pixel ratio (clamped >= 1) and sync scale_permille."""
+        val clamped = if scale >= 1: scale else: 1
+        self.device_scale = clamped
+        self.scale_permille = clamped * 1000
         self.mark_full_damage()
+
+    fn logical_viewport_size() -> (i32, i32):
+        """Return safe logical viewport dimensions computed with exact scale_permille."""
+        val permille = if self.scale_permille >= 1000: self.scale_permille.to_i64() else: 1000
+        val sw = if self.safe_w > 0: self.safe_w.to_i64() else: 1
+        val sh = if self.safe_h > 0: self.safe_h.to_i64() else: 1
+        val lw = physical_to_logical_permille(sw, permille).to_i32()
+        val lh = physical_to_logical_permille(sh, permille).to_i32()
+        (if lw >= 1: lw else: 1, if lh >= 1: lh else: 1)
 
     me attach_surface(descriptor: AndroidSurfaceDescriptor) -> Result<AndroidSurfaceProvenance, text>:
         """Attach an AndroidSurfaceDescriptor to the underlying surface host."""
@@ -287,10 +309,7 @@ pub class AndroidVulkanGuiHost:
         else:
             DRAW_IR_BACKEND_CPU
         val k = if self.device_scale >= 1: self.device_scale else: 1
-        val sw = if self.safe_w > 0: self.safe_w else: 1
-        val sh = if self.safe_h > 0: self.safe_h else: 1
-        val logical_w = if sw / k >= 1: sw / k else: 1
-        val logical_h = if sh / k >= 1: sh / k else: 1
+        val (logical_w, logical_h) = self.logical_viewport_size()
         val raw = widget_tree_to_draw_ir_with_theme_font(root, logical_w, logical_h, backend_target, snapshot)
         val scaled = draw_ir_composition_at_device_scale(raw, k)
         val covers_full = (self.safe_x == 0 and self.safe_y == 0 and

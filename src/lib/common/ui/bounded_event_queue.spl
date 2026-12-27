@@ -1,0 +1,198 @@
+#![allow(primitive_api)] # Bounded ring queue uses integer capacities, indices, and telemetry counters
+# Bounded Event Ring Queue with Discrete Reservation & Motion Coalescing
+#
+# Replaces O(n) slice-copy dequeue in Android Vulkan and iOS Metal backends
+# (Section 10 P0). Guarantees:
+#   - O(1) amortized push/pop without copying remaining elements per poll
+#   - Reserved discrete-event headroom so 1,000 Hz pointer/touch motion bursts
+#     never drop discrete press/release/key/action/IME/resize events
+#   - In-place coalescing of consecutive compatible motion events
+#   - High-water mark and coalesced/dropped telemetry
+#
+# Layering invariant: ZERO I/O, ZERO SFFI/extern fn, ZERO compiler/os/gc_async_mut imports.
+
+use common.ui.widget.{UIEvent}
+use common.ui.host_input_event.{HostInputEvent, HOST_BTN_NONE}
+
+pub val DEFAULT_EVENT_QUEUE_CAPACITY: i64 = 256
+pub val DEFAULT_DISCRETE_RESERVE: i64 = 64
+
+fn _is_coalescible_ui_motion(ev: UIEvent) -> bool:
+    match ev:
+        case UIEvent.TouchMove(_, _): true
+        case UIEvent.MouseEvent(_, _, _, kind): kind == "move"
+        case _: false
+
+fn _ui_motions_compatible(a: UIEvent, b: UIEvent) -> bool:
+    match a:
+        case UIEvent.TouchMove(_, _):
+            match b:
+                case UIEvent.TouchMove(_, _): true
+                case _: false
+        case UIEvent.MouseEvent(_, _, btn_a, kind_a):
+            match b:
+                case UIEvent.MouseEvent(_, _, btn_b, kind_b):
+                    kind_a == "move" and kind_b == "move" and btn_a == btn_b
+                case _: false
+        case _: false
+
+pub class BoundedUiEventQueue:
+    items: [UIEvent]
+    head: i64
+    capacity: i64
+    discrete_reserve: i64
+    high_water_mark: i64
+    coalesced_motion_count: i64
+    dropped_motion_count: i64
+    enqueued_discrete_count: i64
+
+    static fn new(capacity: i64 = DEFAULT_EVENT_QUEUE_CAPACITY, discrete_reserve: i64 = DEFAULT_DISCRETE_RESERVE) -> BoundedUiEventQueue:
+        val cap = if capacity > 8: capacity else: 8
+        val res = if discrete_reserve > 0 and discrete_reserve < cap: discrete_reserve else: cap / 4
+        BoundedUiEventQueue(
+            items: [],
+            head: 0,
+            capacity: cap,
+            discrete_reserve: res,
+            high_water_mark: 0,
+            coalesced_motion_count: 0,
+            dropped_motion_count: 0,
+            enqueued_discrete_count: 0
+        )
+
+    fn len() -> i64:
+        val total = self.items.len().to_i64()
+        if total > self.head: total - self.head else: 0
+
+    fn is_empty() -> bool:
+        self.len() == 0
+
+    me _compact_if_needed():
+        if self.head > 0 and self.head >= self.capacity:
+            var next: [UIEvent] = []
+            var i = self.head
+            val n = self.items.len().to_i64()
+            while i < n:
+                next.push(self.items[i])
+                i = i + 1
+            self.items = next
+            self.head = 0
+
+    me push(event: UIEvent) -> bool:
+        """Enqueue a UIEvent. Consecutive compatible motion coalesces in place;
+        discrete events use reserved headroom and are never starved by motion bursts."""
+        val is_motion = _is_coalescible_ui_motion(event)
+        val live = self.len()
+        if is_motion and live > 0:
+            val tail_idx = self.items.len().to_i64() - 1
+            if _ui_motions_compatible(self.items[tail_idx], event):
+                self.items[tail_idx] = event
+                self.coalesced_motion_count = self.coalesced_motion_count + 1
+                return true
+        if is_motion:
+            val motion_limit = self.capacity - self.discrete_reserve
+            if live >= motion_limit:
+                self.dropped_motion_count = self.dropped_motion_count + 1
+                return false
+        else:
+            if live >= self.capacity:
+                return false
+            self.enqueued_discrete_count = self.enqueued_discrete_count + 1
+        self.items.push(event)
+        val new_live = self.len()
+        if new_live > self.high_water_mark:
+            self.high_water_mark = new_live
+        true
+
+    me pop() -> UIEvent?:
+        if self.is_empty():
+            return None
+        val ev = self.items[self.head]
+        self.head = self.head + 1
+        if self.head == self.items.len().to_i64():
+            self.items = []
+            self.head = 0
+        else:
+            self._compact_if_needed()
+        Some(ev)
+
+fn _is_coalescible_host_motion(ev: HostInputEvent) -> bool:
+    match ev:
+        case HostInputEvent.Pointer(_, _, button, _, wheel):
+            button == HOST_BTN_NONE and wheel == 0
+        case _: false
+
+pub class BoundedHostInputQueue:
+    items: [HostInputEvent]
+    head: i64
+    capacity: i64
+    discrete_reserve: i64
+    high_water_mark: i64
+    coalesced_motion_count: i64
+    dropped_motion_count: i64
+
+    static fn new(capacity: i64 = DEFAULT_EVENT_QUEUE_CAPACITY, discrete_reserve: i64 = DEFAULT_DISCRETE_RESERVE) -> BoundedHostInputQueue:
+        val cap = if capacity > 8: capacity else: 8
+        val res = if discrete_reserve > 0 and discrete_reserve < cap: discrete_reserve else: cap / 4
+        BoundedHostInputQueue(
+            items: [],
+            head: 0,
+            capacity: cap,
+            discrete_reserve: res,
+            high_water_mark: 0,
+            coalesced_motion_count: 0,
+            dropped_motion_count: 0
+        )
+
+    fn len() -> i64:
+        val total = self.items.len().to_i64()
+        if total > self.head: total - self.head else: 0
+
+    fn is_empty() -> bool:
+        self.len() == 0
+
+    me _compact_if_needed():
+        if self.head > 0 and self.head >= self.capacity:
+            var next: [HostInputEvent] = []
+            var i = self.head
+            val n = self.items.len().to_i64()
+            while i < n:
+                next.push(self.items[i])
+                i = i + 1
+            self.items = next
+            self.head = 0
+
+    me push(event: HostInputEvent) -> bool:
+        val is_motion = _is_coalescible_host_motion(event)
+        val live = self.len()
+        if is_motion and live > 0:
+            val tail_idx = self.items.len().to_i64() - 1
+            if _is_coalescible_host_motion(self.items[tail_idx]):
+                self.items[tail_idx] = event
+                self.coalesced_motion_count = self.coalesced_motion_count + 1
+                return true
+        if is_motion:
+            val motion_limit = self.capacity - self.discrete_reserve
+            if live >= motion_limit:
+                self.dropped_motion_count = self.dropped_motion_count + 1
+                return false
+        else:
+            if live >= self.capacity:
+                return false
+        self.items.push(event)
+        val new_live = self.len()
+        if new_live > self.high_water_mark:
+            self.high_water_mark = new_live
+        true
+
+    me pop() -> HostInputEvent?:
+        if self.is_empty():
+            return None
+        val ev = self.items[self.head]
+        self.head = self.head + 1
+        if self.head == self.items.len().to_i64():
+            self.items = []
+            self.head = 0
+        else:
+            self._compact_if_needed()
+        Some(ev)

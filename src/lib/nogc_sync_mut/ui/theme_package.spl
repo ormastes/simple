@@ -13,6 +13,16 @@ use std.common.crypto.sha256.{sha256_text}
 use std.io_runtime.{env_get, file_exists, file_read, read_file}
 
 val THEME_REGISTRY_PATH = "config/themes/theme.sdn"
+val THEME_CATALOG_OVERLAY_PATH = "config/themes/catalog_overlay.sdn"
+
+fn _lookup_theme_path_with_overlay(registry: text, theme_id: text) -> text:
+    val sys_path = _section_value(registry, "themes", theme_id)
+    if sys_path != "":
+        return sys_path
+    val overlay = _read_if_exists(THEME_CATALOG_OVERLAY_PATH)
+    if overlay == "":
+        return ""
+    _section_value(overlay, "themes", theme_id)
 
 class ResolvedThemeColors:
     bg: u32
@@ -197,7 +207,7 @@ fn load_theme_package(theme_id: text) -> ResolvedThemePackage:
         return _theme_package_cache[resolved_id]
 
     val registry = _read_if_exists(THEME_REGISTRY_PATH)
-    val theme_path = _section_value(registry, "themes", resolved_id)
+    val theme_path = _lookup_theme_path_with_overlay(registry, resolved_id)
     val final_theme_path = if theme_path == "": "config/themes/{resolved_id}/theme.sdn" else: theme_path
     val theme_sdn = _read_if_exists(final_theme_path)
     val family_id = _root_value(theme_sdn, "family")
@@ -357,7 +367,7 @@ fn validate_theme_package_id(theme_id: text) -> [ThemeValidationIssue]:
 
 fn _validate_single_theme_package(registry_path: text, registry: text, theme_id: text) -> [ThemeValidationIssue]:
     var issues: [ThemeValidationIssue] = []
-    val theme_path = _section_value(registry, "themes", theme_id)
+    val theme_path = _lookup_theme_path_with_overlay(registry, theme_id)
     if theme_path == "":
         issues = _push_issue(issues, registry_path, "themes.{theme_id}", "theme is not listed in themes")
         return issues
@@ -2403,6 +2413,97 @@ fn _validate_var_refs(base_path: text, base_css: text, shape_path: text, shape_c
         issues = _validate_refs_in_css(issues, family_path, _read_if_exists(family_path), tokens)
     issues
 
+@allow(primitive_api)  # reason: package validation file count cap
+pub val MAX_THEME_PACKAGE_FILES: i64 = 128
+@allow(primitive_api)  # reason: package validation byte size cap
+pub val MAX_THEME_PACKAGE_BYTES: i64 = 2097152
+
+pub fn list_registered_theme_ids() -> [text]:
+    """Discover all registered theme IDs from config/themes/theme.sdn plus catalog overlay."""
+    val registry = _read_if_exists(THEME_REGISTRY_PATH)
+    var out = _section_keys(registry, "themes")
+    val overlay = _read_if_exists(THEME_CATALOG_OVERLAY_PATH)
+    if overlay != "":
+        val overlay_keys = _section_keys(overlay, "themes")
+        for key in overlay_keys:
+            if not is_protected_system_theme_id(key) and not out.contains(key):
+                out.push(key)
+    out
+
+@allow(primitive_api)  # reason: boolean predicate protecting built-in system theme IDs
+pub fn is_protected_system_theme_id(theme_id: text) -> bool:
+    """Built-in system theme IDs cannot be overwritten by user-installed catalog packages."""
+    val norm = theme_id.trim().to_lower()
+    (norm == "liquid_light"
+        or norm == "liquid_dark"
+        or norm == "aqua_light"
+        or norm == "aqua_dark"
+        or norm == "glass_light"
+        or norm == "glass_dark"
+        or norm == "fluid_light"
+        or norm == "fluid_dark"
+        or norm == "aetheric_dark")
+
+pub fn validate_theme_aliases_acyclic(registry: text) -> [ThemeValidationIssue]:
+    """Detect cycles in the registry aliases map (e.g. a -> b -> a)."""
+    var issues: [ThemeValidationIssue] = []
+    val keys = _section_keys(registry, "aliases")
+    for start in keys:
+        var cur = start
+        var visited: [text] = [start]
+        var steps: i32 = 0
+        while steps < 32:
+            val nxt = _section_value(registry, "aliases", cur)
+            if nxt == "" or nxt == cur:
+                steps = 32
+            else:
+                var seen = false
+                for v in visited:
+                    if v == nxt:
+                        seen = true
+                if seen:
+                    issues = _push_issue(issues, THEME_REGISTRY_PATH, "aliases.{start}", "alias cycle detected through '{nxt}'")
+                    steps = 32
+                else:
+                    visited.push(nxt)
+                    cur = nxt
+                    steps = steps + 1
+    issues
+
+# reason: byte-size budget parameter matching package manifest limits
+@allow(primitive_api)
+pub fn validate_theme_install_candidate(
+    theme_id: text,
+    file_paths: [text],
+    total_bytes: i64,
+    css_payload: text,
+    allow_system_overwrite: bool = false
+) -> [ThemeValidationIssue]:
+    """Validate a user-installed theme package before atomic publication:
+    - protects built-in system IDs
+    - bounds file count and expanded byte size
+    - rejects path traversal and absolute paths
+    - rejects embedded scripts and remote asset URLs"""
+    var issues: [ThemeValidationIssue] = []
+    val id = theme_id.trim()
+    if id == "":
+        issues = _push_issue(issues, "candidate", "id", "theme id is required")
+    if not allow_system_overwrite and is_protected_system_theme_id(id):
+        issues = _push_issue(issues, "candidate", "id.{id}", "cannot overwrite protected system theme id")
+    if file_paths.len().to_i64() > MAX_THEME_PACKAGE_FILES:
+        issues = _push_issue(issues, "candidate", "files", "theme package exceeds max file count ({MAX_THEME_PACKAGE_FILES})")
+    if total_bytes > MAX_THEME_PACKAGE_BYTES:
+        issues = _push_issue(issues, "candidate", "size", "theme package exceeds max expanded size ({MAX_THEME_PACKAGE_BYTES} bytes)")
+    for fp in file_paths:
+        if fp.starts_with("/") or fp.contains("..") or fp.contains("\\"):
+            issues = _push_issue(issues, fp, "path", "unsafe path traversal or absolute path in theme package")
+    val low = css_payload.to_lower()
+    if low.contains("<script") or low.contains("javascript:"):
+        issues = _push_issue(issues, "candidate", "css", "script content is forbidden in theme packages")
+    if low.contains("url(http://") or low.contains("url(https://") or low.contains("url(\"http://") or low.contains("url(\"https://") or low.contains("url('http://") or low.contains("url('https://"):
+        issues = _push_issue(issues, "candidate", "css", "remote asset URLs are forbidden in theme packages")
+    issues
+
 fn render_theme_validation_report(issues: [ThemeValidationIssue]) -> text:
     var lines: [text] = []
     lines.push("=== Verification Report: Theme Packages ===")
@@ -2428,3 +2529,5 @@ export resolve_wm_window_gradient_for_css
 export invalidate_theme_package_cache, invalidate_all_theme_package_cache
 export resolved_theme_css, theme_ui_theme, theme_design_tokens, theme_numeric_colors, theme_glass_config, theme_icon_defaults
 export validate_default_theme_package, validate_theme_package, validate_theme_package_id, render_theme_validation_report
+export list_registered_theme_ids, is_protected_system_theme_id, validate_theme_aliases_acyclic, validate_theme_install_candidate
+export MAX_THEME_PACKAGE_FILES, MAX_THEME_PACKAGE_BYTES

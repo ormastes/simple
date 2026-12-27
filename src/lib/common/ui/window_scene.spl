@@ -1736,7 +1736,170 @@ fn shared_wm_translate_pointer_event_cached(scene: SharedWmScene, taskbar: Taskb
         cache: SharedWmEventTargetTranslationCache(scene_key: scene_key, input_key: input_key, translation: fresh)
     )
 
+# =========================================================================
+# Nested Inverse-Transform Hit Testing & Pointer Capture Arbitration (Section 9)
+# =========================================================================
+
+@allow(primitive_api)  # reason: pixel/logical coordinates and scale permille for nested WM hit transform
+pub struct WmNestedTransformInput:
+    host_origin_x: i32
+    host_origin_y: i32
+    scale_permille: i32
+    frame_x: i32
+    frame_y: i32
+    client_inset_x: i32
+    client_inset_y: i32
+    child_x: i32
+    child_y: i32
+    scroll_x: i32
+    scroll_y: i32
+
+@allow(primitive_api)  # reason: pixel/logical coordinates for nested WM inverse hit transform
+pub fn wm_nested_physical_to_child_local(phys_x: i32, phys_y: i32, xform: WmNestedTransformInput) -> (i32, i32):
+    """Apply inverse transforms in reverse nesting order exactly once:
+    physical screen -> host client logical (using exact scale_permille) ->
+    managed frame -> resolved ChromeLayout client inset -> child editor + scroll."""
+    val safe_scale = if xform.scale_permille > 0: xform.scale_permille else: 1000
+    val rel_x: i64 = (phys_x - xform.host_origin_x).to_i64()
+    val rel_y: i64 = (phys_y - xform.host_origin_y).to_i64()
+    val logical_x = ((rel_x * 1000) / safe_scale.to_i64()) as i32
+    val logical_y = ((rel_y * 1000) / safe_scale.to_i64()) as i32
+    val app_x = logical_x - xform.frame_x - xform.client_inset_x
+    val app_y = logical_y - xform.frame_y - xform.client_inset_y
+    (app_x - xform.child_x + xform.scroll_x, app_y - xform.child_y + xform.scroll_y)
+
+@allow(primitive_api)  # reason: pointer ID, generation, pixel start coordinates, and active/cancelled flags
+pub struct WmPointerCaptureRecord:
+    active: bool
+    seat_id: text
+    pointer_id: i32
+    surface_generation: i64
+    owner_kind: text
+    window_id: text
+    widget_id: text
+    start_x: i32
+    start_y: i32
+    cancelled: bool
+
+pub fn wm_pointer_capture_idle() -> WmPointerCaptureRecord:
+    WmPointerCaptureRecord(
+        active: false,
+        seat_id: "",
+        pointer_id: 0,
+        surface_generation: 0,
+        owner_kind: "",
+        window_id: "",
+        widget_id: "",
+        start_x: 0,
+        start_y: 0,
+        cancelled: false
+    )
+
+@allow(primitive_api)  # reason: pointer ID, generation, and pixel coordinates for capture arbitration
+pub fn wm_arbitrate_pointer_press(
+    seat_id: text,
+    pointer_id: i32,
+    surface_generation: i64,
+    window_id: text,
+    hit_kind: text,
+    hit_target_id: text,
+    x: i32,
+    y: i32
+) -> WmPointerCaptureRecord:
+    """Arbitrate initial pointer press into a single capture owner (Section 9):
+    - 'drag' -> 'window_move'
+    - 'resize' -> 'window_resize'
+    - 'caption' -> 'caption_arm' (release outside cancels!)
+    - 'widget' (tab/field/button) -> 'tab_arm' / 'text_edit' / 'control_arm' (never moves window!)
+    - 'widget_disabled' -> 'disabled_sink' (consumes press, never moves window!)
+    - 'client' -> 'client_widget'"""
+    val owner = if hit_kind == "drag":
+        "window_move"
+    elif hit_kind == "resize":
+        "window_resize"
+    elif hit_kind == "caption":
+        "caption_arm"
+    elif hit_kind == "widget_disabled":
+        "disabled_sink"
+    elif hit_kind == "widget":
+        if hit_target_id == "docs" or hit_target_id.starts_with("tab"):
+            "tab_arm"
+        elif hit_target_id == "find" or hit_target_id == "address" or hit_target_id.contains("field"):
+            "text_edit"
+        else:
+            "control_arm"
+    elif hit_kind == "client":
+        "client_widget"
+    else:
+        ""
+    if owner == "":
+        return wm_pointer_capture_idle()
+    WmPointerCaptureRecord(
+        active: true,
+        seat_id: seat_id,
+        pointer_id: pointer_id,
+        surface_generation: surface_generation,
+        owner_kind: owner,
+        window_id: window_id,
+        widget_id: hit_target_id,
+        start_x: x,
+        start_y: y,
+        cancelled: false
+    )
+
+@allow(primitive_api)  # reason: pointer coordinates and drag threshold in logical pixels
+pub fn wm_arbitrate_pointer_move(capture: WmPointerCaptureRecord, x: i32, y: i32, drag_threshold: i32 = 6) -> (WmPointerCaptureRecord, text):
+    """Advance an active capture on motion. Returns (updated_capture, semantic_motion_kind).
+    Tab drag crossing threshold transitions 'tab_arm' -> 'tab_reorder' (never 'window_move').
+    Text selection drag stays 'text_edit' (never 'window_move')."""
+    if not capture.active:
+        return (capture, "none")
+    val dx = if x >= capture.start_x: x - capture.start_x else: capture.start_x - x
+    val dy = if y >= capture.start_y: y - capture.start_y else: capture.start_y - y
+    if capture.owner_kind == "window_move":
+        return (capture, "move_window")
+    if capture.owner_kind == "window_resize":
+        return (capture, "resize_window")
+    if capture.owner_kind == "tab_arm" and (dx >= drag_threshold or dy >= drag_threshold):
+        var next = capture
+        next.owner_kind = "tab_reorder"
+        return (next, "reorder_tab")
+    if capture.owner_kind == "tab_reorder":
+        return (capture, "reorder_tab")
+    if capture.owner_kind == "text_edit":
+        return (capture, "select_text")
+    (capture, "none")
+
+@allow(primitive_api)  # reason: boolean inside-target hit flag on pointer release
+pub fn wm_arbitrate_pointer_release(capture: WmPointerCaptureRecord, release_inside_target: bool) -> (WmPointerCaptureRecord, text):
+    """Complete an active capture on release. Returns (idle_capture, committed_action).
+    Releasing outside a caption/button cancels activation; disabled_sink never fires."""
+    if not capture.active:
+        return (wm_pointer_capture_idle(), "none")
+    val action = if capture.owner_kind == "window_move":
+        "commit_window_move"
+    elif capture.owner_kind == "window_resize":
+        "commit_window_resize"
+    elif capture.owner_kind == "tab_reorder":
+        "commit_tab_reorder"
+    elif capture.owner_kind == "caption_arm" or capture.owner_kind == "control_arm" or capture.owner_kind == "tab_arm":
+        if release_inside_target: "activate:" + capture.widget_id else: "cancel"
+    elif capture.owner_kind == "text_edit":
+        "focus_text:" + capture.widget_id
+    else:
+        "none"
+    (wm_pointer_capture_idle(), action)
+
+@allow(primitive_api)  # reason: returns boolean whether an active capture was cancelled
+pub fn wm_cancel_pointer_capture(capture: WmPointerCaptureRecord) -> (WmPointerCaptureRecord, bool):
+    """Emit at most one cancellation and clear capture before ID reuse (blur/modal/switch)."""
+    if not capture.active or capture.cancelled:
+        return (wm_pointer_capture_idle(), false)
+    (wm_pointer_capture_idle(), true)
+
 export WM_CONTENT_DAMAGE_NONE, WM_CONTENT_DAMAGE_LOCAL, WM_CONTENT_DAMAGE_FULL, wm_content_frame_damage_plan_valid
 export wm_web_material_realization_valid
 export WM_CONTENT_DEVICE_RESIDENT_STATUS, wm_content_frame_device_resident_valid
 export shared_wm_content_insets, shared_wm_window_paint_insets, shared_wm_theme_button_at, shared_wm_theme_dock_app_at, shared_wm_theme_dock_window_at
+export WmNestedTransformInput, wm_nested_physical_to_child_local
+export WmPointerCaptureRecord, wm_pointer_capture_idle, wm_arbitrate_pointer_press, wm_arbitrate_pointer_move, wm_arbitrate_pointer_release, wm_cancel_pointer_capture

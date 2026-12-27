@@ -39,6 +39,35 @@ impl SizeClass:
             case SizeClass.Regular: return "regular"
             case SizeClass.Expanded: return "expanded"
 
+    fn rank() -> i32:
+        """Numeric rank: Compact=0, Regular=1, Expanded=2."""
+        match self:
+            case SizeClass.Compact: return 0
+            case SizeClass.Regular: return 1
+            case SizeClass.Expanded: return 2
+
+pub fn size_class_from_wire(raw: text) -> SizeClass?:
+    """Parse lowercase wire string into SizeClass."""
+    val norm = raw.trim().to_lower()
+    if norm == "compact":
+        return Some(SizeClass.Compact)
+    if norm == "regular":
+        return Some(SizeClass.Regular)
+    if norm == "expanded":
+        return Some(SizeClass.Expanded)
+    None
+
+pub fn orientation_from_wire(raw: text) -> Orientation?:
+    """Parse lowercase wire string into Orientation."""
+    val norm = raw.trim().to_lower()
+    if norm == "landscape":
+        return Some(Orientation.Landscape)
+    if norm == "portrait":
+        return Some(Orientation.Portrait)
+    if norm == "square":
+        return Some(Orientation.Square)
+    None
+
 # =========================================================================
 # Breakpoints
 # =========================================================================
@@ -47,7 +76,7 @@ struct Breakpoints:
     compact_max: i32
     regular_max: i32
 
-fn default_breakpoints() -> Breakpoints:
+pub fn default_breakpoints() -> Breakpoints:
     """Pixel-based width breakpoints for GUI backends — Material-aligned 600/840.
     Rationale: 600px covers portrait phone → landscape phone boundary;
     840px covers iPad landscape / WinUI expanded zone, aligning with
@@ -55,21 +84,27 @@ fn default_breakpoints() -> Breakpoints:
     See doc/01_research/ui/responsive_layout/responsive_layout_platforms.md."""
     return Breakpoints(compact_max: 600, regular_max: 840)
 
-fn height_breakpoints() -> Breakpoints:
+pub fn height_breakpoints() -> Breakpoints:
     """Pixel height classes for GUI backends (non-TUI).
     480 = landscape-phone minimum usable height (compact vertical → rail instead of bottom bar);
     900 = expanded vertical (full desktop with generous vertical space)."""
     return Breakpoints(compact_max: 480, regular_max: 900)
 
-fn terminal_breakpoints() -> Breakpoints:
-    """Character-column breakpoints for TUI backend."""
+pub fn terminal_breakpoints() -> Breakpoints:
+    """Character-column breakpoints for TUI backend (<80 / 80-159 / 160+)."""
     return Breakpoints(compact_max: 80, regular_max: 160)
+
+pub fn terminal_height_breakpoints() -> Breakpoints:
+    """Character-row breakpoints for TUI backend (<24 / 24-39 / 40+)."""
+    return Breakpoints(compact_max: 24, regular_max: 40)
 
 # =========================================================================
 # Detection Functions
 # =========================================================================
 
-fn detect_orientation(width: i32, height: i32) -> Orientation:
+# reason: integer viewport dimensions in logical units or terminal cells
+@allow(primitive_api)
+pub fn detect_orientation(width: i32, height: i32) -> Orientation:
     """Detect orientation from dimensions."""
     if width > height:
         return Orientation.Landscape
@@ -78,7 +113,9 @@ fn detect_orientation(width: i32, height: i32) -> Orientation:
     else:
         return Orientation.Square
 
-fn classify(dimension: i32, bp: Breakpoints) -> SizeClass:
+# reason: integer viewport dimension classified against Breakpoints
+@allow(primitive_api)
+pub fn classify(dimension: i32, bp: Breakpoints) -> SizeClass:
     """Classify a dimension into a size class using breakpoints."""
     if dimension < bp.compact_max:
         return SizeClass.Compact
@@ -87,11 +124,17 @@ fn classify(dimension: i32, bp: Breakpoints) -> SizeClass:
     else:
         return SizeClass.Expanded
 
-fn breakpoints_for_backend(backend: text) -> Breakpoints:
-    """Select appropriate breakpoints based on backend name."""
+pub fn breakpoints_for_backend(backend: text) -> Breakpoints:
+    """Select appropriate horizontal breakpoints based on backend name."""
     if backend == "tui":
         return terminal_breakpoints()
     return default_breakpoints()
+
+pub fn vertical_breakpoints_for_backend(backend: text) -> Breakpoints:
+    """Select appropriate vertical breakpoints based on backend name."""
+    if backend == "tui":
+        return terminal_height_breakpoints()
+    return height_breakpoints()
 
 # =========================================================================
 # LayoutProfile
@@ -104,16 +147,12 @@ struct LayoutProfile:
     width: i32
     height: i32
 
-fn compute_profile(viewport: Viewport) -> LayoutProfile:
+pub fn compute_profile(viewport: Viewport) -> LayoutProfile:
     """Compute a full layout profile from viewport state.
-    For TUI backends both axes use terminal breakpoints.
-    For GUI backends horizontal uses default_breakpoints() and
-    vertical uses height_breakpoints()."""
+    For TUI backends columns use 80/160 and rows use 24/40 independently.
+    For GUI backends horizontal uses 600/840 and vertical uses 480/900."""
     val h_bp = breakpoints_for_backend(viewport.active_backend)
-    val v_bp = if viewport.active_backend == "tui":
-        terminal_breakpoints()
-    else:
-        height_breakpoints()
+    val v_bp = vertical_breakpoints_for_backend(viewport.active_backend)
     return LayoutProfile(
         horizontal: classify(viewport.width, h_bp),
         vertical: classify(viewport.height, v_bp),
@@ -122,11 +161,11 @@ fn compute_profile(viewport: Viewport) -> LayoutProfile:
         height: viewport.height
     )
 
-fn default_profile() -> LayoutProfile:
-    """Default 80x24 landscape profile (terminal default)."""
+pub fn default_profile() -> LayoutProfile:
+    """Default 80x24 landscape profile (terminal default: 80 cols = Regular, 24 rows = Regular)."""
     return LayoutProfile(
         horizontal: SizeClass.Regular,
-        vertical: SizeClass.Compact,
+        vertical: SizeClass.Regular,
         orientation: Orientation.Landscape,
         width: 80,
         height: 24
@@ -233,14 +272,10 @@ class ProfileResolver:
 
     me update(viewport: Viewport):
         """Recompute the layout profile from current viewport.
-        TUI backends use terminal breakpoints for both axes.
-        GUI backends use default_breakpoints() horizontally and
-        height_breakpoints() vertically."""
+        TUI backends use 80/160 for columns and 24/40 for rows independently.
+        GUI backends use 600/840 horizontally and 480/900 vertically."""
         self.breakpoints = breakpoints_for_backend(viewport.active_backend)
-        val v_bp = if viewport.active_backend == "tui":
-            terminal_breakpoints()
-        else:
-            height_breakpoints()
+        val v_bp = vertical_breakpoints_for_backend(viewport.active_backend)
         self.current = LayoutProfile(
             horizontal: classify(viewport.width, self.breakpoints),
             vertical: classify(viewport.height, v_bp),
@@ -248,6 +283,12 @@ class ProfileResolver:
             width: viewport.width,
             height: viewport.height
         )
+
+    fn profile_changed(old: LayoutProfile) -> bool:
+        """True when orientation, horizontal class, or vertical class changed."""
+        return (self.current.orientation != old.orientation
+            or self.current.horizontal != old.horizontal
+            or self.current.vertical != old.vertical)
 
     fn current_profile() -> LayoutProfile:
         return self.current

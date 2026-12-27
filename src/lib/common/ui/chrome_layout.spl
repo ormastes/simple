@@ -1,0 +1,850 @@
+#![allow(primitive_api)] # Chrome geometry uses integer logical/pixel coordinates, sizes, and revisions
+# Unified Window Frame, HeaderSpec & ChromeLayout Engine
+#
+# Single source of truth for:
+#   - Three orthogonal choices: WindowFrameMode, ChromeStyle, and Theme
+#   - Typed HeaderSpec / HeaderItem widget placement with deterministic collapse cascade
+#   - Exact blank drag rectangle subtraction (zero overlap with interactive/disabled/reserved/resize regions)
+#   - Single hit-map shared by Pure Simple draw/hit paths, HTML projection, and WM adapters
+#
+# Layering invariant: ZERO I/O, ZERO SFFI/extern fn, ZERO compiler/os/gc_async_mut imports.
+# See doc/03_plan/ui/simple_ui_across_terminals_desktop_mobile_simpleos_2026-12-27.md Sections 6, 8, 9.
+
+# =========================================================================
+# Orthogonal Window Frame & Style Policies
+# =========================================================================
+
+pub enum WindowFrameMode:
+    Auto
+    Native
+    Integrated
+    Client
+    None
+
+impl WindowFrameMode:
+    fn to_wire() -> text:
+        match self:
+            case WindowFrameMode.Auto: "auto"
+            case WindowFrameMode.Native: "native"
+            case WindowFrameMode.Integrated: "integrated"
+            case WindowFrameMode.Client: "client"
+            case WindowFrameMode.None: "none"
+
+pub fn window_frame_mode_from_wire(raw: text) -> WindowFrameMode:
+    val norm = raw.trim().to_lower()
+    if norm == "native":
+        return WindowFrameMode.Native
+    if norm == "integrated":
+        return WindowFrameMode.Integrated
+    if norm == "client":
+        return WindowFrameMode.Client
+    if norm == "none":
+        return WindowFrameMode.None
+    WindowFrameMode.Auto
+
+pub enum ChromeStyle:
+    Host
+    Neutral
+    Mac
+    Windows
+    Desktop
+    Studio
+    Mobile
+
+impl ChromeStyle:
+    fn to_wire() -> text:
+        match self:
+            case ChromeStyle.Host: "host"
+            case ChromeStyle.Neutral: "neutral"
+            case ChromeStyle.Mac: "mac"
+            case ChromeStyle.Windows: "windows"
+            case ChromeStyle.Desktop: "desktop"
+            case ChromeStyle.Studio: "studio"
+            case ChromeStyle.Mobile: "mobile"
+
+pub fn chrome_style_from_wire(raw: text) -> ChromeStyle:
+    val norm = raw.trim().to_lower()
+    if norm == "neutral":
+        return ChromeStyle.Neutral
+    if norm == "mac":
+        return ChromeStyle.Mac
+    if norm == "windows":
+        return ChromeStyle.Windows
+    if norm == "desktop":
+        return ChromeStyle.Desktop
+    if norm == "studio":
+        return ChromeStyle.Studio
+    if norm == "mobile":
+        return ChromeStyle.Mobile
+    ChromeStyle.Host
+
+pub fn resolve_window_frame_mode(
+    requested: WindowFrameMode,
+    has_header_controls: bool,
+    host_supports_integrated: bool,
+    compositor_requires_csd: bool,
+    env_csd_flag: text
+) -> WindowFrameMode:
+    """Resolve the effective outer WindowFrameMode following Section 6 precedence.
+    - Explicit Native/Client/None is preserved.
+    - Explicit Integrated falls back to Native (+ client row) if host lacks integrated support.
+    - Auto respects compatibility SIMPLE_GUI_CSD=0 (Native) / =1 (Client), else defaults to
+      local host native ownership (Native without controls, Integrated if qualified with controls,
+      Client only when compositor mandates CSD)."""
+    match requested:
+        case WindowFrameMode.Native:
+            return WindowFrameMode.Native
+        case WindowFrameMode.Client:
+            return WindowFrameMode.Client
+        case WindowFrameMode.None:
+            return WindowFrameMode.None
+        case WindowFrameMode.Integrated:
+            if host_supports_integrated:
+                return WindowFrameMode.Integrated
+            return WindowFrameMode.Native
+        case WindowFrameMode.Auto:
+            val flag = env_csd_flag.trim().to_lower()
+            if flag == "0" or flag == "false" or flag == "off":
+                return WindowFrameMode.Native
+            if flag == "1" or flag == "true" or flag == "on":
+                return WindowFrameMode.Client
+            if compositor_requires_csd:
+                return WindowFrameMode.Client
+            if has_header_controls and host_supports_integrated:
+                return WindowFrameMode.Integrated
+            return WindowFrameMode.Native
+
+pub fn resolve_caption_side(
+    style: ChromeStyle,
+    host_platform: text,
+    is_outer_native_window: bool
+) -> text:
+    """Determine caption button side ("left", "right", or "none").
+    - Styles NEVER move native OS caption buttons on an outer native/integrated window.
+    - Mobile style never fabricates desktop caption buttons.
+    - Simple-owned frames (Client / inner managed windows) use Studio geometric capsules
+      on the requested side (default right; Mac style on left for inner managed frames)."""
+    val plat = host_platform.trim().to_lower()
+    if style == ChromeStyle.Mobile or plat == "ios" or plat == "ipados" or plat == "android":
+        return "none"
+    if is_outer_native_window:
+        if plat == "macos":
+            return "left"
+        return "right"
+    match style:
+        case ChromeStyle.Mac: "left"
+        case ChromeStyle.Host:
+            if plat == "macos": "left" else: "right"
+        case _: "right"
+
+# =========================================================================
+# Geometry Primitives (Half-Open [x, x+width) x [y, y+height))
+# =========================================================================
+
+pub struct ChromeRect:
+    x: i32
+    y: i32
+    width: i32
+    height: i32
+
+pub fn chrome_rect_empty() -> ChromeRect:
+    ChromeRect(x: 0, y: 0, width: 0, height: 0)
+
+pub fn chrome_rect_is_empty(r: ChromeRect) -> bool:
+    r.width <= 0 or r.height <= 0
+
+pub fn chrome_rect_contains(r: ChromeRect, px: i32, py: i32) -> bool:
+    if chrome_rect_is_empty(r):
+        return false
+    px >= r.x and px < r.x + r.width and py >= r.y and py < r.y + r.height
+
+pub fn chrome_rect_intersects(a: ChromeRect, b: ChromeRect) -> bool:
+    if chrome_rect_is_empty(a) or chrome_rect_is_empty(b):
+        return false
+    val ax1 = a.x + a.width
+    val ay1 = a.y + a.height
+    val bx1 = b.x + b.width
+    val by1 = b.y + b.height
+    a.x < bx1 and b.x < ax1 and a.y < by1 and b.y < ay1
+
+pub fn chrome_rect_contained_in(inner: ChromeRect, outer: ChromeRect) -> bool:
+    if chrome_rect_is_empty(inner):
+        return true
+    if chrome_rect_is_empty(outer):
+        return false
+    (inner.x >= outer.x
+        and inner.y >= outer.y
+        and inner.x + inner.width <= outer.x + outer.width
+        and inner.y + inner.height <= outer.y + outer.height)
+
+# =========================================================================
+# HeaderSpec, HeaderItem & Host Reservations
+# =========================================================================
+
+pub enum HeaderSlot:
+    LeadingNav
+    DocumentTabs
+    TitleStatus
+    FlexibleField
+    TrailingAction
+    Overflow
+
+impl HeaderSlot:
+    fn to_wire() -> text:
+        match self:
+            case HeaderSlot.LeadingNav: "leading_nav"
+            case HeaderSlot.DocumentTabs: "document_tabs"
+            case HeaderSlot.TitleStatus: "title_status"
+            case HeaderSlot.FlexibleField: "flexible_field"
+            case HeaderSlot.TrailingAction: "trailing_action"
+            case HeaderSlot.Overflow: "overflow"
+
+pub enum HeaderCollapseMode:
+    Full
+    IconOnly
+    CompactButton
+    Picker
+    Overflow
+    ClientRowFallback
+
+impl HeaderCollapseMode:
+    fn to_wire() -> text:
+        match self:
+            case HeaderCollapseMode.Full: "full"
+            case HeaderCollapseMode.IconOnly: "icon_only"
+            case HeaderCollapseMode.CompactButton: "compact_button"
+            case HeaderCollapseMode.Picker: "picker"
+            case HeaderCollapseMode.Overflow: "overflow"
+            case HeaderCollapseMode.ClientRowFallback: "client_row_fallback"
+
+pub struct HeaderItem:
+    id: text
+    slot: HeaderSlot
+    label: text
+    action: text
+    preferred_width: i32
+    min_width: i32
+    compact_width: i32
+    priority: i32
+    collapsible: bool
+    interactive: bool
+    disabled: bool
+    focused: bool
+    aria_label: text
+
+pub struct HeaderSpec:
+    title: text
+    items: [HeaderItem]
+    edge_pad: i32
+    item_gap: i32
+    min_drag_width: i32
+    touch: bool
+    rtl: bool
+    platform: text
+
+pub struct HostChromeReservations:
+    left_reserved_px: i32
+    right_reserved_px: i32
+    top_safe_px: i32
+    titlebar_height_px: i32
+    resize_border_px: i32
+    movable: bool
+    resizable: bool
+
+pub fn default_host_chrome_reservations(
+    left_reserved_px: i32 = 0,
+    right_reserved_px: i32 = 138,
+    titlebar_height_px: i32 = 38,
+    movable: bool = true,
+    resizable: bool = true
+) -> HostChromeReservations:
+    HostChromeReservations(
+        left_reserved_px: if left_reserved_px > 0: left_reserved_px else: 0,
+        right_reserved_px: if right_reserved_px > 0: right_reserved_px else: 0,
+        top_safe_px: 0,
+        titlebar_height_px: if titlebar_height_px > 0: titlebar_height_px else: 38,
+        resize_border_px: if resizable: 4 else: 0,
+        movable: movable,
+        resizable: resizable
+    )
+
+pub fn header_min_target_px(touch: bool, platform: text) -> i32:
+    """Minimum interactive control size: 44pt Apple touch, 48dp Android touch, 32u desktop pointer."""
+    if not touch:
+        return 32
+    val plat = platform.trim().to_lower()
+    if plat == "ios" or plat == "ipados" or plat == "macos":
+        return 44
+    48
+
+pub fn notes_pilot_header_spec(
+    touch: bool = false,
+    rtl: bool = false,
+    platform: text = "linux",
+    search_focused: bool = false
+) -> HeaderSpec:
+    """Canonical Section 8 Notes header fixture:
+    Tabs (240 / 32 picker), Search (224 / 32 Find), New (32 / 32), edge_pad=8, gap=8, drag=64.
+    With left_reserved=0 and right_reserved=138, exact collapse thresholds are 738 / 546 / 338 / 258."""
+    val min_t = header_min_target_px(touch, platform)
+    val items: [HeaderItem] = [
+        HeaderItem(
+            id: "docs",
+            slot: HeaderSlot.DocumentTabs,
+            label: "Notes | Draft",
+            action: "tabs.switch",
+            preferred_width: 240,
+            min_width: min_t,
+            compact_width: min_t,
+            priority: 90,
+            collapsible: true,
+            interactive: true,
+            disabled: false,
+            focused: false,
+            aria_label: "Document tabs"
+        ),
+        HeaderItem(
+            id: "find",
+            slot: HeaderSlot.FlexibleField,
+            label: "Find",
+            action: "find.focus",
+            preferred_width: 224,
+            min_width: min_t,
+            compact_width: min_t,
+            priority: 70,
+            collapsible: true,
+            interactive: true,
+            disabled: false,
+            focused: search_focused,
+            aria_label: "Find in notes"
+        ),
+        HeaderItem(
+            id: "new",
+            slot: HeaderSlot.TrailingAction,
+            label: "New",
+            action: "note.new",
+            preferred_width: min_t,
+            min_width: min_t,
+            compact_width: min_t,
+            priority: 80,
+            collapsible: true,
+            interactive: true,
+            disabled: false,
+            focused: false,
+            aria_label: "New note"
+        )
+    ]
+    HeaderSpec(
+        title: "Notes",
+        items: items,
+        edge_pad: 8,
+        item_gap: 8,
+        min_drag_width: 64,
+        touch: touch,
+        rtl: rtl,
+        platform: platform
+    )
+
+# =========================================================================
+# Immutable ChromeLayout Output & Single Hit-Map
+# =========================================================================
+
+pub struct PlacedHeaderItem:
+    id: text
+    slot: HeaderSlot
+    label: text
+    action: text
+    mode: HeaderCollapseMode
+    rect: ChromeRect
+    interactive: bool
+    disabled: bool
+    aria_label: text
+
+pub struct PlacedCaptionButton:
+    kind: text
+    rect: ChromeRect
+    hit_rect: ChromeRect
+
+pub struct ChromeResizeRegion:
+    edge: text
+    rect: ChromeRect
+
+pub struct ChromeLayout:
+    revision: i64
+    frame_mode: WindowFrameMode
+    style: ChromeStyle
+    frame_rect: ChromeRect
+    titlebar_rect: ChromeRect
+    client_rect: ChromeRect
+    paint_rect: ChromeRect
+    left_exclusion: ChromeRect
+    right_exclusion: ChromeRect
+    caption_buttons: [PlacedCaptionButton]
+    placed_items: [PlacedHeaderItem]
+    overflow_item_ids: [text]
+    controls_in_client_row: bool
+    client_toolbar_rect: ChromeRect
+    drag_rects: [ChromeRect]
+    resize_regions: [ChromeResizeRegion]
+    scale_permille: i32
+    rtl: bool
+
+pub struct ChromeHitResult:
+    kind: text
+    target_id: text
+    action: text
+    interactive: bool
+    disabled: bool
+
+fn _max_i32(a: i32, b: i32) -> i32:
+    if a >= b: a else: b
+
+fn _min_i32(a: i32, b: i32) -> i32:
+    if a <= b: a else: b
+
+fn _item_width_for_stage(item: HeaderItem, stage: i32, min_target: i32) -> (i32, HeaderCollapseMode):
+    val pref = _max_i32(item.preferred_width, min_target)
+    val comp = _max_i32(if item.compact_width > 0: item.compact_width else: min_target, min_target)
+    if stage == 0:
+        return (pref, HeaderCollapseMode.Full)
+    if stage == 1:
+        if item.slot == HeaderSlot.FlexibleField and item.collapsible and not item.focused:
+            return (comp, HeaderCollapseMode.CompactButton)
+        return (pref, HeaderCollapseMode.Full)
+    if stage == 2:
+        if item.slot == HeaderSlot.FlexibleField and item.collapsible and not item.focused:
+            return (comp, HeaderCollapseMode.CompactButton)
+        if item.slot == HeaderSlot.DocumentTabs and item.collapsible:
+            return (comp, HeaderCollapseMode.Picker)
+        return (pref, HeaderCollapseMode.Full)
+    (comp, HeaderCollapseMode.Overflow)
+
+fn _stage_required_width(items: [HeaderItem], stage: i32, gap: i32, min_drag: i32, min_target: i32) -> i32:
+    if items.len() == 0:
+        return min_drag
+    if stage == 3:
+        # Single "More" overflow button + gap + drag (plus any focused composing field)
+        var focused_w: i32 = 0
+        var count: i32 = 1
+        for item in items:
+            if item.slot == HeaderSlot.FlexibleField and item.focused:
+                focused_w = focused_w + _max_i32(item.preferred_width, min_target)
+                count = count + 1
+        val drag_gap = if min_drag > 0: gap else: 0
+        return focused_w + min_target + (count - 1) * gap + drag_gap + min_drag
+    var total: i32 = 0
+    var i: i32 = 0
+    while i < items.len() as i32:
+        val (w, _) = _item_width_for_stage(items[i], stage, min_target)
+        if i > 0:
+            total = total + gap
+        total = total + w
+        i = i + 1
+    if min_drag > 0:
+        total = total + gap + min_drag
+    total
+
+fn _build_client_caption_buttons(
+    frame_w: i32,
+    title_y: i32,
+    title_h: i32,
+    caption_side: text,
+    border_px: i32
+) -> ([PlacedCaptionButton], i32, i32):
+    """Build ONE patent-clean Simple Geometric Capsule caption group (minimize, maximize, close).
+    Returns (buttons, left_reserved_px, right_reserved_px)."""
+    if caption_side == "none":
+        return ([], 0, 0)
+    val btn_w: i32 = 28
+    val btn_h: i32 = 24
+    val btn_gap: i32 = 8
+    val pad_edge: i32 = 10
+    val group_w = btn_w * 3 + btn_gap * 2 + pad_edge * 2
+    val btn_y = title_y + _max_i32(0, (title_h - btn_h) / 2)
+    var buttons: [PlacedCaptionButton] = []
+    if caption_side == "left":
+        val x0 = border_px + pad_edge
+        val kinds = ["close", "minimize", "maximize"]
+        var i: i32 = 0
+        while i < 3:
+            val bx = x0 + i * (btn_w + btn_gap)
+            val rect = ChromeRect(x: bx, y: btn_y, width: btn_w, height: btn_h)
+            buttons.push(PlacedCaptionButton(kind: kinds[i], rect: rect, hit_rect: rect))
+            i = i + 1
+        return (buttons, border_px + group_w, 0)
+    val right_start = frame_w - border_px - pad_edge - (btn_w * 3 + btn_gap * 2)
+    val kinds = ["minimize", "maximize", "close"]
+    var i: i32 = 0
+    while i < 3:
+        val bx = right_start + i * (btn_w + btn_gap)
+        val rect = ChromeRect(x: bx, y: btn_y, width: btn_w, height: btn_h)
+        buttons.push(PlacedCaptionButton(kind: kinds[i], rect: rect, hit_rect: rect))
+        i = i + 1
+    (buttons, 0, border_px + group_w)
+
+fn _build_resize_regions(frame_w: i32, frame_h: i32, border: i32, enabled: bool) -> [ChromeResizeRegion]:
+    if not enabled or border <= 0 or frame_w <= border * 2 or frame_h <= border * 2:
+        return []
+    val corner = border * 2
+    [
+        ChromeResizeRegion(edge: "nw", rect: ChromeRect(x: 0, y: 0, width: corner, height: corner)),
+        ChromeResizeRegion(edge: "ne", rect: ChromeRect(x: frame_w - corner, y: 0, width: corner, height: corner)),
+        ChromeResizeRegion(edge: "sw", rect: ChromeRect(x: 0, y: frame_h - corner, width: corner, height: corner)),
+        ChromeResizeRegion(edge: "se", rect: ChromeRect(x: frame_w - corner, y: frame_h - corner, width: corner, height: corner)),
+        ChromeResizeRegion(edge: "n", rect: ChromeRect(x: corner, y: 0, width: frame_w - corner * 2, height: border)),
+        ChromeResizeRegion(edge: "s", rect: ChromeRect(x: corner, y: frame_h - border, width: frame_w - corner * 2, height: border)),
+        ChromeResizeRegion(edge: "w", rect: ChromeRect(x: 0, y: corner, width: border, height: frame_h - corner * 2)),
+        ChromeResizeRegion(edge: "e", rect: ChromeRect(x: frame_w - border, y: corner, width: border, height: frame_h - corner * 2))
+    ]
+
+fn _subtract_horizontal_band(band_x0: i32, band_x1: i32, band_y: i32, band_h: i32, blockers: [ChromeRect]) -> [ChromeRect]:
+    """Subtract every blocker intersecting the horizontal band [band_x0, band_x1) x [band_y, band_y+band_h)
+    and return contiguous non-overlapping empty drag intervals."""
+    if band_x1 <= band_x0 or band_h <= 0:
+        return []
+    var starts: [i32] = [band_x0]
+    var ends: [i32] = [band_x1]
+    val band_rect = ChromeRect(x: band_x0, y: band_y, width: band_x1 - band_x0, height: band_h)
+    for blk in blockers:
+        if not chrome_rect_intersects(band_rect, blk):
+            continue
+        val bx0 = blk.x
+        val bx1 = blk.x + blk.width
+        var next_s: [i32] = []
+        var next_e: [i32] = []
+        var i: i32 = 0
+        while i < starts.len() as i32:
+            val s = starts[i]
+            val e = ends[i]
+            if bx1 <= s or bx0 >= e:
+                next_s.push(s)
+                next_e.push(e)
+            else:
+                if bx0 > s:
+                    next_s.push(s)
+                    next_e.push(bx0)
+                if bx1 < e:
+                    next_s.push(bx1)
+                    next_e.push(e)
+            i = i + 1
+        starts = next_s
+        ends = next_e
+    var out: [ChromeRect] = []
+    var i: i32 = 0
+    while i < starts.len() as i32:
+        val w = ends[i] - starts[i]
+        # Exclude tiny inter-widget gaps (< 16u) so near-misses between buttons never drag the window
+        if w >= 16:
+            out.push(ChromeRect(x: starts[i], y: band_y, width: w, height: band_h))
+        i = i + 1
+    out
+
+pub fn chrome_primary_drag_rect(layout: ChromeLayout) -> ChromeRect:
+    """Return the widest usable blank drag strip in layout (or empty rect if none)."""
+    var best = chrome_rect_empty()
+    for dr in layout.drag_rects:
+        if dr.width > best.width:
+            best = dr
+    best
+
+pub fn compute_chrome_layout(
+    window_width: i32,
+    window_height: i32,
+    frame_mode: WindowFrameMode,
+    style: ChromeStyle,
+    spec: HeaderSpec,
+    reservations: HostChromeReservations,
+    scale_permille: i32 = 1000,
+    revision: i64 = 1
+) -> ChromeLayout:
+    """Compute one immutable ChromeLayout containing frame bounds, caption buttons,
+    collapsed/placed header items, fallback client toolbar, resize edges, and exact
+    disjoint blank drag rectangles."""
+    val fw = _max_i32(window_width, 1)
+    val fh = _max_i32(window_height, 1)
+    val min_target = header_min_target_px(spec.touch, spec.platform)
+    val min_bar_h = if spec.touch: _max_i32(reservations.titlebar_height_px, min_target + 4) else: reservations.titlebar_height_px
+    val title_h = if frame_mode == WindowFrameMode.None: 0 else: _min_i32(min_bar_h, fh)
+    val top_y = reservations.top_safe_px
+    val resize_b = if frame_mode == WindowFrameMode.Client and reservations.resizable: reservations.resize_border_px else: 0
+    val resize_regions = _build_resize_regions(fw, fh, resize_b, frame_mode == WindowFrameMode.Client and reservations.resizable)
+
+    val is_outer_native = (frame_mode == WindowFrameMode.Native or frame_mode == WindowFrameMode.Integrated)
+    val caption_side = resolve_caption_side(style, spec.platform, is_outer_native)
+
+    var caption_buttons: [PlacedCaptionButton] = []
+    var left_res = reservations.left_reserved_px
+    var right_res = reservations.right_reserved_px
+
+    if frame_mode == WindowFrameMode.Client:
+        val (btns, c_left, c_right) = _build_client_caption_buttons(fw, top_y, title_h, caption_side, resize_b)
+        caption_buttons = btns
+        left_res = _max_i32(left_res, c_left)
+        right_res = _max_i32(right_res, c_right)
+
+    val left_excl = ChromeRect(x: 0, y: top_y, width: _min_i32(left_res, fw), height: title_h)
+    val right_w = _min_i32(right_res, _max_i32(0, fw - left_excl.width))
+    val right_excl = ChromeRect(x: fw - right_w, y: top_y, width: right_w, height: title_h)
+
+    val frame_rect = ChromeRect(x: 0, y: 0, width: fw, height: fh)
+    val titlebar_rect = ChromeRect(x: 0, y: top_y, width: fw, height: title_h)
+
+    val pad = _max_i32(spec.edge_pad, 0)
+    val gap = _max_i32(spec.item_gap, 0)
+    val band_left = left_res + pad
+    val band_right = fw - right_res - pad
+    val avail_w = _max_i32(0, band_right - band_left)
+    val need_drag = if reservations.movable and (frame_mode == WindowFrameMode.Client or frame_mode == WindowFrameMode.Integrated): _max_i32(spec.min_drag_width, 0) else: 0
+
+    # Choose the least-collapsed stage that fits in avail_w
+    var chosen_stage: i32 = 4
+    if spec.items.len() == 0:
+        chosen_stage = 0
+    else:
+        var s: i32 = 0
+        while s <= 3:
+            val req = _stage_required_width(spec.items, s, gap, need_drag, min_target)
+            if req <= avail_w:
+                chosen_stage = s
+                s = 4
+            else:
+                s = s + 1
+
+    # Native frame without integrated titlebar always puts controls in client toolbar row
+    val force_client_row = (frame_mode == WindowFrameMode.Native and spec.items.len() > 0)
+    val controls_in_client_row = force_client_row or (chosen_stage >= 4 and spec.items.len() > 0)
+
+    var placed_items: [PlacedHeaderItem] = []
+    var overflow_ids: [text] = []
+    var client_toolbar_rect = chrome_rect_empty()
+    val item_h = _min_i32(min_target, _max_i32(1, title_h - 4))
+    val item_y = top_y + _max_i32(0, (title_h - item_h) / 2)
+
+    if controls_in_client_row:
+        val tb_y = top_y + title_h
+        val tb_h = _min_i32(_max_i32(min_target + 8, 36), _max_i32(0, fh - tb_y))
+        client_toolbar_rect = ChromeRect(x: 0, y: tb_y, width: fw, height: tb_h)
+        var cx = pad
+        val cy = tb_y + _max_i32(0, (tb_h - item_h) / 2)
+        for item in spec.items:
+            val w = _min_i32(_max_i32(item.min_width, min_target), _max_i32(min_target, fw - pad * 2))
+            if cx + w <= fw - pad:
+                placed_items.push(PlacedHeaderItem(
+                    id: item.id,
+                    slot: item.slot,
+                    label: item.label,
+                    action: item.action,
+                    mode: HeaderCollapseMode.ClientRowFallback,
+                    rect: ChromeRect(x: cx, y: cy, width: w, height: item_h),
+                    interactive: item.interactive,
+                    disabled: item.disabled,
+                    aria_label: item.aria_label
+                ))
+                cx = cx + w + gap
+            else:
+                overflow_ids.push(item.id)
+    elif chosen_stage == 3 and spec.items.len() > 0:
+        var cx = band_left
+        for item in spec.items:
+            if item.slot == HeaderSlot.FlexibleField and item.focused:
+                val fw_item = _max_i32(item.preferred_width, min_target)
+                placed_items.push(PlacedHeaderItem(
+                    id: item.id,
+                    slot: item.slot,
+                    label: item.label,
+                    action: item.action,
+                    mode: HeaderCollapseMode.Full,
+                    rect: ChromeRect(x: cx, y: item_y, width: fw_item, height: item_h),
+                    interactive: item.interactive,
+                    disabled: item.disabled,
+                    aria_label: item.aria_label
+                ))
+                cx = cx + fw_item + gap
+            else:
+                overflow_ids.push(item.id)
+        placed_items.push(PlacedHeaderItem(
+            id: "more",
+            slot: HeaderSlot.Overflow,
+            label: "More",
+            action: "header.overflow",
+            mode: HeaderCollapseMode.Overflow,
+            rect: ChromeRect(x: cx, y: item_y, width: min_target, height: item_h),
+            interactive: true,
+            disabled: false,
+            aria_label: "More actions"
+        ))
+    elif spec.items.len() > 0:
+        var cx = band_left
+        for item in spec.items:
+            val (w, mode) = _item_width_for_stage(item, chosen_stage, min_target)
+            placed_items.push(PlacedHeaderItem(
+                id: item.id,
+                slot: item.slot,
+                label: item.label,
+                action: item.action,
+                mode: mode,
+                rect: ChromeRect(x: cx, y: item_y, width: w, height: item_h),
+                interactive: item.interactive,
+                disabled: item.disabled,
+                aria_label: item.aria_label
+            ))
+            cx = cx + w + gap
+
+    # Mirror logical header items for RTL AFTER subtracting physical host exclusions
+    if spec.rtl and not controls_in_client_row and placed_items.len() > 0:
+        var mirrored: [PlacedHeaderItem] = []
+        for pi in placed_items:
+            val mx = band_right - (pi.rect.x - band_left) - pi.rect.width
+            mirrored.push(PlacedHeaderItem(
+                id: pi.id,
+                slot: pi.slot,
+                label: pi.label,
+                action: pi.action,
+                mode: pi.mode,
+                rect: ChromeRect(x: mx, y: pi.rect.y, width: pi.rect.width, height: pi.rect.height),
+                interactive: pi.interactive,
+                disabled: pi.disabled,
+                aria_label: pi.aria_label
+            ))
+        placed_items = mirrored
+
+    # Compute exact blank drag regions: titlebar minus exclusions, resize strips, caption buttons, and ALL header items
+    var drag_rects: [ChromeRect] = []
+    if reservations.movable and title_h > 0 and frame_mode != WindowFrameMode.None:
+        var blockers: [ChromeRect] = []
+        if not chrome_rect_is_empty(left_excl):
+            blockers.push(left_excl)
+        if not chrome_rect_is_empty(right_excl):
+            blockers.push(right_excl)
+        for btn in caption_buttons:
+            blockers.push(btn.hit_rect)
+        for rr in resize_regions:
+            blockers.push(rr.rect)
+        if not controls_in_client_row:
+            for pi in placed_items:
+                # Both interactive AND disabled-but-visible items exclude drag space!
+                blockers.push(pi.rect)
+        val drag_y = top_y + resize_b
+        val drag_h = _max_i32(0, title_h - resize_b)
+        drag_rects = _subtract_horizontal_band(0, fw, drag_y, drag_h, blockers)
+
+    val client_top = top_y + title_h + client_toolbar_rect.height
+    val client_x = resize_b
+    val client_w = _max_i32(0, fw - resize_b * 2)
+    val client_h = _max_i32(0, fh - client_top - resize_b)
+    val client_rect = ChromeRect(x: client_x, y: client_top, width: client_w, height: client_h)
+
+    ChromeLayout(
+        revision: revision,
+        frame_mode: frame_mode,
+        style: style,
+        frame_rect: frame_rect,
+        titlebar_rect: titlebar_rect,
+        client_rect: client_rect,
+        paint_rect: frame_rect,
+        left_exclusion: left_excl,
+        right_exclusion: right_excl,
+        caption_buttons: caption_buttons,
+        placed_items: placed_items,
+        overflow_item_ids: overflow_ids,
+        controls_in_client_row: controls_in_client_row,
+        client_toolbar_rect: client_toolbar_rect,
+        drag_rects: drag_rects,
+        resize_regions: resize_regions,
+        scale_permille: scale_permille,
+        rtl: spec.rtl
+    )
+
+pub fn chrome_hit_test(layout: ChromeLayout, px: i32, py: i32) -> ChromeHitResult:
+    """Single authoritative hit-map for a window frame:
+    resize regions -> caption buttons -> header/toolbar widgets (incl. disabled) -> drag -> client."""
+    for rr in layout.resize_regions:
+        if chrome_rect_contains(rr.rect, px, py):
+            return ChromeHitResult(
+                kind: "resize",
+                target_id: rr.edge,
+                action: "window.resize." + rr.edge,
+                interactive: true,
+                disabled: false
+            )
+    for btn in layout.caption_buttons:
+        if chrome_rect_contains(btn.hit_rect, px, py):
+            return ChromeHitResult(
+                kind: "caption",
+                target_id: btn.kind,
+                action: "window." + btn.kind,
+                interactive: true,
+                disabled: false
+            )
+    for item in layout.placed_items:
+        if chrome_rect_contains(item.rect, px, py):
+            if item.disabled:
+                return ChromeHitResult(
+                    kind: "widget_disabled",
+                    target_id: item.id,
+                    action: "",
+                    interactive: false,
+                    disabled: true
+                )
+            return ChromeHitResult(
+                kind: "widget",
+                target_id: item.id,
+                action: item.action,
+                interactive: item.interactive,
+                disabled: false
+            )
+    for dr in layout.drag_rects:
+        if chrome_rect_contains(dr, px, py):
+            return ChromeHitResult(
+                kind: "drag",
+                target_id: "titlebar_drag",
+                action: "window.drag",
+                interactive: true,
+                disabled: false
+            )
+    if chrome_rect_contains(layout.client_rect, px, py):
+        return ChromeHitResult(
+            kind: "client",
+            target_id: "client",
+            action: "",
+            interactive: true,
+            disabled: false
+        )
+    ChromeHitResult(kind: "none", target_id: "", action: "", interactive: false, disabled: false)
+
+pub fn verify_chrome_layout_invariants(layout: ChromeLayout) -> [text]:
+    """Verify Section 6 & 8 invariants:
+    - Zero intersections between any drag rect and any placed item, caption button, exclusion, or resize strip.
+    - All titlebar items contained within titlebar_rect and mutually non-overlapping.
+    - At most one caption button group (<= 3 buttons)."""
+    var errors: [text] = []
+    if layout.caption_buttons.len() > 3:
+        errors.push("duplicate caption group: {layout.caption_buttons.len()} buttons")
+    for dr in layout.drag_rects:
+        if chrome_rect_intersects(dr, layout.left_exclusion):
+            errors.push("drag rect intersects left_exclusion")
+        if chrome_rect_intersects(dr, layout.right_exclusion):
+            errors.push("drag rect intersects right_exclusion")
+        for btn in layout.caption_buttons:
+            if chrome_rect_intersects(dr, btn.hit_rect):
+                errors.push("drag rect intersects caption button {btn.kind}")
+        for rr in layout.resize_regions:
+            if chrome_rect_intersects(dr, rr.rect):
+                errors.push("drag rect intersects resize edge {rr.edge}")
+        for item in layout.placed_items:
+            if chrome_rect_intersects(dr, item.rect):
+                errors.push("drag rect intersects header item {item.id}")
+    val container = if layout.controls_in_client_row: layout.client_toolbar_rect else: layout.titlebar_rect
+    var i: i32 = 0
+    while i < layout.placed_items.len() as i32:
+        val a = layout.placed_items[i]
+        if not chrome_rect_contained_in(a.rect, container):
+            errors.push("header item {a.id} escapes container")
+        var j = i + 1
+        while j < layout.placed_items.len() as i32:
+            val b = layout.placed_items[j]
+            if chrome_rect_intersects(a.rect, b.rect):
+                errors.push("header items {a.id} and {b.id} overlap")
+            j = j + 1
+        i = i + 1
+    errors

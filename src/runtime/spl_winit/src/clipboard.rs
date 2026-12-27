@@ -453,8 +453,9 @@ mod linux_clip {
                         0,
                         &CreateWindowAux::new(),
                     )
-                    .and_then(|c| c.check())
-                    .is_err()
+                    .ok()
+                    .and_then(|c| c.check().ok())
+                    .is_none()
                 {
                     let _ = ready_tx.send(false);
                     return;
@@ -485,8 +486,9 @@ mod linux_clip {
                 };
                 if conn
                     .set_selection_owner(owner, clipboard, CURRENT_TIME)
-                    .and_then(|c| c.check())
-                    .is_err()
+                    .ok()
+                    .and_then(|c| c.check().ok())
+                    .is_none()
                 {
                     let _ = ready_tx.send(false);
                     return;

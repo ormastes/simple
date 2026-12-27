@@ -348,9 +348,60 @@ struct WindowSlot {
     staging_w: u32,
     staging_h: u32,
     dirty_rect: Option<(u32, u32, u32, u32)>,
+    /// Bounded history of recent successfully presented damage rectangles (newest
+    /// at back) used to repair aged softbuffer swapchain buffers (`Buffer::age()`).
+    damage_history: VecDeque<(u32, u32, u32, u32)>,
+    last_scale_factor_milli: i64,
     committed: Vec<u32>,
     committed_w: u32,
     committed_h: u32,
+}
+
+const MAX_DAMAGE_HISTORY: usize = 8;
+
+/// Compute the required repair rectangle for a softbuffer back-buffer of age `buffer_age`.
+///
+/// Per softbuffer semantics:
+/// - `age == 0` (fresh/unknown buffer) or `age - 1 > history.len()`: repair full surface.
+/// - `age >= 1`: union `current_dirty` with the `age - 1` most recent successful damage rects.
+fn compute_buffer_age_repair_rect(
+    current_dirty: (u32, u32, u32, u32),
+    buffer_age: u8,
+    history: &VecDeque<(u32, u32, u32, u32)>,
+    full_w: u32,
+    full_h: u32,
+) -> (u32, u32, u32, u32) {
+    if full_w == 0 || full_h == 0 {
+        return (0, 0, 0, 0);
+    }
+    if buffer_age == 0 {
+        return (0, 0, full_w, full_h);
+    }
+    let prior_needed = (buffer_age as usize).saturating_sub(1);
+    if prior_needed > history.len() {
+        return (0, 0, full_w, full_h);
+    }
+    let (mut rx0, mut ry0, mut rx1, mut ry1) = current_dirty;
+    for &(hx0, hy0, hx1, hy1) in history.iter().rev().take(prior_needed) {
+        rx0 = rx0.min(hx0);
+        ry0 = ry0.min(hy0);
+        rx1 = rx1.max(hx1);
+        ry1 = ry1.max(hy1);
+    }
+    (rx0.min(full_w), ry0.min(full_h), rx1.min(full_w), ry1.min(full_h))
+}
+
+fn csd_enabled_from_value(val: Option<&str>) -> bool {
+    match val {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            trimmed == "1"
+                || trimmed.eq_ignore_ascii_case("true")
+                || trimmed.eq_ignore_ascii_case("on")
+        }
+        // Unset resolves to `auto` -> default native host frame ownership.
+        None => false,
+    }
 }
 
 impl WindowSlot {
@@ -513,13 +564,8 @@ thread_local! {
 
 fn csd_enabled_from_env() -> bool {
     match std::env::var("SIMPLE_GUI_CSD") {
-        Ok(val) => {
-            let trimmed = val.trim();
-            !(trimmed == "0"
-                || trimmed.eq_ignore_ascii_case("false")
-                || trimmed.eq_ignore_ascii_case("off"))
-        }
-        Err(_) => true,
+        Ok(val) => csd_enabled_from_value(Some(val.as_str())),
+        Err(_) => csd_enabled_from_value(None),
     }
 }
 
@@ -736,6 +782,8 @@ impl Inner {
                     staging_w: 0,
                     staging_h: 0,
                     dirty_rect: None,
+                    damage_history: VecDeque::with_capacity(MAX_DAMAGE_HISTORY),
+                    last_scale_factor_milli: (window.scale_factor() * 1000.0).round() as i64,
                     committed: Vec::new(),
                     committed_w: 0,
                     committed_h: 0,
@@ -1701,27 +1749,42 @@ fn present_staged(win: i64, w: i64, h: i64, argb: bool) -> i64 {
         ) else {
             return false;
         };
-        if slot.surface_w != surf_w || slot.surface_h != surf_h {
-            let nz_w = NonZeroU32::new(surf_w).unwrap();
-            let nz_h = NonZeroU32::new(surf_h).unwrap();
-            if surface.resize(nz_w, nz_h).is_err() {
-                return false;
+        let scale_milli = (slot.window.scale_factor() * 1000.0).round() as i64;
+        if slot.surface_w != surf_w || slot.surface_h != surf_h || slot.last_scale_factor_milli != scale_milli {
+            if slot.surface_w != surf_w || slot.surface_h != surf_h {
+                let nz_w = NonZeroU32::new(surf_w).unwrap();
+                let nz_h = NonZeroU32::new(surf_h).unwrap();
+                if surface.resize(nz_w, nz_h).is_err() {
+                    return false;
+                }
+                slot.surface_w = surf_w;
+                slot.surface_h = surf_h;
             }
-            slot.surface_w = surf_w;
-            slot.surface_h = surf_h;
+            slot.last_scale_factor_milli = scale_milli;
+            slot.damage_history.clear();
             slot.dirty_rect = Some((0, 0, slot.staging_w, slot.staging_h));
         }
-        let dirty = slot.dirty_rect.take();
-        let Some((sx0_u, sy0_u, sx1_u, sy1_u)) = dirty else {
+        // Keep `dirty_rect` intact until AFTER both buffer acquisition AND present succeed
+        // so failed acquire or failed present never loses pending damage.
+        let Some(current_dirty) = slot.dirty_rect else {
             return true;
         };
-        if sx1_u <= sx0_u || sy1_u <= sy0_u {
+        if current_dirty.2 <= current_dirty.0 || current_dirty.3 <= current_dirty.1 {
+            slot.dirty_rect = None;
             return true;
         }
         let mut buffer = match surface.buffer_mut() {
             Ok(b) => b,
             Err(_) => return false,
         };
+        let buffer_age = buffer.age();
+        let (sx0_u, sy0_u, sx1_u, sy1_u) = compute_buffer_age_repair_rect(
+            current_dirty,
+            buffer_age,
+            &slot.damage_history,
+            slot.staging_w,
+            slot.staging_h,
+        );
         let src_w = slot.staging_w.max(1) as usize;
         let src_h = slot.staging_h.max(1) as usize;
         let dst_w = surf_w as usize;
@@ -1758,6 +1821,7 @@ fn present_staged(win: i64, w: i64, h: i64, argb: bool) -> i64 {
             let dy1 = ((sy1 * dst_h + src_h - 1) / src_h).min(dst_h);
             if dx1 <= dx0 || dy1 <= dy0 {
                 drop(buffer);
+                slot.dirty_rect = None;
                 slot.record_committed_rect(argb, sx0, sy0, sx1, sy1);
                 return true;
             }
@@ -1793,6 +1857,11 @@ fn present_staged(win: i64, w: i64, h: i64, argb: bool) -> i64 {
             buffer.present().is_ok()
         };
         if presented {
+            slot.dirty_rect = None;
+            if slot.damage_history.len() >= MAX_DAMAGE_HISTORY {
+                slot.damage_history.pop_front();
+            }
+            slot.damage_history.push_back(current_dirty);
             slot.record_committed_rect(argb, sx0, sy0, sx1, sy1);
         }
         presented
@@ -3790,6 +3859,53 @@ mod sffi_contract_tests {
         );
         assert_eq!(rt_winit_window_set_ime_purpose(i64::MAX, 0), 0);
         assert_eq!(rt_winit_window_set_ime_purpose(1, 99), 0);
+    }
+
+    #[test]
+    fn csd_env_defaults_to_auto_native_and_honors_explicit_flags() {
+        assert!(!csd_enabled_from_value(None));
+        assert!(!csd_enabled_from_value(Some("0")));
+        assert!(!csd_enabled_from_value(Some("false")));
+        assert!(!csd_enabled_from_value(Some("off")));
+        assert!(csd_enabled_from_value(Some("1")));
+        assert!(csd_enabled_from_value(Some("true")));
+        assert!(csd_enabled_from_value(Some("on")));
+    }
+
+    #[test]
+    fn buffer_age_repair_handles_ages_0_1_2_3_and_expired_history() {
+        let mut history: VecDeque<(u32, u32, u32, u32)> = VecDeque::new();
+        // Frame 1 presented rect (10, 10, 50, 50)
+        history.push_back((10, 10, 50, 50));
+        // Frame 2 presented rect (200, 100, 260, 140)
+        history.push_back((200, 100, 260, 140));
+        let cur = (300, 200, 340, 230);
+
+        // Age 0 (fresh / unknown buffer) -> full repair
+        assert_eq!(
+            compute_buffer_age_repair_rect(cur, 0, &history, 800, 600),
+            (0, 0, 800, 600)
+        );
+        // Age 1 (same backbuffer as last present) -> current damage only
+        assert_eq!(
+            compute_buffer_age_repair_rect(cur, 1, &history, 800, 600),
+            cur
+        );
+        // Age 2 (double-buffered alternating) -> union cur + previous 1
+        assert_eq!(
+            compute_buffer_age_repair_rect(cur, 2, &history, 800, 600),
+            (200, 100, 340, 230)
+        );
+        // Age 3 (triple-buffered) -> union cur + previous 2
+        assert_eq!(
+            compute_buffer_age_repair_rect(cur, 3, &history, 800, 600),
+            (10, 10, 340, 230)
+        );
+        // Age 4 (> history.len() + 1, expired history) -> full repair
+        assert_eq!(
+            compute_buffer_age_repair_rect(cur, 4, &history, 800, 600),
+            (0, 0, 800, 600)
+        );
     }
 }
 

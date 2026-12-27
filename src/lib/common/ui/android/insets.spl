@@ -47,7 +47,8 @@ fn _clamp_nonneg(v: i64) -> i64:
 # ============================================================================
 
 pub fn density_to_scale_permille(density_dpi: i64) -> i64:
-    """Convert Android density_dpi to integer permille scale (minimum clamped to 1000)."""
+    """Convert Android density_dpi to integer permille scale (minimum clamped to 1000).
+    At 420 dpi: (420 * 1000) / 160 = 2625 (2.625x)."""
     if density_dpi <= 0:
         return ANDROID_MIN_SCALE_PERMILLE
     val scaled = (density_dpi * 1000) / ANDROID_MDPI_DPI
@@ -61,11 +62,40 @@ pub fn density_to_integer_device_scale(density_dpi: i64) -> i64:
     val rounded = (permille + 500) / 1000
     if rounded < 1: 1 else: rounded
 
+pub fn physical_to_logical_permille(physical_px: i64, scale_permille: i64) -> i64:
+    """Convert physical pixels to logical dp using exact permille ratio (e.g. 1200 px at 2625 -> 457 dp)."""
+    val safe_scale = if scale_permille > 0: scale_permille else: ANDROID_MIN_SCALE_PERMILLE
+    _clamp_nonneg((physical_px * 1000) / safe_scale)
+
+pub fn logical_to_physical_edge_permille(logical_dp: i64, scale_permille: i64, max_physical_px: i64) -> i64:
+    """Project a logical edge to physical pixels, clamping the trailing edge to max_physical_px."""
+    val safe_scale = if scale_permille > 0: scale_permille else: ANDROID_MIN_SCALE_PERMILLE
+    val projected = _clamp_nonneg((logical_dp * safe_scale + 500) / 1000)
+    if max_physical_px > 0 and projected > max_physical_px:
+        return max_physical_px
+    projected
+
+pub fn physical_hit_to_logical_permille(phys_x: i64, phys_y: i64, scale_permille: i64) -> (i64, i64):
+    """Inverse transform from physical pointer coordinates to logical dp using the same permille ratio."""
+    val safe_scale = if scale_permille > 0: scale_permille else: ANDROID_MIN_SCALE_PERMILLE
+    ((phys_x * 1000) / safe_scale, (phys_y * 1000) / safe_scale)
+
+pub fn union_window_insets(a: AndroidWindowInsets, b: AndroidWindowInsets) -> AndroidWindowInsets:
+    """Compute the union (component-wise maximum) of overlapping permanent safe-area exclusions."""
+    AndroidWindowInsets(
+        left: _max_i64(_clamp_nonneg(a.left), _clamp_nonneg(b.left)),
+        top: _max_i64(_clamp_nonneg(a.top), _clamp_nonneg(b.top)),
+        right: _max_i64(_clamp_nonneg(a.right), _clamp_nonneg(b.right)),
+        bottom: _max_i64(_clamp_nonneg(a.bottom), _clamp_nonneg(b.bottom)),
+        cutout_top: _max_i64(_clamp_nonneg(a.cutout_top), _clamp_nonneg(b.cutout_top)),
+        ime_bottom: _max_i64(_clamp_nonneg(a.ime_bottom), _clamp_nonneg(b.ime_bottom))
+    )
+
 pub fn android_form_factor(metrics: AndroidDisplayMetrics) -> FormFactorProfile:
     """Compute density-independent FormFactorProfile (>= 600dp shortest side -> Tablet, else Phone)."""
     val scale_permille = density_to_scale_permille(metrics.density_dpi)
-    val dp_w = _clamp_nonneg((metrics.width_px * 1000) / scale_permille)
-    val dp_h = _clamp_nonneg((metrics.height_px * 1000) / scale_permille)
+    val dp_w = physical_to_logical_permille(metrics.width_px, scale_permille)
+    val dp_h = physical_to_logical_permille(metrics.height_px, scale_permille)
     val vp = new_viewport(dp_w as i32, dp_h as i32, "android")
     compute_form_factor(vp, "android", true, scale_permille as i32)
 

@@ -1,0 +1,208 @@
+#![allow(primitive_api)] # DrawIR v3-to-v2 adapter operates on integer geometry, glyph arrays, and color masks
+# Lossless DrawIR v3 -> DrawIR v2 Composition Adapter
+#
+# Shared by Android Vulkan and iOS Metal ScreenHost adapters so DrawIR v3
+# scenes retain real glyph runs, font sizes, clips, rounded rects, strokes,
+# opacity, and image resources instead of substituting placeholder "text" or
+# flattening everything to untextured rectangles.
+#
+# Layering invariant: ZERO I/O, ZERO SFFI/extern fn, ZERO compiler/os/gc_async_mut imports.
+
+use common.ui.draw_ir.{
+    DRAW_IR_BACKEND_CPU,
+    DRAW_IR_BACKEND_GPU,
+    DrawIrBatch,
+    DrawIrCommand,
+    DrawIrComposition,
+    DrawIrGlyphRunPayload,
+    DrawIrRect,
+    DrawIrStyleProp,
+    draw_ir_batch_with_source,
+    draw_ir_box_with_style,
+    draw_ir_composition,
+    draw_ir_embedding_config,
+    draw_ir_image_command,
+    draw_ir_rect,
+    draw_ir_rect_bounds,
+    draw_ir_source_gui_ast,
+    draw_ir_style_prop,
+    draw_ir_text_shaped_font
+}
+use common.ui.draw_ir_v3.{
+    DRAW_IR_V3_FLAG_HIDDEN,
+    DRAW_IR_V3_KIND_IMAGE,
+    DRAW_IR_V3_KIND_RECT,
+    DRAW_IR_V3_KIND_TEXT,
+    DRAW_IR_V3_NO_ID,
+    DrawIrV3Scene,
+    draw_ir_v3_clip_at,
+    draw_ir_v3_geometry_at,
+    draw_ir_v3_glyph_at,
+    draw_ir_v3_paint_at,
+    draw_ir_v3_resource_at,
+    draw_ir_v3_text_run_at
+}
+
+fn _v3_apply_clip(cmd: DrawIrCommand, scene: DrawIrV3Scene, clip_id: u32) -> DrawIrCommand:
+    if clip_id == DRAW_IR_V3_NO_ID:
+        return cmd
+    val clip = draw_ir_v3_clip_at(scene.clips, clip_id)
+    if not clip.present:
+        return cmd
+    var out = cmd
+    out.clip_rect = draw_ir_rect_bounds(clip.x, clip.y, clip.width, clip.height)
+    out
+
+fn _v3_rect_command(comp_id: text, scene: DrawIrV3Scene, geom_id: u32, paint_id: u32, clip_id: u32) -> DrawIrCommand?:
+    val geom = draw_ir_v3_geometry_at(scene.geometry, geom_id)
+    if not geom.present:
+        return None
+    val paint = draw_ir_v3_paint_at(scene.paint, paint_id)
+    val fill = if paint.present: paint.fill_color else: 0xff202430u32
+    val bounds = draw_ir_rect_bounds(geom.x, geom.y, geom.width, geom.height)
+    var style: [DrawIrStyleProp] = [
+        draw_ir_style_prop("background-color", fill.to_string())
+    ]
+    if geom.corner_radius > 0:
+        style.push(draw_ir_style_prop("border-radius", geom.corner_radius.to_string()))
+    if paint.present and paint.stroke_width_milli > 0:
+        val sw = if paint.stroke_width_milli >= 1000: paint.stroke_width_milli / 1000 else: 1
+        val sw_s = sw.to_string()
+        val sc_s = paint.stroke_color.to_string()
+        style.push(draw_ir_style_prop("border-top-width", sw_s))
+        style.push(draw_ir_style_prop("border-right-width", sw_s))
+        style.push(draw_ir_style_prop("border-bottom-width", sw_s))
+        style.push(draw_ir_style_prop("border-left-width", sw_s))
+        style.push(draw_ir_style_prop("border-top-color", sc_s))
+        style.push(draw_ir_style_prop("border-right-color", sc_s))
+        style.push(draw_ir_style_prop("border-bottom-color", sc_s))
+        style.push(draw_ir_style_prop("border-left-color", sc_s))
+    if paint.present and paint.opacity_milli >= 0 and paint.opacity_milli < 1000:
+        style.push(draw_ir_style_prop("opacity-milli", paint.opacity_milli.to_string()))
+    val boxed = draw_ir_box_with_style(comp_id, geom.x, geom.y, geom.width, geom.height, fill, bounds, bounds, bounds, bounds, style)
+    Some(_v3_apply_clip(boxed, scene, clip_id))
+
+fn _v3_text_command(comp_id: text, scene: DrawIrV3Scene, geom_id: u32, paint_id: u32, text_run_id: u32, clip_id: u32) -> DrawIrCommand?:
+    val tr = draw_ir_v3_text_run_at(scene.text_runs, text_run_id)
+    val geom = draw_ir_v3_geometry_at(scene.geometry, geom_id)
+    val paint = draw_ir_v3_paint_at(scene.paint, paint_id)
+    if not tr.present and not geom.present:
+        return None
+    val tx = if tr.present: tr.baseline_x else: geom.x
+    val ty = if tr.present: tr.baseline_y else: geom.y
+    val tcolor = if tr.present: tr.color elif paint.present: paint.fill_color else: 0xffffffffu32
+    val font_px = if tr.present and tr.font_size_milli >= 1000: tr.font_size_milli / 1000 else: 14
+    var glyph_ids: [u32] = []
+    var xs: [i32] = []
+    var ys: [i32] = []
+    var clusters: [i64] = []
+    var advances: [i32] = []
+    if tr.present and tr.glyph_start != DRAW_IR_V3_NO_ID and tr.glyph_count > 0u32:
+        var gi: u32 = 0u32
+        while gi < tr.glyph_count:
+            val g = draw_ir_v3_glyph_at(scene.text_runs, tr.glyph_start + gi)
+            if g.present:
+                glyph_ids.push(g.glyph_id)
+                xs.push(g.x)
+                ys.push(g.y)
+                clusters.push(g.cluster)
+            gi = gi + 1u32
+        var ai: i64 = 0
+        while ai < xs.len():
+            val adv = if ai + 1 < xs.len():
+                val d = xs[ai + 1] - xs[ai]
+                if d > 0: d else: font_px / 2
+            else:
+                font_px / 2
+            advances.push(adv)
+            ai = ai + 1
+    var run_w = if geom.present and geom.width > 0: geom.width else: (glyph_ids.len() as i32) * (font_px / 2)
+    val run_h = if geom.present and geom.height > 0: geom.height else: font_px + 4
+    val font_ident = if tr.present and tr.font_resource_id != DRAW_IR_V3_NO_ID:
+        "v3-font-{tr.font_resource_id}"
+    else:
+        "v3-font-default"
+    val glyph_run = DrawIrGlyphRunPayload(
+        valid: glyph_ids.len() > 0,
+        glyph_ids: glyph_ids,
+        xs: xs,
+        ys: ys,
+        clusters: clusters
+    )
+    val run_label = if glyph_ids.len() > 0: "glyphs:{glyph_ids.len()}" else: ""
+    var shaped = draw_ir_text_shaped_font(
+        comp_id,
+        tx,
+        ty,
+        run_label,
+        tcolor,
+        "simple-v3-shaped",
+        font_ident,
+        advances,
+        if run_w > 0: run_w else: font_px,
+        run_h,
+        font_px,
+        glyph_run
+    )
+    if glyph_run.valid and not shaped.glyph_run.valid:
+        shaped.glyph_run = glyph_run
+    Some(_v3_apply_clip(shaped, scene, clip_id))
+
+fn _v3_image_command(comp_id: text, scene: DrawIrV3Scene, geom_id: u32, image_resource_id: u32, clip_id: u32) -> DrawIrCommand?:
+    val geom = draw_ir_v3_geometry_at(scene.geometry, geom_id)
+    if not geom.present:
+        return None
+    val res = draw_ir_v3_resource_at(scene.resources, image_resource_id)
+    val uri = if res.present:
+        "v3-image://{res.content_hash}/{res.width}x{res.height}"
+    else:
+        "v3-image://missing/{image_resource_id}"
+    val img = draw_ir_image_command(
+        comp_id,
+        geom.x,
+        geom.y,
+        geom.width,
+        geom.height,
+        uri,
+        [draw_ir_style_prop("blend-mode", "alpha")]
+    )
+    Some(_v3_apply_clip(img, scene, clip_id))
+
+pub fn draw_ir_v3_scene_to_composition(
+    scene: DrawIrV3Scene,
+    backend_name: text,
+    width: i32,
+    height: i32,
+    use_gpu: bool
+) -> DrawIrComposition:
+    """Convert a DrawIrV3Scene into a lossless DrawIrComposition preserving shaped
+    glyph runs, font sizes, image resources, clips, rounded corners, strokes, and opacity."""
+    val backend_target = if use_gpu: DRAW_IR_BACKEND_GPU else: DRAW_IR_BACKEND_CPU
+    var cmds: [DrawIrCommand] = []
+    val count = scene.commands.len().to_i64()
+    var i: i64 = 0
+    while i < count:
+        val cmd = scene.commands[i]
+        if (cmd.flags & DRAW_IR_V3_FLAG_HIDDEN) != 0u16:
+            i = i + 1
+            continue
+        val comp_id = "v3-cmd-{i}"
+        if cmd.kind == DRAW_IR_V3_KIND_RECT:
+            if val Some(c) = _v3_rect_command(comp_id, scene, cmd.geometry_id, cmd.paint_id, cmd.clip_id):
+                cmds.push(c)
+        elif cmd.kind == DRAW_IR_V3_KIND_TEXT:
+            if val Some(c) = _v3_text_command(comp_id, scene, cmd.geometry_id, cmd.paint_id, cmd.text_run_id, cmd.clip_id):
+                cmds.push(c)
+        elif cmd.kind == DRAW_IR_V3_KIND_IMAGE:
+            if val Some(c) = _v3_image_command(comp_id, scene, cmd.geometry_id, cmd.image_resource_id, cmd.clip_id):
+                cmds.push(c)
+        else:
+            if val Some(c) = _v3_rect_command(comp_id, scene, cmd.geometry_id, cmd.paint_id, cmd.clip_id):
+                cmds.push(c)
+        i = i + 1
+    val emb = draw_ir_embedding_config(
+        backend_name, "scene-{scene.scene_id}", 0, 0, width, height, 0, 1000, false
+    )
+    val src = draw_ir_source_gui_ast(backend_name, "scene-{scene.scene_id}", "{scene.generation}")
+    val batch = draw_ir_batch_with_source("{backend_name}_v3", backend_target, emb, cmds, src)
+    draw_ir_composition("{backend_name}-v3-{scene.scene_id}-{scene.generation}", backend_name, backend_target, [batch])

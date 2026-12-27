@@ -54,6 +54,7 @@ use std.nogc_sync_mut.sffi.fs.{file_canonicalize}
 use std.nogc_sync_mut.concurrent.mutex.{Mutex, mutex_new_gate, mutex_lock_gate, mutex_unlock}
 use std.common.encoding.external_text.{bytes_to_text_checked}
 use std.common.text_bytes.{text_to_bytes}
+use std.common.ui.chrome_layout.{ChromeLayout, WindowFrameMode, resolve_window_frame_mode}
 use std.nogc_sync_mut.io.metal_sffi.{metal_sffi_is_available, metal_sffi_init, metal_sffi_device_count}
 
 val GUI_COMMITTED_TEXT_MAX_BYTES: i64 = 4096
@@ -435,8 +436,23 @@ class GuiRenderer:
     dx_fp_resize_sc: i64 = 0
     dx_fp_present_dirty: i64 = 0
     dx_fp_destroy_sc: i64 = 0
+    # Versioned host frame capability & ChromeLayout geometry publication state (v1)
+    published_chrome_revision: i64 = 0
+    confirmed_frame_mode: text = "auto"
     # One record per window; every holder of this renderer shares it.
     held_input: GuiHeldInput
+
+@allow(primitive_api)  # reason: versioned host frame capability query struct with pixel reservations and flags
+pub struct GuiHostFrameCapabilities:
+    api_version: i32
+    supports_integrated_titlebar: bool
+    supports_native_drag: bool
+    supports_native_resize: bool
+    requires_client_decorations: bool
+    confirmed_frame_mode: WindowFrameMode
+    left_reserved_px: i32
+    right_reserved_px: i32
+    top_reserved_px: i32
 
 struct _GuiCallLease:
     library: DynLib
@@ -1659,6 +1675,47 @@ impl GuiRenderer:
             return 4
         0
 
+    fn query_host_frame_capabilities(requested: WindowFrameMode = WindowFrameMode.Auto, has_header_controls: bool = false) -> GuiHostFrameCapabilities:
+        """Query versioned host frame capabilities, native reserved rectangles, and confirmed mode
+        behind the GuiRenderer boundary without requiring newer cdylib symbols."""
+        val env_csd = env_get("SIMPLE_GUI_CSD") ?? ""
+        val surf = self.native_surface_kind()
+        val supports_drag = self.fp_drag != 0
+        val supports_resize = self.fp_drag_resize != 0
+        val is_macos = surf == GUI_SURFACE_APPKIT
+        val is_win32 = surf == GUI_SURFACE_WIN32
+        val supports_integrated = is_macos or is_win32
+        val resolved = resolve_window_frame_mode(requested, has_header_controls, supports_integrated, false, env_csd)
+        val left_res = if is_macos and resolved != WindowFrameMode.None: 80 else: 0
+        val right_res = if is_win32 and resolved != WindowFrameMode.None: 138 else: 0
+        GuiHostFrameCapabilities(
+            api_version: 1,
+            supports_integrated_titlebar: supports_integrated,
+            supports_native_drag: supports_drag,
+            supports_native_resize: supports_resize,
+            requires_client_decorations: false,
+            confirmed_frame_mode: resolved,
+            left_reserved_px: left_res,
+            right_reserved_px: right_res,
+            top_reserved_px: 0
+        )
+
+    me publish_chrome_geometry(layout: ChromeLayout) -> bool:
+        """Publish an immutable ChromeLayout revision to the renderer boundary and
+        synchronize native decoration mode when the host cdylib supports it."""
+        if layout.revision < self.published_chrome_revision:
+            return false
+        self.published_chrome_revision = layout.revision
+        self.confirmed_frame_mode = layout.frame_mode.to_wire()
+        val want_native_decorations = (layout.frame_mode == WindowFrameMode.Native or layout.frame_mode == WindowFrameMode.Integrated)
+        if self.win > 0 and self.fp_set_decorations != 0:
+            val lease = _gui_begin_call(self)
+            if lease.is_some():
+                val dec_arg: i64 = if want_native_decorations: 1 else: 0
+                val _ = spl_wffi_call_i64(self.fp_set_decorations, [self.win, dec_arg], 2)
+                _gui_end_call(lease.unwrap())
+        true
+
     # A busy call or a retained alias refuses teardown. A failed native free
     # leaves the session quarantined and its mapping pin held for safety.
     @unsafe(reason: "destroys raw foreign objects and closes their provider library", capabilities: [ffi, raw_ptr])
@@ -1726,3 +1783,4 @@ export gui_renderer_filter_keyboard_text_bytes
 export gui_renderer_truncate_utf8_boundary
 export gui_renderer_clamp_dirty_rect
 export gui_ime_preedit_cp_range
+export GuiHostFrameCapabilities

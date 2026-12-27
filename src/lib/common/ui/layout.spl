@@ -6,6 +6,11 @@
 # Supports VBox (vertical stack), HBox (horizontal split), Grid, and Fixed modes.
 
 use common.ui.widget.{WidgetNode, WidgetRect}
+use common.ui.profile.{
+    LayoutProfile, SizeClass, Orientation,
+    compute_profile, size_class_from_wire, orientation_from_wire
+}
+use common.ui.viewport.{new_viewport}
 use common.layout.constraint_space.{
     LAYOUT_UNIT_CELLS, LAYOUT_UNIT_PIXELS,
     ConstraintSpace, EdgeInsets, GapSpacing, MinMaxSizes, LayoutBounds,
@@ -114,6 +119,58 @@ fn _get_gap_spacing(node: WidgetNode, scale_permille: i32) -> GapSpacing:
     )
 
 # =========================================================================
+# Responsive Profile Resolution (Visibility, Layout Kind, Grid Columns)
+# =========================================================================
+
+@allow(primitive_api)  # reason: visibility predicate returning bool for layout traversal
+pub fn resolve_responsive_visibility(node: WidgetNode, profile: LayoutProfile) -> bool:
+    """Resolve explicit visibility plus responsive show_when_* rules for a profile.
+    A hidden subtree produces no layout rectangles, hit targets, or accessibility nodes."""
+    if not node.is_visible():
+        return false
+    val props = node.get_props(["show_when_at_most", "show_when_at_least", "show_when_orientation"])
+    val at_most = props[0].trim()
+    if at_most != "":
+        if val Some(thresh) = size_class_from_wire(at_most):
+            if profile.horizontal.rank() > thresh.rank():
+                return false
+    val at_least = props[1].trim()
+    if at_least != "":
+        if val Some(thresh) = size_class_from_wire(at_least):
+            if profile.horizontal.rank() < thresh.rank():
+                return false
+    val req_ori = props[2].trim()
+    if req_ori != "":
+        if val Some(ori) = orientation_from_wire(req_ori):
+            if profile.orientation != ori:
+                return false
+    true
+
+pub fn resolve_responsive_layout_kind(node: WidgetNode, profile: LayoutProfile) -> text:
+    """Resolve responsive_compact/regular/expanded layout override before measurement."""
+    val key = "responsive_" + profile.horizontal.to_wire()
+    val override_layout = node.get_prop(key).trim()
+    if override_layout != "":
+        return override_layout
+    node.layout_name()
+
+@allow(primitive_api)  # reason: grid column count matching get_grid_columns i32 contract
+pub fn resolve_responsive_columns(node: WidgetNode, profile: LayoutProfile) -> i32:
+    """Resolve responsive_cols_compact/regular/expanded column count override before measurement."""
+    val key = "responsive_cols_" + profile.horizontal.to_wire()
+    val raw = node.get_prop(key).trim()
+    if raw != "":
+        val parsed = raw.to_int() ?? 0
+        if parsed > 0:
+            return parsed
+    get_grid_columns(node)
+
+fn _profile_from_constraint_space(space: ConstraintSpace) -> LayoutProfile:
+    val backend = if space.unit_mode == LAYOUT_UNIT_CELLS: "tui" else: "gui"
+    val vp = new_viewport(space.available_w, space.available_h, backend)
+    compute_profile(vp)
+
+# =========================================================================
 # Layout Computation & Constraint Space Entry Points
 # =========================================================================
 
@@ -135,17 +192,27 @@ fn compute_layout(node: WidgetNode, x: i32, y: i32, w: i32, h: i32, scale_permil
 # @allow(primitive_api)
 pub fn compute_layout_with_space(node: WidgetNode, x: i32, y: i32, space: ConstraintSpace) -> [WidgetRect]:
     """Compute widget rectangles driven explicitly by an immutable ConstraintSpace."""
+    val profile = _profile_from_constraint_space(space)
+    compute_layout_for_profile(node, x, y, space, profile)
+
+# reason: origin (x, y) mirrors compute_layout_with_space's integer coordinate entry contract.
+# @allow(primitive_api)
+pub fn compute_layout_for_profile(node: WidgetNode, x: i32, y: i32, space: ConstraintSpace, profile: LayoutProfile) -> [WidgetRect]:
+    """Compute widget rectangles resolving responsive visibility, layout, and columns against profile."""
     val sx = _apply_scale(x, space.scale_permille)
     val sy = _apply_scale(y, space.scale_permille)
     val sw = _apply_scale(space.available_w, space.scale_permille)
     val sh = _apply_scale(space.available_h, space.scale_permille)
-    _layout_scaled(node, sx, sy, sw, sh, space.scale_permille, space.panel_title_height)
+    _layout_scaled(node, sx, sy, sw, sh, space.scale_permille, space.panel_title_height, Some(profile))
 
-fn _layout_scaled(node: WidgetNode, sx: i32, sy: i32, sw: i32, sh: i32, scale_permille: i32, panel_title_height: i32) -> [WidgetRect]:
-    var rects: [WidgetRect] = [WidgetRect(id: node.id, x: sx, y: sy, w: sw, h: sh)]
-
+fn _layout_scaled(node: WidgetNode, sx: i32, sy: i32, sw: i32, sh: i32, scale_permille: i32, panel_title_height: i32, profile: LayoutProfile? = None) -> [WidgetRect]:
     if not node.is_visible():
-        return rects
+        return [WidgetRect(id: node.id, x: sx, y: sy, w: sw, h: sh)]
+    if val Some(p) = profile:
+        if not resolve_responsive_visibility(node, p):
+            return []
+
+    var rects: [WidgetRect] = [WidgetRect(id: node.id, x: sx, y: sy, w: sw, h: sh)]
 
     val children = node.children()
     if children.len() == 0:
@@ -188,39 +255,53 @@ fn _layout_scaled(node: WidgetNode, sx: i32, sy: i32, sw: i32, sh: i32, scale_pe
     if inner_w <= 0 or inner_h <= 0:
         return rects
 
-    val visible_children = get_visible_children(node)
+    val visible_children = get_visible_children_for_profile(node, profile)
     if visible_children.len() == 0:
         return rects
 
     val gaps = _get_gap_spacing(node, scale_permille)
     val justify = node.get_prop("justify").trim()
-    val layout_kind = node.layout_name()
+    val layout_kind = if val Some(p) = profile:
+        resolve_responsive_layout_kind(node, p)
+    else:
+        node.layout_name()
     if layout_kind == "vbox":
-        val child_rects = _layout_axis_children(visible_children, inner_x, inner_y, inner_w, inner_h, false, gaps.row_gap, justify, scale_permille, panel_title_height)
+        val child_rects = _layout_axis_children(visible_children, inner_x, inner_y, inner_w, inner_h, false, gaps.row_gap, justify, scale_permille, panel_title_height, profile)
         for cr in child_rects:
             rects.push(cr)
     elif layout_kind == "hbox":
-        val child_rects = _layout_axis_children(visible_children, inner_x, inner_y, inner_w, inner_h, true, gaps.col_gap, justify, scale_permille, panel_title_height)
+        val child_rects = _layout_axis_children(visible_children, inner_x, inner_y, inner_w, inner_h, true, gaps.col_gap, justify, scale_permille, panel_title_height, profile)
         for cr in child_rects:
             rects.push(cr)
     elif layout_kind == "grid":
-        val child_rects = _layout_grid_with_gaps(visible_children, inner_x, inner_y, inner_w, inner_h, get_grid_columns(node), gaps.col_gap, gaps.row_gap, scale_permille, panel_title_height)
+        val cols = if val Some(p) = profile:
+            resolve_responsive_columns(node, p)
+        else:
+            get_grid_columns(node)
+        val child_rects = _layout_grid_with_gaps(visible_children, inner_x, inner_y, inner_w, inner_h, cols, gaps.col_gap, gaps.row_gap, scale_permille, panel_title_height, profile)
         for cr in child_rects:
             rects.push(cr)
     else:
-        val child_rects = layout_fixed(visible_children, inner_x, inner_y, inner_w, inner_h, scale_permille, panel_title_height)
+        val child_rects = layout_fixed(visible_children, inner_x, inner_y, inner_w, inner_h, scale_permille, panel_title_height, profile)
         for cr in child_rects:
             rects.push(cr)
 
     return rects
 
-fn get_visible_children(node: WidgetNode) -> [WidgetNode]:
+fn get_visible_children_for_profile(node: WidgetNode, profile: LayoutProfile?) -> [WidgetNode]:
     val children = node.children()
     var result: [WidgetNode] = []
     for child in children:
-        if child.is_visible():
+        val vis = if val Some(p) = profile:
+            resolve_responsive_visibility(child, p)
+        else:
+            child.is_visible()
+        if vis:
             result.push(child)
     return result
+
+fn get_visible_children(node: WidgetNode) -> [WidgetNode]:
+    get_visible_children_for_profile(node, None)
 
 # =========================================================================
 # Unified Axis Layout (shared by VBox and HBox via axis_distribute)
@@ -251,7 +332,8 @@ fn _layout_axis_children(
     gap: i32,
     justify: text,
     scale_permille: i32,
-    panel_title_height: i32
+    panel_title_height: i32,
+    profile: LayoutProfile? = None
 ) -> [WidgetRect]:
     """Shared vertical/horizontal stack allocator preserving UI flex remainder & clamping."""
     var rects: [WidgetRect] = []
@@ -269,7 +351,7 @@ fn _layout_axis_children(
             val cy = if horizontal: y else: y + slot.offset
             val cw = if horizontal: slot.size else: w
             val ch = if horizontal: h else: slot.size
-            val child_rects = _layout_scaled(children[i], cx, cy, cw, ch, scale_permille, panel_title_height)
+            val child_rects = _layout_scaled(children[i], cx, cy, cw, ch, scale_permille, panel_title_height, profile)
             for cr in child_rects:
                 rects.push(cr)
         i = i + 1
@@ -307,7 +389,8 @@ fn _layout_grid_with_gaps(
     col_gap: i32,
     row_gap: i32,
     scale_permille: i32,
-    panel_title_height: i32
+    panel_title_height: i32,
+    profile: LayoutProfile? = None
 ) -> [WidgetRect]:
     """Lay out grid children with explicit/auto column tracks, col_span, gaps, and exact track remainder."""
     var rects: [WidgetRect] = []
@@ -360,7 +443,7 @@ fn _layout_grid_with_gaps(
         val cell_span_w = (end_col_slot.offset + end_col_slot.size) - start_col_slot.offset
         val cell_span_h = row_slot.size
 
-        val child_rects = _layout_scaled(child, cell_x, cell_y, cell_span_w, cell_span_h, scale_permille, panel_title_height)
+        val child_rects = _layout_scaled(child, cell_x, cell_y, cell_span_w, cell_span_h, scale_permille, panel_title_height, profile)
         for cr in child_rects:
             rects.push(cr)
         idx = idx + 1
@@ -398,7 +481,7 @@ fn get_col_span(node: WidgetNode) -> i32:
 # Fixed Layout (absolute positioning)
 # =========================================================================
 
-fn layout_fixed(children: [WidgetNode], x: i32, y: i32, w: i32, h: i32, scale_permille: i32 = 1000, panel_title_height: i32 = 0) -> [WidgetRect]:
+fn layout_fixed(children: [WidgetNode], x: i32, y: i32, w: i32, h: i32, scale_permille: i32 = 1000, panel_title_height: i32 = 0, profile: LayoutProfile? = None) -> [WidgetRect]:
     val child_count = children.len()
     if child_count == 0:
         return []
@@ -407,7 +490,7 @@ fn layout_fixed(children: [WidgetNode], x: i32, y: i32, w: i32, h: i32, scale_pe
     val first_h = _apply_scale(get_fixed_height(first), scale_permille)
     val first_actual_w = if first_w > 0: first_w else: w
     val first_actual_h = if first_h > 0: first_h else: h
-    var rects: [WidgetRect] = _layout_scaled(first, x, y, first_actual_w, first_actual_h, scale_permille, panel_title_height)
+    var rects: [WidgetRect] = _layout_scaled(first, x, y, first_actual_w, first_actual_h, scale_permille, panel_title_height, profile)
     var idx = 1
     while idx < child_count:
         val child = children[idx]
@@ -415,7 +498,7 @@ fn layout_fixed(children: [WidgetNode], x: i32, y: i32, w: i32, h: i32, scale_pe
         val child_h = _apply_scale(get_fixed_height(child), scale_permille)
         val actual_w = if child_w > 0: child_w else: w
         val actual_h = if child_h > 0: child_h else: h
-        val child_rects = _layout_scaled(child, x, y, actual_w, actual_h, scale_permille, panel_title_height)
+        val child_rects = _layout_scaled(child, x, y, actual_w, actual_h, scale_permille, panel_title_height, profile)
         for cr in child_rects:
             rects.push(cr)
         idx = idx + 1
@@ -503,7 +586,8 @@ fn find_rect(rects: [WidgetRect], id: text) -> WidgetRect?:
     return None
 
 export PIXEL_PANEL_TITLE_HEIGHT
-export compute_pixel_layout, compute_layout, compute_layout_with_space
+export compute_pixel_layout, compute_layout, compute_layout_with_space, compute_layout_for_profile
+export resolve_responsive_visibility, resolve_responsive_layout_kind, resolve_responsive_columns
 export get_visible_children, layout_vbox, layout_hbox, layout_grid, get_grid_columns, get_col_span, layout_fixed
 export get_fixed_width, get_fixed_height, get_flex, get_min_width, get_max_width, get_min_height, get_max_height
 export clamp_dim, find_rect_index, find_rect
