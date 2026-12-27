@@ -1,10 +1,8 @@
 # The wlink cases skip on any output that contains "not found"
 
-**Status:** OPEN (P3). Found in review69 (F2), 2026-12-23.
+**Status:** FIXED (P3, 2026-12-27). Found in review69 (F2), 2026-12-23.
 
-`wlink_error` in `test/03_system/feature/app/remote_baremetal/remote_baremetal_runtime_spec.spl` turns "No such device" and
-"not found" into `skip: wlink device not connected`. It serves `wlink status`, `wlink regs` and `wlink dump`. Another error that
-contains "not found" (a file, a chip name) would be skipped too, although the board is there.
+`wlink_error` in `test/03_system/feature/app/remote_baremetal/remote_baremetal_runtime_spec.spl` previously turned any output containing `"not found"` into `skip: wlink device not connected`. It now matches probe-missing diagnostics (`WCH-Link not found`, `Probe not found`, `probe not found`, `No such device`) and checks USB permission denial (`Access denied`, `LIBUSB_ERROR_ACCESS`, `Permission denied`) first, so unrelated `"not found"` errors (missing chip name, file, or command) fail instead of silently skipping.
 
 ## The text of the tool
 

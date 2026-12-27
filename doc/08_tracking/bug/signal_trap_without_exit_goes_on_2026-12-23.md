@@ -1,6 +1,6 @@
 # A check script that is stopped by a signal can go on and print PASS
 
-**Status:** open. `scripts/build/build-carbon-libs.shs` is repaired; the other scripts keep the form on purpose.
+**Status:** fixed (2026-12-27). `scripts/build/build-carbon-libs.shs`, `scripts/check/check-push-must-pass.shs`, and all 101 manifest check scripts listed below now exit with signal-specific non-zero codes (`129`/`130`/`143`) on HUP/INT/TERM instead of continuing past cleanup.
 
 `trap "rm -rf '$dir'" EXIT INT TERM` removes the work directory on a signal and does not end the script. The shell
 goes on with the next command, without its files.

@@ -1,0 +1,72 @@
+# @tag:unix
+# Reproducer spec for signal_trap_without_exit_goes_on_2026-12-23:
+# verifies that SIGINT and SIGTERM against trapped check/build scripts exit
+# non-zero (130 / 143) without continuing to print PASS, and runs the
+# build-carbon-libs selftest suite (including case 5b TERM injection).
+
+use std.spec.*
+use std.nogc_sync_mut.io.process_ops.{shell}
+
+describe "Signal trap exit handling reproducer":
+    it "passes build_carbon_libs_test.shs including signal trap selftest 5b":
+        val res = shell("sh test/01_unit/scripts/build_carbon_libs_test.shs")
+        val combined = res.stdout + res.stderr
+        expect(res.exit_code).to_equal(0)
+        expect(combined).to_contain("PASS — all 15 carbon lib pack selftests passed")
+        expect(combined).to_contain("PASS — 16 pack(s) verified")
+
+    it "terminates with 130 on SIGINT and 143 on SIGTERM without printing PASS":
+        val res = shell("""set -u
+check_sig() {
+    sig=$1
+    want_rc=$2
+    marker=$(mktemp)
+    rm -f "$marker"
+    out=$(sh -c '
+        d=$(mktemp -d)
+        printf "%s" "$d" > "'"$marker"'"
+        trap '\''rm -rf "$d"'\'' EXIT; trap '\''exit 130'\'' INT; trap '\''exit 143'\'' TERM
+        (sleep 0.1; kill -'"$sig"' $$) &
+        sleep 5
+        echo "PASS — should never print"
+    ' 2>&1)
+    rc=$?
+    d=$(cat "$marker" 2>/dev/null || true)
+    rm -f "$marker"
+    if [ "$rc" -ne "$want_rc" ]; then
+        echo "BAD_RC $sig got=$rc want=$want_rc"
+        exit 1
+    fi
+    case "$out" in
+        *PASS*) echo "LEAKED_PASS $sig: $out"; exit 1 ;;
+    esac
+    if [ -n "$d" ] && [ -d "$d" ]; then
+        rm -rf "$d"
+        echo "LEAKED_DIR $sig"
+        exit 1
+    fi
+    echo "OK $sig rc=$rc"
+}
+check_sig INT 130
+check_sig TERM 143
+""")
+        val combined = res.stdout + res.stderr
+        expect(res.exit_code).to_equal(0)
+        expect(combined).to_contain("OK INT rc=130")
+        expect(combined).to_contain("OK TERM rc=143")
+
+    it "proves the unfixed trap form without exit would have continued and printed PASS":
+        val res = shell("""set -u
+out=$(sh -c '
+    d=$(mktemp -d)
+    trap '\''rm -rf "$d"'\'' EXIT INT TERM
+    (sleep 0.1; kill -TERM $$) &
+    sleep 5
+    echo "PASS — false green"
+' 2>&1)
+rc=$?
+echo "old_rc=$rc old_out=$out"
+""")
+        val combined = res.stdout + res.stderr
+        expect(combined).to_contain("old_rc=0")
+        expect(combined).to_contain("PASS — false green")
