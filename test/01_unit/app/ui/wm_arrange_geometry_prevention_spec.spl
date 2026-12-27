@@ -1,0 +1,137 @@
+# @cover src/lib/common/ui/wm_gesture.spl 90%
+# @cover src/app/ui.web/wm_gesture_route.spl 80%
+# @tag: unit, ui, wm
+#
+# Prevention spec for wm_arrange_palette_rects_computed_in_js_2026-12-23:
+# Arrange palette layout geometry (tile_grid, cascade, focus_left, center_stage)
+# is computed in Simple (common.ui.wm_gesture) next to wm_snap_zone_rect and
+# applied via one raw `arrange_apply` window_gesture frame. wm.js only forwards
+# the arrange choice and paints the returned window_geometry frames.
+
+use std.spec
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use app.ui.web.ui_routes.{_handle_window_gesture}
+use app.ui.web.wm_bridge.{WmBridge}
+use app.ui.web.bounded_channel.{BoundedChannel}
+use app.ui.web.wm_gesture_route.{WmGestureEvent, WmGestureLane, wm_gesture_handle_event}
+use app.ui.web.taskbar_runtime.{host_taskbar_runtime_reset}
+use common.ui.builder.{column, label, build_tree_with_title}
+use common.ui.window_scene.{SharedWmRect}
+use common.ui.window_surface_registry.{UI_SURFACE_KIND_SIMPLE_WEB}
+use common.ui.wm_gesture.{wm_arrange_mode_valid, wm_arrange_bounds, wm_arrange_rect_for_index, wm_arrange_rects}
+use nogc_sync_mut.ui.session.{UISession, new_session}
+
+fn _tree(title: text):
+    build_tree_with_title(column("{title}_root", [label("{title}_label", title)]), title, "glass_dark")
+
+fn _three_window_bridge() -> WmBridge:
+    host_taskbar_runtime_reset()
+    var session = new_session(_tree("main"))
+    val _s1 = session.open_surface("surf1", _tree("one"))
+    val _s2 = session.open_surface("surf2", _tree("two"))
+    val _s3 = session.open_surface("surf3", _tree("three"))
+    for pair in [["surf1", "one_root"], ["surf2", "two_root"], ["surf3", "three_root"]]:
+        val _x = session.set_surface_widget_prop(pair[0], pair[1], "x", "100")
+        val _y = session.set_surface_widget_prop(pair[0], pair[1], "y", "100")
+        val _w = session.set_surface_widget_prop(pair[0], pair[1], "width", "400")
+        val _h = session.set_surface_widget_prop(pair[0], pair[1], "height", "300")
+    session.bind_window_surface_with_kind("win1", "surf1", 41u64, "demo.one", "One", UI_SURFACE_KIND_SIMPLE_WEB)
+    session.bind_window_surface_with_kind("win2", "surf2", 42u64, "demo.two", "Two", UI_SURFACE_KIND_SIMPLE_WEB)
+    session.bind_window_surface_with_kind("win3", "surf3", 43u64, "demo.three", "Three", UI_SURFACE_KIND_SIMPLE_WEB)
+    WmBridge.new(session)
+
+fn _geom(bridge: WmBridge, surface_id: text) -> text:
+    match bridge.session.get_surface(surface_id):
+        case Some(tree):
+            val g = tree.root_node().get_props(["x", "y", "width", "height"])
+            "{g[0]},{g[1]} {g[2]}x{g[3]}"
+        case None: ""
+
+fn _rect_str(r: SharedWmRect) -> text:
+    "{r.x},{r.y} {r.width}x{r.height}"
+
+describe "Simple-owned window arrange palette geometry":
+    it "computes workspace bounds and validates arrange mode names":
+        step("Verify wm_arrange_mode_valid and wm_arrange_bounds on 1200x800 and clamped small desktops")
+        expect(wm_arrange_mode_valid("tile_grid")).to_equal(true)
+        expect(wm_arrange_mode_valid("cascade")).to_equal(true)
+        expect(wm_arrange_mode_valid("focus_left")).to_equal(true)
+        expect(wm_arrange_mode_valid("center_stage")).to_equal(true)
+        expect(wm_arrange_mode_valid("bogus")).to_equal(false)
+        expect(_rect_str(wm_arrange_bounds(1200, 800))).to_equal("18,58 1164x660")
+        expect(_rect_str(wm_arrange_bounds(200, 100))).to_equal("18,58 300x220")
+
+    it "computes tile_grid, cascade, focus_left, and center_stage rects in Simple":
+        step("Verify all four arrange layouts on a 1200x800 desktop for 3 windows")
+        val tile = wm_arrange_rects(3, "tile_grid", 1200, 800)
+        expect(tile.len()).to_equal(3)
+        expect(_rect_str(tile[0])).to_equal("18,58 575x323")
+        expect(_rect_str(tile[1])).to_equal("607,58 575x323")
+        expect(_rect_str(tile[2])).to_equal("18,395 575x323")
+
+        val cascade = wm_arrange_rects(3, "cascade", 1200, 800)
+        expect(_rect_str(cascade[0])).to_equal("18,58 722x449")
+        expect(_rect_str(cascade[1])).to_equal("52,88 722x449")
+        expect(_rect_str(cascade[2])).to_equal("86,118 722x449")
+
+        val focus = wm_arrange_rects(3, "focus_left", 1200, 800)
+        expect(_rect_str(focus[0])).to_equal("18,58 745x660")
+        expect(_rect_str(focus[1])).to_equal("856,58 326x323")
+        expect(_rect_str(focus[2])).to_equal("856,395 326x323")
+
+        val stage = wm_arrange_rects(3, "center_stage", 1200, 800)
+        expect(_rect_str(stage[0])).to_equal("181,111 838x515")
+        expect(_rect_str(stage[1])).to_equal("992,82 170x120")
+        expect(_rect_str(stage[2])).to_equal("992,156 170x120")
+
+        expect(_rect_str(wm_arrange_rect_for_index(0, 0, "tile_grid", 1200, 800))).to_equal("0,0 0x0")
+        expect(_rect_str(wm_arrange_rect_for_index(3, 3, "tile_grid", 1200, 800))).to_equal("0,0 0x0")
+        expect(wm_arrange_rects(2, "unknown", 1200, 800).len()).to_equal(0)
+
+    it "applies one raw arrange_apply frame, puts the active window first, and skips minimized windows":
+        step("Send raw arrange_apply over _handle_window_gesture with win2 active and win3 minimized")
+        val bridge = _three_window_bridge()
+        val _min = bridge.session.set_surface_widget_prop("surf3", "three_root", "minimized", "true")
+        var lane = WmGestureLane.new()
+        var channel: BoundedChannel<text> = BoundedChannel.new(8)
+        _handle_window_gesture(
+            "{{\"t\":\"window_gesture\",\"v\":1,\"s\":\"s1\",\"seq\":null,\"payload\":{{\"kind\":\"arrange_apply\",\"gesture\":0,\"width\":1200,\"height\":800,\"window_id_hint\":\"win2\",\"zone\":\"focus_left\",\"arrange_mode\":\"focus_left\"}}}}",
+            bridge.session, "s1", channel, lane
+        )
+        val f1 = channel.try_recv() ?? ""
+        val f2 = channel.try_recv() ?? ""
+        expect(channel.try_recv().is_none()).to_equal(true)
+        expect(f1).to_contain("\"t\": \"window_geometry\"")
+        expect(f1).to_contain("\"kind\":\"arrange\"")
+        expect(f1).to_contain("\"window_id_hint\":\"win2\"")
+        expect(f1).to_contain("\"x\":18,\"y\":58,\"w\":745,\"h\":660")
+        expect(f2).to_contain("\"window_id_hint\":\"win1\"")
+        expect(f2).to_contain("\"x\":856,\"y\":58,\"w\":326,\"h\":660")
+        expect(_geom(bridge, "surf2")).to_equal("18,58 745x660")
+        expect(_geom(bridge, "surf1")).to_equal("856,58 326x660")
+        expect(_geom(bridge, "surf3")).to_equal("100,100 400x300")
+
+    it "refuses arrange_apply without desktop dimensions or with an unknown mode":
+        step("Verify BAD_REQUEST on zero desktop size and no-op on unknown arrange mode")
+        val bridge = _three_window_bridge()
+        var lane = WmGestureLane.new()
+        val unsized = wm_gesture_handle_event(bridge, lane, WmGestureEvent(
+            kind: "arrange_apply", gesture: 0, window_id: "win1", source: "", direction: "", zone: "cascade",
+            x: 0, y: 0, buttons: -1, window: SharedWmRect(x: 0, y: 0, width: 0, height: 0), desktop_w: 0, desktop_h: 0
+        ))
+        expect(unsized.error).to_equal("BAD_REQUEST")
+        expect(unsized.committed).to_equal(false)
+        val bogus = wm_gesture_handle_event(bridge, lane, WmGestureEvent(
+            kind: "arrange_apply", gesture: 0, window_id: "win1", source: "", direction: "", zone: "spiral",
+            x: 0, y: 0, buttons: -1, window: SharedWmRect(x: 0, y: 0, width: 0, height: 0), desktop_w: 1200, desktop_h: 800
+        ))
+        expect(bogus.payload).to_equal("")
+        expect(bogus.committed).to_equal(false)
+
+    it "keeps arrange layout geometry out of wm.js":
+        step("Verify wm.js sends one arrange_apply gesture and no longer computes arrange rects in JS")
+        val js = file_read("src/app/ui.web/wm.js") ?? ""
+        expect(js.len() > 0).to_equal(true)
+        expect(js.contains("_arrangeRectForIndex")).to_equal(false)
+        expect(js.contains("_workspaceArrangeBounds")).to_equal(false)
+        expect(js.contains("_sendWindowGesture('arrange_apply'")).to_equal(true)

@@ -1673,7 +1673,7 @@ class SimpleWindowManager {
       return this._localWindowGestureStep(kind, e, extra);
     }
     const answered = this._hostAnswers && this.windowGestureSupported !== false;
-    if (!answered && (kind === 'drag_begin' || kind === 'resize_begin' || kind === 'snap_apply')) {
+    if (!answered && (kind === 'drag_begin' || kind === 'resize_begin' || kind === 'snap_apply' || kind === 'arrange_apply')) {
       this._showSystemHud('Window controls', 'not supported by this host', 2600);
     }
     if (this.windowGestureSupported === false) {
@@ -13747,6 +13747,10 @@ class SimpleWindowManager {
         el.style.width = `${geo.w}px`;
         el.style.height = `${geo.h}px`;
       }
+      if (geo.kind === 'arrange' && this.transport === 'electron-ipc' && this._electronWindows.has(geo.window_id_hint)) {
+        this._electronMoveWindow(geo.window_id_hint, geo.x, geo.y);
+        this._electronResizeWindow(geo.window_id_hint, geo.w, geo.h);
+      }
     }
     if (held) {
       if (geo.kind === 'resize' && phase !== 'cancel') this._showResizeHud(geo.readout, geo.direction);
@@ -14234,39 +14238,6 @@ class SimpleWindowManager {
     return items;
   }
 
-  _workspaceArrangeBounds() {
-    const rect = this.desktop?.getBoundingClientRect?.();
-    const width = Math.max(320, Math.round(rect?.width || window.innerWidth || 1024));
-    const height = Math.max(240, Math.round(rect?.height || window.innerHeight || 768));
-    return { x: 18, y: 58, w: Math.max(300, width - 36), h: Math.max(220, height - 140) };
-  }
-
-  _arrangeRectForIndex(index, count, modeId, bounds) {
-    const gap = 14;
-    if (modeId === 'cascade') {
-      const w = Math.round(bounds.w * 0.62);
-      const h = Math.round(bounds.h * 0.68);
-      return { x: bounds.x + index * 34, y: bounds.y + index * 30, w, h };
-    }
-    if (modeId === 'focus_left') {
-      if (index === 0) return { x: bounds.x, y: bounds.y, w: Math.round(bounds.w * 0.64), h: bounds.h };
-      const railW = Math.max(220, Math.round(bounds.w * 0.28));
-      const railH = Math.max(130, Math.floor((bounds.h - gap * (count - 2)) / Math.max(1, count - 1)));
-      return { x: bounds.x + bounds.w - railW, y: bounds.y + (index - 1) * (railH + gap), w: railW, h: railH };
-    }
-    if (modeId === 'center_stage') {
-      if (index === 0) return { x: bounds.x + Math.round(bounds.w * 0.14), y: bounds.y + Math.round(bounds.h * 0.08), w: Math.round(bounds.w * 0.72), h: Math.round(bounds.h * 0.78) };
-      return { x: bounds.x + bounds.w - 190, y: bounds.y + 24 + (index - 1) * 74, w: 170, h: 120 };
-    }
-    const cols = Math.ceil(Math.sqrt(Math.max(1, count)));
-    const rows = Math.ceil(Math.max(1, count) / cols);
-    const col = index % cols;
-    const row = Math.floor(index / cols);
-    const w = Math.floor((bounds.w - gap * (cols - 1)) / cols);
-    const h = Math.floor((bounds.h - gap * (rows - 1)) / rows);
-    return { x: bounds.x + col * (w + gap), y: bounds.y + row * (h + gap), w, h };
-  }
-
   _applyWindowArrangement(modeId) {
     const windows = this._arrangeVisibleWindows().sort((a, b) => Number(b.active) - Number(a.active));
     if (!windows.length) {
@@ -14276,20 +14247,13 @@ class SimpleWindowManager {
     }
     const mode = this._arrangeModes().find((item) => item.id === modeId) || this._arrangeModes()[0];
     this._markWindowArrangeFeedback(mode.id);
-    const bounds = this._workspaceArrangeBounds();
-    this._sendWindowCmd('arrange_windows', { arrange_mode: mode.id, window_count: windows.length });
-    windows.forEach((win, index) => {
-      const rect = this._arrangeRectForIndex(index, windows.length, mode.id, bounds);
-      const isElectronWindow = this.transport === 'electron-ipc' && this._electronWindows.has(win.id);
-      if (isElectronWindow) {
-        this._electronMoveWindow(win.id, rect.x, rect.y);
-        this._electronResizeWindow(win.id, rect.w, rect.h);
-      }
-      const source = isElectronWindow ? { source: HOST_NATIVE_EVENT_SOURCE } : {};
-      this._sendWindowCmd('move', { window_id_hint: win.id, ...source, x: rect.x, y: rect.y, arrange_mode: mode.id });
-      this._sendWindowCmd('resize', { window_id_hint: win.id, ...source, w: rect.w, h: rect.h, arrange_mode: mode.id });
+    const active = windows[0];
+    const isElectronWindow = this.transport === 'electron-ipc' && this._electronWindows.has(active.id);
+    const source = isElectronWindow ? { source: HOST_NATIVE_EVENT_SOURCE } : {};
+    const answered = this._sendWindowGesture('arrange_apply', null, {
+      window_id_hint: active.id, ...source, zone: mode.id, arrange_mode: mode.id
     });
-    this._showSystemHud('Arrange windows', mode.label, 1500);
+    if (answered) this._showSystemHud('Arrange windows', mode.label, 1500);
     this._windowArrangeFeedbackTimer = setTimeout(() => {
       this._toggleWindowArrangePalette(false);
       this._windowArrangeFeedbackTimer = 0;

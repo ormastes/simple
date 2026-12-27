@@ -86,8 +86,18 @@ int64_t spl_cranelift_aot_isa_feature_v2(int64_t module, int64_t feature_ptr, in
     return -1;
 }
 
+/* Non-trapping capability probe sentinel for spl_cranelift_aot_opt_level_v2.
+ * Real Cranelift (cranelift_sffi.rs) allocates positive module handles starting
+ * at 1 and returns -1 for any unknown handle without trapping. This stub
+ * returns -2 for this exact sentinel so the compiler can ask itself whether
+ * real Cranelift is linked, while continuing to trap via rt_trap_unimplemented
+ * for every other handle (including 0). */
+#define SPL_CRANELIFT_CAPABILITY_PROBE_HANDLE ((int64_t)-1129464142LL)
+
 int64_t spl_cranelift_aot_opt_level_v2(int64_t module) {
-    (void)module;
+    if (module == SPL_CRANELIFT_CAPABILITY_PROBE_HANDLE) {
+        return -2;
+    }
     rt_trap_unimplemented("spl_cranelift_aot_opt_level_v2");
     return -1;
 }
