@@ -8,6 +8,8 @@
 # when the program goes on later, a status from 0 when it is over, or another negative
 # errno when it cannot run.
 var _launchers: [fn(text) -> i64] = []
+var _launchers_with_args: [fn(text, [text]) -> i64] = []
+var _killers: [fn(u64, i32) -> i32] = []
 var _turns: [fn(u64) -> i64] = []
 var _running: [u64] = []
 var _next: i64 = 0
@@ -19,12 +21,52 @@ pub fn program_provider_install(launch: fn(text) -> i64, turn: fn(u64) -> i64):
         _launchers.push(launch)
         _turns.push(turn)
 
+@allow(primitive_api) # host/platform composition roots may install arg-aware spawn + signal hooks
+pub fn program_provider_install_host(
+    launch: fn(text) -> i64,
+    launch_with_args: fn(text, [text]) -> i64,
+    kill_fn: fn(u64, i32) -> i32,
+    turn: fn(u64) -> i64
+):
+    _launchers = [launch]
+    _launchers_with_args = [launch_with_args]
+    _killers = [kill_fn]
+    _turns = [turn]
+    _running = []
+    _next = 0
+    _last_status = 0
+
+pub fn program_provider_reset():
+    _launchers = []
+    _launchers_with_args = []
+    _killers = []
+    _turns = []
+    _running = []
+    _next = 0
+    _last_status = 0
+
 @allow(primitive_api) # a pid, or a negative errno
 pub fn program_provider_launch(path: text) -> i64:
     if _launchers.len() == 0: return -38
     val pid = _launchers[0](path)
     if pid > 0: _running.push(pid.to_u64())
     pid
+
+@allow(primitive_api) # a pid, or a negative errno (-38 when no provider installed)
+pub fn program_provider_launch_with_args(path: text, args: [text]) -> i64:
+    if args.len() == 0:
+        return program_provider_launch(path)
+    if _launchers_with_args.len() == 0:
+        return -38
+    val pid = _launchers_with_args[0](path, args)
+    if pid > 0: _running.push(pid.to_u64())
+    pid
+
+@allow(primitive_api) # 0 on success, -38 when no provider signal handler installed, or negative errno
+pub fn program_provider_kill(pid: u64, signum: i32) -> i32:
+    if _killers.len() == 0 or not program_provider_runs(pid):
+        return -38
+    _killers[0](pid, signum)
 
 @allow(primitive_api) # a pid
 pub fn program_provider_runs(pid: u64) -> bool:
@@ -63,5 +105,6 @@ pub fn program_provider_turn() -> u64:
 pub fn program_provider_last_status() -> i64:
     _last_status
 
-export program_provider_install, program_provider_launch, program_provider_has_programs
-export program_provider_runs, program_provider_turn, program_provider_last_status
+export program_provider_install, program_provider_install_host, program_provider_reset
+export program_provider_launch, program_provider_launch_with_args, program_provider_kill
+export program_provider_has_programs, program_provider_runs, program_provider_turn, program_provider_last_status

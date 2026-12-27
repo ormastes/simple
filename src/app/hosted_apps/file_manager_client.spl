@@ -2,7 +2,8 @@
 #
 # Replaces the legacy unimplemented stub with a real Pure-Simple adaptive
 # list/detail File Manager client using keyed tabs, Find, adaptive_pair,
-# and monotonic model revisions.
+# and monotonic model revisions, plus `file_manager_remote_main()` for
+# Host WM launcher sessions backed by real workspace directory entries.
 
 use common.ui.widget.{WidgetNode, UITree, UIEvent}
 use common.ui.builder.{
@@ -11,6 +12,8 @@ use common.ui.builder.{
 }
 use common.ui.profile.{LayoutProfile, compute_profile}
 use common.ui.viewport.{new_viewport}
+use std.nogc_sync_mut.io.env_ops.{cwd}
+use std.nogc_sync_mut.io.dir_ops.{dir_list, is_dir}
 use std.nogc_sync_mut.ui.session.{UISession}
 
 @allow(primitive_api)  # reason: monotonic model revision and detail-open flag for hosted file manager
@@ -109,8 +112,40 @@ pub fn create_file_manager_session() -> (UISession, FileManagerModel):
     session.set_active_backend_with_size("gui", 960, 600)
     (session, model)
 
+@allow(primitive_api)  # reason: POSIX process exit status matching main() entrypoint contract
+pub fn file_manager_remote_main() -> i64:
+    val start_dir = cwd()
+    val eff_dir = if start_dir != "": start_dir else: "/workspace"
+    var live_entries: [text] = []
+    if is_dir(eff_dir):
+        val raw = dir_list(eff_dir)
+        for name in raw:
+            if not name.starts_with(".") and live_entries.len() < 24:
+                val full = if eff_dir == "/": "/" + name else: eff_dir + "/" + name
+                live_entries.push(if is_dir(full): name + "/" else: name)
+    var model = if live_entries.len() > 0:
+        FileManagerModel(
+            cwd: eff_dir,
+            entries: live_entries,
+            selected_entry: live_entries[0],
+            filter_query: "",
+            detail_open: true,
+            model_revision: 1
+        )
+    else:
+        default_file_manager_model()
+    var session = UISession.new(build_file_manager_tree(model))
+    session.set_active_backend_with_size("gui", 960, 600)
+    val first_sel = model.selected_entry
+    model = apply_file_manager_action(model, "fm.select:{first_sel}")
+    session.update_tree(build_file_manager_tree(model))
+    session.dispatch(UIEvent.Action("fm.select:{first_sel}"))
+    0
+
 fn main() -> i64:
-    val (mut session, mut model) = create_file_manager_session()
+    val created = create_file_manager_session()
+    var session = created.0
+    var model = created.1
     model = apply_file_manager_action(model, "fm.select:notes.txt")
     session.update_tree(build_file_manager_tree(model))
     session.dispatch(UIEvent.Action("fm.select:notes.txt"))
