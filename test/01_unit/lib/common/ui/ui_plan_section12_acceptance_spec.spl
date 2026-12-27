@@ -1,0 +1,1041 @@
+# Simple UI Cross-Platform Plan — Section 12 Acceptance & Deterministic Soak Suite
+#
+# Covers every deterministic Section 12 test ID in:
+# doc/03_plan/ui/simple_ui_across_terminals_desktop_mobile_simpleos_2026-12-27.md
+#
+# Test IDs exercised here:
+#   - L01: Widths 599/600, 839/840, 959/960; heights 479/480, 899/900;
+#          resize without rotation; scales 100%, 125%, 150%, 200%, 262.5% (420 dpi -> 457 dp);
+#          measured layout rectangles, hit points just inside/outside, and navigation kind.
+#   - L02: Terminal 40x12, 79/80/159/160 cols and 23/24/39/40 rows with Hangul ("서울"),
+#          wide emoji, RTL, mono and 16-color styling; independent col/row classification
+#          and unbroken UTF-8 clusters / reachable commands.
+#   - S01: Two sessions with identical local IDs ("root", "save"); 100x TUI -> GUI -> TUI
+#          presentation switches; injected missing display, IME composition cancel,
+#          first-present failure rollback, stale generation callback rejection,
+#          terminal cleanup, and scoped widget reclamation (count_scoped_widgets == 0).
+#   - H01: Header collapse thresholds at -1/exact/+1 (737/738/739, 545/546/547,
+#          337/338/339, 257/258/259), left and right host reservations, RTL, 50 tabs,
+#          and zero drag/widget intersections (verify_chrome_layout_invariants).
+#   - H02: Focused Find text selection & Hangul composition, tab reorder drag,
+#          disabled button press, Close drag-away cancel, and capture Escape cancel.
+#   - T01: Cycle all 9 built-in themes + harbor_dark, preview & cancel without mutating
+#          committed theme, reject alias cycles & oversized/traversal install candidates,
+#          and reject stale revisions.
+#   - P01: Deterministic soak — 1,000 surface/scoped-widget create+close cycles,
+#          100 theme switches, and 1,000-event high-rate pointer motion burst with
+#          interleaved discrete actions (zero lost discrete events, zero growing live
+#          scoped widget count after quiescence, bounded persistence coalescing).
+
+use std.spec.{describe, it, expect}
+use common.ui.viewport.{new_viewport}
+use common.ui.profile.{
+    SizeClass, Orientation,
+    compute_profile
+}
+use common.ui.form_factor.{compute_form_factor}
+use common.ui.adaptive_scaffold.{
+    NavItem,
+    ADAPTIVE_NAV_RAIL_WIDTH,
+    ADAPTIVE_NAV_SIDEBAR_WIDTH,
+    ADAPTIVE_LIST_MIN_WIDTH,
+    ADAPTIVE_DETAIL_MIN_WIDTH,
+    resolve_adaptive_layout,
+    adaptive_workspace_scaffold
+}
+use common.ui.mobile_a2ui_host.{
+    mobile_a2ui_adapt_form_factor,
+    mobile_a2ui_select_nav_pattern
+}
+use common.ui.embedded_runtime.{MobilePlatformTarget, MobileGuiBackendKind}
+use common.ui.android.types.{AndroidDisplayMetrics}
+use common.ui.android.insets.{
+    density_to_scale_permille,
+    physical_to_logical_permille,
+    logical_to_physical_edge_permille,
+    physical_hit_to_logical_permille,
+    android_form_factor
+}
+use std.gc_async_mut.ui.android_vulkan_host.{AndroidVulkanGuiHost}
+use common.ui.layout.{
+    compute_pixel_layout,
+    compute_layout,
+    compute_layout_for_profile,
+    find_rect
+}
+use common.layout.constraint_space.{ui_constraint_space_pixels}
+use common.ui.widget.{
+    WidgetNode, WidgetRect, UITree, UIState, UIEvent,
+    make_scoped_widget_handle,
+    register_scoped_widget,
+    count_scoped_widgets,
+    release_scoped_widgets
+}
+use common.ui.widget_hit.{
+    widget_hit_test,
+    widget_dispatch_click,
+    widget_dispatch_composition_update,
+    widget_dispatch_composition_commit,
+    widget_select_all,
+    widget_selected_text
+}
+use common.ui.builder.{
+    column, row, label, button, text_field,
+    with_width, with_height,
+    TabItem, keyed_tabs, keyed_tabs_reorder, keyed_tabs_close
+}
+use std.nogc_sync_mut.ui.session.{UISession, PresentationTargetCapability}
+use common.ui.chrome_layout.{
+    WindowFrameMode,
+    ChromeStyle,
+    HeaderSlot,
+    HeaderItem,
+    HeaderSpec,
+    PlacedHeaderItem,
+    chrome_primary_drag_rect,
+    default_host_chrome_reservations,
+    notes_pilot_header_spec,
+    compute_chrome_layout,
+    chrome_hit_test,
+    verify_chrome_layout_invariants
+}
+use common.ui.window_scene.{
+    wm_arbitrate_pointer_press,
+    wm_arbitrate_pointer_move,
+    wm_arbitrate_pointer_release,
+    wm_cancel_pointer_capture
+}
+use common.ui.theme_manager.{ThemeManager}
+use std.nogc_sync_mut.ui.theme_package.{
+    list_registered_theme_ids,
+    validate_theme_package_id,
+    validate_theme_aliases_acyclic,
+    validate_theme_install_candidate,
+    load_theme_package,
+    theme_package_render_snapshot
+}
+use common.ui.tui_theme_css.{
+    TuiColorMode,
+    tui_theme_palette,
+    tui_cell_style,
+    studio_icon_tui_badge_v2
+}
+use common.ui.bounded_event_queue.{BoundedUiEventQueue}
+use app.ui.tui.screen.{Screen}
+use app.ui.render.tui_widgets.{render_tui_tree}
+use std.common.encoding.utf8.{text_codepoints}
+
+fn _sec12_nav_items() -> [NavItem]:
+    [
+        NavItem(id: "nav_notes", label: "Notes", icon: "notes", action: "nav.notes"),
+        NavItem(id: "nav_find", label: "Find", icon: "search", action: "nav.find"),
+        NavItem(id: "nav_settings", label: "Settings", icon: "settings", action: "nav.settings")
+    ]
+
+fn _rect_contains_pt(r: WidgetRect, px: i32, py: i32) -> bool:
+    px >= r.x and px < r.x + r.w and py >= r.y and py < r.y + r.h
+
+fn _placed_mode(items: [PlacedHeaderItem], id: text) -> text:
+    for item in items:
+        if item.id == id:
+            return item.mode.to_wire()
+    "absent"
+
+fn _placed_x(items: [PlacedHeaderItem], id: text) -> i32:
+    for item in items:
+        if item.id == id:
+            return item.rect.x
+    -1
+
+fn _has_codepoint(cps: [i64], target: i64) -> bool:
+    for cp in cps:
+        if cp == target:
+            return true
+    false
+
+# =========================================================================
+# L01: GUI Breakpoints, Non-Rotational Resize, Multi-DPI Scales & Hit Maps
+# =========================================================================
+
+describe "Section 12 L01 — Breakpoints, non-rotational resize, fractional scales, and hit points":
+    it "verifies width boundaries 599/600, 839/840, 959/960 with measured rects, inside/outside hits, and nav kind":
+        # 599x600: Compact width (< 600) -> bottom on touch, menu on pointer desktop, single pane
+        val ff_599_touch = compute_form_factor(new_viewport(599, 600, "gui"), "android", true)
+        expect(ff_599_touch.layout.horizontal).to_equal(SizeClass.Compact)
+        expect(ff_599_touch.layout.vertical).to_equal(SizeClass.Regular)
+        val dec_599_touch = resolve_adaptive_layout(ff_599_touch, true, true)
+        expect(dec_599_touch.nav_pattern).to_equal("bottom")
+        expect(dec_599_touch.two_pane).to_equal(false)
+        expect(mobile_a2ui_select_nav_pattern(ff_599_touch)).to_equal("bottom")
+
+        val ff_599_ptr = compute_form_factor(new_viewport(599, 600, "gui"), "linux", false)
+        val dec_599_ptr = resolve_adaptive_layout(ff_599_ptr, true, true)
+        expect(dec_599_ptr.nav_pattern).to_equal("menu")
+        expect(dec_599_ptr.two_pane).to_equal(false)
+
+        # 600x600: Regular width (600..839) -> 72u rail, single pane
+        val ff_600 = compute_form_factor(new_viewport(600, 600, "gui"), "linux", false)
+        expect(ff_600.layout.horizontal).to_equal(SizeClass.Regular)
+        val dec_600 = resolve_adaptive_layout(ff_600, true, true)
+        expect(dec_600.nav_pattern).to_equal("rail")
+        expect(dec_600.nav_width).to_equal(ADAPTIVE_NAV_RAIL_WIDTH)
+        expect(dec_600.two_pane).to_equal(false)
+
+        # 839x600: still Regular width -> 72u rail, single pane
+        val ff_839 = compute_form_factor(new_viewport(839, 600, "gui"), "linux", false)
+        expect(ff_839.layout.horizontal).to_equal(SizeClass.Regular)
+        val dec_839 = resolve_adaptive_layout(ff_839, true, true)
+        expect(dec_839.nav_pattern).to_equal("rail")
+        expect(dec_839.two_pane).to_equal(false)
+        val ws_839 = adaptive_workspace_scaffold(
+            "l01_w839", _sec12_nav_items(),
+            button("l01_list_839", "List", "note.list"),
+            button("l01_det_839", "Detail", "note.detail"),
+            ff_839, true
+        )
+        val rects_839 = compute_pixel_layout(ws_839, 0, 0, 839, 600)
+        expect(find_rect(rects_839, "l01_list_839").is_none()).to_equal(true)
+        expect(find_rect(rects_839, "l01_det_839").is_some()).to_equal(true)
+
+        # 840x600: Expanded width (840..959) -> 72u rail + 768u two-pane split
+        val ff_840 = compute_form_factor(new_viewport(840, 600, "gui"), "linux", false)
+        expect(ff_840.layout.horizontal).to_equal(SizeClass.Expanded)
+        val dec_840 = resolve_adaptive_layout(ff_840, true, true)
+        expect(dec_840.nav_pattern).to_equal("rail")
+        expect(dec_840.nav_width).to_equal(72)
+        expect(dec_840.content_width).to_equal(768)
+        expect(dec_840.two_pane).to_equal(true)
+        val ws_840 = adaptive_workspace_scaffold(
+            "l01_w840", _sec12_nav_items(),
+            button("l01_list_840", "List", "note.list"),
+            button("l01_det_840", "Detail", "note.detail"),
+            ff_840, true
+        )
+        val rects_840 = compute_pixel_layout(ws_840, 0, 0, 840, 600)
+        val rail_840_opt = find_rect(rects_840, "l01_w840_nav_rail")
+        val list_840_opt = find_rect(rects_840, "l01_list_840")
+        val det_840_opt = find_rect(rects_840, "l01_det_840")
+        expect(rail_840_opt.is_some()).to_equal(true)
+        expect(list_840_opt.is_some()).to_equal(true)
+        expect(det_840_opt.is_some()).to_equal(true)
+        if val Some(rail_r) = rail_840_opt:
+            # Outer row panel reserves a 1-unit border inset on every host
+            expect(rail_r.x).to_equal(1)
+            expect(rail_r.y).to_equal(1)
+            expect(rail_r.w).to_equal(72)
+            expect(rail_r.h).to_equal(598)
+            expect(_rect_contains_pt(rail_r, 1, 1)).to_equal(true)
+            expect(_rect_contains_pt(rail_r, 72, 598)).to_equal(true)
+            expect(_rect_contains_pt(rail_r, 73, 10)).to_equal(false)
+            expect(_rect_contains_pt(rail_r, 0, 10)).to_equal(false)
+        if val Some(lr) = list_840_opt:
+            if val Some(dr) = det_840_opt:
+                expect(lr.w >= ADAPTIVE_LIST_MIN_WIDTH).to_equal(true)
+                expect(dr.w >= ADAPTIVE_DETAIL_MIN_WIDTH).to_equal(true)
+                expect(lr.x + lr.w <= dr.x).to_equal(true)
+                # Hit-test inside list, inside gap (outside both), and inside detail
+                val hit_in_list = widget_hit_test(ws_840, 840, 600, lr.x + 1, lr.y + 1)
+                expect(hit_in_list.id).to_equal("l01_list_840")
+                val hit_gap = widget_hit_test(ws_840, 840, 600, lr.x + lr.w, lr.y + 1)
+                expect(hit_gap.id).to_equal("l01_w840_pair")
+                val hit_in_det = widget_hit_test(ws_840, 840, 600, dr.x, dr.y + 1)
+                expect(hit_in_det.id).to_equal("l01_det_840")
+                val hit_outside = widget_hit_test(ws_840, 840, 600, 840, 600)
+                expect(hit_outside.found).to_equal(false)
+
+        # 959x600 vs 960x600: exact transition from 72u rail to 240u sidebar with two panes
+        val ff_959 = compute_form_factor(new_viewport(959, 600, "gui"), "linux", false)
+        val dec_959 = resolve_adaptive_layout(ff_959, true, true)
+        expect(dec_959.nav_pattern).to_equal("rail")
+        expect(dec_959.nav_width).to_equal(72)
+        expect(dec_959.content_width).to_equal(887)
+        expect(dec_959.two_pane).to_equal(true)
+
+        val ff_960 = compute_form_factor(new_viewport(960, 600, "gui"), "linux", false)
+        val dec_960 = resolve_adaptive_layout(ff_960, true, true)
+        expect(dec_960.nav_pattern).to_equal("sidebar")
+        expect(dec_960.nav_width).to_equal(ADAPTIVE_NAV_SIDEBAR_WIDTH)
+        expect(dec_960.content_width).to_equal(720)
+        expect(dec_960.two_pane).to_equal(true)
+
+        val ws_960 = adaptive_workspace_scaffold(
+            "l01_w960", _sec12_nav_items(),
+            button("l01_list_960", "List", "note.list"),
+            button("l01_det_960", "Detail", "note.detail"),
+            ff_960, true
+        )
+        val rects_960 = compute_pixel_layout(ws_960, 0, 0, 960, 600)
+        if val Some(sb_r) = find_rect(rects_960, "l01_w960_nav_sidebar"):
+            expect(sb_r.x).to_equal(1)
+            expect(sb_r.w).to_equal(240)
+            expect(_rect_contains_pt(sb_r, 240, 300)).to_equal(true)
+            expect(_rect_contains_pt(sb_r, 241, 300)).to_equal(false)
+            expect(_rect_contains_pt(sb_r, 0, 300)).to_equal(false)
+
+    it "verifies height boundaries 479/480, 899/900 and live session resize without rotation":
+        # All 4 sizes keep width=960 > height so orientation stays Landscape (except 960x900 still Landscape)
+        val ff_h479 = compute_form_factor(new_viewport(960, 479, "gui"), "linux", false)
+        expect(ff_h479.layout.orientation).to_equal(Orientation.Landscape)
+        expect(ff_h479.layout.vertical).to_equal(SizeClass.Compact)
+        val dec_h479 = resolve_adaptive_layout(ff_h479, true, true)
+        expect(dec_h479.nav_pattern).to_equal("rail")
+        expect(dec_h479.two_pane).to_equal(false)
+
+        val ff_h480 = compute_form_factor(new_viewport(960, 480, "gui"), "linux", false)
+        expect(ff_h480.layout.orientation).to_equal(Orientation.Landscape)
+        expect(ff_h480.layout.vertical).to_equal(SizeClass.Regular)
+        val dec_h480 = resolve_adaptive_layout(ff_h480, true, true)
+        expect(dec_h480.nav_pattern).to_equal("sidebar")
+        expect(dec_h480.two_pane).to_equal(true)
+
+        val ff_h899 = compute_form_factor(new_viewport(960, 899, "gui"), "linux", false)
+        expect(ff_h899.layout.orientation).to_equal(Orientation.Landscape)
+        expect(ff_h899.layout.vertical).to_equal(SizeClass.Regular)
+        val dec_h899 = resolve_adaptive_layout(ff_h899, true, true)
+        expect(dec_h899.nav_pattern).to_equal("sidebar")
+        expect(dec_h899.two_pane).to_equal(true)
+
+        val ff_h900 = compute_form_factor(new_viewport(960, 900, "gui"), "linux", false)
+        expect(ff_h900.layout.orientation).to_equal(Orientation.Landscape)
+        expect(ff_h900.layout.vertical).to_equal(SizeClass.Expanded)
+        val dec_h900 = resolve_adaptive_layout(ff_h900, true, true)
+        expect(dec_h900.nav_pattern).to_equal("sidebar")
+        expect(dec_h900.two_pane).to_equal(true)
+
+        # Live UISession resize sequence that NEVER rotates (always Landscape: w > h)
+        var sess = UISession.new(UITree.new(column("l01_sess_root", [label("l01_lbl", "Notes")])))
+        sess.set_active_backend_with_size("gui", 700, 600)
+        expect(sess.current_profile().orientation).to_equal(Orientation.Landscape)
+        expect(sess.current_profile().horizontal).to_equal(SizeClass.Regular)
+        expect(sess.current_profile().vertical).to_equal(SizeClass.Regular)
+
+        sess.dispatch(UIEvent.Resize(960, 600))
+        expect(sess.current_profile().orientation).to_equal(Orientation.Landscape)
+        expect(sess.current_profile().horizontal).to_equal(SizeClass.Expanded)
+        expect(sess.current_profile().vertical).to_equal(SizeClass.Regular)
+
+        sess.dispatch(UIEvent.Resize(960, 479))
+        expect(sess.current_profile().orientation).to_equal(Orientation.Landscape)
+        expect(sess.current_profile().horizontal).to_equal(SizeClass.Expanded)
+        expect(sess.current_profile().vertical).to_equal(SizeClass.Compact)
+
+        sess.dispatch(UIEvent.Resize(599, 500))
+        expect(sess.current_profile().orientation).to_equal(Orientation.Landscape)
+        expect(sess.current_profile().horizontal).to_equal(SizeClass.Compact)
+        expect(sess.current_profile().vertical).to_equal(SizeClass.Regular)
+
+        sess.dispatch(UIEvent.Resize(1200, 900))
+        expect(sess.current_profile().orientation).to_equal(Orientation.Landscape)
+        expect(sess.current_profile().horizontal).to_equal(SizeClass.Expanded)
+        expect(sess.current_profile().vertical).to_equal(SizeClass.Expanded)
+
+    it "verifies layout rects and inverse hit transforms at 100%, 125%, 150%, 200%, and 262.5% (420 dpi -> 457 dp)":
+        val btn_left = with_width(with_height(button("l01_scale_a", "Notes", "a"), 40), 200)
+        val btn_right = with_width(with_height(button("l01_scale_b", "Draft", "b"), 40), 200)
+        val root = row("l01_scale_root", [btn_left, btn_right])
+        val prof = compute_profile(new_viewport(400, 100, "gui"))
+
+        val scales = [1000, 1250, 1500, 2000, 2625]
+        for sc in scales:
+            val space = ui_constraint_space_pixels(400, 100, sc, 18)
+            val rects = compute_layout_for_profile(root, 0, 0, space, prof)
+            val ra_opt = find_rect(rects, "l01_scale_a")
+            val rb_opt = find_rect(rects, "l01_scale_b")
+            expect(ra_opt.is_some()).to_equal(true)
+            expect(rb_opt.is_some()).to_equal(true)
+            if val Some(ra) = ra_opt:
+                if val Some(rb) = rb_opt:
+                    # Outer row panel has a fixed 1-unit border inset; children span inner height (scaled_h - 2)
+                    val scaled_total_h = (100 * sc) / 1000
+                    val expected_w = (200 * sc) / 1000
+                    val expected_h = scaled_total_h - 2
+                    val b_start_x = 1 + expected_w
+                    expect(ra.x).to_equal(1)
+                    expect(ra.y).to_equal(1)
+                    expect(ra.w).to_equal(expected_w)
+                    expect(ra.h).to_equal(expected_h)
+                    expect(rb.x).to_equal(b_start_x)
+                    expect(rb.w).to_equal(expected_w)
+                    expect(rb.h).to_equal(expected_h)
+                    # Shared boundary at x = 1 + expected_w: last pixel of A is outside B; first pixel of B is outside A
+                    expect(_rect_contains_pt(ra, b_start_x - 1, expected_h)).to_equal(true)
+                    expect(_rect_contains_pt(ra, b_start_x, 1)).to_equal(false)
+                    expect(_rect_contains_pt(rb, b_start_x, 1)).to_equal(true)
+                    expect(_rect_contains_pt(rb, b_start_x - 1, 1)).to_equal(false)
+                    # Inverse hit mapping back to logical coordinates
+                    val (lx_in_a, ly_in_a) = physical_hit_to_logical_permille(b_start_x - 2, expected_h - 1, sc)
+                    expect(lx_in_a < 200).to_equal(true)
+                    expect(ly_in_a < 100).to_equal(true)
+                    val (lx_in_b, _) = physical_hit_to_logical_permille(b_start_x + 4, 10, sc)
+                    expect(lx_in_b >= 200).to_equal(true)
+
+        # 420 dpi (262.5% = 2625 permille) on 1200x2400 physical -> 457 dp Compact everywhere
+        val permille_420 = density_to_scale_permille(420)
+        expect(permille_420).to_equal(2625)
+        val dp_w = physical_to_logical_permille(1200, permille_420)
+        expect(dp_w).to_equal(457)
+        expect(logical_to_physical_edge_permille(dp_w, permille_420, 1200)).to_equal(1200)
+
+        val metrics = AndroidDisplayMetrics(width_px: 1200, height_px: 2400, density_dpi: 420, refresh_hz: 60)
+        val ff_420 = android_form_factor(metrics)
+        expect(ff_420.layout.horizontal).to_equal(SizeClass.Compact)
+        expect(ff_420.layout.width).to_equal(457)
+
+        var vk_host = AndroidVulkanGuiHost.create(true)
+        vk_host.surface_w = 1200
+        vk_host.surface_h = 2400
+        vk_host._recompute_safe_viewport()
+        vk_host.set_display_metrics(metrics)
+        val (host_lw, _) = vk_host.logical_viewport_size()
+        expect(host_lw).to_equal(457)
+
+        val dp_h = physical_to_logical_permille(2400, permille_420)
+        expect(dp_h).to_equal(914)
+        val a2ui_420 = mobile_a2ui_adapt_form_factor(
+            MobilePlatformTarget.Android, MobileGuiBackendKind.PureSimpleVulkan, dp_w, dp_h, permille_420
+        )
+        expect(a2ui_420.nav_pattern).to_equal("bottom")
+        expect(a2ui_420.two_pane).to_equal(false)
+
+# =========================================================================
+# L02: Terminal Breakpoints, Multilingual Clusters, Mono & 16-Color Styling
+# =========================================================================
+
+describe "Section 12 L02 — Terminal col/row breakpoints, Hangul/emoji/RTL clusters, and mono/16-color TUI":
+    it "classifies 40x12, 79/80/159/160 cols, and 23/24/39/40 rows independently on both axes":
+        val p_40_12 = compute_profile(new_viewport(40, 12, "tui"))
+        expect(p_40_12.horizontal).to_equal(SizeClass.Compact)
+        expect(p_40_12.vertical).to_equal(SizeClass.Compact)
+
+        expect(compute_profile(new_viewport(79, 23, "tui")).horizontal).to_equal(SizeClass.Compact)
+        expect(compute_profile(new_viewport(79, 23, "tui")).vertical).to_equal(SizeClass.Compact)
+        expect(compute_profile(new_viewport(80, 24, "tui")).horizontal).to_equal(SizeClass.Regular)
+        expect(compute_profile(new_viewport(80, 24, "tui")).vertical).to_equal(SizeClass.Regular)
+        expect(compute_profile(new_viewport(159, 39, "tui")).horizontal).to_equal(SizeClass.Regular)
+        expect(compute_profile(new_viewport(159, 39, "tui")).vertical).to_equal(SizeClass.Regular)
+        expect(compute_profile(new_viewport(160, 40, "tui")).horizontal).to_equal(SizeClass.Expanded)
+        expect(compute_profile(new_viewport(160, 40, "tui")).vertical).to_equal(SizeClass.Expanded)
+
+        # Asymmetric independence: 79x40 = Compact cols x Expanded rows; 160x23 = Expanded cols x Compact rows
+        val p_79_40 = compute_profile(new_viewport(79, 40, "tui"))
+        expect(p_79_40.horizontal).to_equal(SizeClass.Compact)
+        expect(p_79_40.vertical).to_equal(SizeClass.Expanded)
+
+        val p_160_23 = compute_profile(new_viewport(160, 23, "tui"))
+        expect(p_160_23.horizontal).to_equal(SizeClass.Expanded)
+        expect(p_160_23.vertical).to_equal(SizeClass.Compact)
+
+    it "renders Hangul ('서울'), wide emoji, and RTL across 40x12..160x40 with unbroken clusters and mono/16-color styles":
+        val tui_root = column("l02_root", [
+            label("l02_hdr", "서울 메모 📝 مرحبا"),
+            text_field("l02_find", "서울", "Find"),
+            row("l02_cmds", [
+                button("l02_new", "New", "note.new"),
+                button("l02_save", "Save", "note.save")
+            ])
+        ])
+        var state = UIState.new(UITree.new(tui_root).with_theme("mono"))
+        state.focused_id = "l02_find"
+
+        val dims = [(40, 12), (79, 23), (80, 24), (159, 39), (160, 40)]
+        for (cols, rows) in dims:
+            val rects = compute_layout(tui_root, 0, 0, cols, rows)
+            expect(find_rect(rects, "l02_find").is_some()).to_equal(true)
+            expect(find_rect(rects, "l02_new").is_some()).to_equal(true)
+            expect(find_rect(rects, "l02_save").is_some()).to_equal(true)
+            for r in rects:
+                expect(r.x >= 0).to_equal(true)
+                expect(r.y >= 0).to_equal(true)
+                expect(r.x + r.w <= cols).to_equal(true)
+                expect(r.y + r.h <= rows).to_equal(true)
+
+            var screen = Screen.new(cols, rows)
+            screen = render_tui_tree(screen, tui_root, rects, state)
+            screen = screen.put_text(0, 0, "서울 📝 مرحبا")
+            # Also clip right at tight boundary on row 1 to prove no UTF-8 codepoint tearing
+            screen = screen.put_text(1, cols - 3, "서울📝مرحبا")
+
+            for line in screen.buffer:
+                val cps = text_codepoints(line)
+                # Zero U+FFFD replacement characters (65533) -> no broken UTF-8 bytes
+                expect(_has_codepoint(cps, 65533)).to_equal(false)
+
+            val row0_cps = text_codepoints(screen.buffer[0])
+            # '서' = U+C11C (49436), '울' = U+C6B8 (50872), '📝' = U+1F4DD (128221), 'م' = U+0645 (1605)
+            expect(_has_codepoint(row0_cps, 49436)).to_equal(true)
+            expect(_has_codepoint(row0_cps, 50872)).to_equal(true)
+            expect(_has_codepoint(row0_cps, 128221)).to_equal(true)
+            expect(_has_codepoint(row0_cps, 1605)).to_equal(true)
+
+        # Mono & 16-color cell style projection (no truecolor 38;2 / 48;2 leakage)
+        val mono_pal = tui_theme_palette("mono")
+        expect(mono_pal.allow_terminal_animation).to_equal(false)
+        val mono_cell = tui_cell_style(mono_pal.fg_rgb, mono_pal.bg_rgb, TuiColorMode.Mono)
+        expect(mono_cell.fg_sgr).to_equal("97")
+        expect(mono_cell.bg_sgr).to_equal("40")
+        expect(mono_cell.ansi_prefix.contains("38;2;")).to_equal(false)
+
+        val liq_pal = tui_theme_palette("liquid_dark")
+        val ansi16_cell = tui_cell_style(liq_pal.accent_rgb, liq_pal.bg_rgb, TuiColorMode.Ansi16)
+        expect(ansi16_cell.ansi_prefix.contains("38;2;")).to_equal(false)
+        expect(ansi16_cell.ansi_prefix.contains("38;5;")).to_equal(false)
+
+        val badge_mono = studio_icon_tui_badge_v2("editor", "mono", TuiColorMode.Mono)
+        val badge_16 = studio_icon_tui_badge_v2("editor", "liquid_dark", TuiColorMode.Ansi16)
+        expect(badge_mono.contains("38;2;")).to_equal(false)
+        expect(badge_16.contains("38;2;")).to_equal(false)
+
+# =========================================================================
+# S01: Scoped Store Isolation & 100x Live TUI <-> GUI Presentation Switch
+# =========================================================================
+
+describe "Section 12 S01 — Session isolation, 100x TUI->GUI->TUI switch, fault injection, and reclamation":
+    it "isolates identical local IDs ('root', 'save') across two sessions and reclaims scoped widgets to 0":
+        var sess_a = UISession.new(UITree.new(column("s01_init_a", [label("s01_la", "A")])))
+        var sess_b = UISession.new(UITree.new(column("s01_init_b", [label("s01_lb", "B")])))
+
+        val surf_a = sess_a.open_surface("notes_doc", UITree.new(column("s01_sa", [label("s01_sla", "Doc A")])))
+        val surf_b = sess_b.open_surface("notes_doc", UITree.new(column("s01_sb", [label("s01_slb", "Doc B")])))
+
+        val ha_root = make_scoped_widget_handle(sess_a.draw_ir_session_nonce, "notes_doc", "root", 1)
+        val ha_save = make_scoped_widget_handle(sess_a.draw_ir_session_nonce, "notes_doc", "save", 1)
+        val hb_root = make_scoped_widget_handle(sess_b.draw_ir_session_nonce, "notes_doc", "root", 1)
+        val hb_save = make_scoped_widget_handle(sess_b.draw_ir_session_nonce, "notes_doc", "save", 1)
+
+        var wa_root = register_scoped_widget(ha_root, "panel")
+        wa_root = wa_root.set_prop("draft", "서울 노트 A")
+        var wa_save = register_scoped_widget(ha_save, "button")
+        wa_save = wa_save.set_prop("action", "save.alpha")
+
+        var wb_root = register_scoped_widget(hb_root, "panel")
+        wb_root = wb_root.set_prop("draft", "부산 노트 B")
+        var wb_save = register_scoped_widget(hb_save, "button")
+        wb_save = wb_save.set_prop("action", "save.beta")
+
+        expect(wa_root.get_prop("draft")).to_equal("서울 노트 A")
+        expect(wb_root.get_prop("draft")).to_equal("부산 노트 B")
+        expect(wa_save.get_prop("action")).to_equal("save.alpha")
+        expect(wb_save.get_prop("action")).to_equal("save.beta")
+        expect(count_scoped_widgets(sess_a.draw_ir_session_nonce, "notes_doc")).to_equal(2)
+        expect(count_scoped_widgets(sess_b.draw_ir_session_nonce, "notes_doc")).to_equal(2)
+
+        # Closing surface A reclaims ONLY session A's widgets; session B stays intact
+        expect(sess_a.close_surface(surf_a)).to_equal(true)
+        expect(sess_a.close_surface(surf_a)).to_equal(false)
+        expect(count_scoped_widgets(sess_a.draw_ir_session_nonce, "notes_doc")).to_equal(0)
+        expect(count_scoped_widgets(sess_b.draw_ir_session_nonce, "notes_doc")).to_equal(2)
+        expect(wb_root.get_prop("draft")).to_equal("부산 노트 B")
+
+        expect(sess_b.close_surface(surf_b)).to_equal(true)
+        expect(count_scoped_widgets(sess_b.draw_ir_session_nonce, "notes_doc")).to_equal(0)
+
+    it "executes 100 full TUI -> GUI -> TUI switches with missing display, IME cancel, rollback, and stale callback rejection":
+        var tabs_node = keyed_tabs("s01_tabs", [
+            TabItem(key: "doc-seoul", label: "서울", closable: true, dirty: true),
+            TabItem(key: "doc-draft", label: "Draft", closable: true, dirty: false)
+        ], "doc-seoul")
+        tabs_node = tabs_node.set_prop("scroll_anchor_id", "para-12")
+        tabs_node = tabs_node.set_prop("undo_depth", "4")
+        val find_node = text_field("s01_find", "서울 메모", "Find")
+        val save_btn = button("s01_save", "Save", "note.save")
+        val root = column("s01_sw_root", [tabs_node, find_node, save_btn])
+
+        var sess = UISession.new(UITree.new(root))
+        sess.set_active_backend_with_size("tui", 80, 24)
+        sess.state.focused_id = "s01_find"
+        expect(sess.terminal_modes_active).to_equal(true)
+
+        # 1. Inject missing display before disturbing active TUI host
+        val missing_display = PresentationTargetCapability(
+            backend: "gui", available: false, reason: "NoDisplay", width: 1280, height: 720, software_fallback: false
+        )
+        val r_missing = sess.switch_presentation(missing_display, true)
+        expect(r_missing.committed).to_equal(false)
+        expect(r_missing.reason).to_equal("NoDisplay")
+        expect(sess.active_backend()).to_equal("tui")
+        expect(sess.terminal_modes_active).to_equal(true)
+        expect(sess.presentation_generation).to_equal(1)
+
+        # 2. Inject active Hangul IME preedit + first-present failure -> must cancel preedit & roll back cleanly
+        sess.dispatch(UIEvent.CompositionUpdate("한"))
+        expect(sess.ime_preedit_active).to_equal(true)
+        val gui_target = PresentationTargetCapability(
+            backend: "gui", available: true, reason: "", width: 1280, height: 720, software_fallback: false
+        )
+        val r_fail = sess.switch_presentation(gui_target, false)
+        expect(r_fail.committed).to_equal(false)
+        expect(r_fail.rollback_performed).to_equal(true)
+        expect(r_fail.ime_cancelled).to_equal(true)
+        expect(sess.ime_preedit_active).to_equal(false)
+        expect(sess.ime_preedit_text).to_equal("")
+        expect(sess.active_backend()).to_equal("tui")
+        expect(sess.viewport_width()).to_equal(80)
+        expect(sess.viewport_height()).to_equal(24)
+        expect(sess.terminal_modes_active).to_equal(true)
+        expect(sess.presentation_generation).to_equal(1)
+        # Provisional preedit "한" was NEVER committed into field value
+        if val Some(fn_after_fail) = sess.current_tree().find_widget("s01_find"):
+            expect(fn_after_fail.get_prop("value")).to_equal("서울 메모")
+
+        # 3. 100 full TUI -> GUI -> TUI round-trip cycles (200 transitions)
+        val tui_target = PresentationTargetCapability(
+            backend: "tui", available: true, reason: "", width: 100, height: 30, software_fallback: false
+        )
+        var cycle: i32 = 0
+        while cycle < 100:
+            val gen_before = sess.presentation_generation
+            sess.dispatch(UIEvent.CompositionUpdate("글"))
+            val to_gui = sess.switch_presentation(gui_target, true)
+            expect(to_gui.committed).to_equal(true)
+            expect(to_gui.ime_cancelled).to_equal(true)
+            expect(to_gui.terminal_restored).to_equal(true)
+            expect(sess.terminal_modes_active).to_equal(false)
+            expect(sess.viewport_width()).to_equal(1280)
+            expect(sess.viewport_height()).to_equal(720)
+            expect(sess.accept_generation_callback(gen_before)).to_equal(false)
+            expect(sess.accept_generation_callback(to_gui.generation)).to_equal(true)
+
+            val to_tui = sess.switch_presentation(tui_target, true)
+            expect(to_tui.committed).to_equal(true)
+            expect(sess.terminal_modes_active).to_equal(true)
+            expect(sess.viewport_width()).to_equal(100)
+            expect(sess.viewport_height()).to_equal(30)
+            expect(sess.accept_generation_callback(to_gui.generation)).to_equal(false)
+            expect(sess.accept_generation_callback(to_tui.generation)).to_equal(true)
+            cycle = cycle + 1
+
+        expect(sess.presentation_generation).to_equal(201)
+        expect(sess.focused_widget()).to_equal("s01_find")
+        if val Some(final_find) = sess.current_tree().find_widget("s01_find"):
+            expect(final_find.get_prop("value")).to_equal("서울 메모")
+        if val Some(final_tabs) = sess.current_tree().find_widget("s01_tabs"):
+            expect(final_tabs.get_prop("active_tab_key")).to_equal("doc-seoul")
+            expect(final_tabs.get_prop("scroll_anchor_id")).to_equal("para-12")
+            expect(final_tabs.get_prop("undo_depth")).to_equal("4")
+
+# =========================================================================
+# H01 & H02: Title-Bar Collapse Triplets, Reservations, RTL, 50 Tabs & Hits
+# =========================================================================
+
+describe "Section 12 H01 & H02 — Exact header collapse triplets, reservations, RTL, 50 tabs, and interaction arbitration":
+    it "H01: verifies all four threshold triplets (-1/exact/+1: 737/738/739, 545/546/547, 337/338/339, 257/258/259) with zero overlap":
+        val spec = notes_pilot_header_spec(false, false, "windows", false)
+        val res = default_host_chrome_reservations(0, 138, 38, true, true)
+
+        # 737 (-1) vs 738 (exact) vs 739 (+1)
+        for w in [738, 739]:
+            val lay = compute_chrome_layout(w, 600, WindowFrameMode.Integrated, ChromeStyle.Host, spec, res)
+            expect(lay.controls_in_client_row).to_equal(false)
+            expect(_placed_mode(lay.placed_items, "docs")).to_equal("full")
+            expect(_placed_mode(lay.placed_items, "find")).to_equal("full")
+            expect(_placed_mode(lay.placed_items, "new")).to_equal("full")
+            expect(chrome_primary_drag_rect(lay).width >= 64).to_equal(true)
+            expect(verify_chrome_layout_invariants(lay).len()).to_equal(0)
+
+        for w in [737, 547, 546]:
+            val lay = compute_chrome_layout(w, 600, WindowFrameMode.Integrated, ChromeStyle.Host, spec, res)
+            expect(lay.controls_in_client_row).to_equal(false)
+            expect(_placed_mode(lay.placed_items, "docs")).to_equal("full")
+            expect(_placed_mode(lay.placed_items, "find")).to_equal("compact_button")
+            expect(_placed_mode(lay.placed_items, "new")).to_equal("full")
+            expect(chrome_primary_drag_rect(lay).width >= 64).to_equal(true)
+            expect(verify_chrome_layout_invariants(lay).len()).to_equal(0)
+
+        for w in [545, 339, 338]:
+            val lay = compute_chrome_layout(w, 600, WindowFrameMode.Integrated, ChromeStyle.Host, spec, res)
+            expect(lay.controls_in_client_row).to_equal(false)
+            expect(_placed_mode(lay.placed_items, "docs")).to_equal("picker")
+            expect(_placed_mode(lay.placed_items, "find")).to_equal("compact_button")
+            expect(_placed_mode(lay.placed_items, "new")).to_equal("full")
+            expect(chrome_primary_drag_rect(lay).width >= 64).to_equal(true)
+            expect(verify_chrome_layout_invariants(lay).len()).to_equal(0)
+
+        for w in [337, 259, 258]:
+            val lay = compute_chrome_layout(w, 600, WindowFrameMode.Integrated, ChromeStyle.Host, spec, res)
+            expect(lay.controls_in_client_row).to_equal(false)
+            expect(_placed_mode(lay.placed_items, "more")).to_equal("overflow")
+            expect(lay.overflow_item_ids.len()).to_equal(3)
+            expect(chrome_primary_drag_rect(lay).width >= 64).to_equal(true)
+            expect(verify_chrome_layout_invariants(lay).len()).to_equal(0)
+
+        val lay_257 = compute_chrome_layout(257, 600, WindowFrameMode.Integrated, ChromeStyle.Host, spec, res)
+        expect(lay_257.controls_in_client_row).to_equal(true)
+        expect(lay_257.client_toolbar_rect.height > 0).to_equal(true)
+        expect(verify_chrome_layout_invariants(lay_257).len()).to_equal(0)
+
+    it "H01: verifies left and right host reservations, RTL mirroring after physical exclusions, and 50 keyed tabs":
+        # Left macOS reservation (80, 0), right Windows reservation (0, 138), and dual reservation (80, 138)
+        val spec_ltr = notes_pilot_header_spec(false, false, "macos", false)
+        val lay_left = compute_chrome_layout(900, 600, WindowFrameMode.Integrated, ChromeStyle.Host, spec_ltr, default_host_chrome_reservations(80, 0, 38, true, true))
+        expect(lay_left.left_exclusion.x).to_equal(0)
+        expect(lay_left.left_exclusion.width).to_equal(80)
+        expect(_placed_x(lay_left.placed_items, "docs") >= 88).to_equal(true)
+        expect(verify_chrome_layout_invariants(lay_left).len()).to_equal(0)
+
+        val lay_dual = compute_chrome_layout(960, 600, WindowFrameMode.Integrated, ChromeStyle.Host, spec_ltr, default_host_chrome_reservations(80, 138, 38, true, true))
+        expect(lay_dual.left_exclusion.width).to_equal(80)
+        expect(lay_dual.right_exclusion.width).to_equal(138)
+        expect(lay_dual.right_exclusion.x).to_equal(960 - 138)
+        expect(verify_chrome_layout_invariants(lay_dual).len()).to_equal(0)
+
+        # RTL mirrors logical widgets inside [band_left, band_right) while keeping physical exclusions fixed
+        val spec_rtl = notes_pilot_header_spec(false, true, "macos", false)
+        val lay_rtl = compute_chrome_layout(900, 600, WindowFrameMode.Integrated, ChromeStyle.Host, spec_rtl, default_host_chrome_reservations(80, 138, 38, true, true))
+        expect(lay_rtl.left_exclusion.x).to_equal(0)
+        expect(lay_rtl.left_exclusion.width).to_equal(80)
+        expect(lay_rtl.right_exclusion.x).to_equal(900 - 138)
+        expect(_placed_x(lay_rtl.placed_items, "docs") > _placed_x(lay_rtl.placed_items, "find")).to_equal(true)
+        expect(_placed_x(lay_rtl.placed_items, "find") > _placed_x(lay_rtl.placed_items, "new")).to_equal(true)
+        expect(verify_chrome_layout_invariants(lay_rtl).len()).to_equal(0)
+
+        # 50 keyed tabs: immutable key preservation + deterministic collapse to Document picker at 1280px
+        var tabs50: [TabItem] = []
+        var ti: i32 = 0
+        while ti < 50:
+            tabs50.push(TabItem(key: "doc-{ti}", label: "Note {ti}", closable: true, dirty: (ti % 2 == 0)))
+            ti = ti + 1
+        expect(tabs50.len()).to_equal(50)
+        val reordered50 = keyed_tabs_reorder(tabs50, 0, 49)
+        expect(reordered50[49].key).to_equal("doc-0")
+        expect(reordered50[0].key).to_equal("doc-1")
+        val kt50 = keyed_tabs("h01_tabs50", reordered50, "doc-25")
+        expect(kt50.get_prop("active_tab_key")).to_equal("doc-25")
+        val (after_close50, active_after50) = keyed_tabs_close(reordered50, "doc-25", "doc-0")
+        expect(after_close50.len()).to_equal(49)
+        expect(active_after50).to_equal("doc-25")
+
+        val spec50 = HeaderSpec(
+            title: "Notes (50 tabs)",
+            items: [
+                HeaderItem(
+                    id: "docs50",
+                    slot: HeaderSlot.DocumentTabs,
+                    label: "50 Open Notes",
+                    action: "tabs.switch",
+                    preferred_width: 50 * 96,
+                    min_width: 40,
+                    compact_width: 40,
+                    priority: 90,
+                    collapsible: true,
+                    interactive: true,
+                    disabled: false,
+                    focused: false,
+                    aria_label: "50 document tabs"
+                ),
+                HeaderItem(
+                    id: "find",
+                    slot: HeaderSlot.FlexibleField,
+                    label: "Find",
+                    action: "find.focus",
+                    preferred_width: 224,
+                    min_width: 32,
+                    compact_width: 32,
+                    priority: 70,
+                    collapsible: true,
+                    interactive: true,
+                    disabled: false,
+                    focused: false,
+                    aria_label: "Find"
+                ),
+                HeaderItem(
+                    id: "new",
+                    slot: HeaderSlot.TrailingAction,
+                    label: "New",
+                    action: "note.new",
+                    preferred_width: 32,
+                    min_width: 32,
+                    compact_width: 32,
+                    priority: 80,
+                    collapsible: true,
+                    interactive: true,
+                    disabled: false,
+                    focused: false,
+                    aria_label: "New note"
+                )
+            ],
+            edge_pad: 8,
+            item_gap: 8,
+            min_drag_width: 64,
+            touch: false,
+            rtl: false,
+            platform: "linux"
+        )
+        val lay50 = compute_chrome_layout(1280, 720, WindowFrameMode.Client, ChromeStyle.Studio, spec50, default_host_chrome_reservations(0, 0, 38, true, true))
+        expect(lay50.caption_buttons.len()).to_equal(3)
+        expect(_placed_mode(lay50.placed_items, "docs50")).to_equal("picker")
+        expect(_placed_mode(lay50.placed_items, "find")).to_equal("compact_button")
+        expect(_placed_mode(lay50.placed_items, "new")).to_equal("full")
+        expect(verify_chrome_layout_invariants(lay50).len()).to_equal(0)
+
+    it "H02: verifies focused Find Hangul composition & text selection, tab reorder, disabled button, and Close drag-away cancel":
+        var spec = notes_pilot_header_spec(false, false, "linux", true)
+        spec.items.push(HeaderItem(
+            id: "share_disabled",
+            slot: HeaderSlot.TrailingAction,
+            label: "Share",
+            action: "note.share",
+            preferred_width: 48,
+            min_width: 32,
+            compact_width: 32,
+            priority: 10,
+            collapsible: true,
+            interactive: true,
+            disabled: true,
+            focused: false,
+            aria_label: "Share disabled"
+        ))
+        val lay = compute_chrome_layout(900, 600, WindowFrameMode.Client, ChromeStyle.Studio, spec, default_host_chrome_reservations(0, 0, 38, true, true))
+        expect(_placed_mode(lay.placed_items, "find")).to_equal("full")
+        expect(verify_chrome_layout_invariants(lay).len()).to_equal(0)
+
+        # Focused Find widget: Hangul IME preedit -> single commit "한글" -> select-all -> pointer selection drag never moves window
+        val find_widget = text_field("h02_find_field", "", "Find")
+        val find_root = column("h02_find_root", [find_widget])
+        val _ = widget_dispatch_click(find_root, 400, 80, 10, 10)
+        widget_dispatch_composition_update("h02_find_field", "한")
+        expect(find_widget.get_prop("value")).to_equal("")
+        widget_dispatch_composition_commit("h02_find_field", "한글")
+        expect(find_widget.get_prop("value")).to_equal("한글")
+        widget_select_all("h02_find_field")
+        expect(widget_selected_text("h02_find_field")).to_equal("한글")
+
+        val find_r = lay.placed_items[1].rect
+        val hit_find = chrome_hit_test(lay, find_r.x + 12, find_r.y + 8)
+        expect(hit_find.kind).to_equal("widget")
+        expect(hit_find.target_id).to_equal("find")
+        val cap_find = wm_arbitrate_pointer_press("seat0", 1, 1, "win_notes", hit_find.kind, hit_find.target_id, find_r.x + 12, find_r.y + 8)
+        val (_, act_find_drag) = wm_arbitrate_pointer_move(cap_find, find_r.x + 120, find_r.y + 8, 6)
+        expect(act_find_drag).to_equal("select_text")
+
+        # Tab drag reorders tab without moving window
+        val tab_r = lay.placed_items[0].rect
+        val hit_tab = chrome_hit_test(lay, tab_r.x + 8, tab_r.y + 8)
+        val cap_tab = wm_arbitrate_pointer_press("seat0", 1, 1, "win_notes", hit_tab.kind, hit_tab.target_id, tab_r.x + 8, tab_r.y + 8)
+        val (cap_tab_m, act_tab_m) = wm_arbitrate_pointer_move(cap_tab, tab_r.x + 48, tab_r.y + 8, 6)
+        expect(act_tab_m).to_equal("reorder_tab")
+        val (_, act_tab_rel) = wm_arbitrate_pointer_release(cap_tab_m, true)
+        expect(act_tab_rel).to_equal("commit_tab_reorder")
+
+        # Disabled Share button consumes press and never moves window
+        val dis_r = lay.placed_items[3].rect
+        val hit_dis = chrome_hit_test(lay, dis_r.x + 4, dis_r.y + 4)
+        expect(hit_dis.kind).to_equal("widget_disabled")
+        val cap_dis = wm_arbitrate_pointer_press("seat0", 1, 1, "win_notes", hit_dis.kind, hit_dis.target_id, dis_r.x + 4, dis_r.y + 4)
+        val (_, act_dis_m) = wm_arbitrate_pointer_move(cap_dis, dis_r.x + 60, dis_r.y + 20, 6)
+        expect(act_dis_m).to_equal("none")
+
+        # Close caption press -> drag away -> release outside cancels without closing or moving window
+        val close_r = lay.caption_buttons[2].hit_rect
+        val hit_close = chrome_hit_test(lay, close_r.x + 4, close_r.y + 4)
+        expect(hit_close.kind).to_equal("caption")
+        expect(hit_close.target_id).to_equal("close")
+        val cap_close = wm_arbitrate_pointer_press("seat0", 1, 1, "win_notes", hit_close.kind, hit_close.target_id, close_r.x + 4, close_r.y + 4)
+        val (cap_close_m, act_close_m) = wm_arbitrate_pointer_move(cap_close, close_r.x - 90, close_r.y + 60, 6)
+        expect(act_close_m != "move_window").to_equal(true)
+        val (_, act_close_rel) = wm_arbitrate_pointer_release(cap_close_m, false)
+        expect(act_close_rel).to_equal("cancel")
+
+        # Escape / cancellation clears active capture cleanly
+        val drag_r = chrome_primary_drag_rect(lay)
+        val hit_drag = chrome_hit_test(lay, drag_r.x + 10, drag_r.y + 10)
+        expect(hit_drag.kind).to_equal("drag")
+        val cap_drag = wm_arbitrate_pointer_press("seat0", 1, 1, "win_notes", hit_drag.kind, hit_drag.target_id, drag_r.x + 10, drag_r.y + 10)
+        val (cap_cancelled, did_cancel) = wm_cancel_pointer_capture(cap_drag)
+        expect(did_cancel).to_equal(true)
+        expect(cap_cancelled.active).to_equal(false)
+
+# =========================================================================
+# T01: 9 Built-in Themes + Harbor Dark, Preview/Cancel, Security & Revisions
+# =========================================================================
+
+describe "Section 12 T01 — Full 10-theme cycle, preview/cancel isolation, security guards, and revision monotonicity":
+    it "cycles all 9 built-in themes plus harbor_dark with zero package validation issues":
+        val expected_themes = [
+            "glass_dark",
+            "glass_light",
+            "aetheric_dark",
+            "fluid_light",
+            "fluid_dark",
+            "liquid_light",
+            "liquid_dark",
+            "aqua_light",
+            "aqua_dark",
+            "harbor_dark"
+        ]
+        val installed = list_registered_theme_ids()
+        for tid in expected_themes:
+            expect(installed.contains(tid)).to_equal(true)
+            val snap = theme_package_render_snapshot(tid)
+            expect(snap.id).to_equal(tid)
+            expect(snap.family_id != "").to_equal(true)
+            expect(snap.material_sha256 != "").to_equal(true)
+
+        val harbor_issues = validate_theme_package_id("harbor_dark")
+        expect(harbor_issues.len()).to_equal(0)
+        val harbor_pkg = load_theme_package("harbor_dark")
+        expect(harbor_pkg.id).to_equal("harbor_dark")
+        expect(harbor_pkg.family_id).to_equal("liquid")
+
+        var tm = ThemeManager.new(installed, "liquid_light")
+        var prev_rev = tm.revision
+        for tid in expected_themes:
+            val applied = tm.dispatch_theme_command("theme.apply", tid, "desktop")
+            expect(applied.ok).to_equal(true)
+            expect(applied.persisted).to_equal(true)
+            expect(applied.revision > prev_rev).to_equal(true)
+            expect(tm.resolve_for_surface("").effective_theme_id).to_equal(tid)
+            prev_rev = applied.revision
+
+    it "stages preview & cancel without mutating committed theme and rejects alias cycles, traversal, oversized payloads, and stale revisions":
+        var tm = ThemeManager.new(list_registered_theme_ids(), "liquid_light")
+        val commit_res = tm.dispatch_theme_command("theme.apply", "aqua_dark", "desktop")
+        expect(commit_res.ok).to_equal(true)
+        val committed_persisted = tm.persisted_pref
+        val persists_before = tm.persist_count
+
+        # Temporary preview must NOT mutate persisted preference or persist_count
+        val prev_res = tm.dispatch_theme_command("theme.preview", "harbor_dark")
+        expect(prev_res.ok).to_equal(true)
+        expect(prev_res.persisted).to_equal(false)
+        val preview_sel = tm.resolve_for_surface("")
+        expect(preview_sel.effective_theme_id).to_equal("harbor_dark")
+        expect(preview_sel.is_preview).to_equal(true)
+        expect(tm.persisted_pref).to_equal(committed_persisted)
+        expect(tm.persist_count).to_equal(persists_before)
+
+        # Cancel preview restores committed aqua_dark without writing durable settings
+        val cancel_res = tm.dispatch_theme_command("theme.cancel_preview")
+        expect(cancel_res.ok).to_equal(true)
+        val after_cancel = tm.resolve_for_surface("")
+        expect(after_cancel.effective_theme_id).to_equal("aqua_dark")
+        expect(after_cancel.is_preview).to_equal(false)
+        expect(tm.persisted_pref).to_equal("aqua_dark")
+        expect(tm.persist_count).to_equal(persists_before)
+
+        # Reject 2-node and 3-node alias cycles
+        val cycle2 = validate_theme_aliases_acyclic("aliases:\n    alpha: beta\n    beta: alpha\n")
+        expect(cycle2.len() > 0).to_equal(true)
+        val cycle3 = validate_theme_aliases_acyclic("aliases:\n    t1: t2\n    t2: t3\n    t3: t1\n")
+        expect(cycle3.len() > 0).to_equal(true)
+
+        # Reject protected ID overwrite, path traversal, oversized (> 2 MiB), script tags, and remote URLs
+        val install_issues = validate_theme_install_candidate(
+            "liquid_light",
+            ["../outside.css", "/etc/passwd"],
+            4 * 1024 * 1024,
+            r".root { background: url(https://attacker.invalid/bg.png); } <script>evil()</script>"
+        )
+        expect(install_issues.len() >= 4).to_equal(true)
+
+        # Reject equal and stale revisions; accept strictly newer valid revision
+        val cur_rev = tm.revision
+        expect(tm.accept_remote_update(cur_rev, "glass_dark")).to_equal(false)
+        expect(tm.accept_remote_update(cur_rev - 1, "glass_dark")).to_equal(false)
+        expect(tm.resolve_for_surface("").effective_theme_id).to_equal("aqua_dark")
+        expect(tm.accept_remote_update(cur_rev + 3, "harbor_dark")).to_equal(true)
+        expect(tm.resolve_for_surface("").effective_theme_id).to_equal("harbor_dark")
+
+# =========================================================================
+# P01: Deterministic Soak (1,000 Surface Cycles, 100 Theme Switches, 1,000-Event Burst)
+# =========================================================================
+
+describe "Section 12 P01 — Deterministic resource, theme, event-queue, and persistence soak":
+    it "completes 1,000 surface + scoped-widget create/close cycles with zero retained scoped widgets at quiescence":
+        var sess = UISession.new(UITree.new(column("p01_main_root", [label("p01_main_lbl", "Host")])))
+        val sub_tree = UITree.new(column("p01_sub_root", [button("p01_sub_save", "Save", "note.save")]))
+        val nonce = sess.draw_ir_session_nonce
+        var i: i32 = 0
+        while i < 1000:
+            val slot_id = "soak_surface_{i % 8}"
+            val handle = sess.open_surface(slot_id, sub_tree)
+            val h_root = make_scoped_widget_handle(nonce, slot_id, "root", (i + 1) as i64)
+            val h_save = make_scoped_widget_handle(nonce, slot_id, "save", (i + 1) as i64)
+            val _ = register_scoped_widget(h_root, "panel")
+            val _ = register_scoped_widget(h_save, "button")
+            if i % 250 == 0:
+                expect(count_scoped_widgets(nonce, slot_id)).to_equal(2)
+
+            val closed = sess.close_surface(handle)
+            expect(closed).to_equal(true)
+            expect(sess.validate_surface_handle(handle)).to_equal(false)
+            if i % 250 == 0:
+                expect(count_scoped_widgets(nonce, slot_id)).to_equal(0)
+            i = i + 1
+
+        # Quiescence check: only "main" surface remains open and all 8 recycled surface slots have 0 live widgets
+        expect(sess.surface_count()).to_equal(1)
+        var s_idx: i32 = 0
+        while s_idx < 8:
+            expect(count_scoped_widgets(nonce, "soak_surface_{s_idx}")).to_equal(0)
+            s_idx = s_idx + 1
+
+    it "completes 100 theme switches and a 1,000-event high-rate pointer motion burst with zero lost discrete actions":
+        # 1. 100 theme switches across the 10 registered themes
+        val themes = [
+            "glass_dark", "glass_light", "aetheric_dark", "fluid_light", "fluid_dark",
+            "liquid_light", "liquid_dark", "aqua_light", "aqua_dark", "harbor_dark"
+        ]
+        var tm = ThemeManager.new(list_registered_theme_ids(), "liquid_light")
+        val rev_start = tm.revision
+        var sw: i32 = 0
+        while sw < 100:
+            val tid = themes[sw % 10]
+            val r = tm.dispatch_theme_command("theme.apply", tid, "desktop")
+            expect(r.ok).to_equal(true)
+            sw = sw + 1
+        expect(tm.revision).to_equal(rev_start + 100)
+        expect(tm.persist_count).to_equal(100)
+        expect(tm.surface_overrides.len()).to_equal(0)
+        expect(tm.resolve_for_surface("").effective_theme_id).to_equal("harbor_dark")
+
+        # 2. 1,000-event high-rate motion burst with 20 interleaved discrete actions in BoundedUiEventQueue
+        var queue = BoundedUiEventQueue.new(64, 24)
+        var discrete_sent: i64 = 0
+        var ev_i: i32 = 0
+        while ev_i < 1000:
+            val _ = queue.push(UIEvent.MouseEvent(ev_i.to_f64(), 32.0, "", "move"))
+            if ev_i % 50 == 49:
+                val pushed = queue.push(UIEvent.Action("note.save.{ev_i}"))
+                expect(pushed).to_equal(true)
+                discrete_sent = discrete_sent + 1
+            ev_i = ev_i + 1
+        expect(discrete_sent).to_equal(20)
+        expect(queue.coalesced_motion_count > 900).to_equal(true)
+
+        var discrete_received: i64 = 0
+        var last_action = ""
+        while not queue.is_empty():
+            if val Some(ev) = queue.pop():
+                match ev:
+                    case UIEvent.Action(name):
+                        discrete_received = discrete_received + 1
+                        last_action = name
+                    case _:
+                        pass_dn
+        expect(discrete_received).to_equal(20)
+        expect(last_action).to_equal("note.save.999")
+        expect(queue.is_empty()).to_equal(true)
+
+        # 3. 1,000-event motion burst on UISession: bounded persistence coalescing & clean quiescence flush
+        var sess = UISession.new(UITree.new(column("p01_coal_root", [button("p01_save_btn", "Save", "note.save")])))
+        var m_i: i32 = 0
+        var session_discrete: i64 = 0
+        while m_i < 1000:
+            sess.dispatch(UIEvent.MouseEvent(m_i.to_f64(), 48.0, "", "move"))
+            expect(sess.access_snapshot_dirty).to_equal(true)
+            if m_i % 100 == 99:
+                sess.dispatch(UIEvent.Action("note.save"))
+                expect(sess.access_snapshot_dirty).to_equal(false)
+                session_discrete = session_discrete + 1
+            m_i = m_i + 1
+
+        expect(session_discrete).to_equal(10)
+        expect(sess.coalesced_persistence_count).to_equal(1000)
+        # Final event at m_i=999 was a discrete Action("note.save"), so dirty state is already flushed
+        expect(sess.access_snapshot_dirty).to_equal(false)
+        # Trailing motion followed by explicit quiescence flush
+        sess.dispatch(UIEvent.TouchMove(12, 24))
+        expect(sess.access_snapshot_dirty).to_equal(true)
+        expect(sess.flush_access_persistence()).to_equal(true)
+        expect(sess.access_snapshot_dirty).to_equal(false)
+        expect(sess.flush_access_persistence()).to_equal(false)
