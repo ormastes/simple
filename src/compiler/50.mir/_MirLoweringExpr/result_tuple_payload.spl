@@ -44,6 +44,41 @@ fn is_tuple_literal_v1(source: HirExpr) -> bool:
         case HirExprKind.TupleLit(_): true
         case _: false
 
+fn tuple_hir_has_any_v1(type_: HirType) -> bool:
+    match type_.kind:
+        case HirTypeKind.Any: true
+        case HirTypeKind.Tuple(elements):
+            for elem in elements:
+                if tuple_hir_has_any_v1(elem):
+                    return true
+            false
+        case _: false
+
+fn tuple_mir_matches_any_hir_v1(actual: MirType, expected: HirType) -> bool:
+    match (actual.kind, expected.kind):
+        case (MirTypeKind.I64, HirTypeKind.Any): true
+        case (MirTypeKind.Tuple(actual_fields), HirTypeKind.Tuple(expected_elems)):
+            if actual_fields.len() != expected_elems.len():
+                return false
+            for i in 0..actual_fields.len():
+                if not tuple_mir_matches_any_hir_v1(actual_fields[i], expected_elems[i]):
+                    return false
+            true
+        case (MirTypeKind.I64, HirTypeKind.Int(64, true)): true
+        case (MirTypeKind.I8, HirTypeKind.Int(8, true)): true
+        case (MirTypeKind.I16, HirTypeKind.Int(16, true)): true
+        case (MirTypeKind.I32, HirTypeKind.Int(32, true)): true
+        case (MirTypeKind.U8, HirTypeKind.Int(8, false)): true
+        case (MirTypeKind.U16, HirTypeKind.Int(16, false)): true
+        case (MirTypeKind.U32, HirTypeKind.Int(32, false)): true
+        case (MirTypeKind.U64, HirTypeKind.Int(64, false)): true
+        case (MirTypeKind.F64, HirTypeKind.Float(64)): true
+        case (MirTypeKind.F32, HirTypeKind.Float(32)): true
+        case (MirTypeKind.Bool, HirTypeKind.Bool): true
+        case (MirTypeKind.Char, HirTypeKind.Char): true
+        case (MirTypeKind.Opaque("str"), HirTypeKind.Str): true
+        case _: false
+
 fn native_result_tuple_integer_type(bits: i64, signed: bool) -> MirType?:
     # Each tuple slot occupies one native word. Preserve the scalar's MIR
     # signedness/width so projection truncation and subsequent arithmetic use
@@ -321,6 +356,20 @@ impl MirLowering:
                 case HirTypeKind.Tuple(elements):
                     if field < 0 or field >= elements.len(): return
                     val expected: HirType = elements[field]
+                    # A tagged `Any` element (e.g. `d[0]` of a `list`) stored in a
+                    # tuple keeps its tagged word through nested projections so the
+                    # single consumer decodes it once.
+                    if expected.kind == HirTypeKind.Any:
+                        if val actual = self.local_mir_type_of(destination):
+                            if actual.kind == MirTypeKind.I64 and not self.is_runtime_value_local(destination.id):
+                                self.remember_local_hir_type(destination.id, expected, 0, 0)
+                                self.mark_runtime_value_local(destination.id)
+                        return
+                    if tuple_hir_has_any_v1(expected):
+                        if val actual = self.local_mir_type_of(destination):
+                            if tuple_mir_matches_any_hir_v1(actual, expected):
+                                self.remember_local_hir_type(destination.id, expected, 0, 0)
+                        return
                     if val declared = self.result_try_tuple_field_type(expected):
                         if val actual = self.local_mir_type_of(destination):
                             if actual.kind != declared.kind: return
@@ -496,6 +545,7 @@ impl MirLowering:
                 case _: ()
         if binder == "": return result
         var bound: MirType? = None
+        var bound_hir: HirType? = None
         var index = 0
         while index < params.len():
             var slot: HirType = params[index]
@@ -509,20 +559,34 @@ impl MirLowering:
                 case HirTypeKind.TypeParam(name, _):
                     if name == binder:
                         if index >= args.len() or not source_locals.contains(index): return result
+                        val src_local = LocalId(id: source_locals[index])
                         val is_literal = not is_element and is_tuple_literal_v1(args[index].value)
-                        val found = self.tuple_type_of_local_v1(LocalId(id: source_locals[index]), is_element, is_literal)
+                        val found = self.tuple_type_of_local_v1(src_local, is_element, is_literal)
                         if found == None: return result
                         val tuple_type: MirType = found.unwrap()
                         if val prior = bound:
                             if serialize_mir_type(prior) != serialize_mir_type(tuple_type): return result
                         bound = Some(tuple_type)
+                        if not is_element:
+                            if val src_hir = self.find_local_hir_type(src_local.id):
+                                match src_hir.kind:
+                                    case HirTypeKind.Tuple(_):
+                                        if val prior_hir = bound_hir:
+                                            if not hir_types_equal(prior_hir, src_hir):
+                                                bound_hir = None
+                                        elif tuple_hir_has_any_v1(src_hir):
+                                            bound_hir = Some(src_hir)
+                                    case _: ()
                 case _: ()
             index = index + 1
         if val tuple_type = bound:
             # Only the erased word: a specialised clone may already return a tuple.
             if val result_type = self.local_mir_type_of(result):
                 if result_type.kind != MirTypeKind.I64: return result
-            return self.recover_result_tuple_payload(result, tuple_type)
+            val recovered = self.recover_result_tuple_payload(result, tuple_type)
+            if val src_hir = bound_hir:
+                self.remember_local_hir_type(recovered.id, src_hir, 0, 0)
+            return recovered
         result
 
     fn tuple_type_of_local_v1(local: LocalId, is_element: bool, is_literal: bool) -> MirType?:

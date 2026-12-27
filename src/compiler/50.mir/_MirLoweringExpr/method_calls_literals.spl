@@ -11312,6 +11312,12 @@ impl MirLowering:
         val word = self.emit_array_slot_word_v1(arr, index, None)
         if val optional_element = self.scalar_optional_element_type(arr):
             return self.optional_slot_value_v1(word, optional_element)
+        if elem_owner == "" and self.local_list_holds_any_v1(arr) and self.mir_type_is_integer(elem_type):
+            # A mixed `list` (`[any]`) stores tagged RuntimeValue words; decoding
+            # them as integers turns texts and floats into shifted addresses.
+            self.mark_runtime_value_local(word.id)
+            self.remember_local_hir_type(word.id, HirType(kind: HirTypeKind.Any, span: Span.empty()), 0, 0)
+            return word
         # A record, enum, tuple, or other pointer-valued element is a pointer/handle
         # in its slot; decoding it as an integer shifts raw struct/tuple pointers by 3.
         val is_pointer_elem = elem_owner != "" or self.hof_element_is_pointer_word_v1(arr, elem_type)
@@ -11555,7 +11561,9 @@ impl MirLowering:
         var mapped_hir_type = self.aggregate_literal_source_type(map_body, mapped_raw)
         match mapped_hir_type.kind:
             case HirTypeKind.Infer(_, _) | HirTypeKind.Error:
-                if self.local_is_bool(mapped_raw):
+                if self.local_is_list_element_word_v1(mapped_raw):
+                    mapped_hir_type = HirType(kind: HirTypeKind.Any, span: map_body.span)
+                elif self.local_is_bool(mapped_raw):
                     mapped_hir_type = HirType(kind: HirTypeKind.Bool, span: map_body.span)
                 elif self.local_is_str(mapped_raw):
                     mapped_hir_type = HirType(kind: HirTypeKind.Str, span: map_body.span)
@@ -12569,6 +12577,9 @@ impl MirLowering:
                         val lowered_elem = self.lower_expr_for_slot(elem, slot_type)
                         val decoded_elem = self.option_payload_for_slot_v1(elem, lowered_elem, slot_type)
                         self.f32_slot_local_v1(decoded_elem, slot_type)
+                    elif hir_type_is_plain_scalar(slot_type):
+                        val lowered_elem = self.presence_optional_value_handle(self.lower_expr(elem))
+                        self.decode_erased_word_v1(lowered_elem, self.lower_type(slot_type), true)
                     else:
                         self.presence_optional_value_handle(self.lower_expr(elem))
             else:
