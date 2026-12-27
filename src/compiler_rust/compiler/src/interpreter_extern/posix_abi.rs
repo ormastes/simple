@@ -62,7 +62,7 @@ use std::sync::Mutex;
 /// Declared libc externs implemented on every Unix host ([`LINUX_NAMES`] are
 /// added on Linux in [`is_supported_name`]).
 const COMMON_NAMES: &[&str] = &[
-    "malloc", "free", "realpath", "readlink", "open", "read", "pread", "write", "close", "fsync",
+    "malloc", "free", "realpath", "readlink", "open", "read", "pread", "write", "close", "fsync", "umask",
 ];
 
 /// Externs `retained_file_abi.spl` and `linux_machine_policy_abi_v1.spl`
@@ -281,7 +281,7 @@ pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, CompileError> {
         return Ok(Value::Int(errno_cell_address()));
     }
     let arity: &[usize] = match name {
-        "malloc" | "free" | "close" | "fsync" => &[1],
+        "malloc" | "free" | "close" | "fsync" | "umask" => &[1],
         "realpath" => &[2],
         "readlink" | "read" | "write" => &[3],
         // libc `open` is variadic; runtime-core declarations omit `mode`.
@@ -340,6 +340,7 @@ pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, CompileError> {
             "write" => libc::write(a[0] as libc::c_int, ptr(a[1]), a[2] as usize) as i64,
             "close" => libc::close(a[0] as libc::c_int) as i64,
             "fsync" => libc::fsync(a[0] as libc::c_int) as i64,
+            "umask" => libc::umask(a[0] as libc::mode_t) as i64,
             #[cfg(target_os = "linux")]
             "statx" => libc::statx(
                 a[0] as libc::c_int,
@@ -539,6 +540,15 @@ mod tests {
         }
         // The fixed four-argument declaration is the only accepted arity.
         assert!(dispatch("openat", &[Value::Int(0), Value::Int(0), Value::Int(0)]).is_err());
+    }
+
+    #[test]
+    fn umask_sets_and_restores_creation_mask() {
+        assert!(dispatch("umask", &[]).is_err());
+        assert!(dispatch("umask", &[Value::Int(0o077), Value::Int(0)]).is_err());
+        let previous = int_of(dispatch("umask", &[Value::Int(0o077)]));
+        let observed = int_of(dispatch("umask", &[Value::Int(previous)]));
+        assert_eq!(observed, 0o077);
     }
 
     #[cfg(target_os = "linux")]

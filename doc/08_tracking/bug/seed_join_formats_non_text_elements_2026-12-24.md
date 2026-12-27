@@ -1,6 +1,6 @@
 # Rust seed: `xs.join(sep)` formats elements that are not text
 
-Status: open. Severity: P3.
+Status: fixed. Severity: P3.
 
 `join` is defined for `[text]` only (decision 39). The seed formats every other
 element, and its two lanes disagree:

@@ -1427,7 +1427,7 @@ fn keeps_span_that_write_span_does_not_only_borrow() {
     let src = "fn f(sw: Sw, c: u32) -> i64:\n    val span = [c; 4]\n    g_keep = span\n    sw.buf.write_span(span, 0, 0, 4)\n";
     assert_eq!(jit_method_frees(src, "f"), 0);
     // Not the source position.
-    let src = "fn f(sw: Sw, c: u32) -> i64:\n    val span = [c; 4]\n    span.write_span(sw.buf, 0, 0, 4)\n";
+    let src = "fn f(sw: Sw, c: u32) -> i64:\n    var span = [c; 4]\n    span.write_span(sw.buf, 0, 0, 4)\n";
     assert_eq!(jit_method_frees(src, "f"), 0);
     // A class with its own `write_span` that keeps the source.
     let src = "class Kp:\n    kept: [u32]\n\n    me write_span(src: [u32], a: i64, b: i64, n: i64) -> i64:\n        self.kept = src\n        n\n\nfn f(kp: Kp, c: u32) -> i64:\n    val span = [c; 4]\n    kp.write_span(span, 0, 0, 4)\n";

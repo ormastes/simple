@@ -483,7 +483,22 @@ pub(crate) fn call_method_on_value_with_args(
         }
 
         // Array methods
-        Value::Array(arr) => match method {
+        Value::Array(arr) | Value::FrozenArray(arr) => {
+            if matches!(&recv_val, Value::FrozenArray(_))
+                && matches!(
+                    method,
+                    "push" | "append" | "pop" | "insert" | "remove" | "clear" | "reverse" | "sort"
+                )
+            {
+                let ctx = ErrorContext::new()
+                    .with_code(codes::INVALID_OPERATION)
+                    .with_help("Cannot mutate a frozen array. Use freeze() to create immutable copies.");
+                return Err(CompileError::semantic_with_context(
+                    format!("Cannot call {}() on frozen array", method),
+                    ctx,
+                ));
+            }
+            match method {
             "push" | "append" => {
                 return Ok(crate::interpreter::interpreter_method::collections::array_push_value(
                     arr,
@@ -504,7 +519,20 @@ pub(crate) fn call_method_on_value_with_args(
                 }
                 return Ok(Value::Bool(false));
             }
+            "slice" => {
+                // Mirror interpreter_method/collections.rs so chained calls such as
+                // `w.bytes().slice(1, 4)` work in nested call context as well as
+                // on a named binding.
+                let len = arr.len() as i64;
+                let start = _args.first().and_then(|v| v.as_int().ok()).unwrap_or(0);
+                let end = _args.get(1).and_then(|v| v.as_int().ok()).unwrap_or(len);
+                let start = super::normalize_index(start, len);
+                let end = super::normalize_index(end, len).max(start);
+                return Ok(Value::array(arr[start as usize..end as usize].to_vec()));
+            }
             "join" => {
+                // Decision 39: join takes text elements only; non-text elements stop
+                // with the same error as the self-hosted interpreter and native lanes.
                 let sep = _args
                     .first()
                     .and_then(|v| match v {
@@ -512,8 +540,17 @@ pub(crate) fn call_method_on_value_with_args(
                         _ => None,
                     })
                     .unwrap_or(",");
-                let joined: String = arr.iter().map(|v| v.to_display_string()).collect::<Vec<_>>().join(sep);
-                return Ok(Value::text(joined));
+                let mut joined: Vec<u8> = Vec::new();
+                for (i, v) in arr.iter().enumerate() {
+                    if i > 0 {
+                        joined.extend_from_slice(sep.as_bytes());
+                    }
+                    match v.text_bytes_view() {
+                        Some(b) => joined.extend_from_slice(b),
+                        None => return Err(CompileError::runtime("join needs text elements")),
+                    }
+                }
+                return Ok(Value::text_from_bytes(joined));
             }
             "reverse" | "reversed" => {
                 let mut rev = arr.to_vec();
@@ -847,7 +884,7 @@ pub(crate) fn call_method_on_value_with_args(
                 return Ok(Value::array(arr.to_vec()));
             }
             _ => {}
-        },
+        }},
 
         // Integer methods: the same list as a direct call, so that a method
         // is not missing here only (`(line - 1).max(0).min(n)`).

@@ -2245,7 +2245,7 @@ impl LlvmBackend {
             "sum" => Some("rt_array_sum"),
             "sort" => Some("rt_array_sort"),
             "reverse" => Some("rt_array_reverse"),
-            "join" => Some("rt_array_join"),
+            "join" => Some("rt_string_join"),
             "clear" => Some("rt_clear"),
             "reserve" => Some("rt_array_reserve"),
             "slice" => Some("rt_slice_text_bytes"),

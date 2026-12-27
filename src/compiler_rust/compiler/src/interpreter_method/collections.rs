@@ -849,9 +849,10 @@ pub fn handle_array_methods(
         "join" => {
             let sep =
                 eval_arg(args, 0, Value::text(""), env, functions, classes, enums, impl_methods)?.to_display_string();
-            // Byte-aware join: text-like items contribute raw bytes so
-            // mid-codepoint slice fragments (Value::StrBytes) reassemble and
-            // re-validate instead of being lossy-rendered to U+FFFD.
+            // Decision 39: join takes text elements only; non-text elements stop
+            // with the same error as the self-hosted interpreter and native lanes.
+            // Text-like items contribute raw bytes so mid-codepoint slice fragments
+            // (Value::StrBytes) reassemble without lossy U+FFFD replacement.
             let mut joined: Vec<u8> = Vec::new();
             for (i, v) in arr.iter().enumerate() {
                 if i > 0 {
@@ -859,7 +860,7 @@ pub fn handle_array_methods(
                 }
                 match v.text_bytes_view() {
                     Some(b) => joined.extend_from_slice(b),
-                    None => joined.extend_from_slice(v.to_display_string().as_bytes()),
+                    None => return Err(CompileError::runtime("join needs text elements")),
                 }
             }
             Value::text_from_bytes(joined)

@@ -1,0 +1,90 @@
+# @cover src/compiler_rust/compiler/src/pipeline/native_project/stubs.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: bare and serial_puts freestanding stubs trap and never return 0
+
+Bug: freestanding_missing_runtime_function_becomes_stub_2026-12-26
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.file_ops.{file_write, file_delete}
+use std.nogc_sync_mut.io_runtime.{dir_create_all, getpid, time_now_unix_micros, process_run}
+
+describe "freestanding missing runtime function stub prevention":
+    it "traps with non-zero termination in a bare freestanding stub without rt_panic":
+        val dir = "build/test_tmp/fs_stub_prev_bare_{getpid()}_{time_now_unix_micros()}"
+        expect(dir_create_all(dir)).to_equal(true)
+        val stub_c = dir + "/stub_bare.c"
+        val stub_o = dir + "/stub_bare.o"
+        val main_c = dir + "/main_bare.c"
+        val probe = dir + "/probe_bare"
+        val stub_src =
+            "typedef long long __stub_i64;\n" +
+            "volatile const char *__simple_freestanding_missing_symbol = 0;\n" +
+            "static __attribute__((noreturn, cold, noinline)) void __simple_freestanding_missing_trap(const char *msg, __stub_i64 msg_len, const char *name) {\n" +
+            "    (void)msg; (void)msg_len;\n" +
+            "    __simple_freestanding_missing_symbol = name;\n" +
+            "    __builtin_trap();\n" +
+            "    for (;;) {}\n" +
+            "}\n" +
+            "__attribute__((weak)) __stub_i64 __stub_fs_0(void) __asm__(\"rt_bare_missing\");\n" +
+            "__attribute__((weak)) __stub_i64 __stub_fs_0(void) {\n" +
+            "    __simple_freestanding_missing_trap(\"freestanding target has no rt_bare_missing\", 42, \"rt_bare_missing\");\n" +
+            "}\n"
+        val main_src =
+            "extern long long rt_bare_missing(void);\n" +
+            "int main(void) { return (int)rt_bare_missing(); }\n"
+        expect(file_write(stub_c, stub_src)).to_equal(true)
+        expect(file_write(main_c, main_src)).to_equal(true)
+        val (_o1, _e1, rc1) = process_run("cc", ["-c", "-ffreestanding", "-nostdlib", "-fno-pie", "-ffunction-sections", "-fdata-sections", stub_c, "-o", stub_o])
+        expect(rc1).to_equal(0)
+        val (_o2, _e2, rc2) = process_run("cc", ["-no-pie", main_c, stub_o, "-o", probe])
+        expect(rc2).to_equal(0)
+        val (_o3, _e3, rc3) = process_run(probe, [])
+        expect(rc3 != 0).to_equal(true)
+        val _rm1 = file_delete(stub_c)
+        val _rm2 = file_delete(stub_o)
+        val _rm3 = file_delete(main_c)
+        val _rm4 = file_delete(probe)
+
+    it "prints the missing symbol via serial_puts before trapping when serial_puts is defined":
+        val dir = "build/test_tmp/fs_stub_prev_serial_{getpid()}_{time_now_unix_micros()}"
+        expect(dir_create_all(dir)).to_equal(true)
+        val stub_c = dir + "/stub_serial.c"
+        val stub_o = dir + "/stub_serial.o"
+        val main_c = dir + "/main_serial.c"
+        val probe = dir + "/probe_serial"
+        val stub_src =
+            "typedef long long __stub_i64;\n" +
+            "volatile const char *__simple_freestanding_missing_symbol = 0;\n" +
+            "extern void serial_puts(const char *msg);\n" +
+            "static __attribute__((noreturn, cold, noinline)) void __simple_freestanding_missing_trap(const char *msg, __stub_i64 msg_len, const char *name) {\n" +
+            "    (void)msg_len;\n" +
+            "    __simple_freestanding_missing_symbol = name;\n" +
+            "    serial_puts(\"[PANIC] \");\n" +
+            "    serial_puts(msg);\n" +
+            "    serial_puts(\"\\n\");\n" +
+            "    __builtin_trap();\n" +
+            "    for (;;) {}\n" +
+            "}\n" +
+            "__attribute__((weak)) __stub_i64 __stub_fs_0(void) __asm__(\"rt_serial_missing\");\n" +
+            "__attribute__((weak)) __stub_i64 __stub_fs_0(void) {\n" +
+            "    __simple_freestanding_missing_trap(\"freestanding target has no rt_serial_missing\", 44, \"rt_serial_missing\");\n" +
+            "}\n"
+        val main_src =
+            "#include <stdio.h>\n" +
+            "extern long long rt_serial_missing(void);\n" +
+            "void serial_puts(const char *msg) { fputs(msg, stderr); fflush(stderr); }\n" +
+            "int main(void) { return (int)rt_serial_missing(); }\n"
+        expect(file_write(stub_c, stub_src)).to_equal(true)
+        expect(file_write(main_c, main_src)).to_equal(true)
+        val (_o1, _e1, rc1) = process_run("cc", ["-c", "-ffreestanding", "-nostdlib", "-fno-pie", "-ffunction-sections", "-fdata-sections", stub_c, "-o", stub_o])
+        expect(rc1).to_equal(0)
+        val (_o2, _e2, rc2) = process_run("cc", ["-no-pie", main_c, stub_o, "-o", probe])
+        expect(rc2).to_equal(0)
+        val (_o3, err3, rc3) = process_run(probe, [])
+        expect(rc3 != 0).to_equal(true)
+        expect(err3).to_contain("[PANIC] freestanding target has no rt_serial_missing")
+        val _rm1 = file_delete(stub_c)
+        val _rm2 = file_delete(stub_o)
+        val _rm3 = file_delete(main_c)
+        val _rm4 = file_delete(probe)

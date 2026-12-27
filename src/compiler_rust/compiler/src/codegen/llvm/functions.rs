@@ -4319,7 +4319,7 @@ impl LlvmBackend {
                     ("Tuple" | "tuple", "len") => Some("rt_tuple_len"),
                     ("Tuple" | "tuple", "set") => Some("rt_tuple_set"),
                     ("Array" | "array", "slice") | ("String" | "string", "slice") => Some("rt_slice_text_bytes"),
-                    ("Array" | "array", "join") => Some("rt_array_join"),
+                    ("Array" | "array", "join") => Some("rt_string_join"),
                     ("Array" | "array", "sort") => Some("rt_array_sort"),
                     ("Array" | "array", "reverse") => Some("rt_array_reverse"),
                     ("Array" | "array", "filter") => Some("rt_array_filter"),

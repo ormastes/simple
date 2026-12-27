@@ -7968,12 +7968,10 @@ pub extern "C" fn rt_string_trim_end(string: RuntimeValue) -> RuntimeValue {
     trim_string_with(string, str::trim_end)
 }
 
-/// Join an array of strings with a separator
+/// Join an array of strings with a separator (Decision 39: text elements only)
 /// Called as array.join(separator) so array is first arg
 #[no_mangle]
 pub extern "C" fn rt_string_join(array: RuntimeValue, separator: RuntimeValue) -> RuntimeValue {
-    use super::sffi::rt_value_to_string;
-
     let arr_len = rt_array_len(array);
     if arr_len <= 0 {
         return rt_string_new(std::ptr::null(), 0);
@@ -7988,28 +7986,18 @@ pub extern "C" fn rt_string_join(array: RuntimeValue, separator: RuntimeValue) -
         if i > 0 && !sep_bytes.is_empty() {
             result.extend_from_slice(sep_bytes);
         }
-        // Elements are not guaranteed to already be String RuntimeValues (they
-        // may be tag-boxed ints/floats/bools/etc.). Render each element via
-        // the same display formatter the print path uses (rt_value_to_string
-        // wraps value_to_display_string) before reading it as bytes, so
-        // `[1,2,3].join(",")` renders bare ints instead of empty strings.
-        //
-        // PERF (2026-09-06): an element that is ALREADY a heap String needs no
-        // rendering at all — its bytes are appended directly (also keeping raw
-        // mid-codepoint fragments byte-transparent without UTF-8 UB).
+        // Decision 39: `join` takes text elements only. A non-text element
+        // stops with the same message as the self-hosted interpreter and
+        // native lowering instead of silently formatting ints/options/nil.
         let elem = rt_array_get(array, i);
-        if elem.heap_type() == Some(HeapObjectType::String) {
-            let elem_len = rt_string_len(elem);
-            if elem_len > 0 {
-                let elem_data = rt_string_data(elem);
-                result.extend_from_slice(unsafe { raw_bytes_slice(elem_data, elem_len) });
-            }
-            continue;
+        if elem.heap_type() != Some(HeapObjectType::String) {
+            crate::sandbox_exit::before_fatal();
+            eprintln!("error: runtime: join needs text elements");
+            std::process::exit(1);
         }
-        let elem_str = rt_value_to_string(elem);
-        let elem_len = rt_string_len(elem_str);
+        let elem_len = rt_string_len(elem);
         if elem_len > 0 {
-            let elem_data = rt_string_data(elem_str);
+            let elem_data = rt_string_data(elem);
             result.extend_from_slice(unsafe { raw_bytes_slice(elem_data, elem_len) });
         }
     }
