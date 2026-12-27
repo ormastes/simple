@@ -4,7 +4,7 @@
 # (monotonic_ms + rss_kib) per lower_module section boundary, so the fixed
 # per-module provider-registration cost and the promotion walk can be
 # measured separately from body lowering. Unset = one env read per process.
-use std.io_runtime.{env_get_opt}
+use std.io_runtime.{env_get_opt, file_exists, dir_exists}
 
 extern fn rt_mem_snapshot_open(path: text) -> i64
 extern fn rt_mem_snapshot_record(
@@ -18,10 +18,28 @@ extern fn rt_mem_snapshot_record(
 var _mir_section_profile_fd: i64 = -2
 var _mir_section_profile_seq: i64 = 0
 
+# Exclusive open normalized across providers: the Rust providers of
+# rt_mem_snapshot_open answer -1 for every failure while the C runtime answers
+# -2 for an existing file. Every caller gets -2 when `sink` already exists as a
+# regular file and -1 when empty, a directory, or otherwise unsafe.
+# reason: raw rt_mem_snapshot_open C ABI descriptor/error code (-2 EEXIST / -1 unsafe)
+@allow(primitive_api)
+pub fn mir_section_profile_open_checked_v1(sink: text) -> i64:
+    if sink == "" or dir_exists(sink):
+        return -1
+    val opened = rt_mem_snapshot_open(sink)
+    if opened < 0:
+        if file_exists(sink):
+            return -2
+        return opened
+    opened
+
 fn mir_section_profile_enabled() -> bool:
     if _mir_section_profile_fd == -2:
         val sink = env_get_opt("SIMPLE_MIR_SECTION_PROFILE_FILE") ?? ""
-        val opened = if sink != "": rt_mem_snapshot_open(sink) else: -1
+        val opened = if sink != "": mir_section_profile_open_checked_v1(sink) else: -1
+        if opened == -2:
+            eprint "SIMPLE_MIR_SECTION_PROFILE_FILE already exists (O_EXCL): {sink}"
         _mir_section_profile_fd = if opened >= 0: opened else: -1
     _mir_section_profile_fd >= 0
 
@@ -34,4 +52,4 @@ fn mir_section_profile_mark(section: text, module_name: text) -> ():
     else:
         _mir_section_profile_fd = -1
 
-export mir_section_profile_enabled, mir_section_profile_mark
+export mir_section_profile_open_checked_v1, mir_section_profile_enabled, mir_section_profile_mark

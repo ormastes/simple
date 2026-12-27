@@ -1,0 +1,40 @@
+# @cover src/compiler/50.mir/_MirLowering/section_profile_sffi.spl
+# @req REQ-SSPEC-UNIT
+"""
+Focused unit spec for `mir_section_profile_open_checked_v1`
+(`native_build_snapshot_file_refused_at_link_2026-12-23`):
+Ensures `section_profile_sffi.spl` distinguishes `-2` (existing file, O_EXCL)
+from `-1` (empty, existing directory, missing parent / unsafe path) across all
+runtime providers and leaves existing files untouched.
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.file_ops.{file_write, file_read, file_delete, file_exists}
+use std.nogc_sync_mut.io_runtime.{dir_create_all, getpid, time_now_unix_micros}
+use compiler.mir._MirLowering.section_profile_sffi.{mir_section_profile_open_checked_v1}
+
+extern fn rt_mem_snapshot_close(fd: i64) -> bool
+
+fn _sec_tmp(tag: text) -> text:
+    val d = "build/test_tmp/mir_sec_prof_{tag}_{getpid()}_{time_now_unix_micros()}"
+    expect(dir_create_all(d)).to_equal(true)
+    d
+
+describe "mir_section_profile_open_checked_v1 EEXIST normalization":
+    it "returns -2 for an existing file without modifying it and -1 for unsafe paths":
+        val dir = _sec_tmp("checked")
+        val taken = dir + "/taken.log"
+        expect(file_write(taken, "sentinel\n")).to_equal(true)
+        expect(mir_section_profile_open_checked_v1(taken)).to_equal(-2)
+        expect(file_read(taken)).to_equal("sentinel\n")
+        expect(mir_section_profile_open_checked_v1("")).to_equal(-1)
+        expect(mir_section_profile_open_checked_v1(dir)).to_equal(-1)
+        expect(mir_section_profile_open_checked_v1(dir + "/missing-parent/out.log")).to_equal(-1)
+        val fresh = dir + "/fresh.log"
+        val fd = mir_section_profile_open_checked_v1(fresh)
+        expect(fd >= 0).to_equal(true)
+        expect(rt_mem_snapshot_close(fd)).to_equal(true)
+        expect(file_exists(fresh)).to_equal(true)
+        expect(mir_section_profile_open_checked_v1(fresh)).to_equal(-2)
+        val _rm1 = file_delete(fresh)
+        val _rm2 = file_delete(taken)
