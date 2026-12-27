@@ -8582,6 +8582,36 @@ impl MirLowering:
                             match call_arg.value.type_.kind:
                                 case HirTypeKind.Error | HirTypeKind.Infer(_, _): ()
                                 case _: actual_opt = Some(call_arg.value.type_)
+                        if actual_opt == None:
+                            # Recover literal HIR types before inspecting
+                            # `arg_operands[idx]`: `adapt_class_erased_raw_operands_v1`
+                            # and tagged-ABI boxing replace float/bool/text
+                            # carriers with `i64`, so falling back to the
+                            # adapted local misbound `T = i64` for float args.
+                            var lit_arg: HirExpr = call_arg.value
+                            match lit_arg.kind:
+                                case HirExprKind.Unary(uop, inner_u):
+                                    if uop == HirUnaryOp.Neg:
+                                        lit_arg = inner_u
+                                case _: ()
+                            match lit_arg.kind:
+                                case HirExprKind.FloatLit(_, fsuf) | HirExprKind.FloatLexeme(_, fsuf):
+                                    if val fs = fsuf:
+                                        actual_opt = self.mir_unit_float_suffix_type_v1(fs, call_arg.value.span)
+                                    if actual_opt == None:
+                                        actual_opt = Some(HirType(kind: HirTypeKind.Float(64), span: call_arg.value.span))
+                                case HirExprKind.IntLit(_, isuf):
+                                    if val is_ = isuf:
+                                        actual_opt = self.mir_unit_int_suffix_type_v1(is_, call_arg.value.span)
+                                    if actual_opt == None:
+                                        actual_opt = Some(HirType(kind: HirTypeKind.Int(64, true), span: call_arg.value.span))
+                                case HirExprKind.BoolLit(_):
+                                    actual_opt = Some(HirType(kind: HirTypeKind.Bool, span: call_arg.value.span))
+                                case HirExprKind.CharLit(_):
+                                    actual_opt = Some(HirType(kind: HirTypeKind.Char, span: call_arg.value.span))
+                                case HirExprKind.StringLit(_, _):
+                                    actual_opt = Some(HirType(kind: HirTypeKind.Str, span: call_arg.value.span))
+                                case _: ()
                         if actual_opt == None and idx < arg_operands.len():
                             match arg_operands[idx].kind:
                                 case MirOperandKind.Copy(al) | MirOperandKind.Move(al):
@@ -8603,8 +8633,18 @@ impl MirLowering:
                     if all_bound:
                         val inst_ret = self.substitute_struct_type_params(raw_ret, tp_names, bound_args)
                         if not self.hir_type_mentions_type_param(inst_ret, self.symbols):
+                            # Class-erased static methods (e.g. `Box<T>.pick` on a
+                            # non-Dict generic class) receive raw/bitcast words via
+                            # `adapt_class_erased_raw_operands_v1` and return them
+                            # raw; decoding them as tagged RuntimeValues divided
+                            # i64 results by 8 and corrupted f64 bits.
+                            # Bug: native_generic_class_static_method_argument_divided_by_eight_2026-12-26
+                            val uses_class_erased_raw = self.is_class_erased_container_fn_v1(true, method_id) and self.class_erased_raw_slot_flags_v1(method_id, param_types, args, 0).len() > 0
                             val decoded = if is_bare_tp:
-                                self.decode_erased_tagged_bare_result_v1(local, inst_ret)
+                                if uses_class_erased_raw:
+                                    self.decode_class_erased_raw_value_v1(local, inst_ret)
+                                else:
+                                    self.decode_erased_tagged_bare_result_v1(local, inst_ret)
                             else:
                                 self.decode_erased_tagged_opt_result_v1(local, inst_ret)
                             self.remember_call_hir_return_with_override_v1(decoded, method_id, Some(inst_ret), false)
