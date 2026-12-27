@@ -1,3 +1,5 @@
+use std.nogc_sync_mut.src.core.context_manager.{TimerContext, Lock, TransactionContext, TransactionState, SuppressContext, suppress, suppress_one, suppress_list}
+
 extern fn rt_file_read_text(path: text) -> text?
 
 fn context_manager_source() -> text:
@@ -12,11 +14,12 @@ describe "ContextManager trait":
         expect(source).to_contain("enum TransactionState:")
         expect(source).to_contain("class TransactionContext:")
 
-    it "keeps context enter and exit methods available":
+    it "keeps context enter and exit methods aligned to 1-arg __exit__(exc)":
         val source = context_manager_source()
 
         expect(source).to_contain("me __enter__():")
-        expect(source).to_contain("me __exit__(exc_type, exc_value, traceback):")
+        expect(source).to_contain("me __exit__(exc):")
+        expect(source).to_not_contain("me __exit__(exc_type, exc_value, traceback)")
         expect(source).to_contain("fn is_running() -> bool")
         expect(source).to_contain("fn is_completed() -> bool")
 
@@ -28,3 +31,37 @@ describe "ContextManager trait":
         expect(source).to_contain("class SuppressContext:")
         expect(source).to_contain("fn suppress(type1: text, type2: text) -> SuppressContext")
         expect(source).to_contain("fn suppress_list(exception_types: [text]) -> SuppressContext")
+
+    it "executes Lock, TransactionContext, TimerContext, and SuppressContext via with and 1-arg __exit__":
+        var lock = Lock.create()
+        expect(lock.is_unlocked()).to_equal(true)
+        var inside_locked = false
+        with lock:
+            inside_locked = lock.is_locked()
+        expect(inside_locked).to_equal(true)
+        expect(lock.is_unlocked()).to_equal(true)
+
+        var tx = TransactionContext.create()
+        expect(tx.is_pending()).to_equal(true)
+        with tx:
+            expect(tx.is_pending()).to_equal(true)
+        expect(tx.is_committed()).to_equal(true)
+
+        var tx_err = TransactionContext.create()
+        tx_err.__enter__()
+        tx_err.__exit__("SimulatedError")
+        expect(tx_err.is_rolled_back()).to_equal(true)
+
+        var timer = TimerContext.create("unit")
+        with timer:
+            expect(timer.is_running()).to_equal(true)
+        expect(timer.is_running()).to_equal(false)
+        expect(timer.elapsed() > 0.0).to_equal(true)
+
+        val sup = suppress("ValueError", "KeyError")
+        expect(sup.__exit__("ValueError")).to_equal(true)
+        expect(sup.__exit__("TypeError")).to_equal(false)
+        val sup1 = suppress_one("RuntimeError")
+        expect(sup1.__exit__("RuntimeError")).to_equal(true)
+        val supl = suppress_list(["IOError", "EOFError"])
+        expect(supl.__exit__("EOFError")).to_equal(true)
