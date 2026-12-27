@@ -408,6 +408,7 @@ int64_t  rt_value_unbox_int(int64_t value);
  * src/runtime/simple_core/core_values.spl. */
 int64_t  rt_value_u64(int64_t bits);
 int64_t  rt_value_as_u64(int64_t value);
+int8_t   rt_value_is_u64(int64_t value);
 /* Takes a double, not the raw bit pattern -- every compiler backend passes an
  * f64 (xmm0 under SysV), matching the Rust runtime's extern "C" fn. */
 int64_t  rt_value_float(double value_f64);

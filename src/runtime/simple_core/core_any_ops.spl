@@ -4,6 +4,10 @@
 extern fn rt_value_int(value: i64) -> i64
 @unsafe(reason: "raw tagged integer projection ABI; contract: caller supplies integer-tagged value", capabilities: [ffi])
 extern fn rt_value_as_int(value: i64) -> i64
+@unsafe(reason: "raw tagged unsigned integer constructor ABI; contract: exact tagged u64 box result", capabilities: [ffi])
+extern fn rt_value_u64(bits: i64) -> i64
+@unsafe(reason: "raw tagged unsigned integer projection ABI; contract: caller supplies integer or u64 box", capabilities: [ffi])
+extern fn rt_value_as_u64(value: i64) -> i64
 @unsafe(reason: "raw tagged float constructor ABI; contract: exact f64 parameter and tagged value result", capabilities: [ffi])
 extern fn rt_value_float(value: f64) -> i64
 
@@ -75,24 +79,72 @@ fn _sffi_core_any_ops_float_bits(value: i64) -> i64:
     unsafe(capabilities: [ffi]):
         core_values_float_bits_v1(value, value & -8)
 
+@always_inline
+fn _sffi_core_any_ops_value_u64(bits: i64) -> i64:
+    unsafe(capabilities: [ffi]):
+        rt_value_u64(bits)
+
+@always_inline
+fn _sffi_core_any_ops_value_as_u64(value: i64) -> i64:
+    unsafe(capabilities: [ffi]):
+        rt_value_as_u64(value)
+
 # A float is a heap box of kind FLT1; the tag 2 form is the fallback of rt_value_float.
 fn any_is_float(value: i64) -> bool: (value & 7) == 2 or ((value & 7) == 1 and _sffi_core_any_ops_box_kind(value) == 0x464C5431)
+
+fn any_is_uint(value: i64) -> bool: (value & 7) == 1 and _sffi_core_any_ops_box_kind(value) == 0x55494E54
+
+fn any_u64_to_f64(bits: i64) -> f64:
+    if bits >= 0:
+        return bits as f64
+    val half = (bits >> 1) & 0x7FFFFFFFFFFFFFFF
+    ((half | (bits & 1)) as f64) * 2.0
 
 fn any_as_f64(value: i64) -> f64:
     if any_is_float(value):
         return _sffi_core_any_ops_bits_to_f64(_sffi_core_any_ops_float_bits(value))
+    if any_is_uint(value):
+        return any_u64_to_f64(_sffi_core_any_ops_value_as_u64(value))
     _sffi_core_any_ops_value_as_int(value) as f64
+
+fn any_as_u64_bits(value: i64, is_uint: bool) -> u64:
+    val raw = if is_uint: _sffi_core_any_ops_value_as_u64(value) else: _sffi_core_any_ops_value_as_int(value)
+    raw as u64
+
+fn any_cmp_uint_bits(ul: u64, ur: u64) -> i64:
+    if ul < ur: return -1
+    if ul > ur: return 1
+    0
+
+fn any_cmp_uint(left: i64, right: i64, lu: bool, ru: bool) -> i64:
+    if lu and not ru:
+        val s = _sffi_core_any_ops_value_as_int(right)
+        if s < 0: return 1
+        return any_cmp_uint_bits(_sffi_core_any_ops_value_as_u64(left) as u64, s as u64)
+    if not lu and ru:
+        val s = _sffi_core_any_ops_value_as_int(left)
+        if s < 0: return -1
+        return any_cmp_uint_bits(s as u64, _sffi_core_any_ops_value_as_u64(right) as u64)
+    any_cmp_uint_bits(_sffi_core_any_ops_value_as_u64(left) as u64, _sffi_core_any_ops_value_as_u64(right) as u64)
 
 fn any_box_f64(value: f64) -> i64: _sffi_core_any_ops_value_float(value)
 
 pub fn rt_any_sub(left: i64, right: i64) -> i64:
     if any_is_float(left) or any_is_float(right):
         return any_box_f64(any_as_f64(left) - any_as_f64(right))
+    val lu = any_is_uint(left)
+    val ru = any_is_uint(right)
+    if lu or ru:
+        return _sffi_core_any_ops_value_u64((any_as_u64_bits(left, lu) - any_as_u64_bits(right, ru)) as i64)
     _sffi_core_any_ops_value_int(_sffi_core_any_ops_value_as_int(left) - _sffi_core_any_ops_value_as_int(right))
 
 pub fn rt_any_mul(left: i64, right: i64) -> i64:
     if any_is_float(left) or any_is_float(right):
         return any_box_f64(any_as_f64(left) * any_as_f64(right))
+    val lu = any_is_uint(left)
+    val ru = any_is_uint(right)
+    if lu or ru:
+        return _sffi_core_any_ops_value_u64((any_as_u64_bits(left, lu) * any_as_u64_bits(right, ru)) as i64)
     _sffi_core_any_ops_value_int(_sffi_core_any_ops_value_as_int(left) * _sffi_core_any_ops_value_as_int(right))
 
 fn any_int_div_invalid(left: i64, right: i64) -> bool:
@@ -101,6 +153,14 @@ fn any_int_div_invalid(left: i64, right: i64) -> bool:
 pub fn rt_any_div(left: i64, right: i64) -> i64:
     if any_is_float(left) or any_is_float(right):
         return any_box_f64(any_as_f64(left) / any_as_f64(right))
+    val lu = any_is_uint(left)
+    val ru = any_is_uint(right)
+    if lu or ru:
+        val ul = any_as_u64_bits(left, lu)
+        val ur = any_as_u64_bits(right, ru)
+        if ur == 0u64:
+            return _sffi_core_any_ops_value_u64(0)
+        return _sffi_core_any_ops_value_u64((ul / ur) as i64)
     val l = _sffi_core_any_ops_value_as_int(left)
     val r = _sffi_core_any_ops_value_as_int(right)
     if any_int_div_invalid(l, r):
@@ -110,6 +170,14 @@ pub fn rt_any_div(left: i64, right: i64) -> i64:
 pub fn rt_any_mod(left: i64, right: i64) -> i64:
     if any_is_float(left) or any_is_float(right):
         return any_box_f64(any_as_f64(left) % any_as_f64(right))
+    val lu = any_is_uint(left)
+    val ru = any_is_uint(right)
+    if lu or ru:
+        val ul = any_as_u64_bits(left, lu)
+        val ur = any_as_u64_bits(right, ru)
+        if ur == 0u64:
+            return _sffi_core_any_ops_value_u64(0)
+        return _sffi_core_any_ops_value_u64((ul % ur) as i64)
     val l = _sffi_core_any_ops_value_as_int(left)
     val r = _sffi_core_any_ops_value_as_int(right)
     if any_int_div_invalid(l, r):
@@ -128,19 +196,31 @@ fn any_are_texts(left: i64, right: i64) -> bool:
 pub fn rt_any_lt(left: i64, right: i64) -> i64:
     if any_are_texts(left, right): return if _sffi_core_any_ops_text_cmp(left, right) < 0: 1 else: 0
     if any_is_float(left) or any_is_float(right): return if any_as_f64(left) < any_as_f64(right): 1 else: 0
+    val lu = any_is_uint(left)
+    val ru = any_is_uint(right)
+    if lu or ru: return if any_cmp_uint(left, right, lu, ru) < 0: 1 else: 0
     if _sffi_core_any_ops_value_as_int(left) < _sffi_core_any_ops_value_as_int(right): 1 else: 0
 
 pub fn rt_any_gt(left: i64, right: i64) -> i64:
     if any_are_texts(left, right): return if _sffi_core_any_ops_text_cmp(left, right) > 0: 1 else: 0
     if any_is_float(left) or any_is_float(right): return if any_as_f64(left) > any_as_f64(right): 1 else: 0
+    val lu = any_is_uint(left)
+    val ru = any_is_uint(right)
+    if lu or ru: return if any_cmp_uint(left, right, lu, ru) > 0: 1 else: 0
     if _sffi_core_any_ops_value_as_int(left) > _sffi_core_any_ops_value_as_int(right): 1 else: 0
 
 pub fn rt_any_le(left: i64, right: i64) -> i64:
     if any_are_texts(left, right): return if _sffi_core_any_ops_text_cmp(left, right) <= 0: 1 else: 0
     if any_is_float(left) or any_is_float(right): return if any_as_f64(left) <= any_as_f64(right): 1 else: 0
+    val lu = any_is_uint(left)
+    val ru = any_is_uint(right)
+    if lu or ru: return if any_cmp_uint(left, right, lu, ru) <= 0: 1 else: 0
     if _sffi_core_any_ops_value_as_int(left) <= _sffi_core_any_ops_value_as_int(right): 1 else: 0
 
 pub fn rt_any_ge(left: i64, right: i64) -> i64:
     if any_are_texts(left, right): return if _sffi_core_any_ops_text_cmp(left, right) >= 0: 1 else: 0
     if any_is_float(left) or any_is_float(right): return if any_as_f64(left) >= any_as_f64(right): 1 else: 0
+    val lu = any_is_uint(left)
+    val ru = any_is_uint(right)
+    if lu or ru: return if any_cmp_uint(left, right, lu, ru) >= 0: 1 else: 0
     if _sffi_core_any_ops_value_as_int(left) >= _sffi_core_any_ops_value_as_int(right): 1 else: 0

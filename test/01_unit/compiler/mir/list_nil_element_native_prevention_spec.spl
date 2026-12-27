@@ -1,0 +1,45 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @cover src/runtime/runtime_native.c
+# @cover src/runtime/simple_core/core_string.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: bare print of a nil Any/list element prints `nil` in native code
+
+Guards against re-introducing the mistaken `print_any_nil` suppression branch
+that printed an empty line instead of `nil` for `print d[0]`, and pins that
+native `rt_to_string(nil)` renders `nil` across bare print, interpolation,
+list, and dict while keeping empty string distinct from nil.
+Row: `native_nil_element_prints_empty_2026-12-23`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os, file_read}
+use test.helpers.array_element_program.{ae_run}
+
+val NIL_PREVENTION_SRC = """
+fn print_any_elem(d: list):
+    print d[0]
+    val x = d[0]
+    print x
+    print "{d[0]}|{d[1]}"
+
+fn main():
+    print_any_elem([nil, "ok"])
+    val d = {"a": nil, "b": ""}
+    print d
+    val e: list = ["", nil]
+    print "[{e[0]}][{e[1]}]"
+"""
+
+describe "nil element native print prevention":
+    it "does not suppress nil Any print to an empty line in MIR print lowering":
+        val src = file_read("src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl")
+        expect(src).to_not_contain("print_any_nil")
+
+    if host_os() != "linux":
+        skip("prints nil for bare print, bound val, interpolation, and dict natively", "uses Linux linker flags")
+    else:
+        it "prints nil for bare print, bound val, interpolation, and dict natively":
+            val out = ae_run(NIL_PREVENTION_SRC, "list_nil_prevention")
+            expect(out).to_equal("nil\nnil\nnil|ok\n\{a: nil, b: \}\n[][nil]\n")

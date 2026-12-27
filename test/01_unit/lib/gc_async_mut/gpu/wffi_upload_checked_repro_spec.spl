@@ -1,0 +1,79 @@
+# @cover src/lib/gc_async_mut/gpu/cuda/cuda_compute.spl
+# @cover src/lib/gc_async_mut/gpu/rocm/hip_compute.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Checked WFFI byte-upload dispatch fails closed on CUDA and ROCm
+
+Reproducer for `wffi_with_bytes_unpacked_array_reported_as_success_2026-12-23`.
+Previously `cuda_buffer_upload_bytes` and `rocm_buffer_upload_bytes` called
+`spl_wffi_call_i64_with_bytes`, which returns 0 on any WFFI dispatch failure
+(null function pointer, invalid/unpacked byte array, out-of-bounds window),
+causing both backends to report `Ok(byte_len)` even though nothing was copied.
+"""
+
+use std.spec.*
+use std.common.text_bytes.{text_to_utf8_bytes}
+use std.gc_async_mut.gpu.cuda.cuda_compute.{CudaDevice, cuda_buffer_upload_bytes, cuda_libc_name}
+use std.gc_async_mut.gpu.rocm.hip_compute.{RocmDevice, rocm_buffer_upload_bytes}
+use std.gc_async_mut.slang.host.slang_host.{host_os_name}
+use std.nogc_sync_mut.sffi.dynamic.{spl_dlopen, spl_dlsym, spl_dlclose}
+
+@unsafe(reason: "passes a bounded caller-owned byte payload as one pointer argument and returns [status, value]", capabilities: [ffi, raw_ptr])
+extern fn spl_wffi_call_i64_with_bytes_checked(fptr: i64, prefix_args: [i64], bytes: [u8], offset: i64, length: i64, suffix_args: [i64]) -> [i64]
+
+fn zero_cuda_device(ctx: i64, f_setctx: i64) -> CudaDevice:
+    CudaDevice(name: "", ctx: ctx, f_setctx: f_setctx, f_malloc: 0, f_free: 0, f_htod: 0, f_dtoh: 0, f_sync: 0, f_modload: 0, f_getfn: 0, f_launch: 0, f_modunload: 0, f_rtc_create: 0, f_rtc_compile: 0, f_rtc_log_size: 0, f_rtc_log: 0, f_rtc_code_size: 0, f_rtc_code: 0, f_rtc_cubin_size: 0, f_rtc_cubin: 0, f_rtc_destroy: 0, cc: 0, c_malloc: 0, c_free: 0, c_memcpy: 0, scratch: 0, launch_scratch: 0, kernels: {}, modules: [], cu_dev: 0, f_release: 0, lib_c: 0, lib_drv: 0, lib_rtc: 0)
+
+fn zero_rocm_device() -> RocmDevice:
+    RocmDevice(name: "", f_malloc: 0, f_free: 0, f_htod: 0, f_dtoh: 0, f_sync: 0, f_modload: 0, f_getfn: 0, f_launch: 0, f_rtc_create: 0, f_rtc_compile: 0, f_rtc_log_size: 0, f_rtc_log: 0, f_rtc_code_size: 0, f_rtc_code: 0, f_rtc_destroy: 0, c_malloc: 0, c_free: 0, c_memcpy: 0, scratch: 0, launch_scratch: 0, kernels: {})
+
+describe "CUDA and ROCm checked WFFI upload":
+    it "returns Err instead of Ok(byte_len) when CUDA f_htod dispatch fails":
+        val libc = spl_dlopen(cuda_libc_name(host_os_name()))
+        expect(libc != 0).to_equal(true)
+        # isdigit(65) returns 0 with no side effects, satisfying _cuda_ensure_ctx.
+        val f_isdigit = spl_dlsym(libc, "isdigit")
+        expect(f_isdigit != 0).to_equal(true)
+        val res = cuda_buffer_upload_bytes(zero_cuda_device(65, f_isdigit), 4096, [1u8, 2u8, 3u8, 4u8], 0, 4)
+        spl_dlclose(libc)
+        expect(res.is_err()).to_equal(true)
+        expect(res.unwrap_err()).to_contain("WFFI dispatch failed")
+
+    it "returns Err instead of Ok(byte_len) when ROCm f_htod dispatch fails":
+        val res = rocm_buffer_upload_bytes(zero_rocm_device(), 4096, [1u8, 2u8, 3u8, 4u8], 0, 4)
+        expect(res.is_err()).to_equal(true)
+        expect(res.unwrap_err()).to_contain("WFFI dispatch failed")
+
+    it "treats zero-length ROCm upload as Ok(0) without dispatching":
+        val res = rocm_buffer_upload_bytes(zero_rocm_device(), 0, [1u8, 2u8], 2, 0)
+        expect(res.unwrap()).to_equal(0)
+
+    it "dispatches packed and dynamically pushed [u8] arrays through spl_wffi_call_i64_with_bytes_checked":
+        val libc = spl_dlopen(cuda_libc_name(host_os_name()))
+        expect(libc != 0).to_equal(true)
+        val f_strnlen = spl_dlsym(libc, "strnlen")
+        expect(f_strnlen != 0).to_equal(true)
+        # Packed bytes from text_to_utf8_bytes ("ab\0c")
+        val packed = text_to_utf8_bytes("ab")
+        val r_packed = spl_wffi_call_i64_with_bytes_checked(f_strnlen, [], packed, 0, packed.len(), [])
+        expect(r_packed.len()).to_equal(2)
+        expect(r_packed[0]).to_equal(0)
+        expect(r_packed[1]).to_equal(2)
+        # Dynamically pushed [u8] array: [65, 66, 0, 67] -> strnlen = 2, tail offset 3 len 1 -> 1
+        var pushed: [u8] = []
+        pushed.push(65u8)
+        pushed.push(66u8)
+        pushed.push(0u8)
+        pushed.push(67u8)
+        val r_pushed = spl_wffi_call_i64_with_bytes_checked(f_strnlen, [], pushed, 0, 4, [])
+        expect(r_pushed[0]).to_equal(0)
+        expect(r_pushed[1]).to_equal(2)
+        val r_tail = spl_wffi_call_i64_with_bytes_checked(f_strnlen, [], pushed, 3, 1, [])
+        expect(r_tail[0]).to_equal(0)
+        expect(r_tail[1]).to_equal(1)
+        # Null function pointer and OOB must report non-zero status
+        val r_null = spl_wffi_call_i64_with_bytes_checked(0, [], pushed, 0, 4, [])
+        expect(r_null[0]).to_equal(2)
+        val r_oob = spl_wffi_call_i64_with_bytes_checked(f_strnlen, [], pushed, 2, 5, [])
+        expect(r_oob[0]).to_equal(1)
+        spl_dlclose(libc)
