@@ -81,8 +81,6 @@ int main(void) {
     CHECK(rt_array_insert(H(n), 4, rt_value_u64(INT64_MIN + 7)));
     CHECK(rt_array_get(n, 0) == 6 && rt_array_get(n, 1) == 255 && rt_array_get(n, 2) == 5);
     CHECK(rt_array_get(n, 3) == 3 && rt_array_get(n, 4) == 7);
-    CHECK(rt_array_set(n, 0, rt_value_nil()));
-    CHECK(rt_array_get(n, 0) == (rt_value_nil() & 0xff));
 
     printf("PASS rt_array_extend_packed checks=%u u64_u64=1 self=1 u64_generic=1 generic_u64=1 bytes=1 boxed_u64=1\n", checks);
     return 0;

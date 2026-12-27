@@ -5331,13 +5331,46 @@ mod packed_f64_tests {
         }
     }
 
-    /// Values that are no integer are stored as before the boxed u64 repair.
+    /// A `[u64]` holding values >= 2^63 preserves unsigned `HeapUInt` across
+    /// `rt_array_get`, `rt_array_at`, `rt_array_pop`, `rt_array_remove`,
+    /// `rt_array_min`, `rt_array_max`, `rt_array_extend_i64` into a tagged
+    /// list, `rt_array_concat`, and display rendering, while a lazily-packed
+    /// signed `[i64]` (`LAZY_WORDS`) keeps `-1` signed.
     #[test]
-    fn byte_list_store_of_a_non_integer_is_unchanged() {
-        let text = rt_string_new(b"a".as_ptr(), 1);
-        for v in [text, RuntimeValue::from_float(1.5), RuntimeValue::from_bool(true), RuntimeValue::NIL] {
-            assert_eq!(stored_bytes(v), [((v.to_raw() as i64) >> 3) & 0xff; 5]);
+    fn u64_packed_large_values_preserve_unsigned_and_lazy_i64_stays_signed() {
+        let display = |v: RuntimeValue| text(crate::value::rt_value_to_string(v));
+
+        let big = words(&[u64::MAX as i64, (1u64 << 63) as i64]);
+        assert_eq!(display(big), "[18446744073709551615, 9223372036854775808]");
+        assert_eq!(rt_array_get(big, 0).as_heap_u64(), Some(u64::MAX));
+        assert_eq!(rt_array_get(big, 1).as_heap_u64(), Some(1u64 << 63));
+        assert_eq!(rt_array_min(big).as_heap_u64(), Some(1u64 << 63));
+        assert_eq!(rt_array_max(big).as_heap_u64(), Some(u64::MAX));
+
+        let extended = tagged(&[1]);
+        assert!(rt_array_extend_i64(extended, big, 2));
+        assert_eq!(display(extended), "[1, 18446744073709551615, 9223372036854775808]");
+        assert_eq!(rt_array_get(extended, 1).as_heap_u64(), Some(u64::MAX));
+
+        let joined = rt_array_concat(tagged(&[1]), big);
+        assert_eq!(display(joined), "[1, 18446744073709551615, 9223372036854775808]");
+
+        let pop_src = words(&[u64::MAX as i64]);
+        assert_eq!(rt_array_pop(pop_src).as_heap_u64(), Some(u64::MAX));
+
+        let rem_src = words(&[u64::MAX as i64, 5]);
+        assert_eq!(rt_array_remove(rem_src, 0).as_heap_u64(), Some(u64::MAX));
+
+        // Signed control: a lazily-packed `[i64]` array still renders `-1`.
+        let signed = tagged(&[-1]);
+        let ptr = get_typed_ptr_mut_packed::<RuntimeArray>(signed, HeapObjectType::Array).unwrap();
+        unsafe {
+            *((*ptr).data as *mut i64) = -1;
+            (*ptr).header.gc_flags |= gc_flags::U64_PACKED | gc_flags::LAZY_WORDS;
         }
+        assert_eq!(display(signed), "[-1]");
+        assert_eq!(rt_array_get(signed, 0).as_heap_u64(), None);
+        assert_eq!(rt_array_get(signed, 0).as_int(), -1);
     }
 
     const EXTEND_TRAP_ENV: &str = "SIMPLE_TEST_EXTEND_TRAP_OP";
@@ -5352,8 +5385,9 @@ mod packed_f64_tests {
         println!("NO-TRAP {op} {}", render(rt_array_concat_checked(left, right, floats)));
     }
 
-    /// Child: extend a packed list by an element it cannot hold. Prints NO-TRAP
-    /// and the destination when the extend returns.
+    /// Child: extend a packed list by an element it cannot hold, extend with a
+    /// non-array source, or store a non-integer into a `[u8]`. Prints NO-TRAP
+    /// and the destination when the call returns.
     #[test]
     fn extend_type_trap_child() {
         let Ok(op) = std::env::var(EXTEND_TRAP_ENV) else {
@@ -5362,6 +5396,51 @@ mod packed_f64_tests {
         let bytes = rt_byte_array_new(1);
         let texts = tagged(&[1]);
         assert!(rt_array_push(texts, rt_string_new(b"a".as_ptr(), 1)));
+        let non_int = |kind: &str| match kind {
+            "text" => rt_string_new(b"a".as_ptr(), 1),
+            "float" => RuntimeValue::from_float(2.5),
+            "bool" => RuntimeValue::from_bool(true),
+            "nil" => RuntimeValue::NIL,
+            other => panic!("unknown non-int {other}"),
+        };
+        if let Some(rest) = op.strip_prefix("byte_") {
+            let (action, kind) = rest.split_once('_').expect("action_kind");
+            let dst = byte_list();
+            let v = non_int(kind);
+            match action {
+                "push" => {
+                    let _ = rt_array_push(dst, v);
+                }
+                "pushnogrow" => {
+                    let grown = rt_byte_array_new(4);
+                    let _ = rt_array_push_no_grow(grown, v);
+                    println!("NO-TRAP {op} {}", render(grown));
+                    return;
+                }
+                "set" => {
+                    let _ = rt_array_set(dst, 0, v);
+                }
+                "insert" => {
+                    let _ = rt_array_insert(dst, 0, v);
+                }
+                other => panic!("unknown byte action {other}"),
+            }
+            println!("NO-TRAP {op} {}", render(dst));
+            return;
+        }
+        if let Some(rest) = op.strip_prefix("extend_nonarray_") {
+            let dst = tagged(&[1, 2]);
+            let (src, count) = match rest {
+                "text_neg" => (rt_string_new(b"ab".as_ptr(), 2), -1),
+                "text_pos" => (rt_string_new(b"ab".as_ptr(), 2), 2),
+                "int_neg" => (RuntimeValue::from_int(5), -1),
+                "nil_zero" => (RuntimeValue::NIL, 0),
+                other => panic!("unknown nonarray {other}"),
+            };
+            let _ = rt_array_extend_i64(dst, src, count);
+            println!("NO-TRAP {op} {}", render(dst));
+            return;
+        }
         let (dst, src) = match op.as_str() {
             "bytes_from_text" => (bytes, texts),
             "words_from_text" => (words(&[7]), texts),
@@ -5390,12 +5469,30 @@ mod packed_f64_tests {
         let exe = std::env::current_exe().expect("test binary");
         let not_an_integer = "Runtime error: array extend: a list of integers takes only integers. Refusing to copy.";
         let not_an_array = "Runtime error: array concat expects an array argument.";
+        let extend_not_an_array = "Runtime error: array extend expects an array argument.";
         for (op, line) in [
             ("bytes_from_text", Some(not_an_integer)),
             ("words_from_text", Some(not_an_integer)),
             ("bytes_from_f64", Some(not_an_integer)),
             ("f64_from_ints", Some(F64_STORE_PANIC_LINE)),
             ("control", None),
+            ("extend_nonarray_text_neg", Some(extend_not_an_array)),
+            ("extend_nonarray_text_pos", Some(extend_not_an_array)),
+            ("extend_nonarray_int_neg", Some(extend_not_an_array)),
+            ("extend_nonarray_nil_zero", Some(extend_not_an_array)),
+            ("byte_push_text", Some(not_an_integer)),
+            ("byte_push_float", Some(not_an_integer)),
+            ("byte_push_bool", Some(not_an_integer)),
+            ("byte_push_nil", Some(not_an_integer)),
+            ("byte_pushnogrow_nil", Some(not_an_integer)),
+            ("byte_set_text", Some(not_an_integer)),
+            ("byte_set_float", Some(not_an_integer)),
+            ("byte_set_bool", Some(not_an_integer)),
+            ("byte_set_nil", Some(not_an_integer)),
+            ("byte_insert_text", Some(not_an_integer)),
+            ("byte_insert_float", Some(not_an_integer)),
+            ("byte_insert_bool", Some(not_an_integer)),
+            ("byte_insert_nil", Some(not_an_integer)),
             ("concat_f64_ints", Some(F64_STORE_PANIC_LINE)),
             ("concat_f64_bytes", Some(F64_STORE_PANIC_LINE)),
             ("concat_boxed_floats_words", Some(F64_STORE_PANIC_LINE)),

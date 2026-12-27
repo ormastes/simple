@@ -1,0 +1,41 @@
+# @cover src/compiler_rust/runtime/src/value/collections.rs
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_stmt.rs
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_expr_method.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Reproducer: storing a non-integer into [u8] via index store, push, or insert stops with exit 70
+
+Bug: seed_u8_list_takes_non_integer_without_stopping_2026-12-25
+"""
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_get, process_run_timeout}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+
+val FIXTURE = "test/fixtures/compiler/seed_jit_collections_p2/u8_non_int_store.spl"
+val MSG = "a list of integers takes only integers"
+val REPRO_CASES = [
+    "set_nil", "push_nil", "insert_nil",
+    "set_float", "push_float", "insert_float",
+    "set_text", "push_text", "insert_text",
+    "set_bool", "push_bool", "insert_bool"
+]
+
+fn compiler_path() -> text:
+    env_get("SIMPLE_BINARY") ?? self_exe_path() ?? env_get("SIMPLE_SPEC_COMPILER") ?? "bin/simple"
+
+fn run_jit(chosen: text) -> (text, text, i64):
+    process_run_timeout(
+        "env",
+        ["SIMPLE_RUST_SEED_WARNING=0", "SIMPLE_EXECUTION_MODE=jit", "SIMPLE_JIT_STRICT_ALL=1", "SEED_U8_CASE=" + chosen, compiler_path(), "run", FIXTURE],
+        60000
+    )
+
+describe "non-integer store into [u8] in strict JIT":
+    it "stops with the extend integer-list message and exit 70 across index store, push, and insert":
+        var wrong: [text] = []
+        for chosen in REPRO_CASES:
+            val (out, err, code) = run_jit(chosen)
+            val ok = code == 70 and not out.contains("UNEXPECTED_STORE") and not err.contains("jit-fallback") and err.contains(MSG)
+            if not ok:
+                wrong.push("{chosen}: rc={code} out={out} err={err}")
+        expect(wrong).to_equal([])

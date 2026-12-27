@@ -1,0 +1,45 @@
+# @cover src/compiler_rust/runtime/src/value/collections.rs
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_expr_method.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: dynamic extend rejects non-list arguments across [i64], [u8], and [u64] while valid extends succeed
+
+Bug: seed_jit_list_extend_non_list_silent_noop_2026-12-25
+"""
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_get, process_run_timeout}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+
+val FIXTURE = "test/fixtures/compiler/seed_jit_collections_p2/extend_non_list_dynamic.spl"
+val BAD_CASES = [
+    "i64_text", "i64_int", "i64_nil", "i64_bool", "i64_float",
+    "u8_text", "u8_nil", "u64_text", "u64_int"
+]
+
+fn compiler_path() -> text:
+    env_get("SIMPLE_BINARY") ?? self_exe_path() ?? env_get("SIMPLE_SPEC_COMPILER") ?? "bin/simple"
+
+fn run_case(mode: text, chosen: text) -> (text, text, i64):
+    process_run_timeout(
+        "env",
+        ["SIMPLE_RUST_SEED_WARNING=0", "SIMPLE_EXECUTION_MODE=" + mode, "SIMPLE_JIT_STRICT_ALL=1", "SEED_COLL_CASE=" + chosen, compiler_path(), "run", FIXTURE],
+        60000
+    )
+
+describe "extend non-list prevention across list kinds":
+    it "stops for every non-list argument in strict JIT and interpreter":
+        for mode in ["jit", "interpret"]:
+            var wrong: [text] = []
+            for chosen in BAD_CASES:
+                val (out, err, code) = run_case(mode, chosen)
+                val ok = code != 0 and not out.contains("UNEXPECTED_DONE") and not err.contains("jit-fallback") and err.contains("array")
+                if not ok:
+                    wrong.push("{mode}/{chosen}: rc={code} out={out} err={err}")
+            expect(wrong).to_equal([])
+
+    it "keeps valid extends working (non-vacuity control)":
+        for mode in ["jit", "interpret"]:
+            val (out, err, code) = run_case(mode, "ok")
+            expect(code).to_equal(0)
+            expect(err.contains("jit-fallback")).to_equal(false)
+            expect(out.trim()).to_equal("[1, 2, 3, 4] [1, 2] [1, 2, 3] [1, 2, 3]")

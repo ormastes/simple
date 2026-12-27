@@ -653,7 +653,7 @@ pub(crate) fn compile_builtin_method<M: Module>(
         }
         ("Array", "merge") | ("array", "merge") => {
             let other_val = ctx.get_vreg(&args[0])?;
-            let count = call_len_method(ctx, builder, "rt_array_len", other_val);
+            let count = builder.ins().iconst(types::I64, -1);
             let _ = call_runtime_3(ctx, builder, "rt_array_extend_i64", receiver_val, other_val, count);
             Some(receiver_val)
         }

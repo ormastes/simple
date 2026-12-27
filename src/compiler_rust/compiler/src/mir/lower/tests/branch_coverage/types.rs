@@ -348,16 +348,29 @@ fn any_condition_decodes_truthiness() {
     assert!(!has_inst(&typed, is_truthy_call));
 }
 
-/// Pushing an `ANY` element into a `[u8]` must decode it before the typed
-/// byte push (JIT inflate: `out.push(block_out[k])` stored the tag word's byte).
+/// Pushing an `ANY` element into a `[u8]` must route through generic
+/// `rt_array_push` (never raw `rt_typed_bytes_u8_push`), so tagged integers
+/// (including boxed `u64`) decode to their low byte and non-integers trap
+/// instead of writing garbage address/tag bytes.
+/// Bug: seed_u8_list_takes_non_integer_without_stopping_2026-12-25
 #[test]
 fn any_push_into_u8_array_is_decoded() {
     let mir = compile_to_mir(
         "fn test(xs: [Any]) -> [u8]:\n    var out: [u8] = []\n    out.push(xs[0])\n    out\n",
     )
     .unwrap();
-    assert!(has_inst(&mir, |i| matches!(i, MirInst::UnboxInt { .. })));
     assert!(has_inst(&mir, |i| {
+        matches!(i, MirInst::Call { target, .. } if target == &CallTarget::from_name("rt_array_push"))
+    }));
+    assert!(!has_inst(&mir, |i| {
+        matches!(i, MirInst::Call { target, .. } if target == &CallTarget::from_name("rt_typed_bytes_u8_push"))
+    }));
+    // Typed integer pushes still take the raw byte fast path.
+    let typed = compile_to_mir(
+        "fn test(b: u8) -> [u8]:\n    var out: [u8] = []\n    out.push(b)\n    out\n",
+    )
+    .unwrap();
+    assert!(has_inst(&typed, |i| {
         matches!(i, MirInst::Call { target, .. } if target == &CallTarget::from_name("rt_typed_bytes_u8_push"))
     }));
 }

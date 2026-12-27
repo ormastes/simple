@@ -907,6 +907,10 @@ impl<'a> MirLowerer<'a> {
             && !receiver_elem_ty.is_some_and(Self::is_narrow_int_array_element)
         {
             self.box_u64_runtime_value(item_reg_raw)?
+        } else if needs_item_int_boxing && item_ty == TypeId::BOOL {
+            // Canonical tagged bool RuntimeValue (matches push/literals/index_of),
+            // so inserting a bool into `[u8]` traps as non-integer instead of 1.
+            self.box_scalar_for_tagged_slot(TypeId::ANY, item_ty, item_reg_raw)?
         } else if needs_item_int_boxing || needs_item_float_boxing {
             let use_float = needs_item_float_boxing;
             let raw_val = if !use_float && item_ty != TypeId::BOOL {
@@ -936,7 +940,7 @@ impl<'a> MirLowerer<'a> {
                 boxed
             })?
         } else if item_ty == TypeId::ANY
-            && receiver_elem_ty.is_some_and(Self::is_narrow_int_array_element)
+            && receiver_elem_ty.is_some_and(|et| Self::is_narrow_int_array_element(et) && et != TypeId::U8)
         {
             let elem_ty = receiver_elem_ty.unwrap();
             let unboxed = self.unbox_scalar_for_raw_slot(elem_ty, TypeId::ANY, item_reg_raw)?;
@@ -2694,6 +2698,17 @@ impl<'a> MirLowerer<'a> {
 
         if is_array_append_method
             && args.len() == 1
+            && matches!(
+                args[0].ty,
+                TypeId::I8
+                    | TypeId::I16
+                    | TypeId::I32
+                    | TypeId::I64
+                    | TypeId::U8
+                    | TypeId::U16
+                    | TypeId::U32
+                    | TypeId::U64
+            )
             && [Some(receiver.ty), receiver_local_ty].into_iter().flatten().any(|ty| {
                 self.type_registry
                     .and_then(|tr| tr.get(ty))
@@ -2915,7 +2930,7 @@ impl<'a> MirLowerer<'a> {
                 arg_regs[0] = boxed_arg;
             } else if push_arg_ty == TypeId::ANY
                 && !receiver_element_is_function
-                && receiver_elem_ty.is_some_and(Self::is_narrow_int_array_element)
+                && receiver_elem_ty.is_some_and(|et| Self::is_narrow_int_array_element(et) && et != TypeId::U8)
             {
                 let elem_ty = receiver_elem_ty.unwrap();
                 let unboxed = self.unbox_scalar_for_raw_slot(elem_ty, TypeId::ANY, arg_regs[0])?;
@@ -3132,7 +3147,23 @@ impl<'a> MirLowerer<'a> {
             };
             let left = element(receiver.ty).or_else(|| receiver_local_ty.and_then(element));
             let right = element(args[0].ty).or_else(|| self.recover_receiver_type(&args[0]).and_then(element));
-            if let Some(elem_ty) = left.filter(|&et| Self::is_narrow_int_array_element(et) && right != Some(et)) {
+            if let Some(elem_ty) = left.filter(|&et| {
+                Self::is_narrow_int_array_element(et)
+                    && right != Some(et)
+                    && matches!(
+                        right,
+                        Some(
+                            TypeId::I8
+                                | TypeId::I16
+                                | TypeId::I32
+                                | TypeId::I64
+                                | TypeId::U8
+                                | TypeId::U16
+                                | TypeId::U32
+                                | TypeId::U64
+                        )
+                    )
+            }) {
                 if !self.array_push_returns_header {
                     let dest = if elem_ty == TypeId::U8 {
                         self.with_func(|func, current_block| {
@@ -3237,9 +3268,24 @@ impl<'a> MirLowerer<'a> {
                     }
                 }
             }
-            if let Some(elem_ty) = dst_element
-                .filter(|&et| Self::is_narrow_int_array_element(et) && source_element != Some(et))
-            {
+            if let Some(elem_ty) = dst_element.filter(|&et| {
+                Self::is_narrow_int_array_element(et)
+                    && et != TypeId::U8
+                    && source_element != Some(et)
+                    && matches!(
+                        source_element,
+                        Some(
+                            TypeId::I8
+                                | TypeId::I16
+                                | TypeId::I32
+                                | TypeId::I64
+                                | TypeId::U8
+                                | TypeId::U16
+                                | TypeId::U32
+                                | TypeId::U64
+                        )
+                    )
+            }) {
                 if !self.array_push_returns_header {
                     self.emit_narrow_int_array_extend(receiver_reg, arg_regs[0], elem_ty)?;
                     return Ok(receiver_reg);
@@ -3248,11 +3294,11 @@ impl<'a> MirLowerer<'a> {
             return self.with_func(|func, current_block| {
                 let count = func.new_vreg();
                 let block = func.block_mut(current_block).unwrap();
-                block.instructions.push(MirInst::Call {
-                    dest: Some(count),
-                    target: crate::mir::effects::CallTarget::from_name("rt_array_len"),
-                    args: vec![arg_regs[0]],
-                });
+                // Pass -1 ("all elements of src") instead of calling
+                // `rt_array_len(arg)` first: the inlined `rt_array_len`
+                // dereferences non-pointer tagged ints/bools before
+                // `rt_array_extend_i64` can validate and trap.
+                block.instructions.push(MirInst::ConstInt { dest: count, value: -1 });
                 block.instructions.push(MirInst::Call {
                     dest: None,
                     target: crate::mir::effects::CallTarget::from_name("rt_array_extend_i64"),

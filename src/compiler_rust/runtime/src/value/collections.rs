@@ -755,17 +755,20 @@ unsafe fn packed_store_word(arr: *mut RuntimeArray, value: RuntimeValue) -> u64 
 }
 
 /// The word an integer-packed array stores for `value`; a byte array keeps its
-/// low byte. `as_int` decodes every integer except a boxed u64 (2^63 or more),
-/// for which it gives bits of the box's address.
+/// low byte. A non-integer (nil, float, text, bool, object, ...) is a runtime
+/// type error with the same message and exit status (70) as `extend`.
 #[inline]
 fn int_store_word(value: RuntimeValue) -> i64 {
     if value.is_int() {
         return value.as_int();
     }
-    match value.as_heap_u64() {
-        Some(wide) => wide as i64,
-        None => value.as_int(),
+    if let Some(wide) = value.as_heap_i64() {
+        return wide;
     }
+    if let Some(wide) = value.as_heap_u64() {
+        return wide as i64;
+    }
+    int_list_extend_trap()
 }
 
 /// The double a generic (type-erased) store may put into a packed `[f64]`
@@ -1437,11 +1440,25 @@ impl RuntimeArray {
         std::slice::from_raw_parts(self.data, self.len as usize)
     }
 
+    /// Convert a raw word from a word-packed array into a tagged RuntimeValue.
+    /// A `LAZY_WORDS` array came from `[i64]` (signed words); every other
+    /// integer word-packed array is `[u64]` (unsigned words, so `>= 2^60`
+    /// stays a lossless `HeapUInt` instead of wrapping negative).
+    #[inline]
+    fn word_to_value(&self, word: u64) -> RuntimeValue {
+        if self.is_lazy_words() {
+            RuntimeValue::from_int(word as i64)
+        } else {
+            encode_unpacked_u64_slot(word as i64)
+        }
+    }
+
     /// Element `i` (caller guarantees `i < len`) as a tagged RuntimeValue,
     /// exactly as `rt_array_get` hands it out. A BYTES (`[u8]`) or U64_PACKED
     /// (`[u64]`) array holds RAW 1-/8-byte elements, which `as_slice()` would
     /// read as 8-byte tagged slots (past a byte buffer); they are read at
-    /// their own width (byte-order independent) and tagged with `from_int`.
+    /// their own width (byte-order independent) and tagged with `from_int`
+    /// (or `from_u64` for unsigned words >= 2^60).
     ///
     /// # Safety
     /// The caller must ensure the RuntimeArray was properly allocated and
@@ -1455,7 +1472,7 @@ impl RuntimeArray {
             return RuntimeValue::from_float(self.f64_at(i));
         }
         if self.is_u64_packed() {
-            return RuntimeValue::from_int(*(self.data as *const u64).add(i) as i64);
+            return self.word_to_value(*(self.data as *const u64).add(i));
         }
         *self.data.add(i)
     }
@@ -2159,7 +2176,7 @@ pub extern "C" fn rt_array_get(array: RuntimeValue, index: i64) -> RuntimeValue 
             return RuntimeValue::from_float((*arr).f64_at(idx as usize));
         }
         if (*arr).is_u64_packed() {
-            return RuntimeValue::from_int(*((*arr).data as *const u64).add(idx as usize) as i64);
+            return (*arr).word_to_value(*((*arr).data as *const u64).add(idx as usize));
         }
         (*arr).as_slice()[idx as usize]
     }
@@ -2218,7 +2235,7 @@ pub extern "C" fn rt_array_at(array: RuntimeValue, index: i64) -> RuntimeValue {
         } else if (*arr).is_f64_packed() {
             RuntimeValue::from_float((*arr).f64_at(index as usize))
         } else if (*arr).is_u64_packed() {
-            RuntimeValue::from_int(*((*arr).data as *const u64).add(index as usize) as i64)
+            (*arr).word_to_value(*((*arr).data as *const u64).add(index as usize))
         } else {
             (*arr).as_slice()[index as usize]
         };
@@ -2484,10 +2501,11 @@ fn decode_typed_u64_slot(raw: RuntimeValue) -> i64 {
 /// Encode a `u64` word for an unpacked `[u64]` RuntimeValue slot, preserving bits 60..63 via `HeapUInt`.
 #[inline]
 fn encode_unpacked_u64_slot(value: i64) -> RuntimeValue {
-    if RuntimeValue::fits_inline_int(value) {
+    let raw = value as u64;
+    if raw <= (i64::MAX as u64 >> 3) {
         RuntimeValue::from_int(value)
     } else {
-        RuntimeValue::from_u64(value as u64)
+        RuntimeValue::from_u64(raw)
     }
 }
 
@@ -2922,9 +2940,16 @@ fn f64_into_words_trap() -> ! {
     std::process::exit(70);
 }
 
-/// An element that is no integer, extended into a packed list of integers.
+/// An element that is no integer, stored or extended into a packed list of integers.
 fn int_list_extend_trap() -> ! {
     eprintln!("Runtime error: array extend: a list of integers takes only integers. Refusing to copy.");
+    crate::sandbox_exit::before_fatal();
+    std::process::exit(70);
+}
+
+/// `extend` called with a source or destination that is not an array.
+fn array_extend_non_array_trap() -> ! {
+    eprintln!("Runtime error: array extend expects an array argument.");
     crate::sandbox_exit::before_fatal();
     std::process::exit(70);
 }
@@ -3309,6 +3334,8 @@ pub extern "C" fn rt_array_push_grow(array: RuntimeValue, value: RuntimeValue) -
     unsafe {
         unpack_for_foreign_value(arr, value);
         if (*arr).is_byte_packed() {
+            // Validate before growing so a trapped push leaves the array untouched.
+            let byte = int_store_word(value) as u8;
             if (*arr).len >= (*arr).capacity {
                 let old_cap = (*arr).capacity;
                 let new_cap = (old_cap * 2).max(4);
@@ -3327,12 +3354,14 @@ pub extern "C" fn rt_array_push_grow(array: RuntimeValue, value: RuntimeValue) -
                 (*arr).data = new_data;
                 (*arr).capacity = new_cap;
             }
-            *((*arr).data as *mut u8).add((*arr).len as usize) = int_store_word(value) as u8;
+            *((*arr).data as *mut u8).add((*arr).len as usize) = byte;
             (*arr).len += 1;
             return true;
         }
 
         if (*arr).is_u64_packed() {
+            // Validate before growing so a trapped push leaves the array untouched.
+            let word = packed_store_word(arr, value);
             if (*arr).len >= (*arr).capacity {
                 let old_cap = (*arr).capacity;
                 let new_cap = (old_cap * 2).max(4);
@@ -3351,7 +3380,7 @@ pub extern "C" fn rt_array_push_grow(array: RuntimeValue, value: RuntimeValue) -
                 (*arr).data = new_data;
                 (*arr).capacity = new_cap;
             }
-            *((*arr).data as *mut u64).add((*arr).len as usize) = packed_store_word(arr, value);
+            *((*arr).data as *mut u64).add((*arr).len as usize) = word;
             (*arr).len += 1;
             return true;
         }
@@ -3394,14 +3423,21 @@ pub extern "C" fn rt_array_push_grow(array: RuntimeValue, value: RuntimeValue) -
 /// Returns `false` if either pointer is invalid or allocation fails.
 #[no_mangle]
 pub extern "C" fn rt_array_extend_i64(dst: RuntimeValue, src: RuntimeValue, count: i64) -> bool {
-    if count <= 0 {
+    let Some(dst_arr) = get_typed_ptr_mut::<RuntimeArray>(dst, HeapObjectType::Array) else {
+        array_extend_non_array_trap()
+    };
+    let Some(src_arr) = get_typed_ptr::<RuntimeArray>(src, HeapObjectType::Array) else {
+        array_extend_non_array_trap()
+    };
+    if count == 0 {
         return true;
     }
-    let n = count as u64;
-    let dst_arr = as_typed_ptr!(mut dst, HeapObjectType::Array, RuntimeArray, false);
-    let src_arr = as_typed_ptr!(src, HeapObjectType::Array, RuntimeArray, false);
     unsafe {
         let src_len = (*src_arr).len;
+        let n = if count < 0 { src_len } else { count as u64 };
+        if n == 0 {
+            return true;
+        }
         if n > src_len {
             return false;
         }
@@ -3629,7 +3665,7 @@ pub extern "C" fn rt_array_pop(array: RuntimeValue) -> RuntimeValue {
             return RuntimeValue::from_float((*arr).f64_at((*arr).len as usize));
         }
         if (*arr).is_u64_packed() {
-            return RuntimeValue::from_int(*((*arr).data as *const u64).add((*arr).len as usize) as i64);
+            return (*arr).word_to_value(*((*arr).data as *const u64).add((*arr).len as usize));
         }
         *(*arr).data.add((*arr).len as usize)
     }
@@ -3690,13 +3726,13 @@ pub extern "C" fn rt_array_remove(array: RuntimeValue, index: i64) -> RuntimeVal
         }
         if (*arr).is_u64_packed() {
             let base = (*arr).data as *mut u64;
-            let removed = *base.add(idx) as i64;
+            let removed = *base.add(idx);
             std::ptr::copy(base.add(idx + 1), base.add(idx), last - idx);
             (*arr).len -= 1;
             if (*arr).is_f64_packed() {
-                return RuntimeValue::from_float(f64::from_bits(removed as u64));
+                return RuntimeValue::from_float(f64::from_bits(removed));
             }
-            return RuntimeValue::from_int(removed);
+            return (*arr).word_to_value(removed);
         }
         let base = (*arr).data;
         let removed = *base.add(idx);
@@ -9143,16 +9179,11 @@ pub extern "C" fn rt_array_sort(array: RuntimeValue) -> bool {
         }
         if (*arr).is_u64_packed() {
             let len = (*arr).len as usize;
-            let mut words: Vec<u64> = (0..len)
-                .map(|i| rt_array_get(array, i as i64).as_int() as u64)
-                .collect();
+            let words = std::slice::from_raw_parts_mut((*arr).data as *mut u64, len);
             if polled {
-                sandbox_polled_sort(&mut words, rt_sorted_u64_cmp);
+                sandbox_polled_sort(words, rt_sorted_u64_cmp);
             } else {
                 words.sort_by(rt_sorted_u64_cmp);
-            }
-            for (i, w) in words.into_iter().enumerate() {
-                rt_array_set(array, i as i64, RuntimeValue::from_int(w as i64));
             }
             return true;
         }
@@ -9912,7 +9943,7 @@ pub extern "C" fn rt_array_min(array: RuntimeValue) -> RuntimeValue {
             } else {
                 std::slice::from_raw_parts((*arr).data as *const u64, len).iter().copied().min()
             };
-            return best.map_or(RuntimeValue::NIL, |w| RuntimeValue::from_int(w as i64));
+            return best.map_or(RuntimeValue::NIL, |w| (*arr).word_to_value(w));
         }
         let view = (*arr).tagged_view();
         let slice = &view[..];
@@ -9970,7 +10001,7 @@ pub extern "C" fn rt_array_max(array: RuntimeValue) -> RuntimeValue {
             } else {
                 std::slice::from_raw_parts((*arr).data as *const u64, len).iter().copied().max()
             };
-            return best.map_or(RuntimeValue::NIL, |w| RuntimeValue::from_int(w as i64));
+            return best.map_or(RuntimeValue::NIL, |w| (*arr).word_to_value(w));
         }
         let view = (*arr).tagged_view();
         let slice = &view[..];
