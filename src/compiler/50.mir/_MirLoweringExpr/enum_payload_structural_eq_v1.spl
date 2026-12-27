@@ -441,12 +441,104 @@ impl MirLowering:
         self.builder = b
         result
 
+    me eq_tuple_field_mir_type_v1(type_: HirType) -> MirType?:
+        """Physical native-tuple slot MIR type for structural `==` recovery.
+        Widens `result_try_tuple_field_type` for `==` only (leaving `Result`
+        try-unwrap admission rules untouched): admits any concrete Dict key/value,
+        unsized Arrays (including `[T?]`), Optional handles, Result handles,
+        generic Enums/Structs, Trait objects, Char and f32."""
+        if hir_type_has_unresolved_type_param(type_) or self.hir_type_is_bare_type_param(type_):
+            return None
+        match type_.kind:
+            case HirTypeKind.Infer(_, _) | HirTypeKind.Error | HirTypeKind.Any:
+                return None
+            case HirTypeKind.Tuple(_):
+                return self.eq_tuple_payload_mir_type_v1(type_)
+            case HirTypeKind.Int(_, _) | HirTypeKind.Bool | HirTypeKind.Char:
+                return Some(self.lower_type(type_))
+            case HirTypeKind.Float(bits):
+                if bits == 32: return Some(MirType.f32())
+                if bits == 64: return Some(MirType.f64())
+                return None
+            case HirTypeKind.Str:
+                return Some(MirType(kind: MirTypeKind.Opaque("str")))
+            case HirTypeKind.Dict(key_t, val_t):
+                if self.eq_tuple_field_mir_type_v1(key_t) == None or self.eq_tuple_field_mir_type_v1(val_t) == None:
+                    return None
+                return Some(MirType(kind: MirTypeKind.Dict(MirType.i64(), MirType.i64())))
+            case HirTypeKind.Array(elem, size):
+                if size != None: return None
+                val elem_mir_opt: MirType? = match elem.kind:
+                    case HirTypeKind.Optional(_) | HirTypeKind.Dict(_, _) | HirTypeKind.Result(_, _):
+                        if self.eq_tuple_field_mir_type_v1(elem) != None: Some(MirType.i64()) else: None
+                    case HirTypeKind.Str:
+                        Some(MirType(kind: MirTypeKind.Opaque("str")))
+                    case HirTypeKind.Tuple(_):
+                        self.eq_tuple_payload_mir_type_v1(elem)
+                    case HirTypeKind.Array(_, _):
+                        self.eq_tuple_field_mir_type_v1(elem)
+                    case _:
+                        self.eq_tuple_field_mir_type_v1(elem)
+                if val elem_mir = elem_mir_opt:
+                    return Some(MirType(kind: MirTypeKind.Array(elem_mir, 0)))
+                return None
+            case HirTypeKind.Optional(inner):
+                if self.eq_tuple_field_mir_type_v1(inner) == None:
+                    return None
+                return Some(MirType.i64())
+            case HirTypeKind.Result(ok_t, err_t):
+                if self.eq_tuple_field_mir_type_v1(ok_t) == None or self.eq_tuple_field_mir_type_v1(err_t) == None:
+                    return None
+                return Some(MirType.i64())
+            case HirTypeKind.Named(sym, args):
+                if not self.symbols.symbols.has(sym.id): return None
+                val info: HirSymbol = self.symbols.symbols[sym.id]
+                for arg in args:
+                    if self.eq_tuple_field_mir_type_v1(arg) == None:
+                        return None
+                match info.kind:
+                    case SymbolKind.Trait:
+                        if self.native_trait_owner_for_type(type_) == "": return None
+                        return Some(self.lower_type(type_))
+                    case SymbolKind.Enum:
+                        return Some(self.lower_type(type_))
+                    case SymbolKind.Struct | SymbolKind.Class:
+                        if self.enum_eq_resolve_struct_key_v1(sym) == "": return None
+                        return Some(self.lower_type(type_))
+                    case _:
+                        return None
+            case _:
+                return None
+
+    me eq_tuple_payload_mir_type_v1(type_: HirType) -> MirType?:
+        match type_.kind:
+            case HirTypeKind.Tuple(elements):
+                if elements.len() == 0: return None
+                var fields: [MirType] = []
+                for element in elements:
+                    if val field = self.eq_tuple_field_mir_type_v1(element):
+                        fields.push(field)
+                    else:
+                        return None
+                Some(MirType(kind: MirTypeKind.Tuple(fields)))
+            case _: None
+
+    me recover_eq_tuple_payload_v1(raw: LocalId, expected: HirType) -> LocalId:
+        if val tuple_type = self.result_try_tuple_payload_type(expected):
+            val value = self.recover_result_tuple_payload(raw, tuple_type)
+            self.remember_local_hir_type(value.id, expected, 0, 0)
+            return value
+        if val eq_tuple_type = self.eq_tuple_payload_mir_type_v1(expected):
+            val value = self.recover_result_tuple_payload(raw, eq_tuple_type)
+            self.remember_local_hir_type(value.id, expected, 0, 0)
+            return value
+        self.recover_optional_tuple_payload(raw, expected)
+
     me enum_eq_tuple_layout_known_v1(slot_type: HirType) -> bool:
-        """False for a tuple, also an optional one, whose members have no proven
-        native layout (`(i64, Dict<i64, P>)`). Reading it stops the build, so
-        such a payload keeps the runtime comparison."""
+        """True when a tuple (or optional tuple) payload has a proven native
+        slot layout for structural equality."""
         match slot_type.kind:
-            case HirTypeKind.Tuple(_): self.result_try_tuple_payload_type(slot_type) != None
+            case HirTypeKind.Tuple(_): self.result_try_tuple_payload_type(slot_type) != None or self.eq_tuple_payload_mir_type_v1(slot_type) != None
             case HirTypeKind.Optional(inner): self.enum_eq_tuple_layout_known_v1(inner)
             case _: true
 
@@ -504,18 +596,22 @@ impl MirLowering:
                 if self.enum_eq_slot_needs_structural_v1(inner, []) and self.enum_eq_tuple_layout_known_v1(inner):
                     return self.lower_optional_eq_v1(raw_l, raw_r, inner, false, slot_type.span)
             case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
+                if self.is_scalar_optional_type(element):
+                    val list_l = if tuple_slot: self.decode_enum_tuple_payload_slot_v1(raw_l, slot_type) else: self.decode_declared_enum_payload_slot(raw_l, slot_type)
+                    val list_r = if tuple_slot: self.decode_enum_tuple_payload_slot_v1(raw_r, slot_type) else: self.decode_declared_enum_payload_slot(raw_r, slot_type)
+                    return self.lower_optional_array_eq_v1(list_l, list_r, element, false)
                 if self.element_needs_typed_eq_v1(element):
-                    val list_l = self.decode_declared_enum_payload_slot(raw_l, slot_type)
-                    val list_r = self.decode_declared_enum_payload_slot(raw_r, slot_type)
+                    val list_l = if tuple_slot: self.decode_enum_tuple_payload_slot_v1(raw_l, slot_type) else: self.decode_declared_enum_payload_slot(raw_l, slot_type)
+                    val list_r = if tuple_slot: self.decode_enum_tuple_payload_slot_v1(raw_r, slot_type) else: self.decode_declared_enum_payload_slot(raw_r, slot_type)
                     return self.lower_typed_array_eq_v1(list_l, list_r, element, false)
             case HirTypeKind.Dict(key, value):
-                val dict_l = self.decode_declared_enum_payload_slot(raw_l, slot_type)
-                val dict_r = self.decode_declared_enum_payload_slot(raw_r, slot_type)
+                val dict_l = if tuple_slot: self.decode_enum_tuple_payload_slot_v1(raw_l, slot_type) else: self.decode_declared_enum_payload_slot(raw_l, slot_type)
+                val dict_r = if tuple_slot: self.decode_enum_tuple_payload_slot_v1(raw_r, slot_type) else: self.decode_declared_enum_payload_slot(raw_r, slot_type)
                 return self.lower_typed_dict_eq_v1(dict_l, dict_r, key, value, false)
             case HirTypeKind.Tuple(members):
                 if self.enum_eq_tuple_layout_known_v1(slot_type):
-                    val tuple_l = self.recover_optional_tuple_payload(raw_l, slot_type)
-                    val tuple_r = self.recover_optional_tuple_payload(raw_r, slot_type)
+                    val tuple_l = self.recover_eq_tuple_payload_v1(raw_l, slot_type)
+                    val tuple_r = self.recover_eq_tuple_payload_v1(raw_r, slot_type)
                     return self.lower_tuple_eq_v1(tuple_l, tuple_r, None, None, members.len(), false, slot_type.span)
             case HirTypeKind.Result(ok, err):
                 if self.element_needs_typed_eq_v1(slot_type):
