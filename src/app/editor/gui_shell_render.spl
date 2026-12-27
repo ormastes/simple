@@ -6,7 +6,7 @@
 
 use app.editor.editor_controller.{EditorController}
 use app.editor.editor_controller_types.*
-use std.editor.common.gui_types.{GuiFrame, GuiEvent}
+use std.editor.common.gui_types.{GuiFrame, GuiEvent, GuiDockTab, GuiDockSection}
 use std.editor.core.session.{EditSession}
 use std.editor.view.diagnostics_panel.*
 use std.editor.view.lsp_result_panel.*
@@ -19,13 +19,14 @@ use std.editor.services.md_search.*
 use std.editor.backend.gui_sdl_bridge.{gui_sdl_present_frame, gui_sdl_poll}
 
 use std.nogc_sync_mut.ui.html_gui_sffi.*
-use std.editor.view.dock_zone.{DOCK_LEFT, DOCK_RIGHT, DOCK_BOTTOM, dock_pixel_drop_target, dock_pixel_tab_at}
+use std.editor.view.dock_zone.{DOCK_LEFT, DOCK_RIGHT, DOCK_BOTTOM, dock_pixel_drop_target, dock_pixel_tab_at, dock_pixel_zone_size, dock_pixel_layout_rect}
 use std.editor.backend.gui_backend.{GuiBackendConfig, gui_render_tab_bar_html, gui_render_file_tree_html, gui_render_settings_html, gui_render_editor_area_with_diagnostics_and_hover_delay, gui_render_wiki_property_form_html_with_root_and_schema, _gui_escape_html}
 use std.editor.common.types.{editor_mode_name}
 use std.editor.services.md_doc_stats.{md_stats_to_status_bar}
 use std.editor.view.preview_pane.{preview_pane_render_for_editor}
 use std.editor.view.outline_panel.{outline_panel_render}
-use app.editor.gui_shell.{GuiShellState, DragState, MouseCoords, gui_shell_dock_sections, gui_shell_dock_zone_style}
+use app.editor.gui_shell_types.{GuiShellState, DragState, MouseCoords}
+use app.editor.profile_plan.{shell_view_ids}
 use app.editor.ide_gui_frame.{IdeGuiFrame, ide_render_gui_frame}
 use app.editor.ide_a2ui_shell_render.{ide_a2ui_resolve_view_id, ide_a2ui_render_panel_html}
 
@@ -72,13 +73,15 @@ fn gui_shell_render_frame(state: GuiShellState, spatial_dock: bool = false) -> G
     val doc_frame = state.ctrl.session.active_document()
     val mode_str = editor_mode_name(state.ctrl.session.mode)
     var status_extra = ""
-    if doc_frame.language_id == "markdown":
+    if doc_frame.? and doc_frame.language_id == "markdown" and doc_frame.cached_md_stats.?:
         status_extra = " | " + md_stats_to_status_bar(doc_frame.cached_md_stats)
-    if doc_frame.custom_editor_id != "":
+    if state.ctrl.session.documents.len() > 0 and doc_frame.? and doc_frame.custom_editor_id != "":
         status_extra = status_extra + " | custom-editor:" + doc_frame.custom_editor_id
     val hover_html = gui_render_lsp_hover_popup_html(state.ctrl.lsp_hover_popup)
     val signature_html = gui_render_lsp_signature_popup_html(state.ctrl.lsp_signature_popup)
-    val status_html = "<div class=\"status\">" + mode_str + " | " + state.ctrl.status_msg + status_extra + "</div>"
+    val view_ids = shell_view_ids(state.ctrl)
+    val views_extra = if view_ids.len() > 0 then " | views: " + view_ids.join(" ") else: ""
+    val status_html = "<div class=\"status\">" + mode_str + " | " + state.ctrl.status_msg + status_extra + views_extra + "</div>"
     val legacy_panel_html = if state.ctrl.session.dock_layout.panel_zone(state.ctrl.session.dock_layout.active_right) < 0 then gui_render_side_panel_html(state, state.ctrl.session.dock_layout.active_right) else: ""
     if spatial_dock:
         return GuiFrame(
@@ -191,6 +194,31 @@ fn gui_render_side_panel_html(state: GuiShellState, panel_id: text) -> text:
                 oli = oli + 1
             right_panel_html = "<div class=\"outline-pane\">" + outline_content + "</div>"
     right_panel_html
+
+fn gui_shell_dock_zone_style(state: GuiShellState, zone: i64, width: i64, height: i64) -> text:
+    val rect = dock_pixel_layout_rect(state.ctrl.session.dock_layout, zone, width, height)
+    if zone == DOCK_BOTTOM:
+        val bottom = height - rect.y - rect.height
+        return "left:0;right:0;bottom:{bottom}px;height:{rect.height}px"
+    "left:{rect.x}px;top:{rect.y}px;width:{rect.width}px;height:{rect.height}px"
+
+fn gui_shell_dock_sections(state: GuiShellState, file_tree_html: text) -> [GuiDockSection]:
+    val dock = state.ctrl.session.dock_layout
+    var sections: [GuiDockSection] = []
+    for zone in [DOCK_LEFT, DOCK_RIGHT, DOCK_BOTTOM]:
+        val panels = dock.visible_panels_in(zone)
+        if panels.len() > 0:
+            val selected = dock.active_in(zone)
+            var active = panels[0].id
+            var tabs: [GuiDockTab] = []
+            for panel in panels:
+                tabs.push(GuiDockTab(id: panel.id, label: panel.label))
+                if panel.id == selected:
+                    active = selected
+            val body = if active == "file-tree" then file_tree_html else: gui_render_side_panel_html(state, active)
+            val size = dock_pixel_zone_size(dock, zone)
+            sections.push(GuiDockSection(zone: zone, size: size, tabs: tabs, active: active, body_html: body))
+    sections
 
 fn gui_render_dock_zone_html(state: GuiShellState, zone: i64, file_tree_html: text) -> text:
     val dock = state.ctrl.session.dock_layout
@@ -431,4 +459,4 @@ fn _gui_shell_basename_without_markdown_ext(path: text) -> text:
         name = name.slice(0, name.byte_len() - 3)
     name
 
-export GuiFrame, IdeGuiFrame, ide_render_gui_frame, gui_shell_render_frame, gui_render_side_panel_html, gui_render_dock_zone_html, gui_render_lsp_hover_popup_html, gui_render_lsp_signature_popup_html, gui_render_wiki_graph_html, gui_render_diagnostics_tools_html, gui_render_diagnostics_table_html, gui_render_workspace_edit_tools_html, gui_render_lsp_navigation_tools_html, gui_render_lsp_result_rows_html
+export GuiFrame, IdeGuiFrame, ide_render_gui_frame, gui_shell_render_frame, gui_shell_present_frame, gui_shell_present_frame_sdl, gui_handle_mouse_down, gui_handle_mouse_move, gui_handle_mouse_up, gui_shell_poll_event, gui_shell_poll_event_sdl, gui_shell_dock_sections, gui_shell_dock_zone_style, gui_render_side_panel_html, gui_render_dock_zone_html, gui_render_lsp_hover_popup_html, gui_render_lsp_signature_popup_html, gui_render_wiki_graph_html, gui_render_diagnostics_tools_html, gui_render_diagnostics_table_html, gui_render_workspace_edit_tools_html, gui_render_lsp_navigation_tools_html, gui_render_lsp_result_rows_html

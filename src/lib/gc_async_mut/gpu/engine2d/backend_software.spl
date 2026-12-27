@@ -526,64 +526,73 @@ impl RenderBackend for SoftwareBackend:
     me draw_rect_filled(x: i32, y: i32, w: i32, h: i32, color: u32):
         # color_a(color) < 255 without the cross-module call (~4 us a fill).
         val has_alpha = color < 0xFF000000u32
-        val row_end = y + h
-        val clip_y_end = self.clip_y + self.clip_h
-        val clip_x_end = self.clip_x + self.clip_w
+        val row_end64: i64 = y.to_i64() + h.to_i64()
+        val end_x64: i64 = x.to_i64() + w.to_i64()
+        val clip_y_end64: i64 = self.clip_y.to_i64() + self.clip_h.to_i64()
+        val clip_x_end64: i64 = self.clip_x.to_i64() + self.clip_w.to_i64()
         val mask_active = self.mask_buf.len() > 0
         if has_alpha:
             # Only rows inside the surface and the clip can blend (sw_hline_blend
             # is a no-op elsewhere), so a box taller than the frame walks only
             # its in-frame rows.
-            var alpha_row = if y > 0: y else: 0
-            var alpha_end = if row_end < self.h: row_end else: self.h
+            var alpha_row64: i64 = if y.to_i64() > 0: y.to_i64() else: 0
+            var alpha_end64: i64 = if row_end64 < self.h.to_i64(): row_end64 else: self.h.to_i64()
             if self.clip_enabled:
-                if alpha_row < self.clip_y:
-                    alpha_row = self.clip_y
-                if alpha_end > clip_y_end:
-                    alpha_end = clip_y_end
+                if alpha_row64 < self.clip_y.to_i64():
+                    alpha_row64 = self.clip_y.to_i64()
+                if alpha_end64 > clip_y_end64:
+                    alpha_end64 = clip_y_end64
+            if w <= 0 or alpha_end64 <= alpha_row64:
+                return
+            var alpha_row: i32 = alpha_row64.to_i32()
+            val alpha_end: i32 = alpha_end64.to_i32()
             if effect_engine_override_code() == 0 and not mask_active and self.native_simd_spans and native_pixel_rows_enabled():
                 # The x clip _clip_span_start/_end apply to every row, done once.
-                if w <= 0 or alpha_end <= alpha_row:
-                    return
-                var blend_x = if x > 0: x else: 0
-                var blend_end = if x + w < self.w: x + w else: self.w
+                var blend_x64: i64 = if x.to_i64() > 0: x.to_i64() else: 0
+                var blend_end64: i64 = if end_x64 < self.w.to_i64(): end_x64 else: self.w.to_i64()
                 if self.clip_enabled:
-                    if blend_x < self.clip_x:
-                        blend_x = self.clip_x
-                    if blend_end > clip_x_end:
-                        blend_end = clip_x_end
-                if blend_end <= blend_x:
+                    if blend_x64 < self.clip_x.to_i64():
+                        blend_x64 = self.clip_x.to_i64()
+                    if blend_end64 > clip_x_end64:
+                        blend_end64 = clip_x_end64
+                if blend_end64 <= blend_x64:
                     return
-                self._sw_blend_const_rect_rows(blend_x, alpha_row, alpha_end, blend_end - blend_x, color)
+                val blend_x: i32 = blend_x64.to_i32()
+                val blend_w: i32 = (blend_end64 - blend_x64).to_i32()
+                self._sw_blend_const_rect_rows(blend_x, alpha_row, alpha_end, blend_w, color)
                 return
             # cpu-lane-loop-ok: one blended span per in-frame row
             while alpha_row < alpha_end:
                 self.sw_hline_blend(x, alpha_row, w, color)
                 alpha_row = alpha_row + 1
             return
-        var start_x = x
-        var end_x = x + w
-        if start_x < 0:
-            start_x = 0
-        if end_x > self.w:
-            end_x = self.w
-        var start_y = y
-        var end_y = row_end
-        if start_y < 0:
-            start_y = 0
-        if end_y > self.h:
-            end_y = self.h
+        var start_x64: i64 = x.to_i64()
+        var clamped_end_x64: i64 = end_x64
+        if start_x64 < 0:
+            start_x64 = 0
+        if clamped_end_x64 > self.w.to_i64():
+            clamped_end_x64 = self.w.to_i64()
+        var start_y64: i64 = y.to_i64()
+        var clamped_end_y64: i64 = row_end64
+        if start_y64 < 0:
+            start_y64 = 0
+        if clamped_end_y64 > self.h.to_i64():
+            clamped_end_y64 = self.h.to_i64()
         if self.clip_enabled:
-            if start_x < self.clip_x:
-                start_x = self.clip_x
-            if end_x > clip_x_end:
-                end_x = clip_x_end
-            if start_y < self.clip_y:
-                start_y = self.clip_y
-            if end_y > clip_y_end:
-                end_y = clip_y_end
-        if end_x <= start_x or end_y <= start_y:
+            if start_x64 < self.clip_x.to_i64():
+                start_x64 = self.clip_x.to_i64()
+            if clamped_end_x64 > clip_x_end64:
+                clamped_end_x64 = clip_x_end64
+            if start_y64 < self.clip_y.to_i64():
+                start_y64 = self.clip_y.to_i64()
+            if clamped_end_y64 > clip_y_end64:
+                clamped_end_y64 = clip_y_end64
+        if clamped_end_x64 <= start_x64 or clamped_end_y64 <= start_y64:
             return
+        val start_x: i32 = start_x64.to_i32()
+        val end_x: i32 = clamped_end_x64.to_i32()
+        val start_y: i32 = start_y64.to_i32()
+        val end_y: i32 = clamped_end_y64.to_i32()
         if not mask_active and start_x == 0 and end_x == self.w:
             self.sw_fill_contiguous_range(start_y * self.w, (end_y - start_y) * self.w, color)
             val ty0 = start_y / TILE_SIZE
@@ -2804,16 +2813,19 @@ fn _clip_span_end(backend: SoftwareBackend, x: i32, y: i32, length: i32) -> i32:
     """
     if length <= 0 or y < 0 or y >= backend.h:
         return 0
-    var end = x + length
-    if end > backend.w:
-        end = backend.w
+    var end64: i64 = x.to_i64() + length.to_i64()
+    if end64 > backend.w.to_i64():
+        end64 = backend.w.to_i64()
     if backend.clip_enabled:
-        if y < backend.clip_y or y >= backend.clip_y + backend.clip_h:
+        val clip_y_end64: i64 = backend.clip_y.to_i64() + backend.clip_h.to_i64()
+        if y.to_i64() < backend.clip_y.to_i64() or y.to_i64() >= clip_y_end64:
             return 0
-        val clip_end = backend.clip_x + backend.clip_w
-        if end > clip_end:
-            end = clip_end
-    end
+        val clip_x_end64: i64 = backend.clip_x.to_i64() + backend.clip_w.to_i64()
+        if end64 > clip_x_end64:
+            end64 = clip_x_end64
+    if end64 <= 0:
+        return 0
+    end64.to_i32()
 
 fn _sw_mask_blocks(backend: SoftwareBackend, x: i32, y: i32) -> bool:
     if backend.mask_buf.len() == 0:
