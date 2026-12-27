@@ -1,0 +1,213 @@
+# @cover src/compiler/10.frontend/core/parser_stmts.spl
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/call_arity.spl
+# @req REQ-SSPEC-UNIT
+# Bug: selfhosted_parser_refuses_tag_after_spec_name_2026-12-24
+"""
+Prevention spec for `selfhosted_parser_refuses_tag_after_spec_name_2026-12-24`:
+Verifies that the self-hosted parser and HIR lowering/interpreter accept tag
+metadata (both named `tag: [...]` / `tag: "..."` and positional `[...]`) and
+general comma-separated named/positional arguments before a trailing colon-block
+on `describe`, `context`, `it`, `slow_it`, and general DSL calls, while still
+rejecting malformed syntax and unknown named arguments.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use compiler.common.config.{Logger}
+use compiler.core.parser.{parse_module_silent_checked}
+use compiler.core.ast.{
+    EXPR_CALL, EXPR_IDENT, EXPR_LAMBDA, EXPR_STRING_LIT, EXPR_ARRAY_LIT,
+    STMT_EXPR,
+    expr_get_tag, expr_get_str, expr_get_left, expr_get_args, expr_get_arg_names,
+    expr_get_int, expr_get_stmts,
+    stmt_get_tag, stmt_get_expr,
+    decl_get_body, module_get_decls
+}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.{BackendResult, Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn run_hir_interp(name: text, src: text) -> text:
+    val ast = parse_full_frontend(src, name + ".spl", name, Logger(level: 0))
+    var hl = HirLowering.with_filename(name + ".spl")
+    val hir = hl.lower_module(ast)
+    if hl.errors.len() > 0:
+        return "hir:" + hl.errors[0].message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(BackendResult.Value(Value.String(s))): "str:" + s
+        case Ok(_): "other"
+        case Err(e): "err:" + e.message
+
+describe "self-hosted parser: tag metadata after spec example name":
+    it "parses the verbatim tagged_example.spl fixture with exact call AST":
+        val src = file_read("test/fixtures/repro/vpclean_r2d/tagged_example.spl")
+        expect(src.len() > 0).to_equal(true)
+        val failed = parse_module_silent_checked(src, "tagged_example.spl")
+        expect(failed).to_equal(false)
+
+        # Find the top-level `describe "tagged":` expression decl
+        val decls = module_get_decls()
+        expect(decls.len() >= 1).to_equal(true)
+        var desc_call: i64 = -1
+        for d in decls:
+            val body = decl_get_body(d)
+            if body.len() == 1 and expr_get_tag(body[0]) == EXPR_CALL:
+                val callee = expr_get_left(body[0])
+                if expr_get_tag(callee) == EXPR_IDENT and expr_get_str(callee) == "describe":
+                    desc_call = body[0]
+        expect(desc_call >= 0).to_equal(true)
+        val desc_args = expr_get_args(desc_call)
+        expect(desc_args.len()).to_equal(2)
+        val desc_lam = desc_args[1]
+        expect(expr_get_tag(desc_lam)).to_equal(EXPR_LAMBDA)
+        expect(expr_get_int(desc_lam)).to_equal(1)
+
+        # Inside describe body: `it "is parsed", tag: ["only-compiled"]:`
+        val lam_stmts = expr_get_stmts(desc_lam)
+        expect(lam_stmts.len()).to_equal(1)
+        val block_stmts = expr_get_stmts(lam_stmts[0])
+        expect(block_stmts.len()).to_equal(1)
+        expect(stmt_get_tag(block_stmts[0])).to_equal(STMT_EXPR)
+        val it_call = stmt_get_expr(block_stmts[0])
+        expect(expr_get_tag(it_call)).to_equal(EXPR_CALL)
+        expect(expr_get_str(expr_get_left(it_call))).to_equal("it")
+        val it_args = expr_get_args(it_call)
+        val it_names = expr_get_arg_names(it_call)
+        expect(it_args.len()).to_equal(3)
+        expect(it_names.len()).to_equal(3)
+        expect(it_names[0]).to_equal("")
+        expect(it_names[1]).to_equal("tag")
+        expect(it_names[2]).to_equal("")
+        expect(expr_get_tag(it_args[0])).to_equal(EXPR_STRING_LIT)
+        expect(expr_get_tag(it_args[1])).to_equal(EXPR_ARRAY_LIT)
+        expect(expr_get_tag(it_args[2])).to_equal(EXPR_LAMBDA)
+        expect(expr_get_int(it_args[2])).to_equal(1)
+
+    it "parses describe, context, it, and slow_it with single, multi, string, and positional tags":
+        val src = """describe "outer", tag: ["only-compiled"]:
+    context "nested", tag: ["only-compiled", "slow"]:
+        it "single tag", tag: ["only-compiled"]:
+            pass
+        it "string tag", tag: "deprecation":
+            pass
+        it "positional tag list", ["only-compiled"]:
+            pass
+        slow_it "slow tagged", tag: ["only-compiled", "slow"]:
+            pass
+"""
+        val failed = parse_module_silent_checked(src, "all_tagged_forms.spl")
+        expect(failed).to_equal(false)
+
+    it "parses general trailing-block calls with named and positional comma arguments":
+        val src = """fn suite():
+    foo "alpha", mode: "fast", retries: 2:
+        pass
+    bar "beta", opt:
+        pass
+    baz("gamma", tag: ["only-compiled"]):
+        pass
+"""
+        val failed = parse_module_silent_checked(src, "general_trailing_blocks.spl")
+        expect(failed).to_equal(false)
+
+        val decls = module_get_decls()
+        expect(decls.len()).to_equal(1)
+        val stmts = decl_get_body(decls[0])
+        expect(stmts.len()).to_equal(3)
+
+        # foo "alpha", mode: "fast", retries: 2: -> names ["", "mode", "retries", ""]
+        val foo_call = stmt_get_expr(stmts[0])
+        val foo_names = expr_get_arg_names(foo_call)
+        expect(expr_get_args(foo_call).len()).to_equal(4)
+        expect(foo_names.len()).to_equal(4)
+        expect(foo_names[0]).to_equal("")
+        expect(foo_names[1]).to_equal("mode")
+        expect(foo_names[2]).to_equal("retries")
+        expect(foo_names[3]).to_equal("")
+
+        # bar "beta", opt:\n pass -> positional `opt` + trailing block lambda
+        val bar_call = stmt_get_expr(stmts[1])
+        val bar_names = expr_get_arg_names(bar_call)
+        expect(expr_get_args(bar_call).len()).to_equal(3)
+        expect(bar_names[0]).to_equal("")
+        expect(bar_names[1]).to_equal("")
+        expect(bar_names[2]).to_equal("")
+
+        # baz("gamma", tag: ["only-compiled"]): -> names ["", "tag", ""]
+        val baz_call = stmt_get_expr(stmts[2])
+        val baz_names = expr_get_arg_names(baz_call)
+        expect(expr_get_args(baz_call).len()).to_equal(3)
+        expect(baz_names[0]).to_equal("")
+        expect(baz_names[1]).to_equal("tag")
+        expect(baz_names[2]).to_equal("")
+
+    it "still rejects invalid non-block syntax after tags and inline colons":
+        val bad_trailing = "fn f():\n    it \"x\", tag: [\"only-compiled\"] bogus\n"
+        expect(parse_module_silent_checked(bad_trailing, "bad_trailing.spl")).to_equal(true)
+
+        val bad_missing_val = "fn f():\n    it \"x\", tag: :\n        pass\n"
+        expect(parse_module_silent_checked(bad_missing_val, "bad_missing_val.spl")).to_equal(true)
+
+        val bad_inline_colon = "fn f():\n    foo: bar\n"
+        expect(parse_module_silent_checked(bad_inline_colon, "bad_inline_colon.spl")).to_equal(true)
+
+        val bad_empty_block = "describe \"x\", tag: [\"only-compiled\"]:\n\nval y = 1\n"
+        expect(parse_module_silent_checked(bad_empty_block, "bad_empty_block.spl")).to_equal(true)
+
+describe "self-hosted HIR lowering and interpreter: tagged spec DSL calls":
+    it "executes tagged describe, context, it, and slow_it blocks with 2-param spec functions":
+        val src = """var ran: i64 = 0
+
+fn describe(name: text, block: fn()):
+    block()
+
+fn context(name: text, block: fn()):
+    block()
+
+fn it(name: text, block: fn()):
+    ran = ran + 1
+    block()
+
+fn slow_it(name: text, block: fn()):
+    ran = ran + 10
+    block()
+
+fn main() -> i64:
+    describe "tagged", tag: ["only-compiled"]:
+        context "nested", tag: ["only-compiled", "slow"]:
+            it "single tag", tag: ["only-compiled"]:
+                ran = ran + 100
+            it "string tag", tag: "deprecation":
+                ran = ran + 100
+            it "positional tag", ["only-compiled"]:
+                ran = ran + 100
+            slow_it "slow tagged", tag: ["only-compiled", "slow"]:
+                ran = ran + 1000
+    ran
+"""
+        expect(run_hir_interp("tagged_spec_exec", src)).to_equal("int:1313")
+
+    it "still rejects unknown named arguments on spec DSL functions and non-spec functions":
+        val bad_named = """fn it(name: text, block: fn()):
+    block()
+
+fn main() -> i64:
+    it "bad", bogus: 1:
+        val x = 1
+    0
+"""
+        expect(run_hir_interp("tagged_bad_named", bad_named)).to_contain("unknown named argument: bogus")
+
+        val bad_nonspec = """fn helper(name: text, block: fn()):
+    block()
+
+fn main() -> i64:
+    helper "bad", tag: ["only-compiled"]:
+        val x = 1
+    0
+"""
+        expect(run_hir_interp("tagged_bad_nonspec", bad_nonspec)).to_contain("unknown named argument: tag")

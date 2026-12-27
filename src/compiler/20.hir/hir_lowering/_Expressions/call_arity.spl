@@ -838,9 +838,42 @@ impl HirLowering:
         val param_text = row.substring(bar + 1, param_end)
         val param_specs: [text] = if param_text == "": [] else: param_text.split(",")
         val total = param_specs.len()
+        # Spec DSL calls (`it "name", tag: ["only-compiled"]:` /
+        # `describe "name", ["only-compiled"]:`) carry tag metadata between the
+        # description and trailing block, while std.spec declares `(name, block)`.
+        # Strip only recognized tag metadata on 2-param `(name, block)` spec DSL
+        # callees so both HIR interpreter and native lanes bind `(name, block)`
+        # like the Rust seed (bug selfhosted_parser_refuses_tag_after_spec_name_2026-12-24).
+        var call_args: [HirCallArg] = args
+        if total == 2 and call_args.len() >= 3:
+            val is_spec_dsl = (fn_name == "describe" or fn_name == "context" or
+                fn_name == "feature" or fn_name == "scenario" or
+                fn_name == "it" or fn_name == "slow_it" or
+                fn_name == "test" or fn_name == "example" or fn_name == "specify")
+            if is_spec_dsl and call_arity_spec_name(param_specs[0]) == "name" and call_arity_spec_name(param_specs[1]) == "block":
+                val first_a: HirCallArg = call_args[0]
+                val last_idx = call_args.len() - 1
+                val last_a: HirCallArg = call_args[last_idx]
+                if not first_a.has_name and not last_a.has_name:
+                    var all_tags = true
+                    var mi = 1
+                    while mi < last_idx:
+                        val mid_a: HirCallArg = call_args[mi]
+                        val is_named_tag = mid_a.has_name and mid_a.name == "tag"
+                        val is_pos_tag_list = if not mid_a.has_name:
+                            match mid_a.value.kind:
+                                case HirExprKind.ArrayLit(_, _): true
+                                case _: false
+                        else: false
+                        if not is_named_tag and not is_pos_tag_list:
+                            all_tags = false
+                            break
+                        mi = mi + 1
+                    if all_tags:
+                        call_args = [first_a, last_a]
         var positional = 0
         var named: [text] = []
-        for raw_arg in args:
+        for raw_arg in call_args:
             val arg: HirCallArg = raw_arg
             if arg.has_name and arg.name != "":
                 var known_param = false
@@ -852,16 +885,16 @@ impl HirLowering:
                     pk = pk + 1
                 if not known_param:
                     self.error("function '{fn_name}': unknown named argument: {arg.name}", arg.span)
-                    return args
+                    return call_args
                 if named.contains(arg.name):
                     self.error("function '{fn_name}': duplicate named argument: {arg.name}", arg.span)
-                    return args
+                    return call_args
                 named.push(arg.name)
             else:
                 positional = positional + 1
-        if args.len() > total:
-            self.error("function '{fn_name}' accepts at most {total} argument(s), but {args.len()} were provided", span)
-            return args
+        if call_args.len() > total:
+            self.error("function '{fn_name}' accepts at most {total} argument(s), but {call_args.len()} were provided", span)
+            return call_args
         # Positional args fill the params NOT bound by name, in order. MIR
         # call lowering passes free-call arguments in SOURCE order (it does
         # not reorder by name), so a positional whose bound param differs
@@ -872,7 +905,7 @@ impl HirLowering:
         if has_named:
             var next_param = 0
             var source_index = 0
-            for raw_arg in args:
+            for raw_arg in call_args:
                 val arg: HirCallArg = raw_arg
                 if not arg.has_name:
                     while next_param < total and named.contains(call_arity_spec_name(param_specs[next_param])):
@@ -914,7 +947,7 @@ impl HirLowering:
         if validates_presence or has_exact_slots:
             var bind_param = 0
             var arg_pos = 0
-            for raw_arg in args:
+            for raw_arg in call_args:
                 val arg: HirCallArg = raw_arg
                 var slot_arg = arg
                 var bound = -1
@@ -933,7 +966,7 @@ impl HirLowering:
                     bind_param = bind_param + 1
                 if bound >= 0 and validates_presence and param_specs[bound].ends_with("!") and hir_arg_is_none_literal(arg.value):
                     self.error("function '{fn_name}': argument {arg_pos + 1} passes None to parameter {call_arity_spec_name(param_specs[bound])}, which is not declared optional (`T?`); nil/None only inside unsafe", span)
-                    return args
+                    return call_args
                 if bound >= 0 and has_exact_slots and misbind == "":
                     val raw_slot_type: HirType = signature_params[bound + param_offset]
                     var slot_type: HirType = raw_slot_type
@@ -950,18 +983,18 @@ impl HirLowering:
                                         slot_type = fn_sub
                                         slot_was_generic = not hir_types_equal(raw_slot_type, fn_sub)
                     if self.refuse_placeholder_callback_slot(arg.value, slot_type, "parameter `{call_arity_spec_name(param_specs[bound])}` of `{fn_name}`"):
-                        return args
+                        return call_args
                     val takes_bool = match slot_type.kind:
                         case HirTypeKind.Bool: true
                         case _: false
                     val literal_kind = if takes_bool: hir_non_bool_literal_kind(arg.value) else: ""
                     if literal_kind != "":
                         self.error("type mismatch: parameter '{call_arity_spec_name(param_specs[bound])}' is declared 'bool' but the argument is: {literal_kind} literal", span)
-                        return args
+                        return call_args
                     val variable_kind = if takes_bool: self.hir_non_bool_variable_kind(arg.value) else: ""
                     if variable_kind != "":
                         self.error("type mismatch: parameter '{call_arity_spec_name(param_specs[bound])}' is declared 'bool' but the argument is: {variable_kind} variable", span)
-                        return args
+                        return call_args
                     match raw_slot_type.kind:
                         case HirTypeKind.TypeParam(name, _): generic_args.push((name, arg.value))
                         case _: ()
@@ -988,11 +1021,11 @@ impl HirLowering:
                     missing.push(param_name)
             param_index = param_index + 1
         if missing.len() > 0:
-            self.error("function '{fn_name}' requires argument(s) {missing.join(", ")}, but {args.len()} were provided", span)
-            return args
+            self.error("function '{fn_name}' requires argument(s) {missing.join(", ")}, but {call_args.len()} were provided", span)
+            return call_args
         if misbind != "":
             self.error(misbind, span)
-        if slotted.len() == args.len(): slotted else: args
+        if slotted.len() == call_args.len(): slotted else: call_args
 
     me f32_substituted_slot_literal_v1(expr: HirExpr, slot_type: HirType) -> HirExpr:
         """Decision 13: a plain literal entering a generic T slot instantiated
