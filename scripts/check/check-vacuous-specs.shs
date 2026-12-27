@@ -154,23 +154,26 @@ function indent_of(s,   m) { match(s, /^[ \t]*/); return RLENGTH }
 
 # Assertion names inside fixture strings are data, not executed calls. Keep
 # byte positions unchanged so balanced_arg can still read the original source
-# arguments after a token is found. Both quote styles and escapes are handled.
-function mask_strings(s,   i, c, q, out, single_quote) {
+# arguments after a token is found. Both quote styles, escapes, and raw double-
+# quoted strings (`r"..."`, where backslashes are literal) are handled.
+function mask_strings(s,   i, c, q, raw_q, out, single_quote) {
     single_quote = sprintf("%c", 39)
     if (index(s, "\"") == 0 && index(s, single_quote) == 0) return s
-    q = ""; out = ""
+    q = ""; raw_q = 0; out = ""
     for (i = 1; i <= length(s); i++) {
         c = substr(s, i, 1)
         if (q != "") {
             out = out " "
-            if (c == "\\") {
+            if (!raw_q && c == "\\") {
                 i++
                 if (i <= length(s)) out = out " "
                 continue
             }
-            if (c == q) q = ""
+            if (c == q) { q = ""; raw_q = 0 }
         } else if (c == "\"" || c == single_quote) {
             q = c
+            raw_q = (c == "\"" && i > 1 && substr(s, i - 1, 1) == "r" &&
+                     (i == 2 || substr(s, i - 2, 1) !~ /[a-zA-Z0-9_]/))
             out = out " "
         } else out = out c
     }
@@ -210,7 +213,7 @@ function balanced_arg(s, p,   depth, i, c, q, out) {
 
 function builtin_assert(s) {
     s = mask_strings(s)
-    if (s ~ /(^|[^a-zA-Z0-9_])expect[ \t]*\(/) return 1
+    if (s ~ /(^|[^a-zA-Z0-9_])expect(_panic(_with)?)?[ \t]*\(/) return 1
     if (s ~ /(^|[^a-zA-Z0-9_])assert[a-zA-Z0-9_]*[ \t]*\(/) return 1
     if (s ~ /(^|[^a-zA-Z0-9_])fail[ \t]*\(/) return 1
     if (s ~ /(^|[^a-zA-Z0-9_])should_[a-zA-Z0-9_]+[ \t]*\(/) return 1
@@ -398,10 +401,10 @@ function process_file(   i, s, raw, ind, in_doc, n, itstart, itindent, itname,
 
     # ---- per-`it` block analysis ----
     for (i = 1; i <= NLINES; i++) {
-        if (CODE[i] !~ /^[ \t]*it[ \t]+["]/) continue
+        if (CODE[i] !~ /^[ \t]*it([ \t]+["]|[ \t]*\([ \t]*["])/) continue
         itindent = indent_of(CODE[i])
         itname = CODE[i]
-        sub(/^[ \t]*it[ \t]+"/, "", itname)
+        sub(/^[ \t]*it([ \t]+|[ \t]*\([ \t]*)"/, "", itname)
         sub(/".*$/, "", itname)
 
         body_assert = 0; weak = 0; strong = 0; helper_only = 1
@@ -807,6 +810,32 @@ describe "matcher syntax":
         expect(actual).to eq(expected)
 EOF
 
+    mkdir -p "$st_dir/f25" "$st_dir/f26" "$st_dir/f27"
+    # F25: raw string ending with a backslash does NOT escape its closing quote;
+    # a real assertion later on the same line must remain visible.
+    cat > "$st_dir/f25/raw_string_same_line_assert_spec.spl" <<'EOF'
+describe "raw string backslash":
+    it "keeps assertion after raw trailing backslash":
+        val p = r"C:\"; expect(resolve_path(p)).to_equal("C:\\")
+EOF
+
+    # F26: paren-form it("..."): blocks receive full per-block V1..V7 checks.
+    cat > "$st_dir/f26/paren_it_const_spec.spl" <<'EOF'
+describe "paren it form":
+    it("flags constant assertions inside paren-style it blocks"):
+        expect(true).to_be_true()
+EOF
+
+    # F27: std.spec expect_panic / expect_panic_with are real assertions.
+    cat > "$st_dir/f27/expect_panic_spec.spl" <<'EOF'
+use std.spec.{describe, it, expect_panic, expect_panic_with}
+describe "panic assertions":
+    it "recognizes expect_panic":
+        expect_panic(fn(): boom())
+    it "recognizes expect_panic_with":
+        expect_panic_with(fn(): boom(), "kaboom")
+EOF
+
     st_fail=0
     st_list=$(discover_specs "$st_dir") || { echo "selftest: fixture discovery failed"; return 1; }
     if discover_specs "$st_dir" "$st_dir/nonexistent" > "$st_dir/partial.list" 2>/dev/null ||
@@ -822,7 +851,7 @@ EOF
     # "was flagged" check regardless of whether V-codes were actually emitted.
     st_out=$(echo "$st_raw" | /usr/bin/grep -av '^#SCANNED' | /usr/bin/grep -av '^#FILE')
 
-    [ "$st_scanned" = "24" ] || { echo "selftest: expected 24 files scanned, got '$st_scanned'"; st_fail=1; }
+    [ "$st_scanned" = "27" ] || { echo "selftest: expected 27 files scanned, got '$st_scanned'"; st_fail=1; }
     echo "$st_out" | /usr/bin/grep -aq "V0_NO_ASSERT_FILE.*f9/quoted_assertion_spec.spl" || { echo "selftest: F9 quoted builtin text counted as a file assertion"; st_fail=1; }
     echo "$st_out" | /usr/bin/grep -aq "V1_ZERO_ASSERT.*f9/quoted_assertion_spec.spl" || { echo "selftest: F9 quoted builtin text counted as a block assertion"; st_fail=1; }
     echo "$st_out" | /usr/bin/grep -aq "V1_ZERO_ASSERT.*f10/quoted_helper_spec.spl" || { echo "selftest: F10 quoted helper text counted as delegation"; st_fail=1; }
@@ -890,12 +919,21 @@ EOF
     if echo "$st_out" | /usr/bin/grep -aq "f24/attached_spec.spl"; then
         echo "selftest: F24 live assertions or quoted matcher text were flagged"; st_fail=1
     fi
+    if echo "$st_out" | /usr/bin/grep -aq "f25/raw_string_same_line_assert_spec.spl"; then
+        echo "selftest: F25 raw string trailing backslash hid following assertion"; st_fail=1
+    fi
+    echo "$st_out" | /usr/bin/grep -aq "V2_CONST_ASSERT.*f26/paren_it_const_spec.spl" || {
+        echo "selftest: F26 paren-form it(\"...\") constant assertion was not flagged"; st_fail=1
+    }
+    if echo "$st_out" | /usr/bin/grep -aq "f27/expect_panic_spec.spl"; then
+        echo "selftest: F27 expect_panic / expect_panic_with was not recognized as an assertion"; st_fail=1
+    fi
 
     if [ "$st_fail" -ne 0 ]; then
         echo "SELFTEST FAILED — detector is not trustworthy, refusing to scan"
         return 1
     fi
-    echo "selftest: 24/24 fixtures behaved correctly (F1,F3,F4,F6,F9,F10,F12,F15,F17,F19,F21,F23 flagged; F2,F5,F7,F8,F11,F13,F14,F16,F18,F20,F22,F24 clean)"
+    echo "selftest: 27/27 fixtures behaved correctly (F1,F3,F4,F6,F9,F10,F12,F15,F17,F19,F21,F23,F26 flagged; F2,F5,F7,F8,F11,F13,F14,F16,F18,F20,F22,F24,F25,F27 clean)"
     return 0
 }
 
@@ -959,7 +997,7 @@ if [ -n "$RANGE" ]; then
     exit 0
 fi
 if [ "$SELFTEST" -eq 1 ]; then
-    echo "PASS — selftest only, 24 fixtures checked, 0 flagged in corpus"
+    echo "PASS — selftest only, 27 fixtures checked, 0 flagged in corpus"
     exit 0
 fi
 
