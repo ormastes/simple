@@ -4334,32 +4334,11 @@ impl<'a> MirLowerer<'a> {
     }
 
     pub(super) fn expr_mentions_local(expr: &HirExpr, target: usize) -> bool {
-        if matches!(expr.kind, HirExprKind::Local(idx) if idx == target) {
-            return true;
-        }
-        if let HirExprKind::Lambda { captures, .. } = &expr.kind {
-            if captures.contains(&target) {
-                return true;
-            }
-        }
-        if let HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } = &expr.kind {
-            if stmts.iter().any(|s| Self::stmt_mentions_local(s, target)) {
-                return true;
-            }
-        }
-        let mut children = Vec::new();
-        super::array_move::expr_children(expr, &mut children);
-        children.into_iter().any(|c| Self::expr_mentions_local(c, target))
+        super::array_move::expr_mentions_local(expr, target)
     }
 
     pub(super) fn stmt_mentions_local(stmt: &HirStmt, target: usize) -> bool {
-        super::array_move::stmt_direct_exprs(stmt)
-            .into_iter()
-            .any(|e| Self::expr_mentions_local(e, target))
-            || super::array_move::child_stmt_lists(stmt)
-                .into_iter()
-                .flatten()
-                .any(|s| Self::stmt_mentions_local(s, target))
+        super::array_move::stmt_mentions_local(stmt, target)
     }
 
     /// TODO `#1001`: `stored_array_copy` wraps returned-call result holders with

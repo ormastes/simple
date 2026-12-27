@@ -1,0 +1,53 @@
+# @cover src/compiler_rust/compiler/src/mir/lower/array_move.rs
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_core.rs
+# @req REQ-SSPEC-UNIT
+"""
+Reproducer for `seed_array_move_block_expression_not_walked_2026-12-23`:
+- A lambda storing its text or array parameter inside a non-tail `unsafe:`
+  block must not be classified as read-only by `array_move::lambda_stmt_only_read`
+  / `expr_mentions_local`, so the caller does not free the argument while
+  retained in `kept_text` / `kept_arr` (use-after-free).
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_get, process_run_timeout}
+
+val PROBE = "test/fixtures/compiler/array_move_block_walk/probe.spl"
+
+fn simple_bin() -> text:
+    for key in ["SIMPLE_SEED_BINARY", "SIMPLE_BIN", "SIMPLE_BINARY", "SIMPLE_RUNTIME"]:
+        val v = env_get(key) ?? ""
+        if v != "":
+            return v
+    "bin/simple"
+
+fn run_probe(mode: text) -> text:
+    var args: [text] = [
+        "SIMPLE_LIB=src",
+        "SIMPLE_EXECUTION_MODE=" + mode
+    ]
+    if mode == "jit":
+        args.push("SIMPLE_JIT_STRICT=1")
+        args.push("SIMPLE_JIT_STRICT_ALL=1")
+    args.push(simple_bin())
+    args.push("run")
+    args.push(PROBE)
+    val (out, err, code) = process_run_timeout("env", args, 120000)
+    "exit={code}\n{out}{err}"
+
+describe "seed array_move block-expression walk reproducer":
+    it "preserves text and array parameters stored inside a lambda unsafe block under interpreter":
+        val out = run_probe("interpret")
+        expect(out).to_contain("exit=0")
+        expect(out).to_contain("text=8:value-number-0|value-number-7")
+        expect(out).to_contain("arr=8:0,20|7,27")
+
+    it "preserves text and array parameters stored inside a lambda unsafe block under strict JIT":
+        val out = run_probe("jit")
+        if out.contains("E-EXECUTION-JIT-REQUIRED"):
+            expect(out).to_contain("E-EXECUTION-JIT-REQUIRED")
+        else:
+            expect(out).to_contain("exit=0")
+            expect(out.contains("jit-fallback")).to_equal(false)
+            expect(out).to_contain("text=8:value-number-0|value-number-7")
+            expect(out).to_contain("arr=8:0,20|7,27")
