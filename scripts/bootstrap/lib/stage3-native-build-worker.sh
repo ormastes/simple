@@ -43,7 +43,13 @@ if [ "$worker_arg_count" -ge 34 ]; then
         lane_rest=${lane_rest#:} lane_item=${lane_rest%%:*}
         lane_rest=${lane_rest#"$lane_item"}
         case "$lane_item" in
-          fw=0|fw=1) per_file_env="$per_file_env SIMPLE_FILE_WORKERS=${lane_item#fw=}" ;;
+          fw=0)
+            [ "${SIMPLE_ALLOW_PHASED_DEBUG_BUILD:-0}" = 1 ] || {
+              echo 'stage3 worker: fw=0 selects phased HIR/MIR, which is debug-only; set SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 to use it' >&2
+              exit 64
+            }
+            per_file_env="$per_file_env SIMPLE_FILE_WORKERS=0" ;;
+          fw=1) per_file_env="$per_file_env SIMPLE_FILE_WORKERS=1" ;;
           gte=0|gte=1) per_file_env="$per_file_env SIMPLE_NATIVE_GO_TO_END=${lane_item#gte=}" ;;
           msc=[1-9]|msc=[1-9][0-9]|msc=1[01][0-9]|msc=12[0-8])
             per_file_env="$per_file_env SIMPLE_MIR_SHARD_COUNT=${lane_item#msc=}" ;;
@@ -209,6 +215,10 @@ stage3_streaming_surfaces=0
 mir_interface_hir_env=
 mir_shard_count_env=
 if [ "${SIMPLE_MIR_SHARD_INTERFACE_HIR:-}" = 1 ]; then
+  [ "${SIMPLE_ALLOW_PHASED_DEBUG_BUILD:-0}" = 1 ] || {
+    echo 'stage3 worker: SIMPLE_MIR_SHARD_INTERFACE_HIR=1 is a phased-route debug knob; set SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 to use it' >&2
+    exit 64
+  }
   stage3_streaming_surfaces=1
   mir_interface_hir_env="SIMPLE_MIR_SHARD_INTERFACE_HIR=1"
   # Per-file lanes already carry one shard-count row. Duplicate names make
@@ -227,7 +237,14 @@ fi
 mir_sharding_env= frontend_cache=1
 case "${SIMPLE_MIR_SHARDING:-}" in
   '') ;;
-  0|1) mir_sharding_env="SIMPLE_MIR_SHARDING=$SIMPLE_MIR_SHARDING" ;;
+  0) mir_sharding_env="SIMPLE_MIR_SHARDING=0" ;;
+  1)
+    [ "${SIMPLE_ALLOW_PHASED_DEBUG_BUILD:-0}" = 1 ] || {
+      echo 'stage3 worker: SIMPLE_MIR_SHARDING=1 is a phased-route debug knob; set SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 to use it' >&2
+      exit 64
+    }
+    mir_sharding_env="SIMPLE_MIR_SHARDING=1"
+    ;;
   *) echo 'stage3 worker: SIMPLE_MIR_SHARDING must be unset, 0 or 1' >&2; exit 64 ;;
 esac
 case "${SIMPLE_FRONTEND_CACHE:-}" in

@@ -1240,6 +1240,11 @@ if [ "${path_check}" -eq 1 ]; then
   exit 0
 fi
 
+if [ "${compile_mode}" = "shard" ] && [ "${SIMPLE_ALLOW_PHASED_DEBUG_BUILD:-0}" != "1" ]; then
+  echo "error: --compile-mode=shard (phased HIR/MIR) is debug-only; the default is file -> obj. Set SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 only to diagnose a phased-only bug." >&2
+  exit 2
+fi
+
 # This is the common staged-bootstrap boundary, including Windows forwarding
 # and admitted Stage 3 resume. A direct/ad-hoc invocation cannot start even
 # Stage 1 without the canonical receipt produced by the pure-Simple planner.
@@ -3144,8 +3149,16 @@ bootstrap_stage_sanity() (
   # shards, 1 per-file pool; 6e0e2049000). The scrub dropped it, so the smoke
   # build always took the per-file pool, which on a 24 GiB host refuses even
   # p2_add (needs >= 30 GB free for 2 x 9 GB workers). Only 0|1 survive.
+  sanity_allow_phased_debug=${SIMPLE_ALLOW_PHASED_DEBUG_BUILD:-}
   case "${SIMPLE_FILE_WORKERS:-}" in
-    0|1) sanity_file_workers=${SIMPLE_FILE_WORKERS} ;;
+    0)
+      if [ "${sanity_allow_phased_debug}" != "1" ]; then
+        echo 'bootstrap-sanity-error: phase=resource-validation reason=phased-debug-build-disabled raw_status=125' >&2
+        return 125
+      fi
+      sanity_file_workers=0
+      ;;
+    1) sanity_file_workers=1 ;;
     *) sanity_file_workers= ;;
   esac
   # Interface-only HIR admits a zero-or-one worker estimate as one serial
@@ -3231,6 +3244,10 @@ bootstrap_stage_sanity() (
   if [ -n "${sanity_file_workers}" ]; then
     SIMPLE_FILE_WORKERS=${sanity_file_workers}
     export SIMPLE_FILE_WORKERS
+    if [ "${sanity_file_workers}" = "0" ] && [ "${sanity_allow_phased_debug}" = "1" ]; then
+      SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1
+      export SIMPLE_ALLOW_PHASED_DEBUG_BUILD
+    fi
   fi
   if [ -n "${sanity_mir_interface_hir}" ]; then
     SIMPLE_MIR_SHARD_INTERFACE_HIR=${sanity_mir_interface_hir}

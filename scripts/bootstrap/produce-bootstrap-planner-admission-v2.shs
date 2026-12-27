@@ -357,15 +357,30 @@ adm_run_planner_build() {
         --entry-closure --entry "$planner_entry_rel" -o "$build_planner_out" ) >"$adm_dir/planner-build.log" 2>&1
 }
 adm_requested_fw=${SIMPLE_FILE_WORKERS:-1}
+case "$adm_requested_fw" in
+    1) ;;
+    0)
+        [ "${SIMPLE_ALLOW_PHASED_DEBUG_BUILD:-0}" = "1" ] || {
+            echo "error: SIMPLE_FILE_WORKERS=0 selects phased HIR/MIR, which is debug-only; set SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 only to diagnose a phased-only bug" >&2
+            adm_fail planner-phased-debug-disabled
+        }
+        ;;
+    *) adm_fail planner-invalid-file-workers ;;
+esac
 if ! adm_run_planner_build "$adm_requested_fw"; then
     if [ -z "${SIMPLE_FILE_WORKERS:-}" ] && grep -Eq 'llc-no-object|llc produced no object file|Failed to read compiled object file' "$adm_dir/planner-build.log"; then
         cp "$adm_dir/planner-build.log" "$adm_dir/planner-build.attempt1.log" 2>/dev/null || :
         rm -rf "$adm_dir/planner-cache" "$build_planner_out"
         if ! adm_run_planner_build 1; then
             if grep -Eq 'llc-no-object|llc produced no object file|Failed to read compiled object file' "$adm_dir/planner-build.log"; then
-                cp "$adm_dir/planner-build.log" "$adm_dir/planner-build.attempt2.log" 2>/dev/null || :
-                rm -rf "$adm_dir/planner-cache" "$build_planner_out"
-                adm_run_planner_build 0 || adm_fail planner-build-failed
+                if [ "${SIMPLE_ALLOW_PHASED_DEBUG_BUILD:-0}" = "1" ]; then
+                    cp "$adm_dir/planner-build.log" "$adm_dir/planner-build.attempt2.log" 2>/dev/null || :
+                    rm -rf "$adm_dir/planner-cache" "$build_planner_out"
+                    adm_run_planner_build 0 || adm_fail planner-build-failed
+                else
+                    echo "error: planner build failed on file -> obj after retry (llc-no-object); refusing phased fallback without SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1" >&2
+                    adm_fail planner-build-failed
+                fi
             else
                 adm_fail planner-build-failed
             fi
@@ -376,12 +391,18 @@ if ! adm_run_planner_build "$adm_requested_fw"; then
 fi
 # A per-file pool that cannot admit two workers (low reported free memory, e.g.
 # a Hyper-V ballooned guest) aborts the closure, yet native-build still exits 0
-# with no executable. Retry once on the phase route, as for the spawn-noop case.
+# with no executable. Fail closed unless SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1
+# explicitly authorizes the debug-only phased fallback.
 if [ ! -x "$build_planner_out" ] && [ -z "${SIMPLE_FILE_WORKERS:-}" ] &&
     grep -q 'per-file worker pool refused' "$adm_dir/planner-build.log"; then
-    cp "$adm_dir/planner-build.log" "$adm_dir/planner-build.pool-refused.log" 2>/dev/null || :
-    rm -rf "$adm_dir/planner-cache" "$build_planner_out"
-    adm_run_planner_build 0 || adm_fail planner-build-failed
+    if [ "${SIMPLE_ALLOW_PHASED_DEBUG_BUILD:-0}" = "1" ]; then
+        cp "$adm_dir/planner-build.log" "$adm_dir/planner-build.pool-refused.log" 2>/dev/null || :
+        rm -rf "$adm_dir/planner-cache" "$build_planner_out"
+        adm_run_planner_build 0 || adm_fail planner-build-failed
+    else
+        echo "error: planner build refused per-file worker pool; refusing phased fallback without SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1" >&2
+        adm_fail planner-build-failed
+    fi
 fi
 [ -x "$build_planner_out" ] || adm_fail planner-build-produced-no-executable
 planner_sha=$(bootstrap_planner_v2_hash_file "$build_planner_out")
