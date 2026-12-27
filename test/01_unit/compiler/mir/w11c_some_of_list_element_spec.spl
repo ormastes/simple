@@ -1,0 +1,60 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Match `Some(literal)` over an option holding a `list` element
+
+Prevention spec for `native_some_of_list_element_misses_int_case_2026-12-24`:
+`Some(d[0])` and `d.first()` carry tagged `Any` payloads. Integer, bool, and
+float literal cases inside `Some(...)` must compare using the tagged runtime
+representation so `case Some(1)` matches `1`, `case Some(false)` does not match
+`0`, wide integers match via `match_word_is_key_v1`, and plain `i64?`
+`Some(8)` does not match `case Some(1)`.
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val SOME_OF_LIST_SRC =
+    "fn q(d: list) -> text:\n" +
+    "    val p = Some(d[0])\n" +
+    "    match p:\n" +
+    "        case Some(true): \"T\"\n" +
+    "        case Some(false): \"F\"\n" +
+    "        case Some(1): \"1\"\n" +
+    "        case Some(0): \"0\"\n" +
+    "        case Some(4611686018427387904): \"W\"\n" +
+    "        case Some(1.5): \"f\"\n" +
+    "        case Some(\"a\"): \"a\"\n" +
+    "        case Some(_): \"s\"\n" +
+    "        case None: \"n\"\n" +
+    "fn q_first(d: list) -> text:\n" +
+    "    val p = d.first()\n" +
+    "    match p:\n" +
+    "        case Some(true): \"T\"\n" +
+    "        case Some(false): \"F\"\n" +
+    "        case Some(1): \"1\"\n" +
+    "        case Some(0): \"0\"\n" +
+    "        case Some(4611686018427387904): \"W\"\n" +
+    "        case Some(1.5): \"f\"\n" +
+    "        case Some(\"a\"): \"a\"\n" +
+    "        case Some(_): \"s\"\n" +
+    "        case None: \"n\"\n" +
+    "fn q_plain(x: i64?) -> text:\n" +
+    "    match x:\n" +
+    "        case Some(1): \"1\"\n" +
+    "        case Some(8): \"8\"\n" +
+    "        case Some(_): \"s\"\n" +
+    "        case None: \"n\"\n" +
+    "fn main():\n" +
+    "    print \"some=\{q([true])}\{q([1])}\{q([false])}\{q([0])}\{q([4611686018427387904])}\{q([1.5])}\{q([\"a\"])}\{q([2])}\"\n" +
+    "    print \"first=\{q_first([true])}\{q_first([1])}\{q_first([false])}\{q_first([0])}\{q_first([4611686018427387904])}\{q_first([1.5])}\{q_first([\"a\"])}\{q_first([])}\"\n" +
+    "    print \"plain=\{q_plain(Some(1))}\{q_plain(Some(8))}\{q_plain(None)}\"\n"
+
+describe "Some(literal) match over list elements natively":
+    if host_os() != "linux":
+        skip("matches tagged int/bool/float/wide/text payloads", "the link line uses Linux linker flags")
+    else:
+        it "matches int, bool, wide int, float, and text without cross-kind hits":
+            val want = "some=T1F0Wfas\nfirst=T1F0Wfan\nplain=18n\n"
+            expect(native_program_output(SOME_OF_LIST_SRC, "w11c_some_of_list_elem")).to_equal(want)

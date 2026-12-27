@@ -1793,9 +1793,28 @@ impl MirLowering:
                             return hir_type_is_plain_scalar(returned)
                     case _: ()
                 false
-            case HirExprKind.Field(_, _, _):
+            case HirExprKind.Field(base, field_name, _):
                 if val field_type = self.enum_match_expr_type(value):
                     return hir_type_is_plain_scalar(field_type)
+                if val declared = self.declared_field_hir_type(base, field_name):
+                    if hir_type_is_plain_scalar(declared):
+                        return true
+                    if val base_type = self.receiver_declared_type(base):
+                        match base_type.kind:
+                            case HirTypeKind.Named(owner_sym, args):
+                                if args.len() > 0:
+                                    if val owner_info = self.symbols.get_symbol_raw(owner_sym.id):
+                                        val owner_key = if owner_info.kind == SymbolKind.Struct: self.declared_struct_layout_key(self.composite_layout_key(owner_info)) else: mir_class_identity_raw(self.symbols, owner_sym.id)
+                                        var key = ""
+                                        if self.struct_type_param_names.has(owner_key):
+                                            key = owner_key
+                                        elif self.struct_type_param_names.has(owner_info.name):
+                                            key = owner_info.name
+                                        if key != "":
+                                            val substituted = self.substitute_struct_type_params(declared, self.struct_type_param_names[key], args)
+                                            if not self.hir_type_mentions_type_param(substituted, self.symbols):
+                                                return hir_type_is_plain_scalar(substituted)
+                            case _: ()
                 false
             case _: false
 
@@ -5322,7 +5341,7 @@ impl MirLowering:
             self.error_fatal("enum match: unknown nested variant '{variant}' (no registered enum declares it)", Some(span))
         ""
 
-    me emit_deep_literal_test(value_local: LocalId, lit_expr: HirExpr, next_block: BlockId, span: Span, typed_value: MirType? = None, nil_optional_slot: bool = false):
+    me emit_deep_literal_test(value_local: LocalId, lit_expr: HirExpr, next_block: BlockId, span: Span, typed_value: MirType? = None, nil_optional_slot: bool = false, tagged_payload: bool = false):
         """Runtime test for a LITERAL sub-pattern inside an enum payload:
         compare the extracted payload slot word against the literal and fall
         through to `next_block` (the next arm) when it differs. Int payload
@@ -5358,14 +5377,27 @@ impl MirLowering:
                 if val actual_type = typed_value:
                     ik = bt.new_temp(actual_type)
                     bt.emit_const(ik, self.numeric_int_const_for(int_want, actual_type), actual_type)
+                    cmp_local = bt.emit_binop(MirBinOp.Eq, mir_operand_copy(value_local), mir_operand_copy(ik), MirType.bool())
+                elif tagged_payload:
+                    if int_key_is_immediate_v1(int_want):
+                        ik = bt.emit_const_int(int_want * 8)
+                        cmp_local = bt.emit_binop(MirBinOp.Eq, mir_operand_copy(value_local), mir_operand_copy(ik), MirType.bool())
+                    else:
+                        ik = bt.emit_const_int(int_want)
+                        self.builder = bt
+                        cmp_local = self.match_word_is_key_v1(value_local, ik)
+                        bt = self.builder
                 else:
                     ik = bt.emit_const_int(int_want)
-                cmp_local = bt.emit_binop(MirBinOp.Eq, mir_operand_copy(value_local), mir_operand_copy(ik), MirType.bool())
+                    cmp_local = bt.emit_binop(MirBinOp.Eq, mir_operand_copy(value_local), mir_operand_copy(ik), MirType.bool())
             case BoolLit(bool_want):
                 if val actual_type = typed_value:
                     val bk = bt.new_temp(actual_type)
                     bt.emit_const(bk, MirConstValue.Bool(bool_want), actual_type)
                     cmp_local = bt.emit_binop(MirBinOp.Eq, mir_operand_copy(value_local), mir_operand_copy(bk), MirType.bool())
+                elif tagged_payload:
+                    val tagged_word = bt.emit_const_int(if bool_want: 11 else: 19)
+                    cmp_local = bt.emit_binop(MirBinOp.Eq, mir_operand_copy(value_local), mir_operand_copy(tagged_word), MirType.bool())
                 else:
                     # 0 or 1, or tagged when it comes from `d.get(k)`. Any other word
                     # is no bool (a nil, a handle) and takes the next arm.
@@ -5388,6 +5420,12 @@ impl MirLowering:
                     val fk = bt.new_temp(actual_type)
                     bt.emit_const(fk, MirConstValue.Float(float_want), actual_type)
                     cmp_local = bt.emit_binop(MirBinOp.Eq, mir_operand_copy(value_local), mir_operand_copy(fk), MirType.bool())
+                elif tagged_payload:
+                    val fk = bt.new_temp(MirType.f64())
+                    bt.emit_const(fk, MirConstValue.Float(float_want), MirType.f64())
+                    self.builder = bt
+                    cmp_local = self.match_word_is_key_v1(value_local, fk)
+                    bt = self.builder
                 else:
                     val flt_val = bt.emit_bitcast(mir_operand_copy(value_local), MirType.f64())
                     val fk = bt.new_temp(MirType.f64())
@@ -5398,6 +5436,12 @@ impl MirLowering:
                     val fk = bt.new_temp(actual_type)
                     bt.emit_const(fk, MirConstValue.FloatLexeme(float_lex), actual_type)
                     cmp_local = bt.emit_binop(MirBinOp.Eq, mir_operand_copy(value_local), mir_operand_copy(fk), MirType.bool())
+                elif tagged_payload:
+                    val fk = bt.new_temp(MirType.f64())
+                    bt.emit_const(fk, MirConstValue.FloatLexeme(float_lex), MirType.f64())
+                    self.builder = bt
+                    cmp_local = self.match_word_is_key_v1(value_local, fk)
+                    bt = self.builder
                 else:
                     val flt_val = bt.emit_bitcast(mir_operand_copy(value_local), MirType.f64())
                     val fk = bt.new_temp(MirType.f64())
@@ -5427,7 +5471,7 @@ impl MirLowering:
         bt.switch_to_block(lit_ok_block)
         self.builder = bt
 
-    me emit_deep_subpattern(value_local: LocalId, pat: HirPattern, next_block: BlockId, semantic_capture: i64 = -1, semantic_node: i64 = -1, typed_value: MirType? = None, nil_optional_slot: bool = false, owner_hint: text = "", slot_hir_type: HirType? = None):
+    me emit_deep_subpattern(value_local: LocalId, pat: HirPattern, next_block: BlockId, semantic_capture: i64 = -1, semantic_node: i64 = -1, typed_value: MirType? = None, nil_optional_slot: bool = false, owner_hint: text = "", slot_hir_type: HirType? = None, tagged_payload: bool = false):
         """One nested payload sub-pattern (`value_local` = its extracted slot
         word): emit its runtime test (failure branches to `next_block`, i.e.
         falls through to the NEXT arm) and/or install its binding, then
@@ -5446,7 +5490,7 @@ impl MirLowering:
                     value_local
                 self.bind_local(bind_sym.id, bound_value)
             case Literal(lit_expr):
-                self.emit_deep_literal_test(value_local, lit_expr, next_block, pat.span, typed_value, nil_optional_slot)
+                self.emit_deep_literal_test(value_local, lit_expr, next_block, pat.span, typed_value, nil_optional_slot, tagged_payload)
             case Enum(nested_etype, nested_variant, nested_payload):
                 val nested_ename = self.resolve_enum_pattern_owner(nested_etype, nested_variant, pat.span, owner_hint)
                 if nested_ename == "":
@@ -5726,7 +5770,8 @@ impl MirLowering:
                     if val hint_slots = self.enum_variant_payload_types.get(hint_key):
                         if slot_i < hint_slots.len():
                             slot_owner_hint = self.enum_match_type_owner_key(hint_slots[slot_i])
-                self.emit_deep_subpattern(slot_local, sub_pat, next_block, semantic_capture, semantic_child, deep_typed_literal, nil_optional_slot, slot_owner_hint, deep_inst_slot)
+                val payload_is_tagged_word = pats.len() == 1 and deep_typed_literal == None and (self.option_payload_is_any_v1(deep_inst_slot) or self.option_payload_is_any_v1(subject_payload_type) or self.local_is_erased_type_param_option_v1(enum_local))
+                self.emit_deep_subpattern(slot_local, sub_pat, next_block, semantic_capture, semantic_child, deep_typed_literal, nil_optional_slot, slot_owner_hint, deep_inst_slot, payload_is_tagged_word)
                 self.builder.enum_semantic_node = semantic_node
             slot_i = slot_i + 1
 
