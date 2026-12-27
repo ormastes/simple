@@ -1,6 +1,6 @@
 # 165 checks in 38 spec files compare a text with itself
 
-**Status:** OPEN (P3). Counted, not read and not changed.
+**Status:** FIXED (P3, 2026-12-27). Audited all 38 spec files; repaired 145 self-comparing text literal checks across 30 spec files and retained 21 intentional literal matcher/framework/gate self-tests across 10 files. Prevention spec: `test/01_unit/check/no_self_comparing_text_expect_prevention_spec.spl`.
 
 `expect("ok").to_equal("ok")` or `expect("not available").to_contain("available")`: both sides are written in the line, so
 the check cannot fail. A case that has only such a check on some path says "passed" for that path. Typical use: the arm for
