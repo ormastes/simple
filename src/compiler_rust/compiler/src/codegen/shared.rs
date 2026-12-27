@@ -59,20 +59,121 @@ pub(crate) fn enum_runtime_type_id(runtime_name: &str) -> u32 {
     (positive.rem_euclid(2_147_483_646) as u32) + 2
 }
 
-/// Stable nonzero 63-bit runtime type ID for a struct/class, computed from its
-/// owner-qualified canonical name (FNV-1a). Zero is reserved as untyped.
+/// CRuby `RBasic.flags`-style 64-bit object header kind/flag layout passed to
+/// `rt_struct_alloc_typed(size, flags)` (must match `struct_type_registry_impl.h`).
+pub(crate) const RT_BASIC_TYPE_ID_MASK: u64 = 0x00ff_ffff_ffff_ffff;
+pub(crate) const RT_BASIC_KIND_CLASS: u64 = 0x0000_0000_0000_0000;
+pub(crate) const RT_BASIC_KIND_STRUCT: u64 = 0x0100_0000_0000_0000;
+pub(crate) const RT_BASIC_FL_VALUE_EQ: u64 = 0x1000_0000_0000_0000;
+pub(crate) const RT_BASIC_FL_STRUCT_MARK: u64 = 0x8000_0000_0000_0000;
+pub(crate) const RT_BASIC_CLASS_HEADER: u64 = RT_BASIC_KIND_CLASS;
+pub(crate) const RT_BASIC_STRUCT_HEADER: u64 =
+    RT_BASIC_FL_STRUCT_MARK | RT_BASIC_FL_VALUE_EQ | RT_BASIC_KIND_STRUCT;
+
+const RT_STRUCT_SIZE_HAS_LAYOUT_BIT: u64 = 1u64 << 62;
+const RT_STRUCT_SIZE_BYTES_MASK: u64 = 0x000f_ffff;
+const RT_STRUCT_SIZE_LAYOUT_SHIFT: u32 = 20;
+const RT_STRUCT_LAYOUT_MASK: u64 = 0x0000_03ff_ffff_ffff;
+const RT_STRUCT_LAYOUT_PRESENT_BIT: u64 = 0x1;
+const RT_STRUCT_LAYOUT_HAS_VTABLE_BIT: u64 = 0x2;
+const RT_STRUCT_LAYOUT_MAX_FIELDS: usize = 13;
+
+const RT_SFIELD_RAW64: u64 = 1;
+const RT_SFIELD_BOOL: u64 = 2;
+const RT_SFIELD_F64: u64 = 3;
+const RT_SFIELD_F32: u64 = 4;
+const RT_SFIELD_TAGGED: u64 = 5;
+
+/// Stable nonzero 56-bit nominal runtime type ID for a struct/class, computed
+/// from its owner-qualified canonical name (FNV-1a). Zero is reserved as untyped;
+/// bits 56..63 are reserved for `RtBasicFlags` kind/flag markers.
 pub(crate) fn struct_runtime_type_id(runtime_name: &str) -> i64 {
     let mut hash = 0xcbf29ce484222325_u64;
     for byte in runtime_name.bytes() {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x100000001b3);
     }
-    let id = (hash & 0x7fff_ffff_ffff_ffff_u64) as i64;
+    let id = (hash & RT_BASIC_TYPE_ID_MASK) as i64;
     if id == 0 {
         1
     } else {
         id
     }
+}
+
+/// Resolve whether `name` (owner-qualified or bare) is a declared value `struct`.
+pub(crate) fn is_value_struct_name(type_value_kinds: &HashMap<String, bool>, name: &str) -> bool {
+    if let Some(&is_val) = type_value_kinds.get(name) {
+        return is_val;
+    }
+    if let Some((_, bare)) = name.rsplit_once("__") {
+        if let Some(&is_val) = type_value_kinds.get(bare) {
+            return is_val;
+        }
+    }
+    false
+}
+
+/// Compose the 64-bit `flags` word passed to `rt_struct_alloc_typed(size, flags)`.
+pub(crate) fn struct_alloc_flags(runtime_name: Option<&str>, is_value_struct: bool) -> i64 {
+    let nominal = runtime_name
+        .filter(|s| !s.is_empty())
+        .map(|s| (struct_runtime_type_id(s) as u64) & RT_BASIC_TYPE_ID_MASK)
+        .unwrap_or(0);
+    let header = if is_value_struct {
+        RT_BASIC_STRUCT_HEADER
+    } else {
+        RT_BASIC_CLASS_HEADER
+    };
+    (header | nominal) as i64
+}
+
+fn classify_struct_field_slot_kind(registry: Option<&crate::hir::TypeRegistry>, ty: TypeId) -> u64 {
+    match ty {
+        TypeId::I8
+        | TypeId::I16
+        | TypeId::I32
+        | TypeId::I64
+        | TypeId::U8
+        | TypeId::U16
+        | TypeId::U32
+        | TypeId::U64
+        | TypeId::CHAR => RT_SFIELD_RAW64,
+        TypeId::BOOL => RT_SFIELD_BOOL,
+        TypeId::F64 => RT_SFIELD_F64,
+        TypeId::F32 => RT_SFIELD_F32,
+        _ => match registry.and_then(|r| r.get(ty)) {
+            Some(crate::hir::HirType::Int { .. }) | Some(crate::hir::HirType::Char) => RT_SFIELD_RAW64,
+            Some(crate::hir::HirType::Bool) => RT_SFIELD_BOOL,
+            Some(crate::hir::HirType::Float { bits: 32 }) => RT_SFIELD_F32,
+            Some(crate::hir::HirType::Float { .. }) => RT_SFIELD_F64,
+            Some(crate::hir::HirType::UnitType { repr, .. }) => classify_struct_field_slot_kind(registry, *repr),
+            _ => RT_SFIELD_TAGGED,
+        },
+    }
+}
+
+/// Pack `alloc_bytes` together with `has_vtable` and per-field slot kinds into
+/// the positive `i64` `size` word consumed by `rt_struct_alloc_typed`.
+pub(crate) fn pack_value_struct_alloc_size(
+    alloc_bytes: u64,
+    has_vtable: bool,
+    field_types: &[TypeId],
+    registry: Option<&crate::hir::TypeRegistry>,
+) -> i64 {
+    if alloc_bytes == 0 || alloc_bytes > RT_STRUCT_SIZE_BYTES_MASK {
+        return alloc_bytes as i64;
+    }
+    let mut layout = RT_STRUCT_LAYOUT_PRESENT_BIT;
+    if has_vtable {
+        layout |= RT_STRUCT_LAYOUT_HAS_VTABLE_BIT;
+    }
+    for (idx, &fty) in field_types.iter().take(RT_STRUCT_LAYOUT_MAX_FIELDS).enumerate() {
+        let fkind = classify_struct_field_slot_kind(registry, fty) & 0x7;
+        layout |= fkind << (3 + 3 * idx);
+    }
+    layout &= RT_STRUCT_LAYOUT_MASK;
+    (alloc_bytes | (layout << RT_STRUCT_SIZE_LAYOUT_SHIFT) | RT_STRUCT_SIZE_HAS_LAYOUT_BIT) as i64
 }
 
 /// Return the host calling convention for host-only JIT/FFI entry points.

@@ -74,6 +74,13 @@ impl<'a> MirLowerer<'a> {
                 };
                 elem_regs.push(boxed);
             } else {
+                let reg = if self.hir_expr_yields_shared_struct(elem)
+                    || self.pending_struct_array_copies.contains_key(&reg)
+                {
+                    self.copy_if_value_type(reg, elem.ty)?
+                } else {
+                    reg
+                };
                 elem_regs.push(reg);
             }
         }
@@ -362,7 +369,8 @@ impl<'a> MirLowerer<'a> {
                         .and_then(|tr| tr.get(elem.ty))
                         .is_some_and(|ty| matches!(ty, HirType::Function { .. }));
                 let reg = if !elem_is_function
-                    && self.struct_array_copies.contains_key(&(elem as *const HirExpr as usize))
+                    && (self.struct_array_copies.contains_key(&(elem as *const HirExpr as usize))
+                        || self.single_place_array_struct_copies.contains(&(elem as *const HirExpr as usize)))
                 {
                     self.copy_if_value_type(reg, elem.ty)?
                 } else {
@@ -599,7 +607,8 @@ impl<'a> MirLowerer<'a> {
                 // treats single-mention places as NOT owned (`array_literal_dup_place`).
                 // Fresh values are not places. Class/scalar/text decline in `copy_if_value_type`.
                 let is_place = super::returned_struct_free::array_literal_dup_place(elements, elem_index)
-                    || self.struct_array_copies.contains_key(&(elem as *const HirExpr as usize));
+                    || self.struct_array_copies.contains_key(&(elem as *const HirExpr as usize))
+                    || self.single_place_array_struct_copies.contains(&(elem as *const HirExpr as usize));
                 // A planned value-struct store (`decide_struct`) never moves.
                 let moved = self.array_param_moves.contains(&(elem as *const HirExpr))
                     && !self.struct_array_copies.contains_key(&(elem as *const HirExpr as usize));

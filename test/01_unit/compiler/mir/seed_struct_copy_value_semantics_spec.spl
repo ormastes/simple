@@ -1,0 +1,133 @@
+"""Value-struct copy semantics across returned fields, containers, optionals, and bindings.
+
+Regression coverage for:
+- seed_native_struct_copy_lost_when_type_not_imported_2026-12-25
+- seed_returned_struct_field_is_not_copied_2026-12-25
+- seed_struct_in_list_tuple_or_optional_is_not_copied_2026-12-25
+"""
+
+use std.spec.*
+
+struct PairVal:
+    a: i64
+    b: i64
+
+struct OuterVal:
+    inner: PairVal
+
+class PairHolder:
+    d: PairVal
+    items: [PairVal]
+
+    fn get_field() -> PairVal:
+        self.d
+
+    fn get_elem(i: i64) -> PairVal:
+        self.items[i]
+
+    fn get_branch(flag: bool) -> PairVal:
+        if flag:
+            self.d
+        else:
+            self.items[0]
+
+    fn get_some() -> PairVal?:
+        Some(self.d)
+
+fn make_pair_val(n: i64) -> PairVal:
+    PairVal(a: n, b: n + 10)
+
+fn first_from_loop(xs: [PairVal]) -> PairVal:
+    for item in xs:
+        return item
+    PairVal(a: 0, b: 0)
+
+fn extract_nested(o: OuterVal) -> PairVal:
+    o.inner
+
+describe "struct copy value semantics across bindings, returns, containers, and optionals":
+    it "isolates local copy bindings of factory-returned structs":
+        var p = make_pair_val(1)
+        var q = p
+        q.a = 9
+        expect(p.a).to_equal(1)
+        expect(q.a).to_equal(9)
+        expect(p.b).to_equal(11)
+
+    it "copies returned class struct fields and list elements":
+        val h = PairHolder(
+            d: PairVal(a: 1, b: 2),
+            items: [PairVal(a: 3, b: 4), PairVal(a: 5, b: 6)]
+        )
+        var x = h.get_field()
+        x.a = 99
+        expect(h.d.a).to_equal(1)
+        expect(x.a).to_equal(99)
+
+        var y = h.get_elem(0)
+        y.a = 88
+        expect(h.items[0].a).to_equal(3)
+        expect(y.a).to_equal(88)
+
+        var z = h.get_branch(true)
+        z.a = 77
+        expect(h.d.a).to_equal(1)
+        expect(z.a).to_equal(77)
+
+    it "copies structs returned from loops, nested fields, Some(self.d), and lambdas":
+        val xs = [PairVal(a: 10, b: 20), PairVal(a: 30, b: 40)]
+        var from_loop = first_from_loop(xs)
+        from_loop.a = 999
+        expect(xs[0].a).to_equal(10)
+        expect(from_loop.a).to_equal(999)
+
+        val outer = OuterVal(inner: PairVal(a: 7, b: 8))
+        var inner_copy = extract_nested(outer)
+        inner_copy.a = 70
+        expect(outer.inner.a).to_equal(7)
+
+        val h = PairHolder(d: PairVal(a: 11, b: 12), items: [])
+        val opt = h.get_some()
+        var unwrapped = opt.unwrap()
+        unwrapped.a = 111
+        expect(h.d.a).to_equal(11)
+
+        val getter = \: h.d
+        var from_lambda = getter()
+        from_lambda.a = 222
+        expect(h.d.a).to_equal(11)
+
+    it "isolates structs stored in list literals, tuples, and Some(..)":
+        var p = PairVal(a: 1, b: 2)
+        val arr = [p]
+        p.a = 9
+        expect(arr[0].a).to_equal(1)
+        expect(p.a).to_equal(9)
+
+        var d = PairVal(a: 4, b: 5)
+        var dup = [d, d]
+        dup[0].a = 40
+        expect(dup[1].a).to_equal(4)
+        expect(d.a).to_equal(4)
+
+        var t_src = PairVal(a: 2, b: 3)
+        val tup = (t_src, 100)
+        t_src.a = 20
+        expect(tup.0.a).to_equal(2)
+
+        var s_src = PairVal(a: 6, b: 7)
+        val wrapped: PairVal? = Some(s_src)
+        s_src.a = 60
+        expect(wrapped.unwrap().a).to_equal(6)
+
+    it "isolates structs extracted from optionals via unwrap and coalesce":
+        val opt: PairVal? = Some(PairVal(a: 15, b: 16))
+        var u1 = opt.unwrap()
+        u1.a = 150
+        expect(opt.unwrap().a).to_equal(15)
+
+        var fallback = PairVal(a: 25, b: 26)
+        val none_opt: PairVal? = nil
+        var u2 = none_opt ?? fallback
+        u2.a = 250
+        expect(fallback.a).to_equal(25)

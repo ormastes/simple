@@ -293,13 +293,21 @@ fn mutated_or_source_changing_struct_loop_bindings_keep_private_copy() {
 #[test]
 fn escaping_only_struct_loop_bindings_skip_shallow_per_iteration_copy() {
     for name in [
-        "neg_plain_for_returns_element",
         "neg_plain_for_passes_to_fn",
         "neg_plain_for_collection_mutated",
         "neg_plain_for_captured",
     ] {
         assert_eq!(aggregate_copies_in(name), 0, "{name} must not emit a per-iteration AggregateCopy");
     }
+    // `neg_plain_for_returns_element` still skips the per-iteration loop-header
+    // copy (non-matching iterations allocate 0 blocks) and copies only at the
+    // two return exits (`return v` and fallback `arr[0]`;
+    // seed_returned_struct_field_is_not_copied_2026-12-25).
+    assert_eq!(
+        aggregate_copies_in("neg_plain_for_returns_element"),
+        2,
+        "neg_plain_for_returns_element must copy only at its two return exits, never in the loop header"
+    );
 }
 
 /// Passing an uncopied loop binding to a function that writes its non-`mut`

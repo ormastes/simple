@@ -1539,9 +1539,9 @@ impl LlvmBackend {
                 dest,
                 src,
                 byte_size,
+                type_name,
                 owner_has_vtable,
                 deep_fields,
-                ..
             } => {
                 // FIXED (was sj-segv-2026-08-27 TODO): `owner_has_vtable` is
                 // now resolved by `qualify_native_struct_layouts` from
@@ -1553,6 +1553,7 @@ impl LlvmBackend {
                     *dest,
                     *src,
                     *byte_size,
+                    type_name.as_deref(),
                     *owner_has_vtable,
                     deep_fields,
                     vreg_map,

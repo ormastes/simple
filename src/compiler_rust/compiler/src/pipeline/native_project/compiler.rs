@@ -2649,6 +2649,16 @@ fn qualify_native_struct_layouts(
             }
         }
     }
+    for init in mir.global_init_structs.values_mut() {
+        if let Some(name) = init.struct_name.as_mut() {
+            if let Some((owner, _)) = resolve_exact_owner(name) {
+                if let Some(kind) = mir.type_value_kinds.get(name).copied() {
+                    mir.type_value_kinds.entry(owner.clone()).or_insert(kind);
+                }
+                *name = owner;
+            }
+        }
+    }
     for function in &mut mir.functions {
         for block in &mut function.blocks {
             for instruction in &mut block.instructions {
@@ -2659,6 +2669,9 @@ fn qualify_native_struct_layouts(
                         ..
                     } => {
                         if let Some((owner, _)) = resolve_exact_owner(name) {
+                            if let Some(kind) = mir.type_value_kinds.get(name).copied() {
+                                mir.type_value_kinds.entry(owner.clone()).or_insert(kind);
+                            }
                             if vtable_type_owners.contains(&owner) {
                                 let selected_symbol = vtable_symbols.get(&owner).cloned().ok_or_else(|| {
                                     format!(
@@ -2767,8 +2780,15 @@ fn qualify_native_struct_layouts(
                             all_mangled,
                             vtable_type_owners,
                         )?);
+                        if let Some(name) = type_name.as_mut() {
+                            if let Some((owner, _)) = resolve_exact_owner(name) {
+                                *name = owner;
+                            }
+                            mir.type_value_kinds.insert(name.clone(), true);
+                        }
                         resolve_deep_field_vtables(
                             deep_fields,
+                            &mut mir.type_value_kinds,
                             &resolve_exact_owner,
                             ambiguous_names,
                             all_mangled,
@@ -2790,6 +2810,7 @@ fn qualify_native_struct_layouts(
 /// of the enclosing struct.
 fn resolve_deep_field_vtables(
     deep_fields: &mut [crate::mir::AggregateFieldCopy],
+    type_value_kinds: &mut std::collections::HashMap<String, bool>,
     resolve_exact_owner: &impl Fn(&str) -> Option<(String, bool)>,
     ambiguous_names: &std::collections::HashSet<String>,
     all_mangled: &std::collections::HashMap<String, Vec<String>>,
@@ -2803,8 +2824,15 @@ fn resolve_deep_field_vtables(
             all_mangled,
             vtable_type_owners,
         )?);
+        if let Some(name) = field.type_name.as_mut() {
+            if let Some((owner, _)) = resolve_exact_owner(name) {
+                *name = owner;
+            }
+            type_value_kinds.insert(name.clone(), true);
+        }
         resolve_deep_field_vtables(
             &mut field.nested,
+            type_value_kinds,
             resolve_exact_owner,
             ambiguous_names,
             all_mangled,
@@ -2995,7 +3023,9 @@ mod aggregate_layout_tests {
             vec!["a__Shared".to_string(), "b__Shared".to_string()],
         )]);
         let owners = HashSet::from(["a__Shared".to_string()]);
-        let error = resolve_deep_field_vtables(&mut fields, &resolve, &ambiguous, &candidates, &owners).unwrap_err();
+        let mut kinds = HashMap::new();
+        let error =
+            resolve_deep_field_vtables(&mut fields, &mut kinds, &resolve, &ambiguous, &candidates, &owners).unwrap_err();
         assert!(error.contains("Shared"));
         assert_eq!(fields[0].owner_has_vtable, Some(false));
         assert_eq!(fields[0].nested[0].owner_has_vtable, None);

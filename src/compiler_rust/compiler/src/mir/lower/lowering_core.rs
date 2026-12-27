@@ -169,6 +169,17 @@ impl LowererState {
         }
     }
 
+    /// Get immutable reference to function (returns error if idle)
+    pub fn try_current_func(&self) -> MirLowerResult<&MirFunction> {
+        match self {
+            LowererState::Lowering { func, .. } => Ok(func),
+            LowererState::Idle => Err(MirLowerError::InvalidState {
+                expected: "Lowering".to_string(),
+                found: "Idle".to_string(),
+            }),
+        }
+    }
+
     /// Get mutable reference to function (returns error if idle)
     pub fn try_func_mut(&mut self) -> MirLowerResult<&mut MirFunction> {
         match self {
@@ -550,6 +561,31 @@ pub struct MirLowerer<'a> {
     /// Unmutated pure-scalar value-struct `Index` arguments (`HirExpr` address)
     /// passed to `.push()`/`.append()` whose copy is elided so key identity holds.
     pub(super) struct_push_elided_args: HashSet<usize>,
+    /// Single-mention value-struct place elements (`HirExpr` address) inside
+    /// `HirExprKind::Array` literals whose underlying storage remains live/shared
+    /// after the literal (`seed_struct_in_list_tuple_or_optional_is_not_copied_2026-12-25`).
+    pub(super) single_place_array_struct_copies: HashSet<usize>,
+    /// Return-value HIR expression nodes (`HirExpr` address) of the active
+    /// function / lambda body (`seed_returned_struct_field_is_not_copied_2026-12-25`).
+    pub(super) return_value_exprs: HashSet<usize>,
+    /// VRegs already produced by a fresh `StructInit` or `AggregateCopy` in the
+    /// active function, making `copy_if_value_type` idempotent.
+    pub(super) fresh_value_struct_regs: HashSet<VReg>,
+    /// Value-struct locals in the active function/lambda that alias storage still
+    /// held outside the binding (uncopied params, uncopied `for` loop vars,
+    /// copy-elided `Let`s, `LetIn` aliases, and uncopied lambda captures).
+    pub(super) uncopied_struct_params: HashSet<usize>,
+    pub(super) uncopied_for_struct_locals: HashSet<usize>,
+    pub(super) uncopied_shared_locals: HashSet<usize>,
+    pub(super) uncopied_lambda_captures: HashSet<usize>,
+    /// Synthetic subject locals (`$try_subject` / `$coalesce_subject` / match)
+    /// bound directly to a fresh non-shared call result.
+    pub(super) fresh_wrapped_subject_locals: HashSet<usize>,
+    /// Transient flag consumed on entry to `lower_call_expr` indicating whether
+    /// the call expression itself is a return-value leaf.
+    pub(super) current_call_is_return_value: bool,
+    /// Local types `(local_index -> TypeId)` for the function currently being lowered.
+    pub(super) current_func_local_types: Vec<TypeId>,
     /// Stored array-local values (`HirExpr` address) that get a private
     /// `rt_array_copy` (`stored_array_copy.rs`).
     pub(super) stored_array_copies: HashSet<usize>,
@@ -872,6 +908,16 @@ impl<'a> MirLowerer<'a> {
             aliased_struct_params: HashSet::new(),
             struct_copy_elided_lets: HashSet::new(),
             struct_push_elided_args: HashSet::new(),
+            single_place_array_struct_copies: HashSet::new(),
+            return_value_exprs: HashSet::new(),
+            fresh_value_struct_regs: HashSet::new(),
+            uncopied_struct_params: HashSet::new(),
+            uncopied_for_struct_locals: HashSet::new(),
+            uncopied_shared_locals: HashSet::new(),
+            uncopied_lambda_captures: HashSet::new(),
+            fresh_wrapped_subject_locals: HashSet::new(),
+            current_call_is_return_value: false,
+            current_func_local_types: Vec::new(),
             stored_array_copies: HashSet::new(),
             struct_array_copies: HashMap::new(),
             param_struct_escapes: HashMap::new(),
@@ -1015,6 +1061,16 @@ impl<'a> MirLowerer<'a> {
             aliased_struct_params: HashSet::new(),
             struct_copy_elided_lets: HashSet::new(),
             struct_push_elided_args: HashSet::new(),
+            single_place_array_struct_copies: HashSet::new(),
+            return_value_exprs: HashSet::new(),
+            fresh_value_struct_regs: HashSet::new(),
+            uncopied_struct_params: HashSet::new(),
+            uncopied_for_struct_locals: HashSet::new(),
+            uncopied_shared_locals: HashSet::new(),
+            uncopied_lambda_captures: HashSet::new(),
+            fresh_wrapped_subject_locals: HashSet::new(),
+            current_call_is_return_value: false,
+            current_func_local_types: Vec::new(),
             stored_array_copies: HashSet::new(),
             struct_array_copies: HashMap::new(),
             param_struct_escapes: HashMap::new(),
@@ -1775,6 +1831,9 @@ impl<'a> MirLowerer<'a> {
     /// The gate itself is [`Self::copies_as_value_struct`], which the
     /// returned-struct release (`returned_struct_free`) also reads.
     pub(super) fn copy_if_value_type(&mut self, src: VReg, ty: TypeId) -> MirLowerResult<VReg> {
+        if self.fresh_value_struct_regs.contains(&src) && !self.pending_struct_array_copies.contains_key(&src) {
+            return Ok(src);
+        }
         if !self.copies_as_value_struct(ty) {
             return Ok(src);
         }
@@ -1814,11 +1873,533 @@ impl<'a> MirLowerer<'a> {
             });
             dest
         })?;
+        self.fresh_value_struct_regs.insert(dest);
         // A planned stored value-struct place: its array fields too.
         if let Some((paths, _)) = self.pending_struct_array_copies.remove(&src) {
             self.copy_struct_array_fields(src, dest, ty, &paths)?;
         }
         Ok(dest)
+    }
+
+    pub(super) fn current_return_value_type(&self) -> Option<TypeId> {
+        if let Some(frame) = self.lambda_frames.last() {
+            return Some(frame.body_type);
+        }
+        self.state.try_current_func().ok().map(|f| f.return_type)
+    }
+
+    /// True when `expr` evaluates to a value-struct reference shared with an
+    /// existing place, optional payload, or collection element (rather than a
+    /// freshly constructed or freshly returned struct block).
+    pub(super) fn hir_expr_yields_shared_struct(&self, expr: &HirExpr) -> bool {
+        match &expr.kind {
+            HirExprKind::Local(idx) => !self.fresh_wrapped_subject_locals.contains(idx),
+            HirExprKind::Global(_) | HirExprKind::FieldAccess { .. } | HirExprKind::Index { .. } => true,
+            HirExprKind::BuiltinCall { name, args }
+                if matches!(
+                    name.as_str(),
+                    "rt_unwrap_or_self" | "rt_unwrap_or_trap" | "rt_unwrap_or_value" | "rt_enum_payload"
+                ) =>
+            {
+                !matches!(
+                    args.first().map(|a| &a.kind),
+                    Some(HirExprKind::Local(idx)) if self.fresh_wrapped_subject_locals.contains(idx)
+                )
+            }
+            HirExprKind::MethodCall { method, .. }
+                if matches!(
+                    method.as_str(),
+                    "unwrap" | "unwrap_err" | "expect" | "unwrap_or" | "first" | "last" | "get" | "at"
+                ) =>
+            {
+                true
+            }
+            HirExprKind::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                self.hir_expr_yields_shared_struct(then_branch)
+                    || else_branch
+                        .as_ref()
+                        .is_some_and(|e| self.hir_expr_yields_shared_struct(e))
+            }
+            HirExprKind::LetIn { body, .. } => self.hir_expr_yields_shared_struct(body),
+            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => stmts
+                .last()
+                .is_some_and(|stmt| matches!(stmt, HirStmt::Expr(e) if self.hir_expr_yields_shared_struct(e))),
+            HirExprKind::ContractOld(inner) => self.hir_expr_yields_shared_struct(inner),
+            _ => false,
+        }
+    }
+
+    /// True when returning `expr` directly would hand out a value-struct block
+    /// still held by an object field, collection, module global, outer scope, or
+    /// uncopied binding (`seed_returned_struct_field_is_not_copied_2026-12-25`).
+    pub(super) fn expr_is_still_held_at_return(&self, expr: &HirExpr) -> bool {
+        match &expr.kind {
+            HirExprKind::FieldAccess { .. } | HirExprKind::Index { .. } | HirExprKind::Global(_) => true,
+            HirExprKind::Local(idx) => {
+                self.aliased_struct_params.contains(idx)
+                    || self.uncopied_struct_params.contains(idx)
+                    || self.uncopied_for_struct_locals.contains(idx)
+                    || self.uncopied_shared_locals.contains(idx)
+                    || self.uncopied_lambda_captures.contains(idx)
+            }
+            HirExprKind::BuiltinCall { name, args }
+                if matches!(
+                    name.as_str(),
+                    "rt_unwrap_or_self" | "rt_unwrap_or_trap" | "rt_unwrap_or_value" | "rt_enum_payload"
+                ) =>
+            {
+                !matches!(
+                    args.first().map(|a| &a.kind),
+                    Some(HirExprKind::Local(idx)) if self.fresh_wrapped_subject_locals.contains(idx)
+                )
+            }
+            HirExprKind::MethodCall { method, .. }
+                if matches!(
+                    method.as_str(),
+                    "unwrap" | "unwrap_err" | "expect" | "unwrap_or" | "first" | "last" | "get" | "at"
+                ) =>
+            {
+                true
+            }
+            HirExprKind::ContractOld(inner) => self.expr_is_still_held_at_return(inner),
+            _ => false,
+        }
+    }
+
+    pub(super) fn expr_is_fresh_wrapped_call(&self, expr: &HirExpr) -> bool {
+        match &expr.kind {
+            HirExprKind::Call { func, args } => {
+                if let HirExprKind::Global(name) = &func.kind {
+                    if matches!(name.as_str(), "Some" | "Ok" | "Err")
+                        || matches!(
+                            Self::split_enum_qualified_name(name),
+                            Some(("Option", "Some" | "some") | ("Result", "Ok" | "Err"))
+                        )
+                    {
+                        return args.first().is_some_and(|a| !self.hir_expr_yields_shared_struct(a));
+                    }
+                }
+                true
+            }
+            HirExprKind::MethodCall { method, .. } => !matches!(
+                method.as_str(),
+                "unwrap" | "unwrap_err" | "expect" | "unwrap_or" | "first" | "last" | "get" | "at"
+            ),
+            _ => false,
+        }
+    }
+
+    pub(super) fn collect_return_expr_leaves(expr: &HirExpr, out: &mut HashSet<usize>) {
+        out.insert(expr as *const HirExpr as usize);
+        match &expr.kind {
+            HirExprKind::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                Self::collect_return_expr_leaves(then_branch, out);
+                if let Some(else_expr) = else_branch {
+                    Self::collect_return_expr_leaves(else_expr, out);
+                }
+            }
+            HirExprKind::LetIn { body, .. } => Self::collect_return_expr_leaves(body, out),
+            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+                Self::collect_tail_stmt_return_leaves(stmts, out);
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn collect_tail_stmt_return_leaves(stmts: &[HirStmt], out: &mut HashSet<usize>) {
+        let Some(last) = stmts.last() else {
+            return;
+        };
+        match last {
+            HirStmt::Expr(e) => Self::collect_return_expr_leaves(e, out),
+            HirStmt::If {
+                then_block,
+                else_block,
+                ..
+            } => {
+                Self::collect_tail_stmt_return_leaves(then_block, out);
+                if let Some(eb) = else_block {
+                    Self::collect_tail_stmt_return_leaves(eb, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn collect_explicit_return_leaves_in_stmts(stmts: &[HirStmt], out: &mut HashSet<usize>) {
+        for stmt in stmts {
+            match stmt {
+                HirStmt::Return(Some(e)) => {
+                    Self::collect_return_expr_leaves(e, out);
+                    Self::collect_explicit_return_leaves_in_expr(e, out);
+                }
+                HirStmt::Let { value: Some(e), .. } | HirStmt::Expr(e) | HirStmt::Assert { condition: e, .. } => {
+                    Self::collect_explicit_return_leaves_in_expr(e, out);
+                }
+                HirStmt::Assign { target, value } => {
+                    Self::collect_explicit_return_leaves_in_expr(target, out);
+                    Self::collect_explicit_return_leaves_in_expr(value, out);
+                }
+                HirStmt::If {
+                    condition,
+                    then_block,
+                    else_block,
+                    ..
+                } => {
+                    Self::collect_explicit_return_leaves_in_expr(condition, out);
+                    Self::collect_explicit_return_leaves_in_stmts(then_block, out);
+                    if let Some(eb) = else_block {
+                        Self::collect_explicit_return_leaves_in_stmts(eb, out);
+                    }
+                }
+                HirStmt::While { condition, body, .. } => {
+                    Self::collect_explicit_return_leaves_in_expr(condition, out);
+                    Self::collect_explicit_return_leaves_in_stmts(body, out);
+                }
+                HirStmt::For { iterable, body, .. } => {
+                    Self::collect_explicit_return_leaves_in_expr(iterable, out);
+                    Self::collect_explicit_return_leaves_in_stmts(body, out);
+                }
+                HirStmt::Loop { body, .. } | HirStmt::Defer { body } => {
+                    Self::collect_explicit_return_leaves_in_stmts(body, out);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(super) fn collect_explicit_return_leaves_in_expr(expr: &HirExpr, out: &mut HashSet<usize>) {
+        match &expr.kind {
+            // Do not cross into nested lambdas; `lower_lambda` collects each
+            // lambda's own return leaves while lowering that lambda's body.
+            HirExprKind::Lambda { .. } => {}
+            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+                Self::collect_explicit_return_leaves_in_stmts(stmts, out);
+            }
+            HirExprKind::If {
+                condition,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                Self::collect_explicit_return_leaves_in_expr(condition, out);
+                Self::collect_explicit_return_leaves_in_expr(then_branch, out);
+                if let Some(eb) = else_branch {
+                    Self::collect_explicit_return_leaves_in_expr(eb, out);
+                }
+            }
+            HirExprKind::LetIn { value, body, .. } => {
+                Self::collect_explicit_return_leaves_in_expr(value, out);
+                Self::collect_explicit_return_leaves_in_expr(body, out);
+            }
+            HirExprKind::Call { func, args } => {
+                Self::collect_explicit_return_leaves_in_expr(func, out);
+                for a in args {
+                    Self::collect_explicit_return_leaves_in_expr(a, out);
+                }
+            }
+            HirExprKind::MethodCall { receiver, args, .. } => {
+                Self::collect_explicit_return_leaves_in_expr(receiver, out);
+                for a in args {
+                    Self::collect_explicit_return_leaves_in_expr(a, out);
+                }
+            }
+            HirExprKind::BuiltinCall { args, .. }
+            | HirExprKind::Array(args)
+            | HirExprKind::Tuple(args) => {
+                for a in args {
+                    Self::collect_explicit_return_leaves_in_expr(a, out);
+                }
+            }
+            HirExprKind::StructInit { fields, .. } => {
+                for f in fields {
+                    Self::collect_explicit_return_leaves_in_expr(f, out);
+                }
+            }
+            HirExprKind::Dict(pairs) => {
+                for (k, v) in pairs {
+                    Self::collect_explicit_return_leaves_in_expr(k, out);
+                    Self::collect_explicit_return_leaves_in_expr(v, out);
+                }
+            }
+            HirExprKind::Binary { left, right, .. } => {
+                Self::collect_explicit_return_leaves_in_expr(left, out);
+                Self::collect_explicit_return_leaves_in_expr(right, out);
+            }
+            HirExprKind::Unary { operand, .. }
+            | HirExprKind::Cast { expr: operand, .. }
+            | HirExprKind::FieldAccess { receiver: operand, .. }
+            | HirExprKind::ContractOld(operand) => {
+                Self::collect_explicit_return_leaves_in_expr(operand, out);
+            }
+            HirExprKind::Index { receiver, index } | HirExprKind::ArrayRepeat { value: receiver, count: index } => {
+                Self::collect_explicit_return_leaves_in_expr(receiver, out);
+                Self::collect_explicit_return_leaves_in_expr(index, out);
+            }
+            _ => {}
+        }
+    }
+
+    fn stmts_mention_local(stmts: &[HirStmt], target_local: usize) -> bool {
+        stmts.iter().any(|s| Self::stmt_mentions_local(s, target_local))
+    }
+
+    fn plan_single_place_array_struct_copies(&self, func: &crate::hir::HirFunction) -> HashSet<usize> {
+        let mut out = HashSet::new();
+        self.scan_stmts_for_single_place_arrays(&func.body, &[], &HashSet::new(), &mut out);
+        out
+    }
+
+    fn scan_stmts_for_single_place_arrays(
+        &self,
+        stmts: &[HirStmt],
+        after_lists: &[&[HirStmt]],
+        loop_declared: &HashSet<usize>,
+        out: &mut HashSet<usize>,
+    ) {
+        let mut declared_here = loop_declared.clone();
+        for (idx, stmt) in stmts.iter().enumerate() {
+            let rest = &stmts[idx + 1..];
+            let mut next_after = Vec::with_capacity(after_lists.len() + 1);
+            if !rest.is_empty() {
+                next_after.push(rest);
+            }
+            next_after.extend_from_slice(after_lists);
+            match stmt {
+                HirStmt::Let { local_index, value, .. } => {
+                    if let Some(v) = value {
+                        self.scan_expr_for_single_place_arrays(v, &[], &next_after, (!loop_declared.is_empty()).then_some(&declared_here), stmts, out);
+                    }
+                    declared_here.insert(*local_index);
+                }
+                HirStmt::Assign { target, value } => {
+                    self.scan_expr_for_single_place_arrays(value, std::slice::from_ref(target), &next_after, (!loop_declared.is_empty()).then_some(&declared_here), stmts, out);
+                    self.scan_expr_for_single_place_arrays(target, &[], &next_after, (!loop_declared.is_empty()).then_some(&declared_here), stmts, out);
+                }
+                HirStmt::Return(Some(v)) | HirStmt::Expr(v) | HirStmt::Assert { condition: v, .. } => {
+                    self.scan_expr_for_single_place_arrays(v, &[], &next_after, (!loop_declared.is_empty()).then_some(&declared_here), stmts, out);
+                }
+                HirStmt::If {
+                    condition,
+                    then_block,
+                    else_block,
+                    ..
+                } => {
+                    let mut cond_after = Vec::with_capacity(next_after.len() + 2);
+                    cond_after.push(then_block.as_slice());
+                    if let Some(eb) = else_block {
+                        cond_after.push(eb.as_slice());
+                    }
+                    cond_after.extend_from_slice(&next_after);
+                    self.scan_expr_for_single_place_arrays(condition, &[], &cond_after, (!loop_declared.is_empty()).then_some(&declared_here), stmts, out);
+                    self.scan_stmts_for_single_place_arrays(then_block, &next_after, &declared_here, out);
+                    if let Some(eb) = else_block {
+                        self.scan_stmts_for_single_place_arrays(eb, &next_after, &declared_here, out);
+                    }
+                }
+                HirStmt::While { condition, body, .. } => {
+                    let mut loop_after = Vec::with_capacity(next_after.len() + 1);
+                    loop_after.push(body.as_slice());
+                    loop_after.extend_from_slice(&next_after);
+                    let mut inner_decl = HashSet::new();
+                    inner_decl.insert(usize::MAX); // non-empty marker that we are inside a loop
+                    self.scan_expr_for_single_place_arrays(condition, &[], &loop_after, Some(&inner_decl), body, out);
+                    self.scan_stmts_for_single_place_arrays(body, &loop_after, &inner_decl, out);
+                }
+                HirStmt::For { pattern_local, iterable, body, .. } => {
+                    let mut iter_after = Vec::with_capacity(next_after.len() + 1);
+                    iter_after.push(body.as_slice());
+                    iter_after.extend_from_slice(&next_after);
+                    self.scan_expr_for_single_place_arrays(iterable, &[], &iter_after, (!loop_declared.is_empty()).then_some(&declared_here), stmts, out);
+                    let mut inner_decl = HashSet::new();
+                    inner_decl.insert(usize::MAX);
+                    if let Some(p) = *pattern_local {
+                        inner_decl.insert(p);
+                    }
+                    self.scan_stmts_for_single_place_arrays(body, &iter_after, &inner_decl, out);
+                }
+                HirStmt::Loop { body, .. } => {
+                    let mut loop_after = Vec::with_capacity(next_after.len() + 1);
+                    loop_after.push(body.as_slice());
+                    loop_after.extend_from_slice(&next_after);
+                    let mut inner_decl = HashSet::new();
+                    inner_decl.insert(usize::MAX);
+                    self.scan_stmts_for_single_place_arrays(body, &loop_after, &inner_decl, out);
+                }
+                HirStmt::Defer { body } => {
+                    self.scan_stmts_for_single_place_arrays(body, &next_after, &declared_here, out);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn scan_expr_for_single_place_arrays(
+        &self,
+        expr: &HirExpr,
+        after_exprs: &[HirExpr],
+        after_lists: &[&[HirStmt]],
+        loop_declared: Option<&HashSet<usize>>,
+        enclosing_stmts: &[HirStmt],
+        out: &mut HashSet<usize>,
+    ) {
+        match &expr.kind {
+            HirExprKind::Call { func, args } => {
+                if let HirExprKind::Global(callee) = &func.kind {
+                    if super::stored_array_copy::is_pointer_identity_callee(callee)
+                        || super::stored_array_copy::is_pointer_identity_carrier_ctor(callee)
+                    {
+                        return;
+                    }
+                }
+                let mut f_after = Vec::with_capacity(args.len() + after_exprs.len());
+                f_after.extend_from_slice(args);
+                f_after.extend_from_slice(after_exprs);
+                self.scan_expr_for_single_place_arrays(func, &f_after, after_lists, loop_declared, enclosing_stmts, out);
+                for (i, arg) in args.iter().enumerate() {
+                    let mut a_after = Vec::with_capacity(args.len() - i - 1 + after_exprs.len());
+                    a_after.extend_from_slice(&args[i + 1..]);
+                    a_after.extend_from_slice(after_exprs);
+                    self.scan_expr_for_single_place_arrays(arg, &a_after, after_lists, loop_declared, enclosing_stmts, out);
+                }
+            }
+            HirExprKind::MethodCall { receiver, method, args, .. } => {
+                if super::stored_array_copy::is_pointer_identity_callee(method) {
+                    return;
+                }
+                let mut r_after = Vec::with_capacity(args.len() + after_exprs.len());
+                r_after.extend_from_slice(args);
+                r_after.extend_from_slice(after_exprs);
+                self.scan_expr_for_single_place_arrays(receiver, &r_after, after_lists, loop_declared, enclosing_stmts, out);
+                for (i, arg) in args.iter().enumerate() {
+                    let mut a_after = Vec::with_capacity(args.len() - i - 1 + after_exprs.len());
+                    a_after.extend_from_slice(&args[i + 1..]);
+                    a_after.extend_from_slice(after_exprs);
+                    self.scan_expr_for_single_place_arrays(arg, &a_after, after_lists, loop_declared, enclosing_stmts, out);
+                }
+            }
+            HirExprKind::Array(elements) => {
+                for (i, elem) in elements.iter().enumerate() {
+                    let mut e_after = Vec::with_capacity(elements.len() - i - 1 + after_exprs.len());
+                    e_after.extend_from_slice(&elements[i + 1..]);
+                    e_after.extend_from_slice(after_exprs);
+                    self.scan_expr_for_single_place_arrays(elem, &e_after, after_lists, loop_declared, enclosing_stmts, out);
+                    if !self.copies_as_value_struct(elem.ty)
+                        || !self.hir_expr_yields_shared_struct(elem)
+                        || super::returned_struct_free::array_literal_dup_place(elements, i)
+                    {
+                        continue;
+                    }
+                    if self.single_array_place_needs_copy(elem, &e_after, after_lists, loop_declared, enclosing_stmts) {
+                        out.insert(elem as *const HirExpr as usize);
+                    }
+                }
+            }
+            HirExprKind::Tuple(items) | HirExprKind::BuiltinCall { args: items, .. } | HirExprKind::StructInit { fields: items, .. } => {
+                for (i, item) in items.iter().enumerate() {
+                    let mut i_after = Vec::with_capacity(items.len() - i - 1 + after_exprs.len());
+                    i_after.extend_from_slice(&items[i + 1..]);
+                    i_after.extend_from_slice(after_exprs);
+                    self.scan_expr_for_single_place_arrays(item, &i_after, after_lists, loop_declared, enclosing_stmts, out);
+                }
+            }
+            HirExprKind::Dict(pairs) => {
+                for (k, v) in pairs {
+                    self.scan_expr_for_single_place_arrays(k, after_exprs, after_lists, loop_declared, enclosing_stmts, out);
+                    self.scan_expr_for_single_place_arrays(v, after_exprs, after_lists, loop_declared, enclosing_stmts, out);
+                }
+            }
+            HirExprKind::Binary { left, right, .. }
+            | HirExprKind::Index { receiver: left, index: right }
+            | HirExprKind::ArrayRepeat { value: left, count: right } => {
+                let mut l_after = Vec::with_capacity(1 + after_exprs.len());
+                l_after.push((**right).clone());
+                l_after.extend_from_slice(after_exprs);
+                self.scan_expr_for_single_place_arrays(left, &l_after, after_lists, loop_declared, enclosing_stmts, out);
+                self.scan_expr_for_single_place_arrays(right, after_exprs, after_lists, loop_declared, enclosing_stmts, out);
+            }
+            HirExprKind::Unary { operand, .. }
+            | HirExprKind::Cast { expr: operand, .. }
+            | HirExprKind::FieldAccess { receiver: operand, .. }
+            | HirExprKind::ContractOld(operand) => {
+                self.scan_expr_for_single_place_arrays(operand, after_exprs, after_lists, loop_declared, enclosing_stmts, out);
+            }
+            HirExprKind::If {
+                condition,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                self.scan_expr_for_single_place_arrays(condition, after_exprs, after_lists, loop_declared, enclosing_stmts, out);
+                self.scan_expr_for_single_place_arrays(then_branch, after_exprs, after_lists, loop_declared, enclosing_stmts, out);
+                if let Some(eb) = else_branch {
+                    self.scan_expr_for_single_place_arrays(eb, after_exprs, after_lists, loop_declared, enclosing_stmts, out);
+                }
+            }
+            HirExprKind::LetIn { value, body, .. } => {
+                let mut v_after = Vec::with_capacity(1 + after_exprs.len());
+                v_after.push((**body).clone());
+                v_after.extend_from_slice(after_exprs);
+                self.scan_expr_for_single_place_arrays(value, &v_after, after_lists, loop_declared, enclosing_stmts, out);
+                self.scan_expr_for_single_place_arrays(body, after_exprs, after_lists, loop_declared, enclosing_stmts, out);
+            }
+            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+                self.scan_stmts_for_single_place_arrays(stmts, after_lists, &loop_declared.cloned().unwrap_or_default(), out);
+            }
+            HirExprKind::Lambda { body, .. } => {
+                self.scan_expr_for_single_place_arrays(body, &[], &[], None, &[], out);
+            }
+            _ => {}
+        }
+    }
+
+    fn single_array_place_needs_copy(
+        &self,
+        elem: &HirExpr,
+        after_exprs: &[HirExpr],
+        after_lists: &[&[HirStmt]],
+        loop_declared: Option<&HashSet<usize>>,
+        enclosing_stmts: &[HirStmt],
+    ) -> bool {
+        let mut cur = elem;
+        while let HirExprKind::FieldAccess { receiver, .. } = &cur.kind {
+            cur = receiver;
+        }
+        let HirExprKind::Local(root_local) = &cur.kind else {
+            // Global, Index (`[xs[0]]`), optional unwrap (`[opt!]`), etc. share
+            // storage that outlives this array literal expression.
+            return true;
+        };
+        let root_ty = self
+            .current_func_local_types
+            .get(*root_local)
+            .copied()
+            .unwrap_or(cur.ty);
+        if !self.copies_as_value_struct(root_ty) {
+            // `root_local` is a reference class (`[self.d]`, `[b.d]`) or erased
+            // container whose storage is shared with the caller.
+            return true;
+        }
+        if self.aliased_struct_params.contains(root_local)
+            || self.array_move_sites.captured_locals.contains(root_local)
+        {
+            return true;
+        }
+        if let Some(decls) = loop_declared {
+            if !decls.contains(root_local) && Self::stmts_mention_local(enclosing_stmts, *root_local) {
+                return true;
+            }
+        }
+        after_exprs.iter().any(|e| Self::expr_mentions_local(e, *root_local))
+            || after_lists.iter().any(|list| Self::stmts_mention_local(list, *root_local))
     }
 
     /// Field slots of struct `ty` that `copy_if_value_type` deep-copies into
@@ -3755,6 +4336,11 @@ impl<'a> MirLowerer<'a> {
     pub(super) fn expr_mentions_local(expr: &HirExpr, target: usize) -> bool {
         if matches!(expr.kind, HirExprKind::Local(idx) if idx == target) {
             return true;
+        }
+        if let HirExprKind::Lambda { captures, .. } = &expr.kind {
+            if captures.contains(&target) {
+                return true;
+            }
         }
         if let HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } = &expr.kind {
             if stmts.iter().any(|s| Self::stmt_mentions_local(s, target)) {
@@ -7021,6 +7607,24 @@ impl<'a> MirLowerer<'a> {
         self.param_copy_lend_bad.clear();
         self.param_copy_binds.clear();
         self.param_copy_binds_ok.clear();
+        self.fresh_value_struct_regs.clear();
+        self.uncopied_struct_params.clear();
+        self.uncopied_for_struct_locals.clear();
+        self.uncopied_shared_locals.clear();
+        self.uncopied_lambda_captures.clear();
+        self.fresh_wrapped_subject_locals.clear();
+        self.current_call_is_return_value = false;
+        self.current_func_local_types = func
+            .params
+            .iter()
+            .map(|p| p.ty)
+            .chain(func.locals.iter().map(|l| l.ty))
+            .collect();
+        self.return_value_exprs.clear();
+        Self::collect_explicit_return_leaves_in_stmts(&func.body, &mut self.return_value_exprs);
+        if func.return_type != TypeId::VOID {
+            Self::collect_tail_stmt_return_leaves(&func.body, &mut self.return_value_exprs);
+        }
         self.aliased_struct_params = func
             .params
             .iter()
@@ -7030,9 +7634,12 @@ impl<'a> MirLowerer<'a> {
             .collect();
         self.struct_copy_elided_lets = self.plan_struct_copy_elided_lets(&func.body);
         self.struct_push_elided_args = self.plan_struct_push_elided_args(&func.body);
+        self.single_place_array_struct_copies = self.plan_single_place_array_struct_copies(func);
         for (i, param) in func.params.iter().enumerate() {
+            let mut copied_param = false;
             if self.site_j_keeps_entry_copy(func, i) {
                 if let Some((incoming, copy)) = self.copy_param_if_value_type(i, param.ty)? {
+                    copied_param = true;
                     // The exit free is a struct release: the sandbox lane
                     // (`with_struct_releases(false)`) has no `rt_free` import.
                     if !self.struct_releases {
@@ -7072,6 +7679,9 @@ impl<'a> MirLowerer<'a> {
                         inner,
                     });
                 }
+            }
+            if !copied_param && self.copies_as_value_struct(param.ty) {
+                self.uncopied_struct_params.insert(i);
             }
         }
         let mut mut_array_writebacks: Vec<MutArrayParamWriteback> = Vec::new();

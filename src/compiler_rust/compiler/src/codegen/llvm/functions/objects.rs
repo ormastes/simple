@@ -39,16 +39,34 @@ impl LlvmBackend {
         // test (`referenced_call_names`). The i8-returning `rt_struct_check_type`
         // is declared only on its first call, so gating on it left classes
         // allocated in functions compiled before that call untyped.
-        let module_tests_struct_types = module.get_function("rt_struct_check_type").is_some()
-            || module.get_function("rt_struct_alloc_typed").is_some();
-        let alloc_call = if let (Some(name), true) = (struct_name, module_tests_struct_types) {
+        let module_tests_struct_types = self.module_tests_struct_types.get()
+            || module.get_function("rt_struct_check_type").is_some();
+        let is_val_struct = struct_name.is_some_and(|name| {
+            crate::codegen::shared::is_value_struct_name(&self.type_value_kinds.borrow(), name)
+        });
+        let emit_typed = !self.target.is_baremetal()
+            && (is_val_struct || (struct_name.is_some() && (self.jit_runtime_errors || module_tests_struct_types)));
+        let alloc_call = if emit_typed {
             let alloc_typed_fn_type = i8_ptr_type.fn_type(&[i64_type.into(), i64_type.into()], false);
             let alloc_typed_fn = module
                 .get_function("rt_struct_alloc_typed")
                 .unwrap_or_else(|| module.add_function("rt_struct_alloc_typed", alloc_typed_fn_type, None));
             let alloc_bytes = (struct_size as u64 + header_size).max(8);
-            let size_val = i64_type.const_int(alloc_bytes, false);
-            let tid_val = i64_type.const_int(crate::codegen::shared::struct_runtime_type_id(name) as u64, false);
+            let packed_bytes = if is_val_struct {
+                crate::codegen::shared::pack_value_struct_alloc_size(
+                    alloc_bytes,
+                    vtable_symbol.is_some(),
+                    field_types,
+                    Some(&self.type_registry.borrow()),
+                ) as u64
+            } else {
+                alloc_bytes
+            };
+            let size_val = i64_type.const_int(packed_bytes, false);
+            let tid_val = i64_type.const_int(
+                crate::codegen::shared::struct_alloc_flags(struct_name, is_val_struct) as u64,
+                false,
+            );
             builder
                 .build_call(alloc_typed_fn, &[size_val.into(), tid_val.into()], "struct_alloc_typed")
                 .map_err(|e| crate::error::factory::llvm_build_failed("rt_struct_alloc_typed call", &e))?
@@ -140,6 +158,7 @@ impl LlvmBackend {
         dest: crate::mir::VReg,
         src: crate::mir::VReg,
         byte_size: u32,
+        type_name: Option<&str>,
         owner_has_vtable: Option<bool>,
         deep_fields: &[crate::mir::AggregateFieldCopy],
         vreg_map: &mut VRegMap,
@@ -153,7 +172,8 @@ impl LlvmBackend {
             return Ok(());
         };
 
-        let tagged = self.emit_aggregate_block_copy(src_tagged, byte_size, owner_has_vtable, deep_fields, builder)?;
+        let tagged =
+            self.emit_aggregate_block_copy(src_tagged, byte_size, type_name, owner_has_vtable, deep_fields, builder)?;
         vreg_map.insert(dest, tagged.into());
         Ok(())
     }
@@ -181,6 +201,7 @@ impl LlvmBackend {
         &self,
         src_tagged: inkwell::values::IntValue<'static>,
         byte_size: u32,
+        type_name: Option<&str>,
         owner_has_vtable: Option<bool>,
         deep_fields: &[crate::mir::AggregateFieldCopy],
         builder: &Builder<'static>,
@@ -202,14 +223,44 @@ impl LlvmBackend {
 
         let module_ref = self.module.borrow();
         let module = module_ref.as_ref().unwrap();
-        let alloc_fn_type = i8_ptr_type.fn_type(&[i64_type.into()], false);
-        let alloc_fn = module
-            .get_function("rt_alloc")
-            .unwrap_or_else(|| module.add_function("rt_alloc", alloc_fn_type, None));
         let size_val = i64_type.const_int(alloc_bytes, false);
-        let alloc_call = builder
-            .build_call(alloc_fn, &[size_val.into()], "aggcopy_alloc")
-            .map_err(|e| crate::error::factory::llvm_build_failed("rt_alloc call", &e))?;
+        let alloc_call = if !self.target.is_baremetal() {
+            let alloc_typed_fn_type = i8_ptr_type.fn_type(&[i64_type.into(), i64_type.into()], false);
+            let alloc_typed_fn = module
+                .get_function("rt_struct_alloc_typed")
+                .unwrap_or_else(|| module.add_function("rt_struct_alloc_typed", alloc_typed_fn_type, None));
+            let flags_val = if let Some(name) = type_name {
+                i64_type.const_int(crate::codegen::shared::struct_alloc_flags(Some(name), true) as u64, false)
+            } else {
+                let type_id_fn_type = i64_type.fn_type(&[i64_type.into()], false);
+                let type_id_fn = module
+                    .get_function("rt_struct_type_id")
+                    .unwrap_or_else(|| module.add_function("rt_struct_type_id", type_id_fn_type, None));
+                let src_tid_call = builder
+                    .build_call(type_id_fn, &[src_tagged.into()], "aggcopy_src_tid")
+                    .map_err(|e| crate::error::factory::llvm_build_failed("rt_struct_type_id call", &e))?;
+                let src_tid = src_tid_call
+                    .try_as_basic_value()
+                    .basic()
+                    .map(|v| v.into_int_value())
+                    .unwrap_or_else(|| i64_type.const_zero());
+                let hdr = i64_type.const_int(crate::codegen::shared::RT_BASIC_STRUCT_HEADER, false);
+                builder
+                    .build_or(src_tid, hdr, "aggcopy_flags")
+                    .map_err(|e| crate::error::factory::llvm_build_failed("or struct flags", &e))?
+            };
+            builder
+                .build_call(alloc_typed_fn, &[size_val.into(), flags_val.into()], "aggcopy_alloc")
+                .map_err(|e| crate::error::factory::llvm_build_failed("rt_struct_alloc_typed call", &e))?
+        } else {
+            let alloc_fn_type = i8_ptr_type.fn_type(&[i64_type.into()], false);
+            let alloc_fn = module
+                .get_function("rt_alloc")
+                .unwrap_or_else(|| module.add_function("rt_alloc", alloc_fn_type, None));
+            builder
+                .build_call(alloc_fn, &[size_val.into()], "aggcopy_alloc")
+                .map_err(|e| crate::error::factory::llvm_build_failed("rt_alloc call", &e))?
+        };
         let alloc_value = alloc_call
             .try_as_basic_value()
             .basic()
@@ -298,8 +349,14 @@ impl LlvmBackend {
                 .build_load(i64_type, slot, "aggcopy_deep_word")
                 .map_err(|e| crate::error::factory::llvm_build_failed("load deep word", &e))?
                 .into_int_value();
-            let inner =
-                self.emit_aggregate_block_copy(word, field.byte_size, field.owner_has_vtable, &field.nested, builder)?;
+            let inner = self.emit_aggregate_block_copy(
+                word,
+                field.byte_size,
+                field.type_name.as_deref(),
+                field.owner_has_vtable,
+                &field.nested,
+                builder,
+            )?;
             // Replace only a live tagged heap handle; nil (0) and non-handle
             // words keep their original value.
             let tag_bit = builder

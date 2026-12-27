@@ -179,6 +179,12 @@ impl<'a> MirLowerer<'a> {
             (then_id, else_id, merge_id)
         })?;
 
+        let then_shared = self.hir_expr_yields_shared_struct(then_branch);
+        let else_shared = else_branch
+            .as_ref()
+            .is_some_and(|e| self.hir_expr_yields_shared_struct(e));
+        let copy_mixed_shared_branch = self.copies_as_value_struct(expr_ty) && (then_shared != else_shared);
+
         // Lower then branch
         let saved_zero_int_locals = self.zero_int_locals.clone();
         let saved_capacity_sources = self.array_capacity_local_sources.clone();
@@ -193,6 +199,11 @@ impl<'a> MirLowerer<'a> {
         // return/val slot; otherwise a boxed FALSE reads as true under the JIT.
         let then_value = self.unbox_scalar_for_raw_slot(expr_ty, then_branch.ty, then_raw)?;
         let then_value = self.box_scalar_join_arm(expr_ty, then_branch.ty, then_value)?;
+        let then_value = if copy_mixed_shared_branch && then_shared {
+            self.copy_if_value_type(then_value, expr_ty)?
+        } else {
+            then_value
+        };
         self.with_func(|func, current_block| {
             let block = func.block_mut(current_block).unwrap();
             block.instructions.push(MirInst::Store {
@@ -227,7 +238,12 @@ impl<'a> MirLowerer<'a> {
         let else_value = match else_branch {
             Some(else_expr) => {
                 let value = self.unbox_scalar_for_raw_slot(expr_ty, else_expr.ty, else_raw)?;
-                self.box_scalar_join_arm(expr_ty, else_expr.ty, value)?
+                let value = self.box_scalar_join_arm(expr_ty, else_expr.ty, value)?;
+                if copy_mixed_shared_branch && else_shared {
+                    self.copy_if_value_type(value, expr_ty)?
+                } else {
+                    value
+                }
             }
             None => else_raw,
         };
@@ -253,6 +269,9 @@ impl<'a> MirLowerer<'a> {
             });
             dest
         })?;
+        if copy_mixed_shared_branch {
+            self.fresh_value_struct_regs.insert(dest);
+        }
         if let (Some(tp), Some(ep)) = (then_wrapped_proof, else_wrapped_proof) {
             if then_value == then_raw && else_value == else_raw {
                 if let Some(merged) = self.merge_wrapped_confirm_proof(tp, ep) {
@@ -277,6 +296,16 @@ impl<'a> MirLowerer<'a> {
     ) -> MirLowerResult<VReg> {
         // Store the value into the local variable, then evaluate body
         let val_reg = self.lower_expr(value)?;
+        if self.expr_is_fresh_wrapped_call(value) {
+            self.fresh_wrapped_subject_locals.insert(local_idx);
+        } else {
+            self.fresh_wrapped_subject_locals.remove(&local_idx);
+        }
+        if self.hir_expr_yields_shared_struct(value) && !self.fresh_value_struct_regs.contains(&val_reg) {
+            self.uncopied_shared_locals.insert(local_idx);
+        } else {
+            self.uncopied_shared_locals.remove(&local_idx);
+        }
         self.zero_int_locals.remove(&local_idx);
         self.record_array_capacity_local_source(local_idx, None);
         let value_ty = value.ty;

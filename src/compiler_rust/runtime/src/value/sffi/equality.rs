@@ -5,7 +5,9 @@ use crate::value::collections::{RuntimeArray, RuntimeTuple};
 use crate::value::heap::{get_typed_ptr, registered_heap_type, HeapInt, HeapObjectType, HeapUInt};
 use crate::value::objects::{RuntimeEnum, RuntimeObject, OPTION_ENUM_ID};
 use crate::value::value_struct_layout::{
-    lookup_value_struct, read_struct_i64, read_struct_u32, read_struct_u64, struct_field_valid, ValueStructFieldKind,
+    lookup_raw_value_struct_info, lookup_value_struct, read_struct_i64, read_struct_u32, read_struct_u64,
+    rt_struct_layout_field_kind, struct_field_valid, ValueStructFieldKind, RT_SFIELD_BOOL, RT_SFIELD_F32,
+    RT_SFIELD_F64, RT_SFIELD_RAW64, RT_STRUCT_LAYOUT_HAS_VTABLE_BIT,
 };
 use crate::value::{tags, RuntimeString};
 
@@ -299,6 +301,64 @@ fn value_hash_inner(v: RuntimeValue, depth: u32) -> u64 {
                 }
                 return hash;
             }
+            if let Some((base, bytes, layout_desc)) = lookup_raw_value_struct_info(v) {
+                let words = bytes / 8;
+                let start_word = if (layout_desc & RT_STRUCT_LAYOUT_HAS_VTABLE_BIT) != 0 && words > 0 {
+                    1
+                } else {
+                    0
+                };
+                let user_bytes = (bytes - start_word * 8) as u64;
+                let mut hash = fnv1a_bits(user_bytes ^ 0x5354_5255_4354_5631);
+                for w_idx in start_word..words {
+                    let off = (w_idx * 8) as u32;
+                    let w = unsafe { read_struct_u64(base, off) };
+                    let fh = match rt_struct_layout_field_kind(layout_desc, w_idx - start_word) {
+                        RT_SFIELD_RAW64 => fnv1a_bits(w),
+                        RT_SFIELD_BOOL => fnv1a_bits(u64::from(w != 0)),
+                        RT_SFIELD_F64 => {
+                            let mut d = f64::from_bits(w);
+                            if d == 0.0 {
+                                d = 0.0;
+                            }
+                            fnv1a_bits(d.to_bits())
+                        }
+                        RT_SFIELD_F32 => {
+                            let mut d = f64::from(f32::from_bits(w as u32));
+                            if d == 0.0 {
+                                d = 0.0;
+                            }
+                            fnv1a_bits(d.to_bits())
+                        }
+                        _ => {
+                            let rv = RuntimeValue::from_raw(w);
+                            if rv.tag() == tags::TAG_HEAP
+                                && (registered_heap_type(rv).is_some()
+                                    || lookup_value_struct(rv).is_some()
+                                    || lookup_raw_value_struct_info(rv).is_some())
+                            {
+                                value_hash_inner(rv, depth + 1)
+                            } else {
+                                fnv1a_bits(w)
+                            }
+                        }
+                    };
+                    hash = hash.wrapping_mul(0x100000001b3) ^ fh;
+                }
+                let tail = bytes & 7;
+                if tail != 0 {
+                    let mut tail_word = 0u64;
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            (base + words * 8) as *const u8,
+                            (&mut tail_word as *mut u64) as *mut u8,
+                            tail,
+                        );
+                    }
+                    hash = hash.wrapping_mul(0x100000001b3) ^ fnv1a_bits(tail_word);
+                }
+                return hash;
+            }
             fnv1a_bits(v.to_raw())
         }
         _ => fnv1a_bits(v.to_raw()),
@@ -419,16 +479,89 @@ unsafe fn heap_value_eq(
     }
 }
 
+unsafe fn raw_value_struct_eq(
+    a: RuntimeValue,
+    b: RuntimeValue,
+    visited: &mut Vec<(usize, usize)>,
+) -> bool {
+    let Some((base_a, bytes_a, layout_a)) = lookup_raw_value_struct_info(a) else {
+        return false;
+    };
+    let Some((base_b, bytes_b, layout_b)) = lookup_raw_value_struct_info(b) else {
+        return false;
+    };
+    if bytes_a == 0 || bytes_a != bytes_b {
+        return false;
+    }
+    if base_a == base_b {
+        return true;
+    }
+    let pair = (base_a, base_b);
+    if visited.contains(&pair) {
+        return true;
+    }
+    if visited.len() >= MAX_ARRAY_EQ_PAIRS {
+        return false;
+    }
+    visited.push(pair);
+    let layout = if layout_a != 0 { layout_a } else { layout_b };
+    let words = bytes_a / 8;
+    let start_word = if (layout & RT_STRUCT_LAYOUT_HAS_VTABLE_BIT) != 0 && words > 0 {
+        1
+    } else {
+        0
+    };
+    let mut equal = true;
+    for w_idx in start_word..words {
+        let off = (w_idx * 8) as u32;
+        let wa = read_struct_u64(base_a, off);
+        let wb = read_struct_u64(base_b, off);
+        let field_eq = match rt_struct_layout_field_kind(layout, w_idx - start_word) {
+            RT_SFIELD_RAW64 => wa == wb,
+            RT_SFIELD_BOOL => (wa != 0) == (wb != 0),
+            RT_SFIELD_F64 => f64::from_bits(wa) == f64::from_bits(wb),
+            RT_SFIELD_F32 => f32::from_bits(wa as u32) == f32::from_bits(wb as u32),
+            _ => {
+                if wa == wb {
+                    let rv = RuntimeValue::from_raw(wa);
+                    !rv.as_heap_float_ptr().is_some_and(|p| (*p).value.is_nan())
+                } else {
+                    let fa = RuntimeValue::from_raw(wa);
+                    let fb = RuntimeValue::from_raw(wb);
+                    if fa.tag() == tags::TAG_HEAP && fb.tag() == tags::TAG_HEAP {
+                        value_eq_inner(fa, fb, visited)
+                    } else {
+                        false
+                    }
+                }
+            }
+        };
+        if !field_eq {
+            equal = false;
+            break;
+        }
+    }
+    if equal && (bytes_a & 7) != 0 {
+        let tail = bytes_a & 7;
+        let mut ta = 0u64;
+        let mut tb = 0u64;
+        std::ptr::copy_nonoverlapping((base_a + words * 8) as *const u8, (&mut ta as *mut u64) as *mut u8, tail);
+        std::ptr::copy_nonoverlapping((base_b + words * 8) as *const u8, (&mut tb as *mut u64) as *mut u8, tail);
+        equal = ta == tb;
+    }
+    visited.pop();
+    equal
+}
+
 unsafe fn typed_value_struct_eq(
     a: RuntimeValue,
     b: RuntimeValue,
     visited: &mut Vec<(usize, usize)>,
 ) -> bool {
-    let Some((base_a, type_a, layout)) = lookup_value_struct(a) else {
-        return false;
-    };
-    let Some((base_b, type_b, _)) = lookup_value_struct(b) else {
-        return false;
+    let (Some((base_a, type_a, layout)), Some((base_b, type_b, _))) =
+        (lookup_value_struct(a), lookup_value_struct(b))
+    else {
+        return raw_value_struct_eq(a, b, visited);
     };
     if type_a != type_b {
         return false;
