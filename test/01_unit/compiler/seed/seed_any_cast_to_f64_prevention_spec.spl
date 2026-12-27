@@ -1,0 +1,58 @@
+# @cover src/compiler_rust/compiler/src/interpreter/expr/casting.rs
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_expr_ops.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: `v as f64` rejects text and nil behind `any` in both seed interpreter and JIT
+
+Prevention spec for `seed_any_cast_to_f64_accepts_text_and_nil_2026-12-25`:
+- Casting text behind `any` to `f64` stops with exit != 0 in both interpreter and JIT.
+- Casting `nil` behind `any` to `f64` stops with exit != 0 in both interpreter and JIT.
+- Casting integer and bool behind `any` to `f64` yields exact numeric results in both engines.
+"""
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{process_run_timeout, dir_create_all, dir_remove_all, file_write, getpid}
+
+fn run_lane(mode: text, path: text) -> (text, text, i64):
+    process_run_timeout("env", ["SIMPLE_EXECUTION_MODE={mode}", simple_binary(), "run", path], 60000)
+
+describe "seed any-to-f64 cast prevention":
+    it "stops on text and nil behind any in both interpreter and JIT":
+        val dir = "build/test/seed_any_f64_prev_{getpid()}"
+        dir_create_all(dir)
+        val p_str = "{dir}/str_cast.spl"
+        val p_nil = "{dir}/nil_cast.spl"
+        file_write(p_str, "fn main():\n    val v: any = \"q\"\n    print (v as f64) + 0.5\n")
+        file_write(p_nil, "fn main():\n    val v: any = nil\n    print (v as f64) + 0.5\n")
+        for mode in ["interpreter", "jit"]:
+            val (o1, e1, c1) = run_lane(mode, p_str)
+            expect(c1 != 0).to_equal(true)
+            expect(o1.trim()).to_equal("")
+            expect(e1).to_contain("cannot cast str to f64")
+            val (o2, e2, c2) = run_lane(mode, p_nil)
+            expect(c2 != 0).to_equal(true)
+            expect(o2.trim()).to_equal("")
+            expect(e2).to_contain("cannot cast nil to f64")
+        val removed = dir_remove_all(dir)
+        expect(removed).to_equal(true)
+
+    it "keeps integer and bool casts to f64 exact in both interpreter and JIT":
+        val dir = "build/test/seed_any_f64_ok_{getpid()}"
+        dir_create_all(dir)
+        val p_ok = "{dir}/ok_cast.spl"
+        val lb = "{"
+        val rb = "}"
+        file_write(
+            p_ok,
+            "fn main():\n" +
+            "    val a: any = 7\n" +
+            "    val b: any = true\n" +
+            "    val c: any = false\n" +
+            "    print \"" + lb + "(a as f64) + 0.5" + rb + " " + lb + "(b as f64) + 0.5" + rb + " " + lb + "(c as f64) + 0.5" + rb + "\"\n"
+        )
+        for mode in ["interpreter", "jit"]:
+            val (out, _, code) = run_lane(mode, p_ok)
+            expect(code).to_equal(0)
+            expect(out.trim()).to_equal("7.5 1.5 0.5")
+        val removed = dir_remove_all(dir)
+        expect(removed).to_equal(true)

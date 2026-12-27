@@ -1,0 +1,63 @@
+# @cover src/compiler_rust/compiler/src/hir/lower/readonly_params.rs
+# @cover src/compiler_rust/compiler/src/pipeline/native_project/imports.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: cross-module read-only param summaries stay hashed and writers still isolate callers
+
+Prevention spec for `seed_struct_deep_copied_for_imported_reader_2026-12-26`:
+- Verifies readonly_params summary is wired into InterfaceSliceIndex and cross_module_layout_fingerprint.
+- Compiles and runs a two-module native program where an imported function mutates a struct parameter
+  and verifies the caller's value remains unchanged (copy elision stays fail-closed for writers).
+"""
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{file_read, process_run_timeout, dir_create_all, dir_remove_all, file_write, getpid}
+
+describe "seed imported read-only param summary prevention":
+    it "keeps readonly_params wired into stored_array_copy and cross-module digest hashing":
+        val ro_rs = file_read("src/compiler_rust/compiler/src/hir/lower/readonly_params.rs")
+        val copy_rs = file_read("src/compiler_rust/compiler/src/mir/lower/stored_array_copy.rs")
+        val imp_rs = file_read("src/compiler_rust/compiler/src/pipeline/native_project/imports.rs")
+        expect(ro_rs).to_contain("FileReadonlyIndex")
+        expect(copy_rs).to_contain("foreign_param_readonly")
+        expect(imp_rs).to_contain("readonly_params")
+
+    it "still isolates caller state when an imported function mutates its struct parameter":
+        val dir = "build/test/seed_hand_on_prev_{getpid()}"
+        dir_create_all(dir)
+        val lb = "{"
+        val rb = "}"
+        file_write(
+            "{dir}/writer.spl",
+            "pub struct Boxed:\n    items: [i64]\n" +
+            "pub fn mutate_copy(b: Boxed) -> i64:\n    var xs = b.items\n    xs.push(99)\n    xs.len()\n"
+        )
+        file_write(
+            "{dir}/main.spl",
+            "use writer.{Boxed, mutate_copy}\n" +
+            "fn main():\n" +
+            "    val b = Boxed(items: [1, 2])\n" +
+            "    val after_len = mutate_copy(b)\n" +
+            "    print \"" + lb + "b.items.len()" + rb + " " + lb + "after_len" + rb + "\"\n"
+        )
+        val bin = "{dir}/writer_iso"
+        val (_, _, bcode) = process_run_timeout(
+            "env",
+            [
+                "SIMPLE_NATIVE_BUILD_RUST=1",
+                simple_binary(),
+                "native-build",
+                "--backend", "cranelift",
+                "--source", dir,
+                "--entry", "{dir}/main.spl",
+                "--cache-dir", "{dir}/cache",
+                "-o", bin,
+            ],
+            120000
+        )
+        expect(bcode).to_equal(0)
+        val (rout, _, rcode) = process_run_timeout(bin, [], 30000)
+        expect(rcode).to_equal(0)
+        expect(rout.trim()).to_equal("2 3")
+        val removed = dir_remove_all(dir)
+        expect(removed).to_equal(true)

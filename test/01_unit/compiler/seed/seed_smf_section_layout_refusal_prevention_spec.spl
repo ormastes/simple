@@ -1,0 +1,65 @@
+# @cover src/compiler_rust/runtime/tests/smf_section_layout_refused.rs
+# @cover src/compiler_rust/runtime/src/loader/loader.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: Rust seed SMF loader refuses unknown machine and foreign architecture on every host
+
+Prevention spec for `seed_runs_pure_simple_smf_without_relocations_2026-12-25`:
+- Runs the live seed binary against temp SMF copies patched to unknown machine byte `99`
+  and to the opposite valid architecture (`aarch64` on `x86_64`, `x86_64` on `aarch64`),
+  requiring non-zero exit, empty stdout, and exact refusal diagnostics (`unknown machine 99`
+  and `incompatible architecture`).
+- Verifies `src/compiler_rust/runtime/tests/smf_section_layout_refused.rs` retains all 5 tests.
+"""
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{file_read, file_exists, process_run_timeout, dir_create_all, dir_remove_all, getpid}
+
+val FIXTURE_SMF = "src/compiler_rust/runtime/tests/fixtures/pure_simple_call_aarch64.smf"
+
+fn patch_arch_variants(dst_unknown: text, dst_foreign: text) -> i64:
+    val py =
+        "import platform, sys\n" +
+        "m = platform.machine().lower()\n" +
+        "foreign = 1 if m in ('x86_64', 'amd64') else 0\n" +
+        "b = bytearray(open(sys.argv[1], 'rb').read())\n" +
+        "hdr = len(b) - 96\n" +
+        "assert b[hdr:hdr+4] == b'SMF\\x00'\n" +
+        "b_unk = bytearray(b); b_unk[hdr+7] = 99\n" +
+        "open(sys.argv[2], 'wb').write(b_unk)\n" +
+        "b_for = bytearray(b); b_for[hdr+7] = foreign\n" +
+        "open(sys.argv[3], 'wb').write(b_for)\n"
+    val (_, _, code) = process_run_timeout("python3", ["-c", py, FIXTURE_SMF, dst_unknown, dst_foreign], 30000)
+    code
+
+describe "seed SMF section layout refusal prevention":
+    it "refuses unknown machine and foreign-architecture SMF binaries with exact diagnostics":
+        val dir = "build/test/smf_arch_prev_{getpid()}"
+        dir_create_all(dir)
+        val unk_smf = "{dir}/unknown_arch.smf"
+        val for_smf = "{dir}/foreign_arch.smf"
+        expect(patch_arch_variants(unk_smf, for_smf)).to_equal(0)
+
+        val (out1, err1, code1) = process_run_timeout(simple_binary(), ["run", unk_smf], 30000)
+        expect(code1 != 0).to_equal(true)
+        expect(out1.trim()).to_equal("")
+        expect(err1).to_contain("unknown machine 99")
+
+        val (out2, err2, code2) = process_run_timeout(simple_binary(), ["run", for_smf], 30000)
+        expect(code2 != 0).to_equal(true)
+        expect(out2.trim()).to_equal("")
+        expect(err2).to_contain("incompatible architecture")
+
+        val removed = dir_remove_all(dir)
+        expect(removed).to_equal(true)
+
+    it "retains all 5 refusal and own-file tests in smf_section_layout_refused.rs":
+        val test_path = "src/compiler_rust/runtime/tests/smf_section_layout_refused.rs"
+        expect(file_exists(test_path)).to_equal(true)
+        val src = file_read(test_path)
+        expect(src).to_contain("fn refuses_64_byte_section_entries()")
+        expect(src).to_contain("fn refuses_64_byte_section_entries_with_one_section()")
+        expect(src).to_contain("fn loads_own_files()")
+        expect(src).to_contain("fn refuses_a_relocation_section_it_cannot_apply()")
+        expect(src).to_contain("fn refuses_files_for_another_machine()")
+        expect(src).to_contain("section entries of 64 bytes")

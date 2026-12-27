@@ -1,6 +1,6 @@
 # Seed: a struct handed to an imported function is copied with everything below it
 
-**Status:** OPEN (P1)
+**Status:** FIXED (P1)
 **Date:** 2026-12-26
 
 `val b: B = q[0]` followed by `stmt_count(b)` copies `b` with all its lists when `stmt_count` is in another file. Nobody writes
