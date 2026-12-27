@@ -141,6 +141,56 @@ describe "HmInferContext.generalize O(1) level fast-path and incremental env tra
         expect(src).to_contain("self.env_trail_names")
         expect(src).to_contain("scheme.vars.is_empty()")
 
+    it "clears env_trail_names after module_env_vars snapshot and between top-level functions":
+        # @req REQ-G4-GEN-004
+        step("Infer a multi-function module with constants and confirm env trail stays bounded")
+        val source = "val BASE: i64 = 10\n\nfn helper_a(x: i64) -> i64:\n    val y = x + BASE\n    y\n\nfn helper_b(x: i64) -> i64:\n    val z = helper_a(x)\n    z + 1\n"
+        val module = ti_lower_source(source, "trail_reset_check")
+        var ctx = HmInferContext.with_builtins()
+        ctx.infer_module(module)
+        expect(ctx.errors.len()).to_equal(0)
+        expect(ctx.env_trail_names.len()).to_equal(0)
+        val ic = file_read("src/compiler/30.types/type_infer/inference_control.spl") ?? ""
+        expect(ic).to_contain("self.module_env_vars = self.env_free_var_ids()\n        # Module-level bindings are now captured")
+
+        step("Verify an unannotated module global unified with a deeper local var stays monomorphic after trail reset")
+        val global_source = "val G = []\n\nfn bad_poly(cond: bool) -> i64:\n    val box = if cond: G else: []\n    val a: [i64] = box\n    val b: [text] = box\n    0\n"
+        val global_mod = ti_lower_source(global_source, "trail_reset_global_escape")
+        var gctx = HmInferContext.with_builtins()
+        gctx.infer_module(global_mod)
+        expect(gctx.errors.len() > 0).to_equal(true)
+        expect(gctx.env_trail_names.len()).to_equal(0)
+
+    it "resolves chained substitutions, collects free vars, and checks occurs without mutating concrete types":
+        # @req REQ-G4-GEN-005
+        step("Exercise Substitution.apply, free_vars_with_levels, generalize_all, and occurs on concrete and chained types")
+        var ctx = HmInferContext.new()
+        val i64_ty = HirType(kind: HirTypeKind.Int(64, true), span: Span.empty())
+        val named_concrete = HirType(kind: HirTypeKind.Named(SymbolId(id: 77), []), span: Span.empty())
+        val fn_concrete = ti_fn([i64_ty, named_concrete], i64_ty)
+
+        val v1 = ctx.fresh_var(Span.empty())
+        val v2 = ctx.fresh_var(Span.empty())
+        val v3 = ctx.fresh_var(Span.empty())
+        val v1_id = ti_var_id(v1)
+        val v2_id = ti_var_id(v2)
+        val v3_id = ti_var_id(v3)
+        ctx.subst.insert(v1_id, v2)
+        ctx.subst.insert(v2_id, ti_fn([v3], named_concrete))
+
+        expect(ctx.resolve(fn_concrete).kind).to_equal(fn_concrete.kind)
+        val resolved_v1 = ctx.resolve(v1)
+        expect(ctx.free_vars_with_levels(v1).len()).to_equal(1)
+        expect(ctx.free_vars_with_levels(v1)[0].0).to_equal(v3_id)
+        expect(ctx.free_vars_with_levels(fn_concrete).len()).to_equal(0)
+        expect(ctx.occurs(v3_id, v1)).to_equal(true)
+        expect(ctx.occurs(v3_id, fn_concrete)).to_equal(false)
+
+        val concrete_all = ctx.generalize_all(fn_concrete)
+        expect(concrete_all.vars).to_equal([])
+        val poly_all = ctx.generalize_all(resolved_v1)
+        expect(poly_all.vars).to_equal([v3_id])
+
 describe "SymbolId struct-keyed Dict hazards across 30.types/type_infer":
     it "runs forward-call inference, trait bounds, impl block conversion, and signature projection cleanly":
         # @req REQ-G4-SYMID-001
