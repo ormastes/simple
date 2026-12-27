@@ -89,3 +89,10 @@
 | `#1516` | scv_metadata_db_spec 9/9 PASS; scv_metadata_batch_spec 8/8 PASS; scv_distributed_textual_db bug closed PR #21732 |
 | `#1519` | seed_push_tail_and_byval_aliases repro 2/2 + prev 2/2 PASS (PR #21734) |
 | `#1535` | env_declared_type_pool_spec 3/3 PASS; interp_env_in_place_scope_and_retention_spec 6/6 PASS |
+
+## Batch V31 Verified P2 Closures (2026-12-27, head `c77dacbf19`)
+
+| Bug ID | Executed | Verification Result |
+|---|---:|---|
+| `native_build_file_worker_second_owner_exit1_empty_stderr_2026_12_11` | 13 | worker_failure_reason_fallback 9/9 + worker_hir_cancel_reason_v1 4/4 PASS |
+| `native_list_sum_leaves_old_lists_in_memory_2026-12-24` | 49 | collection_desugar_owner 45/45 + collection_desugar_empty_registry_dispatch_contract 4/4 PASS |
