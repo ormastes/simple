@@ -21,7 +21,7 @@ use common.ui.access.{
 }
 use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
 use std.gc_async_mut.gpu.engine2d.color.{rgba}
-use nogc_sync_mut.ui.studio_icon_renderer.{draw_studio_action_icon}
+use nogc_sync_mut.ui.studio_icon_renderer.{draw_studio_app_icon, draw_studio_action_icon}
 use nogc_sync_mut.ui.studio_font_kit.{
     StudioMultiScriptFonts, studio_resolve_multiscript_fonts,
     studio_multiscript_text_width_px, studio_draw_multiscript_text,
@@ -106,7 +106,9 @@ use std.nogc_sync_mut.io.tcp.{
 use std.nogc_sync_mut.sffi.net.{io_tcp_write_text}
 use app.browser.gui_window.{
     browser_window_open_extent, browser_window_drawable_extent,
-    browser_window_present_frame, browser_window_sleep, browser_window_poll_event
+    browser_window_present_frame, browser_window_sleep, browser_window_poll_event,
+    browser_window_minimize, browser_window_toggle_maximize,
+    browser_window_begin_drag, browser_window_try_edge_resize
 }
 
 # =========================================================================
@@ -233,7 +235,9 @@ pub fn browser_compute_studio_chrome_layout(
                 pinned_n = pinned_n + 1
         val normal_n = tab_n - pinned_n
         val pin_w: i32 = if hidpi: 48 else: 44
-        val total_avail = if right_cap_start > pad + nt_w + gap: right_cap_start - pad - nt_w - gap else: 40
+        val brand_slot: i32 = if w >= 480 and tab_n <= 8: (if hidpi: 40 else: 36) else: 0
+        val tab_start_x: i32 = pad + brand_slot
+        val total_avail = if right_cap_start > tab_start_x + nt_w + gap: right_cap_start - tab_start_x - nt_w - gap else: 40
         val pin_used = pinned_n * (pin_w + gap)
         val norm_avail = if total_avail > pin_used: total_avail - pin_used else: 0
         var norm_w: i32 = if normal_n > 0: (norm_avail / normal_n) - gap else: 160
@@ -242,7 +246,7 @@ pub fn browser_compute_studio_chrome_layout(
         if norm_w < 16:
             norm_w = 16
 
-        var tx: i32 = pad
+        var tx: i32 = tab_start_x
         var ti: i32 = 0
         while ti < tab_n:
             val is_pin = tabs[ti].pinned == BrowserFlag.On
@@ -268,8 +272,8 @@ pub fn browser_compute_studio_chrome_layout(
     val btn_w: i32 = if hidpi: 44 else: 36
     val btn_h: i32 = if toolbar_h > 8: toolbar_h - 8 else: toolbar_h
     val btn_y: i32 = tab_bar_h + (toolbar_h - btn_h) / 2
-    val badge_w: i32 = if hidpi: 88 else: 76
-    val go_w: i32 = if hidpi: 54 else: 46
+    val badge_w: i32 = if hidpi: 40 else: 32
+    val go_w: i32 = if hidpi: 44 else: 36
 
     val nav3_w = btn_w * 3 + gap * 3
     var show_home = true
@@ -277,13 +281,12 @@ pub fn browser_compute_studio_chrome_layout(
     var show_find = true
     var show_star = true
     var show_badge = true
-    var show_overflow = false
+    var show_overflow = true
     var collapsed_count: i32 = 0
 
-    val full_right = pad + go_w + gap + btn_w + gap + btn_w + gap
+    val full_right = pad + go_w + gap + btn_w + gap + btn_w + gap + btn_w + gap
     val full_left = pad + nav3_w + btn_w + gap + badge_w + gap
     if w < full_left + full_right + 180:
-        show_overflow = true
         show_find = false
         collapsed_count = 1
         val after1 = full_left + (pad + go_w + gap + btn_w + gap + btn_w + gap)
@@ -554,9 +557,32 @@ fn _create_shell_engine(w: i32, h: i32, pref: BrowserBackendPreference) -> (Engi
         Err(reason):
             return (Engine2D.create_with_backend(w, h, "software"), "software", "{req} unavailable: {reason}")
 
+fn _utf8_cp_index_for_byte_offset(raw: text, byte_offset: i64) -> i64:
+    if byte_offset <= 0 or raw == "":
+        return 0
+    val cps = text_codepoints(raw)
+    val total_bytes = raw.byte_len()
+    val clamped_b = if byte_offset > total_bytes: total_bytes else: byte_offset
+    var cur_b: i64 = 0
+    var cp_i: i64 = 0
+    while cp_i < cps.len() and cur_b < clamped_b:
+        val cp = cps[cp_i]
+        val step_b: i64 = if cp < 0x80:
+            1
+        elif cp < 0x800:
+            2
+        elif cp < 0x10000:
+            3
+        else:
+            4
+        cur_b = cur_b + step_b
+        cp_i = cp_i + 1
+    cp_i
+
 fn _paint_chrome_onto_engine2d(
     mut eng: Engine2D,
     fonts: StudioMultiScriptFonts,
+    theme_id: text,
     is_liquid: bool,
     is_light: bool,
     layout: BrowserChromeLayout,
@@ -582,6 +608,19 @@ fn _paint_chrome_onto_engine2d(
             tab_bar.width.value.to_i64(), tab_bar.height.value.to_i64(),
             is_liquid, is_light, palette.bookmark_bar_bg.value, chrome_bg, border_c
         )
+        if layout.tab_rects.len() > 0:
+            val first_tab_x = layout.tab_rects[0].x.value
+            if first_tab_x >= 36:
+                val app_sz: i64 = if tab_bar.height.value >= 40: 28 else: 24
+                val app_x: i64 = ((first_tab_x - app_sz.to_i32()) / 2).to_i64()
+                val app_y: i64 = (tab_bar.height.value.to_i64() - app_sz) / 2
+                val icon_theme = if theme_id == "liquid_light" or theme_id == "liquid_dark" or theme_id == "aqua_light" or theme_id == "aqua_dark":
+                    theme_id
+                elif is_light:
+                    "liquid_light"
+                else:
+                    "liquid_dark"
+                draw_studio_app_icon(eng, "browser", icon_theme, app_x, app_y, app_sz)
         var ti: i32 = 0
         while ti < layout.tab_rects.len().to_i32() and ti < tabs_find.tabs.len().to_i32():
             val tr = layout.tab_rects[ti]
@@ -670,25 +709,35 @@ fn _paint_chrome_onto_engine2d(
     val addr = layout.address_rect
     val badge_bg = _security_badge_color(summary.security_level, palette)
     val badge_icon = _security_action_id(summary.security_level)
+    val addr_focused = summary.address_focused == BrowserFlag.On
+    val addr_cp_len = text_codepoints(summary.address_draft).len()
+    val addr_cursor_cp = if addr_focused:
+        _utf8_cp_index_for_byte_offset(summary.address_draft, controller.address_cursor.value.to_i64())
+    else:
+        -1
+    val addr_sel_s = if addr_focused and controller.address_select_all == BrowserFlag.On: 0 else: -1
+    val addr_sel_e = if addr_focused and controller.address_select_all == BrowserFlag.On: addr_cp_len else: -1
+    val compact_badge_lbl = if badge.width.value >= 72: summary.security_badge_label else: ""
     studio_draw_address_field(
         eng, fonts,
         badge.x.value.to_i64(), badge.y.value.to_i64(), badge.width.value.to_i64(), badge.height.value.to_i64(),
         addr.x.value.to_i64(), addr.y.value.to_i64(), addr.width.value.to_i64(), addr.height.value.to_i64(),
-        is_liquid, summary.address_focused == BrowserFlag.On,
-        badge_icon, summary.security_badge_label, badge_bg,
-        summary.address_draft, palette.addr_bg.value, border_c, accent_c, fg_c
+        is_liquid, addr_focused,
+        badge_icon, compact_badge_lbl, badge_bg,
+        summary.address_draft, palette.addr_bg.value, border_c, accent_c, fg_c,
+        addr_cursor_cp, addr_sel_s, addr_sel_e, ""
     )
 
     val go_r = layout.go_rect
-    if go_r.width.value > 0 and go_r.height.value > 0:
-        val go_bg = if hovered == BrowserChromeTargetKind.GoButton: palette.bookmark_star_active.value else: accent_c
-        eng.draw_rounded_rect(go_r.x.value, go_r.y.value, go_r.width.value, go_r.height.value, if is_liquid: 11 else: 8, go_bg)
-        studio_draw_multiscript_text_centered(
-            eng, fonts,
-            go_r.x.value.to_i64(), go_r.y.value.to_i64(),
-            go_r.width.value.to_i64(), go_r.height.value.to_i64(),
-            "Go", 0xFFFFFFFFu32, 13
-        )
+    studio_draw_icon_button(
+        eng, go_r.x.value.to_i64(), go_r.y.value.to_i64(),
+        go_r.width.value.to_i64(), go_r.height.value.to_i64(),
+        is_liquid, "forward", true,
+        hovered == BrowserChromeTargetKind.GoButton,
+        addr_focused,
+        palette.btn_bg.value, palette.btn_hover.value, border_c,
+        if addr_focused: accent_c else: fg_c, dim_c, accent_c
+    )
 
     studio_draw_icon_button(
         eng, layout.find_toggle_rect.x.value.to_i64(), layout.find_toggle_rect.y.value.to_i64(),
@@ -1151,7 +1200,7 @@ impl BrowserShellCompositor:
         val badge_text = if self.eng_backend_label == "vulkan": "Vulkan • Studio" elif self.eng_backend_label == "directx": "DirectX • Studio" else: "CPU • Studio"
         if self.chrome_dirty == BrowserFlag.On or self.eng_backend_label == "vulkan":
             _paint_chrome_onto_engine2d(
-                self.eng, self.fonts, is_liquid, is_light,
+                self.eng, self.fonts, self.theme_id, is_liquid, is_light,
                 layout, controller, tabs_find, hovered, hovered_tab.value,
                 self.chrome_palette, badge_text
             )
@@ -2499,6 +2548,29 @@ pub fn browser_run_interactive_shell(config: BrowserShellConfig) -> BrowserFlag:
                                 pending_extent = BrowserViewportExtent(width: ev.width, height: ev.height)
                                 pending_resize = BrowserFlag.On
                                 quiet_ms = 0
+                        case BrowserWindowEventKind.MouseDown:
+                            var csd_handled = BrowserFlag.Off
+                            if ev.button.value == 0:
+                                val cur_lay = shell.current_chrome_layout()
+                                val pt = BrowserPoint(x: ev.x, y: ev.y)
+                                val hit = browser_chrome_hit_test(cur_lay, pt)
+                                if hit.kind == BrowserChromeTargetKind.WindowMinimizeButton:
+                                    val _min_ok = browser_window_minimize(gui)
+                                    csd_handled = BrowserFlag.On
+                                elif hit.kind == BrowserChromeTargetKind.WindowMaximizeButton:
+                                    val _max_ok = browser_window_toggle_maximize(gui)
+                                    csd_handled = BrowserFlag.On
+                                elif hit.kind != BrowserChromeTargetKind.WindowCloseButton:
+                                    if browser_window_try_edge_resize(gui, ev.x, ev.y, shell.compositor.surface_extent) == BrowserFlag.On:
+                                        csd_handled = BrowserFlag.On
+                                    elif hit.kind == BrowserChromeTargetKind.None and cur_lay.tab_bar_rect.contains(pt) == BrowserFlag.On:
+                                        if browser_window_begin_drag(gui) == BrowserFlag.On:
+                                            csd_handled = BrowserFlag.On
+                            if shell.apply_window_event(ev) == BrowserFlag.On:
+                                needs_render = BrowserFlag.On
+                            elif csd_handled == BrowserFlag.On:
+                                shell.compositor.mark_chrome_dirty()
+                                needs_render = BrowserFlag.On
                         case _:
                             if shell.apply_window_event(ev) == BrowserFlag.On:
                                 needs_render = BrowserFlag.On
