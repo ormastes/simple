@@ -1,0 +1,79 @@
+# Unit spec for TauriBackend mobile viewport and form-factor adaptation.
+
+use std.spec.{describe, it, expect}
+use app.ui.tauri.backend.{TauriBackend, tauri_render_ipc_json}
+use common.ui.form_factor.{DeviceClass}
+use common.ui.profile.{Orientation, SizeClass}
+use common.ui.builder.{column, label, build_tree_with_title}
+use common.ui.state.{init_state}
+
+describe "TauriBackend mobile viewport and form factor":
+
+    it "keeps desktop default viewport at 1280x720 with Desktop device class":
+        val res = TauriBackend.new(0)
+        match res:
+            case Ok(b):
+                expect(b.viewport_width()).to_equal(1280)
+                expect(b.viewport_height()).to_equal(720)
+                expect(b.supports_touch()).to_equal(false)
+                val ff = b.form_factor_profile(1000)
+                expect(ff.device).to_equal(DeviceClass.Desktop)
+            case Err(e):
+                expect(e).to_equal("")
+
+    it "constructs phone backend at 390x844 with touch enabled and Phone device class":
+        val res = TauriBackend.new_phone(0, "android")
+        match res:
+            case Ok(b):
+                expect(b.viewport_width()).to_equal(390)
+                expect(b.viewport_height()).to_equal(844)
+                expect(b.supports_touch()).to_equal(true)
+                val ff = b.form_factor_profile(2000)
+                expect(ff.device).to_equal(DeviceClass.Phone)
+                expect(ff.layout.horizontal).to_equal(SizeClass.Compact)
+                expect(ff.layout.orientation).to_equal(Orientation.Portrait)
+            case Err(e):
+                expect(e).to_equal("")
+
+    it "constructs tablet backend at 820x1180 and updates live on set_viewport rotation":
+        val res = TauriBackend.new_tablet(0, "ios")
+        match res:
+            case Ok(b_init):
+                var b = b_init
+                expect(b.viewport_width()).to_equal(820)
+                expect(b.viewport_height()).to_equal(1180)
+                expect(b.supports_touch()).to_equal(true)
+                val ff_portrait = b.form_factor_profile(2000)
+                expect(ff_portrait.device).to_equal(DeviceClass.Tablet)
+                expect(ff_portrait.layout.horizontal).to_equal(SizeClass.Regular)
+                expect(ff_portrait.layout.orientation).to_equal(Orientation.Portrait)
+
+                # Rotate to landscape split/full tablet width
+                b.set_viewport(1180, 820)
+                expect(b.viewport_width()).to_equal(1180)
+                expect(b.viewport_height()).to_equal(820)
+                val ff_land = b.form_factor_profile(2000)
+                expect(ff_land.device).to_equal(DeviceClass.Tablet)
+                expect(ff_land.layout.horizontal).to_equal(SizeClass.Expanded)
+                expect(ff_land.layout.orientation).to_equal(Orientation.Landscape)
+
+                # Clamp non-positive viewport dimensions safely
+                b.set_viewport(0, -10)
+                expect(b.viewport_width()).to_equal(1)
+                expect(b.viewport_height()).to_equal(1)
+            case Err(e):
+                expect(e).to_equal("")
+
+    it "renders non-empty HTML and IPC JSON using the current mobile viewport":
+        val res = TauriBackend.new_phone(0, "ios")
+        match res:
+            case Ok(b):
+                val tree = build_tree_with_title(column("root", [label("msg", "Hello Mobile")]), "Office", "aqua_light")
+                val state = init_state(tree)
+                val html = b.render_html(state)
+                val ipc = tauri_render_ipc_json(state, b.viewport_width(), b.viewport_height())
+                expect(html).to_contain("Hello Mobile")
+                expect(ipc).to_contain("390")
+                expect(ipc).to_contain("844")
+            case Err(e):
+                expect(e).to_equal("")
