@@ -203,3 +203,13 @@ native-link, QEMU, or board pass is claimed by the symbol-gate controls.
 
 - **Checks run (WSL `ubuntu-p2`):** `sh scripts/check/check-syscall-shim-keepalive-symbols.shs --selftest` -> `PASS: 5 symbol-gate controls (strong, weak, absent provider, invalid artifact, absent artifact)` (`RC=0`).
 - **Disposition:** Held honestly at `verification_pending`; added §10 classification, scope selectors, acceptance, receipt, and blocker rows to the shard pending native-build of `test/fixtures/os/syscall_shim_init_keepalive/main.spl` and `--artifact` + `SHIM_INIT_KEEPALIVE_PASS` verification.
+
+## Verification Update (2026-12-27, `W9-C-fault-tuple-shim`, `linux_aarch64_thor`, `CODE_SHA=959e2cf6a355ad76b41f25e94aefca69e78cbe93`, Stage-4 `rc.87`)
+
+- **Checks run on Stage-4 `rc.87` (`/tmp/sq2-rc-bin/simple`, `sha256=1b179e5c153fa0892e1ccaa4aa5ce32cca618147240385125f656542e54817fc`):**
+  - `sh scripts/check/check-syscall-shim-keepalive-symbols.shs --selftest`: PASS (5 controls, `RC=0`).
+  - `simple_test_runner --no-db test/01_unit/os/kernel/abi/syscall_shim_keepalive_spec.spl`: PASS (`2 passed, 175439ms, peak_rss=4586132KiB, RC=0`).
+  - `simple_test_runner --no-db test/01_unit/os/kernel/abi/syscall_shim_init_spec.spl`: `RC=124` (timeout 420s).
+  - `simple_test_runner --no-db test/01_unit/os/kernel/abi/syscall_shim_spec.spl`: `RC=124` (timeout 420s).
+  - `native-build --source src/os --source src/lib --entry-closure --entry test/fixtures/os/syscall_shim_init_keepalive/main.spl --backend llvm --threads 2` (`timeout 900`): run 1 lowered 308/613 HIR modules serially (`hir_workers=0` due to `ANTIGRAVITY_*`/`SIMPLE_TOOL_DIR` env keys) before `RC=124`; run 2 with clean `env -i` (noting `hir-shard` rejects `SIMPLE_FILE_WORKERS=2`, requiring 0 or 1) cleared 613/613 parse and HIR lowering, then **failed phase 3 typecheck** at `os.kernel.ipc.syscall_spm:326:21` and `:354:21` with `E-OPTION-UNGUARDED-ASSIGN` (`map_space = registered` after `if registered != nil:` without `.unwrap()`), and hit `timeout 900` during the 1-worker fallback retry.
+- **Disposition:** Held honestly at `verification_pending` on `crit_keepalive_native_probe` / `blk_keepalive_native_build` (`src/os/kernel/ipc/syscall_spm.spl` is outside W9-C owned paths).
