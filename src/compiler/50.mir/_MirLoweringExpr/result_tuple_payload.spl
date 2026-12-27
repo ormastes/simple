@@ -554,17 +554,85 @@ impl MirLowering:
                 case _: ()
         false
 
-    fn class_constructor_type_v1(source: HirExpr) -> HirType?:
-        """The class of `C(a: 1)`, which HIR leaves as a plain call. A generic
-        class is left out: its arguments are not known here."""
+    me class_ctor_arg_hir_type_v1(arg_expr: HirExpr) -> HirType?:
+        """Prove a concrete HIR type for a generic class constructor argument."""
+        if val matched = self.enum_match_expr_type(arg_expr):
+            match matched.kind:
+                case HirTypeKind.Error | HirTypeKind.Infer(_, _): ()
+                case _: return Some(matched)
+        if val arr = self.array_literal_type_v1(arg_expr):
+            return Some(arr)
+        if val cls = self.class_constructor_type_v1(arg_expr):
+            return Some(cls)
+        match arg_expr.kind:
+            case HirExprKind.IntLit(_, suffix):
+                if val name = suffix:
+                    if val prim = mir_scalar_suffix_type_kind_v1(name):
+                        return Some(HirType(kind: prim, span: arg_expr.span))
+                return Some(HirType(kind: HirTypeKind.Int(64, true), span: arg_expr.span))
+            case HirExprKind.FloatLit(_, suffix) | HirExprKind.FloatLexeme(_, suffix):
+                if val name = suffix:
+                    if val prim = mir_scalar_suffix_type_kind_v1(name):
+                        return Some(HirType(kind: prim, span: arg_expr.span))
+                return Some(HirType(kind: HirTypeKind.Float(64), span: arg_expr.span))
+            case HirExprKind.BoolLit(_):
+                return Some(HirType(kind: HirTypeKind.Bool, span: arg_expr.span))
+            case HirExprKind.CharLit(_):
+                return Some(HirType(kind: HirTypeKind.Char, span: arg_expr.span))
+            case HirExprKind.StringLit(_, _):
+                return Some(HirType(kind: HirTypeKind.Str, span: arg_expr.span))
+            case _: ()
+        if self.builtin_numeric_expr_kind(arg_expr) == 1:
+            return Some(HirType(kind: HirTypeKind.Int(64, true), span: arg_expr.span))
+        None
+
+    me class_constructor_type_v1(source: HirExpr) -> HirType?:
+        """The class of `C(a: 1)`, which HIR leaves as a plain call. For a
+        generic class (`class C<U>: a: U`), bind every type parameter from the
+        constructor arguments when each proves its own type.
+        Bug: native_generic_tuple_other_results_2026-12-24"""
         match source.kind:
-            case HirExprKind.Call(callee, _, _):
+            case HirExprKind.Call(callee, call_args, _):
                 match callee.kind:
                     case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _):
                         if val info = self.symbols.get_symbol_raw(symbol.id):
                             if info.kind == SymbolKind.Class:
-                                if self.rsf_layout_is_generic_v1(info.name, info.name): return None
-                                return Some(HirType(kind: HirTypeKind.Named(symbol, []), span: source.span))
+                                if not self.rsf_layout_is_generic_v1(info.name, info.name):
+                                    return Some(HirType(kind: HirTypeKind.Named(symbol, []), span: source.span))
+                                val shape = mir_class_identity_raw(self.symbols, symbol.id)
+                                val owner = self.declared_struct_layout_key(shape)
+                                val tp_key = if self.struct_type_param_names.has(shape): shape elif self.struct_type_param_names.has(owner): owner elif self.struct_type_param_names.has(info.name): info.name else: ""
+                                if tp_key == "" or not self.struct_field_order.has(owner) or not self.struct_field_hir_type.has(owner):
+                                    return None
+                                val tp_names: [text] = self.struct_type_param_names[tp_key]
+                                if tp_names.len() == 0:
+                                    return None
+                                val field_order: [text] = self.struct_field_order[owner]
+                                val field_hirs: [HirType] = self.struct_field_hir_type[owner]
+                                if field_order.len() != field_hirs.len():
+                                    return None
+                                var bindings: Dict<text, HirType> = {}
+                                var pos_idx = 0
+                                for raw_arg in call_args:
+                                    val call_arg: HirCallArg = raw_arg
+                                    var field_idx = -1
+                                    if call_arg.has_name:
+                                        for fi in 0..field_order.len():
+                                            if field_order[fi] == call_arg.name:
+                                                field_idx = fi
+                                    elif pos_idx < field_order.len():
+                                        field_idx = pos_idx
+                                    pos_idx = pos_idx + 1
+                                    if field_idx >= 0 and field_idx < field_hirs.len():
+                                        if val actual_arg = self.class_ctor_arg_hir_type_v1(call_arg.value):
+                                            bindings = self.bind_struct_type_params(field_hirs[field_idx], actual_arg, tp_names, bindings)
+                                var bound_args: [HirType] = []
+                                for tp in tp_names:
+                                    val tp_name: text = tp
+                                    if not bindings.has(tp_name):
+                                        return None
+                                    bound_args.push(bindings[tp_name])
+                                return Some(HirType(kind: HirTypeKind.Named(symbol, bound_args), span: source.span))
                     case _: ()
             case _: ()
         None
