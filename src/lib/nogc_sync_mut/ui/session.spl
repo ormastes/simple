@@ -101,6 +101,8 @@ class UISession:
     ime_preedit_active: bool
     ime_preedit_text: text
     terminal_modes_active: bool
+    access_snapshot_dirty: bool
+    coalesced_persistence_count: i64
 
     static fn new(tree: UITree) -> UISession:
         """Create a session with a main tree and default settings."""
@@ -131,7 +133,9 @@ class UISession:
             presentation_generation: 1,
             ime_preedit_active: false,
             ime_preedit_text: "",
-            terminal_modes_active: false
+            terminal_modes_active: false,
+            access_snapshot_dirty: false,
+            coalesced_persistence_count: 0
         )
 
     static fn new_with_store(tree: UITree, store: WidgetStore) -> UISession:
@@ -162,7 +166,9 @@ class UISession:
             presentation_generation: 1,
             ime_preedit_active: false,
             ime_preedit_text: "",
-            terminal_modes_active: false
+            terminal_modes_active: false,
+            access_snapshot_dirty: false,
+            coalesced_persistence_count: 0
         )
 
     static fn new_with_policy(tree: UITree, policy: CapabilityPolicy) -> UISession:
@@ -194,7 +200,9 @@ class UISession:
             presentation_generation: 1,
             ime_preedit_active: false,
             ime_preedit_text: "",
-            terminal_modes_active: false
+            terminal_modes_active: false,
+            access_snapshot_dirty: false,
+            coalesced_persistence_count: 0
         )
 
 # =========================================================================
@@ -492,8 +500,21 @@ impl UISession:
             event_kind,
             payload
         )
-        self._persist_latest_access_event()
-        self._sync_access_store_snapshot()
+        # Section 10 P1: Coalesce optional snapshot persistence during high-rate
+        # transient pointer/touch/drag motion; keep semantic state current in
+        # memory and flush immediately on any discrete event or explicit flush.
+        val is_transient_motion = (
+            event_kind == "mouse_move" or
+            event_kind == "touch_move" or
+            event_kind == "drag_move"
+        )
+        if is_transient_motion:
+            self.access_snapshot_dirty = true
+            self.coalesced_persistence_count = self.coalesced_persistence_count + 1
+        else:
+            self._persist_latest_access_event()
+            self._sync_access_store_snapshot()
+            self.access_snapshot_dirty = false
         # Check for resize events and trigger profile switching on ANY size-class or orientation change
         match event:
             UIEvent.Resize(width, height):
@@ -626,6 +647,15 @@ impl UISession:
         )
         self.terminal_modes_active = _is_tui_backend(name)
         self.profile_resolver.update(self.viewport)
+
+    me flush_access_persistence() -> bool:
+        """Flush any coalesced optional access snapshot writes on explicit sync/suspend."""
+        if not self.access_snapshot_dirty:
+            return false
+        self._persist_latest_access_event()
+        self._sync_access_store_snapshot()
+        self.access_snapshot_dirty = false
+        true
 
     fn accept_generation_callback(generation: i64) -> bool:
         """Accept host callbacks only for the currently committed presentation generation."""
