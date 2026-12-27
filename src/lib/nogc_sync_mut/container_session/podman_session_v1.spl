@@ -40,6 +40,7 @@ pub struct PodmanSessionSpecV1:
     command: [text]
     workdir: text = ""
     mounts: [PodmanMountV1] = []
+    devices: [text] = []
     # "host" | "none" | "private" (podman's rootless default network)
     network: text = "none"
     tty: bool = false
@@ -77,6 +78,10 @@ fn _podman_plain_v1(value: text) -> bool:
 pub fn podman_session_path_valid_v1(path: text) -> bool:
     _podman_plain_v1(path) and path.starts_with("/") and not path.contains(":") and not path.contains(",")
 
+# Absolute device path under /dev/ with no traversal or `--volume` separators.
+fn _podman_device_valid_v1(path: text) -> bool:
+    podman_session_path_valid_v1(path) and path.starts_with("/dev/") and not path.contains("..") and path.byte_len() > 5
+
 fn _podman_env_valid_v1(entry: text) -> bool:
     val cut = entry.index_of("=")
     if cut <= 0 or not _podman_plain_v1(entry): return false
@@ -103,6 +108,9 @@ pub fn podman_session_validate_v1(spec: PodmanSessionSpecV1) -> text:
     for mount in spec.mounts:
         if not podman_session_path_valid_v1(mount.source) or not podman_session_path_valid_v1(mount.target):
             return "podman-session-mount-invalid"
+    for device in spec.devices:
+        if not _podman_device_valid_v1(device):
+            return "podman-session-device-invalid"
     for entry in spec.env:
         if not _podman_env_valid_v1(entry): return "podman-session-env-invalid"
     if spec.timeout_seconds < 0: return "podman-session-timeout-invalid"
@@ -128,6 +136,8 @@ pub fn podman_session_run_argv_v1(spec: PodmanSessionSpecV1) -> Result<[text], t
     if spec.timeout_seconds > 0: argv = argv + ["--timeout", spec.timeout_seconds.to_text()]
     for mount in spec.mounts:
         argv = argv + ["--volume", mount.source + ":" + mount.target + ":" + (if mount.read_only: "ro" else: "rw")]
+    for device in spec.devices:
+        argv = argv + ["--device", device]
     if spec.workdir != "": argv = argv + ["--workdir", spec.workdir]
     for entry in spec.env: argv = argv + ["--env", entry]
     # Arguments after IMAGE override CMD only. Clear ENTRYPOINT explicitly so
