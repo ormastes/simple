@@ -1,0 +1,51 @@
+# @cover test/helpers/native_program_run.spl
+# @cover test/helpers/native_modules_run.spl
+# @cover src/compiler/80.driver/driver_mir_target.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# Prevention: native spec helpers stay wired to driver_mir_release_passes and emit frees
+
+Bug: native_spec_helper_lowers_without_release_passes_2026-12-26
+Verifies both native spec helpers delegate release-pass selection to
+`driver_mir_release_passes(native_program_options())` and that a struct-returning
+callee lowered through `native_program_output` emits `rt_free` without corrupting
+output under glibc M_PERTURB.
+"""
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, host_os}
+use test.helpers.native_program_run.{native_program_output}
+
+val NESTED_RECORD_SRC = """struct Boxed:
+    tag: text
+    value: i64
+
+fn build_pair(k: i64) -> Boxed:
+    Boxed(tag: "k{k}", value: k * 3)
+
+fn sum_two(a: i64, b: i64) -> text:
+    val first = build_pair(a)
+    val second = build_pair(b)
+    val total = first.value + second.value
+    "{first.tag}+{second.tag}={total}"
+
+fn main() -> i64:
+    print sum_two(4, 7)
+    0
+"""
+
+describe "native spec helpers release-pass wiring prevention":
+    it "keeps both native spec helpers wired to driver_mir_release_passes and struct prescan":
+        val single_src = file_read("test/helpers/native_program_run.spl")
+        val multi_src = file_read("test/helpers/native_modules_run.spl")
+        expect(single_src).to_contain("driver_mir_release_passes(native_program_options())")
+        expect(single_src).to_contain("prescan_module_struct_names")
+        expect(multi_src).to_contain("driver_mir_release_passes(native_program_options())")
+        expect(multi_src).to_contain("prescan_module_struct_names")
+
+    if host_os() == "linux":
+        it "emits rt_free and preserves live fields for freshly returned records":
+            val out = native_program_output(NESTED_RECORD_SRC, "release_passes_prevention")
+            expect(out).to_equal("k4+k7=33\n")
+            val ir = file_read("build/test/native_program_run/release_passes_prevention/main0.ll")
+            val free_count = ir.split("call void @rt_free(").len() - 1
+            expect(free_count).to_be_greater_than(0)
