@@ -2096,6 +2096,22 @@ int64_t rt_rsa_sha512_verify(int64_t pubkey_val, int64_t message_val, int64_t si
     return rt_rsa_sha512_verify_checked(pubkey_val, message_val, signature_val) == 1 ? 1 : 0;
 }
 
+/* The core-C runtime intentionally omits an RSA signing implementation;
+ * return checked status 4 (provider missing) so native callers link cleanly
+ * and receive an honest Err (or fall back to pure-Simple RSA) instead of an
+ * unresolved symbol or an empty signature. */
+int64_t rt_rsa_sha256_sign_checked(int64_t pkcs8_val, int64_t message_val) {
+    (void)pkcs8_val;
+    (void)message_val;
+    return spl_crypto_make_sign_result(4, NULL, 0u);
+}
+
+int64_t rt_rsa_sha512_sign_checked(int64_t pkcs8_val, int64_t message_val) {
+    (void)pkcs8_val;
+    (void)message_val;
+    return spl_crypto_make_sign_result(4, NULL, 0u);
+}
+
 /* -------------------------------------------------------------------------
  * Hosted twins for TLS 1.3 HKDF (RFC 5869 + RFC 8446 §7.1), X25519 (RFC 7748),
  * and 3-arg Ed25519 seed signing (RFC 8032 §5.1.6 with derived-pubkey binding).

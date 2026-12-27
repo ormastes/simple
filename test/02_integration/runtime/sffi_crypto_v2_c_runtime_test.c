@@ -408,6 +408,14 @@ static void test_rsa_pss_and_pkcs1_verify(void) {
     check(rt_rsa_pss_sha256_verify_checked(weak1024, msg, sig256) == -1, "rsa-pss 1024-bit key rejected -> -1");
     check(rt_rsa_pss_sha256_verify_checked(3, msg, sig256) == -1, "rsa-pss nil key -> -1");
     check(rt_rsa_pss_sha256_verify(bad_der_val, msg, sig256) == 0, "rsa-pss unchecked bad der -> 0");
+
+    /* Core-C intentionally omits RSA signing: checked signers return status 4 + nil */
+    int64_t rsa_st = -1;
+    int64_t rsa_sig = unwrap_sign_pair(rt_rsa_sha256_sign_checked(bad_der_val, msg), &rsa_st);
+    check(rsa_st == 4 && rsa_sig == 3, "rsa sha256 sign checked -> status 4 (provider missing) + nil");
+    rsa_st = -1;
+    rsa_sig = unwrap_sign_pair(rt_rsa_sha512_sign_checked(bad_der_val, msg), &rsa_st);
+    check(rsa_st == 4 && rsa_sig == 3, "rsa sha512 sign checked -> status 4 (provider missing) + nil");
 }
 
 static void test_tls13_hkdf_x25519_ed25519_seed_and_simd_rows(void) {
