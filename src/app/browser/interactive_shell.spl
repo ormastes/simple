@@ -35,7 +35,15 @@ use nogc_sync_mut.ui.studio_chrome_primitives.{
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
     simple_web_layout_render_html_draw_ir_result_with_overlay_at_scroll_time
 }
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_presentable_engine2d_at_time_with_animations_with_images,
+    simple_web_layout_render_html_pixels_engine2d_at_scroll_with_images,
+    simple_web_layout_render_html_readback_engine2d_result_at_device_scale
+}
+use std.gc_async_mut.gpu.browser_engine.style.animation.{BrowserCssAnimationInstance}
+use std.common.gpu.simpleos_host_gpu_draw_ir.{SimpleOsHostGpuImageResource}
 use std.common.web.browser_renderer_protocol.{browser_text_input_overlay_empty}
+use std.gc_async_mut.web.browser_session_runtime.*
 use std.gc_async_mut.web.browser_session_ui_access.*
 use std.gc_async_mut.gpu.browser_engine.dom_identity_index.{DomNodeRoute}
 use app.browser.browser_types.{
@@ -75,7 +83,8 @@ use app.browser.render_lane.{
     BROWSER_GPU_TIER_GPU_READBACK, BROWSER_GPU_TIER_GPU_DIRECT
 }
 use app.browser.render_adapter.{
-    browser_viewport, browser_dump_png_if_requested,
+    browser_viewport, browser_parse_viewport, SIMPLE_BROWSER_VIEWPORT_ENV,
+    browser_dump_png_if_requested,
     browser_render_session_document_with_backend
 }
 use app.browser.window_state.{
@@ -87,6 +96,7 @@ use common.json.value.{
 }
 use common.text_advanced.{escape_json}
 use std.io_runtime.{file_write_bytes, env_get}
+use std.nogc_sync_mut.time_prim.{time_now_monotonic_ms}
 use std.common.encoding.utf8.{text_codepoints, char_from_codepoint}
 use std.nogc_sync_mut.io.tcp.{
     tcp_listener_bind_fd, tcp_listener_accept_fd_timeout,
@@ -774,9 +784,106 @@ fn _paint_chrome_onto_engine2d(
         eng.draw_rect_filled(sr.x.value, sr.y.value, sr.width.value, sr.height.value, chrome_bg)
         eng.draw_rect_filled(sr.x.value, sr.y.value, 1, sr.height.value, border_c)
 
+@allow(primitive_api)  # Default interactive browser window width in pixels
+pub val BROWSER_INTERACTIVE_DEFAULT_W: i32 = 1280
+@allow(primitive_api)  # Default interactive browser window height in pixels
+pub val BROWSER_INTERACTIVE_DEFAULT_H: i32 = 820
+
+pub fn _interactive_window_viewport() -> BrowserViewportExtent:
+    """Default viewport for the interactive GUI browser window.
+    Honors SIMPLE_BROWSER_VIEWPORT=<W>x<H> when set and valid, otherwise
+    defaults to 1280x820 instead of the 4K 3840x2160 headless proof size."""
+    val spec = env_get(SIMPLE_BROWSER_VIEWPORT_ENV) ?? ""
+    match browser_parse_viewport(spec):
+        case Some(vp):
+            BrowserViewportExtent(
+                width: BrowserPixelSize(value: vp.width),
+                height: BrowserPixelSize(value: vp.height)
+            )
+        case None:
+            BrowserViewportExtent(
+                width: BrowserPixelSize(value: BROWSER_INTERACTIVE_DEFAULT_W),
+                height: BrowserPixelSize(value: BROWSER_INTERACTIVE_DEFAULT_H)
+            )
+
 fn _bump_rev(r: BrowserFrameRevision) -> BrowserFrameRevision:
     BrowserFrameRevision(value: r.value + 1)
 
+fn _render_page_content_with_session_state(
+    page_html: text,
+    content_extent: BrowserViewportExtent,
+    scroll_y: BrowserScrollOffset,
+    content_pref: BrowserBackendPreference,
+    animation_time_ms: i64,
+    animation_instances: [BrowserCssAnimationInstance],
+    images: [SimpleOsHostGpuImageResource]
+) -> BrowserRenderFrameBuffer:
+    val cw = content_extent.width.value
+    val ch = content_extent.height.value
+    if cw <= 0 or ch <= 0:
+        return BrowserRenderFrameBuffer(
+            width: content_extent.width,
+            height: content_extent.height,
+            pixels: [],
+            backend: "refused",
+            reason: "invalid viewport"
+        )
+    val expected = (cw * ch).to_i64()
+    val has_keyframes = page_html.lower().contains("@keyframes")
+    val needs_session_render = (
+        images.len() > 0 or
+        animation_time_ms >= 0 or
+        animation_instances.len() > 0 or
+        has_keyframes
+    )
+    if not needs_session_render:
+        return browser_render_session_document_with_backend(
+            page_html, content_extent, scroll_y, content_pref
+        )
+    val effective_time: i64 = if animation_time_ms >= 0:
+        animation_time_ms
+    elif has_keyframes or animation_instances.len() > 0:
+        0
+    else:
+        -1
+    val gpu_backend = match content_pref:
+        case BrowserBackendPreference.Vulkan: "vulkan"
+        case BrowserBackendPreference.Auto: "vulkan"
+        case BrowserBackendPreference.DirectX: "directx"
+        case BrowserBackendPreference.Cpu: ""
+    if gpu_backend != "" and animation_instances.len() == 0:
+        val rb_res = simple_web_layout_render_html_readback_engine2d_result_at_device_scale(
+            page_html, cw, ch, 1, gpu_backend, effective_time, scroll_y.value, images
+        )
+        if rb_res.readback.source == "device_readback" and rb_res.readback.pixels.len() == expected:
+            return BrowserRenderFrameBuffer(
+                width: content_extent.width,
+                height: content_extent.height,
+                pixels: rb_res.readback.pixels,
+                backend: gpu_backend,
+                reason: ""
+            )
+    val cpu_pixels = if scroll_y.value == 0:
+        simple_web_layout_render_html_presentable_engine2d_at_time_with_animations_with_images(
+            page_html, cw, ch, "software", effective_time, animation_instances, images
+        ).pixels
+    else:
+        simple_web_layout_render_html_pixels_engine2d_at_scroll_with_images(
+            page_html, cw, ch, scroll_y.value, "software", effective_time, images
+        )
+    if cpu_pixels.len() == expected:
+        return BrowserRenderFrameBuffer(
+            width: content_extent.width,
+            height: content_extent.height,
+            pixels: cpu_pixels,
+            backend: if gpu_backend == "": "cpu" else: "software",
+            reason: ""
+        )
+    browser_render_session_document_with_backend(
+        page_html, content_extent, scroll_y, content_pref
+    )
+
+@allow(primitive_api)  # Compositor cache holds raw ARGB pixel buffers and monotonic blit/readback counters
 pub class BrowserShellCompositor:
     eng: Engine2D
     fonts: StudioMultiScriptFonts
@@ -788,6 +895,10 @@ pub class BrowserShellCompositor:
     page_dirty: BrowserFlag
     last_layout: BrowserChromeLayout
     last_page_pixels: [u32]
+    last_composited_pixels: [u32]
+    page_blitted_to_engine: BrowserFlag
+    page_blit_count: i64
+    readback_count: i64
     last_backend_label: text
     last_backend_reason: text
     theme_id: text
@@ -818,6 +929,10 @@ impl BrowserShellCompositor:
             page_dirty: BrowserFlag.On,
             last_layout: empty_layout,
             last_page_pixels: [],
+            last_composited_pixels: [],
+            page_blitted_to_engine: BrowserFlag.Off,
+            page_blit_count: 0,
+            readback_count: 0,
             last_backend_label: "cpu",
             last_backend_reason: "",
             theme_id: default_profile.theme_id,
@@ -845,6 +960,8 @@ impl BrowserShellCompositor:
         self.reduced_motion = reduced_motion
         self.chrome_palette = profile.chrome_palette
         self.initialized = BrowserFlag.Off
+        self.last_composited_pixels = []
+        self.page_blitted_to_engine = BrowserFlag.Off
         self.chrome_dirty = BrowserFlag.On
         self.page_dirty = BrowserFlag.On
         self.layout_seq = _bump_rev(self.layout_seq)
@@ -855,12 +972,17 @@ impl BrowserShellCompositor:
         if extent.width.value != self.surface_extent.width.value or extent.height.value != self.surface_extent.height.value:
             self.surface_extent = extent
             self.initialized = BrowserFlag.Off
+            self.last_composited_pixels = []
+            self.page_blitted_to_engine = BrowserFlag.Off
             self.chrome_dirty = BrowserFlag.On
             self.page_dirty = BrowserFlag.On
             self.layout_seq = _bump_rev(self.layout_seq)
 
     me mark_chrome_dirty():
         self.chrome_dirty = BrowserFlag.On
+
+    me mark_animation_dirty():
+        self.page_dirty = BrowserFlag.On
 
     me mark_page_dirty():
         self.page_dirty = BrowserFlag.On
@@ -885,6 +1007,38 @@ impl BrowserShellCompositor:
         hovered: BrowserChromeTargetKind,
         hovered_tab: BrowserTabIndex
     ) -> BrowserRenderFrameBuffer:
+        val elapsed = controller.session.monotonic_time_ms - controller.session.animation_start_time_ms
+        val has_anim = (
+            elapsed > 0 or
+            controller.session.css_animation_instances.len() > 0 or
+            controller.session.css_transitions.len() > 0 or
+            page_html.lower().contains("@keyframes")
+        )
+        val anim_ms: i64 = if has_anim: (if elapsed > 0: elapsed else: 0) else: -1
+        self.composite_frame_studio_with_session_state(
+            controller,
+            tabs_find,
+            page_html,
+            scroll_y,
+            hovered,
+            hovered_tab,
+            anim_ms,
+            controller.session.css_animation_instances,
+            controller.session.image_resources
+        )
+
+    @allow(primitive_api)  # Animation timestamp in milliseconds passed directly to renderer
+    me composite_frame_studio_with_session_state(
+        controller: BrowserNavigationController,
+        tabs_find: BrowserTabAndFindState,
+        page_html: text,
+        scroll_y: BrowserScrollOffset,
+        hovered: BrowserChromeTargetKind,
+        hovered_tab: BrowserTabIndex,
+        animation_time_ms: i64,
+        animation_instances: [BrowserCssAnimationInstance],
+        images: [SimpleOsHostGpuImageResource]
+    ) -> BrowserRenderFrameBuffer:
         """Composite Studio Pure-Simple chrome + rendered web content via Engine2D
         (Vulkan GPU or CPU Software), returning pixels and honest 4-tier provenance."""
         val w = self.surface_extent.width.value
@@ -906,9 +1060,27 @@ impl BrowserShellCompositor:
             BrowserPixelCoord(value: 0)
         )
         val layout_changed = (
+            layout.content_rect.x.value != self.last_layout.content_rect.x.value or
             layout.content_rect.y.value != self.last_layout.content_rect.y.value or
+            layout.content_rect.width.value != self.last_layout.content_rect.width.value or
             layout.content_rect.height.value != self.last_layout.content_rect.height.value
         )
+        val expected_surface_len = (w * h).to_i64()
+        if (
+            self.initialized == BrowserFlag.On and
+            not layout_changed and
+            self.page_dirty == BrowserFlag.Off and
+            self.chrome_dirty == BrowserFlag.Off and
+            self.last_composited_pixels.len() == expected_surface_len
+        ):
+            self.last_layout = layout
+            return BrowserRenderFrameBuffer(
+                width: self.surface_extent.width,
+                height: self.surface_extent.height,
+                pixels: self.last_composited_pixels,
+                backend: self.last_backend_label,
+                reason: self.last_backend_reason
+            )
         if self.initialized == BrowserFlag.Off:
             self.eng.shutdown()
             val (created_eng, label, reason) = _create_shell_engine(w, h, self.backend_preference)
@@ -917,16 +1089,20 @@ impl BrowserShellCompositor:
             self.last_backend_reason = reason
             self.eng.clear(self.chrome_palette.content_fallback_bg.value)
             self.initialized = BrowserFlag.On
+            self.last_composited_pixels = []
+            self.page_blitted_to_engine = BrowserFlag.Off
             self.chrome_dirty = BrowserFlag.On
             self.page_dirty = BrowserFlag.On
         elif layout_changed:
             self.page_dirty = BrowserFlag.On
             self.chrome_dirty = BrowserFlag.On
+            self.page_blitted_to_engine = BrowserFlag.Off
             self.layout_seq = _bump_rev(self.layout_seq)
 
         self.last_layout = layout
         val cr = layout.content_rect
         var content_backend_used = "cpu"
+        val is_cpu_or_sw = self.eng_backend_label == "cpu" or self.eng_backend_label == "software"
         if cr.width.value > 0 and cr.height.value > 0:
             if self.page_dirty == BrowserFlag.On:
                 val _theme_sync = apply_browser_gui_theme_to_engine_and_wm_v1(
@@ -938,25 +1114,37 @@ impl BrowserShellCompositor:
                     case BrowserBackendPreference.Auto: BrowserBackendPreference.Vulkan
                     case BrowserBackendPreference.DirectX: BrowserBackendPreference.DirectX
                     case BrowserBackendPreference.Cpu: BrowserBackendPreference.Cpu
-                val content_frame = browser_render_session_document_with_backend(
+                val content_frame = _render_page_content_with_session_state(
                     page_html,
                     content_extent,
                     scroll_y,
-                    content_pref
+                    content_pref,
+                    animation_time_ms,
+                    animation_instances,
+                    images
                 )
                 content_backend_used = content_frame.backend
                 if content_frame.pixels.len() == (cr.width.value * cr.height.value).to_i64():
                     self.eng.draw_image(cr.x.value, cr.y.value, cr.width.value, cr.height.value, content_frame.pixels)
                     self.last_page_pixels = content_frame.pixels
+                    self.page_blitted_to_engine = BrowserFlag.On
+                    self.page_blit_count = self.page_blit_count + 1
                 else:
                     self.eng.draw_rect_filled(cr.x.value, cr.y.value, cr.width.value, cr.height.value, self.chrome_palette.content_fallback_bg.value)
+                    self.page_blitted_to_engine = BrowserFlag.Off
                 self.page_dirty = BrowserFlag.Off
-                self.chrome_dirty = BrowserFlag.On
+                if not is_cpu_or_sw:
+                    self.chrome_dirty = BrowserFlag.On
+            elif is_cpu_or_sw and self.page_blitted_to_engine == BrowserFlag.On and not layout_changed:
+                content_backend_used = self.eng_backend_label
             elif self.last_page_pixels.len() == (cr.width.value * cr.height.value).to_i64():
                 self.eng.draw_image(cr.x.value, cr.y.value, cr.width.value, cr.height.value, self.last_page_pixels)
+                self.page_blitted_to_engine = BrowserFlag.On
+                self.page_blit_count = self.page_blit_count + 1
                 content_backend_used = self.eng_backend_label
             else:
                 self.eng.draw_rect_filled(cr.x.value, cr.y.value, cr.width.value, cr.height.value, self.chrome_palette.content_fallback_bg.value)
+                self.page_blitted_to_engine = BrowserFlag.Off
 
         val is_liquid = self.theme_id.starts_with("liquid") or self.theme_id.starts_with("fluid") or self.theme_id.starts_with("aetheric")
         val is_light = self.theme_id.ends_with("_light")
@@ -970,6 +1158,7 @@ impl BrowserShellCompositor:
             self.chrome_dirty = BrowserFlag.Off
 
         val rb = self.eng.read_pixels_with_source()
+        self.readback_count = self.readback_count + 1
         self.eng.present()
         self.gpu_sub_seq = _bump_rev(self.gpu_sub_seq)
         var out_backend = "cpu"
@@ -998,6 +1187,8 @@ impl BrowserShellCompositor:
 
         self.last_backend_label = out_backend
         self.last_backend_reason = out_reason
+        if rb.pixels.len() == expected_surface_len:
+            self.last_composited_pixels = rb.pixels
         self.last_frame_binding = BrowserFrameBindingTuple(
             navigation_id: self.nav_seq,
             document_revision: self.doc_seq,
@@ -1038,6 +1229,7 @@ fn _is_printable_text(s: text) -> BrowserFlag:
         i = i + 1
     BrowserFlag.On
 
+@allow(primitive_api)  # Session caches last probed viewport extents and monotonic animation tick timestamp
 pub class BrowserShellSession:
     controller: BrowserNavigationController
     compositor: BrowserShellCompositor
@@ -1051,6 +1243,10 @@ pub class BrowserShellSession:
     active_modifiers: BrowserModifiers
     should_close: BrowserFlag
     page_html: text
+    last_probed_html: text
+    last_probed_content_w: i32
+    last_probed_content_h: i32
+    last_anim_tick_ms: i64
     ui_access_port: BrowserPortNumber
 
 impl BrowserShellSession:
@@ -1086,6 +1282,10 @@ impl BrowserShellSession:
             active_modifiers: BrowserModifiers.none(),
             should_close: BrowserFlag.Off,
             page_html: BROWSER_HOME_HTML,
+            last_probed_html: "",
+            last_probed_content_w: 0,
+            last_probed_content_h: 0,
+            last_anim_tick_ms: -1,
             ui_access_port: config.ui_access_port
         )
         session._refresh_page_html()
@@ -1123,6 +1323,10 @@ impl BrowserShellSession:
             active_modifiers: BrowserModifiers.none(),
             should_close: BrowserFlag.Off,
             page_html: BROWSER_HOME_HTML,
+            last_probed_html: "",
+            last_probed_content_w: 0,
+            last_probed_content_h: 0,
+            last_anim_tick_ms: -1,
             ui_access_port: config.ui_access_port
         )
         session._refresh_page_html()
@@ -1277,6 +1481,9 @@ impl BrowserShellSession:
             )
             self.max_scroll_y = BrowserScrollOffset(value: 0)
             self.scroll_y = BrowserScrollOffset(value: 0)
+            self.last_probed_html = ""
+            self.last_probed_content_w = 0
+            self.last_probed_content_h = 0
             self.tabs_find.sync_active_tab(
                 self.controller.current_display_address(),
                 self.controller.session.current_title,
@@ -1294,18 +1501,69 @@ impl BrowserShellSession:
         val cw = layout.content_rect.width.value
         val ch = layout.content_rect.height.value
         if cw > 0 and ch > 0 and (self.controller.live_fetch_enabled == BrowserFlag.On or self.controller.session.source_html != ""):
-            val probe = simple_web_layout_render_html_draw_ir_result_with_overlay_at_scroll_time(
-                self.page_html, cw, ch, 0, self.scroll_y.value, browser_text_input_overlay_empty()
-            )
-            self.max_scroll_y = BrowserScrollOffset(value: if probe.max_scroll_y > 0: probe.max_scroll_y else: 0)
-            self.scroll_y = BrowserScrollOffset(value: probe.resolved_scroll_y)
-            self.controller.set_scroll_offset(self.scroll_y)
+            if self.page_html != self.last_probed_html or cw != self.last_probed_content_w or ch != self.last_probed_content_h:
+                val probe = simple_web_layout_render_html_draw_ir_result_with_overlay_at_scroll_time(
+                    self.page_html, cw, ch, 0, self.scroll_y.value, browser_text_input_overlay_empty()
+                )
+                self.max_scroll_y = BrowserScrollOffset(value: if probe.max_scroll_y > 0: probe.max_scroll_y else: 0)
+                self.scroll_y = BrowserScrollOffset(value: probe.resolved_scroll_y)
+                self.controller.set_scroll_offset(self.scroll_y)
+                self.last_probed_html = self.page_html
+                self.last_probed_content_w = cw
+                self.last_probed_content_h = ch
         self.tabs_find.sync_active_tab(
             self.controller.session.current_url,
             self.controller.session.current_title,
             self.scroll_y
         )
         self.tabs_find.recompute_matches(self.page_html)
+
+    @allow(primitive_api)  # now_ms uses monotonic i64 milliseconds from host clock
+    me tick_live_animations(now_ms: i64) -> BrowserFlag:
+        """Advance CSS @keyframes and JS rAF/setInterval animations at ~30 FPS.
+        Stops immediately when prefers-reduced-motion is active or the page is static."""
+        if self.compositor.reduced_motion == BrowserFlag.On:
+            return BrowserFlag.Off
+        val page_lo = self.page_html.lower()
+        val src_lo = self.controller.session.source_html.lower()
+        val has_keyframes = (
+            page_lo.contains("@keyframes") or
+            src_lo.contains("@keyframes") or
+            self.controller.session.css_animation_instances.len() > 0 or
+            self.controller.session.css_transitions.len() > 0
+        )
+        val has_script_anim = (
+            page_lo.contains("requestanimationframe") or
+            src_lo.contains("requestanimationframe") or
+            page_lo.contains("setinterval") or
+            src_lo.contains("setinterval")
+        )
+        if not has_keyframes and not has_script_anim:
+            return BrowserFlag.Off
+        var dt_ms: i64 = 0
+        if self.last_anim_tick_ms < 0:
+            if now_ms < 33:
+                self.last_anim_tick_ms = now_ms
+                return BrowserFlag.Off
+            dt_ms = if now_ms <= 250: now_ms else: 33
+            self.last_anim_tick_ms = now_ms
+        else:
+            val elapsed = now_ms - self.last_anim_tick_ms
+            if elapsed < 33:
+                return BrowserFlag.Off
+            dt_ms = if elapsed > 250: 250 else: elapsed
+            self.last_anim_tick_ms = now_ms
+        val target_ms = self.controller.session.monotonic_time_ms + dt_ms
+        val ran = self.controller.session.advance_time(target_ms)
+        val prev_html = self.page_html
+        if self.controller.session.source_html != "":
+            val next_html = self.controller.session.render_html_document()
+            if next_html != prev_html:
+                self.page_html = next_html
+        if has_keyframes or ran > 0 or self.page_html != prev_html:
+            self.compositor.mark_animation_dirty()
+            return BrowserFlag.On
+        BrowserFlag.Off
 
     fn current_chrome_layout() -> BrowserChromeLayout:
         browser_compute_studio_chrome_layout(
@@ -1832,13 +2090,29 @@ impl BrowserShellSession:
                 BrowserFlag.Off
 
     me render_current_frame() -> BrowserRenderFrameBuffer:
-        self.compositor.composite_frame_studio(
+        val layout = self.current_chrome_layout()
+        val cw = layout.content_rect.width.value
+        val has_keyframes = self.page_html.lower().contains("@keyframes")
+        if cw > 0 and has_keyframes:
+            self.controller.session.prepare_css_animation_instances_with_html(cw, self.page_html)
+        val overlay = self.controller.session.css_render_overlay()
+        val images = self.controller.session.render_image_resources(self.page_html, 1)
+        val has_anim = (
+            has_keyframes or
+            overlay.instances.len() > 0 or
+            overlay.time_ms > 0
+        )
+        val anim_ms: i64 = if has_anim: (if overlay.time_ms > 0: overlay.time_ms else: 0) else: -1
+        self.compositor.composite_frame_studio_with_session_state(
             self.controller,
             self.tabs_find,
             self.page_html,
             self.scroll_y,
             self.hovered_target,
-            self.hovered_tab_index
+            self.hovered_tab_index,
+            anim_ms,
+            overlay.instances,
+            images
         )
 
     me ui_access_snapshot() -> UiAccessSnapshot:
@@ -2172,11 +2446,7 @@ fn _probe_handle_http(
 
 pub fn browser_run_interactive_shell(config: BrowserShellConfig) -> BrowserFlag:
     """Launch the interactive GUI browser window and run the live event loop."""
-    val vp = browser_viewport()
-    val req_extent = BrowserViewportExtent(
-        width: BrowserPixelSize(value: vp.width),
-        height: BrowserPixelSize(value: vp.height)
-    )
+    val req_extent = _interactive_window_viewport()
     val start_url = if config.initial_url != "": config.initial_url else: "simple://home"
     val created = browser_window_open_extent(start_url, req_extent)
     match created:
@@ -2197,6 +2467,9 @@ pub fn browser_run_interactive_shell(config: BrowserShellConfig) -> BrowserFlag:
             val initial_dump = browser_dump_png_if_requested(last_frame.pixels, last_frame.width.value, last_frame.height.value)
             if initial_dump != "":
                 print initial_dump
+            var last_logged_nav_seq = shell.compositor.nav_seq.value
+            var last_logged_doc_seq = shell.compositor.doc_seq.value
+            var last_logged_url = initial_summary.current_url
             if browser_window_present_frame(gui, last_frame) == BrowserFlag.Off:
                 gui.close()
                 return BrowserFlag.Off
@@ -2233,14 +2506,27 @@ pub fn browser_run_interactive_shell(config: BrowserShellConfig) -> BrowserFlag:
                     if shell.should_close == BrowserFlag.On:
                         break
 
+                if shell.should_close == BrowserFlag.Off:
+                    if shell.tick_live_animations(time_now_monotonic_ms()) == BrowserFlag.On:
+                        needs_render = BrowserFlag.On
+
                 if needs_render == BrowserFlag.On and shell.should_close == BrowserFlag.Off:
                     last_frame = shell.render_current_frame()
                     val summary = shell.controller.state_summary()
-                    val why = if last_frame.reason != "": " ({last_frame.reason})" else: ""
-                    print "browser window: url={summary.current_url} security={summary.security_badge_label} scroll_y={shell.scroll_y.value}/{shell.max_scroll_y.value} drawable={last_frame.width.value}x{last_frame.height.value}px backend={last_frame.backend}{why}"
-                    val dump = browser_dump_png_if_requested(last_frame.pixels, last_frame.width.value, last_frame.height.value)
-                    if dump != "":
-                        print dump
+                    val nav_or_doc_changed = (
+                        shell.compositor.nav_seq.value != last_logged_nav_seq or
+                        shell.compositor.doc_seq.value != last_logged_doc_seq or
+                        summary.current_url != last_logged_url
+                    )
+                    if nav_or_doc_changed:
+                        val why = if last_frame.reason != "": " ({last_frame.reason})" else: ""
+                        print "browser window: url={summary.current_url} security={summary.security_badge_label} scroll_y={shell.scroll_y.value}/{shell.max_scroll_y.value} drawable={last_frame.width.value}x{last_frame.height.value}px backend={last_frame.backend}{why}"
+                        val dump = browser_dump_png_if_requested(last_frame.pixels, last_frame.width.value, last_frame.height.value)
+                        if dump != "":
+                            print dump
+                        last_logged_nav_seq = shell.compositor.nav_seq.value
+                        last_logged_doc_seq = shell.compositor.doc_seq.value
+                        last_logged_url = summary.current_url
                     val expected_len = (last_frame.width.value * last_frame.height.value).to_i64()
                     if last_frame.width.value <= 0 or last_frame.height.value <= 0 or last_frame.pixels.len() != expected_len:
                         print "Warning: browser frame degraded ({last_frame.backend}: {last_frame.reason})"

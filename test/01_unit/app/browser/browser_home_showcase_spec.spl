@@ -1,0 +1,113 @@
+"""
+## Purpose and audience
+Purpose: Verify the `simple://home` Primitive Rendering Showcase (`BROWSER_HOME_HTML`)
+renders non-blank frames through both `simple_web_layout_render_html_draw_ir_result`
+and `BrowserSession`, decodes the embedded `data:image/png` asset cleanly in Pure
+Simple, runs the inline `<script>` animation loop, and produces distinct rendered
+frames at `t = 0ms` vs `t = 500ms`.
+Audience: Simple Browser and UI rendering engineers.
+"""
+# @req: REQ-APP-BROWSER-002 — simple://home native primitive showcase rendering.
+
+use std.spec.{describe, it, expect}
+use std.common.web.data_url.{browser_data_url_decode}
+use std.common.image.image_decode.{decode_image_to_argb_bounded}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
+    simple_web_layout_render_html_draw_ir_result
+}
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.gc_async_mut.web.browser_session_loading.*
+use app.browser.navigation_controller.{
+    BROWSER_HOME_HTML, BROWSER_HOME_BODY_HTML, BROWSER_HOME_PNG_DATA_URI
+}
+use app.browser.render_adapter.{
+    browser_page_document_html, browser_page_body_html,
+    browser_page_text_lines, browser_engine_document_is_animated,
+    browser_engine_painted_pixel_count
+}
+
+fn _pixel_diff_count(a: [u32], b: [u32]) -> i64:
+    val n = if a.len() < b.len(): a.len() else: b.len()
+    var diffs: i64 = 0
+    var i: i64 = 0
+    while i < n:
+        if a[i] != b[i]:
+            diffs = diffs + 1
+        i = i + 1
+    diffs
+
+describe "simple://home Primitive Rendering Showcase":
+    it "preserves existing home page contracts and single source of truth":
+        step("Verify home page title, lede, text lines, and document HTML alignment")
+        expect(browser_page_document_html("simple://home")).to_equal(BROWSER_HOME_HTML)
+        expect(browser_page_body_html("simple://home")).to_equal(BROWSER_HOME_BODY_HTML)
+        expect(BROWSER_HOME_HTML).to_contain("<h1 class=\"browser-page-title\">Hello, World!</h1>")
+        expect(BROWSER_HOME_HTML).to_contain("<p class=\"browser-page-lede\">Welcome to Simple Browser.</p>")
+        val lines = browser_page_text_lines("simple://home")
+        expect(lines.len()).to_equal(2)
+        expect(lines[0]).to_equal("Hello, World!")
+        expect(lines[1]).to_equal("Welcome to Simple Browser.")
+        expect(browser_engine_document_is_animated("simple://home")).to_equal(true)
+
+    it "embeds all four primitive showcase categories cleanly":
+        step("Verify image, SVG, layout, CSS material, and live motion markup")
+        expect(BROWSER_HOME_HTML).to_contain("id=\"showcase-png\"")
+        expect(BROWSER_HOME_HTML).to_contain("data:image/png;base64,")
+        expect(BROWSER_HOME_HTML).to_contain("<svg id=\"showcase-svg\"")
+        expect(BROWSER_HOME_HTML).to_contain("display: flex")
+        expect(BROWSER_HOME_HTML).to_contain("display: grid")
+        expect(BROWSER_HOME_HTML).to_contain("grid-template-columns: 1fr 1fr 1fr")
+        expect(BROWSER_HOME_HTML).to_contain("<table")
+        expect(BROWSER_HOME_HTML).to_contain("linear-gradient(135deg, #104B9E, #0071E3)")
+        expect(BROWSER_HOME_HTML).to_contain("radial-gradient(")
+        expect(BROWSER_HOME_HTML).to_contain("@keyframes prismPulse")
+        expect(BROWSER_HOME_HTML).to_contain("requestAnimationFrame")
+        expect(BROWSER_HOME_HTML).to_contain("id=\"anim-tick-badge\"")
+        expect(BROWSER_HOME_HTML).to_contain("id=\"js-orbit-bar\"")
+
+    it "decodes the embedded data:image/png asset cleanly in Pure Simple":
+        step("Decode BROWSER_HOME_PNG_DATA_URI via browser_data_url_decode + decode_image_to_argb_bounded")
+        expect(BROWSER_HOME_PNG_DATA_URI.byte_len()).to_be_less_than(257)
+        val decoded_url = browser_data_url_decode(BROWSER_HOME_PNG_DATA_URI)
+        expect(decoded_url.is_some()).to_equal(true)
+        val data_url = decoded_url.unwrap()
+        expect(data_url.mime).to_equal("image/png")
+        expect(data_url.body.len()).to_be_greater_than(64)
+        val decoded_img = decode_image_to_argb_bounded("png", data_url.body, 4096)
+        expect(decoded_img.is_ok()).to_equal(true)
+        val img = decoded_img.unwrap()
+        expect(img.width).to_equal(16)
+        expect(img.height).to_equal(16)
+        expect(img.pixels.len()).to_equal(256)
+
+    it "produces non-empty Draw IR commands via simple_web_layout_render_html_draw_ir_result":
+        step("Render BROWSER_HOME_HTML into Draw IR at 480x320")
+        val draw_res = simple_web_layout_render_html_draw_ir_result(BROWSER_HOME_HTML, 480, 320)
+        expect(draw_res.render_degraded).to_equal(false)
+        expect(draw_res.composition.batches.len()).to_be_greater_than(0)
+        val cmd_count = draw_res.composition.batches[0].commands.len()
+        expect(cmd_count).to_be_greater_than(10)
+
+    it "decodes PNG, runs inline script, and animates distinct frames at t=0ms vs t=500ms in BrowserSession":
+        step("Open BROWSER_HOME_HTML in BrowserSession and render t=0ms and t=500ms")
+        var session = BrowserSession.new()
+        val opened = session.open_html("simple://home", BROWSER_HOME_HTML)
+        expect(opened.is_ok()).to_equal(true)
+        expect(session.image_resources.len()).to_be_greater_than(0)
+        expect(session.image_resources[0].width).to_equal(16)
+        expect(session.image_resources[0].height).to_equal(16)
+
+        val frame0 = session.render_to_pixels(360, 240)
+        expect(frame0.pixel_data.len()).to_equal(360 * 240)
+        expect(browser_engine_painted_pixel_count(frame0.pixel_data)).to_be_greater_than(1000)
+
+        val _ = session.advance_time(500)
+        val doc_after = session.render_html_document()
+        expect(doc_after).to_contain("Frame ")
+        expect(doc_after.contains("Frame 0")).to_equal(false)
+
+        val frame500 = session.render_to_pixels(360, 240)
+        expect(frame500.pixel_data.len()).to_equal(360 * 240)
+        expect(browser_engine_painted_pixel_count(frame500.pixel_data)).to_be_greater_than(1000)
+        expect(_pixel_diff_count(frame0.pixel_data, frame500.pixel_data)).to_be_greater_than(0)

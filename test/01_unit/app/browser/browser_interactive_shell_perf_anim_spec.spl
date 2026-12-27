@@ -1,0 +1,167 @@
+"""
+## Purpose and audience
+Purpose: Verify Browser Interactive Shell performance/RSS fixes (1280x820 default
+interactive viewport, unchanged-frame pixel readback caching, chrome-only CPU
+re-blit skipping, layout probe caching), live animation ticking (`tick_live_animations`
+with 30 FPS rate limit and prefers-reduced-motion stop), and exhaustive `JsValue.BigInt`
+/ `JsValue.Symbol` handling in `interpreter_types`.
+Audience: Simple Browser and UI rendering engineers.
+"""
+# @req: REQ-APP-BROWSER-003 — interactive shell viewport, dirty caching, live animation loop, and JsValue BigInt safety.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_get, env_set}
+use std.common.js.types.js_types.{JsValue}
+use std.common.js.engine.interpreter_types.{js_to_string, to_boolean, typeof_value, strict_equals}
+use app.browser.browser_types.{
+    BrowserBackendPreference, BrowserFlag, BrowserPixelSize, BrowserPortNumber,
+    BrowserShellConfig, BrowserViewportExtent
+}
+use app.browser.render_adapter.{SIMPLE_BROWSER_VIEWPORT_ENV}
+use app.browser.interactive_shell.{
+    BROWSER_INTERACTIVE_DEFAULT_W, BROWSER_INTERACTIVE_DEFAULT_H,
+    BrowserShellSession, _interactive_window_viewport
+}
+
+fn _make_cpu_config(reduced_motion: BrowserFlag) -> BrowserShellConfig:
+    BrowserShellConfig(
+        initial_url: "simple://home",
+        backend_preference: BrowserBackendPreference.Cpu,
+        bookmarks_file: "",
+        export_bookmarks_json: "",
+        import_bookmarks_json: "",
+        ui_access_port: BrowserPortNumber(value: 0),
+        open_window: BrowserFlag.Off,
+        theme_id: "liquid_dark",
+        reduced_motion: reduced_motion
+    )
+
+describe "Interactive Browser Shell Perf, RSS & Live Animation Loop":
+    it "defaults _interactive_window_viewport() to 1280x820 and honors SIMPLE_BROWSER_VIEWPORT":
+        step("Verify default interactive viewport is 1280x820 when SIMPLE_BROWSER_VIEWPORT is empty")
+        val saved = env_get(SIMPLE_BROWSER_VIEWPORT_ENV) ?? ""
+        val _ = env_set(SIMPLE_BROWSER_VIEWPORT_ENV, "")
+        val default_vp = _interactive_window_viewport()
+        expect(default_vp.width.value).to_equal(BROWSER_INTERACTIVE_DEFAULT_W)
+        expect(default_vp.height.value).to_equal(BROWSER_INTERACTIVE_DEFAULT_H)
+        expect(default_vp.width.value).to_equal(1280)
+        expect(default_vp.height.value).to_equal(820)
+
+        step("Verify explicit SIMPLE_BROWSER_VIEWPORT override is honored")
+        val _ = env_set(SIMPLE_BROWSER_VIEWPORT_ENV, "800x600")
+        val custom_vp = _interactive_window_viewport()
+        expect(custom_vp.width.value).to_equal(800)
+        expect(custom_vp.height.value).to_equal(600)
+
+        val _ = env_set(SIMPLE_BROWSER_VIEWPORT_ENV, saved)
+
+    it "caches unchanged frames and skips redundant CPU page re-blit on chrome-only updates":
+        step("Create headless CPU shell session at compact 240x160 extent")
+        val extent = BrowserViewportExtent(
+            width: BrowserPixelSize(value: 240),
+            height: BrowserPixelSize(value: 160)
+        )
+        var session = BrowserShellSession.create_headless(_make_cpu_config(BrowserFlag.Off), extent).unwrap()
+        val opened = session.open_fixture_html(
+            "http://example.test/static",
+            "<html><head><title>Static</title></head><body><h1>Static Page</h1></body></html>"
+        )
+        expect(opened.is_ok()).to_equal(true)
+
+        step("Initial frame renders page + chrome and populates last_composited_pixels cache")
+        val frame1 = session.render_current_frame()
+        expect(frame1.pixels.len()).to_equal((240 * 160).to_i64())
+        val initial_readbacks = session.compositor.readback_count
+        val initial_blits = session.compositor.page_blit_count
+        val initial_gpu_sub = session.compositor.last_frame_binding.gpu_submission_id.value
+        val initial_doc_seq = session.compositor.doc_seq.value
+        expect(initial_readbacks).to_equal(1)
+        expect(initial_blits).to_equal(1)
+
+        step("Unchanged frame returns cached pixels without calling read_pixels_with_source()")
+        val frame2 = session.render_current_frame()
+        expect(frame2.pixels.len()).to_equal(frame1.pixels.len())
+        expect(session.compositor.readback_count).to_equal(initial_readbacks)
+        expect(session.compositor.page_blit_count).to_equal(initial_blits)
+        expect(session.compositor.last_frame_binding.gpu_submission_id.value).to_equal(initial_gpu_sub)
+
+        step("Chrome-only update repaints chrome without re-blitting last_page_pixels or bumping doc_seq")
+        session.controller.focus_address_bar(BrowserFlag.Off)
+        val _ = session.controller.type_address_text("a")
+        session.compositor.mark_chrome_dirty()
+        val frame3 = session.render_current_frame()
+        expect(frame3.pixels.len()).to_equal((240 * 160).to_i64())
+        expect(session.compositor.readback_count).to_equal(initial_readbacks + 1)
+        expect(session.compositor.page_blit_count).to_equal(initial_blits)
+        expect(session.compositor.doc_seq.value).to_equal(initial_doc_seq)
+
+    it "ticks live @keyframes and rAF animations at ~30 FPS without bumping doc_seq":
+        step("Open an animated document and verify rate-limited ticking advances monotonic_time_ms")
+        val extent = BrowserViewportExtent(
+            width: BrowserPixelSize(value: 240),
+            height: BrowserPixelSize(value: 160)
+        )
+        var session = BrowserShellSession.create_headless(_make_cpu_config(BrowserFlag.Off), extent).unwrap()
+        val anim_html = r"<html><head><style>@keyframes pulse { 0% { width: 20px; } 100% { width: 120px; } } #b { animation: pulse 1000ms linear infinite; height: 10px; background: #0071E3; }</style></head><body><div id='b'></div></body></html>"
+        val opened = session.open_fixture_html("http://example.test/anim", anim_html)
+        expect(opened.is_ok()).to_equal(true)
+        val _ = session.render_current_frame()
+        val doc_seq_before = session.compositor.doc_seq.value
+        val t_before = session.controller.session.monotonic_time_ms
+
+        expect(session.tick_live_animations(0)).to_equal(BrowserFlag.Off)
+        expect(session.tick_live_animations(16)).to_equal(BrowserFlag.Off)
+        expect(session.tick_live_animations(50)).to_equal(BrowserFlag.On)
+        expect(session.controller.session.monotonic_time_ms).to_be_greater_than(t_before)
+        expect(session.compositor.page_dirty).to_equal(BrowserFlag.On)
+        expect(session.compositor.doc_seq.value).to_equal(doc_seq_before)
+
+        val t_mid = session.controller.session.monotonic_time_ms
+        expect(session.tick_live_animations(60)).to_equal(BrowserFlag.Off)
+        expect(session.tick_live_animations(100)).to_equal(BrowserFlag.On)
+        expect(session.controller.session.monotonic_time_ms).to_be_greater_than(t_mid)
+
+    it "stops live animation ticking when reduced_motion is active or page is static":
+        step("Verify reduced_motion halts tick_live_animations cleanly")
+        val extent = BrowserViewportExtent(
+            width: BrowserPixelSize(value: 240),
+            height: BrowserPixelSize(value: 160)
+        )
+        var reduced = BrowserShellSession.create_headless(_make_cpu_config(BrowserFlag.On), extent).unwrap()
+        val anim_html = r"<html><head><style>@keyframes spin { 0% { opacity: 0.2; } 100% { opacity: 1; } }</style></head><body><div>hi</div></body></html>"
+        val _ = reduced.open_fixture_html("http://example.test/reduced", anim_html)
+        val t0 = reduced.controller.session.monotonic_time_ms
+        expect(reduced.tick_live_animations(100)).to_equal(BrowserFlag.Off)
+        expect(reduced.controller.session.monotonic_time_ms).to_equal(t0)
+
+        step("Verify static page without animations does not tick")
+        var plain = BrowserShellSession.create_headless(_make_cpu_config(BrowserFlag.Off), extent).unwrap()
+        val _ = plain.open_fixture_html("http://example.test/plain", "<html><body><p>Static</p></body></html>")
+        val pt0 = plain.controller.session.monotonic_time_ms
+        expect(plain.tick_live_animations(100)).to_equal(BrowserFlag.Off)
+        expect(plain.controller.session.monotonic_time_ms).to_equal(pt0)
+
+    it "handles JsValue.BigInt and JsValue.Symbol exhaustively in js_to_string, typeof_value, and strict_equals":
+        step("Verify BigInt and Symbol arms never panic and return JS-spec values")
+        val b1 = JsValue.BigInt(v: "9007199254740993")
+        val b2 = JsValue.BigInt(v: "9007199254740993")
+        val b3 = JsValue.BigInt(v: "42")
+        val sym1 = JsValue.Symbol(id: 7)
+        val sym2 = JsValue.Symbol(id: 7)
+        val sym3 = JsValue.Symbol(id: 8)
+
+        expect(js_to_string(b1)).to_equal("9007199254740993")
+        expect(typeof_value(b1)).to_equal("bigint")
+        expect(to_boolean(b1)).to_equal(true)
+        expect(to_boolean(b3)).to_equal(true)
+        expect(to_boolean(JsValue.BigInt(v: "0"))).to_equal(false)
+        expect(to_boolean(JsValue.BigInt(v: "-0"))).to_equal(false)
+        expect(to_boolean(JsValue.BigInt(v: ""))).to_equal(false)
+        expect(strict_equals(b1, b2)).to_equal(true)
+        expect(strict_equals(b1, b3)).to_equal(false)
+        expect(strict_equals(b1, JsValue.String(v: "9007199254740993"))).to_equal(false)
+
+        expect(js_to_string(sym1)).to_equal("Symbol()")
+        expect(typeof_value(sym1)).to_equal("symbol")
+        expect(strict_equals(sym1, sym2)).to_equal(true)
+        expect(strict_equals(sym1, sym3)).to_equal(false)
