@@ -1,0 +1,69 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/array_move/mir_m6_ownership_v1.spl
+"""
+Reproducer spec for `native_local_dict_never_freed_2026-12-24`.
+
+Verifies that a local Dict literal bound and read inside a 200k-round native
+LLVM loop (`test/fixtures/compiler/dropped_shapes/dict_literal.spl`) is freed
+each iteration with flat RSS matching the empty-loop baseline.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{host_os, file_read, cwd_process, process_run_timeout}
+use test.helpers.native_program_run.{native_program_build}
+
+fn parse_max_rss_kb(stderr_text: text) -> i64:
+    val marker = "Maximum resident set size (kbytes):"
+    if not stderr_text.contains(marker):
+        return -1
+    val tail = stderr_text.split(marker)[1].split("\n")[0].trim()
+    tail.to_int() ?? -1
+
+fn run_rss_case(name: text, src: text) -> (i64, i64, text):
+    val berr = native_program_build(src, name)
+    expect(berr).to_equal("")
+    val exe = cwd_process() + "/build/test/native_program_run/" + name + "/main.exe"
+    val (out, err, rc) = process_run_timeout("/usr/bin/time", ["-v", exe], 60000)
+    (rc, parse_max_rss_kb(err), out.trim())
+
+val EMPTY_LOOP_SRC = """
+fn main() -> i64:
+    var t = 0
+    for i in 0..200000:
+        t = t + i
+    print "{t}"
+    0
+"""
+
+val DICT_TEXT_LOOP_SRC = """
+fn main() -> i64:
+    var t = 0
+    for i in 0..200000:
+        var d: Dict<text, text> = {}
+        d["one"] = "a"
+        t = t + d.len()
+    print "{t}"
+    0
+"""
+
+describe "native local dict reclaim (repro)":
+    if host_os() == "linux":
+        it "frees local Dict<text, i64> literal in 200k loop with flat RSS":
+            val (erc, erss, eout) = run_rss_case("w4n_spec_dict_empty", EMPTY_LOOP_SRC)
+            expect(erc).to_equal(0)
+            expect(eout).to_equal("19999900000")
+            expect(erss).to_be_greater_than(0)
+
+            val dict_src = file_read("test/fixtures/compiler/dropped_shapes/dict_literal.spl")
+            val (drc, drss, dout) = run_rss_case("w4n_spec_dict_lit", dict_src)
+            expect(drc).to_equal(0)
+            expect(dout).to_equal("19999900000")
+            expect(drss - erss).to_be_less_than(8192)
+
+            val (trc, trss, tout) = run_rss_case("w4n_spec_dict_text", DICT_TEXT_LOOP_SRC)
+            expect(trc).to_equal(0)
+            expect(tout).to_equal("200000")
+            expect(trss - erss).to_be_less_than(8192)
+    else:
+        it "skips Linux /usr/bin/time native RSS check on non-Linux host":
+            expect(host_os() != "linux").to_equal(true)

@@ -2364,6 +2364,7 @@ impl MirLowering:
         self.compute_fresh_wrapped_array_returns_v1(module)
         self.compute_entry_copy_params_v1(module)
         self.compute_literal_lend_params_v1(module)
+        self.compute_m6_extra_summaries_v1(module)
 
     fn rsf_direct_callee_link_v1(callee: HirExpr) -> text:
         """Link name of a direct call to a function symbol (no `fresh_*` map restriction); "" otherwise."""
@@ -8040,3 +8041,327 @@ impl MirLowering:
         if layout != "" and self.rsf_field_chains_all_scalar_v1(body_blk, sid, layout):
             inner = self.rsf_entry_copy_inner_tree_v1(layout)
         (true, inner)
+
+    fn m6_fn_name_ok_v1(bare_name: text, is_method: bool) -> bool:
+        if rsf_name_eligible_v1(bare_name):
+            return true
+        if not is_method:
+            return false
+        match bare_name:
+            case "len" | "0unit_value" | "__add__" | "__sub__" | "__mul__" | "__div__" | "__mod__" | "__neg__" | "__eq__" | "__ne__" | "__lt__" | "__le__" | "__gt__" | "__ge__":
+                true
+            case _:
+                false
+
+    fn m6_struct_or_unit_sym_v1(type_: HirType) -> i64:
+        """Symbol id of a non-generic Struct or unit/newtype lowered as an Aggregate(Struct), else -1."""
+        match type_.kind:
+            case HirTypeKind.Named(type_symbol, type_args):
+                if type_args.len() > 0 or self.bitfield_map.has(type_symbol.id):
+                    return -1
+                if val sym = self.symbols.get_symbol_raw(type_symbol.id):
+                    val s: HirSymbol = sym
+                    if s.kind != SymbolKind.Struct:
+                        return -1
+                    if am_call_name_intercepted(s.name) or self.rsf_layout_is_generic_v1(s.name, s.name) or self.mir_layout_or_runtime_key_is_enum(s.name):
+                        return -1
+                    return type_symbol.id
+                -1
+            case _: -1
+
+    fn m6_class_sym_v1(type_: HirType) -> i64:
+        """Symbol id of a non-generic Class lowered as an Aggregate(Struct), else -1."""
+        match type_.kind:
+            case HirTypeKind.Named(type_symbol, type_args):
+                if type_args.len() > 0 or self.bitfield_map.has(type_symbol.id):
+                    return -1
+                if val sym = self.symbols.get_symbol_raw(type_symbol.id):
+                    val s: HirSymbol = sym
+                    if s.kind != SymbolKind.Class:
+                        return -1
+                    if am_call_name_intercepted(s.name) or self.rsf_layout_is_generic_v1(s.name, s.name) or self.mir_layout_or_runtime_key_is_enum(s.name):
+                        return -1
+                    return type_symbol.id
+                -1
+            case _: -1
+
+    fn m6_expr_is_fresh_record_ctor_v1(expr: HirExpr, target_sym: i64) -> bool:
+        """True when `expr` directly constructs a fresh struct/unit/class of `target_sym`."""
+        match expr.kind:
+            case HirExprKind.StructLit(lit_ty, _):
+                val s = self.m6_struct_or_unit_sym_v1(lit_ty)
+                val c = self.m6_class_sym_v1(lit_ty)
+                s == target_sym or c == target_sym
+            case HirExprKind.Cast(inner, cast_ty) | HirExprKind.As(inner, cast_ty):
+                val csym = self.m6_struct_or_unit_sym_v1(cast_ty)
+                if csym != target_sym:
+                    return false
+                if val sym = self.symbols.get_symbol_raw(csym):
+                    val s: HirSymbol = sym
+                    val ukey = self.declared_struct_layout_key(self.composite_layout_key(s))
+                    val is_unit = custom_primitive_bound_or_key_v1(self.symbols, csym, ukey) or self.layout_is_unit_readonly_v1(ukey) or self.layout_is_unit_readonly_v1(s.name)
+                    if not is_unit:
+                        return false
+                    match inner.type_.kind:
+                        case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool:
+                            return true
+                        case _:
+                            return false
+                false
+            case HirExprKind.Call(callee, _, type_args):
+                if type_args.len() > 0:
+                    return false
+                match callee.kind:
+                    case HirExprKind.Var(csym) | HirExprKind.NamedVar(csym, _):
+                        if csym.id == target_sym:
+                            return true
+                        if val ci = self.symbols.get_symbol_raw(csym.id):
+                            if ci.kind == SymbolKind.Struct or ci.kind == SymbolKind.Class:
+                                if val ti = self.symbols.get_symbol_raw(target_sym):
+                                    return ci.name == ti.name
+                        false
+                    case _: false
+            case _: false
+
+    fn m6_expr_fresh_call_in_v1(expr: HirExpr, fresh_map: Dict<text, bool>) -> bool:
+        match expr.kind:
+            case HirExprKind.Call(callee, _, type_args):
+                if type_args.len() > 0:
+                    return false
+                val link = self.rsf_direct_callee_link_v1(callee).replace("::", ".")
+                link != "" and fresh_map.has(link)
+            case HirExprKind.MethodCall(_, _, _, resolution):
+                match resolution:
+                    case StaticMethod(_, method_id) | InstanceMethod(_, method_id):
+                        val link = self.rsf_method_link_norm_v1(method_id)
+                        link != "" and fresh_map.has(link)
+                    case _: false
+            case _: false
+
+    fn m6_def_returns_fresh_record_v1(fn_def: HirFunction, target_sym: i64, fresh_map: Dict<text, bool>) -> bool:
+        val leaves_opt = rsf_collect_return_leaves_v1(fn_def.body)
+        val leaves = leaves_opt ?? []
+        if leaves.len() == 0:
+            return false
+        var leaf_counts: Dict<i64, i64> = {}
+        var leaf_syms: [i64] = []
+        for leaf in leaves:
+            val lsym = rsf_bare_symbol_v1(leaf)
+            if lsym >= 0:
+                leaf_counts[lsym] = (leaf_counts.get(lsym) ?? 0) + 1
+                if leaf_counts[lsym] == 1:
+                    leaf_syms.push(lsym)
+            elif not self.m6_expr_is_fresh_record_ctor_v1(leaf, target_sym) and not self.m6_expr_fresh_call_in_v1(leaf, fresh_map):
+                return false
+        for p in fn_def.params:
+            if leaf_counts.has(p.symbol.id):
+                return false
+        for sid in leaf_syms:
+            var let_count: i64 = 0
+            var init_ok = false
+            var work: [HirNode] = hir_children_of_block(fn_def.body)
+            var wi = 0
+            while wi < work.len():
+                val node: HirNode = work[wi]
+                wi = wi + 1
+                match node:
+                    case HirNode.Stmt(stmt):
+                        match stmt.kind:
+                            case HirStmtKind.Let(symbol, _, init):
+                                if symbol.id == sid:
+                                    let_count = let_count + 1
+                                    if let_count == 1 and (self.m6_expr_is_fresh_record_ctor_v1(init, target_sym) or self.m6_expr_fresh_call_in_v1(init, fresh_map)):
+                                        init_ok = true
+                            case _: ()
+                    case _: ()
+                for child in hir_children_of(node):
+                    work.push(child)
+            if let_count != 1 or not init_ok:
+                return false
+            val bare = rsf_escape_scan_v1(fn_def.body, sid, sid)
+            if bare != leaf_counts[sid]:
+                return false
+        true
+
+    fn m6_expr_is_fresh_scalar_option_leaf_v1(fn_def: HirFunction, leaf: HirExpr, fresh_opt_map: Dict<text, bool>) -> bool:
+        val ctor = self.rsf_wrapper_ctor_name_v1(leaf)
+        if ctor == "None" or ctor == "Some":
+            return true
+        if self.m6_expr_fresh_call_in_v1(leaf, fresh_opt_map):
+            return true
+        match leaf.kind:
+            case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.BoolLit(_) | HirExprKind.CharLit(_) | HirExprKind.Binary(_, _, _) | HirExprKind.Unary(_, _):
+                true
+            case HirExprKind.Cast(_, cast_ty) | HirExprKind.As(_, cast_ty):
+                rsf_type_is_primitive_scalar_v1(cast_ty)
+            case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _):
+                if self.global_symbol_ids.contains(sym.id):
+                    return false
+                for p in fn_def.params:
+                    if p.symbol.id == sym.id:
+                        return rsf_type_is_primitive_scalar_v1(p.type_)
+                if val sinfo = self.symbols.get_symbol_raw(sym.id):
+                    if val sty = sinfo.type_:
+                        return rsf_type_is_primitive_scalar_v1(sty)
+                false
+            case _: false
+
+    fn m6_fn_scalar_option_return_v1(fn_def: HirFunction) -> bool:
+        var ret_ty = fn_def.return_type
+        if val decl_ret = self.resolved_call_hir_return_type(fn_def.symbol):
+            match decl_ret.kind:
+                case HirTypeKind.Optional(_): ret_ty = decl_ret
+                case _: ()
+        match ret_ty.kind:
+            case HirTypeKind.Optional(inner): rsf_type_is_primitive_scalar_v1(inner)
+            case _: false
+
+    me compute_m6_extra_summaries_v1(module: HirModule):
+        """Module-wide summaries consumed solely by post-MIR M6 drop insertion:
+        - `m6_borrowing_params`: per-callable non-escaping struct/unit/class params
+          (including `unit` types and operator methods such as `__add__`/`0unit_value`),
+        - `m6_fresh_unit_returns`: fresh struct/unit factories (including operators),
+        - `m6_fresh_class_returns`: fresh class factories (`make(n) -> Counter`),
+        - `m6_fresh_option_returns`: fresh scalar `Option` factories (`-> i64?`)."""
+        self.m6_fresh_class_returns = {}
+        self.m6_fresh_unit_returns = {}
+        self.m6_fresh_option_returns = {}
+        self.m6_borrowing_params = {}
+        if not self.m6_release_drops_enabled or self.nogc_strict or self.literal_object_release_blocked:
+            return
+        for link in self.object_borrow_params.keys():
+            val bvec: [i64] = self.object_borrow_params[link]
+            var flags: [bool] = []
+            for b in bvec:
+                flags.push(b >= 0)
+            self.m6_borrowing_params[link] = flags
+
+        val fn_values: [HirFunction] = module.functions.values()
+        var bad_links: Dict<text, bool> = {}
+        var seen_links: Dict<text, bool> = {}
+        var eligible: [HirFunction] = []
+        var eligible_links: [text] = []
+        var fi = 0
+        while fi < fn_values.len():
+            val fn_opt: HirFunction? = fn_values[fi]
+            fi = fi + 1
+            if val fn_def = fn_opt:
+                val bare_name = fn_def.name
+                val link_name = self.provider_callable_symbol_name(fn_def.symbol, bare_name).replace("::", ".")
+                val any_method = fn_def.is_method or fn_def.is_static
+                var shape_ok = false
+                if fn_def.is_method and not fn_def.is_static:
+                    shape_ok = self.rsf_method_shape_eligible_v1(fn_def)
+                elif fn_def.is_static:
+                    shape_ok = self.rsf_static_method_shape_eligible_v1(fn_def)
+                else:
+                    shape_ok = self.rsf_def_shape_eligible_v1(fn_def)
+                if seen_links.has(link_name) or not self.m6_fn_name_ok_v1(bare_name, any_method) or self.global_symbol_ids.contains(fn_def.symbol.id) or not shape_ok:
+                    bad_links[link_name] = true
+                else:
+                    eligible.push(fn_def)
+                    eligible_links.push(link_name)
+                seen_links[link_name] = true
+
+        # 1. Non-escaping struct / unit / class parameter flags (field-chain-only reads).
+        var ei = 0
+        while ei < eligible.len():
+            val fn_def: HirFunction = eligible[ei]
+            val link_name = eligible_links[ei]
+            ei = ei + 1
+            if bad_links.has(link_name):
+                continue
+            val instance_method = fn_def.is_method and not fn_def.is_static
+            var flags: [bool] = self.m6_borrowing_params.get(link_name) ?? []
+            var any_true = false
+            var pi = 0
+            while pi < fn_def.params.len():
+                val param: HirParam = fn_def.params[pi]
+                var is_b = if pi < flags.len(): flags[pi] else: false
+                if not is_b and not fn_def.is_static and not param.is_mutable and not param.has_default:
+                    val su_sym = self.m6_struct_or_unit_sym_v1(param.type_)
+                    val cl_sym = self.m6_class_sym_v1(param.type_)
+                    val me_val_self = pi == 0 and instance_method and fn_def.is_mutable and cl_sym < 0
+                    if (su_sym >= 0 or cl_sym >= 0) and not me_val_self:
+                        if rsf_escape_scan_v1(fn_def.body, param.symbol.id, -1) == 0:
+                            is_b = true
+                if pi < flags.len():
+                    flags[pi] = is_b
+                else:
+                    flags.push(is_b)
+                if is_b:
+                    any_true = true
+                pi = pi + 1
+            if any_true:
+                self.m6_borrowing_params[link_name] = flags
+
+        # 2. Fresh struct / unit returns (including operator methods & forwarding wrappers, 2-pass fixpoint).
+        var fresh_su: Dict<text, bool> = {}
+        for flink in self.fresh_struct_returns.keys():
+            fresh_su[flink.replace("::", ".")] = true
+        var grew_su = true
+        var pass_su = 0
+        while grew_su and pass_su < 4:
+            grew_su = false
+            pass_su = pass_su + 1
+            ei = 0
+            while ei < eligible.len():
+                val fn_def: HirFunction = eligible[ei]
+                val link_name = eligible_links[ei]
+                ei = ei + 1
+                if bad_links.has(link_name) or fresh_su.has(link_name):
+                    continue
+                val ret_sym = self.m6_struct_or_unit_sym_v1(fn_def.return_type)
+                if ret_sym >= 0 and self.m6_def_returns_fresh_record_v1(fn_def, ret_sym, fresh_su):
+                    fresh_su[link_name] = true
+                    self.m6_fresh_unit_returns[link_name] = true
+                    grew_su = true
+
+        # 3. Fresh class returns (2-pass fixpoint).
+        var fresh_cl: Dict<text, bool> = {}
+        var grew_cl = true
+        var pass_cl = 0
+        while grew_cl and pass_cl < 4:
+            grew_cl = false
+            pass_cl = pass_cl + 1
+            ei = 0
+            while ei < eligible.len():
+                val fn_def: HirFunction = eligible[ei]
+                val link_name = eligible_links[ei]
+                ei = ei + 1
+                if bad_links.has(link_name) or fresh_cl.has(link_name):
+                    continue
+                val ret_sym = self.m6_class_sym_v1(fn_def.return_type)
+                if ret_sym >= 0 and self.m6_def_returns_fresh_record_v1(fn_def, ret_sym, fresh_cl):
+                    fresh_cl[link_name] = true
+                    self.m6_fresh_class_returns[link_name] = true
+                    grew_cl = true
+
+        # 4. Fresh scalar Option returns (e.g. `fn make_opt(i: i64) -> i64?: ...`).
+        var fresh_opt: Dict<text, bool> = {}
+        var grew_opt = true
+        var pass_opt = 0
+        while grew_opt and pass_opt < 4:
+            grew_opt = false
+            pass_opt = pass_opt + 1
+            ei = 0
+            while ei < eligible.len():
+                val fn_def: HirFunction = eligible[ei]
+                val link_name = eligible_links[ei]
+                ei = ei + 1
+                if bad_links.has(link_name) or fresh_opt.has(link_name):
+                    continue
+                if not self.m6_fn_scalar_option_return_v1(fn_def):
+                    continue
+                val leaves = rsf_collect_return_leaves_v1(fn_def.body) ?? []
+                if leaves.len() == 0:
+                    continue
+                var all_fresh = true
+                for leaf in leaves:
+                    if not self.m6_expr_is_fresh_scalar_option_leaf_v1(fn_def, leaf, fresh_opt):
+                        all_fresh = false
+                        break
+                if all_fresh:
+                    fresh_opt[link_name] = true
+                    self.m6_fresh_option_returns[link_name] = true
+                    grew_opt = true
