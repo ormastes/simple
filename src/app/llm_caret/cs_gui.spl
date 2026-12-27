@@ -25,8 +25,33 @@ use std.common.ui.a2ui.types.{A2uiValue, A2uiObjectEntry}
 use std.common.crypto.sha256.{sha256_text}
 use app.llm_caret.cs_gui_surface.{CsGuiSurface, CsGuiSurfaceFinish}
 use std.gc_async_mut.gpu.engine2d.color.{rgb, rgba}
+use std.nogc_sync_mut.ui.studio_font_kit.{StudioMultiScriptFonts, studio_resolve_multiscript_fonts}
+use std.nogc_sync_mut.ui.studio_text_area.{StudioTextAreaState}
+use std.nogc_sync_mut.ui.studio_text_buffer.{StudioTextBuffer}
 
 export use app.llm_caret.cs_dashboard_model.{CsAgent, CsDashboard, cs_dashboard_new}
+
+val CS_GUI_COMP_PAD_X: i64 = 10
+val CS_GUI_COMP_PAD_Y: i64 = 6
+val CS_GUI_COMP_FONT_PX: i64 = 13
+val CS_GUI_COMP_LINE_H: i64 = 18
+
+fn cs_gui_composer_rect(pane_mode: text, width: i32, height: i32) -> (i64, i64, i64, i64):
+    val w = if width < 640: 640 else: width
+    val h = if height < 420: 420 else: height
+    val footer_y: i32 = h - 28
+    val is_maximized = pane_mode == "maximized"
+    val sidebar_w: i32 = if is_maximized: 0 elif w >= 900: 276 else: 228
+    val card_x: i32 = sidebar_w + 14
+    val card_w: i32 = (w - sidebar_w) - 28
+    val comp_h: i32 = 68
+    val comp_y: i32 = footer_y - comp_h
+    val btn_w: i32 = 82
+    val inp_x: i32 = card_x
+    val inp_w: i32 = card_w - btn_w - 10
+    val inp_y: i32 = comp_y + 8
+    val inp_h: i32 = 52
+    (inp_x as i64, inp_y as i64, inp_w as i64, inp_h as i64)
 
 struct CsGuiFrame:
     pixels: [u32]
@@ -43,11 +68,12 @@ struct CsGuiFrame:
 fn _cs_fit_text(s: text, max_chars: i64) -> text:
     if max_chars <= 0:
         return ""
-    if s.len() <= max_chars:
+    val buf = StudioTextBuffer.create(s)
+    if buf.codepoint_len() <= max_chars:
         return s
     if max_chars <= 3:
-        return s[0:max_chars]
-    s[0:max_chars - 3] + "..."
+        return buf.slice_cp(0, max_chars)
+    buf.slice_cp(0, max_chars - 3) + "..."
 
 fn _cs_gui_is_pinned(pins: [text], id: text) -> bool:
     for p in pins:
@@ -127,10 +153,18 @@ fn _cs_agent_usage_line(a: CsAgent) -> text:
         return "cpu -  rss " + a.rss_mb.to_text() + "MB"
     "cpu " + a.cpu_pct.to_text() + "%  rss " + a.rss_mb.to_text() + "MB"
 
-fn cs_render_gui_frame(d: CsDashboard, width: i32, height: i32, backend: text, remote_title: text = "") -> CsGuiFrame:
+fn cs_render_gui_frame_with_composer(
+    d: CsDashboard,
+    composer: StudioTextAreaState,
+    width: i32,
+    height: i32,
+    backend: text,
+    mfonts: StudioMultiScriptFonts,
+    remote_title: text = ""
+) -> (CsGuiFrame, StudioTextAreaState):
     val w = if width < 640: 640 else: width
     val h = if height < 420: 420 else: height
-    var eng = CsGuiSurface.create(w, h, backend)
+    var eng = CsGuiSurface.create_with_fonts(w, h, backend, mfonts)
 
     val bg_root = rgb(11, 16, 32)
     val bg_sidebar = rgb(17, 24, 39)
@@ -253,7 +287,7 @@ fn cs_render_gui_frame(d: CsDashboard, width: i32, height: i32, backend: text, r
     # Right workspace geometry
     val main_x: i32 = sidebar_w
     val main_w: i32 = w - sidebar_w
-    val comp_h: i32 = 54
+    val comp_h: i32 = 68
     val comp_y: i32 = footer_y - comp_h
     val prev_h: i32 = if is_maximized: 0 elif is_minimized: (comp_y - body_y - 68) else: 104
     val prev_y: i32 = comp_y - prev_h
@@ -355,26 +389,33 @@ fn cs_render_gui_frame(d: CsDashboard, width: i32, height: i32, backend: text, r
             eng.clear_clip()
             pi = pi + 1
 
-    # Bottom composer box (preserves exact hit-test rects for composer_input and send_button)
+    # Bottom composer box (multi-line wrapped StudioTextAreaState + selection + caret + IME preedit)
     eng.draw_rect_filled(main_x, comp_y, main_w, comp_h, bg_sidebar)
     eng.draw_rect_filled(main_x, comp_y, main_w, 1, border_col)
     val btn_w: i32 = 82
     val inp_x: i32 = card_x
     val inp_w: i32 = card_w - btn_w - 10
-    val inp_y: i32 = comp_y + 10
-    val inp_h: i32 = 34
+    val inp_y: i32 = comp_y + 8
+    val inp_h: i32 = 52
     eng.draw_rounded_rect(inp_x, inp_y, inp_w, inp_h, 6, bg_input)
-    eng.draw_rounded_rect_outline(inp_x, inp_y, inp_w, inp_h, 6, accent_blue, 1)
+    val inp_border = if composer.focused: accent_blue else: border_col
+    val inp_thick: i32 = if composer.focused: 2 else: 1
+    eng.draw_rounded_rect_outline(inp_x, inp_y, inp_w, inp_h, 6, inp_border, inp_thick)
     eng.draw_top_specular(inp_x, inp_y, inp_w, 6)
-    val prompt_txt = if d.input != "": d.input else: "Message " + sel_agent_name + " or enter /command..."
-    val prompt_col = if d.input != "": txt_main else: txt_muted
-    val is_slash_cmd = d.input.trim().starts_with("/")
-    eng.set_clip(inp_x + 8, inp_y + 4, inp_w - 16, inp_h - 8)
-    if is_slash_cmd:
-        eng.draw_mono_in_box(inp_x + 10, inp_y, inp_h, _cs_fit_text(prompt_txt, 56), prompt_col, 13)
-    else:
-        eng.draw_text_in_box(inp_x + 10, inp_y, inp_h, _cs_fit_text(prompt_txt, 56), prompt_col, 13)
-    eng.clear_clip()
+
+    var draw_area = composer
+    if draw_area.text != d.input and draw_area.ime_preedit == "":
+        draw_area.set_text(d.input)
+    if draw_area.placeholder == "":
+        draw_area.placeholder = "Message " + sel_agent_name + " or enter /command..."
+    val sel_col = rgba(96, 165, 250, 96)
+    val updated_area = eng.draw_text_area(
+        draw_area,
+        inp_x as i64, inp_y as i64, inp_w as i64, inp_h as i64,
+        CS_GUI_COMP_PAD_X, CS_GUI_COMP_PAD_Y,
+        CS_GUI_COMP_FONT_PX, CS_GUI_COMP_LINE_H,
+        txt_main, txt_muted, sel_col, accent_blue
+    )
 
     val btn_x: i32 = inp_x + inp_w + 10
     eng.draw_rounded_rect(btn_x, inp_y, btn_w, inp_h, 6, primary_btn)
@@ -384,11 +425,11 @@ fn cs_render_gui_frame(d: CsDashboard, width: i32, height: i32, backend: text, r
 
     # Global footer text
     val mode_label = if is_maximized: "Maximized" elif is_minimized: "Minimized" else: "Workbench"
-    val footer_msg = "Caret Suite GUI  |  Selected: " + _cs_fit_text(sel_agent_name, 20) + "  |  Layout: " + mode_label + "  |  F1-4 Tab F9 F11 Esc"
+    val footer_msg = "Caret Suite GUI  |  Selected: " + _cs_fit_text(sel_agent_name, 20) + "  |  Layout: " + mode_label + "  |  Shift+Enter Newline  F1-4 F9 F11 Esc"
     eng.draw_text_in_box(14, footer_y, footer_h, footer_msg, txt_muted, 11)
 
     val fin = eng.finish()
-    CsGuiFrame(
+    val frame = CsGuiFrame(
         pixels: fin.pixels,
         width: w,
         height: h,
@@ -400,6 +441,13 @@ fn cs_render_gui_frame(d: CsDashboard, width: i32, height: i32, backend: text, r
         agent_count: d.agents.len(),
         selected_agent: sel_agent_name
     )
+    (frame, updated_area)
+
+fn cs_render_gui_frame(d: CsDashboard, width: i32, height: i32, backend: text, remote_title: text = "") -> CsGuiFrame:
+    var ta = StudioTextAreaState.create(d.input, "", true)
+    ta.focused = true
+    val mfonts = studio_resolve_multiscript_fonts()
+    cs_render_gui_frame_with_composer(d, ta, width, height, backend, mfonts, remote_title).0
 
 fn cs_render_gui_a2ui_html(host: CaretA2uiHost, d: CsDashboard, width: i64, height: i64) -> Result<text, text>:
     val w = if width <= 0: 960 else: width
@@ -653,4 +701,4 @@ fn cs_handle_gui_a2ui_event(
     store.sessions[idx] = host
     Ok((d, out.summary))
 
-export CsGuiFrame, cs_status_badge_fill, cs_status_badge_border, cs_render_gui_html, cs_render_gui_frame, cs_resolve_ui_mode, cs_dashboard_session_views, cs_render_gui_a2ui_html, cs_handle_gui_a2ui_event
+export CsGuiFrame, _cs_fit_text, cs_status_badge_fill, cs_status_badge_border, cs_render_gui_html, cs_render_gui_frame, cs_render_gui_frame_with_composer, cs_gui_composer_rect, CS_GUI_COMP_PAD_X, CS_GUI_COMP_PAD_Y, CS_GUI_COMP_FONT_PX, CS_GUI_COMP_LINE_H, cs_resolve_ui_mode, cs_dashboard_session_views, cs_render_gui_a2ui_html, cs_handle_gui_a2ui_event
