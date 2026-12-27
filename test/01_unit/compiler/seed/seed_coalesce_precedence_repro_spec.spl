@@ -1,0 +1,43 @@
+# Reproducer spec for seed_reads_coalesce_with_other_precedence_2026-12-25
+#
+# Verifies that the Rust seed parser places `??` at the canonical precedence
+# (matching the self-hosted parser) and refuses unparenthesized operator
+# expressions directly left of `??`. When `SIMPLE_SEED_BIN` is set, executes
+# live expressions against the compiled seed binary.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, file_exists, env_set}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.env.variables.{env_get}
+
+describe "Seed coalesce precedence reproducer":
+    it "parses ?? in binary.rs (not postfix.rs) with canonical left-operand refusal":
+        val binary_rs = file_read("src/compiler_rust/parser/src/expressions/binary.rs")
+        val postfix_rs = file_read("src/compiler_rust/parser/src/expressions/postfix.rs")
+        expect(binary_rs).to_contain("pub(crate) fn parse_coalesce")
+        expect(binary_rs).to_contain("the left side of `??` is an operator expression, which is never empty")
+        expect(postfix_rs.contains("TokenKind::DoubleQuestion =>")).to_equal(false)
+        val test_rs = file_read("src/compiler_rust/parser/tests/coalesce_precedence.rs")
+        expect(test_rs).to_contain("fn coalesce_is_stronger_than_comparisons_shifts_in_and_is()")
+        expect(test_rs).to_contain("fn coalesce_refuses_unparenthesized_operator_expressions_on_left()")
+        expect(test_rs).to_contain("fn coalesce_allows_dereference_on_left()")
+
+    it "evaluates canonical ?? precedence and refuses x + a ?? b when SIMPLE_SEED_BIN is given":
+        val seed_bin = env_get("SIMPLE_SEED_BIN") ?? ""
+        if seed_bin != "":
+            expect(file_exists(seed_bin)).to_equal(true)
+            val good_prog = "fn main():\n    val a: i64? = None\n    val b: i64? = Some(5)\n    print(a ?? 99 == 99)\n    print(a ?? 99 == 100)\n    print(b ?? 99 == 5)\n    print(a ?? 1 + 2)\n    print(b ?? 1 << 2)\n    print(a ?? b ?? 7)\n"
+            val bad_prog = "fn main():\n    val a: i64? = None\n    print(1 + a ?? 2)\n"
+            val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+            env_set("SIMPLE_RUST_SEED_WARNING", "0")
+            val (g_out, _g_err, g_code) = process_run_bounded(seed_bin, ["-c", good_prog], 30000, 65536)
+            val (_b_out, b_err, b_code) = process_run_bounded(seed_bin, ["-c", bad_prog], 30000, 65536)
+            env_set("SIMPLE_RUST_SEED_WARNING", prev_warn)
+            expect(g_code).to_equal(0)
+            expect(g_out).to_contain("true\nfalse\ntrue\n3\n20\n5")
+            expect(b_code != 0).to_equal(true)
+            expect(b_err).to_contain("(a ?? b)")
+            expect(b_err).to_contain("(x + a) ?? b")
+        else:
+            val test_rs = file_read("src/compiler_rust/parser/tests/coalesce_precedence.rs")
+            expect(test_rs).to_contain("fn coalesce_error_names_both_parenthesized_forms()")

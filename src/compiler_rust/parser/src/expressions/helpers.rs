@@ -184,12 +184,24 @@ impl<'a> Parser<'a> {
         result
     }
 
-    /// Parse an if/elif expression (shared logic)
+    /// Parse an if/elif expression (expression position: `skip` is not accepted
+    /// as a standalone no-op statement because the expression must yield a value).
     pub(crate) fn parse_if_expr(&mut self) -> Result<Expr, ParseError> {
-        self.in_if_scope(Self::parse_if_expr_inner)
+        self.parse_if_expr_with_skip_stmt(false)
     }
 
-    fn parse_if_expr_inner(&mut self) -> Result<Expr, ParseError> {
+    /// Parse an `elif`/`else if` continuation reached from statement-position
+    /// `parse_if` after an inline expression then-branch: here `skip` (when
+    /// unbound) is a legal no-op statement in `elif b: skip` and `else: skip`.
+    pub(crate) fn parse_if_expr_in_stmt(&mut self) -> Result<Expr, ParseError> {
+        self.parse_if_expr_with_skip_stmt(true)
+    }
+
+    fn parse_if_expr_with_skip_stmt(&mut self, allow_skip_stmt: bool) -> Result<Expr, ParseError> {
+        self.in_if_scope(|p| p.parse_if_expr_inner(allow_skip_stmt))
+    }
+
+    fn parse_if_expr_inner(&mut self, allow_skip_stmt: bool) -> Result<Expr, ParseError> {
         // Temporarily disable brace postfix to prevent { body } from being consumed as method call
         let old_no_brace = self.no_brace_postfix;
         self.no_brace_postfix = true;
@@ -318,9 +330,15 @@ impl<'a> Parser<'a> {
 
                 Expr::DoBlock(statements)
             } // close else for empty-then-branch check
-        } else if self.check(&TokenKind::Return) || self.check(&TokenKind::Break) || self.check(&TokenKind::Continue) {
-            // Diverging statement in then branch: `if cond: return val`
+        } else if self.check(&TokenKind::Return)
+            || self.check(&TokenKind::Break)
+            || self.check(&TokenKind::Continue)
+            || (allow_skip_stmt && self.check(&TokenKind::Skip) && !self.skip_is_name)
+        {
+            // Diverging statement (or no-op `skip` in statement-position elif):
+            // `if cond: return val`, `elif cond: skip`
             let stmt = self.parse_without_cast_else(|p| p.parse_item())?;
+            self.reconcile_inline_body_deferred_dedents();
             Expr::DoBlock(vec![stmt])
         } else {
             // Inline form: parse as expression. A trailing `as T` must not
@@ -365,14 +383,14 @@ impl<'a> Parser<'a> {
 
         let else_branch = if self.check(&TokenKind::Elif) {
             self.next_if_arm();
-            Some(Box::new(self.parse_if_expr()?))
+            Some(Box::new(self.parse_if_expr_with_skip_stmt(allow_skip_stmt)?))
         } else if self.check(&TokenKind::Else) {
             self.next_if_arm();
             // Support both 'else if' and 'else:' syntax (matching statement parser)
             if self.check(&TokenKind::If) {
                 // This is 'else if', treat it as elif
                 self.advance(); // consume 'if'
-                Some(Box::new(self.parse_if_expr()?))
+                Some(Box::new(self.parse_if_expr_with_skip_stmt(allow_skip_stmt)?))
             } else if self.check(&TokenKind::LBrace) {
                 // Curly brace form: else { body }
                 Some(Box::new(self.parse_brace_block_expr()?))
@@ -415,9 +433,12 @@ impl<'a> Parser<'a> {
                 } else if self.check(&TokenKind::Return)
                     || self.check(&TokenKind::Break)
                     || self.check(&TokenKind::Continue)
+                    || (allow_skip_stmt && self.check(&TokenKind::Skip) && !self.skip_is_name)
                 {
-                    // Diverging statement in else branch: `else: return nil`
+                    // Diverging statement (or no-op `skip` in statement-position else):
+                    // `else: return nil`, `else: skip`
                     let stmt = self.parse_item()?;
+                    self.reconcile_inline_body_deferred_dedents();
                     Expr::DoBlock(vec![stmt])
                 } else {
                     // Inline form: parse as expression

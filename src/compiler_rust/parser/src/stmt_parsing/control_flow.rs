@@ -318,19 +318,19 @@ impl<'a> Parser<'a> {
                 }));
             }
 
-            // Parse elif/else branches as expressions
+            // Parse elif/else branches (statement position: unbound `skip` is a no-op statement)
             let else_branch = if self.check(&TokenKind::Elif) {
                 self.next_if_arm();
                 // Continue through the shared expression parser so every
                 // nested branch accepts the same inline-or-block grammar.
-                let elif_expr = self.parse_if_expr()?;
+                let elif_expr = self.parse_if_expr_in_stmt()?;
                 Some(Box::new(elif_expr))
             } else if self.check(&TokenKind::Else) {
                 self.next_if_arm();
                 if self.check(&TokenKind::If) {
                     // else if -> treat as elif
                     self.advance();
-                    let elif_expr = self.parse_if_expr()?;
+                    let elif_expr = self.parse_if_expr_in_stmt()?;
                     Some(Box::new(elif_expr))
                 } else {
                     self.expect(&TokenKind::Colon)?;

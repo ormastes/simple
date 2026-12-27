@@ -196,11 +196,27 @@ impl<'a> Parser<'a> {
         DoublePipe => BinOp::Or,
         OrSuspend => BinOp::OrSuspend,
     );
-    parse_binary_multi!(parse_and, parse_equality,
+    parse_binary_multi!(parse_and, parse_not,
         And => BinOp::And,
         DoubleAmp => BinOp::And,
         AndSuspend => BinOp::AndSuspend,
     );
+
+    // Keyword `not` binds looser than comparisons and `??`, and tighter than `and`
+    // (matching the self-hosted parser: `not a ?? b` is `not (a ?? b)` and
+    // `not a and b` is `(not a) and b`). `TokenKind::Not` also stays in
+    // `parse_unary` so operand positions like `a == not b` and `a ?? not b` work.
+    pub(crate) fn parse_not(&mut self) -> Result<Expr, ParseError> {
+        if self.check(&TokenKind::Not) {
+            self.advance();
+            let operand = self.parse_not()?;
+            return Ok(Expr::Unary {
+                op: UnaryOp::Not,
+                operand: Box::new(operand),
+            });
+        }
+        self.parse_equality()
+    }
     // Bitwise OR: `|`. Hand-written instead of parse_binary_single! (task #184):
     // grid literals reuse `|` as the row/cell delimiter (`grid:\n    | 1 | 2 |`).
     // While parsing a grid row's cell expression (`grid_row_depth > 0`, set by
@@ -249,7 +265,7 @@ impl<'a> Parser<'a> {
         Ok(left)
     }
     parse_binary_single!(parse_bitwise_xor, parse_bitwise_and, Xor, BinOp::BitXor);
-    parse_binary_single!(parse_bitwise_and, parse_shift, Ampersand, BinOp::BitAnd);
+    parse_binary_single!(parse_bitwise_and, parse_matmul, Ampersand, BinOp::BitAnd);
 
     /// Step over a line break when the next meaningful token is a leading
     /// COMPARISON/EQUALITY-family operator (`a\n== b` or `a\n    == b`).
@@ -336,7 +352,7 @@ impl<'a> Parser<'a> {
 
     /// Parse comparisons with chaining support: a < b < c becomes (a < b) and (b < c)
     pub(crate) fn parse_comparison(&mut self) -> Result<Expr, ParseError> {
-        let left = self.parse_range()?;
+        let left = self.parse_shift()?;
 
         // Case 2: leading-operator line continuation (`a\n    < b`). This must
         // run BEFORE the "is there a comparison at all?" probe below —
@@ -378,7 +394,7 @@ impl<'a> Parser<'a> {
             // support comparison chaining `a < b < c`) and so never inherited
             // `parse_binary_single!`'s continuation handling.
             self.binary_indent_count += self.skip_newlines_and_indents_for_method_chain();
-            let right = self.parse_range()?;
+            let right = self.parse_shift()?;
 
             comparisons.push(Expr::Binary {
                 op,
@@ -405,6 +421,88 @@ impl<'a> Parser<'a> {
         }
 
         Ok(result)
+    }
+
+    // Bitwise shift operators: << (left) and >> (right).
+    // Placed below `??` to match the self-hosted parser rule:
+    // `??` is stronger than comparisons, shifts, `in`, `is`, `and`, `or`, `|>`.
+    parse_binary_multi!(parse_shift, parse_coalesce,
+        ShiftLeft => BinOp::ShiftLeft,
+        ShiftRight => BinOp::ShiftRight,
+    );
+
+    /// Null coalescing (`??`), right-associative.
+    ///
+    /// Precedence (matching the self-hosted parser): weaker than arithmetic,
+    /// bit operators and ranges; stronger than comparisons, shifts, `in`, `is`,
+    /// `not`, `and`, `or` and `|>`.
+    ///
+    /// An unparenthesized operator expression directly left of `??` is refused
+    /// (`x + a ?? b`), except unary dereference (`*p ?? b` = `(*p) ?? b`) which
+    /// can yield an optional.
+    pub(crate) fn parse_coalesce(&mut self) -> Result<Expr, ParseError> {
+        let left_start = self.current.span.start;
+        let left = self.parse_range()?;
+        let left_end = self.previous.span.end;
+
+        let has_coalesce = if self.check(&TokenKind::DoubleQuestion) {
+            // Do not continue an expression from a dedented line
+            // (e.g. `if c:\n    a\nelse:\n    b\n?? d`).
+            !matches!(self.previous.kind, TokenKind::Dedent)
+        } else if matches!(self.current.kind, TokenKind::Newline | TokenKind::Indent)
+            && self.peek_through_newlines_and_indents_is(&TokenKind::DoubleQuestion)
+        {
+            self.binary_indent_count += self.skip_newlines_and_indents_for_method_chain();
+            true
+        } else {
+            false
+        };
+
+        if !has_coalesce {
+            return Ok(left);
+        }
+
+        let op_span = self.current.span;
+        let left_is_paren = self.last_paren_span == Some((left_start, left_end));
+        if !left_is_paren {
+            let is_operator_result = match &left {
+                Expr::Binary { .. } | Expr::Range { .. } => true,
+                Expr::Unary { op, .. } => !matches!(op, UnaryOp::Deref),
+                _ => false,
+            };
+            if is_operator_result {
+                return Err(ParseError::syntax_error_with_span(
+                    "the left side of `??` is an operator expression, which is never empty: write `x + (a ?? b)` or `(x + a) ?? b`",
+                    op_span,
+                ));
+            }
+        }
+
+        self.advance(); // consume '??'
+        self.binary_indent_count += self.skip_newlines_and_indents_for_method_chain();
+
+        // Preserve diverging `return` fallback: `val p = g(x) ??\n    return Err("missing")`
+        if self.check(&TokenKind::Return) {
+            self.advance();
+            let default = if self.check(&TokenKind::Newline)
+                || self.check(&TokenKind::Dedent)
+                || self.check(&TokenKind::Eof)
+            {
+                Expr::Tuple(vec![])
+            } else {
+                self.parse_pipe()?
+            };
+            return Ok(Expr::UnwrapOrReturn {
+                expr: Box::new(left),
+                default: Box::new(default),
+            });
+        }
+
+        let default = self.parse_coalesce()?;
+        Ok(Expr::Coalesce {
+            expr: Box::new(left),
+            default: Box::new(default),
+        })
     }
 
     /// Parse range expressions: a..b (exclusive), a..=b (inclusive), a.. (suffix), ..b (prefix), or .. (full)
@@ -488,12 +586,6 @@ impl<'a> Parser<'a> {
                 | TokenKind::Eof
         )
     }
-
-    // Bitwise shift operators: << (left) and >> (right)
-    parse_binary_multi!(parse_shift, parse_matmul,
-        ShiftLeft => BinOp::ShiftLeft,
-        ShiftRight => BinOp::ShiftRight,
-    );
 
     // Simple Math: Matrix multiplication @ operator (#1930-#1939)
     // Precedence: between shift and term (same level as factor: *, /, %, //)
