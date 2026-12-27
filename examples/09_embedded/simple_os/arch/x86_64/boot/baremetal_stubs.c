@@ -15805,6 +15805,15 @@ static uint64_t _user_heap_end  = 0;
  * called only by the exec smoke. */
 static int _bare_exec_mode = 0;
 static int _bare_exec_halt_on_exit = 0;
+static int _bare_spawn_depth;
+
+static void _user_heap_clear(void) {
+    if (_bare_spawn_depth == 0) {
+        _user_heap_base = 0;
+        _user_heap_cur  = 0;
+        _user_heap_end  = 0;
+    }
+}
 
 /* Scheduler-owned ring-3 execution token.  The address-space id is the
  * generation: it is monotonic for every freshly-created user address space.
@@ -15867,6 +15876,7 @@ int64_t rt_x86_exec_token_cancel(uint64_t task, uint64_t generation,
         return 0;
     _x86_exec_token_active = 0;
     _bare_exec_mode = 0;
+    _user_heap_clear();
     return 1;
 }
 
@@ -15921,6 +15931,7 @@ static void _x86_exec_token_complete_result(int64_t rc) {
     _x86_exec_result_valid = 1;
     _x86_exec_token_active = 0;
     _bare_exec_mode = 0;
+    _user_heap_clear();
 }
 
 /* Weak: defined next to rt_x86_enter_user_first in enter_user_first.s, which the
@@ -16468,6 +16479,7 @@ static int _bare_exec_handle(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2
                      * the source). args: a0=addr a1=len a2=prot a3=flags
                      * a4=fd a5=off. fd in the bare table => copy file bytes. */
             struct bare_file *mf = _bare_fd_lookup(a4);
+            if (!mf && _user_heap_base == 0) return 0; /* fall through to per-program page table */
             if (mf && mf->no_read) { *out = -13; return 1; }  /* -EACCES */
             uint64_t p = _user_heap_bump(a1);
             if (p == 0) { *out = -12; return 1; }
@@ -16484,13 +16496,27 @@ static int _bare_exec_handle(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2
             }
             *out = (int64_t)p; return 1;
         }
-        case 11:  *out = 0; return 1;   /* munmap */
-        case 12:  *out = 0; return 1;   /* mprotect */
+        case 11:
+            if (_user_heap_base == 0) return 0; /* fall through to per-program page table */
+            *out = 0; return 1;   /* munmap */
+        case 12:
+            if (_user_heap_base == 0) return 0; /* fall through to per-program page table */
+            *out = 0; return 1;   /* mprotect */
         case 15:  /* brk */
+            if (_user_heap_base == 0) return 0; /* fall through to per-program page table */
             if (a0 == 0) { *out = (int64_t)(_user_heap_cur ? _user_heap_cur : _user_heap_base); }
             else if (a0 >= _user_heap_base && a0 <= _user_heap_end) { _user_heap_cur = a0; *out = (int64_t)a0; }
             else { *out = (int64_t)_user_heap_cur; }
             return 1;
+        case 103:
+        case 104:
+            if (_user_heap_base == 0) return 0; /* fall through to per-program page table */
+            serial_puts("[sc] ENOSYS n=");
+            serial_put_dec((int64_t)num);
+            serial_puts(" a0=");
+            serial_put_hex(a0);
+            serial_puts("\r\n");
+            *out = -38; return 1;
         case 30: {  /* open(path, path_len, flags, mode) -> fd. O_CREAT|O_WRONLY
                      * (0x40|0x1) => RAM output; else load from FAT32 into RAM. */
             char raw[256], path[BARE_PATH_CAP];
