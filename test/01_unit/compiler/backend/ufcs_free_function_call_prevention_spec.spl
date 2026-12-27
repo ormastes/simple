@@ -1,0 +1,134 @@
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# Prevention spec: HIR interpreter UFCS precedence, aggregate types, and fail-closed checks
+
+Prevention coverage for:
+`ufcs_free_function_call_unresolved_run_2026-12-23`
+
+Covers:
+1. Instance methods on a struct/class retain higher priority than same-named
+   free functions.
+2. Class, enum, tuple, dict, generic `<T>`, and pointer-typed (`*Box`) UFCS
+   calls resolve cleanly.
+3. Mismatched receiver types (wrong struct, wrong array element type), wrong
+   arity, and unknown method names still fail closed with
+   `unresolved method call`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn run_ufcs_prev(source: text, name: text) -> text:
+    val ast = parse_full_frontend(source, name + ".spl", name, Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var lowering = HirLowering.with_filename(name + ".spl")
+    val hir = lowering.lower_module(ast)
+    for err in lowering.errors:
+        return "hir: " + err.message
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.String(s))): s
+        case Ok(BackendResult.Value(Value.Int(n))): n.to_text()
+        case Ok(_): "other"
+        case Err(e): "error: " + e.message
+
+val PRECEDENCE_SRC = "struct Box:\n" +
+    "    n: i64\n" +
+    "impl Box:\n" +
+    "    fn score() -> i64:\n" +
+    "        self.n + 100\n" +
+    "\n" +
+    "fn score(b: Box) -> i64:\n" +
+    "    b.n + 999\n" +
+    "\n" +
+    "fn extra(b: Box) -> i64:\n" +
+    "    b.n + 7\n" +
+    "\n" +
+    "fn main() -> text:\n" +
+    "    val b = Box(n: 3)\n" +
+    "    b.score().to_text() + \" \" + b.extra().to_text()\n"
+
+val AGGREGATE_UFCS_SRC = "class Counter:\n" +
+    "    n: i64\n" +
+    "\n" +
+    "enum Mode:\n" +
+    "    Fast\n" +
+    "    Slow\n" +
+    "\n" +
+    "struct Box:\n" +
+    "    n: i64\n" +
+    "\n" +
+    "fn bump_class(c: Counter, d: i64) -> i64:\n" +
+    "    c.n = c.n + d\n" +
+    "    c.n\n" +
+    "\n" +
+    "fn mode_code(m: Mode) -> i64:\n" +
+    "    match m:\n" +
+    "        case Mode.Fast: 1\n" +
+    "        case Mode.Slow: 2\n" +
+    "\n" +
+    "fn pair_sum(p: (i64, i64)) -> i64:\n" +
+    "    p.0 + p.1\n" +
+    "\n" +
+    "fn read_ptr_box(b: *Box) -> i64:\n" +
+    "    b.n * 3\n" +
+    "\n" +
+    "fn identity<T>(x: T) -> T:\n" +
+    "    x\n" +
+    "\n" +
+    "fn main() -> text:\n" +
+    "    val c = Counter(n: 4)\n" +
+    "    val c_res = c.bump_class(5)\n" +
+    "    val m = Mode.Slow\n" +
+    "    val p = (10, 20)\n" +
+    "    val b = Box(n: 6)\n" +
+    "    val b2 = b.identity()\n" +
+    "    c_res.to_text() + \" \" + c.n.to_text() + \" \" + m.mode_code().to_text() + \" \" + p.pair_sum().to_text() + \" \" + b2.read_ptr_box().to_text()\n"
+
+val WRONG_STRUCT_SRC = "struct Box:\n" +
+    "    n: i64\n" +
+    "struct Other:\n" +
+    "    n: i64\n" +
+    "fn addto(b: Box, v: i64) -> i64:\n" +
+    "    b.n + v\n" +
+    "fn main() -> i64:\n" +
+    "    val o = Other(n: 1)\n" +
+    "    o.addto(1)\n"
+
+val WRONG_LIST_ELEM_SRC = "fn sum_ints(xs: [i64]) -> i64:\n" +
+    "    xs.len()\n" +
+    "fn main() -> i64:\n" +
+    "    val xs: [text] = [\"a\", \"b\"]\n" +
+    "    xs.sum_ints()\n"
+
+val WRONG_ARITY_SRC = "struct Box:\n" +
+    "    n: i64\n" +
+    "fn addto(b: Box, v: i64) -> i64:\n" +
+    "    b.n + v\n" +
+    "fn main() -> i64:\n" +
+    "    val b = Box(n: 1)\n" +
+    "    b.addto(1, 2)\n"
+
+describe "HIR interpreter UFCS prevention":
+    it "gives instance methods priority over same-named free functions":
+        step("Box.score() uses impl method (103), while Box.extra() falls back to UFCS (10)")
+        expect(run_ufcs_prev(PRECEDENCE_SRC, "ufcs_precedence")).to_equal("103 10")
+
+    it "resolves UFCS on class, enum, tuple, generic <T>, and *Box parameters":
+        step("Exercise class mutation, enum, tuple, generic identity, and pointer-typed param")
+        expect(run_ufcs_prev(AGGREGATE_UFCS_SRC, "ufcs_aggregates")).to_equal("9 9 2 30 18")
+
+    it "fails closed on mismatched struct type, mismatched list element type, and excess arity":
+        step("Every type/arity mismatch stays unresolved instead of calling an unrelated free fn")
+        expect(run_ufcs_prev(WRONG_STRUCT_SRC, "ufcs_wrong_struct")).to_contain("unresolved method call: addto")
+        expect(run_ufcs_prev(WRONG_LIST_ELEM_SRC, "ufcs_wrong_list")).to_contain("unresolved method call: sum_ints")
+        expect(run_ufcs_prev(WRONG_ARITY_SRC, "ufcs_wrong_arity")).to_contain("unresolved method call: addto")

@@ -1,0 +1,222 @@
+# @cover src/compiler/35.semantics/resolve.spl
+# @cover src/compiler/35.semantics/resolve_strategies.spl
+# @cover src/compiler/20.hir/hir_lowering/_Items/module_declarations_bootstrap.spl
+# @req REQ-SSPEC-COMPILER
+"""
+# Pointer receiver (*C) method resolution and me-method symbol mutability
+
+Reproducer spec for:
+`native_method_call_through_pointer_param_unresolved_2026-12-24`
+
+Verifies:
+1. `test/fixtures/compiler/pointer_receiver/method_call.spl` resolves `c.grow()`
+   and `c.get()` on `c: *C` to `MethodResolution.InstanceMethod` with zero
+   resolution errors and lowers through MIR with zero errors.
+2. `HirLowering` records `HirSymbol.is_mutable = true` for `me` methods and
+   `false` for `fn` methods without manual flag overrides.
+3. The native LLVM IR + clang pipeline builds and runs a `*C` method call
+   program producing the exact same result (`22` = `use_c(c) * 10 + c.n`).
+4. A `me` method called through a shared `*File` resource triggers invariant 7's
+   fatal MIR diagnostic end-to-end from parsed Simple source without hand-built
+   symbol flags, while a non-`me` method through `*File` lowers cleanly.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_read, file_write, dir_create_all, cwd_process, process_run_timeout, host_os}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.resource_registry.{resource_registry_reset, resource_registry_declare}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_definitions.{HirBlock, HirExpr, HirExprKind, HirStmtKind}
+use compiler.hir.hir_types.{HirModule, MethodResolution}
+use compiler.semantics.resolve.{resolve_methods, resolve_methods_module_owner}
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir_opt.mod.{optimize_module, OptLevel}
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.backend.llvm_capability.{find_clang_portable}
+
+fn lower_and_resolve(src: text, name: text) -> (HirModule, [text]):
+    val parsed = parse_full_frontend(src, name + ".spl", name, Logger(level: 0))
+    var errs: [text] = []
+    if parser_has_errors():
+        for pe in parser_get_errors():
+            errs.push("parse: " + pe)
+    var lowering = HirLowering.with_filename(name + ".spl")
+    val hir = lowering.lower_module(parsed)
+    for he in lowering.errors:
+        errs.push("hir: " + he.message)
+    val (_, resolve_errors) = resolve_methods(hir)
+    val resolved: HirModule = resolve_methods_module_owner ?? hir
+    for re in resolve_errors:
+        errs.push("resolve: " + re.message)
+    (resolved, errs)
+
+fn find_method_resolution_tag(block: HirBlock, target_method: text) -> text:
+    for stmt in block.stmts:
+        match stmt.kind:
+            case HirStmtKind.Expr(e):
+                val got = find_method_in_expr(e, target_method)
+                if got != "absent":
+                    return got
+            case HirStmtKind.Let(_, _, init):
+                val got = find_method_in_expr(init, target_method)
+                if got != "absent":
+                    return got
+            case _: ()
+    if block.has:
+        val got = find_method_in_expr(block.value, target_method)
+        if got != "absent":
+            return got
+    "absent"
+
+fn find_method_in_expr(e: HirExpr, target_method: text) -> text:
+    if e == nil:
+        return "absent"
+    match e.kind:
+        case HirExprKind.MethodCall(_, m, _, res):
+            if m == target_method:
+                return match res:
+                    case MethodResolution.InstanceMethod(_, _): "instance"
+                    case MethodResolution.TraitMethod(_, _): "trait"
+                    case MethodResolution.FreeFunction(_): "ufcs"
+                    case MethodResolution.StaticMethod(_, _): "static"
+                    case MethodResolution.Unresolved: "unresolved"
+                    case _: "other"
+            "absent"
+        case _: "absent"
+
+fn native_run_ptr_receiver(src: text, name: text, run_resolve: bool) -> text:
+    val parsed = parse_full_frontend(src, name + ".spl", name, Logger(level: 0))
+    if parser_has_errors():
+        return "parse: " + parser_get_errors().join("; ")
+    var lowering = HirLowering.with_filename(name + ".spl")
+    var hir = lowering.lower_module(parsed)
+    if lowering.errors.len() > 0:
+        return "hir: " + lowering.errors[0].message
+    if run_resolve:
+        val (_, resolve_errors) = resolve_methods(hir)
+        if resolve_errors.len() > 0:
+            return "resolve: " + resolve_errors[0].message
+        hir = resolve_methods_module_owner ?? hir
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val mir = optimize_module(mir_lowering.lower_module(hir), OptLevel.NoOpt)
+    if mir_lowering.errors.len() > 0:
+        return "mir: " + mir_lowering.errors[0].message
+    var llvm = MirToLlvm.create(name, CodegenTarget.Host, None)
+    val ir = llvm.translate_module(mir)
+    if llvm.codegen_errors.len() > 0:
+        return "llvm: " + llvm.codegen_errors[0]
+    val dir = cwd_process() + "/build/test/pointer_receiver_method"
+    expect(dir_create_all(dir)).to_equal(true)
+    val base = dir + "/" + name
+    val entry = "#include <stdio.h>\n#include <stdlib.h>\nvoid *rt_alloc(long long sz) \{ return calloc(1, (size_t)sz); \}\n" +
+        "extern long long answer(void) __asm__(\"" + name + ".answer\");\n" +
+        "int main(void) \{ printf(\"%lld\", answer()); return 0; \}\n"
+    expect(file_write(base + ".ll", ir)).to_equal(true)
+    expect(file_write(base + ".c", entry)).to_equal(true)
+    val clang = find_clang_portable()
+    if clang == "":
+        return "no_clang"
+    val (_, cerr, crc) = process_run_timeout(clang, ["-O1", "-Wno-override-module", base + ".ll", base + ".c", "-o", base + ".exe"], 120000)
+    if crc != 0:
+        return "clang: " + cerr
+    val (out, err, rc) = process_run_timeout(base + ".exe", [], 60000)
+    if rc != 0: "exit " + rc.to_text() + err else: out
+
+val NATIVE_PTR_RECEIVER_SRC = "class C:\n" +
+    "    n: i64\n" +
+    "impl C:\n" +
+    "    me grow():\n" +
+    "        self.n = self.n + 1\n" +
+    "    fn get() -> i64:\n" +
+    "        self.n\n" +
+    "\n" +
+    "fn use_c(c: *C) -> i64:\n" +
+    "    c.grow()\n" +
+    "    c.get()\n" +
+    "\n" +
+    "pub fn answer() -> i64:\n" +
+    "    val c = C(n: 1)\n" +
+    "    val r = use_c(c)\n" +
+    "    r * 10 + c.n\n"
+
+val SHARED_RESOURCE_MUT_SRC = "struct File:\n" +
+    "    fd: i64\n" +
+    "impl File:\n" +
+    "    me mutate() -> i64:\n" +
+    "        self.fd = self.fd + 1\n" +
+    "        self.fd\n" +
+    "    fn read_fd() -> i64:\n" +
+    "        self.fd\n" +
+    "\n" +
+    "fn use_shared_mut(a: *File) -> i64:\n" +
+    "    a.mutate()\n"
+
+val SHARED_RESOURCE_READ_SRC = "struct File:\n" +
+    "    fd: i64\n" +
+    "impl File:\n" +
+    "    me mutate() -> i64:\n" +
+    "        self.fd = self.fd + 1\n" +
+    "        self.fd\n" +
+    "    fn read_fd() -> i64:\n" +
+    "        self.fd\n" +
+    "\n" +
+    "fn use_shared_read(a: *File) -> i64:\n" +
+    "    a.read_fd()\n"
+
+describe "pointer receiver (*C) method resolution and me-method mutability":
+    it "resolves c.grow() and c.get() on test/fixtures/compiler/pointer_receiver/method_call.spl and sets HirSymbol.is_mutable":
+        step("Parse, lower, and resolve the exact pointer_receiver fixture")
+        val fixture_src = file_read("test/fixtures/compiler/pointer_receiver/method_call.spl")
+        val (resolved, errs) = lower_and_resolve(fixture_src, "ptr_method_call_fixture")
+        expect(errs.len()).to_equal(0)
+
+        var grow_res = "absent"
+        var get_res = "absent"
+        for f in resolved.functions.values():
+            if f.name == "use_c":
+                grow_res = find_method_resolution_tag(f.body, "grow")
+                get_res = find_method_resolution_tag(f.body, "get")
+        expect(grow_res).to_equal("instance")
+        expect(get_res).to_equal("instance")
+
+        val c_sym = resolved.symbols.lookup("C")
+        expect(c_sym.is_some()).to_equal(true)
+        val grow_sym = resolved.symbols.lookup_method_in_type_raw(c_sym.unwrap().id, "grow")
+        val get_sym = resolved.symbols.lookup_method_in_type_raw(c_sym.unwrap().id, "get")
+        expect(grow_sym.is_some()).to_equal(true)
+        expect(get_sym.is_some()).to_equal(true)
+        expect(resolved.symbols.get_symbol_raw(grow_sym.unwrap().id).unwrap().is_mutable).to_equal(true)
+        expect(resolved.symbols.get_symbol_raw(get_sym.unwrap().id).unwrap().is_mutable).to_equal(false)
+
+        var mir_lowering = MirLowering.new(resolved.symbols)
+        val _ = mir_lowering.lower_module(resolved)
+        expect(mir_lowering.errors.len()).to_equal(0)
+
+    it "builds and runs a *C method call natively via LLVM IR and clang (with and without resolve_methods)":
+        if host_os() == "linux":
+            expect(native_run_ptr_receiver(NATIVE_PTR_RECEIVER_SRC, "ptr_receiver_native_run", true)).to_equal("22")
+            expect(native_run_ptr_receiver(NATIVE_PTR_RECEIVER_SRC, "ptr_receiver_native_direct", false)).to_equal("22")
+
+    it "rejects a me method through a shared *File resource without manual HirSymbol.is_mutable overrides":
+        val (resolved_mut, mut_errs) = lower_and_resolve(SHARED_RESOURCE_MUT_SRC, "shared_res_mut")
+        expect(mut_errs.len()).to_equal(0)
+        resource_registry_reset()
+        resource_registry_declare("File", "prefix=rt_file;handle=i64;invalid=-1;release=rt_file_close;sharing=shared")
+        var mir_mut = MirLowering.new(resolved_mut.symbols)
+        val _ = mir_mut.lower_module(resolved_mut)
+        expect(mir_mut.errors.len() > 0).to_equal(true)
+        expect(mir_mut.errors[0].message).to_contain("shared ('*R') resource receiver")
+
+        val (resolved_rd, rd_errs) = lower_and_resolve(SHARED_RESOURCE_READ_SRC, "shared_res_read")
+        expect(rd_errs.len()).to_equal(0)
+        resource_registry_reset()
+        resource_registry_declare("File", "prefix=rt_file;handle=i64;invalid=-1;release=rt_file_close;sharing=shared")
+        var mir_rd = MirLowering.new(resolved_rd.symbols)
+        val _ = mir_rd.lower_module(resolved_rd)
+        expect(mir_rd.errors.len()).to_equal(0)
+        resource_registry_reset()
