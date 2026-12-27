@@ -653,7 +653,7 @@ Options:
   --skip-seed        Require an existing Phase 3+ pure-Simple host compiler and
                      skip Phase 1/2 (exits 2 if none found).
   --path-check       Run alive path check without compiling and exit 0.
-  --compile-mode=<mode>     Phase 3 compile mode for shared builder (file|shard, default: file; shard needs SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1)
+  --compile-mode=<mode>     Phase 3 compile mode for shared builder (file only; shard/phased HIR/MIR/OBJ is permanently disabled)
   --win-config=<cfg>        Windows toolchain config for shared builder (mingw|msvc, default: mingw)
   --simulate-host=<spec>    Simulated <platform>-<cpu> host for --path-check
   --mode=<name>      Pure-Simple build mode: dynload or one-binary
@@ -1129,10 +1129,13 @@ case "${diagnostics_mode}" in
 esac
 
 case "${compile_mode}" in
-  shard|phase) compile_mode=shard ;;
   file) compile_mode=file ;;
+  shard|phase)
+    echo "error: --compile-mode=${compile_mode} (phased HIR/MIR/OBJ) is permanently disabled; only file -> obj (--compile-mode=file) is supported" >&2
+    exit 2
+    ;;
   *)
-    echo "error: --compile-mode requires shard or file (got '${compile_mode}')" >&2
+    echo "error: --compile-mode requires file (got '${compile_mode}')" >&2
     exit 2
     ;;
 esac
@@ -1240,8 +1243,8 @@ if [ "${path_check}" -eq 1 ]; then
   exit 0
 fi
 
-if [ "${compile_mode}" = "shard" ] && [ "${SIMPLE_ALLOW_PHASED_DEBUG_BUILD:-0}" != "1" ]; then
-  echo "error: --compile-mode=shard (phased HIR/MIR) is debug-only; the default is file -> obj. Set SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 only to diagnose a phased-only bug." >&2
+if [ "${SIMPLE_HIR_SHARDING:-}" = "1" ] || [ "${SIMPLE_MIR_SHARDING:-}" = "1" ] || [ "${SIMPLE_MIR_SHARD_INTERFACE_HIR:-}" = "1" ]; then
+  echo "error: SIMPLE_HIR_SHARDING=1 / SIMPLE_MIR_SHARDING=1 / SIMPLE_MIR_SHARD_INTERFACE_HIR=1 (phased HIR/MIR/OBJ) are permanently disabled; only file -> obj is supported." >&2
   exit 2
 fi
 
@@ -3149,23 +3152,20 @@ bootstrap_stage_sanity() (
   # shards, 1 per-file pool; 6e0e2049000). The scrub dropped it, so the smoke
   # build always took the per-file pool, which on a 24 GiB host refuses even
   # p2_add (needs >= 30 GB free for 2 x 9 GB workers). Only 0|1 survive.
-  sanity_allow_phased_debug=${SIMPLE_ALLOW_PHASED_DEBUG_BUILD:-}
   case "${SIMPLE_FILE_WORKERS:-}" in
     0)
-      if [ "${sanity_allow_phased_debug}" != "1" ]; then
-        echo 'bootstrap-sanity-error: phase=resource-validation reason=phased-debug-build-disabled raw_status=125' >&2
-        return 125
-      fi
-      sanity_file_workers=0
+      echo 'bootstrap-sanity-error: phase=resource-validation reason=phased-debug-build-disabled raw_status=125' >&2
+      return 125
       ;;
     1) sanity_file_workers=1 ;;
     *) sanity_file_workers= ;;
   esac
-  # Interface-only HIR admits a zero-or-one worker estimate as one serial
-  # worker. Preserve that low-memory route with SIMPLE_FILE_WORKERS or the
-  # sanity smoke rejects the pool before compiling its fixture.
   case "${SIMPLE_MIR_SHARD_INTERFACE_HIR:-}" in
-    0|1) sanity_mir_interface_hir=${SIMPLE_MIR_SHARD_INTERFACE_HIR} ;;
+    1)
+      echo 'bootstrap-sanity-error: phase=resource-validation reason=phased-debug-build-disabled raw_status=125' >&2
+      return 125
+      ;;
+    0) sanity_mir_interface_hir=0 ;;
     *) sanity_mir_interface_hir= ;;
   esac
   # Explicit whole-program admission is the supported low-memory hosted-runner
@@ -3244,10 +3244,6 @@ bootstrap_stage_sanity() (
   if [ -n "${sanity_file_workers}" ]; then
     SIMPLE_FILE_WORKERS=${sanity_file_workers}
     export SIMPLE_FILE_WORKERS
-    if [ "${sanity_file_workers}" = "0" ] && [ "${sanity_allow_phased_debug}" = "1" ]; then
-      SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1
-      export SIMPLE_ALLOW_PHASED_DEBUG_BUILD
-    fi
   fi
   if [ -n "${sanity_mir_interface_hir}" ]; then
     SIMPLE_MIR_SHARD_INTERFACE_HIR=${sanity_mir_interface_hir}
@@ -5557,10 +5553,9 @@ ${BOOTSTRAP_STAGE3_HOSTED_RUNTIME_RELATIVE_PATH}
   stage3_mir_sharding_env= stage3_frontend_cache=1
   case "${SIMPLE_MIR_SHARDING:-}" in
     '') ;;
-    1) [ "${SIMPLE_ALLOW_PHASED_DEBUG_BUILD:-0}" = 1 ] || { echo "error: SIMPLE_MIR_SHARDING=1 is a phased-route debug knob; set SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 to use it" >&2; exit 1; }
-       stage3_mir_sharding_env="SIMPLE_MIR_SHARDING=1" ;;
+    1) echo "error: SIMPLE_MIR_SHARDING=1 (phased HIR/MIR/OBJ) is permanently disabled; only file -> obj is supported" >&2; exit 1 ;;
     0) stage3_mir_sharding_env="SIMPLE_MIR_SHARDING=0" ;;
-    *) echo "error: SIMPLE_MIR_SHARDING must be unset, 0 or 1" >&2; exit 1 ;;
+    *) echo "error: SIMPLE_MIR_SHARDING must be unset or 0" >&2; exit 1 ;;
   esac
   # The caller's value (captured at entry): Stage 2 cache setup has since
   # exported SIMPLE_FRONTEND_CACHE=1 into this shell.

@@ -68,8 +68,8 @@ Options:
   --menu                         Show interactive Phased Build Menu
   --phase=p3a|p3b|p3|p4a|p4b|p4|all
                                  Select phase non-interactively
-  --compile-mode=file|shard      Phase 3 compile mode (DEFAULT: file; optional: shard)
-  --p3-compile-mode=file|shard   Alias for --compile-mode
+  --compile-mode=file            Phase 3 compile mode (file -> obj ONLY; shard/phase is permanently disabled)
+  --p3-compile-mode=file         Alias for --compile-mode
   --link-mode=one-binary|dynlib  Phase 3 unit link mode (DEFAULT: one-binary; optional: dynlib + static primitive archive)
   --p4-link-mode=one-binary|dynload
                                  Phase 4 CLI link mode (DEFAULT: one-binary static link)
@@ -530,10 +530,17 @@ case "$WIN_CONFIG" in
 esac
 
 case "$COMPILE_MODE" in
-  shard|phase) COMPILE_MODE="shard" ;;
   file) COMPILE_MODE="file" ;;
-  *) echo "ERROR: invalid --compile-mode='$COMPILE_MODE' (expected shard or file)" >&2; exit 2 ;;
+  shard|phase)
+    echo "ERROR: [build-phase3-phase4] --compile-mode=${COMPILE_MODE} (phased HIR/MIR/OBJ) is permanently disabled; only file -> obj (--compile-mode=file) is supported." >&2
+    exit 2
+    ;;
+  *) echo "ERROR: invalid --compile-mode='$COMPILE_MODE' (expected file)" >&2; exit 2 ;;
 esac
+if [ "${SIMPLE_FILE_WORKERS:-1}" = "0" ] || [ "${SIMPLE_HIR_SHARDING:-}" = "1" ] || [ "${SIMPLE_MIR_SHARDING:-}" = "1" ] || [ "${SIMPLE_MIR_SHARD_INTERFACE_HIR:-}" = "1" ]; then
+  echo "ERROR: [build-phase3-phase4] SIMPLE_FILE_WORKERS=0 / SIMPLE_HIR_SHARDING=1 / SIMPLE_MIR_SHARDING=1 / SIMPLE_MIR_SHARD_INTERFACE_HIR=1 (phased HIR/MIR/OBJ) are permanently disabled; only file -> obj is supported." >&2
+  exit 2
+fi
 
 case "$LINK_MODE" in
   one-binary|dynlib) ;;
@@ -862,11 +869,10 @@ show_phased_menu() {
   3) Phase 4 only           (P3b -> P4a debug/dynlib/sanity -> P4b release + Stage 5 essentials)
   4) Full Phase 3 + Phase 4 (P2 -> P3a -> P3b -> P4a -> P4b all)
   5) Phase 3 (file-based parallel option: --compile-mode=file)
-  6) Phase 3 (phased HIR/MIR shard option: --compile-mode=shard)
   0) Exit
 ============================================================
 EOF
-  printf 'Select phased build option [0-6]: '
+  printf 'Select phased build option [0-5]: '
   choice=""
   read -r choice || choice="0"
   case "$choice" in
@@ -875,7 +881,7 @@ EOF
     3) PHASE="p4" ;;
     4) PHASE="all" ;;
     5) PHASE="p3"; COMPILE_MODE="file"; stage3_apply_native_host_link_policy "$TARGET_ARG" "$COMPILE_MODE" "$WIN_CONFIG" "$LINK_MODE"; stage3_host_supports_spy >/dev/null ;;
-    6) PHASE="p3"; COMPILE_MODE="shard"; stage3_apply_native_host_link_policy "$TARGET_ARG" "$COMPILE_MODE" "$WIN_CONFIG" "$LINK_MODE"; stage3_host_supports_spy >/dev/null ;;
+    6) echo "ERROR: [build-phase3-phase4] phased HIR/MIR/OBJ shard mode (menu option 6) is permanently disabled; only file -> obj is supported." >&2; exit 2 ;;
     0|"") echo "Exiting phased build menu."; exit 0 ;;
     *) echo "ERROR: invalid menu choice '$choice'" >&2; exit 2 ;;
   esac
@@ -1114,12 +1120,8 @@ if [ "$DRY_RUN" -eq 1 ]; then
   if [ "$HOST_SPY_SUPPORTED" -eq 1 ]; then
     dry_debug_flags="$dry_debug_flags --xray"
   fi
-  # P3 argv order mirrors run_stage3_step: debug flags, --go-to-end (shard), plugin.
-  dry_p3_flags=$dry_debug_flags
-  if [ "$COMPILE_MODE" = "shard" ]; then
-    dry_p3_flags="$dry_p3_flags --go-to-end"
-  fi
-  dry_p3_flags="$dry_p3_flags${dry_plugin_arg}"
+  # P3 argv order mirrors run_stage3_step: debug flags, plugin.
+  dry_p3_flags="$dry_debug_flags${dry_plugin_arg}"
   case "$PHASE" in
     p3a|p3|all)
       p3_mode_flag="dynload"
@@ -1163,15 +1165,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
 fi
 
 # Live execution helpers
-if [ "$COMPILE_MODE" = "file" ]; then
-  echo "[build-phase3-phase4] build-mode=file (default file -> obj via simple_build_runner for performance; pass --compile-mode=shard with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 only for debug troubleshooting)" >&2
-else
-  if [ "${SIMPLE_ALLOW_PHASED_DEBUG_BUILD:-0}" != 1 ]; then
-    echo "ERROR: [build-phase3-phase4] --compile-mode=shard (phased HIR/MIR) is debug-only; the default is file -> obj. Set SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 only to diagnose a phased-only bug." >&2
-    exit 2
-  fi
-  echo "[build-phase3-phase4] build-mode=shard (diagnostic phase-based HIR/MIR build enabled)" >&2
-fi
+echo "[build-phase3-phase4] build-mode=file (file -> obj ONLY; phased HIR/MIR/OBJ is permanently disabled)" >&2
 if [ -n "$MEM_GUARD_SCRIPT" ] && [ -f "$MEM_GUARD_SCRIPT" ]; then
   . "$MEM_GUARD_SCRIPT"
 fi
@@ -1525,15 +1519,9 @@ run_stage4_backend_dynlibs() {
       export SIMPLE_NATIVE_BUILD_CACHE_DIR="$rsd_cache"
       export SIMPLE_RUNTIME_PATH="$RUNTIME_PATH"
       export SIMPLE_BINARY="$P3B_BIN"
-      if [ "$COMPILE_MODE" = "shard" ]; then
-        export SIMPLE_FILE_WORKERS="0"
-        export SIMPLE_HIR_SHARDING="1"
-        export SIMPLE_MIR_SHARDING="1"
-      else
-        export SIMPLE_FILE_WORKERS="1"
-        if [ -n "$FILE_WORKER_BATCH" ]; then export SIMPLE_FILE_WORKER_BATCH="$FILE_WORKER_BATCH"; fi
-        if unset SIMPLE_HIR_SHARDING SIMPLE_MIR_SHARDING 2>/dev/null; then :; fi
-      fi
+      export SIMPLE_FILE_WORKERS="1"
+      if [ -n "$FILE_WORKER_BATCH" ]; then export SIMPLE_FILE_WORKER_BATCH="$FILE_WORKER_BATCH"; fi
+      if unset SIMPLE_HIR_SHARDING SIMPLE_MIR_SHARDING SIMPLE_MIR_SHARD_COUNT SIMPLE_MIR_SHARD_INTERFACE_HIR 2>/dev/null; then :; fi
       set -- \
         --target "$STAGE3_RESOLVED_TARGET" \
         --backend "$BACKEND" \
@@ -1648,15 +1636,9 @@ run_p4a_debug_spy() {
     if [ "$P4_COMPOSITION" = "core-host-slim" ] || [ "$P4_CLOSURE_BUDGET" -gt 0 ]; then
       export SIMPLE_CLOSURE_ATTRIBUTION="1"
     fi
-    if [ "$COMPILE_MODE" = "shard" ]; then
-      export SIMPLE_FILE_WORKERS="0"
-      export SIMPLE_HIR_SHARDING="1"
-      export SIMPLE_MIR_SHARDING="1"
-    else
-      export SIMPLE_FILE_WORKERS="1"
-      if [ -n "$FILE_WORKER_BATCH" ]; then export SIMPLE_FILE_WORKER_BATCH="$FILE_WORKER_BATCH"; fi
-      if unset SIMPLE_HIR_SHARDING SIMPLE_MIR_SHARDING 2>/dev/null; then :; fi
-    fi
+    export SIMPLE_FILE_WORKERS="1"
+    if [ -n "$FILE_WORKER_BATCH" ]; then export SIMPLE_FILE_WORKER_BATCH="$FILE_WORKER_BATCH"; fi
+    if unset SIMPLE_HIR_SHARDING SIMPLE_MIR_SHARDING SIMPLE_MIR_SHARD_COUNT SIMPLE_MIR_SHARD_INTERFACE_HIR 2>/dev/null; then :; fi
 
     set -- \
       --target "$STAGE3_RESOLVED_TARGET" \
@@ -1819,15 +1801,9 @@ run_p4b_release() {
     if [ "$P4_COMPOSITION" = "core-host-slim" ] || [ "$P4_CLOSURE_BUDGET" -gt 0 ]; then
       export SIMPLE_CLOSURE_ATTRIBUTION="1"
     fi
-    if [ "$COMPILE_MODE" = "shard" ]; then
-      export SIMPLE_FILE_WORKERS="0"
-      export SIMPLE_HIR_SHARDING="1"
-      export SIMPLE_MIR_SHARDING="1"
-    else
-      export SIMPLE_FILE_WORKERS="1"
-      if [ -n "$FILE_WORKER_BATCH" ]; then export SIMPLE_FILE_WORKER_BATCH="$FILE_WORKER_BATCH"; fi
-      if unset SIMPLE_HIR_SHARDING SIMPLE_MIR_SHARDING 2>/dev/null; then :; fi
-    fi
+    export SIMPLE_FILE_WORKERS="1"
+    if [ -n "$FILE_WORKER_BATCH" ]; then export SIMPLE_FILE_WORKER_BATCH="$FILE_WORKER_BATCH"; fi
+    if unset SIMPLE_HIR_SHARDING SIMPLE_MIR_SHARDING SIMPLE_MIR_SHARD_COUNT SIMPLE_MIR_SHARD_INTERFACE_HIR 2>/dev/null; then :; fi
 
     set -- \
       --target "$STAGE3_RESOLVED_TARGET" \
@@ -1914,15 +1890,9 @@ run_p4b_release() {
         export SIMPLE_NATIVE_BUILD_CACHE_DIR="$P4_DIR/tools-cache"
         export SIMPLE_RUNTIME_PATH="$RUNTIME_PATH"
         export SIMPLE_BINARY="$P3B_BIN"
-        if [ "$COMPILE_MODE" = "shard" ]; then
-          export SIMPLE_FILE_WORKERS="0"
-          export SIMPLE_HIR_SHARDING="1"
-          export SIMPLE_MIR_SHARDING="1"
-        else
-          export SIMPLE_FILE_WORKERS="1"
-          if [ -n "$FILE_WORKER_BATCH" ]; then export SIMPLE_FILE_WORKER_BATCH="$FILE_WORKER_BATCH"; fi
-          if unset SIMPLE_HIR_SHARDING SIMPLE_MIR_SHARDING 2>/dev/null; then :; fi
-        fi
+        export SIMPLE_FILE_WORKERS="1"
+        if [ -n "$FILE_WORKER_BATCH" ]; then export SIMPLE_FILE_WORKER_BATCH="$FILE_WORKER_BATCH"; fi
+        if unset SIMPLE_HIR_SHARDING SIMPLE_MIR_SHARDING SIMPLE_MIR_SHARD_COUNT SIMPLE_MIR_SHARD_INTERFACE_HIR 2>/dev/null; then :; fi
         set -- \
           --target "$STAGE3_RESOLVED_TARGET" \
           --backend "$BACKEND" \

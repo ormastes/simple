@@ -1115,7 +1115,7 @@ if [ "$stage3_lowering_lane" = per-file ]; then
   stage3_per_file_env="${stage3_per_file_env:+$stage3_per_file_env }SIMPLE_NATIVE_GO_TO_END=$stage3_go_to_end"
   stage3_per_file_lane="$stage3_per_file_lane:gte=$stage3_go_to_end"
   stage3_mir_shard_count=
-  if [ "$stage3_file_workers" = 0 ] || [ -n "${SIMPLE_MIR_SHARD_COUNT:-}" ]; then
+  if [ "$stage3_file_workers" = 0 ] || [ -n "${SIMPLE_MIR_SHARD_COUNT:-}" ] || [ -n "${SIMPLE_BOOTSTRAP_STAGE3_MIR_SHARD_COUNT:-}" ]; then
     stage3_mir_shard_count=${SIMPLE_MIR_SHARD_COUNT:-${SIMPLE_BOOTSTRAP_STAGE3_MIR_SHARD_COUNT:-9}}
     case "$stage3_mir_shard_count" in
       ''|*[!0-9]*|0*|????*) stage3_mir_shard_count= ;;
@@ -1124,12 +1124,8 @@ if [ "$stage3_lowering_lane" = per-file ]; then
       echo "error: Stage 3 MIR shard count must be an integer 1..128 (SIMPLE_MIR_SHARD_COUNT or SIMPLE_BOOTSTRAP_STAGE3_MIR_SHARD_COUNT)" >&2
       exit 1
     fi
-    if [ "${SIMPLE_ALLOW_PHASED_DEBUG_BUILD:-0}" != 1 ]; then
-      echo "error: SIMPLE_MIR_SHARD_COUNT=$stage3_mir_shard_count selects phased MIR sharding, which is debug-only; set SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 to use it" >&2
-      exit 1
-    fi
-    stage3_per_file_env="$stage3_per_file_env SIMPLE_MIR_SHARD_COUNT=$stage3_mir_shard_count"
-    stage3_per_file_lane="$stage3_per_file_lane:msc=$stage3_mir_shard_count"
+    echo "error: SIMPLE_MIR_SHARD_COUNT=$stage3_mir_shard_count (phased HIR/MIR/OBJ sharding) is permanently disabled; only file -> obj is supported" >&2
+    exit 1
   fi
   stage3_lowering_lane="per-file$stage3_per_file_lane"
 fi
@@ -1137,48 +1133,25 @@ stage3_single_low_mem_env=
 if [ "$stage3_lowering_lane" != whole-program ] && [ "${stage3_file_workers:-1}" != 0 ] && [ "$stage3_threads" -le 1 ]; then
   stage3_single_low_mem_env=SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY=1
 fi
-# Keep the hash, transcribed compiler environment and worker route in agreement
-# for the opt-in low-memory HIR residency lane. The launchers below also pass
-# these values through systemd/cgroup boundaries, which may drop ambient env.
+# Keep the hash, transcribed compiler environment and worker route in agreement.
 stage3_streaming_surfaces=0 stage3_mir_interface_hir_env= stage3_mir_shard_count_env=
 if [ "${SIMPLE_MIR_SHARD_INTERFACE_HIR:-}" = 1 ]; then
-  [ "${SIMPLE_ALLOW_PHASED_DEBUG_BUILD:-0}" = 1 ] || {
-    echo "error: SIMPLE_MIR_SHARD_INTERFACE_HIR=1 is a phased-route debug knob; set SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 to use it" >&2
-    exit 1
-  }
-  stage3_streaming_surfaces=1
-  stage3_mir_interface_hir_env=SIMPLE_MIR_SHARD_INTERFACE_HIR=1
-  if [ "$stage3_lowering_lane" = whole-program ]; then
-    stage3_mir_shard_count_env="SIMPLE_MIR_SHARD_COUNT=${SIMPLE_MIR_SHARD_COUNT:-8}"
-  fi
+  echo "error: SIMPLE_MIR_SHARD_INTERFACE_HIR=1 (phased HIR/MIR/OBJ) is permanently disabled; only file -> obj is supported" >&2
+  exit 1
 fi
 stage3_file_worker_batch_env=
 if [ -n "${SIMPLE_FILE_WORKER_BATCH:-}" ]; then
   stage3_file_worker_batch_env="SIMPLE_FILE_WORKER_BATCH=${SIMPLE_FILE_WORKER_BATCH}"
 fi
-# Windows shard-worker warm-cache workaround (W24/W27, 2026-11-23). The Stage 3
-# MIR shard workers AV (0xC0000005 at claimed=0) reading back the frontend
-# parse cache (.fpc); the working configuration is SIMPLE_MIR_SHARDING=1 plus
-# SIMPLE_FRONTEND_CACHE=0. Both are explicit, validated single-variable
-# pass-throughs (unset | 0 | 1, anything else refused), baked into the args
-# hash AND the transcribed invocation (the worker re-validates and emits the
-# same words). Unset reproduces the pinned argv byte-for-byte:
-# SIMPLE_MIR_SHARDING stays absent and SIMPLE_FRONTEND_CACHE stays at its
-# pinned 1, so an explicit SIMPLE_FRONTEND_CACHE=1 is the same invocation.
-# No default changes. Bug:
-# doc/08_tracking/bug/stage3_resume_drops_mir_sharding_frontend_cache_env_2026-11-23.md
 stage3_mir_sharding_env= stage3_frontend_cache=1
 case "${SIMPLE_MIR_SHARDING:-}" in
   '') ;;
   0) stage3_mir_sharding_env="SIMPLE_MIR_SHARDING=0" ;;
   1)
-    [ "${SIMPLE_ALLOW_PHASED_DEBUG_BUILD:-0}" = 1 ] || {
-      echo "error: SIMPLE_MIR_SHARDING=1 is a phased-route debug knob; set SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 to use it" >&2
-      exit 1
-    }
-    stage3_mir_sharding_env="SIMPLE_MIR_SHARDING=1"
+    echo "error: SIMPLE_MIR_SHARDING=1 (phased HIR/MIR/OBJ) is permanently disabled; only file -> obj is supported" >&2
+    exit 1
     ;;
-  *) echo "error: SIMPLE_MIR_SHARDING must be unset, 0 or 1" >&2; exit 1 ;;
+  *) echo "error: SIMPLE_MIR_SHARDING must be unset or 0" >&2; exit 1 ;;
 esac
 case "${SIMPLE_FRONTEND_CACHE:-}" in
   '') ;;
@@ -1306,7 +1279,7 @@ if [ "$stage3_guard_watch" = linux-proc-memavailable ] &&
     --group "$stage3_guard_unit" \
     --high "$SIMPLE_BOOTSTRAP_STAGE3_MEMORY_HIGH_MIB" \
     --maximum "$SIMPLE_BOOTSTRAP_STAGE3_PROCESS_MAX_MIB" -- \
-    env SIMPLE_ALLOW_PHASED_DEBUG_BUILD="${SIMPLE_ALLOW_PHASED_DEBUG_BUILD:-}" SIMPLE_MIR_SHARD_INTERFACE_HIR="${SIMPLE_MIR_SHARD_INTERFACE_HIR:-}" SIMPLE_MIR_SHARD_COUNT="${SIMPLE_MIR_SHARD_COUNT:-}" SIMPLE_FILE_WORKER_BATCH="${SIMPLE_FILE_WORKER_BATCH:-}" SIMPLE_MIR_SHARDING="${SIMPLE_MIR_SHARDING:-}" SIMPLE_FRONTEND_CACHE="${SIMPLE_FRONTEND_CACHE:-}" SIMPLE_LIB_UNITS_ACTIVATE="${SIMPLE_LIB_UNITS_ACTIVATE:-}" "$worker" "$stage3_transcript" "$root" "$stage3_log" "$home" "$tmp" \
+    env SIMPLE_MIR_SHARD_INTERFACE_HIR="${SIMPLE_MIR_SHARD_INTERFACE_HIR:-}" SIMPLE_MIR_SHARD_COUNT="${SIMPLE_MIR_SHARD_COUNT:-}" SIMPLE_FILE_WORKER_BATCH="${SIMPLE_FILE_WORKER_BATCH:-}" SIMPLE_MIR_SHARDING="${SIMPLE_MIR_SHARDING:-}" SIMPLE_FRONTEND_CACHE="${SIMPLE_FRONTEND_CACHE:-}" SIMPLE_LIB_UNITS_ACTIVATE="${SIMPLE_LIB_UNITS_ACTIVATE:-}" "$worker" "$stage3_transcript" "$root" "$stage3_log" "$home" "$tmp" \
     "$path" "$admitted" "$platform" "$stage2_backend" "$stage3_threads" \
     "$stage3_timeout_seconds" "$stage3_cache" "$runtime" "$candidate" \
     "$progress" "$phase_profile" "$memory_snapshot" "$evidence_run_id" \
@@ -1319,7 +1292,7 @@ elif [ "$stage3_guard_watch" = linux-proc-memavailable ]; then
     --property=KillMode=control-group \
     --property="MemoryHigh=${SIMPLE_BOOTSTRAP_STAGE3_MEMORY_HIGH_MIB}M" \
     --property="MemoryMax=${SIMPLE_BOOTSTRAP_STAGE3_PROCESS_MAX_MIB}M" \
-    env SIMPLE_ALLOW_PHASED_DEBUG_BUILD="${SIMPLE_ALLOW_PHASED_DEBUG_BUILD:-}" SIMPLE_MIR_SHARD_INTERFACE_HIR="${SIMPLE_MIR_SHARD_INTERFACE_HIR:-}" SIMPLE_MIR_SHARD_COUNT="${SIMPLE_MIR_SHARD_COUNT:-}" SIMPLE_FILE_WORKER_BATCH="${SIMPLE_FILE_WORKER_BATCH:-}" SIMPLE_MIR_SHARDING="${SIMPLE_MIR_SHARDING:-}" SIMPLE_FRONTEND_CACHE="${SIMPLE_FRONTEND_CACHE:-}" SIMPLE_LIB_UNITS_ACTIVATE="${SIMPLE_LIB_UNITS_ACTIVATE:-}" "$worker" "$stage3_transcript" "$root" "$stage3_log" "$home" "$tmp" \
+    env SIMPLE_MIR_SHARD_INTERFACE_HIR="${SIMPLE_MIR_SHARD_INTERFACE_HIR:-}" SIMPLE_MIR_SHARD_COUNT="${SIMPLE_MIR_SHARD_COUNT:-}" SIMPLE_FILE_WORKER_BATCH="${SIMPLE_FILE_WORKER_BATCH:-}" SIMPLE_MIR_SHARDING="${SIMPLE_MIR_SHARDING:-}" SIMPLE_FRONTEND_CACHE="${SIMPLE_FRONTEND_CACHE:-}" SIMPLE_LIB_UNITS_ACTIVATE="${SIMPLE_LIB_UNITS_ACTIVATE:-}" "$worker" "$stage3_transcript" "$root" "$stage3_log" "$home" "$tmp" \
     "$path" "$admitted" "$platform" "$stage2_backend" "$stage3_threads" \
     "$stage3_timeout_seconds" "$stage3_cache" "$runtime" "$candidate" \
     "$progress" "$phase_profile" "$memory_snapshot" "$evidence_run_id" \
@@ -1350,7 +1323,7 @@ elif case "$platform" in *-apple-darwin*) true ;; *) false ;; esac; then
     --max-rss-kib="$stage3_darwin_rss_cap_kib" \
     --interval-ms="${SIMPLE_PROCESS_TREE_RSS_INTERVAL_MS:-100}" \
     --receipt="$stage3_log.rss.env" -- \
-    env SIMPLE_ALLOW_PHASED_DEBUG_BUILD="${SIMPLE_ALLOW_PHASED_DEBUG_BUILD:-}" SIMPLE_MIR_SHARD_INTERFACE_HIR="${SIMPLE_MIR_SHARD_INTERFACE_HIR:-}" SIMPLE_MIR_SHARD_COUNT="${SIMPLE_MIR_SHARD_COUNT:-}" SIMPLE_FILE_WORKER_BATCH="${SIMPLE_FILE_WORKER_BATCH:-}" SIMPLE_MIR_SHARDING="${SIMPLE_MIR_SHARDING:-}" SIMPLE_FRONTEND_CACHE="${SIMPLE_FRONTEND_CACHE:-}" SIMPLE_LIB_UNITS_ACTIVATE="${SIMPLE_LIB_UNITS_ACTIVATE:-}" "$worker" "$stage3_transcript" "$root" "$stage3_log" "$home" "$tmp" \
+    env SIMPLE_MIR_SHARD_INTERFACE_HIR="${SIMPLE_MIR_SHARD_INTERFACE_HIR:-}" SIMPLE_MIR_SHARD_COUNT="${SIMPLE_MIR_SHARD_COUNT:-}" SIMPLE_FILE_WORKER_BATCH="${SIMPLE_FILE_WORKER_BATCH:-}" SIMPLE_MIR_SHARDING="${SIMPLE_MIR_SHARDING:-}" SIMPLE_FRONTEND_CACHE="${SIMPLE_FRONTEND_CACHE:-}" SIMPLE_LIB_UNITS_ACTIVATE="${SIMPLE_LIB_UNITS_ACTIVATE:-}" "$worker" "$stage3_transcript" "$root" "$stage3_log" "$home" "$tmp" \
     "$path" "$admitted" "$platform" "$stage2_backend" "$stage3_threads" \
     "$stage3_timeout_seconds" "$stage3_cache" "$runtime" "$candidate" \
     "$progress" "$phase_profile" "$memory_snapshot" "$evidence_run_id" \
@@ -1359,7 +1332,7 @@ elif case "$platform" in *-apple-darwin*) true ;; *) false ;; esac; then
     "$SIMPLE_BOOTSTRAP_STAGE3_MEMORY_HIGH_MIB" \
     "$resume_abi_policy" "$stage2_admission" "$resume_abi_receipt_sha" "$stage3_compiler_ceiling_env" "$stage3_compiler_cap" "$stage3_observation_budget_ms" "$stage3_lowering_lane" "$stage3_rss_cap_mode" --stage3-source-policy-v1 "$@" &
 else
-  env SIMPLE_ALLOW_PHASED_DEBUG_BUILD="${SIMPLE_ALLOW_PHASED_DEBUG_BUILD:-}" SIMPLE_MIR_SHARD_INTERFACE_HIR="${SIMPLE_MIR_SHARD_INTERFACE_HIR:-}" SIMPLE_MIR_SHARD_COUNT="${SIMPLE_MIR_SHARD_COUNT:-}" SIMPLE_FILE_WORKER_BATCH="${SIMPLE_FILE_WORKER_BATCH:-}" SIMPLE_MIR_SHARDING="${SIMPLE_MIR_SHARDING:-}" SIMPLE_FRONTEND_CACHE="${SIMPLE_FRONTEND_CACHE:-}" SIMPLE_LIB_UNITS_ACTIVATE="${SIMPLE_LIB_UNITS_ACTIVATE:-}" "$worker" "$stage3_transcript" "$root" "$stage3_log" "$home" "$tmp" \
+  env SIMPLE_MIR_SHARD_INTERFACE_HIR="${SIMPLE_MIR_SHARD_INTERFACE_HIR:-}" SIMPLE_MIR_SHARD_COUNT="${SIMPLE_MIR_SHARD_COUNT:-}" SIMPLE_FILE_WORKER_BATCH="${SIMPLE_FILE_WORKER_BATCH:-}" SIMPLE_MIR_SHARDING="${SIMPLE_MIR_SHARDING:-}" SIMPLE_FRONTEND_CACHE="${SIMPLE_FRONTEND_CACHE:-}" SIMPLE_LIB_UNITS_ACTIVATE="${SIMPLE_LIB_UNITS_ACTIVATE:-}" "$worker" "$stage3_transcript" "$root" "$stage3_log" "$home" "$tmp" \
     "$path" "$admitted" "$platform" "$stage2_backend" "$stage3_threads" \
     "$stage3_timeout_seconds" "$stage3_cache" "$runtime" "$candidate" \
     "$progress" "$phase_profile" "$memory_snapshot" "$evidence_run_id" \

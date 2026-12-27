@@ -35,7 +35,7 @@ Usage: sh scripts/bootstrap/phase7.shs [options]
   --runtime-path=<dir>     Runtime archive directory containing libsimple_runtime.a
   --cache-dir=<dir>        Override phase-7 build root directory
   --backend=llvm|cranelift
-  --build-mode=file|phased   Build mode (default: file; phased -> shard)
+  --build-mode=file          Build mode (file -> obj ONLY; phased HIR/MIR/OBJ is permanently disabled)
   --composition=auto|default|core-host-slim
   --p4-stage5-tools=all|none
   --library-units          Enable static library-unit archive/cache linking
@@ -57,31 +57,33 @@ EOF
     --build-mode=*)
       build_mode=${1#*=}
       case "$build_mode" in
-        file|phased) ;;
-        *) arg_error "--build-mode must be file or phased (got '$build_mode')" ;;
+        file) ;;
+        phased) arg_error "--build-mode=phased (phased HIR/MIR/OBJ) is permanently disabled; only file -> obj (--build-mode=file) is supported" ;;
+        *) arg_error "--build-mode must be file (got '$build_mode')" ;;
       esac ;;
     --build-mode)
       [ "$#" -ge 2 ] || arg_error "--build-mode requires a value"
       build_mode=$2
       case "$build_mode" in
-        file|phased) ;;
-        *) arg_error "--build-mode must be file or phased (got '$build_mode')" ;;
+        file) ;;
+        phased) arg_error "--build-mode=phased (phased HIR/MIR/OBJ) is permanently disabled; only file -> obj (--build-mode=file) is supported" ;;
+        *) arg_error "--build-mode must be file (got '$build_mode')" ;;
       esac
       shift ;;
     --compile-mode=*)
       _cm=${1#*=}
       case "$_cm" in
         file) build_mode=file ;;
-        shard|phase) build_mode=phased ;;
-        *) arg_error "--compile-mode must be file or shard (got '$_cm')" ;;
+        shard|phase) arg_error "--compile-mode=$_cm (phased HIR/MIR/OBJ) is permanently disabled; only file -> obj (--build-mode=file) is supported" ;;
+        *) arg_error "--compile-mode must be file (got '$_cm')" ;;
       esac ;;
     --compile-mode)
       [ "$#" -ge 2 ] || arg_error "--compile-mode requires a value"
       _cm=$2
       case "$_cm" in
         file) build_mode=file ;;
-        shard|phase) build_mode=phased ;;
-        *) arg_error "--compile-mode must be file or shard (got '$_cm')" ;;
+        shard|phase) arg_error "--compile-mode=$_cm (phased HIR/MIR/OBJ) is permanently disabled; only file -> obj (--build-mode=file) is supported" ;;
+        *) arg_error "--compile-mode must be file (got '$_cm')" ;;
       esac
       shift ;;
     --composition=*)
@@ -145,9 +147,7 @@ if [ "$composition" = "auto" ]; then
 fi
 
 if [ "$path_check" -eq 1 ]; then
-  _pmode=file
-  [ "$build_mode" = "phased" ] && _pmode=shard
-  phase_host_action phase7.shs p7 pure-simple-linker-relink "$_pmode" one-binary 0 1
+  phase_host_action phase7.shs p7 pure-simple-linker-relink file one-binary 0 1
   phase_host_summary phase7.shs 1
   exit 0
 fi
@@ -315,13 +315,10 @@ run_internal_native_build() {
     export SIMPLE_NATIVE_BUILD_CACHE_DIR="$_cache"
     export SIMPLE_RUNTIME_PATH="$runtime_path"
     export SIMPLE_BINARY="$_compiler"
-    _fw="${SIMPLE_FILE_WORKERS:-}"
-    if [ -z "$_fw" ]; then
-      if [ "$build_mode" = "file" ]; then
-        _fw="1"
-      else
-        _fw="0"
-      fi
+    _fw="${SIMPLE_FILE_WORKERS:-1}"
+    if [ "$_fw" = "0" ] || [ "${SIMPLE_HIR_SHARDING:-}" = "1" ] || [ "${SIMPLE_MIR_SHARDING:-}" = "1" ] || [ "${SIMPLE_MIR_SHARD_INTERFACE_HIR:-}" = "1" ]; then
+      echo "error: [phase7] phased HIR/MIR/OBJ mode (SIMPLE_FILE_WORKERS=$_fw / HIR/MIR sharding) is permanently disabled; only file -> obj is supported." >&2
+      exit 2
     fi
     if [ "$_fw" = "1" ]; then
       export SIMPLE_FILE_WORKERS="1"
@@ -330,18 +327,8 @@ run_internal_native_build() {
       if [ "${jobs:-2}" -le 1 ]; then
         export SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY="1"
       fi
-    elif [ "$_fw" = "0" ]; then
-      if [ "${SIMPLE_ALLOW_PHASED_DEBUG_BUILD:-0}" != "1" ]; then
-        echo "error: [phase7] phased HIR/MIR mode (build_mode=$build_mode, SIMPLE_FILE_WORKERS=$_fw) is debug-only; the default is file -> obj. Set SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 only to diagnose a phased-only bug." >&2
-        exit 2
-      fi
-      export SIMPLE_FILE_WORKERS="0"
-      export SIMPLE_HIR_SHARDING="1"
-      export SIMPLE_MIR_SHARDING="1"
-      export SIMPLE_MIR_SHARD_COUNT="${SIMPLE_MIR_SHARD_COUNT:-64}"
-      export SIMPLE_MIR_SHARD_INTERFACE_HIR="${SIMPLE_MIR_SHARD_INTERFACE_HIR:-1}"
     else
-      echo "error: [phase7] SIMPLE_FILE_WORKERS must be unset, 0, or 1 (got '$_fw')" >&2
+      echo "error: [phase7] SIMPLE_FILE_WORKERS must be unset or 1 (got '$_fw')" >&2
       exit 2
     fi
     exec "$_compiler" native-build "$@" "$p7_lib_units_flag"

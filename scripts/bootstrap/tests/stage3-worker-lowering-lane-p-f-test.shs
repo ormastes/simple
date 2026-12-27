@@ -108,36 +108,28 @@ vector_case() {
 
 vector_case 'repo config default selects per-file workers' 'per-file:fw=1:gte=1' 'SIMPLE_FILE_WORKERS=1'
 vector_case 'file workers on' 'per-file:fw=1:gte=1' 'SIMPLE_FILE_WORKERS=1' SIMPLE_FILE_WORKERS=1
-# MIR shard count: one worker must never claim the whole closure. Default 9,
-# SIMPLE_BOOTSTRAP_STAGE3_MIR_SHARD_COUNT overrides it, the caller's
-# SIMPLE_MIR_SHARD_COUNT wins over both.
-vector_case 'default MIR shard count' 'per-file:fw=0:gte=1:msc=9' 'SIMPLE_MIR_SHARD_COUNT=9' SIMPLE_FILE_WORKERS=0
-vector_case 'stage knob' 'per-file:fw=0:gte=1:msc=5' 'SIMPLE_MIR_SHARD_COUNT=5' \
-  SIMPLE_FILE_WORKERS=0 SIMPLE_BOOTSTRAP_STAGE3_MIR_SHARD_COUNT=5
-vector_case 'caller wins' 'per-file:fw=0:gte=0:msc=4' 'SIMPLE_MIR_SHARD_COUNT=4' \
-  SIMPLE_FILE_WORKERS=0 SIMPLE_BOOTSTRAP_GO_TO_END=0 SIMPLE_BOOTSTRAP_STAGE3_MIR_SHARD_COUNT=5 SIMPLE_MIR_SHARD_COUNT=4
-vector_case 'interface HIR low memory' 'per-file:fw=0:gte=1:msc=8' 'SIMPLE_STAGE3_STREAMING_SURFACES=1' \
-  SIMPLE_FILE_WORKERS=0 SIMPLE_MIR_SHARD_INTERFACE_HIR=1 SIMPLE_MIR_SHARD_COUNT=8
-vector_case 'single large unit' 'per-file:fw=1:gte=1:msc=8' 'SIMPLE_FILE_WORKER_BATCH=2048' \
-  SIMPLE_FILE_WORKERS=1 SIMPLE_MIR_SHARD_INTERFACE_HIR=1 SIMPLE_MIR_SHARD_COUNT=8 SIMPLE_FILE_WORKER_BATCH=2048
+vector_case 'file workers with custom batch' 'per-file:fw=1:gte=1' 'SIMPLE_FILE_WORKER_BATCH=2048' \
+  SIMPLE_FILE_WORKERS=1 SIMPLE_FILE_WORKER_BATCH=2048
 
-for lane in 'per-file:msc=0' 'per-file:msc=x' 'per-file:msc=' 'per-file:msc=129' 'per-file:msc=09'; do
+# Phased HIR/MIR/OBJ lanes (fw=0, msc=*, SIMPLE_MIR_SHARD_INTERFACE_HIR=1) are
+# permanently refused even with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1.
+for lane in 'per-file:fw=0:gte=1' 'per-file:msc=8' 'per-file:msc=0' 'per-file:msc=x' 'per-file:msc=' 'per-file:msc=129' 'per-file:msc=09'; do
   rc=0; run_worker "$lane" "$tmp/vec" || rc=$?
-  if [ "$rc" -eq 64 ] && grep -q 'invalid lowering lane' "$tmp/err" && [ ! -e "$tmp/vec" ]; then
-    echo "PASS: worker refuses lane '$lane' before recording"
+  if [ "$rc" -eq 64 ] && [ ! -e "$tmp/vec" ]; then
+    echo "PASS: worker refuses phased/invalid lane '$lane' before recording"
   else
     echo "FAIL: lane '$lane' rc=$rc" >&2; cat "$tmp/err" >&2; fail=1
   fi
 done
 
-for bad in 0 x 129 09 99999999999999999999; do
+for phased_env in 'SIMPLE_FILE_WORKERS=0' 'SIMPLE_MIR_SHARD_INTERFACE_HIR=1' 'SIMPLE_MIR_SHARD_COUNT=8' 'SIMPLE_BOOTSTRAP_STAGE3_MIR_SHARD_COUNT=5'; do
   rc=0
-  env -i PATH=/usr/bin:/bin SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 CONTROL_RECORD="$tmp/expected" LANE_RECORD="$tmp/lane.txt" SIMPLE_FILE_WORKERS=0 \
-    SIMPLE_BOOTSTRAP_STAGE3_MIR_SHARD_COUNT="$bad" sh -c "$(cat "$tmp/resume.sh")" lane-test >"$tmp/out" 2>"$tmp/err" || rc=$?
-  if [ "$rc" -eq 1 ] && grep -q 'MIR shard count' "$tmp/err"; then
-    echo "PASS: resume refuses MIR shard count '$bad'"
+  env -i PATH=/usr/bin:/bin SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 CONTROL_RECORD="$tmp/expected" LANE_RECORD="$tmp/lane.txt" \
+    "$phased_env" sh -c "$(cat "$tmp/resume.sh")" lane-test >"$tmp/out" 2>"$tmp/err" || rc=$?
+  if [ "$rc" -eq 1 ]; then
+    echo "PASS: resume refuses phased env '$phased_env' even with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1"
   else
-    echo "FAIL: resume accepted MIR shard count '$bad' rc=$rc" >&2; cat "$tmp/err" >&2; fail=1
+    echo "FAIL: resume accepted phased env '$phased_env' rc=$rc" >&2; cat "$tmp/err" >&2; fail=1
   fi
 done
 exit "$fail"
