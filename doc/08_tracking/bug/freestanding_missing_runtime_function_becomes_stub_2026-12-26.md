@@ -1,6 +1,6 @@
 # A freestanding build turns a missing runtime function into a stub that answers 0
 
-**Status:** OPEN (P2)
+**Status:** FIXED (P2)
 **Date:** 2026-12-26
 
 With `SIMPLE_ALLOW_FREESTANDING_STUBS=1`, the Rust seed gives every runtime function that a freestanding link lacks a weak body

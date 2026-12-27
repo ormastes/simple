@@ -457,7 +457,7 @@ impl LlvmBackend {
                     BinOp::Compose => builder
                         .build_right_shift(l, r, false, "shr")
                         .map_err(|e| crate::error::factory::llvm_build_failed("build_right_shift", &e))?,
-                    BinOp::Pow => self.build_int_pow(l, r, builder, module)?,
+                    BinOp::Pow => self.build_int_pow(l, r, !is_unsigned(rhs_type), builder, module)?,
                     // Operators that require runtime support — return first operand as fallback.
                     // MIR `In`/`NotIn` never reach here: the MirInst::BinOp dispatch in
                     // functions.rs lowers them via `build_membership_binop` (rt_contains).
@@ -1422,6 +1422,7 @@ impl LlvmBackend {
         &self,
         base: inkwell::values::IntValue<'static>,
         exp: inkwell::values::IntValue<'static>,
+        exp_is_signed: bool,
         builder: &Builder<'static>,
         module: &Module<'static>,
     ) -> Result<inkwell::values::IntValue<'static>, CompileError> {
@@ -1434,28 +1435,32 @@ impl LlvmBackend {
             .get_parent()
             .ok_or_else(|| failed("int pow", &"insert block has no function"))?;
         let context = self.context_ref();
-        let neg_exp = context.append_basic_block(function, "ipow_neg_exp");
         let header = context.append_basic_block(function, "ipow_header");
         let body = context.append_basic_block(function, "ipow_body");
         let done = context.append_basic_block(function, "ipow_done");
         let one = ty.const_int(1, false);
         let zero = ty.const_zero();
-        let is_neg = builder
-            .build_int_compare(IntPredicate::SLT, exp, zero, "ipow_is_neg")
-            .map_err(|e| failed("icmp", &e))?;
-        builder
-            .build_conditional_branch(is_neg, neg_exp, header)
-            .map_err(|e| failed("br", &e))?;
+        if exp_is_signed {
+            let neg_exp = context.append_basic_block(function, "ipow_neg_exp");
+            let is_neg = builder
+                .build_int_compare(IntPredicate::SLT, exp, zero, "ipow_is_neg")
+                .map_err(|e| failed("icmp", &e))?;
+            builder
+                .build_conditional_branch(is_neg, neg_exp, header)
+                .map_err(|e| failed("br", &e))?;
 
-        builder.position_at_end(neg_exp);
-        let trap_func = module.get_function("rt_trap_negative_exponent").unwrap_or_else(|| {
-            let fn_type = context.void_type().fn_type(&[], false);
-            module.add_function("rt_trap_negative_exponent", fn_type, None)
-        });
-        builder
-            .build_call(trap_func, &[], "ipow_trap")
-            .map_err(|e| failed("rt_trap_negative_exponent", &e))?;
-        builder.build_unreachable().map_err(|e| failed("unreachable", &e))?;
+            builder.position_at_end(neg_exp);
+            let trap_func = module.get_function("rt_trap_negative_exponent").unwrap_or_else(|| {
+                let fn_type = context.void_type().fn_type(&[], false);
+                module.add_function("rt_trap_negative_exponent", fn_type, None)
+            });
+            builder
+                .build_call(trap_func, &[], "ipow_trap")
+                .map_err(|e| failed("rt_trap_negative_exponent", &e))?;
+            builder.build_unreachable().map_err(|e| failed("unreachable", &e))?;
+        } else {
+            builder.build_unconditional_branch(header).map_err(|e| failed("br", &e))?;
+        }
 
         builder.position_at_end(header);
         let acc = builder.build_phi(ty, "ipow_acc").map_err(|e| failed("phi", &e))?;
@@ -1464,8 +1469,13 @@ impl LlvmBackend {
         let acc_v = acc.as_basic_value().into_int_value();
         let cur_v = cur.as_basic_value().into_int_value();
         let left_v = left.as_basic_value().into_int_value();
+        let more_pred = if exp_is_signed {
+            IntPredicate::SGT
+        } else {
+            IntPredicate::NE
+        };
         let more = builder
-            .build_int_compare(IntPredicate::SGT, left_v, zero, "ipow_more")
+            .build_int_compare(more_pred, left_v, zero, "ipow_more")
             .map_err(|e| failed("icmp", &e))?;
         builder
             .build_conditional_branch(more, body, done)

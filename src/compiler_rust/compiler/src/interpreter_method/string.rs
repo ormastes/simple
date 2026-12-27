@@ -669,12 +669,21 @@ if let Value::Str(ref s) = recv_val {
             return Ok(Value::array(indices));
         }
         "join" => {
-            // join(array) - Join array elements with this string as delimiter
+            // join(array) - Join text array elements with this string as delimiter (Decision 39)
             // Example: ",".join(["a", "b", "c"]) -> "a,b,c"
             let arr_val = eval_arg(args, 0, Value::array(vec![]), env, functions, classes, enums, impl_methods)?;
             if let Value::Array(arr) = arr_val {
-                let parts: Vec<String> = arr.iter().map(|v| v.to_display_string()).collect();
-                return Ok(Value::text(parts.join(s)));
+                let mut joined: Vec<u8> = Vec::new();
+                for (i, v) in arr.iter().enumerate() {
+                    if i > 0 {
+                        joined.extend_from_slice(s.as_bytes());
+                    }
+                    match v.text_bytes_view() {
+                        Some(b) => joined.extend_from_slice(b),
+                        None => return Err(crate::error::CompileError::runtime("join needs text elements")),
+                    }
+                }
+                return Ok(Value::text_from_bytes(joined));
             } else {
                 return Err(crate::error::CompileError::semantic(
                     "join expects an array argument",

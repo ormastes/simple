@@ -437,7 +437,9 @@ fn dispatch_registers_c3a_tls13_ed25519_and_simd_row_family() {
 #[cfg(unix)]
 #[test]
 fn posix_abi_serves_path_identity_externs() {
-    for name in ["malloc", "free", "realpath", "readlink", "open", "read", "pread", "write", "close", "fsync"] {
+    for name in [
+        "malloc", "free", "realpath", "readlink", "open", "read", "pread", "write", "close", "fsync", "umask",
+    ] {
         assert!(super::posix_abi::is_supported_name(name), "{name} not served by posix_abi");
     }
     // retained_file_abi.spl's Linux branch declares statx/openat/geteuid;

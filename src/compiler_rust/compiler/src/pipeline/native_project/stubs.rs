@@ -680,6 +680,62 @@ fabricate a weak nil-returning stub.",
     ))
 }
 
+/// Emit freestanding C trap definitions for unresolved symbols.
+///
+/// A missing runtime function must never answer 0/nil silently (decision of
+/// 2026-12-04): each weak stub records its exact symbol name and halts via
+/// `rt_panic` (when defined in the link set), `serial_puts` (when defined in
+/// the link set), and `__builtin_trap()` + an infinite halt loop.
+pub(crate) fn freestanding_unresolved_stub_source(
+    unresolved: &[String],
+    defined: &std::collections::HashSet<String>,
+) -> String {
+    if unresolved.is_empty() {
+        return String::new();
+    }
+    let has_rt_panic = defined.contains("rt_panic");
+    let has_serial_puts = !has_rt_panic && defined.contains("serial_puts");
+    let mut code = String::new();
+    code.push_str("volatile const char *__simple_freestanding_missing_symbol = 0;\n");
+    if has_rt_panic {
+        code.push_str("extern void rt_panic(const char *msg, __stub_i64 len);\n");
+    } else if has_serial_puts {
+        code.push_str("extern void serial_puts(const char *msg);\n");
+    }
+    code.push_str(
+        "static __attribute__((noreturn, cold, noinline)) void __simple_freestanding_missing_trap(\n\
+         \x20   const char *msg,\n\
+         \x20   __stub_i64 msg_len,\n\
+         \x20   const char *name\n\
+         ) {\n\
+         \x20   (void)msg;\n\
+         \x20   (void)msg_len;\n\
+         \x20   __simple_freestanding_missing_symbol = name;\n",
+    );
+    if has_rt_panic {
+        code.push_str("    rt_panic(msg, msg_len);\n");
+    } else if has_serial_puts {
+        code.push_str("    serial_puts(\"[PANIC] \");\n    serial_puts(msg);\n    serial_puts(\"\\n\");\n");
+    }
+    code.push_str("    __builtin_trap();\n    for (;;) {}\n}\n\n");
+    for (i, sym) in unresolved.iter().enumerate() {
+        let wrapper = format!("__stub_fs_{}", i);
+        let msg = format!("freestanding target has no {sym}");
+        let msg_len = msg.len();
+        code.push_str(&format!(
+            "__attribute__((weak)) __stub_i64 {wrap}(void) __asm__(\"{sym}\");\n\
+             __attribute__((weak)) __stub_i64 {wrap}(void) {{\n\
+             \x20   __simple_freestanding_missing_trap(\"{msg}\", {msg_len}, \"{sym}\");\n\
+             }}\n\n",
+            wrap = wrapper,
+            sym = sym,
+            msg = msg,
+            msg_len = msg_len
+        ));
+    }
+    code
+}
+
 /// Generate a legacy stub object file for a FREESTANDING (cross) target.
 ///
 /// Unlike `generate_stub_object`, this does not emit asm using host instructions
@@ -857,7 +913,9 @@ pub(crate) fn generate_stub_object_freestanding(
     }
 
     let stub_c = temp_dir.join("_stubs_freestanding.c");
-    let mut code = String::from("/* Auto-generated freestanding stubs — weak definitions return 0 */\n");
+    let mut code = String::from(
+        "/* Auto-generated freestanding stubs — weak trap definitions stop and name the missing function */\n",
+    );
     code.push_str("typedef long long __stub_i64;\n\n");
     if compat_symbols.contains("str.repeat") {
         code.push_str(
@@ -999,19 +1057,9 @@ pub(crate) fn generate_stub_object_freestanding(
     }
     if matches!(unresolved_mode, FreestandingUnresolvedMode::EmitStubs) {
         // Guard at the fabrication site: report every symbol about to get a
-        // weak nil-returning body, and fail on any that is not baselined debt.
+        // weak trap body, and fail on any that is not baselined debt.
         check_fabricated_stub_ratchet(project_root, output, &unresolved)?;
-        for (i, sym) in unresolved.iter().enumerate() {
-            // Sanitize C identifier for the wrapper name; keep the external symbol
-            // name exact via an __asm__ label so the linker sees the mangled form.
-            let wrapper = format!("__stub_fs_{}", i);
-            code.push_str(&format!(
-                "__attribute__((weak)) __stub_i64 {wrap}(void) __asm__(\"{sym}\");\n\
-                 __attribute__((weak)) __stub_i64 {wrap}(void) {{ return 0; }}\n\n",
-                wrap = wrapper,
-                sym = sym
-            ));
-        }
+        code.push_str(&freestanding_unresolved_stub_source(&unresolved, &defined));
     }
 
     std::fs::write(&stub_c, &code).map_err(|e| format!("write freestanding stubs: {e}"))?;
@@ -2560,6 +2608,120 @@ mod tests {
             err.contains("rt_probe_new_symbol"),
             "ratchet error must name the new symbol: {err}"
         );
+    }
+
+    #[test]
+    fn freestanding_unresolved_stubs_trap_and_name_missing_symbol() {
+        let syms = vec!["rt_missing_alpha".to_string(), "rt_missing_beta".to_string()];
+
+        // Bare link set (no rt_panic, no serial_puts): records symbol name and traps; never returns 0.
+        let bare = freestanding_unresolved_stub_source(&syms, &HashSet::new());
+        assert!(!bare.contains("return 0;"), "must never fabricate a 0-returning stub:\n{bare}");
+        assert!(bare.contains("__builtin_trap();"), "{bare}");
+        assert!(bare.contains("freestanding target has no rt_missing_alpha"), "{bare}");
+        assert!(bare.contains("freestanding target has no rt_missing_beta"), "{bare}");
+        assert!(bare.contains("__asm__(\"rt_missing_alpha\")"), "{bare}");
+        assert!(bare.contains("__asm__(\"rt_missing_beta\")"), "{bare}");
+        assert!(!bare.contains("rt_panic("), "{bare}");
+        assert!(!bare.contains("serial_puts("), "{bare}");
+
+        // Link set defining rt_panic: routes through rt_panic(msg, msg_len) before trap.
+        let with_panic = freestanding_unresolved_stub_source(&syms, &HashSet::from(["rt_panic".to_string()]));
+        assert!(with_panic.contains("extern void rt_panic(const char *msg, __stub_i64 len);"), "{with_panic}");
+        assert!(with_panic.contains("rt_panic(msg, msg_len);"), "{with_panic}");
+        assert!(!with_panic.contains("return 0;"), "{with_panic}");
+
+        // Link set defining serial_puts (without rt_panic): prints message via serial_puts before trap.
+        let with_serial = freestanding_unresolved_stub_source(&syms, &HashSet::from(["serial_puts".to_string()]));
+        assert!(with_serial.contains("extern void serial_puts(const char *msg);"), "{with_serial}");
+        assert!(with_serial.contains("serial_puts(\"[PANIC] \");"), "{with_serial}");
+        assert!(!with_serial.contains("return 0;"), "{with_serial}");
+
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            use std::process::Command;
+
+            let dir = tempfile::tempdir().unwrap();
+            // 1. Bare trap probe: calling the missing symbol terminates via trap, never exit 0.
+            let stub_c = dir.path().join("stub_bare.c");
+            let stub_o = dir.path().join("stub_bare.o");
+            let main_c = dir.path().join("main_bare.c");
+            let bin_bare = dir.path().join("probe_bare");
+            std::fs::write(
+                &stub_c,
+                format!("typedef long long __stub_i64;\n{bare}"),
+            )
+            .unwrap();
+            let c1 = Command::new("cc")
+                .args(["-c", "-ffreestanding", "-nostdlib", "-fno-pie", "-ffunction-sections", "-fdata-sections"])
+                .arg(&stub_c)
+                .arg("-o")
+                .arg(&stub_o)
+                .output()
+                .unwrap();
+            assert!(c1.status.success(), "{}", String::from_utf8_lossy(&c1.stderr));
+            std::fs::write(
+                &main_c,
+                "extern long long rt_missing_alpha(void);\nint main(void) { return (int)rt_missing_alpha(); }\n",
+            )
+            .unwrap();
+            let l1 = Command::new("cc")
+                .arg("-no-pie")
+                .arg(&main_c)
+                .arg(&stub_o)
+                .arg("-o")
+                .arg(&bin_bare)
+                .output()
+                .unwrap();
+            assert!(l1.status.success(), "{}", String::from_utf8_lossy(&l1.stderr));
+            let run1 = Command::new(&bin_bare).output().unwrap();
+            assert!(
+                !run1.status.success(),
+                "calling a freestanding missing-function stub must stop the program, not return 0"
+            );
+
+            // 2. rt_panic probe: calling the missing symbol passes its exact name to rt_panic.
+            let stub_p_c = dir.path().join("stub_panic.c");
+            let stub_p_o = dir.path().join("stub_panic.o");
+            let main_p_c = dir.path().join("main_panic.c");
+            let bin_panic = dir.path().join("probe_panic");
+            std::fs::write(
+                &stub_p_c,
+                format!("typedef long long __stub_i64;\n{with_panic}"),
+            )
+            .unwrap();
+            let c2 = Command::new("cc")
+                .args(["-c", "-ffreestanding", "-nostdlib", "-fno-pie", "-ffunction-sections", "-fdata-sections"])
+                .arg(&stub_p_c)
+                .arg("-o")
+                .arg(&stub_p_o)
+                .output()
+                .unwrap();
+            assert!(c2.status.success(), "{}", String::from_utf8_lossy(&c2.stderr));
+            std::fs::write(
+                &main_p_c,
+                "#include <stdio.h>\n#include <stdlib.h>\n\
+                 extern long long rt_missing_alpha(void);\n\
+                 void rt_panic(const char *msg, long long len) { fwrite(msg, 1, (size_t)len, stderr); fputc('\\n', stderr); fflush(stderr); exit(77); }\n\
+                 int main(void) { return (int)rt_missing_alpha(); }\n",
+            )
+            .unwrap();
+            let l2 = Command::new("cc")
+                .arg("-no-pie")
+                .arg(&main_p_c)
+                .arg(&stub_p_o)
+                .arg("-o")
+                .arg(&bin_panic)
+                .output()
+                .unwrap();
+            assert!(l2.status.success(), "{}", String::from_utf8_lossy(&l2.stderr));
+            let run2 = Command::new(&bin_panic).output().unwrap();
+            assert_eq!(run2.status.code(), Some(77));
+            assert_eq!(
+                String::from_utf8_lossy(&run2.stderr).trim(),
+                "freestanding target has no rt_missing_alpha"
+            );
+        }
     }
 
     #[test]

@@ -946,10 +946,12 @@ fn flattened_owner_keeps_private_state_across_colliding_helpers() {
 #[test]
 fn real_vmm_sparse_init_preserves_active_root() {
     let dir = tempdir().unwrap();
-    let main_path = dir.path().join("main.spl");
+    let test_dir = dir.path().join("test");
+    fs::create_dir_all(&test_dir).unwrap();
+    let main_path = test_dir.join("main.spl");
     fs::write(
         &main_path,
-        "use os.kernel.boot.mmio.{mmio_reset_for_test}\nuse os.kernel.memory.pmm.{pmm_init_identity_range, pmm_get_manager}\nuse os.kernel.memory.vmm.{vmm_init_sparse_for_test, vmm_active_root}\n\nfn main() -> i32:\n    mmio_reset_for_test()\n    if not pmm_init_identity_range(64 * 1024 * 1024, 1024 * 1024, 2 * 1024 * 1024):\n        return 1\n    if not vmm_init_sparse_for_test(pmm_get_manager(), 0):\n        return 2\n    if vmm_active_root() == 0:\n        return 3\n    return 0\n",
+        "use os.kernel.boot.mmio.{mmio_reset_for_test}\nuse os.kernel.memory.pmm.{pmm_init_identity_range, pmm_get_manager}\nuse os.kernel.memory.vmm_core.{vmm_init_sparse_for_test, vmm_kernel_pml4_phys}\n\nfn main() -> i32:\n    mmio_reset_for_test()\n    if not pmm_init_identity_range(64 * 1024 * 1024, 1024 * 1024, 2 * 1024 * 1024):\n        return 1\n    if not vmm_init_sparse_for_test(pmm_get_manager(), 0):\n        return 2\n    if vmm_kernel_pml4_phys() == 0:\n        return 3\n    return 0\n",
     )
     .unwrap();
 

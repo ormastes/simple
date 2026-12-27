@@ -1,0 +1,41 @@
+# @cover src/compiler_rust/compiler/src/codegen/llvm/instructions.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: unsigned u8/u16/u32/u64 high-bit exponents succeed while signed negative exponents still trap
+
+Bug: seed_llvm_int_pow_refuses_large_u64_exponent_2026-12-24
+"""
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{process_run}
+
+fn power_u32(base: u32, exponent: u32) -> u32:
+    base ** exponent
+
+fn power_u16(base: u16, exponent: u16) -> u16:
+    base ** exponent
+
+fn run_snippet_stops(mode: text, code: text, expect_sub: text) -> bool:
+    val (out, err, code_rc) = process_run("env", ["SIMPLE_EXECUTION_MODE={mode}", simple_binary(), "-c", code])
+    val combined = "{out}\n{err}"
+    val has_passed = out.contains("passed")
+    code_rc != 0 and (not has_passed) and combined.contains(expect_sub)
+
+describe "unsigned integer exponent pow prevention":
+    it "handles u32 and u16 high-bit exponents plus zero and one exponents":
+        val top32: u32 = 1u32 << 31
+        expect(power_u32(1u32, top32)).to_equal(1u32)
+        expect(power_u32(3u32, top32)).to_equal(1u32)
+        expect(power_u32(3u32, top32 + 1u32)).to_equal(3u32)
+        expect(power_u32(5u32, 0u32)).to_equal(1u32)
+        expect(power_u32(5u32, 1u32)).to_equal(5u32)
+
+        val top16: u16 = 1u16 << 15
+        expect(power_u16(1u16, top16)).to_equal(1u16)
+        expect(power_u16(3u16, top16)).to_equal(1u16)
+        expect(power_u16(3u16, top16 + 1u16)).to_equal(3u16)
+
+    it "still traps on signed negative exponents in both interpreter and JIT":
+        val src = "fn main():\n    val a: i64 = 2\n    val e: i64 = -1\n    print a ** e\n    print \"passed\"\n"
+        for mode in ["interpret", "jit"]:
+            expect(run_snippet_stops(mode, src, "negative exponent not supported for integers")).to_equal(true)

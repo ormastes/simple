@@ -74,7 +74,7 @@ fn hir_accepts_valid_option_custom_enum_array_and_generic_patterns() {
         "fn main() -> i64:\n    val o: i64? = nil\n    match o:\n        case Some(v): v\n        case nil: -1\n",
         "fn main() -> i64:\n    val o: i64? = 42\n    if val Some(v) = o:\n        return v\n    0\n",
         "enum CustomOpt:\n    Some(i64)\n    None\nfn main() -> i64:\n    val c = CustomOpt.Some(7)\n    match c:\n        case Some(v): v\n        case None: 0\n",
-        "fn main() -> i64:\n    val xs = [10, 20]\n    xs.pop().unwrap_or(0)\n",
+        "fn main() -> i64:\n    var xs = [10, 20]\n    xs.pop().unwrap_or(0)\n",
         "fn dyn_check(o: Any) -> i64:\n    match o:\n        case Some(v): 1\n        case _: 5\n",
         "fn gen_check<T>(o: T) -> i64:\n    match o:\n        case Some(_): 1\n        case _: 0\n",
         "struct CustomWrap:\n    v: i64\n    fn unwrap_or(self, d: i64) -> i64:\n        self.v + d\nfn main() -> i64:\n    val w = CustomWrap(v: 3)\n    w.unwrap_or(4)\n",
