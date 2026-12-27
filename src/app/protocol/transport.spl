@@ -8,6 +8,41 @@ import sys
 import io.stdio as stdio
 import core.json as json
 
+val PROTOCOL_MAX_HEADER_LINES: Int = 128
+val PROTOCOL_MAX_HEADER_BYTES: Int = 65536
+val PROTOCOL_MAX_CONTENT_LENGTH: Int = 16777216
+
+fn _protocol_validate_content_length(length: Int) -> Result<Int, String>:
+    if length < 1:
+        return Err("Invalid Content-Length: must be >= 1")
+    if length > PROTOCOL_MAX_CONTENT_LENGTH:
+        return Err("Content-Length exceeds maximum ({PROTOCOL_MAX_CONTENT_LENGTH})")
+    Ok(length)
+
+fn _protocol_parse_content_length_line(line: String) -> Result<Option<Int>, String>:
+    val trimmed = line.trim()
+    if not trimmed.starts_with("Content-Length:"):
+        return Ok(None)
+    val parts = trimmed.split(":")
+    if parts.len() < 2:
+        return Err("Invalid Content-Length header")
+    val length_str = parts[1].trim()
+    val n = length_str.byte_len()
+    if n == 0 or n > 10:
+        return Err("Invalid Content-Length value")
+    var length: i64 = 0
+    var i: i64 = 0
+    while i < n:
+        val b = length_str.byte_at(i) as i64
+        if b < 48 or b > 57:
+            return Err("Invalid Content-Length: non-digit character")
+        length = length * 10 + (b - 48)
+        if length > PROTOCOL_MAX_CONTENT_LENGTH:
+            return Err("Content-Length exceeds maximum ({PROTOCOL_MAX_CONTENT_LENGTH})")
+        i = i + 1
+    val valid = _protocol_validate_content_length(length)?
+    Ok(Some(valid))
+
 # Read a JSON-RPC message from stdin
 # Messages use Content-Length header protocol:
 #   Content-Length: 123\r\n
@@ -15,29 +50,41 @@ import core.json as json
 #   {json payload}
 fn read_message() -> Result<Dict, String>:
     var content_length: Option<Int> = nil
+    var header_lines: Int = 0
+    var header_bytes: Int = 0
 
     loop:
         val line = stdio.read_line()?
+        if line.is_empty():
+            return Err("Unexpected EOF while reading headers")
+        header_lines = header_lines + 1
+        if header_lines > PROTOCOL_MAX_HEADER_LINES:
+            return Err("Too many header lines")
+        header_bytes = header_bytes + line.byte_len()
+        if header_bytes > PROTOCOL_MAX_HEADER_BYTES:
+            return Err("Header block exceeds maximum size")
         val trimmed = line.trim()
 
         if trimmed.is_empty():
             break
 
-        if trimmed.starts_with("Content-Length:"):
-            val parts = trimmed.split(":")
-            if parts.len() >= 2:
-                val length_str = parts[1].trim()
-                match length_str.parse_int():
-                    case Ok(length):
+        match _protocol_parse_content_length_line(trimmed)?:
+            case Some(length):
+                match content_length:
+                    case Some(existing):
+                        if existing != length:
+                            return Err("Conflicting Content-Length headers")
+                    case None:
                         content_length = Some(length)
-                    case Err(e):
-                        return Err("Invalid Content-Length: {e}")
+            case None:
+                pass
 
     match content_length:
         case None:
             return Err("Missing Content-Length header")
         case Some(length):
-            val content = stdio.read_exact(length)?
+            val valid_length = _protocol_validate_content_length(length)?
+            val content = stdio.read_exact(valid_length)?
 
             match json.parse(content):
                 case Ok(parsed):
