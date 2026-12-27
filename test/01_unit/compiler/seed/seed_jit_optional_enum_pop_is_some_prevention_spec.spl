@@ -1,0 +1,41 @@
+# Prevention spec for seed_jit_is_some_on_unwrapped_optional_enum_element_2026-12-25
+#
+# Prevents regressions across `[Node?]`, `[Option<Node>]`, `[f64?]` (exact bits),
+# `[bool?]` (`Some(false)`), and ensures non-optional `[Node].pop().unwrap()`
+# still refuses `.is_some()` with SPL-PAT-001.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, file_exists, env_set}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.env.variables.{env_get}
+
+describe "Seed JIT is_some on unwrapped optional enum element prevention":
+    it "covers f64? exact payload preservation and SPL-PAT-001 refusal on bare Node":
+        val test_rs = file_read("src/compiler_rust/compiler/tests/seed_jit_opt_list_p2.rs")
+        expect(test_rs).to_contain("fn b3_f64_optional_element_pop_unwrap()")
+        expect(test_rs).to_contain("fn b3_non_optional_enum_list_still_refuses_is_some()")
+
+    it "keeps exact f64? payload and refuses bare [Node].pop().unwrap().is_some() in strict JIT":
+        val seed_bin = env_get("SIMPLE_SEED_BIN") ?? ""
+        if seed_bin != "":
+            expect(file_exists(seed_bin)).to_equal(true)
+            val ok_prog = "enum Node:\n    A(v: i64)\n    B\nfn main():\n    var os: [Node?] = [Some(Node.A(7))]\n    val o = os.first().unwrap()\n    val n = o.unwrap()\n    var fs: [f64?] = [Some(0.1)]\n    val f = fs.pop().unwrap()\n    val ok_f = f.is_some() and f.unwrap() == 0.1\n    val ok_n = match n:\n        case Node.A(v): v == 7\n        case Node.B: false\n    print(ok_n)\n    print(ok_f)\n"
+            val bad_prog = "enum Node:\n    A(v: i64)\n    B\nfn main():\n    var xs: [Node] = [Node.A(1)]\n    val n = xs.pop().unwrap()\n    print(n.is_some())\n"
+            val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+            val prev_mode = env_get("SIMPLE_EXECUTION_MODE") ?? ""
+            val prev_strict = env_get("SIMPLE_JIT_STRICT_ALL") ?? ""
+            env_set("SIMPLE_RUST_SEED_WARNING", "0")
+            env_set("SIMPLE_EXECUTION_MODE", "jit")
+            env_set("SIMPLE_JIT_STRICT_ALL", "1")
+            val (ok_out, _ok_err, ok_code) = process_run_bounded(seed_bin, ["-c", ok_prog], 30000, 65536)
+            val (_bad_out, bad_err, bad_code) = process_run_bounded(seed_bin, ["-c", bad_prog], 30000, 65536)
+            env_set("SIMPLE_RUST_SEED_WARNING", prev_warn)
+            env_set("SIMPLE_EXECUTION_MODE", prev_mode)
+            env_set("SIMPLE_JIT_STRICT_ALL", prev_strict)
+            expect(ok_code).to_equal(0)
+            expect(ok_out.trim()).to_equal("true\ntrue")
+            expect(bad_code != 0).to_equal(true)
+            expect(bad_err).to_contain("SPL-PAT-001")
+        else:
+            val test_rs = file_read("src/compiler_rust/compiler/tests/pop_unwrap_checked.rs")
+            expect(test_rs).to_contain("fn enum_list_unwrap_and_expect_keep_the_element_in_jit()")

@@ -3571,6 +3571,7 @@ impl LlvmBackend {
                     "write_span" => Some("rt_array_write_span"),
                     "fill_span" => Some("rt_array_fill_span"),
                     "pop" => Some("rt_array_pop"),
+                    "sum" => Some("rt_array_sum"),
                     // Keep the LLVM bootstrap table synchronized with the
                     // Cranelift and pure-Simple lowerers. `write_span` is an
                     // array-only mutator whose expression result is the count

@@ -1828,6 +1828,43 @@ fn handle_method_call_with_self_update_inner(
                 env.clone()
             };
 
+            // Lazy `.unwrap_or(default)` on a chained receiver (`val a =
+            // xs.first().unwrap_or(f())`): match `evaluate_method_call` by
+            // skipping evaluation of `default` when `inner_result` is present.
+            if method == "unwrap_or" && args.len() == 1 {
+                let present = match &inner_result {
+                    Value::Nil => None,
+                    Value::Enum {
+                        enum_name,
+                        variant,
+                        payload,
+                    } if enum_name == "Option" => {
+                        if variant == "Some" {
+                            Some(payload.as_deref().cloned().unwrap_or(Value::Nil))
+                        } else {
+                            None
+                        }
+                    }
+                    Value::Enum {
+                        enum_name,
+                        variant,
+                        payload,
+                    } if enum_name == "Result" => {
+                        if variant == "Ok" {
+                            Some(payload.as_deref().cloned().unwrap_or(Value::Nil))
+                        } else {
+                            None
+                        }
+                    }
+                    other => Some(other.clone()),
+                };
+                let outer_result = match present {
+                    Some(v) => v,
+                    None => evaluate_expr(&args[0].value, &mut working_env, functions, classes, enums, impl_methods)?,
+                };
+                return Ok((outer_result, inner_update));
+            }
+
             // Now call the outer method on the inner result
             // Evaluate the arguments first
             let mut eval_args = Vec::new();

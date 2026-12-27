@@ -1059,7 +1059,7 @@ impl Lowerer {
                     } else {
                         TypeId::ANY
                     }
-                } else if let Some(inferred) = infer_const_array_type(&mut self.module.types, &s.value) {
+                } else if let Some(inferred) = self.infer_module_global_array_type(&s.value) {
                     inferred
                 } else {
                     TypeId::ANY
@@ -1252,7 +1252,7 @@ impl Lowerer {
                     } else if let Some(inferred) = l
                         .value
                         .as_ref()
-                        .and_then(|v| infer_const_array_type(&mut self.module.types, v))
+                        .and_then(|v| self.infer_module_global_array_type(v))
                     {
                         inferred
                     } else {
@@ -2402,6 +2402,49 @@ impl Lowerer {
     /// ANY slot and in a typed slot alike, so the global's representation and
     /// its initializer are unchanged. A scalar result keeps ANY (the slot
     /// stays tagged).
+    /// Infer a concrete `HirType::Array` for a module-level global initializer
+    /// such as `[1.5]` or `a.concat(b)` (including chained array-preserving
+    /// methods on already-typed array globals/literals). Without this, an
+    /// unannotated module global `var k = a.concat(b)` stayed `TypeId::ANY` and
+    /// `k.sum()` missed the typed array lowering (bug:
+    /// seed_jit_f64_list_sum_without_annotation_not_found_2026-12-25).
+    fn infer_module_global_array_type(&mut self, expr: &Expr) -> Option<TypeId> {
+        if let Some(ty) = infer_const_array_type(&mut self.module.types, expr) {
+            return Some(ty);
+        }
+        match expr {
+            Expr::Identifier(name) => {
+                let ty = *self.globals.get(name.as_str())?;
+                matches!(self.module.types.get(ty), Some(HirType::Array { .. })).then_some(ty)
+            }
+            Expr::MethodCall {
+                receiver, method, args, ..
+            } => {
+                let recv_ty = self.infer_module_global_array_type(receiver)?;
+                let (element, size) = match self.module.types.get(recv_ty) {
+                    Some(HirType::Array { element, size }) => (*element, *size),
+                    _ => return None,
+                };
+                match method.as_str() {
+                    "concat" if args.len() == 1 => Some(if size.is_none() {
+                        recv_ty
+                    } else {
+                        self.module.types.register(HirType::Array { element, size: None })
+                    }),
+                    "slice" | "filter" | "take" | "skip" | "drop" | "insert" | "reversed" | "sorted" | "sort_desc" => {
+                        Some(if size.is_none() {
+                            recv_ty
+                        } else {
+                            self.module.types.register(HirType::Array { element, size: None })
+                        })
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     fn refine_module_global_types(&mut self, ast_module: &Module) {
         for item in &ast_module.items {
             let Node::Let(l) = item else { continue };

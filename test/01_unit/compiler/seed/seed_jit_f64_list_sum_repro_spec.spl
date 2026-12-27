@@ -1,0 +1,53 @@
+# Reproducer spec for seed_jit_f64_list_sum_without_annotation_not_found_2026-12-25
+#
+# Verifies that `val a: [f64] = [1.5]; val b: [f64] = [2.5]; var k = a.concat(b); k.sum()`
+# answers `4.0` (both inside `fn main()` and at module scope, without a type annotation on `k`)
+# in both interpreter and strict seed JIT lanes.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, file_exists, env_set}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.env.variables.{env_get}
+
+describe "Seed JIT unannotated [f64] concat sum reproducer":
+    it "preserves array typing for module-level concat and maps erased .sum() to rt_array_sum":
+        val mod_pass = file_read("src/compiler_rust/compiler/src/hir/lower/module_lowering/module_pass.rs")
+        val expr_mod = file_read("src/compiler_rust/compiler/src/hir/lower/expr/mod.rs")
+        val closures = file_read("src/compiler_rust/compiler/src/codegen/instr/closures_structs.rs")
+        expect(mod_pass).to_contain("fn infer_module_global_array_type")
+        expect(expr_mod).to_contain("\"sum\" if hir_args.is_empty() => Some(TypeId::ANY)")
+        expect(closures).to_contain("\"sum\" if args.is_empty() => \"rt_array_sum\"")
+
+    it "evaluates unannotated var k = a.concat(b); k.sum() == 4.0 in interpreter and strict JIT":
+        val seed_bin = env_get("SIMPLE_SEED_BIN") ?? ""
+        if seed_bin != "":
+            expect(file_exists(seed_bin)).to_equal(true)
+            val local_prog = "fn main():\n    val a: [f64] = [1.5]\n    val b: [f64] = [2.5]\n    var k = a.concat(b)\n    print(k.sum())\n"
+            val global_prog = "val a: [f64] = [1.5]\nval b: [f64] = [2.5]\nvar k = a.concat(b)\nfn main():\n    print(k.sum())\n"
+            val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+            val prev_mode = env_get("SIMPLE_EXECUTION_MODE") ?? ""
+            val prev_strict = env_get("SIMPLE_JIT_STRICT_ALL") ?? ""
+            env_set("SIMPLE_RUST_SEED_WARNING", "0")
+            env_set("SIMPLE_EXECUTION_MODE", "interpreter")
+            val (il_out, _il_err, il_code) = process_run_bounded(seed_bin, ["-c", local_prog], 30000, 65536)
+            val (ig_out, _ig_err, ig_code) = process_run_bounded(seed_bin, ["-c", global_prog], 30000, 65536)
+            env_set("SIMPLE_EXECUTION_MODE", "jit")
+            env_set("SIMPLE_JIT_STRICT_ALL", "1")
+            val (jl_out, jl_err, jl_code) = process_run_bounded(seed_bin, ["-c", local_prog], 30000, 65536)
+            val (jg_out, jg_err, jg_code) = process_run_bounded(seed_bin, ["-c", global_prog], 30000, 65536)
+            env_set("SIMPLE_RUST_SEED_WARNING", prev_warn)
+            env_set("SIMPLE_EXECUTION_MODE", prev_mode)
+            env_set("SIMPLE_JIT_STRICT_ALL", prev_strict)
+            expect(il_code).to_equal(0)
+            expect(il_out.trim()).to_equal("4.0")
+            expect(ig_code).to_equal(0)
+            expect(ig_out.trim()).to_equal("4.0")
+            expect(jl_code).to_equal(0)
+            expect(jl_out.trim()).to_equal("4.0")
+            expect(jl_err.contains("Function 'sum' not found")).to_equal(false)
+            expect(jg_code).to_equal(0)
+            expect(jg_out.trim()).to_equal("4.0")
+            expect(jg_err.contains("Function 'sum' not found")).to_equal(false)
+        else:
+            val test_rs = file_read("src/compiler_rust/compiler/tests/seed_jit_opt_list_p2.rs")
+            expect(test_rs).to_contain("fn b1_f64_list_concat_sum_local_and_module_globals_and_erased()")

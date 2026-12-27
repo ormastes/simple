@@ -2242,6 +2242,7 @@ impl LlvmBackend {
             // Array methods (verified as T symbols)
             "push" => Some("rt_array_push"),
             "pop" => Some("rt_array_pop"),
+            "sum" => Some("rt_array_sum"),
             "sort" => Some("rt_array_sort"),
             "reverse" => Some("rt_array_reverse"),
             "join" => Some("rt_array_join"),
@@ -2510,6 +2511,7 @@ impl LlvmBackend {
                 "rfind" | "last_index_of" => Some("rt_string_rfind"),
                 "push" => Some("rt_array_push"),
                 "pop" => Some("rt_array_pop"),
+                "sum" => Some("rt_array_sum"),
                 "sort" => Some("rt_array_sort"),
                 "reverse" => Some("rt_array_reverse"),
                 "clear" => Some("rt_clear"),

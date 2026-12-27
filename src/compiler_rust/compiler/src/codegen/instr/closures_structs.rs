@@ -3574,6 +3574,7 @@ fn try_compile_builtin_method_call<M: Module>(
         // receiver and leave the array contract unchanged.
         "push" | "append" => "rt_push",
         "pop" => "rt_pop",
+        "sum" if args.is_empty() => "rt_array_sum",
         "clear" => "rt_clear",
         // Bulk in-place span copy — JIT counterpart of the interpreter's
         // `arr.write_span(src, dst_off, src_off, count)` mutating method
