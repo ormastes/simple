@@ -1,7 +1,6 @@
 # `ssod serve` publishes and signs with keys that are in its source
 
-- **Status:** `serve` is refused since 2026-12-23. Open until the program with a
-  key file of its own replaces this one.
+- **Status:** CLOSED (2026-12-27, W5-SSOD-SECURITY-P1; `_deterministic_seed` removed and replaced by `SsodKeystoreV1` sealed OS CSPRNG keystore + `ServicePump` + native TLS + `ssod.admin` bearer auth; `serve` refused without `--insecure-loopback` or `--config` TLS).
 - **Severity:** P1, security
 - **Spec:** `test/03_system/app/ssod/ssod_serve_refused_spec.spl`
 
@@ -53,3 +52,12 @@ unpacked archive. The keys are the same in all these versions.
 
 `serve` ends with exit code 1 and says why; the code that listened is gone.
 `jwks` says on stderr that these are demonstration keys that nobody may trust.
+
+## Resolution (2026-12-27)
+
+Closed at `5696959ed0eb24cbc6c20d27b63be436982512ef` on `release/1.0.0` (following
+`980577fa55`..`83ac177d2c`): `_deterministic_seed` was removed entirely and
+replaced with `SsodKeystoreV1` (4 OS CSPRNG Ed25519 seeds sealed with Argon2id +
+ChaCha20-Poly1305), `ServicePump` + `PasswordPool`, native TLS, loopback-only
+default bind, and `ssod.admin`-scoped bearer auth on privileged endpoints.
+Verified 59/59 PASS across 12 specs (`doc/08_tracking/evidence/w5_ssod_security_p1_2026-12-27.md`).
