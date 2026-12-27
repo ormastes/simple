@@ -1,0 +1,278 @@
+# @cover src/lib/nogc_sync_mut/ui/studio_text_area.spl
+"""
+# StudioTextAreaState — Multi-Line Editing, Per-Line Cache, Soft Wrap, 2D Drag & UTF-8 Integrity Spec
+
+Verifies:
+- Multi-line newline insertion and line joining via Backspace & Delete
+- Per-line advance cache O(1) hit reuse on untouched lines after editing line k
+- Soft word-wrap visual row layout vs horizontal scroll mode
+- 2D multi-line mouse drag selection (forward & reverse), edge auto-scroll,
+  double-click word select, and triple-click line select
+- Up/Down caret navigation preserving preferred_x_px across empty lines
+- Multi-byte UTF-8 (Hangul, Japanese, Chinese, Arabic) Backspace integrity
+- Multi-line Copy/Cut/Paste, Undo/Redo, IME preedit flush, scroll_by clamping,
+  and studio_draw_text_area_fast rendering with selection & scrollbar thumb
+"""
+
+use std.spec.{describe, it, expect}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.nogc_sync_mut.ui.studio_font_kit.{StudioMultiScriptFonts}
+use std.nogc_sync_mut.ui.studio_text_area.{
+    StudioTextAreaState,
+    studio_draw_text_area_fast
+}
+
+fn _ta_test_fonts() -> StudioMultiScriptFonts:
+    # Deterministic fallback metrics: at size_px=20, each codepoint advance is 11px
+    StudioMultiScriptFonts(
+        ui_sans: "",
+        code_mono: "",
+        cjk_hangul: "",
+        arabic: "",
+        devanagari: ""
+    )
+
+describe "StudioTextAreaState multi-line editing & UTF-8 integrity":
+
+    it "inserts newlines, tracks line_count, and joins lines cleanly on backspace and delete":
+        var ta = StudioTextAreaState.create("hello\r\nworld")
+        expect(ta.text).to_equal("hello\nworld")
+        expect(ta.line_count()).to_equal(2)
+
+        ta.insert_newline()
+        ta.insert_text("third")
+        expect(ta.line_count()).to_equal(3)
+        expect(ta.text).to_equal("hello\nworld\nthird")
+
+        # Move to start of line 2 ("third") and backspace to join with "world"
+        ta.move_home(false)
+        ta.backspace()
+        expect(ta.line_count()).to_equal(2)
+        expect(ta.text).to_equal("hello\nworldthird")
+
+        # Move to end of line 0 ("hello") and delete_forward to join with line 1
+        ta.cursor_cp = 5
+        ta.sel_anchor_cp = 5
+        ta.delete_forward()
+        expect(ta.line_count()).to_equal(1)
+        expect(ta.text).to_equal("helloworldthird")
+
+    it "deletes multi-byte UTF-8 Hangul, Japanese, Chinese, and Arabic characters cleanly without corruption":
+        var ta = StudioTextAreaState.create("한글入力中文العربية")
+        val initial_cps = ta.codepoint_len()
+        expect(initial_cps).to_equal(13)
+
+        # Backspace 7 times removes "العربية" (7 Arabic codepoints, 14 UTF-8 bytes)
+        var i: i64 = 0
+        while i < 7:
+            ta.backspace()
+            i = i + 1
+        expect(ta.text).to_equal("한글入力中文")
+        expect(ta.codepoint_len()).to_equal(6)
+
+        # Backspace 2 times removes "中文"
+        ta.backspace()
+        ta.backspace()
+        expect(ta.text).to_equal("한글入力")
+
+        # Backspace 2 times removes "入力"
+        ta.backspace()
+        ta.backspace()
+        expect(ta.text).to_equal("한글")
+
+        # Backspace 1 time removes "글" (3 UTF-8 bytes), leaving intact "한"
+        ta.backspace()
+        expect(ta.text).to_equal("한")
+        expect(ta.codepoint_len()).to_equal(1)
+
+        ta.backspace()
+        expect(ta.text).to_equal("")
+        expect(ta.codepoint_len()).to_equal(0)
+
+describe "StudioTextAreaState per-line advance cache & soft word-wrap":
+
+    it "reuses cached advances in O(1) for untouched lines when editing a single line":
+        val fonts = _ta_test_fonts()
+        var ta = StudioTextAreaState.create("line0\nline1\nline2\nline3\nline4")
+        expect(ta.line_count()).to_equal(5)
+
+        # Warm cache for all 5 lines
+        var li: i64 = 0
+        while li < 5:
+            val _ = ta.get_line_advances(li, fonts, 20)
+            li = li + 1
+        val misses_after_warm = ta.cached_line_misses
+        val hits_after_warm = ta.cached_line_hits
+        expect(misses_after_warm).to_equal(5)
+
+        # Edit ONLY line 2 ("line2" -> "line2X")
+        ta.cursor_cp = 17
+        ta.sel_anchor_cp = 17
+        ta.insert_text("X")
+        expect(ta.buf.line_text(2)).to_equal("line2X")
+
+        # Re-query all 5 lines: 4 untouched lines must be cache hits, only line 2 misses
+        li = 0
+        while li < 5:
+            val _ = ta.get_line_advances(li, fonts, 20)
+            li = li + 1
+        expect(ta.cached_line_hits - hits_after_warm).to_equal(4)
+        expect(ta.cached_line_misses - misses_after_warm).to_equal(1)
+
+    it "wraps long lines at word boundaries when wrap_lines is true and keeps single row when false":
+        val fonts = _ta_test_fonts()
+        var ta = StudioTextAreaState.create("alpha beta gamma delta", "", true)
+        # 22 chars * 11px = 242px; at viewport_w = 120px (~10 chars), must wrap into >= 2 rows
+        val wrapped = ta.build_visual_rows(120, fonts, 20)
+        expect(wrapped.len()).to_be_greater_than(1)
+        expect(wrapped[0].start_cp).to_equal(0)
+        expect(wrapped[wrapped.len() - 1].end_cp).to_equal(22)
+
+        ta.wrap_lines = false
+        val unwrapped = ta.build_visual_rows(120, fonts, 20)
+        expect(unwrapped.len()).to_equal(1)
+        expect(unwrapped[0].end_cp).to_equal(22)
+
+    it "hit-tests, scrolls, and navigates Up/Down across wrapped visual rows":
+        val fonts = _ta_test_fonts()
+        var ta = StudioTextAreaState.create("alpha beta gamma delta epsilon zeta", "", true)
+        # 35 chars * 11px = 385px; at viewport_w = 120px wraps into >= 3 visual rows
+        val rows = ta.build_visual_rows(120, fonts, 20)
+        expect(rows.len()).to_be_greater_than(2)
+        ta.last_wrap_w_px = 120
+        ta.last_visual_row_count = rows.len()
+
+        # Click visual row 1 (y=28, line_h=24) at x=0 -> must land at rows[1].start_cp (> 0)
+        ta.on_pointer_down(0, 28, false, 100, fonts, 20, 24, 120)
+        expect(ta.cursor_cp).to_equal(rows[1].start_cp)
+        expect(ta.cursor_cp).to_be_greater_than(0)
+
+        # Down moves to visual row 2; Up returns to visual row 1
+        ta.move_down(false, fonts, 20)
+        expect(ta.cursor_cp).to_equal(rows[2].start_cp)
+        ta.move_up(false, fonts, 20)
+        expect(ta.cursor_cp).to_equal(rows[1].start_cp)
+
+        # Scroll by 24px in a 40px-tall viewport must scroll (not clamp to 0 from line_count=1)
+        ta.scroll_by(24, 40, 24)
+        expect(ta.scroll_y_px).to_be_greater_than(0)
+
+        # ensure_cursor_visible scrolls down to reveal last visual row
+        ta.scroll_y_px = 0
+        ta.cursor_cp = ta.codepoint_len()
+        ta.ensure_cursor_visible(120, 40, fonts, 20, 24)
+        expect(ta.scroll_y_px).to_be_greater_than(0)
+
+describe "StudioTextAreaState 2D drag selection, Up/Down preferred_x_px & clipboard":
+
+    it "preserves preferred_x_px across empty lines during Up and Down navigation":
+        val fonts = _ta_test_fonts()
+        var ta = StudioTextAreaState.create("Hello World\n\nHello Simple")
+        # Place caret on line 0 at col 8 ('r' in "Hello World")
+        ta.cursor_cp = 8
+        ta.sel_anchor_cp = 8
+        expect(ta.preferred_x_px).to_equal(-1)
+
+        # Down to empty line 1: col becomes 0, preferred_x_px retained at 8*11 = 88px
+        ta.move_down(false, fonts, 20)
+        expect(ta.cursor_cp).to_equal(12)
+        expect(ta.preferred_x_px).to_equal(88)
+
+        # Down to line 2 ("Hello Simple", start_cp=13): lands back at col 8 -> cp 21
+        ta.move_down(false, fonts, 20)
+        expect(ta.cursor_cp).to_equal(21)
+        expect(ta.preferred_x_px).to_equal(88)
+
+        # Up twice returns to line 0 col 8
+        ta.move_up(false, fonts, 20)
+        expect(ta.cursor_cp).to_equal(12)
+        ta.move_up(false, fonts, 20)
+        expect(ta.cursor_cp).to_equal(8)
+
+        # Horizontal move resets preferred_x_px
+        ta.move_left(false)
+        expect(ta.preferred_x_px).to_equal(-1)
+
+    it "supports 2D multi-line mouse drag selection, vertical auto-scroll, double & triple click":
+        val fonts = _ta_test_fonts()
+        var ta = StudioTextAreaState.create("first line\nsecond line\nthird line\nfourth line\nfifth line")
+        # line_h_px = 20, size_px = 20 (11px/char)
+        # Click on line 0 at x=66 (col 6: "line")
+        ta.on_pointer_down(66, 5, false, 100, fonts, 20, 20)
+        expect(ta.is_dragging).to_equal(true)
+        expect(ta.cursor_cp).to_equal(6)
+
+        # Drag to line 2 at x=55 (col 5 -> "third")
+        val changed = ta.on_pointer_drag(55, 45, 200, 60, fonts, 20, 20)
+        expect(changed).to_equal(true)
+        expect(ta.selected_text()).to_equal("line\nsecond line\nthird")
+
+        # Drag past bottom of 60px viewport (5 lines * 20 = 100px > 60px) -> auto-scrolls scroll_y_px
+        val scrolled = ta.on_pointer_drag(55, 85, 200, 60, fonts, 20, 20)
+        expect(scrolled).to_equal(true)
+        expect(ta.scroll_y_px).to_be_greater_than(0)
+
+        ta.on_pointer_up()
+        expect(ta.is_dragging).to_equal(false)
+
+        # Reset scroll and test double-click (word) and triple-click (line)
+        ta.scroll_y_px = 0
+        ta.on_pointer_down(22, 25, false, 1000, fonts, 20, 20)
+        ta.on_pointer_up()
+        ta.on_pointer_down(22, 25, false, 1150, fonts, 20, 20)
+        expect(ta.selected_text()).to_equal("second")
+        ta.on_pointer_up()
+        ta.on_pointer_down(22, 25, false, 1300, fonts, 20, 20)
+        expect(ta.selected_text()).to_equal("second line")
+
+    it "supports multi-line copy/cut/paste, undo/redo, scroll_by clamping, IME flush & Engine2D render":
+        val fonts = _ta_test_fonts()
+        var ta = StudioTextAreaState.create("row1\nrow2\nrow3\nrow4\nrow5")
+        ta.focused = true
+
+        # Select across rows 1..3 (partial start + full middle + partial end)
+        ta.sel_anchor_cp = 2
+        ta.cursor_cp = 12
+        expect(ta.copy_selection()).to_equal("w1\nrow2\nro")
+
+        # Render with multi-line selection & scrollbar thumb
+        var eng = Engine2D.create_offscreen(240, 80)
+        ta = studio_draw_text_area_fast(
+            eng, fonts, ta, 4, 4, 232, 72, 8, 6, 14, 20,
+            0xFFF2F5FAu32, 0xFF8A94A6u32, 0x554C8BF5u32, 0xFF4C8BF5u32
+        )
+        expect(ta.cached_lines.len()).to_be_greater_than(0)
+
+        # Cut and paste multi-line clipboard
+        val cut = ta.cut_selection()
+        expect(cut).to_equal("w1\nrow2\nro")
+        expect(ta.text).to_equal("row3\nrow4\nrow5")
+
+        ta.paste_text("A\r\nB")
+        expect(ta.text).to_equal("roA\nBw3\nrow4\nrow5")
+
+        # Undo restores before paste, second undo restores before cut
+        expect(ta.undo()).to_equal(true)
+        expect(ta.text).to_equal("row3\nrow4\nrow5")
+        expect(ta.undo()).to_equal(true)
+        expect(ta.text).to_equal("row1\nrow2\nrow3\nrow4\nrow5")
+        expect(ta.redo()).to_equal(true)
+        expect(ta.text).to_equal("row3\nrow4\nrow5")
+
+        # IME preedit flush before insert_newline
+        ta.set_ime_preedit("한글", 0, 2)
+        ta = studio_draw_text_area_fast(
+            eng, fonts, ta, 4, 4, 232, 72, 8, 6, 14, 20,
+            0xFFF2F5FAu32, 0xFF8A94A6u32, 0x554C8BF5u32, 0xFF4C8BF5u32
+        )
+        ta.insert_newline()
+        expect(ta.ime_preedit).to_equal("")
+        expect(ta.ime_commit_epoch).to_equal(1)
+        expect(ta.text).to_contain("한글\n")
+
+        # scroll_by clamps cleanly within [0, max_sy]
+        ta.scroll_by(1000, 60, 20)
+        val max_scroll = ta.scroll_y_px
+        expect(max_scroll).to_be_greater_than(0)
+        ta.scroll_by(-9999, 60, 20)
+        expect(ta.scroll_y_px).to_equal(0)

@@ -1,0 +1,314 @@
+# @cover src/lib/nogc_sync_mut/ui/studio_text_buffer.spl
+# @cover src/lib/nogc_sync_mut/ui/studio_text_field.spl
+"""
+# StudioTextBuffer & StudioTextFieldState — Drag Selection, Clipboard, Undo/Redo & IME Unit Spec
+
+Verifies:
+- StudioTextBuffer O(1) cp_to_byte index, line_start_cps, monotonic revision,
+  UTF-8 multi-byte slicing, grapheme stepping, and 64-entry coalesced undo/redo ring
+- StudioTextFieldState mouse-down + drag selection (LTR & RTL), drag-past-edge
+  auto-scroll, Shift+click extend, double-click word select, triple-click select-all
+- Typing replaces selection from min(anchor, cursor); Backspace/Delete collapse selection
+- Copy/Cut/Paste (including CRLF/CR/LF sanitization & password refusal), Undo/Redo
+- IME preedit atomic flush (ime_commit_epoch) before pointer/arrow/edit operations
+- studio_draw_text_field_fast reusing cached_advs_px with selection, preedit & caret
+"""
+
+use std.spec.{describe, it, expect}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.nogc_sync_mut.ui.studio_font_kit.{StudioMultiScriptFonts}
+use std.nogc_sync_mut.ui.studio_text_buffer.{
+    STUDIO_UNDO_MAX_ENTRIES,
+    STUDIO_EDIT_OTHER,
+    STUDIO_EDIT_INSERT_CHAR,
+    StudioTextBuffer,
+    stb_sanitize_single_line
+}
+use std.nogc_sync_mut.ui.studio_text_field.{
+    STUDIO_MOD_CTRL,
+    STUDIO_MOD_META,
+    studio_is_primary_mod,
+    StudioTextFieldState,
+    studio_draw_text_field_fast
+}
+
+fn _test_fonts() -> StudioMultiScriptFonts:
+    # Deterministic fallback metrics: at size_px=20, each codepoint advance is 11px
+    StudioMultiScriptFonts(
+        ui_sans: "",
+        code_mono: "",
+        cjk_hangul: "",
+        arabic: "",
+        devanagari: ""
+    )
+
+describe "StudioTextBuffer core indexing & 64-entry undo ring":
+
+    it "maintains O(1) cp_to_byte, line_start_cps, and monotonic revision on UTF-8 edits":
+        var buf = StudioTextBuffer.create("ab\n한글\n日本")
+        expect(buf.codepoint_len()).to_equal(8)
+        expect(buf.line_count()).to_equal(3)
+        expect(buf.line_text(0)).to_equal("ab")
+        expect(buf.line_text(1)).to_equal("한글")
+        expect(buf.line_text(2)).to_equal("日本")
+        # 'a'(1) + 'b'(1) + '\n'(1) = 3, '한'(3) = 6, '글'(3) = 9
+        expect(buf.byte_offset_for_cp(3)).to_equal(3)
+        expect(buf.byte_offset_for_cp(4)).to_equal(6)
+        expect(buf.byte_offset_for_cp(5)).to_equal(9)
+        expect(buf.slice_cp(3, 5)).to_equal("한글")
+
+        val rev0 = buf.revision
+        val next_cp = buf.replace_cp_range(3, 5, "서울")
+        expect(next_cp).to_equal(5)
+        expect(buf.revision).to_be_greater_than(rev0)
+        expect(buf.line_text(1)).to_equal("서울")
+
+    it "caps undo history at 64 entries and coalesces contiguous single-char typing":
+        var buf = StudioTextBuffer.create("")
+        # Coalesce "a", "b", "c" into 1 undo entry
+        buf.push_undo(0, 0, STUDIO_EDIT_INSERT_CHAR)
+        val c1 = buf.replace_cp_range(0, 0, "a")
+        buf.note_edit_after(c1, STUDIO_EDIT_INSERT_CHAR)
+        buf.push_undo(1, 1, STUDIO_EDIT_INSERT_CHAR)
+        val c2 = buf.replace_cp_range(1, 1, "b")
+        buf.note_edit_after(c2, STUDIO_EDIT_INSERT_CHAR)
+        buf.push_undo(2, 2, STUDIO_EDIT_INSERT_CHAR)
+        val c3 = buf.replace_cp_range(2, 2, "c")
+        buf.note_edit_after(c3, STUDIO_EDIT_INSERT_CHAR)
+        expect(buf.text).to_equal("abc")
+        expect(buf.undo_len()).to_equal(1)
+
+        val u1 = buf.undo(3, 3)
+        expect(u1.0).to_equal(true)
+        expect(buf.text).to_equal("")
+        val r1 = buf.redo(0, 0)
+        expect(r1.0).to_equal(true)
+        expect(buf.text).to_equal("abc")
+
+        # Push 70 distinct non-coalesced edits -> ring caps at 64
+        buf.clear_history()
+        var i: i64 = 0
+        while i < 70:
+            buf.push_undo(0, 0, STUDIO_EDIT_OTHER)
+            buf.set_text("v{i}")
+            i = i + 1
+        expect(buf.undo_len()).to_equal(STUDIO_UNDO_MAX_ENTRIES)
+
+describe "StudioTextFieldState mouse drag selection, auto-scroll & multi-click":
+
+    it "supports LTR and RTL mouse drag selection with pinned anchor and pointer_up release":
+        val fonts = _test_fonts()
+        var sf = StudioTextFieldState.create("hello world")
+        # size_px=20 -> 11px/char: char 2 at 22px, char 7 at 77px
+        sf.on_pointer_down(22, false, 100, fonts, 20)
+        expect(sf.is_dragging).to_equal(true)
+        expect(sf.cursor_cp).to_equal(2)
+        expect(sf.sel_anchor_cp).to_equal(2)
+
+        val moved = sf.on_pointer_drag(77, 200, fonts, 20)
+        expect(moved).to_equal(true)
+        expect(sf.sel_anchor_cp).to_equal(2)
+        expect(sf.cursor_cp).to_equal(7)
+        expect(sf.selected_text()).to_equal("llo w")
+
+        # Drag backwards past anchor (RTL selection)
+        val moved_rtl = sf.on_pointer_drag(0, 200, fonts, 20)
+        expect(moved_rtl).to_equal(true)
+        expect(sf.sel_anchor_cp).to_equal(2)
+        expect(sf.cursor_cp).to_equal(0)
+        expect(sf.selected_text()).to_equal("he")
+
+        sf.on_pointer_up()
+        expect(sf.is_dragging).to_equal(false)
+        # Dragging after pointer_up does nothing
+        val ignored = sf.on_pointer_drag(99, 200, fonts, 20)
+        expect(ignored).to_equal(false)
+        expect(sf.selected_text()).to_equal("he")
+
+    it "auto-scrolls scroll_x_px when dragging past right and left viewport edges":
+        val fonts = _test_fonts()
+        var sf = StudioTextFieldState.create("abcdefghijklmnopqrstuvwxyz")
+        # 26 * 11 = 286px total width; viewport = 80px
+        sf.on_pointer_down(11, false, 100, fonts, 20)
+        expect(sf.scroll_x_px).to_equal(0)
+
+        # Drag past right edge (rel_x=110 > viewport=80)
+        val scrolled_r = sf.on_pointer_drag(110, 80, fonts, 20)
+        expect(scrolled_r).to_equal(true)
+        expect(sf.scroll_x_px).to_be_greater_than(0)
+        val prev_scroll = sf.scroll_x_px
+
+        # Drag past left edge (rel_x=-25 < 0)
+        val scrolled_l = sf.on_pointer_drag(-25, 80, fonts, 20)
+        expect(scrolled_l).to_equal(true)
+        expect(sf.scroll_x_px).to_be_less_than(prev_scroll)
+        sf.on_pointer_up()
+
+    it "selects word on double-click and all text on triple-click within 400ms and 4px":
+        val fonts = _test_fonts()
+        var sf = StudioTextFieldState.create("alpha beta gamma")
+        # "beta" is indices 6..10 (x = 66..110), click at x=80
+        sf.on_pointer_down(80, false, 1000, fonts, 20)
+        expect(sf.click_streak).to_equal(1)
+        sf.on_pointer_up()
+
+        # Double-click within 400ms and <=4px
+        sf.on_pointer_down(82, false, 1200, fonts, 20)
+        expect(sf.click_streak).to_equal(2)
+        expect(sf.selected_text()).to_equal("beta")
+        sf.on_pointer_up()
+
+        # Triple-click selects all
+        sf.on_pointer_down(81, false, 1450, fonts, 20)
+        expect(sf.click_streak).to_equal(3)
+        expect(sf.selected_text()).to_equal("alpha beta gamma")
+        sf.on_pointer_up()
+
+        # Slow click (> 400ms) resets streak to 1
+        sf.on_pointer_down(81, false, 2000, fonts, 20)
+        expect(sf.click_streak).to_equal(1)
+        expect(sf.has_selection()).to_equal(false)
+
+    it "extends selection on Shift+click":
+        val fonts = _test_fonts()
+        var sf = StudioTextFieldState.create("hello world")
+        sf.on_pointer_down(22, false, 100, fonts, 20)
+        sf.on_pointer_up()
+        sf.on_pointer_down(77, true, 600, fonts, 20)
+        expect(sf.selected_text()).to_equal("llo w")
+
+describe "StudioTextFieldState selection replacement, clipboard & undo/redo":
+
+    it "replaces active selection starting at s0 on insert_text, backspace, and delete_forward":
+        var sf = StudioTextFieldState.create("abcdef")
+        # Forward selection [1, 4) = "bcd"
+        sf.sel_anchor_cp = 1
+        sf.cursor_cp = 4
+        sf.insert_text("X")
+        expect(sf.text).to_equal("aXef")
+        expect(sf.cursor_cp).to_equal(2)
+        expect(sf.has_selection()).to_equal(false)
+
+        # Reverse selection anchor=3, cursor=1 -> range [1, 3) = "Xe"
+        sf.sel_anchor_cp = 3
+        sf.cursor_cp = 1
+        sf.insert_text("YZ")
+        expect(sf.text).to_equal("aYZf")
+        expect(sf.cursor_cp).to_equal(3)
+
+        # Backspace deletes selection and collapses to s0
+        sf.sel_anchor_cp = 1
+        sf.cursor_cp = 3
+        sf.backspace()
+        expect(sf.text).to_equal("af")
+        expect(sf.cursor_cp).to_equal(1)
+        expect(sf.sel_anchor_cp).to_equal(1)
+
+        # Delete forward deletes selection and collapses to s0
+        sf.set_text("12345")
+        sf.sel_anchor_cp = 4
+        sf.cursor_cp = 1
+        sf.delete_forward()
+        expect(sf.text).to_equal("15")
+        expect(sf.cursor_cp).to_equal(1)
+
+    it "supports copy, cut, single-line sanitized paste, primary mod check, and password refusal":
+        expect(studio_is_primary_mod(STUDIO_MOD_CTRL)).to_equal(true)
+        expect(studio_is_primary_mod(STUDIO_MOD_META)).to_equal(true)
+        expect(studio_is_primary_mod(1)).to_equal(false)
+        expect(stb_sanitize_single_line("a\r\nb\nc\rd")).to_equal("a b c d")
+
+        var sf = StudioTextFieldState.create("hello world")
+        sf.sel_anchor_cp = 6
+        sf.cursor_cp = 11
+        expect(sf.copy_selection()).to_equal("world")
+        expect(sf.text).to_equal("hello world")
+
+        val cut = sf.cut_selection()
+        expect(cut).to_equal("world")
+        expect(sf.text).to_equal("hello ")
+        expect(sf.cursor_cp).to_equal(6)
+
+        sf.sel_anchor_cp = 0
+        sf.cursor_cp = 5
+        sf.paste_text("line1\r\nline2\nline3")
+        expect(sf.text).to_equal("line1 line2 line3 ")
+        expect(sf.cursor_cp).to_equal(17)
+
+        # Password field refuses copy & cut
+        var pw = StudioTextFieldState.create("s3cr3t", "", true)
+        pw.select_all()
+        expect(pw.copy_selection()).to_equal("")
+        expect(pw.cut_selection()).to_equal("")
+        expect(pw.text).to_equal("s3cr3t")
+
+    it "supports undo and redo across edits":
+        var sf = StudioTextFieldState.create("base")
+        sf.insert_text(" one")
+        sf.insert_text(" two")
+        expect(sf.text).to_equal("base one two")
+        expect(sf.undo()).to_equal(true)
+        expect(sf.text).to_equal("base one")
+        expect(sf.undo()).to_equal(true)
+        expect(sf.text).to_equal("base")
+        expect(sf.undo()).to_equal(false)
+        expect(sf.redo()).to_equal(true)
+        expect(sf.text).to_equal("base one")
+        expect(sf.redo()).to_equal(true)
+        expect(sf.text).to_equal("base one two")
+        expect(sf.redo()).to_equal(false)
+
+describe "StudioTextFieldState IME atomic flush & cached draw":
+
+    it "commits ime_preedit atomically and bumps ime_commit_epoch before pointer, arrow & edit ops":
+        val fonts = _test_fonts()
+        var sf = StudioTextFieldState.create("한")
+        sf.set_ime_preedit("글", 0, 1)
+        expect(sf.ime_commit_epoch).to_equal(0)
+
+        # Moving left flushes active preedit first
+        sf.move_left(false)
+        expect(sf.ime_preedit).to_equal("")
+        expect(sf.ime_commit_epoch).to_equal(1)
+        expect(sf.text).to_equal("한글")
+        expect(sf.cursor_cp).to_equal(1)
+
+        # Pointer down flushes active preedit first
+        sf.move_end(false)
+        sf.set_ime_preedit("!", 0, 1)
+        sf.on_pointer_down(0, false, 500, fonts, 20)
+        expect(sf.ime_preedit).to_equal("")
+        expect(sf.ime_commit_epoch).to_equal(2)
+        expect(sf.text).to_equal("한글!")
+        expect(sf.cursor_cp).to_equal(0)
+
+        # Insert text flushes active preedit first
+        sf.move_end(false)
+        sf.set_ime_preedit("가", 0, 1)
+        sf.insert_text("나")
+        expect(sf.ime_commit_epoch).to_equal(3)
+        expect(sf.text).to_equal("한글!가나")
+
+    it "caches advance metrics and renders selection, preedit underline, and caret via Engine2D":
+        val fonts = _test_fonts()
+        var sf = StudioTextFieldState.create("Simple Studio")
+        sf.focused = true
+        sf.warm_layout_cache(fonts, 14)
+        expect(sf.cached_rev).to_equal(sf.revision)
+        expect(sf.cached_size_px).to_equal(14)
+        expect(sf.cached_advs_px.len()).to_equal(sf.codepoint_len() + 1)
+
+        var eng = Engine2D.create_offscreen(260, 60)
+        sf.sel_anchor_cp = 0
+        sf.cursor_cp = 6
+        studio_draw_text_field_fast(
+            eng, fonts, 10, 10, 240, 34, sf, true,
+            0xFF1E222Cu32, 0xFF3A4154u32, 0xFF4C8BF5u32, 0xFFF2F5FAu32, 0xFF8A94A6u32, 14
+        )
+        sf.clear_selection()
+        sf.set_ime_preedit("한글", 0, 2)
+        studio_draw_text_field_fast(
+            eng, fonts, 10, 10, 240, 34, sf, false,
+            0xFF1E222Cu32, 0xFF3A4154u32, 0xFF4C8BF5u32, 0xFFF2F5FAu32, 0xFF8A94A6u32, 14
+        )
+        expect(sf.ime_preedit).to_equal("한글")

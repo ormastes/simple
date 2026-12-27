@@ -437,8 +437,49 @@ fn _default_text_centered(node: WidgetNode, component_id: text, x: i32, legacy_y
 # (ox=scroll.x, oy=scroll.y+offset) whose embedding re-adds the origin.
 # =========================================================================
 
+struct _TextareaLine:
+    text_value: text
+    start_cp: i32
+    cp_len: i32
+
+fn _textarea_split_lines(value: text) -> [_TextareaLine]:
+    val cps = text_codepoints(value)
+    val n = cps.len() as i32
+    var lines: [_TextareaLine] = []
+    var cur: [i64] = []
+    var line_start: i32 = 0
+    var i: i32 = 0
+    while i < n:
+        val cp = cps[i]
+        if cp == 10:
+            lines.push(_TextareaLine(
+                text_value: text_from_codepoints(cur),
+                start_cp: line_start,
+                cp_len: cur.len() as i32
+            ))
+            cur = []
+            line_start = i + 1
+        else:
+            cur.push(cp)
+        i = i + 1
+    lines.push(_TextareaLine(
+        text_value: text_from_codepoints(cur),
+        start_cp: line_start,
+        cp_len: cur.len() as i32
+    ))
+    lines
+
+fn _text_measure_prefix_width(node: WidgetNode, value: text, count_cp: i32, theme: WidgetDrawIrTheme, resolve_fn: fn(text, text, i32, text) -> WidgetTextMetrics) -> i32:
+    if count_cp <= 0 or value == "":
+        return 0
+    val prefix = _text_caret_prefix(value, count_cp)
+    val probe = _default_text(node, "{node.id}-metrics-probe", 0, 0, prefix, theme.text_primary, resolve_fn)
+    if probe.computed_style.len() > 0:
+        return probe.width
+    count_cp * GLYPH_ADVANCE
+
 fn _widget_is_interactive_kind(kind: text) -> bool:
-    kind == "button" or kind == "checkbox" or kind == "input" or kind == "textfield" or kind == "switch" or kind == "radio" or kind == "dropdown"
+    kind == "button" or kind == "checkbox" or kind == "input" or kind == "textfield" or kind == "textarea" or kind == "switch" or kind == "radio" or kind == "dropdown"
 
 fn _widget_primary_hit_component_id(kind: text, rect_id: text) -> text:
     if kind == "checkbox":
@@ -489,6 +530,19 @@ fn _emit_widget(node: WidgetNode, rects: [WidgetRect], rect_index: i64, ox: i32,
             result.push(draw_ir_rect("{rect.id}-focus-border", x + 1, y + 1, rect.w - 2, rect.h - 2, theme.accent))
         result.push(draw_ir_rect("{rect.id}-field", x + 2, y + 2, rect.w - 4, rect.h - 4, theme.field))
         val value = node.get_prop("value")
+        val raw_sa = node.get_prop("selection_start")
+        val raw_sb = node.get_prop("selection_end")
+        if raw_sa != "" and raw_sb != "" and value != "":
+            val total_cps = text_codepoints(value).len() as i32
+            val sa = _clamp_i32(_prop_int(node, "selection_start"), 0, total_cps)
+            val sb = _clamp_i32(_prop_int(node, "selection_end"), 0, total_cps)
+            val sel_lo = if sa <= sb: sa else: sb
+            val sel_hi = if sa >= sb: sa else: sb
+            if sel_hi > sel_lo and rect.w > 4 and rect.h > 6:
+                val sx0 = _clamp_i32(x + 5 + _text_measure_prefix_width(node, value, sel_lo, theme, resolve_fn), x + 2, x + rect.w - 2)
+                val sx1 = _clamp_i32(x + 5 + _text_measure_prefix_width(node, value, sel_hi, theme, resolve_fn), x + 2, x + rect.w - 2)
+                if sx1 > sx0:
+                    result.push(draw_ir_rect("{rect.id}-selection", sx0, y + 3, sx1 - sx0, rect.h - 6, _translucent_color(theme.accent, 110)))
         if value != "":
             result.push(_default_text_centered(node, "{rect.id}-value", x + 5, mid_y, y, rect.h, value, theme.text_primary, resolve_fn))
         else:
@@ -500,10 +554,102 @@ fn _emit_widget(node: WidgetNode, rects: [WidgetRect], rect_index: i64, ox: i32,
                 result.push(_default_text_centered(node, "{rect.id}-placeholder", x + 5, mid_y, y, rect.h, placeholder, theme.text_secondary, resolve_fn))
         if focused:
             val caret = _prop_int(node, "caret")
-            val prefix = _text_caret_prefix(value, caret)
-            val prefix_command = _default_text(node, "{rect.id}-caret-metrics", 0, 0, prefix, theme.text_primary, resolve_fn)
-            val caret_x = x + 5 + (if prefix_command.computed_style.len() > 0: prefix_command.width else: caret * GLYPH_ADVANCE)
+            val caret_x = x + 5 + _text_measure_prefix_width(node, value, caret, theme, resolve_fn)
             result.push(draw_ir_rect("{rect.id}-caret", caret_x, y + 3, 2, rect.h - 6, theme.accent))
+    elif kind == "textarea":
+        val focused = node.get_prop("ui_focus") == "true"
+        val border_color = if focused: theme.accent else: theme.border
+        result.push(draw_ir_rect(rect.id, x, y, rect.w, rect.h, border_color))
+        if focused and rect.w > 4 and rect.h > 4:
+            result.push(draw_ir_rect("{rect.id}-focus-border", x + 1, y + 1, rect.w - 2, rect.h - 2, theme.accent))
+        val inner_x = x + 2
+        val inner_y = y + 2
+        val inner_w = if rect.w > 4: rect.w - 4 else: 0
+        val inner_h = if rect.h > 4: rect.h - 4 else: 0
+        val well_color = theme.field | 0xFF000000u32
+        if inner_w > 0 and inner_h > 0:
+            result.push(draw_ir_rect("{rect.id}-field", inner_x, inner_y, inner_w, inner_h, well_color))
+            val clip_bounds = draw_ir_rect_bounds(inner_x, inner_y, inner_w, inner_h)
+            val pad_x: i32 = 5
+            val pad_y: i32 = 4
+            val line_h: i32 = 16
+            val text_x = inner_x + pad_x
+            val text_y0 = inner_y + pad_y
+            val scroll_y = if node.get_prop("scroll_y") != "": _prop_int(node, "scroll_y") else: _prop_int(node, "scroll_offset")
+            val value = node.get_prop("value")
+            val lines = _textarea_split_lines(value)
+            val total_cps = text_codepoints(value).len() as i32
+            val raw_sa = node.get_prop("selection_start")
+            val raw_sb = node.get_prop("selection_end")
+            var sel_lo: i32 = 0
+            var sel_hi: i32 = 0
+            if raw_sa != "" and raw_sb != "":
+                val sa = _clamp_i32(_prop_int(node, "selection_start"), 0, total_cps)
+                val sb = _clamp_i32(_prop_int(node, "selection_end"), 0, total_cps)
+                sel_lo = if sa <= sb: sa else: sb
+                sel_hi = if sa >= sb: sa else: sb
+            if value == "":
+                val placeholder = node.get_prop("placeholder")
+                if placeholder != "" and inner_w > pad_x and inner_h > pad_y:
+                    var ph_cmd = _default_text(node, "{rect.id}-placeholder", text_x, text_y0 + 2, placeholder, theme.text_secondary, resolve_fn)
+                    ph_cmd.clip_rect = clip_bounds
+                    result.push(ph_cmd)
+            else:
+                var row_i: i32 = 0
+                val n_lines = lines.len() as i32
+                while row_i < n_lines:
+                    val line = lines[row_i]
+                    val row_y = text_y0 + row_i * line_h - scroll_y
+                    val row_visible = row_y + line_h > inner_y and row_y < inner_y + inner_h
+                    if row_visible:
+                        val line_end_cp = line.start_cp + line.cp_len
+                        if sel_hi > sel_lo and sel_lo <= line_end_cp and sel_hi >= line.start_cp and (sel_lo < line_end_cp or sel_hi > line_end_cp):
+                            val row_a = _clamp_i32(sel_lo - line.start_cp, 0, line.cp_len)
+                            val row_b = _clamp_i32(sel_hi - line.start_cp, 0, line.cp_len)
+                            val x0 = text_x + _text_measure_prefix_width(node, line.text_value, row_a, theme, resolve_fn)
+                            var x1 = text_x + _text_measure_prefix_width(node, line.text_value, row_b, theme, resolve_fn)
+                            if sel_hi > line_end_cp:
+                                x1 = x1 + GLYPH_ADVANCE
+                            val hx0 = _clamp_i32(x0, inner_x, inner_x + inner_w)
+                            val hx1 = _clamp_i32(x1, inner_x, inner_x + inner_w)
+                            val sy0 = _clamp_i32(row_y, inner_y, inner_y + inner_h)
+                            val sy1 = _clamp_i32(row_y + line_h, inner_y, inner_y + inner_h)
+                            if hx1 > hx0 and sy1 > sy0:
+                                var sel_cmd = draw_ir_rect("{rect.id}-sel-{row_i}", hx0, sy0, hx1 - hx0, sy1 - sy0, _translucent_color(theme.accent, 110))
+                                sel_cmd.clip_rect = clip_bounds
+                                result.push(sel_cmd)
+                        val fits_vertically = (row_y >= inner_y and row_y + line_h <= inner_y + inner_h) or (row_i == 0 and row_y >= inner_y and row_y < inner_y + inner_h)
+                        if line.text_value != "" and fits_vertically:
+                            var row_cmd = _default_text(node, "{rect.id}-line-{row_i}", text_x, row_y + 2, line.text_value, theme.text_primary, resolve_fn)
+                            row_cmd.clip_rect = clip_bounds
+                            result.push(row_cmd)
+                    row_i = row_i + 1
+            if focused:
+                val raw_caret = node.get_prop("caret")
+                val caret = if raw_caret == "": total_cps else: _clamp_i32(_prop_int(node, "caret"), 0, total_cps)
+                var caret_row: i32 = 0
+                var caret_col: i32 = 0
+                var caret_line_text = ""
+                var li: i32 = 0
+                val n_lines = lines.len() as i32
+                while li < n_lines:
+                    val ln = lines[li]
+                    if caret >= ln.start_cp and caret <= ln.start_cp + ln.cp_len:
+                        caret_row = li
+                        caret_col = caret - ln.start_cp
+                        caret_line_text = ln.text_value
+                        break
+                    li = li + 1
+                val caret_x_raw = text_x + _text_measure_prefix_width(node, caret_line_text, caret_col, theme, resolve_fn)
+                val caret_y_raw = text_y0 + caret_row * line_h - scroll_y
+                if caret_y_raw + line_h > inner_y and caret_y_raw < inner_y + inner_h and inner_w >= 4:
+                    val cx = _clamp_i32(caret_x_raw, inner_x, inner_x + inner_w - 2)
+                    val cy0 = _clamp_i32(caret_y_raw + 1, inner_y, inner_y + inner_h)
+                    val cy1 = _clamp_i32(caret_y_raw + line_h - 1, inner_y, inner_y + inner_h)
+                    if cy1 > cy0:
+                        var caret_cmd = draw_ir_rect("{rect.id}-caret", cx, cy0, 2, cy1 - cy0, theme.accent)
+                        caret_cmd.clip_rect = clip_bounds
+                        result.push(caret_cmd)
     elif kind == "progress":
         result.push(draw_ir_rect("{rect.id}-track", x, y, rect.w, rect.h, theme.track))
         var value = _prop_int(node, "value")
@@ -990,7 +1136,7 @@ fn _collect_overlay_batches(root: WidgetNode, rects: [WidgetRect], canvas_w: i32
 fn _widget_draw_ir_root_is_surface(root: WidgetNode) -> bool:
     val kind = root.kind_name()
     not (kind == "button" or kind == "checkbox" or
-        kind == "input" or kind == "textfield" or
+        kind == "input" or kind == "textfield" or kind == "textarea" or
         kind == "progress" or kind == "image" or
         kind == "text" or kind == "label" or kind == "heading" or
         kind == "status_chip" or kind == "toast" or kind == "scroll")

@@ -39,7 +39,7 @@ use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::platform::pump_events::EventLoopExtPumpEvents;
-use winit::window::{Fullscreen, ResizeDirection, Window, WindowId};
+use winit::window::{Fullscreen, ImePurpose, ResizeDirection, Window, WindowId};
 
 // ---- Event type constants (must match the seed's winit_sffi/mod.rs) ---------
 const EVENT_WINDOW_RESIZED: i64 = 1;
@@ -537,6 +537,15 @@ fn resize_direction_from_code(dir_code: i64) -> Option<ResizeDirection> {
     }
 }
 
+fn ime_purpose_from_code(purpose: i64) -> Option<ImePurpose> {
+    match purpose {
+        0 => Some(ImePurpose::Normal),
+        1 => Some(ImePurpose::Password),
+        2 => Some(ImePurpose::Terminal),
+        _ => None,
+    }
+}
+
 fn unpack_i32_pair(packed: i64) -> (i64, i64) {
     let hi = ((packed >> 32) as i32) as i64;
     let lo = ((packed & 0xFFFF_FFFF) as i32) as i64;
@@ -700,7 +709,7 @@ impl Inner {
                 apply_macos_csd(&window, true);
             }
             window.set_visible(true);
-            window.set_ime_allowed(true);
+            window.set_ime_allowed(false);
             window.focus_window();
 
             // Defer softbuffer::Context / Surface creation until present_rgba /
@@ -830,12 +839,14 @@ impl Inner {
                     cursor_end,
                 })
             }
-            WindowEvent::Ime(Ime::Disabled) => Some(StoredEvent::ImePreedit {
-                window_id: wid,
-                text: String::new(),
-                cursor_start: -1,
-                cursor_end: -1,
-            }),
+            WindowEvent::Ime(Ime::Enabled) | WindowEvent::Ime(Ime::Disabled) => {
+                Some(StoredEvent::ImePreedit {
+                    window_id: wid,
+                    text: String::new(),
+                    cursor_start: -1,
+                    cursor_end: -1,
+                })
+            }
             WindowEvent::Ime(Ime::Commit(text)) if !text.is_empty() => Some(StoredEvent::Text {
                 window_id: wid,
                 text,
@@ -1904,6 +1915,63 @@ pub extern "C" fn rt_winit_window_is_fullscreen(win: i64) -> i64 {
     })
 }
 
+/// Enable or disable OS IME composition for `win`. Returns 1 on success, 0 if invalid.
+#[no_mangle]
+pub extern "C" fn rt_winit_window_set_ime_allowed(win: i64, allowed: i64) -> i64 {
+    PUMP.with(|cell| {
+        let borrow = cell.borrow();
+        let Some(slot) = borrow.as_ref().and_then(|ps| ps.inner.windows.get(&win)) else {
+            return 0;
+        };
+        slot.window.set_ime_allowed(allowed != 0);
+        1
+    })
+}
+
+/// Set OS IME cursor anchor area in physical pixels.
+/// `xy_packed` = `(x << 32) | (y & 0xFFFFFFFF)`, `wh_packed` = `(w << 32) | (h & 0xFFFFFFFF)`.
+/// Returns 1 on success, 0 on invalid window or negative dimensions.
+#[no_mangle]
+pub extern "C" fn rt_winit_window_set_ime_cursor_area(
+    win: i64,
+    xy_packed: i64,
+    wh_packed: i64,
+) -> i64 {
+    let (x, y) = unpack_i32_pair(xy_packed);
+    let (w, h) = unpack_i32_pair(wh_packed);
+    if w < 0 || h < 0 {
+        return 0;
+    }
+    PUMP.with(|cell| {
+        let borrow = cell.borrow();
+        let Some(slot) = borrow.as_ref().and_then(|ps| ps.inner.windows.get(&win)) else {
+            return 0;
+        };
+        slot.window.set_ime_cursor_area(
+            PhysicalPosition::new(x as i32, y as i32),
+            PhysicalSize::new(w as u32, h as u32),
+        );
+        1
+    })
+}
+
+/// Set OS IME input purpose hint (`0=Normal`, `1=Password`, `2=Terminal`).
+/// Returns 1 on success, 0 on invalid window or unknown purpose code.
+#[no_mangle]
+pub extern "C" fn rt_winit_window_set_ime_purpose(win: i64, purpose: i64) -> i64 {
+    let Some(ime_purpose) = ime_purpose_from_code(purpose) else {
+        return 0;
+    };
+    PUMP.with(|cell| {
+        let borrow = cell.borrow();
+        let Some(slot) = borrow.as_ref().and_then(|ps| ps.inner.windows.get(&win)) else {
+            return 0;
+        };
+        slot.window.set_ime_purpose(ime_purpose);
+        1
+    })
+}
+
 #[no_mangle]
 pub extern "C" fn spl_winit_window_set_decorations(window_id: i64, decorated: i64) -> i64 {
     let on = decorated != 0;
@@ -2300,6 +2368,38 @@ pub extern "C" fn rt_winit_event_text_byte(ev: i64, index: i64) -> i64 {
         _ => -1,
     })
     .unwrap_or(-1)
+}
+
+fn copy_stored_event_text(ev: &StoredEvent, dst: *mut u8, cap: i64) -> i64 {
+    if cap < 0 || (cap > 0 && dst.is_null()) {
+        return -1;
+    }
+    match ev {
+        StoredEvent::Text { text, .. } | StoredEvent::ImePreedit { text, .. } => {
+            let bytes = text.as_bytes();
+            let n = bytes.len().min(cap as usize);
+            if n > 0 {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, n);
+                }
+            }
+            n as i64
+        }
+        _ => -1,
+    }
+}
+
+/// Bulk-copy UTF-8 bytes of a `Text` or `ImePreedit` event into `dst` (up to `cap`)
+/// in a single FFI call. Returns bytes copied (`>= 0`), or `-1` on error.
+///
+/// # Safety
+/// When `cap > 0`, `dst` must point to `cap` writable bytes for the duration of the call.
+#[no_mangle]
+pub unsafe extern "C" fn rt_winit_event_text_copy(ev: i64, dst: *mut u8, cap: i64) -> i64 {
+    if cap < 0 || (cap > 0 && dst.is_null()) {
+        return -1;
+    }
+    with_event(ev, |e| copy_stored_event_text(e, dst, cap)).unwrap_or(-1)
 }
 
 #[no_mangle]
@@ -3623,7 +3723,74 @@ mod sffi_contract_tests {
         assert!(!blit_committed_frame(&mut wrong, 2, 2, &committed, 2, 2));
         assert!(!blit_committed_frame(&mut out_1x, 0, 2, &committed, 2, 2));
     }
+
+    #[test]
+    fn bulk_event_text_copy_and_ime_controls_contract() {
+        let txt_ev = StoredEvent::Text {
+            window_id: 1,
+            text: "한글 Hello 😀".to_string(),
+            origin_keycode: 0,
+            origin_pressed: false,
+        };
+        let expected = "한글 Hello 😀".as_bytes();
+        let mut buf = vec![0u8; expected.len()];
+        assert_eq!(
+            copy_stored_event_text(&txt_ev, buf.as_mut_ptr(), buf.len() as i64),
+            expected.len() as i64
+        );
+        assert_eq!(buf.as_slice(), expected);
+
+        let mut partial = [0u8; 6];
+        assert_eq!(
+            copy_stored_event_text(&txt_ev, partial.as_mut_ptr(), 6),
+            6
+        );
+        assert_eq!(&partial, &expected[..6]);
+
+        let preedit_ev = StoredEvent::ImePreedit {
+            window_id: 1,
+            text: "日本語".to_string(),
+            cursor_start: 0,
+            cursor_end: 9,
+        };
+        let mut jp = vec![0u8; 9];
+        assert_eq!(copy_stored_event_text(&preedit_ev, jp.as_mut_ptr(), 9), 9);
+        assert_eq!(jp.as_slice(), "日本語".as_bytes());
+
+        let empty_ev = StoredEvent::ImePreedit {
+            window_id: 1,
+            text: String::new(),
+            cursor_start: -1,
+            cursor_end: -1,
+        };
+        assert_eq!(copy_stored_event_text(&empty_ev, std::ptr::null_mut(), 0), 0);
+        assert_eq!(copy_stored_event_text(&txt_ev, std::ptr::null_mut(), 4), -1);
+        assert_eq!(copy_stored_event_text(&txt_ev, buf.as_mut_ptr(), -1), -1);
+
+        let non_text = StoredEvent::Close { window_id: 1 };
+        assert_eq!(copy_stored_event_text(&non_text, buf.as_mut_ptr(), 4), -1);
+
+        unsafe {
+            assert_eq!(rt_winit_event_text_copy(i64::MAX, buf.as_mut_ptr(), 4), -1);
+            assert_eq!(rt_winit_event_text_copy(1, std::ptr::null_mut(), 4), -1);
+            assert_eq!(rt_winit_event_text_copy(1, buf.as_mut_ptr(), -1), -1);
+        }
+
+        assert_eq!(ime_purpose_from_code(0), Some(ImePurpose::Normal));
+        assert_eq!(ime_purpose_from_code(1), Some(ImePurpose::Password));
+        assert_eq!(ime_purpose_from_code(2), Some(ImePurpose::Terminal));
+        assert_eq!(ime_purpose_from_code(-1), None);
+        assert_eq!(ime_purpose_from_code(3), None);
+
+        assert_eq!(rt_winit_window_set_ime_allowed(i64::MAX, 1), 0);
+        assert_eq!(rt_winit_window_set_ime_cursor_area(i64::MAX, 0, 0), 0);
+        assert_eq!(
+            rt_winit_window_set_ime_cursor_area(1, 0, ((-1_i64 & 0xFFFF_FFFF) << 32) | 10),
+            0
+        );
+        assert_eq!(rt_winit_window_set_ime_purpose(i64::MAX, 0), 0);
+        assert_eq!(rt_winit_window_set_ime_purpose(1, 99), 0);
+    }
 }
 
-#[cfg(target_os = "linux")]
 mod clipboard;

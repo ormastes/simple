@@ -14,7 +14,7 @@
 use common.ui.layout.{compute_pixel_layout, find_rect}
 use common.ui.widget.{WidgetNode, WidgetRect}
 use common.ui.widget_store_ops.{widget_layout_revision}
-use std.common.encoding.utf8.{text_codepoints}
+use std.common.encoding.utf8.{text_codepoints, text_from_codepoints}
 
 struct HitResult:
     id: text
@@ -291,31 +291,33 @@ fn widget_scrollbar_pointer_up(root: WidgetNode):
             if node.kind_name() == "scroll":
                 node.set_prop("ui_scrollbar_dragging", "false")
 
-# Number of Unicode characters in `s`. Counts via the char-based `char_at`,
-# which returns "" once the index passes the last character. Byte-based
-# `slice`/`len` cannot be used to split on a caret that counts characters.
+# Number of Unicode codepoints in `s`. Decodes via `text_codepoints` so
+# multi-byte UTF-8 sequences are never split mid-codepoint.
 fn _nchars(s: text) -> i32:
-    var n = 0
-    while s.char_at(n.to_i64()) != "":
-        n = n + 1
-    n
+    if s == "":
+        return 0
+    text_codepoints(s).len() as i32
 
-# Characters [a, b) of `s` by CHARACTER index, clamped to [0, char_count].
+# Codepoints [a, b) of `s` by Unicode codepoint index, clamped to [0, n].
 fn _char_slice(s: text, a: i32, b: i32) -> text:
+    if s == "":
+        return ""
+    val cps = text_codepoints(s)
+    val n = cps.len() as i32
     var lo = a
     if lo < 0:
         lo = 0
-    if b <= lo:
+    var hi = b
+    if hi > n:
+        hi = n
+    if hi <= lo:
         return ""
-    var out = ""
+    var out: [i64] = []
     var i = lo
-    while i < b:
-        val ch = s.char_at(i.to_i64())
-        if ch == "":
-            return out
-        out = out + ch
+    while i < hi:
+        out.push(cps[i])
         i = i + 1
-    out
+    text_from_codepoints(out)
 
 # Current caret CHARACTER index for the focused node, clamped to [0, len].
 # Absent/invalid `caret` prop defaults to end-of-text (append position).
@@ -338,13 +340,13 @@ fn _move_caret(node: WidgetNode, c: i32):
     node.set_prop("selection_start", caret)
     node.set_prop("selection_end", caret)
 
-# Key event to the focused input, editing at a true caret index. Printable
-# single chars insert AT the caret; "backspace" deletes the char before it,
-# "delete" the char at it; "left"/"right"/"home"/"end" move it. `value` and
-# `caret` (a CHARACTER index) are both updated. Selection/shift are not
-# delivered through this host key path, so this is caret editing without
-# selection; the pure model (widget_interact_model.on_key_mod) carries the
-# spec-tested selection ops for when shift plumbing lands.
+# Key event to the focused input/textfield/textarea, editing at a true Unicode
+# codepoint caret index and respecting active selections:
+# - When selection_start != selection_end, typing a character, "backspace",
+#   "delete", or "enter" (in textarea) deletes [min(sel_start, sel_end),
+#   max(sel_start, sel_end)) first and positions the caret at min.
+# - "left"/"right" collapse an active selection to lo/hi respectively, or move
+#   the caret by one codepoint when no selection is active.
 fn widget_dispatch_key(focused_id: text, key: text):
     if focused_id == "":
         return
@@ -359,12 +361,18 @@ fn widget_dispatch_key(focused_id: text, key: text):
     val value = node.get_prop("value")
     val n = _nchars(value)
     val caret = _caret_of(node, n)
+    val (sel_lo, sel_hi) = _selection_of(node, n)
+    val has_sel = sel_hi > sel_lo
     if key == "left":
-        if caret > 0:
+        if has_sel:
+            _move_caret(node, sel_lo)
+        elif caret > 0:
             _move_caret(node, caret - 1)
         return
     if key == "right":
-        if caret < n:
+        if has_sel:
+            _move_caret(node, sel_hi)
+        elif caret < n:
             _move_caret(node, caret + 1)
         return
     if key == "home":
@@ -374,21 +382,34 @@ fn widget_dispatch_key(focused_id: text, key: text):
         _move_caret(node, n)
         return
     if key == "backspace":
-        if caret > 0:
+        if has_sel:
+            val cut = _char_slice(value, 0, sel_lo) + _char_slice(value, sel_hi, n)
+            node.set_prop("value", cut)
+            _move_caret(node, sel_lo)
+        elif caret > 0:
             val cut = _char_slice(value, 0, caret - 1) + _char_slice(value, caret, n)
             node.set_prop("value", cut)
             _move_caret(node, caret - 1)
         return
     if key == "delete":
-        if caret < n:
+        if has_sel:
+            val cut = _char_slice(value, 0, sel_lo) + _char_slice(value, sel_hi, n)
+            node.set_prop("value", cut)
+            _move_caret(node, sel_lo)
+        elif caret < n:
             val cut = _char_slice(value, 0, caret) + _char_slice(value, caret + 1, n)
             node.set_prop("value", cut)
             _move_caret(node, caret)
         return
-    if _nchars(key) == 1:
-        val joined = _char_slice(value, 0, caret) + key + _char_slice(value, caret, n)
+    if key == "enter" and kind == "textarea":
+        val joined = _char_slice(value, 0, sel_lo) + "\n" + _char_slice(value, sel_hi, n)
         node.set_prop("value", joined)
-        _move_caret(node, caret + 1)
+        _move_caret(node, sel_lo + 1)
+        return
+    if _nchars(key) == 1:
+        val joined = _char_slice(value, 0, sel_lo) + key + _char_slice(value, sel_hi, n)
+        node.set_prop("value", joined)
+        _move_caret(node, sel_lo + 1)
 
 fn _prop_int_of(node: WidgetNode, key: text) -> i32:
     val raw = node.get_prop(key)
@@ -412,10 +433,9 @@ fn widget_dispatch_composition_update(focused_id: text, preedit: text):
         return
     WidgetNode(id: focused_id).set_prop("preedit", preedit)
 
-# Composition commit: inserts the full composed STRING at the caret
-# (char-indexed via _char_slice/_nchars, same as widget_dispatch_key's
-# single-char path but for a multi-char string) and clears any preedit —
-# the composition is done, so nothing is left showing as "in progress".
+# Composition commit: replaces the active selection (or inserts at the caret
+# when empty) with the full composed STRING (codepoint-indexed) and clears
+# any preedit.
 fn widget_dispatch_composition_commit(focused_id: text, committed: text):
     if focused_id == "":
         return
@@ -428,10 +448,10 @@ fn widget_dispatch_composition_commit(focused_id: text, committed: text):
         return
     val value = node.get_prop("value")
     val n = _nchars(value)
-    val caret = _caret_of(node, n)
-    val joined = _char_slice(value, 0, caret) + committed + _char_slice(value, caret, n)
+    val (lo, hi) = _selection_of(node, n)
+    val joined = _char_slice(value, 0, lo) + committed + _char_slice(value, hi, n)
     node.set_prop("value", joined)
-    _move_caret(node, caret + _nchars(committed))
+    _move_caret(node, lo + _nchars(committed))
 
 # Selection [lo, hi) as CHARACTER indices, clamped to [0, n]. An empty or
 # absent selection collapses to the caret, so lo == hi == caret.
@@ -452,6 +472,18 @@ fn _selection_of(node: WidgetNode, n: i32) -> (i32, i32):
     if a >= b:
         return (caret, caret)
     (a, b)
+
+# Select the entire value of a text input/textfield/textarea.
+fn widget_select_all(focused_id: text):
+    if focused_id == "":
+        return
+    if not _is_text_input_kind(_kind_of(focused_id)):
+        return
+    val node = WidgetNode(id: focused_id)
+    val n = _nchars(node.get_prop("value"))
+    node.set_prop("selection_start", "0")
+    node.set_prop("selection_end", "{n}")
+    node.set_prop("caret", "{n}")
 
 # Selected text of a text input, or "" when the selection is empty.
 fn widget_selected_text(focused_id: text) -> text:
@@ -710,6 +742,64 @@ fn _hit_find_in_floating_children(node: WidgetNode, rects: [WidgetRect], ox_delt
                 return Some(node)
     None
 
+val _HIT_GLYPH_ADV: i32 = 7
+val _HIT_TEXTAREA_LINE_H: i32 = 16
+
+fn _hit_text_cp_at(node: WidgetNode, rect_x: i32, rect_y: i32, px: i32, py: i32) -> i32:
+    val value = node.get_prop("value")
+    val cps = text_codepoints(value)
+    val total = cps.len() as i32
+    if total <= 0:
+        return 0
+    val kind = node.kind_name()
+    if kind == "textarea":
+        val scroll_y = if node.get_prop("scroll_y") != "": _prop_int_of(node, "scroll_y") else: _prop_int_of(node, "scroll_offset")
+        val text_x = rect_x + 7
+        val text_y0 = rect_y + 6
+        var line_starts: [i32] = [0]
+        var line_lens: [i32] = []
+        var cur_len: i32 = 0
+        var i: i32 = 0
+        while i < total:
+            if cps[i] == 10:
+                line_lens.push(cur_len)
+                line_starts.push(i + 1)
+                cur_len = 0
+            else:
+                cur_len = cur_len + 1
+            i = i + 1
+        line_lens.push(cur_len)
+        val n_lines = line_starts.len() as i32
+        val rel_y = py - text_y0 + scroll_y
+        var row_idx: i32 = if rel_y < 0: 0 else: rel_y / _HIT_TEXTAREA_LINE_H
+        if row_idx >= n_lines:
+            row_idx = n_lines - 1
+        val rel_x = px - text_x
+        val col = if rel_x <= 0: 0 else: _hit_clamp((rel_x + _HIT_GLYPH_ADV / 2) / _HIT_GLYPH_ADV, 0, line_lens[row_idx])
+        return line_starts[row_idx] + col
+    val text_x = rect_x + 5
+    val rel_x = px - text_x
+    if rel_x <= 0:
+        return 0
+    _hit_clamp((rel_x + _HIT_GLYPH_ADV / 2) / _HIT_GLYPH_ADV, 0, total)
+
+fn _hit_clear_text_select(root: WidgetNode):
+    val sel_id = root.get_prop("ui_text_select_node_id")
+    if sel_id != "":
+        WidgetNode(id: sel_id).set_prop("ui_text_selecting", "false")
+        root.set_prop("ui_text_select_node_id", "")
+
+fn _hit_begin_text_select(root: WidgetNode, node: WidgetNode, rect_x: i32, rect_y: i32, ox_delta: i32, oy_delta: i32, px: i32, py: i32):
+    val anchor_cp = _hit_text_cp_at(node, rect_x, rect_y, px, py)
+    val anchor_s = "{anchor_cp}"
+    node.set_prop("caret", anchor_s)
+    node.set_prop("selection_start", anchor_s)
+    node.set_prop("selection_end", anchor_s)
+    node.set_prop("ui_text_selecting", "true")
+    root.set_prop("ui_text_select_node_id", node.id)
+    root.set_prop("ui_text_select_ox", "{ox_delta}")
+    root.set_prop("ui_text_select_oy", "{oy_delta}")
+
 # Clear the root's drag/capture ids, given the values just read: a click
 # normally finds them already clear, and then there is nothing to write.
 fn _hit_clear_capture(root: WidgetNode, drag_id: text, captured_id: text):
@@ -717,6 +807,7 @@ fn _hit_clear_capture(root: WidgetNode, drag_id: text, captured_id: text):
         root.set_prop("ui_drag_node_id", "")
     if captured_id != "":
         root.set_prop("ui_captured_id", "")
+    _hit_clear_text_select(root)
 
 # One pre-order walk for pointer-down. Collects the visible outermost floating
 # nodes, the scroll containers, and the ids the main (non-floating) hit scan
@@ -825,6 +916,11 @@ fn widget_dispatch_pointer_down(root: WidgetNode, w: i32, h: i32, px: i32, py: i
                 ci = ci - 1
             if val Some(cnode) = child_hit:
                 _hit_apply_control_action(root, cnode, prev_open_drop)
+                if _is_text_input_kind(cnode.kind_name()):
+                    val cridx = _hit_find_rect_idx(rects, cnode.id)
+                    if cridx >= 0:
+                        val cr = rects[cridx]
+                        _hit_begin_text_select(root, cnode, cr.x + ox_delta, cr.y + oy_delta, ox_delta, oy_delta, px, py)
                 root.set_prop("ui_captured_id", cnode.id)
                 return cnode.id
             val is_win = fnode.kind_name() == "dialog" and fnode.get_prop("internal_window") == "true"
@@ -844,6 +940,8 @@ fn widget_dispatch_pointer_down(root: WidgetNode, w: i32, h: i32, px: i32, py: i
         if not _hit_in_list(excluded, r.id) and _hit_in_box(px, py, r.x, r.y, r.w, r.h):
             val node = WidgetNode(id: r.id)
             _hit_apply_control_action(root, node, prev_open_drop)
+            if _is_text_input_kind(node.kind_name()):
+                _hit_begin_text_select(root, node, r.x, r.y, 0, 0, px, py)
             if node.get_prop("draggable") == "true":
                 val cur_x = _hit_prop_int_or(node, "x", r.x)
                 val cur_y = _hit_prop_int_or(node, "y", r.y)
@@ -858,9 +956,23 @@ fn widget_dispatch_pointer_down(root: WidgetNode, w: i32, h: i32, px: i32, py: i
 
 # @allow(primitive_api): canvas pixel dimensions and pointer coordinates match sibling widget_hit API
 fn widget_dispatch_pointer_move(root: WidgetNode, w: i32, h: i32, px: i32, py: i32, layout: [WidgetRect] = []) -> text:
-    """Handle pointer-move: repositions active dragged card/window or updates hover highlights."""
+    """Handle pointer-move: extends active text drag-selection, repositions dragged card/window, or updates hover highlights."""
     val rects = if layout.len() > 0: layout else: compute_pixel_layout(root, 0, 0, w, h)
-    val drag_capture = root.get_props(["ui_drag_node_id", "ui_captured_id"])
+    val drag_capture = root.get_props(["ui_drag_node_id", "ui_captured_id", "ui_text_select_node_id"])
+    val text_sel_id = drag_capture[2]
+    if text_sel_id != "":
+        val tnode = WidgetNode(id: text_sel_id)
+        val ridx = _hit_find_rect_idx(rects, text_sel_id)
+        if ridx >= 0:
+            val tr = rects[ridx]
+            val ox = _hit_prop_int_or(root, "ui_text_select_ox", 0)
+            val oy = _hit_prop_int_or(root, "ui_text_select_oy", 0)
+            val cur_cp = _hit_text_cp_at(tnode, tr.x + ox, tr.y + oy, px, py)
+            val cur_s = "{cur_cp}"
+            tnode.set_prop("selection_end", cur_s)
+            tnode.set_prop("caret", cur_s)
+        return text_sel_id
+
     val drag_id = drag_capture[0]
     if drag_id != "":
         val dnode = WidgetNode(id: drag_id)
@@ -895,16 +1007,19 @@ fn widget_dispatch_pointer_move(root: WidgetNode, w: i32, h: i32, px: i32, py: i
 
 # @allow(primitive_api): canvas pixel dimensions and pointer coordinates match sibling widget_hit API
 fn widget_dispatch_pointer_up(root: WidgetNode, w: i32, h: i32, px: i32, py: i32, layout: [WidgetRect] = []) -> text:
-    """Finish an active drag or press interaction on pointer-up.
+    """Finish an active drag, text selection, or press interaction on pointer-up.
 
     A release ends every kind of press, so this also clears
     `ui_scrollbar_dragging` on all scroll containers: a caller does not need
     `widget_scrollbar_pointer_up` as well."""
-    val drag_capture = root.get_props(["ui_drag_node_id", "ui_captured_id"])
+    val drag_capture = root.get_props(["ui_drag_node_id", "ui_captured_id", "ui_text_select_node_id"])
     val drag_id = drag_capture[0]
     val captured_id = drag_capture[1]
+    val text_sel_id = drag_capture[2]
     _hit_clear_capture(root, drag_id, captured_id)
     _hit_release_all(root)
+    if text_sel_id != "":
+        return text_sel_id
     if drag_id != "":
         return drag_id
     val rects = if layout.len() > 0: layout else: compute_pixel_layout(root, 0, 0, w, h)
@@ -999,4 +1114,4 @@ export widget_scrollbar_pointer_up
 export widget_dispatch_composition_update, widget_dispatch_composition_commit
 export widget_dispatch_pointer_down, widget_dispatch_pointer_move, widget_dispatch_pointer_up
 export widget_dispatch_context_menu, widget_dispatch_key_input
-export widget_selected_text, widget_replace_selection
+export widget_selected_text, widget_replace_selection, widget_select_all

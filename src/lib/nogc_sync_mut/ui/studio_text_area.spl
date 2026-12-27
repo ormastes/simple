@@ -1,0 +1,1089 @@
+#![allow(unnamed_duplicate_typed_args)]
+#![allow(primitive_api)] # pixel coordinates, codepoint indices, timestamps, and color values match Engine2D & StudioFontKit
+# Simple Studio Shared Multi-Line TextArea State & Fast Renderer
+#
+# Multi-line UTF-8-safe editor widget backed by StudioTextBuffer:
+#   - O(1) UTF-8 codepoint & line index, coalesced 64-entry Undo/Redo ring
+#   - Per-line advance cache (editing line k leaves untouched lines O(1) hits)
+#   - Soft word-wrap (via text_layout_break_opportunities) or horizontal scroll
+#   - 2D mouse drag selection with vertical/horizontal edge auto-scroll,
+#     double-click word select, triple-click line select
+#   - Up/Down caret navigation preserving preferred_x_px across short/empty lines
+#   - Multi-line selection highlight (partial start + full middle + partial end),
+#     inline IME preedit underline & atomic flush, thin Studio scrollbar thumb
+
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.nogc_sync_mut.text_layout.text_line_break.{text_layout_break_opportunities}
+use std.nogc_sync_mut.ui.studio_font_kit.{
+    StudioMultiScriptFonts,
+    studio_caret_metrics,
+    studio_prefix_advances_px,
+    studio_draw_multiscript_text_ephemeral
+}
+use std.nogc_sync_mut.ui.studio_text_buffer.{
+    STUDIO_EDIT_OTHER,
+    STUDIO_EDIT_INSERT_CHAR,
+    STUDIO_EDIT_DELETE_CHAR,
+    StudioTextBuffer,
+    stb_clamp,
+    stb_cp_len,
+    stb_is_space_cp,
+    stb_normalize_newlines,
+    stb_hit_test_advances
+}
+
+val STUDIO_TA_DBLCLICK_MS: i64 = 400
+val STUDIO_TA_DBLCLICK_SLOP_PX: i64 = 4
+
+fn _sta_abs(v: i64) -> i64:
+    if v < 0: -v else: v
+
+fn _sta_eff_line_h(line_h_px: i64, size_px: i64) -> i64:
+    if line_h_px > 0:
+        return line_h_px
+    if size_px > 0: size_px + 6 else: 20
+
+struct StudioCachedLine:
+    line_text: text
+    size_px: i64
+    advs_px: [i64]
+
+struct StudioVisualRow:
+    logical_line: i64
+    start_cp: i64
+    end_cp: i64
+    local_start_cp: i64
+    local_end_cp: i64
+    x_offset_px: i64
+    width_px: i64
+
+class StudioTextAreaState:
+    text: text
+    cursor_cp: i64
+    sel_anchor_cp: i64
+    scroll_x_px: i64
+    scroll_y_px: i64
+    focused: bool
+    is_dragging: bool
+    placeholder: text
+    wrap_lines: bool
+    preferred_x_px: i64
+    ime_preedit: text
+    ime_cursor_start_cp: i64
+    ime_cursor_end_cp: i64
+    ime_commit_epoch: i64
+    last_click_ms: i64 = 0
+    last_click_x_px: i64 = -9999
+    last_click_y_px: i64 = -9999
+    click_streak: i64 = 0
+    revision: i64 = 0
+    buf: StudioTextBuffer = StudioTextBuffer.create("")
+    cached_lines: [StudioCachedLine] = []
+    cached_line_hits: i64 = 0
+    cached_line_misses: i64 = 0
+    last_wrap_w_px: i64 = 0
+    last_visual_row_count: i64 = 0
+
+    static fn create(initial_text: text = "", placeholder: text = "", wrap_lines: bool = true) -> StudioTextAreaState:
+        val norm = stb_normalize_newlines(initial_text)
+        val b = StudioTextBuffer.create(norm)
+        val n = b.codepoint_len()
+        StudioTextAreaState(
+            text: norm,
+            cursor_cp: n,
+            sel_anchor_cp: n,
+            scroll_x_px: 0,
+            scroll_y_px: 0,
+            focused: false,
+            is_dragging: false,
+            placeholder: placeholder,
+            wrap_lines: wrap_lines,
+            preferred_x_px: -1,
+            ime_preedit: "",
+            ime_cursor_start_cp: 0,
+            ime_cursor_end_cp: 0,
+            ime_commit_epoch: 0,
+            last_click_ms: 0,
+            last_click_x_px: -9999,
+            last_click_y_px: -9999,
+            click_streak: 0,
+            revision: b.revision,
+            buf: b,
+            cached_lines: [],
+            cached_line_hits: 0,
+            cached_line_misses: 0
+        )
+
+    me _sync_buf():
+        if self.buf.text != self.text:
+            self.buf.set_text(self.text)
+            self.revision = self.buf.revision
+
+    fn codepoint_len() -> i64:
+        if self.buf.text == self.text:
+            return self.buf.codepoint_len()
+        stb_cp_len(self.text)
+
+    fn line_count() -> i64:
+        if self.buf.text == self.text:
+            return self.buf.line_count()
+        StudioTextBuffer.create(self.text).line_count()
+
+    fn has_selection() -> bool:
+        self.sel_anchor_cp != self.cursor_cp
+
+    fn selection_range() -> (i64, i64):
+        val total = self.codepoint_len()
+        val a = stb_clamp(self.sel_anchor_cp, 0, total)
+        val b = stb_clamp(self.cursor_cp, 0, total)
+        if a <= b: (a, b) else: (b, a)
+
+    fn selected_text() -> text:
+        if self.sel_anchor_cp == self.cursor_cp:
+            return ""
+        val rng = self.selection_range()
+        val s0 = rng.0
+        val s1 = rng.1
+        if s1 <= s0:
+            return ""
+        if self.buf.text == self.text:
+            return self.buf.slice_cp(s0, s1)
+        StudioTextBuffer.create(self.text).slice_cp(s0, s1)
+
+    me clear_selection():
+        self.sel_anchor_cp = self.cursor_cp
+
+    me set_ime_preedit(preedit: text, cursor_start_cp: i64 = 0, cursor_end_cp: i64 = 0):
+        self.ime_preedit = preedit
+        val plen = stb_cp_len(preedit)
+        self.ime_cursor_start_cp = stb_clamp(cursor_start_cp, 0, plen)
+        self.ime_cursor_end_cp = stb_clamp(cursor_end_cp, self.ime_cursor_start_cp, plen)
+
+    me flush_ime_preedit() -> bool:
+        if self.ime_preedit == "":
+            return false
+        self._sync_buf()
+        val committed = stb_normalize_newlines(self.ime_preedit)
+        self.ime_preedit = ""
+        self.ime_cursor_start_cp = 0
+        self.ime_cursor_end_cp = 0
+        self.ime_commit_epoch = self.ime_commit_epoch + 1
+        val total = self.buf.codepoint_len()
+        val c = stb_clamp(self.cursor_cp, 0, total)
+        val a = stb_clamp(self.sel_anchor_cp, 0, total)
+        val s0 = if a <= c: a else: c
+        val s1 = if a >= c: a else: c
+        self.buf.push_undo(c, a, STUDIO_EDIT_OTHER)
+        val after_cp = self.buf.replace_cp_range(s0, s1, committed)
+        self.text = self.buf.text
+        self.revision = self.buf.revision
+        self.cursor_cp = after_cp
+        self.sel_anchor_cp = after_cp
+        self.preferred_x_px = -1
+        self.buf.note_edit_after(after_cp, STUDIO_EDIT_OTHER)
+        true
+
+    me set_text(s: text):
+        self._sync_buf()
+        val norm = stb_normalize_newlines(s)
+        self.ime_preedit = ""
+        self.ime_cursor_start_cp = 0
+        self.ime_cursor_end_cp = 0
+        if norm != self.text:
+            self.buf.push_undo(self.cursor_cp, self.sel_anchor_cp, STUDIO_EDIT_OTHER)
+            self.buf.set_text(norm)
+            self.text = self.buf.text
+            self.revision = self.buf.revision
+            self.buf.break_undo_coalesce()
+        val n = self.buf.codepoint_len()
+        self.cursor_cp = n
+        self.sel_anchor_cp = n
+        self.scroll_x_px = 0
+        self.scroll_y_px = 0
+        self.preferred_x_px = -1
+
+    me _delete_range_cp(s0: i64, s1: i64, edit_kind: i64):
+        self._sync_buf()
+        val total = self.buf.codepoint_len()
+        val lo = stb_clamp(s0, 0, total)
+        val hi = stb_clamp(s1, lo, total)
+        if hi <= lo:
+            self.cursor_cp = lo
+            self.sel_anchor_cp = lo
+            self.preferred_x_px = -1
+            return
+        self.buf.push_undo(self.cursor_cp, self.sel_anchor_cp, edit_kind)
+        val after_cp = self.buf.replace_cp_range(lo, hi, "")
+        self.text = self.buf.text
+        self.revision = self.buf.revision
+        self.cursor_cp = after_cp
+        self.sel_anchor_cp = after_cp
+        self.preferred_x_px = -1
+        self.buf.note_edit_after(after_cp, edit_kind)
+
+    me insert_text(s: text):
+        self.flush_ime_preedit()
+        if s == "":
+            return
+        self._sync_buf()
+        val norm = stb_normalize_newlines(s)
+        val total = self.buf.codepoint_len()
+        val c = stb_clamp(self.cursor_cp, 0, total)
+        val a = stb_clamp(self.sel_anchor_cp, 0, total)
+        val s0 = if a <= c: a else: c
+        val s1 = if a >= c: a else: c
+        val ins_cp = stb_cp_len(norm)
+        var edit_kind = STUDIO_EDIT_OTHER
+        if s0 == s1 and ins_cp == 1:
+            val cp0 = StudioTextBuffer.create(norm).codepoint_at(0)
+            if not stb_is_space_cp(cp0):
+                edit_kind = STUDIO_EDIT_INSERT_CHAR
+        self.buf.push_undo(c, a, edit_kind)
+        val after_cp = self.buf.replace_cp_range(s0, s1, norm)
+        self.text = self.buf.text
+        self.revision = self.buf.revision
+        self.cursor_cp = after_cp
+        self.sel_anchor_cp = after_cp
+        self.preferred_x_px = -1
+        self.buf.note_edit_after(after_cp, edit_kind)
+
+    me insert_newline():
+        self.flush_ime_preedit()
+        self._sync_buf()
+        val total = self.buf.codepoint_len()
+        val c = stb_clamp(self.cursor_cp, 0, total)
+        val a = stb_clamp(self.sel_anchor_cp, 0, total)
+        val s0 = if a <= c: a else: c
+        val s1 = if a >= c: a else: c
+        self.buf.push_undo(c, a, STUDIO_EDIT_OTHER)
+        val after_cp = self.buf.replace_cp_range(s0, s1, "\n")
+        self.text = self.buf.text
+        self.revision = self.buf.revision
+        self.cursor_cp = after_cp
+        self.sel_anchor_cp = after_cp
+        self.preferred_x_px = -1
+        self.buf.note_edit_after(after_cp, STUDIO_EDIT_OTHER)
+
+    me backspace():
+        self.flush_ime_preedit()
+        self._sync_buf()
+        val total = self.buf.codepoint_len()
+        val c = stb_clamp(self.cursor_cp, 0, total)
+        val a = stb_clamp(self.sel_anchor_cp, 0, total)
+        if a != c:
+            val s0 = if a < c: a else: c
+            val s1 = if a > c: a else: c
+            self._delete_range_cp(s0, s1, STUDIO_EDIT_OTHER)
+            return
+        if c <= 0:
+            self.cursor_cp = 0
+            self.sel_anchor_cp = 0
+            self.preferred_x_px = -1
+            return
+        val prev_cp = self.buf.prev_grapheme_cp(c)
+        val del_kind = if self.buf.codepoint_at(prev_cp) == 10: STUDIO_EDIT_OTHER else: STUDIO_EDIT_DELETE_CHAR
+        self._delete_range_cp(prev_cp, c, del_kind)
+
+    me delete_forward():
+        self.flush_ime_preedit()
+        self._sync_buf()
+        val total = self.buf.codepoint_len()
+        val c = stb_clamp(self.cursor_cp, 0, total)
+        val a = stb_clamp(self.sel_anchor_cp, 0, total)
+        if a != c:
+            val s0 = if a < c: a else: c
+            val s1 = if a > c: a else: c
+            self._delete_range_cp(s0, s1, STUDIO_EDIT_OTHER)
+            return
+        if c >= total:
+            self.cursor_cp = total
+            self.sel_anchor_cp = total
+            self.preferred_x_px = -1
+            return
+        val next_cp = self.buf.next_grapheme_cp(c)
+        val del_kind = if self.buf.codepoint_at(c) == 10: STUDIO_EDIT_OTHER else: STUDIO_EDIT_DELETE_CHAR
+        self._delete_range_cp(c, next_cp, del_kind)
+
+    me delete_word_back():
+        self.flush_ime_preedit()
+        self._sync_buf()
+        val total = self.buf.codepoint_len()
+        val c = stb_clamp(self.cursor_cp, 0, total)
+        val a = stb_clamp(self.sel_anchor_cp, 0, total)
+        if a != c:
+            val s0 = if a < c: a else: c
+            val s1 = if a > c: a else: c
+            self._delete_range_cp(s0, s1, STUDIO_EDIT_OTHER)
+            return
+        if c <= 0:
+            self.cursor_cp = 0
+            self.sel_anchor_cp = 0
+            self.preferred_x_px = -1
+            return
+        val word_start = self.buf.prev_word_cp(c)
+        self._delete_range_cp(word_start, c, STUDIO_EDIT_OTHER)
+
+    me move_left(extend_sel: bool):
+        self.flush_ime_preedit()
+        self._sync_buf()
+        self.buf.break_undo_coalesce()
+        self.preferred_x_px = -1
+        val total = self.buf.codepoint_len()
+        val c = stb_clamp(self.cursor_cp, 0, total)
+        val a = stb_clamp(self.sel_anchor_cp, 0, total)
+        if not extend_sel and a != c:
+            val s0 = if a < c: a else: c
+            self.cursor_cp = s0
+            self.sel_anchor_cp = s0
+            return
+        val next_c = self.buf.prev_grapheme_cp(c)
+        self.cursor_cp = next_c
+        if not extend_sel:
+            self.sel_anchor_cp = next_c
+
+    me move_right(extend_sel: bool):
+        self.flush_ime_preedit()
+        self._sync_buf()
+        self.buf.break_undo_coalesce()
+        self.preferred_x_px = -1
+        val total = self.buf.codepoint_len()
+        val c = stb_clamp(self.cursor_cp, 0, total)
+        val a = stb_clamp(self.sel_anchor_cp, 0, total)
+        if not extend_sel and a != c:
+            val s1 = if a > c: a else: c
+            self.cursor_cp = s1
+            self.sel_anchor_cp = s1
+            return
+        val next_c = self.buf.next_grapheme_cp(c)
+        self.cursor_cp = next_c
+        if not extend_sel:
+            self.sel_anchor_cp = next_c
+
+    me get_line_advances(line_idx: i64, fonts: StudioMultiScriptFonts, size_px: i64) -> [i64]:
+        self._sync_buf()
+        val lc = self.buf.line_count()
+        val idx = stb_clamp(line_idx, 0, lc - 1)
+        val lt = self.buf.line_text(idx)
+        val cl_len = self.cached_lines.len()
+
+        # Check exact slot, then adjacent slots (for O(1) reuse after newline insert/delete)
+        if idx < cl_len:
+            val cur_entry = self.cached_lines[idx]
+            if cur_entry.size_px == size_px and cur_entry.line_text == lt:
+                self.cached_line_hits = self.cached_line_hits + 1
+                return cur_entry.advs_px
+        var reused_idx: i64 = -1
+        if idx > 0 and idx - 1 < cl_len:
+            val prev_entry = self.cached_lines[idx - 1]
+            if prev_entry.size_px == size_px and prev_entry.line_text == lt:
+                reused_idx = idx - 1
+        if reused_idx < 0 and idx + 1 < cl_len:
+            val next_entry = self.cached_lines[idx + 1]
+            if next_entry.size_px == size_px and next_entry.line_text == lt:
+                reused_idx = idx + 1
+
+        var advs: [i64] = []
+        if reused_idx >= 0:
+            self.cached_line_hits = self.cached_line_hits + 1
+            advs = self.cached_lines[reused_idx].advs_px
+        else:
+            self.cached_line_misses = self.cached_line_misses + 1
+            advs = studio_prefix_advances_px(lt, fonts, size_px)
+
+        while self.cached_lines.len() <= idx:
+            self.cached_lines.push(StudioCachedLine(line_text: "", size_px: -1, advs_px: [0i64]))
+        self.cached_lines[idx] = StudioCachedLine(line_text: lt, size_px: size_px, advs_px: advs)
+        advs
+
+    me move_up(extend_sel: bool, fonts: StudioMultiScriptFonts, size_px: i64):
+        self.flush_ime_preedit()
+        self._sync_buf()
+        self.buf.break_undo_coalesce()
+        val total = self.buf.codepoint_len()
+        val c = stb_clamp(self.cursor_cp, 0, total)
+        val a = stb_clamp(self.sel_anchor_cp, 0, total)
+        val base_cp = if not extend_sel and a != c: (if a < c: a else: c) else: c
+        if self.wrap_lines and self.last_wrap_w_px > 4:
+            val rows = self.build_visual_rows(self.last_wrap_w_px, fonts, size_px)
+            self.last_visual_row_count = rows.len()
+            val cur_ri = self._visual_row_for_cp(rows, base_cp)
+            val cur_row = rows[cur_ri]
+            val cur_advs = self.get_line_advances(cur_row.logical_line, fonts, size_px)
+            val local_c = stb_clamp(base_cp - self.buf.line_start_cp(cur_row.logical_line), 0, cur_advs.len() - 1)
+            if self.preferred_x_px < 0:
+                self.preferred_x_px = cur_advs[local_c] - cur_row.x_offset_px
+            if cur_ri > 0:
+                val trow = rows[cur_ri - 1]
+                val tadvs = self.get_line_advances(trow.logical_line, fonts, size_px)
+                val raw_col = stb_hit_test_advances(tadvs, self.preferred_x_px + trow.x_offset_px)
+                val clamped_col = stb_clamp(raw_col, trow.local_start_cp, trow.local_end_cp)
+                self.cursor_cp = self.buf.cp_for_line_col(trow.logical_line, clamped_col)
+            else:
+                self.cursor_cp = base_cp
+            if not extend_sel:
+                self.sel_anchor_cp = self.cursor_cp
+            return
+        val lc_pos = self.buf.line_col_for_cp(base_cp)
+        val line_idx = lc_pos.0
+        val col_cp = lc_pos.1
+        if self.preferred_x_px < 0:
+            val cur_advs = self.get_line_advances(line_idx, fonts, size_px)
+            val safe_col = stb_clamp(col_cp, 0, cur_advs.len() - 1)
+            self.preferred_x_px = cur_advs[safe_col]
+        if line_idx > 0:
+            val target_line = line_idx - 1
+            val target_advs = self.get_line_advances(target_line, fonts, size_px)
+            val target_col = stb_hit_test_advances(target_advs, self.preferred_x_px)
+            self.cursor_cp = self.buf.cp_for_line_col(target_line, target_col)
+        else:
+            self.cursor_cp = base_cp
+        if not extend_sel:
+            self.sel_anchor_cp = self.cursor_cp
+
+    me move_down(extend_sel: bool, fonts: StudioMultiScriptFonts, size_px: i64):
+        self.flush_ime_preedit()
+        self._sync_buf()
+        self.buf.break_undo_coalesce()
+        val total = self.buf.codepoint_len()
+        val c = stb_clamp(self.cursor_cp, 0, total)
+        val a = stb_clamp(self.sel_anchor_cp, 0, total)
+        val base_cp = if not extend_sel and a != c: (if a > c: a else: c) else: c
+        if self.wrap_lines and self.last_wrap_w_px > 4:
+            val rows = self.build_visual_rows(self.last_wrap_w_px, fonts, size_px)
+            self.last_visual_row_count = rows.len()
+            val cur_ri = self._visual_row_for_cp(rows, base_cp)
+            val cur_row = rows[cur_ri]
+            val cur_advs = self.get_line_advances(cur_row.logical_line, fonts, size_px)
+            val local_c = stb_clamp(base_cp - self.buf.line_start_cp(cur_row.logical_line), 0, cur_advs.len() - 1)
+            if self.preferred_x_px < 0:
+                self.preferred_x_px = cur_advs[local_c] - cur_row.x_offset_px
+            if cur_ri + 1 < rows.len():
+                val trow = rows[cur_ri + 1]
+                val tadvs = self.get_line_advances(trow.logical_line, fonts, size_px)
+                val raw_col = stb_hit_test_advances(tadvs, self.preferred_x_px + trow.x_offset_px)
+                val clamped_col = stb_clamp(raw_col, trow.local_start_cp, trow.local_end_cp)
+                self.cursor_cp = self.buf.cp_for_line_col(trow.logical_line, clamped_col)
+            else:
+                self.cursor_cp = base_cp
+            if not extend_sel:
+                self.sel_anchor_cp = self.cursor_cp
+            return
+        val lc_pos = self.buf.line_col_for_cp(base_cp)
+        val line_idx = lc_pos.0
+        val col_cp = lc_pos.1
+        if self.preferred_x_px < 0:
+            val cur_advs = self.get_line_advances(line_idx, fonts, size_px)
+            val safe_col = stb_clamp(col_cp, 0, cur_advs.len() - 1)
+            self.preferred_x_px = cur_advs[safe_col]
+        val lc = self.buf.line_count()
+        if line_idx + 1 < lc:
+            val target_line = line_idx + 1
+            val target_advs = self.get_line_advances(target_line, fonts, size_px)
+            val target_col = stb_hit_test_advances(target_advs, self.preferred_x_px)
+            self.cursor_cp = self.buf.cp_for_line_col(target_line, target_col)
+        else:
+            self.cursor_cp = base_cp
+        if not extend_sel:
+            self.sel_anchor_cp = self.cursor_cp
+
+    me move_home(extend_sel: bool):
+        self.flush_ime_preedit()
+        self._sync_buf()
+        self.buf.break_undo_coalesce()
+        self.preferred_x_px = -1
+        val lc_pos = self.buf.line_col_for_cp(self.cursor_cp)
+        val start_cp = self.buf.line_start_cp(lc_pos.0)
+        self.cursor_cp = start_cp
+        if not extend_sel:
+            self.sel_anchor_cp = start_cp
+
+    me move_end(extend_sel: bool):
+        self.flush_ime_preedit()
+        self._sync_buf()
+        self.buf.break_undo_coalesce()
+        self.preferred_x_px = -1
+        val lc_pos = self.buf.line_col_for_cp(self.cursor_cp)
+        val end_cp = self.buf.line_end_cp(lc_pos.0)
+        self.cursor_cp = end_cp
+        if not extend_sel:
+            self.sel_anchor_cp = end_cp
+
+    me select_all():
+        self.flush_ime_preedit()
+        self._sync_buf()
+        self.buf.break_undo_coalesce()
+        self.preferred_x_px = -1
+        val total = self.buf.codepoint_len()
+        self.sel_anchor_cp = 0
+        self.cursor_cp = total
+
+    me copy_selection() -> text:
+        if not self.has_selection():
+            return ""
+        self.selected_text()
+
+    me cut_selection() -> text:
+        self.flush_ime_preedit()
+        if not self.has_selection():
+            return ""
+        val copied = self.selected_text()
+        val rng = self.selection_range()
+        self._delete_range_cp(rng.0, rng.1, STUDIO_EDIT_OTHER)
+        copied
+
+    me paste_text(clip: text):
+        self.flush_ime_preedit()
+        if clip == "":
+            return
+        self._sync_buf()
+        val norm = stb_normalize_newlines(clip)
+        val total = self.buf.codepoint_len()
+        val c = stb_clamp(self.cursor_cp, 0, total)
+        val a = stb_clamp(self.sel_anchor_cp, 0, total)
+        val s0 = if a <= c: a else: c
+        val s1 = if a >= c: a else: c
+        self.buf.push_undo(c, a, STUDIO_EDIT_OTHER)
+        val after_cp = self.buf.replace_cp_range(s0, s1, norm)
+        self.text = self.buf.text
+        self.revision = self.buf.revision
+        self.cursor_cp = after_cp
+        self.sel_anchor_cp = after_cp
+        self.preferred_x_px = -1
+        self.buf.note_edit_after(after_cp, STUDIO_EDIT_OTHER)
+
+    me undo() -> bool:
+        self.flush_ime_preedit()
+        self._sync_buf()
+        val res = self.buf.undo(self.cursor_cp, self.sel_anchor_cp)
+        if not res.0:
+            return false
+        self.text = self.buf.text
+        self.revision = self.buf.revision
+        self.cursor_cp = res.1
+        self.sel_anchor_cp = res.2
+        self.preferred_x_px = -1
+        true
+
+    me redo() -> bool:
+        self.flush_ime_preedit()
+        self._sync_buf()
+        val res = self.buf.redo(self.cursor_cp, self.sel_anchor_cp)
+        if not res.0:
+            return false
+        self.text = self.buf.text
+        self.revision = self.buf.revision
+        self.cursor_cp = res.1
+        self.sel_anchor_cp = res.2
+        self.preferred_x_px = -1
+        true
+
+    me build_visual_rows(viewport_w: i64, fonts: StudioMultiScriptFonts, size_px: i64) -> [StudioVisualRow]:
+        self._sync_buf()
+        val lc = self.buf.line_count()
+        var rows: [StudioVisualRow] = []
+        var li: i64 = 0
+        while li < lc:
+            val l_start = self.buf.line_start_cp(li)
+            val l_end = self.buf.line_end_cp(li)
+            val l_len = l_end - l_start
+            val advs = self.get_line_advances(li, fonts, size_px)
+            val full_w = advs[l_len]
+            if l_len == 0 or not self.wrap_lines or viewport_w <= 16 or full_w <= viewport_w:
+                rows.push(StudioVisualRow(
+                    logical_line: li,
+                    start_cp: l_start,
+                    end_cp: l_end,
+                    local_start_cp: 0,
+                    local_end_cp: l_len,
+                    x_offset_px: 0,
+                    width_px: full_w
+                ))
+            else:
+                val lt = self.buf.line_text(li)
+                val breaks = text_layout_break_opportunities(lt)
+                val nb = breaks.len()
+                var seg_start: i64 = 0
+                var bi: i64 = 0
+                while seg_start < l_len:
+                    val base_x = advs[seg_start]
+                    if full_w - base_x <= viewport_w:
+                        rows.push(StudioVisualRow(
+                            logical_line: li,
+                            start_cp: l_start + seg_start,
+                            end_cp: l_end,
+                            local_start_cp: seg_start,
+                            local_end_cp: l_len,
+                            x_offset_px: base_x,
+                            width_px: full_w - base_x
+                        ))
+                        break
+                    while bi < nb and breaks[bi] <= seg_start:
+                        bi = bi + 1
+                    var best_bp: i64 = -1
+                    var bk = bi
+                    while bk < nb:
+                        val bp = breaks[bk]
+                        if bp <= l_len and advs[bp] - base_x <= viewport_w:
+                            best_bp = bp
+                            bk = bk + 1
+                        else:
+                            break
+                    var seg_end = best_bp
+                    if seg_end <= seg_start:
+                        var k = seg_start + 1
+                        while k < l_len and advs[k + 1] - base_x <= viewport_w:
+                            k = k + 1
+                        seg_end = k
+                    rows.push(StudioVisualRow(
+                        logical_line: li,
+                        start_cp: l_start + seg_start,
+                        end_cp: l_start + seg_end,
+                        local_start_cp: seg_start,
+                        local_end_cp: seg_end,
+                        x_offset_px: base_x,
+                        width_px: advs[seg_end] - base_x
+                    ))
+                    seg_start = seg_end
+            li = li + 1
+        rows
+
+    fn _effective_wrap_w(viewport_w: i64) -> i64:
+        if viewport_w > 4:
+            return viewport_w
+        if self.last_wrap_w_px > 4:
+            return self.last_wrap_w_px
+        0
+
+    fn _visual_row_for_cp(rows: [StudioVisualRow], cp: i64) -> i64:
+        if rows.len() == 0:
+            return 0
+        var best: i64 = 0
+        var ri: i64 = 0
+        while ri < rows.len():
+            val r = rows[ri]
+            if cp >= r.start_cp and cp <= r.end_cp:
+                best = ri
+                # Prefer the first row matching cp unless cp == r.end_cp and next row starts at same cp on same logical line
+                if cp < r.end_cp:
+                    return ri
+            elif cp > r.end_cp:
+                best = ri
+            ri = ri + 1
+        best
+
+    me caret_visual_pos(viewport_w: i64, fonts: StudioMultiScriptFonts, size_px: i64, line_h_px: i64) -> (i64, i64):
+        self._sync_buf()
+        val eff_lh = _sta_eff_line_h(line_h_px, size_px)
+        val eff_w = self._effective_wrap_w(viewport_w)
+        val total = self.buf.codepoint_len()
+        val c = stb_clamp(self.cursor_cp, 0, total)
+        if self.wrap_lines and eff_w > 4:
+            val rows = self.build_visual_rows(eff_w, fonts, size_px)
+            self.last_visual_row_count = rows.len()
+            val ri = self._visual_row_for_cp(rows, c)
+            val r = rows[ri]
+            val advs = self.get_line_advances(r.logical_line, fonts, size_px)
+            val local_c = stb_clamp(c - self.buf.line_start_cp(r.logical_line), 0, advs.len() - 1)
+            val cx = advs[local_c] - r.x_offset_px
+            val cy = ri * eff_lh - self.scroll_y_px
+            return (cx, cy)
+        val lc_pos = self.buf.line_col_for_cp(c)
+        val advs = self.get_line_advances(lc_pos.0, fonts, size_px)
+        val safe_col = stb_clamp(lc_pos.1, 0, advs.len() - 1)
+        (advs[safe_col] - self.scroll_x_px, lc_pos.0 * eff_lh - self.scroll_y_px)
+
+    me _hit_test_visual(rel_x_px: i64, rel_y_px: i64, viewport_w: i64, fonts: StudioMultiScriptFonts, size_px: i64, line_h_px: i64) -> (i64, i64):
+        val eff_lh = _sta_eff_line_h(line_h_px, size_px)
+        val eff_w = self._effective_wrap_w(viewport_w)
+        val eff_y = rel_y_px + self.scroll_y_px
+        if self.wrap_lines and eff_w > 4:
+            val rows = self.build_visual_rows(eff_w, fonts, size_px)
+            self.last_visual_row_count = rows.len()
+            val raw_row = if eff_y < 0: 0 else: eff_y / eff_lh
+            val row_idx = stb_clamp(raw_row, 0, rows.len() - 1)
+            val row = rows[row_idx]
+            val advs = self.get_line_advances(row.logical_line, fonts, size_px)
+            val target_x = (if rel_x_px < 0: 0 else: rel_x_px) + row.x_offset_px
+            val raw_col = stb_hit_test_advances(advs, target_x)
+            val col_cp = stb_clamp(raw_col, row.local_start_cp, row.local_end_cp)
+            return (row.logical_line, self.buf.cp_for_line_col(row.logical_line, col_cp))
+        val lc = self.buf.line_count()
+        val raw_line = if eff_y < 0: 0 else: eff_y / eff_lh
+        val line_idx = stb_clamp(raw_line, 0, lc - 1)
+        val advs = self.get_line_advances(line_idx, fonts, size_px)
+        val target_x = rel_x_px + (if self.wrap_lines: 0 else: self.scroll_x_px)
+        val col_cp = stb_hit_test_advances(advs, target_x)
+        (line_idx, self.buf.cp_for_line_col(line_idx, col_cp))
+
+    me on_pointer_down(rel_x_px: i64, rel_y_px: i64, shift_down: bool, now_ms: i64, fonts: StudioMultiScriptFonts, size_px: i64, line_h_px: i64, viewport_w: i64 = 0):
+        self.flush_ime_preedit()
+        self._sync_buf()
+        self.buf.break_undo_coalesce()
+        self.preferred_x_px = -1
+        if viewport_w > 4:
+            self.last_wrap_w_px = viewport_w
+        val dt = now_ms - self.last_click_ms
+        val dx = _sta_abs(rel_x_px - self.last_click_x_px)
+        val dy = _sta_abs(rel_y_px - self.last_click_y_px)
+        if (not shift_down and self.click_streak > 0 and
+            dt >= 0 and dt <= STUDIO_TA_DBLCLICK_MS and
+            dx <= STUDIO_TA_DBLCLICK_SLOP_PX and dy <= STUDIO_TA_DBLCLICK_SLOP_PX):
+            self.click_streak = if self.click_streak >= 3: 1 else: self.click_streak + 1
+        else:
+            self.click_streak = 1
+        self.last_click_ms = now_ms
+        self.last_click_x_px = rel_x_px
+        self.last_click_y_px = rel_y_px
+
+        val total = self.buf.codepoint_len()
+        if total == 0:
+            self.cursor_cp = 0
+            self.sel_anchor_cp = 0
+            self.is_dragging = (self.click_streak == 1)
+            return
+
+        val hit = self._hit_test_visual(rel_x_px, rel_y_px, viewport_w, fonts, size_px, line_h_px)
+        val line_idx = hit.0
+        val chosen = hit.1
+        if self.click_streak == 3:
+            self.sel_anchor_cp = self.buf.line_start_cp(line_idx)
+            self.cursor_cp = self.buf.line_end_cp(line_idx)
+            self.is_dragging = false
+            return
+        if self.click_streak == 2:
+            val bounds = self.buf.word_bounds_at(chosen)
+            self.sel_anchor_cp = bounds.0
+            self.cursor_cp = bounds.1
+            self.is_dragging = false
+            return
+
+        self.cursor_cp = chosen
+        if not shift_down:
+            self.sel_anchor_cp = chosen
+        self.is_dragging = true
+
+    me on_pointer_drag(rel_x_px: i64, rel_y_px: i64, viewport_w: i64, viewport_h: i64, fonts: StudioMultiScriptFonts, size_px: i64, line_h_px: i64) -> bool:
+        if not self.is_dragging:
+            return false
+        self._sync_buf()
+        if viewport_w > 4:
+            self.last_wrap_w_px = viewport_w
+        val eff_lh = _sta_eff_line_h(line_h_px, size_px)
+        val lc = self.buf.line_count()
+        val eff_w = self._effective_wrap_w(viewport_w)
+        val row_count = if self.wrap_lines and eff_w > 4:
+            val rows = self.build_visual_rows(eff_w, fonts, size_px)
+            self.last_visual_row_count = rows.len()
+            rows.len()
+        else:
+            self.last_visual_row_count = lc
+            lc
+        val total_h = row_count * eff_lh
+        val max_sy = if viewport_h > 0 and total_h > viewport_h: total_h - viewport_h else: 0
+        val old_sy = self.scroll_y_px
+        val old_sx = self.scroll_x_px
+        var sy = stb_clamp(self.scroll_y_px, 0, max_sy)
+        if rel_y_px < 0:
+            val over_t = -rel_y_px
+            val step_t = if over_t > eff_lh: over_t else: eff_lh
+            sy = stb_clamp(sy - step_t, 0, max_sy)
+        elif viewport_h > 0 and rel_y_px > viewport_h:
+            val over_b = rel_y_px - viewport_h
+            val step_b = if over_b > eff_lh: over_b else: eff_lh
+            sy = stb_clamp(sy + step_b, 0, max_sy)
+        self.scroll_y_px = sy
+
+        if not self.wrap_lines and viewport_w > 4:
+            var max_w: i64 = 0
+            var li: i64 = 0
+            while li < lc:
+                val advs_li = self.get_line_advances(li, fonts, size_px)
+                val lw = advs_li[advs_li.len() - 1]
+                if lw > max_w:
+                    max_w = lw
+                li = li + 1
+            val max_sx = if max_w > viewport_w - 3: max_w - (viewport_w - 3) else: 0
+            var sx = stb_clamp(self.scroll_x_px, 0, max_sx)
+            if rel_x_px < 0:
+                val over_l = -rel_x_px
+                val step_l = if over_l > 8: over_l else: 8
+                sx = stb_clamp(sx - step_l, 0, max_sx)
+            elif rel_x_px > viewport_w:
+                val over_r = rel_x_px - viewport_w
+                val step_r = if over_r > 8: over_r else: 8
+                sx = stb_clamp(sx + step_r, 0, max_sx)
+            self.scroll_x_px = sx
+
+        val hit = self._hit_test_visual(rel_x_px, rel_y_px, viewport_w, fonts, size_px, line_h_px)
+        val chosen = hit.1
+        val changed = (chosen != self.cursor_cp) or (self.scroll_y_px != old_sy) or (self.scroll_x_px != old_sx)
+        self.cursor_cp = chosen
+        changed
+
+    me on_pointer_up():
+        self.is_dragging = false
+
+    me scroll_by(dy_px: i64, viewport_h: i64, line_h_px: i64):
+        self._sync_buf()
+        val eff_lh = _sta_eff_line_h(line_h_px, size_px: 14)
+        val logical_lc = self.buf.line_count()
+        val row_count = if self.wrap_lines and self.last_visual_row_count > logical_lc: self.last_visual_row_count else: logical_lc
+        val total_h = row_count * eff_lh
+        val max_sy = if viewport_h > 0 and total_h > viewport_h: total_h - viewport_h else: 0
+        self.scroll_y_px = stb_clamp(self.scroll_y_px + dy_px, 0, max_sy)
+
+    me ensure_cursor_visible(viewport_w: i64, viewport_h: i64, fonts: StudioMultiScriptFonts, size_px: i64, line_h_px: i64):
+        self._sync_buf()
+        if viewport_w > 4:
+            self.last_wrap_w_px = viewport_w
+        val eff_lh = _sta_eff_line_h(line_h_px, size_px)
+        val eff_w = self._effective_wrap_w(viewport_w)
+        if viewport_h > 0:
+            if self.wrap_lines and eff_w > 4:
+                val rows = self.build_visual_rows(eff_w, fonts, size_px)
+                self.last_visual_row_count = rows.len()
+                val total_h = rows.len() * eff_lh
+                val max_sy = if total_h > viewport_h: total_h - viewport_h else: 0
+                val cur = stb_clamp(self.cursor_cp, 0, self.buf.codepoint_len())
+                val ri = self._visual_row_for_cp(rows, cur)
+                val caret_top = ri * eff_lh
+                val caret_bot = caret_top + eff_lh
+                var sy = stb_clamp(self.scroll_y_px, 0, max_sy)
+                if caret_bot - sy > viewport_h:
+                    sy = caret_bot - viewport_h
+                if caret_top - sy < 0:
+                    sy = caret_top
+                self.scroll_y_px = stb_clamp(sy, 0, max_sy)
+            else:
+                val lc_pos = self.buf.line_col_for_cp(self.cursor_cp)
+                val line_idx = lc_pos.0
+                val total_h = self.buf.line_count() * eff_lh
+                val max_sy = if total_h > viewport_h: total_h - viewport_h else: 0
+                val caret_top = line_idx * eff_lh
+                val caret_bot = caret_top + eff_lh
+                var sy = stb_clamp(self.scroll_y_px, 0, max_sy)
+                if caret_bot - sy > viewport_h:
+                    sy = caret_bot - viewport_h
+                if caret_top - sy < 0:
+                    sy = caret_top
+                self.scroll_y_px = stb_clamp(sy, 0, max_sy)
+        if not self.wrap_lines and viewport_w > 4:
+            val lc_pos = self.buf.line_col_for_cp(self.cursor_cp)
+            val line_idx = lc_pos.0
+            val col_cp = lc_pos.1
+            val advs = self.get_line_advances(line_idx, fonts, size_px)
+            val safe_col = stb_clamp(col_cp, 0, advs.len() - 1)
+            val caret_x = advs[safe_col]
+            var sx = if self.scroll_x_px < 0: 0 else: self.scroll_x_px
+            if caret_x - sx > viewport_w - 3:
+                sx = caret_x - (viewport_w - 3)
+            if caret_x - sx < 0:
+                sx = caret_x
+            if sx < 0:
+                sx = 0
+            self.scroll_x_px = sx
+
+fn studio_draw_text_area_fast(
+    mut eng: Engine2D,
+    fonts: StudioMultiScriptFonts,
+    area: StudioTextAreaState,
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+    pad_x: i64,
+    pad_y: i64,
+    size_px: i64,
+    line_h_px: i64,
+    text_col: u32,
+    placeholder_col: u32,
+    sel_col: u32,
+    caret_col: u32
+) -> StudioTextAreaState:
+    var out = area
+    out._sync_buf()
+    if w <= 0 or h <= 0:
+        return out
+
+    val inner_x = x + pad_x
+    val inner_y = y + pad_y
+    val inner_w = w - pad_x * 2
+    val inner_h = h - pad_y * 2
+    if inner_w <= 2 or inner_h <= 2:
+        return out
+
+    val eff_lh = _sta_eff_line_h(line_h_px, size_px)
+    val has_preedit = out.ime_preedit != ""
+
+    eng.set_clip(inner_x.to_i32(), inner_y.to_i32(), inner_w.to_i32(), inner_h.to_i32())
+
+    if out.text == "" and not has_preedit:
+        if out.placeholder != "":
+            studio_draw_multiscript_text_ephemeral(eng, fonts, inner_x, inner_y, eff_lh, out.placeholder, placeholder_col, size_px)
+        if out.focused:
+            val metrics = studio_caret_metrics(fonts.ui_sans, inner_y, eff_lh, size_px)
+            eng.draw_rect_filled(inner_x.to_i32(), metrics.caret_y.to_i32(), 2i32, metrics.caret_h.to_i32(), caret_col)
+        out.scroll_x_px = 0
+        out.scroll_y_px = 0
+        out.last_wrap_w_px = inner_w
+        out.last_visual_row_count = 1
+        eng.clear_clip()
+        return out
+
+    var rows = out.build_visual_rows(inner_w, fonts, size_px)
+    var total_h = rows.len() * eff_lh
+    val needs_sb = total_h > inner_h and inner_w > 12
+    val content_w = if needs_sb: inner_w - 8 else: inner_w
+    if needs_sb and out.wrap_lines:
+        rows = out.build_visual_rows(content_w, fonts, size_px)
+        total_h = rows.len() * eff_lh
+    out.last_wrap_w_px = content_w
+    out.last_visual_row_count = rows.len()
+
+    val max_sy = if total_h > inner_h: total_h - inner_h else: 0
+    out.scroll_y_px = stb_clamp(out.scroll_y_px, 0, max_sy)
+
+    if out.wrap_lines:
+        out.scroll_x_px = 0
+    else:
+        var max_row_w: i64 = 0
+        var rwi: i64 = 0
+        while rwi < rows.len():
+            if rows[rwi].width_px > max_row_w:
+                max_row_w = rows[rwi].width_px
+            rwi = rwi + 1
+        val max_sx = if max_row_w > content_w - 3: max_row_w - (content_w - 3) else: 0
+        out.scroll_x_px = stb_clamp(out.scroll_x_px, 0, max_sx)
+
+    val rng = out.selection_range()
+    val s0 = rng.0
+    val s1 = rng.1
+    val has_sel = s1 > s0 and not has_preedit
+    val total_cp = out.buf.codepoint_len()
+    val cur = stb_clamp(out.cursor_cp, 0, total_cp)
+
+    var first_vis = out.scroll_y_px / eff_lh
+    if first_vis < 0:
+        first_vis = 0
+    var last_vis = (out.scroll_y_px + inner_h) / eff_lh + 1
+    if last_vis > rows.len():
+        last_vis = rows.len()
+
+    var pre_advs: [i64] = [0i64]
+    var pre_cp_len: i64 = 0
+    var pre_w: i64 = 0
+    var pre_caret_px: i64 = 0
+    if has_preedit:
+        pre_advs = studio_prefix_advances_px(out.ime_preedit, fonts, size_px)
+        pre_cp_len = pre_advs.len() - 1
+        pre_w = pre_advs[pre_cp_len]
+        val p_end = if out.ime_cursor_end_cp > 0: stb_clamp(out.ime_cursor_end_cp, 0, pre_cp_len) else: pre_cp_len
+        pre_caret_px = pre_advs[p_end]
+
+    var caret_drawn = false
+    var ri = first_vis
+    while ri < last_vis:
+        val row = rows[ri]
+        val row_y = inner_y + ri * eff_lh - out.scroll_y_px
+        val row_draw_x = inner_x - out.scroll_x_px
+        val advs = out.get_line_advances(row.logical_line, fonts, size_px)
+        val line_start = out.buf.line_start_cp(row.logical_line)
+        val row_base_x = row.x_offset_px
+
+        # Multi-line selection highlight: partial start + full middle + partial end
+        if has_sel and s1 >= row.start_cp and s0 <= row.end_cp:
+            val spans_past_end = s1 > row.end_cp
+            val starts_before = s0 <= row.start_cp
+            if spans_past_end or s1 > row.start_cp:
+                var sx0 = row_draw_x
+                var sx1 = row_draw_x
+                if starts_before and spans_past_end:
+                    # Full middle row
+                    sx0 = inner_x
+                    sx1 = inner_x + content_w
+                elif not starts_before and spans_past_end:
+                    # Partial start row
+                    val local_s0 = stb_clamp(s0 - line_start, 0, advs.len() - 1)
+                    sx0 = row_draw_x + (advs[local_s0] - row_base_x)
+                    sx1 = inner_x + content_w
+                elif starts_before and not spans_past_end:
+                    # Partial end row
+                    val local_s1 = stb_clamp(s1 - line_start, 0, advs.len() - 1)
+                    sx0 = row_draw_x
+                    sx1 = row_draw_x + (advs[local_s1] - row_base_x)
+                else:
+                    # Single-row selection
+                    val local_s0 = stb_clamp(s0 - line_start, 0, advs.len() - 1)
+                    val local_s1 = stb_clamp(s1 - line_start, 0, advs.len() - 1)
+                    sx0 = row_draw_x + (advs[local_s0] - row_base_x)
+                    sx1 = row_draw_x + (advs[local_s1] - row_base_x)
+                if sx0 < inner_x:
+                    sx0 = inner_x
+                if sx1 > inner_x + content_w:
+                    sx1 = inner_x + content_w
+                if sx1 > sx0:
+                    eng.draw_rect_blend(sx0.to_i32(), row_y.to_i32(), (sx1 - sx0).to_i32(), eff_lh.to_i32(), sel_col)
+
+        val is_last_row_of_line = (ri + 1 >= rows.len()) or (rows[ri + 1].logical_line != row.logical_line)
+        val caret_on_row = (not caret_drawn and cur >= row.start_cp and
+            ((cur < row.end_cp) or (cur == row.end_cp and is_last_row_of_line)))
+
+        if caret_on_row and has_preedit:
+            val before_txt = out.buf.slice_cp(row.start_cp, cur)
+            val after_txt = out.buf.slice_cp(cur, row.end_cp)
+            val local_cur = stb_clamp(cur - line_start, 0, advs.len() - 1)
+            val pre_x = row_draw_x + (advs[local_cur] - row_base_x)
+            if before_txt != "":
+                studio_draw_multiscript_text_ephemeral(eng, fonts, row_draw_x, row_y, eff_lh, before_txt, text_col, size_px)
+            studio_draw_multiscript_text_ephemeral(eng, fonts, pre_x, row_y, eff_lh, out.ime_preedit, text_col, size_px)
+            val metrics = studio_caret_metrics(fonts.ui_sans, row_y, eff_lh, size_px)
+            val ul_y = metrics.caret_y + metrics.caret_h - 1
+            val muted_ul = ((text_col & 0x00FFFFFFu32) | 0x88000000u32).to_u32()
+            if pre_w > 0:
+                eng.draw_rect_blend(pre_x.to_i32(), ul_y.to_i32(), pre_w.to_i32(), 1i32, muted_ul)
+                val cs = stb_clamp(out.ime_cursor_start_cp, 0, pre_cp_len)
+                val ce = stb_clamp(out.ime_cursor_end_cp, cs, pre_cp_len)
+                if ce > cs:
+                    val ax0 = pre_x + pre_advs[cs]
+                    val aw = pre_advs[ce] - pre_advs[cs]
+                    if aw > 0:
+                        eng.draw_rect_filled(ax0.to_i32(), (ul_y - 1).to_i32(), aw.to_i32(), 2i32, caret_col)
+                else:
+                    eng.draw_rect_filled(pre_x.to_i32(), (ul_y - 1).to_i32(), pre_w.to_i32(), 2i32, caret_col)
+            if after_txt != "":
+                studio_draw_multiscript_text_ephemeral(eng, fonts, pre_x + pre_w, row_y, eff_lh, after_txt, text_col, size_px)
+        else:
+            val row_txt = out.buf.slice_cp(row.start_cp, row.end_cp)
+            if row_txt != "":
+                studio_draw_multiscript_text_ephemeral(eng, fonts, row_draw_x, row_y, eff_lh, row_txt, text_col, size_px)
+
+        if caret_on_row:
+            caret_drawn = true
+            if out.focused:
+                val local_cur = stb_clamp(cur - line_start, 0, advs.len() - 1)
+                val cx = row_draw_x + (advs[local_cur] - row_base_x) + (if has_preedit: pre_caret_px else: 0)
+                if cx >= inner_x - 1 and cx <= inner_x + content_w:
+                    val metrics = studio_caret_metrics(fonts.ui_sans, row_y, eff_lh, size_px)
+                    eng.draw_rect_filled(cx.to_i32(), metrics.caret_y.to_i32(), 2i32, metrics.caret_h.to_i32(), caret_col)
+        ri = ri + 1
+
+    # Thin Studio scrollbar thumb when vertical overflow exists
+    if needs_sb and inner_h > 8:
+        val track_y = inner_y + 2
+        val track_h = inner_h - 4
+        var thumb_h = (inner_h * track_h) / total_h
+        if thumb_h < 20:
+            thumb_h = 20
+        if thumb_h > track_h:
+            thumb_h = track_h
+        val thumb_travel = track_h - thumb_h
+        val thumb_y = track_y + (if max_sy > 0: (out.scroll_y_px * thumb_travel) / max_sy else: 0)
+        val thumb_x = inner_x + inner_w - 5
+        val thumb_col = ((text_col & 0x00FFFFFFu32) | 0x44000000u32).to_u32()
+        eng.draw_rect_blend(thumb_x.to_i32(), thumb_y.to_i32(), 4i32, thumb_h.to_i32(), thumb_col)
+
+    eng.clear_clip()
+    out
+
+export STUDIO_TA_DBLCLICK_MS, STUDIO_TA_DBLCLICK_SLOP_PX
+export StudioCachedLine, StudioVisualRow, StudioTextAreaState, studio_draw_text_area_fast

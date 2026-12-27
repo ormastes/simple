@@ -21,9 +21,10 @@ use common.ui.studio_chrome_v2.{StudioChromePaletteV2, studio_chrome_palette_v2}
 use nogc_sync_mut.ui.studio_icon_renderer.{draw_studio_app_icon, draw_studio_action_icon}
 use nogc_sync_mut.ui.studio_font_kit.{
     StudioFontPaths, studio_resolve_fonts, StudioMultiScriptFonts, studio_resolve_multiscript_fonts,
-    studio_text_width_px, studio_draw_text_centered
+    studio_text_width_px, studio_draw_text_centered, studio_caret_x_for_cp
 }
 use nogc_sync_mut.ui.studio_text_field.{StudioTextFieldState, studio_draw_text_field_fast}
+use nogc_sync_mut.ui.studio_text_area.{StudioTextAreaState, studio_draw_text_area_fast}
 use std.nogc_sync_mut.ptr.raw.{raw_alloc, raw_free, rt_write_u32s_to_raw}
 use nogc_sync_mut.ui.gui_renderer.{
     GuiRenderer,
@@ -31,29 +32,43 @@ use nogc_sync_mut.ui.gui_renderer.{
     GUI_EVT_NONE,
     GUI_EVT_RESIZED,
     GUI_EVT_CLOSE,
+    GUI_EVT_UNFOCUSED,
     GUI_EVT_KEYBOARD,
     GUI_EVT_TEXT_INPUT,
+    GUI_EVT_IME_PREEDIT,
     GUI_EVT_MOUSE_BUTTON,
-    GUI_EVT_MOUSE_MOVED
+    GUI_EVT_MOUSE_MOVED,
+    GUI_EVT_MOUSE_WHEEL,
+    GUI_EVT_INPUT_OVERFLOW,
+    gui_ime_preedit_cp_range
 }
 use common.ui.key_code.{
     winit_keycode_to_canon,
     CANON_ESCAPE,
     CANON_BACKSPACE,
+    CANON_TAB,
     CANON_ENTER,
     CANON_SHIFT,
     CANON_CTRL,
+    CANON_META,
     CANON_END,
     CANON_HOME,
     CANON_LEFT,
+    CANON_UP,
     CANON_RIGHT,
+    CANON_DOWN,
     CANON_DELETE,
     CANON_1,
     CANON_2,
     CANON_3,
     CANON_4,
     CANON_A,
+    CANON_C,
     CANON_T,
+    CANON_V,
+    CANON_X,
+    CANON_Y,
+    CANON_Z,
     CANON_SPACE
 }
 use app.ui.native_gui_control.{save_argb_png}
@@ -73,10 +88,21 @@ fn _get_wm_mfonts() -> StudioMultiScriptFonts:
         _WM_MFONTS_READY = true
     _WM_MFONTS_CACHE
 
-fn _wm_apply_text_field_key(mut field: StudioTextFieldState, canon: i64, shift_down: bool, ctrl_down: bool, mfonts: StudioMultiScriptFonts, viewport_w: i64, font_px: i64) -> (bool, i64):
+fn _wm_apply_text_field_key(
+    mut g: GuiRenderer,
+    mut st: WmState,
+    mut field: StudioTextFieldState,
+    canon: i64,
+    shift_down: bool,
+    primary_accel: bool,
+    mfonts: StudioMultiScriptFonts,
+    viewport_w: i64,
+    font_px: i64,
+    live_gui: bool
+) -> (bool, i64):
     # Returns (handled_modified, action): action 0=none, 1=submit(Enter), 2=blur(Escape)
     if canon == CANON_BACKSPACE:
-        if ctrl_down:
+        if primary_accel:
             field.delete_word_back()
         else:
             field.backspace()
@@ -87,27 +113,69 @@ fn _wm_apply_text_field_key(mut field: StudioTextFieldState, canon: i64, shift_d
         field.ensure_cursor_visible(viewport_w, mfonts, font_px)
         return (true, 0)
     elif canon == CANON_LEFT:
+        val _fl = field.flush_ime_preedit()
         field.move_left(shift_down)
         field.ensure_cursor_visible(viewport_w, mfonts, font_px)
         return (true, 0)
     elif canon == CANON_RIGHT:
+        val _fl = field.flush_ime_preedit()
         field.move_right(shift_down)
         field.ensure_cursor_visible(viewport_w, mfonts, font_px)
         return (true, 0)
     elif canon == CANON_HOME:
+        val _fl = field.flush_ime_preedit()
         field.move_home(shift_down)
         field.ensure_cursor_visible(viewport_w, mfonts, font_px)
         return (true, 0)
     elif canon == CANON_END:
+        val _fl = field.flush_ime_preedit()
         field.move_end(shift_down)
         field.ensure_cursor_visible(viewport_w, mfonts, font_px)
         return (true, 0)
-    elif canon == CANON_A and ctrl_down:
+    elif canon == CANON_A and primary_accel:
         field.select_all()
         return (true, 0)
+    elif canon == CANON_C and primary_accel:
+        val copied = field.copy_selection()
+        if copied != "":
+            st.local_clip = copied
+            if live_gui:
+                val _ok = g.clipboard_set_text(copied)
+        return (false, 0)
+    elif canon == CANON_X and primary_accel:
+        val cut = field.cut_selection()
+        if cut != "":
+            st.local_clip = cut
+            if live_gui:
+                val _ok = g.clipboard_set_text(cut)
+            field.ensure_cursor_visible(viewport_w, mfonts, font_px)
+            return (true, 0)
+        return (false, 0)
+    elif canon == CANON_V and primary_accel:
+        val os_clip = if live_gui: g.clipboard_get_text() else: ""
+        val clip = if os_clip != "": os_clip else: st.local_clip
+        if clip != "":
+            field.paste_text(clip)
+            field.ensure_cursor_visible(viewport_w, mfonts, font_px)
+            return (true, 0)
+        return (false, 0)
+    elif canon == CANON_Z and primary_accel:
+        val changed = if shift_down: field.redo() else: field.undo()
+        if changed:
+            field.ensure_cursor_visible(viewport_w, mfonts, font_px)
+            return (true, 0)
+        return (false, 0)
+    elif canon == CANON_Y and primary_accel:
+        val changed = field.redo()
+        if changed:
+            field.ensure_cursor_visible(viewport_w, mfonts, font_px)
+            return (true, 0)
+        return (false, 0)
     elif canon == CANON_ENTER:
+        val _fl = field.flush_ime_preedit()
         return (false, 1)
     elif canon == CANON_ESCAPE:
+        val _fl = field.flush_ime_preedit()
         return (false, 2)
     (false, 0)
 
@@ -359,6 +427,8 @@ class WmState:
     term_field: StudioTextFieldState
     shift_held: bool
     ctrl_held: bool
+    meta_held: bool
+    local_clip: text
     files_place: i64
     files_row: i64
     sysmon_tab: i64
@@ -373,7 +443,7 @@ class WmState:
     cal_day: i64
     showcase_tab: i64
     notes_idx: i64
-    notes_bodies: [text]
+    notes_areas: [StudioTextAreaState]
     notes_focused: bool
     running: bool
 
@@ -417,6 +487,8 @@ fn _wm_initial_state(w: i64, h: i64, theme_idx: i64) -> WmState:
         term_field: StudioTextFieldState.create("", "type command (help, ls, uname, ps, clear)...", false),
         shift_held: false,
         ctrl_held: false,
+        meta_held: false,
+        local_clip: "",
         files_place: 1,
         files_row: 0,
         sysmon_tab: 0,
@@ -431,10 +503,22 @@ fn _wm_initial_state(w: i64, h: i64, theme_idx: i64) -> WmState:
         cal_day: 17,
         showcase_tab: 0,
         notes_idx: 0,
-        notes_bodies: [
-            "CSD v1 uses single OS chrome with Studio capsules (- [] x).",
-            "Hover beauty: satin fill + 1px catchlight, zero cyan halos.",
-            "Release checklist: 10 Dock apps + <4ms dirty-rect drag blit."
+        notes_areas: [
+            StudioTextAreaState.create(
+                "CSD v1 uses single OS chrome with Studio capsules (- [] x).\nMulti-line editing, mouse drag selection, and UTF-8 safe.\n한국어 / 日本語 / 中文 / العربية ready.",
+                "Write note...",
+                true
+            ),
+            StudioTextAreaState.create(
+                "Hover beauty: satin fill + 1px catchlight, zero cyan halos.\nOpaque content wells (0px blur, WCAG AAA >= 7.0:1).",
+                "Write note...",
+                true
+            ),
+            StudioTextAreaState.create(
+                "Release checklist:\n- 10 Dock apps + <4ms dirty-rect drag blit\n- Cmd/Ctrl+A/C/X/V/Z clipboard & undo/redo",
+                "Write note...",
+                true
+            )
         ],
         notes_focused: false,
         running: true
@@ -845,29 +929,46 @@ fn _render_showcase_mini_window(st: WmState, fonts: StudioFontPaths, pal: Studio
     eng.shutdown()
     px
 
-fn _render_notes_window(st: WmState, fonts: StudioFontPaths, pal: StudioChromePaletteV2, ww: i64, wh: i64, focused: bool, hover_cap: i64) -> [u32]:
+fn _render_notes_window(mut st: WmState, fonts: StudioFontPaths, pal: StudioChromePaletteV2, ww: i64, wh: i64, focused: bool, hover_cap: i64) -> [u32]:
     var eng = Engine2D.create_with_backend(ww.to_i32(), wh.to_i32(), "software")
     val side_w: i64 = 152
     val titles = ["CSD Architecture", "Studio Hover Rules", "Release Checklist"]
-    _draw_window_base(eng, fonts, pal, ww, wh, 40, side_w, "notes", "Quick Notes - " + titles[_clamp_i64(st.notes_idx, 0, 2)], focused, hover_cap)
+    val active_ni = _clamp_i64(st.notes_idx, 0, 2)
+    _draw_window_base(eng, fonts, pal, ww, wh, 40, side_w, "notes", "Quick Notes - " + titles[active_ni], focused, hover_cap)
     var ni: i64 = 0
     while ni < 3:
         val ny = 56 + ni * 34
-        if ni == st.notes_idx:
+        if ni == active_ni:
             _rrect(eng, 10, ny - 4, side_w - 20, 28, 6, _with_alpha(pal.accent, 36))
-        _txt(eng, fonts.ui_sans, 18, ny + 2, titles[ni], if ni == st.notes_idx: pal.text_primary else: pal.text_secondary, 12)
+        _txt(eng, fonts.ui_sans, 18, ny + 2, titles[ni], if ni == active_ni: pal.text_primary else: pal.text_secondary, 12)
         ni = ni + 1
-    _rrect(eng, side_w + 16, 56, ww - side_w - 32, wh - 76, 10, pal.content_card)
-    _rout(eng, side_w + 16, 56, ww - side_w - 32, wh - 76, 10, if st.notes_focused: pal.accent else: pal.border_outer, if st.notes_focused: 2 else: 1)
-    val body = st.notes_bodies[_clamp_i64(st.notes_idx, 0, 2)]
-    val cursor = if st.notes_focused: "|" else: ""
-    _txt(eng, fonts.ui_sans, side_w + 30, 74, titles[st.notes_idx], pal.accent_fg, 14)
-    _txt(eng, fonts.code_mono, side_w + 30, 106, body + cursor, pal.text_primary, 12)
+    val card_x = side_w + 16
+    val card_y: i64 = 54
+    val card_w = _max_i64(140, ww - side_w - 32)
+    val card_h = _max_i64(120, wh - 70)
+    _rrect(eng, card_x, card_y, card_w, card_h, 10, pal.content_well)
+    _rout(eng, card_x, card_y, card_w, card_h, 10, if st.notes_focused: pal.accent else: pal.border_outer, if st.notes_focused: 2 else: 1)
+    _txt(eng, fonts.ui_sans, card_x + 14, card_y + 12, titles[active_ni], pal.accent_fg, 14)
+    _blend(eng, card_x + 12, card_y + 38, card_w - 24, 1, pal.separator)
+
+    val mfonts = _get_wm_mfonts()
+    var area = st.notes_areas[active_ni]
+    area.focused = st.notes_focused and focused
+    val ax = card_x + 4
+    val ay = card_y + 42
+    val aw = _max_i64(100, card_w - 8)
+    val ah = _max_i64(64, card_h - 48)
+    val sel_col = _with_alpha(pal.accent, 88)
+    val drawn = studio_draw_text_area_fast(
+        eng, mfonts, area, ax, ay, aw, ah, 10, 8, 12, 20,
+        pal.text_primary, pal.text_secondary, sel_col, pal.accent
+    )
+    st.notes_areas[active_ni] = drawn
     val px = eng.read_pixels()
     eng.shutdown()
     px
 
-fn _render_window_by_id(st: WmState, fonts: StudioFontPaths, pal: StudioChromePaletteV2, wid: i64, focused: bool, hover_cap: i64) -> [u32]:
+fn _render_window_by_id(mut st: WmState, fonts: StudioFontPaths, pal: StudioChromePaletteV2, wid: i64, focused: bool, hover_cap: i64) -> [u32]:
     val ww = st.win_w[wid]
     val wh = st.win_h[wid]
     if wid == 0:
@@ -984,19 +1085,83 @@ fn _wm_maximize_toggle(mut st: WmState, wid: i64):
         st.win_h[wid] = _max_i64(240, st.desk_h - 124)
         st.win_max[wid] = true
 
+fn _wm_blur_all_inputs(mut st: WmState):
+    if st.browser_addr_focused or st.browser_field.is_dragging:
+        var bf_blur = st.browser_field
+        val _fl = bf_blur.flush_ime_preedit()
+        bf_blur.on_pointer_up()
+        bf_blur.focused = false
+        bf_blur.scroll_x_px = 0
+        st.browser_field = bf_blur
+        st.browser_addr_focused = false
+    if st.term_focused or st.term_field.is_dragging:
+        var tf_blur = st.term_field
+        val _fl = tf_blur.flush_ime_preedit()
+        tf_blur.on_pointer_up()
+        tf_blur.focused = false
+        tf_blur.scroll_x_px = 0
+        st.term_field = tf_blur
+        st.term_focused = false
+    val ni = _clamp_i64(st.notes_idx, 0, 2)
+    if st.notes_focused or st.notes_areas[ni].is_dragging:
+        var na_blur = st.notes_areas[ni]
+        val _fl = na_blur.flush_ime_preedit()
+        na_blur.on_pointer_up()
+        na_blur.focused = false
+        st.notes_areas[ni] = na_blur
+        st.notes_focused = false
+
+fn _wm_notes_geom(ww: i64, wh: i64) -> (i64, i64, i64, i64, i64, i64):
+    val side_w: i64 = 152
+    val card_x = side_w + 16
+    val card_y: i64 = 54
+    val card_w = _max_i64(140, ww - side_w - 32)
+    val card_h = _max_i64(120, wh - 70)
+    val ax = card_x + 4
+    val ay = card_y + 42
+    val aw = _max_i64(100, card_w - 8)
+    val ah = _max_i64(64, card_h - 48)
+    val inner_x = ax + 10
+    val inner_y = ay + 8
+    (inner_x, inner_y, _max_i64(60, aw - 20), _max_i64(40, ah - 16), ax, ay)
+
+fn _wm_sync_ime(mut g: GuiRenderer, mut st: WmState, last_allowed: bool) -> bool:
+    val fwid = _focused_wid(st)
+    val allowed = (fwid == 1 and st.browser_addr_focused) or (fwid == 2 and st.term_focused) or (fwid == 9 and st.notes_focused)
+    if allowed != last_allowed:
+        val _ok = g.set_ime_allowed(allowed)
+    if allowed:
+        val mfonts = _get_wm_mfonts()
+        if fwid == 1:
+            val b_inner_x = st.win_x[1] + 180
+            val b_inner_w = _max_i64(90, st.win_w[1] - 304)
+            val raw_cx = b_inner_x + studio_caret_x_for_cp(st.browser_field.text, st.browser_field.cursor_cp, mfonts, 12) - st.browser_field.scroll_x_px
+            val cx = _clamp_i64(raw_cx, b_inner_x, b_inner_x + b_inner_w)
+            val cy = st.win_y[1] + 48
+            val _c = g.set_ime_cursor_area(cx, cy, 2, 22)
+        elif fwid == 2:
+            val t_inner_x = st.win_x[2] + 44
+            val t_inner_w = _max_i64(100, st.win_w[2] - 68)
+            val raw_cx = t_inner_x + studio_caret_x_for_cp(st.term_field.text, st.term_field.cursor_cp, mfonts, 12) - st.term_field.scroll_x_px
+            val cx = _clamp_i64(raw_cx, t_inner_x, t_inner_x + t_inner_w)
+            val cy = st.win_y[2] + 64
+            val _c = g.set_ime_cursor_area(cx, cy, 2, 20)
+        elif fwid == 9:
+            val ni = _clamp_i64(st.notes_idx, 0, 2)
+            val (ix, iy, vw, vh, _ax, _ay) = _wm_notes_geom(st.win_w[9], st.win_h[9])
+            var area = st.notes_areas[ni]
+            val cpos = area.caret_visual_pos(vw, mfonts, 12, 20)
+            st.notes_areas[ni] = area
+            val cx = _clamp_i64(st.win_x[9] + ix + cpos.0, st.win_x[9] + ix, st.win_x[9] + ix + vw)
+            val cy = _clamp_i64(st.win_y[9] + iy + cpos.1, st.win_y[9] + iy, st.win_y[9] + iy + _max_i64(20, vh - 20))
+            val _c = g.set_ime_cursor_area(cx, cy, 2, 20)
+    allowed
+
 fn _wm_handle_client_click(mut st: WmState, wid: i64, lx: i64, ly: i64) -> (bool, bool):
     # Returns (win_dirty, base_dirty)
     val ww = st.win_w[wid]
     val wh = st.win_h[wid]
-    st.browser_addr_focused = false
-    var bf_blur = st.browser_field
-    bf_blur.focused = false
-    st.browser_field = bf_blur
-    st.term_focused = false
-    var tf_blur = st.term_field
-    tf_blur.focused = false
-    st.term_field = tf_blur
-    st.notes_focused = false
+    _wm_blur_all_inputs(st)
 
     if wid == 0:
         # IDE: sidebar files, tabs, Run button, code pane
@@ -1061,7 +1226,9 @@ fn _wm_handle_client_click(mut st: WmState, wid: i64, lx: i64, ly: i64) -> (bool
                 val mfonts = _get_wm_mfonts()
                 var bf = st.browser_field
                 bf.focused = true
-                bf.click_at_x_extend(_max_i64(0, lx - 178), st.shift_held, mfonts, 12)
+                val now_ms = time_now_unix_micros() / 1000
+                # browser_field draws at x=170 with pad_x=10 -> inner_x=180
+                bf.on_pointer_down(lx - 180, st.shift_held, now_ms, mfonts, 12)
                 bf.ensure_cursor_visible(_max_i64(90, ww - 304), mfonts, 12)
                 st.browser_field = bf
                 return (true, false)
@@ -1117,7 +1284,9 @@ fn _wm_handle_client_click(mut st: WmState, wid: i64, lx: i64, ly: i64) -> (bool
             val mfonts = _get_wm_mfonts()
             var tf = st.term_field
             tf.focused = true
-            tf.click_at_x_extend(_max_i64(0, lx - 42), st.shift_held, mfonts, 12)
+            val now_ms = time_now_unix_micros() / 1000
+            # term_field draws at x=34 with pad_x=10 -> inner_x=44
+            tf.on_pointer_down(lx - 44, st.shift_held, now_ms, mfonts, 12)
             tf.ensure_cursor_visible(_max_i64(100, ww - 68), mfonts, 12)
             st.term_field = tf
             return (true, false)
@@ -1245,14 +1414,23 @@ fn _wm_handle_client_click(mut st: WmState, wid: i64, lx: i64, ly: i64) -> (bool
         return (false, false)
 
     if wid == 9:
-        # Notes
+        # Notes (StudioTextAreaState)
         if lx < 152 and ly >= 52:
             val ni = (ly - 52) / 34
             if ni >= 0 and ni < 3:
                 st.notes_idx = ni
                 return (true, false)
-        if lx >= 160 and ly >= 56:
+        if lx >= 160 and ly >= 54:
             st.notes_focused = true
+            val ni = _clamp_i64(st.notes_idx, 0, 2)
+            val mfonts = _get_wm_mfonts()
+            val (ix, iy, vw, vh, _ax, _ay) = _wm_notes_geom(ww, wh)
+            val now_ms = time_now_unix_micros() / 1000
+            var area = st.notes_areas[ni]
+            area.focused = true
+            area.on_pointer_down(lx - ix, ly - iy, st.shift_held, now_ms, mfonts, 12, 20, vw)
+            area.ensure_cursor_visible(vw, vh, mfonts, 12, 20)
+            st.notes_areas[ni] = area
             return (true, false)
         return (false, false)
 
@@ -1282,6 +1460,10 @@ fn _wm_exec_terminal_cmd(mut st: WmState, cmd_raw: text):
         st.term_lines.push("simple-sh: " + cmd + " [ok]")
 
 fn _wm_handle_text_or_key(mut st: WmState, ev: GuiWindowEvent) -> (bool, bool, i64):
+    var g_dummy = GuiRenderer.empty()
+    _wm_handle_text_or_key_with_clip(g_dummy, st, ev, false)
+
+fn _wm_handle_text_or_key_with_clip(mut g: GuiRenderer, mut st: WmState, ev: GuiWindowEvent, live_gui: bool) -> (bool, bool, i64):
     # Returns (base_dirty, win_dirty, dirty_wid)
     val fwid = _focused_wid(st)
     if ev.kind == GUI_EVT_KEYBOARD:
@@ -1292,39 +1474,91 @@ fn _wm_handle_text_or_key(mut st: WmState, ev: GuiWindowEvent) -> (bool, bool, i
         if kcanon == CANON_CTRL:
             st.ctrl_held = ev.pressed
             return (false, false, -1)
+        if kcanon == CANON_META:
+            st.meta_held = ev.pressed
+            return (false, false, -1)
         if not ev.pressed:
             return (false, false, -1)
 
-    val shift_down = st.shift_held or ((ev.mods % 2) != 0)
-    val ctrl_down = st.ctrl_held or (((ev.mods / 2) % 2) != 0)
+    val shift_down = st.shift_held or ((ev.mods & 1) != 0)
+    val primary_accel = st.ctrl_held or st.meta_held or ((ev.mods & 2) != 0) or ((ev.mods & 8) != 0)
 
-    if ev.kind == GUI_EVT_TEXT_INPUT and ev.text_ch != "" and not ctrl_down:
+    if ev.kind == GUI_EVT_UNFOCUSED or ev.kind == GUI_EVT_INPUT_OVERFLOW:
+        st.shift_held = false
+        st.ctrl_held = false
+        st.meta_held = false
+        var bf_u = st.browser_field
+        val _fb = bf_u.flush_ime_preedit()
+        bf_u.on_pointer_up()
+        st.browser_field = bf_u
+        var tf_u = st.term_field
+        val _ft = tf_u.flush_ime_preedit()
+        tf_u.on_pointer_up()
+        st.term_field = tf_u
+        val ni_u = _clamp_i64(st.notes_idx, 0, 2)
+        var na_u = st.notes_areas[ni_u]
+        val _fn = na_u.flush_ime_preedit()
+        na_u.on_pointer_up()
+        st.notes_areas[ni_u] = na_u
+        return (false, false, -1)
+
+    if ev.kind == GUI_EVT_IME_PREEDIT:
+        val pre_rng = gui_ime_preedit_cp_range(ev.text_ch, ev.ime_cursor_start, ev.ime_cursor_end)
+        val mfonts = _get_wm_mfonts()
         if fwid == 1 and st.browser_addr_focused:
-            if st.browser_field.text.byte_len() < 96:
-                val mfonts = _get_wm_mfonts()
-                val addr_vp = _max_i64(90, st.win_w[1] - 304)
-                var bf = st.browser_field
-                bf.focused = true
-                bf.insert_text(ev.text_ch)
-                bf.ensure_cursor_visible(addr_vp, mfonts, 12)
-                st.browser_field = bf
-                st.browser_draft = bf.text
+            val addr_vp = _max_i64(90, st.win_w[1] - 304)
+            var bf = st.browser_field
+            bf.set_ime_preedit(ev.text_ch, pre_rng.0, pre_rng.1)
+            bf.ensure_cursor_visible(addr_vp, mfonts, 12)
+            st.browser_field = bf
             return (false, true, 1)
         elif fwid == 2 and st.term_focused:
-            if st.term_field.text.byte_len() < 64:
-                val mfonts = _get_wm_mfonts()
-                val term_vp = _max_i64(100, st.win_w[2] - 68)
-                var tf = st.term_field
-                tf.focused = true
-                tf.insert_text(ev.text_ch)
-                tf.ensure_cursor_visible(term_vp, mfonts, 12)
-                st.term_field = tf
-                st.term_input = tf.text
+            val term_vp = _max_i64(100, st.win_w[2] - 68)
+            var tf = st.term_field
+            tf.set_ime_preedit(ev.text_ch, pre_rng.0, pre_rng.1)
+            tf.ensure_cursor_visible(term_vp, mfonts, 12)
+            st.term_field = tf
             return (false, true, 2)
         elif fwid == 9 and st.notes_focused:
             val ni = _clamp_i64(st.notes_idx, 0, 2)
-            if st.notes_bodies[ni].byte_len() < 80:
-                st.notes_bodies[ni] = st.notes_bodies[ni] + ev.text_ch
+            val (_ix, _iy, vw, vh, _ax, _ay) = _wm_notes_geom(st.win_w[9], st.win_h[9])
+            var area = st.notes_areas[ni]
+            area.set_ime_preedit(ev.text_ch, pre_rng.0, pre_rng.1)
+            area.ensure_cursor_visible(vw, vh, mfonts, 12, 20)
+            st.notes_areas[ni] = area
+            return (false, true, 9)
+        return (false, false, -1)
+
+    if ev.kind == GUI_EVT_TEXT_INPUT and ev.text_ch != "" and not primary_accel:
+        if fwid == 1 and st.browser_addr_focused:
+            val mfonts = _get_wm_mfonts()
+            val addr_vp = _max_i64(90, st.win_w[1] - 304)
+            var bf = st.browser_field
+            bf.focused = true
+            bf.insert_text(ev.text_ch)
+            bf.ensure_cursor_visible(addr_vp, mfonts, 12)
+            st.browser_field = bf
+            st.browser_draft = bf.text
+            return (false, true, 1)
+        elif fwid == 2 and st.term_focused:
+            val mfonts = _get_wm_mfonts()
+            val term_vp = _max_i64(100, st.win_w[2] - 68)
+            var tf = st.term_field
+            tf.focused = true
+            tf.insert_text(ev.text_ch)
+            tf.ensure_cursor_visible(term_vp, mfonts, 12)
+            st.term_field = tf
+            st.term_input = tf.text
+            return (false, true, 2)
+        elif fwid == 9 and st.notes_focused:
+            val ni = _clamp_i64(st.notes_idx, 0, 2)
+            val mfonts = _get_wm_mfonts()
+            val (_ix, _iy, vw, vh, _ax, _ay) = _wm_notes_geom(st.win_w[9], st.win_h[9])
+            var area = st.notes_areas[ni]
+            area.focused = true
+            area.insert_text(ev.text_ch)
+            area.ensure_cursor_visible(vw, vh, mfonts, 12, 20)
+            st.notes_areas[ni] = area
             return (false, true, 9)
         return (false, false, -1)
 
@@ -1335,7 +1569,7 @@ fn _wm_handle_text_or_key(mut st: WmState, ev: GuiWindowEvent) -> (bool, bool, i
             val addr_vp = _max_i64(90, st.win_w[1] - 304)
             var bf = st.browser_field
             bf.focused = true
-            val (handled, act) = _wm_apply_text_field_key(bf, canon, shift_down, ctrl_down, mfonts, addr_vp, 12)
+            val (handled, act) = _wm_apply_text_field_key(g, st, bf, canon, shift_down, primary_accel, mfonts, addr_vp, 12, live_gui)
             st.browser_field = bf
             st.browser_draft = bf.text
             if handled:
@@ -1364,7 +1598,7 @@ fn _wm_handle_text_or_key(mut st: WmState, ev: GuiWindowEvent) -> (bool, bool, i
             val term_vp = _max_i64(100, st.win_w[2] - 68)
             var tf = st.term_field
             tf.focused = true
-            val (handled, act) = _wm_apply_text_field_key(tf, canon, shift_down, ctrl_down, mfonts, term_vp, 12)
+            val (handled, act) = _wm_apply_text_field_key(g, st, tf, canon, shift_down, primary_accel, mfonts, term_vp, 12, live_gui)
             st.term_field = tf
             st.term_input = tf.text
             if handled:
@@ -1385,14 +1619,86 @@ fn _wm_handle_text_or_key(mut st: WmState, ev: GuiWindowEvent) -> (bool, bool, i
 
         if fwid == 9 and st.notes_focused:
             val ni = _clamp_i64(st.notes_idx, 0, 2)
-            if canon == CANON_BACKSPACE or canon == CANON_DELETE:
-                val n = st.notes_bodies[ni].byte_len()
-                if n > 0:
-                    st.notes_bodies[ni] = st.notes_bodies[ni].slice(0, n - 1)
-                return (false, true, 9)
-            elif canon == CANON_ESCAPE or canon == CANON_ENTER:
+            val mfonts = _get_wm_mfonts()
+            val (_ix, _iy, vw, vh, _ax, _ay) = _wm_notes_geom(st.win_w[9], st.win_h[9])
+            var area = st.notes_areas[ni]
+            area.focused = true
+            var dirty = false
+            if canon == CANON_ENTER:
+                area.insert_newline()
+                dirty = true
+            elif canon == CANON_BACKSPACE:
+                if primary_accel:
+                    area.delete_word_back()
+                else:
+                    area.backspace()
+                dirty = true
+            elif canon == CANON_DELETE:
+                area.delete_forward()
+                dirty = true
+            elif canon == CANON_LEFT:
+                area.move_left(shift_down)
+                dirty = true
+            elif canon == CANON_RIGHT:
+                area.move_right(shift_down)
+                dirty = true
+            elif canon == CANON_UP:
+                area.move_up(shift_down, mfonts, 12)
+                dirty = true
+            elif canon == CANON_DOWN:
+                area.move_down(shift_down, mfonts, 12)
+                dirty = true
+            elif canon == CANON_HOME:
+                area.move_home(shift_down)
+                dirty = true
+            elif canon == CANON_END:
+                area.move_end(shift_down)
+                dirty = true
+            elif canon == CANON_TAB:
+                area.insert_text("    ")
+                dirty = true
+            elif canon == CANON_A and primary_accel:
+                area.select_all()
+                dirty = true
+            elif canon == CANON_C and primary_accel:
+                val copied = area.copy_selection()
+                if copied != "":
+                    st.local_clip = copied
+                    if live_gui:
+                        val _ok = g.clipboard_set_text(copied)
+            elif canon == CANON_X and primary_accel:
+                val cut = area.cut_selection()
+                if cut != "":
+                    st.local_clip = cut
+                    if live_gui:
+                        val _ok = g.clipboard_set_text(cut)
+                    dirty = true
+            elif canon == CANON_V and primary_accel:
+                val os_clip = if live_gui: g.clipboard_get_text() else: ""
+                val clip = if os_clip != "": os_clip else: st.local_clip
+                if clip != "":
+                    area.paste_text(clip)
+                    dirty = true
+            elif canon == CANON_Z and primary_accel:
+                val changed = if shift_down: area.redo() else: area.undo()
+                if changed:
+                    dirty = true
+            elif canon == CANON_Y and primary_accel:
+                val changed = area.redo()
+                if changed:
+                    dirty = true
+            elif canon == CANON_ESCAPE:
+                val _fl = area.flush_ime_preedit()
+                area.on_pointer_up()
+                area.focused = false
                 st.notes_focused = false
+                st.notes_areas[ni] = area
                 return (false, true, 9)
+            if dirty:
+                area.ensure_cursor_visible(vw, vh, mfonts, 12, 20)
+                st.notes_areas[ni] = area
+                return (false, true, 9)
+            st.notes_areas[ni] = area
             return (false, false, -1)
 
         if canon == CANON_ESCAPE:
@@ -1500,6 +1806,7 @@ fn _wm_handle_mouse_press(
 
     # 1. Outer CSD Menubar (- [] x capsules + theme pills MUST precede edge resize!)
     if py >= 0 and py <= 32:
+        _wm_blur_all_inputs(st)
         if _hit(px, py, st.desk_w - 42, 0, 36, 32):
             st.running = false
             return (false, false, -1)
@@ -1551,6 +1858,7 @@ fn _wm_handle_mouse_press(
     # 3. Dock icons (0..9)
     val (dx, dy, dock_w, _dh) = _dock_geometry(st.desk_w, st.desk_h)
     if py >= dy - 6 and py <= dy + 64 and px >= dx and px <= dx + dock_w:
+        _wm_blur_all_inputs(st)
         var di: i64 = 0
         while di < 10:
             val ix = dx + 18 + di * 61
@@ -1575,6 +1883,7 @@ fn _wm_handle_mouse_press(
                 full_composite = true
                 val edge = if st.win_max[wid]: 0 else: _hit_test_inner_edge(px, py, wx, wy, ww, wh, 7)
                 if py <= wy + 40:
+                    _wm_blur_all_inputs(st)
                     if _hit(px, py, wx + ww - 42, wy + 4, 32, 30):
                         st.win_open[wid] = false
                         st.win_min[wid] = false
@@ -1858,6 +2167,28 @@ fn _run_wm_self_test(fonts: StudioFontPaths, w: i64, h: i64, capture_path: text,
         eng.shutdown()
         return 1
     st.settings_shadow = true
+
+    # 2c. Test Quick Notes (9) StudioTextAreaState multi-line UTF-8 editing, Cmd/Ctrl clipboard & Undo
+    st.z_order = _bring_to_front(st.z_order, 9)
+    val (qn_wd, _) = _wm_handle_client_click(st, 9, 200, 120)
+    val (_, _, _) = _wm_handle_text_or_key(st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_KEYBOARD, scancode: 0, keycode: 65, btn: 0, pressed: true, x: 0.0, y: 0.0, mods: 8))
+    val (_, _, _) = _wm_handle_text_or_key(st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_KEYBOARD, scancode: 0, keycode: 46, btn: 0, pressed: true, x: 0.0, y: 0.0))
+    val (_, _, _) = _wm_handle_text_or_key(st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_TEXT_INPUT, scancode: 0, keycode: 0, btn: 0, pressed: true, x: 0.0, y: 0.0, text_ch: "Line1 한글"))
+    val (_, _, _) = _wm_handle_text_or_key(st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_KEYBOARD, scancode: 0, keycode: 8, btn: 0, pressed: true, x: 0.0, y: 0.0))
+    val (_, _, _) = _wm_handle_text_or_key(st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_KEYBOARD, scancode: 0, keycode: 13, btn: 0, pressed: true, x: 0.0, y: 0.0))
+    val (_, _, _) = _wm_handle_text_or_key(st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_TEXT_INPUT, scancode: 0, keycode: 0, btn: 0, pressed: true, x: 0.0, y: 0.0, text_ch: "日本語"))
+    if not qn_wd or st.notes_areas[0].text != "Line1 한\n日本語":
+        print "[self-test-wm] FAIL Quick Notes StudioTextAreaState UTF-8 got='{st.notes_areas[0].text}'"
+        eng.shutdown()
+        return 1
+    # Test Cmd+A / Cmd+C / Cmd+X / Cmd+V in Quick Notes
+    val (_, _, _) = _wm_handle_text_or_key(st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_KEYBOARD, scancode: 0, keycode: 65, btn: 0, pressed: true, x: 0.0, y: 0.0, mods: 8))
+    val (_, _, _) = _wm_handle_text_or_key(st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_KEYBOARD, scancode: 0, keycode: 88, btn: 0, pressed: true, x: 0.0, y: 0.0, mods: 8))
+    val (_, _, _) = _wm_handle_text_or_key(st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_KEYBOARD, scancode: 0, keycode: 86, btn: 0, pressed: true, x: 0.0, y: 0.0, mods: 8))
+    if st.notes_areas[0].text != "Line1 한\n日本語":
+        print "[self-test-wm] FAIL Quick Notes Cmd+X/V got='{st.notes_areas[0].text}'"
+        eng.shutdown()
+        return 1
 
     # 3. Test inner window (- [] x) capsules + outer CSD (- [] x) via shared _wm_handle_mouse_press
     var g_mock = GuiRenderer.empty()
@@ -2178,6 +2509,9 @@ fn main() -> i64:
     var drag_needs_blit = false
     var last_theme = st.theme_idx
     var last_focus = init_focus
+    var last_ime_allowed = false
+    if has_gui:
+        val _ime0 = g.set_ime_allowed(false)
 
     while st.running:
         var polled: i64 = 0
@@ -2209,11 +2543,24 @@ fn main() -> i64:
                         mi = mi + 1
                     base_dirty = true
                     full_composite = true
+            elif ev.kind == GUI_EVT_UNFOCUSED or ev.kind == GUI_EVT_INPUT_OVERFLOW:
+                val _u = _wm_handle_text_or_key_with_clip(g, st, ev, true)
             elif ev.kind == GUI_EVT_MOUSE_MOVED:
                 val sp = g.scale_pointer_to_surface(ev.x, ev.y, st.desk_w, st.desk_h)
                 st.mx = sp[0]
                 st.my = sp[1]
                 pointer_moved = true
+            elif ev.kind == GUI_EVT_MOUSE_WHEEL:
+                val fwid_w = _focused_wid(st)
+                if fwid_w == 9 and st.win_open[9] and not st.win_min[9]:
+                    val ni = _clamp_i64(st.notes_idx, 0, 2)
+                    val (_ix, _iy, _vw, vh, _ax, _ay) = _wm_notes_geom(st.win_w[9], st.win_h[9])
+                    var area = st.notes_areas[ni]
+                    val dy_px: i64 = (0.0 - ev.y * 24.0) as i64
+                    area.scroll_by(dy_px, vh, 20)
+                    st.notes_areas[ni] = area
+                    win_dirty[9] = true
+                    full_composite = true
             elif ev.kind == GUI_EVT_MOUSE_BUTTON and ev.btn == 0:
                 val sp = g.scale_pointer_to_surface(ev.x, ev.y, st.desk_w, st.desk_h)
                 val px = sp[0]
@@ -2221,6 +2568,25 @@ fn main() -> i64:
                 st.mx = px
                 st.my = py
                 if not ev.pressed:
+                    if st.browser_field.is_dragging:
+                        var bf_up = st.browser_field
+                        bf_up.on_pointer_up()
+                        st.browser_field = bf_up
+                        win_dirty[1] = true
+                        full_composite = true
+                    if st.term_field.is_dragging:
+                        var tf_up = st.term_field
+                        tf_up.on_pointer_up()
+                        st.term_field = tf_up
+                        win_dirty[2] = true
+                        full_composite = true
+                    val ni_up = _clamp_i64(st.notes_idx, 0, 2)
+                    if st.notes_areas[ni_up].is_dragging:
+                        var na_up = st.notes_areas[ni_up]
+                        na_up.on_pointer_up()
+                        st.notes_areas[ni_up] = na_up
+                        win_dirty[9] = true
+                        full_composite = true
                     if st.resize_wid >= 0:
                         win_dirty[st.resize_wid] = true
                         full_composite = true
@@ -2234,8 +2600,8 @@ fn main() -> i64:
                         full_composite = true
                     if mp_wid >= 0:
                         win_dirty[mp_wid] = true
-            elif ev.kind == GUI_EVT_TEXT_INPUT or ev.kind == GUI_EVT_KEYBOARD:
-                val (kb_base, kb_win, kb_wid) = _wm_handle_text_or_key(st, ev)
+            elif ev.kind == GUI_EVT_TEXT_INPUT or ev.kind == GUI_EVT_KEYBOARD or ev.kind == GUI_EVT_IME_PREEDIT:
+                val (kb_base, kb_win, kb_wid) = _wm_handle_text_or_key_with_clip(g, st, ev, true)
                 if kb_base:
                     base_dirty = true
                     full_composite = true
@@ -2249,7 +2615,36 @@ fn main() -> i64:
             break
 
         if pointer_moved:
-            if st.drag_wid >= 0:
+            val ni_dr = _clamp_i64(st.notes_idx, 0, 2)
+            if st.browser_addr_focused and st.browser_field.is_dragging:
+                val mfonts = _get_wm_mfonts()
+                val rel_x = (st.mx - st.win_x[1]) - 180
+                val vp_w = _max_i64(60, _max_i64(110, _max_i64(140, st.win_w[1] - 252) - 32) - 20)
+                var bf_d = st.browser_field
+                if bf_d.on_pointer_drag(rel_x, vp_w, mfonts, 12):
+                    st.browser_field = bf_d
+                    win_dirty[1] = true
+                    full_composite = true
+            elif st.term_focused and st.term_field.is_dragging:
+                val mfonts = _get_wm_mfonts()
+                val rel_x = (st.mx - st.win_x[2]) - 44
+                val vp_w = _max_i64(80, _max_i64(120, st.win_w[2] - 52) - 20)
+                var tf_d = st.term_field
+                if tf_d.on_pointer_drag(rel_x, vp_w, mfonts, 12):
+                    st.term_field = tf_d
+                    win_dirty[2] = true
+                    full_composite = true
+            elif st.notes_focused and st.notes_areas[ni_dr].is_dragging:
+                val mfonts = _get_wm_mfonts()
+                val (ix, iy, vw, vh, _ax, _ay) = _wm_notes_geom(st.win_w[9], st.win_h[9])
+                val rel_x = (st.mx - st.win_x[9]) - ix
+                val rel_y = (st.my - st.win_y[9]) - iy
+                var na_d = st.notes_areas[ni_dr]
+                if na_d.on_pointer_drag(rel_x, rel_y, vw, vh, mfonts, 12, 20):
+                    st.notes_areas[ni_dr] = na_d
+                    win_dirty[9] = true
+                    full_composite = true
+            elif st.drag_wid >= 0:
                 val dwid = st.drag_wid
                 val next_wx = _clamp_i64(st.mx - st.drag_dx, 4, st.desk_w - st.win_w[dwid] - 4)
                 val next_wy = _clamp_i64(st.my - st.drag_dy, 32, st.desk_h - 84)
@@ -2319,6 +2714,9 @@ fn main() -> i64:
             last_focus = cur_focus
             base_dirty = true
             full_composite = true
+
+        if has_gui:
+            last_ime_allowed = _wm_sync_ime(g, st, last_ime_allowed)
 
         if base_dirty:
             base_px = _render_desktop_base(st, fonts, pal)

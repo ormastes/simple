@@ -1,0 +1,1396 @@
+#![allow(unnamed_duplicate_typed_args)]
+# Simple Studio TextField, TextArea & Multilingual IME Lab (1100x700)
+#
+# Interactive Pure-Simple Studio Window for live verification and automated
+# Carbon visual/behavioral testing of StudioTextFieldState & StudioTextAreaState:
+#   - Top Studio Theme Switcher (liquid_dark, liquid_light, aqua_light, aqua_dark)
+#     + live tabular telemetry HUD (frame_us, focused_id, sel_len)
+#     + right-aligned geometric (- [] x) CSD window controls (zero traffic lights)
+#   - Left Column: 3 StudioTextFieldState widgets (Search/Multilingual, URL Omnibox, Password)
+#   - Right Column: 1 multi-line StudioTextAreaState preloaded with English, Korean,
+#     Japanese, Chinese, and Arabic sample lines
+#   - Full mouse drag selection (including past edges), double/triple-click,
+#     type-to-replace, Delete/Backspace, Cmd/Ctrl+A/C/X/V/Z, Tab/Shift+Tab focus
+#     cycling, IME preedit + cursor area, dirty-rect fast repaint, and
+#     --headless --capture=<path> / --self-test modes.
+
+use std.cli.cli_util.{get_cli_args}
+use nogc_sync_mut.io.time_ops.{sleep_ms, time_now_unix_micros}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.color.{rgb, rgba}
+use common.ui.studio_chrome_v2.{StudioChromePaletteV2, studio_chrome_palette_v2}
+use nogc_sync_mut.ui.studio_icon_renderer.{draw_studio_app_icon}
+use nogc_sync_mut.ui.studio_font_kit.{
+    StudioFontPaths, StudioMultiScriptFonts,
+    studio_resolve_fonts, studio_resolve_multiscript_fonts,
+    studio_draw_text_centered, studio_text_width_px, studio_caret_x_for_cp
+}
+use nogc_sync_mut.ui.studio_text_field.{StudioTextFieldState, studio_draw_text_field_fast}
+use nogc_sync_mut.ui.studio_text_area.{StudioTextAreaState, studio_draw_text_area_fast}
+use nogc_sync_mut.ui.gui_renderer.{
+    GuiRenderer,
+    GuiWindowEvent,
+    GUI_EVT_NONE,
+    GUI_EVT_CLOSE,
+    GUI_EVT_UNFOCUSED,
+    GUI_EVT_KEYBOARD,
+    GUI_EVT_TEXT_INPUT,
+    GUI_EVT_IME_PREEDIT,
+    GUI_EVT_MOUSE_BUTTON,
+    GUI_EVT_MOUSE_MOVED,
+    GUI_EVT_MOUSE_WHEEL,
+    GUI_EVT_INPUT_OVERFLOW,
+    GUI_IME_PURPOSE_NORMAL,
+    GUI_IME_PURPOSE_PASSWORD,
+    gui_ime_preedit_cp_range
+}
+use common.ui.key_code.{
+    winit_keycode_to_canon,
+    CANON_ESCAPE,
+    CANON_BACKSPACE,
+    CANON_TAB,
+    CANON_ENTER,
+    CANON_SHIFT,
+    CANON_CTRL,
+    CANON_META,
+    CANON_END,
+    CANON_HOME,
+    CANON_LEFT,
+    CANON_UP,
+    CANON_RIGHT,
+    CANON_DOWN,
+    CANON_DELETE,
+    CANON_1,
+    CANON_2,
+    CANON_3,
+    CANON_4,
+    CANON_A,
+    CANON_C,
+    CANON_T,
+    CANON_V,
+    CANON_X,
+    CANON_Y,
+    CANON_Z
+}
+use app.ui.native_gui_control.{save_argb_png}
+
+val LAB_W: i64 = 1100
+val LAB_H: i64 = 700
+val LAB_TOP_H: i64 = 44
+val LAB_HUD_H: i64 = 30
+val LAB_LINE_H: i64 = 22
+val LAB_FONT_PX: i64 = 13
+
+# Focus IDs: -1 = none, 0 = search, 1 = url, 2 = password, 3 = editor
+val FOCUS_NONE: i64 = -1
+val FOCUS_SEARCH: i64 = 0
+val FOCUS_URL: i64 = 1
+val FOCUS_PASSWORD: i64 = 2
+val FOCUS_EDITOR: i64 = 3
+
+# Geometry constants (1100x700 Studio split layout)
+val SHELL_X: i64 = 18
+val SHELL_Y: i64 = 56
+val SHELL_W: i64 = 1064
+val SHELL_H: i64 = 594
+
+val LEFT_X: i64 = 36
+val LEFT_W: i64 = 396
+val FIELD_CARD_H: i64 = 82
+
+val SEARCH_CARD_Y: i64 = 74
+val SEARCH_FIELD_X: i64 = 50
+val SEARCH_FIELD_Y: i64 = 106
+val SEARCH_FIELD_W: i64 = 368
+val SEARCH_FIELD_H: i64 = 36
+
+val URL_CARD_Y: i64 = 166
+val URL_FIELD_X: i64 = 50
+val URL_FIELD_Y: i64 = 198
+val URL_FIELD_W: i64 = 368
+val URL_FIELD_H: i64 = 36
+
+val PASS_CARD_Y: i64 = 258
+val PASS_FIELD_X: i64 = 50
+val PASS_FIELD_Y: i64 = 290
+val PASS_FIELD_W: i64 = 368
+val PASS_FIELD_H: i64 = 36
+
+val INFO_CARD_Y: i64 = 352
+val INFO_CARD_H: i64 = 280
+
+val RIGHT_X: i64 = 450
+val RIGHT_Y: i64 = 74
+val RIGHT_W: i64 = 614
+val RIGHT_H: i64 = 558
+
+val EDITOR_BOX_X: i64 = 464
+val EDITOR_BOX_Y: i64 = 122
+val EDITOR_BOX_W: i64 = 586
+val EDITOR_BOX_H: i64 = 496
+val EDITOR_PAD_X: i64 = 12
+val EDITOR_PAD_Y: i64 = 10
+
+fn _fill(eng: Engine2D, x: i64, y: i64, w: i64, h: i64, c: u32):
+    eng.draw_rect_filled(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), c)
+
+fn _blend(eng: Engine2D, x: i64, y: i64, w: i64, h: i64, c: u32):
+    eng.draw_rect_blend(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), c)
+
+fn _grad(eng: Engine2D, x: i64, y: i64, w: i64, h: i64, c0: u32, c1: u32):
+    eng.draw_gradient_rect(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), c0, c1)
+
+fn _rrect(eng: Engine2D, x: i64, y: i64, w: i64, h: i64, r: i64, c: u32):
+    eng.draw_rounded_rect(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), r.to_i32(), c)
+
+fn _rout(eng: Engine2D, x: i64, y: i64, w: i64, h: i64, r: i64, c: u32, t: i64):
+    eng.draw_rounded_rect_outline(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), r.to_i32(), c, t.to_i32())
+
+fn _line(eng: Engine2D, x0: i64, y0: i64, x1: i64, y1: i64, c: u32, t: i64):
+    eng.draw_line(x0.to_i32(), y0.to_i32(), x1.to_i32(), y1.to_i32(), c, t.to_i32())
+
+fn _txt(eng: Engine2D, font_path: text, x: i64, y: i64, s: text, c: u32, sz: i64):
+    if s == "":
+        return
+    if font_path != "":
+        val base = y + (sz * 4) / 5 + 2
+        eng.draw_text_sfnt_baseline_aa(x.to_i32(), base.to_i32(), s, c, sz.to_f64(), font_path)
+    else:
+        eng.draw_text(x.to_i32(), y.to_i32(), s, c, sz.to_i32())
+
+fn _hit(px: i64, py: i64, x: i64, y: i64, w: i64, h: i64) -> bool:
+    px >= x and px < x + w and py >= y and py < y + h
+
+fn _with_alpha(c: u32, a: i64) -> u32:
+    val ca = if a < 0: 0 elif a > 255: 255 else: a
+    val r = ((c >> 16) & 255u32).to_i32()
+    val g = ((c >> 8) & 255u32).to_i32()
+    val b = (c & 255u32).to_i32()
+    rgba(r, g, b, ca.to_i32())
+
+fn _theme_id_for_index(idx: i64) -> text:
+    if idx == 1: return "liquid_light"
+    if idx == 2: return "aqua_light"
+    if idx == 3: return "aqua_dark"
+    "liquid_dark"
+
+fn _theme_pill_x(idx: i64) -> i64:
+    320 + idx * 116
+
+fn _focus_id_name(fid: i64) -> text:
+    if fid == FOCUS_SEARCH: return "search"
+    if fid == FOCUS_URL: return "url"
+    if fid == FOCUS_PASSWORD: return "password"
+    if fid == FOCUS_EDITOR: return "editor"
+    "none"
+
+fn _draw_achromatic_shadow(eng: Engine2D, x: i64, y: i64, w: i64, h: i64, r: i64, is_light: bool):
+    # Clean 2-layer achromatic umbra + contact penumbra (zero neon halos)
+    val umbra_a: i32 = if is_light: 18 else: 46
+    val pen_a: i32 = if is_light: 14 else: 38
+    _rrect(eng, x - 4, y + 6, w + 8, h + 4, r + 4, rgba(0, 0, 0, umbra_a))
+    _rrect(eng, x, y + 2, w, h + 1, r, rgba(0, 0, 0, pen_a))
+
+fn _draw_geometric_capsules(eng: Engine2D, pal: StudioChromePaletteV2, hover_cap: i64):
+    val cw: i64 = 28
+    val ch: i64 = 20
+    val gap: i64 = 8
+    val cy: i64 = 12
+    val cx_close = LAB_W - cw - 14
+    val cx_max = cx_close - cw - gap
+    val cx_min = cx_max - cw - gap
+
+    val hover_bg = if pal.is_light: rgba(15, 23, 42, 34) else: rgba(255, 255, 255, 48)
+    val hover_brd = if pal.is_light: rgba(15, 23, 42, 30) else: rgba(255, 255, 255, 40)
+
+    # Minimize (-)
+    _rrect(eng, cx_min, cy, cw, ch, 7, if hover_cap == 0: hover_bg else: pal.ctrl_bg)
+    if hover_cap == 0:
+        _rout(eng, cx_min, cy, cw, ch, 7, hover_brd, 1)
+    _fill(eng, cx_min + 9, cy + 10, 10, 2, pal.ctrl_fg)
+
+    # Maximize ([])
+    _rrect(eng, cx_max, cy, cw, ch, 7, if hover_cap == 1: hover_bg else: pal.ctrl_bg)
+    if hover_cap == 1:
+        _rout(eng, cx_max, cy, cw, ch, 7, hover_brd, 1)
+    _rout(eng, cx_max + 9, cy + 5, 10, 10, 1, pal.ctrl_fg, 1)
+
+    # Close (x)
+    val cls_bg = if hover_cap == 2: pal.ctrl_close_hover else: pal.ctrl_bg
+    val cls_fg = if hover_cap == 2: rgb(255, 255, 255) else: pal.ctrl_fg
+    _rrect(eng, cx_close, cy, cw, ch, 7, cls_bg)
+    _line(eng, cx_close + 10, cy + 6, cx_close + 18, cy + 14, cls_fg, 2)
+    _line(eng, cx_close + 18, cy + 6, cx_close + 10, cy + 14, cls_fg, 2)
+
+class LabState:
+    theme_idx: i64
+    focused_id: i64
+    search_field: StudioTextFieldState
+    url_field: StudioTextFieldState
+    pass_field: StudioTextFieldState
+    editor_area: StudioTextAreaState
+    shift_held: bool
+    ctrl_held: bool
+    meta_held: bool
+    local_clip: text
+    last_action: text
+    last_frame_us: i64
+    mx: i64
+    my: i64
+    pill_hover_idx: i64
+    cap_hover_idx: i64
+    outer_maximized: bool
+    full_dirty: bool
+    widget_dirty_id: i64
+    running: bool
+
+fn _lab_initial_state(theme_idx: i64) -> LabState:
+    val sample_lines = [
+        "Simple Studio TextArea & Multilingual IME Lab",
+        "English: Drag across lines to select, type to replace, or press Cmd/Ctrl+C/X/V/Z.",
+        "한국어: 한글 입력과 다국어 편집 테스트 (가나다라마바사 123)",
+        "日本語: 日本語の複数行テキスト編集テスト (ひらがな・カタカナ・漢字)",
+        "中文: 中文多行文本编辑与选择测试 (简体中文与标点，。)",
+        "العربية: اللغة العربية 123 Simple Studio RTL"
+    ].join("\n")
+    var sf = StudioTextFieldState.create(
+        "Simple Studio 한글 日本語 中文 العربية",
+        "Search multilingual text...",
+        false
+    )
+    var uf = StudioTextFieldState.create(
+        "https://simple-lang.org/studio/docs/textfield-ime?lang=ko&mode=liquid",
+        "https://...",
+        false
+    )
+    var pf = StudioTextFieldState.create(
+        "studio-pass-2026",
+        "Enter password...",
+        true
+    )
+    var ea = StudioTextAreaState.create(
+        sample_lines,
+        "Write multilingual notes here...",
+        true
+    )
+    ea.focused = true
+    LabState(
+        theme_idx: theme_idx,
+        focused_id: FOCUS_EDITOR,
+        search_field: sf,
+        url_field: uf,
+        pass_field: pf,
+        editor_area: ea,
+        shift_held: false,
+        ctrl_held: false,
+        meta_held: false,
+        local_clip: "",
+        last_action: "Ready (Tab cycles focus)",
+        last_frame_us: 0,
+        mx: 0,
+        my: 0,
+        pill_hover_idx: -1,
+        cap_hover_idx: -1,
+        outer_maximized: false,
+        full_dirty: true,
+        widget_dirty_id: -1,
+        running: true
+    )
+
+fn _lab_active_sel_len(st: LabState) -> i64:
+    if st.focused_id == FOCUS_SEARCH:
+        val r = st.search_field.selection_range()
+        return r.1 - r.0
+    if st.focused_id == FOCUS_URL:
+        val r = st.url_field.selection_range()
+        return r.1 - r.0
+    if st.focused_id == FOCUS_PASSWORD:
+        val r = st.pass_field.selection_range()
+        return r.1 - r.0
+    if st.focused_id == FOCUS_EDITOR:
+        val r = st.editor_area.selection_range()
+        return r.1 - r.0
+    0
+
+fn _lab_active_cursor_cp(st: LabState) -> i64:
+    if st.focused_id == FOCUS_SEARCH: return st.search_field.cursor_cp
+    if st.focused_id == FOCUS_URL: return st.url_field.cursor_cp
+    if st.focused_id == FOCUS_PASSWORD: return st.pass_field.cursor_cp
+    if st.focused_id == FOCUS_EDITOR: return st.editor_area.cursor_cp
+    0
+
+fn _lab_set_focus(mut st: LabState, next_id: i64):
+    val prev_id = st.focused_id
+    if prev_id == next_id:
+        return
+    # Flush active IME preedit & clear drag on previous widget before switching
+    if prev_id == FOCUS_SEARCH:
+        var sf = st.search_field
+        val _fl = sf.flush_ime_preedit()
+        sf.on_pointer_up()
+        sf.focused = false
+        sf.scroll_x_px = 0
+        st.search_field = sf
+    elif prev_id == FOCUS_URL:
+        var uf = st.url_field
+        val _fl = uf.flush_ime_preedit()
+        uf.on_pointer_up()
+        uf.focused = false
+        uf.scroll_x_px = 0
+        st.url_field = uf
+    elif prev_id == FOCUS_PASSWORD:
+        var pf = st.pass_field
+        val _fl = pf.flush_ime_preedit()
+        pf.on_pointer_up()
+        pf.focused = false
+        pf.scroll_x_px = 0
+        st.pass_field = pf
+    elif prev_id == FOCUS_EDITOR:
+        var ea = st.editor_area
+        val _fl = ea.flush_ime_preedit()
+        ea.on_pointer_up()
+        ea.focused = false
+        st.editor_area = ea
+
+    st.focused_id = next_id
+    val mfonts_f = studio_resolve_multiscript_fonts()
+    if next_id == FOCUS_SEARCH:
+        var sf = st.search_field
+        sf.focused = true
+        sf.ensure_cursor_visible(SEARCH_FIELD_W - 20, mfonts_f, LAB_FONT_PX)
+        st.search_field = sf
+    elif next_id == FOCUS_URL:
+        var uf = st.url_field
+        uf.focused = true
+        uf.ensure_cursor_visible(URL_FIELD_W - 20, mfonts_f, LAB_FONT_PX)
+        st.url_field = uf
+    elif next_id == FOCUS_PASSWORD:
+        var pf = st.pass_field
+        pf.focused = true
+        pf.ensure_cursor_visible(PASS_FIELD_W - 20, mfonts_f, LAB_FONT_PX)
+        st.pass_field = pf
+    elif next_id == FOCUS_EDITOR:
+        var ea = st.editor_area
+        ea.focused = true
+        ea.ensure_cursor_visible(EDITOR_BOX_W - EDITOR_PAD_X * 2, EDITOR_BOX_H - EDITOR_PAD_Y * 2, mfonts_f, LAB_FONT_PX, LAB_LINE_H)
+        st.editor_area = ea
+    st.full_dirty = true
+
+fn _lab_clamp_i64(v: i64, lo: i64, hi: i64) -> i64:
+    if v < lo: lo elif v > hi: hi else: v
+
+fn _lab_sync_ime(mut g: GuiRenderer, mut st: LabState, mfonts: StudioMultiScriptFonts, last_fid: i64) -> i64:
+    val fid = st.focused_id
+    val was_allowed = last_fid != FOCUS_NONE
+    val now_allowed = fid != FOCUS_NONE
+    if now_allowed != was_allowed:
+        val _ok = g.set_ime_allowed(now_allowed)
+    if fid != last_fid and now_allowed:
+        val purpose = if fid == FOCUS_PASSWORD: GUI_IME_PURPOSE_PASSWORD else: GUI_IME_PURPOSE_NORMAL
+        val _p = g.set_ime_purpose(purpose)
+    if fid == FOCUS_SEARCH:
+        val raw_cx = SEARCH_FIELD_X + 10 + studio_caret_x_for_cp(st.search_field.text, st.search_field.cursor_cp, mfonts, LAB_FONT_PX) - st.search_field.scroll_x_px
+        val cx = _lab_clamp_i64(raw_cx, SEARCH_FIELD_X + 10, SEARCH_FIELD_X + SEARCH_FIELD_W - 10)
+        val _c = g.set_ime_cursor_area(cx, SEARCH_FIELD_Y + 4, 2, SEARCH_FIELD_H - 8)
+    elif fid == FOCUS_URL:
+        val raw_cx = URL_FIELD_X + 10 + studio_caret_x_for_cp(st.url_field.text, st.url_field.cursor_cp, mfonts, LAB_FONT_PX) - st.url_field.scroll_x_px
+        val cx = _lab_clamp_i64(raw_cx, URL_FIELD_X + 10, URL_FIELD_X + URL_FIELD_W - 10)
+        val _c = g.set_ime_cursor_area(cx, URL_FIELD_Y + 4, 2, URL_FIELD_H - 8)
+    elif fid == FOCUS_PASSWORD:
+        val raw_cx = PASS_FIELD_X + 10 + st.pass_field.cursor_cp * 7 - st.pass_field.scroll_x_px
+        val cx = _lab_clamp_i64(raw_cx, PASS_FIELD_X + 10, PASS_FIELD_X + PASS_FIELD_W - 10)
+        val _c = g.set_ime_cursor_area(cx, PASS_FIELD_Y + 4, 2, PASS_FIELD_H - 8)
+    elif fid == FOCUS_EDITOR:
+        val vp_w = EDITOR_BOX_W - EDITOR_PAD_X * 2
+        val vp_h = EDITOR_BOX_H - EDITOR_PAD_Y * 2
+        var ea = st.editor_area
+        val cpos = ea.caret_visual_pos(vp_w, mfonts, LAB_FONT_PX, LAB_LINE_H)
+        st.editor_area = ea
+        val cx = _lab_clamp_i64(EDITOR_BOX_X + EDITOR_PAD_X + cpos.0, EDITOR_BOX_X + EDITOR_PAD_X, EDITOR_BOX_X + EDITOR_BOX_W - EDITOR_PAD_X)
+        val cy = _lab_clamp_i64(EDITOR_BOX_Y + EDITOR_PAD_Y + cpos.1, EDITOR_BOX_Y + EDITOR_PAD_Y, EDITOR_BOX_Y + EDITOR_BOX_H - LAB_LINE_H)
+        val _c = g.set_ime_cursor_area(cx, cy, 2, LAB_LINE_H)
+    fid
+
+# ============================================================================
+# Rendering (Golden Material Layering: Translucent Chrome + 0px Blur Wells)
+# ============================================================================
+
+fn _draw_top_bar(eng: Engine2D, fonts: StudioFontPaths, pal: StudioChromePaletteV2, st: LabState):
+    _blend(eng, 0, 0, LAB_W, LAB_TOP_H, pal.titlebar_bg)
+    _blend(eng, 0, 0, LAB_W, 1, pal.specular_top)
+    _blend(eng, 0, LAB_TOP_H - 1, LAB_W, 1, pal.separator)
+
+    draw_studio_app_icon(eng, "liquid_showcase", pal.theme_id, 14, 10, 24)
+    _txt(eng, fonts.ui_sans, 46, 13, "Simple TextField & IME Lab", pal.text_primary, 15)
+
+    val labels = ["1 Liquid Dark", "2 Liquid Light", "3 Aqua Light", "4 Aqua Dark"]
+    val pill_r: i64 = if pal.family == "liquid": 10 else: 7
+    var ti: i64 = 0
+    while ti < 4:
+        val px = _theme_pill_x(ti)
+        val active = ti == st.theme_idx
+        val hovered = ti == st.pill_hover_idx and not active
+        val bg = if active: pal.accent elif hovered: _with_alpha(pal.text_primary, 22) else: pal.ctrl_bg
+        val fg = if active: pal.accent_text else: pal.text_primary
+        _rrect(eng, px, 8, 108, 28, pill_r, bg)
+        if not active:
+            _rout(eng, px, 8, 108, 28, pill_r, pal.border_outer, 1)
+        studio_draw_text_centered(eng, fonts.ui_sans, px, 8, 108, 28, labels[ti], fg, 12)
+        ti = ti + 1
+
+    # Compact HUD pill on right of switcher
+    val hud_x: i64 = 796
+    val hud_w: i64 = 186
+    _rrect(eng, hud_x, 9, hud_w, 26, 8, pal.content_card)
+    _rout(eng, hud_x, 9, hud_w, 26, 8, pal.border_outer, 1)
+    val hud_short = _focus_id_name(st.focused_id) + "  sel=" + _lab_active_sel_len(st).to_text() + "  " + st.last_frame_us.to_text() + "us"
+    studio_draw_text_centered(eng, fonts.code_mono, hud_x, 9, hud_w, 26, hud_short, pal.accent_fg, 11)
+
+    _draw_geometric_capsules(eng, pal, st.cap_hover_idx)
+
+fn _draw_field_card(
+    mut eng: Engine2D,
+    fonts: StudioFontPaths,
+    mfonts: StudioMultiScriptFonts,
+    pal: StudioChromePaletteV2,
+    card_y: i64,
+    field_x: i64,
+    field_y: i64,
+    field_w: i64,
+    field_h: i64,
+    title: text,
+    badge: text,
+    state: StudioTextFieldState,
+    card_x: i64 = LEFT_X
+):
+    val is_liq = pal.family == "liquid"
+    val card_r = pal.card_radius_px
+    _rrect(eng, card_x, card_y, LEFT_W, FIELD_CARD_H, card_r, pal.content_card)
+    _rout(eng, card_x, card_y, LEFT_W, FIELD_CARD_H, card_r, if state.focused: pal.accent else: pal.border_outer, 1)
+    _txt(eng, fonts.ui_sans, card_x + 14, card_y + 10, title, pal.text_primary, 13)
+    val sel_rng = state.selection_range()
+    val sel_n = sel_rng.1 - sel_rng.0
+    val badge_txt = if sel_n > 0: badge + " | sel:" + sel_n.to_text() else: badge
+    val bw = studio_text_width_px(badge_txt, fonts.code_mono, 11) + 14
+    val bx = card_x + LEFT_W - bw - 12
+    _rrect(eng, bx, card_y + 8, bw, 20, 6, _with_alpha(pal.accent, if state.focused: 44 else: 22))
+    studio_draw_text_centered(eng, fonts.code_mono, bx, card_y + 8, bw, 20, badge_txt, pal.accent_fg, 11)
+
+    studio_draw_text_field_fast(
+        eng, mfonts, field_x, field_y, field_w, field_h, state,
+        is_liq, pal.content_well, pal.border_outer, pal.accent,
+        pal.text_primary, pal.text_secondary, LAB_FONT_PX
+    )
+
+fn _draw_info_card(eng: Engine2D, fonts: StudioFontPaths, pal: StudioChromePaletteV2, st: LabState):
+    val card_r = pal.card_radius_px
+    _rrect(eng, LEFT_X, INFO_CARD_Y, LEFT_W, INFO_CARD_H, card_r, pal.content_card)
+    _rout(eng, LEFT_X, INFO_CARD_Y, LEFT_W, INFO_CARD_H, card_r, pal.border_outer, 1)
+
+    _txt(eng, fonts.ui_sans, LEFT_X + 14, INFO_CARD_Y + 14, "Live Telemetry & Controls", pal.text_primary, 14)
+    _blend(eng, LEFT_X + 14, INFO_CARD_Y + 38, LEFT_W - 28, 1, pal.separator)
+
+    val ok_fg = if pal.is_light: rgb(4, 120, 87) else: rgb(110, 231, 183)
+    _txt(eng, fonts.code_mono, LEFT_X + 14, INFO_CARD_Y + 50, "theme_id:   " + pal.theme_id, pal.text_primary, 12)
+    _txt(eng, fonts.code_mono, LEFT_X + 14, INFO_CARD_Y + 72, "focused_id: " + _focus_id_name(st.focused_id), pal.accent_fg, 12)
+    _txt(eng, fonts.code_mono, LEFT_X + 14, INFO_CARD_Y + 94, "cursor_cp:  " + _lab_active_cursor_cp(st).to_text() + "   sel_len: " + _lab_active_sel_len(st).to_text(), pal.text_primary, 12)
+    _txt(eng, fonts.code_mono, LEFT_X + 14, INFO_CARD_Y + 116, "frame_us:   " + st.last_frame_us.to_text() + " us (target <1500us)", ok_fg, 12)
+    _txt(eng, fonts.code_mono, LEFT_X + 14, INFO_CARD_Y + 138, "lines:      " + st.editor_area.line_count().to_text() + "   blur_well: 0px", pal.text_secondary, 12)
+
+    _blend(eng, LEFT_X + 14, INFO_CARD_Y + 164, LEFT_W - 28, 1, pal.separator)
+    _txt(eng, fonts.ui_sans, LEFT_X + 14, INFO_CARD_Y + 174, "Shortcuts & Verification", pal.text_primary, 12)
+    _txt(eng, fonts.code_mono, LEFT_X + 14, INFO_CARD_Y + 196, "Tab / Shift+Tab : Cycle 4 inputs", pal.text_secondary, 11)
+    _txt(eng, fonts.code_mono, LEFT_X + 14, INFO_CARD_Y + 214, "Cmd/Ctrl+A/C/X/V: Clipboard & Select", pal.text_secondary, 11)
+    _txt(eng, fonts.code_mono, LEFT_X + 14, INFO_CARD_Y + 232, "Cmd/Ctrl+Z/Y    : Undo / Redo", pal.text_secondary, 11)
+    _txt(eng, fonts.code_mono, LEFT_X + 14, INFO_CARD_Y + 250, "Status: " + st.last_action, pal.accent_fg, 11)
+
+fn _draw_editor_card(
+    mut eng: Engine2D,
+    fonts: StudioFontPaths,
+    mfonts: StudioMultiScriptFonts,
+    pal: StudioChromePaletteV2,
+    mut st: LabState
+):
+    val card_r = pal.card_radius_px
+    _rrect(eng, RIGHT_X, RIGHT_Y, RIGHT_W, RIGHT_H, card_r, pal.content_card)
+    _rout(eng, RIGHT_X, RIGHT_Y, RIGHT_W, RIGHT_H, card_r, pal.border_outer, 1)
+
+    _txt(eng, fonts.ui_sans, RIGHT_X + 16, RIGHT_Y + 14, "Multilingual Multi-Line Editor (StudioTextAreaState)", pal.text_primary, 15)
+    val rng = st.editor_area.selection_range()
+    val ed_sel = rng.1 - rng.0
+    val ed_badge = "lines:" + st.editor_area.line_count().to_text() + " | sel:" + ed_sel.to_text() + " | UTF-8"
+    val bw = studio_text_width_px(ed_badge, fonts.code_mono, 11) + 16
+    val bx = RIGHT_X + RIGHT_W - bw - 14
+    _rrect(eng, bx, RIGHT_Y + 11, bw, 22, 7, _with_alpha(pal.accent, if st.editor_area.focused: 44 else: 22))
+    studio_draw_text_centered(eng, fonts.code_mono, bx, RIGHT_Y + 11, bw, 22, ed_badge, pal.accent_fg, 11)
+
+    # 100% opaque 0px-blur editor content well
+    val well_r: i64 = if pal.family == "liquid": 12 else: 8
+    _rrect(eng, EDITOR_BOX_X, EDITOR_BOX_Y, EDITOR_BOX_W, EDITOR_BOX_H, well_r, pal.content_well)
+    _rout(
+        eng, EDITOR_BOX_X, EDITOR_BOX_Y, EDITOR_BOX_W, EDITOR_BOX_H, well_r,
+        if st.editor_area.focused: pal.accent else: pal.border_outer,
+        if st.editor_area.focused: 2 else: 1
+    )
+    val sel_col = _with_alpha(pal.accent, 88)
+    val drawn = studio_draw_text_area_fast(
+        eng, mfonts, st.editor_area,
+        EDITOR_BOX_X, EDITOR_BOX_Y, EDITOR_BOX_W, EDITOR_BOX_H,
+        EDITOR_PAD_X, EDITOR_PAD_Y, LAB_FONT_PX, LAB_LINE_H,
+        pal.text_primary, pal.text_secondary, sel_col, pal.accent
+    )
+    st.editor_area = drawn
+
+fn _draw_bottom_hud(eng: Engine2D, fonts: StudioFontPaths, pal: StudioChromePaletteV2, st: LabState):
+    val hy = LAB_H - LAB_HUD_H
+    _blend(eng, 0, hy, LAB_W, LAB_HUD_H, pal.menubar_bg)
+    _blend(eng, 0, hy, LAB_W, 1, pal.separator)
+    _txt(eng, fonts.code_mono, 18, hy + 8, "Pure-Simple Engine2D | SFNT AA | Opaque Wells (0px blur) | WCAG AAA", pal.text_secondary, 11)
+    val hud_r = "frame_us=" + st.last_frame_us.to_text() + "  focused_id=" + _focus_id_name(st.focused_id) + "  sel_len=" + _lab_active_sel_len(st).to_text()
+    val tw = studio_text_width_px(hud_r, fonts.code_mono, 11)
+    _txt(eng, fonts.code_mono, LAB_W - tw - 18, hy + 8, hud_r, pal.accent_fg, 11)
+
+fn _render_lab_full(
+    mut eng: Engine2D,
+    fonts: StudioFontPaths,
+    mfonts: StudioMultiScriptFonts,
+    pal: StudioChromePaletteV2,
+    mut st: LabState
+):
+    # 1. Backdrop
+    _grad(eng, 0, 0, LAB_W, LAB_H, pal.wallpaper_top, pal.wallpaper_bot)
+    # 2. Top Studio bar with theme switcher, HUD & geometric capsules
+    _draw_top_bar(eng, fonts, pal, st)
+    # 3. Main opaque content well container with achromatic 2-layer shadow
+    _draw_achromatic_shadow(eng, SHELL_X, SHELL_Y, SHELL_W, SHELL_H, pal.window_radius_px, pal.is_light)
+    _rrect(eng, SHELL_X, SHELL_Y, SHELL_W, SHELL_H, pal.window_radius_px, pal.content_well)
+    if SHELL_W > pal.window_radius_px * 2:
+        _blend(eng, SHELL_X + pal.window_radius_px, SHELL_Y + 1, SHELL_W - pal.window_radius_px * 2, 1, pal.specular_top)
+    _rout(eng, SHELL_X, SHELL_Y, SHELL_W, SHELL_H, pal.window_radius_px, pal.border_outer, 1)
+
+    # 4. Left Column: 3 StudioTextFieldState cards + Telemetry Card
+    _draw_field_card(eng, fonts, mfonts, pal, SEARCH_CARD_Y, SEARCH_FIELD_X, SEARCH_FIELD_Y, SEARCH_FIELD_W, SEARCH_FIELD_H, "Search / Multilingual", "search", st.search_field)
+    _draw_field_card(eng, fonts, mfonts, pal, URL_CARD_Y, URL_FIELD_X, URL_FIELD_Y, URL_FIELD_W, URL_FIELD_H, "URL Omnibox", "url", st.url_field)
+    _draw_field_card(eng, fonts, mfonts, pal, PASS_CARD_Y, PASS_FIELD_X, PASS_FIELD_Y, PASS_FIELD_W, PASS_FIELD_H, "Password (Copy-Protected)", "password", st.pass_field)
+    _draw_info_card(eng, fonts, pal, st)
+
+    # 5. Right Column: Multi-line StudioTextAreaState
+    _draw_editor_card(eng, fonts, mfonts, pal, st)
+
+    # 6. Bottom Telemetry HUD strip
+    _draw_bottom_hud(eng, fonts, pal, st)
+
+fn _present_lab_widget_dirty(
+    mut g: GuiRenderer,
+    fonts: StudioFontPaths,
+    mfonts: StudioMultiScriptFonts,
+    pal: StudioChromePaletteV2,
+    mut st: LabState,
+    wid: i64
+):
+    val is_liq = pal.family == "liquid"
+    val card_r = pal.card_radius_px
+    if wid == FOCUS_SEARCH or wid == FOCUS_URL or wid == FOCUS_PASSWORD:
+        val cy = if wid == FOCUS_SEARCH: SEARCH_CARD_Y elif wid == FOCUS_URL: URL_CARD_Y else: PASS_CARD_Y
+        val title = if wid == FOCUS_SEARCH: "Search / Multilingual" elif wid == FOCUS_URL: "URL Omnibox" else: "Password (Copy-Protected)"
+        val tag = if wid == FOCUS_SEARCH: "search" elif wid == FOCUS_URL: "url" else: "password"
+        val fstate = if wid == FOCUS_SEARCH: st.search_field elif wid == FOCUS_URL: st.url_field else: st.pass_field
+        var sub = Engine2D.create_with_backend(LEFT_W.to_i32(), FIELD_CARD_H.to_i32(), "software")
+        _fill(sub, 0, 0, LEFT_W, FIELD_CARD_H, pal.content_well)
+        _draw_field_card(sub, fonts, mfonts, pal, 0, 14, 32, SEARCH_FIELD_W, SEARCH_FIELD_H, title, tag, fstate, 0)
+        val fpx = sub.read_pixels()
+        sub.shutdown()
+        val _sb = g.stage_blit_argb_u32(LEFT_X, cy, LEFT_W, FIELD_CARD_H, LAB_W, LAB_H, fpx)
+    elif wid == FOCUS_EDITOR:
+        var sub = Engine2D.create_with_backend(RIGHT_W.to_i32(), RIGHT_H.to_i32(), "software")
+        _fill(sub, 0, 0, RIGHT_W, RIGHT_H, pal.content_well)
+        _rrect(sub, 0, 0, RIGHT_W, RIGHT_H, card_r, pal.content_card)
+        _rout(sub, 0, 0, RIGHT_W, RIGHT_H, card_r, pal.border_outer, 1)
+        _txt(sub, fonts.ui_sans, 16, 14, "Multilingual Multi-Line Editor (StudioTextAreaState)", pal.text_primary, 15)
+        val rng = st.editor_area.selection_range()
+        val ed_sel = rng.1 - rng.0
+        val ed_badge = "lines:" + st.editor_area.line_count().to_text() + " | sel:" + ed_sel.to_text() + " | UTF-8"
+        val bw = studio_text_width_px(ed_badge, fonts.code_mono, 11) + 16
+        val bx = RIGHT_W - bw - 14
+        _rrect(sub, bx, 11, bw, 22, 7, _with_alpha(pal.accent, if st.editor_area.focused: 44 else: 22))
+        studio_draw_text_centered(sub, fonts.code_mono, bx, 11, bw, 22, ed_badge, pal.accent_fg, 11)
+        val well_r: i64 = if is_liq: 12 else: 8
+        val ebx = EDITOR_BOX_X - RIGHT_X
+        val eby = EDITOR_BOX_Y - RIGHT_Y
+        _rrect(sub, ebx, eby, EDITOR_BOX_W, EDITOR_BOX_H, well_r, pal.content_well)
+        _rout(
+            sub, ebx, eby, EDITOR_BOX_W, EDITOR_BOX_H, well_r,
+            if st.editor_area.focused: pal.accent else: pal.border_outer,
+            if st.editor_area.focused: 2 else: 1
+        )
+        val sel_col = _with_alpha(pal.accent, 88)
+        val drawn = studio_draw_text_area_fast(
+            sub, mfonts, st.editor_area,
+            ebx, eby, EDITOR_BOX_W, EDITOR_BOX_H,
+            EDITOR_PAD_X, EDITOR_PAD_Y, LAB_FONT_PX, LAB_LINE_H,
+            pal.text_primary, pal.text_secondary, sel_col, pal.accent
+        )
+        st.editor_area = drawn
+        val epx = sub.read_pixels()
+        sub.shutdown()
+        val _sb = g.stage_blit_argb_u32(RIGHT_X, RIGHT_Y, RIGHT_W, RIGHT_H, LAB_W, LAB_H, epx)
+
+    # Refresh compact top HUD pill (186x26) so focused_id/sel/frame_us stay live
+    val top_hud_x: i64 = 796
+    val top_hud_w: i64 = 186
+    var thud = Engine2D.create_with_backend(top_hud_w.to_i32(), 26i32, "software")
+    _fill(thud, 0, 0, top_hud_w, 26, pal.wallpaper_top)
+    _blend(thud, 0, 0, top_hud_w, 26, pal.titlebar_bg)
+    _rrect(thud, 0, 0, top_hud_w, 26, 8, pal.content_card)
+    _rout(thud, 0, 0, top_hud_w, 26, 8, pal.border_outer, 1)
+    val hud_short = _focus_id_name(st.focused_id) + "  sel=" + _lab_active_sel_len(st).to_text() + "  " + st.last_frame_us.to_text() + "us"
+    studio_draw_text_centered(thud, fonts.code_mono, 0, 0, top_hud_w, 26, hud_short, pal.accent_fg, 11)
+    val tpx = thud.read_pixels()
+    thud.shutdown()
+    val _st = g.stage_blit_argb_u32(top_hud_x, 9, top_hud_w, 26, LAB_W, LAB_H, tpx)
+
+    # Refresh Live Telemetry & Controls info card so cursor_cp/sel_len/status stay live
+    var icard = Engine2D.create_with_backend(LEFT_W.to_i32(), INFO_CARD_H.to_i32(), "software")
+    _fill(icard, 0, 0, LEFT_W, INFO_CARD_H, pal.content_well)
+    _rrect(icard, 0, 0, LEFT_W, INFO_CARD_H, card_r, pal.content_card)
+    _rout(icard, 0, 0, LEFT_W, INFO_CARD_H, card_r, pal.border_outer, 1)
+    _txt(icard, fonts.ui_sans, 14, 14, "Live Telemetry & Controls", pal.text_primary, 14)
+    _blend(icard, 14, 38, LEFT_W - 28, 1, pal.separator)
+    val ok_fg = if pal.is_light: rgb(4, 120, 87) else: rgb(110, 231, 183)
+    _txt(icard, fonts.code_mono, 14, 50, "theme_id:   " + pal.theme_id, pal.text_primary, 12)
+    _txt(icard, fonts.code_mono, 14, 72, "focused_id: " + _focus_id_name(st.focused_id), pal.accent_fg, 12)
+    _txt(icard, fonts.code_mono, 14, 94, "cursor_cp:  " + _lab_active_cursor_cp(st).to_text() + "   sel_len: " + _lab_active_sel_len(st).to_text(), pal.text_primary, 12)
+    _txt(icard, fonts.code_mono, 14, 116, "frame_us:   " + st.last_frame_us.to_text() + " us (target <1500us)", ok_fg, 12)
+    _txt(icard, fonts.code_mono, 14, 138, "lines:      " + st.editor_area.line_count().to_text() + "   blur_well: 0px", pal.text_secondary, 12)
+    _blend(icard, 14, 164, LEFT_W - 28, 1, pal.separator)
+    _txt(icard, fonts.ui_sans, 14, 174, "Shortcuts & Verification", pal.text_primary, 12)
+    _txt(icard, fonts.code_mono, 14, 196, "Tab / Shift+Tab : Cycle 4 inputs", pal.text_secondary, 11)
+    _txt(icard, fonts.code_mono, 14, 214, "Cmd/Ctrl+A/C/X/V: Clipboard & Select", pal.text_secondary, 11)
+    _txt(icard, fonts.code_mono, 14, 232, "Cmd/Ctrl+Z/Y    : Undo / Redo", pal.text_secondary, 11)
+    _txt(icard, fonts.code_mono, 14, 250, "Status: " + st.last_action, pal.accent_fg, 11)
+    val ipx = icard.read_pixels()
+    icard.shutdown()
+    val _si = g.stage_blit_argb_u32(LEFT_X, INFO_CARD_Y, LEFT_W, INFO_CARD_H, LAB_W, LAB_H, ipx)
+
+    # Also refresh bottom HUD strip (1100x30 = 33K px) so frame_us & sel_len stay live
+    var hud = Engine2D.create_with_backend(LAB_W.to_i32(), LAB_HUD_H.to_i32(), "software")
+    _fill(hud, 0, 0, LAB_W, LAB_HUD_H, pal.wallpaper_bot)
+    _blend(hud, 0, 0, LAB_W, LAB_HUD_H, pal.menubar_bg)
+    _blend(hud, 0, 0, LAB_W, 1, pal.separator)
+    _txt(hud, fonts.code_mono, 18, 8, "Pure-Simple Engine2D | SFNT AA | Opaque Wells (0px blur) | WCAG AAA", pal.text_secondary, 11)
+    val hud_r = "frame_us=" + st.last_frame_us.to_text() + "  focused_id=" + _focus_id_name(st.focused_id) + "  sel_len=" + _lab_active_sel_len(st).to_text()
+    val tw = studio_text_width_px(hud_r, fonts.code_mono, 11)
+    _txt(hud, fonts.code_mono, LAB_W - tw - 18, 8, hud_r, pal.accent_fg, 11)
+    val hpx = hud.read_pixels()
+    hud.shutdown()
+    val _sh = g.stage_blit_argb_u32(0, LAB_H - LAB_HUD_H, LAB_W, LAB_HUD_H, LAB_W, LAB_H, hpx)
+    val _ps = g.present_staged(LAB_W, LAB_H)
+
+# ============================================================================
+# Input & Event Routing
+# ============================================================================
+
+fn _lab_apply_field_key(
+    mut g: GuiRenderer,
+    mut st: LabState,
+    mut field: StudioTextFieldState,
+    canon: i64,
+    shift_down: bool,
+    primary_accel: bool,
+    mfonts: StudioMultiScriptFonts,
+    live_gui: bool
+) -> bool:
+    val vp_w = SEARCH_FIELD_W - 20
+    if canon == CANON_BACKSPACE:
+        if primary_accel:
+            field.delete_word_back()
+        else:
+            field.backspace()
+        field.ensure_cursor_visible(vp_w, mfonts, LAB_FONT_PX)
+        st.last_action = "Backspace"
+        return true
+    elif canon == CANON_DELETE:
+        field.delete_forward()
+        field.ensure_cursor_visible(vp_w, mfonts, LAB_FONT_PX)
+        st.last_action = "Delete"
+        return true
+    elif canon == CANON_LEFT:
+        val _fl = field.flush_ime_preedit()
+        field.move_left(shift_down)
+        field.ensure_cursor_visible(vp_w, mfonts, LAB_FONT_PX)
+        return true
+    elif canon == CANON_RIGHT:
+        val _fl = field.flush_ime_preedit()
+        field.move_right(shift_down)
+        field.ensure_cursor_visible(vp_w, mfonts, LAB_FONT_PX)
+        return true
+    elif canon == CANON_HOME:
+        val _fl = field.flush_ime_preedit()
+        field.move_home(shift_down)
+        field.ensure_cursor_visible(vp_w, mfonts, LAB_FONT_PX)
+        return true
+    elif canon == CANON_END:
+        val _fl = field.flush_ime_preedit()
+        field.move_end(shift_down)
+        field.ensure_cursor_visible(vp_w, mfonts, LAB_FONT_PX)
+        return true
+    elif canon == CANON_A and primary_accel:
+        field.select_all()
+        st.last_action = "Select All"
+        return true
+    elif canon == CANON_C and primary_accel:
+        val copied = field.copy_selection()
+        if copied != "":
+            st.local_clip = copied
+            if live_gui:
+                val _ok = g.clipboard_set_text(copied)
+            st.last_action = "Copied (" + copied.byte_len().to_text() + "B)"
+        elif field.is_password:
+            st.last_action = "Password copy blocked"
+        return true
+    elif canon == CANON_X and primary_accel:
+        val cut = field.cut_selection()
+        if cut != "":
+            st.local_clip = cut
+            if live_gui:
+                val _ok = g.clipboard_set_text(cut)
+            field.ensure_cursor_visible(vp_w, mfonts, LAB_FONT_PX)
+            st.last_action = "Cut (" + cut.byte_len().to_text() + "B)"
+            return true
+        return false
+    elif canon == CANON_V and primary_accel:
+        val os_clip = if live_gui: g.clipboard_get_text() else: ""
+        val clip = if os_clip != "": os_clip else: st.local_clip
+        if clip != "":
+            field.paste_text(clip)
+            field.ensure_cursor_visible(vp_w, mfonts, LAB_FONT_PX)
+            st.last_action = "Pasted (" + clip.byte_len().to_text() + "B)"
+            return true
+        return false
+    elif canon == CANON_Z and primary_accel:
+        val changed = if shift_down: field.redo() else: field.undo()
+        if changed:
+            field.ensure_cursor_visible(vp_w, mfonts, LAB_FONT_PX)
+            st.last_action = if shift_down: "Redo" else: "Undo"
+            return true
+        return false
+    elif canon == CANON_Y and primary_accel:
+        if field.redo():
+            field.ensure_cursor_visible(vp_w, mfonts, LAB_FONT_PX)
+            st.last_action = "Redo"
+            return true
+        return false
+    false
+
+fn _lab_apply_event(mut g: GuiRenderer, mut st: LabState, ev: GuiWindowEvent, mfonts: StudioMultiScriptFonts, live_gui: bool):
+    if ev.kind == GUI_EVT_CLOSE:
+        st.running = false
+        return
+
+    if ev.kind == GUI_EVT_MOUSE_MOVED:
+        val mx = (ev.x + 0.5) as i64
+        val my = (ev.y + 0.5) as i64
+        st.mx = mx
+        st.my = my
+        # Active drag selection (continues even when pointer leaves widget bounds!)
+        if st.search_field.is_dragging:
+            var sf = st.search_field
+            if sf.on_pointer_drag(mx - (SEARCH_FIELD_X + 10), SEARCH_FIELD_W - 20, mfonts, LAB_FONT_PX):
+                st.search_field = sf
+                st.widget_dirty_id = FOCUS_SEARCH
+                st.last_action = "Drag select (search)"
+            return
+        if st.url_field.is_dragging:
+            var uf = st.url_field
+            if uf.on_pointer_drag(mx - (URL_FIELD_X + 10), URL_FIELD_W - 20, mfonts, LAB_FONT_PX):
+                st.url_field = uf
+                st.widget_dirty_id = FOCUS_URL
+                st.last_action = "Drag select (url)"
+            return
+        if st.pass_field.is_dragging:
+            var pf = st.pass_field
+            if pf.on_pointer_drag(mx - (PASS_FIELD_X + 10), PASS_FIELD_W - 20, mfonts, LAB_FONT_PX):
+                st.pass_field = pf
+                st.widget_dirty_id = FOCUS_PASSWORD
+                st.last_action = "Drag select (password)"
+            return
+        if st.editor_area.is_dragging:
+            var ea = st.editor_area
+            val vp_w = EDITOR_BOX_W - EDITOR_PAD_X * 2
+            val vp_h = EDITOR_BOX_H - EDITOR_PAD_Y * 2
+            if ea.on_pointer_drag(mx - (EDITOR_BOX_X + EDITOR_PAD_X), my - (EDITOR_BOX_Y + EDITOR_PAD_Y), vp_w, vp_h, mfonts, LAB_FONT_PX, LAB_LINE_H):
+                st.editor_area = ea
+                st.widget_dirty_id = FOCUS_EDITOR
+                st.last_action = "Drag select (editor)"
+            return
+
+        # Hover tracking on theme pills & window capsules
+        var next_pill: i64 = -1
+        if my >= 8 and my <= 36:
+            var ti: i64 = 0
+            while ti < 4:
+                val px = _theme_pill_x(ti)
+                if mx >= px and mx < px + 108:
+                    next_pill = ti
+                    break
+                ti = ti + 1
+        var next_cap: i64 = -1
+        if _hit(mx, my, LAB_W - 42, 6, 34, 32): next_cap = 2
+        elif _hit(mx, my, LAB_W - 78, 6, 34, 32): next_cap = 1
+        elif _hit(mx, my, LAB_W - 114, 6, 34, 32): next_cap = 0
+        if next_pill != st.pill_hover_idx or next_cap != st.cap_hover_idx:
+            st.pill_hover_idx = next_pill
+            st.cap_hover_idx = next_cap
+            st.full_dirty = true
+        return
+
+    if ev.kind == GUI_EVT_MOUSE_WHEEL:
+        val vp_h = EDITOR_BOX_H - EDITOR_PAD_Y * 2
+        var ea = st.editor_area
+        val dy_px: i64 = (0.0 - ev.y * 28.0) as i64
+        ea.scroll_by(dy_px, vp_h, LAB_LINE_H)
+        st.editor_area = ea
+        st.widget_dirty_id = FOCUS_EDITOR
+        return
+
+    if ev.kind == GUI_EVT_MOUSE_BUTTON and ev.btn == 0:
+        val px = (ev.x + 0.5) as i64
+        val py = (ev.y + 0.5) as i64
+        st.mx = px
+        st.my = py
+        if not ev.pressed:
+            if st.search_field.is_dragging:
+                var sf = st.search_field
+                sf.on_pointer_up()
+                st.search_field = sf
+                st.widget_dirty_id = FOCUS_SEARCH
+            if st.url_field.is_dragging:
+                var uf = st.url_field
+                uf.on_pointer_up()
+                st.url_field = uf
+                st.widget_dirty_id = FOCUS_URL
+            if st.pass_field.is_dragging:
+                var pf = st.pass_field
+                pf.on_pointer_up()
+                st.pass_field = pf
+                st.widget_dirty_id = FOCUS_PASSWORD
+            if st.editor_area.is_dragging:
+                var ea = st.editor_area
+                ea.on_pointer_up()
+                st.editor_area = ea
+                st.widget_dirty_id = FOCUS_EDITOR
+            return
+
+        val shift_down = st.shift_held or ((ev.mods & 1) != 0)
+        val now_ms = time_now_unix_micros() / 1000
+
+        # Top CSD bar: capsules, theme pills, or window drag
+        if py >= 0 and py <= LAB_TOP_H:
+            if _hit(px, py, LAB_W - 42, 0, 38, LAB_TOP_H):
+                st.running = false
+                return
+            elif _hit(px, py, LAB_W - 78, 0, 36, LAB_TOP_H):
+                val next_m = if live_gui: not g.is_maximized() else: not st.outer_maximized
+                if live_gui:
+                    val _sm = g.set_maximized(next_m)
+                st.outer_maximized = next_m
+                st.full_dirty = true
+                return
+            elif _hit(px, py, LAB_W - 114, 0, 36, LAB_TOP_H):
+                if live_gui:
+                    val _sn = g.set_minimized(true)
+                return
+            var ti: i64 = 0
+            while ti < 4:
+                val p_x = _theme_pill_x(ti)
+                if px >= p_x and px < p_x + 108:
+                    st.theme_idx = ti
+                    st.last_action = "Theme: " + _theme_id_for_index(ti)
+                    st.full_dirty = true
+                    return
+                ti = ti + 1
+            _lab_set_focus(st, FOCUS_NONE)
+            if live_gui:
+                val _dw = g.drag_window()
+            return
+
+        # Hit-test the 4 input widgets
+        if _hit(px, py, SEARCH_FIELD_X, SEARCH_FIELD_Y, SEARCH_FIELD_W, SEARCH_FIELD_H):
+            val prev = st.focused_id
+            _lab_set_focus(st, FOCUS_SEARCH)
+            var sf = st.search_field
+            sf.on_pointer_down(px - (SEARCH_FIELD_X + 10), shift_down, now_ms, mfonts, LAB_FONT_PX)
+            sf.ensure_cursor_visible(SEARCH_FIELD_W - 20, mfonts, LAB_FONT_PX)
+            st.search_field = sf
+            st.last_action = "Focus: search"
+            if prev == FOCUS_SEARCH:
+                st.full_dirty = false
+                st.widget_dirty_id = FOCUS_SEARCH
+            return
+
+        if _hit(px, py, URL_FIELD_X, URL_FIELD_Y, URL_FIELD_W, URL_FIELD_H):
+            val prev = st.focused_id
+            _lab_set_focus(st, FOCUS_URL)
+            var uf = st.url_field
+            uf.on_pointer_down(px - (URL_FIELD_X + 10), shift_down, now_ms, mfonts, LAB_FONT_PX)
+            uf.ensure_cursor_visible(URL_FIELD_W - 20, mfonts, LAB_FONT_PX)
+            st.url_field = uf
+            st.last_action = "Focus: url"
+            if prev == FOCUS_URL:
+                st.full_dirty = false
+                st.widget_dirty_id = FOCUS_URL
+            return
+
+        if _hit(px, py, PASS_FIELD_X, PASS_FIELD_Y, PASS_FIELD_W, PASS_FIELD_H):
+            val prev = st.focused_id
+            _lab_set_focus(st, FOCUS_PASSWORD)
+            var pf = st.pass_field
+            pf.on_pointer_down(px - (PASS_FIELD_X + 10), shift_down, now_ms, mfonts, LAB_FONT_PX)
+            pf.ensure_cursor_visible(PASS_FIELD_W - 20, mfonts, LAB_FONT_PX)
+            st.pass_field = pf
+            st.last_action = "Focus: password"
+            if prev == FOCUS_PASSWORD:
+                st.full_dirty = false
+                st.widget_dirty_id = FOCUS_PASSWORD
+            return
+
+        if _hit(px, py, EDITOR_BOX_X, EDITOR_BOX_Y, EDITOR_BOX_W, EDITOR_BOX_H):
+            val prev = st.focused_id
+            _lab_set_focus(st, FOCUS_EDITOR)
+            var ea = st.editor_area
+            val vp_w = EDITOR_BOX_W - EDITOR_PAD_X * 2
+            val vp_h = EDITOR_BOX_H - EDITOR_PAD_Y * 2
+            ea.on_pointer_down(px - (EDITOR_BOX_X + EDITOR_PAD_X), py - (EDITOR_BOX_Y + EDITOR_PAD_Y), shift_down, now_ms, mfonts, LAB_FONT_PX, LAB_LINE_H, vp_w)
+            ea.ensure_cursor_visible(vp_w, vp_h, mfonts, LAB_FONT_PX, LAB_LINE_H)
+            st.editor_area = ea
+            st.last_action = "Focus: editor"
+            if prev == FOCUS_EDITOR:
+                st.full_dirty = false
+                st.widget_dirty_id = FOCUS_EDITOR
+            return
+
+        # Clicked empty space -> blur cleanly
+        _lab_set_focus(st, FOCUS_NONE)
+        st.last_action = "Blurred"
+        return
+
+    if ev.kind == GUI_EVT_UNFOCUSED or ev.kind == GUI_EVT_INPUT_OVERFLOW:
+        st.shift_held = false
+        st.ctrl_held = false
+        st.meta_held = false
+        var sf_u = st.search_field
+        val _fs = sf_u.flush_ime_preedit()
+        sf_u.on_pointer_up()
+        st.search_field = sf_u
+        var uf_u = st.url_field
+        val _fu = uf_u.flush_ime_preedit()
+        uf_u.on_pointer_up()
+        st.url_field = uf_u
+        var pf_u = st.pass_field
+        val _fp = pf_u.flush_ime_preedit()
+        pf_u.on_pointer_up()
+        st.pass_field = pf_u
+        var ea_u = st.editor_area
+        val _fe = ea_u.flush_ime_preedit()
+        ea_u.on_pointer_up()
+        st.editor_area = ea_u
+        return
+
+    if ev.kind == GUI_EVT_IME_PREEDIT:
+        val pre_rng = gui_ime_preedit_cp_range(ev.text_ch, ev.ime_cursor_start, ev.ime_cursor_end)
+        if st.focused_id == FOCUS_SEARCH:
+            var sf = st.search_field
+            sf.set_ime_preedit(ev.text_ch, pre_rng.0, pre_rng.1)
+            sf.ensure_cursor_visible(SEARCH_FIELD_W - 20, mfonts, LAB_FONT_PX)
+            st.search_field = sf
+            st.widget_dirty_id = FOCUS_SEARCH
+        elif st.focused_id == FOCUS_URL:
+            var uf = st.url_field
+            uf.set_ime_preedit(ev.text_ch, pre_rng.0, pre_rng.1)
+            uf.ensure_cursor_visible(URL_FIELD_W - 20, mfonts, LAB_FONT_PX)
+            st.url_field = uf
+            st.widget_dirty_id = FOCUS_URL
+        elif st.focused_id == FOCUS_PASSWORD:
+            var pf = st.pass_field
+            pf.set_ime_preedit(ev.text_ch, pre_rng.0, pre_rng.1)
+            pf.ensure_cursor_visible(PASS_FIELD_W - 20, mfonts, LAB_FONT_PX)
+            st.pass_field = pf
+            st.widget_dirty_id = FOCUS_PASSWORD
+        elif st.focused_id == FOCUS_EDITOR:
+            var ea = st.editor_area
+            ea.set_ime_preedit(ev.text_ch, pre_rng.0, pre_rng.1)
+            ea.ensure_cursor_visible(EDITOR_BOX_W - EDITOR_PAD_X * 2, EDITOR_BOX_H - EDITOR_PAD_Y * 2, mfonts, LAB_FONT_PX, LAB_LINE_H)
+            st.editor_area = ea
+            st.widget_dirty_id = FOCUS_EDITOR
+        return
+
+    if ev.kind == GUI_EVT_TEXT_INPUT:
+        val primary_accel = st.ctrl_held or st.meta_held or ((ev.mods & 2) != 0) or ((ev.mods & 8) != 0)
+        if primary_accel or ev.text_ch == "":
+            return
+        if st.focused_id == FOCUS_SEARCH:
+            var sf = st.search_field
+            sf.insert_text(ev.text_ch)
+            sf.ensure_cursor_visible(SEARCH_FIELD_W - 20, mfonts, LAB_FONT_PX)
+            st.search_field = sf
+            st.widget_dirty_id = FOCUS_SEARCH
+            st.last_action = "Insert (search)"
+        elif st.focused_id == FOCUS_URL:
+            var uf = st.url_field
+            uf.insert_text(ev.text_ch)
+            uf.ensure_cursor_visible(URL_FIELD_W - 20, mfonts, LAB_FONT_PX)
+            st.url_field = uf
+            st.widget_dirty_id = FOCUS_URL
+            st.last_action = "Insert (url)"
+        elif st.focused_id == FOCUS_PASSWORD:
+            var pf = st.pass_field
+            pf.insert_text(ev.text_ch)
+            pf.ensure_cursor_visible(PASS_FIELD_W - 20, mfonts, LAB_FONT_PX)
+            st.pass_field = pf
+            st.widget_dirty_id = FOCUS_PASSWORD
+            st.last_action = "Insert (password)"
+        elif st.focused_id == FOCUS_EDITOR:
+            var ea = st.editor_area
+            ea.insert_text(ev.text_ch)
+            ea.ensure_cursor_visible(EDITOR_BOX_W - EDITOR_PAD_X * 2, EDITOR_BOX_H - EDITOR_PAD_Y * 2, mfonts, LAB_FONT_PX, LAB_LINE_H)
+            st.editor_area = ea
+            st.widget_dirty_id = FOCUS_EDITOR
+            st.last_action = "Insert (editor)"
+        return
+
+    if ev.kind == GUI_EVT_KEYBOARD:
+        val canon = winit_keycode_to_canon(ev.keycode)
+        if canon == CANON_SHIFT:
+            st.shift_held = ev.pressed
+            return
+        if canon == CANON_CTRL:
+            st.ctrl_held = ev.pressed
+            return
+        if canon == CANON_META:
+            st.meta_held = ev.pressed
+            return
+        if not ev.pressed:
+            return
+
+        val shift_down = st.shift_held or ((ev.mods & 1) != 0)
+        val primary_accel = st.ctrl_held or st.meta_held or ((ev.mods & 2) != 0) or ((ev.mods & 8) != 0)
+
+        # Tab / Shift+Tab cycles focus across all 4 widgets cleanly
+        if canon == CANON_TAB:
+            val next_f = if st.focused_id == FOCUS_NONE:
+                FOCUS_SEARCH
+            elif shift_down:
+                (st.focused_id + 3) % 4
+            else:
+                (st.focused_id + 1) % 4
+            _lab_set_focus(st, next_f)
+            st.last_action = "Tab -> " + _focus_id_name(next_f)
+            return
+
+        if st.focused_id == FOCUS_NONE:
+            if canon == CANON_ESCAPE:
+                st.running = false
+            elif canon == CANON_1:
+                st.theme_idx = 0
+                st.full_dirty = true
+            elif canon == CANON_2:
+                st.theme_idx = 1
+                st.full_dirty = true
+            elif canon == CANON_3:
+                st.theme_idx = 2
+                st.full_dirty = true
+            elif canon == CANON_4:
+                st.theme_idx = 3
+                st.full_dirty = true
+            elif canon == CANON_T:
+                st.theme_idx = (st.theme_idx + 1) % 4
+                st.full_dirty = true
+            return
+
+        if canon == CANON_ESCAPE:
+            _lab_set_focus(st, FOCUS_NONE)
+            st.last_action = "Esc blur"
+            return
+
+        if st.focused_id == FOCUS_SEARCH:
+            var sf = st.search_field
+            if _lab_apply_field_key(g, st, sf, canon, shift_down, primary_accel, mfonts, live_gui):
+                st.search_field = sf
+                st.widget_dirty_id = FOCUS_SEARCH
+            return
+        if st.focused_id == FOCUS_URL:
+            var uf = st.url_field
+            if _lab_apply_field_key(g, st, uf, canon, shift_down, primary_accel, mfonts, live_gui):
+                st.url_field = uf
+                st.widget_dirty_id = FOCUS_URL
+            return
+        if st.focused_id == FOCUS_PASSWORD:
+            var pf = st.pass_field
+            if _lab_apply_field_key(g, st, pf, canon, shift_down, primary_accel, mfonts, live_gui):
+                st.pass_field = pf
+                st.widget_dirty_id = FOCUS_PASSWORD
+            return
+        if st.focused_id == FOCUS_EDITOR:
+            var ea = st.editor_area
+            val vp_w = EDITOR_BOX_W - EDITOR_PAD_X * 2
+            val vp_h = EDITOR_BOX_H - EDITOR_PAD_Y * 2
+            var dirty = false
+            if canon == CANON_ENTER:
+                ea.insert_newline()
+                st.last_action = "Newline"
+                dirty = true
+            elif canon == CANON_BACKSPACE:
+                if primary_accel:
+                    ea.delete_word_back()
+                else:
+                    ea.backspace()
+                st.last_action = "Backspace (editor)"
+                dirty = true
+            elif canon == CANON_DELETE:
+                ea.delete_forward()
+                st.last_action = "Delete (editor)"
+                dirty = true
+            elif canon == CANON_LEFT:
+                ea.move_left(shift_down)
+                dirty = true
+            elif canon == CANON_RIGHT:
+                ea.move_right(shift_down)
+                dirty = true
+            elif canon == CANON_UP:
+                ea.move_up(shift_down, mfonts, LAB_FONT_PX)
+                dirty = true
+            elif canon == CANON_DOWN:
+                ea.move_down(shift_down, mfonts, LAB_FONT_PX)
+                dirty = true
+            elif canon == CANON_HOME:
+                ea.move_home(shift_down)
+                dirty = true
+            elif canon == CANON_END:
+                ea.move_end(shift_down)
+                dirty = true
+            elif canon == CANON_A and primary_accel:
+                ea.select_all()
+                st.last_action = "Select All (editor)"
+                dirty = true
+            elif canon == CANON_C and primary_accel:
+                val copied = ea.copy_selection()
+                if copied != "":
+                    st.local_clip = copied
+                    if live_gui:
+                        val _ok = g.clipboard_set_text(copied)
+                    st.last_action = "Copied (" + copied.byte_len().to_text() + "B)"
+                    dirty = true
+            elif canon == CANON_X and primary_accel:
+                val cut = ea.cut_selection()
+                if cut != "":
+                    st.local_clip = cut
+                    if live_gui:
+                        val _ok = g.clipboard_set_text(cut)
+                    st.last_action = "Cut (" + cut.byte_len().to_text() + "B)"
+                    dirty = true
+            elif canon == CANON_V and primary_accel:
+                val os_clip = if live_gui: g.clipboard_get_text() else: ""
+                val clip = if os_clip != "": os_clip else: st.local_clip
+                if clip != "":
+                    ea.paste_text(clip)
+                    st.last_action = "Pasted (" + clip.byte_len().to_text() + "B)"
+                    dirty = true
+            elif canon == CANON_Z and primary_accel:
+                val changed = if shift_down: ea.redo() else: ea.undo()
+                if changed:
+                    st.last_action = if shift_down: "Redo (editor)" else: "Undo (editor)"
+                    dirty = true
+            elif canon == CANON_Y and primary_accel:
+                if ea.redo():
+                    st.last_action = "Redo (editor)"
+                    dirty = true
+            if dirty:
+                ea.ensure_cursor_visible(vp_w, vp_h, mfonts, LAB_FONT_PX, LAB_LINE_H)
+                st.editor_area = ea
+                st.widget_dirty_id = FOCUS_EDITOR
+
+# ============================================================================
+# Automated Self-Test & Headless Capture
+# ============================================================================
+
+fn _run_lab_self_test(fonts: StudioFontPaths, mfonts: StudioMultiScriptFonts, theme_idx: i64, capture_path: text) -> i64:
+    var st = _lab_initial_state(theme_idx)
+    var g_mock = GuiRenderer.empty()
+
+    # 1. Tab focus cycling: editor -> search -> url -> password -> editor
+    _lab_apply_event(g_mock, st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_KEYBOARD, scancode: 0, keycode: CANON_TAB, btn: 0, pressed: true, x: 0.0, y: 0.0), mfonts, false)
+    if st.focused_id != FOCUS_SEARCH or not st.search_field.focused or st.editor_area.focused:
+        print "[lab-self-test] FAIL Tab -> search got={st.focused_id}"
+        return 1
+    _lab_apply_event(g_mock, st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_KEYBOARD, scancode: 0, keycode: CANON_TAB, btn: 0, pressed: true, x: 0.0, y: 0.0), mfonts, false)
+    if st.focused_id != FOCUS_URL:
+        print "[lab-self-test] FAIL Tab -> url got={st.focused_id}"
+        return 1
+    _lab_apply_event(g_mock, st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_KEYBOARD, scancode: 0, keycode: CANON_TAB, btn: 0, pressed: true, x: 0.0, y: 0.0), mfonts, false)
+    if st.focused_id != FOCUS_PASSWORD:
+        print "[lab-self-test] FAIL Tab -> password got={st.focused_id}"
+        return 1
+
+    # 2. Password copy refusal
+    _lab_apply_event(g_mock, st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_KEYBOARD, scancode: 0, keycode: CANON_A, btn: 0, pressed: true, x: 0.0, y: 0.0, mods: 8), mfonts, false)
+    _lab_apply_event(g_mock, st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_KEYBOARD, scancode: 0, keycode: CANON_C, btn: 0, pressed: true, x: 0.0, y: 0.0, mods: 8), mfonts, false)
+    if st.local_clip != "":
+        print "[lab-self-test] FAIL password copy leaked '{st.local_clip}'"
+        return 1
+
+    # 3. Search field drag-select + type-to-replace + Cmd+Z undo
+    _lab_apply_event(g_mock, st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_MOUSE_BUTTON, scancode: 0, keycode: 0, btn: 0, pressed: true, x: (SEARCH_FIELD_X + 12).to_f64(), y: (SEARCH_FIELD_Y + 18).to_f64()), mfonts, false)
+    _lab_apply_event(g_mock, st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_MOUSE_MOVED, scancode: 0, keycode: 0, btn: 0, pressed: false, x: (SEARCH_FIELD_X + 60).to_f64(), y: (SEARCH_FIELD_Y + 18).to_f64()), mfonts, false)
+    _lab_apply_event(g_mock, st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_MOUSE_BUTTON, scancode: 0, keycode: 0, btn: 0, pressed: false, x: (SEARCH_FIELD_X + 60).to_f64(), y: (SEARCH_FIELD_Y + 18).to_f64()), mfonts, false)
+    if st.search_field.is_dragging or not st.search_field.has_selection():
+        print "[lab-self-test] FAIL search drag selection"
+        return 1
+    val before_rep = st.search_field.text
+    _lab_apply_event(g_mock, st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_TEXT_INPUT, scancode: 0, keycode: 0, btn: 0, pressed: true, x: 0.0, y: 0.0, text_ch: "Pure"), mfonts, false)
+    if st.search_field.text == before_rep or not st.search_field.text.starts_with("Pure"):
+        print "[lab-self-test] FAIL search type-to-replace got='{st.search_field.text}'"
+        return 1
+    _lab_apply_event(g_mock, st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_KEYBOARD, scancode: 0, keycode: CANON_Z, btn: 0, pressed: true, x: 0.0, y: 0.0, mods: 8), mfonts, false)
+    if st.search_field.text != before_rep:
+        print "[lab-self-test] FAIL search Cmd+Z undo got='{st.search_field.text}'"
+        return 1
+
+    # 4. Multi-line Editor drag selection across lines + Cmd/Ctrl+C/X/V + Delete
+    _lab_apply_event(g_mock, st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_MOUSE_BUTTON, scancode: 0, keycode: 0, btn: 0, pressed: true, x: (EDITOR_BOX_X + EDITOR_PAD_X + 4).to_f64(), y: (EDITOR_BOX_Y + EDITOR_PAD_Y + 6).to_f64()), mfonts, false)
+    _lab_apply_event(g_mock, st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_MOUSE_MOVED, scancode: 0, keycode: 0, btn: 0, pressed: false, x: (EDITOR_BOX_X + EDITOR_PAD_X + 120).to_f64(), y: (EDITOR_BOX_Y + EDITOR_PAD_Y + LAB_LINE_H * 2 + 8).to_f64()), mfonts, false)
+    _lab_apply_event(g_mock, st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_MOUSE_BUTTON, scancode: 0, keycode: 0, btn: 0, pressed: false, x: (EDITOR_BOX_X + EDITOR_PAD_X + 120).to_f64(), y: (EDITOR_BOX_Y + EDITOR_PAD_Y + LAB_LINE_H * 2 + 8).to_f64()), mfonts, false)
+    if st.editor_area.is_dragging or not st.editor_area.selected_text().contains("\n"):
+        print "[lab-self-test] FAIL multi-line drag selection got='{st.editor_area.selected_text()}'"
+        return 1
+    _lab_apply_event(g_mock, st, GuiWindowEvent(native_id: 0, kind: GUI_EVT_KEYBOARD, scancode: 0, keycode: CANON_C, btn: 0, pressed: true, x: 0.0, y: 0.0, mods: 2), mfonts, false)
+    if not st.local_clip.contains("\n"):
+        print "[lab-self-test] FAIL multi-line Ctrl+C"
+        return 1
+
+    # 5. Measure warm full-frame render, populate telemetry, then capture final PNG
+    var eng = Engine2D.create_with_backend(LAB_W.to_i32(), LAB_H.to_i32(), "software")
+    val pal = studio_chrome_palette_v2(_theme_id_for_index(st.theme_idx))
+    val t0 = time_now_unix_micros()
+    _render_lab_full(eng, fonts, mfonts, pal, st)
+    val frame_us = time_now_unix_micros() - t0
+    st.last_frame_us = if frame_us > 0: frame_us else: 1
+    _render_lab_full(eng, fonts, mfonts, pal, st)
+    val px = eng.read_pixels()
+    if capture_path != "":
+        val saved = save_argb_png(capture_path, px, LAB_W.to_i32(), LAB_H.to_i32())
+        print "[lab-self-test] captured={capture_path} ok={saved}"
+    eng.shutdown()
+    print "[lab-self-test] PASS theme={pal.theme_id} frame_us={frame_us} focused={_focus_id_name(st.focused_id)} sel_len={_lab_active_sel_len(st)}"
+    0
+
+fn main() -> i64:
+    val args = get_cli_args()
+    var capture_path = ""
+    var headless = false
+    var self_test = false
+    var theme_idx: i64 = 0
+    var ai: i64 = 0
+    while ai < args.len():
+        val a = args[ai]
+        if a.starts_with("--capture="):
+            capture_path = a.slice(10, a.byte_len())
+        elif a == "--headless":
+            headless = true
+        elif a == "--self-test":
+            self_test = true
+        elif a == "--theme=liquid_light":
+            theme_idx = 1
+        elif a == "--theme=aqua_light":
+            theme_idx = 2
+        elif a == "--theme=aqua_dark":
+            theme_idx = 3
+        ai = ai + 1
+
+    val fonts = studio_resolve_fonts()
+    val mfonts = studio_resolve_multiscript_fonts()
+
+    if self_test:
+        return _run_lab_self_test(fonts, mfonts, theme_idx, capture_path)
+
+    var st = _lab_initial_state(theme_idx)
+    var eng = Engine2D.create_with_backend(LAB_W.to_i32(), LAB_H.to_i32(), "software")
+    val pal0 = studio_chrome_palette_v2(_theme_id_for_index(st.theme_idx))
+    val t0 = time_now_unix_micros()
+    _render_lab_full(eng, fonts, mfonts, pal0, st)
+    st.last_frame_us = time_now_unix_micros() - t0
+    val init_px = eng.read_pixels()
+
+    if capture_path != "":
+        val saved = save_argb_png(capture_path, init_px, LAB_W.to_i32(), LAB_H.to_i32())
+        print "[textfield-ime-lab] captured={capture_path} ok={saved} theme={pal0.theme_id} frame_us={st.last_frame_us}"
+    if headless:
+        eng.shutdown()
+        return 0
+
+    val win_opt = GuiRenderer.create(
+        "auto", LAB_W.to_i32(), LAB_H.to_i32(),
+        "Simple Studio TextField & IME Lab (Tab / Cmd+C/V/Z / Themes 1-4)"
+    )
+    var g = match win_opt:
+        case Some(r): r
+        case None:
+            print "[textfield-ime-lab] ERROR: failed to open OS window via GuiRenderer"
+            eng.shutdown()
+            return 1
+    val _csd = g.set_decorations(false)
+    val _ok0 = g.present_argb_u32(LAB_W, LAB_H, init_px)
+    var last_ime_fid: i64 = FOCUS_NONE
+    last_ime_fid = _lab_sync_ime(g, st, mfonts, last_ime_fid)
+    st.full_dirty = false
+    st.widget_dirty_id = -1
+
+    while st.running:
+        var polled: i64 = 0
+        while polled < 4096:
+            val ev = g.poll_event()
+            if ev.kind == GUI_EVT_NONE:
+                break
+            polled = polled + 1
+            if ev.kind == GUI_EVT_MOUSE_MOVED or ev.kind == GUI_EVT_MOUSE_BUTTON:
+                val sp = g.scale_pointer_to_surface(ev.x, ev.y, LAB_W, LAB_H)
+                val sev = GuiWindowEvent(
+                    native_id: ev.native_id, kind: ev.kind, scancode: ev.scancode,
+                    keycode: ev.keycode, btn: ev.btn, pressed: ev.pressed,
+                    x: sp[0].to_f64(), y: sp[1].to_f64(), mods: ev.mods,
+                    text_ch: ev.text_ch, scale_milli: ev.scale_milli,
+                    ime_cursor_start: ev.ime_cursor_start, ime_cursor_end: ev.ime_cursor_end,
+                    wheel_unit: ev.wheel_unit
+                )
+                _lab_apply_event(g, st, sev, mfonts, true)
+            else:
+                _lab_apply_event(g, st, ev, mfonts, true)
+            if not st.running:
+                break
+
+        if not st.running:
+            break
+
+        if st.focused_id != last_ime_fid or st.full_dirty or st.widget_dirty_id >= 0:
+            last_ime_fid = _lab_sync_ime(g, st, mfonts, last_ime_fid)
+
+        if st.full_dirty:
+            val pal = studio_chrome_palette_v2(_theme_id_for_index(st.theme_idx))
+            val tf0 = time_now_unix_micros()
+            _render_lab_full(eng, fonts, mfonts, pal, st)
+            val px = eng.read_pixels()
+            val _ok = g.present_argb_u32(LAB_W, LAB_H, px)
+            st.last_frame_us = time_now_unix_micros() - tf0
+            st.full_dirty = false
+            st.widget_dirty_id = -1
+        elif st.widget_dirty_id >= 0:
+            val pal = studio_chrome_palette_v2(_theme_id_for_index(st.theme_idx))
+            val tf0 = time_now_unix_micros()
+            _present_lab_widget_dirty(g, fonts, mfonts, pal, st, st.widget_dirty_id)
+            st.last_frame_us = time_now_unix_micros() - tf0
+            st.widget_dirty_id = -1
+        else:
+            sleep_ms(12)
+
+    val _closed = g.close()
+    eng.shutdown()
+    0
