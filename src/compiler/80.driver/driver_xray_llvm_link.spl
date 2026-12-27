@@ -245,6 +245,18 @@ pub fn xray_llvm_resident_args_v1(target: text, archive: text, output: text) -> 
     ["--target={target}", "-nostdlib", "-r", "-Wl,--whole-archive", archive,
         "-Wl,--no-whole-archive", "-o", output]
 
+# Wave 0 debug-spy plugin classifier: identifies P4a debug spy backend/plugin
+# dynlibs (non-release --xray shared builds for src/plugins/*/provider_entry.spl).
+# reason: boolean policy check over xray/release/entry-path flags
+@allow(primitive_api)
+pub fn xray_llvm_is_debug_spy_plugin_v1(xray_enabled: bool, release: bool,
+        provider_entry: text) -> bool:
+    if not xray_enabled or release:
+        return false
+    val normalized = provider_entry.replace("\\", "/")
+    (normalized.contains("/plugins/") or normalized.starts_with("src/plugins/") or
+        normalized.ends_with("/provider_entry.spl") or normalized == "provider_entry.spl")
+
 pub fn xray_llvm_link_objects_v1(objects: [text], enabled: bool, backend: text,
         target: text, shared: bool) -> Result<[text], text>:
     val needed = xray_llvm_link_needed_v1(enabled, backend, target, shared)?
@@ -267,6 +279,35 @@ pub fn xray_llvm_link_objects_v1(objects: [text], enabled: bool, backend: text,
         "{runtime_source}/xray/xray_llvm_adapter_linux.c",
         "{runtime_source}/xray/xray_llvm_image_linux.c",
         "{runtime_source}/xray/xray_qualification_profile_linux.c", "build/xray")
+
+# Wave 0 debug-spy plugin link helper: on ELF shared plugins (Linux/BSD), the
+# compiled plugin objects already carry LLVM XRay sled sections (xray_instr_map /
+# xray_fn_idx) and share the host debug-spy executable's compiler-rt XRay runtime
+# because ELF DSOs disallow `.preinit_array` from `libclang_rt.xray.a`.
+# reason: shared plugin object-list wrapper matching xray_llvm_link_objects_v1
+@allow(primitive_api)
+pub fn xray_llvm_link_objects_for_plugin_v1(objects: [text], enabled: bool, backend: text,
+        target: text, shared: bool, debug_spy_plugin: bool) -> Result<[text], text>:
+    if not shared or not debug_spy_plugin:
+        return xray_llvm_link_objects_v1(objects, enabled, backend, target, shared)
+    val needed = xray_llvm_link_needed_for_plugin_v1(enabled, backend, target, true, true)?
+    if not needed:
+        return Ok(objects)
+    if _xray_llvm_target_is_linux_supported_v1(target) or xray_llvm_target_is_bsd_v1(target):
+        return Ok(objects)
+    val compiler = find_c_compiler_for_target(target)
+    if compiler.len() == 0:
+        return Err("XRAY-E-LLVM-CC: no hosted Clang compiler")
+    val runtime_source = find_runtime_source_dir()
+    if runtime_source.len() == 0:
+        return Err("XRAY-E-LLVM-SOURCE: no hosted runtime source owner")
+    if xray_llvm_target_is_darwin_v1(target):
+        return xray_llvm_materialize_darwin_runtime_with_mode_v1(objects, target, compiler,
+            "{runtime_source}/xray/xray_llvm_runtime_darwin.c", "build/xray", true)
+    if xray_llvm_target_is_windows_v1(target):
+        return xray_llvm_materialize_windows_runtime_v1(objects, target, compiler,
+            "{runtime_source}/xray/xray_llvm_runtime_windows.c", "build/xray")
+    Ok(objects)
 
 fn _xray_llvm_cc_driver_name_v1(compiler: text) -> text:
     val normalized = compiler.trim().lower().replace("\\", "/")

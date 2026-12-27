@@ -85,7 +85,9 @@ use compiler.common.driver_core_types.{CompileOptions}
 use compiler.driver.driver_api_types.{child_failure_text}
 use compiler.driver.driver_xray_link.{xray_link_with_runtime_v1}
 use compiler.driver.driver_xray_llvm_link.{
-    xray_llvm_cleanup_link_objects_v1, xray_llvm_link_needed_v1, xray_llvm_link_objects_v1}
+    xray_llvm_cleanup_link_objects_v1, xray_llvm_is_debug_spy_plugin_v1,
+    xray_llvm_link_needed_v1, xray_llvm_link_needed_for_plugin_v1,
+    xray_llvm_link_objects_v1, xray_llvm_link_objects_for_plugin_v1}
 use compiler.driver.native_relocatable_link.{
     NativeRelocatableLink, native_relocatable_link_plan,
     native_relocatable_linker_version_admissible}
@@ -487,10 +489,16 @@ pub fn driver_aot_emit_shared_library_v1(
     collection_link_input_dir: text
 ) -> CompileResult:
     val provider_entry = env_get_nullable("SIMPLE_NATIVE_BUILD_ENTRY") ?? ""
-    # The LLVM stage-1 adapter rejects packed DSO IDs on Linux; Darwin Mach-O
-    # shared libraries and 64-bit Windows COFF DLLs support flag-guard XRay linking.
+    val debug_spy_plugin = xray_llvm_is_debug_spy_plugin_v1(
+        ctx.options.xray_enabled, ctx.options.release, provider_entry)
+    # Wave 0 debug-spy plugins (P4a debug backend dynlibs) lift the Linux/BSD
+    # shared-library refusal while keeping non-plugin shared builds fail-closed.
     var llvm_xray_shared_needed = false
-    match xray_llvm_link_needed_v1(ctx.options.xray_enabled, effective_backend, native_target, true):
+    val shared_needed_res = if debug_spy_plugin:
+        xray_llvm_link_needed_for_plugin_v1(ctx.options.xray_enabled, effective_backend, native_target, true, true)
+    else:
+        xray_llvm_link_needed_v1(ctx.options.xray_enabled, effective_backend, native_target, true)
+    match shared_needed_res:
         case Err(reason):
             return driver_native_collection_link_cleanup_error_v1(collection_link_input_dir, CompileResult.CodegenError(reason))
         case Ok(needed):
@@ -543,7 +551,11 @@ pub fn driver_aot_emit_shared_library_v1(
                     collection_link_input_dir, CompileResult.CodegenError(xray_error))
         if llvm_xray_shared_needed:
             llvm_xray_base_count = shared_link_objects.len()
-            match xray_llvm_link_objects_v1(shared_link_objects, true, effective_backend, native_target, true):
+            val linked_res = if debug_spy_plugin:
+                xray_llvm_link_objects_for_plugin_v1(shared_link_objects, true, effective_backend, native_target, true, true)
+            else:
+                xray_llvm_link_objects_v1(shared_link_objects, true, effective_backend, native_target, true)
+            match linked_res:
                 case Ok(linked):
                     llvm_xray_linked_objects = linked
                     shared_link_objects = linked
