@@ -1,0 +1,1331 @@
+#![allow(unnamed_duplicate_typed_args)]
+# Shared Runner & Studio Widget Primitives for Pure-Simple Widget Examples
+#
+# Implements `doc/07_guide/ui/gui_guide.md` and `doc/07_guide/ui/icon_guide.md`:
+#   - Default theme: `liquid_light` (supports `liquid_light`, `liquid_dark`,
+#     `aqua_light`/`glass_light`, `aqua_dark`/`glass_dark`)
+#   - Backend selector: `--backend=cpu|software|cpu_simd|vulkan|metal|auto`
+#     with optional `--strict-backend`
+#   - Headless PNG export (`--headless --capture=<png>`, `--capture-all-themes=<dir>`)
+#   - Live `GuiRenderer` window loop (`SIMPLE_GUI=1`)
+#   - Honest backend provenance (`requested_backend`, `resolved_backend`, `readback_source`)
+#   - Pure app canvas ONLY: NO desktop bottom taskbar/dock, NO top desktop menu bar
+#   - Opaque content wells (0px blur), G2-rounded liquid vs crisp aqua satin,
+#     patent-clean geometric capsules (- [] x, zero traffic lights), WCAG AAA contrast.
+
+use std.cli.cli_util.{get_cli_args}
+use std.nogc_async_mut.io.env_ops.{env_get}
+use std.nogc_async_mut.io.file_ops.{file_write_bytes}
+use std.common.image.png_encode.{encode_argb_to_png}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.backend.{Engine2DReadback}
+use std.gc_async_mut.gpu.engine2d.color.{rgb, rgba}
+use common.ui.studio_chrome_v2.{StudioChromePaletteV2, studio_chrome_palette_v2}
+use common.animation.spring.{SpringConfig, SpringAnimation, spring_step_with_motion_policy}
+use nogc_sync_mut.ui.studio_icon_renderer.{draw_studio_action_icon}
+use nogc_sync_mut.ui.studio_font_kit.{
+    StudioMultiScriptFonts,
+    studio_resolve_multiscript_fonts,
+    studio_multiscript_text_width_px,
+    studio_draw_multiscript_text,
+    studio_draw_multiscript_text_centered
+}
+use nogc_sync_mut.ui.studio_text_field.{StudioTextFieldState, studio_draw_text_field_fast}
+use nogc_sync_mut.ui.studio_chrome_primitives.{
+    studio_draw_tab_pill,
+    studio_elide_multiscript_text
+}
+use nogc_sync_mut.ui.gui_renderer.{GuiRenderer}
+use common.ui.key_code.{
+    CANON_BACKSPACE,
+    CANON_DELETE,
+    CANON_LEFT,
+    CANON_RIGHT,
+    CANON_HOME,
+    CANON_END
+}
+
+val DEFAULT_THEME_ID: text = "liquid_light"
+
+val ALL_THEME_IDS: [text] = [
+    "liquid_light",
+    "liquid_dark",
+    "aqua_light",
+    "aqua_dark"
+]
+
+# ============================================================================
+# CLI Config, Theme Normalization, Backend Option Parsing
+# ============================================================================
+
+struct ExampleConfig:
+    requested_backend: text
+    strict_backend: bool
+    theme_id: text
+    headless: bool
+    capture_path: text
+    capture_all_dir: text
+    width: i32
+    height: i32
+    show_help: bool
+    error: text
+
+struct BackendProvenance:
+    requested_backend: text
+    resolved_backend: text
+    readback_source: text
+    fallback_reason: text
+    pixel_count: i64
+    checksum: i64
+    render_us: i64
+    ok: bool
+
+struct ExampleEngineSession:
+    engine: Engine2D
+    requested_backend: text
+    resolved_backend: text
+    fallback_reason: text
+    ok: bool
+    error: text
+
+fn normalize_theme_id(raw: text) -> text:
+    val t = raw.trim().lower()
+    if t == "" or t == "liquid_light" or t == "liquid-light" or t == "1":
+        return "liquid_light"
+    if t == "liquid_dark" or t == "liquid-dark" or t == "2":
+        return "liquid_dark"
+    if t == "aqua_light" or t == "aqua-light" or t == "glass_light" or t == "glass-light" or t == "3":
+        return "aqua_light"
+    if t == "aqua_dark" or t == "aqua-dark" or t == "glass_dark" or t == "glass-dark" or t == "4":
+        return "aqua_dark"
+    DEFAULT_THEME_ID
+
+fn theme_id_for_index(idx: i64) -> text:
+    val n = ALL_THEME_IDS.len()
+    if idx < 0:
+        return ALL_THEME_IDS[0]
+    ALL_THEME_IDS[idx % n]
+
+fn theme_index_for_id(theme_id: text) -> i64:
+    val norm = normalize_theme_id(theme_id)
+    if norm == "liquid_dark":
+        return 1
+    if norm == "aqua_light":
+        return 2
+    if norm == "aqua_dark":
+        return 3
+    0
+
+fn theme_short_label(theme_id: text) -> text:
+    val norm = normalize_theme_id(theme_id)
+    if norm == "liquid_dark":
+        return "Liquid Dark"
+    if norm == "aqua_light":
+        return "Aqua Light"
+    if norm == "aqua_dark":
+        return "Aqua Dark"
+    "Liquid Light"
+
+fn parse_backend_option(raw: text) -> Result<text, text>:
+    val b = raw.trim().lower()
+    if b == "" or b == "auto":
+        return Ok("auto")
+    if b == "cpu":
+        return Ok("cpu")
+    if b == "software" or b == "sw":
+        return Ok("software")
+    if b == "cpu_simd" or b == "cpu-simd" or b == "simd":
+        return Ok("cpu_simd")
+    if b == "vulkan" or b == "vk":
+        return Ok("vulkan")
+    if b == "metal" or b == "mtl":
+        return Ok("metal")
+    Err("unsupported backend '{raw}': expected cpu|software|cpu_simd|vulkan|metal|auto")
+
+fn backend_display_chip(resolved_backend: text) -> text:
+    val b = resolved_backend.trim().lower()
+    if b == "vulkan":
+        return "vulkan"
+    if b == "metal":
+        return "metal"
+    if b == "cpu_simd":
+        return "cpu_simd"
+    if b == "software":
+        return "software"
+    if b == "cpu":
+        return "cpu"
+    if b == "":
+        return "auto"
+    b
+
+fn _parse_i32_positive(s: text, fallback: i32) -> i32:
+    val t = s.trim()
+    if t == "":
+        return fallback
+    var v: i64 = 0
+    var i: i64 = 0
+    while i < t.byte_len():
+        val b = t.byte_at(i).to_i64()
+        if b < 48 or b > 57:
+            return fallback
+        v = v * 10 + (b - 48)
+        if v > 16384:
+            return fallback
+        i = i + 1
+    if v < 64:
+        return fallback
+    v.to_i32()
+
+fn _flag_value(args: [text], idx: i64, name: text) -> (bool, text, i64):
+    val a = args[idx]
+    val eq = "--" + name + "="
+    if a.starts_with(eq):
+        return (true, a.slice(eq.byte_len(), a.byte_len()), idx)
+    if a == "--" + name and idx + 1 < args.len():
+        return (true, args[idx + 1], idx + 1)
+    (false, "", idx)
+
+fn parse_example_args(args: [text], default_w: i32, default_h: i32) -> ExampleConfig:
+    var requested_backend = "auto"
+    var strict_backend = false
+    var theme_id = DEFAULT_THEME_ID
+    var headless = false
+    var capture_path = ""
+    var capture_all_dir = ""
+    var width = default_w
+    var height = default_h
+    var show_help = false
+    var err_msg = ""
+
+    var i: i64 = 1
+    while i < args.len():
+        val a = args[i]
+        if a == "-h" or a == "--help":
+            show_help = true
+            i = i + 1
+            continue
+        if a == "--strict-backend":
+            strict_backend = true
+            i = i + 1
+            continue
+        if a == "--headless":
+            headless = true
+            i = i + 1
+            continue
+
+        val b_flag = _flag_value(args, i, "backend")
+        if b_flag.0:
+            match parse_backend_option(b_flag.1):
+                Ok(parsed):
+                    requested_backend = parsed
+                Err(e):
+                    err_msg = e
+            i = b_flag.2 + 1
+            continue
+
+        val t_flag = _flag_value(args, i, "theme")
+        if t_flag.0:
+            theme_id = normalize_theme_id(t_flag.1)
+            i = t_flag.2 + 1
+            continue
+
+        val c_flag = _flag_value(args, i, "capture")
+        if c_flag.0:
+            capture_path = c_flag.1.trim()
+            headless = true
+            i = c_flag.2 + 1
+            continue
+
+        val ca_flag = _flag_value(args, i, "capture-all-themes")
+        if ca_flag.0:
+            capture_all_dir = ca_flag.1.trim()
+            headless = true
+            i = ca_flag.2 + 1
+            continue
+
+        val w_flag = _flag_value(args, i, "width")
+        if w_flag.0:
+            width = _parse_i32_positive(w_flag.1, default_w)
+            i = w_flag.2 + 1
+            continue
+
+        val h_flag = _flag_value(args, i, "height")
+        if h_flag.0:
+            height = _parse_i32_positive(h_flag.1, default_h)
+            i = h_flag.2 + 1
+            continue
+
+        i = i + 1
+
+    ExampleConfig(
+        requested_backend: requested_backend,
+        strict_backend: strict_backend,
+        theme_id: theme_id,
+        headless: headless,
+        capture_path: capture_path,
+        capture_all_dir: capture_all_dir,
+        width: width,
+        height: height,
+        show_help: show_help,
+        error: err_msg
+    )
+
+fn load_example_config(default_w: i32, default_h: i32) -> ExampleConfig:
+    parse_example_args(get_cli_args(), default_w, default_h)
+
+fn print_example_usage(app_name: text):
+    print "{app_name} — Pure-Simple Widget Example (app canvas only, no desktop menubar/dock)"
+    print "Options:"
+    print "  --backend=cpu|software|cpu_simd|vulkan|metal|auto   Select Engine2D backend (default: auto)"
+    print "  --strict-backend                                    Fail if requested backend is unavailable"
+    print "  --theme=liquid_light|liquid_dark|aqua_light|aqua_dark|glass_light|glass_dark"
+    print "                                                      Initial theme (default: liquid_light)"
+    print "  --headless                                          Render without opening an OS window"
+    print "  --capture=<path.png>                                Render and write PNG, then exit"
+    print "  --capture-all-themes=<dir>                          Export all 4 themes as PNGs, then exit"
+    print "  --width=<px> --height=<px>                          Canvas dimensions"
+    print "Live window controls: SIMPLE_GUI=1, keys 1-4 switch theme, R toggles reduced motion, Esc exits"
+
+# ============================================================================
+# Theme Material Palette (StudioChromePaletteV2 + WCAG AAA Semantic Tokens)
+# ============================================================================
+
+struct ExampleTheme:
+    base: StudioChromePaletteV2
+    id: text
+    family: text
+    is_liquid: bool
+    is_light: bool
+    input_bg: u32
+    btn_neutral: u32
+    btn_hover: u32
+    btn_disabled_bg: u32
+    btn_border: u32
+    track_bg: u32
+    danger_bg: u32
+    danger_fg: u32
+    ok_bg: u32
+    ok_fg: u32
+    warn_bg: u32
+    warn_fg: u32
+    info_bg: u32
+    info_fg: u32
+    hover_row: u32
+    selected_row: u32
+    scrim_overlay: u32
+    radius_win: i32
+    radius_card: i32
+    radius_ctrl: i32
+    radius_pill: i32
+
+fn example_theme_for_id(raw_id: text) -> ExampleTheme:
+    val id = normalize_theme_id(raw_id)
+    val base = studio_chrome_palette_v2(id)
+    val is_liq = base.family == "liquid"
+    if id == "liquid_dark":
+        return ExampleTheme(
+            base: base,
+            id: "liquid_dark",
+            family: "liquid",
+            is_liquid: true,
+            is_light: false,
+            input_bg: rgb(13, 19, 34),
+            btn_neutral: rgb(33, 39, 52),
+            btn_hover: rgb(44, 52, 68),
+            btn_disabled_bg: rgb(24, 28, 36),
+            btn_border: rgb(100, 116, 139),
+            track_bg: rgb(38, 46, 62),
+            danger_bg: rgb(185, 28, 28),
+            danger_fg: rgb(255, 255, 255),
+            ok_bg: rgb(20, 62, 46),
+            ok_fg: rgb(134, 239, 172),
+            warn_bg: rgb(78, 52, 16),
+            warn_fg: rgb(253, 224, 71),
+            info_bg: rgb(26, 48, 86),
+            info_fg: rgb(147, 197, 253),
+            hover_row: rgba(255, 255, 255, 16),
+            selected_row: rgba(79, 91, 213, 54),
+            scrim_overlay: rgba(2, 6, 23, 148),
+            radius_win: 22,
+            radius_card: 14,
+            radius_ctrl: 10,
+            radius_pill: 12
+        )
+    if id == "aqua_light":
+        return ExampleTheme(
+            base: base,
+            id: "aqua_light",
+            family: "aqua",
+            is_liquid: false,
+            is_light: true,
+            input_bg: rgb(255, 255, 255),
+            btn_neutral: rgb(243, 243, 243),
+            btn_hover: rgb(232, 234, 238),
+            btn_disabled_bg: rgb(239, 240, 242),
+            btn_border: rgb(118, 118, 126),
+            track_bg: rgb(220, 224, 230),
+            danger_bg: rgb(185, 28, 28),
+            danger_fg: rgb(255, 255, 255),
+            ok_bg: rgb(220, 246, 232),
+            ok_fg: rgb(17, 102, 49),
+            warn_bg: rgb(254, 243, 199),
+            warn_fg: rgb(146, 64, 14),
+            info_bg: rgb(219, 234, 254),
+            info_fg: rgb(30, 64, 175),
+            hover_row: rgba(0, 0, 0, 12),
+            selected_row: rgba(0, 95, 184, 30),
+            scrim_overlay: rgba(15, 23, 42, 86),
+            radius_win: 12,
+            radius_card: 10,
+            radius_ctrl: 6,
+            radius_pill: 8
+        )
+    if id == "aqua_dark":
+        return ExampleTheme(
+            base: base,
+            id: "aqua_dark",
+            family: "aqua",
+            is_liquid: false,
+            is_light: false,
+            input_bg: rgb(30, 30, 32),
+            btn_neutral: rgb(42, 42, 46),
+            btn_hover: rgb(54, 54, 60),
+            btn_disabled_bg: rgb(34, 34, 36),
+            btn_border: rgb(112, 116, 124),
+            track_bg: rgb(56, 56, 60),
+            danger_bg: rgb(185, 28, 28),
+            danger_fg: rgb(255, 255, 255),
+            ok_bg: rgb(22, 52, 38),
+            ok_fg: rgb(110, 231, 183),
+            warn_bg: rgb(74, 50, 18),
+            warn_fg: rgb(253, 224, 71),
+            info_bg: rgb(24, 48, 72),
+            info_fg: rgb(125, 211, 252),
+            hover_row: rgba(255, 255, 255, 16),
+            selected_row: rgba(10, 132, 255, 48),
+            scrim_overlay: rgba(0, 0, 0, 152),
+            radius_win: 12,
+            radius_card: 10,
+            radius_ctrl: 6,
+            radius_pill: 8
+        )
+    ExampleTheme(
+        base: base,
+        id: "liquid_light",
+        family: "liquid",
+        is_liquid: is_liq,
+        is_light: true,
+        input_bg: rgb(252, 253, 254),
+        btn_neutral: rgb(245, 247, 251),
+        btn_hover: rgb(235, 239, 246),
+        btn_disabled_bg: rgb(240, 242, 247),
+        btn_border: rgb(115, 122, 134),
+        track_bg: rgb(220, 226, 236),
+        danger_bg: rgb(185, 28, 28),
+        danger_fg: rgb(255, 255, 255),
+        ok_bg: rgb(220, 246, 234),
+        ok_fg: rgb(4, 108, 78),
+        warn_bg: rgb(254, 243, 199),
+        warn_fg: rgb(138, 60, 12),
+        info_bg: rgb(226, 232, 252),
+        info_fg: rgb(49, 58, 162),
+        hover_row: rgba(15, 23, 42, 12),
+        selected_row: rgba(71, 82, 196, 28),
+        scrim_overlay: rgba(15, 23, 42, 82),
+        radius_win: 22,
+        radius_card: 14,
+        radius_ctrl: 10,
+        radius_pill: 12
+    )
+
+# ============================================================================
+# Font Cache (Static-First SFNT)
+# ============================================================================
+
+var _ex_mfonts_ready: bool = false
+var _ex_mfonts: StudioMultiScriptFonts = StudioMultiScriptFonts(
+    ui_sans: "",
+    code_mono: "",
+    cjk_hangul: "",
+    arabic: "",
+    devanagari: ""
+)
+
+fn example_fonts() -> StudioMultiScriptFonts:
+    if not _ex_mfonts_ready:
+        _ex_mfonts = studio_resolve_multiscript_fonts()
+        _ex_mfonts_ready = true
+    _ex_mfonts
+
+# ============================================================================
+# Backend Creation & Honest Provenance
+# ============================================================================
+
+fn create_example_engine(width: i32, height: i32, requested: text, strict: bool) -> ExampleEngineSession:
+    val req = requested.trim().lower()
+    if req == "" or req == "auto":
+        val lane = Engine2D.create_auto_lane(width, height, "draw2d")
+        return ExampleEngineSession(
+            engine: lane.engine,
+            requested_backend: "auto",
+            resolved_backend: lane.resolved_backend,
+            fallback_reason: lane.fallback_reason,
+            ok: true,
+            error: ""
+        )
+
+    match Engine2D.create_requested_backend(width, height, req):
+        Ok(eng):
+            return ExampleEngineSession(
+                engine: eng,
+                requested_backend: req,
+                resolved_backend: eng.selected_backend_name,
+                fallback_reason: "",
+                ok: true,
+                error: ""
+            )
+        Err(reason):
+            if strict:
+                val fallback = Engine2D.create_with_backend(width, height, "software")
+                return ExampleEngineSession(
+                    engine: fallback,
+                    requested_backend: req,
+                    resolved_backend: "unavailable",
+                    fallback_reason: reason,
+                    ok: false,
+                    error: "strict backend '{req}' failed: {reason}"
+                )
+            val fallback = Engine2D.create_with_backend(width, height, "software")
+            return ExampleEngineSession(
+                engine: fallback,
+                requested_backend: req,
+                resolved_backend: fallback.selected_backend_name,
+                fallback_reason: "{req} unavailable: {reason}",
+                ok: true,
+                error: ""
+            )
+
+fn print_backend_provenance(app_name: text, theme_id: text, prov: BackendProvenance):
+    val fb = if prov.fallback_reason == "": "none" else: prov.fallback_reason
+    print "[{app_name}] theme={theme_id} requested_backend={prov.requested_backend} resolved_backend={prov.resolved_backend} readback_source={prov.readback_source} pixels={prov.pixel_count} checksum={prov.checksum} render_us={prov.render_us} fallback={fb}"
+
+fn readback_with_provenance(
+    mut eng: Engine2D,
+    requested_backend: text,
+    resolved_backend: text,
+    fallback_reason: text,
+    render_us: i64
+) -> (Engine2DReadback, BackendProvenance):
+    val rb = eng.read_pixels_with_source()
+    val prov = BackendProvenance(
+        requested_backend: requested_backend,
+        resolved_backend: resolved_backend,
+        readback_source: rb.source,
+        fallback_reason: fallback_reason,
+        pixel_count: rb.pixel_count,
+        checksum: rb.checksum,
+        render_us: render_us,
+        ok: rb.pixel_count > 0
+    )
+    (rb, prov)
+
+fn save_readback_png(path: text, rb: Engine2DReadback, width: i32, height: i32) -> bool:
+    if path == "" or rb.pixels.len() == 0 or width <= 0 or height <= 0:
+        return false
+    val bytes = encode_argb_to_png(rb.pixels, width, height)
+    file_write_bytes(path, bytes)
+
+fn join_path(dir: text, name: text) -> text:
+    if dir.ends_with("/"):
+        return dir + name
+    dir + "/" + name
+
+# ============================================================================
+# Shared Interactive Control State (used by Controls app + Unified app)
+# ============================================================================
+
+class ControlsState:
+    checkbox_a: bool
+    checkbox_b: bool
+    radio_idx: i64
+    switch_a: bool
+    switch_b: bool
+    dropdown_idx: i64
+    dropdown_open: bool
+    progress_pct: i64
+    underline_tab_idx: i64
+    pill_tab_idx: i64
+    segmented_idx: i64
+    selected_pill_idx: i64
+    input_field: StudioTextFieldState
+    search_field: StudioTextFieldState
+    textarea_lines: [text]
+    show_tooltip: bool
+    click_count: i64
+    last_action: text
+    switch_anim: SpringAnimation
+    reduced_motion: bool
+
+    static fn create() -> ControlsState:
+        ControlsState(
+            checkbox_a: true,
+            checkbox_b: false,
+            radio_idx: 0,
+            switch_a: true,
+            switch_b: false,
+            dropdown_idx: 0,
+            dropdown_open: false,
+            progress_pct: 68,
+            underline_tab_idx: 0,
+            pill_tab_idx: 0,
+            segmented_idx: 1,
+            selected_pill_idx: 0,
+            input_field: StudioTextFieldState.create("Studio Workspace", "Enter name..."),
+            search_field: StudioTextFieldState.create("", "Search 43 widgets..."),
+            textarea_lines: [
+                "Pure-Simple Engine2D canvas",
+                "Opaque content well (0px blur)",
+                "WCAG AAA >= 7.0:1 primary text"
+            ],
+            show_tooltip: true,
+            click_count: 0,
+            last_action: "Ready (click any control)",
+            switch_anim: SpringAnimation.create(SpringConfig.liquid_crisp(), 1.0, 1.0),
+            reduced_motion: false
+        )
+
+    me step_animations(dt_s: f64):
+        val target = if self.switch_a: 1.0 else: 0.0
+        if self.switch_anim.to_value != target:
+            self.switch_anim = SpringAnimation.create(SpringConfig.liquid_crisp(), self.switch_anim.current, target)
+        self.switch_anim = spring_step_with_motion_policy(self.switch_anim, dt_s, self.reduced_motion)
+
+    me toggle_switch_a():
+        self.switch_a = not self.switch_a
+        val target = if self.switch_a: 1.0 else: 0.0
+        self.switch_anim = SpringAnimation.create(SpringConfig.liquid_crisp(), self.switch_anim.current, target)
+        self.last_action = if self.switch_a: "Switch ON" else: "Switch OFF"
+
+    me handle_text_input(ch: text) -> bool:
+        if self.input_field.focused:
+            self.input_field.insert_text(ch)
+            self.last_action = "Edited textfield"
+            return true
+        if self.search_field.focused:
+            self.search_field.insert_text(ch)
+            self.last_action = "Updated search"
+            return true
+        false
+
+    me handle_canon_key(canon: i64) -> bool:
+        if self.input_field.focused:
+            if canon == CANON_BACKSPACE:
+                self.input_field.backspace()
+                return true
+            if canon == CANON_DELETE:
+                self.input_field.delete_forward()
+                return true
+            if canon == CANON_LEFT:
+                self.input_field.move_left(false)
+                return true
+            if canon == CANON_RIGHT:
+                self.input_field.move_right(false)
+                return true
+            if canon == CANON_HOME:
+                self.input_field.move_home(false)
+                return true
+            if canon == CANON_END:
+                self.input_field.move_end(false)
+                return true
+        if self.search_field.focused:
+            if canon == CANON_BACKSPACE:
+                self.search_field.backspace()
+                return true
+            if canon == CANON_DELETE:
+                self.search_field.delete_forward()
+                return true
+            if canon == CANON_LEFT:
+                self.search_field.move_left(false)
+                return true
+            if canon == CANON_RIGHT:
+                self.search_field.move_right(false)
+                return true
+        false
+
+# ============================================================================
+# Shared Geometry & Core Pure-Simple Widget Drawing Helpers
+# ============================================================================
+
+fn point_in_rect(px: i64, py: i64, x: i64, y: i64, w: i64, h: i64) -> bool:
+    px >= x and px <= x + w and py >= y and py <= y + h
+
+fn ex_draw_shadow(mut eng: Engine2D, x: i64, y: i64, w: i64, h: i64, rad: i32, th: ExampleTheme):
+    # Two-layer achromatic umbra + tight contact penumbra (no neon halos)
+    eng.draw_rounded_rect((x + 2).to_i32(), (y + 4).to_i32(), w.to_i32(), h.to_i32(), rad, th.base.shadow_umbra)
+    eng.draw_rounded_rect((x + 1).to_i32(), (y + 2).to_i32(), w.to_i32(), h.to_i32(), rad, th.base.shadow_penumbra)
+
+fn ex_draw_app_canvas_bg(mut eng: Engine2D, w: i32, h: i32, th: ExampleTheme):
+    # Pure app canvas background — NO desktop top menubar, NO bottom taskbar/dock
+    eng.draw_gradient_rect(0, 0, w, h, th.base.wallpaper_top, th.base.wallpaper_bot)
+    val orb_a = if th.is_light: rgba(71, 82, 196, 20) else: rgba(79, 91, 213, 28)
+    val orb_b = if th.is_light: rgba(14, 165, 233, 14) else: rgba(56, 189, 248, 18)
+    eng.draw_radial_gradient(w / 6, h / 5, w / 3, orb_a, rgba(0, 0, 0, 0))
+    eng.draw_radial_gradient((w * 5) / 6, (h * 4) / 5, w / 3, orb_b, rgba(0, 0, 0, 0))
+
+fn ex_draw_window_capsules(mut eng: Engine2D, right_x: i64, cy: i64, th: ExampleTheme):
+    # Patent-clean geometric capsules (- [] x, 8px gap, zero traffic lights)
+    val bw: i64 = 24
+    val bh: i64 = 20
+    val gap: i64 = 8
+    val r: i32 = if th.is_liquid: 8 else: 6
+    val y = cy - bh / 2
+    val x_cls = right_x - bw
+    val x_max = x_cls - gap - bw
+    val x_min = x_max - gap - bw
+    val ids = [x_min, x_max, x_cls]
+    val glyphs = ["minimize", "maximize", "close"]
+    var i: i64 = 0
+    while i < 3:
+        val bx = ids[i]
+        eng.draw_rounded_rect(bx.to_i32(), y.to_i32(), bw.to_i32(), bh.to_i32(), r, th.base.ctrl_bg)
+        eng.draw_rounded_rect_outline(bx.to_i32(), y.to_i32(), bw.to_i32(), bh.to_i32(), r, th.base.border_outer, 1)
+        draw_studio_action_icon(eng, glyphs[i], bx + (bw - 16) / 2, y + (bh - 16) / 2, 16, th.base.ctrl_fg)
+        i = i + 1
+
+fn ex_draw_panel(mut eng: Engine2D, x: i64, y: i64, w: i64, h: i64, th: ExampleTheme, elevated: bool):
+    if w <= 0 or h <= 0:
+        return
+    if elevated:
+        ex_draw_shadow(eng, x, y, w, h, th.radius_card, th)
+    # Opaque content well (0px blur)
+    eng.draw_rounded_rect(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), th.radius_card, th.base.content_well)
+    eng.draw_rounded_rect_outline(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), th.radius_card, th.base.border_outer, 1)
+    if w > 24:
+        eng.draw_rect_blend((x + 12).to_i32(), (y + 1).to_i32(), (w - 24).to_i32(), 1, th.base.specular_top)
+
+fn ex_draw_card(mut eng: Engine2D, x: i64, y: i64, w: i64, h: i64, th: ExampleTheme):
+    if w <= 0 or h <= 0:
+        return
+    eng.draw_rounded_rect(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), th.radius_card, th.base.content_card)
+    eng.draw_rounded_rect_outline(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), th.radius_card, th.base.separator, 1)
+    if w > 20:
+        eng.draw_rect_blend((x + 10).to_i32(), (y + 1).to_i32(), (w - 20).to_i32(), 1, th.base.specular_top)
+
+fn ex_draw_heading(mut eng: Engine2D, fonts: StudioMultiScriptFonts, x: i64, y: i64, h: i64, txt: text, th: ExampleTheme, size_px: i64):
+    studio_draw_multiscript_text(eng, fonts, x, y, h, txt, th.base.text_primary, size_px)
+
+fn ex_draw_label(mut eng: Engine2D, fonts: StudioMultiScriptFonts, x: i64, y: i64, h: i64, txt: text, th: ExampleTheme):
+    studio_draw_multiscript_text(eng, fonts, x, y, h, txt, th.base.text_secondary, 11)
+
+fn ex_draw_text(mut eng: Engine2D, fonts: StudioMultiScriptFonts, x: i64, y: i64, h: i64, txt: text, th: ExampleTheme):
+    studio_draw_multiscript_text(eng, fonts, x, y, h, txt, th.base.text_primary, 13)
+
+fn ex_draw_divider(mut eng: Engine2D, x: i64, y: i64, w: i64, th: ExampleTheme):
+    if w > 0:
+        eng.draw_rect_filled(x.to_i32(), y.to_i32(), w.to_i32(), 1, th.base.separator)
+
+fn ex_draw_vdivider(mut eng: Engine2D, x: i64, y: i64, h: i64, th: ExampleTheme):
+    if h > 0:
+        eng.draw_rect_filled(x.to_i32(), y.to_i32(), 1, h.to_i32(), th.base.separator)
+
+fn ex_draw_button(
+    mut eng: Engine2D,
+    fonts: StudioMultiScriptFonts,
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+    label: text,
+    variant: text,
+    th: ExampleTheme
+):
+    # variant: "default" | "primary" | "secondary" | "danger" | "disabled"
+    var bg = th.btn_neutral
+    var brd = th.btn_border
+    var fg = th.base.text_primary
+    if variant == "primary":
+        bg = th.base.accent
+        brd = th.base.accent
+        fg = th.base.accent_text
+    elif variant == "secondary":
+        bg = th.base.content_well
+        brd = th.base.accent_fg
+        fg = th.base.accent_fg
+    elif variant == "danger":
+        bg = th.danger_bg
+        brd = th.danger_bg
+        fg = th.danger_fg
+    elif variant == "disabled":
+        bg = th.btn_disabled_bg
+        brd = th.base.separator
+        fg = th.base.text_secondary
+
+    eng.draw_rounded_rect(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), th.radius_ctrl, bg)
+    eng.draw_rounded_rect_outline(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), th.radius_ctrl, brd, 1)
+    if variant != "disabled" and w > 12:
+        val spec = if variant == "primary" or variant == "danger": rgba(255, 255, 255, 72) else: th.base.specular_top
+        eng.draw_rect_blend((x + 6).to_i32(), (y + 1).to_i32(), (w - 12).to_i32(), 1, spec)
+    studio_draw_multiscript_text_centered(eng, fonts, x, y, w, h, label, fg, 12)
+
+fn ex_draw_checkbox(mut eng: Engine2D, fonts: StudioMultiScriptFonts, x: i64, y: i64, label: text, checked: bool, th: ExampleTheme):
+    val sz: i64 = 18
+    val brd = if checked: th.base.accent else: th.btn_border
+    val bg = if checked: th.base.accent else: th.input_bg
+    eng.draw_rounded_rect(x.to_i32(), y.to_i32(), sz.to_i32(), sz.to_i32(), 5, bg)
+    eng.draw_rounded_rect_outline(x.to_i32(), y.to_i32(), sz.to_i32(), sz.to_i32(), 5, brd, 1)
+    if checked:
+        draw_studio_action_icon(eng, "check", x + 1, y + 1, 16, th.base.accent_text)
+    studio_draw_multiscript_text(eng, fonts, x + sz + 8, y, sz, label, th.base.text_primary, 13)
+
+fn ex_draw_radio(mut eng: Engine2D, fonts: StudioMultiScriptFonts, x: i64, y: i64, label: text, selected: bool, th: ExampleTheme):
+    val r: i32 = 9
+    val cx = (x + 9).to_i32()
+    val cy = (y + 9).to_i32()
+    val brd = if selected: th.base.accent else: th.btn_border
+    eng.draw_circle_filled(cx, cy, r, th.input_bg)
+    eng.draw_circle_thick(cx, cy, r, brd, 2)
+    if selected:
+        eng.draw_circle_filled(cx, cy, 4, th.base.accent)
+    studio_draw_multiscript_text(eng, fonts, x + 26, y, 18, label, th.base.text_primary, 13)
+
+fn ex_draw_switch(mut eng: Engine2D, fonts: StudioMultiScriptFonts, x: i64, y: i64, label: text, pos: f64, is_on: bool, th: ExampleTheme):
+    val tw: i64 = 42
+    val th_h: i64 = 24
+    val clamped = if pos < 0.0: 0.0 elif pos > 1.0: 1.0 else: pos
+    val track_col = if is_on: th.base.accent else: th.track_bg
+    eng.draw_rounded_rect(x.to_i32(), y.to_i32(), tw.to_i32(), th_h.to_i32(), 12, track_col)
+    eng.draw_rounded_rect_outline(x.to_i32(), y.to_i32(), tw.to_i32(), th_h.to_i32(), 12, th.base.border_outer, 1)
+    val knob_x = x + 3 + ((tw - 24).to_f64() * clamped + 0.5) as i64
+    eng.draw_circle_filled((knob_x + 9).to_i32(), (y + 12).to_i32(), 9, rgb(255, 255, 255))
+    eng.draw_circle((knob_x + 9).to_i32(), (y + 12).to_i32(), 9, rgba(0, 0, 0, 42))
+    studio_draw_multiscript_text(eng, fonts, x + tw + 10, y, th_h, label, th.base.text_primary, 13)
+
+fn ex_draw_dropdown(
+    mut eng: Engine2D,
+    fonts: StudioMultiScriptFonts,
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+    options: [text],
+    selected_idx: i64,
+    is_open: bool,
+    th: ExampleTheme
+):
+    val safe_idx = if selected_idx < 0: 0 elif selected_idx >= options.len(): 0 else: selected_idx
+    val current = if options.len() > 0: options[safe_idx] else: "Select..."
+    val brd = if is_open: th.base.accent else: th.btn_border
+    eng.draw_rounded_rect(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), th.radius_ctrl, th.input_bg)
+    eng.draw_rounded_rect_outline(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), th.radius_ctrl, brd, 1)
+    studio_draw_multiscript_text(eng, fonts, x + 12, y, h, current, th.base.text_primary, 13)
+    val ax = (x + w - 18).to_i32()
+    val ay = (y + h / 2 - 2).to_i32()
+    eng.draw_triangle_filled(ax - 5, ay, ax + 5, ay, ax, ay + 6, th.base.text_secondary)
+    if is_open and options.len() > 0:
+        val item_h: i64 = 26
+        val menu_y = y + h + 4
+        val menu_h = item_h * options.len() + 8
+        ex_draw_shadow(eng, x, menu_y, w, menu_h, th.radius_ctrl, th)
+        eng.draw_rounded_rect(x.to_i32(), menu_y.to_i32(), w.to_i32(), menu_h.to_i32(), th.radius_ctrl, th.base.content_well)
+        eng.draw_rounded_rect_outline(x.to_i32(), menu_y.to_i32(), w.to_i32(), menu_h.to_i32(), th.radius_ctrl, th.base.border_outer, 1)
+        var oi: i64 = 0
+        while oi < options.len():
+            val ry = menu_y + 4 + oi * item_h
+            if oi == safe_idx:
+                eng.draw_rounded_rect((x + 4).to_i32(), ry.to_i32(), (w - 8).to_i32(), item_h.to_i32(), 6, th.selected_row)
+            studio_draw_multiscript_text(eng, fonts, x + 12, ry, item_h, options[oi], th.base.text_primary, 12)
+            oi = oi + 1
+
+fn ex_draw_progress(mut eng: Engine2D, fonts: StudioMultiScriptFonts, x: i64, y: i64, w: i64, pct: i64, th: ExampleTheme):
+    val clamped = if pct < 0: 0 elif pct > 100: 100 else: pct
+    val bar_h: i64 = 10
+    val bar_w = if w > 54: w - 48 else: w
+    eng.draw_rounded_rect(x.to_i32(), (y + 4).to_i32(), bar_w.to_i32(), bar_h.to_i32(), 5, th.track_bg)
+    val fill_w = (bar_w * clamped) / 100
+    if fill_w > 0:
+        eng.draw_rounded_rect(x.to_i32(), (y + 4).to_i32(), fill_w.to_i32(), bar_h.to_i32(), 5, th.base.accent)
+    studio_draw_multiscript_text(eng, fonts, x + bar_w + 10, y, 18, "{clamped}%", th.base.text_primary, 12)
+
+fn ex_draw_tabs(mut eng: Engine2D, fonts: StudioMultiScriptFonts, x: i64, y: i64, w: i64, items: [text], active_idx: i64, th: ExampleTheme):
+    val tab_h: i64 = 30
+    ex_draw_divider(eng, x, y + tab_h, w, th)
+    var tx = x
+    var i: i64 = 0
+    while i < items.len():
+        val tw = studio_multiscript_text_width_px(items[i], fonts, 13) + 22
+        val is_act = i == active_idx
+        val fg = if is_act: th.base.accent_fg else: th.base.text_secondary
+        studio_draw_multiscript_text_centered(eng, fonts, tx, y, tw, tab_h, items[i], fg, 13)
+        if is_act:
+            eng.draw_rect_filled((tx + 6).to_i32(), (y + tab_h - 2).to_i32(), (tw - 12).to_i32(), 2, th.base.accent)
+        tx = tx + tw + 4
+        i = i + 1
+
+fn ex_draw_segmented(mut eng: Engine2D, fonts: StudioMultiScriptFonts, x: i64, y: i64, w: i64, h: i64, items: [text], active_idx: i64, th: ExampleTheme):
+    if items.len() == 0:
+        return
+    eng.draw_rounded_rect(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), th.radius_pill, th.track_bg)
+    eng.draw_rounded_rect_outline(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), th.radius_pill, th.base.border_outer, 1)
+    val seg_w = (w - 6) / items.len()
+    var i: i64 = 0
+    while i < items.len():
+        val sx = x + 3 + i * seg_w
+        val is_act = i == active_idx
+        if is_act:
+            eng.draw_rounded_rect(sx.to_i32(), (y + 3).to_i32(), seg_w.to_i32(), (h - 6).to_i32(), th.radius_ctrl, th.base.content_well)
+            eng.draw_rounded_rect_outline(sx.to_i32(), (y + 3).to_i32(), seg_w.to_i32(), (h - 6).to_i32(), th.radius_ctrl, th.base.border_outer, 1)
+        val fg = if is_act: th.base.text_primary else: th.base.text_secondary
+        studio_draw_multiscript_text_centered(eng, fonts, sx, y, seg_w, h, items[i], fg, 12)
+        i = i + 1
+
+fn ex_draw_selection_pill(mut eng: Engine2D, fonts: StudioMultiScriptFonts, x: i64, y: i64, h: i64, label: text, selected: bool, th: ExampleTheme) -> i64:
+    val pw = studio_multiscript_text_width_px(label, fonts, 12) + 24
+    val bg = if selected: th.base.accent else: th.btn_neutral
+    val brd = if selected: th.base.accent else: th.btn_border
+    val fg = if selected: th.base.accent_text else: th.base.text_primary
+    val rad = (h / 2).to_i32()
+    eng.draw_rounded_rect(x.to_i32(), y.to_i32(), pw.to_i32(), h.to_i32(), rad, bg)
+    eng.draw_rounded_rect_outline(x.to_i32(), y.to_i32(), pw.to_i32(), h.to_i32(), rad, brd, 1)
+    studio_draw_multiscript_text_centered(eng, fonts, x, y, pw, h, label, fg, 12)
+    pw
+
+fn ex_draw_status_chip(mut eng: Engine2D, fonts: StudioMultiScriptFonts, x: i64, y: i64, label: text, tone: text, th: ExampleTheme) -> i64:
+    val ch: i64 = 22
+    val cw = studio_multiscript_text_width_px(label, fonts, 11) + 20
+    var bg = th.info_bg
+    var fg = th.info_fg
+    if tone == "ok":
+        bg = th.ok_bg
+        fg = th.ok_fg
+    elif tone == "warn":
+        bg = th.warn_bg
+        fg = th.warn_fg
+    elif tone == "danger":
+        bg = th.danger_bg
+        fg = th.danger_fg
+    elif tone == "neutral":
+        bg = th.btn_neutral
+        fg = th.base.text_secondary
+    eng.draw_rounded_rect(x.to_i32(), y.to_i32(), cw.to_i32(), ch.to_i32(), 11, bg)
+    studio_draw_multiscript_text_centered(eng, fonts, x, y, cw, ch, label, fg, 11)
+    cw
+
+fn ex_draw_search_bar(mut eng: Engine2D, fonts: StudioMultiScriptFonts, x: i64, y: i64, w: i64, h: i64, state: StudioTextFieldState, th: ExampleTheme):
+    val rad = (h / 2).to_i32()
+    val brd = if state.focused: th.base.accent else: th.btn_border
+    val thick: i32 = if state.focused: 2 else: 1
+    eng.draw_rounded_rect(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), rad, th.input_bg)
+    eng.draw_rounded_rect_outline(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), rad, brd, thick)
+    draw_studio_action_icon(eng, "search", x + 10, y + (h - 16) / 2, 16, th.base.text_secondary)
+    val shown = if state.text != "": state.text else: state.placeholder
+    val col = if state.text != "": th.base.text_primary else: th.base.text_secondary
+    val elided = studio_elide_multiscript_text(shown, fonts, 12, w - 42)
+    studio_draw_multiscript_text(eng, fonts, x + 32, y, h, elided, col, 12)
+
+fn ex_draw_textarea(mut eng: Engine2D, fonts: StudioMultiScriptFonts, x: i64, y: i64, w: i64, h: i64, lines: [text], th: ExampleTheme):
+    eng.draw_rounded_rect(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), th.radius_ctrl, th.input_bg)
+    eng.draw_rounded_rect_outline(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), th.radius_ctrl, th.btn_border, 1)
+    eng.set_clip((x + 8).to_i32(), (y + 6).to_i32(), (w - 16).to_i32(), (h - 12).to_i32())
+    var li: i64 = 0
+    while li < lines.len():
+        val ly = y + 8 + li * 20
+        studio_draw_multiscript_text(eng, fonts, x + 10, ly, 18, lines[li], th.base.text_primary, 12)
+        li = li + 1
+    eng.clear_clip()
+
+fn ex_draw_tooltip(mut eng: Engine2D, fonts: StudioMultiScriptFonts, x: i64, y: i64, txt: text, th: ExampleTheme):
+    val tw = studio_multiscript_text_width_px(txt, fonts, 11) + 20
+    val th_h: i64 = 26
+    ex_draw_shadow(eng, x, y, tw, th_h, 7, th)
+    eng.draw_rounded_rect(x.to_i32(), y.to_i32(), tw.to_i32(), th_h.to_i32(), 7, th.base.content_card)
+    eng.draw_rounded_rect_outline(x.to_i32(), y.to_i32(), tw.to_i32(), th_h.to_i32(), 7, th.base.border_outer, 1)
+    eng.draw_triangle_filled((x + 14).to_i32(), (y + th_h).to_i32(), (x + 26).to_i32(), (y + th_h).to_i32(), (x + 20).to_i32(), (y + th_h + 6).to_i32(), th.base.content_card)
+    studio_draw_multiscript_text_centered(eng, fonts, x, y, tw, th_h, txt, th.base.text_primary, 11)
+
+fn ex_draw_theme_switcher(mut eng: Engine2D, fonts: StudioMultiScriptFonts, x: i64, y: i64, th: ExampleTheme) -> i64:
+    val labels = ["1 Liquid L", "2 Liquid D", "3 Aqua L", "4 Aqua D"]
+    val active_idx = theme_index_for_id(th.id)
+    var cx = x
+    var i: i64 = 0
+    while i < 4:
+        val pw = ex_draw_selection_pill(eng, fonts, cx, y, 26, labels[i], i == active_idx, th)
+        cx = cx + pw + 6
+        i = i + 1
+    cx - x
+
+fn ex_hit_theme_switcher(px: i64, py: i64, fonts: StudioMultiScriptFonts, x: i64, y: i64) -> i64:
+    val labels = ["1 Liquid L", "2 Liquid D", "3 Aqua L", "4 Aqua D"]
+    var cx = x
+    var i: i64 = 0
+    while i < 4:
+        val pw = studio_multiscript_text_width_px(labels[i], fonts, 12) + 24
+        if point_in_rect(px, py, cx, y, pw, 26):
+            return i
+        cx = cx + pw + 6
+        i = i + 1
+    -1
+
+fn ex_draw_provenance_chip(mut eng: Engine2D, fonts: StudioMultiScriptFonts, right_x: i64, y: i64, resolved_backend: text, th: ExampleTheme):
+    val chip = "backend: " + backend_display_chip(resolved_backend)
+    val cw = studio_multiscript_text_width_px(chip, fonts, 11) + 20
+    ex_draw_status_chip(eng, fonts, right_x - cw, y, chip, "info", th)
+
+# ============================================================================
+# Shared Section View: ALL 20 Control WidgetKinds
+# ============================================================================
+
+fn ex_draw_controls_view(
+    mut eng: Engine2D,
+    fonts: StudioMultiScriptFonts,
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+    st: ControlsState,
+    th: ExampleTheme
+):
+    val gap: i64 = 16
+    val col_w = (w - gap) / 2
+    val c1x = x
+    val c2x = x + col_w + gap
+
+    # ---- Left Column Card: Typography, Buttons, Inputs ----
+    ex_draw_panel(eng, c1x, y, col_w, h, th, true)
+    var ly = y + 14
+    val lx = c1x + 16
+    val lw = col_w - 32
+
+    # Heading / Label / Text
+    ex_draw_heading(eng, fonts, lx, ly, 24, "Heading: Pure-Simple Controls", th, 18)
+    ly = ly + 26
+    ex_draw_label(eng, fonts, lx, ly, 16, "LABEL: WCAG AAA >= 7.0:1 / opaque content well (0px blur)", th)
+    ly = ly + 18
+    ex_draw_text(eng, fonts, lx, ly, 18, "Text: Neutral glass controls with accent strictly on primary CTAs.", th)
+    ly = ly + 26
+    ex_draw_divider(eng, lx, ly, lw, th)
+    ly = ly + 12
+
+    # Button (default / primary / secondary / danger / disabled)
+    ex_draw_label(eng, fonts, lx, ly, 16, "BUTTON (default / primary / secondary / danger / disabled)", th)
+    ly = ly + 20
+    var bx = lx
+    val bw: i64 = if lw >= 430: 78 else: (lw - 24) / 5
+    ex_draw_button(eng, fonts, bx, ly, bw, 30, "Default", "default", th)
+    bx = bx + bw + 6
+    ex_draw_button(eng, fonts, bx, ly, bw, 30, "Primary", "primary", th)
+    bx = bx + bw + 6
+    ex_draw_button(eng, fonts, bx, ly, bw, 30, "Second", "secondary", th)
+    bx = bx + bw + 6
+    ex_draw_button(eng, fonts, bx, ly, bw, 30, "Danger", "danger", th)
+    bx = bx + bw + 6
+    ex_draw_button(eng, fonts, bx, ly, bw, 30, "Disabled", "disabled", th)
+    ly = ly + 42
+
+    # Input & Textfield (StudioTextFieldState)
+    ex_draw_label(eng, fonts, lx, ly, 16, "INPUT & TEXTFIELD (click to focus & type)", th)
+    ly = ly + 20
+    val half_w = (lw - 10) / 2
+    studio_draw_text_field_fast(
+        eng, fonts, lx, ly, half_w, 32, st.input_field, th.is_liquid,
+        th.input_bg, th.btn_border, th.base.accent, th.base.text_primary, th.base.text_secondary, 12
+    )
+    var ro_state = StudioTextFieldState.create("simple@studio.local", "Email...")
+    studio_draw_text_field_fast(
+        eng, fonts, lx + half_w + 10, ly, half_w, 32, ro_state, th.is_liquid,
+        th.input_bg, th.btn_border, th.base.accent, th.base.text_primary, th.base.text_secondary, 12
+    )
+    ly = ly + 44
+
+    # SearchBar
+    ex_draw_label(eng, fonts, lx, ly, 16, "SEARCH BAR", th)
+    ly = ly + 20
+    ex_draw_search_bar(eng, fonts, lx, ly, lw, 32, st.search_field, th)
+    ly = ly + 44
+
+    # Textarea
+    ex_draw_label(eng, fonts, lx, ly, 16, "TEXTAREA (opaque well)", th)
+    ly = ly + 20
+    val ta_h: i64 = if y + h - ly - 48 > 78: 78 else: 62
+    ex_draw_textarea(eng, fonts, lx, ly, lw, ta_h, st.textarea_lines, th)
+    ly = ly + ta_h + 12
+
+    # Status footer inside left card
+    ex_draw_divider(eng, lx, ly, lw, th)
+    ly = ly + 10
+    ex_draw_label(eng, fonts, lx, ly, 18, "Last action: {st.last_action}  |  Clicks: {st.click_count}", th)
+
+    # ---- Right Column Card: Toggles, Choices, Nav Controls, Chips, Tooltip ----
+    ex_draw_panel(eng, c2x, y, col_w, h, th, true)
+    var ry = y + 14
+    val rx = c2x + 16
+    val rw = col_w - 32
+
+    # Checkbox & RadioButton
+    ex_draw_label(eng, fonts, rx, ry, 16, "CHECKBOX & RADIO BUTTON", th)
+    ry = ry + 22
+    ex_draw_checkbox(eng, fonts, rx, ry, "Auto-save", st.checkbox_a, th)
+    ex_draw_checkbox(eng, fonts, rx + 126, ry, "Spellcheck", st.checkbox_b, th)
+    ry = ry + 30
+    ex_draw_radio(eng, fonts, rx, ry, "Fast", st.radio_idx == 0, th)
+    ex_draw_radio(eng, fonts, rx + 96, ry, "Balanced", st.radio_idx == 1, th)
+    ex_draw_radio(eng, fonts, rx + 206, ry, "Strict", st.radio_idx == 2, th)
+    ry = ry + 30
+
+    # Switch
+    ex_draw_label(eng, fonts, rx, ry, 16, "SWITCH (analytical DHO spring)", th)
+    ry = ry + 20
+    ex_draw_switch(eng, fonts, rx, ry, "GPU Accel", st.switch_anim.current, st.switch_a, th)
+    ex_draw_switch(eng, fonts, rx + 170, ry, "Reduced Motion", if st.reduced_motion: 1.0 else: 0.0, st.reduced_motion, th)
+    ry = ry + 34
+
+    # Progress
+    ex_draw_label(eng, fonts, rx, ry, 16, "PROGRESS (tabular percentage)", th)
+    ry = ry + 20
+    ex_draw_progress(eng, fonts, rx, ry, rw, st.progress_pct, th)
+    ry = ry + 28
+    ex_draw_divider(eng, rx, ry, rw, th)
+    ry = ry + 10
+
+    # Tabs (underline)
+    ex_draw_label(eng, fonts, rx, ry, 16, "TABS", th)
+    ry = ry + 18
+    ex_draw_tabs(eng, fonts, rx, ry, rw, ["General", "Appearance", "Shortcuts"], st.underline_tab_idx, th)
+    ry = ry + 40
+
+    # TabBar (pill tabs via studio_draw_tab_pill)
+    ex_draw_label(eng, fonts, rx, ry, 16, "TAB BAR (Studio pill chrome)", th)
+    ry = ry + 20
+    val tab_w = (rw - 12) / 3
+    val tab_titles = ["index.spl", "theme.sdn", "spec.spl"]
+    var ti: i64 = 0
+    while ti < 3:
+        studio_draw_tab_pill(
+            eng, fonts, rx + ti * (tab_w + 6), ry, tab_w, 30,
+            th.is_liquid, th.is_light, ti == st.pill_tab_idx, false, false,
+            tab_titles[ti], th.base.content_well, th.btn_neutral, th.btn_hover,
+            th.base.border_outer, th.base.accent, th.base.text_primary, th.base.text_secondary
+        )
+        ti = ti + 1
+    ry = ry + 40
+
+    # SegmentedControl
+    ex_draw_label(eng, fonts, rx, ry, 16, "SEGMENTED CONTROL", th)
+    ry = ry + 20
+    ex_draw_segmented(eng, fonts, rx, ry, rw, 30, ["Day", "Week", "Month", "Year"], st.segmented_idx, th)
+    ry = ry + 40
+
+    # SelectionPill & StatusChip
+    ex_draw_label(eng, fonts, rx, ry, 16, "SELECTION PILL & STATUS CHIP", th)
+    ry = ry + 20
+    var px = rx
+    val pills = ["All", "UI", "GPU", "Tests"]
+    var pi: i64 = 0
+    while pi < pills.len():
+        px = px + ex_draw_selection_pill(eng, fonts, px, ry, 24, pills[pi], pi == st.selected_pill_idx, th) + 6
+        pi = pi + 1
+    ry = ry + 32
+    var sx = rx
+    sx = sx + ex_draw_status_chip(eng, fonts, sx, ry, "PASS", "ok", th) + 6
+    sx = sx + ex_draw_status_chip(eng, fonts, sx, ry, "INFO", "info", th) + 6
+    sx = sx + ex_draw_status_chip(eng, fonts, sx, ry, "WARN", "warn", th) + 6
+    sx = sx + ex_draw_status_chip(eng, fonts, sx, ry, "ERR", "danger", th) + 6
+    ex_draw_status_chip(eng, fonts, sx, ry, "IDLE", "neutral", th)
+    ry = ry + 32
+
+    # Dropdown + Tooltip (draw dropdown last so open menu paints on top)
+    val dd_w = if rw > 220: rw - 170 else: rw
+    ex_draw_label(eng, fonts, rx, ry, 16, "DROPDOWN & TOOLTIP", th)
+    ry = ry + 20
+    if st.show_tooltip and rw > 220:
+        ex_draw_tooltip(eng, fonts, rx + dd_w + 14, ry + 1, "WCAG AAA hint", th)
+    ex_draw_dropdown(eng, fonts, rx, ry, dd_w, 30, ["Liquid Glass", "Aqua Satin", "Auto Lane"], st.dropdown_idx, st.dropdown_open, th)
+
+fn ex_handle_controls_click(
+    mut st: ControlsState,
+    fonts: StudioMultiScriptFonts,
+    px: i64,
+    py: i64,
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64
+) -> bool:
+    val gap: i64 = 16
+    val col_w = (w - gap) / 2
+    val c1x = x
+    val c2x = x + col_w + gap
+    val lx = c1x + 16
+    val lw = col_w - 32
+    val rx = c2x + 16
+    val rw = col_w - 32
+
+    # Left column button row (y + 116)
+    val btn_y = y + 14 + 26 + 18 + 26 + 12 + 20
+    val bw: i64 = if lw >= 430: 78 else: (lw - 24) / 5
+    if point_in_rect(px, py, lx, btn_y, bw * 4 + 18, 30):
+        st.click_count = st.click_count + 1
+        st.progress_pct = (st.progress_pct + 12) % 101
+        val bidx = (px - lx) / (bw + 6)
+        if bidx == 0:
+            st.last_action = "Clicked Default"
+        elif bidx == 1:
+            st.last_action = "Clicked Primary CTA"
+        elif bidx == 2:
+            st.last_action = "Clicked Secondary"
+        else:
+            st.last_action = "Clicked Danger"
+        return true
+
+    # Input & SearchBar focus
+    val inp_y = btn_y + 42 + 20
+    val half_w = (lw - 10) / 2
+    val srch_y = inp_y + 44 + 20
+    if point_in_rect(px, py, lx, inp_y, half_w, 32):
+        st.input_field.focused = true
+        st.search_field.focused = false
+        st.last_action = "Focused Textfield"
+        return true
+    if point_in_rect(px, py, lx, srch_y, lw, 32):
+        st.input_field.focused = false
+        st.search_field.focused = true
+        st.last_action = "Focused SearchBar"
+        return true
+    st.input_field.focused = false
+    st.search_field.focused = false
+
+    # Right column toggles
+    val cb_y = y + 14 + 22
+    if point_in_rect(px, py, rx, cb_y, 118, 22):
+        st.checkbox_a = not st.checkbox_a
+        st.last_action = "Toggled Auto-save"
+        return true
+    if point_in_rect(px, py, rx + 126, cb_y, 128, 22):
+        st.checkbox_b = not st.checkbox_b
+        st.last_action = "Toggled Spellcheck"
+        return true
+
+    val rad_y = cb_y + 30
+    if point_in_rect(px, py, rx, rad_y, 88, 22):
+        st.radio_idx = 0
+        st.last_action = "Radio: Fast"
+        return true
+    if point_in_rect(px, py, rx + 96, rad_y, 104, 22):
+        st.radio_idx = 1
+        st.last_action = "Radio: Balanced"
+        return true
+    if point_in_rect(px, py, rx + 206, rad_y, 90, 22):
+        st.radio_idx = 2
+        st.last_action = "Radio: Strict"
+        return true
+
+    val sw_y = rad_y + 30 + 20
+    if point_in_rect(px, py, rx, sw_y, 150, 26):
+        st.toggle_switch_a()
+        return true
+    if point_in_rect(px, py, rx + 170, sw_y, 180, 26):
+        st.reduced_motion = not st.reduced_motion
+        st.last_action = "Toggled Reduced Motion"
+        return true
+
+    # Underline tabs
+    val tab_y = sw_y + 34 + 20 + 28 + 10 + 18
+    if point_in_rect(px, py, rx, tab_y, rw, 30):
+        var utx = rx
+        val ut_items = ["General", "Appearance", "Shortcuts"]
+        var ui: i64 = 0
+        while ui < ut_items.len():
+            val utw = studio_multiscript_text_width_px(ut_items[ui], fonts, 13) + 22
+            if point_in_rect(px, py, utx, tab_y, utw, 30):
+                st.underline_tab_idx = ui
+                st.last_action = "Tab: {ut_items[ui]}"
+                return true
+            utx = utx + utw + 4
+            ui = ui + 1
+
+    # Segmented control
+    val pill_tab_y = tab_y + 40 + 20
+    val seg_y = pill_tab_y + 40 + 20
+    if point_in_rect(px, py, rx, seg_y, rw, 30):
+        val seg_w = (rw - 6) / 4
+        var si = (px - rx - 3) / seg_w
+        if si < 0: si = 0
+        if si > 3: si = 3
+        st.segmented_idx = si
+        st.last_action = "Segmented #{si + 1}"
+        return true
+
+    # TabBar pills
+    if point_in_rect(px, py, rx, pill_tab_y, rw, 30):
+        val tab_w = (rw - 12) / 3
+        var ti = (px - rx) / (tab_w + 6)
+        if ti < 0: ti = 0
+        if ti > 2: ti = 2
+        st.pill_tab_idx = ti
+        st.last_action = "TabBar #{ti + 1}"
+        return true
+
+    # Selection pills
+    val sel_y = seg_y + 40 + 20
+    var spx = rx
+    val pills = ["All", "UI", "GPU", "Tests"]
+    var pi: i64 = 0
+    while pi < pills.len():
+        val pw = studio_multiscript_text_width_px(pills[pi], fonts, 12) + 24
+        if point_in_rect(px, py, spx, sel_y, pw, 24):
+            st.selected_pill_idx = pi
+            st.last_action = "Pill: {pills[pi]}"
+            return true
+        spx = spx + pw + 6
+        pi = pi + 1
+
+    # Dropdown toggle
+    val dd_y = sel_y + 32 + 32 + 20
+    val dd_w = if rw > 220: rw - 170 else: rw
+    if point_in_rect(px, py, rx, dd_y, dd_w, 30):
+        st.dropdown_open = not st.dropdown_open
+        st.last_action = if st.dropdown_open: "Dropdown opened" else: "Dropdown closed"
+        return true
+    if st.dropdown_open and point_in_rect(px, py, rx, dd_y + 34, dd_w, 86):
+        var oi = (py - (dd_y + 38)) / 26
+        if oi < 0: oi = 0
+        if oi > 2: oi = 2
+        st.dropdown_idx = oi
+        st.dropdown_open = false
+        st.last_action = "Dropdown option #{oi + 1}"
+        return true
+    st.dropdown_open = false
+    false
+
+# ============================================================================
+# Live GuiRenderer Window Loop Helper
+# ============================================================================
+
+fn gui_engine_for_backend(requested: text) -> text:
+    val b = requested.trim().lower()
+    if b == "metal":
+        return "metal"
+    if b == "cpu" or b == "software" or b == "cpu_simd":
+        return "winit"
+    "auto"
+
+fn open_live_window(title: text, width: i32, height: i32, requested_backend: text) -> GuiRenderer?:
+    val gui_flag = env_get("SIMPLE_GUI")
+    if gui_flag != "1":
+        print "[pure_simple_examples] Hint: set SIMPLE_GUI=1 to open a live native window (or use --headless --capture=<png>)"
+    val engine_name = gui_engine_for_backend(requested_backend)
+    GuiRenderer.create(engine_name, width, height, title)
+
+export DEFAULT_THEME_ID, ALL_THEME_IDS
+export ExampleConfig, BackendProvenance, ExampleEngineSession, ExampleTheme, ControlsState
+export normalize_theme_id, theme_id_for_index, theme_index_for_id, theme_short_label
+export parse_backend_option, backend_display_chip, parse_example_args, load_example_config, print_example_usage
+export example_theme_for_id, example_fonts
+export create_example_engine, print_backend_provenance, readback_with_provenance, save_readback_png, join_path
+export point_in_rect, ex_draw_shadow, ex_draw_app_canvas_bg, ex_draw_window_capsules
+export ex_draw_panel, ex_draw_card, ex_draw_heading, ex_draw_label, ex_draw_text
+export ex_draw_divider, ex_draw_vdivider, ex_draw_button, ex_draw_checkbox, ex_draw_radio
+export ex_draw_switch, ex_draw_dropdown, ex_draw_progress, ex_draw_tabs, ex_draw_segmented
+export ex_draw_selection_pill, ex_draw_status_chip, ex_draw_search_bar, ex_draw_textarea
+export ex_draw_tooltip, ex_draw_theme_switcher, ex_hit_theme_switcher, ex_draw_provenance_chip
+export ex_draw_controls_view, ex_handle_controls_click
+export gui_engine_for_backend, open_live_window
