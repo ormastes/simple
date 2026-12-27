@@ -1,0 +1,70 @@
+# @cover src/compiler_rust/compiler/src/interpreter_call/core/function_exec.rs
+# @cover src/compiler_rust/compiler/src/interpreter/node_exec.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention: by-value list reassignment boundary, repeated calls, and `[u8]` truncation
+
+Complements `test/01_unit/bugs/seed_list_parameter_assigned_spec.spl` for
+`seed_interp_assigned_list_parameter_reaches_caller_2026-12-24`. Verifies:
+- a push before reassigning a non-`mut` list parameter reaches the caller while
+  the reassignment and any push after it stay local,
+- repeated calls with the same non-`mut` list start from the original list,
+- a `mut` list parameter replacement reaches the caller,
+- `push` and `set` on a named `[u8]` parameter convert wide integers to `u8`
+  and preserve packed byte-list semantics across interpreter and JIT.
+"""
+use std.spec.{describe, it, expect}
+use std.spec.engine_probe.{simple_binary}
+use std.io_runtime.{dir_create_all, file_write, process_run}
+use app.io.sysinfo_ops.{getpid}
+
+val PROBE_SRC = r"""
+fn push_then_reassign(a: [i64]) -> i64:
+    a.push(9)
+    a = a + [7]
+    a.push(8)
+    a.len()
+
+fn reassign_only(a: [i64]) -> i64:
+    a = a + [100]
+    a.len()
+
+fn replace_mut(mut a: [i64]):
+    a = [42, 43]
+
+fn byte_ops(dst: [u8]) -> [u8]:
+    dst.push(300)
+    dst.set(0, 260)
+    dst
+
+fn main():
+    var xs: [i64] = [1]
+    val r1 = push_then_reassign(xs)
+    print("boundary:" + xs.len().to_text() + ":" + xs[1].to_text() + ":ret=" + r1.to_text())
+
+    var ys: [i64] = [10, 20]
+    val c1 = reassign_only(ys)
+    val c2 = reassign_only(ys)
+    print("repeat:" + ys.len().to_text() + ":" + c1.to_text() + ":" + c2.to_text())
+
+    var ms: [i64] = [1]
+    replace_mut(ms)
+    print("mut:" + ms.len().to_text() + ":" + ms[0].to_text() + ":" + ms[1].to_text())
+
+    var bs: [u8] = [1]
+    val br = byte_ops(bs)
+    print("bytes:" + bs[0].to_text() + ":" + bs[1].to_text() + ":" + br[0].to_text() + ":" + br[1].to_text())
+"""
+
+val EXPECTED = "boundary:2:9:ret=4\nrepeat:2:3:3\nmut:2:42:43\nbytes:4:44:4:44"
+
+describe "list parameter reassignment boundary and byte conversion prevention":
+    for mode in ["interpreter", "jit"]:
+        it "matches expected semantics in " + mode:
+            val dir = "build/tmp/seed_list_param_prev_" + mode + "_" + getpid().to_text()
+            expect(dir_create_all(dir)).to_equal(true)
+            val src = dir + "/probe.spl"
+            expect(file_write(src, PROBE_SRC)).to_equal(true)
+            val (out, err, code) = process_run("env", ["SIMPLE_EXECUTION_MODE=" + mode, simple_binary(), "run", src])
+            expect(code).to_equal(0)
+            expect(out.replace("\r\n", "\n").trim()).to_equal(EXPECTED)
