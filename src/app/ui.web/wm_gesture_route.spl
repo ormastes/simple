@@ -7,6 +7,8 @@
 #   pointer_move | pointer_up  x, y and buttons (raw MouseEvent.buttons)
 #   snap_preview | snap_apply  window_id_hint, source, zone (snap layout menu);
 #                              snap_apply also carries the painted rect
+#   arrange_apply              window_id_hint (active window), source, zone/arrange_mode
+#                              (tile_grid | cascade | focus_left | center_stage)
 # Every payload carries the desktop size as width, height, and `gesture`, the
 # client's number for the held gesture (0 for none), echoed in the reply.
 #
@@ -17,7 +19,7 @@
 
 use app.ui.web.wm_bridge.{WmBridge}
 use common.ui.window_scene.{SharedWmRect}
-use common.ui.wm_gesture.{WmGestureState, WmGestureStep, wm_gesture_idle, wm_gesture_begin, wm_gesture_drag_rect, wm_gesture_step, wm_gesture_readout, wm_snap_zone_rect, wm_snap_zone_label, wm_snap_zone_hint}
+use common.ui.wm_gesture.{WmGestureState, WmGestureStep, wm_gesture_idle, wm_gesture_begin, wm_gesture_drag_rect, wm_gesture_step, wm_gesture_readout, wm_snap_zone_rect, wm_snap_zone_label, wm_snap_zone_hint, wm_arrange_mode_valid, wm_arrange_rect_for_index}
 
 # One parsed `window_gesture` payload. Text fields are the JSON string bodies as
 # received (still escaped), so they can be echoed into reply JSON unchanged.
@@ -46,6 +48,7 @@ struct WmGestureReply:
     payload: text      # window_geometry payload; "" when there is nothing to paint
     error: text        # "" | "BAD_REQUEST" (unusable sizes) | "CAP_DENIED" (unknown window or refused commit)
     committed: bool    # session geometry changed
+    extra_payloads: [text] = []  # additional window_geometry payloads for multi-window actions (arrange_apply)
 
 fn _gesture_payload(phase: text, gesture: i32, state: WmGestureState, rect: SharedWmRect, changed: bool, zone: text, snap_rect: SharedWmRect) -> text:
     val head = "\"phase\":\"{phase}\",\"kind\":\"{state.kind}\",\"gesture\":{gesture},\"window_id_hint\":\"{state.surface_id}\",\"direction\":\"{state.direction}\",\"changed\":{changed}"
@@ -252,4 +255,57 @@ pub fn wm_gesture_handle_event(bridge: WmBridge, mut lane: WmGestureLane, event:
         if replaces:
             lane.state = wm_gesture_idle()
         return _gesture_commit(bridge, answered, state, rect, zone, rect)
+
+    if kind == "arrange_apply":
+        val mode = event.zone
+        if not wm_arrange_mode_valid(mode):
+            return WmGestureReply(payload: "", error: "", committed: false)
+        val active_state = wm_gesture_begin("arrange", window_id, event.source, "", 0, 0, origin)
+        if not sized:
+            return _gesture_cancel(0, active_state, none, false, "BAD_REQUEST", false)
+        var ordered_ids: [text] = []
+        val active_surface = if surface_id != "": surface_id else: bridge.session.active_surface()
+        for binding in bridge.session.window_surfaces.bindings:
+            val sid = binding.surface_id
+            if bridge.session.get_surface(sid).is_some() and _gesture_prop(bridge, sid, "minimized") != "true":
+                if sid == active_surface:
+                    ordered_ids.push(binding.window_id)
+        for binding in bridge.session.window_surfaces.bindings:
+            val sid = binding.surface_id
+            if bridge.session.get_surface(sid).is_some() and _gesture_prop(bridge, sid, "minimized") != "true":
+                if sid != active_surface:
+                    ordered_ids.push(binding.window_id)
+        val count = ordered_ids.len() as i32
+        if count == 0:
+            return WmGestureReply(payload: "", error: "", committed: false)
+        var first_payload = ""
+        var extra_payloads: [text] = []
+        var any_committed = false
+        var first_error = ""
+        var idx: i32 = 0
+        while idx < count:
+            val wid = ordered_ids[idx]
+            val sid = _gesture_surface_id(bridge, wid)
+            val cur_rect = _gesture_window_rect(bridge, sid, none)
+            val target_rect = wm_arrange_rect_for_index(idx, count, mode, desktop_w, desktop_h)
+            val win_state = wm_gesture_begin("arrange", wid, event.source, "", 0, 0, cur_rect)
+            val replaces = lane.state.active and _gesture_surface_id(bridge, lane.state.surface_id) == sid
+            val answered = if replaces: gesture else: 0
+            if replaces:
+                lane.state = wm_gesture_idle()
+            val committed = _gesture_commit(bridge, answered, win_state, target_rect, "", none)
+            if committed.committed:
+                any_committed = true
+                if _gesture_is_maximized(bridge, sid):
+                    _gesture_set_prop(bridge, sid, "maximized", "false")
+                _gesture_clear_restore_rect(bridge, sid)
+            if committed.error != "" and first_error == "":
+                first_error = committed.error
+            if committed.payload != "":
+                if first_payload == "":
+                    first_payload = committed.payload
+                else:
+                    extra_payloads.push(committed.payload)
+            idx = idx + 1
+        return WmGestureReply(payload: first_payload, error: first_error, committed: any_committed, extra_payloads: extra_payloads)
     WmGestureReply(payload: "", error: "", committed: false)

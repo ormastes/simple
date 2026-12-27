@@ -1,0 +1,101 @@
+# @cover src/compiler/00.common/build_mode_resolver.spl 80%
+# @cover src/compiler/70.backend/backend/static_backend_registry.spl 80%
+# @cover src/compiler/70.backend/backend/static_backend_cranelift_port.spl 80%
+# @tag: unit, compiler, driver, cranelift
+#
+# Prevention spec for native_build_accepts_cranelift_from_runtime_bundle_not_compiler_2026-12-24:
+# 1. The running compiler probes its own Cranelift runtime bridge via the
+#    non-trapping sentinel handle (-1129464142) on spl_cranelift_aot_opt_level_v2.
+#    Real Cranelift returns -1 (available=true); core-c-bootstrap stub returns -2
+#    (available=false) while continuing to trap on real/zero handles.
+# 2. --runtime-bundle core-c-bootstrap never qualifies Cranelift when the
+#    running compiler lacks it.
+# 3. A compiler whose probe returns true accepts --backend cranelift without
+#    needing --runtime-bundle core-c-bootstrap.
+
+use std.spec.*
+use std.nogc_sync_mut.sffi.codegen.{cranelift_runtime_available_v1}
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use compiler.common.build_mode_resolver.{
+    BuildModeCapabilityV1,
+    build_mode_capability_with_bootstrap_args_v1,
+    build_mode_resolve_with_cap_from_args_v1
+}
+use compiler.backend.backend.backend_types.{BackendKind}
+use compiler.backend.codegen_types.{CodegenOutputKind}
+use compiler.backend.static_backend_registry.{
+    BackendLinkClass,
+    install_k1_static_backend_table_v1,
+    k1_cranelift_runtime_available_v1,
+    static_backend_entry_v1
+}
+use compiler.backend.backend_port.{backend_plugin_from_port_v1}
+use compiler.backend.static_backend_cranelift_port.{cranelift_backend_port_v1}
+use compiler.backend.static_backend_interpreter_port.{interpreter_backend_port_v1}
+use compiler.backend.static_backend_llvm_port.{llvm_backend_port_v1}
+use compiler.backend.linker.mold.{probe_build_mode_capability_v1}
+
+describe "Cranelift capability comes from probing the running compiler":
+    it "probes real Cranelift bridge without trapping on the seed runtime":
+        step("Query cranelift_runtime_available_v1 and cranelift_backend_port_v1 directly")
+        val avail = unsafe(capabilities: [ffi, raw_ptr]):
+            cranelift_runtime_available_v1()
+        expect(avail).to_equal(true)
+        val plugin = backend_plugin_from_port_v1(cranelift_backend_port_v1())
+        expect(plugin.supports("runtime-available")).to_equal(true)
+        expect(plugin.supports("emit-object")).to_equal(true)
+
+    it "reports false before K1 admission and true after admitting llvm-cranelift":
+        step("Verify k1_cranelift_runtime_available_v1 and probe_build_mode_capability_v1 follow installed K1 table")
+        expect(k1_cranelift_runtime_available_v1()).to_equal(false)
+        val before_cap = probe_build_mode_capability_v1("x86_64-unknown-linux-gnu")
+        expect(before_cap.cranelift_runtime_available).to_equal("false")
+
+        val installed = install_k1_static_backend_table_v1("llvm-cranelift", [
+            static_backend_entry_v1(BackendKind.Cranelift, BackendLinkClass.KernelLinked, cranelift_backend_port_v1(), CodegenOutputKind.ObjectCode),
+            static_backend_entry_v1(BackendKind.Interpreter, BackendLinkClass.KernelLinked, interpreter_backend_port_v1(), CodegenOutputKind.InterpretedResult),
+            static_backend_entry_v1(BackendKind.Llvm, BackendLinkClass.KernelLinked, llvm_backend_port_v1(), CodegenOutputKind.ObjectCode)
+        ])
+        expect(installed).to_equal(true)
+        expect(k1_cranelift_runtime_available_v1()).to_equal(true)
+        val after_cap = probe_build_mode_capability_v1("x86_64-unknown-linux-gnu")
+        expect(after_cap.cranelift_runtime_available).to_equal("true")
+        expect(after_cap.cranelift_spy_qualified).to_equal("false")
+
+        # Accepting --backend cranelift does not require --runtime-bundle core-c-bootstrap.
+        val plain_args = ["native-build", "--backend", "cranelift", "--entry", "app.spl", "-o", "app"]
+        match build_mode_resolve_with_cap_from_args_v1(plain_args, "", "", "linux", after_cap, "true", "dev", "true"):
+            case Ok(resolved):
+                expect(resolved.backend).to_equal("cranelift")
+                expect(resolved.spy).to_equal("off")
+            case Err(msg):
+                fail("Expected --backend cranelift to succeed without core-c-bootstrap when compiler has Cranelift, got: " + msg)
+
+    it "never lets --runtime-bundle core-c-bootstrap fake Cranelift availability":
+        step("Verify stub-only capability stays rejected even with --runtime-bundle core-c-bootstrap")
+        val stub_cap = BuildModeCapabilityV1.from_probes(
+            "x86_64-unknown-linux-gnu", "linux", "true", "true", "true", "false"
+        )
+        val boot_args = [
+            "native-build", "--backend", "cranelift", "--runtime-bundle", "core-c-bootstrap",
+            "--entry", "app.spl", "-o", "app"
+        ]
+        val checked_cap = build_mode_capability_with_bootstrap_args_v1(stub_cap, boot_args)
+        expect(checked_cap.cranelift_qualified).to_equal("false")
+        expect(checked_cap.cranelift_runtime_available).to_equal("false")
+        match build_mode_resolve_with_cap_from_args_v1(boot_args, "", "", "linux", checked_cap, "true", "dev", "true"):
+            case Ok(_):
+                fail("Expected BUILD-MODE-E-CAPABILITY for stub-only compiler even with --runtime-bundle core-c-bootstrap")
+            case Err(msg):
+                expect(msg).to_contain("BUILD-MODE-E-CAPABILITY")
+
+    it "keeps the C bridge stub probe non-trapping and kernel_llvm free of Cranelift symbols":
+        step("Verify C stub returns -2 on SPL_CRANELIFT_CAPABILITY_PROBE_HANDLE and kernel_llvm does not import Cranelift")
+        val stub_c = file_read("src/runtime/runtime_cranelift_bridge_stub.c") ?? ""
+        expect(stub_c).to_contain("SPL_CRANELIFT_CAPABILITY_PROBE_HANDLE")
+        expect(stub_c).to_contain("return -2;")
+        expect(stub_c).to_contain("rt_trap_unimplemented(\"spl_cranelift_aot_opt_level_v2\")")
+        val k1_llvm = file_read("src/compositions/kernel_llvm/compiler/driver/bootstrap_k1_selected.spl") ?? ""
+        expect(k1_llvm.contains("cranelift_backend_port_v1")).to_equal(false)
+        expect(k1_llvm.contains("use std.nogc_sync_mut.sffi.codegen")).to_equal(false)
+        expect(k1_llvm.contains("use std.sffi.codegen")).to_equal(false)
