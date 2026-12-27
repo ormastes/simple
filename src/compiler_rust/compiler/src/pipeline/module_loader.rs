@@ -950,19 +950,43 @@ fn package_bare_export_definers(module_path: &Path, items: &[Node]) -> Option<Rc
         {
             let mut seen: HashSet<&str> = HashSet::new();
             let mut in_triple_quote = false;
+            let mut in_reexport_braces = false;
+            let mut in_reexport_comma = false;
             for line in source.lines() {
                 let quote_runs = line.matches("\"\"\"").count();
-                let skip = in_triple_quote
-                    || line.starts_with([' ', '\t', '#'])
-                    || line.starts_with("use ")
-                    || line.starts_with("import ");
+                let was_in_triple_quote = in_triple_quote;
                 if quote_runs % 2 == 1 {
                     in_triple_quote = !in_triple_quote;
+                }
+                if was_in_triple_quote {
+                    continue;
+                }
+                let code = line.split('#').next().unwrap_or("");
+                let trimmed = code.trim();
+                let is_reexport_continuation = in_reexport_braces || in_reexport_comma;
+                let starts_reexport = !line.starts_with([' ', '\t', '#'])
+                    && (line.starts_with("export ") || line.starts_with("pub use "));
+                let skip = !is_reexport_continuation
+                    && (line.starts_with([' ', '\t', '#'])
+                        || line.starts_with("use ")
+                        || line.starts_with("import "));
+                if starts_reexport {
+                    if trimmed.contains('{') && !trimmed.contains('}') {
+                        in_reexport_braces = true;
+                    } else if trimmed.ends_with(',') {
+                        in_reexport_comma = true;
+                    }
+                } else if in_reexport_braces {
+                    if trimmed.contains('}') {
+                        in_reexport_braces = false;
+                    }
+                } else if in_reexport_comma {
+                    in_reexport_comma = trimmed.ends_with(',');
                 }
                 if skip {
                     continue;
                 }
-                for word in line.split(|ch: char| !is_simple_ident_char(ch)) {
+                for word in code.split(|ch: char| !is_simple_ident_char(ch)) {
                     if let Some(name) = wanted.get(word) {
                         if seen.insert(name) {
                             candidates.entry(name).or_default().push(index);
@@ -6167,12 +6191,12 @@ fn expr_references_set(expr: &simple_parser::ast::Expr) -> bool {
             expr_references_set(expr) || type_args.iter().any(type_references_set)
         }
         Expr::FString { parts, .. } => parts.iter().any(|p| match p {
-            FStringPart::Expr(e) => expr_references_set(e),
+            FStringPart::Expr(e) | FStringPart::DebugExpr(e) => expr_references_set(e),
             FStringPart::Literal(_) => false,
         }),
         Expr::I18nTemplate { parts, args, .. } => {
             parts.iter().any(|p| match p {
-                FStringPart::Expr(e) => expr_references_set(e),
+                FStringPart::Expr(e) | FStringPart::DebugExpr(e) => expr_references_set(e),
                 FStringPart::Literal(_) => false,
             }) || args.iter().any(|(_, e)| expr_references_set(e))
         }
@@ -8719,5 +8743,49 @@ pub fn top_fn(arg: i64):
             .filter(|attr| attr.name.starts_with(crate::interpreter::FLATTEN_MODULE_OWNER_ATTR_PREFIX))
             .count();
         assert_eq!(owner_attrs, 1, "flattened child function must be tagged with owner once");
+    }
+
+    #[test]
+    fn package_bare_export_definers_finds_multiline_reexports_and_bare_exports() {
+        // Bug: std_init_bare_export_of_reexported_name_unbound_2026-12-22.
+        clear_pipeline_dir_listing_cache();
+        clear_module_source_text_cache();
+        let temp = tempfile::tempdir().unwrap();
+        let pkg = temp.path().join("pkg");
+        fs::create_dir_all(&pkg).unwrap();
+        let init_path = pkg.join("__init__.spl");
+        let sibling_path = pkg.join("facade.spl");
+        fs::write(
+            &init_path,
+            "export sym_a, sym_b, sym_c, sym_d\n",
+        )
+        .unwrap();
+        fs::write(
+            &sibling_path,
+            concat!(
+                "export use inner.a.{\n",
+                "    sym_a,\n",
+                "}\n",
+                "pub use inner.b.{\n",
+                "    sym_b,\n",
+                "}\n",
+                "use inner.c.{sym_c, sym_d}\n",
+                "export sym_c,\n",
+                "    sym_d\n",
+            ),
+        )
+        .unwrap();
+        let init_mod = simple_parser::Parser::new("export sym_a, sym_b, sym_c, sym_d\n")
+            .parse()
+            .unwrap();
+        let definers = package_bare_export_definers(&init_path, &init_mod.items)
+            .expect("package_bare_export_definers should return Some for __init__.spl");
+        for sym in ["sym_a", "sym_b", "sym_c", "sym_d"] {
+            assert_eq!(
+                definers.get(sym),
+                Some(&sibling_path),
+                "symbol {sym} must resolve to sibling facade.spl"
+            );
+        }
     }
 }

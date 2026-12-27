@@ -202,7 +202,9 @@ impl I18nExtractor {
                 let template_vars: Vec<String> = parts
                     .iter()
                     .filter_map(|p| match p {
-                        FStringPart::Expr(Expr::Identifier(id)) => Some(id.clone()),
+                        FStringPart::Expr(Expr::Identifier(id)) | FStringPart::DebugExpr(Expr::Identifier(id)) => {
+                            Some(id.clone())
+                        }
                         _ => None,
                     })
                     .collect();
@@ -212,7 +214,7 @@ impl I18nExtractor {
                     .iter()
                     .map(|p| match p {
                         FStringPart::Literal(s) => s.clone(),
-                        FStringPart::Expr(expr) => {
+                        FStringPart::Expr(expr) | FStringPart::DebugExpr(expr) => {
                             if let Expr::Identifier(id) = expr {
                                 format!("{{{}}}", id)
                             } else {
@@ -290,7 +292,7 @@ impl I18nExtractor {
             Expr::FString { parts, .. } => {
                 for part in parts {
                     match part {
-                        FStringPart::Expr(e) => {
+                        FStringPart::Expr(e) | FStringPart::DebugExpr(e) => {
                             self.visit_expr(e);
                         }
                         _ => {}

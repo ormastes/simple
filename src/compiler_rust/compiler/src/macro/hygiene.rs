@@ -282,6 +282,7 @@ pub(super) fn apply_macro_hygiene_expr(expr: &Expr, ctx: &mut MacroHygieneContex
                 .map(|part| match part {
                     FStringPart::Literal(text) => FStringPart::Literal(text.clone()),
                     FStringPart::Expr(expr) => FStringPart::Expr(apply_macro_hygiene_expr(expr, ctx)),
+                    FStringPart::DebugExpr(expr) => FStringPart::DebugExpr(apply_macro_hygiene_expr(expr, ctx)),
                 })
                 .collect(),
             type_meta: type_meta.clone(),

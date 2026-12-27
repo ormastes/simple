@@ -450,7 +450,7 @@ fn extract_string(expr: &Expr) -> Option<String> {
             for part in parts {
                 match part {
                     crate::ast::FStringPart::Literal(s) => result.push_str(s),
-                    crate::ast::FStringPart::Expr(_) => result.push_str("{...}"),
+                    crate::ast::FStringPart::Expr(_) | crate::ast::FStringPart::DebugExpr(_) => result.push_str("{...}"),
                 }
             }
             Some(result)

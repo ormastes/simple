@@ -1,0 +1,73 @@
+# @jit_spec_entry
+# @cover src/compiler_rust/compiler/src/mir/lower/array_move.rs
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_expr_call.rs
+# @req REQ-SSPEC-UNIT
+"""
+# Reproducer: storing a list into a field of a mut or &mut parameter frees the
+# replaced list in the seed JIT instead of leaking one list per call.
+
+Bug: seed_jit_list_stored_through_parameter_never_frees_old_list_2026-12-25
+"""
+use std.spec.{describe, it, expect}
+
+extern fn rt_heap_live_count_by_kind(kind: i64) -> i64
+
+val HEAP_KIND_ARRAY: i64 = 2
+
+class R:
+    xs: [i64]
+
+fn make_xs(v: i64) -> [i64]:
+    var out: [i64] = []
+    var j = 0
+    while j < 8:
+        out.push(v + j)
+        j = j + 1
+    out
+
+fn by_ref(r: &mut R, ys: [i64]):
+    r.xs = ys
+
+fn by_mut(mut r: R, ys: [i64]):
+    r.xs = ys
+
+fn swap_rs(a: &mut R, b: &mut R):
+    var t = a.xs
+    a.xs = b.xs
+    b.xs = t
+
+fn measure_by_ref() -> (i64, i64, i64):
+    var a = R(xs: make_xs(0))
+    val before = rt_heap_live_count_by_kind(HEAP_KIND_ARRAY)
+    var i = 0
+    while i < 200:
+        by_ref(a, make_xs(i))
+        i = i + 1
+    val delta = rt_heap_live_count_by_kind(HEAP_KIND_ARRAY) - before
+    (a.xs[0], a.xs.len(), delta)
+
+fn measure_by_mut_and_swap() -> (i64, i64, i64):
+    var a = R(xs: make_xs(10))
+    var b = R(xs: make_xs(20))
+    val before = rt_heap_live_count_by_kind(HEAP_KIND_ARRAY)
+    var i = 0
+    while i < 200:
+        by_mut(a, make_xs(i))
+        swap_rs(a, b)
+        swap_rs(a, b)
+        i = i + 1
+    val delta = rt_heap_live_count_by_kind(HEAP_KIND_ARRAY) - before
+    (a.xs[0], b.xs[0], delta)
+
+describe "seed JIT list stored through parameter frees old list reproducer":
+    it "frees replaced lists through &mut parameter without growing live array count":
+        val (first_elem, arr_len, delta) = measure_by_ref()
+        expect(first_elem).to_equal(199)
+        expect(arr_len).to_equal(8)
+        expect(delta <= 4).to_equal(true)
+
+    it "frees replaced lists through mut parameter and swap without growing live array count":
+        val (a0, b0, delta) = measure_by_mut_and_swap()
+        expect(a0).to_equal(199)
+        expect(b0).to_equal(20)
+        expect(delta <= 4).to_equal(true)

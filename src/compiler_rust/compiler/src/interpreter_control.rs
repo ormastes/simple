@@ -3648,7 +3648,9 @@ fn parse_static_string_key(expr: &Expr) -> Option<String> {
             for part in parts {
                 match part {
                     simple_parser::ast::FStringPart::Literal(value) => key.push_str(value),
-                    simple_parser::ast::FStringPart::Expr(_) => return None,
+                    simple_parser::ast::FStringPart::Expr(_) | simple_parser::ast::FStringPart::DebugExpr(_) => {
+                        return None
+                    }
                 }
             }
             Some(key)

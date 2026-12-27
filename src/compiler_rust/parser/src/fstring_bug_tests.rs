@@ -629,4 +629,67 @@ main()
             ])]
         );
     }
+
+    /// Bug: option_debug_format_seed_literal_stage2_renders_2026-12-23.
+    /// `{expr:?}` is Simple's debug interpolation specifier: it must lex as
+    /// `ExprWithFormat(_, "?")` and parse into `FStringPart::DebugExpr` with
+    /// zero `W-STR-BRACE-001` warnings, while Python-style format specs like
+    /// `{x:.2f}` stay literalized with a warning.
+    #[test]
+    fn test_debug_format_spec_question_mark_parses_as_debug_expr_without_warning() {
+        let mut lexer = Lexer::new(r#"val s = "A {a:?} B {a.?:?}""#);
+        let tokens = lexer.tokenize();
+        assert!(
+            lexer.brace_warnings.is_empty(),
+            "debug format spec `:?` must not emit brace warnings: {:?}",
+            lexer.brace_warnings
+        );
+        let fstring_toks: Vec<_> = tokens
+            .into_iter()
+            .filter(|t| matches!(t.kind, TokenKind::FString(_)))
+            .collect();
+        assert_eq!(fstring_toks.len(), 1);
+        assert_eq!(
+            fstring_toks[0].kind,
+            TokenKind::FString(vec![
+                FStringToken::Literal("A ".to_string()),
+                FStringToken::ExprWithFormat("a".to_string(), "?".to_string()),
+                FStringToken::Literal(" B ".to_string()),
+                FStringToken::ExprWithFormat("a.?".to_string(), "?".to_string()),
+            ])
+        );
+
+        let mut parser = Parser::new_expression(r#""A {a:?} B {a.?:?}""#);
+        let parsed = parser.parse_expression().expect("debug fstring should parse");
+        assert!(
+            parser.error_hints.is_empty(),
+            "debug format spec `:?` must not emit parser warnings: {:?}",
+            parser.error_hints
+        );
+        match parsed {
+            Expr::FString { parts, .. } => {
+                assert_eq!(parts.len(), 4);
+                assert!(matches!(&parts[0], FStringPart::Literal(s) if s == "A "));
+                assert!(matches!(&parts[1], FStringPart::DebugExpr(Expr::Identifier(n)) if n == "a"));
+                assert!(matches!(&parts[2], FStringPart::Literal(s) if s == " B "));
+                assert!(matches!(&parts[3], FStringPart::DebugExpr(Expr::ExistsCheck(_))));
+            }
+            other => panic!("expected Expr::FString, got {other:?}"),
+        }
+
+        // Non-`?` Python-style format specs must remain literalized and still warn.
+        let mut py_parser = Parser::new_expression(r#""{x:.2f}""#);
+        let py_parsed = py_parser.parse_expression().expect("python-style spec parses as literal");
+        assert!(
+            py_parser.error_hints.iter().any(|h| h.message.contains("W-STR-BRACE-001")),
+            "Python-style format spec must keep W-STR-BRACE-001 warning: {:?}",
+            py_parser.error_hints
+        );
+        match py_parsed {
+            Expr::FString { parts, .. } => {
+                assert_eq!(parts, vec![FStringPart::Literal("{x:.2f}".to_string())]);
+            }
+            other => panic!("expected Expr::FString, got {other:?}"),
+        }
+    }
 }

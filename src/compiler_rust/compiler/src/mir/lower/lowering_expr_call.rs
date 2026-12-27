@@ -2072,6 +2072,51 @@ impl<'a> MirLowerer<'a> {
             } else {
                 Vec::new()
             };
+            // A fresh scalar-array argument only this call holds (from a
+            // `returns_fresh` callee or scalar array literal), passed
+            // unconverted to a parameter every definition of `name` only
+            // borrows (`BorrowSummary::param_borrows`), dies with the call.
+            let array_arg_drops: Vec<VReg> = if self.block_array_release
+                && specialized_call_target == call_target_name
+                && !self.extern_fn_name_set.contains(name.as_str())
+            {
+                args.iter()
+                    .enumerate()
+                    .filter(|(pos, arg)| {
+                        if arg_regs[*pos] != raw_arg_regs[*pos] {
+                            return false;
+                        }
+                        let Some(HirType::Array { element, .. }) = self.type_registry.and_then(|r| r.get(arg.ty))
+                        else {
+                            return false;
+                        };
+                        if !super::array_move::is_release_scalar(*element)
+                            || !self
+                                .borrow_summary
+                                .holder_mut_copied_array_arg(name, *pos, args.len(), *element)
+                        {
+                            return false;
+                        }
+                        match &arg.kind {
+                            HirExprKind::Call { func: inner_fn, .. } => matches!(
+                                &inner_fn.kind,
+                                HirExprKind::Global(callee)
+                                    if self.borrow_summary.returns_fresh(callee) == Some(*element)
+                            ),
+                            HirExprKind::Array(items) => {
+                                items.is_empty() || items.iter().all(|it| super::array_move::is_release_scalar(it.ty))
+                            }
+                            HirExprKind::ArrayRepeat { value: item, .. } => {
+                                super::array_move::is_release_scalar(item.ty)
+                            }
+                            _ => false,
+                        }
+                    })
+                    .map(|(pos, _)| raw_arg_regs[pos])
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let call_target = CallTarget::from_name(&specialized_call_target);
             let dest = self.with_func(|func, current_block| {
                 let dest = func.new_vreg();
@@ -2085,6 +2130,13 @@ impl<'a> MirLowerer<'a> {
                     block.instructions.push(MirInst::Drop {
                         value,
                         ty: TypeId::STRING,
+                    });
+                }
+                for value in array_arg_drops {
+                    block.instructions.push(MirInst::Call {
+                        dest: None,
+                        target: CallTarget::from_name("rt_array_free"),
+                        args: vec![value],
                     });
                 }
                 for (release, mut tokens) in release_tokens {

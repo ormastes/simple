@@ -668,7 +668,7 @@ impl<'a> Parser<'a> {
                     for part in parts {
                         match part {
                             FStringPart::Literal(s) => text.push_str(s),
-                            FStringPart::Expr(e) => {
+                            FStringPart::Expr(e) | FStringPart::DebugExpr(e) => {
                                 match Self::render_asm_placeholder(e) {
                                     // `{name}` / `{0}` in an asm template is an OPERAND
                                     // placeholder, not an interpolation — the same contract

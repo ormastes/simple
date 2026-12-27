@@ -998,6 +998,8 @@ impl Argument {
 pub enum FStringPart {
     Literal(String),
     Expr(Expr),
+    /// Debug interpolation `{expr:?}` (Simple's only supported format spec).
+    DebugExpr(Expr),
 }
 
 #[derive(Debug, Clone, PartialEq)]
