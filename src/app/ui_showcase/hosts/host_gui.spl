@@ -20,14 +20,14 @@ use common.ui.draw_ir_v3.{DrawIrV3Scene}
 use common.ui.screen_host.{ScreenHost}
 use common.ui.key_code.{
     winit_keycode_to_canon,
-    CANON_A, CANON_Z, CANON_0, CANON_9, CANON_SPACE,
+    CANON_A, CANON_C, CANON_V, CANON_X, CANON_Z, CANON_0, CANON_9, CANON_SPACE,
     CANON_SEMICOLON, CANON_EQUALS, CANON_COMMA, CANON_MINUS, CANON_PERIOD,
     CANON_SLASH, CANON_BACKTICK, CANON_LEFT_BRACKET, CANON_BACKSLASH,
     CANON_RIGHT_BRACKET, CANON_QUOTE
 }
 use common.ui.host_input_event.{
     HostInputEvent, HOST_BTN_LEFT, HOST_BTN_RIGHT, HOST_BTN_MIDDLE, HOST_BTN_NONE,
-    HOST_MOD_SHIFT,
+    HOST_MOD_SHIFT, HOST_MOD_CTRL, HOST_MOD_META,
     host_pointer_down, host_pointer_up, host_pointer_move, host_pointer_wheel,
     host_key_down, host_key_up, host_resize, host_wheel_scroll_notches, host_wheel_milli_from_f64
 }
@@ -128,6 +128,26 @@ fn gui_shift_ch(ch: text) -> text:
         return hi[idx:idx + 1]
     ch
 
+fn gui_shortcut_action(ev: HostInputEvent) -> text:
+    """Decode primary-modifier (Cmd/Ctrl) text-editing chords (C/X/V/A)."""
+    match ev:
+        HostInputEvent.Key(code, ch, down, mods):
+            if not down:
+                return ""
+            if (mods & (HOST_MOD_CTRL | HOST_MOD_META)) == 0:
+                return ""
+            if code == CANON_C or ch == "c" or ch == "C":
+                return "copy"
+            if code == CANON_X or ch == "x" or ch == "X":
+                return "cut"
+            if code == CANON_V or ch == "v" or ch == "V":
+                return "paste"
+            if code == CANON_A or ch == "a" or ch == "A":
+                return "select_all"
+            return ""
+        _:
+            return ""
+
 fn gui_event_to_host(ev: GuiWindowEvent) -> HostInputEvent?:
     """The whole GUI->widget ingress translation, in one testable function.
 
@@ -155,14 +175,15 @@ fn gui_event_to_host(ev: GuiWindowEvent) -> HostInputEvent?:
         return host_pointer_wheel(0, 0, y)
     if ev.kind == GUI_EVT_KEYBOARD:
         val code = winit_keycode_to_canon(ev.keycode)
-        var ch = gui_canon_to_ch(code)
-        if (ev.mods & HOST_MOD_SHIFT) != 0 and ch != "":
+        val primary_mod = (ev.mods & (HOST_MOD_CTRL | HOST_MOD_META)) != 0
+        var ch = if primary_mod: "" else: gui_canon_to_ch(code)
+        if not primary_mod and (ev.mods & HOST_MOD_SHIFT) != 0 and ch != "":
             ch = gui_shift_ch(ch)
         if ev.pressed:
             return host_key_down(code, ch, ev.mods)
         return host_key_up(code, ch, ev.mods)
     if ev.kind == GUI_EVT_TEXT_INPUT:
-        if ev.text_ch == "":
+        if ev.text_ch == "" or (ev.mods & (HOST_MOD_CTRL | HOST_MOD_META)) != 0:
             return None
         val code = winit_keycode_to_canon(ev.keycode)
         return host_key_down(code, ev.text_ch, ev.mods)
@@ -254,6 +275,18 @@ impl ScreenHost for ScreenGuiHost:
         if ev.kind == GUI_EVT_MOUSE_MOVED:
             self.mouse_x = ev.x.to_i64() as i32
             self.mouse_y = ev.y.to_i64() as i32
+            return host_pointer_move(self.mouse_x, self.mouse_y)
+        if ev.kind == GUI_EVT_MOUSE_BUTTON:
+            val btn = gui_button_to_host(ev.btn)
+            val bx = ev.x.to_i64() as i32
+            val by = ev.y.to_i64() as i32
+            val eff_x = if bx == 0 and by == 0 and (self.mouse_x != 0 or self.mouse_y != 0): self.mouse_x else: bx
+            val eff_y = if bx == 0 and by == 0 and (self.mouse_x != 0 or self.mouse_y != 0): self.mouse_y else: by
+            self.mouse_x = eff_x
+            self.mouse_y = eff_y
+            if ev.pressed:
+                return host_pointer_down(eff_x, eff_y, btn)
+            return host_pointer_up(eff_x, eff_y, btn)
         if ev.kind == GUI_EVT_MOUSE_WHEEL:
             # The winit wheel record carries deltas, not a position -- use the
             # last tracked cursor position. spl_winit keeps winit's raw +up
@@ -312,4 +345,4 @@ impl ScreenHost for ScreenGuiHost:
             self.g.close()
 
 export ScreenGuiHost, gui_event_to_host, gui_button_to_host, gui_canon_to_ch, gui_shift_ch
-export gui_device_scale, gui_event_to_logical
+export gui_device_scale, gui_event_to_logical, gui_shortcut_action

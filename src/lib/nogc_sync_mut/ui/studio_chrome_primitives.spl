@@ -15,10 +15,150 @@ use std.gc_async_mut.gpu.engine2d.color.{rgba}
 use nogc_sync_mut.ui.studio_icon_renderer.{draw_studio_action_icon}
 use nogc_sync_mut.ui.studio_font_kit.{
     StudioMultiScriptFonts,
+    studio_caret_metrics,
+    studio_prefix_advances_px,
     studio_multiscript_text_width_px,
     studio_draw_multiscript_text,
     studio_draw_multiscript_text_centered
 }
+
+struct StudioInlineFieldLayout:
+    display_text: text
+    scroll_x_px: i64
+    caret_x: i64
+    sel_x0: i64
+    sel_x1: i64
+    preedit_x0: i64
+    preedit_x1: i64
+
+fn _inline_clamp_i64(v: i64, lo: i64, hi: i64) -> i64:
+    if hi < lo:
+        return lo
+    if v < lo: lo elif v > hi: hi else: v
+
+fn _inline_splice_preedit(raw: text, cursor_cp: i64, preedit: text) -> (text, i64, i64):
+    val raw_cps = text_codepoints(raw)
+    val pre_cps = text_codepoints(preedit)
+    val total = raw_cps.len()
+    val c = _inline_clamp_i64(cursor_cp, 0, total)
+    if pre_cps.len() == 0:
+        return (raw, c, c)
+    var parts: [text] = []
+    var i: i64 = 0
+    while i < c:
+        parts.push(char_from_codepoint(raw_cps[i]))
+        i = i + 1
+    parts.push(preedit)
+    while i < total:
+        parts.push(char_from_codepoint(raw_cps[i]))
+        i = i + 1
+    (parts.join(""), c, c + pre_cps.len())
+
+fn studio_compute_inline_field_layout(
+    raw_text: text,
+    fonts: StudioMultiScriptFonts,
+    size_px: i64,
+    text_x: i64,
+    text_w: i64,
+    cursor_cp: i64 = -1,
+    sel_start_cp: i64 = -1,
+    sel_end_cp: i64 = -1,
+    ime_preedit: text = ""
+) -> StudioInlineFieldLayout:
+    val raw_cps = text_codepoints(raw_text)
+    val raw_len = raw_cps.len()
+    val eff_cursor = if cursor_cp < 0: raw_len else: _inline_clamp_i64(cursor_cp, 0, raw_len)
+    val spliced = _inline_splice_preedit(raw_text, eff_cursor, ime_preedit)
+    val display_txt = spliced.0
+    val pre_start = spliced.1
+    val pre_end = spliced.2
+    val visual_caret = if pre_end > pre_start: pre_end else: eff_cursor
+    val advs = studio_prefix_advances_px(display_txt, fonts, size_px)
+    val disp_len = advs.len() - 1
+    val clamped_caret = _inline_clamp_i64(visual_caret, 0, disp_len)
+    val caret_rel = advs[clamped_caret]
+    val total_w = advs[disp_len]
+    var scroll_x: i64 = 0
+    if text_w > 4 and total_w > text_w and caret_rel > text_w - 4:
+        scroll_x = caret_rel - (text_w - 4)
+        if scroll_x < 0:
+            scroll_x = 0
+    val caret_x = text_x + caret_rel - scroll_x
+    var sel_x0: i64 = 0
+    var sel_x1: i64 = 0
+    if ime_preedit == "" and sel_start_cp >= 0 and sel_end_cp >= 0 and sel_start_cp != sel_end_cp:
+        val a = _inline_clamp_i64(sel_start_cp, 0, disp_len)
+        val b = _inline_clamp_i64(sel_end_cp, 0, disp_len)
+        val lo = if a <= b: a else: b
+        val hi = if a >= b: a else: b
+        if hi > lo:
+            sel_x0 = _inline_clamp_i64(text_x + advs[lo] - scroll_x, text_x, text_x + text_w)
+            sel_x1 = _inline_clamp_i64(text_x + advs[hi] - scroll_x, text_x, text_x + text_w)
+    var pre_x0: i64 = 0
+    var pre_x1: i64 = 0
+    if pre_end > pre_start:
+        val p0 = _inline_clamp_i64(pre_start, 0, disp_len)
+        val p1 = _inline_clamp_i64(pre_end, 0, disp_len)
+        pre_x0 = _inline_clamp_i64(text_x + advs[p0] - scroll_x, text_x, text_x + text_w)
+        pre_x1 = _inline_clamp_i64(text_x + advs[p1] - scroll_x, text_x, text_x + text_w)
+    StudioInlineFieldLayout(
+        display_text: display_txt,
+        scroll_x_px: scroll_x,
+        caret_x: caret_x,
+        sel_x0: sel_x0,
+        sel_x1: sel_x1,
+        preedit_x0: pre_x0,
+        preedit_x1: pre_x1
+    )
+
+fn _studio_draw_inline_field_text(
+    mut eng: Engine2D,
+    fonts: StudioMultiScriptFonts,
+    text_x: i64,
+    box_y: i64,
+    text_w: i64,
+    box_h: i64,
+    size_px: i64,
+    focused: bool,
+    raw_text: text,
+    fg_col: u32,
+    focus_col: u32,
+    cursor_cp: i64,
+    sel_start_cp: i64,
+    sel_end_cp: i64,
+    ime_preedit: text
+):
+    if text_w <= 2 or box_h <= 4:
+        return
+    if not focused:
+        val shown = _elide_utf8_to_width(raw_text, fonts, size_px, text_w)
+        studio_draw_multiscript_text(eng, fonts, text_x, box_y, box_h, shown, fg_col, size_px)
+        return
+    val layout = studio_compute_inline_field_layout(
+        raw_text, fonts, size_px, text_x, text_w, cursor_cp, sel_start_cp, sel_end_cp, ime_preedit
+    )
+    val metrics = studio_caret_metrics(fonts.ui_sans, box_y, box_h, size_px)
+    val clip_y = box_y + 2
+    val clip_h = if box_h > 4: box_h - 4 else: box_h
+    eng.set_clip((text_x - 1).to_i32(), clip_y.to_i32(), (text_w + 3).to_i32(), clip_h.to_i32())
+    if layout.sel_x1 > layout.sel_x0:
+        val sel_r: i32 = ((focus_col >> 16) & 0xFFu32) as i32
+        val sel_g: i32 = ((focus_col >> 8) & 0xFFu32) as i32
+        val sel_b: i32 = (focus_col & 0xFFu32) as i32
+        val sel_col: u32 = rgba(sel_r, sel_g, sel_b, 85)
+        eng.draw_rect_blend(
+            layout.sel_x0.to_i32(), metrics.caret_y.to_i32(),
+            (layout.sel_x1 - layout.sel_x0).to_i32(), metrics.caret_h.to_i32(), sel_col
+        )
+    if layout.display_text != "":
+        studio_draw_multiscript_text(eng, fonts, text_x - layout.scroll_x_px, box_y, box_h, layout.display_text, fg_col, size_px)
+    if layout.preedit_x1 > layout.preedit_x0:
+        val ul_y = _inline_clamp_i64(metrics.baseline_y + 2, box_y + 2, box_y + box_h - 3)
+        eng.draw_rect_filled(layout.preedit_x0.to_i32(), ul_y.to_i32(), (layout.preedit_x1 - layout.preedit_x0).to_i32(), 2, focus_col)
+    val cx = _inline_clamp_i64(layout.caret_x, text_x, text_x + text_w)
+    if metrics.caret_h > 0:
+        eng.draw_rect_filled(cx.to_i32(), metrics.caret_y.to_i32(), 2, metrics.caret_h.to_i32(), focus_col)
+    eng.clear_clip()
 
 fn studio_elide_multiscript_text(txt: text, fonts: StudioMultiScriptFonts, size_px: i64, max_w: i64) -> text:
     _elide_utf8_to_width(txt, fonts, size_px, max_w)
@@ -274,7 +414,11 @@ fn studio_draw_address_field(
     addr_bg: u32,
     border_col: u32,
     focus_col: u32,
-    fg_col: u32
+    fg_col: u32,
+    cursor_cp: i64 = -1,
+    sel_start_cp: i64 = -1,
+    sel_end_cp: i64 = -1,
+    ime_preedit: text = ""
 ):
     val rad: i32 = if is_liquid: 14 else: 10
     if bw > 0 and bh > 0:
@@ -292,12 +436,10 @@ fn studio_draw_address_field(
         val brd_t: i32 = if focused: 2 else: 1
         eng.draw_rounded_rect_outline(ax.to_i32(), ay.to_i32(), aw.to_i32(), ah.to_i32(), rad, brd, brd_t)
         val max_w = if aw > 24: aw - 24 else: 0
-        val shown = _elide_utf8_to_width(url_text, fonts, 13, max_w)
-        studio_draw_multiscript_text(eng, fonts, ax + 12, ay, ah, shown, fg_col, 13)
-        if focused:
-            val caret_x = ax + 13 + studio_multiscript_text_width_px(shown, fonts, 13)
-            if caret_x < ax + aw - 6 and ah > 12:
-                eng.draw_rect_filled(caret_x.to_i32(), (ay + 6).to_i32(), 2, (ah - 12).to_i32(), focus_col)
+        _studio_draw_inline_field_text(
+            eng, fonts, ax + 12, ay, max_w, ah, 13, focused,
+            url_text, fg_col, focus_col, cursor_cp, sel_start_cp, sel_end_cp, ime_preedit
+        )
 
 fn studio_draw_find_bar(
     mut eng: Engine2D,
@@ -333,7 +475,11 @@ fn studio_draw_find_bar(
     border_col: u32,
     focus_col: u32,
     fg_col: u32,
-    dim_col: u32
+    dim_col: u32,
+    cursor_cp: i64 = -1,
+    sel_start_cp: i64 = -1,
+    sel_end_cp: i64 = -1,
+    ime_preedit: text = ""
 ):
     if bar_w <= 0 or bar_h <= 0:
         return
@@ -353,12 +499,10 @@ fn studio_draw_find_bar(
             "Find in page"
         val badge_w = studio_multiscript_text_width_px(badge, fonts, 12)
         val query_budget = in_w - 38 - badge_w - 14
-        val shown_q = _elide_utf8_to_width(query, fonts, 12, query_budget)
-        studio_draw_multiscript_text(eng, fonts, in_x + 28, in_y, in_h, shown_q, fg_col, 12)
-        if focused:
-            val cx = in_x + 29 + studio_multiscript_text_width_px(shown_q, fonts, 12)
-            if cx < in_x + in_w - badge_w - 14 and in_h > 8:
-                eng.draw_rect_filled(cx.to_i32(), (in_y + 4).to_i32(), 2, (in_h - 8).to_i32(), focus_col)
+        _studio_draw_inline_field_text(
+            eng, fonts, in_x + 28, in_y, query_budget, in_h, 12, focused,
+            query, fg_col, focus_col, cursor_cp, sel_start_cp, sel_end_cp, ime_preedit
+        )
         studio_draw_multiscript_text(eng, fonts, in_x + in_w - badge_w - 10, in_y, in_h, badge, dim_col, 12)
 
     val has_m = total_matches > 0
@@ -366,6 +510,7 @@ fn studio_draw_find_bar(
     studio_draw_icon_button(eng, next_x, next_y, next_w, next_h, is_liquid, "forward", has_m, false, false, chrome_bg, hover_bg, border_col, fg_col, dim_col, focus_col)
     studio_draw_icon_button(eng, cls_x, cls_y, cls_w, cls_h, is_liquid, "close", true, false, false, chrome_bg, hover_bg, border_col, fg_col, dim_col, focus_col)
 
+export StudioInlineFieldLayout, studio_compute_inline_field_layout
 export studio_draw_chrome_surface, studio_draw_window_capsules, studio_draw_tab_pill
 export studio_draw_icon_button, studio_draw_address_field, studio_draw_find_bar
 export studio_elide_multiscript_text

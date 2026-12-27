@@ -53,9 +53,15 @@ use std.io_runtime.{env_get}
 use std.nogc_sync_mut.sffi.fs.{file_canonicalize}
 use std.nogc_sync_mut.concurrent.mutex.{Mutex, mutex_new_gate, mutex_lock_gate, mutex_unlock}
 use std.common.encoding.external_text.{bytes_to_text_checked}
+use std.common.text_bytes.{text_to_bytes}
 use std.nogc_sync_mut.io.metal_sffi.{metal_sffi_is_available, metal_sffi_init, metal_sffi_device_count}
 
 val GUI_COMMITTED_TEXT_MAX_BYTES: i64 = 4096
+val GUI_CLIPBOARD_MAX_BYTES: i64 = 65536
+
+pub val GUI_IME_PURPOSE_NORMAL: i64 = 0
+pub val GUI_IME_PURPOSE_PASSWORD: i64 = 1
+pub val GUI_IME_PURPOSE_TERMINAL: i64 = 2
 
 pub fn gui_decode_committed_text(bytes: [u8]) -> text:
     if bytes.len() > GUI_COMMITTED_TEXT_MAX_BYTES:
@@ -205,6 +211,41 @@ pub fn gui_renderer_truncate_utf8_boundary(raw_bytes: [u8], max_bytes: i64) -> [
         i = i + 1
     out
 
+fn _gui_utf8_byte_to_cp(bytes: [u8], target: i64) -> i64:
+    val total = bytes.len().to_i64()
+    if target <= 0:
+        return 0
+    val clamped = if target > total: total else: target
+    var bi: i64 = 0
+    var cp: i64 = 0
+    while bi < clamped:
+        val b = bytes[bi.to_i32()].to_i64()
+        var step: i64 = 1
+        if (b & 0x80) == 0:
+            step = 1
+        elif (b & 0xE0) == 0xC0:
+            step = 2
+        elif (b & 0xF0) == 0xE0:
+            step = 3
+        elif (b & 0xF8) == 0xF0:
+            step = 4
+        if bi + step > clamped:
+            return cp
+        bi = bi + step
+        cp = cp + 1
+    cp
+
+# Convert winit IME preedit UTF-8 byte offsets into exact Unicode codepoint
+# offsets. Negative offsets (winit None cursor) stay (-1, -1).
+@allow(primitive_api)
+pub fn gui_ime_preedit_cp_range(preedit: text, byte_start: i64, byte_end: i64) -> (i64, i64):
+    if byte_start < 0 or byte_end < 0:
+        return (-1, -1)
+    val bytes = text_to_bytes(preedit)
+    val cp_start = _gui_utf8_byte_to_cp(bytes, byte_start)
+    val cp_end = _gui_utf8_byte_to_cp(bytes, byte_end)
+    (cp_start, cp_end)
+
 # Clamp a dirty rectangle [x, y, w, h] into [left, top, right, bottom] bounds
 # matching spl_dx_present_buffer_dirty (IDXGISwapChain1::Present1 RECT).
 # Performs arithmetic in i64 before narrowing to i32 to prevent overflow.
@@ -352,10 +393,16 @@ class GuiRenderer:
     fp_wheel_unit: i64 = 0
     fp_text_len: i64 = 0
     fp_text_byte: i64 = 0
+    fp_text_copy: i64 = 0
     fp_clipboard: i64 = 0
     fp_clipboard_take: i64 = 0
+    fp_clipboard_write: i64 = 0
+    fp_clipboard_read: i64 = 0
     fp_ime_cursor_start: i64 = 0
     fp_ime_cursor_end: i64 = 0
+    fp_set_ime_allowed: i64 = 0
+    fp_set_ime_cursor_area: i64 = 0
+    fp_set_ime_purpose: i64 = 0
     fp_event_width: i64 = 0
     fp_event_height: i64 = 0
     fp_event_scale_milli: i64 = 0
@@ -495,8 +542,11 @@ impl GuiRenderer:
             fp_mouse_x: 0, fp_mouse_y: 0, fp_wheel_x: 0, fp_wheel_y: 0,
             fp_inner_width: 0, fp_inner_height: 0, fp_scale_milli: 0,
             fp_key_shifted: 0, fp_key_mods: 0, fp_modifiers: 0,
-            fp_text_len: 0, fp_text_byte: 0, fp_clipboard: 0, fp_clipboard_take: 0,
+            fp_text_len: 0, fp_text_byte: 0, fp_text_copy: 0,
+            fp_clipboard: 0, fp_clipboard_take: 0,
+            fp_clipboard_write: 0, fp_clipboard_read: 0,
             fp_ime_cursor_start: 0, fp_ime_cursor_end: 0,
+            fp_set_ime_allowed: 0, fp_set_ime_cursor_area: 0, fp_set_ime_purpose: 0,
             fp_event_width: 0, fp_event_height: 0, fp_event_scale_milli: 0,
             fp_surface_kind: 0, fp_surface_display: 0, fp_surface_window: 0,
             fp_has_softbuffer: 0,
@@ -612,9 +662,15 @@ impl GuiRenderer:
         val fp_text_len = _gui_renderer_resolve_opt(l, "rt_winit_event_text_len")
         val fp_clipboard_take = _gui_renderer_resolve_opt(l, "rt_winit_clipboard_take_v1")
         val fp_clipboard = if fp_clipboard_take > 0: _gui_renderer_resolve_opt(l, "rt_winit_clipboard_v1") else: 0
+        val fp_clipboard_write = _gui_renderer_resolve_opt(l, "rt_winit_clipboard_write_utf8")
+        val fp_clipboard_read = _gui_renderer_resolve_opt(l, "rt_winit_clipboard_read_utf8")
         val fp_text_byte = _gui_renderer_resolve_opt(l, "rt_winit_event_text_byte")
+        val fp_text_copy = _gui_renderer_resolve_opt(l, "rt_winit_event_text_copy")
         val fp_ime_cursor_start = _gui_renderer_resolve_opt(l, "rt_winit_event_ime_cursor_start")
         val fp_ime_cursor_end = _gui_renderer_resolve_opt(l, "rt_winit_event_ime_cursor_end")
+        val fp_set_ime_allowed = _gui_renderer_resolve_opt(l, "rt_winit_window_set_ime_allowed")
+        val fp_set_ime_cursor_area = _gui_renderer_resolve_opt(l, "rt_winit_window_set_ime_cursor_area")
+        val fp_set_ime_purpose = _gui_renderer_resolve_opt(l, "rt_winit_window_set_ime_purpose")
         val fp_event_width = _gui_renderer_resolve_opt(l, "rt_winit_event_window_width")
         val fp_event_height = _gui_renderer_resolve_opt(l, "rt_winit_event_window_height")
         val fp_event_scale_milli = _gui_renderer_resolve_opt(l, "rt_winit_event_scale_factor_milli")
@@ -706,10 +762,16 @@ impl GuiRenderer:
             fp_wheel_unit: fp_wheel_unit,
             fp_text_len: fp_text_len,
             fp_text_byte: fp_text_byte,
+            fp_text_copy: fp_text_copy,
             fp_clipboard: fp_clipboard,
             fp_clipboard_take: fp_clipboard_take,
+            fp_clipboard_write: fp_clipboard_write,
+            fp_clipboard_read: fp_clipboard_read,
             fp_ime_cursor_start: fp_ime_cursor_start,
             fp_ime_cursor_end: fp_ime_cursor_end,
+            fp_set_ime_allowed: fp_set_ime_allowed,
+            fp_set_ime_cursor_area: fp_set_ime_cursor_area,
+            fp_set_ime_purpose: fp_set_ime_purpose,
             fp_event_width: fp_event_width,
             fp_event_height: fp_event_height,
             fp_event_scale_milli: fp_event_scale_milli,
@@ -1070,7 +1132,7 @@ impl GuiRenderer:
         # statuses from the length query have already retired that request.
         var buffer: i64 = 0
         var copied: i64 = -1
-        if size > 0 and size <= 4096:
+        if size > 0 and size <= GUI_CLIPBOARD_MAX_BYTES:
             buffer = raw_alloc(size)
         if size == 0 or buffer > 0:
             copied = spl_wffi_call_i64(self.fp_clipboard_take, [self.win, request, buffer, size], 4)
@@ -1080,7 +1142,7 @@ impl GuiRenderer:
         if size == -1: return Ok(None)
         if size == -2: return Err("clipboard_stale")
         if size == -4: return Err("clipboard_timeout")
-        if size == -5 or size > 4096: return Err("clipboard_too_large")
+        if size == -5 or size > GUI_CLIPBOARD_MAX_BYTES: return Err("clipboard_too_large")
         var data: [u8] = []
         if buffer > 0:
             if copied == size:
@@ -1091,6 +1153,82 @@ impl GuiRenderer:
         match bytes_to_text_checked(data):
             case Ok(value): Ok(Some(value))
             case Err(_): Err("clipboard_invalid_utf8")
+
+    # Write UTF-8 text (up to 64 KiB) to the OS clipboard via the native backend.
+    @unsafe(reason: "borrows UTF-8 string bytes across the pinned winit clipboard write ABI", capabilities: [ffi, raw_ptr])
+    me clipboard_set_text(content: text) -> bool:
+        if self.win == 0 or self.fp_clipboard_write == 0:
+            return false
+        val byte_len = content.byte_len().to_i64()
+        if byte_len < 0 or byte_len > GUI_CLIPBOARD_MAX_BYTES:
+            return false
+        val lease = _gui_begin_call(self)
+        if lease.is_none():
+            return false
+        val ptr: i64 = if byte_len > 0: spl_str_ptr(content) else: 0
+        val ok = spl_wffi_call_i64(self.fp_clipboard_write, [self.win, ptr, byte_len], 3) == 1
+        _gui_end_call(lease.?)
+        ok
+
+    # Read UTF-8 text (up to 64 KiB) from the OS clipboard via the native backend.
+    @unsafe(reason: "copies bounded UTF-8 clipboard bytes into a temporary raw buffer", capabilities: [ffi, raw_ptr])
+    me clipboard_get_text() -> text:
+        if self.win == 0 or self.fp_clipboard_read == 0:
+            return ""
+        val lease = _gui_begin_call(self)
+        if lease.is_none():
+            return ""
+        val buf = raw_alloc(GUI_CLIPBOARD_MAX_BYTES)
+        if buf <= 0:
+            _gui_end_call(lease.?)
+            return ""
+        val n = spl_wffi_call_i64(self.fp_clipboard_read, [self.win, buf, GUI_CLIPBOARD_MAX_BYTES], 3)
+        _gui_end_call(lease.?)
+        var out = ""
+        if n > 0 and n <= GUI_CLIPBOARD_MAX_BYTES:
+            val data = rt_bytes_from_raw(buf, n)
+            out = gui_renderer_decode_utf8_bytes(data)
+        raw_free(buf, GUI_CLIPBOARD_MAX_BYTES)
+        out
+
+    # Enable or disable OS IME composition on this window.
+    @unsafe(reason: "toggles OS IME state on the live winit handle", capabilities: [ffi, raw_ptr])
+    me set_ime_allowed(allowed: bool) -> bool:
+        if self.win == 0 or self.fp_set_ime_allowed == 0:
+            return false
+        val lease = _gui_begin_call(self)
+        if lease.is_none():
+            return false
+        val arg: i64 = if allowed: 1 else: 0
+        val ok = spl_wffi_call_i64(self.fp_set_ime_allowed, [self.win, arg], 2) == 1
+        _gui_end_call(lease.?)
+        ok
+
+    # Position the OS IME candidate popup anchor in physical pixels.
+    @unsafe(reason: "updates OS IME cursor area on the live winit handle", capabilities: [ffi, raw_ptr])
+    me set_ime_cursor_area(x: i64, y: i64, w: i64, h: i64) -> bool:
+        if self.win == 0 or self.fp_set_ime_cursor_area == 0 or w < 0 or h < 0:
+            return false
+        val lease = _gui_begin_call(self)
+        if lease.is_none():
+            return false
+        val xy = _gui_pack_i32_pair(x, y)
+        val wh = _gui_pack_i32_pair(w, h)
+        val ok = spl_wffi_call_i64(self.fp_set_ime_cursor_area, [self.win, xy, wh], 3) == 1
+        _gui_end_call(lease.?)
+        ok
+
+    # Hint OS IME purpose (0=Normal, 1=Password, 2=Terminal).
+    @unsafe(reason: "sets OS IME input purpose on the live winit handle", capabilities: [ffi, raw_ptr])
+    me set_ime_purpose(purpose: i64) -> bool:
+        if self.win == 0 or self.fp_set_ime_purpose == 0 or purpose < 0 or purpose > 2:
+            return false
+        val lease = _gui_begin_call(self)
+        if lease.is_none():
+            return false
+        val ok = spl_wffi_call_i64(self.fp_set_ime_purpose, [self.win, purpose], 2) == 1
+        _gui_end_call(lease.?)
+        ok
 
     # Poll one pending event. kind == GUI_EVT_NONE when the queue is empty.
     # The native event handle is freed before returning — callers only ever
@@ -1140,7 +1278,23 @@ impl GuiRenderer:
                 0
             var raw_bytes: [u8] = []
             var read_ok = true
-            if self.fp_text_len != 0 and self.fp_text_byte != 0:
+            if self.fp_text_len != 0 and self.fp_text_copy != 0:
+                val tlen = spl_wffi_call_i64(self.fp_text_len, [ev], 1)
+                if tlen < 0 or (ty == GUI_EVT_TEXT_INPUT and tlen > GUI_COMMITTED_TEXT_MAX_BYTES):
+                    read_ok = false
+                elif tlen > 0:
+                    val read_limit = if tlen < 4099: tlen else: 4099
+                    val tbuf = raw_alloc(read_limit)
+                    if tbuf <= 0:
+                        read_ok = false
+                    else:
+                        val copied = spl_wffi_call_i64(self.fp_text_copy, [ev, tbuf, read_limit], 3)
+                        if copied < 0 or copied > read_limit:
+                            read_ok = false
+                        elif copied > 0:
+                            raw_bytes = rt_bytes_from_raw(tbuf, copied)
+                        raw_free(tbuf, read_limit)
+            elif self.fp_text_len != 0 and self.fp_text_byte != 0:
                 val tlen = spl_wffi_call_i64(self.fp_text_len, [ev], 1)
                 if tlen < 0 or (ty == GUI_EVT_TEXT_INPUT and tlen > GUI_COMMITTED_TEXT_MAX_BYTES):
                     read_ok = false
@@ -1564,7 +1718,11 @@ export GUI_SURFACE_XLIB
 export GUI_SURFACE_WAYLAND
 export GUI_SURFACE_WIN32
 export GUI_SURFACE_APPKIT
+export GUI_IME_PURPOSE_NORMAL
+export GUI_IME_PURPOSE_PASSWORD
+export GUI_IME_PURPOSE_TERMINAL
 export gui_renderer_decode_utf8_bytes
 export gui_renderer_filter_keyboard_text_bytes
 export gui_renderer_truncate_utf8_boundary
 export gui_renderer_clamp_dirty_rect
+export gui_ime_preedit_cp_range

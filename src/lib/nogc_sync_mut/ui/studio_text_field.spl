@@ -1,13 +1,15 @@
 #![allow(unnamed_duplicate_typed_args)]
+#![allow(primitive_api)] # pixel coordinates, codepoint indices, timestamps, and color values match Engine2D & StudioFontKit
 # Simple Studio Shared Text Field State & Fast Single-Pass Renderer
 #
-# Canonical shared text field widget and O(text) UTF-8-safe edit state across
+# Canonical shared text field widget and O(1)-indexed UTF-8-safe edit state across
 # CPU, CPU SIMD, and Vulkan Engine2D backends:
-#   - StudioTextFieldState: cursor, selection anchor, scroll offset, UTF-8 edits
-#   - studio_draw_text_field_fast: clipped single-pass ephemeral SFNT draw,
-#     selection highlight, and 2px caret
+#   - StudioTextFieldState: cursor, selection anchor, drag selection + edge auto-scroll,
+#     double/triple-click, copy/cut/paste, 64-entry coalesced undo/redo, IME preedit
+#     inline composition & atomic flush, and cached advance metrics
+#   - studio_draw_text_field_fast: clipped single-pass ephemeral SFNT draw reusing
+#     cached advances, selection highlight, IME preedit underline, and 2px caret
 
-use std.common.encoding.utf8.{utf8_seq_len, text_codepoints}
 use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
 use std.nogc_sync_mut.ui.studio_font_kit.{
     StudioMultiScriptFonts,
@@ -15,54 +17,29 @@ use std.nogc_sync_mut.ui.studio_font_kit.{
     studio_prefix_advances_px,
     studio_draw_multiscript_text_ephemeral
 }
+use std.nogc_sync_mut.ui.studio_text_buffer.{
+    STUDIO_EDIT_OTHER,
+    STUDIO_EDIT_INSERT_CHAR,
+    STUDIO_EDIT_DELETE_CHAR,
+    StudioTextBuffer,
+    stb_clamp,
+    stb_cp_len,
+    stb_is_space_cp,
+    stb_sanitize_single_line,
+    stb_hit_test_advances
+}
 
-fn _stf_is_ascii(s: text) -> bool:
-    val n = s.byte_len()
-    var i: i64 = 0
-    while i < n:
-        if s.byte_at(i) >= 128:
-            return false
-        i = i + 1
-    true
+val STUDIO_DBLCLICK_MS: i64 = 400
+val STUDIO_DBLCLICK_SLOP_PX: i64 = 4
+val STUDIO_MOD_CTRL: i64 = 2
+val STUDIO_MOD_META: i64 = 8
 
-fn _stf_cp_len(s: text) -> i64:
-    val n = s.byte_len()
-    var i: i64 = 0
-    var cps: i64 = 0
-    while i < n:
-        val b = s.byte_at(i)
-        if b < 128:
-            i = i + 1
-        else:
-            val step = utf8_seq_len(b as i64)
-            i = i + (if step > 0: step else: 1)
-        cps = cps + 1
-    cps
+fn studio_is_primary_mod(mods: i64) -> bool:
+    """True when Ctrl (bit 2) or macOS Cmd/Meta (bit 8) is held."""
+    (mods & (STUDIO_MOD_CTRL | STUDIO_MOD_META)) != 0
 
-fn _stf_cp_to_byte(s: text, target_cp: i64) -> i64:
-    if target_cp <= 0:
-        return 0
-    val n = s.byte_len()
-    var i: i64 = 0
-    var cp: i64 = 0
-    while i < n and cp < target_cp:
-        val b = s.byte_at(i)
-        if b < 128:
-            i = i + 1
-        else:
-            val step = utf8_seq_len(b as i64)
-            i = i + (if step > 0: step else: 1)
-        cp = cp + 1
-    i
-
-fn _stf_clamp(v: i64, lo: i64, hi: i64) -> i64:
-    if v < lo: lo elif v > hi: hi else: v
-
-fn _stf_is_space_cp(cp: i64) -> bool:
-    cp == 32 or cp == 9 or cp == 10 or cp == 13 or cp == 0xA0 or cp == 0x3000
-
-fn _stf_is_word_cp(cp: i64) -> bool:
-    (cp >= 48 and cp <= 57) or (cp >= 65 and cp <= 90) or (cp >= 97 and cp <= 122) or cp == 95 or cp >= 128
+fn _stf_abs(v: i64) -> i64:
+    if v < 0: -v else: v
 
 fn _stf_mask_stars(cp_count: i64) -> text:
     if cp_count <= 0:
@@ -82,9 +59,23 @@ class StudioTextFieldState:
     focused: bool
     placeholder: text
     is_password: bool
+    is_dragging: bool = false
+    last_click_ms: i64 = 0
+    last_click_x_px: i64 = -9999
+    click_streak: i64 = 0
+    ime_preedit: text = ""
+    ime_cursor_start_cp: i64 = 0
+    ime_cursor_end_cp: i64 = 0
+    ime_commit_epoch: i64 = 0
+    cached_rev: i64 = -1
+    cached_size_px: i64 = 0
+    cached_advs_px: [i64] = []
+    revision: i64 = 0
+    buf: StudioTextBuffer = StudioTextBuffer.create("")
 
     static fn create(initial_text: text = "", placeholder: text = "", is_password: bool = false) -> StudioTextFieldState:
-        val n = _stf_cp_len(initial_text)
+        val b = StudioTextBuffer.create(initial_text)
+        val n = b.codepoint_len()
         StudioTextFieldState(
             text: initial_text,
             cursor_cp: n,
@@ -92,19 +83,39 @@ class StudioTextFieldState:
             scroll_x_px: 0,
             focused: false,
             placeholder: placeholder,
-            is_password: is_password
+            is_password: is_password,
+            is_dragging: false,
+            last_click_ms: 0,
+            last_click_x_px: -9999,
+            click_streak: 0,
+            ime_preedit: "",
+            ime_cursor_start_cp: 0,
+            ime_cursor_end_cp: 0,
+            ime_commit_epoch: 0,
+            cached_rev: -1,
+            cached_size_px: 0,
+            cached_advs_px: [],
+            revision: b.revision,
+            buf: b
         )
 
+    me _sync_buf():
+        if self.buf.text != self.text:
+            self.buf.set_text(self.text)
+            self.revision = self.buf.revision
+
     fn codepoint_len() -> i64:
-        _stf_cp_len(self.text)
+        if self.buf.text == self.text:
+            return self.buf.codepoint_len()
+        stb_cp_len(self.text)
 
     fn has_selection() -> bool:
         self.sel_anchor_cp != self.cursor_cp
 
     fn selection_range() -> (i64, i64):
-        val total = _stf_cp_len(self.text)
-        val a = _stf_clamp(self.sel_anchor_cp, 0, total)
-        val b = _stf_clamp(self.cursor_cp, 0, total)
+        val total = self.codepoint_len()
+        val a = stb_clamp(self.sel_anchor_cp, 0, total)
+        val b = stb_clamp(self.cursor_cp, 0, total)
         if a <= b: (a, b) else: (b, a)
 
     fn selected_text() -> text:
@@ -115,196 +126,391 @@ class StudioTextFieldState:
         val s1 = rng.1
         if s1 <= s0:
             return ""
-        val b0 = _stf_cp_to_byte(self.text, s0)
-        val b1 = _stf_cp_to_byte(self.text, s1)
-        self.text.slice(b0, b1)
+        if self.buf.text == self.text:
+            return self.buf.slice_cp(s0, s1)
+        val tmp = StudioTextBuffer.create(self.text)
+        tmp.slice_cp(s0, s1)
 
     me clear_selection():
         self.sel_anchor_cp = self.cursor_cp
 
+    me set_ime_preedit(preedit: text, cursor_start_cp: i64 = 0, cursor_end_cp: i64 = 0):
+        self.ime_preedit = preedit
+        val plen = stb_cp_len(preedit)
+        self.ime_cursor_start_cp = stb_clamp(cursor_start_cp, 0, plen)
+        self.ime_cursor_end_cp = stb_clamp(cursor_end_cp, self.ime_cursor_start_cp, plen)
+
+    me flush_ime_preedit() -> bool:
+        if self.ime_preedit == "":
+            return false
+        self._sync_buf()
+        val committed = self.ime_preedit
+        self.ime_preedit = ""
+        self.ime_cursor_start_cp = 0
+        self.ime_cursor_end_cp = 0
+        self.ime_commit_epoch = self.ime_commit_epoch + 1
+        val total = self.buf.codepoint_len()
+        val c = stb_clamp(self.cursor_cp, 0, total)
+        val a = stb_clamp(self.sel_anchor_cp, 0, total)
+        val s0 = if a <= c: a else: c
+        val s1 = if a >= c: a else: c
+        self.buf.push_undo(c, a, STUDIO_EDIT_OTHER)
+        val after_cp = self.buf.replace_cp_range(s0, s1, committed)
+        self.text = self.buf.text
+        self.revision = self.buf.revision
+        self.cursor_cp = after_cp
+        self.sel_anchor_cp = after_cp
+        self.buf.note_edit_after(after_cp, STUDIO_EDIT_OTHER)
+        true
+
     me set_text(new_text: text):
-        self.text = new_text
-        val n = _stf_cp_len(new_text)
+        self._sync_buf()
+        self.ime_preedit = ""
+        self.ime_cursor_start_cp = 0
+        self.ime_cursor_end_cp = 0
+        if new_text != self.text:
+            self.buf.push_undo(self.cursor_cp, self.sel_anchor_cp, STUDIO_EDIT_OTHER)
+            self.buf.set_text(new_text)
+            self.text = self.buf.text
+            self.revision = self.buf.revision
+            self.buf.break_undo_coalesce()
+        val n = self.buf.codepoint_len()
         self.cursor_cp = n
         self.sel_anchor_cp = n
         self.scroll_x_px = 0
 
-    me _delete_range_cp(s0: i64, s1: i64):
-        if s1 <= s0:
-            self.cursor_cp = s0
-            self.sel_anchor_cp = s0
+    me _delete_range_cp(s0: i64, s1: i64, edit_kind: i64):
+        self._sync_buf()
+        val total = self.buf.codepoint_len()
+        val lo = stb_clamp(s0, 0, total)
+        val hi = stb_clamp(s1, lo, total)
+        if hi <= lo:
+            self.cursor_cp = lo
+            self.sel_anchor_cp = lo
             return
-        val b0 = _stf_cp_to_byte(self.text, s0)
-        val b1 = _stf_cp_to_byte(self.text, s1)
-        val n_bytes = self.text.byte_len()
-        val prefix = if b0 > 0: self.text.slice(0, b0) else: ""
-        val suffix = if b1 < n_bytes: self.text.slice(b1, n_bytes) else: ""
-        self.text = prefix + suffix
-        self.cursor_cp = s0
-        self.sel_anchor_cp = s0
+        self.buf.push_undo(self.cursor_cp, self.sel_anchor_cp, edit_kind)
+        val after_cp = self.buf.replace_cp_range(lo, hi, "")
+        self.text = self.buf.text
+        self.revision = self.buf.revision
+        self.cursor_cp = after_cp
+        self.sel_anchor_cp = after_cp
+        self.buf.note_edit_after(after_cp, edit_kind)
 
     me insert_text(s: text):
+        self.flush_ime_preedit()
         if s == "":
             return
-        val total = _stf_cp_len(self.text)
-        val c = _stf_clamp(self.cursor_cp, 0, total)
-        val a = _stf_clamp(self.sel_anchor_cp, 0, total)
+        self._sync_buf()
+        val total = self.buf.codepoint_len()
+        val c = stb_clamp(self.cursor_cp, 0, total)
+        val a = stb_clamp(self.sel_anchor_cp, 0, total)
         val s0 = if a <= c: a else: c
         val s1 = if a >= c: a else: c
-        val ins_cp = _stf_cp_len(s)
-        if s0 == total and s1 == total:
-            self.text = self.text + s
-            self.cursor_cp = total + ins_cp
-            self.sel_anchor_cp = self.cursor_cp
-            return
-        val b0 = _stf_cp_to_byte(self.text, s0)
-        val b1 = if s1 == s0: b0 else: _stf_cp_to_byte(self.text, s1)
-        val n_bytes = self.text.byte_len()
-        val prefix = if b0 > 0: self.text.slice(0, b0) else: ""
-        val suffix = if b1 < n_bytes: self.text.slice(b1, n_bytes) else: ""
-        self.text = prefix + s + suffix
-        self.cursor_cp = s0 + ins_cp
-        self.sel_anchor_cp = self.cursor_cp
+        val ins_cp = stb_cp_len(s)
+        var edit_kind = STUDIO_EDIT_OTHER
+        if s0 == s1 and ins_cp == 1:
+            val cp0 = StudioTextBuffer.create(s).codepoint_at(0)
+            if not stb_is_space_cp(cp0):
+                edit_kind = STUDIO_EDIT_INSERT_CHAR
+        self.buf.push_undo(c, a, edit_kind)
+        val after_cp = self.buf.replace_cp_range(s0, s1, s)
+        self.text = self.buf.text
+        self.revision = self.buf.revision
+        self.cursor_cp = after_cp
+        self.sel_anchor_cp = after_cp
+        self.buf.note_edit_after(after_cp, edit_kind)
 
     me backspace():
-        val total = _stf_cp_len(self.text)
-        val c = _stf_clamp(self.cursor_cp, 0, total)
-        val a = _stf_clamp(self.sel_anchor_cp, 0, total)
+        self.flush_ime_preedit()
+        self._sync_buf()
+        val total = self.buf.codepoint_len()
+        val c = stb_clamp(self.cursor_cp, 0, total)
+        val a = stb_clamp(self.sel_anchor_cp, 0, total)
         if a != c:
             val s0 = if a < c: a else: c
             val s1 = if a > c: a else: c
-            self._delete_range_cp(s0, s1)
+            self._delete_range_cp(s0, s1, STUDIO_EDIT_OTHER)
             return
         if c <= 0:
             self.cursor_cp = 0
             self.sel_anchor_cp = 0
             return
-        self._delete_range_cp(c - 1, c)
+        val prev_cp = self.buf.prev_grapheme_cp(c)
+        self._delete_range_cp(prev_cp, c, STUDIO_EDIT_DELETE_CHAR)
 
     me delete_forward():
-        val total = _stf_cp_len(self.text)
-        val c = _stf_clamp(self.cursor_cp, 0, total)
-        val a = _stf_clamp(self.sel_anchor_cp, 0, total)
+        self.flush_ime_preedit()
+        self._sync_buf()
+        val total = self.buf.codepoint_len()
+        val c = stb_clamp(self.cursor_cp, 0, total)
+        val a = stb_clamp(self.sel_anchor_cp, 0, total)
         if a != c:
             val s0 = if a < c: a else: c
             val s1 = if a > c: a else: c
-            self._delete_range_cp(s0, s1)
+            self._delete_range_cp(s0, s1, STUDIO_EDIT_OTHER)
             return
         if c >= total:
             self.cursor_cp = total
             self.sel_anchor_cp = total
             return
-        self._delete_range_cp(c, c + 1)
+        val next_cp = self.buf.next_grapheme_cp(c)
+        self._delete_range_cp(c, next_cp, STUDIO_EDIT_DELETE_CHAR)
 
     me delete_word_back():
-        val total = _stf_cp_len(self.text)
-        val c = _stf_clamp(self.cursor_cp, 0, total)
-        val a = _stf_clamp(self.sel_anchor_cp, 0, total)
+        self.flush_ime_preedit()
+        self._sync_buf()
+        val total = self.buf.codepoint_len()
+        val c = stb_clamp(self.cursor_cp, 0, total)
+        val a = stb_clamp(self.sel_anchor_cp, 0, total)
         if a != c:
             val s0 = if a < c: a else: c
             val s1 = if a > c: a else: c
-            self._delete_range_cp(s0, s1)
+            self._delete_range_cp(s0, s1, STUDIO_EDIT_OTHER)
             return
         if c <= 0:
             self.cursor_cp = 0
             self.sel_anchor_cp = 0
             return
-        var pos = c
-        if _stf_is_ascii(self.text):
-            while pos > 0 and _stf_is_space_cp(self.text.byte_at(pos - 1) as i64):
-                pos = pos - 1
-            if pos > 0 and _stf_is_word_cp(self.text.byte_at(pos - 1) as i64):
-                while pos > 0 and _stf_is_word_cp(self.text.byte_at(pos - 1) as i64):
-                    pos = pos - 1
-            elif pos > 0:
-                while pos > 0 and not _stf_is_space_cp(self.text.byte_at(pos - 1) as i64) and not _stf_is_word_cp(self.text.byte_at(pos - 1) as i64):
-                    pos = pos - 1
-        else:
-            val cps = text_codepoints(self.text)
-            while pos > 0 and _stf_is_space_cp(cps[pos - 1]):
-                pos = pos - 1
-            if pos > 0 and _stf_is_word_cp(cps[pos - 1]):
-                while pos > 0 and _stf_is_word_cp(cps[pos - 1]):
-                    pos = pos - 1
-            elif pos > 0:
-                while pos > 0 and not _stf_is_space_cp(cps[pos - 1]) and not _stf_is_word_cp(cps[pos - 1]):
-                    pos = pos - 1
-        self._delete_range_cp(pos, c)
+        val word_start = self.buf.prev_word_cp(c)
+        self._delete_range_cp(word_start, c, STUDIO_EDIT_OTHER)
 
     me move_left(extend_sel: bool):
-        val total = _stf_cp_len(self.text)
-        val c = _stf_clamp(self.cursor_cp, 0, total)
-        val a = _stf_clamp(self.sel_anchor_cp, 0, total)
+        self.flush_ime_preedit()
+        self._sync_buf()
+        self.buf.break_undo_coalesce()
+        val total = self.buf.codepoint_len()
+        val c = stb_clamp(self.cursor_cp, 0, total)
+        val a = stb_clamp(self.sel_anchor_cp, 0, total)
         if not extend_sel and a != c:
             val s0 = if a < c: a else: c
             self.cursor_cp = s0
             self.sel_anchor_cp = s0
             return
-        val next_c = if c > 0: c - 1 else: 0
+        val next_c = self.buf.prev_grapheme_cp(c)
         self.cursor_cp = next_c
         if not extend_sel:
             self.sel_anchor_cp = next_c
 
     me move_right(extend_sel: bool):
-        val total = _stf_cp_len(self.text)
-        val c = _stf_clamp(self.cursor_cp, 0, total)
-        val a = _stf_clamp(self.sel_anchor_cp, 0, total)
+        self.flush_ime_preedit()
+        self._sync_buf()
+        self.buf.break_undo_coalesce()
+        val total = self.buf.codepoint_len()
+        val c = stb_clamp(self.cursor_cp, 0, total)
+        val a = stb_clamp(self.sel_anchor_cp, 0, total)
         if not extend_sel and a != c:
             val s1 = if a > c: a else: c
             self.cursor_cp = s1
             self.sel_anchor_cp = s1
             return
-        val next_c = if c < total: c + 1 else: total
+        val next_c = self.buf.next_grapheme_cp(c)
+        self.cursor_cp = next_c
+        if not extend_sel:
+            self.sel_anchor_cp = next_c
+
+    me move_word_left(extend_sel: bool):
+        self.flush_ime_preedit()
+        self._sync_buf()
+        self.buf.break_undo_coalesce()
+        val total = self.buf.codepoint_len()
+        val c = stb_clamp(self.cursor_cp, 0, total)
+        val next_c = self.buf.prev_word_cp(c)
+        self.cursor_cp = next_c
+        if not extend_sel:
+            self.sel_anchor_cp = next_c
+
+    me move_word_right(extend_sel: bool):
+        self.flush_ime_preedit()
+        self._sync_buf()
+        self.buf.break_undo_coalesce()
+        val total = self.buf.codepoint_len()
+        val c = stb_clamp(self.cursor_cp, 0, total)
+        val next_c = self.buf.next_word_cp(c)
         self.cursor_cp = next_c
         if not extend_sel:
             self.sel_anchor_cp = next_c
 
     me move_home(extend_sel: bool):
+        self.flush_ime_preedit()
+        self._sync_buf()
+        self.buf.break_undo_coalesce()
         self.cursor_cp = 0
         if not extend_sel:
             self.sel_anchor_cp = 0
 
     me move_end(extend_sel: bool):
-        val total = _stf_cp_len(self.text)
+        self.flush_ime_preedit()
+        self._sync_buf()
+        self.buf.break_undo_coalesce()
+        val total = self.buf.codepoint_len()
         self.cursor_cp = total
         if not extend_sel:
             self.sel_anchor_cp = total
 
     me select_all():
-        val total = _stf_cp_len(self.text)
+        self.flush_ime_preedit()
+        self._sync_buf()
+        self.buf.break_undo_coalesce()
+        val total = self.buf.codepoint_len()
         self.sel_anchor_cp = 0
         self.cursor_cp = total
+
+    me copy_selection() -> text:
+        if self.is_password or not self.has_selection():
+            return ""
+        self.selected_text()
+
+    me cut_selection() -> text:
+        self.flush_ime_preedit()
+        if self.is_password or not self.has_selection():
+            return ""
+        val copied = self.selected_text()
+        val rng = self.selection_range()
+        self._delete_range_cp(rng.0, rng.1, STUDIO_EDIT_OTHER)
+        copied
+
+    me paste_text(clip: text):
+        self.flush_ime_preedit()
+        val sanitized = stb_sanitize_single_line(clip)
+        if sanitized == "":
+            return
+        self._sync_buf()
+        val total = self.buf.codepoint_len()
+        val c = stb_clamp(self.cursor_cp, 0, total)
+        val a = stb_clamp(self.sel_anchor_cp, 0, total)
+        val s0 = if a <= c: a else: c
+        val s1 = if a >= c: a else: c
+        self.buf.push_undo(c, a, STUDIO_EDIT_OTHER)
+        val after_cp = self.buf.replace_cp_range(s0, s1, sanitized)
+        self.text = self.buf.text
+        self.revision = self.buf.revision
+        self.cursor_cp = after_cp
+        self.sel_anchor_cp = after_cp
+        self.buf.note_edit_after(after_cp, STUDIO_EDIT_OTHER)
+
+    me undo() -> bool:
+        self.flush_ime_preedit()
+        self._sync_buf()
+        val res = self.buf.undo(self.cursor_cp, self.sel_anchor_cp)
+        if not res.0:
+            return false
+        self.text = self.buf.text
+        self.revision = self.buf.revision
+        self.cursor_cp = res.1
+        self.sel_anchor_cp = res.2
+        true
+
+    me redo() -> bool:
+        self.flush_ime_preedit()
+        self._sync_buf()
+        val res = self.buf.redo(self.cursor_cp, self.sel_anchor_cp)
+        if not res.0:
+            return false
+        self.text = self.buf.text
+        self.revision = self.buf.revision
+        self.cursor_cp = res.1
+        self.sel_anchor_cp = res.2
+        true
+
+    me _ensure_advs(fonts: StudioMultiScriptFonts, size_px: i64) -> [i64]:
+        self._sync_buf()
+        val n_cp = self.buf.codepoint_len()
+        if (self.cached_rev == self.revision and
+            self.cached_size_px == size_px and
+            self.cached_advs_px.len() == n_cp + 1):
+            return self.cached_advs_px
+        val display_txt = if self.is_password: _stf_mask_stars(n_cp) else: self.text
+        val advs = studio_prefix_advances_px(display_txt, fonts, size_px)
+        self.cached_advs_px = advs
+        self.cached_rev = self.revision
+        self.cached_size_px = size_px
+        advs
+
+    me warm_layout_cache(fonts: StudioMultiScriptFonts, size_px: i64):
+        val _ = self._ensure_advs(fonts, size_px)
+
+    me on_pointer_down(rel_x_px: i64, shift_down: bool, now_ms: i64, fonts: StudioMultiScriptFonts, size_px: i64):
+        self.flush_ime_preedit()
+        self._sync_buf()
+        self.buf.break_undo_coalesce()
+        val dt = now_ms - self.last_click_ms
+        val dx = _stf_abs(rel_x_px - self.last_click_x_px)
+        if (not shift_down and self.click_streak > 0 and
+            dt >= 0 and dt <= STUDIO_DBLCLICK_MS and dx <= STUDIO_DBLCLICK_SLOP_PX):
+            self.click_streak = if self.click_streak >= 3: 1 else: self.click_streak + 1
+        else:
+            self.click_streak = 1
+        self.last_click_ms = now_ms
+        self.last_click_x_px = rel_x_px
+
+        val total = self.buf.codepoint_len()
+        if total == 0:
+            self.cursor_cp = 0
+            self.sel_anchor_cp = 0
+            self.is_dragging = (self.click_streak == 1)
+            return
+
+        if self.click_streak == 3:
+            self.sel_anchor_cp = 0
+            self.cursor_cp = total
+            self.is_dragging = false
+            return
+
+        val advs = self._ensure_advs(fonts, size_px)
+        val chosen = stb_hit_test_advances(advs, rel_x_px + self.scroll_x_px)
+        if self.click_streak == 2:
+            val bounds = self.buf.word_bounds_at(chosen)
+            self.sel_anchor_cp = bounds.0
+            self.cursor_cp = bounds.1
+            self.is_dragging = false
+            return
+
+        self.cursor_cp = chosen
+        if not shift_down:
+            self.sel_anchor_cp = chosen
+        self.is_dragging = true
+
+    me on_pointer_drag(rel_x_px: i64, viewport_w: i64, fonts: StudioMultiScriptFonts, size_px: i64) -> bool:
+        if not self.is_dragging:
+            return false
+        self._sync_buf()
+        val advs = self._ensure_advs(fonts, size_px)
+        val n_cp = advs.len() - 1
+        val total_w = advs[n_cp]
+        val max_scroll = if viewport_w > 4 and total_w > viewport_w - 3: total_w - (viewport_w - 3) else: 0
+        val old_scroll = self.scroll_x_px
+        var eff_scroll = stb_clamp(self.scroll_x_px, 0, max_scroll)
+        if rel_x_px < 0:
+            val over_l = -rel_x_px
+            val step_l = if over_l > 8: over_l else: 8
+            eff_scroll = stb_clamp(eff_scroll - step_l, 0, max_scroll)
+        elif viewport_w > 0 and rel_x_px > viewport_w:
+            val over_r = rel_x_px - viewport_w
+            val step_r = if over_r > 8: over_r else: 8
+            eff_scroll = stb_clamp(eff_scroll + step_r, 0, max_scroll)
+        self.scroll_x_px = eff_scroll
+        val target_x = rel_x_px + self.scroll_x_px
+        val chosen = stb_hit_test_advances(advs, target_x)
+        val changed = (chosen != self.cursor_cp) or (self.scroll_x_px != old_scroll)
+        self.cursor_cp = chosen
+        changed
+
+    me on_pointer_up():
+        self.is_dragging = false
 
     me click_at_x(rel_x_px: i64, fonts: StudioMultiScriptFonts, size_px: i64):
         self.click_at_x_extend(rel_x_px, false, fonts, size_px)
 
     me click_at_x_extend(rel_x_px: i64, extend_sel: bool, fonts: StudioMultiScriptFonts, size_px: i64):
+        self.flush_ime_preedit()
+        self._sync_buf()
         if self.text == "":
             self.cursor_cp = 0
             if not extend_sel:
                 self.sel_anchor_cp = 0
             return
-        val display_txt = if self.is_password: _stf_mask_stars(_stf_cp_len(self.text)) else: self.text
-        val advs = studio_prefix_advances_px(display_txt, fonts, size_px)
-        val n_cp = advs.len() - 1
-        val target_x = rel_x_px + self.scroll_x_px
-        var chosen: i64 = 0
-        if target_x <= advs[0]:
-            chosen = 0
-        elif target_x >= advs[n_cp]:
-            chosen = n_cp
-        else:
-            var lo: i64 = 0
-            var hi: i64 = n_cp
-            while lo + 1 < hi:
-                val mid = (lo + hi) / 2
-                if advs[mid] <= target_x:
-                    lo = mid
-                else:
-                    hi = mid
-            val d_lo = target_x - advs[lo]
-            val d_hi = advs[lo + 1] - target_x
-            chosen = if d_lo <= d_hi: lo else: lo + 1
+        val advs = self._ensure_advs(fonts, size_px)
+        val chosen = stb_hit_test_advances(advs, rel_x_px + self.scroll_x_px)
         self.cursor_cp = chosen
         if not extend_sel:
             self.sel_anchor_cp = chosen
@@ -313,10 +519,9 @@ class StudioTextFieldState:
         if viewport_w <= 4 or self.text == "":
             self.scroll_x_px = 0
             return
-        val display_txt = if self.is_password: _stf_mask_stars(_stf_cp_len(self.text)) else: self.text
-        val advs = studio_prefix_advances_px(display_txt, fonts, size_px)
+        val advs = self._ensure_advs(fonts, size_px)
         val n_cp = advs.len() - 1
-        val c = _stf_clamp(self.cursor_cp, 0, n_cp)
+        val c = stb_clamp(self.cursor_cp, 0, n_cp)
         val caret_x = advs[c]
         var eff = self.scroll_x_px
         if eff < 0:
@@ -347,13 +552,13 @@ fn studio_draw_text_field_fast(
 ):
     if w <= 0 or h <= 0:
         return
-    var rad: i32 = if is_liquid: 12 else: 8
+    var rad: i32 = if is_liquid: 12i32 else: 8i32
     val max_rad: i32 = (h / 2).to_i32()
     if rad > max_rad:
         rad = max_rad
     eng.draw_rounded_rect(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), rad, bg)
     val brd_col = if state.focused: accent else: border
-    val brd_thick: i32 = if state.focused: 2 else: 1
+    val brd_thick: i32 = if state.focused: 2i32 else: 1i32
     eng.draw_rounded_rect_outline(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), rad, brd_col, brd_thick)
 
     val pad_x: i64 = 10
@@ -366,33 +571,53 @@ fn studio_draw_text_field_fast(
     eng.set_clip(inner_x.to_i32(), inner_y.to_i32(), inner_w.to_i32(), inner_h.to_i32())
 
     val metrics = studio_caret_metrics(fonts.ui_sans, y, h, size_px)
-    if state.text == "":
+    val has_preedit = state.ime_preedit != ""
+
+    if state.text == "" and not has_preedit:
         if state.placeholder != "":
             studio_draw_multiscript_text_ephemeral(eng, fonts, inner_x, y, h, state.placeholder, dim, size_px)
         if state.focused:
-            eng.draw_rect_filled(inner_x.to_i32(), metrics.caret_y.to_i32(), 2, metrics.caret_h.to_i32(), accent)
+            eng.draw_rect_filled(inner_x.to_i32(), metrics.caret_y.to_i32(), 2i32, metrics.caret_h.to_i32(), accent)
         eng.clear_clip()
         return
 
-    val display_txt = if state.is_password: _stf_mask_stars(_stf_cp_len(state.text)) else: state.text
-    val advs = studio_prefix_advances_px(display_txt, fonts, size_px)
-    val n_cp = advs.len() - 1
-    val cur = _stf_clamp(state.cursor_cp, 0, n_cp)
-    val anc = _stf_clamp(state.sel_anchor_cp, 0, n_cp)
-    val caret_rel_x = advs[cur]
+    val n_cp = state.codepoint_len()
+    val display_txt = if state.is_password: _stf_mask_stars(n_cp) else: state.text
+    val can_reuse_cache = (
+        state.cached_rev == state.revision and
+        state.cached_size_px == size_px and
+        state.cached_advs_px.len() == n_cp + 1
+    )
+    val advs = if can_reuse_cache: state.cached_advs_px else: studio_prefix_advances_px(display_txt, fonts, size_px)
+    val cur = stb_clamp(state.cursor_cp, 0, n_cp)
+    val anc = stb_clamp(state.sel_anchor_cp, 0, n_cp)
 
-    var eff_scroll = state.scroll_x_px
+    var pre_advs: [i64] = [0i64]
+    var pre_cp_len: i64 = 0
+    var pre_w: i64 = 0
+    var pre_caret_px: i64 = 0
+    if has_preedit:
+        pre_advs = studio_prefix_advances_px(state.ime_preedit, fonts, size_px)
+        pre_cp_len = pre_advs.len() - 1
+        pre_w = pre_advs[pre_cp_len]
+        val p_end = if state.ime_cursor_end_cp > 0: stb_clamp(state.ime_cursor_end_cp, 0, pre_cp_len) else: pre_cp_len
+        pre_caret_px = pre_advs[p_end]
+
+    val caret_rel_x = advs[cur] + pre_caret_px
+
+    var eff_scroll = if state.focused or state.is_dragging: state.scroll_x_px else: 0
     if eff_scroll < 0:
         eff_scroll = 0
-    if caret_rel_x - eff_scroll > inner_w - 3:
-        eff_scroll = caret_rel_x - (inner_w - 3)
-    if caret_rel_x - eff_scroll < 0:
-        eff_scroll = caret_rel_x
-    if eff_scroll < 0:
-        eff_scroll = 0
+    if state.focused or state.is_dragging:
+        if caret_rel_x - eff_scroll > inner_w - 3:
+            eff_scroll = caret_rel_x - (inner_w - 3)
+        if caret_rel_x - eff_scroll < 0:
+            eff_scroll = caret_rel_x
+        if eff_scroll < 0:
+            eff_scroll = 0
 
     val text_draw_x = inner_x - eff_scroll
-    if anc != cur:
+    if anc != cur and not has_preedit:
         val s0 = if anc < cur: anc else: cur
         val s1 = if anc > cur: anc else: cur
         var sx0 = text_draw_x + advs[s0]
@@ -402,16 +627,43 @@ fn studio_draw_text_field_fast(
         if sx1 > inner_x + inner_w:
             sx1 = inner_x + inner_w
         if sx1 > sx0:
-            val sel_col = (accent & 0x00FFFFFFu32) | 0x55000000u32
+            val sel_col = ((accent & 0x00FFFFFFu32) | 0x55000000u32).to_u32()
             eng.draw_rect_blend(sx0.to_i32(), metrics.caret_y.to_i32(), (sx1 - sx0).to_i32(), metrics.caret_h.to_i32(), sel_col)
 
-    studio_draw_multiscript_text_ephemeral(eng, fonts, text_draw_x, y, h, display_txt, fg, size_px)
+    if not has_preedit:
+        studio_draw_multiscript_text_ephemeral(eng, fonts, text_draw_x, y, h, display_txt, fg, size_px)
+    else:
+        val b_cur = if state.is_password: cur else: (if state.buf.text == state.text: state.buf.byte_offset_for_cp(cur) else: StudioTextBuffer.create(display_txt).byte_offset_for_cp(cur))
+        val d_bytes = display_txt.byte_len()
+        val before_txt = if b_cur > 0: display_txt.slice(0, b_cur) else: ""
+        val after_txt = if b_cur < d_bytes: display_txt.slice(b_cur, d_bytes) else: ""
+        if before_txt != "":
+            studio_draw_multiscript_text_ephemeral(eng, fonts, text_draw_x, y, h, before_txt, fg, size_px)
+        val pre_x = text_draw_x + advs[cur]
+        studio_draw_multiscript_text_ephemeral(eng, fonts, pre_x, y, h, state.ime_preedit, fg, size_px)
+        val ul_y = metrics.caret_y + metrics.caret_h - 1
+        val muted_ul = ((fg & 0x00FFFFFFu32) | 0x88000000u32).to_u32()
+        if pre_w > 0:
+            eng.draw_rect_blend(pre_x.to_i32(), ul_y.to_i32(), pre_w.to_i32(), 1i32, muted_ul)
+            val cs = stb_clamp(state.ime_cursor_start_cp, 0, pre_cp_len)
+            val ce = stb_clamp(state.ime_cursor_end_cp, cs, pre_cp_len)
+            if ce > cs:
+                val ax0 = pre_x + pre_advs[cs]
+                val aw = pre_advs[ce] - pre_advs[cs]
+                if aw > 0:
+                    eng.draw_rect_filled(ax0.to_i32(), (ul_y - 1).to_i32(), aw.to_i32(), 2i32, accent)
+            else:
+                eng.draw_rect_filled(pre_x.to_i32(), (ul_y - 1).to_i32(), pre_w.to_i32(), 2i32, accent)
+        if after_txt != "":
+            studio_draw_multiscript_text_ephemeral(eng, fonts, pre_x + pre_w, y, h, after_txt, fg, size_px)
 
     if state.focused:
         val cx = text_draw_x + caret_rel_x
         if cx >= inner_x - 1 and cx <= inner_x + inner_w:
-            eng.draw_rect_filled(cx.to_i32(), metrics.caret_y.to_i32(), 2, metrics.caret_h.to_i32(), accent)
+            eng.draw_rect_filled(cx.to_i32(), metrics.caret_y.to_i32(), 2i32, metrics.caret_h.to_i32(), accent)
 
     eng.clear_clip()
 
+export STUDIO_DBLCLICK_MS, STUDIO_DBLCLICK_SLOP_PX, STUDIO_MOD_CTRL, STUDIO_MOD_META
+export studio_is_primary_mod
 export StudioTextFieldState, studio_draw_text_field_fast
