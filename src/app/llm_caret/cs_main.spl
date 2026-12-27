@@ -177,21 +177,32 @@ fn cs_session_from_args(args: [text]) -> text:
     session
 
 var _cs_a2ui_store_ready: bool = false
-var _cs_a2ui_store: CaretA2uiSessionStore = CaretA2uiSessionStore.new()
+var _cs_a2ui_store: CaretA2uiSessionStore? = None
+
+fn _cs_get_a2ui_store() -> CaretA2uiSessionStore:
+    match _cs_a2ui_store:
+        case Some(s): s
+        case None:
+            val fresh = CaretA2uiSessionStore.new()
+            _cs_a2ui_store = Some(fresh)
+            _cs_a2ui_store_ready = true
+            fresh
 
 fn _cs_ensure_a2ui_store():
-    if not _cs_a2ui_store_ready:
-        _cs_a2ui_store = CaretA2uiSessionStore.new()
+    if not _cs_a2ui_store_ready or _cs_a2ui_store.is_none():
+        _cs_a2ui_store = Some(CaretA2uiSessionStore.new())
         _cs_a2ui_store_ready = true
 
 fn cs_a2ui_reset_store():
-    _cs_a2ui_store = CaretA2uiSessionStore.new()
+    _cs_a2ui_store = Some(CaretA2uiSessionStore.new())
     _cs_a2ui_store_ready = true
 
 fn cs_a2ui_live_badge(session_name: text) -> text:
     if not _cs_a2ui_store_ready:
         return ""
-    _cs_a2ui_store.session_live_status_badge(session_name)
+    match _cs_a2ui_store:
+        case Some(s): s.session_live_status_badge(session_name)
+        case None: ""
 
 fn cs_a2ui_status_dashboard(d: CsDashboard) -> CsDashboard:
     val badge = cs_a2ui_live_badge(d.session)
@@ -213,8 +224,13 @@ fn cs_a2ui_status_dashboard(d: CsDashboard) -> CsDashboard:
 fn cs_a2ui_tick(d: CsDashboard, now_ms: i64) -> (CsDashboard, bool):
     if not _cs_a2ui_store_ready:
         return (d, false)
+    var store = match _cs_a2ui_store:
+        case Some(s): s
+        case None: return (d, false)
     val views = cs_dashboard_session_views(d)
-    match _cs_a2ui_store.poll_watched_screen(d, views, now_ms):
+    val res = store.poll_watched_screen(d, views, now_ms)
+    _cs_a2ui_store = Some(store)
+    match res:
         case Ok(msg):
             if msg == "":
                 return (d, false)
@@ -231,13 +247,37 @@ fn cs_a2ui_step(d: CsDashboard, line: text) -> (CsDashboard, text, bool):
 
 var _cs_sub_store_ready: bool = false
 var _cs_sub_store_path: text = ""
-var _cs_sub_store: CaretSubscriptionStoreV1 = CaretSubscriptionStoreV1.new("")
-var _cs_login_agent: CaretLoginAgentV1 = CaretLoginAgentV1.new(CaretSubscriptionStoreV1.new(""))
-var _cs_remote_sub_table: RemoteHostSubscriptionTableV1 = RemoteHostSubscriptionTableV1.new()
+var _cs_sub_store: CaretSubscriptionStoreV1? = None
+var _cs_login_agent: CaretLoginAgentV1? = None
+var _cs_remote_sub_table: RemoteHostSubscriptionTableV1? = None
 var _cs_auth_ide_host: IdeA2uiHost? = None
 var _cs_auth_a2ui_mounted: bool = false
 var _cs_auth_scope: text = "local"
 var _cs_auth_selected_sub_id: text = ""
+
+fn _cs_get_sub_store() -> CaretSubscriptionStoreV1:
+    match _cs_sub_store:
+        case Some(s): s
+        case None:
+            val fresh = CaretSubscriptionStoreV1.new(_cs_resolve_sub_store_path())
+            _cs_sub_store = Some(fresh)
+            fresh
+
+fn _cs_get_login_agent() -> CaretLoginAgentV1:
+    match _cs_login_agent:
+        case Some(a): a
+        case None:
+            val fresh = CaretLoginAgentV1.new(_cs_get_sub_store())
+            _cs_login_agent = Some(fresh)
+            fresh
+
+fn _cs_get_remote_sub_table() -> RemoteHostSubscriptionTableV1:
+    match _cs_remote_sub_table:
+        case Some(t): t
+        case None:
+            val fresh = RemoteHostSubscriptionTableV1.new()
+            _cs_remote_sub_table = Some(fresh)
+            fresh
 
 fn _cs_resolve_sub_store_path() -> text:
     if _cs_sub_store_path != "":
@@ -253,19 +293,24 @@ fn _cs_resolve_sub_store_path() -> text:
     "/tmp/caret-subscriptions.sdn"
 
 fn _cs_ensure_sub_store():
-    if _cs_sub_store_ready:
+    if _cs_sub_store_ready and _cs_sub_store.is_some() and _cs_login_agent.is_some() and _cs_remote_sub_table.is_some():
         return
     val path = _cs_resolve_sub_store_path()
-    _cs_sub_store = match CaretSubscriptionStoreV1.load_or_new(path):
-        case Ok(loaded): loaded
+    val loaded = match CaretSubscriptionStoreV1.load_or_new(path):
+        case Ok(s): s
         case Err(_): CaretSubscriptionStoreV1.new(path)
-    _cs_login_agent = CaretLoginAgentV1.new(_cs_sub_store)
+    _cs_sub_store = Some(loaded)
+    _cs_login_agent = Some(CaretLoginAgentV1.new(loaded))
+    if _cs_remote_sub_table.is_none():
+        _cs_remote_sub_table = Some(RemoteHostSubscriptionTableV1.new())
     _cs_sub_store_ready = true
 
 fn cs_sub_reset_store(store_path: text):
     _cs_sub_store_path = store_path
     _cs_sub_store_ready = false
-    _cs_remote_sub_table = RemoteHostSubscriptionTableV1.new()
+    _cs_sub_store = None
+    _cs_login_agent = None
+    _cs_remote_sub_table = Some(RemoteHostSubscriptionTableV1.new())
     _cs_auth_ide_host = None
     _cs_auth_a2ui_mounted = false
     _cs_auth_scope = "local"
@@ -274,11 +319,11 @@ fn cs_sub_reset_store(store_path: text):
 
 fn cs_sub_store_snapshot() -> CaretSubscriptionStoreV1:
     _cs_ensure_sub_store()
-    _cs_sub_store
+    _cs_get_sub_store()
 
 fn cs_login_agent_snapshot() -> CaretLoginAgentV1:
     _cs_ensure_sub_store()
-    _cs_login_agent
+    _cs_get_login_agent()
 
 fn cs_auth_a2ui_host_snapshot() -> IdeA2uiHost?:
     _cs_auth_ide_host
@@ -287,14 +332,18 @@ fn cs_sub_step(d: CsDashboard, line: text) -> (CsDashboard, text, bool):
     _cs_step(d, line)
 
 fn _cs_sub_sync_from_agent():
-    _cs_sub_store = _cs_login_agent.store
+    val agent = _cs_get_login_agent()
+    _cs_sub_store = Some(agent.store)
 
 fn _cs_sub_sync_to_agent():
-    _cs_login_agent.store = _cs_sub_store
+    var agent = _cs_get_login_agent()
+    agent.store = _cs_get_sub_store()
+    _cs_login_agent = Some(agent)
 
 fn _cs_sub_save_quiet() -> text:
     _cs_sub_sync_to_agent()
-    match _cs_sub_store.save():
+    val store = _cs_get_sub_store()
+    match store.save():
         case Ok(_): ""
         case Err(err): err
 
@@ -350,7 +399,7 @@ fn _cs_ensure_auth_surface_synced(now_ms: i64) -> Result<IdeA2uiHost, text>:
             host, "caret.auth", "local_operator", "caret_auth_local_secret_2026", now_ms
         )?
         _cs_auth_a2ui_mounted = true
-    val _tree = caret_auth_a2ui_sync(host, "caret.auth", _cs_sub_store, _cs_login_agent, _cs_auth_scope)?
+    val _tree = caret_auth_a2ui_sync(host, "caret.auth", _cs_get_sub_store(), _cs_get_login_agent(), _cs_auth_scope)?
     _cs_auth_ide_host = Some(host)
     Ok(host)
 
@@ -406,25 +455,27 @@ fn _cs_format_login_handoff(profile: SubscriptionProfileV1, sess: CaretLoginSess
     lines.join("\n")
 
 fn _cs_sub_handle_list(words: [text]) -> text:
+    val store = _cs_get_sub_store()
+    val agent = _cs_get_login_agent()
     var prov_filter: ProviderCliProviderV1? = None
     if words.len() >= 3:
         match decode_provider_cli_provider_v1(words[2]):
             case Ok(p): prov_filter = Some(p)
             case Err(_): return "sub error: unknown provider '" + words[2] + "'"
-    val profiles = _cs_sub_store.list_profiles(prov_filter)
+    val profiles = store.list_profiles(prov_filter)
     if profiles.len() == 0:
         return "(no subscriptions configured)\n"
     var out = ""
     for p in profiles:
         val prov_name = subscription_provider_name_v1(p.provider)
-        val active_opt = _cs_sub_store.active_subscription(_cs_auth_scope, p.provider)
+        val active_opt = store.active_subscription(_cs_auth_scope, p.provider)
         val is_active = match active_opt:
             case Some(ap): ap.sub_id == p.sub_id
             case None: false
-        val sess_opt = _cs_login_agent.find_session(p.sub_id)
+        val sess_opt = agent.find_session(p.sub_id)
         val effective_state = match sess_opt:
             case Some(s): s.state
-            case None: _cs_sub_store.profile_status(p.sub_id)
+            case None: store.profile_status(p.sub_id)
         val marker = if is_active: "*" else: " "
         out = out + marker + " " + p.sub_id + "  " + prov_name + "  " +
             _cs_handoff_state_label(effective_state) + "  " + p.label +
@@ -501,18 +552,22 @@ fn _cs_sub_handle_add(words: [text], now_ms: i64) -> text:
     profile.is_default = is_default
     profile.created_at_ms = now_ms
 
-    match _cs_sub_store.add_profile(profile):
+    var store = _cs_get_sub_store()
+    match store.add_profile(profile):
         case Err(e): return "sub add error: " + e
         case Ok(_): ()
-    match _cs_sub_store.ensure_profile_dirs(sub_id):
+    match store.ensure_profile_dirs(sub_id):
         case Err(e): return "sub add error: " + e
         case Ok(_): ()
     if is_default:
-        val _sw = _cs_sub_store.set_active_subscription(_cs_auth_scope, prov, sub_id)
+        val _sw = store.set_active_subscription(_cs_auth_scope, prov, sub_id)
+    _cs_sub_store = Some(store)
     if remote_host != "":
-        match _cs_remote_sub_table.register_remote_subscription(remote_host, profile, smux_session, true, now_ms):
+        var rtable = _cs_get_remote_sub_table()
+        match rtable.register_remote_subscription(remote_host, profile, smux_session, true, now_ms):
             case Err(e): return "sub add error (remote): " + e
             case Ok(_): ()
+        _cs_remote_sub_table = Some(rtable)
     val save_err = _cs_sub_save_quiet()
     if save_err != "":
         return "sub add error: " + save_err
@@ -523,10 +578,11 @@ fn _cs_sub_handle_login(words: [text], now_ms: i64) -> text:
     if words.len() < 3:
         return "usage: /sub login <sub_id> [--remote <ssh_target>] [--hook <path>] [--output <text>] [--open-browser] [--spawn]"
     val sub_id = words[2]
-    val profile = match _cs_sub_store.find_profile(sub_id):
+    val store = _cs_get_sub_store()
+    val profile = match store.find_profile(sub_id):
         case Some(p): p
         case None: return "sub login error: subscription not found: " + sub_id
-    match _cs_sub_store.ensure_profile_dirs(sub_id):
+    match store.ensure_profile_dirs(sub_id):
         case Err(e): return "sub login error: " + e
         case Ok(_): ()
 
@@ -561,7 +617,8 @@ fn _cs_sub_handle_login(words: [text], now_ms: i64) -> text:
             return "sub login error: unknown option " + flag
         i = i + 2
 
-    val existing_opt = _cs_login_agent.find_session(sub_id)
+    var agent = _cs_get_login_agent()
+    val existing_opt = agent.find_session(sub_id)
     val can_reuse_active = match existing_opt:
         case Some(s):
             (s.state != LoginHandoffStateV1.Authenticated and
@@ -576,14 +633,16 @@ fn _cs_sub_handle_login(words: [text], now_ms: i64) -> text:
         if hook_path == "" and profile.auth_mode == SubscriptionAuthModeV1.BrowserOAuth:
             hook_path = login_browser_hook_create_v1(profile.config_dir + "/.login_browser_url.txt").unwrap_or("")
         _cs_sub_sync_to_agent()
-        match _cs_login_agent.begin_login(profile, is_remote, ssh_target, hook_path, now_ms):
+        agent = _cs_get_login_agent()
+        match agent.begin_login(profile, is_remote, ssh_target, hook_path, now_ms):
             case Ok(s): s
             case Err(e): return "sub login error: " + e
 
     if output_chunk != "":
-        sess = match _cs_login_agent.ingest_cli_output(sub_id, output_chunk, now_ms):
+        sess = match agent.ingest_cli_output(sub_id, output_chunk, now_ms):
             case Ok(s): s
             case Err(e): return "sub login error: " + e
+    _cs_login_agent = Some(agent)
 
     var open_note = ""
     if open_browser and sess.challenge.auth_url != "" and not sess.is_remote:
@@ -629,9 +688,11 @@ fn _cs_sub_handle_input(words: [text], now_ms: i64) -> text:
         i = i + 1
     val input_text = parts.join(" ")
     _cs_sub_sync_to_agent()
-    match _cs_login_agent.submit_user_input(sub_id, input_text, now_ms):
+    var agent = _cs_get_login_agent()
+    match agent.submit_user_input(sub_id, input_text, now_ms):
         case Err(e): "sub input error: " + e
         case Ok(sess):
+            _cs_login_agent = Some(agent)
             _cs_sub_sync_from_agent()
             _cs_sync_auth_surface_if_mounted(now_ms)
             "queued user input for " + sub_id + " (state=" + _cs_handoff_state_label(sess.state) +
@@ -662,9 +723,11 @@ fn _cs_sub_handle_confirm(words: [text], now_ms: i64) -> text:
         i = i + 2
 
     _cs_sub_sync_to_agent()
-    val confirming = match _cs_login_agent.confirm_browser_complete(sub_id, now_ms):
+    var agent = _cs_get_login_agent()
+    val confirming = match agent.confirm_browser_complete(sub_id, now_ms):
         case Ok(s): s
         case Err(e): return "sub confirm error: " + e
+    _cs_login_agent = Some(agent)
 
     if not has_explicit_code:
         if confirming.env_plan.status_argv.len() == 0:
@@ -684,9 +747,10 @@ fn _cs_sub_handle_confirm(words: [text], now_ms: i64) -> text:
         exit_code = res.2 as i64
         status_output = res.0 + "\n" + res.1
 
-    match _cs_login_agent.complete_status_check(sub_id, exit_code, status_output, now_ms):
+    match agent.complete_status_check(sub_id, exit_code, status_output, now_ms):
         case Err(e): "sub confirm error: " + e
         case Ok(done_sess):
+            _cs_login_agent = Some(agent)
             _cs_sub_sync_from_agent()
             val save_err = _cs_sub_save_quiet()
             _cs_sync_auth_surface_if_mounted(now_ms)
@@ -710,14 +774,16 @@ fn _cs_sub_handle_status(words: [text], now_ms: i64) -> text:
         else:
             return "usage: /sub status [sub_id] [--scope <scope>]"
     if target_sub != "":
-        val profile = match _cs_sub_store.find_profile(target_sub):
+        val store = _cs_get_sub_store()
+        val agent = _cs_get_login_agent()
+        val profile = match store.find_profile(target_sub):
             case Some(p): p
             case None: return "sub status error: subscription not found: " + target_sub
-        match _cs_login_agent.find_session(target_sub):
+        match agent.find_session(target_sub):
             case Some(sess):
                 return _cs_format_login_handoff(profile, sess)
             case None:
-                val st = _cs_sub_store.profile_status(target_sub)
+                val st = store.profile_status(target_sub)
                 return "sub[" + target_sub + "] provider=" + subscription_provider_name_v1(profile.provider) +
                     " state=" + _cs_handoff_state_label(st) + " dir=" + profile.config_dir
     _cs_auth_scope = scope
@@ -736,7 +802,8 @@ fn _cs_sub_handle_switch(words: [text], now_ms: i64) -> text:
     if words.len() < 3:
         return "usage: /sub switch <sub_id> [--scope <scope>] [--host <host_id>]"
     val sub_id = words[2]
-    val profile = match _cs_sub_store.find_profile(sub_id):
+    var store = _cs_get_sub_store()
+    val profile = match store.find_profile(sub_id):
         case Some(p): p
         case None: return "sub switch error: subscription not found: " + sub_id
     var scope = _cs_auth_scope
@@ -754,30 +821,34 @@ fn _cs_sub_handle_switch(words: [text], now_ms: i64) -> text:
             return "sub switch error: unknown option " + flag
         i = i + 2
     if host_id != "":
+        var rtable = _cs_get_remote_sub_table()
         var already_reg = false
-        for b in _cs_remote_sub_table.list_remote_subscriptions(host_id, Some(profile.provider)):
+        for b in rtable.list_remote_subscriptions(host_id, Some(profile.provider)):
             if b.sub_id == sub_id:
                 already_reg = true
                 break
         if not already_reg:
-            match _cs_remote_sub_table.register_remote_subscription(host_id, profile, "", true, now_ms):
+            match rtable.register_remote_subscription(host_id, profile, "", true, now_ms):
                 case Err(e): return "sub switch error (remote): " + e
                 case Ok(_): ()
         else:
-            match _cs_remote_sub_table.switch_remote_subscription(host_id, profile.provider, sub_id):
+            match rtable.switch_remote_subscription(host_id, profile.provider, sub_id):
                 case Err(e): return "sub switch error (remote): " + e
                 case Ok(_): ()
-        match _cs_sub_store.set_active_subscription(host_id, profile.provider, sub_id):
+        _cs_remote_sub_table = Some(rtable)
+        match store.set_active_subscription(host_id, profile.provider, sub_id):
             case Err(e): return "sub switch error: " + e
             case Ok(_): ()
+        _cs_sub_store = Some(store)
         val _sv = _cs_sub_save_quiet()
         _cs_sync_auth_surface_if_mounted(now_ms)
         return "switched " + subscription_provider_name_v1(profile.provider) + " (host=" + host_id + ") -> " + sub_id
 
     _cs_auth_scope = scope
-    match _cs_sub_store.set_active_subscription(scope, profile.provider, sub_id):
+    match store.set_active_subscription(scope, profile.provider, sub_id):
         case Err(e): return "sub switch error: " + e
         case Ok(_): ()
+    _cs_sub_store = Some(store)
     val save_err = _cs_sub_save_quiet()
     _cs_sync_auth_surface_if_mounted(now_ms)
     if save_err != "":
@@ -788,7 +859,8 @@ fn _cs_sub_handle_open(d: CsDashboard, words: [text], now_ms: i64) -> (CsDashboa
     if words.len() < 3:
         return (d, "usage: /sub open <sub_id> [--session <smux>] [--host <host_id>] [-- args...]")
     val sub_id = words[2]
-    val profile = match _cs_sub_store.find_profile(sub_id):
+    val store = _cs_get_sub_store()
+    val profile = match store.find_profile(sub_id):
         case Some(p): p
         case None: return (d, "sub open error: subscription not found: " + sub_id)
     var smux_session = ""
@@ -817,10 +889,12 @@ fn _cs_sub_handle_open(d: CsDashboard, words: [text], now_ms: i64) -> (CsDashboa
         extra_args.push(w)
         i = i + 1
 
-    if smux_session != "" and _cs_login_agent.find_session(sub_id).?:
-        val _set_s = _cs_login_agent.set_smux_session(sub_id, smux_session)
+    var agent = _cs_get_login_agent()
+    if smux_session != "" and agent.find_session(sub_id).?:
+        val _set_s = agent.set_smux_session(sub_id, smux_session)
+        _cs_login_agent = Some(agent)
 
-    val plan = match _cs_login_agent.auto_open_session_plan(_cs_sub_store, sub_id, extra_args):
+    val plan = match agent.auto_open_session_plan(store, sub_id, extra_args):
         case Ok(p): p
         case Err(e): return (d, "sub open error: " + e)
     val target_smux = if smux_session != "": smux_session else: login_env_plan_get_v1(plan, "CARET_SMUX_SESSION")
@@ -833,7 +907,7 @@ fn _cs_sub_handle_open(d: CsDashboard, words: [text], now_ms: i64) -> (CsDashboa
         return (d, "opened remote plan for " + sub_id + " host=" + host_id +
             " smux=" + target_smux + "\n  cmd: " + remote_cmd)
 
-    match _cs_sub_store.ensure_profile_dirs(sub_id):
+    match store.ensure_profile_dirs(sub_id):
         case Err(e): return (d, "sub open error: " + e)
         case Ok(_): ()
     val exe = cs_resolve_exe(plan.program)
@@ -886,23 +960,27 @@ fn _cs_sub_handle_logout(words: [text], now_ms: i64) -> text:
     if words.len() < 3:
         return "usage: /sub logout <sub_id>"
     val sub_id = words[2]
-    val profile = match _cs_sub_store.find_profile(sub_id):
+    var store = _cs_get_sub_store()
+    var agent = _cs_get_login_agent()
+    val profile = match store.find_profile(sub_id):
         case Some(p): p
         case None: return "sub logout error: subscription not found: " + sub_id
     var kept_sessions: [CaretLoginSessionV1] = []
-    for s in _cs_login_agent.sessions:
+    for s in agent.sessions:
         if s.sub_id != sub_id:
             kept_sessions.push(s)
-    _cs_login_agent.sessions = kept_sessions
+    agent.sessions = kept_sessions
+    _cs_login_agent = Some(agent)
     var idx: i64 = 0
-    while idx < _cs_sub_store.profiles.len():
-        if _cs_sub_store.profiles[idx].sub_id == sub_id:
-            var p = _cs_sub_store.profiles[idx]
+    while idx < store.profiles.len():
+        if store.profiles[idx].sub_id == sub_id:
+            var p = store.profiles[idx]
             p.last_verified_at_ms = 0
-            _cs_sub_store.profiles[idx] = p
+            store.profiles[idx] = p
             break
         idx = idx + 1
-    val _st = _cs_sub_store.update_profile_status(sub_id, LoginHandoffStateV1.Idle, now_ms)
+    val _st = store.update_profile_status(sub_id, LoginHandoffStateV1.Idle, now_ms)
+    _cs_sub_store = Some(store)
     val save_err = _cs_sub_save_quiet()
     _cs_sync_auth_surface_if_mounted(now_ms)
     if save_err != "":
@@ -913,11 +991,15 @@ fn _cs_sub_handle_remove(words: [text], now_ms: i64) -> text:
     if words.len() < 3:
         return "usage: /sub remove <sub_id>"
     val sub_id = words[2]
-    if _cs_login_agent.find_session(sub_id).?:
-        val _c = _cs_login_agent.cancel(sub_id)
-    match _cs_sub_store.remove_profile(sub_id):
+    var store = _cs_get_sub_store()
+    var agent = _cs_get_login_agent()
+    if agent.find_session(sub_id).?:
+        val _c = agent.cancel(sub_id)
+        _cs_login_agent = Some(agent)
+    match store.remove_profile(sub_id):
         case Err(e): return "sub remove error: " + e
         case Ok(_): ()
+    _cs_sub_store = Some(store)
     val save_err = _cs_sub_save_quiet()
     _cs_sync_auth_surface_if_mounted(now_ms)
     if save_err != "":
@@ -992,9 +1074,11 @@ fn _cs_sub_handle_a2ui(d: CsDashboard, words: [text], now_ms: i64) -> (CsDashboa
             next_d = opened_d
             side_note = opened_msg
         elif action_name == "auth.cancel":
-            if _cs_login_agent.find_session(sub_id).?:
-                match _cs_login_agent.cancel(sub_id):
+            var agent = _cs_get_login_agent()
+            if agent.find_session(sub_id).?:
+                match agent.cancel(sub_id):
                     case Ok(_):
+                        _cs_login_agent = Some(agent)
                         _cs_sub_sync_from_agent()
                         val _sv = _cs_sub_save_quiet()
                         side_note = "cancelled " + sub_id
@@ -1006,7 +1090,7 @@ fn _cs_sub_handle_a2ui(d: CsDashboard, words: [text], now_ms: i64) -> (CsDashboa
         val html = host.render_surface_html("caret.auth").unwrap_or("")
         val draft = host.surface_draft_text("caret.auth", "/draft/auth_input")
         return (d, "a2ui[caret.auth] scope=" + _cs_auth_scope +
-            " profiles=" + _cs_sub_store.profiles.len().to_string() +
+            " profiles=" + _cs_get_sub_store().profiles.len().to_string() +
             " draft=" + draft + "\n" + html)
     (d, "unknown /sub a2ui subcommand '" + op + "' (expected summary|json|html|draft|dispatch)")
 
@@ -1057,13 +1141,16 @@ fn _cs_step(d: CsDashboard, line: text) -> (CsDashboard, text, bool):
         return _cs_handle_sub_command(d, "/sub a2ui" + suffix, now_ms)
     if trimmed == "/a2ui" or trimmed.starts_with("/a2ui "):
         _cs_ensure_a2ui_store()
+        var a2ui_store = _cs_get_a2ui_store()
         val views = cs_dashboard_session_views(d)
-        match _cs_a2ui_store.handle_slash(d, views, trimmed, now_ms):
+        val slash_res = a2ui_store.handle_slash(d, views, trimmed, now_ms)
+        _cs_a2ui_store = Some(a2ui_store)
+        match slash_res:
             case Err(err):
                 return (d, "cs-a2ui error: " + err, false)
             case Ok(out):
                 if trimmed == "/a2ui select" or trimmed.starts_with("/a2ui select "):
-                    val sel_id = _cs_a2ui_store.session_selected_agent_id(d.session)
+                    val sel_id = a2ui_store.session_selected_agent_id(d.session)
                     if sel_id != "":
                         val (switched_d, _) = cs_handle_command(d, "/switch " + sel_id)
                         return (switched_d, out, false)
@@ -1075,9 +1162,9 @@ fn _cs_step(d: CsDashboard, line: text) -> (CsDashboard, text, bool):
     val (after_action, outcome) = cs_apply_action_with_subscriptions(
         after_cmd,
         action,
-        Some(_cs_sub_store),
-        Some(_cs_login_agent),
-        Some(_cs_remote_sub_table)
+        Some(_cs_get_sub_store()),
+        Some(_cs_get_login_agent()),
+        Some(_cs_get_remote_sub_table())
     )
     # Re-poll so the next frame shows the real post-action state rather than
     # the optimistic one the reducer produced.

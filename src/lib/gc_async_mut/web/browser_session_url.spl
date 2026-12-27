@@ -16,6 +16,7 @@ use std.common.encoding.utf8.{
 use std.gc_async_mut.http_client.types.{parse_url}
 
 val BROWSER_ADDRESS_MAX_BYTES: i64 = 2048
+pub val BROWSER_DEFAULT_SEARCH_URL_PREFIX: text = "https://www.google.com/search?q="
 
 fn _browser_utf8_continuation(byte: i64) -> bool:
     byte >= 0x80 and byte <= 0xBF
@@ -155,6 +156,145 @@ fn find_text(haystack: text, needle: text, start: i64) -> i64:
     val rel = haystack.substring(start).index_of(needle)
     if rel < 0: -1 else: start + rel
 
+fn _contains_whitespace(s: text) -> bool:
+    var i = 0
+    while i < s.byte_len():
+        val b = s.byte_at(i)
+        if b == 32 or b == 9 or b == 10 or b == 13 or b == 11 or b == 12:
+            return true
+        i = i + 1
+    false
+
+fn _is_valid_ipv4_literal(host: text) -> bool:
+    val parts = host.split(".")
+    if parts.len() != 4:
+        return false
+    var idx = 0
+    while idx < 4:
+        val part = parts[idx]
+        val n = part.byte_len()
+        if n == 0 or n > 3:
+            return false
+        if n > 1 and part.byte_at(0) == 48:
+            return false
+        var value: i64 = 0
+        var j = 0
+        while j < n:
+            val code = part.byte_at(j)
+            if code < 48 or code > 57:
+                return false
+            value = value * 10 + (code - 48)
+            j = j + 1
+        if value > 255:
+            return false
+        idx = idx + 1
+    true
+
+fn _is_valid_domain_tld(tld: text) -> bool:
+    val n = tld.byte_len()
+    if tld.starts_with("xn--"):
+        return n >= 5
+    if n < 2:
+        return false
+    var i = 0
+    while i < n:
+        val code = tld.byte_at(i)
+        if code < 97 or code > 122:
+            return false
+        i = i + 1
+    true
+
+fn _is_reserved_or_local_tld(tld: text) -> bool:
+    (
+        tld == "test" or tld == "local" or tld == "localhost" or
+        tld == "invalid" or tld == "internal" or tld == "example" or
+        tld == "lan" or tld == "arpa"
+    )
+
+fn _is_rfc2606_example_domain(host_lower: text) -> bool:
+    (
+        host_lower == "example.com" or
+        host_lower == "example.org" or
+        host_lower == "example.net"
+    )
+
+fn _is_ccsld_apex(labels: [text]) -> bool:
+    if labels.len() != 3:
+        return false
+    val sld = labels[1]
+    val tld = labels[2]
+    (
+        (sld == "co" and tld == "uk") or
+        (sld == "org" and tld == "uk") or
+        (sld == "co" and tld == "jp") or
+        (sld == "co" and tld == "kr") or
+        (sld == "com" and tld == "au") or
+        (sld == "com" and tld == "br")
+    )
+
+fn _should_prepend_www(host_lower: text, labels: [text]) -> bool:
+    if host_lower.starts_with("www."):
+        return false
+    val count = labels.len()
+    if count < 2:
+        return false
+    val tld = labels[count - 1]
+    if _is_reserved_or_local_tld(tld):
+        return false
+    if _is_rfc2606_example_domain(host_lower):
+        return false
+    count == 2 or _is_ccsld_apex(labels)
+
+fn _google_search_url(query: text) -> text:
+    "{BROWSER_DEFAULT_SEARCH_URL_PREFIX}{browser_url_form_encode(query)}"
+
+fn _normalize_bare_omnibox_input(clean: text) -> text:
+    if _contains_whitespace(clean):
+        return _google_search_url(clean)
+    var split_pos = clean.byte_len()
+    val slash_pos = find_text(clean, "/", 0)
+    if slash_pos >= 0 and slash_pos < split_pos:
+        split_pos = slash_pos
+    val query_pos = find_text(clean, "?", 0)
+    if query_pos >= 0 and query_pos < split_pos:
+        split_pos = query_pos
+    val hash_pos = find_text(clean, "#", 0)
+    if hash_pos >= 0 and hash_pos < split_pos:
+        split_pos = hash_pos
+    val authority_candidate = clean.slice(0, split_pos)
+    val rest = clean.slice(split_pos, clean.byte_len())
+    if authority_candidate == "" or not network_navigation_authority_valid(authority_candidate):
+        return _google_search_url(clean)
+    if authority_candidate.starts_with("["):
+        val close = authority_candidate.index_of("]")
+        val host_lower = authority_candidate.slice(0, close + 1).lower()
+        val port_part = authority_candidate.slice(close + 1, authority_candidate.byte_len())
+        if host_lower == "[::1]":
+            return "http://" + host_lower + port_part + rest
+        return "https://" + host_lower + port_part + rest
+    val colon = authority_candidate.index_of(":")
+    val host_lower = if colon >= 0:
+        authority_candidate.slice(0, colon).lower()
+    else:
+        authority_candidate.lower()
+    val port_part = if colon >= 0:
+        authority_candidate.slice(colon, authority_candidate.byte_len())
+    else:
+        ""
+    if host_lower == "localhost" or host_lower == "127.0.0.1":
+        return "http://" + host_lower + port_part + rest
+    if _is_valid_ipv4_literal(host_lower):
+        return "https://" + host_lower + port_part + rest
+    val labels = host_lower.split(".")
+    if labels.len() < 2:
+        return _google_search_url(clean)
+    val tld = labels[labels.len() - 1]
+    if not _is_valid_domain_tld(tld):
+        return _google_search_url(clean)
+    if _should_prepend_www(host_lower, labels):
+        return "https://www." + host_lower + port_part + rest
+    "https://" + host_lower + port_part + rest
+
 fn normalize_browser_url(input: text) -> text:
     val clean = input.trim()
     if clean.len() == 0:
@@ -174,9 +314,7 @@ fn normalize_browser_url(input: text) -> text:
         return "simple://" + clean.slice(9, clean.byte_len())
     if clean.starts_with("/"):
         return "file://{clean}"
-    if clean.contains(".") and not clean.contains(" "):
-        return "https://{clean}"
-    "https://search.example.com/?q={browser_url_form_encode(clean)}"
+    _normalize_bare_omnibox_input(clean)
 
 fn _normalize_network_navigation_url_checked(
     input: text
@@ -190,7 +328,9 @@ fn _normalize_network_navigation_url_checked(
     if lower.starts_with("file:"):
         return Err("unsupported scheme: file")
     if (
-        lower.starts_with("javascript:") or lower.starts_with("data:") or
+        lower.starts_with("javascript:") or lower.starts_with("vbscript:") or
+        lower.starts_with("view-source:") or lower.starts_with("mailto:") or
+        lower.starts_with("tel:") or lower.starts_with("data:") or
         lower.starts_with("blob:") or lower.starts_with("ftp:") or
         lower.starts_with("ws:") or lower.starts_with("wss:")
     ):
