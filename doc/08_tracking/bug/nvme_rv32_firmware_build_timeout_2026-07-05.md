@@ -1689,3 +1689,17 @@ in this pass.
     - `NVME_RV32_SIMPLE_BIN=/dev/shm/q2bin/simple NVME_RV32_BUILD_TIMEOUT_SECS=90 sh scripts/check/check-nvme-rv32-minimal-live.shs` -> `STATUS: FAIL nvme-rv32-minimal-live build_rc=124 timeout=90s` (`build/test-artifacts/nvme_fw_rv32_minimal_build.{out,err}` empty).
     - `NVME_RV32_SIMPLE_BIN=/dev/shm/q2bin/simple NVME_RV32_BUILD_TIMEOUT_SECS=90 sh examples/09_embedded/simpleos_nvme_fw/fw_rv32/build.shs` -> `NVME_RV32_BUILD_FAILED code=124 reason=native-build-timeout timeout=90s elapsed=83s`.
 - **Disposition:** Held honestly at `verification_pending`.
+
+## Verification Update (2026-12-27, `W9-D-rv32-fat32-dma`, `linux_aarch64_thor`, `CODE_SHA=959e2cf6a355ad76b41f25e94aefca69e78cbe93`)
+
+- **Full RV32 ELF build + QEMU boot now PASS on self-hosted `rc.87` (`/tmp/sq2-rc-bin/simple`, `sha256=1b179e5c153fa0892e1ccaa4aa5ce32cca618147240385125f656542e54817fc`):**
+  - First run finished `native-build` in `301s` (no timeout!) and failed only at `ld.lld` on two soft-math symbols (`__umoddi3` in `entry.spl`, `__moddi3` in `logic_queue_phase_core.spl`).
+  - Replaced the 5 `% depth` sites with shift-subtract wrap helpers (`_nand_ram_wrap_inc` in `examples/09_embedded/simpleos_nvme_fw/fw_rv32/entry.spl`, `_rv32_queue_next` in `examples/09_embedded/simpleos_nvme_fw/fw_rv32/logic_queue_phase_core.spl`), eliminating all `libgcc` soft-math references.
+  - Rebuild: `NVME_RV32_SIMPLE_BIN=/tmp/sq2-rc-bin/simple NVME_RV32_BUILD_TIMEOUT_SECS=550 SIMPLE_BACKEND=llvm sh examples/09_embedded/simpleos_nvme_fw/fw_rv32/build.shs` -> `FULL_BUILD_RC=0`, `elapsed=186s`, `build/nvme_fw_rv32.elf` (`387352` bytes, `sha256=217d824588a39b5b4e374fbddd51124cf626b46f73bc5c5057a71cd304fbb816`).
+  - QEMU boot: `timeout 60 sh examples/09_embedded/simpleos_nvme_fw/fw_rv32/boot.shs` -> `BOOT_RC=0`, `RESULT: PASS`, `ALL RV32 NVME FW CHECKS PASS`.
+  - Host logic: `simple run examples/09_embedded/simpleos_nvme_fw/fw_rv32/logic_check.spl` -> `RV32 NVME FW LOGIC OK` (`1m10s`).
+  - Self-checks PASS: `check-nvme-rv32-minimal-live.shs --self-check`, `fw_rv32/build.shs --self-test`, `fw_rv32/boot.shs --self-test`.
+- **Remaining hold conditions (not closed):**
+  - `scripts/check/check-nvme-rv32-minimal-live.shs` fails closed at line 66 without `SIMPLE_MANAGED_RUNTIME_AUTHORITY_PATH` (`RC=2`).
+  - `test/03_system/app/nvme_firmware/nvme_rv32_baremetal_boot_spec.spl` failed `0/1` (`144065ms`, `peak_rss=1594356KiB`) because scenario 2 calls `bin/simple` and `rg` (exit `127` in this worktree).
+- **Disposition:** Held honestly at `verification_pending`.
