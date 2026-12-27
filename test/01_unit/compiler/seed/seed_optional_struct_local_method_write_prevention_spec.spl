@@ -1,0 +1,132 @@
+# @req REQ-SSPEC-UNIT
+# @tag: unit, compiler, seed, interpreter, jit
+# Prevention spec for seed_optional_struct_local_method_write_lost_2026-12-23.
+#
+# Guards against regressions across expression-position me calls, nested
+# optional receiver arguments, struct/class fields holding Some(struct), array
+# elements holding Some(struct), loops, module globals, and Option presence
+# methods remaining intact after mutation.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, file_exists, env_set}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.env.variables.{env_get}
+
+struct PrevPoint:
+    x: i64
+    fn get() -> i64:
+        self.x
+    me shift():
+        self.x = self.x + 1
+    me add_and_get(delta: i64) -> i64:
+        self.x = self.x + delta
+        self.x
+
+struct PrevHolder:
+    p: PrevPoint?
+
+class PrevOwner:
+    p: PrevPoint?
+    me bump() -> i64:
+        if self.p != None:
+            self.p.shift()
+            return self.p.get()
+        -1
+
+var prev_global_point: PrevPoint? = Some(PrevPoint(x: 40))
+
+fn prev_make_some(n: i64) -> PrevPoint?:
+    Some(PrevPoint(x: n))
+
+describe "Seed optional struct local me-method write-back prevention":
+    it "preserves writes across expression position, nested calls, fields, elements, loops, and globals":
+        var a = prev_make_some(10)
+        var b = prev_make_some(3)
+        var sum = 0
+        if a != None and b != None:
+            sum = a.add_and_get(b.add_and_get(2))
+        expect(sum).to_equal(15)
+        expect(a.x).to_equal(15)
+        expect(b.x).to_equal(5)
+
+        var h = PrevHolder(p: Some(PrevPoint(x: 20)))
+        if h.p != None:
+            h.p.shift()
+        expect(h.p.x).to_equal(21)
+
+        var o = PrevOwner(p: Some(PrevPoint(x: 30)))
+        expect(o.bump()).to_equal(31)
+        expect(o.bump()).to_equal(32)
+        expect(PrevOwner(p: None).bump()).to_equal(-1)
+
+        var many: [PrevPoint?] = [Some(PrevPoint(x: 50)), None]
+        if many[0] != None:
+            many[0].shift()
+        expect(many[0].get()).to_equal(51)
+        expect(many[1] == None).to_equal(true)
+
+        var p = prev_make_some(1)
+        var i = 0
+        while i < 3:
+            if p != None:
+                p.shift()
+            i = i + 1
+        expect(p.get()).to_equal(4)
+        expect(p.is_some()).to_equal(true)
+        expect(p.is_none()).to_equal(false)
+
+        if prev_global_point != None:
+            prev_global_point.shift()
+        expect(prev_global_point.x).to_equal(41)
+
+    it "agrees between interpreter and strict JIT on optional_struct_method fixtures":
+        val seed_bin = env_get("SIMPLE_SEED_BIN") ?? ""
+        if seed_bin != "":
+            expect(file_exists(seed_bin)).to_equal(true)
+            val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+            val prev_mode = env_get("SIMPLE_EXECUTION_MODE") ?? ""
+            val prev_strict = env_get("SIMPLE_JIT_STRICT_ALL") ?? ""
+            env_set("SIMPLE_RUST_SEED_WARNING", "0")
+            val expected_main = "struct 8\nshifted 9 9\nannotated 4 4"
+            val expected_shapes = "local 8\nshifted 10 10\nparam 3 -1 5\nbound 10 2\nchain 11\nfield 21\nclass field 32 -1\nelement 41 true\nloop 13"
+            env_set("SIMPLE_EXECUTION_MODE", "interpreter")
+            val (im_out, _im_err, im_code) = process_run_bounded(
+                seed_bin,
+                ["run", "test/fixtures/repro/optional_struct_method/main.spl"],
+                30000,
+                65536
+            )
+            val (is_out, _is_err, is_code) = process_run_bounded(
+                seed_bin,
+                ["run", "test/fixtures/compiler/optional_struct_method/shapes.spl"],
+                30000,
+                65536
+            )
+            env_set("SIMPLE_EXECUTION_MODE", "jit")
+            env_set("SIMPLE_JIT_STRICT_ALL", "1")
+            val (jm_out, _jm_err, jm_code) = process_run_bounded(
+                seed_bin,
+                ["run", "test/fixtures/repro/optional_struct_method/main.spl"],
+                30000,
+                65536
+            )
+            val (js_out, _js_err, js_code) = process_run_bounded(
+                seed_bin,
+                ["run", "test/fixtures/compiler/optional_struct_method/shapes.spl"],
+                30000,
+                65536
+            )
+            env_set("SIMPLE_RUST_SEED_WARNING", prev_warn)
+            env_set("SIMPLE_EXECUTION_MODE", prev_mode)
+            env_set("SIMPLE_JIT_STRICT_ALL", prev_strict)
+            expect(im_code).to_equal(0)
+            expect(im_out.trim()).to_equal(expected_main)
+            expect(jm_code).to_equal(0)
+            expect(jm_out.trim()).to_equal(expected_main)
+            expect(is_code).to_equal(0)
+            expect(is_out.trim()).to_equal(expected_shapes)
+            expect(js_code).to_equal(0)
+            expect(js_out.trim()).to_equal(expected_shapes)
+        else:
+            val test_rs = file_read("src/compiler_rust/compiler/tests/seed_opt_field_p2.rs")
+            expect(test_rs).to_contain("fn b3_optional_struct_places_expr_loop_nested_and_global_both_engines()")

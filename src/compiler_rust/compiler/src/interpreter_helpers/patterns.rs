@@ -2429,6 +2429,42 @@ fn handle_method_call_with_self_update_inner(
                     return Ok((result, Some((obj_name.clone(), updated_self))));
                 }
             }
+            // Optional receiver holding `Some(payload)` (local or module global):
+            // forward through `evaluate_method_call_with_self_update` so `me`
+            // writes on `Some(struct)` (and mutating methods on `Some(array)` /
+            // UFCS) return `(obj_name, Some(updated_payload))` to statement-
+            // level callers and module-global sync.
+            let is_some_option = match env.get(obj_name) {
+                Some(Value::Enum {
+                    enum_name,
+                    variant,
+                    payload: Some(_),
+                }) => enum_name == "Option" && variant == "Some",
+                Some(_) => false,
+                None => MODULE_GLOBALS.with(|cell| {
+                    matches!(
+                        cell.borrow().get(obj_name),
+                        Some(Value::Enum { enum_name, variant, payload: Some(_) })
+                            if enum_name == "Option" && variant == "Some"
+                    )
+                }),
+            };
+            if is_some_option {
+                let (result, updated_self) = evaluate_method_call_with_self_update(
+                    receiver,
+                    method,
+                    args,
+                    env,
+                    functions,
+                    classes,
+                    enums,
+                    impl_methods,
+                )?;
+                if let Some(new_self) = updated_self {
+                    return Ok((result, Some((obj_name.clone(), new_self))));
+                }
+                return Ok((result, None));
+            }
             // Handle Array mutations for mutating methods
             // A module-global array that is not yet visible through this frame's
             // env (first mutation from a helper fn: `expr_tag.push(..)` in
