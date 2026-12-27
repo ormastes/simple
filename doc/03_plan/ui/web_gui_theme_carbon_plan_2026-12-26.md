@@ -47,6 +47,12 @@
 | `W5-3` | 5 | `simple` `release/1.0.0` | Single-writer `todo_db.sdn` closure consolidation (`todo:1604`..`1607` + wave receipts), reseal, and final tracking gate verification | `work/rel100-web-theme-todo-close-20261226` | Light | `final wave` |
 | `W6-1` | 6 | `simple` `release/1.0.0` | **Desktop Floating Studio Dock, Top-Right Status Icons & Running Widgets (`liquid_light` default):** `data-wm-taskbar-style="dock"` (`56px/44px/26px`, divider, patent-clean lift, glass tooltip, active dot) + `compact`/`icon-text` modes; `16x16` `currentColor` status SVGs + `tnum` clock; `.wm-desktop-widget` Background Tasks & System Telemetry across 4 configs (`doc/05_design/ui/desktop_dock_status_icons_and_widgets_carbon_2026-12-27.md`) | `work/rel100-taskbar-dock-and-desktop-widgets` | Light/Medium | **`ready on Linux today`** |
 | `W6-2` | 6 | `simple` `release/1.0.0` | **Example-to-Showcase HTML/CSS/JS Unification & Deduplication (`liquid_light` default):** single-source `tools/theme-four-config/showcase_shell.js` (`compose.js` `fullCss()` + `html_css_wm_adapter.spl` + `motion_runtime.js` `simple-render` hydration) reused by `capture.js`, `theme_gallery_{widgets,css,run}.js`, live-bitmap checks, `bridge.js`/`bridge_envelopes.js`, and `tools/electron-shell/*` (zero HTML/CSS/JS rewrite) | `work/rel100-showcase-shell-example-reuse` (or co-landed with `W6-1`) | Light/Medium | **`ready on Linux today`** |
+| `W7-1` | 7 | `simple` `release/1.0.0` (**macOS `aarch64` Metal + Linux Vulkan + CPU**) | **Pure-Simple Widget Controls & Data/Layout Example Apps on `cpu`/`vulkan`/`metal` (+ `cpu_simd`):** `nogc_async_mut` default family priority, chrome-free Pure-Simple apps (`examples/06_io/ui/pure_simple_examples/{shared_runner,shared_data_layout,widget_controls_app,widget_data_layout_app}.spl`), **zero `#wm-taskbar` & zero `.wm-top-menu-bar`**, 7 interactive states, 4 themes (`liquid_light` default), Golden Layering Law, SFNT AA, backend provenance (`doc/05_design/ui/pure_simple_widget_example_apps_carbon_2026-12-27.md`) | `work/rel100-pure-simple-widget-examples` | Light/Medium | **`ready on macOS & Linux today`** |
+| `W7-2` | 7 | `simple` `release/1.0.0` (**macOS `aarch64` Metal + Linux Vulkan + CPU**) | **Unified All-Widgets Checker App (`all_widgets_check_app.spl`):** complete 43-`WidgetKind` schema coverage (42 pure app-canvas kinds across 4 tabs + optional in-app `Menubar`, 4 `LayoutKind`s, 7 interactive states) across `liquid_light` (default), `liquid_dark`, `aqua_light`, `aqua_dark` with **zero desktop taskbar/top-menu chrome** and `--capture-all-themes` contact sheets | `work/rel100-pure-simple-widget-examples` (co-landed with `W7-1`) | Light/Medium | `gated on W7-1` |
+| `W7-3` | 7 | `simple` `release/1.0.0` (**macOS `aarch64` Metal + Linux Vulkan + CPU**) | **Cross-Backend Pixel Parity & Carbon 30-Point Verification across `cpu`/`cpu_simd`/`vulkan`/`metal`:** fail-closed `--strict-backend` provenance receipts (`requested_backend`, `resolved_backend`, `readback_source`, `device_identity`, `gpu_frame_complete`), `SIMPLE_ARRAY_FREE_QUARANTINE=1` readback release audit, pixel-delta matrix (`>= 99.2%` within `<= 2/255`), and `30/30` Carbon `>= 9.0/10` PNG sign-off | `work/rel100-pure-simple-widget-backend-parity` | Medium | `gated on W7-1, W7-2` |
+| `W8-1` | 8 | `simple` `release/1.0.0` (**macOS `aarch64-apple-darwin` Native**) | **Pure-Simple macOS Host WM Core Shell & Metal/Winit Chrome (`liquid_light` default, Zero Electron):** `GuiRenderer` (`libspl_winit.dylib`, `GUI_SURFACE_APPKIT=4` CSD) + persistent `Engine2D` (`metal` via `libspl_metal.dylib`, `vulkan`, `cpu_simd`, `cpu`), top menu bar with top-left **Simple Prism** brand icon + top-right `16x16` monochrome vector status tray & `tnum` clock, configurable floating Studio Dock (`dock` default `56/44/26` pt \| `icon-text` \| `compact`, independent DHO spring lift, zero fish-eye wave), and desktop background Tasks & Telemetry widgets (`doc/05_design/ui/pure_simple_host_wm_macos_carbon_2026-12-27.md`) | `work/rel100-pure-simple-macos-host-wm-core` | Medium | **`gated on Wave 7 (W7-1..W7-3)`** |
+| `W8-2` | 8 | `simple` `release/1.0.0` (**macOS `aarch64-apple-darwin` Native**) | **Managed Multi-Window Hosting of Wave 7 Example Apps & Studio Apps with Dock/Status-Icons/Desktop-Widgets:** `HostCompositor` + `MacosHostWmSession` (`nogc_async_mut`) hosting chrome-free Wave 7 widget apps (`controls_forms`, `data_collections_layout`, `workspace_overlays`, `all_widgets_checker`) alongside Studio apps (`simple_browser`, `cs` [Caret Studio], `ide`, `office`) inside opaque `0px`-blur `--app-content-well` viewports | `work/rel100-pure-simple-macos-host-wm-apps` | Medium | `gated on W8-1, Wave 7` |
+| `W8-3` | 8 | `simple` `release/1.0.0` (**macOS `aarch64-apple-darwin` Native**) | **Host WM Performance, Retina HiDPI `@2x` Scaling & Carbon 30-Point Verification on `aarch64-apple-darwin`:** native physical `@2x` Retina `Engine2D` backing surfaces + synchronized logical pointer hit-testing, `< 16.0 ms` full composite, `< 4.0 ms` `stage_blit_rect` dirty-rect drag (`0 ms` lag), `LiquidBlurCache` `< 0.5 ms` hit, and Pure-Simple `30/30` Carbon `>= 9.0/10` audit (zero Electron) | `work/rel100-pure-simple-macos-host-wm-verify` | Medium | `gated on W8-1, W8-2, Wave 7` |
 
 ---
 
@@ -274,3 +280,140 @@ Plus local UI/stdlib ratchets before opening a PR:
   sh scripts/check/check-push-must-pass.shs
   ```
   *(Plus headless/offscreen Linux Carbon 20+10 PNG audit on `capture.js scene` and `theme_gallery_run.js` outputs verifying identical `Nunito`/`Noto Sans Mono` fonts, active `window.__simpleMotion` `.simple-tab-pill`, `liquid_light` default theme, and `>= 9.0/10` on all 30 rubric items.)*
+
+---
+
+## Wave 7 — Pure-Simple Multi-Backend Widget Example Apps & 43-`WidgetKind` Carbon Verification (`W7-1`, `W7-2`, `W7-3`)
+
+- **Design Authority:** `doc/05_design/ui/pure_simple_widget_example_apps_carbon_2026-12-27.md` (normative rubrics: `doc/07_guide/ui/gui_guide.md` §7 + `doc/07_guide/ui/icon_guide.md` §7).
+- **Architectural Invariants:**
+  1. **100% Pure-Simple Multi-Backend Rendering (`0` Electron / `0` Tauri):** Every app executes on Pure-Simple `Engine2D` across `cpu`/`software`, `cpu_simd` (ARM64 NEON / x86_64 AVX2), `vulkan`, and `metal` (`build/sffi/libspl_metal.dylib` on `aarch64-apple-darwin`) with `GuiRenderer` (`build/sffi/libspl_winit.<ext>`) for optional native window display and deterministic headless PNG + provenance SDN export.
+  2. **Strict Desktop-Chrome Exclusion Law:** Standalone Wave 7 widget apps MUST exclude desktop bottom taskbar/dock (`#wm-taskbar`) and top desktop system menu bar (`.wm-top-menu-bar`) so every capture focuses strictly on theme controls, layout containers, and in-window widgets — and mounts cleanly inside Wave 8 Host WM windows with zero nested docks or duplicate system bars.
+  3. **`nogc_async_mut` Default Family Priority & `liquid_light` Default Theme:** Application/session orchestration, analytical DHO spring clocks, 7-state controllers, and frame-arena lifecycles live in `src/lib/nogc_async_mut/ui/`, defaulting unconditionally to **`liquid_light`** (*Crystal Daylight*) whenever `--theme` is omitted.
+
+### Lane `W7-1` — Pure-Simple Widget Controls & Data/Layout Example Apps on `cpu` / `vulkan` / `metal` (+ `cpu_simd`)
+
+- **Scope:**
+  1. **`nogc_async_mut` Shared Widget Runtime & Theme Painter:** Implement `WidgetAppSession`, `widget_theme_painter.spl`, and `WidgetBackendProvenanceReceipt` (`requested_backend`, `resolved_backend`, `readback_source`, `device_identity`, `gpu_frame_complete`, `simd_native_row_hits`, `frame_checksum`) in `src/lib/nogc_async_mut/ui/`, fixing `studio_chrome_v2.spl:149` fallback to `"liquid_light"`.
+  2. **Three Chrome-Free Domain Example Apps (`16 + 14 + 13 = 43` `WidgetKind`s across all 4 `LayoutKind`s):**
+     - `examples/06_io/ui/pure_widgets/controls_forms_app.spl` (`W7-1a` — 16 kinds: `Heading`, `Text`, `Label`, `Divider`, `Button` variants, `Input`, `Textfield`, `Textarea`, `SearchBar`, `Checkbox`, `RadioButton`, `Switch`, `Dropdown`, `SegmentedControl`, `SelectionPill`, `StatusChip`).
+     - `examples/06_io/ui/pure_widgets/data_collections_layout_app.spl` (`W7-1b` — 14 kinds: `Panel`, `Card`, `List`, `Table`, `Tree`, `Treenode`, `Progress`, `Image`, `Scroll`, `Tabs`, `NavigationBar`, `TabBar`, `Menubar` [in-app only], `Statusbar`).
+     - `examples/06_io/ui/pure_widgets/workspace_overlays_app.spl` (`W7-1c` — 13 kinds: `GlassTitleBar`, `Sidebar`, `CommandBar`, `WorkspaceTabs`, `UtilityRail`, `Inspector`, `EmptyState`, `CommandPalette`, `Dialog`, `SheetModal`, `ContextMenu`, `Toast`, `Tooltip`) over opaque `0px`-blur `--app-content-well`.
+- **File Ownership (`W7-1`):**
+  - `examples/06_io/ui/pure_simple_examples/{shared_runner.spl,shared_data_layout.spl,widget_controls_app.spl,widget_data_layout_app.spl}` (using `std.nogc_async_mut.io.*` default family priority)
+  - `src/lib/common/ui/studio_chrome_v2.spl` (optional body-only `"liquid_light"` default fallback)
+  - `test/01_unit/app/ui/pure_simple_examples_spec.spl`
+- **Carbon Pack Blast Radius:**
+  - **`UP_TO_DATE` across all 16 packs** when examples live under `examples/06_io/ui/pure_simple_examples/**` (or **`simple_common` `RELINK_ONLY`** if `studio_chrome_v2.spl` body fallback is updated; **`simple_nogc_async_mut` `+0.1.0`/`+1` `abi_minor`** only if new public modules are promoted into `src/lib/nogc_async_mut/ui/`).
+- **Dependencies & Resource Tier:**
+  - Independent of `W1-A`/`W1-B` old-disk custody; runnable immediately on macOS (`aarch64-apple-darwin`) and Linux.
+  - Workload Tier: **Tier 1 / Tier 2 (`Light/Medium`)**.
+
+### Lane `W7-2` — Unified All-Widgets Checker App (`liquid_light` Default & Zero Desktop Taskbar/Top-Menu Chrome)
+
+- **Scope:**
+  1. **Unified All-Widgets x 7-State Checker (`examples/06_io/ui/pure_simple_examples/all_widgets_check_app.spl`):** Single Pure-Simple interactive & headless checker covering all `WidgetKind` variants (42 pure app-canvas kinds across 4 switchable tabs — `Controls`, `Data & Lists`, `Navigation & Panels`, `Overlays & States` — plus in-app `Menubar` schema parity while excluding desktop `.wm-top-menu-bar`), all **4 `LayoutKind` containers** (`Vbox`, `Hbox`, `Grid`, `Fixed`), and all **7 interactive states** (`rest`, `hover`, `pressed`, `focused`, `checked`, `disabled`, `error`) across **`liquid_light` (default)**, `liquid_dark` (crisp `#FFFFFF` switch knob), `aqua_light`, and `aqua_dark`, with `has_wm_taskbar: false` and `has_wm_top_menu_bar: false`.
+  2. **Legacy Metal Showcase Reconciliation:** Repair or delegate `examples/06_io/ui/widget_showcase_metal_gui.spl` (`5x7` bitmap fallback and broken `run_wm_client()` `build_frame(state)` arity mismatch) to the shared SFNT AA widget pipeline.
+- **File Ownership (`W7-2`):**
+  - `examples/06_io/ui/pure_simple_examples/all_widgets_check_app.spl`, `examples/06_io/ui/widget_showcase_metal_gui.spl`
+  - `test/01_unit/app/ui/pure_simple_examples_spec.spl`
+- **Carbon Pack Blast Radius:**
+  - **`UP_TO_DATE`** across all 16 packs (when layered over `W7-1`, as `examples/**` and `test/**` sit outside `src/lib/<pack_root>/**`).
+- **Dependencies & Resource Tier:**
+  - Depends on `W7-1`. Workload Tier: **Tier 1 / Tier 2 (`Light/Medium`)**.
+
+### Lane `W7-3` — Cross-Backend Pixel Parity & Carbon 30-Point Verification Across `cpu` / `cpu_simd` / `vulkan` / `metal`
+
+- **Scope:**
+  1. **Fail-Closed Multi-Backend Parity & Quarantine Audit:** Verify `all_widgets_check_app.spl --headless --strict-backend --capture-all-themes` across `cpu`/`software`, `cpu_simd` (`simd_native_row_hits > 0`), `vulkan` (`device_identity != 0`), and `metal` (`gpu_frame_complete == true`, `read_pixels_gpu_only()`), enforcing `>= 99.95%` (`cpu` vs `cpu_simd`) and `>= 99.20%` (`cpu` vs `vulkan`/`metal` within `<= 2/255`) pixel agreement and extending `engine2d_readback_pixels_are_callers` (`src/lib/gc_async_mut/gpu/engine2d/backend.spl:25`) after `SIMPLE_ARRAY_FREE_QUARANTINE=1` proof.
+  2. **Carbon (`Model: "pro"`) 30/30 PNG Audit:** Direct `read_file` visual inspection of every rendered 4-theme x 4-backend contact sheet scoring `>= 9.0/10` and `>= macOS` on all 20 GUI + 10 Icon criteria (`0` P0/P1 defects, WCAG AAA `>= 7.0:1` primary / `>= 4.5:1` secondary / `>= 3.0:1` borders).
+- **File Ownership (`W7-3`):**
+  - `src/lib/gc_async_mut/gpu/engine2d/backend.spl` (body-only quarantine-verified caller-owned readback predicate update)
+  - `test/02_integration/ui/pure_widget_backend_parity_spec.spl`, `doc/06_spec/image/03_system/app/ui/feature/pure_widget_examples/*.png`
+- **Carbon Pack Blast Radius:**
+  - **`simple_gc_async_mut`: `RELINK_ONLY`** (body-only predicate update in `backend.spl` preserves `iface_digest`; leaf pack with `0` `compiler_*` blast radius).
+- **Verification Commands (`W7-1`..`W7-3`):**
+  ```sh
+  bin/simple check src/lib/common/ui src/lib/nogc_sync_mut/ui src/lib/nogc_async_mut examples/06_io/ui/pure_simple_examples
+  SIMPLE_LIB=src bin/simple test test/01_unit/app/ui/pure_simple_examples_spec.spl --mode=interpreter
+  SIMPLE_LIB=src bin/simple test test/02_integration/ui/pure_widget_backend_parity_spec.spl --mode=interpreter
+  for backend in cpu cpu_simd vulkan metal; do
+    bin/simple run examples/06_io/ui/pure_simple_examples/all_widgets_check_app.spl \
+      --headless --strict-backend --backend="$backend" \
+      --capture-all-themes="build/ui_audit/wave7_widgets/${backend}"
+  done
+  sh scripts/audit/direct-env-runtime-guard.shs --working
+  sh scripts/build/build-carbon-libs.shs --check-versions --base origin/release/1.0.0
+  sh scripts/check/check-push-must-pass.shs
+  ```
+
+---
+
+## Wave 8 — Pure-Simple macOS (`aarch64-apple-darwin`) Native Host WM & Multi-Window Hosting (`W8-1`, `W8-2`, `W8-3`)
+
+- **Design Authority:** `doc/05_design/ui/pure_simple_host_wm_macos_carbon_2026-12-27.md` (normative rubrics: `doc/07_guide/ui/gui_guide.md` §7 + `doc/07_guide/ui/icon_guide.md` §7).
+- **Mandatory Upstream Dependency:** **Wave 8 explicitly depends on Wave 7 (`W7-1`, `W7-2`, `W7-3`)** — Wave 8 reuses Wave 7's chrome-free Pure-Simple widget apps (`examples/06_io/ui/pure_simple_examples/{widget_controls_app,widget_data_layout_app,all_widgets_check_app}.spl`) as managed client windows, reuses `shared_runner.spl` / `shared_data_layout.spl` primitives for Studio app controls/popovers, and builds on `W7-3`'s verified `metal` / `vulkan` / `cpu_simd` / `cpu` `Engine2D` parity and quarantine-safe readback contract.
+- **Zero-Electron Host Rule:** Executes 100% natively on `aarch64-apple-darwin` via `GuiRenderer` (`build/sffi/libspl_winit.dylib`, AppKit CSD) + `Engine2D` (`build/sffi/libspl_metal.dylib` default, plus `vulkan`, `cpu_simd` ARM64 NEON, and `cpu`/`software`) — **zero Electron, zero Tauri, zero Chromium**.
+
+### Lane `W8-1` — Pure-Simple macOS Host WM Core Shell & Metal/Winit Chrome
+
+- **Scope:**
+  1. **Native Metal/Winit Session & `liquid_light` Default (`nogc_async_mut`):** Create `MacosHostWmSession` (`src/lib/nogc_async_mut/wm/macos_host_wm_session.spl`) and upgrade `src/app/liquid_showcase/wm_desktop_live.spl` from hardcoded `"software"` / `"liquid_dark"` to persistent `Engine2D` (`--backend=auto|metal|vulkan|cpu_simd|cpu`, defaulting to `metal` on `aarch64-apple-darwin` with `gpu_frame_complete == true` + SDN provenance receipts) and **`liquid_light`** default theme.
+  2. **Executive Top Menu Bar, Configurable Floating Dock & Desktop Running Widgets:**
+     - Top `32` pt menu bar with top-left **Simple Prism** vector brand icon (`draw_studio_brand_prism`, replacing `"iceman"`), active app menu items, and top-right **6-item `16x16` monochrome integer-snapped vector status tray** (`status_activity` live dot + `tnum` count, `status_wifi`, `status_battery`, `status_control_center` popover, `status_notifications`, concise `tnum` clock `09:41`).
+     - Bigger Mac-like runtime-configurable Floating Studio Dock (`dock` default `56/44/26` pt \| `icon-text` `44/28/18` pt \| `compact` `42/32/20` pt, `1 x 32` pt pinned/running hairline divider, independent closed-form DHO `spring.spl` vertical lift `-4` pt / `-3` pt, frosted glass tooltip, centered active/minimized dots, **zero** parabolic fish-eye wave).
+     - Live desktop background running widgets (`Background Tasks` & `System Telemetry` single-pass `LiquidBlurCache` glass cards at `top = 60` pt `liquid_*` / `56` pt `aqua_*`, `right = 18` pt, `z = 12` below windows).
+- **File Ownership (`W8-1`):**
+  - `src/lib/nogc_async_mut/wm/{macos_host_wm_session.spl,host_wm_chrome.spl,host_wm_provenance.spl}`
+  - `src/lib/nogc_sync_mut/ui/studio_icon_renderer.spl` (Simple Prism brand icon + `16x16` integer-snapped `status_*` vector recipes)
+  - `src/app/liquid_showcase/wm_desktop_live.spl`
+- **Carbon Pack Blast Radius:**
+  - **`simple_nogc_async_mut` & `simple_nogc_sync_mut`: `VERSION_BUMP_REQUIRED` (`+0.1.0` semver / `+1` `abi_minor`)** if new `pub fn` symbols (`draw_studio_brand_prism`, `draw_studio_status_icon`, `MacosHostWmSession`) are exported; reseal `config/build/carbon_lib_packs.sdn` via `reseal-sdn-crc32.shs` (`simple_common` remains untouched `UP_TO_DATE`).
+- **Dependencies & Resource Tier:**
+  - **Gated on Wave 7 (`W7-1`..`W7-3`)** (and aligned with `W6-1` metrics). Workload Tier: **Tier 2 (`Medium`)** on `aarch64-apple-darwin`.
+
+### Lane `W8-2` — Managed Multi-Window Hosting of Wave 7 Example Apps & Studio Apps with Dock / Status-Icons / Desktop-Widgets
+
+- **Scope:**
+  1. **Unified `HostCompositor` Client Surface Hosting:** Connect `HostCompositor.taskbar_model()` z-order, focus, minimize/maximize/restore, 8-edge resize, and keyboard/UTF-8 text routing to live `HostWmClientSurface` windows with `100%` opaque `0px`-blur `--app-content-well` interiors and focused vs. unfocused monochrome-capsule hierarchy (`─ □ ×`, `8px` gap).
+  2. **Wave 7 Widget Apps + Core Studio Suite (`11` Launchable Apps):** Host all 3 chrome-free Wave 7 widget apps (`widget_controls_app`, `widget_data_layout_app`, `all_widgets_check_app`) alongside interactive Pure-Simple Studio surfaces for **`simple_browser`** (`src/app/browser`), **`cs`** (Caret Studio, `src/app/llm_caret`), **`ide`** (`src/app/ide`), and **`office`** (`src/app/office` Word/Sheets/Slides), plus `terminal`, `files` (Studio File Vault), `system_monitor`, and `settings`.
+- **File Ownership (`W8-2`):**
+  - `src/lib/nogc_async_mut/wm/host_wm_client_adapters.spl`, `src/app/liquid_showcase/wm_desktop_live.spl`, `src/app/wm_showcase/session.spl`
+  - `test/02_integration/ui/macos_host_wm_multiwindow_hosting_spec.spl`
+- **Carbon Pack Blast Radius:**
+  - Co-bumped with `W8-1` (`simple_nogc_async_mut`) or `RELINK_ONLY` when keeping public signatures frozen; `src/app/**` changes have `0` pack impact.
+- **Dependencies & Resource Tier:**
+  - **Gated on `W8-1` and Wave 7 (`W7-1`..`W7-3`)**. Workload Tier: **Tier 2 (`Medium`)**.
+
+### Lane `W8-3` — Host WM Performance, Retina HiDPI Scaling & Carbon 30-Point Verification on `aarch64-apple-darwin`
+
+- **Scope:**
+  1. **Native Retina (`@2x`) Physical Backing & Synchronized Pointer Scaling:** Allocate `Engine2D` (`metal` / `vulkan` / `cpu_simd` / `cpu`) surfaces at physical Retina dimensions (`phys_w = round(logical_w * scale_factor)`) for razor-sharp 1:1 `present_staged` SFNT typography and `1` pt (`2` px `@2x`) keylines, handling live `GUI_EVT_SCALE_CHANGED` and windowed <-> fullscreen transitions while routing pointer hit-testing in logical points (`<= 0.5` pt error).
+  2. **Latency, Residency & Carbon 30/30 Qualification (Zero Electron):** Verify `< 16.0 ms` full desktop composite (`>= 60 FPS`), `< 4.0 ms` `stage_blit_rect` dirty-rect window drag (`0 ms` lag), `< 0.5 ms` `LiquidBlurCache` hit (`>= 95%`), `< 450 ms` hydrated startup, steady-state RSS over `>= 600` frames (`SIMPLE_ARRAY_FREE_QUARANTINE=1`), and direct `read_file` Carbon (`Model: "pro"`) `30 / 30` `>= 9.0/10` (`>= macOS`) sign-off across all 4 themes and 3 dock modes.
+- **File Ownership (`W8-3`):**
+  - `src/lib/nogc_async_mut/wm/macos_host_wm_session.spl`, `src/app/liquid_showcase/wm_desktop_live.spl`
+  - `test/03_system/gui/macos_host_wm_pure_simple_spec.spl`, `doc/06_spec/image/03_system/app/ui/feature/macos_host_wm/*.png`
+- **Verification Commands (`W8-1`..`W8-3` on `aarch64-apple-darwin`):**
+  ```sh
+  sh scripts/build/build_spl_winit.shs
+  sh scripts/build/build_spl_metal.shs
+  sh scripts/gui/macos-gui-run.shs --self-test
+  bin/simple check src/lib/common/ui src/lib/nogc_sync_mut/ui src/lib/nogc_async_mut/wm src/app/liquid_showcase
+  for backend in metal vulkan cpu_simd cpu; do
+    for theme in liquid_light liquid_dark aqua_light aqua_dark; do
+      bin/simple run src/app/liquid_showcase/wm_desktop_live.spl \
+        --headless --strict-backend --backend="$backend" --theme="$theme" \
+        --scale=2.0 --open-apps=ide,simple_browser,cs,office,w7_all_checker \
+        --capture="build/ui_audit/wave8_host_wm/wm_${backend}_${theme}.png"
+    done
+  done
+  SIMPLE_GUI_RUN_SKIP_NUDGE=1 sh scripts/gui/macos-gui-run.shs \
+    src/app/liquid_showcase/wm_desktop_live.spl \
+    --self-test-events --backend=metal --theme=liquid_light \
+    --capture="build/ui_audit/wave8_host_wm/wm_live_macos_metal_liquid_light.png"
+  SIMPLE_LIB=src bin/simple test test/02_integration/ui/macos_host_wm_multiwindow_hosting_spec.spl --mode=interpreter
+  SIMPLE_LIB=src bin/simple test test/03_system/gui/macos_host_wm_pure_simple_spec.spl --mode=interpreter
+  sh scripts/audit/direct-env-runtime-guard.shs --working
+  sh scripts/build/build-carbon-libs.shs --check-versions --base origin/release/1.0.0
+  sh scripts/check/check-push-must-pass.shs
+  ```

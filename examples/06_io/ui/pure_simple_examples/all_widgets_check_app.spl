@@ -1,0 +1,266 @@
+#![allow(unnamed_duplicate_typed_args)]
+# Unified Pure-Simple All-Widgets Checker App
+#
+# Combines ALL 42 app-canvas WidgetKinds (43 total minus desktop Menubar)
+# across 4 switchable tabs:
+#   Tab 0: Controls           (20 WidgetKinds)
+#   Tab 1: Data & Lists       (8 WidgetKinds)
+#   Tab 2: Navigation & Panels (8 WidgetKinds)
+#   Tab 3: Overlays & States  (6 WidgetKinds)
+#
+# Features:
+#   - Live theme switcher (keys 1-4 or clickable pills), starting on `liquid_light`
+#   - Interactive clicking, text typing, checkbox/radio/switch toggling, tree expand
+#   - Small honest backend provenance chip (`cpu` / `cpu_simd` / `vulkan` / `metal` / `software`)
+#   - Strictly NO desktop bottom taskbar/dock and NO top desktop menu bar
+#
+# Usage:
+#   bin/simple run examples/06_io/ui/pure_simple_examples/all_widgets_check_app.spl --headless --capture=all_widgets.png
+#   bin/simple run examples/06_io/ui/pure_simple_examples/all_widgets_check_app.spl --capture-all-themes=out/all_widgets
+#   SIMPLE_GUI=1 bin/simple run examples/06_io/ui/pure_simple_examples/all_widgets_check_app.spl --backend=auto
+
+use std.nogc_async_mut.io.dir_ops.{dir_create_all}
+use std.nogc_async_mut.io.time_ops.{sleep_ms, time_now_unix_micros}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use nogc_sync_mut.ui.gui_renderer.{
+    GUI_EVT_NONE,
+    GUI_EVT_RESIZED,
+    GUI_EVT_CLOSE,
+    GUI_EVT_KEYBOARD,
+    GUI_EVT_TEXT_INPUT,
+    GUI_EVT_MOUSE_BUTTON
+}
+use common.ui.key_code.{
+    winit_keycode_to_canon,
+    CANON_ESCAPE,
+    CANON_1,
+    CANON_2,
+    CANON_3,
+    CANON_4,
+    CANON_T,
+    CANON_R
+}
+use shared_runner.{
+    ALL_THEME_IDS,
+    ExampleConfig,
+    ControlsState,
+    load_example_config,
+    print_example_usage,
+    example_theme_for_id,
+    theme_id_for_index,
+    theme_index_for_id,
+    example_fonts,
+    create_example_engine,
+    print_backend_provenance,
+    readback_with_provenance,
+    save_readback_png,
+    join_path,
+    point_in_rect,
+    ex_draw_app_canvas_bg,
+    ex_draw_heading,
+    ex_draw_label,
+    ex_draw_segmented,
+    ex_draw_theme_switcher,
+    ex_hit_theme_switcher,
+    ex_draw_provenance_chip,
+    ex_draw_controls_view,
+    ex_handle_controls_click,
+    open_live_window
+}
+use shared_data_layout.{
+    DataLayoutState,
+    ex_draw_data_lists_view,
+    ex_draw_navigation_panels_view,
+    ex_draw_overlays_states_view,
+    ex_handle_data_click,
+    ex_handle_nav_click
+}
+
+val APP_NAME: text = "all_widgets_check_app"
+val DEFAULT_W: i32 = 1120
+val DEFAULT_H: i32 = 680
+
+val TAB_LABELS: [text] = [
+    "Controls",
+    "Data & Lists",
+    "Navigation & Panels",
+    "Overlays & States"
+]
+
+fn _render_frame(
+    mut eng: Engine2D,
+    w: i32,
+    h: i32,
+    theme_id: text,
+    resolved_backend: text,
+    tab_idx: i64,
+    ctrl_st: ControlsState,
+    data_st: DataLayoutState
+):
+    val th = example_theme_for_id(theme_id)
+    val fonts = example_fonts()
+    ex_draw_app_canvas_bg(eng, w, h, th)
+
+    # Pure app-canvas header (NO desktop top menu bar, NO bottom taskbar/dock)
+    ex_draw_heading(eng, fonts, 24, 14, 28, "Simple All-Widgets Checker (42 app-canvas WidgetKinds)", th, 18)
+    ex_draw_label(eng, fonts, 24, 40, 16, "Excludes desktop top menubar & bottom dock/taskbar  |  Keys 1-4 switch theme  |  R reduced motion", th)
+    ex_draw_theme_switcher(eng, fonts, w.to_i64() - 560, 16, th)
+    ex_draw_provenance_chip(eng, fonts, w.to_i64() - 24, 18, resolved_backend, th)
+
+    # Switchable 4-tab bar
+    val tab_w = if w.to_i64() - 48 > 640: 640 else: w.to_i64() - 48
+    ex_draw_segmented(eng, fonts, 24, 62, tab_w, 32, TAB_LABELS, tab_idx, th)
+
+    val vx: i64 = 24
+    val vy: i64 = 104
+    val vw = w.to_i64() - 48
+    val vh = h.to_i64() - 128
+
+    if tab_idx == 0:
+        ex_draw_controls_view(eng, fonts, vx, vy, vw, vh, ctrl_st, th)
+    elif tab_idx == 1:
+        ex_draw_data_lists_view(eng, fonts, vx, vy, vw, vh, data_st, th)
+    elif tab_idx == 2:
+        ex_draw_navigation_panels_view(eng, fonts, vx, vy, vw, vh, data_st, th)
+    else:
+        ex_draw_overlays_states_view(eng, fonts, vx, vy, vw, vh, data_st, th)
+
+fn main() -> i64:
+    val cfg: ExampleConfig = load_example_config(DEFAULT_W, DEFAULT_H)
+    if cfg.show_help:
+        print_example_usage(APP_NAME)
+        return 0
+    if cfg.error != "":
+        print "[{APP_NAME}] error: {cfg.error}"
+        return 2
+
+    val session = create_example_engine(cfg.width, cfg.height, cfg.requested_backend, cfg.strict_backend)
+    if not session.ok:
+        print "[{APP_NAME}] error: {session.error}"
+        return 3
+
+    var eng = session.engine
+    var ctrl_st = ControlsState.create()
+    var data_st = DataLayoutState.create()
+    var theme_id = cfg.theme_id
+    var tab_idx: i64 = 0
+
+    if cfg.capture_all_dir != "":
+        dir_create_all(cfg.capture_all_dir)
+        var ti: i64 = 0
+        while ti < ALL_THEME_IDS.len():
+            val tid = ALL_THEME_IDS[ti]
+            val t0 = time_now_unix_micros()
+            _render_frame(eng, cfg.width, cfg.height, tid, session.resolved_backend, tab_idx, ctrl_st, data_st)
+            val t1 = time_now_unix_micros()
+            val (rb, prov) = readback_with_provenance(eng, session.requested_backend, session.resolved_backend, session.fallback_reason, t1 - t0)
+            print_backend_provenance(APP_NAME, tid, prov)
+            val out_path = join_path(cfg.capture_all_dir, "{APP_NAME}_{tid}.png")
+            if not save_readback_png(out_path, rb, cfg.width, cfg.height):
+                print "[{APP_NAME}] failed to write {out_path}"
+                return 4
+            print "[{APP_NAME}] saved {out_path}"
+            ti = ti + 1
+        return 0
+
+    if cfg.headless or cfg.capture_path != "":
+        val t0 = time_now_unix_micros()
+        _render_frame(eng, cfg.width, cfg.height, theme_id, session.resolved_backend, tab_idx, ctrl_st, data_st)
+        val t1 = time_now_unix_micros()
+        val (rb, prov) = readback_with_provenance(eng, session.requested_backend, session.resolved_backend, session.fallback_reason, t1 - t0)
+        print_backend_provenance(APP_NAME, theme_id, prov)
+        if cfg.capture_path != "":
+            if not save_readback_png(cfg.capture_path, rb, cfg.width, cfg.height):
+                print "[{APP_NAME}] failed to write {cfg.capture_path}"
+                return 4
+            print "[{APP_NAME}] saved {cfg.capture_path}"
+        return 0
+
+    val win_opt = open_live_window("Simple All-Widgets Checker", cfg.width, cfg.height, cfg.requested_backend)
+    match win_opt:
+        case Some(win):
+            var w = cfg.width
+            var h = cfg.height
+            var running = true
+            var dirty = true
+            val fonts = example_fonts()
+            while running and win.is_open():
+                val ev = win.poll_event()
+                if ev.kind == GUI_EVT_CLOSE:
+                    running = false
+                elif ev.kind == GUI_EVT_RESIZED:
+                    val sz = win.inner_size()
+                    if sz.len() >= 2 and sz[0] > 64 and sz[1] > 64:
+                        w = sz[0].to_i32()
+                        h = sz[1].to_i32()
+                        val resized = create_example_engine(w, h, session.resolved_backend, false)
+                        if resized.ok:
+                            eng = resized.engine
+                        dirty = true
+                elif ev.kind == GUI_EVT_TEXT_INPUT and ev.text_ch != "":
+                    if tab_idx == 0 and ctrl_st.handle_text_input(ev.text_ch):
+                        dirty = true
+                elif ev.kind == GUI_EVT_KEYBOARD and ev.pressed:
+                    val canon = winit_keycode_to_canon(ev.keycode)
+                    if canon == CANON_ESCAPE:
+                        running = false
+                    elif canon == CANON_1:
+                        theme_id = "liquid_light"
+                        dirty = true
+                    elif canon == CANON_2:
+                        theme_id = "liquid_dark"
+                        dirty = true
+                    elif canon == CANON_3:
+                        theme_id = "aqua_light"
+                        dirty = true
+                    elif canon == CANON_4:
+                        theme_id = "aqua_dark"
+                        dirty = true
+                    elif canon == CANON_T:
+                        theme_id = theme_id_for_index(theme_index_for_id(theme_id) + 1)
+                        dirty = true
+                    elif canon == CANON_R:
+                        ctrl_st.reduced_motion = not ctrl_st.reduced_motion
+                        dirty = true
+                    elif tab_idx == 0 and ctrl_st.handle_canon_key(canon):
+                        dirty = true
+                elif ev.kind == GUI_EVT_MOUSE_BUTTON and ev.pressed:
+                    val px = ev.x.to_i64()
+                    val py = ev.y.to_i64()
+                    val tab_w = if w.to_i64() - 48 > 640: 640 else: w.to_i64() - 48
+                    val tidx = ex_hit_theme_switcher(px, py, fonts, w.to_i64() - 560, 16)
+                    if tidx >= 0:
+                        theme_id = theme_id_for_index(tidx)
+                        dirty = true
+                    elif point_in_rect(px, py, 24, 62, tab_w, 32):
+                        val seg_w = tab_w / 4
+                        var ni = (px - 24) / seg_w
+                        if ni < 0: ni = 0
+                        if ni > 3: ni = 3
+                        tab_idx = ni
+                        dirty = true
+                    elif tab_idx == 0 and ex_handle_controls_click(ctrl_st, fonts, px, py, 24, 104, w.to_i64() - 48, h.to_i64() - 128):
+                        dirty = true
+                    elif tab_idx == 1 and ex_handle_data_click(data_st, px, py, 24, 104, w.to_i64() - 48, h.to_i64() - 128):
+                        dirty = true
+                    elif tab_idx == 2 and ex_handle_nav_click(data_st, px, py, 24, 104, w.to_i64() - 48, h.to_i64() - 128):
+                        dirty = true
+
+                if not ctrl_st.switch_anim.is_complete:
+                    ctrl_st.step_animations(0.016)
+                    dirty = true
+
+                if dirty:
+                    val t0 = time_now_unix_micros()
+                    _render_frame(eng, w, h, theme_id, session.resolved_backend, tab_idx, ctrl_st, data_st)
+                    val t1 = time_now_unix_micros()
+                    val (rb, prov) = readback_with_provenance(eng, session.requested_backend, session.resolved_backend, session.fallback_reason, t1 - t0)
+                    win.present_argb_u32(w.to_i64(), h.to_i64(), rb.pixels)
+                    print_backend_provenance(APP_NAME, theme_id, prov)
+                    dirty = false
+                elif ev.kind == GUI_EVT_NONE:
+                    sleep_ms(8)
+            0
+        case None:
+            print "[{APP_NAME}] native window unavailable; run with --headless --capture=<png>"
+            1

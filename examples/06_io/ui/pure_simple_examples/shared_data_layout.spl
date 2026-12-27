@@ -1,0 +1,504 @@
+#![allow(unnamed_duplicate_typed_args)]
+# Shared Data, Layout, Navigation & Overlay Widget Views (22 WidgetKinds)
+#
+# Strictly app-canvas ONLY:
+#   - NO desktop top menu bar (`WidgetKind.Menubar` excluded)
+#   - NO desktop bottom taskbar / dock
+#   - Patent-clean geometric window capsules (- [] x, zero traffic lights)
+#   - Opaque content wells (0px blur) for Tables, Lists, Trees, Inspectors
+
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use nogc_sync_mut.ui.studio_icon_renderer.{draw_studio_app_icon, draw_studio_action_icon}
+use nogc_sync_mut.ui.studio_font_kit.{
+    StudioMultiScriptFonts,
+    studio_draw_multiscript_text,
+    studio_draw_multiscript_text_centered
+}
+use nogc_sync_mut.ui.studio_chrome_primitives.{
+    studio_draw_chrome_surface,
+    studio_draw_tab_pill,
+    studio_draw_icon_button
+}
+use shared_runner.{
+    ExampleTheme,
+    point_in_rect,
+    ex_draw_shadow,
+    ex_draw_window_capsules,
+    ex_draw_panel,
+    ex_draw_card,
+    ex_draw_heading,
+    ex_draw_label,
+    ex_draw_text,
+    ex_draw_divider,
+    ex_draw_vdivider,
+    ex_draw_button,
+    ex_draw_status_chip,
+    ex_draw_selection_pill
+}
+
+class DataLayoutState:
+    selected_list_idx: i64
+    selected_table_row: i64
+    tree_expanded: bool
+    selected_tree_idx: i64
+    scroll_offset: i64
+    sidebar_idx: i64
+    workspace_tab_idx: i64
+    utility_idx: i64
+    show_dialog: bool
+    show_sheet: bool
+    show_palette: bool
+    show_toast: bool
+    show_context_menu: bool
+    show_empty_state: bool
+    last_action: text
+
+    static fn create() -> DataLayoutState:
+        DataLayoutState(
+            selected_list_idx: 1,
+            selected_table_row: 0,
+            tree_expanded: true,
+            selected_tree_idx: 1,
+            scroll_offset: 0,
+            sidebar_idx: 0,
+            workspace_tab_idx: 0,
+            utility_idx: 0,
+            show_dialog: false,
+            show_sheet: false,
+            show_palette: false,
+            show_toast: true,
+            show_context_menu: false,
+            show_empty_state: false,
+            last_action: "Ready"
+        )
+
+# ============================================================================
+# Section A: Data & Lists (Panel, Card, List, Table, Tree, Treenode, Scroll, Image)
+# ============================================================================
+
+fn ex_draw_data_lists_view(
+    mut eng: Engine2D,
+    fonts: StudioMultiScriptFonts,
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+    st: DataLayoutState,
+    th: ExampleTheme
+):
+    val gap: i64 = 16
+    val col_w = (w - gap) / 2
+    val c1x = x
+    val c2x = x + col_w + gap
+    val top_h = (h - gap) / 2
+    val bot_y = y + top_h + gap
+    val bot_h = h - top_h - gap
+
+    # ---- Top-Left: Panel + Card + Image (Studio Icons) ----
+    ex_draw_panel(eng, c1x, y, col_w, top_h, th, true)
+    ex_draw_label(eng, fonts, c1x + 16, y + 12, 16, "PANEL, CARD & IMAGE (Studio Procedural Icons)", th)
+    val card_w = (col_w - 44) / 2
+    val card_y = y + 36
+    val card_h = top_h - 52
+    ex_draw_card(eng, c1x + 16, card_y, card_w, card_h, th)
+    draw_studio_app_icon(eng, "liquid_showcase", th.id, c1x + 28, card_y + 16, 48)
+    ex_draw_heading(eng, fonts, c1x + 86, card_y + 20, 22, "Liquid", th, 15)
+    ex_draw_label(eng, fonts, c1x + 86, card_y + 42, 16, "n=4.2 squircle", th)
+    ex_draw_status_chip(eng, fonts, c1x + 28, card_y + card_h - 34, "Pure-Simple", "ok", th)
+
+    val c2_card_x = c1x + 16 + card_w + 12
+    ex_draw_card(eng, c2_card_x, card_y, card_w, card_h, th)
+    draw_studio_app_icon(eng, "ide", th.id, c2_card_x + 12, card_y + 16, 32)
+    draw_studio_app_icon(eng, "terminal", th.id, c2_card_x + 52, card_y + 16, 32)
+    draw_studio_app_icon(eng, "browser", th.id, c2_card_x + 92, card_y + 16, 32)
+    draw_studio_app_icon(eng, "files", th.id, c2_card_x + 132, card_y + 16, 32)
+    ex_draw_label(eng, fonts, c2_card_x + 12, card_y + 58, 16, "Studio Icon Suite (82% keyline)", th)
+    ex_draw_status_chip(eng, fonts, c2_card_x + 12, card_y + card_h - 34, "icon_guide.md", "info", th)
+
+    # ---- Top-Right: List + Scroll ----
+    ex_draw_panel(eng, c2x, y, col_w, top_h, th, true)
+    ex_draw_label(eng, fonts, c2x + 16, y + 12, 16, "LIST & SCROLL (click row to select)", th)
+    val list_items = [
+        "shared_runner.spl — backend & theme core",
+        "widget_controls_app.spl — 20 controls",
+        "widget_data_layout_app.spl — 22 widgets",
+        "all_widgets_check_app.spl — unified checker",
+        "pure_simple_examples_spec.spl — unit spec",
+        "studio_chrome_v2.spl — opaque wells"
+    ]
+    val row_h: i64 = 26
+    val list_x = c2x + 14
+    val list_w = col_w - 40
+    val list_y = y + 34
+    val max_rows = (top_h - 46) / row_h
+    eng.set_clip(list_x.to_i32(), list_y.to_i32(), list_w.to_i32(), (top_h - 46).to_i32())
+    var ri: i64 = 0
+    while ri < max_rows and (ri + st.scroll_offset) < list_items.len():
+        val idx = ri + st.scroll_offset
+        val ry = list_y + ri * row_h
+        if idx == st.selected_list_idx:
+            eng.draw_rounded_rect(list_x.to_i32(), ry.to_i32(), list_w.to_i32(), (row_h - 2).to_i32(), 6, th.selected_row)
+        studio_draw_multiscript_text(eng, fonts, list_x + 10, ry, row_h - 2, list_items[idx], th.base.text_primary, 12)
+        ri = ri + 1
+    eng.clear_clip()
+    # Scrollbar track & thumb
+    val sb_x = c2x + col_w - 18
+    val sb_h = top_h - 48
+    eng.draw_rounded_rect(sb_x.to_i32(), list_y.to_i32(), 8, sb_h.to_i32(), 4, th.track_bg)
+    val thumb_h = if sb_h > 44: sb_h / 2 else: 24
+    val thumb_y = list_y + (if st.scroll_offset > 0: sb_h - thumb_h else: 2)
+    eng.draw_rounded_rect(sb_x.to_i32(), thumb_y.to_i32(), 8, thumb_h.to_i32(), 4, th.btn_border)
+
+    # ---- Bottom-Left: Table ----
+    ex_draw_panel(eng, c1x, bot_y, col_w, bot_h, th, true)
+    ex_draw_label(eng, fonts, c1x + 16, bot_y + 12, 16, "TABLE (opaque content well, tabular values)", th)
+    val tx = c1x + 14
+    val tw = col_w - 28
+    val hdr_y = bot_y + 34
+    eng.draw_rounded_rect(tx.to_i32(), hdr_y.to_i32(), tw.to_i32(), 26, 6, th.base.content_card)
+    val c_col1 = tx + 10
+    val c_col2 = tx + (tw * 48) / 100
+    val c_col3 = tx + (tw * 78) / 100
+    studio_draw_multiscript_text(eng, fonts, c_col1, hdr_y, 26, "Widget", th.base.text_secondary, 11)
+    studio_draw_multiscript_text(eng, fonts, c_col2, hdr_y, 26, "Backend", th.base.text_secondary, 11)
+    studio_draw_multiscript_text(eng, fonts, c_col3, hdr_y, 26, "State", th.base.text_secondary, 11)
+    val t_rows = [
+        ("Button", "cpu/vk/mtl", "PASS"),
+        ("Textfield", "cpu/vk/mtl", "PASS"),
+        ("Table", "cpu/vk/mtl", "PASS"),
+        ("Tree", "cpu/vk/mtl", "PASS"),
+        ("Dialog", "cpu/vk/mtl", "PASS")
+    ]
+    var tr: i64 = 0
+    while tr < t_rows.len():
+        val ry = hdr_y + 28 + tr * 24
+        if ry + 22 > bot_y + bot_h - 6:
+            break
+        if tr == st.selected_table_row:
+            eng.draw_rounded_rect(tx.to_i32(), ry.to_i32(), tw.to_i32(), 22, 5, th.selected_row)
+        studio_draw_multiscript_text(eng, fonts, c_col1, ry, 22, t_rows[tr].0, th.base.text_primary, 12)
+        studio_draw_multiscript_text(eng, fonts, c_col2, ry, 22, t_rows[tr].1, th.base.text_secondary, 11)
+        studio_draw_multiscript_text(eng, fonts, c_col3, ry, 22, t_rows[tr].2, th.ok_fg, 11)
+        ex_draw_divider(eng, tx, ry + 23, tw, th)
+        tr = tr + 1
+
+    # ---- Bottom-Right: Tree & Treenode ----
+    ex_draw_panel(eng, c2x, bot_y, col_w, bot_h, th, true)
+    ex_draw_label(eng, fonts, c2x + 16, bot_y + 12, 16, "TREE & TREENODE (click root to expand/collapse)", th)
+    val tree_x = c2x + 16
+    var ty = bot_y + 38
+    # Root Treenode
+    val root_glyph = if st.tree_expanded: "v" else: ">"
+    studio_draw_multiscript_text(eng, fonts, tree_x, ty, 24, root_glyph, th.base.text_secondary, 12)
+    draw_studio_action_icon(eng, "folder", tree_x + 16, ty + 4, 16, th.base.accent_fg)
+    studio_draw_multiscript_text(eng, fonts, tree_x + 38, ty, 24, "pure_simple_examples/", th.base.text_primary, 12)
+    ty = ty + 26
+    if st.tree_expanded:
+        val kids = [
+            "shared_runner.spl",
+            "shared_data_layout.spl",
+            "widget_controls_app.spl",
+            "widget_data_layout_app.spl",
+            "all_widgets_check_app.spl"
+        ]
+        var ki: i64 = 0
+        while ki < kids.len():
+            if ty + 22 > bot_y + bot_h - 6:
+                break
+            if ki + 1 == st.selected_tree_idx:
+                eng.draw_rounded_rect((tree_x + 18).to_i32(), ty.to_i32(), (col_w - 50).to_i32(), 22, 5, th.selected_row)
+            draw_studio_action_icon(eng, "file", tree_x + 26, ty + 3, 16, th.base.text_secondary)
+            studio_draw_multiscript_text(eng, fonts, tree_x + 48, ty, 22, kids[ki], th.base.text_primary, 12)
+            ty = ty + 24
+            ki = ki + 1
+
+# ============================================================================
+# Section B: Navigation & Panels
+#   (NavigationBar, GlassTitleBar, Sidebar, CommandBar, WorkspaceTabs,
+#    Inspector, UtilityRail, Statusbar — NO desktop Menubar, NO Dock!)
+# ============================================================================
+
+fn ex_draw_navigation_panels_view(
+    mut eng: Engine2D,
+    fonts: StudioMultiScriptFonts,
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+    st: DataLayoutState,
+    th: ExampleTheme
+):
+    # Outer app-window preview frame inside the canvas
+    ex_draw_shadow(eng, x, y, w, h, th.radius_win, th)
+    eng.draw_rounded_rect(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), th.radius_win, th.base.content_well)
+    eng.draw_rounded_rect_outline(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), th.radius_win, th.base.border_outer, 1)
+
+    # 1. GlassTitleBar (top edge of app frame — patent-clean capsules, ZERO traffic lights)
+    val tb_h: i64 = 38
+    studio_draw_chrome_surface(eng, x + 1, y + 1, w - 2, tb_h, th.is_liquid, th.is_light, th.base.titlebar_bg, _titlebar_grad_bot(th), th.base.separator)
+    draw_studio_app_icon(eng, "wm", th.id, x + 14, y + 9, 20)
+    ex_draw_heading(eng, fonts, x + 42, y, tb_h, "GlassTitleBar — Pure App Frame (No Desktop Menu Bar)", th, 13)
+    ex_draw_window_capsules(eng, x + w - 14, y + tb_h / 2, th)
+
+    # 2. NavigationBar
+    val nb_y = y + tb_h
+    val nb_h: i64 = 36
+    eng.draw_rect_filled((x + 1).to_i32(), nb_y.to_i32(), (w - 2).to_i32(), nb_h.to_i32(), th.base.content_card)
+    ex_draw_divider(eng, x + 1, nb_y + nb_h, w - 2, th)
+    studio_draw_icon_button(eng, x + 12, nb_y + 4, 28, 28, th.is_liquid, "back", true, false, false, th.btn_neutral, th.btn_hover, th.base.border_outer, th.base.text_primary, th.base.text_secondary, th.base.accent)
+    studio_draw_icon_button(eng, x + 46, nb_y + 4, 28, 28, th.is_liquid, "forward", false, false, false, th.btn_neutral, th.btn_hover, th.base.border_outer, th.base.text_primary, th.base.text_secondary, th.base.accent)
+    studio_draw_icon_button(eng, x + 80, nb_y + 4, 28, 28, th.is_liquid, "reload", true, false, false, th.btn_neutral, th.btn_hover, th.base.border_outer, th.base.text_primary, th.base.text_secondary, th.base.accent)
+    ex_draw_label(eng, fonts, x + 122, nb_y, nb_h, "NAVIGATION BAR:  Workspace  /  UI Examples  /  All Widgets", th)
+
+    # 3. CommandBar
+    val cb_y = nb_y + nb_h + 1
+    val cb_h: i64 = 38
+    eng.draw_rect_filled((x + 1).to_i32(), cb_y.to_i32(), (w - 2).to_i32(), cb_h.to_i32(), th.base.content_well)
+    ex_draw_divider(eng, x + 1, cb_y + cb_h, w - 2, th)
+    ex_draw_label(eng, fonts, x + 14, cb_y, cb_h, "COMMAND BAR:", th)
+    ex_draw_button(eng, fonts, x + 114, cb_y + 6, 76, 26, "Run", "primary", th)
+    ex_draw_button(eng, fonts, x + 198, cb_y + 6, 76, 26, "Inspect", "default", th)
+    ex_draw_button(eng, fonts, x + 282, cb_y + 6, 76, 26, "Export", "secondary", th)
+    ex_draw_status_chip(eng, fonts, x + w - 120, cb_y + 8, "No Dock/Bar", "ok", th)
+
+    # 4. Statusbar (bottom of inner app frame — app status, NOT desktop dock!)
+    val sb_h: i64 = 28
+    val sb_y = y + h - sb_h
+    eng.draw_rect_filled((x + 1).to_i32(), sb_y.to_i32(), (w - 2).to_i32(), (sb_h - 1).to_i32(), th.base.content_card)
+    ex_draw_divider(eng, x + 1, sb_y, w - 2, th)
+    studio_draw_multiscript_text(eng, fonts, x + 14, sb_y, sb_h, "STATUSBAR: Theme={th.id}  |  Opaque Well=100%  |  Blur=0px", th.base.text_secondary, 11)
+    studio_draw_multiscript_text(eng, fonts, x + w - 130, sb_y, sb_h, "Ln 42, Col 1", th.base.text_secondary, 11)
+
+    # Inner body split: Sidebar | Center (WorkspaceTabs + content) | Inspector | UtilityRail
+    val body_y = cb_y + cb_h + 1
+    val body_h = sb_y - body_y
+    val side_w: i64 = 166
+    val rail_w: i64 = 44
+    val insp_w: i64 = 190
+    val center_x = x + side_w
+    val center_w = w - side_w - insp_w - rail_w
+    val insp_x = center_x + center_w
+    val rail_x = insp_x + insp_w
+
+    # 5. Sidebar
+    eng.draw_rect_filled((x + 1).to_i32(), body_y.to_i32(), (side_w - 1).to_i32(), body_h.to_i32(), th.base.sidebar_bg)
+    ex_draw_vdivider(eng, x + side_w, body_y, body_h, th)
+    ex_draw_label(eng, fonts, x + 14, body_y + 10, 16, "SIDEBAR", th)
+    val side_items = ["Explorer", "Search", "Themes", "Icons", "Telemetry"]
+    var si: i64 = 0
+    while si < side_items.len():
+        val sy = body_y + 32 + si * 28
+        if si == st.sidebar_idx:
+            eng.draw_rounded_rect((x + 8).to_i32(), sy.to_i32(), (side_w - 16).to_i32(), 24, 6, th.selected_row)
+        studio_draw_multiscript_text(eng, fonts, x + 18, sy, 24, side_items[si], th.base.text_primary, 12)
+        si = si + 1
+
+    # 6. WorkspaceTabs + inner opaque card
+    val wt_h: i64 = 36
+    eng.draw_rect_filled(center_x.to_i32(), body_y.to_i32(), center_w.to_i32(), wt_h.to_i32(), th.base.content_card)
+    ex_draw_divider(eng, center_x, body_y + wt_h, center_w, th)
+    val wt_titles = ["Layout.spl", "Tokens.sdn"]
+    val wt_w = (center_w - 28) / 2
+    var wi: i64 = 0
+    while wi < 2:
+        studio_draw_tab_pill(
+            eng, fonts, center_x + 10 + wi * (wt_w + 8), body_y + 4, wt_w, 28,
+            th.is_liquid, th.is_light, wi == st.workspace_tab_idx, false, false,
+            wt_titles[wi], th.base.content_well, th.btn_neutral, th.btn_hover,
+            th.base.border_outer, th.base.accent, th.base.text_primary, th.base.text_secondary
+        )
+        wi = wi + 1
+    ex_draw_card(eng, center_x + 14, body_y + wt_h + 14, center_w - 28, body_h - wt_h - 28, th)
+    ex_draw_heading(eng, fonts, center_x + 28, body_y + wt_h + 28, 22, "Workspace Canvas", th, 15)
+    ex_draw_text(eng, fonts, center_x + 28, body_y + wt_h + 56, 18, "Primary reading surface is 100% opaque.", th)
+    ex_draw_label(eng, fonts, center_x + 28, body_y + wt_h + 80, 16, "Active sidebar: {side_items[st.sidebar_idx % side_items.len()]}", th)
+
+    # 7. Inspector
+    ex_draw_vdivider(eng, insp_x, body_y, body_h, th)
+    eng.draw_rect_filled((insp_x + 1).to_i32(), body_y.to_i32(), (insp_w - 1).to_i32(), body_h.to_i32(), th.base.content_card)
+    ex_draw_label(eng, fonts, insp_x + 12, body_y + 10, 16, "INSPECTOR", th)
+    ex_draw_divider(eng, insp_x + 10, body_y + 30, insp_w - 20, th)
+    val props = [
+        ("Family", th.family),
+        ("Radius", "{th.radius_card}px"),
+        ("Well", "Opaque"),
+        ("Blur", "0px")
+    ]
+    var pi: i64 = 0
+    while pi < props.len():
+        val py = body_y + 40 + pi * 26
+        studio_draw_multiscript_text(eng, fonts, insp_x + 12, py, 20, props[pi].0, th.base.text_secondary, 11)
+        studio_draw_multiscript_text(eng, fonts, insp_x + 86, py, 20, props[pi].1, th.base.text_primary, 12)
+        pi = pi + 1
+
+    # 8. UtilityRail
+    ex_draw_vdivider(eng, rail_x, body_y, body_h, th)
+    eng.draw_rect_filled((rail_x + 1).to_i32(), body_y.to_i32(), (rail_w - 1).to_i32(), body_h.to_i32(), th.base.sidebar_bg)
+    val rail_icons = ["search", "gear", "shield", "history"]
+    var rli: i64 = 0
+    while rli < rail_icons.len():
+        studio_draw_icon_button(
+            eng, rail_x + 8, body_y + 12 + rli * 36, 28, 28, th.is_liquid,
+            rail_icons[rli], true, false, rli == st.utility_idx,
+            th.btn_neutral, th.btn_hover, th.base.border_outer,
+            th.base.text_primary, th.base.text_secondary, th.base.accent
+        )
+        rli = rli + 1
+
+fn _titlebar_grad_bot(th: ExampleTheme) -> u32:
+    th.base.titlebar_bg
+
+# ============================================================================
+# Section C: Overlays & States
+#   (EmptyState, Dialog, SheetModal, CommandPalette, Toast, ContextMenu)
+# ============================================================================
+
+fn ex_draw_overlays_states_view(
+    mut eng: Engine2D,
+    fonts: StudioMultiScriptFonts,
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+    st: DataLayoutState,
+    th: ExampleTheme
+):
+    val gap: i64 = 16
+    val col_w = (w - gap) / 2
+    val top_h = (h - gap) / 2
+    val bot_y = y + top_h + gap
+    val bot_h = h - top_h - gap
+
+    # Top-Left: EmptyState
+    ex_draw_panel(eng, x, y, col_w, top_h, th, true)
+    ex_draw_label(eng, fonts, x + 16, y + 12, 16, "EMPTY STATE", th)
+    draw_studio_action_icon(eng, "folder", x + col_w / 2 - 16, y + 40, 32, th.base.text_secondary)
+    studio_draw_multiscript_text_centered(eng, fonts, x + 20, y + 78, col_w - 40, 22, "No Open Diagnostics", th.base.text_primary, 15)
+    studio_draw_multiscript_text_centered(eng, fonts, x + 20, y + 100, col_w - 40, 18, "All widget checks rendered cleanly.", th.base.text_secondary, 12)
+    ex_draw_button(eng, fonts, x + col_w / 2 - 64, y + 128, 128, 28, "Run Check", "primary", th)
+
+    # Top-Right: Dialog
+    val dx = x + col_w + gap
+    ex_draw_panel(eng, dx, y, col_w, top_h, th, true)
+    ex_draw_label(eng, fonts, dx + 16, y + 12, 16, "DIALOG", th)
+    val dlg_x = dx + 22
+    val dlg_y = y + 36
+    val dlg_w = col_w - 44
+    val dlg_h = top_h - 52
+    ex_draw_shadow(eng, dlg_x, dlg_y, dlg_w, dlg_h, th.radius_card, th)
+    ex_draw_card(eng, dlg_x, dlg_y, dlg_w, dlg_h, th)
+    ex_draw_heading(eng, fonts, dlg_x + 16, dlg_y + 12, 22, "Export Theme Captures?", th, 15)
+    ex_draw_text(eng, fonts, dlg_x + 16, dlg_y + 38, 18, "Writes 4 PNGs (liquid + aqua).", th)
+    ex_draw_button(eng, fonts, dlg_x + dlg_w - 176, dlg_y + dlg_h - 40, 76, 28, "Cancel", "default", th)
+    ex_draw_button(eng, fonts, dlg_x + dlg_w - 92, dlg_y + dlg_h - 40, 76, 28, "Export", "primary", th)
+
+    # Bottom-Left: CommandPalette + Toast
+    ex_draw_panel(eng, x, bot_y, col_w, bot_h, th, true)
+    ex_draw_label(eng, fonts, x + 16, bot_y + 12, 16, "COMMAND PALETTE & TOAST", th)
+    val cp_x = x + 18
+    val cp_y = bot_y + 34
+    val cp_w = col_w - 36
+    val cp_h: i64 = 104
+    ex_draw_shadow(eng, cp_x, cp_y, cp_w, cp_h, th.radius_card, th)
+    ex_draw_card(eng, cp_x, cp_y, cp_w, cp_h, th)
+    draw_studio_action_icon(eng, "search", cp_x + 12, cp_y + 10, 16, th.base.text_secondary)
+    studio_draw_multiscript_text(eng, fonts, cp_x + 34, cp_y + 6, 24, "> Switch Theme...", th.base.text_primary, 12)
+    ex_draw_divider(eng, cp_x + 8, cp_y + 34, cp_w - 16, th)
+    eng.draw_rounded_rect((cp_x + 8).to_i32(), (cp_y + 40).to_i32(), (cp_w - 16).to_i32(), 24, 6, th.selected_row)
+    studio_draw_multiscript_text(eng, fonts, cp_x + 16, cp_y + 40, 24, "1. Liquid Light (Default)", th.base.text_primary, 12)
+    studio_draw_multiscript_text(eng, fonts, cp_x + 16, cp_y + 68, 24, "2. Liquid Dark", th.base.text_secondary, 12)
+    # Toast notification pill
+    val toast_y = bot_y + bot_h - 42
+    ex_draw_shadow(eng, cp_x, toast_y, cp_w, 30, th.radius_ctrl, th)
+    eng.draw_rounded_rect(cp_x.to_i32(), toast_y.to_i32(), cp_w.to_i32(), 30, th.radius_ctrl, th.ok_bg)
+    eng.draw_rounded_rect_outline(cp_x.to_i32(), toast_y.to_i32(), cp_w.to_i32(), 30, th.radius_ctrl, th.ok_fg, 1)
+    draw_studio_action_icon(eng, "check", cp_x + 10, toast_y + 7, 16, th.ok_fg)
+    studio_draw_multiscript_text(eng, fonts, cp_x + 32, toast_y, 30, "TOAST: Saved theme receipt cleanly", th.ok_fg, 12)
+
+    # Bottom-Right: SheetModal + ContextMenu
+    val sx = x + col_w + gap
+    ex_draw_panel(eng, sx, bot_y, col_w, bot_h, th, true)
+    ex_draw_label(eng, fonts, sx + 16, bot_y + 12, 16, "SHEET MODAL & CONTEXT MENU", th)
+    # SheetModal (top-attached sheet inside card)
+    val sh_x = sx + 16
+    val sh_w = (col_w - 44) / 2 + 24
+    val sh_y = bot_y + 34
+    val sh_h = bot_h - 50
+    ex_draw_shadow(eng, sh_x, sh_y, sh_w, sh_h, th.radius_card, th)
+    ex_draw_card(eng, sh_x, sh_y, sh_w, sh_h, th)
+    ex_draw_heading(eng, fonts, sh_x + 12, sh_y + 10, 20, "Sheet Modal", th, 14)
+    ex_draw_label(eng, fonts, sh_x + 12, sh_y + 34, 16, "Anchored inside app well", th)
+    ex_draw_button(eng, fonts, sh_x + 12, sh_y + sh_h - 38, 72, 26, "Done", "primary", th)
+
+    # ContextMenu
+    val cm_x = sh_x + sh_w + 12
+    val cm_w = col_w - sh_w - 44
+    val cm_y = bot_y + 34
+    val cm_h = 122
+    ex_draw_shadow(eng, cm_x, cm_y, cm_w, cm_h, th.radius_ctrl, th)
+    eng.draw_rounded_rect(cm_x.to_i32(), cm_y.to_i32(), cm_w.to_i32(), cm_h.to_i32(), th.radius_ctrl, th.base.content_card)
+    eng.draw_rounded_rect_outline(cm_x.to_i32(), cm_y.to_i32(), cm_w.to_i32(), cm_h.to_i32(), th.radius_ctrl, th.base.border_outer, 1)
+    val menu_items = ["Copy", "Paste", "Inspect", "Delete"]
+    var mi: i64 = 0
+    while mi < menu_items.len():
+        val my = cm_y + 6 + mi * 28
+        if mi == 2:
+            eng.draw_rounded_rect((cm_x + 4).to_i32(), my.to_i32(), (cm_w - 8).to_i32(), 24, 6, th.selected_row)
+        val col = if mi == 3: th.danger_bg else: th.base.text_primary
+        studio_draw_multiscript_text(eng, fonts, cm_x + 12, my, 24, menu_items[mi], col, 12)
+        mi = mi + 1
+
+fn ex_handle_data_click(mut st: DataLayoutState, px: i64, py: i64, x: i64, y: i64, w: i64, h: i64) -> bool:
+    val gap: i64 = 16
+    val col_w = (w - gap) / 2
+    val c1x = x
+    val c2x = x + col_w + gap
+    val top_h = (h - gap) / 2
+    val bot_y = y + top_h + gap
+    val bot_h = h - top_h - gap
+
+    # List rows
+    val list_y = y + 34
+    if point_in_rect(px, py, c2x + 14, list_y, col_w - 40, top_h - 46):
+        val idx = (py - list_y) / 26 + st.scroll_offset
+        if idx >= 0 and idx < 6:
+            st.selected_list_idx = idx
+            st.last_action = "List row #{idx + 1}"
+            return true
+    # Table rows
+    val hdr_y = bot_y + 34 + 28
+    if point_in_rect(px, py, c1x + 14, hdr_y, col_w - 28, bot_h - 68):
+        val r = (py - hdr_y) / 24
+        if r >= 0 and r < 5:
+            st.selected_table_row = r
+            st.last_action = "Table row #{r + 1}"
+            return true
+    # Tree root toggle
+    if point_in_rect(px, py, c2x + 16, bot_y + 38, col_w - 32, 24):
+        st.tree_expanded = not st.tree_expanded
+        st.last_action = if st.tree_expanded: "Tree expanded" else: "Tree collapsed"
+        return true
+    false
+
+fn ex_handle_nav_click(mut st: DataLayoutState, px: i64, py: i64, x: i64, y: i64, w: i64, h: i64) -> bool:
+    val body_y = y + 38 + 36 + 1 + 38 + 1
+    val side_w: i64 = 166
+    if point_in_rect(px, py, x + 8, body_y + 32, side_w - 16, 140):
+        val idx = (py - (body_y + 32)) / 28
+        if idx >= 0 and idx < 5:
+            st.sidebar_idx = idx
+            st.last_action = "Sidebar #{idx + 1}"
+            return true
+    val center_x = x + side_w
+    val center_w = w - side_w - 190 - 44
+    if point_in_rect(px, py, center_x + 10, body_y + 4, center_w - 20, 28):
+        val wt_w = (center_w - 28) / 2
+        val ti = (px - (center_x + 10)) / (wt_w + 8)
+        st.workspace_tab_idx = if ti == 1: 1 else: 0
+        st.last_action = "WorkspaceTab #{st.workspace_tab_idx + 1}"
+        return true
+    false
+
+export DataLayoutState
+export ex_draw_data_lists_view, ex_draw_navigation_panels_view, ex_draw_overlays_states_view
+export ex_handle_data_click, ex_handle_nav_click
