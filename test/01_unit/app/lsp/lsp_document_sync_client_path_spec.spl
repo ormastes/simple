@@ -1,0 +1,87 @@
+# Regression spec for per-client path snapshot and unsynchronized-buffer lookup
+# in src/app/lsp/nogc_sync_mut/lsp_document_sync.spl.
+#
+# Pins explicit `: LspServer` typing on `LSP_CLIENT_SYNC_OWNERS[idx]` lookups
+# across `lsp_document_snapshot_by_path_for_client_v1`,
+# `lsp_document_has_unsynchronized_path_for_client_v1`, and
+# `lsp_document_overlay_generation_for_client_v1` for non-default `client_id`.
+
+use std.spec.*
+use app.lsp.nogc_sync_mut.lsp_document_sync.{
+    lsp_document_open_for_client_v1,
+    lsp_document_change_for_client_v1,
+    lsp_document_close_for_client_v1,
+    lsp_document_snapshot_by_path_for_client_v1,
+    lsp_document_has_unsynchronized_path_for_client_v1,
+    lsp_document_overlay_generation_for_client_v1,
+    lsp_document_sync_apply_for_client_v1
+}
+
+describe "LSP document sync per-client path lookup (non-default client_id)":
+    it "resolves synchronized overlay snapshots by path only for the owning client":
+        step("Open the same file path in two distinct non-default clients with different versions")
+        val path = "/w/lsp_client_path_reg_a.spl"
+        val uri = "file://" + path
+        val content_alpha = "fn alpha() -> i64:\n    10\n"
+        val content_beta = "fn beta() -> i64:\n    20\n"
+
+        val gen_alpha_0 = lsp_document_overlay_generation_for_client_v1("client-alpha")
+        expect(lsp_document_open_for_client_v1("client-alpha", uri, 1, content_alpha)).to_equal(true)
+        expect(lsp_document_open_for_client_v1("client-beta", uri, 4, content_beta)).to_equal(true)
+
+        step("Lookup by normalized path returns each client's own snapshot and none for default")
+        val snap_alpha = lsp_document_snapshot_by_path_for_client_v1("client-alpha", path)
+        val snap_beta = lsp_document_snapshot_by_path_for_client_v1("client-beta", path)
+        val snap_default = lsp_document_snapshot_by_path_for_client_v1("default", path)
+        val snap_unknown = lsp_document_snapshot_by_path_for_client_v1("client-never-opened", path)
+
+        expect(snap_alpha.?).to_equal(true)
+        expect(snap_alpha.unwrap().version).to_equal(1)
+        expect(snap_alpha.unwrap().content).to_equal(content_alpha)
+        expect(snap_beta.?).to_equal(true)
+        expect(snap_beta.unwrap().version).to_equal(4)
+        expect(snap_beta.unwrap().content).to_equal(content_beta)
+        expect(snap_default.?).to_equal(false)
+        expect(snap_unknown.?).to_equal(false)
+
+        step("Overlay generation advances for client-alpha after open and change")
+        val gen_alpha_1 = lsp_document_overlay_generation_for_client_v1("client-alpha")
+        expect(gen_alpha_1).to_be_greater_than(gen_alpha_0)
+        expect(lsp_document_change_for_client_v1("client-alpha", uri, 2, "fn alpha() -> i64:\n    11\n")).to_equal(true)
+        val gen_alpha_2 = lsp_document_overlay_generation_for_client_v1("client-alpha")
+        expect(gen_alpha_2).to_be_greater_than(gen_alpha_1)
+        expect(lsp_document_snapshot_by_path_for_client_v1("client-alpha", path).unwrap().version).to_equal(2)
+
+        step("Clean up open buffers")
+        expect(lsp_document_close_for_client_v1("client-alpha", uri)).to_equal(true)
+        expect(lsp_document_close_for_client_v1("client-beta", uri)).to_equal(true)
+        expect(lsp_document_snapshot_by_path_for_client_v1("client-alpha", path).?).to_equal(false)
+
+    it "tracks unsynchronized path state per non-default client without leaking across clients":
+        step("Open synchronized overlays for client-sync-a and client-sync-b")
+        val path = "/w/lsp_client_path_reg_unsync.spl"
+        val uri = "file://" + path
+        expect(lsp_document_open_for_client_v1("client-sync-a", uri, 1, "val a = 1\n")).to_equal(true)
+        expect(lsp_document_open_for_client_v1("client-sync-b", uri, 1, "val b = 2\n")).to_equal(true)
+
+        expect(lsp_document_has_unsynchronized_path_for_client_v1("client-sync-a", path)).to_equal(false)
+        expect(lsp_document_has_unsynchronized_path_for_client_v1("client-sync-b", path)).to_equal(false)
+        expect(lsp_document_has_unsynchronized_path_for_client_v1("client-missing", path)).to_equal(false)
+
+        step("Invalidate client-sync-a with a malformed empty-changes didChange notification")
+        val malformed_body = "{\"params\":{\"textDocument\":{\"uri\":\"" + uri + "\",\"version\":2},\"contentChanges\":[]}" + "}"
+        expect(lsp_document_sync_apply_for_client_v1("client-sync-a", "textDocument/didChange", malformed_body)).to_equal(false)
+
+        step("client-sync-a reports unsynchronized and returns no snapshot; client-sync-b stays synchronized")
+        expect(lsp_document_has_unsynchronized_path_for_client_v1("client-sync-a", path)).to_equal(true)
+        expect(lsp_document_snapshot_by_path_for_client_v1("client-sync-a", path).?).to_equal(false)
+        expect(lsp_document_has_unsynchronized_path_for_client_v1("client-sync-b", path)).to_equal(false)
+        expect(lsp_document_snapshot_by_path_for_client_v1("client-sync-b", path).?).to_equal(true)
+
+        step("A valid full-sync change at version 2 restores client-sync-a")
+        expect(lsp_document_change_for_client_v1("client-sync-a", uri, 2, "val a = 2\n")).to_equal(true)
+        expect(lsp_document_has_unsynchronized_path_for_client_v1("client-sync-a", path)).to_equal(false)
+        expect(lsp_document_snapshot_by_path_for_client_v1("client-sync-a", path).unwrap().content).to_equal("val a = 2\n")
+
+        expect(lsp_document_close_for_client_v1("client-sync-a", uri)).to_equal(true)
+        expect(lsp_document_close_for_client_v1("client-sync-b", uri)).to_equal(true)
