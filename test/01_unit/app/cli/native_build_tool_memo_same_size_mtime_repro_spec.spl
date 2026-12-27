@@ -1,0 +1,169 @@
+# @tag: unit, cli, native_build
+# @cover src/app/cli/native_build_warm_receipt.spl
+# Tracks: native_build_other_memos_trust_size_and_mtime_seconds_2026-12-25
+# @req REQ-SSPEC-UNIT
+"""
+# Same-size same-second compiler binary edit invalidates warm tool memo
+
+Reproducer for item 1 of `native_build_other_memos_trust_size_and_mtime_seconds_2026-12-25`:
+when `SIMPLE_TOOL_INSTALLATION_ID` is set, replacing the compiler binary at
+`simple_bin` with a different binary of the exact same byte size and the exact
+same whole-second mtime (`touch -t`) MUST invalidate the compiler digest memo
+and change the warm receipt key instead of returning the stale digest.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{
+    dir_create_all, dir_remove_all, env_get_opt, env_set,
+    file_write, getpid, process_run
+}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.env.variables.{env_unset}
+use std.common.crypto.sha256.{sha256_text}
+use app.compiler_entrypoint.source_authority.{CompilerSourceAuthorityV1}
+use compiler.driver.scv.compile_snapshot.{ScvCompileSnapshotV1}
+use compiler.driver.scv.compile_source_inventory.{compile_source_inventory_tool_manifest_memo_reset_v1}
+use app.cli.native_build_warm_receipt.{
+    native_build_warm_receipt_cache_reset_v1,
+    native_build_warm_receipt_prepare_with_snapshot_v1,
+    native_build_warm_snapshot_open_v1
+}
+
+fn _restore_opt_env(name: text, saved: text?):
+    if val prev = saved:
+        env_set(name, prev)
+    else:
+        env_unset(name)
+
+fn _make_test_authority(snap_root: text, rev_id: text, manifest: text) -> CompilerSourceAuthorityV1:
+    val _mk = dir_create_all(snap_root)
+    val _wr = file_write(snap_root + "/SCV_COMPILE_INVENTORY", manifest)
+    val inv_digest = sha256_text(manifest)
+    val src_inv_digest = sha256_text("source-inv-" + rev_id + "-" + inv_digest)
+    val commit_id = "commit-" + rev_id
+    val tree_id = "tree-" + rev_id
+    val count = if manifest == "": 0 else: manifest.split("\n").len()
+    env_set("SIMPLE_SCV_SNAPSHOT_ROOT", snap_root)
+    env_set("SIMPLE_SCV_REVISION_ID", rev_id)
+    env_set("SIMPLE_SCV_COMMIT_ID", commit_id)
+    env_set("SIMPLE_SCV_TREE_ID", tree_id)
+    env_set("SIMPLE_SCV_INVENTORY_DIGEST", inv_digest)
+    env_set("SIMPLE_SCV_SOURCE_INVENTORY_DIGEST", src_inv_digest)
+    env_set("SIMPLE_SCV_INVENTORY_GENERATION", "1")
+    env_set("SIMPLE_SCV_SOURCE_DRIFTED", "0")
+    CompilerSourceAuthorityV1(
+        valid: true,
+        reason: "ok",
+        snapshot: ScvCompileSnapshotV1(
+            valid: true,
+            reason: "ok",
+            revision_id: rev_id,
+            commit_id: commit_id,
+            tree_id: tree_id,
+            inventory_digest: inv_digest,
+            inventory_count: count,
+            snapshot_root: snap_root,
+            provenance_path: "",
+            receipt_path: "",
+            source_drifted: false),
+        source_inventory_digest: src_inv_digest,
+        inventory_generation: 1)
+
+describe "warm compiler memo invalidation on same-size same-second edits":
+    it "invalidates the SIMPLE_TOOL_INSTALLATION_ID compiler memo when simple_bin content changes with identical size and mtime":
+        val root = "{get_temp_dir()}/nb_tool_memo_repro_{getpid()}"
+        val _rm0 = dir_remove_all(root)
+        val snap_root = "{root}/snap"
+        val rt_dir = "{snap_root}/src/runtime"
+        val cache_dir = "{root}/cache"
+        expect(dir_create_all(rt_dir)).to_equal(true)
+        expect(dir_create_all(cache_dir)).to_equal(true)
+
+        val main_src = "{snap_root}/src/main.spl"
+        val rt_c = "{rt_dir}/runtime.c"
+        val main_body = "fn main() -> i64: 0\n"
+        val rt_body = "int rt_stub(void) { return 1; }\n"
+        expect(file_write(main_src, main_body)).to_equal(true)
+        expect(file_write(rt_c, rt_body)).to_equal(true)
+
+        val bin_path = "{root}/simple_bin"
+        val plugin_path = "{root}/backend.so"
+        val out_path = "{root}/out_bin"
+        expect(file_write(bin_path, "compiler-payload-v1\n")).to_equal(true)
+        expect(file_write(plugin_path, "plugin-v1\n")).to_equal(true)
+        expect(file_write(out_path, "exe-v1\n")).to_equal(true)
+        val _t1 = process_run("touch", ["-t", "202001010000", bin_path])
+
+        val manifest = [
+            "src/main.spl|sha256_" + sha256_text(main_body) + "|" + main_body.len().to_text(),
+            "src/runtime/runtime.c|sha256_" + sha256_text(rt_body) + "|" + rt_body.len().to_text()
+        ].join("\n")
+
+        val saved_fe = env_get_opt("SIMPLE_FRONTEND_CACHE")
+        val saved_hir = env_get_opt("SIMPLE_HIR_CACHE")
+        val saved_proj = env_get_opt("SIMPLE_PROJECT_ROOT")
+        val saved_cache = env_get_opt("SIMPLE_CACHE")
+        val saved_idx = env_get_opt("SIMPLE_PACKAGE_INDEX_DIGEST")
+        val saved_inst = env_get_opt("SIMPLE_TOOL_INSTALLATION_ID")
+        val saved_sroot = env_get_opt("SIMPLE_SCV_SNAPSHOT_ROOT")
+        val saved_srev = env_get_opt("SIMPLE_SCV_REVISION_ID")
+        val saved_scom = env_get_opt("SIMPLE_SCV_COMMIT_ID")
+        val saved_stree = env_get_opt("SIMPLE_SCV_TREE_ID")
+        val saved_sinv = env_get_opt("SIMPLE_SCV_INVENTORY_DIGEST")
+        val saved_ssrc = env_get_opt("SIMPLE_SCV_SOURCE_INVENTORY_DIGEST")
+        val saved_sgen = env_get_opt("SIMPLE_SCV_INVENTORY_GENERATION")
+        val saved_sdrift = env_get_opt("SIMPLE_SCV_SOURCE_DRIFTED")
+
+        native_build_warm_receipt_cache_reset_v1()
+        compile_source_inventory_tool_manifest_memo_reset_v1()
+        env_set("SIMPLE_FRONTEND_CACHE", "1")
+        env_set("SIMPLE_HIR_CACHE", "1")
+        env_set("SIMPLE_PROJECT_ROOT", snap_root)
+        env_set("SIMPLE_CACHE", "{root}/machine-cache")
+        env_set("SIMPLE_PACKAGE_INDEX_DIGEST", "")
+        env_set("SIMPLE_TOOL_INSTALLATION_ID", "install-same-size-repro-v1")
+
+        val auth = _make_test_authority(snap_root, "rev-tool-memo-1", manifest)
+        val reader = native_build_warm_snapshot_open_v1(auth)
+        val args = [
+            "--entry-closure", "--source", "{snap_root}/src", "--entry", main_src,
+            "--cache-dir", cache_dir, "--backend-plugin", plugin_path,
+            "--output", out_path
+        ]
+
+        step("compute initial warm receipt key and verify repeat stability under SIMPLE_TOOL_INSTALLATION_ID")
+        val first = native_build_warm_receipt_prepare_with_snapshot_v1(
+            args, bin_path, "", Some(auth), Some(reader))
+        val repeat = native_build_warm_receipt_prepare_with_snapshot_v1(
+            args, bin_path, "", Some(auth), Some(reader))
+
+        step("overwrite simple_bin with same byte length and identical whole-second mtime")
+        expect(file_write(bin_path, "compiler-payload-v2\n")).to_equal(true)
+        val _t2 = process_run("touch", ["-t", "202001010000", bin_path])
+        val after = native_build_warm_receipt_prepare_with_snapshot_v1(
+            args, bin_path, "", Some(auth), Some(reader))
+
+        _restore_opt_env("SIMPLE_FRONTEND_CACHE", saved_fe)
+        _restore_opt_env("SIMPLE_HIR_CACHE", saved_hir)
+        _restore_opt_env("SIMPLE_PROJECT_ROOT", saved_proj)
+        _restore_opt_env("SIMPLE_CACHE", saved_cache)
+        _restore_opt_env("SIMPLE_PACKAGE_INDEX_DIGEST", saved_idx)
+        _restore_opt_env("SIMPLE_TOOL_INSTALLATION_ID", saved_inst)
+        _restore_opt_env("SIMPLE_SCV_SNAPSHOT_ROOT", saved_sroot)
+        _restore_opt_env("SIMPLE_SCV_REVISION_ID", saved_srev)
+        _restore_opt_env("SIMPLE_SCV_COMMIT_ID", saved_scom)
+        _restore_opt_env("SIMPLE_SCV_TREE_ID", saved_stree)
+        _restore_opt_env("SIMPLE_SCV_INVENTORY_DIGEST", saved_sinv)
+        _restore_opt_env("SIMPLE_SCV_SOURCE_INVENTORY_DIGEST", saved_ssrc)
+        _restore_opt_env("SIMPLE_SCV_INVENTORY_GENERATION", saved_sgen)
+        _restore_opt_env("SIMPLE_SCV_SOURCE_DRIFTED", saved_sdrift)
+        native_build_warm_receipt_cache_reset_v1()
+        compile_source_inventory_tool_manifest_memo_reset_v1()
+        val _rm1 = dir_remove_all(root)
+
+        expect(first.eligible).to_equal(true)
+        expect(first.key.len()).to_be_greater_than(0)
+        expect(repeat.key).to_equal(first.key)
+        expect(after.eligible).to_equal(true)
+        expect(after.key.len()).to_be_greater_than(0)
+        expect(after.key != first.key).to_equal(true)

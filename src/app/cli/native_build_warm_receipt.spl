@@ -1866,9 +1866,14 @@ fn _warm_measure_compiler_with_memo_v1(simple_bin: text) -> (text, NativeBuildSe
         scv_admission_telemetry_record_stat_v1(2)
         val sz = file_size_raw(simple_bin)
         val mt = file_modified_time(simple_bin)
-        if val cached = compile_source_inventory_tool_manifest_memo_get_v1(
-                installation_id, simple_bin, sz, mt):
-            return (cached.manifest_digest, None)
+        # Verify against content/exact-stat digest (dev+inode+ctime+mtime_ns on AOT native,
+        # full sha256 in interpreter) so same-size same-second edits never hit a stale memo.
+        val live_content = native_build_tool_content_sha256_v1(simple_bin)
+        if _warm_valid_digest(live_content):
+            if val cached = compile_source_inventory_tool_manifest_memo_get_v1(
+                    installation_id, simple_bin, sz, mt):
+                if cached.manifest_digest == live_content:
+                    return (cached.manifest_digest, None)
         scv_admission_telemetry_record_hash_v1(1)
         val (digest, selected) = native_build_measure_selected_compiler_v1(simple_bin)
         if _warm_valid_digest(digest):
@@ -1880,10 +1885,11 @@ fn _warm_measure_compiler_with_memo_v1(simple_bin: text) -> (text, NativeBuildSe
         val sz = file_size_raw(simple_bin)
         val mt = file_modified_time(simple_bin)
         val now_s = time_now_unix_micros() / 1000000
-        if sz > 0 and mt > 0 and now_s > 0 and (now_s - mt) >= _WARM_RT_SRC_WIN_RACY_MARGIN_S_V2:
+        val live_content = native_build_tool_content_sha256_v1(simple_bin)
+        if sz > 0 and mt > 0 and now_s > 0 and (now_s - mt) >= _WARM_RT_SRC_WIN_RACY_MARGIN_S_V2 and _warm_valid_digest(live_content):
             val norm_bin = _warm_norm_match_path(simple_bin)
             val memo_key = "{norm_bin}|{sz}|{mt}"
-            if _warm_tool_digest_memo_key_v1 == memo_key and _warm_valid_digest(_warm_tool_digest_memo_val_v1):
+            if _warm_tool_digest_memo_key_v1 == memo_key and _warm_valid_digest(_warm_tool_digest_memo_val_v1) and _warm_tool_digest_memo_val_v1 == live_content:
                 scv_admission_telemetry_record_generation_reuse_hit_v1(1)
                 return (_warm_tool_digest_memo_val_v1, None)
             val stat_dir = machine_cache_root() + "/warm-tool-stat-v1"
@@ -1896,7 +1902,7 @@ fn _warm_measure_compiler_with_memo_v1(simple_bin: text) -> (text, NativeBuildSe
                     val c_sz = lines[2].to_int() ?? -1
                     val c_mt = lines[3].to_int() ?? -1
                     val c_dig = lines[4]
-                    if c_sz == sz and c_mt == mt and _warm_valid_digest(c_dig):
+                    if c_sz == sz and c_mt == mt and _warm_valid_digest(c_dig) and c_dig == live_content:
                         if transient_array_scope_state_v1() == 0 and not transient_session_heap_live_v1():
                             _warm_tool_digest_memo_key_v1 = memo_key
                             _warm_tool_digest_memo_val_v1 = c_dig

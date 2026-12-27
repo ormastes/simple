@@ -179,23 +179,15 @@ impl DebugBootRunner:
 
         # Override with boot test settings
         qemu_config.timeout_ms = base_cfg.timeout_ms
-        match base_cfg.machine:
-            Some(machine):
-                qemu_config.machine = machine
-            nil:
-                pass
+        if val machine = base_cfg.machine:
+            qemu_config.machine = machine
 
         # Start QEMU with GDB stub
         val start_result = QemuInstance.start(qemu_config)
-        val qemu_instance = match start_result.ok:
-            Some(instance):
+        val qemu_instance = match start_result:
+            Ok(instance):
                 instance
-            nil:
-                val err_msg = match start_result.err:
-                    Some(err):
-                        err
-                    nil:
-                        "unknown error"
+            Err(err_msg):
                 val result = BootTestResult.failure("Failed to start QEMU: {err_msg}", "", -1)
                 return (result, DebugInfo.unavailable())
 
@@ -203,15 +195,10 @@ impl DebugBootRunner:
 
         # Connect GDB
         val gdb_result = self.connect_gdb()
-        val gdb_client = match gdb_result.ok:
-            Some(client):
+        val gdb_client = match gdb_result:
+            Ok(client):
                 client
-            nil:
-                val err_msg = match gdb_result.err:
-                    Some(err):
-                        err
-                    nil:
-                        "unknown error"
+            Err(err_msg):
                 self.cleanup()
                 val result = BootTestResult.failure("Failed to connect GDB: {err_msg}", "", -1)
                 return (result, DebugInfo.unavailable())
@@ -256,11 +243,17 @@ impl DebugBootRunner:
         """Find appropriate GDB for target architecture."""
         val base_cfg = self.config.base_config
         val candidates = match base_cfg.arch:
-            case QemuArch.RiscV32 | QemuArch.RiscV64:
+            case QemuArch.RiscV32:
                 ["riscv32-unknown-elf-gdb", "riscv64-unknown-elf-gdb", "gdb-multiarch", "gdb"]
-            case QemuArch.ARM32 | QemuArch.ARM64:
+            case QemuArch.RiscV64:
+                ["riscv32-unknown-elf-gdb", "riscv64-unknown-elf-gdb", "gdb-multiarch", "gdb"]
+            case QemuArch.ARM32:
                 ["arm-none-eabi-gdb", "aarch64-linux-gnu-gdb", "gdb-multiarch", "gdb"]
-            case QemuArch.X86 | QemuArch.X86_64:
+            case QemuArch.ARM64:
+                ["arm-none-eabi-gdb", "aarch64-linux-gnu-gdb", "gdb-multiarch", "gdb"]
+            case QemuArch.X86:
+                ["gdb-multiarch", "gdb"]
+            case QemuArch.X86_64:
                 ["gdb-multiarch", "gdb"]
             case _:
                 ["gdb"]
@@ -276,38 +269,32 @@ impl DebugBootRunner:
         val gdb = match self.gdb_client:
             Some(client):
                 client
-            nil:
+            None:
                 return Err("GDB not connected")
         val bp_result = gdb.set_breakpoint_at_addr(addr)
 
-        if bp_result.is_ok():
-            Ok(())
-        else:
-            val err_msg = match bp_result.err:
-                Some(err):
-                    err
-                nil:
-                    "unknown error"
-            Err("Failed to set breakpoint at 0x{format_hex(addr as i64)}: {err_msg}")
+        match bp_result:
+            Ok(_):
+                Ok(())
+            Err(err_msg):
+                Err("Failed to set breakpoint at 0x{format_hex(addr as i64)}: {err_msg}")
     fn continue_execution() -> (BootTestResult, DebugInfo):
         """Continue execution and wait for halt or crash."""
         val gdb = match self.gdb_client:
             Some(client):
                 client
-            nil:
+            None:
                 val result = BootTestResult.failure("GDB not connected", "", -1)
                 return (result, DebugInfo.unavailable())
 
         # Continue execution using GDB MI exec-continue
         val cont_result = gdb.resume()
-        if not cont_result.is_ok():
-            val err_msg = match cont_result.err:
-                Some(err):
-                    err
-                nil:
-                    "unknown error"
-            val result = BootTestResult.failure("Failed to continue: {err_msg}", "", -1)
-            return (result, DebugInfo.unavailable())
+        match cont_result:
+            Ok(_):
+                pass
+            Err(err_msg):
+                val result = BootTestResult.failure("Failed to continue: {err_msg}", "", -1)
+                return (result, DebugInfo.unavailable())
 
         # Wait for stop event
         val stop_result = self.wait_for_stop()
@@ -315,23 +302,16 @@ impl DebugBootRunner:
         stop_result
     fn wait_for_stop() -> (BootTestResult, DebugInfo):
         """Wait for program to stop (breakpoint, crash, or exit)."""
-        match self.gdb_client:
-            Some(_):
-                pass
-            nil:
-                val result = BootTestResult.failure("GDB not connected", "", -1)
-                return (result, DebugInfo.unavailable())
+        if not self.gdb_client.is_some():
+            val result = BootTestResult.failure("GDB not connected", "", -1)
+            return (result, DebugInfo.unavailable())
 
         # Check stop reason
         val info_result = self.get_stop_info()
-        if not info_result.is_ok():
-            val result = BootTestResult.failure("Failed to get stop info", "", -1)
-            return (result, DebugInfo.unavailable())
-
-        val stop_info = match info_result.ok:
-            Some(value):
+        val stop_info = match info_result:
+            Ok(value):
                 value
-            nil:
+            Err(_):
                 val result = BootTestResult.failure("Failed to get stop info", "", -1)
                 return (result, DebugInfo.unavailable())
 
@@ -355,24 +335,16 @@ impl DebugBootRunner:
         val gdb = match self.gdb_client:
             Some(client):
                 client
-            nil:
+            None:
                 return Err("GDB not connected")
 
         # Query thread info to determine stop reason
         val thread_result = gdb.send_command("thread-info")
-        if not thread_result.is_ok():
-            val err_msg = match thread_result.err:
-                Some(err):
-                    err
-                nil:
-                    "unknown error"
-            return Err("Failed to query thread info: {err_msg}")
-
-        val data = match thread_result.ok:
-            Some(value):
+        val data = match thread_result:
+            Ok(value):
                 value
-            nil:
-                return Err("Failed to query thread info: empty response")
+            Err(err_msg):
+                return Err("Failed to query thread info: {err_msg}")
         val threads_raw = data.get("threads") ?? "[]"
         val threads = GdbMiParser.parse_tuple_records(threads_raw)
 
@@ -385,7 +357,7 @@ impl DebugBootRunner:
             val thread = threads[0]
 
             # Extract the frame to get address
-            val frame_raw = thread.get("frame") ?? "{}"
+            val frame_raw = thread.get("frame") ?? r"{}"
             val frame = GdbMiParser.parse_kv_pairs(frame_raw)
             val addr_str = frame.get("addr") ?? "0x0"
             address = parse_hex_value_u64(addr_str)
@@ -409,11 +381,8 @@ impl DebugBootRunner:
         Ok(StopInfo(reason: reason, address: address, signal: signal))
     fn extract_debug_info() -> DebugInfo:
         """Extract registers and stack trace from stopped program."""
-        match self.gdb_client:
-            Some(_):
-                pass
-            nil:
-                return DebugInfo.unavailable()
+        if not self.gdb_client.is_some():
+            return DebugInfo.unavailable()
 
         # Get registers
         val registers = self.read_registers()
@@ -437,72 +406,68 @@ impl DebugBootRunner:
         val gdb = match self.gdb_client:
             Some(client):
                 client
-            nil:
+            None:
                 return registers
 
         # Use GDB MI to read all register names and values
-        # read_all_registers returns Dict<text, i64> with parsed numeric values
+        # read_all_registers returns Dict<text, u64> with parsed numeric values
         val all_regs_result = gdb.read_all_registers()
-        if not all_regs_result.is_ok():
-            return registers
-
-        val all_regs = match all_regs_result.ok:
-            Some(value):
+        val all_regs = match all_regs_result:
+            Ok(value):
                 value
-            nil:
+            Err(_):
                 return registers
 
         # Filter to architecture-relevant registers
         val base_cfg = self.config.base_config
         match base_cfg.arch:
-            case QemuArch.RiscV32 | QemuArch.RiscV64:
+            case QemuArch.RiscV32:
                 # RISC-V general-purpose registers x0-x31 and pc
                 for i in 0..32:
                     val reg_name = "x{i}"
-                    val value = all_regs.get(reg_name)
-                    if value != nil:
+                    if val value = all_regs.get(reg_name):
                         registers[reg_name] = value
-                # Also map pc
-                val pc_val = all_regs.get("pc")
-                if pc_val != nil:
+                if val pc_val = all_regs.get("pc"):
+                    registers["pc"] = pc_val
+
+            case QemuArch.RiscV64:
+                # RISC-V general-purpose registers x0-x31 and pc
+                for i in 0..32:
+                    val reg_name = "x{i}"
+                    if val value = all_regs.get(reg_name):
+                        registers[reg_name] = value
+                if val pc_val = all_regs.get("pc"):
                     registers["pc"] = pc_val
 
             case QemuArch.ARM32:
                 # ARM32 registers r0-r15, cpsr
                 for i in 0..16:
                     val reg_name = "r{i}"
-                    val value = all_regs.get(reg_name)
-                    if value != nil:
+                    if val value = all_regs.get(reg_name):
                         registers[reg_name] = value
                 # Map pc (r15 is PC on ARM32)
-                val pc_val = all_regs.get("pc")
-                if pc_val != nil:
+                if val pc_val = all_regs.get("pc"):
                     registers["pc"] = pc_val
 
             case QemuArch.ARM64:
                 # AArch64 registers x0-x30, sp, pc
                 for i in 0..31:
                     val reg_name = "x{i}"
-                    val value = all_regs.get(reg_name)
-                    if value != nil:
+                    if val value = all_regs.get(reg_name):
                         registers[reg_name] = value
-                val sp_val = all_regs.get("sp")
-                if sp_val != nil:
+                if val sp_val = all_regs.get("sp"):
                     registers["sp"] = sp_val
-                val pc_val = all_regs.get("pc")
-                if pc_val != nil:
+                if val pc_val = all_regs.get("pc"):
                     registers["pc"] = pc_val
 
             case QemuArch.X86:
                 # x86 32-bit registers
                 val x86_names = ["eax", "ebx", "ecx", "edx", "esi", "edi", "ebp", "esp", "eip", "eflags"]
                 for reg_name in x86_names:
-                    val value = all_regs.get(reg_name)
-                    if value != nil:
+                    if val value = all_regs.get(reg_name):
                         registers[reg_name] = value
                 # Map pc alias
-                val eip_val = registers.get("eip")
-                if eip_val != nil:
+                if val eip_val = registers.get("eip"):
                     registers["pc"] = eip_val
 
             case QemuArch.X86_64:
@@ -510,12 +475,10 @@ impl DebugBootRunner:
                 val x64_names = ["rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp", "rip",
                                  "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "rflags"]
                 for reg_name in x64_names:
-                    val value = all_regs.get(reg_name)
-                    if value != nil:
+                    if val value = all_regs.get(reg_name):
                         registers[reg_name] = value
                 # Map pc alias
-                val rip_val = registers.get("rip")
-                if rip_val != nil:
+                if val rip_val = registers.get("rip"):
                     registers["pc"] = rip_val
 
         registers
@@ -526,18 +489,15 @@ impl DebugBootRunner:
         val gdb = match self.gdb_client:
             Some(client):
                 client
-            nil:
+            None:
                 return frames
 
         # Use GDB MI stack-list-frames to get backtrace with addresses
         val bt_result = gdb.send_command("stack-list-frames")
-        if not bt_result.is_ok():
-            return frames
-
-        val data = match bt_result.ok:
-            Some(value):
+        val data = match bt_result:
+            Ok(value):
                 value
-            nil:
+            Err(_):
                 return frames
         val frames_raw = data.get("stack") ?? "[]"
         val tuples = GdbMiParser.parse_tuple_records(frames_raw)
@@ -562,19 +522,13 @@ impl DebugBootRunner:
         frames
     fn cleanup():
         """Clean up GDB and QEMU processes."""
-        match self.gdb_client:
-            Some(gdb):
-                gdb.disconnect()
-                self.gdb_client = nil
-            nil:
-                pass
+        if val gdb = self.gdb_client:
+            gdb.disconnect()
+            self.gdb_client = None
 
-        match self.qemu_instance:
-            Some(qemu):
-                qemu.stop()
-                self.qemu_instance = nil
-            nil:
-                pass
+        if val qemu = self.qemu_instance:
+            qemu.stop()
+            self.qemu_instance = None
 # Stop information
 class StopInfo:
     """Information about why execution stopped."""

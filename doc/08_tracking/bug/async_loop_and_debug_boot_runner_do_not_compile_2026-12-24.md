@@ -1,6 +1,6 @@
 # Two library modules do not compile natively
 
-- Status: open
+- Status: fixed (2026-12-27, wave3h)
 - Severity: P3
 - Found: 2026-12-24, macOS arm64, LLVM, with a program that only imports the module.
 

@@ -1,0 +1,83 @@
+# @tag: unit, lib, ui, qemu
+# @cover src/lib/nogc_async_mut/ui/async_loop.spl
+# @cover src/lib/nogc_async_mut_noalloc/qemu/debug_boot_runner.spl
+# @cover src/lib/nogc_async_mut_noalloc/qemu/boot_runner.spl
+# Tracks: async_loop_and_debug_boot_runner_do_not_compile_2026-12-24
+# @req REQ-SSPEC-LIB
+"""
+# Option/Result narrowing prevention spec for async_loop and debug_boot_runner
+
+Prevents regressions of `async_loop_and_debug_boot_runner_do_not_compile_2026-12-24`
+by asserting that `async_loop.spl`, `debug_boot_runner.spl`, and `boot_runner.spl`
+never narrow `Option` values via `== nil` / `!= nil` / `nil:` or match `Result`
+enums via `.ok:` / `.err:` field projections, and by verifying closed-channel
+shutdown and architecture register filtering behavior.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_read}
+use common.ui.widget.{UIEvent, UIState, UITree}
+use std.nogc_async_mut.ui.async_loop.{new_event_bus, async_main_loop, stop_event_bus}
+use std.nogc_async_mut_noalloc.qemu.debug_boot_runner.{
+    DebugBootConfig, DebugBootRunner, DebugInfo, format_debug_info, analyze_crash
+}
+use std.qemu.mod.{QemuArch}
+
+var _prev_render_count: i64 = 0
+
+fn _record_prev_render(_st: UIState):
+    _prev_render_count = _prev_render_count + 1
+
+describe "Option/Result narrowing prevention in async_loop and debug_boot_runner":
+    it "forbids nil comparisons and Option/Result anti-patterns in async_loop.spl":
+        step("inspect src/lib/nogc_async_mut/ui/async_loop.spl for Option unwrapping")
+        val src = file_read("src/lib/nogc_async_mut/ui/async_loop.spl") ?? ""
+        expect(src.len()).to_be_greater_than(0)
+        expect(src.contains("!= nil")).to_equal(false)
+        expect(src.contains("== nil")).to_equal(false)
+        expect(src).to_contain("if val event = event_opt:")
+        expect(src).to_contain("if val queued = queued_opt:")
+        expect(src).to_contain("if val state_to_render = latest_state:")
+
+    it "forbids nil narrowing and Result .ok/.err matches in debug_boot_runner.spl and boot_runner.spl":
+        step("inspect debug_boot_runner.spl and boot_runner.spl")
+        val dbg_src = file_read("src/lib/nogc_async_mut_noalloc/qemu/debug_boot_runner.spl") ?? ""
+        val boot_src = file_read("src/lib/nogc_async_mut_noalloc/qemu/boot_runner.spl") ?? ""
+        expect(dbg_src.len()).to_be_greater_than(0)
+        expect(boot_src.len()).to_be_greater_than(0)
+
+        for src in [dbg_src, boot_src]:
+            expect(src.contains("!= nil")).to_equal(false)
+            expect(src.contains("== nil")).to_equal(false)
+            expect(src.contains("= nil")).to_equal(false)
+            expect(src.contains("\n            nil:")).to_equal(false)
+            expect(src.contains(".ok:")).to_equal(false)
+            expect(src.contains(".err:")).to_equal(false)
+
+        expect(dbg_src).to_contain("if val value = all_regs.get(reg_name):")
+        expect(dbg_src).to_contain("match start_result:")
+        expect(boot_src).to_contain("match start_result:")
+        expect(boot_src).to_contain("match wait_result:")
+
+    it "stops async_main_loop cleanly when the event channel is closed before polling":
+        val bus = new_event_bus()
+        bus.events.close()
+        val initial = UIState.new(UITree(root_id: "root", tokens: {}))
+        _prev_render_count = 0
+        async_main_loop(bus, initial, _record_prev_render)
+        expect(bus.running).to_equal(false)
+        expect(_prev_render_count).to_equal(1)
+
+    it "reports unavailable debug info cleanly and handles stop_event_bus idempotently":
+        val bus = new_event_bus()
+        stop_event_bus(bus)
+        expect(bus.running).to_equal(false)
+        expect(bus.events.is_closed()).to_equal(true)
+        expect(bus.render_queue.is_closed()).to_equal(true)
+
+        val info = DebugInfo.unavailable()
+        expect(format_debug_info(info)).to_equal("Debug information not available")
+        expect(analyze_crash(info)).to_contain("unavailable")
+        val cfg = DebugBootConfig.new(QemuArch.ARM64, "arm64.elf")
+        val runner = DebugBootRunner.new(cfg)
+        expect(runner.get_stop_info().is_err()).to_equal(true)
