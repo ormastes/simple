@@ -130,10 +130,120 @@ fn normalize_backend(value: &str) -> Result<String, String> {
     Ok(backend.to_string())
 }
 
+pub(crate) fn seed_phased_route_debug_gate(
+    args: &[String],
+    file_workers_env: &str,
+    hir_sharding_env: &str,
+    mir_sharding_env: &str,
+    mir_shard_count_env: &str,
+    allow_phased_debug_env: &str,
+) -> Result<(), String> {
+    let fw_raw = file_workers_env.trim();
+    let fw = if fw_raw.is_empty() { "1" } else { fw_raw };
+    if fw != "1" && fw != "0" {
+        return Err(format!(
+            "refused: SIMPLE_FILE_WORKERS={} is invalid (boolean flag: 1=file -> obj default, 0=debug-only); use --threads or SIMPLE_NATIVE_BUILD_THREADS for worker count",
+            fw
+        ));
+    }
+    if allow_phased_debug_env.trim() == "1" {
+        return Ok(());
+    }
+    let mut i = 1usize; // skip "native-build"
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        if arg == "--build-mode" {
+            if args.get(i + 1).map(|s| s.as_str()) == Some("phased") {
+                return Err("refused: --build-mode=phased is debug-only and requires SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 (default build is file -> obj)".to_string());
+            }
+            i += 2;
+            continue;
+        }
+        if arg == "--compile-mode" {
+            if args.get(i + 1).map(|s| s.as_str()) == Some("shard") {
+                return Err("refused: --compile-mode=shard is debug-only and requires SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 (default build is file -> obj)".to_string());
+            }
+            i += 2;
+            continue;
+        }
+        if arg == "--build-mode=phased"
+            || arg == "--compile-mode=shard"
+            || arg == "--no-file-workers"
+            || arg == "--hir-shards"
+            || arg.starts_with("--hir-shards=")
+            || arg == "--mir-parallel"
+            || arg.starts_with("--mir-parallel=")
+            || arg == "--parse-shards"
+            || arg.starts_with("--parse-shards=")
+            || arg == "--parse-sharding"
+            || arg == "--parse-sharding=1"
+            || arg == "--parse-sharding=true"
+        {
+            return Err(format!(
+                "refused: {} is debug-only and requires SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 (default build is file -> obj)",
+                arg
+            ));
+        }
+        if arg == "--source"
+            || arg == "--entry"
+            || arg == "-o"
+            || arg == "--output"
+            || arg == "--target"
+            || arg == "--backend"
+            || arg == "--cpu"
+            || arg == "--threads"
+            || arg == "--timeout"
+            || arg == "--cache-dir"
+            || arg == "--runtime-path"
+            || arg == "--runtime-bundle"
+            || arg == "--linker-script"
+            || arg == "--opt-level"
+            || arg == "--mode"
+        {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    let msc = mir_shard_count_env.trim();
+    if !msc.is_empty() && msc != "0" {
+        return Err(format!(
+            "refused: SIMPLE_MIR_SHARD_COUNT={} selects phased MIR sharding, which is debug-only and requires SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 (default build is file -> obj)",
+            msc
+        ));
+    }
+    let hir = hir_sharding_env.trim();
+    let mir = mir_sharding_env.trim();
+    if hir == "1" || mir == "1" {
+        return Err("refused: SIMPLE_HIR_SHARDING=1/SIMPLE_MIR_SHARDING=1 selects the phased HIR/MIR route, which is debug-only and requires SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 (default build is file -> obj)".to_string());
+    }
+    if fw == "0" && (hir != "0" || mir != "0") {
+        return Err("refused: SIMPLE_FILE_WORKERS=0 requires both SIMPLE_HIR_SHARDING=0 and SIMPLE_MIR_SHARDING=0 for direct single-unit builds (otherwise it selects the phased HIR/MIR route, which is debug-only and requires SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1)".to_string());
+    }
+    if mir == "0" && hir != "0" {
+        return Err("refused: SIMPLE_MIR_SHARDING=0 without SIMPLE_HIR_SHARDING=0 selects phased HIR shards, which is debug-only and requires SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 (default build is file -> obj)".to_string());
+    }
+    Ok(())
+}
+
 pub fn handle_native_build(args: &[String]) -> i32 {
     // Enforce SIMPLE_MEMORY_LIMIT_MB: native compilation never polls the
     // interpreter watchdog flag, so a runaway must be killed by the guard.
     simple_compiler::watchdog::start_memory_guard("native-build");
+    if let Err(msg) = seed_phased_route_debug_gate(
+        args,
+        &std::env::var("SIMPLE_FILE_WORKERS").unwrap_or_default(),
+        &std::env::var("SIMPLE_HIR_SHARDING").unwrap_or_default(),
+        &std::env::var("SIMPLE_MIR_SHARDING").unwrap_or_default(),
+        &std::env::var("SIMPLE_MIR_SHARD_COUNT").unwrap_or_default(),
+        &std::env::var("SIMPLE_ALLOW_PHASED_DEBUG_BUILD").unwrap_or_default(),
+    ) {
+        eprintln!("error: {}", msg);
+        return 1;
+    }
     let mut source_dirs: Vec<PathBuf> = Vec::new();
     let mut output: Option<PathBuf> = None;
     let mut entry_file: Option<PathBuf> = None;
@@ -1694,5 +1804,28 @@ mod clock_freshness_contracts {
         drop(restore);
         assert_eq!(std::env::current_dir().unwrap(), original);
         rejected(verdict, "empty");
+    }
+
+    #[test]
+    fn seed_phased_route_gate_enforces_file_to_obj_by_default() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert!(seed_phased_route_debug_gate(&s(&["native-build", "app.spl", "-o", "app"]), "", "", "", "", "").is_ok());
+        assert!(seed_phased_route_debug_gate(&s(&["native-build", "app.spl"]), "1", "", "", "", "").is_ok());
+        assert!(seed_phased_route_debug_gate(&s(&["native-build", "app.spl"]), "0", "0", "0", "", "").is_ok());
+        assert!(seed_phased_route_debug_gate(&s(&["native-build", "--build-mode=phased"]), "", "", "", "", "").is_err());
+        assert!(seed_phased_route_debug_gate(&s(&["native-build", "--compile-mode", "shard"]), "", "", "", "", "").is_err());
+        assert!(seed_phased_route_debug_gate(&s(&["native-build", "--parse-sharding=1"]), "", "", "", "", "").is_err());
+        assert!(seed_phased_route_debug_gate(&s(&["native-build", "--hir-shards=4"]), "", "", "", "", "").is_err());
+        assert!(seed_phased_route_debug_gate(&s(&["native-build", "app.spl"]), "1", "1", "", "", "").is_err());
+        assert!(seed_phased_route_debug_gate(&s(&["native-build", "app.spl"]), "1", "", "1", "", "").is_err());
+        assert!(seed_phased_route_debug_gate(&s(&["native-build", "app.spl"]), "1", "", "", "8", "").is_err());
+        assert!(seed_phased_route_debug_gate(&s(&["native-build", "app.spl"]), "0", "", "", "", "").is_err());
+        assert!(seed_phased_route_debug_gate(&s(&["native-build", "app.spl"]), "1", "", "0", "", "").is_err());
+        // Explicit user opt-in unlocks phased debug route.
+        assert!(seed_phased_route_debug_gate(&s(&["native-build", "--build-mode=phased"]), "", "", "", "", "1").is_ok());
+        assert!(seed_phased_route_debug_gate(&s(&["native-build", "app.spl"]), "0", "", "", "", "1").is_ok());
+        // Non-boolean SIMPLE_FILE_WORKERS is always rejected (even with opt-in).
+        assert!(seed_phased_route_debug_gate(&s(&["native-build", "app.spl"]), "2", "", "", "", "").is_err());
+        assert!(seed_phased_route_debug_gate(&s(&["native-build", "app.spl"]), "2", "", "", "", "1").is_err());
     }
 }

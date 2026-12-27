@@ -70,7 +70,7 @@ and [bootstrap options](../../../doc/07_guide/tooling/bootstrap_options.md):
   Rust seed; pass `--skip-seed` to require an existing Phase 3+ compiler without
   seed fallback.
 - **`file -> obj` default via `simple_build_runner`, `native_host_match`, and minimal unit link:**
-  `--compile-mode=file` (`file -> obj`, `SIMPLE_FILE_WORKERS=1`) is **DEFAULT** across bootstrap and CI builds; non-`file -> obj` / phased / shard flags (`--build-mode=phased`, `--compile-mode=shard`, `--parse-sharding`, `SIMPLE_FILE_WORKERS=0`, `SIMPLE_HIR_SHARDING=1`, `SIMPLE_MIR_SHARDING=1`) are blocked unless diagnosing a phased-only bug with `SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1`. `SIMPLE_PARSE_SHARDING` env was removed.
+  `--compile-mode=file` (`file -> obj`, `SIMPLE_FILE_WORKERS=1`) is **DEFAULT** everywhere — pure-Simple AND Rust seed — across bootstrap and CI builds; non-`file -> obj` / phased / shard flags (`--build-mode=phased`, `--compile-mode=shard`, `--parse-sharding`, `--hir-shards`, `--mir-parallel`, `--no-file-workers`, `SIMPLE_FILE_WORKERS=0`, `SIMPLE_HIR_SHARDING=1`, `SIMPLE_MIR_SHARDING=1`, or non-boolean `SIMPLE_FILE_WORKERS` like `=2`) are blocked and MUST NEVER be used unless the user explicitly allows `SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1`. `SIMPLE_PARSE_SHARDING` env was removed.
   `scripts/bootstrap/stage3-native-host-link-policy.{sdn,shs}` enforces mandatory
   **`native_host_match`** (`target (platform, cpu) == host (os, arch)`), linking
   `simple` from thin entry + static `libsimple-primitive-<platform>-<cpu>.a` +

@@ -1,5 +1,8 @@
 # MIR shard export summaries (Go-style export data for MIR workers)
 
+> [!WARNING]
+> Default build everywhere (pure-Simple and Rust seed) is `file -> obj` (`--compile-mode=file`, `SIMPLE_FILE_WORKERS=1`). Phased HIR/MIR/OBJ builds are disabled by default and MUST NEVER be used unless the user explicitly allows `SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1`.
+
 Status: **stage 1 landed behind `SIMPLE_MIR_SHARD_EXPORT_SUMMARIES=1`**. The summary
 format, writer, loader and admission exist. Workers still lower from the full post-mono
 HIR. Stage 2, summary-only lowering, is designed below but **not wired**. Source
