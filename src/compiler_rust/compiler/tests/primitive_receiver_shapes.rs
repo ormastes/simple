@@ -47,7 +47,9 @@ fn main() -> i32:
 
 #[test]
 fn primitive_direct_and_i64_controls() {
-    assert_eq!(run(r#"
+    // Exercises legacy ambiguous top-level overload fallback alongside direct/shadowed controls.
+    let rc = simple_compiler::impl_duplicate_check::with_duplicate_function_check_level("off", || {
+        run(r#"
 fn wide_getter() -> i64: 7
 fn shadowed() -> i32: 7
 fn ambiguous(value: i32) -> i32: 7
@@ -70,5 +72,7 @@ fn main() -> i32:
     replace_definition()
     if old.value.width() != 64: return 27
     0
-"#), 0);
+"#)
+    });
+    assert_eq!(rc, 0);
 }

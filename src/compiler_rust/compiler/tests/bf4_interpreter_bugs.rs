@@ -192,7 +192,12 @@ fn bug1_rejects_literal_non_bool_across_all_call_paths() {
     ];
 
     for (label, src) in cases {
-        let err = eval_parse_only(src).expect_err(&format!("{label} must reject non-bool literal"));
+        let res = if label.starts_with("overloaded") {
+            simple_compiler::impl_duplicate_check::with_duplicate_function_check_level("off", || eval_parse_only(src))
+        } else {
+            eval_parse_only(src)
+        };
+        let err = res.expect_err(&format!("{label} must reject non-bool literal"));
         assert!(
             err.contains("declared 'bool'"),
             "{label} returned wrong error: {err}"

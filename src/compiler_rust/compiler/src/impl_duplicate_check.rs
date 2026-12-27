@@ -4,9 +4,35 @@
 //! signature used to compile and run silently, the call binding to whichever
 //! definition registered last.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use simple_parser::ast::{FunctionDef, Node, Type};
+
+thread_local! {
+    static DUPLICATE_FN_CHECK_LEVEL_OVERRIDE: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+struct DuplicateFnCheckLevelGuard {
+    prev: Option<String>,
+}
+
+impl Drop for DuplicateFnCheckLevelGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        DUPLICATE_FN_CHECK_LEVEL_OVERRIDE.with(|cell| {
+            *cell.borrow_mut() = prev;
+        });
+    }
+}
+
+/// Temporarily override `SIMPLE_DUPLICATE_FUNCTION_CHECK` on the current thread.
+/// Panic-safe and thread-local so parallel tests never race on process env vars.
+pub fn with_duplicate_function_check_level<R>(level: &str, f: impl FnOnce() -> R) -> R {
+    let prev = DUPLICATE_FN_CHECK_LEVEL_OVERRIDE.with(|cell| cell.borrow_mut().replace(level.to_string()));
+    let _guard = DuplicateFnCheckLevelGuard { prev };
+    f()
+}
 
 fn signature_key(owner: &str, trait_name: &Option<String>, m: &FunctionDef) -> String {
     let params: Vec<String> = m.params.iter().map(|p| format!("{:?}", p.ty)).collect();
@@ -95,18 +121,32 @@ fn top_level_fn_param_sig(f: &FunctionDef) -> String {
     params.join(",")
 }
 
-/// First duplicate top-level `fn` in `items` sharing `(owner, name, canonical_param_types)`.
+/// First duplicate or overloaded top-level `fn` in `items` within the same owner module.
 ///
 /// Mirrors the pure-Simple frontend (`module_assembly.spl`):
+/// - `SIMPLE_DUPLICATE_FUNCTION_CHECK=error|warning|off` (default: error for both
+///   same-signature duplicates and different-signature overloads).
 /// - Bodyless forward declarations (`is_abstract || body.statements.is_empty()`) are skipped.
+/// - `extern fn` is `Node::Extern`, not `Node::Function`, so it is skipped.
 /// - Inactive host `@cfg(...)` arch variants and functions carrying `@cfg`/`@when` attributes
 ///   are skipped so platform-conditional variants never false-positive.
 /// - Flattened modules carry `FLATTEN_MODULE_OWNER_ATTR_PREFIX`; functions from distinct owners
 ///   stay isolated (entry items default to `"<entry>"`).
 /// - Generic type parameters are alpha-normalized by declaration order (`$T0`, `$T1`, ...).
-/// - Different-signature overloads remain allowed.
 pub fn find_duplicate_top_level_function(items: &[Node]) -> Option<String> {
-    let mut seen: HashMap<(String, String, String), usize> = HashMap::new();
+    let level = DUPLICATE_FN_CHECK_LEVEL_OVERRIDE
+        .with(|cell| cell.borrow().clone())
+        .unwrap_or_else(|| std::env::var("SIMPLE_DUPLICATE_FUNCTION_CHECK").unwrap_or_default());
+    find_duplicate_top_level_function_with_level(items, &level)
+}
+
+/// Level-explicit variant of [`find_duplicate_top_level_function`] for deterministic testing.
+pub fn find_duplicate_top_level_function_with_level(items: &[Node], level: &str) -> Option<String> {
+    if level == "off" {
+        return None;
+    }
+    let warn_only = level == "warning";
+    let mut seen: HashMap<(String, String), Vec<(usize, String)>> = HashMap::new();
     for item in items {
         let Node::Function(f) = item else { continue };
         if f.is_abstract || f.body.statements.is_empty() {
@@ -127,13 +167,32 @@ pub fn find_duplicate_top_level_function(items: &[Node]) -> Option<String> {
                     .map(|raw| raw.to_string())
             })
             .unwrap_or_else(|| "<entry>".to_string());
-        let key = (owner, f.name.clone(), top_level_fn_param_sig(f));
-        if let Some(first_line) = seen.insert(key, f.span.line) {
-            return Some(format!(
-                "function `{}` is defined twice with the same parameter types: line {} and line {}; remove or rename one",
-                f.name, first_line, f.span.line
-            ));
+        let sig = top_level_fn_param_sig(f);
+        let entry = seen.entry((owner, f.name.clone())).or_default();
+        if !entry.is_empty() {
+            let twin_line = entry
+                .iter()
+                .find(|(_, prev_sig)| prev_sig == &sig)
+                .map(|(line, _)| *line);
+            let msg = if let Some(first_line) = twin_line {
+                format!(
+                    "function `{}` is defined twice with the same parameter types: line {} and line {}; remove or rename one",
+                    f.name, first_line, f.span.line
+                )
+            } else {
+                let first_line = entry[0].0;
+                format!(
+                    "function `{}` is overloaded: line {} and line {} have other parameters; a module has one function per name, so give each its own name",
+                    f.name, first_line, f.span.line
+                )
+            };
+            if warn_only {
+                eprintln!("warning: {msg}");
+            } else {
+                return Some(msg);
+            }
         }
+        entry.push((f.span.line, sig));
     }
     None
 }
@@ -210,7 +269,9 @@ pub fn find_unit_me_method(items: &[Node]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::let_literal_mismatch;
-    use super::{find_duplicate_impl_method, find_duplicate_top_level_function, find_unit_me_method};
+    use super::{
+        find_duplicate_impl_method, find_duplicate_top_level_function_with_level, find_unit_me_method,
+    };
     use simple_parser::Parser;
 
     fn check(src: &str) -> Option<String> {
@@ -261,27 +322,61 @@ mod tests {
         let dup = Parser::new("pub fn pick(code: i64) -> i64:\n    100 + code\npub fn pick(code: i64) -> i64:\n    200 + code\n")
             .parse()
             .expect("parse dup");
-        assert!(find_duplicate_top_level_function(&dup.items).unwrap().contains("`pick`"));
+        let dup_msg = find_duplicate_top_level_function_with_level(&dup.items, "").unwrap();
+        assert!(dup_msg.contains("function `pick` is defined twice"), "got: {dup_msg}");
+        assert!(dup_msg.contains("line 1 and line 3"), "got: {dup_msg}");
 
         let alpha = Parser::new("fn id<T>(x: T) -> T:\n    x\nfn id<U>(x: U) -> U:\n    x\n")
             .parse()
             .expect("parse alpha");
-        assert!(find_duplicate_top_level_function(&alpha.items).unwrap().contains("`id`"));
+        let alpha_msg = find_duplicate_top_level_function_with_level(&alpha.items, "").unwrap();
+        assert!(alpha_msg.contains("function `id` is defined twice"), "got: {alpha_msg}");
 
         let swapped = Parser::new("fn pair<T, U>(a: T, b: U) -> i64:\n    1\nfn pair<A, B>(a: B, b: A) -> i64:\n    2\n")
             .parse()
             .expect("parse swapped");
-        assert!(find_duplicate_top_level_function(&swapped.items).is_none());
+        let swapped_msg = find_duplicate_top_level_function_with_level(&swapped.items, "").unwrap();
+        assert!(swapped_msg.contains("function `pair` is overloaded"), "got: {swapped_msg}");
 
         let overload = Parser::new("fn pick(x: i64) -> i64:\n    x\nfn pick(x: text) -> i64:\n    1\n")
             .parse()
             .expect("parse overload");
-        assert!(find_duplicate_top_level_function(&overload.items).is_none());
+        let overload_msg = find_duplicate_top_level_function_with_level(&overload.items, "").unwrap();
+        assert!(overload_msg.contains("function `pick` is overloaded"), "got: {overload_msg}");
+        assert!(overload_msg.contains("line 1 and line 3"), "got: {overload_msg}");
+        assert!(find_duplicate_top_level_function_with_level(&overload.items, "warning").is_none());
+        assert!(find_duplicate_top_level_function_with_level(&overload.items, "off").is_none());
+
+        let arity = Parser::new("fn pick(x: i64) -> i64:\n    x\nfn pick(x: i64, y: i64) -> i64:\n    x + y\n")
+            .parse()
+            .expect("parse arity");
+        let arity_msg = find_duplicate_top_level_function_with_level(&arity.items, "").unwrap();
+        assert!(arity_msg.contains("function `pick` is overloaded"), "got: {arity_msg}");
 
         let fwd = Parser::new("fn pick(code: i64) -> i64:\n    100 + code\npub fn pick(code: i64) -> i64\n")
             .parse()
             .expect("parse fwd");
-        assert!(find_duplicate_top_level_function(&fwd.items).is_none());
+        assert!(find_duplicate_top_level_function_with_level(&fwd.items, "").is_none());
+
+        let ext = Parser::new("extern fn e(a: i64) -> i64\nfn e(a: i64) -> i64:\n    a\n")
+            .parse()
+            .expect("parse extern");
+        assert!(find_duplicate_top_level_function_with_level(&ext.items, "").is_none());
+
+        let cfg_pair = Parser::new("@cfg(os = \"linux\")\nfn w() -> i64:\n    1\n@cfg(not(os = \"linux\"))\nfn w() -> i64:\n    2\n")
+            .parse()
+            .expect("parse cfg");
+        assert!(find_duplicate_top_level_function_with_level(&cfg_pair.items, "").is_none());
+
+        let nested = Parser::new("fn a() -> i64:\n    fn n() -> i64:\n        1\n    n()\nfn b() -> i64:\n    fn n() -> i64:\n        2\n    n()\n")
+            .parse()
+            .expect("parse nested");
+        assert!(find_duplicate_top_level_function_with_level(&nested.items, "").is_none());
+
+        let method_and_fn = Parser::new("class Q:\n    v: i64\n    fn get() -> i64:\n        1\nfn get() -> i64:\n    2\n")
+            .parse()
+            .expect("parse method_and_fn");
+        assert!(find_duplicate_top_level_function_with_level(&method_and_fn.items, "").is_none());
     }
 
     #[test]

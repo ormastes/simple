@@ -72,28 +72,32 @@ const QC: &str = "pub class Thing:\n    n: i64\n";
 const QG: &str = "pub class Thing:\n    n: i64\n\npub fn show<T>(v: T) -> i64:\n    22\n\npub fn show(t: Thing) -> i64:\n    11\n";
 
 fn run_program(main: &str) -> Result<i32, String> {
-    let dir = tempdir().unwrap();
-    let pkg = dir.path().join("src").join("pkg");
-    fs::create_dir_all(&pkg).unwrap();
-    fs::write(pkg.join("gen_lib.spl"), GEN_LIB).unwrap();
-    fs::write(pkg.join("qb.spl"), QB).unwrap();
-    fs::write(pkg.join("qc.spl"), QC).unwrap();
-    fs::write(pkg.join("qg.spl"), QG).unwrap();
-    fs::write(pkg.join("glib1.spl"), GLIB1).unwrap();
-    fs::write(pkg.join("glib2.spl"), GLIB2).unwrap();
-    fs::write(pkg.join("la.spl"), LA).unwrap();
-    fs::write(pkg.join("lb.spl"), LB).unwrap();
-    fs::write(pkg.join("blib.spl"), BLIB).unwrap();
-    let main_path = pkg.join("main.spl");
-    fs::write(&main_path, main).unwrap();
-    interpreter::clear_module_cache();
-    interpreter::clear_interpreter_state();
-    let module =
-        simple_compiler::pipeline::module_loader::load_module_with_imports(&main_path, &mut HashSet::new()).unwrap();
-    interpreter::set_current_file(Some(main_path.to_path_buf()));
-    let result = interpreter::evaluate_module(&module.items);
-    interpreter::set_current_file(None);
-    result.map_err(|e| format!("{e:?}"))
+    // This suite exercises legacy seed overload scoring when top-level
+    // overloads are explicitly opted into via SIMPLE_DUPLICATE_FUNCTION_CHECK=off.
+    simple_compiler::impl_duplicate_check::with_duplicate_function_check_level("off", || {
+        let dir = tempdir().unwrap();
+        let pkg = dir.path().join("src").join("pkg");
+        fs::create_dir_all(&pkg).unwrap();
+        fs::write(pkg.join("gen_lib.spl"), GEN_LIB).unwrap();
+        fs::write(pkg.join("qb.spl"), QB).unwrap();
+        fs::write(pkg.join("qc.spl"), QC).unwrap();
+        fs::write(pkg.join("qg.spl"), QG).unwrap();
+        fs::write(pkg.join("glib1.spl"), GLIB1).unwrap();
+        fs::write(pkg.join("glib2.spl"), GLIB2).unwrap();
+        fs::write(pkg.join("la.spl"), LA).unwrap();
+        fs::write(pkg.join("lb.spl"), LB).unwrap();
+        fs::write(pkg.join("blib.spl"), BLIB).unwrap();
+        let main_path = pkg.join("main.spl");
+        fs::write(&main_path, main).unwrap();
+        interpreter::clear_module_cache();
+        interpreter::clear_interpreter_state();
+        let module =
+            simple_compiler::pipeline::module_loader::load_module_with_imports(&main_path, &mut HashSet::new()).unwrap();
+        interpreter::set_current_file(Some(main_path.to_path_buf()));
+        let result = interpreter::evaluate_module(&module.items);
+        interpreter::set_current_file(None);
+        result.map_err(|e| format!("{e:?}"))
+    })
 }
 
 const BOX: &str = "class Box:\n    n: i64\n\n";

@@ -339,6 +339,19 @@ fn qb_box() -> i64:
         case _:
             -1
 
+fn show_num(n: i64) -> i64:
+    22
+
+fn show_thing(t: Thing) -> i64:
+    11
+
+fn qb_show() -> i64:
+    show_thing(Thing(n: 1)) * 100 + show_num(7)
+"#;
+
+const QB_OVERLOAD: &str = r#"class Thing:
+    n: i64
+
 fn show(n: i64) -> i64:
     22
 
@@ -398,7 +411,10 @@ fn interpreter_struct_pattern_matches_renamed_same_named_structs() {
 #[test]
 fn interpreter_overload_scores_a_renamed_class_in_its_own_module() {
     let main = "use pkg.qc.{Thing}\nuse pkg.qb.{qb_show}\n\nfn main() -> i64:\n    val t = Thing(n: 0)\n    if qb_show() != 1122:\n        return 1\n    0\n";
-    assert_eq!(interp_run_modules(&[("qc", QC), ("qb", QB)], main), 0);
+    let code = simple_compiler::impl_duplicate_check::with_duplicate_function_check_level("off", || {
+        interp_run_modules(&[("qc", QC), ("qb", QB_OVERLOAD)], main)
+    });
+    assert_eq!(code, 0);
 }
 
 fn jit_run_modules(modules: &[(&str, &str)], main: &str) -> i64 {
