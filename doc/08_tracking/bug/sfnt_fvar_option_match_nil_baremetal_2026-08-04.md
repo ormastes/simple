@@ -129,3 +129,11 @@ DB row updated.
 
 - **Checks run (WSL `ubuntu-p2`):** Verified `qemu-system-x86_64` 8.2.2 and `/usr/share/OVMF/OVMF_{CODE,VARS}_4M.fd` present, while `grub-mkstandalone` is absent (`sh scripts/check/check-simpleos-x86-64-wm-qemu-readiness.shs` reports `not-ready`).
 - **Disposition:** Held honestly at `verification_pending`; populated missing §10 classification, scope selectors, acceptance, and blocker rows in the shard.
+
+## Verification Update (2026-12-27, `W9-B`, `linux_aarch64_thor`, `base_sha=959e2cf6a35`, Stage-4 `rc.87` `sha256=1b179e5c153fa0892e1ccaa4aa5ce32cca618147240385125f656542e54817fc`)
+
+- **WM fullscreen gate (`crit_ovmf_fullscreen`):** `sh scripts/check/check-simpleos-wm-fullscreen-evidence.shs` with `SIMPLE_BIN=/tmp/sq2-rc-bin/simple SIMPLE_BACKEND=llvm GRUB_MKSTANDALONE=/usr/bin/grub-mkstandalone OVMF_CODE=/home/yoon/.local/simpleos-tools/root/usr/share/OVMF/OVMF_CODE_4M.fd OVMF_VARS=/home/yoon/.local/simpleos-tools/root/usr/share/OVMF/OVMF_VARS_4M.fd BUILD_DIR=/tmp/sq9b_wm_fullscreen REPORT_PATH=/tmp/sq9b_wm_fullscreen/report.md` -> `RC=2`, `simpleos_wm_fullscreen_reason=simple-bin-admission-or-env-abi-failed-11` (`explicit-env-admission-rejected`, `simple_bin_status=forbidden`; `simpleos_admitted_runtime_verify` requires `*/stage2-admitted/simple` with sibling `admission.env`). Both `/usr/bin/grub-mkstandalone` and OVMF are installed on `thor`.
+- **Stage-4 `rc.87` interpreter unit specs (`--no-db --mode=interpreter`):**
+  - `test/01_unit/lib/common/encoding/sfnt_fvar_option_match_spec.spl`: `4 passed, 0 failed, 191293ms, peak_rss=1785168KiB` (`RC=0`).
+  - `test/01_unit/os/kernel_bf9/bf9_sfnt_option_match_boundary_spec.spl`: `2 passed, 0 failed, 188305ms, peak_rss=1576412KiB` (`RC=0`).
+- **Disposition:** Held honestly at `verification_pending`.
