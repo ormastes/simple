@@ -11,10 +11,11 @@
 # extern is declared here. Every CUDA/NVRTC status other than 0 is Err(text).
 #
 # Differences from the HIP leg: the context is the device's primary context made
-# current on the opening thread (cuDevicePrimaryCtxRetain + cuCtxSetCurrent), so
-# every call on a CudaDevice must come from that thread; kernels are compiled by
-# NVRTC to a CUBIN for the device's sm_XY (PTX only as a fallback, see
-# cuda_kernel) and loaded by cuModuleLoadData; launch uses
+# current on the opening thread (cuDevicePrimaryCtxRetain + cuCtxSetCurrent) and
+# re-bound on worker threads before CUDA driver calls (_cuda_ensure_ctx) so
+# HTTP-server connection threads do not fail with CUDA_ERROR_INVALID_CONTEXT;
+# kernels are compiled by NVRTC to a CUBIN for the device's sm_XY (PTX only as a
+# fallback, see cuda_kernel) and loaded by cuModuleLoadData; launch uses
 # cuLaunchKernelEx (CUDA 12.0+, 4 pointer arguments) so no wide-arity forwarder
 # is needed. Kernel parameter convention is identical to HIP: device pointers
 # first (8 bytes each), then 32-bit words (ints, or float bit patterns).
@@ -186,6 +187,7 @@ pub fn cuda_f32_bytes(values: [f64]) -> [u8]:
 pub class CudaDevice:
     name: text
     ctx: i64
+    f_setctx: i64
     f_malloc: i64
     f_free: i64
     f_htod: i64
@@ -302,6 +304,7 @@ fn _cuda_build(libc: i64, drv: i64, rtc: i64) -> Result<CudaDevice, text>:
     val dev = CudaDevice(
         name: "",
         ctx: 0,
+        f_setctx: _cu_need(drv, "cuCtxSetCurrent")?,
         f_malloc: _cu_need(drv, "cuMemAlloc_v2")?,
         f_free: _cu_need(drv, "cuMemFree_v2")?,
         f_htod: _cu_need(drv, "cuMemcpyHtoD_v2")?,
@@ -346,7 +349,6 @@ fn _cuda_init(dev: CudaDevice, drv: i64, ordinal: i64) -> Result<i64, text>:
     val f_retain = _cu_need(drv, "cuDevicePrimaryCtxRetain")?
     # Resolved before the retain so a missing symbol cannot strand a retained context.
     val f_release = _cu_need(drv, "cuDevicePrimaryCtxRelease_v2")?
-    val f_setctx = _cu_need(drv, "cuCtxSetCurrent")?
     val rc_init = _call_rc(f_init, [0], 1)
     if rc_init != 0:
         return Err(_cu_err("cuInit", rc_init))
@@ -374,11 +376,22 @@ fn _cuda_init(dev: CudaDevice, drv: i64, ordinal: i64) -> Result<i64, text>:
         return Err(_cu_err("cuDevicePrimaryCtxRetain", rc_ctx))
     dev.ctx = _read_i64(dev.scratch)
     dev.f_release = f_release
-    val rc_cur = _call_rc(f_setctx, [dev.ctx], 1)
+    val rc_cur = _call_rc(dev.f_setctx, [dev.ctx], 1)
     if rc_cur != 0:
         spl_wffi_call_i64(f_release, [cu_dev], 1)
         dev.ctx = 0
         return Err(_cu_err("cuCtxSetCurrent", rc_cur))
+    Ok(0)
+
+# Bind the device's primary context on the calling thread. Needed when a device
+# opened on the preload thread is used by HTTP worker threads (where the
+# thread-local CUDA context starts NULL and driver calls fail with rc=201).
+fn _cuda_ensure_ctx(dev: CudaDevice) -> Result<i64, text>:
+    if dev.ctx == 0 or dev.f_setctx == 0:
+        return Err("CUDA: device context is not open")
+    val rc = _call_rc(dev.f_setctx, [dev.ctx], 1)
+    if rc != 0:
+        return Err(_cu_err("cuCtxSetCurrent", rc))
     Ok(0)
 
 # CUDA driver major version (12 for 12040), 0 when it cannot be read.
@@ -454,6 +467,8 @@ pub fn cuda_open() -> Result<CudaDevice, text>:
 # (a second cuda_close is a no-op).
 pub fn cuda_close(dev: CudaDevice):
     if dev.ctx != 0:
+        if dev.f_setctx != 0:
+            _call_rc(dev.f_setctx, [dev.ctx], 1)
         _call_rc(dev.f_sync, [], 0)
         for m in dev.modules:
             _call_rc(dev.f_modunload, [m], 1)
@@ -482,6 +497,7 @@ pub fn cuda_close(dev: CudaDevice):
 # like the Vulkan provider.
 @allow(primitive_api)  # reason: raw CUDA driver pointers, ordinals and byte counts are untyped integers at the C ABI
 pub fn cuda_buffer_alloc(dev: CudaDevice, n_floats: i64) -> Result<i64, text>:
+    _cuda_ensure_ctx(dev)?
     var bytes = n_floats * 4
     if bytes < 4:
         bytes = 4
@@ -492,6 +508,7 @@ pub fn cuda_buffer_alloc(dev: CudaDevice, n_floats: i64) -> Result<i64, text>:
 
 @allow(primitive_api)  # reason: raw CUDA driver pointers, ordinals and byte counts are untyped integers at the C ABI
 pub fn cuda_buffer_free(dev: CudaDevice, ptr: i64) -> Result<i64, text>:
+    _cuda_ensure_ctx(dev)?
     val rc = _call_rc(dev.f_free, [ptr], 1)
     if rc != 0:
         return Err(_cu_err("cuMemFree", rc))
@@ -501,6 +518,7 @@ pub fn cuda_buffer_free(dev: CudaDevice, ptr: i64) -> Result<i64, text>:
 # Bulk upload of `byte_len` bytes of `bytes` from `offset` to device address `buf`.
 @allow(primitive_api)  # reason: raw CUDA driver pointers, ordinals and byte counts are untyped integers at the C ABI
 pub fn cuda_buffer_upload_bytes(dev: CudaDevice, buf: i64, bytes: [u8], offset: i64, byte_len: i64) -> Result<i64, text>:
+    _cuda_ensure_ctx(dev)?
     if offset < 0 or byte_len < 0 or offset + byte_len > bytes.len():
         return Err("CUDA: upload range {offset}+{byte_len} outside {bytes.len()} bytes")
     if byte_len == 0:
@@ -513,6 +531,7 @@ pub fn cuda_buffer_upload_bytes(dev: CudaDevice, buf: i64, bytes: [u8], offset: 
 # Bulk download of `byte_len` bytes at device address `buf`.
 @allow(primitive_api)  # reason: raw CUDA driver pointers, ordinals and byte counts are untyped integers at the C ABI
 pub fn cuda_buffer_download_bytes(dev: CudaDevice, buf: i64, byte_len: i64) -> Result<[u8], text>:
+    _cuda_ensure_ctx(dev)?
     if byte_len <= 0:
         return Ok([])
     val host = spl_wffi_call_i64(dev.c_malloc, [byte_len + 8], 1)
@@ -534,6 +553,7 @@ pub fn cuda_upload_f32(dev: CudaDevice, dptr: i64, values: [f64]) -> Result<i64,
 
 @allow(primitive_api)  # reason: raw CUDA device pointers, byte counts, positions and kernel parameters are untyped integers at the C ABI
 pub fn cuda_sync(dev: CudaDevice) -> Result<i64, text>:
+    _cuda_ensure_ctx(dev)?
     val rc = _call_rc(dev.f_sync, [], 0)
     if rc != 0:
         return Err(_cu_err("cuCtxSynchronize", rc))
@@ -612,6 +632,7 @@ fn _nvrtc_image(dev: CudaDevice, kernel: text, source: text, arch: text) -> Nvrt
 # it fall back to default-architecture PTX, which a newer driver can JIT.
 @allow(primitive_api)  # reason: raw CUDA device pointers, byte counts, positions and kernel parameters are untyped integers at the C ABI
 pub fn cuda_kernel(dev: CudaDevice, kernel: text, source: text) -> Result<i64, text>:
+    _cuda_ensure_ctx(dev)?
     val cached = dev.kernels.get(kernel)
     if cached.is_some():
         return Ok(cached.unwrap())
@@ -650,6 +671,7 @@ pub fn cuda_kernel(dev: CudaDevice, kernel: text, source: text) -> Result<i64, t
 # Asynchronous on the default stream: call cuda_sync before reading results.
 @allow(primitive_api)  # reason: raw CUDA driver pointers, ordinals and byte counts are untyped integers at the C ABI
 pub fn cuda_launch(dev: CudaDevice, kfn: i64, grid_x: i64, block_x: i64, ptr_args: [i64], word_args: [i64]) -> Result<i64, text>:
+    _cuda_ensure_ctx(dev)?
     if block_x < 1:
         return Err("CUDA: block size {block_x} must be >= 1")
     if grid_x < 1:
