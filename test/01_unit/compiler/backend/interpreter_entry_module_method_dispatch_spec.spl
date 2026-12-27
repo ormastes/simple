@@ -1,0 +1,195 @@
+# @cover src/compiler/70.backend/backend/interpreter.spl
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+# @req REQ-SSPEC-UNIT
+"""
+# Entry-module method dispatch from imported modules
+
+When an imported module calls a trait or duck-typed method on a receiver whose
+concrete class and `impl` are defined in the entry module (for example
+`fat32_core.spl` calling `dev.sector_size()` on `MemDisk` from
+`shared_fat32_driver_entry_facts_spec.spl`), `module_context` swaps
+`method_by_key` to the callee module. `provider_method_by_key` must include
+entry-module methods as fallbacks while keeping each module's own methods and
+provider precedence intact.
+
+Bug: simpleos_fat32_dir_entry_layout_collision_2026-12-24
+"""
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_definitions.{HirModule}
+use compiler.backend.backend_types.{BackendResult, BackendError, Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn em_source(name: text, content: text) -> SourceFile:
+    SourceFile(path: "{name}.spl", content: content, module_name: name)
+
+fn em_run(sources: [SourceFile]) -> text:
+    var modules: Dict<text, ParserModule> = {}
+    for file_ in sources:
+        val file: SourceFile = file_
+        modules[file.module_name] = parse_full_frontend(file.content, file.path, file.module_name, Logger(level: 0))
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowered: Dict<text, HirModule> = {}
+    for file_ in sources:
+        val file: SourceFile = file_
+        var lowering = hirlowering_for_module(file.path, surfaces)
+        lowered[file.module_name] = lowering.lower_parser_module_unstub(modules[file.module_name], lowered.len() == 0)
+        if lowering.errors.len() > 0:
+            return "hir: " + lowering.errors[0].message
+    val no_ownership_providers: Dict<text, HirModule> = {}
+    match InterpreterBackendImpl.new().interpret_hir_module_with_live_providers(lowered[sources[0].module_name], no_ownership_providers, lowered):
+        case Ok(BackendResult.Value(Value.Int(n))): n.to_text()
+        case Ok(_): "no integer"
+        case Err(e): "error: " + e.message
+
+describe "HIR interpreter entry-module method dispatch from imported modules":
+    it "resolves a trait method implemented in the entry module when called from an imported module":
+        val entry_src = """use blk.{BlockDevice}
+use drv.{probe_size}
+
+var g_scale: i64 = 1
+
+class MemDisk:
+    size: i64
+
+impl BlockDevice for MemDisk:
+    fn sector_size() -> i64:
+        self.size * g_scale
+
+fn main() -> i64:
+    g_scale = 2
+    probe_size(MemDisk(size: 256))
+"""
+        val blk_src = """pub trait BlockDevice:
+    fn sector_size() -> i64
+"""
+        val drv_src = """use blk.{BlockDevice}
+
+pub fn probe_size(device: BlockDevice) -> i64:
+    var dev: BlockDevice = device
+    dev.sector_size()
+"""
+        val got = em_run([
+            em_source("main", entry_src),
+            em_source("blk", blk_src),
+            em_source("drv", drv_src)
+        ])
+        expect(got).to_equal("512")
+
+    it "resolves a duck-typed method implemented in the entry module from an imported module":
+        val entry_src = """use drv.{read_sz}
+
+class LocalDisk:
+    size: i64
+
+impl LocalDisk:
+    fn sector_size() -> i64:
+        self.size
+
+fn main() -> i64:
+    read_sz(LocalDisk(size: 512))
+"""
+        val drv_src = """pub fn read_sz<T>(dev: T) -> i64:
+    dev.sector_size()
+"""
+        val got = em_run([
+            em_source("main", entry_src),
+            em_source("drv", drv_src)
+        ])
+        expect(got).to_equal("512")
+
+    it "keeps an imported module's own method taking precedence over an entry-module method of the same key":
+        val entry_src = """use prov.{Widget, prov_label}
+
+impl Widget:
+    fn tag() -> i64:
+        2
+
+fn main() -> i64:
+    val w = Widget(id: 0)
+    prov_label(w)
+"""
+        val prov_src = """pub class Widget:
+    id: i64
+
+impl Widget:
+    fn tag() -> i64:
+        1
+
+pub fn prov_label(w: Widget) -> i64:
+    w.tag()
+"""
+        val got = em_run([
+            em_source("main", entry_src),
+            em_source("prov", prov_src)
+        ])
+        expect(got).to_equal("1")
+
+    it "keeps provider precedence over entry-module methods when called from a third module":
+        val entry_src = """use prov.{Widget}
+use caller.{via_caller}
+
+impl Widget:
+    fn tag() -> i64:
+        2
+
+fn main() -> i64:
+    val w = Widget(id: 0)
+    via_caller(w) * 10 + w.tag()
+"""
+        val prov_src = """pub class Widget:
+    id: i64
+
+impl Widget:
+    fn tag() -> i64:
+        1
+"""
+        val caller_src = """use prov.{Widget}
+
+pub fn via_caller(w: Widget) -> i64:
+    w.tag()
+"""
+        val got = em_run([
+            em_source("main", entry_src),
+            em_source("prov", prov_src),
+            em_source("caller", caller_src)
+        ])
+        expect(got).to_equal("12")
+
+    it "keeps same-named classes in entry and imported modules isolated":
+        val entry_src = """use prov.{mk_prov, call_on}
+
+class Box2:
+    val_a: i64
+
+impl Box2:
+    fn which() -> i64:
+        20
+
+fn main() -> i64:
+    val p = mk_prov()
+    call_on(p) * 100 + Box2(val_a: 0).which()
+"""
+        val prov_src = """pub class Box2:
+    val_b: i64
+
+impl Box2:
+    fn which() -> i64:
+        10
+
+pub fn mk_prov() -> Box2:
+    Box2(val_b: 0)
+
+pub fn call_on(b: Box2) -> i64:
+    b.which()
+"""
+        val got = em_run([
+            em_source("main", entry_src),
+            em_source("prov", prov_src)
+        ])
+        expect(got).to_equal("1020")
