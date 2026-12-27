@@ -1,0 +1,73 @@
+"""
+Prevention spec for http2_answers_wait_without_a_limit_2026-12-26.
+
+Verifies that H2Connection does not let PING frames extend idle timeout,
+detects stalled connections whose held answers are not drained, bounds
+per-turn decoded request slices, and keeps memory/piece limits bounded.
+"""
+use std.spec.{describe, it, expect}
+use std.http.h2.h2_preface.{h2_connection_preface_bytes}
+use std.http_server.h2_connection.{H2Connection, H2_MAX_ANSWER_BYTES, H2_MAX_WORKER_HELD_BYTES}
+use std.http_server.send_queue.{SEND_PIECE_BYTES}
+use std.http_server.types.{default_response_data}
+
+fn ping_frame() -> [u8]:
+    [0u8, 0u8, 8u8, 6u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+
+fn get_headers_frame(stream_id: i64) -> [u8]:
+    # :method GET (0x82), :scheme http (0x86), :path / (0x84), :authority a (0x41, 0x01, 0x61)
+    [0u8, 0u8, 6u8, 1u8, 5u8, 0u8, 0u8, 0u8, stream_id as u8, 0x82u8, 0x86u8, 0x84u8, 0x41u8, 0x01u8, 0x61u8]
+
+fn opened_conn(now: i64) -> H2Connection:
+    var conn = H2Connection.new(10, "127.0.0.1:9000", now)
+    val _preface = conn.take_pending_writes()
+    val ok = conn.h2_on_data_received(h2_connection_preface_bytes(), now)
+    expect(ok).to_equal(true)
+    conn
+
+describe "HTTP/2 held-answer limits and idle-timeout prevention":
+    it "keeps answer, worker held-bytes, and file send-piece limits strictly bounded":
+        expect(SEND_PIECE_BYTES).to_equal(262144)
+        expect(H2_MAX_ANSWER_BYTES).to_equal(33554432)
+        expect(H2_MAX_WORKER_HELD_BYTES).to_equal(268435456)
+
+    it "does not reset idle timeout when only PING frames arrive":
+        var conn = opened_conn(1000)
+        expect(conn.is_idle_timeout(5000, 10000)).to_equal(false)
+        # PING arrives at t=9000 and again at t=12000; progress_at stays at 1000.
+        expect(conn.h2_on_data_received(ping_frame(), 9000)).to_equal(true)
+        expect(conn.consume_frames()).to_equal(true)
+        val pong = conn.take_pending_writes()
+        expect(pong.len()).to_equal(17)
+        expect(conn.h2_on_data_received(ping_frame(), 12000)).to_equal(true)
+        expect(conn.consume_frames()).to_equal(true)
+        expect(conn.is_idle_timeout(12000, 10000)).to_equal(true)
+
+    it "takes at most the requested batch size per turn when many requests arrive":
+        var conn = opened_conn(1000)
+        var sid = 1
+        while sid <= 23:
+            expect(conn.h2_on_data_received(get_headers_frame(sid), 1000)).to_equal(true)
+            sid = sid + 2
+        expect(conn.consume_frames()).to_equal(true)
+        val first_batch = conn.take_decoded_requests(8)
+        expect(first_batch.len()).to_equal(8)
+        expect(first_batch[0].0).to_equal(1)
+        expect(first_batch[7].0).to_equal(15)
+        val second_batch = conn.take_decoded_requests(8)
+        expect(second_batch.len()).to_equal(4)
+        expect(second_batch[0].0).to_equal(17)
+        expect(second_batch[3].0).to_equal(23)
+
+    it "marks a connection stalled when held response bytes are not drained in time":
+        var conn = opened_conn(1000)
+        expect(conn.h2_on_data_received(get_headers_frame(1), 1000)).to_equal(true)
+        expect(conn.consume_frames()).to_equal(true)
+        val reqs = conn.take_decoded_requests(8)
+        expect(reqs.len()).to_equal(1)
+        # Queue a 100 KiB response that exceeds the initial 65535-byte window so bytes stay held.
+        val resp = default_response_data(200, "OK", "a".repeat(100000))
+        conn.queue_h2_response(1, resp)
+        expect(conn.held_answer_bytes() > 0).to_equal(true)
+        expect(conn.is_stalled(2000, 5000)).to_equal(false)
+        expect(conn.is_stalled(20000, 5000)).to_equal(true)

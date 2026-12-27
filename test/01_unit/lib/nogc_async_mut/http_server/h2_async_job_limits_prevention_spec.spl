@@ -1,0 +1,76 @@
+"""
+Prevention spec for http2_async_handler_jobs_have_no_limit_2026-12-25.
+
+Verifies H2AsyncDispatch and RunningAsyncJobs enforce per-connection and
+per-worker caps, refuse duplicate (connection, stream) registrations,
+release slots when jobs finish, and report overdue jobs after timeout.
+"""
+use std.spec.{describe, it, expect}
+use std.http_server.h2_async_dispatch.{H2AsyncDispatch, RunningAsyncJobs, MAX_RUNNING_ASYNC_JOBS, MAX_ASYNC_BODY_BYTES, MAX_ASYNC_JOB_MS}
+use std.http_server.h2_connection.{DEFAULT_MAX_CONCURRENT_STREAMS}
+use std.http_server.types.{HttpRequestData}
+
+fn dummy_request(path: text, body: text) -> HttpRequestData:
+    HttpRequestData(
+        method: "GET",
+        path: path,
+        query: "",
+        version: "HTTP/2",
+        headers: [],
+        body: body,
+        params: {},
+        peer_addr: "127.0.0.1",
+        body_bytes: []
+    )
+
+describe "HTTP/2 async handler job limit prevention":
+    it "enforces unique (connection, stream) and DEFAULT_MAX_CONCURRENT_STREAMS per connection":
+        var reg = H2AsyncDispatch.create()
+        val req = dummy_request("/slow", "")
+        var i = 0
+        while i < DEFAULT_MAX_CONCURRENT_STREAMS:
+            val stream_id = i * 2 + 1
+            expect(reg.register(i + 1, 7, stream_id, req)).to_equal(true)
+            i = i + 1
+        expect(reg.count()).to_equal(DEFAULT_MAX_CONCURRENT_STREAMS)
+        # Duplicate stream on same connection is refused.
+        expect(reg.register(999, 7, 1, req)).to_equal(false)
+        # One over per-connection cap on a new stream is refused.
+        expect(reg.register(1000, 7, 501, req)).to_equal(false)
+        # Sibling connection is still admitted.
+        expect(reg.register(1001, 8, 1, req)).to_equal(true)
+        # Removing one job frees a slot on connection 7.
+        val removed = reg.remove(1)
+        expect(removed.is_some()).to_equal(true)
+        expect(reg.register(1002, 7, 501, req)).to_equal(true)
+
+    it "keeps worker-level RunningAsyncJobs limits strictly bounded and reclaims on end":
+        expect(MAX_RUNNING_ASYNC_JOBS).to_equal(1024)
+        expect(MAX_ASYNC_BODY_BYTES).to_equal(268435456)
+        expect(MAX_ASYNC_JOB_MS).to_equal(600000)
+        var running = RunningAsyncJobs.none([])
+        val r1 = dummy_request("/a", "x".repeat(1024))
+        val r2 = dummy_request("/b", "y".repeat(2048))
+        expect(running.start(1, r1)).to_equal(true)
+        expect(running.start(2, r2)).to_equal(true)
+        expect(running.jobs.len()).to_equal(2)
+        expect(running.places.used).to_equal(2)
+        expect(running.body_bytes.used).to_equal(3072)
+        # Finishing job 1 returns both job slot and body bytes.
+        running.end(1)
+        expect(running.jobs.len()).to_equal(1)
+        expect(running.places.used).to_equal(1)
+        expect(running.body_bytes.used).to_equal(2048)
+
+    it "evicts a connection's jobs cleanly without disturbing sibling connections":
+        var reg = H2AsyncDispatch.create()
+        val req = dummy_request("/work", "")
+        expect(reg.register(10, 1, 1, req)).to_equal(true)
+        expect(reg.register(11, 1, 3, req)).to_equal(true)
+        expect(reg.register(20, 2, 1, req)).to_equal(true)
+        val dropped = reg.remove_connection(1)
+        expect(dropped.len()).to_equal(2)
+        expect(reg.contains(10)).to_equal(false)
+        expect(reg.contains(11)).to_equal(false)
+        expect(reg.contains(20)).to_equal(true)
+        expect(reg.count()).to_equal(1)

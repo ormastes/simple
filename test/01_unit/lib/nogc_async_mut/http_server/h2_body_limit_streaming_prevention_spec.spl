@@ -1,0 +1,89 @@
+"""
+Prevention spec for http2_body_limit_applies_only_after_the_whole_body_2026-12-24.
+
+Verifies that H2Connection enforces client_max_body_size incrementally while
+DATA frames arrive (before END_STREAM), immediately resets the oversized
+stream and drops its buffered bytes, and keeps the connection healthy for
+subsequent within-limit streams.
+"""
+use std.spec.{describe, it, expect}
+use std.http.h2.h2_preface.{h2_connection_preface_bytes}
+use std.http_server.h2_connection.{H2Connection}
+use std.http_server.types.{default_server_config}
+
+fn headers_open(stream_id: i64) -> [u8]:
+    # POST /upload, flags = END_HEADERS (0x04), no END_STREAM.
+    # :method POST (0x83), :scheme http (0x86), :path / (0x84), :authority a (0x41, 0x01, 0x61)
+    [0u8, 0u8, 6u8, 1u8, 4u8, 0u8, 0u8, 0u8, stream_id as u8, 0x83u8, 0x86u8, 0x84u8, 0x41u8, 0x01u8, 0x61u8]
+
+fn data_frame(stream_id: i64, size: i64, end_stream: bool) -> [u8]:
+    val flags: u8 = if end_stream: 1u8 else: 0u8
+    var frame: [u8] = [
+        ((size >> 16) & 255) as u8,
+        ((size >> 8) & 255) as u8,
+        (size & 255) as u8,
+        0u8, flags, 0u8, 0u8, 0u8, stream_id as u8
+    ]
+    var i = 0
+    while i < size:
+        frame.push(120u8)
+        i = i + 1
+    frame
+
+fn frame_summary(wire: [u8]) -> [text]:
+    var out: [text] = []
+    var at = 0
+    while at + 9 <= wire.len():
+        val length = (wire[at].to_i64() * 256 + wire[at + 1].to_i64()) * 256 + wire[at + 2].to_i64()
+        val kind = wire[at + 3].to_i64()
+        val sid = wire[at + 8].to_i64()
+        out.push("{kind}:{sid}")
+        at = at + 9 + length
+    out
+
+describe "HTTP/2 streaming client_max_body_size enforcement":
+    it "resets an oversized stream mid-body before END_STREAM arrives":
+        var cfg = default_server_config()
+        cfg.client_max_body_size = 500
+        var conn = H2Connection.new(1, "127.0.0.1:1234", 100)
+        conn.limit_bodies(cfg)
+        val _pre = conn.take_pending_writes()
+        expect(conn.h2_on_data_received(h2_connection_preface_bytes(), 100)).to_equal(true)
+        # Open stream 1 and send 400 bytes (still under limit, no END_STREAM).
+        expect(conn.h2_on_data_received(headers_open(1), 101)).to_equal(true)
+        expect(conn.h2_on_data_received(data_frame(1, 400, false), 101)).to_equal(true)
+        expect(conn.consume_frames()).to_equal(true)
+        expect(conn.take_decoded_requests(100).len()).to_equal(0)
+        val before_overflow = frame_summary(conn.take_pending_writes())
+        expect(before_overflow.contains("3:1")).to_equal(false)
+
+        # Send 200 more bytes (total 600 > 500), still WITHOUT END_STREAM.
+        expect(conn.h2_on_data_received(data_frame(1, 200, false), 102)).to_equal(true)
+        expect(conn.consume_frames()).to_equal(true)
+        val after_overflow = frame_summary(conn.take_pending_writes())
+        expect(after_overflow.contains("3:1")).to_equal(true)
+        expect(conn.streams.contains_key(1)).to_equal(false)
+        expect(conn.take_decoded_requests(100).len()).to_equal(0)
+
+    it "continues serving a subsequent valid stream up to client_max_body_size":
+        var cfg = default_server_config()
+        cfg.client_max_body_size = 500
+        var conn = H2Connection.new(2, "127.0.0.1:1235", 100)
+        conn.limit_bodies(cfg)
+        val _pre = conn.take_pending_writes()
+        expect(conn.h2_on_data_received(h2_connection_preface_bytes(), 100)).to_equal(true)
+        # Stream 1 overflows (600 > 500) without END_STREAM.
+        expect(conn.h2_on_data_received(headers_open(1), 101)).to_equal(true)
+        expect(conn.h2_on_data_received(data_frame(1, 600, false), 101)).to_equal(true)
+        expect(conn.consume_frames()).to_equal(true)
+        val rst_frames = frame_summary(conn.take_pending_writes())
+        expect(rst_frames.contains("3:1")).to_equal(true)
+
+        # Stream 3 sends exactly 500 bytes with END_STREAM and succeeds.
+        expect(conn.h2_on_data_received(headers_open(3), 102)).to_equal(true)
+        expect(conn.h2_on_data_received(data_frame(3, 500, true), 102)).to_equal(true)
+        expect(conn.consume_frames()).to_equal(true)
+        val decoded = conn.take_decoded_requests(100)
+        expect(decoded.len()).to_equal(1)
+        expect(decoded[0].0).to_equal(3)
+        expect(decoded[0].1.body_bytes.len()).to_equal(500)

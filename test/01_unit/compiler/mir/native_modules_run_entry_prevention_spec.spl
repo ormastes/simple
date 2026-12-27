@@ -1,0 +1,23 @@
+"""
+Prevention spec for native_modules_run_lowers_every_module_as_entry_2026-12-26.
+
+Verifies that test/helpers/native_modules_run.spl lowers ONLY the final module
+as the entry module (is_entry_module = index + 1 == names.len()), so multiple
+imported modules can each define fn main() and module-level initializers without
+causing duplicate __simple_main linker errors.
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.spec.{skip}
+use std.io_runtime.{host_os}
+use test.helpers.native_modules_run.{native_modules_output}
+
+describe "native_modules_run entry-module lowering prevention":
+    if host_os() != "linux":
+        skip("lowers only the final module as entry", "the link line uses Linux linker flags")
+    else:
+        it "links and runs only the last module's main across three modules that all define main":
+            val mod_a = "var base_a: i64 = 10\n\npub fn get_a() -> i64:\n    base_a + 1\n\nfn main() -> i64:\n    print \"wrong-a\"\n    1\n"
+            val mod_b = "use pkg.mod_a.\{get_a\}\n\nvar base_b: i64 = 20\n\npub fn get_sum() -> i64:\n    get_a() + base_b\n\nfn main() -> i64:\n    print \"wrong-b\"\n    2\n"
+            val entry = "use pkg.mod_b.\{get_sum\}\n\nfn main() -> i64:\n    print \"entry \{get_sum()\}\"\n    0\n"
+            val out = native_modules_output(["pkg.mod_a", "pkg.mod_b", "pkg.entry"], [mod_a, mod_b, entry], "three_mains_only_last_entry")
+            expect(out).to_equal("entry 31\n")
