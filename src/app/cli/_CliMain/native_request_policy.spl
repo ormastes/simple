@@ -71,7 +71,7 @@ fn cli_srcless_admission_roots_v1(args: [text], checkout_root: text, roots: [tex
 
 # reason: CLI dispatch checks raw argv and explicit worker/role flag strings
 @allow(primitive_api)
-fn cli_native_build_uses_coordinator_policy_v1(args: [text], worker_env: text, parse_shard: text,
+pub fn cli_native_build_uses_coordinator_policy_v1(args: [text], worker_env: text, parse_shard: text,
         hir_shard: text, mir_shard: text, hir_sharding: text, mir_sharding: text) -> bool:
     """Route parallel or ordinary refresh full-CLI native-build invocations through
     the parallel shard coordinator instead of single-process serial compile."""
@@ -106,7 +106,7 @@ fn cli_native_build_uses_coordinator_policy_v1(args: [text], worker_env: text, p
             scan_index = scan_index + 2
             continue
         if arg == "--compile-mode":
-            if scan_index + 1 < args.len() and args[scan_index + 1] == "shard":
+            if scan_index + 1 < args.len() and (args[scan_index + 1] == "shard" or args[scan_index + 1] == "phase"):
                 force_coordinator = true
             scan_index = scan_index + 2
             continue
@@ -115,7 +115,7 @@ fn cli_native_build_uses_coordinator_policy_v1(args: [text], worker_env: text, p
         elif arg == "--no-file-workers":
             explicit_no_file_workers = true
             force_coordinator = true
-        elif arg == "--build-mode=phased" or arg == "--compile-mode=shard" or arg == "--parse-shards" or arg == "--parse-sharding" or arg == "--parse-sharding=1" or arg == "--parse-sharding=true" or arg == "--hir-shards" or arg == "--mir-parallel" or arg == "--var-profile" or arg == "--collection-profile" or arg == "--managed-build-phase" or arg.starts_with("--parse-shards=") or arg.starts_with("--hir-shards=") or arg.starts_with("--mir-parallel=") or arg.starts_with("--var-profile=") or arg.starts_with("--collection-profile=") or arg.starts_with("--managed-build-phase="):
+        elif arg == "--build-mode=phased" or arg == "--compile-mode=shard" or arg == "--compile-mode=phase" or arg == "--parse-shards" or arg == "--parse-sharding" or arg == "--parse-sharding=1" or arg == "--parse-sharding=true" or arg == "--hir-shards" or arg == "--mir-parallel" or arg == "--var-profile" or arg == "--collection-profile" or arg == "--managed-build-phase" or arg.starts_with("--parse-shards=") or arg.starts_with("--hir-shards=") or arg.starts_with("--mir-parallel=") or arg.starts_with("--var-profile=") or arg.starts_with("--collection-profile=") or arg.starts_with("--managed-build-phase="):
             force_coordinator = true
         elif (arg == "--threads" or arg == "--jobs" or a_is_short_j(arg)) and scan_index + 1 < args.len():
             val n_threads = args[scan_index + 1].to_int() ?? 0
@@ -140,24 +140,23 @@ fn cli_native_build_uses_coordinator_policy_v1(args: [text], worker_env: text, p
         scan_index = scan_index + 1
     val fw_env_raw = (env_get_nullable("SIMPLE_FILE_WORKERS") ?? "1").trim()
     val single_unit_direct = fw_env_raw == "0" and hir_sharding == "0" and mir_sharding == "0"
-    val fw_requires_gate = fw_env_raw == "0" and not single_unit_direct
+    val fw_requires_gate = (fw_env_raw != "" and fw_env_raw != "1") and not single_unit_direct
     val mir_shard_count_raw = (env_get_nullable("SIMPLE_MIR_SHARD_COUNT") ?? "").trim()
     val mir_shard_count_explicit = mir_shard_count_raw != "" and mir_shard_count_raw != "0"
     if hir_sharding == "1" or mir_sharding == "1" or fw_requires_gate or (mir_sharding == "0" and hir_sharding != "0") or mir_shard_count_explicit or force_coordinator:
         return true
     if has_entry_closure or wants_parallel_threads:
-        # Single-unit and tiny closures gain nothing from shard workers and pay
-        # child-spawn + double SCV admission when routed via the coordinator.
+        # Only a true single-file build (1 .spl -> 1 .o) runs directly in-process;
+        # any multi-file closure (>= 2 files) routes through the per-file coordinator.
         if _cli_native_build_is_small_direct_unit_v1(args, has_entry_closure):
             return false
         return true
-    # Default src -> .o per-file pipeline: route multi-file native-build calls
-    # through the unified coordinator even when --entry-closure or --threads is
-    # omitted, unless explicitly opted out via SIMPLE_FILE_WORKERS=0,
-    # SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1, --no-file-workers, or --threads 1.
-    val fw_default = fw_env_raw == "1"
+    # Strict src -> .o per-file pipeline: route ALL multi-file native-build calls
+    # (including --threads 1) through the unified per-file coordinator.
+    val fw_default = fw_env_raw == "1" or fw_env_raw == ""
     val whole_prog = (env_get_nullable("SIMPLE_BOOTSTRAP_WHOLE_PROGRAM") ?? "").trim() == "1"
-    if fw_default and not whole_prog and not explicit_no_file_workers and not explicit_single_thread:
+    val _unused_single_thread = explicit_single_thread
+    if fw_default and not whole_prog and not explicit_no_file_workers:
         if _cli_native_build_has_existing_entry_v1(args) and not _cli_native_build_is_small_direct_unit_v1(args, false):
             return true
     false
@@ -250,7 +249,9 @@ fn _cli_resolve_local_module_v1(mod_path: text, importer_dir: text, source_dirs:
     ""
 
 fn _cli_native_build_is_small_direct_unit_v1(args: [text], has_entry_closure: bool) -> bool:
-    val small_max: i64 = 4
+    # Only a single source file (1 .spl -> 1 .o) is already src -> obj in-process;
+    # any multi-file build (>= 2 files) must go through the per-file coordinator.
+    val small_max: i64 = 1
     var sub_start: i64 = 0
     if args.len() > 1 and args[1] == "native-build":
         sub_start = 2
@@ -258,14 +259,31 @@ fn _cli_native_build_is_small_direct_unit_v1(args: [text], has_entry_closure: bo
         sub_start = 1
     elif args.len() > 1:
         sub_start = 1
-    val picked = native_build_entry_and_sources_v1(args.slice(sub_start))
+    val sub_args = args.slice(sub_start)
+    val picked = native_build_entry_and_sources_v1(sub_args)
     if picked.len() == 0:
         return false
     val entry = picked[0]
     if entry == "" or not file_exists(entry):
         return false
     val source_dirs = picked.slice(1)
-    if not has_entry_closure:
+    var whole_source = false
+    var w_idx = 0
+    while w_idx < sub_args.len():
+        val wa = sub_args[w_idx]
+        if wa == "--":
+            break
+        if wa == "--whole-source":
+            whole_source = true
+            break
+        if native_build_is_value_consuming_flag(wa) and w_idx + 1 < sub_args.len():
+            w_idx = w_idx + 1
+        w_idx = w_idx + 1
+    # Match compile_targets.spl (`effective_entry_closure = not whole_source`):
+    # only walk full source_dirs when --whole-source was requested or explicit
+    # --source roots were supplied without --entry-closure. A plain single-file
+    # `--entry foo.spl` in a multi-file directory walks foo.spl's import closure.
+    if whole_source or (not has_entry_closure and source_dirs.len() > 0):
         var dirs = source_dirs
         if dirs.len() == 0:
             val parent = _cli_dir_of_path_v1(entry)

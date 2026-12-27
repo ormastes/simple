@@ -221,10 +221,24 @@ scan_file() {
         return
       }
 
-      # Other source code files (rs, c, js, etc.): avoid flagging CLI parser specs.
-      if (kind == "code" || kind == "py") {
+      # Other compiled/C/Rust/JS source code files: avoid flagging CLI parser specs.
+      if (kind == "code") {
         if (blk_text ~ /env_get_nullable\([[:space:]]*["\047]SIMPLE_FILE_WORKERS["\047][[:space:]]*\)[[:space:]]*\?\?[[:space:]]*["\047]0["\047]/) {
           record_violation(start_ln, "SIMPLE_FILE_WORKERS_DEFAULT_ZERO", blk_text)
+        }
+        return
+      }
+
+      # Python helper scripts: catch phased/shard env mutations and CLI flags.
+      if (kind == "py") {
+        if (blk_text ~ /["\047]SIMPLE_FILE_WORKERS["\047][[:space:]]*\][[:space:]]*=[[:space:]]*["\047]0["\047]/ ||
+            blk_text ~ /["\047]SIMPLE_HIR_SHARDING["\047][[:space:]]*\][[:space:]]*=[[:space:]]*["\047]1["\047]/ ||
+            blk_text ~ /["\047]SIMPLE_MIR_SHARDING["\047][[:space:]]*\][[:space:]]*=[[:space:]]*["\047]1["\047]/ ||
+            blk_text ~ /["\047]SIMPLE_MIR_SHARD_COUNT["\047][[:space:]]*\][[:space:]]*=[[:space:]]*["\047][1-9]/ ||
+            blk_text ~ /["\047]--build-mode=phased["\047]/ ||
+            blk_text ~ /["\047]--compile-mode=(shard|phase)["\047]/ ||
+            blk_text ~ /["\047]--no-file-workers["\047]/) {
+          record_violation(start_ln, "PY_PHASED_OR_SHARD_BUILD", blk_text)
         }
         return
       }
@@ -232,8 +246,12 @@ scan_file() {
       if (is_diag_output_line(blk_text)) return
 
       # Ignore explicit shell env checks that reject/read rather than set,
-      # e.g. `case "$SIMPLE_FILE_WORKERS" in` or `test "${SIMPLE_MIR_SHARDING:-}" = 1`.
-      if (blk_text ~ /^[[:space:]]*(if[[:space:]]+|elif[[:space:]]+|while[[:space:]]+|case[[:space:]]+|test[[:space:]]+|\[[[:space:]]+|check_contains[[:space:]]+)/) {
+      # e.g. `case "$SIMPLE_FILE_WORKERS" in` or `if [ "${SIMPLE_MIR_SHARDING:-}" = 1 ]`.
+      # Do NOT skip `if ! SIMPLE_... cmd` or `if cmd --build-mode=phased` invocations.
+      if (blk_text ~ /^[[:space:]]*(case[[:space:]]+|test[[:space:]]+|\[[[:space:]]+|check_contains[[:space:]]+)/) {
+        return
+      }
+      if (blk_text ~ /^[[:space:]]*(if|elif|while)[[:space:]]+(!?[[:space:]]*(\[|test|grep)[[:space:]]+)/) {
         return
       }
       # Ignore shell `case` pattern lines that only match incoming flags (e.g. `--compile-mode=shard)`).
@@ -279,8 +297,8 @@ scan_file() {
         }
       }
 
-      # 7. --compile-mode=shard / --compile-mode shard (forbidden even with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1)
-      if (blk_text ~ /--compile-mode([=[:space:]]+)["\047]?shard["\047]?([^A-Za-z0-9_-]|$)/) {
+      # 7. --compile-mode=shard / --compile-mode=phase (forbidden even with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1)
+      if (blk_text ~ /--compile-mode([=[:space:]]+)["\047]?(shard|phase)["\047]?([^A-Za-z0-9_-]|$)/) {
         record_violation(start_ln, "FORBIDDEN_COMPILE_MODE_SHARD", blk_text)
       }
 
