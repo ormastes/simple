@@ -1,0 +1,78 @@
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @cover src/compiler/50.mir/_MirLowering/declaration_enum_metadata_v1.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/enum_constructor_payload.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @req REQ-SSPEC-UNIT
+"""
+Wave 12 lane C12-C native LLVM regression specs for MIR lowering fixes:
+- Bug 1 (native_list_element_untagged_twice_2026-12-23):
+  typed tuple return `fn pair(d: list) -> (i64, i64): (d[0], d[1])` decodes
+  tagged list elements once `tuple_needs_slot_types_v1` opts scalar slots in.
+- Bug 3 (native_map_on_untested_accessor_reads_zero_2026-12-24):
+  `xs.last().map(\s: s.len())` on a filled `[text]` preserves text provenance
+  on the Option.map payload local so `s.len()` yields `Some(5)`.
+- Bug 4 (native_generic_enum_tuple_slot_plain_built_divided_2026-12-26):
+  plain-built `Many.Pair((3, x)) as Many<i64>` and `Many<f64>` bind concrete
+  tuple element types without dividing by eight or misreading float bits.
+"""
+use std.spec.*
+use test.helpers.native_program_run.{native_program_output}
+
+val B1_LIST_TUPLE_SRC = r"""fn idt<T>(x: T) -> T: x
+
+fn pair(d: list) -> (i64, i64): (d[0], d[1])
+
+fn nested(d: list) -> i64:
+    val t = (1, (d[0], 2))
+    t.1.0
+
+fn shown(d: list) -> text:
+    val t = (d[0], 1)
+    "{t}"
+
+fn generic(d: list) -> i64:
+    idt((d[0], 7)).0
+
+fn main():
+    val d = [200, 8, 48]
+    print "{pair(d).0} {nested(d)} {generic(d)} {shown(d)}"
+"""
+
+val B3_ACCESSOR_MAP_SRC = r"""fn main():
+    val xs: [text] = ["hello", "world"]
+    val r = xs.last().map(\s: s.len())
+    match r:
+        case Some(n): print "some={n}"
+        case None: print "none"
+    val empty: [text] = []
+    match empty.last().map(\s: s.len()):
+        case Some(n): print "some={n}"
+        case None: print "none"
+"""
+
+val B4_ENUM_TUPLE_SLOT_SRC = r"""enum Many<T>:
+    Pair(p: (i64, T))
+
+fn main():
+    val xi: i64 = 40
+    val mi = Many.Pair((3, xi)) as Many<i64>
+    match mi:
+        case Pair(p): print "i64:{p.1}"
+    val xf: f64 = 1.5
+    val mf = Many.Pair((3, xf)) as Many<f64>
+    match mf:
+        case Pair(p): print "f64:{p.1}"
+"""
+
+describe "W12-C MIR stmts/calls/enum-tuple native regressions":
+    it "Bug 1: decodes list elements in typed, nested, generic, and printed tuples":
+        val out = native_program_output(B1_LIST_TUPLE_SRC, "w12c_mir_b1")
+        expect(out).to_equal("200 200 200 (200, 1)\n")
+
+    it "Bug 3: preserves text payload type across Option.map on array last accessor":
+        val out = native_program_output(B3_ACCESSOR_MAP_SRC, "w12c_mir_b3")
+        expect(out).to_equal("some=5\nnone\n")
+
+    it "Bug 4: reads plain-built generic enum tuple slots as concrete element types":
+        val out = native_program_output(B4_ENUM_TUPLE_SLOT_SRC, "w12c_mir_b4")
+        expect(out).to_equal("i64:40\nf64:1.5\n")
