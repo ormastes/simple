@@ -10,8 +10,14 @@
 const fs = require("fs");
 const path = require("path");
 const { MARKER } = require("./theme_gallery_compose");
+const FOUR_CONFIG = require("../theme-four-config/compose.js");
 
 function packageCss(repo, theme) {
+  if (FOUR_CONFIG.THEMES.includes(theme)) {
+    const adapter = FOUR_CONFIG.adapterCss(repo);
+    const pkg = FOUR_CONFIG.packageCss(theme, repo);
+    return `${adapter}\n${MARKER}${theme} fingerprint=compose-js */\n${pkg}`;
+  }
   const read = p => { try { return fs.readFileSync(path.join(repo, p), "utf8"); } catch (err) { if (err.code === "ENOENT") return ""; throw err; } };
   const value = (sdn, key) => { const m = sdn.match(new RegExp(`^${key}:\\s*(\\S+)`, "m")); return m ? m[1] : ""; };
   const registry = read("config/themes/theme.sdn");

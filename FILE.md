@@ -79,6 +79,7 @@ FILE.md files) are allowed.
 | `scripts/FILE.md` | `scripts/` directory |
 | `test/FILE.md` | `test/` directory |
 | `bin/FILE.md` | `bin/` directory |
+| `assets/FILE.md` | `assets/` directory |
 | `examples/FILE.md` | `examples/` directory |
 | `tools/FILE.md` | `tools/` directory |
 | `vendor/FILE.md` | `vendor/` directory |

@@ -5,6 +5,8 @@
 // widget kinds and props used by the theme gallery are covered; an unknown kind
 // is an error. Run the runner with --simple-body to use the Simple renderer.
 
+const { resolveShowcaseImageSrc } = require("../theme-four-config/showcase_shell.js");
+
 function parseSdn(source) {
   const rootNode = {};
   const stack = [{ indent: -1, obj: rootNode }];
@@ -117,7 +119,12 @@ function renderTree(root, app) {
       }
       case "radio": return `<div class="widget-radio-group" id="${id}" role="radiogroup">${items(n, "selected_index", 0, (c, i, on) => `<div class="widget-radio-option${on ? " checked" : ""}" id="${c.id}" data-action="select_${id}_${i}"><div class="radio-mark">${on ? `<div class="radio-dot"></div>` : ""}</div><span>${prop(c, "label")}</span></div>`)}</div>`;
       case "dropdown": return `<select class="widget-dropdown" id="${id}"${disabled}>${items(n, "selected_index", 0, (c, i, on) => `<option${on ? " selected" : ""}>${prop(c, "label")}</option>`)}</select>`;
-      case "image": return `<img class="widget-image" id="${id}" src="${p("src")}" alt="${p("alt")}" />`;
+      case "image": {
+        const resolved = resolveShowcaseImageSrc(p("src"));
+        const isLogo = resolved.startsWith("data:image/svg+xml");
+        const sizeAttr = isLogo ? ' width="56" height="56"' : "";
+        return `<img class="widget-image" id="${id}" src="${esc(resolved)}" alt="${esc(p("alt"))}"${sizeAttr} />`;
+      }
       case "divider": return `<hr class="widget-divider" id="${id}" />`;
       case "dialog": return `<div class="widget-dialog-overlay"><div class="widget-dialog" id="${id}"><div class="dialog-title">${p("title")}</div><div class="dialog-content">${all(n)}</div></div></div>`;
       case "tooltip": return `<div class="widget-tooltip" id="${id}" data-target="${p("target")}"><span class="tooltip-trigger">[?]</span><span class="tooltip-content">${p("content")}</span></div>`;

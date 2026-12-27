@@ -45,6 +45,8 @@
 | `W5-2a` | 5 | `simple` `release/1.0.0` | **Path B0 — Runnable on Linux TODAY:** Complete independent Fable re-check of remaining 27/30 Opus-reviewed web/GUI PRs already on GitHub (`#18658`, `#18470`, `#18629` done) | `work/rel100-web-fable-reaudit-20261226` | Light | **`ready on Linux today`** |
 | `W5-2b` | 5 | `simple` `release/1.0.0` | **Path B0 (post-P4 Linux):** Re-verify `backend_entry_web.spl` native build on admitted Linux Phase-4 self-hosted binary (`wt-rel100-bootstrap` or Phase-4 GH RC) to close `web_wm_entry_native_build_fails_2026-12-25` | `work/rel100-web-wm-p4-close-20261226` | Medium | `ready on Linux post-P4` |
 | `W5-3` | 5 | `simple` `release/1.0.0` | Single-writer `todo_db.sdn` closure consolidation (`todo:1604`..`1607` + wave receipts), reseal, and final tracking gate verification | `work/rel100-web-theme-todo-close-20261226` | Light | `final wave` |
+| `W6-1` | 6 | `simple` `release/1.0.0` | **Desktop Floating Studio Dock, Top-Right Status Icons & Running Widgets (`liquid_light` default):** `data-wm-taskbar-style="dock"` (`56px/44px/26px`, divider, patent-clean lift, glass tooltip, active dot) + `compact`/`icon-text` modes; `16x16` `currentColor` status SVGs + `tnum` clock; `.wm-desktop-widget` Background Tasks & System Telemetry across 4 configs (`doc/05_design/ui/desktop_dock_status_icons_and_widgets_carbon_2026-12-27.md`) | `work/rel100-taskbar-dock-and-desktop-widgets` | Light/Medium | **`ready on Linux today`** |
+| `W6-2` | 6 | `simple` `release/1.0.0` | **Example-to-Showcase HTML/CSS/JS Unification & Deduplication (`liquid_light` default):** single-source `tools/theme-four-config/showcase_shell.js` (`compose.js` `fullCss()` + `html_css_wm_adapter.spl` + `motion_runtime.js` `simple-render` hydration) reused by `capture.js`, `theme_gallery_{widgets,css,run}.js`, live-bitmap checks, `bridge.js`/`bridge_envelopes.js`, and `tools/electron-shell/*` (zero HTML/CSS/JS rewrite) | `work/rel100-showcase-shell-example-reuse` (or co-landed with `W6-1`) | Light/Medium | **`ready on Linux today`** |
 
 ---
 
@@ -195,3 +197,80 @@ Plus local UI/stdlib ratchets before opening a PR:
 - Compare base and head using the **same** tip seed binary; for compiled native spec binaries, parse `Results:` summary lines rather than exit code `0` alone.
 - Run an independent Fable/Carbon diff review on the **exact** PR head SHA (`gh pr diff <n>`): zero `P0`/`P1` findings, no regressions, no weakened auth/origin/rate-limit/gate checks, and `wm.js` restricted to raw event forwarding and animation.
 - No draft PRs, no force-push, no `--no-verify`, and never merge red checks. Land on the owning repo tip with `--match-head-commit <sha>`, then delete the remote branch and disposable worktree.
+
+---
+
+## Wave 6 — Desktop Floating Dock, Status Icons, Running Widgets & Single-Source Showcase Shell Reuse (`W6-1`, `W6-2`)
+
+- **Design Authority:** `doc/05_design/ui/desktop_dock_status_icons_and_widgets_carbon_2026-12-27.md` (normative rubrics: `doc/07_guide/ui/gui_guide.md` §7 + `doc/07_guide/ui/icon_guide.md` §7).
+- **Canonical Default Theme Invariant:** **`liquid_light`** (*Crystal Daylight*) is the system-wide default whenever no theme is explicitly specified (`config/themes/theme.sdn:1`, `src/lib/nogc_sync_mut/ui/theme_package.spl:97`, `tools/theme-four-config/showcase_shell.js:12`, `tools/electron-shell/simple_ide_gui_app.js:133`).
+
+### Lane `W6-1` — Desktop Floating Studio Dock, Top-Right Vector Status Icons & Running Widgets
+
+- **Scope:**
+  1. **Default Bigger Floating Studio Dock & Configurable Modes:** Set `data-wm-taskbar-style="dock"` as the default root attribute (`56px` `.wm-taskbar-item` / `44px` squircle `.wm-taskbar-icon` [`r=10px` `liquid_*`, `r=8px` `glass_*`] / `26px` foreground vector glyph, `1px x 32px` hairline pinned/running divider, patent-clean independent `-4px` / `-3px` hover lift with **zero** neighbor fish-eye wave, floating glass hover tooltip pill, centered active pill / running dot, `--ui-taskbar-reserved-height: 88px`), plus runtime-switchable `compact` (`42px / 32px / 20px`) and `icon-text` (`44px / 28px / 18px` horizontal pill) modes and concrete `px` CSS custom properties (`--ui-taskbar-item-size`, `--ui-taskbar-icon-size`, `--ui-taskbar-glyph-size`).
+  2. **Top-Right System Status Icons:** Replace plain-text `.wm-top-menu-right` items with `16x16` monochrome `currentColor` integer-snapped vector SVGs (`status_activity` live dot + tabular count, `status_wifi`, `status_battery`, `status_control_center`, `status_notifications`) and a concise `tabular-nums` clock (`09:41`), preserving `>= 28px` hit targets, `data-menu-action`, and `aria-label` accessibility (`aria-label="Battery 96%"`, etc.).
+  3. **Desktop Background Running Widgets:** Upgrade `.wm-desktop-widgets` / `.wm-desktop-widget` (`--ui-desktop-widget-top: 60px` in `liquid_*`, `56px` in `glass_*`, `z-index: 12` below `.wm-window`) to live **Background Tasks** and **System Telemetry** glass cards obeying `gui_guide.md` single-pass peripheral blur, WCAG AAA/AA contrast (`>= 7.0:1` primary, `>= 4.5:1` secondary, `>= 3.0:1` borders), `transparency=off` solid fallback, and `reduced-motion` rules across `liquid_light` (default), `liquid_dark`, `glass_light`, and `glass_dark`.
+- **File Ownership (`W6-1`):**
+  - Four-config sources & generated CSS/glyphs: `tools/theme-four-config/{tokens.js,defaults.tpl.css,glyphs.js,chrome_model.js}`, `config/themes/theme.sdn`, `config/themes/{liquid_light,liquid_dark,glass_light,glass_dark}/base.css`, `config/themes/families/{liquid,glass}/widgets/defaults.css`, `config/themes/families/{liquid,glass}/shape.css`, `config/themes/raw/{liquid_glass,glass}/DESIGN.md`, `config/themes/app_glyphs.sdn`.
+  - Simple Web WM & theme defaults: `src/app/ui.web/{html.spl,html_css.spl,html_css_wm_adapter.spl,html_modern_preview.spl,wm.js,taskbar_shell.spl,wm_bridge.spl}`, `src/lib/nogc_sync_mut/ui/theme_package.spl`.
+  - Generated Simple snapshots & mirrors: `src/lib/common/ui/generated/{liquid_light,liquid_dark,glass_light,glass_dark}_theme_snapshot.spl`, `src/lib/common/ui/generated/theme_app_glyphs.spl`, `src/lib/common/ui/glass/{tokens,theme}.spl`.
+  - Specs: `test/01_unit/app/ui/web_wm_modern_shell_spec.spl`, `test/01_unit/app/ui/web_theme_css_authority_spec.spl`, `test/01_unit/lib/common/ui/theme_package_spec.spl`.
+- **Carbon Pack Blast Radius:**
+  - **`simple_common`: `RELINK_ONLY`** — Regenerating private constant bodies in `src/lib/common/ui/generated/*_theme_snapshot.spl`, `theme_app_glyphs.spl`, and `src/lib/common/ui/glass/{tokens,theme}.spl` without modifying `ThemeDesktopChrome` or any exported function signature keeps `simple_common`'s `iface_digest` unchanged (`0` `config/build/carbon_lib_packs.sdn` semver/ABI bump, `0` rebuild of downstream `compiler_*` packs).
+  - **`simple_nogc_sync_mut`: `RELINK_ONLY`** — Body-only `"liquid_light"` fallback update in `src/lib/nogc_sync_mut/ui/theme_package.spl` preserves `iface_digest`.
+  - **Outside pack roots (`0` pack impact):** `src/app/ui.web/**`, `tools/theme-four-config/**`, `config/themes/**`, `test/**`.
+- **Dependencies & Resource Tier:**
+  - Builds directly on landed `W0-G` (`#21137`) and `W0-E` (`#21009`); **zero** dependency on `W1-A`/`W1-B` old-disk custody.
+  - Coordinate `wm.js` hunks cleanly with `W2-2` (`work/wm-restore-faults-20261224`) and preserve `W1-D` (`todo:1607`) generator-only edit discipline (`tokens.js` / `defaults.tpl.css` -> `gen_*.js` -> snapshot regen).
+  - Workload Tier: **Tier 1 / Tier 2 (`Light/Medium`)** — run Simple checks/specs under `systemd-run --user --scope -p MemoryMax=12G -p MemorySwapMax=0 timeout 2700`.
+- **Verification Commands (`W6-1`):**
+  ```sh
+  node tools/theme-four-config/gen_base.js --check
+  node tools/theme-four-config/gen_widgets.js --check
+  node tools/theme-four-config/gen_design.js --check
+  node tools/theme-four-config/glyphs.js --check
+  node tools/theme-four-config/sync_static_tokens.js --check
+  node tools/theme-four-config/contrast.js --min
+  node tools/theme-four-config/verify_snapshots.js
+  bin/simple check src/app/ui.web src/lib/common/ui src/lib/nogc_sync_mut/ui
+  SIMPLE_LIB=src bin/simple test test/01_unit/lib/common/ui/theme_package_spec.spl --mode=interpreter
+  SIMPLE_LIB=src bin/simple test test/01_unit/app/ui/web_theme_css_authority_spec.spl --mode=interpreter
+  SIMPLE_LIB=src bin/simple test test/01_unit/app/ui/web_wm_modern_shell_spec.spl --mode=interpreter
+  sh scripts/build/build-carbon-libs.shs --plan --base origin/release/1.0.0
+  sh scripts/build/build-carbon-libs.shs --check-versions --base origin/release/1.0.0
+  sh scripts/audit/direct-env-runtime-guard.shs --working
+  sh scripts/check/check-push-must-pass.shs
+  ```
+
+### Lane `W6-2` — Example-to-Showcase HTML/CSS/JS Unification & Deduplication ("Reuse, Do Not Rewrite")
+
+- **Scope (Closing Carbon Divergences `D1`–`D8` in `desktop_dock_status_icons_and_widgets_carbon_2026-12-27.md` §6.2):**
+  1. **Single Reusable Showcase Shell (`tools/theme-four-config/showcase_shell.js`):** Establish `renderShowcaseDocument()` and `renderExampleInDesktopShell()` (`DEFAULT_THEME = "liquid_light"`, `data-wm-taskbar-style="dock"`) backed directly by `compose.js` `fullCss()` (`@font-face` `Nunito`/`Noto Sans Mono` + `html_css.spl` & `html_css_wm_adapter.spl` structural adapter + four-config package CSS) and `src/app/ui.electron/motion_runtime.js` with automatic post-font `window.dispatchEvent(new Event("simple-render"))` hydration so `.simple-tab-pill`, `.simple-scroll-fade`, `.simple-toast-timer`, and `data-ui-*` mirrors activate identically in both the Theme Showcase and every example.
+  2. **Eliminate Gallery & Live-Bitmap Rewrites (`D1`, `D2`, `D4`, `D5`, `D6`):** Extend `tools/theme-four-config/compose.js` `adapterCss()` to include `src/app/ui.web/html_css_wm_adapter.spl`; route `tools/electron-live-bitmap/theme_gallery_widgets.js` (`pageHtml`), `theme_gallery_css.js`, and `theme_gallery_run.js` through `showcase_shell.renderExampleInDesktopShell` + `compose.fullCss` (dropping ~290 KB legacy fallback CSS contamination on the four configs and adding `glass_light` to the default theme list); delete duplicate regex `adapterCss()`/`packageCss()` implementations in `theme_beauty_check.js`, `theme_button_variant_check.js`, and `theme_four_config_state_check.js`.
+  3. **Electron Bridge & Shell Alignment (`D7`, `D8`):** Add `'taskbar-style'` (plus `'battery-percent'`, `'clock-format'`) to `ROOT_ATTR_NAMES` in `src/app/ui.electron/bridge_envelopes.js`; unify `src/app/ui.electron/bridge.js` `.wm-titlebar` markup and optional `--showcase-shell` single-SDN wrapping with `showcase_shell.js`; replace remaining `"fluid_dark"` default theme fallbacks in `tools/electron-shell/simple_ide_gui_shell.html` (`lines 2, 901, 951`) and `simple_ide_gui_app.js` (`line 490`) with `"liquid_light"`.
+- **File Ownership (`W6-2`):**
+  - Shared shell & CSS composer: `tools/theme-four-config/{showcase_shell.js,compose.js,capture.js}`, `assets/icons/simple_app_logo.svg`.
+  - Electron gallery & live-bitmap checks: `tools/electron-live-bitmap/{theme_gallery_css.js,theme_gallery_widgets.js,theme_gallery_run.js,theme_beauty_check.js,theme_button_variant_check.js,theme_four_config_state_check.js}`.
+  - Electron runtime & shell apps: `src/app/ui.electron/{bridge.js,bridge_envelopes.js}`, `tools/electron-shell/{simple_ide_gui_app.js,simple_ide_gui_shell.html}`.
+  - Unit tests: `test/01_unit/app/ui.electron/electron_app_run_test.js` (and showcase-shell parity assertions).
+- **Carbon Pack Blast Radius:**
+  - **`UP_TO_DATE` across all 16 Carbon packs** (or **`simple_common` `RELINK_ONLY`** when co-landed on the `W6-1` branch) — all `W6-2` files live under `tools/**`, `src/app/ui.electron/**`, `assets/**`, and `test/**`, completely outside `src/lib/<pack_root>/**` and `src/compiler/**` (`0` `carbon_lib_packs.sdn` version bump).
+- **Dependencies & Resource Tier:**
+  - Depends on (or co-lands directly with) `W6-1` (`showcase_shell.js` renders `W6-1`'s `56/44/26px` Dock, `16x16` status SVGs, and Background Tasks / System Telemetry widgets). Independent of `W1-A`/`W1-B`.
+  - Workload Tier: **Tier 1 (`Light`)** — `-p MemoryMax=6G -p MemorySwapMax=0 timeout 1200`.
+- **Verification Commands (`W6-2`):**
+  ```sh
+  node -c tools/theme-four-config/showcase_shell.js
+  node -c tools/theme-four-config/compose.js
+  node -c tools/theme-four-config/capture.js
+  node -c tools/electron-live-bitmap/theme_gallery_css.js
+  node -c tools/electron-live-bitmap/theme_gallery_widgets.js
+  node -c tools/electron-live-bitmap/theme_gallery_run.js
+  node -c src/app/ui.electron/bridge.js
+  node -c src/app/ui.electron/bridge_envelopes.js
+  node test/01_unit/app/ui.electron/electron_app_run_test.js
+  sh scripts/build/build-carbon-libs.shs --check-versions --base origin/release/1.0.0
+  sh scripts/check/check-push-must-pass.shs
+  ```
+  *(Plus headless/offscreen Linux Carbon 20+10 PNG audit on `capture.js scene` and `theme_gallery_run.js` outputs verifying identical `Nunito`/`Noto Sans Mono` fonts, active `window.__simpleMotion` `.simple-tab-pill`, `liquid_light` default theme, and `>= 9.0/10` on all 30 rubric items.)*
