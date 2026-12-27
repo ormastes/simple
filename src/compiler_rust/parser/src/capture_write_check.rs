@@ -65,6 +65,8 @@ impl CaptureWrite {
         }
         let site = if self.in_fn == "<closure>" {
             "a closure".to_string()
+        } else if self.in_fn == "<colon block>" {
+            "a colon block".to_string()
         } else {
             format!("nested fn `{}`", self.in_fn)
         };
@@ -76,7 +78,9 @@ impl CaptureWrite {
 }
 
 /// Receiver-mutating builtin methods whose effect a by-value capture drops.
-const MUTATING_METHODS: &[&str] = &["push", "insert", "remove", "pop", "clear", "set", "sort", "extend", "append"];
+const MUTATING_METHODS: &[&str] = &[
+    "push", "insert", "remove", "pop", "clear", "set", "sort", "sort_by", "reverse", "extend", "append", "fill",
+];
 
 /// One dropped mutation: `name.method(...)` on a captured local, or, with
 /// `method` `=`, an assignment in a colon-block to an enclosing local.
@@ -100,6 +104,8 @@ impl CaptureMutation {
         }
         let site = if self.in_fn == "<closure>" {
             "a closure".to_string()
+        } else if self.in_fn == "<colon block>" {
+            "a colon block".to_string()
         } else {
             format!("nested fn `{}`", self.in_fn)
         };
@@ -466,6 +472,31 @@ impl Checker {
                         // First assignment declares a local (implicit declaration).
                         None => self.declare(name),
                     }
+                } else if matches!(&a.target, Expr::Index { .. }) {
+                    // Indexed write (`xs[0] = 7`, `d["k"] = 2`): peel nested
+                    // index targets to check if the root is an enclosing local
+                    // outside a colon block. Class field writes (`c.xs[0] = 9`)
+                    // peel to `Expr::FieldAccess`, so they stay silent.
+                    let mut cur = &a.target;
+                    let mut depth = 0usize;
+                    while let Expr::Index { receiver, .. } = cur {
+                        if depth >= 32 {
+                            break;
+                        }
+                        cur = receiver.as_ref();
+                        depth += 1;
+                    }
+                    if let Expr::Identifier(name) = cur {
+                        if self.is_captured_local(name) == Some(false) && self.is_outside_colon_block(name) {
+                            self.mutations.push(CaptureMutation {
+                                name: name.clone(),
+                                method: "=".to_string(),
+                                in_fn: "<colon block>".to_string(),
+                                line: a.span.line,
+                            });
+                        }
+                    }
+                    self.expr(&a.target);
                 } else {
                     self.expr(&a.target);
                 }
@@ -552,14 +583,27 @@ impl Checker {
             }
             Expr::MethodCall { receiver, method, args, .. } => {
                 if let Expr::Identifier(name) = receiver.as_ref() {
-                    if MUTATING_METHODS.contains(&method.as_str()) && self.is_captured_local(name) == Some(true) {
-                        let in_fn = self.fn_names.last().cloned().unwrap_or_else(|| "<closure>".to_string());
-                        self.mutations.push(CaptureMutation {
-                            name: name.clone(),
-                            method: method.clone(),
-                            in_fn,
-                            line: 0,
-                        });
+                    if MUTATING_METHODS.contains(&method.as_str()) {
+                        match self.is_captured_local(name) {
+                            Some(true) => {
+                                let in_fn = self.fn_names.last().cloned().unwrap_or_else(|| "<closure>".to_string());
+                                self.mutations.push(CaptureMutation {
+                                    name: name.clone(),
+                                    method: method.clone(),
+                                    in_fn,
+                                    line: 0,
+                                });
+                            }
+                            Some(false) if self.is_outside_colon_block(name) => {
+                                self.mutations.push(CaptureMutation {
+                                    name: name.clone(),
+                                    method: method.clone(),
+                                    in_fn: "<colon block>".to_string(),
+                                    line: 0,
+                                });
+                            }
+                            _ => {}
+                        }
                     }
                 }
                 self.expr(receiver);
@@ -758,6 +802,43 @@ mod tests {
     fn colon_block_push_on_enclosing_local_is_not_a_mutation() {
         let src = "describe \"g\":\n    it \"x\":\n        var xs: [i64] = []\n        xs.push(1)\n";
         assert!(mutations(src).is_empty());
+    }
+
+    #[test]
+    fn colon_block_mutation_and_indexed_write_warn_while_class_field_and_globals_stay_silent() {
+        let src = "\
+class C:
+    x: i64
+    xs: [i64]
+fn block(name: text, body: fn()):
+    body()
+var g_xs = [1]
+fn main():
+    var n = 1
+    var xs = [1]
+    var d = {}
+    val c = C(x: 1, xs: [1])
+    block \"b\":
+        n = n + 1
+        xs.push(2)
+        xs[0] = 7
+        d[\"k\"] = 2
+        c.x = 9
+        c.xs[0] = 9
+        var mine = [1]
+        mine.push(3)
+        mine[0] = 4
+        g_xs.push(5)
+        g_xs[0] = 6
+";
+        let module = Parser::new(src).parse().expect("parse");
+        assert!(find_captured_local_writes(&module).is_empty());
+        let msgs = warnings(&module);
+        assert_eq!(msgs.len(), 4, "got: {msgs:?}");
+        assert!(msgs[0].contains("W-CAPTURED-WRITE") && msgs[0].contains("`n` inside a colon block"));
+        assert!(msgs[1].contains("W-CAPTURE-MUTATION") && msgs[1].contains("`xs.push(...)`") && msgs[1].contains("inside a colon block"));
+        assert!(msgs[2].contains("W-CAPTURED-WRITE") && msgs[2].contains("`xs` inside a colon block"));
+        assert!(msgs[3].contains("W-CAPTURED-WRITE") && msgs[3].contains("`d` inside a colon block"));
     }
 
     fn replaced(src: &str) -> Vec<(String, usize)> {

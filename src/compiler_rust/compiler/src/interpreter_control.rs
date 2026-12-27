@@ -4319,38 +4319,75 @@ pub fn exec_with(
         impl_methods,
     )?;
 
-    // Bind the result to the name if provided
-    if let Some(name) = &with_stmt.name {
+    // Bind the result to the name if provided (scoped as a block local so it
+    // cleanly shadows any outer binding or unimported module global).
+    let prev_binding = if let Some(name) = &with_stmt.name {
+        let prev = env.get(name).cloned();
+        env.enter_block_local(name.clone());
         env.insert(name.clone(), enter_result.unwrap_or(resource.clone()));
-    }
+        Some((name.clone(), prev))
+    } else {
+        None
+    };
 
     // Execute the body
     let result = exec_block(&with_stmt.body, env, functions, classes, enums, impl_methods);
 
     // Always call cleanup (even if body failed)
-    // First try __exit__, then fall back to close() for Resource types
-    // Pass nil as exception argument (TODO: pass actual exception if body errored)
-    let exc_arg = Value::Nil;
+    // First try __exit__, then fall back to close() for Resource types.
+    // Support both the 1-arg `__exit__(exc)` contract and legacy 3-arg
+    // `__exit__(exc_type, exc_val, exc_tb)` definitions by inspecting the
+    // resolved method's non-self parameter count (clamped to 0..=3).
+    let exit_param_count = {
+        let class_name = match &resource {
+            Value::Object { class, .. } => Some(class.as_str()),
+            Value::ClassInstance(instance) => Some(instance.class()),
+            _ => None,
+        };
+        class_name
+            .and_then(|cls| {
+                classes
+                    .get(cls)
+                    .and_then(|def| def.methods.iter().find(|m| m.name == "__exit__"))
+                    .or_else(|| {
+                        impl_methods
+                            .get(cls)
+                            .and_then(|ms| ms.iter().find(|m| m.name == "__exit__").map(|m| m.as_ref()))
+                    })
+            })
+            .map(|m| m.params.iter().filter(|p| p.name != "self").count())
+            .filter(|&n| n <= 3)
+            .unwrap_or(1)
+    };
+    let exit_args = vec![Value::Nil; exit_param_count];
     let exit_result = call_method_if_exists(
         &resource,
         "__exit__",
-        &[exc_arg],
+        &exit_args,
         env,
         functions,
         classes,
         enums,
         impl_methods,
-    )?;
-    if exit_result.is_none() {
+    );
+    if matches!(exit_result, Ok(None)) {
         // No __exit__ method found - try close() for Resource trait compatibility
         let _ = call_method_if_exists(&resource, "close", &[], env, functions, classes, enums, impl_methods);
     }
 
-    // Remove the binding if it was created
-    if let Some(name) = &with_stmt.name {
-        env.remove(name);
+    // Restore or remove the block-local binding unconditionally — including
+    // when the body or `__exit__` returned Err — matching `exec_for` so
+    // `enter_block_local` never leaks.
+    if let Some((name, prev)) = prev_binding {
+        env.exit_block_local(&name);
+        if let Some(old) = prev {
+            env.insert(name, old);
+        } else {
+            env.remove(&name);
+        }
     }
 
+    exit_result?;
     result
 }
 
@@ -6792,5 +6829,71 @@ mod if_val_binding_locality_tests {
         env2.mark_field_prebind("flag".to_string());
         env2.enter_block_local("flag".to_string());
         assert!(!env2.is_field_prebind("flag"));
+    }
+
+    /// `exec_with` must unconditionally exit its `enter_block_local` scope and
+    /// restore any shadowed outer binding even when `__exit__` fails or the
+    /// `with` body fails.
+    #[test]
+    fn exec_with_restores_block_local_when_exit_or_body_errors() {
+        use super::exec_with;
+        use simple_parser::{Node, Parser};
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        let src = "\
+class FailExit:
+    fn __enter__() -> i64:
+        42
+    fn __exit__(exc):
+        val bad = unknown_exit_symbol
+        bad
+
+fn probe():
+    with FailExit() as x:
+        val y = x
+";
+        let module = Parser::new(src).parse().expect("parse");
+        let mut classes = HashMap::new();
+        let mut with_stmt = None;
+        for item in &module.items {
+            match item {
+                Node::Class(c) => {
+                    classes.insert(c.name.clone(), Arc::new(c.clone()));
+                }
+                Node::Function(f) if f.name == "probe" => {
+                    for s in &f.body.statements {
+                        if let Node::With(w) = s {
+                            with_stmt = Some(w.clone());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let with_stmt = with_stmt.expect("with_stmt");
+        let mut env = Env::new();
+        env.insert("x".to_string(), Value::Int(99));
+        let mut functions = HashMap::new();
+        let enums = HashMap::new();
+        let impl_methods = HashMap::new();
+
+        let err = exec_with(
+            &with_stmt,
+            &mut env,
+            &mut functions,
+            &mut classes,
+            &enums,
+            &impl_methods,
+        );
+        assert!(err.is_err(), "expected __exit__ error");
+        assert!(
+            !env.is_local("x"),
+            "enter_block_local must not leak after __exit__ error"
+        );
+        assert!(
+            matches!(env.get("x"), Some(Value::Int(99))),
+            "outer binding `x` must be restored after __exit__ error, got {:?}",
+            env.get("x")
+        );
     }
 }

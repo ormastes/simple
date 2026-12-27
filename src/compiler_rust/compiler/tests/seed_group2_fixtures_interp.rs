@@ -9,17 +9,29 @@ fn run(name: &str) -> (String, String) {
     let path = format!("{}/../../../test/fixtures/compiler/seed_group2/{name}.spl", env!("CARGO_MANIFEST_DIR"));
     let source = std::fs::read_to_string(&path).expect(&path);
     let ast = Parser::new(&source).parse().expect("parse");
+    simple_compiler::interpreter::clear_module_cache();
+    simple_compiler::interpreter::clear_interpreter_state();
+    simple_compiler::interpreter::set_current_file(Some(std::path::PathBuf::from(&path)));
     rt_capture_stdout_start();
     let result = evaluate_module(&ast.items);
     let out = rt_capture_stdout_stop();
+    simple_compiler::interpreter::set_current_file(None);
     (out.trim().to_string(), result.err().map(|e| e.to_string()).unwrap_or_default())
 }
 
 #[test]
 fn a_direct_accessor_argument_into_a_plain_parameter_is_refused() {
-    for (name, method) in
-        [("call", "pop"), ("empty", "last"), ("method", "first"), ("static", "last"), ("field", "last"), ("payload", "last")]
-    {
+    for (name, method) in [
+        ("call", "pop"),
+        ("empty", "last"),
+        ("method", "first"),
+        ("static", "last"),
+        ("field", "last"),
+        ("payload", "last"),
+        ("named_method", "last"),
+        ("named_static", "last"),
+        ("alias", "last"),
+    ] {
         let (out, error) = run(&format!("accessor_argument/refuse_{name}"));
         let text = format!("argument type mismatch at 0: optional 'i64?' value from `.{method}()` into non-optional parameter (declared 'i64')");
         assert!(out.is_empty() && error.contains(&text), "{name}: `{out}` `{error}`");

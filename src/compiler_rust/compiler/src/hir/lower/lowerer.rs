@@ -343,6 +343,11 @@ pub struct Lowerer {
     /// a literal non-bool argument at a `bool` parameter is rejected at
     /// lowering so the JIT lane cannot re-tag it into a corrupt value.
     pub(super) fn_param_bool: HashMap<String, Vec<bool>>,
+    /// Per-parameter DI-injected slots (`@inject` / `@sys_inject` function or
+    /// parameter-level `@inject`), parallel to `fn_param_names`. Omitted
+    /// injected parameters are resolved during MIR DI lowering, so HIR
+    /// positional arity checks must not refuse them early.
+    pub(super) fn_inject_params: HashMap<String, Vec<bool>>,
     /// Which parameters of a function are `&mut`.
     pub(super) fn_param_borrowed: HashMap<String, Vec<Option<BorrowedParam>>>,
     /// Which parameters of a function-typed value (`TypeId` of `HirType::Function`,
@@ -823,6 +828,7 @@ impl Lowerer {
             fn_param_names: HashMap::new(),
             imported_fn_param_names: HashMap::new(),
             fn_param_bool: HashMap::new(),
+            fn_inject_params: HashMap::new(),
             fn_param_borrowed: HashMap::new(),
             fn_type_borrowed_params: HashMap::new(),
             method_param_borrowed: HashMap::new(),
@@ -987,6 +993,7 @@ impl Lowerer {
             fn_param_names: HashMap::new(),
             imported_fn_param_names: HashMap::new(),
             fn_param_bool: HashMap::new(),
+            fn_inject_params: HashMap::new(),
             fn_param_borrowed: HashMap::new(),
             fn_type_borrowed_params: HashMap::new(),
             method_param_borrowed: HashMap::new(),
@@ -1174,6 +1181,7 @@ impl Lowerer {
             fn_param_names: HashMap::new(),
             imported_fn_param_names: HashMap::new(),
             fn_param_bool: HashMap::new(),
+            fn_inject_params: HashMap::new(),
             fn_param_borrowed: HashMap::new(),
             fn_type_borrowed_params: HashMap::new(),
             method_param_borrowed: HashMap::new(),

@@ -75,6 +75,302 @@ pub const SHAPE_ERROR_CODE: &str = "SPL-PAT-001";
 /// error is NOT demoted to an interpreter run.
 pub const SHAPE_ERROR_TAG: &str = "error[SPL-PAT-001]";
 
+/// Marker for match literal arm kind mismatches (`E-MATCH-LITERAL-KIND`,
+/// ruling 2026-12-26, bug match_literal_of_another_kind_is_not_refused_2026-12-26).
+pub const MATCH_LITERAL_KIND_TAG: &str = "E-MATCH-LITERAL-KIND";
+
+#[derive(Clone, Copy, Debug)]
+enum MatchLiteralKind {
+    Int(i64),
+    Float,
+    Bool,
+    Text { single_char: bool },
+}
+
+impl MatchLiteralKind {
+    fn description(self) -> &'static str {
+        match self {
+            MatchLiteralKind::Int(_) => "an integer",
+            MatchLiteralKind::Float => "a float",
+            MatchLiteralKind::Bool => "a bool",
+            MatchLiteralKind::Text { .. } => "a text",
+        }
+    }
+}
+
+fn classify_match_literal_expr(expr: &simple_parser::ast::Expr) -> Option<MatchLiteralKind> {
+    use simple_parser::ast::{Expr, UnaryOp};
+    match expr {
+        Expr::Integer(v) | Expr::TypedInteger(v, _) => Some(MatchLiteralKind::Int(*v)),
+        Expr::Unary { op: UnaryOp::Neg, operand } => match operand.as_ref() {
+            Expr::Integer(mag) | Expr::TypedInteger(mag, _) if *mag != i64::MIN => {
+                Some(MatchLiteralKind::Int(-*mag))
+            }
+            Expr::Float(_) | Expr::TypedFloat(_, _) => Some(MatchLiteralKind::Float),
+            _ => None,
+        },
+        Expr::Float(_) | Expr::TypedFloat(_, _) => Some(MatchLiteralKind::Float),
+        Expr::Bool(_) => Some(MatchLiteralKind::Bool),
+        Expr::String(s) | Expr::TypedString(s, _) => Some(MatchLiteralKind::Text {
+            single_char: s.chars().count() == 1,
+        }),
+        Expr::FString { .. } => Some(MatchLiteralKind::Text { single_char: false }),
+        _ => None,
+    }
+}
+
+fn match_literal_fits_int(value: i64, bits: u8, signed: bool) -> bool {
+    if bits == 0 || bits >= 64 {
+        return true;
+    }
+    if signed {
+        let half = 1i64 << (bits - 1);
+        value >= -half && value <= half - 1
+    } else {
+        value >= 0 && value <= (1i64 << bits) - 1
+    }
+}
+
+fn hir_unwrap_optional_once(
+    ty: crate::hir::types::TypeId,
+    types: &crate::hir::types::TypeRegistry,
+) -> Option<crate::hir::types::TypeId> {
+    if let Some(inner) = types.optional_inner(ty) {
+        return Some(inner);
+    }
+    if let Some(HirType::Enum {
+        name,
+        variants,
+        type_bindings,
+        ..
+    }) = types.get(ty)
+    {
+        if name == "Option" {
+            if let Some(&inner) = type_bindings.get("T") {
+                return Some(inner);
+            }
+            return variants.iter().find_map(|(v, p)| match (v.as_str(), p) {
+                ("Some", Some(ps)) if ps.len() == 1 => Some(ps[0]),
+                _ => None,
+            });
+        }
+    }
+    None
+}
+
+fn hir_match_literal_type_label(
+    ty: crate::hir::types::TypeId,
+    types: &crate::hir::types::TypeRegistry,
+) -> String {
+    use crate::hir::Signedness;
+    if let Some(inner) = hir_unwrap_optional_once(ty, types) {
+        let inner_lbl = hir_match_literal_type_label(inner, types);
+        return if inner_lbl.is_empty() {
+            String::new()
+        } else {
+            format!("{inner_lbl}?")
+        };
+    }
+    match types.get(ty) {
+        Some(HirType::Int { bits, signedness }) => {
+            let prefix = if matches!(signedness, Signedness::Unsigned) {
+                "u"
+            } else {
+                "i"
+            };
+            format!("{prefix}{bits}")
+        }
+        Some(HirType::Float { bits }) => format!("f{bits}"),
+        Some(HirType::Bool) => "bool".to_string(),
+        Some(HirType::Char) => "char".to_string(),
+        Some(HirType::String) => "text".to_string(),
+        Some(HirType::Void) => "()".to_string(),
+        Some(HirType::Tuple(_) | HirType::LabeledTuple(_)) => "tuple".to_string(),
+        Some(HirType::Array { .. }) => "array".to_string(),
+        Some(HirType::Dict { .. }) => "dict".to_string(),
+        Some(HirType::Function { .. }) => "fn".to_string(),
+        Some(HirType::Struct { name, .. } | HirType::Enum { name, .. }) => name.clone(),
+        Some(HirType::Union { variants }) => {
+            let parts: Vec<String> = variants
+                .iter()
+                .map(|&m| hir_match_literal_type_label(m, types))
+                .filter(|s| !s.is_empty())
+                .collect();
+            if parts.is_empty() {
+                "union".to_string()
+            } else {
+                parts.join(" | ")
+            }
+        }
+        _ => String::new(),
+    }
+}
+
+fn check_hir_match_literal_against_payload(
+    lit: MatchLiteralKind,
+    payload_ty: crate::hir::types::TypeId,
+    subject_label: &str,
+    types: &crate::hir::types::TypeRegistry,
+    fn_name: Option<&str>,
+) -> Option<String> {
+    use crate::hir::{types::TypeId, Signedness};
+    if payload_ty == TypeId::ANY || payload_ty == TypeId::NIL {
+        return None;
+    }
+    // Nested optional (`T??`): stay silent, matching `match_literal_kind.spl`.
+    if hir_unwrap_optional_once(payload_ty, types).is_some() {
+        return None;
+    }
+    let where_fn = fn_name
+        .map(|f| format!(" in function `{f}`"))
+        .unwrap_or_default();
+    let label = if !subject_label.is_empty() {
+        subject_label.to_string()
+    } else {
+        hir_match_literal_type_label(payload_ty, types)
+    };
+    match types.get(payload_ty)? {
+        HirType::Any | HirType::Unknown | HirType::Nil | HirType::Pointer { .. } | HirType::UnitType { .. } => None,
+        HirType::Union { variants } => {
+            for &member in variants {
+                let member_payload = hir_unwrap_optional_once(member, types).unwrap_or(member);
+                if check_hir_match_literal_against_payload(lit, member_payload, &label, types, fn_name).is_none() {
+                    return None;
+                }
+            }
+            Some(format!(
+                "error[E1003] [{MATCH_LITERAL_KIND_TAG}]: match arm has {} literal, which does not match union subject type `{label}`{where_fn}",
+                lit.description()
+            ))
+        }
+        HirType::Int { bits, signedness } => match lit {
+            MatchLiteralKind::Int(v) => {
+                let signed = !matches!(signedness, Signedness::Unsigned);
+                if !match_literal_fits_int(v, *bits, signed) {
+                    Some(format!(
+                        "error[E1003] [{MATCH_LITERAL_KIND_TAG}]: match literal `{v}` is out of range for subject type `{label}`{where_fn}"
+                    ))
+                } else {
+                    None
+                }
+            }
+            _ => Some(format!(
+                "error[E1003] [{MATCH_LITERAL_KIND_TAG}]: match arm has {} literal, but the subject has type `{label}`{where_fn}",
+                lit.description()
+            )),
+        },
+        HirType::Float { .. } => match lit {
+            MatchLiteralKind::Float => None,
+            _ => Some(format!(
+                "error[E1003] [{MATCH_LITERAL_KIND_TAG}]: match arm has {} literal, but the subject has type `{label}`{where_fn}",
+                lit.description()
+            )),
+        },
+        HirType::Bool => match lit {
+            MatchLiteralKind::Bool => None,
+            _ => Some(format!(
+                "error[E1003] [{MATCH_LITERAL_KIND_TAG}]: match arm has {} literal, but the subject has type `{label}`{where_fn}",
+                lit.description()
+            )),
+        },
+        HirType::Char => match lit {
+            MatchLiteralKind::Text { single_char: true } => None,
+            _ => Some(format!(
+                "error[E1003] [{MATCH_LITERAL_KIND_TAG}]: match arm has {} literal, but the subject has type `{label}`{where_fn}",
+                lit.description()
+            )),
+        },
+        HirType::String => match lit {
+            MatchLiteralKind::Text { .. } => None,
+            _ => Some(format!(
+                "error[E1003] [{MATCH_LITERAL_KIND_TAG}]: match arm has {} literal, but the subject has type `{label}`{where_fn}",
+                lit.description()
+            )),
+        },
+        HirType::Struct { name, .. } | HirType::Enum { name, .. } => {
+            if matches!(name.as_str(), "Option" | "Any") {
+                None
+            } else {
+                Some(format!(
+                    "error[E1003] [{MATCH_LITERAL_KIND_TAG}]: match arm has {} literal, but the subject has type `{label}`{where_fn}",
+                    lit.description()
+                ))
+            }
+        }
+        HirType::Void
+        | HirType::Tuple(_)
+        | HirType::LabeledTuple(_)
+        | HirType::Array { .. }
+        | HirType::Dict { .. }
+        | HirType::Function { .. } => Some(format!(
+            "error[E1003] [{MATCH_LITERAL_KIND_TAG}]: match arm has {} literal, but the subject has type `{label}`{where_fn}",
+            lit.description()
+        )),
+        _ => None,
+    }
+}
+
+/// Validate that a literal expression in a `match` arm (plain or optional
+/// subject) is compatible with `subject_ty` (`E-MATCH-LITERAL-KIND`).
+pub(crate) fn check_hir_match_literal_expr(
+    lit_expr: &simple_parser::ast::Expr,
+    subject_ty: crate::hir::types::TypeId,
+    types: &crate::hir::types::TypeRegistry,
+    fn_name: Option<&str>,
+) -> Result<(), LowerError> {
+    let Some(lit) = classify_match_literal_expr(lit_expr) else {
+        return Ok(());
+    };
+    let subject_label = hir_match_literal_type_label(subject_ty, types);
+    let payload_ty = hir_unwrap_optional_once(subject_ty, types).unwrap_or(subject_ty);
+    if let Some(msg) = check_hir_match_literal_against_payload(lit, payload_ty, &subject_label, types, fn_name) {
+        return Err(LowerError::Unsupported(msg));
+    }
+    Ok(())
+}
+
+/// Recursively validate literal sub-patterns inside a `match` pattern (e.g.,
+/// `Some('a')`, `1 | 'a'`, `'a'..'z'`).
+pub(crate) fn check_hir_match_pattern_literal_kind(
+    pattern: &simple_parser::ast::Pattern,
+    subject_ty: crate::hir::types::TypeId,
+    types: &crate::hir::types::TypeRegistry,
+    fn_name: Option<&str>,
+) -> Result<(), LowerError> {
+    use simple_parser::ast::Pattern;
+    match pattern {
+        Pattern::Literal(expr) => {
+            if matches!(**expr, simple_parser::ast::Expr::Nil) {
+                return Ok(());
+            }
+            check_hir_match_literal_expr(expr, subject_ty, types, fn_name)
+        }
+        Pattern::Range { start, end, .. } => {
+            check_hir_match_literal_expr(start, subject_ty, types, fn_name)?;
+            check_hir_match_literal_expr(end, subject_ty, types, fn_name)
+        }
+        Pattern::Or(pats) => {
+            for p in pats {
+                check_hir_match_pattern_literal_kind(p, subject_ty, types, fn_name)?;
+            }
+            Ok(())
+        }
+        Pattern::Typed { pattern, .. } => check_hir_match_pattern_literal_kind(pattern, subject_ty, types, fn_name),
+        Pattern::Enum {
+            name: owner,
+            variant,
+            payload: Some(subpats),
+        } if is_option_pattern_owner(Some(owner.as_str())) && variant == "Some" && subpats.len() == 1 => {
+            if let Some(inner_ty) = hir_unwrap_optional_once(subject_ty, types) {
+                check_hir_match_pattern_literal_kind(&subpats[0], inner_ty, types, fn_name)
+            } else {
+                Ok(())
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Static name for the subject type, or `None` when the type is one this check
 /// deliberately stays silent about.
 pub(crate) fn never_option_type_name(ty: &HirType) -> Option<String> {
@@ -240,7 +536,9 @@ mod interp_ast_guard {
         BinOp, Block, DeferBody, Expr, FunctionDef, MatchArm, Mutability, Node, Parameter, Pattern, Type, UnaryOp,
     };
 
-    use super::SHAPE_ERROR_TAG;
+    use super::{
+        classify_match_literal_expr, match_literal_fits_int, MatchLiteralKind, MATCH_LITERAL_KIND_TAG, SHAPE_ERROR_TAG,
+    };
 
     #[derive(Clone, Debug, PartialEq, Eq)]
     enum AstShape {
@@ -248,6 +546,7 @@ mod interp_ast_guard {
         Optional(Box<AstShape>),
         Result(Box<AstShape>),
         Array(Box<AstShape>),
+        Union(Vec<AstShape>),
         Tuple,
         Dict,
         Struct(String),
@@ -258,7 +557,7 @@ mod interp_ast_guard {
     impl AstShape {
         fn kind_name(&self) -> Option<&str> {
             match self {
-                AstShape::Unknown | AstShape::Optional(_) => None,
+                AstShape::Unknown | AstShape::Optional(_) | AstShape::Union(_) => None,
                 AstShape::Result(_) => Some("Result"),
                 AstShape::Array(_) => Some("Array"),
                 AstShape::Tuple => Some("Tuple"),
@@ -267,6 +566,163 @@ mod interp_ast_guard {
                 AstShape::Scalar(name) => Some(*name),
             }
         }
+
+        fn display_label(&self) -> String {
+            match self {
+                AstShape::Unknown => String::new(),
+                AstShape::Optional(inner) => {
+                    let inner_lbl = inner.display_label();
+                    if inner_lbl.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{inner_lbl}?")
+                    }
+                }
+                AstShape::Result(_) => "Result".to_string(),
+                AstShape::Array(_) => "array".to_string(),
+                AstShape::Union(members) => {
+                    let parts: Vec<String> = members
+                        .iter()
+                        .map(|m| m.display_label())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if parts.is_empty() {
+                        "union".to_string()
+                    } else {
+                        parts.join(" | ")
+                    }
+                }
+                AstShape::Tuple => "tuple".to_string(),
+                AstShape::Dict => "dict".to_string(),
+                AstShape::Struct(name) | AstShape::UserEnum(name) => name.clone(),
+                AstShape::Scalar(name) => (*name).to_string(),
+            }
+        }
+    }
+
+    fn int_scalar_bits(name: &str) -> Option<(u8, bool)> {
+        match name {
+            "i8" => Some((8, true)),
+            "i16" => Some((16, true)),
+            "i32" => Some((32, true)),
+            "i64" => Some((64, true)),
+            "u8" => Some((8, false)),
+            "u16" => Some((16, false)),
+            "u32" => Some((32, false)),
+            "u64" => Some((64, false)),
+            _ => None,
+        }
+    }
+
+    fn is_float_scalar(name: &str) -> bool {
+        matches!(name, "f32" | "f64")
+    }
+
+    fn check_ast_literal_against_payload(
+        lit: MatchLiteralKind,
+        payload: &AstShape,
+        subject_label: &str,
+    ) -> Option<String> {
+        let label = if !subject_label.is_empty() {
+            subject_label.to_string()
+        } else {
+            payload.display_label()
+        };
+        match payload {
+            AstShape::Unknown | AstShape::Optional(_) => None,
+            AstShape::Union(members) => {
+                for member in members {
+                    let inner = match member {
+                        AstShape::Optional(i) => i.as_ref(),
+                        other => other,
+                    };
+                    if check_ast_literal_against_payload(lit, inner, &label).is_none() {
+                        return None;
+                    }
+                }
+                Some(format!(
+                    "error[E1003] [{MATCH_LITERAL_KIND_TAG}]: match arm has {} literal, which does not match union subject type `{label}`",
+                    lit.description()
+                ))
+            }
+            AstShape::Scalar(name) => {
+                if let Some((bits, signed)) = int_scalar_bits(name) {
+                    match lit {
+                        MatchLiteralKind::Int(v) => {
+                            if !match_literal_fits_int(v, bits, signed) {
+                                Some(format!(
+                                    "error[E1003] [{MATCH_LITERAL_KIND_TAG}]: match literal `{v}` is out of range for subject type `{label}`"
+                                ))
+                            } else {
+                                None
+                            }
+                        }
+                        _ => Some(format!(
+                            "error[E1003] [{MATCH_LITERAL_KIND_TAG}]: match arm has {} literal, but the subject has type `{label}`",
+                            lit.description()
+                        )),
+                    }
+                } else if is_float_scalar(name) {
+                    match lit {
+                        MatchLiteralKind::Float => None,
+                        _ => Some(format!(
+                            "error[E1003] [{MATCH_LITERAL_KIND_TAG}]: match arm has {} literal, but the subject has type `{label}`",
+                            lit.description()
+                        )),
+                    }
+                } else if *name == "bool" {
+                    match lit {
+                        MatchLiteralKind::Bool => None,
+                        _ => Some(format!(
+                            "error[E1003] [{MATCH_LITERAL_KIND_TAG}]: match arm has {} literal, but the subject has type `{label}`",
+                            lit.description()
+                        )),
+                    }
+                } else if *name == "char" {
+                    match lit {
+                        MatchLiteralKind::Text { single_char: true } => None,
+                        _ => Some(format!(
+                            "error[E1003] [{MATCH_LITERAL_KIND_TAG}]: match arm has {} literal, but the subject has type `{label}`",
+                            lit.description()
+                        )),
+                    }
+                } else if *name == "text" {
+                    match lit {
+                        MatchLiteralKind::Text { .. } => None,
+                        _ => Some(format!(
+                            "error[E1003] [{MATCH_LITERAL_KIND_TAG}]: match arm has {} literal, but the subject has type `{label}`",
+                            lit.description()
+                        )),
+                    }
+                } else if matches!(*name, "()" | "fn") {
+                    Some(format!(
+                        "error[E1003] [{MATCH_LITERAL_KIND_TAG}]: match arm has {} literal, but the subject has type `{label}`",
+                        lit.description()
+                    ))
+                } else {
+                    None
+                }
+            }
+            AstShape::Struct(_)
+            | AstShape::UserEnum(_)
+            | AstShape::Result(_)
+            | AstShape::Array(_)
+            | AstShape::Tuple
+            | AstShape::Dict => Some(format!(
+                "error[E1003] [{MATCH_LITERAL_KIND_TAG}]: match arm has {} literal, but the subject has type `{label}`",
+                lit.description()
+            )),
+        }
+    }
+
+    fn check_ast_literal_expr_against_shape(expr: &Expr, shape: &AstShape) -> Option<String> {
+        let lit = classify_match_literal_expr(expr)?;
+        let subject_label = shape.display_label();
+        let payload = match shape {
+            AstShape::Optional(inner) => inner.as_ref(),
+            other => other,
+        };
+        check_ast_literal_against_payload(lit, payload, &subject_label)
     }
 
     struct ModuleSymbols {
@@ -533,11 +989,18 @@ mod interp_ast_guard {
                 match name.as_str() {
                     "Option" => AstShape::Optional(Box::new(AstShape::Unknown)),
                     "Result" => AstShape::Result(Box::new(AstShape::Unknown)),
-                    "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "isize" | "usize" | "int" => {
-                        AstShape::Scalar("i64")
-                    }
-                    "f32" | "f64" | "float" => AstShape::Scalar("f64"),
+                    "i8" => AstShape::Scalar("i8"),
+                    "i16" => AstShape::Scalar("i16"),
+                    "i32" => AstShape::Scalar("i32"),
+                    "i64" | "isize" | "int" => AstShape::Scalar("i64"),
+                    "u8" => AstShape::Scalar("u8"),
+                    "u16" => AstShape::Scalar("u16"),
+                    "u32" => AstShape::Scalar("u32"),
+                    "u64" | "usize" => AstShape::Scalar("u64"),
+                    "f32" => AstShape::Scalar("f32"),
+                    "f64" | "float" => AstShape::Scalar("f64"),
                     "bool" => AstShape::Scalar("bool"),
+                    "char" => AstShape::Scalar("char"),
                     "text" | "str" | "String" => AstShape::Scalar("text"),
                     "unit" | "void" | "()" => AstShape::Scalar("()"),
                     "Dict" | "Map" | "HashMap" => AstShape::Dict,
@@ -547,6 +1010,12 @@ mod interp_ast_guard {
                     _ => AstShape::Unknown,
                 }
             }
+            Type::Union(members) => AstShape::Union(
+                members
+                    .iter()
+                    .map(|m| ast_type_to_shape(m, generic_params, structs, enums))
+                    .collect(),
+            ),
             Type::Tuple(elems) => {
                 if elems.is_empty() {
                     AstShape::Scalar("()")
@@ -1247,14 +1716,28 @@ mod interp_ast_guard {
                     None
                 }
                 Pattern::Typed { pattern, .. } => self.check_pattern_against_shape(pattern, shape, form),
-                Pattern::Enum { name: owner, variant, .. } => {
+                Pattern::Enum {
+                    name: owner,
+                    variant,
+                    payload,
+                } => {
                     if !super::is_option_pattern_owner(Some(owner.as_str()))
                         || !matches!(variant.as_str(), "Some" | "None")
                     {
                         return None;
                     }
                     match shape {
-                        AstShape::Unknown | AstShape::Optional(_) => None,
+                        AstShape::Unknown | AstShape::Union(_) => None,
+                        AstShape::Optional(inner) => {
+                            if form == "match arm" && variant == "Some" {
+                                if let Some(subpats) = payload {
+                                    if subpats.len() == 1 {
+                                        return self.check_pattern_against_shape(&subpats[0], inner, form);
+                                    }
+                                }
+                            }
+                            None
+                        }
                         AstShape::UserEnum(enum_name) => {
                             let has_variant = self
                                 .symbols
@@ -1283,7 +1766,7 @@ mod interp_ast_guard {
                     }
                 }
                 Pattern::Literal(expr) if matches!(**expr, Expr::Nil) => match shape {
-                    AstShape::Unknown | AstShape::Optional(_) => None,
+                    AstShape::Unknown | AstShape::Optional(_) | AstShape::Union(_) => None,
                     AstShape::UserEnum(enum_name) => {
                         if self
                             .symbols
@@ -1300,6 +1783,13 @@ mod interp_ast_guard {
                         Some(format_option_pattern_error("nil", kind, form))
                     }
                 },
+                Pattern::Literal(expr) if form == "match arm" => {
+                    check_ast_literal_expr_against_shape(expr, shape)
+                }
+                Pattern::Range { start, end, .. } if form == "match arm" => {
+                    check_ast_literal_expr_against_shape(start, shape)
+                        .or_else(|| check_ast_literal_expr_against_shape(end, shape))
+                }
                 _ => None,
             }
         }
@@ -1403,8 +1893,30 @@ mod interp_ast_guard {
 
         fn infer_expr_shape(&self, expr: &Expr) -> AstShape {
             match expr {
-                Expr::Integer(_) | Expr::TypedInteger(_, _) => AstShape::Scalar("i64"),
-                Expr::Float(_) | Expr::TypedFloat(_, _) => AstShape::Scalar("f64"),
+                Expr::Integer(_) => AstShape::Scalar("i64"),
+                Expr::TypedInteger(_, suffix) => {
+                    use simple_parser::token::NumericSuffix;
+                    match suffix {
+                        NumericSuffix::I8 => AstShape::Scalar("i8"),
+                        NumericSuffix::I16 => AstShape::Scalar("i16"),
+                        NumericSuffix::I32 => AstShape::Scalar("i32"),
+                        NumericSuffix::I64 => AstShape::Scalar("i64"),
+                        NumericSuffix::U8 => AstShape::Scalar("u8"),
+                        NumericSuffix::U16 => AstShape::Scalar("u16"),
+                        NumericSuffix::U32 => AstShape::Scalar("u32"),
+                        NumericSuffix::U64 => AstShape::Scalar("u64"),
+                        _ => AstShape::Unknown,
+                    }
+                }
+                Expr::Float(_) => AstShape::Scalar("f64"),
+                Expr::TypedFloat(_, suffix) => {
+                    use simple_parser::token::NumericSuffix;
+                    match suffix {
+                        NumericSuffix::F32 => AstShape::Scalar("f32"),
+                        NumericSuffix::F64 => AstShape::Scalar("f64"),
+                        _ => AstShape::Unknown,
+                    }
+                }
                 Expr::Bool(_) => AstShape::Scalar("bool"),
                 Expr::String(_) | Expr::TypedString(_, _) | Expr::FString { .. } => AstShape::Scalar("text"),
                 Expr::Nil => AstShape::Optional(Box::new(AstShape::Unknown)),
@@ -1548,7 +2060,9 @@ mod interp_ast_guard {
                 Expr::Unary { op, operand } => match op {
                     UnaryOp::Not => AstShape::Scalar("bool"),
                     UnaryOp::Neg => match self.infer_expr_shape(operand) {
-                        s @ (AstShape::Scalar("i64") | AstShape::Scalar("f64")) => s,
+                        AstShape::Scalar(n) if int_scalar_bits(n).is_some() || is_float_scalar(n) => {
+                            AstShape::Scalar(n)
+                        }
                         _ => AstShape::Unknown,
                     },
                     _ => AstShape::Unknown,
@@ -1559,9 +2073,21 @@ mod interp_ast_guard {
                     }
                     BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
                         match (self.infer_expr_shape(left), self.infer_expr_shape(right)) {
-                            (AstShape::Scalar("i64"), AstShape::Scalar("i64")) => AstShape::Scalar("i64"),
-                            (AstShape::Scalar("f64"), AstShape::Scalar("f64" | "i64"))
-                            | (AstShape::Scalar("i64"), AstShape::Scalar("f64")) => AstShape::Scalar("f64"),
+                            (AstShape::Scalar(a), AstShape::Scalar(b))
+                                if int_scalar_bits(a).is_some() && int_scalar_bits(b).is_some() =>
+                            {
+                                if a == b {
+                                    AstShape::Scalar(a)
+                                } else {
+                                    AstShape::Scalar("i64")
+                                }
+                            }
+                            (AstShape::Scalar(a), AstShape::Scalar(b))
+                                if (is_float_scalar(a) && (is_float_scalar(b) || int_scalar_bits(b).is_some()))
+                                    || (int_scalar_bits(a).is_some() && is_float_scalar(b)) =>
+                            {
+                                AstShape::Scalar("f64")
+                            }
                             (AstShape::Scalar("text"), AstShape::Scalar("text")) if matches!(op, BinOp::Add) => {
                                 AstShape::Scalar("text")
                             }

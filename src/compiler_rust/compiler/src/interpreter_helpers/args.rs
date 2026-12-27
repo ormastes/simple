@@ -20,10 +20,25 @@ pub(crate) fn eval_arg(
     enums: &Enums,
     impl_methods: &ImplMethods,
 ) -> Result<Value, CompileError> {
-    args.get(idx)
+    let value = args
+        .get(idx)
         .map(|a| evaluate_expr(&a.value, env, functions, classes, enums, impl_methods))
-        .transpose()
-        .map(|opt| opt.unwrap_or(default))
+        .transpose()?
+        .unwrap_or(default);
+    // Builtin higher-order methods (`map`, `filter`, `reduce`, `sort_by`,
+    // `Option.map`, `Dict.filter`, etc.) invoke the evaluated callable without
+    // going through `exec_function`'s publish step. Publish frame global writes
+    // here only when the evaluated argument is actually a callable, so plain
+    // field/index arguments like `xs.contains(row.key)` pay zero publish cost.
+    if env.nonlocal_overlay_len() != 0
+        && matches!(
+            value,
+            Value::Lambda { .. } | Value::BlockClosure { .. } | Value::Function { .. } | Value::NativeFunction(_)
+        )
+    {
+        crate::interpreter::interpreter_call::publish_before_block_clone(env);
+    }
+    Ok(value)
 }
 
 /// Evaluate an argument as i64 with default

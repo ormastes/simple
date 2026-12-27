@@ -6955,6 +6955,15 @@ impl Lowerer {
                     });
                 }
 
+                // E-MATCH-LITERAL-KIND: refuse literal arm of another kind (or
+                // out-of-range narrow integer) over plain or optional subject.
+                crate::hir::lower::option_pattern_shape_diag::check_hir_match_literal_expr(
+                    lit_expr,
+                    subject_ty,
+                    &self.module.types,
+                    self.current_function_name.as_deref(),
+                )?;
+
                 // Compare subject == literal
                 let lit_hir = self.lower_expr(lit_expr, ctx)?;
 
@@ -7007,6 +7016,18 @@ impl Lowerer {
                 Ok(result)
             }
             Pattern::Range { start, end, inclusive } => {
+                crate::hir::lower::option_pattern_shape_diag::check_hir_match_literal_expr(
+                    start,
+                    subject_ty,
+                    &self.module.types,
+                    self.current_function_name.as_deref(),
+                )?;
+                crate::hir::lower::option_pattern_shape_diag::check_hir_match_literal_expr(
+                    end,
+                    subject_ty,
+                    &self.module.types,
+                    self.current_function_name.as_deref(),
+                )?;
                 // subject >= start && subject <= end (or < end if not inclusive)
                 let start_hir = self.lower_expr(start, ctx)?;
                 let end_hir = self.lower_expr(end, ctx)?;
@@ -7082,6 +7103,12 @@ impl Lowerer {
                 Ok(self.named_struct_pattern_condition(&subject_ref, &name, &fields, ctx))
             }
             Pattern::Enum { name: pattern_enum, variant, .. } => {
+                crate::hir::lower::option_pattern_shape_diag::check_hir_match_pattern_literal_kind(
+                    pattern,
+                    subject_ty,
+                    &self.module.types,
+                    self.current_function_name.as_deref(),
+                )?;
                 // Warn-only, DEFAULT OFF for Ok/Err; error by default for Some/None.
                 // This is the statement-form half of the JIT's pattern decision --
                 // proved by instrumentation to be the only site reached for

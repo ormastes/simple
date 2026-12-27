@@ -2173,6 +2173,17 @@ impl Lowerer {
                 } else {
                     self.fn_param_trait_slots.remove(&symbol);
                 }
+                let fn_has_inject = f.decorators.iter().any(|dec| {
+                    matches!(&dec.name, Expr::Identifier(n) if n == "inject" || n == "sys_inject")
+                });
+                if !f.params.iter().any(|p| p.variadic) && (fn_has_inject || f.params.iter().any(|p| p.inject)) {
+                    self.fn_inject_params.insert(
+                        symbol.clone(),
+                        f.params.iter().map(|p| fn_has_inject || p.inject).collect(),
+                    );
+                } else {
+                    self.fn_inject_params.remove(&symbol);
+                }
                 self.fn_param_bool.insert(
                     symbol,
                     if f.params.iter().any(|p| p.variadic) {

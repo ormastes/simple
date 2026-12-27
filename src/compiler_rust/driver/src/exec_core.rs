@@ -2521,6 +2521,7 @@ fn jit_failure_must_propagate(jit_err: &str, strict_all: bool) -> bool {
     strict_all
         || jit_err.contains("SIMPLE_JIT_STRICT:")
         || jit_err.contains("error[SPL-PAT-001]")
+        || jit_err.contains("E-MATCH-LITERAL-KIND")
         || jit_err.contains(simple_compiler::hir::LOWERING_TYPE_ERROR_TAG)
         || jit_err.contains(simple_compiler::interpreter::UNLISTED_SELECTIVE_IMPORT_TAG)
         || is_private_fn_visibility_error(jit_err)

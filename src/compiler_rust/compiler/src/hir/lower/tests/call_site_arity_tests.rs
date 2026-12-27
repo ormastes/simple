@@ -185,3 +185,17 @@ fn aliased_import_still_checks_arity_against_its_own_class() {
         assert!(err.contains("Shared.open") && err.contains("flags"), "other_first={other_first}: {err}");
     }
 }
+
+#[test]
+fn inject_function_allows_omitting_injected_parameters_while_plain_fn_still_refuses() {
+    parse_and_lower_lenient(
+        "@inject\nfn create_service(config: i64) -> i64:\n    config\nfn main() -> i64:\n    create_service()\n",
+    )
+    .expect("@inject function call omitting injected parameter must pass HIR arity check");
+
+    let err = parse_and_lower_lenient(
+        "fn plain_service(config: i64) -> i64:\n    config\nfn main() -> i64:\n    plain_service()\n",
+    )
+    .expect_err("plain function omitting required parameter must still be refused");
+    assert!(err.to_string().contains("requires argument(s) config"), "unexpected error: {err}");
+}
